@@ -2937,8 +2937,10 @@ class PacedEngine final : public TransferEngine {
 // the rules looked up).
 struct Drain {
   size_t landed = 0, no_room = 0, rounds = 0, offers = 0, puts = 0;
+  size_t most_in_a_hold = 0;  // the most keys the rules looked up in one hold of the lock
 };
-Drain DrainUnderPuts(const char* rules, int seconds, size_t pages = 40000, double rate = 1500.0) {
+Drain DrainUnderPuts(const char* rules, int seconds, size_t pages = 40000, double rate = 1500.0,
+                     bool classed = true) {
   PacedEngine engine(std::chrono::microseconds(400));  // 2,500 copies a second at the most
   BackendRegistry registry;
   RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, pages,
@@ -2957,7 +2959,11 @@ Drain DrainUnderPuts(const char* rules, int seconds, size_t pages = 40000, doubl
   const auto put = [&] {
     const int i = next++;
     const std::string key = "k" + std::to_string(i);
-    const auto got = pool.BatchAllocate({ClassedRequest(key, "kv", i % 50 == 0 ? 11 : 0)}).front();
+    // `classed` false: only the small class names itself; the others are put with no class.
+    const auto got =
+        pool.BatchAllocate({i % 50 == 0 || classed ? ClassedRequest(key, "kv", i % 50 == 0 ? 11 : 0)
+                                                   : PutRequest(key)})
+            .front();
     ++out.puts;
     const bool stored = got.allocation.outcome == AllocateOutcome::kSuccessAllocated;
     if (!stored || got.backend_id != hot_id) ++out.no_room;  // refused, or sent past the tier
@@ -2981,6 +2987,7 @@ Drain DrainUnderPuts(const char* rules, int seconds, size_t pages = 40000, doubl
   (void)cold;
   out.rounds = pool.LocalEvictionStats().rounds;
   out.offers = pool.Rules().OffersWeighedForTest();
+  out.most_in_a_hold = pool.Rules().MostWeighedInAHoldForTest();
   return out;
 }
 
@@ -3801,6 +3808,62 @@ TEST(PeerPoolLocalEviction, SettingWatermarksOnAPoolWithoutBackendsIsRefused) {
 // Review of 2026-12-17 on this head (cba31a1ef). Each test states what the store should do; the
 // ones that fail here reproduce a finding. Numbers are printed either way.
 
+// Finding 1a. A weight under 1 for every key: an offer of the medium's window is kept only if it
+// has been idle 1/w times as long as the window's youngest, so a window of keys of about one age
+// keeps none, comes back empty and doubles, until it holds the keys half as idle as the coldest.
+// Every doubling looks the whole window up under the pool's lock.
+TEST(PeerPoolReview1217, F1aAWeightUnderOneForEveryKeyDoesNotMakeARoundWalkTheMedium) {
+  const Drain plain = DrainUnderPuts("", 5, 100000, 3000.0);
+  const Drain slow = DrainUnderPuts(R"({"default": {"weight": 0.5}})", 5, 100000, 3000.0);
+  const std::string told =
+      "plain: " + std::to_string(plain.landed) + " keys landed below in " +
+      std::to_string(plain.rounds) + " rounds, " + std::to_string(plain.no_room) +
+      " puts found no room; weight 0.5: " + std::to_string(slow.landed) + " in " +
+      std::to_string(slow.rounds) + " rounds, " + std::to_string(slow.offers) +
+      " offers looked up (" + std::to_string(slow.offers / std::max<size_t>(slow.landed, 1)) +
+      " a key landed, " + std::to_string(slow.offers / std::max<size_t>(slow.rounds, 1)) +
+      " a round), " + std::to_string(slow.no_room) + " puts found no room";
+  std::cout << "[F1a] " << told
+            << "; the most looked up in one hold of the lock: " << slow.most_in_a_hold << std::endl;
+  EXPECT_GE(slow.landed * 10, plain.landed * 8) << told;
+  // What the review asks for: a bound on the work of one hold.
+  EXPECT_LE(slow.most_in_a_hold, 4096u) << told;
+  // And what a round costs in all, which a bound on one hold does not change.
+  EXPECT_LE(slow.offers, 200 * slow.landed) << told;
+}
+
+// Finding 1b. One call hands the pass every key the budget still needs: with the tier far over
+// its low watermark that is one hold of the lock for the whole of it.
+TEST(PeerPoolReview1217, F1bOneCallOfTheRulesDoesNotCollectTheWholeOverage) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 60000,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  auto* dram = registry.Get("dram");
+  // Watermarks the tier stays under: the medium keeps its order, and no pass runs.
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.99, 0.98));
+  ASSERT_TRUE(pool.Rules().SetTableJson("kv", R"({"default": {"weight": 2}})"));
+  for (int i = 0; i < 50000; ++i) CommitClassed(&pool, "k" + std::to_string(i), "kv", 7);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  auto offers = dram->EvictionCandidates(64);
+  ASSERT_EQ(offers.size(), 64u);
+  const uint64_t before = pool.Rules().KeysWeighedForTest();
+  const auto t0 = std::chrono::steady_clock::now();
+  // What ReclaimBackend passes: all that the tier is over its low watermark by (here 80 %).
+  pool.Rules().ApplyWeights(registry.BackendId(dram), false, &offers, 40000 * kHostPage);
+  const auto us =
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+  const uint64_t weighed = pool.Rules().KeysWeighedForTest() - before;
+  std::cout << "[F1b] one call: " << offers.size() << " keys handed back, " << weighed
+            << " keys of the class looked at, " << us << " us for the call, at most "
+            << pool.Rules().MostWeighedInAHoldForTest() << " records in one hold of the lock"
+            << std::endl;
+  EXPECT_LE(offers.size(), 64u + 4096u) << "one hold of the lock collected the whole overage";
+  EXPECT_LE(pool.Rules().MostWeighedInAHoldForTest(), 4096u);
+}
+
 // Finding 2. The medium has offered all it has (a complete window), and all of it is of a
 // fast-ageing class. Its offers leave leased keys out; the rules drop those offers and take the
 // class's own order instead, which has the leased keys in it, coldest first. With the 64
@@ -3941,6 +4004,104 @@ TEST(PeerPoolReview1217, F3APutBetweenAMovesCopyAndItsFinishKeepsTheKeysClassAnd
   EXPECT_EQ(record.tag, 1u);
 }
 
+// Non-blocking item of the review. A key put with no class has no record, so it is never marked
+// as leaving: a weighted pass does not count it as covered and meets it again on every fetch,
+// which is what c81dc3a4 and cba31a1e took away for keys that have a class.
+TEST(PeerPoolReview1217, NbKeysWithNoClassAreNotWalkedAgainWhileTheyAreOnTheirWay) {
+  const Drain plain = DrainUnderPuts("", 5, 100000, 3000.0, /*classed=*/false);
+  const Drain weighted =
+      DrainUnderPuts(R"({"rules": {"11": {"weight": 2}}})", 5, 100000, 3000.0, /*classed=*/false);
+  const std::string told =
+      "49 keys in 50 put with no class. plain: " + std::to_string(plain.landed) +
+      " keys landed below in " + std::to_string(plain.rounds) + " rounds, " +
+      std::to_string(plain.no_room) +
+      " puts found no room; weight 2 on the small class: " + std::to_string(weighted.landed) +
+      " in " + std::to_string(weighted.rounds) + " rounds, " + std::to_string(weighted.offers) +
+      " offers looked up (" +
+      std::to_string(weighted.offers / std::max<size_t>(weighted.landed, 1)) + " a key landed), " +
+      std::to_string(weighted.no_room) + " puts found no room";
+  std::cout << "[NB unclassed] " << told << std::endl;
+  EXPECT_GE(weighted.landed * 10, plain.landed * 8) << told;
+  EXPECT_LE(weighted.offers, 200 * weighted.landed) << told;
+}
+
+// Second round (2026-12-17): every record the rules look at in one hold of the lock is counted,
+// the ones passed over too, and the count is bounded.
+
+// More keys on their way than one hold may look at. They sit at the cold end of their class's
+// order, where the pass took them from; a pass that stepped over them to reach the next key did
+// so under one hold, for every key it then took.
+TEST(PeerPoolReview1217, R2AManyKeysOnTheirWayAreNotSteppedOverUnderTheLock) {
+  GatedEngine engine;  // copies are held: what is sent stays on its way
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 20000,
+                      std::chrono::milliseconds(1));
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 40000);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  auto* hot = registry.Get("hot");
+  const uint32_t hot_id = registry.BackendId(hot);
+  ASSERT_TRUE(pool.Rules().SetTableJson("kv", R"({"default": {"weight": 2}})"));
+  for (int i = 0; i < 16000; ++i) CommitClassed(&pool, "k" + std::to_string(i), "kv", 7);
+  // 16,000 of 20,000 pages with the low watermark at 10,000: 6,000 keys are sent, and held.
+  ASSERT_TRUE(pool.EnableLocalEviction(hot_id, 0.75, 0.5));
+  ASSERT_TRUE(WaitUntil([&] { return pool.Rules().LeavingBytes(hot_id) >= 6000 * kHostPage; },
+                        std::chrono::seconds(10)))
+      << pool.Rules().LeavingBytes(hot_id) / kHostPage << " keys on their way";
+  const uint64_t on_their_way = pool.Rules().LeavingBytes(hot_id) / kHostPage;
+  const uint64_t most_so_far = pool.Rules().MostWeighedInAHoldForTest();
+  // One more call, as the next pass makes it: the class's next keys, past the 6,000.
+  auto offers = hot->EvictionCandidates(64);
+  const uint64_t before = pool.Rules().KeysWeighedForTest();
+  pool.Rules().ApplyWeights(hot_id, false, &offers, 10 * kHostPage, hot->OwnedKeyCount());
+  const uint64_t looked = pool.Rules().KeysWeighedForTest() - before;
+  size_t leaving_handed = 0;
+  for (const auto& offer : offers) leaving_handed += pool.Rules().IsLeaving(offer.key) ? 1 : 0;
+  std::cout << "[R2a] " << on_their_way << " keys on their way; the passes that sent them looked "
+            << "at most " << most_so_far << " records up in one hold; one more call hands back "
+            << offers.size() << " keys (" << leaving_handed << " of them on their way), looked at "
+            << looked << " keys of the class, at most " << pool.Rules().MostWeighedInAHoldForTest()
+            << " records in one hold" << std::endl;
+  EXPECT_GE(on_their_way, 6000u);
+  EXPECT_LE(pool.Rules().MostWeighedInAHoldForTest(), 4096u);
+  EXPECT_EQ(leaving_handed, 0u);
+  EXPECT_FALSE(offers.empty()) << "nothing to send past the keys on their way";
+  EXPECT_LE(looked, 200u) << "the call walked the keys on their way to reach the next one";
+  engine.Release();
+}
+
+// Ten thousand fast-ageing classes of two keys each. Finding each class's coldest key is one
+// record a class: more than one hold may look at.
+TEST(PeerPoolReview1217, R2BManySmallClassesAreLookedAtInBoundedHolds) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 30000,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.99, 0.98));  // no pass runs
+  ASSERT_TRUE(pool.Rules().SetTableJson("kv", R"({"default": {"weight": 2}})"));
+  const int classes = 10000;
+  for (int round = 0; round < 2; ++round) {
+    for (int c = 0; c < classes; ++c) {
+      CommitClassed(&pool, "c" + std::to_string(c) + "." + std::to_string(round), "kv", c + 1);
+    }
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  auto offers = dram->EvictionCandidates(64);
+  ASSERT_EQ(offers.size(), 64u);
+  pool.Rules().ApplyWeights(registry.BackendId(dram), false, &offers, 100 * kHostPage,
+                            dram->OwnedKeyCount());
+  std::cout << "[R2b] " << classes << " classes of 2 keys: one call hands back " << offers.size()
+            << " keys, at most " << pool.Rules().MostWeighedInAHoldForTest()
+            << " records in one hold of the lock" << std::endl;
+  EXPECT_LE(pool.Rules().MostWeighedInAHoldForTest(), 4096u);
+  // The coldest keys whatever class they are of: the first key of the first classes put.
+  ASSERT_GE(offers.size(), 100u);
+  for (size_t i = 0; i < 100; ++i) EXPECT_EQ(offers[i].key, "c" + std::to_string(i) + ".0") << i;
+}
+
 // Finding 2 again, with a tier below: the leased leaders stay, the others go DOWN. 94 of 100
 // pages, 14 keys to send, for several splits of leased and free keys: with 64 or more free keys
 // the medium's window is not all it has, and the rules name the class's coldest keys from its
@@ -3991,6 +4152,36 @@ TEST(PeerPoolReview1217, R2CLeasedLeadersOverATierBelowDoNotHoldTheOthersUp) {
     EXPECT_EQ(leased_copies, 0u) << leased << " leased";
     for (const auto& key : leaders) EXPECT_TRUE(hot->Contains(key)) << key << " is leased";
   }
+}
+
+// Five thousand pools that have a table and no key. Finding the classes walks past each of them:
+// records looked at under the lock, and counted as such.
+TEST(PeerPoolReview1217, R3PoolsWithATableAndNoKeyAreCountedAmongTheRecordsLookedAt) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 100,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.99, 0.98));  // no pass runs
+  const int pools = 5000;
+  for (int i = 0; i < pools; ++i) {
+    ASSERT_TRUE(
+        pool.Rules().SetTableJson("p" + std::to_string(i), R"({"default": {"weight": 2}})"));
+  }
+  for (int i = 0; i < 4; ++i) CommitClassed(&pool, "k" + std::to_string(i), "kv", 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  auto offers = dram->EvictionCandidates(64);
+  ASSERT_EQ(offers.size(), 4u);
+  const uint64_t before = pool.Rules().VisitsForTest();
+  pool.Rules().ApplyWeights(registry.BackendId(dram), false, &offers, 0, dram->OwnedKeyCount());
+  const uint64_t visits = pool.Rules().VisitsForTest() - before;
+  std::cout << "[R3] " << pools << " pools with a table and no key, 4 offers: " << visits
+            << " records looked at, at most " << pool.Rules().MostWeighedInAHoldForTest()
+            << " in one hold of the lock; " << offers.size() << " keys handed back" << std::endl;
+  EXPECT_GE(visits, static_cast<uint64_t>(pools)) << "the pools walked past were not counted";
+  EXPECT_LE(pool.Rules().MostWeighedInAHoldForTest(), 4096u);
+  EXPECT_EQ(offers.size(), 4u);
 }
 
 // A ranking names keys that are on their way, and they land while the pass is at work. Whatever

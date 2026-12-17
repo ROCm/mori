@@ -138,6 +138,9 @@ struct PoolEvictRequest {
   std::string key;
   TierType tier = TierType::UNKNOWN;                    // UNKNOWN: the medium holding the placement
   uint32_t backend_id = BackendRegistry::kMaxBackends;  // overrides tier when set
+  // What the medium charges for the key, where the caller was offered that: lets a key
+  // of no class be counted as leaving while its demotion is queued.
+  uint64_t bytes = 0;
 };
 
 // The implicit peer-local default Pool. It owns logical key placement and

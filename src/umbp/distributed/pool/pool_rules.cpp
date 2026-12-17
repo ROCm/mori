@@ -36,6 +36,11 @@
 namespace mori::umbp {
 namespace {
 
+// The keys ApplyWeights looks up or collects in one hold of the pool's lock.  A window that
+// grew to half the medium, or an overage of the whole band, is worked off in holds of this
+// many, with the lock free in between for the puts and the worker that moves keys.
+constexpr size_t kWeighedKeysPerHold = 4096;
+
 using google::protobuf::Struct;
 using google::protobuf::Value;
 
@@ -226,29 +231,39 @@ PoolRules::Class& PoolRules::ClassOfLocked(const PoolRuleRecord& record) {
 }
 
 void PoolRules::UnlinkLocked(Class* cls, PoolPlacedKey* key) {
-  // A stored key of a class is in the class's order on the medium its node names.
-  auto order = cls->orders.find(key->second.backend_id);
-  assert(order != cls->orders.end());
-  order->second.erase(RecordAt(key->second.record).place);
-  if (order->second.empty()) cls->orders.erase(order);
+  // A stored key of a class is in the class's order on the medium its node names,
+  // or among the keys that are leaving that medium.
+  const PoolRuleRecord& record = RecordAt(key->second.record);
+  auto& held = record.leaving ? cls->leaving : cls->orders;
+  auto order = held.find(key->second.backend_id);
+  assert(order != held.end());
+  order->second.erase(record.place);
+  if (order->second.empty()) held.erase(order);
 }
 
 void PoolRules::RelinkLocked(Class* cls, PoolPlacedKey* key, PoolKeyOrder* target) {
-  auto source = cls->orders.find(key->second.backend_id);
-  assert(source != cls->orders.end());
-  assert(&source->second != target);
   PoolRuleRecord& record = RecordAt(key->second.record);
+  auto& held = record.leaving ? cls->leaving : cls->orders;
+  auto source = held.find(key->second.backend_id);
+  assert(source != held.end());
+  assert(&source->second != target);
   // Nothing can fail between taking the entry out and putting it in: `target`
   // exists and a node moves without an allocation.  The end is a hint, not the
   // place: it is where a key that moves down usually belongs (the medium below
   // holds what this one gave up before it), and a wrong hint only costs the
   // O(log n) of an insert without one.
   record.place = target->insert(target->end(), source->second.extract(record.place));
-  if (source->second.empty()) cls->orders.erase(source);
+  if (source->second.empty()) held.erase(source);
 }
 
 void PoolRules::LeftLocked(PoolRuleRecord* record, uint32_t backend_id) {
   if (!record->leaving) return;
+  // Back into the class's order on that medium, where its number puts it.
+  Class& cls = ClassOfLocked(*record);
+  auto source = cls.leaving.find(backend_id);
+  assert(source != cls.leaving.end());
+  record->place = cls.orders[backend_id].insert(source->second.extract(record->place)).position;
+  if (source->second.empty()) cls.leaving.erase(source);
   record->leaving = false;
   auto total = leaving_bytes_.find(backend_id);
   if (total == leaving_bytes_.end()) return;
@@ -262,9 +277,35 @@ void PoolRules::OnLeaving(PoolPlacedKey* key, bool leaving) {
   if (!leaving) {
     LeftLocked(&record, key->second.backend_id);
   } else if (!record.leaving) {
+    // Out of the class's order while it is on its way: ApplyWeights reads the orders.
+    Class& cls = ClassOfLocked(record);
+    const uint32_t backend_id = key->second.backend_id;
+    auto source = cls.orders.find(backend_id);
+    assert(source != cls.orders.end());
+    PoolKeyOrder& target = cls.leaving[backend_id];
+    record.place = target.insert(target.end(), source->second.extract(record.place));
+    if (source->second.empty()) cls.orders.erase(source);
     record.leaving = true;
-    leaving_bytes_[key->second.backend_id] += record.bytes;
+    leaving_bytes_[backend_id] += record.bytes;
   }
+}
+
+void PoolRules::OnPlainLeaving(const std::string& key, uint32_t backend_id, uint64_t bytes) {
+  if (bytes == 0) return;
+  const auto [it, added] = plain_leaving_.try_emplace(key, backend_id, bytes);
+  if (added) leaving_bytes_[backend_id] += bytes;
+}
+
+void PoolRules::OnPlainLeft(const std::string& key) {
+  if (plain_leaving_.empty()) return;
+  const auto it = plain_leaving_.find(key);
+  if (it == plain_leaving_.end()) return;
+  auto total = leaving_bytes_.find(it->second.first);
+  if (total != leaving_bytes_.end()) {
+    total->second -= std::min(total->second, it->second.second);
+    if (total->second == 0) leaving_bytes_.erase(total);
+  }
+  plain_leaving_.erase(it);
 }
 
 bool PoolRules::IsLeaving(const std::string& key) const {
@@ -275,7 +316,7 @@ bool PoolRules::IsLeaving(const std::string& key) const {
 bool PoolRules::IsLeavingLocked(const std::string& key) const {
   const auto it = keys_->find(key);
   if (it != keys_->end() && it->second.record != 0) return RecordAt(it->second.record).leaving;
-  return false;  // a key of no class has no record to say it
+  return plain_leaving_.count(key) != 0;
 }
 
 uint64_t PoolRules::LeavingBytes(uint32_t backend_id) const {
@@ -310,7 +351,13 @@ PoolRules::OrdersForTest() const {
   std::map<std::tuple<std::string, uint32_t, uint32_t>, std::vector<std::string>> orders;
   for (const auto& pool : pools_) {
     for (const auto& [tag, cls] : pool.classes) {
-      for (const auto& [backend_id, order] : cls.orders) {
+      // Every key of the class on the medium by its last use, the ones that are leaving
+      // among them where their numbers put them.
+      std::map<uint32_t, PoolKeyOrder> all = cls.orders;
+      for (const auto& [backend_id, order] : cls.leaving) {
+        all[backend_id].insert(order.begin(), order.end());
+      }
+      for (const auto& [backend_id, order] : all) {
         auto& keys = orders[{pool.name, tag, backend_id}];
         for (const auto& [use, key] : order) keys.push_back(key->first);
       }
@@ -322,6 +369,16 @@ PoolRules::OrdersForTest() const {
 uint64_t PoolRules::OffersWeighedForTest() const {
   std::lock_guard<std::mutex> lock(*lock_);
   return offers_weighed_;
+}
+
+uint64_t PoolRules::MostWeighedInAHoldForTest() const {
+  std::lock_guard<std::mutex> lock(*lock_);
+  return most_weighed_in_a_hold_;
+}
+
+uint64_t PoolRules::VisitsForTest() const {
+  std::lock_guard<std::mutex> lock(*lock_);
+  return visits_;
 }
 
 uint64_t PoolRules::KeysWeighedForTest() const {
@@ -433,7 +490,8 @@ size_t PoolRules::Retag(const std::string& pool, const std::vector<std::string>&
     live.second -= std::min(live.second, record.bytes);
     // The new class and its order are made first, if they are new.
     Class& new_class = pools_[pool_index].classes[tag];
-    RelinkLocked(&old_class, &*it, &new_class.orders[it->second.backend_id]);
+    RelinkLocked(&old_class, &*it,
+                 &(record.leaving ? new_class.leaving : new_class.orders)[it->second.backend_id]);
     record.pool = pool_index;
     record.tag = tag;
     auto& joined = new_class.stats.live[TierTypeName(record.tier)];
@@ -562,8 +620,9 @@ void PoolRules::OnAccess(PoolPlacedKey* key, bool read, uint64_t bytes, TierType
   record.last_ns = now;
   // The same entry under a new number, on the end of the order it is in: no
   // allocation, and the entry goes on naming the key's node.
-  auto order = cls.orders.find(key->second.backend_id);
-  assert(order != cls.orders.end());
+  auto& held = record.leaving ? cls.leaving : cls.orders;
+  auto order = held.find(key->second.backend_id);
+  assert(order != held.end());
   auto entry = order->second.extract(record.place);
   entry.key() = ++uses_;
   record.place = order->second.insert(order->second.end(), std::move(entry));
@@ -649,114 +708,182 @@ double PoolRules::Weight(const PoolPlacedKey& key) const {
 }
 
 void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers,
-                             uint64_t need_bytes,
+                             uint64_t need_bytes, uint64_t medium_keys,
                              const std::function<bool(const std::string&)>* can_leave) {
   if (offers == nullptr || offers->empty()) return;
   for (const auto& offer : *offers) {
     if (offer.idle_ms < 0) return;  // this medium keeps no idle times: its order stands
   }
-  // Everything the medium did not offer is at most this idle, so an unweighted
-  // key outside the window cannot outrank a candidate scoring above it.
-  const double cut = complete ? 0.0 : static_cast<double>(offers->back().idle_ms);
+  // Every record this looks at is a visit: an offer of the window, a class, a key of a
+  // class's order.  kWeighedKeysPerHold of them to a hold of the pool's lock; then the lock
+  // is let go and taken again, and nothing below keeps an iterator across that: a class
+  // is found again by its pool and tag, and its next key by the number of the one before.
+  std::unique_lock<std::mutex> lock(*lock_);
+  uint64_t visits = 0;
+  const auto visit = [&] {
+    ++visits_;
+    if (++visits < kWeighedKeysPerHold) return;
+    most_weighed_in_a_hold_ = std::max(most_weighed_in_a_hold_, visits);
+    visits = 0;
+    lock.unlock();
+    lock.lock();
+  };
+  // Every class once, whatever is added or goes while the lock is free in between.
+  const auto each_class = [&](const auto& fn) {
+    size_t pool = 0;
+    uint32_t after = 0;
+    bool started = false;
+    while (pool < pools_.size()) {
+      auto& classes = pools_[pool].classes;
+      auto at = started ? classes.upper_bound(after) : classes.begin();
+      if (at == classes.end()) {
+        ++pool;
+        started = false;
+        visit();  // a pool with no class left is a record looked at too
+        continue;
+      }
+      after = at->first;
+      started = true;
+      fn(pool, at->first, at->second);
+      visit();
+    }
+  };
+  // Everything the medium did not offer is at most this idle, so a key outside
+  // the window that ages no faster than `slowest_outside` cannot outrank a
+  // candidate scoring above the cut.  (The classes that age faster than 1 are
+  // collected from their own orders below.)  A key of no class ages at 1; with
+  // every key of the medium of a class, the heaviest of the classes that age at
+  // 1 or slower and hold keys there.  A table that slows every key alike then
+  // keeps every offer: scored against 1, a window of keys of one age kept none
+  // of them and doubled until it held the keys half as idle, half the medium.
+  double slowest_outside = 1.0;
+  if (!complete && medium_keys != UINT64_MAX) {
+    uint64_t classed = 0;
+    double heaviest = 0.0;
+    each_class([&](size_t pool, uint32_t tag, const Class& cls) {
+      uint64_t here = 0;
+      if (const auto order = cls.orders.find(backend_id); order != cls.orders.end()) {
+        here += order->second.size();
+      }
+      if (const auto order = cls.leaving.find(backend_id); order != cls.leaving.end()) {
+        here += order->second.size();
+      }
+      if (here == 0) return;
+      classed += here;
+      const double weight = pools_[pool].table.For(tag).weight;
+      if (weight <= 1.0) heaviest = std::max(heaviest, weight);
+    });
+    if (classed >= medium_keys && heaviest > 0.0) slowest_outside = heaviest;
+  }
+  const double cut = complete ? 0.0 : static_cast<double>(offers->back().idle_ms) * slowest_outside;
   const size_t limit = std::max<size_t>(offers->size(), 64);
   std::vector<std::pair<double, EvictionOffer>> scored;
   scored.reserve(offers->size() + limit);
   // Keys of fast-ageing classes that a complete window offered itself.
   std::unordered_set<std::string> offered_fast;
-  {
-    std::lock_guard<std::mutex> lock(*lock_);
-    offers_weighed_ += offers->size();
-    for (auto& offer : *offers) {
-      auto it = keys_->find(offer.key);
-      const double weight = it == keys_->end() ? 1.0 : Weight(*it);
-      const bool here = it != keys_->end() && it->second.backend_id == backend_id;
-      // On its way out of this medium already, and counted as such.
-      if (here && it->second.record != 0 && RecordAt(it->second.record).leaving) continue;
-      // Fast-ageing classes are collected from their own orders below.  An order
-      // holds the keys the pool reads from this medium; a copy this medium holds of
-      // a key read from another one (left by a promotion by copy, or waiting to be
-      // freed) is in no order here, so its offer stays, scored with the weight.
-      // Not so where the medium offered all it has: its offers are every key that
-      // can leave, and they leave the leased ones out, which a class's order does
-      // not.  Taken from the orders alone, a class whose coldest keys are leased
-      // handed the pass only keys it could not evict.  Its offers stay, and the
-      // orders do not add them a second time.
-      if (weight > 1.0 && here) {
-        if (!complete) continue;
-        offered_fast.insert(offer.key);
-      }
-      const double score = static_cast<double>(offer.idle_ms) * weight;
-      if (score >= cut) scored.emplace_back(score, std::move(offer));
-    }
-    const int64_t now = clock_();
-    // The fast-ageing classes' keys on this medium, the highest scores first
-    // whatever class they are of.  A class's order is coldest first, so its
-    // next key is its best: the best of the classes' next keys is taken until
-    // `limit` are.  (So many of EACH class would take as many keys of a small
-    // class as of a large one, and the large one, however heavy its weight,
-    // would be the one that stays.)
-    struct Next {
-      double score;
-      double idle_ms;
-      PoolKeyOrder::const_iterator at, end;
-      double weight;
-    };
-    const auto worse = [](const Next& a, const Next& b) { return a.score < b.score; };
-    std::vector<Next> heads;  // a heap, the highest score on top
-    const auto look = [&](PoolKeyOrder::const_iterator at, PoolKeyOrder::const_iterator end,
-                          double weight) {
-      // The keys that are leaving are at the cold end, where the pass took them
-      // from: passed over, and not among the keys weighed.
-      while (at != end && RecordAt(at->second->second.record).leaving) ++at;
-      if (at == end) return;
-      ++keys_weighed_;
-      const double idle_ms =
-          static_cast<double>(now - RecordAt(at->second->second.record).last_ns) / 1e6;
-      const double score = idle_ms * weight;
-      if (score < cut) return;  // coldest first: the rest of the class scores lower still
-      heads.push_back({score, idle_ms, at, end, weight});
-      std::push_heap(heads.begin(), heads.end(), worse);
-    };
-    for (auto& pool : pools_) {
-      for (auto& [tag, cls] : pool.classes) {
-        const double weight = pool.table.For(tag).weight;
-        if (weight <= 1.0) continue;
-        // The class's keys on this medium and no others.
-        auto order = cls.orders.find(backend_id);
-        if (order == cls.orders.end()) continue;
-        look(order->second.begin(), order->second.end(), weight);
-      }
-    }
-    const size_t of_window = scored.size();
-    uint64_t taken_bytes = 0;
-    // A key the medium would not offer now (a lookup has leased it) is passed over and not
-    // counted as handed: evicted it frees nothing, and demoted it is copied below and stays.
-    size_t taken = 0;
-    while ((taken < limit || taken_bytes < need_bytes) && !heads.empty()) {
-      std::pop_heap(heads.begin(), heads.end(), worse);
-      const Next best = heads.back();
-      heads.pop_back();
-      const PoolPlacedKey* key = best.at->second;
-      look(std::next(best.at), best.end, best.weight);
-      if (offered_fast.count(key->first) != 0) continue;  // scored with the window already
-      if (can_leave != nullptr && !(*can_leave)(key->first)) continue;
-      ++taken;
-      const uint64_t bytes = RecordAt(key->second.record).bytes;
-      taken_bytes += bytes;
-      scored.emplace_back(best.score,
-                          EvictionOffer{key->first, bytes, static_cast<int64_t>(best.idle_ms)});
-    }
-    // The pass uses the whole of what it is handed.  A key of the window that
-    // scores below a fast-ageing key left for the next fetch waits for it: it
-    // is not handed now.  Not so where the medium offered all it has: there
-    // nothing wider can be asked for, and the keys left behind may be ones a
-    // lookup has leased, which must not keep the others from leaving.
-    if (!complete && !heads.empty()) {
-      const double left = heads.front().score;  // the best of what was not taken
-      scored.erase(std::remove_if(scored.begin(), scored.begin() + of_window,
-                                  [left](const auto& entry) { return entry.first < left; }),
-                   scored.begin() + of_window);
-    }
+  // The window's offers.  A key that changes between two holds is one the pass's own
+  // evict call settles, as it does for what changes after this returns.
+  offers_weighed_ += offers->size();
+  for (auto& offer : *offers) {
+    auto it = keys_->find(offer.key);
+    const bool classed = it != keys_->end() && it->second.record != 0;
+    const double weight = it == keys_->end() ? 1.0 : Weight(*it);
+    const bool here = it != keys_->end() && it->second.backend_id == backend_id;
+    // On its way out of this medium already, and counted as such: a key of a class by
+    // its record, a key of no class by the pool's word (OnPlainLeaving).
+    const bool leaving = classed ? here && RecordAt(it->second.record).leaving
+                                 : !plain_leaving_.empty() && plain_leaving_.count(offer.key) != 0;
+    // Fast-ageing classes are collected from their own orders below.  An order
+    // holds the keys the pool reads from this medium; a copy this medium holds of
+    // a key read from another one (left by a promotion by copy, or waiting to be
+    // freed) is in no order here, so its offer stays, scored with the weight.
+    // Not so where the medium offered all it has: its offers are every key that
+    // can leave, and they leave the leased ones out, which a class's order does
+    // not.  Taken from the orders alone, a class whose coldest keys are leased
+    // handed the pass only keys it could not evict.  Its offers stay, and the
+    // orders do not add them a second time.
+    const bool from_order = !leaving && weight > 1.0 && here && !complete;
+    if (!leaving && weight > 1.0 && here && complete) offered_fast.insert(offer.key);
+    const double score = static_cast<double>(offer.idle_ms) * weight;
+    if (!leaving && !from_order && score >= cut) scored.emplace_back(score, std::move(offer));
+    visit();
+  }
+  const int64_t now = clock_();
+  // The fast-ageing classes' keys on this medium, the highest scores first
+  // whatever class they are of.  A class's order is coldest first, so its
+  // next key is its best: the best of the classes' next keys is taken until
+  // `limit` are.  (So many of EACH class would take as many keys of a small
+  // class as of a large one, and the large one, however heavy its weight,
+  // would be the one that stays.)  The keys that are leaving are in no order.
+  struct Next {
+    double score;
+    double idle_ms;
+    size_t pool;
+    uint32_t tag;
+    uint64_t use;  // the key's number in its class's order
+    double weight;
+    std::string key;
+    uint64_t bytes;
+  };
+  const auto worse = [](const Next& a, const Next& b) { return a.score < b.score; };
+  std::vector<Next> heads;  // a heap, the highest score on top
+  // The class's coldest key on this medium, or the next one after number `*after`.
+  const auto look = [&](size_t pool, uint32_t tag, double weight, const uint64_t* after) {
+    const auto cls = pools_[pool].classes.find(tag);
+    if (cls == pools_[pool].classes.end()) return;
+    const auto order = cls->second.orders.find(backend_id);
+    if (order == cls->second.orders.end()) return;
+    const auto at = after == nullptr ? order->second.begin() : order->second.upper_bound(*after);
+    if (at == order->second.end()) return;
+    ++keys_weighed_;
+    const PoolRuleRecord& record = RecordAt(at->second->second.record);
+    const double idle_ms = static_cast<double>(now - record.last_ns) / 1e6;
+    const double score = idle_ms * weight;
+    if (score < cut) return;  // coldest first: the rest of the class scores lower still
+    heads.push_back(
+        {score, idle_ms, pool, tag, at->first, weight, at->second->first, record.bytes});
+    std::push_heap(heads.begin(), heads.end(), worse);
+  };
+  each_class([&](size_t pool, uint32_t tag, const Class&) {
+    const double weight = pools_[pool].table.For(tag).weight;
+    if (weight > 1.0) look(pool, tag, weight, nullptr);
+  });
+  const size_t of_window = scored.size();
+  uint64_t taken_bytes = 0;
+  // A key the medium would not offer now (a lookup has leased it) is passed over and not
+  // counted as handed: evicted it frees nothing, and demoted it is copied below and stays.
+  // At most kWeighedKeysPerHold keys are looked at in one call, taken or passed over: the
+  // pass asks again for the rest.
+  size_t taken = 0;
+  for (size_t looked = 0; looked < kWeighedKeysPerHold &&
+                          (taken < limit || taken_bytes < need_bytes) && !heads.empty();
+       ++looked) {
+    std::pop_heap(heads.begin(), heads.end(), worse);
+    Next best = std::move(heads.back());
+    heads.pop_back();
+    look(best.pool, best.tag, best.weight, &best.use);
+    visit();
+    if (offered_fast.count(best.key) != 0) continue;  // scored with the window already
+    if (can_leave != nullptr && !(*can_leave)(best.key)) continue;
+    ++taken;
+    taken_bytes += best.bytes;
+    scored.emplace_back(best.score, EvictionOffer{std::move(best.key), best.bytes,
+                                                  static_cast<int64_t>(best.idle_ms)});
+  }
+  // The pass uses the whole of what it is handed.  A key of the window that
+  // scores below a fast-ageing key left for the next fetch waits for it: it
+  // is not handed now.  Not so where the medium offered all it has: there
+  // nothing wider can be asked for, and the keys left behind may be ones a
+  // lookup has leased, which must not keep the others from leaving.
+  const bool held_back = !complete && !heads.empty();
+  const double left = held_back ? heads.front().score : 0.0;  // the best of what was not taken
+  most_weighed_in_a_hold_ = std::max(most_weighed_in_a_hold_, visits);
+  lock.unlock();
+  // The lock is free: what was collected is this call's own.
+  if (held_back) {
+    scored.erase(std::remove_if(scored.begin(), scored.begin() + of_window,
+                                [left](const auto& entry) { return entry.first < left; }),
+                 scored.begin() + of_window);
   }
   // Sorted with the lock released: what was collected is this call's own.
   std::stable_sort(scored.begin(), scored.end(),
@@ -774,9 +901,11 @@ void PoolRules::ClearKeys() {
   dropped_.clear();
   dropped_fifo_.clear();
   leaving_bytes_.clear();
+  plain_leaving_.clear();
   for (auto& pool : pools_) {
     for (auto& [tag, cls] : pool.classes) {
       cls.orders.clear();
+      cls.leaving.clear();
       cls.stats.live.clear();
     }
   }

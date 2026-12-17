@@ -248,11 +248,17 @@ class PoolRules {
   // has already sent away.  The pass that asked uses all that comes back, in
   // this order.  The lock is held while the offers are scored and the classes'
   // orders are read, and released before they are sorted.
+  // `medium_keys`: how many keys the medium holds, where its caller knows.  With every one
+  // of them of a class (as many as the classes' orders hold there), no key the medium did
+  // not offer ages faster than the heaviest slow-ageing class on it, and an offer is kept
+  // against that: a table that slows every key down alike leaves the medium's order as it is
+  // and its window as wide.  Not told, or with keys of no class there, a key outside the
+  // window may age at 1.
   // `can_leave`: whether the medium would offer a key now.  Asked of every key taken from
   // a class's order (the medium did not offer those): one it holds a lease on is passed
   // over, and is not counted towards what the pass was handed.  Not given: none is asked.
   void ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers,
-                    uint64_t need_bytes = 0,
+                    uint64_t need_bytes = 0, uint64_t medium_keys = UINT64_MAX,
                     const std::function<bool(const std::string&)>* can_leave = nullptr);
   // The bytes on `backend_id` of the keys that are leaving it.  Takes the lock.
   uint64_t LeavingBytes(uint32_t backend_id) const;
@@ -260,6 +266,12 @@ class PoolRules {
   bool IsLeaving(const std::string& key) const;
   // The same with the pool's lock held already.
   bool IsLeavingLocked(const std::string& key) const;
+  // The same for a key of no class, which has no record to say it: its demotion off
+  // `backend_id` was queued for `bytes` (OnPlainLeaving), or is over, whatever became of
+  // it (OnPlainLeft).  Until then ApplyWeights passes the key over, LeavingBytes counts
+  // it and IsLeaving answers for it, as for a key of a class.  The pool's lock is held.
+  void OnPlainLeaving(const std::string& key, uint32_t backend_id, uint64_t bytes);
+  void OnPlainLeft(const std::string& key);
 
   // True once any pool was named, by a table or by a put; lets the hot path
   // skip work that only classes need.  No lock.
@@ -330,6 +342,10 @@ class PoolRules {
   uint64_t KeysWeighedForTest() const;
   // The offers of the medium's windows that ApplyWeights has looked up so far.
   uint64_t OffersWeighedForTest() const;
+  // The most keys one hold of the lock looked up or collected in ApplyWeights.
+  uint64_t MostWeighedInAHoldForTest() const;
+  // Every record ApplyWeights has looked at so far: offers, pools, classes, keys.
+  uint64_t VisitsForTest() const;
 
  private:
   struct ClassStats {
@@ -361,6 +377,12 @@ class PoolRules {
     // amortized O(1).  No order is kept empty.  An order holds no copy of a
     // key: it points at the key's node in the pool's table.
     std::map<uint32_t, PoolKeyOrder> orders;
+    // The class's keys that are leaving a medium (OnLeaving), by the medium, under the
+    // numbers they had in `orders`: taken out of it while their demotion is queued and
+    // put back where they were if it ends without having moved them.  ApplyWeights reads
+    // `orders` alone, so it never steps over the keys a pass has already sent away,
+    // however many they are.
+    std::map<uint32_t, PoolKeyOrder> leaving;
   };
   struct Pool {
     std::string name;
@@ -418,10 +440,14 @@ class PoolRules {
   // The number of the last store or access (PoolKeyOrder).  64 bits: a billion uses
   // a second would take 584 years to wrap it.
   uint64_t uses_ = 0;
-  uint64_t keys_weighed_ = 0;    // KeysWeighedForTest
-  uint64_t offers_weighed_ = 0;  // OffersWeighedForTest
+  uint64_t keys_weighed_ = 0;            // KeysWeighedForTest
+  uint64_t offers_weighed_ = 0;          // OffersWeighedForTest
+  uint64_t most_weighed_in_a_hold_ = 0;  // MostWeighedInAHoldForTest
+  uint64_t visits_ = 0;                  // VisitsForTest
   // Backend id -> the bytes of its keys that are leaving it (OnLeaving).
   std::map<uint32_t, uint64_t> leaving_bytes_;
+  // The keys of no class that are leaving: key -> (the medium, the bytes counted).
+  std::unordered_map<std::string, std::pair<uint32_t, uint64_t>> plain_leaving_;
   // The record's key is leaving no more, whatever ended it.
   void LeftLocked(PoolRuleRecord* record, uint32_t backend_id);
 };

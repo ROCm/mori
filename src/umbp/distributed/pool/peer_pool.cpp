@@ -600,6 +600,7 @@ void PeerPool::TransitionWorkerLoop() {
       // where it was (not run, or failed for good without dropping it): the key
       // is a candidate again.  A move and a drop have said so themselves.
       if (job.evict && !retry) {
+        rules_.OnPlainLeft(job.key);  // a key of no class: its demotion is over
         auto placement = placements_.find(job.key);
         if (placement != placements_.end() &&
             placement->second.backend_id == job.source_backend_id) {
@@ -1785,7 +1786,12 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
       // and is not handed the key again while the copy is made.
       auto placement = placements_.find(requests[index].key);
       if (placement != placements_.end() && placement->second.backend_id == source_id) {
-        rules_.OnLeaving(&*placement, true);
+        if (placement->second.record != 0) {
+          rules_.OnLeaving(&*placement, true);
+        } else {
+          // A key of no class has no record to say it: told by its name.
+          rules_.OnPlainLeaving(requests[index].key, source_id, requests[index].bytes);
+        }
       }
     } else if (TransitionQueued(requests[index].key)) {
       // Another job will move it; deleting the source could lose the key.
@@ -2095,7 +2101,7 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
       }
       taken += offer.bytes;
       offered_bytes.push_back(offer.bytes);
-      requests.push_back(PoolEvictRequest{offer.key, tier, backend_id});
+      requests.push_back(PoolEvictRequest{offer.key, tier, backend_id, offer.bytes});
     }
     const auto results = Evict(requests, PoolEvictMode::kReclaim);
     bool progressed = false;
@@ -2172,7 +2178,7 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
         return backend->CanEvictNow(key);
       };
       rules_.ApplyWeights(backend_id, exhausted, &offers, covered < budget ? budget - covered : 0,
-                          &can_leave);
+                          backend->OwnedKeyCount(), &can_leave);
     }
     offers.erase(std::remove_if(offers.begin(), offers.end(),
                                 [&](const EvictionOffer& o) { return settled.count(o.key) != 0; }),
