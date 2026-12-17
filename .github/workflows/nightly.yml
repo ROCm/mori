@@ -559,6 +559,7 @@ jobs:
       IMAGE: rocm/mori:ci-py${{ matrix.python }}
       # Multiplexed for the same reason as ci.yml's internode-env: node2's sshd can
       # deny a new connection, so only the first one, retried below, is checked.
+      # Backgrounded ssh gets its own pipe, also as there.
       SSH_OPTS: -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ControlMaster=auto -o ControlPath=/tmp/mori-ci-ssh-%C -o ControlPersist=30m
       NODE1_HOST: ${{ matrix.node1_host }}
       NODE2_HOST: ${{ matrix.node2_host }}
@@ -744,7 +745,7 @@ jobs:
             --num-qp-per-transfer 8 --num-worker-threads 8
             --num-initiator-dev 8 --num-target-dev 8
           )
-          ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" &
+          ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" < /dev/null > >(cat) 2>&1 &
           $CT exec $CONTAINER bash $SCRIPT \
             --rank 0 --master-addr $NODE1_HOST --master-port $PORT \
             --ifname $NODE1_IFNAME \
@@ -775,7 +776,7 @@ jobs:
             --num-qp-per-transfer 8 --num-worker-threads 8
             --num-initiator-dev 8 --num-target-dev 8
           )
-          ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" &
+          ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" < /dev/null > >(cat) 2>&1 &
           $CT exec $CONTAINER bash $SCRIPT \
             --rank 0 --master-addr $NODE1_HOST --master-port $PORT \
             --ifname $NODE1_IFNAME \
@@ -806,7 +807,7 @@ jobs:
             --num-qp-per-transfer 2 --num-worker-threads 2
             --num-initiator-dev 8 --num-target-dev 8
           )
-          ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" &
+          ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" < /dev/null > >(cat) 2>&1 &
           $CT exec -e MORI_PERF_OUT= $CONTAINER bash $SCRIPT \
             --rank 0 --master-addr $NODE1_HOST --master-port $PORT \
             --ifname $NODE1_IFNAME \
@@ -831,7 +832,7 @@ jobs:
                 --ifname $NODE2_IFNAME
                 --cmd bench --kernel-type $KERNEL --max-tokens $TOKENS
               )
-              ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" &
+              ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" < /dev/null > >(cat) 2>&1 &
               $CT exec -e MORI_INTERNODE_TIMEOUT=600 -e MORI_EP_LAUNCH_CONFIG_MODE=AUTO $CONTAINER bash $SCRIPT \
                 --rank 0 --master-addr $NODE1_HOST --master-port $PORT \
                 --ifname $NODE1_IFNAME \
@@ -848,7 +849,7 @@ jobs:
                   --ifname $NODE2_IFNAME
                   --cmd bench --kernel-type $KERNEL --max-tokens $TOKENS
                 )
-                ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" &
+                ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" < /dev/null > >(cat) 2>&1 &
                 $CT exec -e MORI_INTERNODE_TIMEOUT=600 -e MORI_EP_LAUNCH_CONFIG_MODE=AUTO \
                   -e MORI_EP_DISABLE_RDMA_ATOMICS=1 $CONTAINER bash $SCRIPT \
                   --rank 0 --master-addr $NODE1_HOST --master-port $PORT \
@@ -874,7 +875,7 @@ jobs:
                 --ifname $NODE2_IFNAME
                 --cmd stress --kernel-type $KERNEL --max-tokens $TOKENS
               )
-              ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" &
+              ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" < /dev/null > >(cat) 2>&1 &
               $CT exec -e MORI_INTERNODE_TIMEOUT=600 $CONTAINER bash $SCRIPT \
                 --rank 0 --master-addr $NODE1_HOST --master-port $PORT \
                 --ifname $NODE1_IFNAME \
@@ -900,7 +901,7 @@ jobs:
               --cmd test --kernel-type async_ll
               --quant-type none --dtype bf16 --max-tokens $TOKENS
             )
-            ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" &
+            ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" < /dev/null > >(cat) 2>&1 &
             $CT exec \
               -e GPU_PER_NODE=8 \
               -e MORI_ENABLE_SDMA=1 \
@@ -937,7 +938,7 @@ jobs:
               --cmd test --kernel-type $KERNEL --quant-type none --dtype bf16
               --max-tokens $TOKENS --num-qp 8 $EXTRA
             )
-            ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" &
+            ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" < /dev/null > >(cat) 2>&1 &
             NODE2_PID=$!
             $CT exec -e MORI_INTERNODE_TIMEOUT=900 $CONTAINER bash $SCRIPT \
               --rank 0 --master-addr $NODE1_HOST --master-port $PORT \
@@ -965,7 +966,7 @@ jobs:
               --ifname $NODE2_IFNAME --entry $ENTRY
               --cmd $ARGS --dtype bf16 --num-qp 8
             )
-            ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" &
+            ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" < /dev/null > >(cat) 2>&1 &
             NODE2_PID=$!
             $CT exec -e MORI_INTERNODE_TIMEOUT=900 $CONTAINER bash $SCRIPT \
               --rank 0 --master-addr $NODE1_HOST --master-port $PORT \

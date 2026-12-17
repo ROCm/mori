@@ -880,6 +880,7 @@ jobs:
       GPU_ARCHS: ${{ matrix.gpu_archs }}
       # Multiplexed for the same reason as ci.yml's internode-env: node2's sshd can
       # deny a new connection, so only the first one, retried below, is checked.
+      # Backgrounded ssh gets its own pipe, also as there.
       SSH_OPTS: -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ControlMaster=auto -o ControlPath=/tmp/mori-ci-ssh-%C -o ControlPersist=30m
       NODE1_HOST: ${{ matrix.node1_host }}
       NODE2_HOST: ${{ matrix.node2_host }}
@@ -1034,7 +1035,7 @@ jobs:
               --cmd test --kernel-type $KERNEL --quant-type none --dtype bf16
               --max-tokens $TOKENS $EXTRA
             )
-            ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" &
+            ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" < /dev/null > >(cat) 2>&1 &
             NODE2_PID=$!
             $CT exec -e MORI_INTERNODE_TIMEOUT=900 $CONTAINER bash $SCRIPT \
               --rank 0 --master-addr $NODE1_HOST --master-port $PORT \
@@ -1067,7 +1068,7 @@ jobs:
               --ifname $NODE2_IFNAME --entry $ENTRY
               --cmd bench --kernel-type v2 --dtype bf16 --max-tokens $TOKENS --num-qp 8
             )
-            ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" &
+            ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" < /dev/null > >(cat) 2>&1 &
             NODE2_PID=$!
             $CT exec -e MORI_INTERNODE_TIMEOUT=900 $CONTAINER bash $SCRIPT \
               --rank 0 --master-addr $NODE1_HOST --master-port $PORT \
@@ -1098,7 +1099,7 @@ jobs:
             --ifname $NODE2_IFNAME --entry $ENTRY
             --cmd stress --rounds 2000 --kernel-type auto --dtype bf16 --max-tokens 4096 --num-qp 8
           )
-          ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" &
+          ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" < /dev/null > >(cat) 2>&1 &
           NODE2_PID=$!
           $CT exec -e MORI_INTERNODE_TIMEOUT=900 $CONTAINER bash $SCRIPT \
             --rank 0 --master-addr $NODE1_HOST --master-port $PORT \
