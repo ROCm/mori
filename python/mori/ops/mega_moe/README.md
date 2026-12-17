@@ -134,13 +134,15 @@ queue.
 - gfx950 only. 2 to 8 ranks in one node (one LSA domain). Measured on 8.
 - At most 64 experts per rank. `topk` up to 16. `hidden` and `inter` must be
   multiples of 256.
-- `m_max` is limited by GEMM1's LDS table at 128-row tiles. The constructor
-  raises `ValueError` beyond that limit. For top-6: flash up to 8192, v4_pro
-  up to 16384.
+- `m_max` is at most 32768. GEMM1's tile scheduler keeps one word per M tile
+  of the receive capacity in the comm workgroup's LDS pool (128 KB at 128-row
+  tiles; that workgroup runs no tile). For top-6 on 8 ranks it fits up to
+  32768 for flash and v4_pro (tested to 16384); the constructor raises
+  `ValueError` where it does not fit.
 - Small calls on a large `m_max` cost more: some per-call work scales with the
-  capacity, and if 64-row tiles of the capacity do not fit GEMM1's LDS table,
-  small calls use 128-row tiles too. Size `m_max` to the largest batch you
-  serve.
+  capacity, and if 64-row tiles of the capacity do not fit the scheduler's
+  table (top-6 on 8 ranks: above 16384), small calls use 128-row tiles too.
+  Size `m_max` to the largest batch you serve.
 - The return is always fp8 1x32. aiter's default returns bf16 below a capacity
   of 1024 tokens per rank. In that range the outputs differ from aiter's
   default by the fp8 rounding of the expert rows (relL2 about 2.7e-2).
@@ -195,6 +197,7 @@ median of 30 graph replays, 5 interleaved rounds:
   - one instance, token counts 1, 128, 777, 1024 and 4096;
   - graph replay with fresh inputs;
   - back-to-back calls with a late rank and a different token count per rank;
+  - 16384 tokens per rank at `m_max=16384`;
   - the self-test;
   - what the constructor refuses, with SDMA on and off.
 
