@@ -323,6 +323,7 @@ class PageBackend : public MediumBackend {
   // TrackEvictionOrder().  Candidates skip what Evict() would refuse.
   void TrackEvictionOrder() override;
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override;
+  bool CanEvictNow(const std::string& key) override;
 
   // Moves held keys to the recent end of the order, as a read would, without
   // the read's lease.  0 until TrackEvictionOrder().

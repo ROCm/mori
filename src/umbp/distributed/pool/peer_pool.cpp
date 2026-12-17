@@ -676,6 +676,17 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
         out[i].allocation.outcome = AllocateOutcome::kSuccessAlreadyExists;
         continue;
       }
+      // The medium the entry names holds the key no more.  A move that has
+      // copied it and removed its source has not finished yet: the key is on
+      // the target.  Repointed, as RepairAfterDropLocked does, it keeps its
+      // record (its class and label); forgotten and placed again it had none.
+      const uint32_t moved_to = FindOwnerLocked(requests[i].key);
+      if (moved_to != BackendRegistry::kMaxBackends) {
+        PlaceLocked(existing, requests[i].key, moved_to);
+        out[i].backend_id = moved_to;
+        out[i].allocation.outcome = AllocateOutcome::kSuccessAlreadyExists;
+        continue;
+      }
       ForgetLocked(existing);
     }
     auto pending = pending_keys_.find(requests[i].key);
@@ -1712,7 +1723,10 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
     // which is the same contract as a read lease delaying a source delete, and
     // it keeps a discard from racing a target commit that would resurrect it.
     if (migrating_keys_.count(request.key) != 0) {
-      if (mode == PoolEvictMode::kReclaim) out[i].outcome = PoolEvictOutcome::kInFlight;
+      if (mode == PoolEvictMode::kReclaim) {
+        out[i].outcome = PoolEvictOutcome::kInFlight;
+        out[i].counted_leaving = rules_.IsLeavingLocked(request.key);
+      }
       continue;
     }
     // A discard drops every copy, ignoring scope.
@@ -1776,6 +1790,7 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
     } else if (TransitionQueued(requests[index].key)) {
       // Another job will move it; deleting the source could lose the key.
       out[index].outcome = PoolEvictOutcome::kInFlight;
+      out[index].counted_leaving = rules_.IsLeavingLocked(requests[index].key);
     }
   }
   if (drops.empty()) return out;
@@ -2060,7 +2075,12 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
 
   // Evicts the coldest of offers[*next...] the budget still needs, at most one
   // batch.  False if none of them freed or moved anything.
-  const auto evict_some = [&](const std::vector<EvictionOffer>& offers, size_t* next) {
+  // `named`: the keys come from a ranking (the master's, a pool's), not from this medium:
+  // each is asked of the medium first.  A key it holds a lease on frees nothing when it is
+  // evicted, and over a tier below it is copied down, stays here until its lease ends and
+  // was credited all the same; a key the medium no longer holds is passed over as before.
+  const auto evict_some = [&](const std::vector<EvictionOffer>& offers, size_t* next,
+                              bool named = false) {
     std::vector<PoolEvictRequest> requests;
     std::vector<uint64_t> offered_bytes;
     uint64_t taken = 0;
@@ -2069,6 +2089,10 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
       if (requests.size() >= kLocalEvictBatch) break;
       if (!requests.empty() && covered + taken >= budget) break;
       if (settled.count(offer.key) != 0) continue;
+      if (named && !backend->CanEvictNow(offer.key)) {
+        settled.insert(offer.key);  // not asked again in this pass
+        continue;
+      }
       taken += offer.bytes;
       offered_bytes.push_back(offer.bytes);
       requests.push_back(PoolEvictRequest{offer.key, tier, backend_id});
@@ -2081,9 +2105,15 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
         case PoolEvictOutcome::kFreed:
         case PoolEvictOutcome::kDemotionQueued:
           ++evicted_keys;
-          [[fallthrough]];
-        case PoolEvictOutcome::kInFlight:
           covered += offered_bytes[i];  // capacity units, as offered
+          progressed = true;
+          break;
+        case PoolEvictOutcome::kInFlight:
+          // Under weighted rules the keys that are leaving were covered before
+          // the pass began (LeavingBytes): one of them named again, by a
+          // ranking, is not covered twice.  A key with no record is not among
+          // them and is counted here.
+          if (!weighted || !results[i].counted_leaving) covered += offered_bytes[i];
           progressed = true;
           break;
         case PoolEvictOutcome::kNone:
@@ -2108,16 +2138,23 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   size_t ranked_next = 0;
   size_t master_keys = 0;
   size_t window = kLocalEvictBatch;
+  // A whole answer that covered nothing (its keys gone, or all on their way
+  // already): the ranking is not asked again in this pass, which would be
+  // handed the same answer for as long as those keys are in flight.
+  bool ranking_spent = false;
+  uint64_t covered_at_answer = covered;
   while (covered < budget && !drained()) {
     if (stopping()) break;
-    if (!ranked.has_value() || ranked_next >= ranked->size()) {
+    if (!ranking_spent && (!ranked.has_value() || ranked_next >= ranked->size())) {
       ranked = ranked_for(budget - covered, std::chrono::milliseconds(0));
       ranked_next = 0;
+      covered_at_answer = covered;
     }
-    if (ranked.has_value() && ranked_next < ranked->size()) {
+    if (!ranking_spent && ranked.has_value() && ranked_next < ranked->size()) {
       const size_t before = evicted_keys;
-      evict_some(*ranked, &ranked_next);  // stale entries just yield kNone
+      evict_some(*ranked, &ranked_next, /*named=*/true);  // stale entries just yield kNone
       master_keys += evicted_keys - before;
+      if (ranked_next >= ranked->size() && covered == covered_at_answer) ranking_spent = true;
       continue;
     }
     auto offers = backend->EvictionCandidates(window);
@@ -2126,7 +2163,16 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
     // time x weight, not the medium's plain recency.  A medium that owns its
     // order (segments) keeps it.
     if (weighted) {
-      rules_.ApplyWeights(backend_id, exhausted, &offers, covered < budget ? budget - covered : 0);
+      // The keys the rules add from the classes' orders are ones the medium did not
+      // offer, and it leaves out the keys a lookup has leased.  Those are asked of the
+      // medium first: evicted they free nothing, and over a tier below they are copied
+      // down and stay where they are until their lease ends, counted as covered all the
+      // same.  (Whether the window is all the medium has or its coldest 64.)
+      const std::function<bool(const std::string&)> can_leave = [backend](const std::string& key) {
+        return backend->CanEvictNow(key);
+      };
+      rules_.ApplyWeights(backend_id, exhausted, &offers, covered < budget ? budget - covered : 0,
+                          &can_leave);
     }
     offers.erase(std::remove_if(offers.begin(), offers.end(),
                                 [&](const EvictionOffer& o) { return settled.count(o.key) != 0; }),

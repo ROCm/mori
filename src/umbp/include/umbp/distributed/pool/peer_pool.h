@@ -115,6 +115,10 @@ struct PoolEvictResult {
   std::string key;
   uint64_t bytes_freed = 0;  // by the time Evict returned; 0 for a queued demotion
   PoolEvictOutcome outcome = PoolEvictOutcome::kNone;
+  // kInFlight: the key was counted among the keys that are leaving when this was
+  // answered (PoolRules::LeavingBytes had its bytes), read in the same hold of the
+  // pool's lock, so a move that lands right after cannot change the answer.
+  bool counted_leaving = false;
 };
 
 // Why a key is being removed. A tiered pool answers the two intents

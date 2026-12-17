@@ -30,6 +30,7 @@
 #include <cmath>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 #include <utility>
 
 namespace mori::umbp {
@@ -264,6 +265,17 @@ void PoolRules::OnLeaving(PoolPlacedKey* key, bool leaving) {
     record.leaving = true;
     leaving_bytes_[key->second.backend_id] += record.bytes;
   }
+}
+
+bool PoolRules::IsLeaving(const std::string& key) const {
+  std::lock_guard<std::mutex> lock(*lock_);
+  return IsLeavingLocked(key);
+}
+
+bool PoolRules::IsLeavingLocked(const std::string& key) const {
+  const auto it = keys_->find(key);
+  if (it != keys_->end() && it->second.record != 0) return RecordAt(it->second.record).leaving;
+  return false;  // a key of no class has no record to say it
 }
 
 uint64_t PoolRules::LeavingBytes(uint32_t backend_id) const {
@@ -637,7 +649,8 @@ double PoolRules::Weight(const PoolPlacedKey& key) const {
 }
 
 void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers,
-                             uint64_t need_bytes) {
+                             uint64_t need_bytes,
+                             const std::function<bool(const std::string&)>* can_leave) {
   if (offers == nullptr || offers->empty()) return;
   for (const auto& offer : *offers) {
     if (offer.idle_ms < 0) return;  // this medium keeps no idle times: its order stands
@@ -648,6 +661,8 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
   const size_t limit = std::max<size_t>(offers->size(), 64);
   std::vector<std::pair<double, EvictionOffer>> scored;
   scored.reserve(offers->size() + limit);
+  // Keys of fast-ageing classes that a complete window offered itself.
+  std::unordered_set<std::string> offered_fast;
   {
     std::lock_guard<std::mutex> lock(*lock_);
     offers_weighed_ += offers->size();
@@ -661,7 +676,15 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
       // holds the keys the pool reads from this medium; a copy this medium holds of
       // a key read from another one (left by a promotion by copy, or waiting to be
       // freed) is in no order here, so its offer stays, scored with the weight.
-      if (weight > 1.0 && here) continue;
+      // Not so where the medium offered all it has: its offers are every key that
+      // can leave, and they leave the leased ones out, which a class's order does
+      // not.  Taken from the orders alone, a class whose coldest keys are leased
+      // handed the pass only keys it could not evict.  Its offers stay, and the
+      // orders do not add them a second time.
+      if (weight > 1.0 && here) {
+        if (!complete) continue;
+        offered_fast.insert(offer.key);
+      }
       const double score = static_cast<double>(offer.idle_ms) * weight;
       if (score >= cut) scored.emplace_back(score, std::move(offer));
     }
@@ -706,16 +729,22 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
     }
     const size_t of_window = scored.size();
     uint64_t taken_bytes = 0;
-    for (size_t taken = 0; (taken < limit || taken_bytes < need_bytes) && !heads.empty(); ++taken) {
+    // A key the medium would not offer now (a lookup has leased it) is passed over and not
+    // counted as handed: evicted it frees nothing, and demoted it is copied below and stays.
+    size_t taken = 0;
+    while ((taken < limit || taken_bytes < need_bytes) && !heads.empty()) {
       std::pop_heap(heads.begin(), heads.end(), worse);
       const Next best = heads.back();
       heads.pop_back();
       const PoolPlacedKey* key = best.at->second;
+      look(std::next(best.at), best.end, best.weight);
+      if (offered_fast.count(key->first) != 0) continue;  // scored with the window already
+      if (can_leave != nullptr && !(*can_leave)(key->first)) continue;
+      ++taken;
       const uint64_t bytes = RecordAt(key->second.record).bytes;
       taken_bytes += bytes;
       scored.emplace_back(best.score,
                           EvictionOffer{key->first, bytes, static_cast<int64_t>(best.idle_ms)});
-      look(std::next(best.at), best.end, best.weight);
     }
     // The pass uses the whole of what it is handed.  A key of the window that
     // scores below a fast-ageing key left for the next fetch waits for it: it

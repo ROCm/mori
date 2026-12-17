@@ -345,6 +345,11 @@ class MediumBackend : public MetricSource {
   // Up to `max_count` unprotected keys, coldest first, with the bytes each
   // frees.  Frees nothing; Evict() re-checks.  Empty if no order is kept.
   virtual std::vector<EvictionOffer> EvictionCandidates(size_t /*max_count*/) { return {}; }
+  // Whether EvictionCandidates would offer `key` now: it is held here and nothing keeps
+  // it (a read lease).  The pass asks it of a key it was not offered (one the pool's
+  // rules name from deeper in the medium): a leased key evicted frees nothing, and one
+  // demoted is copied below and stays here until its lease ends.
+  virtual bool CanEvictNow(const std::string& /*key*/) { return true; }
 
   // True when EvictionCandidates() is the only order that frees this medium's
   // space, so local eviction must not substitute the master's ranking.  The

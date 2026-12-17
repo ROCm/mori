@@ -3797,5 +3797,325 @@ TEST(PeerPoolLocalEviction, SettingWatermarksOnAPoolWithoutBackendsIsRefused) {
   EXPECT_FALSE(pool.SetEvictionWatermarks(TierType::UNKNOWN, 0.9, 0.8, &error, "x"));
 }
 
+// ---------------------------------------------------------------------------------------------
+// Review of 2026-12-17 on this head (cba31a1ef). Each test states what the store should do; the
+// ones that fail here reproduce a finding. Numbers are printed either way.
+
+// Finding 2. The medium has offered all it has (a complete window), and all of it is of a
+// fast-ageing class. Its offers leave leased keys out; the rules drop those offers and take the
+// class's own order instead, which has the leased keys in it, coldest first. With the 64
+// coldest leased and less than 64 keys to free, the pass is handed only keys it cannot evict.
+TEST(PeerPoolReview1217, F2LeasedLeadersOfAFastClassDoNotStallATierThatHasKeysToGive) {
+  for (const int leased : {63, 64}) {
+    setenv("UMBP_LOOKUP_LEASE_MS", "8000", 1);
+    LocalCopyEngine engine;
+    BackendRegistry registry;
+    RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 100,
+                        std::chrono::milliseconds(1));
+    PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+    unsetenv("UMBP_LOOKUP_LEASE_MS");
+    auto* dram = registry.Get("dram");
+    ASSERT_TRUE(pool.Rules().SetTableJson("state", R"({"rules": {"9": {"weight": 1000}}})"));
+    std::vector<std::string> leaders;
+    for (int i = 0; i < leased; ++i) {
+      leaders.push_back("lead" + std::to_string(i));
+      CommitClassed(&pool, leaders.back(), "state", 9);
+    }
+    EXPECT_EQ(pool.Lookup(leaders), std::vector<bool>(leaders.size(), true));  // leased, 8 s
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    // 30 more of the class, not leased: 14 of them have to go (to 80 of 100 pages).
+    for (int i = 0; i < 94 - leased; ++i)
+      CommitClassed(&pool, "free" + std::to_string(i), "state", 9);
+    ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.9, 0.8));
+    const bool drained =
+        WaitUntil([&] { return dram->OwnedKeyCount() <= 80; }, std::chrono::seconds(3));
+    const auto stats = pool.LocalEvictionStats();
+    std::cout << "[F2] " << leased << " coldest keys leased: owned " << dram->OwnedKeyCount()
+              << " after 3 s (80 wanted), rounds " << stats.rounds << ", stalled " << stats.stalled
+              << ", evicted " << stats.keys << std::endl;
+    EXPECT_TRUE(drained) << leased << " leased leaders: owned " << dram->OwnedKeyCount()
+                         << ", stalled " << stats.stalled;
+    for (const auto& key : leaders) EXPECT_TRUE(dram->Contains(key)) << key << " is leased";
+  }
+}
+
+// Codex's question: under weighted rules a pass starts with the bytes that are already on their
+// way counted as covered (LeavingBytes). A ranking from the master or an in-process source can
+// name those same keys; each is then answered "in flight" and its bytes are added again.
+TEST(PeerPoolReview1217, QueuedBytesNamedAgainByARankingAreNotCountedTwice) {
+  GatedEngine engine;  // copies to the lower tier are held: what is sent stays in flight
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 1000,
+                      std::chrono::milliseconds(1));
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 4000);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  auto* hot = registry.Get("hot");
+  const uint32_t hot_id = registry.BackendId(hot);
+  // Any weight other than 1 puts the pass on the weighted path; no key is of that class.
+  ASSERT_TRUE(pool.Rules().SetTableJson("kv", R"({"rules": {"99": {"weight": 2}}})"));
+  // The ranking names the tier's oldest keys, as a master ranking by recency does.
+  std::atomic<int> answers{0};
+  pool.SetEvictionCandidateSource(
+      [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+        ++answers;
+        std::vector<EvictionOffer> oldest;
+        for (int i = 0; i < 200; ++i) oldest.push_back({"k" + std::to_string(i), kHostPage});
+        return oldest;
+      },
+      /*in_process=*/true);
+  for (int i = 0; i < 600; ++i) CommitClassed(&pool, "k" + std::to_string(i), "kv", 0);
+  ASSERT_TRUE(pool.EnableLocalEviction(hot_id, 0.6, 0.5));
+  // 600 of 1,000 pages, low watermark 500: 100 keys are sent and held in flight.
+  ASSERT_TRUE(WaitUntil([&] { return pool.Rules().LeavingBytes(hot_id) >= 100 * kHostPage; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const uint64_t first = pool.Rules().LeavingBytes(hot_id) / kHostPage;
+  // 100 more keys: 700 held, 200 over. 100 are on their way; 100 more have to be sent.
+  for (int i = 600; i < 700; ++i) CommitClassed(&pool, "k" + std::to_string(i), "kv", 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  const uint64_t second = pool.Rules().LeavingBytes(hot_id) / kHostPage;
+  std::cout << "[queued twice] in flight after the first pass: " << first
+            << " keys; after 100 more puts: " << second << " keys (200 wanted); the ranking was "
+            << "asked " << answers.load() << " times" << std::endl;
+  // A weighted round waits until an eighth of the band between the watermarks is missing
+  // (12 of its 100 pages here), so the last few keys put may not have been sent yet.
+  EXPECT_GE(second + 13, 200u)
+      << "the keys in flight were counted again when the ranking named them";
+  engine.Release();
+}
+
+// Finding 3. A move has copied the key to the lower tier and removed the upper copy; it has not
+// finished (the placement still names the upper tier). A put of the same key in that moment finds
+// the placement stale, forgets it with its record, and places the key again from the medium that
+// holds it, with no record: the key is still stored, and its class and its label are gone.
+TEST(PeerPoolReview1217, F3APutBetweenAMovesCopyAndItsFinishKeepsTheKeysClassAndLabel) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 8,
+                      std::chrono::milliseconds(1));
+  auto* cold = RegisterParkingBackend(&registry, &engine, "cold", TierType::SSD);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  auto request = ClassedRequest("k", "state", 1);
+  request.rule_label = 42;
+  const auto first = pool.BatchAllocate({request}).front();
+  ASSERT_EQ(first.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+  ASSERT_TRUE(
+      pool.BatchCommit({PoolCommitRequest{{first.backend_id, first.allocation.slot_id}, "k"}})
+          .front()
+          .commit.success);
+  const uint32_t hot_id = registry.BackendId(registry.Get("hot"));
+
+  cold->Arm(ParkingBackend::At::kAfterMigrationRelease);
+  pool.Evict({PoolEvictRequest{"k", TierType::DRAM, hot_id}}, PoolEvictMode::kReclaim);
+  ASSERT_TRUE(cold->WaitUntilParked());  // the bytes are on cold, hot's copy is evicted
+  // Its writer puts the key again, naming the same class and label.
+  const auto again = pool.BatchAllocate({request}).front();
+  cold->Release();
+  ASSERT_TRUE(WaitUntil([&] { return pool.TransitionMetrics().succeeded == 1; }));
+
+  EXPECT_EQ(again.allocation.outcome, AllocateOutcome::kSuccessAlreadyExists);
+  const std::string state = pool.Rules().StateJson();
+  PoolObjectPage page;
+  do {
+    pool.Rules().ListObjects(page.cursor, page.epoch, 1000, 1000000, &page);
+  } while (!page.done);
+  const size_t listed = page.records.size() / sizeof(PoolObjectRecord);
+  PoolObjectRecord record{};
+  if (listed == 1) std::memcpy(&record, page.records.data(), sizeof(record));
+  std::cout << "[F3] after the put: class state.1 live on SSD "
+            << ClassNumber(state, "state", "1", {"live", "SSD", "keys"}) << " keys, dropped "
+            << ClassNumber(state, "state", "1", {"dropped"}) << ", demoted "
+            << ClassNumber(state, "state", "1", {"demoted"}) << "; objects listed " << listed
+            << (listed == 1 ? ", label " + std::to_string(record.label) : std::string())
+            << "; the key is on " << (registry.Get("cold")->Contains("k") ? "cold" : "no medium")
+            << std::endl;
+  EXPECT_TRUE(registry.Get("cold")->Contains("k"));
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "keys"}), 1) << state;
+  EXPECT_LE(ClassNumber(state, "state", "1", {"dropped"}), 0) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"demoted"}), 1) << state;
+  ASSERT_EQ(listed, 1u) << "the stored key is not listed: it has no record";
+  EXPECT_EQ(record.label, 42u);
+  EXPECT_EQ(record.tag, 1u);
+}
+
+// Finding 2 again, with a tier below: the leased leaders stay, the others go DOWN. 94 of 100
+// pages, 14 keys to send, for several splits of leased and free keys: with 64 or more free keys
+// the medium's window is not all it has, and the rules name the class's coldest keys from its
+// order, the leased ones first. Sent down, a leased key is copied, stays where it is until its
+// lease ends, and was counted as covered.
+TEST(PeerPoolReview1217, R2CLeasedLeadersOverATierBelowDoNotHoldTheOthersUp) {
+  for (const auto& [leased, free_keys] :
+       std::vector<std::pair<int, int>>{{64, 30}, {31, 63}, {30, 64}, {29, 65}, {6, 88}}) {
+    setenv("UMBP_LOOKUP_LEASE_MS", "8000", 1);
+    LocalCopyEngine engine;
+    BackendRegistry registry;
+    RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 100,
+                        std::chrono::milliseconds(1));
+    RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 400);
+    auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+    ASSERT_TRUE(compiled.ok()) << compiled.error;
+    PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+    unsetenv("UMBP_LOOKUP_LEASE_MS");
+    auto* hot = registry.Get("hot");
+    auto* cold = registry.Get("cold");
+    ASSERT_TRUE(pool.Rules().SetTableJson("state", R"({"rules": {"9": {"weight": 1000}}})"));
+    std::vector<std::string> leaders;
+    for (int i = 0; i < leased; ++i) {
+      leaders.push_back("lead" + std::to_string(i));
+      CommitClassed(&pool, leaders.back(), "state", 9);
+    }
+    EXPECT_EQ(pool.Lookup(leaders), std::vector<bool>(leaders.size(), true));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    for (int i = 0; i < free_keys; ++i) {
+      CommitClassed(&pool, "free" + std::to_string(i), "state", 9);
+    }
+    ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(hot), 0.9, 0.8));
+    const bool drained =
+        WaitUntil([&] { return hot->OwnedKeyCount() <= 80; }, std::chrono::seconds(3));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto stats = pool.LocalEvictionStats();
+    size_t leased_copies = 0;
+    for (const auto& key : leaders) leased_copies += cold->Contains(key) ? 1 : 0;
+    std::cout << "[R2c] " << leased << " coldest keys leased, " << free_keys
+              << " free, a tier below: hot holds " << hot->OwnedKeyCount()
+              << " after 3 s (80 wanted), cold " << cold->OwnedKeyCount() << " (" << leased_copies
+              << " of them copies of leased keys), rounds " << stats.rounds << ", stalled "
+              << stats.stalled << ", moved down " << pool.TransitionMetrics().succeeded
+              << std::endl;
+    EXPECT_TRUE(drained) << leased << " leased: hot holds " << hot->OwnedKeyCount();
+    EXPECT_EQ(hot->OwnedKeyCount(), 80u) << leased << " leased";
+    EXPECT_EQ(cold->OwnedKeyCount(), 14u) << leased << " leased";
+    EXPECT_EQ(leased_copies, 0u) << leased << " leased";
+    for (const auto& key : leaders) EXPECT_TRUE(hot->Contains(key)) << key << " is leased";
+  }
+}
+
+// A ranking names keys that are on their way, and they land while the pass is at work. Whatever
+// the interleaving, the tier ends within one round share of its low watermark: the bytes of a key
+// are covered once, by the count of what is leaving or by its answer, and never by both.
+TEST(PeerPoolReview1217, R2DKeysThatLandWhileARankingNamesThemAreCoveredOnce) {
+  size_t worst = 0;
+  for (int trial = 0; trial < 20; ++trial) {
+    PacedEngine engine(std::chrono::microseconds(150 + 40 * (trial % 5)));
+    BackendRegistry registry;
+    RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 1000,
+                        std::chrono::milliseconds(1));
+    RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 4000);
+    auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+    ASSERT_TRUE(compiled.ok()) << compiled.error;
+    PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+    auto* hot = registry.Get("hot");
+    const uint32_t hot_id = registry.BackendId(hot);
+    ASSERT_TRUE(pool.Rules().SetTableJson("kv", R"({"rules": {"99": {"weight": 2}}})"));
+    std::atomic<int> put{0};
+    // The oldest 300 keys put so far, whatever has become of them: on their way, or landed.
+    pool.SetEvictionCandidateSource(
+        [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+          std::vector<EvictionOffer> oldest;
+          const int upto = std::min(put.load(), 300);
+          for (int i = 0; i < upto; ++i) oldest.push_back({"k" + std::to_string(i), kHostPage});
+          return oldest;
+        },
+        /*in_process=*/true);
+    ASSERT_TRUE(pool.EnableLocalEviction(hot_id, 0.6, 0.5));
+    // Half the keys with a class, half with none; the tier is taken to 800 of 1,000 pages while
+    // the copies below land at their own pace.
+    for (int i = 0; i < 800; ++i) {
+      const std::string key = "k" + std::to_string(i);
+      if (i % 2 == 0) {
+        CommitClassed(&pool, key, "kv", 0);
+      } else {
+        CommitKey(&pool, key);
+      }
+      ++put;
+      if (i % 50 == 49) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // 500 pages is the low watermark; a weighted round waits for 12 pages to be missing.
+    EXPECT_TRUE(WaitUntil([&] { return hot->OwnedKeyCount() <= 513; }, std::chrono::seconds(10)))
+        << "trial " << trial << ": hot holds " << hot->OwnedKeyCount() << ", on their way "
+        << pool.Rules().LeavingBytes(hot_id) / kHostPage;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    worst = std::max<size_t>(worst, hot->OwnedKeyCount());
+    EXPECT_GE(hot->OwnedKeyCount(), 440u) << "trial " << trial << ": sent far more than it had to";
+    EXPECT_EQ(pool.Rules().LeavingBytes(hot_id), 0u) << "trial " << trial;
+  }
+  std::cout << "[R2d] 20 trials: the fullest the tier was left at: " << worst
+            << " keys (low watermark 500, a round share 12)" << std::endl;
+}
+
+// Third round, the ranked path. A ranking (the master's, or a pool's own) names keys by its own
+// knowledge: here a key the medium no longer holds, eight keys that can leave (the NEWEST ones,
+// which the medium's own order would take last, so that it is the ranking that sent them), then
+// six that a lookup has leased. Sent down, the
+// leased ones were copied, stayed where they were and were credited: the tier ended at 86 of 80
+// wanted with six leased copies below. The ranking is asked again and again and gives the same
+// answer, also once its keys have moved.
+TEST(PeerPoolReview1217, R4ARankingThatNamesLeasedKeysDoesNotSendThemDown) {
+  for (const bool in_process : {true, false}) {
+    setenv("UMBP_LOOKUP_LEASE_MS", "8000", 1);
+    LocalCopyEngine engine;
+    BackendRegistry registry;
+    RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 100,
+                        std::chrono::milliseconds(1));
+    RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 400);
+    auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+    ASSERT_TRUE(compiled.ok()) << compiled.error;
+    PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+    unsetenv("UMBP_LOOKUP_LEASE_MS");
+    auto* hot = registry.Get("hot");
+    auto* cold = registry.Get("cold");
+    ASSERT_TRUE(pool.Rules().SetTableJson("state", R"({"rules": {"9": {"weight": 1000}}})"));
+    std::atomic<int> asked{0};
+    pool.SetEvictionCandidateSource(
+        [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+          ++asked;
+          std::vector<EvictionOffer> named;
+          named.push_back({"gone", kHostPage});
+          for (int i = 80; i < 88; ++i) named.push_back({"free" + std::to_string(i), kHostPage});
+          for (int i = 0; i < 6; ++i) named.push_back({"lead" + std::to_string(i), kHostPage});
+          return named;
+        },
+        in_process);
+    std::vector<std::string> leaders;
+    for (int i = 0; i < 6; ++i) {
+      leaders.push_back("lead" + std::to_string(i));
+      CommitClassed(&pool, leaders.back(), "state", 9);
+    }
+    EXPECT_EQ(pool.Lookup(leaders), std::vector<bool>(leaders.size(), true));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    for (int i = 0; i < 88; ++i) CommitClassed(&pool, "free" + std::to_string(i), "state", 9);
+    ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(hot), 0.9, 0.8));
+    const bool drained =
+        WaitUntil([&] { return hot->OwnedKeyCount() <= 80; }, std::chrono::seconds(3));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // more rounds, the same answer
+    size_t leased_copies = 0, named_moved = 0;
+    for (const auto& key : leaders) leased_copies += cold->Contains(key) ? 1 : 0;
+    for (int i = 80; i < 88; ++i) named_moved += cold->Contains("free" + std::to_string(i)) ? 1 : 0;
+    const size_t by_its_word = pool.LocalEvictionStats().master_keys;
+    std::cout << "[R4] a ranking " << (in_process ? "asked on the pass" : "asked of a master")
+              << " names a key that is gone, the 8 newest free keys and 6 leased ones: hot holds "
+              << hot->OwnedKeyCount() << " (80 wanted), cold " << cold->OwnedKeyCount() << " ("
+              << leased_copies << " copies of leased keys, " << named_moved
+              << " of the 8 named), the ranking was "
+              << "asked " << asked.load() << " times, " << by_its_word << " keys sent by its word"
+              << std::endl;
+    EXPECT_TRUE(drained) << "hot holds " << hot->OwnedKeyCount();
+    EXPECT_EQ(hot->OwnedKeyCount(), 80u);
+    EXPECT_EQ(cold->OwnedKeyCount(), 14u);
+    EXPECT_EQ(leased_copies, 0u);
+    for (const auto& key : leaders) EXPECT_TRUE(hot->Contains(key)) << key << " is leased";
+    // Where the ranking was at hand when the pass ran, its eight valid keys went by its word
+    // (the medium's own order takes the oldest keys and would have moved none of these), and
+    // only those: the key that is gone and the leased ones are not counted as sent.
+    if (in_process || by_its_word > 0) {
+      EXPECT_EQ(named_moved, 8u);
+      EXPECT_EQ(by_its_word, 8u);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace mori::umbp

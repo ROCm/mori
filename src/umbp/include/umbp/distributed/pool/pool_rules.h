@@ -248,10 +248,18 @@ class PoolRules {
   // has already sent away.  The pass that asked uses all that comes back, in
   // this order.  The lock is held while the offers are scored and the classes'
   // orders are read, and released before they are sorted.
+  // `can_leave`: whether the medium would offer a key now.  Asked of every key taken from
+  // a class's order (the medium did not offer those): one it holds a lease on is passed
+  // over, and is not counted towards what the pass was handed.  Not given: none is asked.
   void ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers,
-                    uint64_t need_bytes = 0);
+                    uint64_t need_bytes = 0,
+                    const std::function<bool(const std::string&)>* can_leave = nullptr);
   // The bytes on `backend_id` of the keys that are leaving it.  Takes the lock.
   uint64_t LeavingBytes(uint32_t backend_id) const;
+  // Whether `key` is one of them (so its bytes are in LeavingBytes).  Takes the lock.
+  bool IsLeaving(const std::string& key) const;
+  // The same with the pool's lock held already.
+  bool IsLeavingLocked(const std::string& key) const;
 
   // True once any pool was named, by a table or by a put; lets the hot path
   // skip work that only classes need.  No lock.

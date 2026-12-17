@@ -933,6 +933,13 @@ std::vector<EvictionOffer> PageBackend::EvictionCandidates(size_t max_count) {
   return out;
 }
 
+bool PageBackend::CanEvictNow(const std::string& key) {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  const auto it = owned_.find(key);
+  return it != owned_.end() &&
+         !HasActiveReadLeaseLocked(it->second, std::chrono::steady_clock::now());
+}
+
 size_t PageBackend::Touch(const std::vector<std::string>& keys) {
   if (keys.empty()) return 0;
   // Shared, like the resolve paths: only the LRU position changes, and the LRU
