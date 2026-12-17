@@ -741,6 +741,13 @@ bool HasAinicReadIssue(const application::IonicFwVersion& fw) {
 // one READ in flight per QP. At error level, the default, because the failures it warns of
 // can be silent.
 void WarnOnceIfAinicReadIssue(const EpPairVec& eps) {
+  static std::atomic<bool> checked{false};
+  if (checked.load(std::memory_order_relaxed)) return;
+  // A closed endpoint's QP may be destroyed already (see RdmaBackend::FencedRelease), and
+  // the READ is refused below. The check is left to a READ over live endpoints.
+  for (const EpPair& ep : eps) {
+    if (ep.ledger && ep.ledger->Closed()) return;
+  }
   static std::once_flag once;
   std::call_once(once, [&eps] {
     // The ionic driver rounds max_rd_atomic down to 2^k - 1, so 2 also means one.
@@ -768,6 +775,7 @@ void WarnOnceIfAinicReadIssue(const EpPairVec& eps) {
         "docs/MORI-IO-GUIDE.md",
         list);
   });
+  checked.store(true, std::memory_order_relaxed);
 }
 
 }  // namespace

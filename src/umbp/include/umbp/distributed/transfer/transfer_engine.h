@@ -35,7 +35,7 @@
 namespace mori::umbp {
 
 // ---------------------------------------------------------------------------
-//  The transfer layer (design doc §4)
+//  The transfer layer
 //
 //  There is exactly ONE byte-moving path in the system and it is here.  A
 //  storage backend owns bytes and publishes endpoints for them; the transfer
@@ -52,7 +52,7 @@ namespace mori::umbp {
 
 // One endpoint of a transfer.
 //
-// NOT a std::variant, though §4 sketched one.  Registration FANS OUT: the same
+// NOT a std::variant.  Registration FANS OUT: the same
 // buffer is reachable as a raw process-local pointer AND as an RDMA-registered
 // MR at the same time, and which one is used is a property of the (src, dst)
 // PAIR, not of the buffer.  A variant would force a buffer to be one or the
@@ -78,7 +78,7 @@ namespace mori::umbp {
 // from host memory.  The memory-only engines ignore it for free: their
 // CanHandle keys on HasHostPtr()/HasMemoryDesc(), both false for a file ref, so
 // the existing per-pair selection already routes it to the only engine that
-// claims it.  SsdBackend is the backend that needed it (design doc §4/§6).
+// claims it.  SsdBackend is the backend that needed it.
 struct TransferRef {
   enum class Kind : uint8_t { Memory, File };
 
@@ -151,7 +151,7 @@ struct TransferRef {
 //  MemoryRegistrar — the ONLY view a storage backend gets
 //
 //  Phase 5 Rule C ("no backend may call Plan/Submit/Wait") was going to be a
-//  lint rule because §4 folded registration into TransferEngine, handing
+//  lint rule because registration is folded into TransferEngine, handing
 //  backends an object they could transfer with.  That conflated ONE CLASS with
 //  ONE INTERFACE.  Keeping one object and giving it two views turns the rule
 //  into a compile error at zero runtime cost: MediumBackend::Init takes a
@@ -166,8 +166,8 @@ class MemoryRegistrar {
 
   // Pin [base, base+size) for transfer and return the merged handle set.  The
   // CALLER supplies the facts a descriptor cannot recover — location type,
-  // device — because the caller is the allocator (design doc §6, "allocation
-  // and registration belong to the backend").
+  // device — because the caller is the allocator: allocation and
+  // registration belong to the backend.
   //
   // Always returns a ref with host_ptr set; whether it also carries an
   // mori-io registration depends on what is configured.  A node with no RDMA

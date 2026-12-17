@@ -43,7 +43,7 @@ namespace {
 // equivalent, so a tier a node advertises capacity for is a tier it accepts
 // puts on.  Re-introducing "this medium takes no direct puts" — which SSD will
 // need when it returns as an SsdBackend — means the backend advertising it
-// (design doc §3 BackendProperties::put_eligible), not a tier list here.
+// itself, not a tier list here.
 struct PlacementSlot {
   size_t index;  // into `candidates`
   TierType tier;

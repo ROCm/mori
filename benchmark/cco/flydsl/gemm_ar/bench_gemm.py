@@ -228,21 +228,24 @@ def mori_kernel_call(ops, n, k, m, block_n, quant):
     """
     if quant == "blockscale":
         from mori.ops.gemm_ar import layout
+        from mori.cco.device.flydsl.launch import PinnedLaunch
         from mori.ops.gemm_ar.kernels_fused import compile_fused_gemm_scatter
 
         a, w, w_shuf, sa, sb = ops
-        gemm = compile_fused_gemm_scatter(
-            layout.ArConfig(world_size=2, m=128, n=n),
-            0,
-            K=k,
-            BLOCK_M=128,
-            BLOCK_N=block_n or 256,
-            b_preshuffled=True,
-            fuse=False,
-            swap_ab=True,
-            permlane=True,
-            lane_transpose=True,
-            quant="blockscale",
+        gemm = PinnedLaunch(  # an unpinned eager call re-traces on FlyDSL 0.5
+            compile_fused_gemm_scatter(
+                layout.ArConfig(world_size=2, m=128, n=n),
+                0,
+                K=k,
+                BLOCK_M=128,
+                BLOCK_N=block_n or 256,
+                b_preshuffled=True,
+                fuse=False,
+                swap_ab=True,
+                permlane=True,
+                lane_transpose=True,
+                quant="blockscale",
+            )
         )
         y = torch.zeros(m, n, device="cuda", dtype=torch.bfloat16)
         a_i8 = a.contiguous().view(torch.int8).view(-1)

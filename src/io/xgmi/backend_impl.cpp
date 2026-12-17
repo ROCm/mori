@@ -34,6 +34,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <mutex>
 #include <numeric>
 #include <sstream>
@@ -256,7 +257,8 @@ bool IssueRectCopies(const std::vector<Rect>& rects, bool isRead, bool sameGpu, 
 XgmiBackendSession::XgmiBackendSession(const XgmiBackendConfig& config, void* localAddr,
                                        void* remoteAddr, int localDevice, int remoteDevice,
                                        bool isIpcSession, XgmiBackend* backend,
-                                       StreamPool* streamPool, EventPool* eventPool)
+                                       StreamPool* streamPool, EventPool* eventPool,
+                                       std::shared_ptr<XgmiPeerState> peer)
     : config(config),
       localAddr(localAddr),
       remoteAddr(remoteAddr),
@@ -265,10 +267,30 @@ XgmiBackendSession::XgmiBackendSession(const XgmiBackendConfig& config, void* lo
       isIpcSession(isIpcSession),
       backend(backend),
       streamPool(streamPool),
-      eventPool(eventPool) {}
+      eventPool(eventPool),
+      peer(std::move(peer)) {}
+
+namespace {
+
+constexpr const char* kDeregisteredText =
+    "XGMI: the remote engine was deregistered; create a new session after registering it again";
+
+// Held while a transfer is issued, so a deregistration of the engine waits for it before
+// closing the mapping it copies to or from.
+std::shared_lock<std::shared_mutex> LockPeer(const std::shared_ptr<XgmiPeerState>& peer) {
+  return peer ? std::shared_lock<std::shared_mutex>(peer->mu)
+              : std::shared_lock<std::shared_mutex>();
+}
+
+}  // namespace
 
 void XgmiBackendSession::ReadWrite(size_t localOffset, size_t remoteOffset, size_t size,
                                    TransferStatus* status, TransferUniqueId id, bool isRead) {
+  auto peerLock = LockPeer(peer);
+  if (peer && peer->deregistered) {
+    status->Update(StatusCode::ERR_BAD_STATE, kDeregisteredText);
+    return;
+  }
   ScopedHipDeviceGuard deviceGuard;
   const int srcDevice = isRead ? remoteDevice : localDevice;
   const int dstDevice = isRead ? localDevice : remoteDevice;
@@ -356,6 +378,11 @@ void XgmiBackendSession::BatchReadWriteStrided(const SizeVec& localOffsets,
 void XgmiBackendSession::IssueBatch(const SizeVec& localOffsets, const SizeVec& remoteOffsets,
                                     const SizeVec& sizes, std::vector<Rect> rects,
                                     TransferStatus* status, TransferUniqueId id, bool isRead) {
+  auto peerLock = LockPeer(peer);
+  if (peer && peer->deregistered) {
+    status->Update(StatusCode::ERR_BAD_STATE, kDeregisteredText);
+    return;
+  }
   ScopedHipDeviceGuard deviceGuard;
   size_t batchSize = sizes.size();
   assert(batchSize == localOffsets.size());
@@ -585,7 +612,10 @@ void XgmiBackendSession::IssueBatch(const SizeVec& localOffsets, const SizeVec& 
                 segments.size(), isRead);
 }
 
-bool XgmiBackendSession::Alive() const { return true; }
+bool XgmiBackendSession::Alive() const {
+  auto peerLock = LockPeer(peer);
+  return !peer || !peer->deregistered;
+}
 
 /* ---------------------------------------------------------------------------------------------- */
 /*                                           XgmiBackend                                          */
@@ -956,6 +986,8 @@ FenceResult XgmiBackend::FenceRemoteEngine(const EngineKey& remote) {
 }
 
 void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
+  // Not while the key is being deregistered: its old mappings are closed first.
+  std::lock_guard<std::mutex> lifecycle(peerLifecycleMu_);
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
   remoteEngines[desc.key] = desc;
   // Once seen on this node, always: re-registering the key from another node does not
@@ -967,10 +999,81 @@ void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
   MORI_IO_TRACE("XGMI: Registered remote engine {} hostname {}", desc.key, desc.hostname);
 }
 
-void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
+std::shared_ptr<XgmiPeerState> XgmiBackend::PeerStateFor(const EngineKey& engineKey) {
+  if (engineKey == myEngKey) return nullptr;
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
-  remoteEngines.erase(desc.key);
-  MORI_IO_TRACE("XGMI: Deregistered remote engine {}", desc.key);
+  // Not registered, e.g. deregistered and not registered again: a transfer that chose this
+  // backend before the deregistration gets a dead state, not a new one that would map the
+  // old engine's memory. CanHandle offers this backend only for registered engines.
+  if (remoteEngines.count(engineKey) == 0) {
+    auto dead = std::make_shared<XgmiPeerState>();
+    dead->deregistered = true;
+    return dead;
+  }
+  auto& state = peerStates_[engineKey];
+  if (!state) state = std::make_shared<XgmiPeerState>();
+  return state;
+}
+
+bool XgmiBackend::IsDeregistered(const EngineKey& engineKey) const {
+  if (engineKey == myEngKey) return false;
+  std::lock_guard<std::mutex> lock(remoteEnginesMu);
+  return remoteEngines.count(engineKey) == 0;
+}
+
+void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
+  const EngineKey& ekey = desc.key;
+  std::lock_guard<std::mutex> lifecycle(peerLifecycleMu_);
+  std::shared_ptr<XgmiPeerState> state;
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu);
+    remoteEngines.erase(ekey);
+    auto it = peerStates_.find(ekey);
+    if (it != peerStates_.end()) {
+      state = std::move(it->second);
+      peerStates_.erase(it);
+    }
+  }
+  MORI_IO_TRACE("XGMI: Deregistered remote engine {}", ekey);
+  // No session was ever made to it, so no mapping of its memory is open.
+  if (!state) return;
+
+  // Its sessions refuse transfers from here on. Taking the lock waits out those being issued
+  // or created. If the engine restarted under the same key, its memory ids repeat, and a
+  // session or mapping kept here would send the next transfer to the dead process's memory.
+  {
+    std::unique_lock<std::shared_mutex> lock(state->mu);
+    state->deregistered = true;
+  }
+  {
+    std::lock_guard<std::mutex> lock(sessionCacheMu);
+    for (auto it = sessionCache.begin(); it != sessionCache.end();) {
+      it = it->first.remoteEngineKey == ekey ? sessionCache.erase(it) : std::next(it);
+    }
+  }
+  // Transfers already issued run to their end before the mappings they use are closed.
+  streamPool->SynchronizeAll();
+  int closed = 0;
+  std::unique_lock<std::shared_mutex> lock(ipcMutex);
+  for (auto it = remoteIpcHandles.begin(); it != remoteIpcHandles.end();) {
+    if (it->first.engineKey != ekey) {
+      ++it;
+      continue;
+    }
+    if (it->second.remappedAddr != nullptr) {
+      hipError_t closeErr = hipIpcCloseMemHandle(it->second.remappedAddr);
+      if (closeErr != hipSuccess) {
+        (void)hipGetLastError();
+        MORI_IO_WARN("XGMI: Failed to close IPC mem handle of engine {}: {}", ekey,
+                     hipGetErrorString(closeErr));
+      }
+      ++closed;
+    }
+    it = remoteIpcHandles.erase(it);
+  }
+  if (closed > 0) {
+    MORI_IO_DEBUG("XGMI: Closed {} IPC mapping(s) of deregistered engine {}", closed, ekey);
+  }
 }
 
 void XgmiBackend::RegisterMemory(MemoryDesc& desc) {
@@ -1062,6 +1165,13 @@ void* XgmiBackend::GetRemappedAddress(const MemoryDesc& desc, int localDeviceId)
     std::shared_lock<std::shared_mutex> rlock(ipcMutex);
     auto it = remoteIpcHandles.find(cacheKey);
     if (it != remoteIpcHandles.end() && it->second.remappedAddr != nullptr) {
+      if (std::memcmp(&it->second.handle, desc.ipcHandle.data(), kIpcHandleSize) != 0) {
+        MORI_IO_WARN(
+            "XGMI: memory id={} of engine {} has another IPC handle than the one mapped: the "
+            "engine was restarted without being deregistered",
+            desc.id, desc.engineKey);
+        return nullptr;
+      }
       return static_cast<char*>(it->second.remappedAddr) + desc.ipcOffset;
     }
   }
@@ -1106,9 +1216,11 @@ void* XgmiBackend::GetRemappedAddress(const MemoryDesc& desc, int localDeviceId)
 void XgmiBackend::ReadWrite(const MemoryDesc& localDest, size_t localOffset,
                             const MemoryDesc& remoteSrc, size_t remoteOffset, size_t size,
                             TransferStatus* status, TransferUniqueId id, bool isRead) {
-  XgmiBackendSession* sess = GetOrCreateSessionCached(localDest, remoteSrc);
+  std::shared_ptr<XgmiBackendSession> sess = GetOrCreateSessionCached(localDest, remoteSrc);
   if (sess == nullptr) {
-    status->Update(StatusCode::ERR_BAD_STATE, "XGMI: Failed to create session");
+    status->Update(StatusCode::ERR_BAD_STATE, IsDeregistered(remoteSrc.engineKey)
+                                                  ? kDeregisteredText
+                                                  : "XGMI: Failed to create session");
     return;
   }
 
@@ -1119,9 +1231,11 @@ void XgmiBackend::BatchReadWrite(const MemoryDesc& localDest, const SizeVec& loc
                                  const MemoryDesc& remoteSrc, const SizeVec& remoteOffsets,
                                  const SizeVec& sizes, TransferStatus* status, TransferUniqueId id,
                                  bool isRead) {
-  XgmiBackendSession* sess = GetOrCreateSessionCached(localDest, remoteSrc);
+  std::shared_ptr<XgmiBackendSession> sess = GetOrCreateSessionCached(localDest, remoteSrc);
   if (sess == nullptr) {
-    status->Update(StatusCode::ERR_BAD_STATE, "XGMI: Failed to create session");
+    status->Update(StatusCode::ERR_BAD_STATE, IsDeregistered(remoteSrc.engineKey)
+                                                  ? kDeregisteredText
+                                                  : "XGMI: Failed to create session");
     return;
   }
 
@@ -1133,9 +1247,11 @@ void XgmiBackend::BatchReadWriteStrided(const MemoryDesc& localDest, const SizeV
                                         const SizeVec& sizes, const SizeVec& rows,
                                         const SizeVec& localPitches, const SizeVec& remotePitches,
                                         TransferStatus* status, TransferUniqueId id, bool isRead) {
-  XgmiBackendSession* sess = GetOrCreateSessionCached(localDest, remoteSrc);
+  std::shared_ptr<XgmiBackendSession> sess = GetOrCreateSessionCached(localDest, remoteSrc);
   if (sess == nullptr) {
-    status->Update(StatusCode::ERR_BAD_STATE, "XGMI: Failed to create session");
+    status->Update(StatusCode::ERR_BAD_STATE, IsDeregistered(remoteSrc.engineKey)
+                                                  ? kDeregisteredText
+                                                  : "XGMI: Failed to create session");
     return;
   }
 
@@ -1144,6 +1260,14 @@ void XgmiBackend::BatchReadWriteStrided(const MemoryDesc& localDest, const SizeV
 }
 
 BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const MemoryDesc& remote) {
+  // Held to the end: a deregistration of the engine waits, then closes the mapping opened here.
+  std::shared_ptr<XgmiPeerState> peer = PeerStateFor(remote.engineKey);
+  auto peerLock = LockPeer(peer);
+  if (peer && peer->deregistered) {
+    MORI_IO_WARN("XGMI: Engine {} was deregistered while a session to it was created",
+                 remote.engineKey);
+    return nullptr;
+  }
   int localDevice = local.deviceId;
   void* localAddr = GetRemappedAddress(local, localDevice);
 
@@ -1164,7 +1288,7 @@ BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const Memory
     }
 
     return new XgmiBackendSession(config, localAddr, remoteAddr, localDevice, remoteDevice,
-                                  ipcSession, this, streamPool.get(), eventPool.get());
+                                  ipcSession, this, streamPool.get(), eventPool.get(), peer);
   }
 
   // Hidden-device path: remote GPU is not visible, use IPC on localDevice
@@ -1178,20 +1302,32 @@ BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const Memory
   MORI_IO_INFO("XGMI: Created hidden-device IPC session (local id={}, remote id={}, device={})",
                local.id, remote.id, localDevice);
   auto* hidden = new XgmiBackendSession(config, localAddr, remoteAddr, localDevice, localDevice,
-                                        true, this, streamPool.get(), eventPool.get());
+                                        true, this, streamPool.get(), eventPool.get(), peer);
   hidden->hiddenRemote = true;
   return hidden;
 }
 
-XgmiBackendSession* XgmiBackend::GetOrCreateSessionCached(const MemoryDesc& local,
-                                                          const MemoryDesc& remote) {
+std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
+    const MemoryDesc& local, const MemoryDesc& remote) {
   SessionCacheKey key{remote.engineKey, local.id, remote.id};
+
+  std::shared_ptr<XgmiPeerState> peer = PeerStateFor(remote.engineKey);
 
   std::lock_guard<std::mutex> lock(sessionCacheMu);
   auto it = sessionCache.find(key);
   if (it != sessionCache.end()) {
-    return it->second.get();
+    if (it->second.remoteIpcHandle != remote.ipcHandle) {
+      MORI_IO_WARN(
+          "XGMI: memory id={} of engine {} has another IPC handle than its session's: the engine "
+          "was restarted without being deregistered",
+          remote.id, remote.engineKey);
+      return nullptr;
+    }
+    return it->second.session;
   }
+  // As in CreateSession; a session of a deregistered engine is not cached.
+  auto peerLock = LockPeer(peer);
+  if (peer && peer->deregistered) return nullptr;
 
   void* localAddr = reinterpret_cast<void*>(local.data);
   int localDevice = local.deviceId;
@@ -1221,16 +1357,14 @@ XgmiBackendSession* XgmiBackend::GetOrCreateSessionCached(const MemoryDesc& loca
     return nullptr;
   }
 
-  auto sess =
-      std::make_unique<XgmiBackendSession>(config, localAddr, remoteAddr, localDevice, remoteDevice,
-                                           ipcSession, this, streamPool.get(), eventPool.get());
-
+  auto sess = std::make_shared<XgmiBackendSession>(config, localAddr, remoteAddr, localDevice,
+                                                   remoteDevice, ipcSession, this, streamPool.get(),
+                                                   eventPool.get(), peer);
   sess->hiddenRemote = !visibleRemote.has_value();
-  XgmiBackendSession* rawPtr = sess.get();
-  sessionCache[key] = std::move(sess);
+  sessionCache[key] = CachedSession{sess, remote.ipcHandle};
 
   MORI_IO_TRACE("XGMI: Created session for local.id={}, remote.id={}", local.id, remote.id);
-  return rawPtr;
+  return sess;
 }
 
 void XgmiBackend::InvalidateSessionsForMemory(MemoryUniqueId id) {
