@@ -35,8 +35,12 @@ Prints one ``RESULT {json}`` per (arm, T) (rank 0), ``CHECK {json}`` per correct
 final table. ``--check`` checks every arm against the torch reference (the PR worker's
 ``Model.reference``: MX fp8 at the input, the activation output and each weighted expert row) at
 every T (eager + a graph replay with fresh inputs), plus one uneven call (one rank at 0 tokens).
-A ``MegaMoeOp`` call on the small path is checked against ``bf16y`` (BF16 expert rows, per-row 2 %),
-a big-path call against ``fp8y``. ``--rounds 0`` skips timing.
+A ``MegaMoeOp`` call on the small path, and an aiter arm's call on its small-input route, is checked against
+``bf16y`` (BF16 expert rows, per-row 2 %), or in a call where a rank sends FP8 rows (the kernel's rule;
+``fp8_ranks`` in the record) also ``mixy`` (those ranks' rows MX fp8, the others BF16; per row 2 % plus twice the
+row's own FP8 rounding, and no farther than bf16y: ``check``), a big-path call against ``fp8y`` (8 %), aiter's
+other routes against ``fp8y`` / ``y32``; every check also needs relL2 <= 2 %, and the closest reference passed
+decides. ``--rounds 0`` skips timing.
 
 Arm spec: ``--arms "a:MM_X=1,MM_Y=2;b:"``; an UPPERCASE key is an env var, a lowercase key is a
 ``MegaMoeOp`` constructor keyword (value parsed as a python literal, e.g. ``head_rows=128``).
@@ -63,7 +67,7 @@ import torch.nn.functional as F
 from mori.cco import Communicator, UniqueId
 from mori.ops.mega_moe import MegaMoeOp, preshuffle_weights
 
-try:  # r17: the shared expert's weights (absent before the shared mode)
+try:  # the shared expert's weights (absent before the shared mode)
     from mori.ops.mega_moe import preshuffle_shared_weights as _PSW
 except ImportError:
     _PSW = None
@@ -79,7 +83,7 @@ NETS = {
         swiglu_alpha=1.702,
         swiglu_limit=7.0,
     ),
-    # r17b2: M3 + the shared expert as a 17th routed expert of each rank (own tokens, weight 1.0; experts = 17 x world)
+    # M3 + the shared expert as a 17th routed expert of each rank (own tokens, weight 1.0; experts = 17 x world)
     "m3x": dict(
         experts=136,
         topk=5,
@@ -220,7 +224,7 @@ class Model:
                 w2 = torch.randn((H, inter), device="cuda", generator=g) * inter**-0.25
                 a1, b1, c1 = mx_fp8_w(w1) if w1f8 else mx_fp4(w1)
                 if sh17 and le == self.epr - 1:
-                    # r17b2 proxy (--sh17): the 17th expert's w1 also in MXFP8 (its GEMM1 reads it with sh17=1 arms;
+                    # proxy (--sh17): the 17th expert's w1 also in MXFP8 (its GEMM1 reads it with sh17=1 arms;
                     # the reference takes it for every arm)
                     f1, fs1, c1 = mx_fp8_w(w1)
                     if src == rank:
@@ -242,7 +246,7 @@ class Model:
             w2_scale=torch.stack(s2),
         )
         if w1f8:
-            # r17b2 (MM_W1F8): every expert's w1 in MXFP8 (the 17th expert's tile, measured on the routed experts)
+            # MM_W1F8: every expert's w1 in MXFP8 (the 17th expert's tile, measured on the routed experts)
             from mori.ops.mega_moe.tile_f8 import shuffle_weight_f8
             from mori.ops.mega_moe.weights import MegaMoeWeights, _shuffle_scale
 
@@ -273,7 +277,7 @@ class Model:
             )
         self.shared = None
         if net.get("shared_inter"):
-            # r17: one shared expert (same on every rank), MXFP8 E4M3 weights with E8M0 1x32 scales (the checkpoint's)
+            # one shared expert (same on every rank), MXFP8 E4M3 weights with E8M0 1x32 scales (the checkpoint's)
             si = int(net["shared_inter"])
             g = torch.Generator(device="cuda").manual_seed(seed + 77)
             ws1 = torch.randn((2 * si, H), device="cuda", generator=g) * H**-0.25
@@ -294,7 +298,7 @@ class Model:
         torch.cuda.synchronize()
 
     def shared_ref(self, x):
-        """r17: the dense shared expert as the framework runs it (ATOM MiniMaxM3MLP): MXFP8 1x32 input, GEMM1 ->
+        """The dense shared expert as the framework runs it (ATOM MiniMaxM3MLP): MXFP8 1x32 input, GEMM1 ->
         bf16, swigluoai in fp32 of the bf16 gate / up -> bf16 -> MXFP8 1x32, GEMM2 -> bf16 (fp32 here).
         """
         sh = self.shared
@@ -304,18 +308,24 @@ class Model:
         a = act_ref(h[:, :si], h[:, si:], "swigluoai", 7.0, 1.702).bfloat16().float()
         return (mx_fp8(a) @ sh["d2"].T).bfloat16().float()
 
-    def reference(self, x, ids, wts, act, limit, alpha):
+    def reference(self, x, ids, wts, act, limit, alpha, fp8_from=None):
         """This rank's output for its own (x, ids, wts) (fp32): {"fp8y": the PR's three MX fp8 rounding
         points (input, activation, each weighted expert row), "y32": the same without the expert-row
         rounding (a combine that carries bf16 / fp32 rows, e.g. aiter's), "bf16y": the expert rows
-        rounded to bf16 (aiter's and the small path's BF16 rows)}."""
+        rounded to bf16 (aiter's and the small path's BF16 rows)}; with ``fp8_from`` ({sender rank: its
+        bf16_head_tokens}) also "mixy": a small-path call's own mix, the rows those ranks' experts send to
+        tokens from their head on rounded to MX fp8, every other row to bf16."""
         inter = self.net["inter"]
         T = x.shape[0]
         out = torch.zeros((T, self.net["hidden"]), device="cuda")
         out32 = torch.zeros_like(out)
         outb = torch.zeros_like(out)
+        outm = torch.zeros_like(out) if fp8_from else None
+        refs = dict(fp8y=out, y32=out32, bf16y=outb)
+        if outm is not None:
+            refs["mixy"] = outm
         if T == 0:
-            return dict(fp8y=out, y32=out32, bf16y=outb)
+            return refs
         xq = mx_fp8(x.float())
         for e in torch.unique(ids[ids >= 0]).tolist():
             t, k = (ids == e).nonzero(as_tuple=True)
@@ -325,7 +335,13 @@ class Model:
             out.index_add_(0, t, mx_fp8(y))
             out32.index_add_(0, t, y)
             outb.index_add_(0, t, y.bfloat16().float())
-        return dict(fp8y=out, y32=out32, bf16y=outb)
+            if outm is not None:
+                head = fp8_from.get(e // self.epr)
+                ym = y.bfloat16().float()
+                if head is not None:
+                    ym = torch.where((t >= head)[:, None], mx_fp8(y), ym)
+                outm.index_add_(0, t, ym)
+        return refs
 
 
 def track_corruption(watch, arm, label, T, out, rank):
@@ -410,7 +426,7 @@ def make_inputs(net, T, routing, rank, salt, n=1):
         g = torch.Generator(device="cuda").manual_seed(7919 * (salt + i) + rank)
         x = torch.randn((T, H), device="cuda", generator=g).to(torch.bfloat16)
         if net.get("x17"):
-            # r17b2 (--net m3x): the shared expert as a 17th expert of every rank (local id 16), every own token's
+            # --net m3x: the shared expert as a 17th expert of every rank (local id 16), every own token's
             # 5th route at weight 1.0; the 4 routed picks uniform over the other 16 experts of every rank
             W, e17 = E // 17, 17
             j = torch.rand((T, 16 * W), device="cuda", generator=g).argsort(
@@ -464,21 +480,40 @@ def make_inputs(net, T, routing, rank, salt, n=1):
     return sets
 
 
-def check(out, ref, tol=ROW_TOL):
-    """(ok, rows over ``tol``, worst row rel err, relL2) -- the PR worker's check."""
+def check(out, ref, tol=ROW_TOL, base=None):
+    """(ok, rows over their tolerance, worst row rel err, relL2, worst row err / its tolerance) -- the PR
+    worker's check, with relL2 <= ``L2_TOL``. ``base`` (collective): ``ref`` is mixy and ``base`` bf16y; row ``i``
+    may be off by ``tol + 2 * q_i``, ``q_i = |ref_i - base_i| / |ref_i|`` (its own FP8 rounding), and the call's
+    output (every rank) must be no farther from ``ref`` than from ``base``: a margin of about ``(2 * phi - 1) *
+    |ref - base|^2``, ``phi`` the share of 1x32 groups rounded as ``ref`` does (the worker's ``check`` says what
+    each part catches)."""
+    closer = True
+    if base is not None:
+        d = torch.zeros(2, dtype=torch.float64)
+        if out.shape == ref.shape:
+            for j, r in enumerate((ref, base)):
+                d[j] = float((out.float() - r.float()).square().sum())
+        dist.all_reduce(d)
+        closer = bool(d[0] <= d[1])
     out, ref = out.float(), ref.float()
     if out.shape != ref.shape:
-        return False, -2, float("nan"), float("nan")
+        return False, -2, float("nan"), float("nan"), float("nan")
     if out.numel() == 0:
-        return True, 0, 0.0, 0.0
+        return closer, 0, 0.0, 0.0, 0.0
     if not torch.isfinite(out).all():
-        return False, -1, float("nan"), float("nan")
+        return False, -1, float("nan"), float("nan"), float("nan")
     zero = ref.norm(dim=1) == 0
-    err = (out - ref).norm(dim=1) / ref.norm(dim=1).clamp_min(1e-6)
+    den = ref.norm(dim=1).clamp_min(1e-6)
+    err = (out - ref).norm(dim=1) / den
     err = torch.where(zero, out.abs().amax(dim=1), err)
-    bad = int((err > tol).sum())
+    lim = tol
+    if base is not None:
+        lim = tol + 2 * (ref - base.float()).norm(dim=1) / den
+    bad = int((err > lim).sum())
     rel = float((out - ref).norm() / ref.norm().clamp_min(1e-6))
-    return bad == 0 and rel <= L2_TOL, bad, round(float(err.max()), 4), round(rel, 5)
+    frac = round(float((err / lim).max()), 3)
+    ok = bad == 0 and rel <= L2_TOL and closer
+    return ok, bad, round(float(err.max()), 4), round(rel, 5), frac
 
 
 def small_cap(op) -> int:
@@ -490,6 +525,105 @@ def is_small(op, max_tokens=None) -> bool:
     """The op's selection rule: small iff cap > 0 and (the hint, else m_max) <= cap."""
     cap = small_cap(op)
     return cap > 0 and (op.m_max if max_tokens is None else max_tokens) <= cap
+
+
+def small_buckets(arm, mt, ts):
+    """``(knobs, kernel module)`` of an arm's call if it takes a small path, else None: ``knobs[r]`` holds
+    tok_done / bf16_rows_always / bf16_head_tokens of rank ``r``'s bucket (``ts``: every rank's tokens). mori: the
+    op's small path at hint ``mt``; aiter: the small-input runtime ``MegaMoEV2`` routes the call to (its own
+    buckets, the same rule), at the row bound the layer passes."""
+    if arm.kind == "mega":
+        if not arm.small(mt):
+            return None
+        sp = arm.op._small
+        kern = getattr(sp, "kmod", None)
+        if kern is None or not hasattr(kern, "_HOT_EXPERT_MIN_ROWS"):
+            from mori.ops.mega_moe._vendor.small import kernel as kern
+        return [sp.kwargs(sp.bucket(t)) for t in ts], kern
+    layer = getattr(arm, "layer", None)
+    moe = getattr(layer, "moe", None)
+    if not getattr(moe, "_small_m_runtimes", None):
+        return None
+    plan = moe._bundle_plan
+    route, cap = plan.route_for(max(ts) if layer._sync_max else layer.m_max)
+    if route != "small_m":
+        return None
+    rt = moe._small_m_runtimes[plan.small_m_mtprs.index(cap)]
+    if not hasattr(rt, "launch_config"):
+        return None  # an aiter without it: fp8y / y32 as its other routes
+    k1s = [rt.launch_config(t).fused_stage1 for t in ts]
+    knobs = [
+        dict(tok_done=k.tok_done, bf16_rows_always=k.bf16_rows_always, bf16_head_tokens=k.bf16_head_tokens)
+        for k in k1s
+    ]  # fmt: skip
+    return knobs, sys.modules[type(rt).__module__]
+
+
+def small_fp8_ranks(arm, mt, ids, tokens):
+    """{rank: its bf16_head_tokens} of the ranks whose GEMM2 sends FP8 rows in this call, None if it takes no small
+    path (``small_buckets``), by the kernel's plan rule (``_plan_flag``): a bucket (by the rank's own tokens)
+    without tok_done / bf16_rows_always, and >= 512 * (topk + 1) routed rows or an expert of >= 256 rows on the
+    rank; rows to tokens below the head stay BF16. Collective. With ``split`` (calls on row slices) every rank that
+    may.
+    """
+    if arm.kind == "mega" and not arm.small(mt):
+        return None
+    if arm.kind != "mega" and not getattr(getattr(arm, "layer", None), "moe", None):
+        return None
+    world = dist.get_world_size()
+    ts = [None] * world
+    dist.all_gather_object(ts, int(tokens))
+    sb = small_buckets(arm, mt, ts)
+    if sb is None:
+        return None
+    knobs, kern = sb
+    m = arm.op if arm.kind == "mega" else arm.layer.moe
+    experts, topk = m.experts, m.topk
+    epr = experts // world
+    cnt = torch.bincount(ids[ids >= 0].long().flatten(), minlength=experts).cpu()
+    dist.all_reduce(cnt)
+    out = {}
+    for r in range(world):
+        kw = knobs[r]
+        if kw.get("tok_done") or kw.get("bf16_rows_always"):
+            continue
+        c = cnt[r * epr : (r + 1) * epr]
+        hot = int(c.max()) >= kern._HOT_EXPERT_MIN_ROWS
+        if arm.split > 1 or hot or int(c.sum()) >= kern._fp8_rows_min_rows(topk):
+            out[r] = int(kw.get("bf16_head_tokens", 0))
+    return out
+
+
+def check_refs(arm, fp8_ranks=None) -> dict:
+    """{reference: per-row tolerance} of an arm's call; the closest reference it passes decides (see best_ref).
+    ``fp8_ranks`` None: no small path (mori's big path: fp8y; aiter's other routes: fp8y / y32). A small path
+    (mori's, or aiter's small-input route): bf16y, and in a call where a rank sends FP8 rows (``fp8_ranks``) also
+    mixy, both at 2 % (mixy plus each row's own FP8 rounding: check_all); calls on row slices (``split``) decide FP8
+    rows per slice, so they take fp8y / y32 at aiter's tolerance instead.
+    """
+    if fp8_ranks is None:
+        return (
+            {"fp8y": ROW_TOL}
+            if arm.kind == "mega"
+            else {"fp8y": ROW_TOL, "y32": ROW_TOL}
+        )
+    if fp8_ranks and arm.split > 1:
+        return {"bf16y": SMALL_ROW_TOL, "fp8y": ROW_TOL, "y32": ROW_TOL}
+    return {"bf16y": SMALL_ROW_TOL, **({"mixy": SMALL_ROW_TOL} if fp8_ranks else {})}
+
+
+def check_all(out, refs, tols) -> dict:
+    """{reference: check()} for each reference of ``tols``; mixy is checked with bf16y as its base (collective)."""
+    return {
+        n: check(out, refs[n], t, refs["bf16y"] if n == "mixy" else None)
+        for n, t in tols.items()
+    }
+
+
+def best_ref(names, gat):
+    """The closest reference (max relL2 over ranks) among those every rank passes, else among all."""
+    ok = [n for n in names if all(v[1][n][0] for v in gat)]
+    return min(ok or names, key=lambda n: max(v[1][n][3] for v in gat))
 
 
 # --- arms -----------------------------------------------------------------------------------
@@ -610,13 +744,17 @@ def aiter_fn(layer_fn, copies=None):
     def f(x, w, i, mt=None, layer=0):
         if copies:
             layer_fn.moe.bind_weights(*copies[layer % len(copies)])
+        if hasattr(layer_fn, "select_layer"):
+            layer_fn.select_layer(
+                layer
+            )  # the shared expert's weight copy of this layer
         return layer_fn(x, w, i)
 
     return f
 
 
 def dense_shared_fn(model, inner, mode=1, copies=1):
-    """r17: ``inner`` (a routed-only op call) + the standalone shared expert with aiter's dense kernels, as the
+    """``inner`` (a routed-only op call) + the standalone shared expert with aiter's dense kernels, as the
     framework runs it: dynamic_mxfp8_quant -> MXFP8 GEMM (bf16) -> act + quant -> MXFP8 GEMM (bf16) -> bf16 add
     (one rounding of f32(routed) + f32(shared)). ``mode`` 2: ATOM's path, x quant = ATOM's quantize_fp8 (aiter's
     dynamic_mxfp8_quant takes the next scale when a group's amax / 448 is a power of 2) and act + quant =
@@ -678,6 +816,12 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--net", choices=sorted(NETS), default="m3")
     p.add_argument(
+        "--experts",
+        type=int,
+        default=0,
+        help="override the net's expert count (e.g. 448 = flash with 64 redundant experts)",
+    )
+    p.add_argument(
         "--m-max",
         default="256",
         help="one or more, comma separated (an instance per arm and m_max)",
@@ -707,6 +851,30 @@ def main():
         help="with --aiter: aiter's arms built and timed before the op arms (the reverse build order)",
     )
     p.add_argument(
+        "--pad-gb",
+        type=float,
+        default=0.0,
+        help="allocate (and keep) this many GiB after the model, before the first arm's weights",
+    )
+    p.add_argument(
+        "--same-weights",
+        default="",
+        help="with --aiter: comma list of aiter instances (one per route and m_max, in build order, 0-based; "
+        "its +sh / shin arms share it) or 'all', that bind the op arms' weight copies (the same bytes; raises if "
+        "they differ) instead of their own",
+    )
+    p.add_argument(
+        "--alt-order",
+        action="store_true",
+        help="time the arms in list order on even rounds and in reverse on odd ones",
+    )
+    p.add_argument(
+        "--empty-cache",
+        action="store_true",
+        help="release the torch allocator's cached blocks after the model and after every arm build, so no arm's "
+        "weights reuse an earlier build's freed blocks",
+    )
+    p.add_argument(
         "--chain-copies",
         type=int,
         default=0,
@@ -725,7 +893,20 @@ def main():
     p.add_argument(
         "--aiter-routes",
         default="",
-        help="with --aiter: comma list of routes (env AITER_ARM_ROUTE per arm, name aiter:<route>)",
+        help="with --aiter: comma list of routes (env AITER_ARM_ROUTE per arm, name aiter:<route>); "
+        "'route@M': that route built once at m_max M (name aiter:<route>@M), whatever --m-max",
+    )
+    p.add_argument(
+        "--reverse-arms",
+        action="store_true",
+        help="reverse the built arm list (the other arm order in one process)",
+    )
+    p.add_argument(
+        "--aiter-shin",
+        default="",
+        help="with --aiter, comma list of fused,dense: every aiter arm also as '<arm>+shin' "
+        "(forward(shared_in=), AITER_MEGA_SHARED_IN=1) / '<arm>+shd' (=0: routed + dense), a V4.1-Flash-shaped FP8 "
+        "shared expert (aiter_arm.SharedIn); no reference check (the fused arm checks itself vs routed + dense)",
     )
     p.add_argument(
         "--act",
@@ -750,7 +931,7 @@ def main():
         "--dump",
         default="",
         help="with --check: save every checked output to DIR/<arm>_<check>_<T>_r<rank>.pt "
-        "(uneven: <arm>_uneven_<T>_mt<max_tokens>_r<rank>.pt)",
+        "(uneven / skew with --hint: <arm>_<check>_<T>_mt<max_tokens>_r<rank>.pt)",
     )
     p.add_argument(
         "--uneven",
@@ -767,19 +948,27 @@ def main():
     p.add_argument(
         "--sh17",
         action="store_true",
-        help="r17b2 proxy (--net m3x): the 17th expert's w1 in MXFP8 too; arms with sh17=1 read it",
+        help="proxy (--net m3x): the 17th expert's w1 in MXFP8 too; arms with sh17=1 read it",
     )
     p.add_argument(
         "--w1f8",
         action="store_true",
-        help="r17b2: every expert's w1 in MXFP8 and MM_W1F8=1 for every arm (the fp8-weight GEMM1 tile)",
+        help="every expert's w1 in MXFP8 and MM_W1F8=1 for every arm (the fp8-weight GEMM1 tile)",
     )
     p.add_argument(
         "--shared",
         type=int,
         default=0,
-        help="r17: the net's shared expert intermediate size (3072 for M3); builds its weights and "
+        help="the net's shared expert intermediate size (3072 for M3); builds its weights and "
         "checks every arm with dense=1 or shared_inter= against routed + shared",
+    )
+    p.add_argument(
+        "--tpat",
+        "--time-frac",
+        dest="tpat",
+        default="",
+        help="timing with uneven T: per-rank fractions of T (comma list, world entries); rank r runs "
+        "round(T * f[r]) tokens, the hint is the max over ranks; '' = uniform T",
     )
     p.add_argument(
         "--hint",
@@ -797,6 +986,8 @@ def main():
     uid = UniqueId.from_bytes(payload[0])
 
     net = dict(NETS[args.net])
+    if args.experts:
+        net["experts"] = args.experts
     if net.get("x17"):
         net["experts"] = 17 * world
     if args.shared:
@@ -837,8 +1028,14 @@ def main():
         "small",
         "shared_inter",
     }
-    for mm in m_maxes:
+    n_inst = 0
+    for mi, mm in enumerate(m_maxes):
         for a in arms_spec:
+            if "m_max" in a["kw"] and mi:
+                continue  # an arm with its own m_max is built once
+            if "mm" in a["kw"] and int(a["kw"]["mm"]) != mm:
+                continue  # an arm keyword mm=N builds the arm only for --m-max N
+            n_inst += 1
             with env_set(a["env"]):
                 kw = {k: v for k, v in a["kw"].items() if k in wb_keys}
                 wb += MegaMoeOp.window_bytes_for(
@@ -849,7 +1046,6 @@ def main():
                     m_max=int(a["kw"].get("m_max", mm)) // int(a["kw"].get("split", 1)),
                     **kw,
                 )
-    n_inst = len(m_maxes) * len(arms_spec)
     vmm = wb + (256 << 20) * n_inst + (512 << 20)
     t0 = time.time()
     if args.w1f8:
@@ -864,6 +1060,13 @@ def main():
         sh17=args.sh17,
     )
     log(rank, f"model built in {time.time() - t0:.1f}s; per_rank_vmm={vmm >> 20} MiB")
+    if args.empty_cache:
+        torch.cuda.empty_cache()
+    pad = (  # noqa: F841  (kept to the end of main)
+        torch.empty(int(args.pad_gb * (1 << 30)), dtype=torch.uint8, device="cuda")
+        if args.pad_gb > 0
+        else None
+    )
 
     op_kw = dict(
         experts=net["experts"],
@@ -900,9 +1103,15 @@ def main():
         arms = []
 
         def build_mori():
-            for mm in m_maxes:
+            for mi, mm in enumerate(m_maxes):
                 for a in arms_spec:
+                    own_mm = "m_max" in a["kw"]
+                    if own_mm and mi:
+                        continue  # built once, at its own m_max
                     akw = dict(a["kw"])
+                    only = akw.pop("mm", None)
+                    if only is not None and int(only) != mm:
+                        continue
                     dense = int(akw.pop("dense", 0))
                     sh17 = int(akw.pop("sh17", 0))
                     split = int(akw.pop("split", 1))
@@ -910,13 +1119,15 @@ def main():
                     mm_a = int(akw.pop("m_max", mm))
                     fused_sh = bool(akw.get("shared_inter"))
                     if fused_sh:
-                        # hook for the fused shared mode (agent S, shared_inter=3072): the op's weights carry the expert
+                        # hook for the fused shared mode (shared_inter=3072): the op's weights carry the expert
                         akw[_WKEY] = model.packed_shared
                     with env_set(a["env"]):
                         op = MegaMoeOp(comm, m_max=mm_a // split, **{**op_kw, **akw})
                     if sh17:
                         op._sh17 = model.sh17
-                    name = uniq(f"{a['name']}@{mm}" if multi_m else a["name"])
+                    name = uniq(
+                        f"{a['name']}@{mm}" if multi_m and not own_mm else a["name"]
+                    )
                     fn = op_fn(
                         op,
                         hint,
@@ -935,6 +1146,8 @@ def main():
                         arms[-1].t_max = min(mm_a, small_cap(op))
                     if small_cap(op):
                         log(rank, f"NOTE: {name}: small path cap {small_cap(op)}")
+                    if args.empty_cache:
+                        torch.cuda.empty_cache()
 
         def build_aiter():
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -944,60 +1157,116 @@ def main():
             # "route:N" skips that route on instances with m_max > N (aiterbase)
             spec = args.aiter_routes or os.environ.get("AITER_ARM_ROUTES", "")
             routes = [r for r in spec.split(",") if r] or [None]
-            for mm in m_maxes:
-                for rt in routes:
-                    if rt and ":" in rt:
-                        rt, lim_mm = rt.split(":")
-                        if mm > int(lim_mm):
-                            continue
-                    t0 = time.time()
-                    f = aiter_arm.make_aiter_layer(
-                        rank=rank,
-                        world=world,
-                        net=dict(net),
-                        m_max=mm,
-                        w1=model.raw["w1"],
-                        w1_scale=model.raw["w1_scale"],
-                        w2=model.raw["w2"],
-                        w2_scale=model.raw["w2_scale"],
-                        device=torch.device("cuda", torch.cuda.current_device()),
-                        **({} if rt is None else dict(route=rt)),
+            # "route@M": one instance at m_max M; the others once per --m-max
+            todo = [
+                (rt, mm, multi_m)
+                for mm in m_maxes
+                for rt in routes
+                if not rt or "@" not in rt
+            ]
+            todo += [
+                (rt.split("@")[0], int(rt.split("@")[1]), True)
+                for rt in routes
+                if rt and "@" in rt
+            ]
+            same = {v.strip() for v in args.same_weights.split(",") if v.strip()}
+            inst = -1
+            for rt, mm, tag_mm in todo:
+                if rt and ":" in rt:
+                    rt, lim_mm = rt.split(":")
+                    if mm > int(lim_mm):
+                        continue
+                inst += 1
+                t0 = time.time()
+                f = aiter_arm.make_aiter_layer(
+                    rank=rank,
+                    world=world,
+                    net=dict(net),
+                    m_max=mm,
+                    w1=model.raw["w1"],
+                    w1_scale=model.raw["w1_scale"],
+                    w2=model.raw["w2"],
+                    w2_scale=model.raw["w2_scale"],
+                    device=torch.device("cuda", torch.cuda.current_device()),
+                    **({} if rt is None else dict(route=rt)),
+                )
+                an = "aiter:" + str(
+                    getattr(f, "name", rt or getattr(aiter_arm, "NAME", "default"))
+                )
+                cw = None
+                base = tuple(f.moe._construction_weights)
+                if "all" in same or str(inst) in same:
+                    # the op arms' weight sets (the same bytes), viewed as aiter's construction tensors
+                    ws = layer_weights(model.packed) or [model.packed]
+                    cw = [
+                        tuple(
+                            t.view(torch.uint8).view(b.shape)
+                            for t, b in zip((w.w1, w.w1_scale, w.w2, w.w2_scale), base)
+                        )
+                        for w in ws
+                    ]
+                    if not all(
+                        torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+                        for a, b in zip(cw[0], base)
+                    ):
+                        raise RuntimeError(
+                            "--same-weights: aiter's weights differ from the op's"
+                        )
+                elif n_copies > 1:
+                    cw = [base] + [
+                        tuple(t.clone() for t in base) for _ in range(n_copies - 1)
+                    ]
+                fa = aiter_fn(f, cw)
+                arms.append(
+                    Arm(
+                        uniq(f"{an}@{mm}" if tag_mm else an),
+                        {},
+                        fa,
+                        None,
+                        mm,
+                        kind="aiter",
                     )
-                    an = "aiter:" + str(
-                        getattr(f, "name", rt or getattr(aiter_arm, "NAME", "default"))
-                    )
-                    cw = None
-                    if n_copies > 1:
-                        base = tuple(f.moe._construction_weights)
-                        cw = [base] + [
-                            tuple(t.clone() for t in base) for _ in range(n_copies - 1)
-                        ]
-                    fa = aiter_fn(f, cw)
+                )
+                # small_buckets reads its small-input route's FP8-row rule
+                arms[-1].layer = f
+                if args.aiter_dense:
+                    # the same aiter instance + the dense shared expert (an arm of its own)
+                    fd = dense_shared_fn(model, fa, args.aiter_dense, n_copies)
                     arms.append(
                         Arm(
-                            uniq(f"{an}@{mm}" if multi_m else an),
+                            uniq(f"{an}+sh@{mm}" if tag_mm else f"{an}+sh"),
                             {},
-                            fa,
+                            fd,
+                            None,
+                            mm,
+                            kind="aiter",
+                            shared=True,
+                        )
+                    )
+                    arms[-1].layer = f
+                for mode in [m for m in args.aiter_shin.split(",") if m]:
+                    # the same aiter instance called with shared_in= (an arm of its own)
+                    fs = aiter_arm.shared_layer(
+                        f, rank, mode == "fused", copies=n_copies
+                    )
+                    arms.append(
+                        Arm(
+                            uniq(
+                                f"aiter:{fs.name}@{mm}"
+                                if tag_mm
+                                else f"aiter:{fs.name}"
+                            ),
+                            {},
+                            aiter_fn(fs, cw),
                             None,
                             mm,
                             kind="aiter",
                         )
                     )
-                    if args.aiter_dense:
-                        # the same aiter instance + the dense shared expert (an arm of its own)
-                        fd = dense_shared_fn(model, fa, args.aiter_dense, n_copies)
-                        arms.append(
-                            Arm(
-                                uniq(f"{an}+sh@{mm}" if multi_m else f"{an}+sh"),
-                                {},
-                                fd,
-                                None,
-                                mm,
-                                kind="aiter",
-                                shared=True,
-                            )
-                        )
-                    log(rank, f"NOTE: built {an}@{mm} in {time.time() - t0:.1f}s")
+                    arms[-1].nocheck = True
+                log(rank, f"NOTE: built {an}@{mm} in {time.time() - t0:.1f}s")
+                if args.empty_cache:
+                    torch.cuda.empty_cache()
 
         # build order: --aiter-first builds (and times) aiter's arms before the op arms
         for build in (
@@ -1005,6 +1274,9 @@ def main():
         ):
             if build is build_mori or args.aiter:
                 build()
+        if args.reverse_arms:
+            arms.reverse()  # the other arm order (timing interleaves arms in list order)
+        log(rank, f"ARMS {[a.name for a in arms]}")
         torch.cuda.synchronize()
         dist.barrier()
 
@@ -1049,7 +1321,9 @@ def main():
                             f"{f'_mt{mt}' if label == 'uneven' and mt else ''}_r{rank}.pt",
                         ),
                     )
-                refs = model.reference(x, ids, w, act, lim, alpha)
+                fp8r = small_fp8_ranks(arm, mt, ids, T)
+                small = fp8r is not None
+                refs = model.reference(x, ids, w, act, lim, alpha, fp8r)
                 if arm.shared and T > 0:
                     # out = bf16(f32(bf16(routed)) + f32(shared_bf16)), the framework's routed + shared add
                     sr = model.shared_ref(x)
@@ -1096,21 +1370,13 @@ def main():
                     diag.setdefault((label, T), []).append(
                         (arm.name, out, x, w, ids, refs["fp8y"])
                     )
-                # MegaMoeOp arms: bf16y on the small path, else the PR's rounding points (fp8y); other arms:
-                # the closer of fp8y / y32
-                small = arm.small(mt)
-                names = (
-                    (["bf16y"] if small else ["fp8y"])
-                    if arm.kind == "mega"
-                    else ["fp8y", "y32"]
-                )
-                rs = {
-                    n: check(out, refs[n], SMALL_ROW_TOL if small else ROW_TOL)
-                    for n in names
-                }
+                # check_refs: big path fp8y; small paths bf16y (+ mixy with FP8 rows); aiter's others fp8y / y32
+                tols = check_refs(arm, fp8r)
+                names = list(tols)
+                rs = check_all(out, refs, tols)
                 gat = [None] * world
                 dist.all_gather_object(gat, [T, rs])
-                best = min(names, key=lambda n: max(v[1][n][3] for v in gat))
+                best = best_ref(names, gat)
                 ok = all(v[1][best][0] for v in gat)
                 rec = dict(
                     arm=arm.name,
@@ -1121,6 +1387,7 @@ def main():
                     bad_rows=sum(max(v[1][best][1], 0) for v in gat),
                     max_row_err=max(v[1][best][2] for v in gat),
                     relL2=max(v[1][best][3] for v in gat),
+                    row_vs_tol=max(v[1][best][4] for v in gat),
                 )
                 if len(names) > 1:
                     rec["relL2_by_ref"] = {
@@ -1128,6 +1395,10 @@ def main():
                     }
                 if arm.kind == "mega":
                     rec.update(path="small" if small else "big", hint=mt)
+                elif small:
+                    rec["path"] = "small"
+                if fp8r:
+                    rec["fp8_ranks"] = sorted(fp8r)
                 checks.append(rec)
                 log(rank, "CHECK " + json.dumps(rec))
                 log(
@@ -1154,28 +1425,33 @@ def main():
                         torch.cuda._sleep(40_000_000)
                     outs.append(arm.call(x, w, ids, max(ts) if hint else None).clone())
                 torch.cuda.synchronize()
+                if args.dump:
+                    # the call's hint in the name: arms capped at another t_max make other calls
+                    for j, (ts, out) in enumerate(zip(tss, outs)):
+                        mtn = f"_mt{max(ts)}" if hint else ""
+                        torch.save(
+                            out.cpu(),
+                            os.path.join(
+                                args.dump,
+                                f"{arm.name}_skew{j}_{ts[rank]}{mtn}_r{rank}.pt",
+                            ),
+                        )
                 for j, ((x, w, ids), ts, out) in enumerate(zip(ins, tss, outs)):
                     mt = max(ts) if hint else None
-                    small = arm.small(mt)
-                    names = (
-                        (["bf16y"] if small else ["fp8y"])
-                        if arm.kind == "mega"
-                        else ["fp8y", "y32"]
-                    )
-                    refs = model.reference(x, ids, w, act, lim, alpha)
+                    fp8r = small_fp8_ranks(arm, mt, ids, ts[rank])
+                    tols = check_refs(arm, fp8r)
+                    names = list(tols)
+                    refs = model.reference(x, ids, w, act, lim, alpha, fp8r)
                     if arm.shared and x.shape[0] > 0:
                         sr = model.shared_ref(x)
                         refs = {
                             k: (v.bfloat16().float() + sr).bfloat16().float()
                             for k, v in refs.items()
                         }
-                    rs = {
-                        n: check(out, refs[n], SMALL_ROW_TOL if small else ROW_TOL)
-                        for n in names
-                    }
+                    rs = check_all(out, refs, tols)
                     gat = [None] * world
                     dist.all_gather_object(gat, [ts[rank], rs])
-                    best = min(names, key=lambda n: max(v[1][n][3] for v in gat))
+                    best = best_ref(names, gat)
                     ok = all(v[1][best][0] for v in gat)
                     rec = dict(
                         arm=arm.name,
@@ -1186,7 +1462,10 @@ def main():
                         bad_rows=sum(max(v[1][best][1], 0) for v in gat),
                         max_row_err=max(v[1][best][2] for v in gat),
                         relL2=max(v[1][best][3] for v in gat),
+                        row_vs_tol=max(v[1][best][4] for v in gat),
                     )
+                    if fp8r:
+                        rec["fp8_ranks"] = sorted(fp8r)
                     checks.append(rec)
                     log(rank, "CHECK " + json.dumps(rec))
                     log(
@@ -1197,6 +1476,8 @@ def main():
 
             diag, watch = {}, []
             for ai, arm in enumerate(arms):
+                if getattr(arm, "nocheck", False):
+                    continue
                 for ti, T in enumerate(tokens):
                     if T > arm.t_max:
                         continue
@@ -1222,16 +1503,22 @@ def main():
 
         # --- timing -------------------------------------------------------------------------
         if args.rounds > 0:
+            tpat = [float(v) for v in args.tpat.split(",")] if args.tpat else None
             for ti, T in enumerate(tokens):
-                live = [a for a in arms if T <= a.t_max]
+                # --tpat: this rank's T and the EP-wide max (the hint)
+                t_of = [
+                    T if tpat is None else int(round(T * tpat[r % len(tpat)]))
+                    for r in range(world)
+                ]
+                live = [a for a in arms if max(t_of) <= a.t_max]
                 if not live:
                     continue
                 sets = make_inputs(
-                    net, T, args.routing, rank, salt=20000 + 100 * ti, n=N_SETS
+                    net, t_of[rank], args.routing, rank, salt=20000 + 100 * ti, n=N_SETS
                 )
                 sx, sw, sids = (t.clone() for t in sets[0])
                 graphs = {}
-                mt = T if hint else None
+                mt = max(t_of) if hint else None
                 n_chain = max(1, args.chain)
                 for arm in live:
                     # every layer once eagerly (compiles, per-weights tables) before the capture; the last layer's
@@ -1322,9 +1609,9 @@ def main():
                 for arm in live:
                     replay(arm, args.warmup)
                 per_round = {a.name: [] for a in live}
-                for _ in range(args.rounds):
+                for ri in range(args.rounds):
                     meds = {}
-                    for arm in live:
+                    for arm in live[::-1] if args.alt_order and ri % 2 else live:
                         ts = sorted(replay(arm, args.replays))
                         meds[arm.name] = ts[len(ts) // 2]
                     gat = [None] * world
@@ -1350,6 +1637,7 @@ def main():
                         max_us=round(rs[-1], 1),
                         rounds=[round(v, 1) for v in per_round[a.name]],
                         replays=args.replays,
+                        **({"t_ranks": t_of} if tpat else {}),
                         chain=n_chain,
                         copies=min(n_chain, n_copies),
                         flush_mb=args.flush_mb,
@@ -1389,7 +1677,8 @@ def main():
             )
             print(
                 f"\nTABLE net={args.net} routing={args.routing} act={act} world={world} flush_mb={args.flush_mb} "
-                f"(us, {per}: median of rounds [min-max]; ratio vs {names[0]})"
+                + (f"tpat={args.tpat} (T = the max over ranks) " if args.tpat else "")
+                + f"(us, {per}: median of rounds [min-max]; ratio vs {names[0]})"
             )
             print(f"{'T':>6} " + " ".join(f"{n:>26}" for n in names))
             for T in tokens:

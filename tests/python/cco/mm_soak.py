@@ -424,7 +424,7 @@ def main():
                 for nm, out, want in (("y", y, ref), ("routed", rt, rt_ref)):
                     if out is None:
                         continue
-                    ok, nbad, mx, rel = mb.check(out, want, tol)
+                    ok, nbad, mx, rel = mb.check(out, want, tol)[:4]
                     if not ok:
                         fail(
                             p["step"],

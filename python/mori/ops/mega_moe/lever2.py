@@ -88,10 +88,19 @@ def _a(base, word):
 # --- GEMM1 side -------------------------------------------------------------------------------------------------
 
 
+def l2_width(experts):
+    """``l2_table``'s layout: 64 (a word a value), or 128 for 65-128 experts (16-bit values, same 192 words)."""
+    return 64 if experts <= 64 else 128
+
+
 def l2_table(ete_addr, lane, lds_i32_addr, scan, *, sbm, experts, bm):
     """Wave 0, after the layout (its tables are acquired): per local expert e (lane e) its first m-tile, its m-tiles
     and its first GEMM2 row tile -> LDS words e, 64 + e, 128 + e. ``gemm2.tile_table``'s numbering from the same
     ``expert_tile_end``; ``scan`` is its ``_wave_inclusive_scan_i32``."""
+    if experts > 64:
+        return _l2_table2(
+            ete_addr, lane, lds_i32_addr, scan, sbm=sbm, experts=experts, bm=bm
+        )
     ok = lane < fx.Int32(experts)
     li = ok.select(lane, fx.Int32(0))
     lp = (li > fx.Int32(0)).select(li - fx.Int32(1), fx.Int32(0))
@@ -109,15 +118,56 @@ def l2_table(ete_addr, lane, lds_i32_addr, scan, *, sbm, experts, bm):
     comm_ops.store_i32_lds(_a(lds_i32_addr, fx.Int32(128) + lane), cum - tiles2)
 
 
+def _l2_table2(ete_addr, lane, lds_i32_addr, scan, *, sbm, experts, bm):
+    """``l2_table`` for 65-128 experts in the same 192 words: word e = first m-tile | m-tiles << 16, word
+    128 + l = first row tiles of experts l | 64 + l << 16 (lane l holds both, the scan carried).
+    """
+    carry = fx.Int32(0)
+    bm0 = []
+    for c in range(2):
+        e = lane + fx.Int32(64 * c)
+        ok = e < fx.Int32(experts)
+        li = ok.select(e, fx.Int32(0))
+        lp = (li > fx.Int32(0)).select(li - fx.Int32(1), fx.Int32(0))
+        end_l = fx.Int32(comm_ops.load_i32_global_system(_a(ete_addr, li)))
+        prev_l = (ok & (e > fx.Int32(0))).select(
+            fx.Int32(comm_ops.load_i32_global_system(_a(ete_addr, lp))), fx.Int32(0)
+        )
+        tiles_m = ok.select(end_l - prev_l, fx.Int32(0))
+        tiles2 = (tiles_m * fx.Int32(sbm) + fx.Int32(bm - 1)) >> fx.Int32(
+            bm.bit_length() - 1
+        )
+        cum = scan(tiles2, lane) + carry
+        comm_ops.store_i32_lds(_a(lds_i32_addr, e), prev_l | (tiles_m << fx.Int32(16)))
+        bm0.append(cum - tiles2)
+        carry = fx.Int32(
+            rocdl.readfirstlane(
+                T.i32, fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(63 * 4), cum))
+            )
+        )
+    comm_ops.store_i32_lds(
+        _a(lds_i32_addr, fx.Int32(128) + lane), bm0[0] | (bm0[1] << fx.Int32(16))
+    )
+
+
 def l2_lds(lds_i32_addr, word):
     return fx.Int32(comm_ops.load_i32_lds(_a(lds_i32_addr, word)))
 
 
-def l2_row_tile(m_tile, expert, lds_i32_addr, *, sbm, n_tiles, bm):
-    """(row tile, its counter target) of a GEMM1 tile of m-tile ``m_tile`` (local expert ``expert``)."""
-    prev = l2_lds(lds_i32_addr, expert)
-    tiles_m = l2_lds(lds_i32_addr, fx.Int32(64) + expert)
-    bm0 = l2_lds(lds_i32_addr, fx.Int32(128) + expert)
+def l2_row_tile(m_tile, expert, lds_i32_addr, *, sbm, n_tiles, bm, w=64):
+    """(row tile, its counter target) of a GEMM1 tile of m-tile ``m_tile`` (local expert ``expert``); ``w``:
+    ``l2_width``."""
+    if w > 64:
+        pt = l2_lds(lds_i32_addr, expert)
+        prev, tiles_m = pt & fx.Int32(0xFFFF), pt.shrui(fx.Int32(16))
+        bw = l2_lds(lds_i32_addr, fx.Int32(128) + (expert & fx.Int32(63)))
+        bm0 = (expert < fx.Int32(64)).select(
+            bw & fx.Int32(0xFFFF), bw.shrui(fx.Int32(16))
+        )
+    else:
+        prev = l2_lds(lds_i32_addr, expert)
+        tiles_m = l2_lds(lds_i32_addr, fx.Int32(64) + expert)
+        bm0 = l2_lds(lds_i32_addr, fx.Int32(128) + expert)
     g = bm // sbm
     t_in = (m_tile - prev) // fx.Int32(g)
     left = tiles_m - t_in * fx.Int32(g)

@@ -48,7 +48,16 @@ C = _load("mm_small_config", os.path.join("_vendor", "small", "config.py"))
 W, E, H, NI, K = 8, 16, 6144, 3072, 4
 #: M3 / M3.1 Flash at EP8 and EP4
 EP4 = (4, 32, H, NI, K)
-LAYOUTS = [(W, E, H, NI, K), EP4]
+#: DeepSeek V4 Pro / V4.1 Flash at EP8 and EP4 (aiter's DSv4 rows; V4 Pro EP4: aiter's untuned base rows)
+V4P8, V41F8, V41F4, V4P4 = (
+    (8, 48, 7168, 3072, 6),
+    (8, 48, 5120, 2304, 6),
+    (4, 96, 5120, 2304, 6),
+    (4, 96, 7168, 3072, 6),
+)
+M3_LAYOUTS = [(W, E, H, NI, K), EP4]
+DSV4 = [V4P8, V41F8, V41F4, V4P4]
+LAYOUTS = M3_LAYOUTS + DSV4
 #: aiter's u32 bound on the token-row regions (mega_moe_small_m.py _TOKEN_REGION_END)
 _TOKEN_REGION_END = (1 << 31) - (1 << 16)
 
@@ -85,8 +94,15 @@ def test_layout_sizes(cap, layout):
         meta,
     )
     assert S.small_window_bytes(cap, world=W, epr=E, topk=K, hidden=H) == lay["total"]
-    # ~37 / ~74 MiB at EP8 (plan sec. 1 A5: aiter's comb_inp size), ~21 / ~42 at EP4
-    want = {(8, 256): 36.9, (8, 512): 73.8, (4, 256): 18.7, (4, 512): 37.4}[(W, cap)]
+    # M3 ~37 / ~74 MiB at EP8 (plan sec. 1 A5: aiter's comb_inp size), ~19 / ~37 at EP4; DSv4 by layout
+    want = {
+        M3_LAYOUTS[0]: (36.9, 73.8),
+        EP4: (18.7, 37.4),
+        V4P8: (43.9, 87.9),
+        V41F8: (31.8, 63.6),
+        V41F4: (21.7, 43.3),
+        V4P4: (29.7, 59.4),
+    }[layout][cap // 512]
     assert abs(lay["total"] / 2**20 - want) < 0.1, lay["total"] / 2**20
     # aiter's u32 offsets from the row / scale bases; 16 B aligned rows
     assert need["rows"] <= _TOKEN_REGION_END and need["scales"] <= _TOKEN_REGION_END
@@ -112,13 +128,13 @@ def test_small_window_bytes_zero():
 
 def _grid():
     for world, epr, hidden, inter, topk in itertools.product(
-        (2, 4, 8), (8, 16, 32), (5120, 6144, 7168), (2304, 3072), (4, 6)
+        (2, 4, 8), (8, 16, 32, 48, 96), (5120, 6144, 7168), (2304, 3072), (4, 6)
     ):
         for m_max in (1 << i for i in range(0, 14)):
             for small, act, limit, arch, num_cu, unc in itertools.product(
                 (None, 0, 256, 512, 128),
                 ("silu", "swigluoai"),
-                (0.0, 7.0),
+                (0.0, 7.0, 10.0),
                 ("gfx950", "gfx942"),
                 (256, 304),
                 (True, False),
@@ -232,11 +248,52 @@ def test_cap_rule_values():
     wcap = S.small_window_cap
     assert wcap(None, m_max=512, world=4, epr=32, hidden=H, topk=K) == 512
     assert wcap(None, m_max=512, world=4, epr=16, hidden=H, topk=K) == 0
+    # DeepSeek V4: auto takes silu with a limit; swigluoai, no limit, or a shape off the tables stays off
+    for lay in DSV4:
+        dw, de, dh, di, dk = lay
+        v4 = dict(
+            m3,
+            world=dw,
+            epr=de,
+            hidden=dh,
+            inter=di,
+            topk=dk,
+            act="silu",
+            swiglu_limit=10.0,
+        )
+        assert [rule(None, m_max=m, **v4) for m in (1, 256, 512, 1024)] == [
+            256,
+            256,
+            512,
+            0,
+        ]
+        assert rule(512, m_max=16384, **v4) == 512
+        assert rule(None, m_max=256, **{**v4, "act": "swigluoai"}) == 0
+        assert rule(None, m_max=256, **{**v4, "swiglu_limit": 0.0}) == 0
+        # explicit: the layout's act (silu, also without a limit); swigluoai is refused
+        assert rule(256, m_max=256, **{**v4, "swiglu_limit": 0.0}) == 256
+        with pytest.raises(ValueError):
+            rule(256, m_max=256, **{**v4, "act": "swigluoai"})
+        for bad in (
+            dict(inter=2048),
+            dict(topk=8),
+            dict(epr=de // 2),
+            dict(num_cu=304),
+        ):
+            assert rule(None, m_max=256, **{**v4, **bad}) == 0
+            with pytest.raises(ValueError):
+                rule(256, m_max=256, **{**v4, **bad})
+        assert wcap(None, m_max=512, world=dw, epr=de, hidden=dh, topk=dk) == 512
 
 
 def test_layouts_agree():
     assert tuple(S.LAYOUTS) == tuple(C.LAYOUTS) == tuple(map(tuple, LAYOUTS))
     assert S.LAYOUT == C.LAYOUT == LAYOUTS[0] and C.LAYOUT_EP4 == EP4
+    assert (C.LAYOUT_V4P8, C.LAYOUT_V41F8, C.LAYOUT_V41F4, C.LAYOUT_V4P4) == tuple(DSV4)
+    # small.py's copy of the activations (it imports no config)
+    assert S.LAYOUT_ACT == C.LAYOUT_ACT
+    assert {S.LAYOUT_ACT[lay] for lay in M3_LAYOUTS} == {"swigluoai"}
+    assert {S.LAYOUT_ACT[lay] for lay in DSV4} == {"silu"}
     # EP8's table is the default of every entry point
     assert C.buckets(512) == C.buckets(512, LAYOUTS[0])
     assert C.kernel_kwargs(
@@ -263,20 +320,28 @@ def test_env_override(monkeypatch):
 @pytest.mark.parametrize("cap", [256, 512])
 def test_bucket_table(cap, layout):
     W, E, H, NI, K = layout
+    m3 = layout in M3_LAYOUTS
     rows = C.TABLES[layout][1][cap]
     aiter_buckets = tuple(b for b in (1, 4, 8, 16, 32, 64, 128, 256, 512) if b <= cap)
     assert tuple(sorted(rows)) == aiter_buckets
-    # mori's extra buckets on bucket 128's build: EP8 cap 512's 176; EP4's 192, routed only
-    extra = {192: 128} if layout == EP4 else {176: 128} if cap == 512 else {}
+    # mori's extra buckets on bucket 128's build: EP8 cap 512's 176; EP4's 192, routed only; none for DSv4
+    extra = {}
+    if layout == EP4:
+        extra = {192: 128}
+    elif m3 and cap == 512:
+        extra = {176: 128}
     sh_extra = {} if layout == EP4 else extra
     assert C._extra(cap, layout) == extra and C._extra(cap, layout, True) == sh_extra
     assert C.buckets(cap, layout) == tuple(sorted({*aiter_buckets, *extra}))
     assert C.buckets(cap, layout, True) == tuple(sorted({*aiter_buckets, *sh_extra}))
+    tuned = layout != V4P4
     for b, kw in rows.items():
+        # aiter's capacity-512 V4.1 Flash EP8 buckets 256 / 512: 512 combine reducers
+        red = 512 if (layout, cap) == (V41F8, 512) and b >= 256 else 256
         assert (
             kw["fuse_mtpr"] == cap
             and kw["fuse_cap"] == W * cap
-            and kw["fused"] == (256, 256, W * cap, 256)
+            and kw["fused"] == (256, 256, W * cap, red)
         )
         assert (
             kw["model_dim"],
@@ -292,8 +357,12 @@ def test_bucket_table(cap, layout):
         )
         # aiter's _small_m_block_m: 32-row m-tiles up to 128 tokens an EP group
         assert kw["sort_block_m"] == (32 if b * W <= 128 else 64)
-        assert (
-            kw["tok_done"] == (b <= 4) and kw["tok_counters"] and kw["bf16_rows_always"]
+        assert kw["tok_done"] == (tuned and b <= 4) and kw["tok_counters"] == tuned
+        # M3: BF16 rows always; DSv4: BF16 rows but FP8 from a rank with many rows (aiter's rule)
+        assert kw.get("bf16_rows_always", False) == m3
+        # aiter's shared-mode keys are no routed compile kwargs
+        assert not {"shared_dispatch_cu", "shared_tile", "shared_dispatch_xcd"} & set(
+            kw
         )
     # one launch protocol per capacity
     assert (
@@ -310,16 +379,72 @@ def test_bucket_table(cap, layout):
         )
         == 1
     )
-    assert rows[64] == rows[256]  # one kernel (plan sec. 3 table)
-    assert rows[128]["b_nt"] == 0 and rows[128]["g2_early"] == (2, 2)
+    if m3:
+        assert rows[64] == rows[256]  # one kernel (plan sec. 3 table)
+        assert rows[128]["b_nt"] == 0 and rows[128]["g2_early"] == (2, 2)
+    act0 = "swigluoai" if m3 else "silu"
+    assert rows[1]["act"] == act0 and rows[1]["swiglu_limit"] == (7.0 if m3 else 10.0)
     kw = C.kernel_kwargs(cap, 1, swiglu_limit=10.0, act="silu", layout=layout)
-    assert (
-        kw["act"] == "silu"
-        and kw["swiglu_limit"] == 10.0
-        and rows[1]["act"] == "swigluoai"
-    )
+    assert kw["act"] == "silu" and kw["swiglu_limit"] == 10.0
     # kwargs order kept (aiter's _launcher order), mori's knobs after
     assert list(kw)[: len(rows[1])] == list(rows[1])
+
+
+def test_dsv4_rows():
+    """Spot values of aiter's DSv4 small tunes (aiter 0832c584ee mega_moe_config.py)."""
+
+    def row(layout, cap, b):
+        return C.TABLES[layout][1][cap][b]
+
+    for cap in (256, 512):
+        # V4 Pro EP8: _V4_PRO_EP8_SMALL_KNOBS over the V4.1 Flash EP8 tune
+        assert (
+            row(V4P8, cap, 1)["g2_steal"] and row(V4P8, cap, 4)["num_dispatch_cu"] == 96
+        )
+        assert row(V4P8, cap, 32)["g2_steal"] and row(V4P8, cap, 32)["en_order"] == 7
+        p256 = row(V4P8, cap, 256)
+        assert (p256["n_major"], p256["comb_fp8_flat"], p256["g2_wide_fp8"]) == (
+            2,
+            True,
+            True,
+        )
+        # V4.1 Flash EP4: 32-row m-tiles and 32 producers in bucket 32
+        f32 = row(V41F4, cap, 32)
+        assert (f32["sort_block_m"], f32["num_dispatch_cu"], f32["head_uniform"]) == (
+            32,
+            32,
+            True,
+        )
+        # V4 Pro EP4: _fused_config's base rows (aiter serves it staged only)
+        assert not any(row(V4P4, cap, b).get("en_order") for b in C.buckets(cap, V4P4))
+        assert C.TABLES[V4P4][0][cap] == (False, False, 0, False)
+    p512 = row(V4P8, 512, 512)
+    assert p512["g1_pair"] and p512["n_major_halves"] and p512["g2_early"] == (2, 12)
+    assert p512["comb_hot_reducers"] == 512
+    # V4.1 Flash EP8 capacity 512: local counts in every bucket, comb_flag_first in buckets 256 / 512 only
+    assert C.TABLES[V41F8][0] == {
+        256: (True, True, 4, False),
+        512: (True, True, 4, True),
+    }
+    for b in C.buckets(512, V41F8):
+        kw = row(V41F8, 512, b)
+        assert kw["local_counts"] and kw["prod_cnt_first"] and kw["g2_spread"]
+        assert kw.get("comb_flag_first", False) == (b >= 256)
+    assert (
+        row(V41F8, 512, 512)["g1_pair"] == 2
+        and row(V41F8, 512, 512)["sh_slice_w"] == 60
+    )
+    assert not any(
+        row(V41F8, 256, b).get("local_counts") for b in C.buckets(256, V41F8)
+    )
+    # the shared-mode keys, for the shared mode
+    sh = {
+        "shared_dispatch_cu": 160,
+        "shared_tile": (128, 64, 128),
+        "shared_dispatch_xcd": True,
+    }
+    assert C.SH_AITER_ROWS[V41F8] == {512: {256: sh, 512: sh}}
+    assert not any(C.SH_AITER_ROWS[lay] for lay in (V4P8, V41F4, V4P4))
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
@@ -329,6 +454,17 @@ def test_overrides(cap, layout):
     def kw_of(b):
         return C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai", layout=layout)
 
+    _, table, ovr = C.TABLES[layout]
+    if layout in DSV4:
+        # DSv4: aiter's rows, mori's knobs off
+        assert ovr == {}
+        for b in C.buckets(cap, layout):
+            assert kw_of(b) == {
+                **table[cap][b],
+                "swiglu_limit": 7.0,
+                "act": "swigluoai",
+            }
+        return
     assert kw_of(128)["b_nt"] == 3
     assert kw_of(256)["pair_plan"] == 497 and kw_of(cap)["pair_plan"] == 497
     for b in (1, 4):
@@ -346,7 +482,6 @@ def test_overrides(cap, layout):
     else:
         assert not any(kw_of(b).get("g1_rev") for b in C.buckets(cap, layout))
         assert not any(kw_of(b).get("front_split") for b in C.buckets(cap, layout))
-    _, table, ovr = C.TABLES[layout]
     for b in C.buckets(cap, layout):
         src = C._extra(cap, layout).get(b, b)
         kw, row = kw_of(b), table[cap][src]
@@ -367,7 +502,7 @@ def test_overrides(cap, layout):
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("cap", [256, 512])
 def test_protocol_knobs(cap, layout):
-    # the flag / fence knobs are kept equal in every bucket, also at coh 0
+    # the flag / fence knobs are kept equal in every bucket, also at coh 0 (rank-local ones excepted)
     rows = [
         C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai", layout=layout)
         for b in C.buckets(cap, layout)
@@ -375,9 +510,50 @@ def test_protocol_knobs(cap, layout):
     assert len({C.protocol(kw) for kw in rows}) == 1
     assert C.protocol(rows[0])[:4] == C.TABLES[layout][0][cap]
     assert set(C.PROTOCOL_KWARGS) <= set(C.EXTRA_KWARGS)
+    assert set(C.RANK_LOCAL_KWARGS) <= set(C.PROTOCOL_KWARGS)
     coh0 = [{**kw, **C.coh0_kwargs(kw)} for kw in rows]
     assert len({C.protocol(kw) for kw in coh0}) == 1
     assert not any(kw.get("prod_lean") or kw.get("comb_lean", 0) & 1 for kw in coh0)
+
+
+def test_rank_local_protocol():
+    # comb_flag_first orders a rank's own counter reset against its publish: free per bucket with double-buffered
+    # counters (aiter's V4.1 Flash EP8 capacity-512 rows), a protocol field without them
+    kw = C.kernel_kwargs(512, 128, swiglu_limit=10.0, act="silu", layout=V41F8)
+    assert kw["tok_counters"] and not kw.get("comb_flag_first")
+    assert C.protocol({**kw, "comb_flag_first": True}) == C.protocol(kw)
+    assert C.protocol({**kw, "plan_fast": 2}) != C.protocol(kw)
+    single = {**kw, "tok_counters": False}
+    assert C.protocol({**single, "comb_flag_first": True}) != C.protocol(single)
+
+
+def test_default_coh():
+    want = {
+        M3_LAYOUTS[0]: (1, 1),
+        EP4: (1, 1),
+        V4P8: (0, 0),
+        V41F8: (0, 0),
+        V41F4: (0, 0),
+        V4P4: (0, 0),
+    }
+    for layout, (c256, c512) in want.items():
+        assert (C.default_coh(256, layout), C.default_coh(512, layout)) == (c256, c512)
+        # coh 0 where a bucket sends wide FP8 rows (coh >= 1 refuses them), else the layout's COH (M3: 1)
+        for cap in (256, 512):
+            wide = any(
+                kw.get("g2_wide_fp8") for kw in C.TABLES[layout][1][cap].values()
+            )
+            assert C.wide_fp8(cap, layout) == wide
+            assert C.default_coh(cap, layout) == (0 if wide else C.COH.get(layout, 0))
+    # the op refuses MM_SMALL_COH >= 1 there: V4 Pro EP8 at both caps, V4.1 Flash EP8 at 512
+    assert {
+        (lay, cap) for lay in LAYOUTS for cap in (256, 512) if C.wide_fp8(cap, lay)
+    } == {
+        (V4P8, 256),
+        (V4P8, 512),
+        (V41F8, 512),
+    }
+    assert set(C.COH) == set(M3_LAYOUTS)
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)

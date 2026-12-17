@@ -38,8 +38,18 @@ import re
 
 #: (world, experts per rank, hidden, inter, topk) of MiniMax M3 / M3.1 Flash at EP8
 LAYOUT = (8, 16, 6144, 3072, 4)
-#: the layouts the small path supports (config.TABLES): M3 / M3.1 Flash at EP8 and EP4
-LAYOUTS = (LAYOUT, (4, 32, 6144, 3072, 4))
+#: the layouts the small path supports (config.TABLES): M3 / M3.1 Flash at EP8 and EP4, DeepSeek V4 Pro and V4.1
+#: Flash at EP8 and EP4 (routed experts only)
+LAYOUTS = (
+    LAYOUT,
+    (4, 32, 6144, 3072, 4),
+    (8, 48, 7168, 3072, 6),
+    (8, 48, 5120, 2304, 6),
+    (4, 96, 5120, 2304, 6),
+    (4, 96, 7168, 3072, 6),
+)
+#: each layout's activation, the one auto turns the path on for (mirrors config.LAYOUT_ACT)
+LAYOUT_ACT = dict(zip(LAYOUTS, ("swigluoai",) * 2 + ("silu",) * 4))
 #: token capacities per rank (aiter's DEFAULT_SMALL_M_MTPRS)
 CAPS = (256, 512)
 _ALIGN = 256
@@ -169,8 +179,8 @@ def small_from_env(small):
 
 
 def small_supported(*, world, epr, hidden, inter, topk, arch, num_cu, uncached) -> bool:
-    """Whether the small path can run: gfx950 with 256 CUs (the kernel splits work over 8 XCDs), an M3 shape
-    (:data:`LAYOUTS`), and uncached cco windows (peer stores bypass the writer's L2)."""
+    """Whether the small path can run: gfx950 with 256 CUs (the kernel splits work over 8 XCDs), a shape of
+    :data:`LAYOUTS`, and uncached cco windows (peer stores bypass the writer's L2)."""
     return (
         arch == "gfx950"
         and num_cu == 256
@@ -195,7 +205,9 @@ def small_cap_rule(
     uncached,
 ) -> int:
     """The constructor's capacity: ``None`` (auto) = 256 / 512 for ``m_max`` <= 256 / 512 on a supported
-    swigluoai instance, else 0; ``0`` = off; ``256`` / ``512`` = explicit (ValueError when unsupported).
+    instance with its layout's activation (:data:`LAYOUT_ACT`) and a ``swiglu_limit``, else 0; ``0`` = off;
+    ``256`` / ``512`` = explicit (ValueError when unsupported, or with an activation other than the layout's and
+    the kernel's own ``"silu"``).
     """
     ok = small_supported(
         world=world,
@@ -208,7 +220,8 @@ def small_cap_rule(
         uncached=uncached,
     )
     if small is None:
-        if not (ok and act == "swigluoai" and swiglu_limit > 0):
+        act_ok = act == LAYOUT_ACT.get((world, epr, hidden, inter, topk))
+        if not (ok and act_ok and swiglu_limit > 0):
             return 0
         return 256 if m_max <= 256 else 512 if m_max <= 512 else 0
     small = int(small)
@@ -222,12 +235,18 @@ def small_cap_rule(
             f"{LAYOUTS} and uncached cco windows; got {arch}, {num_cu} CUs, "
             f"{(world, epr, hidden, inter, topk)}, uncached={bool(uncached)}: pass small=0"
         )
+    want = LAYOUT_ACT[(world, epr, hidden, inter, topk)]
+    if act not in (want, "silu"):
+        raise ValueError(
+            f"small={small}: the small path runs {(world, epr, hidden, inter, topk)} with act={want!r}, "
+            f"got act={act!r}: pass small=0"
+        )
     return small
 
 
 def small_window_cap(small, *, m_max, world, epr, hidden, topk) -> int:
     """``window_bytes_for``'s capacity: a superset of :func:`small_cap_rule` (it knows no inter, act or
-    hardware, so auto counts every M3-shaped instance with ``m_max`` <= 512)."""
+    hardware, so auto counts every :data:`LAYOUTS` shape with ``m_max`` <= 512)."""
     if small is None:
         if (world, epr, hidden, topk) not in {
             (w, e, h, k) for w, e, h, _, k in LAYOUTS
@@ -749,6 +768,7 @@ __all__ = [
     "CAPS",
     "LAYOUT",
     "LAYOUTS",
+    "LAYOUT_ACT",
     "SmallPath",
     "compile_kwargs",
     "peer_offsets",

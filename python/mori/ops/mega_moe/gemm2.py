@@ -383,10 +383,17 @@ class MxMfma:
 # --- 256-row tiles of the expert segments --------------------------------------------
 
 
+def table_width(experts):
+    """Words of one row of the per-expert LDS tables: 64, or 128 for 65-128 experts."""
+    return 64 if experts <= 64 else 128
+
+
 def tile_table(tile_end, lane_id, *, SBM, experts, bm=256):
     """Per-lane 256-row (``bm``-row) tile counts of the local experts (lane e: expert e), from
     Prepare's cumulative SBM-tile ends. Returns the per-lane values and the tile total.
     """
+    if experts > 64:
+        return _tile_table2(tile_end, lane_id, SBM=SBM, experts=experts, bm=bm)
     ends = global_typed_ptr(tile_end, T.i32)
     ok = lane_id < fx.Int32(experts)
     li = ok.select(lane_id, fx.Int32(0))
@@ -405,16 +412,76 @@ def tile_table(tile_end, lane_id, *, SBM, experts, bm=256):
     return (prev_l, seg_l, tiles_l, cum_l), total
 
 
+def _tile_table2(tile_end, lane_id, *, SBM, experts, bm):
+    """``tile_table`` for 65-128 experts: lane l holds experts l and 64 + l, each value a pair, the scan
+    carried from the first to the second."""
+    ends = global_typed_ptr(tile_end, T.i32)
+    vals, carry = [], fx.Int32(0)
+    for c in range(2):
+        e = lane_id + fx.Int32(64 * c)
+        ok = e < fx.Int32(experts)
+        li = ok.select(e, fx.Int32(0))
+        end_l = ends[li]
+        prev_l = (ok & (e > fx.Int32(0))).select(
+            ends[(li > fx.Int32(0)).select(li - fx.Int32(1), fx.Int32(0))], fx.Int32(0)
+        )
+        seg_l = ok.select((end_l - prev_l) * fx.Int32(SBM), fx.Int32(0))
+        tiles_l = (seg_l + fx.Int32(bm - 1)) >> fx.Int32(bm.bit_length() - 1)
+        cum_l = _wave_inclusive_scan_i32(tiles_l, lane_id) + carry
+        carry = fx.Int32(
+            rocdl.readfirstlane(
+                T.i32, fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(63 * 4), cum_l))
+            )
+        )
+        vals.append((prev_l, seg_l, tiles_l, cum_l))
+    return tuple(zip(*vals)), carry
+
+
 def tile_table_to_lds(values, tab_lds, lane_id):
     """Park the per-lane table in LDS (every wave writes the same values), so the
-    persistent loop does not keep it in VGPRs."""
+    persistent loop does not keep it in VGPRs. Pairs (65-128 experts): rows of 128, expert e at word e.
+    """
     p = lds_typed_ptr(tab_lds, T.i32)
     for i, v in enumerate(values):
-        p[fx.Int32(i * 64) + lane_id] = v
+        if isinstance(v, tuple):
+            p[fx.Int32(i * 128) + lane_id] = v[0]
+            p[fx.Int32(i * 128 + 64) + lane_id] = v[1]
+        else:
+            p[fx.Int32(i * 64) + lane_id] = v
+
+
+def tile_find2(tab_lds, j, lane_id, *, SBM, experts, bm, rows=4):
+    """``tile_find`` over the 128-word rows of 65-128 experts; with ``rows`` 5, also the expert's fifth-row word."""
+    p = lds_typed_ptr(tab_lds, T.i32)
+    best = fx.Int32(0)
+    for c in range(2):
+        e_l = lane_id + fx.Int32(64 * c)
+        cum_c = fx.Int32(p[fx.Int32(3 * 128 + 64 * c) + lane_id])
+        best = ((e_l < fx.Int32(experts)) & (cum_c <= j)).select(
+            e_l + fx.Int32(1), best
+        )
+    e = fx.Int32(rocdl.readfirstlane(T.i32, _wave_reduce_max_i32(best, lane_id)))
+    e = (e < fx.Int32(experts)).select(e, fx.Int32(experts - 1))
+    prev_e, seg_e, tiles_e, cum_e = [
+        fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(p[fx.Int32(i * 128) + e])))
+        for i in range(4)
+    ]
+    t_in = j - (cum_e - tiles_e)
+    row_base = prev_e * fx.Int32(SBM) + t_in * fx.Int32(bm)
+    left = seg_e - t_in * fx.Int32(bm)
+    valid = (left > fx.Int32(bm)).select(
+        fx.Int32(bm), (left > fx.Int32(0)).select(left, fx.Int32(0))
+    )
+    if rows == 5:
+        flag = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(p[fx.Int32(4 * 128) + e])))
+        return row_base, e, valid, left, flag
+    return row_base, e, valid
 
 
 def tile_find(tab_lds, j, lane_id, *, SBM, experts, bm=256):
     """(row_base, expert, valid_rows) of 256-row (``bm``-row) tile ``j`` -- LDS and wave ops only."""
+    if experts > 64:
+        return tile_find2(tab_lds, j, lane_id, SBM=SBM, experts=experts, bm=bm)
     p = lds_typed_ptr(tab_lds, T.i32)
     prev_l, seg_l, tiles_l, cum_l = [
         fx.Int32(p[fx.Int32(i * 64) + lane_id]) for i in range(4)
@@ -795,7 +862,7 @@ def compile_gemm2_8wave_sdma(
     if plan_free:
         # A comm wave spins on every chunk before the comm workgroup resets cdone.
         assert npes >= 2, "plan_free needs a peer"
-        assert experts <= 64, "the section table holds one expert per lane"
+        assert experts <= 128, "the section table holds two experts per lane"
         assert TS == TE + npes, f"bigcnt rows hold {TS} segments, expected {TE + npes}"
     inv_pipe = bool(inv_pipe)
     assert plan_free or not inv_pipe, "inv_pipe needs plan_free"
@@ -877,11 +944,14 @@ def compile_gemm2_8wave_sdma(
     LAND_K = min(63, max(1, -(-int(layout.recv_rows) // (LAND_NB * 64))))
     log2_max_tok = max_tok.bit_length() - 1
 
-    epi_bytes = 128 * 256 + 128 * 8 + 3 * 256 * 4 + (5 if G2_HK == 3 else 4) * 64 * 4
+    # per-expert LDS rows: one word an expert (65-128 experts: lane l holds experts l and 64 + l)
+    TW = table_width(experts)
+    WIDE = TW > 64
+    epi_bytes = 128 * 256 + 128 * 8 + 3 * 256 * 4 + (5 if G2_HK == 3 else 4) * TW * 4
     assert 4 * (a_lds_size + b_lds_size) + epi_bytes + pf_bytes <= LDS_LIMIT_BYTES
     if plan_free:
         # WG 0 keeps one start-of-expert array per wave in a main-loop buffer it never uses.
-        assert 8 * 64 * 4 <= a_lds_size
+        assert 8 * TW * 4 <= a_lds_size
 
     kname = (
         f"mega_moe_gemm2_n{N}_k{K}_e{experts}_t{topk}_p{npes}_m{max_tok}_s{SBM}"
@@ -914,7 +984,7 @@ def compile_gemm2_8wave_sdma(
         E_src: fx.Array[fx.Float8E4M3FN, 256 * 4, 16]  # packed srcmap word per tile row
         E_wts: fx.Array[fx.Float8E4M3FN, 256 * 4, 16]  # routing weight per tile row
         E_tab: fx.Array[
-            fx.Float8E4M3FN, (5 if G2_HK == 3 else 4) * 64 * 4, 16
+            fx.Float8E4M3FN, (5 if G2_HK == 3 else 4) * TW * 4, 16
         ]  # the tile table (HK=3: + flags)
         if plan_free:
             E_pf: fx.Array[fx.Float8E4M3FN, pf_bytes, 16]  # the section table
@@ -1056,6 +1126,66 @@ def compile_gemm2_8wave_sdma(
                 pf_st(fx.Int32(PF_MISC + 2), enabled.select(fx.Int32(1), fx.Int32(0)))
                 pf_st(fx.Int32(PF_MISC + 4), nmem)
 
+        def pf_issue2():
+            """``pf_issue`` for 65-128 experts: two counts a thread (experts lane and 64 + lane)."""
+            tid = fx.Int32(fx.thread_idx.x)
+            wave = tid // fx.Int32(64)
+            lane = tid % fx.Int32(64)
+            okp = wave < fx.Int32(npes)
+            pe = okp.select(wave, fx.Int32(0))
+            bc = global_typed_ptr(out_row, T.i32)
+            okj, cnt = [], []
+            for c in range_constexpr(2):
+                jc = lane + fx.Int32(64 * c)
+                ok_c = jc < fx.Int32(experts)
+                okj.append(ok_c)
+                cnt.append(
+                    fx.Int32(bc[pe * fx.Int32(experts) + ok_c.select(jc, fx.Int32(0))])
+                )
+            gcol = fx.Int32(0)
+            par = fx.Int32(comm_ops.load_i32_system(cursor, fx.Int32(0)))
+            pc0 = fx.Int32(comm_ops.load_i32_system(tile_base, fx.Int32(rank)))
+            pc1 = fx.Int32(comm_ops.load_i32_system(tile_base, fx.Int32(npes + rank)))
+            return okp, okj, wave, lane, cnt, gcol, par, pc0, pc1
+
+        def pf_write2(ld):
+            """``pf_write`` for 65-128 experts: the expert scan over the two halves, carried."""
+            okp, okj, wave, lane, cnt, gcol, par, pc0, pc1 = ld
+            gcol = okp.select(gcol, fx.Int32(0))
+            enabled, a, b, nmem = pair_of(par, pc0, pc1)
+            tot = fx.Int32(0)
+            for c in range_constexpr(2):
+                jc = lane + fx.Int32(64 * c)
+                ok_c = okp & okj[c]
+                cnt_c = ok_c.select(cnt[c], fx.Int32(0))
+                le = (a <= jc).select(fx.Int32(1), fx.Int32(0)) + (
+                    (b <= jc) & (b != a)
+                ).select(fx.Int32(1), fx.Int32(0))
+                nle = enabled.select(le, fx.Int32(0))
+                incl = _wave_inclusive_scan_i32(cnt_c, lane) + tot
+                cum_n = incl - cnt_c + nle * gcol
+                tot = fx.Int32(
+                    rocdl.readfirstlane(
+                        T.i32,
+                        fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(63 * 4), incl)),
+                    )
+                )
+                rec = fx.Int32(PF_REC) + (jc * fx.Int32(npes) + wave) * fx.Int32(
+                    PF_REC_W
+                )
+                if ok_c:
+                    pf_st(rec, cum_n)
+                    pf_st(rec + fx.Int32(2), cnt_c)
+            if okp & (lane == fx.Int32(0)):
+                pe_w = fx.Int32(PF_PE) + wave * fx.Int32(PF_PE_W)
+                pf_st(pe_w, gcol)
+                pf_st(pe_w + fx.Int32(4), tot + nmem * gcol)
+            if (wave == fx.Int32(0)) & (lane == fx.Int32(0)):
+                pf_st(fx.Int32(PF_MISC), a)
+                pf_st(fx.Int32(PF_MISC + 1), b)
+                pf_st(fx.Int32(PF_MISC + 2), enabled.select(fx.Int32(1), fx.Int32(0)))
+                pf_st(fx.Int32(PF_MISC + 4), nmem)
+
         def pf_prefix():
             """Pass 2: exclusive prefixes over pe (normal sections, group section, n_send ->
             send_base), avail, the padded group section. Needs an LDS barrier after."""
@@ -1069,7 +1199,7 @@ def compile_gemm2_8wave_sdma(
                     c = pf_ld(i + fx.Int32(2))
                     pf_st(i + fx.Int32(1), run)
                     run = run + c
-            if tid == fx.Int32(64):
+            if tid == fx.Int32(128 if WIDE else 64):
                 g = fx.Int32(0)
                 s = fx.Int32(0)
                 for q in range_constexpr(npes):
@@ -1103,21 +1233,44 @@ def compile_gemm2_8wave_sdma(
             closed form; and 1 for a valid row outside its predicted run (else 0)."""
             # The tile's expert: the segment that holds row_base (one ballot over the tile table).
             tabp = lds_typed_ptr(lds_addr(lds.E_tab), T.i32)
-            start_l = fx.Int32(tabp[lane_id]) * fx.Int32(SBM)
-            seg_l = fx.Int32(tabp[fx.Int32(64) + lane_id])
-            hit = (
-                (lane_id < fx.Int32(experts))
-                & (start_l <= row_base)
-                & (row_base < start_l + seg_l)
-            )
-            mask = fx.Int64(rocdl.ballot(T.i64, hit))
-            e = fx.Int32(fx.math.ctpop(mask - fx.Int64(1)))
-            e = (e < fx.Int32(experts)).select(e, fx.Int32(0))
-            seg0 = fx.Int32(
-                rocdl.readfirstlane(
-                    T.i32, fx.Int32(rocdl.ds_bpermute(T.i32, e * fx.Int32(4), start_l))
+            if const_expr(WIDE):
+                # a ballot per half; the first half's hit, else the second's
+                ms = []
+                for c in range_constexpr(2):
+                    e_l = lane_id + fx.Int32(64 * c)
+                    start_c = fx.Int32(tabp[e_l]) * fx.Int32(SBM)
+                    seg_c = fx.Int32(tabp[fx.Int32(TW) + e_l])
+                    hit_c = (
+                        (e_l < fx.Int32(experts))
+                        & (start_c <= row_base)
+                        & (row_base < start_c + seg_c)
+                    )
+                    ms.append(fx.Int64(rocdl.ballot(T.i64, hit_c)))
+                e = (ms[0] != fx.Int64(0)).select(
+                    fx.Int32(fx.math.ctpop(ms[0] - fx.Int64(1))),
+                    fx.Int32(64) + fx.Int32(fx.math.ctpop(ms[1] - fx.Int64(1))),
                 )
-            )
+                e = (e < fx.Int32(experts)).select(e, fx.Int32(0))
+                seg0 = fx.Int32(
+                    rocdl.readfirstlane(T.i32, fx.Int32(tabp[e]))
+                ) * fx.Int32(SBM)
+            else:
+                start_l = fx.Int32(tabp[lane_id]) * fx.Int32(SBM)
+                seg_l = fx.Int32(tabp[fx.Int32(64) + lane_id])
+                hit = (
+                    (lane_id < fx.Int32(experts))
+                    & (start_l <= row_base)
+                    & (row_base < start_l + seg_l)
+                )
+                mask = fx.Int64(rocdl.ballot(T.i64, hit))
+                e = fx.Int32(fx.math.ctpop(mask - fx.Int64(1)))
+                e = (e < fx.Int32(experts)).select(e, fx.Int32(0))
+                seg0 = fx.Int32(
+                    rocdl.readfirstlane(
+                        T.i32,
+                        fx.Int32(rocdl.ds_bpermute(T.i32, e * fx.Int32(4), start_l)),
+                    )
+                )
             enabled, a, b, gpad = pf_misc()
             mem = enabled & ((e == a) | (e == b))
             # The row: section, offset in its (section, pe) run, place in my run for pe.
@@ -1170,7 +1323,7 @@ def compile_gemm2_8wave_sdma(
             tabp = lds_typed_ptr(lds_addr(lds.E_tab), T.i32)
             # The expert whose segment holds tile t: the last one starting at or before it.
             lo = fx.Int32(0)
-            for step in (32, 16, 8, 4, 2, 1):
+            for step in (64, 32, 16, 8, 4, 2, 1):
                 if const_expr(step < experts):
                     cand = lo + fx.Int32(step)
                     okc = cand < fx.Int32(experts)
@@ -1203,7 +1356,7 @@ def compile_gemm2_8wave_sdma(
             gcol_p, pfx_g_p = pv[0], pv[1]
             stp = lds_typed_ptr(st_p, T.i32)
             lo = fx.Int32(0)
-            for step in (32, 16, 8, 4, 2, 1):
+            for step in (64, 32, 16, 8, 4, 2, 1):
                 if const_expr(step < experts):
                     cand = lo + fx.Int32(step)
                     okc = cand < fx.Int32(experts)
@@ -1718,13 +1871,57 @@ def compile_gemm2_8wave_sdma(
             )
             return row_base, e, valid, half
 
+        def hk_flags2(values, tab_lds, lane_id):
+            """``hk_flags`` for 65-128 experts (pairs, the fifth row at 4 * 128)."""
+            for c in range_constexpr(2):
+                prev_l, seg_l, tiles_l = values[0][c], values[1][c], values[2][c]
+                e_l = lane_id + fx.Int32(64 * c)
+                ok = (e_l < fx.Int32(experts)) & (tiles_l > fx.Int32(0))
+                last = ok.select(tiles_l - fx.Int32(1), fx.Int32(0))
+                left = seg_l - last * fx.Int32(BLOCK_M)
+                probe = ok & (left > fx.Int32(LDS_BLOCK_M))
+                grow = probe.select(
+                    prev_l * fx.Int32(SBM)
+                    + last * fx.Int32(BLOCK_M)
+                    + fx.Int32(LDS_BLOCK_M),
+                    fx.Int32(0),
+                )
+                sm_idx = global_typed_ptr(trb, T.i32)[
+                    grow // fx.Int32(SBM)
+                ] + grow % fx.Int32(SBM)
+                packed = fx.Int32(global_typed_ptr(stids, T.i32)[sm_idx])
+                t = packed & fx.Int32(0x00FFFFFF)
+                sct = packed.shrui(fx.Int32(24)) & fx.Int32(0xFF)
+                real = (
+                    (t < fx.Int32(recv_cap))
+                    & (sct < fx.Int32(topk))
+                    & ((t >> fx.Int32(log2_max_tok)) < fx.Int32(npes))
+                )
+                flag = ok.select(
+                    probe.select(real.select(fx.Int32(0), fx.Int32(1)), fx.Int32(1)),
+                    fx.Int32(0),
+                )
+                _st_lds_i32(tab_lds, fx.Int32(4 * 128 + 64 * c) + lane_id, flag)
+
+        def tile_find_hk2(tab_lds, j, lane_id):
+            """``tile_find_hk`` for 65-128 experts."""
+            row_base, e, valid, left, flag = tile_find2(
+                tab_lds, j, lane_id, SBM=SBM, experts=experts, bm=BLOCK_M, rows=5
+            )
+            half = (valid <= fx.Int32(LDS_BLOCK_M)) | (
+                (left <= fx.Int32(BLOCK_M)) & (flag != fx.Int32(0))
+            )
+            return row_base, e, valid, half
+
         def run_item(block_m, block_n, tab_lds):
             """MM_G2_HK: a row tile with no valid (HK=3: no real) row in its second LDS half takes the half item,
             else the full one (every wave of the workgroup finds the same)."""
             lane_o = opaque_i32(fx.thread_idx.x) % fx.Int32(64)
             if const_expr(G2_HK == 3):
                 # the real rows decide (the item keeps the row tile's n_valid: its padding rows have no out row)
-                rb, e, nv, one = tile_find_hk(tab_lds, block_m, lane_o)
+                rb, e, nv, one = (tile_find_hk2 if WIDE else tile_find_hk)(
+                    tab_lds, block_m, lane_o
+                )
             else:
                 rb, e, nv = tile_find(
                     tab_lds, block_m, lane_o, SBM=SBM, experts=experts, bm=BLOCK_M
@@ -2319,10 +2516,10 @@ def compile_gemm2_8wave_sdma(
             queue = fx.Int32(0)  # one SDMA channel per peer
             lay = layout
             tab_lds = lds_addr(lds.E_tab)
-            ld = pf_issue()
+            ld = (pf_issue2 if WIDE else pf_issue)()
             values, _ = tile_table(tile_end, lane, SBM=SBM, experts=experts, bm=BLOCK_M)
             tile_table_to_lds(values, tab_lds, lane)
-            pf_write(ld)
+            (pf_write2 if WIDE else pf_write)(ld)
             lds_barrier()
             pf_prefix()
             lds_barrier()
@@ -2350,7 +2547,7 @@ def compile_gemm2_8wave_sdma(
                 land_p = pf_land_off(p, lane, par)
                 # Each expert's first place for p (the inverse search), in a main-loop
                 # buffer this workgroup never uses, one array per wave.
-                st_p = lds_addr(lds.A_lds_cur_0) + wave * fx.Int32(64 * 4)
+                st_p = lds_addr(lds.A_lds_cur_0) + wave * fx.Int32(TW * 4)
                 enabled, a, b, _ = pf_misc()
                 okj = lane < fx.Int32(experts)
                 cum_l = pf_ld(
@@ -2366,6 +2563,23 @@ def compile_gemm2_8wave_sdma(
                         cum_l - mem_l.select(gcol_p, fx.Int32(0)), fx.Int32(0x7FFFFFFF)
                     ),
                 )
+                if const_expr(WIDE):
+                    j1 = lane + fx.Int32(64)
+                    ok1 = j1 < fx.Int32(experts)
+                    cum1 = pf_ld(
+                        fx.Int32(PF_REC)
+                        + (ok1.select(j1, fx.Int32(0)) * fx.Int32(npes) + p)
+                        * fx.Int32(PF_REC_W)
+                    )
+                    mem1 = enabled & ((j1 == a) | (j1 == b))
+                    _st_lds_i32(
+                        st_p,
+                        j1,
+                        ok1.select(
+                            cum1 - mem1.select(gcol_p, fx.Int32(0)),
+                            fx.Int32(0x7FFFFFFF),
+                        ),
+                    )
                 if p != fx.Int32(rank):
                     w = cco.Window(win)
                     sdma = cco.DevComm(dev_comm).sdma()
@@ -2540,15 +2754,15 @@ def compile_gemm2_8wave_sdma(
             tab_lds = lds_addr(lds.E_tab)
             lane = fx.thread_idx.x % fx.Int32(64)
             if const_expr(plan_free):
-                ld = pf_issue()
+                ld = (pf_issue2 if WIDE else pf_issue)()
             values, n_tiles = tile_table(
                 tile_end, lane, SBM=SBM, experts=experts, bm=BLOCK_M
             )
             tile_table_to_lds(values, tab_lds, lane)
             if const_expr(G2_HK == 3):
-                hk_flags(values, tab_lds, lane)
+                (hk_flags2 if WIDE else hk_flags)(values, tab_lds, lane)
             if const_expr(plan_free):
-                pf_write(ld)
+                (pf_write2 if WIDE else pf_write)(ld)
             lds_barrier()
             if const_expr(plan_free):
                 pf_prefix()

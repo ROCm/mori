@@ -90,7 +90,7 @@ from .dispatch import (
     scheduler_phase,
 )
 from .lever2 import _a as l2a
-from .lever2 import l2_add, l2_lds, l2_row_tile, l2_table, store_quant_wt
+from .lever2 import l2_add, l2_lds, l2_row_tile, l2_table, l2_width, store_quant_wt
 from .lever2 import off_done as l2_off_done
 from .lever2 import off_q as l2_off_q
 from .lever2 import off_tail as l2_off_tail
@@ -235,6 +235,7 @@ def compile_gemm1_sdma(
     epi_remat: int = 0, epi_lean: int = 0, device_arm: bool = False, ph_addr: int = 0, l2_state: int = 0, l2_bmx: int = 0,
     short_rows: int = 0, mid_rows: int = 0, fx_bits: int = 0, act: str = "silu", swiglu_alpha: float = 1.702,
     lay1: bool = False, khm: int = 0, epi_t0: int = 0, l2_g2bm: int = 256, early_wgs: int = 0,
+    silu_rcp: int = 0,
 ):
     # fmt: on
     """Persistent GEMM1, one workgroup per CU, flat (m tile, n tile) work item per step.
@@ -440,7 +441,7 @@ def compile_gemm1_sdma(
             rank=gate_rank, arena=gate_arena, epr=gate_epr, quant_blocks=num_cu - 1,
             trace=prep_trace, split=prep_split, unroll=prep_unroll, prep_block=total_threads,
             fused=True, no_plan=no_plan, solo=bool(fx_bits & 256), pub1=bool(fx_bits & 512),
-            hoist=bool(fx_bits & 1024),
+            hoist=bool(fx_bits & 1024), lists=bool(fx_bits & 2048), lds_limit=lds_pool_bytes,
         )
         if pcfg.nblocks != num_cu or pcfg.PB != total_threads:
             raise ValueError("the prepare's grid must be the GEMM1's grid")
@@ -480,6 +481,8 @@ def compile_gemm1_sdma(
         raise ValueError(f"act={act!r}: 'silu' or 'swigluoai' (with swiglu_limit > 0)")
     ACT = str(act)
     ALPHA = float(swiglu_alpha) if act == "swigluoai" else 0.0
+    # ``silu_rcp`` (MM_SILU_RCP): silu as g * v_rcp_f32(1 + exp2(-g log2 e)), 1 ulp (no IEEE division)
+    SRCP = int(bool(silu_rcp))
     XB = sched_xcd_base(gate_arena) if xcd_order else 0    # words of ``sched``
     # F2-A2: ``Stage1SdmaPrepare.arm`` inside the kernel (the fused prepare's start + the layout), so a
     # stage1 call needs no host-side routing counts and no arm kernels
@@ -509,7 +512,11 @@ def compile_gemm1_sdma(
     if L2_STATE and not (ready_first and hoist_prologue and gate_arena is not None):
         raise ValueError("lever 2 is built for the ready-first, hoisted tile loop")
     if L2_STATE:
-        assert gate_arena.experts_per_rank <= 64
+        assert gate_arena.experts_per_rank <= 128
+    # lever 2's table: from 65 experts, 16-bit m-tile and row-tile indices
+    L2W = l2_width(gate_epr) if L2_STATE else 64
+    if L2W > 64:
+        assert -(-gate_arena.max_routes // sort_block_m) + gate_epr < 1 << 16
     XCAP = sched_xcd_cap(gate_arena) if xcd_order else 0
     rf_bytes = 48 if xcd_order else 32
     if ready_first and L2_STATE:
@@ -558,7 +565,8 @@ def compile_gemm1_sdma(
                       + (f"_fx{FX_BITS}" if FX_BITS else "")
                       + ("_ly2" if LAY1_KEY else "")
                       + (f"_w1c{int(b_cache_modifier)}" if b_cache_modifier else "")
-                      + (f"_oai{round(ALPHA * 1000)}" if ACT == "swigluoai" else ""),
+                      + (f"_oai{round(ALPHA * 1000)}" if ACT == "swigluoai" else "")
+                      + ("_rcp" if SRCP else ""),
                  known_block_size=[total_threads, 1, 1])
     def kernel(
         out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_w: fx.Tensor, tile_row_base: fx.Tensor,
@@ -636,7 +644,7 @@ def compile_gemm1_sdma(
             out_rsrc=None, out_scale_rsrc=os_rsrc, sorted_rsrc=trb_rsrc, tokens=0, inter_dim=inter_dim,
             m_repeat=m_repeat, num_acc_n=num_acc_n, sort_block_m=sort_block_m, tile_n=tile_n,
             num_waves=num_waves, lds_out=c_tile, swiglu_limit=swiglu_limit, always_valid=True,
-            out_tensor=out, evec=8, act=ACT, swiglu_alpha=ALPHA,
+            out_tensor=out, evec=8, act=ACT, swiglu_alpha=ALPHA, silu_rcp=bool(SRCP),
         )
 
         tid = fx.thread_idx.x
@@ -1320,7 +1328,7 @@ def compile_gemm1_sdma(
                                     pm = l2_lds(l2t_addr, L2_PREV)
                                     if pm >= fx.Int32(0):
                                         bm_, tgt_ = l2_row_tile(pm, l2_lds(l2t_addr, L2_PREV + 1), l2t_addr,
-                                                                sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM)
+                                                                sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM, w=L2W)
                                         old_ = l2_add(L2_STATE, bm_, 1)
                                         if old_ == tgt_ - fx.Int32(1):
                                             pos_ = l2_add(L2_STATE, l2_off_tail(L2_BMX), 1)
@@ -1345,7 +1353,7 @@ def compile_gemm1_sdma(
                                     pm_e = l2_lds(l2t_addr, L2_PREV)
                                     if pm_e >= fx.Int32(0):
                                         bm_e, tg_e = l2_row_tile(pm_e, l2_lds(l2t_addr, L2_PREV + 1), l2t_addr,
-                                                                 sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM)
+                                                                 sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM, w=L2W)
                                         old_e = l2_add(L2_STATE, bm_e, 1)
                                 tile_rec(item)
                             else:
@@ -1378,7 +1386,7 @@ def compile_gemm1_sdma(
                                     pm_f = l2_lds(l2t_addr, L2_PREV)
                                     if pm_f >= fx.Int32(0):
                                         bm_f, tgt_f = l2_row_tile(pm_f, l2_lds(l2t_addr, L2_PREV + 1), l2t_addr,
-                                                                  sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM)
+                                                                  sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM, w=L2W)
                                         if old_e == tgt_f - fx.Int32(1):
                                             pos_f = l2_add(L2_STATE, l2_off_tail(L2_BMX), 1)
                                             l2_add(L2_STATE, fx.Int32(l2_off_q(L2_BMX)) + pos_f, bm_f + fx.Int32(1))
@@ -1424,7 +1432,7 @@ def compile_gemm1_sdma(
                                     pe = l2_lds(l2t_addr, L2_PREV)
                                     if pe >= fx.Int32(0):
                                         bme, tge = l2_row_tile(pe, l2_lds(l2t_addr, L2_PREV + 1), l2t_addr,
-                                                               sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM)
+                                                               sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM, w=L2W)
                                         olde = l2_add(L2_STATE, bme, 1)
                                         if olde == tge - fx.Int32(1):
                                             pose = l2_add(L2_STATE, l2_off_tail(L2_BMX), 1)
@@ -1470,7 +1478,7 @@ def compile_gemm1_sdma(
                                 pm2 = l2_lds(l2t_addr, L2_PREV)
                                 if pm2 >= fx.Int32(0):
                                     bm2, tgt2 = l2_row_tile(pm2, l2_lds(l2t_addr, L2_PREV + 1), l2t_addr,
-                                                            sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM)
+                                                            sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM, w=L2W)
                                     old2 = l2_add(L2_STATE, bm2, 1)
                                     if old2 == tgt2 - fx.Int32(1):
                                         pos2 = l2_add(L2_STATE, l2_off_tail(L2_BMX), 1)

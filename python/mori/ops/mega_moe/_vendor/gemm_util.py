@@ -90,6 +90,21 @@ def _silu4(g0, g1, g2, g3):
     return g0 * q0, g1 * q1_, g2 * q2, g3 * q3
 
 
+@_comm_ops.traced
+def _silu4_rcp(g0, g1, g2, g3):
+    """``g * v_rcp_f32(1 + exp2(-g log2 e))`` for 4 values (MM_SILU_RCP): no division and no fallback path.
+    ``v_rcp_f32`` is within 1 ulp of 1 / b, so a result can differ from ``_silu4`` in the last place. For
+    g < -88.7, b = inf and the result is -0; for b >= 2^126 the reciprocal flushes to 0.
+    """
+    out = []
+    for g in (g0, g1, g2, g3):
+        b = fx.Float32(1.0) + fx.exp2(
+            g * fx.Float32(-1.4426950408889634), fastmath="afn"
+        )
+        out.append(g * fx.Float32(rocdl.rcp(T.f32, b.ir_value())))
+    return tuple(out)
+
+
 _PACK = 2  # fp4 micro-scale pack (per-32 E8M0): pack_M = pack_N = pack_K = 2
 
 
@@ -743,7 +758,7 @@ class SiluQuantEpilogue:
     def __init__(self, *, out_rsrc, out_scale_rsrc, sorted_rsrc, tokens, inter_dim, m_repeat, num_acc_n,
         sort_block_m, tile_n, num_waves, lds_out, evec, swiglu_limit=0.0, always_valid=False,
         out_tensor=None, out_dtype="fp8", act="silu", situ_beta=1.0, situ_linear_beta=1.0,
-        swiglu_alpha=1.702):
+        swiglu_alpha=1.702, silu_rcp=False):
     # fmt: on
         self._out_rsrc = out_rsrc
         self._out_scale_rsrc = out_scale_rsrc
@@ -761,6 +776,7 @@ class SiluQuantEpilogue:
         self._situ_beta = float(situ_beta)
         self._situ_linear_beta = float(situ_linear_beta)
         self._swiglu_alpha = float(swiglu_alpha)
+        self._silu = _silu4_rcp if silu_rcp else _silu4
         assert act in ("silu", "situv2", "swigluoai"), f"unsupported mega_moe act {act!r}"
         assert act != "swigluoai" or self._swiglu_limit > 0, "swigluoai requires a positive swiglu_limit"
         if act == "situv2":
@@ -822,11 +838,11 @@ class SiluQuantEpilogue:
             return Vec.from_elements(elems, fx.Float32)
         # ``_silu4``: the bits of g * (1 / (1 + exp2(-g log2 e))) in fewer instructions (-9 / -34 us at 2048 / 8192)
         if self._swiglu_limit <= 0:
-            sil = _silu4(*[gv[i] for i in range_constexpr(4)])
+            sil = self._silu(*[gv[i] for i in range_constexpr(4)])
             elems = [sil[i] * uv[i] for i in range_constexpr(4)]
             return Vec.from_elements(elems, fx.Float32)
         limit = fx.Float32(self._swiglu_limit)
-        sil = _silu4(*[-(-gv[i]).maximumf(-limit) for i in range_constexpr(4)])
+        sil = self._silu(*[-(-gv[i]).maximumf(-limit) for i in range_constexpr(4)])
         elems = [sil[i] * fx.clampf(uv[i], -limit, limit) for i in range_constexpr(4)]
         return Vec.from_elements(elems, fx.Float32)
 

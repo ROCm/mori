@@ -331,9 +331,10 @@ class MegaMoeOp:
     per rank, and every MoE layer of a shape: the weights can be bound at construction or passed per
     call. It owns two cco windows (three with the small path), which cannot grow.
 
-    Small path (MiniMax M3 / M3.1 Flash at EP8 on gfx950): a call whose EP-wide token bound
-    (``max_tokens=``, else ``m_max``) fits the instance's small capacity runs aiter's small-input
-    kernel (``_vendor/small``) in one launch instead; its expert rows travel as bf16.
+    Small path (gfx950; MiniMax M3 / M3.1 Flash and DeepSeek V4 Pro / V4.1 Flash, EP8 and EP4): a call
+    whose EP-wide token bound (``max_tokens=``, else ``m_max``) fits the instance's small capacity runs
+    aiter's small-input kernel (``_vendor/small``) in one launch instead; its expert rows travel as bf16
+    (DeepSeek V4: fp8 from a rank that receives many rows).
 
     Collective: every rank constructs it with the same shape and calls it the same number of
     times, in the same order, with the same layer's ``expert_weights`` in a given call (a
@@ -344,7 +345,8 @@ class MegaMoeOp:
     Experts: ids are physical expert slots. Rank ``r`` owns ``[r * experts / world, (r + 1) *
     experts / world)``, and its weights hold exactly those, in order. With EPLB or redundant
     experts, the caller maps logical ids to physical slots before the call, and ``experts`` is
-    the physical count.
+    the physical count: at most 128 a rank, whose W1 (``experts / world * inter * hidden`` bytes) stays
+    under 2 GiB.
 
     Concurrency: calls on one instance must not overlap, and neither may calls of two instances
     on different streams (each call is a persistent grid that waits for the peers' grids), so
@@ -383,7 +385,8 @@ class MegaMoeOp:
         gate clamped above and up to +-``swiglu_limit``.
         ``small``: the small path's token capacity per rank. ``None`` (auto): 256 / 512 when ``m_max`` <=
         256 / 512 on a supported instance (gfx950 with 256 CUs, (world, experts per rank, hidden, inter,
-        topk) == (8, 16, 6144, 3072, 4), uncached cco windows, ``act="swigluoai"``), else off; ``0``: off
+        topk) in ``small.LAYOUTS``, uncached cco windows, the layout's ``act``: ``"swigluoai"`` for M3,
+        ``"silu"`` for DeepSeek V4), else off; ``0``: off
         (the op without it); ``256`` / ``512``: on, ``ValueError`` when unsupported. Env ``MM_SMALL=auto|0|256|512``
         overrides it (alike on every rank). It adds a third window (:meth:`vmm_bytes_for` counts it).
         ``shared_inter``: ``None`` / ``0`` (default): routed experts only. ``inter``: the call also computes the
@@ -403,8 +406,14 @@ class MegaMoeOp:
         # 16 = two-level combine done count, 32 = one combine acquire a workgroup, 64 = the scheduler starts at
         # the layout's first rendezvous, 128 = GEMM1 tiles published at once (T <= 256), 256 = single-block
         # prepare (T <= 64), 512 = no_plan publish in one remote-store round, 1024 = the prepare's peer addresses by
-        # arithmetic and its publish's reads before its remote stores
+        # arithmetic and its publish's reads before its remote stores, 2048 = the prepare's reservation from its
+        # hist atomic, per-pass LDS token lists and sorted 16-byte route staging (not with 256; off where the
+        # lists do not fit the GEMM1 LDS pool), 4096 = the layout's flag poll and acquire by wave 0 (one barrier),
+        # no acquire at its count rendezvous
         self._fx = int(os.environ.get("MM_FX", "1279"))  # default: the measured set; 0 = none of these bits
+        # MM_SILU_RCP=1: GEMM1's silu as g * v_rcp_f32(1 + exp2(-g log2 e)) (1 ulp; act "silu" only; 2 = passed to
+        # every build, a no-op for swigluoai)
+        self._silu_rcp = int(os.environ.get("MM_SILU_RCP", "0"))
         # MM_COMB_ACT=1|2: only the combine blocks that own a token wait for the flags and count toward the last-block-out
         # (2: the counter resets after the done stores; the recommended one)
         # MM_LAY1_MAX=N: calls of at most N tokens on this rank build the layout in ONE workgroup (receiver-local: it
@@ -445,8 +454,11 @@ class MegaMoeOp:
         if experts % world:
             raise ValueError(f"experts={experts} must divide evenly over {world} ranks")
         epr = experts // world
-        if epr > 64:
-            raise ValueError(f"at most 64 experts per rank, got {epr}")
+        if epr > 128:
+            raise ValueError(f"at most 128 experts per rank, got {epr}")
+        # the B loaders' byte offsets are signed 32-bit
+        if epr * inter * hidden >= 1 << 31:
+            raise ValueError(f"{epr} experts per rank: their W1 ({epr * inter * hidden} B) is 2 GiB or more")
         if not 1 <= topk <= 16:
             raise ValueError(f"topk must be in [1, 16], got {topk}")
         if hidden % 256 or inter % 256:
@@ -504,9 +516,20 @@ class MegaMoeOp:
             small_from_env(small), m_max=m_max, world=world, epr=epr, hidden=hidden, inter=inter, topk=topk,
             act=act, swiglu_limit=self.swiglu_limit or 0.0, arch=arch, num_cu=self.num_cu, uncached=_cco.window_uncached(),
         )
-        self._small_coh = env("MM_SMALL_COH", 1) if self._small_cap else 0
+        coh, wide = 0, False
+        if self._small_cap:
+            from ._vendor.small import config as _scfg
+
+            lay = (world, epr, hidden, inter, topk)
+            coh, wide = _scfg.default_coh(self._small_cap, lay), _scfg.wide_fp8(self._small_cap, lay)
+        self._small_coh = env("MM_SMALL_COH", coh) if self._small_cap else 0
         if self._small_coh not in (0, 1, 2):
             raise ValueError(f"MM_SMALL_COH must be 0, 1 or 2, got {self._small_coh}")
+        if self._small_coh and wide:
+            raise ValueError(
+                f"MM_SMALL_COH={self._small_coh}: small capacity {self._small_cap} of this layout sends wide FP8 rows "
+                "(g2_wide_fp8), which need MM_SMALL_COH=0"
+            )
         if self.shared_inter and not 0 < m_max <= self._small_cap:
             raise ValueError(
                 f"shared_inter: the shared expert runs on the small path only; m_max={m_max} needs a small "
@@ -608,8 +631,9 @@ class MegaMoeOp:
                 try:
                     self._small = SmallPath(self, self._small_cap, self._small_coh)
                 except RuntimeError as e:
+                    mib = small_window_bytes(self._small_cap, world=world, epr=epr, topk=topk, hidden=hidden) >> 20
                     raise RuntimeError(
-                        f"the small path (a {small_window_bytes(self._small_cap) >> 20} MiB window) failed: {e}. "
+                        f"the small path (a {mib} MiB window) failed: {e}. "
                         "Size the VMM with vmm_bytes_for(..., small=), or pass small=0"
                     ) from e
             # GEMM2's and the combine's scalars, by the combine's done counter (MM_COMB_ACT)
@@ -646,8 +670,8 @@ class MegaMoeOp:
                          shared_inter: int | None = None) -> int:
         """Bytes of the windows the constructor allocates. To size the communicator, use
         :meth:`vmm_bytes_for`, which adds the device communicators' resources. ``small`` (and
-        ``MM_SMALL``) as the constructor's; auto counts the small window for every M3-shaped
-        ``m_max`` <= 512 (at least what the constructor allocates). ``shared_inter`` as the constructor's: the
+        ``MM_SMALL``) as the constructor's; auto counts the small window for every ``m_max`` <= 512 of a
+        ``small.LAYOUTS`` shape (at least what the constructor allocates). ``shared_inter`` as the constructor's: the
         small path keeps the shared expert's buffers outside the windows (0 bytes here)."""
         if m_max < 1 or m_max & (m_max - 1):
             raise ValueError(f"m_max must be a power of two, got {m_max}")
@@ -712,8 +736,10 @@ class MegaMoeOp:
             kw["epi_lean"] = 1
         if self._trace:
             kw["ph_addr"] = self.ph_buf.data_ptr()
-        if self._fx & 1611:  # the GEMM1 phase's bits (1, 2, 8, 64, 512, 1024; 4, 128, 256 per call in _build)
-            kw["fx_bits"] = self._fx & 1611
+        if self._fx & 7755:  # the GEMM1 phase's bits (1, 2, 8, 64, 512, 1024, 2048, 4096; 4, 128, 256 per call)
+            kw["fx_bits"] = self._fx & 7755
+        if self._silu_rcp == 2 or (self._silu_rcp and self.act == "silu"):
+            kw["silu_rcp"] = 1
         if small[0]:
             kw["b_cache_modifier"] = small[0]
         if small[2]:
@@ -799,7 +825,7 @@ class MegaMoeOp:
             + ("_dma" if kw.get("kpipe") == 2 else "")
             + (f"_ldf{self._comb_ldf}" if self._comb_ldf else "")
             + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}")
-            + (f"_ew{early}" if early else ""),
+            + (f"_ew{early}" if early else "") + ("_rcp" if kw.get("silu_rcp") else ""),
         )
         b = self._builds[key] = _Build(launch, kw)
         return b

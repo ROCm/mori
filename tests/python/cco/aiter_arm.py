@@ -22,16 +22,20 @@
 """aiter MegaMoEV2 (aiter main) as a bench arm: ``make_aiter_layer(...) -> f(x, topk_weights, topk_ids)``.
 
 Default route ("auto"): what MegaMoEV2 builds and picks itself, the way ATOM builds it (``routed=True``,
-``forward(max_tokens=<EP-wide max rows>, mask_invalid_slots=True)``). For MiniMax M3 at EP8 the layout
-(8 ranks, 128 experts, top-4, 6144 x 3072) is not one of aiter's FUSED_LAYOUTS, so every call takes the
-staged route (compact dispatch + Stage1 + Stage2 launches).
+``forward(max_tokens=<EP-wide max rows>, mask_invalid_slots=True)``). On a layout aiter's fused kernels serve
+natively (DeepSeek V4 Pro EP8, V4.1 Flash EP8 / EP4 / EP2, M3.1 EP4; ``fused_layout_supported``) that is its
+small-input kernel at capacities (256, 512) up to 512 rows a rank, and its large-input kernel above (m_max in
+LARGE_M_MTPRS), each with aiter's own per-layout tune. For MiniMax M3 at EP8 the layout is not one of aiter's
+FUSED_LAYOUTS, so every call takes the staged route (compact dispatch + Stage1 + Stage2 launches).
+AITER_ARM_CAPS="a,b,..." (process env) pins the small-input capacities of every native instance.
 
 Forced routes (``route=`` or env AITER_ARM_ROUTE):
   "staged"      routed=False: the staged route only.
-  "small"       the small-input fused kernel (mega_moe_small_m.py, aiter's M3.1 EP4 route) at this layout: our
-                module adds the layout to aiter's FUSED_LAYOUTS as a small-input-only layout (like M31_EP4_LAYOUT)
-                while the instance is built; untuned base config. Capacities: m_max if m_max <= 512, else
-                (256, 512) and the staged route above 512 rows.
+  "small"       native layout: the small-input kernel at the one capacity m_max (<= 512) with aiter's own tune.
+                Other layouts: the small-input fused kernel (mega_moe_small_m.py, aiter's M3.1 EP4 route) at this
+                layout: our module adds the layout to aiter's FUSED_LAYOUTS as a small-input-only layout (like
+                M31_EP4_LAYOUT) while the instance is built; untuned base config. Capacities: m_max if m_max <= 512,
+                else (256, 512) and the staged route above 512 rows.
   "small_m31"   as "small" with the M3.1 EP4 tune (_tune_m31_ep4_small: BF16 combine rows, its bucket knobs);
                 the forced route to quote for M3 (aiter's M3.1 numerics; "small" mixes FP8 rows under skew).
   "small_draft" as "small" with the EP8 16-experts-a-rank tune of the V4.1-Flash draft MoE (BF16 rows).
@@ -39,6 +43,9 @@ Forced routes (``route=`` or env AITER_ARM_ROUTE):
   "fused_silu" / "large_silu": SiLU only (bench --act silu), the large-input kernel as a timing reference.
   "large"       the large-input fused kernel: refused for swigluoai (its epilogue is SiLU only; aiter keeps M3.1
                 small-input-only for that reason).
+Shared expert (``shared_layer``): forward(shared_in=) with a V4.1-Flash-shaped FP8 shared expert (E4M3 weights in
+the (16, 16) preshuffle, 32x32-block E8M0 scales, aiter's op test recipe); AITER_MEGA_SHARED_IN=1 (the shared
+expert inside aiter's kernels where it takes it: V4.1-Flash layouts only) or 0 (routed + its dense launches).
 aiter itself is never edited: the tables are monkeypatched from here and restored after construction.
 """
 
@@ -113,7 +120,10 @@ def _fused_layout(
         _FUSED_ACTS=C._FUSED_ACTS,
         _fused_config=C._fused_config,
     )
-    saved_v, saved_l = V.SMALL_M_ONLY_LAYOUTS, L.SMALL_M_ONLY_LAYOUTS
+    # modules holding their own copy (older aiter; 0832c584ee reads it in mega_moe_config only)
+    copies = {
+        m: m.SMALL_M_ONLY_LAYOUTS for m in (V, L) if hasattr(m, "SMALL_M_ONLY_LAYOUTS")
+    }
     base_cfg = C._fused_config
 
     def tuned(bucket, mtpr, world_size, experts_per_rank, model_dim, inter_dim, quant):
@@ -147,8 +157,8 @@ def _fused_layout(
         C.FUSED_LAYOUTS = C.FUSED_LAYOUTS | {fused}
         if small_only:
             C.SMALL_M_ONLY_LAYOUTS = C.SMALL_M_ONLY_LAYOUTS | {layout}
-        V.SMALL_M_ONLY_LAYOUTS = C.SMALL_M_ONLY_LAYOUTS
-        L.SMALL_M_ONLY_LAYOUTS = C.SMALL_M_ONLY_LAYOUTS
+        for m in copies:
+            m.SMALL_M_ONLY_LAYOUTS = C.SMALL_M_ONLY_LAYOUTS
         C._FUSED_SWIGLU_LIMITS = {**C._FUSED_SWIGLU_LIMITS, fused: float(limit)}
         C._FUSED_ACTS = {**C._FUSED_ACTS, fused: act}
         if tune != "base":
@@ -157,7 +167,8 @@ def _fused_layout(
     finally:
         for k, v in saved.items():
             setattr(C, k, v)
-        V.SMALL_M_ONLY_LAYOUTS, L.SMALL_M_ONLY_LAYOUTS = saved_v, saved_l
+        for m, v in copies.items():
+            m.SMALL_M_ONLY_LAYOUTS = v
 
 
 class AiterLayer:
@@ -177,11 +188,22 @@ class AiterLayer:
 
     def __call__(self, x, topk_weights, topk_ids):
         rows = int(x.shape[0])
+        mt = self._max_tokens(rows)
+        if os.environ.get("AITER_ARM_LOG_ROUTE") == "1":
+            # rank 0: the (route, capacity) of each new (rows, max_tokens)
+            seen = self.__dict__.setdefault("_seen", set())
+            if dist.get_rank() == 0 and (rows, mt) not in seen:
+                seen.add((rows, mt))
+                print(
+                    f"[aiter_arm] ROUTE {self.route}@{self.m_max} T={rows} max_tokens={mt} "
+                    f"-> {self.moe._route(rows, mt)}",
+                    flush=True,
+                )
         return self.moe.forward(
             x.contiguous(),
             topk_weights.float().contiguous(),
             topk_ids.to(torch.int32).contiguous(),
-            max_tokens=self._max_tokens(rows),
+            max_tokens=mt,
             mask_invalid_slots=True,
         )
 
@@ -240,8 +262,33 @@ def make_aiter_layer(
         combine_wire=combine_wire,
         device=device.index,
     )
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    native = C.fused_layout_supported(
+        arch=get_gfx_runtime(),
+        world_size=world,
+        model_dim=hidden,
+        inter_dim=inter,
+        experts=experts,
+        topk=topk,
+        quant=quant,
+        swiglu_limit=limit,
+        act=act,
+    )
+    caps_env = tuple(
+        int(c) for c in os.environ.get("AITER_ARM_CAPS", "").split(",") if c.strip()
+    )
     if route == "auto":
-        moe = MegaMoEV2(routed=True, **kw)
+        pin = dict(small_m_mtprs=caps_env) if native and caps_env else {}
+        moe = MegaMoEV2(routed=True, **pin, **kw)
+    elif route == "small" and native:
+        # aiter's own small-input route and tune at the one capacity m_max (no large-input kernel at <= 512)
+        top = C.small_m_max_mtpr(world, experts // world, hidden, inter)
+        if int(m_max) > top:
+            raise ValueError(f"route small (native): m_max {m_max} > {top}; use auto")
+        moe = MegaMoEV2(routed=True, small_m_mtprs=caps_env or (int(m_max),), **kw)
+        if not moe._small_m_runtimes:
+            raise RuntimeError("route small: aiter built no small-input runtime")
     elif route == "staged":
         moe = MegaMoEV2(routed=False, **kw)
     elif route in _SMALL_TUNES:
@@ -272,12 +319,183 @@ def make_aiter_layer(
         + (0 if plan.small_m_mtprs and plan.small_m_mtprs[-1] >= m_max else 1)
     )
     layer = AiterLayer(moe, route, int(m_max), world, sync_max=routes > 1)
+    layer.cfg = dict(hidden=hidden, inter=inter, limit=limit, native=native)
     if rank == 0:
         print(
             f"[aiter_arm] route={route} m_max={m_max} wire={combine_wire} small_m={plan.small_m_mtprs} "
-            f"large_m={plan.large_m} fixed_slot={plan.fixed_slot_dispatch} routes={routes} "
+            f"large_m={plan.large_m} small_m_max_tokens={plan.small_m_max_tokens} "
+            f"fixed_slot={plan.fixed_slot_dispatch} routes={routes} native={native} quant={quant} "
             f"act={act} limit={limit}",
             flush=True,
         )
     torch.cuda.synchronize()
     return layer
+
+
+# --- shared expert (forward(shared_in=)) ----------------------------------------------------------
+
+
+class SharedIn:
+    """A V4.1-Flash-shaped FP8 shared expert as aiter's op test builds it (op_tests/multigpu_tests/
+    test_mega_moe_v2.py ``_shared_in_expert``): E4M3 ``[gate | up]`` / down weights in the (16, 16) preshuffle with
+    32x32-block E8M0 scales; ``self(x)`` -> a ``SharedExpertInput`` (x quantized group-32 MXFP8 in the call, as
+    ATOM's ``quantize_fp8(x)``) whose dense run is gemm_a8w8_blockscale -> clamped silu_and_mul -> group-32 MXFP8
+    quant -> gemm_a8w8_blockscale. ``copies``: one weight set a chain layer (``select_layer``).
+    """
+
+    def __init__(self, device, hidden, inter, limit, seed=5, copies=1):
+        from aiter import dtypes
+        from aiter.ops.shuffle import shuffle_weight
+
+        self.dev, self.hidden, self.inter, self.limit = device, hidden, inter, limit
+        gen = torch.Generator(device=device).manual_seed(seed)
+        e8 = dtypes.fp8_e8m0
+
+        def weight(rows, cols):
+            w = (torch.randn((rows, cols), device=device, generator=gen) * 0.5).to(
+                torch.float8_e4m3fn
+            )
+            scale = torch.randint(
+                117,
+                122,
+                (rows // 32, cols // 32),
+                device=device,
+                generator=gen,
+                dtype=torch.uint8,
+            )
+            return shuffle_weight(w, (16, 16)).contiguous(), scale.view(e8)
+
+        base = (*weight(2 * inter, hidden), *weight(hidden, inter))
+        self.sets = [base] + [
+            tuple(t.clone() for t in base) for _ in range(max(1, copies) - 1)
+        ]
+        self.layer = 0
+
+    def select_layer(self, layer):
+        self.layer = layer % len(self.sets)
+
+    def __call__(self, x):
+        from aiter import dtypes, silu_and_mul
+        from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
+        from aiter.ops.flydsl.kernels.mega_moe.weights import SharedExpertInput
+        from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
+
+        e8 = dtypes.fp8_e8m0
+        gate_up, gate_up_scale, down, down_scale = self.sets[self.layer]
+        rows = int(x.shape[0])
+        if rows:
+            x_fp8, x_scale = per_1x32_mx_quant(x, quant_mode="fp8")
+        else:
+            x_fp8 = torch.empty(
+                (0, self.hidden), dtype=torch.float8_e4m3fn, device=x.device
+            )
+            x_scale = torch.empty(
+                (0, self.hidden // 32), dtype=torch.uint8, device=x.device
+            )
+
+        def dense():
+            gu = gemm_a8w8_blockscale(
+                x_fp8,
+                gate_up,
+                x_scale.view(e8),
+                gate_up_scale,
+                dtype=dtypes.bf16,
+                isBpreshuffled=True,
+            )
+            mid = torch.empty((rows, self.inter), dtype=dtypes.bf16, device=x.device)
+            silu_and_mul(mid, gu, self.limit)
+            mid_fp8, mid_scale = per_1x32_mx_quant(mid, quant_mode="fp8")
+            return gemm_a8w8_blockscale(
+                mid_fp8,
+                down,
+                mid_scale.view(e8),
+                down_scale,
+                dtype=dtypes.bf16,
+                isBpreshuffled=True,
+            )
+
+        return SharedExpertInput(
+            x_fp8=x_fp8,
+            x_scale=x_scale.view(e8),
+            gate_up=gate_up,
+            gate_up_scale=gate_up_scale,
+            down=down,
+            down_scale=down_scale,
+            dense=dense,
+        )
+
+
+@contextlib.contextmanager
+def _shared_in_env(value):
+    old = os.environ.get("AITER_MEGA_SHARED_IN")
+    os.environ["AITER_MEGA_SHARED_IN"] = value
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("AITER_MEGA_SHARED_IN", None)
+        else:
+            os.environ["AITER_MEGA_SHARED_IN"] = old
+
+
+class AiterSharedLayer:
+    """``base``'s instance called with ``shared_in=``: ``fused`` True = AITER_MEGA_SHARED_IN=1 (aiter computes the
+    shared expert in its kernels where a call takes it, else dense), False = 0 (routed + its dense launches, added
+    in place). The first eager call of each T (fused arm) checks fused == routed + dense bit for bit on every rank
+    and logs which path each rank took."""
+
+    def __init__(self, base, shared, fused, rank):
+        self.base, self.shared, self.fused, self.rank = base, shared, fused, rank
+        self.moe = base.moe
+        self.route = base.route
+        self.name = base.route + ("+shin" if fused else "+shd")
+        self.checked = set()
+        self.paths = {}
+
+    def select_layer(self, layer):
+        self.shared.select_layer(layer)
+
+    def _fwd(self, x, w, ids, mt, s, env):
+        with _shared_in_env(env):
+            return self.moe.forward(
+                x, w, ids, max_tokens=mt, mask_invalid_slots=True, shared_in=s
+            )
+
+    def __call__(self, x, topk_weights, topk_ids):
+        rows = int(x.shape[0])
+        x = x.contiguous()
+        w = topk_weights.float().contiguous()
+        ids = topk_ids.to(torch.int32).contiguous()
+        mt = self.base._max_tokens(rows)
+        capturing = torch.cuda.is_current_stream_capturing()
+        if self.fused and not capturing and rows and rows not in self.checked:
+            self.checked.add(rows)
+            s1 = self.shared(x)
+            got = self._fwd(x, w, ids, mt, s1, "1")[:rows].clone()
+            routed = self.moe.forward(
+                x, w, ids, max_tokens=mt, mask_invalid_slots=True
+            )[:rows].clone()
+            ref = routed + self.shared(x).dense()
+            bad = int((got.view(torch.int16) != ref.view(torch.int16)).sum().item())
+            t = torch.tensor([bad, int(not s1.used_dense), 1], dtype=torch.int64)
+            dist.all_reduce(t)
+            self.paths[rows] = (int(t[1]), int(t[2]))
+            if self.rank == 0:
+                print(
+                    f"[aiter_arm] SHIN_CHECK {self.name} T={rows} max_tokens={mt} "
+                    f"route={self.moe._route(rows, mt)[0]} in_kernel_ranks={int(t[1])}/{int(t[2])} "
+                    f"bad_elements={int(t[0])} {'PASS' if int(t[0]) == 0 else 'FAIL'}",
+                    flush=True,
+                )
+        s = self.shared(x)
+        return self._fwd(x, w, ids, mt, s, "1" if self.fused else "0")
+
+
+def shared_layer(layer, rank, fused, copies=1, seed=5):
+    """An arm of ``layer``'s instance with the shared expert (forward(shared_in=)); one SharedIn per base layer."""
+    cfg = layer.cfg
+    if not hasattr(layer, "_shared_in"):
+        layer._shared_in = SharedIn(
+            layer.moe.dev, cfg["hidden"], cfg["inter"], cfg["limit"], seed, copies
+        )
+    return AiterSharedLayer(layer, layer._shared_in, fused, rank)

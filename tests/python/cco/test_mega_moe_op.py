@@ -26,7 +26,8 @@ inputs, back-to-back calls with a late rank and a different token count per rank
 route on one rank's experts, ``-1`` ids, a rank with no tokens, the P2P fallback, two
 layers through one instance with ``out=``, the SDMA self-test, and what the constructor
 refuses. MiniMax M3's small path (``small=``, ``max_tokens=``), alone and mixed with the big
-one on an instance; skipped where the op has none.
+one on an instance; skipped where the op has none. DeepSeek V4.1 Flash with its 384 experts: 96 a rank
+on 4 ranks through every big-path case, and its small path at EP4 and EP8.
 """
 
 from __future__ import annotations
@@ -102,6 +103,13 @@ def _run_cases(*args: str, env=None, world: int = WORLD):
     return recs
 
 
+def _gpus(world):
+    return pytest.mark.skipif(
+        not torch.cuda.is_available() or torch.cuda.device_count() < world,
+        reason=f"needs {world} GPUs",
+    )
+
+
 @pytest.fixture(scope="module")
 def cases():
     """Every case but reject, from one 8-rank launch."""
@@ -173,6 +181,27 @@ def test_large_calls_with_inv_pipe():
     assert not bad, bad
 
 
+@_gpus(4)
+def test_96_experts_per_rank():
+    """V4.1 Flash on 4 ranks (384 experts, 96 a rank: two experts a lane in the per-expert wave tables)
+    through ``test_two_ranks``'s cases: ``warmup()``, 1 to 4096 tokens and a graph, a late rank with uneven
+    counts, every route on one rank, ``-1`` ids, an empty rank, the P2P fallback and two layers with ``out=``.
+    """
+    recs = _run_cases("--case", "all", "--net", "v4flash", world=4)
+    for key in (
+        "correct",
+        "skew",
+        "routes",
+        "layers",
+        "p2p",
+        "warmup",
+        "overflow_rows",
+    ):
+        bad = [(i, r) for i, r in enumerate(recs[key]) if not r["ok"]]
+        assert not bad, (key, bad)
+    assert sum(r["rows"] for r in recs["p2p"]) > 0, recs["p2p"]
+
+
 @requires_world
 def test_swigluoai_activation():
     """MiniMax M3's ``act="swigluoai"`` (alpha 1.702, limit 7) through every case."""
@@ -229,13 +258,6 @@ def test_small_path_m3(coh):
         assert not bad, (key, bad)
 
 
-def _gpus(world):
-    return pytest.mark.skipif(
-        not torch.cuda.is_available() or torch.cuda.device_count() < world,
-        reason=f"needs {world} GPUs",
-    )
-
-
 @_gpus(4)
 def test_small_path_m3_ep4():
     """The small path's EP4 layout (4 ranks x 32 experts, its own tables): ``test_small_path_m3``'s
@@ -250,12 +272,47 @@ def test_small_path_m3_ep4():
 @pytest.mark.parametrize(
     "world", [pytest.param(8, marks=_gpus(8)), pytest.param(4, marks=_gpus(4))]
 )
-def test_small_and_big_calls_on_one_instance(world):
+def test_small_path_v4_flash(world):
+    """V4.1 Flash (384 experts) on an m_max 256 instance: ``test_small_path_m3``'s cases at the default
+    cache scope, at EP8 (48 experts a rank) and EP4 (96), with routes whose ranks keep BF16 rows.
+    """
+    recs = _run_cases("--case", "small", "--net", "v4flash", world=world)
+    assert all(c == 256 for c in _small_ran(recs)), recs["path"]
+    for key in ("correct", "uneven", "skew", "routes", "layers", "stress"):
+        bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
+        assert not bad, (key, bad)
+
+
+@pytest.mark.parametrize(
+    "world", [pytest.param(8, marks=_gpus(8)), pytest.param(4, marks=_gpus(4))]
+)
+def test_small_path_v4_flash_fp8_rows(world):
+    """V4.1 Flash on an m_max 256 instance, calls in which some rank sends FP8 rows (a zipf expert of 256 rows or
+    more, every route on rank 0, uneven zipf with ranks at 0-3 tokens; each call has an FP8 sender): each output
+    against the reference with those ranks' rows in MX fp8 and the rest in BF16, at 2 % a row plus twice the
+    row's own FP8 rounding, relL2 2 %, and no farther from it than from the BF16-row reference.
+    """
+    recs = _run_cases("--case", "fp8rows", "--net", "v4flash", world=world)
+    assert all(c == 256 for c in _small_ran(recs)), recs["path"]
+    bad = [(i, r["checks"]) for i, r in enumerate(recs["fp8rows"]) if not r["ok"]]
+    assert not bad, bad
+
+
+@pytest.mark.parametrize(
+    "world,net",
+    [
+        pytest.param(8, "m3", marks=_gpus(8)),
+        pytest.param(4, "m3", marks=_gpus(4)),
+        pytest.param(4, "v4flash", marks=_gpus(4)),
+    ],
+)
+def test_small_and_big_calls_on_one_instance(world, net):
     """m_max 4096 with ``small=512``: small and big calls back to back on one instance, the
     path picked by ``max_tokens=``, a late rank, then one graph holding a small and a big call,
     captured after ``warmup()`` with no earlier call, into ``out`` buffers allocated inside the
-    capture; plus what a call and the constructor refuse. On 8 ranks and on 4 (EP4)."""
-    recs = _run_cases("--case", "mixed", "--net", "m3", world=world)
+    capture; plus what a call and the constructor refuse. M3 on 8 ranks and on 4 (EP4); V4.1 Flash on 4
+    (96 experts a rank on both paths)."""
+    recs = _run_cases("--case", "mixed", "--net", net, world=world)
     assert all(c == 512 for c in _small_ran(recs)), recs["path"]
     for key in ("mixed", "mixed_graph"):
         bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
@@ -298,10 +355,17 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
             "m_max_too_large",
             "swiglu_limit_zero",
             "from_aiter_bad_shape",
+            "experts_over_128_per_rank",
+            "w1_2gib",
+            "w1_2gib_98",
         ):
             assert r[key].startswith("rejected: ValueError"), r
         assert r["weights_not_preshuffled_type"].startswith("rejected: TypeError"), r
         assert r["from_aiter_ok"] == "accepted", r
+        assert r["experts_128_per_rank"] == "accepted", r
+        assert "g2_wide_fp8" in r["small_coh_wide_fp8"], r
+        for key in ("small_wrong_act", "small_shared_v4_pro"):
+            assert r[key].startswith("rejected: ValueError"), (key, r)
 
 
 @requires_world
