@@ -41,7 +41,8 @@ communicator (a profiling instance before the serving one; needs ``MORI_FLUSH_L2
 
 Checks: no exception, finite outputs, padded rows of the routed output exactly 0, mode A == mode B bit for bit when
 both run the same inputs on the small path, a replay / repeat of the same inputs bit-identical, a sample against the
-bench's reference (small path: bf16 rows, 2 % per row; big path: fp8 rows, 8 %; relL2 2 %), VRAM stable from step 100
+bench's reference (small path: bf16 rows, 2 % per row, relL2 2 %; big path: the op's combine rows, bf16 at the op
+worker's ``B16_ROW_TOL`` / ``B16_L2_TOL``, fp8 at 8 % / relL2 2 %), VRAM stable from step 100
 on (allocated +-1 MiB, free 64 MiB), ``stats()`` misplaced_rows 0, a watchdog for hangs (prints the step's plan, exits
 42). Prints ``SOAK SUMMARY {json}`` and ``SOAK PASS`` / ``FAIL``. Needs aiter and Triton (the dense shared expert) and
 the dev tools ``mega_moe_bench.py`` / ``mm_atom_ref.py`` next to this file.
@@ -63,6 +64,7 @@ import torch.distributed as dist
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mega_moe_bench as mb  # noqa: E402
+import mega_moe_op_worker as wk  # noqa: E402
 import mm_atom_ref as ar  # noqa: E402
 
 from mori.cco import Communicator, UniqueId  # noqa: E402
@@ -142,8 +144,8 @@ def build_layers(model, n, epr, seed):
     return layers, shared_raw
 
 
-def reference(model, shared_raw, layer, epr, x, ids, wts, small):
-    """fp32 expected output of ``layer`` (routed rows bf16 on the small path, MX fp8 on the big path) + shared."""
+def reference(model, shared_raw, layer, epr, x, ids, wts, b16):
+    """fp32 expected output of ``layer`` (routed rows bf16 with ``b16``, else MX fp8) + shared."""
     r, n1, n2 = variant(layer, epr)
     T = x.shape[0]
     rt = torch.zeros((T, H), device="cuda")
@@ -159,7 +161,7 @@ def reference(model, shared_raw, layer, epr, x, ids, wts, small):
         h = xq[t] @ w1.T
         a = mb.mx_fp8(mb.act_ref(h[:, :INTER], h[:, INTER:], "swigluoai", LIM, ALPHA))
         y = (a @ w2.T) * wts[t, k, None]
-        rt.index_add_(0, t, y.bfloat16().float() if small else mb.mx_fp8(y))
+        rt.index_add_(0, t, y.bfloat16().float() if b16 else mb.mx_fp8(y))
     a1, b1, a2, b2 = shared_raw[layer]
     h = (xq @ deq8(a1, b1).T).bfloat16().float()
     a = mb.act_ref(h[:, :INTER], h[:, INTER:], "swigluoai", LIM, ALPHA)
@@ -332,7 +334,7 @@ def main():
             fr = [None] * world
             dist.all_gather_object(fr, torch.cuda.mem_get_info()[0] >> 20)
             log(
-                f"SOAK life {life} ops ready {time.time() - t_start:.1f}s; free MiB per rank {fr}"
+                f"SOAK life {life} ops ready {time.time() - t_start:.1f}s; comb_rows {big.comb_rows}; free MiB per rank {fr}"
             )
 
             def dense(layer, x):
@@ -416,15 +418,20 @@ def main():
             )
 
             def check_ref(p, tag, layer, x, ids, wts, y, rt, small):
+                b16 = big.comb_rows == "bf16" and not small  # big path, bf16 rows
                 rt_ref, ref = reference(
-                    model, shared_raw, layer, epr, x, ids, wts, small
+                    model, shared_raw, layer, epr, x, ids, wts, small or b16
                 )
                 tol = mb.SMALL_ROW_TOL if small else mb.ROW_TOL
                 stat["ref"] += 1
                 for nm, out, want in (("y", y, ref), ("routed", rt, rt_ref)):
                     if out is None:
                         continue
-                    ok, nbad, mx, rel = mb.check(out, want, tol)[:4]
+                    if b16:  # the op worker's rule for bf16 rows on the big path
+                        r = wk.check(out, want, wk.B16_ROW_TOL, l2=wk.B16_L2_TOL)
+                    else:
+                        r = mb.check(out, want, tol)
+                    ok, nbad, mx, rel = r[:4]
                     if not ok:
                         fail(
                             p["step"],
