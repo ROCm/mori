@@ -223,19 +223,16 @@ hipError_t CollectivesFacade::reduceScatterBatchImpl(const RsBatch& batch, hipSt
   int blocks = std::min(wantBlocks, std::max(1, state_.MP_count));
   if (state_.maxNBlocks > 0) blocks = std::min(blocks, state_.maxNBlocks);
 
-  auto* staging = reinterpret_cast<ComputeT*>(state_.staging);
   if (phase == kAsyncStart) {
-    ReduceScatterBatchPushKernel<kAsyncStart, NumVecs, Op><<<1, 64, 0, stream>>>(
-        myPe_, nPes_, batch, state_.groupCtr, devComm_, state_.heapWin, staging, barrierCtr_,
-        arrived_);
-  } else if (phase == kAsyncDone) {
-    ReduceScatterBatchPushKernel<kAsyncDone, NumVecs, Op><<<blocks, kThreads, 0, stream>>>(
-        myPe_, nPes_, batch, state_.groupCtr, devComm_, state_.heapWin, staging, barrierCtr_,
-        arrived_);
+    // Start only: issue the SDMA scatter and exit; AsyncDone reduces.
+    ReduceScatterBatchPushStart<sizeof(ComputeT)><<<1, 64, 0, stream>>>(
+        myPe_, nPes_, batch, devComm_, state_.heapWin, static_cast<uint8_t*>(state_.staging),
+        barrierCtr_, arrived_);
   } else {
-    ReduceScatterBatchPushKernel<kSync, NumVecs, Op><<<blocks, kThreads, 0, stream>>>(
-        myPe_, nPes_, batch, state_.groupCtr, devComm_, state_.heapWin, staging, barrierCtr_,
-        arrived_);
+    ReduceScatterBatchPushKernel<NumVecs, Op><<<blocks, kThreads, 0, stream>>>(
+        myPe_, nPes_, batch, state_.groupCtr, devComm_, state_.heapWin,
+        reinterpret_cast<ComputeT*>(state_.staging), barrierCtr_, arrived_,
+        /*doScatter=*/phase == kSync);
   }
   return hipGetLastError();
 }
