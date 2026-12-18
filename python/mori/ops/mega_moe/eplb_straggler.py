@@ -54,10 +54,12 @@ from .telemetry import (
     MAX_XCDS,
     TEL_HDR,
     TEL_NUM_VALID,
+    TEL_T_END,
     TEL_T_FLAG0,
     TEL_T_G1_START,
     TEL_T_HANDOFF_B,
     TEL_T_LAYOUT_WAIT,
+    TEL_T_START,
     TEL_T_RET_FLAG0,
     TEL_T_RET_SIG0,
     TEL_WORDS,
@@ -79,17 +81,19 @@ _LOC_US_PER_ROW = 4
 _LOC_LOADED_FLAG = 5
 _LOC_FLAG_WAIT0 = 6  # [6..13] this rank's wait on peer p's stage1 off_flags
 _LOC_LINK_WAIT0 = 6 + MAX_PEERS  # [14..21] this rank's wait on peer p's stage2 SDMA drain
-LOCAL_STAT_DIM = 6 + 2 * MAX_PEERS
+_LOC_DP_US = 6 + 2 * MAX_PEERS  # 22: inter-layer non-MoE (Attention + Shared Expert) time
+_LOC_DISPATCH_US = _LOC_DP_US + 1  # 23: dispatch + arrival wait + layout (t_g1 - t_start)
+_LOC_COMBINE_US = _LOC_DP_US + 2  # 24: return transfer + combine (t_end - t_hb)
+_LOC_TOTAL_MOE_US = _LOC_DP_US + 3  # 25: full MegaMoeOp kernel time (t_end - t_start)
+LOCAL_STAT_DIM = _LOC_DP_US + 4
 
-# Summarized per-rank metrics exposed in StragglerMetrics.rank_stats [world_size, 7]
-STAT_EFF_CLK = 0
-STAT_MIN_CLK = 1
-STAT_COMPUTE_US = 2
-STAT_NUM_VALID = 3
-STAT_US_PER_ROW = 4
-STAT_ARRIVAL_WAIT = 5
-STAT_LINK_WAIT = 6
-RANK_STAT_DIM = 7
+# Stage timing vector layout [5] (float32, microseconds)
+STAGE_DP = 0
+STAGE_DISPATCH = 1
+STAGE_COMPUTE = 2
+STAGE_COMBINE = 3
+STAGE_TOTAL_MOE = 4
+STAGE_STAT_DIM = 5
 
 
 def extract_pass_stats_gpu(
@@ -124,14 +128,43 @@ def extract_pass_stats_gpu(
     n_valid_layers = committed.sum().clamp_min(1).to(torch.float32)
     mask_f = committed.to(torch.float32)
 
-    # Compute time & received rows
+    # Stage timings & received rows (100 MHz wall clock -> microseconds)
+    t_start = rows[:, TEL_T_START]
     t_g1 = rows[:, TEL_T_G1_START]
     t_hb = rows[:, TEL_T_HANDOFF_B]
-    comp_us_l = ((t_hb - t_g1).clamp_min(0).to(torch.float32) / WALL_CLOCK_MHZ) * mask_f
+    t_end = rows[:, TEL_T_END]
+    disp_ok = committed & (t_g1 >= t_start) & (t_start > 0)
+    comp_ok = committed & (t_hb >= t_g1) & (t_g1 > 0)
+    comb_ok = committed & (t_end >= t_hb) & (t_hb > 0)
+    tot_ok = committed & (t_end >= t_start) & (t_start > 0)
+
+    disp_us_l = torch.where(disp_ok, (t_g1 - t_start).clamp_min(0).to(torch.float32) / WALL_CLOCK_MHZ, torch.zeros_like(mask_f))
+    comp_us_l = torch.where(comp_ok, (t_hb - t_g1).clamp_min(0).to(torch.float32) / WALL_CLOCK_MHZ, torch.zeros_like(mask_f))
+    comb_us_l = torch.where(comb_ok, (t_end - t_hb).clamp_min(0).to(torch.float32) / WALL_CLOCK_MHZ, torch.zeros_like(mask_f))
+    tot_us_l = torch.where(tot_ok, (t_end - t_start).clamp_min(0).to(torch.float32) / WALL_CLOCK_MHZ, torch.zeros_like(mask_f))
     num_valid_l = rows[:, TEL_NUM_VALID].clamp_min(0).to(torch.float32) * mask_f
 
-    compute_us = comp_us_l.sum() / n_valid_layers
+    dispatch_us = disp_us_l.sum() / disp_ok.sum().clamp_min(1).to(torch.float32)
+    compute_us = comp_us_l.sum() / comp_ok.sum().clamp_min(1).to(torch.float32)
+    combine_us = comb_us_l.sum() / comb_ok.sum().clamp_min(1).to(torch.float32)
+    total_moe_us = tot_us_l.sum() / tot_ok.sum().clamp_min(1).to(torch.float32)
     num_valid = num_valid_l.sum() / n_valid_layers
+
+    # Inter-layer DP time (Attention + Shared Expert + Router): t_start[L] - t_end[L-1].
+    # rows[0] is latest layer (seq), rows[1] is previous layer (seq - 1).
+    if num_layers >= 2:
+        t_start_curr = t_start[:-1]
+        t_end_prev = t_end[1:]
+        gap_ticks = t_start_curr - t_end_prev
+        gap_ok = committed[:-1] & committed[1:] & (t_end_prev > 0) & (gap_ticks > 0)
+        gap_us = torch.where(
+            gap_ok,
+            gap_ticks.clamp_min(0).to(torch.float32) / WALL_CLOCK_MHZ,
+            torch.zeros((num_layers - 1,), dtype=torch.float32, device=device),
+        )
+        dp_us = gap_us.sum() / gap_ok.sum().clamp_min(1).to(torch.float32)
+    else:
+        dp_us = torch.zeros((), dtype=torch.float32, device=device)
 
     # Loaded layers only for shader clock & us/row (avoids 0-row unloaded boost clock skew)
     loaded_l = committed & (rows[:, TEL_NUM_VALID] >= min_rows_for_rate)
@@ -203,6 +236,10 @@ def extract_pass_stats_gpu(
     out[_LOC_LOADED_FLAG] = loaded_any
     out[_LOC_FLAG_WAIT0 : _LOC_FLAG_WAIT0 + MAX_PEERS] = flag_wait_mean
     out[_LOC_LINK_WAIT0 : _LOC_LINK_WAIT0 + MAX_PEERS] = link_wait_mean
+    out[_LOC_DP_US] = dp_us
+    out[_LOC_DISPATCH_US] = dispatch_us
+    out[_LOC_COMBINE_US] = combine_us
+    out[_LOC_TOTAL_MOE_US] = total_moe_us
     return out
 
 
@@ -223,7 +260,7 @@ def diagnose_on_gpu(
     *,
     world_size: int,
     cfg: DetectorConfig,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Classify stragglers and compute capacity weights purely on GPU (zero host sync).
 
     Args:
@@ -333,7 +370,20 @@ def diagnose_on_gpu(
         (1.0 / (1.0 + severity)).clamp(min=cfg.min_weight, max=1.0),
         torch.ones_like(severity),
     )
-    return slow_us, slow_pct, weights, mask
+
+    dp_us = window_global[:, _LOC_DP_US]
+    dispatch_us = window_global[:, _LOC_DISPATCH_US]
+    combine_us = window_global[:, _LOC_COMBINE_US]
+    total_moe_us = window_global[:, _LOC_TOTAL_MOE_US]
+    dp_valid = dp_us > 0.0
+    stage_us = torch.stack([
+        _gpu_median_1d(dp_us, dp_valid),
+        _gpu_median_1d(dispatch_us, all_true),
+        med_comp,
+        _gpu_median_1d(combine_us, all_true),
+        _gpu_median_1d(total_moe_us, all_true),
+    ])  # [STAGE_STAT_DIM]
+    return slow_us, slow_pct, stage_us, weights, mask
 
 
 class _GpuCircularBuffer:
@@ -392,12 +442,33 @@ class SlowRank:
 
 
 @dataclass(frozen=True)
+class StageTiming:
+    """Simple per-layer stage timings in microseconds (node median)."""
+
+    dp: float
+    dispatch: float
+    compute: float
+    combine: float
+    total_moe: float
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "dp": round(self.dp, 1),
+            "dispatch": round(self.dispatch, 1),
+            "compute": round(self.compute, 1),
+            "combine": round(self.combine, 1),
+            "total_moe": round(self.total_moe, 1),
+        }
+
+
+@dataclass(frozen=True)
 class SchedulerStragglerInput:
-    """Minimal CPU input consumed by SGLang's ``Scheduler`` on the next step."""
+    """Minimal CPU input consumed by an upper-layer ``Scheduler`` on the next step."""
 
     forward_pass_id: int
     world_size: int
     stragglers: tuple[SlowRank, ...]
+    stage_us: StageTiming
     rank_weights: tuple[float, ...]
     rank_kinds: tuple[StragglerKind, ...]
 
@@ -433,7 +504,10 @@ class SchedulerStragglerInput:
         return [round(w / mean_w, 4) for w in self.rank_weights]
 
     def to_dict(self) -> dict[str, Any]:
-        return {"stragglers": [s.to_dict() for s in self.stragglers]}
+        return {
+            "stragglers": [s.to_dict() for s in self.stragglers],
+            "stage_us": self.stage_us.to_dict(),
+        }
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict())
@@ -450,6 +524,7 @@ class StragglerMetrics:
     forward_pass_id: int
     slow_us: torch.Tensor  # [world_size] float32 (0 for normal ranks)
     slow_pct: torch.Tensor  # [world_size] float32 (0 for normal ranks)
+    stage_us: torch.Tensor  # [STAGE_STAT_DIM] float32 (dp, dispatch, compute, combine, total_moe)
     recommended_weights: torch.Tensor  # [world_size] float32
     straggler_mask: torch.Tensor  # [world_size] int32
 
@@ -457,6 +532,7 @@ class StragglerMetrics:
         """Apply SGLang's ``_async_d2h`` (pinned non-blocking D2H + ``record_stream``) in place."""
         self.slow_us = fn(self.slow_us)
         self.slow_pct = fn(self.slow_pct)
+        self.stage_us = fn(self.stage_us)
         self.recommended_weights = fn(self.recommended_weights)
         self.straggler_mask = fn(self.straggler_mask)
 
@@ -464,6 +540,7 @@ class StragglerMetrics:
         """Convert host tensors (after ``copy_done.synchronize()``) to :class:`SchedulerStragglerInput`."""
         s_us = [float(v) for v in self.slow_us.detach().cpu().tolist()]
         s_pct = [float(v) for v in self.slow_pct.detach().cpu().tolist()]
+        stg = [float(v) for v in self.stage_us.detach().cpu().tolist()]
         weights = [float(w) for w in self.recommended_weights.detach().cpu().tolist()]
         masks = [int(m) for m in self.straggler_mask.detach().cpu().tolist()]
         world = len(weights)
@@ -477,6 +554,13 @@ class StragglerMetrics:
             forward_pass_id=self.forward_pass_id,
             world_size=world,
             stragglers=stragglers,
+            stage_us=StageTiming(
+                dp=stg[STAGE_DP],
+                dispatch=stg[STAGE_DISPATCH],
+                compute=stg[STAGE_COMPUTE],
+                combine=stg[STAGE_COMBINE],
+                total_moe=stg[STAGE_TOTAL_MOE],
+            ),
             rank_weights=tuple(weights),
             rank_kinds=kinds,
         )
@@ -621,13 +705,14 @@ class GpuStragglerRecorder:
         global_pass = self._gather_global(local_vec)
         self._history.append(global_pass)
         smoothed = self._history.window_mean()
-        slow_us, slow_pct, weights, mask = diagnose_on_gpu(
+        slow_us, slow_pct, stage_us, weights, mask = diagnose_on_gpu(
             smoothed, world_size=self.world_size, cfg=self.cfg
         )
         return StragglerMetrics(
             forward_pass_id=forward_pass_id,
             slow_us=slow_us,
             slow_pct=slow_pct,
+            stage_us=stage_us,
             recommended_weights=weights,
             straggler_mask=mask,
         )
@@ -635,7 +720,7 @@ class GpuStragglerRecorder:
     def dump_record(self) -> dict[str, Any]:
         """Dump the accumulated GPU circular window (mirrors SGLang EPLBManager.rebalance dump)."""
         smoothed = self._history.window_mean()
-        slow_us, slow_pct, weights, mask = diagnose_on_gpu(
+        slow_us, slow_pct, stage_us, weights, mask = diagnose_on_gpu(
             smoothed, world_size=self.world_size, cfg=self.cfg
         )
         return {
@@ -645,6 +730,7 @@ class GpuStragglerRecorder:
                 forward_pass_id=-1,
                 slow_us=slow_us,
                 slow_pct=slow_pct,
+                stage_us=stage_us,
                 recommended_weights=weights,
                 straggler_mask=mask,
             ),
@@ -654,9 +740,10 @@ class GpuStragglerRecorder:
 __all__ = [
     "GpuStragglerRecorder",
     "LOCAL_STAT_DIM",
-    "RANK_STAT_DIM",
+    "STAGE_STAT_DIM",
     "SchedulerStragglerInput",
     "SlowRank",
+    "StageTiming",
     "StragglerMetrics",
     "diagnose_on_gpu",
     "extract_pass_stats_gpu",

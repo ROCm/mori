@@ -509,7 +509,13 @@ def test_gpu_straggler_recorder_eplb_pattern_and_scheduler_input():
         return t.clone()
 
     last_metrics.map_device_tensors(fake_async_d2h)
-    assert copied_tensors == [(8,), (8,), (8,), (8,)]
+    assert copied_tensors == [(8,), (8,), (5,), (8,), (8,)]
+    stg = last_metrics.to_scheduler_input().stage_us
+    assert stg.compute == pytest.approx(500.0, rel=0.05)
+    assert stg.dispatch >= 0.0 and stg.combine >= 0.0 and stg.total_moe >= stg.compute
+    payload = last_metrics.to_scheduler_input().to_dict()
+    assert set(payload.keys()) == {"stragglers", "stage_us"}
+    assert set(payload["stage_us"].keys()) == {"dp", "dispatch", "compute", "combine", "total_moe"}
     by_r = {s.rank: s for s in last_metrics.to_scheduler_input().stragglers}
     assert by_r[2].slow_us > 100.0 and by_r[2].slow_pct >= 25.0
     assert by_r[5].slow_us > 400.0 and by_r[5].slow_pct >= 90.0
@@ -541,3 +547,42 @@ def test_gpu_straggler_recorder_eplb_pattern_and_scheduler_input():
     assert len(eplb_w) == world
     assert pytest.approx(sum(eplb_w) / world, rel=1e-3) == 1.0
     assert eplb_w[2] < eplb_w[0]
+
+
+def test_eplb_stage_timings_and_interlayer_dp_gap():
+    """Verify 5-stage timings (dp, dispatch, compute, combine, total_moe) across multi-layer passes."""
+    from mori.ops.mega_moe.eplb_straggler import diagnose_on_gpu, extract_pass_stats_gpu
+    from mori.ops.mega_moe.telemetry import (
+        TEL_HDR, TEL_NUM_VALID, TEL_SEQ, TEL_T_END, TEL_T_G1_START,
+        TEL_T_HANDOFF_B, TEL_T_START, TEL_WORDS, tel_buffer_words,
+    )
+
+    world, ring, num_layers = 8, 16, 4
+    vecs = []
+    for r in range(world):
+        buf = torch.zeros(tel_buffer_words(ring), dtype=torch.int64)
+        buf[0] = num_layers
+        buf[1] = ring - 1
+        # Simulate 4 consecutive layers with exact stage durations:
+        # dp_gap = 1200 us, dispatch = 30 us, compute = 500 us, combine = 70 us (total_moe = 600 us)
+        t = 100_000  # 100 MHz ticks (100 ticks = 1 us)
+        for layer in range(num_layers):
+            slot = layer & (ring - 1)
+            base = TEL_HDR + slot * TEL_WORDS
+            buf[base + TEL_SEQ] = layer + 1
+            buf[base + TEL_NUM_VALID] = 2048
+            buf[base + TEL_T_START] = t
+            buf[base + TEL_T_G1_START] = t + 30 * 100
+            buf[base + TEL_T_HANDOFF_B] = t + 530 * 100
+            buf[base + TEL_T_END] = t + 600 * 100
+            t = int(buf[base + TEL_T_END]) + 1200 * 100  # 1200 us DP gap before next layer
+        vecs.append(extract_pass_stats_gpu(buf, num_layers=num_layers, rank=r, world_size=world))
+
+    global_mat = torch.stack(vecs, dim=0)
+    _, _, stage_us, _, _ = diagnose_on_gpu(global_mat, world_size=world, cfg=DetectorConfig())
+    dp, disp, comp, comb, tot = [float(v) for v in stage_us.tolist()]
+    assert dp == pytest.approx(1200.0, abs=0.5)
+    assert disp == pytest.approx(30.0, abs=0.5)
+    assert comp == pytest.approx(500.0, abs=0.5)
+    assert comb == pytest.approx(70.0, abs=0.5)
+    assert tot == pytest.approx(600.0, abs=0.5)
