@@ -28,6 +28,7 @@ import importlib
 from .eplb_straggler import (
     GpuStragglerRecorder,
     SchedulerStragglerInput,
+    SlowRank,
     StragglerMetrics,
 )
 from .telemetry import (
@@ -52,6 +53,7 @@ __all__ = [
     "DetectorConfig",
     "GpuStragglerRecorder",
     "SchedulerStragglerInput",
+    "SlowRank",
     "StragglerMetrics",
     "JsonlSink",
     "MegaMoeOp",

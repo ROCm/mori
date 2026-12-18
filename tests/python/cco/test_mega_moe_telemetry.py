@@ -509,7 +509,11 @@ def test_gpu_straggler_recorder_eplb_pattern_and_scheduler_input():
         return t.clone()
 
     last_metrics.map_device_tensors(fake_async_d2h)
-    assert copied_tensors == [(8, 7), (8,), (8,)]
+    assert copied_tensors == [(8,), (8,), (8,), (8,)]
+    by_r = {s.rank: s for s in last_metrics.to_scheduler_input().stragglers}
+    assert by_r[2].slow_us > 100.0 and by_r[2].slow_pct >= 25.0
+    assert by_r[5].slow_us > 400.0 and by_r[5].slow_pct >= 90.0
+    assert by_r[6].slow_us > 100.0
 
     sched_in: SchedulerStragglerInput = last_metrics.to_scheduler_input()
     assert sched_in.forward_pass_id == 2

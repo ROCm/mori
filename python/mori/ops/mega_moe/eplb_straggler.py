@@ -223,7 +223,7 @@ def diagnose_on_gpu(
     *,
     world_size: int,
     cfg: DetectorConfig,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Classify stragglers and compute capacity weights purely on GPU (zero host sync).
 
     Args:
@@ -322,19 +322,18 @@ def diagnose_on_gpu(
     )
 
     is_slow = mask != 0
+    comp_excess_us = (compute_us - med_comp).clamp_min(0.0)
+    raw_slow_us = torch.maximum(torch.maximum(comp_excess_us, arr_excess), link_excess)
+    slow_us = torch.where(is_slow, raw_slow_us, torch.zeros_like(raw_slow_us))
     arr_ratio = torch.where(med_comp > 0.0, arr_excess / med_comp.clamp_min(1e-6), arr_excess / 100.0)
     severity = torch.maximum(torch.maximum(clk_drop, rate_slow), torch.maximum(comp_excess, arr_ratio))
+    slow_pct = torch.where(is_slow, severity * 100.0, torch.zeros_like(severity))
     weights = torch.where(
         is_slow,
         (1.0 / (1.0 + severity)).clamp(min=cfg.min_weight, max=1.0),
         torch.ones_like(severity),
     )
-
-    rank_stats = torch.stack(
-        [eff_clk, min_clk, compute_us, num_valid, us_per_row, arrival_wait, link_wait],
-        dim=1,
-    )  # [W, 7]
-    return rank_stats, weights, mask
+    return slow_us, slow_pct, weights, mask
 
 
 class _GpuCircularBuffer:
@@ -377,20 +376,34 @@ class _GpuCircularBuffer:
 
 
 @dataclass(frozen=True)
+class SlowRank:
+    """One detected straggler rank and how much slower it is than the node median."""
+
+    rank: int
+    slow_us: float
+    slow_pct: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rank": self.rank,
+            "slow_us": round(self.slow_us, 1),
+            "slow_pct": round(self.slow_pct, 1),
+        }
+
+
+@dataclass(frozen=True)
 class SchedulerStragglerInput:
-    """Typed CPU input consumed by SGLang's ``Scheduler`` on the next scheduling step."""
+    """Minimal CPU input consumed by SGLang's ``Scheduler`` on the next step."""
 
     forward_pass_id: int
     world_size: int
+    stragglers: tuple[SlowRank, ...]
     rank_weights: tuple[float, ...]
-    straggler_ranks: tuple[int, ...]
     rank_kinds: tuple[StragglerKind, ...]
-    rank_eff_clock_mhz: tuple[float, ...]
-    rank_min_xcd_clock_mhz: tuple[float, ...]
-    rank_compute_us: tuple[float, ...]
-    rank_num_valid: tuple[float, ...]
-    rank_arrival_wait_us: tuple[float, ...]
-    rank_link_wait_us: tuple[float, ...]
+
+    @property
+    def straggler_ranks(self) -> tuple[int, ...]:
+        return tuple(s.rank for s in self.stragglers)
 
     def allocate_dp_tokens(self, total_tokens: int, *, min_tokens: int = 0) -> tuple[int, ...]:
         """Split ``total_tokens`` across DP ranks proportional to ``rank_weights``."""
@@ -407,7 +420,6 @@ class SchedulerStragglerInput:
         raw = [rem_tokens * (w / w_sum) for w in self.rank_weights]
         alloc = [min_tokens + int(v) for v in raw]
         leftover = total_tokens - sum(alloc)
-        # Distribute rounding remainder to ranks with largest fractional part (tie-break by weight).
         order = sorted(range(W), key=lambda r: (raw[r] - int(raw[r]), self.rank_weights[r]), reverse=True)
         for r in order[:leftover]:
             alloc[r] += 1
@@ -421,66 +433,52 @@ class SchedulerStragglerInput:
         return [round(w / mean_w, 4) for w in self.rank_weights]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "forward_pass_id": self.forward_pass_id,
-            "world_size": self.world_size,
-            "rank_weights": [round(w, 4) for w in self.rank_weights],
-            "straggler_ranks": list(self.straggler_ranks),
-            "rank_kinds": [
-                [k.name for k in StragglerKind if k != StragglerKind.NONE and k in rk]
-                for rk in self.rank_kinds
-            ],
-            "rank_eff_clock_mhz": [round(v, 2) for v in self.rank_eff_clock_mhz],
-            "rank_min_xcd_clock_mhz": [round(v, 2) for v in self.rank_min_xcd_clock_mhz],
-            "rank_compute_us": [round(v, 2) for v in self.rank_compute_us],
-            "rank_num_valid": [round(v, 1) for v in self.rank_num_valid],
-            "rank_arrival_wait_us": [round(v, 2) for v in self.rank_arrival_wait_us],
-            "rank_link_wait_us": [round(v, 2) for v in self.rank_link_wait_us],
-        }
+        return {"stragglers": [s.to_dict() for s in self.stragglers]}
 
     def to_json(self) -> str:
-        return json.dumps(self.to_dict(), sort_keys=True)
+        return json.dumps(self.to_dict())
 
 
 @dataclass
 class StragglerMetrics:
-    """Device-tensor metrics holder matching SGLang's ``ExpertDistributionMetrics`` contract.
+    """Compact GPU-tensor holder matching SGLang's ``ExpertDistributionMetrics`` contract.
 
     Attach to ``GenerationBatchResult`` so SGLang's ``copy_to_cpu()`` calls
     :meth:`map_device_tensors` using its existing pinned async D2H primitive and ``copy_done`` event.
     """
 
     forward_pass_id: int
-    rank_stats: torch.Tensor  # [world_size, RANK_STAT_DIM] float32
+    slow_us: torch.Tensor  # [world_size] float32 (0 for normal ranks)
+    slow_pct: torch.Tensor  # [world_size] float32 (0 for normal ranks)
     recommended_weights: torch.Tensor  # [world_size] float32
     straggler_mask: torch.Tensor  # [world_size] int32
 
     def map_device_tensors(self, fn: Callable[[torch.Tensor], torch.Tensor]) -> None:
         """Apply SGLang's ``_async_d2h`` (pinned non-blocking D2H + ``record_stream``) in place."""
-        self.rank_stats = fn(self.rank_stats)
+        self.slow_us = fn(self.slow_us)
+        self.slow_pct = fn(self.slow_pct)
         self.recommended_weights = fn(self.recommended_weights)
         self.straggler_mask = fn(self.straggler_mask)
 
     def to_scheduler_input(self) -> SchedulerStragglerInput:
         """Convert host tensors (after ``copy_done.synchronize()``) to :class:`SchedulerStragglerInput`."""
-        stats = self.rank_stats.detach().cpu().tolist()
+        s_us = [float(v) for v in self.slow_us.detach().cpu().tolist()]
+        s_pct = [float(v) for v in self.slow_pct.detach().cpu().tolist()]
         weights = [float(w) for w in self.recommended_weights.detach().cpu().tolist()]
         masks = [int(m) for m in self.straggler_mask.detach().cpu().tolist()]
         world = len(weights)
         kinds = tuple(StragglerKind(m) for m in masks)
-        stragglers = tuple(r for r, m in enumerate(masks) if m != 0)
+        stragglers = tuple(
+            SlowRank(rank=r, slow_us=s_us[r], slow_pct=s_pct[r])
+            for r in range(world)
+            if masks[r] != 0
+        )
         return SchedulerStragglerInput(
             forward_pass_id=self.forward_pass_id,
             world_size=world,
+            stragglers=stragglers,
             rank_weights=tuple(weights),
-            straggler_ranks=stragglers,
             rank_kinds=kinds,
-            rank_eff_clock_mhz=tuple(float(row[STAT_EFF_CLK]) for row in stats),
-            rank_min_xcd_clock_mhz=tuple(float(row[STAT_MIN_CLK]) for row in stats),
-            rank_compute_us=tuple(float(row[STAT_COMPUTE_US]) for row in stats),
-            rank_num_valid=tuple(float(row[STAT_NUM_VALID]) for row in stats),
-            rank_arrival_wait_us=tuple(float(row[STAT_ARRIVAL_WAIT]) for row in stats),
-            rank_link_wait_us=tuple(float(row[STAT_LINK_WAIT]) for row in stats),
         )
 
 
@@ -623,12 +621,13 @@ class GpuStragglerRecorder:
         global_pass = self._gather_global(local_vec)
         self._history.append(global_pass)
         smoothed = self._history.window_mean()
-        rank_stats, weights, mask = diagnose_on_gpu(
+        slow_us, slow_pct, weights, mask = diagnose_on_gpu(
             smoothed, world_size=self.world_size, cfg=self.cfg
         )
         return StragglerMetrics(
             forward_pass_id=forward_pass_id,
-            rank_stats=rank_stats,
+            slow_us=slow_us,
+            slow_pct=slow_pct,
             recommended_weights=weights,
             straggler_mask=mask,
         )
@@ -636,7 +635,7 @@ class GpuStragglerRecorder:
     def dump_record(self) -> dict[str, Any]:
         """Dump the accumulated GPU circular window (mirrors SGLang EPLBManager.rebalance dump)."""
         smoothed = self._history.window_mean()
-        rank_stats, weights, mask = diagnose_on_gpu(
+        slow_us, slow_pct, weights, mask = diagnose_on_gpu(
             smoothed, world_size=self.world_size, cfg=self.cfg
         )
         return {
@@ -644,7 +643,8 @@ class GpuStragglerRecorder:
             "history": self._history.snapshot(),
             "metrics": StragglerMetrics(
                 forward_pass_id=-1,
-                rank_stats=rank_stats,
+                slow_us=slow_us,
+                slow_pct=slow_pct,
                 recommended_weights=weights,
                 straggler_mask=mask,
             ),
@@ -656,6 +656,7 @@ __all__ = [
     "LOCAL_STAT_DIM",
     "RANK_STAT_DIM",
     "SchedulerStragglerInput",
+    "SlowRank",
     "StragglerMetrics",
     "diagnose_on_gpu",
     "extract_pass_stats_gpu",

@@ -76,24 +76,8 @@ def _setup():
 
 
 def _print_scheduler_decision(tag: str, sched_in: SchedulerStragglerInput, total_dp_tokens: int):
-    dp_budget = sched_in.allocate_dp_tokens(total_dp_tokens, min_tokens=32)
-    eplb_w = sched_in.eplb_capacity_weights()
-    kinds_str = [
-        [k.name for k in type(rk) if k.value and k in rk] for rk in sched_in.rank_kinds
-    ]
-    print(f"\n[{tag}] pass={sched_in.forward_pass_id} stragglers={list(sched_in.straggler_ranks)}")
-    print(f"  rank_weights : {[round(w, 3) for w in sched_in.rank_weights]}")
-    print(f"  dp_tokens    : {list(dp_budget)} (sum={sum(dp_budget)})")
-    print(f"  eplb_weights : {eplb_w}")
-    for r in range(sched_in.world_size):
-        print(
-            f"  r{r}: clk={sched_in.rank_eff_clock_mhz[r]:6.1f}MHz "
-            f"(minXCD={sched_in.rank_min_xcd_clock_mhz[r]:6.1f}) "
-            f"comp={sched_in.rank_compute_us[r]:7.1f}us "
-            f"rows={sched_in.rank_num_valid[r]:7.0f} "
-            f"arr={sched_in.rank_arrival_wait_us[r]:7.1f}us "
-            f"kinds={kinds_str[r]}"
-        )
+    _ = total_dp_tokens
+    print(f"[{tag}] {sched_in.to_json()}")
 
 
 def main():
