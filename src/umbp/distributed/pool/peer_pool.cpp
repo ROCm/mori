@@ -96,6 +96,20 @@ constexpr auto kRankedCandidatesMinInterval = std::chrono::milliseconds(200);
 constexpr auto kRankedCandidatesWait = std::chrono::milliseconds(20);
 constexpr auto kRankedCandidatesMaxAge = std::chrono::seconds(3);
 
+// A ranking names keys with their value sizes; a pass sets offers against what the medium
+// has in use.  Each offer becomes what the medium charges for that value (CapacityBytes:
+// whole pages on a page medium, a record or whole blocks on an SSD), wherever the ranking
+// was asked.  Not a rounding to the medium's page: an SSD's page is its staging page, and
+// a key of 8 KiB counted as 64 KiB or 2 MiB ended the pass after one.  A key the ranking
+// gives no size for counts as one page of the medium, as it did: it has to count.
+void ChargeOffers(const MediumBackend* medium, std::vector<EvictionOffer>* offers) {
+  if (medium == nullptr) return;
+  const uint64_t page = medium->PageSize();
+  for (auto& offer : *offers) {
+    offer.bytes = offer.bytes == 0 ? page : CapacityBytes(medium, offer.key, offer.bytes);
+  }
+}
+
 uint64_t UsedBytes(const TierCapacity& capacity) {
   return capacity.total_bytes > capacity.available_bytes
              ? capacity.total_bytes - capacity.available_bytes
@@ -2591,13 +2605,7 @@ std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(uint32_t ba
       asked.empty_until = now + kRankedCandidatesMinInterval;
       return std::nullopt;
     }
-    auto* medium = backends_->Get(backend_id);
-    const uint64_t page_bytes = medium == nullptr ? 0 : medium->PageSize();
-    if (page_bytes > 0) {
-      for (auto& offer : *offers)
-        offer.bytes =
-            std::max<uint64_t>(1, (offer.bytes + page_bytes - 1) / page_bytes) * page_bytes;
-    }
+    ChargeOffers(backends_->Get(backend_id), &*offers);
     return offers;
   }
   // Only the pass thread touches this (local_evict_pass_mutex_).  The master
@@ -2624,13 +2632,8 @@ std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(uint32_t ba
   if (std::chrono::steady_clock::now() - query.started > kRankedCandidatesMaxAge) {
     return std::nullopt;  // the index has moved on since
   }
-  // The source reports value sizes; the budget counts whole pages.
-  auto* backend = backends_->Get(backend_id);
-  const uint64_t page = backend == nullptr ? 0 : backend->PageSize();
-  if (offers.has_value() && page > 0) {
-    for (auto& offer : *offers)
-      offer.bytes = std::max<uint64_t>(1, (offer.bytes + page - 1) / page) * page;
-  }
+  // The source reports value sizes; the budget counts what the medium charges.
+  if (offers.has_value()) ChargeOffers(backends_->Get(backend_id), &*offers);
   return offers;
 }
 

@@ -135,7 +135,8 @@ class PeerSsdManager {
   // Coldest first, skipping keys being read, pinned or evicted.  Frees nothing.
   // When the tier orders its own eviction (OrdersEviction()), its order is used
   // and each offer carries the bytes the tier credits it with; otherwise the
-  // order is this class's LRU and an offer carries the key's size.
+  // order is this class's LRU and an offer carries what the tier charges for the
+  // key (ChargedBytes of its size).
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count);
 
   // True when only the tier's own order frees space (the segment-log SSD tier

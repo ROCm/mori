@@ -266,7 +266,8 @@ struct EvictionVictim {
   }
 };
 
-// A key offered for local eviction, with the (page-rounded) bytes it frees.
+// A key offered for local eviction, with the bytes it frees as its medium charges them
+// (whole pages on a page medium; a record of a file or whole blocks of a device on an SSD).
 struct EvictionOffer {
   std::string key;
   uint64_t bytes = 0;
