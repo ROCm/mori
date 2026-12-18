@@ -15,7 +15,8 @@ pytest tests/python/cco/test_mega_moe_op.py
 ```
 
 The Triton GEMMs (`--gemm-impl triton`) run through the benchmarks, on 8 GPUs, in
-`tests/python/cco/test_triton_fused.py`.
+`tests/python/cco/test_triton_fused.py`. The SGLang plugin for MiniMax-H3 has its
+own tests and block benchmark, see [MiniMax-H3 in SGLang](fused-sglang-minimax-h3.md).
 
 `GemmAllReduceDecodeOp` has one test file, `tests/python/cco/test_gemm_ar_decode.py`:
 its 4-rank cases check the all-reduce without aiter and the whole op with it. Its

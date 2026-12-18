@@ -535,3 +535,5 @@ on a pure GEMM and changed which chunk count won.
   share, and [Performance at a glance](MORI-CCO-FUSED-OPS-GUIDE.md#performance-at-a-glance).
 - [All-to-all + GEMM](fused-a2a-gemm.md): the reverse operator, for the
   o-projection after Ulysses attention.
+- [MiniMax-H3 in SGLang](fused-sglang-minimax-h3.md): this operator and
+  `A2aGemmOp` around Ulysses attention in SGLang Diffusion, as a plugin.
