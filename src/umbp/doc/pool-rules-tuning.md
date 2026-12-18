@@ -5,10 +5,7 @@ package holds what a tuner needs to know to replace those tables well: what can 
 to watch, and what the store's own counters suggest. It decides nothing by itself and runs no
 loop; a controller calls it.
 
-```text
-UMBP store --state JSON--> state --facts--> catalog --knobs, metrics, limits, proposals--> your controller
-your controller --changed values--> writes --one pool's table / a watermark pair--> mori umbp apply --> UMBP store
-```
+![UMBP tuning flow. A recorded profile feeds either CLI and HTTP advice or the Python optimizer. The caller reviews and applies the recommendation.](../../../docs/assets/umbp-tuning-flow.png)
 
 It is pure Python and imports without the native module, so it works where the controller runs,
 which need not be where the store runs. It talks to no store itself: the controller uses its own
