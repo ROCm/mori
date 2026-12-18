@@ -3007,6 +3007,54 @@ Drain DrainUnderPuts(const char* rules, int seconds, size_t pages = 40000, doubl
   return out;
 }
 
+// The work of one pass, counted on a fixed population so that no clock decides it: 9,500
+// one-page keys on 10,000 pages, 6,000 of them over the low watermark, `rules` in force.
+// Freed at once (no tier below), the window stays at 64: a key costs the look at its offer
+// and its share of the looks at the classes, 1.1 records; a window that widens costs over 2.
+// With the copies held (a tier below, the engine shut), the keys sent stay in the medium's
+// window, which doubles past them and is fetched twice at each size up to 8,192: 4.1
+// records a key, no hold over 4,096, and a second pass that sends and looks at nothing.
+void ExpectTheWorkOfAPassIsBounded(const char* rules, bool classed = true) {
+  for (const bool held : {false, true}) {
+    SCOPED_TRACE(std::string(rules) + (held ? ", copies held" : ", freed at once"));
+    GatedEngine engine;
+    BackendRegistry registry;
+    RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 10000,
+                        std::chrono::milliseconds(1));
+    std::unique_ptr<PoolPolicy> policy = MakeSingleBackendPolicy();
+    if (held) {
+      RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 10000);
+      auto tiers = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+      ASSERT_TRUE(tiers.ok()) << tiers.error;
+      policy = MakeTieredPlacementPolicy(tiers.graph);
+    }
+    PeerPool pool(&registry, std::move(policy), &engine);
+    ASSERT_TRUE(pool.Rules().SetTableJson("kv", rules));
+    const auto begin = std::chrono::steady_clock::now();
+    for (int i = 0; i < 9500; ++i) {  // one key in fifty of the small class, as the drain puts them
+      const std::string key = "k" + std::to_string(i);
+      if (i % 50 == 0 || classed) {
+        CommitClassed(&pool, key, "kv", i % 50 == 0 ? 11 : 0);
+      } else {
+        CommitKey(&pool, key);
+      }
+    }
+    // Every key idle at least half as long as any other, however slowly they were put.
+    std::this_thread::sleep_for(std::chrono::steady_clock::now() - begin +
+                                std::chrono::milliseconds(5));
+    ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("hot")), 0.9, 0.35));
+    pool.RunLocalEvictionOnceForTest();
+    const uint64_t records = pool.Rules().VisitsForTest();
+    const uint64_t sent = pool.LocalEvictionStats().keys;
+    EXPECT_EQ(sent, 6000u);
+    EXPECT_LE(records, (held ? 5 : 2) * sent);
+    EXPECT_LE(pool.Rules().MostWeighedInAHoldForTest(), 4096u);
+    EXPECT_EQ(pool.RunLocalEvictionOnceForTest(), 0u);
+    EXPECT_EQ(pool.Rules().VisitsForTest(), records) << "keys on their way were looked at again";
+    engine.Release();
+  }
+}
+
 TEST(PeerPoolRules, AWeightOnASmallClassDoesNotSlowTheTierDown) {
   // More puts than the lower tier takes, so keys are on their way all along.  A pass that
   // steps past all of them for every few keys put looked up thousands of the medium's offers
@@ -3019,7 +3067,7 @@ TEST(PeerPoolRules, AWeightOnASmallClassDoesNotSlowTheTierDown) {
       " in " + std::to_string(weighted.rounds) + " rounds, " + std::to_string(weighted.offers) +
       " offers looked up, " + std::to_string(weighted.no_room) + " puts found no room";
   EXPECT_GE(weighted.landed * 10, plain.landed * 8) << told;
-  EXPECT_LE(weighted.offers, 200 * weighted.landed) << told;
+  ExpectTheWorkOfAPassIsBounded(R"({"rules": {"11": {"weight": 2}}})");
   std::cout << told << std::endl;
 }
 
@@ -3979,7 +4027,7 @@ void ExpectTheDrainKeepsUp(const char* rules, bool classed = true) {
             << " max_per_hold=" << weighted.most_in_a_hold << " no_room=" << weighted.no_room
             << '\n';
   EXPECT_GE(weighted.landed * 10, plain.landed * 8);
-  EXPECT_LE(weighted.offers, 200 * weighted.landed);
+  ExpectTheWorkOfAPassIsBounded(rules, classed);
   EXPECT_LE(weighted.most_in_a_hold, 4096u);
 }
 
