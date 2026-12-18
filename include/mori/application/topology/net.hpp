@@ -32,7 +32,8 @@
 namespace mori {
 namespace application {
 
-// Extract a PCI BDF (e.g. 0000:8c:00.0) from a sysfs path by walking up parents.
+// Extract a PCI BDF (e.g. 0000:8c:00.0) from a sysfs path by walking up parents;
+// PciBusId(0) when no component is one (a virtual device).
 PciBusId ParseBusIdFromSysfs(std::filesystem::path path);
 
 /* ---------------------------------------------------------------------------------------------- */

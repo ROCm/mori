@@ -35,10 +35,9 @@
 
 namespace mori::umbp {
 
-// Second registered backend proving BackendRegistry dispatch (design doc
-// Phase 2, default option (b)): "MockBackend as the second registered
-// backend. Cheap, proves the registry and dispatch paths, keeps the local
-// path honestly single-medium."
+// Second registered backend proving BackendRegistry dispatch: cheap, proves
+// the registry and dispatch paths, keeps the local path honestly
+// single-medium.
 //
 // Deliberately NOT wired into live routing: Capacity() always reports zero,
 // so master never picks this node's MockBackend-fronted tier as a Put/Get

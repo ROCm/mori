@@ -1,7 +1,7 @@
 # All-to-all + GEMM
 
 `A2aGemmOp` (`mori.ops.a2a_gemm`) fuses the all-to-all at the end of Ulysses
-attention into the fp8 GEMM of the o-projection. Every rank passes its head
+attention into the fp8 or bf16 GEMM of the o-projection. Every rank passes its head
 shard for every token, `[P*M, K/P]`, and the same weight `B [N, K]`, and gets
 back `C [M, N]` in bf16: its own M tokens over all of K. Block 0 of the GEMM
 posts every band of rows to every peer over the SDMA copy engines. The GEMM
@@ -56,12 +56,25 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
         c = op(a, b, a_scale, b_scale)             # [m, N] bf16; a_scale [m], b_scale [N]
 ```
 
+In bf16 (`quant="bf16"`) the weight goes in as stored and there are no scales:
+
+```python
+vmm = 2 * A2aGemmOp.window_bytes_for(world, k=K, m_max=max_tokens_per_rank, quant="bf16") + (256 << 20)
+with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
+    with A2aGemmOp(comm, n=N, k=K, m_max=max_tokens_per_rank, quant="bf16") as op:
+        op.self_test()
+        m = op.padded_m(tokens_per_rank)           # a multiple of 128
+        a = op.send_buffer(m)                      # [P*m, K/P] bf16, in the window
+        attention_into(a)                          # e.g. the attention kernel's out=
+        c = op(a, w_o)                             # [m, N] bf16; w_o [N, K] bf16
+```
+
 | What | Import |
 |---|---|
 | Operator | `from mori.ops.a2a_gemm import A2aGemmOp` |
 | Weight layout | `from mori.ops.gemm_ar import preshuffle_b` |
 | Communicator | `from mori.cco import Communicator, UniqueId` |
-| Default bands and wait per M | `from mori.ops.a2a_gemm import default_chunks, default_wait` |
+| Default bands and wait per M | `from mori.ops.a2a_gemm import default_chunks, default_wait` (fp8); `BF16_CHUNKS`, `BF16_WAIT`, `bf16_bands` (bf16) |
 | Limits (`MAX_WORLD` 8, `MAX_CHUNKS` 16, `BLOCK_K` 128) | `from mori.ops.a2a_gemm import MAX_WORLD, MAX_CHUNKS, BLOCK_K` |
 | Window layout and kernel builders, which the benchmark drives | `from mori.ops.a2a_gemm import A2aGemmConfig, compile_a2a_gemm, build_phases` |
 
@@ -74,7 +87,8 @@ needs this rank's M tokens over all of K, times the replicated weight
 
 ```text
 C_d = concat_s(A_s[d*M:(d+1)*M]) @ B.T                  # [M, N]
-C_d[i, j] = a_scale[i] * b_scale[j] * sum_k A[i, k] * B[j, k]
+C_d[i, j] = a_scale[i] * b_scale[j] * sum_k A[i, k] * B[j, k]   # fp8
+C_d[i, j] = sum_k A[i, k] * B[j, k]                           # bf16
 ```
 
 `A_s` is source rank `s`'s input. The concatenation is along K: source `s`
@@ -83,14 +97,16 @@ Unfused, this is `all_to_all_single` followed by the GEMM.
 
 | Per rank | Shape | Dtype | Content |
 |---|---|---|---|
-| `a_fp8` (input) | `[P*M, K/P]` | `float8_e4m3fn` | Every token, this rank's head columns. Rows `[d*M, (d+1)*M)` are rank `d`'s tokens. |
-| `b_preshuffled` | `[N, K]` | `float8_e4m3fn` | The o-projection weight through `preshuffle_b`, identical on every rank |
-| `a_scale` | `[M]` | `float32` | One scale per token of this rank, over all of K |
-| `b_scale` | `[N]` | `float32` | One scale per output channel |
+| `a` (input) | `[P*M, K/P]` | `float8_e4m3fn` or `bfloat16` | Every token, this rank's head columns. Rows `[d*M, (d+1)*M)` are rank `d`'s tokens. |
+| `b` | `[N, K]` | `float8_e4m3fn` or `bfloat16` | The o-projection weight, identical on every rank: fp8 through `preshuffle_b`, bf16 as stored |
+| `a_scale` | `[M]` | `float32` | fp8 only. One scale per token of this rank, over all of K |
+| `b_scale` | `[N]` | `float32` | fp8 only. One scale per output channel |
 | `C` (output) | `[M, N]` | `bfloat16` | This rank's tokens, rows `[rank*M, (rank+1)*M)` of the sequence |
 
-fp8 ptpc is the only precision. The README measures the MiniMax-M3
-o-projection at Ulysses SP4 and the Llama-3.1-70B o-projection at P=8.
+Two precisions, picked at construction with `quant`, as on `GemmA2AOp`: fp8
+ptpc (`"ptpc"`, the default) and bf16 (`"bf16"`). The README measures the MiniMax-M3 o-projection
+at Ulysses SP4 and the Llama-3.1-70B o-projection at P=8 in fp8, and
+MiniMax-H3's at P=8 in bf16.
 
 ## 2. How it works
 
@@ -98,12 +114,14 @@ The operator's window keeps what this rank sends and what it receives side by
 side, in the same per-source layout:
 
 ```text
-[ control | send: [P][M][K/P] fp8 | recv: [P][M][K/P] fp8 ]
+[ control | send: [P][M][K/P] | recv: [P][M][K/P] ]     # fp8 or bf16 elements
 ```
 
 `send[d]`, the rows bound for rank `d`, is one contiguous slab, and
 `send_buffer(M)` is the whole send region as `[P*M, K/P]`. `recv[s]` receives
-source `s`'s rows. The GEMM reads A one K segment at a time: `send[rank]` for
+source `s`'s rows. In bf16 a band is `ceil(row tiles / chunks)` tiles, so the
+last band can be short and the last row tile partial; every put moves a whole
+band, and each `recv[s]` slot is padded to whole bands. The GEMM reads A one K segment at a time: `send[rank]` for
 this rank's own columns, which never travel, and `recv[s]` for every other
 source. One call with `mode="fused"`:
 
@@ -143,28 +161,29 @@ For this operator:
 
 | Requirement | Detail |
 |---|---|
-| GPU | gfx950 (MI355X). The GEMM is `gemm_ar`'s 8-wave fp8 FlyDSL kernel, written for gfx950 only, and every measurement is on MI355X. The operator does not check the architecture. |
-| FlyDSL | `pip install 'amd_mori[flydsl]'` ([Install MORI](installation.md#optional-flydsl-integration)). `import mori.ops.a2a_gemm` works without it, for `A2aGemmConfig` and the constants. `A2aGemmOp`, `default_chunks`, `default_wait` and the kernel builders import FlyDSL. |
+| GPU | gfx950 (MI355X). The GEMM is `gemm_ar`'s 8-wave fp8 FlyDSL kernel, or for bf16 the 8-wave bf16 one `gemm_ag` uses, both written for gfx950 only, and every measurement is on MI355X. The operator does not check the architecture. |
+| FlyDSL | `pip install 'amd_mori[flydsl]'` ([Install MORI](installation.md#optional-flydsl-integration)). `import mori.ops.a2a_gemm` works without it, for `A2aGemmConfig` and the constants. `A2aGemmOp`, the default picks (`default_chunks`, `default_wait`, `BF16_CHUNKS`, `BF16_WAIT`, `bf16_bands`) and the kernel builders import FlyDSL. |
 | SDMA | MORI built with `BUILD_CCO_SDMA=ON` (the default), and `MORI_ENABLE_SDMA=1` set before the communicator is created. The operator asks for one SDMA queue per peer, and its constructor raises if the communicator has none. `self_test()` checks that bytes actually move. |
 | Ranks | P from 2 to 8, all in one node (one LSA domain). |
-| Communicator | A `mori.cco.Communicator` whose `per_rank_vmm` (4 GiB by default) holds the window: `2 * m_max * K` bytes plus 4 KiB. Size it from `window_bytes_for()`. |
+| Communicator | A `mori.cco.Communicator` whose `per_rank_vmm` (4 GiB by default) holds the window: `2 * m_max * K` elements (1 byte fp8, 2 bytes bf16) plus 4 KiB, a little more in bf16 when the receive slots are padded. Size it from `window_bytes_for()`. |
 
 ## 4. Constructor
 
 ```python
-A2aGemmOp(comm, *, n, k, m_max, mode="fused", chunks=None, wait=None, acquire="inv")
+A2aGemmOp(comm, *, n, k, m_max, mode="fused", chunks=None, wait=None, acquire="inv", quant="ptpc")
 ```
 
 | Name | Type | Default | Description |
 |---|---|---|---|
 | `comm` | `mori.cco.Communicator` | required | The communicator every rank shares: 2 to 8 ranks in one node, with SDMA queues. Its `per_rank_vmm` must hold the window. |
 | `n` | `int` | required | N, the output columns and the rows of `B [N, K]`. A multiple of 256. |
-| `k` | `int` | required | K, the full reduction dimension (every head). A multiple of `P * 128`, at least 256. Each rank owns `K/P` columns (`op.k_shard`). |
-| `m_max` | `int` | required | The largest M (tokens per rank) the operator will see, at least 1. Rounded up to a multiple of 256 (`op.m_max`). It sizes the window, which cannot grow. |
+| `k` | `int` | required | K, the full reduction dimension (every head). fp8: a multiple of `P * 128`, at least 256. bf16: a multiple of `P * 64`, at least 128. Each rank owns `K/P` columns (`op.k_shard`). |
+| `m_max` | `int` | required | The largest M (tokens per rank) the operator will see, at least 1. Rounded up to a multiple of 256 in fp8, 128 in bf16 (`op.m_max`). It sizes the window, which cannot grow. |
 | `mode` | `str` | `"fused"` | `"fused"`: the GEMM posts the bands and each tile waits only for what it reads. `"split"`: push, barrier, GEMM, barrier over the same window; the baseline and a fallback. |
-| `chunks` | `int` or `None` | `None` | Bands per peer per call, 1 to 16. `None` picks a count per M with `default_chunks`. A number is an upper bound: at each M the operator uses the largest divisor of `M/256` that does not exceed it. In `"split"` it sets the number of puts per peer. |
-| `wait` | `str` or `None` | `None` | How a tile waits in `"fused"`: `"segment"` (each wave, before its first load of a remote segment) or `"tile"` (once per tile, for every source, before the tile starts). `None` picks per M with `default_wait`. No effect in `"split"`. |
-| `acquire` | `str` | `"inv"` | What a tile does after a band has landed, in `"fused"`. `"inv"`: an acquire fence that invalidates the caches. `"none"`: nothing, which is correct only while cco windows are uncached, the default (not with `CCO_UNCACHED_WINDOW=0`). The README's tables use `"none"`. |
+| `chunks` | `int` or `None` | `None` | Bands per peer per call, 1 to 16. `None` picks a count per M: `default_chunks` in fp8, `BF16_CHUNKS` (4) in bf16. A number is an upper bound: at each M the operator uses the largest divisor of `M/256` that does not exceed it in fp8, and in bf16 the largest count that leaves no band empty (`bf16_bands`). In `"split"` it sets the number of puts per peer. |
+| `wait` | `str` or `None` | `None` | How a tile waits in `"fused"`: `"segment"` (each wave, before its first load of a remote segment) or `"tile"` (once per tile, for every source, before the tile starts). `None` picks per M with `default_wait` in fp8, and `"tile"` (`BF16_WAIT`) in bf16. No effect in `"split"`. |
+| `acquire` | `str` | `"inv"` | What a tile does after a band has landed, in `"fused"`. `"inv"`: an acquire fence that invalidates the caches. `"none"`: nothing, which is correct only while cco windows are uncached, the default (not with `CCO_UNCACHED_WINDOW=0`). The README's fp8 tables use `"none"`, its bf16 tables `"inv"`. |
+| `quant` | `str` | `"ptpc"` | The GEMM's operands: `"ptpc"` (`float8_e4m3fn` with per-token and per-channel scales) or `"bf16"` (`bfloat16`, no scales). |
 
 The constructor is collective: call it on every rank with the same arguments.
 It checks its arguments before allocating, then allocates and zeroes the
@@ -175,34 +194,39 @@ layer with this N and K: the weight is a call argument.
 
 ### window_bytes_for()
 
-`A2aGemmOp.window_bytes_for(world_size, *, k, m_max) -> int` is a static method.
+`A2aGemmOp.window_bytes_for(world_size, *, k, m_max, quant="ptpc", chunks=None) -> int`
+is a static method.
 
 | Name | Type | Description |
 |---|---|---|
 | `world_size` | `int` | P, the number of ranks |
-| `k`, `m_max` | `int` | As passed to the constructor; `m_max` is rounded up to 256 the same way |
+| `k`, `m_max` | `int` | As passed to the constructor; `m_max` is rounded up the same way |
+| `quant`, `chunks` | `str`, `int` or `None` | As passed to the constructor |
 
-It returns the bytes the constructor allocates: 4 KiB of control plus
-`2 * M * K`, with M the padded `m_max`, a send and a receive copy of the fp8
-operand. The window does not depend on `n`, `mode`, `chunks`, `wait` or
-`acquire`. The method does not validate its arguments. Size the communicator
+It returns the bytes the constructor allocates: 4 KiB of control plus a send
+and a receive copy of the operand, `2 * M * K` elements with M the padded
+`m_max`. In bf16 the receive slots are whole bands, so it takes the largest
+window any M up to `m_max` needs; that depends on `chunks`, so pass the
+constructor's. The window does not depend on `n`, `mode`, `wait` or `acquire`.
+The method does not validate its arguments. Size the communicator
 with `per_rank_vmm = 2 * window_bytes_for(...) + (256 << 20)`, as the overview
 and the tests do.
 
 ## 5. Calling the operator
 
 ```python
-c = op(a_fp8, b_preshuffled, a_scale, b_scale)    # torch.Tensor [M, N] bf16
+c = op(a, b, a_scale, b_scale)    # fp8: torch.Tensor [M, N] bf16
+c = op(a, b)                      # bf16
 ```
 
 | Argument | Shape | Dtype | Description |
 |---|---|---|---|
-| `a_fp8` | `[P*M, K/P]`, 2-D | `torch.float8_e4m3fn`, on the GPU | Every token, this rank's `K/P` head columns. Rows `[d*M, (d+1)*M)` go to rank `d`. `M = rows / P` must be a multiple of 256 and at most `m_max`. Pass `op.send_buffer(M)` to skip the copy into the window; any other tensor is made contiguous and copied in. |
-| `b_preshuffled` | `[N, K]` | `torch.float8_e4m3fn`, on the GPU | The replicated weight through `mori.ops.gemm_ar.preshuffle_b`, identical on every rank. Shuffle it once, at load time. |
-| `a_scale` | `[M]` (any shape with M elements) | `torch.float32`, on the GPU | One scale per token of this rank, over all of K. See below. |
-| `b_scale` | `[N]` (N elements) | `torch.float32`, on the GPU | One scale per output channel |
+| `a` | `[P*M, K/P]`, 2-D | `torch.float8_e4m3fn` (fp8) or `torch.bfloat16` (bf16), on the GPU | Every token, this rank's `K/P` head columns. Rows `[d*M, (d+1)*M)` go to rank `d`. `M = rows / P` must be a multiple of 256 (fp8) or 128 (bf16) and at most `m_max`. Pass `op.send_buffer(M)` to skip the copy into the window; any other tensor is made contiguous and copied in. |
+| `b` | `[N, K]` | as `a`, on the GPU | The replicated weight, identical on every rank. fp8: through `mori.ops.gemm_ar.preshuffle_b`, once, at load time. bf16: as stored. |
+| `a_scale` | `[M]` (any shape with M elements) | `torch.float32`, on the GPU | fp8 only (bf16 refuses scales). One scale per token of this rank, over all of K. See below. |
+| `b_scale` | `[N]` (N elements) | `torch.float32`, on the GPU | fp8 only. One scale per output channel |
 
-**The A scale covers all of K.** Each rank quantises only its own head
+**The fp8 A scale covers all of K.** Each rank quantises only its own head
 columns, but a token has one scale over every head, so every rank must
 quantise token `t` with the same `scale[t]`. Compute it before quantising:
 take each row's absolute maximum over this rank's heads (`[P*M]`), max-reduce
@@ -219,7 +243,7 @@ rank's next call, on the same stream or behind an event, or `clone()` it.
 
 **Ordering.** The call is a collective: every rank makes the same calls, with
 the same M, in the same order. The work goes on the current stream: a copy
-into the window unless `a_fp8` is `send_buffer(M)`, the GEMM (which posts the
+into the window unless `a` is `send_buffer(M)`, the GEMM (which posts the
 bands) and the closing barrier. `"split"` runs a push and a barrier first. The
 send region may be refilled on the same stream as soon as a call is issued:
 the closing barrier holds every rank until every GEMM has finished reading.
@@ -227,11 +251,11 @@ The first call at each M compiles its kernels. There are no call-time
 options: `mode`, `chunks`, `wait` and `acquire` are fixed at construction.
 
 **Padding.** Pad per destination. Rank `d`'s block, rows `[d*M, (d+1)*M)`,
-holds its real tokens first and zeros after them. Pad before computing the
-scales. Zero rows come back as zero rows of C; slice `c[:tokens]`.
+holds its real tokens first and zeros after them. In fp8, pad before computing
+the scales. Zero rows come back as zero rows of C; slice `c[:tokens]`.
 
 **CUDA graphs.** A captured call replays like a fresh call. Warm each M
-eagerly first, then refill the captured `a_fp8` (or `send_buffer(M)`) and
+eagerly first, then refill the captured `a` (or `send_buffer(M)`) and, in fp8,
 `a_scale` in place before each replay, the same number of times on every rank.
 
 ## 6. Other methods
@@ -239,18 +263,19 @@ eagerly first, then refill the captured `a_fp8` (or `send_buffer(M)`) and
 ### padded_m()
 
 `op.padded_m(m: int) -> int` rounds a per-rank token count up to a multiple of
-256: the M to pass. It raises `ValueError` for `m < 1`. It does not check
+256 (fp8) or 128 (bf16): the M to pass. It raises `ValueError` for `m < 1`. It does not check
 `m_max`; the call does.
 
 ### send_buffer()
 
 `op.send_buffer(m: int) -> torch.Tensor` returns the window's send region for
-`M = m`, `[P*m, K/P]` `float8_e4m3fn`. Rows `[d*m, (d+1)*m)` go to rank `d`.
-Quantise the attention output straight into it and pass the same tensor as
-`a_fp8`: the call then skips its copy into the window. Views for different `m`
+`M = m`, `[P*m, K/P]`, `float8_e4m3fn` or `bfloat16` per `quant`. Rows
+`[d*m, (d+1)*m)` go to rank `d`. Write the attention output straight into it
+(quantised, in fp8) and pass the same tensor as `a`: the call then skips its
+copy into the window. Views for different `m`
 share the same memory. Write into it on the stream of the previous call, or
-from a stream that waits on that one. `m` must be a multiple of 256 and at most
-`m_max` (`ValueError`).
+from a stream that waits on that one. `m` must be a multiple of 256 (fp8) or
+128 (bf16) and at most `m_max` (`ValueError`).
 
 ### self_test()
 
@@ -265,9 +290,10 @@ which it overwrites.
 ### chunks_for() and wait_for()
 
 `op.chunks_for(m: int) -> int` and `op.wait_for(m: int) -> str` return the
-band count and wait mode a call at M uses. These are the constructor's `chunks`
-(rounded down to a divisor of `M/256`) and `wait` if given, otherwise
-`default_chunks(M, P)` and `default_wait(M, P)`. Log them to record what a
+band count and wait mode a call at M uses. In fp8 these are the constructor's
+`chunks` (rounded down to a divisor of `M/256`) and `wait` if given, otherwise
+`default_chunks(M, P)` and `default_wait(M, P)`. In bf16 they are
+`bf16_bands(M, chunks or BF16_CHUNKS)` and `wait` or `BF16_WAIT`. Log them to record what a
 deployment runs with.
 
 ### close() and the context manager
@@ -285,8 +311,9 @@ fails releases the window before it raises.
 | Attribute | Meaning |
 |---|---|
 | `op.k_shard` | `K/P`, the head columns each rank owns |
-| `op.m_max` | `m_max` rounded up to a multiple of 256 |
-| `op.window_bytes` | The window's size, `window_bytes_for(P, k=k, m_max=m_max)` |
+| `op.m_max` | `m_max` rounded up to a multiple of 256 (fp8) or 128 (bf16) |
+| `op.window_bytes` | The window's size, `window_bytes_for(P, k=k, m_max=m_max, quant=quant, chunks=chunks)` |
+| `op.quant`, `op.elem_bytes` | `"ptpc"` (1 byte) or `"bf16"` (2 bytes) |
 | `op.rank`, `op.world_size` | This rank and P, from the communicator |
 | `op.n`, `op.k`, `op.mode`, `op.chunks`, `op.wait`, `op.acquire` | The constructor's arguments; `chunks` and `wait` stay `None` when defaulted |
 
@@ -298,23 +325,25 @@ fails releases the window before it raises.
 | One node | `lsa_size == P` | `RuntimeError`: A2aGemmOp needs every rank in one LSA domain (one node) |
 | SDMA queues | at least 1 per peer | `RuntimeError`: A2aGemmOp needs an SDMA queue per peer but the communicator has none: build mori with BUILD_CCO_SDMA=ON and set MORI_ENABLE_SDMA=1 |
 | `n` | multiple of 256 | `ValueError`: n must be a multiple of 256 |
-| `k` | multiple of `P * 128`, at least 256 | `ValueError`: K must be a multiple of world_size*128, or must be at least 256 |
+| `quant` | `"ptpc"` or `"bf16"` | `ValueError`: quant=... is not one of ('ptpc', 'bf16') |
+| `k` | fp8: multiple of `P * 128`, at least 256; bf16: multiple of `P * 64`, at least 128 | `ValueError`: K must be a multiple of world_size*128 (64), or must be at least 256 (128) |
 | `m_max` | at least 1 | `ValueError`: m_max must be >= 1 |
 | Window span | `2 * m_max * K` below 2 GiB | `ValueError`: send+recv span ... bytes; the A buffer descriptor takes 32-bit offsets |
 | Per-rank VMM | holds the window | `RuntimeError`: ccoMemAlloc failed, with "slot exhausted ... Increase perRankVmmSize" in the log |
 | `mode`, `wait`, `acquire` | the values in [section 4](#4-constructor) | `ValueError`: ... is not one of ... |
 | `chunks` | `None` or 1 to 16 | `ValueError`: chunks must be in [1, 16] |
-| `a_fp8` shape | 2-D `[P*M, K/P]` | `ValueError`: a_fp8 must be [world*M, K/P] |
-| M per call | multiple of 256, at most `m_max` | `ValueError`: M must be a multiple of 256; use padded_m(), or M exceeds the window's m_max |
-| `b_preshuffled` shape | `(N, K)` | `ValueError`: b_preshuffled must be (N, K) |
-| fp8 operands | `torch.float8_e4m3fn`, not `fnuz` | `ValueError`: must be one of ['torch.float8_e4m3fn'] ...; the launch reinterprets it as raw bytes |
-| Scales | `float32`, M and N elements | `ValueError`: must be float32, or must have M (N) elements |
+| `a` shape | 2-D `[P*M, K/P]` | `ValueError`: a must be [world*M, K/P] |
+| M per call | multiple of 256 (fp8) or 128 (bf16), at most `m_max` | `ValueError`: M must be a multiple of 256 (128); use padded_m(), or M exceeds the window's m_max |
+| `b` shape | `(N, K)` | `ValueError`: b must be (N, K) |
+| Operand dtypes | fp8: `torch.float8_e4m3fn`, not `fnuz`; bf16: `torch.bfloat16` | `ValueError`: must be one of [...] for dtype=...; the launch reinterprets it as raw bytes |
+| Scales | ptpc: `float32`, M and N elements; bf16: none | `ValueError`: quant='ptpc' needs a_scale and b_scale, must be float32, must have M (N) elements, or quant='bf16' takes no scales |
 | Device | every tensor on the GPU | `ValueError`: must be on a GPU |
 | `padded_m(m)` | `m >= 1` | `ValueError`: m must be >= 1 |
 | After `close()` | — | `RuntimeError`: this A2aGemmOp has been closed |
 
 Not implemented: blockscale and mxfp8, N that is not a multiple of 256, a tile
-other than 256x256, and a per-shard A scale.
+other than 256x256 (the bf16 kernel takes 128 and 256 tiles, the operator runs
+256x256), a partial row tile in fp8, and a per-shard A scale.
 
 ## 8. Choosing settings
 
@@ -326,7 +355,9 @@ settings per M. They are fitted on the README's two shapes:
 | 2 to 7 | `M // 2048`, at least 1: one band per 2048 rows | `"segment"` |
 | 8 | 1 up to M = 2048, then `M // 1024` | `"segment"` below M = 4096, `"tile"` from 4096 |
 
-The band count is capped at 16 and rounded down to a divisor of `M/256`. At
+The band count is capped at 16 and rounded down to a divisor of `M/256`.
+bf16 defaults to four bands (`BF16_CHUNKS`, fewer when M has fewer row tiles)
+and `wait="tile"` (`BF16_WAIT`), from the README's MiniMax-H3 sweep. At
 the six measured points the defaults pick the best cell of the sweep in
 [section 9](#9-performance), except for the 70B shape at M = 4096. There they
 pick `tile` c4 (259.0 µs) against the best, `tile` c2 (258.6 µs).
@@ -545,10 +576,10 @@ command.
 | `RuntimeError: A2aGemmOp needs every rank in one LSA domain (one node)` | The ranks span nodes | Run every rank on one node |
 | `RuntimeError: ccoMemAlloc failed`, "slot exhausted" in the log | `per_rank_vmm` is too small for the window | Size it from `window_bytes_for` with the same `k` and `m_max` |
 | `ValueError: M=... exceeds the window's m_max=...` | M above the window | Construct with a larger `m_max`; the window cannot grow |
-| `ValueError: a_fp8 must be [world*M, ...]` | `a_fp8` is `[M, K]`, or has the wrong width | Pass every token, with this rank's `K/P` columns |
+| `ValueError: a must be [world*M, ...]` | `a` is `[M, K]`, or has the wrong width | Pass every token, with this rank's `K/P` columns |
 | `ValueError: a_scale must have M elements, got P*M` | The whole `[P*M]` scale was passed | Pass `scale[rank*M:(rank+1)*M]` |
 | A call never returns | A rank skipped a call, used another M, or was built with another `mode`, or (fused) a sender splits its slab into fewer `chunks` than its receiver, so a band or a barrier never arrives | Same arguments and the same calls on every rank |
-| Wrong results, no error | A per-shard A scale; the same scale slice on every rank; (fused) a sender with more `chunks` than its receiver, whose band waits then pass before the rows have landed; a weight not through `preshuffle_b` or not identical on every rank; `acquire="none"` with `CCO_UNCACHED_WINDOW=0`; `c` read after the next call at that M; `send_buffer` written from a stream not ordered after the previous call | See [5. Calling the operator](#5-calling-the-operator) |
+| Wrong results, no error | A per-shard A scale; the same scale slice on every rank; (fused) a sender with more `chunks` than its receiver, whose band waits then pass before the rows have landed; an fp8 weight not through `preshuffle_b`, or a weight not identical on every rank; `acquire="none"` with `CCO_UNCACHED_WINDOW=0`; `c` read after the next call at that M; `send_buffer` written from a stream not ordered after the previous call | See [5. Calling the operator](#5-calling-the-operator) |
 | The first call at a new M is slow | It compiles that M's kernels | Warm every M before timing or capturing |
 
 ## Further reading
