@@ -77,7 +77,7 @@ MFMA in two of the phases, by all four waves of a CU at once, each copy
 stalled about 50 cycles at issue in a thread trace, and the GEMM was 2.5-3.3 %
 slower. Where in the phase the four go matters far less (0.5 % at most).
 
-Three more choices:
+Four more choices:
 
 * The MFMAs are inline asm with the accumulator in AGPRs and the operands in
   VGPRs, asm's register split. Through LLVM's MFMA intrinsic the same
@@ -91,9 +91,20 @@ Three more choices:
 * The copies take the wave index through ``readfirstlane``, so their LDS
   address (M0) is scalar arithmetic on loop-invariant registers, not a
   ``v_readfirstlane`` and its ``s_nop`` per copy.
+* The mainloop's copies are inline asm too, each in one statement with the
+  MFMA before it and M0 an ``{m0}`` operand: LLVM sets M0 just before the
+  statement, and the MFMA is the wait state an LDS DMA needs after an SALU
+  write of M0. LLVM's own copy after an inline-asm MFMA gets an ``s_nop``,
+  since LLVM counts no wait states across inline asm; with M0 an asm
+  clobber instead, every two such statements get one between them. As in
+  asm, each half's descriptor starts at its first row, with ``num_records``
+  cut to the bytes left in the tensor, so ``soffset`` is the K offset
+  alone. The prologue's copies stay FlyDSL's: there is no MFMA to put them
+  in.
 
-The last two took 2.0-2.5 % off the GEMM alone, the wave index 1.8-2.1 % of
-that.
+The waits and the wave index took 2.0-2.5 % off the GEMM alone (the wave
+index 1.8-2.1 % of that), and the copies' asm another 0.8-1.2 %: 24
+``s_nop`` and 17 SALU instructions less per two K tiles.
 
 K tile 0 (C = 0 in its MFMAs) and the last tiles are unrolled; the tiles in
 between run as an ``scf.for`` over pairs of tiles (stage 1, then 0), which
@@ -112,7 +123,10 @@ from flydsl.expr.typing import Int64
 
 import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
-from mori.cco.device.flydsl.buffer import create_buffer_resource_from_addr
+from mori.cco.device.flydsl.buffer import (
+    _CDNA_BUFFER_FLAGS,
+    create_buffer_resource_from_addr,
+)
 from mori.cco.device.fusion import MAX_PLAN_CHUNKS
 
 from ..gemm_ar._compat import i32_type, wave_uniform_i64
@@ -163,6 +177,31 @@ def _v4f32():
     from flydsl._mlir import ir
 
     return ir.VectorType.get([4], ir.F32Type.get())
+
+
+def _v4i32():
+    from flydsl._mlir import ir
+
+    return ir.VectorType.get([4], ir.IntegerType.get_signless(32))
+
+
+def _sgpr(v):
+    """An i32 that is wave-uniform, pinned to an SGPR."""
+    return fx.Int32(rocdl.readfirstlane(i32_type(), fx.Int32(v)))
+
+
+def _rsrc_v4(addr, nbytes):
+    """A raw buffer descriptor (stride 0) over ``nbytes`` from ``addr`` (i64),
+    as the SGPR quad an inline-asm ``buffer_load`` takes."""
+    from flydsl._mlir.dialects import vector as _vector
+
+    words = [
+        _sgpr(fx.Int32(addr)),
+        _sgpr(fx.Int32(addr >> 32)),
+        _sgpr(fx.Int32(nbytes)),
+        fx.Int32(_CDNA_BUFFER_FLAGS),
+    ]
+    return _vector.from_elements(_v4i32(), [_raw(w) for w in words])
 
 
 def _wait(vm=None, lgkm=None, barrier=False):
@@ -316,39 +355,43 @@ def compile_bf16_gemm_a2a_4w(
     )
 
     # ---- the mainloop: plain Python at trace time, outside the kernel body ----
-    def mfma(acc, a, b):
+    def mfma(acc, a, b, cp=None):
         # A/B swapped (``_SwappedMfma``): the instruction's A is our B, so a
         # lane holds four consecutive C columns, the layout the store expects.
-        # ``acc`` None: the first K step, C = 0.
-        if acc is None:
-            return _llvm.inline_asm(
-                _v4f32(),
-                [_raw(b), _raw(a)],
-                "v_mfma_f32_16x16x32_bf16 $0, $1, $2, 0",
-                "=a,v,v",
-                has_side_effects=False,
-            )
+        # ``acc`` None: the first K step, C = 0. ``cp``: a global->LDS copy
+        # to issue right after the MFMA, in its asm statement (``g2s_ops``).
+        ops = [b, a] if acc is None else [b, a, acc]
+        asm = "v_mfma_f32_16x16x32_bf16 $0, $1, $2, " + ("0" if acc is None else "$3")
+        cons = "=a,v,v" if acc is None else "=a,v,v,0"
+        if cp is not None:
+            rsrc, soff, voff, m0 = cp
+            n = len(ops) + 1
+            asm += f"\n\tbuffer_load_dwordx4 ${n}, ${n + 1}, ${n + 2} offen lds"
+            ops += [voff, rsrc, soff, m0]
+            cons += ",v,s,s,{m0}"
         return _llvm.inline_asm(
             _v4f32(),
-            [_raw(b), _raw(a), _raw(acc)],
-            "v_mfma_f32_16x16x32_bf16 $0, $1, $2, $3",
-            "=a,v,v,0",
-            has_side_effects=False,
+            [_raw(x) for x in ops],
+            asm,
+            cons,
+            has_side_effects=cp is not None,
         )
 
-    def g2s_ops(halves, k):
-        ops = []
-        for ld, buf, base in halves:
+    def g2s_atom(halves, k):
+        """K tile k's copies into the given halves through FlyDSL's copy atom:
+        the prologue's, with no MFMA to put them in."""
+        for ld, buf, base, _ in halves:
             for step in range_constexpr(G2S_STEPS):
-                ops.append(
-                    (
-                        "vm",
-                        lambda ld=ld, buf=buf, base=base, step=step: ld.load_one(
-                            buf, base + k * BLOCK_K, step
-                        ),
-                    )
-                )
-        return ops
+                ld.load_one(buf, base + k * BLOCK_K, step)
+
+    def g2s_ops(halves, k):
+        """K tile k's copies into the given halves, as ("cp", operands) for
+        ``phase`` to put after its MFMAs."""
+        return [
+            ("cp", cp(buf, k, step))
+            for _, buf, _, cp in halves
+            for step in range_constexpr(G2S_STEPS)
+        ]
 
     def s2r_ops(s2r, buf):
         return [
@@ -366,9 +409,10 @@ def compile_bf16_gemm_a2a_4w(
 
     def phase(acc, a_fr, b_fr, ops):
         """acc (16 accumulators, i*4+j) += a_fr x b_fr over BLOCK_K, with the
-        phase's loads after their MFMAs; returns the LDS reads' values."""
+        phase's LDS reads after their MFMAs and its copies in theirs; returns
+        the LDS reads' values."""
         ds = [op for op in ops if op[0] == "ds"]
-        vm = [op for op in ops if op[0] == "vm"]
+        vm = [op for op in ops if op[0] == "cp"]
         at = {}
         for n, sl in enumerate(_slots(len(ds), DS_START, DS_STRIDE)):
             at.setdefault(sl, []).append(ds[n])
@@ -379,13 +423,19 @@ def compile_bf16_gemm_a2a_4w(
         for s in range_constexpr(E_K):
             for i in range_constexpr(N_TILES):
                 for j in range_constexpr(N_TILES):
+                    here = at.get(n, [])
+                    cps = [x for kind, x in here if kind == "cp"]
+                    if const_expr(len(cps) > 1):
+                        raise ValueError("one copy per MFMA")
                     acc[i * N_TILES + j] = mfma(
-                        acc[i * N_TILES + j], a_fr[i][s], b_fr[j][s]
+                        acc[i * N_TILES + j],
+                        a_fr[i][s],
+                        b_fr[j][s],
+                        cps[0] if cps else None,
                     )
-                    for kind, fn in at.get(n, []):
-                        r = fn()
+                    for kind, fn in here:
                         if kind == "ds":
-                            got.append(r)
+                            got.append(fn())
                     rocdl.sched_barrier(0)
                     n += 1
         rocdl.sched_barrier(0)
@@ -394,32 +444,28 @@ def compile_bf16_gemm_a2a_4w(
     class _L:
         """What the mainloop helpers need from the kernel body."""
 
-        def __init__(self, a_g2s, b_g2s, a_s2r, b_s2r, bufs, offs):
+        def __init__(self, a_g2s, b_g2s, a_s2r, b_s2r, bufs, offs, cps):
             self.a_g2s, self.b_g2s, self.a_s2r, self.b_s2r = a_g2s, b_g2s, a_s2r, b_s2r
             self.A0, self.A1, self.B0, self.B1 = bufs
             self.A0_off, self.A1_off, self.B0_off, self.B1_off = offs
+            # Per half: (buf, k, step) -> the operands of an asm copy.
+            self.A0_cp, self.A1_cp, self.B0_cp, self.B1_cp = cps
+
+        def h(self, name, s):
+            """A half's loader, stage-s buffer, row offset and asm copy."""
+            return (
+                self.a_g2s if name[0] == "A" else self.b_g2s,
+                getattr(self, name)[s],
+                getattr(self, name + "_off"),
+                getattr(self, name + "_cp"),
+            )
 
     def _prologue(L):
         """K tile 0 whole, then tile 1's A0/B0 and A1/B1 (the order the loop
         expects); tile 0's a0/b0 fragments."""
-        for _, fn in g2s_ops(
-            [
-                (L.a_g2s, L.A0[0], L.A0_off),
-                (L.b_g2s, L.B0[0], L.B0_off),
-                (L.a_g2s, L.A1[0], L.A1_off),
-                (L.b_g2s, L.B1[0], L.B1_off),
-            ],
-            0,
-        ):
-            fn()
-        for _, fn in g2s_ops(
-            [(L.a_g2s, L.A0[1], L.A0_off), (L.b_g2s, L.B0[1], L.B0_off)], 1
-        ):
-            fn()
-        for _, fn in g2s_ops(
-            [(L.a_g2s, L.A1[1], L.A1_off), (L.b_g2s, L.B1[1], L.B1_off)], 1
-        ):
-            fn()
+        g2s_atom([L.h("A0", 0), L.h("B0", 0), L.h("A1", 0), L.h("B1", 0)], 0)
+        g2s_atom([L.h("A0", 1), L.h("B0", 1)], 1)
+        g2s_atom([L.h("A1", 1), L.h("B1", 1)], 1)
         _wait(vm=4 * G2S_STEPS, barrier=True)
         a0 = frag_of([fn() for _, fn in s2r_ops(L.a_s2r, L.A0[0])])
         b0 = frag_of([fn() for _, fn in s2r_ops(L.b_s2r, L.B0[0])])
@@ -435,16 +481,8 @@ def compile_bf16_gemm_a2a_4w(
         # Tile k+2's copies: A0/B0 (their stage-s buffers were last read before
         # the previous Y) in P0 and P1, then A1/B1 (read in P0/P1 here, so after
         # X) in P2 and P3.
-        ga = (
-            g2s_ops([(L.a_g2s, L.A0[s], L.A0_off), (L.b_g2s, L.B0[s], L.B0_off)], k + 2)
-            if ahead
-            else []
-        )
-        gb = (
-            g2s_ops([(L.a_g2s, L.A1[s], L.A1_off), (L.b_g2s, L.B1[s], L.B1_off)], k + 2)
-            if ahead
-            else []
-        )
+        ga = g2s_ops([L.h("A0", s), L.h("B0", s)], k + 2) if ahead else []
+        gb = g2s_ops([L.h("A1", s), L.h("B1", s)], k + 2) if ahead else []
         h = len(ga) // 2
         b1 = frag_of(phase(acc[0], a0, b0, s2r_ops(L.b_s2r, L.B1[s]) + ga[:h]))
         a1 = frag_of(phase(acc[1], a0, b1, s2r_ops(L.a_s2r, L.A1[s]) + ga[h:]))
@@ -644,6 +682,43 @@ def compile_bf16_gemm_a2a_4w(
         a_s2r = _S2R(wave_m)
         b_s2r = _S2R(wave_n)
 
+        # The mainloop's asm copies, per half: a descriptor from the half's
+        # first row, num_records cut to the bytes left in the tensor (none
+        # past its end); soffset, K tile k's byte offset; the step's VGPR byte
+        # offset, the atom's swizzled map; and M0, the step's slot in the
+        # buffer (G2SLoader._lds_dst_at).
+        vo = [fx.Int32(o) * 2 for o in gl_off]
+        m0_at = {}
+        for blist in bufs:
+            for buf in blist:
+                m0_at[id(buf)] = fx.Int32(fx.ptrtoint(buf.ptr)) + g2s_wave * 1024
+        a_addr = fx.Int64(fx.ptrtoint(fx.get_iter(A)))
+        b_addr = fx.Int64(fx.ptrtoint(fx.get_iter(B_T)))
+        a_bytes = fx.Int64(fx.get_scalar(fx.cosize(fx.get_layout(A)))) * 2
+        b_bytes = fx.Int64(fx.get_scalar(fx.cosize(fx.get_layout(B_T)))) * 2
+
+        def half_cp(addr, nbytes, off):
+            ob = fx.Int64(off) * 2
+            nr = arith.select(nbytes > ob, nbytes - ob, fx.Int64(0))
+            rsrc = _rsrc_v4(addr + ob, nr)
+
+            def cp(buf, k, step):
+                return (
+                    rsrc,
+                    fx.Int32(k) * (BLOCK_K * 2),
+                    vo[step],
+                    m0_at[id(buf)] + step * N_WAVES * 1024,
+                )
+
+            return cp
+
+        cps = (
+            half_cp(a_addr, a_bytes, offs[0]),
+            half_cp(a_addr, a_bytes, offs[1]),
+            half_cp(b_addr, b_bytes, offs[2]),
+            half_cp(b_addr, b_bytes, offs[3]),
+        )
+
         # Where C goes: kernels_fused_bf16.py's store, two N tiles at a time.
         if const_expr(local):
             store_c = _PairedStore(
@@ -686,7 +761,7 @@ def compile_bf16_gemm_a2a_4w(
                 )
             )
 
-        L = _L(a_g2s, b_g2s, a_s2r, b_s2r, bufs, offs)
+        L = _L(a_g2s, b_g2s, a_s2r, b_s2r, bufs, offs, cps)
         acc, a0, b0 = _prologue(L)
         if const_expr(LOOP):
             a0, b0 = _tiles(L, acc, a0, b0, [0])

@@ -588,34 +588,37 @@ GEMM of `kernels_fused_bf16_4w.compile_bf16_gemm_a2a_4w`: four waves of
 (`bf16gemm_bf16_tn_256x256`) and hipBLASLt's tuned solutions share at these
 shapes, around the 8-wave kernel's walk, staging map, store and tail. Every C
 element's MFMAs run in the 8-wave kernel's order, so the two return the same
-bytes (`test_gemm_a2a.py` checks it plain and fused), and the operator keeps
-its chunks and schedules. 8 stays the default.
+bytes (`test_gemm_a2a.py` checks it plain and fused, and on each of the
+mainloop's K paths), and the operator keeps its chunks and schedules. 8 stays
+the default.
 
 Measured at MiniMax-H3's `N = 21504` and `K = 5376`, P=8, on one node of 8x
-MI355X (bare metal; torch 2.11.0+rocm10.0.0, FlyDSL 0.5.5; 2026-12-17), with
+MI355X (bare metal; torch 2.11.0+rocm10.0.0, FlyDSL 0.5.5; 2026-12-18), with
 stream timing and the op's fused defaults (`--chunk-rule waves --schedule
-auto`, which keeps the rotated schedule at every M here). The rows up to
-M = 3072 ran in a second job, on another node of the same kind. The 8- and
-4-wave runs were interleaved, and each cell is the mean of two passes, which
-differed by at most 0.9%. Every case validated against an fp32 reference
-(relL2 1.66e-3). Times in us:
+auto`, which keeps the rotated schedule at every M here). The 8- and 4-wave
+runs were interleaved, and each cell is the mean of two passes, which
+differed by at most 1.2%. Every case validated against an fp32 reference
+(relL2 1.66e-3), and in every cell the 4-wave GEMM landed the 8-wave bytes on
+all 8 ranks. Times in us:
 
 | M | gemm-only, 8 waves | gemm-only, 4 waves | Δ | fused, 8 waves | fused, 4 waves | Δ |
 |---:|---:|---:|---:|---:|---:|---:|
-| 256 | 100.8 | 97.0 | -3.8% | 130.7 | 126.1 | **-3.5%** |
-| 640 | 128.9 | 125.2 | -2.9% | 232.1 | 225.3 | **-2.9%** |
-| 1024 | 223.5 | 216.7 | -3.0% | 283.1 | 278.0 | **-1.8%** |
-| 2048 | 368.2 | 357.5 | -2.9% | 456.8 | 447.6 | **-2.0%** |
-| 3072 | 518.4 | 505.7 | -2.4% | 646.4 | 633.0 | **-2.1%** |
-| 4736 | 887.3 | 852.3 | -3.9% | 981.2 | 967.2 | **-1.4%** |
-| 9216 | 1619.7 | 1561.6 | -3.6% | 1807.1 | 1783.4 | **-1.3%** |
-| 13696 | 2418.1 | 2344.6 | -3.0% | 2697.1 | 2676.9 | **-0.7%** |
+| 256 | 98.6 | 92.8 | -5.8% | 132.6 | 126.5 | **-4.6%** |
+| 640 | 128.3 | 122.4 | -4.6% | 228.7 | 220.7 | **-3.5%** |
+| 1024 | 220.8 | 212.3 | -3.8% | 288.3 | 280.9 | **-2.5%** |
+| 2048 | 368.8 | 352.5 | -4.4% | 453.4 | 443.1 | **-2.3%** |
+| 3072 | 516.5 | 492.6 | -4.6% | 642.8 | 623.7 | **-3.0%** |
+| 4736 | 854.0 | 815.9 | -4.5% | 965.6 | 946.2 | **-2.0%** |
+| 9216 | 1552.3 | 1484.9 | -4.3% | 1757.1 | 1722.8 | **-2.0%** |
+| 13696 | 2317.3 | 2216.5 | -4.4% | 2637.5 | 2604.7 | **-1.2%** |
 
-Up to M = 3072 the fused path keeps about all of the GEMM's gain, 5-13 us;
-from M = 4736 on it keeps 14-24 us of 35-74 us. On the GEMM alone in plain
-memory, one process per GPU (another run, on another node of the same kind),
-the 4-wave GEMM is 2.2-3.3% faster than the 8-wave one on the same tile walk,
-at M 4736, 9216 and 13696 and at 9216 x 5376 x 7168.
+Up to M = 1024 the fused path keeps all of the GEMM's gain, 6-8 us; at
+M = 2048 and 3072 it keeps 10-19 us of 16-24 us, and from M = 4736 on 19-34 us
+of 38-101 us. On the GEMM alone in plain memory, one process per GPU (other
+runs, on other nodes of the same kind), the 4-wave GEMM was 2.2-3.3% faster
+than the 8-wave one on the same tile walk before its copies went into the
+MFMAs' asm, at M 4736, 9216 and 13696 and at 9216 x 5376 x 7168; the copies'
+asm took another 0.8-1.2% off.
 
 What it took, each step timed on the GEMM alone:
 
@@ -635,15 +638,24 @@ What it took, each step timed on the GEMM alone:
   asm's register split. Through LLVM's MFMA intrinsic the mainloop compiled
   with some 650 AGPR<->VGPR copies per 1024 MFMAs; this way it has none. 428
   registers, one wave per SIMD, no scratch.
+* **Copies in the MFMAs' asm.** Each mainloop copy is in one inline-asm
+  statement with the MFMA before it, M0 an `{m0}` operand. LLVM counts no wait
+  states across inline asm, so after an inline-asm MFMA it padded an `s_nop`
+  before each copy of its own; in the MFMA's statement the MFMA is the wait
+  state the copy needs after M0's write. Each half's descriptor starts at the
+  half's first row, as in asm, so `soffset` is the K offset alone: 17 fewer
+  SALU instructions per two K tiles, besides the 24 `s_nop`. 0.8-1.2% on the
+  GEMM alone, the `s_nop` about 0.3% of it; asm's even copy spacing, one
+  every 8 MFMAs, gave most of it back.
 
-What is left: on the GEMM alone the asm kernel is still 2.3-2.7% faster at
-`N = 21504`, with the same tile walk. Its walk, N in groups of 32 tiles and
+What is left: on the GEMM alone the asm kernel is still 0.4-1.7% faster at
+`N = 21504`, with the same tile walk; in the same runs the kernel was 1.4-2.4%
+behind it before the copies' asm. A K scan at M = 9216 puts about half of the
+rest in the mainloop (0.6% per K tile) and half in the fixed cost, the
+prologue and epilogue (about 6 us). asm's walk, N in groups of 32 tiles and
 M-major within a group, is itself 1.0-2.7% faster than mori's XCD walk there,
 for either GEMM, but the fused path cannot take it: a chunk is a band of rows,
-which needs every N tile. Per MFMA in the trace, asm's copies and barriers
-stall less (0.10 and 0.10 cycles against 0.24 and 0.21) and it has no
-`s_nop` before its copies (0.37 here); its copies keep `soffset` at 0 and
-advance the buffer base once per K tile.
+which needs every N tile.
 
 ## Shape constraints
 

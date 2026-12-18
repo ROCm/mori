@@ -166,7 +166,7 @@ can share one instance.
 | `k` | `int` | *(required)* | K, the hidden size. fp8: a multiple of 128, at least 256. bf16: a multiple of 64, at least 128. |
 | `m_max` | `int` | *(required)* | The largest per-rank M any call passes, at least 1. Rounded up to the M granule (128, or 256 for mxfp8). Sizes the window, which cannot grow. |
 | `quant` | `str` | `"ptpc"` | `"ptpc"`: fp32 per-token A scale and per-channel B scale. `"mxfp8"`: ue8m0 scales, 1x32 blocks for A and 32x32 for B; raises the M granule to 256. `"bf16"`: bf16 A and B as stored, no scales, a 256x256 tile, and a last row tile that may be partial (M in 128-row granules). |
-| `waves` | `int` | `8` | The GEMM's waves per block. `4`, with `quant="bf16"` only: a 4-wave mainloop on the same 256x256 tile, walk and chunks, which returns the same bytes. At MiniMax-H3's N and K, from M = 256 to 13696, its GEMM was 2.4-3.9% faster and the fused path 0.7-3.5% (README, "BF16 on four waves"). |
+| `waves` | `int` | `8` | The GEMM's waves per block. `4`, with `quant="bf16"` only: a 4-wave mainloop on the same 256x256 tile, walk and chunks, which returns the same bytes. At MiniMax-H3's N and K, from M = 256 to 13696, its GEMM was 3.8-5.8% faster and the fused path 1.2-4.6% (README, "BF16 on four waves"). |
 | `mode` | `str` | `"fused"` | `"fused"`: puts posted from the GEMM epilogue, chunk by chunk. `"split"`: the GEMM, then one put per destination. Same window, same result. |
 | `sdma_queues` | `int` | `1` | SDMA queues per peer, at least 1. The first dev-comm on the communicator that asks for SDMA queues fixes the count, and the constructor raises if it has fewer. Leave it at 1 (section 8). |
 | `max_shapes` | `int` | `8` | How many distinct padded M values the instance serves, at least 1. Each takes a counter set and a tile-order table in the window; `self_test()` takes one for `m_max`. Pass the same value to `window_bytes_for`. |
@@ -484,9 +484,10 @@ operator's fp8 tile rule; in bf16 pass `--block-m 256`, the operator's tile.
 `--mode` is `gemm-only`, `gemm-staging`, `split-sdma`, `split-rccl`,
 `fused-sdma` or `gemm-to-window`; other flags include `--quant`,
 `--chunk-plan`, `--ctr-order`, `--timing {sync,b2b,stream}`, `--timeline PATH`
-and `--no-war-credit`; `--waves 4` runs the 4-wave bf16 GEMM (`--quant bf16
---block-m 256`). The transfer modes check what arrived from every source
-against a host reference; each run prints one `RESULT_JSON` line.
+and `--no-war-credit`; `--waves 4` runs the 4-wave bf16 GEMM (`--quant bf16`;
+its tile, 256x256, is what `--block-m 0` picks). The transfer modes check what
+arrived from every source against a host reference; each run prints one
+`RESULT_JSON` line.
 `sweep_inproc.py` runs a whole table in one process and skips rows its `--out`
 already holds, so a stopped sweep resumes.
 

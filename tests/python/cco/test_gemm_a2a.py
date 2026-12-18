@@ -693,3 +693,23 @@ def test_bf16_split_and_fused_land_the_same_bytes(m, n, block_m, block_n):
     if (block_m, block_n) == (256, 256):
         assert by_mode["gemm-only/4w"] == by_mode["gemm-only"], by_mode
         assert by_mode["fused-sdma/4w"] == by_mode["fused-sdma"], by_mode
+
+
+@requires_8_gpus
+@pytest.mark.parametrize("k", [128, 192, 256, 320])
+def test_bf16_4w_k_paths_land_the_8w_bytes(k):
+    """The 4-wave mainloop's K paths that K=1024 (16 K tiles: tile 0, a loop
+    of six pairs, three more) does not take: K=128 and 192 (2 and 3 tiles)
+    run unrolled whole, K=256 (4) has a zero-trip loop, and K=320 (5) a
+    two-tile tail. Fused at M=640, a partial row tile, the 4-wave GEMM lands
+    the 8-wave one's bytes on every rank."""
+    by_waves = {}
+    for waves in (8, 4):
+        extra = ["--quant", "bf16", "--print-hash", "--waves", str(waves)]
+        extra += ["--block-m", "256", "--block-n", "256", "--chunks", "2"]
+        rec = _run_bench(8, "fused-sdma", 640, 8 * 512, k, extra)
+        assert rec["validated"] and rec["rel_l2"] < 3e-3, rec
+        assert rec["waves"] == waves, rec
+        by_waves[waves] = rec["outhash"]
+    assert len(by_waves[8]) == 8, by_waves
+    assert by_waves[4] == by_waves[8], by_waves

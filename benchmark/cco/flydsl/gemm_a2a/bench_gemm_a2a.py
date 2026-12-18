@@ -391,6 +391,11 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
         # the chunk plan counts in it and the GEMM scales it to its own tile.
         args.block_m = math.lcm(triton_cfg["BLOCK_SIZE_M"], 128)
         n_tile = triton_cfg["BLOCK_SIZE_N"]
+    if args.block_m == 0 and args.waves == 4:
+        # The 4-wave bf16 GEMM's only tile, GemmA2AOp's at waves=4.
+        from mori.ops.gemm_a2a.kernels_fused_bf16_4w import TILE
+
+        args.block_m = TILE
     if args.block_m == 0:
         # mxfp8's 256 is a property of the packed A scale; ptpc's is 128 when
         # the call is link-bound, else the larger tile whenever there are at
@@ -984,7 +989,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=(8, 4),
         default=8,
         help="the GEMM's waves per block; 4 is --quant bf16's 4-wave GEMM "
-        "(kernels_fused_bf16_4w.py, 256x256 only: pass --block-m 256), "
+        "(kernels_fused_bf16_4w.py, 256x256 only, which --block-m 0 picks), "
         "GemmA2AOp(waves=4)",
     )
     p.add_argument(
