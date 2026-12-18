@@ -381,7 +381,7 @@ When to override:
   `chunks_for(M)` bands; the README's `split-sdma` column pushes one.
 - **`waves=4`** (bf16 only) runs the GEMM on four waves and returns the same
   bytes. At MiniMax-H3's o-projection (P = 8, N 5376, K 7168, M 4736 to
-  13696 per rank) it took 1.7-2.3% off the GEMM and 1.2-1.4% off the fused
+  13696 per rank) it took 3.8-4.9% off the GEMM and 1.9-3.1% off the fused
   call at four bands (README, "BF16 on four waves"). 8 stays the default.
 
 The operator reads no environment variables itself. These affect it:

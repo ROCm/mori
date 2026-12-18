@@ -328,40 +328,49 @@ segment first and then the other sources rank-rotated, so every C element's
 MFMAs run in the 8-wave kernel's order and the two return the same bytes
 (`test_a2a_gemm.py` checks it in every mode, at 2, 3 and 14 K tiles per
 source). Where K tile `k` lies, which source's segment and which step of it,
-is a constant in the unrolled tiles and a few scalar instructions per tile in
-the loop over pairs of tiles: the `soffset` of the tile's copies. It waits per
-tile only; a gate before each remote segment would sit inside that loop, and
-`segment` does not pay here anyway (above). 8 stays the default.
+is the `soffset` of the tile's copies: a constant in the unrolled tiles, and
+in the loop over pairs of tiles a token the loop carries and steps with adds
+and selects between its MFMAs (below). It waits per tile only; a gate before
+each remote segment would sit inside that loop, and `segment` does not pay
+here anyway (above). 8 stays the default.
 
 Measured at MiniMax-H3's o-projection (N 5376, K 7168, P=8) at its real rows,
 on one node of 8x MI355X (bare metal; torch 2.11.0+rocm10.0.0, FlyDSL 0.5.5;
 2026-12-18): the timing above, `--wait tile --acquire none`, 8 and 4 waves in
-the same three interleaved rounds, medians (spread at most 0.9%). Every case
+the same three interleaved rounds, medians (spread at most 1.2%). Every case
 validated against an fp32 reference (relL2 1.66e-3), and every case on
 either wave count landed the 8-wave gemm-only's bytes on all 8 ranks. Times
 in us:
 
 | m_local | mode | 8 waves | 4 waves | Δ |
 |---:|---|---:|---:|---:|
-| 4736 | gemm-only | 304.3 | 299.0 | -1.7% |
-| | split-sdma | 453.2 | 446.6 | -1.5% |
-| | fused c4 | 401.4 | 396.0 | **-1.4%** |
-| 9216 | gemm-only | 523.7 | 511.8 | -2.3% |
-| | split-sdma | 795.5 | 781.7 | -1.7% |
-| | fused c4 | 707.3 | 698.7 | **-1.2%** |
-| | fused c8 | 698.0 | 690.0 | -1.1% |
-| 13696 | gemm-only | 831.5 | 812.6 | -2.3% |
-| | split-sdma | 1215.0 | 1193.2 | -1.8% |
-| | fused c4 | 929.6 | 918.1 | **-1.2%** |
-| | fused c8 | 969.6 | 963.5 | -0.6% |
+| 4736 | gemm-only | 310.6 | 295.5 | -4.9% |
+| | split-sdma | 460.3 | 447.0 | -2.9% |
+| | fused c4 | 404.0 | 394.5 | **-2.4%** |
+| 9216 | gemm-only | 511.6 | 488.1 | -4.6% |
+| | split-sdma | 810.4 | 789.7 | -2.6% |
+| | fused c4 | 706.6 | 693.5 | **-1.9%** |
+| | fused c8 | 698.6 | 687.8 | -1.5% |
+| 13696 | gemm-only | 818.3 | 787.1 | -3.8% |
+| | split-sdma | 1235.7 | 1202.2 | -2.7% |
+| | fused c4 | 946.1 | 916.4 | **-3.1%** |
+| | fused c8 | 975.8 | 964.0 | -1.2% |
 
 Each round gave each cell the sign above. At four bands, the op's default, the
-fused call keeps all of the GEMM's 5 us at 4736 and 9-12 us of its 12-19 us
-from 9216 on. That GEMM gain is about half of what the same mainloop gains in
-`gemm_a2a` (3.8-5.8% at N 21504, K 5376; its README, "BF16 on four waves").
-Here the loop also finds each K tile's segment, 25-48 more scalar instructions
-per pair of tiles than `gemm_a2a`'s 37; whether that or the shape (21 N tiles,
-1.6-4.4 waves of tiles over 256 CUs) costs the difference was not measured.
+fused call keeps 9.5 us of the GEMM's 15 at 4736, 13 of 23.5 at 9216 and 30 of
+31 at 13696. The GEMM gains about what the same mainloop gains in `gemm_a2a`
+(3.8-5.8% at N 21504, K 5376; its README, "BF16 on four waves"), once the
+loop stopped computing each copy's offset from `k`: a division by the tiles
+in a segment and the source's wrap, up to 30 scalar instructions a tile,
+most of them after its barrier and before its first MFMA, where with one wave
+per SIMD nothing else issues. That had halved the gain (1.7-2.3%; at shapes both ops
+take, M 9216, K 7168, N 6144 and 21504, the 8-wave GEMMs timed within 0.5% of
+each other and this one's 4-wave GEMM 0.9-1.4% slower than `gemm_a2a`'s).
+The loop now carries the offsets and steps them with adds and selects
+between the MFMAs of its first tile's P1 (`kernels_bf16_4w._SegmentWalk`, the
+4-wave `Mainloop`'s walk). Against the old loop, in one process each over
+four paired rounds, the GEMM went from -2.9/-2.1% to -4.5/-4.4% at 4736/9216
+and the fused call at four bands from -1.5/-1.2% to -2.3/-1.9%.
 
 ## Using it
 

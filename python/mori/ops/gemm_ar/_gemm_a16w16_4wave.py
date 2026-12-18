@@ -114,12 +114,24 @@ K tile 0 (C = 0 in its MFMAs) and the last tiles are unrolled; the tiles in
 between run as an ``scf.for`` over pairs of tiles (stage 1, then 0), which
 times the same as unrolling them all and keeps the code small at any K.
 
+In the loop a copy's ``soffset`` is computed from K tile k at run time, at the
+top of the tile. gemm_a2a's, ``k * 128`` bytes and a constant, LLVM turns into
+adds at the loop's end. a2a_gemm's divides by the tiles in a segment and
+wraps the source: up to 30 scalar instructions a tile, two of them VALU
+compares, most of them after the tile's barrier and before its first MFMA,
+where all four waves waited on them. It halved that GEMM's gain from four
+waves. A kernel
+like that gives ``Mainloop`` a ``walk``: the loop carries its copies' K
+tiles as tokens, the ``soffset`` and what it takes to step them, and steps
+them to the next pair's in the first tile's P1, two to four scalar
+instructions after each of its odd MFMAs, which issue nothing else.
+
 ## Using it
 
 A kernel body allocates ``lds_storage()``, builds its two ``G2SLoader``s and
 ``S2R`` readers, a ``half_copy`` per half and the ``Halves`` over them, then::
 
-    ml = Mainloop(K // BLOCK_K)            # at trace time, outside the body
+    ml = Mainloop(K // BLOCK_K[, walk])    # at trace time, outside the body
     acc, a0, b0 = ml.prologue(L)
     if const_expr(ml.loop):
         a0, b0 = ml.tiles(L, acc, a0, b0, [0])
@@ -174,6 +186,9 @@ N_MFMA = N_TILES * N_TILES * E_K
 #: global->LDS copies follow VM_START, VM_START + VM_STRIDE, ...
 DS_START, DS_STRIDE = 0, 2
 VM_START, VM_STRIDE = 16, 4
+#: Scalar work handed to a phase (``Mainloop``'s ``walk``) follows its MFMAs
+#: SC_START, SC_START + SC_STRIDE, ...: the odd ones, which issue nothing else.
+SC_START, SC_STRIDE = 1, 2
 
 
 def _raw(v):
@@ -325,11 +340,14 @@ def phase(acc, a_fr, b_fr, ops):
     LDS reads' values."""
     ds = [op for op in ops if op[0] == "ds"]
     vm = [op for op in ops if op[0] == "cp"]
+    sc = [op for op in ops if op[0] == "sc"]
     at = {}
     for n, sl in enumerate(_slots(len(ds), DS_START, DS_STRIDE)):
         at.setdefault(sl, []).append(ds[n])
     for n, sl in enumerate(_slots(len(vm), VM_START, VM_STRIDE)):
         at.setdefault(sl, []).append(vm[n])
+    for n, sl in enumerate(_slots(len(sc), SC_START, SC_STRIDE)):
+        at.setdefault(sl, []).append(sc[n])
     got = []
     n = 0
     for s in range_constexpr(E_K):
@@ -348,6 +366,8 @@ def phase(acc, a_fr, b_fr, ops):
                 for kind, fn in here:
                     if kind == "ds":
                         got.append(fn())
+                    elif kind == "sc":
+                        fn()
                 rocdl.sched_barrier(0)
                 n += 1
     rocdl.sched_barrier(0)
@@ -403,15 +423,25 @@ class Halves:
 class Mainloop:
     """The mainloop over ``ki`` K tiles (at least 2): tile 0 and the last tiles
     unrolled, the ``n_pairs`` pairs of tiles 1 .. 2 * n_pairs in between an
-    ``scf.for`` in the kernel body (``loop``; see the module docstring)."""
+    ``scf.for`` in the kernel body (``loop``; see the module docstring).
 
-    def __init__(self, ki):
+    The copies of a tile fetch K tile ``k + 2`` and pass it to their half's
+    ``soff``: a Python int in the unrolled tiles, and in the loop an i32, or
+    with a ``walk`` the walk's token (module docstring). A walk: ``at(k)``,
+    the token of K tile ``k`` as Python ints; ``steps(get, out)``, thunks of
+    a few scalar instructions each that step the token ``get()`` returns to
+    the next K tile's, into the list ``out``; ``width``, the i32s in a token.
+    The loop carries the tokens of its copies' two K tiles, and runs the
+    thunks at P1's odd MFMAs (``SC_START``)."""
+
+    def __init__(self, ki, walk=None):
         if ki < 2:
             raise ValueError(f"the mainloop prefetches a second K tile: ki={ki} < 2")
         self.ki = ki
         self.loop = ki >= 4
         self.n_pairs = (ki - 3) // 2 if self.loop else 0
         self.tail_ks = list(range(1 + 2 * self.n_pairs, ki)) if self.loop else []
+        self.walk = walk
 
     @staticmethod
     def prologue(L):
@@ -429,18 +459,27 @@ class Mainloop:
         return acc, a0, b0
 
     @staticmethod
-    def tile(L, acc, a0, b0, k, s, ahead, last):
+    def tile(L, acc, a0, b0, k, s, ahead, last, ck=None, sc=()):
         """One K tile (k: an int, or the loop's i32) in LDS stage s, four
         phases; acc updated in place. Returns the next tile's a0/b0 fragments
-        (None after the last)."""
+        (None after the last). ``ck``: what the copies pass to ``soff`` for
+        K tile k+2 (default ``k + 2``); ``sc``: thunks for P1's odd MFMAs."""
         # Tile k+2's copies: A0/B0 (their stage-s buffers were last read before
         # the previous Y) in P0 and P1, then A1/B1 (read in P0/P1 here, so after
         # X) in P2 and P3.
-        ga = g2s_ops([L.h("A0", s), L.h("B0", s)], k + 2) if ahead else []
-        gb = g2s_ops([L.h("A1", s), L.h("B1", s)], k + 2) if ahead else []
+        ck = k + 2 if ck is None else ck
+        ga = g2s_ops([L.h("A0", s), L.h("B0", s)], ck) if ahead else []
+        gb = g2s_ops([L.h("A1", s), L.h("B1", s)], ck) if ahead else []
         h = len(ga) // 2
         b1 = frag_of(phase(acc[0], a0, b0, s2r_ops(L.b_s2r, L.B1[s]) + ga[:h]))
-        a1 = frag_of(phase(acc[1], a0, b1, s2r_ops(L.a_s2r, L.A1[s]) + ga[h:]))
+        a1 = frag_of(
+            phase(
+                acc[1],
+                a0,
+                b1,
+                s2r_ops(L.a_s2r, L.A1[s]) + ga[h:] + [("sc", fn) for fn in sc],
+            )
+        )
         if not last:
             # X: A1[s]/B1[s] read everywhere; tile k+1's A0/B0 landed everywhere.
             wait(
@@ -465,9 +504,10 @@ class Mainloop:
             )
         return a0, b0
 
-    @staticmethod
-    def pack(acc, a0, b0):
-        return [
+    def pack(self, acc, a0, b0, cks=None):
+        """The loop state. ``cks``: with a walk, the tokens of the copies' K
+        tiles (default: the first pair's, K tiles 3 and 4)."""
+        st = [
             acc[q][i]
             for q in range_constexpr(4)
             for i in range_constexpr(N_TILES * N_TILES)
@@ -477,9 +517,13 @@ class Mainloop:
             for i in range_constexpr(N_TILES)
             for s in range_constexpr(E_K)
         ]
+        if self.walk is not None:
+            if cks is None:
+                cks = [[fx.Int32(v) for v in self.walk.at(k)] for k in (3, 4)]
+            st += [_raw(v) for tok in cks for v in tok]
+        return st
 
-    @staticmethod
-    def unpack(st):
+    def _unpack(self, st):
         st = list(st)
         n_acc = 4 * N_TILES * N_TILES
         acc = [
@@ -487,19 +531,35 @@ class Mainloop:
             for q in range_constexpr(4)
         ]
         nf = N_TILES * E_K
+        rest = st[n_acc + 2 * nf :]
+        w = self.walk.width if self.walk is not None else 0
+        cks = [[fx.Int32(v) for v in rest[i * w : (i + 1) * w]] for i in range(2)]
         return (
             acc,
             frag_of(st[n_acc : n_acc + nf]),
             frag_of(st[n_acc + nf : n_acc + 2 * nf]),
+            cks if w else None,
         )
+
+    def unpack(self, st):
+        return self._unpack(st)[:3]
 
     def pair(self, L, st, t):
         """The loop body: tiles 2t+1 (stage 1) and 2t+2 (stage 0)."""
-        acc, a0, b0 = self.unpack(st)
+        acc, a0, b0, cks = self._unpack(st)
         k1 = fx.Int32(t) * 2 + 1
-        a0, b0 = self.tile(L, acc, a0, b0, k1, 1, True, False)
-        a0, b0 = self.tile(L, acc, a0, b0, k1 + 1, 0, True, False)
-        return self.pack(acc, a0, b0)
+        if self.walk is None:
+            a0, b0 = self.tile(L, acc, a0, b0, k1, 1, True, False)
+            a0, b0 = self.tile(L, acc, a0, b0, k1 + 1, 0, True, False)
+            return self.pack(acc, a0, b0)
+        # The copies fetch K tiles 2t+3 and 2t+4 (the state's tokens); the next
+        # pair's, 2t+5 and 2t+6, are stepped from 2t+4's in the first tile's P1.
+        c3, c4 = cks
+        c5, c6 = [], []
+        sc = self.walk.steps(lambda: c4, c5) + self.walk.steps(lambda: c5, c6)
+        a0, b0 = self.tile(L, acc, a0, b0, k1, 1, True, False, ck=c3, sc=sc)
+        a0, b0 = self.tile(L, acc, a0, b0, k1 + 1, 0, True, False, ck=c4)
+        return self.pack(acc, a0, b0, (c5, c6))
 
     @staticmethod
     def finish(acc):

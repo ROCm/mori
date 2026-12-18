@@ -33,9 +33,14 @@ What differs from gemm_a2a's 4-wave kernel is where K tile ``k`` lies. A's
 row stride is a segment's (``k_shard``), and tile ``k`` is step ``k % KS`` of
 source ``(rank + k // KS) % world``'s segment: ``send[rank]`` for the own one,
 ``recv[src]`` for the others. B's is column ``((rank * KS + k) % KI) * 64`` of
-``[N, K]``. In the unrolled tiles both are constants. In the ``scf.for`` over
-pairs of tiles they are a few scalar instructions per tile, the ``soffset``
-of that tile's copies (``half_copy``), so each half keeps one descriptor.
+``[N, K]``. Both are the ``soffset`` of the tile's copies (``half_copy``), so
+each half keeps one descriptor. In the unrolled tiles they are constants; the
+``scf.for`` over pairs of tiles carries them (``_SegmentWalk``) and steps them
+with adds and selects spread over the MFMAs. Computed from an i32 ``k`` they
+took a division by KS and the source's wrap, up to 30 scalar instructions a
+tile, most of them after its barrier and before its first MFMA, where all
+four waves waited on them: that halved the GEMM's gain from four waves
+(README, "BF16 on four waves").
 
 **The wait is per tile only** (``wait="tile"``, ``op.BF16_WAIT``): thread 0
 waits for the tile's band from every source before the prologue, and nothing
@@ -74,6 +79,69 @@ assert BLOCK_K == BLOCK_K_BF16, "the layout's bf16 K step is the GEMM's"
 #: The fused path's waits here: per tile, and ``none``, the diagnostic with no
 #: waits (``bench_a2a_gemm.py --wait none``).
 WAIT_MODES_4W = ("tile", "none")
+
+
+class _SegmentWalk:
+    """Where the mainloop's copies read, as its ``scf.for`` carries it
+    (``w4.Mainloop``'s walk): a token is K tile k's A and B ``soffset``, its
+    step in the segment (``k % KS``) and the next segment's A offset. The next
+    tile's token is adds and selects, no division."""
+
+    width = 4
+
+    def __init__(self, *, rank, ws, ks, ki, seg, recv_rel, slot, tile_bytes):
+        self.rank, self.ws, self.ks, self.ki = rank, ws, ks, ki
+        self.seg, self.recv_rel, self.slot, self.tb = seg, recv_rel, slot, tile_bytes
+
+    def _src(self, q):
+        return (self.rank + q) % self.ws
+
+    def at(self, k):
+        if k >= self.ki:  # past the last tile (a loop with no pairs): unused
+            return (0, 0, 0, 0)
+        q, r = divmod(k, self.ks)
+        na = self.seg[self._src(q + 1)] if q + 1 < self.ws else 0
+        return (
+            self.seg[self._src(q)] + r * self.tb,
+            ((self.rank * self.ks + k) % self.ki) * self.tb,
+            r,
+            na,
+        )
+
+    def steps(self, get, out):
+        # Four thunks of two to four instructions (a phase's odd MFMAs have
+        # room for about three each). Past the first segment every source is
+        # a recv slot, recv_rel + src * slot, so the next one's is ``slot``
+        # further, wrapping to src 0; B wraps to column 0 where the sources do.
+        h = {}
+        I32 = fx.Int32
+
+        def b_next():
+            h["tok"] = get()
+            b1 = h["tok"][1] + I32(self.tb)
+            h["b"] = arith.select(b1 == I32(self.ki * self.tb), I32(0), b1)
+
+        def base_next():
+            n1 = h["tok"][3] + I32(self.slot)
+            h["nadv"] = arith.select(
+                n1 == I32(self.recv_rel + self.ws * self.slot), I32(self.recv_rel), n1
+            )
+
+        def a_r_next():
+            a, _, r, _ = h["tok"]
+            h["a1"], h["r1"] = a + I32(self.tb), r + I32(1)
+
+        def at_edge():
+            na = h["tok"][3]
+            edge = h["r1"] == I32(self.ks)
+            out[:] = [
+                arith.select(edge, na, h["a1"]),
+                h["b"],
+                arith.select(edge, I32(0), h["r1"]),
+                arith.select(edge, h["nadv"], na),
+            ]
+
+        return [b_next, base_next, a_r_next, at_edge]
 
 
 def compile_bf16_a2a_gemm_4w(
@@ -150,27 +218,25 @@ def compile_bf16_a2a_gemm_4w(
     def b_koff(k):
         return ((rank * KS + k) % KI) * BLOCK_K
 
+    # The loop's copies read where the walk's tokens say; the unrolled tiles'
+    # take K tile k as an int.
+    walk = _SegmentWalk(
+        rank=rank,
+        ws=ws,
+        ks=KS,
+        ki=KI,
+        seg=seg,
+        recv_rel=recv_rel,
+        slot=slot,
+        tile_bytes=TILE_BYTES,
+    )
+
     def a_soff(k):
         """K tile k's A offset in bytes, an i32: the asm copies' soffset."""
-        if isinstance(k, int):
-            return fx.Int32(a_koff(k) * BF16_BYTES)
-        q = k // fx.Int32(KS)
-        r = k - q * fx.Int32(KS)
-        # k < KI, so q < ws: one wrap at most.
-        src = fx.Int32(rank) + q
-        src = arith.select(src >= fx.Int32(ws), src - fx.Int32(ws), src)
-        base = fx.Int32(recv_rel) + src * fx.Int32(slot)
-        if self_from_send:
-            # q == 0 is this rank's own segment, read from send.
-            base = arith.select(q == fx.Int32(0), fx.Int32(seg[rank]), base)
-        return base + r * fx.Int32(TILE_BYTES)
+        return fx.Int32(a_koff(k) * BF16_BYTES) if isinstance(k, int) else k[0]
 
     def b_soff(k):
-        if isinstance(k, int):
-            return fx.Int32(b_koff(k) * BF16_BYTES)
-        g = fx.Int32(rank * KS) + k
-        g = arith.select(g >= fx.Int32(KI), g - fx.Int32(KI), g)
-        return g * fx.Int32(TILE_BYTES)
+        return fx.Int32(b_koff(k) * BF16_BYTES) if isinstance(k, int) else k[1]
 
     # The poster's payload: send[p] into p's recv[rank], one band per put.
     post_seg0 = Segment(
@@ -189,7 +255,7 @@ def compile_bf16_a2a_gemm_4w(
         f"{'_an' if gate and acquire == 'none' else ''}_r{rank}"
     )
 
-    ml = w4.Mainloop(KI)
+    ml = w4.Mainloop(KI, walk)
     N_PAIRS = ml.n_pairs
     SharedStorage = w4.lds_storage()
 
