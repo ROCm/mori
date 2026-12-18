@@ -58,8 +58,10 @@ int ReadControlPlaneTimeoutMs() {
   return timeoutMs;
 }
 
-void SetControlPlaneSocketTimeoutNoThrow(int fd) noexcept {
+// `capMs` > 0 shortens the timeout of this socket when it is below the control plane's.
+void SetControlPlaneSocketTimeoutNoThrow(int fd, int capMs = 0) noexcept {
   int timeoutMs = ReadControlPlaneTimeoutMs();
+  if (capMs > 0 && (timeoutMs == 0 || capMs < timeoutMs)) timeoutMs = capMs;
   if (fd < 0 || timeoutMs == 0) return;
 
   timeval tv{};
@@ -191,12 +193,12 @@ void TCPContext::Close() {
   }
 }
 
-TCPEndpointHandle TCPContext::Connect(std::string remote, uint16_t port) {
+TCPEndpointHandle TCPContext::Connect(std::string remote, uint16_t port, int timeoutMs) {
   int sock = socket(AF_INET, SOCK_STREAM, 0);
   if (sock < 0) {
     throw std::system_error(errno, std::generic_category(), "socket(AF_INET, SOCK_STREAM)");
   }
-  SetControlPlaneSocketTimeoutNoThrow(sock);
+  SetControlPlaneSocketTimeoutNoThrow(sock, timeoutMs);
 
   sockaddr_in peer{};
   peer.sin_family = AF_INET;

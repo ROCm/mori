@@ -19,17 +19,25 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""``GemmA2AOp``: the fp8 GEMM with its column-sharded all-to-all fused in.
+"""``GemmA2AOp``: the fp8 or bf16 GEMM with its column-sharded all-to-all fused in.
 
 Every rank passes its own ``A [M, K]`` and the same ``B [N, K]``; every rank gets
 back ``[world*M, N/world]`` bf16, source rank ``r`` at rows ``[r*M, (r+1)*M)`` --
 the shape a QKV projection under Ulysses sequence parallelism needs.
 
+``quant`` picks the GEMM: fp8 with ``ptpc`` or ``mxfp8`` scales
+(``kernels_fused.py``), or ``bf16``, plain bf16 operands and no scales
+(``kernels_fused_bf16.py``, always 256x256 tiles). bf16 also takes a shard that
+is not whole 256-wide tiles (MiniMax-H3's 2688 columns) and an ``M`` that is not
+whole row tiles, in 128-row granules.
+
 Two modes, both over the copy engines:
 
 ``fused`` (default)
     The GEMM epilogue pushes each chunk to its destination as soon as the
-    chunk's tiles are done, then a one-block kernel drains and barriers.
+    chunk's tiles are done, then a one-block kernel drains and barriers. A chunk
+    is a run of row tiles; by default there is one per wave of the GEMM, the
+    rows that wave completes (``layout.waves_chunk_plan``).
 ``split``
     The same GEMM writes the per-destination staging slabs, then one push per
     destination. The baseline ``fused`` is measured against, and a fallback.
@@ -49,32 +57,68 @@ event the next call's stream waits on. Clone the result to keep it longer.
 
 from __future__ import annotations
 
+import warnings
 from typing import NamedTuple
 
 import flydsl.expr as fx
 import torch
 
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
+from mori.cco.device.flydsl.launch import PinnedLaunch
+from mori.cco.device.fusion import MAX_PLAN_CHUNKS
 from mori.tensor_utils import from_gpu_ptr
 
-from ..gemm_ar.op import MIN_K, FP8_DTYPES, _flatten_mxfp8_a_scale, _PinnedLaunch
+from ..gemm_ar._gemm_a16w16_8wave import BLOCK_K as BF16_BLOCK_K
+from ..gemm_ar.op import MIN_K, FP8_DTYPES, _flatten_mxfp8_a_scale
 from .kernels_fused import BLOCK_K, compile_fused_gemm_a2a
+from .kernels_fused_bf16 import compile_bf16_gemm_a2a
 from .kernels_sdma import build_sdma_phases
 from .layout import (
+    BLOCK_N_NARROW,
+    COUNTER_CAPACITY,
     DEFAULT_BLOCK_N,
-    MAX_CHUNKS,
+    LARGE_BLOCK_M,
     MXFP8_BLOCK,
     MXFP8_BLOCK_M,
     TILE_M_GRANULE,
     a2a_config,
+    boundary_schedule,
     default_block_m,
+    default_schedule,
     default_chunks,
+    order_chunk_plan,
+    waves_chunk_plan,
 )
 
-#: Quantisations the op takes. blockscale compiles but has not been measured on
-#: this operator.
-QUANTS = ("ptpc", "mxfp8")
+#: What the op's GEMM takes: fp8 with per-token x per-channel (``ptpc``) or
+#: mxfp8 scales, or plain ``bf16``. blockscale compiles but has not been
+#: measured on this operator.
+QUANTS = ("ptpc", "mxfp8", "bf16")
+#: The bf16 GEMM's tile, at every M: 256x256 runs at hipBLASLt's speed and the
+#: 128-wide tiles do not (README, "BF16").
+BF16_BLOCK_M = LARGE_BLOCK_M
 MODES = ("fused", "split")
+#: How the fused path chunks a destination's slab when ``chunks`` is not given:
+#: one chunk per GEMM wave, or ``default_chunks``' even split (the rule before
+#: the wave one, kept for comparison).
+CHUNK_RULES = ("waves", "even")
+#: The election counter's memory ordering (kernels_fused). ``acq_rel`` is the
+#: ordering before ``monotonic`` became the default, kept for comparison.
+CTR_ORDERS = ("monotonic", "acq_rel")
+#: The fused GEMM's tile order: ``layout.default_schedule``'s pick, the kernel's
+#: own (destination-rotated), or ``layout.boundary_schedule`` where it applies.
+SCHEDULES = ("auto", "rotated", "boundary")
+
+
+def _n_blocks_per_peer(n: int, world_size: int) -> int:
+    """256-wide N tiles in a destination's shard, a ragged shard's shifted last
+    tile included (``A2aConfig.n_blocks_per_peer``)."""
+    return -(-(n // world_size) // DEFAULT_BLOCK_N)
+
+
+def _sched_capacity(m_max: int, n: int, world_size: int) -> int:
+    """Schedule slots a shape needs at most: the grid at the smallest tile."""
+    return -(-m_max // TILE_M_GRANULE) * world_size * _n_blocks_per_peer(n, world_size)
 
 
 class _Plan(NamedTuple):
@@ -84,7 +128,7 @@ class _Plan(NamedTuple):
 
 
 class GemmA2AOp:
-    """Fused fp8 GEMM + column-sharded all-to-all over cco SDMA.
+    """Fused fp8 or bf16 GEMM + column-sharded all-to-all over cco SDMA.
 
     One instance serves one ``(n, k)`` weight and any ``M`` up to ``m_max``
     (padded, see :meth:`padded_m`). It owns its symmetric window, which cannot
@@ -104,8 +148,26 @@ class GemmA2AOp:
         max_shapes: int = 8,
         chunks: int | None = None,
         war_credit: bool = True,
+        chunk_rule: str = "waves",
+        ctr_order: str = "monotonic",
+        schedule: str = "auto",
     ):
-        """``war_credit=False`` drops the recv-reuse credit. It exists only so
+        """``chunks`` fixes the fused path's chunk count: even chunks, at most
+        MAX_PLAN_CHUNKS (16, what a fused chunk plan holds), rounded down to a
+        divisor of the row tiles. Without it ``chunk_rule`` picks
+        them: ``"waves"`` cuts one chunk per GEMM wave
+        (``layout.waves_chunk_plan``), ``"even"`` is ``default_chunks``' even
+        split. ``ctr_order`` is the election counter's ordering
+        (``kernels_fused``); ``"acq_rel"`` reproduces the earlier one.
+        ``schedule`` is the fused GEMM's tile order: ``"rotated"``, the kernel's
+        own, or ``"boundary"`` (``layout.boundary_schedule``), which leaves
+        about half as many rows to send in the last wave, where it applies;
+        ``"auto"`` takes ``layout.default_schedule``'s pick per M. An M's first
+        call writes a host-built order into the window, which a CUDA graph
+        capture cannot record: when that call is captured, ``"auto"`` keeps the
+        kernel's own order for the M (with a warning), ``"boundary"`` raises.
+
+        ``war_credit=False`` drops the recv-reuse credit. It exists only so
         the race test can show the credit is what keeps it from failing."""
         self._closed = True  # a failed constructor leaves close() a no-op
         self.mem = self.win = self.dev_comm = None
@@ -124,12 +186,22 @@ class GemmA2AOp:
             )
         if chunks is not None and not 1 <= chunks:
             raise ValueError(f"chunks must be >= 1, got {chunks}")
-        if k % BLOCK_K:
-            raise ValueError(f"k={k} must be a multiple of {BLOCK_K}")
-        if k < MIN_K:
+        if chunk_rule not in CHUNK_RULES:
+            raise ValueError(f"chunk_rule={chunk_rule!r} is not one of {CHUNK_RULES}")
+        if ctr_order not in CTR_ORDERS:
+            raise ValueError(f"ctr_order={ctr_order!r} is not one of {CTR_ORDERS}")
+        if schedule not in SCHEDULES:
+            raise ValueError(f"schedule={schedule!r} is not one of {SCHEDULES}")
+        # The K step: 128 fp8 or 64 bf16 elements, 128 bytes either way.
+        block_k, min_k = (
+            (BF16_BLOCK_K, 2 * BF16_BLOCK_K) if quant == "bf16" else (BLOCK_K, MIN_K)
+        )
+        if k % block_k:
+            raise ValueError(f"k={k} must be a multiple of {block_k}")
+        if k < min_k:
             raise ValueError(
-                f"k={k} is below the minimum {MIN_K}: the mainloop prefetches a "
-                f"second K block and runs two tail steps, so k/{BLOCK_K} must be >= 2"
+                f"k={k} is below the minimum {min_k}: the mainloop prefetches a "
+                f"second K block and runs two tail steps, so k/{block_k} must be >= 2"
             )
         if quant == "mxfp8" and n % MXFP8_BLOCK:
             raise ValueError(f"mxfp8 needs n % {MXFP8_BLOCK} == 0, got n={n}")
@@ -142,13 +214,39 @@ class GemmA2AOp:
         self.max_shapes = max_shapes
         self.chunks = chunks
         self.war_credit = war_credit
+        self.chunk_rule = chunk_rule
+        self.ctr_order = ctr_order
+        self.schedule = schedule
+        self._orders: dict = {}
         #: M rounds up to this: the tile's M granule, 256 under mxfp8.
         self.m_granule = MXFP8_BLOCK_M if quant == "mxfp8" else TILE_M_GRANULE
         self.m_max = self.padded_m(m_max)
         self._num_cus = torch.cuda.get_device_properties(
             torch.cuda.current_device()
         ).multi_processor_count
-        # Validates n against world_size * block_n before anything is allocated.
+        # The fp8 GEMM stores whole 256-wide tiles; the bf16 one also takes a
+        # ragged shard, whole 128-column granules and at least one tile.
+        # Check before anything is allocated.
+        if quant == "bf16":
+            if (
+                n % (self.world_size * BLOCK_N_NARROW)
+                or n // self.world_size < DEFAULT_BLOCK_N
+            ):
+                raise ValueError(
+                    f"n={n} must be a multiple of world_size*{BLOCK_N_NARROW}="
+                    f"{self.world_size * BLOCK_N_NARROW} and give each destination at "
+                    f"least {DEFAULT_BLOCK_N} columns: a shard is whole "
+                    f"{BLOCK_N_NARROW}-column granules, its last {DEFAULT_BLOCK_N}-wide "
+                    f"tile shifted back inside it"
+                )
+        elif n % (self.world_size * DEFAULT_BLOCK_N):
+            raise ValueError(
+                f"n={n} must be a multiple of world_size*{DEFAULT_BLOCK_N}="
+                f"{self.world_size * DEFAULT_BLOCK_N}: each destination's shard is whole "
+                f"{DEFAULT_BLOCK_N}-wide tiles of the fp8 GEMM"
+            )
+        self._nbp = _n_blocks_per_peer(n, self.world_size)
+        self._sched_capacity = _sched_capacity(self.m_max, n, self.world_size)
         cap = self._cfg(self.m_max, slot=0)
         self.shard_n = cap.shard_n
         self.window_bytes = cap.window_bytes
@@ -203,8 +301,12 @@ class GemmA2AOp:
         chunks: int | None = None,
     ) -> int:
         """Window bytes the constructor will allocate, for sizing the
-        communicator's VMM before the op exists. The tile does not enter it:
-        payload is laid out for the capacity M and the counters for MAX_CHUNKS."""
+        communicator's VMM before the op exists. The tile does not enter it,
+        and neither does ``chunks``, which is taken so the constructor's
+        arguments can be passed as they are: payload is laid out for the
+        capacity M, and the counters for COUNTER_CAPACITY chunks whichever chunk
+        rule the instance runs, as many as a request is capped at
+        (MAX_PLAN_CHUNKS)."""
         g = MXFP8_BLOCK_M if quant == "mxfp8" else TILE_M_GRANULE
         cap = (m_max + g - 1) // g * g
         return a2a_config(
@@ -214,30 +316,105 @@ class GemmA2AOp:
             block_m=g,
             staged=True,
             counter_chunks=1,
-            counter_capacity=max(MAX_CHUNKS, chunks or 0),
+            counter_capacity=COUNTER_CAPACITY,
             counter_shape_slots=max_shapes,
+            sched_capacity=_sched_capacity(cap, n, world_size),
             capacity_m=cap,
         ).window_bytes
 
     # --- shapes ------------------------------------------------------------
 
     def padded_m(self, m: int) -> int:
-        """Rows to pass for logical ``m``: rounded up to the tile's M granule."""
+        """Rows to pass for logical ``m``: rounded up to the tile's M granule
+        (128 rows; 256 under mxfp8)."""
         if m < 1:
             raise ValueError(f"m must be >= 1, got {m}")
         g = self.m_granule
         return (m + g - 1) // g * g
 
     def block_m_for(self, m: int) -> int:
-        return default_block_m(m, self.n, self.quant, num_cus=self._num_cus)
+        if self.quant == "bf16":
+            return BF16_BLOCK_M
+        return default_block_m(
+            m,
+            self.n,
+            self.quant,
+            num_cus=self._num_cus,
+            world_size=self.world_size,
+            k=self.k,
+        )
+
+    def order_for(self, m: int):
+        """This M's host-built tile order, or None for the kernel's own: the
+        boundary schedule on the fused path where it applies."""
+        if self.mode != "fused" or self.schedule == "rotated":
+            return None
+        if m not in self._orders:
+            m_tiles = self._m_tiles(m)
+            pick = self.schedule
+            if pick == "auto":
+                pick = default_schedule(
+                    m_tiles,
+                    self.world_size * self._nbp,
+                    self.world_size,
+                    self.k,
+                    self._num_cus,
+                )
+            self._orders[m] = (
+                boundary_schedule(
+                    m_tiles,
+                    self._nbp,
+                    self.world_size,
+                    self.rank,
+                    self._num_cus,
+                )
+                if pick == "boundary"
+                else None
+            )
+        return self._orders[m]
+
+    def chunk_plan_for(self, m: int) -> tuple[int, ...]:
+        """Row tiles per chunk for this M under the wave rule, or ``()`` for
+        even chunks: an explicit ``chunks``, ``chunk_rule="even"``, or the
+        split mode, which pushes after the GEMM and has no chunks to time.
+        Under a host-built order the waves are that order's."""
+        if (
+            self.mode != "fused"
+            or self.chunks is not None
+            or self.chunk_rule != "waves"
+        ):
+            return ()
+        m_tiles = self._m_tiles(m)
+        order = self.order_for(m)
+        if order is not None:
+            return order_chunk_plan(
+                order,
+                m_tiles,
+                self._nbp,
+                self.world_size,
+                self.rank,
+                self._num_cus,
+            )
+        return waves_chunk_plan(m_tiles, self.world_size * self._nbp, self._num_cus)
+
+    def _m_tiles(self, m: int) -> int:
+        """Row tiles at this M's tile, the last one partial when bf16's 256 rows
+        do not divide M (``A2aConfig.partial_m``)."""
+        return -(-m // self.block_m_for(m))
 
     def chunks_for(self, m: int) -> int:
+        plan = self.chunk_plan_for(m)
+        if plan:
+            return len(plan)
         bm = self.block_m_for(m)
+        tiles = self._m_tiles(m)
         if self.chunks is None:
-            return default_chunks(m, self.n // self.world_size, bm)
-        # Round a request down to a divisor of the row tiles, as the bench does.
-        for c in range(min(self.chunks, m // bm), 0, -1):
-            if (m // bm) % c == 0:
+            return default_chunks(tiles * bm, self.n // self.world_size, bm)
+        # Cap a request at MAX_PLAN_CHUNKS, the most a fused chunk plan holds
+        # (and as many as the COUNTER_CAPACITY counters), then round it down to
+        # a divisor of the row tiles, as the bench does.
+        for c in range(min(self.chunks, tiles, MAX_PLAN_CHUNKS), 0, -1):
+            if tiles % c == 0:
                 return c
         return 1
 
@@ -265,12 +442,14 @@ class GemmA2AOp:
             block_n=DEFAULT_BLOCK_N,
             staged=True,
             counter_chunks=self.chunks_for(m),
-            # Pinned to the instance, not the shape: every M has to see the
-            # control region and payload at the same offsets.
-            counter_capacity=max(MAX_CHUNKS, self.chunks or 0),
+            chunk_plan=self.chunk_plan_for(m),
+            # One capacity for every M, and the one window_bytes_for sizes: every
+            # M has to see the control region and payload at the same offsets.
+            counter_capacity=COUNTER_CAPACITY,
             counter_shape_slots=self.max_shapes,
             counter_shape_index=slot,
             capacity_m=self.m_max,
+            sched_capacity=self._sched_capacity,
         )
 
     def _check_m(self, m: int) -> None:
@@ -286,26 +465,58 @@ class GemmA2AOp:
         hit = self._cache.get(m)
         if hit is not None:
             return hit
+        if self.order_for(m) is not None and torch.cuda.is_current_stream_capturing():
+            # The host-built order goes into the window with a copy from the
+            # host, which a capture cannot record. Asked for by name, that is an
+            # error; under "auto" this M keeps the kernel's own order instead,
+            # in this capture and every later call.
+            if self.schedule == "boundary":
+                raise RuntimeError(
+                    f"the first call with M={m} is under CUDA graph capture, but it "
+                    f"writes this M's tile schedule into the window; make one eager "
+                    f"call with this M first"
+                )
+            warnings.warn(
+                f"GemmA2AOp: the first call with M={m} is under CUDA graph capture, "
+                f"so this M runs the kernel's own tile order, not the boundary "
+                f"schedule; make one eager call with this M before capturing to "
+                f"get it",
+                stacklevel=3,
+            )
+            self._orders[m] = None
         cfg = self._cfg(m, slot=self._slot(m))
         fused = self.mode == "fused"
-        gemm = compile_fused_gemm_a2a(
-            cfg,
-            self.rank,
+        order = self.order_for(m)
+        if order is not None:
+            # This rank's order into its own window, once per M, on the M's
+            # first call (eager: see above).
+            codes = torch.tensor(
+                [bm * cfg.n_blocks + bn for bm, bn in order], dtype=torch.int32
+            )
+            from_gpu_ptr(
+                self.mem.ptr + cfg.sched_off, (len(order),), torch.int32
+            ).copy_(codes)
+        common = dict(
             K=self.k,
             BLOCK_M=cfg.block_m,
             BLOCK_N=cfg.block_n,
-            quant=self.quant,
             fuse=fused,
             chunks=cfg.counter_chunks,
             sdma_queues=self.sdma_queues,
             war_credit=self.war_credit,
+            ctr_order=self.ctr_order,
+            sched_off=cfg.sched_off if order is not None else 0,
         )
+        if self.quant == "bf16":
+            gemm = compile_bf16_gemm_a2a(cfg, self.rank, **common)
+        else:
+            gemm = compile_fused_gemm_a2a(cfg, self.rank, quant=self.quant, **common)
         phases = build_sdma_phases(
             cfg, self.rank, queues=self.sdma_queues, war_credit=self.war_credit
         )
         hit = _Plan(
-            gemm=_PinnedLaunch(gemm),
-            tail=_PinnedLaunch(phases["drain" if fused else "scatter"]),
+            gemm=PinnedLaunch(gemm),
+            tail=PinnedLaunch(phases["drain" if fused else "scatter"]),
             recv=from_gpu_ptr(
                 self.mem.ptr + cfg.recv_off,
                 (self.world_size * m, cfg.shard_n),
@@ -319,24 +530,26 @@ class GemmA2AOp:
 
     def __call__(
         self,
-        a_fp8: torch.Tensor,
-        b_preshuffled: torch.Tensor,
-        a_scale: torch.Tensor,
-        b_scale: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        a_scale: torch.Tensor | None = None,
+        b_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """One GEMM + all-to-all; returns ``[world*M, N/world]`` bf16.
 
-        ``a_fp8`` is ``[M, K]`` with M from :meth:`padded_m`; ``b_preshuffled``
-        is ``[N, K]`` through :func:`~mori.ops.gemm_ar.preshuffle_b`, identical
-        on every rank.
+        ``a`` is ``[M, K]`` with M from :meth:`padded_m`, and ``b`` is ``[N, K]``,
+        identical on every rank.
 
-        ``ptpc``: ``a_scale`` is ``[M]`` (or ``[M, 1]``) and ``b_scale`` ``[N]``
-        (or ``[1, N]``), fp32 -- per token and per channel.
-
-        ``mxfp8``: ``a_scale`` is the flat int32 buffer
+        fp8 (``ptpc``, ``mxfp8``): ``a`` is fp8 and ``b`` went through
+        :func:`~mori.ops.gemm_ar.preshuffle_b`. ``ptpc``: ``a_scale`` is ``[M]``
+        (or ``[M, 1]``) and ``b_scale`` ``[N]`` (or ``[1, N]``), fp32 -- per
+        token and per channel. ``mxfp8``: ``a_scale`` is the flat int32 buffer
         :func:`~mori.ops.gemm_ar.preshuffle_a_scale` returns, and ``b_scale``
         the ``[N/32, K/32]`` ue8m0 bytes K-block major and widened, i.e.
         ``e.t().contiguous().to(torch.int32)``.
+
+        ``bf16``: ``a`` and ``b`` are bf16, ``b`` as stored (no preshuffle), and
+        there are no scales.
 
         The result aliases this op's window and the next call overwrites it.
         Whatever reads it must be ordered before this rank's next call on the
@@ -345,44 +558,64 @@ class GemmA2AOp:
         """
         if self.mem is None:
             raise RuntimeError("this GemmA2AOp has been closed")
-        m = a_fp8.shape[0]
+        m = a.shape[0]
         self._check_m(m)
-        a_scale, b_scale = self._check_operands(a_fp8, b_preshuffled, a_scale, b_scale)
+        a_scale, b_scale = self._check_operands(a, b, a_scale, b_scale)
         plan = self._compiled(m)
         stream = fx.Stream(torch.cuda.current_stream())
-        plan.gemm(
-            a_fp8.contiguous().view(torch.int8).view(-1),
-            b_preshuffled.contiguous().view(torch.int8).view(-1),
-            # The C argument only sizes a descriptor the staging store does
-            # not use; the bytes go to the window.
-            plan.recv.view(-1),
-            a_scale,
-            b_scale,
-            m,
-            self.n,
-            self.dev_comm.ptr,
-            self.win.handle,
-            stream=stream,
-        )
+        # The C argument only sizes a descriptor the staging store does not
+        # use; the bytes go to the window.
+        if self.quant == "bf16":
+            # bf16 goes in as int16 views (make_bf16_buffer_tensor).
+            plan.gemm(
+                a.contiguous().view(torch.int16).view(-1),
+                b.contiguous().view(torch.int16).view(-1),
+                plan.recv.view(-1),
+                m,
+                self.n,
+                self.dev_comm.ptr,
+                self.win.handle,
+                stream=stream,
+            )
+        else:
+            plan.gemm(
+                a.contiguous().view(torch.int8).view(-1),
+                b.contiguous().view(torch.int8).view(-1),
+                plan.recv.view(-1),
+                a_scale,
+                b_scale,
+                m,
+                self.n,
+                self.dev_comm.ptr,
+                self.win.handle,
+                stream=stream,
+            )
         plan.tail(self.dev_comm.ptr, self.win.handle, stream=stream)
         return plan.recv
 
-    def _check_operands(self, a_fp8, b_preshuffled, a_scale, b_scale):
-        """Reject what the launch would reinterpret as bytes; return flat scales."""
-        m = a_fp8.shape[0]
-        for name, t, shape in (
-            ("a_fp8", a_fp8, (m, self.k)),
-            ("b_preshuffled", b_preshuffled, (self.n, self.k)),
-        ):
+    def _check_operands(self, a, b, a_scale, b_scale):
+        """Reject what the launch would reinterpret as bytes; return flat scales
+        (``None`` for bf16)."""
+        m = a.shape[0]
+        bf16 = self.quant == "bf16"
+        dtypes = (torch.bfloat16,) if bf16 else FP8_DTYPES
+        for name, t, shape in (("a", a, (m, self.k)), ("b", b, (self.n, self.k))):
             if t.dim() != 2 or tuple(t.shape) != shape:
                 raise ValueError(f"{name} must be {shape}, got {tuple(t.shape)}")
-            if t.dtype not in FP8_DTYPES:
+            if t.dtype not in dtypes:
                 raise ValueError(
-                    f"{name} must be one of {[str(d) for d in FP8_DTYPES]}, got "
-                    f"{t.dtype}; the launch reinterprets it as raw bytes"
+                    f"{name} must be one of {[str(d) for d in dtypes]} for "
+                    f"quant={self.quant!r}, got {t.dtype}; the launch reinterprets "
+                    f"it as raw bytes"
                 )
             if t.device.type != "cuda":
                 raise ValueError(f"{name} must be on a GPU, got {t.device}")
+        if bf16:
+            if a_scale is not None or b_scale is not None:
+                raise ValueError("quant='bf16' takes no scales")
+            return None, None
+        if a_scale is None or b_scale is None:
+            raise ValueError(f"quant={self.quant!r} needs a_scale and b_scale")
         if self.quant == "mxfp8":
             a_scale = _flatten_mxfp8_a_scale(a_scale, m, self.k)
             want = (

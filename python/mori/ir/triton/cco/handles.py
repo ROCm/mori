@@ -1465,6 +1465,7 @@ class Sdma:
     commit = staticmethod(_sdma_commit)
     quiet = staticmethod(_sdma_quiet)
     quiet_queue = staticmethod(raw.sdma_quiet_queue)
+    kick_queue = staticmethod(raw.sdma_kick_queue)
     put_ptr = staticmethod(_sdma_put_ptr)
     get_ptr = staticmethod(_sdma_get_ptr)
     wait_signal = staticmethod(raw.sdma_wait_signal)

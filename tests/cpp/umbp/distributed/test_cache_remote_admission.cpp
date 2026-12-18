@@ -72,5 +72,44 @@ TEST(CacheRemoteAdmission, SizePolicyZeroCapIsUnlimited) {
   EXPECT_TRUE(ShouldAdmitReCache(true, CacheRemoteAdmission::SIZE, 0, 1ull << 40));
 }
 
+// The names are the env var's values, so they must parse back in any case and
+// nothing else may: a typo has to fail startup, not pick a mode.
+TEST(CacheRemoteRangeFetches, ParsesItsOwnNamesOnly) {
+  for (CacheRemoteRangeFetches mode :
+       {CacheRemoteRangeFetches::kNone, CacheRemoteRangeFetches::kWholeOnly,
+        CacheRemoteRangeFetches::kWholeAndPartial}) {
+    CacheRemoteRangeFetches parsed = mode == CacheRemoteRangeFetches::kNone
+                                         ? CacheRemoteRangeFetches::kWholeAndPartial
+                                         : CacheRemoteRangeFetches::kNone;
+    ASSERT_TRUE(ParseCacheRemoteRangeFetches(CacheRemoteRangeFetchesName(mode), &parsed));
+    EXPECT_EQ(parsed, mode);
+  }
+  CacheRemoteRangeFetches parsed = CacheRemoteRangeFetches::kWholeAndPartial;
+  EXPECT_TRUE(ParseCacheRemoteRangeFetches("WHOLE_ONLY", &parsed));
+  EXPECT_EQ(parsed, CacheRemoteRangeFetches::kWholeOnly);
+  for (const char* bad :
+       {"", "on", "0", "1", "whole-only", "wholeonly", "off", "free_only", "full"}) {
+    CacheRemoteRangeFetches untouched = CacheRemoteRangeFetches::kWholeAndPartial;
+    EXPECT_FALSE(ParseCacheRemoteRangeFetches(bad, &untouched)) << bad;
+    EXPECT_EQ(untouched, CacheRemoteRangeFetches::kWholeAndPartial) << bad;
+  }
+}
+
+// The deprecated switch only ever turned off the background pull, so it lowers
+// whole_and_partial to whole_only and leaves the other two modes alone.
+TEST(CacheRemoteRangeFetches, DeprecatedPrefetchSwitchOnlyLowersWholeAndPartial) {
+  EXPECT_EQ(EffectiveCacheRemoteRangeFetches(CacheRemoteRangeFetches::kWholeAndPartial, false),
+            CacheRemoteRangeFetches::kWholeOnly);
+  EXPECT_EQ(EffectiveCacheRemoteRangeFetches(CacheRemoteRangeFetches::kWholeOnly, false),
+            CacheRemoteRangeFetches::kWholeOnly);
+  EXPECT_EQ(EffectiveCacheRemoteRangeFetches(CacheRemoteRangeFetches::kNone, false),
+            CacheRemoteRangeFetches::kNone);
+  for (CacheRemoteRangeFetches mode :
+       {CacheRemoteRangeFetches::kNone, CacheRemoteRangeFetches::kWholeOnly,
+        CacheRemoteRangeFetches::kWholeAndPartial}) {
+    EXPECT_EQ(EffectiveCacheRemoteRangeFetches(mode, true), mode);
+  }
+}
+
 }  // namespace
 }  // namespace mori::umbp

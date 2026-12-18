@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -38,6 +39,7 @@
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 
@@ -241,6 +243,51 @@ uint32_t hsakmtNodeForKfdNode(int node) {
   exit(EXIT_FAILURE);
 }
 
+// Test hook, MORI_SDMA_TEST_START=<bytes>: NOP the new queue from the host until its 64-bit ring
+// pointers reach <bytes>, so tests reach the next 2^32 multiple in seconds. Any failure exits.
+void fastForwardForTest(HsaQueueResource& q, void* ring) {
+  const char* env = std::getenv("MORI_SDMA_TEST_START");
+  if (env == nullptr || *env == '\0') return;
+  char* endp = nullptr;
+  errno = 0;
+  const uint64_t target = std::strtoull(env, &endp, 0) & ~3ull;
+  if (errno != 0 || endp == env || *endp != '\0') {
+    MORI_APP_ERROR("MORI_SDMA_TEST_START={} is not a byte count", env);
+    std::exit(EXIT_FAILURE);
+  }
+  volatile uint64_t* wptr = reinterpret_cast<volatile uint64_t*>(q.Queue_write_ptr_aql);
+  volatile uint64_t* rptr = reinterpret_cast<volatile uint64_t*>(q.Queue_read_ptr_aql);
+  volatile uint64_t* doorbell = reinterpret_cast<volatile uint64_t*>(q.Queue_DoorBell_aql);
+  // One NOP packet per lap of at most 64 KiB (its COUNT skips the rest), three laps per doorbell.
+  constexpr uint64_t kLap = 65536;
+  constexpr uint64_t kRingDwords = SDMA_QUEUE_SIZE / sizeof(uint32_t);
+  static_assert(kLap / 4 - 1 <= 0x3fff && SDMA_QUEUE_SIZE % kLap == 0 && 3 * kLap < SDMA_QUEUE_SIZE,
+                "a lap is one NOP packet; three fit in the ring");
+  uint64_t at = *wptr;
+  while (at < target) {
+    const uint64_t end = std::min(target, at + 3 * kLap - (at % kLap));
+    for (uint64_t a = at; a < end;) {
+      const uint64_t next = std::min(end, a + kLap - (a % kLap));
+      static_cast<uint32_t*>(ring)[(a / 4) % kRingDwords] =
+          static_cast<uint32_t>((next - a) / 4 - 1) << 16;  // SDMA_OP_NOP, COUNT
+      a = next;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    *wptr = end;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    *doorbell = end;
+    for (uint64_t spin = 0; *rptr < end; ++spin) {
+      if (spin == (1ull << 30)) {
+        MORI_APP_ERROR("SDMA test fast-forward stuck: rptr {} wptr {}", (uint64_t)*rptr, end);
+        std::exit(EXIT_FAILURE);
+      }
+    }
+    at = end;
+  }
+  MORI_APP_WARN("SDMA test fast-forward: queue {} at rptr {} wptr {}", q.QueueId, (uint64_t)*rptr,
+                (uint64_t)*wptr);
+}
+
 // Allocates the ring and asks KFD for a queue on `engineId`. On failure the ring is
 // freed again and null returned; `*status` says why.
 void* createQueue(uint32_t hsakmtNodeId, uint32_t engineId, HsaQueueResource* queue,
@@ -268,6 +315,7 @@ void* createQueue(uint32_t hsakmtNodeId, uint32_t engineId, HsaQueueResource* qu
     CHECK_HSAKMT_SUCCESS(hsaKmtFreeMemory(buffer, SDMA_QUEUE_SIZE), "Failed");
     return nullptr;
   }
+  fastForwardForTest(*queue, buffer);
   return buffer;
 }
 
@@ -337,6 +385,7 @@ AnvilLib::~AnvilLib() {
   for (auto& p : sdma_channels_) {
     p.second.clear();
   }
+  queue_pools_.clear();
   CloseKFD();
   hsa_shut_down();
 }
@@ -684,6 +733,67 @@ SdmaQueue* AnvilLib::getSdmaQueue(int srcNode, int dstNode, int idx) {
     return nullptr;
   }
   return it->second[idx].get();
+}
+
+// One pool per GPU, shared by every peer and every comm in the process. Queues go round-robin
+// from the highest engine down, and each engine keeps one queue slot free. An engine KFD refuses
+// (its slots are taken) is skipped from then on.
+int AnvilLib::ensureQueuePool(int srcNode, int count) {
+  std::lock_guard<std::mutex> lock(channels_mutex_);
+  auto& pool = queue_pools_[srcNode];
+  const int before = static_cast<int>(pool.queues.size());
+  if (before >= count) return before;
+  const int numEngines =
+      std::min(32, static_cast<int>(kfdNodeProperty(srcNode, "num_sdma_engines") +
+                                    kfdNodeProperty(srcNode, "num_sdma_xgmi_engines")));
+  const int slots = static_cast<int>(kfdNodeProperty(srcNode, "num_sdma_queues_per_engine"));
+  const int perEngine = slots > 1 ? slots - 1 : 1;
+  const uint32_t hsakmtNode = hsakmtNodeForKfdNode(srcNode);
+  while (static_cast<int>(pool.queues.size()) < count) {
+    int engine = -1;
+    for (int i = 0; i < numEngines && engine < 0; ++i) {
+      const int pos = (pool.cursor + i) % numEngines;
+      const int e = numEngines - 1 - pos;
+      if (!(pool.full & (1u << e)) && pool.onEngine[e] < perEngine) {
+        engine = e;
+        pool.cursor = (pos + 1) % numEngines;
+      }
+    }
+    if (engine < 0) break;
+    HSAKMT_STATUS status = HSAKMT_STATUS_SUCCESS;
+    auto queue = SdmaQueue::tryCreate(hsakmtNode, engine, &status);
+    if (!queue) {
+      pool.full |= 1u << engine;
+      MORI_APP_WARN("SDMA: node {} engine {} has no free queue slot (status {}); the pool skips it",
+                    srcNode, engine, static_cast<int>(status));
+      continue;
+    }
+    pool.onEngine[engine]++;
+    pool.queues.push_back(std::move(queue));
+  }
+  const int size = static_cast<int>(pool.queues.size());
+  if (size > before) {
+    std::string use;
+    for (int e = numEngines - 1; e >= 0; --e) {
+      if (pool.onEngine[e])
+        use += " e" + std::to_string(e) + "x" + std::to_string(pool.onEngine[e]);
+    }
+    MORI_APP_INFO("SDMA: node {} queue pool has {} queues:{}", srcNode, size, use);
+  }
+  if (size < count) {
+    MORI_APP_WARN("SDMA: node {} queue pool holds {} of the {} queues asked for; peers share them",
+                  srcNode, size, count);
+  }
+  return size;
+}
+
+SdmaQueue* AnvilLib::getPoolQueue(int srcNode, int idx) {
+  std::lock_guard<std::mutex> lock(channels_mutex_);
+  auto it = queue_pools_.find(srcNode);
+  if (it == queue_pools_.end() || idx < 0 || idx >= static_cast<int>(it->second.queues.size())) {
+    return nullptr;
+  }
+  return it->second.queues[idx].get();
 }
 
 AnvilLib& AnvilLib::getInstance() {

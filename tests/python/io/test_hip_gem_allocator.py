@@ -224,7 +224,9 @@ def test_rdma_write(engines, pool, src_kind, dst_kind):
         return torch.empty(nbytes, dtype=torch.uint8, device=DEVICE)
 
     src, dst = make(src_kind), make(dst_kind)
-    src.copy_(torch.randint(0, 256, (nbytes,), dtype=torch.uint8, device=DEVICE))
+    # Filled in place, not copied from another tensor: ROCm 10.1 segfaults on a device copy
+    # into a GEM tensor (hsa_amd_pointer_info on a VMM handle imported from a dma-buf).
+    src.random_(0, 256)
     dst.zero_()
     write_and_check(engines, src, dst, nbytes)
 
@@ -234,7 +236,7 @@ def test_rdma_write_into_a_sub_buffer(engines, pool):
     big = gem_empty(pool, 128 * MiB)
     big.zero_()
     src = gem_empty(pool, 16 * MiB)
-    src.copy_(torch.randint(1, 256, (16 * MiB,), dtype=torch.uint8, device=DEVICE))
+    src.random_(1, 256)  # in place, as in test_rdma_write
     dst = big[64 * MiB : 80 * MiB]
     write_and_check(engines, src, dst, 16 * MiB)
     assert int(big[: 64 * MiB].count_nonzero()) == 0

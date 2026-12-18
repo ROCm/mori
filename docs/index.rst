@@ -36,6 +36,8 @@ New to MORI? :doc:`Install it <installation>`, then work through the :doc:`quick
    GEMM + all-gather <fused-gemm-ag>
    All-gather + GEMM <fused-ag-gemm>
    All-to-all + GEMM <fused-a2a-gemm>
+   Dispatch + MoE + combine <fused-mega-moe>
+   Attaching your own GEMM <fused-hooks>
    Tests and benchmarks <fused-tests-and-benchmarks>
 
 .. toctree::
@@ -113,7 +115,7 @@ Components
      - Intra and inter-node dispatch/combine kernels for MoE Expert Parallelism
      - :doc:`MORI-EP-GUIDE` (EPv1 on MORI-SHMEM, EPv2 on MORI-CCO, and how to choose), then :doc:`ep_backends`
    * - **MORI-FUSED**
-     - GEMMs fused with the all-reduce, reduce-scatter, all-to-all or all-gather next to them, overlapping the transfer with the GEMM over the SDMA copy engines; built on MORI-CCO
+     - GEMMs fused with the all-reduce, reduce-scatter, all-to-all or all-gather next to them, and an EP MoE layer with its dispatch and combine in one launch, overlapping the transfer with the GEMM over the SDMA copy engines; built on MORI-CCO
      - :doc:`MORI-CCO-FUSED-OPS-GUIDE`
    * - **MORI-SHMEM**
      - OpenSHMEM-style symmetric memory APIs for GPU memory and RDMA
