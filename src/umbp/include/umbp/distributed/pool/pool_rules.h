@@ -246,10 +246,11 @@ class PoolRules {
   // medium has.  Offers without idle times are returned unchanged.  The keys
   // added are the fast-ageing classes' highest scores whatever class they are
   // of, as many in all as were offered (64 at the least) and on until they
-  // hold `need_bytes`, what the pass still has to free: one fetch gives the
-  // pass its budget, however many small keys that takes.  An offer that scores
-  // below a fast-ageing key left for the next fetch is not returned, unless
-  // the offers are complete.  A key that is leaving (OnLeaving) is neither
+  // hold `need_bytes`, what the pass still has to free, or until 4,096 keys
+  // are handed (kWeighedKeysPerHold): the pass asks again for the rest, from
+  // where this call left off (`resume`).  An offer that scores below a
+  // fast-ageing key left for the next fetch is not returned, unless the
+  // offers are complete.  A key that is leaving (OnLeaving) is neither
   // added nor returned: its bytes are counted already (LeavingBytes), and a
   // pass that met it again on every fetch would spend its time on the keys it
   // has already sent away.  The pass that asked uses all that comes back, in
