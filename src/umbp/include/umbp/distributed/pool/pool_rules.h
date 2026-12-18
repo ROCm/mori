@@ -233,38 +233,17 @@ class PoolRules {
   void ListObjects(uint64_t cursor, uint64_t epoch, size_t max_objects, int64_t slice_ns,
                    PoolObjectPage* page) const;
 
-  // Where ApplyWeights left off in each class's order, for the calls of one pass: the keys
-  // up to there were handed or passed over (leased) and are not looked at again by it.
-  // The cursor moves past a key when it is handed, not when it is evicted: a pass that
-  // gives one tries every key of a fetch before it fetches again (it may stop for good),
-  // or the keys it left untried are behind the cursor and no class's order hands them to
-  // it again (the medium's own window still can).
+  // Last use number examined per class during one pass. Consume a full fetch
+  // before requesting another, since the cursor advances as keys are offered.
   using WeighCursor = std::map<std::pair<size_t, uint32_t>, uint64_t>;
-  // Reorders one medium's eviction offers (coldest first, each with idle_ms)
-  // by idle time x weight, adding keys of fast-ageing classes that sit deeper
-  // than the offered window.  `complete` says the offers are everything the
-  // medium has.  Offers without idle times are returned unchanged.  The keys
-  // added are the fast-ageing classes' highest scores whatever class they are
-  // of, as many in all as were offered (64 at the least) and on until they
-  // hold `need_bytes`, what the pass still has to free, or until 4,096 keys
-  // are handed (kWeighedKeysPerHold): the pass asks again for the rest, from
-  // where this call left off (`resume`).  An offer that scores below a
-  // fast-ageing key left for the next fetch is not returned, unless the
-  // offers are complete.  A key that is leaving (OnLeaving) is neither
-  // added nor returned: its bytes are counted already (LeavingBytes), and a
-  // pass that met it again on every fetch would spend its time on the keys it
-  // has already sent away.  The pass that asked uses all that comes back, in
-  // this order.  The lock is held while the offers are scored and the classes'
-  // orders are read, and released before they are sorted.
-  // `medium_keys`: how many keys the medium holds, where its caller knows.  With every one
-  // of them of a class (as many as the classes' orders hold there), no key the medium did
-  // not offer ages faster than the heaviest slow-ageing class on it, and an offer is kept
-  // against that: a table that slows every key down alike leaves the medium's order as it is
-  // and its window as wide.  Not told, or with keys of no class there, a key outside the
-  // window may age at 1.
-  // `can_leave`: whether the medium would offer a key now.  Asked of every key taken from
-  // a class's order (the medium did not offer those): one it holds a lease on is passed
-  // over, and is not counted towards what the pass was handed.  Not given: none is asked.
+  // Rank offers by idle_ms * weight. Leave untimed offers unchanged.
+  // A complete window includes every eligible key. A partial window can also
+  // draw from class orders, deferring offers below the next class score.
+  // Skip queued demotions already covered by LeavingBytes. The optional
+  // can_leave check filters leased keys from the class orders. medium_keys
+  // lets the cutoff account for a medium containing only classed keys.
+  // Add up to 4,096 class candidates per call. Resume for any remaining
+  // need_bytes. The lock is released between batches and before sorting.
   void ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers,
                     uint64_t need_bytes = 0, uint64_t medium_keys = UINT64_MAX,
                     const std::function<bool(const std::string&)>* can_leave = nullptr,
@@ -273,12 +252,7 @@ class PoolRules {
   uint64_t LeavingBytes(uint32_t backend_id) const;
   // Whether `key` is one of them (so its bytes are in LeavingBytes).  Takes the lock.
   bool IsLeaving(const std::string& key) const;
-  // The same with the pool's lock held already.
-  bool IsLeavingLocked(const std::string& key) const;
-  // The same for a key of no class, which has no record to say it: its demotion off
-  // `backend_id` was queued for `bytes` (OnPlainLeaving), or is over, whatever became of
-  // it (OnPlainLeft).  Until then ApplyWeights passes the key over, LeavingBytes counts
-  // it and IsLeaving answers for it, as for a key of a class.  The pool's lock is held.
+  // Track queued demotions of unclassified keys by name under the pool lock.
   void OnPlainLeaving(const std::string& key, uint32_t backend_id, uint64_t bytes);
   void OnPlainLeft(const std::string& key);
 
@@ -304,7 +278,7 @@ class PoolRules {
   // object of that name is replaced; without a class it is only forgotten.
   void OnStored(PoolPlacedKey* key, ClassId cls, uint32_t backend_id, TierType tier,
                 uint64_t bytes);
-  // `bytes`: what a read takes back, value bytes not pages: of a ranged read, its ranges.
+  // Count payload bytes in the requested ranges, excluding gaps.
   // `served`: the medium this read was answered from; UNKNOWN = where the record says the key is.
   void OnAccess(PoolPlacedKey* key, bool read, uint64_t bytes = 0,
                 TierType served = TierType::UNKNOWN);
@@ -315,9 +289,7 @@ class PoolRules {
   void OnMoved(PoolPlacedKey* key, uint32_t backend_id, TierType tier, TierType from,
                bool promotion, uint64_t bytes, bool for_read = true);
   // The pool now reads the key from another of its copies, on `backend_id`.
-  // Not a move: nothing is counted but where the key is, and for how much: `bytes` is what
-  // THAT medium charges for the copy it holds (0: it does not tell, and the record keeps
-  // what it had).  A key counted on a medium is counted for that medium's bytes.
+  // Update the capacity charge without counting a move. Zero keeps the old charge.
   void OnRepointed(PoolPlacedKey* key, uint32_t backend_id, TierType tier, uint64_t bytes = 0);
   // The key is stored no more: its record is counted as dropped and removed.
   // The pool takes the node out of its table afterwards.
@@ -388,11 +360,8 @@ class PoolRules {
     // amortized O(1).  No order is kept empty.  An order holds no copy of a
     // key: it points at the key's node in the pool's table.
     std::map<uint32_t, PoolKeyOrder> orders;
-    // The class's keys that are leaving a medium (OnLeaving), by the medium, under the
-    // numbers they had in `orders`: taken out of it while their demotion is queued and
-    // put back where they were if it ends without having moved them.  ApplyWeights reads
-    // `orders` alone, so it never steps over the keys a pass has already sent away,
-    // however many they are.
+    // Queued demotions move here so eviction skips them in bulk. Keep the use
+    // number to restore the order if a key stays on the original medium.
     std::map<uint32_t, PoolKeyOrder> leaving;
   };
   struct Pool {

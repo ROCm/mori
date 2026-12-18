@@ -112,10 +112,7 @@ class InstrumentedBackend final : public MediumBackend {
   // Ordering only, not an operation: nothing is freed, so nothing is counted.
   // The eviction that follows is an Evict() call and is measured there.
   void TrackEvictionOrder() override { inner_->TrackEvictionOrder(); }
-  std::vector<Holding> Holdings(const std::vector<std::string>& keys,
-                                uint64_t* used_bytes = nullptr) override {
-    return inner_->Holdings(keys, used_bytes);
-  }
+  Holding GetHolding(const std::string& key) const override { return inner_->GetHolding(key); }
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override {
     return inner_->EvictionCandidates(max_count);
   }

@@ -33,7 +33,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <functional>
 #include <future>
 #include <limits>
 #include <memory>
@@ -180,6 +179,8 @@ class SsdBackendTest : public ::testing::Test {
     std::iota(v.begin(), v.end(), seed);
     return v;
   }
+
+  void CheckCharges(SsdBackend* backend, bool blocks);
 
   uint64_t PagesInUse() {
     return Samples(*backend_, MORI_UMBP_METRIC_BACKEND_MEDIUM_STATE)["staging_pages_in_use"];
@@ -1333,9 +1334,8 @@ TEST_F(SsdBackendExtentTest, KillSwitchRestoresWholeObjectStaging) {
   EXPECT_EQ(DeviceReadBytes() - before, kObject);
 }
 
-// A tier move writes the object into the SSD's file ahead of its commit. The commit's
-// duration (what the latency buckets of the metrics decorator hold) has to carry that write:
-// without it the SSD's write histogram shows only the sealing of the record.
+// A tier move writes the object into the SSD's file ahead of its commit.  The commit's
+// duration, which the metrics decorator's latency buckets hold, has to carry that write.
 TEST_F(SsdBackendTest, ACommitAfterAnInPlaceWriteCarriesTheWriteTime) {
   constexpr uint64_t kObject = 8ull << 20;
   Start(/*staging_pages=*/static_cast<uint32_t>(2 * kObject / kPageSize),
@@ -1393,313 +1393,182 @@ TEST_F(SsdBackendTest, ACommitAfterAnInPlaceWriteCarriesTheWriteTime) {
   ssd->Shutdown();
 }
 
-// ---- What the SSD medium says a key takes (review finding 3) ----
-
-// A tier that charges as a device written in whole blocks does (the SPDK tiers): the value
-// rounded up to 4 KiB, the key nothing.  No SPDK, no device: only the charge is like theirs.
+// Exercise the SPDK tier's accounting without a device. Only allocations matter here.
 class BlockChargingTier final : public TierBackend {
  public:
-  static constexpr uint32_t kBlock = 4096;
-  explicit BlockChargingTier(size_t capacity)
-      : TierBackend(StorageTier::LOCAL_SSD), capacity_(capacity) {}
+  static constexpr size_t kCapacity = 16 * 8192;
+  BlockChargingTier() : TierBackend(StorageTier::LOCAL_SSD) {}
 
-  bool Write(const std::string& key, const void* data, size_t size) override {
-    std::lock_guard<std::mutex> lock(mu_);
-    const auto it = store_.find(key);
-    const size_t before = it == store_.end() ? 0 : Charge(it->second.size());
-    if (used_ - before + Charge(size) > capacity_) return false;
-    store_[key].assign(static_cast<const char*>(data), static_cast<const char*>(data) + size);
-    used_ = used_ - before + Charge(size);
-    return true;
+  uint64_t ChargedBytes(const std::string&, size_t size) const override {
+    return BlockChargedBytes(size, 4096);
   }
-  bool ReadIntoPtr(const std::string& key, uintptr_t dst, size_t size) override {
-    std::lock_guard<std::mutex> lock(mu_);
-    const auto it = store_.find(key);
-    if (it == store_.end() || it->second.size() != size) return false;
-    std::memcpy(reinterpret_cast<void*>(dst), it->second.data(), size);
-    return true;
+  bool Write(const std::string& key, const void*, size_t size) override {
+    std::lock_guard lock(mu_);
+    auto allocation = allocator_->allocate(ChargedBytes(key, size));
+    return allocation && held_.emplace(key, std::move(*allocation)).second;
   }
+  bool ReadIntoPtr(const std::string&, uintptr_t, size_t) override { return false; }
   bool Exists(const std::string& key) const override {
-    std::lock_guard<std::mutex> lock(mu_);
-    return store_.count(key) != 0;
+    std::lock_guard lock(mu_);
+    return held_.count(key) != 0;
   }
   bool Evict(const std::string& key) override {
-    std::lock_guard<std::mutex> lock(mu_);
-    const auto it = store_.find(key);
-    if (it == store_.end()) return false;
-    used_ -= Charge(it->second.size());
-    store_.erase(it);
-    return true;
+    std::lock_guard lock(mu_);
+    return held_.erase(key) != 0;
   }
   std::pair<size_t, size_t> Capacity() const override {
-    std::lock_guard<std::mutex> lock(mu_);
-    return {used_, capacity_};
+    return {allocator_->get_metrics().allocated_size_, kCapacity};
   }
   void Clear() override {
-    std::lock_guard<std::mutex> lock(mu_);
-    store_.clear();
-    used_ = 0;
-  }
-  uint64_t ChargedBytes(const std::string& /*key*/, size_t size) const override {
-    return Charge(size);
+    std::lock_guard lock(mu_);
+    held_.clear();
   }
 
  private:
-  static size_t Charge(size_t size) { return static_cast<size_t>(BlockChargedBytes(size, kBlock)); }
-
   mutable std::mutex mu_;
-  std::unordered_map<std::string, std::string> store_;
-  size_t used_ = 0;
-  size_t capacity_;
+  std::shared_ptr<::umbp::offset_allocator::OffsetAllocator> allocator_ =
+      ::umbp::offset_allocator::OffsetAllocator::createAligned(0, kCapacity, 4096);
+  std::unordered_map<std::string, ::umbp::offset_allocator::OffsetAllocationHandle> held_;
 };
 
+class BlockSsd final : public SsdBackend {
+ public:
+  using SsdBackend::SsdBackend;
+  bool ranked_only = false;
+  std::vector<EvictionOffer> EvictionCandidates(size_t count) override {
+    if (ranked_only) return {};
+    return SsdBackend::EvictionCandidates(count);
+  }
+};
+
+std::unique_ptr<BlockSsd> MakeBlockSsd() {
+  SsdBackend::Config cfg;
+  cfg.page_size = kPageSize;
+  cfg.staging_pages = 8;
+  cfg.ssd.enabled = true;
+  auto manager = std::make_unique<PeerSsdManager>(std::make_unique<BlockChargingTier>());
+  return std::make_unique<BlockSsd>(std::move(cfg), std::move(manager), nullptr);
+}
+
 uint64_t UsedBytesOf(const MediumBackend& backend) {
-  const TierCapacity cap = backend.Capacity();
+  const auto cap = backend.Capacity();
   return cap.total_bytes - cap.available_bytes;
 }
 
-// On a segment file a key takes a record: the prefix (header and key) and the padded value.
-// The medium says that, for a value it is asked about and for a key it holds.
-TEST_F(SsdBackendTest, SaysAKeyTakesARecordOfTheFile) {
-  auto* backend = Start();
-  for (const size_t size : {size_t{1}, size_t{4096}, size_t{4097}, size_t{60000}}) {
+void SsdBackendTest::CheckCharges(SsdBackend* backend, bool blocks) {
+  for (size_t size : {1u, 4096u, 4097u, 60000u}) {
+    SCOPED_TRACE(size);
     const std::string key = "v" + std::to_string(size);
-    const uint64_t before = UsedBytesOf(*backend);
+    const auto before = UsedBytesOf(*backend);
     ASSERT_TRUE(Put(backend, key, Payload(size, 'a')));
-    const uint64_t took = UsedBytesOf(*backend) - before;
-    EXPECT_EQ(took, segment::RecordBytes(key.size(), size));
-    EXPECT_EQ(backend->ChargedBytes(key, size), took) << size;
-    const auto holding = backend->Holdings({key}).front();
+    const auto took = UsedBytesOf(*backend) - before;
+    const auto record = segment::RecordBytes(key.size(), size);
+    EXPECT_EQ(took, blocks ? BlockChargedBytes(size, 4096) : record);
+    if (blocks) EXPECT_NE(took, record);
+    EXPECT_EQ(backend->ChargedBytes(key, size), took);
+    const auto holding = backend->GetHolding(key);
     EXPECT_TRUE(holding.held);
-    EXPECT_EQ(holding.charged_bytes, took) << size;
+    EXPECT_EQ(holding.charged_bytes, took);
   }
-  const auto absent = backend->Holdings({"absent"}).front();
+  const auto absent = backend->GetHolding("absent");
   EXPECT_FALSE(absent.held);
   EXPECT_EQ(absent.charged_bytes, 0u);
 }
 
-// Over a tier that charges whole blocks of the value the medium says that, not a record of a
-// file: a 4,096-byte value takes 4,096 bytes there, where a record is 8,192.
+TEST_F(SsdBackendTest, SaysAKeyTakesARecordOfTheFile) { CheckCharges(Start(), /*blocks=*/false); }
+
 TEST_F(SsdBackendTest, SaysAKeyTakesWhatATierOfWholeBlocksCharges) {
-  SsdBackend::Config cfg;
-  cfg.page_size = kPageSize;
-  cfg.staging_pages = 8;
-  cfg.read_lease_ttl = std::chrono::milliseconds{500};
-  cfg.ssd.enabled = true;  // the manager is handed in: only the switch is read
-  backend_ = std::make_unique<SsdBackend>(
-      std::move(cfg),
-      std::make_unique<PeerSsdManager>(std::make_unique<BlockChargingTier>(64ULL * 1024 * 1024)),
-      nullptr);
+  backend_ = MakeBlockSsd();
   ASSERT_TRUE(backend_->Init(&registrar_));
-  auto* backend = backend_.get();
-  for (const size_t size : {size_t{1}, size_t{4096}, size_t{4097}, size_t{60000}}) {
-    const std::string key = "v" + std::to_string(size);
-    const uint64_t before = UsedBytesOf(*backend);
-    ASSERT_TRUE(Put(backend, key, Payload(size, 'a')));
-    const uint64_t took = UsedBytesOf(*backend) - before;
-    EXPECT_EQ(took, BlockChargedBytes(size, BlockChargingTier::kBlock));
-    EXPECT_EQ(backend->ChargedBytes(key, size), took) << size;
-    EXPECT_NE(took, segment::RecordBytes(key.size(), size)) << "not the file's record";
-    EXPECT_EQ(backend->Holdings({key}).front().charged_bytes, took) << size;
-  }
+  CheckCharges(backend_.get(), /*blocks=*/true);
 }
 
-// ---- What an eviction offer of an SSD counts for ----
-
-// An SSD medium whose own eviction order can be shut, so that a pass can free only the keys
-// a ranking names: whatever goes then went by the ranking's word.
-class ShutOrderSsd final : public SsdBackend {
- public:
-  using SsdBackend::SsdBackend;
-  std::atomic<bool> shut{false};
-  std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override {
-    if (shut.load()) return {};
-    return SsdBackend::EvictionCandidates(max_count);
-  }
-};
-
-// How a pass is given the keys to free.
-enum class Ranked {
-  kNotAtAll,       // the medium's own order
-  kInThePass,      // a ranking asked on the pass
-  kBesideThePass,  // a ranking asked beside it, its answer taken by a later pass
-  kWithheld,       // a ranking that has nothing to name
-  kWithNoSizes,    // a ranking that names keys and no sizes
-};
-
-struct BlockReclaim {
-  bool offers_are_the_charge = false;  // every offer of the medium's own order reads 8,192
-  size_t keys_before_the_answer = 0;   // kBesideThePass: left by a pass while the answer waited
-  size_t keys_left = 0;
-  uint64_t used = 0;
-  uint64_t sent_by_the_ranking = 0;  // LocalEvictionStats().master_keys
-};
-
-// 16 values of 4,097 bytes fill a tier of 4 KiB blocks (8,192 each), and half of it is to
-// be freed.  With a ranking the medium's own order is shut: a key can go only if the
-// ranking named it, so the outcome cannot be the own order's.  The ranking asked beside
-// the pass is held back until a pass has run, then let go; later passes take its answer
-// when it is there, however long that takes (no pass's wait decides the outcome).  It is
-// held for 10 s at the most: one that is not let go by then names nothing and fails the
-// test.  The figures are read once the passes' counters tell of every key that has gone:
-// a pass adds to them as it ends, and the pool's own worker makes passes too.
-BlockReclaim ReclaimHalfOfABlockTier(
-    MemoryRegistrar* registrar, const std::function<bool(SsdBackend*, const std::string&)>& put,
-    Ranked ranked) {
-  constexpr size_t kCapacity = 16 * 8192;
-  BlockReclaim out;
-  SsdBackend::Config cfg;
-  cfg.page_size = kPageSize;
-  cfg.staging_pages = 8;
-  cfg.ssd.enabled = true;  // the manager is handed in: only the switch is read
-  auto owned = std::make_unique<ShutOrderSsd>(
-      std::move(cfg),
-      std::make_unique<PeerSsdManager>(std::make_unique<BlockChargingTier>(kCapacity)), nullptr);
-  EXPECT_TRUE(owned->Init(registrar));
-  ShutOrderSsd* ssd = owned.get();
-  BackendRegistry registry;
-  EXPECT_TRUE(registry.Register("ssd", std::move(owned)));
-  std::promise<void> let_go;
-  const std::shared_future<void> answer_may_come = let_go.get_future().share();
-  // The ranking's own, so that it is there for as long as the pool may ask the ranking.
-  struct Asked {
-    std::atomic<bool> never_let_go{false};
-    std::atomic<bool> answered{false};
-  };
-  const auto asked = std::make_shared<Asked>();
-  PeerPool pool(&registry, MakeSingleBackendPolicy());
-  std::vector<EvictionOffer> named;  // as a ranking names keys: with the value's size
-  for (int i = 0; i < 16; ++i) {
-    const std::string key = "b" + std::to_string(i);
-    EXPECT_TRUE(put(ssd, key));
-    named.push_back(EvictionOffer{key, ranked == Ranked::kWithNoSizes ? 0u : 4097u});
-  }
-  EXPECT_EQ(UsedBytesOf(*ssd), kCapacity);
-  const auto offers = ssd->EvictionCandidates(16);
-  out.offers_are_the_charge = offers.size() == 16;
-  for (const auto& offer : offers) out.offers_are_the_charge &= offer.bytes == 8192;
-  if (ranked != Ranked::kNotAtAll) {
-    ssd->shut = true;
-    pool.SetEvictionCandidateSource(
-        [named, ranked, answer_may_come, asked](
-            TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
-          if (ranked == Ranked::kWithheld) return std::nullopt;
-          // With no sizes one key is a pass's whole budget, and the tier is still over its
-          // watermark: the keys are named to one pass, or the pool's own worker takes
-          // another by the same answer when it next looks (100 ms on).
-          if (ranked == Ranked::kWithNoSizes && asked->answered.exchange(true)) return std::nullopt;
-          if (ranked == Ranked::kBesideThePass &&
-              answer_may_come.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
-            asked->never_let_go.store(true);
-            return std::nullopt;
-          }
-          return named;
-        },
-        /*in_process=*/ranked != Ranked::kBesideThePass);
-  }
-  EXPECT_TRUE(pool.EnableLocalEviction(registry.BackendId(ssd), 0.9, 0.5));
-  pool.RunLocalEvictionOnceForTest();
-  out.keys_before_the_answer = ssd->OwnedKeyCount();
-  let_go.set_value();
-  if (ranked == Ranked::kBesideThePass) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
-    while (ssd->OwnedKeyCount() > 8 && std::chrono::steady_clock::now() < deadline) {
-      pool.RunLocalEvictionOnceForTest();
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-  }
-  // A pass that ends has added to the counters, and passes run one at a time: this one
-  // returns after any that the pool's worker was in (with half the tier free it frees
-  // nothing itself).
-  if (ranked == Ranked::kBesideThePass) pool.RunLocalEvictionOnceForTest();
-  bool told_of_every_key = false;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  do {
-    out.keys_left = ssd->OwnedKeyCount();
-    out.used = UsedBytesOf(*ssd);
-    const LocalEvictionMetrics passes = pool.LocalEvictionStats();
-    out.sent_by_the_ranking = passes.master_keys;
-    told_of_every_key = passes.keys == 16 - out.keys_left;
-    if (!told_of_every_key) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  } while (!told_of_every_key && std::chrono::steady_clock::now() < deadline);
-  EXPECT_TRUE(told_of_every_key) << "the passes' counters did not come to tell of the "
-                                 << 16 - out.keys_left << " keys that went within 5 s: read with "
-                                 << pool.LocalEvictionStats().keys;
-  EXPECT_FALSE(asked->never_let_go.load())
-      << "the ranking asked beside the pass waited 10 s and was not let go";
-  return out;
-}
-
-// A pass frees the bytes in use over the low watermark, in the medium's charge, and adds up
-// the bytes of the offers it takes: an offer has to count for what the medium charges for
-// the key.  The SSD manager's own order offered the value's length (4,097 for 8,192: all 16
-// keys went), and a ranking's offers were rounded up to the staging page (64 KiB: one key
-// was the whole budget, 15 were left).  Eight keys go on each path, and with a ranking they
-// are the eight it named.
+// Each 4,097-byte value costs two blocks. A missing size costs one staging page,
+// the whole 64 KiB reclaim budget. Disable local fallback when testing a ranking.
 TEST_F(SsdBackendTest, OffersAKeyForWhatTheTierCharges) {
-  constexpr uint64_t kHalf = 8 * 8192;
-  const auto put = [this](SsdBackend* ssd, const std::string& key) {
-    return Put(ssd, key, Payload(4097, 's'));
-  };
-  {
-    const BlockReclaim own = ReclaimHalfOfABlockTier(&registrar_, put, Ranked::kNotAtAll);
-    EXPECT_TRUE(own.offers_are_the_charge);
-    EXPECT_EQ(own.keys_left, 8u);
-    EXPECT_EQ(own.used, kHalf);
-    EXPECT_EQ(own.sent_by_the_ranking, 0u);
-  }
-  for (const Ranked ranked : {Ranked::kInThePass, Ranked::kBesideThePass}) {
-    const BlockReclaim r = ReclaimHalfOfABlockTier(&registrar_, put, ranked);
-    SCOPED_TRACE(ranked == Ranked::kInThePass ? "asked on the pass" : "asked beside the pass");
-    EXPECT_EQ(r.keys_left, 8u);
-    EXPECT_EQ(r.used, kHalf);
-    EXPECT_EQ(r.sent_by_the_ranking, 8u) << "the keys did not go by the ranking's word";
-    if (ranked == Ranked::kBesideThePass) {
-      EXPECT_EQ(r.keys_before_the_answer, 16u) << "a key went before the ranking answered";
+  enum Order { Local, Ranked, Deferred, Withheld, Unsized };
+  const struct {
+    Order order;
+    size_t freed;
+    size_t ranked;
+  } cases[] = {{Local, 8, 0}, {Ranked, 8, 8}, {Deferred, 8, 8}, {Withheld, 0, 0}, {Unsized, 1, 1}};
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.order);
+    auto owned = MakeBlockSsd();
+    auto* ssd = owned.get();
+    ASSERT_TRUE(ssd->Init(&registrar_));
+    BackendRegistry registry;
+    ASSERT_TRUE(registry.Register("ssd", std::move(owned)));
+    std::vector<EvictionOffer> named;
+    for (int i = 0; i < 16; ++i) {
+      const std::string key = "b" + std::to_string(i);
+      ASSERT_TRUE(Put(ssd, key, Payload(4097, 's')));
+      named.push_back({key, test.order == Unsized ? 0u : 4097u});
     }
-  }
-  {
-    // The check on the two cases above: with nothing named and the own order shut, nothing
-    // goes.  They did not pass by the medium's own order.
-    const BlockReclaim none = ReclaimHalfOfABlockTier(&registrar_, put, Ranked::kWithheld);
-    EXPECT_EQ(none.keys_left, 16u);
-    EXPECT_EQ(none.used, 2 * kHalf);
-    EXPECT_EQ(none.sent_by_the_ranking, 0u);
-  }
-  {
-    // Unchanged: a key the ranking gives no size for counts as one page of the medium, which
-    // for an SSD is its staging page.  One key is the whole budget here.
-    const BlockReclaim blind = ReclaimHalfOfABlockTier(&registrar_, put, Ranked::kWithNoSizes);
-    EXPECT_EQ(blind.keys_left, 15u);
-    EXPECT_EQ(blind.sent_by_the_ranking, 1u);
+    ASSERT_EQ(UsedBytesOf(*ssd), BlockChargingTier::kCapacity);
+    const auto offers = ssd->EvictionCandidates(16);
+    ASSERT_EQ(offers.size(), 16u);
+    for (const auto& offer : offers) EXPECT_EQ(offer.bytes, 8192u);
+
+    std::promise<void> release;
+    auto ready = release.get_future().share();
+    std::atomic<bool> answered{false};
+    PeerPool pool(&registry, MakeSingleBackendPolicy());
+    if (test.order != Local) {
+      ssd->ranked_only = true;
+      pool.SetEvictionCandidateSource(
+          [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+            if (test.order == Withheld) return std::nullopt;
+            // Keep a second worker pass from consuming another unsized answer.
+            if (test.order == Unsized && answered.exchange(true)) return std::nullopt;
+            if (test.order == Deferred &&
+                ready.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+              ADD_FAILURE() << "Timed out waiting to release the ranking";
+              return std::nullopt;
+            }
+            return named;
+          },
+          /*in_process=*/test.order != Deferred);
+    }
+    ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(ssd), 0.9, 0.5));
+    pool.RunLocalEvictionOnceForTest();
+    if (test.order == Deferred) {
+      EXPECT_EQ(ssd->OwnedKeyCount(), 16u);
+      release.set_value();
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+      while (ssd->OwnedKeyCount() == 16 && std::chrono::steady_clock::now() < deadline) {
+        pool.RunLocalEvictionOnceForTest();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      // Passes are serialized. Wait for any worker pass to publish its counters.
+      pool.RunLocalEvictionOnceForTest();
+    }
+    EXPECT_EQ(ssd->OwnedKeyCount(), 16 - test.freed);
+    EXPECT_EQ(UsedBytesOf(*ssd), (16 - test.freed) * 8192);
+    EXPECT_EQ(pool.LocalEvictionStats().keys, test.freed);
+    EXPECT_EQ(pool.LocalEvictionStats().master_keys, test.ranked);
   }
 }
 
-// The SPDK tiers ask their allocator for the value in whole device blocks (SpdkSsdTier::AlignUp
-// is BlockChargedBytes, and the proxy's client reads the block size the daemon publishes), and
-// the allocator's allocated bytes, which are those tiers' used bytes, move by what was asked.
-// The real allocator, no device and no daemon: the arithmetic only.
 TEST(SsdBackendCharge, TheBlockChargeIsWhatTheOffsetAllocatorCounts) {
-  for (const uint32_t block : {512u, 4096u}) {
+  for (uint32_t block : {512u, 4096u}) {
     auto allocator = ::umbp::offset_allocator::OffsetAllocator::createAligned(0, 1ULL << 30, block);
     ASSERT_NE(allocator, nullptr);
     std::vector<::umbp::offset_allocator::OffsetAllocationHandle> held;
-    for (const uint64_t size :
-         {uint64_t{1}, uint64_t{511}, uint64_t{512}, uint64_t{513}, uint64_t{4095}, uint64_t{4096},
-          uint64_t{4097}, uint64_t{120000}, (uint64_t{2} << 20) + 1}) {
+    for (uint64_t size : {1u, 511u, 512u, 513u, 4095u, 4096u, 4097u, 120000u, (2u << 20) + 1}) {
+      SCOPED_TRACE(size);
       const uint64_t charge = BlockChargedBytes(size, block);
-      EXPECT_EQ(charge % block, 0u) << size;
+      EXPECT_EQ(charge % block, 0u);
       EXPECT_GE(charge, size);
       EXPECT_LT(charge, size + block);
       const uint64_t before = allocator->get_metrics().allocated_size_;
       auto handle = allocator->allocate(charge);
-      ASSERT_TRUE(handle.has_value()) << size;
-      EXPECT_EQ(allocator->get_metrics().allocated_size_ - before, charge)
-          << "block " << block << ", value " << size;
+      ASSERT_TRUE(handle.has_value());
+      EXPECT_EQ(allocator->get_metrics().allocated_size_ - before, charge);
       held.push_back(std::move(*handle));
     }
   }
-  EXPECT_EQ(BlockChargedBytes(4096, 0), 4096u) << "no block: the value's own bytes";
+  EXPECT_EQ(BlockChargedBytes(4096, 0), 4096u);
 }
 
 }  // namespace

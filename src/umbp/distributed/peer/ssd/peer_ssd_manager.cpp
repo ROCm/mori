@@ -392,9 +392,7 @@ std::vector<EvictionOffer> PeerSsdManager::EvictionCandidates(size_t max_count) 
     if (evicting_.count(key) != 0) continue;
     auto owned_it = owned_.find(key);
     if (owned_it == owned_.end()) continue;  // defensive; lru_/owned_ stay in sync
-    // What the tier charges for the key, as a hint above is what the tier reclaims: a pass
-    // sets its offers against the tier's used bytes, and a value's own length is less than
-    // the blocks it takes.  A size that is not known (0) is offered as it was.
+    // Report the charge the tier will reclaim. Zero means unknown size.
     const uint64_t size = owned_it->second.size;
     candidates.push_back(EvictionOffer{key, size == 0 ? 0 : ChargedBytes(key, size)});
   }

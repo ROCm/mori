@@ -1796,9 +1796,7 @@ void PoolClient::ResolveLocalBatch(const std::vector<std::string>& keys,
   // consume a file ref, and this resolve never leaves the process, so ask for
   // one whenever the caller can say where the bytes land.
   const bool want_file_refs = static_cast<bool>(dst_is_device);
-  // Whether the reader of batch entry j reads through a file ref.  Asked once for a key:
-  // by the pool, which does not count a file ref its reader cannot use as a read of the
-  // key's class (the resolve of the pages below is that read), and by the pass below.
+  // Cache the destination check for both class accounting and the restage pass.
   std::vector<int8_t> to_device;
   const std::function<bool(size_t)> reads_file_ref = [&](size_t j) {
     if (to_device.empty()) to_device.assign(candidates.size(), -1);

@@ -36,9 +36,7 @@
 namespace mori::umbp {
 namespace {
 
-// The keys ApplyWeights looks up or collects in one hold of the pool's lock.  A window that
-// grew to half the medium, or an overage of the whole band, is worked off in holds of this
-// many, with the lock free in between for the puts and the worker that moves keys.
+// Limit work per lock hold so puts and transitions can proceed between batches.
 constexpr size_t kWeighedKeysPerHold = 4096;
 
 using google::protobuf::Struct;
@@ -233,8 +231,6 @@ PoolRules::Class& PoolRules::ClassOfLocked(const PoolRuleRecord& record) {
 }
 
 void PoolRules::UnlinkLocked(Class* cls, PoolPlacedKey* key) {
-  // A stored key of a class is in the class's order on the medium its node names,
-  // or among the keys that are leaving that medium.
   const PoolRuleRecord& record = RecordAt(key->second.record);
   auto& held = record.leaving ? cls->leaving : cls->orders;
   auto order = held.find(key->second.backend_id);
@@ -260,7 +256,6 @@ void PoolRules::RelinkLocked(Class* cls, PoolPlacedKey* key, PoolKeyOrder* targe
 
 void PoolRules::LeftLocked(PoolRuleRecord* record, uint32_t backend_id) {
   if (!record->leaving) return;
-  // Back into the class's order on that medium, where its number puts it.
   Class& cls = ClassOfLocked(*record);
   auto source = cls.leaving.find(backend_id);
   assert(source != cls.leaving.end());
@@ -282,11 +277,7 @@ void PoolRules::OnLeaving(PoolPlacedKey* key, bool leaving) {
     // Out of the class's order while it is on its way: ApplyWeights reads the orders.
     Class& cls = ClassOfLocked(record);
     const uint32_t backend_id = key->second.backend_id;
-    auto source = cls.orders.find(backend_id);
-    assert(source != cls.orders.end());
-    PoolKeyOrder& target = cls.leaving[backend_id];
-    record.place = target.insert(target.end(), source->second.extract(record.place));
-    if (source->second.empty()) cls.orders.erase(source);
+    RelinkLocked(&cls, key, &cls.leaving[backend_id]);
     record.leaving = true;
     leaving_bytes_[backend_id] += record.bytes;
   }
@@ -312,10 +303,6 @@ void PoolRules::OnPlainLeft(const std::string& key) {
 
 bool PoolRules::IsLeaving(const std::string& key) const {
   std::lock_guard<std::mutex> lock(*lock_);
-  return IsLeavingLocked(key);
-}
-
-bool PoolRules::IsLeavingLocked(const std::string& key) const {
   const auto it = keys_->find(key);
   if (it != keys_->end() && it->second.record != 0) return RecordAt(it->second.record).leaving;
   return plain_leaving_.count(key) != 0;
@@ -353,8 +340,7 @@ PoolRules::OrdersForTest() const {
   std::map<std::tuple<std::string, uint32_t, uint32_t>, std::vector<std::string>> orders;
   for (const auto& pool : pools_) {
     for (const auto& [tag, cls] : pool.classes) {
-      // Every key of the class on the medium by its last use, the ones that are leaving
-      // among them where their numbers put them.
+      // Expose the full class order, including keys in flight.
       std::map<uint32_t, PoolKeyOrder> all = cls.orders;
       for (const auto& [backend_id, order] : cls.leaving) {
         all[backend_id].insert(order.begin(), order.end());
@@ -718,10 +704,8 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
   for (const auto& offer : *offers) {
     if (offer.idle_ms < 0) return;  // this medium keeps no idle times: its order stands
   }
-  // Every record this looks at is a visit: an offer of the window, a class, a key of a
-  // class's order.  kWeighedKeysPerHold of them to a hold of the pool's lock; then the lock
-  // is let go and taken again, and nothing below keeps an iterator across that: a class
-  // is found again by its pool and tag, and its next key by the number of the one before.
+  // Count every window offer, pool, class and key. After unlocking, resume by
+  // pool, tag and use number. Iterators may be invalid.
   std::unique_lock<std::mutex> lock(*lock_);
   uint64_t visits = 0;
   const auto visit = [&] {
@@ -732,7 +716,6 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
     lock.unlock();
     lock.lock();
   };
-  // Every class once, whatever is added or goes while the lock is free in between.
   const auto each_class = [&](const auto& fn) {
     size_t pool = 0;
     uint32_t after = 0;
@@ -752,14 +735,9 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
       visit();
     }
   };
-  // Everything the medium did not offer is at most this idle, so a key outside
-  // the window that ages no faster than `slowest_outside` cannot outrank a
-  // candidate scoring above the cut.  (The classes that age faster than 1 are
-  // collected from their own orders below.)  A key of no class ages at 1; with
-  // every key of the medium of a class, the heaviest of the classes that age at
-  // 1 or slower and hold keys there.  A table that slows every key alike then
-  // keeps every offer: scored against 1, a window of keys of one age kept none
-  // of them and doubled until it held the keys half as idle, half the medium.
+  // Unclassified keys have weight 1. If all keys belong to classes, use the
+  // largest weight at or below 1 for the cutoff. Otherwise a uniformly slow
+  // class can force the window to grow across half the medium.
   double slowest_outside = 1.0;
   if (!complete && medium_keys != UINT64_MAX) {
     uint64_t classed = 0;
@@ -786,36 +764,24 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
   // Keys of fast-ageing classes that a complete window offered itself.
   std::unordered_set<std::string> offered_fast;
   const int64_t now = clock_();
-  // The window's offers.  A key that changes between two holds is one the pass's own
-  // evict call settles, as it does for what changes after this returns.
+  // Evict rechecks any key that changes between lock holds.
   offers_weighed_ += offers->size();
   for (auto& offer : *offers) {
     auto it = keys_->find(offer.key);
     const bool classed = it != keys_->end() && it->second.record != 0;
     const double weight = it == keys_->end() ? 1.0 : Weight(*it);
     const bool here = it != keys_->end() && it->second.backend_id == backend_id;
-    // On its way out of this medium already, and counted as such: a key of a class by
-    // its record, a key of no class by the pool's word (OnPlainLeaving).
     const bool leaving = classed ? here && RecordAt(it->second.record).leaving
                                  : !plain_leaving_.empty() && plain_leaving_.count(offer.key) != 0;
-    // Fast-ageing classes are collected from their own orders below.  An order
-    // holds the keys the pool reads from this medium; a copy this medium holds of
-    // a key read from another one (left by a promotion by copy, or waiting to be
-    // freed) is in no order here, so its offer stays, scored with the weight.
-    // Not so where the medium offered all it has: its offers are every key that
-    // can leave, and they leave the leased ones out, which a class's order does
-    // not.  Taken from the orders alone, a class whose coldest keys are leased
-    // handed the pass only keys it could not evict.  Its offers stay, and the
-    // orders do not add them a second time.
+    // For partial windows, get high-weight keys from their class orders.
+    // Keep secondary copies and complete-window offers. The latter exclude
+    // leased keys that would otherwise block eviction.
     const bool from_order = !leaving && weight > 1.0 && here && !complete;
     double idle_ms = static_cast<double>(offer.idle_ms);
     if (!leaving && weight > 1.0 && here && complete) {
       offered_fast.insert(offer.key);
-      // The medium's idle time starts again when a key arrives by a move; a
-      // class's order goes by the key's own last use, which a move keeps.  The
-      // offer says the key can leave; how idle it is, its record says, as for
-      // the keys the orders add below and for a window that is not complete:
-      // the same number, scored before it is cut to whole milliseconds.
+      // Use the class timestamp for both paths. Moving a key resets its
+      // medium idle time but preserves the last access in the class record.
       idle_ms = static_cast<double>(now - RecordAt(it->second.record).last_ns) / 1e6;
       offer.idle_ms = static_cast<int64_t>(idle_ms);
     }
@@ -823,12 +789,8 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
     if (!leaving && !from_order && score >= cut) scored.emplace_back(score, std::move(offer));
     visit();
   }
-  // The fast-ageing classes' keys on this medium, the highest scores first
-  // whatever class they are of.  A class's order is coldest first, so its
-  // next key is its best: the best of the classes' next keys is taken until
-  // `limit` are.  (So many of EACH class would take as many keys of a small
-  // class as of a large one, and the large one, however heavy its weight,
-  // would be the one that stays.)  The keys that are leaving are in no order.
+  // Merge the high-weight classes by score using one heap entry per class.
+  // Each entry owns its key so it survives a lock release.
   struct Next {
     double score;
     double idle_ms;
@@ -847,8 +809,7 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
     if (cls == pools_[pool].classes.end()) return;
     const auto order = cls->second.orders.find(backend_id);
     if (order == cls->second.orders.end()) return;
-    // From where this pass left off in the class's order, where it has been there: the
-    // keys before that were handed or passed over by an earlier call of the pass.
+    // Resume after the last key examined in this pass.
     const uint64_t* from = after;
     if (resume != nullptr) {
       const auto left_at = resume->find({pool, tag});
@@ -873,13 +834,8 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
   });
   const size_t of_window = scored.size();
   uint64_t taken_bytes = 0;
-  // A key the medium would not offer now (a lookup has leased it) is passed over and not
-  // counted as handed: evicted it frees nothing, and demoted it is copied below and stays.
-  // At most kWeighedKeysPerHold keys are HANDED in one call: the pass asks again for the
-  // rest.  The keys passed over are not counted against that: a call that stopped after so
-  // many of them, with one key taken, was asked again and walked the same leased keys for
-  // every key it handed.  They are looked at in bounded holds like every other record
-  // (visit), so the lock is no longer held for them; a call costs what is passed over once.
+  // A leased key advances the cursor and counts against the lock budget.
+  // Only keys offered for eviction count toward the batch size.
   size_t taken = 0;
   while (taken < kWeighedKeysPerHold && (taken < limit || taken_bytes < need_bytes) &&
          !heads.empty()) {
@@ -896,16 +852,11 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
     scored.emplace_back(best.score, EvictionOffer{std::move(best.key), best.bytes,
                                                   static_cast<int64_t>(best.idle_ms)});
   }
-  // The pass uses the whole of what it is handed.  A key of the window that
-  // scores below a fast-ageing key left for the next fetch waits for it: it
-  // is not handed now.  Not so where the medium offered all it has: there
-  // nothing wider can be asked for, and the keys left behind may be ones a
-  // lookup has leased, which must not keep the others from leaving.
+  // Defer lower-scoring offers until the next fetch unless the window is complete.
   const bool held_back = !complete && !heads.empty();
   const double left = held_back ? heads.front().score : 0.0;  // the best of what was not taken
   most_weighed_in_a_hold_ = std::max(most_weighed_in_a_hold_, visits);
   lock.unlock();
-  // The lock is free: what was collected is this call's own.
   if (held_back) {
     scored.erase(std::remove_if(scored.begin(), scored.begin() + of_window,
                                 [left](const auto& entry) { return entry.first < left; }),

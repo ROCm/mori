@@ -158,8 +158,7 @@ class SsdBackend : public MediumBackend {
   // SPDK device the value in whole blocks.
   uint64_t ChargedBytes(const std::string& key, uint64_t bytes) const override;
   // As the default, and with what each held key takes: the charge of its stored size.
-  std::vector<Holding> Holdings(const std::vector<std::string>& keys,
-                                uint64_t* used_bytes = nullptr) override;
+  Holding GetHolding(const std::string& key) const override;
   std::vector<BufferMemoryDescBytes> AllBufferDescs() const override;
 
   size_t BufferCount() const override { return buffer_ref_.Valid() ? 1 : 0; }

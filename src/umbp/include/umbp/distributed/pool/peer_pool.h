@@ -134,8 +134,7 @@ struct PoolEvictRequest {
   std::string key;
   TierType tier = TierType::UNKNOWN;                    // UNKNOWN: the medium holding the placement
   uint32_t backend_id = BackendRegistry::kMaxBackends;  // overrides tier when set
-  // What the medium charges for the key, where the caller was offered that: lets a key
-  // of no class be counted as leaving while its demotion is queued.
+  // Capacity charge for queued demotions of unclassified keys.
   uint64_t bytes = 0;
 };
 
@@ -200,10 +199,9 @@ class PeerPool {
   std::vector<bool> BatchAbort(const std::vector<PoolSlotRef>& slots);
   // `reader` and `extents` (parallel to `keys`, or null) are passed to every
   // backend asked (see MediumBackend::BatchResolve).
-  // `reads_file_ref` (or null): whether the reader of keys[i] can read through a file ref.
-  // Asked of a hit that is one, outside operation_mutex_, while holding lifecycle_mutex_
-  // shared (so it must not clear the pool).  A reader that cannot asks again for pages, and
-  // that resolve is its read: this one is not counted for the key's class.
+  // Optional reads_file_ref(i) runs outside operation_mutex_ while holding
+  // lifecycle_mutex_ shared. It must never clear the pool. For a host fallback,
+  // only the resolve that supplies the pages counts as a class read.
   std::vector<PoolResolvedEntry> BatchResolve(
       const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
       ResolveReader reader = ResolveReader::kRemote,
@@ -284,8 +282,7 @@ class PeerPool {
   }
   // Test seam: one synchronous pass.  Returns keys dropped or queued.
   size_t RunLocalEvictionOnceForTest() { return LocalEvictionPass(); }
-  // Test seam: no transition is queued or running (a job whose key was unbound is still
-  // work for the worker, which takes it off the queue and does nothing with it).
+  // Test seam includes stale jobs waiting for the worker to discard them.
   bool TransitionsIdleForTest() {
     std::lock_guard<std::mutex> lock(transition_mutex_);
     return queued_transition_keys_.empty() && transition_queue_.empty() && !transition_running_;
@@ -381,8 +378,7 @@ class PeerPool {
     // A promotion made for a read in progress (PromoteForRead), which pool rules count
     // where the key was; false for a copy made ahead of any read (Prefetch).
     bool for_read = false;
-    // What binds a queued job to the placement it was made for (queued_transition_keys_),
-    // kept across its retries.  0: a job that was never queued (a promotion run in place).
+    // Retries keep this token. Inline promotions have token zero.
     uint64_t token = 0;
   };
 
@@ -396,12 +392,9 @@ class PeerPool {
   // False if the key already has a job or the worker is stopping.
   bool EnqueueTransition(TransitionJob job);
   bool TransitionQueued(const std::string& key);  // queued or running
-  // Whether `job` is still the key's job: the placement it was made for has not ended.
-  // A job that is not does nothing more, whatever it finds under the key's name.
+  // True for an inline promotion or a job still bound to its original placement.
   bool TransitionCurrent(const TransitionJob& job);
-  // The placement of `key` has ended (the key was dropped, discarded or forgotten, or a
-  // new object was committed under its name): its job, if it has one, is its job no more.
-  // operation_mutex_ is held.
+  // Invalidate pending work before removing or replacing a key. Requires operation_mutex_.
   void UnbindTransitionLocked(const std::string& key);
   void TransitionWorkerLoop();
   void StopTransitionWorker();
@@ -544,13 +537,8 @@ class PeerPool {
   std::mutex transition_mutex_;
   std::condition_variable transition_cv_;
   std::deque<TransitionJob> transition_queue_;
-  // Key -> its one job, queued or running: the job's token and the tier it works for.  A
-  // job acts for a key only while the key is bound to the job's own token here: the name
-  // alone is not enough, because a key can be discarded and the same name committed again
-  // while its job waits, and that job was made for the object that is gone.  The binding
-  // ends with the placement (UnbindTransitionLocked), with everything (ClearLocal), or when
-  // the worker is done with the job; the job itself stays in the queue until the worker
-  // takes it off and finds it is not current.
+  // A key can be reused while its previous transition is queued or running.
+  // Only the job whose token matches the current binding may act on that placement.
   struct TransitionBinding {
     uint64_t token = 0;
     LogicalTierGraph::TierIndex tier = 0;
@@ -559,12 +547,8 @@ class PeerPool {
   TransitionBindings queued_transition_keys_;
   uint64_t transition_tokens_ = 0;   // the last token given out; guarded by transition_mutex_
   bool transition_running_ = false;  // the worker has a job off the queue
-  // The bindings, by source tier: the work outstanding for each.  A tier that already has
-  // work queued needs no rescan, which is what keeps repeated commits off the placement
-  // map.  It is a count of the bindings and of nothing else: it goes up where one is made
-  // (EnqueueTransition) and down where one ends (EndBindingLocked), so a job whose binding
-  // ended, wherever it is (in the queue, in its copy, asleep before a retry), counts for
-  // nothing and takes nothing off.
+  // Count live bindings per source tier to avoid redundant scans. A stale job
+  // can remain queued after its binding and count have been removed.
   std::vector<size_t> queued_by_tier_;
   // The binding at `bound` ends; transition_mutex_ is held.
   void EndBindingLocked(TransitionBindings::iterator bound);

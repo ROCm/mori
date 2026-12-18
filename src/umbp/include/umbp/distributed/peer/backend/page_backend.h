@@ -323,9 +323,7 @@ class PageBackend : public MediumBackend {
   // TrackEvictionOrder().  Candidates skip what Evict() would refuse.
   void TrackEvictionOrder() override;
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override;
-  // Under one hold of the backend's lock: the keys and the bytes in use are of one moment.
-  std::vector<Holding> Holdings(const std::vector<std::string>& keys,
-                                uint64_t* used_bytes = nullptr) override;
+  Holding GetHolding(const std::string& key) const override;
 
   // Moves held keys to the recent end of the order, as a read would, without
   // the read's lease.  0 until TrackEvictionOrder().

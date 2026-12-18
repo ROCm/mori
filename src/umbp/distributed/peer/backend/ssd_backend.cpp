@@ -1075,15 +1075,13 @@ uint64_t SsdBackend::ChargedBytes(const std::string& key, uint64_t bytes) const 
   return ssd_ == nullptr ? bytes : ssd_->ChargedBytes(key, bytes);
 }
 
-std::vector<MediumBackend::Holding> SsdBackend::Holdings(const std::vector<std::string>& keys,
-                                                         uint64_t* used_bytes) {
-  std::vector<Holding> out = MediumBackend::Holdings(keys, used_bytes);
-  if (ssd_ == nullptr) return out;
-  const std::vector<uint64_t> sizes = ssd_->SizesOf(keys);
-  for (size_t i = 0; i < out.size() && i < sizes.size(); ++i) {
-    if (out[i].held && sizes[i] != 0) out[i].charged_bytes = ChargedBytes(keys[i], sizes[i]);
+MediumBackend::Holding SsdBackend::GetHolding(const std::string& key) const {
+  Holding result = MediumBackend::GetHolding(key);
+  if (result.held) {
+    const uint64_t bytes = ssd_->SizeOf(key);
+    if (bytes != 0) result.charged_bytes = ChargedBytes(key, bytes);
   }
-  return out;
+  return result;
 }
 
 std::vector<EvictionOffer> SsdBackend::EvictionCandidates(size_t max_count) {

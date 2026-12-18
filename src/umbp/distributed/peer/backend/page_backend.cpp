@@ -933,25 +933,12 @@ std::vector<EvictionOffer> PageBackend::EvictionCandidates(size_t max_count) {
   return out;
 }
 
-std::vector<MediumBackend::Holding> PageBackend::Holdings(const std::vector<std::string>& keys,
-                                                          uint64_t* used_bytes) {
-  std::vector<Holding> out(keys.size());
+MediumBackend::Holding PageBackend::GetHolding(const std::string& key) const {
   std::shared_lock<std::shared_mutex> lock(mutex_);
-  const auto now = std::chrono::steady_clock::now();
-  for (size_t i = 0; i < keys.size(); ++i) {
-    const auto it = owned_.find(keys[i]);
-    if (it == owned_.end()) continue;
-    out[i].held = true;
-    out[i].evictable = !HasActiveReadLeaseLocked(it->second, now);
-    // Whole pages, as Capacity() counts them.
-    out[i].charged_bytes = static_cast<uint64_t>(it->second.pages.size()) * page_size_;
-  }
-  if (used_bytes != nullptr) {
-    const uint64_t total = allocator_ ? allocator_->TotalBytes() : 0;
-    const uint64_t available = allocator_ ? allocator_->AvailableBytes() : 0;
-    *used_bytes = total > available ? total - available : 0;
-  }
-  return out;
+  const auto it = owned_.find(key);
+  if (it == owned_.end()) return {};
+  const bool leased = HasActiveReadLeaseLocked(it->second, std::chrono::steady_clock::now());
+  return {true, !leased, static_cast<uint64_t>(it->second.pages.size()) * page_size_};
 }
 
 size_t PageBackend::Touch(const std::vector<std::string>& keys) {
