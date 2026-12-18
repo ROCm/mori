@@ -437,6 +437,12 @@ void RdmaManager::RemoveEndpoints(const SnapshotVector& runtimes) {
   endpointsEpoch_.fetch_add(1, std::memory_order_release);
 }
 
+application::RdmaMemoryRegion RdmaManager::RegisterLocalBuffer(int devId, void* buf, size_t size) {
+  std::unique_lock<std::shared_mutex> lock(mu);
+  assert(devId >= 0 && devId < static_cast<int>(deviceCtxs.size()) && deviceCtxs[devId] != nullptr);
+  return deviceCtxs[devId]->RegisterRdmaMemoryRegionAuto(buf, size);
+}
+
 void RdmaManager::DeregisterLocalBuffer(int devId, void* buf) {
   std::unique_lock<std::shared_mutex> lock(mu);
   if (devId >= 0 && devId < static_cast<int>(deviceCtxs.size()) && deviceCtxs[devId] != nullptr) {
@@ -1083,15 +1089,12 @@ void NotifManager::RegisterEndpoint(const std::shared_ptr<EndpointRuntime>& rt) 
 
   registeredRuntimes_[rt->id] = rt;
 
-  application::RdmaDeviceContext* devCtx = rdma->GetRdmaDeviceContext(rt->ep.ldevId);
-  assert(devCtx);
-
   void* buf;
   SYSCALL_RETURN_ZERO(
       posix_memalign(reinterpret_cast<void**>(&buf), PAGESIZE,
                      static_cast<size_t>(config.notifPerQp) * sizeof(NotifMessage)));
   application::RdmaMemoryRegion mr =
-      devCtx->RegisterRdmaMemoryRegionAuto(buf, config.notifPerQp * sizeof(NotifMessage));
+      rdma->RegisterLocalBuffer(rt->ep.ldevId, buf, config.notifPerQp * sizeof(NotifMessage));
 
   auto notifIt = notifCtxById_.insert({rt->id, {mr, buf}}).first;
   // Publish the (rehash-stable, node-based map) context pointer so the poll loop
@@ -1638,20 +1641,20 @@ void ControlPlaneServer::SendUnfenced(const CutNotice& notice) noexcept {
 }
 
 void ControlPlaneServer::RegisterMemory(MemoryDesc& desc) {
-  std::lock_guard<std::mutex> lock(mu);
+  std::lock_guard<std::mutex> lock(memsMu);
   mems[desc.id] = desc;
 }
 
 void ControlPlaneServer::DeregisterMemory(const MemoryDesc& desc) {
-  std::lock_guard<std::mutex> lock(mu);
+  std::lock_guard<std::mutex> lock(memsMu);
   mems.erase(desc.id);
 }
 
 std::optional<application::RdmaMemoryRegion> ControlPlaneServer::LocalMemoryRegion(
     int devId, MemoryUniqueId id) {
-  // Under mu: DeregisterMemory erases `mems` before it drops the MR, so an MR registered
+  // Under memsMu: DeregisterMemory erases `mems` before it drops the MR, so an MR registered
   // here is dropped with it.
-  std::lock_guard<std::mutex> lock(mu);
+  std::lock_guard<std::mutex> lock(memsMu);
   auto it = mems.find(id);
   if (it == mems.end()) return std::nullopt;
   auto mr = rdma->GetLocalMemory(devId, id);

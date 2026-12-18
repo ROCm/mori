@@ -103,8 +103,9 @@ class RdmaManager {
   // Takes endpoints out of endpointsById_, so the poll loop and the async event handler no
   // longer see them, ahead of their destruction.
   void RemoveEndpoints(const SnapshotVector& runtimes);
-  // Deregisters a buffer this engine registered for itself on `devId`, under the same lock
+  // Register and deregister a buffer this engine uses itself on `devId`, under the same lock
   // as user memory, so the two never touch the device's region table at once.
+  application::RdmaMemoryRegion RegisterLocalBuffer(int devId, void* buf, size_t size);
   void DeregisterLocalBuffer(int devId, void* buf);
 
   // Remote memory management APIs
@@ -423,6 +424,8 @@ class ControlPlaneServer {
   RdmaManager* rdma{nullptr};
   NotifManager* notif{nullptr};
   std::unordered_map<EngineKey, EngineDesc> engines;
+  // Not under `mu`: LocalMemoryRegion holds it through an ibv_reg_mr, and transfers take `mu`.
+  std::mutex memsMu;
   std::unordered_map<MemoryUniqueId, MemoryDesc> mems;
   std::function<void(const EngineKey&, const CutConnections&)> onUnfenced;
 

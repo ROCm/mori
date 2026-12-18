@@ -26,6 +26,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -34,6 +35,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "mori/io/env.hpp"
 #include "mori/io/logging.hpp"
@@ -240,6 +242,18 @@ IOEngine::~IOEngine() {
 
 void IOEngine::CreateBackend(BackendType type, const BackendConfig& beConfig) {
   std::unique_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  std::vector<BackendType> existing;
+  for (const auto& it : backends) existing.push_back(it.first);
+  CreateBackendLocked(type, beConfig);
+  // Memory registered before this call goes to the backends it added (an RDMA backend may
+  // add XGMI too), as RegisterMemory gives later memory to every backend.
+  for (auto& it : backends) {
+    if (std::find(existing.begin(), existing.end(), it.first) != existing.end()) continue;
+    for (auto& mem : mems_) it.second->RegisterMemory(mem.second);
+  }
+}
+
+void IOEngine::CreateBackendLocked(BackendType type, const BackendConfig& beConfig) {
   if (sim::IsEnabled()) {
     CreateSimBackend(type, beConfig);
     return;
@@ -675,6 +689,10 @@ MemoryDesc IOEngine::RegisterMemory(void* data, size_t size, int device, MemoryL
   for (auto& it : backends) {
     it.second->RegisterMemory(memDesc);
   }
+  {
+    std::lock_guard<std::mutex> lock(memsMu_);
+    mems_[memDesc.id] = memDesc;
+  }
   MORI_IO_TRACE("Register memory address {} size {} device {} loc {} with id {}", data, size,
                 device, static_cast<uint32_t>(loc), memDesc.id);
   return memDesc;
@@ -684,6 +702,10 @@ void IOEngine::DeregisterMemory(const MemoryDesc& desc) {
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     it.second->DeregisterMemory(desc);
+  }
+  {
+    std::lock_guard<std::mutex> lock(memsMu_);
+    mems_.erase(desc.id);
   }
   MORI_IO_TRACE("Deregister memory {} at address {}", desc.id, desc.data);
 }

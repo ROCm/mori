@@ -95,6 +95,7 @@ class IOEngine {
   void RegisterRemoteEngine(const EngineDesc&);
   void DeregisterRemoteEngine(const EngineDesc&);
 
+  // Every backend gets the memory, ones created later included.
   MemoryDesc RegisterMemory(void* data, size_t size, int device, MemoryLocationType loc);
   void DeregisterMemory(const MemoryDesc& desc);
 
@@ -182,6 +183,8 @@ class IOEngine {
   };
 
   Backend* SelectBackend(const MemoryDesc& local, const MemoryDesc& remote);
+  // CreateBackend with backendsMu_ held exclusive.
+  void CreateBackendLocked(BackendType type, const BackendConfig& beConfig);
   void CreateSimBackend(BackendType requested, const BackendConfig& beConfig);
   bool SupportsXgmiBackendByP2P() const;
   void EnsureXgmiBackendCreatedIfSupported();
@@ -219,6 +222,10 @@ class IOEngine {
   // not outlive its backend. Readers are preferred (glibc), so a steady stream of
   // overlapping connection builds can hold off CreateBackend and the module loads.
   mutable std::shared_mutex backendsMu_;
+  // The memory registered, so a backend created later gets it too. Changed under a shared
+  // backendsMu_ and memsMu_, read by CreateBackend under an exclusive backendsMu_.
+  std::mutex memsMu_;
+  std::unordered_map<MemoryUniqueId, MemoryDesc> mems_;
   // The engines registered, to tell a key registered again for another process.
   std::mutex remoteEnginesMu_;
   std::unordered_map<EngineKey, EngineDesc> remoteEngines_;

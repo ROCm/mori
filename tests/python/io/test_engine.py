@@ -964,6 +964,7 @@ def test_sessions_built_at_once_on_one_local_buffer():
         target.register_remote_engine(initiator.get_engine_desc())
     ndev = torch.cuda.device_count()
     src = torch.randint(1, 256, (4096,), dtype=torch.uint8, device="cuda:0")
+    torch.cuda.synchronize(src.device)
     dsts = [torch.zeros_like(src, device=f"cuda:{(i + 1) % ndev}") for i in range(n)]
     dst_mems = [t.register_torch_tensor(d) for t, d in zip(targets, dsts)]
 
@@ -998,6 +999,43 @@ def test_sessions_built_at_once_on_one_local_buffer():
     with pytest.raises(RuntimeError, match="not registered"):
         initiator.create_session(src_mem, dst_mems[0])
     build_at_once_and_write(initiator.register_torch_tensor(src))
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
+def test_memory_registered_before_the_backend_serves_transfers():
+    """Memory registered before create_backend works on both ends, in a session and in
+    an engine-level transfer."""
+    config = IOEngineConfig(host="127.0.0.1", port=0)
+    initiator = IOEngine(key="early_mem_initiator", config=config)
+    target = IOEngine(key="early_mem_target", config=config)
+    src = torch.randint(1, 256, (4096,), dtype=torch.uint8, device="cuda:0")
+    dst = torch.zeros_like(src, device="cuda:1")
+    torch.cuda.synchronize(src.device)
+    torch.cuda.synchronize(dst.device)
+    src_mem = initiator.register_torch_tensor(src)
+    dst_mem = target.register_torch_tensor(dst)
+    rdma_config = RdmaBackendConfig(
+        qp_per_transfer=1, post_batch_size=-1, num_worker_threads=1
+    )
+    with temporary_env("MORI_DISABLE_AUTO_XGMI", "1"):
+        for eng in (initiator, target):
+            eng.create_backend(BackendType.RDMA, rdma_config)
+    initiator.register_remote_engine(target.get_engine_desc())
+    target.register_remote_engine(initiator.get_engine_desc())
+
+    sess = initiator.create_session(src_mem, dst_mem)
+    status = sess.write(0, 0, src.numel(), sess.allocate_transfer_uid())
+    wait_status(status)
+    assert status.Succeeded(), status.Message()
+    assert torch.equal(src.cpu(), dst.cpu())
+
+    dst.zero_()
+    torch.cuda.synchronize(dst.device)
+    uid = initiator.allocate_transfer_uid()
+    status = initiator.write(src_mem, 0, dst_mem, 0, src.numel(), uid)
+    wait_status(status)
+    assert status.Succeeded(), status.Message()
+    assert torch.equal(src.cpu(), dst.cpu())
 
 
 def test_deregister_remote_engine_tears_down_its_sessions():

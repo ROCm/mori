@@ -694,10 +694,12 @@ def _call_during_backend_removal(call):
     hanger = threading.Thread(target=hang_up, daemon=True)
     hanger.start()
     t0 = time.perf_counter()
-    WAITING_CALLS[call](a, ctx)
+    # Kept until the backend is gone: a write that ran first left its status to the sim timer.
+    result = WAITING_CALLS[call](a, ctx)
     done = time.perf_counter()
     remover.join()
     hanger.join()
+    del result
     if errors:
         raise errors[0]
     return t0, done, hung_up[0], removed[0] - t_remove
