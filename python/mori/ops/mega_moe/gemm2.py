@@ -44,16 +44,21 @@ A and B through LDS with cur/next double buffers), grouped by expert and with an
 fp4 B operand. A 256-row tile never straddles experts: each expert's SBM-padded
 segment is split into 256-row tiles, found in-kernel from ``expert_tile_end``.
 
-Epilogue: a wave's 32 columns of an N-half are exactly one fp8 1x32 group, so rows
-are weighted and quantised in registers (group max over 16 lanes x 2 tiles) -- the
-bytes the default Stage2 writes. fp8 rows and e8m0 go to a dedicated LDS stage,
-then two rows per store (lanes 0-31 / 32-63) are written through (sc0|sc1) to
-``S``; a row the plan marked ``OUT_ROW_P2P`` goes to the origin rank's
-``comb_inp[slot]`` instead. Each finished work item counts once per sort tile
-toward its chunk's completion counter.
+The MFMAs run with W2 (fp4) as their A operand and the activations (fp8) as B, so each
+16 x 16 accumulator holds the transposed tile: a lane has one output row and 4
+consecutive columns (same products, same results as the activation-as-A form).
 
-F5: the quant's group max is 4 DPP max steps (no ds_swizzle round trips), its e8m0
-takes 3 integer ops and its fp8 pack needs no zeroed register: fewer VALU, same bits.
+Epilogue: a wave's 32 columns of an N-half are exactly one fp8 1x32 group, so rows
+are weighted and quantised in registers -- the bytes the default Stage2 writes. A
+lane holds 8 values of a row's group and the row's 4 lanes are 16 apart: tiles go in
+pairs, and the pair's 4 groups of a row are reduced over those 4 lanes by
+reduce-scatter (lane ^ 32, then lane ^ 16), so each lane computes one group's e8m0;
+the 4 block scales come back through a per-wave LDS scratch. 4 fp8 bytes go into
+the LDS stage per ds_write_b32 (rows padded to 264 B, bank-conflict free), then two
+rows per store (lanes 0-31 / 32-63) are written through (sc0|sc1) to ``S``; a row
+the plan marked ``OUT_ROW_P2P`` goes to the origin rank's ``comb_inp[slot]``
+instead. Each finished work item counts once per sort tile toward its chunk's
+completion counter.
 
 Persistent: one workgroup per CU; workgroup 0 is the comm workgroup, the others
 walk the (tile, N-block) work items.
@@ -114,7 +119,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 9
+G2_VER = 10
 #: F4 stamps per workgroup (int64) and items stamped per workgroup; F5: item k's epilogue steps at
 #: [G2_TR_EPI + 8 k + j] (j: entry, row descriptors + S guard, quant 0, stores 0, quant 1, stores 1,
 #: vmcnt(0) + barrier, atomics)
@@ -301,14 +306,17 @@ class S2RF4G:
 
 
 class MxMfma:
-    """n_tiles_a x n_tiles_b scaled 16x16x128 fp8 x fp4 MFMAs; a scale word's byte is
-    ``k_pack * 2 + tile parity``."""
+    """n_tiles_a x n_tiles_b scaled 16x16x128 MFMAs of fp8 activation tiles and fp4 weight tiles; a scale
+    word's byte is ``k_pack * 2 + tile parity``. The weight is the instruction's A operand and the
+    activation its B, so an accumulator holds the transposed tile (a lane: one row, 4 columns).
+    """
 
     def __init__(self, n_tiles_a, n_tiles_b):
+        # keyed by (activation opsel, weight opsel)
         self.atoms = {
             (osa, osb): fx.make_mma_atom(
                 fx.rocdl.cdna4.MFMA_Scale(
-                    16, 16, 128, fx.Float8E4M3FN, Float4E2M1FN, opsel_a=osa, opsel_b=osb
+                    16, 16, 128, Float4E2M1FN, fx.Float8E4M3FN, opsel_a=osb, opsel_b=osa
                 )
             )
             for osa in range(4)
@@ -338,11 +346,11 @@ class MxMfma:
                 fx.gemm(
                     self.atoms[(k_pack * 2 + i % 2, k_pack * 2 + j % 2)],
                     cf,
-                    a_frags[i],
                     b_frags[j],
+                    a_frags[i],
                     cf,
-                    scale_a=sa[i],
-                    scale_b=sb[j],
+                    scale_a=sb[j],
+                    scale_b=sa[i],
                 )
         if const_expr(set_prio):
             rocdl.s_setprio(0)
@@ -456,25 +464,6 @@ def e8m0_of(amax):
     return (e8m0 > fx.Int32(0xFF)).select(fx.Int32(0xFF), e8m0)
 
 
-#: DPP controls of the 16-lane max: quad_perm [1,0,3,2] and [2,3,0,1] (the quad's max), row_half_mirror (lane i
-#: <- 7 - i in its half row: the other quad), row_mirror (lane i <- 15 - i: the other half row)
-_DPP_MAX16 = (0xB1, 0x4E, 0x141, 0x140)
-
-
-def _dpp_max(a, ctrl):
-    """F5: max(a, a of the lane DPP ``ctrl`` picks in the 16-lane row). Full row / bank masks, bound_ctrl and an
-    undef ``old`` (every source lane is inside the row, so neither matters), which is what lets LLVM's DPP combiner
-    fold the move into ``v_max_f32_dpp``; maxnum with no-NaN (the operands are finite absolute values >= +0, so
-    the max is the one the NaN-propagating maximum gives)."""
-    src = fx.Int32(a.bitcast(fx.Int32)).ir_value()
-    nb = fx.Int32(
-        rocdl.update_dpp(T.i32, _llvm.mlir_undef(T.i32), src, ctrl, 0xF, 0xF, True)
-    ).bitcast(fx.Float32)
-    return fx.Float32(
-        fxa.maxnumf(a, nb, fastmath=_ir.Attribute.parse("#arith.fastmath<nnan>"))
-    )
-
-
 def epi_quant_half(
     frags_n0,
     frags_n1,
@@ -488,75 +477,114 @@ def epi_quant_half(
     wts_lds,
     stage_lds,
     scale_lds,
+    sw_lds,
+    stg,
 ):
     """Weight and fp8 1x32-quantise one 128-row half in registers; bytes and e8m0 to LDS.
 
-    A wave's 32 columns of an N-half are exactly one quant group: per row the group
-    max spans the 16 lanes of a lane-quarter and its two 16-column tiles.
+    Accumulator (ti, j) holds row 16 ti + lane % 16 and columns 16 j + 4 (lane // 16) + 0..3 of the wave's
+    32-column group (the MFMAs ran with the weight as A), so a lane has 8 values of one row's group and the
+    row's 4 lanes are 16 apart. Tiles go in pairs: the pair's 4 groups of a row (g = 2 tt + h_n) are reduced
+    over the row's 4 lanes by reduce-scatter (lane ^ 32 keeps by bit 5, lane ^ 16 by bit 4), so lane
+    q = lane // 16 owns group g = q and computes its e8m0 once; the 4 block scales come back through ``sw_lds``
+    (16 rows x 4 floats per wave). Stage rows are ``stg`` (264) bytes apart, so the 16 rows of one
+    ds_write_b32 fall in different banks. Same max, e8m0 and bytes as the 16-lane DPP form.
     """
-    st_p = lds_typed_ptr(stage_lds, T.i8, align=1)
+    assert n_tiles_a % 2 == 0, "the quant pairs row tiles"
+    st32 = lds_typed_ptr(stage_lds, T.i32, align=4)
     sc_p = lds_typed_ptr(scale_lds, T.i8, align=1)
+    wt_p = lds_typed_ptr(wts_lds, T.f32)
+    sw_p = lds_typed_ptr(sw_lds, T.f32)
     pk_ty = T.vec(2, T.i16)
-    # F6: the lane's part of each address once; the (tile, row, N-half) part is a constant the LDS access takes as
-    # its offset (row r = r_lane + 16 ti + i; the same addresses as before)
-    r_lane = wave_m * (n_tiles_a * 16) + (lane_id // 16) * 4
-    w_base = fx.Int32(h_m * 128) + r_lane
-    st_base = r_lane * 256 + wave_n * 32 + lane_id % 16
-    # F6: a group's e8m0 is the same in its 16 lanes; lanes 0-7 store N-half 0's, lanes 8-15 N-half 1's (one byte
-    # store per row instead of two, and no 2 x i8 pack and shift-out)
-    hi8 = (lane_id // 8) % 2
-    sc_base = r_lane * 8 + wave_n + hi8 * 4
-    hi_lane = hi8 == fx.Int32(1)
-    for ti in range_constexpr(n_tiles_a):
-        # F6: the tile's 4 rows' weights in one 16-byte read; a fragment (rows 0-3 of the lane) times them is two
-        # v_pk_mul on its own register pairs (no v_mov pairing); the same products as before
-        wv = Vec(
+    nnan = _ir.Attribute.parse("#arith.fastmath<nnan>")
+    q = lane_id // fx.Int32(16)
+    l16 = lane_id % fx.Int32(16)
+    row_l = wave_m * (n_tiles_a * 16) + l16
+    x32 = (lane_id + fx.Int32(32)) & fx.Int32(63)  # lane ^ 32
+    x16 = lane_id + fx.Int32(16) - ((lane_id & fx.Int32(16)) << 1)  # lane ^ 16
+    hi32 = (lane_id & fx.Int32(32)) != fx.Int32(0)
+    hi16 = (lane_id & fx.Int32(16)) != fx.Int32(0)
+
+    def bperm(v, src_lane):
+        return fx.Int32(
+            rocdl.ds_bpermute(
+                T.i32, src_lane * fx.Int32(4), fx.Int32(v.bitcast(fx.Int32))
+            )
+        ).bitcast(fx.Float32)
+
+    for grp in [(t, t + 1) for t in range(0, n_tiles_a, 2)]:
+        # the weighted values and the lane's max of each of its 4 groups (g = 2 tt + h_n)
+        fvs = {}
+        am = []
+        for tt, ti in enumerate(grp):
+            row = row_l + fx.Int32(ti * 16)
+            w = fx.Float32(wt_p[fx.Int32(h_m * 128) + row])
+            for h_n, frags in ((0, frags_n0), (1, frags_n1)):
+                fv = [
+                    [Vec(frags[mfma_idx(ti, j)])[r] * w for r in range_constexpr(4)]
+                    for j in (0, 1)
+                ]
+                fvs[(tt, h_n)] = fv
+                a = fabs_f32(fv[0][0])
+                for j in (0, 1):
+                    for r in range_constexpr(4):
+                        if const_expr(j or r):
+                            a = a.maximumf(fabs_f32(fv[j][r]))
+                am.append(a)
+        # reduce-scatter over the row's 4 lanes: 4 -> 2 -> 1 groups per lane
+        keep = [hi32.select(am[k + 2], am[k]) for k in (0, 1)]
+        send = [hi32.select(am[k], am[k + 2]) for k in (0, 1)]
+        am2 = [
+            fx.Float32(fxa.maxnumf(keep[k], bperm(send[k], x32), fastmath=nnan))
+            for k in (0, 1)
+        ]
+        keep0 = hi16.select(am2[1], am2[0])
+        send0 = hi16.select(am2[0], am2[1])
+        amax = fx.Float32(fxa.maxnumf(keep0, bperm(send0, x16), fastmath=nnan))
+        e8m0 = e8m0_of(amax)
+        # lane q owns group q: tile grp[q >> 1], N-half q & 1
+        row_o = row_l + fx.Int32(grp[0] * 16) + (q >> fx.Int32(1)) * fx.Int32(16)
+        sc_p[row_o * fx.Int32(8) + wave_n + (q & fx.Int32(1)) * fx.Int32(4)] = e8m0.to(
+            fx.Int8
+        )
+        sw_p[l16 * fx.Int32(4) + q] = (e8m0 << 23).bitcast(fx.Float32)
+        bsv = Vec(
             lds_vec_load(
-                wts_lds,
-                (w_base + fx.Int32(ti * 16)) * fx.Int32(4),
+                sw_lds,
+                l16 * fx.Int32(16),
                 Vec.make_type(4, fx.Float32),
                 fx.Float32,
                 align=16,
             )
         )
-        fw = [
-            [Vec(frags[mfma_idx(ti, j)]) * wv for j in (0, 1)]
-            for frags in (frags_n0, frags_n1)
-        ]
-        for i in range_constexpr(4):
-            rc = ti * 16 + i  # the row's constant part
-            e8 = []
-            for h_n in range_constexpr(2):
-                v0 = fw[h_n][0][i]
-                v1 = fw[h_n][1][i]
-                amax = fabs_f32(v0).maximumf(fabs_f32(v1))
-                for (
-                    ctrl
-                ) in (
-                    _DPP_MAX16
-                ):  # the max over the 16 lanes of the group (was: 4 xor ds_swizzle steps)
-                    amax = _dpp_max(amax, ctrl)
-                e8m0 = e8m0_of(amax)
-                block_scale = (e8m0 << 23).bitcast(fx.Float32)
-                # F5: the pack writes word 0 and keeps word 1 of ``old``; only the low 16 bits are stored below,
-                # so an undef ``old`` (no zeroed register per pack) gives the same bytes
-                pkw = rocdl.cvt_scalef32_pk_fp8_f32(
-                    pk_ty,
-                    _llvm.mlir_undef(pk_ty),
-                    v0.ir_value(),
-                    v1.ir_value(),
-                    block_scale.ir_value(),
-                    0,
-                )
-                word = fx.Vector(pkw).bitcast(fx.Int32)[0]
-                st_p[st_base + fx.Int32(rc * 256 + h_n * 128)] = (
-                    word & fx.Int32(0xFF)
-                ).to(fx.Int8)
-                st_p[st_base + fx.Int32(rc * 256 + h_n * 128 + 16)] = (
-                    (word >> fx.Int32(8)) & fx.Int32(0xFF)
-                ).to(fx.Int8)
-                e8.append(e8m0)
-            sc_p[sc_base + fx.Int32(rc * 8)] = hi_lane.select(e8[1], e8[0]).to(fx.Int8)
+        for tt, ti in enumerate(grp):
+            row = row_l + fx.Int32(ti * 16)
+            for h_n in (0, 1):
+                fv = fvs[(tt, h_n)]
+                block_scale = bsv[2 * tt + h_n]
+                for j in (0, 1):
+                    # F5: the first pack's ``old`` is undef: word 1 is written by the second pack
+                    pk0 = rocdl.cvt_scalef32_pk_fp8_f32(
+                        pk_ty,
+                        _llvm.mlir_undef(pk_ty),
+                        fv[j][0].ir_value(),
+                        fv[j][1].ir_value(),
+                        block_scale.ir_value(),
+                        0,
+                    )
+                    pk1 = rocdl.cvt_scalef32_pk_fp8_f32(
+                        pk_ty,
+                        pk0,
+                        fv[j][2].ir_value(),
+                        fv[j][3].ir_value(),
+                        block_scale.ir_value(),
+                        1,
+                    )
+                    st32[
+                        (row * fx.Int32(stg) + wave_n * fx.Int32(32) + q * fx.Int32(4))
+                        // fx.Int32(4)
+                        + fx.Int32((h_n * 128 + 16 * j) // 4)
+                    ] = fx.Vector(pk1).bitcast(fx.Int32)[0]
 
 
 # --- The kernel ------------------------------------------------------------------------
@@ -685,7 +713,8 @@ def compile_gemm2_8wave_sdma(
     LAND_K = min(63, max(1, -(-int(layout.recv_rows) // (LAND_NB * 64))))
     log2_max_tok = max_tok.bit_length() - 1
 
-    epi_bytes = 128 * 256 + 128 * 8 + 3 * 256 * 4 + 4 * 64 * 4
+    STG = 264  # epilogue stage row stride: 256 B of fp8 + 8 B padding (bank-conflict-free quant writes)
+    epi_bytes = 128 * STG + 128 * 8 + 3 * 256 * 4 + 4 * 64 * 4
     assert 4 * (a_lds_size + b_lds_size) + epi_bytes + pf_bytes <= LDS_LIMIT_BYTES
     if plan_free:
         # WG 0 keeps one start-of-expert array per wave in a main-loop buffer it never uses.
@@ -712,7 +741,7 @@ def compile_gemm2_8wave_sdma(
         B_lds_next_1: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
         # Epilogue, never aliased with the main loop's buffers.
         E_stage: fx.Array[
-            fx.Float8E4M3FN, 128 * 256, 16
+            fx.Float8E4M3FN, 128 * STG, 16
         ]  # fp8 rows of one 128-row half
         E_scale: fx.Array[fx.Float8E4M3FN, 128 * 8, 16]  # their e8m0, 8 per row
         E_orow: fx.Array[fx.Float8E4M3FN, 256 * 4, 16]  # out_row per tile row
@@ -1390,6 +1419,10 @@ def compile_gemm2_8wave_sdma(
                     wts_lds=wts_lds,
                     stage_lds=stage_lds,
                     scale_lds=scale_lds,
+                    # 256 B per wave in a main-loop buffer: its reads drained at the epilogue's first barrier,
+                    # and the next item writes it only after publish's barrier
+                    sw_lds=lds_addr(lds.B_lds_next_1) + wave_id * fx.Int32(256),
+                    stg=STG,
                 )
                 lds_barrier()
                 epi_stamp(2 + 2 * h_m)
@@ -1400,7 +1433,7 @@ def compile_gemm2_8wave_sdma(
                     payload = Vec(
                         lds_vec_load(
                             stage_lds,
-                            r * 256 + col,
+                            r * STG + col,
                             Vec.make_type(2, fx.Int32),
                             fx.Int32,
                             align=8,
