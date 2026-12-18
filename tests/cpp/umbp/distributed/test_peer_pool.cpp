@@ -3600,6 +3600,74 @@ TEST(PeerPoolRules, AResponseTheReaderDiscardsCountsNoReads) {
   EXPECT_EQ(pool.PlacementCount(), 2u) << "a busy key stays placed";
 }
 
+// Keeps the extents a resolve handed it: what the medium is asked to make readable.
+class ExtentSeeingBackend final : public PageBackend {
+ public:
+  using PageBackend::PageBackend;
+  std::vector<ObjectExtent> seen;
+  std::vector<ResolvedEntry> BatchResolve(
+      const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
+      ResolveReader reader = ResolveReader::kRemote,
+      const std::vector<ObjectExtent>* extents = nullptr) override {
+    seen = extents == nullptr ? std::vector<ObjectExtent>{} : *extents;
+    return PageBackend::BatchResolve(keys, include_descs, allow_file_refs, reader, extents);
+  }
+};
+
+// Review of 2026-12-17, non-blocking item.  A ranged read names the span its ranges lie in,
+// which is what a medium has to make readable, and takes back the ranges.  With a gap between
+// them the span is more than the read: [0, 4) and [12, 16) are 8 bytes in a span of 16.  The
+// class is counted the 8 (read_bytes is "value bytes (a ranged read counts its range)"); the
+// medium is still handed the 16, and its own figure for the resolve is still the span.
+TEST(PeerPoolRules, ARangedReadIsCountedForItsRangesNotForTheSpanTheyLieIn) {
+  for (const bool tiers : {false, true}) {
+    SCOPED_TRACE(tiers ? "a read routed through two tiers" : "the one backend of a pool");
+    LocalCopyEngine engine;
+    BackendRegistry registry;
+    PageBackend::OwnershipConfig ownership;
+    ownership.buffer_sizes = {8 * kHostPage};
+    auto owned = std::make_unique<ExtentSeeingBackend>(TierType::DRAM, kHostPage, ownership,
+                                                       kNoExpiry, std::chrono::milliseconds(1));
+    ExtentSeeingBackend* hot = owned.get();
+    ASSERT_TRUE(hot->Init(&engine));
+    ASSERT_TRUE(registry.Register("hot", std::move(owned)));
+    std::unique_ptr<PoolPolicy> policy = MakeSingleBackendPolicy();
+    if (tiers) {
+      RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 8);
+      auto compiled =
+          LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+      ASSERT_TRUE(compiled.ok()) << compiled.error;
+      policy = MakeTieredPlacementPolicy(compiled.graph);
+    }
+    PeerPool pool(&registry, std::move(policy), &engine);
+    CommitClassed(&pool, "k", "kv", 4);
+    const double value = static_cast<double>(PutRequest("k").size);
+    const auto read = [&](const std::vector<ObjectExtent>* extents) {
+      auto got = pool.BatchResolve({"k"}, false, false, ResolveReader::kLocal, extents);
+      EXPECT_TRUE(got.front().resolved.found);
+      return std::move(got.front().resolved);
+    };
+    const auto counted = [&] {
+      return ClassNumber(pool.Rules().StateJson(), "kv", "4", {"read_bytes"});
+    };
+
+    const std::vector<ObjectExtent> apart{ReadExtent({4, 4}, {0, 12})};
+    const ResolvedEntry entry = read(&apart);
+    EXPECT_EQ(counted(), 8) << "the class is counted the span, not the two ranges";
+    ASSERT_EQ(hot->seen.size(), 1u);
+    EXPECT_EQ(hot->seen.front().offset, 0u);
+    EXPECT_EQ(hot->seen.front().length, 16u) << "the medium is handed the span, as it was";
+    EXPECT_EQ(ResolvedReadBytes(entry, &apart.front()), 16u) << "the medium's own figure";
+
+    const std::vector<ObjectExtent> adjacent{ReadExtent({4, 4}, {8, 12})};  // [8, 16): no gap
+    read(&adjacent);
+    EXPECT_EQ(counted(), 8 + 8);
+    read(nullptr);  // the whole value
+    EXPECT_EQ(counted(), 8 + 8 + value);
+    EXPECT_EQ(ClassNumber(pool.Rules().StateJson(), "kv", "4", {"reads"}), 3);
+  }
+}
+
 // A prefetched copy the budget drops leaves the key on the medium it was copied from: its
 // class is counted and kept in order there again, as the pool reads it from there again.
 TEST(PeerPoolRules, APrefetchedCopyDroppedByTheBudgetLeavesTheClassWhereTheKeyIs) {
