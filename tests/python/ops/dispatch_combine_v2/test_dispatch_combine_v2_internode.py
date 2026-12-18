@@ -326,7 +326,9 @@ def _parse_args(argv):
     # peers individually where v2/v2_ll aggregate through a same-rail proxy. That
     # makes it the one choice here that needs a cross-rail-capable fabric.
     parser.add_argument(
-        "--kernel-type", default="auto", choices=["auto", "v2", "v2_ll", "asyncll"]
+        "--kernel-type",
+        default="auto",
+        choices=["auto", "v2", "v2_ll", "asyncll", "kiwi"],
     )
     parser.add_argument("--auto-ll-max-tokens", type=int, default=512)
     return parser.parse_args(argv)
@@ -520,7 +522,9 @@ def _verify_once(op, cfg, dist_handle, args, comm, inp, idx, wts, sc):
     # AsyncLL is the exception to "always fold here": its combine payload is
     # hidden-only, so the request raises rather than returning a tensor. The
     # hidden check below still runs, which is the half that can be wrong.
-    folds_weights = not getattr(cfg, "async_ll", False)
+    folds_weights = (
+        not getattr(cfg, "async_ll", False) and cfg.internode_kernel != "kiwi"
+    )
     out, out_w = op.combine(
         combine_input, wts if folds_weights else None, routing=dispatch_out[5]
     )
@@ -2365,8 +2369,10 @@ def main(argv):
             # rather than compared against a tensor it never writes.
             # Zero-copy rounds alternate with no weight fold, the combine that
             # skips CombineSync, so both launch paths are checked.
-            wants_weights = not getattr(cfg, "async_ll", False) and not (
-                args.combine_zero_copy and round_index % 2 == 1
+            wants_weights = (
+                not getattr(cfg, "async_ll", False)
+                and cfg.internode_kernel != "kiwi"
+                and not (args.combine_zero_copy and round_index % 2 == 1)
             )
             out, out_w = op.combine(
                 combine_input, wts if wants_weights else None, routing=routing
