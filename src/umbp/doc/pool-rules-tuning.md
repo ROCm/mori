@@ -66,6 +66,7 @@ mori umbp objects --address unix:/tmp/umbp.sock > objects.bin
 | `proposals` | `counted()`: two findings from counts alone; `dense()`: changes ranked by what a class's bytes earn |
 | `writes` | The whole table to send for a few changed values; the watermark pairs to set, one step at a time |
 | `autotune` | One table from a recorded profile of the store: `record()`, `tune()`, `compare()` |
+| `optimize` | Compare complete policies against objectives and limits with `tune()` or `tune_cluster()` |
 | `settings` | The rules and watermarks as one settings document over HTTP: `Store.get()`, `Store.post()`, `serve()` |
 
 A new rule field is one more entry of `rules.FIELDS` (and, in `catalog`, how a change of it
@@ -184,6 +185,59 @@ chain keys asked for again were dropped under the tuned table too); at 48 what i
 the engine's stock settings (no periodic checkpoints) the same 96 sessions leave 5 % of the space
 to cut, and the result says the store is too small rather than offer that as a remedy.
 
+## Choose a policy under resource limits
+
+`optimize.tune()` recommends a set of rule changes from a recorded profile.
+The caller decides whether to apply them. The existing `autotune.tune()` and
+the settings service keep their current behavior.
+
+![The optimizer compares four policies and selects class B for an 8 TB daily write limit](../../../docs/assets/umbp-unified-optimizer.png)
+
+In this synthetic example the current policy would write 8.640 TB today.
+Stopping demotion to SSD for class B alone brings projected writes down to
+7.786 TB and preserves 13.1 MB/s of cache reads. Stopping demotion for A
+instead saves more writes but gives up another 2 MB/s of reads.
+
+```python
+from mori.umbp_tuning import optimize
+
+# The example profile starts at the beginning of the accounting day.
+result = optimize.tune(
+    samples,
+    protect=("umbp.state.1",),
+    controls=("demote",),
+    facts={
+        "umbp.ssd_write_budget_tb_per_day": 8.0,
+        "umbp.ssd_write_spent_bytes": 0,
+    },
+)
+decision = result["why"]["decision"]
+print(decision["outcome"], result["values"], decision["search"])
+```
+
+1. Build a complete policy by combining one choice per class, including
+   keeping its current rule. The available controls are `weight`, `retain_s`,
+   `demote` and `admit`. The example varies only demotion.
+2. Check every limit using the conservative end of its estimate. An upper
+   bound on writes must hold even at the high estimate. Missing evidence
+   can leave a limit unresolved.
+3. Rank feasible policies by the weighted sum of their scaled objectives.
+   The default objective awards one point per estimated MB/s read from
+   cache. Ties favor the current policy, then fewer changes.
+
+By default the solver checks every combination up to 20,000 policies.
+Above that it uses a bounded beam search. Check `decision["search"]` for the
+number tried. An empty `values` can mean the current policy won or that the
+solver could not recommend a policy. Check `decision["outcome"]` to tell which.
+
+To add a goal, supply an estimator through `more_metrics` and reference its
+metric and scope in `objectives` or `limits`. For multiple stores, pass their
+snapshots to `tune_cluster()` to evaluate one shared policy. Supply each
+store's prior write volume to `snapshot()` and the daily per-device budget to
+`tune_cluster(facts=...)`. The caller supplies the profiles and device mapping.
+Write estimates depend on the observed rates and do not enforce a physical
+device limit.
+
 ## One settings document: `mori umbp settings`
 
 A tool that tunes several components the same way needs none of the names above if each
@@ -232,6 +286,9 @@ own socket can get between them: the store replaces a table without comparing ve
   `umbp.ssd_write_budget_tb_per_day`, where the caller gives one.
 
 ## Tests
+
+`tests/python/umbp/test_umbp_optimize.py` includes the four policies in the
+example above and checks decisions against exhaustive search on small inputs.
 
 `tests/python/umbp/test_umbp_tuning.py` (the package), `tests/python/umbp/test_umbp_autotune.py`
 (`autotune`), `tests/python/umbp/test_umbp_settings.py` (the settings document, over a stand-in
