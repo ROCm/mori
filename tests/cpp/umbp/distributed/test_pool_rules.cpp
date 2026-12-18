@@ -186,6 +186,12 @@ struct Fixture {
     auto placed = keys.find(key);
     return placed == keys.end() ? 1.0 : rules.Weight(*placed);
   }
+  // Use the same partial window to check which keys the class orders add.
+  std::vector<std::string> OfferedKeys(uint32_t backend) {
+    std::vector<EvictionOffer> offers = {{"old", 10, 100000}};
+    rules.ApplyWeights(backend, /*complete=*/false, &offers);
+    return Keys(offers);
+  }
   // Keys in the table that carry a class record.
   size_t Classed() {
     std::lock_guard<std::mutex> hold(lock);
@@ -255,22 +261,15 @@ TEST(PoolRuleTable, MalformedTablesAreRejectedWithTheReason) {
   EXPECT_FALSE(ParsePoolRuleTable(R"({"tables": {}})", &table, &error));
 }
 
-// Review of 2026-12-17, finding 4. retain_s is whole seconds, and 0 means "no limit": half a
-// second must not be taken for it.
+// A fractional retain_s must be rejected. Rounding down to zero would disable the limit.
 TEST(PoolRuleTableReview1217, F4AFractionOfASecondIsNotReadAsNoLimit) {
   for (const char* value : {"0.5", "0.999", "1.5", "59.9"}) {
     PoolRuleTable table;
     std::string error;
-    const bool taken = ParsePoolRuleTable(
-        std::string(R"({"rules": {"7": {"retain_s": )") + value + "}}}", &table, &error);
-    std::cout << "[F4] retain_s " << value << ": "
-              << (taken ? "accepted, read as " + std::to_string(table.For(7).retain_s)
-                        : "refused (" + error + ")")
-              << std::endl;
-    if (taken) {
-      EXPECT_GE(static_cast<double>(table.For(7).retain_s), std::stod(value))
-          << "retain_s " << value << " was cut down to " << table.For(7).retain_s;
-    }
+    SCOPED_TRACE(value);
+    EXPECT_FALSE(ParsePoolRuleTable(std::string(R"({"rules": {"7": {"retain_s": )") + value + "}}}",
+                                    &table, &error));
+    EXPECT_NE(error.find("whole number"), std::string::npos) << error;
   }
 }
 
@@ -362,12 +361,8 @@ TEST(PoolRules, ARepointedKeyIsCountedAndOfferedOnTheMediumItIsReadFrom) {
   EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "bytes"}), 4096) << state;
   EXPECT_EQ(ClassNumber(state, "state", "1", {"demoted"}), 0) << "a repoint is not a move";
   EXPECT_EQ(ClassNumber(state, "state", "1", {"promoted"}), 0) << state;
-  std::vector<EvictionOffer> offers = {{"old", 10, 100000}};
-  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
-  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"old"}));
-  offers = {{"old", 10, 100000}};
-  f.rules.ApplyWeights(4, /*complete=*/false, &offers);
-  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"k", "old"}));
+  EXPECT_EQ(f.OfferedKeys(3), (std::vector<std::string>{"old"}));
+  EXPECT_EQ(f.OfferedKeys(4), (std::vector<std::string>{"k", "old"}));
   // To where it is already: nothing changes.
   f.Repoint("k", 4, TierType::SSD);
   state = f.rules.StateJson();
@@ -909,30 +904,20 @@ TEST(PoolRules, AKeyThatChangesMediumIsOfferedWhereItIs) {
   f.Store("state", "stays", 1, /*backend=*/3);
   f.now += 20 * kSecond;
   f.Move("moved", 4, TierType::SSD, /*promotion=*/false, 100);
-  std::vector<EvictionOffer> offers = {{"old", 10, 100000}};
-  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
-  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"stays", "old"}))
+  EXPECT_EQ(f.OfferedKeys(3), (std::vector<std::string>{"stays", "old"}))
       << "the key that left is not this medium's";
-  offers = {{"old", 10, 100000}};
-  f.rules.ApplyWeights(4, /*complete=*/false, &offers);
-  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"moved", "old"}));
+  EXPECT_EQ(f.OfferedKeys(4), (std::vector<std::string>{"moved", "old"}));
   // Another class, the same medium: the key is in that class's order on the medium it is on.
   ASSERT_EQ(f.rules.Retag("state", {"moved"}, {2}), 1u);
-  offers = {{"old", 10, 100000}};
-  f.rules.ApplyWeights(4, /*complete=*/false, &offers);
-  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"moved", "old"}));
+  EXPECT_EQ(f.OfferedKeys(4), (std::vector<std::string>{"moved", "old"}));
   // Back up, read there, dropped: it leaves the orders with nothing behind.
   f.Move("moved", 3, TierType::DRAM, /*promotion=*/true, 100);
   f.Access("moved", /*read=*/true, 100, TierType::DRAM);
   f.now += 20 * kSecond;
-  offers = {{"old", 10, 100000}};
-  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
-  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"stays", "moved", "old"}));
+  EXPECT_EQ(f.OfferedKeys(3), (std::vector<std::string>{"stays", "moved", "old"}));
   f.Drop("moved");
   f.Drop("stays");
-  offers = {{"old", 10, 100000}};
-  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
-  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"old"}));
+  EXPECT_EQ(f.OfferedKeys(3), (std::vector<std::string>{"old"}));
   EXPECT_TRUE(f.rules.OrdersForTest().empty());
 }
 
@@ -1122,12 +1107,8 @@ TEST(PoolRules, AKeyStoredAgainOnAnotherMediumLeavesTheFirst) {
   f.Store("state", "stays", 1, /*backend=*/3);
   f.Store("state", "again", 1, /*backend=*/4, TierType::SSD);
   f.now += 20 * kSecond;
-  std::vector<EvictionOffer> offers = {{"old", 10, 100000}};
-  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
-  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"stays", "old"}));
-  offers = {{"old", 10, 100000}};
-  f.rules.ApplyWeights(4, /*complete=*/false, &offers);
-  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"again", "old"}));
+  EXPECT_EQ(f.OfferedKeys(3), (std::vector<std::string>{"stays", "old"}));
+  EXPECT_EQ(f.OfferedKeys(4), (std::vector<std::string>{"again", "old"}));
   const std::string state = f.rules.StateJson();
   EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "DRAM", "keys"}), 1) << state;
   EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "keys"}), 1) << state;
@@ -1144,12 +1125,8 @@ TEST(PoolRules, AClearEmptiesTheOrdersOfEveryMedium) {
   f.Store("state", "a", 1, /*backend=*/4, TierType::SSD);
   f.Store("state", "b", 1, /*backend=*/3);
   f.now += 20 * kSecond;
-  std::vector<EvictionOffer> offers = {{"old", 10, 100000}};
-  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
-  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"b", "old"}));
-  offers = {{"old", 10, 100000}};
-  f.rules.ApplyWeights(4, /*complete=*/false, &offers);
-  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"a", "old"}));
+  EXPECT_EQ(f.OfferedKeys(3), (std::vector<std::string>{"b", "old"}));
+  EXPECT_EQ(f.OfferedKeys(4), (std::vector<std::string>{"a", "old"}));
 }
 
 // The orders are kept whatever the weight is, so a class that gets its weight back is offered
@@ -1162,19 +1139,13 @@ TEST(PoolRules, AWeightTakenAwayAndGivenBackFindsTheKeysWhereTheyAreNow) {
   f.Store("state", "below", 1, /*backend=*/4, TierType::SSD);
   f.now += 20 * kSecond;
   ASSERT_TRUE(f.rules.SetTableJson("state", R"({"rules": {"1": {"weight": 1}}})"));
-  std::vector<EvictionOffer> offers = {{"old", 10, 100000}};
-  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
-  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"old"})) << "weight 1 adds no candidate";
+  EXPECT_EQ(f.OfferedKeys(3), (std::vector<std::string>{"old"})) << "weight 1 adds no candidate";
   f.Move("down", 4, TierType::SSD, /*promotion=*/false, 100);
   f.Store("state", "fresh", 1, /*backend=*/3);
   f.now += 20 * kSecond;
   ASSERT_TRUE(f.rules.SetTableJson("state", weighted));
-  offers = {{"old", 10, 100000}};
-  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
-  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"fresh", "old"}));
-  offers = {{"old", 10, 100000}};
-  f.rules.ApplyWeights(4, /*complete=*/false, &offers);
-  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"down", "below", "old"}));
+  EXPECT_EQ(f.OfferedKeys(3), (std::vector<std::string>{"fresh", "old"}));
+  EXPECT_EQ(f.OfferedKeys(4), (std::vector<std::string>{"down", "below", "old"}));
 }
 
 // A pass over one medium looks at the weighted class's keys on that medium and at no key of the
@@ -1277,7 +1248,8 @@ TEST(PoolRules, AKeyWhoseDemotionIsQueuedIsHandedNoMoreAndCountedOnce) {
   // The pass queued their demotions: the next fetch is the 64 after them, and it has not
   // weighed the 64 that are leaving.
   for (int i = 0; i < 64; ++i) f.Leaving("fast" + std::to_string(i), true);
-  f.Leaving("fast0", true);  // told twice, counted once
+  f.Leaving("fast0", true);                               // told twice, counted once
+  ASSERT_EQ(f.rules.Retag("state", {"fast1"}, {1}), 1u);  // still queued with the same charge
   EXPECT_EQ(f.rules.LeavingBytes(3), 6400u);
   EXPECT_EQ(f.rules.LeavingBytes(4), 0u);
   const uint64_t before = f.rules.KeysWeighedForTest();

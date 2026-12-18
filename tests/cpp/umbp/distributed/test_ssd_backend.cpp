@@ -1491,7 +1491,12 @@ TEST_F(SsdBackendTest, OffersAKeyForWhatTheTierCharges) {
     Order order;
     size_t freed;
     size_t ranked;
-  } cases[] = {{Local, 8, 0}, {Ranked, 8, 8}, {Deferred, 8, 8}, {Withheld, 0, 0}, {Unsized, 1, 1}};
+    uint64_t reported_bytes = 4097;
+  } cases[] = {{Local, 8, 0},
+               {Ranked, 8, 8},
+               {Deferred, 8, 8, 4096},  // stale ranking says one block, the key now costs two
+               {Withheld, 0, 0},
+               {Unsized, 1, 1, 0}};
   for (const auto& test : cases) {
     SCOPED_TRACE(test.order);
     auto owned = MakeBlockSsd();
@@ -1503,7 +1508,7 @@ TEST_F(SsdBackendTest, OffersAKeyForWhatTheTierCharges) {
     for (int i = 0; i < 16; ++i) {
       const std::string key = "b" + std::to_string(i);
       ASSERT_TRUE(Put(ssd, key, Payload(4097, 's')));
-      named.push_back({key, test.order == Unsized ? 0u : 4097u});
+      named.push_back({key, test.reported_bytes});
     }
     ASSERT_EQ(UsedBytesOf(*ssd), BlockChargingTier::kCapacity);
     const auto offers = ssd->EvictionCandidates(16);

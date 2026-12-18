@@ -230,57 +230,46 @@ PoolRules::Class& PoolRules::ClassOfLocked(const PoolRuleRecord& record) {
   return pools_[record.pool].classes[record.tag];
 }
 
-void PoolRules::UnlinkLocked(Class* cls, PoolPlacedKey* key) {
-  const PoolRuleRecord& record = RecordAt(key->second.record);
-  auto& held = record.leaving ? cls->leaving : cls->orders;
-  auto order = held.find(key->second.backend_id);
-  assert(order != held.end());
-  order->second.erase(record.place);
-  if (order->second.empty()) held.erase(order);
-}
-
-void PoolRules::RelinkLocked(Class* cls, PoolPlacedKey* key, PoolKeyOrder* target) {
+void PoolRules::RelinkLocked(Class* cls, PoolPlacedKey* key, PoolKeyOrder* target, bool leaving) {
   PoolRuleRecord& record = RecordAt(key->second.record);
+  const uint32_t backend_id = key->second.backend_id;
   auto& held = record.leaving ? cls->leaving : cls->orders;
-  auto source = held.find(key->second.backend_id);
+  auto source = held.find(backend_id);
   assert(source != held.end());
   assert(&source->second != target);
-  // Nothing can fail between taking the entry out and putting it in: `target`
-  // exists and a node moves without an allocation.  The end is a hint, not the
-  // place: it is where a key that moves down usually belongs (the medium below
-  // holds what this one gave up before it), and a wrong hint only costs the
-  // O(log n) of an insert without one.
-  record.place = target->insert(target->end(), source->second.extract(record.place));
+  // Move directly to the final order. A completed demotion or drop never
+  // needs to reinsert the key into its original medium's eviction order.
+  if (target == nullptr) {
+    source->second.erase(record.place);
+  } else {
+    record.place = target->insert(target->end(), source->second.extract(record.place));
+  }
   if (source->second.empty()) held.erase(source);
+
+  // Retagging a queued key changes its order but keeps the same charge.
+  if (record.leaving == leaving) return;
+  if (leaving) {
+    leaving_bytes_[backend_id] += record.bytes;
+  } else {
+    ReleaseLeavingBytesLocked(backend_id, record.bytes);
+  }
+  record.leaving = leaving;
 }
 
-void PoolRules::LeftLocked(PoolRuleRecord* record, uint32_t backend_id) {
-  if (!record->leaving) return;
-  Class& cls = ClassOfLocked(*record);
-  auto source = cls.leaving.find(backend_id);
-  assert(source != cls.leaving.end());
-  record->place = cls.orders[backend_id].insert(source->second.extract(record->place)).position;
-  if (source->second.empty()) cls.leaving.erase(source);
-  record->leaving = false;
+void PoolRules::ReleaseLeavingBytesLocked(uint32_t backend_id, uint64_t bytes) {
   auto total = leaving_bytes_.find(backend_id);
   if (total == leaving_bytes_.end()) return;
-  total->second -= std::min(total->second, record->bytes);
+  total->second -= std::min(total->second, bytes);
   if (total->second == 0) leaving_bytes_.erase(total);
 }
 
 void PoolRules::OnLeaving(PoolPlacedKey* key, bool leaving) {
   if (key->second.record == 0) return;
   PoolRuleRecord& record = RecordAt(key->second.record);
-  if (!leaving) {
-    LeftLocked(&record, key->second.backend_id);
-  } else if (!record.leaving) {
-    // Out of the class's order while it is on its way: ApplyWeights reads the orders.
-    Class& cls = ClassOfLocked(record);
-    const uint32_t backend_id = key->second.backend_id;
-    RelinkLocked(&cls, key, &cls.leaving[backend_id]);
-    record.leaving = true;
-    leaving_bytes_[backend_id] += record.bytes;
-  }
+  if (record.leaving == leaving) return;
+  Class& cls = ClassOfLocked(record);
+  auto& target = leaving ? cls.leaving : cls.orders;
+  RelinkLocked(&cls, key, &target[key->second.backend_id], leaving);
 }
 
 void PoolRules::OnPlainLeaving(const std::string& key, uint32_t backend_id, uint64_t bytes) {
@@ -293,11 +282,7 @@ void PoolRules::OnPlainLeft(const std::string& key) {
   if (plain_leaving_.empty()) return;
   const auto it = plain_leaving_.find(key);
   if (it == plain_leaving_.end()) return;
-  auto total = leaving_bytes_.find(it->second.first);
-  if (total != leaving_bytes_.end()) {
-    total->second -= std::min(total->second, it->second.second);
-    if (total->second == 0) leaving_bytes_.erase(total);
-  }
+  ReleaseLeavingBytesLocked(it->second.first, it->second.second);
   plain_leaving_.erase(it);
 }
 
@@ -318,12 +303,9 @@ void PoolRules::RelocateLocked(PoolPlacedKey* key, uint32_t backend_id, TierType
                                uint64_t bytes) {
   PoolRuleRecord& record = RecordAt(key->second.record);
   Class& cls = ClassOfLocked(record);
-  // It is where it was going, or the pool reads it elsewhere now: either way
-  // it is not leaving the medium the node still names.
-  LeftLocked(&record, key->second.backend_id);
-  // Not a use: the key leaves the order of the medium it was on and joins the
-  // other's where its last use puts it.
-  if (key->second.backend_id != backend_id) RelinkLocked(&cls, key, &cls.orders[backend_id]);
+  if (record.leaving || key->second.backend_id != backend_id) {
+    RelinkLocked(&cls, key, &cls.orders[backend_id], /*leaving=*/false);
+  }
   auto& from = cls.stats.live[TierTypeName(record.tier)];
   if (from.first > 0) --from.first;
   from.second -= std::min(from.second, record.bytes);
@@ -478,8 +460,8 @@ size_t PoolRules::Retag(const std::string& pool, const std::vector<std::string>&
     live.second -= std::min(live.second, record.bytes);
     // The new class and its order are made first, if they are new.
     Class& new_class = pools_[pool_index].classes[tag];
-    RelinkLocked(&old_class, &*it,
-                 &(record.leaving ? new_class.leaving : new_class.orders)[it->second.backend_id]);
+    auto& target = record.leaving ? new_class.leaving : new_class.orders;
+    RelinkLocked(&old_class, &*it, &target[it->second.backend_id], record.leaving);
     record.pool = pool_index;
     record.tag = tag;
     auto& joined = new_class.stats.live[TierTypeName(record.tier)];
@@ -575,11 +557,10 @@ void PoolRules::FreeRecordLocked(uint32_t number) {
 
 void PoolRules::UnstoreLocked(PoolPlacedKey* key, Class* cls) {
   PoolRuleRecord& record = RecordAt(key->second.record);
-  LeftLocked(&record, key->second.backend_id);
   auto& live = cls->stats.live[TierTypeName(record.tier)];
   if (live.first > 0) --live.first;
   live.second -= std::min(live.second, record.bytes);
-  UnlinkLocked(cls, key);
+  RelinkLocked(cls, key, nullptr, /*leaving=*/false);
 }
 
 void PoolRules::OnAccess(PoolPlacedKey* key, bool read, uint64_t bytes, TierType served) {

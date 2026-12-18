@@ -373,12 +373,10 @@ class PoolRules {
 
   uint32_t PoolIndexLocked(const std::string& pool);
   Class& ClassOfLocked(const PoolRuleRecord& record);
-  // A stored key of `cls` leaves the class's order on the medium it is on.
-  void UnlinkLocked(Class* cls, PoolPlacedKey* key);
-  // The same, and its entry joins `target` where its number puts it.  The
-  // caller gives the record its new class, or the pool the node its new
-  // medium, afterwards.
-  void RelinkLocked(Class* cls, PoolPlacedKey* key, PoolKeyOrder* target);
+  // Move the key to its new order, or remove it if target is null.
+  // Charge queued bytes on entering a leaving order and release them on exit.
+  void RelinkLocked(Class* cls, PoolPlacedKey* key, PoolKeyOrder* target, bool leaving);
+  void ReleaseLeavingBytesLocked(uint32_t backend_id, uint64_t bytes);
   // The key's record follows it to `backend_id`: the order it is in and the
   // class's live counts.  `bytes` other than 0 replaces what the record has.
   void RelocateLocked(PoolPlacedKey* key, uint32_t backend_id, TierType tier, uint64_t bytes);
@@ -428,8 +426,6 @@ class PoolRules {
   std::map<uint32_t, uint64_t> leaving_bytes_;
   // The keys of no class that are leaving: key -> (the medium, the bytes counted).
   std::unordered_map<std::string, std::pair<uint32_t, uint64_t>> plain_leaving_;
-  // The record's key is leaving no more, whatever ended it.
-  void LeftLocked(PoolRuleRecord* record, uint32_t backend_id);
 };
 
 }  // namespace mori::umbp

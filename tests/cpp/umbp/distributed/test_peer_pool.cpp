@@ -2914,13 +2914,74 @@ TEST(PeerPoolRules, LeasedFastAgeingKeysDoNotHoldUpEviction) {
   for (const auto& key : fast) EXPECT_TRUE(dram->Contains(key)) << key << " is leased";
 }
 
-// A weighted pass sends the keys it chose down and returns; they stay on the tier until the
-// worker has copied each.  The passes that run meanwhile must not walk them again: a pass that
-// re-weighed what was in flight on every fetch, to count it as covered, spent the rounds of a
-// full tier (and the pool's lock) on the keys it had already sent away, the worker that moves
-// them waited for that lock, and the tier stayed full.  What is in flight is counted once and
-// a fetch hands the pass what it still needs, so the classes' orders are looked at about once
-// a key that leaves.
+constexpr auto kShortLease = std::chrono::milliseconds(1);  // lapsed by the time a pass looks
+
+// A zero page count lets a test supply its own backend or omit the cold tier.
+struct TierPages {
+  uint64_t hot = 0;
+  uint64_t cold = 0;
+  std::chrono::milliseconds hot_lease = kNoExpiry;
+  PoolOffloadTrigger trigger = PoolOffloadTrigger::kOnEvict;
+};
+
+// Destroy the pool before the registry and copy engine it uses.
+template <typename Engine = LocalCopyEngine>
+struct Tiers {
+  Engine engine;
+  BackendRegistry registry;
+  std::unique_ptr<PeerPool> pool;
+  MediumBackend* hot = nullptr;   // "hot", or the one backend
+  MediumBackend* cold = nullptr;  // null: one tier
+  uint32_t hot_id = BackendRegistry::kMaxBackends;
+  uint32_t cold_id = BackendRegistry::kMaxBackends;
+
+  Tiers() = default;
+  template <typename... Args>
+  explicit Tiers(TierPages pages, Args&&... engine_args)
+      : engine(std::forward<Args>(engine_args)...) {
+    Start(pages);
+  }
+
+  void Start(TierPages pages = {}) {
+    const bool two = pages.cold != 0 || registry.Get("cold") != nullptr;
+    if (pages.hot != 0) {
+      RegisterPageBackend(&registry, &engine, two ? "hot" : "dram", TierType::DRAM, kHostPage,
+                          pages.hot, pages.hot_lease);
+    }
+    if (pages.cold != 0) {
+      RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, pages.cold);
+    }
+    std::unique_ptr<PoolPolicy> policy = MakeSingleBackendPolicy();
+    if (two) {
+      auto compiled = LogicalTierGraph::Compile(HotColdTiers(pages.trigger), registry);
+      EXPECT_TRUE(compiled.ok()) << compiled.error;
+      policy = MakeTieredPlacementPolicy(compiled.graph);
+    }
+    pool = std::make_unique<PeerPool>(&registry, std::move(policy), &engine);
+    hot = registry.Get(registry.Get("hot") != nullptr ? "hot" : "dram");
+    cold = registry.Get("cold");
+    if (hot != nullptr) hot_id = registry.BackendId(hot);
+    if (cold != nullptr) cold_id = registry.BackendId(cold);
+  }
+  // The same with a lookup leasing what it finds for `ms`: the pool reads
+  // UMBP_LOOKUP_LEASE_MS when it is made.
+  void StartWithLookupLease(const char* ms, TierPages pages) {
+    setenv("UMBP_LOOKUP_LEASE_MS", ms, 1);
+    Start(pages);
+    unsetenv("UMBP_LOOKUP_LEASE_MS");
+  }
+  void Clear() {
+    pool->ClearLocal();
+    for (auto* backend : registry.All()) backend->ClearFullSyncAcked();
+  }
+  // No transition is queued or running.
+  bool Idle() {
+    return WaitUntil([&] { return pool->TransitionsIdleForTest(); }, std::chrono::seconds(10));
+  }
+  // The pages of the hot tier's keys that are on their way out of it.
+  uint64_t OnTheirWay() { return pool->Rules().LeavingBytes(hot_id) / kHostPage; }
+};
+
 // A lower tier that takes `per_copy` for each copy: the demotion worker is the slow part, as a
 // drive is, and the keys it has not copied yet stay in the upper tier.
 class PacedEngine final : public TransferEngine {
@@ -2948,30 +3009,20 @@ class PacedEngine final : public TransferEngine {
   const std::chrono::microseconds per_copy_;
 };
 
-// What a tier under steady puts gets rid of in `seconds`, with the table `rules` in force:
-// (keys that reached the lower tier, puts that found no room, eviction rounds, window offers
-// the rules looked up).
 struct Drain {
   size_t landed = 0, no_room = 0, rounds = 0, offers = 0, puts = 0;
   size_t most_in_a_hold = 0;  // the most keys the rules looked up in one hold of the lock
 };
-Drain DrainUnderPuts(const char* rules, int seconds, size_t pages = 40000, double rate = 1500.0,
-                     bool classed = true) {
-  PacedEngine engine(std::chrono::microseconds(400));  // 2,500 copies a second at the most
-  BackendRegistry registry;
-  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, pages,
-                      std::chrono::milliseconds(1));
-  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 10 * pages);
-  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
-  EXPECT_TRUE(compiled.ok()) << compiled.error;
-  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+Drain DrainUnderPuts(const char* rules, bool classed) {
+  constexpr size_t pages = 100000;
+  constexpr double rate = 3000.0;
+  // More puts than the lower tier can copy, so a backlog builds up.
+  Tiers<PacedEngine> t({pages, 10 * pages, kShortLease}, std::chrono::microseconds(400));
+  PeerPool& pool = *t.pool;
   if (rules[0] != 0) EXPECT_TRUE(pool.Rules().SetTableJson("kv", rules));
-  auto* hot = registry.Get("hot");
-  auto* cold = registry.Get("cold");
   Drain out;
   int next = 0;
   // One key in fifty is of the small class 11, the others of class 0.
-  const uint32_t hot_id = registry.BackendId(hot);
   const auto put = [&] {
     const int i = next++;
     const std::string key = "k" + std::to_string(i);
@@ -2982,17 +3033,16 @@ Drain DrainUnderPuts(const char* rules, int seconds, size_t pages = 40000, doubl
             .front();
     ++out.puts;
     const bool stored = got.allocation.outcome == AllocateOutcome::kSuccessAllocated;
-    if (!stored || got.backend_id != hot_id) ++out.no_room;  // refused, or sent past the tier
+    if (!stored || got.backend_id != t.hot_id) ++out.no_room;  // refused, or sent past the tier
     if (stored) {
       pool.BatchCommit({PoolCommitRequest{{got.backend_id, got.allocation.slot_id}, key}});
     }
   };
   for (size_t i = 0; i < pages * 925 / 1000; ++i) put();  // up to 92.5 %, under the high watermark
   out.puts = out.no_room = 0;
-  EXPECT_TRUE(pool.EnableLocalEviction(registry.BackendId(hot), 0.95, 0.90));
-  // 1,500 puts a second: under what the lower tier takes, so a pass that costs nothing keeps up.
+  EXPECT_TRUE(pool.EnableLocalEviction(t.hot_id, 0.95, 0.90));
   const auto begin = std::chrono::steady_clock::now();
-  const auto end = begin + std::chrono::seconds(seconds);
+  const auto end = begin + std::chrono::seconds(5);
   size_t due = 0;
   while (std::chrono::steady_clock::now() < end) {
     const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin);
@@ -3000,35 +3050,19 @@ Drain DrainUnderPuts(const char* rules, int seconds, size_t pages = 40000, doubl
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   out.landed = pool.TransitionMetrics().succeeded;
-  (void)cold;
   out.rounds = pool.LocalEvictionStats().rounds;
   out.offers = pool.Rules().OffersWeighedForTest();
   out.most_in_a_hold = pool.Rules().MostWeighedInAHoldForTest();
   return out;
 }
 
-// The work of one pass, counted on a fixed population so that no clock decides it: 9,500
-// one-page keys on 10,000 pages, 6,000 of them over the low watermark, `rules` in force.
-// Freed at once (no tier below), the window stays at 64: a key costs the look at its offer
-// and its share of the looks at the classes, 1.1 records; a window that widens costs over 2.
-// With the copies held (a tier below, the engine shut), the keys sent stay in the medium's
-// window, which doubles past them and is fetched twice at each size up to 8,192: 4.1
-// records a key, no hold over 4,096, and a second pass that sends and looks at nothing.
-void ExpectTheWorkOfAPassIsBounded(const char* rules, bool classed = true) {
+// A fixed overage lets us bound scan work independently of the worker's speed.
+// Held copies remain visible in the medium's window until the engine is released.
+void ExpectTheWorkOfAPassIsBounded(const char* rules, bool classed) {
   for (const bool held : {false, true}) {
-    SCOPED_TRACE(std::string(rules) + (held ? ", copies held" : ", freed at once"));
-    GatedEngine engine;
-    BackendRegistry registry;
-    RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 10000,
-                        std::chrono::milliseconds(1));
-    std::unique_ptr<PoolPolicy> policy = MakeSingleBackendPolicy();
-    if (held) {
-      RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 10000);
-      auto tiers = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
-      ASSERT_TRUE(tiers.ok()) << tiers.error;
-      policy = MakeTieredPlacementPolicy(tiers.graph);
-    }
-    PeerPool pool(&registry, std::move(policy), &engine);
+    SCOPED_TRACE(held ? "copies held" : "freed at once");
+    Tiers<GatedEngine> t({10000, held ? 10000u : 0u, kShortLease});
+    PeerPool& pool = *t.pool;
     ASSERT_TRUE(pool.Rules().SetTableJson("kv", rules));
     const auto begin = std::chrono::steady_clock::now();
     for (int i = 0; i < 9500; ++i) {  // one key in fifty of the small class, as the drain puts them
@@ -3042,7 +3076,7 @@ void ExpectTheWorkOfAPassIsBounded(const char* rules, bool classed = true) {
     // Every key idle at least half as long as any other, however slowly they were put.
     std::this_thread::sleep_for(std::chrono::steady_clock::now() - begin +
                                 std::chrono::milliseconds(5));
-    ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("hot")), 0.9, 0.35));
+    ASSERT_TRUE(pool.EnableLocalEviction(t.hot_id, 0.9, 0.35));
     pool.RunLocalEvictionOnceForTest();
     const uint64_t records = pool.Rules().VisitsForTest();
     const uint64_t sent = pool.LocalEvictionStats().keys;
@@ -3051,24 +3085,26 @@ void ExpectTheWorkOfAPassIsBounded(const char* rules, bool classed = true) {
     EXPECT_LE(pool.Rules().MostWeighedInAHoldForTest(), 4096u);
     EXPECT_EQ(pool.RunLocalEvictionOnceForTest(), 0u);
     EXPECT_EQ(pool.Rules().VisitsForTest(), records) << "keys on their way were looked at again";
-    engine.Release();
+    t.engine.Release();
   }
 }
 
+// Under a sustained backlog, bound both total work and time spent holding the lock.
+void ExpectTheDrainKeepsUp(const char* rules, bool classed = true) {
+  SCOPED_TRACE(rules);
+  const Drain plain = DrainUnderPuts("", classed);
+  const Drain weighted = DrainUnderPuts(rules, classed);
+  std::cout << rules << " plain=" << plain.landed << " weighted=" << weighted.landed
+            << " rounds=" << weighted.rounds << " offers=" << weighted.offers
+            << " max_per_hold=" << weighted.most_in_a_hold << " no_room=" << weighted.no_room
+            << '\n';
+  EXPECT_GE(weighted.landed * 10, plain.landed * 8);
+  ExpectTheWorkOfAPassIsBounded(rules, classed);
+  EXPECT_LE(weighted.most_in_a_hold, 4096u);
+}
+
 TEST(PeerPoolRules, AWeightOnASmallClassDoesNotSlowTheTierDown) {
-  // More puts than the lower tier takes, so keys are on their way all along.  A pass that
-  // steps past all of them for every few keys put looked up thousands of the medium's offers
-  // for each key that left, under the pool's lock, and the worker landed half as many.
-  const Drain plain = DrainUnderPuts("", 5, 100000, 3000.0);
-  const Drain weighted = DrainUnderPuts(R"({"rules": {"11": {"weight": 2}}})", 5, 100000, 3000.0);
-  const std::string told =
-      "plain: " + std::to_string(plain.landed) + " keys landed below in " +
-      std::to_string(plain.rounds) + " rounds; weighted: " + std::to_string(weighted.landed) +
-      " in " + std::to_string(weighted.rounds) + " rounds, " + std::to_string(weighted.offers) +
-      " offers looked up, " + std::to_string(weighted.no_room) + " puts found no room";
-  EXPECT_GE(weighted.landed * 10, plain.landed * 8) << told;
-  ExpectTheWorkOfAPassIsBounded(R"({"rules": {"11": {"weight": 2}}})");
-  std::cout << told << std::endl;
+  ExpectTheDrainKeepsUp(R"({"rules": {"11": {"weight": 2}}})");
 }
 
 TEST(PeerPoolRules, AWeightedPassDoesNotWalkTheKeysItHasSentDown) {
@@ -3876,74 +3912,6 @@ TEST(PeerPoolLocalEviction, SettingWatermarksOnAPoolWithoutBackendsIsRefused) {
   EXPECT_FALSE(pool.SetEvictionWatermarks(TierType::UNKNOWN, 0.9, 0.8, &error, "x"));
 }
 
-constexpr auto kShortLease = std::chrono::milliseconds(1);  // lapsed by the time a pass looks
-
-// A zero page count lets a test supply its own backend or omit the cold tier.
-struct TierPages {
-  uint64_t hot = 0;
-  uint64_t cold = 0;
-  std::chrono::milliseconds hot_lease = kNoExpiry;
-  PoolOffloadTrigger trigger = PoolOffloadTrigger::kOnEvict;
-};
-
-// Destroy the pool before the registry and copy engine it uses.
-template <typename Engine = LocalCopyEngine>
-struct Tiers {
-  Engine engine;
-  BackendRegistry registry;
-  std::unique_ptr<PeerPool> pool;
-  MediumBackend* hot = nullptr;   // "hot", or the one backend
-  MediumBackend* cold = nullptr;  // null: one tier
-  uint32_t hot_id = BackendRegistry::kMaxBackends;
-  uint32_t cold_id = BackendRegistry::kMaxBackends;
-
-  Tiers() = default;
-  template <typename... Args>
-  explicit Tiers(TierPages pages, Args&&... engine_args)
-      : engine(std::forward<Args>(engine_args)...) {
-    Start(pages);
-  }
-
-  void Start(TierPages pages = {}) {
-    const bool two = pages.cold != 0 || registry.Get("cold") != nullptr;
-    if (pages.hot != 0) {
-      RegisterPageBackend(&registry, &engine, two ? "hot" : "dram", TierType::DRAM, kHostPage,
-                          pages.hot, pages.hot_lease);
-    }
-    if (pages.cold != 0) {
-      RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, pages.cold);
-    }
-    std::unique_ptr<PoolPolicy> policy = MakeSingleBackendPolicy();
-    if (two) {
-      auto compiled = LogicalTierGraph::Compile(HotColdTiers(pages.trigger), registry);
-      EXPECT_TRUE(compiled.ok()) << compiled.error;
-      policy = MakeTieredPlacementPolicy(compiled.graph);
-    }
-    pool = std::make_unique<PeerPool>(&registry, std::move(policy), &engine);
-    hot = registry.Get(registry.Get("hot") != nullptr ? "hot" : "dram");
-    cold = registry.Get("cold");
-    if (hot != nullptr) hot_id = registry.BackendId(hot);
-    if (cold != nullptr) cold_id = registry.BackendId(cold);
-  }
-  // The same with a lookup leasing what it finds for `ms`: the pool reads
-  // UMBP_LOOKUP_LEASE_MS when it is made.
-  void StartWithLookupLease(const char* ms, TierPages pages) {
-    setenv("UMBP_LOOKUP_LEASE_MS", ms, 1);
-    Start(pages);
-    unsetenv("UMBP_LOOKUP_LEASE_MS");
-  }
-  void Clear() {
-    pool->ClearLocal();
-    for (auto* backend : registry.All()) backend->ClearFullSyncAcked();
-  }
-  // No transition is queued or running.
-  bool Idle() {
-    return WaitUntil([&] { return pool->TransitionsIdleForTest(); }, std::chrono::seconds(10));
-  }
-  // The pages of the hot tier's keys that are on their way out of it.
-  uint64_t OnTheirWay() { return pool->Rules().LeavingBytes(hot_id) / kHostPage; }
-};
-
 // Record the span the backend sees. Like an SSD with GDS, offer a file reference
 // instead of pages if requested. These pool tests only resolve it.
 struct ReadProbe final : PageBackend {
@@ -4015,20 +3983,6 @@ TEST(PeerPoolRules, AFileRefIsCountedAsAReadOnlyForAReaderThatReadsThroughIt) {
     resolve(true, &device, 2);
     resolve(true, nullptr, 3);  // Existing callers without a predicate.
   }
-}
-
-// Under a sustained backlog, bound both total work and time spent holding the lock.
-void ExpectTheDrainKeepsUp(const char* rules, bool classed = true) {
-  SCOPED_TRACE(rules);
-  const Drain plain = DrainUnderPuts("", 5, 100000, 3000.0, classed);
-  const Drain weighted = DrainUnderPuts(rules, 5, 100000, 3000.0, classed);
-  std::cout << rules << " plain=" << plain.landed << " weighted=" << weighted.landed
-            << " rounds=" << weighted.rounds << " offers=" << weighted.offers
-            << " max_per_hold=" << weighted.most_in_a_hold << " no_room=" << weighted.no_room
-            << '\n';
-  EXPECT_GE(weighted.landed * 10, plain.landed * 8);
-  ExpectTheWorkOfAPassIsBounded(rules, classed);
-  EXPECT_LE(weighted.most_in_a_hold, 4096u);
 }
 
 TEST(PeerPoolReview1217, F1aAWeightUnderOneForEveryKeyDoesNotMakeARoundWalkTheMedium) {
