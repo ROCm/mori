@@ -33,10 +33,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -1498,6 +1501,144 @@ TEST_F(SsdBackendTest, SaysAKeyTakesWhatATierOfWholeBlocksCharges) {
     EXPECT_EQ(backend->ChargedBytes(key, size), took) << size;
     EXPECT_NE(took, segment::RecordBytes(key.size(), size)) << "not the file's record";
     EXPECT_EQ(backend->Holdings({key}).front().charged_bytes, took) << size;
+  }
+}
+
+// ---- What an eviction offer of an SSD counts for ----
+
+// An SSD medium whose own eviction order can be shut, so that a pass can free only the keys
+// a ranking names: whatever goes then went by the ranking's word.
+class ShutOrderSsd final : public SsdBackend {
+ public:
+  using SsdBackend::SsdBackend;
+  std::atomic<bool> shut{false};
+  std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override {
+    if (shut.load()) return {};
+    return SsdBackend::EvictionCandidates(max_count);
+  }
+};
+
+// How a pass is given the keys to free.
+enum class Ranked {
+  kNotAtAll,       // the medium's own order
+  kInThePass,      // a ranking asked on the pass
+  kBesideThePass,  // a ranking asked beside it, its answer taken by a later pass
+  kWithheld,       // a ranking that has nothing to name
+  kWithNoSizes,    // a ranking that names keys and no sizes
+};
+
+struct BlockReclaim {
+  bool offers_are_the_charge = false;  // every offer of the medium's own order reads 8,192
+  size_t keys_before_the_answer = 0;   // kBesideThePass: left by a pass while the answer waited
+  size_t keys_left = 0;
+  uint64_t used = 0;
+  uint64_t sent_by_the_ranking = 0;  // LocalEvictionStats().master_keys
+};
+
+// 16 values of 4,097 bytes fill a tier of 4 KiB blocks (8,192 each), and half of it is to
+// be freed.  With a ranking the medium's own order is shut: a key can go only if the
+// ranking named it, so the outcome cannot be the own order's.  The ranking asked beside
+// the pass is held back until a pass has run, then let go; later passes take its answer
+// when it is there, however long that takes (no pass's wait decides the outcome).
+BlockReclaim ReclaimHalfOfABlockTier(
+    MemoryRegistrar* registrar, const std::function<bool(SsdBackend*, const std::string&)>& put,
+    Ranked ranked) {
+  constexpr size_t kCapacity = 16 * 8192;
+  BlockReclaim out;
+  SsdBackend::Config cfg;
+  cfg.page_size = kPageSize;
+  cfg.staging_pages = 8;
+  cfg.ssd.enabled = true;  // the manager is handed in: only the switch is read
+  auto owned = std::make_unique<ShutOrderSsd>(
+      std::move(cfg),
+      std::make_unique<PeerSsdManager>(std::make_unique<BlockChargingTier>(kCapacity)), nullptr);
+  EXPECT_TRUE(owned->Init(registrar));
+  ShutOrderSsd* ssd = owned.get();
+  BackendRegistry registry;
+  EXPECT_TRUE(registry.Register("ssd", std::move(owned)));
+  std::promise<void> let_go;
+  const std::shared_future<void> answer_may_come = let_go.get_future().share();
+  PeerPool pool(&registry, MakeSingleBackendPolicy());
+  std::vector<EvictionOffer> named;  // as a ranking names keys: with the value's size
+  for (int i = 0; i < 16; ++i) {
+    const std::string key = "b" + std::to_string(i);
+    EXPECT_TRUE(put(ssd, key));
+    named.push_back(EvictionOffer{key, ranked == Ranked::kWithNoSizes ? 0u : 4097u});
+  }
+  EXPECT_EQ(UsedBytesOf(*ssd), kCapacity);
+  const auto offers = ssd->EvictionCandidates(16);
+  out.offers_are_the_charge = offers.size() == 16;
+  for (const auto& offer : offers) out.offers_are_the_charge &= offer.bytes == 8192;
+  if (ranked != Ranked::kNotAtAll) {
+    ssd->shut = true;
+    pool.SetEvictionCandidateSource(
+        [named, ranked, answer_may_come](TierType, const std::string&,
+                                         uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+          if (ranked == Ranked::kWithheld) return std::nullopt;
+          if (ranked == Ranked::kBesideThePass) answer_may_come.wait();
+          return named;
+        },
+        /*in_process=*/ranked != Ranked::kBesideThePass);
+  }
+  EXPECT_TRUE(pool.EnableLocalEviction(registry.BackendId(ssd), 0.9, 0.5));
+  pool.RunLocalEvictionOnceForTest();
+  out.keys_before_the_answer = ssd->OwnedKeyCount();
+  let_go.set_value();
+  if (ranked == Ranked::kBesideThePass) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+    while (ssd->OwnedKeyCount() > 8 && std::chrono::steady_clock::now() < deadline) {
+      pool.RunLocalEvictionOnceForTest();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  out.keys_left = ssd->OwnedKeyCount();
+  out.used = UsedBytesOf(*ssd);
+  out.sent_by_the_ranking = pool.LocalEvictionStats().master_keys;
+  return out;
+}
+
+// A pass frees the bytes in use over the low watermark, in the medium's charge, and adds up
+// the bytes of the offers it takes: an offer has to count for what the medium charges for
+// the key.  The SSD manager's own order offered the value's length (4,097 for 8,192: all 16
+// keys went), and a ranking's offers were rounded up to the staging page (64 KiB: one key
+// was the whole budget, 15 were left).  Eight keys go on each path, and with a ranking they
+// are the eight it named.
+TEST_F(SsdBackendTest, OffersAKeyForWhatTheTierCharges) {
+  constexpr uint64_t kHalf = 8 * 8192;
+  const auto put = [this](SsdBackend* ssd, const std::string& key) {
+    return Put(ssd, key, Payload(4097, 's'));
+  };
+  {
+    const BlockReclaim own = ReclaimHalfOfABlockTier(&registrar_, put, Ranked::kNotAtAll);
+    EXPECT_TRUE(own.offers_are_the_charge);
+    EXPECT_EQ(own.keys_left, 8u);
+    EXPECT_EQ(own.used, kHalf);
+    EXPECT_EQ(own.sent_by_the_ranking, 0u);
+  }
+  for (const Ranked ranked : {Ranked::kInThePass, Ranked::kBesideThePass}) {
+    const BlockReclaim r = ReclaimHalfOfABlockTier(&registrar_, put, ranked);
+    SCOPED_TRACE(ranked == Ranked::kInThePass ? "asked on the pass" : "asked beside the pass");
+    EXPECT_EQ(r.keys_left, 8u);
+    EXPECT_EQ(r.used, kHalf);
+    EXPECT_EQ(r.sent_by_the_ranking, 8u) << "the keys did not go by the ranking's word";
+    if (ranked == Ranked::kBesideThePass) {
+      EXPECT_EQ(r.keys_before_the_answer, 16u) << "a key went before the ranking answered";
+    }
+  }
+  {
+    // The check on the two cases above: with nothing named and the own order shut, nothing
+    // goes.  They did not pass by the medium's own order.
+    const BlockReclaim none = ReclaimHalfOfABlockTier(&registrar_, put, Ranked::kWithheld);
+    EXPECT_EQ(none.keys_left, 16u);
+    EXPECT_EQ(none.used, 2 * kHalf);
+    EXPECT_EQ(none.sent_by_the_ranking, 0u);
+  }
+  {
+    // Unchanged: a key the ranking gives no size for counts as one page of the medium, which
+    // for an SSD is its staging page.  One key is the whole budget here.
+    const BlockReclaim blind = ReclaimHalfOfABlockTier(&registrar_, put, Ranked::kWithNoSizes);
+    EXPECT_EQ(blind.keys_left, 15u);
+    EXPECT_EQ(blind.sent_by_the_ranking, 1u);
   }
 }
 
