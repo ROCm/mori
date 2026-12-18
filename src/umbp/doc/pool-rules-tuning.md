@@ -66,7 +66,7 @@ mori umbp objects --address unix:/tmp/umbp.sock > objects.bin
 | `proposals` | `counted()`: two findings from counts alone; `dense()`: changes ranked by what a class's bytes earn |
 | `writes` | The whole table to send for a few changed values; the watermark pairs to set, one step at a time |
 | `autotune` | One table from a recorded profile of the store: `record()`, `tune()`, `compare()` |
-| `optimize` | Maximize estimated cache reads within an optional SSD write budget with `tune()` or `tune_cluster()` |
+| `optimize` | Use `tune()` to maximize estimated cache reads within an optional SSD write budget |
 | `settings` | The rules and watermarks as one settings document over HTTP: `Store.get()`, `Store.post()`, `serve()` |
 
 A new rule field is one more entry of `rules.FIELDS` (and, in `catalog`, how a change of it
@@ -187,10 +187,13 @@ to cut, and the result says the store is too small rather than offer that as a r
 
 ## Choose pool rules under an SSD write budget
 
-`optimize.tune()` recommends one policy from a recorded profile. A policy is
-a complete set of pool rules. The score is **retained + recovered cache
-reads in MB/s**. With a daily SSD write budget, only policies whose upper
-projection fits on every drive can win. Omit the budget to rank by reads alone.
+`optimize.tune()` recommends a set of pool rules for one store. It scores
+each policy by **retained + recovered cache reads in MB/s**. If you set a
+daily SSD write budget, only policies whose upper write estimate fits the
+budget can win. Omit the budget to rank by reads alone.
+
+Use one profile per store and SSD budget. The example below has a single
+SSD. Each call evaluates the whole proposed change together.
 
 ![Four demotion policies under an 8 TB daily write budget. Stopping A's demotions retains 11.1 MB/s and recovers an estimated 3.5 MB/s, the highest total within budget.](../../../docs/assets/umbp-unified-optimizer.png)
 
@@ -260,9 +263,13 @@ print(decision["outcome"], result["values"], decision["score"])
 
 The example returns `{"umbp.state.20.demote": False}`. For a mid-day window,
 provide the actual prior spend and `umbp.ssd_write_left_s` at its end.
-For a shared policy, pass each store's spend to `snapshot()`, then pass the
-snapshots, device mapping and per-drive budget to `tune_cluster()`. The score
-sums reads across the target stores. Shared drives count all their writers.
+If other writers share the SSD, include both their bytes written through
+the last sample (`umbp.ssd_write_other_spent_bytes`) and their estimated
+rate for the rest of the day (`umbp.ssd_write_other_bytes_per_s`).
+
+Use at least two samples with increasing timestamps, unchanged pool rules
+and no store restart. Incomplete evidence can prevent a recommendation.
+The budget filters predictions. It cannot enforce a physical write cap.
 
 By default the optimizer checks all combinations through 20,000 policies,
 then uses a bounded beam search for larger spaces. Ties favor the current
