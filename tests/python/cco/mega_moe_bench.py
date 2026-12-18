@@ -19,7 +19,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""MegaMoE bench (round 10, shared): A/B arms of ``MegaMoeOp`` (and optionally aiter) on one node.
+"""MegaMoE bench: A/B arms of ``MegaMoeOp`` (and optionally aiter) on one node.
 
 Run with torchrun, one node, world 4 or 8 (any world dividing the experts). Every arm is its own ``MegaMoeOp`` instance; an arm's env vars are set
 while it is constructed and during its warm call + graph capture per token count, then restored.
@@ -45,9 +45,10 @@ the closest reference passed decides. ``--rounds 0`` skips timing.
 
 Arm spec: ``--arms "a:MM_X=1,MM_Y=2;b:"``; an UPPERCASE key is an env var, a lowercase key is a
 ``MegaMoeOp`` constructor keyword (value parsed as a python literal, e.g. ``head_rows=128``).
-Small path: ``--arms "final:MM_SMALL=0;small:;coh2:MM_SMALL_COH=2"`` (auto up to m_max 512), ``small=512``
-as a keyword; ``--hint`` passes ``max_tokens`` = the max T over ranks to every op arm (with m_max > cap,
-the hint is what selects the small path).
+Small path: ``--arms "final:MM_SMALL=0;small:"`` (auto up to m_max 512), ``small=512`` as a keyword;
+``small_set=512.tail_ctl=8`` sets the small kernel's compile kwargs (``key=v+bucket.key=v``, test only);
+``--hint`` passes ``max_tokens`` = the max T over ranks to every op arm (with m_max > cap, the hint is what
+selects the small path).
 """
 
 from __future__ import annotations
@@ -83,17 +84,6 @@ NETS = {
         act="swigluoai",
         swiglu_alpha=1.702,
         swiglu_limit=7.0,
-    ),
-    # M3 + the shared expert as a 17th routed expert of each rank (own tokens, weight 1.0; experts = 17 x world)
-    "m3x": dict(
-        experts=136,
-        topk=5,
-        hidden=6144,
-        inter=3072,
-        act="swigluoai",
-        swiglu_alpha=1.702,
-        swiglu_limit=7.0,
-        x17=True,
     ),
     # DeepSeek V4 Flash / Pro
     "flash": dict(
@@ -219,9 +209,7 @@ class Model:
     regenerates every rank's experts when the reference is needed, so the reference is local.
     """
 
-    def __init__(
-        self, net, rank, world, seed=0, keep_ref=False, w1f8=False, sh17=False
-    ):
+    def __init__(self, net, rank, world, seed=0, keep_ref=False):
         H, inter, E = net["hidden"], net["inter"], net["experts"]
         self.net, self.rank, self.world, self.epr = net, rank, world, E // world
         self.w1d, self.w2d = {}, {}
@@ -233,13 +221,7 @@ class Model:
             for le in range(self.epr):
                 w1 = torch.randn((2 * inter, H), device="cuda", generator=g) * H**-0.25
                 w2 = torch.randn((H, inter), device="cuda", generator=g) * inter**-0.25
-                a1, b1, c1 = mx_fp8_w(w1) if w1f8 else mx_fp4(w1)
-                if sh17 and le == self.epr - 1:
-                    # proxy (--sh17): the 17th expert's w1 also in MXFP8 (its GEMM1 reads it with sh17=1 arms;
-                    # the reference takes it for every arm)
-                    f1, fs1, c1 = mx_fp8_w(w1)
-                    if src == rank:
-                        self.sh17_raw = (f1, fs1)
+                a1, b1, c1 = mx_fp4(w1)
                 a2, b2, c2 = mx_fp4(w2)
                 if src == rank:
                     q1.append(a1), s1.append(b1), q2.append(a2), s2.append(b2)
@@ -256,36 +238,9 @@ class Model:
             w2=torch.stack(q2),
             w2_scale=torch.stack(s2),
         )
-        if w1f8:
-            # MM_W1F8: every expert's w1 in MXFP8 (the 17th expert's tile, measured on the routed experts)
-            from mori.ops.mega_moe.tile_f8 import shuffle_weight_f8
-            from mori.ops.mega_moe.weights import MegaMoeWeights, _shuffle_scale
-
-            z1 = torch.zeros(
-                (self.epr, 2 * inter, H // 2), dtype=torch.uint8, device="cuda"
-            )
-            p4 = preshuffle_weights(
-                z1, torch.cat(s1), torch.stack(q2), torch.cat(s2)
-            )  # w2 only
-            self.packed = MegaMoeWeights(
-                shuffle_weight_f8(torch.stack(q1), gate_up=True),
-                _shuffle_scale(torch.cat(s1), self.epr, gate_up=True),
-                p4.w2,
-                p4.w2_scale,
-            )
-        else:
-            self.packed = preshuffle_weights(
-                torch.stack(q1), torch.cat(s1), torch.stack(q2), torch.cat(s2)
-            )
-        if sh17:
-            from mori.ops.mega_moe.tile_f8 import shuffle_weight_f8
-            from mori.ops.mega_moe.weights import _shuffle_scale
-
-            f1, fs1 = self.sh17_raw
-            self.sh17 = (
-                shuffle_weight_f8(f1[None], gate_up=True).contiguous(),
-                _shuffle_scale(fs1, 1, gate_up=True).contiguous(),
-            )
+        self.packed = preshuffle_weights(
+            torch.stack(q1), torch.cat(s1), torch.stack(q2), torch.cat(s2)
+        )
         self.shared = None
         self.sh_obj = None
         fmt = net.get("shared_fmt", "1x32")
@@ -522,28 +477,6 @@ def make_inputs(net, T, routing, rank, salt, n=1):
     for i in range(n):
         g = torch.Generator(device="cuda").manual_seed(7919 * (salt + i) + rank)
         x = torch.randn((T, H), device="cuda", generator=g).to(torch.bfloat16)
-        if net.get("x17"):
-            # --net m3x: the shared expert as a 17th expert of every rank (local id 16), every own token's
-            # 5th route at weight 1.0; the 4 routed picks uniform over the other 16 experts of every rank
-            W, e17 = E // 17, 17
-            j = torch.rand((T, 16 * W), device="cuda", generator=g).argsort(
-                dim=-1, descending=True, stable=True
-            )[:, :4]
-            ids = torch.cat(
-                [
-                    (j // 16) * e17 + j % 16,
-                    torch.full(
-                        (T, 1), rank * e17 + 16, dtype=torch.long, device="cuda"
-                    ),
-                ],
-                1,
-            )
-            sc = torch.randn((T, 4), device="cuda", generator=g).softmax(-1)
-            wts = torch.cat([sc, torch.ones((T, 1), device="cuda")], 1)
-            sets.append(
-                (x.contiguous(), wts.contiguous(), ids.to(torch.int32).contiguous())
-            )
-            continue
         if routing == "hot":
             # every route on rank 0's experts (rank 0 receives every row: its receive capacity's worst case)
             ids = torch.rand(
@@ -753,6 +686,30 @@ def env_set(env):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+@contextlib.contextmanager
+def small_knobs(spec):
+    """``small_set=key=v+bucket.key=v+...`` (``a/b/c``: a tuple): the small kernel's compile kwargs for every bucket
+    (or ``bucket``'s) of the ops built inside."""
+    knobs: dict = {}
+    for tok in (t.strip() for t in str(spec or "").split("+")):
+        if tok:
+            bk, _, v = tok.partition("=")
+            b, _, k = bk.rpartition(".")
+            val = tuple(int(x) for x in v.split("/")) if "/" in v else int(v)
+            knobs.setdefault(int(b) if b else 0, {})[k] = val
+    if not knobs:
+        yield
+        return
+    import mori.ops.mega_moe.op as mop
+
+    orig = mop.SmallPath
+    mop.SmallPath = lambda *a, **k: orig(*a, **{**k, "knobs": knobs})
+    try:
+        yield
+    finally:
+        mop.SmallPath = orig
 
 
 def parse_arms(spec):
@@ -1078,15 +1035,16 @@ def main():
         "--dc-reset",
         default="",
         help="with --check: TA,TB: per arm with the SDMA dispatch tail, a call of TA, one of TB (its bucket built "
-        "with tail_ctl bit 3: the gate never opens), TA's inputs again with no reset (bounded, NaN rows), "
-        "reset_decode_comm, then TA's inputs again: bit-equal to the first (instead of the other checks)",
+        "with tail_ctl bit 3, small_set=TB.tail_ctl=8: the gate never opens), TA's inputs again with no reset "
+        "(bounded, NaN rows), reset_decode_comm, then TA's inputs again: bit-equal to the first (instead of the other "
+        "checks)",
     )
     p.add_argument(
         "--dc-fail",
         default="",
         help="with --check: TA,TB,TD[,close|drop|destroy[,TL]]: per arm with the SDMA dispatch tail (TB's bucket built "
-        "with tail_ctl bit 3: its gate never opens): a call with every rank at TD (direct launches, no posts), "
-        "references (TA; uneven: the last rank at TD), then twice: an "
+        "with tail_ctl bit 3, small_set=TB.tail_ctl=8: its gate never opens): a call with every rank at TD "
+        "(direct launches, no posts), references (TA; uneven: the last rank at TD), then twice: an "
         "abort (TB), TA, the uneven call (the abort's parity), the uneven call, TA, all with no reset (bounded, NaN "
         "rows), reset_decode_comm, TA, uneven, uneven, TA (equal to the references); then an abort again and close (or drop: "
         "no close; destroy: no close and no new op, the communicator's destroy releases it), a new op: self_test, "
@@ -1105,10 +1063,10 @@ def main():
         "--dc-multi",
         default="",
         help="with --check: TA,TB,TD,ORDER,END,A,B: two ops with the SDMA dispatch tail on one device, arms A (TB's "
-        "bucket built with tail_ctl bit 3: its gate never opens) and B, sharing the communicator. References "
-        "(TA; uneven: the last rank at TD) per op; A aborts (TB), B's tail call (TA) fails behind A's parked posts, B "
-        "twice more; the resets in ORDER (ab / ba), the other op's calls before its reset (NaN, bounded), then each "
-        "op equal to its references. END close: abort, B fails, the closes in ORDER, a new op (B's): self_test, "
+        "bucket built with tail_ctl bit 3, small_set=TB.tail_ctl=8: its gate never opens) and B, sharing the "
+        "communicator. References (TA; uneven: the last rank at TD) per op; A aborts (TB), B's tail call (TA) "
+        "fails behind A's parked posts, B twice more; the resets in ORDER (ab / ba), the other op's calls before "
+        "its reset (NaN, bounded), then each op equal to its references. END close: abort, B fails, the closes in ORDER, a new op (B's): self_test, "
         "equal; destroy: abort, B fails, both left to the communicator's destroy; keep: B's posted word one tag past "
         "its done word at a peer (nothing queued), left to destroy, whose release fails: the communicator is kept",
     )
@@ -1118,16 +1076,6 @@ def main():
         default=0,
         help="with --check: this many back-to-back calls (no host sync) of the uneven pattern rotated per "
         "call, rank (call %% world) late by ~20 ms, each checked",
-    )
-    p.add_argument(
-        "--sh17",
-        action="store_true",
-        help="proxy (--net m3x): the 17th expert's w1 in MXFP8 too; arms with sh17=1 read it",
-    )
-    p.add_argument(
-        "--w1f8",
-        action="store_true",
-        help="every expert's w1 in MXFP8 and MM_W1F8=1 for every arm (the fp8-weight GEMM1 tile)",
     )
     p.add_argument(
         "--shared",
@@ -1170,8 +1118,6 @@ def main():
     net = dict(NETS[args.net])
     if args.experts:
         net["experts"] = args.experts
-    if net.get("x17"):
-        net["experts"] = 17 * world
     if args.shared:
         net["shared_inter"] = args.shared
         net["shared_fmt"] = args.shared_fmt
@@ -1232,17 +1178,7 @@ def main():
                 )
     vmm = wb + (256 << 20) * n_inst + (512 << 20)
     t0 = time.time()
-    if args.w1f8:
-        os.environ["MM_W1F8"] = "1"  # every arm's op takes the fp8 w1
-    model = Model(
-        net,
-        rank,
-        world,
-        seed=args.seed,
-        keep_ref=args.check,
-        w1f8=args.w1f8,
-        sh17=args.sh17,
-    )
+    model = Model(net, rank, world, seed=args.seed, keep_ref=args.check)
     log(rank, f"model built in {time.time() - t0:.1f}s; per_rank_vmm={vmm >> 20} MiB")
     if args.empty_cache:
         torch.cuda.empty_cache()
@@ -1302,7 +1238,6 @@ def main():
                     if only is not None and int(only) != mm:
                         continue
                     dense = int(akw.pop("dense", 0))
-                    sh17 = int(akw.pop("sh17", 0))
                     split = int(akw.pop("split", 1))
                     sd = int(akw.pop("sd", 0))
                     # an arm keyword m_max= overrides --m-max
@@ -1311,10 +1246,9 @@ def main():
                     if fused_sh:
                         # hook for the fused shared mode (shared_inter=3072): the op's weights carry the expert
                         akw[_WKEY] = model.packed_shared
-                    with env_set(a["env"]):
+                    sset = akw.pop("small_set", "")
+                    with env_set(a["env"]), small_knobs(sset):
                         op = MegaMoeOp(comm, m_max=mm_a // split, **{**op_kw, **akw})
-                    if sh17:
-                        op._sh17 = model.sh17
                     name = uniq(
                         f"{a['name']}@{mm}" if multi_m and not own_mm else a["name"]
                     )
@@ -1342,10 +1276,10 @@ def main():
                     if dense == 3 or (sd and pre):
                         arms[-1].prep = model.sh_obj.prep
                     arms[-1].split = split
-                    if not (dense or sd or sh17 or fused_sh or split > 1):
+                    if not (dense or sd or fused_sh or split > 1):
 
-                        def rebuild(env=a["env"], mm_a=mm_a, akw=dict(akw)):
-                            with env_set(env):
+                        def rebuild(env=a["env"], mm_a=mm_a, akw=dict(akw), sset=sset):
+                            with env_set(env), small_knobs(sset):
                                 op2 = MegaMoeOp(comm, m_max=mm_a, **{**op_kw, **akw})
                             return op2, op_fn(op2, hint, layer_weights(model.packed))
 

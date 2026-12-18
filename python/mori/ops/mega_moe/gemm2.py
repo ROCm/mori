@@ -212,7 +212,7 @@ def opaque_i64(v):
 BLOCK_M = 256
 BLOCK_N = 256
 BLOCK_K = 128
-#: MM_G2_SHAPE: the item shapes the kernel builds (rows x columns; the same 2 x 4 waves, MFMA count and LDS bytes)
+#: the item shapes the kernel builds (rows x columns; the same 2 x 4 waves, MFMA count and LDS bytes)
 G2_SHAPES = ((256, 256), (128, 512))
 #: in the kernel name of a non-default shape: bump when its code path changes
 G2_SHAPE_VER = 1
@@ -224,7 +224,7 @@ SEND_CM = 1 | 16
 
 
 class G2SLoaderCM(G2SLoader):
-    """``MM_W2_NT``: a ``G2SLoader`` whose buffer -> LDS loads carry cache modifier ``cm`` (2 nt, 3 nt | sc0)."""
+    """``w2_cm``: a ``G2SLoader`` whose buffer -> LDS loads carry cache modifier ``cm`` (2 nt, 3 nt | sc0)."""
 
     def __init__(self, rsrc, cm, gl_offsets, n_load_steps, lds_dtype, wave_id):
         super().__init__(None, gl_offsets, n_load_steps, lds_dtype, wave_id)
@@ -576,7 +576,7 @@ def _dpp_max(a, ctrl):
 
 
 def _dpp_mov(a_i32, ctrl):
-    """MM_G2_EPI_LR: the i32 of the lane DPP ``ctrl`` picks (full row / bank masks, bound_ctrl, undef ``old``)."""
+    """``epi_lr``: the i32 of the lane DPP ``ctrl`` picks (full row / bank masks, bound_ctrl, undef ``old``)."""
     return fx.Int32(
         rocdl.update_dpp(
             T.i32,
@@ -612,9 +612,9 @@ def epi_quant_half(
     A wave's 32 columns of an N-half are exactly one quant group: per row the group
     max spans the 16 lanes of a lane-quarter and its two 16-column tiles.
 
-    MM_G2_SHAPE: ``n_tiles_b`` 16-column tiles per wave and N-half (``n_tiles_b // 2`` quant groups), ``rh`` rows
+    Item shape: ``n_tiles_b`` 16-column tiles per wave and N-half (``n_tiles_b // 2`` quant groups), ``rh`` rows
     per half; the stage holds ``rh`` rows of ``n_tiles_b * 128`` columns. The defaults are the 256x256 item.
-    ``lr`` (MM_G2_EPI_LR): a 16-row tile's four row scales in one pass (the same bytes).
+    ``lr`` (``epi_lr``): a 16-row tile's four row scales in one pass (the same bytes).
     """
     st_p = lds_typed_ptr(stage_lds, T.i8, align=1)
     sc_p = lds_typed_ptr(scale_lds, T.i8, align=1)
@@ -638,7 +638,7 @@ def epi_quant_half(
         q4 = (lane_id // 4) % 4
         sc_base = r_lane * (bn // 32) + wave_n * npair + (q4 // 2) * (bn // 64) + q4 % 2
     if const_expr(lr):
-        # MM_G2_EPI_LR (example 14 round 7 "g2k"): the e8m0 / block scale of a tile's four rows in ONE pass, row c
+        # ``epi_lr``: the e8m0 / block scale of a tile's four rows in ONE pass, row c
         # of a lane's four in lane c of each quad: per group the quad max of each row (2 DPP max x 4 rows), lane c
         # keeps row c's, the max over the row's four quads with the lane position kept (row_ror 4 / 8), one e8m0 /
         # scale, then a quad broadcast hands register i its row's scale. The same maxima of the same values (max
@@ -824,9 +824,9 @@ def compile_gemm2_8wave_sdma(
 ):
     """Build the launcher of the 8-wave GEMM2 + SDMA comm kernel.
 
-    ``block_m`` x ``block_n`` (MM_G2_SHAPE): the item's rows x columns, 256x256 or 128x512 (the same MFMAs per
-    item; a row tile is ``block_m`` rows and has ``N // block_n`` items). ``epi_lr`` (MM_G2_EPI_LR, either shape):
-    the epilogue quant computes a 16-row tile's four row scales in one pass. ``half_k`` (MM_G2_HK, 128x512 only):
+    ``block_m`` x ``block_n``: the item's rows x columns, 256x256 or 128x512 (the same MFMAs per
+    item; a row tile is ``block_m`` rows and has ``N // block_n`` items). ``epi_lr`` (either shape):
+    the epilogue quant computes a 16-row tile's four row scales in one pass. ``half_k`` (128x512 only):
     1 = a row tile whose valid rows all lie in its first LDS half (n_valid <= 64: the 64-row sort grid) runs a half
     item (the K loop of the first half only, its epilogue); 3 = also an expert's last row tile whose row 64 is a
     padding entry of the sorted source map (plan-free builds, any sort grid). Same bytes.
@@ -968,10 +968,10 @@ def compile_gemm2_8wave_sdma(
     HOLD_LAST = int(bool(hold_last))
     PAD_SKIP = int(bool(pad_skip))
     A_SKIP = int(bool(a_skip))
-    # MM_W2_NT: the cache modifier of the W2 buffer -> LDS loads (0 = the copy atom's loads)
+    # ``w2_cm``: the cache modifier of the W2 buffer -> LDS loads (0 = the copy atom's loads)
     W2_CM = int(w2_cm)
     assert W2_CM in (0, 2, 3), "w2_cm: 0, 2 (nt) or 3 (nt | sc0)"
-    # MM_G2_EPI_LR: either shape; MM_G2_HK: 128x512 items only (see the docstring)
+    # ``epi_lr``: either shape; ``half_k``: 128x512 items only (see the docstring)
     G2_EPI_LR, G2_HK = int(epi_lr), int(half_k)
     if G2_EPI_LR not in (0, 1):
         raise ValueError("epi_lr: 0 or 1")
@@ -1488,7 +1488,7 @@ def compile_gemm2_8wave_sdma(
             gl_off_b = [wave_id * (16 * (K // 2)) + lane_id * 16]
             for st_b in range_constexpr(
                 1, N_LDS_STEPS_B
-            ):  # MM_G2_SHAPE: step s is 16-row group 8 s + w
+            ):  # 128-row items: step s is 16-row group 8 s + w
                 gl_off_b.append(
                     (wave_id + fx.Int32(8 * st_b)) * (16 * (K // 2)) + lane_id * 16
                 )
@@ -1742,7 +1742,7 @@ def compile_gemm2_8wave_sdma(
             )
 
         def process_tile_half(block_m, block_n, tab_lds, tf):
-            """MM_G2_HK (example 14 round 7 "g2k"): the item of a row tile whose valid (HK=3: real) rows are all in
+            """``half_k``: the item of a row tile whose valid (HK=3: real) rows are all in
             its first LDS half (``tf`` = its ``tile_find``). Per K step: the three tiles' LDS reads, barrier, c00's
             MFMAs (barrier), the three tiles of step k + 2 into the buffers just read, a wait for step k + 1's tiles
             (loaded a step ago) at the barrier, c01's MFMAs (barrier). The wave_m == 1 group runs one barrier behind,
@@ -1889,7 +1889,7 @@ def compile_gemm2_8wave_sdma(
             )
 
         def hk_flags(values, tab_lds, lane_id):
-            """MM_G2_HK=3: the tile table's fifth row: lane e = 1 when expert e's last row tile has no real row in
+            """``half_k`` 3: the tile table's fifth row: lane e = 1 when expert e's last row tile has no real row in
             its second LDS half (it is at most LDS_BLOCK_M rows of sort tiles, or its row LDS_BLOCK_M is a padding
             entry of the sorted source map: the epilogue's own validity test of a row's source word).
             """
@@ -1924,7 +1924,7 @@ def compile_gemm2_8wave_sdma(
             lds_typed_ptr(tab_lds, T.i32)[fx.Int32(4 * 64) + lane_id] = flag
 
         def tile_find_hk(tab_lds, j, lane_id):
-            """MM_G2_HK=3: ``tile_find`` + whether row tile ``j`` takes the half item (no valid row of sort tiles
+            """``half_k`` 3: ``tile_find`` + whether row tile ``j`` takes the half item (no valid row of sort tiles
             in its second half, or its expert's last row tile with ``hk_flags`` set)."""
             p = lds_typed_ptr(tab_lds, T.i32)
             prev_l, seg_l, tiles_l, cum_l, flag_l = [
@@ -1998,7 +1998,7 @@ def compile_gemm2_8wave_sdma(
             return row_base, e, valid, half
 
         def run_item(block_m, block_n, tab_lds):
-            """MM_G2_HK: a row tile with no valid (HK=3: no real) row in its second LDS half takes the half item,
+            """``half_k``: a row tile with no valid (HK=3: no real) row in its second LDS half takes the half item,
             else the full one (every wave of the workgroup finds the same)."""
             lane_o = opaque_i32(fx.thread_idx.x) % fx.Int32(64)
             if const_expr(G2_HK == 3):
@@ -2594,7 +2594,7 @@ def compile_gemm2_8wave_sdma(
                 row_lead = (lane_id % fx.Int32(32)) == fx.Int32(0)
                 sc_col = None
             else:
-                # MM_G2_SHAPE (512 columns): a store is one row; lanes 0 / 1 store its 16 e8m0 bytes
+                # 512-column items: a store is one row; lanes 0 / 1 store its 16 e8m0 bytes
                 half = fx.Int32(0)
                 col = lane_id * fx.Int32(8)
                 row_lead = lane_id < fx.Int32(EPI_SC // 8)
@@ -2717,7 +2717,7 @@ def compile_gemm2_8wave_sdma(
                 epi_half(0)
                 if const_expr(
                     half0_only
-                ):  # MM_G2_HK: the item has no valid row in its second half
+                ):  # ``half_k``: the item has no valid row in its second half
                     epi_stamp(4)
                     epi_stamp(5)
                 elif const_expr(PAD_SKIP):
@@ -2912,7 +2912,7 @@ def compile_gemm2_8wave_sdma(
             sc_col=None,
         ):
             """The store pair (rows r, r+1 of the wave's 16, lanes 0-31 / 32-63) into S at its plan places;
-            rows past the end of S straight to the origin rank (F6's epilogue stores). ``sc_col`` (MM_G2_SHAPE,
+            rows past the end of S straight to the origin rank (F6's epilogue stores). ``sc_col`` (item shape,
             one row per store): the lane's byte offset in the row's e8m0 of this item.
             """
             orow_p = lds_typed_ptr(lds_addr(lds.E_orow), T.i32)

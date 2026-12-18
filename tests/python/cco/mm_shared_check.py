@@ -19,9 +19,9 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Round 17 S (test only): MegaMoeOp(shared_inter=) on the small path against ATOM's dense shared expert.
+"""Shared expert check (test only): MegaMoeOp(shared_inter=) on the small path against ATOM's dense shared expert.
 
-torchrun --nproc_per_node=8 tests/python/cco/mm_r17_shared.py --part check|ab [--net m3|flash|v4_pro] [--tokens ...]
+torchrun --nproc_per_node=8 tests/python/cco/mm_shared_check.py --part check|ab [--net m3|flash|v4_pro] [--tokens ...]
 
 check: a routed-only op R and a shared op S (same routed weights, m_max 512 -> small cap 512, --hint). Per case,
 expected = bf16(f32(R's output) + f32(ATOM's dense shared expert)) (M3, mm_atom_ref: ATOM's Triton quant / swigluoai,
@@ -105,7 +105,7 @@ def main():
     p.add_argument(
         "--env",
         default="",
-        help="k=v;... set while S is built (MM_SH_TILE, MM_SH_KSPLIT)",
+        help="k=v;... env set while S is built (e.g. MM_COMB_ROWS=fp8)",
     )
     p.add_argument(
         "--env2",

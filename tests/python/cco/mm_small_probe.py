@@ -240,11 +240,6 @@ def parse_arms(spec: str, base_kw: dict) -> list:
         name, _, body = a.partition(":")
         knobs, tmap, copies, rest = {}, {}, {}, []
         for it in (s.strip() for s in body.split(";") if s.strip()):
-            if it.startswith(
-                "E="
-            ):  # MM_SMALL_KNOBS while this arm's SmallPath is built ('#' between entries)
-                tmap["env"] = it[2:]
-                continue
             if it.startswith("T") and it[1:].partition("=")[0].isdigit():
                 t, _, b = it[1:].partition("=")
                 tmap[int(t)] = int(b)
@@ -1588,15 +1583,7 @@ def main(argv=None) -> int:
         Ts = [int(v) for v in args.ab_tokens.split(",") if v.strip()]
         sps = []
         for name, kn, tmap, c in arm_list[::-1] if args.arms_rev else arm_list:
-            old_env = os.environ.pop("MM_SMALL_KNOBS", None)
-            if tmap.get("env"):
-                os.environ["MM_SMALL_KNOBS"] = tmap["env"]
-            try:
-                s = SmallPath(op, cap, args.coh if c is None else int(c), kmod, kn)
-            finally:
-                os.environ.pop("MM_SMALL_KNOBS", None)
-                if old_env is not None:
-                    os.environ["MM_SMALL_KNOBS"] = old_env
+            s = SmallPath(op, cap, args.coh if c is None else int(c), kmod, kn)
             sps.append((name, s))
         for _, s in sps:
             for T in Ts + [0]:

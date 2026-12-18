@@ -335,7 +335,7 @@ def build_combine(
     # MM_FX bit 32 (only inside the fused kernel: two 256-thread blocks per 512-thread workgroup): the flag spins
     # relaxed (an acquire load invalidates L1 + L2 at every poll), then ONE system acquire per workgroup
     ACQP = int(bool(acq_pair))
-    # MM_COMB_ACT: only the blocks that own a token (block 0 at least) wait for the flags and count toward the
+    # ``act_only``: only the blocks that own a token (block 0 at least) wait for the flags and count toward the
     # last-block-out; the call's active count varies, so the last one resets the counters it used.
     # 2: the resets after the done stores (off the critical tail), and one group (<= fin_group active
     # blocks) skips the top counter
@@ -385,7 +385,7 @@ def build_combine(
         phase = fx.Int32(buffer_load(rsrc_counter, 0, vec_width=1, dtype=T.i32)) + fx.Int32(1)
         flags_base = fx.Int64(w.lsa_ptr(rank, layout.off_flags))
 
-        # MM_COMB_ACT: blocks [0, nact) own a token (tokens strided over the blocks); the others skip A and C
+        # ``act_only``: blocks [0, nact) own a token (tokens strided over the blocks); the others skip A and C
         nact = (i32_tokens < i32_nblocks).select(i32_tokens, i32_nblocks)
         nact = (nact < fx.Int32(1)).select(fx.Int32(1), nact)
         active = (fx.Int32(bid) < nact) | (fx.Int32(ACT) == fx.Int32(0))

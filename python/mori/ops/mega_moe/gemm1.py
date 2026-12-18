@@ -471,7 +471,7 @@ def compile_gemm1_sdma(
     # (issued before the epilogue, used between its halves); same words, same values
     EPI_T0 = int(bool(epi_t0) and l2_state and hoist_prologue and xcd_order and xcd_steal == 2)
     KHM_FULL, KHM_SHORT = int(khm & 1), int(bool(khm & 2))
-    # MM_G1_EARLY (``early_wgs``, 0 = off): the last ``early_wgs`` workgroups claim no GEMM1 ticket and go to GEMM2 at
+    # ``early_wgs`` (0 = off): the last ``early_wgs`` workgroups claim no GEMM1 ticket and go to GEMM2 at
     # once, where lever 2 waits for each row tile: GEMM2 items, and so the combine's puts, start in GEMM1's time
     G1_EARLY = int(early_wgs)
     if G1_EARLY and not (hoist_prologue and l2_state and 0 < G1_EARLY < num_cu - 1):
@@ -497,7 +497,7 @@ def compile_gemm1_sdma(
     LB_TOP = LB_NG * BAR_STRIDE * 4
     if FX_BITS & 64 and not (ready_first and fuse_prepare and device_arm):
         raise ValueError("MM_FX bit 64 needs the fused, device-armed ready-first build")
-    # MM_LAY1_MAX (per call): workgroup 1 alone builds the layout (written through); the scheduler starts at its
+    # ``lay1`` (per call): workgroup 1 alone builds the layout (written through); the scheduler starts at its
     # first ``ldone`` step, the workers at the last (no bit-64 early start: no grid rendezvous to start at)
     LAY1_KEY = int(bool(lay1))
     if LAY1_KEY and not (ready_first and gate_arena is not None):
@@ -509,7 +509,7 @@ def compile_gemm1_sdma(
     # F4 lever 2 (``lever2``; only inside the one-launch kernel): the epilogue's stores written through, and each
     # tile published (one tile late) on its GEMM2 row tile's counter / ready queue at ``l2_state``
     L2_STATE, L2_BMX = int(l2_state), int(l2_bmx)
-    L2_G2BM = int(l2_g2bm)  # MM_G2_SHAPE: rows of a GEMM2 row tile (lever 2's tables)
+    L2_G2BM = int(l2_g2bm)  # rows of a GEMM2 row tile (lever 2's tables)
     assert L2_G2BM % sort_block_m == 0
     if L2_STATE and not (ready_first and hoist_prologue and gate_arena is not None):
         raise ValueError("lever 2 is built for the ready-first, hoisted tile loop")

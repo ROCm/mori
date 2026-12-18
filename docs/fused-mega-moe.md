@@ -237,7 +237,6 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
     8192-32768.
   - With bf16 rows 8 ranks start them from 4096 tokens too.
   - Outputs bit for bit equal.
-  - `MM_G1_EARLY=0` turns it off.
 - On the four DeepSeek V4 layouts (V4.1 Flash and V4 Pro at EP4 and EP8)
   the big path has two settings on by default (`MM_RULE`, README "DeepSeek
   V4"): from 65 experts a rank no single-workgroup layout, V4.1 Flash's

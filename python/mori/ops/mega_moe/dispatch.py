@@ -1645,7 +1645,7 @@ def layout_phase(
     """The receiver's layout, as code any resident kernel can run: ``nb`` blocks (this one is
     ``lbid``) of ``tpb`` threads, with ``L`` the LDS address of ``layout_lds_words`` words.
 
-    ``lay1`` (MM_LAY1_MAX; = the caller's worker count, ``nb`` must be 1): ONE block builds the whole
+    ``lay1`` (= the caller's worker count, ``nb`` must be 1): ONE block builds the whole
     layout from its own LDS counts (no ``hist`` / ``cursor`` atomics, no grid rendezvous), every table
     written through; the pads and tile tables first, then ``ldone`` += 1 (the scheduler may start),
     then the routes, then ``ldone`` += ``lay1 - 1`` (the workers wait for ``lay1``, then acquire).

@@ -23,7 +23,7 @@
 one launch, bit for bit against the routed-only op plus ATOM's dense shared expert (M3: ``mm_atom_ref``; DeepSeek V4:
 ATOM's Expert on block-scaled weights), with ``routed.add_(shared)``.
 
-Every case runs ``mm_r17_shared.py --part check`` (one torchrun): eager calls at the decode token counts and every
+Every case runs ``mm_shared_check.py --part check`` (one torchrun): eager calls at the decode token counts and every
 GEMM1 K split, per-rank token counts with empty ranks and mixed splits, a late rank, back-to-back graph replays with
 fresh inputs, back-to-back calls with a late rank, the routed-only fallback with ``shared_dense``, and the arguments
 the constructor and a call refuse.
@@ -45,7 +45,7 @@ pytest.importorskip("flydsl")
 pytest.importorskip("triton")
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
-WORKER = pathlib.Path(__file__).with_name("mm_r17_shared.py")
+WORKER = pathlib.Path(__file__).with_name("mm_shared_check.py")
 _QUEUE_EXHAUSTED = "anvil.cpp"
 _SETTLE_SECONDS = 20
 #: the layouts' small-path keys (world, experts a rank, hidden, inter, topk) by net and world

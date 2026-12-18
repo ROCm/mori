@@ -5078,7 +5078,7 @@ def coh0_kwargs(kw: dict) -> dict:
     return out
 
 
-#: the cache-scope level when MM_SMALL_COH is unset: 1 where OVERRIDES were measured with it (M3, COH_DSV4), else 0
+#: the cache-scope level: 1 where OVERRIDES were measured with it (M3, COH_DSV4), else 0
 #: (aiter's)
 COH = {LAYOUT: 1, LAYOUT_EP4: 1, **dict.fromkeys(COH_DSV4, 1)}
 
@@ -5089,7 +5089,7 @@ def wide_fp8(cap: int, layout: tuple = LAYOUT) -> bool:
 
 
 def default_coh(cap: int, layout: tuple = LAYOUT) -> int:
-    """The runtime's cache-scope level when MM_SMALL_COH is unset: :data:`COH`."""
+    """The runtime's cache-scope level: :data:`COH`."""
     return COH.get(tuple(layout), 0)
 
 
@@ -5388,7 +5388,6 @@ def fit_shared(kw: dict) -> dict:
 def shared_kwargs(
     bucket: int,
     ksplit: int = 1,
-    large_from: int = 0,
     num_dispatch_cu: int = 0,
     layout: tuple = LAYOUT,
     cap: int = 0,
@@ -5399,12 +5398,11 @@ def shared_kwargs(
     EP4 T 16-40 -6..-11; aiter's 2 turns: +19..+32 us where they take two); below 128 rows at most
     SH_DISPATCH_CU producers (``num_dispatch_cu``: the bucket's); reducers that wait for every flag (no tok_done:
     the combine adds the routed sum to the shared rows once this rank's CTAs are past their shared units). The K
-    split (``v41_shared``, 1, 2 or 4) is the call's (SmallPath). ``large_from``: the 64-row tiles' first bucket (0:
-    shared_expert's). ``layout``: its SH_FORMAT quant group (128: ``sh_qgroup``), SH_FREE turns and, with ``cap``,
-    SH_CAP_KWARGS row."""
+    split (``v41_shared``, 1, 2 or 4) is the call's (SmallPath). ``layout``: its SH_FORMAT quant group (128:
+    ``sh_qgroup``), SH_FREE turns and, with ``cap``, SH_CAP_KWARGS row."""
     from .shared_expert import shared_ring, shared_tile
 
-    lf = {"large_from": large_from} if large_from else {}
+    lf = {}
     qg = SH_FORMAT.get(tuple(layout), ("1x32", 32))[1]
     if qg != 32:
         lf["qgroup"] = qg

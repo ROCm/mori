@@ -699,7 +699,7 @@ def case_reject(comm, world):
     }.items():  # fmt: skip
         out[name] = _outcome(lambda: MegaMoeOp(comm, **{**base, **kw}).close())
     if world == 8:
-        # V4 Pro EP8 sends wide FP8 rows on the small path, written through at MM_SMALL_COH >= 1
+        # V4 Pro EP8 sends wide FP8 rows on the small path, written through at cache scope 1
         pro = dict(
             experts=384,
             topk=6,
@@ -709,11 +709,7 @@ def case_reject(comm, world):
             small=256,
             comb_rows="fp8",
         )
-        os.environ["MM_SMALL_COH"] = "1"
-        try:
-            out["small_coh_wide_fp8"] = _outcome(lambda: MegaMoeOp(comm, **pro).close())
-        finally:
-            del os.environ["MM_SMALL_COH"]
+        out["small_coh_wide_fp8"] = _outcome(lambda: MegaMoeOp(comm, **pro).close())
         # an explicit small path with an activation its layout's tables are not for (also with the shared expert)
         oai = dict(act="swigluoai", swiglu_limit=7.0)
         flash = dict(pro, hidden=5120, inter=2304, **oai)

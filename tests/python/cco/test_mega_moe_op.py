@@ -273,15 +273,13 @@ def _small_ran(recs):
 
 
 @requires_world
-@pytest.mark.parametrize("coh", ["1", "0"])
-def test_small_path_m3(coh):
+def test_small_path_m3():
     """MiniMax M3 on an m_max 256 instance (the small path, automatic): every token bucket,
     graphs at 1, 256 and uneven counts, calls mixing every size class on the ranks (0 included),
     uneven counts with a late rank, hot / ``-1`` / zipf routes,
     two layers into an ``out=`` with a NaN tail that must stay NaN, and 200 back-to-back calls
-    of 0-16 tokens with no host sync, against the reference with BF16 expert rows; at the
-    default cache scope and at ``MM_SMALL_COH=0``."""
-    recs = _run_cases("--case", "small", "--net", "m3", env={"MM_SMALL_COH": coh})
+    of 0-16 tokens with no host sync, against the reference with BF16 expert rows."""
+    recs = _run_cases("--case", "small", "--net", "m3")
     assert all(c == 256 for c in _small_ran(recs)), recs["path"]
     for key in ("correct", "uneven", "skew", "routes", "layers", "stress"):
         bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
@@ -291,7 +289,7 @@ def test_small_path_m3(coh):
 @_gpus(4)
 def test_small_path_m3_ep4():
     """The small path's EP4 layout (4 ranks x 32 experts, its own tables): ``test_small_path_m3``'s
-    cases at the default cache scope."""
+    cases."""
     recs = _run_cases("--case", "small", "--net", "m3", world=4)
     assert all(c == 256 for c in _small_ran(recs)), recs["path"]
     for key in ("correct", "uneven", "skew", "routes", "layers", "stress"):

@@ -41,10 +41,50 @@ import os
 import torch
 import torch.distributed as dist
 
-from mori.cco import Communicator
-from mori.ops.mega_moe import MegaMoeOp
+from mori.cco import Communicator, UniqueId
+from mori.ops.mega_moe import MegaMoeOp, MegaMoeWeights
 
-from mm_trace import NETS, inputs, rand_weights, setup
+NETS = dict(
+    m3=dict(
+        hidden=6144, inter=3072, experts=128, topk=4, swiglu_limit=7.0, act="swigluoai"
+    ),
+    flash=dict(
+        hidden=5120, inter=2304, experts=384, topk=6, swiglu_limit=10.0, act="silu"
+    ),
+    v4_pro=dict(
+        hidden=7168, inter=3072, experts=384, topk=6, swiglu_limit=10.0, act="silu"
+    ),
+)
+
+
+def setup():
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
+    dist.init_process_group(backend="cpu:gloo")
+    rank, world = dist.get_rank(), dist.get_world_size()
+    payload = [bytes(Communicator.get_unique_id()) if rank == 0 else None]
+    dist.broadcast_object_list(payload, src=0)
+    return rank, world, UniqueId.from_bytes(payload[0])
+
+
+def rand_weights(epr, H, inter, seed):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    u8 = dict(dtype=torch.uint8, device="cuda")
+
+    def rb(*shape):
+        return torch.randint(0, 256, shape, generator=g, device="cuda").to(torch.uint8)
+
+    w1, w2 = rb(epr, 2 * inter, H // 2), rb(epr, H, inter // 2)
+    s1 = torch.full((epr * 2 * inter * H // 32,), 0x77, **u8)
+    s2 = torch.full((epr * H * inter // 32,), 0x77, **u8)
+    return MegaMoeWeights(w1, s1, w2, s2)
+
+
+def inputs(T, E, K, H, seed):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn((T, H), device="cuda", generator=g).to(torch.bfloat16)
+    ids = torch.rand((T, E), device="cuda", generator=g).topk(K, dim=-1).indices
+    w = torch.rand((T, K), device="cuda", generator=g)
+    return x, w.float().contiguous(), ids.to(torch.int32).contiguous()
 
 
 def units_of(ids, epr, rank, R):

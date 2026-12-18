@@ -56,7 +56,7 @@ WT_CM = 1 | 16
 
 
 def l2_bmx(recv_cap, experts, *, bm):
-    """Row tiles at most: every expert's rows padded to 256 (``bm``, MM_G2_SHAPE: the row tile's height)."""
+    """Row tiles at most: every expert's rows padded to 256 (``bm``: the GEMM2 item's rows, the row tile's height)."""
     return (int(recv_cap) + bm - 1) // bm + int(experts) + 1
 
 

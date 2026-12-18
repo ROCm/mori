@@ -239,7 +239,7 @@ def compile_fused(
     )
     END_ON = int(
         bool(end_stamp)
-    )  # MM_TRACE: [5] = combine end, without the landing wait
+    )  # trace builds: [5] = combine end, without the landing wait
     FX_TAG = str(fx_tag)  # MM_FX: the phases' switches, in the name and the JIT key
     SW = STAMP_W_LAND if (LAND_ON or END_ON) else STAMP_W
     k1, k2 = g1["kernel"], g2["kernel"]
