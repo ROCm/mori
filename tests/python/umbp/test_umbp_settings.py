@@ -235,6 +235,15 @@ def test_the_settings_of_a_protected_class_carry_a_caution_and_are_written_all_t
     assert store.post({"values": {"state.1.weight": 2}})[0] == 200
     plain = settings.Store(FakeStore()).get()["settings"]
     assert not any("caution" in e for e in plain.values())
+    # a class by the document's name is the same class, to the caution and the advice
+    short = settings.Store(FakeStore(), protect=("state.1",))
+    assert short.protect == ("umbp.state.1",)
+    s = short.get()["settings"]
+    assert sorted(n for n, e in s.items() if "caution" in e) == told
+    # a chain class's fixed admit and demote carry it as its other settings do
+    chain = settings.Store(FakeStore(), protect=("kv.10",)).get()["settings"]
+    assert all("caution" in e for n, e in chain.items() if n.startswith("kv.10."))
+    assert chain["kv.10.admit"]["writable"] is False
 
 
 def test_a_write_can_be_held_to_what_the_writer_read():

@@ -81,8 +81,9 @@ PREFIX = "umbp."  # of the library's names; a name of the document is without it
 OPERATIONS = 16  # the writes remembered by their operation_id
 MARK_GAP = 0.01  # a pair's low stays this far under its high
 CAUTION = (  # of a protected class's settings
-    "protected at start: its counts do not show that a key of another class cannot be used "
-    "without a key of this one"
+    "protected (--protect): a key of another class may not be usable without a key of "
+    "this one, which its counts do not show; a write is taken, an automatic search "
+    "should leave it"
 )
 BODY_MAX = 1 << 20  # bytes of a request body that are read
 _TYPE = {"float": "number", "bool": "boolean", "cat": "string", "ladder": "integer"}
@@ -152,11 +153,13 @@ def entries(
         out[k.name[len(PREFIX) :]] = e
     for pool in facts["umbp.chain_pools"]:  # fixed, and there to be read
         for tag in facts["umbp.pools"][pool]:
+            warn = {"caution": CAUTION} if f"{PREFIX}{pool}.{tag}" in protect else {}
             for field in CHAIN_FIXED:
                 out[f"{pool}.{tag}.{field}"] = {
                     "type": _TYPE[FIELD[field].kind],
                     "current_value": FIELD[field].default,
                     "writable": False,
+                    **warn,
                     "description": "fixed: a gap in a prefix chain loses what follows it",
                 }
     return out
@@ -195,8 +198,8 @@ class Store:
     client   a client of the store (umbp_entry.client)
     chain    the pools whose classes hold prefix chains: their admit and demote are fixed
     tiers    the store's media, top first, where the caller knows them (state.facts)
-    protect  classes (`umbp.<pool>.<tag>`, the library's names) the advice leaves alone; their
-             settings carry a caution
+    protect  classes the advice leaves alone, by the library's names (`umbp.<pool>.<tag>`) or
+             by the document's (`<pool>.<tag>`); their settings carry a caution
     page     () -> the store's metrics page as text, for the advice; None without one
     window_s, every_s   the advice is read from the samples of the last window_s, one every every_s
     """
@@ -214,6 +217,8 @@ class Store:
         component: str = "umbp",
     ):
         self.client, self.chain, self.tiers = client, tuple(chain), tiers
+        # (a class by the document's name, without the prefix, is the library's again)
+        protect = (p if p.startswith(PREFIX) else PREFIX + p for p in protect)
         self.protect, self.page, self.policy = tuple(protect), page, policy
         self.component, self.every_s = component, every_s
         self.lock = (

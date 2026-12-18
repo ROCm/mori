@@ -210,7 +210,9 @@ curl -s http://127.0.0.1:9400/settings | python3 -m json.tool
 - A watermark's range is what one write may set now: the pair stays in order, and a drop is
   one `MARK_STEP` or as far as the value the store started with.
 - A weight has `scale: "log"`: a step of it is a ratio. The settings of a class in `--protect`
-  have a `caution`: a write of one is taken, a tool that searches by itself leaves it.
+  have a `caution`: a write of one is taken, a tool that searches by itself leaves it. Here
+  `--protect` takes a class by the library's name (`umbp.state.1`) or the document's
+  (`state.1`).
 - Nothing is kept but the last 16 operations; every request reads the store. `initial_value`
   is the store's `table_at_start` and `at_start`, `revision` the sum of the versions the store
   counts, `boot_id` its `started_unix_s`. A change by another path (`mori umbp apply`, an
