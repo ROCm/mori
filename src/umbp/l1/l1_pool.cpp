@@ -577,9 +577,10 @@ BackingStoreOptions BackingStoreOptionsFromEnv() {
     const std::string policy(write);
     if (policy == "publish") {
       options.write_at_publish = true;
+    } else if (policy == "adaptive") {
+      options.adaptive = true;
     } else if (policy != "ahead") {
-      MORI_UMBP_WARN("[L1Pool] UMBP_L1_DRAM_WRITE={} is neither `ahead` nor `publish`: ahead",
-                     policy);
+      MORI_UMBP_WARN("[L1Pool] unknown UMBP_L1_DRAM_WRITE={}: using ahead", policy);
     }
   }
   return options;
@@ -591,16 +592,23 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
   store_ = std::move(store);
   store_on_ = store_ != nullptr;
   store_options_ = options;
+  store_pressure_ = false;
   store_options_.threads = std::max<uint32_t>(1, options.threads);
   if (!store_on_) return;
   stopping_ = false;
+  const char* initial_policy = "";
+  if (store_options_.adaptive) {
+    initial_policy =
+        "publish and retain loaded copies until pressure (UMBP_L1_DRAM_WRITE=adaptive); ";
+  } else if (store_options_.write_at_publish) {
+    initial_policy =
+        "every block is written once its publish has landed (UMBP_L1_DRAM_WRITE=publish); "
+        "what that misses, ";
+  }
   MORI_UMBP_INFO(
       "[L1Pool] backing store: {}a key's last L1 copy is written {}{}, over {} store calls at "
       "once",
-      store_options_.write_at_publish
-          ? "every block is written once its publish has landed (UMBP_L1_DRAM_WRITE=publish); "
-            "what that misses, "
-          : "",
+      initial_policy,
       store_options_.write_at_eviction ? "at its eviction" : "only ahead of its eviction",
       store_options_.write_at_eviction && store_options_.ahead > 0 ? " and ahead of it" : "",
       store_options_.threads);
@@ -610,15 +618,15 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
       "(UMBP_L1_STORE_EVICT_HELD={})",
       store_options_.release_held ? "named first" : "not named",
       store_options_.release_held ? 1 : 0);
-  if ((store_options_.ahead > 0 || store_options_.write_at_publish) && !store_worker_.joinable()) {
+  if ((store_options_.ahead > 0 || WriteAtPublishLocked()) && !store_worker_.joinable()) {
     stopping_ = false;
     store_worker_ = std::thread(&PoolManager::StoreWorker, this);
   }
   if (store_options_.remove_on_load) {
     MORI_UMBP_INFO(
-        "[L1Pool] load and remove: the store gives up a block {} ms after a pool has loaded it "
+        "[L1Pool] load and remove{}: the store gives up a block {} ms after a pool has loaded it "
         "(UMBP_L1_DRAM_LOAD_REMOVE=1); the block is written again when its last L1 copy goes",
-        store_options_.remove_delay_ms);
+        store_options_.adaptive ? " after pressure" : "", store_options_.remove_delay_ms);
     if (!remove_worker_.joinable()) {
       stopping_ = false;
       remove_worker_ = std::thread(&PoolManager::RemoveWorker, this);
@@ -1132,6 +1140,17 @@ std::vector<std::string> PoolManager::StoreSpaces() const {
   return spaces;
 }
 
+void PoolManager::NoteStorePressureLocked() {
+  if (!store_on_ || !store_options_.adaptive || store_pressure_) return;
+  // Change only future offers and loads. The workers drain previously queued
+  // work normally, including any store calls that already hold pins.
+  store_pressure_ = true;
+  MORI_UMBP_INFO(
+      "[L1Pool] adaptive: store requested space, switching to ahead "
+      "(remove_on_load={})",
+      store_options_.remove_on_load);
+}
+
 void PoolManager::StoreWillDrop(const std::string& space, const std::vector<std::string>& keys) {
   std::lock_guard<std::mutex> lock(mutex_);
   // A write or a load of one of these keys in flight has an answer from
@@ -1139,6 +1158,7 @@ void PoolManager::StoreWillDrop(const std::string& space, const std::vector<std:
   for (const std::string& key : keys) NoteStoreDropLocked(space, &key);
   Group* group = GroupOfSpaceLocked(space);
   if (group == nullptr) return;
+  if (!keys.empty()) NoteStorePressureLocked();
   for (const std::string& key : keys) {
     const auto entry = group->content.find(key);
     if (entry == group->content.end()) continue;
@@ -1205,6 +1225,10 @@ void PoolManager::StoreCleared() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     NoteStoreDropLocked(std::string(), nullptr);
+    if (store_options_.adaptive) {
+      store_pressure_ = false;
+      pending_removes_.clear();
+    }
     for (auto& entry : groups_) ForgetStoredLocked(&entry.second);
   }
   MORI_UMBP_INFO("[L1Pool] the backing store was cleared: nothing the pools hold counts as stored");
@@ -1345,6 +1369,7 @@ std::vector<PoolManager::StoreKeys> PoolManager::ReleaseToStore(uint64_t bytes, 
   std::vector<StoreKeys> out;
   std::unique_lock<std::mutex> lock(mutex_);
   if (!store_on_ || !store_options_.release_held || bytes == 0 || max_keys == 0) return out;
+  NoteStorePressureLocked();
   uint64_t wanted_bytes = bytes;
   size_t wanted_keys = max_keys;
   struct Source {
@@ -1462,7 +1487,7 @@ int PoolManager::WritePinnedLocked(std::unique_lock<std::mutex>& lock, Pool* poo
 PoolManager::WriterRound PoolManager::WriteFresh() {
   WriterRound round;
   std::unique_lock<std::mutex> lock(mutex_);
-  if (!store_on_ || !store_options_.write_at_publish) return round;
+  if (!store_on_ || (!store_options_.write_at_publish && !store_options_.adaptive)) return round;
   const auto worth_writing = [](const Pool& pool, uint32_t slot) {
     if (slot >= pool.slots.size()) return false;
     const Slot& s = pool.slots[slot];
@@ -1618,8 +1643,10 @@ void PoolManager::RemoveWorker() {
       continue;
     }
     const auto now = std::chrono::steady_clock::now();
-    if (pending_removes_.front().ready > now) {
-      remove_wake_.wait_until(lock, pending_removes_.front().ready);
+    // A store clear can release the queue while the wait drops the lock.
+    const auto ready = pending_removes_.front().ready;
+    if (ready > now) {
+      remove_wake_.wait_until(lock, ready);
       continue;
     }
     if (!store_on_ || store_ == nullptr) {
@@ -1703,7 +1730,7 @@ void PoolManager::RemoveWorker() {
             unstored = true;
           }
         }
-      } else if (pinned[i].tries + 1 < kRemoveTries) {
+      } else if (RemoveOnLoadLocked() && pinned[i].tries + 1 < kRemoveTries) {
         pending_removes_.push_back(PendingRemove{space, std::move(keys[i]), retry_at,
                                                  static_cast<uint8_t>(pinned[i].tries + 1)});
       } else {
@@ -2885,7 +2912,7 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
         ++pool->published_slots;
         // Write-through: to the store as soon as it has landed, unless the
         // store was given this key already.
-        if (store_options_.write_at_publish && BackedLocked(pool) && !holders.stored) {
+        if (WriteAtPublishLocked() && BackedLocked(pool) && !holders.stored) {
           if (pool->fresh.size() >= pool->num_slots) pool->fresh.pop_front();
           pool->fresh.push_back(op.slot);
           queued = queued || Readable(*pool, s);
@@ -3331,7 +3358,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
         // afterwards, as content never written). The store's copy, aged from
         // this read, is given up once the lease is over and the slot is
         // published; a write of the block then is a real one.
-        if (store_options_.remove_on_load && step.src == nullptr &&
+        if (RemoveOnLoadLocked() && step.src == nullptr &&
             store_generation_now == store_call.generation && store_key_dropped[i] == 0) {
           pending_removes_.push_back(
               PendingRemove{store_call.space, key,
@@ -3370,7 +3397,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
         MarkStoredLocked(&entry->second);
         // Load and remove: ask the store to give this copy up once its read
         // lease is over. Until it has, the mark above stands.
-        if (store_options_.remove_on_load && entry->second.stored) {
+        if (RemoveOnLoadLocked() && entry->second.stored) {
           pending_removes_.push_back(
               PendingRemove{store_call.space, key,
                             std::chrono::steady_clock::now() +
@@ -3459,7 +3486,7 @@ Status PoolManager::Clear(const std::string& pool_id) {
     ForgetStoredLocked(group);
     // Write-through: what the group's other pools still hold is written
     // again, where the group now looks.
-    if (store_options_.write_at_publish) {
+    if (WriteAtPublishLocked()) {
       for (auto& entry : group->content) {
         for (const Holder& holder : entry.second) {
           if (BackedLocked(holder.pool)) holder.pool->ready.push_back(holder.slot);
