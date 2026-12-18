@@ -1174,6 +1174,7 @@ void PoolManager::StoreWillDrop(const std::string& space, const std::vector<std:
 void PoolManager::StoreDropped(const std::string& space, const std::vector<std::string>& keys,
                                const std::vector<bool>& gone) {
   bool unstored = false;
+  bool answered = false;  // a key a pool holds is no longer being dropped
   {
     std::lock_guard<std::mutex> lock(mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -1188,7 +1189,7 @@ void PoolManager::StoreDropped(const std::string& space, const std::vector<std::
       const auto entry = group->content.find(keys[i]);
       if (entry == group->content.end()) continue;
       Holders& holders = entry->second;
-      if (holders.dropping != 0) --holders.dropping;
+      if (holders.dropping != 0 && --holders.dropping == 0) answered = true;
       if (!dropped) {
         // The store kept it after all (a reader held it): it is there. Not
         // while another of its evictions is still dropping the key, and not
@@ -1219,6 +1220,8 @@ void PoolManager::StoreDropped(const std::string& space, const std::vector<std::
   // What a pool holds unwritten again may be in the share the writer keeps
   // written.
   if (unstored) store_wake_.notify_one();
+  // An eviction may be waiting to write one of these keys (`Grant`).
+  if (answered) idle_.notify_all();
 }
 
 void PoolManager::StoreCleared() {
@@ -1233,6 +1236,7 @@ void PoolManager::StoreCleared() {
   }
   MORI_UMBP_INFO("[L1Pool] the backing store was cleared: nothing the pools hold counts as stored");
   store_wake_.notify_one();
+  idle_.notify_all();  // no key is being dropped any more (`Grant`)
 }
 
 void PoolManager::SetReleaseRest(std::chrono::milliseconds rest) {
@@ -2018,7 +2022,7 @@ void PoolManager::UnvacateLocked(Pool* pool, uint32_t slot) {
 }
 
 bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::string>* evicted,
-                                 bool settled_only, std::vector<StoreSlot>* victims) {
+                                 bool settled_only, std::vector<StoreSlot>* victims, bool lossy) {
   // Vacant slots whose owner's writes have landed since they were released.
   while (!pool->unsettled.empty() && pool->unsettled.begin()->first <= pool->committed) {
     pool->vacant.insert(pool->unsettled.begin()->second);
@@ -2050,6 +2054,27 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
   const auto takeable = [&](const Slot& s) {
     return s.pins == 0 && s.writers == 0 && (!settled_only || Fillable(*pool, s));
   };
+  // A last copy the store still needs and cannot be given yet: its owner's
+  // device may still be writing it, or the store is dropping its key (it would
+  // answer that it has the key, and then not have it). Taking it loses it. It
+  // is passed over, and moved behind what loses nothing so that the next
+  // eviction does not walk past it again; it goes only when nothing else is
+  // free, not even a vacant slot that has not settled, and the caller allows
+  // it (`lossy`). An owner that has never reported progress cannot land what
+  // it publishes: its content goes as any other.
+  const auto unwritable = [&](const Slot& s) {
+    return victims != nullptr && store_options_.write_at_eviction &&
+           NeedsWriteBackLocked(pool, s) &&
+           ((pool->committed != 0 && !Readable(*pool, s)) || s.content->second.dropping != 0);
+  };
+  uint32_t unwritten = kNoSlot;  // the coldest copy passed over
+  uint64_t passed = 0;
+  const auto pass_over = [&](SlotList* list, uint32_t candidate) {
+    if (unwritten == kNoSlot) unwritten = candidate;
+    ++passed;
+    Unlink(pool, list, candidate);
+    PushBack(pool, list, candidate);
+  };
   // How many pools of the group hold `s`'s key, this one included.
   const auto copies = [&](const Slot& s) -> size_t {
     return s.content == nullptr ? 0 : s.content->second.size();
@@ -2061,9 +2086,11 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
   // every eviction (a prefix is a run of hundreds of slots of the same age,
   // all to keep or all spare). `kept` is evicted from only when `lru` holds
   // nothing to take.
+  // Each walk looks at a slot once: a copy passed over goes to the tail of the
+  // list it is walking.
   bool found = false;
   uint32_t victim = 0;
-  for (uint32_t it = pool->lru.head; it != kNoSlot;) {
+  for (uint32_t it = pool->lru.head, left = pool->lru.size; it != kNoSlot && left != 0; --left) {
     Slot& s = pool->slots[it];
     const uint32_t next = s.next;
     if (!takeable(s)) {
@@ -2071,9 +2098,14 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
       continue;
     }
     if (KeepCopiesLocked() == 0 || IsSpareLocked(pool, it)) {
-      victim = it;
-      found = true;
-      break;
+      if (!unwritable(s)) {
+        victim = it;
+        found = true;
+        break;
+      }
+      pass_over(&pool->lru, it);
+      it = next;
+      continue;
     }
     Unlink(pool, &pool->lru, it);
     PushBack(pool, &pool->kept, it);
@@ -2081,26 +2113,44 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
     it = next;
   }
   if (!found) {
-    for (uint32_t candidate = pool->kept.head; candidate != kNoSlot;
-         candidate = pool->slots[candidate].next) {
-      if (takeable(pool->slots[candidate])) {
-        victim = candidate;
-        found = true;
-        break;
+    for (uint32_t it = pool->kept.head, left = pool->kept.size; it != kNoSlot && left != 0;
+         --left) {
+      const uint32_t next = pool->slots[it].next;
+      if (takeable(pool->slots[it])) {
+        if (!unwritable(pool->slots[it])) {
+          victim = it;
+          found = true;
+          break;
+        }
+        pass_over(&pool->kept, it);
       }
+      it = next;
     }
   }
-  if (!found) return take_unsettled();
+  if (!found) {
+    const bool unsettled = take_unsettled();
+    if (unsettled || !lossy || unwritten == kNoSlot) {
+      pool->unwritable_skips += passed;
+      return unsettled;
+    }
+    // The caller has waited for these to become writable, in vain: the
+    // coldest goes as it went before, and is lost.
+    victim = unwritten;
+    --passed;
+    ++pool->unwritable_lost;
+  }
+  pool->unwritable_skips += passed;
   Slot& s = pool->slots[victim];
   *slot = victim;
   UncacheLocked(pool, victim);
   if (s.content != nullptr) {
     if (copies(s) > 1) ++pool->evicted_spare;
     if (victims != nullptr && NeedsWriteBackLocked(pool, s)) {
-      // Content its owner is still writing cannot be read out: it is lost. So
-      // is content not written ahead when evictions do not wait for the store,
-      // and content the store is dropping right now: it would answer that it
-      // has the key, and then not have it.
+      // Content its owner is still writing cannot be read out: it is lost
+      // (taken only as said above, or from an owner that never reported
+      // progress). So is content not written ahead when evictions do not wait
+      // for the store, and content the store is dropping right now: it would
+      // answer that it has the key, and then not have it.
       if (store_options_.write_at_eviction && Readable(*pool, s) && !s.content->second.dropping) {
         victims->push_back(StoreSlot{victim, s.content->first});
       } else {
@@ -2112,9 +2162,12 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
     if (++pool->evicted % kEvictionLogEvery == 0) {
       MORI_UMBP_INFO(
           "[L1Pool] evictions pool={} total={} spare_copy={} cached={} last_copies_kept={} "
-          "vacant={}",
+          "vacant={} unwritable_passed={} unwritable_waits={} unwritable_wait_ms={} "
+          "unwritable_lost={} lost={}",
           pool->id, pool->evicted, pool->evicted_spare, pool->lru.size + pool->kept.size,
-          pool->kept.size, pool->vacant.size() + pool->unsettled.size());
+          pool->kept.size, pool->vacant.size() + pool->unsettled.size(), pool->unwritable_skips,
+          pool->unwritable_waits, pool->unwritable_wait_micros / 1000, pool->unwritable_lost,
+          pool->lost_slots);
     }
   }
   return true;
@@ -2569,20 +2622,37 @@ AllocateResult PoolManager::Grant(const std::string& pool_id, uint32_t count, ui
   // A victim is unindexed and held immediately. Its old bytes must survive
   // until the write completes, even if we return the slot ID early.
   std::vector<StoreSlot> victims;
+  // Once the wait for last copies that cannot be written yet has run out,
+  // they are taken as they were before, and lost: the owner is not left with
+  // fewer slots than it used to get.
+  bool lossy = false;
+  bool waited = false;
+  uint64_t waited_micros = 0;
+  uint64_t lost = 0;  // by this call, after its wait
   while (result.slots.size() < count) {
     uint32_t slot = 0;
     const bool required = result.slots.size() < min_count;
+    const uint64_t passed = pool->unwritable_skips;
+    const uint64_t lost_before = pool->unwritable_lost;
     if (TakeFreeLocked(pool, &slot, required ? &result.evicted_keys : nullptr,
-                       /*settled_only=*/false, &victims)) {
+                       /*settled_only=*/false, &victims, lossy)) {
+      lost += pool->unwritable_lost - lost_before;
       pool->slots[slot].state = SlotState::kHeld;
       ++pool->held;
       result.slots.push_back(slot);
       continue;
     }
     if (!required) break;
-    // Every remaining free slot is being read by a copy; those finish quickly.
-    if (!HasPinnedFreeLocked(pool)) break;
-    if (idle_.wait_until(lock, deadline) == std::cv_status::timeout) break;
+    // Every remaining free slot is being read by a copy, and those finish
+    // quickly, or holds a last copy the store still needs and cannot be given
+    // yet: the owner's Commit lands what it published before this call, and
+    // the store reports what became of a key it is dropping. Both wake this
+    // wait, as copies that finish do. Nothing here waits for the caller.
+    const bool unwritable = pool->unwritable_skips != passed;
+    if (!unwritable && !HasPinnedFreeLocked(pool)) break;
+    const auto wait_started = std::chrono::steady_clock::now();
+    const bool timed_out = idle_.wait_until(lock, deadline) == std::cv_status::timeout;
+    if (timed_out && !unwritable) break;
     pool = FindLocked(pool_id);
     if (pool == nullptr || !pool->bound || pool->quarantined) {
       result.status = Status::Error("pool " + pool_id + " was detached");
@@ -2590,6 +2660,24 @@ AllocateResult PoolManager::Grant(const std::string& pool_id, uint32_t count, ui
       idle_.notify_all();
       return result;
     }
+    if (unwritable) {
+      const uint64_t micros =
+          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - wait_started)
+                                    .count());
+      waited_micros += micros;
+      pool->unwritable_wait_micros += micros;
+      if (!waited) ++pool->unwritable_waits;
+      waited = true;
+      if (timed_out) lossy = true;
+    }
+  }
+  if (lost != 0) {
+    MORI_UMBP_WARN(
+        "[L1Pool] pool={} waited {} ms for last copies the store has not got to become writable "
+        "(the owner's Commit, or the store's word on a key it is dropping) and took {} anyway: "
+        "unwritable_lost_total={} lost_total={}",
+        pool_id, waited_micros / 1000, lost, pool->unwritable_lost, pool->lost_slots);
   }
   if (!victims.empty()) {
     const StoreCall call = StoreCallLocked(pool);

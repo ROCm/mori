@@ -49,4 +49,8 @@ incoming fetch before it publishes the new key.
 `dropped_queued_slots` counts the deliberate skips and is a subset of
 `lost_slots`. Skipping saves can lower subsequent cache hit rates. Reserving
 a full prompt still consumes capacity immediately, and selection of victims
-remains synchronous.
+remains synchronous. A dirty victim must be readable when it is selected:
+a last copy whose stamp the owner has not committed yet is passed over while
+anything else is free. If nothing else is, `reserve` and `allocate` wait up
+to two seconds for the owner's commit, so keep reporting progress from a
+thread that does not wait on them.

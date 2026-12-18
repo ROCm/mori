@@ -1309,6 +1309,18 @@ class L1StoreTest : public L1PoolTest {
     EXPECT_TRUE(manager->Apply(id, {Op{OpKind::kPublish, got.slots[0], key}}, stamp).ok);
     return got.slots[0];
   }
+  // Allocate one slot of p<device> and publish and release it under `key` at
+  // `stamp`: cached, and not readable before a Commit reaches the stamp.
+  uint32_t CacheAt(int device, const std::string& key, uint64_t stamp) {
+    const std::string id = "p" + std::to_string(device);
+    AllocateResult got = manager->Allocate(id, 1);
+    EXPECT_EQ(got.slots.size(), 1u);
+    const uint32_t slot = got.slots[0];
+    EXPECT_TRUE(
+        manager->Apply(id, {Op{OpKind::kPublish, slot, key}, Op{OpKind::kRelease, slot, ""}}, stamp)
+            .ok);
+    return slot;
+  }
 
   template <typename Fn>
   static bool Eventually(Fn&& done) {
@@ -2053,6 +2065,8 @@ TEST_F(L1StoreTest, WritingAheadSkipsWhatItsOwnerIsStillWriting) {
 }
 
 TEST_F(L1StoreTest, AnEvictedSlotItsOwnerIsStillWritingIsLostNotWritten) {
+  // An owner that has never reported progress: nothing it stamps lands as far
+  // as the pools know, so there is nothing to wait for.
   Bring();
   AllocateResult got = manager->Allocate("p0", 1);
   ASSERT_TRUE(manager
@@ -2062,6 +2076,89 @@ TEST_F(L1StoreTest, AnEvictedSlotItsOwnerIsStillWritingIsLostNotWritten) {
                           /*stamp=*/900)
                   .ok);
   EvictAll(0);  // before the owner's Commit reaches the stamp
+  EXPECT_EQ(store->write_calls, 0);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 1u);
+}
+
+// ---- A last copy the store still needs, whose owner's writes have not
+// landed yet. The owner reports its progress, so the pools can wait for it. --
+
+TEST_F(L1StoreTest, AnEvictionTakesWhatLosesNothingBeforeALastCopyItsOwnerIsStillWriting) {
+  Bring();
+  ASSERT_TRUE(manager->Commit("p0", 1).ok);  // the owner reports its device's progress
+  const uint32_t late = CacheAt(0, "late", /*stamp=*/900);
+  Cache(0, {"old"}, 1);  // landed, and released after "late"
+  ASSERT_EQ(manager->Allocate("p0", kSlots - 2).slots.size(), kSlots - 2);
+  // "late" is the colder of the two, but the store cannot be given it yet.
+  const AllocateResult first = manager->Allocate("p0", 1);
+  EXPECT_EQ(first.evicted_keys, std::vector<std::string>{"old"});
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 1u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  EXPECT_EQ(StatsOf("p0").cached, 1u);
+  Fill(0, late, 9);  // the forward lands
+  ASSERT_TRUE(manager->Commit("p0", 900).ok);
+  const AllocateResult second = manager->Allocate("p0", 1);
+  EXPECT_EQ(second.slots, std::vector<uint32_t>{late});
+  EXPECT_EQ(second.evicted_keys, std::vector<std::string>{"late"});
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 2u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  const FetchResult fetched = manager->Fetch("p1", {"late"});
+  ASSERT_EQ(fetched.slots.size(), 1u);
+  EXPECT_TRUE(Holds(1, fetched.slots[0], 9));
+}
+
+TEST_F(L1StoreTest, AnEvictionWithNothingElseToTakeWaitsForTheOwnersCommitAndWritesTheCopy) {
+  Bring();
+  ASSERT_TRUE(manager->Commit("p0", 1).ok);
+  const uint32_t late = CacheAt(0, "late", /*stamp=*/900);
+  ASSERT_EQ(manager->Allocate("p0", kSlots - 1).slots.size(), kSlots - 1);  // the rest is held
+  auto next = std::async(std::launch::async, [&] { return manager->Allocate("p0", 1); });
+  EXPECT_EQ(next.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout)
+      << "the only slot left holds what the store has not got and cannot read yet";
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  Fill(0, late, 9);  // the forward lands
+  ASSERT_TRUE(manager->Commit("p0", 900).ok);
+  const AllocateResult granted = next.get();
+  EXPECT_EQ(granted.slots, std::vector<uint32_t>{late});
+  EXPECT_EQ(granted.evicted_keys, std::vector<std::string>{"late"});
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 1u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  const FetchResult fetched = manager->Fetch("p1", {"late"});
+  ASSERT_EQ(fetched.slots.size(), 1u);
+  EXPECT_TRUE(Holds(1, fetched.slots[0], 9));
+}
+
+TEST_F(L1StoreTest, AReservationWaitsForTheOwnersCommitRatherThanLoseALastCopy) {
+  Bring();
+  ASSERT_TRUE(manager->Commit("p0", 1).ok);
+  const uint32_t late = CacheAt(0, "late", /*stamp=*/900);
+  ASSERT_EQ(manager->Allocate("p0", kSlots - 1).slots.size(), kSlots - 1);
+  auto next = std::async(std::launch::async, [&] { return manager->Reserve("p0", 1); });
+  EXPECT_EQ(next.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+  Fill(0, late, 9);
+  ASSERT_TRUE(manager->Commit("p0", 900).ok);
+  const AllocateResult grant = next.get();
+  ASSERT_EQ(grant.slots, std::vector<uint32_t>{late});
+  ASSERT_EQ(grant.pending_slots, std::vector<uint32_t>{late});
+  ASSERT_TRUE(manager->WaitWritable("p0", grant.reservation, {late}).ok);
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 1u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  std::vector<uint8_t> expected(kUnitA, 9);
+  expected.insert(expected.end(), kUnitB, 109);
+  EXPECT_EQ(store->Object("late"), expected);
+}
+
+TEST_F(L1StoreTest, AnEvictionThatWaitedInVainForTheOwnersCommitTakesTheCopyAsBefore) {
+  Bring();
+  ASSERT_TRUE(manager->Commit("p0", 1).ok);
+  const uint32_t late = CacheAt(0, "late", /*stamp=*/900);
+  ASSERT_EQ(manager->Allocate("p0", kSlots - 1).slots.size(), kSlots - 1);
+  const auto started = std::chrono::steady_clock::now();
+  const AllocateResult granted = manager->Allocate("p0", 1);  // no Commit comes
+  EXPECT_GE(std::chrono::steady_clock::now() - started, std::chrono::milliseconds(1900))
+      << "it waited for the owner's Commit first";
+  EXPECT_EQ(granted.slots, std::vector<uint32_t>{late}) << "and is not left short";
+  EXPECT_EQ(granted.evicted_keys, std::vector<std::string>{"late"});
   EXPECT_EQ(store->write_calls, 0);
   EXPECT_EQ(StatsOf("p0").lost_slots, 1u);
 }
@@ -2792,10 +2889,34 @@ TEST_F(L1StoreTest, ALastCopyEvictedWhileTheStoreIsDroppingItsKeyIsCountedLost) 
   ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);
   const int writes = store->write_calls;
   manager->StoreWillDrop(Space(), {"a"});
-  // The store would still answer that it has the key: it is not asked.
+  // The store would still answer that it has the key: it is not asked. Nor
+  // does it say what became of the key, so once the eviction has waited for
+  // that as long as it waits for anything, it takes the copy.
   EvictAll(1);
   EXPECT_EQ(store->write_calls, writes);
   EXPECT_EQ(StatsOf("p1").lost_slots, 1u);
+}
+
+TEST_F(L1StoreTest, ALastCopyWhoseKeyTheStoreIsDroppingIsWrittenOnceTheStoreHasSaid) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);  // back in L1, still in the store
+  const std::string space = Space();
+  const int writes = store->write_calls;
+  manager->StoreWillDrop(space, {"a"});
+  auto all = std::async(std::launch::async, [&] { return manager->Allocate("p1", kSlots); });
+  EXPECT_EQ(all.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout)
+      << "the eviction waits for the store's word on the key";
+  store->Drop("a");
+  manager->StoreDropped(space, {"a"}, {true});
+  EXPECT_EQ(all.get().slots.size(), kSlots);
+  EXPECT_EQ(store->write_calls, writes + 1);
+  EXPECT_EQ(StatsOf("p1").written_back_slots, 1u);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  const FetchResult fetched = manager->Fetch("p0", {"a"});
+  ASSERT_EQ(fetched.slots.size(), 1u);
+  EXPECT_TRUE(Holds(0, fetched.slots[0], 1));
 }
 
 TEST_F(L1StoreTest, AKeyTheStoreIsDroppingIsNotOfferedUntilTheStoreSaysWhatBecameOfIt) {

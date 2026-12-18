@@ -261,6 +261,9 @@ struct BackingStoreOptions {
   // Whether an eviction writes a last copy that was not written ahead before
   // it hands the slot out. Off, the engine never waits for the store: such
   // content is lost (and counted), which is the trade when the write is slow.
+  // On, a last copy that cannot be read out yet -- its owner's writes have not
+  // landed, or the store is dropping its key -- is not taken while anything
+  // else is free (`PoolManager::Allocate`).
   bool write_at_eviction = true;
   // Write-through: offer every published block to the store as soon as its
   // owner's writes have landed, the newest first, whether or not it is cold,
@@ -479,6 +482,11 @@ class PoolManager {
   // last Commit) comes last of all, and never beyond `min_count`: a fetch
   // into it would wait for that device. Returned slots are held by the owner
   // and carry no key.
+  // With a backing store written at eviction, a cached last copy the store
+  // has not been given and cannot be given yet (its owner's writes have not
+  // landed, or the store is dropping its key) comes after even such a vacant
+  // slot: when nothing else is left the call waits, up to 2 s, for the
+  // owner's Commit or the store's report, and only then takes it, lost.
   AllocateResult Allocate(const std::string& pool_id, uint32_t count,
                           uint32_t min_count = kAllRequired);
   // Same ownership and eviction order as Allocate. The slot IDs are final,
@@ -794,6 +802,14 @@ class PoolManager {
     uint64_t written_ahead_slots = 0;
     uint64_t loaded_slots = 0;
     uint64_t lost_slots = 0;
+    // Last copies an eviction passed over because they could not be written
+    // to the store yet (`TakeFreeLocked`), grants that waited for one to
+    // become writable and the time they waited, and of `lost_slots` those a
+    // grant took anyway once its wait had run out.
+    uint64_t unwritable_skips = 0;
+    uint64_t unwritable_waits = 0;
+    uint64_t unwritable_wait_micros = 0;
+    uint64_t unwritable_lost = 0;
     uint64_t tier_micros = 0;
     uint64_t published_slots = 0;
     uint64_t offered_slots = 0;
@@ -928,9 +944,13 @@ class PoolManager {
   // other than the owner, which must not write where the owner still may.
   // With `victims`, an evicted slot whose content is the group's last L1 copy
   // and not yet in the backing store is appended: the caller writes it back
-  // before anything writes the slot.
+  // before anything writes the slot. Such a copy that cannot be read out yet
+  // (its owner's writes have not landed, or the store is dropping its key)
+  // is passed over while anything else is free, and taken, lost, only with
+  // `lossy`.
   bool TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::string>* evicted,
-                      bool settled_only = false, std::vector<StoreSlot>* victims = nullptr);
+                      bool settled_only = false, std::vector<StoreSlot>* victims = nullptr,
+                      bool lossy = false);
   // The pool's store call; `.store` is null when the pool has none.
   StoreCall StoreCallLocked(const Pool* pool) const;
   bool BackedLocked(const Pool* pool) const {
