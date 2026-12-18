@@ -357,10 +357,10 @@ class MediumBackend : public MetricSource {
   // One reading of `keys`, in request order, and with `used_bytes` of the bytes in use (as
   // Capacity() counts them): all of one moment where the medium can do that.  The pass
   // that frees the medium asks it of the keys it was not offered (the ones the pool's rules
-  // name from deeper in the medium: a leased key evicted frees nothing, and one demoted is
-  // copied below and stays here until its lease ends), and of the keys on their way out,
-  // which it sets against what is in use.  The default answers from BatchContains() and
-  // Capacity(), which are not of one moment, and tells no sizes.
+  // name from deeper in the medium, and the ones a ranking names: a leased key evicted
+  // frees nothing, and one demoted is copied below and stays here until its lease ends; a
+  // ranking's size can be of an object since replaced).  The default answers from
+  // BatchContains() and Capacity(), which are not of one moment, and tells no sizes.
   virtual std::vector<Holding> Holdings(const std::vector<std::string>& keys,
                                         uint64_t* used_bytes = nullptr) {
     std::vector<Holding> out(keys.size());

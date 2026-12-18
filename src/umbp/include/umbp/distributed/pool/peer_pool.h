@@ -417,12 +417,9 @@ class PeerPool {
   void StopLocalEviction();
   size_t LocalEvictionPass();  // lowest tier first; returns keys evicted
   size_t ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermarks& watermarks);
-  // `called_out`: set when the call ran the source or waited on its answer, so anything
-  // may have happened to the medium meanwhile; cleared when it answered from what it had.
   std::optional<std::vector<EvictionOffer>> RankedCandidates(uint32_t backend_id, TierType tier,
                                                              uint64_t bytes,
-                                                             std::chrono::milliseconds wait,
-                                                             bool* called_out = nullptr);
+                                                             std::chrono::milliseconds wait);
 
   void TouchLocked(const std::string& key);
   void ForgetAccessLocked(const std::string& key);
@@ -596,9 +593,6 @@ class PeerPool {
     std::chrono::steady_clock::time_point empty_until{};
     std::future<std::optional<std::vector<EvictionOffer>>> answer;
   };
-  // Backend id -> when a pass last read the medium only because the rules' count said
-  // there was no round (ReclaimBackend); pass thread only.
-  std::map<uint32_t, std::chrono::steady_clock::time_point> leaving_read_at_gate_;
   std::map<uint32_t, RankedQuery> ranked_queries_;
 };
 

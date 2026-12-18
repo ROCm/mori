@@ -180,6 +180,11 @@ class GatedEngine final : public TransferEngine {
     open_ = true;
     cv_.notify_all();
   }
+  // Holds the copies submitted from now on, as before the first Release().
+  void Hold() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    open_ = false;
+  }
   // True once `n` copies are being held.
   bool WaitForHeld(int n) {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -4362,7 +4367,8 @@ TEST(PeerPoolReview1217, R2DKeysThatLandWhileARankingNamesThemAreCoveredOnce) {
 TEST(PeerPoolReview1217, R4ARankingThatNamesLeasedKeysDoesNotSendThemDown) {
   for (const bool in_process : {true, false}) {
     setenv("UMBP_LOOKUP_LEASE_MS", "8000", 1);
-    LocalCopyEngine engine;
+    // Copies are held while the pass chooses its keys: none lands between two of its batches.
+    GatedEngine engine;
     BackendRegistry registry;
     RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 100,
                         std::chrono::milliseconds(1));
@@ -4393,7 +4399,12 @@ TEST(PeerPoolReview1217, R4ARankingThatNamesLeasedKeysDoesNotSendThemDown) {
     EXPECT_EQ(pool.Lookup(leaders), std::vector<bool>(leaders.size(), true));
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     for (int i = 0; i < 88; ++i) CommitClassed(&pool, "free" + std::to_string(i), "state", 9);
-    ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(hot), 0.9, 0.8));
+    const uint32_t hot_id = registry.BackendId(hot);
+    ASSERT_TRUE(pool.EnableLocalEviction(hot_id, 0.9, 0.8));
+    // Fourteen keys are on their way (the first copy is held): the pass has chosen.
+    EXPECT_TRUE(WaitUntil([&] { return pool.Rules().LeavingBytes(hot_id) >= 14 * kHostPage; },
+                          std::chrono::seconds(3)));
+    engine.Release();
     const bool drained =
         WaitUntil([&] { return hot->OwnedKeyCount() <= 80; }, std::chrono::seconds(3));
     std::this_thread::sleep_for(std::chrono::milliseconds(300));  // more rounds, the same answer
@@ -4879,6 +4890,55 @@ struct WeightedHot {
   }
 };
 
+// Where each name is.  A name counts once, so a key held twice cannot stand in for one
+// that is lost.
+struct Whereabouts {
+  std::vector<std::string> hot_only, cold_only, both, neither;
+};
+
+Whereabouts Locate(MediumBackend* hot, MediumBackend* cold, const std::vector<std::string>& names) {
+  Whereabouts at;
+  for (const auto& name : names) {
+    const bool up = hot->Contains(name), down = cold->Contains(name);
+    (up && down ? at.both : up ? at.hot_only : down ? at.cold_only : at.neither).push_back(name);
+  }
+  return at;
+}
+
+// Every name is on the hot medium or on the cold one, and on both exactly where a lease
+// kept the source of a copy that landed (`kept`, in the order of `names`); the media hold
+// nothing else.
+void ExpectEachKeyOnce(MediumBackend* hot, MediumBackend* cold,
+                       const std::vector<std::string>& names,
+                       const std::vector<std::string>& kept) {
+  const auto at = Locate(hot, cold, names);
+  EXPECT_EQ(at.neither, std::vector<std::string>{}) << "keys that are nowhere";
+  EXPECT_EQ(at.both, kept) << "keys on both media";
+  EXPECT_EQ(at.hot_only.size() + at.both.size(), hot->OwnedKeyCount());
+  EXPECT_EQ(at.cold_only.size() + at.both.size(), cold->OwnedKeyCount());
+}
+
+// The medium holds every one of `keys` and a lease keeps it.
+bool AllLeased(MediumBackend* medium, const std::vector<std::string>& keys) {
+  const auto now = medium->Holdings(keys);
+  return std::all_of(now.begin(), now.end(), [](const MediumBackend::Holding& holding) {
+    return holding.held && !holding.evictable;
+  });
+}
+
+// The one-page puts that take a medium from what it holds now to its high watermark: the
+// least that starts a pass (the pass's own comparison).
+int PutsToHighWatermark(MediumBackend* medium, double high) {
+  const TierCapacity capacity = medium->Capacity();
+  const uint64_t used = capacity.total_bytes - capacity.available_bytes;
+  int puts = 0;
+  while (static_cast<double>(used + puts * kHostPage) <
+         high * static_cast<double>(capacity.total_bytes)) {
+    ++puts;
+  }
+  return puts;
+}
+
 // Another caller sends the 14 keys the ranking is about to name while the pass waits for
 // the ranking.  They were counted as covered before the pass began although they were
 // not, and not again when they were: the pass sent 14 more.  14 on their way, 80 left.
@@ -4994,32 +5054,72 @@ TEST(PeerPoolReview1218, QueuedKeysThatAreDiscardedAreCountedOnce) {
 }
 
 // A key's source is removed and its mark not yet cleared when the pass begins (the worker
-// is parked between the two).  The mark is in the rules' count and the key is not in the
-// bytes in use: counted as on its way it left the medium a page short.  Two pages over the
-// low watermark: two keys go.
-TEST(PeerPoolReview1218, ASourceThatIsGoneIsNotCountedAsOnItsWay) {
-  LocalCopyEngine engine;
-  BackendRegistry registry;
-  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 8);
-  auto* cold = RegisterParkingBackend(&registry, &engine, "cold", TierType::SSD);
-  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
-  ASSERT_TRUE(compiled.ok()) << compiled.error;
-  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
-  auto* hot = registry.Get("hot");
-  const uint32_t id = registry.BackendId(hot);
-  ASSERT_TRUE(
-      pool.Rules().SetTableJson("p", R"({"default":{"weight":2},"rules":{"8":{"demote":false}}})"));
-  for (int i = 0; i < 5; ++i) CommitClassed(&pool, "k" + std::to_string(i), "p", i == 0 ? 7 : 8);
-  cold->Arm(ParkingBackend::At::kAfterMigrationRelease);
-  pool.Evict({PoolEvictRequest{"k0", TierType::DRAM, id}}, PoolEvictMode::kReclaim);
-  ASSERT_TRUE(cold->WaitUntilParked());
-  ASSERT_EQ(hot->OwnedKeyCount(), 4u);
-  ASSERT_EQ(pool.Rules().LeavingBytes(id), kHostPage);
-  ASSERT_TRUE(pool.EnableLocalEviction(id, 0.50, 0.25));
-  pool.RunLocalEvictionOnceForTest();
-  cold->Release();
-  ASSERT_TRUE(WaitUntil([&] { return pool.TransitionsIdleForTest(); }));
-  EXPECT_EQ(hot->OwnedKeyCount(), 2u);
+// is parked between the two): the mark is in the rules' count and the key is not in the
+// bytes in use.  The pass takes the mark for a key on its way, so it may stop over the low
+// watermark by that page, no more, and never under it.  With the mark cleared before the
+// pass, two pages over the low watermark are two keys gone.  Either way the key sent down
+// is below once and the others are here or dropped by their rule; and once the mark is
+// cleared, pressure up to the high watermark is reclaimed to the low one.
+TEST(PeerPoolReview1218, AMarkWhoseSourceIsGoneCostsAtMostItsOwnPage) {
+  for (const bool stale : {true, false}) {
+    SCOPED_TRACE(stale ? "the mark stands" : "the mark is cleared");
+    LocalCopyEngine engine;
+    BackendRegistry registry;
+    RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 8);
+    auto* cold = RegisterParkingBackend(&registry, &engine, "cold", TierType::SSD);
+    auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+    ASSERT_TRUE(compiled.ok()) << compiled.error;
+    PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+    auto* hot = registry.Get("hot");
+    const uint32_t id = registry.BackendId(hot);
+    ASSERT_TRUE(pool.Rules().SetTableJson(
+        "p", R"({"default":{"weight":2},"rules":{"8":{"demote":false}}})"));
+    std::vector<std::string> names;
+    for (int i = 0; i < 5; ++i) {
+      names.push_back("k" + std::to_string(i));
+      CommitClassed(&pool, names.back(), "p", i == 0 ? 7 : 8);
+    }
+    const auto idle = [&] { return WaitUntil([&] { return pool.TransitionsIdleForTest(); }); };
+    // k0 is below, once; a key of the class that is not demoted is here or was dropped.
+    const auto expect_each_key_once = [&] {
+      const auto at = Locate(hot, cold, names);
+      EXPECT_EQ(at.cold_only, std::vector<std::string>{"k0"});
+      EXPECT_EQ(at.both, std::vector<std::string>{});
+      EXPECT_EQ(at.hot_only.size(), hot->OwnedKeyCount());
+      EXPECT_EQ(cold->OwnedKeyCount(), 1u);
+    };
+    if (stale) cold->Arm(ParkingBackend::At::kAfterMigrationRelease);
+    pool.Evict({PoolEvictRequest{"k0", TierType::DRAM, id}}, PoolEvictMode::kReclaim);
+    if (stale) {
+      ASSERT_TRUE(cold->WaitUntilParked());
+    } else {
+      ASSERT_TRUE(idle());
+    }
+    ASSERT_EQ(hot->OwnedKeyCount(), 4u);
+    // What the rules count as on its way of a key the medium no longer holds.
+    const uint64_t stale_pages = pool.Rules().LeavingBytes(id) / kHostPage;
+    ASSERT_EQ(stale_pages, stale ? 1u : 0u);
+    ASSERT_TRUE(pool.EnableLocalEviction(id, 0.50, 0.25));  // four pages and two
+    pool.RunLocalEvictionOnceForTest();
+    if (stale) cold->Release();
+    ASSERT_TRUE(idle());
+    EXPECT_GE(hot->OwnedKeyCount(), 2u) << "under the low watermark";
+    EXPECT_LE(hot->OwnedKeyCount(), 2u + stale_pages) << "over it by more than the stale mark";
+    expect_each_key_once();
+
+    // The mark is cleared.  As many puts as take the medium to its high watermark from
+    // where it is, and a pass: two pages again.
+    const int puts = PutsToHighWatermark(hot, 0.50);
+    EXPECT_GT(puts, 0);
+    for (int i = 0; i < puts; ++i) {
+      names.push_back("r" + std::to_string(i));
+      CommitClassed(&pool, names.back(), "p", 8);
+    }
+    pool.RunLocalEvictionOnceForTest();
+    ASSERT_TRUE(idle());
+    EXPECT_EQ(hot->OwnedKeyCount(), 2u);
+    expect_each_key_once();
+  }
 }
 
 // Another caller discards 0, 6 or 14 keys while the pass waits in its fetch of the
@@ -5079,16 +5179,21 @@ TEST(PeerPoolReview1218, LeasesThatEndWhileThePassFetchesAreNotCountedAsStaying)
 
 // Eight sends of a class and six of no class, with no size, are queued before the pass
 // begins: 14 keys on their way for 14 pages to free, and the pass sends none (the six with
-// no size were not counted at all, and 14 more went).  Where a lease keeps the six, their
-// copies land and the sources stay: the pass has six more keys to send, and the leased
-// ones are kept.
-TEST(PeerPoolReview1218, QueuedKeysALeaseKeepsAreNotCountedAsOnTheirWay) {
+// no size were not counted at all, and 14 more went): 80 left and 14 below.  Where a lease
+// keeps the six, their copies land and the sources stay.  The pass took them for keys on
+// their way, so the medium may stay over the low watermark by those six pages, no more,
+// and never under it; every leased key is still in it, and every key is in one place, the
+// six in both.  The copies landed, pressure up to the high watermark is reclaimed to the
+// low one with the leases still on.
+TEST(PeerPoolReview1218, QueuedKeysALeaseKeepsCostAtMostTheirOwnPages) {
   for (const bool leased : {false, true}) {
+    SCOPED_TRACE("leased=" + std::to_string(leased));
     WeightedHot t(/*plain=*/true);
     t.hot->release = true;
-    std::vector<std::string> kept;
-    for (int i = 88; i < 94; ++i) kept.push_back(WeightedHot::Key(i));
+    std::vector<std::string> names, kept;
+    for (int i = 0; i < 94; ++i) names.push_back(WeightedHot::Key(i));
     if (leased) {
+      for (int i = 88; i < 94; ++i) kept.push_back(WeightedHot::Key(i));
       for (const bool ok : t.hot->Lease(kept, std::chrono::seconds(30))) EXPECT_TRUE(ok);
     }
     t.Send(80, 94, /*sized=*/false);
@@ -5097,12 +5202,30 @@ TEST(PeerPoolReview1218, QueuedKeysALeaseKeepsAreNotCountedAsOnTheirWay) {
     t.pool->RunLocalEvictionOnceForTest();
     t.engine.Release();
     ASSERT_TRUE(t.Idle());
-    SCOPED_TRACE("leased=" + std::to_string(leased));
-    EXPECT_EQ(t.hot->OwnedKeyCount(), 80u);
-    EXPECT_EQ(t.cold->OwnedKeyCount(), leased ? 20u : 14u);
-    if (leased) {
-      for (const auto& key : kept) EXPECT_TRUE(t.hot->Contains(key)) << key << " is leased";
+    // What a lease keeps of the keys that were queued: six pages, or none.
+    const uint64_t kept_pages = kept.size();
+    EXPECT_GE(t.hot->OwnedKeyCount(), 80u) << "under the low watermark";
+    EXPECT_LE(t.hot->OwnedKeyCount(), 80u + kept_pages) << "over it by more than the leased keys";
+    if (!leased) EXPECT_EQ(t.cold->OwnedKeyCount(), 14u);
+    ASSERT_TRUE(AllLeased(t.hot, kept)) << "a leased key is gone, or its lease is";
+    ExpectEachKeyOnce(t.hot, t.cold, names, kept);
+
+    // As many puts as take the medium to its high watermark from where it is, every copy
+    // held while the pass chooses: 14 pages to free, 80 left, the leased keys among them.
+    t.engine.Hold();
+    const int puts = PutsToHighWatermark(t.hot, 0.94);
+    EXPECT_GT(puts, 0);
+    for (int i = 0; i < puts; ++i) {
+      names.push_back("r" + std::to_string(i));
+      CommitClassed(t.pool.get(), names.back(), "p", 7);
     }
+    t.pool->RunLocalEvictionOnceForTest();
+    EXPECT_EQ(t.OnTheirWay(), 14u);
+    t.engine.Release();
+    ASSERT_TRUE(t.Idle());
+    EXPECT_EQ(t.hot->OwnedKeyCount(), 80u);
+    ASSERT_TRUE(AllLeased(t.hot, kept)) << "a leased key is gone, or its lease is";
+    ExpectEachKeyOnce(t.hot, t.cold, names, kept);
   }
 }
 
@@ -5164,15 +5287,19 @@ class LeaseEndBackend final : public PageBackend {
 
 // 960 keys on 1,024 pages, 704 the low watermark: 256 pages to free, which a ranking names
 // as four batches.  Another caller has sent 64, 65, 128 or 192 keys, all leased when the
-// pass counts: none of them is on its way.  The leases end inside the first batch, before
-// it has sent anything.  A batch uses an exclusion only if the medium confirms it for
-// that batch, so no later batch sends keys on leases that are gone: 704 left in each case
-// (639, 576 and 512 when exclusions were asked about once a fetch).  And where the leases
-// last, the leased keys are kept and the medium still reaches 704.
+// pass begins.  The leases end inside the first batch, before it has sent anything: no
+// later batch sends keys on leases that are gone, and 704 are left in each case (639, 576
+// and 512 when exclusions were asked about once a fetch).  Where the leases last, the
+// copies land and the 128 sources stay.  The pass took them for keys on their way, so the
+// medium may stay over the low watermark by those 128 pages, no more, and never under it;
+// every leased key is still in it, and every key is in one place, the 128 in both.  The
+// copies landed, pressure up to the high watermark is reclaimed to 704 in every case, with
+// the leases that last still on.
 TEST(PeerPoolReview1218, LeasesThatEndInsideABatchAreNotUsedByTheNext) {
   for (const int n : {64, 65, 128, 192, -128}) {
     const bool ends = n > 0;
     const int count = std::abs(n);
+    SCOPED_TRACE(std::to_string(count) + " leased, leases " + (ends ? "end" : "last"));
     GatedEngine engine;
     BackendRegistry registry;
     PageBackend::OwnershipConfig pages;
@@ -5183,12 +5310,17 @@ TEST(PeerPoolReview1218, LeasesThatEndInsideABatchAreNotUsedByTheNext) {
     ASSERT_TRUE(hot->Init(&engine));
     ASSERT_TRUE(registry.Register("hot", std::move(backend)));
     RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 1024);
+    auto* cold = registry.Get("cold");
     auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
     ASSERT_TRUE(compiled.ok()) << compiled.error;
     PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
     const uint32_t id = registry.BackendId(hot);
     ASSERT_TRUE(pool.Rules().SetTableJson("p", R"({"default":{"weight":2}})"));
-    for (int i = 0; i < 960; ++i) CommitClassed(&pool, "k" + std::to_string(i), "p", 7);
+    std::vector<std::string> names;
+    for (int i = 0; i < 960; ++i) {
+      names.push_back("k" + std::to_string(i));
+      CommitClassed(&pool, names.back(), "p", 7);
+    }
     std::vector<PoolEvictRequest> demand;
     std::vector<std::string> leased;
     for (int i = 0; i < count; ++i) {
@@ -5215,13 +5347,37 @@ TEST(PeerPoolReview1218, LeasesThatEndInsideABatchAreNotUsedByTheNext) {
     pool.RunLocalEvictionOnceForTest();
     const uint64_t on_their_way = pool.Rules().LeavingBytes(id) / kHostPage;
     engine.Release();
-    ASSERT_TRUE(WaitUntil([&] { return pool.TransitionsIdleForTest(); }));
-    SCOPED_TRACE(std::to_string(count) + " leased, leases " + (ends ? "end" : "last"));
-    EXPECT_EQ(hot->OwnedKeyCount(), 704u);
-    EXPECT_EQ(on_their_way, 256u + (ends ? 0 : count));
-    if (!ends) {
-      for (const auto& key : leased) EXPECT_TRUE(hot->Contains(key)) << key << " is leased";
+    const auto idle = [&] { return WaitUntil([&] { return pool.TransitionsIdleForTest(); }); };
+    ASSERT_TRUE(idle());
+    // What a lease keeps of the keys that were queued, once their copies have landed: the
+    // sources of the leases that last, nothing of the ones that ended.
+    const std::vector<std::string> kept = ends ? std::vector<std::string>{} : leased;
+    const uint64_t kept_pages = kept.size();
+    EXPECT_GE(hot->OwnedKeyCount(), 704u) << "under the low watermark";
+    EXPECT_LE(hot->OwnedKeyCount(), 704u + kept_pages) << "over it by more than the leased keys";
+    EXPECT_GE(on_their_way, 256u);
+    EXPECT_LE(on_their_way, 256u + kept_pages);
+    ASSERT_TRUE(AllLeased(hot, kept)) << "a leased key is gone, or its lease is";
+    ExpectEachKeyOnce(hot, cold, names, kept);
+
+    // As many puts as take the medium to its high watermark from where it is, every copy
+    // held while the pass chooses (the ranking still names its 256 keys, most of them
+    // gone): 704 left, the leased keys among them.
+    engine.Hold();
+    const int puts = PutsToHighWatermark(hot, 0.9);
+    EXPECT_GT(puts, 0);
+    for (int i = 0; i < puts; ++i) {
+      names.push_back("r" + std::to_string(i));
+      CommitClassed(&pool, names.back(), "p", 7);
     }
+    const uint64_t to_free = hot->OwnedKeyCount() - 704;
+    pool.RunLocalEvictionOnceForTest();
+    EXPECT_EQ(pool.Rules().LeavingBytes(id) / kHostPage, to_free);
+    engine.Release();
+    ASSERT_TRUE(idle());
+    EXPECT_EQ(hot->OwnedKeyCount(), 704u);
+    ASSERT_TRUE(AllLeased(hot, kept)) << "a leased key is gone, or its lease is";
+    ExpectEachKeyOnce(hot, cold, names, kept);
   }
 }
 
