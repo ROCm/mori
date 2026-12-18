@@ -265,6 +265,14 @@ struct BackingStoreOptions {
   // landed, or the store is dropping its key -- is not taken while anything
   // else is free (`PoolManager::Allocate`).
   bool write_at_eviction = true;
+  // How long a grant left with nothing free but such last copies waits for
+  // them to become writable (the owner's Commit, or the store's word on a
+  // key it is dropping) before it takes the coldest of them anyway, lost. 0
+  // never waits: an owner whose Commit can only come after the grant
+  // returns -- a pipeline-parallel head, whose next batch carries the stamp
+  // every stage reports up to -- would wait the whole time, on every grant,
+  // for nothing. (UMBP_L1_UNWRITABLE_WAIT_MS, default 0, at most 2000)
+  uint32_t unwritable_wait_ms = 0;
   // Write-through: offer every published block to the store as soon as its
   // owner's writes have landed, the newest first, whether or not it is cold,
   // held, or the last copy -- the first holder whose copy has settled writes

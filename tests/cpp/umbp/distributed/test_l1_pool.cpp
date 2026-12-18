@@ -1292,6 +1292,7 @@ class L1StoreTest : public L1PoolTest {
     options.release_held = release_held;
     options.remove_on_load = remove_on_load;
     options.remove_delay_ms = remove_delay_ms;
+    options.unwritable_wait_ms = unwritable_wait_ms;
     manager->SetBackingStore(store, options);
     L1PoolTest::BringPools();
   }
@@ -1370,9 +1371,10 @@ class L1StoreTest : public L1PoolTest {
 
   std::shared_ptr<FakeStore> store;
   bool adaptive = false;
-  bool release_held = true;      // UMBP_L1_STORE_EVICT_HELD
-  bool remove_on_load = false;   // UMBP_L1_DRAM_LOAD_REMOVE
-  uint32_t remove_delay_ms = 0;  // UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS
+  uint32_t unwritable_wait_ms = 0;  // UMBP_L1_UNWRITABLE_WAIT_MS
+  bool release_held = true;         // UMBP_L1_STORE_EVICT_HELD
+  bool remove_on_load = false;      // UMBP_L1_DRAM_LOAD_REMOVE
+  uint32_t remove_delay_ms = 0;     // UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS
 };
 
 TEST_F(L1StoreTest, ReservationProtectsOldBytesAndExpiresOnRelease) {
@@ -2108,6 +2110,7 @@ TEST_F(L1StoreTest, AnEvictionTakesWhatLosesNothingBeforeALastCopyItsOwnerIsStil
 }
 
 TEST_F(L1StoreTest, AnEvictionWithNothingElseToTakeWaitsForTheOwnersCommitAndWritesTheCopy) {
+  unwritable_wait_ms = 2000;  // an owner whose Commit comes from elsewhere
   Bring();
   ASSERT_TRUE(manager->Commit("p0", 1).ok);
   const uint32_t late = CacheAt(0, "late", /*stamp=*/900);
@@ -2129,6 +2132,7 @@ TEST_F(L1StoreTest, AnEvictionWithNothingElseToTakeWaitsForTheOwnersCommitAndWri
 }
 
 TEST_F(L1StoreTest, AReservationWaitsForTheOwnersCommitRatherThanLoseALastCopy) {
+  unwritable_wait_ms = 2000;  // an owner whose Commit comes from elsewhere
   Bring();
   ASSERT_TRUE(manager->Commit("p0", 1).ok);
   const uint32_t late = CacheAt(0, "late", /*stamp=*/900);
@@ -2149,6 +2153,7 @@ TEST_F(L1StoreTest, AReservationWaitsForTheOwnersCommitRatherThanLoseALastCopy) 
 }
 
 TEST_F(L1StoreTest, AnEvictionThatWaitedInVainForTheOwnersCommitTakesTheCopyAsBefore) {
+  unwritable_wait_ms = 2000;  // an owner whose Commit comes from elsewhere
   Bring();
   ASSERT_TRUE(manager->Commit("p0", 1).ok);
   const uint32_t late = CacheAt(0, "late", /*stamp=*/900);
@@ -2160,6 +2165,35 @@ TEST_F(L1StoreTest, AnEvictionThatWaitedInVainForTheOwnersCommitTakesTheCopyAsBe
   EXPECT_EQ(granted.slots, std::vector<uint32_t>{late}) << "and is not left short";
   EXPECT_EQ(granted.evicted_keys, std::vector<std::string>{"late"});
   EXPECT_EQ(store->write_calls, 0);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 1u);
+}
+
+TEST_F(L1StoreTest, ByDefaultAGrantDoesNotWaitForALastCopyItsOwnerIsStillWriting) {
+  Bring();  // the owner's Commit may only come after the grant returns
+  ASSERT_TRUE(manager->Commit("p0", 1).ok);
+  const uint32_t late = CacheAt(0, "late", /*stamp=*/900);
+  ASSERT_EQ(manager->Allocate("p0", kSlots - 1).slots.size(), kSlots - 1);
+  const auto started = std::chrono::steady_clock::now();
+  const AllocateResult granted = manager->Allocate("p0", 1);
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::milliseconds(500))
+      << "it does not wait for a Commit that may follow it";
+  EXPECT_EQ(granted.slots, std::vector<uint32_t>{late});
+  EXPECT_EQ(granted.evicted_keys, std::vector<std::string>{"late"});
+  EXPECT_EQ(store->write_calls, 0);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 1u);
+}
+
+TEST_F(L1StoreTest, AGrantThatMustLoseStillTakesWhatLosesNothingFirst) {
+  Bring();
+  ASSERT_TRUE(manager->Commit("p0", 1).ok);
+  const uint32_t late = CacheAt(0, "late", /*stamp=*/900);
+  Cache(0, {"old"}, 1);  // landed, and released after "late"
+  ASSERT_EQ(manager->Allocate("p0", kSlots - 2).slots.size(), kSlots - 2);
+  const AllocateResult granted = manager->Allocate("p0", 2);
+  ASSERT_EQ(granted.slots.size(), 2u);
+  EXPECT_EQ(granted.slots[1], late);
+  EXPECT_EQ(granted.evicted_keys, (std::vector<std::string>{"old", "late"}));
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 1u);
   EXPECT_EQ(StatsOf("p0").lost_slots, 1u);
 }
 
@@ -2898,6 +2932,7 @@ TEST_F(L1StoreTest, ALastCopyEvictedWhileTheStoreIsDroppingItsKeyIsCountedLost) 
 }
 
 TEST_F(L1StoreTest, ALastCopyWhoseKeyTheStoreIsDroppingIsWrittenOnceTheStoreHasSaid) {
+  unwritable_wait_ms = 2000;  // an owner whose Commit comes from elsewhere
   Bring();
   Cache(0, {"a"}, 1);
   EvictAll(0);

@@ -49,6 +49,11 @@ namespace {
 
 // How long Allocate waits for a slot that is free but pinned by a copy.
 constexpr std::chrono::milliseconds kPinnedWait{2000};
+// A grant that may lose (`lossy`) passes over at most this many last copies
+// it cannot write before it takes the coldest: once nothing that loses
+// nothing was found, walking the whole pool again for every slot only
+// holds the lock.
+constexpr uint64_t kLossyWalk = 1024;
 // How long a fetch into held slots waits for their owner's writes to settle.
 constexpr std::chrono::milliseconds kSettleWait{1000};
 
@@ -568,6 +573,8 @@ BackingStoreOptions BackingStoreOptionsFromEnv() {
   BackingStoreOptions options;
   options.ahead = EnvFraction("UMBP_L1_DRAM_AHEAD", 0.0);
   options.write_at_eviction = EnvCount("UMBP_L1_DRAM_WRITE_AT_EVICTION", 1) != 0;
+  options.unwritable_wait_ms = std::min<uint32_t>(EnvCount("UMBP_L1_UNWRITABLE_WAIT_MS", 0),
+                                                  static_cast<uint32_t>(kPinnedWait.count()));
   options.threads = std::max<uint32_t>(1, EnvCount("UMBP_L1_DRAM_THREADS", options.threads));
   options.release_held = EnvCount("UMBP_L1_STORE_EVICT_HELD", 1) != 0;
   options.remove_on_load = EnvCount("UMBP_L1_DRAM_LOAD_REMOVE", 0) != 0;
@@ -618,6 +625,16 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
       "(UMBP_L1_STORE_EVICT_HELD={})",
       store_options_.release_held ? "named first" : "not named",
       store_options_.release_held ? 1 : 0);
+  if (store_options_.write_at_eviction) {
+    MORI_UMBP_INFO(
+        "[L1Pool] last copies the store cannot be given yet: evictions take everything else "
+        "first; a grant left with only those {} (UMBP_L1_UNWRITABLE_WAIT_MS={})",
+        store_options_.unwritable_wait_ms == 0
+            ? std::string("takes the coldest at once, lost")
+            : "waits up to " + std::to_string(store_options_.unwritable_wait_ms) +
+                  " ms, then takes the coldest, lost",
+        store_options_.unwritable_wait_ms);
+  }
   if ((store_options_.ahead > 0 || WriteAtPublishLocked()) && !store_worker_.joinable()) {
     stopping_ = false;
     store_worker_ = std::thread(&PoolManager::StoreWorker, this);
@@ -2104,6 +2121,7 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
         break;
       }
       pass_over(&pool->lru, it);
+      if (lossy && passed >= kLossyWalk) break;
       it = next;
       continue;
     }
@@ -2113,6 +2131,7 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
     it = next;
   }
   if (!found) {
+    const uint64_t kept_from = passed;
     for (uint32_t it = pool->kept.head, left = pool->kept.size; it != kNoSlot && left != 0;
          --left) {
       const uint32_t next = pool->slots[it].next;
@@ -2123,6 +2142,7 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
           break;
         }
         pass_over(&pool->kept, it);
+        if (lossy && passed - kept_from >= kLossyWalk) break;
       }
       it = next;
     }
@@ -2619,6 +2639,12 @@ AllocateResult PoolManager::Grant(const std::string& pool_id, uint32_t count, ui
   }
   ++pool->busy;  // Retain partial grants and writeback victims across waits.
   const auto deadline = std::chrono::steady_clock::now() + kPinnedWait;
+  // Last copies the store cannot be given yet are waited for only this long
+  // (`BackingStoreOptions::unwritable_wait_ms`, 0 by default).
+  const auto unwritable_deadline =
+      std::chrono::steady_clock::now() +
+      std::min<std::chrono::milliseconds>(
+          kPinnedWait, std::chrono::milliseconds(store_options_.unwritable_wait_ms));
   // A victim is unindexed and held immediately. Its old bytes must survive
   // until the write completes, even if we return the slot ID early.
   std::vector<StoreSlot> victims;
@@ -2647,11 +2673,24 @@ AllocateResult PoolManager::Grant(const std::string& pool_id, uint32_t count, ui
     // quickly, or holds a last copy the store still needs and cannot be given
     // yet: the owner's Commit lands what it published before this call, and
     // the store reports what became of a key it is dropping. Both wake this
-    // wait, as copies that finish do. Nothing here waits for the caller.
+    // wait, as copies that finish do. Nothing here waits for the caller. But
+    // an owner whose Commit can only come after this call returns (a
+    // pipeline-parallel head) gains nothing from waiting for those copies,
+    // so that wait is opt-in (`unwritable_wait_ms`).
     const bool unwritable = pool->unwritable_skips != passed;
-    if (!unwritable && !HasPinnedFreeLocked(pool)) break;
+    const bool pinned = HasPinnedFreeLocked(pool);
+    if (!unwritable && !pinned) break;
+    if (unwritable && !pinned && !lossy &&
+        std::chrono::steady_clock::now() >= unwritable_deadline) {
+      // Nothing left but those copies, and no (more) time for them: the
+      // coldest goes as it went before, and is lost.
+      lossy = true;
+      continue;
+    }
     const auto wait_started = std::chrono::steady_clock::now();
-    const bool timed_out = idle_.wait_until(lock, deadline) == std::cv_status::timeout;
+    const bool timed_out =
+        idle_.wait_until(lock, pinned ? deadline : std::min(deadline, unwritable_deadline)) ==
+        std::cv_status::timeout;
     if (timed_out && !unwritable) break;
     pool = FindLocked(pool_id);
     if (pool == nullptr || !pool->bound || pool->quarantined) {
@@ -2672,7 +2711,7 @@ AllocateResult PoolManager::Grant(const std::string& pool_id, uint32_t count, ui
       if (timed_out) lossy = true;
     }
   }
-  if (lost != 0) {
+  if (lost != 0 && waited) {
     MORI_UMBP_WARN(
         "[L1Pool] pool={} waited {} ms for last copies the store has not got to become writable "
         "(the owner's Commit, or the store's word on a key it is dropping) and took {} anyway: "
