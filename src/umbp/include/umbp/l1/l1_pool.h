@@ -244,9 +244,13 @@ struct BackingStoreOptions {
   // it has just served to its reader and frees nothing under a lease.
   // (UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS, default 3000)
   uint32_t remove_delay_ms = 3000;
+  // Adaptive mode overrides write_at_publish. Keep copies on both publish
+  // and load until the store first needs space. From then until a store
+  // clear, use the configured ahead, eviction and load-removal policies.
+  bool adaptive = false;
 };
 // From UMBP_L1_DRAM_AHEAD, UMBP_L1_DRAM_WRITE_AT_EVICTION, UMBP_L1_DRAM_THREADS,
-// UMBP_L1_DRAM_WRITE (`ahead`, the default, or `publish`) and
+// UMBP_L1_DRAM_WRITE (`ahead`, the default, `publish`, or `adaptive`) and
 // UMBP_L1_STORE_EVICT_HELD (default 1).
 BackingStoreOptions BackingStoreOptionsFromEnv();
 
@@ -997,6 +1001,15 @@ class PoolManager {
   // pools' memory back.
   bool store_on_ = false;
   BackingStoreOptions store_options_;
+  // Protected by mutex_. A pressure notification applies to the whole store.
+  bool store_pressure_ = false;
+  void NoteStorePressureLocked();
+  bool WriteAtPublishLocked() const {
+    return store_options_.adaptive ? !store_pressure_ : store_options_.write_at_publish;
+  }
+  bool RemoveOnLoadLocked() const {
+    return store_options_.remove_on_load && (!store_options_.adaptive || store_pressure_);
+  }
   std::thread store_worker_;  // the writer: write-through and ahead of eviction
   std::condition_variable store_wake_;
   std::thread reservation_worker_;

@@ -1315,6 +1315,7 @@ class L1StoreTest : public L1PoolTest {
     options.ahead = ahead;
     options.write_at_eviction = write_at_eviction;
     options.write_at_publish = write_at_publish;
+    options.adaptive = adaptive;
     options.threads = 2;
     options.release_held = release_held;
     options.remove_on_load = remove_on_load;
@@ -1384,6 +1385,7 @@ class L1StoreTest : public L1PoolTest {
   }
 
   std::shared_ptr<FakeStore> store;
+  bool adaptive = false;
   bool release_held = true;      // UMBP_L1_STORE_EVICT_HELD
   bool remove_on_load = false;   // UMBP_L1_DRAM_LOAD_REMOVE
   uint32_t remove_delay_ms = 0;  // UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS
@@ -1742,6 +1744,89 @@ TEST_F(L1StoreTest, AKeyLoadedFromTheStoreIsNotWrittenAgain) {
   EXPECT_EQ(Written(), 1u);
   EXPECT_EQ(store->write_calls, 1);
   EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+}
+
+TEST_F(L1StoreTest, AdaptiveKeepsEarlyLoadsAndRemovesOnlyLoadsAfterPressure) {
+  adaptive = true;
+  remove_on_load = true;
+  remove_delay_ms = 10;  // allow the engine to publish before the first removal attempt
+  Bring();
+  Cache(0, {"early", "early-held", "late", "late-held"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").written_ahead_slots == 4; }));
+  EvictAll(0);
+  EXPECT_EQ(Written(), 0u);
+
+  // Exercise both store read paths. For an engine-owned destination the
+  // engine itself publishes the key after the copy completes.
+  const auto load_held = [&](const std::string& key) {
+    FetchOptions into;
+    into.dst_slots = manager->Allocate("p1", 1).slots;
+    ASSERT_EQ(into.dst_slots.size(), 1u);
+    ASSERT_EQ(manager->Fetch("p1", {key}, into).copied_slots, 1u);
+    ASSERT_TRUE(manager
+                    ->Apply("p1", {{OpKind::kPublish, into.dst_slots[0], key},
+                                   {OpKind::kRelease, into.dst_slots[0], ""}})
+                    .ok);
+  };
+  ASSERT_EQ(manager->Fetch("p1", {"early"}).copied_slots, 1u);
+  load_held("early-held");
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p1").unstored_slots == 0; }));
+  manager->ReleaseToStore(kSlotBytes, 1);
+  ASSERT_EQ(manager->Fetch("p1", {"late"}).copied_slots, 1u);
+  load_held("late-held");
+  // The later removals give the worker a chance to process any earlier
+  // loads. No sleep is needed to check that those copies were kept.
+  ASSERT_TRUE(Eventually(
+      [&] { return store->Object("late").empty() && store->Object("late-held").empty(); }));
+  EXPECT_EQ(store->removed, 2);
+  EXPECT_FALSE(store->Object("early").empty());
+  EXPECT_FALSE(store->Object("early-held").empty());
+  EvictAll(1);
+  EXPECT_EQ(Written(), 2u);
+  EXPECT_EQ(store->Objects(), 4u);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+}
+
+TEST_F(L1StoreTest, AdaptiveEmptyHintsAreIgnoredAndStoreClearRestartsPublish) {
+  adaptive = true;
+  Bring(/*ahead=*/1.0);
+  EXPECT_TRUE(manager->ReleaseToStore(0, 1).empty());
+  EXPECT_TRUE(manager->ReleaseToStore(kSlotBytes, 0).empty());
+  manager->StoreWillDrop(Space(), {});
+  PublishHeld(0, "initial", 1);
+  ASSERT_TRUE(Eventually([&] { return !store->Object("initial").empty(); }));
+  // Even with nothing eligible to name, a positive request means pressure.
+  EXPECT_TRUE(manager->ReleaseToStore(kSlotBytes, 1).empty());
+  PublishHeld(0, "held", 2);
+  Cache(0, {"cold"}, 3);
+  // A held block is only eligible for publish. A cached one can still be
+  // written by the regular ahead worker after the publish queue is idle.
+  ASSERT_TRUE(Eventually([&] { return !store->Object("cold").empty(); }));
+  EXPECT_TRUE(store->Object("held").empty());
+  store->Drop("initial");
+  store->Drop("cold");
+  manager->StoreCleared();
+  PublishHeld(0, "restart", 4);
+  ASSERT_TRUE(Eventually([&] { return !store->Object("restart").empty(); }));
+}
+
+TEST_F(L1StoreTest, AdaptiveStoreDropTriggersEvenWithReleaseAndLoadRemoveDisabled) {
+  adaptive = true;
+  release_held = false;
+  Bring(/*ahead=*/1.0);
+  EXPECT_TRUE(manager->ReleaseToStore(kSlotBytes, 1).empty());
+  PublishHeld(0, "initial", 1);
+  ASSERT_TRUE(Eventually([&] { return !store->Object("initial").empty(); }));
+  StoreEvicts("initial");
+  PublishHeld(0, "held", 2);
+  Cache(1, {"cold"}, 3);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p1").written_ahead_slots == 1; }));
+  EXPECT_TRUE(store->Object("held").empty());
+  EvictAll(1);
+  ASSERT_EQ(manager->Fetch("p0", {"cold"}).copied_slots, 1u);
+  manager->StopBackingStore();
+  EXPECT_EQ(store->remove_calls, 0);
+  EXPECT_FALSE(store->Object("cold").empty());
 }
 
 TEST_F(L1StoreTest, LoadAndRemoveGivesUpTheStoresCopyAndWritesTheBlockAgainAtEviction) {
