@@ -4451,13 +4451,15 @@ struct DropsTold {
 // may be demoted; table "new": tag 1 is dropped, not demoted.
 template <typename Engine>
 struct StaleJobTiers {
+  // Before the pool, so that it goes after it: the pool's drop observer names `told`, and
+  // the pool can call it for as long as its worker runs, which is until the pool is gone.
+  DropsTold told;
   Engine engine;
   BackendRegistry registry;
   MediumBackend* hot = nullptr;
   MediumBackend* cold = nullptr;
   std::unique_ptr<PeerPool> pool;
   uint32_t id = 0;
-  DropsTold told;
   template <typename... Args>
   StaleJobTiers(PoolOffloadTrigger trigger, uint64_t hot_pages, uint64_t cold_pages, Args&&... args)
       : engine(std::forward<Args>(args)...) {
@@ -4486,14 +4488,28 @@ struct StaleJobTiers {
     pool->ClearLocal();
     for (auto* backend : registry.All()) backend->ClearFullSyncAcked();
   }
-  // The same while a copy is held: it is let go once the clear has begun to wait for it.
+  // The same while a copy is held.  The copy is let go once the clear is seen to have
+  // begun: work was counted as queued for a tier (the held copy's job at the least), and
+  // none is any more, which while the copy is held only the clear does.  It is let go
+  // whatever was seen, within less than the engine holds a copy by itself (10 s), so the
+  // clear is not left waiting; what was not seen fails the test by name.
   void ClearThroughTheHeldCopy() {
+    const auto queued = [&] {
+      size_t jobs = 0;
+      for (const size_t of_a_tier : pool->QueuedByTierForTest()) jobs += of_a_tier;
+      return jobs;
+    };
+    const bool outstanding = WaitUntil([&] { return queued() > 0; }, std::chrono::seconds(2));
+    bool cleared = false;
     std::thread release([&] {
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      cleared = outstanding && WaitUntil([&] { return queued() == 0; }, std::chrono::seconds(5));
       engine.Release();
     });
     Clear();
     release.join();
+    EXPECT_TRUE(outstanding) << "no work was counted as queued before the clear";
+    EXPECT_TRUE(cleared) << "the clear was not seen to take the queued work off the counts "
+                            "within 5 s, while the copy was held";
   }
 };
 

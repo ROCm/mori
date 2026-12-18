@@ -1539,7 +1539,10 @@ struct BlockReclaim {
 // be freed.  With a ranking the medium's own order is shut: a key can go only if the
 // ranking named it, so the outcome cannot be the own order's.  The ranking asked beside
 // the pass is held back until a pass has run, then let go; later passes take its answer
-// when it is there, however long that takes (no pass's wait decides the outcome).
+// when it is there, however long that takes (no pass's wait decides the outcome).  It is
+// held for 10 s at the most: one that is not let go by then names nothing and fails the
+// test.  The figures are read once the passes' counters tell of every key that has gone:
+// a pass adds to them as it ends, and the pool's own worker makes passes too.
 BlockReclaim ReclaimHalfOfABlockTier(
     MemoryRegistrar* registrar, const std::function<bool(SsdBackend*, const std::string&)>& put,
     Ranked ranked) {
@@ -1558,6 +1561,12 @@ BlockReclaim ReclaimHalfOfABlockTier(
   EXPECT_TRUE(registry.Register("ssd", std::move(owned)));
   std::promise<void> let_go;
   const std::shared_future<void> answer_may_come = let_go.get_future().share();
+  // The ranking's own, so that it is there for as long as the pool may ask the ranking.
+  struct Asked {
+    std::atomic<bool> never_let_go{false};
+    std::atomic<bool> answered{false};
+  };
+  const auto asked = std::make_shared<Asked>();
   PeerPool pool(&registry, MakeSingleBackendPolicy());
   std::vector<EvictionOffer> named;  // as a ranking names keys: with the value's size
   for (int i = 0; i < 16; ++i) {
@@ -1572,10 +1581,18 @@ BlockReclaim ReclaimHalfOfABlockTier(
   if (ranked != Ranked::kNotAtAll) {
     ssd->shut = true;
     pool.SetEvictionCandidateSource(
-        [named, ranked, answer_may_come](TierType, const std::string&,
-                                         uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+        [named, ranked, answer_may_come, asked](
+            TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
           if (ranked == Ranked::kWithheld) return std::nullopt;
-          if (ranked == Ranked::kBesideThePass) answer_may_come.wait();
+          // With no sizes one key is a pass's whole budget, and the tier is still over its
+          // watermark: the keys are named to one pass, or the pool's own worker takes
+          // another by the same answer when it next looks (100 ms on).
+          if (ranked == Ranked::kWithNoSizes && asked->answered.exchange(true)) return std::nullopt;
+          if (ranked == Ranked::kBesideThePass &&
+              answer_may_come.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+            asked->never_let_go.store(true);
+            return std::nullopt;
+          }
           return named;
         },
         /*in_process=*/ranked != Ranked::kBesideThePass);
@@ -1591,9 +1608,25 @@ BlockReclaim ReclaimHalfOfABlockTier(
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   }
-  out.keys_left = ssd->OwnedKeyCount();
-  out.used = UsedBytesOf(*ssd);
-  out.sent_by_the_ranking = pool.LocalEvictionStats().master_keys;
+  // A pass that ends has added to the counters, and passes run one at a time: this one
+  // returns after any that the pool's worker was in (with half the tier free it frees
+  // nothing itself).
+  if (ranked == Ranked::kBesideThePass) pool.RunLocalEvictionOnceForTest();
+  bool told_of_every_key = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  do {
+    out.keys_left = ssd->OwnedKeyCount();
+    out.used = UsedBytesOf(*ssd);
+    const LocalEvictionMetrics passes = pool.LocalEvictionStats();
+    out.sent_by_the_ranking = passes.master_keys;
+    told_of_every_key = passes.keys == 16 - out.keys_left;
+    if (!told_of_every_key) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  } while (!told_of_every_key && std::chrono::steady_clock::now() < deadline);
+  EXPECT_TRUE(told_of_every_key) << "the passes' counters did not come to tell of the "
+                                 << 16 - out.keys_left << " keys that went within 5 s: read with "
+                                 << pool.LocalEvictionStats().keys;
+  EXPECT_FALSE(asked->never_let_go.load())
+      << "the ranking asked beside the pass waited 10 s and was not let go";
   return out;
 }
 
