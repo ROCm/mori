@@ -4483,6 +4483,24 @@ struct StaleJobTiers {
   bool Idle() {
     return WaitUntil([&] { return pool->TransitionsIdleForTest(); }, std::chrono::seconds(10));
   }
+  // Puts `count` keys by one commit: the pool looks at the watermark once all of them are
+  // in.  Put one at a time, the seventh of eight reaches the high watermark and wakes the
+  // worker, and whether the eighth lands before the drain is over is the scheduler's
+  // choice: five moves if it does (8 keys down to 3), four if not (7 down to 3, and a
+  // fourth key that is under the watermark).  With or without a clear before.
+  void PutAtOnce(const std::string& stem, int count) {
+    std::vector<PoolPlacementRequest> requests;
+    for (int i = 0; i < count; ++i) requests.push_back(PutRequest(stem + std::to_string(i)));
+    const auto allocated = pool->BatchAllocate(requests);
+    ASSERT_EQ(allocated.size(), requests.size());
+    std::vector<PoolCommitRequest> commits;
+    for (size_t i = 0; i < allocated.size(); ++i) {
+      EXPECT_EQ(allocated[i].allocation.outcome, AllocateOutcome::kSuccessAllocated);
+      commits.push_back(PoolCommitRequest{
+          {allocated[i].backend_id, allocated[i].allocation.slot_id}, requests[i].key});
+    }
+    for (const auto& done : pool->BatchCommit(commits)) EXPECT_TRUE(done.commit.success);
+  }
   // Everything cleared; the backends take puts again.
   void Clear() {
     pool->ClearLocal();
@@ -4508,8 +4526,10 @@ struct StaleJobTiers {
     Clear();
     release.join();
     EXPECT_TRUE(outstanding) << "no work was counted as queued before the clear";
-    EXPECT_TRUE(cleared) << "the clear was not seen to take the queued work off the counts "
-                            "within 5 s, while the copy was held";
+    if (outstanding) {
+      EXPECT_TRUE(cleared) << "the clear was not seen to take the queued work off the counts "
+                              "within 5 s, while the copy was held";
+    }
   }
 };
 
@@ -4654,11 +4674,26 @@ TEST(PeerPoolStaleJobs, AReclaimOfTheNameCommittedAgainIsItsOwnJob) {
 }
 
 // Everything is cleared while 0, 1 or 3 jobs wait behind a copy that is being made.  The
-// work that waited is gone and counts for nothing: eight fresh puts over the high watermark
-// get the attempts they get when nothing waited (five, down to the low watermark).  The
-// copy that ran through the clear is counted for what it did: one attempt that succeeded,
-// which says the copy was made, not that a placement moved (there is none after a clear).
+// work that waited is gone and counts for nothing: eight fresh keys over the high watermark
+// get the attempts they get with no clear at all (five, down to the low watermark; the
+// eight are put by one commit, see PutAtOnce).  The copy that ran through the clear is
+// counted for what it did: one attempt that succeeded, which says the copy was made, not
+// that a placement moved (there is none after a clear).
 TEST(PeerPoolStaleJobs, WorkThatWaitedAtAClearDoesNotKeepNewWorkFromBeingScanned) {
+  const auto eight_fresh_keys = [](StaleJobTiers<GatedEngine>& t, uint64_t attempted_before) {
+    t.PutAtOnce("new", 8);
+    ASSERT_TRUE(t.Idle());
+    EXPECT_EQ(t.pool->TransitionMetrics().attempted - attempted_before, 5u);
+    EXPECT_EQ(t.hot->OwnedKeyCount(), 3u);
+    EXPECT_EQ(t.cold->OwnedKeyCount(), 5u);
+    EXPECT_EQ(t.pool->Rules().LeavingBytes(t.id), 0u);
+  };
+  {
+    SCOPED_TRACE("no clear");
+    StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kWatermark, 16, 64);
+    t.engine.Release();
+    eight_fresh_keys(t, 0);
+  }
   for (const int waiting : {0, 1, 3}) {
     StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kWatermark, 16, 64);
     for (int i = 0; i < 4; ++i) CommitKey(t.pool.get(), "old" + std::to_string(i));
@@ -4677,12 +4712,7 @@ TEST(PeerPoolStaleJobs, WorkThatWaitedAtAClearDoesNotKeepNewWorkFromBeingScanned
     EXPECT_EQ(through.retried, 0u);
     EXPECT_EQ(through.dropped, 0u);
     EXPECT_EQ(t.hot->OwnedKeyCount() + t.cold->OwnedKeyCount(), 0u) << "the clear wipes the copy";
-    for (int i = 0; i < 8; ++i) CommitKey(t.pool.get(), "new" + std::to_string(i));
-    ASSERT_TRUE(t.Idle());
-    EXPECT_EQ(t.pool->TransitionMetrics().attempted - through.attempted, 5u);
-    EXPECT_EQ(t.hot->OwnedKeyCount(), 3u);
-    EXPECT_EQ(t.cold->OwnedKeyCount(), 5u);
-    EXPECT_EQ(t.pool->Rules().LeavingBytes(t.id), 0u);
+    eight_fresh_keys(t, through.attempted);
   }
 }
 
@@ -4699,7 +4729,7 @@ TEST(PeerPoolStaleJobs, AClearDuringAWatermarkDrivenCopy) {
   const TierTransitionMetrics through = t.pool->TransitionMetrics();
   EXPECT_EQ(through.attempted, 1u) << "copies were made of keys the clear was wiping";
   EXPECT_EQ(through.succeeded, 1u);
-  for (int i = 0; i < 8; ++i) CommitKey(t.pool.get(), "k" + std::to_string(i));
+  t.PutAtOnce("k", 8);
   ASSERT_TRUE(t.Idle());
   const TierTransitionMetrics after = t.pool->TransitionMetrics();
   EXPECT_EQ(after.attempted - through.attempted, 5u);
