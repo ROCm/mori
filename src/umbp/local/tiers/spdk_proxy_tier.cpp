@@ -583,6 +583,11 @@ bool SpdkProxyTier::Evict(const std::string& key) {
   return rc == ResultCode::OK;
 }
 
+uint64_t SpdkProxyTier::ChargedBytes(const std::string& /*key*/, size_t size) const {
+  if (!connected_ || !shm_.IsValid()) return size;
+  return BlockChargedBytes(size, shm_.Header()->block_size);
+}
+
 std::pair<size_t, size_t> SpdkProxyTier::Capacity() const {
   uint64_t result_size = 0, result_aux = 0;
   auto rc = SubmitAndWait(RequestType::CAPACITY_TENANT, "", nullptr, 0, nullptr, 0, 0, &result_size,

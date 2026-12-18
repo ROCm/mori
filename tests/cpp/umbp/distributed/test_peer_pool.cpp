@@ -45,6 +45,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -52,9 +53,12 @@
 #include "umbp/distributed/peer/backend/mock_backend.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/peer/backend/ssd_backend.h"
+#include "umbp/distributed/peer/ssd/peer_ssd_manager.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp/distributed/transfer/plan_builder.h"
+#include "umbp/local/tiers/segment/segment_format.h"
+#include "umbp/local/tiers/tier_backend.h"
 
 namespace mori::umbp {
 namespace {
@@ -5173,6 +5177,341 @@ TEST(PeerPoolReview1218, LeasesThatEndInsideABatchAreNotUsedByTheNext) {
       for (const auto& key : leased) EXPECT_TRUE(hot->Contains(key)) << key << " is leased";
     }
   }
+}
+
+// ---- What a class is charged for a key on an SSD (review findings 3 and 4) ----
+// The pool charges a class what the medium says a key takes, and the SSD medium says what the
+// tier under it charges.  A key the pool starts reading from another of its copies is counted on
+// that medium for that medium's bytes.
+
+// A tier that charges as a device written in whole blocks does (the SPDK tiers): the value
+// rounded up to 4 KiB, the key nothing.  No SPDK, no device: only the charge is like theirs.
+class BlockTier final : public TierBackend {
+ public:
+  static constexpr size_t kBlock = 4096;
+  explicit BlockTier(size_t capacity) : TierBackend(StorageTier::LOCAL_SSD), capacity_(capacity) {}
+  static size_t Blocks(size_t size) { return (size + kBlock - 1) & ~(kBlock - 1); }
+
+  bool Write(const std::string& key, const void* data, size_t size) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = store_.find(key);
+    const size_t before = it == store_.end() ? 0 : Blocks(it->second.size());
+    if (used_ - before + Blocks(size) > capacity_) return false;
+    store_[key].assign(static_cast<const char*>(data), static_cast<const char*>(data) + size);
+    used_ = used_ - before + Blocks(size);
+    return true;
+  }
+  bool ReadIntoPtr(const std::string& key, uintptr_t dst, size_t size) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = store_.find(key);
+    if (it == store_.end() || it->second.size() != size) return false;
+    std::memcpy(reinterpret_cast<void*>(dst), it->second.data(), size);
+    return true;
+  }
+  bool Exists(const std::string& key) const override {
+    std::lock_guard<std::mutex> lock(mu_);
+    return store_.count(key) != 0;
+  }
+  bool Evict(const std::string& key) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = store_.find(key);
+    if (it == store_.end()) return false;
+    used_ -= Blocks(it->second.size());
+    store_.erase(it);
+    return true;
+  }
+  std::pair<size_t, size_t> Capacity() const override {
+    std::lock_guard<std::mutex> lock(mu_);
+    return {used_, capacity_};
+  }
+  void Clear() override {
+    std::lock_guard<std::mutex> lock(mu_);
+    store_.clear();
+    used_ = 0;
+  }
+  uint64_t ChargedBytes(const std::string& /*key*/, size_t size) const override {
+    return Blocks(size);
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::unordered_map<std::string, std::string> store_;
+  size_t used_ = 0;
+  size_t capacity_;
+};
+
+uint64_t UsedOf(MediumBackend* backend) {
+  const TierCapacity cap = backend->Capacity();
+  return cap.total_bytes - cap.available_bytes;
+}
+
+// Puts a classed key of `size` bytes on the hot tier.
+void PutClassed(PeerPool* pool, const std::string& key, uint64_t size) {
+  auto request = ClassedRequest(key, "kv", 0);
+  request.size = size;
+  const auto got = pool->BatchAllocate({request}).front();
+  ASSERT_EQ(got.allocation.outcome, AllocateOutcome::kSuccessAllocated) << key;
+  ASSERT_TRUE(pool->BatchCommit({PoolCommitRequest{{got.backend_id, got.allocation.slot_id}, key}})
+                  .front()
+                  .commit.success);
+}
+
+double Live(PeerPool* pool, const char* tier, const char* what) {
+  return ClassNumber(pool->Rules().StateJson(), "kv", "0", {"live", tier, what});
+}
+
+// Finding 3.  The pool charges a class what the medium says a key takes.  A medium over a tier
+// that charges whole blocks of the value must say that, not the record of a segment file.
+TEST(PeerPoolSsdCharge, ABlockChargingTierIsChargedAsItCharges) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  constexpr uint64_t kPage = 4096;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kPage, 256,
+                      std::chrono::milliseconds(1));
+  SsdBackend::Config cfg;
+  cfg.page_size = kPage;
+  cfg.staging_pages = 64;
+  cfg.read_lease_ttl = std::chrono::milliseconds(1);
+  cfg.ssd.enabled = true;  // the manager is handed in: only the switch is read
+  auto tier = std::make_unique<BlockTier>(64ull * 1024 * 1024);
+  auto ssd = std::make_unique<SsdBackend>(
+      std::move(cfg), std::make_unique<PeerSsdManager>(std::move(tier)), nullptr);
+  ASSERT_TRUE(ssd->Init(&engine));
+  ASSERT_TRUE(registry.Register("cold", std::move(ssd)));
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  auto* cold = registry.Get("cold");
+  const uint32_t hot_id = registry.BackendId(registry.Get("hot"));
+
+  uint64_t moved = 0;
+  for (const uint64_t size : {4096ull, 1ull, 4097ull, 120000ull}) {
+    const std::string key = "v" + std::to_string(size);
+    PutClassed(&pool, key, size);
+    const uint64_t used_before = UsedOf(cold);
+    const double live_before = std::max(0.0, Live(&pool, "SSD", "bytes"));
+    pool.Evict({PoolEvictRequest{key, TierType::DRAM, hot_id}}, PoolEvictMode::kReclaim);
+    ++moved;
+    ASSERT_TRUE(WaitUntil([&] { return pool.TransitionMetrics().succeeded == moved; },
+                          std::chrono::seconds(20)));
+    const uint64_t tier_took = UsedOf(cold) - used_before;
+    const double class_took = Live(&pool, "SSD", "bytes") - live_before;
+    const uint64_t says = cold->ChargedBytes(key, size);
+    std::cout << "block tier: value " << size << " bytes: the tier took " << tier_took
+              << ", the medium says " << says << ", the class counts " << class_took << std::endl;
+    EXPECT_EQ(tier_took, BlockTier::Blocks(size));
+    EXPECT_EQ(says, tier_took) << "the medium does not say what its tier charges";
+    EXPECT_EQ(class_took, static_cast<double>(tier_took));
+  }
+  EXPECT_EQ(Live(&pool, "SSD", "bytes"), static_cast<double>(UsedOf(cold)));
+}
+
+// Control for finding 3: the file tier charges a record (prefix and padded value), and the
+// class is charged that, at either staging page.
+TEST(PeerPoolSsdCharge, TheFileTierIsChargedARecord) {
+  namespace fs = std::filesystem;
+  auto tmp = (fs::temp_directory_path() / "umbp-ssd-charge-file-XXXXXX").string();
+  ASSERT_NE(::mkdtemp(tmp.data()), nullptr);
+  const fs::path dir(tmp);
+  for (const uint64_t staging_page : {64ull * 1024, 2ull * 1024 * 1024}) {
+    LocalCopyEngine engine;
+    BackendRegistry registry;
+    RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, staging_page, 16,
+                        std::chrono::milliseconds(1));
+    SsdBackend::Config cfg;
+    cfg.page_size = staging_page;
+    cfg.staging_pages = 16;
+    cfg.read_lease_ttl = std::chrono::milliseconds(1);
+    cfg.ssd.enabled = true;
+    cfg.ssd.ssd.enabled = true;
+    cfg.ssd.ssd.storage_dir = (dir / std::to_string(staging_page)).string();
+    cfg.ssd.ssd.capacity_bytes = 256ull * 1024 * 1024;
+    cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+    auto ssd = std::make_unique<SsdBackend>(std::move(cfg));
+    ASSERT_TRUE(ssd->Init(&engine));
+    ASSERT_TRUE(registry.Register("cold", std::move(ssd)));
+    auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+    ASSERT_TRUE(compiled.ok()) << compiled.error;
+    {
+      PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+      auto* cold = registry.Get("cold");
+      const uint32_t hot_id = registry.BackendId(registry.Get("hot"));
+      uint64_t moved = 0;
+      for (const uint64_t size : {4096ull, 1ull, 4097ull, 120000ull}) {
+        const std::string key = "v" + std::to_string(size);
+        PutClassed(&pool, key, size);
+        const uint64_t used_before = UsedOf(cold);
+        const double live_before = std::max(0.0, Live(&pool, "SSD", "bytes"));
+        pool.Evict({PoolEvictRequest{key, TierType::DRAM, hot_id}}, PoolEvictMode::kReclaim);
+        ++moved;
+        ASSERT_TRUE(WaitUntil([&] { return pool.TransitionMetrics().succeeded == moved; },
+                              std::chrono::seconds(20)));
+        const uint64_t tier_took = UsedOf(cold) - used_before;
+        const double class_took = Live(&pool, "SSD", "bytes") - live_before;
+        std::cout << "file tier, staging page " << staging_page / 1024 << " KiB: value " << size
+                  << " bytes: the tier took " << tier_took << ", the medium says "
+                  << cold->ChargedBytes(key, size) << ", the class counts " << class_took
+                  << std::endl;
+        EXPECT_EQ(tier_took, segment::RecordBytes(key.size(), size));
+        EXPECT_EQ(cold->ChargedBytes(key, size), tier_took);
+        EXPECT_EQ(class_took, static_cast<double>(tier_took));
+      }
+    }
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// What the repoint cases share: `keys` classed keys of 120 kB put on the hot tier and sent
+// down to a file SSD, with the staging page the hot tier's page.
+struct Repoint {
+  static constexpr uint64_t kSize = 120 * 1000;
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  std::unique_ptr<PeerPool> pool;
+  MediumBackend* hot = nullptr;
+  MediumBackend* cold = nullptr;
+  uint64_t page = 0;
+  uint64_t record = 0;      // what the file charges for one key
+  uint64_t dram_bytes = 0;  // what the hot tier charges for one key
+
+  void Start(const std::filesystem::path& dir, uint64_t staging_page, int keys,
+             std::chrono::milliseconds hot_lease = std::chrono::milliseconds(1)) {
+    page = staging_page;
+    RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, staging_page,
+                        (kSize / staging_page + 1) * keys + 8, hot_lease);
+    SsdBackend::Config cfg;
+    cfg.page_size = staging_page;
+    cfg.staging_pages = 16;
+    cfg.read_lease_ttl = std::chrono::milliseconds(1);
+    cfg.ssd.enabled = true;
+    cfg.ssd.ssd.enabled = true;
+    cfg.ssd.ssd.storage_dir = (dir / std::to_string(staging_page)).string();
+    cfg.ssd.ssd.capacity_bytes = 256ull * 1024 * 1024;
+    cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+    auto ssd = std::make_unique<SsdBackend>(std::move(cfg));
+    ASSERT_TRUE(ssd->Init(&engine));
+    ASSERT_TRUE(registry.Register("cold", std::move(ssd)));
+    auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+    ASSERT_TRUE(compiled.ok()) << compiled.error;
+    pool =
+        std::make_unique<PeerPool>(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+    hot = registry.Get("hot");
+    cold = registry.Get("cold");
+    const uint32_t hot_id = registry.BackendId(hot);
+    std::vector<PoolEvictRequest> down;
+    for (int i = 0; i < keys; ++i) {
+      const std::string key = "k" + std::to_string(i);
+      PutClassed(pool.get(), key, kSize);
+      down.push_back(PoolEvictRequest{key, TierType::DRAM, hot_id});
+    }
+    pool->Evict(down, PoolEvictMode::kReclaim);
+    ASSERT_TRUE(WaitUntil(
+        [&] { return pool->TransitionMetrics().succeeded == static_cast<uint64_t>(keys); },
+        std::chrono::seconds(20)));
+    record = UsedOf(cold) / keys;
+    dram_bytes = (kSize + staging_page - 1) / staging_page * staging_page;
+    ASSERT_EQ(record, segment::RecordBytes(2, kSize));
+    ASSERT_EQ(Live(pool.get(), "SSD", "bytes"), static_cast<double>(record * keys));
+  }
+};
+
+// Finding 4.  A key copied up ahead of a read and then dropped for the budget is read from its
+// SSD copy again: the class counts it on the SSD for what the SSD charges, not for the pages
+// its copy took in DRAM.
+TEST(PeerPoolSsdCharge, ACopyDroppedForTheBudgetIsCountedOnTheSsdForWhatTheSsdCharges) {
+  namespace fs = std::filesystem;
+  auto tmp = (fs::temp_directory_path() / "umbp-ssd-charge-drop-XXXXXX").string();
+  ASSERT_NE(::mkdtemp(tmp.data()), nullptr);
+  const fs::path dir(tmp);
+  for (const uint64_t staging_page : {64ull * 1024, 2ull * 1024 * 1024}) {
+    Repoint r;
+    r.Start(dir, staging_page, 2);
+    if (::testing::Test::HasFatalFailure()) break;
+    ASSERT_EQ(r.pool->Prefetch({"k0"}, Repoint::kSize), 1u);
+    EXPECT_EQ(Live(r.pool.get(), "DRAM", "bytes"), static_cast<double>(r.dram_bytes));
+    EXPECT_EQ(Live(r.pool.get(), "SSD", "bytes"), static_cast<double>(r.record));
+    // A one-key budget: k1's copy pushes k0 back to its SSD copy.
+    ASSERT_EQ(r.pool->Prefetch({"k1"}, Repoint::kSize), 1u);
+    EXPECT_EQ(r.pool->PlacementBackend("k0").value(), r.registry.BackendId(r.cold));
+    EXPECT_FALSE(r.hot->Contains("k0"));
+    std::cout << "dropped for the budget, staging page " << staging_page / 1024
+              << " KiB: SSD keys=" << Live(r.pool.get(), "SSD", "keys")
+              << " bytes=" << Live(r.pool.get(), "SSD", "bytes") << " (a record is " << r.record
+              << "); DRAM keys=" << Live(r.pool.get(), "DRAM", "keys")
+              << " bytes=" << Live(r.pool.get(), "DRAM", "bytes") << " (a key takes "
+              << r.dram_bytes << ")" << std::endl;
+    EXPECT_EQ(Live(r.pool.get(), "SSD", "keys"), 1);
+    EXPECT_EQ(Live(r.pool.get(), "SSD", "bytes"), static_cast<double>(r.record));
+    EXPECT_EQ(Live(r.pool.get(), "DRAM", "keys"), 1);
+    EXPECT_EQ(Live(r.pool.get(), "DRAM", "bytes"), static_cast<double>(r.dram_bytes));
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// The other direction.  The copy cannot be dropped (a read holds it), so the key is read from
+// its DRAM copy after all: the class counts it in DRAM again, for DRAM's pages.
+TEST(PeerPoolSsdCharge, ACopyAReadHoldsIsCountedInDramForWhatDramCharges) {
+  namespace fs = std::filesystem;
+  auto tmp = (fs::temp_directory_path() / "umbp-ssd-charge-held-XXXXXX").string();
+  ASSERT_NE(::mkdtemp(tmp.data()), nullptr);
+  const fs::path dir(tmp);
+  for (const uint64_t staging_page : {64ull * 1024, 2ull * 1024 * 1024}) {
+    Repoint r;
+    r.Start(dir, staging_page, 2, /*hot_lease=*/std::chrono::seconds(30));
+    if (::testing::Test::HasFatalFailure()) break;
+    ASSERT_EQ(r.pool->Prefetch({"k0"}, Repoint::kSize), 1u);
+    ASSERT_TRUE(r.hot->BatchResolve({"k0"}, false).front().found);  // a read holds the copy
+    ASSERT_EQ(r.pool->Prefetch({"k1"}, Repoint::kSize), 1u);
+    EXPECT_TRUE(r.hot->Contains("k0")) << "the lease did not hold the copy";
+    EXPECT_EQ(r.pool->PlacementBackend("k0").value(), r.registry.BackendId(r.hot));
+    std::cout << "held by a read, staging page " << staging_page / 1024
+              << " KiB: SSD keys=" << Live(r.pool.get(), "SSD", "keys")
+              << " bytes=" << Live(r.pool.get(), "SSD", "bytes")
+              << "; DRAM keys=" << Live(r.pool.get(), "DRAM", "keys")
+              << " bytes=" << Live(r.pool.get(), "DRAM", "bytes") << " (a key takes "
+              << r.dram_bytes << ")" << std::endl;
+    EXPECT_LE(Live(r.pool.get(), "SSD", "keys"), 0);
+    EXPECT_LE(Live(r.pool.get(), "SSD", "bytes"), 0);
+    EXPECT_EQ(Live(r.pool.get(), "DRAM", "keys"), 2);
+    EXPECT_EQ(Live(r.pool.get(), "DRAM", "bytes"), static_cast<double>(2 * r.dram_bytes));
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// A read that finds the key gone from the medium the pool had it on, and still on the SSD,
+// repairs the placement: the class counts the key where it is read from, for what that medium
+// charges.
+TEST(PeerPoolSsdCharge, AReadThatFindsTheKeyOnTheSsdCountsItThere) {
+  namespace fs = std::filesystem;
+  auto tmp = (fs::temp_directory_path() / "umbp-ssd-charge-read-XXXXXX").string();
+  ASSERT_NE(::mkdtemp(tmp.data()), nullptr);
+  const fs::path dir(tmp);
+  for (const uint64_t staging_page : {64ull * 1024, 2ull * 1024 * 1024}) {
+    Repoint r;
+    r.Start(dir, staging_page, 2);
+    if (::testing::Test::HasFatalFailure()) break;
+    ASSERT_EQ(r.pool->Prefetch({"k0"}, 4 * Repoint::kSize), 1u);
+    ASSERT_EQ(r.pool->PlacementBackend("k0").value(), r.registry.BackendId(r.hot));
+    // The DRAM copy goes behind the pool's back (as an eviction by the medium would take it).
+    ASSERT_EQ(r.hot->Evict({"k0"}).front().bytes_freed > 0, true);
+    const auto read = r.pool->BatchResolve({"k0"}, false).front();
+    ASSERT_TRUE(read.resolved.found);
+    EXPECT_EQ(r.pool->PlacementBackend("k0").value(), r.registry.BackendId(r.cold));
+    std::cout << "found on the SSD by a read, staging page " << staging_page / 1024
+              << " KiB: SSD keys=" << Live(r.pool.get(), "SSD", "keys")
+              << " bytes=" << Live(r.pool.get(), "SSD", "bytes") << " (two records are "
+              << 2 * r.record << "); DRAM keys=" << Live(r.pool.get(), "DRAM", "keys")
+              << " bytes=" << Live(r.pool.get(), "DRAM", "bytes") << std::endl;
+    EXPECT_EQ(Live(r.pool.get(), "SSD", "keys"), 2);
+    EXPECT_EQ(Live(r.pool.get(), "SSD", "bytes"), static_cast<double>(2 * r.record));
+    EXPECT_LE(Live(r.pool.get(), "DRAM", "keys"), 0);
+    EXPECT_LE(Live(r.pool.get(), "DRAM", "bytes"), 0);
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
 }
 
 }  // namespace

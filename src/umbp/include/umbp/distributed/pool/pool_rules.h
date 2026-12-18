@@ -338,8 +338,10 @@ class PoolRules {
   void OnMoved(PoolPlacedKey* key, uint32_t backend_id, TierType tier, TierType from,
                bool promotion, uint64_t bytes, bool for_read = true);
   // The pool now reads the key from another of its copies, on `backend_id`.
-  // Not a move: nothing is counted but where the key is.
-  void OnRepointed(PoolPlacedKey* key, uint32_t backend_id, TierType tier);
+  // Not a move: nothing is counted but where the key is, and for how much: `bytes` is what
+  // THAT medium charges for the copy it holds (0: it does not tell, and the record keeps
+  // what it had).  A key counted on a medium is counted for that medium's bytes.
+  void OnRepointed(PoolPlacedKey* key, uint32_t backend_id, TierType tier, uint64_t bytes = 0);
   // The key is stored no more: its record is counted as dropped and removed.
   // The pool takes the node out of its table afterwards.
   void OnDropped(PoolPlacedKey* key);

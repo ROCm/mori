@@ -536,8 +536,9 @@ class MediumBackend : public MetricSource {
   // ResolvedEntry so a batch spanning backends stays self-describing.
   virtual uint64_t PageSize() const = 0;
   // What `bytes` of value stored under `key` take of this medium's capacity, as Capacity()
-  // counts them: whole pages.  A medium that charges something else (a file of records)
-  // says what, so that the bytes a class holds on it add up with the tier's own figures.
+  // counts them: whole pages.  A medium that charges something else (an SSD: a record of a
+  // file, whole blocks of a device) says what, so that the bytes a class holds on it add
+  // up with the tier's own figures.  Holdings() tells the same for a key the medium holds.
   virtual uint64_t ChargedBytes(const std::string& key, uint64_t bytes) const {
     (void)key;
     const uint64_t page = PageSize();

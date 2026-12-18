@@ -112,6 +112,10 @@ std::pair<size_t, size_t> PeerSsdManager::Capacity() const {
   return backend_->Capacity();
 }
 
+uint64_t PeerSsdManager::ChargedBytes(const std::string& key, uint64_t size) const {
+  return backend_ ? backend_->ChargedBytes(key, static_cast<size_t>(size)) : size;
+}
+
 bool PeerSsdManager::Exists(const std::string& key) const {
   std::lock_guard<std::mutex> lock(mutex_);
   return owned_.find(key) != owned_.end();

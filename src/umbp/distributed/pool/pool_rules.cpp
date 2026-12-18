@@ -721,9 +721,10 @@ void PoolRules::OnMoved(PoolPlacedKey* key, uint32_t backend_id, TierType tier, 
   }
 }
 
-void PoolRules::OnRepointed(PoolPlacedKey* key, uint32_t backend_id, TierType tier) {
+void PoolRules::OnRepointed(PoolPlacedKey* key, uint32_t backend_id, TierType tier,
+                            uint64_t bytes) {
   if (key->second.record == 0 || key->second.backend_id == backend_id) return;
-  RelocateLocked(key, backend_id, tier, /*bytes=*/0);
+  RelocateLocked(key, backend_id, tier, bytes);
 }
 
 void PoolRules::OnDropped(PoolPlacedKey* key) {

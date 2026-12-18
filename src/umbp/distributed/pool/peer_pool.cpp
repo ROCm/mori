@@ -1824,7 +1824,17 @@ void PeerPool::RepointLocked(PoolPlacedKey* placed, uint32_t backend_id) {
   // Told before the entry changes: the record is still in the order of the
   // medium the entry names.
   if (placed->second.record != 0) {
-    rules_.OnRepointed(placed, backend_id, TierOfLocked(backend_id));
+    // The rules hear of a medium and of the key's bytes on it together.  The record has
+    // the bytes of the medium the key was on (DRAM's pages, say), and the value's own
+    // length is kept nowhere: the medium the key is read from now is asked what its copy
+    // takes.  Whichever way the entry is turned: to the copy below when the upper one is
+    // dropped, back to the upper one when it could not be, by a read that found the key
+    // elsewhere.  A medium that does not tell leaves the record as it is.
+    uint64_t bytes = 0;
+    if (auto* backend = backends_ == nullptr ? nullptr : backends_->Get(backend_id)) {
+      bytes = backend->Holdings({placed->first}).front().charged_bytes;
+    }
+    rules_.OnRepointed(placed, backend_id, TierOfLocked(backend_id), bytes);
   }
   placed->second.backend_id = backend_id;
 }

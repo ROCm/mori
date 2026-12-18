@@ -153,8 +153,13 @@ class SsdBackend : public MediumBackend {
   std::vector<MetricSample> SampleMetrics() const override;
 
   uint64_t PageSize() const override { return cfg_.page_size; }
-  // PageSize() is the staging page; the file charges a record (prefix and padded value).
+  // PageSize() is the staging page, which is not what the SSD charges.  The tier under
+  // this medium says what it does: a segment file a record (prefix and padded value), an
+  // SPDK device the value in whole blocks.
   uint64_t ChargedBytes(const std::string& key, uint64_t bytes) const override;
+  // As the default, and with what each held key takes: the charge of its stored size.
+  std::vector<Holding> Holdings(const std::vector<std::string>& keys,
+                                uint64_t* used_bytes = nullptr) override;
   std::vector<BufferMemoryDescBytes> AllBufferDescs() const override;
 
   size_t BufferCount() const override { return buffer_ref_.Valid() ? 1 : 0; }

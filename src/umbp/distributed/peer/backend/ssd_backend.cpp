@@ -29,7 +29,6 @@
 
 #include "mori/utils/mori_log.hpp"
 #include "umbp/distributed/master/master_metrics.h"
-#include "umbp/local/tiers/segment/segment_format.h"
 
 namespace mori::umbp {
 
@@ -1073,7 +1072,18 @@ size_t SsdBackend::Touch(const std::vector<std::string>& keys) {
 }
 
 uint64_t SsdBackend::ChargedBytes(const std::string& key, uint64_t bytes) const {
-  return segment::RecordBytes(key.size(), bytes);
+  return ssd_ == nullptr ? bytes : ssd_->ChargedBytes(key, bytes);
+}
+
+std::vector<MediumBackend::Holding> SsdBackend::Holdings(const std::vector<std::string>& keys,
+                                                         uint64_t* used_bytes) {
+  std::vector<Holding> out = MediumBackend::Holdings(keys, used_bytes);
+  if (ssd_ == nullptr) return out;
+  const std::vector<uint64_t> sizes = ssd_->SizesOf(keys);
+  for (size_t i = 0; i < out.size() && i < sizes.size(); ++i) {
+    if (out[i].held && sizes[i] != 0) out[i].charged_bytes = ChargedBytes(keys[i], sizes[i]);
+  }
+  return out;
 }
 
 std::vector<EvictionOffer> SsdBackend::EvictionCandidates(size_t max_count) {

@@ -35,20 +35,26 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "umbp/common/fd_limit.h"
 #include "umbp/distributed/peer/backend/instrumented_backend.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/peer/backend/ssd_backend.h"
+#include "umbp/distributed/peer/ssd/peer_ssd_manager.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/pool/tier_transition.h"
 #include "umbp/distributed/transfer/composite_transfer_engine.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp/distributed/transfer/posix_engine.h"
+#include "umbp/local/tiers/segment/segment_format.h"
+#include "umbp/local/tiers/tier_backend.h"
+#include "umbp/storage/spdk/offset_allocator.hpp"
 #ifdef UMBP_ENABLE_GDS
 #include <hip/hip_runtime.h>
 
@@ -1382,6 +1388,144 @@ TEST_F(SsdBackendTest, ACommitAfterAnInPlaceWriteCarriesTheWriteTime) {
       << "the commit of a " << kObject << "-byte object took " << commit_nanos << " ns of a "
       << wall_nanos << " ns move";
   ssd->Shutdown();
+}
+
+// ---- What the SSD medium says a key takes (review finding 3) ----
+
+// A tier that charges as a device written in whole blocks does (the SPDK tiers): the value
+// rounded up to 4 KiB, the key nothing.  No SPDK, no device: only the charge is like theirs.
+class BlockChargingTier final : public TierBackend {
+ public:
+  static constexpr uint32_t kBlock = 4096;
+  explicit BlockChargingTier(size_t capacity)
+      : TierBackend(StorageTier::LOCAL_SSD), capacity_(capacity) {}
+
+  bool Write(const std::string& key, const void* data, size_t size) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = store_.find(key);
+    const size_t before = it == store_.end() ? 0 : Charge(it->second.size());
+    if (used_ - before + Charge(size) > capacity_) return false;
+    store_[key].assign(static_cast<const char*>(data), static_cast<const char*>(data) + size);
+    used_ = used_ - before + Charge(size);
+    return true;
+  }
+  bool ReadIntoPtr(const std::string& key, uintptr_t dst, size_t size) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = store_.find(key);
+    if (it == store_.end() || it->second.size() != size) return false;
+    std::memcpy(reinterpret_cast<void*>(dst), it->second.data(), size);
+    return true;
+  }
+  bool Exists(const std::string& key) const override {
+    std::lock_guard<std::mutex> lock(mu_);
+    return store_.count(key) != 0;
+  }
+  bool Evict(const std::string& key) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = store_.find(key);
+    if (it == store_.end()) return false;
+    used_ -= Charge(it->second.size());
+    store_.erase(it);
+    return true;
+  }
+  std::pair<size_t, size_t> Capacity() const override {
+    std::lock_guard<std::mutex> lock(mu_);
+    return {used_, capacity_};
+  }
+  void Clear() override {
+    std::lock_guard<std::mutex> lock(mu_);
+    store_.clear();
+    used_ = 0;
+  }
+  uint64_t ChargedBytes(const std::string& /*key*/, size_t size) const override {
+    return Charge(size);
+  }
+
+ private:
+  static size_t Charge(size_t size) { return static_cast<size_t>(BlockChargedBytes(size, kBlock)); }
+
+  mutable std::mutex mu_;
+  std::unordered_map<std::string, std::string> store_;
+  size_t used_ = 0;
+  size_t capacity_;
+};
+
+uint64_t UsedBytesOf(const MediumBackend& backend) {
+  const TierCapacity cap = backend.Capacity();
+  return cap.total_bytes - cap.available_bytes;
+}
+
+// On a segment file a key takes a record: the prefix (header and key) and the padded value.
+// The medium says that, for a value it is asked about and for a key it holds.
+TEST_F(SsdBackendTest, SaysAKeyTakesARecordOfTheFile) {
+  auto* backend = Start();
+  for (const size_t size : {size_t{1}, size_t{4096}, size_t{4097}, size_t{60000}}) {
+    const std::string key = "v" + std::to_string(size);
+    const uint64_t before = UsedBytesOf(*backend);
+    ASSERT_TRUE(Put(backend, key, Payload(size, 'a')));
+    const uint64_t took = UsedBytesOf(*backend) - before;
+    EXPECT_EQ(took, segment::RecordBytes(key.size(), size));
+    EXPECT_EQ(backend->ChargedBytes(key, size), took) << size;
+    const auto holding = backend->Holdings({key}).front();
+    EXPECT_TRUE(holding.held);
+    EXPECT_EQ(holding.charged_bytes, took) << size;
+  }
+  const auto absent = backend->Holdings({"absent"}).front();
+  EXPECT_FALSE(absent.held);
+  EXPECT_EQ(absent.charged_bytes, 0u);
+}
+
+// Over a tier that charges whole blocks of the value the medium says that, not a record of a
+// file: a 4,096-byte value takes 4,096 bytes there, where a record is 8,192.
+TEST_F(SsdBackendTest, SaysAKeyTakesWhatATierOfWholeBlocksCharges) {
+  SsdBackend::Config cfg;
+  cfg.page_size = kPageSize;
+  cfg.staging_pages = 8;
+  cfg.read_lease_ttl = std::chrono::milliseconds{500};
+  cfg.ssd.enabled = true;  // the manager is handed in: only the switch is read
+  backend_ = std::make_unique<SsdBackend>(
+      std::move(cfg),
+      std::make_unique<PeerSsdManager>(std::make_unique<BlockChargingTier>(64ULL * 1024 * 1024)),
+      nullptr);
+  ASSERT_TRUE(backend_->Init(&registrar_));
+  auto* backend = backend_.get();
+  for (const size_t size : {size_t{1}, size_t{4096}, size_t{4097}, size_t{60000}}) {
+    const std::string key = "v" + std::to_string(size);
+    const uint64_t before = UsedBytesOf(*backend);
+    ASSERT_TRUE(Put(backend, key, Payload(size, 'a')));
+    const uint64_t took = UsedBytesOf(*backend) - before;
+    EXPECT_EQ(took, BlockChargedBytes(size, BlockChargingTier::kBlock));
+    EXPECT_EQ(backend->ChargedBytes(key, size), took) << size;
+    EXPECT_NE(took, segment::RecordBytes(key.size(), size)) << "not the file's record";
+    EXPECT_EQ(backend->Holdings({key}).front().charged_bytes, took) << size;
+  }
+}
+
+// The SPDK tiers ask their allocator for the value in whole device blocks (SpdkSsdTier::AlignUp
+// is BlockChargedBytes, and the proxy's client reads the block size the daemon publishes), and
+// the allocator's allocated bytes, which are those tiers' used bytes, move by what was asked.
+// The real allocator, no device and no daemon: the arithmetic only.
+TEST(SsdBackendCharge, TheBlockChargeIsWhatTheOffsetAllocatorCounts) {
+  for (const uint32_t block : {512u, 4096u}) {
+    auto allocator = ::umbp::offset_allocator::OffsetAllocator::createAligned(0, 1ULL << 30, block);
+    ASSERT_NE(allocator, nullptr);
+    std::vector<::umbp::offset_allocator::OffsetAllocationHandle> held;
+    for (const uint64_t size :
+         {uint64_t{1}, uint64_t{511}, uint64_t{512}, uint64_t{513}, uint64_t{4095}, uint64_t{4096},
+          uint64_t{4097}, uint64_t{120000}, (uint64_t{2} << 20) + 1}) {
+      const uint64_t charge = BlockChargedBytes(size, block);
+      EXPECT_EQ(charge % block, 0u) << size;
+      EXPECT_GE(charge, size);
+      EXPECT_LT(charge, size + block);
+      const uint64_t before = allocator->get_metrics().allocated_size_;
+      auto handle = allocator->allocate(charge);
+      ASSERT_TRUE(handle.has_value()) << size;
+      EXPECT_EQ(allocator->get_metrics().allocated_size_ - before, charge)
+          << "block " << block << ", value " << size;
+      held.push_back(std::move(*handle));
+    }
+  }
+  EXPECT_EQ(BlockChargedBytes(4096, 0), 4096u) << "no block: the value's own bytes";
 }
 
 }  // namespace

@@ -80,6 +80,9 @@ class PeerSsdManager {
 
   // {used_bytes, total_bytes}.  Reported via heartbeat as TierType::SSD.
   std::pair<size_t, size_t> Capacity() const;
+  // What a value of `size` bytes under `key` takes of that capacity: the tier's own word
+  // (TierBackend::ChargedBytes).  No tier: the value's own bytes.
+  uint64_t ChargedBytes(const std::string& key, uint64_t size) const;
 
   bool Exists(const std::string& key) const;
 
