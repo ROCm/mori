@@ -309,6 +309,52 @@ over `gemm-only`.
 against 361 / 606 / 828 us. At 128x256 tiles the ratio was 1.35–1.57x. Hence
 `BF16_WAIT = "tile"`.
 
+### BF16 on four waves
+
+`A2aGemmOp(quant="bf16", waves=4)`, and the bench's `--waves 4`, run the bf16
+GEMM of `kernels_bf16_4w.compile_bf16_a2a_gemm_4w`: the 4-wave mainloop of
+`GemmA2AOp(waves=4)` (`gemm_ar/_gemm_a16w16_4wave.py`, whose docstring has the
+design), four waves of 128x128 on the 256x256 tile, inside this kernel's
+poster, walk, gate and drain. A tile walks K this kernel's way, its own
+segment first and then the other sources rank-rotated, so every C element's
+MFMAs run in the 8-wave kernel's order and the two return the same bytes
+(`test_a2a_gemm.py` checks it in every mode, at 2, 3 and 14 K tiles per
+source). Where K tile `k` lies, which source's segment and which step of it,
+is a constant in the unrolled tiles and a few scalar instructions per tile in
+the loop over pairs of tiles: the `soffset` of the tile's copies. It waits per
+tile only; a gate before each remote segment would sit inside that loop, and
+`segment` does not pay here anyway (above). 8 stays the default.
+
+Measured at MiniMax-H3's o-projection (N 5376, K 7168, P=8) at its real rows,
+on one node of 8x MI355X (bare metal; torch 2.11.0+rocm10.0.0, FlyDSL 0.5.5;
+2026-12-18): the timing above, `--wait tile --acquire none`, 8 and 4 waves in
+the same three interleaved rounds, medians (spread at most 0.9%). Every case
+validated against an fp32 reference (relL2 1.66e-3), and every case on
+either wave count landed the 8-wave gemm-only's bytes on all 8 ranks. Times
+in us:
+
+| m_local | mode | 8 waves | 4 waves | Δ |
+|---:|---|---:|---:|---:|
+| 4736 | gemm-only | 304.3 | 299.0 | -1.7% |
+| | split-sdma | 453.2 | 446.6 | -1.5% |
+| | fused c4 | 401.4 | 396.0 | **-1.4%** |
+| 9216 | gemm-only | 523.7 | 511.8 | -2.3% |
+| | split-sdma | 795.5 | 781.7 | -1.7% |
+| | fused c4 | 707.3 | 698.7 | **-1.2%** |
+| | fused c8 | 698.0 | 690.0 | -1.1% |
+| 13696 | gemm-only | 831.5 | 812.6 | -2.3% |
+| | split-sdma | 1215.0 | 1193.2 | -1.8% |
+| | fused c4 | 929.6 | 918.1 | **-1.2%** |
+| | fused c8 | 969.6 | 963.5 | -0.6% |
+
+Each round gave each cell the sign above. At four bands, the op's default, the
+fused call keeps all of the GEMM's 5 us at 4736 and 9-12 us of its 12-19 us
+from 9216 on. That GEMM gain is about half of what the same mainloop gains in
+`gemm_a2a` (3.8-5.8% at N 21504, K 5376; its README, "BF16 on four waves").
+Here the loop also finds each K tile's segment, 25-48 more scalar instructions
+per pair of tiles than `gemm_a2a`'s 37; whether that or the shape (21 N tiles,
+1.6-4.4 waves of tiles over 256 CUs) costs the difference was not measured.
+
 ## Using it
 
 ```python
@@ -362,6 +408,13 @@ MORI_SOCKET_IFNAME=lo MORI_ENABLE_SDMA=1 torchrun --standalone --nproc_per_node=
   benchmark/cco/flydsl/a2a_gemm/bench_a2a_gemm.py --dtype bf16 --block-m 256 \
   --block-n 256 -m 3968 7808 11520 -n 5376 -k 7168 --chunks 1 2 4 8 --wait tile \
   --acquire inv --rounds 2 --warmup 10 --iters 50 --min-seconds 1.5 --out h3.jsonl
+
+# bf16 on 8 and 4 waves, in the same rounds (the four-wave table)
+MORI_SOCKET_IFNAME=lo MORI_ENABLE_SDMA=1 torchrun --standalone --nproc_per_node=8 \
+  benchmark/cco/flydsl/a2a_gemm/bench_a2a_gemm.py --dtype bf16 --waves 8 4 \
+  -m 4736 9216 13696 -n 5376 -k 7168 --modes gemm-only split-sdma fused-sdma \
+  --chunks 4 8 --wait tile --acquire none --rounds 3 --warmup 10 --iters 50 \
+  --min-seconds 1 --print-hash --out h3-4w.jsonl
 
 MORI_ENABLE_SDMA=1 pytest -q tests/python/cco/test_a2a_gemm.py \
   tests/python/cco/test_a2a_gemm_op.py

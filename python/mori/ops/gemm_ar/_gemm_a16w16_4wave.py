@@ -21,14 +21,16 @@
 # SOFTWARE.
 """The 4-wave mainloop of the 256x256x64 bf16 GEMM (gfx950).
 
-``gemm_a2a``'s ``kernels_fused_bf16_4w.py`` (``GemmA2AOp(waves=4)``) runs it.
-It has the 8-wave bf16 GEMM's LDS layout, swizzle, direct-to-LDS loads and
-A/B-swapped ``v_mfma_f32_16x16x32_bf16``, all imported from where they live
-(``_gemm_a16w16_8wave.py``, ``_gemm_a8w8_8wave.G2SLoader``). It computes every
-C element with the same instructions in the same order as the 8-wave kernel,
-so it returns the 8-wave kernel's bytes. A kernel supplies only where its A and
-B rows start and where K tile ``k`` lies in them (``Halves``); gemm_a2a's walks
-``[M, K]`` and ``[N, K]`` in order.
+Two kernels run it: ``gemm_a2a``'s ``kernels_fused_bf16_4w.py``
+(``GemmA2AOp(waves=4)``) and ``a2a_gemm``'s ``kernels_bf16_4w.py``
+(``A2aGemmOp(waves=4)``). It has the 8-wave bf16 GEMM's LDS layout, swizzle,
+direct-to-LDS loads and A/B-swapped ``v_mfma_f32_16x16x32_bf16``, all imported
+from where they live (``_gemm_a16w16_8wave.py``, ``_gemm_a8w8_8wave.G2SLoader``).
+It computes every C element with the same instructions in the same order as the
+8-wave kernels, so each kernel returns its 8-wave counterpart's bytes. A kernel
+supplies only where its A and B rows start and where K tile ``k`` lies in them
+(``Halves``): gemm_a2a's walks ``[M, K]`` and ``[N, K]`` in order, a2a_gemm's
+walks A one source segment at a time, its own first.
 
 ## The design
 

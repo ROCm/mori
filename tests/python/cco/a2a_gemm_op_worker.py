@@ -183,6 +183,12 @@ def case_reject(comm, n, k):
         "bf16_ok": verdict(quant="bf16", k=k + 64 * 8, m_max=384),
         "bf16_k_not_whole_steps": verdict(quant="bf16", k=k + 32 * 8),
         "bad_quant": verdict(quant="fp16"),
+        # waves=4 is the bf16 GEMM's, waits per tile only, and 4 and 8 are the
+        # only counts.
+        "bf16_waves4": verdict(quant="bf16", k=k + 64 * 8, m_max=384, waves=4),
+        "ptpc_waves4": verdict(waves=4),
+        "bf16_waves6": verdict(quant="bf16", waves=6),
+        "bf16_waves4_segment": verdict(quant="bf16", waves=4, wait="segment"),
     }
 
 
@@ -195,6 +201,7 @@ def main() -> int:
     )
     p.add_argument("--mode", default="fused")
     p.add_argument("--quant", default="ptpc", choices=("ptpc", "bf16"))
+    p.add_argument("--waves", type=int, default=8, choices=(8, 4))
     p.add_argument("-n", type=int, default=2048)
     p.add_argument("--k-shard", type=int, default=512)
     p.add_argument("--delay-ms", type=float, default=20.0)
@@ -203,31 +210,39 @@ def main() -> int:
     rank, world, uid = _setup()
     k = world * args.k_shard
     m_max = max(M_PLAN)
-    # "all": every case but reject, an op each, keyed case/mode. reject stays a
-    # launch of its own: it needs the communicator's first dev-comm.
+    # "all": every case but reject, an op each, keyed case/mode, with /bf16 for
+    # quant="bf16" and /4w for its 4-wave GEMM. reject stays a launch of its
+    # own: it needs the communicator's first dev-comm.
     if args.case == "all":
-        runs = [("self_test", "fused", "ptpc"), ("self_test", "fused", "bf16")] + [
-            (case, mode, quant)
+        runs = [("self_test", "fused", "ptpc", 8), ("self_test", "fused", "bf16", 8)]
+        runs += [
+            (case, mode, quant, waves)
             for case in ("correct", "skew")
             for mode in ("fused", "split")
-            for quant in ("ptpc", "bf16")
+            for quant, waves in (("ptpc", 8), ("bf16", 8), ("bf16", 4))
         ]
     else:
-        runs = [(args.case, args.mode, args.quant)]
+        runs = [(args.case, args.mode, args.quant, args.waves)]
     wb = max(
         A2aGemmOp.window_bytes_for(world, k=k, m_max=m_max, quant=quant)
-        for _, _, quant in runs
+        for _, _, quant, _ in runs
     )
     vmm = (len(runs) + 1) * wb + (256 << 20)
     results = []
     with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
-        for case, mode, quant in runs:
+        for case, mode, quant, waves in runs:
             if case == "reject":
                 res = case_reject(comm, args.n, k)
             else:
                 x = _Inputs(rank, world, args.n, k, quant)
                 with A2aGemmOp(
-                    comm, n=args.n, k=k, m_max=m_max, mode=mode, quant=quant
+                    comm,
+                    n=args.n,
+                    k=k,
+                    m_max=m_max,
+                    mode=mode,
+                    quant=quant,
+                    waves=waves,
                 ) as op:
                     if case == "self_test":
                         op.self_test()
@@ -244,6 +259,7 @@ def main() -> int:
                 key = "self_test" + ("/bf16" if quant == "bf16" else "")
             else:
                 key = f"{case}/{mode}" + ("/bf16" if quant == "bf16" else "")
+                key += "/4w" if waves == 4 else ""
             results.append((key, res))
     for key, res in results:
         gathered = [None] * world

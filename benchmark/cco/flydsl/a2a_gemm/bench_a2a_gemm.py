@@ -26,7 +26,8 @@
         -m 2048 4096 -n 6144 -k 6144 --chunks 1 2 4 8 --rounds 3 --out a2a.jsonl
 
 ``--dtype bf16`` runs the bf16 GEMM (``kernels_bf16.py``): bf16 operands, no
-scales, the plain weight.
+scales, the plain weight. ``--waves 8 4`` adds its 4-wave mainloop
+(``kernels_bf16_4w.py``, ``A2aGemmOp(waves=4)``) as cases of the same rounds.
 
 ``-m`` is tokens **per rank** after the exchange. Before it, every rank holds
 all ``world*m`` tokens for its ``K/world`` columns (its heads); after it, its
@@ -199,7 +200,7 @@ class Bench:
             A2aGemmConfig(
                 world, m, args.k, args.block_m, c, elem_bytes=self.elem_bytes
             ).window_bytes
-            for m, c in {(m, c) for _, m, c, _ in _cases(args, world)}
+            for m, c in {(m, c) for _, m, c, *_ in _cases(args, world)}
         )
         self.comm = Communicator.init(
             world, rank, uid, per_rank_vmm=2 * cap + VMM_SLACK
@@ -219,7 +220,7 @@ class Bench:
         self.mem.close()
         self.comm.__exit__(None, None, None)
 
-    def _gemm(self, cfg, fuse, self_from_send, wait="segment"):
+    def _gemm(self, cfg, fuse, self_from_send, wait="segment", waves=8):
         key = (
             cfg,
             fuse,
@@ -227,20 +228,27 @@ class Bench:
             wait,
             self.args.acquire,
             self.args.no_post,
+            waves,
         )
         if key not in self._kernels and self.bf16:
             from mori.ops.a2a_gemm.kernels_bf16 import compile_bf16_a2a_gemm
+            from mori.ops.a2a_gemm.kernels_bf16_4w import compile_bf16_a2a_gemm_4w
 
+            if waves == 4:
+                compile_bf16, occupancy = compile_bf16_a2a_gemm_4w, {}
+            else:
+                compile_bf16 = compile_bf16_a2a_gemm
+                occupancy = {"waves_per_eu": self.args.waves_per_eu}
             # Pinned: an unpinned eager call re-traces on FlyDSL 0.5.
             launch = PinnedLaunch(
-                compile_bf16_a2a_gemm(
+                compile_bf16(
                     cfg,
                     self.rank,
                     N=self.args.n,
                     BLOCK_N=self.args.block_n,
                     fuse=fuse,
                     self_from_send=self_from_send,
-                    waves_per_eu=self.args.waves_per_eu,
+                    **occupancy,
                     wait=wait,
                     acquire=self.args.acquire,
                 )
@@ -295,7 +303,7 @@ class Bench:
             }
         return self._kernels[key]
 
-    def case(self, mode, m, chunks, wait="segment"):
+    def case(self, mode, m, chunks, wait="segment", waves=8):
         args, world, rank = self.args, self.world, self.rank
         cfg = A2aGemmConfig(
             world, m, args.k, args.block_m, chunks, elem_bytes=self.elem_bytes
@@ -328,7 +336,7 @@ class Bench:
         self.comm.barrier()
 
         fused = mode == "fused-sdma"
-        gemm = self._gemm(cfg, fused, mode != "split-rccl", wait)
+        gemm = self._gemm(cfg, fused, mode != "split-rccl", wait, waves)
         phases = self._phases(cfg)
         dc, win = self.dc.ptr, self.win.handle
         # The copy engine's signal counters run on across cases; start this
@@ -430,7 +438,10 @@ class Bench:
         rel_l2 = max(rel) if rel else float("nan")
         ok = (not rel) or rel_l2 < args.tolerance
         if not ok:
-            print(f"[rank {rank}] {mode} m={m} c={chunks}: relL2 {rel}", flush=True)
+            print(
+                f"[rank {rank}] {mode} m={m} c={chunks} waves={waves}: relL2 {rel}",
+                flush=True,
+            )
 
         self.comm.barrier()
         us = _median_us(once, args.warmup, args.iters, args.min_seconds)
@@ -449,6 +460,7 @@ class Bench:
             "acquire": args.acquire if fused else None,
             "block_m": args.block_m,
             "block_n": args.block_n if self.bf16 else 256,
+            "waves": waves,
             "gemm_impl": args.gemm_impl,
             "triton_order": args.triton_order if self.use_triton else None,
             "gemm_config": getattr(gemm, "config", None),
@@ -470,15 +482,22 @@ def _bands_fit(m, block_m, chunks, dtype):
 
 
 def _cases(args, world):
+    """(mode, m, chunks, wait, waves) for every case. The 4-wave GEMM waits per
+    tile only, so it skips --wait segment."""
     out = []
     for m in args.m:
         for mode in args.modes:
-            if mode == "fused-sdma":
+            for v in args.waves:
+                if mode != "fused-sdma":
+                    out.append((mode, m, 1, None, v))
+                    continue
                 for c in args.chunks:
                     if _bands_fit(m, args.block_m, c, args.dtype):
-                        out.extend((mode, m, c, w) for w in args.wait)
-            else:
-                out.append((mode, m, 1, None))
+                        out.extend(
+                            (mode, m, c, w, v)
+                            for w in args.wait
+                            if v == 8 or w != "segment"
+                        )
     return out
 
 
@@ -506,6 +525,10 @@ def run(args) -> int:
         raise SystemExit("--dtype bf16 runs the FlyDSL GEMM, without --no-post")
     if args.dtype == "fp8" and args.block_n != 256:
         raise SystemExit("--block-n is the bf16 GEMM's; the fp8 one tiles N by 256")
+    if args.waves != [8] and args.dtype != "bf16":
+        raise SystemExit("--waves 4 is the bf16 GEMM's; fp8 runs 8 waves")
+    if 4 in args.waves and (args.block_m, args.block_n) != (256, 256):
+        raise SystemExit("--waves 4 tiles 256x256: --block-m 256 --block-n 256")
     local_rank, rank, world, uid = _setup_distributed()
     bench = Bench(args, world, rank, uid)
     cases = _cases(args, world)
@@ -513,15 +536,15 @@ def run(args) -> int:
     all_ok = True
     try:
         for rnd in range(args.rounds):
-            for mode, m, c, w in cases if rnd % 2 == 0 else cases[::-1]:
-                res = bench.case(mode, m, c, w or "segment")
+            for mode, m, c, w, v in cases if rnd % 2 == 0 else cases[::-1]:
+                res = bench.case(mode, m, c, w or "segment", v)
                 all_ok &= res["validated"]
                 if rank == 0:
                     res["round"] = rnd
                     print("RESULT_JSON " + json.dumps(res, sort_keys=True), flush=True)
                     print(
                         f"r{rnd} {mode:<11} m={m:<6} c={str(res['chunks']):<4} "
-                        f"{str(res['wait'] or ''):<8} "
+                        f"{str(res['wait'] or ''):<8} w{v} "
                         f"{res['us']:9.1f}us relL2={res['rel_l2']:.2e} ok={res['validated']}",
                         flush=True,
                     )
@@ -594,7 +617,22 @@ def build_parser():
         action="store_true",
         help="diagnostic, with --wait none: the fused kernel without its puts",
     )
-    p.add_argument("--waves-per-eu", type=int, default=2)
+    p.add_argument(
+        "--waves",
+        type=int,
+        nargs="+",
+        choices=(8, 4),
+        default=[8],
+        help="--dtype bf16: the GEMM's waves per block, a case each; 4 is the "
+        "4-wave GEMM (kernels_bf16_4w.py, 256x256 only, per-tile waits, so it "
+        "skips --wait segment), A2aGemmOp(waves=4)",
+    )
+    p.add_argument(
+        "--waves-per-eu",
+        type=int,
+        default=2,
+        help="the 8-wave GEMMs' occupancy hint; the 4-wave one runs one wave per SIMD",
+    )
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--warmup", type=int, default=20)
     p.add_argument("--iters", type=int, default=100)

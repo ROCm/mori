@@ -126,13 +126,18 @@ def test_op_lands_at_the_fp8_floor(mode, cases):
     assert not bad, bad
 
 
+def _waves_key(waves: int) -> str:
+    return "/4w" if waves == 4 else ""
+
+
 @requires_world
+@pytest.mark.parametrize("waves", [8, 4])
 @pytest.mark.parametrize("mode", ["fused", "split"])
-def test_bf16_op_lands_with_partial_tiles_and_uneven_bands(mode, cases):
-    """quant="bf16": three M on one instance, two of them a partial last row
-    tile, with 4, 4 and 2 bands; a call from ``send_buffer`` and graph replays
-    at the partial M."""
-    ranks = cases[f"correct/{mode}/bf16"]
+def test_bf16_op_lands_with_partial_tiles_and_uneven_bands(mode, waves, cases):
+    """quant="bf16", on the 8- and the 4-wave GEMM: three M on one instance,
+    two of them a partial last row tile, with 4, 4 and 2 bands; a call from
+    ``send_buffer`` and graph replays at the partial M."""
+    ranks = cases[f"correct/{mode}/bf16{_waves_key(waves)}"]
     bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
     assert not bad, bad
     bands = {m: c for _, m, c, _ in ranks[0]["checks"]}
@@ -141,16 +146,18 @@ def test_bf16_op_lands_with_partial_tiles_and_uneven_bands(mode, cases):
 
 @requires_world
 @pytest.mark.parametrize("mode", ["fused", "split"])
-@pytest.mark.parametrize("quant", ["ptpc", "bf16"])
-def test_back_to_back_with_a_late_rank(mode, quant, cases):
+@pytest.mark.parametrize("quant, waves", [("ptpc", 8), ("bf16", 8), ("bf16", 4)])
+def test_back_to_back_with_a_late_rank(mode, quant, waves, cases):
     """No host sync between calls, and a different rank 20 ms late each time."""
-    key = f"skew/{mode}" + ("/bf16" if quant == "bf16" else "")
+    key = f"skew/{mode}" + ("/bf16" if quant == "bf16" else "") + _waves_key(waves)
     bad = [(i, r["rels"]) for i, r in enumerate(cases[key]) if not r["ok"]]
     assert not bad, bad
 
 
 @requires_world
 def test_constructor_refuses_what_the_kernel_cannot_express():
+    """K and N the kernels cannot tile, an unknown mode or quant, and waves=4
+    anywhere but quant="bf16" with its per-tile wait."""
     for r in _run("--case", "reject"):
         assert r["ok_args"] == "accepted", r
         assert r["k_not_whole_steps"].startswith("rejected: ValueError"), r
@@ -159,6 +166,10 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
         assert r["bf16_ok"] == "accepted", r
         assert r["bf16_k_not_whole_steps"].startswith("rejected: ValueError"), r
         assert r["bad_quant"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves4"] == "accepted", r
+        assert r["ptpc_waves4"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves6"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves4_segment"].startswith("rejected: ValueError"), r
 
 
 @requires_world
