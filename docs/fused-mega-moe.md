@@ -66,8 +66,10 @@ The layer rounds in three places, all 1x32 MX fp8 (e4m3, e8m0 scales):
 - the SwiGLU output;
 - each expert's weighted output, before the return.
 
-The combine sums in fp32 and writes bf16. For finite inputs the result is bit
-for bit that of aiter's `MegaMoEV2` with `quant="a8w4"` and the fp8 return.
+The combine sums in fp32 and writes bf16. The result is that of aiter's
+`MegaMoEV2` with `quant="a8w4"` and the fp8 return, except that GEMM1's SiLU
+uses `v_rcp_f32` (1 ulp) in place of the IEEE division, so some fp8 roundings
+differ.
 
 ## 2. How it works
 
@@ -188,13 +190,13 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
 
 ## 7. Shapes and limits
 
-- `m_max` is limited by GEMM1's LDS tile table, so the constructor raises
-  `ValueError` above the limit. For top-6 the limit is 8192 for flash and
-  16384 for v4_pro.
+- `m_max` is at most 32768. GEMM1's tile scheduler keeps its table in the
+  comm workgroup's LDS pool, which fits it up to 32768 for flash and v4_pro
+  (top-6, 8 ranks; tested to 16384). The constructor raises `ValueError` where
+  it does not fit.
 - With a large `m_max`, small calls cost more. Some per-call work scales with
-  the capacity, and when 64-row tiles of the capacity do not fit the table,
-  small calls use 128-row tiles. flash at 1 token per rank: 0.178 ms at
-  `m_max=1024` and 0.226 ms at `m_max=8192`.
+  the capacity, and when 64-row tiles of the capacity do not fit the table
+  (top-6, 8 ranks: above 16384), small calls use 128-row tiles.
 - The return is always fp8. aiter returns bf16 below a capacity of 1024
   tokens per rank, so its default output differs there by the fp8 rounding.
 - The shared expert is not in the launch.
@@ -217,6 +219,7 @@ rounding points. It checks:
   tokens;
 - rows that take the P2P fallback (a small `send_slack`);
 - two layers through one instance (`expert_weights=` per call) and `out=`;
+- 16384 tokens per rank at `m_max=16384`;
 - 2 ranks;
 - the self-test;
 - what the constructor refuses.

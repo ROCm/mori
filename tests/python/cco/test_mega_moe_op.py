@@ -172,6 +172,15 @@ def test_large_calls_with_inv_pipe():
     assert not bad, bad
 
 
+@requires_world
+def test_16k_tokens_per_rank():
+    """``m_max=16384`` on 8 ranks: ``warmup()``, then 16384 and 12000 tokens per rank (the
+    scheduler's tile table in the comm workgroup's LDS pool)."""
+    recs = _run_cases("--case", "16k")
+    bad = [(i, r["checks"]) for i, r in enumerate(recs["16k"]) if not r["ok"]]
+    assert not bad, bad
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.device_count() < 4,
     reason="needs 4 GPUs",
