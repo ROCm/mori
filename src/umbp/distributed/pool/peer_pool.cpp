@@ -66,6 +66,15 @@ uint64_t CapacityBytes(const MediumBackend* backend, const std::string& key, uin
   return backend == nullptr ? bytes : backend->ChargedBytes(key, bytes);
 }
 
+// What a read takes back, for its class's counters: the bytes of the ranges it named where
+// they leave gaps in the extent, else the extent (ResolvedReadBytes, which stays the
+// medium's figure: what it was asked to make readable).
+uint64_t ClassReadBytes(const ResolvedEntry& entry, const ObjectExtent* extent) {
+  const uint64_t span = ResolvedReadBytes(entry, extent);
+  return extent != nullptr && extent->ranged_bytes != 0 ? std::min(span, extent->ranged_bytes)
+                                                        : span;
+}
+
 bool TrivialTierGraph(const LogicalTierGraph& graph) {
   if (graph.TierCount() != 1) return false;
   const auto& node = graph.NodeAt(0);
@@ -1408,7 +1417,7 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
         if (placement->second.record == 0) continue;
         rules_.OnAccess(
             &*placement, /*read=*/true,
-            ResolvedReadBytes(out[i].resolved, extents == nullptr ? nullptr : &(*extents)[i]),
+            ClassReadBytes(out[i].resolved, extents == nullptr ? nullptr : &(*extents)[i]),
             out[i].tier);
         continue;
       }
@@ -1558,7 +1567,7 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
         if (current->second.record != 0) {
           rules_.OnAccess(
               &*current, /*read=*/true,
-              ResolvedReadBytes(out[i].resolved, extents == nullptr ? nullptr : &(*extents)[i]),
+              ClassReadBytes(out[i].resolved, extents == nullptr ? nullptr : &(*extents)[i]),
               out[i].tier);
         }
       }

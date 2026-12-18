@@ -303,7 +303,7 @@ class PoolRules {
   // object of that name is replaced; without a class it is only forgotten.
   void OnStored(PoolPlacedKey* key, ClassId cls, uint32_t backend_id, TierType tier,
                 uint64_t bytes);
-  // `bytes`: what a read takes back (ResolvedReadBytes), value bytes not pages.
+  // `bytes`: what a read takes back, value bytes not pages: of a ranged read, its ranges.
   // `served`: the medium this read was answered from; UNKNOWN = where the record says the key is.
   void OnAccess(PoolPlacedKey* key, bool read, uint64_t bytes = 0,
                 TierType served = TierType::UNKNOWN);

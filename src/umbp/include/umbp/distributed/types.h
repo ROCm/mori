@@ -64,6 +64,9 @@ inline constexpr uint32_t kMaxBackendsPerPeer = 16;
 struct ObjectExtent {
   uint64_t offset = 0;
   uint64_t length = 0;
+  // The bytes of the ranges inside it, where they leave gaps (fewer than `length`); 0: all
+  // of it.  What the read takes back; a medium makes the whole extent readable.
+  uint64_t ranged_bytes = 0;
 };
 
 // [first byte, last byte) of nonempty ranges; an empty extent means no ranges.
@@ -71,13 +74,15 @@ inline ObjectExtent ReadExtent(const std::vector<size_t>& sizes,
                                const std::vector<size_t>& offsets) {
   uint64_t lo = std::numeric_limits<uint64_t>::max();
   uint64_t hi = 0;
+  uint64_t bytes = 0;
   for (size_t r = 0; r < sizes.size() && r < offsets.size(); ++r) {
     if (sizes[r] == 0) continue;
     lo = std::min<uint64_t>(lo, offsets[r]);
     hi = std::max<uint64_t>(hi, static_cast<uint64_t>(offsets[r]) + sizes[r]);
+    bytes += sizes[r];
   }
   if (hi <= lo) return ObjectExtent{};
-  return ObjectExtent{lo, hi - lo};
+  return ObjectExtent{lo, hi - lo, bytes < hi - lo ? bytes : 0};
 }
 
 struct TierCapacity {
