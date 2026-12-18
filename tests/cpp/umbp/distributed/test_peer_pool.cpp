@@ -4288,6 +4288,56 @@ TEST(PeerPoolReview1217, NbKeysWithNoClassAreNotWalkedAgainWhileTheyAreOnTheirWa
   EXPECT_LE(weighted.offers, 200 * weighted.landed) << told;
 }
 
+// The same item, on a medium where NO key has a class and the weights are another pool's: the
+// pass goes by the rules all the same.  The keys it sends down are told to the rules by their
+// names: their bytes are in LeavingBytes, each is leaving, and a pass that runs while their
+// copies are held finds everything covered and looks nothing up.
+TEST(PeerPoolReview1217, NbKeysWithNoClassAreCountedAsOnTheirWayByTheirNames) {
+  GatedEngine engine;  // copies to the lower tier are held: what is sent stays on its way
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 100,
+                      std::chrono::milliseconds(1));
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 400);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  auto* hot = registry.Get("hot");
+  auto* cold = registry.Get("cold");
+  const uint32_t hot_id = registry.BackendId(hot);
+  ASSERT_TRUE(pool.Rules().SetTableJson("other", R"({"rules": {"1": {"weight": 2}}})"));
+  ASSERT_TRUE(pool.Rules().Weighted());
+  std::vector<std::string> keys;
+  for (int i = 0; i < 94; ++i) {
+    keys.push_back("k" + std::to_string(i));
+    CommitKey(&pool, keys.back());
+  }
+  ASSERT_FALSE(pool.Rules().HasRecords());
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(pool.EnableLocalEviction(hot_id, 0.9, 0.8));  // 14 pages over the low watermark
+  pool.RunLocalEvictionOnceForTest();
+  ASSERT_TRUE(engine.WaitForHeld(1));
+  size_t leaving = 0;
+  for (const auto& key : keys) leaving += pool.Rules().IsLeaving(key) ? 1 : 0;
+  std::cout << "[NB unclassed only] 94 keys of no class, 14 pages to free: "
+            << pool.LocalEvictionStats().keys << " keys sent, " << leaving << " told as leaving, "
+            << pool.Rules().LeavingBytes(hot_id) / kHostPage << " pages counted as on their way"
+            << std::endl;
+  EXPECT_EQ(pool.LocalEvictionStats().keys, 14u);
+  EXPECT_EQ(leaving, 14u);
+  EXPECT_EQ(pool.Rules().LeavingBytes(hot_id), 14 * kHostPage);
+  EXPECT_EQ(hot->OwnedKeyCount(), 94u) << "the copies are held";
+
+  const uint64_t visits = pool.Rules().VisitsForTest();
+  EXPECT_EQ(pool.RunLocalEvictionOnceForTest(), 0u);
+  EXPECT_EQ(pool.LocalEvictionStats().keys, 14u) << "keys on their way were sent again";
+  EXPECT_EQ(pool.Rules().VisitsForTest(), visits) << "keys on their way were looked up again";
+
+  engine.Release();
+  ASSERT_TRUE(WaitUntil([&] { return hot->OwnedKeyCount() == 80; }));
+  EXPECT_EQ(cold->OwnedKeyCount(), 14u);
+  EXPECT_TRUE(WaitUntil([&] { return pool.Rules().LeavingBytes(hot_id) == 0; }));
+}
+
 // Second round (2026-12-17): every record the rules look at in one hold of the lock is counted,
 // the ones passed over too, and the count is bounded.
 
