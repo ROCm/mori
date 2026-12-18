@@ -102,6 +102,93 @@ uint64_t UsedBytes(const TierCapacity& capacity) {
              : 0;
 }
 
+// How many keys a weighted pass asks the rules, or a medium, about in one hold of a lock.
+constexpr size_t kLeavingKeysPerHold = 4096;
+
+// The least time between two readings of a medium that a pass makes only because the
+// rules' count says the whole of what it has to free is on its way already.  The count
+// cannot tell a mark that will not leave (a lease keeps the key, the source is gone and
+// the mark not yet cleared), and nothing wakes the pass for those; a reading walks every
+// key that is leaving, and the pass is woken for every key that lands.  The pace the
+// ranking source is asked at when it has nothing to name: both are the pass asking for
+// what no wake tells it.
+constexpr auto kLeavingReadInterval = kRankedCandidatesMinInterval;
+
+// One reading of a medium for an eviction pass: the bytes in use, and what the medium said
+// of the keys the rules mark as leaving it.  A mark says a key is on its way out, and a
+// marked key is taken to be unless the medium has said otherwise:
+//   `going`: held, and nothing keeps it -> what it takes of the capacity (`going_bytes` in
+// all).  These and the bytes in use are of one hold of the medium's lock.
+//   `excluded`: confirmed NOT on its way out, with the bytes the rules count for it
+// (PoolRules::LeavingBytes).  A lease keeps it here (its copy lands and the source stays),
+// or it is not held any more while its mark is still there (a source is removed before its
+// mark is cleared; a discard dropped it while its demotion was queued): its bytes are in
+// the rules' count and will not come off the bytes in use.
+//   A mark the reading did not ask about (made after the walk passed it) is in neither:
+// not known, so on its way.
+// `stayed`: the keys of `counted` that are still here and are not going.
+struct LeavingReading {
+  uint64_t used = 0;
+  uint64_t going_bytes = 0;
+  std::unordered_map<std::string, uint64_t> going;
+  std::vector<std::pair<std::string, uint64_t>> excluded;
+  std::unordered_set<std::string> stayed;
+};
+
+// The marks are read first, then the medium: a bounded number of keys to a hold of the
+// pool's lock and of the medium's, and neither lock inside the other.  Up to
+// kLeavingKeysPerHold keys the medium answers for all of them and for the bytes in use in
+// one hold, so the two are of one moment.  Past that the bytes in use are read with the
+// last of them: a source freed between two holds is then counted as going and is out of the
+// bytes in use too, which leaves the pass short by it until the next round, not over.
+LeavingReading ReadLeaving(PoolRules* rules, MediumBackend* backend, uint32_t backend_id,
+                           const std::unordered_map<std::string, uint64_t>& counted) {
+  std::vector<std::pair<std::string, uint64_t>> marked;
+  PoolRules::LeavingCursor cursor;
+  while (rules->LeavingKeys(backend_id, kLeavingKeysPerHold, &cursor, &marked)) {
+  }
+  // Each name once, before the medium is asked: whatever the walk returned, a source is
+  // charged once.  `told`: the rules' bytes for the marked names, in the same order.
+  std::vector<std::string> names;
+  std::vector<uint64_t> told;
+  names.reserve(marked.size() + counted.size());
+  told.reserve(marked.size());
+  std::unordered_set<std::string> seen;
+  seen.reserve(marked.size() + counted.size());
+  for (auto& [key, bytes] : marked) {
+    if (!seen.insert(key).second) continue;
+    names.push_back(std::move(key));
+    told.push_back(bytes);
+  }
+  const size_t marks = names.size();
+  for (const auto& [key, bytes] : counted) {
+    if (seen.count(key) == 0) names.push_back(key);
+  }
+  LeavingReading now;
+  for (size_t at = 0;; at += kLeavingKeysPerHold) {
+    const size_t end = std::min(names.size(), at + kLeavingKeysPerHold);
+    const bool last = end == names.size();
+    std::vector<std::string> asked(std::make_move_iterator(names.begin() + at),
+                                   std::make_move_iterator(names.begin() + end));
+    const auto holdings = backend->Holdings(asked, last ? &now.used : nullptr);
+    for (size_t i = 0; i < asked.size() && i < holdings.size(); ++i) {
+      const bool is_mark = at + i < marks;
+      if (is_mark && holdings[i].held && holdings[i].evictable) {
+        // As the medium charges it; the rules' own figure where the medium tells none.
+        const uint64_t bytes =
+            holdings[i].charged_bytes != 0 ? holdings[i].charged_bytes : told[at + i];
+        if (now.going.emplace(std::move(asked[i]), bytes).second) now.going_bytes += bytes;
+        continue;
+      }
+      if (holdings[i].held && counted.count(asked[i]) != 0) now.stayed.insert(asked[i]);
+      // Marked, and the medium says it is not on its way: leased, or not held any more.
+      if (is_mark) now.excluded.emplace_back(std::move(asked[i]), told[at + i]);
+    }
+    if (last) break;
+  }
+  return now;
+}
+
 }  // namespace
 
 PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy,
@@ -1790,10 +1877,7 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
     // which is the same contract as a read lease delaying a source delete, and
     // it keeps a discard from racing a target commit that would resurrect it.
     if (migrating_keys_.count(request.key) != 0) {
-      if (mode == PoolEvictMode::kReclaim) {
-        out[i].outcome = PoolEvictOutcome::kInFlight;
-        out[i].counted_leaving = rules_.IsLeavingLocked(request.key);
-      }
+      if (mode == PoolEvictMode::kReclaim) out[i].outcome = PoolEvictOutcome::kInFlight;
       continue;
     }
     // A discard drops every copy, ignoring scope.
@@ -1848,21 +1932,29 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
     job.evict = true;
     if (EnqueueTransition(std::move(job))) {
       out[index].outcome = PoolEvictOutcome::kDemotionQueued;
-      // On its way out: a weighted pass counts its bytes once (LeavingBytes)
-      // and is not handed the key again while the copy is made.
+      // On its way out: a weighted pass counts its bytes once (ReadLeaving) and
+      // is not handed the key again while the copy is made.
       auto placement = placements_.find(requests[index].key);
       if (placement != placements_.end() && placement->second.backend_id == source_id) {
         if (placement->second.record != 0) {
           rules_.OnLeaving(&*placement, true);
         } else {
-          // A key of no class has no record to say it: told by its name.
-          rules_.OnPlainLeaving(requests[index].key, source_id, requests[index].bytes);
+          // A key of no class has no record to say it: told by its name, with
+          // the size its sender gave.  Given none, the medium is asked, so that
+          // the rules' count of what is leaving has it like any other key (a
+          // batch is capped by that count).  The medium's lock inside the pool's,
+          // as where a demotion that failed drops its copy.
+          uint64_t bytes = requests[index].bytes;
+          auto* held_on = bytes == 0 ? backends_->Get(source_id) : nullptr;
+          if (held_on != nullptr) {
+            bytes = held_on->Holdings({requests[index].key}).front().charged_bytes;
+          }
+          rules_.OnPlainLeaving(requests[index].key, source_id, bytes);
         }
       }
     } else if (TransitionQueued(requests[index].key)) {
       // Another job will move it; deleting the source could lose the key.
       out[index].outcome = PoolEvictOutcome::kInFlight;
-      out[index].counted_leaving = rules_.IsLeavingLocked(requests[index].key);
     }
   }
   if (drops.empty()) return out;
@@ -2111,19 +2203,11 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
 
   // Stop once offers cover the starting overage (usage can lag deletes) or
   // usage reaches the low watermark.  Queued demotions count as covered.
-  const uint64_t budget = used - low_bytes;
+  uint64_t budget = used - low_bytes;
   const TierType tier = backend->Tier();
-  // Under weighted rules the keys whose demotion is queued are not offered
-  // again (PoolRules::ApplyWeights): their bytes are covered from the start.
-  // A pass that had to meet them on every fetch to count them walked the whole
-  // of what was in flight each round, with the pool's lock held, and the
-  // demotions it was waiting for waited for that lock.
   const bool own_order = backend->OwnsEvictionOrder();
   const bool weighted = !own_order && rules_.Weighted();
-  uint64_t covered = weighted ? rules_.LeavingBytes(backend_id) : 0;
-  // All of it is on its way already: nothing to look for, and no round to count
-  // (the worker wakes this pass with every key it lands).
-  if (covered >= budget) return 0;
+  uint64_t covered = 0;
   // With keys on their way, what is still missing is what was put since the
   // last round.  The medium offers the keys in flight first (they are its
   // coldest), so a round has to step past all of them, with the pool's lock
@@ -2134,7 +2218,113 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   // its low watermark when everything has landed.
   const auto round_bytes =
       static_cast<uint64_t>((watermarks.high - watermarks.low) * total / kWeightedRoundShare);
-  if (covered > 0 && budget - covered < round_bytes) return 0;
+  // No round: all of it is on its way already, or less than a round's worth is missing.
+  const auto no_round = [&](uint64_t going) {
+    return going >= budget || (going > 0 && budget - going < round_bytes);
+  };
+
+  // What a weighted pass counts.  Under weighted rules the keys whose demotion is queued
+  // are not offered again (PoolRules::ApplyWeights), so the pass does not count them as it
+  // meets them: one that had to meet them on every fetch walked the whole of what was in
+  // flight each round, with the pool's lock held, and the demotions it was waiting for
+  // waited for that lock.  It asks instead (ReadLeaving): what is still to be sent is what
+  // the medium has in use over its low watermark, less what it still holds of the keys on
+  // their way out.
+  //   `budget` is that at the first reading, and is not read again: what arrives later
+  // is the next round's.
+  //   `covered` goes up by what the pass frees and sends.  At a later reading (a ranking
+  // was awaited: others may have sent, freed or discarded keys meanwhile) it is set
+  // against the medium's own figures: up for what others did, never down for what
+  // arrived, and down only for a key counted here that turned out to stay.
+  //   `sent`: the keys counted in `covered` that were still here, on their way out, with
+  // the bytes counted for each.  One that is here at the next reading and is not going (its
+  // demotion failed or was given up, or a lease keeps the source after the copy was made)
+  // is owed again; one that is gone is settled, however it went (landed, or discarded
+  // while it was queued).  So a source's charge counts once, in whatever order its copy,
+  // its removal and the clearing of its mark happen, and however often it is retried.
+  std::unordered_map<std::string, uint64_t> sent;
+  //   `excluded`: the marked keys the medium has CONFIRMED are not on their way out
+  // (LeavingReading), with the rules' bytes for each.  Only those: a mark nobody asked
+  // the medium about counts as going.  An exclusion is true when it is made and can stop
+  // being true at any moment (the lease ends, the mark is cleared), so none is used on the
+  // strength of an earlier answer: a batch that needs room from them asks about them
+  // then, as many as it needs (`confirm`, in evict_some below).
+  std::vector<std::pair<std::string, uint64_t>> excluded;
+  // Asks about the exclusions from `*from` on: no more than a batch's worth, in one hold of
+  // the rules' lock and one of the medium's.  One that holds no more (its mark is gone, or
+  // the medium would let the key go now) is dropped for good.  The bytes of the ones that
+  // hold are returned, and `*from` is moved past them.
+  const auto confirm = [&](size_t* from) -> uint64_t {
+    const size_t end = std::min(excluded.size(), *from + kLocalEvictBatch);
+    std::vector<std::string> names;
+    names.reserve(end - *from);
+    for (size_t i = *from; i < end; ++i) names.push_back(excluded[i].first);
+    const std::vector<bool> marked = rules_.StillLeaving(backend_id, names);
+    const auto holdings = backend->Holdings(names);
+    uint64_t bytes = 0;
+    size_t kept = *from;
+    for (size_t i = *from; i < end; ++i) {
+      const size_t at = i - *from;
+      if (!marked[at] || at >= holdings.size()) continue;
+      if (holdings[at].held && holdings[at].evictable) continue;
+      bytes += excluded[i].second;
+      if (kept != i) excluded[kept] = std::move(excluded[i]);
+      ++kept;
+    }
+    excluded.erase(excluded.begin() + kept, excluded.begin() + end);
+    *from = kept;
+    return bytes;
+  };
+  const auto settle = [&](LeavingReading now) {
+    uint64_t owed = covered < budget ? budget - covered : 0;
+    for (auto it = sent.begin(); it != sent.end();) {
+      if (now.going.count(it->first) != 0) {
+        ++it;  // still on its way
+        continue;
+      }
+      if (now.stayed.count(it->first) != 0) owed += it->second;
+      it = sent.erase(it);
+    }
+    owed = std::min(owed, budget);
+    const uint64_t spoken_for = low_bytes + now.going_bytes;
+    const uint64_t need = now.used > spoken_for ? now.used - spoken_for : 0;
+    if (need < owed) {
+      // Others covered the difference.  The keys they sent can still stay: they are
+      // counted like the pass's own, for no more than was credited here.
+      uint64_t credit = owed - need;
+      owed = need;
+      for (const auto& [key, bytes] : now.going) {
+        if (credit == 0) break;
+        const uint64_t counted = std::min(credit, bytes);
+        if (sent.emplace(key, counted).second) credit -= counted;
+      }
+    }
+    covered = budget - owed;
+    excluded = std::move(now.excluded);
+  };
+  if (weighted) {
+    // The rules' own count first: it costs nothing, and the worker wakes this pass with
+    // every key it lands.  It is what was marked, which is not always what is going.
+    if (no_round(rules_.LeavingBytes(backend_id))) {
+      // By the count there is no round.  A mark that will not leave (a lease keeps the
+      // key, the source is gone already) is in the count all the same, and only the
+      // medium can tell: it is read, but for this reason no more than once an interval.
+      auto& read_at = leaving_read_at_gate_[backend_id];
+      const auto now = std::chrono::steady_clock::now();
+      if (read_at != std::chrono::steady_clock::time_point{} &&
+          now - read_at < kLeavingReadInterval) {
+        return 0;
+      }
+      read_at = now;
+    }
+    LeavingReading first = ReadLeaving(&rules_, backend, backend_id, sent);
+    if (static_cast<double>(first.used) < watermarks.high * total || first.used <= low_bytes) {
+      return 0;
+    }
+    budget = first.used - low_bytes;
+    settle(std::move(first));
+    if (no_round(covered)) return 0;
+  }
   local_evict_rounds_.fetch_add(1, std::memory_order_relaxed);
   size_t evicted_keys = 0;
   // The medium keeps offering settled keys until they leave; look past them.
@@ -2144,6 +2334,8 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
     return stop_local_evict_;
   };
   const auto drained = [&] { return UsedBytes(backend->Capacity()) <= low_bytes; };
+
+  bool nothing_left = false;  // the medium has nothing more for this pass to take
 
   // Evicts the coldest of offers[*next...] the budget still needs, at most one
   // batch.  False if none of them freed or moved anything.
@@ -2156,10 +2348,65 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
     std::vector<PoolEvictRequest> requests;
     std::vector<uint64_t> offered_bytes;
     uint64_t taken = 0;
+    if (covered >= budget) return false;
+    uint64_t owed = budget - covered;
+    // What this batch may take: no more than the pass still owes, and no more than the
+    // medium has over its low watermark right now that is not on its way out.  Another
+    // caller may have freed or sent keys since the pass last counted (while it waited in a
+    // fetch of the medium's order, say): those are not the pass's to free a second time.
+    //   `room` starts from two counters, with every mark on its way: the bytes in use and
+    // the rules' count of what is leaving (read first: a move that lands between the two
+    // is then counted as on its way and out of use, which leaves the batch short by it,
+    // not over).  That is often all a batch needs, and then nothing is asked.
+    //   A batch that wants more gets it from the exclusions, asked about now and only as
+    // far as it needs them: first what the marks have over the overage (`short_by`), then
+    // room.  An exclusion that was not confirmed for this batch gives it nothing.
+    const uint64_t marked = rules_.LeavingBytes(backend_id);
+    const uint64_t in_use = UsedBytes(backend->Capacity());
+    const uint64_t spoken_for = low_bytes + marked;
+    uint64_t room = in_use > spoken_for ? in_use - spoken_for : 0;
+    uint64_t short_by = spoken_for > in_use ? spoken_for - in_use : 0;
+    size_t asked = 0;  // the exclusions confirmed for this batch: excluded[0, asked)
+    const auto more_room = [&] {
+      if (asked >= excluded.size()) return false;
+      const uint64_t bytes = confirm(&asked);
+      const uint64_t owing = std::min(short_by, bytes);
+      short_by -= owing;
+      room += bytes - owing;
+      return true;
+    };
+    while (room == 0 && more_room()) {
+    }
+    if (room == 0) {
+      // Nothing left by those figures while the pass still owes.  They are short for a
+      // moment each time a move lands (the source is removed before its mark is cleared)
+      // and for a mark the medium was never asked about that will not leave: the medium
+      // is read once, and that reading decides.  Where the two disagree, which is at the
+      // end of a pass or after another caller's work, not for every batch.
+      LeavingReading now = ReadLeaving(&rules_, backend, backend_id, sent);
+      if (weighted) {
+        settle(std::move(now));
+        owed = covered < budget ? budget - covered : 0;
+        room = owed;
+      } else {
+        // Without weighted rules the pass counts what is on its way as it meets it (the
+        // medium goes on offering it): only the room is read here.
+        const uint64_t going = low_bytes + now.going_bytes;
+        room = now.used > going ? now.used - going : 0;
+        excluded = std::move(now.excluded);
+      }
+      asked = excluded.size();  // just read: the reading's room stands for this batch
+      if (std::min(owed, room) == 0) {
+        nothing_left = true;  // the pass is over
+        return false;
+      }
+    }
     for (; *next < offers.size(); ++*next) {
       const auto& offer = offers[*next];
       if (requests.size() >= kLocalEvictBatch) break;
-      if (!requests.empty() && covered + taken >= budget) break;
+      while (taken >= room && room < owed && more_room()) {
+      }
+      if (taken >= std::min(owed, room)) break;
       if (settled.count(offer.key) != 0) continue;
       if (named && !backend->CanEvictNow(offer.key)) {
         settled.insert(offer.key);  // not asked again in this pass
@@ -2175,17 +2422,20 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
       settled.insert(results[i].key);
       switch (results[i].outcome) {
         case PoolEvictOutcome::kFreed:
-        case PoolEvictOutcome::kDemotionQueued:
           ++evicted_keys;
           covered += offered_bytes[i];  // capacity units, as offered
           progressed = true;
           break;
+        case PoolEvictOutcome::kDemotionQueued:
+          ++evicted_keys;
+          [[fallthrough]];
         case PoolEvictOutcome::kInFlight:
-          // Under weighted rules the keys that are leaving were covered before
-          // the pass began (LeavingBytes): one of them named again, by a
-          // ranking, is not covered twice.  A key with no record is not among
-          // them and is counted here.
-          if (!weighted || !results[i].counted_leaving) covered += offered_bytes[i];
+          // On its way out, by this pass or by another.  Under weighted rules it is
+          // counted once: not again if a reading counted it already, or if the pass
+          // sent it before and its move was given up.
+          if (!weighted || sent.emplace(results[i].key, offered_bytes[i]).second) {
+            covered += offered_bytes[i];
+          }
           progressed = true;
           break;
         case PoolEvictOutcome::kNone:
@@ -2201,10 +2451,15 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   // than one answer carries.  A medium whose own order is the only one that
   // frees space (the file SSD tier: a whole segment at a time) skips the
   // master: its per-key recency would leave every segment partly live.
+  // Whenever the source ran or its answer was waited for, the medium is read again under
+  // weighted rules: an explicit reclaim, a discard or a put may have come meanwhile.
   using Ranking = std::optional<std::vector<EvictionOffer>>;
   const auto ranked_for = [&](uint64_t bytes, std::chrono::milliseconds wait) -> Ranking {
     if (own_order) return std::nullopt;
-    return RankedCandidates(backend_id, tier, bytes, wait);
+    bool called_out = false;
+    auto answer = RankedCandidates(backend_id, tier, bytes, wait, &called_out);
+    if (weighted && called_out) settle(ReadLeaving(&rules_, backend, backend_id, sent));
+    return answer;
   };
   auto ranked = ranked_for(budget, kRankedCandidatesWait);
   size_t ranked_next = 0;
@@ -2215,12 +2470,16 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   // handed the same answer for as long as those keys are in flight.
   bool ranking_spent = false;
   uint64_t covered_at_answer = covered;
-  while (covered < budget && !drained()) {
+  // Where the rules left off in each class's order.  Every key of a fetch is tried before
+  // the next fetch (below), which is what lets the cursor move as the keys are handed.
+  PoolRules::WeighCursor resume;
+  while (covered < budget && !nothing_left && !drained()) {
     if (stopping()) break;
     if (!ranking_spent && (!ranked.has_value() || ranked_next >= ranked->size())) {
       ranked = ranked_for(budget - covered, std::chrono::milliseconds(0));
       ranked_next = 0;
       covered_at_answer = covered;
+      if (covered >= budget) break;  // covered while the answer was awaited: no batch
     }
     if (!ranking_spent && ranked.has_value() && ranked_next < ranked->size()) {
       const size_t before = evicted_keys;
@@ -2244,7 +2503,7 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
         return backend->CanEvictNow(key);
       };
       rules_.ApplyWeights(backend_id, exhausted, &offers, covered < budget ? budget - covered : 0,
-                          backend->OwnedKeyCount(), &can_leave);
+                          backend->OwnedKeyCount(), &can_leave, &resume);
     }
     offers.erase(std::remove_if(offers.begin(), offers.end(),
                                 [&](const EvictionOffer& o) { return settled.count(o.key) != 0; }),
@@ -2263,12 +2522,17 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
       }
       break;
     }
-    // Use the whole fetch: queued demotions stay offered, so a refetch per batch rescans them.
+    // Use the whole fetch: queued demotions stay offered, so a refetch per batch rescans
+    // them, and the rules' cursor has moved past every key of it (PoolRules::WeighCursor).
     size_t next = 0;
     bool progressed = false;
-    while (next < offers.size() && covered < budget && !drained() && !stopping()) {
+    while (next < offers.size() && covered < budget && !nothing_left && !stopping()) {
       progressed = evict_some(offers, &next) || progressed;
     }
+    // Stopped with keys of the fetch untried: the pass is over (covered, nothing left
+    // over the low watermark, or stopping), even if a put lifts the medium over it
+    // again right now.  Going on would fetch again with those keys behind the cursor.
+    if (next < offers.size()) break;
     if (!progressed) {
       // Nothing in this fetch could go: all got leased or pinned since they
       // were offered, or, under weighted rules, the window held only keys
@@ -2289,8 +2553,11 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   return evicted_keys;
 }
 
-std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(
-    uint32_t backend_id, TierType tier, uint64_t bytes, std::chrono::milliseconds wait) {
+std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(uint32_t backend_id,
+                                                                     TierType tier, uint64_t bytes,
+                                                                     std::chrono::milliseconds wait,
+                                                                     bool* called_out) {
+  if (called_out != nullptr) *called_out = false;
   EvictionCandidateSource source;
   bool in_process = false;
   {
@@ -2308,6 +2575,7 @@ std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(
     if (now < asked.empty_until) return std::nullopt;
     const std::string logical =
         tier_graph_ == nullptr ? "" : tier_graph_->NameForBackend(backend_id);
+    if (called_out != nullptr) *called_out = true;
     auto offers = source(tier, logical, bytes);
     if (!offers.has_value() || offers->empty()) {
       asked.empty_until = now + kRankedCandidatesMinInterval;
@@ -2339,7 +2607,9 @@ std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(
   } else {
     wait = std::chrono::milliseconds(0);
   }
+  if (called_out != nullptr && wait.count() > 0) *called_out = true;  // it waits below
   if (query.answer.wait_for(wait) != std::future_status::ready) return std::nullopt;
+  if (called_out != nullptr) *called_out = true;  // asked a while ago, answered now
   auto offers = query.answer.get();
   if (std::chrono::steady_clock::now() - query.started > kRankedCandidatesMaxAge) {
     return std::nullopt;  // the index has moved on since

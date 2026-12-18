@@ -345,11 +345,39 @@ class MediumBackend : public MetricSource {
   // Up to `max_count` unprotected keys, coldest first, with the bytes each
   // frees.  Frees nothing; Evict() re-checks.  Empty if no order is kept.
   virtual std::vector<EvictionOffer> EvictionCandidates(size_t /*max_count*/) { return {}; }
-  // Whether EvictionCandidates would offer `key` now: it is held here and nothing keeps
-  // it (a read lease).  The pass asks it of a key it was not offered (one the pool's
-  // rules name from deeper in the medium): a leased key evicted frees nothing, and one
-  // demoted is copied below and stays here until its lease ends.
-  virtual bool CanEvictNow(const std::string& /*key*/) { return true; }
+  // What the medium holds of a key at one moment.  Asking changes nothing.
+  struct Holding {
+    bool held = false;  // a copy of the key is here
+    // ... and EvictionCandidates would offer it: nothing keeps it (a read lease).
+    bool evictable = false;
+    // What the copy takes of the medium's capacity, whether or not it can be evicted (a
+    // leased key takes its pages all the same).  0: the medium does not tell.
+    uint64_t charged_bytes = 0;
+  };
+  // One reading of `keys`, in request order, and with `used_bytes` of the bytes in use (as
+  // Capacity() counts them): all of one moment where the medium can do that.  The pass
+  // that frees the medium asks it of the keys it was not offered (the ones the pool's rules
+  // name from deeper in the medium: a leased key evicted frees nothing, and one demoted is
+  // copied below and stays here until its lease ends), and of the keys on their way out,
+  // which it sets against what is in use.  The default answers from BatchContains() and
+  // Capacity(), which are not of one moment, and tells no sizes.
+  virtual std::vector<Holding> Holdings(const std::vector<std::string>& keys,
+                                        uint64_t* used_bytes = nullptr) {
+    std::vector<Holding> out(keys.size());
+    const std::vector<bool> held = BatchContains(keys);
+    for (size_t i = 0; i < keys.size() && i < held.size(); ++i) {
+      out[i].held = out[i].evictable = held[i];
+    }
+    if (used_bytes != nullptr) {
+      const TierCapacity capacity = Capacity();
+      *used_bytes = capacity.total_bytes > capacity.available_bytes
+                        ? capacity.total_bytes - capacity.available_bytes
+                        : 0;
+    }
+    return out;
+  }
+  // Whether EvictionCandidates would offer `key` now.
+  bool CanEvictNow(const std::string& key) { return Holdings({key}).front().evictable; }
 
   // True when EvictionCandidates() is the only order that frees this medium's
   // space, so local eviction must not substitute the master's ranking.  The

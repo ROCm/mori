@@ -233,6 +233,13 @@ class PoolRules {
   void ListObjects(uint64_t cursor, uint64_t epoch, size_t max_objects, int64_t slice_ns,
                    PoolObjectPage* page) const;
 
+  // Where ApplyWeights left off in each class's order, for the calls of one pass: the keys
+  // up to there were handed or passed over (leased) and are not looked at again by it.
+  // The cursor moves past a key when it is handed, not when it is evicted: a pass that
+  // gives one tries every key of a fetch before it fetches again (it may stop for good),
+  // or the keys it left untried are behind the cursor and no class's order hands them to
+  // it again (the medium's own window still can).
+  using WeighCursor = std::map<std::pair<size_t, uint32_t>, uint64_t>;
   // Reorders one medium's eviction offers (coldest first, each with idle_ms)
   // by idle time x weight, adding keys of fast-ageing classes that sit deeper
   // than the offered window.  `complete` says the offers are everything the
@@ -259,9 +266,32 @@ class PoolRules {
   // over, and is not counted towards what the pass was handed.  Not given: none is asked.
   void ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers,
                     uint64_t need_bytes = 0, uint64_t medium_keys = UINT64_MAX,
-                    const std::function<bool(const std::string&)>* can_leave = nullptr);
+                    const std::function<bool(const std::string&)>* can_leave = nullptr,
+                    WeighCursor* resume = nullptr);
   // The bytes on `backend_id` of the keys that are leaving it.  Takes the lock.
   uint64_t LeavingBytes(uint32_t backend_id) const;
+  // The keys that are leaving `backend_id`, each with the bytes the rules count for it now
+  // (0: a key of no class sent with no size), for a pass to ask the medium what it still
+  // holds of them: LeavingBytes is what was marked, not what is still there (a source is
+  // removed before its mark is cleared, a lease keeps another after its copy is made).
+  //   The marks of a medium are kept in the order they were made, each under the next
+  // number of one counter, whatever the key's class, name or last use.  A walk is of the
+  // marks up to the last one made when it began (`end`): a call adds at most `most` keys
+  // to `keys` in its hold of the lock, from the mark after `after`; false once the walk
+  // has passed `end`.  So a walk meets each mark that was there when it began once, and
+  // ends, whatever is used, sent, put or given another class while it runs; a mark made
+  // meanwhile is the next walk's.  Takes the lock; the room `keys` needs for a call is made
+  // before it is taken.
+  struct LeavingCursor {
+    bool begun = false;  // `end` is set
+    uint64_t after = 0;  // the number of the last mark returned
+    uint64_t end = 0;    // the number of the last mark made when the walk began
+  };
+  bool LeavingKeys(uint32_t backend_id, size_t most, LeavingCursor* from,
+                   std::vector<std::pair<std::string, uint64_t>>* keys);
+  // For each of `keys`, in order: whether it is marked as leaving `backend_id` right now.
+  // Takes the lock once: its caller gives no more keys than one hold should look at.
+  std::vector<bool> StillLeaving(uint32_t backend_id, const std::vector<std::string>& keys);
   // Whether `key` is one of them (so its bytes are in LeavingBytes).  Takes the lock.
   bool IsLeaving(const std::string& key) const;
   // The same with the pool's lock held already.
@@ -269,7 +299,9 @@ class PoolRules {
   // The same for a key of no class, which has no record to say it: its demotion off
   // `backend_id` was queued for `bytes` (OnPlainLeaving), or is over, whatever became of
   // it (OnPlainLeft).  Until then ApplyWeights passes the key over, LeavingBytes counts
-  // it and IsLeaving answers for it, as for a key of a class.  The pool's lock is held.
+  // it and IsLeaving answers for it, as for a key of a class.  With no size (`bytes` 0:
+  // its sender gave none and the medium tells none) the key is marked all the same and
+  // LeavingBytes counts nothing for it.  The pool's lock is held.
   void OnPlainLeaving(const std::string& key, uint32_t backend_id, uint64_t bytes);
   void OnPlainLeft(const std::string& key);
 
@@ -448,6 +480,20 @@ class PoolRules {
   std::map<uint32_t, uint64_t> leaving_bytes_;
   // The keys of no class that are leaving: key -> (the medium, the bytes counted).
   std::unordered_map<std::string, std::pair<uint32_t, uint64_t>> plain_leaving_;
+  // Every mark of a key as leaving a medium, of a class or not, in the order the marks
+  // were made (LeavingKeys): medium -> (the mark's number -> the key and the number of its
+  // class record, 0 without one).  A mark is here from when it is made (OnLeaving,
+  // OnPlainLeaving) until it is cleared, whatever clears it.
+  struct Mark {
+    std::string key;
+    uint32_t record = 0;
+  };
+  std::map<uint32_t, std::map<uint64_t, Mark>> marks_;
+  // Key -> (the medium it is marked as leaving, its mark's number): to find the mark.
+  std::unordered_map<std::string, std::pair<uint32_t, uint64_t>> mark_of_;
+  uint64_t marks_made_ = 0;  // the number of the last mark made
+  void MarkLocked(const std::string& key, uint32_t backend_id, uint32_t record);
+  void UnmarkLocked(const std::string& key);
   // The record's key is leaving no more, whatever ended it.
   void LeftLocked(PoolRuleRecord* record, uint32_t backend_id);
 };

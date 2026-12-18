@@ -264,6 +264,7 @@ void PoolRules::LeftLocked(PoolRuleRecord* record, uint32_t backend_id) {
   Class& cls = ClassOfLocked(*record);
   auto source = cls.leaving.find(backend_id);
   assert(source != cls.leaving.end());
+  UnmarkLocked(record->place->second->first);
   record->place = cls.orders[backend_id].insert(source->second.extract(record->place)).position;
   if (source->second.empty()) cls.leaving.erase(source);
   record->leaving = false;
@@ -289,13 +290,34 @@ void PoolRules::OnLeaving(PoolPlacedKey* key, bool leaving) {
     if (source->second.empty()) cls.orders.erase(source);
     record.leaving = true;
     leaving_bytes_[backend_id] += record.bytes;
+    MarkLocked(key->first, backend_id, key->second.record);
   }
 }
 
+void PoolRules::MarkLocked(const std::string& key, uint32_t backend_id, uint32_t record) {
+  // One mark to a key: a key marked without a class and given one while that demotion is
+  // still queued keeps the mark it has.
+  if (!mark_of_.try_emplace(key, backend_id, marks_made_ + 1).second) return;
+  auto& sequence = marks_[backend_id];
+  sequence.emplace_hint(sequence.end(), ++marks_made_, Mark{key, record});
+}
+
+void PoolRules::UnmarkLocked(const std::string& key) {
+  const auto mark = mark_of_.find(key);
+  if (mark == mark_of_.end()) return;
+  if (const auto sequence = marks_.find(mark->second.first); sequence != marks_.end()) {
+    sequence->second.erase(mark->second.second);
+    if (sequence->second.empty()) marks_.erase(sequence);
+  }
+  mark_of_.erase(mark);
+}
+
 void PoolRules::OnPlainLeaving(const std::string& key, uint32_t backend_id, uint64_t bytes) {
-  if (bytes == 0) return;
+  // Marked whatever its size: a key sent with none is still one that is leaving.
   const auto [it, added] = plain_leaving_.try_emplace(key, backend_id, bytes);
-  if (added) leaving_bytes_[backend_id] += bytes;
+  if (!added) return;
+  if (bytes != 0) leaving_bytes_[backend_id] += bytes;
+  MarkLocked(key, backend_id, /*record=*/0);
 }
 
 void PoolRules::OnPlainLeft(const std::string& key) {
@@ -308,6 +330,7 @@ void PoolRules::OnPlainLeft(const std::string& key) {
     if (total->second == 0) leaving_bytes_.erase(total);
   }
   plain_leaving_.erase(it);
+  UnmarkLocked(key);
 }
 
 bool PoolRules::IsLeaving(const std::string& key) const {
@@ -319,6 +342,52 @@ bool PoolRules::IsLeavingLocked(const std::string& key) const {
   const auto it = keys_->find(key);
   if (it != keys_->end() && it->second.record != 0) return RecordAt(it->second.record).leaving;
   return plain_leaving_.count(key) != 0;
+}
+
+bool PoolRules::LeavingKeys(uint32_t backend_id, size_t most, LeavingCursor* from,
+                            std::vector<std::pair<std::string, uint64_t>>* keys) {
+  // Room for what one call can add, made before the lock is taken: the caller's vector
+  // holds the whole walk so far, and moving it is not work for a hold of the lock.
+  if (keys->capacity() - keys->size() < most) {
+    keys->reserve(std::max(keys->size() + most, 2 * keys->capacity()));
+  }
+  std::lock_guard<std::mutex> lock(*lock_);
+  if (!from->begun) {
+    from->begun = true;
+    from->end = marks_made_;
+  }
+  const auto sequence = marks_.find(backend_id);
+  if (sequence == marks_.end()) return false;
+  // Every mark looked at is a visit, as in ApplyWeights; no more than `most` in this hold.
+  uint64_t looked = 0;
+  auto at = sequence->second.upper_bound(from->after);
+  for (; at != sequence->second.end() && at->first <= from->end && looked < most; ++at, ++looked) {
+    const Mark& mark = at->second;
+    uint64_t bytes = 0;
+    if (mark.record != 0) {
+      bytes = RecordAt(mark.record).bytes;
+    } else if (const auto plain = plain_leaving_.find(mark.key); plain != plain_leaving_.end()) {
+      bytes = plain->second.second;
+    }
+    keys->emplace_back(mark.key, bytes);
+    from->after = at->first;
+  }
+  visits_ += looked;
+  most_weighed_in_a_hold_ = std::max(most_weighed_in_a_hold_, looked);
+  return at != sequence->second.end() && at->first <= from->end;
+}
+
+std::vector<bool> PoolRules::StillLeaving(uint32_t backend_id,
+                                          const std::vector<std::string>& keys) {
+  std::vector<bool> out(keys.size(), false);
+  std::lock_guard<std::mutex> lock(*lock_);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const auto mark = mark_of_.find(keys[i]);
+    out[i] = mark != mark_of_.end() && mark->second.first == backend_id;
+  }
+  visits_ += keys.size();
+  most_weighed_in_a_hold_ = std::max<uint64_t>(most_weighed_in_a_hold_, keys.size());
+  return out;
 }
 
 uint64_t PoolRules::LeavingBytes(uint32_t backend_id) const {
@@ -711,7 +780,8 @@ double PoolRules::Weight(const PoolPlacedKey& key) const {
 
 void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers,
                              uint64_t need_bytes, uint64_t medium_keys,
-                             const std::function<bool(const std::string&)>* can_leave) {
+                             const std::function<bool(const std::string&)>* can_leave,
+                             WeighCursor* resume) {
   if (offers == nullptr || offers->empty()) return;
   for (const auto& offer : *offers) {
     if (offer.idle_ms < 0) return;  // this medium keeps no idle times: its order stands
@@ -783,6 +853,7 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
   scored.reserve(offers->size() + limit);
   // Keys of fast-ageing classes that a complete window offered itself.
   std::unordered_set<std::string> offered_fast;
+  const int64_t now = clock_();
   // The window's offers.  A key that changes between two holds is one the pass's own
   // evict call settles, as it does for what changes after this returns.
   offers_weighed_ += offers->size();
@@ -805,12 +876,21 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
     // handed the pass only keys it could not evict.  Its offers stay, and the
     // orders do not add them a second time.
     const bool from_order = !leaving && weight > 1.0 && here && !complete;
-    if (!leaving && weight > 1.0 && here && complete) offered_fast.insert(offer.key);
-    const double score = static_cast<double>(offer.idle_ms) * weight;
+    double idle_ms = static_cast<double>(offer.idle_ms);
+    if (!leaving && weight > 1.0 && here && complete) {
+      offered_fast.insert(offer.key);
+      // The medium's idle time starts again when a key arrives by a move; a
+      // class's order goes by the key's own last use, which a move keeps.  The
+      // offer says the key can leave; how idle it is, its record says, as for
+      // the keys the orders add below and for a window that is not complete:
+      // the same number, scored before it is cut to whole milliseconds.
+      idle_ms = static_cast<double>(now - RecordAt(it->second.record).last_ns) / 1e6;
+      offer.idle_ms = static_cast<int64_t>(idle_ms);
+    }
+    const double score = idle_ms * weight;
     if (!leaving && !from_order && score >= cut) scored.emplace_back(score, std::move(offer));
     visit();
   }
-  const int64_t now = clock_();
   // The fast-ageing classes' keys on this medium, the highest scores first
   // whatever class they are of.  A class's order is coldest first, so its
   // next key is its best: the best of the classes' next keys is taken until
@@ -835,7 +915,16 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
     if (cls == pools_[pool].classes.end()) return;
     const auto order = cls->second.orders.find(backend_id);
     if (order == cls->second.orders.end()) return;
-    const auto at = after == nullptr ? order->second.begin() : order->second.upper_bound(*after);
+    // From where this pass left off in the class's order, where it has been there: the
+    // keys before that were handed or passed over by an earlier call of the pass.
+    const uint64_t* from = after;
+    if (resume != nullptr) {
+      const auto left_at = resume->find({pool, tag});
+      if (left_at != resume->end() && (from == nullptr || *from < left_at->second)) {
+        from = &left_at->second;
+      }
+    }
+    const auto at = from == nullptr ? order->second.begin() : order->second.upper_bound(*from);
     if (at == order->second.end()) return;
     ++keys_weighed_;
     const PoolRuleRecord& record = RecordAt(at->second->second.record);
@@ -854,17 +943,20 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
   uint64_t taken_bytes = 0;
   // A key the medium would not offer now (a lookup has leased it) is passed over and not
   // counted as handed: evicted it frees nothing, and demoted it is copied below and stays.
-  // At most kWeighedKeysPerHold keys are looked at in one call, taken or passed over: the
-  // pass asks again for the rest.
+  // At most kWeighedKeysPerHold keys are HANDED in one call: the pass asks again for the
+  // rest.  The keys passed over are not counted against that: a call that stopped after so
+  // many of them, with one key taken, was asked again and walked the same leased keys for
+  // every key it handed.  They are looked at in bounded holds like every other record
+  // (visit), so the lock is no longer held for them; a call costs what is passed over once.
   size_t taken = 0;
-  for (size_t looked = 0; looked < kWeighedKeysPerHold &&
-                          (taken < limit || taken_bytes < need_bytes) && !heads.empty();
-       ++looked) {
+  while (taken < kWeighedKeysPerHold && (taken < limit || taken_bytes < need_bytes) &&
+         !heads.empty()) {
     std::pop_heap(heads.begin(), heads.end(), worse);
     Next best = std::move(heads.back());
     heads.pop_back();
     look(best.pool, best.tag, best.weight, &best.use);
     visit();
+    if (resume != nullptr) (*resume)[{best.pool, best.tag}] = best.use;  // looked at: done
     if (offered_fast.count(best.key) != 0) continue;  // scored with the window already
     if (can_leave != nullptr && !(*can_leave)(best.key)) continue;
     ++taken;
@@ -904,6 +996,8 @@ void PoolRules::ClearKeys() {
   dropped_fifo_.clear();
   leaving_bytes_.clear();
   plain_leaving_.clear();
+  marks_.clear();
+  mark_of_.clear();
   for (auto& pool : pools_) {
     for (auto& [tag, cls] : pool.classes) {
       cls.orders.clear();

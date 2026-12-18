@@ -27,9 +27,11 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -1375,6 +1377,162 @@ TEST(PoolRules, AWeightedPassLooksAtNoKeyOfAnotherMedium) {
   EXPECT_EQ(offers.front().key, "window0");
   EXPECT_EQ(f.rules.KeysWeighedForTest() - before, static_cast<uint64_t>(limit) + 1)
       << "the keys taken and the first one left";
+}
+
+// ---- The marks of a medium and the walk of them (review of 2026-12-18) ----
+//
+// Every mark of a key as leaving a medium, of a class or not, is kept in the order the
+// marks were made.  A pass walks them to ask the medium what it still holds; the walk is
+// of the marks there were when it began, whatever happens to the keys meanwhile.
+
+using LeavingMarks = std::vector<std::pair<std::string, uint64_t>>;
+
+std::set<std::string> NamesOf(const LeavingMarks& keys) {
+  std::set<std::string> names;
+  for (const auto& mark : keys) names.insert(mark.first);
+  return names;
+}
+
+void MarkOfAClass(Fixture* f, const std::string& key, uint32_t tag = 7) {
+  f->Store("state", key, tag, 0, TierType::DRAM, 4096);
+  f->Leaving(key, true);
+}
+
+void MarkOfNoClass(Fixture* f, const std::string& key) {
+  f->StorePlain(key, 0, TierType::DRAM, 4096);
+  std::lock_guard<std::mutex> hold(f->lock);
+  f->rules.OnPlainLeaving(key, 0, 4096);
+}
+
+// Walks medium 0 to the end, `most` marks a call, running `between(call)` after every call
+// that says there is more.  Returns the number of calls.
+size_t WalkLeaving(Fixture* f, size_t most, LeavingMarks* keys,
+                   const std::function<void(size_t)>& between = {}) {
+  PoolRules::LeavingCursor cursor;
+  size_t calls = 0;
+  for (bool more = true; more && calls < 64;) {
+    more = f->rules.LeavingKeys(0, most, &cursor, keys);
+    ++calls;
+    if (more && between) between(calls);
+  }
+  return calls;
+}
+
+// Every key is used after every call, returned or not (a use gives a key a new number in
+// its class's order): each mark is returned once, in as many calls as the marks need, and
+// no call looks at more than it was allowed.
+TEST(PoolRulesLeaving, AWalkMeetsEachMarkOnceWhateverIsUsed) {
+  constexpr int kMarks = 9000;
+  Fixture f;
+  ASSERT_TRUE(f.rules.SetTableJson("state", R"({"default":{"weight":2}})"));
+  for (int i = 0; i < kMarks; ++i) MarkOfAClass(&f, "k" + std::to_string(i));
+  LeavingMarks keys;
+  const size_t calls = WalkLeaving(&f, 4096, &keys, [&](size_t) {
+    for (int i = 0; i < kMarks; ++i) f.Access("k" + std::to_string(i), i % 2 == 0, 4096);
+  });
+  EXPECT_EQ(keys.size(), static_cast<size_t>(kMarks));
+  EXPECT_EQ(NamesOf(keys).size(), static_cast<size_t>(kMarks));
+  EXPECT_EQ(calls, 3u);
+  EXPECT_LE(f.rules.MostWeighedInAHoldForTest(), 4096u);
+  EXPECT_EQ(f.rules.LeavingBytes(0), uint64_t{kMarks} * 4096);
+  for (const auto& [key, bytes] : keys) ASSERT_EQ(bytes, 4096u) << key;
+}
+
+// A change of class in either direction, or of pool, between two calls: keys already
+// returned and keys not yet reached.  Each mark is returned once (keys given a class the
+// walk had passed were missed, and their bytes were sent a second time).
+TEST(PoolRulesLeaving, AClassOrPoolChangeDuringAWalkChangesNothing) {
+  constexpr int kMarks = 9000;
+  Fixture f;
+  ASSERT_TRUE(f.rules.SetTableJson("state", R"({"default":{"weight":2}})"));
+  ASSERT_TRUE(f.rules.SetTableJson("other", R"({"default":{"weight":3}})"));
+  for (int i = 0; i < kMarks; ++i) MarkOfAClass(&f, "k" + std::to_string(i));
+  const auto range = [](int from, int to) {
+    std::vector<std::string> names;
+    for (int i = from; i < to; ++i) names.push_back("k" + std::to_string(i));
+    return names;
+  };
+  LeavingMarks keys;
+  WalkLeaving(&f, 4096, &keys, [&](size_t call) {
+    if (call != 1) return;
+    EXPECT_EQ(f.rules.Retag("state", range(0, 1000), {6}), 1000u);     // returned, to before
+    EXPECT_EQ(f.rules.Retag("state", range(1000, 2000), {8}), 1000u);  // returned, to after
+    EXPECT_EQ(f.rules.Retag("state", range(5000, 6000), {6}), 1000u);  // not yet, to before
+    EXPECT_EQ(f.rules.Retag("state", range(6000, 7000), {8}), 1000u);  // not yet, to after
+    EXPECT_EQ(f.rules.Retag("other", range(7000, 7500), {7}), 500u);   // not yet, another pool
+  });
+  EXPECT_EQ(keys.size(), static_cast<size_t>(kMarks));
+  EXPECT_EQ(NamesOf(keys).size(), static_cast<size_t>(kMarks));
+  EXPECT_EQ(f.rules.LeavingBytes(0), uint64_t{kMarks} * 4096);
+}
+
+// Keys of a class and keys of none, marked in turn, and as many again of both kinds put and
+// sent after every call: the walk is of the marks it began with and ends (the keys of no
+// class were walked by name, and a walk never ended while new ones kept coming).
+TEST(PoolRulesLeaving, ArrivalsOfBothKindsDoNotLengthenAWalk) {
+  constexpr int kMarks = 6000;
+  Fixture f;
+  ASSERT_TRUE(f.rules.SetTableJson("state", R"({"default":{"weight":2}})"));
+  int made = 0;
+  const auto more_marks = [&](int count) {
+    for (int i = 0; i < count; ++i, ++made) {
+      if (made % 2 == 0) {
+        MarkOfAClass(&f, "c" + std::to_string(made));
+      } else {
+        MarkOfNoClass(&f, "p" + std::to_string(made));
+      }
+    }
+  };
+  more_marks(kMarks);
+  LeavingMarks keys;
+  const size_t calls = WalkLeaving(&f, 4096, &keys, [&](size_t) { more_marks(kMarks); });
+  LeavingMarks later;
+  WalkLeaving(&f, 4096, &later);
+  EXPECT_EQ(keys.size(), static_cast<size_t>(kMarks));
+  EXPECT_EQ(NamesOf(keys).size(), static_cast<size_t>(kMarks));
+  EXPECT_EQ(calls, 2u);
+  EXPECT_EQ(NamesOf(later).size(), static_cast<size_t>(made));
+  EXPECT_LE(f.rules.MostWeighedInAHoldForTest(), 4096u);
+}
+
+// A mark is gone with whatever ends it (put back, moved, dropped, a plain demotion over,
+// everything cleared), and one cleared and made again between two calls is another mark:
+// the next walk's, if this one had not reached it.
+TEST(PoolRulesLeaving, AMarkEndsWithWhateverEndsIt) {
+  Fixture f;
+  ASSERT_TRUE(f.rules.SetTableJson("state", R"({"default":{"weight":2}})"));
+  for (int i = 0; i < 8; ++i) MarkOfAClass(&f, "c" + std::to_string(i));
+  for (int i = 0; i < 4; ++i) MarkOfNoClass(&f, "p" + std::to_string(i));
+  f.Leaving("c0", false);                                     // put back
+  f.Move("c1", 1, TierType::SSD, /*promotion=*/false, 4096);  // landed
+  f.Drop("c2");                                               // dropped while queued
+  {
+    std::lock_guard<std::mutex> hold(f.lock);
+    f.rules.OnPlainLeft("p0");
+  }
+  LeavingMarks keys;
+  WalkLeaving(&f, 2, &keys, [&](size_t call) {
+    if (call != 1) return;  // c3 and c4 are returned; c7 is not reached yet
+    f.Leaving("c3", false);
+    f.Leaving("c3", true);
+    f.Leaving("c7", false);
+    f.Leaving("c7", true);
+  });
+  EXPECT_EQ(NamesOf(keys), (std::set<std::string>{"c3", "c4", "c5", "c6", "p1", "p2", "p3"}));
+  EXPECT_EQ(keys.size(), 7u);
+  EXPECT_LE(f.rules.MostWeighedInAHoldForTest(), 2u);
+  EXPECT_EQ(f.rules.StillLeaving(0, {"c0", "c1", "c2", "c3", "c7", "p0", "p1", "nobody"}),
+            (std::vector<bool>{false, false, false, true, true, false, true, false}));
+  EXPECT_EQ(f.rules.StillLeaving(1, {"c3", "p1"}), (std::vector<bool>{false, false}));
+  LeavingMarks later;
+  WalkLeaving(&f, 4096, &later);
+  EXPECT_EQ(NamesOf(later),
+            (std::set<std::string>{"c3", "c4", "c5", "c6", "c7", "p1", "p2", "p3"}));
+  f.Clear();
+  LeavingMarks none;
+  WalkLeaving(&f, 4096, &none);
+  EXPECT_TRUE(none.empty());
+  EXPECT_EQ(f.rules.LeavingBytes(0), 0u);
 }
 
 }  // namespace

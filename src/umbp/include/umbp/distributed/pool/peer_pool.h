@@ -115,10 +115,6 @@ struct PoolEvictResult {
   std::string key;
   uint64_t bytes_freed = 0;  // by the time Evict returned; 0 for a queued demotion
   PoolEvictOutcome outcome = PoolEvictOutcome::kNone;
-  // kInFlight: the key was counted among the keys that are leaving when this was
-  // answered (PoolRules::LeavingBytes had its bytes), read in the same hold of the
-  // pool's lock, so a move that lands right after cannot change the answer.
-  bool counted_leaving = false;
 };
 
 // Why a key is being removed. A tiered pool answers the two intents
@@ -421,9 +417,12 @@ class PeerPool {
   void StopLocalEviction();
   size_t LocalEvictionPass();  // lowest tier first; returns keys evicted
   size_t ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermarks& watermarks);
+  // `called_out`: set when the call ran the source or waited on its answer, so anything
+  // may have happened to the medium meanwhile; cleared when it answered from what it had.
   std::optional<std::vector<EvictionOffer>> RankedCandidates(uint32_t backend_id, TierType tier,
                                                              uint64_t bytes,
-                                                             std::chrono::milliseconds wait);
+                                                             std::chrono::milliseconds wait,
+                                                             bool* called_out = nullptr);
 
   void TouchLocked(const std::string& key);
   void ForgetAccessLocked(const std::string& key);
@@ -597,6 +596,9 @@ class PeerPool {
     std::chrono::steady_clock::time_point empty_until{};
     std::future<std::optional<std::vector<EvictionOffer>>> answer;
   };
+  // Backend id -> when a pass last read the medium only because the rules' count said
+  // there was no round (ReclaimBackend); pass thread only.
+  std::map<uint32_t, std::chrono::steady_clock::time_point> leaving_read_at_gate_;
   std::map<uint32_t, RankedQuery> ranked_queries_;
 };
 

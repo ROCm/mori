@@ -5092,5 +5092,88 @@ TEST(PeerPoolReview1218, LeasedLeadersArePassedOverOnceAPass) {
   for (const auto& key : leaders) ASSERT_TRUE(hot->Contains(key));
 }
 
+// A page backend that waits, the first time the pass asks it about `trigger` alone (the
+// first key a ranking names), until the leases on `ending` have ended.
+class LeaseEndBackend final : public PageBackend {
+ public:
+  using PageBackend::PageBackend;
+  std::string trigger;
+  std::vector<std::string> ending;
+  std::atomic<bool> asked{false};
+  std::vector<Holding> Holdings(const std::vector<std::string>& keys,
+                                uint64_t* used = nullptr) override {
+    if (keys.size() == 1 && keys.front() == trigger && !asked.exchange(true) && !ending.empty()) {
+      EXPECT_TRUE(WaitUntil([&] {
+        const auto now = PageBackend::Holdings(ending);
+        return std::all_of(now.begin(), now.end(), [](const Holding& h) { return h.evictable; });
+      }));
+    }
+    return PageBackend::Holdings(keys, used);
+  }
+};
+
+// 960 keys on 1,024 pages, 704 the low watermark: 256 pages to free, which a ranking names
+// as four batches.  Another caller has sent 64, 65, 128 or 192 keys, all leased when the
+// pass counts: none of them is on its way.  The leases end inside the first batch, before
+// it has sent anything.  A batch uses an exclusion only if the medium confirms it for
+// that batch, so no later batch sends keys on leases that are gone: 704 left in each case
+// (639, 576 and 512 when exclusions were asked about once a fetch).  And where the leases
+// last, the leased keys are kept and the medium still reaches 704.
+TEST(PeerPoolReview1218, LeasesThatEndInsideABatchAreNotUsedByTheNext) {
+  for (const int n : {64, 65, 128, 192, -128}) {
+    const bool ends = n > 0;
+    const int count = std::abs(n);
+    GatedEngine engine;
+    BackendRegistry registry;
+    PageBackend::OwnershipConfig pages;
+    pages.buffer_sizes = {1024 * kHostPage};
+    auto backend =
+        std::make_unique<LeaseEndBackend>(TierType::DRAM, kHostPage, pages, kNoExpiry, kNoExpiry);
+    auto* hot = backend.get();
+    ASSERT_TRUE(hot->Init(&engine));
+    ASSERT_TRUE(registry.Register("hot", std::move(backend)));
+    RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 1024);
+    auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+    ASSERT_TRUE(compiled.ok()) << compiled.error;
+    PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+    const uint32_t id = registry.BackendId(hot);
+    ASSERT_TRUE(pool.Rules().SetTableJson("p", R"({"default":{"weight":2}})"));
+    for (int i = 0; i < 960; ++i) CommitClassed(&pool, "k" + std::to_string(i), "p", 7);
+    std::vector<PoolEvictRequest> demand;
+    std::vector<std::string> leased;
+    for (int i = 0; i < count; ++i) {
+      leased.push_back("k" + std::to_string(i));
+      demand.push_back({leased.back(), TierType::DRAM, id, kHostPage});
+    }
+    hot->trigger = "k300";
+    if (ends) hot->ending = leased;
+    for (const auto& result : pool.Evict(demand, PoolEvictMode::kReclaim)) {
+      ASSERT_EQ(result.outcome, PoolEvictOutcome::kDemotionQueued);
+    }
+    ASSERT_TRUE(engine.WaitForHeld(1));
+    for (const bool ok : hot->Lease(leased, std::chrono::milliseconds(ends ? 250 : 30000))) {
+      ASSERT_TRUE(ok);
+    }
+    pool.SetEvictionCandidateSource(
+        [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+          std::vector<EvictionOffer> named;
+          for (int i = 300; i < 556; ++i) named.push_back({"k" + std::to_string(i), kHostPage});
+          return named;
+        },
+        true);
+    ASSERT_TRUE(pool.EnableLocalEviction(id, 0.9, 704.0 / 1024));
+    pool.RunLocalEvictionOnceForTest();
+    const uint64_t on_their_way = pool.Rules().LeavingBytes(id) / kHostPage;
+    engine.Release();
+    ASSERT_TRUE(WaitUntil([&] { return pool.TransitionsIdleForTest(); }));
+    SCOPED_TRACE(std::to_string(count) + " leased, leases " + (ends ? "end" : "last"));
+    EXPECT_EQ(hot->OwnedKeyCount(), 704u);
+    EXPECT_EQ(on_their_way, 256u + (ends ? 0 : count));
+    if (!ends) {
+      for (const auto& key : leased) EXPECT_TRUE(hot->Contains(key)) << key << " is leased";
+    }
+  }
+}
+
 }  // namespace
 }  // namespace mori::umbp
