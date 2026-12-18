@@ -31,7 +31,7 @@ store (`mori umbp settings`):
     GET  /settings
         {"api": "settings/1", "component": "umbp", "boot_id", "revision",
          "settings": {name: {"type", "minimum" and "maximum" or "enum", "current_value",
-                             "initial_value", "description"}},
+                             "initial_value", "description", "scale", "caution"}},
          "advice": [{"values": {name: value}, "why": {...}}], "operations": {id: {...}}}
     POST /settings   Content-Type: application/json
         {"values": {name: value}, "if_revision": N, "if_boot_id": "...", "operation_id": "..."}
@@ -46,7 +46,9 @@ The names are the tuning library's without their `umbp.`, which the document's `
 says once: `<pool>.<tag>.<weight|retain_s|admit|demote|promote>` and
 `watermarks.<tier>.<high|low>`. A reader that names a setting `<component>.<name>` has the
 library's names again. The types, ranges and texts are catalog()'s knobs. A class is a setting
-once the store has seen a key of it, so the document grows as the store runs.
+once the store has seen a key of it, so the document grows as the store runs. `scale` is "log"
+where a step is a ratio (a weight). `caution` is on the settings of a class this process was
+told to protect: a write of one is taken, a tool that searches by itself leaves it.
 
 Nothing but the last operations is kept here. Every request reads the store, so a change made
 by another path (`mori umbp apply`, an engine) is in the next document: `current_value` and
@@ -78,6 +80,10 @@ API = "settings/1"
 PREFIX = "umbp."  # of the library's names; a name of the document is without it
 OPERATIONS = 16  # the writes remembered by their operation_id
 MARK_GAP = 0.01  # a pair's low stays this far under its high
+CAUTION = (  # of a protected class's settings
+    "protected at start: its counts do not show that a key of another class cannot be used "
+    "without a key of this one"
+)
 BODY_MAX = 1 << 20  # bytes of a request body that are read
 _TYPE = {"float": "number", "bool": "boolean", "cat": "string", "ladder": "integer"}
 
@@ -95,12 +101,16 @@ def _with(steps: list, told: Sequence) -> list:
 
 
 def entries(
-    st: dict, chain: Sequence[str] = ("kv",), tiers: Sequence[str] | None = None
+    st: dict,
+    chain: Sequence[str] = ("kv",),
+    tiers: Sequence[str] | None = None,
+    protect: Sequence[str] = (),
 ) -> dict:
     """name -> its entry in the document, for every setting the state `st` speaks for.
     A watermark's range is what one write may set now: its pair stays in order and a drop is at
     most one MARK_STEP (it evicts at once), or as far as the value the store started with. A
     range also holds the value in force and the value at start, wherever another path put them.
+    The settings of a class in `protect` carry a caution.
     """
     facts = state.facts(st, chain=chain, tiers=tiers)
     values = state.read(st, chain)[0]
@@ -128,12 +138,16 @@ def entries(
             # (rounded to take the float noise off a difference, by less than marks_plan lets through)
             e["minimum"] = min(round(lo, 9), *told)
             e["maximum"] = max(round(hi, 9), *told)
+            if k.log:
+                e["scale"] = "log"
         e["current_value"] = now
         if first is not None:
             e["initial_value"] = first
         field = FIELD.get(k.name.rsplit(".", 1)[1])  # None: a watermark
         if not lower and field and field.lower:
             e.update(applicable=False, reason="the store has no lower tier")
+        if k.name.rsplit(".", 1)[0] in protect:
+            e["caution"] = CAUTION
         e["description"] = k.doc
         out[k.name[len(PREFIX) :]] = e
     for pool in facts["umbp.chain_pools"]:  # fixed, and there to be read
@@ -181,7 +195,8 @@ class Store:
     client   a client of the store (umbp_entry.client)
     chain    the pools whose classes hold prefix chains: their admit and demote are fixed
     tiers    the store's media, top first, where the caller knows them (state.facts)
-    protect  classes (`umbp.<pool>.<tag>`, the library's names) the advice leaves alone
+    protect  classes (`umbp.<pool>.<tag>`, the library's names) the advice leaves alone; their
+             settings carry a caution
     page     () -> the store's metrics page as text, for the advice; None without one
     window_s, every_s   the advice is read from the samples of the last window_s, one every every_s
     """
@@ -288,7 +303,7 @@ class Store:
 
     # ---------------------------------------------------------------------------- document
     def _document(self, st: dict) -> dict:
-        found = entries(st, self.chain, self.tiers)
+        found = entries(st, self.chain, self.tiers, self.protect)
         return {
             "api": API,
             "component": self.component,
