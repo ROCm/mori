@@ -3668,6 +3668,81 @@ TEST(PeerPoolRules, ARangedReadIsCountedForItsRangesNotForTheSpanTheyLieIn) {
   }
 }
 
+// A page backend that answers a reader that takes file refs with one and no pages, as the SSD
+// does with GDS on, and any other reader with pages.
+class FileRefPages final : public PageBackend {
+ public:
+  using PageBackend::PageBackend;
+  std::vector<ResolvedEntry> BatchResolve(
+      const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
+      ResolveReader reader = ResolveReader::kRemote,
+      const std::vector<ObjectExtent>* extents = nullptr) override {
+    auto out = PageBackend::BatchResolve(keys, include_descs, false, reader, extents);
+    for (auto& entry : out) {
+      if (!allow_file_refs || !entry.found) continue;
+      const uint64_t size = entry.size;
+      entry = ResolvedEntry{};
+      entry.found = true;
+      entry.outcome = ResolveOutcome::kFound;
+      entry.size = size;
+      entry.file_ref = TransferRef::File(STDIN_FILENO, 0, size);  // never read here
+    }
+    return out;
+  }
+};
+
+// Review of 2026-12-17, non-blocking item (the pool's half; the reader's is in
+// test_pool_client_ranges.cpp).  A hit that is a file ref is a read of the key's class for a
+// reader that reads through it, and none for one that says it cannot: that reader asks again
+// for pages, and that resolve is its read.  A caller that is not asked is counted as it was.
+TEST(PeerPoolRules, AFileRefIsCountedAsAReadOnlyForAReaderThatReadsThroughIt) {
+  for (const bool tiers : {false, true}) {
+    SCOPED_TRACE(tiers ? "a read routed through two tiers" : "the one backend of a pool");
+    LocalCopyEngine engine;
+    BackendRegistry registry;
+    if (tiers) RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 8);
+    PageBackend::OwnershipConfig ownership;
+    ownership.buffer_sizes = {8 * kHostPage};
+    auto owned = std::make_unique<FileRefPages>(tiers ? TierType::SSD : TierType::DRAM, kHostPage,
+                                                ownership, kNoExpiry, std::chrono::milliseconds(1));
+    ASSERT_TRUE(owned->Init(&engine));
+    ASSERT_TRUE(registry.Register(tiers ? "cold" : "only", std::move(owned)));
+    std::unique_ptr<PoolPolicy> policy = MakeSingleBackendPolicy();
+    if (tiers) {
+      auto compiled =
+          LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+      ASSERT_TRUE(compiled.ok()) << compiled.error;
+      policy = MakeTieredPlacementPolicy(compiled.graph);
+    }
+    PeerPool pool(&registry, std::move(policy), &engine);
+    CommitClassed(&pool, "k", "kv", 4);
+    if (tiers) {  // the key is read from the tier that answers with file refs
+      const uint32_t hot_id = registry.BackendId(registry.Get("hot"));
+      const uint32_t cold_id = registry.BackendId(registry.Get("cold"));
+      pool.Evict({PoolEvictRequest{"k", TierType::DRAM, hot_id}}, PoolEvictMode::kReclaim);
+      ASSERT_TRUE(WaitUntil([&] { return pool.PlacementBackend("k") == cold_id; }));
+    }
+    const auto reads = [&] { return ClassNumber(pool.Rules().StateJson(), "kv", "4", {"reads"}); };
+    const std::function<bool(size_t)> through = [](size_t) { return true; };
+    const std::function<bool(size_t)> not_through = [](size_t) { return false; };
+    const auto resolve = [&](bool file_refs, const std::function<bool(size_t)>* reads_file_ref) {
+      auto got = pool.BatchResolve({"k"}, false, file_refs, ResolveReader::kLocal, nullptr,
+                                   reads_file_ref);
+      EXPECT_TRUE(got.front().resolved.found);
+      EXPECT_EQ(got.front().resolved.file_ref.IsFile(), file_refs);
+    };
+    const double before = reads();  // 0 on one backend; through two tiers, as the move left it
+    resolve(true, &not_through);
+    EXPECT_EQ(reads(), before) << "a file ref its reader cannot read through is no read";
+    resolve(false, nullptr);  // the same reader, for pages
+    EXPECT_EQ(reads(), before + 1);
+    resolve(true, &through);
+    EXPECT_EQ(reads(), before + 2);
+    resolve(true, nullptr);  // nobody to ask: counted, as it was
+    EXPECT_EQ(reads(), before + 3);
+  }
+}
+
 // A prefetched copy the budget drops leaves the key on the medium it was copied from: its
 // class is counted and kept in order there again, as the pool reads it from there again.
 TEST(PeerPoolRules, APrefetchedCopyDroppedByTheBudgetLeavesTheClassWhereTheKeyIs) {

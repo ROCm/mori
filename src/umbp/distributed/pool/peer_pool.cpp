@@ -75,6 +75,20 @@ uint64_t ClassReadBytes(const ResolvedEntry& entry, const ObjectExtent* extent) 
                                                         : span;
 }
 
+// The hits of a resolve that are file refs their reader cannot read through (see
+// PeerPool::BatchResolve); empty when there is none.
+std::vector<char> UnreadFileRefs(const std::vector<PoolResolvedEntry>& out,
+                                 const std::function<bool(size_t)>* reads_file_ref) {
+  std::vector<char> unread;
+  if (reads_file_ref == nullptr) return unread;
+  for (size_t i = 0; i < out.size(); ++i) {
+    if (!out[i].resolved.file_ref.IsFile() || (*reads_file_ref)(i)) continue;
+    if (unread.empty()) unread.assign(out.size(), 0);
+    unread[i] = 1;
+  }
+  return unread;
+}
+
 bool TrivialTierGraph(const LogicalTierGraph& graph) {
   if (graph.TierCount() != 1) return false;
   const auto& node = graph.NodeAt(0);
@@ -1328,10 +1342,10 @@ std::vector<bool> PeerPool::BatchAbort(const std::vector<PoolSlotRef>& slots) {
   return out;
 }
 
-std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::string>& keys,
-                                                      bool include_descs, bool allow_file_refs,
-                                                      ResolveReader reader,
-                                                      const std::vector<ObjectExtent>* extents) {
+std::vector<PoolResolvedEntry> PeerPool::BatchResolve(
+    const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs,
+    ResolveReader reader, const std::vector<ObjectExtent>* extents,
+    const std::function<bool(size_t)>* reads_file_ref) {
   if (extents != nullptr && extents->size() != keys.size()) extents = nullptr;
   // A remote reader discards a response holding any kBusy key; a local one
   // reads its hits and comes back for the busy keys.
@@ -1403,6 +1417,7 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
     // and only for a batch the lookup above found a classed key in.
     const bool counted = direct_classed && !discarded;
     if (!finalize && !counted) return out;
+    const auto unread = counted ? UnreadFileRefs(out, reads_file_ref) : std::vector<char>();
     std::lock_guard<std::mutex> operation_lock(operation_mutex_);
     for (size_t i = 0; i < out.size() && i < keys.size(); ++i) {
       const bool found = out[i].resolved.found;
@@ -1414,7 +1429,7 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
       const auto placement = placements_.find(keys[i]);
       if (placement == placements_.end()) continue;
       if (found) {
-        if (placement->second.record == 0) continue;
+        if (placement->second.record == 0 || (!unread.empty() && unread[i] != 0)) continue;
         rules_.OnAccess(
             &*placement, /*read=*/true,
             ClassReadBytes(out[i].resolved, extents == nullptr ? nullptr : &(*extents)[i]),
@@ -1540,6 +1555,7 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
     }
   }
 
+  const std::vector<char> unread = UnreadFileRefs(out, reads_file_ref);
   std::lock_guard<std::mutex> operation_lock(operation_mutex_);
   // ClearLocal takes lifecycle_mutex_ exclusively, so this is defensive
   // against future lifecycle paths that may invalidate an in-flight plan.
@@ -1564,7 +1580,7 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
       // resurrect only its LRU entry from a resolve that started earlier.
       if (current != placements_.end()) {
         TouchLocked(keys[i]);
-        if (current->second.record != 0) {
+        if (current->second.record != 0 && (unread.empty() || unread[i] == 0)) {
           rules_.OnAccess(
               &*current, /*read=*/true,
               ClassReadBytes(out[i].resolved, extents == nullptr ? nullptr : &(*extents)[i]),

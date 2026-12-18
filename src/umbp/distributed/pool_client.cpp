@@ -634,14 +634,15 @@ inline bool RemoteReadValidateEnabled() {
 
 std::vector<PoolResolvedEntry> ResolveLocalBatchWithBusyRetry(
     PeerPool* pool, const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs,
-    const std::vector<ObjectExtent>* extents = nullptr) {
+    const std::vector<ObjectExtent>* extents = nullptr,
+    const std::function<bool(size_t)>* reads_file_ref = nullptr) {
   if (pool == nullptr) return std::vector<PoolResolvedEntry>(keys.size());
   const auto deadline = std::chrono::steady_clock::now() + ResolveBusyRetryTimeout();
   std::chrono::milliseconds backoff{1};
   size_t attempts = 0;
   while (true) {
-    auto resolved =
-        pool->BatchResolve(keys, include_descs, allow_file_refs, ResolveReader::kLocal, extents);
+    auto resolved = pool->BatchResolve(keys, include_descs, allow_file_refs, ResolveReader::kLocal,
+                                       extents, reads_file_ref);
     bool busy = false;
     bool served = false;
     for (const auto& entry : resolved) {
@@ -1795,9 +1796,19 @@ void PoolClient::ResolveLocalBatch(const std::vector<std::string>& keys,
   // consume a file ref, and this resolve never leaves the process, so ask for
   // one whenever the caller can say where the bytes land.
   const bool want_file_refs = static_cast<bool>(dst_is_device);
+  // Whether the reader of batch entry j reads through a file ref.  Asked once for a key:
+  // by the pool, which does not count a file ref its reader cannot use as a read of the
+  // key's class (the resolve of the pages below is that read), and by the pass below.
+  std::vector<int8_t> to_device;
+  const std::function<bool(size_t)> reads_file_ref = [&](size_t j) {
+    if (to_device.empty()) to_device.assign(candidates.size(), -1);
+    if (to_device[j] < 0) to_device[j] = dst_is_device(candidates[j]) ? 1 : 0;
+    return to_device[j] == 1;
+  };
   auto found = ResolveLocalBatchWithBusyRetry(default_pool_.get(), *batch,
                                               /*include_descs=*/false,
-                                              /*allow_file_refs=*/want_file_refs, batch_extents);
+                                              /*allow_file_refs=*/want_file_refs, batch_extents,
+                                              want_file_refs ? &reads_file_ref : nullptr);
 
   // A file ref is unreadable into HOST memory, and the medium cannot know the
   // destination at resolve time.  Re-resolve those keys with file refs off so
@@ -1812,7 +1823,7 @@ void PoolClient::ResolveLocalBatch(const std::vector<std::string>& keys,
     std::vector<size_t> restage_at;
     for (size_t j = 0; j < candidates.size() && j < found.size(); ++j) {
       if (!found[j].resolved.file_ref.IsFile()) continue;
-      if (dst_is_device(candidates[j])) continue;
+      if (reads_file_ref(j)) continue;
       restage.push_back((*batch)[j]);
       if (batch_extents != nullptr) restage_extents.push_back((*batch_extents)[j]);
       restage_at.push_back(j);

@@ -200,10 +200,14 @@ class PeerPool {
   std::vector<bool> BatchAbort(const std::vector<PoolSlotRef>& slots);
   // `reader` and `extents` (parallel to `keys`, or null) are passed to every
   // backend asked (see MediumBackend::BatchResolve).
-  std::vector<PoolResolvedEntry> BatchResolve(const std::vector<std::string>& keys,
-                                              bool include_descs, bool allow_file_refs = false,
-                                              ResolveReader reader = ResolveReader::kRemote,
-                                              const std::vector<ObjectExtent>* extents = nullptr);
+  // `reads_file_ref` (or null): whether the reader of keys[i] can read through a file ref.
+  // Asked of a hit that is one, with no lock held.  A reader that cannot asks again for
+  // pages, and that resolve is its read: this one is not counted for the key's class.
+  std::vector<PoolResolvedEntry> BatchResolve(
+      const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
+      ResolveReader reader = ResolveReader::kRemote,
+      const std::vector<ObjectExtent>* extents = nullptr,
+      const std::function<bool(size_t)>* reads_file_ref = nullptr);
   // Existence only, in request order. Cheaper than BatchResolve, which
   // heap-copies the page vector of every key it finds -- work an existence
   // check discards. Changes nothing.
