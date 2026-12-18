@@ -1103,8 +1103,9 @@ def make_prepare_phase(
                         chunks,
                     )
             stamp(trace_buf, bid * fx.Int32(PREP_SLOTS) + fx.Int32(7))
-            # The last block out publishes the counts and the flags. The route stores above are
-            # system-scope write-through (``global_store_dword ... sc0 sc1`` in the ISA), so
+            # The last block out publishes the counts and the flags. The route and ``need`` stores
+            # above are system-scope write-through (``SEND_CM`` = sc0 sc1 on the route's
+            # ``buffer_store_dwordx4``, ``global_store_dword ... sc0 sc1`` for ``need``), so
             # waiting for them to retire IS the release: they are in memory, not in this XCD's
             # L2. A ``fence_system_release`` here would add a whole-L2 writeback
             # (``buffer_wbl2 sc0 sc1``) per block -- 255 of them per call.

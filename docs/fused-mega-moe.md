@@ -66,8 +66,10 @@ The layer rounds in three places, all 1x32 MX fp8 (e4m3, e8m0 scales):
 - the SwiGLU output;
 - each expert's weighted output, before the return.
 
-The combine sums in fp32 and writes bf16. For finite inputs the result is bit
-for bit that of aiter's `MegaMoEV2` with `quant="a8w4"` and the fp8 return.
+The combine sums in fp32 and writes bf16. The result is that of aiter's
+`MegaMoEV2` with `quant="a8w4"` and the fp8 return, except that GEMM1's SiLU
+uses `v_rcp_f32` (1 ulp) in place of the IEEE division, so some fp8 roundings
+differ.
 
 ## 2. How it works
 

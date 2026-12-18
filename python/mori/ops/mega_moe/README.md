@@ -169,7 +169,7 @@ queue.
 
 ## Large token counts
 
-Three changes after example 14, for large token counts per rank:
+Four changes after example 14, for large token counts per rank:
 
 - GEMM1's SiLU is `g * v_rcp_f32(1 + exp2(-g log2 e))`. The IEEE division's
   fallback path caused VGPR spill reloads (126 -> 23 scratch loads).
@@ -180,9 +180,14 @@ Three changes after example 14, for large token counts per rank:
 - Layout: wave 0 of each block does the route-flag acquire, then a block
   barrier. The `hist` rendezvous (B1) has no acquire; `hist` is read with
   system-scope loads.
+- GEMM1's tile scheduler keeps its table in the comm workgroup's LDS pool, not
+  in its A-scale LDS. flash now fits `m_max` 16384 and 32768 (was 8192), and
+  small calls on `m_max` 8192 and 16384 use 64-row tiles (flash, 128 tokens at
+  `m_max` 8192: 346 -> 317 us).
 
 flash, EP8, `m_max` 8192, one MI355X node. Layer time is the slowest rank's
-median of 30 graph replays, 5 interleaved rounds:
+median of 30 graph replays, 5 interleaved rounds. The table is for the first
+three changes; with the fourth, these times are within run-to-run noise:
 
 | tokens per rank | before (ms) | after (ms) | change (median of rounds) |
 |---:|---:|---:|---:|
@@ -203,7 +208,9 @@ median of 30 graph replays, 5 interleaved rounds:
 
   Per-row relative error is at most 1.9 % (tolerance 8 %). relL2 is at most
   0.65 %, 0.35 % at 4096 tokens. The `v_rcp` SiLU does not change these
-  figures. It passes under FlyDSL 0.4.0, 0.4.1 and 0.5.5.
+  figures. Before these changes it passed under FlyDSL 0.4.0, 0.4.1 and 0.5.5;
+  with them it is tested under 0.5.0 only. The SiLU's `rocdl.rcp` was in use
+  before too.
 - With the IEEE-division SiLU, bit for bit against aiter `MegaMoEV2` (dev
   script, not shipped): flash and
   v4_pro, 1 to 8192 tokens, on `m_max` 256 to 8192. Each run covers:

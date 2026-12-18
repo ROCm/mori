@@ -23,7 +23,8 @@
 """MegaMoEV2 GEMM1 whose A rows come from the cco window ``[S | R]`` through ``rowmap``.
 
 Same compute as aiter's ``compile_gemm1`` (``do_tile``, the epilogue, the B loaders are
-aiter's own, so the output is bit for bit the same); only where A comes from differs.
+aiter's own), except the SiLU (``_vendor.gemm_util._silu4``: ``v_rcp_f32``, 1 ulp from aiter's
+IEEE division); otherwise only where A comes from differs.
 aiter's dispatch copies every routed row into an expert-major ``rx``. Here the rows are
 where ``prepare`` and the peers' puts left them, once per (token, rank), and a tile finds
 its rows through ``rowmap`` (``sdma_dispatch.Arena``)::
