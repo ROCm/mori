@@ -108,10 +108,12 @@ def test_every_rule_field_and_watermark_is_a_setting_with_its_start():
         "type": "number",
         "minimum": rules.W_MIN,
         "maximum": rules.W_MAX,
+        "scale": "log",
         "current_value": 4,
         "initial_value": 4,
         "description": s["state.32.weight"]["description"],
     }
+    assert "scale" not in s["watermarks.DRAM.high"]
     assert s["state.1.retain_s"]["enum"] == list(rules.RETAIN)
     assert s["state.1.promote"]["enum"] == list(rules.PROMOTE)
     assert s["state.1.admit"]["type"] == "boolean"
@@ -222,6 +224,26 @@ def test_a_pair_keeps_its_order_and_drops_by_a_step():
     assert writes.marks_plan(st, {"umbp.watermarks.DRAM.low": 0.8}, state.at_start(st))[
         0
     ]
+
+
+def test_the_settings_of_a_protected_class_carry_a_caution_and_are_written_all_the_same():
+    store = settings.Store(FakeStore(), protect=("umbp.state.1",))
+    s = store.get()["settings"]
+    told = sorted(n for n, e in s.items() if "caution" in e)
+    assert told == [f"state.1.{f}" for f in sorted(rules.FIELD)]
+    assert all(isinstance(s[n]["caution"], str) and s[n]["caution"] for n in told)
+    assert store.post({"values": {"state.1.weight": 2}})[0] == 200
+    plain = settings.Store(FakeStore()).get()["settings"]
+    assert not any("caution" in e for e in plain.values())
+    # a class by the document's name is the same class, to the caution and the advice
+    short = settings.Store(FakeStore(), protect=("state.1",))
+    assert short.protect == ("umbp.state.1",)
+    s = short.get()["settings"]
+    assert sorted(n for n, e in s.items() if "caution" in e) == told
+    # a chain class's fixed admit and demote carry it as its other settings do
+    chain = settings.Store(FakeStore(), protect=("kv.10",)).get()["settings"]
+    assert all("caution" in e for n, e in chain.items() if n.startswith("kv.10."))
+    assert chain["kv.10.admit"]["writable"] is False
 
 
 def test_a_write_can_be_held_to_what_the_writer_read():
