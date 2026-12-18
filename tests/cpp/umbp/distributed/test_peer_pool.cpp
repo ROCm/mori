@@ -4419,5 +4419,337 @@ TEST(PeerPoolReview1217, R4ARankingThatNamesLeasedKeysDoesNotSendThemDown) {
   }
 }
 
+// ---- A queued transition and the placement it was made for (review of 2026-12-18) ----
+//
+// A job in the transition queue knew its key by name alone.  A key discarded while its
+// demotion waited, and the same name committed again, handed the NEW object to the old
+// job; everything cleared with work queued left that work counted for its tier.
+
+// Counts what the drop observer is told of each key.
+struct DropsTold {
+  std::mutex mutex;
+  std::map<std::string, int> dropped;
+  PeerPool::DropObserver Observer() {
+    PeerPool::DropObserver observer;
+    observer.dropped = [this](const std::vector<std::string>& keys, const std::vector<bool>&) {
+      std::lock_guard<std::mutex> lock(mutex);
+      for (const auto& key : keys) ++dropped[key];
+    };
+    return observer;
+  }
+  int Of(const std::string& key) {
+    std::lock_guard<std::mutex> lock(mutex);
+    return dropped[key];
+  }
+};
+
+// A hot tier over a cold one, with `Engine` making the copies.  Rule table "p": every key
+// may be demoted; table "new": tag 1 is dropped, not demoted.
+template <typename Engine>
+struct StaleJobTiers {
+  Engine engine;
+  BackendRegistry registry;
+  MediumBackend* hot = nullptr;
+  MediumBackend* cold = nullptr;
+  std::unique_ptr<PeerPool> pool;
+  uint32_t id = 0;
+  DropsTold told;
+  template <typename... Args>
+  StaleJobTiers(PoolOffloadTrigger trigger, uint64_t hot_pages, uint64_t cold_pages, Args&&... args)
+      : engine(std::forward<Args>(args)...) {
+    RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, hot_pages);
+    RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, cold_pages);
+    auto compiled = LogicalTierGraph::Compile(HotColdTiers(trigger), registry);
+    EXPECT_TRUE(compiled.ok()) << compiled.error;
+    pool =
+        std::make_unique<PeerPool>(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+    hot = registry.Get("hot");
+    cold = registry.Get("cold");
+    id = registry.BackendId(hot);
+    EXPECT_TRUE(pool->Rules().SetTableJson("p", R"({"default":{"weight":2}})"));
+    EXPECT_TRUE(pool->Rules().SetTableJson("new", R"({"rules":{"1":{"demote":false}}})"));
+    pool->SetDropObserver(told.Observer());
+  }
+  PoolEvictOutcome Send(const std::string& key, PoolEvictMode mode) {
+    const auto result = pool->Evict({{key, TierType::DRAM, id, kHostPage}}, mode);
+    return result.empty() ? PoolEvictOutcome::kNone : result.front().outcome;
+  }
+  bool Idle() {
+    return WaitUntil([&] { return pool->TransitionsIdleForTest(); }, std::chrono::seconds(10));
+  }
+  // Everything cleared; the backends take puts again.
+  void Clear() {
+    pool->ClearLocal();
+    for (auto* backend : registry.All()) backend->ClearFullSyncAcked();
+  }
+  // The same while a copy is held: it is let go once the clear has begun to wait for it.
+  void ClearThroughTheHeldCopy() {
+    std::thread release([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      engine.Release();
+    });
+    Clear();
+    release.join();
+  }
+};
+
+// Holds every copy until Release(); while `fail` is set the copy then fails.
+class HeldThenFailingEngine final : public TransferEngine {
+ public:
+  std::atomic<bool> fail{true};
+  const char* Name() const override { return "held-then-failing"; }
+  TransferRef RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
+                             int device) override {
+    return inner_.RegisterMemory(base, size, loc, device);
+  }
+  void Deregister(const TransferRef& ref) override { inner_.Deregister(ref); }
+  bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
+    return inner_.CanHandle(src, dst);
+  }
+  std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(size_t expected_items) const override {
+    return inner_.CreatePlanBuilder(expected_items);
+  }
+  std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override {
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      ++held_;
+      cv_.notify_all();
+      cv_.wait_for(lock, std::chrono::seconds(10), [&] { return open_; });
+    }
+    if (fail.load()) return nullptr;
+    return inner_.Submit(std::move(plans));
+  }
+  void Release() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    open_ = true;
+    cv_.notify_all();
+  }
+  bool WaitForHeld(int n) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds(5), [&] { return held_ >= n; });
+  }
+
+ private:
+  LocalCopyEngine inner_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool open_ = false;
+  int held_ = 0;
+};
+
+// A key's demotion waits behind a held copy; the key is discarded and the same name is
+// committed again where it was.  The job was made for the object that is gone: the new
+// one stays where it was put, although its rule forbids a demotion (it was moved) and
+// although the tier below is full (it was dropped), and nothing is counted, marked or
+// told for it.
+TEST(PeerPoolStaleJobs, ADiscardedKeysJobDoesNotActOnTheNameCommittedAgain) {
+  for (const bool classed : {true, false}) {
+    for (const uint64_t cold_pages : {uint64_t{400}, uint64_t{1}}) {
+      StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kOnEvict, 100, cold_pages);
+      t.pool->SetEvictDemotionRetryBudgetForTest(std::chrono::milliseconds(50));
+      CommitClassed(t.pool.get(), "hold", "p", 7);
+      if (classed) {
+        CommitClassed(t.pool.get(), "same", "p", 7);
+      } else {
+        CommitKey(t.pool.get(), "same");
+      }
+      ASSERT_EQ(t.Send("hold", PoolEvictMode::kReclaim), PoolEvictOutcome::kDemotionQueued);
+      ASSERT_TRUE(t.engine.WaitForHeld(1));
+      ASSERT_EQ(t.Send("same", PoolEvictMode::kReclaim), PoolEvictOutcome::kDemotionQueued);
+      ASSERT_EQ(t.Send("same", PoolEvictMode::kDiscard), PoolEvictOutcome::kFreed);
+      // The mark goes with the key: only the held key is leaving now.
+      EXPECT_EQ(t.pool->Rules().LeavingBytes(t.id), kHostPage) << "classed=" << classed;
+      CommitClassed(t.pool.get(), "same", "new", 1);  // dropped, never demoted
+      t.engine.Release();
+      ASSERT_TRUE(t.Idle());
+      const TierTransitionMetrics moves = t.pool->TransitionMetrics();
+      SCOPED_TRACE("old key classed=" + std::to_string(classed) +
+                   " cold pages=" + std::to_string(cold_pages));
+      EXPECT_TRUE(t.hot->Contains("same")) << "the new object was moved or dropped";
+      EXPECT_FALSE(t.cold->Contains("same"));
+      EXPECT_TRUE(t.cold->Contains("hold"));
+      EXPECT_EQ(moves.attempted, 1u) << "only the held key's copy";
+      EXPECT_EQ(moves.failed, 0u);
+      EXPECT_EQ(moves.dropped, 0u);
+      EXPECT_EQ(moves.retried, 0u);
+      EXPECT_EQ(t.pool->Rules().LeavingBytes(t.id), 0u);
+      EXPECT_FALSE(t.pool->Rules().IsLeaving("same"));
+      EXPECT_EQ(t.told.Of("same"), 1) << "told of more than the discard";
+    }
+  }
+}
+
+// The same between a failed attempt and its retry, when the key is in no copy: the retry
+// was for the object that is gone and is not made for the new one.
+TEST(PeerPoolStaleJobs, ARetryIsNotMadeForTheNameCommittedAgain) {
+  StaleJobTiers<FailingEngine> t(PoolOffloadTrigger::kOnEvict, 100, 400, /*failures=*/0);
+  t.pool->SetEvictDemotionRetryBudgetForTest(std::chrono::seconds(5));
+  CommitClassed(t.pool.get(), "same", "p", 7);
+  t.engine.FailNext(1000000);
+  ASSERT_EQ(t.Send("same", PoolEvictMode::kReclaim), PoolEvictOutcome::kDemotionQueued);
+  ASSERT_TRUE(WaitUntil([&] { return t.pool->TransitionMetrics().retried >= 1; }));
+  bool freed = false;
+  for (int i = 0; i < 2000 && !freed; ++i) {  // refused while an attempt's copy is being made
+    freed = t.Send("same", PoolEvictMode::kDiscard) == PoolEvictOutcome::kFreed;
+    if (!freed) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(freed);
+  CommitClassed(t.pool.get(), "same", "p", 7);  // may be demoted, and was not asked to be
+  const TierTransitionMetrics before = t.pool->TransitionMetrics();
+  t.engine.FailNext(0);
+  ASSERT_TRUE(t.Idle());
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));  // longer than a retry's pause
+  ASSERT_TRUE(t.Idle());
+  const TierTransitionMetrics after = t.pool->TransitionMetrics();
+  EXPECT_TRUE(t.hot->Contains("same"));
+  EXPECT_FALSE(t.cold->Contains("same"));
+  EXPECT_EQ(after.attempted, before.attempted) << "an attempt was made on the new object";
+  EXPECT_EQ(after.dropped, 0u);
+  EXPECT_EQ(t.pool->Rules().LeavingBytes(t.id), 0u);
+  EXPECT_EQ(t.told.Of("same"), 1);
+}
+
+// A reclaim of the new object while the old one's job still waits is a job of its own: it
+// is not answered "in flight", and the old job neither runs for it nor takes its place.
+TEST(PeerPoolStaleJobs, AReclaimOfTheNameCommittedAgainIsItsOwnJob) {
+  StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kOnEvict, 100, 400);
+  CommitClassed(t.pool.get(), "hold", "p", 7);
+  CommitClassed(t.pool.get(), "same", "p", 7);
+  ASSERT_EQ(t.Send("hold", PoolEvictMode::kReclaim), PoolEvictOutcome::kDemotionQueued);
+  ASSERT_TRUE(t.engine.WaitForHeld(1));
+  ASSERT_EQ(t.Send("same", PoolEvictMode::kReclaim), PoolEvictOutcome::kDemotionQueued);
+  ASSERT_EQ(t.Send("same", PoolEvictMode::kDiscard), PoolEvictOutcome::kFreed);
+  CommitClassed(t.pool.get(), "same", "p", 7);
+  EXPECT_EQ(t.Send("same", PoolEvictMode::kReclaim), PoolEvictOutcome::kDemotionQueued);
+  EXPECT_EQ(t.pool->Rules().LeavingBytes(t.id), 2 * kHostPage);
+  t.engine.Release();
+  ASSERT_TRUE(t.Idle());
+  const TierTransitionMetrics moves = t.pool->TransitionMetrics();
+  EXPECT_FALSE(t.hot->Contains("same"));
+  EXPECT_TRUE(t.cold->Contains("same"));
+  EXPECT_EQ(moves.attempted, 2u);
+  EXPECT_EQ(moves.succeeded, 2u);
+  EXPECT_EQ(moves.dropped, 0u);
+  EXPECT_EQ(t.pool->Rules().LeavingBytes(t.id), 0u);
+}
+
+// Everything is cleared while 0, 1 or 3 jobs wait behind a copy that is being made.  The
+// work that waited is gone and counts for nothing: eight fresh puts over the high watermark
+// get the attempts they get when nothing waited (five, down to the low watermark).  The
+// copy that ran through the clear is counted for what it did: one attempt that succeeded,
+// which says the copy was made, not that a placement moved (there is none after a clear).
+TEST(PeerPoolStaleJobs, WorkThatWaitedAtAClearDoesNotKeepNewWorkFromBeingScanned) {
+  for (const int waiting : {0, 1, 3}) {
+    StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kWatermark, 16, 64);
+    for (int i = 0; i < 4; ++i) CommitKey(t.pool.get(), "old" + std::to_string(i));
+    for (int i = 0; i <= waiting; ++i) {
+      ASSERT_EQ(t.Send("old" + std::to_string(i), PoolEvictMode::kReclaim),
+                PoolEvictOutcome::kDemotionQueued);
+      if (i == 0) ASSERT_TRUE(t.engine.WaitForHeld(1));
+    }
+    t.ClearThroughTheHeldCopy();
+    ASSERT_TRUE(t.Idle());
+    const TierTransitionMetrics through = t.pool->TransitionMetrics();
+    SCOPED_TRACE("jobs waiting at the clear: " + std::to_string(waiting));
+    EXPECT_EQ(through.attempted, 1u);
+    EXPECT_EQ(through.succeeded, 1u) << "the copy was made";
+    EXPECT_EQ(through.failed, 0u);
+    EXPECT_EQ(through.retried, 0u);
+    EXPECT_EQ(through.dropped, 0u);
+    EXPECT_EQ(t.hot->OwnedKeyCount() + t.cold->OwnedKeyCount(), 0u) << "the clear wipes the copy";
+    for (int i = 0; i < 8; ++i) CommitKey(t.pool.get(), "new" + std::to_string(i));
+    ASSERT_TRUE(t.Idle());
+    EXPECT_EQ(t.pool->TransitionMetrics().attempted - through.attempted, 5u);
+    EXPECT_EQ(t.hot->OwnedKeyCount(), 3u);
+    EXPECT_EQ(t.cold->OwnedKeyCount(), 5u);
+    EXPECT_EQ(t.pool->Rules().LeavingBytes(t.id), 0u);
+  }
+}
+
+// The same where the copy that is held, and the jobs behind it, are the watermark's own.
+// The worker, done with a copy whose placement was cleared, does not top the queue up
+// again (it went on copying keys that were about to be wiped), and the names committed
+// again are moved by new work only.
+TEST(PeerPoolStaleJobs, AClearDuringAWatermarkDrivenCopy) {
+  StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kWatermark, 16, 64);
+  for (int i = 0; i < 8; ++i) CommitKey(t.pool.get(), "k" + std::to_string(i));
+  ASSERT_TRUE(t.engine.WaitForHeld(1));
+  t.ClearThroughTheHeldCopy();
+  ASSERT_TRUE(t.Idle());
+  const TierTransitionMetrics through = t.pool->TransitionMetrics();
+  EXPECT_EQ(through.attempted, 1u) << "copies were made of keys the clear was wiping";
+  EXPECT_EQ(through.succeeded, 1u);
+  for (int i = 0; i < 8; ++i) CommitKey(t.pool.get(), "k" + std::to_string(i));
+  ASSERT_TRUE(t.Idle());
+  const TierTransitionMetrics after = t.pool->TransitionMetrics();
+  EXPECT_EQ(after.attempted - through.attempted, 5u);
+  EXPECT_EQ(t.hot->OwnedKeyCount(), 3u);
+  EXPECT_EQ(t.cold->OwnedKeyCount(), 5u);
+  EXPECT_EQ(after.dropped, 0u);
+  for (int i = 0; i < 8; ++i) EXPECT_EQ(t.told.Of("k" + std::to_string(i)), 0);
+}
+
+// A copy that is held through a clear and then FAILS: one attempt that failed, and that is
+// all.  It is not retried (the retry acted on the name committed again), it drops nothing
+// and nobody is told; the name committed again stays until it is asked to go.
+TEST(PeerPoolStaleJobs, ACopyThatFailsThroughAClearIsNotRetriedForTheNameCommittedAgain) {
+  StaleJobTiers<HeldThenFailingEngine> t(PoolOffloadTrigger::kOnEvict, 100, 400);
+  t.pool->SetEvictDemotionRetryBudgetForTest(std::chrono::seconds(5));
+  CommitClassed(t.pool.get(), "same", "p", 7);
+  ASSERT_EQ(t.Send("same", PoolEvictMode::kReclaim), PoolEvictOutcome::kDemotionQueued);
+  ASSERT_TRUE(t.engine.WaitForHeld(1));
+  t.ClearThroughTheHeldCopy();
+  t.engine.fail = false;
+  CommitClassed(t.pool.get(), "same", "p", 7);
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));  // longer than a retry's pause
+  ASSERT_TRUE(t.Idle());
+  const TierTransitionMetrics through = t.pool->TransitionMetrics();
+  EXPECT_EQ(through.attempted, 1u);
+  EXPECT_EQ(through.failed, 1u) << "the copy was tried and failed";
+  EXPECT_EQ(through.succeeded, 0u);
+  EXPECT_EQ(through.retried, 0u);
+  EXPECT_EQ(through.dropped, 0u);
+  EXPECT_EQ(t.told.Of("same"), 0);
+  EXPECT_TRUE(t.hot->Contains("same"));
+  EXPECT_FALSE(t.cold->Contains("same"));
+  EXPECT_EQ(t.Send("same", PoolEvictMode::kReclaim), PoolEvictOutcome::kDemotionQueued);
+  ASSERT_TRUE(t.Idle());
+  EXPECT_TRUE(t.cold->Contains("same"));
+  EXPECT_EQ(t.pool->TransitionMetrics().succeeded, 1u);
+}
+
+// The control: a retry for the SAME object still runs and lands, and one that runs out
+// still drops the copy and says so.
+TEST(PeerPoolStaleJobs, ARetryForTheSameObjectStillRuns) {
+  {
+    StaleJobTiers<FailingEngine> t(PoolOffloadTrigger::kOnEvict, 100, 400, /*failures=*/0);
+    CommitClassed(t.pool.get(), "a", "p", 7);
+    t.engine.FailNext(2);
+    ASSERT_EQ(t.Send("a", PoolEvictMode::kReclaim), PoolEvictOutcome::kDemotionQueued);
+    ASSERT_TRUE(t.Idle());
+    const TierTransitionMetrics moves = t.pool->TransitionMetrics();
+    EXPECT_TRUE(t.cold->Contains("a"));
+    EXPECT_FALSE(t.hot->Contains("a"));
+    EXPECT_EQ(moves.attempted, 3u);
+    EXPECT_EQ(moves.failed, 2u);
+    EXPECT_EQ(moves.retried, 2u);
+    EXPECT_EQ(moves.succeeded, 1u);
+    EXPECT_EQ(moves.dropped, 0u);
+    EXPECT_EQ(t.told.Of("a"), 0);
+  }
+  {
+    StaleJobTiers<FailingEngine> t(PoolOffloadTrigger::kOnEvict, 100, 400, /*failures=*/0);
+    t.pool->SetEvictDemotionRetryBudgetForTest(std::chrono::milliseconds(50));
+    CommitClassed(t.pool.get(), "b", "p", 7);
+    t.engine.FailNext(1000000);
+    ASSERT_EQ(t.Send("b", PoolEvictMode::kReclaim), PoolEvictOutcome::kDemotionQueued);
+    ASSERT_TRUE(t.Idle());
+    EXPECT_FALSE(t.hot->Contains("b"));
+    EXPECT_FALSE(t.cold->Contains("b"));
+    EXPECT_EQ(t.pool->TransitionMetrics().dropped, 1u);
+    EXPECT_EQ(t.told.Of("b"), 1);
+  }
+}
+
 }  // namespace
 }  // namespace mori::umbp
