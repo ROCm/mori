@@ -51,6 +51,13 @@ from . import lever2 as _lever2
 from ._vendor.tensor_shim import _run_compiled
 from .dispatch import Arena, Stage1SdmaPrepare, sched_lds_words
 from .stage2 import CDONE_STRIDE, MIN_SBM, WAVE, ArenaLayout, _align, build_combine
+from .telemetry import (
+    DEFAULT_TEL_RING,
+    AsyncTelemetryReporter,
+    CallTelemetry,
+    drain_ring_buffer,
+    tel_buffer_words,
+)
 from .weights import MegaMoeWeights
 
 #: GEMM1 tile loop changes of example 13's ``--tile-opt``, per sort block (rows per M tile)
@@ -278,7 +285,8 @@ class MegaMoeOp:
     # fmt: off
     def __init__(self, comm, *, experts: int, topk: int, hidden: int, inter: int, m_max: int,
                  expert_weights: MegaMoeWeights | None = None, swiglu_limit: float | None = None,
-                 send_slack: float = 4.0, _head_rows: int | None = None):
+                 send_slack: float = 4.0, telemetry: bool = False,
+                 telemetry_ring: int = DEFAULT_TEL_RING, _head_rows: int | None = None):
         # fmt: on
         """``m_max``: the most tokens a rank passes in one call, a power of two up to 32768 (the
         windows are sized for it; token indices are packed with ``log2(m_max)`` bits). ``expert_weights``: this
@@ -316,6 +324,13 @@ class MegaMoeOp:
         self.experts, self.epr, self.topk = experts, epr, topk
         self.hidden, self.inter = hidden, inter
         self.swiglu_limit = None if swiglu_limit is None else float(swiglu_limit)
+        self.telemetry_enabled = bool(telemetry)
+        self._tel_ring = int(telemetry_ring) if self.telemetry_enabled else 0
+        self._tel_ring_mask = (self._tel_ring - 1) if self.telemetry_enabled else 0
+        if self.telemetry_enabled:
+            tel_buffer_words(self._tel_ring)
+        self._tel_buf: torch.Tensor | None = None
+        self._tel_reporter: AsyncTelemetryReporter | None = None
         # Token indices are packed with ``log2(max_tok)`` bits; the windows hold at least 16 rows.
         self.m_max = m_max
         self.max_tok = max(16, m_max)
@@ -395,6 +410,7 @@ class MegaMoeOp:
             self._combine = build_combine(
                 layout=lay, rank=rank, hidden=hidden, topk=topk, quant="fp8_blockwise_1x32",
                 signal_mode="remote", p2p_fallback=True, opt=opt,
+                tel_ring_mask=self._tel_ring_mask,
             )
             # GEMM2 in GEMM1's tail: per-row-tile ready counters, zeroed by every call.
             # GEMM2's row tiles are over the rows this rank RECEIVES (a token with several experts here is
@@ -403,6 +419,11 @@ class MegaMoeOp:
             self.l2_state = torch.zeros(_lever2.l2_words(self.l2_bmx), **i32)
             self.hbar = torch.zeros(_fused.hbar_words(self.num_cu), **i32)
             self.stamps = torch.zeros(self.num_cu * _fused.STAMP_W, dtype=torch.int64, device=self.device)
+            if self.telemetry_enabled:
+                self._tel_buf = torch.zeros(
+                    tel_buffer_words(self._tel_ring), dtype=torch.int64, device=self.device
+                )
+                self._tel_buf[1] = self._tel_ring_mask
             self._tab = self._make_table()
             torch.cuda.synchronize()
             comm.barrier()
@@ -450,6 +471,7 @@ class MegaMoeOp:
             waves_per_eu_hint=2, b_cache_modifier=0, swiglu_limit=self.swiglu_limit or 0.0,
             num_cu=self.num_cu, ready_first=True, device_arm=True,
             l2_state=self.l2_state.data_ptr(), l2_bmx=self.l2_bmx,
+            tel_ring_mask=self._tel_ring_mask,
         )
         kw.update(_TILE_OPT)
         kw.update(_TILE_OPT_SBM[sbm])
@@ -462,7 +484,7 @@ class MegaMoeOp:
         return _gemm1.run_gemm1_sdma(
             t.out, self.window.view(torch.float8_e4m3fn), w.w1, w.w1_scale, t.tile_row_base,
             t.tile_input_base, t.sorted_expert_ids, t.num_valid, t.out_scale, prep.rowmap, t.nvm,
-            None, prep=prep, fuse=fuse, collect=True, **kw,
+            None, prep=prep, fuse=fuse, collect=True, tel_buf=self._tel_buf, **kw,
         )
 
     def _key(self, tokens: int) -> tuple[int, bool, bool]:
@@ -488,6 +510,7 @@ class MegaMoeOp:
         launch = _fused.compile_fused(
             info1, info2, _fused.kernel_of(self._combine), num_cu=self.num_cu,
             l2=dict(state=self.l2_state.data_ptr(), words=self.l2_state.numel()), rank=self.rank,
+            tel_ring_mask=self._tel_ring_mask,
         )
         b = self._builds[key] = _Build(launch, kw)
         return b
@@ -508,6 +531,7 @@ class MegaMoeOp:
             c_comb_inp=self.mem.ptr + self.off_comb, c_fin=self.combine_fin.data_ptr(),
             c_dev_comm=self.dev_comm.ptr, c_nblocks=self.comb_blocks, c_tokens=0,
             stamp=self.stamps.data_ptr(),
+            tel=self._tel_buf.data_ptr() if self._tel_buf is not None else 0,
         )
         return torch.tensor([int(vals[k]) for k in _fused.G2_TAB], dtype=torch.int64, device=self.device)
 
@@ -560,6 +584,8 @@ class MegaMoeOp:
             b.fused, *args1, *args2, fx.Int64(self.hbar.data_ptr()), fx.Int64(out_ptr | tokens << 48),
             fx.Stream(st.cuda_stream),
         )
+        if self._tel_reporter is not None:
+            self._tel_reporter.maybe_snapshot(st)
         return out_view
 
     def _sort_block_m(self, tokens: int) -> int:
@@ -602,6 +628,29 @@ class MegaMoeOp:
         if reset:
             self.pf_counters.zero_()
         return {"p2p_rows": rows, "misplaced_rows": bad}
+
+    def attach_telemetry_reporter(self, **kwargs) -> AsyncTelemetryReporter:
+        """Create, attach, and return an :class:`AsyncTelemetryReporter` for this instance.
+
+        When attached, each call schedules a non-blocking D2H snapshot on a dedicated side stream
+        (skipped during CUDA graph capture or while a previous snapshot is still in flight)."""
+        if not self.telemetry_enabled or self._tel_buf is None:
+            raise RuntimeError("telemetry is disabled: construct MegaMoeOp(..., telemetry=True)")
+        if self._tel_reporter is not None:
+            self._tel_reporter.stop()
+        self._tel_reporter = AsyncTelemetryReporter(
+            self._tel_buf, rank=self.rank, world_size=self.world_size, **kwargs
+        )
+        return self._tel_reporter
+
+    def read_telemetry(self, last_seq: int = 0) -> tuple[list[CallTelemetry], int]:
+        """Synchronously drain newly committed telemetry records (for tests or diagnostics)."""
+        if not self.telemetry_enabled or self._tel_buf is None:
+            raise RuntimeError("telemetry is disabled: construct MegaMoeOp(..., telemetry=True)")
+        torch.cuda.synchronize(self.device)
+        return drain_ring_buffer(
+            self._tel_buf.cpu(), last_seq, rank=self.rank, world_size=self.world_size
+        )
 
     # --- checks and lifetime --------------------------------------------------------------------
 
@@ -680,6 +729,9 @@ class MegaMoeOp:
         if self._closed:
             return
         self._closed = True
+        if self._tel_reporter is not None:
+            self._tel_reporter.stop()
+            self._tel_reporter = None
         self._builds.clear()
         if self.prep is not None:
             self.prep.close()

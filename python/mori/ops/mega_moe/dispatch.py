@@ -1300,6 +1300,8 @@ def layout_phase(
     arg_ldone,
     device_arm=False,
     ph=None,
+    tel_ring_mask=0,
+    arg_tel=None,
 ):
     """The receiver's layout, as code any resident kernel can run: ``nb`` blocks (this one is
     ``lbid``) of ``tpb`` threads, with ``L`` the LDS address of ``layout_lds_words`` words.
@@ -1364,14 +1366,45 @@ def layout_phase(
     # Wave 0 polls the flags (relaxed: the load is system-scope anyway) and runs the block's ONE acquire
     # (``buffer_inv sc0 sc1``, a whole-L2 invalidate), waits for it, then the block barrier: the CU's L1 and the
     # XCD's L2 serve every wave of the block, so an acquire per wave only multiplied the invalidates.
-    if tid < fx.Int32(64):
-        if tid < fx.Int32(npes):
-            comm_ops.spin_until_ge_i32_system(
-                win + fx.Int64(OFF_FLAGS) + fx.Int64(tid) * fx.Int64(4),
-                expected[fx.Int32(npes) + tid],
-            )
-        comm_ops.fence_system_acquire()
-        rocdl.s_waitcnt(vmcnt=0)
+    if const_expr(tel_ring_mask > 0):
+        from .telemetry import TEL_HDR, TEL_T_FLAG0, TEL_T_LAYOUT_WAIT, TEL_WORDS
+        if lbid == fx.Int32(0):
+            tel_ = ptr_buf_tensor(arg_tel, fx.Int64)
+            tb_ = fx.Int32(TEL_HDR) + fx.Int32(tel_[fx.Int32(0)] & fx.Int64(tel_ring_mask)) * fx.Int32(TEL_WORDS)
+            if tid == fx.Int32(0):
+                tel_[tb_ + fx.Int32(TEL_T_LAYOUT_WAIT)] = memrealtime()
+            # One independent wavefront per peer (tpb == 512 -> 8 waves) so a slow peer
+            # does not hold fast peers' lanes in SIMT lockstep before they stamp.
+            p_wave = tid // fx.Int32(64)
+            p_lane = tid % fx.Int32(64)
+            if (p_wave < fx.Int32(npes)) & (p_lane == fx.Int32(0)):
+                comm_ops.spin_until_ge_i32_system(
+                    win + fx.Int64(OFF_FLAGS) + fx.Int64(p_wave) * fx.Int64(4),
+                    expected[fx.Int32(npes) + p_wave],
+                )
+                tel_[tb_ + fx.Int32(TEL_T_FLAG0) + p_wave] = memrealtime()
+            fx.barrier()
+            if tid < fx.Int32(64):
+                comm_ops.fence_system_acquire()
+                rocdl.s_waitcnt(vmcnt=0)
+        else:
+            if tid < fx.Int32(64):
+                if tid < fx.Int32(npes):
+                    comm_ops.spin_until_ge_i32_system(
+                        win + fx.Int64(OFF_FLAGS) + fx.Int64(tid) * fx.Int64(4),
+                        expected[fx.Int32(npes) + tid],
+                    )
+                comm_ops.fence_system_acquire()
+                rocdl.s_waitcnt(vmcnt=0)
+    else:
+        if tid < fx.Int32(64):
+            if tid < fx.Int32(npes):
+                comm_ops.spin_until_ge_i32_system(
+                    win + fx.Int64(OFF_FLAGS) + fx.Int64(tid) * fx.Int64(4),
+                    expected[fx.Int32(npes) + tid],
+                )
+            comm_ops.fence_system_acquire()
+            rocdl.s_waitcnt(vmcnt=0)
     fx.barrier()
     if const_expr(ph is not None):  # F5 (trace): the caller's phase stamp, routes seen
         ph(6)

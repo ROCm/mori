@@ -241,7 +241,7 @@ def compile_gemm1_sdma(
     hoist_prologue: bool = False, kpipe: int = 0, kunroll: int = 1, xcd_order: bool = False,
     xcd_steal: int = 1, fin_off: bool = False, sa_pack: bool = False, a_dbuf: int = 0,
     epi_remat: int = 0, device_arm: bool = False, ph_addr: int = 0, l2_state: int = 0, l2_bmx: int = 0,
-    short_rows: int = 0, mid_rows: int = 0,
+    short_rows: int = 0, mid_rows: int = 0, tel_ring_mask: int = 0,
 ):
     # fmt: on
     """Persistent GEMM1, one workgroup per CU, flat (m tile, n tile) work item per step.
@@ -421,6 +421,7 @@ def compile_gemm1_sdma(
     if kpipe not in (0, 1):
         raise ValueError("kpipe: 0 / 1")
     SHORT = int(short_rows)
+    TEL_MASK = int(tel_ring_mask)
     if SHORT and not (SHORT in (32, 64) and SHORT < sort_block_m and xcd_order and gate_arena is not None):
         raise ValueError("short_rows: 32 or 64 below sort_block_m, with xcd_order and gate_arena")
     MID = int(mid_rows)
@@ -522,7 +523,8 @@ def compile_gemm1_sdma(
                       + ("_da1" if device_arm else "")
                       + ("_ph" if ph_addr else "")
                       + ("_l2" if l2_state else "")
-                      + (f"_sh{SHORT}" if SHORT else "") + (f"m{MID}" if MID else ""),
+                      + (f"_sh{SHORT}" if SHORT else "") + (f"m{MID}" if MID else "")
+                      + (f"_tel{TEL_MASK}" if TEL_MASK else ""),
                  known_block_size=[total_threads, 1, 1])
     def kernel(
         out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_w: fx.Tensor, tile_row_base: fx.Tensor,
@@ -547,6 +549,7 @@ def compile_gemm1_sdma(
         _ = SAPACK_KEY
         _ = ADBUF_KEY
         _ = ER_KEY
+        _ = TEL_MASK
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         if const_expr(hoist_prologue):
             _ = HOIST_KEY
@@ -661,6 +664,12 @@ def compile_gemm1_sdma(
 
         ph(0)
         stamp(trace_buf, fx.Int32(0))
+        if const_expr(TEL_MASK > 0):
+            from .telemetry import TEL_HDR, TEL_T_START, TEL_WORDS
+            if (bid == fx.Int32(1)) & (tid == fx.Int32(0)):
+                tel_ = ptr_buf_tensor(arg_trace, fx.Int64)
+                tb_ = fx.Int32(TEL_HDR) + fx.Int32(tel_[fx.Int32(0)] & fx.Int64(TEL_MASK)) * fx.Int32(TEL_WORDS)
+                tel_[tb_ + fx.Int32(TEL_T_START)] = memrealtime()
         if const_expr(gate_npes):
             import mori.cco.device.flydsl as cco
 
@@ -897,8 +906,26 @@ def compile_gemm1_sdma(
                     signal_done=ready_first,
                     arg_ldone=fx.Int64(arg_sched) + fx.Int64(SCH_LDONE * 4),
                     device_arm=device_arm, ph=ph,
+                    tel_ring_mask=TEL_MASK, arg_tel=arg_trace,
                 )
                 stamp(trace_buf, fx.Int32(1))
+                if const_expr(TEL_MASK > 0):
+                    from .telemetry import (
+                        TEL_HDR, TEL_NUM_VALID, TEL_T_G1_START, TEL_TOKENS,
+                        TEL_WORDS, TEL_XCD_C0, TEL_XCD_T0,
+                    )
+                    if (bid >= fx.Int32(1)) & (bid <= fx.Int32(8)) & (tid == fx.Int32(0)):
+                        t_g1 = memrealtime()
+                        c_g1 = memtime()
+                        tel_ = ptr_buf_tensor(arg_trace, fx.Int64)
+                        tb_ = fx.Int32(TEL_HDR) + fx.Int32(tel_[fx.Int32(0)] & fx.Int64(TEL_MASK)) * fx.Int32(TEL_WORDS)
+                        xcd_ = bid & fx.Int32(7)
+                        tel_[tb_ + fx.Int32(TEL_XCD_T0) + xcd_] = t_g1
+                        tel_[tb_ + fx.Int32(TEL_XCD_C0) + xcd_] = c_g1
+                        if bid == fx.Int32(1):
+                            tel_[tb_ + fx.Int32(TEL_T_G1_START)] = t_g1
+                            tel_[tb_ + fx.Int32(TEL_NUM_VALID)] = fx.Int64(ptr_buf_tensor(arg_nv, fx.Int32)[fx.Int32(0)])
+                            tel_[tb_ + fx.Int32(TEL_TOKENS)] = fx.Int64(p_tokens)
                 ph(1)
                 if const_expr(L2_STATE):
                     # lever 2: the row-tile table of this call's layout (acquired above), no tile pending yet
@@ -1394,7 +1421,7 @@ def compile_gemm1_sdma(
 
 def run_gemm1_sdma(out, window, w, scale_w, tile_row_base, tile_input_base, expert_ids,
                    num_valid, out_scale, rowmap, nvm, stream, prep=None, trace=None, fuse=None,
-                   collect=False, **kwargs):
+                   collect=False, tel_buf=None, **kwargs):
     """``window`` is ``[S | R]`` as fp8 ``[2 * n_rows, row_bytes]``; the others are the
     operator's stage1 tensors (``op._Stage1Tables``).
 
@@ -1439,6 +1466,8 @@ def run_gemm1_sdma(out, window, w, scale_w, tile_row_base, tile_input_base, expe
     if pz is not None:
         pre = dict(fuse_prepare=True, prep_trace=bool(prep.trace), prep_split=int(prep.split),
                    prep_unroll=int(prep.unroll))
+    if trace is not None and tel_buf is not None:
+        raise ValueError('cannot enable trace and telemetry simultaneously')
     launch = compile_gemm1_sdma(
         row_bytes=int(window.shape[1]), source_rows=int(window.shape[0]), trace=trace is not None,
         **pre, **gate, **kwargs,
@@ -1454,7 +1483,7 @@ def run_gemm1_sdma(out, window, w, scale_w, tile_row_base, tile_input_base, expe
     args = [out, window, w, scale_w, tile_row_base, tile_input_base, expert_ids, num_valid,
             out_scale, rowmap, fx.Int32(nvm), fx.Int64(dev_comm), fx.Int64(win), fx.Int64(sig_base),
             fx.Int64(expected), fx.Int64(win_handle), fx.Int64(cnt),
-            fx.Int64(trace.data_ptr() if trace is not None else 0), *fuse_ptrs]
+            fx.Int64(trace.data_ptr() if trace is not None else (tel_buf.data_ptr() if tel_buf is not None else 0)), *fuse_ptrs]
     if collect:  # F3: the single launch takes this build's kernel and these arguments
         return dict(BUILT[id(launch)]), args
     _run_compiled(launch, *args, stream)

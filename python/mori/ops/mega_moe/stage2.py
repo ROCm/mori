@@ -301,6 +301,7 @@ def build_combine(
     signal_mode="remote",
     p2p_fallback=False,
     opt=False,
+    tel_ring_mask=0,
 ):
     """Kernel 3: finish the transfer and reduce.
 
@@ -323,6 +324,7 @@ def build_combine(
     import mori.cco.device.flydsl as cco
 
     P6S = bool(opt)
+    TEL_MASK = int(tel_ring_mask)
     if hidden % 8:
         raise ValueError(f"hidden must be a multiple of 8, got {hidden}")
     quant_fp8 = quant == "fp8_blockwise_1x32"
@@ -341,11 +343,11 @@ def build_combine(
 
     # fmt: off
     @flyc.kernel(name=f"mega_combine_p{npes}_s{layout.send_rows}r{layout.recv_rows}_h{hidden}_k{topk}_{quant}_{signal_mode}"
-                 f"_f{int(p2p_fallback)}_r{rank}{'_p6s' if P6S else ''}",
+                 f"_f{int(p2p_fallback)}_r{rank}{'_p6s' if P6S else ''}{f'_tel{TEL_MASK}' if TEL_MASK else ''}",
                  known_block_size=[BLOCK, 1, 1])
     def combine(win: fx.Int64, arg_inv: fx.Int64, arg_out: fx.Int64, arg_comb_inp: fx.Int64,
         arg_fin: fx.Int64, arg_dev_comm: fx.Int64,
-        i32_nblocks: fx.Int32, i32_tokens: fx.Int32):
+        i32_nblocks: fx.Int32, i32_tokens: fx.Int32, arg_tel: fx.Int64):
     # fmt: on
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -358,22 +360,65 @@ def build_combine(
         flags_base = fx.Int64(w.lsa_ptr(rank, layout.off_flags))
 
         # A. the peers' data has landed
-        if tid < fx.Int32(npes):
-            if tid != fx.Int32(rank):
-                # The flag is the call number (and, under "quiet", data-readiness too).
-                comm_ops.spin_until_ge_i32_system(
-                    flags_base + fx.Int64(tid) * fx.Int64(4), phase, acquire=True
-                )
-                if const_expr(signal_mode == "remote"):
-                    # The sender did not drain its queue; its copy engine bumps
-                    # this counter once per call when the last put lands. One
-                    # signal per (src, queue) per call, so the running total is
-                    # the call number.
-                    # (the slot's low 32 bits against the i32 call number, wrap-safe)
-                    comm_ops.spin_until_signal_i32(
-                        fx.Int64(cco.DevComm(arg_dev_comm).sdma().signal_slot(tid, 0)), phase
-                    )
+        if const_expr(TEL_MASK > 0):
+            from .dispatch import memrealtime
+            from .telemetry import (
+                TEL_HDR, TEL_SEQ, TEL_T_COMB_WAIT, TEL_T_END,
+                TEL_T_RET_FLAG0, TEL_T_RET_SIG0, TEL_WORDS,
+            )
+            if bid == fx.Int32(0):
+                tel_ = ptr_buf_tensor(arg_tel, fx.Int64)
+                tb_ = fx.Int32(TEL_HDR) + fx.Int32(tel_[fx.Int32(0)] & fx.Int64(TEL_MASK)) * fx.Int32(TEL_WORDS)
+                if tid == fx.Int32(0):
+                    tel_[tb_ + fx.Int32(TEL_T_COMB_WAIT)] = memrealtime()
+                if (tid < fx.Int32(npes)) & (tid != fx.Int32(rank)):
+                    # Single-wave poll-and-stamp loop so each peer stamps immediately on
+                    # arrival without waiting for slower peers in the same wavefront.
+                    f_addr = flags_base + fx.Int64(tid) * fx.Int64(4)
+                    s_addr = fx.Int64(cco.DevComm(arg_dev_comm).sdma().signal_slot(tid, 0))
+                    f_done = fx.Int32(0)
+                    s_done = fx.Int32(0) if const_expr(signal_mode == "remote") else fx.Int32(1)
+                    while (f_done == fx.Int32(0)) | (s_done == fx.Int32(0)):
+                        if f_done == fx.Int32(0):
+                            fv = fx.Int32(comm_ops.load_i32_global_system(f_addr))
+                            if (fv - phase) >= fx.Int32(0):
+                                tel_[tb_ + fx.Int32(TEL_T_RET_FLAG0) + tid] = memrealtime()
+                                f_done = fx.Int32(1)
+                        if const_expr(signal_mode == "remote"):
+                            if (f_done != fx.Int32(0)) & (s_done == fx.Int32(0)):
+                                sv = fx.Int32(comm_ops.load_i64_acquire(s_addr))
+                                if (sv - phase) >= fx.Int32(0):
+                                    tel_[tb_ + fx.Int32(TEL_T_RET_SIG0) + tid] = memrealtime()
+                                    s_done = fx.Int32(1)
                     comm_ops.fence_system_acquire()
+            else:
+                if tid < fx.Int32(npes):
+                    if tid != fx.Int32(rank):
+                        comm_ops.spin_until_ge_i32_system(
+                            flags_base + fx.Int64(tid) * fx.Int64(4), phase, acquire=True
+                        )
+                        if const_expr(signal_mode == "remote"):
+                            comm_ops.spin_until_signal_i32(
+                                fx.Int64(cco.DevComm(arg_dev_comm).sdma().signal_slot(tid, 0)), phase
+                            )
+                            comm_ops.fence_system_acquire()
+        else:
+            if tid < fx.Int32(npes):
+                if tid != fx.Int32(rank):
+                    # The flag is the call number (and, under "quiet", data-readiness too).
+                    comm_ops.spin_until_ge_i32_system(
+                        flags_base + fx.Int64(tid) * fx.Int64(4), phase, acquire=True
+                    )
+                    if const_expr(signal_mode == "remote"):
+                        # The sender did not drain its queue; its copy engine bumps
+                        # this counter once per call when the last put lands. One
+                        # signal per (src, queue) per call, so the running total is
+                        # the call number.
+                        # (the slot's low 32 bits against the i32 call number, wrap-safe)
+                        comm_ops.spin_until_signal_i32(
+                            fx.Int64(cco.DevComm(arg_dev_comm).sdma().signal_slot(tid, 0)), phase
+                        )
+                        comm_ops.fence_system_acquire()
         fx.barrier()
 
         inv_buf = ptr_buf_tensor(arg_inv, fx.Int32)
@@ -508,8 +553,17 @@ def build_combine(
                         if peer != rank:
                             done_addr[peer] = fx.Int64(w.lsa_ptr(peer, layout.off_done)) + fx.Int64(rank * 4)
                 comm_ops.fence_agent_acquire()
+                if const_expr(TEL_MASK > 0):
+                    tel_ = ptr_buf_tensor(arg_tel, fx.Int64)
+                    seq_ = fx.Int64(tel_[fx.Int32(0)])
+                    tb_ = fx.Int32(TEL_HDR) + fx.Int32(seq_ & fx.Int64(TEL_MASK)) * fx.Int32(TEL_WORDS)
+                    tel_[tb_ + fx.Int32(TEL_T_END)] = memrealtime()
                 buffer_store(phase, rsrc_counter, 0)
                 comm_ops.fence_system_release()
+                if const_expr(TEL_MASK > 0):
+                    next_seq_ = seq_ + fx.Int64(1)
+                    tel_[tb_ + fx.Int32(TEL_SEQ)] = next_seq_
+                    tel_[fx.Int32(0)] = next_seq_
                 for peer in range_constexpr(npes):
                     if peer != rank:
                         if const_expr(P6S):
@@ -527,7 +581,7 @@ def build_combine(
         i32_nblocks: fx.Int32, i32_tokens: fx.Int32, stream: fx.Stream):
     # fmt: on
         combine(win, arg_inv, arg_out, arg_comb_inp, arg_fin, arg_dev_comm,
-                i32_nblocks, i32_tokens).launch(
+                i32_nblocks, i32_tokens, fx.Int64(0)).launch(
             grid=(i32_nblocks, 1, 1), block=(BLOCK, 1, 1), stream=stream)
 
     return launch

@@ -67,7 +67,7 @@ from ._vendor.tensor_shim import ptr_buf_tensor
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 
-from .dispatch import BAR_GROUP, BAR_STRIDE, memrealtime, tree_barrier
+from .dispatch import BAR_GROUP, BAR_STRIDE, memrealtime, memtime, tree_barrier
 
 #: the int64 table GEMM2 and the combine read their scalars from (``g2_tab``), in this order
 G2_TAB = (
@@ -94,6 +94,7 @@ G2_TAB = (
     "c_nblocks",
     "c_tokens",
     "stamp",
+    "tel",
 )
 
 #: stamps per workgroup (int64): stage1 phase end, GEMM2 phase start, GEMM2 phase end, handoff B passed; a ``land``
@@ -204,6 +205,7 @@ def compile_fused(
     comb_block=256,
     land=None,
     stage1_only=False,
+    tel_ring_mask=0,
 ):
     """``g1`` / ``g2``: ``gemm1.BUILT[...]`` / ``gemm2.BUILT[...]`` of the lever-2 phase builds;
     ``combine``: the combine's kernel function (``kernel_of(MegaMoeOp._combine)``); ``l2`` = dict(state=,
@@ -218,6 +220,7 @@ def compile_fused(
         )
     HB_OFF = hbar_b_off(num_cu)  # a scalar of the JIT key: handoff B's counters
     S1_ONLY = int(bool(stage1_only))
+    TEL_MASK = int(tel_ring_mask)
     assert not (S1_ONLY and land), "stage1_only has no landing / combine stamps"
     # scalars (in the JIT key), not a tuple
     LAND_ON = int(land is not None)
@@ -269,6 +272,7 @@ def compile_fused(
     # fmt: off
     @flyc.kernel(name=f"mega_moe_fused_c{num_cu}" + ("_nohandoffb" if skip_handoff_b else "") + ("_land" if land else "")
                       + ("_s1only" if S1_ONLY else "")
+                      + (f"_tel{TEL_MASK}" if TEL_MASK else "")
                       + ("" if rank is None else f"_r{rank}"),  # one dump per rank
                  known_block_size=[512, 1, 1])
     def fused(
@@ -290,6 +294,7 @@ def compile_fused(
         _ = COMB_KEY
         _ = S1_ONLY
         _ = L2_WORDS
+        _ = TEL_MASK
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         alloc_ = fx.SharedAllocator()
@@ -322,6 +327,15 @@ def compile_fused(
         if tid == fx.Int32(0):
             st[bid * fx.Int32(SW)] = t_in
             st[bid * fx.Int32(SW) + fx.Int32(1)] = t_out
+        if const_expr(TEL_MASK > 0):
+            from .telemetry import (
+                TEL_HDR, TEL_T_G2_END, TEL_T_G2_START, TEL_T_HANDOFF_B,
+                TEL_WORDS, TEL_XCD_C1, TEL_XCD_T1,
+            )
+            if (bid == fx.Int32(1)) & (tid == fx.Int32(0)):
+                tel_ = ptr_buf_tensor(tv("tel"), fx.Int64)
+                tb_ = fx.Int32(TEL_HDR) + fx.Int32(tel_[fx.Int32(0)] & fx.Int64(TEL_MASK)) * fx.Int32(TEL_WORDS)
+                tel_[tb_ + fx.Int32(TEL_T_G2_START)] = t_out
         # this call's output buffer and token count, for the combine after handoff B
         if (tid == fx.Int32(0)) & (bid == fx.Int32(0)):
             tab[fx.Int32(G2_TAB.index("c_out"))] = fx.Int64(g2_out) & fx.Int64((1 << 48) - 1)
@@ -337,6 +351,16 @@ def compile_fused(
         t_g2 = memrealtime()
         if tid == fx.Int32(0):
             st[bid * fx.Int32(SW) + fx.Int32(2)] = t_g2
+        if const_expr(TEL_MASK > 0):
+            if (bid >= fx.Int32(1)) & (bid <= fx.Int32(8)) & (tid == fx.Int32(0)):
+                c_g2 = memtime()
+                tel_ = ptr_buf_tensor(tv("tel"), fx.Int64)
+                tb_ = fx.Int32(TEL_HDR) + fx.Int32(tel_[fx.Int32(0)] & fx.Int64(TEL_MASK)) * fx.Int32(TEL_WORDS)
+                xcd_ = bid & fx.Int32(7)
+                tel_[tb_ + fx.Int32(TEL_XCD_T1) + xcd_] = t_g2
+                tel_[tb_ + fx.Int32(TEL_XCD_C1) + xcd_] = c_g2
+                if bid == fx.Int32(1):
+                    tel_[tb_ + fx.Int32(TEL_T_G2_END)] = t_g2
         # handoff B: GEMM2's rows and inv entries of every workgroup, then the combine (two blocks per WG)
         if const_expr(not skip_handoff_b):
             tree_barrier(fx.Int64(arg_hbar) + fx.Int64(HB_OFF), fx.Int32(num_cu), tid, bid, release=True,
@@ -346,6 +370,11 @@ def compile_fused(
         t_b = memrealtime()
         if tid == fx.Int32(0):
             st[bid * fx.Int32(SW) + fx.Int32(3)] = t_b
+        if const_expr(TEL_MASK > 0):
+            if (bid == fx.Int32(1)) & (tid == fx.Int32(0)):
+                tel_ = ptr_buf_tensor(tv("tel"), fx.Int64)
+                tb_ = fx.Int32(TEL_HDR) + fx.Int32(tel_[fx.Int32(0)] & fx.Int64(TEL_MASK)) * fx.Int32(TEL_WORDS)
+                tel_[tb_ + fx.Int32(TEL_T_HANDOFF_B)] = t_b
         # every producer and consumer of lever 2 is past handoff B; the next call starts from zeros (plain stores,
         # written back by the launch's end)
         li_ = fx.Int32(bid) * fx.Int32(512) + fx.Int32(tid)
@@ -385,9 +414,11 @@ def compile_fused(
                     slot = (ivb + (j_ // fx.Int32(LAND_TOPK)) * nbk) * fx.Int32(LAND_TOPK) + j_ % fx.Int32(LAND_TOPK)
                     _st_i32(fx.Int64(INV_SNAP), slot, global_typed_ptr(inv_g, T.i32)[slot])
         if const_expr(not S1_ONLY):
+            c_tel = tv("tel") if TEL_MASK > 0 else fx.Int64(0)
             _phase_remap(combine, vtid, vbid, win=tv("c_win"), arg_inv=tv("c_inv"), arg_out=tv("c_out"),
                          arg_comb_inp=tv("c_comb_inp"), arg_fin=tv("c_fin"), arg_dev_comm=tv("c_dev_comm"),
-                         i32_nblocks=fx.Int32(tv("c_nblocks")), i32_tokens=fx.Int32(tv("c_tokens")))
+                         i32_nblocks=fx.Int32(tv("c_nblocks")), i32_tokens=fx.Int32(tv("c_tokens")),
+                         arg_tel=c_tel)
         if const_expr(LAND_ON):
             fx.barrier()
             t_c = memrealtime()

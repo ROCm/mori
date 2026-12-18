@@ -25,13 +25,43 @@
 # FlyDSL and resolves on first access, as in mori.ops.gemm_ar.
 import importlib
 
+from .eplb_straggler import (
+    GpuStragglerRecorder,
+    SchedulerStragglerInput,
+    StragglerMetrics,
+)
+from .telemetry import (
+    AsyncTelemetryReporter,
+    CallTelemetry,
+    DetectorConfig,
+    JsonlSink,
+    RankDiagnosis,
+    StragglerDetector,
+    StragglerKind,
+    StragglerReport,
+)
 from .weights import MegaMoeWeights, preshuffle_weights
 
 _LAZY = {
     "MegaMoeOp": "op",
 }
 
-__all__ = ["MegaMoeOp", "MegaMoeWeights", "preshuffle_weights"]
+__all__ = [
+    "AsyncTelemetryReporter",
+    "CallTelemetry",
+    "DetectorConfig",
+    "GpuStragglerRecorder",
+    "SchedulerStragglerInput",
+    "StragglerMetrics",
+    "JsonlSink",
+    "MegaMoeOp",
+    "MegaMoeWeights",
+    "RankDiagnosis",
+    "StragglerDetector",
+    "StragglerKind",
+    "StragglerReport",
+    "preshuffle_weights",
+]
 
 
 def __getattr__(name: str):
