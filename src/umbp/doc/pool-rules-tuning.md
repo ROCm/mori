@@ -191,39 +191,64 @@ to cut, and the result says the store is too small rather than offer that as a r
 The caller decides whether to apply them. The existing `autotune.tune()` and
 the settings service keep their current behavior.
 
-![The optimizer compares four policies and selects class B for an 8 TB daily write limit](../../../docs/assets/umbp-unified-optimizer.png)
+![The optimizer combines choices per class, checks estimate intervals and ranks feasible policies. Disabling B wins with a write cap. Adding a fill cap makes disabling A the winner.](../../../docs/assets/umbp-unified-optimizer.png)
 
-In this synthetic example the current policy would write 8.640 TB today.
-Stopping demotion to SSD for class B alone brings projected writes down to
-7.786 TB and preserves 13.1 MB/s of cache reads. Stopping demotion for A
-instead saves more writes but gives up another 2 MB/s of reads.
+In this synthetic example, A is `state.20` and B is `state.30`. Both classes
+start with demotion to SSD enabled. The first 1,000 seconds account for
+100 GB of writes, leaving 85,400 seconds in the day. Stopping B's demotions
+saves an estimated 10 MB/s for the remaining time. This gives a projection
+of 7.786 TB instead of 8.640 TB, with 13.1 MB/s of estimated cache reads.
 
 ```python
 from mori.umbp_tuning import optimize
 
 # The example profile starts at the beginning of the accounting day.
-result = optimize.tune(
-    samples,
-    protect=("umbp.state.1",),
-    controls=("demote",),
-    facts={
-        "umbp.ssd_write_budget_tb_per_day": 8.0,
-        "umbp.ssd_write_spent_bytes": 0,
-    },
-)
-decision = result["why"]["decision"]
-print(decision["outcome"], result["values"], decision["search"])
+facts = {
+    "umbp.ssd_write_budget_tb_per_day": 8.0,
+    "umbp.ssd_write_spent_bytes": 0,
+}
+fill_cap = {
+    "metric": "ssd_fill",
+    "scope": ("node", "store"),
+    "at_most": 0.40,
+    "unit": optimize.SHARE,
+}
+for limits in ([], [fill_cap]):
+    result = optimize.tune(
+        samples, protect=("umbp.state.1",), controls=("demote",),
+        facts=facts, limits=limits,
+    )
+    decision = result["why"]["decision"]
+    print(decision["outcome"], result["values"], decision["score"])
 ```
 
-1. Build a complete policy by combining one choice per class, including
-   keeping its current rule. The available controls are `weight`, `retain_s`,
-   `demote` and `admit`. The example varies only demotion.
-2. Check every limit using the conservative end of its estimate. An upper
-   bound on writes must hold even at the high estimate. Missing evidence
-   can leave a limit unresolved.
-3. Rank feasible policies by the weighted sum of their scaled objectives.
-   The default objective awards one point per estimated MB/s read from
-   cache. Ties favor the current policy, then fewer changes.
+With the write cap alone, the solver returns `{"umbp.state.30.demote": False}`.
+Adding the fill cap rules out that policy because it leaves the SSD 45% full.
+Disabling demotion for A alone leaves 35% occupied and scores 11.1, beating
+the 9.1 points from disabling demotion for both classes.
+
+**Candidates.** `actions()` offers each class its current rule and any
+supported restrictions. In this profile each editable class has seven
+choices. It can keep its rule, raise its eviction weight to 16, shorten
+retention to 32, 64 or 128 seconds, stop demotion, or stop admission.
+Restricting the controls to `demote` cuts the search from 49 policies to
+four. `shared_actions()` intersects choices across stores and removes any
+change a target cannot honor.
+
+**Limits.** Estimate each requested metric for the complete policy at its
+node, device or cluster scope. For an interval `[L, H]` and a cap `b`, the
+policy passes if `H <= b` and fails if `L > b`. For a floor, it passes if
+`L >= b` and fails if `H < b`. Otherwise the limit is unresolved. Missing
+estimates and proxies cannot certify a limit. An open upper bound cannot
+prove a cap is met or a floor is violated.
+
+**Score.** For each objective, compute `weight * direction * value / scale`
+with direction +1 to maximize or −1 to minimize. Sum these terms and choose
+the highest score among evaluated policies that pass every limit. The
+default objective awards one point per estimated MB/s read from cache. The
+objective weight is separate from the class eviction weight. If the current
+policy's score is unknown, the solver withholds a recommendation. Ties
+favor the current policy, then fewer changed settings and milder changes.
 
 By default the solver checks every combination up to 20,000 policies.
 Above that it uses a bounded beam search. Check `decision["search"]` for the
