@@ -4751,5 +4751,346 @@ TEST(PeerPoolStaleJobs, ARetryForTheSameObjectStillRuns) {
   }
 }
 
+// ---- What a weighted eviction pass counts (review of 2026-12-18) ----
+//
+// A pass frees what its medium has over the low watermark when it starts.  Keys that are
+// on their way out already count towards that, whoever sent them; these cases are other
+// callers acting while the pass waits (in a ranking, in a fetch of the medium's order),
+// and marks that say less or more than the medium does.
+
+// A page backend whose first fetch of its eviction order waits: the pass has counted and
+// is inside its fetch when another caller acts.
+class HeldOrderBackend final : public PageBackend {
+ public:
+  using PageBackend::PageBackend;
+  std::atomic<bool> held{false}, release{false};
+  std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override {
+    if (!held.exchange(true)) EXPECT_TRUE(WaitUntil([&] { return release.load(); }));
+    return PageBackend::EvictionCandidates(max_count);
+  }
+};
+
+// 94 keys on a hot tier of 100 pages (watermarks 0.9 and 0.8: 14 pages to free) over a
+// cold one, every key ageing at 2; the copies wait for engine.Release().  `plain`: the last
+// six keys have no class.  `tier_below`: without one the hot tier is the only medium.
+struct WeightedHot {
+  GatedEngine engine;
+  BackendRegistry registry;
+  HeldOrderBackend* hot = nullptr;
+  MediumBackend* cold = nullptr;
+  std::unique_ptr<PeerPool> pool;
+  uint32_t id = 0;
+  explicit WeightedHot(bool plain = false, bool tier_below = true) {
+    PageBackend::OwnershipConfig ownership;
+    ownership.buffer_sizes = {100 * kHostPage};
+    auto backend = std::make_unique<HeldOrderBackend>(TierType::DRAM, kHostPage, ownership,
+                                                      kNoExpiry, kNoExpiry);
+    hot = backend.get();
+    EXPECT_TRUE(hot->Init(&engine));
+    EXPECT_TRUE(registry.Register(tier_below ? "hot" : "dram", std::move(backend)));
+    if (tier_below) {
+      RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 400);
+      cold = registry.Get("cold");
+      auto compiled =
+          LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+      EXPECT_TRUE(compiled.ok()) << compiled.error;
+      pool =
+          std::make_unique<PeerPool>(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+    } else {
+      pool = std::make_unique<PeerPool>(&registry, MakeSingleBackendPolicy(), &engine);
+    }
+    id = registry.BackendId(hot);
+    EXPECT_TRUE(pool->Rules().SetTableJson("p", R"({"default":{"weight":2}})"));
+    for (int i = 0; i < 94; ++i) {
+      if (plain && i >= 88) {
+        CommitKey(pool.get(), Key(i));
+      } else {
+        CommitClassed(pool.get(), Key(i), "p", 7);
+      }
+    }
+  }
+  static std::string Key(int i) { return "k" + std::to_string(i); }
+  // Another caller sends keys [from, to) down, with or without a size.
+  std::vector<std::string> Send(int from, int to, bool sized = true) {
+    std::vector<PoolEvictRequest> demand;
+    std::vector<std::string> names;
+    for (int i = from; i < to; ++i) {
+      names.push_back(Key(i));
+      demand.push_back({names.back(), TierType::DRAM, id, sized ? kHostPage : uint64_t{0}});
+    }
+    for (const auto& result : pool->Evict(demand, PoolEvictMode::kReclaim)) {
+      EXPECT_EQ(result.outcome, PoolEvictOutcome::kDemotionQueued);
+    }
+    return names;
+  }
+  uint64_t OnTheirWay() { return pool->Rules().LeavingBytes(id) / kHostPage; }
+  bool Idle() {
+    return WaitUntil([&] { return pool->TransitionsIdleForTest(); }, std::chrono::seconds(10));
+  }
+};
+
+// Another caller sends the 14 keys the ranking is about to name while the pass waits for
+// the ranking.  They were counted as covered before the pass began although they were
+// not, and not again when they were: the pass sent 14 more.  14 on their way, 80 left.
+TEST(PeerPoolReview1218, AnothersReclaimDuringARankingsWaitIsCountedOnce) {
+  WeightedHot t;
+  t.hot->release = true;
+  std::atomic<bool> ranking_started{false}, external_done{false};
+  t.pool->SetEvictionCandidateSource(
+      [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+        ranking_started = true;
+        EXPECT_TRUE(WaitUntil([&] { return external_done.load(); }));
+        std::vector<EvictionOffer> named;
+        for (int i = 0; i < 14; ++i) named.push_back({WeightedHot::Key(i), kHostPage});
+        return named;
+      },
+      true);
+  ASSERT_TRUE(t.pool->EnableLocalEviction(t.id, 0.9, 0.8));
+  ASSERT_TRUE(WaitUntil([&] { return ranking_started.load(); }));
+  t.Send(0, 14);
+  ASSERT_TRUE(t.engine.WaitForHeld(1));
+  external_done = true;
+  t.pool->RunLocalEvictionOnceForTest();
+  EXPECT_EQ(t.OnTheirWay(), 14u);
+  t.engine.Release();
+  ASSERT_TRUE(t.Idle());
+  EXPECT_EQ(t.hot->OwnedKeyCount(), 80u);
+  EXPECT_EQ(t.cold->OwnedKeyCount(), 14u);
+}
+
+// A key of a fast-ageing class that was moved to a medium is scored there by its own last
+// use, which a move keeps, not by when it arrived: with the whole medium in the window it
+// was scored by its arrival and the older key outlived the younger.
+TEST(PeerPoolReview1218, AFastKeyMovedToAMediumIsScoredByItsOwnLastUse) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 100);
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 4);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  auto* cold = registry.Get("cold");
+  cold->TrackEvictionOrder();
+  ASSERT_TRUE(pool.Rules().SetTableJson("p", R"({"default":{"weight":2}})"));
+  CommitClassed(&pool, "old", "p", 7);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CommitKey(&pool, "young", "cold", "cold");
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  pool.Evict(std::vector<std::string>{"old"}, PoolEvictMode::kReclaim);  // arrives last
+  ASSERT_TRUE(WaitUntil([&] { return pool.TransitionsIdleForTest(); }));
+  auto whole = cold->EvictionCandidates(64);
+  ASSERT_EQ(whole.size(), 2u);
+  auto part = whole;
+  const uint32_t id = registry.BackendId(cold);
+  pool.Rules().ApplyWeights(id, /*complete=*/true, &whole);
+  pool.Rules().ApplyWeights(id, /*complete=*/false, &part);
+  EXPECT_EQ(whole.front().key, "old") << "scored by its arrival";
+  EXPECT_EQ(part.front().key, "old");
+  ASSERT_TRUE(pool.EnableLocalEviction(id, 0.5, 0.25));
+  ASSERT_TRUE(WaitUntil([&] { return cold->OwnedKeyCount() == 1; }));
+  EXPECT_TRUE(cold->Contains("young"));
+}
+
+// One copy is held and six demotions wait behind it when another caller discards six keys:
+// six others (they are simply gone), or the six that wait (queued, then gone).  Either way
+// 14 pages had to go and each of them is counted once: 80 left, 8 moved down, and no
+// discarded key comes back on either tier.
+TEST(PeerPoolReview1218, QueuedKeysThatAreDiscardedAreCountedOnce) {
+  for (const bool plain : {false, true}) {
+    for (const bool the_queued_ones : {false, true}) {
+      WeightedHot t;
+      t.hot->release = true;
+      if (plain) {  // keys 1 to 6 again, with no class
+        for (int i = 1; i <= 6; ++i) {
+          t.pool->Evict(std::vector<std::string>{WeightedHot::Key(i)}, PoolEvictMode::kDiscard);
+          CommitKey(t.pool.get(), WeightedHot::Key(i));
+        }
+      }
+      std::atomic<int> calls{0};
+      std::atomic<bool> done{false};
+      const int first = the_queued_ones ? 1 : 7;
+      t.pool->SetEvictionCandidateSource(
+          [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+            if (++calls > 1) return std::nullopt;
+            t.Send(0, 1);
+            EXPECT_TRUE(t.engine.WaitForHeld(1));
+            t.Send(1, 7);
+            std::vector<std::string> gone;
+            for (int i = first; i < first + 6; ++i) gone.push_back(WeightedHot::Key(i));
+            for (const auto& result : t.pool->Evict(gone, PoolEvictMode::kDiscard)) {
+              EXPECT_EQ(result.outcome, PoolEvictOutcome::kFreed);
+            }
+            std::vector<EvictionOffer> named;
+            for (int i = 20; i < 34; ++i) named.push_back({WeightedHot::Key(i), kHostPage});
+            done = true;
+            return named;
+          },
+          true);
+      ASSERT_TRUE(t.pool->EnableLocalEviction(t.id, 0.9, 0.8));
+      ASSERT_TRUE(WaitUntil([&] { return done.load(); }));
+      t.pool->RunLocalEvictionOnceForTest();
+      t.engine.Release();
+      ASSERT_TRUE(t.Idle());
+      SCOPED_TRACE("of no class=" + std::to_string(plain) +
+                   " the queued ones discarded=" + std::to_string(the_queued_ones));
+      EXPECT_EQ(t.hot->OwnedKeyCount(), 80u);
+      EXPECT_EQ(t.cold->OwnedKeyCount(), 8u);
+      for (int i = first; i < first + 6; ++i) {
+        EXPECT_FALSE(t.hot->Contains(WeightedHot::Key(i)));
+        EXPECT_FALSE(t.cold->Contains(WeightedHot::Key(i)));
+      }
+    }
+  }
+}
+
+// A key's source is removed and its mark not yet cleared when the pass begins (the worker
+// is parked between the two).  The mark is in the rules' count and the key is not in the
+// bytes in use: counted as on its way it left the medium a page short.  Two pages over the
+// low watermark: two keys go.
+TEST(PeerPoolReview1218, ASourceThatIsGoneIsNotCountedAsOnItsWay) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 8);
+  auto* cold = RegisterParkingBackend(&registry, &engine, "cold", TierType::SSD);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  auto* hot = registry.Get("hot");
+  const uint32_t id = registry.BackendId(hot);
+  ASSERT_TRUE(
+      pool.Rules().SetTableJson("p", R"({"default":{"weight":2},"rules":{"8":{"demote":false}}})"));
+  for (int i = 0; i < 5; ++i) CommitClassed(&pool, "k" + std::to_string(i), "p", i == 0 ? 7 : 8);
+  cold->Arm(ParkingBackend::At::kAfterMigrationRelease);
+  pool.Evict({PoolEvictRequest{"k0", TierType::DRAM, id}}, PoolEvictMode::kReclaim);
+  ASSERT_TRUE(cold->WaitUntilParked());
+  ASSERT_EQ(hot->OwnedKeyCount(), 4u);
+  ASSERT_EQ(pool.Rules().LeavingBytes(id), kHostPage);
+  ASSERT_TRUE(pool.EnableLocalEviction(id, 0.50, 0.25));
+  pool.RunLocalEvictionOnceForTest();
+  cold->Release();
+  ASSERT_TRUE(WaitUntil([&] { return pool.TransitionsIdleForTest(); }));
+  EXPECT_EQ(hot->OwnedKeyCount(), 2u);
+}
+
+// Another caller discards 0, 6 or 14 keys while the pass waits in its fetch of the
+// medium's order.  The pass frees what the medium still has over its low watermark, not
+// what it had when it began: it freed its 14 on top of the six.  With and without a tier
+// below (keys queued, or freed at once).
+TEST(PeerPoolReview1218, ADiscardWhileThePassFetchesIsNotFreedASecondTime) {
+  for (const bool tier_below : {false, true}) {
+    for (const int drops : {0, 6, 14}) {
+      WeightedHot t(/*plain=*/false, tier_below);
+      ASSERT_TRUE(t.pool->EnableLocalEviction(t.id, 0.9, 0.8));
+      ASSERT_TRUE(WaitUntil([&] { return t.hot->held.load(); }));
+      std::vector<std::string> gone;
+      for (int i = 0; i < drops; ++i) gone.push_back(WeightedHot::Key(93 - i));
+      if (drops > 0) t.pool->Evict(gone, PoolEvictMode::kDiscard);
+      t.hot->release = true;
+      t.pool->RunLocalEvictionOnceForTest();
+      const uint64_t sent = t.OnTheirWay();
+      t.engine.Release();
+      ASSERT_TRUE(t.Idle());
+      SCOPED_TRACE("tier below=" + std::to_string(tier_below) +
+                   " discarded=" + std::to_string(drops));
+      EXPECT_EQ(t.hot->OwnedKeyCount(), 80u);
+      if (tier_below) EXPECT_EQ(sent, static_cast<uint64_t>(14 - drops));
+    }
+  }
+}
+
+// Six queued sends are leased when the pass counts (a lease keeps the source after the
+// copy, so they are not on their way), and the leases end while the pass waits in its
+// fetch.  They are on their way now: the pass sends the eight that are missing, not 14.
+TEST(PeerPoolReview1218, LeasesThatEndWhileThePassFetchesAreNotCountedAsStaying) {
+  for (const bool leased : {false, true}) {
+    WeightedHot t;
+    const auto keys = t.Send(88, 94, /*sized=*/false);
+    ASSERT_TRUE(t.engine.WaitForHeld(1));
+    if (leased) {
+      for (const bool ok : t.hot->Lease(keys, std::chrono::milliseconds(300))) EXPECT_TRUE(ok);
+    }
+    ASSERT_TRUE(t.pool->EnableLocalEviction(t.id, 0.9, 0.8));
+    ASSERT_TRUE(WaitUntil([&] { return t.hot->held.load(); }));
+    ASSERT_TRUE(WaitUntil([&] {
+      return std::all_of(keys.begin(), keys.end(),
+                         [&](const std::string& key) { return t.hot->CanEvictNow(key); });
+    }));
+    t.hot->release = true;
+    t.pool->RunLocalEvictionOnceForTest();
+    const uint64_t on_their_way = t.OnTheirWay();
+    t.engine.Release();
+    ASSERT_TRUE(t.Idle());
+    SCOPED_TRACE("leased=" + std::to_string(leased));
+    EXPECT_EQ(on_their_way, 14u);
+    EXPECT_EQ(t.hot->OwnedKeyCount(), 80u);
+    EXPECT_EQ(t.cold->OwnedKeyCount(), 14u);
+  }
+}
+
+// Eight sends of a class and six of no class, with no size, are queued before the pass
+// begins: 14 keys on their way for 14 pages to free, and the pass sends none (the six with
+// no size were not counted at all, and 14 more went).  Where a lease keeps the six, their
+// copies land and the sources stay: the pass has six more keys to send, and the leased
+// ones are kept.
+TEST(PeerPoolReview1218, QueuedKeysALeaseKeepsAreNotCountedAsOnTheirWay) {
+  for (const bool leased : {false, true}) {
+    WeightedHot t(/*plain=*/true);
+    t.hot->release = true;
+    std::vector<std::string> kept;
+    for (int i = 88; i < 94; ++i) kept.push_back(WeightedHot::Key(i));
+    if (leased) {
+      for (const bool ok : t.hot->Lease(kept, std::chrono::seconds(30))) EXPECT_TRUE(ok);
+    }
+    t.Send(80, 94, /*sized=*/false);
+    ASSERT_TRUE(t.engine.WaitForHeld(1));
+    ASSERT_TRUE(t.pool->EnableLocalEviction(t.id, 0.94, 0.80));
+    t.pool->RunLocalEvictionOnceForTest();
+    t.engine.Release();
+    ASSERT_TRUE(t.Idle());
+    SCOPED_TRACE("leased=" + std::to_string(leased));
+    EXPECT_EQ(t.hot->OwnedKeyCount(), 80u);
+    EXPECT_EQ(t.cold->OwnedKeyCount(), leased ? 20u : 14u);
+    if (leased) {
+      for (const auto& key : kept) EXPECT_TRUE(t.hot->Contains(key)) << key << " is leased";
+    }
+  }
+}
+
+// 16,384 leased keys at the cold end of a fast-ageing class, 16,384 free keys of no class
+// behind them, 8,192 pages to free.  A pass passes the leased keys over once, where it
+// left off in the class's order, not again for every call that hands it keys: about one
+// look for a leased key and one for a key handed (it was 90,000 and more).
+TEST(PeerPoolReview1218, LeasedLeadersArePassedOverOnceAPass) {
+  constexpr int kLeased = 16384, kFree = 16384, kDeficit = 8192;
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, kLeased + kFree);
+  setenv("UMBP_LOOKUP_LEASE_MS", "120000", 1);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  unsetenv("UMBP_LOOKUP_LEASE_MS");
+  auto* hot = registry.Get("dram");
+  ASSERT_TRUE(pool.Rules().SetTableJson("p", R"({"default":{"weight":2}})"));
+  std::vector<std::string> leaders;
+  for (int i = 0; i < kLeased; ++i) {
+    leaders.push_back("lead" + std::to_string(i));
+    CommitClassed(&pool, leaders.back(), "p", 9);
+  }
+  ASSERT_EQ(pool.Lookup(leaders), std::vector<bool>(leaders.size(), true));
+  for (int i = 0; i < kFree; ++i) CommitKey(&pool, "free" + std::to_string(i));
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  const size_t goal = kLeased + kFree - kDeficit;
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(hot), 1.0,
+                                       static_cast<double>(goal) / (kLeased + kFree)));
+  ASSERT_TRUE(WaitUntil([&] { return hot->OwnedKeyCount() <= goal; }, std::chrono::seconds(25)));
+  const uint64_t visits = pool.Rules().VisitsForTest();
+  std::cout << "[R5] " << kLeased << " leased leaders, " << kDeficit << " pages to free: " << visits
+            << " records looked at, " << pool.Rules().MostWeighedInAHoldForTest()
+            << " in one hold of the lock" << std::endl;
+  EXPECT_EQ(hot->OwnedKeyCount(), goal);
+  EXPECT_LE(visits, static_cast<uint64_t>(kLeased + 2 * kDeficit));
+  EXPECT_LE(pool.Rules().MostWeighedInAHoldForTest(), 4096u);
+  for (const auto& key : leaders) ASSERT_TRUE(hot->Contains(key));
+}
+
 }  // namespace
 }  // namespace mori::umbp
