@@ -509,12 +509,18 @@ def test_gpu_straggler_recorder_eplb_pattern_and_scheduler_input():
         return t.clone()
 
     last_metrics.map_device_tensors(fake_async_d2h)
-    assert copied_tensors == [(8,), (8,), (5,), (8,), (8,)]
-    stg = last_metrics.to_scheduler_input().stage_us
+    assert copied_tensors == [(8,), (8,), (5,), (8,), (8,), (8,), (8,)]
+    sched_in = last_metrics.to_scheduler_input()
+    stg = sched_in.stage_us
     assert stg.compute == pytest.approx(500.0, rel=0.05)
     assert stg.dispatch >= 0.0 and stg.combine >= 0.0 and stg.total_moe >= stg.compute
-    payload = last_metrics.to_scheduler_input().to_dict()
-    assert set(payload.keys()) == {"stragglers", "stage_us"}
+    by_r = {s.rank: s for s in sched_in.stragglers}
+    assert by_r[2].stage == "moe"
+    assert by_r[5].stage == "moe"
+    assert by_r[6].stage == "dp"
+    assert len(sched_in.rank_dp_us) == 8 and len(sched_in.rank_moe_us) == 8
+    payload = sched_in.to_dict()
+    assert set(payload.keys()) == {"stragglers", "stage_us", "rank_dp_us", "rank_moe_us"}
     assert set(payload["stage_us"].keys()) == {"dp", "dispatch", "compute", "combine", "total_moe"}
     by_r = {s.rank: s for s in last_metrics.to_scheduler_input().stragglers}
     assert by_r[2].slow_us > 100.0 and by_r[2].slow_pct >= 25.0
@@ -579,7 +585,9 @@ def test_eplb_stage_timings_and_interlayer_dp_gap():
         vecs.append(extract_pass_stats_gpu(buf, num_layers=num_layers, rank=r, world_size=world))
 
     global_mat = torch.stack(vecs, dim=0)
-    _, _, stage_us, _, _ = diagnose_on_gpu(global_mat, world_size=world, cfg=DetectorConfig())
+    _, _, stage_us, r_dp, r_moe, _, _ = diagnose_on_gpu(global_mat, world_size=world, cfg=DetectorConfig())
+    assert all(abs(float(v) - 1200.0) < 0.5 for v in r_dp.tolist())
+    assert all(abs(float(v) - 500.0) < 0.5 for v in r_moe.tolist())
     dp, disp, comp, comb, tot = [float(v) for v in stage_us.tolist()]
     assert dp == pytest.approx(1200.0, abs=0.5)
     assert disp == pytest.approx(30.0, abs=0.5)

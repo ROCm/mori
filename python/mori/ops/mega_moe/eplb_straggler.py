@@ -260,7 +260,7 @@ def diagnose_on_gpu(
     *,
     world_size: int,
     cfg: DetectorConfig,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Classify stragglers and compute capacity weights purely on GPU (zero host sync).
 
     Args:
@@ -383,7 +383,7 @@ def diagnose_on_gpu(
         _gpu_median_1d(combine_us, all_true),
         _gpu_median_1d(total_moe_us, all_true),
     ])  # [STAGE_STAT_DIM]
-    return slow_us, slow_pct, stage_us, weights, mask
+    return slow_us, slow_pct, stage_us, dp_us, compute_us, weights, mask
 
 
 class _GpuCircularBuffer:
@@ -425,17 +425,30 @@ class _GpuCircularBuffer:
         return self._buf.clone()
 
 
+def _stage_label(kind: StragglerKind) -> str:
+    parts = []
+    if StragglerKind.ARRIVAL_SKEW in kind:
+        parts.append("dp")
+    if kind & (StragglerKind.THERMAL_CLOCK | StragglerKind.COMPUTE_SLOW | StragglerKind.ROUTE_HOT):
+        parts.append("moe")
+    if StragglerKind.LINK_SLOW in kind:
+        parts.append("link")
+    return "+".join(parts) if parts else "unknown"
+
+
 @dataclass(frozen=True)
 class SlowRank:
-    """One detected straggler rank and how much slower it is than the node median."""
+    """One detected straggler rank, bottleneck stage, and slowdown over node median."""
 
     rank: int
     slow_us: float
     slow_pct: float
+    stage: str = "moe"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "rank": self.rank,
+            "stage": self.stage,
             "slow_us": round(self.slow_us, 1),
             "slow_pct": round(self.slow_pct, 1),
         }
@@ -469,6 +482,8 @@ class SchedulerStragglerInput:
     world_size: int
     stragglers: tuple[SlowRank, ...]
     stage_us: StageTiming
+    rank_dp_us: tuple[float, ...]
+    rank_moe_us: tuple[float, ...]
     rank_weights: tuple[float, ...]
     rank_kinds: tuple[StragglerKind, ...]
 
@@ -507,6 +522,8 @@ class SchedulerStragglerInput:
         return {
             "stragglers": [s.to_dict() for s in self.stragglers],
             "stage_us": self.stage_us.to_dict(),
+            "rank_dp_us": [round(v, 1) for v in self.rank_dp_us],
+            "rank_moe_us": [round(v, 1) for v in self.rank_moe_us],
         }
 
     def to_json(self) -> str:
@@ -525,6 +542,8 @@ class StragglerMetrics:
     slow_us: torch.Tensor  # [world_size] float32 (0 for normal ranks)
     slow_pct: torch.Tensor  # [world_size] float32 (0 for normal ranks)
     stage_us: torch.Tensor  # [STAGE_STAT_DIM] float32 (dp, dispatch, compute, combine, total_moe)
+    rank_dp_us: torch.Tensor  # [world_size] float32 per-rank inter-layer DP time
+    rank_moe_us: torch.Tensor  # [world_size] float32 per-rank MoE compute time
     recommended_weights: torch.Tensor  # [world_size] float32
     straggler_mask: torch.Tensor  # [world_size] int32
 
@@ -533,6 +552,8 @@ class StragglerMetrics:
         self.slow_us = fn(self.slow_us)
         self.slow_pct = fn(self.slow_pct)
         self.stage_us = fn(self.stage_us)
+        self.rank_dp_us = fn(self.rank_dp_us)
+        self.rank_moe_us = fn(self.rank_moe_us)
         self.recommended_weights = fn(self.recommended_weights)
         self.straggler_mask = fn(self.straggler_mask)
 
@@ -541,12 +562,14 @@ class StragglerMetrics:
         s_us = [float(v) for v in self.slow_us.detach().cpu().tolist()]
         s_pct = [float(v) for v in self.slow_pct.detach().cpu().tolist()]
         stg = [float(v) for v in self.stage_us.detach().cpu().tolist()]
+        r_dp = [float(v) for v in self.rank_dp_us.detach().cpu().tolist()]
+        r_moe = [float(v) for v in self.rank_moe_us.detach().cpu().tolist()]
         weights = [float(w) for w in self.recommended_weights.detach().cpu().tolist()]
         masks = [int(m) for m in self.straggler_mask.detach().cpu().tolist()]
         world = len(weights)
         kinds = tuple(StragglerKind(m) for m in masks)
         stragglers = tuple(
-            SlowRank(rank=r, slow_us=s_us[r], slow_pct=s_pct[r])
+            SlowRank(rank=r, slow_us=s_us[r], slow_pct=s_pct[r], stage=_stage_label(kinds[r]))
             for r in range(world)
             if masks[r] != 0
         )
@@ -561,6 +584,8 @@ class StragglerMetrics:
                 combine=stg[STAGE_COMBINE],
                 total_moe=stg[STAGE_TOTAL_MOE],
             ),
+            rank_dp_us=tuple(r_dp),
+            rank_moe_us=tuple(r_moe),
             rank_weights=tuple(weights),
             rank_kinds=kinds,
         )
@@ -705,7 +730,7 @@ class GpuStragglerRecorder:
         global_pass = self._gather_global(local_vec)
         self._history.append(global_pass)
         smoothed = self._history.window_mean()
-        slow_us, slow_pct, stage_us, weights, mask = diagnose_on_gpu(
+        slow_us, slow_pct, stage_us, rank_dp_us, rank_moe_us, weights, mask = diagnose_on_gpu(
             smoothed, world_size=self.world_size, cfg=self.cfg
         )
         return StragglerMetrics(
@@ -713,6 +738,8 @@ class GpuStragglerRecorder:
             slow_us=slow_us,
             slow_pct=slow_pct,
             stage_us=stage_us,
+            rank_dp_us=rank_dp_us,
+            rank_moe_us=rank_moe_us,
             recommended_weights=weights,
             straggler_mask=mask,
         )
@@ -720,7 +747,7 @@ class GpuStragglerRecorder:
     def dump_record(self) -> dict[str, Any]:
         """Dump the accumulated GPU circular window (mirrors SGLang EPLBManager.rebalance dump)."""
         smoothed = self._history.window_mean()
-        slow_us, slow_pct, stage_us, weights, mask = diagnose_on_gpu(
+        slow_us, slow_pct, stage_us, rank_dp_us, rank_moe_us, weights, mask = diagnose_on_gpu(
             smoothed, world_size=self.world_size, cfg=self.cfg
         )
         return {
@@ -731,6 +758,8 @@ class GpuStragglerRecorder:
                 slow_us=slow_us,
                 slow_pct=slow_pct,
                 stage_us=stage_us,
+                rank_dp_us=rank_dp_us,
+                rank_moe_us=rank_moe_us,
                 recommended_weights=weights,
                 straggler_mask=mask,
             ),
