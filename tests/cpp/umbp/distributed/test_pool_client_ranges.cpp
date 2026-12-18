@@ -33,6 +33,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -45,6 +46,7 @@
 #include "umbp/distributed/master/master_client.h"
 #include "umbp/distributed/master/master_server.h"
 #include "umbp/distributed/peer/backend/medium_backend.h"
+#include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/pool_client.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp/distributed/transfer/plan_builder.h"
@@ -131,6 +133,151 @@ TEST(PoolClientRangesUnit, FusedCopyDoesNotSkipUnattemptedKey) {
               (std::vector<bool>{copied, true}));
     EXPECT_EQ(fallback, source);
   }
+}
+
+// ---- A file ref and the class's read counters (review of 2026-12-17, non-blocking item) ----
+
+// A page backend that answers a resolve as the SSD does with GDS on.  A reader that takes
+// file refs gets one and no pages.  One that does not gets pages: after `busy` answers of
+// "busy", or never while `fail` is set.
+class FileRefBackend final : public PageBackend {
+ public:
+  using PageBackend::PageBackend;
+  std::atomic<int> busy{0};
+  std::atomic<bool> fail{false};
+  std::atomic<int> file_refs{0}, paged{0};
+
+  std::vector<ResolvedEntry> BatchResolve(
+      const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
+      ResolveReader reader = ResolveReader::kRemote,
+      const std::vector<ObjectExtent>* extents = nullptr) override {
+    auto out = PageBackend::BatchResolve(keys, include_descs, false, reader, extents);
+    for (auto& entry : out) {
+      if (!entry.found) continue;
+      if (!allow_file_refs && !fail.load() && busy.load() == 0) {
+        ++paged;
+        continue;
+      }
+      const uint64_t size = entry.size;
+      entry = ResolvedEntry{};  // its pages and their hold go
+      if (allow_file_refs) {
+        entry.found = true;
+        entry.outcome = ResolveOutcome::kFound;
+        entry.size = size;
+        entry.file_ref = TransferRef::File(STDIN_FILENO, 0, size);  // FileRefTestEngine reads it
+        ++file_refs;
+      } else if (fail.load()) {
+        entry.outcome = ResolveOutcome::kFailed;
+      } else {
+        --busy;
+        entry.outcome = ResolveOutcome::kBusy;
+      }
+    }
+    return out;
+  }
+};
+
+// HostTestEngine that reads a FileRefBackend's file ref too: its bytes are `file`'s.
+class FileRefTestEngine final : public HostTestEngine {
+ public:
+  explicit FileRefTestEngine(const std::vector<char>* file) : file_(file) {}
+  bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
+    return (src.IsFile() || src.HasHostPtr()) && dst.HasHostPtr();
+  }
+  std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override {
+    for (auto& plan : plans) {
+      if (!plan.src.IsFile()) continue;
+      plan.src = TransferRef::HostBytes(const_cast<char*>(file_->data()), file_->size());
+    }
+    return HostTestEngine::Submit(std::move(plans));
+  }
+
+ private:
+  const std::vector<char>* file_;
+};
+
+class FileRefPlatform final : public GatherTestPlatform {
+ public:
+  explicit FileRefPlatform(const std::vector<char>* file)
+      : GatherTestPlatform(false), file_(file) {}
+  Engines CreateTransferEngine(const PoolClientConfig&,
+                               const std::vector<BackendInstanceConfig>&) override {
+    return {std::make_unique<FileRefTestEngine>(file_), nullptr};
+  }
+  std::unique_ptr<MediumBackend> CreateBackend(const BackendInstanceConfig&, uint64_t page_size,
+                                               const PoolClientConfig& pool) override {
+    PageBackend::OwnershipConfig ownership;
+    ownership.buffer_sizes.assign(pool.dram.buffer_sizes.begin(), pool.dram.buffer_sizes.end());
+    auto made =
+        std::make_unique<FileRefBackend>(TierType::DRAM, page_size, ownership,
+                                         std::chrono::seconds(30), std::chrono::milliseconds(1));
+    backend = made.get();
+    return made;
+  }
+  FileRefBackend* backend = nullptr;
+
+ private:
+  const std::vector<char>* file_;
+};
+
+// A read is counted for its key's class once, by the resolve whose bytes the reader takes.
+// A reader into host memory cannot read through a file ref: it is answered one all the same
+// (the medium does not know where the bytes go), asks again for pages, and that is its read.
+// The file ref it could not use was counted too, and stayed counted when the pages never
+// came.
+TEST(PoolClientRulesUnit, AFileRefItsReaderCannotReadThroughIsNotCountedAsARead) {
+  PoolClientConfig config;
+  config.dram_page_size = 4096;
+  config.dram.buffer_sizes = {8 * config.dram_page_size};
+  const std::vector<char> value(32, 0x5a);
+  auto platform = std::make_shared<FileRefPlatform>(&value);
+  PoolClient client(config, platform);
+  ASSERT_TRUE(client.Init());
+  FileRefBackend* backend = platform->backend;
+  ASSERT_NE(backend, nullptr);
+  KeyClasses classes;
+  classes.pool = "kv";
+  classes.tags = {4};
+  ASSERT_EQ(client.BatchPut({"k"}, {value.data()}, {value.size()}, &classes),
+            std::vector<bool>{true});
+  const auto reads = [&] {
+    const std::string state = client.GetPoolRulesState();
+    std::smatch found;
+    const std::regex field("\"reads\"\\s*:\\s*([0-9]+)");
+    return std::regex_search(state, found, field) ? std::stoi(found[1]) : -1;
+  };
+  ASSERT_EQ(reads(), 0) << client.GetPoolRulesState();
+
+  // Into device memory: the file ref is read through.  One read.
+  std::vector<char> device(value.size(), 0);
+  ASSERT_TRUE(
+      client.RegisterMemory(device.data(), device.size(), mori::io::MemoryLocationType::GPU, 0));
+  ASSERT_TRUE(client.Get("k", device.data(), device.size()));
+  EXPECT_EQ(device, value);
+  EXPECT_EQ(backend->file_refs.load(), 1);
+  EXPECT_EQ(backend->paged.load(), 0);
+  EXPECT_EQ(reads(), 1);
+
+  // Into host memory: answered a file ref, then asked again for pages.  One read, not two.
+  std::vector<char> host(value.size(), 0);
+  ASSERT_TRUE(client.Get("k", host.data(), host.size()));
+  EXPECT_EQ(host, value);
+  EXPECT_EQ(backend->file_refs.load(), 2);
+  EXPECT_EQ(backend->paged.load(), 1);
+  EXPECT_EQ(reads(), 2) << "the file ref the reader could not read through was counted too";
+
+  // The pages are not there at once: the answers of "busy" are not reads.
+  backend->busy = 3;
+  std::fill(host.begin(), host.end(), 0);
+  ASSERT_TRUE(client.Get("k", host.data(), host.size()));
+  EXPECT_EQ(host, value);
+  EXPECT_EQ(backend->busy.load(), 0);
+  EXPECT_EQ(reads(), 3);
+
+  // The pages cannot be had: nothing was read.
+  backend->fail = true;
+  EXPECT_FALSE(client.Get("k", host.data(), host.size()));
+  EXPECT_EQ(reads(), 3) << "a read that got no bytes was counted";
 }
 
 }  // namespace
