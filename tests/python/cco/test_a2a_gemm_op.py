@@ -173,6 +173,22 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
 
 
 @requires_world
+def test_acquire_follows_the_window():
+    """acquire=None drops the invalidate on an uncached window, cco's default,
+    and keeps it on a cached one (CCO_UNCACHED_WINDOW=0), which refuses
+    acquire="none"; an explicit "inv" stands on either."""
+    for r in _run("--case", "acquire"):
+        for op in ("default", "bf16_4w"):
+            want = "none" if r[op]["uncached"] else "inv"
+            assert r[op]["acquire"] == want, r
+        assert r["inv"]["acquire"] == "inv", r
+    for r in _run("--case", "acquire", env={"CCO_UNCACHED_WINDOW": "0"}):
+        assert r["default"] == {"acquire": "inv", "uncached": False}, r
+        assert r["none"]["rejected"].startswith("ValueError"), r
+        assert r["inv"]["acquire"] == "inv", r
+
+
+@requires_world
 def test_constructor_refuses_a_communicator_without_sdma():
     """With SDMA off every put is a no-op and every band wait would hang."""
     for r in _run("--case", "reject", env={"MORI_ENABLE_SDMA": "0"}):

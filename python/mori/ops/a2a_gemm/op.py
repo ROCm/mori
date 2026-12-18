@@ -82,10 +82,10 @@ BLOCK_N = 256
 #: o-projection (P=8, 3968 / 7808 / 11520 tokens per rank): 4 is the best count
 #: or within 2.2% of it at all three (README, "BF16").
 BF16_CHUNKS = 4
-#: bf16's band wait when ``wait`` is not given: at the op's 256x256 tile,
-#: ``segment`` took 1.13-1.44x ``tile``'s time under ``acquire="inv"`` (P=8,
-#: MiniMax-H3's o-projection at 3968 / 7808 / 11520 tokens per rank, 4 and 8
-#: bands), and 1.35-1.57x at 128x256 tiles.
+#: bf16's band wait when ``wait`` is not given. At MiniMax-H3's o-projection
+#: (P=8, 256x256) ``segment`` took 1.13-1.44x ``tile``'s time under
+#: ``acquire="inv"``, which invalidates per wave and segment, and under
+#: ``"none"`` it was still 0.9-3.2% slower with 4 bands, level with 8 (README).
 BF16_WAIT = "tile"
 
 
@@ -189,14 +189,20 @@ class A2aGemmOp:
         mode: str = "fused",
         chunks: int | None = None,
         wait: str | None = None,
-        acquire: str = "inv",
+        acquire: str | None = None,
         quant: str = "ptpc",
         waves: int = 8,
     ):
         """``chunks`` / ``wait`` override the per-M defaults (``default_chunks``
         and ``default_wait`` for ptpc, ``BF16_CHUNKS`` and ``BF16_WAIT`` for
-        bf16). ``acquire="none"`` is what the README's fp8 tables use; it relies
-        on cco's default uncached window, so the default is ``inv``.
+        bf16).
+
+        ``acquire`` is what a tile does once a band has landed, before it reads
+        it. ``None`` follows the op's window: ``"none"`` on an uncached one,
+        cco's default, where A's loads never hit a cached line, so there is
+        none to invalidate; ``"inv"``, a cache invalidate, on a cached one
+        (``CCO_UNCACHED_WINDOW=0``, or a HIP runtime before 7.14), which
+        refuses ``"none"``. ``op.acquire`` is the one it took.
 
         ``waves=4`` takes the bf16 GEMM's 4-wave mainloop (``kernels_bf16_4w``):
         the same tile, walk, bands and bytes as the 8-wave one. It waits per
@@ -221,7 +227,7 @@ class A2aGemmOp:
             raise ValueError(
                 f"waves=4 waits per tile only; wait={wait!r} is the 8-wave GEMM's"
             )
-        if acquire not in ACQUIRE_MODES:
+        if acquire is not None and acquire not in ACQUIRE_MODES:
             raise ValueError(f"acquire={acquire!r} is not one of {ACQUIRE_MODES}")
         if chunks is not None and not 1 <= chunks <= MAX_CHUNKS:
             raise ValueError(f"chunks must be in [1, {MAX_CHUNKS}], got {chunks}")
@@ -245,6 +251,17 @@ class A2aGemmOp:
         self.window_bytes = _window_bytes(self.world_size, k, self.m_max, quant, chunks)
         try:
             self.mem = comm.alloc_mem(self.window_bytes)
+            # Without the invalidate a tile's loads of a landed band are safe
+            # only while no line of the window can be cached.
+            uncached = self.mem.uncached
+            if self.acquire is None:
+                self.acquire = "none" if uncached else "inv"
+            elif self.acquire == "none" and not uncached:
+                raise ValueError(
+                    "acquire='none' needs an uncached window, and this one is "
+                    "cached (CCO_UNCACHED_WINDOW=0, or a HIP runtime before "
+                    "7.14): pass acquire='inv' or leave it None"
+                )
             self.win = comm.register_window(self.mem.ptr, self.mem.size)
             # The epoch, the barriers and the counter snapshots are read before
             # they are first written, so the window has to start zeroed.

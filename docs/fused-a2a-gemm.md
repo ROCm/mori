@@ -170,7 +170,7 @@ For this operator:
 ## 4. Constructor
 
 ```python
-A2aGemmOp(comm, *, n, k, m_max, mode="fused", chunks=None, wait=None, acquire="inv", quant="ptpc", waves=8)
+A2aGemmOp(comm, *, n, k, m_max, mode="fused", chunks=None, wait=None, acquire=None, quant="ptpc", waves=8)
 ```
 
 | Name | Type | Default | Description |
@@ -182,7 +182,7 @@ A2aGemmOp(comm, *, n, k, m_max, mode="fused", chunks=None, wait=None, acquire="i
 | `mode` | `str` | `"fused"` | `"fused"`: the GEMM posts the bands and each tile waits only for what it reads. `"split"`: push, barrier, GEMM, barrier over the same window; the baseline and a fallback. |
 | `chunks` | `int` or `None` | `None` | Bands per peer per call, 1 to 16. `None` picks a count per M: `default_chunks` in fp8, `BF16_CHUNKS` (4) in bf16. A number is an upper bound: at each M the operator uses the largest divisor of `M/256` that does not exceed it in fp8, and in bf16 the largest count that leaves no band empty (`bf16_bands`). In `"split"` it sets the number of puts per peer. |
 | `wait` | `str` or `None` | `None` | How a tile waits in `"fused"`: `"segment"` (each wave, before its first load of a remote segment) or `"tile"` (once per tile, for every source, before the tile starts). `None` picks per M with `default_wait` in fp8, and `"tile"` (`BF16_WAIT`) in bf16. No effect in `"split"`. |
-| `acquire` | `str` | `"inv"` | What a tile does after a band has landed, in `"fused"`. `"inv"`: an acquire fence that invalidates the caches. `"none"`: nothing, which is correct only while cco windows are uncached, the default (not with `CCO_UNCACHED_WINDOW=0`). The README's fp8 tables use `"none"`, its bf16 tables `"inv"`. |
+| `acquire` | `str` or `None` | `None` | What a tile does after a band has landed, in `"fused"`. `"inv"`: an acquire fence that invalidates the caches. `"none"`: nothing, which is correct only on an uncached window. `None` takes `"none"` when the operator's window is uncached, cco's default, and `"inv"` when it is cached (`CCO_UNCACHED_WINDOW=0`, or a HIP runtime before 7.14), where `"none"` is refused. The README's fp8 tables use `"none"`, its 8-wave bf16 table `"inv"`. |
 | `quant` | `str` | `"ptpc"` | The GEMM's operands: `"ptpc"` (`float8_e4m3fn` with per-token and per-channel scales) or `"bf16"` (`bfloat16`, no scales). |
 | `waves` | `int` | `8` | The GEMM's waves per block. `4`, with `quant="bf16"` only: a 4-wave mainloop on the same 256x256 tile, walk and bands, which returns the same bytes faster ([section 8](#8-choosing-settings)). It waits per tile only: `wait` must be `None` or `"tile"`. |
 
@@ -317,7 +317,8 @@ fails releases the window before it raises.
 | `op.quant`, `op.elem_bytes` | `"ptpc"` (1 byte) or `"bf16"` (2 bytes) |
 | `op.waves` | The GEMM's waves per block, 8 or 4 |
 | `op.rank`, `op.world_size` | This rank and P, from the communicator |
-| `op.n`, `op.k`, `op.mode`, `op.chunks`, `op.wait`, `op.acquire` | The constructor's arguments; `chunks` and `wait` stay `None` when defaulted |
+| `op.n`, `op.k`, `op.mode`, `op.chunks`, `op.wait` | The constructor's arguments; `chunks` and `wait` stay `None` when defaulted |
+| `op.acquire` | `"none"` or `"inv"`: the constructor's, or what `None` took |
 
 ## 7. Shapes and limits
 
@@ -333,6 +334,7 @@ fails releases the window before it raises.
 | Window span | `2 * m_max * K` below 2 GiB | `ValueError`: send+recv span ... bytes; the A buffer descriptor takes 32-bit offsets |
 | Per-rank VMM | holds the window | `RuntimeError`: ccoMemAlloc failed, with "slot exhausted ... Increase perRankVmmSize" in the log |
 | `mode`, `wait`, `acquire`, `waves` | the values in [section 4](#4-constructor) | `ValueError`: ... is not one of ... |
+| `acquire="none"` | an uncached window | `ValueError`: acquire='none' needs an uncached window, and this one is cached |
 | `waves=4` | `quant="bf16"`, and `wait` `None` or `"tile"` | `ValueError`: waves=4 is the bf16 GEMM's; quant=... runs 8 waves, or waves=4 waits per tile only |
 | `chunks` | `None` or 1 to 16 | `ValueError`: chunks must be in [1, 16] |
 | `a` shape | 2-D `[P*M, K/P]` | `ValueError`: a must be [world*M, K/P] |
@@ -371,9 +373,10 @@ When to override:
   3, 5, 6 and 7 use the P = 4 rule. Sweep `--chunks` and `--wait` with the
   benchmark ([section 11](#11-testing-and-benchmarking)) and pin the winners
   with `chunks=` and `wait=`.
-- **`acquire="none"`** drops a cache invalidate after each wait. Every
-  measurement here used it. It is correct while cco windows are uncached, the
-  default; keep `"inv"` if `CCO_UNCACHED_WINDOW=0` is set.
+- **`acquire`** follows the window by default: no cache invalidate after
+  each wait on cco's default uncached window, where none is needed, as in
+  every measurement here; an invalidate on a cached one
+  (`CCO_UNCACHED_WINDOW=0`). Pass `"inv"` to keep it on either.
 - **`mode="split"`** is the baseline and a fallback. It pushes in
   `chunks_for(M)` bands; the README's `split-sdma` column pushes one.
 - **`waves=4`** (bf16 only) runs the GEMM on four waves and returns the same
@@ -386,7 +389,7 @@ The operator reads no environment variables itself. These affect it:
 | Variable | Effect |
 |---|---|
 | `MORI_ENABLE_SDMA` | Must be `1` when the communicator is created; without it there are no SDMA queues and the constructor raises |
-| `CCO_UNCACHED_WINDOW` | Unset (default): cco windows are uncached. `0`: cached memory, where `acquire="none"` is not safe |
+| `CCO_UNCACHED_WINDOW` | Unset (default): cco windows are uncached. `0`: cached memory, where `acquire` defaults to `"inv"` and refuses `"none"` |
 | `MORI_SOCKET_IFNAME` | Network interface for the communicator's unique-id rendezvous; the tests and benchmarks use `lo` |
 
 ## 9. Performance
@@ -563,7 +566,7 @@ HIP_VISIBLE_DEVICES=0,1,2,3 MORI_SOCKET_IFNAME=lo MORI_ENABLE_SDMA=1 \
 | `--modes` | all four | Any of `gemm-only`, `split-rccl`, `split-sdma`, `fused-sdma` |
 | `-m`, `-n`, `-k` | `2048`, `6144`, `6144` | Tokens per rank after the exchange (several allowed), N and K |
 | `--chunks`, `--wait` | `1 2 4`, `segment` | Band counts and waits for `fused-sdma`; a count is skipped unless M is a multiple of `256 * count`. `--wait none` (with `--no-post`) is a diagnostic and is not validated. |
-| `--acquire` | `inv` | `inv` or `none` |
+| `--acquire` | the operator's | `inv` or `none`; by default `none` on an uncached window, else `inv` |
 | `--dtype`, `--block-m`, `--block-n` | `fp8`, `256`, `256` | The GEMM's operands (`bf16`: `bfloat16`, no scales) and its tile: 128 or 256 rows, and in bf16 128 or 256 columns (fp8 tiles N by 256) |
 | `--waves` | `8` | With `--dtype bf16`, the GEMM's waves per block, a case each: `--waves 8 4` times both in the same rounds. 4 is `waves=4`'s GEMM: 256x256 only, and it skips `--wait segment` |
 | `--rounds` | `1` | Rounds over every case, alternating forward and reverse order |
@@ -589,7 +592,7 @@ command.
 | `ValueError: a must be [world*M, ...]` | `a` is `[M, K]`, or has the wrong width | Pass every token, with this rank's `K/P` columns |
 | `ValueError: a_scale must have M elements, got P*M` | The whole `[P*M]` scale was passed | Pass `scale[rank*M:(rank+1)*M]` |
 | A call never returns | A rank skipped a call, used another M, or was built with another `mode`, or (fused) a sender splits its slab into fewer `chunks` than its receiver, so a band or a barrier never arrives | Same arguments and the same calls on every rank |
-| Wrong results, no error | A per-shard A scale; the same scale slice on every rank; (fused) a sender with more `chunks` than its receiver, whose band waits then pass before the rows have landed; an fp8 weight not through `preshuffle_b`, or a weight not identical on every rank; `acquire="none"` with `CCO_UNCACHED_WINDOW=0`; `c` read after the next call at that M; `send_buffer` written from a stream not ordered after the previous call | See [5. Calling the operator](#5-calling-the-operator) |
+| Wrong results, no error | A per-shard A scale; the same scale slice on every rank; (fused) a sender with more `chunks` than its receiver, whose band waits then pass before the rows have landed; an fp8 weight not through `preshuffle_b`, or a weight not identical on every rank; `c` read after the next call at that M; `send_buffer` written from a stream not ordered after the previous call | See [5. Calling the operator](#5-calling-the-operator) |
 | The first call at a new M is slow | It compiles that M's kernels | Warm every M before timing or capturing |
 
 ## Further reading

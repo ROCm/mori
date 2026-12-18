@@ -93,8 +93,9 @@ the third on the 70B shape.
 `acquire="none"` drops the invalidate as well and is what the tables use. It is
 correct because cco allocates windows uncached by default
 (`CCO_UNCACHED_WINDOW`): A's loads from the window never hit a cached line, so
-there is no stale one to invalidate, and they cannot pass the spin's loads. With
-`CCO_UNCACHED_WINDOW=0` use the default, `acquire="inv"`.
+there is no stale one to invalidate, and they cannot pass the spin's loads.
+`A2aGemmOp` takes it on such a window unless told otherwise; on a cached one
+(`CCO_UNCACHED_WINDOW=0`) it takes `acquire="inv"` and refuses `"none"`.
 
 ## Measured
 
@@ -303,11 +304,18 @@ bf16 GEMM is 12–36% slower than hipBLASLt here, most at `m_local` 3968, where
 16 x 21 = 336 tiles fill 1.3 waves of 256 CUs. The best fused cell is 70–112 us
 over `gemm-only`.
 
-`wait="segment"` loses here. On another node of the same kind, at 256x256 with
-`acquire=inv`, it took 1.13–1.44x `tile`'s time. With four bands that was 433 /
-758 / 1118 us against 369 / 598 / 774 us; with eight it was 409 / 709 / 1045
-against 361 / 606 / 828 us. At 128x256 tiles the ratio was 1.35–1.57x. Hence
-`BF16_WAIT = "tile"`.
+`wait="segment"` loses here, and most of what it loses is its acquire. On
+another node of the same kind, at 256x256 with `acquire=inv`, it took
+1.13–1.44x `tile`'s time. With four bands that was 433 / 758 / 1118 us against
+369 / 598 / 774 us; with eight it was 409 / 709 / 1045 against 361 / 606 /
+828 us. At 128x256 tiles the ratio was 1.35–1.57x. Under `segment` each of a
+tile's eight waves invalidates before each remote segment, 56 times a tile at
+P=8, against `tile`'s once. With `acquire="none"` (MiniMax-H3's real rows,
+4736 / 9216 / 13696 tokens per rank; FlyDSL 0.5.5, 2026-12-18, three
+interleaved rounds) `segment` took 19–29% less and was still 0.9 / 0.9 / 3.2%
+slower than `tile` with four bands, and within 0.4% of it with eight. Hence
+`BF16_WAIT = "tile"`. Dropping `tile`'s single acquire per tile saved
+0.0–0.4% in the same runs.
 
 ### BF16 on four waves
 
@@ -384,8 +392,8 @@ GEMM, barrier over the same window. `C` belongs to the op and the next call
 with the same `M` overwrites it; `send` may be refilled as soon as a call is
 on the stream, since the closing barrier holds every rank until every GEMM
 has finished reading. The op captures into a CUDA graph and replays like a
-fresh call. `acquire` defaults to `"inv"`; the tables use `"none"`, which
-relies on cco's default uncached window.
+fresh call. `acquire` defaults to `"none"` on cco's default uncached window,
+as in the tables, and to `"inv"` on a cached one.
 
 Through the op (defaults, `acquire="none"`, graph replay, input written into
 `send_buffer`), the 70B shape at P=8 measured 136.6 / 262.0 / 430.9 us fused

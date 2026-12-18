@@ -206,6 +206,9 @@ class Bench:
             world, rank, uid, per_rank_vmm=2 * cap + VMM_SLACK
         )
         self.mem = self.comm.alloc_mem(cap)
+        if args.acquire is None:
+            # A2aGemmOp's default: no invalidate on an uncached window.
+            args.acquire = "none" if self.mem.uncached else "inv"
         self.win = self.comm.register_window(self.mem.ptr, self.mem.size)
         reqs = CCODevCommRequirements()
         reqs.gda_connection_type = GDA_CONNECTION_NONE
@@ -590,7 +593,13 @@ def build_parser():
         default=["segment"],
         help="'none' is diagnostic: no waits, so not validated",
     )
-    p.add_argument("--acquire", choices=("inv", "none"), default="inv")
+    p.add_argument(
+        "--acquire",
+        choices=("inv", "none"),
+        default=None,
+        help="default: A2aGemmOp's, none on an uncached window (cco's default), "
+        "else inv",
+    )
     p.add_argument(
         "--gemm-impl",
         choices=("flydsl", "triton"),

@@ -192,11 +192,30 @@ def case_reject(comm, n, k):
     }
 
 
+def case_acquire(comm, n, k):
+    """What ``acquire`` each op took, and whether the window was uncached: no
+    call, so it runs on a cached window too."""
+
+    def built(**kw):
+        try:
+            with A2aGemmOp(comm, n=n, k=k, m_max=256, **kw) as op:
+                return {"acquire": op.acquire, "uncached": op.mem.uncached}
+        except ValueError as e:
+            return {"rejected": f"ValueError: {e}"}
+
+    return {
+        "default": built(),
+        "none": built(acquire="none"),
+        "inv": built(acquire="inv"),
+        "bf16_4w": built(quant="bf16", waves=4),
+    }
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument(
         "--case",
-        choices=("correct", "skew", "self_test", "reject", "all"),
+        choices=("correct", "skew", "self_test", "reject", "acquire", "all"),
         required=True,
     )
     p.add_argument("--mode", default="fused")
@@ -210,9 +229,10 @@ def main() -> int:
     rank, world, uid = _setup()
     k = world * args.k_shard
     m_max = max(M_PLAN)
-    # "all": every case but reject, an op each, keyed case/mode, with /bf16 for
-    # quant="bf16" and /4w for its 4-wave GEMM. reject stays a launch of its
-    # own: it needs the communicator's first dev-comm.
+    # "all": every case but reject and acquire, an op each, keyed case/mode,
+    # with /bf16 for quant="bf16" and /4w for its 4-wave GEMM. reject stays a
+    # launch of its own, as it needs the communicator's first dev-comm, and so
+    # does acquire, which also runs on a cached window (CCO_UNCACHED_WINDOW=0).
     if args.case == "all":
         runs = [("self_test", "fused", "ptpc", 8), ("self_test", "fused", "bf16", 8)]
         runs += [
@@ -233,6 +253,8 @@ def main() -> int:
         for case, mode, quant, waves in runs:
             if case == "reject":
                 res = case_reject(comm, args.n, k)
+            elif case == "acquire":
+                res = case_acquire(comm, args.n, k)
             else:
                 x = _Inputs(rank, world, args.n, k, quant)
                 with A2aGemmOp(
