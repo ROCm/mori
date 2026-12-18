@@ -4056,7 +4056,7 @@ TEST(PeerPoolReview1217, F2LeasedLeadersOfAFastClassDoNotStallATierThatHasKeysTo
   }
 }
 
-// Codex's question: under weighted rules a pass starts with the bytes that are already on their
+// Under weighted rules a pass starts with the bytes that are already on their
 // way counted as covered (LeavingBytes). A ranking from the master or an in-process source can
 // name those same keys; each is then answered "in flight" and its bytes are added again.
 TEST(PeerPoolReview1217, QueuedBytesNamedAgainByARankingAreNotCountedTwice) {
