@@ -231,10 +231,7 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
     std::vector<uint64_t> keys(worldSize);
     bootNet.Allgather(&key, keys.data(), sizeof(uint64_t));
     bool same = std::all_of(keys.begin(), keys.end(), [&](uint64_t k) { return k == keys[0]; });
-    if (same && keys[0] != 0 && keys[0] != kKeyConflict) {
-      info->second.extraRefs++;
-      return memObjPool.at(localPtr);
-    }
+    if (same && keys[0] != 0 && keys[0] != kKeyConflict) return memObjPool.at(localPtr);
     if (!same || keys[0] != 0) {
       MORI_APP_ERROR(
           "RegisterSymmMemObj {:p} ({} bytes): the PEs' pointers are pooled with different peers "
@@ -498,7 +495,7 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
 SymmMemObjPtr SymmMemManager::AddToPool(void* localPtr, SymmMemObjPtr obj, ObjKind kind,
                                         uint64_t key) {
   memObjPool[localPtr] = obj;
-  objInfos[localPtr] = {kind, 0, key};
+  objInfos[localPtr] = {kind, key};
   return obj;
 }
 
@@ -510,14 +507,11 @@ void SymmMemManager::DropPoolObj(void* localPtr) {
   objInfos.erase(localPtr);
 }
 
+// Registrations are not counted: callers register on every use, and a buffer freed after one
+// deregistration may come back at the same address.
 void SymmMemManager::DeregisterSymmMemObj(void* localPtr) {
   auto it = objInfos.find(localPtr);
-  if (it == objInfos.end()) return;
-  if (it->second.extraRefs > 0) {
-    it->second.extraRefs--;
-    return;
-  }
-  if (it->second.kind == ObjKind::Registered) DropPoolObj(localPtr);
+  if (it != objInfos.end() && it->second.kind == ObjKind::Registered) DropPoolObj(localPtr);
 }
 
 void SymmMemManager::DeregisterHeapObj(SymmMemObjPtr heapObj) {

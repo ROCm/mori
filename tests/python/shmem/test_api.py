@@ -323,52 +323,102 @@ def _test_register_shmem_buffer(rank, world_size, port, mode):
         ), f"free memory {free[0]} -> {free[1]}"
 
 
+def _allgather_handles(rank, world_size, n, count):
+    from mori.ccl import AllgatherSdma
+
+    return [
+        AllgatherSdma(
+            rank,
+            world_size,
+            input_buffer_size=n * 4,
+            output_buffer_size=n * 4 * world_size,
+        )
+        for _ in range(count)
+    ]
+
+
+def _gathers_into(ag, out, rank, world_size, n):
+    """Whether ag gathers every rank's (rank + 1) into out."""
+    out.zero_()
+    torch.cuda.synchronize()
+    torch.distributed.barrier()  # no peer writes into out before it is cleared
+    inp = torch.full((n,), rank + 1, dtype=torch.uint32, device="cuda")
+    assert ag(inp, out, n)
+    torch.cuda.synchronize()
+    want = torch.arange(1, world_size + 1, dtype=torch.int32, device="cuda")
+    return torch.equal(out.view(torch.int32), want.repeat_interleave(n))
+
+
 def _test_register_other_peers(rank, world_size, port):
     """A buffer pooled with other peers is not shared: every PE rejects the registration, and
     the pooled one keeps working."""
     import os
 
     os.environ["MORI_ENABLE_SDMA"] = "1"
-    from mori.ccl import AllgatherSdma
-
     n = 1 << 16
     with TorchDistContext(rank=rank, world_size=world_size, master_port=port):
         shmem.shmem_torch_process_group_init("default")
-        ag1, ag2 = (
-            AllgatherSdma(
-                rank,
-                world_size,
-                input_buffer_size=n * 4,
-                output_buffer_size=n * 4 * world_size,
-            )
-            for _ in range(2)
-        )
+        ag1, ag2, ag3 = _allgather_handles(rank, world_size, n, 3)
         a = torch.zeros(n * world_size, dtype=torch.uint32, device="cuda")
         b = torch.zeros_like(a)
-        inp = torch.full((n,), rank + 1, dtype=torch.uint32, device="cuda")
-        want = torch.arange(1, world_size + 1, dtype=torch.int32, device="cuda")
-        want = want.repeat_interleave(n)
-
-        def gathers_into_a(ag):
-            a.zero_()
-            torch.cuda.synchronize()
-            torch.distributed.barrier()  # no peer writes into a before it is cleared
-            assert ag(inp, a, n)
-            torch.cuda.synchronize()
-            return torch.equal(a.view(torch.int32), want)
-
         ag1.register_output_buffer(a)
         ag2.register_output_buffer(a)  # every PE names a: shared
-        assert gathers_into_a(ag2), "allgather through the shared registration"
-        ag2.deregister_output_buffer(a)
+        assert _gathers_into(ag2, a, rank, world_size, n), "shared registration"
         # PE 0 names a, pooled with every PE's a; the others name b.
         with pytest.raises(RuntimeError):
-            ag2.register_output_buffer(a if rank == 0 else b)
-        assert not ag2.is_output_registered(a if rank == 0 else b)
-        assert gathers_into_a(ag1), "allgather through the first registration"
+            ag3.register_output_buffer(a if rank == 0 else b)
+        assert not ag3.is_output_registered(a if rank == 0 else b)
+        assert _gathers_into(ag1, a, rank, world_size, n), "first registration"
         ag1.deregister_output_buffer(a)
         torch.distributed.barrier()
-        del ag1, ag2
+        del ag1, ag2, ag3
+        shmem.shmem_finalize()
+        assert _hip_last_error() == "hipSuccess"
+
+
+def _test_reregister_after_free(rank, world_size, port):
+    """A buffer registered twice and deregistered once leaves the pool: memory allocated later
+    at its address gets its own registration, not the freed buffer's mappings."""
+    import ctypes
+    import os
+
+    from mori.shmem.tensor_utils import MoriShmemBuffer
+
+    os.environ["MORI_ENABLE_SDMA"] = "1"
+    # HIP hands a freed 4 MiB buffer's address back with new memory; smaller buffers can come
+    # back with the old memory, where a stale mapping still works.
+    nbytes = 4 << 20
+    n = nbytes // 4 // world_size
+    with TorchDistContext(rank=rank, world_size=world_size, master_port=port):
+        shmem.shmem_torch_process_group_init("default")
+        hip = _mori_hip()
+        assert hip.hipSetDevice(torch.cuda.current_device()) == 0
+
+        def raw_buffer():
+            ptr = ctypes.c_void_p()
+            assert hip.hipMalloc(ctypes.byref(ptr), ctypes.c_size_t(nbytes)) == 0
+            buf = MoriShmemBuffer(ptr.value, nbytes, torch.uint8)
+            return ptr, torch.as_tensor(buf, device="cuda").view(torch.uint32)
+
+        ag1, ag2 = _allgather_handles(rank, world_size, n, 2)
+        p, tp = raw_buffer()
+        ag1.register_output_buffer(tp)
+        ag2.register_output_buffer(tp)  # never deregistered before q is registered
+        ag1.deregister_output_buffer(tp)
+        del tp
+        torch.cuda.synchronize()
+        # HIP can fail to export new memory at an address a peer still maps.
+        torch.distributed.barrier()
+        assert hip.hipFree(p) == 0
+        q, tq = raw_buffer()
+        print(f"Rank {rank}: freed address reused: {q.value == p.value}")
+        ag1.register_output_buffer(tq)
+        assert _gathers_into(ag1, tq, rank, world_size, n), "buffer at a freed address"
+        ag1.deregister_output_buffer(tq)
+        torch.distributed.barrier()
+        del ag1, ag2, tq
+        torch.cuda.synchronize()
+        assert hip.hipFree(q) == 0
         shmem.shmem_finalize()
         assert _hip_last_error() == "hipSuccess"
 
@@ -426,6 +476,17 @@ def test_register_other_peers(world_size):
     """A registration whose pointer is pooled with other peers fails on every PE"""
     torch.multiprocessing.spawn(
         _test_register_other_peers,
+        args=(world_size, get_free_port()),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("world_size", (2, 8))
+def test_reregister_after_free(world_size):
+    """Registering memory at a freed, deregistered buffer's address maps the new memory"""
+    torch.multiprocessing.spawn(
+        _test_reregister_after_free,
         args=(world_size, get_free_port()),
         nprocs=world_size,
         join=True,
