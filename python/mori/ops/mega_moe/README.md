@@ -114,6 +114,43 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
   - Moving the combine's puts to a second SDMA channel, issued by the last early workgroup, measured
     1.000-1.005 at EP4 T 2048-32768: dispatch and combine share one copy engine per link, which is
     busy 88-94 % of the call from T 8192.
+  - `_G1_EARLY_SPANS` (V4.1 Flash EP4, V4 Pro EP4): inside a span the last 128 workgroups first run GEMM1 tiles,
+    then leave for GEMM2 once their XCD's list of GEMM1 work has passed 8/16 of the call's work items. Kernels carry
+    `_ew128f8`. A span needs 128-row GEMM1 tiles: a call of up to 1024 tokens on 64-row tiles (V4.1 Flash EP4 at
+    `m_max` 4096 or less) keeps the rule. Against the rule above at `m_max` 16384 (both orders, warm and cold, outputs
+    bit for bit equal):
+
+    | layout, rows | span (tokens a rank) | gain |
+    |---|---|---|
+    | Flash EP4, fp8 | 1024-3072 | -2.1..-3.6 % at 1024-2048, -1.1..-1.4 % at 2560, -1.5..-2.5 % at 3072 |
+    | Flash EP4, bf16 | 768-2047 | -4.3..-4.9 % at 768, -10..-11.5 % at 1024, -10..-10.4 % at 1280-1792, -11..-12 % at 1920-2047 |
+    | Pro EP4, fp8 | 1792-4096 | -1.8..-2.7 % at 1792-2048, -3.0..-3.2 % at 2560, -1.7..-2.0 % at 3072, -2.1..-2.8 % at 4096 |
+    | Pro EP4, bf16 | 1152-2047 | -6.8..-7.4 % at 1152, -10.8..-11 % at 1280, -13.1..-13.8 % at 1536, -14.5..-14.9 % at 1792, -15.6..-16.8 % at 1920-2047 |
+
+    Slower, level, or behind the span build: from T 513, 32-96 workgroups that skip GEMM1, Flash bf16 rows at 2048,
+    Pro fp8 rows at 768-1536, Flash fp8 rows at 4096, and EP8 (+3..+6 %, fp8 rows, Flash and Pro, T 1024-2048).
+  - A layout listed in `_G1_EARLY_SPANS` (V4.1 Flash EP4, V4 Pro EP4; with bf16 rows V4.1 Flash EP8 and V4 Pro EP8)
+    picks its early builds by `max_tokens`: every rank of an uneven call takes the largest rank's (a rank of at most
+    256 tokens inside a span keeps its own). With fp8 rows at EP4 (`_G1_SPAN_TOP`) only the largest rank runs the span
+    build; a lighter rank (at Flash, one above 256 tokens) takes the rule by `max_tokens` (span builds on every rank:
+    Flash 2560, 2048, 1024, 512 -4.3..-5.4 %, Pro 4096, 2048, 2048, 0 0..+0.2 %). Uneven calls against c0505909b
+    (both orders, warm and cold):
+
+    | tokens a rank | Flash fp8 rows | Flash bf16 rows | Pro fp8 rows | Pro bf16 rows |
+    |---|---|---|---|---|
+    | 2048, 1024, 1024, 0 | +0.3..+0.5 % | -1.5..-1.6 % | -2.0..-2.9 % | -16.5..-17.4 % |
+    | 2560, 2048, 1024, 512 | -7.8..-9.0 % | | | |
+    | 3072, 1536, 1536, 512 | | | -13.6..-14.4 % | |
+    | 4096, 2048, 2048, 0 | -6.2..-6.3 % | -8.3..-8.5 % | -7.4..-8.7 % | -17.5..-18.5 % |
+    | 8192, 4096, 4096, 0 | -12.8..-13.3 % | -10.5..-10.9 % | -14.0..-14.7 % | -19.5..-19.7 % |
+
+    The 2048-token rank of 2048, 1024, 1024, 0 runs its span build as in a uniform call (it cannot tell the two
+    apart): +0.3..+0.5 % here against -2.8..-3.3 % at T 2048.
+
+    | EP8 bf16 rows, tokens a rank | Flash | Pro |
+    |---|---|---|
+    | 4096, 2048, 2048, 0, 2048, 2048, 1024, 0 | -2.0..-2.2 % | -9.2..-9.6 % |
+    | 8192, 4096, 4096, 0, 4096, 4096, 2048, 0 | -11 % | -16..-16.5 % |
 - `comb_rows=` (env `MM_COMB_ROWS=bf16|fp8`, alike on every rank, wins; ranks that disagree get a
   ValueError at construction) is the precision of the expert rows the combine sums.
   - `"bf16"` (the default): each expert row returns as `bf16(f32(row) * f32(weight))` and the combine
@@ -126,7 +163,8 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
     ranks start 96 early GEMM2 workgroups from 4096 tokens (above). The big path's kernels carry `_cb16`
     (and `_ct4`) in their names.
   - `"fp8"`: the rows return as fp8 1x32 (e8m0 scales), half the bytes, as aiter's fp8 return. The
-    big path's kernels, passes and outputs are the ones it had before bf16 rows existed. On the
+    big path's passes and outputs are the ones it had before bf16 rows existed (on DeepSeek V4 some of its
+    kernels differ: DeepSeek V4 per-call settings, below). On the
     small path a DeepSeek V4 rank may then send fp8 rows by aiter's rule (Small calls); M3's small
     path sends bf16 rows in both modes.
   - MiniMax M3: the default moves the big path's rows from fp8 1x32 to bf16 (the small path's were
@@ -211,7 +249,9 @@ differently in one call.
 | 4 .. 128 | W1 and W2 loads streamed (`nt`, no L2 allocation) |
 | <= 256 | the prepare publishes each run as one put (no counting sort), and GEMM1 publishes each tile to GEMM2 at once |
 | < 512 | the combine waits and counts only in the blocks that own tokens |
-| <= 1024 | one workgroup builds the receiver's layout in LDS |
+| <= 1024 (V4 Pro EP8: 768, V4.1 Flash EP8: 640) | one workgroup builds the receiver's layout in LDS |
+| <= 2048 at EP4 (V4.1 Flash, V4 Pro), <= 4096 on V4.1 Flash EP8, FP8 rows | return puts of 4 (EP4) / 8 (EP8) sort tiles instead of 16 |
+| 512 .. 8192 on V4.1 Flash EP4, 512 .. 4096 on V4 Pro EP4, FP8 rows, where the instance's own combine does not (`m_max` 16384 and up) | the combine loads all of a token's rows before its math |
 
 At every T, the layout acquires once per workgroup, a block releases only
 what it wrote, and the layout-done count is one atomic. Above 1024 tokens
@@ -721,9 +761,11 @@ rows):
 | 384 | 626.5 | 623.7 | 875.8 | 1.00 | 0.72 | 1.01 |
 | 512 | 701.7 | 700.5 | 897.5 | 1.00 | 0.78 | 1.01 |
 
-**Big path at EP4, FP8 rows** (96 experts a rank), us per call, warm caches
-only, measured the same way (same weights, two arms a side, both build
-orders); "aiter" is aiter's default route at `m_max` 16384 (V4.1 Flash: its
+**Big path at EP4, FP8 rows** (96 experts a rank; without `MM_RULE`, the
+DeepSeek V4 per-call settings and `_G1_EARLY_SPANS`, the defaults with them:
+[DeepSeek V4](#deepseek-v4)), us per call, warm caches only, measured the same
+way (same weights, two arms a side, both build orders); "aiter" is aiter's
+default route at `m_max` 16384 (V4.1 Flash: its
 large route; V4 Pro: its staged route), "mori" the op at `m_max` 16384 with
 `comb_rows="fp8"`; the ratio is mori / aiter. Both arms send FP8 1x32
 combine rows (aiter's staged route from a capacity of 1024).
@@ -739,10 +781,12 @@ combine rows (aiter's staged route from a capacity of 1024).
 
 With per-rank rows T x (1, .5, .5, 0) at `max_tokens` = T, mori / aiter is
 1.41 (T 2048) and 1.70 (T 8192) on V4.1 Flash, 0.70 and 0.65 on V4 Pro (the
-same arms, FP8 rows on both, warm).
+same arms and builds, FP8 rows on both, warm; with the defaults 1.39 and 0.66
+at T 2048).
 
 **Big path settings (`MM_RULE`).** On these four layouts two settings of the
-big path are on by default (the table above ran without them); every other
+big path are on by default (the table above ran without them, and `MM_RULE=0`
+does not reproduce it: the per-call settings below have no switch); every other
 shape, M3 included, runs without them. `MM_RULE=N` (alike on every rank)
 sets them on any shape and `MM_RULE=0` turns them off. They pick kernel
 variants only: outputs are bit for bit equal with and without them (BF16 and
@@ -768,7 +812,8 @@ FP8 rows, EP4 and EP8, even and uneven token counts, a late rank).
 | V4.1 Flash EP4, V4 Pro EP4, V4.1 Flash EP8 | 3 |
 | V4 Pro EP8 | 2 (bit 1 changes nothing there) |
 
-The defaults against `MM_RULE=0` on the big path at `m_max` 16384, us per
+The defaults against `MM_RULE=0` on the big path at `m_max` 16384 (both without
+the DeepSeek V4 per-call settings and `_G1_EARLY_SPANS`), us per
 call, the slowest rank's median, chain of 8 layers: every arm reads the same
 weight copies, two arms a side, the first-built arm thrown away, the arms
 alternating, the mean of the forward and mirrored build orders (separate
@@ -817,7 +862,8 @@ FP8 rows (`comb_rows="fp8"` on both arms), warm:
 | 2048 | 762.9 | 744.3 | 0.976 | - | - | - | 616.8 | 583.6 | 0.946 | - | - | - |
 | 4096 | 1196.3 | 1167.2 | 0.976 | - | - | - | - | - | - | - | - | - |
 
-Against aiter in the same processes (EP4, `m_max` 16384 on both sides, warm):
+Against aiter in the same processes (EP4, `m_max` 16384 on both sides, warm;
+without the per-call settings and `_G1_EARLY_SPANS`, see below for the defaults with them):
 with BF16 rows on both (aiter `combine_wire="bf16"`), the defaults are 0.73 /
 0.75 / 0.68 of aiter on V4.1 Flash at T 513 / 768 / 1024 (`MM_RULE=0`: 0.85 /
 0.81 / 0.72) and 0.73 / 0.78 / 0.75 / 0.66 / 0.67 on V4 Pro at T 513 / 768 /
@@ -826,6 +872,85 @@ rows on both (aiter `combine_wire="auto"`), 1.15 / 1.13 / 1.15 / 1.13 / 1.02
 on V4.1 Flash at T 513 / 768 / 1024 / 2048 / 4096 (`MM_RULE=0`: 1.41 / 1.35
 / 1.29 / 1.16 / 1.05) and 0.71 / 0.72 / 0.59 / 0.51 / 0.51 on V4 Pro at T 513
 / 768 / 1024 / 1280 / 1536 (`MM_RULE=0`: 0.76 / 0.76 / 0.63 / 0.52 / 0.52).
+
+**DeepSeek V4 per-call settings.** These pick kernel variants by layout and
+this rank's T, with no switch; outputs are bit for bit equal to the plain
+choices, and every other shape, M3 included, keeps the plain ones. Measured on
+the big path at `m_max` 16384 against the plain choice in the same process,
+both build orders, warm and cold unless marked (1 GiB written before every replay):
+
+- FP8 rows: a return put carries 4 sort tiles (instead of 16) in calls of up
+  to 2048 tokens at EP4 (V4.1 Flash, V4 Pro), 8 in calls of up to 4096 on
+  V4.1 Flash EP8. V4.1 Flash EP4: -2.5 to -3.0 % at T 1024, -1.6 to -1.9 % at
+  2048, -1.5 to -2.1 % at 768 (warm), -2.1 to -2.4 % at per-rank tokens (2048, 1024,
+  1024, 0), -1.4 to -1.6 % at 513 cold (level warm); V4 Pro EP4: -1.8 to -2.5 %
+  at 1024, -1.5 to -1.8 % at 2048, -0.8 to -1.0 % at (2048, 1024, 1024, 0),
+  -1.0 to -1.2 % at 513 cold (level warm); V4.1 Flash EP8: -0.4 to -1.6 % at
+  513-4096. Flash EP4 at 4096 was level, 2 tiles +7 % at 768, 4 tiles on Flash
+  EP8 +0.5 to +1.2 %; V4 Pro EP8 within noise.
+- The grid layout instead of one workgroup's from 769 tokens on V4 Pro EP8
+  (-0.6 to -1.0 % at T 1024 with FP8 rows, and with BF16 rows warm; level at 513-896) and from
+  641 on V4.1 Flash EP8 (-0.6 to -1.3 % at 768-896; level at 513-640).
+- FP8 rows at EP4 (V4.1 Flash, V4 Pro): where the instance's combine does not
+  load a token's rows before its math (`m_max` 16384), a second combine that
+  does runs the calls of 512 to 8192 tokens on V4.1 Flash and 512 to 4096 on
+  V4 Pro: V4.1 Flash -0.8 to -1.9 % at T 513-2048, -0.8 to -1.2 % at 4096-8192,
+  -0.8 to -1.3 % at (2048, 1024, 1024, 0); V4 Pro -0.3 to -1.3 % at 513-2048
+  (513 cold; level at 1024 warm), -0.5 % at 4096. At EP8 it was within noise.
+
+The per-call settings and `_G1_EARLY_SPANS` together, against the builds
+without either (separate processes, both build orders, warm and cold, the
+same rows on both sides; "level": within the spread of identical builds; a
+list of numbers: the tokens of each rank):
+
+| layout | T | FP8 rows | BF16 rows |
+|---|---|---|---|
+| V4.1 Flash EP4 | 513 | -2.1 to -2.7 % | level |
+| | 768 | -2.1 to -3.3 % | -5.0 to -5.4 % |
+| | 1024 | -4.7 to -5.8 % | -9.5 to -11.3 % |
+| | 2048 | -5.7 to -5.9 % | level |
+| | 4096 | -0.8 to -1.1 % | level |
+| | 2048, 1024, 1024, 0 | -2.4 to -2.8 % | -1.7 to -2.2 % |
+| V4 Pro EP4 | 513 | -1.7 to -2.7 % | level |
+| | 1024 | -2.8 to -3.6 % | level |
+| | 2048 | -3.5 to -3.9 % | level |
+| | 4096 | -2.4 to -2.7 % | level |
+| | 2048, 1024, 1024, 0 | -4.8 to -5.7 % | -16.7 to -17.2 % |
+| | 3072, 1536, 1536, 512 | -15.0 to -15.7 % | -13.0 to -14.2 % |
+| V4.1 Flash EP8 | 768 | -1.6 to -2.2 % | -0.7 to -1.0 % |
+| | 1024 | -0.5 to -1.1 %, inside the A/A in one order | level |
+| | 2048 | -0.7 to -0.9 % cold, level warm | level |
+| | 4096, 2048, 2048, 0, 2048, 2048, 1024, 0 | -1.8 to -2.6 % | -2.1 to -2.4 % |
+| V4 Pro EP8 | 768, 2048 | level | level |
+| | 1024 | -1.0 to -1.3 % | -0.5 to -1.2 % |
+| | 4096, 2048, 2048, 0, 2048, 2048, 1024, 0 | level | -9.0 to -9.8 % |
+
+The defaults against aiter at `m_max` 16384 on both sides, the same processes
+(FP8 rows against `combine_wire="auto"`, BF16 rows against `"bf16"`; us per
+call warm, ratios warm / cold):
+
+| layout | T | mori FP8 rows | aiter auto | ratio | cold | mori BF16 rows | aiter bf16 | ratio | cold |
+|---|---|---|---|---|---|---|---|---|---|
+| V4.1 Flash EP4 | 513 | 440.7 | 402.3 | 1.10 | 1.09 | 472.3 | 647.0 | 0.73 | 0.75 |
+| | 768 | 468.9 | 437.0 | 1.07 | 1.07 | 524.0 | 737.2 | 0.71 | 0.72 |
+| | 1024 | 511.9 | 476.4 | 1.07 | 1.07 | 577.0 | 938.5 | 0.61 | 0.62 |
+| | 2048 | 699.6 | 656.9 | 1.07 | 1.07 | 884.5 | 1492.7 | 0.59 | 0.59 |
+| | 4096 | 1153.9 | 1128.9 | 1.02 | 1.02 | 1693.5 | 2644.1 | 0.64 | 0.64 |
+| | 2048, 1024, 1024, 0 | 835.1 | 599.1 | 1.39 | 1.40 | 1062.0 | 1289.9 | 0.82 | 0.83 |
+| V4 Pro EP4 | 513 | 708.0 | 1013.9 | 0.70 | 0.71 | 718.2 | 972.3 | 0.74 | 0.74 |
+| | 1024 | 793.6 | 1375.5 | 0.58 | 0.58 | 1031.4 | 1368.8 | 0.75 | 0.75 |
+| | 2048 | 1128.0 | 2087.6 | 0.54 | 0.54 | 1281.2 | 2173.1 | 0.59 | 0.59 |
+| | 4096 | 1817.9 | 3543.2 | 0.51 | 0.52 | 2296.8 | 3887.2 | 0.59 | 0.59 |
+| | 2048, 1024, 1024, 0 | 1218.1 | 1845.7 | 0.66 | 0.66 | 1388.9 | 1965.5 | 0.71 | 0.71 |
+| | 3072, 1536, 1536, 512 | 1124.4 | 2152.8 | 0.52 | 0.52 | 1674.5 | 2303.5 | 0.73 | 0.72 |
+| V4.1 Flash EP8 | 768 | 355.0 | 318.6 | 1.11 | 1.13 | 384.0 | 523.5 | 0.73 | 0.74 |
+| | 1024 | 396.6 | 352.6 | 1.12 | 1.13 | 448.6 | 607.6 | 0.74 | 0.74 |
+| | 2048 | 579.1 | 615.7 | 0.94 | 0.94 | 704.6 | 1073.7 | 0.66 | 0.66 |
+| | 4096, 2048, 2048, 0, 2048, 2048, 1024, 0 | 932.6 | 761.9 | 1.22 | 1.23 | 1168.7 | 1440.7 | 0.81 | 0.81 |
+| V4 Pro EP8 | 768 | 523.7 | 501.3 | 1.04 | 1.05 | 550.1 | 746.5 | 0.74 | 0.75 |
+| | 1024 | 622.8 | 568.9 | 1.09 | 1.09 | 668.8 | 875.6 | 0.76 | 0.76 |
+| | 2048 | 936.0 | 917.2 | 1.02 | 1.02 | 1052.2 | 1542.4 | 0.68 | 0.69 |
+| | 4096, 2048, 2048, 0, 2048, 2048, 1024, 0 | 1387.0 | 1062.0 | 1.31 | 1.31 | 1599.5 | 2188.6 | 0.73 | 0.73 |
 
 ## Performance
 
@@ -838,11 +963,13 @@ one on each half of the node), and each cell pools them. "cold": 1 GiB written b
 cold), else warm. A ratio is mori / aiter; "=" marks a ratio within the spread of two arms of one build (A/A) in a
 build order, so the two are level there.
 
-The big-path cells (T > 512) ran with the settings of `MM_RULE=0`. On DeepSeek V4 its defaults
-([Big path settings](#deepseek-v4)) are faster at some of them, default / `MM_RULE=0` with the same rows on both
-arms: bf16 rows, V4.1 Flash 0.946 at EP4 T 1024 and 0.962 / 0.985 at EP8 T 1024 / 2048, V4 Pro EP4 0.988 at T 1024;
-fp8 rows, V4.1 Flash 0.894 / 0.976 / 0.976 at EP4 T 1024 / 2048 / 4096 and 0.935 / 0.946 at EP8 T 1024 / 2048, V4 Pro
-EP4 0.943 at T 1024. Every other cell, M3's included, runs the same builds with the defaults.
+The big-path cells (T > 512) ran with the settings of `MM_RULE=0`, without the DeepSeek V4 per-call settings and
+`_G1_EARLY_SPANS` (the defaults with them against aiter: [DeepSeek V4](#deepseek-v4), after the per-call settings).
+On DeepSeek V4 the `MM_RULE` defaults ([Big path settings](#deepseek-v4)) are faster at some of them, default /
+`MM_RULE=0` with the same rows on both arms: bf16 rows, V4.1 Flash 0.946 at EP4 T 1024 and 0.962 / 0.985 at EP8
+T 1024 / 2048, V4 Pro EP4 0.988 at T 1024; fp8 rows, V4.1 Flash 0.894 / 0.976 / 0.976 at EP4 T 1024 / 2048 / 4096
+and 0.935 / 0.946 at EP8 T 1024 / 2048, V4 Pro EP4 0.943 at T 1024. Every other cell runs the same `MM_RULE` builds
+as the defaults; M3's cells run the default builds.
 
 ### BF16 combine rows (the default)
 
@@ -1056,11 +1183,13 @@ Measured at EP8 and EP4 (the tables above):
   - T > 512: the big path of the instance of `m_max` 16384, with the shared expert outside the op (0.59-0.85 of
     aiter's staged route at T 1024-16384).
 - FP8 rows (`comb_rows="fp8"`): the same paths. The small path sends bf16 rows on uniform routing in both modes. On
-  the big path, against aiter's default: V4.1 Flash (aiter's large route) 1.21 at T 1024, 0.99 at 2048-4096,
+  the big path without `MM_RULE`, the DeepSeek V4 per-call settings and `_G1_EARLY_SPANS`, against aiter's default:
+  V4.1 Flash (aiter's large route) 1.21 at T 1024, 0.99 at 2048-4096,
   0.91-0.98 at 8192-16384 at EP8, and 1.28 / 1.17 / 1.05 at T 1024 / 2048 / 4096, 0.99-1.01 from 8192 at EP4; V4 Pro
   1.11 at 1024, 1.01 at 2048, 0.96-0.98 from 4096 at EP8 (large route), 0.48-0.62 at EP4 (staged route); M3 (staged
-  route) 0.56-0.78 at EP8, 0.48-0.71 at EP4. With `MM_RULE`'s defaults V4.1 Flash EP4 is 1.15 / 1.13 / 1.02 of
-  aiter at T 1024 / 2048 / 4096 with fp8 rows and 0.68 at T 1024 with bf16 rows (Big path settings).
+  route) 0.56-0.78 at EP8, 0.48-0.71 at EP4. With the defaults V4.1 Flash EP4 is 1.07 / 1.07 / 1.02 of aiter's
+  default at T 1024 / 2048 / 4096 with fp8 rows, and 0.61 of aiter's `"bf16"` at T 1024 with bf16 rows
+  ([DeepSeek V4](#deepseek-v4)).
 
 ## Return merge (`MM_RET_MERGE`, opt-in)
 

@@ -235,7 +235,7 @@ def compile_gemm1_sdma(
     epi_remat: int = 0, epi_lean: int = 0, device_arm: bool = False, ph_addr: int = 0, l2_state: int = 0, l2_bmx: int = 0,
     short_rows: int = 0, mid_rows: int = 0, fx_bits: int = 0, act: str = "silu", swiglu_alpha: float = 1.702,
     lay1: bool = False, khm: int = 0, epi_t0: int = 0, l2_g2bm: int = 256, early_wgs: int = 0,
-    silu_rcp: int = 0,
+    early_frac: int = 0, silu_rcp: int = 0,
     ret_merge: int = 0,
 ):
     # fmt: on
@@ -476,6 +476,11 @@ def compile_gemm1_sdma(
     G1_EARLY = int(early_wgs)
     if G1_EARLY and not (hoist_prologue and l2_state and 0 < G1_EARLY < num_cu - 1):
         raise ValueError("early_wgs: with hoist_prologue and lever 2, fewer than num_cu - 1")
+    # ``early_frac`` (sixteenths, 0 = off): the early workgroups run GEMM1 tiles until their XCD list's claims pass
+    # this fraction of the work items, then go to GEMM2
+    G1_FRAC = int(early_frac)
+    if G1_FRAC and not (G1_EARLY and 0 < G1_FRAC < 16 and EPI_T0):
+        raise ValueError("early_frac: 1..15, with early_wgs and epi_t0")
     ER_KEY = int(epi_remat)
     EL_KEY = int(bool(epi_lean))
     # the GEMM1 epilogue's activation (closure scalars, so in the JIT key): "silu" or "swigluoai"
@@ -552,6 +557,7 @@ def compile_gemm1_sdma(
                       + ("_xo1" if xcd_order else "")
                       + ("_xs2" if XS2 else "")
                       + (f"_ew{G1_EARLY}" if G1_EARLY else "")
+                      + (f"f{G1_FRAC}" if G1_FRAC else "")
                       + ("_fo1" if fin_off else "")
                       + ("_sp1" if sa_pack else "")
                       + (f"_ad{a_dbuf}" if a_dbuf else "")
@@ -1247,7 +1253,7 @@ def compile_gemm1_sdma(
                                 wr(HX_Q, bid & fx.Int32(7))
                             if const_expr(XS2):
                                 wr(HX_F, fx.Int32(0))
-                            if const_expr(G1_EARLY):
+                            if const_expr(G1_EARLY and not G1_FRAC):
                                 # an early workgroup: a dead first ticket (the m-tile 0 placeholder, no claim)
                                 if bid >= fx.Int32(num_cu - G1_EARLY):
                                     publish(total_work, fx.Int32(0))
@@ -1349,10 +1355,21 @@ def compile_gemm1_sdma(
                             ct = fx.Int32(0)
                             tl2 = fx.Int32(0)
                             gt2 = fx.Int32(0)
+                            ex = fx.Int32(0)
                             if const_expr(EPI_T0):
                                 if tid == fx.Int32(0):
                                     y_e = rd(HX_Q)
-                                    cj = fx.Int32(comm_ops.atomic_add_agent(xhead(y_e), fx.Int32(1)))
+                                    if const_expr(G1_FRAC):
+                                        # an early workgroup past the fraction claims nothing: a dead next ticket
+                                        if bid >= fx.Int32(num_cu - G1_EARLY):
+                                            hj = fx.Int32(comm_ops.load_i32_global_system(xhead(y_e)))
+                                            ex = (hj * fx.Int32(128) >= fx.Int32(G1_FRAC) * total_work).select(
+                                                fx.Int32(1), fx.Int32(0))
+                                        cj = fx.Int32(1 << 24)
+                                        if ex == fx.Int32(0):
+                                            cj = fx.Int32(comm_ops.atomic_add_agent(xhead(y_e), fx.Int32(1)))
+                                    else:
+                                        cj = fx.Int32(comm_ops.atomic_add_agent(xhead(y_e), fx.Int32(1)))
                                     tl2 = fx.Int32(comm_ops.load_i32_global_system(xtail(y_e)))
                                     pm_e = l2_lds(l2t_addr, L2_PREV)
                                     if pm_e >= fx.Int32(0):
@@ -1445,6 +1462,10 @@ def compile_gemm1_sdma(
                                             rq_rec(pose, bme)
                                     comm_ops.store_i32_lds(l2a(l2t_addr, L2_PREV), fx.Int32(-1))
                             if tid == fx.Int32(0):
+                                if const_expr(G1_FRAC):
+                                    if ex != fx.Int32(0):
+                                        rqv = total_work
+                                        ok = fx.Int32(1)
                                 if const_expr(XS2):
                                     # not resolved and the whole queue published: the ticket's list is (or
                                     # will be) exhausted, steal now (or learn it is the end), not after the

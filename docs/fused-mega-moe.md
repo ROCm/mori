@@ -232,7 +232,8 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
   `ceil(max_tokens / n)` rows (`m_max` without `max_tokens`).
 - At 4 ranks, calls of 2048 or more tokens per rank start GEMM2 on 96 of the
   256 workgroups at once, so the combine's puts overlap GEMM1: the combine
-  has 3 links instead of 7.
+  has 3 links instead of 7 (on V4.1 Flash and V4 Pro EP4, inside the early
+  GEMM2 spans below, 128 workgroups that run GEMM1 first).
   - M3 EP4 (fp8 rows): -3 % at 2048 tokens, -9 % at 4096, -12 to -14 % at
     8192-32768.
   - With bf16 rows 8 ranks start them from 4096 tokens too.
@@ -244,6 +245,14 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
   they ran faster, and W1 / W2 streamed while an expert's rows average at
   most 3/4 of a GEMM1 tile. Outputs are bit for bit equal; `MM_RULE=0`
   turns both off. Other shapes, M3 included, run without them.
+- On DeepSeek V4 the big path also has per-call settings with no switch
+  (README "DeepSeek V4"): early GEMM2 spans at EP4 (128 workgroups that run
+  GEMM1 tiles first: V4.1 Flash from 1024 tokens with fp8 rows and from 768
+  with bf16 rows, V4 Pro from 1792 and 1152), early builds keyed on
+  `max_tokens` (a lighter rank of an uneven call takes the largest rank's),
+  and the return puts' sort tiles, the layout and the combine chosen per
+  call. Outputs are bit for bit equal; `warmup()` compiles every build a
+  `max_tokens` can reach.
 - With a large `m_max`, small calls cost more. Some per-call work scales with
   the capacity, and when 64-row tiles of the capacity do not fit the table,
   small calls use 128-row tiles. flash at 1 token per rank: 0.178 ms at

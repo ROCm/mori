@@ -87,11 +87,32 @@ _G1_EARLY_EP4 = (96, 2048)
 #: M3 EP8: -1.6 / +0.1 / +3.9 % at 2048 (hence the floor), -9 / -6 / -3 % at 4096, -15 / -8 / -7 % at 8192, -15 / -8 / -9 %
 #: at 16384; at Flash 64 and 128 lose to 96
 _G1_EARLY_B16_EP8 = (96, 4096)
+#: early GEMM2 spans by (bf16 rows, ranks, experts a rank, hidden, inter, topk): (from, to tokens, workgroups of 256,
+#: sixteenths of GEMM1 they run first), on 128-row GEMM1 tiles; a listed layout keys its early builds on max_tokens
+_G1_EARLY_SPANS: dict[tuple, tuple] = {
+    (False, 4, 96, 5120, 2304, 6): ((1024, 3072, 128, 8),),  # V4.1 Flash EP4
+    (True, 4, 96, 5120, 2304, 6): ((768, 2047, 128, 8),),
+    (False, 4, 96, 7168, 3072, 6): ((1792, 4096, 128, 8),),  # V4 Pro EP4
+    (True, 4, 96, 7168, 3072, 6): ((1152, 2047, 128, 8),),
+    (True, 8, 48, 5120, 2304, 6): (),  # V4.1 Flash EP8: _G1_EARLY_B16_EP8 by max_tokens
+    (True, 8, 48, 7168, 3072, 6): (),  # V4 Pro EP8
+}
+#: layouts whose spans serve only the call's largest rank: a lighter rank above the value takes the rule by max_tokens
+_G1_SPAN_TOP = {
+    (False, 4, 96, 7168, 3072, 6): -1,  # V4 Pro EP4: every lighter rank
+    (False, 4, 96, 5120, 2304, 6): _CHUNK_ROWS,  # V4.1 Flash EP4: not an eager rank
+}
 _EARLY_CHUNKS = 2
 #: MM_FX bit 256: the largest call whose prepare runs in the comm block alone (one token a thread)
 _SOLO_MAX = 64
 #: sort tiles per stage2 return put
 _CHUNK_TILES = 16
+#: with fp8 rows by (ranks, experts a rank, hidden, inter, topk): (sort tiles, up to tokens)
+_CHUNK_TILES_FP8 = {
+    (4, 96, 5120, 2304, 6): (4, 2048),  # V4.1 Flash EP4
+    (4, 96, 7168, 3072, 6): (4, 2048),  # V4 Pro EP4
+    (8, 48, 5120, 2304, 6): (8, 4096),  # V4.1 Flash EP8
+}
 #: with bf16 rows (twice the bytes a tile). Against 16, both orders: Flash EP8 -2.7 / -1.5 / -1.4 / -0.3 % at T 1024 / 2048 /
 #: 4096 / 8192; Flash / M3 EP4 -3.5 / -4.5 % at 1024, -2.3 / -6 % at 2048, +-0.2 % from 4096; 8 and 2 lose to 4 (Flash EP8)
 _CHUNK_TILES_B16 = 4
@@ -103,8 +124,15 @@ _FP8_ROW_GROUP = 32
 _B16_SEND_MIN = 1.5
 #: the combine of the blocks that own a token, for calls with fewer tokens than combine blocks
 _COMB_ACT = 2
+#: fp8 rows: the loads-first combine in calls of up to these many tokens where the instance's own combine is not one
+_LDF_CALL = {
+    (4, 96, 5120, 2304, 6): 8192,  # V4.1 Flash EP4
+    (4, 96, 7168, 3072, 6): 4096,  # V4 Pro EP4
+}
 #: calls of at most this many tokens on a rank build the layout in one workgroup
 _LAY1_MAX = 1024
+#: the same on V4 Pro / V4.1 Flash EP8
+_LAY1_MAX_BY = {(8, 48, 7168, 3072, 6): 768, (8, 48, 5120, 2304, 6): 640}
 #: W1 / W2 load cache modifiers (3 = nt | sc0) and the token range of the calls that stream them
 _NT, _NT_TOKENS = (3, 3), (4, 128)
 #: (GEMM1 tile_n, up to tokens) and (short rows of a 64-row tile, up to tokens)
@@ -486,7 +514,6 @@ class MegaMoeOp:
         # MM_SILU_RCP=1: GEMM1's silu as g * v_rcp_f32(1 + exp2(-g log2 e)) (1 ulp; act "silu" only; 2 = passed to
         # every build, a no-op for swigluoai)
         self._silu_rcp = int(os.environ.get("MM_SILU_RCP", "0"))
-        self._lay1_max = _LAY1_MAX
         self._nt, self._nt_t = _NT, _NT_TOKENS
         (self._g1_tn, self._g1_tn_t), (self._g1_sh, self._g1_sh_t) = _G1_TN, _G1_SH
         env = lambda k, d: int(os.environ.get(k, "") or d)  # noqa: E731
@@ -521,8 +548,14 @@ class MegaMoeOp:
         # the B loaders' byte offsets are signed 32-bit
         if epr * inter * hidden >= 1 << 31:
             raise ValueError(f"{epr} experts per rank: their W1 ({epr * inter * hidden} B) is 2 GiB or more")
+        # early GEMM2 spans of this layout (_G1_EARLY_SPANS); a listed layout keys its early builds on max_tokens
+        lk = (self._b16, world, epr, hidden, inter, topk)
+        self._g1_mt, self._g1_spans = lk in _G1_EARLY_SPANS, _G1_EARLY_SPANS.get(lk, ())
+        self._g1_top = _G1_SPAN_TOP.get(lk)
         # MM_RULE bits (default _RULE_DEFAULT)
         self._rule = env("MM_RULE", _RULE_DEFAULT.get((self._b16, world, epr, hidden, inter, topk), 0))
+        self._lay1_max = _LAY1_MAX_BY.get((world, epr, hidden, inter, topk), _LAY1_MAX)
+        self._ct8 = (0, 0) if self._b16 else _CHUNK_TILES_FP8.get((world, epr, hidden, inter, topk), (0, 0))
         self._g2_lay1 = True  # whether a call with the rule's 128 x 512 items may build its layout in one workgroup
         self._g2_spans = ((0, 1 << 30),)  # the token ranges of the calls with self._g2's items
         if self._rule & 1:
@@ -700,6 +733,14 @@ class MegaMoeOp:
                 acq_pair=bool(self._fx & 32), act_only=_COMB_ACT,
             )
             self.combine_fin_act = torch.zeros_like(self.combine_fin)
+            self._combine_ldf = None  # _LDF_CALL's combine (the plain one's counters)
+            self._ldf_top = 0 if self._b16 or ldf else _LDF_CALL.get((world, epr, hidden, inter, topk), 0)
+            if self._ldf_top:
+                self._combine_ldf = build_combine(
+                    layout=lay, rank=rank, hidden=hidden, topk=topk, quant=cq,
+                    signal_mode="remote", p2p_fallback=True, opt=True, fin_group=fin_group,
+                    acq_pair=bool(self._fx & 32), ld_first=1,
+                )
             # GEMM2 in GEMM1's tail: per-row-tile ready counters, zeroed by every call.
             # GEMM2's row tiles are over the rows this rank RECEIVES (a token with several experts here is
             # several rows): sized like the stage1 tables, not by the source tokens
@@ -887,33 +928,66 @@ class MegaMoeOp:
             None, prep=prep, fuse=fuse, collect=True, **kw,
         )
 
-    def _key(self, tokens: int, hint: int | None = None) -> tuple:
-        """The build a big-path call of ``tokens`` (``max_tokens`` ``hint``) uses: (rows per GEMM1 M tile,
-        ``inv_pipe``, ``pad_skip``, ``no_plan``, ``eager``, ``solo``, ``lay1``, ``cact``, the g1small choices, the
-        GEMM2 item, the early workgroups, the return merge)."""
+    def _key(self, tokens: int, hint: int | None = None, mt: int | None = None) -> tuple:
+        """The build a big-path call of ``tokens`` (``max_tokens`` ``hint``; ``mt``: as passed) uses: (rows per GEMM1 M
+        tile, ``inv_pipe``, ``pad_skip``, ``no_plan``, ``eager``, ``solo``, ``lay1``, ``cact``, the g1small choices, the
+        GEMM2 item, the early workgroups, the sixteenths of GEMM1 they run first, the return merge, the sort tiles a
+        return put, the loads-first combine)."""
         solo = bool(self._fx & 256) and tokens <= _SOLO_MAX
+        eager = bool(self._fx & 128) and tokens <= _CHUNK_ROWS
+        te = max(tokens, mt or 0) if self._g1_mt else tokens
+        early, efrac = self._early_for(tokens, te, self._sort_block_m(tokens) == 128 and not eager)
         return (
             self._sort_block_m(tokens), _inv_pipe_for(tokens), _pad_skip_for(tokens),
-            self._no_plan_for(tokens) or solo, bool(self._fx & 128) and tokens <= _CHUNK_ROWS, solo,
+            self._no_plan_for(tokens) or solo, eager, solo,
             0 < self._lay1_max and tokens <= self._lay1_max  # per call, by this rank's T
             and (self._g2_lay1 or self._g2_for(tokens) == _G2_DEFAULT),
             self._comb_act_for(tokens), self._small_for(tokens), self._g2_for(tokens),
-            self._g1_early if tokens >= self._g1_early_min else 0,
+            early, efrac,
             self._rm_for(self.m_max if hint is None else hint),
+            self._ct_for(tokens), self._ldf_for(tokens),
         )
+
+    def _early_for(self, tokens: int, te: int, frac_ok: bool) -> tuple:
+        """(early workgroups, sixteenths of GEMM1 they run first) of a call of ``tokens`` whose early key is ``te``.
+        A span needs the 128-row GEMM1 build with ``epi_t0`` (``frac_ok``); without it the rule by ``tokens``.
+        With ``_G1_SPAN_TOP`` a rank below ``te`` and above the layout's value takes the rule by ``te``."""
+        for a, b, k, f in self._g1_spans:
+            if a <= te <= b:
+                if self._g1_top is not None and self._g1_top < tokens < te:
+                    break
+                if frac_ok:
+                    return k * self.num_cu // 256, f
+                te = tokens
+                break
+        return (self._g1_early if te >= self._g1_early_min else 0), 0
 
     def _rm_for(self, hint: int) -> int:
         """MM_RET_MERGE R of a big-path pass whose ``max_tokens`` is ``hint`` (0: no merge)."""
         lo, hi = self._rm_min, self._rm_max or 1 << 30
         return self._rm if lo <= hint <= hi else 0
 
+    def _ct_for(self, tokens: int) -> int:
+        """Sort tiles a return put for a call of ``tokens`` (fp8 rows: ``_CHUNK_TILES_FP8``)."""
+        ct, top = self._ct8
+        return ct if ct and tokens <= top else self._g2_ct
+
+    def _ldf_for(self, tokens: int) -> bool:
+        """Per call: ``_LDF_CALL``'s combine up to its tokens, where every block's inv slots fit its registers."""
+        return (
+            self._combine_ldf is not None
+            and not self._comb_act_for(tokens)
+            and tokens <= self._ldf_top
+            and -(-tokens // self.comb_blocks) * self.topk <= 2 * WAVE
+        )
+
     def _build(self, key: tuple, x, ids, wts, w) -> _Build:
-        sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, rm = key
+        sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, rm, ct, ldc = key
         g2bm, g2bn, g2lr, g2hk = g2
         if g2 != _G2_DEFAULT and (g2bm == sbm or g2hk):
             # a row tile of one sort tile has no padding half to skip; with half_k the half item skips it
             pad_skip = False
-        key = (sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, rm)
+        key = (sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, rm, ct, ldc)
         b = self._builds.get(key)
         if b is not None:
             return b
@@ -922,6 +996,8 @@ class MegaMoeOp:
             kw["ret_merge"] = rm
         if early:
             kw["early_wgs"] = early
+        if efrac:
+            kw["early_frac"] = efrac
         if g2bm != 256:
             kw["l2_g2bm"] = g2bm
         if no_plan:
@@ -937,7 +1013,7 @@ class MegaMoeOp:
         g2k = _gemm2.compile_gemm2_8wave_sdma(
             K=self.inter, N=self.hidden, experts=self.epr, topk=self.topk, npes=self.world_size,
             max_tok=self.max_tok, recv_cap=self.world_size * self.max_tok, SBM=sbm, rank=self.rank,
-            layout=self.layout, chunk_tiles=self._g2_ct, grid_ctas=self.num_cu,
+            layout=self.layout, chunk_tiles=ct, grid_ctas=self.num_cu,
             comb_bytes=self.comb_bytes, plan_free=True, total_segments=self.total_segments,
             inv_pipe=inv_pipe, pad_skip=pad_skip, a_skip=True, l2_state=self.l2_state.data_ptr(),
             l2_bmx=self.l2_bmx, w2_cm=small[1],
@@ -946,8 +1022,9 @@ class MegaMoeOp:
             **(dict(ret_merge=rm) if rm else {}),
         )
         info2 = _gemm2.BUILT[id(g2k)]
+        comb = self._combine_act if cact else (self._combine_ldf if ldc else self._combine)
         launch = _fused.compile_fused(
-            info1, info2, _fused.kernel_of(self._combine_act if cact else self._combine), num_cu=self.num_cu,
+            info1, info2, _fused.kernel_of(comb), num_cu=self.num_cu,
             l2=dict(state=self.l2_state.data_ptr(), words=self.l2_state.numel()), rank=self.rank,
             fx_tag=(f"_fx{kw.get('fx_bits', 0) | (self._fx & 48)}" if (self._fx or no_plan) else "")
             + (f"_ca{_COMB_ACT}" if cact else "") + ("_ly2" if lay1 else "")
@@ -956,9 +1033,9 @@ class MegaMoeOp:
             + ("_dma" if kw.get("kpipe") == 2 else "")
             + (f"_ldf{self._comb_ldf}" if self._comb_ldf else "")
             + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}")
-            + (f"_ew{early}" if early else "") + ("_rcp" if kw.get("silu_rcp") else "")
+            + (f"_ew{early}" if early else "") + (f"f{efrac}" if efrac else "") + ("_rcp" if kw.get("silu_rcp") else "")
             + ("_cb16" if self._b16 else "") + (f"_rm{rm}" if rm else "")
-            + (f"_ct{self._g2_ct}" if self._g2_ct != _CHUNK_TILES else ""),
+            + (f"_ct{ct}" if ct != _CHUNK_TILES else "") + ("_cl" if ldc else ""),
         )
         b = self._builds[key] = _Build(launch, kw)
         return b
@@ -1045,7 +1122,7 @@ class MegaMoeOp:
             return out_view
         if self.shared_inter:
             raise ValueError("shared_inter: the shared expert runs on the small path only (max_tokens > m_max?)")
-        key = self._key(tokens, hint)
+        key = self._key(tokens, hint, max_tokens)
         self.prep.no_plan = key[3]  # read by the GEMM1 build / arguments below
         b = self._build(key, x, topk_ids, topk_weights, w)
         _, args1 = self._gemm1_args(x, topk_ids, topk_weights, w, b.g1_kwargs)
@@ -1098,16 +1175,7 @@ class MegaMoeOp:
             calls += [(t, hint) for t in self._small.warm_tokens(hint)]
             dense_calls = self._small.warm_tokens(hint, routed_only=True)
         if self._small is None or self.m_max > self._small_cap:
-            first: dict[tuple, tuple[int, int | None]] = {}
-            top = min(self.m_max, self.max_tok)
-            hints: list[int | None] = [None]
-            if self._rm:  # MM_RET_MERGE_MIN / _MAX: a pass's max_tokens picks the merge; the largest of each range
-                lo = 1 if self._small is None else self._small_cap + 1
-                hints = sorted({h for h in (top, self._rm_min - 1, self._rm_max) if lo <= h <= top}, reverse=True)
-            for h in hints:
-                for tokens in range(1, (top if h is None else h) + 1):
-                    first.setdefault(self._key(tokens, h), (tokens, h))
-            calls += list(first.values())
+            calls += self._big_warm_calls(1 if self._small is None else self._small_cap + 1)
         for tokens, hint in calls:
             x = torch.zeros((tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
             ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
@@ -1119,6 +1187,30 @@ class MegaMoeOp:
             wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)
             self(x, wts, ids, expert_weights=w, max_tokens=hint, shared_dense=torch.zeros_like)
         torch.cuda.synchronize(self.device)
+
+    def _big_warm_calls(self, lo: int) -> list[tuple[int, int | None]]:
+        """One ``(tokens, max_tokens)`` call for each big-path build a call whose ``max_tokens`` is at least ``lo``
+        can reach."""
+        first: dict[tuple, tuple[int, int | None]] = {}
+        top = min(self.m_max, self.max_tok)
+        if self._g1_mt:  # early workgroups and the merge key on max_tokens: one call per piece between breakpoints
+            bps = {a for a, *_ in self._g1_spans} | {b + 1 for _, b, *_ in self._g1_spans} | {self._g1_early_min}
+            if self._rm:
+                bps |= {self._rm_min, self._rm_max + 1}
+            for tokens in range(1, top + 1):
+                s = max(tokens, lo)
+                for mt in sorted({e for e in bps | {tokens + 1} if s < e <= top} | ({s} if s <= top else set())):
+                    first.setdefault(self._key(tokens, mt, mt), (tokens, mt))
+                if self.m_max <= self.max_tok:
+                    first.setdefault(self._key(tokens, None, None), (tokens, None))
+            return list(first.values())
+        hints: list[int | None] = [None]
+        if self._rm:  # MM_RET_MERGE_MIN / _MAX: a pass's max_tokens picks the merge; the largest of each range
+            hints = sorted({h for h in (top, self._rm_min - 1, self._rm_max) if lo <= h <= top}, reverse=True)
+        for h in hints:
+            for tokens in range(1, (top if h is None else h) + 1):
+                first.setdefault(self._key(tokens, h, h), (tokens, h))
+        return list(first.values())
 
     def stats(self, reset: bool = True) -> dict[str, int]:
         """Counters over the calls since the last reset (every layer this instance served). Waits
