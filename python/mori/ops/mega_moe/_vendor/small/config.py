@@ -5040,6 +5040,34 @@ def protocol(kw: dict) -> tuple:
     return head + tuple(0 if k in local else int(kw.get(k, 0)) for k in PROTOCOL_KWARGS)
 
 
+#: MORI_MM_DECODE_COMM=engine: the dispatch tail's S {(layout, shared): {cap: {bucket: S}}} (replaces front_split)
+DC_TAIL = {
+    (LAYOUT_EP4, False): {512: {256: 2, 512: 2}},
+    (LAYOUT_V41F4, False): {512: {256: 2, 512: 2}},
+    (LAYOUT_V4P4, False): {512: {256: 2, 512: 3}},
+    (LAYOUT_V4P4, True): {512: {512: 3}},
+}
+#: the decode kwargs the runtime sets (not in any table row; dc_err: the buckets without the tail)
+DC_KWARGS = ("sdma_tail", "tail_ctl", "dc_err")
+
+
+def dc_tail_rows(cap: int, layout: tuple = LAYOUT, shared: bool = False) -> dict:
+    """``{bucket: S}`` of the SDMA dispatch tail's selector for a capacity (empty: none)."""
+    return dict(DC_TAIL.get((tuple(layout), bool(shared)), {}).get(cap, {}))
+
+
+def check_dc(cap: int, bucket: int, kw: dict) -> None:
+    """Host-side limits of a bucket's SDMA dispatch tail: no front_split / tok_done / local_counts."""
+    if int(kw.get("sdma_tail", 0) or 0) > 0 and (
+        int(kw.get("front_split", 0) or 0)
+        or kw.get("tok_done")
+        or kw.get("local_counts")
+    ):
+        raise ValueError(
+            f"cap {cap} bucket {bucket}: sdma_tail needs no front_split, tok_done or local_counts"
+        )
+
+
 def coh0_kwargs(kw: dict) -> dict:
     """The changes a coh-0 runtime makes to a bucket's kwargs: no lean fences (they need written-through stores)."""
     out = {}

@@ -166,6 +166,225 @@ def compile_kwargs(kw: dict) -> dict:
     return kw
 
 
+#: decode words a rank (kernel DC_WORDS), the probe rows' offset and the decode memory's bytes
+_DC_WORDS, _DC_PROBE, _DC_BYTES = 48, 512, 4096
+
+
+def _sriov_vf() -> bool:
+    """Whether an amdgpu PCI function here is an SR-IOV VF (its copy engines are the host's to schedule)."""
+    import glob
+
+    return bool(glob.glob("/sys/bus/pci/drivers/amdgpu/*/physfn"))
+
+
+def decode_comm() -> bool:
+    """Env ``MORI_MM_DECODE_COMM=engine`` (alike on every rank): the small path's SDMA dispatch tail in the buckets
+    config DC_TAIL (or ``MM_SMALL_SET`` ``sdma_tail``) selects."""
+    return os.environ.get("MORI_MM_DECODE_COMM", "").strip() == "engine"
+
+
+_DC_KERNELS: dict = {}
+
+
+def _dc_kernel(name: str, world: int, qid: int):
+    """The decode helper kernel ``name`` of :mod:`.dc_kernels` (``probe`` / ``rering``)."""
+    key = (name, world, qid)
+    if key not in _DC_KERNELS:
+        from . import dc_kernels
+
+        _DC_KERNELS[key] = getattr(dc_kernels, f"build_{name}")(world, qid)
+    return _DC_KERNELS[key]
+
+
+def _tail_s(kw: dict) -> int:
+    return int(kw.get("sdma_tail", 0) or 0)
+
+
+#: the close words in the decode memory (an i32 a rank) and a rank's report there: its posts released / not
+_DC_FIN, _FIN_OK, _FIN_BAD = 2048, 0x46494E01, 0x46494E02
+#: this process's SDMA tails whose decode memory is still allocated, by id (released per device, at exit too)
+_TAILS: dict = {}
+_AT_EXIT: list = []
+#: communicators a failed release kept (never destroyed: a parked post may still write through their memory)
+_KEPT: list = []
+
+
+def _idle(timeout: float) -> bool:
+    """Whether the current stream's work ends within ``timeout`` seconds (polled, never blocks longer)."""
+    import time
+
+    import torch
+
+    st, t0 = torch.cuda.current_stream(), time.monotonic()
+    while not st.query():
+        if time.monotonic() - t0 > timeout:
+            return False
+        time.sleep(0.001)
+    return True
+
+
+class _TailRelease:
+    """A small path's tail posts parked on their gate by an aborted call: the gate opened with the parked tag lets the
+    copy engine finish them (chunks S.. of the rows, the flag from TVAL, the done word). Holds what it needs, so it
+    outlives a dropped SmallPath; :func:`_release_device` releases every tail of a device together.
+    """
+
+    def __init__(self, sp):
+        k = sp.kmod
+        self.device, self.rank, self.W = sp.device, sp.rank, len(sp._dc_peer)
+        self.words, self.expected, self.comm_h = sp.dc_words, sp.expected, sp.dc_comm
+        self.qid, self.base, self.run = sp.dc["qid"], sp.dc["base"], sp._run
+        self.k = {
+            n: getattr(k, f"DC_W_{n}")
+            for n in ("GATE", "TVAL", "ERR", "POSTED", "DONE", "SINK")
+        }
+
+    def state(self) -> tuple:
+        """(error bits, peers whose last post has no done word); reads the decode words."""
+        import torch
+
+        u, k, W = self.words.view(torch.int32).tolist(), self.k, self.W
+        posted = u[k["POSTED"] * 2 : k["POSTED"] * 2 + W]
+        done = u[k["DONE"] * 2 : k["DONE"] * 2 + W]
+        pend = [p for p in range(W) if p != self.rank and posted[p] != done[p]]
+        return u[k["ERR"] * 2] & 0xFFFFFFFF, pend
+
+    def tval(self) -> None:
+        # a held post's flag put reads TVAL when it runs: each parity's latest final value
+        import torch
+
+        t = self.k["TVAL"] * 2
+        self.words.view(torch.int32)[t : t + 2].copy_(self.expected)
+
+    def open(self, pend: list, stream) -> None:
+        """Opens the gate with the parked tag (one call's posts share it) and re-rings the ``pend`` peers' queues."""
+        import flydsl.expr as fx
+        import torch
+
+        k, u32 = self.k, self.words.view(torch.int32)
+        u32[k["GATE"] * 2] = int(u32[k["POSTED"] * 2 + pend[0]])
+        self.run(
+            _dc_kernel("rering", self.W, self.qid),
+            fx.Int64(self.comm_h.ptr),
+            fx.Int64(self.base + k["SINK"] * 8),
+            fx.Int64(self.base + k["GATE"] * 8),
+            fx.Int32(sum(1 << p for p in pend)),
+            fx.Stream(stream.cuda_stream),
+        )
+
+
+def _release_device(device, timeout: float = 2.0) -> list:
+    """Releases the parked tail posts of every small path of this process on ``device`` together: they share one
+    engine queue a peer (src, dst, TAIL_Q), so a post parked at its head holds the later posts of every op there.
+    The TVAL of every tail holding a post is set first (each post then writes its parity's latest final flag, never
+    a stale one), then every parked gate opens, then the done words are polled with re-rings for at most
+    ``timeout`` seconds. Local; nothing may be in flight on the device. The ops stay in their error state. Returns
+    the tails still pending."""
+    import time
+
+    import torch
+
+    rels = [r for r in list(_TAILS.values()) if r.device == device]
+    if not rels:
+        return []
+    with torch.cuda.device(device):
+        st = torch.cuda.current_stream()
+        pend = [(r, r.state()[1]) for r in rels]
+        pend, t0 = [(r, p) for r, p in pend if p], time.monotonic()
+        for r, _ in pend:
+            r.tval()
+        while pend and time.monotonic() - t0 <= timeout:
+            for r, p in pend:
+                r.open(p, st)
+            st.synchronize()
+            time.sleep(0.005)
+            pend = [(r, r.state()[1]) for r, _ in pend]
+            pend = [(r, p) for r, p in pend if p]
+    return [r for r, _ in pend]
+
+
+def _keep(comm) -> None:
+    """Keeps every resource still open on ``comm`` and the communicator (``destroy()`` then frees nothing)."""
+    import ctypes
+
+    for r in list(comm._resources):
+        r._closed = True
+    comm._resources.clear()
+    if getattr(comm, "_raw", None) is not None:
+        # one reference never dropped: the handle's dealloc (which destroys it) never runs, not even at exit
+        ctypes.pythonapi.Py_IncRef(ctypes.py_object(comm._raw))
+        _KEPT.append(comm._raw)
+        comm._raw = None
+
+
+def _tail_guard(comm, rel):
+    """A communicator resource closed before the decode memory and the window (``Communicator.destroy`` closes the
+    newest first): releases the parked posts of a small path nobody closed (with the device's others); if they stay,
+    keeps the communicator and its memory."""
+    from mori.cco.communicator import CCOResource
+
+    class _TailGuard(CCOResource):
+        def __init__(self, comm, rel):
+            super().__init__(comm)
+            self.rel = rel
+
+        def _deallocate(self):
+            rel, self.rel = self.rel, None
+            if rel is None or id(rel) not in _TAILS:
+                return
+            if _idle(2.0) and (
+                not rel.state()[1] or rel not in _release_device(rel.device)
+            ):
+                _TAILS.pop(id(rel), None)
+                return
+            _keep(self._comm)
+            warnings.warn(
+                _LEAK_MSG.format("communicator destroy: the communicator is kept"),
+                stacklevel=2,
+            )
+
+    g = _TailGuard(comm, rel)
+    comm._resources.append(g)
+    return g
+
+
+_LEAK_MSG = (
+    "MegaMoeOp: parked SDMA dispatch tail posts of an aborted call could not be released ({}); keep the "
+    "communicator and the process alive (a copy-engine queue parked at exit can reset the GPU)"
+)
+
+
+def _register(rel) -> None:
+    import atexit
+
+    _TAILS[id(rel)] = rel
+    if not _AT_EXIT:
+        _AT_EXIT.append(atexit.register(_release_at_exit))
+
+
+def release_parked(device=None, timeout: float = 2.0) -> int:
+    """Releases the SDMA tail posts aborted calls left parked, of every small path of this process on ``device``
+    (None: every device), each device's together (:func:`_release_device`). Local and bounded; nothing may be in
+    flight there. The ops stay in their error state (NaN rows until ``reset_decode_comm``). Returns how many tails
+    still hold one (their queue blocks ``quiet`` and every tail on the device)."""
+    devs = {r.device for r in list(_TAILS.values())}
+    return sum(
+        len(_release_device(d, timeout)) for d in devs if device is None or d == device
+    )
+
+
+def _release_at_exit() -> None:
+    # normal interpreter exit (not a signal or os._exit): no queue parked on its gate may outlive the process
+    if not _TAILS:
+        return
+    try:
+        n = release_parked(timeout=1.0) if _idle(1.0) else -1
+    except Exception:
+        n = -1
+    if n:
+        warnings.warn(_LEAK_MSG.format("process exit"), stacklevel=1)
+
+
 def small_window_bytes(
     cap: int, world: int = 8, epr: int = 16, topk: int = 4, hidden: int = 6144
 ) -> int:
@@ -390,7 +609,8 @@ class SmallPath:
             )
         # mori's table words (prod_ptr peer bases, g1_sk scratch, test stamps): none shared, none of aiter's slots
         self._peer_slots = tuple(getattr(kmod, "PEER_BASE_SLOTS", ()))
-        mine = [*self._peer_slots] + [
+        self._dc_slots = tuple(getattr(kmod, "DC_SLOTS", ()))
+        mine = [*self._peer_slots, *self._dc_slots] + [
             getattr(kmod, n) for n in ("G1_SK_SLOT", "STAMP_SLOT") if hasattr(kmod, n)
         ]
         used = {int(s) for s in slot} if slot is not None else set(_SLOT.values())
@@ -416,6 +636,7 @@ class SmallPath:
         elif self.coh:
             raise ValueError(f"coh={self.coh}: this small kernel has no coh levels")
         self._w2_args = "w2_args" in params
+        self._dc_err = "dc_err" in params
         if self._w2_args:
             extra["w2_args"] = True  # W2, W2-scale and output pointers after i32_rank
         knobs = knobs or {}
@@ -515,6 +736,17 @@ class SmallPath:
             )
         self.local_counts = bool(next(iter(proto))[3])
         self._launchers: dict = {}
+        # the SDMA dispatch tail's buckets (config DC_TAIL, MM_SMALL_SET); off unless every rank passes the setup
+        self.dc = self.dc_mem = self.dc_win = self.dc_comm = None
+        tail = cfg.dc_tail_rows(self.cap, layout, self.shared)
+        for b, kw in self._kw.items():
+            if b in tail and "sdma_tail" not in kw:
+                kw["sdma_tail"] = tail[b]
+        dc_want = (
+            decode_comm()
+            and "sdma_tail" in params
+            and any(_tail_s(kw) for kw in self._kw.values())
+        )
 
         lay = self.layout = small_window_layout(W, E, K, H, self.cap)
         nvm = lay["nvm"]
@@ -609,7 +841,9 @@ class SmallPath:
                 dtype=torch.int64,
                 device=dev,
             )
-            t = [0] * max([_TABLE_SIZE] + [s + 1 for s in self._peer_slots])
+            t = [0] * max(
+                [_TABLE_SIZE] + [s + 1 for s in (*self._peer_slots, *self._dc_slots)]
+            )
             if self.shared:
                 t[_SLOT["SH_ACT"]] = self.sh_bufs[2].data_ptr()
                 t[_SLOT["SH_ACT_SCALE"]] = self.sh_bufs[3].data_ptr()
@@ -651,12 +885,220 @@ class SmallPath:
                     kmod.g1_sk_scratch_bytes(sk), dtype=torch.uint8, device=dev
                 )
                 t[kmod.G1_SK_SLOT] = self.g1_sk_buf.data_ptr()
+            if dc_want:
+                self._dc_setup(t, W)
+            for b, kw in self._kw.items():
+                if self.dc is None or not _tail_s(kw):
+                    kw.pop("sdma_tail", None)
+                    kw.pop("tail_ctl", None)
+                    if self.dc is not None and self._dc_err:
+                        # a destination of the tail: NaN rows on the error bit too
+                        kw["dc_err"] = True
+                else:
+                    # the tail's S is its own front_split
+                    kw.pop("front_split", None)
+                    cfg.check_dc(self.cap, b, kw)
+            dd = max(int(kw.get("direct_done", 0) or 0) for kw in self._kw.values())
+            dd_max = getattr(kmod, "DC_DIRECT_MAX", 16)
+            if self.dc is not None and dd > dd_max:
+                raise ValueError(
+                    f"sdma_tail: direct_done {dd} > {dd_max} in a bucket of the runtime"
+                )
             self._template = t
             torch.cuda.synchronize()
             comm.barrier()
         except Exception:
             self.close()
             raise
+
+    # --- decode communication ------------------------------------------------------------------
+
+    def _dc_setup(self, t: list, W: int) -> None:
+        """The decode device communicator (kmod.DC_QUEUES SDMA queues a peer), the decode words (uncached, with a cco
+        window) and their table words, once the host gate and a TAIL_Q probe pass on every rank; otherwise logs once
+        and leaves ``self.dc`` None (the default kernels)."""
+        import time
+
+        import flydsl.expr as fx
+        import torch
+        from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
+        from mori.tensor_utils import from_gpu_ptr
+
+        op, kmod, comm = self.op, self.kmod, self.op.comm
+        nq, qid = kmod.DC_QUEUES, kmod.TAIL_Q
+        if kmod.DC_WORDS != _DC_WORDS:
+            raise RuntimeError("the kernel module's DC_WORDS differs from small.py's")
+        have = op.prep.dev_comm.sdma_num_queue if op.prep is not None else 0
+        why = None
+        if _sriov_vf() and os.environ.get("MORI_MM_DC_VF", "") != "1":
+            why = "an SR-IOV VF (MORI_MM_DC_VF=1 allows it)"
+        elif os.environ.get("MORI_ENABLE_SDMA", "") != "1":
+            why = "MORI_ENABLE_SDMA=1 is not set"
+        elif os.environ.get("MORI_SDMA_ALIGN_DEVICE_DOORBELL", "") != "1":
+            # without it queues q and q ^ 1 may share an engine
+            why = "MORI_SDMA_ALIGN_DEVICE_DOORBELL=1 is not set"
+        elif have < nq:
+            why = (
+                f"the communicator has {have} SDMA queues a peer, the tail needs {nq} (set "
+                "MORI_MM_DECODE_COMM=engine before the op's first device communicator)"
+            )
+        # every rank takes the same decision before the collective create
+        votes = self._dc_vote(t, W, why is None)
+        if why is None and any(v != 1 for v in votes):
+            why = f"a rank votes off: {votes}"
+        if why is not None:
+            print(f"MegaMoeOp small path: decode communication off ({why})", flush=True)
+            return
+        reqs = CCODevCommRequirements()
+        reqs.gda_connection_type = GDA_CONNECTION_NONE
+        reqs.gda_signal_count = 0
+        reqs.gda_counter_count = 0
+        reqs.sdma_queue_count = nq
+        self.dc_comm = comm.create_dev_comm(reqs)
+        ok = self.dc_comm.sdma_num_queue >= nq
+        # uncached: the engine polls the gate and reads the flag values from memory
+        self.dc_mem = comm.alloc_mem(_DC_BYTES, cached=False)
+        self.dc_win = comm.register_window(self.dc_mem.ptr, self.dc_mem.size)
+        base = self.dc_mem.ptr
+        mem = from_gpu_ptr(base, (_DC_BYTES,), torch.uint8)
+        mem.zero_()
+        dc = op.dev_comm
+        stride = dc.per_rank_size
+        self._dc_peer = [base + (p - dc.lsa_rank) * stride for p in range(W)]
+        # the probe: 64 bytes to every peer on the tail queue, landing at probe row ``rank``
+        probe = from_gpu_ptr(base + _DC_PROBE, (W + 1, 64), torch.uint8)
+        probe[W].fill_(self.rank + 1)
+        torch.cuda.synchronize()
+        comm.barrier()
+        if ok:
+            self._run(
+                _dc_kernel("probe", W, qid),
+                fx.Int64(self.dc_comm.ptr),
+                fx.Int64(base + _DC_PROBE + 64 * W),
+                fx.Int64(base + _DC_PROBE),
+                fx.Int64(stride),
+                fx.Int32(self.rank),
+                fx.Stream(torch.cuda.current_stream().cuda_stream),
+            )
+            torch.cuda.synchronize()
+        t0 = time.monotonic()
+        while True:
+            got = all(
+                bool((probe[p] == p + 1).all()) for p in range(W) if p != self.rank
+            )
+            if got or time.monotonic() - t0 > 2.0:
+                break
+            time.sleep(0.01)
+        ok = ok and got and bool(getattr(self.dc_mem, "uncached", True))
+        votes = self._dc_vote(t, W, ok)
+        mem.zero_()
+        torch.cuda.synchronize()
+        comm.barrier()
+        if any(v != 1 for v in votes):
+            print(
+                f"MegaMoeOp small path: decode communication off (tail queue probe votes {votes})",
+                flush=True,
+            )
+            return
+        self.dc = dict(base=base, queues=nq, qid=qid)
+        self.dc_words = from_gpu_ptr(base, (_DC_WORDS,), torch.int64)
+        for s, v in zip(self._dc_slots, (self.dc_comm.ptr, base, self.dc_win.handle)):
+            t[s] = v
+        # parked posts are released before the decode memory goes: close, Communicator.destroy, process exit
+        self._dc_rel = _TailRelease(self)
+        _register(self._dc_rel)
+        self._dc_guard = _tail_guard(comm, self._dc_rel)
+
+    def _dc_vote(self, t: list, W: int, ok: bool) -> list:
+        """Every rank's vote (1 on, 2 off) through the first word of each peer's combine input (rewritten by
+        every call); collective."""
+        import torch
+        from mori.tensor_utils import from_gpu_ptr
+
+        comm = self.op.comm
+        off = t[_SLOT["FC_INP"]] - t[self._peer_slots[self.rank]]
+        word = from_gpu_ptr(t[_SLOT["FC_INP"]], (1,), torch.int32)
+        keep = word.clone()
+        word.fill_(1 if ok else 2)
+        torch.cuda.synchronize()
+        comm.barrier()
+        votes = [
+            int(from_gpu_ptr(t[self._peer_slots[p]] + off, (1,), torch.int32).item())
+            for p in range(W)
+        ]
+        comm.barrier()
+        word.copy_(keep)
+        torch.cuda.synchronize()
+        comm.barrier()
+        return votes
+
+    def reset_tail(self, timeout: float = 2.0) -> bool:
+        """Re-base hook of the SDMA dispatch tail (collective; nothing in flight on the device): the tail posts
+        aborted calls left parked on this device, of this op and of every other op there (one queue a peer holds
+        them all), are released with each parity's latest final flag and their done words waited for (re-ringing
+        their queues); then, once every rank's finished, this rank's source flags at every peer are set to each
+        parity's last final value and the error bits, kick state and counters are cleared, so the next call posts
+        again. Returns False on every rank (every rank's error word left set: no posts, NaN rows) when a post on
+        some rank's device does not finish within ``timeout`` seconds; only the ranks whose device holds it warn.
+        No-op (True) without the tail.
+        """
+        if self.dc is None:
+            return True
+        import torch
+        from mori.tensor_utils import from_gpu_ptr
+
+        kmod, comm, W = self.kmod, self.op.comm, len(self._dc_peer)
+        torch.cuda.synchronize()
+        comm.barrier()
+        left = _release_device(self.device, timeout)
+        if left:
+            whose = "this op's" if self._dc_rel in left else "another op's"
+            warnings.warn(
+                f"MegaMoeOp.reset_decode_comm: a parked SDMA dispatch tail post on {self.device} ({whose}) did not "
+                f"finish within {timeout} s; it holds this op's tail queue, so calls stay NaN (retry the reset)",
+                stacklevel=3,
+            )
+        # every rank re-bases or none (a peer's stale flags would reach this rank's plan)
+        ok = all(v == 1 for v in self._dc_vote(self._template, W, not left))
+        w = self.dc_words
+        if ok:
+            # this rank's source flag at every peer: each parity's last final value
+            cd = self.p2p[[s for s, _ in _P2P].index("P2P_COUNT_DONE")].tolist()
+            for p in range(W):
+                for par in (0, 1):
+                    from_gpu_ptr(
+                        cd[p] + 4 * (par * W + self.rank), (1,), torch.int32
+                    ).copy_(self.expected[par : par + 1])
+            for i in (kmod.DC_W_LOCK, kmod.DC_W_KICKT, kmod.DC_W_ERR, kmod.DC_W_KICK):
+                w[i] = 0
+            w[kmod.DC_W_POSTS] = 0
+            w[kmod.DC_W_TPOST :].zero_()
+        else:
+            w[kmod.DC_W_ERR] |= 8
+        torch.cuda.synchronize()
+        comm.barrier()
+        return ok
+
+    def tail_report(self) -> dict:
+        """The decode words: error bits (4: a GEMM1 tail gate gave up here or at a peer, 8: a poster drain), queue
+        re-rings, posts, the posted / done tags a peer and (tail_ctl bit 2) per peer post / drain clocks and the
+        gate counters (checks, waited, stall ticks, last land, this call's checks, poster entry).
+        """
+        if self.dc is None:
+            return {}
+        k, W = self.kmod, len(self._dc_peer)
+        w = self.dc_words.tolist()
+        u = self.dc_words.view(__import__("torch").int32).tolist()
+        return dict(
+            err=w[k.DC_W_ERR] & 0xFFFFFFFF,
+            kicks=w[k.DC_W_KICK],
+            posts=w[k.DC_W_POSTS],
+            posted=u[k.DC_W_POSTED * 2 : k.DC_W_POSTED * 2 + W],
+            done=u[k.DC_W_DONE * 2 : k.DC_W_DONE * 2 + W],
+            tpost=w[k.DC_W_TPOST : k.DC_W_TPOST + W],
+            tdrn=w[k.DC_W_TDRN : k.DC_W_TDRN + W],
+            tcnt=w[k.DC_W_TCNT : k.DC_W_TCNT + 6],
+        )
 
     # --- per call ------------------------------------------------------------------------------
 
@@ -676,8 +1118,10 @@ class SmallPath:
             if self.shared and not ksplit:
                 # the routed-only variant of a shared bucket: the runtime's protocol, the routed row's rank-local
                 # keys, none of the shared units' keys; plan records past the shared sync words
-                for k in cfg.SH_ONLY_KWARGS:
+                for k in (*cfg.SH_ONLY_KWARGS, *cfg.DC_KWARGS):
                     kw.pop(k, None)
+                if self.dc is not None and self._dc_err:
+                    kw["dc_err"] = True
                 for k, v in self._ro_kw[bucket].items():
                     if v is None:
                         kw.pop(k, None)
@@ -843,14 +1287,70 @@ class SmallPath:
         """srcmap / wts / counter half of the last launch (its epoch's parity). Syncs."""
         return int(self.launch_epoch[_ENTRY_SLOT].item()) & 1
 
+    def _dc_close(self, timeout: float = 2.0) -> dict:
+        """Whether the decode memory and the window may go: no post of any rank can still write (``free``). A clean
+        rank (no error bit, every post done) frees at once: a parked post anywhere would have set its error bit. A
+        rank with either releases the parked posts of its device (every op's there), reports whether its own are
+        done to every rank's close word and waits for every report. Each step bounded by ``timeout`` seconds.
+        """
+        import time
+
+        import torch
+        from mori.tensor_utils import from_gpu_ptr
+
+        rel, W, t0 = self._dc_rel, len(self._dc_peer), time.monotonic()
+        if not _idle(timeout):
+            return dict(free=False, why="a call still runs")
+        err, pend = rel.state()
+        if not err and not pend:
+            return dict(free=True, clean=True)
+        ok = rel not in _release_device(self.device, timeout)
+        for p in range(W):
+            from_gpu_ptr(
+                self._dc_peer[p] + _DC_FIN + 4 * self.rank, (1,), torch.int32
+            ).fill_(_FIN_OK if ok else _FIN_BAD)
+        torch.cuda.current_stream().synchronize()
+        fin = from_gpu_ptr(self.dc["base"] + _DC_FIN, (W,), torch.int32)
+        t1 = time.monotonic()
+        got = fin.tolist()
+        while not all(got) and time.monotonic() - t1 <= timeout:
+            time.sleep(0.002)
+            got = fin.tolist()
+        return dict(
+            free=all(v == _FIN_OK for v in got),
+            clean=False,
+            err=err,
+            parked=pend,
+            released=ok,
+            reports=[{_FIN_OK: 1, _FIN_BAD: 2}.get(v, 0) for v in got],
+            secs=round(time.monotonic() - t0, 3),
+        )
+
     def close(self) -> None:
-        """Release the window. Idempotent; synchronise first if a call may still be in flight."""
+        """Release the window. Idempotent; synchronise first if a call may still be in flight. With the SDMA tail
+        nothing may be in flight on the device (any op, any stream): when this tail has an error bit or a post not
+        done, the posts aborted calls left parked on the device (this op's and every other op's there) are released
+        first (``_dc_close``: bounded, through the decode memory); if a rank's own cannot be, the decode memory and
+        the window are kept (leaked) with a warning.
+        """
         self._tabs.clear()
         self._launchers.clear()
-        for h in (self.win, self.mem):
+        live = getattr(self, "dc_mem", None) is not None and self.dc_mem.is_valid
+        if getattr(self, "dc", None) is not None and hasattr(self, "_dc_rel") and live:
+            self.dc_closed = self._dc_close()
+            if not self.dc_closed["free"]:
+                # kept: the guard and the exit hook try again before the communicator or the process goes
+                self.dc = self.win = self.mem = self.dc_win = self.dc_mem = None
+                warnings.warn(_LEAK_MSG.format("close kept the windows"), stacklevel=2)
+                return
+            _TAILS.pop(id(self._dc_rel), None)
+            self._dc_guard.rel = None
+            self._dc_guard.close()
+        for h in (self.win, self.mem, self.dc_win, self.dc_mem):
             if h is not None:
                 h.close()
-        self.win = self.mem = None
+        self.win = self.mem = self.dc_win = self.dc_mem = None
+        self.dc = None
 
 
 __all__ = [
@@ -860,6 +1360,7 @@ __all__ = [
     "LAYOUT_ACT",
     "SmallPath",
     "compile_kwargs",
+    "decode_comm",
     "peer_offsets",
     "small_cap_rule",
     "small_from_env",

@@ -2534,6 +2534,7 @@ class Stage1SdmaPrepare:
         head_rows,
         num_cu,
         ret_merge=0,
+        sdma_queues=1,
     ):
         import torch
         from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
@@ -2569,8 +2570,14 @@ class Stage1SdmaPrepare:
         reqs.gda_connection_type = GDA_CONNECTION_NONE
         reqs.gda_signal_count = 0
         reqs.gda_counter_count = 0
-        reqs.sdma_queue_count = 1
+        # the communicator's first device communicator fixes its SDMA queues a peer (more: the decode tail's)
+        reqs.sdma_queue_count = int(sdma_queues)
         self.dev_comm = comm.create_dev_comm(reqs)
+        if self.dev_comm.sdma_num_queue < 1:
+            # none on every rank: all retry with one; disagreeing ranks get none again
+            self.dev_comm.close()
+            reqs.sdma_queue_count = 1
+            self.dev_comm = comm.create_dev_comm(reqs)
 
         i32 = dict(dtype=torch.int32, device=dev)
         self.rowpos = torch.empty(max_tok * self.npes, **i32)

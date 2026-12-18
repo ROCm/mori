@@ -148,6 +148,22 @@ PLAN_REC_SHARED_OFF = 4096
 SH_SYNC_BYTES = PLAN_REC_SHARED_OFF + PLAN_REC_BYTES
 # mori prod_ptr: peer p's small-window base at dispatch-table word PEER_BASE_SLOTS[p] (past STAMP_SLOT).
 PEER_BASE_SLOTS = tuple(range(STAMP_SLOT + 1, STAMP_SLOT + 9))
+# mori sdma_tail: table words of the decode dev_comm, the decode words (uncached) and their window handle.
+DC_COMM_SLOT, DC_WORD_SLOT, DC_WIN_SLOT = range(STAMP_SLOT + 9, STAMP_SLOT + 12)
+DC_SLOTS = (DC_COMM_SLOT, DC_WORD_SLOT, DC_WIN_SLOT)
+# The tail's SDMA queue (a pair's odd engine) and the queues a peer the op's first dev_comm asks for.
+TAIL_Q, DC_QUEUES = 3, 4
+# Decode words (i64 index; error bit 4: a gate gave up, 8: a drain gave up); u32 x 8 a peer from DC_W_POSTED.
+DC_W_GATE, DC_W_TVAL, DC_W_LOCK, DC_W_KICKT, DC_W_ERR, DC_W_KICK, DC_W_POSTS = range(7)
+DC_W_POSTED, DC_W_DONE, DC_W_SINK = 8, 12, 16
+DC_W_TPOST, DC_W_TDRN, DC_W_TCNT = 24, 32, 40
+DC_WORDS = 48
+# tail_ctl bit 2 counters: gate checks, waited, stall ticks, last land, this call's checks, poster entry.
+TC_GATES, TC_WAITED, TC_STALL, TC_LAND, TC_CALL, TC_ENTRY = range(6)
+# 1 ms / 1 s of the 100 MHz clock: re-ring the own tail queues (at most once a ms a rank) / give up (error bit).
+DC_KICK_TICKS, DC_BOUND_TICKS = 100_000, 100_000_000
+# direct_done of every bucket of a runtime with a tail: partial sums keep d out of a tail plan's [32 + S, 47].
+DC_DIRECT_MAX = 16
 # mori g1_sk: K-split of the GEMM1 units past one per CTA of an XCD slice (the second round). Scratch at
 # dispatch-table word G1_SK_SLOT (an unused slot; rank-local, zeroed once): G1_SK_CNT_BYTES of arrival counters
 # (one i32 per XCD and overflow unit), then fp32 partials, G1_SK_PIECE_BYTES a piece, S pieces an overflow unit.
@@ -557,11 +573,12 @@ def prefetch_direct_fixed_slot_token(
 # fmt: off
 @flyc.jit
 def _send_token_rows(rpf, source_token, lane, spread, warp_u, *, num_waves, fz_k, fz_mtpr, rank, fz_nbytes,
-    fz_scale_n_i32, fz_enable_scales, store_cm=0, phase=0, fs=0):
+    fz_scale_n_i32, fz_enable_scales, store_cm=0, phase=0, fs=0, tail_own=None):
     """Store a prefetched token's row (and scales) once to each of its destinations.
 
     mori front_split ``fs`` > 0: ``phase`` 1 stores the row's 1024-value chunks 0..fs-1 and the scales, phase 2 the
-    chunks fs.. (0: all)."""
+    chunks fs.. (0: all). ``tail_own`` (mori sdma_tail, phase 1): this rank's row base; chunks fs.. also go to the
+    own row, which the copy engine sends."""
     assert phase in (0, 1, 2) and (phase == 0) == (fs == 0)
     n_rows = len(rpf["row_values"])
 
@@ -618,7 +635,36 @@ def _send_token_rows(rpf, source_token, lane, spread, warp_u, *, num_waves, fz_k
                         else:
                             ptr_buf_tensor(_readlane_i64(rpf["remote"]["sc"], j) + rpf["token_scales"]
                                 + token_row * fx.Int64(fz_scale_n_i32 * 4), fx.Int32)[lane] = rpf["scale"]
+    if const_expr(tail_own is not None):
+        # sdma_tail: the phase-2 chunks to the own row.
+        own_row = ptr_buf_tensor(tail_own + rpf["token_rows"] + token_row * fx.Int64(fz_nbytes), fx.Int32,
+            unit_elems=lane_i32)
+        if const_expr("chunk_ids" in rpf):
+            for i in range_constexpr(n_rows):
+                if rpf["chunk_ok"][i] & (rpf["chunk_ids"][i] >= fx.Int32(fs)):
+                    buf_copy_store(own_row, lane + rpf["chunk_ids"][i] * fx.Int32(64), rpf["row_values"][i],
+                        fx.Int32, unit_elems=lane_i32, cache_modifier=store_cm)
+        if const_expr("chunk_ids" not in rpf):
+            if ~spread | (warp_u == fx.Int32(0)):
+                for i in range_constexpr(fs, n_rows):
+                    buf_copy_store(own_row, lane + fx.Int32(i * 64), rpf["row_values"][i], fx.Int32,
+                        unit_elems=lane_i32, cache_modifier=store_cm)
 # fmt: on
+
+
+@flyc.jit
+def _wait_fs_tagged(addr_i64, expected, s_min):
+    """mori sdma_tail: spin until a source flag is ``expected`` or a phase-1 flag (expected - _FS_FLAG_OFF - S) of a
+    source with S >= ``s_min`` (a smaller S has not sent the chunks this rank's GEMM1 reads ungated).
+    """
+    cur = fx.Int32(comm_ops.load_i32_acquire(addr_i64))
+    d = fx.Int32(expected) - cur
+    while (d != fx.Int32(0)) & (
+        (d < fx.Int32(_FS_FLAG_OFF + s_min)) | (d > fx.Int32(_FS_FLAG_OFF + _FS_CHUNKS))
+    ):
+        cur = fx.Int32(comm_ops.load_i32_acquire(addr_i64))
+        d = fx.Int32(expected) - cur
+    return cur
 
 
 @flyc.jit
@@ -668,9 +714,12 @@ _FS_NOWAIT = 16
 @flyc.jit
 def _front_split_phase2(rpf, lane, warp, warp_u, spread, *, num_waves, fz_npes, fz_k, fz_mtpr, rank, fz_nbytes,
     fz_scale_n_i32, fz_enable_scales, i32_cur_tok, dispatch_blocks, producer_slot, parity, expected, direct_done,
-    store_cm, lean_done, p_source_done, front_split, fs_sync, stamp):
+    store_cm, lean_done, p_source_done, front_split, fs_sync, stamp, tail=None):
 # fmt: on
-    """mori front_split: drain phase 1, meet the rank's other producers, flag it (the last one), then send phase 2."""
+    """mori front_split: drain phase 1, meet the rank's other producers, flag it (the last one), then send phase 2.
+    ``tail`` (mori sdma_tail): (posted, gate(tag)); the phase-1 flag carries S (expected - _FS_FLAG_OFF - S); when
+    posted the last one opens the gate after its flags and nobody sends phase 2 (the copy engine does)."""
+    fs_off = _FS_FLAG_OFF + (front_split & _FS_CHUNKS if tail is not None else 0)
     fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
     fx.barrier()
     if const_expr(stamp is not None):
@@ -694,17 +743,26 @@ def _front_split_phase2(rpf, lane, warp, warp_u, spread, *, num_waves, fz_npes, 
                 done_index = parity * fx.Int32(fz_npes) + rank
                 if const_expr(lean_done is not None):
                     comm_ops.store_i32_global_system_monotonic(lean_done + fx.Int64(done_index) * fx.Int64(4),
-                        expected - fx.Int32(_FS_FLAG_OFF))
+                        expected - fx.Int32(fs_off))
                 else:
                     comm_ops.fence_agent_acquire()
                     remote_done = load_at(AddrBuffer(p_source_done), lane, fx.Int64, 1)
-                    comm_ops.store_i32_system(remote_done, done_index, expected - fx.Int32(_FS_FLAG_OFF))
+                    comm_ops.store_i32_system(remote_done, done_index, expected - fx.Int32(fs_off))
+            if const_expr(tail is not None):
+                if tail[0]:
+                    # The phase-1 flags land before the engine's final ones.
+                    fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                    if lane == fx.Int32(0):
+                        tail[1](tag)
             if lane == fx.Int32(0):
                 buf_copy_store(sync_t, fx.Int32(FS_SYNC_CNT // 4), fx.Int32(0), cache_modifier=_SC0_SC1_CACHE)
                 buf_copy_store(sync_t, fx.Int32(FS_SYNC_GO // 4), tag, cache_modifier=_SC0_SC1_CACHE)
         else:
             if const_expr(not front_split & _FS_NOWAIT):
-                if has_token & (lane == fx.Int32(0)):
+                fs_wait = has_token & (lane == fx.Int32(0))
+                if const_expr(tail is not None):
+                    fs_wait = fs_wait & ~tail[0]
+                if fs_wait:
                     go_addr = fs_sync + fx.Int64(FS_SYNC_GO)
                     seen = fx.Int32(comm_ops.load_i32_global_agent(go_addr))
                     while seen != tag:
@@ -714,7 +772,10 @@ def _front_split_phase2(rpf, lane, warp, warp_u, spread, *, num_waves, fz_npes, 
     if const_expr(stamp is not None):
         stamp(ST["fs2"])
     token = spread.select(producer_slot, producer_slot + fx.Int32(dispatch_blocks) * warp)
-    if token < i32_cur_tok:
+    fs_send = token < i32_cur_tok
+    if const_expr(tail is not None):
+        fs_send = fs_send & ~tail[0]
+    if fs_send:
         _send_token_rows(rpf, token, lane, spread, warp_u, num_waves=num_waves, fz_k=fz_k, fz_mtpr=fz_mtpr,
             rank=rank, fz_nbytes=fz_nbytes, fz_scale_n_i32=fz_scale_n_i32, fz_enable_scales=fz_enable_scales,
             store_cm=store_cm, phase=2, fs=front_split & _FS_CHUNKS)
@@ -726,7 +787,7 @@ def emit_direct_fixed_slot_payload(
     *, num_waves, fz_npes, fz_epr, fz_k, fz_cap, fz_mtpr, rank, fz_nbytes, fz_scale_n_i32, fz_enable_scales,
     i32_cur_tok, dispatch_blocks, producer_slot, parity, expected, prefetched, route_rounds, prefetch_args,
     direct_done=0, running_half=None, send_cnt=None, done_word=None, cnt_first=False, store_cm=0, lean=False,
-    stamp=None, front_split=0, fs_sync=None,
+    stamp=None, front_split=0, fs_sync=None, tail=None,
 ):
 # fmt: on
     """Allocate and publish routes directly into destination fixed slots: each token's row once to every
@@ -751,11 +812,18 @@ def emit_direct_fixed_slot_payload(
     the rows' 1024-value chunks 0..S-1 with every scale, count and slot; the producers drain and meet, and the last
     one stores expected - _FS_FLAG_OFF into every destination's source flag (counts final, phase-1 bytes landed);
     then phase 2 sends chunks S.., and the source flag ends at expected as without the split. One token a wave
-    (route_rounds 1).
+    (route_rounds 1). ``tail`` (mori sdma_tail, with front_split): {"own": this rank's row base, "gate": gate(tag),
+    "err": the decode error word}: the producers also store chunks S.. to the own rows; a launch that flags phase 1
+    with no error bit set opens the gate of its parked tail puts instead of sending phase 2, and publishes only its
+    own final flag (the copy engine stores the peers').
     """
     assert not lean or (store_cm and send_cnt is None), "prod_lean: written-through stores, global counts"
     assert not front_split or (route_rounds == 1 and not cnt_first and send_cnt is None and fs_sync is not None)
     fs_rows = {"phase": 1, "fs": front_split & _FS_CHUNKS} if front_split else {}
+    tail_posted = None
+    if const_expr(tail is not None):
+        fs_rows["tail_own"] = tail["own"]
+        tail_ok = fx.Int32(comm_ops.load_i32_global_system(tail["err"])) == fx.Int32(0)
     # prefetch_direct_fixed_slot_token loaded this wave's first len(prefetched) tokens ahead of the loop.
     p_source_done = prefetched[0]["tables"]["source_done"]
     a_producer_done = prefetched[0]["tables"]["producer_done"]
@@ -861,12 +929,18 @@ def emit_direct_fixed_slot_payload(
             lean_done = prefetched[0]["peer"] + fx.Int64(prefetch_args["peer_off"]["source_done"])
         else:
             lean_done = ptr_buf_tensor(p_source_done, fx.Int64)[(lane < fx.Int32(fz_npes)).select(lane, fx.Int32(0))]
+    if const_expr(tail is not None):
+        # As the posters' (a launch that flags phase 1, no error bit).
+        tail_act = (i32_cur_tok < fx.Int32(dispatch_blocks)).select(i32_cur_tok, fx.Int32(dispatch_blocks))
+        tail_posted = (tail_act > fx.Int32(direct_done)) & (fx.Int32(fx.rocdl.readfirstlane(T.i32, tail_ok.select(
+            fx.Int32(1), fx.Int32(0)))) != fx.Int32(0))
     if const_expr(front_split):
         _front_split_phase2(prefetched[0], lane, warp, warp_u, spread, num_waves=num_waves, fz_npes=fz_npes, fz_k=fz_k,
             fz_mtpr=fz_mtpr, rank=rank, fz_nbytes=fz_nbytes, fz_scale_n_i32=fz_scale_n_i32,
             fz_enable_scales=fz_enable_scales, i32_cur_tok=i32_cur_tok, dispatch_blocks=dispatch_blocks,
             producer_slot=producer_slot, parity=parity, expected=expected, direct_done=direct_done, store_cm=store_cm,
-            lean_done=lean_done, p_source_done=p_source_done, front_split=front_split, fs_sync=fs_sync, stamp=stamp)
+            lean_done=lean_done, p_source_done=p_source_done, front_split=front_split, fs_sync=fs_sync, stamp=stamp,
+            tail=(tail_posted, tail["gate"]) if const_expr(tail is not None) else None)
     fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
     fx.barrier()
     if const_expr(stamp is not None):
@@ -946,19 +1020,28 @@ def emit_direct_fixed_slot_payload(
             if done == fx.Int32(dispatch_blocks - 1):
                 if const_expr(lean):
                     # The other producers drained their written-through stores before their count.
-                    if lane < fx.Int32(fz_npes):
+                    if _pub_lane(lane, fz_npes, rank, tail_posted):
                         done_index = parity * fx.Int32(fz_npes) + rank
                         comm_ops.store_i32_global_system_monotonic(
                             lean_done + fx.Int64(done_index) * fx.Int64(4), expected)
                 else:
                     comm_ops.fence_agent_acquire()
-                    if lane < fx.Int32(fz_npes):
+                    if _pub_lane(lane, fz_npes, rank, tail_posted):
                         remote_done = load_at(AddrBuffer(p_source_done), lane, fx.Int64, 1)
                         done_index = parity * fx.Int32(fz_npes) + rank
                         comm_ops.store_i32_system(remote_done, done_index, expected)
                 if const_expr(stamp is not None):
                     fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                     stamp(ST["pflag"])
+
+
+def _pub_lane(lane, npes, rank, tail_posted):
+    # Lanes that store the final flag (sdma_tail posted: the own one only; the engine stores the peers').
+    pub = lane < fx.Int32(npes)
+    if const_expr(tail_posted is not None):
+        pub = pub & (~tail_posted | (lane == rank))
+    return pub
+
 
 # local_counts: the routes of a rank to an expert that add to the destination's counter themselves; the last
 # producer adds the count of the routes past them (only an expert most of the rank's tokens pick has any).
@@ -1098,20 +1181,25 @@ def emit_direct_fixed_slot_finalize(
     fx.barrier()
 
 
-def _fc_store_row(acc, out_rsrc, index, shared):
+def _fc_store_row(acc, out_rsrc, index, shared, err=None):
     """Store one lane's 8 summed F32 values of a token row as BF16 at i32 ``index`` of ``out_rsrc``. ``shared``
     (None without shared_add): the row's shared-expert BF16 values; the BF16-rounded sum is added to them and
-    rounded again, the two roundings of ``routed + shared`` on BF16 tensors."""
+    rounded again, the two roundings of ``routed + shared`` on BF16 tensors. ``err`` (mori sdma_tail): the decode
+    error word; non-zero stores NaN rows."""
     res = acc.to(fx.BFloat16)
     if const_expr(shared is not None):
         res = (res.to(fx.Float32) + fx.Vector(shared).bitcast(fx.BFloat16).to(fx.Float32)).to(fx.BFloat16)
-    store_at(res.bitcast(fx.Int32).ir_value(), out_rsrc, index, 2)
+    words = res.bitcast(fx.Int32)
+    if const_expr(err is not None):
+        bad = (err != fx.Int32(0)).select(fx.Int32(0x7FC07FC0), fx.Int32(0))
+        words = fx.Vector.from_elements([fx.Int32(words[i]) | bad for i in range(4)], fx.Int32)
+    store_at(words.ir_value(), out_rsrc, index, 2)
 
 
 def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, experts_per_rank, N_OUT,
     flag_is_value=False, l1_acquire=False, row_format=False, reset_running=0, reset_tok=0, tok_done=False,
     n_blocks=1, bf16_head_tokens=0, fp8_flat=False, shared_add=False, hot_reducers=0, flag_first=False, poison_cm=0,
-    lean=False):
+    lean=False, tail_err=False):
     """Combine after this WG's P2P scatter: grid ticket, cross-device flag, reduce by the last WGs.
 
     ``lean`` (mori comb_lean, every store to a peer written through): each WG loads the peers' flag pointers
@@ -1141,6 +1229,8 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
     peers' next producers add to the other half, and this half is next used two launches on.
     ``shared_add`` (not with tok_done): ``arg_out`` already holds this rank's shared-expert rows, written by its CTAs
     before their tickets; a reducer loads them with the routes' rows and adds the routed sum (see _fc_store_row).
+    ``tail_err`` (mori sdma_tail / dc_err; ``err_word``: the decode words): a reducer loads the error word after the flags
+    and stores NaN rows when it is set (a tail wait gave up on some rank).
 
     Matches ep_combine_intranode(skip_stage1=True, bf16): out[t] = bf16(sum_k f32(inp[t * topk + k])), where an
     invalid (-1) slot ``k`` of ``idx`` contributes zero.
@@ -1158,7 +1248,8 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
     def fused_combine_tail(tx_i32: fx.Int32, lane: fx.Int32, wave: fx.Int32, arg_cnt: fx.Int64, arg_flag: fx.Int64,
         arg_xdb: fx.Int64, arg_p2p_xdb: fx.Int64, arg_inp: fx.Int64, arg_out: fx.Int64, arg_trecv: fx.Int64,
         arg_idx: fx.Int64, i32_cur_tok: fx.Int32, i32_grid: fx.Int32, i32_fp8_rows: fx.Int32, arg_running: fx.Int64,
-        arg_tok_off: fx.Int64, arg_tok_reset: fx.Int64, arg_xdb_off: fx.Int64, retire=None, stamp=None):
+        arg_tok_off: fx.Int64, arg_tok_reset: fx.Int64, arg_xdb_off: fx.Int64, retire=None, stamp=None,
+        err_word=None):
     # fmt: on
         # mori stamp(word, value=None): test-only phase stamps (compile kwarg stamps=1), None otherwise.
         ticket_ptr = lds_typed_ptr(fx.Int32(lds_fc_off), T.i32, align=4)
@@ -1261,6 +1352,10 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
             fx.barrier()
             if const_expr(stamp is not None):
                 stamp(ST["red"])
+            red_err = None
+            if const_expr(tail_err):
+                # sdma_tail: a sticky error (a tail wait gave up on some rank) turns the rows into NaN.
+                red_err = load_at(AddrBuffer(err_word), fx.Int32(DC_W_ERR * 2), fx.Int32, 1, _SC0_SC1_CACHE)
             fp8_peers = fx.Int32(0)
             if const_expr(row_format and not tok_done):
                 for peer in range_constexpr(npes):
@@ -1323,7 +1418,7 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
                             [valid.select(words[w], fx.Int32(0)) for w in range_constexpr(4)], fx.Int32
                         )
                         acc = acc + words.bitcast(fx.BFloat16).to(fx.Float32)
-                    _fc_store_row(acc, out_rsrc, tok * fx.Int32(row_i32) + col, shared)
+                    _fc_store_row(acc, out_rsrc, tok * fx.Int32(row_i32) + col, shared, red_err)
                     if const_expr(bf16_head_tokens):
                         if tok < fx.Int32(bf16_head_tokens):
                             for k in range_constexpr(topk):
@@ -1383,7 +1478,7 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
                                     words = fx.Vector(load_at(inp_rsrc, row_k + col, fx.Int32, 4, 2))
                                     contrib = words.bitcast(fx.BFloat16).to(fx.Float32)
                         acc = acc + contrib
-                    _fc_store_row(acc, out_rsrc, tok * fx.Int32(row_i32) + col, shared)
+                    _fc_store_row(acc, out_rsrc, tok * fx.Int32(row_i32) + col, shared, red_err)
 
     return fused_combine_tail
 
@@ -1430,7 +1525,8 @@ def compile_mega_moe_stage1(
     skew_rows: int = 0, g1_pf: int = 0, g2_pf: int = 0, g1_sk: int = 0, g1_sk_alt: bool = False,
     pair_plan: int = 0, plan_fast: int = 0, prod_lean: bool = False, comb_lean: bool = False, prod_ptr: tuple = (),
     prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w1_touch: int = 0, w2s_touch: int = 0, pg_touch: int = 0, sh_wcm: int = 0,
-    g_deal: int = 0, g1_hand: int = 0, front_split: int = 0, sh_rec: bool = False,
+    g_deal: int = 0, g1_hand: int = 0, front_split: int = 0, sh_rec: bool = False, sdma_tail: int = 0,
+    tail_ctl: int = 0, dc_err: bool = False,
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch != "gfx950":
@@ -1508,18 +1604,28 @@ def compile_mega_moe_stage1(
     # 0: the default, as before).
     SH_WCM1, SH_WCM2 = int(sh_wcm) & 31, (int(sh_wcm) >> 8) & 31
     assert not sh_wcm or v41_shared, "sh_wcm: shared mode only"
+    # mori sdma_tail S (name _dt{S}): front_split S whose chunks S.. a copy engine sends once the gate opens
+    SDMA_TAIL, TAIL_CTL = int(sdma_tail), int(tail_ctl)
+    assert not (SDMA_TAIL and int(front_split)), "sdma_tail S is its own front_split"
+    # mori dc_err (name _de): a bucket without the tail in a runtime with one also stores NaN rows on the error bit.
+    assert not (dc_err and SDMA_TAIL), "dc_err: the buckets without sdma_tail"
+    DC_ERR = bool(dc_err) or bool(SDMA_TAIL)
+    # tail_ctl (test, name y{N}): 1 GEMM1 ignores the tail, 2 gates give up at once, 4 counters, 8 gate shut
+    assert 0 <= SDMA_TAIL <= _FS_CHUNKS and TAIL_CTL & ~15 == 0 and (not TAIL_CTL or SDMA_TAIL)
     # mori front_split (name _fs{S}): the producers send the rows' 1024-value chunks 0..S-1 (with every
     # scale, count and slot) first, meet at a rank-local barrier and flag the destinations (source flag = expected -
     # _FS_FLAG_OFF), then the chunks S..; the plan waits for that flag, and a GEMM1 unit waits for the final source
     # flags only before its activation loads of K step 8 * S. Routed-only, one token a producer wave.
-    FRONT_SPLIT = int(front_split)
+    FRONT_SPLIT = int(front_split) or SDMA_TAIL
     assert FRONT_SPLIT & ~(_FS_CHUNKS | _FS_NOWAIT) == 0 and (FRONT_SPLIT & _FS_CHUNKS) < model_dim // 1024
     assert (FRONT_SPLIT == 0) == (FRONT_SPLIT & _FS_CHUNKS == 0)
     FS_GATE_STEP = (FRONT_SPLIT & _FS_CHUNKS) * (1024 // 128)
-    assert not FRONT_SPLIT or (not local_counts and not prod_cnt_first and not v41_shared and not int(g1_sk) > 1
+    assert not FRONT_SPLIT or (not local_counts and not prod_cnt_first and (not v41_shared or SDMA_TAIL)
+        and not int(g1_sk) > 1
         and not sh_prod_xcd and ceildiv(fuse_mtpr, int(num_dispatch_cu) * int(num_waves)) == 1), \
         "front_split: routed-only, global counters, one token a producer wave"
     assert not FRONT_SPLIT or int(direct_done) <= _FS_FLAG_OFF, "front_split: direct_done sums must stay below the phase-1 flag"
+    assert not SDMA_TAIL or int(direct_done) <= DC_DIRECT_MAX, "sdma_tail: direct_done sums must miss the tagged window"
     assert not (FRONT_SPLIT and int(g1_hand)), "front_split and g1_hand are untested together"
     # mori w2s_touch (name _w2s{N}): GEMM2 reads the W2 scales through L2 (default policy; the weights are
     # nt), so a cold call misses them in every K step. While wave 0 waits for the plan, waves 1-3 of the chosen CTAs
@@ -1726,6 +1832,13 @@ def compile_mega_moe_stage1(
         gemm2_ring_lds_bytes(inter_dim=inter_dim, bm=sort_block_m, nw=NUM_WAVES, nbuf=ring_nb2)))
     # The combine's last WG zeroes the expert counters one per thread.
     assert LOCAL_COUNTS or fz_epr <= TOTAL_THREADS, "the combine resets at most one expert counter per thread"
+    TAIL_COL = (FRONT_SPLIT & _FS_CHUNKS) * (fz_nbytes // (model_dim // 1024))
+    assert not SDMA_TAIL or (coh and not tok_done and fz_npes <= 8 and launch_grid_x - fz_npes + 1 > dispatch_blocks
+        and (not PLAN_FAST & 1 or SH_REC or v41_shared or 8 * fz_epr <= FS_SYNC_CNT)), \
+        "sdma_tail: written-through rows, no tok_done, posters past the producers, barrier words past the records"
+    dc_cco = None
+    if SDMA_TAIL:
+        import mori.cco.device.flydsl as dc_cco
     # The combine input is in the uncached shmem heap: the reducers only need to drop their L1.
     fused_combine_tail = make_fused_combine_tail(lds_fc_off=g2_lay["fc"], reducers=fused_reducers,
         npes=int(fuse_npes), topk=int(fuse_topk), total_experts=fz_total_experts,
@@ -1733,7 +1846,8 @@ def compile_mega_moe_stage1(
         reset_running=half_counts, reset_tok=fz_mtpr if tok_counters else 0, tok_done=tok_done,
         n_blocks=g2_n_blocks, bf16_head_tokens=bf16_head_tokens, fp8_flat=comb_fp8_flat,
         shared_add=bool(v41_shared), hot_reducers=int(comb_hot_reducers),
-        flag_first=bool(comb_flag_first) and tok_counters, poison_cm=win_cm, lean=bool(COMB_LEAN & 1))
+        flag_first=bool(comb_flag_first) and tok_counters, poison_cm=win_cm, lean=bool(COMB_LEAN & 1),
+        tail_err=DC_ERR)
     # The GEMM2 scratch words (the claim result, the plan word) are written while GEMM1 runs: past its A buffers.
     g2_scratch_off = max(g2_lay["bytes"], g1_a_bytes)
     # g2_steal: one more scratch word (at +16), the stolen unit: (XCD offset << 16 | unit in that XCD's slice), so a
@@ -1856,7 +1970,8 @@ def compile_mega_moe_stage1(
         f"{f'_g1r{G1_REV}' if G1_REV else ''}{f'_w1t{W1_TOUCH}' if W1_TOUCH else ''}{f'_w2s{W2S}' if W2S else ''}"
         f"{f'_pgt{PG_TOUCH}' if PG_TOUCH else ''}{f'_swc{int(sh_wcm)}' if sh_wcm else ''}{f'_gd{G_DEAL}' if G_DEAL else ''}"
         f"{f'_gh{G1_HAND}' if G1_HAND else ''}"
-        f"{f'_fs{FRONT_SPLIT}' if FRONT_SPLIT else ''}{'_shr' if SH_REC else ''}"
+        f"{f'_fs{int(front_split)}' if int(front_split) else ''}{'_shr' if SH_REC else ''}"
+        f"{f'_dt{SDMA_TAIL}' if SDMA_TAIL else ''}{f'y{TAIL_CTL}' if TAIL_CTL else ''}{'_de' if dc_err else ''}"
     )
 
     @flyc.jit
@@ -1926,6 +2041,189 @@ def compile_mega_moe_stage1(
             _stamp(ST["mt0"], st_mt0)
             _stamp(ST["xcc"], fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7))
 
+        if const_expr(SDMA_TAIL):
+            # mori sdma_tail (see SDMA_TAIL): the decode words, the tail posts, re-rings and bounded waits.
+            tl_words = _sgpr_ptr(DC_WORD_SLOT)
+            tl_bound = 0 if TAIL_CTL & 2 else DC_BOUND_TICKS
+
+            def _tl_word(w, i=0):
+                return tl_words + fx.Int64(w * 8) + fx.Int64(i) * fx.Int64(8)
+
+            def _tl_u32(w, peer):
+                return tl_words + fx.Int64(w * 8) + fx.Int64(peer) * fx.Int64(4)
+
+            def _tl_load(addr):
+                return fx.Int32(comm_ops.load_i32_global_system(addr))
+
+            def _tl_sdma():
+                return dc_cco.DevComm(_sgpr_ptr(DC_COMM_SLOT)).sdma()
+
+            def _tl_peer(tl_i):
+                return (i32_rank + fx.Int32(1) + tl_i) % fx.Int32(fz_npes)
+
+            def _tl_flags():
+                # A launch that flags phase 1 (no direct_done shares).
+                tl_act = (i32_cur_tok < fx.Int32(dispatch_blocks)).select(i32_cur_tok, fx.Int32(dispatch_blocks))
+                return tl_act > fx.Int32(direct_done)
+
+            def _tl_ok():
+                # As the producers': a launch that flags phase 1, no error bit set.
+                return _tl_flags() & (_tl_load(_tl_word(DC_W_ERR)) == fx.Int32(0))
+
+            def _tl_gate(tl_tag):
+                # The last producer (its rows and flags drained) opens the parked tail posts.
+                if const_expr(not TAIL_CTL & 8):
+                    comm_ops.store_i32_global_system_monotonic(_tl_word(DC_W_GATE), tl_tag)
+                if const_expr(TAIL_CTL & 4):
+                    comm_ops.store_i64_global(_tl_word(DC_W_TPOST, i32_rank), comm_ops.memrealtime())
+
+            def _tl_live(tl_peer, tl_tag):
+                # A posted, opened tail whose done word is not in: the only queue a re-ring can help.
+                return ((_tl_load(_tl_u32(DC_W_POSTED, tl_peer)) == tl_tag)
+                    & (_tl_load(_tl_word(DC_W_GATE)) == tl_tag) & (_tl_load(_tl_u32(DC_W_DONE, tl_peer)) != tl_tag))
+
+            def _tl_rering(tl_peer):
+                # A 4-byte put to the sink rings the queue's doorbell again (any newer doorbell fixes a lost one).
+                _tl_sdma().put_ptr(tl_peer, _tl_u32(DC_W_SINK, tl_peer), _tl_word(DC_W_GATE), fx.Int64(4), TAIL_Q)
+                comm_ops.atomic_add_global_at(_tl_word(DC_W_KICK), fx.Int64(1))
+
+            def _tl_post(tl_i, tl_parity, tl_expected):
+                # Wave 1 lane 0 of poster CTA grid - 1 - tl_i: the tail to peer rank + 1 + tl_i, parked on the gate.
+                tl_peer = _tl_peer(tl_i)
+                if const_expr(TAIL_CTL & 4):
+                    if tl_i == fx.Int32(0):
+                        comm_ops.store_i64_global(_tl_word(DC_W_TCNT, TC_ENTRY), comm_ops.memrealtime())
+                        comm_ops.store_i64_global(_tl_word(DC_W_TCNT, TC_CALL), fx.Int64(0))
+                if _tl_ok():
+                    tl_sdma = _tl_sdma()
+                    tl_tag = tl_expected * fx.Int32(2) + tl_parity
+                    tl_val = _tl_word(DC_W_TVAL) + fx.Int64(tl_parity) * fx.Int64(4)
+                    comm_ops.store_i32_global_system_monotonic(tl_val, tl_expected)
+                    comm_ops.store_i32_global_system_monotonic(_tl_u32(DC_W_POSTED, tl_peer), tl_tag)
+                    fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                    tl_rx = ptr_buf_tensor(_disp_ptr(DispatchSlot.P2P_TOKEN), fx.Int64)
+                    tl_off = _disp_ptr(DispatchSlot.TOKEN_ROWS) + fx.Int64(i32_rank * fx.Int32(fz_mtpr)) * fx.Int64(
+                        fz_nbytes) + fx.Int64(TAIL_COL)
+                    tl_flag = ptr_buf_tensor(_disp_ptr(DispatchSlot.P2P_COUNT_DONE), fx.Int64)[tl_peer] + fx.Int64(
+                        tl_parity * fx.Int32(fz_npes) + i32_rank) * fx.Int64(4)
+                    tl_sdma.post_wait_mem(tl_peer, TAIL_Q, _sgpr_ptr(DC_WIN_SLOT), fx.Int64(DC_W_GATE * 8),
+                        fx.Int64(tl_tag), aggregate=True)
+                    tl_sdma.put2d_ptr(tl_peer, tl_rx[tl_peer] + tl_off, fx.Int32(fz_nbytes), tl_rx[i32_rank] + tl_off,
+                        fx.Int32(fz_nbytes), fx.Int32(fz_nbytes - TAIL_COL), i32_cur_tok, TAIL_Q, aggregate=True)
+                    tl_sdma.put_ptr(tl_peer, tl_flag, tl_val, fx.Int64(4), TAIL_Q, aggregate=True)
+                    tl_sdma.put_ptr(tl_peer, _tl_u32(DC_W_DONE, tl_peer), _tl_word(DC_W_GATE), fx.Int64(4), TAIL_Q,
+                        aggregate=True)
+                    tl_sdma.commit(tl_peer, TAIL_Q)
+                    if const_expr(TAIL_CTL & 4):
+                        comm_ops.store_i64_global(_tl_word(DC_W_TPOST, tl_peer), comm_ops.memrealtime())
+                        comm_ops.atomic_add_global_at(_tl_word(DC_W_POSTS), fx.Int64(1))
+
+            def _tl_fail(tl_bit):
+                # A sticky error bit here and at every peer (lane p: peer p's decode words).
+                tl_l = tid & fx.Int32(63)
+                if tl_l < fx.Int32(fz_npes):
+                    tl_mine = disp_t[fx.Int32(PEER_BASE_SLOTS[0]) + i32_rank]
+                    tl_theirs = disp_t[fx.Int32(PEER_BASE_SLOTS[0]) + tl_l]
+                    comm_ops.atomic_or_global_at(_tl_word(DC_W_ERR) + (tl_theirs - tl_mine), tl_bit)
+
+            def _tl_fail_one(tl_bit):
+                # One lane: the error bit here and at every peer.
+                tl_mine = disp_t[fx.Int32(PEER_BASE_SLOTS[0]) + i32_rank]
+                for tl_q in range_constexpr(fz_npes):
+                    tl_theirs = disp_t[fx.Int32(PEER_BASE_SLOTS[tl_q])]
+                    comm_ops.atomic_or_global_at(_tl_word(DC_W_ERR) + (tl_theirs - tl_mine), tl_bit)
+
+            def _tl_heal(tl_peer, tl_parity, tl_expected):
+                # The peer's final source flag from this CU, after the error bits (its reducers read them later).
+                fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                comm_ops.fence_system_release()
+                tl_fl = ptr_buf_tensor(_disp_ptr(DispatchSlot.P2P_COUNT_DONE), fx.Int64)[tl_peer] + fx.Int64(
+                    tl_parity * fx.Int32(fz_npes) + i32_rank) * fx.Int64(4)
+                comm_ops.store_i32_global_system_monotonic(tl_fl, tl_expected)
+
+            def _tl_drain(tl_i, tl_parity, tl_expected):
+                # a poster waits for its done word (re-ring once a ms, error bit 8 after 1 s); without it the launch stores the final flag
+                tl_peer = _tl_peer(tl_i)
+                tl_tag = tl_expected * fx.Int32(2) + tl_parity
+                tl_mine = _tl_load(_tl_u32(DC_W_POSTED, tl_peer)) == tl_tag
+                tl_got = tl_tag + fx.Int32(1)
+                if tl_mine:
+                    tl_got = _tl_load(_tl_u32(DC_W_DONE, tl_peer))
+                    if tl_got != tl_tag:
+                        # Polls the done word; the gate word only once the error word is set.
+                        tl_t0 = comm_ops.memrealtime()
+                        tl_tk = tl_t0
+                        tl_now = tl_t0
+                        tl_go = tl_got != tl_tag
+                        while tl_go:
+                            fx.rocdl.s_sleep(2)
+                            tl_now = comm_ops.memrealtime()
+                            tl_due = tl_now - tl_tk > fx.Int64(DC_KICK_TICKS)
+                            if tl_due:
+                                if _tl_live(tl_peer, tl_tag):
+                                    _tl_rering(tl_peer)
+                            tl_tk = tl_due.select(tl_now, tl_tk)
+                            tl_got = _tl_load(_tl_u32(DC_W_DONE, tl_peer))
+                            tl_open = _tl_load(_tl_word(DC_W_ERR)) == fx.Int32(0)
+                            if ~tl_open:
+                                tl_open = _tl_load(_tl_word(DC_W_GATE)) == tl_tag
+                            tl_go = (tl_got != tl_tag) & (tl_now - tl_t0 < fx.Int64(DC_BOUND_TICKS)) & tl_open
+                        if tl_got != tl_tag:
+                            _tl_fail_one(fx.Int32(8))
+                    if const_expr(TAIL_CTL & 4):
+                        comm_ops.store_i64_global(_tl_word(DC_W_TDRN, tl_peer), comm_ops.memrealtime())
+                if _tl_flags() & ~(tl_mine & (tl_got == tl_tag)):
+                    _tl_heal(tl_peer, tl_parity, tl_expected)
+
+            def _tl_kick(tl_tag):
+                # One kicker a rank, at most once a ms, re-rings this rank's live tail queues.
+                if (tid & fx.Int32(63)) == fx.Int32(0):
+                    tl_held = fx.Int32(comm_ops.atomic_add_agent(_tl_word(DC_W_LOCK), fx.Int32(1)))
+                    if tl_held == fx.Int32(0):
+                        tl_now = comm_ops.memrealtime()
+                        if tl_now - fx.Int64(comm_ops.load_i64_acquire(_tl_word(DC_W_KICKT))) > fx.Int64(DC_KICK_TICKS):
+                            comm_ops.store_i64_global(_tl_word(DC_W_KICKT), tl_now)
+                            for tl_q in range_constexpr(fz_npes - 1):
+                                if _tl_live(_tl_peer(fx.Int32(tl_q)), tl_tag):
+                                    _tl_rering(_tl_peer(fx.Int32(tl_q)))
+                    comm_ops.atomic_add_agent(_tl_word(DC_W_LOCK), fx.Int32(-1))
+
+            def _tl_need():
+                # tail_ctl bit 2: a gate check (the first of the call stamps its clock at TDRN[rank]).
+                if (tid & fx.Int32(63)) == fx.Int32(0):
+                    tl_n = fx.Int64(comm_ops.atomic_add_global_at(_tl_word(DC_W_TCNT, TC_CALL), fx.Int64(1)))
+                    if tl_n == fx.Int64(0):
+                        comm_ops.store_i64_global(_tl_word(DC_W_TDRN, i32_rank), comm_ops.memrealtime())
+                    comm_ops.atomic_add_global_at(_tl_word(DC_W_TCNT, TC_GATES), fx.Int64(1))
+
+            def _tl_wait_final(tl_addr, tl_expected, tl_tag):
+                # Lane p polls source p until final; kicks once a ms; error bit 4 (every rank) after 1 s or on an error.
+                tl_t0 = comm_ops.memrealtime()
+                tl_tk = tl_t0
+                tl_now = tl_t0
+                tl_cur = fx.Int32(comm_ops.load_i32_acquire(tl_addr))
+                tl_pend = (_fs_count(tl_cur, tl_expected, fz_npes) != fx.Int32(fz_npes)) & (
+                    fx.Int64(tl_bound) > fx.Int64(0))
+                while tl_pend:
+                    fx.rocdl.s_sleep(1)
+                    tl_cur = fx.Int32(comm_ops.load_i32_acquire(tl_addr))
+                    tl_now = comm_ops.memrealtime()
+                    tl_due = tl_now - tl_tk > fx.Int64(DC_KICK_TICKS)
+                    if tl_due:
+                        _tl_kick(tl_tag)
+                    tl_tk = tl_due.select(tl_now, tl_tk)
+                    tl_pend = (_fs_count(tl_cur, tl_expected, fz_npes) != fx.Int32(fz_npes)) & (
+                        tl_now - tl_t0 < fx.Int64(tl_bound)) & (fx.Int32(fx.rocdl.readfirstlane(T.i32, _tl_load(
+                        _tl_word(DC_W_ERR)))) == fx.Int32(0))
+                if _fs_count(tl_cur, tl_expected, fz_npes) != fx.Int32(fz_npes):
+                    _tl_fail(fx.Int32(4))
+                if const_expr(TAIL_CTL & 4):
+                    if (tid & fx.Int32(63)) == fx.Int32(0):
+                        comm_ops.atomic_add_global_at(_tl_word(DC_W_TCNT, TC_WAITED), fx.Int64(1))
+                        comm_ops.atomic_add_global_at(_tl_word(DC_W_TCNT, TC_STALL), tl_now - tl_t0)
+                        comm_ops.store_i64_global(_tl_word(DC_W_TCNT, TC_LAND), tl_now)
+                return fx.Int32(1)
+
         def _epoch_words():
             # The previous launch's parity and expected source values (past L2).
             return (buf_copy_load(parity_t, fx.Int32(0), cache_modifier=_SC0_SC1_CACHE),
@@ -1970,6 +2268,9 @@ def compile_mega_moe_stage1(
                 cnt_first=PROD_CNT_FIRST, store_cm=win_cm, lean=PROD_LEAN, stamp=_stamp if STAMPS else None,
                 **({"front_split": FRONT_SPLIT, "fs_sync": fx.Int64(comm_ops.wave_uniform_i64(
                     _disp_ptr(DispatchSlot.SH_SYNC)))} if FRONT_SPLIT else {}),
+                **({"tail": {"own": fx.Int64(comm_ops.wave_uniform_i64(ptr_buf_tensor(_disp_ptr(
+                    DispatchSlot.P2P_TOKEN), fx.Int64)[i32_rank])), "gate": _tl_gate, "err": _tl_word(DC_W_ERR)}}
+                    if SDMA_TAIL else {}),
             )
             _stamp(ST["prod"])
 
@@ -2263,15 +2564,26 @@ def compile_mega_moe_stage1(
                 return fx.Int32(buf_copy_load(fs_done_t, fs_index, cache_modifier=_SC0_SC1_CACHE))
 
             def _fs_gate_check(v):
+                if const_expr(TAIL_CTL & 4):
+                    _tl_need()
                 if _fs_count(v, payload_expected, fz_npes) != fx.Int32(fz_npes):
                     if const_expr(STAMPS):
                         _stamp(ST["fsw"])
-                    waited = _fs_wait_final(fs_done_a + fx.Int64(fs_index) * fx.Int64(4), payload_expected, fz_npes)
+                    if const_expr(SDMA_TAIL):
+                        waited = _tl_wait_final(fs_done_a + fx.Int64(fs_index) * fx.Int64(4), payload_expected,
+                            payload_expected * fx.Int32(2) + payload_parity)
+                    else:
+                        waited = _fs_wait_final(fs_done_a + fx.Int64(fs_index) * fx.Int64(4), payload_expected,
+                            fz_npes)
                     if const_expr(STAMPS):
                         _stamp(ST["fsx"])
                         _stamp(ST["fsv"], waited)
 
-            fs_gate_kw = {"gate": (_fs_gate_pre, _fs_gate_check)}
+            def _fs_gate_skip(v):
+                # tail_ctl bit 0 (test): GEMM1 does not wait for the tail.
+                pass
+
+            fs_gate_kw = {"gate": (_fs_gate_pre, _fs_gate_skip if const_expr(TAIL_CTL & 1) else _fs_gate_check)}
         if const_expr(W1_TOUCH or PG_TOUCH):
             # Word 1 of the work word: the CTA's first claim, for the touch waves.
             wt_word = lds_typed_ptr(fx.Int32(fx.ptrtoint(lds.work_word.ptr)) + fx.Int32(4), T.i32, align=4)
@@ -2528,6 +2840,10 @@ def compile_mega_moe_stage1(
             # Workgroups b and b + grid / 2 share a CU. A GEMM1 unit on a producer's CU slows its sends, and the
             # source flag waits for the slowest producer: the units go to the CTAs of the CUs without a producer,
             # or to every CTA when those would need more than v41_sh_free (_SH_FREE_ROUNDS) turns each.
+            if const_expr(SDMA_TAIL):
+                # The tail posts go before the poster CTAs' shared GEMM1 units.
+                if (tid == fx.Int32(64)) & (fx.Int32(fx.block_idx.x) >= fx.Int32(launch_grid_x - fz_npes + 1)):
+                    _tl_post(fx.Int32(launch_grid_x - 1) - fx.Int32(fx.block_idx.x), payload_parity, payload_expected)
             sh_half = launch_grid_x // 2
             sh_free_ctas = 2 * (sh_half - planner_blocks - dispatch_blocks) if grid_mult == 2 else 0
             if const_expr(sh_free_ctas > 0):
@@ -2558,7 +2874,10 @@ def compile_mega_moe_stage1(
                 a_done = _disp_ptr(DispatchSlot.COUNT_DONE)
                 for source in range(lane, fz_npes, 64):
                     done_index = payload_parity * fx.Int32(fz_npes) + source
-                    if const_expr(FRONT_SPLIT):
+                    if const_expr(SDMA_TAIL):
+                        # sdma_tail: a phase-1 flag only from a source whose S covers this rank's ungated chunks.
+                        _wait_fs_tagged(a_done + fx.Int64(done_index) * fx.Int64(4), payload_expected, SDMA_TAIL)
+                    elif const_expr(FRONT_SPLIT):
                         # front_split: the source's phase-1 flag (counts final) or its final one.
                         _wait_i32_either(a_done + fx.Int64(done_index) * fx.Int64(4), payload_expected,
                             payload_expected - fx.Int32(_FS_FLAG_OFF))
@@ -2678,6 +2997,9 @@ def compile_mega_moe_stage1(
                 fx.ptr_store(((_gh_or(gh_bit) & gh_bit) == fx.Int64(0)).select(fx.Int32(1), fx.Int32(0)), gh_won_ptr)
             elif tid == fx.Int32(64):
                 fx.ptr_store(fx.Int32(0), gh_won_ptr)
+        if const_expr(SDMA_TAIL and not v41_shared):
+            if (tid == fx.Int32(64)) & (fx.Int32(fx.block_idx.x) >= fx.Int32(launch_grid_x - fz_npes + 1)):
+                _tl_post(fx.Int32(launch_grid_x - 1) - fx.Int32(fx.block_idx.x), payload_parity, payload_expected)
         if const_expr(W1_TOUCH):
             fx.barrier()
             wt_go = tid >= fx.Int32(64)
@@ -3446,6 +3768,9 @@ def compile_mega_moe_stage1(
             fx.barrier()
             _sh_gemm2()
 
+        if const_expr(SDMA_TAIL):
+            if (tid == fx.Int32(64)) & (fx.Int32(fx.block_idx.x) >= fx.Int32(launch_grid_x - fz_npes + 1)):
+                _tl_drain(fx.Int32(launch_grid_x - 1) - fx.Int32(fx.block_idx.x), payload_parity, payload_expected)
         # The launch epoch is the same on every rank; the high bit keeps it apart from the combine op's own flag
         # values in the shared xdb slots.
         fc_flag = fx.Int64(launch_epoch) + fx.Int64(1 << 40)
@@ -3455,7 +3780,8 @@ def compile_mega_moe_stage1(
                 W2S) else fx.Int64(w2_ptrs[2]),
             _disp_ptr(DispatchSlot.FC_TRECV), addr_in_idx, i32_cur_tok,
             fx.Int32(launch_grid_x), fp8_rows, reset_running_addr(), tok_off, tok_reset,
-            _disp_ptr(DispatchSlot.FC_XDB_OFF), retire=_retire, stamp=_stamp if STAMPS else None)
+            _disp_ptr(DispatchSlot.FC_XDB_OFF), retire=_retire, stamp=_stamp if STAMPS else None,
+            err_word=_sgpr_ptr(DC_WORD_SLOT) if const_expr(DC_ERR) else None)
         if const_expr(STAMPS):
             rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             fx.barrier()

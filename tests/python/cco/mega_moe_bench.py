@@ -1075,6 +1075,44 @@ def main():
         help="with --check: the uneven check's T per rank (comma list)",
     )
     p.add_argument(
+        "--dc-reset",
+        default="",
+        help="with --check: TA,TB: per arm with the SDMA dispatch tail, a call of TA, one of TB (its bucket built "
+        "with tail_ctl bit 3: the gate never opens), TA's inputs again with no reset (bounded, NaN rows), "
+        "reset_decode_comm, then TA's inputs again: bit-equal to the first (instead of the other checks)",
+    )
+    p.add_argument(
+        "--dc-fail",
+        default="",
+        help="with --check: TA,TB,TD[,close|drop|destroy[,TL]]: per arm with the SDMA dispatch tail (TB's bucket built "
+        "with tail_ctl bit 3: its gate never opens): a call with every rank at TD (direct launches, no posts), "
+        "references (TA; uneven: the last rank at TD), then twice: an "
+        "abort (TB), TA, the uneven call (the abort's parity), the uneven call, TA, all with no reset (bounded, NaN "
+        "rows), reset_decode_comm, TA, uneven, uneven, TA (equal to the references); then an abort again and close (or drop: "
+        "no close; destroy: no close and no new op, the communicator's destroy releases it), a new op: self_test, "
+        "uneven and TA equal to the references; TL: the last rank's T in the aborts; every step but the first abort "
+        "(it loads TB's kernel) within 5 s (instead of the other checks)",
+    )
+    p.add_argument(
+        "--dc-big",
+        type=int,
+        default=0,
+        help="with --dc-fail: TG (small capacity < TG <= m_max): a big-path call with every rank at TG, checked "
+        "against the model reference after the references, then one right after each pass's abort (no reset), "
+        "bit-equal to it",
+    )
+    p.add_argument(
+        "--dc-multi",
+        default="",
+        help="with --check: TA,TB,TD,ORDER,END,A,B: two ops with the SDMA dispatch tail on one device, arms A (TB's "
+        "bucket built with tail_ctl bit 3: its gate never opens) and B, sharing the communicator. References "
+        "(TA; uneven: the last rank at TD) per op; A aborts (TB), B's tail call (TA) fails behind A's parked posts, B "
+        "twice more; the resets in ORDER (ab / ba), the other op's calls before its reset (NaN, bounded), then each "
+        "op equal to its references. END close: abort, B fails, the closes in ORDER, a new op (B's): self_test, "
+        "equal; destroy: abort, B fails, both left to the communicator's destroy; keep: B's posted word one tag past "
+        "its done word at a peer (nothing queued), left to destroy, whose release fails: the communicator is kept",
+    )
+    p.add_argument(
         "--skew",
         type=int,
         default=0,
@@ -1164,7 +1202,7 @@ def main():
         f"chain_copies={args.chain_copies}",
     )
 
-    # windows of every instance + margin (two device communicators per instance)
+    # windows of every instance + a margin per instance (its device communicators)
     wb = 0
     wb_keys = set(inspect.signature(MegaMoeOp.window_bytes_for).parameters) & {
         "send_slack",
@@ -1304,10 +1342,23 @@ def main():
                     if dense == 3 or (sd and pre):
                         arms[-1].prep = model.sh_obj.prep
                     arms[-1].split = split
+                    if not (dense or sd or sh17 or fused_sh or split > 1):
+
+                        def rebuild(env=a["env"], mm_a=mm_a, akw=dict(akw)):
+                            with env_set(env):
+                                op2 = MegaMoeOp(comm, m_max=mm_a, **{**op_kw, **akw})
+                            return op2, op_fn(op2, hint, layer_weights(model.packed))
+
+                        arms[-1].rebuild = rebuild
                     if fused_sh and small_cap(op):
                         arms[-1].t_max = min(mm_a, small_cap(op))
                     if small_cap(op):
                         log(rank, f"NOTE: {name}: small path cap {small_cap(op)}")
+                    if op._decode_comm:
+                        log(
+                            rank,
+                            f"NOTE: {name}: {op.prep.dev_comm.sdma_num_queue} SDMA queues a peer",
+                        )
                     if args.empty_cache:
                         torch.cuda.empty_cache()
 
@@ -1583,6 +1634,7 @@ def main():
                     f"  {arm.name:>16} {label:>7} T={rec['T']}: maxrow={rec['max_row_err']} "
                     f"relL2={rec['relL2']} (ref {best}) {'PASS' if ok else 'FAIL'}",
                 )
+                return ok, out
 
             def run_skew(arm, uts, calls):
                 """``calls`` back-to-back calls, no host sync: T per rank = ``uts`` rotated by the call, rank (call
@@ -1655,8 +1707,478 @@ def main():
                         f"relL2={rec['relL2']} (ref {best}) {'PASS' if ok else 'FAIL'}",
                     )
 
+            def run_dc_reset(arm, sp, ta, tb):
+                """``--dc-reset``: abort (bucket of ``tb``), no-reset call, reset, then ``ta``'s first inputs; twice,
+                the step times from the second pass (the first compiles every kernel).
+                """
+                ((xa, wa, ia),) = make_inputs(net, ta, args.routing, rank, 9700)
+                ((xb, wb, ib),) = make_inputs(net, tb, args.routing, rank, 9800)
+
+                def timed(x, w, i, t):
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    t0 = time.monotonic()
+                    y = arm.call(x, w, i, t if hint else None).clone()
+                    torch.cuda.synchronize()
+                    return y, round(time.monotonic() - t0, 3), sp.tail_report()
+
+                def one_pass():
+                    y0, s0, r0 = timed(xa, wa, ia, ta)
+                    yb, sb, rb = timed(xb, wb, ib, tb)
+                    y1, s1, r1 = timed(xa, wa, ia, ta)
+                    t0 = time.monotonic()
+                    reset_ok = arm.op.reset_decode_comm()
+                    sr = round(time.monotonic() - t0, 3)
+                    r2 = sp.tail_report()
+                    y2, s2, r3 = timed(xa, wa, ia, ta)
+                    y3, s3, _ = timed(xa, wa, ia, ta)
+                    return y0, dict(
+                        first_nan=bool(y0.isnan().any()),
+                        abort_nan_rows=int(yb.isnan().any(-1).sum()),
+                        noreset_nan_rows=int(y1.isnan().any(-1).sum()),
+                        reset_ok=bool(reset_ok),
+                        equal=bool(torch.equal(y2, y0)) and bool(torch.equal(y3, y0)),
+                        secs=[s0, sb, s1, sr, s2, s3],
+                        err=[
+                            r0.get("err"),
+                            rb.get("err"),
+                            r1.get("err"),
+                            r2.get("err"),
+                            r3.get("err"),
+                        ],
+                        posted_done=[
+                            rb.get("posted"),
+                            rb.get("done"),
+                            r2.get("posted"),
+                            r2.get("done"),
+                        ],
+                    )
+
+                ya, first = one_pass()
+                yc, mine = one_pass()
+                mine["first_pass"] = first
+                mine["equal"] = mine["equal"] and bool(torch.equal(yc, ya))
+                gat = [None] * world
+                dist.all_gather_object(gat, mine)
+                ok = all(
+                    not g["first_nan"]
+                    and g["abort_nan_rows"] > 0
+                    and g["noreset_nan_rows"] == ta
+                    and g["reset_ok"]
+                    and g["equal"]
+                    and max(g["secs"]) < 5.0
+                    and g["err"][0] == 0
+                    and g["err"][3] == 0
+                    and g["err"][4] == 0
+                    and all(g["first_pass"][k] for k in ("reset_ok", "equal"))
+                    and g["first_pass"]["noreset_nan_rows"] == ta
+                    for g in gat
+                )
+                rec = dict(arm=arm.name, check="dc_reset", T=[ta, tb], ok=ok, ranks=gat)
+                checks.append(rec)
+                log(rank, "CHECK " + json.dumps(rec))
+                log(
+                    rank,
+                    f"  {arm.name:>16} dc_reset T={ta},{tb}: {'PASS' if ok else 'FAIL'}",
+                )
+
+            def run_dc_fail(arm, sp, ta, tb, td, mode="close", tl=None):
+                """``--dc-fail`` (see its help); every step's time, NaN rows, error bits and this rank's source
+                flags at every peer (both parities) are reported per rank."""
+                from mori.tensor_utils import from_gpu_ptr
+
+                uts = [td if r == world - 1 else ta for r in range(world)]
+                ((xa, wa, ia),) = make_inputs(net, ta, args.routing, rank, 9700)
+                # the aborts: the last rank at TL when given (another bucket in the failing call)
+                tbr = tl if tl is not None and rank == world - 1 else tb
+                ((xb, wb, ib),) = make_inputs(net, tbr, args.routing, rank, 9800)
+                ((xu, wu, iu),) = make_inputs(net, uts[rank], args.routing, rank, 9900)
+                ((xw, ww, iw),) = make_inputs(net, td, args.routing, rank, 9600)
+                A, B, U = (xa, wa, ia, ta), (xb, wb, ib, tb), (xu, wu, iu, max(uts))
+                # every rank at TD (hint TB): direct launches in TD's bucket, no posts
+                Wm = (xw, ww, iw, tb)
+
+                def flags(s):
+                    from mori.ops.mega_moe.small import _P2P
+
+                    cd = s.p2p[[n for n, _ in _P2P].index("P2P_COUNT_DONE")].tolist()
+                    return [
+                        [
+                            int(
+                                from_gpu_ptr(
+                                    cd[p] + 4 * (par * world + rank), (1,), torch.int32
+                                ).item()
+                            )
+                            for p in range(world)
+                        ]
+                        for par in (0, 1)
+                    ]
+
+                def step(name, inp, log_to):
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    t0 = time.monotonic()
+                    y = arm.call(
+                        inp[0], inp[1], inp[2], inp[3] if hint else None
+                    ).clone()
+                    torch.cuda.synchronize()
+                    s = arm.op._small
+                    rec = dict(
+                        step=name,
+                        secs=round(time.monotonic() - t0, 3),
+                        nan_rows=int(y.isnan().any(-1).sum()),
+                        rows=int(y.shape[0]),
+                        err=s.tail_report().get("err"),
+                        expected=s.expected.tolist(),
+                        flags=flags(s),
+                    )
+                    log_to.append(rec)
+                    return y
+
+                def same(y, ref):
+                    return bool(torch.equal(y.view(torch.int16), ref.view(torch.int16)))
+
+                def fails(recs, names):
+                    return [r for r in recs if r["step"] in names]
+
+                mine = dict(passes=[])
+                refs = []
+                step("warm_b", Wm, refs)
+                ref_a = step("ref_a", A, refs)
+                ref_u = step("ref_u", U, refs)
+                mine["refs"] = refs
+                ok = all(r["nan_rows"] == 0 and r["err"] == 0 for r in refs)
+                G = None
+                if args.dc_big:
+                    tg = args.dc_big
+                    if not sp.cap < tg <= arm.op.m_max:
+                        raise ValueError(
+                            f"--dc-big {tg}: needs small capacity {sp.cap} < TG <= m_max {arm.op.m_max}"
+                        )
+                    ((xg, wg, ig),) = make_inputs(net, tg, args.routing, rank, 9500)
+                    G = (xg, wg, ig, tg)
+                    # the same inputs as run_check's (salt 9500)
+                    mine["big_ref"], ref_g = run_check(arm, "dc_big", tg, 9500, mt=tg)
+                    ok = ok and mine["big_ref"]
+                for npass in range(2):
+                    recs = []
+                    prev = arm.op._small.expected.tolist()
+                    yb = step("abort", B, recs)
+                    after = recs[-1]
+                    # the big path with the abort's posts parked: as before the abort
+                    big = G is None or same(step("g1", G, recs), ref_g)
+                    for nm, inp in (("a1", A), ("u1", U), ("u2", U), ("a2", A)):
+                        step(nm, inp, recs)
+                    t0 = time.monotonic()
+                    rs = arm.op.reset_decode_comm()
+                    rsec = round(time.monotonic() - t0, 3)
+                    # a3 takes the other parity, u3 the abort's
+                    good = [
+                        same(step("a3", A, recs), ref_a),
+                        same(step("u3", U, recs), ref_u),
+                        same(step("u4", U, recs), ref_u),
+                        same(step("a4", A, recs), ref_a),
+                    ]
+                    par = 0 if after["expected"][0] != prev[0] else 1
+                    healed = all(
+                        v == after["expected"][par] for v in after["flags"][par]
+                    )
+                    nan_ok = all(
+                        r["nan_rows"] == r["rows"] and r["err"]
+                        for r in fails(recs, ("a1", "u1", "u2", "a2"))
+                    )
+                    # the first abort also loads (or compiles) TB's kernel: not bounded here
+                    bounded = (
+                        max(r["secs"] for r in recs[1 if npass == 0 else 0 :]) < 5.0
+                    )
+                    p = dict(
+                        steps=recs,
+                        abort_nan_rows=int(yb.isnan().any(-1).sum()),
+                        healed=healed,
+                        reset_ok=bool(rs),
+                        reset_secs=rsec,
+                        equal=good,
+                        big=big,
+                    )
+                    p["ok"] = bool(
+                        p["abort_nan_rows"] == after["rows"]
+                        and after["err"]
+                        and healed
+                        and nan_ok
+                        and bounded
+                        and rs
+                        and all(good)
+                        and big
+                    )
+                    mine["passes"].append(p)
+                    ok = ok and p["ok"]
+                # an abort, then close / drop / destroy with the post parked
+                recs = []
+                step("abort3", B, recs)
+                old_sp = arm.op._small
+                mine["parked"] = old_sp.tail_report()
+                if mode == "close":
+                    t0 = time.monotonic()
+                    arm.op.close()
+                    mine["close_secs"] = round(time.monotonic() - t0, 3)
+                    mine["closed"] = getattr(old_sp, "dc_closed", None)
+                    ok = ok and bool(mine["closed"] and mine["closed"]["free"])
+                    ok = (
+                        ok
+                        and not mine["closed"]["clean"]
+                        and mine["closed"]["released"]
+                    )
+                if mode == "destroy":
+                    # left to Communicator.destroy (the bench's teardown) and the exit hook
+                    mine["steps3"] = recs
+                    arm.op = None
+                    return ok, mine
+                old_op = arm.op
+                t0 = time.monotonic()
+                op2, fn2 = arm.rebuild()
+                mine["new_op_secs"] = round(time.monotonic() - t0, 3)
+                arm.op, arm.fn = op2, fn2
+                arm.warm.clear()
+                mine["new_dc_on"] = op2._small is not None and op2._small.dc is not None
+                if mode == "drop":
+                    # the new op's constructor released the dropped op's parked posts
+                    r = mine["old_after_new"] = old_sp.tail_report()
+                    ok = ok and r["posted"] == r["done"]
+                try:
+                    op2.self_test()
+                    mine["self_test"] = True
+                except RuntimeError as e:
+                    mine["self_test"] = str(e)[:200]
+                good = [
+                    same(step("u5", U, recs), ref_u),
+                    same(step("a5", A, recs), ref_a),
+                    same(step("u6", U, recs), ref_u),
+                    same(step("a6", A, recs), ref_a),
+                ]
+                mine["steps3"] = recs
+                mine["equal3"] = good
+                if mode == "drop":
+                    t0 = time.monotonic()
+                    old_op.close()
+                    mine["close_secs"] = round(time.monotonic() - t0, 3)
+                    mine["closed"] = getattr(old_sp, "dc_closed", None)
+                    ok = ok and bool(mine["closed"] and mine["closed"]["free"])
+                ok = (
+                    ok and mine["new_dc_on"] and mine["self_test"] is True and all(good)
+                )
+                ok = ok and max(r["secs"] for r in recs) < 5.0
+                return ok, mine
+
+            def run_dc_multi(ta, tb, td, order, end, na, nb):
+                """``--dc-multi`` (see its help); per step and rank: time, NaN rows, error bits, the peers whose
+                post has no done word and whether this rank's source flags at every peer are final.
+                """
+                from mori.ops.mega_moe import small as sm
+                from mori.tensor_utils import from_gpu_ptr
+
+                by = {a.name: a for a in arms}
+                A, B = by[na], by[nb]
+                uts = [td if r == world - 1 else ta for r in range(world)]
+                ((xa, wa, ia),) = make_inputs(net, ta, args.routing, rank, 9700)
+                ((xb, wb, ib),) = make_inputs(net, tb, args.routing, rank, 9800)
+                ((xu, wu, iu),) = make_inputs(net, uts[rank], args.routing, rank, 9900)
+                ((xw, ww, iw),) = make_inputs(net, td, args.routing, rank, 9600)
+                IA, IB = (xa, wa, ia, ta), (xb, wb, ib, tb)
+                IU, IW = (xu, wu, iu, max(uts)), (xw, ww, iw, tb)
+
+                def final(s):
+                    cd = s.p2p[[n for n, _ in sm._P2P].index("P2P_COUNT_DONE")].tolist()
+                    exp = s.expected.tolist()
+                    return all(
+                        int(
+                            from_gpu_ptr(
+                                cd[p] + 4 * (par * world + rank), (1,), torch.int32
+                            ).item()
+                        )
+                        == exp[par]
+                        for p in range(world)
+                        for par in (0, 1)
+                    )
+
+                def state(arm, name, recs, **kw):
+                    s = arm.op._small
+                    err, pend = s._dc_rel.state()
+                    rec = dict(
+                        op=arm.name, step=name, err=err, pend=pend, final=final(s)
+                    )
+                    recs.append({**rec, **kw})
+
+                def step(arm, name, inp, recs):
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    t0 = time.monotonic()
+                    y = arm.call(
+                        inp[0], inp[1], inp[2], inp[3] if hint else None
+                    ).clone()
+                    torch.cuda.synchronize()
+                    secs = round(time.monotonic() - t0, 3)
+                    nan = int(y.isnan().any(-1).sum())
+                    state(
+                        arm, name, recs, secs=secs, nan_rows=nan, rows=int(y.shape[0])
+                    )
+                    return y
+
+                def same(y, ref):
+                    return bool(torch.equal(y.view(torch.int16), ref.view(torch.int16)))
+
+                def calls(arm, tag, recs):
+                    ra, ru = ref[arm.name]
+                    plan = (
+                        ("a", IA, ra),
+                        ("u", IU, ru),
+                        ("u2", IU, ru),
+                        ("a2", IA, ra),
+                    )
+                    return [same(step(arm, tag + n, i, recs), r) for n, i, r in plan]
+
+                def reset(arm, name, recs):
+                    t0 = time.monotonic()
+                    r = bool(arm.op.reset_decode_comm())
+                    state(arm, name, recs, secs=round(time.monotonic() - t0, 3), ok=r)
+                    return r
+
+                mine, refs, ref = {}, [], {}
+                for arm in (A, B):
+                    step(arm, "warm", IW, refs)
+                    ref[arm.name] = (
+                        step(arm, "ref_a", IA, refs),
+                        step(arm, "ref_u", IU, refs),
+                    )
+                ok = all(r["nan_rows"] == 0 and r["err"] == 0 for r in refs)
+                first, second = (A, B) if order == "ab" else (B, A)
+                # A's posts park at the head of each peer's queue 3; B's tail call queues behind them and fails
+                p1 = []
+                step(A, "abortA", IB, p1)
+                step(B, "failB", IA, p1)
+                step(B, "b_a", IA, p1)
+                step(B, "b_u", IU, p1)
+                r1 = reset(first, "reset1", p1)
+                state(second, "other1", p1)
+                # the other op before its reset (both parities, a direct_done launch): NaN, bounded
+                for n, i in (("x_a", IA), ("x_u", IU), ("x_u2", IU), ("x_a2", IA)):
+                    step(second, n, i, p1)
+                eq1 = calls(first, "f_", p1)
+                r2 = reset(second, "reset2", p1)
+                eq2 = calls(second, "s_", p1)
+                nan_steps = (
+                    "abortA",
+                    "failB",
+                    "b_a",
+                    "b_u",
+                    "x_a",
+                    "x_u",
+                    "x_u2",
+                    "x_a2",
+                )
+                ok = ok and all(
+                    r["nan_rows"] == r["rows"] and r["err"]
+                    for r in p1
+                    if r["step"] in nan_steps
+                )
+                at = {r["step"]: r for r in p1}
+                ok = ok and bool(at["failB"]["pend"]) and r1 and r2 and all(eq1 + eq2)
+                ok = ok and not at["reset1"]["pend"] and not at["other1"]["pend"]
+                ok = ok and all(r["final"] for r in refs + p1)
+                ok = ok and max(r.get("secs") or 0 for r in p1[1:]) < 5.0
+                mine.update(refs=refs, p1=p1, eq1=eq1, eq2=eq2)
+                p2 = []
+                if end == "keep":
+                    # one tag past the done word at a peer, nothing queued: no release can finish it
+                    s = B.op._small
+                    k, u32 = s.kmod, s.dc_words.view(torch.int32)
+                    q = (rank + 1) % world
+                    u32[k.DC_W_POSTED * 2 + q] = int(u32[k.DC_W_DONE * 2 + q]) + 2
+                    torch.cuda.synchronize()
+                    state(B, "fake", p2)
+                    A.op = B.op = None
+                elif end in ("close", "destroy"):
+                    step(A, "abortA2", IB, p2)
+                    step(B, "failB2", IA, p2)
+                    ok = ok and all(r["nan_rows"] == r["rows"] for r in p2)
+                    if end == "destroy":
+                        A.op = B.op = None
+                    else:
+                        for arm in (first, second):
+                            old = arm.op._small
+                            t0 = time.monotonic()
+                            arm.op.close()
+                            c = getattr(old, "dc_closed", None) or {}
+                            p2.append(
+                                dict(
+                                    op=arm.name,
+                                    step="close",
+                                    secs=round(time.monotonic() - t0, 3),
+                                    **{
+                                        k: c.get(k)
+                                        for k in ("free", "clean", "released")
+                                    },
+                                )
+                            )
+                            ok = ok and bool(c.get("free"))
+                        A.op = None
+                        B.op, B.fn = B.rebuild()
+                        B.warm.clear()
+                        try:
+                            B.op.self_test()
+                            mine["self_test"] = True
+                        except RuntimeError as e:
+                            mine["self_test"] = str(e)[:200]
+                        eq3 = calls(B, "n_", p2)
+                        mine["eq3"] = eq3
+                        ok = ok and mine["self_test"] is True and all(eq3)
+                    ok = ok and max(r.get("secs") or 0 for r in p2) < 5.0
+                mine["p2"] = p2
+                mine["tails"] = len(sm._TAILS)
+                return ok, mine
+
             diag, watch = {}, []
+            if args.dc_multi:
+                v = args.dc_multi.split(",")
+                ok, mine = run_dc_multi(*(int(x) for x in v[:3]), *v[3:7])
+                gat = [None] * world
+                dist.all_gather_object(gat, dict(ok=ok, **mine))
+                ok = all(g["ok"] for g in gat)
+                rec = dict(arm="multi", check="dc_multi", T=v, ok=ok, ranks=gat)
+                checks.append(rec)
+                log(rank, "CHECK " + json.dumps(rec))
+                log(rank, f"  dc_multi {args.dc_multi}: {'PASS' if ok else 'FAIL'}")
             for ai, arm in enumerate(arms):
+                if args.dc_multi:
+                    continue
+                if args.dc_fail:
+                    sp = getattr(arm.op, "_small", None) if arm.op is not None else None
+                    if sp is not None and getattr(sp, "dc", None) is not None:
+                        v = args.dc_fail.split(",")
+                        ok, mine = run_dc_fail(
+                            arm,
+                            sp,
+                            *(int(x) for x in v[:3]),
+                            *(v[3:4] or ["close"]),
+                            *(int(x) for x in v[4:5]),
+                        )
+                        gat = [None] * world
+                        dist.all_gather_object(gat, dict(ok=ok, **mine))
+                        ok = all(g["ok"] for g in gat)
+                        rec = dict(arm=arm.name, check="dc_fail", T=v, ok=ok, ranks=gat)
+                        checks.append(rec)
+                        log(rank, "CHECK " + json.dumps(rec))
+                        log(
+                            rank,
+                            f"  {arm.name:>16} dc_fail {args.dc_fail}: {'PASS' if ok else 'FAIL'}",
+                        )
+                    continue
+                if args.dc_reset:
+                    sp = getattr(arm.op, "_small", None) if arm.op is not None else None
+                    if sp is not None and getattr(sp, "dc", None) is not None:
+                        run_dc_reset(
+                            arm, sp, *(int(v) for v in args.dc_reset.split(","))
+                        )
+                    continue
                 if getattr(arm, "nocheck", False):
                     continue
                 for ti, T in enumerate(tokens):
@@ -1855,11 +2377,24 @@ def main():
                 )
                 log(rank, f"BUILDS {arm.name}: (sbm, lay1, small, g2, early) {g2s}")
         for arm in arms:
+            sp = getattr(arm.op, "_small", None) if arm.op is not None else None
+            if sp is not None and getattr(sp, "dc", None) is not None:
+                log(rank, f"DC {arm.name}: {json.dumps(sp.tail_report())}")
+        for arm in arms:
             if arm.op is not None:
                 arm.op.close()
         torch.cuda.synchronize()
         comm.barrier()
 
+    if args.dc_fail or args.dc_multi:
+        from mori.ops.mega_moe import small as _small_mod
+
+        # tails whose decode memory is still allocated after the communicator's destroy (0: released and freed)
+        print(
+            f"DC r{rank} tails left after destroy: {len(_small_mod._TAILS)} kept "
+            f"communicators: {len(_small_mod._KEPT)} raw None: {comm._raw is None}",
+            flush=True,
+        )
     if rank == 0:
         if results:
             names = list(dict.fromkeys(r["what"] for r in results))

@@ -1729,6 +1729,11 @@ def main(argv=None) -> int:
                 sync()
         for name, _ in sps:
             verdict(f"q/replay_check_{name}", rp[name])
+        for name, s in sps:
+            if getattr(s, "dc", None) is not None:
+                gat = gather(s.tail_report())
+                if rank == 0:
+                    print(f"DC {name} " + json.dumps(gat), flush=True)
         del wsets
         for _, s in sps:
             s.close()

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import functools
 import os
+import warnings
 from typing import NamedTuple
 
 import flydsl.compiler as flyc
@@ -54,6 +55,8 @@ from ._vendor.tensor_shim import _run_compiled
 from .dispatch import PREP_SLOTS, Arena, Stage1SdmaPrepare, sched_lds_words
 from .small import (
     SmallPath,
+    decode_comm,
+    release_parked,
     small_cap_rule,
     small_from_env,
     small_selected,
@@ -98,8 +101,7 @@ _FP8_ROW_GROUP = 32
 #: comb_rows="bf16": a pass is halved until the return send buffer has room for this many times its even share of rows
 #: (max_tok * topk) beside R under 2 GiB (bf16 rows are 1.94x the bytes of fp8 1x32 rows); env MM_B16_SEND
 _B16_SEND_MIN = 1.5
-#: per-rank VMM an instance needs besides its two windows: the two device communicators' resource windows and
-#: the rounding of every allocation to the VMM granularity (``vmm_bytes_for``)
+#: per-rank VMM besides the windows: the device communicators (two; three with the decode tail) and VMM rounding
 _VMM_EXTRA = 512 << 20
 #: shared expert weight-scale grids (MegaMoeSharedWeights.scale_block) by the dense format's key (config SH_FORMAT)
 _SH_GRID = {1: "1x32", 32: "32x32", 128: "128x128"}
@@ -437,9 +439,27 @@ class MegaMoeOp:
     nothing recovers the communicator: treat an exception from a call as fatal for the
     communicator. There is no peer-wait timeout yet.
 
-    SDMA queues: the op creates two device communicators that ask for one SDMA queue per peer.
-    A communicator's queue count is fixed by the first device communicator that asks for
-    queues, so an op that needs more queues on the same communicator must be created first.
+    SDMA queues: the op creates two device communicators that ask for one SDMA queue per peer
+    (the first asks four with ``MORI_MM_DECODE_COMM=engine``; an op with the decode tail creates
+    a third that asks four). A communicator's queue count is fixed by the first device
+    communicator that asks for queues, so an op that needs more queues on the same communicator
+    must be created first.
+
+    Decode communication (``MORI_MM_DECODE_COMM=engine``, alike on every rank): in the small
+    path's buckets of ``config.DC_TAIL`` a copy engine sends the dispatch rows' tail. If a tail
+    does not land within 1 s (a stuck copy engine), that call's output rows are NaN on every
+    rank, and so are every later small-path call's (no call hangs, with or without a reset)
+    until ``reset_decode_comm()`` returns True; calls are correct again after it. Ops with a
+    tail on one device share its engine queues, so a parked post there fails the other ops'
+    tail calls too; each such op stays NaN until its own ``reset_decode_comm()``. Releases take
+    every parked post of the device at once: ``reset_decode_comm()`` (False on every rank if one
+    stays, with a warning only on the ranks whose device holds it), a new op's constructor,
+    ``self_test()`` (raises if one stays) and normal interpreter exit; ``close()`` (keeps the
+    small window and the decode memory if a rank's own posts stay) when this op's tail has an error
+    bit or a post not done, and ``Communicator.destroy()`` (keeps the communicator and its
+    memory if one stays) when an op's tail on it has a post not done. So nothing may be in
+    flight on the device (any op, any stream) when ``reset_decode_comm()``, ``close()``,
+    ``Communicator.destroy()``, a new op's constructor or ``self_test()`` runs.
     """
 
     # fmt: off
@@ -665,12 +685,19 @@ class MegaMoeOp:
                 f"capacity >= m_max (small={self._small_cap})"
             )
 
+        # MORI_MM_DECODE_COMM=engine: the first device communicator fixes the queues a peer, so it asks for the tail's
+        self._decode_comm = decode_comm()
+        sdma_queues = 1
+        if self._decode_comm:
+            from ._vendor.small.kernel import DC_QUEUES
+
+            sdma_queues = DC_QUEUES
         try:
             # Stage1: dispatch window, counters and the receiver's tables.
             self.prep = Stage1SdmaPrepare(
                 comm, experts=experts, topk=topk, hidden=hidden, max_tok=self.max_tok,
                 chunk_rows=_CHUNK_ROWS, early_chunks=_EARLY_CHUNKS, head_rows=head_rows,
-                num_cu=self.num_cu, ret_merge=self._rm,
+                num_cu=self.num_cu, ret_merge=self._rm, sdma_queues=sdma_queues,
             )
             a = self.prep.arena
             self.window = from_gpu_ptr(self.prep.mem.ptr, (2 * a.n_rows, a.row_bytes), torch.uint8)
@@ -691,10 +718,7 @@ class MegaMoeOp:
             self.dev_comm = comm.create_dev_comm(reqs)
             for dc in (self.prep.dev_comm, self.dev_comm):
                 if dc.sdma_num_queue < 1:
-                    raise RuntimeError(
-                        "MegaMoeOp needs an SDMA queue per peer but the communicator has none: "
-                        "build mori with BUILD_CCO_SDMA=ON and set MORI_ENABLE_SDMA=1"
-                    )
+                    self._no_queues(world)
                 if dc.lsa_size != world:
                     raise RuntimeError(
                         f"MegaMoeOp needs every rank in one LSA domain (one node); "
@@ -764,8 +788,15 @@ class MegaMoeOp:
             else:
                 self.stamps = torch.zeros(self.num_cu * _fused.STAMP_W, dtype=torch.int64, device=self.device)
             # every rank must take the same small-path decision (env overrides are per process): checked through
-            # comb_inp's first word (rewritten by every call) so a mismatch raises on every rank instead of hanging
+            # comb_inp's first words (rewritten by every call) so a mismatch raises on every rank instead of hanging
             self._agree_small(world)
+            # tail posts an aborted call of another op left parked would block this op's tail queue
+            if release_parked(self.device):
+                warnings.warn(
+                    "MegaMoeOp: a parked SDMA dispatch tail post of an aborted call stays on this device; it holds "
+                    "every op's tail queue there (their tail calls give up after 2 s, NaN rows)",
+                    stacklevel=2,
+                )
             # the small path: its own window; GEMM1's output reuses self.tables.out
             if self._small_cap:
                 try:
@@ -786,23 +817,47 @@ class MegaMoeOp:
             raise
         self._closed = False
 
+    def _peer_words(self, *words: int) -> list:
+        """Every rank's ``words`` (i32, a tuple a rank) through the first words of each peer's comb_inp (rewritten by
+        every call); collective, needs no SDMA queue."""
+        dc, at, n = self.dev_comm, self.mem.ptr + self.off_comb, len(words)
+        from_gpu_ptr(at, (n,), torch.int32).copy_(torch.tensor(words, dtype=torch.int32, device=self.device))
+        torch.cuda.synchronize()
+        self.comm.barrier()
+        peer = [at + (p - dc.lsa_rank) * dc.per_rank_size for p in range(self.world_size)]
+        got = [tuple(from_gpu_ptr(a, (n,), torch.int32).tolist()) for a in peer]
+        self.comm.barrier()
+        return got
+
+    def _no_queues(self, world: int) -> None:
+        # cco gives every rank none when ranks ask different counts; MORI_MM_DECODE_COMM sets the first ask
+        if self.dev_comm.lsa_size == world:
+            dcs = [w for (w,) in self._peer_words(int(self._decode_comm))]
+            if len(set(dcs)) != 1:
+                raise ValueError(
+                    "ranks disagree on MORI_MM_DECODE_COMM (1 = engine, per rank: "
+                    f"{dcs}): it sets the SDMA queues a peer the op's first device communicator asks, so the "
+                    "communicator got none; set it alike on every rank"
+                )
+        raise RuntimeError(
+            "MegaMoeOp needs an SDMA queue per peer but the communicator has none: "
+            "build mori with BUILD_CCO_SDMA=ON and set MORI_ENABLE_SDMA=1"
+        )
+
     def _agree_small(self, world: int) -> None:
         word = self._small_cap | (self._small_coh << 16) | (self.max_tok.bit_length() << 20)  # + the pass size
         word |= bool(self.shared_inter) << 28  # the pass size takes bits 20-24
         word |= self._b16 << 29
         word |= self._rm << 25  # MM_RET_MERGE (bits 25-27)
-        word = torch.tensor([word, self._rm_min, self._rm_max], dtype=torch.int32, device=self.device)
-        from_gpu_ptr(self.mem.ptr + self.off_comb, (3,), torch.int32).copy_(word)
-        torch.cuda.synchronize()
-        self.comm.barrier()
-        got = [tuple(from_gpu_ptr(int(p), (3,), torch.int32).tolist()) for p in self.p2p_comb.tolist()[:world]]
-        self.comm.barrier()
+        word |= self._decode_comm << 30  # MORI_MM_DECODE_COMM (bit 30)
+        got = self._peer_words(word, self._rm_min, self._rm_max)
         if len(set(got)) != 1:
             raise ValueError(
-                "ranks disagree on the small path, the pass size, the combine rows or the return merge (capacity | "
-                f"coh << 16 | log2(pass) + 1 << 20 | merge << 25 | shared << 28 | bf16 rows << 29, merge min, merge "
-                f"max per rank: {got}): set small= / MM_SMALL / MM_SMALL_COH / MM_PASS_MAX / MM_RET_MERGE / "
-                "MM_RET_MERGE_MIN / MM_RET_MERGE_MAX / shared_inter= / comb_rows= / MM_COMB_ROWS alike on every rank"
+                "ranks disagree on the small path, the pass size, the combine rows, the return merge or the decode "
+                f"communication (capacity | coh << 16 | log2(pass) + 1 << 20 | merge << 25 | shared << 28 | bf16 rows "
+                f"<< 29 | decode comm << 30, merge min, merge max per rank: {got}): set small= / MM_SMALL / "
+                "MM_SMALL_COH / MM_PASS_MAX / MM_RET_MERGE / MM_RET_MERGE_MIN / MM_RET_MERGE_MAX / shared_inter= / "
+                "comb_rows= / MM_COMB_ROWS / MORI_MM_DECODE_COMM alike on every rank"
             )
 
     # --- sizing -------------------------------------------------------------------------------
@@ -834,9 +889,9 @@ class MegaMoeOp:
                       send_slack: float = 4.0, _head_rows: int | None = None, small: int | None = None,
                       shared_inter: int | None = None, comb_rows: str | None = None) -> int:
         """The ``per_rank_vmm`` for ``Communicator.init`` that one instance needs: its windows
-        (:meth:`window_bytes_for`) plus its two device communicators' resource windows and the
-        rounding of each allocation to the VMM granularity. Add the needs of every other operator
-        alive on the same communicator."""
+        (:meth:`window_bytes_for`) plus its device communicators' resource windows (two; three with
+        the decode tail) and the rounding of each allocation to the VMM granularity. Add the needs
+        of every other operator alive on the same communicator."""
         return MegaMoeOp.window_bytes_for(
             world_size, experts=experts, topk=topk, hidden=hidden, m_max=m_max,
             send_slack=send_slack, _head_rows=_head_rows, small=small, shared_inter=shared_inter,
@@ -1259,7 +1314,8 @@ class MegaMoeOp:
         """Verify that the copy engines move bytes between every pair of ranks; raise if they do
         not. Collective. A mori built with ``BUILD_CCO_SDMA=OFF``, or run without
         ``MORI_ENABLE_SDMA=1``, has no queues and the constructor refuses it; this also catches a
-        queue that exists but moves nothing."""
+        queue that exists but moves nothing. With ``MORI_MM_DECODE_COMM=engine`` it first releases the
+        parked tail posts of every op on the device, so nothing may be in flight there (any op, any stream)."""
         if self.prep is None:
             raise RuntimeError("this MegaMoeOp has been closed")
         a, ws = self.prep.arena, self.world_size
@@ -1268,13 +1324,21 @@ class MegaMoeOp:
         src.fill_(self.rank + 1)
         dst.zero_()
         torch.cuda.synchronize()
+        # a decode tail post an aborted call left parked would hang the probe's quiet: released, else no probe
+        parked = release_parked(self.device)
         self.comm.barrier()
-        _run_compiled(
-            _build_probe(self.rank, ws), fx.Int64(self.prep.dev_comm.ptr), fx.Int64(self.prep.win.handle),
-            fx.Int64(0), fx.Int64(a.off_r), fx.Stream(torch.cuda.current_stream().cuda_stream),
-        )
+        if not parked:
+            _run_compiled(
+                _build_probe(self.rank, ws), fx.Int64(self.prep.dev_comm.ptr), fx.Int64(self.prep.win.handle),
+                fx.Int64(0), fx.Int64(a.off_r), fx.Stream(torch.cuda.current_stream().cuda_stream),
+            )
         torch.cuda.synchronize()
         self.comm.barrier()
+        if parked:
+            raise RuntimeError(
+                "mega_moe self-test skipped: a decode tail post of an aborted call stays parked on this rank's "
+                "copy-engine queue (see the warning); keep the process alive"
+            )
         for p in range(ws):
             if p != self.rank and not bool((dst[p] == p + 1).all()):
                 raise RuntimeError(
@@ -1286,9 +1350,18 @@ class MegaMoeOp:
         torch.cuda.synchronize()
         self.comm.barrier()
 
+    def reset_decode_comm(self) -> bool:
+        """After a decode-communication failure (NaN rows): release the device's parked engine posts (every op's
+        there) and re-base the small path's SDMA dispatch tail (collective, nothing in flight on the device;
+        ``SmallPath.reset_tail``). True: later calls are correct again. False (on every rank; a warning only on
+        the ranks whose device holds the post): a post did not finish; calls stay NaN."""
+        return self._small.reset_tail() if self._small is not None else True
+
     def close(self) -> None:
         """Release the windows and their memory. Idempotent; synchronise first if a call may still
-        be in flight. The device communicators are left to the communicator."""
+        be in flight. With ``MORI_MM_DECODE_COMM=engine`` nothing may be in flight on the device (any op,
+        any stream): when this op's tail has an error bit or a post not done, it also releases the parked
+        tail posts of every op on the device. The device communicators are left to the communicator."""
         if self._closed:
             return
         self._closed = True

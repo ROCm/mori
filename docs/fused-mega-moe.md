@@ -143,15 +143,16 @@ experts, the caller maps logical ids to physical slots before the call, and
 
 `MegaMoeOp.vmm_bytes_for(world, *, experts, topk, hidden, m_max)` gives the
 `per_rank_vmm` one instance needs: its two windows, three with the small path
-(`window_bytes_for(...)`; pass the same `small=`), plus its two device
-communicators' resources. Add
+(`window_bytes_for(...)`; pass the same `small=`), plus its device
+communicators' resources (two; three with the decode tail). Add
 the needs of every other operator on the communicator. Example: flash
 (`hidden=5120`, top-6) at `m_max=2048` on 8 ranks has 539 MiB of windows.
 
-The op creates two device communicators that ask for one SDMA queue per peer.
-A communicator's queue count is fixed by the first device communicator that
-asks for queues, so create an operator that needs more queues on the same
-communicator before this one.
+The op creates two device communicators that ask for one SDMA queue per peer
+(the first asks four with `MORI_MM_DECODE_COMM=engine`; an op with the decode
+tail creates a third that asks four). A communicator's queue count is fixed by
+the first device communicator that asks for queues, so create an operator that
+needs more queues on the same communicator before this one.
 
 ## 5. Calling the operator
 
@@ -193,7 +194,16 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
 ## 6. Other methods
 
 - `self_test()`: a collective that puts 64 bytes to every peer with SDMA and
-  raises if they do not arrive.
+  raises if they do not arrive. With `MORI_MM_DECODE_COMM=engine` it first
+  releases the parked dispatch tail posts of every op on the device, so
+  nothing may be in flight there (any op, any stream); it raises if one stays.
+- `reset_decode_comm()`: after a decode-communication failure (NaN rows;
+  README, "Decode communication"), a collective that releases the device's
+  parked dispatch tail posts (every op's there) and re-bases the op's tail;
+  nothing may be in flight on the device. True: later calls are correct
+  again. False on every rank if a post stays (a warning only on the ranks
+  whose device holds it): calls stay NaN. True at once on an op without the
+  tail.
 - `warmup(*, expert_weights=None)`: a collective that compiles every kernel
   variant `m_max` can reach (the small path's buckets included), with one call
   per variant that routes nothing (every id `-1`).
@@ -201,9 +211,13 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
   instance served; waits for the device. `p2p_rows`: expert rows that went
   past the return send buffer and took the CU-store path (nothing is lost).
   `misplaced_rows`: 0 unless the layout has a bug.
-- `close()` and `with`: these release the windows. Synchronise first. The two
-  device communicators belong to the communicator and are released with it;
-  creating and closing instances on one communicator does not leak them.
+- `close()` and `with`: these release the windows. Synchronise first; with
+  `MORI_MM_DECODE_COMM=engine` (README, "Decode communication") the whole
+  device (any op, any stream), since `close()` then also releases the parked
+  dispatch tail posts of every op there when the op's own tail has an error
+  bit or a post not done. The device communicators belong to the
+  communicator and are released with it; creating and closing instances on
+  one communicator does not leak them.
 
 ## 7. Shapes and limits
 

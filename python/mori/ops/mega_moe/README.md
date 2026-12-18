@@ -55,9 +55,9 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
   shapes.
 - Weights are bound at construction (`expert_weights=`) or passed per call
   (`op(..., expert_weights=w)`), so one instance (two windows, three with the small
-  path; two device communicators) can serve every MoE layer of a shape. In a given call every
-  rank passes the same layer's weights; a mismatch is not detected and gives
-  wrong output.
+  path; two device communicators; the decode tail adds one of each) can serve
+  every MoE layer of a shape. In a given call every rank passes the same layer's
+  weights; a mismatch is not detected and gives wrong output.
 - Ids are physical expert slots: rank `r` owns experts
   `[r * E/world, (r+1) * E/world)` and its `MegaMoeWeights` hold exactly
   those, in order. With EPLB or redundant experts, map logical ids to physical
@@ -163,12 +163,13 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
   did not fit the return send buffer and took a slower path (CU stores;
   nothing is lost). `misplaced_rows`: 0 unless the layout has a bug.
 - `vmm_bytes_for(...)` is the `per_rank_vmm` one instance needs: its two
-  windows plus its two device communicators' resources. Add the needs of every
-  other operator on the communicator.
+  windows plus its device communicators' resources (two; three with the
+  decode tail). Add the needs of every other operator on the communicator.
 - The op creates two device communicators that ask for one SDMA queue per
-  peer. A communicator's queue count is fixed by the first device communicator
-  that asks for queues, so create an operator that needs more queues on the
-  same communicator before this one.
+  peer (the first asks four with `MORI_MM_DECODE_COMM=engine`; an op with the
+  decode tail creates a third that asks four). A communicator's queue count is
+  fixed by the first device communicator that asks for queues, so create an
+  operator that needs more queues on the same communicator before this one.
 
 ## How it works
 
@@ -306,6 +307,37 @@ with no host work. The weights are the same `MegaMoeWeights`.
   (`EXTRA_BUCKETS`): EP8 176 at capacity 512 (T 152-215) and EP4 192 at
   capacities 256 and 512 (T 160-223). Each bucket compiles at its first use,
   in seconds.
+- **Decode communication (`MORI_MM_DECODE_COMM=engine`, alike on every rank;
+  ranks that differ raise at construction, naming it).** With it the op's
+  first device communicator asks four SDMA queues a peer. In the buckets of
+  `config.DC_TAIL` (EP4, capacity 512) the CUs store chunks 0..S-1 of each
+  dispatch row and one gated copy-engine post a peer (queue 3) sends the rest
+  while GEMM1 streams W1; the outputs are bit-identical. The tail also needs
+  `MORI_ENABLE_SDMA=1` and `MORI_SDMA_ALIGN_DEVICE_DOORBELL=1`, and on an
+  SR-IOV VF `MORI_MM_DC_VF=1`; otherwise, if the communicator has fewer than
+  four SDMA queues a peer, or if the queue probe fails on a rank, it is off
+  with one log line. If a tail does not land within 1 s (a stuck copy engine),
+  that call's output rows are NaN on every rank, and so are every later
+  small-path call's (no call hangs) until
+  `reset_decode_comm()` (collective, nothing in flight) returns True; calls
+  are correct again after it. Calls above the small capacity compute normally:
+  the big path uses SDMA queue 0 and never waits on queue 3. Queue 3 is the
+  process's copy-engine queue for that GPU pair, shared by every communicator
+  with four or more queues a peer, so a post parked there also holds every
+  later post to queue 3 of that pair: the tail posts of the other ops on that
+  device (a tail call of theirs while it is parked fails the same way, and
+  that op stays NaN until its own `reset_decode_comm()`) and those of any
+  other such communicator in the process. Releases are per device (every op's
+  parked posts there at once): `reset_decode_comm()` (False on every rank if
+  one stays, with a warning only on the ranks whose device holds it), a new
+  op's constructor, `self_test()` and normal interpreter exit (not a signal or
+  `os._exit`); `close()` and `Communicator.destroy()` too when the op's own
+  tail has a post not done (`close()`: or an error bit). So nothing may be in
+  flight on the device (any op, any stream) when `reset_decode_comm()`,
+  `close()`, `Communicator.destroy()`, a new op's constructor or `self_test()`
+  runs: synchronise the device first. If a post stays, `close()` keeps the
+  small window and the decode memory, and `Communicator.destroy()` keeps the
+  communicator and its memory, with a warning.
 - **DeepSeek V4.** The tables are aiter's own rows (`_fused_config` through
   its launcher and `_kernel_knobs`, aiter `0832c584ee`) with mori's settings
   on top (`OVERRIDES_V4P8`, `OVERRIDES_V41F8`, `OVERRIDES_V41F4`,
@@ -1392,6 +1424,7 @@ merge is level.
 | `gemm2.py` | the 8-wave GEMM2 with SDMA return puts |
 | `stage2.py` | the return window layout, the SDMA helpers, the combine |
 | `small.py` | the small path: its window, tables, selection rule and launch |
+| `dc_kernels.py` | the small path's decode-communication setup and release kernels (queue probe, re-ring) |
 | `_vendor/` | the aiter helpers, copied |
 | `_vendor/small/` | aiter's small-input kernel and its helpers, copied; `config.py` = the token buckets' compile settings |
 | `tests/python/cco/gen_small_config_dsv4.py` | regenerates and checks `config.py`'s DeepSeek V4 rows from aiter's `mega_moe_config.py` (CPU) |
