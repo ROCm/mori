@@ -201,8 +201,9 @@ class PeerPool {
   // `reader` and `extents` (parallel to `keys`, or null) are passed to every
   // backend asked (see MediumBackend::BatchResolve).
   // `reads_file_ref` (or null): whether the reader of keys[i] can read through a file ref.
-  // Asked of a hit that is one, with no lock held.  A reader that cannot asks again for
-  // pages, and that resolve is its read: this one is not counted for the key's class.
+  // Asked of a hit that is one, outside operation_mutex_, while holding lifecycle_mutex_
+  // shared (so it must not clear the pool).  A reader that cannot asks again for pages, and
+  // that resolve is its read: this one is not counted for the key's class.
   std::vector<PoolResolvedEntry> BatchResolve(
       const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
       ResolveReader reader = ResolveReader::kRemote,
