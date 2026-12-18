@@ -247,8 +247,10 @@ enum class EpInterNodeKernel {
 
 // Which family is being built. AsyncLL shares this Request, this Cfg and this
 // factory with the internode kernels, but it is a different set of kernels, and
-// one host-side check does not carry over: the wave64 requirement below belongs
-// to DispatchInterNodeSend, which AsyncLL does not run. Told rather than
+// one host-side check does not carry over: the wave64 gate below is for the
+// v2/v2_ll kernels, which are not yet validated on a wave32 target (the lane
+// prefix count in DispatchInterNodeSend no longer depends on the wave size),
+// and AsyncLL does not run those kernels. Told rather than
 // inferred from EpInterNodeKernel, because AsyncLL passes Dispatch there purely
 // to satisfy a non-optional parameter and never reads the geometry it picks.
 enum class EpInterNodeFamily {

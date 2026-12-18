@@ -169,12 +169,12 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
   // The gate stays until the rest of these kernels has been validated on a
   // wave32 target, rather than being lifted on the strength of that one idiom.
   //
-  // AsyncLL is exempt because the reason does not reach it: its nine kernels
-  // contain no __ballot and no __popc at all, and take laneId and warpSize from
-  // the HIP builtins (DEF_COMMON_VARS), so nothing in them is written against a
-  // particular lane-mask width. It shares this factory, not those kernels.
-  // Narrowing the gate here rather than deleting it keeps v2/v2_ll refusing
-  // wave32 until then.
+  // AsyncLL is exempt because the idiom this gate was about does not reach it:
+  // it builds its lane masks with the width-independent (1ull << laneId) - 1
+  // (lanesBelow) and takes laneId and warpSize from the HIP builtins
+  // (DEF_COMMON_VARS). It shares this factory, not those kernels. Narrowing the
+  // gate here rather than deleting it keeps v2/v2_ll refusing wave32 until the
+  // other internode kernels have been validated on a wave32 target.
   if (family == EpInterNodeFamily::InterNode && cfg.waveSize != 64) {
     throw std::runtime_error("mori ep internode v2: waveSize " + std::to_string(cfg.waveSize) +
                              " is unsupported; the internode kernels are wave64 only");
