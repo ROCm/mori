@@ -19,7 +19,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Unified policy selection on synthetic store profiles and explicit metric tables."""
+"""Choose a policy by predicted cache reads under a daily SSD write budget."""
 
 import copy
 import itertools
@@ -199,7 +199,7 @@ def middle(samples, at=500.0):
 
 A, B = "umbp.state.20", "umbp.state.30"
 P = ("umbp.state.1",)
-NODE, DRIVE = ("node", "store"), ("device", "store")
+DRIVE = ("device", "store")
 TB = 1e12
 
 
@@ -223,10 +223,6 @@ def decision(got):
     return got["why"]["decision"]
 
 
-def at_most(metric, scope, bound, unit):
-    return {"metric": metric, "scope": scope, "at_most": bound, "unit": unit}
-
-
 def writes_at(got):
     return next(
         c["chosen"]["estimate"]["value"]
@@ -235,7 +231,7 @@ def writes_at(got):
     )
 
 
-# SSD write and fill limits
+# Read score and SSD write budget
 def test_u1_only_the_bound_moves_the_choice_through_the_four_tables():
     """Stopping A saves more writes for each byte of reads lost (30/4 vs 10/2),
     but stopping B alone preserves more reads while meeting the 8 TB limit.
@@ -256,222 +252,75 @@ def test_u1_only_the_bound_moves_the_choice_through_the_four_tables():
             "now": pytest.approx(15.1),
             "chosen": pytest.approx(reads),
         }
-    got = one(ref(), 5.0, controls=("demote",))
-    assert decision(got)["outcome"] == "no policy fits" and got["values"] == {}
-    assert got["tables"] == {} and got["items"] == []
+    for tb in (5.0, 0.0):
+        got = one(ref(), tb, controls=("demote",))
+        assert decision(got)["outcome"] == "no policy fits" and got["values"] == {}
+        assert got["tables"] == {} and got["items"] == []
+    # A zero budget must still distinguish the nearest rejected policy.
+    d = decision(one(ref(), 0, controls=("demote",)))
+    assert d["outcome"] == "no policy fits" and d["settings"] == {}
+    assert d["nearest"]["settings"] == {f"{A}.demote": False, f"{B}.demote": False}
     # With room on the SSD, the default tuner keeps the current policy.
     assert autotune.tune(ref(), protect=P)["values"] == {}
 
 
-def test_u2_two_limits_at_once():
-    for cap, values in (
-        (0.40, {f"{A}.demote": False}),  # B alone leaves the SSD at 0.45
-        (0.32, {f"{A}.demote": False, f"{B}.demote": False}),
-        (0.25, None),
-    ):
-        got = one(
-            ref(),
-            controls=("demote",),
-            limits=[
-                at_most("ssd_writes", DRIVE, 8 * TB, O.BYTES),
-                at_most("ssd_fill", NODE, cap, O.SHARE),
-            ],
-        )
-        if values is None:
-            assert decision(got)["outcome"] == "no policy fits"
-        else:
-            assert got["values"] == values, cap
-    fills = {c["metric"]: c["chosen"]["estimate"] for c in decision(got)["limits"]}
-    assert fills["ssd_fill"]["value"] == pytest.approx(
-        0.5
-    )  # nothing changed: as full as now
+def test_diagram_recovery_changes_the_winner_under_pressure():
+    samples = measured(ref(ssd_gb=30, gone=350, room=4000))
+    got = one(samples, 8.0, controls=("demote",))
+    d = decision(got)
+    assert d["search"] == {"kind": "all", "tried": 4, "of": 4}
+    assert got["values"] == {f"{A}.demote": False}
+    chosen = d["metrics"][0]["chosen"]
+    assert chosen["retained"] == 11.1e6
+    assert chosen["recovered"] == 3.5e6  # 350 chain keys × 10 MB / 1,000 s
+    assert d["score"] == {"now": 15.1, "chosen": 14.6}
+    assert d["limits"][0]["chosen"]["estimate"]["high"] == 6.078e12
+    # B keeps more existing reads but recovers only part of the idle bucket.
+    other = reads_of(samples, {f"{B}.demote": False})
+    assert other["retained"] == 13.1e6
+    reach = 95 + 300 / 0.9  # B releases 10% of SSD space.
+    fraction = math.log(reach / 395) / math.log(512 / 395)
+    assert other["recovered"] == pytest.approx(3.5e6 * fraction)
+    assert other["value"] / MB == pytest.approx(14.19, abs=0.005)
 
 
-# Custom goals and limits
-def recompute(clu):
-    """A caller's metric: seconds of recomputation saved a second, 1 ms for a MB read of A and
-    3 ms for one of B (synthetic numbers; the solver does not know the name)."""
-    snap = clu["members"]["store"]
-    cost = {A: 1e-9, B: 3e-9}  # seconds a byte
-
-    def told(settings):
-        kept = O.class_reads(snap, settings)
-        return {O.CLUSTER: O.est(sum(cost.get(c, 0.0) * v for c, v in kept.items()))}
-
-    return [
-        {
-            "name": "recompute_saved",
-            "unit": "s/s",
-            "horizon": "the profile's rate",
-            "estimate": told,
-        }
-    ]
+def test_fixed_policy_api():
+    # Both entry points reject removed options instead of silently ignoring them.
+    for arg in ("objectives", "limits", "more_metrics"):
+        with pytest.raises(TypeError, match=arg):
+            O.tune(ref(), **{arg: None})
+        with pytest.raises(TypeError, match=arg):
+            O.tune_cluster(two_nodes(), **{arg: None})
+    for tune, data in ((O.tune, ref()), (O.tune_cluster, two_nodes())):
+        d = decision(tune(data))
+        assert [m["metric"] for m in d["metrics"]] == ["reads"]
+        assert d["limits"] == []
+        d = decision(tune(data, facts={BUDGET: 8.0, SPENT: 0.0}))
+        assert [m["metric"] for m in d["metrics"]] == ["reads"]
+        assert all(c["metric"] == "ssd_writes" for c in d["limits"])
+        assert len(d["limits"]) == (1 if tune is O.tune else 2)
 
 
-def transfer(clu):
-    """A caller's metric: bytes a second read back from the SSD (a link's budget)."""
-    snap = clu["members"]["store"]
-
-    def told(settings):
-        kept = O.class_reads(snap, settings)
-        dram = {
-            c: x["reads_by_tier"].get("DRAM", 0.0) for c, x in snap["classes"].items()
-        }
-        return {O.CLUSTER: O.est(sum(max(0.0, v - dram[c]) for c, v in kept.items()))}
-
-    return [
-        {
-            "name": "transfer",
-            "unit": O.BYTES_PER_S,
-            "horizon": "the profile's rate",
-            "estimate": told,
-        }
-    ]
+def test_ties_favor_current_then_fewer_changes_then_milder_changes():
+    # Neither A nor B has any SSD reads. Demotion and admission cuts tie for A.
+    for controls in (("admit", "demote"), ("demote", "admit")):
+        samples = store(late20=0)
+        assert one(samples, controls=controls)["values"] == {}
+        got = one(samples, 8, controls=controls)
+        assert decision(got)["score"] == {"now": 9.1, "chosen": 9.1}
+        assert got["values"] == {f"{A}.demote": False}
+        # Swapping class order preserves the final lexical tie-break.
+        for x in samples:
+            classes = x["state"]["pools"]["state"]["classes"]
+            x["state"]["pools"]["state"]["classes"] = dict(
+                reversed(list(classes.items()))
+            )
+        assert one(samples, 8, controls=controls)["values"] == got["values"]
 
 
-def test_u3_a_new_goal_turns_the_decision_with_no_change_below():
-    by_reads = one(ref(), 8.0, controls=("demote",))
-    assert by_reads["values"] == {f"{B}.demote": False}  # keeps A
-    by_time = one(
-        ref(),
-        8.0,
-        controls=("demote",),
-        more_metrics=recompute,
-        objectives=[
-            {
-                "metric": "recompute_saved",
-                "scope": O.CLUSTER,
-                "more": True,
-                "scale": 1e-3,
-                "weight": 1.0,
-            }
-        ],
-    )
-    assert by_time["values"] == {f"{A}.demote": False}  # keeps B: 6.3 ms/s against 4.3
-    d = decision(by_time)
-    assert d["score"] == {"now": pytest.approx(10.3), "chosen": pytest.approx(6.3)}
-    assert [m["metric"] for m in d["metrics"]] == ["recompute_saved"]
-
-
-def test_u4_a_new_limit_turns_the_decision_with_no_change_below():
-    assert one(ref(), 9.0, controls=("demote",))["values"] == {}
-    for bound, values in (
-        (5 * MB, {f"{B}.demote": False}),  # 6 MB/s now; B's 2 go, and B loses least
-        (1.5 * MB, {f"{A}.demote": False, f"{B}.demote": False}),
-    ):
-        got = one(
-            ref(),
-            controls=("demote",),
-            more_metrics=transfer,
-            limits=[
-                at_most("ssd_writes", DRIVE, 9 * TB, O.BYTES),
-                at_most("transfer", O.CLUSTER, bound, O.BYTES_PER_S),
-            ],
-        )
-        assert got["values"] == values, bound
-    assert any(lim["metric"] == "transfer" for lim in decision(got)["limits"])
-
-
-# Synthetic policy tables
-def table(rows, unit="u"):
-    """A metric from a table: settings' text -> {scope: estimate}."""
-    return lambda name: {
-        "name": name,
-        "unit": unit,
-        "horizon": "-",
-        "estimate": lambda s: rows[O._text(s)],
-    }
-
-
-def act(name, *choices):
-    return {"name": name, "choices": [dict(c) for c in choices]}
-
-
-def test_u5_ties_and_the_order_of_inputs():
-    acts = [act("a", {}, {"a.x": 1}, {"a.y": 1, "a.z": 1}), act("b", {}, {"b.x": 1})]
-    keys = [
-        O._text({**x, **y})
-        for x in ({}, {"a.x": 1}, {"a.y": 1, "a.z": 1})
-        for y in ({}, {"b.x": 1})
-    ]
-
-    def flat(value):
-        return table({k: {"all": O.est(value)} for k in keys})("m")
-
-    goal = [{"metric": "m", "scope": "all", "more": True, "scale": 1.0, "weight": 1.0}]
-    # every policy scores the same: the one in force
-    assert O.decide(acts, [flat(1.0)], goal)["settings"] == {}
-    # the policy in force is out (a limit): fewer settings, then the text of the settings
-    rows = {k: {"all": O.est(1.0), "cap": O.est(0.0 if k else 2.0)} for k in keys}
-    got = O.decide(acts, [table(rows)("m")], goal, [at_most("m", "cap", 1.0, "u")])
-    assert got["settings"] == {"a.x": 1}
-    # the milder of two single changes that score the same
-    two = [
-        {
-            "name": "a",
-            "choices": [
-                {"settings": {}, "size": 0},
-                {"settings": {"a.x": 1}, "size": 3},
-                {"settings": {"a.w": 1}, "size": 2},
-            ],
-        }
-    ]
-    rows = {
-        "": {"all": O.est(0.0)},
-        "a.x=1": {"all": O.est(1.0)},
-        "a.w=1": {"all": O.est(1.0)},
-    }
-    assert O.decide(two, [table(rows)("m")], goal)["settings"] == {"a.w": 1}
-    # any order of actions, choices, objectives and limits: the same answer, whole
-    rng = random.Random(7)
-    rows = {
-        k: {
-            "all": O.est(rng.choice([1.0, 2.0, 2.0, 3.0])),
-            "cap": O.est(rng.choice([0.5, 1.5])),
-        }
-        for k in keys
-    }
-    goals = goal + [
-        {"metric": "m", "scope": "cap", "more": False, "scale": 4.0, "weight": 1.0}
-    ]
-    limits = [
-        at_most("m", "cap", 1.0, "u"),
-        {"metric": "m", "scope": "all", "at_least": 1.5, "unit": "u"},
-    ]
-    first = O.decide(acts, [table(rows)("m")], goals, limits)
-    for _ in range(20):
-        shuffled = [
-            dict(a, choices=rng.sample(a["choices"], len(a["choices"])))
-            for a in rng.sample(acts, len(acts))
-        ]
-        again = O.decide(
-            shuffled, [table(rows)("m")], rng.sample(goals, 2), rng.sample(limits, 2)
-        )
-        assert (again["outcome"], again["settings"], again["score"]) == (
-            first["outcome"],
-            first["settings"],
-            first["score"],
-        )
-
-
-def test_u6_a_bound_in_another_unit_is_refused_not_compared():
-    got = one(ref(), limits=[at_most("ssd_writes", DRIVE, 8.0, "TB")])
-    assert decision(got)["outcome"] == "cannot be asked" and got["values"] == {}
-    assert any("bytes" in t and "TB" in t for t in got["text"])
-    # the bytes meant: 8 TB decimal fits B alone, 8 TiB (8.796e12) fits the table in force
-    assert one(
-        ref(),
-        limits=[at_most("ssd_writes", DRIVE, 8 * TB, O.BYTES)],
-        controls=("demote",),
-    )["values"] == {f"{B}.demote": False}
-    assert (
-        one(
-            ref(),
-            limits=[at_most("ssd_writes", DRIVE, 8 * 2**40, O.BYTES)],
-            controls=("demote",),
-        )["values"]
-        == {}
-    )
+def test_budget_is_decimal_tb():
+    assert one(ref(), 8, controls=("demote",))["values"] == {f"{B}.demote": False}
+    assert one(ref(), 8 * 2**40 / TB, controls=("demote",))["values"] == {}
 
 
 def test_u7_missing_evidence_is_neither_met_nor_left_out():
@@ -483,48 +332,10 @@ def test_u7_missing_evidence_is_neither_met_nor_left_out():
     assert d["outcome"] == "not enough evidence" and got["values"] == {}
     assert d["limits"][0]["now"]["verdict"] == "unresolved"
     assert any("ssd_writes" in g and "device_write" in g for g in d["gaps"])
-    # a goal that is not there is not dropped
-    got = one(
-        ref(),
-        objectives=[
-            {
-                "metric": "latency",
-                "scope": O.CLUSTER,
-                "more": False,
-                "scale": 1.0,
-                "weight": 1.0,
-            }
-        ],
-    )
-    assert decision(got)["outcome"] == "cannot be asked"
-
-    # a goal whose value is not known for the policy in force
-    def unknown(clu):
-        def told(settings):
-            return {O.CLUSTER: O.est(None, why="nobody measures x")}
-
-        return [{"name": "x", "unit": "u", "horizon": "-", "estimate": told}]
-
-    got = one(
-        ref(),
-        more_metrics=unknown,
-        objectives=[
-            {
-                "metric": "x",
-                "scope": O.CLUSTER,
-                "more": True,
-                "scale": 1.0,
-                "weight": 1.0,
-            }
-        ],
-    )
-    assert decision(got)["outcome"] == "not enough evidence"
-    assert any("nobody measures x" in g for g in decision(got)["gaps"])
-    # a limit asked at a scope the metric does not tell
-    got = one(
-        ref(), limits=[at_most("ssd_writes", ("device", "another"), 8 * TB, O.BYTES)]
-    )
-    assert decision(got)["outcome"] == "not enough evidence"
+    # Without a budget, a missing SSD write counter does not affect read ranking.
+    d = decision(one(blind))
+    assert d["outcome"] == "chosen" and d["limits"] == []
+    assert d["score"]["chosen"] == pytest.approx(15.1)
 
 
 def test_u8_what_may_not_be_touched_offers_no_choice():
@@ -548,11 +359,11 @@ def test_u8_what_may_not_be_touched_offers_no_choice():
     # what is withheld for want of evidence might have fitted: "no policy fits" is not said
     got = one(young, 5.5, controls=("demote",))
     assert decision(got)["outcome"] == "not enough evidence" and got["values"] == {}
-    assert any(B in g and "no choice is offered" in g for g in decision(got)["gaps"])
+    assert any(B in g and O.YOUNG in g for g in decision(got)["gaps"])
     # where a policy fits without it, it is chosen, and the gap is still told
     got = one(young, 6.5, controls=("demote",))
     assert got["values"] == {f"{A}.demote": False}
-    assert any(B in g and "no choice is offered" in g for g in decision(got)["gaps"])
+    assert any(B in g and O.YOUNG in g for g in decision(got)["gaps"])
     # one tier: nothing below to keep a class off; a top tier that keeps its own order: no weight
     assert all(
         "weight" not in k
@@ -567,213 +378,78 @@ def test_u8_what_may_not_be_touched_offers_no_choice():
     assert decision(one(back, 8.0))["outcome"] == "not enough evidence"
 
 
-# Reference solver for exhaustive search
-def oracle(acts, metrics, goals, limits):
-    """The rule of decide(), written again and plainly: every policy, every limit on its
-    conservative end, the best score, ties by the policy in force, fewer settings, the milder
-    choices, the settings' text."""
-    known = {m["name"]: m for m in metrics}
-    acts = sorted(acts, key=lambda a: a["name"])
-    best, fits_any, open_any = None, False, False
-    for picks in itertools.product(*(a["choices"] for a in acts)):
-        settings = {k: v for c in picks for k, v in c["settings"].items()}
-        ok, refuted, unsure = True, False, False
-        for lim in limits:
-            e = known[lim["metric"]]["estimate"](settings).get(lim["scope"])
-            if e is None or e["value"] is None:
-                ok, unsure = False, True
-            elif "at_most" in lim:
-                if e["high"] > lim["at_most"]:
-                    ok = False
-                    refuted |= e["low"] > lim["at_most"]
-                    unsure |= e["low"] <= lim["at_most"]
-            elif e["low"] < lim["at_least"]:
-                ok = False
-                refuted |= e["high"] < lim["at_least"]
-                unsure |= e["high"] >= lim["at_least"]
-        # one limit proven broken refutes the policy, whatever the others leave open
-        open_any |= unsure and not refuted
-        score = 0.0
-        for g in goals:
-            e = known[g["metric"]]["estimate"](settings).get(g["scope"])
-            if e is None or e["value"] is None:
-                score = None
-                break
-            score += g["weight"] * (1 if g["more"] else -1) * e["value"] / g["scale"]
-        if not settings and score is None:
-            return "not enough evidence", {}
-        if ok and score is None:
-            open_any = True
-        if ok and score is not None:
-            fits_any = True
-            key = (
-                -float(f"{score:.12g}"),
-                bool(settings),
-                len(settings),
-                sum(c["size"] for c in picks),
-                O._text(settings),
-            )
-            if best is None or key < best[0]:
-                best = (key, settings)
-    if fits_any:
-        return "chosen", best[1]
-    return ("not enough evidence" if open_any else "no policy fits"), {}
-
-
-def instance(rng):
-    """A tiny instance with metric tables that do not add up over the actions (interactions),
-    limits at two scopes, unknown estimates and estimates with two ends."""
-    acts = []
-    for i in range(rng.randint(1, 4)):
-        choices = [{"settings": {}, "size": 0}]
-        for j in range(rng.randint(1, 3)):
-            choices.append(
-                {
-                    "settings": {f"c{i}.f{j}": rng.choice([False, 16, 64])},
-                    "size": rng.randint(1, 3),
-                }
-            )
-        acts.append({"name": f"c{i}", "choices": choices})
-    rows = {}
-    for picks in itertools.product(*(a["choices"] for a in acts)):
-        key = O._text({k: v for c in picks for k, v in c["settings"].items()})
-        rows[key] = {}
-        for m in ("gain", "use", "wear"):
-            rows[key][m] = {}
-            for scope in ("n1", "n2"):
-                v = rng.choice([1.0, 2.0, 3.0, 5.0, 8.0])
-                e = O.est(v, v - rng.choice([0, 0, 1]), v + rng.choice([0, 0, 2]))
-                if m != "gain" and rng.random() < 0.08:
-                    e = O.est(None, why="not measured")
-                rows[key][m][scope] = e
-    metrics = [
-        {
-            "name": m,
-            "unit": "u",
-            "horizon": "-",
-            "estimate": (lambda s, m=m: rows[O._text(s)][m]),
-        }
-        for m in ("gain", "use", "wear")
-    ]
-    goals = [
-        {"metric": "gain", "scope": "n1", "more": True, "scale": 1.0, "weight": 1.0},
-        {
-            "metric": "use",
-            "scope": "n2",
-            "more": False,
-            "scale": 4.0,
-            "weight": rng.choice([0.0, 1.0]),
-        },
-    ]
-    limits = [
-        at_most("wear", s, rng.choice([2.0, 4.0, 6.0, 9.0]), "u")
-        for s in rng.sample(["n1", "n2"], rng.randint(0, 2))
-    ]
-    if rng.random() < 0.3:
-        limits.append(
-            {
-                "metric": "use",
-                "scope": "n1",
-                "at_least": rng.choice([1.0, 3.0]),
-                "unit": "u",
-            }
-        )
-    if rng.random() < 0.1:  # the objective not known for the policy in force
-        rows[""]["use"]["n2"] = O.est(None, why="not measured")
-    return acts, metrics, goals, limits
-
-
-def test_u9_every_tiny_instance_is_decided_as_an_exhaustive_search_decides_it():
-    rng = random.Random(20261217)
-    seen = {}
-    for _ in range(600):
-        acts, metrics, goals, limits = instance(rng)
-        got = O.decide(acts, metrics, goals, limits)
-        want = oracle(acts, metrics, goals, limits)
-        assert (got["outcome"], got["settings"]) == want
-        assert (
-            got["search"]["kind"] == "all"
-            and got["search"]["tried"] == got["search"]["of"]
-        )
-        seen[got["outcome"]] = seen.get(got["outcome"], 0) + 1
-    assert set(seen) == {"chosen", "no policy fits", "not enough evidence"}, seen
-
-
-def test_u9_a_search_that_ends_is_not_a_proof_that_nothing_fits():
-    """Twelve actions of three choices: 531,441 policies, every one over the limit. Judged one
-    by one that is "no policy fits"; a bounded search that found none says only that."""
-    acts = [
-        act(f"c{i:02d}", {}, {f"c{i:02d}.a": 1}, {f"c{i:02d}.b": 1}) for i in range(12)
-    ]
-    metrics = [
-        {
-            "name": "gain",
-            "unit": "u",
-            "horizon": "-",
-            "estimate": lambda s: {"all": O.est(float(len(s)))},
-        },
-        {
-            "name": "wear",
-            "unit": "u",
-            "horizon": "-",
-            "estimate": lambda s: {"all": O.est(9.0)},
-        },
-    ]
-    goals = [
-        {"metric": "gain", "scope": "all", "more": True, "scale": 1.0, "weight": 1.0}
-    ]
-    got = O.decide(acts, metrics, goals, [at_most("wear", "all", 1.0, "u")], most=500)
-    assert got["outcome"] == "search ended" and got["settings"] == {}
-    assert got["search"]["kind"] == "bounded" and got["search"]["tried"] < 600
-    assert "others may" in got["text"][0]
-    small = O.decide(acts[:3], metrics, goals, [at_most("wear", "all", 1.0, "u")])
-    assert small["outcome"] == "no policy fits" and small["search"] == {
-        "kind": "all",
-        "tried": 27,
-        "of": 27,
-    }
-
-
-def test_u9_a_bounded_search_says_it_is_one_and_claims_no_best():
-    rng = random.Random(3)
-    worse = found = 0
-    for _ in range(300):
-        acts, metrics, goals, limits = instance(rng)
-        whole = math.prod(len(a["choices"]) for a in acts)
-        if whole < 8:
-            continue
-        got = O.decide(acts, metrics, goals, limits, most=6)
-        assert got["search"]["kind"] == "bounded" and got["search"]["tried"] < whole
-        assert (
-            "not known to be the best" in got["text"][0] or got["outcome"] != "chosen"
-        )
-        assert got["outcome"] != "no policy fits"  # it has not tried them all
-        want = oracle(acts, metrics, goals, limits)
-        if got["outcome"] == "chosen":
-            found += 1
-            assert want[0] == "chosen"  # what it returns does fit
-            worse += got["settings"] != want[1]
-    assert found > 50 and worse > 0  # it does miss the best at times: hence the label
-
-
-# Policy selection across store profiles
-def brute(samples, facts, limits=None):
-    """decide()'s answer for a store by the oracle above, on the same estimates."""
+def brute(samples, facts):
+    """Enumerate all rules independently using the same per-store estimates."""
     snap = O.snapshot(samples, protect=P, facts=facts)
-    clu = O.cluster({"store": snap})
-    goals = [
-        {
-            "metric": "reads",
-            "scope": O.CLUSTER,
-            "more": True,
-            "scale": 1e6,
-            "weight": 1.0,
-        }
-    ]
-    if limits is None:
-        limits = [at_most("ssd_writes", DRIVE, facts[BUDGET] * TB, O.BYTES)]
-    acts = [{"name": a["name"], "choices": a["choices"]} for a in O.actions(snap)]
-    return oracle(acts, O.metrics(clu), goals, limits)
+    candidates = []
+    for picks in itertools.product(*(a["choices"] for a in O.actions(snap))):
+        policy = {k: v for c in picks for k, v in c["settings"].items()}
+        if BUDGET in facts and O.ssd_writes(snap, policy)["high"] > facts[BUDGET] * TB:
+            continue
+        score = O.reads(snap, policy)["value"] / MB
+        rank = (
+            -float(f"{score:.12g}"),
+            len(policy),
+            sum(c["size"] for c in picks),
+            _text(policy),
+        )
+        candidates.append((rank, policy))
+    return ("chosen", min(candidates)[1]) if candidates else ("no policy fits", {})
+
+
+def test_exhaustive_search_matches_hand_computed_demotion_costs():
+    """Vary read traffic, initial spend, missing evidence and budget independently."""
+    rng = random.Random(20261217)
+    seen = set()
+    for _ in range(600):
+        late_a, late_b = rng.randrange(500), rng.randrange(500)
+        samples = store(late20=late_a)
+        row = klass(samples[-1], "30")
+        row["reuse_by_idle"][8] += late_b
+        row["reads_by_tier"]["SSD"] += late_b
+        spent = rng.randrange(3) * TB
+        budget = rng.choice([None, 5.0, 5.5, 6.5, 8.0, 9.0, 11.0])
+        missing = rng.random() < 0.1
+        if missing:
+            del samples[-1]["page"][WRITE]
+        got = decision(one(measured(samples), budget, spent, controls=("demote",)))
+        assert got["search"] == {"kind": "all", "tried": 4, "of": 4}
+        seen.add(got["outcome"])
+        if missing and budget is not None:
+            assert got["outcome"] == "not enough evidence" and got["settings"] == {}
+            continue
+        choices = []
+        for a, b in itertools.product((False, True), repeat=2):
+            # Profile writes 100 GB, then 85,400 s of 100 MB/s minus stopped moves.
+            projected = spent + 100 * GB + 85400 * (100 - 30 * a - 10 * b) * MB
+            if budget is None or projected <= budget * TB:
+                stopped = tuple(k for k, off in ((A, a), (B, b)) if off)
+                choices.append((late_a * a + late_b * b, len(stopped), stopped))
+        if not choices:
+            assert got["outcome"] == "no policy fits" and got["settings"] == {}
+            continue
+        lost, _, stopped = min(choices)
+        assert got["outcome"] == "chosen"
+        assert got["settings"] == {f"{k}.demote": False for k in stopped}
+        assert got["score"]["chosen"] == pytest.approx(
+            9.1 + (late_a + late_b - lost) / 100
+        )
+    assert seen == {"chosen", "no policy fits", "not enough evidence"}
+
+
+def test_bounded_search_does_not_claim_infeasibility_or_optimality():
+    no_fit = decision(one(ref(), 5.0, most=16))
+    assert no_fit["outcome"] == "search ended" and no_fit["settings"] == {}
+    assert decision(one(ref(), 5.0))["outcome"] == "no policy fits"
+    partial = decision(one(ref(), 8.0, most=16))
+    exact = decision(one(ref(), 8.0))
+    assert partial["outcome"] == "chosen"
+    assert partial["limits"][0]["chosen"]["estimate"]["high"] <= 8 * TB
+    assert partial["score"]["chosen"] < exact["score"]["chosen"]
+    for d in (partial, no_fit):
+        assert d["search"]["kind"] == "bounded"
+        assert d["search"]["tried"] < d["search"]["of"] == 49
+        assert "bounded" in d["text"][0]
 
 
 GRID = {
@@ -834,7 +510,7 @@ def test_u11_a_full_store_with_a_class_never_read():
         "now": pytest.approx(9.1),
         "chosen": pytest.approx(12.1),
     }
-    assert (decision(got)["outcome"], got["values"]) == brute(samples, {}, limits=[])
+    assert (decision(got)["outcome"], got["values"]) == brute(samples, {})
     # Compare the default tuner's advice for the same full store.
     old = autotune.tune(samples, protect=P)
     assert old["values"] == {f"{A}.admit": False, f"{B}.retain_s": 128}
@@ -860,104 +536,6 @@ def test_u12_a_profile_to_a_table_that_can_be_written():
 
 
 # Cluster policies
-X, Y = {"rule.x": 1}, {"rule.y": 1}
-SSD1, SSD2 = ("device", "ssd1"), ("device", "ssd2")
-
-
-def shared(wear, gain=None):
-    """One shared action with two choices, and metric tables: `wear` settings' text -> what
-    the metric tells ({scope: TB}); X is worth more than Y, and both more than nothing.
-    """
-    gain = gain or {"": 1.0, "rule.x=1": 3.0, "rule.y=1": 2.0}
-    acts = [act("rule", {}, X, Y)]
-    metrics = [
-        {
-            "name": "gain",
-            "unit": "u",
-            "horizon": "-",
-            "estimate": lambda s: {O.CLUSTER: O.est(gain[O._text(s)])},
-        },
-        {
-            "name": "wear",
-            "unit": "TB",
-            "horizon": "day",
-            "estimate": lambda s: wear[O._text(s)],
-        },
-    ]
-    goals = [
-        {
-            "metric": "gain",
-            "scope": O.CLUSTER,
-            "more": True,
-            "scale": 1.0,
-            "weight": 1.0,
-        }
-    ]
-    return acts, metrics, goals
-
-
-def caps(*scopes):
-    return [at_most("wear", s, 1.0, "TB") for s in scopes] + [
-        at_most("wear", O.CLUSTER, 2.0, "TB")
-    ]
-
-
-def test_c1_a_hot_ssd_under_aggregate_headroom():
-    for first, second in ((SSD1, SSD2), (SSD2, SSD1)):  # either node order
-        wear = {
-            "": {first: O.est(2.0), second: O.est(2.0), O.CLUSTER: O.est(4.0)},
-            "rule.x=1": {first: O.est(1.4), second: O.est(0.4), O.CLUSTER: O.est(1.8)},
-            "rule.y=1": {first: O.est(0.9), second: O.est(0.9), O.CLUSTER: O.est(1.8)},
-        }
-        acts, metrics, goals = shared(wear)
-        got = O.decide(acts, metrics, goals, caps(SSD1, SSD2))
-        assert got["outcome"] == "chosen" and got["settings"] == Y
-        # the better score is kept out at one drive, and that drive is named
-        assert [(c["scope"], c["verdict"]) for c in got["limiting"]] == [
-            (first, "over")
-        ]
-        # with the total alone asked, the hot drive goes unseen: X
-        assert O.decide(acts, metrics, goals, caps())["settings"] == X
-
-
-def test_c2_c3_a_total_or_a_node_that_cannot_be_trusted_certifies_no_drive():
-    total_only = {k: {O.CLUSTER: O.est(1.8)} for k in ("", "rule.x=1", "rule.y=1")}
-    acts, metrics, goals = shared(total_only)
-    got = O.decide(acts, metrics, goals, caps(SSD1, SSD2))
-    assert got["outcome"] == "not enough evidence" and got["settings"] == {}
-    assert {
-        c["chosen"]["verdict"] for c in got["limits"] if c["scope"] != O.CLUSTER
-    } == {"unresolved"}
-    assert (
-        next(c for c in got["limits"] if c["scope"] == O.CLUSTER)["chosen"]["verdict"]
-        == "within"
-    )
-    for why in (
-        "ssd2: its profile ends 900 s before the cluster's",
-        "ssd2: no profile from it",
-        "ssd2: it is at rule revision 3, the cluster's policy is revision 4",
-    ):
-        wear = {
-            k: {
-                SSD1: O.est(0.9),
-                SSD2: O.est(None, why=why),
-                O.CLUSTER: O.est(None, why=why),
-            }
-            for k in ("", "rule.x=1", "rule.y=1")
-        }
-        acts, metrics, goals = shared(wear)
-        got = O.decide(acts, metrics, goals, caps(SSD1, SSD2))
-        assert got["outcome"] == "not enough evidence" and got["settings"] == {}
-        verdicts = {c["scope"]: c["chosen"] for c in got["limits"]}
-        assert verdicts[SSD1]["verdict"] == "within"
-        assert (
-            verdicts[SSD2]["verdict"] == "unresolved" and verdicts[SSD2]["why"] == why
-        )
-        assert all(
-            c["verdict"] != "over" for c in verdicts.values()
-        )  # not a proven violation
-
-
 def two_nodes(hot=1.0, **shape):
     """store() twice as two nodes; `hot`: how many times node n1's device and moves write."""
     members = {}
@@ -980,10 +558,6 @@ def two_nodes(hot=1.0, **shape):
     return members
 
 
-def per_drive(clu_devices, tb):
-    return [at_most("ssd_writes", ("device", d), tb * TB, O.BYTES) for d in clu_devices]
-
-
 def test_c4_two_stores_on_one_drive_spend_its_allowance_once():
     members = two_nodes(device={"n1": "d", "n2": "d"})
     devices = {
@@ -994,43 +568,41 @@ def test_c4_two_stores_on_one_drive_spend_its_allowance_once():
         }
     }
     clu = O.cluster(members, devices=devices)
-    told = next(m for m in O.metrics(clu) if m["name"] == "ssd_writes")["estimate"]({})
+    told = O.device_writes(clu, {})
     # 8.64 TB a store and the others' 0.3, on the one drive they share
     assert set(told) == {("device", "d"), O.CLUSTER}
     assert told[("device", "d")]["value"] == pytest.approx((2 * 8.64 + 0.3) * TB)
     assert told[O.CLUSTER]["value"] == told[("device", "d")]["value"]
     got = O.tune_cluster(
-        members, limits=per_drive(["d"], 17.0), controls=("demote",), devices=devices
+        members, facts={BUDGET: 17.0}, controls=("demote",), devices=devices
     )
     # 17.58 TB as it is: over; B off on both stores: 15.87
     assert got["values"] == {f"{B}.demote": False}
     assert writes_at(got) == pytest.approx((2 * 7.786 + 0.3) * TB)
     # each store asked for itself against the same 17 TB would have read as within, twice
     alone = O.tune_cluster(
-        {"n1": members["n1"]}, limits=per_drive(["d"], 17.0), controls=("demote",)
+        {"n1": members["n1"]}, facts={BUDGET: 17.0}, controls=("demote",)
     )
     assert alone["values"] == {}
     # the drive's other writers told by half: not known
     half = O.cluster(
         members, devices={"d": {"stores": ["n1", "n2"], "other_bytes_per_s": 1.0}}
     )
-    told = next(m for m in O.metrics(half) if m["name"] == "ssd_writes")["estimate"]({})
+    told = O.device_writes(half, {})
     assert told[("device", "d")]["value"] is None
 
 
 def test_c5_c6_one_node_is_the_same_call_and_a_shared_rule_is_one_choice():
     single = one(ref(), 8.0)
     snap = O.snapshot(ref(), protect=P, facts={SPENT: 0.0}, name="n1")
-    as_cluster = O.tune_cluster({"n1": snap}, limits=per_drive(["n1"], 8.0))
+    as_cluster = O.tune_cluster({"n1": snap}, facts={BUDGET: 8.0})
     assert as_cluster["values"] == single["values"] == {f"{B}.demote": False}
     a, b = decision(single), decision(as_cluster)
     assert a["score"] == b["score"] and a["search"] == b["search"]
     assert [m["chosen"] for m in a["metrics"]] == [m["chosen"] for m in b["metrics"]]
     # two nodes, one rule: one entry per action, a table for each member, of the same values
     members = two_nodes()
-    got = O.tune_cluster(
-        members, limits=per_drive(["n1", "n2"], 8.0), controls=("demote",)
-    )
+    got = O.tune_cluster(members, facts={BUDGET: 8.0}, controls=("demote",))
     assert got["values"] == {f"{B}.demote": False} and decision(got)["choices"] == {
         B: {f"{B}.demote": False}
     }
@@ -1041,7 +613,7 @@ def test_c5_c6_one_node_is_the_same_call_and_a_shared_rule_is_one_choice():
     # the order the members are given in changes nothing
     again = O.tune_cluster(
         dict(reversed(list(members.items()))),
-        limits=per_drive(["n2", "n1"], 8.0),
+        facts={BUDGET: 8.0},
         controls=("demote",),
     )
     assert (
@@ -1054,25 +626,19 @@ def test_c7_the_real_estimates_on_two_nodes_the_hot_one_decides():
     """n1's drive takes three times what n2's does. One rule for both: what n2 alone would
     choose does not fit n1's drive, and the total has room."""
     members = two_nodes(hot=3.0)
-    told = next(m for m in O.metrics(O.cluster(members)) if m["name"] == "ssd_writes")[
-        "estimate"
-    ]({})
+    told = O.device_writes(O.cluster(members), {})
     assert told[("device", "n1")]["value"] == pytest.approx(3 * 8.64 * TB)
     assert told[("device", "n2")]["value"] == pytest.approx(8.64 * TB)
-    limits = (
-        per_drive(["n1"], 21.0)
-        + per_drive(["n2"], 9.0)
-        + [at_most("ssd_writes", O.CLUSTER, 40 * TB, O.BYTES)]
-    )
-    got = O.tune_cluster(members, limits=limits, controls=("demote",))
+    # Even though aggregate writes fit two 21 TB budgets, n1 must cut A.
+    assert told[O.CLUSTER]["value"] < 42 * TB
+    facts = {BUDGET: 21.0}
+    got = O.tune_cluster(members, facts=facts, controls=("demote",))
     # n1 needs 4.92 TB less: B's 30 MB/s there (2.56 TB) is not enough, A's 90 MB/s is
     assert got["values"] == {f"{A}.demote": False}
     assert [c["scope"] for c in decision(got)["limiting"]] == [("device", "n1")]
     # 8 TB for each drive, as the case was first written down: what n1 may not touch writes
     # 15.6 TB by itself, so no table fits, and the drive that says so is n1's
-    got8 = O.tune_cluster(
-        members, limits=per_drive(["n1", "n2"], 8.0), controls=("demote",)
-    )
+    got8 = O.tune_cluster(members, facts={BUDGET: 8.0}, controls=("demote",))
     assert decision(got8)["outcome"] == "no policy fits" and got8["values"] == {}
     over = [
         c["scope"]
@@ -1082,9 +648,9 @@ def test_c7_the_real_estimates_on_two_nodes_the_hot_one_decides():
     assert over == [("device", "n1")]
     # n2 by itself, with the same bound for its drive, changes nothing
     assert (
-        O.tune_cluster(
-            {"n2": members["n2"]}, limits=per_drive(["n2"], 9.0), controls=("demote",)
-        )["values"]
+        O.tune_cluster({"n2": members["n2"]}, facts=facts, controls=("demote",))[
+            "values"
+        ]
         == {}
     )
     # a member that is stale, missing or at another revision: its drive is not certified
@@ -1094,7 +660,7 @@ def test_c7_the_real_estimates_on_two_nodes_the_hot_one_decides():
         ({"generation": 5}, "generation"),
         ({"at": last + 900.0, "stale_s": 60.0}, "before the cluster's"),
     ):
-        got = O.tune_cluster(members, limits=limits, controls=("demote",), **shape)
+        got = O.tune_cluster(members, facts=facts, controls=("demote",), **shape)
         d = decision(got)
         assert d["outcome"] == "not enough evidence" and got["values"] == {}, word
         assert any(word in g for g in d["gaps"]), word
@@ -1105,46 +671,15 @@ def test_c7_the_real_estimates_on_two_nodes_the_hot_one_decides():
     assert copy.deepcopy(members).keys() == members.keys()
 
 
-# Operator limits and shared policies
-def test_r1_the_operators_allowance_stays_a_limit_beside_the_callers():
-    """A caller's limit was taken INSTEAD of the allowance of `facts`: with one ssd_fill limit
-    the 8 TB allowance was not checked, and the table in force (8.640 TB) was chosen."""
-    got = one(
-        ref(), 8, controls=("demote",), limits=[at_most("ssd_fill", NODE, 0.8, O.SHARE)]
-    )
-    assert sorted(c["metric"] for c in decision(got)["limits"]) == [
-        "ssd_fill",
-        "ssd_writes",
-    ]
-    assert got["values"] == {f"{B}.demote": False} and writes_at(got) == pytest.approx(
-        7.786 * TB
-    )
-    # the caller's own limit on the same metric is one more check, not a replacement
-    got = one(
-        ref(),
-        8,
-        controls=("demote",),
-        limits=[at_most("ssd_writes", DRIVE, 6.5 * TB, O.BYTES)],
-    )
-    assert got["values"] == {f"{A}.demote": False} and len(decision(got)["limits"]) == 2
-
-    # what would hide a limit is refused: two metrics of one name, a bound that is no number,
-    # an allowance that cannot be
-    def again(clu):
-        return [m for m in O.metrics(clu) if m["name"] == "ssd_writes"]
-
-    for kw in (
-        {"more_metrics": again},
-        {"limits": [at_most("ssd_fill", NODE, float("nan"), O.SHARE)]},
-        {"limits": [at_most("ssd_fill", NODE, "0.8", O.SHARE)]},
-    ):
-        got = one(ref(), 8, controls=("demote",), **kw)
-        assert decision(got)["outcome"] == "cannot be asked" and got["values"] == {}, kw
-    got = O.tune(
-        ref(), protect=P, facts={BUDGET: -1.0, SPENT: 0.0}, controls=("demote",)
-    )
-    assert decision(got)["outcome"] == "cannot be asked" and got["values"] == {}
-    assert any("allowance" in t for t in got["text"])
+# Operator budget and shared policies
+def test_invalid_ssd_budget_is_rejected():
+    for budget in (-1.0, "8", True, float("nan"), float("inf")):
+        for got in (
+            one(ref(), budget),
+            O.tune_cluster(two_nodes(), facts={BUDGET: budget}),
+        ):
+            assert decision(got)["outcome"] == "cannot be asked" and got["values"] == {}
+            assert any("allowance" in t or BUDGET in t for t in got["text"])
 
 
 def test_r2_a_saving_that_is_inferred_is_never_the_conservative_end():
@@ -1168,10 +703,6 @@ def test_r2_a_saving_that_is_inferred_is_never_the_conservative_end():
     assert (decision(got)["outcome"], got["values"]) == brute(
         samples, {BUDGET: 6.5, SPENT: 0.0}
     )
-    # in a tier with room the same holds for what a rule frees: the high end counts none of it
-    full = O.fill(snap, {f"{A}.retain_s": 32}, "SSD")
-    assert full["high"] == pytest.approx(0.5) and full["low"] < 0.5
-    assert O.fill(snap, {f"{A}.demote": False}, "SSD")["high"] == pytest.approx(0.35)
 
 
 def test_r3_a_drive_is_known_only_where_its_stores_are_told_whole_and_once():
@@ -1180,7 +711,7 @@ def test_r3_a_drive_is_known_only_where_its_stores_are_told_whole_and_once():
     def ask(devices, **shape):
         got = O.tune_cluster(
             members,
-            limits=per_drive(["d"], 10.0),
+            facts={BUDGET: 10.0},
             controls=("demote",),
             devices=devices,
             **shape,
@@ -1212,7 +743,7 @@ def test_r3_a_drive_is_known_only_where_its_stores_are_told_whole_and_once():
     bare = two_nodes()
     got = O.tune_cluster(
         bare,
-        limits=per_drive(["n1"], 10.0),
+        facts={BUDGET: 10.0},
         controls=("demote",),
         devices={"n1": {"stores": ["n1"]}},
     )
@@ -1223,9 +754,7 @@ def test_r3_a_drive_is_known_only_where_its_stores_are_told_whole_and_once():
     )
     # the single store and the two stores on their own drives, as before
     assert one(ref(), 8, controls=("demote",))["values"] == {f"{B}.demote": False}
-    got = O.tune_cluster(
-        bare, limits=per_drive(["n1", "n2"], 8.0), controls=("demote",)
-    )
+    got = O.tune_cluster(bare, facts={BUDGET: 8.0}, controls=("demote",))
     assert got["values"] == {f"{B}.demote": False}
 
 
@@ -1247,68 +776,19 @@ def test_r4_a_rule_that_changed_and_changed_back_is_two_tables_in_one_window():
     assert again["usable"] and again["revision"] == 2
 
 
-def test_r5_what_only_fits_together_is_one_group():
-    """Three switches; the limit needs two of them on. All three are chosen (more is better),
-    and any one alone on the policy in force breaks the limit."""
-    acts = [act(n, {}, {f"{n}.on": 1}) for n in "abc"]
-    on = {
-        "name": "on",
-        "unit": "u",
-        "horizon": "-",
-        "estimate": lambda s: {"all": O.est(float(len(s)))},
-    }
-    left = {
-        "name": "left",
-        "unit": "u",
-        "horizon": "-",
-        "estimate": lambda s: {"all": O.est(12.0 - len(s))},
-    }
-    goal = [{"metric": "on", "scope": "all", "more": True, "scale": 1.0, "weight": 1.0}]
-    got = O.decide(acts, [on, left], goal, [at_most("left", "all", 10.0, "u")])
-    assert got["settings"] == {"a.on": 1, "b.on": 1, "c.on": 1}
-    assert got["together"] == [["a", "b", "c"]]
-    # with no limit every part alone fits and scores more than the policy in force: three items
-    assert O.decide(acts, [on, left], goal)["together"] == [["a"], ["b"], ["c"]]
-    # a part that fits and scores LESS than the policy in force keeps the change together
-    dip = {
-        "name": "on",
-        "unit": "u",
-        "horizon": "-",
-        "estimate": lambda s: {"all": O.est({0: 1.0, 1: 0.0, 2: 5.0}[len(s)])},
-    }
-    got = O.decide(acts[:2], [dip], goal)
-    assert got["settings"] == {"a.on": 1, "b.on": 1} and got["together"] == [["a", "b"]]
-    # more than four actions changed: their parts are not all tried, one group
-    many = [act(n, {}, {f"{n}.on": 1}) for n in "abcde"]
-    assert O.decide(many, [on, left], goal)["together"] == [list("abcde")]
+def test_r5_group_changes_when_only_the_combination_fits():
+    # Each cut alone still writes over 5.5 TB/day.
+    got = one(ref(), 5.5, controls=("demote",))
+    assert got["values"] == {f"{A}.demote": False, f"{B}.demote": False}
+    assert decision(got)["together"] == [[A, B]]
+    assert [item["classes"] for item in got["items"]] == [[A, B]]
+    # Under pressure, each shorter retention recovers reads independently.
+    got = one(ref(**GRID["full"]), 9)
+    assert got["values"] == {f"{A}.retain_s": 256, f"{B}.retain_s": 256}
+    assert decision(got)["together"] == [[A], [B]]
 
 
-def test_r6_a_share_is_not_summed_over_the_nodes():
-    members = two_nodes()
-    told = next(m for m in O.metrics(O.cluster(members)) if m["name"] == "dram_fill")[
-        "estimate"
-    ]({})
-    assert (
-        told[("node", "n1")]["value"]
-        == told[("node", "n2")]["value"]
-        == pytest.approx(0.95)
-    )
-    assert told[O.CLUSTER]["value"] == pytest.approx(0.95)  # was 1.90
-    # unequal capacities: 9.5 of 10 GB and 15 of 30 GB are 24.5 of 40 GB
-    members["n2"]["tiers"]["DRAM"].update(capacity=30e9, fill=0.5)
-    told = next(m for m in O.metrics(O.cluster(members)) if m["name"] == "dram_fill")[
-        "estimate"
-    ]({})
-    assert told[O.CLUSTER]["value"] == pytest.approx(24.5 / 40)
-    # one node: its own figure
-    alone = O.cluster({"n1": members["n1"]})
-    told = next(m for m in O.metrics(alone) if m["name"] == "dram_fill")["estimate"]({})
-    assert told[O.CLUSTER] == told[("node", "n1")]
-    # a node that does not tell leaves the cluster's share unknown, not a share of the rest
-    gone = O.cluster(members, expected=["n1", "n2", "n3"])
-    told = next(m for m in O.metrics(gone) if m["name"] == "dram_fill")["estimate"]({})
-    assert told[O.CLUSTER]["value"] is None
-    # a drive's other writers told as something that is no rate or no spend
+def test_r6_other_writers_need_valid_write_rates_and_prior_spend():
     shared = two_nodes(device={"n1": "d", "n2": "d"})
     for others in (
         {"other_bytes_per_s": -1.0, "other_spent_bytes": 0.0},
@@ -1316,9 +796,7 @@ def test_r6_a_share_is_not_summed_over_the_nodes():
         {"other_bytes_per_s": float("nan"), "other_spent_bytes": 1.0},
     ):
         clu = O.cluster(shared, devices={"d": {"stores": ["n1", "n2"], **others}})
-        told = next(m for m in O.metrics(clu) if m["name"] == "ssd_writes")["estimate"](
-            {}
-        )
+        told = O.device_writes(clu, {})
         assert (
             told[("device", "d")]["value"] is None
             and "cannot be" in told[("device", "d")]["why"]
@@ -1326,12 +804,12 @@ def test_r6_a_share_is_not_summed_over_the_nodes():
 
 
 def test_r7_one_policy_is_shown_by_the_tables_in_force_not_by_a_stores_own_counter():
-    limits = per_drive(["d"], 17.0)
+    facts = {BUDGET: 17.0}
     devices = {"d": {"stores": ["n1", "n2"]}}
 
     def ask(members, **shape):
         got = O.tune_cluster(
-            members, limits=limits, controls=("demote",), devices=devices, **shape
+            members, facts=facts, controls=("demote",), devices=devices, **shape
         )
         return decision(got)["outcome"], got
 
@@ -1469,7 +947,7 @@ def test_r8_one_policy_by_value_and_generations_without_a_target():
         "different policy generations (n1: 4, n2: 3)" in w for w in status.values()
     )
     got = O.tune_cluster(
-        {"n1": g4, "n2": g3}, limits=per_drive(["n1", "n2"], 8.0), controls=("demote",)
+        {"n1": g4, "n2": g3}, facts={BUDGET: 8.0}, controls=("demote",)
     )
     assert decision(got)["outcome"] == "not enough evidence" and got["values"] == {}
     # the same generation, or a member that tells none, or stores whose own counters differ
@@ -1502,15 +980,14 @@ def test_r9_who_the_policy_is_for_is_not_who_writes_to_the_drive():
             },
         )
 
-    for allowance in ({"limits": per_drive(["d"], 10.0)}, {"facts": {BUDGET: 10.0}}):
-        outcome, got, checks = ask(expected=["n1"], **allowance)
-        assert outcome == "no policy fits" and got["values"] == {}, allowance
-        assert checks["d"][0] == "over" and checks["d"][1]["value"] == pytest.approx(
-            17.28 * TB
-        )
+    outcome, got, checks = ask(expected=["n1"], facts={BUDGET: 10.0})
+    assert outcome == "no policy fits" and got["values"] == {}
+    assert checks["d"][0] == "over" and checks["d"][1]["value"] == pytest.approx(
+        17.28 * TB
+    )
     # 16.5 TB: the policy for n1 alone brings the drive within (7.786 + 8.64), and only n1's
     # table is written: the action's scope is its targets
-    outcome, got, checks = ask(expected=["n1"], limits=per_drive(["d"], 16.5))
+    outcome, got, checks = ask(expected=["n1"], facts={BUDGET: 16.5})
     assert outcome == "chosen" and got["values"] == {f"{B}.demote": False}
     assert checks["d"][1]["value"] == pytest.approx((7.786 + 8.64) * TB, rel=1e-4)
     assert set(got["tables"]) == {"state"} and got["why"]["status"] == {"n1": None}
@@ -1519,19 +996,15 @@ def test_r9_who_the_policy_is_for_is_not_who_writes_to_the_drive():
         members, n2={**members["n2"], "usable": False, "why": "its counters went down"}
     )
     got = O.tune_cluster(
-        unread, controls=("demote",), expected=["n1"], limits=per_drive(["d"], 16.5)
+        unread, controls=("demote",), expected=["n1"], facts={BUDGET: 16.5}
     )
     check = decision(got)["limits"][0]["chosen"]
     assert (
         decision(got)["outcome"] == "not enough evidence"
         and "its counters went down" in check["why"]
     )
-    # the reads and the fills are the targets' alone
-    told = next(
-        m
-        for m in O.metrics(O.cluster(members, expected=["n1"]))
-        if m["name"] == "reads"
-    )["estimate"]({})
+    # Reads count only the policy targets.
+    told = O.cluster_reads(O.cluster(members, expected=["n1"]), {})
     assert (
         set(told) == {("node", "n1"), O.CLUSTER}
         and told[O.CLUSTER] == told[("node", "n1")]
@@ -1547,15 +1020,14 @@ def test_r9_a_store_listed_twice_leaves_the_drive_it_names_unknown_too():
         "e": {"stores": ["n2"]},
         "f": {"stores": ["n2"]},
     }
-    for allowance in ({"limits": per_drive(["d"], 10.0)}, {"facts": {BUDGET: 10.0}}):
-        got = O.tune_cluster(
-            members, controls=("demote",), devices=devices, **allowance
-        )
-        checks = {c["scope"][1]: c["chosen"] for c in decision(got)["limits"]}
-        assert decision(got)["outcome"] == "not enough evidence" and got["values"] == {}
-        assert checks["d"]["verdict"] == "unresolved"
-        assert "n2 writes to it and is among the stores of e, f" in checks["d"]["why"]
-        assert all(c["verdict"] == "unresolved" for c in checks.values())
+    got = O.tune_cluster(
+        members, controls=("demote",), devices=devices, facts={BUDGET: 10.0}
+    )
+    checks = {c["scope"][1]: c["chosen"] for c in decision(got)["limits"]}
+    assert decision(got)["outcome"] == "not enough evidence" and got["values"] == {}
+    assert checks["d"]["verdict"] == "unresolved"
+    assert "n2 writes to it and is among the stores of e, f" in checks["d"]["why"]
+    assert all(c["verdict"] == "unresolved" for c in checks.values())
     # a drive nothing contradictory touches keeps its figures
     third = O.snapshot(ref(), protect=P, facts={SPENT: 0.0}, name="n3", device="g")
     more = dict(members, n3=third)
@@ -1563,7 +1035,7 @@ def test_r9_a_store_listed_twice_leaves_the_drive_it_names_unknown_too():
         more,
         controls=("demote",),
         devices={**devices, "g": {"stores": ["n3"]}},
-        limits=per_drive(["d", "g"], 10.0),
+        facts={BUDGET: 10.0},
     )
     checks = {c["scope"][1]: c["chosen"] for c in decision(got)["limits"]}
     assert checks["g"]["verdict"] == "within" and checks["g"]["estimate"][
@@ -1573,7 +1045,7 @@ def test_r9_a_store_listed_twice_leaves_the_drive_it_names_unknown_too():
     # the valid accounts: told whole, or by default from what the snapshots name
     for shape in ({"devices": {"d": {"stores": ["n1", "n2"]}}}, {}):
         got = O.tune_cluster(
-            members, controls=("demote",), limits=per_drive(["d"], 10.0), **shape
+            members, controls=("demote",), facts={BUDGET: 10.0}, **shape
         )
         assert decision(got)["outcome"] == "no policy fits"
         assert decision(got)["limits"][0]["chosen"]["estimate"][
@@ -1609,16 +1081,10 @@ def test_r10_a_drive_with_other_writers_and_no_store_is_not_known_and_does_not_r
     )
     assert checks["d"]["verdict"] == "within"
     assert checks["d"]["estimate"]["value"] == pytest.approx(17.28 * TB)
-    # asked of d alone: measured as before, and chosen on it
-    outcome, got, checks = ask(limits=per_drive(["d"], 20.0))
-    assert outcome == "chosen" and got["values"] == {}
-    assert checks["d"]["estimate"]["value"] == pytest.approx(17.28 * TB)
     # a drive with nothing told at all is not known either, and the cluster's total with it
-    told = next(
-        m
-        for m in O.metrics(O.cluster(members, devices={**devices, "f": {"stores": []}}))
-        if m["name"] == "ssd_writes"
-    )["estimate"]({})
+    told = O.device_writes(
+        O.cluster(members, devices={**devices, "f": {"stores": []}}), {}
+    )
     assert told[("device", "f")]["value"] is None and told[O.CLUSTER]["value"] is None
     assert told[("device", "d")]["value"] == pytest.approx(17.28 * TB)
     # a drive with stores AND other writers still counts those once
@@ -1629,11 +1095,7 @@ def test_r10_a_drive_with_other_writers_and_no_store_is_not_known_and_does_not_r
             "other_spent_bytes": 0.3 * TB,
         }
     }
-    told = next(
-        m
-        for m in O.metrics(O.cluster(members, devices=shared))
-        if m["name"] == "ssd_writes"
-    )["estimate"]({})
+    told = O.device_writes(O.cluster(members, devices=shared), {})
     assert told[("device", "d")]["value"] == pytest.approx((2 * 8.64 + 0.3) * TB)
 
 
@@ -1674,10 +1136,9 @@ def test_r11_the_writers_of_a_drive_have_to_count_the_same_day():
         )
 
     for allowance in (
-        {"limits": per_drive(["d"], 10.0)},
         {"facts": {BUDGET: 10.0}},
         {
-            "limits": per_drive(["d"], 10.0),
+            "facts": {BUDGET: 10.0},
             "expected": ["n1"],
         },  # n2 a writer that is no target
     ):
@@ -1706,15 +1167,12 @@ def test_r11_the_writers_of_a_drive_have_to_count_the_same_day():
     members["n3"] = O.snapshot(
         ref(), protect=P, facts={SPENT: 0.0, LEFT: 85400.0}, name="n3", device="g"
     )
-    told = next(m for m in O.metrics(O.cluster(members)) if m["name"] == "ssd_writes")[
-        "estimate"
-    ]({})
+    told = O.device_writes(O.cluster(members), {})
     assert told[("device", "g")]["value"] == pytest.approx(8.64 * TB)
     assert told[("device", "d")]["value"] is None and told[O.CLUSTER]["value"] is None
     # within the slack (a few seconds between the writers' clocks) the day is one
     assert (
-        ask(nodes(85400.0 - O.DAY_SLACK_S), limits=per_drive(["d"], 10.0))[0]
-        == "no policy fits"
+        ask(nodes(85400.0 - O.DAY_SLACK_S), facts={BUDGET: 10.0})[0] == "no policy fits"
     )
 
 
@@ -1737,9 +1195,8 @@ def test_r12_a_bound_is_not_met_by_the_seconds_the_writers_clocks_disagree_on():
         }
 
     for allowance in (
-        {"limits": per_drive(["d"], 17.28)},
         {"facts": {BUDGET: 17.28}},
-        {"limits": per_drive(["d"], 17.28), "expected": ["n1"]},
+        {"facts": {BUDGET: 17.28}, "expected": ["n1"]},
     ):
         got = O.tune_cluster(nodes(84995.0), controls=("demote",), **allowance)
         now = decision(got)["limits"][0]["now"]
@@ -1758,9 +1215,7 @@ def test_r12_a_bound_is_not_met_by_the_seconds_the_writers_clocks_disagree_on():
             e["low"] == e["value"] == e["high"] == pytest.approx(17.2803 * TB, rel=1e-6)
         )
     # with room to spare the few seconds change nothing
-    got = O.tune_cluster(
-        nodes(84995.0), controls=("demote",), limits=per_drive(["d"], 17.5)
-    )
+    got = O.tune_cluster(nodes(84995.0), controls=("demote",), facts={BUDGET: 17.5})
     assert (
         got["values"] == {} and decision(got)["limits"][0]["now"]["verdict"] == "within"
     )
@@ -1775,11 +1230,9 @@ def test_r12_a_bound_is_not_met_by_the_seconds_the_writers_clocks_disagree_on():
             "other_spent_bytes": 0.0,
         }
     }
-    told = next(
-        m
-        for m in O.metrics(O.cluster(nodes(84995.0), devices=others))
-        if m["name"] == "ssd_writes"
-    )["estimate"]({})[("device", "d")]
+    told = O.device_writes(O.cluster(nodes(84995.0), devices=others), {})[
+        ("device", "d")
+    ]
     assert told["value"] == pytest.approx(25.7798 * TB, rel=1e-7)
     assert told["high"] == pytest.approx(25.7803 * TB, rel=1e-7)
     assert told["low"] == pytest.approx(25.7788 * TB, rel=1e-7)
@@ -1787,7 +1240,7 @@ def test_r12_a_bound_is_not_met_by_the_seconds_the_writers_clocks_disagree_on():
         nodes(84995.0),
         controls=("demote",),
         devices=others,
-        limits=per_drive(["d"], 25.7805),
+        facts={BUDGET: 25.7805},
     )
     assert (
         got["values"] == {} and decision(got)["limits"][0]["now"]["verdict"] == "within"
@@ -1806,11 +1259,7 @@ def test_r12_a_bound_is_not_met_by_the_seconds_the_writers_clocks_disagree_on():
             late, protect=P, facts={SPENT: 1e10, LEFT: 85300.0}, name="n2", device="d"
         ),
     }
-    told = next(
-        m
-        for m in O.metrics(O.cluster(staggered, devices=others))
-        if m["name"] == "ssd_writes"
-    )["estimate"]({})[("device", "d")]
+    told = O.device_writes(O.cluster(staggered, devices=others), {})[("device", "d")]
     assert told["value"] == told["low"] == pytest.approx((17.28 + 8.53) * TB, rel=1e-7)
     assert told["high"] == pytest.approx((17.28 + 8.54) * TB, rel=1e-7)
 
@@ -1822,7 +1271,7 @@ def test_r12_a_member_named_with_no_profile_is_unknown_and_does_not_raise():
     got = O.tune_cluster(
         members,
         controls=("demote",),
-        limits=per_drive(["d"], 17.28),
+        facts={BUDGET: 17.28},
         devices={"d": {"stores": ["n1", "n2"]}},
         expected=["n1"],
     )
@@ -1842,196 +1291,23 @@ def test_r12_a_member_named_with_no_profile_is_unknown_and_does_not_raise():
 
 
 # Conservative bounds and incomplete evidence
-GOAL = [{"metric": "m", "scope": "g", "more": True, "scale": 1.0, "weight": 1.0}]
+def test_exact_daily_budget_boundary():
+    # B saves exactly enough with 214 GB spent before the profile.
+    got = one(ref(), 8, spent=214e9, controls=("demote",))
+    assert got["values"] == {f"{B}.demote": False}
+    check = decision(got)["limits"][0]["chosen"]
+    assert check["verdict"] == "within" and check["estimate"]["high"] == 8e12
+    for budget, spent in ((8, 214e9 + 1), (math.nextafter(8, 0.0), 214e9)):
+        got = one(ref(), budget, spent=spent, controls=("demote",))
+        assert got["values"] == {f"{A}.demote": False}
+        assert writes_at(got) == 6.078e12 + spent
 
 
-def verdict(e, **bound):
-    """The verdict of one limit on metric m at scope s, for the policy in force."""
-    rows = {"": {"g": O.est(1.0), "s": e}}
-    lim = {"metric": "m", "scope": "s", "unit": "u", **bound}
-    got = O.decide([], [table(rows)("m")], GOAL, [lim])
-    return got["limits"][0]["now"]["verdict"]
-
-
-def test_h1_a_bound_is_met_by_the_conservative_end_and_by_nothing_near_it():
-    up, down = (lambda x: math.nextafter(x, math.inf)), (
-        lambda x: math.nextafter(x, -math.inf)
-    )
-    for v in (8.64e12, 1.0, 0.0, -3.5, 1e-300):
-        point = O.est(v)
-        step = max(1.0, abs(v)) if abs(v) >= 1 else abs(v) or 1.0
-        for bound, want in (
-            (v, "within"),
-            (up(v), "within"),
-            (v + step, "within"),
-            (down(v), "over"),
-            (v - step, "over"),
-        ):
-            assert verdict(point, at_most=bound) == want, ("at most", v, bound)
-        for bound, want in (
-            (v, "within"),
-            (down(v), "within"),
-            (v - step, "within"),
-            (up(v), "over"),
-            (v + step, "over"),
-        ):
-            assert verdict(point, at_least=bound) == want, ("at least", v, bound)
-    # an estimate with two ends: met by the conservative one, refuted by the favourable one
-    low, high = 4e12, 8.64e12
-    between = O.est(5e12, low, high)
-    for bound, want in (
-        (high, "within"),
-        (up(high), "within"),
-        (high - 1, "unresolved"),
-        (down(high), "unresolved"),
-        (low, "unresolved"),
-        (down(low), "over"),
-        (low - 1, "over"),
-    ):
-        assert verdict(between, at_most=bound) == want, ("at most", bound)
-    for bound, want in (
-        (low, "within"),
-        (down(low), "within"),
-        (low + 1, "unresolved"),
-        (up(low), "unresolved"),
-        (high, "unresolved"),
-        (up(high), "over"),
-        (high + 1, "over"),
-    ):
-        assert verdict(between, at_least=bound) == want, ("at least", bound)
-    # the store: 8.64e12 bytes by the day's end. That cap keeps the table in force; a cap one
-    # byte lower refutes it, and B's moves stop.
-    exact = one(
-        ref(),
-        limits=[at_most("ssd_writes", DRIVE, 8.64e12, O.BYTES)],
-        controls=("demote",),
-    )
-    assert decision(exact)["outcome"] == "chosen" and exact["values"] == {}
-    assert decision(exact)["limits"][0]["now"]["estimate"]["high"] == 8.64e12
-    under = one(
-        ref(),
-        limits=[at_most("ssd_writes", DRIVE, 8.64e12 - 1, O.BYTES)],
-        controls=("demote",),
-    )
-    assert decision(under)["limits"][0]["now"]["verdict"] == "over"
-    assert under["values"] == {f"{B}.demote": False}
-    assert writes_at(under) == pytest.approx(7.786 * TB)
-
-
-def two_policies(now, other, limits=()):
-    """decide() over the policy in force and r.x, each told by a table of estimates."""
-    rows = {"": now, "r.x=1": other}
-    return O.decide([act("r", {}, {"r.x": 1})], [table(rows)("m")], GOAL, list(limits))
-
-
-def test_h2_an_estimate_that_cannot_be_is_not_known():
-    cap = [at_most("m", "s", 4.0, "u")]
-    fits = {"g": O.est(0.5), "s": O.est(3.0)}
-    nan, inf = float("nan"), float("inf")
-    for bad in (
-        {"value": 5.0, "low": 9.0, "high": 1.0, "why": None},  # the ends out of order
-        {"value": 5.0, "low": 6.0, "high": 7.0, "why": None},  # the value outside them
-        {"value": 1.0, "low": 1.0, "high": nan, "why": None},
-        {"value": 1.0, "low": nan, "high": 1.0, "why": None},
-        {"value": nan, "low": 1.0, "high": 1.0, "why": None},
-        {"value": 1.0, "low": -inf, "high": 1.0, "why": None},
-        {"value": 1.0, "low": 1.0, "high": inf, "why": None},
-        {"value": "3", "low": "3", "high": "3", "why": None},
-        {"value": True, "low": True, "high": True, "why": None},
-        {"value": None},  # not known, and no reason given
-        3.0,  # no estimate
-    ):
-        got = two_policies({"g": O.est(1.0), "s": bad}, fits, cap)
-        check = got["limits"][0]["now"]
-        assert check["verdict"] == "unresolved" and check["why"], bad
-        # the policy in force is not known to fit; the other is, and is taken
-        assert got["outcome"] == "chosen" and got["settings"] == {"r.x": 1}, bad
-    # an objective that is no finite number: no score for that policy
-    for bad in (nan, inf, -inf):
-        got = two_policies({"g": O.est(bad)}, {"g": O.est(3.0)})
-        assert got["outcome"] == "not enough evidence" and got["settings"] == {}, bad
-        assert got["score"]["now"] is None
-        got = two_policies({"g": O.est(2.0)}, {"g": O.est(bad)})
-        assert got["outcome"] == "chosen" and got["settings"] == {}, bad
-        assert got["score"] == {"now": 2.0, "chosen": 2.0}
-    # a metric that answers nothing, or something that is no mapping of scopes
-    for answer in (None, 3.0, "x", [1, 2]):
-        got = O.decide(
-            [act("r", {}, {"r.x": 1})],
-            [{"name": "m", "unit": "u", "estimate": lambda s, a=answer: a}],
-            GOAL,
-            cap,
-        )
-        assert got["outcome"] == "not enough evidence" and got["settings"] == {}
-    # control: sound estimates, the better score that fits
-    got = two_policies(
-        {"g": O.est(1.0), "s": O.est(3.0)}, {"g": O.est(2.0), "s": O.est(3.5)}, cap
-    )
-    assert got["outcome"] == "chosen" and got["settings"] == {"r.x": 1}
-
-
-def test_h3_a_request_that_cannot_be_is_refused_and_does_not_raise():
-    rows = {
-        "": {"g": O.est(1.0), "s": O.est(1.0)},
-        "r.x=1": {"g": O.est(2.0), "s": O.est(1.0)},
-    }
-    acts = [act("r", {}, {"r.x": 1})]
-    metric = table(rows)("m")
-    goal = dict(GOAL[0])
-    cap = at_most("m", "s", 4.0, "u")
-    assert O.decide(acts, [metric], [goal], [cap])["settings"] == {"r.x": 1}  # control
-
-    def without(record, key):
-        return {k: v for k, v in record.items() if k != key}
-
-    nan, inf = float("nan"), float("inf")
-    asked = []
-    for scale in (0, 0.0, -1.0, nan, inf, "1", None, True):
-        asked.append((acts, [metric], [dict(goal, scale=scale)], [cap], O.MOST))
-    for weight in (nan, inf, -inf, "1", None):
-        asked.append((acts, [metric], [dict(goal, weight=weight)], [cap], O.MOST))
-    asked += [
-        (acts, [metric], [without(goal, "scope")], [cap], O.MOST),
-        (acts, [metric], [without(goal, "metric")], [cap], O.MOST),
-        (acts, [metric], [dict(goal, scope=["g"])], [cap], O.MOST),
-        (acts, [metric], [goal], [without(cap, "scope")], O.MOST),
-        (acts, [metric], [goal], [without(cap, "unit")], O.MOST),
-        (acts, [metric], [goal], [without(cap, "metric")], O.MOST),
-        (acts, [metric], [goal], [dict(cap, scope={"s": 1})], O.MOST),
-        (acts + [act("r", {}, {"r.y": 1})], [metric], [goal], [cap], O.MOST),
-        ([{"name": "r"}], [metric], [goal], [cap], O.MOST),
-        ([{"choices": [{}]}], [metric], [goal], [cap], O.MOST),
-        ([{"name": "r", "choices": 3}], [metric], [goal], [cap], O.MOST),
-        (acts, [without(metric, "estimate")], [goal], [cap], O.MOST),
-        (acts, [dict(metric, estimate=3)], [goal], [cap], O.MOST),
-        (acts, [without(metric, "unit")], [goal], [cap], O.MOST),
-        (acts, [without(metric, "name")], [goal], [cap], O.MOST),
-    ]
-    for size in (None, -1, nan, inf, "2", True):
-        sized = [{"name": "r", "choices": [{"settings": {"r.x": 1}, "size": size}]}]
-        asked.append((sized, [metric], [goal], [cap], O.MOST))
-    for most in (None, 0, -1, 2.5, True, "3", nan):
-        asked.append((acts, [metric], [goal], [cap], most))
-    for request in asked:
-        got = O.decide(*request)
-        assert got["outcome"] == "cannot be asked" and got["gaps"], request
-        assert got["settings"] == {}
-
-
-def test_h4_the_order_of_the_objectives_does_not_move_a_sum():
-    """1e16 + 1 - 1e16 is 1, not 0: added one after the other in this order it was 0."""
-    rows = {
-        "": {"a": O.est(1e16), "b": O.est(1.0), "c": O.est(-1e16)},
-        "r.x=1": {"a": O.est(0.25), "b": O.est(0.25), "c": O.est(0.0)},
-    }
-    goals = [
-        {"metric": "m", "scope": s, "more": True, "scale": 1.0, "weight": 1.0}
-        for s in "abc"
-    ]
-    for order in itertools.permutations(goals):
-        got = O.decide([act("r", {}, {"r.x": 1})], [table(rows)("m")], list(order))
-        assert got["outcome"] == "chosen" and got["settings"] == {}, order
-        assert got["score"] == {"now": 1.0, "chosen": 1.0}
+def test_only_a_positive_integer_can_bound_the_search():
+    for most in (0, -1, True, 1.5, None):
+        d = decision(one(ref(), 8.0, most=most))
+        assert d["outcome"] == "cannot be asked" and d["settings"] == {}
+        assert d["search"]["tried"] == 0
 
 
 def klass(sample, tag, pool="state"):
@@ -2099,15 +1375,6 @@ def test_h5_reads_that_are_not_told_are_not_zero():
         klass(s[1], "20")["reuse_by_idle"][8] = 50
         return s
 
-    writes_less = [
-        {
-            "metric": "ssd_writes",
-            "scope": DRIVE,
-            "more": False,
-            "scale": 1e12,
-            "weight": 1.0,
-        }
-    ]
     for make in (lower_at_the_end, missing_at_the_end, dips_in_the_middle):
         got = one(make(), 9.0, controls=("demote",))
         d = decision(got)
@@ -2116,10 +1383,6 @@ def test_h5_reads_that_are_not_told_are_not_zero():
         assert any(A in g and "reuse_by_idle" in g for g in d["gaps"]), d["gaps"]
         # the drive's writes do not rest on the reads
         assert d["limits"][0]["now"]["verdict"] == "within", make
-        # nor does a goal on the writes alone
-        got = one(make(), controls=("demote",), objectives=writes_less)
-        assert decision(got)["outcome"] == "chosen", make
-        assert got["values"] == {f"{A}.demote": False, f"{B}.demote": False}
 
     # a store that does not count reads by tier: what stopping a class's moves loses is not
     # known, and it is not taken for nothing
@@ -2231,17 +1494,6 @@ def test_h6_a_profile_that_is_not_whole_does_not_raise():
         assert decision(got)["outcome"] == "not enough evidence", drive
         assert got["values"] == {}
 
-    # a gauge that cannot be: the SSD's used bytes below zero
-    s = ref()
-    used = next(
-        k for k in s[-1]["page"] if "capacity_used_bytes" in k and 'tier="SSD"' in k
-    )
-    s[-1]["page"][used] = -3e9
-    got = one(s, limits=[at_most("ssd_fill", NODE, 0.4, O.SHARE)], controls=("demote",))
-    check = decision(got)["limits"][0]["now"]
-    assert check["verdict"] == "unresolved" and check["estimate"]["value"] is None
-    assert decision(got)["outcome"] == "not enough evidence" and got["values"] == {}
-
 
 def test_h7_a_class_not_known_to_have_been_there_one_stay_is_offered_nothing():
     def young(strip=(), every=()):
@@ -2333,12 +1585,12 @@ def test_h8_a_store_with_no_drive_named_writes_to_its_own_by_its_member_key():
 
 
 def test_h9_a_list_of_stores_that_names_one_twice_is_not_summed():
-    cap = [at_most("ssd_fill", O.CLUSTER, 0.9, O.SHARE)]
-    got = O.tune_cluster(two_nodes(), controls=("demote",), limits=cap)
+    facts = {BUDGET: 9}
+    got = O.tune_cluster(two_nodes(), controls=("demote",), facts=facts)
     assert decision(got)["outcome"] == "chosen"  # control
     for expected in (["n1", "n1", "n2"], ["n1", None], ["n1", 2], "n1"):
         got = O.tune_cluster(
-            two_nodes(), controls=("demote",), limits=cap, expected=expected
+            two_nodes(), controls=("demote",), facts=facts, expected=expected
         )
         d = decision(got)
         assert d["outcome"] == "cannot be asked" and got["values"] == {}, expected
@@ -2361,19 +1613,6 @@ def test_h10_a_policy_that_stops_no_move_saves_nothing_at_either_end():
     # a cut is still credited with nothing for certain, and at most with the excess too
     cut = O.ssd_writes(snap, {f"{B}.demote": False})
     assert cut["high"] == pytest.approx(9.504 * TB) and cut["low"] < cut["value"]
-
-
-def test_h11_a_gauge_over_its_capacity_tells_no_fill():
-    """Used bytes exceeding capacity leave fill unknown for every policy."""
-    s = ref()
-    used = next(
-        k for k in s[-1]["page"] if "capacity_used_bytes" in k and 'tier="SSD"' in k
-    )
-    s[-1]["page"][used] = 45e9  # of 30 GB
-    got = one(s, limits=[at_most("ssd_fill", NODE, 0.4, O.SHARE)], controls=("demote",))
-    check = decision(got)["limits"][0]["now"]
-    assert check["verdict"] == "unresolved" and check["estimate"]["value"] is None
-    assert decision(got)["outcome"] == "not enough evidence" and got["values"] == {}
 
 
 # Class-level evidence
@@ -2468,29 +1707,6 @@ def test_j2_a_cut_is_certain_only_as_far_as_each_interval_bears_it_out():
     assert decision(spare)["outcome"] == "chosen" and spare["values"] == {}
 
 
-def test_j3_an_estimate_with_one_end_is_not_known():
-    assert verdict({"value": 7.0, "low": 6.0}, at_most=8.0) == "unresolved"
-    assert verdict({"value": 7.0, "high": 8.0}, at_least=6.0) == "unresolved"
-    for e in (
-        {"value": 7.0, "low": 6.0, "why": None},
-        {"value": 7.0, "high": 8.0, "why": None},
-        {"value": 7.0, "low": 6.0, "high": None, "why": None},
-        {"value": 7.0, "low": None, "high": 8.0, "why": None},
-        {"value": 7.0},
-        {"value": 7.0, "why": None},
-    ):
-        assert verdict(e, at_most=8.0) == "unresolved", e
-        assert verdict(e, at_least=6.0) == "unresolved", e
-        got = two_policies({"g": e}, {"g": O.est(3.0)})
-        assert got["outcome"] == "not enough evidence" and got["score"]["now"] is None
-    # est(7) is exact
-    seven = O.est(7.0)
-    assert verdict(seven, at_most=7.0) == verdict(seven, at_least=7.0) == "within"
-    assert verdict(seven, at_most=math.nextafter(7.0, 0.0)) == "over"
-    assert verdict(seven, at_least=math.nextafter(7.0, 8.0)) == "over"
-    assert verdict(O.est(7.0, 6.0, 8.0), at_most=8.0) == "within"
-
-
 def test_j4_class_fields_that_cannot_be_are_read_before_anything_is_made_of_them():
     # a: idle arrays that do not tell every bucket
     for length in (5, 15):
@@ -2572,18 +1788,18 @@ def test_j4_class_fields_that_cannot_be_are_read_before_anything_is_made_of_them
 
 def test_j5_a_rule_change_for_a_class_whose_holdings_are_not_told_frees_nothing_known():
     """Unknown holdings at one sample leave the space reclaimed by a rule unknown."""
-    s = ref()
+    s = measured(ref())
     klass(s[-1], "30")["live"] = "x"
     snap = O.snapshot(s, protect=P, facts={SPENT: 0.0})
     for metric in (
-        O.fill(snap, {f"{B}.demote": False}, "SSD"),
+        O.reads(snap, {f"{B}.demote": False}),
         O.ssd_writes(snap, {f"{B}.demote": False}),
     ):
         assert (
             metric["value"] is None and B in metric["why"] and "live" in metric["why"]
         )
     # the classes whose holdings are told are estimated as before
-    assert O.fill(snap, {f"{A}.demote": False}, "SSD")["value"] == pytest.approx(0.35)
+    assert O.reads(snap, {f"{A}.demote": False})["value"] == pytest.approx(11.1e6)
     assert O.ssd_writes(snap, {f"{A}.demote": False})["value"] == pytest.approx(
         6.078 * TB
     )
@@ -2699,14 +1915,7 @@ def reads_of(samples, settings=None):
     return O.reads(snap, settings or {})
 
 
-def reads_limit(samples, **bound):
-    lim = {"metric": "reads", "scope": O.CLUSTER, "unit": O.BYTES_PER_S, **bound}
-    got = one(samples, limits=[lim], controls=("demote",))
-    return decision(got)["limits"][0]["now"]["verdict"], decision(got)["outcome"]
-
-
 def test_k2_reads_are_the_bytes_read_where_the_store_tells_them():
-    up, down = math.nextafter(15.1e6, math.inf), math.nextafter(15.1e6, 0.0)
     e = reads_of(measured(ref()))
     assert e["value"] == e["low"] == e["high"] == 15.1e6 and not e.get("proxy")
     got = one(measured(ref()), 8.0, controls=("demote",))
@@ -2715,10 +1924,6 @@ def test_k2_reads_are_the_bytes_read_where_the_store_tells_them():
         "now": pytest.approx(15.1),
         "chosen": pytest.approx(13.1),
     }
-    assert reads_limit(measured(ref()), at_least=15.1e6)[0] == "within"
-    assert reads_limit(measured(ref()), at_most=15.1e6)[0] == "within"
-    assert reads_limit(measured(ref()), at_least=up)[0] == "over"
-    assert reads_limit(measured(ref()), at_most=down)[0] == "over"
 
     # a: B holds nothing at either sample; its bytes read still count
     def unheld(byte_counts):
@@ -2728,9 +1933,9 @@ def test_k2_reads_are_the_bytes_read_where_the_store_tells_them():
         return s
 
     assert reads_of(unheld(True))["value"] == 15.1e6
-    assert reads_limit(unheld(True), at_most=14.5e6)[0] == "over"
-    snap = O.snapshot(unheld(True), protect=P, facts={SPENT: 0.0})
-    assert O.class_reads(snap, {})[B] == pytest.approx(2.1e6)
+    assert reads_of(unheld(True), {f"{B}.admit": False})["value"] == pytest.approx(
+        13.0e6
+    )
 
     # b: B's last sample tells bytes on the SSD and no keys there
     def keyless(byte_counts):
@@ -2739,7 +1944,6 @@ def test_k2_reads_are_the_bytes_read_where_the_store_tells_them():
         return s
 
     assert reads_of(keyless(True))["value"] == 15.1e6
-    assert reads_limit(keyless(True), at_least=16e6)[0] == "over"
 
     # c: partial reads: 4 MB of every 10 MB key
     part = measured(ref(), part=0.4)
@@ -2777,8 +1981,6 @@ def test_k2_reads_are_the_bytes_read_where_the_store_tells_them():
     e = reads_of(ref())
     assert e["value"] == pytest.approx(15.1e6) and e["proxy"]
     assert one(ref(), 8.0, controls=("demote",))["values"] == {f"{B}.demote": False}
-    assert reads_limit(ref(), at_least=14e6) == ("unresolved", "not enough evidence")
-    assert reads_limit(ref(), at_most=16e6) == ("unresolved", "not enough evidence")
     for s in (unheld(False), keyless(False)):  # the proxy needs what the class holds
         e = reads_of(s)
         assert e["value"] is None and B in e["why"], e
@@ -2794,8 +1996,6 @@ def test_k2_reads_are_the_bytes_read_where_the_store_tells_them():
         {f"{A}.admit": False},
     ):
         assert O.ssd_writes(one_, settings) == O.ssd_writes(two, settings)
-        for tier in ("DRAM", "SSD"):
-            assert O.fill(one_, settings, tier) == O.fill(two, settings, tier)
 
 
 def test_k2h_what_freed_space_brings_back_is_in_the_unit_of_the_reads():
@@ -2815,7 +2015,7 @@ def test_k2h_what_freed_space_brings_back_is_in_the_unit_of_the_reads():
     assert not now.get("open_high") and not now.get("proxy")
 
 
-# Move counts, shared actions and read limits
+# Move counts and shared actions
 SUCCEEDED = (
     'mori_umbp_client_tier_transitions_total{outcome="succeeded",node="umbp-server-1"}'
 )
@@ -2910,15 +2110,6 @@ def test_l1c_with_no_count_of_moves_the_certain_part_says_what_it_assumes():
     assert "takes every move" not in (counted.get("note") or "")
 
 
-def reads_floor(scope, mb):
-    return {
-        "metric": "reads",
-        "scope": scope,
-        "unit": O.BYTES_PER_S,
-        "at_least": mb * 1e6,
-    }
-
-
 def test_l2_one_policy_is_applied_where_the_class_holds_nothing_too():
     def nodes(zero, byte_counts=True):
         members = {}
@@ -2935,10 +2126,7 @@ def test_l2_one_policy_is_applied_where_the_class_holds_nothing_too():
             members[n] = O.snapshot(s, protect=P, name=n, facts={SPENT: 0.0})
         return members
 
-    limits = per_drive(["n1"], 8) + [
-        reads_floor(("node", "n2"), 14),
-        reads_floor(O.CLUSTER, 27),
-    ]
+    facts = {BUDGET: 8}
     n2 = nodes(True)["n2"]
     assert B not in n2["classes"]
     assert O.reads(n2, {})["value"] == 15.1e6
@@ -2953,20 +2141,18 @@ def test_l2_one_policy_is_applied_where_the_class_holds_nothing_too():
     )
     for control, at_n2, in_all in (("admit", 13.0, 26.0), ("demote", 13.1, 26.2)):
         for zero in (True, False):  # the same answer whether n2 holds B or not
-            got = O.tune_cluster(nodes(zero), controls=(control,), limits=limits)
+            got = O.tune_cluster(nodes(zero), controls=(control,), facts=facts)
             d = decision(got)
-            assert d["outcome"] == "no policy fits" and got["values"] == {}, (
-                control,
-                zero,
-            )
-        told = {m["name"]: m for m in O.metrics(O.cluster(nodes(True)))}["reads"][
-            "estimate"
-        ]({f"{B}.{control}": False})
+            assert d["outcome"] == "chosen" and got["values"] == {
+                f"{B}.{control}": False
+            }
+            assert d["score"]["chosen"] == pytest.approx(in_all)
+        told = O.cluster_reads(O.cluster(nodes(True)), {f"{B}.{control}": False})
         assert told[("node", "n2")]["value"] == pytest.approx(at_n2 * 1e6)
         assert told[O.CLUSTER]["value"] == pytest.approx(in_all * 1e6)
     # the proxy has no size for a class that read keys and holds none
     got = O.tune_cluster(
-        nodes(True, byte_counts=False), controls=("admit",), limits=limits
+        nodes(True, byte_counts=False), controls=("admit",), facts=facts
     )
     assert decision(got)["outcome"] == "not enough evidence" and got["values"] == {}
 
@@ -2980,20 +2166,19 @@ def test_l3a_bytes_by_tier_that_do_not_add_up_leave_what_a_cut_loses_between_two
             klass(s[-1], "20")["read_bytes_by_tier"]["SSD"] = 0
         return s
 
-    floor = [reads_floor(O.CLUSTER, 14)]
     for form in ("missing", "zero"):
         e = reads_of(short(form), {f"{A}.demote": False})
         assert e["low"] == e["value"] == pytest.approx(11.1e6), form
         assert e["high"] == pytest.approx(15.1e6), form
         assert reads_of(short(form))["value"] == 15.1e6  # the total does not rest on it
-        got = one(short(form), 6.5, controls=("demote",), limits=floor)
-        assert decision(got)["outcome"] == "not enough evidence", form
-        assert got["values"] == {}
+        got = one(short(form), 6.5, controls=("demote",))
+        assert got["values"] == {f"{A}.demote": False}
+        assert decision(got)["score"]["chosen"] == pytest.approx(11.1)
     # control: the map whole
     e = reads_of(short("whole"), {f"{A}.demote": False})
     assert e["low"] == e["value"] == e["high"] == pytest.approx(11.1e6)
-    got = one(short("whole"), 6.5, controls=("demote",), limits=floor)
-    assert decision(got)["outcome"] == "no policy fits"
+    got = one(short("whole"), 6.5, controls=("demote",))
+    assert got["values"] == {f"{A}.demote": False}
     # more bytes by tier than bytes read: the map is no split of them
     over = measured(ref())
     klass(over[-1], "20")["read_bytes_by_tier"]["SSD"] += 10**9
@@ -3010,25 +2195,13 @@ def test_l3b_what_freed_space_brings_back_leaves_the_high_end_open():
                     c.pop("reads")
         return s
 
-    def cap(samples, mb):
-        lim = {
-            "metric": "reads",
-            "scope": O.CLUSTER,
-            "unit": O.BYTES_PER_S,
-            "at_most": mb * 1e6,
-        }
-        got = one(samples, 6.5, controls=("admit",), limits=[lim])
-        return decision(got)["outcome"], got["values"]
-
     for sized in (True, False):
         e = reads_of(full(sized), {f"{A}.admit": False})
         assert e["low"] == pytest.approx(11.1e6)  # the reads that are kept are measured
         assert e["open_high"], sized
-        assert cap(full(sized), 12) == ("not enough evidence", {}), sized
-        got = one(
-            full(sized), 6.5, controls=("admit",), limits=[reads_floor(O.CLUSTER, 11)]
-        )
-        assert got["values"] == {f"{A}.admit": False}, sized  # a floor they do meet
+        got = one(full(sized), 6.5, controls=("admit",))
+        assert got["values"] == {f"{A}.admit": False}, sized
+        assert decision(got)["score"]["chosen"] == pytest.approx(e["value"] / MB)
     assert reads_of(full(True), {f"{A}.admit": False})["value"] == pytest.approx(14.1e6)
     assert reads_of(full(False), {f"{A}.admit": False})["value"] == pytest.approx(
         11.1e6
@@ -3060,22 +2233,6 @@ def test_l3c_bytes_shared_out_by_accesses_are_not_bytes_by_idle_time():
     for r, kept in ((256, 13.3e6), (64, 11.1e6)):  # all of its accesses, or none: exact
         e = reads_of(uneven(), {f"{A}.retain_s": r})
         assert e["low"] == e["value"] == e["high"] == pytest.approx(kept), r
-    got = O.tune(
-        uneven(),
-        protect=P + (B,),
-        facts={SPENT: 0.0},
-        controls=("retain_s",),
-        limits=[
-            reads_floor(O.CLUSTER, 12),
-            {
-                "metric": "reads",
-                "scope": O.CLUSTER,
-                "unit": O.BYTES_PER_S,
-                "at_most": 12.5e6,
-            },
-        ],
-    )
-    assert decision(got)["outcome"] == "not enough evidence" and got["values"] == {}
 
 
 # Per-store protections and independent accounting checks
@@ -3103,16 +2260,14 @@ def two_stores(zero=False, protect=False, full=False, live=None):
 
 
 def test_m1_a_class_protected_on_one_target_is_touched_on_none_whatever_it_holds():
-    limits = per_drive(["n1"], 8) + [reads_floor(("node", "n2"), 12)]
+    facts = {BUDGET: 8}
     for zero in (True, False):
         members = two_stores(zero=zero, protect=True)
         acts = {a["name"]: a for a in O.shared_actions(O.cluster(members))}
         assert [c["settings"] for c in acts[B]["choices"]] == [{}], zero
-        got = O.tune_cluster(members, controls=("admit",), limits=limits)
-        assert (
-            decision(got)["outcome"] == "no policy fits" and got["values"] == {}
-        ), zero
-        assert got["tables"] == {}
+        got = O.tune_cluster(members, controls=("admit",), facts=facts)
+        assert got["values"] == {f"{A}.admit": False}, zero
+        assert B not in decision(got)["choices"]
     # control: not protected and holding nothing, it has no choice there and takes n1's
     members = two_stores(zero=True)
     acts = {a["name"]: a for a in O.shared_actions(O.cluster(members))}
@@ -3184,7 +2339,6 @@ def test_m4a_bytes_by_tier_that_contradict_reads_by_tier_are_no_split():
         c["reads_by_tier"], c["read_bytes_by_tier"] = counts, bytes_
         return s
 
-    floor = [reads_floor(O.CLUSTER, 14)]
     for counts, bytes_ in (
         ({"DRAM": 0, "SSD": 400}, {"DRAM": 4 * 10**9}),
         ({"DRAM": 1, "SSD": 399}, {"DRAM": 4 * 10**9}),
@@ -3194,13 +2348,13 @@ def test_m4a_bytes_by_tier_that_contradict_reads_by_tier_are_no_split():
         assert e["low"] == e["value"] == pytest.approx(11.1e6), (counts, bytes_)
         assert e["high"] == pytest.approx(15.1e6)
         assert reads_of(maps(counts, bytes_))["value"] == 15.1e6  # the total stands
-        got = one(maps(counts, bytes_), 6.5, controls=("demote",), limits=floor)
-        assert decision(got)["outcome"] == "not enough evidence" and got["values"] == {}
+        got = one(maps(counts, bytes_), 6.5, controls=("demote",))
+        assert decision(got)["score"]["chosen"] == pytest.approx(11.1)
     # control: both say DRAM
     whole = maps({"DRAM": 400, "SSD": 0}, {"DRAM": 4 * 10**9})
     e = reads_of(copy.deepcopy(whole), {f"{A}.demote": False})
     assert e["low"] == e["value"] == e["high"] == pytest.approx(15.1e6)
-    got = one(whole, 6.5, controls=("demote",), limits=floor)
+    got = one(whole, 6.5, controls=("demote",))
     assert got["values"] == {f"{A}.demote": False}
 
 
@@ -3211,26 +2365,13 @@ def test_m4b_accesses_that_contradict_reads_and_touches_are_no_idle_times():
         a["reuse_by_idle"][8], a["reuse_by_idle"][4] = late, early
         return s
 
-    def capped(samples):
-        cap = at_most("reads", O.CLUSTER, 11.2e6, O.BYTES_PER_S)
-        got = O.tune(
-            samples,
-            protect=P + (B,),
-            facts={SPENT: 0.0},
-            controls=("retain_s",),
-            limits=[cap],
-        )
-        return decision(got)["outcome"], got["values"]
-
     e = reads_of(
         accesses(1, 0), {f"{A}.retain_s": 128}
     )  # 1 access counted for 400 reads
     assert e["low"] == pytest.approx(11.1e6) and e["high"] == pytest.approx(15.1e6)
-    assert capped(accesses(1, 0)) == ("not enough evidence", {})
-    assert capped(accesses(1, 399)) == ("not enough evidence", {})  # a split, as before
+    assert split_reads(reads_of(accesses(1, 399), {f"{A}.retain_s": 128}))
     e = reads_of(accesses(400, 0), {f"{A}.retain_s": 128})  # control: every access told
     assert e["low"] == e["value"] == e["high"] == pytest.approx(11.1e6)
-    assert capped(accesses(400, 0)) == ("chosen", {f"{A}.retain_s": 128})
 
     # bytes read and no read counted
     def unread(read_bytes):
@@ -3242,18 +2383,17 @@ def test_m4b_accesses_that_contradict_reads_and_touches_are_no_idle_times():
         a["read_bytes_by_tier"] = {"DRAM": 0, "SSD": read_bytes}
         return s
 
-    floor = [reads_floor(O.CLUSTER, 14)]
     for read_bytes in (10**7, 4 * 10**9):
         e = reads_of(unread(read_bytes))
         assert e["value"] is None and A in e["why"] and "read_bytes" in e["why"]
-        got = one(unread(read_bytes), 9.0, controls=("demote",), limits=floor)
+        got = one(unread(read_bytes), 9.0, controls=("demote",))
         assert decision(got)["outcome"] == "not enough evidence" and got["values"] == {}
         assert O.ssd_writes(
             O.snapshot(unread(read_bytes), protect=P, facts={SPENT: 0.0}), {}
         )["value"] == pytest.approx(8.64 * TB)
     assert reads_of(unread(0))["value"] == pytest.approx(11.1e6)  # touched, not read
-    got = one(unread(0), 9.0, controls=("demote",), limits=floor)
-    assert decision(got)["outcome"] == "no policy fits"
+    got = one(unread(0), 9.0, controls=("demote",))
+    assert decision(got)["score"]["chosen"] == pytest.approx(11.1)
 
 
 def test_m4c_moves_stopped_on_a_full_tier_leave_the_high_end_open_whatever_is_held():
@@ -3271,44 +2411,30 @@ def test_m4c_moves_stopped_on_a_full_tier_leave_the_high_end_open_whatever_is_he
             a["dropped_bytes"] -= (280 - n) * 10**7
         return s
 
-    cap = [at_most("reads", O.CLUSTER, 13.2e6, O.BYTES_PER_S)]
-    for n in (0, 1, 280):
+    for n, winner in ((0, A), (1, A), (280, B)):
         e = reads_of(full(n), {f"{B}.demote": False})
         assert e["open_high"] and e["low"] == pytest.approx(13.1e6), n
-        got = one(full(n), 8.0, controls=("demote",), limits=cap)
-        assert (
-            decision(got)["outcome"] == "not enough evidence" and got["values"] == {}
-        ), n
-    # the same through two stores, n2 full with B holding nothing
-    got = O.tune_cluster(
-        two_stores(zero=True, full=True),
-        controls=("demote",),
-        limits=per_drive(["n1"], 8)
-        + [at_most("reads", ("node", "n2"), 13.2e6, O.BYTES_PER_S)],
-    )
-    assert decision(got)["outcome"] == "not enough evidence" and got["values"] == {}
+        got = one(full(n), 8.0, controls=("demote",))
+        # More space reclaimed by cutting A can outweigh its larger initial read loss.
+        assert got["values"] == {f"{winner}.demote": False}, n
+        assert decision(got)["metrics"][0]["chosen"]["open_high"]
+    clu = O.cluster(two_stores(zero=True, full=True))
+    assert O.cluster_reads(clu, {f"{B}.demote": False})[O.CLUSTER]["open_high"]
     # a tier with room: nothing to bring back, the reads are a figure
     spare = reads_of(measured(ref()), {f"{B}.demote": False})
     assert not spare.get("open_high") and spare["low"] == spare["high"]
 
 
 def test_m4d_holdings_that_cannot_be_read_are_not_no_holdings():
-    fill = {
-        "metric": "ssd_fill",
-        "unit": O.SHARE,
-        "scope": ("node", "n2"),
-        "at_least": 0.49,
-    }
-    limits = per_drive(["n1"], 8) + [fill]
-    got = O.tune_cluster(two_stores(live="x"), controls=("demote",), limits=limits)
-    assert decision(got)["outcome"] == "not enough evidence" and got["values"] == {}
-    n2 = two_stores(live="x")["n2"]
-    e = O.fill(n2, {f"{B}.demote": False}, "SSD")
+    facts = {BUDGET: 8.0}
+    members = two_stores(live="x")
+    got = O.tune_cluster(members, controls=("demote",), facts=facts)
+    assert got["values"] == {f"{A}.demote": False}
+    e = O.reads(members["n2"], {f"{B}.demote": False})
     assert e["value"] is None and B in e["why"] and "live" in e["why"]
-    assert O.fill(n2, {}, "SSD")["value"] == pytest.approx(0.5)  # as it is: the page's
-    # control: holdings told
-    got = O.tune_cluster(two_stores(), controls=("demote",), limits=limits)
-    assert decision(got)["outcome"] == "no policy fits"
+    assert O.reads(members["n2"], {})["value"] == pytest.approx(15.1e6)
+    got = O.tune_cluster(two_stores(), controls=("demote",), facts=facts)
+    assert got["values"] == {f"{B}.demote": False}
 
 
 # Target configuration and missing evidence
@@ -3329,7 +2455,7 @@ def configured(absent, veto):
         members[n] = O.snapshot(
             s,
             name=n,
-            facts={SPENT: 0.0},
+            facts={SPENT: TB if n == "n1" else 0.0},
             chain=("kv", "state") if n == "n2" and veto == "chain" else ("kv",),
             protect=P + ((B,) if n == "n2" and veto == "protect" else ()),
         )
@@ -3337,7 +2463,7 @@ def configured(absent, veto):
 
 
 def test_n1_what_may_not_be_touched_is_said_by_the_target_not_by_its_rows():
-    limits = per_drive(["n1"], 8) + [reads_floor(("node", "n2"), 12)]
+    facts = {BUDGET: 9.0}  # n1 has spent an extra TB so only its drive needs a cut.
     off = {f"{B}.admit": False}
 
     def rule_on_n2(got):
@@ -3348,12 +2474,16 @@ def test_n1_what_may_not_be_touched_is_said_by_the_target_not_by_its_rows():
             members = configured(absent, veto)
             acts = {a["name"]: a for a in O.shared_actions(O.cluster(members))}
             assert [c["settings"] for c in acts[B]["choices"]] == [{}], (absent, veto)
-            got = O.tune_cluster(members, controls=("admit",), limits=limits)
-            assert decision(got)["outcome"] == "no policy fits", (absent, veto)
-            assert got["values"] == {} and got["tables"] == {}, (absent, veto)
+            got = O.tune_cluster(members, controls=("admit",), facts=facts)
+            if veto == "chain":
+                assert (
+                    decision(got)["outcome"] == "no policy fits" and got["tables"] == {}
+                )
+            else:
+                assert got["values"] == {f"{A}.admit": False}
         # control: kept nowhere, it is chosen and written on both, told on n2 or not
         got = O.tune_cluster(
-            configured(absent, "none"), controls=("admit",), limits=limits
+            configured(absent, "none"), controls=("admit",), facts=facts
         )
         assert got["values"] == off, absent
         assert rule_on_n2(got)["admit"] is False and set(got["tables"]) == {"n1", "n2"}
@@ -3378,7 +2508,7 @@ def test_n1_what_may_not_be_touched_is_said_by_the_target_not_by_its_rows():
 def test_n1_a_table_is_checked_against_every_target_apart_from_the_candidates(
     monkeypatch,
 ):
-    limits = per_drive(["n1"], 8) + [reads_floor(("node", "n2"), 12)]
+    facts = {BUDGET: 9.0}  # n1 has spent an extra TB so only its drive needs a cut.
     off = {f"{B}.admit": False}
     for veto, word in (("protect", "protected"), ("chain", "chain")):
         members = configured(True, veto)
@@ -3397,7 +2527,7 @@ def test_n1_a_table_is_checked_against_every_target_apart_from_the_candidates(
                     clu["members"]["n1"], controls
                 ),
             )
-            got = O.tune_cluster(members, controls=("admit",), limits=limits)
+            got = O.tune_cluster(members, controls=("admit",), facts=facts)
         assert decision(got)["outcome"] == "cannot be asked", veto
         assert got["values"] == {} and got["tables"] == {}
         assert any("n2" in t and B in t for t in got["text"])
@@ -3554,7 +2684,6 @@ def split_reads(e):
 
 def test_n3_a_count_map_that_is_taken_away_is_not_a_check_passed():
     cut = {f"{A}.demote": False}
-    floor = [reads_floor(O.CLUSTER, 14)]
 
     for make in (strange_tier, crossed):
         assert split_reads(reads_of(make(), cut))
@@ -3563,9 +2692,9 @@ def test_n3_a_count_map_that_is_taken_away_is_not_a_check_passed():
             for i in where:
                 del klass(s[i], "20")["reads_by_tier"]
             assert split_reads(reads_of(copy.deepcopy(s), cut)), (make, where)
-            got = one(s, 6.5, controls=("demote",), limits=floor)
-            assert decision(got)["outcome"] == "not enough evidence", (make, where)
-            assert got["values"] == {}
+            got = one(s, 6.5, controls=("demote",))
+            assert got["values"] == cut, (make, where)
+            assert decision(got)["score"]["chosen"] == pytest.approx(11.1)
 
     # legacy control: no class tells reads_by_tier: the bytes by tier are all there is
     def legacy(samples):
@@ -3672,7 +2801,7 @@ def test_n4_a_collection_that_is_not_told_is_not_an_empty_one():
     for what, mb in (("classes: {}", 165.1), ("pool", 165.1), ("class", 65.1)):
         assert reads_of(without(what))["value"] == pytest.approx(mb * 1e6), what
 
-    # A read 20 GB before the profile. Require 30 MB/s with a 9 TB budget.
+    # A read 20 GB before the profile. Exclude these bytes from the score.
     def read_before(missing):
         s = measured(ref())
         for x in s:
@@ -3688,11 +2817,10 @@ def test_n4_a_collection_that_is_not_told_is_not_an_empty_one():
             del s[0]["state"]["pools"]
         return s
 
-    floor = [reads_floor(O.CLUSTER, 30)]
-    got = one(read_before(None), 9.0, controls=("demote",), limits=floor)
-    assert decision(got)["outcome"] == "no policy fits"
+    got = one(read_before(None), 9.0, controls=("demote",))
+    assert decision(got)["score"]["chosen"] == pytest.approx(15.1)
     for missing in ("classes", "pools"):
-        got = one(read_before(missing), 9.0, controls=("demote",), limits=floor)
+        got = one(read_before(missing), 9.0, controls=("demote",))
         assert decision(got)["outcome"] == "not enough evidence", missing
         assert got["values"] == {}
 
@@ -3712,40 +2840,24 @@ def test_n4_holdings_that_are_not_told_are_not_no_holdings():
     def snap(samples, name="store"):
         return O.snapshot(samples, protect=P, facts={SPENT: 0.0}, name=name)
 
-    assert O.fill(snap(held(())), cut, "SSD")["value"] == pytest.approx(0.45)
+    assert O.reads(snap(held(())), cut)["value"] == pytest.approx(13.1e6)
     for at in ((1,), (0,), (0, 1)):
-        e = O.fill(snap(held(at)), cut, "SSD")
+        e = O.reads(snap(held(at)), cut)
         assert e["value"] is None and B in e["why"] and "live" in e["why"], at
-        assert O.fill(snap(held(at)), {}, "SSD")["value"] == pytest.approx(0.5)
-    # controls: an empty `live` is told: nothing held at that sample, or at any
-    assert O.fill(snap(held((1,), {})), cut, "SSD")["value"] == pytest.approx(0.475)
-    assert O.fill(snap(held((0, 1), {})), cut, "SSD")["value"] == pytest.approx(0.5)
-    # a sample that does not tell the pool's classes does not tell what they held then
-    for i in (0, 1):
-        s = measured(ref(**GRID["full"]))
-        assert O.fill(snap(s), cut, "SSD")["low"] == pytest.approx(0.84)
-        del s[i]["state"]["pools"]["state"]["classes"]
-        e = O.fill(snap(s), cut, "SSD")
-        assert e["value"] is None and B in e["why"], i
-    # two stores: the fill on n2 under a cut of B is not known
-    fill = {
-        "metric": "ssd_fill",
-        "unit": O.SHARE,
-        "scope": ("node", "n2"),
-        "at_least": 0.49,
-    }
-    limits = per_drive(["n1"], 8) + [fill]
+        assert O.reads(snap(held(at)), {})["value"] == pytest.approx(15.1e6)
+        # An explicit empty live map means zero holdings, and reads still count.
+        assert O.reads(snap(held(at, {})), cut)["value"] == pytest.approx(13.1e6)
+    facts = {BUDGET: 8.0}
     for at in ((1,), (0, 1)):
         members = {"n1": snap(measured(ref()), "n1"), "n2": snap(held(at), "n2")}
-        got = O.tune_cluster(members, controls=("demote",), limits=limits)
-        assert decision(got)["outcome"] == "not enough evidence", at
-        assert got["values"] == {}
+        got = O.tune_cluster(members, controls=("demote",), facts=facts)
+        assert got["values"] == {f"{A}.demote": False}, at
     # ... and where n2's last sample does not tell the pool's classes at all
     for i in (0, 1):
         s = measured(ref())
         del s[i]["state"]["pools"]["state"]["classes"]
         members = {"n1": snap(measured(ref()), "n1"), "n2": snap(s, "n2")}
-        got = O.tune_cluster(members, controls=("demote",), limits=limits)
+        got = O.tune_cluster(members, controls=("demote",), facts=facts)
         assert decision(got)["outcome"] == "not enough evidence", i
         assert got["values"] == {}
 
@@ -3895,44 +3007,41 @@ def test_p1_a_cut_is_not_credited_on_counts_whose_series_are_torn():
             assert uncertain(torn), (series, kind)
 
 
+def test_invalid_occupancy_cannot_establish_pressure_for_recovery():
+    samples = measured(ref(**GRID["full"]))
+    cut = {f"{B}.demote": False}
+    assert reads_of(samples, cut)["recovered"] > 0
+    page = samples[-1]["page"]
+    used = next(k for k in page if "capacity_used_bytes" in k and 'tier="SSD"' in k)
+    for amount in (-1, 30 * GB + 1):
+        page[used] = amount
+        estimate = reads_of(samples, cut)
+        assert estimate["recovered"] == 0
+        assert estimate["value"] == estimate["retained"] == 13.1e6
+
+
 def test_p1_whether_a_tier_is_short_of_room_is_not_read_from_torn_counts():
     cut = {f"{B}.demote": False}
 
     def full(series, kind, amount):
         s = backends(measured(ref(**GRID["full"])), series, kind, amount)
         snap = O.snapshot(s, protect=P, facts={SPENT: 0.0})
-        return (
-            snap["tiers"]["SSD"]["short"],
-            O.reads(snap, cut),
-            O.fill(snap, cut, "SSD"),
-        )
+        return snap["tiers"]["SSD"]["short"], O.reads(snap, cut)
 
     took = next(k for k in ref()[0]["page"] if "local_evict_total" in k)
     for series in (EVICTED, took):
-        short, r, f = full(series, "stable", 110000)  # control
-        assert (
-            short is True
-            and r["open_high"]
-            and f["high"] == pytest.approx(0.9333, 1e-3)
-        )
+        short, r = full(series, "stable", 110000)
+        assert short is True and r["recovered"] > 0 and r["open_high"]
         for kind in TORN:
-            short, r, f = full(series, kind, 110000)
+            short, r = full(series, kind, 110000)
             assert short is None, (series, kind)
             assert r["open_high"] and r["low"] == pytest.approx(13.1e6), (series, kind)
-            assert f["low"] == pytest.approx(0.84), (series, kind)
-            assert f["high"] == pytest.approx(0.9333, 1e-3), (series, kind)
-    # a capacity gauge with a member that is not on the last page: no fill
+            assert r["recovered"] == 0 and r["retained"] == pytest.approx(13.1e6)
     for word in ("capacity_used_bytes", "capacity_total_bytes"):
         gauge = next(k for k in ref()[0]["page"] if word in k and 'tier="SSD"' in k)
-
-        def filled(kind):
-            s = backends(measured(ref()), gauge, kind, 10**9)
-            return O.fill(O.snapshot(s, protect=P, facts={SPENT: 0.0}), {}, "SSD")
-
-        assert filled("stable")["value"] is not None, word
         for kind in ("lost", "replaced"):
-            e = filled(kind)
-            assert e["value"] is None and "file1" in e["why"], (word, kind)
+            short, r = full(gauge, kind, 10**9)
+            assert short is None and r["recovered"] == 0, (word, kind)
 
 
 def test_p1_tearing_any_series_of_the_page_never_makes_a_figure_more_certain():
@@ -3944,7 +3053,6 @@ def test_p1_tearing_any_series_of_the_page_never_makes_a_figure_more_certain():
             O.ssd_writes(snap, {}),
             O.ssd_writes(snap, cut),
             O.reads(snap, cut),
-            O.fill(snap, cut, "SSD"),
         )
 
     def room():
@@ -3962,7 +3070,7 @@ def test_p1_tearing_any_series_of_the_page_never_makes_a_figure_more_certain():
             for kind in TORN if counter else ("lost", "replaced"):
                 got = figures(backends(make(), series, kind, amount))
                 for what, was, now in zip(
-                    ("writes", "writes under the cut", "reads", "fill"), base, got
+                    ("writes", "writes under the cut", "reads"), base, got
                 ):
                     if now["value"] is None:
                         continue
@@ -3974,9 +3082,7 @@ def test_p1_tearing_any_series_of_the_page_never_makes_a_figure_more_certain():
                             what != "reads"
                             and now["high"] < was["high"] - 1e-9 * abs(was["high"])
                         )
-                        or (
-                            what in ("reads", "fill") and now["low"] > was["low"] + 1e-9
-                        )
+                        or (what == "reads" and now["low"] > was["low"] + 1e-9)
                         or (was.get("open_high") and not now.get("open_high"))
                     ):
                         worse.append(
@@ -4023,7 +3129,7 @@ def kept_by(veto, form):
 
 
 def test_p3_a_list_of_names_is_a_list_and_a_string_is_refused_not_split():
-    limits = per_drive(["n1"], 8) + [reads_floor(("node", "n2"), 12)]
+    facts = {BUDGET: 9.0}  # n1 has spent an extra TB so only its drive needs a cut.
     for veto in ("protect", "chain"):
         # a single string: refused; nothing may be touched on n2
         members = kept_by(veto, str)
@@ -4033,16 +3139,20 @@ def test_p3_a_list_of_names_is_a_list_and_a_string_is_refused_not_split():
         assert acts and all(
             [c["settings"] for c in a["choices"]] == [{}] for a in acts
         ), veto
-        got = O.tune_cluster(members, controls=("admit",), limits=limits)
+        got = O.tune_cluster(members, controls=("admit",), facts=facts)
         assert got["values"] == {} and got["tables"] == {}, veto
         assert decision(got)["outcome"] != "chosen", veto
         # controls: a list of the one name, in any of its forms
         for form in (lambda n: (n,), lambda n: [n], lambda n: {n}):
             members = kept_by(veto, form)
             assert members["n2"]["usable"], veto
-            got = O.tune_cluster(members, controls=("admit",), limits=limits)
-            assert decision(got)["outcome"] == "no policy fits", veto
-            assert got["values"] == {} and got["tables"] == {}, veto
+            got = O.tune_cluster(members, controls=("admit",), facts=facts)
+            if veto == "chain":
+                assert (
+                    decision(got)["outcome"] == "no policy fits" and got["tables"] == {}
+                )
+            else:
+                assert got["values"] == {f"{A}.admit": False}
 
 
 def test_p3_configuration_that_cannot_be_read_is_refused_and_does_not_raise():
@@ -4088,7 +3198,6 @@ def test_p3_configuration_that_cannot_be_read_is_refused_and_does_not_raise():
     assert decision(got)["outcome"] == "no policy fits" and got["values"] == {}
     # Malformed cluster mappings are rejected.
     snap = O.snapshot(measured(ref()), protect=P, facts={SPENT: 0.0}, name="n1")
-    cap = per_drive(["n1"], 8)
     for shape in (
         {"members": [snap]},
         {"members": {"n1": "x"}},
@@ -4099,7 +3208,6 @@ def test_p3_configuration_that_cannot_be_read_is_refused_and_does_not_raise():
         got = O.tune_cluster(
             shape.get("members", {"n1": snap}),
             controls=("demote",),
-            limits=cap,
             **{k: v for k, v in shape.items() if k != "members"},
         )
         assert decision(got)["outcome"] == "cannot be asked", shape
@@ -4136,7 +3244,11 @@ def capable(case, **n2):
             if n == "n2" and case == "empty":
                 pool["classes"]["30"]["live"] = {}
         members[n] = O.snapshot(
-            s, name=n, protect=P, facts={SPENT: 0.0}, **(n2 if n == "n2" else {})
+            s,
+            name=n,
+            protect=P,
+            facts={SPENT: TB if n == "n1" else 0.0},
+            **(n2 if n == "n2" else {}),
         )
     return members
 
@@ -4146,41 +3258,19 @@ def rule_on_n2(got):
     return tables.get("n2", {}).get("state", {}).get("rules", {}).get("30", {})
 
 
-def weight_pays(clu):
-    """A goal that only a weight for B raises: whether the choice is there, nothing else."""
-    return [
-        {
-            "name": "gain",
-            "unit": "u",
-            "horizon": "-",
-            "estimate": lambda values: {
-                O.CLUSTER: O.est(float(f"{B}.weight" in values))
-            },
-        }
-    ]
-
-
-GAIN = [
-    {"metric": "gain", "scope": O.CLUSTER, "more": True, "scale": 1.0, "weight": 1.0}
-]
-
-
 def test_p4_what_a_target_cannot_honour_is_not_offered_whatever_it_sampled():
     for case in ("held", "empty", "absent"):
         # weights
         for weights in (True, False):
-            got = O.tune_cluster(
-                capable(case, weights=weights),
-                controls=("weight",),
-                more_metrics=weight_pays,
-                objectives=GAIN,
+            clu = O.cluster(capable(case, weights=weights))
+            choices = next(
+                a["choices"]
+                for a in O.shared_actions(clu, ("weight",))
+                if a["name"] == B
             )
-            assert decision(got)["outcome"] == "chosen", (case, weights)
-            if weights:  # control
-                assert got["values"] == {f"{B}.weight": 16.0}, case
-                assert rule_on_n2(got)["weight"] == 16.0, case
-            else:
-                assert got["values"] == {} and rule_on_n2(got) == {}, case
+            assert (
+                {f"{B}.weight": 16.0} in [c["settings"] for c in choices]
+            ) == weights
         # a tier below
         for tiers in (None, ("DRAM",)):
             members = capable(case, tiers=tiers)
@@ -4189,9 +3279,7 @@ def test_p4_what_a_target_cannot_honour_is_not_offered_whatever_it_sampled():
                 a["name"]: [c["settings"] for c in a["choices"]]
                 for a in O.shared_actions(O.cluster(members), ("demote", "retain_s"))
             }
-            got = O.tune_cluster(
-                members, controls=("demote",), limits=per_drive(["n1"], 8)
-            )
+            got = O.tune_cluster(members, controls=("demote",), facts={BUDGET: 9.0})
             if tiers is None:  # control
                 assert {f"{B}.demote": False} in acts[B], case
                 assert got["values"] == {f"{B}.demote": False}, case
@@ -4226,15 +3314,22 @@ def test_p4_a_table_is_checked_against_what_every_target_can_honour(monkeypatch)
     assert len(why) == 1 and "n2" in why[0] and "weight" in why[0]
     assert O.barred(clu, {f"{B}.admit": False}) == [] and O.barred(clu, {}) == []
     assert O.barred(O.cluster(capable("absent")), heavier) == []
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            O,
-            "shared_actions",
-            lambda clu, controls=O.CONTROLS: O.actions(clu["members"]["n1"], controls),
-        )
-        got = O.tune_cluster(
-            members, controls=("weight",), more_metrics=weight_pays, objectives=GAIN
-        )
+
+    # Inject a broken candidate builder, bundling a forbidden weight with the
+    # only cut that lets the first store fit. Check the table guard independently.
+    def broken(clu, controls):
+        return [
+            {
+                "name": B,
+                "choices": [
+                    {"settings": {}, "size": 0},
+                    {"settings": {**heavier, f"{B}.demote": False}, "size": 2},
+                ],
+            }
+        ]
+
+    monkeypatch.setattr(O, "shared_actions", broken)
+    got = O.tune_cluster(members, facts={BUDGET: 9.0})
     assert decision(got)["outcome"] == "cannot be asked"
     assert got["values"] == {} and got["tables"] == {}
     assert any("n2" in t and "weight" in t for t in got["text"])
@@ -4431,7 +3526,6 @@ def hbm_over_dram(sparse=False):
 
 def test_q2_the_tiers_are_top_first_whatever_form_they_are_given_in():
     cut = {f"{B}.demote": False}
-    limits = per_drive(["n1"], 8) + [reads_floor(("node", "n2"), 14)]
     n1 = O.snapshot(measured(ref()), name="n1", protect=P, facts={SPENT: 0.0})
     for tiers in (
         None,
@@ -4444,8 +3538,13 @@ def test_q2_the_tiers_are_top_first_whatever_form_they_are_given_in():
         n2 = O.snapshot(hbm_over_dram(), name="n2", protect=P, tiers=tiers)
         assert n2["usable"] and n2["media"] == ("HBM", "DRAM"), tiers
         assert O.reads(n2, cut)["low"] == pytest.approx(13.1e6), tiers
-        got = O.tune_cluster({"n1": n1, "n2": n2}, controls=("demote",), limits=limits)
-        assert decision(got)["outcome"] == "no policy fits", tiers
+        members = {"n1": n1, "n2": n2}
+        assert O.cluster_reads(O.cluster(members), cut)[O.CLUSTER][
+            "value"
+        ] == pytest.approx(26.2e6)
+        # The second store has no SSD counters. A configured budget cannot be verified.
+        got = O.tune_cluster(members, controls=("demote",), facts={BUDGET: 8})
+        assert decision(got)["outcome"] == "not enough evidence", tiers
         assert got["values"] == {} and got["tables"] == {}, tiers
     # a normal profile and a sparse one: every form of the same tiers reads the same
     for sparse in (False, True):
@@ -4487,20 +3586,20 @@ def test_q2_tiers_named_twice_or_out_of_order_are_refused():
     for tiers in (("DRAM", "DRAM"), ("SSD", "DRAM")):
         members = capable("absent", tiers=tiers)
         assert not members["n2"]["usable"] and "tiers" in members["n2"]["why"], tiers
-        got = O.tune_cluster(members, controls=("demote",), limits=per_drive(["n1"], 8))
+        got = O.tune_cluster(members, controls=("demote",), facts={BUDGET: 8})
         assert decision(got)["outcome"] != "chosen", tiers
         assert got["values"] == {} and got["tables"] == {}, tiers
     # controls: one tier, and two
     got = O.tune_cluster(
         capable("absent", tiers=("DRAM",)),
         controls=("demote",),
-        limits=per_drive(["n1"], 8),
+        facts={BUDGET: 9.0},
     )
     assert decision(got)["outcome"] == "no policy fits" and got["tables"] == {}
     got = O.tune_cluster(
         capable("absent", tiers=("DRAM", "SSD")),
         controls=("demote",),
-        limits=per_drive(["n1"], 8),
+        facts={BUDGET: 9.0},
     )
     assert (
         got["values"] == {f"{B}.demote": False} and rule_on_n2(got)["demote"] is False

@@ -217,7 +217,7 @@ def ssd_credit(samples, lowest, seconds, rate, moved) -> tuple:
     """Return a savings estimator, its uncertainty and the measured move write rate.
 
     Only complete, monotone counters can justify a lower bound on savings.
-    Missing counters or failed moves still permit an estimate for scoring.
+    An inferred saving may inform the projection but cannot certify the budget.
     """
 
     def over_profile(name, **labels):
@@ -288,7 +288,7 @@ def pressure(part: Sequence[Mapping], media: Sequence[str]) -> dict:
     counters must also show that the store lost keys to make room.
     """
 
-    def fill(s, tier):
+    def at_mark(s, tier):
         used = _page_value(
             s["page"],
             catalog.series("mori_umbp_client_capacity_used_bytes", tier=tier),
@@ -297,7 +297,10 @@ def pressure(part: Sequence[Mapping], media: Sequence[str]) -> dict:
             s["page"],
             catalog.series("mori_umbp_client_capacity_total_bytes", tier=tier),
         )
-        return None if used is None or not cap else used / cap
+        if not cap or used is None or not 0 <= used <= cap:
+            return None
+        low = (state.marks(s["state"]).get(tier) or (None, 0.9))[1]
+        return used / cap >= low - 0.01
 
     def moved(samples, name, **labels):
         key = catalog.series(name, **labels)
@@ -352,11 +355,6 @@ def pressure(part: Sequence[Mapping], media: Sequence[str]) -> dict:
                 return float("inf")  # not told: nothing can be told apart from a move
             keys += math.ceil((1 - low) * cap / size - 1e-9)
         return keys
-
-    def at_mark(s, tier):
-        used = fill(s, tier)
-        low = (state.marks(s["state"]).get(tier) or (None, 0.9))[1]
-        return None if used is None else used >= low - 0.01
 
     if len(media) > 1:
         at = [at_mark(s, media[-1]) for s in part]

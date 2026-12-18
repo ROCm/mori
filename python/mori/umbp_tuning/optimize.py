@@ -19,35 +19,12 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Choose one complete rule table across all objectives and resource limits.
+"""Recommend the pool rules with the most estimated cache reads in MB/s.
 
-    profile -> snapshot() -> actions()   one action per class, including no change
-    metrics(cluster)                     reads, ssd_writes and tier fill estimates
-    decide(actions, metrics, objectives, limits) -> one policy and its rationale
-
-This opt-in API leaves autotune.tune() unchanged. Each candidate is scored as
-a whole. It must meet every limit at the conservative end of its estimate
-before its objective score can win.
-
-Records (plain dicts):
-  estimate   {"value", "low", "high", "why"}: value None = not known (`why` says so); low and
-             high are the ends it lies between; "note" = what it leaves out. Finite numbers
-             with low <= value <= high, both ends told, or it is taken as not known.
-             "proxy": why the figure stands in for the quantity and bounds nothing: it
-             scores an objective, and a limit on it is unresolved.
-             "open_high": why the quantity may be over `high` by what is not counted:
-             "at most" is then not met and "at least" not refuted
-  metric     {"name", "unit", "horizon", "estimate": settings -> {scope: estimate}}
-  objective  {"metric", "scope", "more": bool, "scale", "weight"}: points = weight * (+-value) / scale
-  limit      {"metric", "scope", "at_most" | "at_least", "unit"}: a bound in the metric's unit,
-             which the limit has to name
-  action     {"name", "choices": [{"settings": {...}, "size": n}, ...]}: one choice is taken,
-             whatever stores it applies to; {} is "as it is". "withheld": why choices were
-             not offered for want of evidence (then "no policy fits" cannot be said)
-  scope      any hashable: ("node", n), ("device", d), ("cluster", "")
-
-A new goal or a new limit is a metric record and an objective or limit record from the caller:
-nothing below decide() or in the candidates changes for it.
+Each policy combines one choice per class. Score it by the reads it retains
+plus those it can recover with freed space. When the operator sets a daily
+SSD write budget, every drive's upper estimate must fit before a policy can
+win. Only the caller can apply a recommendation.
 """
 
 from __future__ import annotations
@@ -55,7 +32,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
-from typing import Callable, Mapping, Sequence
+from typing import Mapping, Sequence
 
 from . import _optimizer_profile as profile
 from . import autotune, catalog, rules, state, writes
@@ -88,7 +65,8 @@ REGAIN = (
 # plus the seconds it says are left, on the clock their samples share, within this many
 # seconds. (The samples' times are taken to be on one clock: unix time.)
 DAY_SLACK_S = 5.0
-BYTES, BYTES_PER_S, SHARE = "bytes", "bytes/s", "share of capacity"
+MB = 1_000_000
+TB = 1_000_000_000_000
 
 
 # ----------------------------------------------------------------------------------- the decision
@@ -112,74 +90,15 @@ def est(
     return out
 
 
-def decide(
-    actions: Sequence[Mapping],
-    metrics: Sequence[Mapping],
-    objectives: Sequence[Mapping],
-    limits: Sequence[Mapping] = (),
-    most: int = MOST,
-) -> dict:
-    """The complete policy (one choice per action) that fits every limit and scores highest,
-    and why: {"outcome", "settings", "choices", "score", "metrics", "limits", "gaps",
-    "limiting", "nearest", "together", "search", "text"}.
-
-    outcome  "chosen" (settings {} = as it is); "no policy fits" (every policy was tried and
-             each is over a limit); "not enough evidence" (no policy is known to fit, or the
-             objectives are not known for the policy in force, or none fits and choices were
-             withheld for want of evidence); "search ended" (a bounded
-             search found none that fits: others may); "cannot be asked" (a metric that is not
-             there, a unit that is not the metric's)
-    A limit is met only where the estimate's conservative end is within the bound at the
-    limit's scope; a policy is refuted only where the favourable end is beyond it. The two
-    comparisons are exact: no bound is met or refuted by being near. An estimate that cannot
-    be (_sound) is not known. Scores
-    equal to 12 digits: the policy in force, then fewer settings changed, then the milder
-    ones (the choices' `size`), then the settings' own text. The order of any input changes
-    nothing."""
-    why = _asked(actions, metrics, objectives, limits, most)
-    if why is not None:
-        return _stop(why)
-    known = {m["name"]: m for m in metrics}
-    if len(known) != len(metrics):
-        names = [m["name"] for m in metrics]
-        twice = sorted({n for n in names if names.count(n) > 1})
-        return _stop(
-            f"two metrics are named {', '.join(twice)}: one would hide the other, "
-            "nothing is decided"
-        )
-    for x in (*objectives, *limits):
-        m = known.get(x["metric"])
-        if m is None:
-            return _stop(f"no metric {x['metric']!r} to judge by: nothing is decided")
-        if x.get("unit", m["unit"]) != m["unit"]:
-            return _stop(
-                f"{x['metric']} is in {m['unit']} and was asked for in {x['unit']}: "
-                "nothing is decided"
-            )
-    for lim in limits:
-        if ("at_most" in lim) == ("at_least" in lim):
-            return _stop(
-                f"a limit on {lim['metric']} needs one bound: nothing is decided"
-            )
-        bound = lim["at_most"] if "at_most" in lim else lim["at_least"]
-        if (
-            isinstance(bound, bool)
-            or not isinstance(bound, (int, float))
-            or not math.isfinite(bound)
-        ):
-            return _stop(
-                f"the bound {bound!r} on {lim['metric']} is no number: nothing is decided"
-            )
-    acts = sorted(
-        ({"name": a["name"], "choices": _choices(a)} for a in actions),
-        key=lambda a: a["name"],
-    )
-    withheld = sorted(
-        f"{a['name']}: no choice is offered: {a['withheld']}"
-        for a in actions
-        if a.get("withheld")
-    )
-    used = sorted({x["metric"] for x in (*objectives, *limits)})
+def _decide(clu: Mapping, controls: Sequence[str], budget, most: int) -> dict:
+    """Choose the highest predicted cache read rate that fits every SSD budget."""
+    if isinstance(most, bool) or not isinstance(most, int) or most < 1:
+        return _stop(f"`most` is {most!r}, expected a positive integer")
+    acts = shared_actions(clu, controls)
+    withheld = [f"{a['name']}: {a['withheld']}" for a in acts if a.get("withheld")]
+    # The empty choice sorts first, so the all-zero index is the current policy.
+    for action in acts:
+        action["choices"].sort(key=lambda choice: _text(choice["settings"]))
     judged: dict = {}
 
     def judge(picked: tuple) -> dict:
@@ -187,24 +106,28 @@ def decide(
             settings: dict = {}
             for a, i in zip(acts, picked):
                 settings.update(a["choices"][i]["settings"])
-            told = {n: _told(known[n]["estimate"](settings)) for n in used}
-            checks = [
-                _check(lim, told[lim["metric"]].get(lim["scope"])) for lim in limits
-            ]
-            points = [_points(o, told[o["metric"]].get(o["scope"])) for o in objectives]
+            rates = cluster_reads(clu, settings)
+            rate = rates[CLUSTER]["value"]
+            checks = []
+            if budget is not None:
+                writes = device_writes(clu, settings)
+                checks = [
+                    _check_budget(scope, estimate, budget)
+                    for scope, estimate in writes.items()
+                    if scope != CLUSTER
+                ]
             verdicts = {c["verdict"] for c in checks}
             judged[picked] = {
                 "picked": picked,
                 "settings": settings,
-                "told": told,
+                "reads": rates,
                 "checks": checks,
-                "points": points,
                 "fits": (
                     "no"
                     if "over" in verdicts
                     else "unresolved" if "unresolved" in verdicts else "yes"
                 ),
-                "score": None if None in points else _sum(points),
+                "score": rate / MB if rate is not None else None,
                 "size": sum(a["choices"][i]["size"] for a, i in zip(acts, picked)),
                 "beyond": sum(c["beyond"] for c in checks),
             }
@@ -247,9 +170,6 @@ def decide(
     return _explain(
         outcome,
         acts,
-        known,
-        objectives,
-        limits,
         now,
         best,
         top if top is not best else None,
@@ -260,223 +180,54 @@ def decide(
     )
 
 
-def _asked(actions, metrics, objectives, limits, most):
-    """Why a request cannot be judged at all, or None: a record that lacks a field, or holds
-    what cannot be one (a scale of 0, a size that is no count, two actions of one name).
-    """
-    number = profile.real
-    if isinstance(most, bool) or not isinstance(most, int) or most < 1:
-        return (
-            f"`most` is {most!r}, not a whole number of 1 or more: nothing is decided"
-        )
-    for m in metrics:
-        if (
-            not isinstance(m, Mapping)
-            or m.get("name") is None
-            or "unit" not in m
-            or not callable(m.get("estimate"))
-        ):
-            return (
-                "a metric needs a name, a unit and a function that estimates: nothing is "
-                "decided"
-            )
-    for kind, records in (("an objective", objectives), ("a limit", limits)):
-        for x in records:
-            if not isinstance(x, Mapping) or "metric" not in x or "scope" not in x:
-                return f"{kind} needs a metric and a scope: nothing is decided"
-            try:
-                hash(x["scope"])
-                hash(x["metric"])
-            except TypeError:
-                return (
-                    f"the scope {x['scope']!r} of {kind} on {x['metric']!r} cannot be "
-                    "looked up: nothing is decided"
-                )
-    for o in objectives:
-        scale, weight = o.get("scale", 1.0), o.get("weight", 1.0)
-        if not number(scale) or scale <= 0:
-            return (
-                f"the scale {scale!r} of the objective on {o['metric']} is no number above "
-                "0: nothing is decided"
-            )
-        if not number(weight):
-            return (
-                f"the weight {weight!r} of the objective on {o['metric']} is no finite "
-                "number: nothing is decided"
-            )
-    for lim in limits:
-        if "unit" not in lim:
-            return f"the limit on {lim['metric']} names no unit: nothing is decided"
-    names = []
-    for a in actions:
-        if (
-            not isinstance(a, Mapping)
-            or a.get("name") is None
-            or not isinstance(a.get("choices"), (list, tuple))
-            or not all(isinstance(c, Mapping) for c in a["choices"])
-        ):
-            return "an action needs a name and a list of choices: nothing is decided"
-        names.append(a["name"])
-        for c in a["choices"]:
-            if "settings" not in c:
-                continue
-            size = c.get("size", 1)
-            if not isinstance(c["settings"], Mapping) or not number(size) or size < 0:
-                return (
-                    f"a choice of {a['name']} has settings that are no mapping or a size "
-                    f"({size!r}) that is no count: nothing is decided"
-                )
-    twice = sorted({n for n in names if names.count(n) > 1}, key=str)
-    if twice:
-        return (
-            f"two actions are named {', '.join(map(str, twice))}: one would hide the other, "
-            "nothing is decided"
-        )
-    return None
-
-
-def _told(answer) -> dict:
-    """What a metric answered for one policy, each scope's estimate as one that can be used
-    (_sound). An answer that maps no scopes tells nothing."""
-    if not isinstance(answer, Mapping):
-        return {}
-    return {scope: _sound(e) for scope, e in answer.items()}
-
-
-def _sound(e) -> dict:
-    """An estimate as it can be used: itself, or one that is not known and says why. It is
-    not known where it is no estimate at all, where it does not tell both of its ends (an
-    end that is left out is not the value: "7, at least 6" says nothing of how high), where
-    an end or the value is no finite number, where the ends are out of order or the value
-    is outside them: a limit is not met, and a policy not scored, by a figure that cannot
-    be. est() tells both ends."""
-    if not isinstance(e, Mapping) or "value" not in e:
-        return est(None, why=f"what the metric told ({e!r}) is no estimate")
-    if e["value"] is None:
-        return {
-            **e,
-            "low": None,
-            "high": None,
-            "why": e.get("why") or "not known, and no reason was told",
-        }
-    value, low, high = e["value"], e.get("low"), e.get("high")
-    if low is None or high is None:
-        return est(
-            None,
-            why=f"the estimate tells {value!r} and not both of its ends (low {low!r}, "
-            f"high {high!r})",
-        )
-    if not all(map(profile.real, (value, low, high))):
-        return est(
-            None,
-            why=f"the estimate is no finite number ({value!r}, between {low!r} and "
-            f"{high!r})",
-        )
-    if not low <= value <= high:
-        return est(
-            None,
-            why=f"the estimate's ends are out of order ({value!r} is not between {low!r} "
-            f"and {high!r})",
-        )
-    return {**e, "low": low, "high": high, "why": e.get("why")}
-
-
-def _sum(points):
-    """The sum of the objectives' points, the same in whatever order they come (an exact sum,
-    rounded once); None where it is no finite number."""
-    try:
-        total = math.fsum(points)
-    except (OverflowError, ValueError):
-        return None
-    return total if math.isfinite(total) else None
-
-
-def _choices(action: Mapping) -> list:
-    """An action's choices in one order whatever order they came in, "as it is" first, each
-    {"settings", "size"}; a bare settings mapping is a choice of size 1."""
-    seen = {"": {"settings": {}, "size": 0}}
-    for c in action["choices"]:
-        c = c if "settings" in c else {"settings": dict(c), "size": 1 if c else 0}
-        if c["settings"]:
-            seen.setdefault(
-                _text(c["settings"]),
-                {"settings": dict(c["settings"]), "size": c.get("size", 1)},
-            )
-    return [seen[k] for k in sorted(seen)]
+def _validated(estimate):
+    """Unknown or inconsistent values cannot win a comparison or certify a budget."""
+    if estimate["value"] is None:
+        return estimate
+    low, value, high = (estimate[key] for key in ("low", "value", "high"))
+    if not all(map(profile.real, (low, value, high))) or not 0 <= low <= value <= high:
+        return est(None, why=f"invalid estimate {value!r} in [{low!r}, {high!r}]")
+    return estimate
 
 
 def _text(settings: Mapping) -> str:
     return ";".join(f"{k}={settings[k]!r}" for k in sorted(settings))
 
 
-def _check(limit: Mapping, e) -> dict:
-    """A limit against an estimate at its scope: "within" (the conservative end is), "over"
-    (the favourable end is not), "unresolved" (between them, or not known). `beyond`: how far
-    the conservative end is past the bound, in bounds (0 where it is within)."""
-    most = "at_most" in limit
-    bound = limit["at_most"] if most else limit["at_least"]
-    out = {"metric": limit["metric"], "scope": limit["scope"], "bound": bound}
-    out["kind"] = "at most" if most else "at least"
-    if e is None or e["value"] is None or e["low"] is None or e["high"] is None:
-        why = "the metric tells nothing at this scope" if e is None else e["why"]
+def _check_budget(scope, estimate, budget):
+    """A drive passes only when its upper projection is within budget, in bytes."""
+    result = {
+        "metric": "ssd_writes",
+        "scope": scope,
+        "kind": "at most",
+        "bound": budget,
+        "estimate": estimate,
+    }
+    if estimate["value"] is None:
         return {
-            **out,
+            **result,
             "verdict": "unresolved",
-            "why": why,
+            "why": estimate["why"],
             "beyond": 1.0,
-            "estimate": e,
         }
-    if e.get("proxy"):
-        # A figure that stands in for the quantity (keys x a mean size for bytes read): it
-        # is no measure of it, and neither meets a bound nor refutes one.
-        past = (e["high"] - bound) if most else (bound - e["low"])
-        return {
-            **out,
-            "verdict": "unresolved",
-            "why": f"{e['proxy']}: it supports no bound",
-            "beyond": max(0.0, past) / max(abs(bound), 1e-300),
-            "estimate": e,
-        }
-    worst, kind = (e["high"], e["low"]) if most else (e["low"], e["high"])
-    # Compared as they stand, with no room either way: a bound one byte under the
-    # conservative end is not met, and one a byte past the favourable end is refuted.
-    past = (worst - bound) if most else (bound - worst)
-    met = worst <= bound if most else worst >= bound
-    refuted = kind > bound if most else kind < bound
-    opened = e.get("open_high")
-    if opened and most:
-        met = (
-            False  # more may be there than the high end counts: a cap is not met by it
-        )
-    elif opened:
-        refuted = False  # ... and a floor is not refuted by it
-    verdict = "within" if met else "over" if refuted else "unresolved"
+    slack = budget - estimate["high"]
+    if slack >= 0:
+        verdict = "within"
+    elif estimate["low"] > budget:
+        verdict = "over"
+    else:
+        verdict = "unresolved"
     return {
-        **out,
+        **result,
         "verdict": verdict,
-        "slack": -past,
+        "slack": slack,
         "why": (
-            (
-                opened
-                or e.get("note")
-                or "the bound lies between the estimate's two ends"
-            )
+            (estimate.get("note") or "the projection spans the SSD write budget")
             if verdict == "unresolved"
             else None
         ),
-        "beyond": max(0.0, past) / max(abs(bound), 1e-300),
-        "estimate": e,
+        "beyond": max(0.0, -slack) / max(budget, 1),
     }
-
-
-def _points(objective: Mapping, e):
-    if e is None or e["value"] is None:
-        return None
-    sign = 1.0 if objective.get("more", True) else -1.0
-    points = (
-        objective.get("weight", 1.0) * sign * e["value"] / objective.get("scale", 1.0)
-    )
-    return points if math.isfinite(points) else None
 
 
 def _beam(acts, judge, most) -> None:
@@ -549,9 +300,6 @@ def _stop(why: str) -> dict:
 def _explain(
     outcome,
     acts,
-    known,
-    objectives,
-    limits,
     now,
     best,
     top,
@@ -560,8 +308,7 @@ def _explain(
     search,
     withheld,
 ):
-    """decide()'s result: what is in force and what is chosen, metric by metric and limit by
-    limit, what is not known, and which limit at which scope kept a better score out."""
+    """Explain the selected read rate and any drive that excluded a higher score."""
     chosen = best or now
 
     def changed(j):
@@ -571,20 +318,13 @@ def _explain(
             if i
         }
 
-    rows = []
-    for k, o in enumerate(objectives):
-        m = known[o["metric"]]
-        rows.append(
-            {
-                "metric": o["metric"],
-                "scope": o["scope"],
-                "unit": m["unit"],
-                "horizon": m.get("horizon"),
-                "now": now["told"][o["metric"]].get(o["scope"]),
-                "chosen": chosen["told"][o["metric"]].get(o["scope"]),
-                "points": {"now": now["points"][k], "chosen": chosen["points"][k]},
-            }
-        )
+    reads_row = {
+        "metric": "reads",
+        "scope": CLUSTER,
+        "unit": "bytes/s",
+        "now": now["reads"][CLUSTER],
+        "chosen": chosen["reads"][CLUSTER],
+    }
     checks = [
         {
             **{k: a[k] for k in ("metric", "scope", "bound", "kind")},
@@ -595,12 +335,14 @@ def _explain(
     ]
     gaps = list(withheld)
     for j in (now, chosen):
-        for name in sorted(j["told"]):
-            for scope in sorted(j["told"][name], key=repr):
-                e = j["told"][name][scope]
-                for what in (e.get("why"), e.get("note")):
-                    if what and f"{name} at {_at(scope)}: {what}" not in gaps:
-                        gaps.append(f"{name} at {_at(scope)}: {what}")
+        estimates = [("reads", scope, e) for scope, e in j["reads"].items()]
+        estimates.extend(("ssd_writes", c["scope"], c["estimate"]) for c in j["checks"])
+        for name, scope, e in estimates:
+            for what in (e.get("why"), e.get("note"), e.get("proxy")):
+                if what:
+                    detail = f"{name} at {_at(scope)}: {what}"
+                    if detail not in gaps:
+                        gaps.append(detail)
     limiting = (
         [
             {
@@ -616,24 +358,12 @@ def _explain(
         else []
     )
     text = [_said(outcome, now, best, search)]
-    for r in rows:
-        a, b = r["now"], r["chosen"]
-        if (
-            a is not None
-            and a["value"] is not None
-            and b is not None
-            and b["value"] is not None
-        ):
-            text.append(
-                f"{r['metric']} at {_at(r['scope'])}: {a['value']:.6g} now, {b['value']:.6g} "
-                f"chosen ({r['unit']}"
-                + (
-                    f"; between {b['low']:.6g} and {b['high']:.6g}"
-                    if b["low"] != b["high"]
-                    else ""
-                )
-                + f"), {r['points']['chosen'] - r['points']['now']:+.6g} points"
-            )
+    if best is not None:
+        chosen_rate = reads_row["chosen"]
+        text.append(
+            f"Cache reads: {chosen_rate['retained']/MB:.6g} retained + "
+            f"{chosen_rate['recovered']/MB:.6g} recovered = {best['score']:.6g} MB/s"
+        )
     for c in checks:
         b = c["chosen"]
         text.append(
@@ -660,7 +390,7 @@ def _explain(
             "now": now["score"],
             "chosen": best["score"] if best is not None else None,
         },
-        "metrics": rows,
+        "metrics": [reads_row],
         "limits": checks,
         "gaps": gaps,
         "limiting": limiting,
@@ -695,7 +425,7 @@ def _said(outcome, now, best, search) -> str:
             f"chosen: {what} (score {now['score']:.6g} -> {best['score']:.6g}; {tried})"
         )
     return {
-        "no policy fits": f"no policy fits the limits ({tried}): nothing is changed",
+        "no policy fits": f"no policy fits the SSD write budget ({tried}): nothing is changed",
         "not enough evidence": f"not enough evidence to choose ({tried}): nothing is changed",
         "search ended": f"the search found no policy that fits ({tried}); others may: nothing is changed",
     }[outcome]
@@ -715,7 +445,7 @@ def snapshot(
 ) -> dict:
     """What one store's profile tells, for the estimates below: its classes (what each read
     back by idle time and by tier, held by tier, put, moved down, its rule in force, why it
-    may not be touched), its tiers (capacity, fill, whether the tier is short of room), how
+    may not be touched), each tier's holdings and pressure, how
     long a key stays, projected daily SSD writes, the estimated savings from
     changing a rule, and the store's revision. {"usable": False, "why"} where
     nothing can be read from the samples: fewer than two, a sample with no state or no page,
@@ -751,7 +481,7 @@ def snapshot(
     one metric with one complete set of labels, the store publishes one a backend, and a
     sum with a member that is lost, lower or told twice at an end of an interval is not
     known: the drive's writes (`account_why`), what a cut is credited with (`credit_why`,
-    the intervals' gaps), whether a tier is short of room, a tier's fill.
+    the intervals' gaps), whether a tier is short of room.
     `put` and `moved` are of every class the states tell, whatever it holds and whether or
     not it has a choice: a class with no key at either sample still writes (`others`).
     `certain`: what stopping the moves of some classes saves for certain, interval by
@@ -1222,13 +952,7 @@ def snapshot(
     def torn(name, **labels):
         return next((w for w in _torn(pages, name, **labels) if w), None)
 
-    # whether a tier is short of room rests on every tier's evictions, what the pass took
-    # and the fills
-    filled = {
-        t: torn("mori_umbp_client_capacity_total_bytes", tier=t)
-        or torn("mori_umbp_client_capacity_used_bytes", tier=t)
-        for t in media
-    }
+    # Watermarks and evictions determine whether extra space can recover reads.
     room_why = (
         next(
             (
@@ -1243,44 +967,15 @@ def snapshot(
             None,
         )
         or torn("mori_umbp_client_local_evict_total", event="key")
-        or next((w for w in filled.values() if w), None)
+        or any(
+            torn(f"mori_umbp_client_capacity_{field}_bytes", tier=t)
+            for t in media
+            for field in ("total", "used")
+        )
     )
     levels = {}
     for t in media:
-        cap = autotune._page_value(
-            last["page"],
-            catalog.series("mori_umbp_client_capacity_total_bytes", tier=t),
-        )
-        used = autotune._page_value(
-            last["page"],
-            catalog.series("mori_umbp_client_capacity_used_bytes", tier=t),
-        )
-        # a gauge that cannot be (used bytes under zero or over the capacity, no capacity)
-        # tells no fill; nor do gauges whose series are not the same on every page
-        told_fill = (
-            profile.real(cap)
-            and cap > 0
-            and profile.real(used)
-            and 0 <= used <= cap
-            and not filled[t]
-        )
         levels[t] = {
-            "capacity": cap,
-            "fill": used / cap if told_fill else None,
-            "fill_why": (
-                None
-                if told_fill
-                else (
-                    f"the page does not tell tier {t}'s fill"
-                    if used is None or cap is None
-                    else (
-                        f"{filled[t]}: tier {t}'s fill is of a sum that is not whole"
-                        if filled[t]
-                        else f"tier {t}'s used bytes ({used!r}) of its capacity "
-                        f"({cap!r}) on the page cannot be"
-                    )
-                )
-            ),
             "held": sum(x["held"].get(t, 0.0) for x in classes.values()),
             "short": None if room_why else pressure[t],
         }
@@ -2273,7 +1968,7 @@ def actions(snap: Mapping, controls: Sequence[str] = CONTROLS) -> list:
 def _effect(snap: Mapping, settings: Mapping) -> dict:
     """What a complete policy does on one store, class by class, from the profile: the reads
     each class keeps, the bytes freed in each tier, the moves to the lowest tier that stop, the
-    bytes no longer put. `freed_sure` and `stopped_sure` are the part that is certain: a class
+    bytes no longer put. `stopped_sure` counts only moves prevented by a class
     that is no longer in a tier at all (admit off, demote off). What retain_s and a weight
     free or keep from moving down rests on how long each key has been idle when the tier
     gives it up, which no profile tells: `inferred` names those. `unknown`: why nothing can
@@ -2287,13 +1982,12 @@ def _effect(snap: Mapping, settings: Mapping) -> dict:
     out = {
         "reads": 0.0,
         "freed": {t: 0.0 for t in media},
-        "freed_sure": {t: 0.0 for t in media},
         "stopped": 0.0,
         "stopped_sure": 0.0,
         "declined": 0.0,
         "inferred": [],
     }
-    out.update(unknown=None, kept=set(), touched=[], by_class={})
+    out.update(unknown=None, kept=set())
     out.update(no_reads=snap["reads_why"], stops=[], stops_sure=[], no_put=False)
     out.update(reads_low=0.0, reads_high=0.0)
     # A class the last state does not tell, and an earlier one did: what it holds, reads and
@@ -2319,7 +2013,6 @@ def _effect(snap: Mapping, settings: Mapping) -> dict:
             out["reads"] += whole
             out["reads_low"] += whole
             out["reads_high"] += whole
-            out["by_class"][c] = whole
             out["kept"].add(c)
             continue
         split = False  # the cut by idle time keeps some of its accesses and not others
@@ -2344,13 +2037,11 @@ def _effect(snap: Mapping, settings: Mapping) -> dict:
                 "known"
             )
             continue
-        out["touched"].append(c)
         freed = {t: 0.0 for t in media}
-        sure = {t: 0.0 for t in media}
         stops = stops_sure = False
         if not new["admit"]:
             reads, freed, stops = [], dict(x["held"]), True
-            sure, stops_sure = dict(x["held"]), True
+            stops_sure = True
             out["declined"] += x["put"] or 0.0
             out["no_put"] = out["no_put"] or x["put"] is None
         else:
@@ -2422,7 +2113,7 @@ def _effect(snap: Mapping, settings: Mapping) -> dict:
                     reads[i] -= take
                     lost -= take
                 freed[lowest], stops = x["held"].get(lowest, 0.0), True
-                sure[lowest], stops_sure = freed[lowest], True
+                stops_sure = True
             if new["weight"] > old["weight"]:
                 freed[top] = max(
                     freed[top],
@@ -2440,10 +2131,8 @@ def _effect(snap: Mapping, settings: Mapping) -> dict:
         out["reads"] += kept_reads
         out["reads_low"] += min(low, kept_reads)
         out["reads_high"] += max(high, kept_reads)
-        out["by_class"][c] = kept_reads
         for t in media:
             out["freed"][t] += min(freed.get(t, 0.0), x["held"].get(t, 0.0))
-            out["freed_sure"][t] += min(sure.get(t, 0.0), x["held"].get(t, 0.0))
         if stops and old["demote"]:
             out["stops"].append(c)
             out["stopped"] += x["moved"] or 0.0
@@ -2453,30 +2142,19 @@ def _effect(snap: Mapping, settings: Mapping) -> dict:
     return out
 
 
-def class_reads(snap: Mapping, settings: Mapping):
-    """{class: bytes a second of its own reads that a complete policy keeps}, or None where
-    that is not known: what a caller's own metric of the value of reads is built from.
-    Bytes read where the store tells them (snapshot's `measured`), every class that reads
-    among them; else the proxy snapshot's `reads_proxy` names, which bounds nothing.
-    """
-    if not snap.get("usable"):
-        return None
-    eff = _effect(snap, settings)
-    return None if eff["unknown"] or eff["no_reads"] else dict(eff["by_class"])
-
-
 def _between(per_bucket, edges, a, b) -> tuple:
-    """(value, low, high) of what `per_bucket` holds at idle times in (a, b]. Nothing in it is
-    under `a`. A bucket cut by `b` counts by the share of it under `b` on the log scale its
-    edges are cut on, not at all in `low`, whole in `high`."""
-    value = low = high = 0.0
+    """Estimate recovered bytes/s in (a, b] and the total in the reached buckets.
+
+    Split a partially reached bucket on the log scale of the idle histogram.
+    """
+    value = high = 0.0
     for i, v in enumerate(per_bucket):
         under = max(a, edges[i - 1] if i else 0.0)
         over = edges[min(i, len(edges) - 1)]
         if v <= 0 or b <= under or over <= under:
             continue
         if b >= over:
-            value, low, high = value + v, low + v, high + v
+            value, high = value + v, high + v
         else:
             part = (
                 math.log(b / under) / math.log(over / under)
@@ -2484,16 +2162,15 @@ def _between(per_bucket, edges, a, b) -> tuple:
                 else (b - under) / (over - under)
             )
             value, high = value + v * part, high + v
-    return value, low, high
+    return value, high
 
 
 def reads(snap: Mapping, settings: Mapping) -> dict:
     """Bytes a second read back from the cache under a complete policy (the bytes the store
     says were read; a proxy where it does not say, marked as one): what each class's rule
     keeps of its own reads, and, where the lowest tier is short of room, what the keys asked
-    for again after a drop bring back when the freed space lets keys stay longer. The low end
-    counts only what is freed for certain, and of that only the idle buckets wholly reached.
-    A proxy for work avoided, not a measure of it: every byte read counts the same."""
+    for again after a drop bring back when the freed space lets keys stay longer.
+    The low estimate excludes all modeled recovery."""
     if not snap.get("usable"):
         return est(None, why=snap.get("why"))
     eff = _effect(snap, settings)
@@ -2505,7 +2182,7 @@ def reads(snap: Mapping, settings: Mapping) -> dict:
     top, lowest = media[0], media[-1]
     freed, level = eff["freed"][lowest], snap["tiers"][lowest]
     notes = []
-    back = (0.0, 0.0, 0.0)
+    recovered = high = 0.0
     if freed > 0 or eff["declined"] > 0 or eff["no_put"]:
         if level["short"] is None:
             notes.append(
@@ -2545,11 +2222,7 @@ def reads(snap: Mapping, settings: Mapping) -> dict:
                 )
                 return longer + (first if lowest != top else 0.0)
 
-            value, _, high = _between(gone, snap["edges"], was, reach(freed))
-            low = _between(gone, snap["edges"], was, reach(eff["freed_sure"][lowest]))[
-                1
-            ]
-            back = (value, low, high)
+            recovered, high = _between(gone, snap["edges"], was, reach(freed))
             notes += eff["inferred"]
             notes.append(
                 "only chain classes count the keys asked for again after a drop: what freed "
@@ -2561,14 +2234,15 @@ def reads(snap: Mapping, settings: Mapping) -> dict:
     # that are kept, with nothing of it.
     # Moves that stop leave room there as well, whatever the class held at the samples.
     freeing = freed > 0 or eff["declined"] > 0 or eff["no_put"] or bool(eff["stops"])
-    return est(
-        eff["reads"] + back[0],
+    estimate = est(
+        eff["reads"] + recovered,
         eff["reads_low"],
-        eff["reads_high"] + back[2],
+        eff["reads_high"] + high,
         note="; ".join(notes) or None,
         proxy=snap["reads_proxy"],  # no bound either way where the reads are a proxy
         open_high=REGAIN if freeing and level["short"] is not False else None,
     )
+    return {**estimate, "retained": eff["reads"], "recovered": recovered}
 
 
 def ssd_writes(
@@ -2651,33 +2325,6 @@ def ssd_writes(
         a["prior"] + a["high"] + max(0.0, a["future"] - least) * (a["left"] + later),
         note="; ".join(notes) or None,
     )
-
-
-def fill(snap: Mapping, settings: Mapping, tier: str) -> dict:
-    """The share of a tier's capacity in use under a complete policy. Where the tier is short
-    of room the others take what is freed: it stays as full as it is, and only the low end
-    counts the freed bytes. Where it has room, the high end counts only what leaves it for
-    certain."""
-    if not snap.get("usable"):
-        return est(None, why=snap.get("why"))
-    eff = _effect(snap, settings)
-    if eff["unknown"]:
-        return est(None, why=eff["unknown"])
-    level = snap["tiers"].get(tier)
-    if level is None or level["fill"] is None:
-        return est(
-            None,
-            why=(level or {}).get("fill_why")
-            or f"the page does not tell tier {tier}'s fill",
-        )
-    less = max(0.0, level["fill"] - eff["freed"][tier] / level["capacity"])
-    sure = max(0.0, level["fill"] - eff["freed_sure"][tier] / level["capacity"])
-    notes = list(eff["inferred"]) if sure > less else []
-    if level["short"] is False:
-        return est(less, less, sure, note="; ".join(notes) or None)
-    if level["short"] is None:
-        notes.append(f"whether tier {tier} is short of room is not known")
-    return est(level["fill"], less, level["fill"], note="; ".join(notes) or None)
 
 
 # -------------------------------------------------------------------------- one store, or several
@@ -2910,81 +2557,34 @@ def together(parts: Sequence[Mapping]) -> dict:
     )
 
 
-def metrics(clu: Mapping) -> list:
-    """The metrics a cluster's (or one store's) snapshots support, each as one function of a
-    complete policy that tells every scope it knows:
-      reads        bytes/s read back: ("node", n) and, where every node tells, the cluster's
-      ssd_writes   bytes by the day's end: ("device", d), every store on the drive and its
-                   other writers once, and the cluster's where every drive tells
-      <tier>_fill  share of capacity: ("node", n), and the cluster's as the bytes in use over
-                   the capacity in all (a share is not summed)
-    A node whose data is missing, stale or under another policy tells nothing at its scopes
-    and leaves every sum it is part of unknown: a total is never made of the nodes that
-    answered. A drive whose stores are not told whole and once (cluster's `device_why`), or
-    whose other writers are told by half or as something that is no rate or spend, or whose
-    writers do not count the same day (DAY_SLACK_S), is unknown.
-    """
-
-    def node(n, f, settings, *more):
+def cluster_reads(clu: Mapping, settings: Mapping) -> dict:
+    """Read rates for the policy's targets. A missing target makes the sum unknown."""
+    rates = {}
+    for n in clu["names"]:
         why = clu["status"][n]
-        return (
+        rates[("node", n)] = (
             est(None, why=f"{n}: {why}")
             if why
-            else f(clu["members"][n], settings, *more)
+            else _validated(reads(clu["members"][n], settings))
         )
+    total = _validated(together(list(rates.values())))
+    if total["value"] is not None:
+        for field in ("retained", "recovered"):
+            total[field] = sum(e[field] for e in rates.values())
+    rates[CLUSTER] = total
+    return rates
 
-    def summed(f):
-        def told(settings):
-            out = {("node", n): node(n, f, settings) for n in clu["names"]}
-            out[CLUSTER] = together(list(out.values()))
-            return out
 
-        return told
+def device_writes(clu: Mapping, settings: Mapping) -> dict:
+    """Project each drive's end-of-day writes, counting its other writers once."""
 
-    def shares(tier):
-        def told(settings):
-            out = {("node", n): node(n, fill, settings, tier) for n in clu["names"]}
-            used, total = [], 0.0
-            for n in clu["names"]:
-                e = out[("node", n)]
-                if e["value"] is None:
-                    used = [e]
-                    break
-                cap = clu["members"][n]["tiers"][tier]["capacity"]
-                total += cap
-                used.append(
-                    est(
-                        e["value"] * cap,
-                        e["low"] * cap,
-                        e["high"] * cap,
-                        note=e.get("note"),
-                    )
-                )
-            all_ = together(used)
-            out[CLUSTER] = (
-                all_
-                if all_["value"] is None or not total
-                else est(
-                    all_["value"] / total,
-                    all_["low"] / total,
-                    all_["high"] / total,
-                    note=all_.get("note"),
-                )
-            )
-            return out
-
-        return told
-
-    def writer(n, settings, sooner=0.0, later=0.0):
-        """What store `n` writes to its drive: under the policy where it is one of its
-        targets, as it is where it is another store on the drive."""
-        if n in clu["status"]:
-            return node(n, ssd_writes, settings, sooner, later)
-        why = clu["others"].get(n, "no profile from it")
-        return (
-            est(None, why=f"{n}: {why}")
-            if why
-            else ssd_writes(clu["members"][n], {}, sooner, later)
+    def writer(n, sooner, later):
+        target = n in clu["status"]
+        why = clu["status"][n] if target else clu["others"].get(n, "no profile from it")
+        if why:
+            return est(None, why=f"{n}: {why}")
+        return _validated(
+            ssd_writes(clu["members"][n], settings if target else {}, sooner, later)
         )
 
     def amount(x):
@@ -2995,124 +2595,89 @@ def metrics(clu: Mapping) -> list:
             and x >= 0
         )
 
-    def writes_(settings):
-        out = {}
-        whys = clu.get("device_why", {})
-        for d, dev in sorted(clu["devices"].items()):
-            if d in whys:
-                out[("device", d)] = est(None, why=f"{d}: {whys[d]}")
-                continue
-            if not dev["stores"]:
-                # No store of the drive is told: nothing says what is written to it, nor
-                # (for its other writers' rate) how much of the day is left.
-                out[("device", d)] = est(
-                    None,
-                    why=f"{d}: no store of it is told, so what it will have taken by the "
-                    "day's end is not known",
-                )
-                continue
-            # One day for the drive: where its writers' days end at different instants, their
-            # projections are of different days and do not add up to the drive's. Within the
-            # slack they are taken for one day whose end is known only that closely: the high
-            # end of each writer's figure goes to the latest of the ends, the low end to the
-            # earliest, so that a bound is not met by the seconds the clocks disagree on.
-            ends = {
-                n: clu["members"][n]["interval"][1]
-                + clu["members"][n]["account"]["left"]
-                for n in dev["stores"]
-                if n in clu["members"]
-                and clu["members"][n].get("usable")
-                and clu["members"][n].get("account") is not None
-            }
-            if ends and max(ends.values()) - min(ends.values()) > DAY_SLACK_S:
-                first, last = min(ends, key=ends.get), max(ends, key=ends.get)
-                out[("device", d)] = est(
-                    None,
-                    why=f"{d}: its writers do not count the same day ({first}'s ends "
-                    f"{ends[last] - ends[first]:.0f} s before {last}'s)",
-                )
-                continue
-            soonest, latest = (
-                (min(ends.values()), max(ends.values())) if ends else (0.0, 0.0)
-            )
-            parts = [
-                writer(
-                    n,
-                    settings,
-                    ends[n] - soonest if n in ends else 0.0,
-                    latest - ends[n] if n in ends else 0.0,
-                )
-                for n in sorted(dev["stores"])
-            ]
-            rate, spent = dev.get("other_bytes_per_s"), dev.get("other_spent_bytes")
-            if (rate is None) != (spent is None):
-                parts.append(
-                    est(
-                        None,
-                        why=f"{d}: its other writers need their bytes so far and their rate, both",
-                    )
-                )
-            elif rate is not None and not (amount(rate) and amount(spent)):
-                parts.append(
-                    est(
-                        None,
-                        why=f"{d}: its other writers' rate {rate!r} or bytes so far {spent!r} "
-                        "cannot be",
-                    )
-                )
-            elif rate is not None and all(e["value"] is not None for e in parts):
-                # The drive's other writers. Their bytes so far are taken as told at the end
-                # of the LATEST profile among the drive's stores, and they write on to the
-                # day's end: the latest of the stores' ends for the estimate and the high
-                # end, the earliest for the low end. Where the profiles end at different
-                # times the high end also covers a spend that was read at the earliest
-                # profile's end (which of the two the caller meant is not told).
-                profile_ends = [clu["members"][n]["interval"][1] for n in dev["stores"]]
-                told_at = max(profile_ends)
-                parts.append(
-                    est(
-                        spent + rate * max(0.0, latest - told_at),
-                        spent + rate * max(0.0, soonest - told_at),
-                        spent + rate * max(0.0, latest - min(profile_ends)),
-                    )
-                )
-            out[("device", d)] = together(parts)
-        for d in sorted(set(whys) - set(clu["devices"])):
+    out = {}
+    whys = clu.get("device_why", {})
+    for d, dev in sorted(clu["devices"].items()):
+        if d in whys:
             out[("device", d)] = est(None, why=f"{d}: {whys[d]}")
-        out[CLUSTER] = together(list(out.values()))
-        return out
-
-    tiers = sorted(
-        {
-            t
-            for n in clu["names"]
-            if not clu["status"][n]
-            for t in clu["members"][n]["media"]
+            continue
+        if not dev["stores"]:
+            # No store of the drive is told: nothing says what is written to it, nor
+            # (for its other writers' rate) how much of the day is left.
+            out[("device", d)] = est(
+                None,
+                why=f"{d}: no store of it is told, so what it will have taken by the "
+                "day's end is not known",
+            )
+            continue
+        # One day for the drive: where its writers' days end at different instants, their
+        # projections are of different days and do not add up to the drive's. Within the
+        # slack they are taken for one day whose end is known only that closely: the high
+        # end of each writer's figure goes to the latest of the ends, the low end to the
+        # earliest, so that a bound is not met by the seconds the clocks disagree on.
+        ends = {
+            n: clu["members"][n]["interval"][1] + clu["members"][n]["account"]["left"]
+            for n in dev["stores"]
+            if n in clu["members"]
+            and clu["members"][n].get("usable")
+            and clu["members"][n].get("account") is not None
         }
-    )
-    return [
-        {
-            "name": "reads",
-            "unit": BYTES_PER_S,
-            "horizon": "the profile's rate",
-            "estimate": summed(reads),
-        },
-        {
-            "name": "ssd_writes",
-            "unit": BYTES,
-            "horizon": "by the day's end",
-            "estimate": writes_,
-        },
-        *(
-            {
-                "name": f"{t.lower()}_fill",
-                "unit": SHARE,
-                "horizon": "steady state",
-                "estimate": shares(t),
-            }
-            for t in tiers
-        ),
-    ]
+        if ends and max(ends.values()) - min(ends.values()) > DAY_SLACK_S:
+            first, last = min(ends, key=ends.get), max(ends, key=ends.get)
+            out[("device", d)] = est(
+                None,
+                why=f"{d}: its writers do not count the same day ({first}'s ends "
+                f"{ends[last] - ends[first]:.0f} s before {last}'s)",
+            )
+            continue
+        soonest, latest = (
+            (min(ends.values()), max(ends.values())) if ends else (0.0, 0.0)
+        )
+        parts = [
+            writer(
+                n,
+                ends[n] - soonest if n in ends else 0.0,
+                latest - ends[n] if n in ends else 0.0,
+            )
+            for n in sorted(dev["stores"])
+        ]
+        rate, spent = dev.get("other_bytes_per_s"), dev.get("other_spent_bytes")
+        if (rate is None) != (spent is None):
+            parts.append(
+                est(
+                    None,
+                    why=f"{d}: its other writers need their bytes so far and their rate, both",
+                )
+            )
+        elif rate is not None and not (amount(rate) and amount(spent)):
+            parts.append(
+                est(
+                    None,
+                    why=f"{d}: its other writers' rate {rate!r} or bytes so far {spent!r} "
+                    "cannot be",
+                )
+            )
+        elif rate is not None and all(e["value"] is not None for e in parts):
+            # The drive's other writers. Their bytes so far are taken as told at the end
+            # of the LATEST profile among the drive's stores, and they write on to the
+            # day's end: the latest of the stores' ends for the estimate and the high
+            # end, the earliest for the low end. Where the profiles end at different
+            # times the high end also covers a spend that was read at the earliest
+            # profile's end (which of the two the caller meant is not told).
+            profile_ends = [clu["members"][n]["interval"][1] for n in dev["stores"]]
+            told_at = max(profile_ends)
+            parts.append(
+                est(
+                    spent + rate * max(0.0, latest - told_at),
+                    spent + rate * max(0.0, soonest - told_at),
+                    spent + rate * max(0.0, latest - min(profile_ends)),
+                )
+            )
+        out[("device", d)] = _validated(together(parts))
+    for d in sorted(set(whys) - set(clu["devices"])):
+        out[("device", d)] = est(None, why=f"{d}: {whys[d]}")
+    out[CLUSTER] = together(list(out.values()))
+    return out
 
 
 def shared_actions(clu: Mapping, controls: Sequence[str] = CONTROLS) -> list:
@@ -3162,76 +2727,54 @@ def shared_actions(clu: Mapping, controls: Sequence[str] = CONTROLS) -> list:
 
 def tune(
     samples: Sequence[Mapping],
-    objectives: Sequence[Mapping] | None = None,
-    limits: Sequence[Mapping] | None = None,
+    *,
     chain: Sequence[str] = ("kv",),
     tiers: Sequence[str] | None = None,
     protect: Sequence[str] = (),
     facts: Mapping | None = None,
     controls: Sequence[str] = CONTROLS,
-    more_metrics: Callable | None = None,
     most: int = MOST,
     policy: str = POLICY,
 ) -> dict:
-    """Recommend a table for one store without applying it.
+    """Recommend one store's pool rules from a recorded profile, without applying them.
 
-    The result includes values, tables, explanations (why and text) and
-    groups of changes (items). The full decision is in why["decision"].
-    The default objective awards one point per MB/s read from cache. If facts
-    include umbp.ssd_write_budget_tb_per_day, the drive's daily write budget
-    is enforced alongside any explicit limits. Supply additional metrics with
-    more_metrics(cluster), which returns a sequence of metric records.
+    The score is predicted retained plus recovered cache reads in MB/s.
+    Set facts["umbp.ssd_write_budget_tb_per_day"] to require a conservative
+    end-of-day write projection within budget. Omit it to rank by reads alone.
+    See result["why"]["decision"] for both the score and the drive checks.
     """
     snap = snapshot(samples, chain, tiers, protect, facts)
     return tune_cluster(
-        {snap["name"]: snap},
-        objectives,
-        limits,
-        facts,
-        controls,
-        more_metrics,
-        most,
-        policy,
+        {snap["name"]: snap}, facts=facts, controls=controls, most=most, policy=policy
     )
 
 
 def tune_cluster(
     members: Mapping[str, Mapping],
-    objectives: Sequence[Mapping] | None = None,
-    limits: Sequence[Mapping] | None = None,
+    *,
     facts: Mapping | None = None,
     controls: Sequence[str] = CONTROLS,
-    more_metrics: Callable | None = None,
     most: int = MOST,
     policy: str = POLICY,
-    **shape,
+    expected: Sequence[str] | None = None,
+    devices: Mapping[str, Mapping] | None = None,
+    generation=None,
+    at: float | None = None,
+    stale_s: float | None = None,
 ) -> dict:
-    """tune() for stores that take one policy: `members` name -> snapshot(), `shape` as
-    cluster() takes it. One settings mapping is judged on every member; the tables are each
-    member's own, of the same values. Names among `controls` that are no control are
-    ignored, and named in why["ignored_controls"] and in a line of the text: an outcome
-    reached without a control the caller named is never told without saying so."""
-    clu = cluster(members, **shape)
-    if objectives is None:
-        objectives = [
-            {
-                "metric": "reads",
-                "scope": CLUSTER,
-                "more": True,
-                "scale": 1e6,
-                "weight": 1.0,
-            }
-        ]
-    # The operator's allowance is a limit whatever limits the caller adds: it is never
-    # replaced by them, and one that cannot be is not passed over.
-    limits = list(limits or ())
+    """Choose one table for the targets using their combined read rate.
+
+    Pass the stores' snapshots and device mapping as in cluster(). The daily
+    SSD budget in facts applies separately to each drive, including writes
+    from any store sharing that drive outside the policy's targets.
+    """
+    clu = cluster(members, expected, devices, generation, at, stale_s)
     facts_why = (
         None
         if facts is None or isinstance(facts, Mapping)
         else f"the facts ({facts!r}) are no mapping: nothing is decided"
     )
     facts = dict(facts or {}) if facts_why is None else {}
-    known = metrics(clu) + list(more_metrics(clu) if more_metrics else ())
     if clu["ask"] or facts_why:
         got = _stop(clu["ask"] or facts_why)
     elif _controls(controls)[1]:
@@ -3242,19 +2785,12 @@ def tune_cluster(
             "cannot be: nothing is decided"
         )
     else:
-        if profile.WRITE_BUDGET in facts:
-            limits += [
-                {
-                    "metric": "ssd_writes",
-                    "scope": ("device", d),
-                    "at_most": facts[profile.WRITE_BUDGET] * 1e12,
-                    "unit": BYTES,
-                }
-                # every drive a member writes to, also one the mapping leaves out: its
-                # figures are not known, and the allowance is not passed over for it
-                for d in sorted(set(clu["devices"]) | set(clu["device_why"]))
-            ]
-        got = decide(shared_actions(clu, controls), known, objectives, limits, most)
+        tb = facts.get(profile.WRITE_BUDGET)
+        budget = None if tb is None else tb * TB
+        if budget is not None and not profile.real(budget):
+            got = _stop("The SSD write budget must be finite in bytes")
+        else:
+            got = _decide(clu, controls, budget, most)
         # The tables are checked by themselves, whatever the candidates were made of: a
         # rule is not written for a class some target keeps, nor one a target cannot
         # honour.
