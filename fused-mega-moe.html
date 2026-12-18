@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Dispatch + MoE + combine &mdash; MORI development (f0061ee2) documentation</title>
+  <title>Dispatch + MoE + combine &mdash; MORI development (4b38e242) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=cf9a2942"></script>
+      <script src="_static/documentation_options.js?v=daaaa418"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -229,8 +229,10 @@ that can differ per rank and needs no padding.</p>
 <li><p>the SwiGLU output;</p></li>
 <li><p>each expert’s weighted output, before the return.</p></li>
 </ul>
-<p>The combine sums in fp32 and writes bf16. For finite inputs the result is bit
-for bit that of aiter’s <code class="docutils literal notranslate"><span class="pre">MegaMoEV2</span></code> with <code class="docutils literal notranslate"><span class="pre">quant=&quot;a8w4&quot;</span></code> and the fp8 return.</p>
+<p>The combine sums in fp32 and writes bf16. The result is that of aiter’s
+<code class="docutils literal notranslate"><span class="pre">MegaMoEV2</span></code> with <code class="docutils literal notranslate"><span class="pre">quant=&quot;a8w4&quot;</span></code> and the fp8 return, except that GEMM1’s SiLU
+uses <code class="docutils literal notranslate"><span class="pre">v_rcp_f32</span></code> (1 ulp) in place of the IEEE division, so some fp8 roundings
+differ.</p>
 </section>
 <section id="how-it-works">
 <h2>2. How it works<a class="headerlink" href="#how-it-works" title="Link to this heading"></a></h2>
@@ -371,13 +373,13 @@ creating and closing instances on one communicator does not leak them.</p></li>
 <section id="shapes-and-limits">
 <h2>7. Shapes and limits<a class="headerlink" href="#shapes-and-limits" title="Link to this heading"></a></h2>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">m_max</span></code> is limited by GEMM1’s LDS tile table, so the constructor raises
-<code class="docutils literal notranslate"><span class="pre">ValueError</span></code> above the limit. For top-6 the limit is 8192 for flash and
-16384 for v4_pro.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">m_max</span></code> is at most 32768. GEMM1’s tile scheduler keeps its table in the
+comm workgroup’s LDS pool, which fits it up to 32768 for flash and v4_pro
+(top-6, 8 ranks; tested to 16384). The constructor raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> where
+it does not fit.</p></li>
 <li><p>With a large <code class="docutils literal notranslate"><span class="pre">m_max</span></code>, small calls cost more. Some per-call work scales with
-the capacity, and when 64-row tiles of the capacity do not fit the table,
-small calls use 128-row tiles. flash at 1 token per rank: 0.178 ms at
-<code class="docutils literal notranslate"><span class="pre">m_max=1024</span></code> and 0.226 ms at <code class="docutils literal notranslate"><span class="pre">m_max=8192</span></code>.</p></li>
+the capacity, and when 64-row tiles of the capacity do not fit the table
+(top-6, 8 ranks: above 16384), small calls use 128-row tiles.</p></li>
 <li><p>The return is always fp8. aiter returns bf16 below a capacity of 1024
 tokens per rank, so its default output differs there by the fp8 rounding.</p></li>
 <li><p>The shared expert is not in the launch.</p></li>
@@ -400,6 +402,7 @@ into an <code class="docutils literal notranslate"><span class="pre">out</span><
 tokens;</p></li>
 <li><p>rows that take the P2P fallback (a small <code class="docutils literal notranslate"><span class="pre">send_slack</span></code>);</p></li>
 <li><p>two layers through one instance (<code class="docutils literal notranslate"><span class="pre">expert_weights=</span></code> per call) and <code class="docutils literal notranslate"><span class="pre">out=</span></code>;</p></li>
+<li><p>16384 tokens per rank at <code class="docutils literal notranslate"><span class="pre">m_max=16384</span></code>;</p></li>
 <li><p>2 ranks;</p></li>
 <li><p>the self-test;</p></li>
 <li><p>what the constructor refuses.</p></li>
@@ -428,7 +431,7 @@ design, measurements, changes from the harness example, validation.</p></li>
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-12-17.
+      <span class="lastupdated">Last updated on 2026-12-18.
       </span></p>
   </div>
 
