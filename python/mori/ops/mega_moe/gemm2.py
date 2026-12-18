@@ -119,7 +119,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 10
+G2_VER = 11
 #: F4 stamps per workgroup (int64) and items stamped per workgroup; F5: item k's epilogue steps at
 #: [G2_TR_EPI + 8 k + j] (j: entry, row descriptors + S guard, quant 0, stores 0, quant 1, stores 1,
 #: vmcnt(0) + barrier, atomics)
@@ -713,7 +713,9 @@ def compile_gemm2_8wave_sdma(
     LAND_K = min(63, max(1, -(-int(layout.recv_rows) // (LAND_NB * 64))))
     log2_max_tok = max_tok.bit_length() - 1
 
-    STG = 264  # epilogue stage row stride: 256 B of fp8 + 8 B padding (bank-conflict-free quant writes)
+    # epilogue stage row stride: 256 B of fp8 + 16 B padding (the quant's 16-row ds_write_b32 is bank-conflict
+    # free; rows stay 16-B aligned for the copy-out's ds_read_b128)
+    STG = 272
     epi_bytes = 128 * STG + 128 * 8 + 3 * 256 * 4 + 4 * 64 * 4
     assert 4 * (a_lds_size + b_lds_size) + epi_bytes + pf_bytes <= LDS_LIMIT_BYTES
     if plan_free:
@@ -1055,7 +1057,7 @@ def compile_gemm2_8wave_sdma(
             g_nrm = seg0 + mem.select(gpad, fx.Int32(0)) + pfx_n + j - cum_n
             return (mem & (j < cum_n)).select(g_grp, g_nrm)
 
-        def process_tile(block_m, block_n, tab_lds):
+        def process_tile(block_m, block_n, tab_lds, tk=None):
             _, lane_id, wave_id, wave_m, wave_n = lane_ids()
             a_cur0, a_cur1 = lds.A_lds_cur_0, lds.A_lds_cur_1
             a_next0, a_next1 = lds.A_lds_next_0, lds.A_lds_next_1
@@ -1179,6 +1181,22 @@ def compile_gemm2_8wave_sdma(
                 rocdl.s_barrier()
                 return c
 
+            if const_expr(tk is not None):
+                # lever 2: thread 0 takes the next ticket here, before the item's first loads (the wait below that
+                # drains them drains it too) and after the item's last wait for a scratch reload; its result goes
+                # to LDS ``tk`` after that wait and is read after the item, so the atomic's latency is under the
+                # prologue loads. The address goes through a VGPR identity: a divergent address keeps LLVM's atomic
+                # optimizer (a readfirstlane of the result, which waits for it at once) off this atomic.
+                nxt_ = fx.Int32(0)
+                if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+                    nxt_ = fx.Int32(
+                        comm_ops.atomic_add_agent(
+                            fx.Int64(L2_STATE)
+                            + fx.Int64(l2_off_head(L2_BMX)) * fx.Int64(4)
+                            + fx.Int64(opaque_i32(fx.Int32(0))),
+                            fx.Int32(1),
+                        )
+                    )
             sc_pf = scale_prefetch({}, 0)
             b_g2s.load(b_cur0, B0_gl_offset)
             a_g2s.load(a_cur0, A0_gl_offset)
@@ -1188,6 +1206,10 @@ def compile_gemm2_8wave_sdma(
             if wave_m == 1:
                 rocdl.s_barrier()
             wait_barrier(N_LDS_STEPS_A + N_LDS_STEPS_B)
+            if const_expr(tk is not None):
+                # the next ticket to LDS (its register is not live through the main loop)
+                if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+                    comm_ops.store_i32_lds(tk, nxt_)
             b_g2s.load(b_next0, B0_gl_offset + B_K_STEP)
             a_g2s.load(a_next0, A0_gl_offset + BLOCK_K)
             b_g2s.load(b_next1, B1_gl_offset + B_K_STEP)
@@ -1266,6 +1288,16 @@ def compile_gemm2_8wave_sdma(
             sb0 = scale_read(sc_pf, k, "b0")
             a0_frag = a_s2r.load(a_cur0)
             wait_barrier(0)
+            # the row descriptors' first (dependent) load, past the item's last vmcnt wait: under the last step's
+            # MFMAs instead of the epilogue's load chain (same row and index as the epilogue's)
+            tid_rd = lane_ids()[0]
+            row_rd = tid_rd % fx.Int32(256)
+            in_rd = (row_rd < n_valid) & (tid_rd < fx.Int32(256))
+            trb_v = fx.Int32(
+                global_typed_ptr(trb, T.i32)[
+                    (row_base + in_rd.select(row_rd, fx.Int32(0))) // fx.Int32(SBM)
+                ]
+            )
             c00_frag = mma(act0, a0_frag, b0_frag, c00_frag, sa0, sb0, k % 2)
             sb1 = scale_read(sc_pf, k, "b1")
             b1_frag = b_s2r.load(b_cur1)
@@ -1315,6 +1347,7 @@ def compile_gemm2_8wave_sdma(
                 n_valid,
                 block_n,
                 mfma.idx,
+                trb_v,
             )
 
         def epi_stamp(j):
@@ -1333,7 +1366,7 @@ def compile_gemm2_8wave_sdma(
                         memrealtime(),
                     )
 
-        def epilogue(half0, half1, row_base, n_valid, block_n, mfma_idx):
+        def epilogue(half0, half1, row_base, n_valid, block_n, mfma_idx, trb_v):
             epi_stamp(0)
             tid, lane_id, wave_id, wave_m, wave_n = lane_ids()
             orow_lds, src_lds, wts_lds = (
@@ -1366,9 +1399,7 @@ def compile_gemm2_8wave_sdma(
             row = tid % fx.Int32(256)
             in_tile = (row < n_valid) & (tid < fx.Int32(256))
             grow = row_base + in_tile.select(row, fx.Int32(0))
-            sm_idx = global_typed_ptr(trb, T.i32)[
-                grow // fx.Int32(SBM)
-            ] + grow % fx.Int32(SBM)
+            sm_idx = trb_v + grow % fx.Int32(SBM)  # trb_v: loaded under the last K step
             if const_expr(plan_free):
                 packed = fx.Int32(global_typed_ptr(stids, T.i32)[sm_idx])
                 weight = fx.Float32(global_typed_ptr(sweights, T.f32)[sm_idx])
@@ -1399,9 +1430,10 @@ def compile_gemm2_8wave_sdma(
                 num_records_bytes=send_nbytes,
             )
             orow_p = lds_typed_ptr(orow_lds, T.i32)
-            half = lane_id // fx.Int32(32)
-            col = (lane_id % fx.Int32(32)) * fx.Int32(8)
-            row_lead = (lane_id % fx.Int32(32)) == fx.Int32(0)
+            # copy-out: 4 rows per store, 16 lanes x 16 B per row; the row's first lane stores its 8 e8m0
+            half = lane_id // fx.Int32(16)
+            col = (lane_id % fx.Int32(16)) * fx.Int32(16)
+            row_lead = (lane_id % fx.Int32(16)) == fx.Int32(0)
 
             def epi_half(h_m):
                 if const_expr(h_m > 0):
@@ -1426,17 +1458,17 @@ def compile_gemm2_8wave_sdma(
                 )
                 lds_barrier()
                 epi_stamp(2 + 2 * h_m)
-                # Each wave copies 16 rows of the half, two per store (lanes 0-31 / 32-63).
-                for it in range_constexpr(8):
-                    r = wave_id * fx.Int32(16) + fx.Int32(2 * it) + half
+                # Each wave copies 16 rows of the half, four per store (lanes 16 q .. 16 q + 15: row q).
+                for it in range_constexpr(4):
+                    r = wave_id * fx.Int32(16) + fx.Int32(4 * it) + half
                     o = fx.Int32(orow_p[fx.Int32(h_m * 128) + r])
                     payload = Vec(
                         lds_vec_load(
                             stage_lds,
                             r * STG + col,
-                            Vec.make_type(2, fx.Int32),
+                            Vec.make_type(4, fx.Int32),
                             fx.Int32,
-                            align=8,
+                            align=16,
                         )
                     )
                     scales = Vec(
@@ -1498,8 +1530,8 @@ def compile_gemm2_8wave_sdma(
                 scales, send, s_off, cache_modifier=SEND_CM, offset_is_bytes=True
             )
             # Rows past the end of S go straight to the origin rank.
-            for h in range_constexpr(2):
-                rh = wave_id * fx.Int32(16) + fx.Int32(2 * it + h) + fx.Int32(h_m * 128)
+            for h in range_constexpr(4):
+                rh = wave_id * fx.Int32(16) + fx.Int32(4 * it + h) + fx.Int32(h_m * 128)
                 if fx.Int32(rocdl.readfirstlane(T.i32, orow_p[rh])) == fx.Int32(
                     OUT_ROW_P2P
                 ):
@@ -2126,9 +2158,7 @@ def compile_gemm2_8wave_sdma(
                                     fx.Int32(l2_off_done(L2_BMX)) + t_ // n_blocks,
                                 )
                             comm_ops.store_i32_lds(l2w + fx.Int64(4), t_ // n_blocks)
-                        comm_ops.store_i32_lds(
-                            l2w, l2_add(L2_STATE, l2_off_head(L2_BMX), 1)
-                        )
+                        # the next ticket: process_tile takes it under the item's prologue loads
                     fx.barrier()
                     bm_ = fx.Int32(comm_ops.load_i32_lds(l2w + fx.Int64(4)))
                     if const_expr(TRACE_ADDR):
@@ -2154,7 +2184,7 @@ def compile_gemm2_8wave_sdma(
                                 kk_ == fx.Int32(1)
                             ):
                                 hold(HOLD_US)
-                    process_tile(bm_, t_ % n_blocks, tab_lds)
+                    process_tile(bm_, t_ % n_blocks, tab_lds, tk=l2w)
                     if const_expr(TRACE_ADDR):
                         if (fx.Int32(fx.thread_idx.x) == fx.Int32(0)) & (
                             kk_ < fx.Int32(G2_TR_ITEMS)
