@@ -66,6 +66,7 @@ mori umbp objects --address unix:/tmp/umbp.sock > objects.bin
 | `proposals` | `counted()`: two findings from counts alone; `dense()`: changes ranked by what a class's bytes earn |
 | `writes` | The whole table to send for a few changed values; the watermark pairs to set, one step at a time |
 | `autotune` | One table from a recorded profile of the store: `record()`, `tune()`, `compare()` |
+| `optimize` | Use `tune()` to maximize estimated cache reads within an optional SSD write budget |
 | `settings` | The rules and watermarks as one settings document over HTTP: `Store.get()`, `Store.post()`, `serve()` |
 
 A new rule field is one more entry of `rules.FIELDS` (and, in `catalog`, how a change of it
@@ -184,6 +185,99 @@ chain keys asked for again were dropped under the tuned table too); at 48 what i
 the engine's stock settings (no periodic checkpoints) the same 96 sessions leave 5 % of the space
 to cut, and the result says the store is too small rather than offer that as a remedy.
 
+## Choose pool rules under an SSD write budget
+
+`optimize.tune()` recommends a set of pool rules for one store. It scores
+each policy by **retained + recovered cache reads in MB/s**. If you set a
+daily SSD write budget, only policies whose upper write estimate fits the
+budget can win. Omit the budget to rank by reads alone.
+
+Use one profile per store and SSD budget. The example below has a single
+SSD. Each call evaluates the whole proposed change together.
+
+![Four demotion policies under an 8 TB daily write budget. Stopping A's demotions retains 11.1 MB/s and recovers an estimated 3.5 MB/s, the highest total within budget.](../../../docs/assets/umbp-unified-optimizer.png)
+
+### From counters to a score
+
+1. **Build policies.** Keep chain and protected classes fixed. For each
+   editable class choose its current rule or one supported restriction.
+   The options are a higher eviction weight, shorter retention, disabling
+   demotion to a lower tier or disabling admission. In this example A
+   (`state.20`) and B (`state.30`) each have eight choices, including four
+   retention times. Varying only demotion gives four policies.
+2. **Estimate retained reads.** Start with the change in `read_bytes` divided
+   by the profile duration. Subtract the reads the rule would lose. Stopping
+   A's demotions removes 4 MB/s of SSD hits from 15.1 MB/s, leaving 11.1 MB/s.
+   The model uses `read_bytes_by_tier` for this cut and `reuse_by_idle` to
+   estimate the effect of shorter retention. For older profiles without byte
+   counters it flags an estimate based on access counts and mean key size.
+3. **Estimate recovered reads.** Under eviction pressure, freeing space can
+   let other keys stay longer. Estimate each tier's mean stay as bytes held
+   divided by incoming bytes per second. In this 1,000-second example, DRAM
+   and SSD hold 9.5 and 30 GB at 100 MB/s each. Total stay is 95 + 300 = 395 s.
+   A holds 9 GB on SSD. Stopping its demotions extends the modeled stay to
+   `95 + 300 / (1 - 9/30)`, about 524 s.
+4. **Check the write budget.** The upper projection includes writes already
+   made and the remaining time at the measured rate, subtracting only savings
+   supported by the move counters. For A, `100 GB + (100 - 30) MB/s × 85,400 s`
+   gives 6.078 TB. An unknown projection or one that spans the budget cannot
+   pass. The budget filters candidates and contributes no points to the score.
+
+`lost_by_idle` counts dropped keys that the store later admits again. It
+groups them by time from last use to reinsertion. The model uses chain
+classes and credits buckets newly reached by the longer stay. It assumes
+reinsertions in a bucket crossing the old stay occurred after that stay.
+For a new stay inside a bucket, it estimates the fraction reached on a
+logarithmic time scale. Without evidence of pressure it credits no recovery.
+
+Here 350 reinsertions land in the (256, 512] s bucket. With A off the new
+stay reaches the bucket's upper edge, so the estimate is
+`350 × 10 MB / 1,000 s = 3.5 MB/s`. With B off the new stay reaches only
+428.33 s. The model credits `ln(428.33/395) / ln(512/395) ≈ 31%`, or 1.09 MB/s.
+These values predict bytes served from cache. Actual hits, serving speed and
+physical SSD writes can differ.
+
+| Demotion disabled | Retained MB/s | Recovered MB/s | Score MB/s | Upper TB/day | At 8 TB/day |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Neither | 15.10 | 0.00 | 15.10 | 8.640 | Over budget |
+| B | 13.10 | 1.09 | 14.19 | 7.786 | Pass |
+| **A** | **11.10** | **3.50** | **14.60** | **6.078** | **Winner** |
+| Both | 9.10 | 3.50 | 12.60 | 5.224 | Pass |
+
+### Request a recommendation
+
+```python
+from mori.umbp_tuning import optimize
+
+# This profile starts at the beginning of the accounting day.
+result = optimize.tune(
+    samples, protect=("umbp.state.1",), controls=("demote",),
+    facts={
+        "umbp.ssd_write_budget_tb_per_day": 8.0,
+        "umbp.ssd_write_spent_bytes": 0,
+    },
+)
+decision = result["why"]["decision"]
+print(decision["outcome"], result["values"], decision["score"])
+```
+
+The example returns `{"umbp.state.20.demote": False}`. For a mid-day window,
+provide the actual prior spend and `umbp.ssd_write_left_s` at its end.
+If other writers share the SSD, include both their bytes written through
+the last sample (`umbp.ssd_write_other_spent_bytes`) and their estimated
+rate for the rest of the day (`umbp.ssd_write_other_bytes_per_s`).
+
+Use at least two samples with increasing timestamps, unchanged pool rules
+and no store restart. Incomplete evidence can prevent a recommendation.
+The budget filters predictions. It cannot enforce a physical write cap.
+
+By default the optimizer checks all combinations through 20,000 policies,
+then uses a bounded beam search for larger spaces. Ties favor the current
+policy, then fewer and milder changes. Check `decision["search"]` for coverage
+and `decision["outcome"]` to distinguish keeping the current policy from
+having insufficient evidence or finding no feasible change. The caller
+decides whether to apply the recommendation.
+
 ## One settings document: `mori umbp settings`
 
 A tool that tunes several components the same way needs none of the names above if each
@@ -232,6 +326,9 @@ own socket can get between them: the store replaces a table without comparing ve
   `umbp.ssd_write_budget_tb_per_day`, where the caller gives one.
 
 ## Tests
+
+`tests/python/umbp/test_umbp_optimize.py` checks the worked example and
+compares decisions against exhaustive search on small inputs.
 
 `tests/python/umbp/test_umbp_tuning.py` (the package), `tests/python/umbp/test_umbp_autotune.py`
 (`autotune`), `tests/python/umbp/test_umbp_settings.py` (the settings document, over a stand-in
