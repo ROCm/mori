@@ -283,10 +283,16 @@ class PeerPool {
   }
   // Test seam: one synchronous pass.  Returns keys dropped or queued.
   size_t RunLocalEvictionOnceForTest() { return LocalEvictionPass(); }
-  // Test seam: no transition is queued or running.
+  // Test seam: no transition is queued or running (a job whose key was unbound is still
+  // work for the worker, which takes it off the queue and does nothing with it).
   bool TransitionsIdleForTest() {
     std::lock_guard<std::mutex> lock(transition_mutex_);
-    return queued_transition_keys_.empty();
+    return queued_transition_keys_.empty() && transition_queue_.empty() && !transition_running_;
+  }
+  // Test seam: the work counted as queued for each tier (queued_by_tier_).
+  std::vector<size_t> QueuedByTierForTest() {
+    std::lock_guard<std::mutex> lock(transition_mutex_);
+    return queued_by_tier_;
   }
   // UMBP_EVICT_DEMOTION_RETRY_MS override; set it before queueing work.
   void SetEvictDemotionRetryBudgetForTest(std::chrono::milliseconds budget) {
@@ -374,6 +380,9 @@ class PeerPool {
     // A promotion made for a read in progress (PromoteForRead), which pool rules count
     // where the key was; false for a copy made ahead of any read (Prefetch).
     bool for_read = false;
+    // What binds a queued job to the placement it was made for (queued_transition_keys_),
+    // kept across its retries.  0: a job that was never queued (a promotion run in place).
+    uint64_t token = 0;
   };
 
   // What the copy phase needs, resolved while the pool lock is still held.
@@ -386,6 +395,13 @@ class PeerPool {
   // False if the key already has a job or the worker is stopping.
   bool EnqueueTransition(TransitionJob job);
   bool TransitionQueued(const std::string& key);  // queued or running
+  // Whether `job` is still the key's job: the placement it was made for has not ended.
+  // A job that is not does nothing more, whatever it finds under the key's name.
+  bool TransitionCurrent(const TransitionJob& job);
+  // The placement of `key` has ended (the key was dropped, discarded or forgotten, or a
+  // new object was committed under its name): its job, if it has one, is its job no more.
+  // operation_mutex_ is held.
+  void UnbindTransitionLocked(const std::string& key);
   void TransitionWorkerLoop();
   void StopTransitionWorker();
   void DropEvictedCopyLocked(const TransitionJob& job);
@@ -527,10 +543,30 @@ class PeerPool {
   std::mutex transition_mutex_;
   std::condition_variable transition_cv_;
   std::deque<TransitionJob> transition_queue_;
-  std::unordered_set<std::string> queued_transition_keys_;
-  // Outstanding jobs per source tier. A tier that already has work queued needs
-  // no rescan, which is what keeps repeated commits off the placement map.
+  // Key -> its one job, queued or running: the job's token and the tier it works for.  A
+  // job acts for a key only while the key is bound to the job's own token here: the name
+  // alone is not enough, because a key can be discarded and the same name committed again
+  // while its job waits, and that job was made for the object that is gone.  The binding
+  // ends with the placement (UnbindTransitionLocked), with everything (ClearLocal), or when
+  // the worker is done with the job; the job itself stays in the queue until the worker
+  // takes it off and finds it is not current.
+  struct TransitionBinding {
+    uint64_t token = 0;
+    LogicalTierGraph::TierIndex tier = 0;
+  };
+  using TransitionBindings = std::unordered_map<std::string, TransitionBinding>;
+  TransitionBindings queued_transition_keys_;
+  uint64_t transition_tokens_ = 0;   // the last token given out; guarded by transition_mutex_
+  bool transition_running_ = false;  // the worker has a job off the queue
+  // The bindings, by source tier: the work outstanding for each.  A tier that already has
+  // work queued needs no rescan, which is what keeps repeated commits off the placement
+  // map.  It is a count of the bindings and of nothing else: it goes up where one is made
+  // (EnqueueTransition) and down where one ends (EndBindingLocked), so a job whose binding
+  // ended, wherever it is (in the queue, in its copy, asleep before a retry), counts for
+  // nothing and takes nothing off.
   std::vector<size_t> queued_by_tier_;
+  // The binding at `bound` ends; transition_mutex_ is held.
+  void EndBindingLocked(TransitionBindings::iterator bound);
   bool stop_transition_worker_ = false;
   std::thread transition_worker_;
   std::chrono::milliseconds evict_demotion_retry_budget_{30000};  // transition worker only

@@ -161,7 +161,13 @@ PeerPool::~PeerPool() {
 
 bool PeerPool::EnqueueTransition(TransitionJob job) {
   std::lock_guard<std::mutex> lock(transition_mutex_);
-  if (stop_transition_worker_ || !queued_transition_keys_.insert(job.key).second) return false;
+  if (stop_transition_worker_) return false;
+  if (!queued_transition_keys_
+           .try_emplace(job.key, TransitionBinding{transition_tokens_ + 1, job.source_tier})
+           .second) {
+    return false;
+  }
+  job.token = ++transition_tokens_;
   if (job.source_tier < queued_by_tier_.size()) ++queued_by_tier_[job.source_tier];
   transition_queue_.push_back(std::move(job));
   transition_cv_.notify_one();
@@ -171,6 +177,25 @@ bool PeerPool::EnqueueTransition(TransitionJob job) {
 bool PeerPool::TransitionQueued(const std::string& key) {
   std::lock_guard<std::mutex> lock(transition_mutex_);
   return queued_transition_keys_.count(key) != 0;
+}
+
+bool PeerPool::TransitionCurrent(const TransitionJob& job) {
+  if (job.token == 0) return true;  // never queued: run in place, for the placement at hand
+  std::lock_guard<std::mutex> lock(transition_mutex_);
+  const auto bound = queued_transition_keys_.find(job.key);
+  return bound != queued_transition_keys_.end() && bound->second.token == job.token;
+}
+
+void PeerPool::EndBindingLocked(TransitionBindings::iterator bound) {
+  const size_t tier = bound->second.tier;
+  if (tier < queued_by_tier_.size() && queued_by_tier_[tier] > 0) --queued_by_tier_[tier];
+  queued_transition_keys_.erase(bound);
+}
+
+void PeerPool::UnbindTransitionLocked(const std::string& key) {
+  std::lock_guard<std::mutex> lock(transition_mutex_);
+  const auto bound = queued_transition_keys_.find(key);
+  if (bound != queued_transition_keys_.end()) EndBindingLocked(bound);
 }
 
 void PeerPool::DropEvictedCopyLocked(const TransitionJob& job) {
@@ -347,19 +372,30 @@ void PeerPool::FinishTransitionLocked(const TransitionJob& job,
   for (const auto& [tier, bytes] : result.bytes_written) {
     transition_metrics_.write_bytes[TierTypeName(tier)] += bytes;
   }
+  // The attempt is counted for what the executor reported, whoever the key belongs to now;
+  // it was counted as attempted when it was planned.  `succeeded` says the executor
+  // verified the key on the target, which includes finding a copy already there and
+  // reusing it.  It does not say that bytes were written (write_bytes, above, counts
+  // those) nor that a placement was moved or still stands: after a clear there is none,
+  // and the clear wipes what the copy wrote.
   if (!result.success) {
     ++transition_metrics_.failed;
     if (job.kind == TierTransitionKind::kPromotion) ++transition_metrics_.promote_failed;
     return;
   }
   ++transition_metrics_.succeeded;
-  // The target medium just grew without passing through BatchCommit.
-  WakeLocalEviction();
   if (job.kind == TierTransitionKind::kPromotion) {
     transition_metrics_.promoted_bytes += result.bytes_moved;
   } else {
     transition_metrics_.offloaded_bytes += result.bytes_moved;
   }
+  // The placement the job was made for ended while its copy ran (the copy ran with the
+  // pool lock released; in practice everything was cleared, which waits for this copy
+  // and then wipes what it wrote).  Whatever is under the key's name now is not this
+  // job's to move: no placement is touched and nobody is woken.
+  if (!TransitionCurrent(job)) return;
+  // The target medium just grew without passing through BatchCommit.
+  WakeLocalEviction();
   // The copy ran with the pool lock released, so another operation may have
   // re-placed the key meanwhile. Only the placement this transition started
   // from may be advanced to the target.
@@ -557,6 +593,7 @@ void PeerPool::TransitionWorkerLoop() {
       if (stop_transition_worker_ && transition_queue_.empty()) return;
       job = std::move(transition_queue_.front());
       transition_queue_.pop_front();
+      transition_running_ = true;
     }
     bool retry = false;
     bool evict_retry = false;
@@ -564,7 +601,14 @@ void PeerPool::TransitionWorkerLoop() {
     bool dropped_key_gone = false;
     {
       std::unique_lock<std::mutex> lock(operation_mutex_);
-      if (tier_graph_ != nullptr) {
+      // The job is the key's while the key is bound to its token.  Once it is not (the
+      // key was discarded, dropped or forgotten, or its name was committed again), the
+      // job does nothing: no copy, no drop of the source, no word to the rules or to the
+      // drop observer.  What is under the name now, if anything, is another object, with
+      // marks and a job of its own.  Asked when the job comes off the queue and again
+      // after its copy, which runs with this lock released.
+      bool current = TransitionCurrent(job);
+      if (current && tier_graph_ != nullptr) {
         const double low_watermark = tier_watermarks_[job.source_tier].low;
         const bool watermark_driven = WatermarkDrivenLocked(job);
         if (!watermark_driven || tier_graph_->AtOrAbove(job.source_tier, low_watermark)) {
@@ -572,25 +616,27 @@ void PeerPool::TransitionWorkerLoop() {
             job.first_attempt = std::chrono::steady_clock::now();
           }
           const auto result = RunTransition(lock, job);
+          current = TransitionCurrent(job);
           // The evicted copy is the only one: retry what can clear, and drop it
           // only once the budget is spent or the target can never take it.
           evict_retry =
-              job.evict && !result.success && result.retryable &&
+              current && job.evict && !result.success && result.retryable &&
               std::chrono::steady_clock::now() - job.first_attempt < evict_demotion_retry_budget_;
           if (evict_retry) ++transition_metrics_.retried;
-          if (job.evict && !result.success && !evict_retry) {
+          if (current && job.evict && !result.success && !evict_retry) {
             DropEvictedCopyLocked(job);
             dropped_key_gone = FindOwnerLocked(job.key) == BackendRegistry::kMaxBackends;
             dropped_key = true;
           }
           const bool still_pressured =
               watermark_driven && tier_graph_->AtOrAbove(job.source_tier, low_watermark);
-          retry = (still_pressured && !result.success && job.attempts < 3) || evict_retry;
+          retry =
+              current && ((still_pressured && !result.success && job.attempts < 3) || evict_retry);
           // Keep the drain going without waiting for the next commit batch to
           // notice the tier is still above its low watermark. The scan skips
           // whatever is still queued, so this tops the batch back up rather
           // than duplicating it.
-          if (still_pressured && result.success) {
+          if (current && still_pressured && result.success) {
             tier_scan_backoff_[job.source_tier] = std::chrono::steady_clock::time_point{};
             EnqueueWatermarkCandidatesLocked(job.source_tier, kWatermarkCandidateBatch);
           }
@@ -599,7 +645,7 @@ void PeerPool::TransitionWorkerLoop() {
       // An eviction's demotion that will not be tried again and left the key
       // where it was (not run, or failed for good without dropping it): the key
       // is a candidate again.  A move and a drop have said so themselves.
-      if (job.evict && !retry) {
+      if (current && job.evict && !retry) {
         rules_.OnPlainLeft(job.key);  // a key of no class: its demotion is over
         auto placement = placements_.find(job.key);
         if (placement != placements_.end() &&
@@ -626,16 +672,21 @@ void PeerPool::TransitionWorkerLoop() {
     }
     {
       std::lock_guard<std::mutex> lock(transition_mutex_);
-      queued_transition_keys_.erase(job.key);
-      const size_t source_tier = job.source_tier;
-      if (retry && !stop_transition_worker_) {
+      transition_running_ = false;
+      // Asked again: the retry's pause ran with no lock held, and the key is in no copy
+      // then.  A job that is still the key's is queued again under the same token; one that
+      // is not leaves the key's binding alone, which may be another job's by now.
+      const auto bound = queued_transition_keys_.find(job.key);
+      const bool current =
+          bound != queued_transition_keys_.end() && bound->second.token == job.token;
+      if (current && retry && !stop_transition_worker_) {
         if (job.attempts < UINT8_MAX) ++job.attempts;
-        queued_transition_keys_.insert(job.key);
-        transition_queue_.push_back(std::move(job));
+        transition_queue_.push_back(std::move(job));  // still bound, still counted
         transition_cv_.notify_one();
-      } else if (source_tier < queued_by_tier_.size() && queued_by_tier_[source_tier] > 0) {
-        --queued_by_tier_[source_tier];
+      } else if (current) {
+        EndBindingLocked(bound);
       }
+      // Not current: its binding ended elsewhere, and its tier's count went with it.
     }
   }
 }
@@ -1181,7 +1232,14 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
         out[indices[i]].backend_id = backend_id;
         out[indices[i]].commit = backend_results[i];
         if (backend_results[i].success) {
-          PoolPlacedKey& placed = *placements_.try_emplace(request.key).first;
+          const auto [entry, fresh] = placements_.try_emplace(request.key);
+          PoolPlacedKey& placed = *entry;
+          // A commit is a new object.  Over an entry an earlier object of the name left
+          // behind, what was queued for that one is not this one's.
+          if (!fresh) {
+            UnbindTransitionLocked(request.key);
+            if (placed.second.record == 0) rules_.OnPlainLeft(request.key);
+          }
           TouchLocked(request.key);
           const PoolRules::ClassId cls = reserved ? pending->second.cls : PoolRules::ClassId{};
           // The class comes with this put; a record an earlier object of the
@@ -1696,6 +1754,11 @@ PoolPlacements::iterator PeerPool::PlaceLocked(const std::string& key, uint32_t 
 }
 
 void PeerPool::ForgetLocked(PoolPlacements::iterator placement) {
+  // The key is gone, and with it what was queued for it: its job is not the job of a key
+  // committed under the same name later, and a key of no class is leaving nothing any more
+  // (a key of a class says so with its record, in OnDropped).
+  UnbindTransitionLocked(placement->first);
+  if (placement->second.record == 0) rules_.OnPlainLeft(placement->first);
   rules_.OnDropped(&*placement);
   placements_.erase(placement);
 }
@@ -2317,6 +2380,10 @@ void PeerPool::ClearLocal() {
     std::lock_guard<std::mutex> lock(transition_mutex_);
     transition_queue_.clear();
     queued_transition_keys_.clear();
+    // Every binding is gone, the one of a job the worker holds too (in its copy, or asleep
+    // before a retry): none of them counts for its tier any more, and that job, finding
+    // itself unbound, takes nothing off the count and queues nothing again.
+    std::fill(queued_by_tier_.begin(), queued_by_tier_.end(), 0);
   }
   // Wiping state underneath an in-flight copy would let its target commit
   // resurrect a key the user asked to discard, so drain the copies first. The
