@@ -101,6 +101,7 @@ from mori.io import (
 | `read(local_mem, l_offset, remote_mem, r_offset, size, uid)` | One-sided read (remote → local) |
 | `write(local_mem, l_offset, remote_mem, r_offset, size, uid)` | One-sided write (local → remote) |
 | `batch_read(...)` / `batch_write(...)` | Batched transfers |
+| `batch_read_strided(local_mems, local_offsets, remote_mems, remote_offsets, sizes, rows, local_pitches, remote_pitches, uids)` | Batched reads of strided blocks (remote → local). Entry `i` is `rows[i]` rows of `sizes[i]` bytes, `local_pitches[i]` bytes apart in the local buffer and `remote_pitches[i]` bytes apart in the remote one, for example half of every row of a matrix. The arguments are lists per `(local_mem, remote_mem)` pair, as for `batch_read`, and the per-entry lists of one pair must have the same length (else `ERR_INVALID_ARGS`). An entry whose last row ends past the registered length of either buffer, `offset + (rows - 1) * pitch + size`, fails the pair with `ERR_INVALID_ARGS`. Over XGMI the strided entries of a batch are issued as one `hipMemcpy3DBatchAsync`, which needs ROCm 10.3 (HIP 7.18) to run on the SDMA engine of each link; earlier runtimes copy correctly but slower, and MORI built with HIP headers older than 7.1 copies row by row. RDMA, TCP, Fabric and OFI split each entry into one read per row. |
 | `create_session(local_mem, remote_mem)` | Create reusable session |
 | `pop_inbound_transfer_status(key, uid)` | Check inbound transfer status |
 
@@ -176,6 +177,7 @@ See `examples/io/example.py` for more complete examples including batch transfer
 | Setting | Description |
 |---------|-------------|
 | `set_log_level(level)` | Set MORI-IO log verbosity level |
+| `MORI_IO_XGMI_SDMA_RECT` | Set to `0` to copy the strided entries of `batch_read_strided` over XGMI row by row, instead of as one batch of 2D copies. Read once per process. |
 | `RdmaBackendConfig.qp_per_transfer` | Queue pairs per transfer (default 1, increase for higher bandwidth; with multi-NIC these QPs are spread across NICs, so aim for ≥2 QP per NIC). Env: `MORI_IO_QP_PER_TRANSFER` |
 | `RdmaBackendConfig.poll_cq_mode` | CQ polling mode: `POLLING` (busy-wait, lower latency) or `EVENT` (interrupt-driven). Env: `MORI_IO_POLL_CQ_MODE` (`0`/`polling`, `1`/`event`) |
 | `RdmaBackendConfig.post_batch_size` | WRs per `ibv_post_send` chain (default `-1` = auto). Env: `MORI_IO_POST_BATCH_SIZE` |

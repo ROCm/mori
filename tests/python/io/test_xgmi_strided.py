@@ -33,6 +33,7 @@ on the host, so bytes written outside the requested rows are caught too.
 Blocks are written as (local_off, remote_off, size, rows, local_pitch, remote_pitch).
 """
 
+import os
 import random
 
 import pytest
@@ -142,10 +143,15 @@ def _check_blocks(engine, blocks, src_gpu=SRC_GPU, dst_gpu=DST_GPU, seed=0):
         max(_extent(blocks, 0), 1),
         seed,
     )
+    # Computed before the read, so that a copy in the wrong direction (which would overwrite
+    # the source with the destination's zeros) cannot make both sides agree.
+    want = _expected(src, dst.numel(), blocks)
+    src_before = src.cpu()
     status = _read(engine, dst_mem, src_mem, blocks)
     assert status.Succeeded(), f"transfer failed: {status.Message()}"
     torch.cuda.synchronize(dst.device)
-    want = _expected(src, dst.numel(), blocks)
+    torch.cuda.synchronize(src.device)
+    assert torch.equal(src.cpu(), src_before), "the read changed the source buffer"
     got = dst.cpu()
     bad = (got != want).nonzero()
     assert bad.numel() == 0, (
@@ -233,6 +239,8 @@ def test_two_batches_one_call(xgmi_engine):
         _columns(ba),
         _columns(bb),
     )
+    # Before the reads, as in _check_blocks.
+    wants = [_expected(x[0], x[1].numel(), blk) for x, blk in ((a, ba), (b, bb))]
     statuses = xgmi_engine.batch_read_strided(
         [a[3], b[3]],
         [lo_a, lo_b],
@@ -244,11 +252,11 @@ def test_two_batches_one_call(xgmi_engine):
         [rp_a, rp_b],
         [xgmi_engine.allocate_transfer_uid() for _ in range(2)],
     )
-    for (src, dst, _, _), blocks, st in zip((a, b), (ba, bb), statuses):
+    for (src, dst, _, _), blocks, st, want in zip((a, b), (ba, bb), statuses, wants):
         st.Wait()
         assert st.Succeeded(), st.Message()
         torch.cuda.synchronize(dst.device)
-        assert torch.equal(dst.cpu(), _expected(src, dst.numel(), blocks))
+        assert torch.equal(dst.cpu(), want)
 
 
 @pytest.mark.parametrize(
@@ -303,6 +311,7 @@ def test_many_calls_in_flight(xgmi_engine):
         xgmi_engine, SRC_GPU, DST_GPU, n * rows * pitch, n * rows * size
     )
     blocks = _backwards(n, size, rows, pitch)
+    want = _expected(src, dst.numel(), blocks)  # before the reads
     for _ in range(5):
         pending = []
         for b in range(0, n, 62):
@@ -323,12 +332,54 @@ def test_many_calls_in_flight(xgmi_engine):
             st.Wait()
             assert st.Succeeded(), st.Message()
     torch.cuda.synchronize(dst.device)
-    assert torch.equal(dst.cpu(), _expected(src, dst.numel(), blocks))
+    assert torch.equal(dst.cpu(), want)
 
 
 def test_large_batch(xgmi_engine):
     """One call of 20,000 blocks: 20,000 2D copies in one batch."""
     _check_blocks(xgmi_engine, _backwards(20000, 256, 2, 1 * KiB))
+
+
+def _hip_has_batch_copy():
+    """Whether MORI was built with the batch copy call (HIP headers 7.1 or newer). Taken from
+    the HIP version of torch, which the MORI build is expected to share."""
+    hip = torch.version.hip
+    if not hip:
+        return False
+    try:
+        major, minor = (int(x) for x in hip.split(".")[:2])
+    except ValueError:
+        return False
+    return (major, minor) >= (7, 1)
+
+
+def _out_of_range(engine, blocks, src_bytes=1 << 20, dst_bytes=1 << 20):
+    _, dst, src_mem, dst_mem = _alloc(engine, SRC_GPU, DST_GPU, src_bytes, dst_bytes)
+    status = _read(engine, dst_mem, src_mem, blocks)
+    assert status.Failed(), "an entry past the registered length was accepted"
+    assert "out of range" in status.Message(), status.Message()
+    torch.cuda.synchronize(dst.device)
+    assert not dst.any(), "the destination was written despite the error"
+
+
+def test_remote_extent_out_of_range(xgmi_engine):
+    """The last row ends past the source's registered length."""
+    _out_of_range(xgmi_engine, [(0, 1 << 19, 4 * KiB, 100, 4 * KiB, 8 * KiB)])
+
+
+def test_local_extent_out_of_range(xgmi_engine):
+    """The last row ends past the destination's registered length."""
+    _out_of_range(xgmi_engine, [(1 << 19, 0, 4 * KiB, 100, 8 * KiB, 4 * KiB)])
+
+
+def test_extent_overflow(xgmi_engine):
+    """A pitch whose product with the row count wraps around."""
+    _out_of_range(xgmi_engine, [(0, 0, 4 * KiB, 1 << 40, 4 * KiB, 1 << 40)])
+
+
+def test_extent_at_the_end_is_accepted(xgmi_engine):
+    """An entry whose last row ends exactly at the registered length is fine."""
+    _check_blocks(xgmi_engine, [(0, 0, 4 * KiB, 128, 4 * KiB, 8 * KiB)])
 
 
 _PROBE = """
@@ -348,8 +399,10 @@ def test_uses_2d_copies(rect_env, expected_log):
     """Strided entries go as 2D copies, unless MORI_IO_XGMI_SDMA_RECT=0. Checked from the
     backend's log in a fresh process, since the switch is read once per process; the level
     comes from the environment because set_log_level does not reach the loggers inside
-    libmori_io."""
-    import os
+    libmori_io. Headers older than HIP 7.1 have no batch call: MORI then copies row by row
+    and never logs this."""
+    if rect_env is None and not _hip_has_batch_copy():
+        pytest.skip("MORI is built without hipMemcpy3DBatchAsync (HIP < 7.1)")
     import subprocess
     import sys
 
@@ -394,15 +447,18 @@ def _exchange(obj, rank):
     return out[1 - rank]
 
 
-def _worker(rank, master_port, result_queue, gpus):
-    """rank 0 reads from rank 1's buffer."""
+def _worker(rank, master_port, result_queue, gpus, hidden=False):
+    """rank 0 reads from rank 1's buffer. With `hidden`, each process sees only its own GPU
+    (HIP_VISIBLE_DEVICES, set by the parent), as for an inference process with one GPU: the
+    peer's GPU is then outside its visible set and opened over IPC."""
+    dev = 0 if hidden else gpus[rank]
     try:
         with TorchDistContext(
             rank=rank,
             world_size=2,
             master_addr="localhost",
             master_port=str(master_port),
-            device_id=gpus[rank],
+            device_id=dev,
             backend="gloo",
         ):
             engine = _make_engine(f"strided_xp_{rank}")
@@ -412,12 +468,12 @@ def _worker(rank, master_port, result_queue, gpus):
             g = torch.Generator().manual_seed(7)
             src = torch.randint(1, 256, (XP_SRC_BYTES,), dtype=torch.uint8, generator=g)
             if rank == 1:
-                buf = src.to(torch.device("cuda", gpus[rank]))
+                buf = src.to(torch.device("cuda", dev))
             else:
                 buf = torch.zeros(
                     XP_DST_BYTES,
                     dtype=torch.uint8,
-                    device=torch.device("cuda", gpus[rank]),
+                    device=torch.device("cuda", dev),
                 )
             torch.cuda.synchronize()
             mem = engine.register_torch_tensor(buf)
@@ -445,22 +501,34 @@ def _worker(rank, master_port, result_queue, gpus):
         result_queue.put(("FAIL", f"{e}\n{traceback.format_exc()}"))
 
 
+@pytest.mark.parametrize("hidden", [False, True], ids=["visible", "hidden"])
 @pytest.mark.parametrize("src_gpu", [1, 2, 3])
-def test_cross_process(src_gpu):
-    """Over IPC, with the source memory opened from another process."""
+def test_cross_process(src_gpu, hidden):
+    """Over IPC, with the source memory opened from another process. With `hidden` each
+    process sees one GPU only, so the source GPU is outside the reader's visible devices
+    (the hidden-device session path)."""
     if torch.cuda.device_count() <= src_gpu:
         pytest.skip(f"needs {src_gpu + 1} GPUs")
     master_port = get_free_port()
     ctx = mp.get_context("spawn")
     result_queue = ctx.Queue()
+    gpus = (0, src_gpu)
     procs = [
         ctx.Process(
-            target=_worker, args=(rank, master_port, result_queue, (0, src_gpu))
+            target=_worker, args=(rank, master_port, result_queue, gpus, hidden)
         )
         for rank in range(2)
     ]
-    for p in procs:
+    old = os.environ.get("HIP_VISIBLE_DEVICES")
+    for rank, p in enumerate(procs):
+        # A spawned process takes its environment at start.
+        if hidden:
+            os.environ["HIP_VISIBLE_DEVICES"] = str(gpus[rank])
         p.start()
+    if old is None:
+        os.environ.pop("HIP_VISIBLE_DEVICES", None)
+    else:
+        os.environ["HIP_VISIBLE_DEVICES"] = old
     results = [result_queue.get(timeout=180) for _ in procs]
     for p in procs:
         p.join(timeout=30)
