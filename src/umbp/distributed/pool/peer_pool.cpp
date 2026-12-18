@@ -2192,11 +2192,13 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
                               bool named = false) {
     std::vector<PoolEvictRequest> requests;
     uint64_t taken = 0;
-    // A batch takes no more than the pass still owes, and no more than the medium has
-    // over its low watermark now that is not on its way out: what another caller freed or
-    // sent since the pass began is not the pass's to free again.  Nothing left ends the
-    // pass, whichever order its keys came by.
-    const uint64_t allowed = covered < budget ? std::min(budget - covered, room_now()) : 0;
+    // A batch takes no more than the pass still owes.  Under weighted rules it also takes
+    // no more than the medium has over its low watermark now that is not on its way out:
+    // what another caller freed or sent since the pass began is not the pass's to free
+    // again, and nothing left ends the pass, whichever order its keys came by.  With no
+    // weights the pass counts the keys on their way as it meets them, as it always has.
+    const uint64_t owed = covered < budget ? budget - covered : 0;
+    const uint64_t allowed = weighted ? std::min(owed, room_now()) : owed;
     if (allowed == 0) {
       nothing_left = true;
       return false;
