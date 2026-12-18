@@ -486,6 +486,7 @@ PoolManager::PoolManager(std::shared_ptr<MemoryApi> api, std::function<Clock::ti
       incarnation_(NewIncarnation()),
       now_(std::move(now)),
       epoch_expires_(now_() + kReadEpochDuration) {
+  next_reservation_ = std::hash<std::string>{}(incarnation_);
   // On by default: with ranks copying each other's prefixes, plain LRU evicts
   // a conversation's only up-to-date copy while older duplicates of it stay.
   SetEvictionPolicy(EnvCount("UMBP_L1_KEEP_COPIES", 1));
@@ -592,6 +593,7 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
   store_options_ = options;
   store_options_.threads = std::max<uint32_t>(1, options.threads);
   if (!store_on_) return;
+  stopping_ = false;
   MORI_UMBP_INFO(
       "[L1Pool] backing store: {}a key's last L1 copy is written {}{}, over {} store calls at "
       "once",
@@ -637,7 +639,9 @@ void PoolManager::StopStoreWorker() {
   }
   store_wake_.notify_all();
   remove_wake_.notify_all();
+  reservation_wake_.notify_all();
   if (store_worker_.joinable()) store_worker_.join();
+  if (reservation_worker_.joinable()) reservation_worker_.join();
   if (remove_worker_.joinable()) {
     if (std::this_thread::get_id() == remove_worker_.get_id()) {
       // Destroyed from inside the remover's own store call: it cannot join
@@ -990,7 +994,9 @@ std::vector<bool> PoolManager::WriteBack(Pool* pool, const std::vector<StoreSlot
     for (size_t i = 0; i < slots.size(); ++i) {
       const auto entry = content.find(slots[i].key);
       if (entry == content.end()) continue;
-      entry->second.writing = false;
+      // Only write-ahead sets writing. A new copy of an evicted key may
+      // already have an independent write-ahead in progress.
+      if (ahead) entry->second.writing = false;
       const bool kept = i >= dropped.size() || !dropped[i];
       if (stored[i] && current && kept) MarkStoredLocked(&entry->second);
     }
@@ -2525,6 +2531,16 @@ OpenResult PoolManager::Open(const std::string& pool_id) {
 
 AllocateResult PoolManager::Allocate(const std::string& pool_id, uint32_t count,
                                      uint32_t min_count) {
+  return Grant(pool_id, count, min_count, false);
+}
+
+AllocateResult PoolManager::Reserve(const std::string& pool_id, uint32_t count,
+                                    uint32_t min_count) {
+  return Grant(pool_id, count, min_count, true);
+}
+
+AllocateResult PoolManager::Grant(const std::string& pool_id, uint32_t count, uint32_t min_count,
+                                  bool defer_writeback) {
   CallScope in_call(this, kAllocate);
   AllocateResult result;
   std::unique_lock<std::mutex> lock(mutex_);
@@ -2535,9 +2551,8 @@ AllocateResult PoolManager::Allocate(const std::string& pool_id, uint32_t count,
   }
   ++pool->busy;  // Retain partial grants and writeback victims across waits.
   const auto deadline = std::chrono::steady_clock::now() + kPinnedWait;
-  // Evicted slots whose content has to reach the backing store before the
-  // owner is given them: until this call returns they are held, and nobody
-  // writes them.
+  // A victim is unindexed and held immediately. Its old bytes must survive
+  // until the write completes, even if we return the slot ID early.
   std::vector<StoreSlot> victims;
   while (result.slots.size() < count) {
     uint32_t slot = 0;
@@ -2563,6 +2578,49 @@ AllocateResult PoolManager::Allocate(const std::string& pool_id, uint32_t count,
   }
   if (!victims.empty()) {
     const StoreCall call = StoreCallLocked(pool);
+    if (defer_writeback && !stopping_ && call.store != nullptr) {
+      if (!reservation_worker_.joinable()) {
+        try {
+          reservation_worker_ = std::thread(&PoolManager::ReservationWorker, this);
+        } catch (const std::exception& error) {
+          MORI_UMBP_WARN("[L1Pool] cannot start reservation worker, writing inline: {}",
+                         error.what());
+        }
+      }
+      if (reservation_worker_.joinable()) {
+        if (++next_reservation_ == 0) ++next_reservation_;
+        result.reservation = next_reservation_;
+        result.pending_slots.reserve(victims.size());
+        // One pin per pending ID bounds the queue by the total slot count.
+        // Retain the pool separately for each batch, including queued work.
+        for (size_t first = 0; first < victims.size(); first += kAheadBatch) {
+          const size_t end = std::min(first + kAheadBatch, victims.size());
+          auto batch = pending_writes_.insert(pending_writes_.end(),
+                                              PendingWrite{pool, call, {}, end - first});
+          batch->slots.reserve(end - first);
+          for (size_t i = first; i < end; ++i) {
+            Slot& slot = pool->slots[victims[i].slot];
+            ++slot.pins;
+            slot.writeback_pending = true;
+            slot.queued_batch = batch;
+            slot.queued_index = static_cast<uint32_t>(i - first);
+            slot.reservation = result.reservation;
+            result.pending_slots.push_back(victims[i].slot);
+            batch->slots.push_back(std::move(victims[i]));
+          }
+          ++pool->busy;
+        }
+        pool->reserved_victims += victims.size();
+        --pool->busy;
+        MORI_UMBP_INFO(
+            "[L1Pool] reserve pool={} reservation={} granted={} pending={} "
+            "reserved_total={} drained_total={}",
+            pool_id, result.reservation, result.slots.size(), victims.size(),
+            pool->reserved_victims, pool->drained_victims);
+        reservation_wake_.notify_one();
+        return result;
+      }
+    }
     ++pool->busy;  // Open, a re-bind and Detach wait for the copy
     for (const auto& victim : victims) ++pool->slots[victim.slot].pins;
     lock.unlock();
@@ -2587,6 +2645,126 @@ AllocateResult PoolManager::Allocate(const std::string& pool_id, uint32_t count,
     result.status = Status::Error("pool " + pool_id + " was quarantined during allocation");
   }
   return result;
+}
+
+void PoolManager::DropQueuedLocked(Pool* pool, Slot& slot) {
+  // The old key was unindexed at reservation time. Invalidate the queue
+  // entry itself before releasing its pin. The same physical ID may be
+  // reserved again before this batch reaches the front of the queue.
+  auto batch = slot.queued_batch;
+  batch->slots[slot.queued_index].slot = kNoSlot;
+  slot.queued_index = kNoSlot;
+  slot.queued_batch = {};
+  if (--batch->remaining == 0) {
+    pending_writes_.erase(batch);
+    --pool->busy;
+  }
+  --slot.pins;
+  slot.writeback_pending = false;
+  ++pool->drained_victims;
+  ++pool->dropped_queued_slots;
+  ++pool->lost_slots;
+}
+
+void PoolManager::ReservationWorker() {
+  std::unique_lock<std::mutex> lock(mutex_);
+  for (;;) {
+    reservation_wake_.wait(lock, [&] { return stopping_ || !pending_writes_.empty(); });
+    if (pending_writes_.empty()) return;  // drain accepted work before shutdown
+    PendingWrite work = std::move(pending_writes_.front());
+    Pool* pool = work.pool;
+    // Claim the entire batch under the same lock as DropQueuedLocked.
+    // Never consult a cancelled source: its ID may already have a new owner.
+    if (work.remaining != work.slots.size()) {
+      work.slots.erase(std::remove_if(work.slots.begin(), work.slots.end(),
+                                      [](const StoreSlot& s) { return s.slot == kNoSlot; }),
+                       work.slots.end());
+    }
+    for (const StoreSlot& source : work.slots) {
+      Slot& slot = pool->slots[source.slot];
+      slot.queued_index = kNoSlot;
+      slot.queued_batch = {};
+    }
+    pending_writes_.pop_front();
+    if (pool->quarantined) continue;
+    lock.unlock();
+    try {
+      WriteBack(pool, work.slots, work.call, /*ahead=*/false);
+    } catch (...) {
+      // Unknown completion may leave DMA reading the old bytes indefinitely.
+      // Keep the pins and retained allocation even on teardown.
+      lock.lock();
+      pool->quarantined = true;
+      MORI_UMBP_ERROR("[L1Pool] reservation writeback failed, quarantining pool={}", pool->id);
+      idle_.notify_all();
+      continue;
+    }
+    lock.lock();
+    for (const StoreSlot& source : work.slots) {
+      Slot& slot = pool->slots[source.slot];
+      --slot.pins;
+      slot.writeback_pending = false;
+    }
+    pool->drained_victims += work.slots.size();
+    --pool->busy;
+    idle_.notify_all();
+  }
+}
+
+Status PoolManager::WaitWritable(const std::string& pool_id, uint64_t reservation,
+                                 const std::vector<uint32_t>& slots, bool drop_queued) {
+  if (reservation == 0 || slots.empty()) return Status::Error("empty reservation or slot list");
+  const auto started = std::chrono::steady_clock::now();
+  // End the server-side wait before the 90 s RPC deadline. A timeout
+  // does not release the reservation or cancel an outstanding DMA.
+  const auto deadline = started + std::chrono::seconds(85);
+  size_t dropped = 0;
+  bool waited_for_copy = false;
+  std::unique_lock<std::mutex> lock(mutex_);
+  for (;;) {
+    // A release, reset or detach may run between completion and wakeup.
+    Pool* pool = FindLocked(pool_id);
+    if (pool == nullptr || !pool->bound || pool->quarantined)
+      return Status::Error("reservation pool unavailable or quarantined: " + pool_id);
+    // Validate the whole request before cancelling even one write.
+    for (uint32_t id : slots) {
+      if (id >= pool->slots.size() || pool->slots[id].state != SlotState::kHeld ||
+          pool->slots[id].reservation != reservation)
+        return Status::Error("stale or invalid slot reservation: " + pool_id);
+    }
+    bool pending = false;
+    for (uint32_t id : slots) {
+      Slot& slot = pool->slots[id];
+      if (drop_queued && slot.queued_index != kNoSlot) {
+        DropQueuedLocked(pool, slot);
+        ++dropped;
+      }
+      pending |= slot.writeback_pending;
+    }
+    if (drop_queued) {
+      if (dropped) idle_.notify_all();  // also wake other waiters on this subset
+      waited_for_copy = pending;
+      drop_queued = false;  // any remaining reads are already owned by the worker
+    }
+    if (!pending) {
+      const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - started)
+                              .count();
+      ++pool->reservation_waits;
+      pool->reservation_wait_micros += micros;
+      if (dropped || waited_for_copy || micros >= 1000 || pool->reservation_waits % 128 == 1)
+        MORI_UMBP_INFO(
+            "[L1Pool] wait writable pool={} reservation={} slots={} micros={} "
+            "outstanding={} waits={} wait_micros_total={} dropped_queued={} "
+            "dropped_queued_total={} waited_for_copy={}",
+            pool_id, reservation, slots.size(), micros,
+            pool->reserved_victims - pool->drained_victims, pool->reservation_waits,
+            pool->reservation_wait_micros, dropped, pool->dropped_queued_slots, waited_for_copy);
+      return {};
+    }
+    if (idle_.wait_until(lock, deadline) == std::cv_status::timeout)
+      return Status::Error("reservation wait timed out with slots still held: " + pool_id);
+  }
 }
 
 Status PoolManager::Commit(const std::string& pool_id, uint64_t committed, uint32_t part) {
@@ -2629,12 +2807,15 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
     return Status::Error("pool " + pool_id + " is not attached and bound");
   }
   const bool fabric = api_->SupportsFabric();
-  if (fabric) {
+  if (fabric || pool->reserved_victims != pool->drained_victims) {
     // Reject a whole batch before mutating it if it would reuse an in-flight
     // destination or change bytes pinned by another tray.
     for (const Op& op : ops) {
       if (op.slot >= pool->slots.size()) continue;
       const Slot& slot = pool->slots[op.slot];
+      if (slot.writeback_pending)
+        return Status::Error("apply during reservation writeback: " + pool_id);
+      if (!fabric) continue;
       // Hold of cached content is a read-only prefix claim. Reuse for different
       // content must go through Allocate, which excludes pinned slots.
       if (slot.writers != 0 || (slot.pins != 0 && op.kind == OpKind::kPublish &&
@@ -2674,6 +2855,7 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
         break;
       case OpKind::kRelease:
         if (s.state != SlotState::kHeld) return fail("release of a slot that is not held");
+        s.reservation = 0;
         --pool->held;
         s.released = stamp;
         if (s.content != nullptr) {
@@ -2902,7 +3084,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
     if (into) {
       const uint32_t dst = options.dst_slots[i];
       if (dst >= pool->slots.size() || pool->slots[dst].state != SlotState::kHeld ||
-          (fabric && pool->slots[dst].content != nullptr)) {
+          pool->slots[dst].writeback_pending || (fabric && pool->slots[dst].content != nullptr)) {
         result.status = Status::Error("fetch into pool " + pool_id + ": slot " +
                                       std::to_string(dst) + " is not a writable held slot");
         break;
@@ -3337,6 +3519,7 @@ std::vector<PoolStats> PoolManager::Stats() const {
     stats.written_ahead_slots = pool.written_ahead_slots;
     stats.loaded_slots = pool.loaded_slots;
     stats.lost_slots = pool.lost_slots;
+    stats.dropped_queued_slots = pool.dropped_queued_slots;
     stats.tier_micros = pool.tier_micros;
     stats.published_slots = pool.published_slots;
     stats.offered_slots = pool.offered_slots;
@@ -3366,6 +3549,15 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
       FetchResult bad;
       bad.status = Status::Error("pool is unavailable or quarantined");
       return bad;
+    }
+    if (!options.probe_only && pool->reserved_victims != pool->drained_victims) {
+      for (uint32_t dst : options.dst_slots) {
+        if (dst < pool->slots.size() && pool->slots[dst].writeback_pending) {
+          FetchResult bad;
+          bad.status = Status::Error("fetch during reservation writeback: " + pool_id);
+          return bad;
+        }
+      }
     }
     use_peers = peer_source_ && !peers_.empty();
     if (api_->SupportsFabric()) {

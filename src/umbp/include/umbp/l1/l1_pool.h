@@ -269,6 +269,10 @@ struct AllocateResult {
   Status status;
   std::vector<uint32_t> slots;
   std::vector<std::string> evicted_keys;
+  // Only Reserve returns a ticket. The owner must wait before overwriting
+  // or releasing any of the slots in pending_slots.
+  uint64_t reservation = 0;
+  std::vector<uint32_t> pending_slots;
 };
 
 // How a Fetch places what it copies (`PoolManager::Fetch`).
@@ -384,6 +388,7 @@ struct PoolStats {
   uint64_t store_released_slots = 0;
   uint64_t store_dropped_held_slots = 0;
   uint64_t store_dropped_keys = 0;
+  uint64_t dropped_queued_slots = 0;  // intentional subset of lost_slots
 };
 
 // What the always-on stall diagnostics have seen (`PoolManager::Diagnostics`).
@@ -422,6 +427,16 @@ class PoolManager {
   // and carry no key.
   AllocateResult Allocate(const std::string& pool_id, uint32_t count,
                           uint32_t min_count = kAllRequired);
+  // Same ownership and eviction order as Allocate. The slot IDs are final,
+  // but dirty victims remain pinned for background writeback.
+  AllocateResult Reserve(const std::string& pool_id, uint32_t count,
+                         uint32_t min_count = kAllRequired);
+  // Wait for a subset of one reservation. A completed ticket remains valid
+  // until release. This fence covers eviction reads, not device Commit.
+  // If drop_queued, discard only the specified victims that the worker
+  // has not claimed. A source already being read stays pinned as usual.
+  Status WaitWritable(const std::string& pool_id, uint64_t reservation,
+                      const std::vector<uint32_t>& slots, bool drop_queued = false);
   static constexpr uint32_t kAllRequired = UINT32_MAX;
   // More parts than a pool has devices to put them on is a caller's mistake.
   static constexpr uint32_t kMaxParts = 64;
@@ -601,8 +616,17 @@ class PoolManager {
 
   static constexpr uint32_t kNoSlot = UINT32_MAX;
 
+  struct PendingWrite;
+  using WriteQueue = std::list<PendingWrite>;
+
   struct Slot {
     SlotState state = SlotState::kVacant;
+    bool writeback_pending = false;
+    // A direct link keeps a demand fence proportional to its requested IDs.
+    // The worker invalidates it under mutex_ before reading any source.
+    uint32_t queued_index = kNoSlot;
+    WriteQueue::iterator queued_batch{};
+    uint64_t reservation = 0;  // retained through completion, invalidated on release
     // A cached slot stands in `Pool::lru`, or in `Pool::kept` when `kept`.
     bool kept = false;
     uint32_t pins = 0;     // in-flight copies reading this slot
@@ -699,6 +723,11 @@ class PoolManager {
     uint64_t served_out_slots = 0;
     uint64_t copy_micros = 0;
     uint64_t written_back_slots = 0;
+    uint64_t reserved_victims = 0;
+    uint64_t drained_victims = 0;  // completed or cancelled
+    uint64_t dropped_queued_slots = 0;
+    uint64_t reservation_waits = 0;
+    uint64_t reservation_wait_micros = 0;
     uint64_t written_ahead_slots = 0;
     uint64_t loaded_slots = 0;
     uint64_t lost_slots = 0;
@@ -750,6 +779,15 @@ class PoolManager {
     std::string space;
     uint64_t generation = 0;
     uint32_t threads = 1;
+  };
+
+  // All source slots are held and pinned. One busy reference keeps the pool
+  // and its layout alive for this entire batch, including time on the queue.
+  struct PendingWrite {
+    Pool* pool;
+    StoreCall call;
+    std::vector<StoreSlot> slots;
+    size_t remaining = 0;
   };
 
   struct Group {
@@ -857,6 +895,10 @@ class PoolManager {
   static std::vector<bool> StoreBlocks(const StoreCall& call,
                                        std::vector<BackingStore::Block> blocks, bool write);
   void StoreWorker();
+  AllocateResult Grant(const std::string& pool_id, uint32_t count, uint32_t min_count,
+                       bool defer_writeback);
+  void ReservationWorker();
+  void DropQueuedLocked(Pool* pool, Slot& slot);
   // What one round of a writer did.
   struct WriterRound {
     int written = -1;          // slots the store took; -1: none were offered
@@ -957,6 +999,10 @@ class PoolManager {
   BackingStoreOptions store_options_;
   std::thread store_worker_;  // the writer: write-through and ahead of eviction
   std::condition_variable store_wake_;
+  std::thread reservation_worker_;
+  std::condition_variable reservation_wake_;
+  WriteQueue pending_writes_;
+  uint64_t next_reservation_ = 1;
   bool stopping_ = false;
   // Load and remove: keys just loaded from the store, to be given up there
   // once its read lease on them has run out.
