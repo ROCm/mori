@@ -29,8 +29,11 @@ namespace collective {
 
 // Complete inline definition of ShmemDeleter in header
 struct ShmemDeleter {
+  // The session that allocated the memory; see ShmemSessionId().
+  uint64_t session = mori::shmem::ShmemSessionId();
+  bool Live() const { return mori::shmem::ShmemSessionLive(session); }
   void operator()(void* ptr) const {
-    if (ptr) {
+    if (ptr && Live()) {
       mori::shmem::ShmemFree(ptr);
     }
   }
