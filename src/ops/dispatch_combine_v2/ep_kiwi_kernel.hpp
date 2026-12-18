@@ -34,15 +34,19 @@
 //                                   as combine's cross-node send staging
 //   kiwi_comb_recv  [W*M] rows      combine rows, producerRank * M + srcTokId
 //   kiwi_flags      [2*W*M] u64     one per row, 64 B apart: dispatch then combine
-//   kiwi_cells      per source      count + epoch, combine barrier, probe
+//   kiwi_cells      per source      two count words (by epoch parity), combine
+//                                   barrier, probe
 //
-// Every flag, epoch and barrier cell holds the round's epoch e and is waited with
-// `>= e`, so nothing is ever cleared. The epoch lives in crossDeviceBarrierFlag:
-// dispatch runs round E + 1 and stores it, combine runs round E. A slot is
-// written for round e + 1 only once its reader is done with round e: a sender
-// starts dispatch e + 1 after its combine e, which ends on every rank's barrier
-// post, which each rank makes after its own dispatch e unpack and combine e
-// reduce, and after flushing the combine puts that read its staging.
+// Every flag and barrier cell holds the round's epoch e and is waited with
+// `>= e`, so nothing is ever cleared; a count word is e << 32 | count. The epoch
+// lives in crossDeviceBarrierFlag: dispatch runs round E + 1 and stores it,
+// combine runs round E. Combine posts its barrier and returns; dispatch e + 1
+// waits for every rank's barrier e before its first row write. A rank posts it
+// after its dispatch e unpack and its combine e reduce, which waited for every
+// row sent to it, so once all have posted no rank still reads a receive,
+// combine or staged row of round e. Counts go out before that wait: a sender
+// reaches round e + 2, which reuses round e's parity, only after the barrier e
+// of the rank that read it.
 //
 // The local buffers are the internode family's fields, repurposed:
 //   destPeTokenCounter     int32 [2W + 1]: per-destination slot allocators [W],
@@ -98,8 +102,9 @@ struct KiwiLayout {
   static constexpr size_t CombFlag(int row) {
     return (static_cast<size_t>(W) * M + row) * kFlagStride;
   }
-  static constexpr size_t CountCell(int src) { return static_cast<size_t>(src) * 16; }
-  static constexpr size_t CountEpochCell(int src) { return static_cast<size_t>(src) * 16 + 8; }
+  static constexpr size_t CountCell(int src, uint64_t epoch) {
+    return static_cast<size_t>(src) * 16 + (epoch & 1) * 8;
+  }
   static constexpr size_t BarrierCell(int src) {
     return static_cast<size_t>(16) * W + static_cast<size_t>(src) * 8;
   }
@@ -121,6 +126,12 @@ __device__ __forceinline__ void StoreSys(uint64_t* p, uint64_t v) {
 __device__ __forceinline__ void WaitAtLeast(const uint64_t* p, uint64_t e) {
   while (LoadSys(p) < e) {
   }
+}
+__device__ __forceinline__ uint64_t WaitCount(const uint64_t* p, uint64_t e) {
+  uint64_t word;
+  while (((word = LoadSys(p)) >> 32) < e) {
+  }
+  return word & 0xffffffffull;
 }
 
 // Reconverges the wave after a lane-divergent wait and orders what the waiting
@@ -149,6 +160,29 @@ __device__ __forceinline__ void GridBarrier(uint64_t* word) {
   __syncthreads();
 }
 
+// Work placement. Block 0 runs the count exchange, the receive prefix and the
+// proxy control push, so item 0 starts on block 1 and block 0 is the last to get
+// work. SpreadBlock is a block's first item in a block-strided loop; SpreadWarp is
+// a wavefront's first item, block-minor, so a short item list spreads over the
+// CUs instead of filling one block.
+__device__ __forceinline__ int SpreadBlock(int blockId, int blockNum) {
+  return (blockId + blockNum - 1) % blockNum;
+}
+__device__ __forceinline__ int SpreadWarp(int warpId, int blockId, int blockNum) {
+  return warpId * blockNum + SpreadBlock(blockId, blockNum);
+}
+
+// This wavefront's share of a block-cooperative copy of `bytes`: whole 1 KiB
+// granules, split evenly over the block's wavefronts.
+__device__ __forceinline__ void BlockSlice(size_t bytes, int warpId, int warpNum, size_t& begin,
+                                           size_t& end) {
+  const size_t granules = (bytes + 1023) / 1024;
+  begin = granules * warpId / warpNum * 1024;
+  end = granules * (warpId + 1) / warpNum * 1024;
+  begin = begin < bytes ? begin : bytes;
+  end = end < bytes ? end : bytes;
+}
+
 // Lane k < topk: the destination rank of expert k, or -1 when the expert is
 // invalid or an earlier expert of the token already goes to that rank. Every
 // lane of the wave must call it.
@@ -170,14 +204,13 @@ __device__ __forceinline__ int UniqueDest(const ep_index_t* indices, int laneId)
   return dup ? -1 : dest;
 }
 
-// The packed row for token t: hidden | indices | weights | scales | srcTokId.
+// The packed row for token t: hidden | indices | weights | scales | srcTokId. The
+// block's wavefronts copy the hidden part in slices (BlockSlice); one wavefront
+// writes the rest with WriteRowMeta.
 template <EpInterNodeKernelCfg kConfig, typename T>
-__device__ __forceinline__ void WriteRow(uint8_t* dst, const EpInterNodeArgs& args, int t,
-                                         int laneId) {
+__device__ __forceinline__ void WriteRowMeta(uint8_t* dst, const EpInterNodeArgs& args, int t,
+                                             int laneId) {
   using L = KiwiLayout<kConfig>;
-  constexpr size_t hiddenBytes = static_cast<size_t>(kConfig.hiddenDim) * sizeof(T);
-  core::WarpCopy<uint8_t, 4>(dst, static_cast<const uint8_t*>(args.inpTokenBuf) + t * hiddenBytes,
-                             hiddenBytes);
   if (laneId < L::K) {
     reinterpret_cast<ep_index_t*>(dst + L::kIdxOff)[laneId] = args.tokenIndices[t * L::K + laneId];
     reinterpret_cast<float*>(dst + L::kWtsOff)[laneId] = args.weightsBuf[t * L::K + laneId];
@@ -216,6 +249,7 @@ __device__ void EpKiwiDispatch_body(EpInterNodeArgs args, const ::mori::cco::cco
   const int numTok = args.curRankNumToken;
   const int gpn = config.gpuPerNode;
   KiwiProxy proxy{comm, globalWarpId};
+  if (globalWarpId == 0) proxy.setActiveQueues(globalWarpNum);
 
   // Counts first, so the receivers' wait overlaps the token loop.
   __shared__ int sendCount[kMaxWorldSize];
@@ -230,60 +264,95 @@ __device__ void EpKiwiDispatch_body(EpInterNodeArgs args, const ::mori::cco::cco
     if (warpId == 0) {
       const bool active = laneId < npes;
       const bool remote = active && (laneId / gpn != myNode);
-      const uint64_t count = active ? static_cast<uint64_t>(sendCount[laneId]) : 0;
+      const uint64_t word = (e << 32) | (active ? static_cast<uint64_t>(sendCount[laneId]) : 0);
+      const size_t cell = L::CountCell(myPe, e);
       if (active && !remote) {
         uint64_t* peer = cells.template GetAs<uint64_t*>(laneId);
-        StoreSys(reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(peer) + L::CountCell(myPe)),
-                 count);
-        __threadfence_system();
-        StoreSys(
-            reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(peer) + L::CountEpochCell(myPe)),
-            e);
+        StoreSys(reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(peer) + cell), word);
       }
       if (__ballot(remote)) {
-        proxy.putValue(
-            laneId, win, EpInterNodeOffset(cells, L::CountCell(myPe)), count,
-            ccoGda_WindowSignalSet{win, EpInterNodeOffset(cells, L::CountEpochCell(myPe)), e},
-            ccoCoopLaneMasked{remote});
+        proxy.putValue(laneId, win, EpInterNodeOffset(cells, cell), word, ccoGda_NoSignal{},
+                       ccoCoopLaneMasked{remote});
       }
     }
   }
 
-  // One wavefront per token: allocate a receive slot on each destination, record
-  // it for combine, then deliver the row.
+  // One block per token: wavefront 0 allocates a receive slot on each destination
+  // and records it for combine; every wavefront copies a slice of the row to the
+  // staging slot and to each same-node destination; then wavefront 0 posts the
+  // cross-node multicast and raises the same-node flags.
+  __shared__ int sDest[kMaxTopk];
+  __shared__ int sSlot[kMaxTopk];
+  __shared__ uint64_t sRemoteMask;
+  __shared__ uint64_t sLocalMask;
   uint8_t* sendBase = args.reg(args.offKiwiSend).template GetAs<uint8_t*>();
-  for (int t = globalWarpId; t < numTok; t += globalWarpNum) {
-    const int dest = UniqueDest<kConfig>(args.tokenIndices + t * L::K, laneId);
+  const uint8_t* cellsLocal = cells.template GetAs<const uint8_t*>();
+  const uint8_t* inp = static_cast<const uint8_t*>(args.inpTokenBuf);
+  size_t sliceBegin, sliceEnd;
+  BlockSlice(hiddenBytes, warpId, warpNum, sliceBegin, sliceEnd);
+  const int firstTok = SpreadBlock(blockId, blockNum);
+  for (int t = firstTok; t < numTok; t += blockNum) {
+    int dest = -1;
     int slot = 0;
-    if (dest >= 0) slot = atomicAdd(&alloc[dest], 1);
-    if (laneId < L::K) {
-      args.dispDestTokIdMap[t * L::K + laneId] =
-          dest >= 0 ? FlatTokenIndex(config, dest, myPe * L::M + slot) : nullTokenId;
-    }
-    const bool remote = dest >= 0 && dest / gpn != myNode;
-    const uint64_t remoteMask = __ballot(remote);
-    if (remoteMask) {
-      uint8_t* staged = sendBase + static_cast<size_t>(t) * L::kSlot;
-      WriteRow<kConfig, T>(staged, args, t, laneId);
-      __threadfence_system();
-      const int row = myPe * L::M + slot;
-      proxy.put(dest, win, EpInterNodeOffset(recv, static_cast<size_t>(row) * L::kSlot), win,
-                EpInterNodeOffset(args.reg(args.offKiwiSend), static_cast<size_t>(t) * L::kSlot),
-                L::kSlot,
-                ccoGda_WindowSignalSet{win, EpInterNodeOffset(flags, L::DispFlag(row)), e},
-                ccoCoopLaneMasked{remote});
-    }
-    uint64_t localMask = __ballot(dest >= 0 && !remote);
-    while (localMask) {
-      const int lane = __ffsll(static_cast<unsigned long long>(localMask)) - 1;
-      localMask &= localMask - 1;
-      const int d = __shfl(dest, lane);
-      const int row = myPe * L::M + __shfl(slot, lane);
-      WriteRow<kConfig, T>(recv.template GetAs<uint8_t*>(d) + static_cast<size_t>(row) * L::kSlot,
-                           args, t, laneId);
-      __threadfence_system();
+    bool remote = false;
+    if (warpId == 0) {
+      if (t == firstTok) {
+        // Every rank's barrier of the previous round (see the header).
+        if (laneId < npes) {
+          WaitAtLeast(reinterpret_cast<const uint64_t*>(cellsLocal + L::BarrierCell(laneId)),
+                      e - 1);
+        }
+        WaveSyncAcquire();
+      }
+      dest = UniqueDest<kConfig>(args.tokenIndices + t * L::K, laneId);
+      if (dest >= 0) slot = atomicAdd(&alloc[dest], 1);
+      if (laneId < L::K) {
+        args.dispDestTokIdMap[t * L::K + laneId] =
+            dest >= 0 ? FlatTokenIndex(config, dest, myPe * L::M + slot) : nullTokenId;
+        sDest[laneId] = dest;
+        sSlot[laneId] = slot;
+      }
+      remote = dest >= 0 && dest / gpn != myNode;
+      const uint64_t remoteMask = __ballot(remote);
+      const uint64_t localMask = __ballot(dest >= 0 && !remote);
       if (laneId == 0) {
-        StoreSys(reinterpret_cast<uint64_t*>(flags.template GetAs<uint8_t*>(d) + L::DispFlag(row)),
+        sRemoteMask = remoteMask;
+        sLocalMask = localMask;
+      }
+    }
+    __syncthreads();
+    const uint64_t remoteMask = sRemoteMask;
+    const uint8_t* src = inp + static_cast<size_t>(t) * hiddenBytes;
+    uint8_t* staged = sendBase + static_cast<size_t>(t) * L::kSlot;
+    if (remoteMask) {
+      if (sliceEnd > sliceBegin) {
+        core::WarpCopy<uint8_t, 4>(staged + sliceBegin, src + sliceBegin, sliceEnd - sliceBegin);
+      }
+      if (warpId == 0) WriteRowMeta<kConfig, T>(staged, args, t, laneId);
+    }
+    for (uint64_t m = sLocalMask; m; m &= m - 1) {
+      const int lane = __ffsll(static_cast<unsigned long long>(m)) - 1;
+      uint8_t* dst = recv.template GetAs<uint8_t*>(sDest[lane]) +
+                     static_cast<size_t>(myPe * L::M + sSlot[lane]) * L::kSlot;
+      if (sliceEnd > sliceBegin) {
+        core::WarpCopy<uint8_t, 4>(dst + sliceBegin, src + sliceBegin, sliceEnd - sliceBegin);
+      }
+      if (warpId == 0) WriteRowMeta<kConfig, T>(dst, args, t, laneId);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (warpId == 0) {
+      if (remoteMask) {
+        const int row = myPe * L::M + slot;
+        proxy.putMulticast(
+            dest, win, EpInterNodeOffset(recv, static_cast<size_t>(row) * L::kSlot), win,
+            EpInterNodeOffset(args.reg(args.offKiwiSend), static_cast<size_t>(t) * L::kSlot),
+            L::kSlot, ccoGda_WindowSignalSet{win, EpInterNodeOffset(flags, L::DispFlag(row)), e},
+            remote);
+      }
+      if (dest >= 0 && !remote) {
+        StoreSys(reinterpret_cast<uint64_t*>(flags.template GetAs<uint8_t*>(dest) +
+                                             L::DispFlag(myPe * L::M + slot)),
                  e);
       }
     }
@@ -294,8 +363,7 @@ __device__ void EpKiwiDispatch_body(EpInterNodeArgs args, const ::mori::cco::cco
     uint64_t count = 0;
     if (laneId < npes) {
       const uint8_t* mine = cells.template GetAs<const uint8_t*>();
-      WaitAtLeast(reinterpret_cast<const uint64_t*>(mine + L::CountEpochCell(laneId)), e);
-      count = LoadSys(reinterpret_cast<const uint64_t*>(mine + L::CountCell(laneId)));
+      count = WaitCount(reinterpret_cast<const uint64_t*>(mine + L::CountCell(laneId, e)), e);
     }
     int inclusive = static_cast<int>(count);
 #pragma unroll
@@ -326,7 +394,8 @@ __device__ void EpKiwiDispatch_body(EpInterNodeArgs args, const ::mori::cco::cco
   uint8_t* outIdx = args.reg(args.offOutIndices).template GetAs<uint8_t*>();
   uint8_t* outWts = args.reg(args.offDispatchOutWeights).template GetAs<uint8_t*>();
   index_t* recvToSrc = args.reg(args.offDispTokIdToSrcTokId).template GetAs<index_t*>();
-  for (int r = globalWarpId; r < total; r += globalWarpNum) {
+  const int spreadWarp = SpreadWarp(warpId, blockId, blockNum);
+  for (int r = spreadWarp; r < total; r += globalWarpNum) {
     const bool started = laneId < npes && begin[laneId] <= r;
     const int src = __popcll(__ballot(started)) - 1;
     const int row = src * L::M + (r - begin[src]);
@@ -353,7 +422,7 @@ __device__ void EpKiwiDispatch_body(EpInterNodeArgs args, const ::mori::cco::cco
     }
   }
   // Cross-node rows need no flush here: every one is waited for by its receiver,
-  // and this send slot is not rewritten before every receiver's combine barrier.
+  // and this send slot is not rewritten before every rank's combine barrier.
 }
 
 template <EpInterNodeKernelCfg kConfig, typename T>
@@ -377,13 +446,14 @@ __device__ void EpKiwiCombine_body(EpInterNodeArgs args, const ::mori::cco::ccoD
       __hip_atomic_load(args.crossDeviceBarrierFlag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   const int gpn = config.gpuPerNode;
   KiwiProxy proxy{comm, globalWarpId};
+  if (globalWarpId == 0) proxy.setActiveQueues(globalWarpNum);
 
   // Send each received row back to its source, at producer * M + srcTokId there.
   const int total = args.totalRecvTokenNum[0];
   const index_t* recvToSrc = args.reg(args.offDispTokIdToSrcTokId).template GetAs<const index_t*>();
   const T* input = static_cast<const T*>(args.inpTokenBuf);
-  bool pushed = false;
-  for (int r = globalWarpId; r < total; r += globalWarpNum) {
+  const int spreadWarp = SpreadWarp(warpId, blockId, blockNum);
+  for (int r = spreadWarp; r < total; r += globalWarpNum) {
     const int flat = recvToSrc[r];
     const int src = PeFromFlatTokenIndex(config, flat);
     const int row = myPe * L::M + LocalTokIdFromFlatTokenIndex(config, flat);
@@ -406,19 +476,30 @@ __device__ void EpKiwiCombine_body(EpInterNodeArgs args, const ::mori::cco::ccoD
                 EpInterNodeOffset(recv, static_cast<size_t>(r) * L::kSlot), hiddenBytes,
                 ccoGda_WindowSignalSet{win, EpInterNodeOffset(flags, L::CombFlag(row)), e},
                 ccoCoopWarp{});
-      pushed = true;
     }
   }
-  // The staging rows are kiwi_recv, which peers write next dispatch: they must be
-  // read out before this rank posts its barrier below.
-  if (pushed) proxy.flush(ccoCoopWarp{});
+  // The staging rows are kiwi_recv, which peers write next dispatch, but no flush
+  // is needed: each row's receiver waits for it before posting its barrier, and
+  // the next dispatch waits for every rank's barrier.
 
-  // Reduce: token t's rows come from the ranks its dest_map entries name.
+  // Reduce: token t's rows come from the ranks its dest_map entries name. With
+  // fewer tokens than wavefronts, each token's hidden range is split into `parts`
+  // slices of whole wavefront-wide vector passes, one wavefront per slice.
   __shared__ T* srcPtrs[kWarpPerBlock][kMaxTopk];
   const uint8_t* combLocal = combRecv.template GetAs<const uint8_t*>();
   const uint8_t* flagsLocal = flags.template GetAs<const uint8_t*>();
   T* out = args.reg(args.offCombineOut).template GetAs<T*>();
-  for (int t = globalWarpId; t < args.curRankNumToken; t += globalWarpNum) {
+  const int numTok = args.curRankNumToken;
+  constexpr int kPassElems = 16 / sizeof(T) * 64;
+  const int passes = static_cast<int>((hiddenDim + kPassElems - 1) / kPassElems);
+  int parts = numTok > 0 ? globalWarpNum / numTok : 1;
+  parts = parts < 1 ? 1 : (parts > passes ? passes : parts);
+  for (int i = spreadWarp; i < numTok * parts; i += globalWarpNum) {
+    const int t = i / parts;
+    const int part = i - t * parts;
+    const size_t colBegin = static_cast<size_t>(passes * part / parts) * kPassElems;
+    size_t colEnd = static_cast<size_t>(passes * (part + 1) / parts) * kPassElems;
+    colEnd = colEnd < hiddenDim ? colEnd : hiddenDim;
     if (laneId < L::K) {
       const int flat = args.dispDestTokIdMap[t * L::K + laneId];
       T* ptr = nullptr;
@@ -426,17 +507,19 @@ __device__ void EpKiwiCombine_body(EpInterNodeArgs args, const ::mori::cco::ccoD
         const int row = PeFromFlatTokenIndex(config, flat) * L::M + t;
         WaitAtLeast(reinterpret_cast<const uint64_t*>(flagsLocal + L::CombFlag(row)), e);
         ptr = reinterpret_cast<T*>(const_cast<uint8_t*>(combLocal) +
-                                   static_cast<size_t>(row) * L::kCombSlot);
+                                   static_cast<size_t>(row) * L::kCombSlot) +
+              colBegin;
       }
       srcPtrs[warpId][laneId] = ptr;
     }
     WaveSyncAcquire();
-    core::WarpAccum<T, 16>(out + static_cast<size_t>(t) * hiddenDim, srcPtrs[warpId], nullptr, L::K,
-                           hiddenDim);
+    core::WarpAccum<T, 16>(out + static_cast<size_t>(t) * hiddenDim + colBegin, srcPtrs[warpId],
+                           nullptr, L::K, colEnd - colBegin);
     __builtin_amdgcn_wave_barrier();
   }
 
-  // Barrier: every rank has reduced and flushed, so its slots may be rewritten.
+  // Barrier: this rank has reduced every row sent to it. Posted, not waited for:
+  // the next dispatch waits before its first row write.
   GridBarrier(reinterpret_cast<uint64_t*>(args.dispatchGridBarrier));
   if (blockId == 0 && warpId == 0) {
     const bool active = laneId < npes;
@@ -449,11 +532,6 @@ __device__ void EpKiwiCombine_body(EpInterNodeArgs args, const ::mori::cco::ccoD
     if (__ballot(remote)) {
       proxy.putValue(laneId, win, EpInterNodeOffset(cells, L::BarrierCell(myPe)), e,
                      ccoGda_NoSignal{}, ccoCoopLaneMasked{remote});
-    }
-    if (active) {
-      WaitAtLeast(reinterpret_cast<const uint64_t*>(cells.template GetAs<const uint8_t*>() +
-                                                    L::BarrierCell(laneId)),
-                  e);
     }
   }
 }

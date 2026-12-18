@@ -776,12 +776,17 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
     def _kiwi_queue_count(self):
         """SPSC queues a kiwi op needs: wavefront w of block b pushes to queue
-        b * KIWI_WARP_PER_BLOCK + w, over the widest grid it launches. 0 otherwise."""
+        b * KIWI_WARP_PER_BLOCK + w, over the widest grid a launch up to the capacity
+        selects. 0 otherwise."""
         if not self._is_kiwi():
             return 0
-        blocks = max(
-            spec.block_num for spec in (*self._dispatch_specs, *self._combine_specs)
-        )
+        specs = [
+            spec
+            for row in self._reachable_schedule(self.cfg)
+            for spec in (row.dispatch, row.combine)
+            if spec.family == "kiwi"
+        ]
+        blocks = max(spec.block_num for spec in specs)
         return blocks * tuning.KIWI_WARP_PER_BLOCK
 
     def _bf16_push_layout(self, cfg):
@@ -979,14 +984,15 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             # needs a QP to every cross-node peer (CROSSNODE, as AsyncLL) and no GDA
             # QPs at all. One SPSC queue per wavefront of its widest grid: a queue
             # has exactly one producer, so none is shared. A wavefront pushes at
-            # most topk ops per token, so small rings keep the pool's footprint down;
-            # one host thread drains them all (D10).
+            # most topk ops per token, so small rings keep the pool's footprint down.
+            # Four host threads drain them (queue q on thread q % 4), as kiwi's own
+            # op does; one thread serialised every cross-node put.
             requirements.gda_connection_type = _cco.GDA_CONNECTION_NONE
             requirements.proxy_connection_type = _cco.GDA_CONNECTION_CROSSNODE
             requirements.proxy_spsc_queue_count = kiwi_queues
             requirements.proxy_mpsc_queue_count = 0
             requirements.proxy_queue_capacity = 256
-            requirements.proxy_thread_count = 1
+            requirements.proxy_thread_count = 4
         if cfg.async_ll and cfg.async_ll_transport == "sdma":
             # One SDMA queue per peer. The transfer kernels run one issuing warp
             # per destination and the queue is picked as (destPe + the op's
@@ -3524,6 +3530,11 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         return kernels
 
     def reset(self):
+        # Kiwi's combine does not wait for the other ranks' barrier posts, so one may
+        # still be in flight and land after the zero below. Its epoch is the current
+        # one at most, so keeping the epoch and seeding every barrier cell with it
+        # makes that late write a no-op.
+        epoch = int(self.cross_device_flag.item()) if self._is_kiwi() else 0
         super().reset()
         self._recv.zero_()
         if self._ll_recv is not None:
@@ -3531,9 +3542,19 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # The arena zero above also cleared the segment error counters, so the
         # segment_error_flags() baseline restarts with them.
         self._seg_error_base = (0, 0)
-        # Kiwi's epoch, counts and flags were all just zeroed with the arena.
+        # Kiwi's counts and flags were all just zeroed with the arena.
         if self._is_kiwi():
             self._kiwi_next = "dispatch"
+            if epoch:
+                w = self.cfg.world_size
+                self.cross_device_flag.fill_(epoch)
+                from_gpu_ptr(
+                    self.arena.local_ptr("kiwi_cells") + 16 * w, (w,), torch.int64
+                ).fill_(epoch)
+                torch.cuda.synchronize()
+                comm = getattr(self, "comm", None)
+                if comm is not None:
+                    comm.barrier()
         # ... and the bases a v2_sdma replay would reuse: none before a fresh dispatch.
         if self._v2sdma:
             self._v2sdma_round += 1
