@@ -75,8 +75,9 @@ def create_connected_engine_pair(
 
 
 def wait_for_gpus():
-    # Transfers do not wait for torch's streams, so finish the kernels that fill buffers.
-    for dev in range(torch.cuda.device_count()):
+    # Transfers do not wait for torch's streams, so finish the kernels that fill buffers on
+    # cuda:0 and cuda:1, the GPUs these tests use.
+    for dev in range(min(2, torch.cuda.device_count())):
         torch.cuda.synchronize(dev)
 
 
@@ -337,26 +338,27 @@ def alloc_and_register_mem(engine_pair, shape):
 
 def check_transfer_result(
     engine_pair,
-    initiator_status,
+    uid_status_list,
     initiator_tensor,
     initiator_tensor_copy,
     target_tensor,
     target_tensor_copy,
-    transfer_uid,
     op_type,
     enable_notification=True,
 ):
     initiator, target = engine_pair
-    wait_status(initiator_status)
-    assert initiator_status.Succeeded()
+    # Compare once every transfer is done: each one covers only part of the tensors.
+    for transfer_uid, initiator_status in uid_status_list:
+        wait_status(initiator_status)
+        assert initiator_status.Succeeded()
 
-    # Only check target inbound status when notification is enabled
-    if enable_notification:
-        target_status = wait_inbound_status(
-            target, initiator.get_engine_desc().key, transfer_uid
-        )
-        assert target_status.Succeeded()
-    else:
+        # Only check target inbound status when notification is enabled
+        if enable_notification:
+            target_status = wait_inbound_status(
+                target, initiator.get_engine_desc().key, transfer_uid
+            )
+            assert target_status.Succeeded()
+    if not enable_notification:
         time.sleep(0.001)
 
     # Verify data correctness
@@ -464,18 +466,16 @@ def test_rdma_backend_ops(
             uid_status_list.append((transfer_uid, transfer_status))
 
     enable_notification = engine_type != "no_notif"
-    for uid, status in uid_status_list:
-        check_transfer_result(
-            engine_pair,
-            status,
-            initiator_tensor,
-            initiator_tensor_copy,
-            target_tensor,
-            target_tensor_copy,
-            uid,
-            op_type,
-            enable_notification,
-        )
+    check_transfer_result(
+        engine_pair,
+        uid_status_list,
+        initiator_tensor,
+        initiator_tensor_copy,
+        target_tensor,
+        target_tensor_copy,
+        op_type,
+        enable_notification,
+    )
 
 
 def test_err_out_of_range(pre_connected_engine_pair):
@@ -615,6 +615,7 @@ def test_new_session_replaces_failed_qp():
         "replace_failed_qp"
     )
     target_tensor = torch.zeros_like(initiator_tensor, device=torch.device("cuda", 1))
+    wait_for_gpus()
     target_mem = target.register_torch_tensor(target_tensor)
 
     status = _write_and_wait(initiator, initiator_mem, target_mem)
@@ -1611,10 +1612,11 @@ def _xgmi_target(conn):
         # Large, so that it is an allocation of its own: an IPC mapping covers the whole
         # allocation, and a stale one would still reach a buffer that shares it.
         buf = torch.zeros(XGMI_IPC_BUFFER_BYTES, dtype=torch.uint8, device="cuda:1")
+        torch.cuda.synchronize(buf.device)  # zeroed before the parent writes
         mem = engine.register_torch_tensor(buf)
         conn.send((engine.get_engine_desc().pack(), mem.pack()))
         conn.recv()  # the parent has written
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(buf.device)
         conn.send(sorted(set(buf[:4096].cpu().tolist())))
     except Exception as e:  # the parent fails on what it receives
         conn.send(repr(e))
