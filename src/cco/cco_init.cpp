@@ -1071,6 +1071,9 @@ static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
       } else {
         MORI_SHMEM_ERROR("ccoMemAlloc: hipMemCreate failed: {} ({})", static_cast<int>(err),
                          hipGetErrorString(err));
+        // Reset the runtime's last error, as on the unsupported-type path: the
+        // caller's next framework launch would report it as its own.
+        (void)hipGetLastError();
       }
       rollbackSlot();
       return -1;
@@ -1081,6 +1084,7 @@ static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
       MORI_SHMEM_ERROR("ccoMemAlloc: hipMemMap failed: {} ({})", static_cast<int>(err),
                        hipGetErrorString(err));
       (void)hipMemRelease(physHandle);
+      (void)hipGetLastError();
       rollbackSlot();
       return -1;
     }
@@ -1106,6 +1110,7 @@ static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
       (void)hipMemUnmap(localVa, alignedSize);
       (void)hipMemRelease(physHandle);
     }
+    (void)hipGetLastError();
     rollbackSlot();
     return -1;
   }

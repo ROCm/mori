@@ -195,10 +195,15 @@ std::unordered_map<void*, FabricAllocation> g_fabricAllocs;
 /* ---------------------------------------------------------------------------------------------- */
 void* FabricMalloc(size_t size, int device) {
   if (size == 0) return nullptr;
+  // A failed HIP call also leaves its error as the runtime's last error;
+  // the caller's next framework call that checks hipGetLastError() (e.g. a torch
+  // kernel launch, after it falls back from this allocation) would report it as
+  // its own. Every failure return below resets it.
 
   ScopedHipDeviceGuard guard;
   if (hipSetDevice(device) != hipSuccess) {
     MORI_IO_WARN("FABRIC: FabricMalloc failed to set device {}", device);
+    (void)hipGetLastError();
     return nullptr;
   }
 
@@ -214,6 +219,7 @@ void* FabricMalloc(size_t size, int device) {
           hipSuccess ||
       gran == 0) {
     MORI_IO_WARN("FABRIC: FabricMalloc granularity query failed on device {}", device);
+    (void)hipGetLastError();
     return nullptr;
   }
   size_t aligned = ((size + gran - 1) / gran) * gran;
@@ -222,6 +228,7 @@ void* FabricMalloc(size_t size, int device) {
   hipError_t err = hipMemCreate(&handle, aligned, &prop, 0);
   if (err != hipSuccess) {
     MORI_IO_WARN("FABRIC: FabricMalloc hipMemCreate failed: {}", hipGetErrorString(err));
+    (void)hipGetLastError();
     return nullptr;
   }
 
@@ -230,6 +237,7 @@ void* FabricMalloc(size_t size, int device) {
   if (err != hipSuccess) {
     (void)hipMemRelease(handle);
     MORI_IO_WARN("FABRIC: FabricMalloc hipMemAddressReserve failed: {}", hipGetErrorString(err));
+    (void)hipGetLastError();
     return nullptr;
   }
   err = hipMemMap(ptr, aligned, 0, handle, 0);
@@ -237,6 +245,7 @@ void* FabricMalloc(size_t size, int device) {
     (void)hipMemAddressFree(ptr, aligned);
     (void)hipMemRelease(handle);
     MORI_IO_WARN("FABRIC: FabricMalloc hipMemMap failed: {}", hipGetErrorString(err));
+    (void)hipGetLastError();
     return nullptr;
   }
   hipMemAccessDesc access = {};
@@ -249,6 +258,7 @@ void* FabricMalloc(size_t size, int device) {
     (void)hipMemAddressFree(ptr, aligned);
     (void)hipMemRelease(handle);
     MORI_IO_WARN("FABRIC: FabricMalloc hipMemSetAccess failed: {}", hipGetErrorString(err));
+    (void)hipGetLastError();
     return nullptr;
   }
 
