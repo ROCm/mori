@@ -1038,10 +1038,17 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
   std::vector<bool> out(keys.size(), false);
   if (!FabricDirectEnabled() || ranges.size() != keys.size() || !KnowsFabricPeer("push:", reader))
     return out;
+  // What the ranges of each key add up to: its class counts those bytes as
+  // read, not the object.  The extents name no window, so a medium is asked
+  // for what it was asked before.
+  std::vector<ObjectExtent> taken(keys.size());
+  for (size_t i = 0; i < keys.size(); ++i) {
+    for (const auto& range : ranges[i]) taken[i].ranged_bytes += range.size;
+  }
   // A local resolve: every hit carries a hold that keeps its pages where they
   // are until this function drops it, which is after the copies finish.
-  auto resolved =
-      BatchResolve(keys, /*include_descs=*/false, /*allow_file_refs=*/false, ResolveReader::kLocal);
+  auto resolved = BatchResolve(keys, /*include_descs=*/false, /*allow_file_refs=*/false,
+                               ResolveReader::kLocal, &taken);
   std::lock_guard<std::mutex> direct_lock(fabric_direct_mutex_);
   std::vector<TransferItem> items;
   std::vector<char> failed(keys.size(), 1);
