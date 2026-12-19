@@ -698,6 +698,8 @@ class PoolManager {
     Layout layout;
     bool bound = false;
     uint64_t committed = 0;  // how far this part's device has got
+
+    bool Positional() const { return bound && layout.regions.front().identity.empty(); }
   };
 
   struct Pool {
@@ -799,6 +801,7 @@ class PoolManager {
     // Per part index, the slot size of each region; empty until a pool of the
     // group binds that part.
     std::vector<std::vector<uint64_t>> unit_bytes;
+    size_t positional_parts = 0;  // Includes bound parts of a pool still assembling.
     std::vector<std::pair<std::string, uint64_t>> schema;
     Content content;
     uint64_t slots = 0;  // of every pool bound so far: what `content` is sized for
@@ -1043,6 +1046,8 @@ class PoolManager {
   mutable std::mutex mutex_;
   std::condition_variable idle_;
   std::unordered_map<std::string, std::unique_ptr<Pool>> pools_;
+  // Rejected mappings whose unmap failed and which belong to no live pool.
+  std::vector<Part> retained_parts_;
   std::unordered_map<std::string, Group> groups_;
   // "pool id#part" of each part being allocated or mapped outside the lock
   std::unordered_set<std::string> attaching_;

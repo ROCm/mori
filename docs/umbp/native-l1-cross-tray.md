@@ -3,7 +3,9 @@
 Built on [MORI #1045](https://github.com/ROCm/mori/pull/1045), with
 [ATOM #3828](https://github.com/ROCm/ATOM/pull/3828). The consumer imports the
 owner's FABRIC HBM and copies directly into its held KV slots. gRPC carries
-metadata; there is no staging buffer, lower tier, or persistent mapping cache.
+metadata. The peer copy uses no staging buffer or persistent mapping cache.
+An [optional backing store](multipart-fabric-dram.md) can restore missing blocks
+after the source pool detaches.
 Local sharing runs first; peers extend the prefix in windows of up to 128 keys.
 Each window selects one peer and is pinned, copied and released before the next
 window. Peer discovery stops at the first valid full-window hit. Fetch stops at

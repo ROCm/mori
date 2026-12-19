@@ -789,6 +789,7 @@ PoolManager::~PoolManager() {
   bool retained = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    retained = !retained_parts_.empty();
     for (auto& entry : pools_) {
       Pool& pool = *entry.second;
       if (pool.busy != 0 || pool.quarantined) {
@@ -814,6 +815,7 @@ PoolManager::~PoolManager() {
 
 bool PoolManager::HasPendingCopies() const {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (!retained_parts_.empty()) return true;
   return std::any_of(pools_.begin(), pools_.end(), [](const auto& entry) {
     return entry.second->busy != 0 || entry.second->quarantined;
   });
@@ -1953,8 +1955,8 @@ Status PoolManager::WaitIdleLocked(std::unique_lock<std::mutex>& lock, const std
   Pool* original = FindLocked(pool_id);
   const uint64_t serial = original != nullptr ? original->serial : 0;
   const bool fabric = original != nullptr && api_->SupportsFabric();
-  // FABRIC stages detach the same pool. Wait for the first unmap under the same deadline.
-  const bool join_unmap = detaching && fabric && original->parts.size() > 1;
+  // All parts detach the same pool. Only the first caller unmaps it.
+  const bool join_unmap = detaching && original != nullptr && original->parts.size() > 1;
   const auto idle = [&] {
     Pool* p = FindLocked(pool_id);
     if (p == nullptr || p->serial != serial) return true;
@@ -1995,15 +1997,28 @@ Status PoolManager::DestroyLocked(std::unique_lock<std::mutex>& lock, Pool* pool
   pool->unmapping = true;
   idle_.notify_all();
   lock.unlock();
+  uint64_t bytes = 0;
   for (Part& part : pool->parts) {
+    bytes += part.bytes;
     status = ReleasePart(part);
     if (!status.ok) break;
   }
   lock.lock();
   pool->unmapping = false;
-  if (status.ok) pools_.erase(pool_id);
   idle_.notify_all();
   if (!status.ok) return Status::Error("detach: " + status.error + "; retain allocation");
+  // Retire the layout, but preserve the group's backing-store generation.
+  if (auto it = groups_.find(pool->group); it != groups_.end()) {
+    Group& group = it->second;
+    group.slots -= pool->num_slots;
+    if (!group.slots) group.schema.clear();
+    for (const Part& part : pool->parts) {
+      if (part.Positional()) --group.positional_parts;
+    }
+    if (!group.positional_parts) group.unit_bytes.clear();
+  }
+  pools_.erase(pool_id);
+  MORI_UMBP_INFO("[L1Pool] destroyed pool={} bytes={}", pool_id, bytes);
   return {};
 }
 
@@ -2103,7 +2118,11 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
   if (ok && store != nullptr) {
     std::string why;
     part.registered = store->AddMemory(part.base, bytes, device, &why, adopt ? &external : nullptr);
-    if (!part.registered) {
+    if (!part.registered && api_->SupportsFabric()) {
+      result.status = Status::Error(
+          "FABRIC backing-store registration failed (requires UMBP_TRANSFER_MODE=fabric_strict)");
+      if (!why.empty()) result.status.error += ": " + why;
+    } else if (!part.registered) {
       MORI_UMBP_WARN(
           "[L1Pool] the backing store did not take pool={} part={}: {}; the pool's evicted "
           "content is not kept",
@@ -2127,11 +2146,11 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
   part.external_offset = offset;
   // Another part may have created the pool while this one was importing.
   Pool* pool = FindLocked(pool_id);
-  if (api_->SupportsFabric() && store != nullptr && !part.registered) {
-    result.status = Status::Error("FABRIC backing-store registration failed");
-  } else if (pool != nullptr &&
-             (pool->quarantined || pool->group != group || pool->parts.size() != spec.count ||
-              pool->parts[spec.index].attached)) {
+  const auto conflicts = [&] {
+    return pool && (pool->quarantined || pool->group != group || pool->parts.size() != spec.count ||
+                    pool->parts[spec.index].attached);
+  };
+  if (result.status.ok && conflicts()) {
     result.status = Status::Error("pool " + pool_id + " changed while part " +
                                   std::to_string(spec.index) + " was attaching");
   }
@@ -2141,22 +2160,17 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
     const Status cleanup = ReleasePart(part);
     lock.lock();
     attaching_.erase(attach_key);
-    if (!cleanup.ok) {
-      // Retain the failed mapping together with any parts already attached.
-      auto& retained = pools_[pool_id];
-      if (retained == nullptr) {
-        retained = std::make_unique<Pool>();
-        retained->id = pool_id;
-        retained->group = group;
-        retained->serial = next_serial_++;
-      }
-      retained->quarantined = true;
-      retained->parts.push_back(std::move(part));
-      result.status.error += "; " + cleanup.error;
+    if (cleanup.ok) return result;
+    result.status.error += "; " + cleanup.error + "; retain allocation";
+    pool = FindLocked(pool_id);
+    // Only a matching sibling can quarantine the pool, in its own slot.
+    if (conflicts()) {
+      retained_parts_.push_back(std::move(part));
+      return result;
     }
-    return result;
+  } else {
+    attaching_.erase(attach_key);
   }
-  attaching_.erase(attach_key);
   if (pool == nullptr) {
     auto created = std::make_unique<Pool>();
     created->id = pool_id;
@@ -2166,11 +2180,15 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
     pool = created.get();
     pools_[pool_id] = std::move(created);
   }
-  result.memory = part.exported;
   pool->parts[spec.index] = std::move(part);
+  if (!result.status.ok) {
+    pool->quarantined = true;
+    return result;
+  }
   MORI_UMBP_INFO("[L1Pool] attached pool={} part={}/{} group={} device={} bytes={}{}", pool_id,
                  spec.index, spec.count, group, device, bytes,
                  adopt ? " (adopted from its owner)" : "");
+  result.memory = pool->parts[spec.index].exported;
   result.bytes = bytes;
   result.created = true;
   return result;
@@ -2288,6 +2306,7 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
   }
   Group& current = groups_[pool->group];
   if (!named) {
+    if (!part->Positional()) ++current.positional_parts;
     if (current.unit_bytes.size() <= part_index) current.unit_bytes.resize(part_index + 1);
     current.unit_bytes[part_index] = std::move(units);
   }
@@ -3270,7 +3289,8 @@ std::vector<uint64_t> PoolManager::Units(const Pool& pool) {
 
 bool PoolManager::PeerShapeLocked(const std::string& group, const std::vector<uint64_t>& units,
                                   const std::string& layout) const {
-  if (groups_.count(group) == 0) return true;  // Absent group is a clean miss.
+  const auto it = groups_.find(group);
+  if (it == groups_.end() || it->second.slots == 0) return true;  // Clean miss.
   for (const auto& [id, pool] : pools_)
     if (pool->group == group && pool->bound && pool->peer_layout == layout && Units(*pool) == units)
       return true;

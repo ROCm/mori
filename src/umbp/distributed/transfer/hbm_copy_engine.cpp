@@ -810,19 +810,15 @@ void HbmCopyEngine::Prewarm(size_t gather_streams_per_device) {
     if (hipHostMalloc(&host_bytes, kPrewarmCopyBytes, hipHostMallocDefault) == hipSuccess &&
         hipMalloc(&device_bytes, kPrewarmCopyBytes) == hipSuccess) {
       // The hipMemcpy fallback runs on the null stream.
-      if (hipMemcpy(device_bytes, host_bytes, kPrewarmCopyBytes, hipMemcpyHostToDevice) !=
-          hipSuccess)
-        WaitForHipStreamDrain(nullptr, device_id, "HBM prewarm H2D");
-      if (hipMemcpy(host_bytes, device_bytes, kPrewarmCopyBytes, hipMemcpyDeviceToHost) !=
-          hipSuccess)
-        WaitForHipStreamDrain(nullptr, device_id, "HBM prewarm D2H");
+      (void)hipMemcpy(device_bytes, host_bytes, kPrewarmCopyBytes, hipMemcpyHostToDevice);
+      (void)hipMemcpy(host_bytes, device_bytes, kPrewarmCopyBytes, hipMemcpyDeviceToHost);
     }
     for (hipStream_t stream : streams) {
       if (hipStreamSynchronize(stream) == hipSuccess) {
         GatherStreamPool::Instance().Release(device_id, stream);
         ++warmed;
       } else {
-        WaitForHipStreamDrain(stream, device_id, "HBM prewarm gather");
+        (void)hipGetLastError();
         GatherStreamPool::Instance().Discard(device_id);
       }
     }
@@ -1191,7 +1187,6 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
       }
     }
     if (err != hipSuccess) {
-      WaitForHipStreamDrain(nullptr, want_device, "HBM hipMemcpy");
       MORI_UMBP_ERROR("[HbmCopyEngine] hipMemcpy kind={} dev={} failed: {}", static_cast<int>(kind),
                       want_device, hipGetErrorString(err));
       failures.push_back(TransferFailure{plan.tags, static_cast<uint32_t>(err),

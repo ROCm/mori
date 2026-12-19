@@ -492,10 +492,7 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
     }
 
     const uint64_t slot_id = next_slot_id_.fetch_add(1, std::memory_order_relaxed);
-    out.owner_pull = req.NeedsOwnerPull(buffer_ref_);
-    const bool hold = req.hold_until_commit && !out.owner_pull;
-    const auto deadline =
-        hold ? std::chrono::steady_clock::time_point::max() : now + cfg_.pending_ttl;
+    const auto deadline = out.SetPendingLease(req.hold_until_commit, cfg_.pending_ttl, now);
     pending_.emplace(slot_id, PendingSlot{slot_id, req.key, span, req.size, deadline});
 
     out.outcome = AllocateOutcome::kSuccessAllocated;
@@ -506,7 +503,6 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
     }
     out.size = req.size;
     out.page_size = cfg_.page_size;
-    out.pending_ttl_ms = hold ? 0 : static_cast<uint64_t>(cfg_.pending_ttl.count());
     if (!buffer_desc_.empty()) {
       out.descs = {BufferMemoryDescBytes{kStagingBufferIndex, buffer_desc_}};
     }

@@ -29,6 +29,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -59,6 +60,7 @@ class RecordingApi final : public MemoryApi {
     return true;
   }
   void Free(int device, void* base, uint64_t bytes) override {
+    if (on_free) on_free(device);
     {
       std::lock_guard<std::mutex> lock(mutex_);
       ++frees;
@@ -112,6 +114,7 @@ class RecordingApi final : public MemoryApi {
   bool fail_copies = false;
   int fail_drain_device = -1;
   std::function<void(int)> on_synchronize;
+  std::function<void(int)> on_free;
 
  private:
   std::mutex mutex_;
@@ -1068,6 +1071,30 @@ TEST_F(L1PartsTest, DetachReleasesEveryPart) {
   EXPECT_EQ(api->frees, frees + 2);
   EXPECT_TRUE(manager->Detach("r0").ok);  // the rank's other runner detaching the same pool
   EXPECT_EQ(api->frees, frees + 2);
+}
+
+TEST_F(L1PartsTest, ConcurrentIpcDetachWaitsForTheLastPart) {
+  using namespace std::chrono_literals;
+  Bring(0);
+  std::promise<void> freeing, joining, resume;
+  api->on_free = [&](int device) {
+    if (device != Device(0, 1)) return;
+    freeing.set_value();
+    EXPECT_EQ(resume.get_future().wait_for(2s), std::future_status::ready);
+  };
+  auto first = std::async(std::launch::async, [&] { return manager->Detach("r0"); });
+  EXPECT_EQ(freeing.get_future().wait_for(2s), std::future_status::ready);
+  auto second = std::async(std::launch::async, [&] {
+    joining.set_value();
+    return manager->Detach("r0");
+  });
+  joining.get_future().wait();
+  EXPECT_EQ(second.wait_for(50ms), std::future_status::timeout);
+  resume.set_value();
+  EXPECT_TRUE(first.get().ok);
+  EXPECT_TRUE(second.get().ok);
+  api->on_free = {};
+  EXPECT_EQ(api->frees, 2);
 }
 
 // A backing store over a map: what the pools ask of it is counted, and a test
@@ -3123,6 +3150,41 @@ TEST(L1NamedLayout, RejectsMissingDuplicateMixedAndMismatchedFieldsBeforeOpening
   // A failed rebind preserves the complete usable schema and slot table.
   EXPECT_FALSE(manager.BindLayout("pp", {8, {{0, 4, "missing"}}}, 1).ok);
   EXPECT_TRUE(manager.Open("pp").status.ok);
+}
+
+TEST(L1NamedLayout, GroupCanChangeSchemaOnlyAfterLastBoundPoolDetaches) {
+  PoolManager manager(std::make_shared<RecordingApi>());
+  const Layout named{8, {{0, 4, "K"}}};
+  const Layout changed{8, {{0, 4, "V"}}};
+  for (const auto& id : {"a", "b", "c"}) {
+    ASSERT_TRUE(manager.Attach(id, "g", 0, 512).status.ok);
+  }
+  ASSERT_TRUE(manager.BindLayout("a", TestLayout()).ok);
+  EXPECT_FALSE(manager.BindLayout("b", named).ok);
+  ASSERT_TRUE(manager.Detach("a").ok);
+  ASSERT_TRUE(manager.BindLayout("b", named).ok);
+  ASSERT_TRUE(manager.BindLayout("c", named).ok);
+  ASSERT_TRUE(manager.Detach("b").ok);
+  EXPECT_FALSE(manager.BindLayout("c", changed).ok);
+  EXPECT_FALSE(manager.BindLayout("c", TestLayout()).ok);
+  ASSERT_TRUE(manager.Detach("c").ok);
+  ASSERT_TRUE(manager.Attach("a", "g", 0, 512).status.ok);
+  ASSERT_TRUE(manager.BindLayout("a", changed).ok);
+  ASSERT_TRUE(manager.Detach("a").ok);
+  ASSERT_TRUE(manager.Attach("b", "g", 0, 512).status.ok);
+  EXPECT_TRUE(manager.BindLayout("b", TestLayout()).ok);
+}
+
+TEST(L1NamedLayout, PartiallyBoundPositionalLayoutRetiresWithItsPool) {
+  PoolManager manager(std::make_shared<RecordingApi>());
+  ASSERT_TRUE(manager.Attach("pp", "g", 0, 512, {}, {0, 2}).status.ok);
+  ASSERT_TRUE(manager.Attach("dp", "g", 1, 512).status.ok);
+  const Layout named{8, {{0, 4, "K"}}};
+  ASSERT_TRUE(manager.BindLayout("pp", named).ok);
+  ASSERT_TRUE(manager.BindLayout("pp", TestLayout()).ok);
+  EXPECT_FALSE(manager.BindLayout("dp", named).ok);
+  ASSERT_TRUE(manager.Detach("pp").ok);
+  EXPECT_TRUE(manager.BindLayout("dp", named).ok);
 }
 
 }  // namespace

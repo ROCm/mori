@@ -299,11 +299,13 @@ TEST_F(L1PeerTest, FailedPartCleanupRetainsOtherOwnersMappings) {
     const auto attached =
         dest->Attach("pp", "pp", part, kBytes, {handle, 0, "hip_fabric"}, PartSpec{part, 2});
     EXPECT_EQ(attached.status.ok, part == 0);
+    if (part == 1) EXPECT_NE(attached.status.error.find("fabric_strict"), std::string::npos);
   }
   const auto stats = dest->Stats();
   const auto pp =
       std::find_if(stats.begin(), stats.end(), [](const auto& row) { return row.pool_id == "pp"; });
   ASSERT_NE(pp, stats.end());
+  EXPECT_EQ(pp->parts, 2u);
   EXPECT_EQ(pp->bytes, 2 * kBytes);
   EXPECT_TRUE(dest->HasPendingCopies());
   EXPECT_FALSE(dest->Detach("pp").ok);
@@ -378,6 +380,47 @@ TEST_F(L1PeerTest, ReplacementAndDetachRejectPendingSiblingThroughCleanup) {
   EXPECT_EQ(dest_api->unimports, 1);
   EXPECT_TRUE(AttachPart(0, 5).status.ok);
   EXPECT_EQ(dest_api->unimports, 2);
+}
+
+TEST_F(L1PeerTest, FailedConflictingUnmapLeavesTheLivePoolIntact) {
+  // The one-part owner finishes binding while a conflicting part is importing.
+  bool entered = false;
+  dest_api->on_import = [&] {
+    if (entered) return;
+    entered = true;
+    ASSERT_TRUE(AttachPart(0, 3, 1).status.ok);
+    ASSERT_TRUE(dest->BindLayout("pp", kLayout).ok);
+  };
+  dest_api->on_unimport = [](int device, void*) {
+    if (device == 1) throw std::runtime_error("unmap failed");
+  };
+  const auto rejected = AttachPart(1, 4);
+  dest_api->on_import = {};
+  dest_api->on_unimport = {};
+  EXPECT_FALSE(rejected.status.ok);
+  EXPECT_NE(rejected.status.error.find("retain allocation"), std::string::npos);
+  const auto stats = dest->Stats();
+  const auto pp =
+      std::find_if(stats.begin(), stats.end(), [](const auto& row) { return row.pool_id == "pp"; });
+  ASSERT_NE(pp, stats.end());
+  EXPECT_EQ(pp->parts, 1u);
+  EXPECT_EQ(pp->bytes, kBytes);
+  EXPECT_TRUE(dest->Open("pp").status.ok);
+  EXPECT_TRUE(dest->Allocate("pp", 1).status.ok);
+  EXPECT_TRUE(dest->Detach("pp").ok);
+  EXPECT_TRUE(dest->HasPendingCopies());
+}
+
+TEST_F(L1PeerTest, IdleGroupIsACleanPeerMiss) {
+  ASSERT_TRUE(source->Detach("src").ok);
+  const auto probe = source->Probe("g", {"a"}, {8});
+  EXPECT_TRUE(probe.status.ok);
+  EXPECT_EQ(probe.available, 0u);
+  auto request = Read();
+  request.unit_bytes = {8};
+  const auto read = source->AcquireRead(request);
+  EXPECT_TRUE(read.status.ok);
+  EXPECT_EQ(read.available, 0u);
 }
 
 TEST_P(L1PeerRunTest, CoalescesOnlyValidatedContiguousRangesInOneDescriptor) {

@@ -1481,7 +1481,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
     const bool has_master = backend_config_.distributed.has_value() &&
                             !backend_config_.distributed->master_config.master_address.empty();
-    if (has_master && !client_->SupportsRangedIO()) {
+    const bool direct_fabric =
+        l1_fabric_ && has_master &&
+        backend_config_.distributed->io_engine.mode == UMBPTransferMode::kFabricStrict;
+    if (has_master && !direct_fabric && !client_->SupportsRangedIO()) {
       MORI_UMBP_WARN(
           "[StandaloneServer] UMBP_L1_DRAM_STORE with a master and no ranged scratch arena: an "
           "evicted L1 slot the master routes to another node cannot be sent and is lost");

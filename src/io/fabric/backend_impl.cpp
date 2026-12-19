@@ -160,6 +160,10 @@ struct TransferCompletion {
       if (err != hipSuccess) (void)hipGetLastError();
       if (err == hipErrorNotReady) return;
       queryError = err;
+      if (err != hipSuccess) {
+        status->SetMessage(std::string("FABRIC: hipEventQuery failed: ") + hipGetErrorString(err) +
+                           ". Retain buffers until stream completion.");
+      }
     }
     // Preserve the first error and keep the mapping until the stream confirms drain.
     if (queryError != hipSuccess) {

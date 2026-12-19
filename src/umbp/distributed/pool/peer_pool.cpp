@@ -92,6 +92,16 @@ uint64_t UsedBytes(const TierCapacity& capacity) {
              : 0;
 }
 
+// A remote writer can push to host memory only over RDMA. Otherwise the
+// owner must copy from the writer's exportable HBM when the writer offers it.
+bool NeedsOwnerPull(const PoolPlacementRequest& request, const AllocateResult& allocation) {
+  if (!request.remote_writer || !request.writer_offers_pull || allocation.pages.empty())
+    return false;
+  return request.writer_requires_fabric || allocation.descs.empty() ||
+         std::any_of(allocation.descs.begin(), allocation.descs.end(),
+                     [](const auto& desc) { return desc.desc_bytes.empty(); });
+}
+
 }  // namespace
 
 PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy,
@@ -693,14 +703,15 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
       }
 
       const bool fabric = FabricDirectEnabled();
+      const bool hbm = backend->Tier() == TierType::HBM;
       std::vector<AllocateRequest> backend_requests;
       backend_requests.reserve(indices.size());
       for (size_t index : indices) {
         const auto& request = requests[index];
         AllocateRequest entry{request.key, request.size, request.preferred_numa_node};
-        entry.hold_until_commit = fabric;
-        entry.writer_offers_pull = fabric && request.remote_writer && request.writer_offers_pull;
-        entry.writer_requires_fabric = request.writer_requires_fabric;
+        // Only local writers and remote pushes to HBM can write these pages
+        // directly over FABRIC. An owner pull takes its hold at BeginOwnerPull.
+        entry.hold_until_commit = fabric && (!request.remote_writer || hbm);
         backend_requests.push_back(std::move(entry));
       }
 
@@ -718,8 +729,9 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
             auto& allocation = out[index].allocation;
             const uint64_t slot_id = allocation.slot_id;
             const auto ttl_ms = allocation.pending_ttl_ms;
-            if (fabric && ttl_ms != 0 && !allocation.owner_pull) {
+            if (backend_requests[i].hold_until_commit && ttl_ms != 0) {
               // Never expose an expiring destination to a GPU writer.
+              MORI_UMBP_ERROR("[PeerPool] backend {} did not honor hold_until_commit", backend_id);
               backend->BatchAbort({slot_id});
               out[index].allocation = AllocateResult{};
               pending_keys_.erase(requests[index].key);
@@ -730,7 +742,7 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
                             : std::chrono::steady_clock::now() + std::chrono::milliseconds(ttl_ms);
             auto& pending = pending_keys_[requests[index].key];
             pending = PendingPlacement{backend_id, slot_id, expires_at, nullptr};
-            if (allocation.owner_pull) {
+            if (fabric && !hbm && NeedsOwnerPull(requests[index], allocation)) {
               pending.pull = std::make_shared<PullSlot>(
                   PullSlot{std::move(allocation.pages), allocation.page_size, allocation.size});
               allocation.pages.clear();

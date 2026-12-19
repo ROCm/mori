@@ -42,6 +42,11 @@ on each destination device, copies all parts, and reports slots only after all
 copies complete. Unknown copy/cleanup completion retains source pins,
 destination writers, and mappings, and quarantines the destination pool.
 
+For direct calls with registered GPU memory, a lost peer reply can raise
+`mori.umbp.TransferCompletionUnknown`. Keep the affected buffers allocated and
+registered until the peer has stopped using them. Retrying or reusing the
+buffers as if the operation had missed can corrupt a concurrent transfer.
+
 ## Sharing different PP and DP partitions
 
 By default, region order and part boundaries define a positional layout. Such

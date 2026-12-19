@@ -123,6 +123,12 @@ For FABRIC transfers, `TransferStatus.Message()` reports routing rejection reaso
 specific HIP call and error when a remote memory import fails. Registration failures appear
 in logs; when another backend is selected, an INFO log gives the Fabric reason and the fallback.
 
+If a FABRIC event query fails after submission, `Message()` reports the error while
+the status stays `IN_PROGRESS` until HIP confirms that the stream has drained.
+Use C++ `WaitFor(timeoutMs)` for bounded polling. Keep the status, engine and both
+buffers alive while the transfer is pending. A persistent GPU fault can block
+`Wait()` indefinitely. A timeout alone does not make the buffers safe to reuse.
+
 ## Example: Basic Read/Write
 
 ```python

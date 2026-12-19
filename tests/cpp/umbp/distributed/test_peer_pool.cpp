@@ -2253,13 +2253,14 @@ TEST(PeerPoolFabricDirect, OwnerPullIsOnlyForWritesThatNeedAndOfferIt) {
   const auto plain = node.pool->BatchAllocate({node.Write("plain", 64, /*offer=*/false)}).front();
   EXPECT_FALSE(plain.owner_pull);
   EXPECT_FALSE(plain.allocation.pages.empty());
-  EXPECT_EQ(plain.allocation.pending_ttl_ms, 0u);
+  EXPECT_GT(plain.allocation.pending_ttl_ms, 0u);
   // A writer in this process copies into the tier itself.
   auto local = node.Write("local", 64);
   local.remote_writer = false;
   const auto direct = node.pool->BatchAllocate({local}).front();
   EXPECT_FALSE(direct.owner_pull);
   EXPECT_EQ(direct.allocation.pending_ttl_ms, 0u);
+  EXPECT_TRUE(node.pool->BatchAbort({{direct.backend_id, direct.allocation.slot_id}}).front());
   // Without the fabric enabled on this node there is no GPU to copy with.
   node.pool->EnableFabricDirect(nullptr);
   EXPECT_FALSE(node.pool->BatchAllocate({node.Write("off", 64)}).front().owner_pull);
@@ -2269,7 +2270,8 @@ TEST(PeerPoolFabricDirect, OwnerPullIsOnlyForWritesThatNeedAndOfferIt) {
   FabricShapedEngine registering;
   registering.describe_host = true;
   BackendRegistry registry;
-  RegisterPageBackend(&registry, &registering, "dram", TierType::DRAM, 64, 4);
+  RegisterPageBackend(&registry, &registering, "dram", TierType::DRAM, kHostPage, 1, kNoExpiry,
+                      std::chrono::milliseconds(1));
   ASSERT_TRUE(registry.Get("dram")->BufferRef(0).HasMemoryDesc());
   KnownPeers peers;
   PeerPool pool(&registry, MakeSingleBackendPolicy(), &registering);
@@ -2279,10 +2281,33 @@ TEST(PeerPoolFabricDirect, OwnerPullIsOnlyForWritesThatNeedAndOfferIt) {
   const auto reachable = pool.BatchAllocate({mixed}).front();
   EXPECT_FALSE(reachable.owner_pull);
   EXPECT_FALSE(reachable.allocation.pages.empty());
-  EXPECT_EQ(reachable.allocation.pending_ttl_ms, 0u);
-  const auto strict = pool.BatchAllocate({node.Write("strict", 64)}).front();
+  EXPECT_EQ(reachable.allocation.pending_ttl_ms, 1u);
+  // The RDMA writer disappeared. A new writer can retry the same key.
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  const auto strict = pool.BatchAllocate({node.Write("mixed", 64)}).front();
   EXPECT_TRUE(strict.owner_pull);
   EXPECT_GT(strict.allocation.pending_ttl_ms, 0u);
+}
+
+TEST(PeerPoolFabricDirect, RemoteHbmPushHoldsPagesAcrossShutdownUntilAbort) {
+  FabricShapedEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hbm", TierType::HBM, kHostPage, 1);
+  KnownPeers peers;
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  pool.EnableFabricDirect(&peers);
+  auto request = HbmPutFromGpu("kv", 0);
+  request.remote_writer = request.writer_offers_pull = request.writer_requires_fabric = true;
+  const auto slot = pool.BatchAllocate({request}).front();
+  ASSERT_EQ(slot.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+  EXPECT_FALSE(slot.owner_pull);
+  EXPECT_EQ(slot.allocation.pending_ttl_ms, 0u);
+  auto* backend = registry.Get("hbm");
+  backend->Shutdown();
+  EXPECT_EQ(engine.deregistrations, 0);
+  EXPECT_TRUE(pool.BatchAbort({{slot.backend_id, slot.allocation.slot_id}}).front());
+  backend->Shutdown();
+  EXPECT_EQ(engine.deregistrations, 1);
 }
 
 TEST(PeerPoolFabricDirect, FullDramSpillsToSsdAndHoldsStagingUntilAbortOrCommit) {
@@ -2329,9 +2354,15 @@ TEST(PeerPoolFabricDirect, FullDramSpillsToSsdAndHoldsStagingUntilAbortOrCommit)
   EXPECT_EQ(local.allocation.pending_ttl_ms, 0u);
   ASSERT_TRUE(pool.BatchAbort({{cold_id, local.allocation.slot_id}}).front());
 
+  request.remote_writer = true;
+  const auto push = pool.BatchAllocate({request}).front();
+  EXPECT_FALSE(push.owner_pull);
+  EXPECT_EQ(push.allocation.pending_ttl_ms, 50u);
+  ASSERT_TRUE(pool.BatchAbort({{cold_id, push.allocation.slot_id}}).front());
+
   // Sweep an abandoned remote write. A different key must reuse the only span
   // without relying on same-key cleanup in PeerPool.
-  request.remote_writer = request.writer_offers_pull = request.writer_requires_fabric = true;
+  request.writer_offers_pull = request.writer_requires_fabric = true;
   const auto abandoned = pool.BatchAllocate({request}).front();
   ASSERT_TRUE(abandoned.owner_pull);
   EXPECT_EQ(abandoned.allocation.pending_ttl_ms, 50u);

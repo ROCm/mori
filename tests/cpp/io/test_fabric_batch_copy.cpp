@@ -330,11 +330,14 @@ void QueryFailure(Pair& p, bool blocking) {
   const auto poll = status.WaitFor(0);
   hooks.failEventQuery = false;
   const auto timed = status.WaitFor(5);
+  const auto pending = status.Message();
   hooks.delayDrain = blocking;  // Force WaitFor(-1) through the blocking callback.
   const auto result = status.WaitFor(blocking ? -1 : 5000);
   fabric::SetCopyTestHooks(nullptr);
   Require(poll == StatusCode::IN_PROGRESS && timed == StatusCode::IN_PROGRESS,
           "query failure settled before stream drain");
+  Require(pending.find("Retain buffers") != std::string::npos,
+          "pending failure did not warn the caller to retain buffers");
   Require(result == StatusCode::ERR_GPU_OP &&
               status.Message().find("hipEventQuery failed") != std::string::npos,
           "lost event query failure after drain");

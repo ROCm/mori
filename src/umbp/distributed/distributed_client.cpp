@@ -98,9 +98,8 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
   // NUMA layout for a client many GPUs share.  Its page size matters too: each
   // arena is one NIC memory region, and hugepages cut its translation entries.
   //
-  // Zero-sized is the default and means "this deployment does not do ranged
-  // I/O": no arena, no registration, and SupportsRangedIO() reports false, so
-  // a client that never issues ranged operations stops paying for the arena.
+  // Zero (the default) skips both arenas. Local operations and direct
+  // fabric ranges need neither.
   if (dc.ranged_scratch_size > 0) AllocateRangedScratch(dc);
 
   auto pc_config = ToPoolClientConfig(dc, std::move(dram_ownership), std::move(ssd_ownership),
@@ -564,10 +563,9 @@ void DistributedClient::FreeRangedScratch() {
 bool DistributedClient::IsDistributed() const { return true; }
 
 bool DistributedClient::SupportsRangedIO() const {
-  // The scratch arenas are the whole opt-in.  They are purely a remote-path
-  // resource -- remote gets are staged in them, remote puts assembled in them --
-  // and they default to zero, so a deployment that never issues ranged I/O
-  // allocates and registers nothing.
+  // This capability covers arbitrary caller buffers. Strict fabric can
+  // also transfer registered ranges directly, but an unregistered range
+  // still needs scratch when its key routes to a peer.
   //
   // Deliberately NOT gated on the medium.  SSD used to be excluded here on the
   // reasoning that its bytes are not addressable by the transfer layer, but
@@ -589,8 +587,7 @@ bool DistributedClient::SupportsRangedIO() const {
   // touches an arena.  Requiring one there would make an embedded deployment
   // either report ranged I/O as unsupported or allocate two arenas it cannot
   // use.
-  if (local_only_ || config_.distributed->io_engine.mode == UMBPTransferMode::kFabricStrict)
-    return true;
+  if (local_only_) return true;
   return !ranged_get_scratch_.empty() && !ranged_put_scratch_.empty();
 }
 
