@@ -550,6 +550,80 @@ TEST(StandaloneShmIpcTest, DeregistrationCannotUnmapAnInFlightDataOperation) {
   unlink(fd_path.c_str());
 }
 
+TEST(StandaloneShmIpcTest, FlushDoesNotWaitForAnInFlightRead) {
+  constexpr size_t kValueSize = 256ULL << 20;
+  const std::string address =
+      "unix:///tmp/umbp_standalone_flush_read_" + std::to_string(getpid()) + ".grpc.sock";
+  const std::string grpc_path = standalone::UnixPathFromGrpcAddress(address);
+  const std::string fd_path = standalone::DeriveFdSocketPath(address);
+  unlink(grpc_path.c_str());
+  unlink(fd_path.c_str());
+
+  UMBPConfig config;
+  config.dram.capacity_bytes = 2 * kValueSize;
+  config.ssd.enabled = false;
+  UMBPStandaloneProcessConfig standalone_config;
+  standalone_config.address = address;
+  standalone_config.startup_timeout_ms = 5000;
+  config.standalone_process = standalone_config;
+
+  standalone::StandaloneServer server(config, address);
+  ASSERT_TRUE(server.Start());
+  std::thread server_thread([&]() { server.Run(); });
+
+  HostMemAllocator allocator;
+  HostBufferOptions options;
+  options.backing = HostBufferBacking::kAnonymousShm;
+  options.prefault = false;
+  HostBufferHandle handle = allocator.Alloc(2 * kValueSize, options);
+  ASSERT_TRUE(handle.valid());
+  auto* bytes = static_cast<unsigned char*>(handle.ptr);
+  std::memset(bytes, 0x5a, kValueSize);
+
+  auto reader = CreateUMBPClient(config);
+  auto flusher = CreateUMBPClient(config);
+  ASSERT_TRUE(reader->RegisterMemory(reinterpret_cast<uintptr_t>(handle.ptr), handle.mapped_size));
+  ASSERT_TRUE(reader->Put("large-value", reinterpret_cast<uintptr_t>(bytes), kValueSize));
+
+  using Clock = std::chrono::steady_clock;
+  std::atomic<bool> get_sent{false};
+  Clock::time_point get_start, get_end;
+  bool get_ok = false;
+  std::thread getter([&]() {
+    get_start = Clock::now();
+    get_sent.store(true, std::memory_order_release);
+    get_ok =
+        reader->Get("large-value", reinterpret_cast<uintptr_t>(bytes + kValueSize), kValueSize);
+    get_end = Clock::now();
+  });
+  while (!get_sent.load(std::memory_order_acquire)) std::this_thread::yield();
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  const auto flush_start = Clock::now();
+  EXPECT_TRUE(flusher->Flush());
+  const auto flush_end = Clock::now();
+  getter.join();
+
+  EXPECT_TRUE(get_ok);
+  if (get_ok) EXPECT_EQ(std::memcmp(bytes, bytes + kValueSize, kValueSize), 0);
+  // Waiting out the Get would make the Flush take about as long as the Get.
+  if (get_end > flush_start) {
+    EXPECT_LT((flush_end - flush_start) * 4, get_end - get_start)
+        << "Flush " << std::chrono::duration<double, std::milli>(flush_end - flush_start).count()
+        << " ms against a "
+        << std::chrono::duration<double, std::milli>(get_end - get_start).count()
+        << " ms Get in flight";
+  }
+
+  reader->DeregisterMemory(reinterpret_cast<uintptr_t>(handle.ptr));
+  reader->Close();
+  flusher->Close();
+  allocator.Free(handle);
+  server.Shutdown();
+  server_thread.join();
+  unlink(grpc_path.c_str());
+  unlink(fd_path.c_str());
+}
+
 TEST(StandaloneShmIpcTest, WritersCompleteUnderContinuousReaderLoad) {
   constexpr int kReaderCount = 8;
   constexpr size_t kValueSize = 2ULL << 20;
