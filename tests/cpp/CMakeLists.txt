@@ -43,6 +43,15 @@ if(DEFINED GPU_TARGETS)
   endif()
 endif()
 
+# ShmemSymmetricRegister of a view inside an allocation. Needs two GPUs, so it is not registered
+# with ctest.
+if(BUILD_SHMEM)
+  add_executable(test_shmem_register_view shmem/test_shmem_register_view.cpp)
+  target_include_directories(test_shmem_register_view PRIVATE ${CMAKE_SOURCE_DIR}/include
+                                                              ${CMAKE_SOURCE_DIR})
+  target_link_libraries(test_shmem_register_view mori_shmem gtest_main hip::host)
+endif()
+
 # Two-GPU BlockCopy alignment sweep (P2P via shmem). Needs MPI and two GPUs,
 # so it is not registered with ctest.
 if(BUILD_SHMEM AND WITH_MPI)
