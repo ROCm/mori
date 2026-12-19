@@ -25,13 +25,12 @@ Pure Python and no native module: it imports where a controller runs, which need
 store runs. It talks to no store: a controller reads and writes through its own client, or from
 a shell through `mori umbp state | apply` (mori/umbp_entry.py).
 
-    from mori.umbp_tuning import catalog, state
+    from mori.umbp_tuning import catalog, optimize, settings, state
 
     st = json.loads(client.get_pool_rules_state())
     cat = catalog.catalog(state.facts(st))
     cat.knobs        # one per rule field of every class, with ranges and when it acts
     cat.metrics      # what to read, and from which source
-    cat.hints(values, seconds, in_force)   # rule changes the counters put forward
 
     optimize.tune(samples)                 # standalone decision and ranked policies for replay
     settings.Store(client).get()           # the same as one settings document (`mori umbp settings`)
@@ -43,7 +42,6 @@ from . import (
     autotune,
     catalog,
     optimize,
-    proposals,
     rules,
     settings,
     state,
@@ -54,7 +52,6 @@ __all__ = [
     "autotune",
     "catalog",
     "optimize",
-    "proposals",
     "rules",
     "settings",
     "state",

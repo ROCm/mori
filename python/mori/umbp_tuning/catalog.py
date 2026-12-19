@@ -23,8 +23,7 @@
 
 catalog(facts) describes one store: the metrics to read (and where each comes from), one knob per
 rule field of every class and per watermark, shapes that move a whole table with two numbers, the
-limits the store brings with it, a check that a set of values can be written, and the rule
-proposals of proposals.py bound to this store.
+limits the store brings with it and a check that a set of values can be written.
 
 Nothing here talks to a store or to a controller. A controller maps these records onto its own
 types; `facts` come from state.facts() plus what only the deployment knows.
@@ -37,7 +36,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Sequence
 
-from . import proposals as _proposals
 from .rules import FIELD, IDLE_BUCKETS, MARK_MAX, MARK_STEP, RETAIN, W_MAX, W_MIN
 from .state import Facts
 
@@ -140,7 +138,6 @@ class Catalog:
     # whose counts moved over a span while some paired count on the other source rose. One
     # pair alone says nothing (the write bytes are of every class, and a class may get no put).
     same: tuple
-    hints: Callable  # (v, seconds, p) -> rule proposals (proposals.py)
 
 
 def catalog(
@@ -157,16 +154,11 @@ def catalog(
                           lists none: without it the top tier's eviction cannot be told)
     umbp.fault            the store reports SSD IO faults                    (state.facts)
     umbp.counts_refusals  the state counts refused puts                      (state.facts)
-    umbp.counts_reads_by_tier  the state counts reads by the tier they came from (state.facts)
-    umbp.rule_defaults    pool -> its table's default rule                   (state.facts)
     umbp.acts_from        the hit share under which no knob acts (ACTS_FROM)
     umbp.refused          fields of REFUSED this deployment sets
     umbp.ssd_write_budget_tb_per_day
-    umbp.dense_protect    classes proposals.dense() never ranks
-    umbp.dense_no_admit   proposals.dense() never proposes "not stored"
-    umbp.dense_s          the shortest window proposals.dense() ranks on
     """
-    store = Facts.of(facts)  # what the proposals are handed too, whole
+    store = Facts.of(facts)
     pools, chain, tiers, top = store.pools, store.chain, store.tiers, store.top
     trigger, marks = store.trigger, store.marks
     fates = ("admitted", "declined", "refused")  # a put is one of the three
@@ -596,9 +588,6 @@ def catalog(
         if tags and all(t.isdigit() for t in tags)
     )
 
-    def hints(v, seconds, p) -> list:
-        return _proposals.proposals(v, seconds, p, store)
-
     # a refused put of a class that may demote means there was no room for it; past the tolerance
     tol = {**REFUSED, **(facts.get("umbp.refused") or {})}
     limits = [
@@ -644,5 +633,4 @@ def catalog(
         limits=tuple(limits),
         validate=store.structural,
         same=same,
-        hints=hints,
     )

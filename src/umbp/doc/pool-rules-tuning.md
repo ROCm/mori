@@ -25,28 +25,37 @@ client, or the `mori umbp` command.
 
 ```python
 import json
-from mori.umbp_tuning import catalog, state, writes
+from mori.umbp_tuning import catalog, state
 
 st = json.loads(client.get_pool_rules_state())
 cat = catalog.catalog(state.facts(st))            # one store's catalogue
 
-in_force, versions = state.read(st)               # umbp.<pool>.<tag>.<field> -> value
 for knob in cat.knobs:
     print(knob.name, knob.kind, knob.baseline, knob.lo, knob.hi, knob.choices)
-
-# rule changes the counters put forward, over one window of rates
-for proposal in cat.hints(window_values, window_seconds, in_force):
-    if cat.validate({**in_force, **proposal["values"]}):
-        continue                                  # cannot be written: the reasons are returned
-    # a proposal may hold values of several pools; a table is one pool's
-    for pool, values in writes.by_pool(proposal["values"]).items():
-        table = writes.table_write(st, pool, values, policy="my-tuner")
-        if table is not None:
-            client.set_pool_rules(pool, json.dumps(table))
-    break
 ```
 
-`table_write` raises `ValueError` for a value of another pool than the one named, and for a
+The package no longer provides `Catalog.hints()` or the
+`mori.umbp_tuning.proposals` module. To migrate, record a profile with
+`mori umbp profile` and pass its raw samples to `optimize.tune()`. The optimizer
+needs the original snapshots to validate the rules and counters.
+
+```python
+from mori.umbp_tuning import autotune, optimize
+
+result = optimize.tune(autotune.load("base.jsonl"))
+print(result["values"])  # recommended changes, empty if no write is advised
+for item in result["items"]:
+    print(item["values"], item["score"])  # complete alternatives for replay
+```
+
+The caller decides whether to apply `result["tables"]`. Pass `protect` to
+exclude classes and `controls` to select which rule fields the optimizer
+may change. The old density and loss thresholds have no equivalent.
+For tier read counts and rule defaults, read the class counters and pool
+tables directly. `state.facts()` no longer returns `umbp.counts_reads_by_tier`
+or `umbp.rule_defaults`.
+
+`writes.table_write` raises `ValueError` for a value of another pool than the one named, and for a
 name that is no rule field of a class. A shape's parameter (`umbp.<pool>.shape.<axis>`) is such a
 name: expand it into the weights it sets first (`Shape.expand`).
 
@@ -68,9 +77,8 @@ mori umbp objects --address unix:/tmp/umbp.sock > objects.bin
 | Module | What it gives |
 |---|---|
 | `rules` | What a rule is, once: `FIELDS`, one record a rule field (default, kind, range or steps, whether it acts through a lower tier, whether a chain class has it, its text); `structural()`: why a set of values cannot be written |
-| `state` | From the state JSON: tiers, pools and classes, the values in force, the counters as flat series, several stores as one; `facts()` and its typed form `Facts`, the description of a store that the catalogue, the proposals and the tuner are handed whole |
-| `catalog` | `catalog(facts)`: metrics, one knob per rule field of every class and per watermark, weight shapes, limits, a validity check, proposals |
-| `proposals` | `counted()`: two findings from counts alone; `dense()`: changes ranked by what a class's bytes earn |
+| `state` | Read tiers, pools, classes, current rules and counters from the state JSON. Use `facts()` to describe the store to the catalogue. |
+| `catalog` | Inspect metrics, rule and watermark knobs, weight shapes, limits and validation with `catalog(facts)`. |
 | `writes` | The whole table to send for a few changed values; the watermark pairs to set, one step at a time |
 | `autotune` | Record and compare profiles. `tune()` forwards to `optimize.tune()` |
 | `optimize` | Use `tune()` to maximize estimated cache reads within an optional SSD write budget |
@@ -100,26 +108,20 @@ know it, the store does not. Put it into `v` under `umbp_hit_share` (or the name
 `catalog(facts, hit_share=...)`), as a share from 0 to 1; knobs act from `umbp.acts_from` (0.05)
 on. A deployment whose rules matter whatever that share sets the fact `umbp.acts_from` to 0.
 
-## The proposals
+Setting `admit=False` declines new puts for that class. Existing keys stay
+in the store, and other keys can still be retagged into the class. Its
+eviction and demotion rules still apply to those keys. The optimizer
+requires evidence that a class has been present for at least one mean
+residency time before recommending a restriction.
 
-| Proposal | When | Needs from the state |
-|---|---|---|
-| `retain_s` on a class | its keys are next to never reused after idling that long, and the store is losing keys it is asked for again | `reuse_by_idle`, `admitted`, `lost` |
-| `demote: false` on a class | the class has no puts of its own and its demoted keys are next to never read below | `demoted`, reads by tier, `lost` |
-| by yield (`hints.density` given) | classes ranked by reuses per byte put and by reads per byte demoted | `reuse_by_idle`, `admitted_bytes`, `demoted_bytes`, reads by tier |
-
-`lost`, the refusal counts, reads by tier and the watermarks are not in every build of the
-store's state. On a store without them:
+## Missing counters and watermarks
 
 | Missing from the state | What changes |
 |---|---|
-| `lost`, reads by tier | the metrics that read them stay empty and the first two proposals stay silent. The ranking by yield still ranks by reuses per byte put (weight up, weight down, not stored); it makes no "never down" and no "promote on read" proposal, because a store that does not count reads by tier cannot show that a class is never read below. `promote` reports "which tier the class is read from is unknown" |
+| `lost_by_idle` | The optimizer credits no recovered reads for a class without a reinsertion histogram. |
+| reads by tier | The `promote` knob reports an unknown read tier when the caller supplies no per-tier rates. |
 | refused puts and bytes | a class's share of the bytes put (a knob's `effect`) counts stored and declined bytes only; the refused share of a class and the limit on it (`umbp_no_refused`) are not declared |
 | watermarks | the state shows a tier only once a key is on it, and `weight` reports "the eviction watermark of tier X is unknown". Give both to `state.facts()`: `tiers=("DRAM", "SSD")` and `start={"umbp.watermarks.DRAM.high": 0.95, "umbp.watermarks.DRAM.low": 0.9, ...}` from the policy file |
-
-A negative `hints.density` uses its size as the share and also puts "the pool back to its
-defaults" forward: each pool's own table default, as the state gives it, not the built-in one.
-Protected classes (`umbp.dense_protect`) are neither ranked nor put back.
 
 ## A table from a profile: `autotune`
 
@@ -269,7 +271,13 @@ curl -s http://127.0.0.1:9400/settings | python3 -m json.tool
   counts, `boot_id` its `started_unix_s`. A change by another path (`mori umbp apply`, an
   engine) is in the next read, and a write held to an older `revision` is refused.
 - `advice` contains up to `--top-k` complete alternatives (default 5) from
-  `optimize.tune(...)["items"]`. Each set of changed fields appears once.
+  `optimize.tune(...)["items"]`. The shortlist takes the best change for
+  each distinct combination of actions, then fills spare slots with other
+  classes and numeric variants. It lists the chosen alternatives in score order.
+  Multi-tier eviction weights have equal read estimates. For replay, try the
+  largest weight whose estimated top-tier lifetime still covers the last
+  observed reuse bucket. For example, with 95 seconds of turnover and reuse
+  through 16 seconds, weight 4 leaves about 24 seconds and weight 8 leaves 12.
   The standalone result includes the option to keep the current table. Replay
   can still consider a lower-ranked change. GET never applies a policy.
   A new boot or revision requires fresh samples.

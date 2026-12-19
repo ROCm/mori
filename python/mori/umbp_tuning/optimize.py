@@ -98,7 +98,8 @@ def _fixed(row, fallback_stay, chain, protected):
         return CHAIN_CLASS
     if protected:
         return "protected"
-    if not row["rule"]["admit"] or not sum(row["held"].values()):
+    # Retag can move existing keys into a class even if it declines new puts.
+    if not sum(row["held"].values()):
         return "not stored"
     stay = row["stay"] or fallback_stay
     if not stay:
@@ -269,6 +270,14 @@ def actions(snap: Mapping, controls: Sequence[str] = CONTROLS) -> list:
                     if w != old["weight"]
                     and (len(snap["media"]) > 1 or w > old["weight"])
                 ]
+                # Multi-tier weights tie on reads. Try the fastest eviction
+                # that still covers observed reuse first, then the other weights.
+                turn = snap["stays"][snap["media"][0]]
+                if len(snap["media"]) > 1 and turn and snap["edges"] and row["asked"]:
+                    last = max(
+                        (s for s, n in zip(snap["edges"], row["asked"]) if n), default=0
+                    )
+                    weights.sort(key=lambda w: -w if w * last <= turn else w)
                 options.extend({"weight": w} for w in weights)
             if old["demote"] and "retain_s" in enabled:
                 if snap["edges"] is None:
@@ -285,7 +294,7 @@ def actions(snap: Mapping, controls: Sequence[str] = CONTROLS) -> list:
                 options.extend(
                     {"demote": False, "weight": w} for w in weights if w >= 1
                 )
-            if "admit" in enabled and row["put"]:
+            if "admit" in enabled and old["admit"] and row["put"]:
                 options.append({"admit": False})
         choices = [
             {
@@ -552,7 +561,7 @@ def _rank(candidate):
         -float(f"{score:.12g}") if score is not None else math.inf,
         len(changes),
         sum(SIZE[k.rsplit(".", 1)[1]] for k in changes),
-        tuple(sorted(changes.items())),
+        tuple(sorted(changes)),  # for tied values, keep the generation order
     )
 
 
@@ -617,8 +626,7 @@ def _decide(snap, controls, budget, most, top_k):
     if now is None:
         return _stop("Current policy violates pool constraints"), []
     candidates = _search(snap, choices, budget, most, now, exhaustive)
-    # Keep only the best policy per set of changed fields.
-    ranked = {}
+    ranked = ({}, {}, {})
     best = None
     nearest = now
     unresolved = None
@@ -629,11 +637,18 @@ def _decide(snap, controls, budget, most, top_k):
             rank = _rank(candidate)
             if best is None or rank < _rank(best):
                 best = candidate
-            keys = tuple(candidate["settings"])
-            if keys and (keys not in ranked or rank < ranked[keys][0]):
-                ranked[keys] = rank, candidate
-                if len(ranked) > top_k:
-                    del ranked[max(ranked, key=lambda k: ranked[k][0])]
+            changes = candidate["settings"]
+            if changes:
+                # Favor different actions, then classes, then numeric variants.
+                # Retain at most K entries at each level of detail.
+                kinds = frozenset(k.rsplit(".", 1)[1] for k in changes)
+                entry = rank, tried, candidate
+                for pool, key in zip(
+                    ranked, (kinds, tuple(changes), tuple(changes.items()))
+                ):
+                    pool[key] = min(entry, pool.get(key, entry))
+                    if len(pool) > top_k:
+                        del pool[max(pool, key=pool.get)]
         elif unresolved is None:
             check = candidate["check"]
             if check and check["verdict"] == "unresolved":
@@ -656,7 +671,9 @@ def _decide(snap, controls, budget, most, top_k):
         outcome = "no policy fits" if exhaustive else "search ended"
     search = {"kind": "all" if exhaustive else "bounded", "tried": tried, "of": total}
     decision = _report(outcome, search, gaps, now, best, nearest, budget)
-    items = [_advice(c) for _, c in sorted(ranked.values())] if best else []
+    unique = {i: c for pool in ranked for _, i, c in sorted(pool.values())}
+    picks = itertools.islice(unique.values(), top_k)
+    items = [_advice(c) for c in sorted(picks, key=_rank)] if best else []
     return decision, items
 
 

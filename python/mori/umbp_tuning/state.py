@@ -287,15 +287,6 @@ def facts(
             for e in st.get("pools", {}).values()
             for c in e.get("classes", {}).values()
         ),
-        "umbp.counts_reads_by_tier": any(
-            "reads_by_tier" in c
-            for e in st.get("pools", {}).values()
-            for c in e.get("classes", {}).values()
-        ),
-        "umbp.rule_defaults": {
-            p: {**RULE, **((e.get("table") or {}).get("default") or {})}
-            for p, e in st.get("pools", {}).items()
-        },
     }
     if fault(st) is not None:
         out["umbp.fault"] = True
@@ -304,9 +295,7 @@ def facts(
 
 @dataclass(frozen=True)
 class Facts:
-    """One store as the catalogue, the proposals and the tuner need it: facts() and what the
-    deployment adds, read once and handed on whole. `given` is the mapping it was read from, for
-    the keys that are one module's own (catalog.catalog lists them all)."""
+    """Store properties used by the catalogue and its validity checks."""
 
     pools: Mapping[str, tuple]  # pool -> its class tags
     chain: frozenset  # the pools whose classes hold prefix chains
@@ -316,10 +305,7 @@ class Facts:
     counts_refusals: (
         bool  # the state counts refused puts (taken as yes where it is not said)
     )
-    counts_reads_by_tier: bool  # ... and reads by the tier they came from
-    rule_defaults: Mapping[str, Mapping]  # pool -> its table's default rule
     fault: bool  # the store reports SSD IO faults
-    given: Mapping[str, object]
 
     @classmethod
     def of(cls, facts: Mapping[str, object]) -> "Facts":
@@ -330,10 +316,7 @@ class Facts:
             trigger=facts.get("umbp.offload_trigger", {}),
             marks=facts.get("umbp.watermarks", {}),
             counts_refusals=bool(facts.get("umbp.counts_refusals", True)),
-            counts_reads_by_tier=bool(facts.get("umbp.counts_reads_by_tier", True)),
-            rule_defaults=facts.get("umbp.rule_defaults") or {},
             fault=bool(facts.get("umbp.fault")),
-            given=facts,
         )
 
     @property

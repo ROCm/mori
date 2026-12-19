@@ -469,14 +469,25 @@ def test_current_policy_can_win_while_replay_gets_whole_alternatives():
     samples = profile()
     result = tune(samples, controls=("weight", "demote"))
     assert result["values"] == result["tables"] == {}
-    options = optimize.actions(optimize.snapshot(samples, protect=PROTECTED))
-    choices = next(a for a in options if a["name"] == A)["choices"]
+    expanded = tune(samples, controls=("weight", "demote"), top_k=100)
+    choices = [i["values"] for i in expanded["items"]]
     for w in (2, 4, 8, 16):
-        assert {f"{A}.demote": False, f"{A}.weight": w} in [
-            c["settings"] for c in choices
-        ]
+        assert {f"{A}.demote": False, f"{A}.weight": w} in choices
     assert len({tuple(item["values"]) for item in result["items"]}) == 5
     assert all(item["projected_bytes"] is None for item in result["items"])
+
+
+def test_replay_covers_the_last_reuse_bucket_within_top_tier_turnover():
+    samples = profile(b=0)
+    for s in samples:
+        row = s["state"]["pools"]["state"]["classes"]["30"]
+        row["reuse_by_idle"] = idle(s16=row["reads"])
+    result = tune(samples, controls=optimize.CONTROLS, protect=PROTECTED + (A,))
+    # DRAM turns over in 95 s. At 4x, 16 s fits. At 8x it does not.
+    changes = [item["values"] for item in result["items"]]
+    assert {f"{B}.demote": False, f"{B}.weight": 4} in changes
+    assert {f"{B}.admit": False} in changes
+    assert result["values"] == {}
 
 
 def test_admission_cannot_guarantee_savings_for_existing_keys():

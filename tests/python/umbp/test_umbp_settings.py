@@ -382,6 +382,27 @@ def test_advice_with_a_write_budget_requires_known_spend():
     assert store.get()["advice"] == []
 
 
+def test_retagged_keys_can_still_spill_when_admission_is_off():
+    from test_umbp_optimize import BUDGET, PROTECTED, SPENT, TB, profile
+
+    samples = profile(a=0)
+    for s in samples:
+        pool = s["state"]["pools"]["state"]
+        pool["table"]["rules"] = {"20": {"admit": False}}
+        row = pool["classes"]["20"]
+        row["admitted"] = row["admitted_bytes"] = 0
+    fake = FakeStore()
+    fake.st = samples[-1]["state"]
+    store = settings.Store(fake, protect=PROTECTED, facts={BUDGET: 6.5, SPENT: 0})
+    store.samples.extend(samples)
+    items = store.get()["advice"]
+    assert items[0]["values"] == {"state.20.demote": False}
+    assert {"state.20.demote": False, "state.20.weight": 16} in [
+        i["values"] for i in items
+    ]
+    assert all(i["why"]["projected_bytes"] <= 6.5 * TB for i in items)
+
+
 def _call(url, body=None, key="", kind="application/json"):
     data = (
         None
