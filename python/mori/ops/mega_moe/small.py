@@ -190,6 +190,30 @@ def split_dispatch() -> bool:
     return os.environ.get("MM_SPLIT", "").strip() == "1"
 
 
+def split_pack(layout: tuple | None = None):
+    """The smallest EP-wide hint whose split calls send a peer only the rows of its tokens, None for none: config
+    SPLIT_PACK (env ``MM_SPLIT_PACK=1`` / ``0``: every split call / none); alike on every rank.
+    """
+    env = os.environ.get("MM_SPLIT_PACK", "").strip()
+    if env in ("0", "1"):
+        return 0 if env == "1" else None
+    from ._vendor.small import config as cfg
+
+    return None if layout is None else cfg.split_pack(layout)
+
+
+def split_gate() -> bool:
+    """Split calls post their copies at the dispatch kernel's entry, parked until it sets the call's epoch (env
+    ``MM_SPLIT_GATE=0``: posted after the rows)."""
+    return os.environ.get("MM_SPLIT_GATE", "").strip() != "0"
+
+
+def split_add() -> bool:
+    """Split calls' compute kernels add the caller's shared-expert rows to the routed sum (env ``MM_SPLIT_ADD=0``: the
+    op adds them after the kernel)."""
+    return os.environ.get("MM_SPLIT_ADD", "").strip() != "0"
+
+
 _DC_KERNELS: dict = {}
 
 
@@ -574,7 +598,13 @@ class SmallPath:
         self._dc_slots = tuple(getattr(kmod, "DC_SLOTS", ()))
         mine = [*self._peer_slots, *self._dc_slots] + [
             getattr(kmod, n)
-            for n in ("G1_SK_SLOT", "STAMP_SLOT", "MERGE_SLOT", "SPLIT_SLOT")
+            for n in (
+                "G1_SK_SLOT",
+                "STAMP_SLOT",
+                "MERGE_SLOT",
+                "SPLIT_SLOT",
+                "SPLIT_MAP_SLOT",
+            )
             if hasattr(kmod, n)
         ]
         used = {int(s) for s in slot} if slot is not None else set(_SLOT.values())
@@ -704,6 +734,8 @@ class SmallPath:
             env = os.environ.get("MM_SPLIT_MIN", "")
             self.split_min = int(env) if env else cfg.split_min(layout, self.shared)
             self.split = self.split_min is not None
+        self.split_pack_min = split_pack(layout)
+        self._sp_pack = self.split_pack_min is not None
         dc_want = self.split or (
             decode_comm()
             and "sdma_tail" in params
@@ -803,7 +835,7 @@ class SmallPath:
                 dtype=torch.int64,
                 device=dev,
             )
-            sp_slot = (kmod.SPLIT_SLOT,) if self.split else ()
+            sp_slot = (kmod.SPLIT_SLOT, kmod.SPLIT_MAP_SLOT) if self.split else ()
             t = [0] * max(
                 [_TABLE_SIZE]
                 + [s + 1 for s in (*self._peer_slots, *self._dc_slots, *sp_slot)]
@@ -1012,10 +1044,21 @@ class SmallPath:
         self.sp_win = op.comm.register_window(self.sp_mem.ptr, self.sp_mem.size)
         from_gpu_ptr(self.sp_mem.ptr, (n,), torch.uint8).zero_()
         t[kmod.SPLIT_SLOT] = self.sp_mem.ptr
+        # split_pack: the packed rows and scales a peer (rank-local), GEMM1's row map (srcmap's layout)
+        H = op.hidden
+        self._sp_pk = torch.empty(
+            W * self.cap * (H + H // 32) if self._sp_pack else 0,
+            dtype=torch.uint8,
+            device=self.device,
+        )
+        self._sp_map = torch.zeros(
+            self.srcmap.numel(), dtype=torch.int32, device=self.device
+        )
+        t[kmod.SPLIT_MAP_SLOT] = self._sp_map.data_ptr()
         ctas = int(os.environ.get("MM_SPLIT_CTAS", "") or 64)
-        # by the call's MM_RET_MERGE R: the merging variant stages the merge fields and the skip words
+        # by the call's MM_RET_MERGE R (the merging variant stages the merge fields and the skip words) and packing
         self._sp_launch = {
-            r: dc_kernels.build_split_dispatch(
+            (r, p): dc_kernels.build_split_dispatch(
                 W,
                 op.hidden,
                 op.topk,
@@ -1024,8 +1067,11 @@ class SmallPath:
                 self._sp_stamps,
                 merge=r,
                 epr=op.experts // W,
+                pack=p,
+                gate=split_gate(),
             )
             for r in {0, self.rm}
+            for p in ({False, True} if self._sp_pack else {False})
         }
         self._sp_mask = 0
         if self.rm:
@@ -1034,8 +1080,19 @@ class SmallPath:
             self._sp_mask = self.merge_buf.data_ptr() + ml["mask"]
         print("MegaMoeOp small path: split calls on", flush=True)
 
+    def split_pack_for(self, hint: int) -> bool:
+        """Whether a split call with this EP-wide hint packs its rows (SPLIT_PACK)."""
+        return self._sp_pack and hint >= self.split_pack_min
+
     def split_launch(
-        self, x, topk_weights, topk_ids, tokens: int, stream, merge: int = 0
+        self,
+        x,
+        topk_weights,
+        topk_ids,
+        tokens: int,
+        stream,
+        merge: int = 0,
+        pack: bool = False,
     ) -> None:
         """A split call's dispatch kernel (see :func:`split_dispatch`); the next ``__call__`` computes it (with the
         same ``merge``)."""
@@ -1045,7 +1102,7 @@ class SmallPath:
             x, topk_weights, topk_ids = self._idle
         H = self.op.hidden
         self._run(
-            self._sp_launch[merge],
+            self._sp_launch[(merge, pack)],
             fx.Int64(self.dc_comm.ptr),
             fx.Int64(x.data_ptr()),
             fx.Int64(topk_ids.data_ptr()),
@@ -1057,6 +1114,8 @@ class SmallPath:
             fx.Int32(tokens),
             fx.Int32(self.rank),
             fx.Int64(self._sp_mask if merge else 0),
+            fx.Int64(self._sp_pk.data_ptr() if pack else 0),
+            fx.Int64(self.sp_win.handle),
             fx.Stream(stream.cuda_stream),
         )
 
@@ -1194,8 +1253,20 @@ class SmallPath:
                 return b
         raise ValueError(f"MM_RET_MERGE: no bucket from {bucket} stores the rows wide")
 
-    def _launcher(self, bucket: int, ksplit: int = 0, rm: int = 0, split: bool = False):
-        key = (bucket, ksplit, rm, 1) if split else (bucket, ksplit, rm)
+    def _launcher(
+        self,
+        bucket: int,
+        ksplit: int = 0,
+        rm: int = 0,
+        split: bool = False,
+        pack: bool = False,
+        add: bool = False,
+    ):
+        key = (
+            (bucket, ksplit, rm, 1 + 2 * pack + 4 * add)
+            if split
+            else (bucket, ksplit, rm)
+        )
         f = self._launchers.get(key)
         if f is None:
             from ._vendor.small import config as cfg
@@ -1205,7 +1276,11 @@ class SmallPath:
                 # the compute kernel of a split call: the producers take the staged sources
                 for k in (*cfg.DC_KWARGS, "front_split"):
                     kw.pop(k, None)
-                kw["split_in"] = 2 if self._sp_stamps else True
+                kw["split_in"] = (
+                    (2 if self._sp_stamps else 1)
+                    | (4 if pack else 0)
+                    | (8 if add else 0)
+                )
             if self.shared and not ksplit:
                 # the routed-only variant of a shared bucket: the runtime's protocol, the routed row's rank-local
                 # keys, none of the shared units' keys; plan records past the shared sync words
@@ -1317,12 +1392,15 @@ class SmallPath:
         routed_only: bool = False,
         merge: int = 0,
         split: bool = False,
+        pack: bool = False,
+        add=None,
     ) -> None:
         """One launch: this rank's ``tokens`` rows of ``x`` / ``topk_ids`` / ``topk_weights`` (checked by the
         op), weights ``w`` (MegaMoeWeights), the combined bf16 rows to ``out_ptr`` ([tokens, hidden]).
         ``routed_only``: shared-expert mode, this rank's routed sum only (its bucket's routed-only variant).
         ``merge``: the call's MM_RET_MERGE R (alike on every rank; 0: none).
-        ``split``: the compute kernel of a split call (after :meth:`split_launch`).
+        ``split``: the compute kernel of a split call (after :meth:`split_launch`, with the same ``pack``); ``add``:
+        its shared-expert rows (bf16 [tokens, hidden], contiguous), which the kernel adds to the routed sum.
         """
         import flydsl.expr as fx
         import torch
@@ -1340,7 +1418,7 @@ class SmallPath:
         b = self.bucket(tokens)
         if merge:
             b = self.merge_bucket(b, routed_only)
-        launch = self._launcher(b, ks, merge, split)
+        launch = self._launcher(b, ks, merge, split, pack, add is not None)
         tab = self.table(out_ptr, w)
         st = torch.cuda.current_stream(self.device) if stream is None else stream
         args = [
@@ -1352,7 +1430,7 @@ class SmallPath:
             self.op.tables.out_scale,
             fx.Int64(tab.data_ptr()),
             fx.Int32(tokens),
-            fx.Int64(x.data_ptr()),
+            fx.Int64((x if add is None else add).data_ptr()),
             fx.Int64(topk_ids.data_ptr()),
             fx.Int64(topk_weights.data_ptr()),
             fx.Int64(self.parity.data_ptr()),
@@ -1470,4 +1548,6 @@ __all__ = [
     "small_window_cap",
     "small_window_layout",
     "split_dispatch",
+    "split_add",
+    "split_pack",
 ]

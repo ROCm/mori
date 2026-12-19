@@ -5069,13 +5069,30 @@ def dc_tail_rows(cap: int, layout: tuple = LAYOUT, shared: bool = False) -> dict
 #: mori split calls (MM_SPLIT=1): the smallest EP-wide token hint that splits, by (layout, shared-expert op); a
 #: layout not listed does not split (MM_SPLIT_MIN overrides)
 SPLIT_MIN = {
-    (LAYOUT, False): 384,
+    (LAYOUT, False): 256,
     (LAYOUT_EP4, False): 256,
-    (LAYOUT_V4P8, False): 256,
-    (LAYOUT_V4P8, True): 448,
-    (LAYOUT_V4P4, False): 256,
+    (LAYOUT_V4P8, False): 192,
+    (LAYOUT_V4P8, True): 512,
+    (LAYOUT_V4P4, False): 192,
+    (LAYOUT_V4P4, True): 448,
+    (LAYOUT_V41F8, False): 256,
     (LAYOUT_V41F4, False): 256,
+    (LAYOUT_V41F4, True): 512,
 }
+
+
+#: split calls that send a peer only its tokens' rows (kernel SPLIT_POS_SHIFT): the smallest EP-wide token hint that
+#: packs, by layout (the dense shared expert ends before every row reaches every peer); MM_SPLIT_PACK overrides
+SPLIT_PACK = {
+    LAYOUT: 512,
+    LAYOUT_V41F8: 384,
+    LAYOUT_V41F4: 384,
+}
+
+
+def split_pack(layout: tuple = LAYOUT):
+    """The layout's pack threshold (SPLIT_PACK), None where its split calls do not pack."""
+    return SPLIT_PACK.get(tuple(layout))
 
 
 def split_min(layout: tuple = LAYOUT, shared: bool = False):

@@ -63,6 +63,7 @@ from .small import (
     small_selected,
     small_window_bytes,
     small_window_cap,
+    split_add,
     split_dispatch,
 )
 from .stage2 import CDONE_STRIDE, MIN_SBM, WAVE, ArenaLayout, _align, build_combine
@@ -824,17 +825,20 @@ class MegaMoeOp:
         word |= self._rm << 25  # MM_RET_MERGE (bits 25-27)
         word |= self._decode_comm << 30  # MORI_MM_DECODE_COMM (bit 30)
         sp_min = os.environ.get("MM_SPLIT_MIN", "").strip()
+        sp_pack = {"0": 1, "1": 2}.get(os.environ.get("MM_SPLIT_PACK", "").strip(), 0)
         got = self._peer_words(
-            word, self._rm_min, self._rm_max, small_front(), int(split_dispatch()), int(sp_min) if sp_min else -1
+            word, self._rm_min, self._rm_max, small_front(), int(split_dispatch()) | sp_pack << 1,
+            int(sp_min) if sp_min else -1,
         )
         if len(set(got)) != 1:
             raise ValueError(
                 "ranks disagree on the small path, the pass size, the combine rows, the return merge, the decode "
                 f"communication or the split calls (capacity | coh << 16 | log2(pass) + 1 << 20 | merge << 25 | "
-                f"shared << 28 | bf16 rows << 29 | decode comm << 30, merge min, merge max, front, split, split min "
+                f"shared << 28 | bf16 rows << 29 | decode comm << 30, merge min, merge max, front, split | "
+                f"MM_SPLIT_PACK 0 / 1 (1 / 2) << 1, split min "
                 f"per rank: {got}): set small= / MM_SMALL / MM_PASS_MAX / MM_RET_MERGE / MM_RET_MERGE_MIN / "
                 "MM_RET_MERGE_MAX / shared_inter= / comb_rows= / MM_COMB_ROWS / MORI_MM_DECODE_COMM / MM_FRONT / "
-                "MM_SPLIT / MM_SPLIT_MIN alike on every rank"
+                "MM_SPLIT / MM_SPLIT_PACK / MM_SPLIT_MIN alike on every rank"
             )
 
     # --- sizing -------------------------------------------------------------------------------
@@ -1142,16 +1146,24 @@ class MegaMoeOp:
                 and (shared_dense is not None or not self.shared_inter)
             ):
                 # MM_SPLIT: the rows go out on the copy engines while the shared expert runs
-                self._small.split_launch(x, topk_weights, topk_ids, tokens, st, merge=rm)
+                pk = self._small.split_pack_for(hint)
+                self._small.split_launch(x, topk_weights, topk_ids, tokens, st, merge=rm, pack=pk)
                 z = None
                 if shared_dense is not None and tokens:
                     with torch.cuda.stream(st):
                         z = shared_dense(x)
+                # MM_SPLIT_ADD: the compute kernel adds the shared expert's rows (bf16 [tokens, hidden]; none at T 0)
+                za = None
+                if shared_dense is not None and split_add():
+                    if z is None:
+                        za = out_view
+                    elif z.dtype == torch.bfloat16 and z.is_contiguous() and tuple(z.shape) == tuple(out_view.shape):
+                        za = z
                 self._small(
                     x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st, routed_only=True, merge=rm,
-                    split=True,
+                    split=True, pack=pk, add=za,
                 )
-                if z is not None:
+                if z is not None and za is None:
                     with torch.cuda.stream(st):
                         out_view.add_(z)
                 return out_view
@@ -1222,8 +1234,10 @@ class MegaMoeOp:
             if self._small_rm:  # the merging and the other calls' variants
                 hints += [self._small_rm_lo - 1, self._rm_max]
             sp = self._small.split
-            if sp:  # the split and the other calls' variants
+            if sp:  # the split and the other calls' variants, the split calls' with and without packing
                 hints.append(self._small.split_min - 1)
+                if self._small.split_pack_for(hint):
+                    hints.append(self._small.split_pack_min - 1)
             for h in sorted({h for h in hints if h and 1 <= h <= hint}):
                 rm = self._small_rm_for(h) if self._small_rm else 0
                 calls += [(t, h) for t in self._small.warm_tokens(h, merge=rm)]
