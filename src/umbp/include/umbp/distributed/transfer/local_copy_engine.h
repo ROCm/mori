@@ -59,17 +59,17 @@ void MarkThreadBackgroundCopies();
 
 // The both-endpoints-are-local implementation of TransferEngine.
 //
-// This is what makes the local fast path stop being a special case (design doc
-// §5 Phase 6).  Before this phase PoolClient held a raw base pointer per DRAM
+// This is what makes the local fast path stop being a special case (Phase 6 of
+// the refactor).  Before this phase PoolClient held a raw base pointer per DRAM
 // buffer and memcpy'd through it directly, which is why the local path was
 // host-DRAM-only, why PoolClient had to name a concrete backend type to get
 // those pointers, and why a second live medium would have needed a tier branch
 // in the copy loop.  Now a local access is just a transfer whose endpoints are
 // both local, and the planner picks this engine for it.
 //
-// §2 warned that the fold-in is only correct if it is also free: "the local
-// fast path exists because a memcpy beats an engine round trip... this is a
-// measurement, not an argument."  It is free here because nothing round trips —
+// The fold-in is only correct if it is also free: the local fast path exists
+// because a memcpy beats an engine round trip, and whether that still holds
+// is a measurement, not an argument.  It is free here because nothing round trips —
 // Submit performs the copies synchronously on the calling thread and returns an
 // already-settled handle, so the cost over the old loop is one small plan
 // vector per key, against a multi-MiB copy.  The cross-key parallelism

@@ -198,7 +198,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
   //  DRAM/HBM allocator + key map (master-as-advisor design)
   // ============================================================
 
-  // The single-key RPCs below are served by one-element batches (design doc §3)
+  // The single-key RPCs below are served by one-element batches
   // — there is no separate single-key path on MediumBackend to keep in sync.
 
   grpc::Status AllocateSlot(grpc::ServerContext* /*ctx*/,

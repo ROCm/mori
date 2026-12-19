@@ -1,7 +1,7 @@
 # MORI-FUSED: Fused GEMM + Collective Operators
 
-MORI fuses six collective patterns with the GEMM next to them, in one node,
-over the SDMA copy engines. Each one is a Python operator built on
+MORI fuses six collective patterns with the GEMM next to them, and one MoE
+layer with its dispatch and combine, in one node, over the SDMA copy engines. Each one is a Python operator built on
 [CCO](MORI-CCO-GUIDE.md) and the FlyDSL 8-wave GEMM. The operator overlaps the
 transfer with the GEMM instead of running it before or after.
 
@@ -13,13 +13,24 @@ transfer with the GEMM instead of running it before or after.
 | GEMM + all-gather | `GemmAgOp` | `mori.ops.gemm_ag` | a projection on a CP/SP shard whose output every rank needs | `A [M, K]`, the same `B [N, K]` | `[P*M, N]`, every rank's rows |
 | all-gather + GEMM | `AgGemmOp` | `mori.ops.ag_gemm` | ColumnParallelLinear after sequence parallelism | `A [M, K]`, its `B [N, K]` shard | `[P*M, N]`: every token times its shard |
 | all-to-all + GEMM | `A2aGemmOp` | `mori.ops.a2a_gemm` | o-projection under Ulysses SP | `[P*M, K/P]` (all tokens, its heads), the same `B [N, K]` | `[M, N]`, its tokens over all of K |
+| dispatch + MoE + combine | `MegaMoeOp` | `mori.ops.mega_moe` | EP MoE layer (a8w4) | `x [M, H]`, top-k ids and weights, its experts' MX fp4 weights | `[M, H]`, the top-k weighted sum of its tokens' experts |
 
 `P` is the number of ranks and `M` is rows per rank. Every operator except
-`GemmAllReduceOp` and `GemmReduceScatterOp` also has a `mode="split"` (GEMM and
+`GemmAllReduceOp`, `GemmReduceScatterOp` and `MegaMoeOp` also has a `mode="split"` (GEMM and
 transfer run back to back over the same window) as a baseline and a fallback.
 All measurements are on **MI355X (gfx950)**.
 
-This page covers what the six have in common and the headline numbers. Each
+For decode-sized M there is one more operator, built differently:
+`GemmAllReduceDecodeOp` (`mori.ops.gemm_ar_decode`). It runs aiter's MXFP8 GEMM,
+then one HIP kernel that all-reduces the BF16 result over IPC peer buffers and
+quantises it to MXFP8 1x32 for the next layer, in place of aiter's GEMM, custom
+all-reduce and `dynamic_mxfp8_quant`. It takes 4 ranks on gfx950, needs aiter at
+call time, and N a multiple of 128 and K of 32 (`shape_constraint()` says why a
+shape is refused). Its
+[README](https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_ar_decode/README.md)
+has the design and the measurements.
+
+This page covers what the seven have in common and the headline numbers. Each
 operator has its own page in this section, with how to call it and its
 measurements; its README, next to its code, has the full design, every
 measurement table and the negative results.
@@ -34,6 +45,8 @@ measurement table and the negative results.
 - [GEMM + all-gather](fused-gemm-ag.md)
 - [All-gather + GEMM](fused-ag-gemm.md)
 - [All-to-all + GEMM](fused-a2a-gemm.md)
+- [Dispatch + MoE + combine](fused-mega-moe.md)
+- [Attaching your own GEMM: the fusion hooks](fused-hooks.md)
 - [Running the tests and benchmarks](fused-tests-and-benchmarks.md)
 
 ## Performance at a glance
@@ -54,8 +67,9 @@ do not average them. Times in µs; negative is faster.
 | `A2aGemmOp` | MiniMax-M3 o-proj, M=8192, N=K=6144 | fp8 ptpc | 4 | 479.0 | **300.2** | **-37.3%** |
 
 The `GemmAllReduceOp` baseline is the model as it ships (GEMM, then an NCCL
-all-reduce, measured in SGLang). The other rows' baselines are `split-rccl`,
-measured in the same process as the fused path.
+all-reduce, measured in SGLang). The
+other rows' baselines are `split-rccl`. Every baseline except `GemmAllReduceOp`'s
+is measured in the same process as the fused path.
 
 **The gain depends on M.** Fusion hides the transfer behind GEMM work that is
 still to come, so it needs a GEMM long enough to hide behind. The operators
@@ -90,6 +104,13 @@ and `GemmReduceScatterOp` do not check, so for them `self_test()` is the only
 guard. The standalone `Mxfp8GemmOp` / `Mxfp8GemvOp` move no data and need no
 SDMA.
 
+**The protocol is shared, the GEMM is not.** What each operator runs
+around its GEMM -- the tile order, the counters, the credits and flags, the
+SDMA puts -- is a set of device functions in the CCO bitcode, the fusion
+hooks. Every operator has its GEMM in two kernel languages on them, FlyDSL
+and Triton, and another GEMM of your own attaches with a few calls; see
+[Attaching your own GEMM](fused-hooks.md).
+
 **A window sized up front.** Each operator owns a symmetric window inside the
 communicator's VMM reservation, and the window cannot grow. Size the
 reservation from the operator's static `window_bytes_for(...)`, called with
@@ -105,7 +126,7 @@ torch.cuda.set_device(rank)
 uid = [bytes(Communicator.get_unique_id()) if rank == 0 else None]
 dist.broadcast_object_list(uid, src=0)
 
-vmm = 2 * Op.window_bytes_for(world, ...) + (256 << 20)   # Op: any of the six operators
+vmm = 2 * Op.window_bytes_for(world, ...) + (256 << 20)   # Op: any of the seven operators
 with Communicator.init(world, rank, UniqueId.from_bytes(uid[0]), per_rank_vmm=vmm) as comm:
     with Op(comm, ..., m_max=M_MAX) as op:
         op.self_test()
@@ -118,13 +139,16 @@ with Communicator.init(world, rank, UniqueId.from_bytes(uid[0]), per_rank_vmm=vm
 | `GemmReduceScatterOp` | `(world, m_max=, n=, k=, quant=, block_m=, max_shapes=)` |
 | `GemmA2AOp` | `(world, n=, m_max=, quant=, max_shapes=, chunks=)` |
 | `GemmAgOp` | `(world, n=, m_max=, out_dtype=, max_chunks=)` |
-| `AgGemmOp`, `A2aGemmOp` | `(world, k=, m_max=)` |
+| `AgGemmOp` | `(world, k=, m_max=)` |
+| `A2aGemmOp` | `(world, k=, m_max=, quant=, chunks=)` |
+| `MegaMoeOp` | `(world, experts=, topk=, hidden=, m_max=, send_slack=)`; `vmm_bytes_for(...)` gives the whole `per_rank_vmm` |
 
 **Padding.** M has to be a multiple of a tile granule, and the same on every
 rank. `op.padded_m(m)` gives the padded count. `op.pad_rows(x, m_pad)`
 zero-extends into a reused buffer, where the operator has it. Pad *before*
 quantising, so the scales are built over the padded rows. Padded rows come
-back as zero rows; slice them off.
+back as zero rows; slice them off. `MegaMoeOp` is the exception: it takes any
+token count up to `m_max`, and the count may differ per rank.
 
 **The result aliases the operator's buffer** and the next call overwrites it.
 Whatever reads it must be ordered before this rank's next call: on the same
@@ -135,9 +159,11 @@ a call ahead cannot overwrite rows a slower rank is still reading. That
 guarantee rests on this ordering rule.
 
 **Collective contract.** Every rank constructs the operator and calls it the
-same number of times, with the same M, in the same order. Work is issued on
+same number of times, with the same M, in the same order (`MegaMoeOp`: the M
+may differ per rank). Work is issued on
 the current stream. One instance serves any M up to `m_max`, in any order,
-and compiles each M once. Warm every M before capturing a CUDA graph. Calls
+and compiles each M once. Warm every M before capturing a CUDA graph
+(`MegaMoeOp`: call `warmup()` once; then any M can be captured). Calls
 replay from a graph like fresh launches.
 
 **Cleanup.** `close()`, or leaving the `with` block, releases the window.

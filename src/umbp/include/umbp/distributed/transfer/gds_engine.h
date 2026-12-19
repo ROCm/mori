@@ -39,7 +39,7 @@ namespace mori::umbp {
 // can move a file endpoint — their CanHandle keys on HasHostPtr() /
 // HasMemoryDesc(), both false for a file ref — so a (file, GPU) pair was
 // unservable until this engine.  It reads the range straight into device memory
-// with hipFileRead, which DMAs drive -> GPU with no host bounce (design §4/§6).
+// with hipFileRead, which DMAs drive -> GPU with no host bounce.
 //
 // READ ONLY, FOR NOW.  CanHandle claims exactly (file source, device
 // destination): the prefill KV-load path.  The reverse (GPU -> file, via

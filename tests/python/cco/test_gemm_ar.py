@@ -81,6 +81,26 @@ def test_validate_rejects_zero_chunks():
         layout.ArConfig(world_size=8, m=4096, n=7168, counter_chunks=0).validate()
 
 
+def test_pipe_groups_needs_the_puts_and_eight_gather_bands():
+    """The pipelined reduce waits on the signal each group's last put carries, and
+    keeps its tickets in the gather's band counters. Without the puts it would
+    wait for good; with fewer than 8 bands the tickets would run into the next
+    shape's counters. Both builders refuse before compiling anything."""
+    from mori.ops.gemm_ar.kernels_fused import compile_fused_gemm_scatter
+    from mori.ops.gemm_ar.kernels_sdma import build_sdma_phases
+
+    cfg = layout.ArConfig(world_size=4, m=4096, n=5120, counter_chunks=4)
+    with pytest.raises(ValueError, match="pipe_groups needs emit_put"):
+        compile_fused_gemm_scatter(
+            cfg, 0, K=2048, BLOCK_M=256, BLOCK_N=256, emit_put=False, pipe_groups=2
+        )
+    narrow = layout.ArConfig(
+        world_size=4, m=4096, n=5120, counter_chunks=4, gather_bands=2, recv_slots=4
+    )
+    with pytest.raises(ValueError, match="gather_bands must be >= 8"):
+        build_sdma_phases(narrow, 0, queues=1, pipe_groups=2)
+
+
 def test_bf16_wire_layout_is_unchanged_by_the_fp8_option():
     """Adding the fp8 wire must not move a single bf16 offset.
 

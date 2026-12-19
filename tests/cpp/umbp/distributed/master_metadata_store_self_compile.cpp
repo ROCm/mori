@@ -20,7 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Phase 1 "header self-compiles" gate: this translation unit includes ONLY the
+// "Header self-compiles" gate: this translation unit includes ONLY the
 // interface header (which in turn includes types.h). If it compiles, the header
 // is self-contained — no missing includes or forward declarations. Deliberately
 // has no other includes and no symbols of its own.

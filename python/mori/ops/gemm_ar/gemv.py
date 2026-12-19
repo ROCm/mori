@@ -39,8 +39,10 @@ from __future__ import annotations
 import flydsl.expr as fx
 import torch
 
+from mori.cco.device.flydsl.launch import PinnedLaunch
+
 from .kernels_gemv import MXFP8_BLOCK, STEP_K, TILE, compile_mxfp8_gemv
-from .op import FP8_DTYPES, _PinnedLaunch
+from .op import FP8_DTYPES
 
 #: Most tokens a config can carry: two 16-row MFMA tiles on the B operand.
 MAX_TOKENS = 32
@@ -185,15 +187,15 @@ class Mxfp8GemvOp:
                 f"{STEP_K} and N of {MXFP8_BLOCK}"
             )
         self.n, self.k = n, k
-        self._launch: dict[int, _PinnedLaunch] = {}
+        self._launch: dict[int, PinnedLaunch] = {}
 
-    def _compiled(self, m: int) -> _PinnedLaunch:
+    def _compiled(self, m: int) -> PinnedLaunch:
         bucket = m_bucket(m)
         hit = self._launch.get(bucket)
         if hit is not None:
             return hit
         cfg = select_config(self.n, self.k, m)
-        hit = _PinnedLaunch(
+        hit = PinnedLaunch(
             compile_mxfp8_gemv(n=self.n, k=self.k, m_max=cfg["tokens"], **cfg)
         )
         self._launch[bucket] = hit

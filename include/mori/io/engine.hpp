@@ -83,11 +83,20 @@ class IOEngine {
   void CreateBackend(BackendType, const BackendConfig&);
   void RemoveBackend(BackendType);
 
-  EngineDesc GetEngineDesc() const { return desc; }
+  EngineDesc GetEngineDesc() const;
 
+  // Registering a key already registered for another process (another incarnation, see
+  // EngineDesc::incarnation) deregisters that one first, as DeregisterRemoteEngine does: a
+  // peer that restarted under its key gets new connections, not the old process's.
+  // Registering the description the key has again changes nothing. Deregistering with the
+  // description of a process the key was since registered over is ignored, so a late
+  // cleanup of the old process leaves the new one alone. Registrations and deregistrations
+  // of one key run one at a time.
   void RegisterRemoteEngine(const EngineDesc&);
   void DeregisterRemoteEngine(const EngineDesc&);
 
+  // Every backend gets the memory, ones created later included. Peers reach memory registered
+  // before a backend over RDMA only: XGMI, FABRIC and OFI put their handle in the returned desc.
   MemoryDesc RegisterMemory(void* data, size_t size, int device, MemoryLocationType loc);
   // Adopt the owner's FABRIC token for an already imported local VA. The caller
   // keeps that mapping and its owner alive through DeregisterMemory + drain.
@@ -178,10 +187,28 @@ class IOEngine {
   };
 
   Backend* SelectBackend(const MemoryDesc& local, const MemoryDesc& remote);
+  // CreateBackend with backendsMu_ held exclusive.
+  void CreateBackendLocked(BackendType type, const BackendConfig& beConfig);
   void CreateSimBackend(BackendType requested, const BackendConfig& beConfig);
   bool SupportsXgmiBackendByP2P() const;
   void EnsureXgmiBackendCreatedIfSupported();
   void CaptureBackendDesc(BackendType type);
+  // Holds a key's registration lock, and drops the key's entry when it lets go of it and
+  // no other thread holds or waits for it.
+  class RegistrationGuard {
+   public:
+    RegistrationGuard(IOEngine* engine, const EngineKey& key);
+    ~RegistrationGuard();
+    RegistrationGuard(const RegistrationGuard&) = delete;
+    RegistrationGuard& operator=(const RegistrationGuard&) = delete;
+
+   private:
+    IOEngine* engine_;
+    EngineKey key_;
+    std::shared_ptr<std::mutex> mu_;
+  };
+  // DeregisterRemoteEngine with the key's registration lock and backendsMu_ held.
+  void DeregisterRemoteEngineLocked(const EngineDesc& remote);
   void InvalidateRouteCache();
   void UpdateRouteCache(const RouteCacheKey& key, BackendType backendType);
   std::optional<BackendType> QueryRouteCache(const RouteCacheKey& key) const;
@@ -193,8 +220,22 @@ class IOEngine {
  private:
   std::atomic<uint32_t> nextTransferUid{0};
   std::atomic<uint32_t> nextMemUid{0};
-  std::unordered_map<MemoryUniqueId, MemoryDesc> memPool;
   std::unordered_map<BackendType, std::unique_ptr<Backend>> backends;
+  // Exclusive where `backends`, a kernel module or `desc` changes; shared by every other
+  // engine call, transfers and Pop* polls included. Session calls skip it: a session must
+  // not outlive its backend. Readers are preferred (glibc), so a steady stream of
+  // overlapping connection builds can hold off CreateBackend and the module loads.
+  mutable std::shared_mutex backendsMu_;
+  // The memory registered, so a backend created later gets it too. Changed under a shared
+  // backendsMu_ and memsMu_, read by CreateBackend under an exclusive backendsMu_.
+  std::mutex memsMu_;
+  std::unordered_map<MemoryUniqueId, MemoryDesc> mems_;
+  // The engines registered, to tell a key registered again for another process.
+  std::mutex remoteEnginesMu_;
+  std::unordered_map<EngineKey, EngineDesc> remoteEngines_;
+  // One per key with a registration or deregistration under way, held through it; taken
+  // before backendsMu_. Under remoteEnginesMu_.
+  std::unordered_map<EngineKey, std::shared_ptr<std::mutex>> registrationMu_;
   mutable std::shared_mutex routeCacheMu;
   std::unordered_map<RouteCacheKey, BackendType, RouteCacheKeyHash> routeCache;
 };

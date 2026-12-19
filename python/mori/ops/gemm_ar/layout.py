@@ -156,11 +156,10 @@ class ArConfig:
     #: "same as ``counter_chunks``", which is right for a single-shape config.
     counter_capacity: int = 0
     #: Independent counter sets the region holds, and which one this config
-    #: uses. The election test is ``seq % tiles_per_chunk == 0`` on a counter
-    #: that is never reset, and ``tiles_per_chunk`` depends on ``m`` -- so two
-    #: shapes sharing a set elect on a residue left by the other. One set per
-    #: shape keeps them independent without resetting anything, which is what
-    #: lets graphs for different ``m`` be replayed in any order.
+    #: uses: one per shape. Each call leaves its counters at zero (the block
+    #: completing a chunk resets it), so graphs for different ``m`` replay in
+    #: any order. The sets date from when the counters ran on and elected
+    #: modulo ``tiles_per_chunk``, which depends on ``m``.
     counter_shape_slots: int = 1
     counter_shape_index: int = 0
     #: Lay the payload regions out for this ``m`` instead of for ``m``.
@@ -426,7 +425,7 @@ class ArConfig:
 
     @property
     def counter_region_off(self) -> int:
-        """Monotonic tile counters for the fused GEMM, one per (dest, chunk).
+        """Tile counters for the fused GEMM, one per (dest, chunk).
 
         Its own 128-byte-aligned region rather than slack in ``_flag``: the count
         is ``world_size * counter_capacity`` and grows with M, so borrowing the

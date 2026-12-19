@@ -197,6 +197,7 @@ EpDispatchCombineHandle::EpDispatchCombineHandle(EpDispatchCombineConfig config_
         config.maxTotalRecvTokens, config.MaxNumTokensToRecvPerRank(), config.MaxNumTokensToRecv(),
         worstCase);
   }
+  shmemSession = ShmemSessionId();
   InitializeShmemBuf();
   InitializeTokenNumSignalBuf();
   InitializeOrderMapBuf();
@@ -209,8 +210,8 @@ EpDispatchCombineHandle::EpDispatchCombineHandle(EpDispatchCombineConfig config_
 }
 
 EpDispatchCombineHandle::~EpDispatchCombineHandle() {
-  auto* states = mori::shmem::ShmemStatesSingleton::GetInstance();
-  if (states->status != mori::shmem::ShmemStatesStatus::Initialized) {
+  // Finalize released the buffers, and a later session may have reused their addresses.
+  if (!mori::shmem::ShmemSessionLive(shmemSession)) {
     return;
   }
   hipDeviceSynchronize();
