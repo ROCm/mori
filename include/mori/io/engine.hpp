@@ -95,7 +95,8 @@ class IOEngine {
   void RegisterRemoteEngine(const EngineDesc&);
   void DeregisterRemoteEngine(const EngineDesc&);
 
-  // Every backend gets the memory, ones created later included.
+  // Every backend gets the memory, ones created later included. Peers reach memory registered
+  // before a backend over RDMA only: XGMI, FABRIC and OFI put their handle in the returned desc.
   MemoryDesc RegisterMemory(void* data, size_t size, int device, MemoryLocationType loc);
   void DeregisterMemory(const MemoryDesc& desc);
 
