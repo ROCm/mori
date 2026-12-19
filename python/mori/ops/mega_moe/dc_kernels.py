@@ -19,7 +19,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Decode-communication helper kernels of the small path (setup and reset only)."""
+"""Decode-communication helper kernels of the small path (setup and reset; the split dispatch)."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -98,3 +98,267 @@ def build_rering(world: int, qid: int):
         )
 
     return launch
+
+
+def build_split_dispatch(
+    world: int,
+    hidden: int,
+    topk: int,
+    cap: int,
+    ctas: int = 64,
+    stamps: bool = False,
+    merge: int = 0,
+    epr: int = 0,
+):
+    """Split decode call, its dispatch: wave w quantizes token rows w, w + 8 * ``ctas``, ... to MXFP8 (the small
+    kernel's producers' rows, bit for bit) into this rank's own token rows and scales, every thread copies (id,
+    weight) pairs into this rank's stage (kernel.split_layout); the last CTA tags the stage with the call's epoch, then
+    wave p's lanes post the stage, the scales and the rows to peer p, one signalled put each on queues
+    kernel.SPLIT_QS. The compute kernel (``split_in``) waits for the signals and drains the queues.
+    ``merge`` (MM_RET_MERGE R; ``epr`` experts a rank): a thread a token stages each id with its route's merge field
+    (kernel._merge_field's) and stores the token's skip word at ``mask`` (rank-local), as the producers do.
+    """
+    from ._vendor.small import comm_ops
+    from ._vendor.small.fused_gemm import AddrBuffer
+    from ._vendor.small.kernel import (
+        SPLIT_HDR,
+        SPLIT_MF_SHIFT,
+        SPLIT_QS,
+        SPLIT_ST,
+        SPLIT_W_EPOCH,
+        SPLIT_W_ST,
+        SPLIT_W_TICKET,
+        _quantize_row_mx,
+        split_layout,
+    )
+    from ._vendor.small.mxfp4_gemm_common import lds_typed_ptr
+    from ._vendor.small.scatter import _SC0_SC1_CACHE as CM
+    from ._vendor.small.tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
+    from flydsl.expr import const_expr, range_constexpr
+
+    H, K, W, NW = hidden, topk, world, 8
+    lay = split_layout(W, cap, K)
+    chunks, scale_words = H // 1024, H // 128
+    threads = 64 * NW
+    assert H % 1024 == 0 and W <= NW
+
+    @fx.struct
+    class _Lds:
+        word: fx.Array[fx.Int32, 4, 16]
+
+    @flyc.kernel(
+        name=f"mega_moe_split_dispatch_p{W}_h{H}_k{K}_c{cap}_g{ctas}"
+        + (f"_m{merge}" if merge else "")
+        + ("_st" if stamps else ""),
+        known_block_size=[threads, 1, 1],
+    )
+    def split_dispatch(
+        dev_comm: fx.Int64,
+        x: fx.Int64,
+        ids: fx.Int64,
+        wts: fx.Int64,
+        rows: fx.Int64,
+        scales: fx.Int64,
+        sp: fx.Int64,
+        stride: fx.Int64,
+        tokens: fx.Int32,
+        rank: fx.Int32,
+        mask: fx.Int64,
+    ):
+        tid = fx.Int32(fx.thread_idx.x)
+        lane = tid % fx.Int32(64)
+        wave = fx.Int32(rocdl.readfirstlane(T.i32, tid // fx.Int32(64)))
+        cta = fx.Int32(fx.block_idx.x)
+        lds = fx.SharedAllocator().allocate(_Lds).peek()
+        words = sp + fx.Int64(lay["words"])
+        words_t = ptr_buf_tensor(words, fx.Int32)
+
+        def _stamp(i):
+            # test-only clock, thread 0
+            if const_expr(stamps):
+                clk = fx.Int32(comm_ops.memrealtime() & fx.Int64(0xFFFFFFFF))
+                comm_ops.store_i32_global_system_monotonic(
+                    words + fx.Int64(SPLIT_W_ST + 4 * SPLIT_ST[i]), clk
+                )
+
+        if (cta == fx.Int32(0)) & (tid == fx.Int32(0)):
+            _stamp("kd0")
+        # the last call's epoch, waited for after the rows
+        last_ep = comm_ops.load_i32_global_system(words + fx.Int64(SPLIT_W_EPOCH))
+        for t in range(cta * fx.Int32(NW) + wave, tokens, fx.Int32(ctas * NW)):
+            row = AddrBuffer(x + fx.Int64(t) * fx.Int64(2 * H))
+            values, scale = _quantize_row_mx(row, lane, chunks, scale_words)
+            dst = ptr_buf_tensor(
+                rows + fx.Int64(t) * fx.Int64(H), fx.Int32, unit_elems=4
+            )
+            for i in range_constexpr(chunks):
+                buf_copy_store(
+                    dst,
+                    lane + fx.Int32(i * 64),
+                    values[i],
+                    fx.Int32,
+                    unit_elems=4,
+                    cache_modifier=CM,
+                )
+            if lane < fx.Int32(scale_words):
+                dst_s = ptr_buf_tensor(
+                    scales + fx.Int64(t) * fx.Int64(H // 32), fx.Int32
+                )
+                buf_copy_store(dst_s, lane, scale, cache_modifier=CM)
+        ep = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(last_ep))) + fx.Int32(1)
+        stage = sp + fx.Int64((ep & fx.Int32(1)) * fx.Int32(W) + rank) * fx.Int64(
+            lay["sb"]
+        )
+        n = tokens * fx.Int32(K)
+        ids_t = ptr_buf_tensor(ids, fx.Int32)
+        wts_t = ptr_buf_tensor(wts, fx.Int32)
+        st_t = ptr_buf_tensor(stage + fx.Int64(SPLIT_HDR), fx.Int32)
+        if const_expr(merge):
+            mask_t = ptr_buf_tensor(mask, fx.Int32)
+            for mt in range(
+                cta * fx.Int32(threads) + tid, tokens, fx.Int32(ctas * threads)
+            ):
+                mg, mw, mok, md, mgv = [], [], [], [], []
+                for k in range_constexpr(K):
+                    mg.append(buf_copy_load(ids_t, mt * fx.Int32(K) + fx.Int32(k)))
+                    mw.append(buf_copy_load(wts_t, mt * fx.Int32(K) + fx.Int32(k)))
+                for k in range_constexpr(K):
+                    mok.append((mg[k] >= fx.Int32(0)) & (mg[k] < fx.Int32(W * epr)))
+                    md.append(mok[k].select(mg[k] // fx.Int32(epr), fx.Int32(-1)))
+                    mgv.append(mok[k].select(mg[k], fx.Int32(-1)))
+                mskip = fx.Int32(0)
+                for k in range_constexpr(K):
+                    fld, away = _merge_field_at(md, mgv, mok[k], k, rank, merge)
+                    mj = mt * fx.Int32(K) + fx.Int32(k)
+                    buf_copy_store(
+                        st_t,
+                        mj * fx.Int32(2),
+                        mg[k] | (fld << fx.Int32(SPLIT_MF_SHIFT)),
+                        cache_modifier=CM,
+                    )
+                    buf_copy_store(
+                        st_t, mj * fx.Int32(2) + fx.Int32(1), mw[k], cache_modifier=CM
+                    )
+                    mskip = mskip | away.select(fx.Int32(1 << k), fx.Int32(0))
+                buf_copy_store(mask_t, mt, mskip, cache_modifier=CM)
+        else:
+            for j in range(cta * fx.Int32(threads) + tid, n, fx.Int32(ctas * threads)):
+                buf_copy_store(
+                    st_t, j * fx.Int32(2), buf_copy_load(ids_t, j), cache_modifier=CM
+                )
+                buf_copy_store(
+                    st_t,
+                    j * fx.Int32(2) + fx.Int32(1),
+                    buf_copy_load(wts_t, j),
+                    cache_modifier=CM,
+                )
+        # every store is written through (sc0 sc1) and drained: no release fence
+        rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+        fx.barrier()
+        word = lds_typed_ptr(fx.Int32(fx.ptrtoint(lds.word.ptr)), T.i32, align=4)
+        if tid == fx.Int32(0):
+            ticket = comm_ops.atomic_add_agent(
+                words + fx.Int64(SPLIT_W_TICKET), fx.Int32(1)
+            )
+            fx.ptr_store(fx.Int32(ticket), word)
+        fx.barrier()
+        got = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(fx.ptr_load(word))))
+        if got == fx.Int32(ctas - 1):
+            # Every CTA's stores are in memory: tag the stage, then post the call.
+            if tid == fx.Int32(0):
+                _stamp("kd_last")
+                hdr = ptr_buf_tensor(stage, fx.Int32)
+                buf_copy_store(hdr, fx.Int32(0), ep, cache_modifier=CM)
+                buf_copy_store(hdr, fx.Int32(1), tokens, cache_modifier=CM)
+                buf_copy_store(
+                    words_t,
+                    fx.Int32(SPLIT_W_TICKET // 4),
+                    fx.Int32(0),
+                    cache_modifier=CM,
+                )
+                buf_copy_store(
+                    words_t, fx.Int32(SPLIT_W_EPOCH // 4), ep, cache_modifier=CM
+                )
+                rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+            fx.barrier()
+            # wave p, lane c < 3: copy c (stage, scales, rows) to peer p on its own queue (an empty call sends
+            # row 0, so that every queue signals)
+            if (wave < fx.Int32(W)) & (wave != rank) & (lane < fx.Int32(3)):
+                d = (fx.Int64(wave) - fx.Int64(rank)) * stride
+                nt = fx.Int64((tokens > fx.Int32(0)).select(tokens, fx.Int32(1)))
+                src = rows
+                nbytes = nt * fx.Int64(H)
+                qid = fx.Int32(SPLIT_QS[2])
+                if lane == fx.Int32(0):
+                    src = stage
+                    nbytes = fx.Int64(SPLIT_HDR) + fx.Int64(n) * fx.Int64(8)
+                    qid = fx.Int32(SPLIT_QS[0])
+                if lane == fx.Int32(1):
+                    src = scales
+                    nbytes = nt * fx.Int64(H // 32)
+                    qid = fx.Int32(SPLIT_QS[1])
+                cco.DevComm(dev_comm).sdma().put_ptr(
+                    wave, src + d, src, nbytes, qid, remote_signal=True
+                )
+            if const_expr(stamps):
+                fx.barrier()
+                if tid == fx.Int32(0):
+                    _stamp("kd_post")
+
+    @flyc.jit
+    def launch(
+        dev_comm: fx.Int64,
+        x: fx.Int64,
+        ids: fx.Int64,
+        wts: fx.Int64,
+        rows: fx.Int64,
+        scales: fx.Int64,
+        sp: fx.Int64,
+        stride: fx.Int64,
+        tokens: fx.Int32,
+        rank: fx.Int32,
+        mask: fx.Int64,
+        stream: fx.Stream,
+    ):
+        split_dispatch(
+            dev_comm, x, ids, wts, rows, scales, sp, stride, tokens, rank, mask
+        ).launch(grid=(ctas, 1, 1), block=(threads, 1, 1), stream=stream)
+
+    return launch
+
+
+def _merge_field_at(d: list, g: list, ok, k: int, rank, R: int):
+    """kernel._merge_field for route ``k`` from the token's destination ranks ``d`` and ids ``g`` (-1 where not
+    ``ok``): its merge field and whether the combine skips slot ``k``."""
+    from flydsl.expr import const_expr, range_constexpr
+
+    cnt = fx.Int32(0)
+    place = fx.Int32(0)
+    best = fx.Int32(-1)
+    nbest = fx.Int32(0)
+    for j in range_constexpr(len(d)):
+        same = d[j] == d[k]
+        inm = same & (cnt < fx.Int32(R))
+        if const_expr(k > j):
+            place = place + inm.select(fx.Int32(1), fx.Int32(0))
+        gt = inm & (g[j] > best)
+        nbest = gt.select(
+            fx.Int32(1), nbest + (inm & (g[j] == best)).select(fx.Int32(1), fx.Int32(0))
+        )
+        best = gt.select(g[j], best)
+        cnt = cnt + same.select(fx.Int32(1), fx.Int32(0))
+    n = (cnt < fx.Int32(R)).select(cnt, fx.Int32(R))
+    unit = (
+        ok
+        & (d[k] != rank)
+        & (place < fx.Int32(R))
+        & (n >= fx.Int32(2))
+        & (nbest == fx.Int32(1))
+    )
+    anchor = g[k] == best
+    field = (
+        anchor.select(fx.Int32(16), fx.Int32(0))
+        | ((n - fx.Int32(1)) << fx.Int32(2))
+        | place
+    )
+    return unit.select(field, fx.Int32(0)), unit & ~anchor

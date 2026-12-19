@@ -63,6 +63,7 @@ from .small import (
     small_selected,
     small_window_bytes,
     small_window_cap,
+    split_dispatch,
 )
 from .stage2 import CDONE_STRIDE, MIN_SBM, WAVE, ArenaLayout, _align, build_combine
 from .weights import MegaMoeWeights
@@ -660,7 +661,7 @@ class MegaMoeOp:
         # MORI_MM_DECODE_COMM=engine: the first device communicator fixes the queues a peer, so it asks for the tail's
         self._decode_comm = decode_comm()
         sdma_queues = 1
-        if self._decode_comm:
+        if self._decode_comm or split_dispatch():
             from ._vendor.small.kernel import DC_QUEUES
 
             sdma_queues = DC_QUEUES
@@ -802,14 +803,14 @@ class MegaMoeOp:
         return got
 
     def _no_queues(self, world: int) -> None:
-        # cco gives every rank none when ranks ask different counts; MORI_MM_DECODE_COMM sets the first ask
+        # cco gives every rank none when ranks ask different counts; MORI_MM_DECODE_COMM / MM_SPLIT set the first ask
         if self.dev_comm.lsa_size == world:
-            dcs = [w for (w,) in self._peer_words(int(self._decode_comm))]
+            dcs = [w for (w,) in self._peer_words(int(self._decode_comm) | int(split_dispatch()) << 1)]
             if len(set(dcs)) != 1:
                 raise ValueError(
-                    "ranks disagree on MORI_MM_DECODE_COMM (1 = engine, per rank: "
-                    f"{dcs}): it sets the SDMA queues a peer the op's first device communicator asks, so the "
-                    "communicator got none; set it alike on every rank"
+                    "ranks disagree on MORI_MM_DECODE_COMM / MM_SPLIT (engine | split << 1, per rank: "
+                    f"{dcs}): they set the SDMA queues a peer the op's first device communicator asks, so the "
+                    "communicator got none; set them alike on every rank"
                 )
         raise RuntimeError(
             "MegaMoeOp needs an SDMA queue per peer but the communicator has none: "
@@ -822,14 +823,18 @@ class MegaMoeOp:
         word |= self._b16 << 29
         word |= self._rm << 25  # MM_RET_MERGE (bits 25-27)
         word |= self._decode_comm << 30  # MORI_MM_DECODE_COMM (bit 30)
-        got = self._peer_words(word, self._rm_min, self._rm_max, small_front())
+        sp_min = os.environ.get("MM_SPLIT_MIN", "").strip()
+        got = self._peer_words(
+            word, self._rm_min, self._rm_max, small_front(), int(split_dispatch()), int(sp_min) if sp_min else -1
+        )
         if len(set(got)) != 1:
             raise ValueError(
-                "ranks disagree on the small path, the pass size, the combine rows, the return merge or the decode "
-                f"communication (capacity | coh << 16 | log2(pass) + 1 << 20 | merge << 25 | shared << 28 | bf16 rows "
-                f"<< 29 | decode comm << 30, merge min, merge max, front per rank: {got}): set small= / MM_SMALL / "
-                "MM_PASS_MAX / MM_RET_MERGE / MM_RET_MERGE_MIN / MM_RET_MERGE_MAX / shared_inter= / comb_rows= / "
-                "MM_COMB_ROWS / MORI_MM_DECODE_COMM / MM_FRONT alike on every rank"
+                "ranks disagree on the small path, the pass size, the combine rows, the return merge, the decode "
+                f"communication or the split calls (capacity | coh << 16 | log2(pass) + 1 << 20 | merge << 25 | "
+                f"shared << 28 | bf16 rows << 29 | decode comm << 30, merge min, merge max, front, split, split min "
+                f"per rank: {got}): set small= / MM_SMALL / MM_PASS_MAX / MM_RET_MERGE / MM_RET_MERGE_MIN / "
+                "MM_RET_MERGE_MAX / shared_inter= / comb_rows= / MM_COMB_ROWS / MORI_MM_DECODE_COMM / MM_FRONT / "
+                "MM_SPLIT / MM_SPLIT_MIN alike on every rank"
             )
 
     # --- sizing -------------------------------------------------------------------------------
@@ -1130,10 +1135,32 @@ class MegaMoeOp:
             return self._call_passes(x, topk_weights, topk_ids, w, out_view, stream, hint)
         if self._small is not None and small_selected(self._small_cap, self.m_max, max_tokens):
             st = torch.cuda.current_stream(self.device) if stream is None else stream
-            dense = shared_dense is not None and self._small.dense_rows(tokens)
+            rm = self._small_rm_for(hint) if self._small_rm else 0
+            if (
+                self._small.split
+                and hint >= self._small.split_min
+                and (shared_dense is not None or not self.shared_inter)
+            ):
+                # MM_SPLIT: the rows go out on the copy engines while the shared expert runs
+                self._small.split_launch(x, topk_weights, topk_ids, tokens, st, merge=rm)
+                z = None
+                if shared_dense is not None and tokens:
+                    with torch.cuda.stream(st):
+                        z = shared_dense(x)
+                self._small(
+                    x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st, routed_only=True, merge=rm,
+                    split=True,
+                )
+                if z is not None:
+                    with torch.cuda.stream(st):
+                        out_view.add_(z)
+                return out_view
+            dense = shared_dense is not None and (
+                self._small.dense_rows(tokens)
+                or (self._small.split_req and not self.shared_inter and tokens > 0)
+            )
             self._small(
-                x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st, routed_only=dense,
-                merge=self._small_rm_for(hint) if self._small_rm else 0,
+                x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st, routed_only=dense, merge=rm,
             )
             if dense:
                 with torch.cuda.stream(st):
@@ -1193,11 +1220,17 @@ class MegaMoeOp:
             hint = min(self._small_cap, self.m_max)
             hints = [hint]
             if self._small_rm:  # the merging and the other calls' variants
-                hints = sorted({h for h in (hint, self._small_rm_lo - 1, self._rm_max) if 1 <= h <= hint})
-            for h in hints:
+                hints += [self._small_rm_lo - 1, self._rm_max]
+            sp = self._small.split
+            if sp:  # the split and the other calls' variants
+                hints.append(self._small.split_min - 1)
+            for h in sorted({h for h in hints if h and 1 <= h <= hint}):
                 rm = self._small_rm_for(h) if self._small_rm else 0
                 calls += [(t, h) for t in self._small.warm_tokens(h, merge=rm)]
                 dense_calls += [(t, h) for t in self._small.warm_tokens(h, routed_only=True, merge=rm)]
+                if sp and self.shared_inter and h >= self._small.split_min:
+                    # the fused op's split calls (they take shared_dense): every bucket's routed-only variant
+                    dense_calls += [(t, h) for t in self._small.warm_tokens(h, merge=rm)]
         if self._small is None or self.m_max > self._small_cap:
             calls += self._big_warm_calls(1 if self._small is None else self._small_cap + 1)
         for tokens, hint in calls:

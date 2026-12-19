@@ -417,6 +417,44 @@ with no host work. The weights are the same `MegaMoeWeights`.
   on (V4 Pro EP4 routed T 480 / 512 -8.9 / -14.0 warm, fused T 512 -13.4;
   V4.1 Flash EP4 fused T 512 -8.3 warm, -9.6 cold), and the outputs are bit
   for bit those of the merge alone.
+- **Split calls (`MM_SPLIT=1`, alike on every rank with `MM_SPLIT_MIN`;
+  ranks that differ raise at construction, naming them).** A call that
+  passes `shared_dense=` (on every rank, as the call's other arguments)
+  with a hint of at least the layout's threshold
+  (config `SPLIT_MIN`: M3 EP8 384, M3 EP4 256, V4 Pro EP8 256 and 448 for the
+  fused op, V4 Pro EP4 256, V4.1 Flash EP4 256; `MM_SPLIT_MIN` overrides)
+  runs as three launches on the caller's stream: a dispatch kernel that
+  quantizes the rows and posts them, with their routes, to every peer on
+  copy-engine queues 1-3; the caller's `shared_dense(x)` while they move;
+  then the bucket's compute kernel on the landed rows. The op adds the two.
+  Other calls run routed + `shared_dense` (routed op) or fused (fused op),
+  and a routed op built with it adds `shared_dense` itself on every call.
+  The outputs are bit for bit those of routed + `shared_dense`. It needs
+  what the decode communication needs (above; it does not turn on the
+  tail); without that split calls are off, with one log line. A late peer
+  is waited for as long as it takes, as in the other calls.
+
+  Against routed + `shared_dense` in sequence (capacity 512, warm, chain 8,
+  `MM_FRONT=0`; us a call):
+
+  | | T 256 | T 384 | T 512 |
+  |---|---|---|---|
+  | M3 EP8 | - | -2.6 | -9.9 |
+  | M3 EP4 | -3.2 | -4.8 | -25.8 |
+  | V4 Pro EP8 | -6.5 | -12.3 | -21.2 |
+  | V4 Pro EP4 | -15.0 | -31.6 | -46.0 |
+  | V4.1 Flash EP4 | -3.2 | -13.2 | -18.3 |
+
+  Cold (`--flush-mb 1024`): M3 EP8 -0.2 / -7.2 at T 384 / 512, V4 Pro EP8
+  -2.2 / -10.0 / -18.9. V4 Pro EP4 with `MM_FRONT` at its default:
+  -14.7 / -33.3 / -45.9 warm, -10.7 / -32.1 / -48.3 cold. Below the
+  thresholds the split costs 5-16 us a call (T 1-64), and V4.1 Flash EP8
+  does not gain at any T, so those calls do not split. Against the fused op the split gains only at V4 Pro EP8 T 512
+  (-11..-15 us, the fused op's split calls from 448). With `MM_RET_MERGE=3`
+  the gains add (EP4 routed, against routed + `shared_dense` with neither,
+  warm: M3 T 256 / 384 / 512 -15.8 / -33.6 / -39.3, V4 Pro T 480 / 512
+  -43.7 / -55.0, V4.1 Flash T 512 -28.1), and the outputs are bit for bit
+  those of the merge alone.
 - **DeepSeek V4.** The tables are aiter's own rows (`_fused_config` through
   its launcher and `_kernel_knobs`, aiter `0832c584ee`) with mori's settings
   on top (`OVERRIDES_V4P8`, `OVERRIDES_V41F8`, `OVERRIDES_V41F4`,
@@ -1298,7 +1336,8 @@ those of the op without it.
   `SMALL_MERGE_MIN` of the layout and shared mode in
   `_vendor/small/config.py`, `MM_RET_MERGE_MAX`]; a layout without an
   entry merges only from `MM_RET_MERGE_MIN`. The source rank tags each route with its merge field
-  and its token's merged-away slots. In GEMM2's epilogue a tile stages its
+  and its token's merged-away slots (in a split call, `MM_SPLIT=1`, its
+  dispatch kernel does, in the staged ids). In GEMM2's epilogue a tile stages its
   members' BF16 rows in a rank-local arena, then counts them in their
   units' arrival counters (per 256 columns, all of the tile's counts
   issued before any result is read); a unit's last arrival sums the staged

@@ -181,6 +181,15 @@ def decode_comm() -> bool:
     return os.environ.get("MORI_MM_DECODE_COMM", "").strip() == "engine"
 
 
+def split_dispatch() -> bool:
+    """Env ``MM_SPLIT=1`` (alike on every rank): split decode calls, the dispatch kernel (rows to the peers on the copy
+    engines), the caller's ``shared_dense``, then the compute kernel; on the decode communicator (its queues come
+    from the op's first device communicator: ``MM_SPLIT=1`` or ``MORI_MM_DECODE_COMM=engine`` there). Calls below
+    the layout's threshold (config SPLIT_MIN, env ``MM_SPLIT_MIN``) and layouts without one run as before.
+    """
+    return os.environ.get("MM_SPLIT", "").strip() == "1"
+
+
 _DC_KERNELS: dict = {}
 
 
@@ -538,7 +547,7 @@ class SmallPath:
         if self.shared and not own:
             raise ValueError("shared-expert mode: the vendored small kernel only")
         self._warned = False
-        self.mem = self.win = None
+        self.mem = self.win = self.sp_mem = self.sp_win = None
         self._tabs: dict[tuple, torch.Tensor] = {}
         W, E, K, H, NI = op.world_size, op.epr, op.topk, op.hidden, op.inter
         layout = (W, E, H, NI, K)
@@ -565,7 +574,7 @@ class SmallPath:
         self._dc_slots = tuple(getattr(kmod, "DC_SLOTS", ()))
         mine = [*self._peer_slots, *self._dc_slots] + [
             getattr(kmod, n)
-            for n in ("G1_SK_SLOT", "STAMP_SLOT", "MERGE_SLOT")
+            for n in ("G1_SK_SLOT", "STAMP_SLOT", "MERGE_SLOT", "SPLIT_SLOT")
             if hasattr(kmod, n)
         ]
         used = {int(s) for s in slot} if slot is not None else set(_SLOT.values())
@@ -687,7 +696,15 @@ class SmallPath:
         for b, kw in self._kw.items():
             if b in tail and "sdma_tail" not in kw:
                 kw["sdma_tail"] = tail[b]
-        dc_want = (
+        # MM_SPLIT=1: a routed op adds shared_dense itself, split or not
+        self.split_req = split_dispatch()
+        self.split = self.split_req and "split_in" in params
+        if self.split:
+            # calls whose EP-wide hint has at least split_min tokens split (config SPLIT_MIN, env MM_SPLIT_MIN)
+            env = os.environ.get("MM_SPLIT_MIN", "")
+            self.split_min = int(env) if env else cfg.split_min(layout, self.shared)
+            self.split = self.split_min is not None
+        dc_want = self.split or (
             decode_comm()
             and "sdma_tail" in params
             and any(_tail_s(kw) for kw in self._kw.values())
@@ -786,9 +803,10 @@ class SmallPath:
                 dtype=torch.int64,
                 device=dev,
             )
+            sp_slot = (kmod.SPLIT_SLOT,) if self.split else ()
             t = [0] * max(
                 [_TABLE_SIZE]
-                + [s + 1 for s in (*self._peer_slots, *self._dc_slots)]
+                + [s + 1 for s in (*self._peer_slots, *self._dc_slots, *sp_slot)]
                 + ([kmod.MERGE_SLOT + 1] if rm else [])
             )
             if self.shared:
@@ -844,11 +862,15 @@ class SmallPath:
                 t[kmod.MERGE_SLOT] = self.merge_buf.data_ptr()
             if dc_want:
                 self._dc_setup(t, W)
+            if self.split:
+                self._split_setup(t, W)
+            # the tail only with MORI_MM_DECODE_COMM=engine (split calls set up the communicator too)
+            self._tail_on = self.dc is not None and decode_comm()
             for b, kw in self._kw.items():
-                if self.dc is None or not _tail_s(kw):
+                if not self._tail_on or not _tail_s(kw):
                     kw.pop("sdma_tail", None)
                     kw.pop("tail_ctl", None)
-                    if self.dc is not None and self._dc_err:
+                    if self._tail_on and self._dc_err:
                         # a destination of the tail: NaN rows on the error bit too
                         kw["dc_err"] = True
                 else:
@@ -857,7 +879,7 @@ class SmallPath:
                     cfg.check_dc(self.cap, b, kw)
             dd = max(int(kw.get("direct_done", 0) or 0) for kw in self._kw.values())
             dd_max = getattr(kmod, "DC_DIRECT_MAX", 16)
-            if self.dc is not None and dd > dd_max:
+            if self._tail_on and dd > dd_max:
                 raise ValueError(
                     f"sdma_tail: direct_done {dd} > {dd_max} in a bucket of the runtime"
                 )
@@ -965,6 +987,95 @@ class SmallPath:
         self._dc_rel = _TailRelease(self)
         _register(self._dc_rel)
         self._dc_guard = _tail_guard(comm, self._dc_rel)
+
+    def _split_setup(self, t: list, W: int) -> None:
+        """Split calls: the stage region (uncached, a cco window) at table word SPLIT_SLOT and the dispatch kernel;
+        off (logged) without the decode communicator."""
+        import torch
+        from mori.tensor_utils import from_gpu_ptr
+
+        from . import dc_kernels
+
+        op, kmod = self.op, self.kmod
+        if self.dc is None or any(
+            int(kw["fuse_mtpr"]) != self.cap for kw in self._kw.values()
+        ):
+            self.split = False
+            print(
+                "MegaMoeOp small path: split calls off (no decode communicator or capacity rows)"
+            )
+            return
+        # MM_SPLIT_STAMPS=1 (test): both kernels' clocks in the split words (split_stamps)
+        self._sp_stamps = os.environ.get("MM_SPLIT_STAMPS", "") == "1"
+        n = kmod.split_layout(W, self.cap, op.topk)["total"]
+        self.sp_mem = op.comm.alloc_mem(n, cached=False)
+        self.sp_win = op.comm.register_window(self.sp_mem.ptr, self.sp_mem.size)
+        from_gpu_ptr(self.sp_mem.ptr, (n,), torch.uint8).zero_()
+        t[kmod.SPLIT_SLOT] = self.sp_mem.ptr
+        ctas = int(os.environ.get("MM_SPLIT_CTAS", "") or 64)
+        # by the call's MM_RET_MERGE R: the merging variant stages the merge fields and the skip words
+        self._sp_launch = {
+            r: dc_kernels.build_split_dispatch(
+                W,
+                op.hidden,
+                op.topk,
+                self.cap,
+                ctas,
+                self._sp_stamps,
+                merge=r,
+                epr=op.experts // W,
+            )
+            for r in {0, self.rm}
+        }
+        self._sp_mask = 0
+        if self.rm:
+            H = op.hidden
+            ml = kmod.merge_layout(W, self.cap, self.rm, H, H // 256)
+            self._sp_mask = self.merge_buf.data_ptr() + ml["mask"]
+        print("MegaMoeOp small path: split calls on", flush=True)
+
+    def split_launch(
+        self, x, topk_weights, topk_ids, tokens: int, stream, merge: int = 0
+    ) -> None:
+        """A split call's dispatch kernel (see :func:`split_dispatch`); the next ``__call__`` computes it (with the
+        same ``merge``)."""
+        import flydsl.expr as fx
+
+        if tokens == 0:
+            x, topk_weights, topk_ids = self._idle
+        H = self.op.hidden
+        self._run(
+            self._sp_launch[merge],
+            fx.Int64(self.dc_comm.ptr),
+            fx.Int64(x.data_ptr()),
+            fx.Int64(topk_ids.data_ptr()),
+            fx.Int64(topk_weights.data_ptr()),
+            fx.Int64(self.rows.data_ptr() + self.rank * self.cap * H),
+            fx.Int64(self.scales.data_ptr() + self.rank * self.cap * (H // 32)),
+            fx.Int64(self.sp_mem.ptr),
+            fx.Int64(self.op.dev_comm.per_rank_size),
+            fx.Int32(tokens),
+            fx.Int32(self.rank),
+            fx.Int64(self._sp_mask if merge else 0),
+            fx.Stream(stream.cuda_stream),
+        )
+
+    def split_stamps(self) -> dict:
+        """MM_SPLIT_STAMPS: the last split call's clocks (100 MHz, low 32 bits) by name; ``slow``: the source waits
+        past 2 s so far (with or without stamps). Syncs."""
+        import torch
+        from mori.tensor_utils import from_gpu_ptr
+
+        lay = self.kmod.split_layout(self.op.world_size, self.cap, self.op.topk)
+        torch.cuda.synchronize()
+        w = from_gpu_ptr(self.sp_mem.ptr + lay["words"], (64,), torch.int32).tolist()
+        o = self.kmod.SPLIT_W_ST // 4
+        return {k: w[o + i] for k, i in self.kmod.SPLIT_ST.items()} | {
+            "landed_all": w[o + 4 : o + 12],
+            "flag_all": w[o + 12 : o + 20],
+            "ing_all": w[o + 21 : o + 29],
+            "slow": w[self.kmod.SPLIT_W_SLOW // 4],
+        }
 
     def _dc_vote(self, t: list, W: int, ok: bool) -> list:
         """Every rank's vote (1 on, 2 off) through the first word of each peer's combine input (rewritten by
@@ -1083,18 +1194,24 @@ class SmallPath:
                 return b
         raise ValueError(f"MM_RET_MERGE: no bucket from {bucket} stores the rows wide")
 
-    def _launcher(self, bucket: int, ksplit: int = 0, rm: int = 0):
-        f = self._launchers.get((bucket, ksplit, rm))
+    def _launcher(self, bucket: int, ksplit: int = 0, rm: int = 0, split: bool = False):
+        key = (bucket, ksplit, rm, 1) if split else (bucket, ksplit, rm)
+        f = self._launchers.get(key)
         if f is None:
             from ._vendor.small import config as cfg
 
             kw = dict(self._kw[bucket])
+            if split:
+                # the compute kernel of a split call: the producers take the staged sources
+                for k in (*cfg.DC_KWARGS, "front_split"):
+                    kw.pop(k, None)
+                kw["split_in"] = 2 if self._sp_stamps else True
             if self.shared and not ksplit:
                 # the routed-only variant of a shared bucket: the runtime's protocol, the routed row's rank-local
                 # keys, none of the shared units' keys; plan records past the shared sync words
                 for k in (*cfg.SH_ONLY_KWARGS, *cfg.DC_KWARGS):
                     kw.pop(k, None)
-                if self.dc is not None and self._dc_err:
+                if self._tail_on and self._dc_err:
                     kw["dc_err"] = True
                 for k, v in self._ro_kw[bucket].items():
                     if v is None:
@@ -1121,8 +1238,8 @@ class SmallPath:
                 kw = cfg.fit_shared(kw)
             if rm:
                 kw["ret_merge"] = rm
-            f = self._launchers[(bucket, ksplit, rm)] = (
-                self.kmod.compile_mega_moe_stage1(**compile_kwargs(kw))
+            f = self._launchers[key] = self.kmod.compile_mega_moe_stage1(
+                **compile_kwargs(kw)
             )
         return f
 
@@ -1199,11 +1316,13 @@ class SmallPath:
         stream=None,
         routed_only: bool = False,
         merge: int = 0,
+        split: bool = False,
     ) -> None:
         """One launch: this rank's ``tokens`` rows of ``x`` / ``topk_ids`` / ``topk_weights`` (checked by the
         op), weights ``w`` (MegaMoeWeights), the combined bf16 rows to ``out_ptr`` ([tokens, hidden]).
         ``routed_only``: shared-expert mode, this rank's routed sum only (its bucket's routed-only variant).
         ``merge``: the call's MM_RET_MERGE R (alike on every rank; 0: none).
+        ``split``: the compute kernel of a split call (after :meth:`split_launch`).
         """
         import flydsl.expr as fx
         import torch
@@ -1221,7 +1340,7 @@ class SmallPath:
         b = self.bucket(tokens)
         if merge:
             b = self.merge_bucket(b, routed_only)
-        launch = self._launcher(b, ks, merge)
+        launch = self._launcher(b, ks, merge, split)
         tab = self.table(out_ptr, w)
         st = torch.cuda.current_stream(self.device) if stream is None else stream
         args = [
@@ -1312,15 +1431,25 @@ class SmallPath:
             if not self.dc_closed["free"]:
                 # kept: the guard and the exit hook try again before the communicator or the process goes
                 self.dc = self.win = self.mem = self.dc_win = self.dc_mem = None
+                self.sp_win = self.sp_mem = None
                 warnings.warn(_LEAK_MSG.format("close kept the windows"), stacklevel=2)
                 return
             _TAILS.pop(id(self._dc_rel), None)
             self._dc_guard.rel = None
             self._dc_guard.close()
-        for h in (self.win, self.mem, self.dc_win, self.dc_mem):
+        for h in (
+            self.win,
+            self.mem,
+            self.sp_win,
+            self.sp_mem,
+            self.dc_win,
+            self.dc_mem,
+        ):
             if h is not None:
                 h.close()
-        self.win = self.mem = self.dc_win = self.dc_mem = None
+        self.win = self.mem = self.sp_win = self.sp_mem = self.dc_win = self.dc_mem = (
+            None
+        )
         self.dc = None
 
 
@@ -1340,4 +1469,5 @@ __all__ = [
     "small_window_bytes",
     "small_window_cap",
     "small_window_layout",
+    "split_dispatch",
 ]

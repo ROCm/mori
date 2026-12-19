@@ -5066,6 +5066,23 @@ def dc_tail_rows(cap: int, layout: tuple = LAYOUT, shared: bool = False) -> dict
     return dict(DC_TAIL.get((tuple(layout), bool(shared)), {}).get(cap, {}))
 
 
+#: mori split calls (MM_SPLIT=1): the smallest EP-wide token hint that splits, by (layout, shared-expert op); a
+#: layout not listed does not split (MM_SPLIT_MIN overrides)
+SPLIT_MIN = {
+    (LAYOUT, False): 384,
+    (LAYOUT_EP4, False): 256,
+    (LAYOUT_V4P8, False): 256,
+    (LAYOUT_V4P8, True): 448,
+    (LAYOUT_V4P4, False): 256,
+    (LAYOUT_V41F4, False): 256,
+}
+
+
+def split_min(layout: tuple = LAYOUT, shared: bool = False):
+    """The layout's split threshold (SPLIT_MIN), None where its calls do not split."""
+    return SPLIT_MIN.get((tuple(layout), bool(shared)))
+
+
 def check_dc(cap: int, bucket: int, kw: dict) -> None:
     """Host-side limits of a bucket's SDMA dispatch tail: no front_split / tok_done / local_counts."""
     if int(kw.get("sdma_tail", 0) or 0) > 0 and (

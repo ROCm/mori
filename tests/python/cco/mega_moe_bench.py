@@ -843,6 +843,19 @@ def dense_shared_fn(model, inner, mode=1, copies=1):
     swiglu_and_mul (swigluoai 1.702 / 7) then dynamic_mxfp8_quant. ``copies`` > 1 (``--chain``): layer l runs
     shared-expert weight copy l % copies.
     """
+    z = m3_dense(model, mode, copies)
+
+    def fn(x, w, i, mt=None, layer=0):
+        y = inner(x, w, i, mt, layer)
+        if x.shape[0] == 0:
+            return y
+        return torch.add(y, z(x, layer))
+
+    return fn
+
+
+def m3_dense(model, mode=1, copies=1):
+    """:func:`dense_shared_fn`'s shared expert alone: ``z(x, layer)``, bf16 ``[T, hidden]``."""
     from aiter.ops.activation import swiglu_and_mul
     from atom_swiglu_oai import swiglu_oai_split_mxfp8
     from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
@@ -860,10 +873,7 @@ def dense_shared_fn(model, inner, mode=1, copies=1):
         tuple(t.clone() for t in (w1, w2, s1, s2)) for _ in range(copies - 1)
     ]
 
-    def fn(x, w, i, mt=None, layer=0):
-        y = inner(x, w, i, mt, layer)
-        if x.shape[0] == 0:
-            return y
+    def z(x, layer=0):
         w1, w2, s1, s2 = sets[layer % len(sets)]
         xq, xs = quantize_fp8(x) if mode == 2 else dynamic_mxfp8_quant(x)
         h = gemm_a8w8_blockscale_bpreshuffle(xq, w1, xs.view(e8), s1)
@@ -873,10 +883,9 @@ def dense_shared_fn(model, inner, mode=1, copies=1):
             a = torch.empty((x.shape[0], si), dtype=torch.bfloat16, device=x.device)
             swiglu_and_mul(a, h)
             aq, as_ = dynamic_mxfp8_quant(a)
-        z = gemm_a8w8_blockscale_bpreshuffle(aq, w2, as_.view(e8), s2)
-        return torch.add(y, z)
+        return gemm_a8w8_blockscale_bpreshuffle(aq, w2, as_.view(e8), s2)
 
-    return fn
+    return z
 
 
 def dsv4_dense_fn(model, inner, pre=False):
@@ -890,6 +899,45 @@ def dsv4_dense_fn(model, inner, pre=False):
         return y if z is None else y + z
 
     return fn
+
+
+def split_stamp_log(live, T, rank, world):
+    """MM_SPLIT_STAMPS=1 (test): the last split call's phases per rank (us from the dispatch kernel's entry, or
+    from the compute kernel's for its own), median and max over ranks."""
+    for a in live:
+        sp = getattr(getattr(a.op, "_small", None), "split", False)
+        if not sp:
+            continue
+        st = a.op._small.split_stamps()
+
+        def d(x, y):
+            v = (x - y) & 0xFFFFFFFF
+            return (v - (1 << 32) if v >= 1 << 31 else v) / 100.0
+
+        land = max(st["landed_all"][:world], key=lambda v: d(v, st["kf0"]))
+        flag = max(st["flag_all"][:world], key=lambda v: d(v, st["kf0"]))
+        ing = max(st["ing_all"][:world], key=lambda v: d(v, st["kf0"]))
+        ph = dict(
+            kd_last=d(st["kd_last"], st["kd0"]),
+            kd_post=d(st["kd_post"], st["kd0"]),
+            kf0=d(st["kf0"], st["kd0"]),
+            land_kf=d(land, st["kf0"]),
+            ing_kf=d(ing, st["kf0"]),
+            flag_kf=d(flag, st["kf0"]),
+            drain_kf=d(st["drain"], st["kf0"]),
+            slow=st["slow"],
+        )
+        gat = [None] * world
+        dist.all_gather_object(gat, ph)
+        if rank == 0:
+            out = {
+                k: (
+                    sorted(g[k] for g in gat)[world // 2],
+                    max(g[k] for g in gat),
+                )
+                for k in ph
+            }
+            log(rank, f"SPLITST {a.name} T={T} " + json.dumps(out))
 
 
 # --- main -----------------------------------------------------------------------------------
@@ -1096,7 +1144,8 @@ def main():
         default="1x32",
         help="with --shared: the shared expert's format; v41 / pro: DeepSeek V4.1 Flash (32x32) / V4 Pro (128x128) "
         "block-scaled weights from aiter_arm (aiter's shared arms use the same), op arms dense=3 / dense=4 add ATOM's "
-        "dense chain; a shared_inter= arm with sd=1 passes it as the op's shared_dense",
+        "dense chain; a shared_inter= or MM_SPLIT=1 arm with sd=1 passes it (1x32: dense=2's) as the op's "
+        "shared_dense",
     )
     p.add_argument(
         "--tpat",
@@ -1259,24 +1308,37 @@ def main():
                         f"{a['name']}@{mm}" if multi_m and not own_mm else a["name"]
                     )
                     pre = bool(model.shared) and model.shared.get("fmt") == "v41"
+                    sd_fn = None
+                    if sd and (model.shared or {}).get("fmt", "1x32") == "1x32":
+                        # M3: ATOM's dense shared expert (dense=2's)
+                        sd_fn = m3_dense(model, 2, n_copies)
+                    elif sd:
+
+                        def sd_fn(xx, layer):
+                            return model.dense_shared(xx, layer, pre)
+
                     fn = op_fn(
                         op,
                         hint,
                         layer_weights(akw[_WKEY] if fused_sh else model.packed),
                         split,
-                        (
-                            (lambda xx, layer: model.dense_shared(xx, layer, pre))
-                            if sd
-                            else None
-                        ),
+                        sd_fn,
                     )
                     if dense in (3, 4):
                         fn = dsv4_dense_fn(model, fn, pre=dense == 3)
                     elif dense:
                         fn = dense_shared_fn(model, fn, dense, n_copies)
+                    sp = bool(sd) and getattr(
+                        getattr(op, "_small", None), "split_req", False
+                    )
                     arms.append(
                         Arm(
-                            name, a["env"], fn, op, mm_a, shared=bool(dense) or fused_sh
+                            name,
+                            a["env"],
+                            fn,
+                            op,
+                            mm_a,
+                            shared=bool(dense) or fused_sh or sp,
                         )
                     )
                     if dense == 3 or (sd and pre):
@@ -2272,6 +2334,8 @@ def main():
                     dist.all_gather_object(gat, meds)
                     for a in live:
                         per_round[a.name].append(max(m[a.name] for m in gat))
+                if os.environ.get("MM_SPLIT_STAMPS") == "1":
+                    split_stamp_log(live, T, rank, world)
                 for a in live:
                     rs = sorted(per_round[a.name])
                     rec = dict(

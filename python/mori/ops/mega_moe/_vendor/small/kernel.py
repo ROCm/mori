@@ -154,6 +154,17 @@ DC_COMM_SLOT, DC_WORD_SLOT, DC_WIN_SLOT = range(STAMP_SLOT + 9, STAMP_SLOT + 12)
 DC_SLOTS = (DC_COMM_SLOT, DC_WORD_SLOT, DC_WIN_SLOT)
 # The tail's SDMA queue (a pair's odd engine) and the queues a peer the op's first dev_comm asks for.
 TAIL_Q, DC_QUEUES = 3, 4
+# mori split_in: table word of the split dispatch region (split_layout), the queues of a source's stage, scales
+# and rows (one signalled put each), header bytes and the slow-wait mark (2 s). With ret_merge a staged id carries its
+# route's merge field in bits SPLIT_MF_SHIFT.. (_merge_field's, from the dispatch kernel).
+SPLIT_SLOT, SPLIT_QS, SPLIT_HDR = STAMP_SLOT + 13, (1, 2, TAIL_Q), 16
+SPLIT_SLOW_TICKS = 200_000_000
+SPLIT_MF_SHIFT = 27
+# Split words (byte offsets past split_layout's "words"): the last epoch, the ticket, the count of source waits past
+# SPLIT_SLOW_TICKS; then the test-only clocks (split_in=2): dispatch entry / last CTA / posted, compute entry, stage
+# seen, flag stored and slots written a source, drained.
+SPLIT_W_EPOCH, SPLIT_W_TICKET, SPLIT_W_SLOW, SPLIT_W_ST = 0, 4, 8, 64
+SPLIT_ST = dict(kd0=0, kd_last=1, kd_post=2, kf0=3, landed=4, flag=12, drain=20, ing=21)
 # Decode words (i64 index; error bit 4: a gate gave up, 8: a drain gave up); u32 x 8 a peer from DC_W_POSTED.
 DC_W_GATE, DC_W_TVAL, DC_W_LOCK, DC_W_KICKT, DC_W_ERR, DC_W_KICK, DC_W_POSTS = range(7)
 DC_W_POSTED, DC_W_DONE, DC_W_SINK = 8, 12, 16
@@ -191,6 +202,13 @@ def merge_layout(npes: int, mtpr: int, R: int, model_dim: int, n_blocks: int) ->
         off += -(-n // 256) * 256
     lay["bytes"] = off
     return lay
+
+
+def split_layout(world: int, cap: int, topk: int) -> dict:
+    """Byte offsets of the split dispatch region: stages [parity][source] of ``sb`` bytes (epoch, tokens, then an
+    (id, weight) pair a route), then the split words."""
+    sb = -(-(SPLIT_HDR + 8 * cap * topk) // 256) * 256
+    return dict(sb=sb, words=2 * world * sb, total=2 * world * sb + 256)
 
 
 def g1_sk_scratch_bytes(g1_sk: int) -> int:
@@ -1591,7 +1609,7 @@ def compile_mega_moe_stage1(
     pair_plan: int = 0, plan_fast: int = 0, prod_lean: bool = False, comb_lean: bool = False, prod_ptr: tuple = (),
     prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w1_touch: int = 0, w2s_touch: int = 0, pg_touch: int = 0, sh_wcm: int = 0,
     g_deal: int = 0, g1_hand: int = 0, front_split: int = 0, sh_rec: bool = False, sdma_tail: int = 0,
-    tail_ctl: int = 0, dc_err: bool = False, ret_merge: int = 0,
+    tail_ctl: int = 0, dc_err: bool = False, ret_merge: int = 0, split_in: bool = False,
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch != "gfx950":
@@ -1681,6 +1699,13 @@ def compile_mega_moe_stage1(
     # mori dc_err (name _de): a bucket without the tail in a runtime with one also stores NaN rows on the error bit.
     assert not (dc_err and SDMA_TAIL), "dc_err: the buckets without sdma_tail"
     DC_ERR = bool(dc_err) or bool(SDMA_TAIL)
+    # mori split_in (name _spi): the split dispatch kernel (dc_kernels) quantized the rows and its copy engines
+    # brought every source's rows, scales, ids and weights (split_layout); producer s waits for source s, takes its
+    # routes' slots in this rank's counters, writes their srcmap / weights and flags the source; the last CTAs drain
+    # this rank's split posts.
+    SPLIT_IN, SPLIT_STAMPS = bool(split_in), int(split_in) == 2
+    assert not SPLIT_IN or (not SDMA_TAIL and not int(front_split) and not v41_shared and not sh_prod_xcd
+        and int(num_dispatch_cu) >= int(fuse_npes) and int(fuse_npes) <= 8), "split_in: routed, no tail / front_split"
     # tail_ctl (test, name y{N}): 1 GEMM1 ignores the tail, 2 gates give up at once, 4 counters, 8 gate shut
     assert 0 <= SDMA_TAIL <= _FS_CHUNKS and TAIL_CTL & ~15 == 0 and (not TAIL_CTL or SDMA_TAIL)
     # mori front_split (name _fs{S}): the producers send the rows' 1024-value chunks 0..S-1 (with every
@@ -1908,7 +1933,7 @@ def compile_mega_moe_stage1(
         and (not PLAN_FAST & 1 or SH_REC or v41_shared or 8 * fz_epr <= FS_SYNC_CNT)), \
         "sdma_tail: written-through rows, no tok_done, posters past the producers, barrier words past the records"
     dc_cco = None
-    if SDMA_TAIL:
+    if SDMA_TAIL or SPLIT_IN:
         import mori.cco.device.flydsl as dc_cco
     # The combine input is in the uncached shmem heap: the reducers only need to drop their L1.
     fused_combine_tail = make_fused_combine_tail(lds_fc_off=g2_lay["fc"], reducers=fused_reducers,
@@ -2012,6 +2037,7 @@ def compile_mega_moe_stage1(
         # local_counts: per expert slot and source rank, the expert's rows from the ranks before it.
         plan_src: fx.Array[fx.Int32, plan_src_words, 16]
 
+    sp_lay = split_layout(fz_npes, fz_mtpr, fz_k)
     swiglu_suffix = "" if swiglu_limit <= 0 else f"_sl{str(float(swiglu_limit)).replace('.', 'p')}"
     kernel_name = (
         f"mori_small{SMALL_VER}_megamoe_small_stage1_bm{sort_block_m}_w{NUM_WAVES}_gm{grid_mult}_dcu{dispatch_blocks}_wpe{waves_per_eu_hint}"
@@ -2045,6 +2071,7 @@ def compile_mega_moe_stage1(
         f"{f'_fs{int(front_split)}' if int(front_split) else ''}{'_shr' if SH_REC else ''}"
         f"{f'_dt{SDMA_TAIL}' if SDMA_TAIL else ''}{f'y{TAIL_CTL}' if TAIL_CTL else ''}{'_de' if dc_err else ''}"
         f"{f'_rm{RM}' if RM else ''}"
+        f"{'_spi' if SPLIT_IN else ''}{'2' if SPLIT_STAMPS else ''}"
     )
 
     @flyc.jit
@@ -2348,7 +2375,123 @@ def compile_mega_moe_stage1(
             )
             _stamp(ST["prod"])
 
-        if const_expr(PROD_EARLY & 1):
+        def _ingest_work(parity, expected, running_half, s):
+            # split_in: producer s takes source s's routes to this rank from its split stage (see SPLIT_IN).
+            sp = _sgpr_ptr(SPLIT_SLOT)
+            sp_words = sp + fx.Int64(sp_lay["words"])
+
+            def _sp_stamp(i):
+                # test-only clock (split_in=2), thread 0
+                if const_expr(SPLIT_STAMPS):
+                    if tid == fx.Int32(0):
+                        comm_ops.store_i32_global_system_monotonic(sp_words + fx.Int64(SPLIT_W_ST) + fx.Int64(
+                            i) * fx.Int64(4), fx.Int32(comm_ops.memrealtime() & fx.Int64(0xFFFFFFFF)))
+
+            if s == fx.Int32(0):
+                _sp_stamp(fx.Int32(SPLIT_ST["kf0"]))
+            ep = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(comm_ops.load_i32_global_system(
+                sp_words + fx.Int64(SPLIT_W_EPOCH)))))
+            stage = sp + fx.Int64((ep & fx.Int32(1)) * fx.Int32(fz_npes) + s) * fx.Int64(sp_lay["sb"])
+            sp_sdma = dc_cco.DevComm(_sgpr_ptr(DC_COMM_SLOT)).sdma()
+            peer_src = s != i32_rank
+
+            def _sp_wait(addr, want):
+                # Spin (one thread) until the i32 at addr is ``want`` or later, as long as the source takes (a peer
+                # can start the call seconds late); counts a wait past SPLIT_SLOW_TICKS.
+                sp_t0 = comm_ops.memrealtime()
+                sp_now = sp_t0
+                sp_cur = fx.Int32(comm_ops.load_i32_global_system(addr, acquire=True))
+                while (sp_cur - want) < fx.Int32(0):
+                    fx.rocdl.s_sleep(1)
+                    sp_cur = fx.Int32(comm_ops.load_i32_global_system(addr, acquire=True))
+                    sp_now = comm_ops.memrealtime()
+                if sp_now - sp_t0 >= fx.Int64(SPLIT_SLOW_TICKS):
+                    comm_ops.atomic_add_agent(sp_words + fx.Int64(SPLIT_W_SLOW), fx.Int32(1))
+
+            if (tid == fx.Int32(0)) & peer_src:
+                # The source's stage put has signalled this call (its count is the epoch).
+                _sp_wait(fx.Int64(sp_sdma.signal_slot(s, SPLIT_QS[0])), ep)
+            _sp_stamp(fx.Int32(SPLIT_ST["landed"]) + s)
+            fx.barrier()
+            # Per local expert in LDS (the plan's, free until the plan): the routes, then the next slot.
+            cnt = fx.Int64(fx.Int32(fx.ptrtoint(lds.plan_incl.ptr)))
+            ti = fx.Int32(tid)
+            if ti < fx.Int32(fz_epr):
+                comm_ops.store_i32_lds(cnt + fx.Int64(ti) * fx.Int64(4), fx.Int32(0))
+            # The token count and a thread's routes j = ti + i * TOTAL_THREADS (pairs past it unused), loaded at once
+            # (the stage is uncached).
+            st_t = ptr_buf_tensor(stage, fx.Int32)
+            n_ld = buf_copy_load(st_t, fx.Int32(1), cache_modifier=_SC0_SC1_CACHE)
+            e0 = i32_rank * fx.Int32(fz_epr)
+            sp_n = ceildiv(fz_mtpr * fz_k, TOTAL_THREADS)
+            sp_j, sp_le, sp_on, sp_w, sp_mf = [], [], [], [], []
+            for i in range_constexpr(sp_n):
+                sp_j.append(ti + fx.Int32(i * TOTAL_THREADS))
+                sp_safe = (sp_j[i] < fx.Int32(fz_mtpr * fz_k)).select(sp_j[i], fx.Int32(0))
+                sp_id = buf_copy_load(st_t, sp_safe * fx.Int32(2) + fx.Int32(SPLIT_HDR // 4),
+                    cache_modifier=_SC0_SC1_CACHE)
+                if const_expr(RM):
+                    # ret_merge: the id's merge field (bits SPLIT_MF_SHIFT..; 0 for -1, kept out of range)
+                    sp_mf.append((sp_id >> fx.Int32(SPLIT_MF_SHIFT)) & fx.Int32(31))
+                    sp_id = sp_id & fx.Int32((1 << SPLIT_MF_SHIFT) - 1)
+                sp_le.append(sp_id - e0)
+                sp_w.append(buf_copy_load(st_t, sp_safe * fx.Int32(2) + fx.Int32(SPLIT_HDR // 4 + 1),
+                    cache_modifier=_SC0_SC1_CACHE))
+            n_rt = fx.Int32(rocdl.readfirstlane(T.i32, n_ld)) * fx.Int32(fz_k)
+            for i in range_constexpr(sp_n):
+                sp_on.append((sp_j[i] < n_rt) & (sp_le[i] >= fx.Int32(0)) & (sp_le[i] < fx.Int32(fz_epr)))
+            fx.barrier()
+            for i in range_constexpr(sp_n):
+                if sp_on[i]:
+                    comm_ops.atomic_add_lds(cnt + fx.Int64(sp_le[i]) * fx.Int64(4), fx.Int32(1))
+            fx.barrier()
+            a_run = _disp_ptr(DispatchSlot.RUNNING)
+            if ti < fx.Int32(fz_epr):
+                c = fx.Int32(comm_ops.load_i32_lds(cnt + fx.Int64(ti) * fx.Int64(4)))
+                first = fx.Int32(0)
+                run_slot = ti * fx.Int32(fz_npes) + s if const_expr(LOCAL_COUNTS) else ti
+                if const_expr(running_half is not None):
+                    run_slot = run_slot + running_half * fx.Int32(half_counts)
+                if c > fx.Int32(0):
+                    if const_expr(LOCAL_COUNTS):
+                        # The source's own counter: no other producer adds to it.
+                        comm_ops.store_i32_global_system_monotonic(a_run + fx.Int64(run_slot) * fx.Int64(4), c)
+                    else:
+                        first = fx.Int32(comm_ops.atomic_add_system(a_run + fx.Int64(run_slot) * fx.Int64(4), c))
+                comm_ops.store_i32_lds(cnt + fx.Int64(ti) * fx.Int64(4), first)
+            fx.barrier()
+            a_sm = _disp_ptr(DispatchSlot.G2_STIDS)
+            a_wt = _disp_ptr(DispatchSlot.G2_SWEIGHTS)
+            for i in range_constexpr(sp_n):
+                j, le = sp_j[i], sp_le[i]
+                if sp_on[i]:
+                    place = fx.Int32(comm_ops.atomic_add_lds(cnt + fx.Int64(le) * fx.Int64(4), fx.Int32(1)))
+                    meta_row = le * fx.Int32(fz_cap) + place
+                    if const_expr(LOCAL_COUNTS):
+                        meta_row = meta_row + s * fx.Int32(fz_mtpr)
+                    if const_expr(running_half is not None):
+                        meta_row = meta_row + running_half * fx.Int32(fz_epr * fz_cap)
+                    if place < fx.Int32(fz_mtpr if LOCAL_COUNTS else fz_cap):
+                        t = j // fx.Int32(fz_k)
+                        enc = (s * fx.Int32(fz_mtpr) + t) | ((j - t * fx.Int32(fz_k)) << fx.Int32(24))
+                        if const_expr(RM):
+                            enc = enc | (sp_mf[i] << fx.Int32(27))
+                        comm_ops.store_i32_global_system_monotonic(a_wt + fx.Int64(meta_row) * fx.Int64(4), sp_w[i])
+                        comm_ops.store_i32_global_system_monotonic(a_sm + fx.Int64(meta_row) * fx.Int64(4), enc)
+            fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+            fx.barrier()
+            _sp_stamp(fx.Int32(SPLIT_ST["ing"]) + s)
+            if (ti < fx.Int32(2)) & peer_src:
+                # The source's scales and rows have landed too (a lane each).
+                _sp_wait(fx.Int64(sp_sdma.signal_slot(s, (ti == fx.Int32(0)).select(fx.Int32(SPLIT_QS[1]),
+                    fx.Int32(SPLIT_QS[2])))), ep)
+            if ti == fx.Int32(0):
+                if const_expr(not PROD_LEAN):
+                    comm_ops.fence_system_release()
+                comm_ops.store_i32_system(_disp_ptr(DispatchSlot.COUNT_DONE), parity * fx.Int32(fz_npes) + s, expected)
+            _sp_stamp(fx.Int32(SPLIT_ST["flag"]) + s)
+
+        if const_expr(PROD_EARLY & 1 and not SPLIT_IN):
             # prod_early bit 1: the producers first (see PROD_EARLY); the entry state is read after their flags.
             pe_cta = fx.Int32(fx.block_idx.x)
             if (pe_cta > fx.Int32(0)) & (pe_cta <= fx.Int32(dispatch_blocks)):
@@ -2444,7 +2587,11 @@ def compile_mega_moe_stage1(
                         buf_copy_store(ptr_buf_tensor(_disp_ptr(DispatchSlot.SH_SYNC), fx.Int32), fx.Int32(head),
                             fx.Int32(0), cache_modifier=_SC0_SC1_CACHE)
 
-        if const_expr(not PROD_EARLY & 1):
+        if const_expr(SPLIT_IN):
+            if producer & (producer_slot < fx.Int32(fz_npes)):
+                _ingest_work(payload_parity, payload_expected, running_half, producer_slot)
+                _stamp(ST["prod"])
+        elif const_expr(not PROD_EARLY & 1):
             if producer:
                 if const_expr(STAMPS):
                     _stamp(ST["pent"])
@@ -3848,6 +3995,17 @@ def compile_mega_moe_stage1(
         if const_expr(SDMA_TAIL):
             if (tid == fx.Int32(64)) & (fx.Int32(fx.block_idx.x) >= fx.Int32(launch_grid_x - fz_npes + 1)):
                 _tl_drain(fx.Int32(launch_grid_x - 1) - fx.Int32(fx.block_idx.x), payload_parity, payload_expected)
+        if const_expr(SPLIT_IN):
+            # This rank's split posts to peer rank + 1 + i are done (the drain re-rings a lost doorbell).
+            if (tid == fx.Int32(64)) & (fx.Int32(fx.block_idx.x) >= fx.Int32(launch_grid_x - fz_npes + 1)):
+                sp_peer = (i32_rank + fx.Int32(launch_grid_x) - fx.Int32(fx.block_idx.x)) % fx.Int32(fz_npes)
+                for q in range_constexpr(len(SPLIT_QS)):
+                    dc_cco.DevComm(_sgpr_ptr(DC_COMM_SLOT)).sdma().quiet_queue(sp_peer, SPLIT_QS[q])
+                if const_expr(SPLIT_STAMPS):
+                    if fx.Int32(fx.block_idx.x) == fx.Int32(launch_grid_x - 1):
+                        comm_ops.store_i32_global_system_monotonic(_sgpr_ptr(SPLIT_SLOT) + fx.Int64(sp_lay["words"]
+                            + SPLIT_W_ST + 4 * SPLIT_ST["drain"]), fx.Int32(comm_ops.memrealtime() & fx.Int64(
+                            0xFFFFFFFF)))
         # The launch epoch is the same on every rank; the high bit keeps it apart from the combine op's own flag
         # values in the shared xdb slots.
         fc_flag = fx.Int64(launch_epoch) + fx.Int64(1 << 40)
