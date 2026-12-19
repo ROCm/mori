@@ -698,6 +698,33 @@ MemoryDesc IOEngine::RegisterMemory(void* data, size_t size, int device, MemoryL
   return memDesc;
 }
 
+MemoryDesc IOEngine::RegisterFabricMemory(void* data, size_t size, int device,
+                                          const MemoryDesc& exported) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  auto backend = backends.find(BackendType::FABRIC);
+  if (backends.size() != 1 || backend == backends.end() || data == nullptr || size == 0)
+    throw std::invalid_argument("adopted memory requires a FABRIC-only engine and valid local VA");
+  if (size > exported.size ||
+      std::all_of(exported.fabricHandle.begin(), exported.fabricHandle.end(),
+                  [](char b) { return b == 0; }))
+    throw std::invalid_argument(
+        "adopted memory requires a FABRIC token covering the requested range");
+  MemoryDesc memory = exported;
+  memory.engineKey = desc.key;
+  memory.id = nextMemUid.fetch_add(1, std::memory_order_relaxed);
+  memory.deviceId = device;
+  memory.deviceBusId = QueryDeviceBusId(device);
+  memory.data = reinterpret_cast<uintptr_t>(data);
+  memory.size = size;
+  memory.loc = MemoryLocationType::GPU;
+  backend->second->RegisterMemory(memory);
+  {
+    std::lock_guard<std::mutex> lock(memsMu_);
+    mems_[memory.id] = memory;
+  }
+  return memory;
+}
+
 void IOEngine::DeregisterMemory(const MemoryDesc& desc) {
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {

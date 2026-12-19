@@ -400,8 +400,17 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     }
 
     uint64_t total_committed = 0;
-    auto results = pool_->BatchCommit(entries, any_pull ? &writer : nullptr);
+    std::vector<PoolCommitResult> results;
+    try {
+      results = pool_->BatchCommit(entries, any_pull ? &writer : nullptr);
+    } catch (...) {
+      return grpc::Status(grpc::StatusCode::INTERNAL, "peer commit completion unknown");
+    }
+    // A normal negative reply lets the writer reuse its source. Keep it pinned
+    // whenever the owner also retained its destination for an unsettled copy.
     for (size_t i = 0; i < results.size() && i < static_cast<size_t>(n); ++i) {
+      if (results[i].completion_unknown)
+        return grpc::Status(grpc::StatusCode::INTERNAL, "owner pull completion unknown");
       response->set_success(static_cast<int>(i), results[i].commit.success);
       if (results[i].commit.success) total_committed += results[i].commit.bytes_committed;
     }

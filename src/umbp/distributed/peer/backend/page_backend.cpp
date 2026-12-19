@@ -163,7 +163,7 @@ PageBackend::PageBackend(TierType tier, uint64_t page_size,
 PageBackend::~PageBackend() {
   StopReaper();
   Shutdown();
-  // Shutdown cannot release a pool with an unconfirmed owner-pull copy.
+  // Shutdown cannot release a pool with an unconfirmed GPU write.
   // Keep its backing allocation alive until process exit in that case.
   if (owns_memory_) (void)source_.release();
 }
@@ -320,9 +320,10 @@ bool PageBackend::Init(MemoryRegistrar* registrar) {
 void PageBackend::Shutdown() {
   if (!owns_memory_) return;
   std::unique_lock<std::shared_mutex> lock(mutex_);
-  if (std::any_of(pending_.begin(), pending_.end(),
-                  [](const auto& entry) { return entry.second.owner_pull; })) {
-    MORI_UMBP_ERROR("[PageBackend] retaining pool: owner-pull completion is unconfirmed");
+  if (std::any_of(pending_.begin(), pending_.end(), [](const auto& entry) {
+        return entry.second.deadline == std::chrono::steady_clock::time_point::max();
+      })) {
+    MORI_UMBP_ERROR("[PageBackend] retaining pool: GPU write completion is unconfirmed");
     return;
   }
   if (registrar_ != nullptr) {
@@ -421,7 +422,7 @@ AllocateResult PageBackend::Allocate(const std::string& key, uint64_t size) {
 }
 
 AllocateResult PageBackend::AllocateLocked(const std::string& key, uint64_t size,
-                                           int preferred_numa_node) {
+                                           int preferred_numa_node, bool hold_until_commit) {
   auto fail = [&](AllocateOutcome outcome, const char* reason) {
     // A full tier fails every put and promotion; log a sample, not each key,
     // since this runs under the exclusive lock.
@@ -486,23 +487,22 @@ AllocateResult PageBackend::AllocateLocked(const std::string& key, uint64_t size
   auto pages = allocator_->Allocate(num_pages, preferred_buffer);
   if (!pages) return fail(AllocateOutcome::kFailedNoSpace, "NO_SPACE");
 
+  AllocateResult out;
   PendingSlot slot;
   slot.slot_id = next_slot_id_.fetch_add(1, std::memory_order_relaxed);
   slot.pages = std::move(*pages);
   slot.size = size;
-  slot.deadline = std::chrono::steady_clock::now() + pending_ttl_;
+  slot.deadline = out.SetPendingLease(hold_until_commit, pending_ttl_);
   slot.generation = allocator_generation_;
   const uint64_t slot_id = slot.slot_id;
   const auto slot_pages = slot.pages;
   pending_[slot_id] = std::move(slot);
 
-  AllocateResult out;
   out.outcome = AllocateOutcome::kSuccessAllocated;
   out.slot_id = slot_id;
   out.pages = slot_pages;
   out.size = size;
   out.page_size = page_size_;
-  out.pending_ttl_ms = PendingTtlMs();
   return out;
 }
 
@@ -512,7 +512,8 @@ std::vector<AllocateResult> PageBackend::BatchAllocate(
   if (entries.empty()) return out;
   std::unique_lock<std::shared_mutex> lock(mutex_);
   for (size_t i = 0; i < entries.size(); ++i) {
-    out[i] = AllocateLocked(entries[i].key, entries[i].size, entries[i].preferred_numa_node);
+    const auto& req = entries[i];
+    out[i] = AllocateLocked(req.key, req.size, req.preferred_numa_node, req.hold_until_commit);
     if (out[i].outcome == AllocateOutcome::kSuccessAllocated) {
       out[i].descs = BuildBufferDescsLocked(out[i].pages);
     }
@@ -591,6 +592,7 @@ bool PageBackend::BeginOwnerPull(uint64_t slot_id) {
       it->second.generation != allocator_generation_ ||
       it->second.deadline <= std::chrono::steady_clock::now())
     return false;
+  it->second.deadline = std::chrono::steady_clock::time_point::max();
   it->second.owner_pull = true;
   return true;
 }
@@ -1152,7 +1154,7 @@ void PageBackend::ReaperSweep() {
   // Expire pending slots whose deadline has passed.  No event is emitted:
   // the slot was never owned, master never indexed it.
   for (auto it = pending_.begin(); it != pending_.end();) {
-    if (!it->second.owner_pull && it->second.deadline <= now) {
+    if (it->second.deadline <= now) {
       if (allocator_) allocator_->Deallocate(it->second.pages);
       MORI_UMBP_DEBUG("[PageBackend] reaped pending slot {} ({} bytes)", it->first,
                       it->second.size);

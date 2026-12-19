@@ -49,7 +49,7 @@ def main():
 
     import mori_umbp_l1
 
-    if getattr(mori_umbp_l1, "NATIVE_L1_FABRIC_VERSION", None) != 2:
+    if getattr(mori_umbp_l1, "NATIVE_L1_FABRIC_VERSION", None) != 3:
         parser.error("install the matching MORI native L1 FABRIC Python module")
 
     stop = threading.Event()

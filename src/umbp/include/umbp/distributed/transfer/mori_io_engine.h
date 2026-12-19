@@ -144,6 +144,8 @@ class MoriIoEngine final : public TransferEngine, public PeerDirectory {
 
   TransferRef RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
                              int device) override;
+  TransferRef RegisterFabricMemory(void* base, size_t size, int device,
+                                   const mori::io::MemoryDesc& exported) override;
   void Deregister(const TransferRef& ref) override;
 
   // True iff exactly one endpoint is a registered REMOTE memory and the other

@@ -40,6 +40,7 @@
 #include <utility>
 #include <vector>
 
+#include "mori/utils/hip_drain.hpp"
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_copy.h"
 #include "umbp/common/device_gather.h"
@@ -1035,12 +1036,15 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
     // perturb what is being measured.
     const auto started = std::chrono::steady_clock::now();
     if (!LaunchDeviceGather(bucket.fragments.data(), bucket.fragments.size(), device_id, stream)) {
+      // Descriptor upload may already be queued even when kernel launch fails.
+      WaitForHipStreamDrain(stream, device_id, "HBM gather launch");
       GatherStreamPool::Instance().Release(device_id, stream);
       note_bucket(GatherSkip::kLaunchFailed);
       continue;
     }
     const hipError_t sync = hipStreamSynchronize(stream);
     if (sync != hipSuccess) {
+      WaitForHipStreamDrain(stream, device_id, "HBM gather completion");
       // Latch off: a kernel that cannot complete here will not start working
       // later, and every caller still has the fallback.  The stream is dropped
       // rather than returned to the pool.

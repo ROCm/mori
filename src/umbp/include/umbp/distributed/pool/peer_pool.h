@@ -95,6 +95,8 @@ struct PoolCommitRequest {
 struct PoolCommitResult {
   uint32_t backend_id = BackendRegistry::kMaxBackends;
   CommitResult commit;
+  // An owner pull may still be reading the writer's source memory.
+  bool completion_unknown = false;
 };
 
 struct PoolResolvedEntry {
@@ -343,10 +345,6 @@ class PeerPool {
     // The class the put carried, applied when the slot commits.
     PoolRules::ClassId cls;
   };
-  // Whether a fresh remote allocation should be filled by owner pull, and if
-  // so withholds its pages.
-  std::shared_ptr<const PullSlot> PlanOwnerPull(const PoolPlacementRequest& request,
-                                                PoolAllocateResult* result) const;
   // Reads the writer's ranges into `slot`'s tier pages. Runs without
   // operation_mutex_. False when anything was refused or failed; nothing of
   // the object is then published.
