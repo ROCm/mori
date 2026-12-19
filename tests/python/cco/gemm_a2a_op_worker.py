@@ -31,11 +31,13 @@ Prints one ``RESULT_JSON`` line from rank 0 with every rank's verdict.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
 import warnings
 from pathlib import Path
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -46,6 +48,7 @@ from mori.cco import (
     Communicator,
     UniqueId,
 )
+from mori.cco import cco as _cco
 from mori.tensor_utils import from_gpu_ptr
 from mori.ops.gemm_a2a import GemmA2AOp
 from mori.ops.gemm_a2a import op as op_mod
@@ -76,6 +79,17 @@ BF16_WIDE_N = 8 * 2688
 #: tiles have divisors above 16 (4096: 32 tiles of 128), then at 2048 (16).
 BIG_CHUNKS = 32
 BIG_CHUNKS_M_PLAN = ((4096, 1), (2048, 2), (4096, 3))
+#: case_stress's shapes (n, k, m): MiniMax-H3's QKV in bf16 (a ragged shard of
+#: 10.5 tiles and a partial last row tile) and Llama-3.1-70B's QKV in ptpc.
+STRESS_SHAPE = {"bf16": (21504, 5376, 3968), "ptpc": (10240, 8192, 4096)}
+STRESS_CALLS = 400
+#: The publications case_stress runs. "cached-none" is the negative control:
+#: cached staging with no fence, which GemmA2AOp refuses on a cached window; the
+#: worker lifts that refusal for it alone.
+STRESS_PUBLICATIONS = {
+    "default": {},
+    "cached-none": {"fence": "none", "peer_uncached": False},
+}
 
 
 def _setup():
@@ -162,7 +176,33 @@ def case_correct(op, rank, world, n, k, quant, m_plan=None, graph_m=None):
         "plans": {str(m): list(op.chunk_plan_for(m)) for m in op._shape_slot},
         "scheduled": {str(m): op.order_for(m) is not None for m in op._shape_slot},
         "chunks": {str(m): op.chunks_for(m) for m in op._shape_slot},
+        "window_uncached": bool(_cco.window_uncached()),
         "ok": all(w < TOL for *_, w in out) and left == 0,
+    }
+
+
+def case_stress(op, rank, world, n, k, quant, m, calls):
+    """Back-to-back calls alternating two input sets, each output compared bit
+    for bit with its set's first, which is checked against fp32. A block the
+    copy engine read before its tile's stores reached memory holds the previous
+    call's data, the other set's, so it cannot pass."""
+    salts = (7, 8)
+    ins = [_inputs(rank, salt, m, n, k, quant) for salt in salts]
+    first = []
+    for x, salt in zip(ins, salts):
+        recv = op(*x)
+        torch.cuda.synchronize()
+        first.append((recv.clone(), _worst(recv, rank, world, salt, m, n, k, quant)[0]))
+    bad = torch.zeros((), dtype=torch.int64, device="cuda")
+    for c in range(calls):
+        bad += (op(*ins[c % 2]) != first[c % 2][0]).any().to(torch.int64)
+    torch.cuda.synchronize()
+    return {
+        "first_worst": [w for _, w in first],
+        "bad_calls": int(bad),
+        "calls": calls,
+        "window_uncached": bool(_cco.window_uncached()),
+        "ok": all(w < TOL for _, w in first) and int(bad) == 0,
     }
 
 
@@ -189,7 +229,13 @@ def case_reject(comm, n, k):
 
     out = {
         "queues_on_comm": first.sdma_num_queue,
+        "window_uncached": bool(_cco.window_uncached()),
         "k128": verdict(k=128),
+        # The publication: an unknown fence, and cached staging with no fence,
+        # which only an uncached window publishes.
+        "bad_fence": verdict(k=k, fence="sometimes"),
+        "none_cached": verdict(k=k, fence="none", peer_uncached=False),
+        "fenced": verdict(k=k, fence="leader", peer_uncached=False),
         "one_queue": verdict(k=k, sdma_queues=1),
         "two_queues": verdict(k=k, sdma_queues=2),
         # bf16: a ragged shard is fine, a shard that is not whole 128-column
@@ -301,19 +347,44 @@ def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument(
         "--case",
-        choices=("correct", "race", "self_test", "reject", "capture_first", "all"),
+        choices=(
+            "correct",
+            "race",
+            "self_test",
+            "reject",
+            "stress",
+            "capture_first",
+            "all",
+        ),
         required=True,
     )
     p.add_argument("--mode", default="fused")
     p.add_argument("--quant", default="ptpc")
     p.add_argument("--no-credit", action="store_true")
-    p.add_argument("-n", type=int, default=10240)
-    p.add_argument("-k", type=int, default=2048)
+    # -n / -k default to the quant's shape: BF16_N x BF16_K for bf16.
+    p.add_argument("-n", type=int, default=None)
+    p.add_argument("-k", type=int, default=None)
     p.add_argument("--victim-delay-ms", type=float, default=50.0)
+    # stress only: M defaults to STRESS_SHAPE's, as -n / -k do there.
+    p.add_argument("-m", type=int, default=None)
+    p.add_argument("--calls", type=int, default=STRESS_CALLS)
+    p.add_argument(
+        "--publication", choices=tuple(STRESS_PUBLICATIONS), default="default"
+    )
     args = p.parse_args()
+    bf16 = args.quant == "bf16"
+    if args.case == "stress":
+        n, k, m = STRESS_SHAPE[args.quant]
+        args.n = n if args.n is None else args.n
+        args.k = k if args.k is None else args.k
+        args.m = m if args.m is None else args.m
+    if args.n is None:
+        args.n = BF16_N if bf16 else 10240
+    if args.k is None:
+        args.k = BF16_K if bf16 else 2048
 
     rank, world, uid = _setup()
-    m_max = 2048
+    m_max = args.m if args.case == "stress" else 2048
     # "all": every case but reject, an op each, keyed case/mode[/quant|/no-credit].
     # reject stays a launch of its own: it needs the communicator's first dev-comm.
     # The op's defaults run the wave rule's chunks and the relaxed counter;
@@ -377,6 +448,19 @@ def main() -> int:
                 {"n": BF16_WIDE_N, "k": BF16_K},
             ),
         ]
+        # The publication before write-through: cached staging and thread 0's
+        # system fence on every tile. It stays selectable, so it stays tested.
+        runs += [
+            (
+                "correct",
+                "fused",
+                quant,
+                False,
+                f"correct/fused/{quant}/fenced",
+                {**shape, "fence": "leader", "peer_uncached": False},
+            )
+            for quant, shape in (("ptpc", {}), ("bf16", {"n": BF16_N, "k": BF16_K}))
+        ]
         runs += [
             (
                 "race",
@@ -389,6 +473,9 @@ def main() -> int:
             for mode in ("fused", "split")
             for nc in (False, True)
         ]
+    elif args.case == "stress":
+        pub = STRESS_PUBLICATIONS[args.publication]
+        runs = [("stress", "fused", args.quant, False, "stress", dict(pub))]
     else:
         runs = [(args.case, args.mode, args.quant, args.no_credit, args.case, {})]
     wb = max(
@@ -419,16 +506,23 @@ def main() -> int:
                 "m_plan": kw.pop("m_plan", None),
                 "graph_m": kw.pop("graph_m", None),
             }
-            with GemmA2AOp(
-                comm,
-                n=n,
-                k=k,
-                m_max=op_m_max,
-                quant=quant,
-                mode=mode,
-                war_credit=not no_credit,
-                **kw,
-            ) as op:
+            lift = case == "stress" and args.publication == "cached-none"
+            with (
+                mock.patch.object(_cco, "window_uncached", lambda: True)
+                if lift
+                else contextlib.nullcontext()
+            ):
+                op = GemmA2AOp(
+                    comm,
+                    n=n,
+                    k=k,
+                    m_max=op_m_max,
+                    quant=quant,
+                    mode=mode,
+                    war_credit=not no_credit,
+                    **kw,
+                )
+            with op:
                 # What window_bytes_for sized is what the op allocated, an
                 # explicit chunks= included.
                 assert op.window_bytes == GemmA2AOp.window_bytes_for(
@@ -439,6 +533,8 @@ def main() -> int:
                     res = {"ok": True}
                 elif case == "correct":
                     res = case_correct(op, rank, world, n, k, quant, **plan)
+                elif case == "stress":
+                    res = case_stress(op, rank, world, n, k, quant, args.m, args.calls)
                 else:
                     res = case_race(op, rank, world, n, k, quant, args.victim_delay_ms)
                 torch.cuda.synchronize()

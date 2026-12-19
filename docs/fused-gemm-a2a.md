@@ -109,7 +109,10 @@ bf16 kernel `gemm_ag` uses; only where C goes is different.
    destination (section 8). A counter per (destination, chunk) finds the block
    that finishes a chunk's last outstanding tile; that block posts one SDMA put
    of the chunk, and the copy engine moves it while the GEMM computes later
-   tiles.
+   tiles. The staging stores are write-through (`sc0|sc1`), so by the time a
+   block counts its tile its bytes are in memory, where the copy engine reads
+   them: the wait that retires the stores is the publication, and no cache is
+   flushed (`fence` and `peer_uncached` below).
 3. **Close.** A one-block kernel waits for this rank's puts to drain and meets
    every peer at a barrier. The receive region then holds all `P` blocks.
 
@@ -150,7 +153,8 @@ For this operator:
 ```python
 GemmA2AOp(comm, *, n, k, m_max, quant="ptpc", mode="fused",
           sdma_queues=1, max_shapes=8, chunks=None, war_credit=True,
-          chunk_rule="waves", ctr_order="monotonic", schedule="auto")
+          chunk_rule="waves", ctr_order="monotonic", schedule="auto",
+          fence="none", peer_uncached=True)
 ```
 
 Collective: every rank passes the same arguments. It allocates and zeroes the
@@ -171,8 +175,10 @@ can share one instance.
 | `chunks` | `int` or `None` | `None` | Puts per destination per call, at least 1. `None` lets `chunk_rule` pick per M (section 8). A number means that many even chunks, at most 16, the most a fused chunk plan holds: a larger one is capped at 16, then rounded down per M to a divisor of the row tiles. No effect with `mode="split"`. It does not change the window. |
 | `war_credit` | `bool` | `True` | The receive-reuse credit. `False` exists only as the race test's negative control: a peer can then overwrite a result this rank has not read. |
 | `chunk_rule` | `str` | `"waves"` | How the chunks are picked when `chunks` is `None`. `"waves"`: one per GEMM wave, the rows that wave completes for every destination, at most 16 (section 8). `"even"`: the earlier default, the largest count up to 8 that divides the row tiles and keeps every put at least 1 MiB. No effect with `mode="split"`. |
-| `ctr_order` | `str` | `"monotonic"` | The memory ordering of the fused epilogue's chunk counter. `"monotonic"` (relaxed): each block's system fence, issued before the increment, is its release. `"acq_rel"`: the earlier ordering, which adds an L2 writeback and invalidate per block; kept for comparison. The relaxed counter was 0.3-3.6% faster in every measured cell. |
+| `ctr_order` | `str` | `"monotonic"` | The memory ordering of the fused epilogue's chunk counter. `"monotonic"` (relaxed): what precedes the increment publishes the block's tile, by default the wait that retires its write-through stores (`fence`, `peer_uncached`). `"acq_rel"`: the earlier ordering, which adds an L2 writeback and invalidate per block; kept for comparison. The relaxed counter was 0.3-3.6% faster in every measured cell. |
 | `schedule` | `str` | `"auto"` | The fused GEMM's tile order. `"rotated"`: the kernel's own (section 2). `"boundary"`: a host-built order that leaves about half as many rows to send in the last wave, where it applies, else the kernel's own. `"auto"`: `"boundary"` where `P * K >= 60000` and the grid is at least 5 waves, else `"rotated"` (section 8). When the first call at an M that would run the host-built order is under CUDA graph capture, `"auto"` runs the kernel's own order at that M and warns, and `"boundary"` raises (section 5). No effect with `mode="split"`. |
+| `fence` | `str` | `"none"` | The fused path's fence after a block's staging stores, before it counts its tile: `"none"`, `"leader"` (thread 0's system fence), `"all"` (every thread's), or `"release"` (thread 0's system-scope release). Keep the default with `peer_uncached=True`. |
+| `peer_uncached` | `bool` | `True` | Store the staged C write-through (`sc0|sc1`). `False` stores it cached, which then needs a fence: with `fence="leader"` it is the earlier publication, a writeback and invalidate of the L2 on every tile; the default is 1.1-4.2% faster (the README's "The publication"). `False` with `fence="none"` is refused unless cco's windows are uncached (the default, `CCO_UNCACHED_WINDOW` unset). |
 
 ### window_bytes_for()
 
@@ -312,6 +318,7 @@ Ulysses at P=8 would have to replicate KV.
 | `quant="ptpc"` | fp32 per-token and per-channel scales. | Use the format your checkpoint is in. At the same tile, mxfp8's GEMM is 13-22% slower than ptpc's and its best fused path 10-21% slower: its scale loads stall the tile prefetch. `blockscale` is not accepted. |
 | `sdma_queues=1` | One queue per (source, destination) pair, so every peer already has its own. | Leave it. Asking for P makes P per peer and uses one; in a process that already holds SDMA engines, queue creation then fails (`hsaKmtCreateQueueExt`, `anvil.cpp`). |
 | `m_max`, `max_shapes=8` | The window is about `4 * m_max * N` bytes and cannot grow; each distinct padded M is one counter set, one tile-order table and one compile. | Set `m_max` to the largest S/P you serve. If M varies, pad to a few buckets, or raise `max_shapes`. |
+| `fence="none"`, `peer_uncached=True` | The staged C is stored write-through and no tile flushes the L2; correct on cached and uncached cco windows alike. | Leave them. `peer_uncached=False, fence="leader"` is the publication before it, kept for comparison. |
 
 The operator reads no environment variables itself. MORI needs
 `MORI_ENABLE_SDMA=1`, read once when its context is created (with the
@@ -466,24 +473,27 @@ pytest tests/python/cco/test_gemm_a2a_op.py   # GemmA2AOp on 8 ranks
 through a CUDA graph (bf16 with a ragged shard and a partial row tile); on the
 fused path, even chunks with the `acq_rel` counter, the boundary schedule, a
 `chunks=` above 16 and bf16 in several chunks; the receive-reuse race (with
-`war_credit=False` as the negative control); and the constructor's refusals.
-Each runs through `tests/python/cco/gemm_a2a_op_worker.py` under
-`torch.distributed.run`. CI runs both files from `/tmp` with absolute paths, so
-the installed `mori` is tested.
+`war_credit=False` as the negative control); the constructor's refusals; and the
+publication: the earlier one (`peer_uncached=False, fence="leader"`), and the
+default on a cached window (`CCO_UNCACHED_WINDOW=0`), once plainly and once over
+400 back-to-back calls at the H3 and 70B shapes compared bit for bit, with
+cached stores and no fence as that stress's negative control. Each runs through
+`tests/python/cco/gemm_a2a_op_worker.py` under `torch.distributed.run`. CI runs
+both files from `/tmp` with absolute paths, so the installed `mori` is tested.
 
-`benchmark/cco/flydsl/gemm_a2a/bench_gemm_a2a.py` calls the kernel builders,
-not `GemmA2AOp`, and not all its defaults are the operator's: `--chunks`
-defaults to 1 and `--schedule` to `rotated`. Pass
-`--chunk-rule waves --schedule auto` for the operator's fused defaults, or
-`--chunks` with the count you want. `--block-m 0` (the default) applies the
-operator's fp8 tile rule; in bf16 pass `--block-m 256`, the operator's tile.
-`--mode` is `gemm-only`, `gemm-staging`, `split-sdma`, `split-rccl`,
-`fused-sdma` or `gemm-to-window`; other flags include `--quant`,
-`--chunk-plan`, `--ctr-order`, `--timing {sync,b2b,stream}`, `--timeline PATH`
-and `--no-war-credit`. The transfer modes check what arrived from every source
-against a host reference; each run prints one `RESULT_JSON` line.
-`sweep_inproc.py` runs a whole table in one process and skips rows its `--out`
-already holds, so a stopped sweep resumes.
+`benchmark/cco/flydsl/gemm_a2a/bench_gemm_a2a.py` calls the kernel builders, not
+`GemmA2AOp`, and not all its defaults are the operator's: `--chunks` defaults to
+1 and `--schedule` to `rotated`. Pass `--chunk-rule waves --schedule auto` for
+the operator's fused defaults, or `--chunks` with the count you want.
+`--block-m 0` (the default) applies the operator's fp8 tile rule; in bf16 pass
+`--block-m 256`, the operator's tile. `--mode` is `gemm-only`, `gemm-staging`,
+`split-sdma`, `split-rccl`, `fused-sdma` or `gemm-to-window`; other flags
+include `--quant`, `--chunk-plan`, `--ctr-order`, `--timing {sync,b2b,stream}`,
+`--timeline PATH`, `--no-war-credit`, `--fence` and `--[no-]peer-uncached`. The
+transfer modes check what arrived from every source against a host reference;
+each run prints one `RESULT_JSON` line. `sweep_inproc.py` runs a whole table in
+one process and skips rows its `--out` already holds, so a stopped sweep
+resumes.
 
 ```bash
 # one cell
@@ -523,6 +533,7 @@ on a pure GEMM and changed which chunk count won.
 | A call hangs, or rows land in the wrong place | The ranks did not make the same calls, with the same M, in the same order. Every call waits on every peer. |
 | The result changes after you read it | It was read after this rank's next call, or on a stream not ordered before it. Read it on the same stream, or clone it. |
 | Wrong values, no error | B differs between ranks; a scale is in the wrong layout (mxfp8 `a_scale` not through `preshuffle_a_scale`, `b_scale` not K-block major); or the scales were computed before padding. |
+| `ValueError: fence='none' with peer_uncached=False leaves the staged C in L2 ...` | Cached staging stores with no fence, on a cached cco window (`CCO_UNCACHED_WINDOW=0`): the copy engine would read memory the L2 has not written back. Keep the defaults, or pass `fence="leader"`. |
 | Any other `ValueError` | An argument check; [7. Shapes and limits](#7-shapes-and-limits) lists them. |
 
 ## Further reading

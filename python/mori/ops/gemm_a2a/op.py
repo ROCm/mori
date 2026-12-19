@@ -64,6 +64,7 @@ import flydsl.expr as fx
 import torch
 
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
+from mori.cco.device.fusion import PRODUCER_FENCES
 from mori.cco.device.flydsl.launch import PinnedLaunch
 from mori.cco.device.fusion import MAX_PLAN_CHUNKS
 from mori.tensor_utils import from_gpu_ptr
@@ -105,6 +106,8 @@ CHUNK_RULES = ("waves", "even")
 #: The election counter's memory ordering (kernels_fused). ``acq_rel`` is the
 #: ordering before ``monotonic`` became the default, kept for comparison.
 CTR_ORDERS = ("monotonic", "acq_rel")
+#: The fused tail's publication fences (cco_fusion_gemm_a2a_tile_done's fence).
+FENCES = tuple(PRODUCER_FENCES)
 #: The fused GEMM's tile order: ``layout.default_schedule``'s pick, the kernel's
 #: own (destination-rotated), or ``layout.boundary_schedule`` where it applies.
 SCHEDULES = ("auto", "rotated", "boundary")
@@ -151,6 +154,8 @@ class GemmA2AOp:
         chunk_rule: str = "waves",
         ctr_order: str = "monotonic",
         schedule: str = "auto",
+        fence: str = "none",
+        peer_uncached: bool = True,
     ):
         """``chunks`` fixes the fused path's chunk count: even chunks, at most
         MAX_PLAN_CHUNKS (16, what a fused chunk plan holds), rounded down to a
@@ -166,6 +171,13 @@ class GemmA2AOp:
         call writes a host-built order into the window, which a CUDA graph
         capture cannot record: when that call is captured, ``"auto"`` keeps the
         kernel's own order for the M (with a warning), ``"boundary"`` raises.
+
+        ``fence`` and ``peer_uncached`` are the fused path's publication: how
+        the staged C reaches the copy engine (``kernels_fused``). The default
+        stores it write-through (``sc0|sc1``) and fences nothing, as hipBLASLt's
+        fused GemmA2A does; ``peer_uncached=False, fence="leader"`` reproduces
+        the cached stores and the per-tile system fence before it. Cached stores
+        with ``fence="none"`` are refused unless cco's windows are uncached.
 
         ``war_credit=False`` drops the recv-reuse credit. It exists only so
         the race test can show the credit is what keeps it from failing."""
@@ -192,6 +204,17 @@ class GemmA2AOp:
             raise ValueError(f"ctr_order={ctr_order!r} is not one of {CTR_ORDERS}")
         if schedule not in SCHEDULES:
             raise ValueError(f"schedule={schedule!r} is not one of {SCHEDULES}")
+        if fence not in FENCES:
+            raise ValueError(f"fence={fence!r} is not one of {FENCES}")
+        if mode == "fused" and fence == "none" and not peer_uncached:
+            from mori.cco import cco as _cco
+
+            if not _cco.window_uncached():
+                raise ValueError(
+                    "fence='none' with peer_uncached=False leaves the staged C in "
+                    "L2 on a cached cco window, where the copy engine cannot see "
+                    "it: store write-through (peer_uncached=True) or fence"
+                )
         # The K step: 128 fp8 or 64 bf16 elements, 128 bytes either way.
         block_k, min_k = (
             (BF16_BLOCK_K, 2 * BF16_BLOCK_K) if quant == "bf16" else (BLOCK_K, MIN_K)
@@ -217,6 +240,7 @@ class GemmA2AOp:
         self.chunk_rule = chunk_rule
         self.ctr_order = ctr_order
         self.schedule = schedule
+        self.fence, self.peer_uncached = fence, peer_uncached
         self._orders: dict = {}
         #: M rounds up to this: the tile's M granule, 256 under mxfp8.
         self.m_granule = MXFP8_BLOCK_M if quant == "mxfp8" else TILE_M_GRANULE
@@ -506,6 +530,8 @@ class GemmA2AOp:
             war_credit=self.war_credit,
             ctr_order=self.ctr_order,
             sched_off=cfg.sched_off if order is not None else 0,
+            fence=self.fence,
+            peer_uncached=self.peer_uncached,
         )
         if self.quant == "bf16":
             gemm = compile_bf16_gemm_a2a(cfg, self.rank, **common)
