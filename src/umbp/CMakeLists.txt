@@ -1,3 +1,7 @@
+# Keep frame pointers in UMBP. The abseil that Ubuntu's gRPC links walks them
+# when a mutex is taken, and reads past the stack through frames without them.
+add_compile_options(-fno-omit-frame-pointer)
+
 # ---------------------------------------------------------------------------
 # SPDK auto-detection: try pkg-config, enable if found. Search order: 1.
 # SPDK_PKG_CONFIG_PATH (user override) 2. System pkg-config paths (e.g.

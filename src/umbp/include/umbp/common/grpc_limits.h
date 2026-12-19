@@ -53,7 +53,6 @@
 #include <vector>
 
 #include "umbp/common/env_time.h"
-#include "umbp/common/grpc_deadlock_detection.h"
 
 namespace mori::umbp {
 
