@@ -244,11 +244,16 @@ class PoolRules {
   // lets the cutoff account for a medium containing only classed keys.
   // Add up to 4,096 class candidates per call. Resume for any remaining
   // need_bytes. The lock is released between batches and before sorting.
-  static constexpr size_t kWeighedKeysPerHold = 4096;  // looked at in one hold
+  // What a caller waiting for the lock waits for is the call, so the pass
+  // (PeerPool::ReclaimBackend) widens a window on the weights' account to one
+  // hold's worth and no further.  capped: the window is that wide; its keys
+  // wait for none the medium did not offer, and all else is as for a partial
+  // window.
+  static constexpr size_t kWeighedKeysPerHold = 4096;
   void ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers,
                     uint64_t need_bytes = 0, uint64_t medium_keys = UINT64_MAX,
                     const std::function<bool(const std::string&)>* can_leave = nullptr,
-                    WeighCursor* resume = nullptr);
+                    WeighCursor* resume = nullptr, bool capped = false);
   // The bytes on `backend_id` of the keys that are leaving it.  Takes the lock.
   uint64_t LeavingBytes(uint32_t backend_id) const;
   // Whether `key` is one of them (so its bytes are in LeavingBytes).  Takes the lock.

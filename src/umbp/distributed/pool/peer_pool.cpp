@@ -2271,8 +2271,16 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
       const std::function<bool(const std::string&)> can_leave = [backend](const std::string& key) {
         return backend->GetHolding(key).evictable;
       };
+      // A partial window can hold nothing the weights let go: every key in
+      // it may score below one the medium did not offer, and the window is
+      // doubled.  With a weight under 1 on its keys and one key outside the
+      // class orders that goes on to half the medium.  A fetch is one walk of
+      // the medium's order under the medium's lock and one call of the rules,
+      // so the window stops growing for the weights at one hold's worth: from
+      // there its keys wait for none the medium did not offer.
+      const bool capped = window >= PoolRules::kWeighedKeysPerHold;
       rules_.ApplyWeights(backend_id, exhausted, &offers, covered < budget ? budget - covered : 0,
-                          backend->OwnedKeyCount(), &can_leave, &resume);
+                          backend->OwnedKeyCount(), &can_leave, &resume, capped);
     }
     offers.erase(std::remove_if(offers.begin(), offers.end(),
                                 [&](const EvictionOffer& o) { return settled.count(o.key) != 0; }),

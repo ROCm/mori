@@ -677,7 +677,7 @@ double PoolRules::Weight(const PoolPlacedKey& key) const {
 void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers,
                              uint64_t need_bytes, uint64_t medium_keys,
                              const std::function<bool(const std::string&)>* can_leave,
-                             WeighCursor* resume) {
+                             WeighCursor* resume, bool capped) {
   if (offers == nullptr || offers->empty()) return;
   for (const auto& offer : *offers) {
     if (offer.idle_ms < 0) return;  // this medium keeps no idle times: its order stands
@@ -717,7 +717,7 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
   // largest weight at or below 1 for the cutoff. Otherwise a uniformly slow
   // class can force the window to grow across half the medium.
   double slowest_outside = 1.0;
-  if (!complete && medium_keys != UINT64_MAX) {
+  if (!complete && !capped && medium_keys != UINT64_MAX) {
     uint64_t classed = 0;
     double heaviest = 0.0;
     each_class([&](size_t pool, uint32_t tag, const Class& cls) {
@@ -735,7 +735,9 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
     });
     if (classed >= medium_keys && heaviest > 0.0) slowest_outside = heaviest;
   }
-  const double cut = complete ? 0.0 : static_cast<double>(offers->back().idle_ms) * slowest_outside;
+  // No cutoff once the window is as wide as it gets: complete, or capped.
+  const double cut =
+      complete || capped ? 0.0 : static_cast<double>(offers->back().idle_ms) * slowest_outside;
   const size_t limit = std::max<size_t>(offers->size(), 64);
   std::vector<std::pair<double, EvictionOffer>> scored;
   scored.reserve(offers->size() + limit);
