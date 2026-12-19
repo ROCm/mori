@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iosfwd>
 #include <optional>
 
 namespace mori::umbp {
@@ -98,6 +99,30 @@ class HostMemAllocator {
   // race with Free().
   static std::optional<ShmAllocation> AcquireShmAllocation(uintptr_t ptr, size_t size);
   static void ReleaseShmAllocation(uintptr_t base);
+
+  // Bytes of [ptr, ptr + size) mapped by hugepages (PMD-mapped THP or
+  // hugetlb), a lower bound; nullopt when it cannot be read.  Exact via
+  // PAGEMAP_SCAN (Linux 6.7+), otherwise from /proc/self/smaps.
+  static std::optional<size_t> HugeBackedBytes(const void* ptr, size_t size);
 };
+
+// "hugetlb", "THP" (anonymous, reported as hugepages) or "anonymous".
+inline const char* HostBackingName(const HostBufferHandle& handle) {
+  if (handle.actual_backing == HostBufferBacking::kAnonymousHugetlb ||
+      handle.actual_backing == HostBufferBacking::kAnonymousShmHugetlb) {
+    return "hugetlb";
+  }
+  // Plain anonymous memory reports a hugepage size only when THP backs it all.
+  return handle.actual_backing == HostBufferBacking::kAnonymous &&
+                 handle.actual_alignment >= 2ULL * 1024 * 1024
+             ? "THP"
+             : "anonymous";
+}
+
+namespace detail {
+// Lower bound on the hugepage bytes of [begin, end) from /proc/self/smaps
+// text.  Exposed for tests.
+std::optional<size_t> SmapsHugeBytes(std::istream& smaps, uintptr_t begin, uintptr_t end);
+}  // namespace detail
 
 }  // namespace mori::umbp
