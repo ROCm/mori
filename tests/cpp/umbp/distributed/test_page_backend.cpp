@@ -1375,6 +1375,17 @@ TEST(PageBackendLease, FencesEvictionWithoutMovingRecency) {
   EXPECT_EQ(OfferedOrder(*backend), (std::vector<std::string>{"a", "b", "c"}));
 }
 
+// A leased key is stepped over inside the walk: a call walks more than it returns.
+TEST(PageBackendLease, ALeasedKeyIsWalkedOverInTheSameHold) {
+  auto backend = MakeOrderedBackend(std::chrono::milliseconds{1});
+  for (const char* key : {"a", "b", "c", "d"}) PutKey(*backend, key);
+  backend->Lease({"a", "b"}, std::chrono::milliseconds{500});
+  const auto offers = backend->EvictionCandidates(1);
+  ASSERT_EQ(offers.size(), 1u);
+  EXPECT_EQ(offers.front().key, "c");
+  EXPECT_EQ(backend->MostWalkedInAHoldForTest(), 3u);
+}
+
 TEST(PageBackendLease, NeverShortensALongerLease) {
   auto backend = MakeOrderedBackend(std::chrono::milliseconds{200});
   PutKey(*backend, "a");

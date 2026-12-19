@@ -1131,6 +1131,10 @@ std::pair<size_t, size_t> SSDTier::Capacity() const {
   return index_.Capacity();
 }
 
+uint64_t SSDTier::ChargedBytes(const std::string& key, size_t size) const {
+  return segment::RecordBytes(key.size(), size);
+}
+
 TierSpaceStats SSDTier::SpaceStats() const {
   TierSpaceStats out;
   {

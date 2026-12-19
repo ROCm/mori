@@ -744,6 +744,13 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     return grpc::Status::OK;
   }
 
+  // The class a put request carries; empty when it carries none.
+  static KeyClasses ClassesOf(const ::umbp::PutClasses& classes) {
+    return KeyClasses{classes.pool(),
+                      {classes.tags().begin(), classes.tags().end()},
+                      {classes.labels().begin(), classes.labels().end()}};
+  }
+
   grpc::Status Put(grpc::ServerContext*, const ::umbp::PutRequest* request,
                    ::umbp::BoolResponse* response) override {
     DataPathLock lock(client_mu_, WriteLocking());
@@ -757,7 +764,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       SetBool(response, false, "server is shutting down");
       return grpc::Status::OK;
     }
-    SetBool(response, client_->Put(request->key(), ptr, static_cast<size_t>(request->size())));
+    SetBool(response, client_->Put(request->key(), ptr, static_cast<size_t>(request->size()),
+                                   ClassesOf(request->classes())));
     return grpc::Status::OK;
   }
 
@@ -795,7 +803,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     std::vector<KvMetadataPin> metadata;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
-    FillResults(client_->BatchPut(keys, ptrs, sizes), response);
+    FillResults(client_->BatchPut(keys, ptrs, sizes, ClassesOf(request->classes())), response);
     return grpc::Status::OK;
   }
 
@@ -846,7 +854,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     std::vector<KvMetadataPin> metadata;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
-    FillResults(client_->BatchPutRanges(keys, object_sizes, ptrs, sizes, offsets), response);
+    FillResults(client_->BatchPutRanges(keys, object_sizes, ptrs, sizes, offsets,
+                                        ClassesOf(request->classes())),
+                response);
     return grpc::Status::OK;
   }
 
@@ -887,7 +897,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     std::vector<KvMetadataPin> metadata;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
-    FillResults(client_->BatchPutWithDepth(keys, ptrs, sizes, depths), response);
+    FillResults(
+        client_->BatchPutWithDepth(keys, ptrs, sizes, depths, ClassesOf(request->classes())),
+        response);
     return grpc::Status::OK;
   }
 
@@ -1098,6 +1110,106 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       return grpc::Status::OK;
     }
     response->set_count(client_->BatchRemove(keys));
+    return grpc::Status::OK;
+  }
+
+  grpc::Status BatchSetKeyClass(grpc::ServerContext*, const ::umbp::KeyClassRequest* request,
+                                ::umbp::CountResponse* response) override {
+    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    std::vector<uint32_t> tags(request->tags().begin(), request->tags().end());
+    std::vector<uint64_t> labels(request->labels().begin(), request->labels().end());
+    DataPathLock lock(client_mu_, LookupLocking());
+    if (shutdown_.load()) {
+      response->set_count(0);
+      return grpc::Status::OK;
+    }
+    response->set_count(client_->BatchSetKeyClass(request->pool(), keys, tags, labels));
+    return grpc::Status::OK;
+  }
+
+  // The listing takes the data-path lock and the rules lock one slice at a
+  // time and sleeps between two slices, so a put or a get waits for one slice
+  // at most, however many objects there are.
+  grpc::Status ListPoolObjects(grpc::ServerContext*, const ::umbp::PoolObjectsRequest* request,
+                               ::umbp::PoolObjectsResponse* response) override {
+    constexpr uint32_t kDefaultObjects = 16384, kMaxObjects = 65536;  // 2 MiB of records at most
+    constexpr uint32_t kDefaultSliceUs = 20, kMaxGapUs = 100000;
+    const uint32_t wanted = std::min(
+        request->max_objects() == 0 ? kDefaultObjects : request->max_objects(), kMaxObjects);
+    const uint32_t slice_us = request->slice_us() == 0 ? kDefaultSliceUs : request->slice_us();
+    const auto gap = std::chrono::microseconds(std::min(request->gap_us(), kMaxGapUs));
+    PoolObjectPage page;
+    uint64_t cursor = request->cursor(), epoch = request->epoch();
+    bool restarted = false;
+    while (true) {
+      const size_t listed = page.records.size() / sizeof(PoolObjectRecord);
+      if (page.done || listed >= wanted) break;
+      {
+        DataPathLock lock(client_mu_, LookupLocking());
+        // Not "no pool rules": a listing that runs into the shutdown must not read as an
+        // older server, nor go on asking for a page that will not come.
+        if (shutdown_.load()) {
+          return grpc::Status(grpc::StatusCode::UNAVAILABLE, "the store is shutting down");
+        }
+        if (!client_->ListPoolObjects(cursor, epoch, wanted - static_cast<uint32_t>(listed),
+                                      slice_us, 0, &page)) {
+          if (shutdown_.load()) {
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "the store is shutting down");
+          }
+          return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "no pool rules on this node");
+        }
+      }
+      restarted = restarted || page.restarted;
+      cursor = page.cursor;
+      epoch = page.epoch;
+      if (!page.done) std::this_thread::sleep_for(gap);
+    }
+    response->set_records(std::move(page.records));
+    response->set_cursor(cursor);
+    response->set_epoch(epoch);
+    response->set_done(page.done);
+    response->set_restarted(restarted);
+    for (const auto& pool : page.pools) response->add_pools(pool);
+    response->set_now_unix_s(page.now_unix_s);
+    response->set_max_hold_ns(page.max_hold_ns);
+    response->set_slices(page.slices);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status SetPoolRules(grpc::ServerContext*, const ::umbp::PoolRulesRequest* request,
+                            ::umbp::BoolResponse* response) override {
+    DataPathLock lock(client_mu_, LookupLocking());
+    if (shutdown_.load()) {
+      response->set_ok(false);
+      response->set_error("the server is shutting down");
+      return grpc::Status::OK;
+    }
+    std::string error;
+    response->set_ok(client_->SetPoolRules(request->pool(), request->table_json(), &error));
+    response->set_error(error);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status GetPoolRulesState(grpc::ServerContext*, const ::umbp::Empty*,
+                                 ::umbp::PoolRulesStateResponse* response) override {
+    DataPathLock lock(client_mu_, LookupLocking());
+    if (!shutdown_.load()) response->set_json(client_->GetPoolRulesState());
+    return grpc::Status::OK;
+  }
+
+  grpc::Status SetEvictionWatermarks(grpc::ServerContext*,
+                                     const ::umbp::EvictionWatermarksRequest* request,
+                                     ::umbp::BoolResponse* response) override {
+    DataPathLock lock(client_mu_, LookupLocking());
+    if (shutdown_.load()) {
+      response->set_ok(false);
+      response->set_error("the server is shutting down");
+      return grpc::Status::OK;
+    }
+    std::string error;
+    response->set_ok(client_->SetEvictionWatermarks(request->tier(), request->high_watermark(),
+                                                    request->low_watermark(), &error));
+    response->set_error(error);
     return grpc::Status::OK;
   }
 

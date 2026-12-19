@@ -21,6 +21,16 @@ service UMBPStandalone {
   rpc BatchTouch(BatchKeysRequest) returns (CountResponse);
   // IUMBPClient::BatchRemove; a server without it answers UNIMPLEMENTED.
   rpc BatchRemove(BatchKeysRequest) returns (CountResponse);
+  // Pool rules (doc/pool-rules.md); a server without them answers UNIMPLEMENTED.
+  // The puts carry their keys' class (PutClasses); BatchSetKeyClass changes
+  // the class of keys that are already stored with one.
+  rpc BatchSetKeyClass(KeyClassRequest) returns (CountResponse);
+  rpc SetPoolRules(PoolRulesRequest) returns (BoolResponse);
+  rpc GetPoolRulesState(Empty) returns (PoolRulesStateResponse);
+  // IUMBPClient::SetEvictionWatermarks; a server without it answers UNIMPLEMENTED.
+  rpc SetEvictionWatermarks(EvictionWatermarksRequest) returns (BoolResponse);
+  // IUMBPClient::ListPoolObjects; a server without it answers UNIMPLEMENTED.
+  rpc ListPoolObjects(PoolObjectsRequest) returns (PoolObjectsResponse);
 
   rpc Clear(Empty) returns (BoolResponse);
   rpc Flush(Empty) returns (BoolResponse);
@@ -88,6 +98,61 @@ message BatchKeysRequest {
   repeated string keys = 1;
 }
 
+// One tag per key, or a single tag for all of them.
+// The class of the keys in a put: the pool, and one tag per key or a single
+// tag for all of them.  Absent, or an empty pool: the keys have no class.  A
+// server built before pool rules ignores it.
+message PutClasses {
+  string pool = 1;
+  repeated uint32 tags = 2;
+  // One 64-bit name per key, or none (see KeyClassRequest.labels).  fixed64 as
+  // there: a label is a hash, and as a varint most would take ten bytes.
+  repeated fixed64 labels = 3;
+}
+
+message KeyClassRequest {
+  string pool = 1;
+  repeated string keys = 2;
+  repeated uint32 tags = 3;
+  // One per key, or none: the caller's 64-bit name of each object.
+  repeated fixed64 labels = 4;
+}
+
+message PoolObjectsRequest {
+  uint64 cursor = 1;
+  uint64 epoch = 2;
+  uint32 max_objects = 3;  // 0: the server's default
+  uint32 slice_us = 4;     // 0: the server's default
+  uint32 gap_us = 5;
+}
+
+message PoolObjectsResponse {
+  bytes records = 1;  // PoolObjectRecord x n (umbp/distributed/types.h)
+  uint64 cursor = 2;
+  uint64 epoch = 3;
+  bool done = 4;
+  bool restarted = 5;
+  repeated string pools = 6;
+  double now_unix_s = 7;
+  uint64 max_hold_ns = 8;
+  uint64 slices = 9;
+}
+
+message PoolRulesRequest {
+  string pool = 1;
+  string table_json = 2;
+}
+
+message PoolRulesStateResponse {
+  string json = 1;
+}
+
+message EvictionWatermarksRequest {
+  string tier = 1;  // HBM, DRAM or SSD, or backend:<name> for one backend
+  double high_watermark = 2;
+  double low_watermark = 3;
+}
+
 message PutRequest {
   string key = 1;
   string client_id = 2;
@@ -96,6 +161,7 @@ message PutRequest {
   // Worker VA base of the region shm_offset is relative to (== the worker_base
   // sent at RegisterMemory). 0 means single-region / legacy first-fit.
   uint64 region_base = 5;
+  PutClasses classes = 6;
 }
 
 message GetRequest {
@@ -115,6 +181,7 @@ message BatchDataRequest {
   // region shm_offsets[i] is relative to. Empty means single-region / legacy.
   repeated uint64 region_bases = 5;
   repeated StandaloneKvBlock kv_blocks = 6; // Put only; validated before writing.
+  PutClasses classes = 7;                   // Put only.
 }
 
 message BatchRangeDataRequest {
@@ -143,6 +210,7 @@ message BatchRangeDataRequest {
   uint64 key_handle = 9;
   uint64 key_fingerprint = 10;
   repeated StandaloneKvBlock kv_blocks = 11; // Put only.
+  PutClasses classes = 12;                   // Put only.
 }
 
 message BatchDataWithDepthRequest {
@@ -153,6 +221,7 @@ message BatchDataWithDepthRequest {
   repeated int32 depths = 5;
   repeated uint64 region_bases = 6;
   repeated StandaloneKvBlock kv_blocks = 7;
+  PutClasses classes = 8;
 }
 
 message BatchBoolResponse {

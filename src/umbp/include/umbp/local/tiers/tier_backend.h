@@ -34,6 +34,13 @@
 
 namespace mori::umbp {
 
+// What a value of `size` bytes takes of a device that is allocated in whole blocks of
+// `block` bytes, a power of two (the SPDK tiers): the value rounded up to blocks.  The key
+// takes none of the device there.  A block of 0 is not a block: the value's own bytes.
+constexpr uint64_t BlockChargedBytes(uint64_t size, uint32_t block) {
+  return block == 0 ? size : (size + block - 1) & ~(static_cast<uint64_t>(block) - 1);
+}
+
 struct TierCapabilities {
   bool zero_copy_read = false;
   bool batch_write = false;
@@ -110,6 +117,12 @@ class TierBackend {
 
   // Returns (used_bytes, total_bytes).
   virtual std::pair<size_t, size_t> Capacity() const = 0;
+
+  // What a value of |size| bytes written under |key| adds to Capacity()'s used bytes.
+  // Default: the value's own bytes.  A tier that charges something else says what (a record
+  // of a segment file: prefix and padded value; whole blocks of a device), so that whoever
+  // counts a key's bytes on the tier counts what the tier does.
+  virtual uint64_t ChargedBytes(const std::string& /*key*/, size_t size) const { return size; }
 
   virtual void Clear() = 0;
 

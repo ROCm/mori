@@ -224,6 +224,11 @@ bool ShardedSsdTier::Evict(const std::string& key) {
   return true;
 }
 
+uint64_t ShardedSsdTier::ChargedBytes(const std::string& key, size_t size) const {
+  // Every shard is the same kind of tier; none is asked for a key it may not hold.
+  return shards_.empty() ? size : shards_.front()->ChargedBytes(key, size);
+}
+
 std::pair<size_t, size_t> ShardedSsdTier::Capacity() const {
   size_t used = 0, total = 0;
   for (const auto& s : shards_) {

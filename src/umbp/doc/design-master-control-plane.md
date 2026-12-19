@@ -982,7 +982,12 @@ Built-in metric families include:
   separate metric; plus the `mori_umbp_client_count` master gauge,
 - `mori_umbp_heartbeat_events_applied_total` /
   `mori_umbp_heartbeat_seq_gap_total` master counters,
-- `mori_umbp_external_kv_*` counters/gauges for the external-KV index.
+- `mori_umbp_external_kv_*` counters/gauges for the external-KV index,
+- `mori_umbp_client_start_time_seconds` and
+  `mori_umbp_client_publish_time_seconds` gauges of a masterless node: the
+  Unix time its pool started and the time it last refreshed its sampled
+  series, to tell a restarted pool and a publisher that stands still (a
+  scrape of it always succeeds).
 
 Peer-side storage and transfer families are reported by the owning peer
 (`node=<id>`) via `ReportMetrics`. They are named by the COMPONENT, not by
@@ -995,7 +1000,17 @@ the medium — see `umbp/distributed/metrics/component_metrics.h`:
   `mori_umbp_backend_ops_total` (`op=allocate|commit|abort|resolve|evict`,
   `status=ok|exists|no_space|miss|failed`),
   `mori_umbp_backend_batches_total`, `mori_umbp_backend_bytes_total`
-  (`op=commit|resolve|evict`) and `mori_umbp_backend_op_seconds_total`,
+  (`op=commit|resolve|evict`), `mori_umbp_backend_op_seconds_total` and its
+  distribution `mori_umbp_backend_op_seconds_bucket` (`op=commit|resolve`,
+  `le=<seconds|+Inf>`, cumulative as in a Prometheus histogram, with
+  `mori_umbp_backend_op_seconds_sum` and `_count` beside it: the op's
+  `_op_seconds_total` and its `+Inf` bucket). A
+  commit's seconds include the write of its bytes on both write paths: inside
+  the call when the medium copies them from staging, and ahead of the call
+  when a tier move wrote them into the medium's file
+  (`CommitRequest::in_place_write_nanos`). Builds without the bucket series
+  did not count the second path, so `op_seconds_total{op="commit"}` over
+  `batches_total` reads higher than on them for tiers that take such moves,
 - medium-internal detail a backend publishes for itself, under generic
   names with the specifics in a label:
   `mori_umbp_backend_medium_events_total{event=...}`,

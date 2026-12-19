@@ -40,6 +40,19 @@ namespace py = pybind11;
 namespace mori {
 using namespace umbp;
 
+namespace {
+
+// The class of a batch put as Python gives it.  A pool named without tags is
+// tag 0 for every key, the single put's default: an empty list would fit no
+// batch (KeyClasses::Fits), and every key of the put would fail to store.
+KeyClasses ClassesOf(const std::string& pool, const std::vector<uint32_t>& tags,
+                     const std::vector<uint64_t>& labels) {
+  if (!pool.empty() && tags.empty()) return KeyClasses{pool, {0}, labels};
+  return KeyClasses{pool, tags, labels};
+}
+
+}  // namespace
+
 void RegisterMoriUmbp(py::module_& m) {
   py::enum_<HostBufferBacking>(m, "UMBPHostBufferBacking")
       .value("Anonymous", HostBufferBacking::kAnonymous)
@@ -357,24 +370,66 @@ void RegisterMoriUmbp(py::module_& m) {
       .def(py::init([](const UMBPConfig& cfg) { return CreateUMBPClient(cfg); }), py::arg("config"))
       // All I/O-path methods release the GIL: they block on RDMA, SSD, or gRPC
       // Python metadata providers reacquire it through pybind11/functional.h.
-      .def("put_from_ptr", &IUMBPClient::Put, py::arg("key"), py::arg("src"), py::arg("size"),
-           py::call_guard<py::gil_scoped_release>())
+      // The puts take the keys' class (doc/pool-rules.md) as `pool` and `tags`:
+      // one tag per key, or a single tag for all.  Left out, the keys have none;
+      // a pool named without tags is tag 0 for every key, as the single put's
+      // default is.
+      // `labels` (`label` of the single put): one 64-bit name per key or none, given
+      // back by list_pool_objects().
+      .def(
+          "put_from_ptr",
+          [](IUMBPClient& client, const std::string& key, uintptr_t src, size_t size,
+             const std::string& pool, uint32_t tag, uint64_t label) {
+            return client.Put(key, src, size, KeyClasses{pool, {tag}, {label}});
+          },
+          py::arg("key"), py::arg("src"), py::arg("size"), py::arg("pool") = std::string(),
+          py::arg("tag") = 0, py::arg("label") = 0, py::call_guard<py::gil_scoped_release>())
       .def("get_into_ptr", &IUMBPClient::Get, py::arg("key"), py::arg("dst"), py::arg("size"),
            py::call_guard<py::gil_scoped_release>())
       .def("exists", &IUMBPClient::Exists, py::arg("key"), py::call_guard<py::gil_scoped_release>())
-      .def("batch_put_from_ptr", &IUMBPClient::BatchPut, py::arg("keys"), py::arg("ptrs"),
-           py::arg("sizes"), py::call_guard<py::gil_scoped_release>())
-      .def("batch_put_from_ptr_with_depth", &IUMBPClient::BatchPutWithDepth, py::arg("keys"),
-           py::arg("ptrs"), py::arg("sizes"), py::arg("depths"),
-           py::call_guard<py::gil_scoped_release>())
+      .def(
+          "batch_put_from_ptr",
+          [](IUMBPClient& client, const std::vector<std::string>& keys,
+             const std::vector<uintptr_t>& ptrs, const std::vector<size_t>& sizes,
+             const std::string& pool, const std::vector<uint32_t>& tags,
+             const std::vector<uint64_t>& labels) {
+            return client.BatchPut(keys, ptrs, sizes, ClassesOf(pool, tags, labels));
+          },
+          py::arg("keys"), py::arg("ptrs"), py::arg("sizes"), py::arg("pool") = std::string(),
+          py::arg("tags") = std::vector<uint32_t>(), py::arg("labels") = std::vector<uint64_t>(),
+          py::call_guard<py::gil_scoped_release>())
+      .def(
+          "batch_put_from_ptr_with_depth",
+          [](IUMBPClient& client, const std::vector<std::string>& keys,
+             const std::vector<uintptr_t>& ptrs, const std::vector<size_t>& sizes,
+             const std::vector<int>& depths, const std::string& pool,
+             const std::vector<uint32_t>& tags, const std::vector<uint64_t>& labels) {
+            return client.BatchPutWithDepth(keys, ptrs, sizes, depths,
+                                            ClassesOf(pool, tags, labels));
+          },
+          py::arg("keys"), py::arg("ptrs"), py::arg("sizes"), py::arg("depths"),
+          py::arg("pool") = std::string(), py::arg("tags") = std::vector<uint32_t>(),
+          py::arg("labels") = std::vector<uint64_t>(), py::call_guard<py::gil_scoped_release>())
       .def("batch_get_into_ptr", &IUMBPClient::BatchGet, py::arg("keys"), py::arg("ptrs"),
            py::arg("sizes"), py::call_guard<py::gil_scoped_release>())
       .def("batch_get_ranges_into_ptr", &IUMBPClient::BatchGetRanges, py::arg("keys"),
            py::arg("ptrs"), py::arg("sizes"), py::arg("src_offsets"),
            py::call_guard<py::gil_scoped_release>())
-      .def("batch_put_ranges_from_ptr", &IUMBPClient::BatchPutRanges, py::arg("keys"),
-           py::arg("object_sizes"), py::arg("ptrs"), py::arg("sizes"), py::arg("dst_offsets"),
-           py::call_guard<py::gil_scoped_release>())
+      .def(
+          "batch_put_ranges_from_ptr",
+          [](IUMBPClient& client, const std::vector<std::string>& keys,
+             const std::vector<size_t>& object_sizes,
+             const std::vector<std::vector<uintptr_t>>& ptrs,
+             const std::vector<std::vector<size_t>>& sizes,
+             const std::vector<std::vector<size_t>>& dst_offsets, const std::string& pool,
+             const std::vector<uint32_t>& tags, const std::vector<uint64_t>& labels) {
+            return client.BatchPutRanges(keys, object_sizes, ptrs, sizes, dst_offsets,
+                                         ClassesOf(pool, tags, labels));
+          },
+          py::arg("keys"), py::arg("object_sizes"), py::arg("ptrs"), py::arg("sizes"),
+          py::arg("dst_offsets"), py::arg("pool") = std::string(),
+          py::arg("tags") = std::vector<uint32_t>(), py::arg("labels") = std::vector<uint64_t>(),
+          py::call_guard<py::gil_scoped_release>())
       .def("batch_exists", &IUMBPClient::BatchExists, py::arg("keys"),
            py::call_guard<py::gil_scoped_release>())
       .def("batch_exists_consecutive", &IUMBPClient::BatchExistsConsecutive, py::arg("keys"),
@@ -385,6 +440,80 @@ void RegisterMoriUmbp(py::module_& m) {
            py::call_guard<py::gil_scoped_release>())
       .def("batch_remove", &IUMBPClient::BatchRemove, py::arg("keys"),
            py::call_guard<py::gil_scoped_release>())
+      .def("batch_set_key_class", &IUMBPClient::BatchSetKeyClass, py::arg("pool"), py::arg("keys"),
+           py::arg("tags"), py::arg("labels") = std::vector<uint64_t>{},
+           py::call_guard<py::gil_scoped_release>(),
+           "Change the class of keys stored with one (one tag per key, or one for all); the "
+           "class itself comes with the put. Returns the number of keys now in the class; 0 "
+           "when pool rules are unsupported. labels: one 64-bit name per key (or none), given "
+           "back by list_pool_objects().")
+      .def(
+          "list_pool_objects",
+          [](IUMBPClient& client, uint64_t cursor, uint64_t epoch, uint32_t max_objects,
+             uint32_t slice_us, uint32_t gap_us) -> py::object {
+            PoolObjectPage page;
+            bool ok = false;
+            {
+              py::gil_scoped_release release;
+              ok = client.ListPoolObjects(cursor, epoch, max_objects, slice_us, gap_us, &page);
+            }
+            if (!ok) return py::none();
+            py::dict out;
+            out["records"] = py::bytes(page.records);
+            out["cursor"] = page.cursor;
+            out["epoch"] = page.epoch;
+            out["done"] = page.done;
+            out["restarted"] = page.restarted;
+            out["pools"] = page.pools;
+            out["now_unix_s"] = page.now_unix_s;
+            out["max_hold_ns"] = page.max_hold_ns;
+            out["slices"] = page.slices;
+            return out;
+          },
+          py::arg("cursor") = 0, py::arg("epoch") = 0, py::arg("max_objects") = 16384,
+          py::arg("slice_us") = 20, py::arg("gap_us") = 50,
+          "One step of a listing of the stored objects of the pool-rules classes: a dict with "
+          "records (32 bytes an object, little-endian: label u64, bytes u64, tag u32, idle_ms "
+          "u32, age_ms u32, reads u16, pool u8, tier u8; no key, no content), cursor, epoch, "
+          "done, restarted, pools (names by index), now_unix_s, max_hold_ns, slices. Call with "
+          "the cursor and epoch of the reply before until done; on restarted drop the earlier "
+          "records. The lock of the put and get decisions is held slice_us at a time, never for "
+          "the whole table. None when unsupported.")
+      .def(
+          "set_pool_rules",
+          [](IUMBPClient& client, const std::string& pool, const std::string& table_json) {
+            std::string error;
+            bool ok = false;
+            {
+              py::gil_scoped_release release;
+              ok = client.SetPoolRules(pool, table_json, &error);
+            }
+            if (!ok) throw py::value_error("pool rules for '" + pool + "' rejected: " + error);
+          },
+          py::arg("pool"), py::arg("table_json"),
+          "Replace a pool's rule table (JSON) while the store runs. Raises ValueError with "
+          "the reason when the table is rejected.")
+      .def("get_pool_rules_state", &IUMBPClient::GetPoolRulesState,
+           py::call_guard<py::gil_scoped_release>(),
+           "Every pool's table and per-class counters, as a JSON string ('' when unsupported).")
+      .def(
+          "set_eviction_watermarks",
+          [](IUMBPClient& client, const std::string& tier, double high, double low) {
+            std::string error;
+            bool ok = false;
+            {
+              py::gil_scoped_release release;
+              ok = client.SetEvictionWatermarks(tier, high, low, &error);
+            }
+            if (!ok) {
+              throw py::value_error("eviction watermarks of " + tier + " rejected: " + error);
+            }
+          },
+          py::arg("tier"), py::arg("high"), py::arg("low"),
+          "Replace the eviction watermarks of a medium ('HBM', 'DRAM' or 'SSD'), or of one "
+          "backend ('backend:<name>', named as in get_pool_rules_state()), while the store runs; "
+          "get_pool_rules_state() shows the pair in force. Raises ValueError with the reason "
+          "when the pair is rejected; nothing has changed then.")
       .def("clear", &IUMBPClient::Clear, py::call_guard<py::gil_scoped_release>())
       .def("flush", &IUMBPClient::Flush, py::call_guard<py::gil_scoped_release>())
       .def("is_distributed", &IUMBPClient::IsDistributed)           // pure getter, no I/O

@@ -1071,6 +1071,19 @@ size_t SsdBackend::Touch(const std::vector<std::string>& keys) {
   return ssd_ == nullptr ? 0 : ssd_->Touch(keys);
 }
 
+uint64_t SsdBackend::ChargedBytes(const std::string& key, uint64_t bytes) const {
+  return ssd_ == nullptr ? bytes : ssd_->ChargedBytes(key, bytes);
+}
+
+MediumBackend::Holding SsdBackend::GetHolding(const std::string& key) const {
+  Holding result = MediumBackend::GetHolding(key);
+  if (result.held) {
+    const uint64_t bytes = ssd_->SizeOf(key);
+    if (bytes != 0) result.charged_bytes = ChargedBytes(key, bytes);
+  }
+  return result;
+}
+
 std::vector<EvictionOffer> SsdBackend::EvictionCandidates(size_t max_count) {
   if (ssd_ == nullptr || max_count == 0) return {};
   auto candidates = ssd_->EvictionCandidates(max_count);

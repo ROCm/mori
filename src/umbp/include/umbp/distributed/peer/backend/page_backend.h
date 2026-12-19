@@ -323,6 +323,11 @@ class PageBackend : public MediumBackend {
   // TrackEvictionOrder().  Candidates skip what Evict() would refuse.
   void TrackEvictionOrder() override;
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override;
+  // The most entries of the order one EvictionCandidates() call has walked, in
+  // its one hold of lru_mutex_: the offers it returned and the leased keys it
+  // stepped over on the way.
+  uint64_t MostWalkedInAHoldForTest() const;
+  Holding GetHolding(const std::string& key) const override;
 
   // Moves held keys to the recent end of the order, as a read would, without
   // the read's lease.  0 until TrackEvictionOrder().
@@ -380,6 +385,9 @@ class PageBackend : public MediumBackend {
     // while holding only a shared lock on mutex_.
     std::list<std::string>::iterator lru_it{};
     bool in_lru = false;
+    // steady_clock nanoseconds of the last LRU touch; reported as an offer's
+    // idle time.  GUARDED BY lru_mutex_, like lru_it.
+    int64_t last_touch_ns = 0;
 
     // std::atomic is neither copyable nor movable, but OwnedSlot is stored by
     // value in owned_ and moved into place on commit, so the moves are spelled
@@ -392,7 +400,8 @@ class PageBackend : public MediumBackend {
           hold(std::move(other.hold)),
           generation(other.generation),
           lru_it(other.lru_it),
-          in_lru(other.in_lru) {}
+          in_lru(other.in_lru),
+          last_touch_ns(other.last_touch_ns) {}
     OwnedSlot& operator=(OwnedSlot&& other) noexcept {
       if (this == &other) return *this;
       pages = std::move(other.pages);
@@ -403,6 +412,7 @@ class PageBackend : public MediumBackend {
       generation = other.generation;
       lru_it = other.lru_it;
       in_lru = other.in_lru;
+      last_touch_ns = other.last_touch_ns;
       return *this;
     }
     OwnedSlot(const OwnedSlot&) = delete;
@@ -543,6 +553,7 @@ class PageBackend : public MediumBackend {
   // critical section is a list splice, not a hash lookup plus a page-vector
   // copy.  Always taken after mutex_ when both are held.
   mutable std::mutex lru_mutex_;
+  uint64_t most_walked_in_a_hold_ = 0;  // MostWalkedInAHoldForTest; guarded by lru_mutex_
   // Written under mutex_ held exclusively, read under it held shared or
   // exclusively -- every LRU touch already holds one or the other.
   bool track_eviction_order_ = false;

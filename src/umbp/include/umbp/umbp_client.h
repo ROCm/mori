@@ -174,6 +174,109 @@ class IUMBPClient {
   /// until they are replaced or the client is closed.
   virtual bool SetLocalEvictionHooks(LocalEvictionHooks /*hooks*/) { return false; }
 
+  // ---- Pool rules (doc/pool-rules.md) ----
+
+  /// The puts above, naming the keys' class: `classes` holds a pool (a name
+  /// of the caller's choosing) and one opaque tag per key, or a single tag for
+  /// all of them.  UMBP interprets neither; the node that stores a key applies
+  /// its rule for that pool and tag.  An object whose rule does not admit it is
+  /// not stored and reports false, like any put that did not store.  A key
+  /// that is already stored keeps the class it has.  Tags that do not fit the
+  /// batch fail it whole.  An empty pool is the plain put; a client or server
+  /// without pool rules stores the keys without a class.
+  virtual bool Put(const std::string& key, uintptr_t src, size_t size,
+                   const KeyClasses& /*classes*/) {
+    return Put(key, src, size);
+  }
+  virtual std::vector<bool> BatchPut(const std::vector<std::string>& keys,
+                                     const std::vector<uintptr_t>& srcs,
+                                     const std::vector<size_t>& sizes,
+                                     const KeyClasses& /*classes*/) {
+    return BatchPut(keys, srcs, sizes);
+  }
+  virtual std::vector<bool> BatchPutWithDepth(const std::vector<std::string>& keys,
+                                              const std::vector<uintptr_t>& srcs,
+                                              const std::vector<size_t>& sizes,
+                                              const std::vector<int>& depths,
+                                              const KeyClasses& /*classes*/) {
+    return BatchPutWithDepth(keys, srcs, sizes, depths);
+  }
+  virtual std::vector<bool> BatchPutRanges(const std::vector<std::string>& keys,
+                                           const std::vector<size_t>& object_sizes,
+                                           const std::vector<std::vector<uintptr_t>>& srcs,
+                                           const std::vector<std::vector<size_t>>& sizes,
+                                           const std::vector<std::vector<size_t>>& dst_offsets,
+                                           const KeyClasses& /*classes*/) {
+    return BatchPutRanges(keys, object_sizes, srcs, sizes, dst_offsets);
+  }
+
+  /// Change the class of keys that are stored with one, as their role
+  /// changes: they join `pool` under the given tags (one per key, or a single
+  /// tag for all) and keep their recency.  A key that is not stored, or was
+  /// stored without a class, is left as it is.  Applies to this node's media
+  /// only.  Returns the number of keys now in the class: 0 from a client or
+  /// server without pool rules.
+  /// `labels`, one per key or none: a 64-bit name of the caller's for each
+  /// object (a hash of what it holds, say), kept with the key and given back
+  /// by ListPoolObjects.  UMBP never reads it; a server without it ignores it.
+  /// A put gives its keys their labels the same way (KeyClasses::labels).
+  virtual size_t BatchSetKeyClass(const std::string& /*pool*/,
+                                  const std::vector<std::string>& /*keys*/,
+                                  const std::vector<uint32_t>& /*tags*/,
+                                  const std::vector<uint64_t>& /*labels*/ = {}) {
+    return 0;
+  }
+
+  /// One step of a listing of the objects this node stores under a class:
+  /// label, class, tier, size, time since the last use and since the put
+  /// (PoolObjectRecord), no key and no content.  Call it with cursor and epoch
+  /// 0, then with page->cursor and page->epoch of the call before, until
+  /// page->done; when page->restarted is set, drop the records of the earlier
+  /// calls.  It appends at most `max_objects` records to page->records; 0 asks
+  /// for the default, a slice's worth.
+  ///
+  /// The listing never holds the lock of the put and get decisions for the
+  /// whole table: it takes it in slices of about `slice_us` microseconds
+  /// (1..1000) and, where one call takes several slices, sleeps `gap_us`
+  /// between them.  What it gives is therefore not one instant.  False when
+  /// unsupported.
+  virtual bool ListPoolObjects(uint64_t /*cursor*/, uint64_t /*epoch*/, uint32_t /*max_objects*/,
+                               uint32_t /*slice_us*/, uint32_t /*gap_us*/,
+                               PoolObjectPage* /*page*/) {
+    return false;
+  }
+
+  /// Replace `pool`'s rule table (JSON, see PoolRuleTable) while the store
+  /// runs.  Stored bytes are untouched; the next decision uses the new table.
+  /// False, with the reason in *error, when the table is malformed or pool
+  /// rules are unsupported.
+  virtual bool SetPoolRules(const std::string& /*pool*/, const std::string& /*table_json*/,
+                            std::string* error = nullptr) {
+    if (error != nullptr) *error = "pool rules are unsupported by this client";
+    return false;
+  }
+
+  /// Every pool's table and per-class counters as JSON; "" when unsupported.
+  /// The document also carries the eviction watermarks in force.
+  virtual std::string GetPoolRulesState() { return {}; }
+
+  /// Replace, while the store runs, the eviction watermarks of this node's
+  /// `tier`: every backend of a medium ("HBM", "DRAM" or "SSD"), or the one
+  /// backend "backend:<name>", named as GetPoolRulesState lists it.  At
+  /// `high_watermark` of capacity the coldest keys leave until usage is back
+  /// at `low_watermark`.  Lowering the pair evicts down to the new low at
+  /// once, so move it in small steps.  Not persisted: a restart returns to the
+  /// configured pair.  One call is one commit: it changes every pair it names
+  /// or, returning false with the reason in *error, none.  It is refused
+  /// unless 0 < low < high <= 1 and a named backend evicts here, and when it
+  /// names only some members of a tier that offloads by watermark (such a tier
+  /// has one pair for all of them).
+  virtual bool SetEvictionWatermarks(const std::string& /*tier*/, double /*high_watermark*/,
+                                     double /*low_watermark*/, std::string* error = nullptr) {
+    if (error != nullptr) *error = "eviction watermarks are unsupported by this client";
+    return false;
+  }
+
   // ---- Lifecycle ----
 
   /// Remove all stored entries.  Returns true when the empty state is

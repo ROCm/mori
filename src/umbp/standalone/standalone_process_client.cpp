@@ -433,13 +433,48 @@ bool StandaloneProcessClient::OffsetForLocked(uintptr_t ptr, size_t size, uint64
   return false;
 }
 
+void StandaloneProcessClient::EncodeClasses(const KeyClasses& classes, ::umbp::PutClasses* out) {
+  out->set_pool(classes.pool);
+  for (uint32_t tag : classes.tags) out->add_tags(tag);
+  for (uint64_t label : classes.labels) out->add_labels(label);
+  // This runs on the put path with op_mutex_ held, so a server that does not
+  // answer must not hold the puts (and Close) behind it: two seconds at most,
+  // by the one thread that took the turn, and the next turn ten seconds on.
+  constexpr int64_t kProbeDeadlineMs = 2000;
+  constexpr int64_t kProbeAgainNs = 10'000'000'000;
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  int64_t at = pool_rules_probe_at_.load(std::memory_order_relaxed);
+  if (now < at || !pool_rules_probe_at_.compare_exchange_strong(at, now + kProbeAgainNs)) return;
+  grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(kProbeDeadlineMs));
+  ::umbp::Empty req;
+  ::umbp::PoolRulesStateResponse resp;
+  const grpc::Status status = stub_->GetPoolRulesState(&ctx, req, &resp);
+  // Any other failure (the server not up yet, the deadline) settles nothing.
+  if (!status.ok() && status.error_code() != grpc::StatusCode::UNIMPLEMENTED) return;
+  pool_rules_probe_at_.store(std::numeric_limits<int64_t>::max(), std::memory_order_relaxed);
+  if (!status.ok()) {
+    MORI_UMBP_WARN(
+        "[StandaloneProcessClient] server {} predates pool rules; the classes puts carry are "
+        "ignored",
+        address_);
+  }
+}
+
 bool StandaloneProcessClient::Put(const std::string& key, uintptr_t src, size_t size) {
+  return Put(key, src, size, KeyClasses{});
+}
+
+bool StandaloneProcessClient::Put(const std::string& key, uintptr_t src, size_t size,
+                                  const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "put", 1, size);
   if (kv_metadata_provider_) {
-    const auto result = BatchPutImpl({key}, {src}, {size});
+    const auto result = BatchPutImpl({key}, {src}, {size}, classes);
     return call.Result(!result.empty() && result.front());
   }
-  if (closing_) return false;
+  if (closing_ || !classes.Fits(1)) return false;
   std::shared_lock lk(op_mutex_);
   if (closed_) return false;
   uint64_t offset = 0;
@@ -452,6 +487,7 @@ bool StandaloneProcessClient::Put(const std::string& key, uintptr_t src, size_t 
   req.set_shm_offset(offset);
   req.set_size(size);
   req.set_region_base(region_base);
+  if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   ::umbp::BoolResponse resp;
   grpc::Status status = stub_->Put(&ctx, req, &resp);
   return call.Result(status.ok() && resp.ok());
@@ -495,20 +531,29 @@ bool StandaloneProcessClient::Exists(const std::string& key) const {
 std::vector<bool> StandaloneProcessClient::BatchPut(const std::vector<std::string>& keys,
                                                     const std::vector<uintptr_t>& srcs,
                                                     const std::vector<size_t>& sizes) {
+  return BatchPut(keys, srcs, sizes, KeyClasses{});
+}
+
+std::vector<bool> StandaloneProcessClient::BatchPut(const std::vector<std::string>& keys,
+                                                    const std::vector<uintptr_t>& srcs,
+                                                    const std::vector<size_t>& sizes,
+                                                    const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put", keys.size(), sizes);
-  return call.Result(BatchPutImpl(keys, srcs, sizes));
+  return call.Result(BatchPutImpl(keys, srcs, sizes, classes));
 }
 
 std::vector<bool> StandaloneProcessClient::BatchPutImpl(const std::vector<std::string>& keys,
                                                         const std::vector<uintptr_t>& srcs,
-                                                        const std::vector<size_t>& sizes) {
+                                                        const std::vector<size_t>& sizes,
+                                                        const KeyClasses& classes) {
   if (closing_) return std::vector<bool>(keys.size(), false);
   ::umbp::BatchDataRequest req;
   if (kv_metadata_provider_)
     for (const auto& block : kv_metadata_provider_(keys)) EncodeKvBlock(block, req.add_kv_blocks());
   std::shared_lock lk(op_mutex_);
   if ((closed_ || closing_) && req.kv_blocks_size()) throw std::logic_error("client is closed");
-  if (closed_ || keys.size() != srcs.size() || keys.size() != sizes.size()) {
+  if (closed_ || keys.size() != srcs.size() || keys.size() != sizes.size() ||
+      !classes.Fits(keys.size())) {
     return std::vector<bool>(keys.size(), false);
   }
   req.set_client_id(ClientId());
@@ -523,6 +568,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutImpl(const std::vector<std::s
     req.add_region_bases(region_base);
     req.add_sizes(sizes[i]);
   }
+  if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   grpc::ClientContext ctx;
   ::umbp::BatchBoolResponse resp;
   grpc::Status status = stub_->BatchPut(&ctx, req, &resp);
@@ -537,6 +583,14 @@ std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<s
                                                              const std::vector<uintptr_t>& srcs,
                                                              const std::vector<size_t>& sizes,
                                                              const std::vector<int>& depths) {
+  return BatchPutWithDepth(keys, srcs, sizes, depths, KeyClasses{});
+}
+
+std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<std::string>& keys,
+                                                             const std::vector<uintptr_t>& srcs,
+                                                             const std::vector<size_t>& sizes,
+                                                             const std::vector<int>& depths,
+                                                             const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put_with_depth", keys.size(), sizes);
   if (closing_) return std::vector<bool>(keys.size(), false);
   ::umbp::BatchDataWithDepthRequest req;
@@ -544,7 +598,8 @@ std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<s
     for (const auto& block : kv_metadata_provider_(keys)) EncodeKvBlock(block, req.add_kv_blocks());
   std::shared_lock lk(op_mutex_);
   if ((closed_ || closing_) && req.kv_blocks_size()) throw std::logic_error("client is closed");
-  if (closed_ || keys.size() != srcs.size() || keys.size() != sizes.size()) {
+  if (closed_ || keys.size() != srcs.size() || keys.size() != sizes.size() ||
+      !classes.Fits(keys.size())) {
     return std::vector<bool>(keys.size(), false);
   }
   req.set_client_id(ClientId());
@@ -560,6 +615,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<s
     req.add_sizes(sizes[i]);
     req.add_depths(i < depths.size() ? depths[i] : -1);
   }
+  if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   grpc::ClientContext ctx;
   ::umbp::BatchBoolResponse resp;
   grpc::Status status = stub_->BatchPutWithDepth(&ctx, req, &resp);
@@ -745,6 +801,13 @@ std::vector<bool> StandaloneProcessClient::BatchPutRanges(
     const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
     const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
     const std::vector<std::vector<size_t>>& dst_offsets) {
+  return BatchPutRanges(keys, object_sizes, srcs, sizes, dst_offsets, KeyClasses{});
+}
+
+std::vector<bool> StandaloneProcessClient::BatchPutRanges(
+    const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
+    const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
+    const std::vector<std::vector<size_t>>& dst_offsets, const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put_ranges", keys.size(), sizes);
   std::vector<bool> failed(keys.size(), false);
   if (closing_) return failed;
@@ -753,12 +816,13 @@ std::vector<bool> StandaloneProcessClient::BatchPutRanges(
     for (const auto& block : kv_metadata_provider_(keys)) EncodeKvBlock(block, req.add_kv_blocks());
   std::shared_lock lk(op_mutex_);
   if ((closed_ || closing_) && req.kv_blocks_size()) throw std::logic_error("client is closed");
-  if (closed_ || object_sizes.size() != keys.size() ||
+  if (closed_ || object_sizes.size() != keys.size() || !classes.Fits(keys.size()) ||
       !RangeBatchShapeValid(keys.size(), srcs, sizes, dst_offsets)) {
     return failed;
   }
 
   req.set_client_id(ClientId());
+  if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   {
     std::lock_guard<std::mutex> registration_lock(registration_mu_);
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -883,6 +947,128 @@ size_t StandaloneProcessClient::BatchRemove(const std::vector<std::string>& keys
   // A server built before BatchRemove answers UNIMPLEMENTED: nothing removed.
   grpc::Status status = stub_->BatchRemove(&ctx, req, &resp);
   return status.ok() ? static_cast<size_t>(resp.count()) : 0;
+}
+
+size_t StandaloneProcessClient::BatchSetKeyClass(const std::string& pool,
+                                                 const std::vector<std::string>& keys,
+                                                 const std::vector<uint32_t>& tags,
+                                                 const std::vector<uint64_t>& labels) {
+  if (closing_ || keys.empty()) return 0;
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return 0;
+  grpc::ClientContext ctx;
+  ::umbp::KeyClassRequest req;
+  req.set_pool(pool);
+  for (const auto& key : keys) req.add_keys(key);
+  for (uint32_t tag : tags) req.add_tags(tag);
+  for (uint64_t label : labels) req.add_labels(label);
+  ::umbp::CountResponse resp;
+  // A server built before pool rules answers UNIMPLEMENTED: no key changes class.
+  const grpc::Status status = stub_->BatchSetKeyClass(&ctx, req, &resp);
+  if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
+    static std::once_flag warned;
+    std::call_once(warned, [this] {
+      MORI_UMBP_WARN(
+          "[StandaloneProcessClient] server {} predates pool rules; key classes are ignored",
+          address_);
+    });
+  }
+  return status.ok() ? static_cast<size_t>(resp.count()) : 0;
+}
+
+bool StandaloneProcessClient::SetPoolRules(const std::string& pool, const std::string& table_json,
+                                           std::string* error) {
+  const auto fail = [error](std::string reason) {
+    if (error != nullptr) *error = std::move(reason);
+    return false;
+  };
+  if (closing_) return fail("the client is closed");
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return fail("the client is closed");
+  grpc::ClientContext ctx;
+  ::umbp::PoolRulesRequest req;
+  req.set_pool(pool);
+  req.set_table_json(table_json);
+  ::umbp::BoolResponse resp;
+  const grpc::Status status = stub_->SetPoolRules(&ctx, req, &resp);
+  if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
+    return fail("the server predates pool rules");
+  }
+  if (!status.ok()) return fail(status.error_message());
+  if (!resp.ok()) return fail(resp.error());
+  return true;
+}
+
+std::string StandaloneProcessClient::GetPoolRulesState() {
+  if (closing_) return {};
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return {};
+  grpc::ClientContext ctx;
+  ::umbp::Empty req;
+  ::umbp::PoolRulesStateResponse resp;
+  return stub_->GetPoolRulesState(&ctx, req, &resp).ok() ? resp.json() : std::string();
+}
+
+bool StandaloneProcessClient::ListPoolObjects(uint64_t cursor, uint64_t epoch, uint32_t max_objects,
+                                              uint32_t slice_us, uint32_t gap_us,
+                                              PoolObjectPage* page) {
+  if (closing_ || page == nullptr) return false;
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return false;
+  grpc::ClientContext ctx;
+  ::umbp::PoolObjectsRequest req;
+  req.set_cursor(cursor);
+  req.set_epoch(epoch);
+  req.set_max_objects(max_objects);
+  req.set_slice_us(slice_us);
+  req.set_gap_us(gap_us);
+  ::umbp::PoolObjectsResponse resp;
+  const grpc::Status status = stub_->ListPoolObjects(&ctx, req, &resp);
+  if (!status.ok()) {
+    // UNIMPLEMENTED: an older server, or one without pool rules; the caller's "unsupported".
+    // Anything else (the server shutting down, the call failing) is said, so that it is
+    // not taken for a store that cannot list.
+    if (status.error_code() != grpc::StatusCode::UNIMPLEMENTED) {
+      MORI_UMBP_WARN("[StandaloneProcessClient] ListPoolObjects failed: {} ({})",
+                     status.error_message(), static_cast<int>(status.error_code()));
+    }
+    return false;
+  }
+  if (resp.restarted()) page->records.clear();
+  page->records.append(resp.records());
+  page->cursor = resp.cursor();
+  page->epoch = resp.epoch();
+  page->done = resp.done();
+  page->restarted = resp.restarted();
+  page->pools.assign(resp.pools().begin(), resp.pools().end());
+  page->now_unix_s = resp.now_unix_s();
+  page->max_hold_ns = std::max<uint64_t>(page->max_hold_ns, resp.max_hold_ns());
+  page->slices += resp.slices();
+  return true;
+}
+
+bool StandaloneProcessClient::SetEvictionWatermarks(const std::string& tier, double high_watermark,
+                                                    double low_watermark, std::string* error) {
+  const auto fail = [error](std::string reason) {
+    if (error != nullptr) *error = std::move(reason);
+    return false;
+  };
+  if (closing_) return fail("the client is closed");
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return fail("the client is closed");
+  grpc::ClientContext ctx;
+  ::umbp::EvictionWatermarksRequest req;
+  req.set_tier(tier);
+  req.set_high_watermark(high_watermark);
+  req.set_low_watermark(low_watermark);
+  ::umbp::BoolResponse resp;
+  const grpc::Status status = stub_->SetEvictionWatermarks(&ctx, req, &resp);
+  if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
+    return fail("the server predates run-time eviction watermarks");
+  }
+  if (!status.ok()) return fail(status.error_message());
+  if (!resp.ok()) return fail(resp.error());
+  return true;
 }
 
 bool StandaloneProcessClient::Clear() {
