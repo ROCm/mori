@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-UMBP Overview &mdash; MORI development (e0534a9a) documentation</title>
+  <title>MORI-UMBP Overview &mdash; MORI development (e7170e7d) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=26c2c4a9"></script>
+      <script src="_static/documentation_options.js?v=39245fec"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -99,6 +99,7 @@
 <li class="toctree-l1"><a class="reference internal" href="umbp-pure-ssd-mode.html">Pure-SSD mode and multi-drive tiers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-numa-tier-placement.html">NUMA placement for a DRAM tier</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-ualink-fabric.html">UALink fabric</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-pool-rules.html">Pool rules: per-pool management policy</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-kv-indexer-export.html">KV indexer export</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-monitoring.html">Monitoring</a></li>
 <li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-PD-BENCHMARK.html">PD disaggregation benchmark</a></li>
@@ -215,6 +216,8 @@ for the standalone server). The policy format is described on the
 <a class="reference internal" href="UMBP-TIER-MANAGEMENT-BENCHMARK.html"><span class="std std-doc">tier-management benchmark</span></a> page.</p></li>
 <li><p>SSD tiers, including multi-drive ones: <a class="reference internal" href="umbp-pure-ssd-mode.html"><span class="std std-doc">Pure-SSD mode</span></a>.</p></li>
 <li><p>DRAM on multi-socket hosts: <a class="reference internal" href="umbp-numa-tier-placement.html"><span class="std std-doc">NUMA placement</span></a>.</p></li>
+<li><p>Managing groups of keys differently (what to store, what to evict first, what
+to demote): <a class="reference internal" href="umbp-pool-rules.html"><span class="std std-doc">Pool rules</span></a>.</p></li>
 </ul>
 </section>
 <section id="building">

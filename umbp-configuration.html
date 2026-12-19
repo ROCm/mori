@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (e0534a9a) documentation</title>
+  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (e7170e7d) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=26c2c4a9"></script>
+      <script src="_static/documentation_options.js?v=39245fec"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -107,6 +107,7 @@
 <li class="toctree-l1"><a class="reference internal" href="umbp-pure-ssd-mode.html">Pure-SSD mode and multi-drive tiers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-numa-tier-placement.html">NUMA placement for a DRAM tier</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-ualink-fabric.html">UALink fabric</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-pool-rules.html">Pool rules: per-pool management policy</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-kv-indexer-export.html">KV indexer export</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-monitoring.html">Monitoring</a></li>
 <li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-PD-BENCHMARK.html">PD disaggregation benchmark</a></li>
@@ -717,28 +718,31 @@ operators can find them in one place.</p>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_BACKEND_POLICY</span></code></p></td>
 <td><p>JSON backend/tier policy used by a distributed-backed standalone server.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_MASTER_LISTEN</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_POOL_RULES</span></code></p></td>
+<td><p>Path to a JSON file of per-pool rule tables (<code class="docutils literal notranslate"><span class="pre">{&quot;pools&quot;:</span> <span class="pre">{&quot;&lt;pool&gt;&quot;:</span> <span class="pre">{...}}}</span></code>) loaded when the storage owner starts; see <a class="reference external" href="https://github.com/ROCm/mori/blob/main/src/umbp/doc/pool-rules.md"><code class="docutils literal notranslate"><span class="pre">pool-rules.md</span></code></a>. Unset = no rules. A file that cannot be read or parsed stops the start. Tables can be replaced later with <code class="docutils literal notranslate"><span class="pre">SetPoolRules</span></code>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_MASTER_LISTEN</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">host:port</span></code> the master should listen on (when starting it locally).</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_MASTER_AUTO_START</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_MASTER_AUTO_START</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">true</span></code>/<code class="docutils literal notranslate"><span class="pre">false</span></code>: auto-spawn <code class="docutils literal notranslate"><span class="pre">umbp_master</span></code> on this node before connecting.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_MASTER_BIN</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_MASTER_BIN</span></code></p></td>
 <td><p>Path to the <code class="docutils literal notranslate"><span class="pre">umbp_master</span></code> binary. The Python <code class="docutils literal notranslate"><span class="pre">mori.umbp</span></code> package auto-fills this from the packaged binary; override to point at a custom build.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_NODE_ADDRESS</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_NODE_ADDRESS</span></code></p></td>
 <td><p>This node’s address as advertised to peers. Must be reachable from every other node.  Required only <strong>with</strong> a master: with none, nothing registers and no peer can dial in, so <code class="docutils literal notranslate"><span class="pre">umbp_standalone_server</span></code> synthesizes it (as it does <code class="docutils literal notranslate"><span class="pre">UMBP_NODE_ID</span></code>) and omitting <code class="docutils literal notranslate"><span class="pre">UMBP_IO_ENGINE_HOST</span></code> simply builds no RDMA engine.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_IO_ENGINE_HOST</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_IO_ENGINE_HOST</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">mori::io::IOEngine</span></code> listener host (typically <code class="docutils literal notranslate"><span class="pre">127.0.0.1</span></code>).</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_IO_ENGINE_PORT</span></code> / <code class="docutils literal notranslate"><span class="pre">UMBP_IO_ENGINE_PORTS</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_IO_ENGINE_PORT</span></code> / <code class="docutils literal notranslate"><span class="pre">UMBP_IO_ENGINE_PORTS</span></code></p></td>
 <td><p>IO engine port (single port, or comma-separated list for multi-engine deployments).</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_PEER_SERVICE_PORT</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_PEER_SERVICE_PORT</span></code></p></td>
 <td><p>Port <code class="docutils literal notranslate"><span class="pre">PeerServiceServer</span></code> should bind.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_CACHE_REMOTE_FETCHES</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_CACHE_REMOTE_FETCHES</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">true</span></code>/<code class="docutils literal notranslate"><span class="pre">false</span></code>: locally re-cache blocks fetched from a remote peer. Set to <code class="docutils literal notranslate"><span class="pre">false</span></code> for clean throughput benchmarks where you want to measure raw remote-fetch cost.</p></td>
 </tr>
 </tbody>

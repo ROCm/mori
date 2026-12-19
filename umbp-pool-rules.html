@@ -1,0 +1,626 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="./">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pool rules: per-pool management policy &mdash; MORI development (e7170e7d) documentation</title>
+      <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="_static/jquery.js?v=5d32c60e"></script>
+      <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="_static/documentation_options.js?v=39245fec"></script>
+      <script src="_static/doctools.js?v=9bcbadda"></script>
+      <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="UMBP → SGLang KV Indexer" href="umbp-kv-indexer-export.html" />
+    <link rel="prev" title="UMBP over a UALink fabric" href="umbp-ualink-fabric.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search"  style="background: #C00000" >
+
+          
+          
+          <a href="index.html" class="icon icon-home">
+            MORI
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="installation.html">Install MORI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="quickstart.html">Quickstart</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-EP</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-EP-GUIDE.html">User guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="ep_backends.html">Choosing an API and backend</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-EP-BENCHMARK.html">Benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="EPv2_PERF.html">V1 vs V2 inter-node performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="rdma_bandwidth_utilization.html">RDMA bandwidth in the kernels</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-FUSED</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-CCO-FUSED-OPS-GUIDE.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-ar.html">GEMM + all-reduce</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-rs.html">GEMM + reduce-scatter</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-a2a.html">GEMM + all-to-all</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-ag.html">GEMM + all-gather</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-ag-gemm.html">All-gather + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-a2a-gemm.html">All-to-all + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-mega-moe.html">Dispatch + MoE + combine</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-hooks.html">Attaching your own GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-tests-and-benchmarks.html">Tests and benchmarks</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-SHMEM</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-SHMEM-GUIDE.html">SHMEM guide</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-CCO</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-CCO-GUIDE.html">CCO guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cco-device-api.html">Device API for FlyDSL and Triton</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cco-examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cco-benchmarks.html">Benchmarks</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-IO</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-IO-GUIDE.html">IO guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-IO-BENCHMARK.html">Benchmark</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-UMBP</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="umbp-overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-configuration.html">Configuration and environment variables</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-pure-ssd-mode.html">Pure-SSD mode and multi-drive tiers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-numa-tier-placement.html">NUMA placement for a DRAM tier</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-ualink-fabric.html">UALink fabric</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Pool rules: per-pool management policy</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#using-it">Using it</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#put-keys-with-their-class">1. Put keys with their class</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#write-a-table">2. Write a table</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#load-tables-at-start-up">3. Load tables at start-up</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#replace-a-table-while-the-store-runs">4. Replace a table while the store runs</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#read-the-state">5. Read the state</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#list-the-stored-objects">6. List the stored objects</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="#how-the-classes-are-kept">How the classes are kept</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#how-the-decisions-are-applied">How the decisions are applied</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#limits-in-this-version">Limits in this version</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-kv-indexer-export.html">KV indexer export</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-monitoring.html">Monitoring</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-PD-BENCHMARK.html">PD disaggregation benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="UMBP-TIER-MANAGEMENT-BENCHMARK.html">Tier-management benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-simulation.html">Simulation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-calibration.html">Calibration</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/native-l1-cross-tray.html">Native L1 sharing across trays</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Tools</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="PROFILER.html">MORI-VIZ kernel profiler</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="api/communication.html">Communication APIs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api/profiler.html">Profiler API</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api/umbp.html">UMBP master client</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Developer Guides</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI_JIT_ARCHITECTURE.html">JIT compilation framework</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI_JIT_V2_DESIGN.html">JIT v2 (in Chinese)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-SINGLE-NODE-GUIDE.html">UMBP single-node smoke test</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu"  style="background: #C00000" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="index.html">MORI</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Pool rules: per-pool management policy</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="_sources/umbp-pool-rules.md.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <!-- Rendered from src/umbp/doc/pool-rules.md. Edit that file, not this one. -->
+<section id="pool-rules-per-pool-management-policy">
+<h1>Pool rules: per-pool management policy<a class="headerlink" href="#pool-rules-per-pool-management-policy" title="Link to this heading"></a></h1>
+<p>UMBP is a byte store. It does not know what a key holds. Pool rules let the
+caller say which keys belong together and how each group should be managed,
+without telling UMBP what the bytes mean:</p>
+<ul class="simple">
+<li><p>A <strong>pool</strong> is a name the caller chooses for a group of keys, for example one
+per component it stores.</p></li>
+<li><p>A <strong>tag</strong> is a number the caller attaches to each key inside a pool. It is an
+opaque class label; UMBP only uses it to look up a rule.</p></li>
+<li><p>The pool and tag are given <strong>on the put</strong> that stores the key.</p></li>
+<li><p>Each pool has a <strong>table</strong> with one <strong>rule</strong> per tag. A rule answers the four
+management decisions for objects of that class.</p></li>
+</ul>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Decision</p></th>
+<th class="head"><p>Rule field</p></th>
+<th class="head"><p>Meaning</p></th>
+<th class="head"><p>Default</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>put</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">admit</span></code></p></td>
+<td><p>store the object, or decline the put</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p>evict</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">weight</span></code></p></td>
+<td><p>the object with the largest <em>idle time × weight</em> leaves first; above 1 ages faster, below 1 slower</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p>move</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">demote</span></code></p></td>
+<td><p>on leaving a tier, write it to the next tier (<code class="docutils literal notranslate"><span class="pre">true</span></code>) or drop it (<code class="docutils literal notranslate"><span class="pre">false</span></code>); <code class="docutils literal notranslate"><span class="pre">false</span></code> also keeps a put off the next tier when its own is full</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p>move</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">retain_s</span></code></p></td>
+<td><p>idle seconds after which it is dropped rather than written to the next tier; <code class="docutils literal notranslate"><span class="pre">0</span></code> = no limit</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p>get</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">promote</span></code></p></td>
+<td><p>on a read from a lower tier: <code class="docutils literal notranslate"><span class="pre">&quot;tier&quot;</span></code> follows the tier’s <code class="docutils literal notranslate"><span class="pre">promote_trigger</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;never&quot;</span></code> stays, <code class="docutils literal notranslate"><span class="pre">&quot;on_read&quot;</span></code> moves up</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;tier&quot;</span></code></p></td>
+</tr>
+</tbody>
+</table>
+<p>A key that is put without a class is managed exactly as before. A store that
+never uses pool rules pays one atomic load per operation.</p>
+<p>A table is plain data. It can be loaded at start-up and replaced at any time
+while the store runs. Replacing a table does not touch stored bytes; the next
+decision uses the new table.</p>
+<section id="using-it">
+<h2>Using it<a class="headerlink" href="#using-it" title="Link to this heading"></a></h2>
+<p>The puts take the class, and three calls manage it, on <code class="docutils literal notranslate"><span class="pre">IUMBPClient</span></code> (C++) and
+<code class="docutils literal notranslate"><span class="pre">mori.umbp.UMBPClient</span></code> (Python). They work the same in-process and through
+<code class="docutils literal notranslate"><span class="pre">umbp_standalone_server</span></code>.</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>C++</p></th>
+<th class="head"><p>Python</p></th>
+<th class="head"><p>Purpose</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">Put</span></code> / <code class="docutils literal notranslate"><span class="pre">BatchPut</span></code> / <code class="docutils literal notranslate"><span class="pre">BatchPutWithDepth</span></code> / <code class="docutils literal notranslate"><span class="pre">BatchPutRanges</span></code> <code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">KeyClasses{pool,</span> <span class="pre">tags})</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">put_from_ptr(...,</span> <span class="pre">pool=,</span> <span class="pre">tag=)</span></code>, <code class="docutils literal notranslate"><span class="pre">batch_put_*(...,</span> <span class="pre">pool=,</span> <span class="pre">tags=)</span></code></p></td>
+<td><p>store keys with their pool and tag</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">SetPoolRules(pool,</span> <span class="pre">table_json,</span> <span class="pre">&amp;error)</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">set_pool_rules(pool,</span> <span class="pre">table_json)</span></code></p></td>
+<td><p>replace a pool’s table at run time</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">GetPoolRulesState()</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">get_pool_rules_state()</span></code></p></td>
+<td><p>tables and per-class counters, as JSON</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">BatchSetKeyClass(pool,</span> <span class="pre">keys,</span> <span class="pre">tags)</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">batch_set_key_class(pool,</span> <span class="pre">keys,</span> <span class="pre">tags)</span></code></p></td>
+<td><p>change the class of keys already stored with one</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ListPoolObjects(cursor,</span> <span class="pre">epoch,</span> <span class="pre">max,</span> <span class="pre">slice_us,</span> <span class="pre">gap_us,</span> <span class="pre">&amp;page)</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">list_pool_objects(...)</span></code></p></td>
+<td><p>the stored objects, a slice at a time</p></td>
+</tr>
+</tbody>
+</table>
+<section id="put-keys-with-their-class">
+<h3>1. Put keys with their class<a class="headerlink" href="#put-keys-with-their-class" title="Link to this heading"></a></h3>
+<p>Every put has a form that takes the class: a pool and <code class="docutils literal notranslate"><span class="pre">tags</span></code>, one tag per
+key or a single tag for all keys of the call. The put without it, or with an
+empty pool, stores the keys without a class.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">mori.umbp</span><span class="w"> </span><span class="kn">import</span> <span class="n">UMBPClient</span><span class="p">,</span> <span class="n">UMBPConfig</span>
+
+<span class="n">client</span> <span class="o">=</span> <span class="n">UMBPClient</span><span class="p">(</span><span class="n">UMBPConfig</span><span class="p">())</span>
+
+<span class="n">KV</span><span class="p">,</span> <span class="n">STATE</span> <span class="o">=</span> <span class="s2">"kv"</span><span class="p">,</span> <span class="s2">"state"</span>
+<span class="n">BLOCK</span><span class="p">,</span> <span class="n">WINDOW</span> <span class="o">=</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">2</span>                         <span class="c1"># tags: any numbers the caller likes</span>
+
+<span class="n">client</span><span class="o">.</span><span class="n">batch_put_from_ptr</span><span class="p">(</span><span class="n">kv_keys</span><span class="p">,</span> <span class="n">kv_ptrs</span><span class="p">,</span> <span class="n">kv_sizes</span><span class="p">,</span> <span class="n">pool</span><span class="o">=</span><span class="n">KV</span><span class="p">,</span> <span class="n">tags</span><span class="o">=</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>      <span class="c1"># one tag for all</span>
+<span class="n">client</span><span class="o">.</span><span class="n">batch_put_from_ptr</span><span class="p">(</span><span class="n">state_keys</span><span class="p">,</span> <span class="n">state_ptrs</span><span class="p">,</span> <span class="n">state_sizes</span><span class="p">,</span>
+                          <span class="n">pool</span><span class="o">=</span><span class="n">STATE</span><span class="p">,</span> <span class="n">tags</span><span class="o">=</span><span class="n">state_tags</span><span class="p">)</span>                        <span class="c1"># one tag per key</span>
+<span class="n">client</span><span class="o">.</span><span class="n">batch_put_from_ptr</span><span class="p">(</span><span class="n">other_keys</span><span class="p">,</span> <span class="n">other_ptrs</span><span class="p">,</span> <span class="n">other_sizes</span><span class="p">)</span>                <span class="c1"># no class</span>
+</pre></div>
+</div>
+<div class="highlight-cpp notranslate"><div class="highlight"><pre><span></span><span class="n">client</span><span class="o">-&gt;</span><span class="n">BatchPut</span><span class="p">(</span><span class="n">keys</span><span class="p">,</span><span class="w"> </span><span class="n">srcs</span><span class="p">,</span><span class="w"> </span><span class="n">sizes</span><span class="p">,</span><span class="w"> </span><span class="n">KeyClasses</span><span class="p">{</span><span class="s">"state"</span><span class="p">,</span><span class="w"> </span><span class="n">tags</span><span class="p">});</span>
+</pre></div>
+</div>
+<ul class="simple">
+<li><p>A put that the rule declines returns <code class="docutils literal notranslate"><span class="pre">False</span></code> for that key, like any put that
+did not store. A retry carries the class again and is declined again.</p></li>
+<li><p>Tags that are neither one per key nor a single tag fail the whole call.
+From Python, a batch put that names a pool and no tags uses tag 0 for every
+key, as the single put does.</p></li>
+<li><p>A key that is already stored keeps the class it has: a second put of it
+changes nothing, as without rules.</p></li>
+<li><p>When a master routes the put to another node, the class goes with it and
+that node’s table for the pool applies.</p></li>
+<li><p>UMBP keeps nothing for a key that is not stored. A class costs memory only
+while its key is stored.</p></li>
+</ul>
+<p>To change the class of stored keys as their role changes, call
+<code class="docutils literal notranslate"><span class="pre">BatchSetKeyClass</span></code>. The keys keep their recency. It returns the number of
+keys now in the class: a key that is not stored, or that was stored without a
+class, is skipped.</p>
+<p><code class="docutils literal notranslate"><span class="pre">BatchSetKeyClass</span></code> takes a fourth argument, <code class="docutils literal notranslate"><span class="pre">labels</span></code>: one 64-bit number per
+key, or none. A label is the caller’s own name for the object, for example a
+hash of what it holds. UMBP keeps it with the key and never reads it; the
+listing of section 6 gives it back. A call without labels leaves the labels
+the keys have. A put takes the labels of its keys too (<code class="docutils literal notranslate"><span class="pre">labels</span></code> of the batch
+puts, <code class="docutils literal notranslate"><span class="pre">label</span></code> of <code class="docutils literal notranslate"><span class="pre">put_from_ptr</span></code>). Either way the labels are one per key or
+they are ignored whole: a list of another length labels nothing.</p>
+</section>
+<section id="write-a-table">
+<h3>2. Write a table<a class="headerlink" href="#write-a-table" title="Link to this heading"></a></h3>
+<div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span>
+<span class="w">  </span><span class="nt">"policy"</span><span class="p">:</span><span class="w"> </span><span class="s2">"hand-tuned"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"default"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"admit"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span><span class="w"> </span><span class="nt">"weight"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="nt">"demote"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span><span class="w"> </span><span class="nt">"retain_s"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="nt">"promote"</span><span class="p">:</span><span class="w"> </span><span class="s2">"tier"</span><span class="p">},</span>
+<span class="w">  </span><span class="nt">"rules"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"2"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"weight"</span><span class="p">:</span><span class="w"> </span><span class="mi">8</span><span class="p">,</span><span class="w"> </span><span class="nt">"demote"</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span><span class="p">},</span>
+<span class="w">    </span><span class="nt">"9"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"admit"</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span><span class="p">}</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">policy</span></code> is free text naming who or what produced the table. It is reported
+back in the state.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">default</span></code> is the rule for tags without an entry in <code class="docutils literal notranslate"><span class="pre">rules</span></code>.</p></li>
+<li><p>Every field is optional. A rule inherits the fields it omits from <code class="docutils literal notranslate"><span class="pre">default</span></code>.</p></li>
+<li><p>Unknown fields, a weight that is not above 0 and a <code class="docutils literal notranslate"><span class="pre">rules</span></code> key that is not a
+number are errors; the table is rejected whole and the one in force stays.
+A tag is written in plain decimal (<code class="docutils literal notranslate"><span class="pre">&quot;5&quot;</span></code>, not <code class="docutils literal notranslate"><span class="pre">&quot;05&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;+5&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;</span> <span class="pre">5&quot;</span></code>), so
+that two keys of <code class="docutils literal notranslate"><span class="pre">rules</span></code> cannot name the same tag.</p></li>
+</ul>
+<p>This example reads: tag 2 ages eight times as fast as unclassified data and is
+dropped instead of being written to the next tier; tag 9 is not stored at all;
+every other tag behaves as it did without rules.</p>
+</section>
+<section id="load-tables-at-start-up">
+<h3>3. Load tables at start-up<a class="headerlink" href="#load-tables-at-start-up" title="Link to this heading"></a></h3>
+<p>Set <code class="docutils literal notranslate"><span class="pre">UMBP_POOL_RULES</span></code> to a file with one table per pool:</p>
+<div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span><span class="nt">"pools"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="nt">"kv"</span><span class="p">:</span><span class="w">    </span><span class="p">{},</span>
+<span class="w">  </span><span class="nt">"state"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"policy"</span><span class="p">:</span><span class="w"> </span><span class="s2">"hand-tuned"</span><span class="p">,</span><span class="w"> </span><span class="nt">"rules"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"2"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"weight"</span><span class="p">:</span><span class="w"> </span><span class="mi">8</span><span class="p">,</span><span class="w"> </span><span class="nt">"demote"</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span><span class="p">}}}</span>
+<span class="p">}}</span>
+</pre></div>
+</div>
+<p>The process that owns the storage reads it: <code class="docutils literal notranslate"><span class="pre">umbp_standalone_server</span></code> in
+standalone mode, the engine process when UMBP is embedded. A file that cannot
+be read or parsed stops the start with the reason in the log; the file is taken
+whole or not at all.</p>
+</section>
+<section id="replace-a-table-while-the-store-runs">
+<h3>4. Replace a table while the store runs<a class="headerlink" href="#replace-a-table-while-the-store-runs" title="Link to this heading"></a></h3>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">client</span><span class="o">.</span><span class="n">set_pool_rules</span><span class="p">(</span><span class="s2">"state"</span><span class="p">,</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">({</span>
+    <span class="s2">"policy"</span><span class="p">:</span> <span class="s2">"tuned-2026-11-19"</span><span class="p">,</span>
+    <span class="s2">"rules"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"2"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"admit"</span><span class="p">:</span> <span class="kc">False</span><span class="p">}},</span>
+<span class="p">}))</span>
+</pre></div>
+</div>
+<p>Python raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> with the reason when the table is rejected; C++
+returns <code class="docutils literal notranslate"><span class="pre">false</span></code> and fills <code class="docutils literal notranslate"><span class="pre">*error</span></code>. Each accepted table gets the pool’s next
+<code class="docutils literal notranslate"><span class="pre">version</span></code> number.</p>
+<p>Any program that can reach the store can do this: an operator’s script, a
+controller that computes tables from the counters below, or the engine itself.</p>
+</section>
+<section id="read-the-state">
+<h3>5. Read the state<a class="headerlink" href="#read-the-state" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">get_pool_rules_state()</span></code> returns one JSON document:</p>
+<div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span>
+<span class="w">  </span><span class="nt">"idle_bucket_upper_s"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="mi">8</span><span class="p">,</span><span class="w"> </span><span class="mi">16</span><span class="p">,</span><span class="w"> </span><span class="mi">32</span><span class="p">,</span><span class="w"> </span><span class="mi">64</span><span class="p">,</span><span class="w"> </span><span class="mi">128</span><span class="p">,</span><span class="w"> </span><span class="mi">256</span><span class="p">,</span><span class="w"> </span><span class="mi">512</span><span class="p">,</span><span class="w"> </span><span class="mi">1024</span><span class="p">,</span><span class="w"> </span><span class="mi">2048</span><span class="p">,</span><span class="w"> </span><span class="mi">4096</span><span class="p">],</span>
+<span class="w">  </span><span class="nt">"pools"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"state"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="nt">"table"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="nt">"policy"</span><span class="p">:</span><span class="w"> </span><span class="s2">"hand-tuned"</span><span class="p">,</span><span class="w"> </span><span class="nt">"version"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span>
+<span class="w">        </span><span class="nt">"default"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"admit"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span><span class="w"> </span><span class="nt">"weight"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="nt">"demote"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span><span class="w"> </span><span class="nt">"retain_s"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="nt">"promote"</span><span class="p">:</span><span class="w"> </span><span class="s2">"tier"</span><span class="p">},</span>
+<span class="w">        </span><span class="nt">"rules"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"2"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"admit"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">,</span><span class="w"> </span><span class="nt">"weight"</span><span class="p">:</span><span class="w"> </span><span class="mi">8</span><span class="p">,</span><span class="w"> </span><span class="nt">"demote"</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span><span class="p">,</span><span class="w"> </span><span class="nt">"retain_s"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="nt">"promote"</span><span class="p">:</span><span class="w"> </span><span class="s2">"tier"</span><span class="p">}}</span>
+<span class="w">      </span><span class="p">},</span>
+<span class="w">      </span><span class="nt">"classes"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="nt">"2"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">          </span><span class="nt">"declared"</span><span class="p">:</span><span class="w"> </span><span class="mi">5120</span><span class="p">,</span><span class="w"> </span><span class="nt">"admitted"</span><span class="p">:</span><span class="w"> </span><span class="mi">5120</span><span class="p">,</span><span class="w"> </span><span class="nt">"admitted_bytes"</span><span class="p">:</span><span class="w"> </span><span class="mi">1546188226560</span><span class="p">,</span>
+<span class="w">          </span><span class="nt">"declined"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="nt">"declined_bytes"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span>
+<span class="w">          </span><span class="nt">"reads"</span><span class="p">:</span><span class="w"> </span><span class="mi">498</span><span class="p">,</span><span class="w"> </span><span class="nt">"touches"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span>
+<span class="w">          </span><span class="nt">"reuse_by_idle"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">3</span><span class="p">,</span><span class="w"> </span><span class="mi">12</span><span class="p">,</span><span class="w"> </span><span class="mi">80</span><span class="p">,</span><span class="w"> </span><span class="mi">201</span><span class="p">,</span><span class="w"> </span><span class="mi">150</span><span class="p">,</span><span class="w"> </span><span class="mi">40</span><span class="p">,</span><span class="w"> </span><span class="mi">10</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">],</span>
+<span class="w">          </span><span class="nt">"demoted"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="nt">"demoted_bytes"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="nt">"promoted"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="nt">"promoted_bytes"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span>
+<span class="w">          </span><span class="nt">"dropped"</span><span class="p">:</span><span class="w"> </span><span class="mi">4410</span><span class="p">,</span><span class="w"> </span><span class="nt">"dropped_bytes"</span><span class="p">:</span><span class="w"> </span><span class="mi">1331439206400</span><span class="p">,</span><span class="w"> </span><span class="nt">"dropped_unread"</span><span class="p">:</span><span class="w"> </span><span class="mi">3982</span><span class="p">,</span>
+<span class="w">          </span><span class="nt">"mean_residency_s"</span><span class="p">:</span><span class="w"> </span><span class="mf">96.4</span><span class="p">,</span>
+<span class="w">          </span><span class="nt">"live"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"DRAM"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"keys"</span><span class="p">:</span><span class="w"> </span><span class="mi">710</span><span class="p">,</span><span class="w"> </span><span class="nt">"bytes"</span><span class="p">:</span><span class="w"> </span><span class="mi">214748364800</span><span class="p">}}</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">      </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Field</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">declared</span></code></p></td>
+<td><p>puts that named this class, stored or not, and keys re-tagged into it</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">admitted</span></code>, <code class="docutils literal notranslate"><span class="pre">admitted_bytes</span></code></p></td>
+<td><p>puts stored</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">declined</span></code>, <code class="docutils literal notranslate"><span class="pre">declined_bytes</span></code></p></td>
+<td><p>puts refused by <code class="docutils literal notranslate"><span class="pre">admit:</span> <span class="pre">false</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">refused</span></code>, <code class="docutils literal notranslate"><span class="pre">refused_bytes</span></code></p></td>
+<td><p>admitted puts that failed, for example because no medium had room</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">reads</span></code>, <code class="docutils literal notranslate"><span class="pre">touches</span></code></p></td>
+<td><p>reads served and <code class="docutils literal notranslate"><span class="pre">BatchTouch</span></code> hints received</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">reads_by_tier</span></code></p></td>
+<td><p>reads by the tier that served them; a read that promoted the key counts for the tier it came from</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">read_bytes</span></code>, <code class="docutils literal notranslate"><span class="pre">read_bytes_by_tier</span></code></p></td>
+<td><p>bytes those reads took back, in all and by the same tier; value bytes (a ranged read counts its range), not whole pages</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">reuse_by_idle</span></code></p></td>
+<td><p>reads and touches by how long the key had been idle; bucket <em>i</em> ends at <code class="docutils literal notranslate"><span class="pre">idle_bucket_upper_s[i]</span></code>, the last bucket is open</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">demoted*</span></code>, <code class="docutils literal notranslate"><span class="pre">promoted*</span></code></p></td>
+<td><p>moves to a lower / higher tier</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">dropped</span></code>, <code class="docutils literal notranslate"><span class="pre">dropped_bytes</span></code></p></td>
+<td><p>keys that left the store</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">dropped_unread</span></code></p></td>
+<td><p>of those, keys never read while stored</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">lost</span></code></p></td>
+<td><p>puts of a key that had been dropped (the last 262144 dropped keys are remembered)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">lost_by_idle</span></code></p></td>
+<td><p>those puts by how long the key had been idle since its last use, same buckets as <code class="docutils literal notranslate"><span class="pre">reuse_by_idle</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mean_residency_s</span></code></p></td>
+<td><p>mean time from put to leaving the store</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">live</span></code></p></td>
+<td><p>keys and bytes held now, per tier</p></td>
+</tr>
+</tbody>
+</table>
+<p><code class="docutils literal notranslate"><span class="pre">started_unix_s</span></code>, at the top level, is when the counters started from zero,
+and <code class="docutils literal notranslate"><span class="pre">now_unix_s</span></code> is when this document was made, on the same clock: a reader
+takes rates over the difference of two <code class="docutils literal notranslate"><span class="pre">now_unix_s</span></code>, and sees a restart as a
+changed <code class="docutils literal notranslate"><span class="pre">started_unix_s</span></code>.</p>
+<p><code class="docutils literal notranslate"><span class="pre">table_at_start</span></code>, beside each pool’s <code class="docutils literal notranslate"><span class="pre">table</span></code>, is the table the store started
+with: the one <code class="docutils literal notranslate"><span class="pre">UMBP_POOL_RULES</span></code> gave the pool, or the built-in table. It does
+not change while the store runs, so a writer can put a pool back the way it
+started, and <code class="docutils literal notranslate"><span class="pre">table.version</span> <span class="pre">-</span> <span class="pre">table_at_start.version</span></code> is the number of times
+the pool’s table has been replaced since.</p>
+<p><code class="docutils literal notranslate"><span class="pre">eviction_watermarks</span></code>, at the top level, is the pair in force for each
+backend that evicts locally, the pair it started with, and how many times the
+pair has been replaced since:
+<code class="docutils literal notranslate"><span class="pre">{&quot;dram&quot;:</span> <span class="pre">{&quot;tier&quot;:</span> <span class="pre">&quot;DRAM&quot;,</span> <span class="pre">&quot;high&quot;:</span> <span class="pre">0.95,</span> <span class="pre">&quot;low&quot;:</span> <span class="pre">0.9,</span> <span class="pre">&quot;version&quot;:</span> <span class="pre">0,</span> <span class="pre">&quot;at_start&quot;:</span> <span class="pre">{&quot;high&quot;:</span> <span class="pre">0.95,</span> <span class="pre">&quot;low&quot;:</span> <span class="pre">0.9}}}</span></code>.
+<code class="docutils literal notranslate"><span class="pre">SetEvictionWatermarks(tier,</span> <span class="pre">high,</span> <span class="pre">low,</span> <span class="pre">&amp;error)</span></code> (Python
+<code class="docutils literal notranslate"><span class="pre">set_eviction_watermarks(tier,</span> <span class="pre">high,</span> <span class="pre">low)</span></code>) replaces, while the store runs, the
+pair of every backend of one medium (<code class="docutils literal notranslate"><span class="pre">&quot;HBM&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;DRAM&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;SSD&quot;</span></code>), or of the
+one backend <code class="docutils literal notranslate"><span class="pre">&quot;backend:&lt;name&gt;&quot;</span></code>, named as <code class="docutils literal notranslate"><span class="pre">eviction_watermarks</span></code> lists it. A tier
+that offloads by watermark follows it. One call is one commit: every pair it
+names changes, or it is refused with the reason and none does. A tier that
+offloads by watermark has one pair for all its members, so a call that names
+only some of them is refused. The next eviction pass uses the pair, so a
+lowered pair evicts down to the new low at once: lower it in small steps.
+A restart returns to the configured pair.</p>
+<p>Bytes are counted as the medium charges them (whole pages), so they add up
+with the tier’s capacity figures.</p>
+<p>These numbers are what a policy needs in order to choose a table. For
+example: a class with <code class="docutils literal notranslate"><span class="pre">dropped_unread</span></code> close to <code class="docutils literal notranslate"><span class="pre">dropped</span></code> is a candidate for
+<code class="docutils literal notranslate"><span class="pre">admit:</span> <span class="pre">false</span></code>; a class whose <code class="docutils literal notranslate"><span class="pre">reuse_by_idle</span></code> mass sits in the first buckets
+can take a high <code class="docutils literal notranslate"><span class="pre">weight</span></code>; a class that is rarely read after it has been
+demoted can take <code class="docutils literal notranslate"><span class="pre">demote:</span> <span class="pre">false</span></code> to spare the lower tier’s writes.</p>
+</section>
+<section id="list-the-stored-objects">
+<h3>6. List the stored objects<a class="headerlink" href="#list-the-stored-objects" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">list_pool_objects()</span></code> gives what the state document has only as totals: one
+record per stored object of a class, with its label, class, tier, size, the
+time since its last use and since its put, and its read count. No key and no
+content leave the store.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">struct</span>
+
+<span class="n">records</span><span class="p">,</span> <span class="n">page</span> <span class="o">=</span> <span class="sa">b</span><span class="s2">""</span><span class="p">,</span> <span class="p">{</span><span class="s2">"cursor"</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span> <span class="s2">"epoch"</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span> <span class="s2">"done"</span><span class="p">:</span> <span class="kc">False</span><span class="p">}</span>
+<span class="k">while</span> <span class="ow">not</span> <span class="n">page</span><span class="p">[</span><span class="s2">"done"</span><span class="p">]:</span>
+    <span class="n">page</span> <span class="o">=</span> <span class="n">client</span><span class="o">.</span><span class="n">list_pool_objects</span><span class="p">(</span><span class="n">cursor</span><span class="o">=</span><span class="n">page</span><span class="p">[</span><span class="s2">"cursor"</span><span class="p">],</span> <span class="n">epoch</span><span class="o">=</span><span class="n">page</span><span class="p">[</span><span class="s2">"epoch"</span><span class="p">])</span>
+    <span class="k">if</span> <span class="n">page</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>               <span class="c1"># a store without the listing, or without pool rules</span>
+        <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span><span class="s2">"this store lists no objects"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">page</span><span class="p">[</span><span class="s2">"restarted"</span><span class="p">]:</span>          <span class="c1"># the key table was rebuilt: start over</span>
+        <span class="n">records</span> <span class="o">=</span> <span class="sa">b</span><span class="s2">""</span>
+    <span class="n">records</span> <span class="o">+=</span> <span class="n">page</span><span class="p">[</span><span class="s2">"records"</span><span class="p">]</span>
+<span class="k">for</span> <span class="n">label</span><span class="p">,</span> <span class="n">size</span><span class="p">,</span> <span class="n">tag</span><span class="p">,</span> <span class="n">idle_ms</span><span class="p">,</span> <span class="n">age_ms</span><span class="p">,</span> <span class="n">reads</span><span class="p">,</span> <span class="n">pool</span><span class="p">,</span> <span class="n">tier</span> <span class="ow">in</span> <span class="n">struct</span><span class="o">.</span><span class="n">iter_unpack</span><span class="p">(</span><span class="s2">"&lt;QQIIIHBB"</span><span class="p">,</span> <span class="n">records</span><span class="p">):</span>
+    <span class="o">...</span>                            <span class="c1"># page["pools"][pool] is the pool's name (pool &lt; 255); tier 2 = DRAM, 3 = SSD</span>
+</pre></div>
+</div>
+<p>The listing never holds the pool’s lock for the whole table. It walks the
+pool’s key table bucket by bucket, passing over keys stored without a class,
+and holds the lock for one slice at a time: <code class="docutils literal notranslate"><span class="pre">slice_us</span></code> microseconds (default
+20, at most 1000) and at most 1024 objects, with nothing allocated while it
+is held. Through the
+standalone server one call takes as many slices as <code class="docutils literal notranslate"><span class="pre">max_objects</span></code> needs and
+sleeps <code class="docutils literal notranslate"><span class="pre">gap_us</span></code> between two; a client in the store’s own process takes one
+slice a call. <code class="docutils literal notranslate"><span class="pre">max_objects</span></code> is 16384 by default in Python; 0 asks for the store’s own default
+step. A record names its pool in one byte: objects of a pool past the 255th are listed as pool
+255, which <code class="docutils literal notranslate"><span class="pre">page[&quot;pools&quot;]</span></code> does not name. A put or a get therefore waits for one slice at most, however
+many objects there are.</p>
+<p>What is listed is not one instant: an object stored or dropped while the
+listing runs may or may not be in it. Each record is true of the moment its
+slice was taken. When the key table grows past its buckets during a listing
+the walk starts over and the reply says <code class="docutils literal notranslate"><span class="pre">restarted</span></code>.</p>
+<p>Keys that were never given a class are not listed.</p>
+</section>
+</section>
+<section id="how-the-classes-are-kept">
+<h2>How the classes are kept<a class="headerlink" href="#how-the-classes-are-kept" title="Link to this heading"></a></h2>
+<p>The pool has one table of its stored keys, under one lock. An entry says which
+medium holds the key. For a key whose put named a class, the entry also
+carries the key’s class record: pool, tag, label, size, the times of its put
+and of its last use, and its read count. The rules have no table of keys and
+no lock of their own: they work on the pool’s entries, under the pool’s lock,
+which a put, a read, a move or a drop already holds when it tells the rules.</p>
+<ul class="simple">
+<li><p>A key’s medium is written in one place, so the class record cannot say a
+key is on one medium while the pool reads it from another. When the pool
+starts reading a key from another of its copies (a prefetched copy the
+budget dropped, a copy left behind by a promotion), the record goes with
+it: the class’s live counts and its eviction order are those of the medium
+the key is read from.</p></li>
+<li><p>Each class keeps its keys in the order of their last use, one order per
+medium, for weighted eviction. An order holds no copy of a key; it points at
+the pool’s entry.</p></li>
+<li><p>The calls that walk many keys hold the lock in bounded pieces: the listing
+for one slice (section 6), a weighted eviction pass for the keys of one
+window, and the sort of what it collected runs after the lock is released.</p></li>
+</ul>
+</section>
+<section id="how-the-decisions-are-applied">
+<h2>How the decisions are applied<a class="headerlink" href="#how-the-decisions-are-applied" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><strong>Put.</strong> <code class="docutils literal notranslate"><span class="pre">PeerPool::BatchAllocate</span></code> takes the class from the put request. If
+its rule has <code class="docutils literal notranslate"><span class="pre">admit:</span> <span class="pre">false</span></code>, nothing is allocated and the put reports
+failure. Otherwise the class is kept with the slot and recorded for the key
+when the slot commits.</p></li>
+<li><p><strong>Evict.</strong> When a tier is over its high watermark, local eviction takes the
+medium’s coldest keys and reorders them by idle time × weight. Keys of
+classes with a weight above 1 are also taken from deeper than the medium’s
+coldest window, so a young key of a fast-ageing class can leave before an
+older unclassified one.</p></li>
+<li><p><strong>Move.</strong> When a key leaves a tier that has a lower tier, it is written there
+unless its rule has <code class="docutils literal notranslate"><span class="pre">demote:</span> <span class="pre">false</span></code> or it has been idle for <code class="docutils literal notranslate"><span class="pre">retain_s</span></code> or
+longer; then it is dropped. Watermark-triggered offload skips such keys too.
+A class with <code class="docutils literal notranslate"><span class="pre">demote:</span> <span class="pre">false</span></code> is not placed on a lower tier at put time
+either: when its entry tier has no room the put fails for lack of space
+instead of overflowing to the next tier.</p></li>
+<li><p><strong>Get.</strong> A read from a lower tier follows the key’s <code class="docutils literal notranslate"><span class="pre">promote</span></code> rule; <code class="docutils literal notranslate"><span class="pre">&quot;tier&quot;</span></code>
+keeps the tier’s own <code class="docutils literal notranslate"><span class="pre">promote_trigger</span></code>.</p></li>
+</ul>
+</section>
+<section id="limits-in-this-version">
+<h2>Limits in this version<a class="headerlink" href="#limits-in-this-version" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><strong>Tables are per node.</strong> A class is recorded on the node that stores the
+key, and that node’s tables decide. <code class="docutils literal notranslate"><span class="pre">SetPoolRules</span></code>, <code class="docutils literal notranslate"><span class="pre">UMBP_POOL_RULES</span></code>,
+<code class="docutils literal notranslate"><span class="pre">GetPoolRulesState</span></code> and <code class="docutils literal notranslate"><span class="pre">BatchSetKeyClass</span></code> act on the node that receives the
+call, so give every node the tables it should apply.</p></li>
+<li><p><strong>A re-cached copy has no class.</strong> A node that keeps a copy of a key it read
+from another node stores that copy without a class: a read does not carry
+the class. On that node the copy ages at weight 1, follows the tier’s own
+move and promote settings, and is in no class’s counters.</p></li>
+<li><p><strong>Outside orders ignore weights.</strong> The master’s own ranking
+(<code class="docutils literal notranslate"><span class="pre">UMBP_EVICTION_MODE=master</span></code>, <code class="docutils literal notranslate"><span class="pre">master_ranked</span></code>) does not use weights: a
+medium whose candidates come from the master is evicted in the master’s
+order. The same holds for candidates
+named by a caller’s local eviction hooks (<code class="docutils literal notranslate"><span class="pre">SetLocalEvictionHooks</span></code>): they
+are evicted first, in the caller’s order.</p></li>
+<li><p><strong>Watermark-triggered offload ignores weights.</strong> A tier that offloads by
+watermark (<code class="docutils literal notranslate"><span class="pre">offload_trigger:</span> <span class="pre">watermark</span></code>) moves its least recently used keys
+down first, whatever their weights; only local eviction orders keys by idle
+time × weight. <code class="docutils literal notranslate"><span class="pre">demote:</span> <span class="pre">false</span></code> and <code class="docutils literal notranslate"><span class="pre">retain_s</span></code> still keep a key from being
+moved.</p></li>
+<li><p><strong>The weighted order is taken over a bounded window.</strong> A pass looks at the
+medium’s coldest keys, 64 at first, and widens the window while the weights
+let none of them go: each may score below a key the medium did not offer.
+It stops widening for that at 4,096 keys. From there a key in the window
+waits for none outside it, so a key with a weight under 1 can leave before
+a younger key of a higher weight that the window did not reach. Classes
+with a weight above 1 are still taken from their own orders, however deep.</p></li>
+<li><p><strong>Paged media only for weights.</strong> Weights apply on DRAM and HBM. The file
+SSD tier frees whole segments in its own order and ignores them; <code class="docutils literal notranslate"><span class="pre">admit</span></code>,
+<code class="docutils literal notranslate"><span class="pre">demote</span></code>, <code class="docutils literal notranslate"><span class="pre">retain_s</span></code> and <code class="docutils literal notranslate"><span class="pre">promote</span></code> apply everywhere.</p></li>
+<li><p><strong>Memory.</strong> Each stored key with a class costs about 130 bytes: its
+record (64 bytes) and its place in the class’s order. The key string is
+kept once, in the pool’s own table. Keys without a class cost nothing. The
+records are kept in blocks that are reused and not given back while the
+pool runs.</p></li>
+<li><p><strong>Not persistent.</strong> Classes and counters are in memory. After a restart,
+keys recovered from SSD have no class; tables come back from
+<code class="docutils literal notranslate"><span class="pre">UMBP_POOL_RULES</span></code>.</p></li>
+<li><p><strong>Counters do not decay.</strong> They are totals since start; a consumer that
+wants rates takes differences between two reads.</p></li>
+</ul>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="umbp-ualink-fabric.html" class="btn btn-neutral float-left" title="UMBP over a UALink fabric" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="umbp-kv-indexer-export.html" class="btn btn-neutral float-right" title="UMBP → SGLang KV Indexer" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2026, AMD.
+      <span class="lastupdated">Last updated on 2026-12-19.
+      </span></p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>
