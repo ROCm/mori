@@ -289,7 +289,7 @@ constructor arguments are kept under their own names.
 | N | fp8: a multiple of `P * 256` (2048 at P=8); bf16: a multiple of `P * 128`, `N/P` at least 256 | `ValueError`: `n=... must be a multiple of world_size*256=...` (bf16: `world_size*128=... and give each destination at least 256 columns`) |
 | K | fp8: a multiple of 128, at least 256; bf16: a multiple of 64, at least 128 | `ValueError`: `k=... must be a multiple of 128` (64), or `k=... is below the minimum 256` (128) |
 | `quant`, `mode`, `chunk_rule`, `ctr_order`, `schedule` | `ptpc`, `mxfp8` or `bf16`; `fused` or `split`; `waves` or `even`; `monotonic` or `acq_rel`; `auto`, `rotated` or `boundary` | `ValueError`: `... is not one of ...` |
-| `waves` | 8 or 4; 4 with `quant="bf16"` only | `ValueError`: `waves=... is not one of (8, 4)`, or `waves=4 is the bf16 GEMM's; quant=... runs 8 waves` |
+| `waves` | 8 or 4; 4 with `quant="bf16"` only, and A (`m_max` rows, in 256-row tiles) and B under 2^31 elements each | `ValueError`: `waves=... is not one of (8, 4)`, `waves=4 is the bf16 GEMM's; quant=... runs 8 waves`, or `waves=4 addresses A and B with 32-bit offsets: ...` |
 | `m_max`, `sdma_queues`, `max_shapes`, `chunks` | at least 1 (`chunks` may be `None`) | `ValueError`: `... must be >= 1` |
 | SDMA queues on the communicator | at least `sdma_queues` | `RuntimeError`: `GemmA2AOp needs 1 SDMA queue(s) per peer but the communicator has 0: build mori with BUILD_CCO_SDMA=ON, set MORI_ENABLE_SDMA=1, ...` |
 | VMM reservation | holds the window | `RuntimeError`: `ccoMemAlloc failed`, with `slot exhausted` in the log |

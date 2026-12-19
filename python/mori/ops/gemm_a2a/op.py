@@ -176,6 +176,8 @@ class GemmA2AOp:
         ``waves=4`` takes the bf16 GEMM's 4-wave mainloop
         (``kernels_fused_bf16_4w``): the same tile, walk, chunks and bytes as
         the 8-wave one, faster at MiniMax-H3's shapes. fp8 runs 8 waves only.
+        Its offsets are 32-bit: A (``m_max`` rows, in whole row tiles) and B
+        under 2^31 elements each.
 
         ``war_credit=False`` drops the recv-reuse credit. It exists only so
         the race test can show the credit is what keeps it from failing."""
@@ -262,6 +264,16 @@ class GemmA2AOp:
                 f"{self.world_size * DEFAULT_BLOCK_N}: each destination's shard is whole "
                 f"{DEFAULT_BLOCK_N}-wide tiles of the fp8 GEMM"
             )
+        # The 4-wave GEMM's row offsets and buffer sizes are 32-bit: A, up to
+        # its last row tile, and B each under 2^31 elements (4 GiB).
+        if waves == 4:
+            a_elems = -(-self.m_max // BF16_BLOCK_M) * BF16_BLOCK_M * k
+            if max(a_elems, n * k) >= 1 << 31:
+                raise ValueError(
+                    f"waves=4 addresses A and B with 32-bit offsets: A's {a_elems} "
+                    f"elements (m_max={self.m_max} in {BF16_BLOCK_M}-row tiles) and "
+                    f"B's {n * k} must each be below 2^31"
+                )
         self._nbp = _n_blocks_per_peer(n, self.world_size)
         self._sched_capacity = _sched_capacity(self.m_max, n, self.world_size)
         cap = self._cfg(self.m_max, slot=0)

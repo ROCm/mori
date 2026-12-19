@@ -270,7 +270,7 @@ def test_without_the_credit_the_race_is_real(mode, cases):
 def test_constructor_refuses_what_would_return_wrong_bytes():
     """K below two K blocks, and more SDMA queues than the communicator has: both
     used to construct fine and return relL2 ~1.0 on every rank. waves=4 is
-    bf16's only."""
+    bf16's only, and takes A and B under 2^31 elements each."""
     for r in _run("--case", "reject"):
         assert r["queues_on_comm"] == 1, r
         assert r["k128"].startswith("rejected: ValueError"), r
@@ -282,6 +282,8 @@ def test_constructor_refuses_what_would_return_wrong_bytes():
         assert r["bf16_waves4"] == "accepted", r
         assert r["ptpc_waves4"].startswith("rejected: ValueError"), r
         assert r["bf16_waves6"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves4_big_a"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves4_big_b"].startswith("rejected: ValueError"), r
 
 
 @requires_world
