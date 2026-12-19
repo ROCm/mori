@@ -85,6 +85,7 @@ class ShardedSsdTier : public TierBackend {
   void SetRetiredFileHook(std::function<void(int fd)> on_close,
                           std::chrono::milliseconds grace) override;
   TierSpaceStats SpaceStats() const override;
+  std::optional<uint64_t> WriteFootprint(size_t key_len, size_t value_size) const override;
   std::optional<RecordLocation> LocateRecord(const std::string& key) override;
   std::optional<RecordReservation> ReserveRecord(const std::string& key, size_t size) override;
   bool CommitRecord(const std::string& key, const RecordReservation& r) override;

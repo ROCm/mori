@@ -161,6 +161,13 @@ class TierBackend {
   // Default: a tier that deletes no files reports nothing.
   virtual TierSpaceStats SpaceStats() const { return {}; }
 
+  // Bytes a write of |value_size| under a |key_len|-byte key takes on this
+  // tier's device, counted the way Capacity() counts them.  Default: the tier
+  // does not say, and a caller must not guess it from another tier's format.
+  virtual std::optional<uint64_t> WriteFootprint(size_t /*key_len*/, size_t /*value_size*/) const {
+    return std::nullopt;
+  }
+
   // Batch write: write multiple keys in one call.
   // Default loops over Write(). Override for deep-queue NVMe pipeline.
   virtual std::vector<bool> BatchWrite(const std::vector<std::string>& keys,

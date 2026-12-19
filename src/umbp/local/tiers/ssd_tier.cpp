@@ -36,6 +36,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
@@ -57,6 +58,11 @@ namespace {
 // evicting part of it.  Eight keeps a pass between the default watermarks
 // (0.9 -> 0.7) to a couple of segments' worth of keys.
 constexpr uint64_t kMinSegmentsPerTier = 8;
+// Why the tier itself refused a write (NoteWriteFailure).
+constexpr const char* kRefusedCapacity =
+    "no room in capacity_bytes, which counts bytes on disk incl. dead records (reclaim is behind)";
+constexpr const char* kRefusedNoSegment =
+    "no segment to append to (filesystem full or a segment could not be opened, see above)";
 
 template <typename Fn>
 class ScopeExit {
@@ -320,6 +326,30 @@ bool SSDTier::HasRoomForNewSegment() const {
   return false;
 }
 
+// A failed write used to surface only as the caller's "SSD write failed", with
+// no cause.  The causes need different fixes -- reclaim falling behind the
+// writers, a segment that cannot be opened, the device -- so name it, sampled
+// per call (the first 16, then every 1000th).
+void SSDTier::NoteWriteFailure(const char* reason, size_t records, uint64_t bytes,
+                               uint64_t disk_used, uint64_t capacity, const IoStatus* io) const {
+  const uint64_t total = write_failures_.fetch_add(records, std::memory_order_relaxed) + records;
+  const uint64_t calls = write_failure_calls_.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (calls > 16 && calls % 1000 != 0) return;
+  if (io != nullptr) {
+    const int e = io->os_errno();
+    MORI_UMBP_ERROR(
+        "[SSDTier] {}: write of {} record(s) ({}B) failed: {} (errno {}: {}); disk {}/{}B [{} "
+        "records failed so far]",
+        dir_, records, bytes, io->message(), e, e != 0 ? std::strerror(e) : "none", disk_used,
+        capacity, total);
+    return;
+  }
+  MORI_UMBP_WARN(
+      "[SSDTier] {}: write of {} record(s) ({}B) refused: {}; disk {}/{}B [{} records failed so "
+      "far]",
+      dir_, records, bytes, reason, disk_used, capacity, total);
+}
+
 void SSDTier::CollectReclaimableLocked(uint64_t segment_id, std::vector<segment::Meta>* doomed) {
   if (doomed == nullptr) return;
   if (segment_id == index_.active_segment_id()) {
@@ -429,6 +459,8 @@ bool SSDTier::Write(const std::string& key, const void* data, size_t size) {
   // the record it replaces, which a failed write restores.
   std::vector<uint64_t> pinned;
   std::vector<segment::Meta> doomed;
+  const char* refused = nullptr;
+  size_t disk_used = 0, disk_cap = 0;
   {
     // Phase 1b: reserve index space under mu_
     std::lock_guard<std::mutex> lock(mu_);
@@ -440,10 +472,16 @@ bool SSDTier::Write(const std::string& key, const void* data, size_t size) {
       pinned.push_back(seg->id);
       if (pr.reservation.had_previous) pinned.push_back(pr.reservation.previous_meta.segment_id);
       for (uint64_t id : pinned) index_.PinSegment(id);
+    } else {
+      refused = seg ? kRefusedCapacity : kRefusedNoSegment;
+      std::tie(disk_used, disk_cap) = index_.Capacity();
     }
   }
   DisposeSegments(&doomed);
-  if (pinned.empty()) return false;
+  if (pinned.empty()) {
+    NoteWriteFailure(refused, 1, record_size, disk_used, disk_cap, nullptr);
+    return false;
+  }
 
   // Phase 2: perform I/O outside mu_ (io_mu_ serializes non-thread-safe backends)
   const bool needs_io_lock = !io_driver_->Capabilities().thread_safe;
@@ -459,9 +497,11 @@ bool SSDTier::Write(const std::string& key, const void* data, size_t size) {
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (!ok) index_.RollbackWrite(pr.reservation);
+    if (!ok) std::tie(disk_used, disk_cap) = index_.Capacity();
     UnpinLocked(pinned, &doomed);
   }
   DisposeSegments(&doomed);
+  if (!ok) NoteWriteFailure(nullptr, 1, record_size, disk_used, disk_cap, &status);
   return ok;
 }
 
@@ -511,6 +551,8 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
   std::vector<uint64_t> pinned;
   std::vector<segment::Meta> doomed;
   int write_fd = -1;
+  size_t refused = 0, refused_bytes = 0, disk_used = 0, disk_cap = 0;
+  bool no_segment = false;
   {
     // Phase 1b: reserve index/segment space under mu_ (cheap: no CRC, no copy).
     const auto t_lock = ssdperf::Now();
@@ -526,7 +568,11 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
       prepared_index.reserve(keys.size());
       // A key that does not fit is left false and the rest still go.
       for (size_t i = 0; i < keys.size(); ++i) {
-        if (!writer_->Reserve(keys[i], sizes[i], seg, index_, &built[i])) continue;
+        if (!writer_->Reserve(keys[i], sizes[i], seg, index_, &built[i])) {
+          ++refused;
+          refused_bytes += static_cast<size_t>(segment::RecordBytes(keys[i].size(), sizes[i]));
+          continue;
+        }
         if (built[i].reservation.had_previous) {
           pinned.push_back(built[i].reservation.previous_meta.segment_id);
         }
@@ -535,10 +581,18 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
       }
       if (!prepared.empty()) pinned.push_back(seg->id);
       for (uint64_t id : pinned) index_.PinSegment(id);
+    } else {
+      no_segment = true;
     }
+    if (no_segment || refused > 0) std::tie(disk_used, disk_cap) = index_.Capacity();
     reserve_ms = ssdperf::MsSince(t_locked);
   }
   DisposeSegments(&doomed);
+  if (no_segment) {
+    NoteWriteFailure(kRefusedNoSegment, keys.size(), total_bytes, disk_used, disk_cap, nullptr);
+  } else if (refused > 0) {
+    NoteWriteFailure(kRefusedCapacity, refused, refused_bytes, disk_used, disk_cap, nullptr);
+  }
 
   if (prepared.empty()) return results;
 
@@ -577,10 +631,16 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
       for (auto it = prepared.rbegin(); it != prepared.rend(); ++it) {
         index_.RollbackWrite(it->reservation);
       }
+      std::tie(disk_used, disk_cap) = index_.Capacity();
     }
     UnpinLocked(pinned, &doomed);
   }
   DisposeSegments(&doomed);
+  if (!ok) {
+    uint64_t bytes = 0;
+    for (const auto& pr : prepared) bytes += pr.record.padded_size();
+    NoteWriteFailure(nullptr, prepared.size(), bytes, disk_used, disk_cap, &status);
+  }
   if (ok) {
     for (size_t i : prepared_index) results[i] = true;
   }
@@ -1129,6 +1189,10 @@ std::pair<size_t, size_t> SSDTier::Capacity() const {
   SweepGraveyard(/*all=*/false);
   std::lock_guard<std::mutex> lock(mu_);
   return index_.Capacity();
+}
+
+std::optional<uint64_t> SSDTier::WriteFootprint(size_t key_len, size_t value_size) const {
+  return segment::RecordBytes(key_len, value_size);
 }
 
 TierSpaceStats SSDTier::SpaceStats() const {

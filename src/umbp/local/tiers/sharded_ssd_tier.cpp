@@ -29,6 +29,7 @@
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/parallel_for.h"
 #include "umbp/common/ssd_perf.h"
+#include "umbp/local/tiers/segment/segment_format.h"
 
 namespace mori::umbp {
 
@@ -340,6 +341,11 @@ void ShardedSsdTier::Touch(const std::vector<std::string>& keys) {
 void ShardedSsdTier::SetRetiredFileHook(std::function<void(int fd)> on_close,
                                         std::chrono::milliseconds grace) {
   for (auto& s : shards_) s->SetRetiredFileHook(on_close, grace);
+}
+
+// Every shard is an SSDTier writing the same record format.
+std::optional<uint64_t> ShardedSsdTier::WriteFootprint(size_t key_len, size_t value_size) const {
+  return segment::RecordBytes(key_len, value_size);
 }
 
 TierSpaceStats ShardedSsdTier::SpaceStats() const {
