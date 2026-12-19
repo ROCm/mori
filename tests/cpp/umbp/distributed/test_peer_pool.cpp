@@ -1889,6 +1889,50 @@ TEST(PeerPoolLocalEviction, AnInProcessSourceIsAskedOnThePassAndUsedUntilItHasNo
   EXPECT_EQ(pool.LocalEvictionStats().master_keys, 3u);
 }
 
+// An answer can free nothing: its keys are gone, or leased.  A source that goes on to
+// other keys, as the L1 pools do, is asked again; one that repeats itself is not.
+TEST(PeerPoolLocalEviction, AnInProcessSourceIsAskedAgainAfterAnAnswerThatFreesNothing) {
+  for (const bool repeats : {false, true}) {
+    SCOPED_TRACE(repeats ? "the same answer every time" : "other keys every time");
+    LocalCopyEngine engine;
+    BackendRegistry registry;
+    RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                        std::chrono::milliseconds(1));
+    // Before the pool: its worker asks the source for as long as it runs.
+    std::vector<std::string> held = {"gone", "k8", "k7"};  // the first is stored no more
+    std::atomic<int> queries{0};
+    PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+    pool.SetEvictionCandidateSource(
+        [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+          ++queries;
+          if (held.empty()) return std::nullopt;
+          std::vector<EvictionOffer> one = {{held.front(), 64}};
+          if (!repeats) held.erase(held.begin());
+          return one;
+        },
+        /*in_process=*/true);
+    ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
+
+    for (int i = 0; i < 9; ++i) CommitKey(&pool, "k" + std::to_string(i));
+    auto* dram = registry.Get("dram");
+    ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(dram->OwnedKeyCount(), 5u);
+    if (repeats) {
+      // Asked once more, told nothing new, and left alone: the medium's coldest go.
+      for (int i = 0; i <= 3; ++i) EXPECT_FALSE(dram->Contains("k" + std::to_string(i))) << i;
+      EXPECT_EQ(queries.load(), 2);
+      EXPECT_EQ(pool.LocalEvictionStats().master_keys, 0u);
+    } else {
+      // The two keys it names next go by its word; the medium's coldest cover the rest.
+      for (const char* gone : {"k8", "k7", "k0", "k1"}) EXPECT_FALSE(dram->Contains(gone)) << gone;
+      for (int i = 2; i <= 6; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
+      EXPECT_EQ(queries.load(), 4) << "the gone key, two that went, and the empty answer";
+      EXPECT_EQ(pool.LocalEvictionStats().master_keys, 2u);
+    }
+  }
+}
+
 TEST(PeerPoolLocalEviction, AnObserverHearsOfEveryDropBeforeAndAfterAndOfAClear) {
   LocalCopyEngine engine;
   BackendRegistry registry;
