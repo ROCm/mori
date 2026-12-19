@@ -476,9 +476,27 @@ with no host work. The weights are the same `MegaMoeWeights`.
   | V4 Pro EP4 | +1.1 / +1.5 | -10.9 / -8.6 | -20.7 / -17.5 | -23.6 / -19.5 |
   | V4.1 Flash EP4 | +1.2 / +0.2 | -4.7 / -2.9 | -6.1 / -4.3 | -10.1 / -8.1 |
 
-  M3 EP4 and V4.1 Flash EP8 lose to the fused op at every T. With
-  `MM_RET_MERGE=3` the outputs are bit for bit those of the merge with
-  `shared_dense` added.
+  M3 EP4 and V4.1 Flash EP8 lose to the fused op at every T.
+
+  With `MM_RET_MERGE=3` (EP4 routed; us a call, warm / cold; the outputs are
+  bit for bit those of the merge alone):
+
+  | | T | against split alone | against routed + `shared_dense`, neither |
+  |---|---|---|---|
+  | M3 | 256 | -10.0 / -10.2 | -22.0 / -20.1 |
+  | M3 | 384 | -23.7 / -23.9 | -38.7 / -36.2 |
+  | M3 | 480 | -15.6 / -12.6 | -46.6 / -43.8 |
+  | M3 | 512 | -15.6 / -12.8 | -47.2 / -44.2 |
+  | V4 Pro | 480 | -6.5 / -6.7 | -63.0 / -63.7 |
+  | V4 Pro | 512 | -13.9 / -13.7 | -73.3 / -74.1 |
+  | V4.1 Flash | 512 | -9.2 / -9.0 | -42.3 / -42.7 |
+
+  Against aiter `MegaMoEV2` (`combine_wire="bf16"`, same weights; its routed
+  + dense shared expert): split 0.818-0.977 warm, 0.820-0.975 cold; split +
+  merge 0.791-0.978 / 0.799-0.975. Against its in-kernel shared expert
+  (V4.1 Flash): EP4 routed 0.984-0.993 (0.971 with the merge at T 512),
+  EP4 fused op T 512 0.989 (0.968); EP8 routed T 256 / 384 1.116 / 1.111
+  (the fused op is the faster option there), T 512 0.971.
 - **DeepSeek V4.** The tables are aiter's own rows (`_fused_config` through
   its launcher and `_kernel_knobs`, aiter `0832c584ee`) with mori's settings
   on top (`OVERRIDES_V4P8`, `OVERRIDES_V41F8`, `OVERRIDES_V41F4`,
