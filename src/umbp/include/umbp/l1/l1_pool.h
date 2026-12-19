@@ -717,6 +717,7 @@ class PoolManager {
     // Every part is known to the backing store: evicted last copies go there.
     bool backed = false;
     bool quarantined = false;  // Copy or unmap completion has not been confirmed.
+    bool unmapping = false;    // A detach is still releasing the parts outside mutex_.
     // Names the group and how its slots are cut, for the store's key space.
     std::string space_prefix;
     uint32_t num_slots = 0;
@@ -975,8 +976,9 @@ class PoolManager {
     return slot.released <= pool.committed && slot.written <= pool.committed;
   }
   bool HasPinnedFreeLocked(const Pool* pool) const;
+  bool HasPendingAttachLocked(const std::string& pool_id) const;
   Status WaitIdleLocked(std::unique_lock<std::mutex>& lock, const std::string& pool_id,
-                        const char* operation);
+                        const char* operation, bool detaching = false);
   // Waits, without the lock, for the pool's copies to finish. Destroys nothing
   // if the pool was detached or replaced under its id in the meantime.
   Status DestroyLocked(std::unique_lock<std::mutex>& lock, Pool* pool);

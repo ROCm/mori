@@ -206,6 +206,12 @@ class L1PeerTest : public ::testing::Test {
     const auto epoch = source->Probe("g", {}, {16, 4}).read_epoch;
     return {std::to_string(epoch) + ":" + operation, source->Incarnation(), "g", {"a"}, {16, 4}};
   }
+  AttachResult AttachPart(uint32_t part, unsigned char token, uint32_t count = 2) {
+    const auto handle = Descriptor(token, kBytes);
+    directory->emplace(handle, std::vector<unsigned char>(kBytes));
+    return dest->Attach("pp", "pp", part, kBytes, {handle, 0, "hip_fabric"}, PartSpec{part, count});
+  }
+  void CheckConcurrentMultipartDetach(bool fail_unmap);
   std::shared_ptr<Directory> directory;
   PoolManager::Clock::time_point now{};
   Layout layout = kLayout;
@@ -352,6 +358,26 @@ TEST_F(L1PeerTest, DetachCannotAcknowledgeWhileAnInitialPartIsImporting) {
   ASSERT_TRUE(attaching.get().status.ok);
   source_api->on_import = {};
   EXPECT_TRUE(source->Detach("pending").ok);
+}
+
+TEST_F(L1PeerTest, ReplacementAndDetachRejectPendingSiblingThroughCleanup) {
+  // Part 1 is importing when part 0 arrives with a different part count.
+  bool entered = false;
+  dest_api->on_import = [&] {
+    if (entered) return;
+    entered = true;
+    EXPECT_TRUE(AttachPart(0, 3).status.ok);
+    EXPECT_FALSE(AttachPart(0, 5).status.ok);
+  };
+  dest_api->on_unimport = [&](int device, void*) {
+    if (device == 1) EXPECT_FALSE(dest->Detach("pp").ok);
+  };
+  EXPECT_FALSE(AttachPart(1, 4, 3).status.ok);
+  dest_api->on_import = {};
+  dest_api->on_unimport = {};
+  EXPECT_EQ(dest_api->unimports, 1);
+  EXPECT_TRUE(AttachPart(0, 5).status.ok);
+  EXPECT_EQ(dest_api->unimports, 2);
 }
 
 TEST_P(L1PeerRunTest, CoalescesOnlyValidatedContiguousRangesInOneDescriptor) {
@@ -520,6 +546,59 @@ TEST_F(L1PeerTest, RetiringMappingDoesNotBlockOtherPoolsOrAcknowledgeItsOwnDetac
   source_api->on_unimport = {};
   EXPECT_TRUE(source->ReleaseRead(read.operation_id, read.expected_incarnation, true).ok);
   EXPECT_TRUE(source->Detach("src").ok);
+}
+
+void L1PeerTest::CheckConcurrentMultipartDetach(bool fail_unmap) {
+  using namespace std::chrono_literals;
+  for (uint32_t part : {0u, 1u}) {
+    ASSERT_TRUE(AttachPart(part, 3 + part).status.ok);
+    ASSERT_TRUE(dest->BindLayout("pp", kLayout, part).ok);
+  }
+  ASSERT_TRUE(dest->Open("pp").status.ok);
+
+  // Hold the last unmap open while another PP runner detaches the same pool.
+  std::promise<void> unmapping, joining, resume;
+  dest_api->on_unimport = [&](int device, void*) {
+    if (device != 1) return;
+    unmapping.set_value();
+    EXPECT_EQ(resume.get_future().wait_for(1s), std::future_status::ready);
+    if (fail_unmap) throw std::runtime_error("second part unmap failed");
+  };
+  auto detach = std::async(std::launch::async, [&] { return dest->Detach("pp"); });
+  EXPECT_EQ(unmapping.get_future().wait_for(2s), std::future_status::ready);
+  auto duplicate = std::async(std::launch::async, [&] {
+    joining.set_value();
+    return dest->Detach("pp");
+  });
+  joining.get_future().wait();
+  EXPECT_EQ(duplicate.wait_for(50ms), std::future_status::timeout);
+  EXPECT_TRUE(dest->Open("dst").status.ok);
+  EXPECT_FALSE(dest->Open("pp").status.ok);
+  EXPECT_FALSE(AttachPart(0, 3).status.ok);
+
+  resume.set_value();
+  EXPECT_EQ(detach.get().ok, !fail_unmap);
+  EXPECT_EQ(duplicate.wait_for(500ms), std::future_status::ready);
+  EXPECT_EQ(duplicate.get().ok, !fail_unmap);
+  dest_api->on_unimport = {};
+  EXPECT_EQ(dest->Detach("pp").ok, !fail_unmap);
+  EXPECT_EQ(dest_api->unimports, 2);
+  EXPECT_EQ(dest->HasPendingCopies(), fail_unmap);
+  if (fail_unmap) EXPECT_FALSE(AttachPart(0, 3).status.ok);
+}
+
+TEST_F(L1PeerTest, ConcurrentMultipartDetachWaitsForEveryUnmap) {
+  CheckConcurrentMultipartDetach(false);
+}
+
+TEST_F(L1PeerTest, ConcurrentMultipartDetachRetainsQuarantineOnUnmapFailure) {
+  // A failed unmap deliberately retains the mapping until process exit.
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(([&] {
+                CheckConcurrentMultipartDetach(true);
+                _exit(::testing::Test::HasFailure() ? 1 : 0);
+              }()),
+              ::testing::ExitedWithCode(0), "");
 }
 
 TEST_F(L1PeerTest, UnimportExceptionCannotAcknowledgeDetachOrPermitReuse) {

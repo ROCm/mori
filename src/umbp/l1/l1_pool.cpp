@@ -1749,6 +1749,8 @@ Status PoolManager::ReleasePart(Part& part) {
     } else {
       api_->Free(part.device, part.base, part.bytes);
     }
+    // Stats reads attached under mutex_ while the other parts are unmapping.
+    std::lock_guard<std::mutex> lock(mutex_);
     part.attached = false;
     return {};
   } catch (const std::exception& error) {
@@ -1945,17 +1947,22 @@ bool PoolManager::HasPinnedFreeLocked(const Pool* pool) const {
 }
 
 Status PoolManager::WaitIdleLocked(std::unique_lock<std::mutex>& lock, const std::string& pool_id,
-                                   const char* operation) {
+                                   const char* operation, bool detaching) {
   // A peer may disappear while holding a read grant. Never strand a control
   // RPC indefinitely and never interpret a timeout as permission to unmap.
   Pool* original = FindLocked(pool_id);
   const uint64_t serial = original != nullptr ? original->serial : 0;
+  const bool fabric = original != nullptr && api_->SupportsFabric();
+  // FABRIC stages detach the same pool. Wait for the first unmap under the same deadline.
+  const bool join_unmap = detaching && fabric && original->parts.size() > 1;
   const auto idle = [&] {
     Pool* p = FindLocked(pool_id);
-    return p == nullptr || p->serial != serial || p->quarantined || p->busy == 0;
+    if (p == nullptr || p->serial != serial) return true;
+    if (join_unmap && p->unmapping) return false;
+    return p->quarantined || p->busy == 0;
   };
   bool ready = true;
-  if (original != nullptr && original->parts.front().external_kind == "hip_fabric")
+  if (fabric)
     ready = idle_.wait_for(lock, kPinnedWait, idle);
   else
     idle_.wait(lock, idle);  // Preserve the default IPC path's wait-for-idle contract.
@@ -1978,13 +1985,14 @@ Status PoolManager::WaitIdleLocked(std::unique_lock<std::mutex>& lock, const std
 
 Status PoolManager::DestroyLocked(std::unique_lock<std::mutex>& lock, Pool* pool) {
   const std::string pool_id = pool->id;
-  Status status = WaitIdleLocked(lock, pool_id, "detach");
+  Status status = WaitIdleLocked(lock, pool_id, "detach", /*detaching=*/true);
   if (!status.ok) return status;
   pool = FindLocked(pool_id);
   if (pool == nullptr) return {};
   for (uint32_t slot = 0; slot < pool->slots.size(); ++slot) UnindexLocked(pool, slot);
   // Keep the pool and its allocation unavailable until every unmap is confirmed.
   pool->quarantined = true;
+  pool->unmapping = true;
   idle_.notify_all();
   lock.unlock();
   for (Part& part : pool->parts) {
@@ -1992,10 +2000,19 @@ Status PoolManager::DestroyLocked(std::unique_lock<std::mutex>& lock, Pool* pool
     if (!status.ok) break;
   }
   lock.lock();
-  if (!status.ok) return Status::Error("detach: " + status.error + "; retain allocation");
-  pools_.erase(pool_id);
+  pool->unmapping = false;
+  if (status.ok) pools_.erase(pool_id);
   idle_.notify_all();
+  if (!status.ok) return Status::Error("detach: " + status.error + "; retain allocation");
   return {};
+}
+
+bool PoolManager::HasPendingAttachLocked(const std::string& pool_id) const {
+  const std::string part_prefix = pool_id + "#";
+  return attaching_.count(pool_id) != 0 ||
+         std::any_of(attaching_.begin(), attaching_.end(), [&](const std::string& key) {
+           return key.compare(0, part_prefix.size(), part_prefix) == 0;
+         });
 }
 
 AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& group, int device,
@@ -2061,6 +2078,10 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
     }
     // Another shape under this id: the pool goes, every part of it. Its owner
     // restarted, and the other parts' memory went with the old process too.
+    if (HasPendingAttachLocked(pool_id)) {
+      result.status = Status::Error("cannot replace pool " + pool_id + " during attachment");
+      return result;
+    }
     attaching_.insert(pool_id);
     result.status = DestroyLocked(lock, existing);
     attaching_.erase(pool_id);
@@ -2090,8 +2111,8 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
     }
   }
   lock.lock();
-  attaching_.erase(attach_key);
   if (!ok) {
+    attaching_.erase(attach_key);
     MORI_UMBP_ERROR("[L1Pool] attach pool={} part={} device={} bytes={} failed: {}", pool_id,
                     spec.index, device, bytes, error);
     result.status = Status::Error(error);
@@ -2104,8 +2125,18 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
   part.external_handle = external.handle;
   part.external_kind = external.kind;
   part.external_offset = offset;
+  // Another part may have created the pool while this one was importing.
+  Pool* pool = FindLocked(pool_id);
   if (api_->SupportsFabric() && store != nullptr && !part.registered) {
-    attaching_.insert(attach_key);
+    result.status = Status::Error("FABRIC backing-store registration failed");
+  } else if (pool != nullptr &&
+             (pool->quarantined || pool->group != group || pool->parts.size() != spec.count ||
+              pool->parts[spec.index].attached)) {
+    result.status = Status::Error("pool " + pool_id + " changed while part " +
+                                  std::to_string(spec.index) + " was attaching");
+  }
+  if (!result.status.ok) {
+    // Detach and replacement must also wait for cleanup of a rejected part.
     lock.unlock();
     const Status cleanup = ReleasePart(part);
     lock.lock();
@@ -2121,22 +2152,11 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
       }
       retained->quarantined = true;
       retained->parts.push_back(std::move(part));
+      result.status.error += "; " + cleanup.error;
     }
-    result.status = Status::Error("FABRIC backing-store registration failed" +
-                                  (cleanup.ok ? std::string{} : "; " + cleanup.error));
     return result;
   }
-  // The pool's other parts attach on their own threads: by now one of them may
-  // have created the pool this part belongs to.
-  Pool* pool = FindLocked(pool_id);
-  if (pool != nullptr && (pool->group != group || pool->parts.size() != spec.count ||
-                          pool->parts[spec.index].attached)) {
-    lock.unlock();
-    ReleasePart(part);
-    result.status = Status::Error("pool " + pool_id + " was replaced while part " +
-                                  std::to_string(spec.index) + " was attaching");
-    return result;
-  }
+  attaching_.erase(attach_key);
   if (pool == nullptr) {
     auto created = std::make_unique<Pool>();
     created->id = pool_id;
@@ -3111,16 +3131,11 @@ Status PoolManager::Clear(const std::string& pool_id) {
 Status PoolManager::Detach(const std::string& pool_id) {
   CallScope in_call(this, kDetach);
   std::unique_lock<std::mutex> lock(mutex_);
-  const std::string part_prefix = pool_id + "#";
-  if (attaching_.count(pool_id) != 0 ||
-      std::any_of(attaching_.begin(), attaching_.end(), [&](const std::string& key) {
-        return key.compare(0, part_prefix.size(), part_prefix) == 0;
-      })) {
+  if (HasPendingAttachLocked(pool_id)) {
     return Status::Error("detach: pool attachment is in progress; retain the allocation");
   }
   Pool* pool = FindLocked(pool_id);
   if (pool == nullptr) return Status{};
-  if (pool->quarantined) return Status::Error("pool is quarantined; completion is unknown");
   return DestroyLocked(lock, pool);
 }
 
