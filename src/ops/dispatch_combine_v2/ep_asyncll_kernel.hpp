@@ -823,11 +823,11 @@ __device__ void EpDispatchAsyncLLSendTransfer_body(EpDispatchCombineArgs args,
         const int first = qpId * chunk;
         const int count = min(chunk, tokenNum - first);
         if (count <= 0) break;
-        EpInterNodePut(comm, args.reg(args.offDispatchInp),
-                       remoteBase + static_cast<size_t>(first) * xferBytes,
-                       args.reg(args.offStaging),
-                       localBase + static_cast<size_t>(first) * xferBytes,
-                       static_cast<size_t>(count) * xferBytes, destPe, qpId);
+        EpInterNodePut<false>(comm, args.reg(args.offDispatchInp),
+                              remoteBase + static_cast<size_t>(first) * xferBytes,
+                              args.reg(args.offStaging),
+                              localBase + static_cast<size_t>(first) * xferBytes,
+                              static_cast<size_t>(count) * xferBytes, destPe, qpId);
       }
       continue;
     }
@@ -911,8 +911,8 @@ __device__ void EpDispatchAsyncLLRecvTransfer_body(EpDispatchCombineArgs args,
       // equivalent here: combine clears this slot every round, so adding
       // (tokenNum + 1) to zero lands the same value v1 stores with
       // ShmemPutUint64ImmNbiThread.
-      EpInterNodeAtomicAdd(comm, args.reg(args.offRecvTokenNum), asyncll::RecvCountSlot(myPe),
-                           countValue, destPe);
+      EpInterNodeAtomicAdd<false>(comm, args.reg(args.offRecvTokenNum),
+                                  asyncll::RecvCountSlot(myPe), countValue, destPe);
     }
   }
 
@@ -1480,7 +1480,7 @@ __device__ void EpCombineAsyncLLSendTransfer_body(EpDispatchCombineArgs args,
         const int first = qpId * chunk;
         const int count = min(chunk, static_cast<int>(tokenNum) - first);
         if (count <= 0) break;
-        EpInterNodePut(
+        EpInterNodePut<false>(
             comm, args.reg(args.offCombineInp), remoteBase + static_cast<size_t>(first) * rowBytes,
             args.reg(args.offCombineStaging), localBase + static_cast<size_t>(first) * rowBytes,
             static_cast<size_t>(count) * rowBytes, destPe, qpId);
@@ -1555,8 +1555,8 @@ __device__ void EpCombineAsyncLLRecvTransfer_body(EpDispatchCombineArgs args,
       // times and holds N -- precisely the epoch the wait below compares against.
       // ccoGda offers only an add at an arbitrary window offset, and here that is
       // enough rather than a compromise.
-      EpInterNodeAtomicAdd(comm, args.reg(args.offCrossDeviceBarrier), myPe * sizeof(uint64_t),
-                           1ull, destPe);
+      EpInterNodeAtomicAdd<false>(comm, args.reg(args.offCrossDeviceBarrier),
+                                  myPe * sizeof(uint64_t), 1ull, destPe);
     }
   }
 

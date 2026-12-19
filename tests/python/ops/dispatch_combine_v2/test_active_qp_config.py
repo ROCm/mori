@@ -279,9 +279,8 @@ def build(monkeypatch, cfg):
     op._selectable_active_qps = tuple(cfg.active_qp_counts or ())
     op._active_qps_override = None
     op._multi_processor_count = 80
-    op._schedule = tuning.resolve_schedule(cfg)
-    op._ll_schedule = tuning.resolve_ll_schedule(cfg)
-    rows = op._schedule + op._ll_schedule
+    op._set_bands(tuning.resolve_band_schedules(cfg))
+    rows = op._band_rows()
     op._dispatch_specs = tuple(dict.fromkeys(e.dispatch for e in rows))
     op._combine_specs = tuple(dict.fromkeys(e.combine for e in rows))
     op._plans = []
@@ -363,8 +362,9 @@ def split_op(low_latency):
     op.cfg = config(gpu_per_node=16, low_latency=low_latency)
     op._ll128_split = {"max_tok": 64}
     spec = tuning.KernelConfig("intra", 64, 16)
-    op._schedule = (tuning.ScheduleEntry(None, spec, spec),)
-    op._ll_schedule = ()
+    op._set_bands(
+        (tuning.ScheduleBand(None, None, (tuning.ScheduleEntry(None, spec, spec),)),)
+    )
     return op
 
 

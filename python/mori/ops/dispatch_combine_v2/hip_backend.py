@@ -83,6 +83,7 @@ from .internode_regions import (
     asyncll_seg_layout,
     asyncll_seg_words,
     internode_regions,
+    kiwi_regions,
 )
 from .symm_arena import SymmArena
 from .v2_sdma_regions import v2sdma_regions, v2sdma_words
@@ -93,7 +94,7 @@ logger = logging.getLogger(__name__)
 def _check_ranks_agree(cfg, remedy=None, **settings):
     """Raise when ranks disagree on op-wide settings their kernels must share.
 
-    Every rank must agree on MORI_EP_DISABLE_RDMA_ATOMICS, and atomic-free ops
+    Every rank must agree on MORI_EP_DISABLE_RDMA_ATOMICS and MORI_EP_TRANSPORT, and atomic-free ops
     also on the drained QP count, which their dispatch pieces and combine
     barrier slots follow; a rank that differs reads a piece before it lands or
     waits on the wrong slot. Checked through torch.distributed when its default
@@ -115,7 +116,7 @@ def _check_ranks_agree(cfg, remedy=None, **settings):
             f"{dist.get_rank()}); differing ranks: {differ}. "
             + (
                 remedy
-                or "Set MORI_EP_DISABLE_RDMA_ATOMICS, the tuning table, "
+                or "Set MORI_EP_DISABLE_RDMA_ATOMICS, MORI_EP_TRANSPORT, the tuning table, "
                 "active_qp_counts and MORI_EP_*_GEOM the same on every rank."
             )
         )
@@ -589,6 +590,15 @@ def _rdma_atomics_disabled():
     return value.lower() not in ("", "0", "false", "off", "no")
 
 
+def _ep_transport_is_proxy():
+    """MORI_EP_TRANSPORT: "gda" (the default) or "proxy", the cross-node transport of the v2 /
+    v2_ll kernels (kConfig.proxyTransport)."""
+    value = os.environ.get("MORI_EP_TRANSPORT", "gda").strip().lower() or "gda"
+    if value not in ("gda", "proxy"):
+        raise ValueError(f"MORI_EP_TRANSPORT={value!r}: expected 'gda' or 'proxy'")
+    return value == "proxy"
+
+
 def _relaxed_ordering_enabled():
     """MORI_IB_ENABLE_RELAXED_ORDERING as rdma.cpp reads it: exactly the value 1."""
     try:
@@ -636,6 +646,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         ).multi_processor_count
         # Compiled into the v2 / v2_ll plans (kConfig.noRdmaAtomics).
         self._no_rdma_atomics = _rdma_atomics_disabled()
+        # Compiled into the v2 / v2_ll plans (kConfig.proxyTransport); the DevComm gets the queues.
+        self._proxy_transport = _ep_transport_is_proxy()
         # Whether cco allocated its windows uncached, so a combine relay's staging stores bypass
         # L2 (kConfig.windowUncached); the kernel also requires gfx942/gfx950 for that.
         from mori.cco import cco as _cco
@@ -684,13 +696,12 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 cfg.schedule = tuple(
                     (e, db, dw, comb_b, comb_w) for (e, db, dw, _, _) in cfg.schedule
                 )
-        self._schedule = tuning.resolve_schedule(
-            cfg, cu_count=self._multi_processor_count
+        self._set_bands(
+            tuning.resolve_band_schedules(cfg, cu_count=self._schedule_cus(cfg))
         )
-        self._ll_schedule = tuning.resolve_ll_schedule(
-            cfg, cu_count=self._multi_processor_count
-        )
-        rows = self._schedule + self._ll_schedule
+        # Every band's rows, the v2_ll band included: the band list replaces the
+        # separate _ll_schedule main keeps.
+        rows = self._band_rows()
         if (
             cfg.rank == 0
             and not cfg.async_ll
@@ -742,6 +753,41 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # call.
         torch.cuda.synchronize(dev)
         comm.barrier()
+        if self._is_kiwi(cfg):
+            try:
+                self._kiwi_probe(cfg)
+            except BaseException:
+                self._close_backend()
+                self.arena.close()
+                raise
+
+    def _is_kiwi(self, cfg=None):
+        cfg = cfg or self.cfg
+        return cfg.is_internode and getattr(cfg, "internode_kernel", None) == "kiwi"
+
+    def _schedule_cus(self, cfg):
+        """The CU count schedules are capped to. Kiwi's kernels wait on a grid
+        barrier, so its grid must fit the CUs this process may actually use."""
+        mp = self._multi_processor_count
+        if not self._is_kiwi(cfg):
+            return mp
+        usable = _hsa_cu_mask_cus(self._device_index, mp)
+        return usable if usable is not None and 0 < usable < mp else mp
+
+    def _kiwi_queue_count(self):
+        """SPSC queues a kiwi op needs: wavefront w of block b pushes to queue
+        b * KIWI_WARP_PER_BLOCK + w, over the widest grid a launch up to the capacity
+        selects. 0 otherwise."""
+        if not self._is_kiwi():
+            return 0
+        specs = [
+            spec
+            for row in self._reachable_schedule(self.cfg)
+            for spec in (row.dispatch, row.combine)
+            if spec.family == "kiwi"
+        ]
+        blocks = max(spec.block_num for spec in specs)
+        return blocks * tuning.KIWI_WARP_PER_BLOCK
 
     def _bf16_push_layout(self, cfg):
         if (
@@ -793,7 +839,12 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # communicator, not off the window -- which is why the test is not just
         # is_internode.
         self._dev_comm = (
-            self._make_dev_comm(cfg, comm)
+            self._make_dev_comm(
+                cfg,
+                comm,
+                proxy=self._proxy_transport and cfg.is_internode,
+                kiwi_queues=self._kiwi_queue_count(),
+            )
             if (cfg.is_internode or cfg.async_ll)
             else None
         )
@@ -885,7 +936,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     # in a backend of its own.
 
     @staticmethod
-    def _make_dev_comm(cfg, comm):
+    def _make_dev_comm(cfg, comm, proxy=False, kiwi_queues=0):
         """The communicator the internode kernels take by value.
 
         Two requirements the defaults do not meet, made here so no caller has to
@@ -898,6 +949,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
           them (its active count, KernelConfig.active_qps); the count stored in
           the DevComm stays the allocation because it is also the endpoint-array
           stride for world-rank addressing.
+
+        With proxy=True (MORI_EP_TRANSPORT=proxy) it carries one MPSC proxy queue per QP context
+        over the same RAIL peer set instead of the GDA QPs: the kernels push to queue qpId where
+        they would post on QP qpId. Proxy threads and QPs keep cco's defaults.
         """
         from mori.cco import cco as _cco
         from mori.cco.communicator import DevCommHandle
@@ -918,6 +973,26 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             # succeeds; no data moves), so confirm the fabric with an ib_write_bw
             # between two DIFFERENT rails before trusting a multi-node run.
             requirements.gda_connection_type = _cco.GDA_CONNECTION_CROSSNODE
+        if proxy:
+            # The proxy QPs carry every cross-node op, so the DevComm needs no GDA QPs, nor their
+            # GPU-mapped rings (which some platforms cannot create).
+            requirements.proxy_connection_type = _cco.GDA_CONNECTION_RAIL
+            requirements.gda_connection_type = _cco.GDA_CONNECTION_NONE
+            requirements.proxy_mpsc_queue_count = max(1, cfg.num_qp_per_pe)
+        if kiwi_queues:
+            # Kiwi sends every cross-node row through ccoProxy, rank to rank, so it
+            # needs a QP to every cross-node peer (CROSSNODE, as AsyncLL) and no GDA
+            # QPs at all. One SPSC queue per wavefront of its widest grid: a queue
+            # has exactly one producer, so none is shared. A wavefront pushes at
+            # most topk ops per token, so small rings keep the pool's footprint down.
+            # Four host threads drain them (queue q on thread q % 4), as kiwi's own
+            # op does; one thread serialised every cross-node put.
+            requirements.gda_connection_type = _cco.GDA_CONNECTION_NONE
+            requirements.proxy_connection_type = _cco.GDA_CONNECTION_CROSSNODE
+            requirements.proxy_spsc_queue_count = kiwi_queues
+            requirements.proxy_mpsc_queue_count = 0
+            requirements.proxy_queue_capacity = 256
+            requirements.proxy_thread_count = 4
         if cfg.async_ll and cfg.async_ll_transport == "sdma":
             # One SDMA queue per peer. The transfer kernels run one issuing warp
             # per destination and the queue is picked as (destPe + the op's
@@ -1043,7 +1118,14 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             ),
             **i32,
         )
-        self.dest_pe_counter = torch.zeros(world_size, **i32) if cfg.async_ll else None
+        if cfg.async_ll:
+            self.dest_pe_counter = torch.zeros(world_size, **i32)
+        elif self._is_kiwi(cfg):
+            # Kiwi's per-destination slot allocators, then the receive prefix and
+            # its total (ep_kiwi_kernel.hpp).
+            self.dest_pe_counter = torch.zeros(2 * world_size + 1, **i32)
+        else:
+            self.dest_pe_counter = None
         self.block_flag_counter = torch.zeros(n_nodes, **i32)
         # AsyncLL only: recv slot -> the send-buffer slot it arrived in, written by
         # dispatch's RecvCopy and read by combine's SendCopy. One entry per slot
@@ -1085,6 +1167,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             plan.bind(**static_args)
 
     def _internode_unsupported(self, cfg) -> tuple[str, ...]:
+        if cfg.internode_kernel == "kiwi":
+            return self._kiwi_unsupported(cfg)
         bad = []
         # Checked HERE rather than where the plans are built: _build_internode_kernels
         # runs after the arena and the device communicator are taken, and its caller
@@ -1148,6 +1232,60 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 f"num_experts_per_token ({cfg.num_experts_per_token}) must be at "
                 f"least the node count ({cfg.nodes}): the combine fold indexes "
                 "its topk-wide shared pointer arrays by node"
+            )
+        return tuple(bad)
+
+    def _kiwi_unsupported(self, cfg) -> tuple[str, ...]:
+        """Kiwi's range (internode_kernel="kiwi"). The C++ gate (MakeEpKiwiCfg)
+        repeats the shape checks; these come first so nothing is allocated."""
+        bad = []
+        if self._arch not in ("gfx942", "gfx950"):
+            bad.append(f"internode_kernel='kiwi' on {self._arch} (gfx942/gfx950 only)")
+        dtypes = {k: v for k, v in self._INTERNODE_DTYPE.items() if v != "fp4"}
+        if cfg.dispatch_dtype not in dtypes:
+            bad.append(
+                f"dispatch dtype {cfg.dispatch_dtype} has no kiwi kernel "
+                f"(have {', '.join(dtypes.values())})"
+            )
+        if cfg.combine_dtype is not torch.bfloat16:
+            bad.append(f"combine dtype {cfg.combine_dtype} (kiwi combines bf16 only)")
+        if _relaxed_ordering_enabled():
+            bad.append(
+                "MORI_IB_ENABLE_RELAXED_ORDERING=1 (kiwi's readiness flag is a WRITE "
+                "behind its row on the same QP, which relaxed ordering may land first)"
+            )
+        worst = cfg.world_size * cfg.max_num_inp_token_per_rank
+        if cfg.effective_max_recv < worst:
+            bad.append(
+                f"max_total_recv_tokens below world_size * max_num_inp_token_per_rank "
+                f"({cfg.effective_max_recv} < {worst}); kiwi does not drop tokens"
+            )
+        if cfg.active_qp_counts or cfg.active_qps:
+            bad.append(
+                "active_qps / active_qp_counts (kiwi sends on one proxy QP per peer)"
+            )
+        if cfg.is_scatter:
+            bad.append("combine_mode='scatter' (the kiwi combine gathers)")
+        if cfg.enable_std_moe:
+            bad.append("enable_std_moe (not implemented on the kiwi path)")
+        if cfg.quant_type != "none":
+            bad.append(f"quant_type={cfg.quant_type!r} (kiwi is unquantised)")
+        if cfg.num_experts_per_token > tuning.KIWI_MAX_TOPK:
+            bad.append(
+                f"num_experts_per_token={cfg.num_experts_per_token} "
+                f"(kiwi supports at most {tuning.KIWI_MAX_TOPK})"
+            )
+        if cfg.world_size > tuning.KIWI_MAX_WORLD_SIZE:
+            bad.append(
+                f"world_size={cfg.world_size} (kiwi supports at most "
+                f"{tuning.KIWI_MAX_WORLD_SIZE})"
+            )
+        if (cfg.scale_dim * cfg.scale_type_size) % 4:
+            bad.append("a per-token scale row that is not a whole number of dwords")
+        if (cfg.hidden_dim * cfg.max_token_type_size) % 16:
+            bad.append(
+                "hidden_dim * max_token_type_size not a multiple of 16 B (kiwi's "
+                "slot fields follow the hidden payload)"
             )
         return tuple(bad)
 
@@ -1266,6 +1404,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         if cfg.async_ll:
             # Same names, per-rank send extents. See asyncll_regions.
             return asyncll_regions(cfg)
+        if cfg.is_internode and cfg.internode_kernel == "kiwi":
+            return kiwi_regions(cfg)
         if cfg.is_internode:
             # Sized exactly, region by region. v1 sizes its arena with a 256 MB
             # slack term on a rough estimate; this is the exact sum, which is both
@@ -1330,6 +1470,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             bad.append(
                 "MORI_EP_DISABLE_RDMA_ATOMICS (cross-node AsyncLL signals with RDMA "
                 "atomics; use v2 / v2_ll)"
+            )
+        if cfg.nodes > 1 and getattr(self, "_proxy_transport", False):
+            bad.append(
+                "MORI_EP_TRANSPORT=proxy (cross-node AsyncLL posts with ccoGda; use v2 / v2_ll)"
             )
         if cfg.nodes > 1 and cfg.async_ll_transport == "lsa":
             bad.append(
@@ -1632,6 +1776,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             numQpPerPe=active_qps,
             numQpToDrain=num_qp_to_drain,
             noRdmaAtomics=getattr(self, "_no_rdma_atomics", False),
+            proxyTransport=getattr(self, "_proxy_transport", False),
             windowUncached=getattr(self, "_window_uncached", False),
             quantType=(
                 cfg.quant_type.replace("_", "").lower()
@@ -1693,6 +1838,17 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 if arena.has("inter_combine_staging")
                 else 0
             ),
+            # Kiwi's own regions (kiwi_regions); absent from the other families.
+            **{
+                field: offset(name) if arena.has(name) else 0
+                for field, name in (
+                    ("offKiwiSend", "kiwi_send"),
+                    ("offKiwiRecv", "kiwi_recv"),
+                    ("offKiwiCombRecv", "kiwi_comb_recv"),
+                    ("offKiwiFlags", "kiwi_flags"),
+                    ("offKiwiCells", "kiwi_cells"),
+                )
+            },
             rank=self.cfg.rank,
             lsaBase=self.lsa_base,
             sdmaQueueOffset=self._sdma_queue_offset,
@@ -1862,6 +2018,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         request["mpCount"] = self._multi_processor_count
         # AsyncLL has no write-signalling variant; cross-node ones are refused in the gate.
         request["noRdmaAtomics"] = False
+        request["proxyTransport"] = False
         request["asyncLlMode"] = self._asyncll_mode
         request["asyncLlFusedRecvCtas"] = self._asyncll_fused_ctas
         return request
@@ -2038,12 +2195,21 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
         return run
 
+    def _set_bands(self, bands):
+        """Install the per-family schedules; ``_schedule`` is the open-ended band's."""
+        self._bands = tuple(bands)
+        self._schedule = self._bands[-1].rows
+
+    def _band_rows(self):
+        """Every band's rows, the open-ended band first."""
+        return tuple(row for band in reversed(self._bands) for row in band.rows)
+
     def _reachable_schedule(self, cfg):
         """Schedule rows a launch can select: those starting below the capacity."""
         rows = []
-        for schedule in (self._schedule, self._ll_schedule):
+        for band in reversed(self._bands):
             lower = 0
-            for row in schedule:
+            for row in band.rows:
                 if lower >= cfg.max_num_inp_token_per_rank:
                     break
                 rows.append(row)
@@ -2165,8 +2331,144 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         first = asyncll_seg_words(self.cfg.world_size)["counts"]
         return self._seg_words_view("seg_counts", first, self.cfg.world_size)
 
+    def _build_kiwi_kernels(self, cfg) -> KernelSet:
+        """One plan per (phase, block count) and the probe. Kiwi's request is the
+        internode one; MakeEpKiwiCfg pins every field kiwi does not read."""
+        from mori.jit.v2 import plan_api
+
+        _check_ranks_agree(cfg, kiwi_blocks=self._kiwi_queue_count())
+        kernels = {"dispatch": {}, "combine": {}}
+        for phase, dtype, specs in (
+            ("dispatch", cfg.dispatch_dtype, self._dispatch_specs),
+            ("combine", cfg.combine_dtype, self._combine_specs),
+        ):
+            for spec in specs:
+                plan = cb.kiwi_plan(phase)(
+                    **self._kiwi_request(cfg, dtype, spec.block_num)
+                )
+                self._plans.append(plan)
+                kernels[phase][spec] = self._wrap_kiwi(
+                    phase, plan_api.make_launch_group([plan])
+                )
+        probe = cb.kiwi_plan("probe")(**self._kiwi_request(cfg, cfg.dispatch_dtype, 1))
+        self._plans.append(probe)
+        self._kiwi_probe_group = plan_api.make_launch_group([probe])
+        self._kiwi_next = "dispatch"
+        return KernelSet(
+            dispatch=kernels["dispatch"],
+            combine=kernels["combine"],
+            dispatch_replay=None,
+            stages_in_kernel=True,
+            capabilities=frozenset({"gather", "scales", "internode"}),
+        )
+
+    def _kiwi_request(self, cfg, dtype, block_num):
+        return self._internode_request(
+            cfg,
+            self._INTERNODE_DTYPE[dtype],
+            block_num,
+            tuning.KIWI_WARP_PER_BLOCK,
+            0,
+            1,
+            0,
+        )
+
+    def _kiwi_order(self, call):
+        """Kiwi's slots and counts are per round: a dispatch's rows are only safe
+        to overwrite once the combine after it has run on every rank (D7)."""
+        if call != self._kiwi_next:
+            raise RuntimeError(
+                f"internode_kernel='kiwi' expected {self._kiwi_next}() next, got "
+                f"{call}(): every dispatch must be followed by exactly one combine. "
+                "Call reset() (collectively) to start over"
+            )
+        self._kiwi_next = "combine" if call == "dispatch" else "dispatch"
+
+    def _wrap_kiwi(self, phase, group):
+        def run(*, input, num_tokens, dest_map, **kwargs):
+            if phase == "dispatch":
+                weights, indices = kwargs.get("weights"), kwargs.get("indices")
+                if weights is None:
+                    raise ValueError(
+                        "internode_kernel='kiwi' dispatch needs weights: they travel in "
+                        "every row"
+                    )
+                self._kiwi_order("dispatch")
+                self._internode_indices = indices
+                weights_ptr = weights.data_ptr()
+                scales = kwargs.get("scales")
+                extra = dict(
+                    tokenIndices=indices.data_ptr(),
+                    scalesBuf=0 if scales is None else scales.data_ptr(),
+                )
+            else:
+                if kwargs.get("want_weights", False):
+                    raise ValueError(
+                        "combine(weights=...) on internode_kernel='kiwi' (its combine "
+                        "returns the unweighted sum and folds no weights)"
+                    )
+                self._kiwi_order("combine")
+                weights_ptr = 0
+                extra = dict(totalRecvTokenNum=kwargs["total_recv"].data_ptr())
+            group.launch(
+                _raw_stream(self._device_index),
+                curRankNumToken=num_tokens,
+                dispDestTokIdMap=dest_map.data_ptr(),
+                inpTokenBuf=input.data_ptr(),
+                weightsBuf=weights_ptr,
+                **extra,
+            )
+
+        return run
+
+    def _kiwi_probe(self, cfg):
+        """Every cross-node peer reachable over the proxy (D4): one write each way,
+        bounded. Run after every rank zeroed its arena; failure on any rank fails
+        construction on all of them that can see it."""
+        self.total_recv.fill_(-1)
+        self._kiwi_probe_group.launch(
+            _raw_stream(self._device_index),
+            curRankNumToken=0,
+            dispDestTokIdMap=0,
+            tokenIndices=0,
+            inpTokenBuf=0,
+            weightsBuf=0,
+            scalesBuf=0,
+        )
+        torch.cuda.synchronize(self.dev)
+        rc = int(self.total_recv.item())
+        self.total_recv.zero_()
+        results = {cfg.rank: rc}
+        import torch.distributed as dist
+
+        if (
+            dist.is_available()
+            and dist.is_initialized()
+            and dist.get_world_size() == cfg.world_size
+        ):
+            gathered = [None] * cfg.world_size
+            dist.all_gather_object(gathered, rc)
+            results = dict(enumerate(gathered))
+        failed = {rank: r for rank, r in results.items() if r != 0}
+        if failed:
+            why = {
+                -1: "the probe did not run",
+                1: "a proxy flush timed out",
+                2: "the device communicator failed",
+                3: "a peer's write never arrived",
+            }
+            raise RuntimeError(
+                "internode_kernel='kiwi': cross-node proxy probe failed on ranks "
+                + ", ".join(f"{r} ({why.get(c, c)})" for r, c in sorted(failed.items()))
+                + ". Kiwi talks to every cross-node peer (CROSSNODE); on a rail-only "
+                "fabric use internode_kernel='v2' or 'v2_ll'"
+            )
+
     def _build_internode_kernels(self, cfg) -> KernelSet:
         from mori.jit.v2 import plan_api
+
+        if self._is_kiwi(cfg):
+            return self._build_kiwi_kernels(cfg)
 
         # set_active_qps() swaps the count of whatever spec a bucket picks, so
         # each selectable count is built for every spec.
@@ -2199,7 +2501,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             ]
             + list(self._selectable_active_qps)
         )
-        shared = {"no_rdma_atomics": bool(getattr(self, "_no_rdma_atomics", False))}
+        shared = {
+            "no_rdma_atomics": bool(getattr(self, "_no_rdma_atomics", False)),
+            "proxy_transport": bool(getattr(self, "_proxy_transport", False)),
+        }
         if shared["no_rdma_atomics"]:
             shared["num_qp_to_drain"] = num_qp_to_drain
         _check_ranks_agree(cfg, **shared)
@@ -2277,11 +2582,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         run with resolve_active_qps(cfg). A set_active_qps() override replaces
         both phases' active count.
         """
-        schedule = self._schedule
-        if self._ll_schedule:
-            family = tuning.internode_kernel_family(self.cfg, max_tokens=max_tokens)
-            if family == "v2_ll":
-                schedule = self._ll_schedule
+        schedule = tuning.band_for(self._bands, max_tokens).rows
         selected = tuning.pick_bucket(schedule, num_tokens)
         override = getattr(self, "_active_qps_override", None)
         if override is None:
@@ -2316,9 +2617,12 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             snapshot and self.cfg.quant_type in _PUSH_QUANT_TYPES
         ):
             return split["max_tok"]
-        if getattr(self, "_ll_schedule", ()):
-            return self.cfg.internode_auto_ll_max_tokens
-        return None
+        ceilings = [
+            band.max_tokens
+            for band in getattr(self, "_bands", ())
+            if band.max_tokens is not None
+        ]
+        return max(ceilings) if ceilings else None
 
     def _wrap_internode(self, phase, group, zero_copy=None):
         """One ABI crossing for the whole pass sequence.
@@ -3226,6 +3530,11 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         return kernels
 
     def reset(self):
+        # Kiwi's combine does not wait for the other ranks' barrier posts, so one may
+        # still be in flight and land after the zero below. Its epoch is the current
+        # one at most, so keeping the epoch and seeding every barrier cell with it
+        # makes that late write a no-op.
+        epoch = int(self.cross_device_flag.item()) if self._is_kiwi() else 0
         super().reset()
         self._recv.zero_()
         if self._ll_recv is not None:
@@ -3233,6 +3542,19 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # The arena zero above also cleared the segment error counters, so the
         # segment_error_flags() baseline restarts with them.
         self._seg_error_base = (0, 0)
+        # Kiwi's counts and flags were all just zeroed with the arena.
+        if self._is_kiwi():
+            self._kiwi_next = "dispatch"
+            if epoch:
+                w = self.cfg.world_size
+                self.cross_device_flag.fill_(epoch)
+                from_gpu_ptr(
+                    self.arena.local_ptr("kiwi_cells") + 16 * w, (w,), torch.int64
+                ).fill_(epoch)
+                torch.cuda.synchronize()
+                comm = getattr(self, "comm", None)
+                if comm is not None:
+                    comm.barrier()
         # ... and the bases a v2_sdma replay would reuse: none before a fresh dispatch.
         if self._v2sdma:
             self._v2sdma_round += 1
@@ -3443,6 +3765,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         """
         if not self.cfg.is_internode:
             raise ValueError("active_qps requires the internode HIP backend")
+        if self._is_kiwi():
+            raise ValueError(
+                "set_active_qps on internode_kernel='kiwi' (one proxy QP per peer)"
+            )
         if active_qps is not None and (
             type(active_qps) is not int or active_qps not in self._selectable_active_qps
         ):

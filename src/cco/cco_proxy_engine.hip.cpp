@@ -30,7 +30,8 @@
 // The QPs share the window MRs' PD, so kernel-resolved lkeys/rkeys are valid as-is.
 //
 // The k-th WR on a QP has wr_id k; RC completes in order, so a CQE for k retires
-// every WR <= k. Every WR is signaled.
+// every WR <= k. Only the last WR of each posted chain is signaled; a failed WR
+// still completes with an error CQE.
 //
 // A FLUSH posts its queue's pending WRs and retires in FIFO order (flushDone[q] += 1)
 // once that queue's last WR to every peer has completed (GPU side: ccoProxy::flushPush
@@ -38,6 +39,10 @@
 //
 // The first error fails the engine for good (Raise); workers then drain and drop
 // (EnterFailed).
+//
+// ccoProxyOpActiveQueues narrows the SPSC queues a worker polls to a prefix of the
+// pool. Growing it takes effect at once; shrinking waits until the retiring queues
+// this worker owns are drained, so no earlier message is stranded.
 
 // cco headers first: core/utils.hpp (pulled in by the application headers)
 // defines a `warpSize` macro that would break cco.hpp's impl::warpSize().
@@ -95,6 +100,19 @@ struct ProxyErrorState {
   std::atomic<uint64_t> suppressed{0};
 };
 
+// The SPSC prefix [0, count) launches push to, shared by an engine's workers. The
+// generation changes only with the count, so republishing the same count cannot
+// cancel a shrink in progress.
+struct ActiveQueueRequest {
+  std::atomic<uint64_t> value{0};  // generation << 32 | count
+
+  static uint64_t Pack(uint32_t count, uint32_t generation) {
+    return (static_cast<uint64_t>(generation) << 32) | count;
+  }
+  static uint32_t Count(uint64_t v) { return static_cast<uint32_t>(v); }
+  static uint32_t Generation(uint64_t v) { return static_cast<uint32_t>(v >> 32); }
+};
+
 ccoDevCommError MakeError(int code, int peer, int queue, int op) {
   ccoDevCommError e{};
   e.code = code;
@@ -121,6 +139,11 @@ const char* OpName(const ccoDevCommError& e) {
         return "put value";
       case ccoProxyOpPutValueSignal:
         return "put value+signal";
+      case ccoProxyOpActiveQueues:
+        return "active queues";
+      case ccoProxyOpPutMulticast4:
+      case ccoProxyOpPutMulticast8:
+        return "put multicast";
       default:
         return nullptr;
     }
@@ -309,7 +332,8 @@ struct OwnedQueue {
   uint64_t flushed{0};                    // FLUSHes retired (*flushDone without the failed bit)
   std::vector<uint64_t> lastSeq;          // [worldSize] seq of the last WR on its QP to the peer
   std::deque<PendingFlush> pending;
-  bool broken{false};  // corrupted ring: never read again
+  bool inFlushList{false};  // in its worker's flushQueues_
+  bool broken{false};       // corrupted ring: never read again
 };
 
 // What a WR targeted, kept for error reports.
@@ -361,6 +385,10 @@ class ProxyWorker {
 
   void Start(int cpu, const std::atomic<bool>* stop) {
     stop_ = stop;
+    ownedSpsc_ = static_cast<size_t>(
+        std::count_if(queues.begin(), queues.end(),
+                      [this](const OwnedQueue* oq) { return oq->index < numSpsc; }));
+    polling_ = shrinkTo_ = numSpsc;
     for (int peer = 0; peer < worldSize_; peer++) {
       if (!Qp(peer, 0).active) continue;
       activePeers_.push_back(peer);
@@ -404,12 +432,17 @@ class ProxyWorker {
     Register(ctx, ccoProxyOpFlush, &ProxyWorker::OnFlush);
     Register(ctx, ccoProxyOpPutValue, &ProxyWorker::OnPutValue);
     Register(ctx, ccoProxyOpPutValueSignal, &ProxyWorker::OnPutValueSignal);
-    static_assert(ccoProxyOpCount == 6, "register every ccoProxyOp");
+    Register(ctx, ccoProxyOpActiveQueues, &ProxyWorker::OnActiveQueues);
+    Register(ctx, ccoProxyOpPutMulticast4, &ProxyWorker::OnPutMulticast<4>);
+    Register(ctx, ccoProxyOpPutMulticast8, &ProxyWorker::OnPutMulticast<8>);
+    static_assert(ccoProxyOpCount == 9, "register every ccoProxyOp");
   }
 
   std::vector<ProxyQp> qps;  // [worldSize * qpsPerPeer] by (peer, slot); active for masked peers
-  std::vector<OwnedQueue*> queues;  // queues this thread consumes (AddQueue)
-  uint64_t scratchAddr{0};          // 8-byte host slot for atomic fetch results (discarded)
+  std::vector<OwnedQueue*> queues;             // queues this thread consumes (AddQueue), by index
+  int numSpsc{0};                              // the engine's SPSC pool size
+  ActiveQueueRequest* activeRequest{nullptr};  // the engine's
+  uint64_t scratchAddr{0};  // 8-byte host slot for atomic fetch results (discarded)
   uint32_t scratchLkey{0};
 
  private:
@@ -433,17 +466,25 @@ class ProxyWorker {
   void Run() {
     for (;;) {
       if (!failed_ && ErrorPublished()) EnterFailed();
+      ObserveActiveQueues();
       size_t popped = 0;
-      for (OwnedQueue* oq : queues) {
+      for (size_t i = 0; i < queues.size(); i++) {
+        OwnedQueue* oq = queues[i];
+        if (i < ownedSpsc_ && oq->index >= polling_) {
+          i = ownedSpsc_ - 1;  // owned SPSC queues come first, by index
+          continue;
+        }
         if (oq->broken || !oq->queue->Ready()) continue;
         cur_ = oq;
         popped += Progress(*oq);
       }
+      if (shrinkTo_ < polling_) TryCommitShrink();
       bool inFlight = false;
       bool flushPending = false;
       if (!failed_) {
         PostAndPollAll(&inFlight);
-        for (OwnedQueue* oq : queues) flushPending = flushPending || !oq->pending.empty();
+        DropIdleFlushQueues();
+        flushPending = !flushQueues_.empty();
       }
       if (popped == 0) {
         // Stop only once drained: nothing waiting and, unless failed, every WR
@@ -462,6 +503,50 @@ class ProxyWorker {
       if (!oq->broken && oq->queue->Ready()) return true;
     }
     return false;
+  }
+
+  // Follows the engine's active-queue request: a grow at once, a shrink only once
+  // TryCommitShrink sees the retiring queues drained. Once failed, polls every
+  // queue so no producer wedges.
+  void ObserveActiveQueues() {
+    if (numSpsc == 0) return;
+    if (failed_) {
+      polling_ = shrinkTo_ = numSpsc;
+      return;
+    }
+    const uint64_t v = activeRequest->value.load(std::memory_order_relaxed);
+    const int count = static_cast<int>(ActiveQueueRequest::Count(v));
+    if (count >= polling_) {
+      polling_ = shrinkTo_ = count;
+      shrinkGeneration_ = ActiveQueueRequest::Generation(v);
+    } else if (count != shrinkTo_ || ActiveQueueRequest::Generation(v) != shrinkGeneration_) {
+      shrinkTo_ = count;
+      shrinkGeneration_ = ActiveQueueRequest::Generation(v);
+    }
+  }
+
+  // Commits the shrink once no owned queue in [shrinkTo_, polling_) has a message,
+  // unless a newer request arrived meanwhile.
+  void TryCommitShrink() {
+    for (size_t i = 0; i < ownedSpsc_; i++) {
+      const OwnedQueue* oq = queues[i];
+      if (oq->index < shrinkTo_) continue;
+      if (oq->index >= polling_) break;
+      if (!oq->broken && oq->queue->Ready()) return;
+    }
+    const uint64_t v = activeRequest->value.load(std::memory_order_relaxed);
+    if (ActiveQueueRequest::Generation(v) == shrinkGeneration_) polling_ = shrinkTo_;
+  }
+
+  // Removes queues whose FLUSHes have all retired from flushQueues_.
+  void DropIdleFlushQueues() {
+    auto idle = [](OwnedQueue* oq) {
+      if (!oq->pending.empty()) return false;
+      oq->inFlushList = false;
+      return true;
+    };
+    flushQueues_.erase(std::remove_if(flushQueues_.begin(), flushQueues_.end(), idle),
+                       flushQueues_.end());
   }
 
   // Runs up to kPopBatch of oq's callbacks; nonzero if it made progress.
@@ -524,7 +609,11 @@ class ProxyWorker {
       qps[i].sges.clear();
       qps[i].inl.clear();
     }
-    for (OwnedQueue* oq : queues) oq->pending.clear();
+    for (OwnedQueue* oq : queues) {
+      oq->pending.clear();
+      oq->inFlushList = false;
+    }
+    flushQueues_.clear();
     Poison();
   }
 
@@ -615,6 +704,43 @@ class ProxyWorker {
     cur_->lastSeq[d.put.peer] = AddSignal(*qp, d.signal);
   }
 
+  template <int N>
+  void OnPutMulticast(const impl::ccoProxyPutMulticastDesc<N>& d) {
+    constexpr ccoProxyOp op = N == 4 ? ccoProxyOpPutMulticast4 : ccoProxyOpPutMulticast8;
+    if (failed_) return;
+    if (d.count == 0 || d.count > N) {
+      Raise(
+          MakeError(CCO_PROXY_ERR_BAD_REQUEST, -1, cur_->index, op),
+          "multicast count " + std::to_string(d.count) + " outside [1, " + std::to_string(N) + "]");
+      return;
+    }
+    for (uint32_t i = 0; i < d.count; ++i) {
+      const impl::ccoProxyMulticastDest& m = d.dests[i];
+      const impl::ccoProxyPutDesc put{d.laddr, m.raddr, d.lkey, m.rkey, d.bytes, m.peer};
+      const impl::ccoProxySignalDesc signal{m.signalRaddr, d.signalValue, m.rkey, m.peer, 1, 0};
+      ProxyQp* qp = PeerQp(m.peer, op);
+      if (qp == nullptr || !SignalValid(signal, op) || !Reserve(*qp, 2)) return;
+      AddWrite(*qp, put);
+      cur_->lastSeq[m.peer] = AddSignal(*qp, signal);
+    }
+  }
+
+  // Runs even once failed: the prefix only decides which queues are polled.
+  void OnActiveQueues(const impl::ccoProxyActiveQueuesDesc& d) {
+    if (cur_->index >= numSpsc) {
+      Raise(MakeError(CCO_PROXY_ERR_BAD_REQUEST, -1, cur_->index, ccoProxyOpActiveQueues),
+            "active queues pushed on an MPSC queue");
+      return;
+    }
+    const uint32_t count = std::clamp<uint32_t>(d.count, 1, static_cast<uint32_t>(numSpsc));
+    uint64_t v = activeRequest->value.load(std::memory_order_relaxed);
+    do {
+      if (ActiveQueueRequest::Count(v) == count) return;
+    } while (!activeRequest->value.compare_exchange_weak(
+        v, ActiveQueueRequest::Pack(count, ActiveQueueRequest::Generation(v) + 1),
+        std::memory_order_relaxed));
+  }
+
   void OnFlush() {
     if (failed_) return;  // the poisoned flushDone answers it
     OwnedQueue& oq = *cur_;
@@ -626,6 +752,10 @@ class ProxyWorker {
       if (oq.lastSeq[p] > qp.completedSeq) {
         f.waits.emplace_back(static_cast<int>(&qp - qps.data()), oq.lastSeq[p]);
       }
+    }
+    if (!oq.inFlushList) {
+      oq.inFlushList = true;
+      flushQueues_.push_back(&oq);
     }
     oq.pending.push_back(std::move(f));
     RetireFlushes(oq);
@@ -678,7 +808,7 @@ class ProxyWorker {
       }
     }
     if (completed) {
-      for (OwnedQueue* oq : queues) RetireFlushes(*oq);
+      for (OwnedQueue* oq : flushQueues_) RetireFlushes(*oq);
     }
   }
 
@@ -768,8 +898,8 @@ class ProxyWorker {
       }
       wr.sg_list = wr.num_sge ? &qp.sges[i] : nullptr;
       wr.next = (i + 1 < n) ? &qp.wrs[i + 1] : nullptr;
-      wr.send_flags |= IBV_SEND_SIGNALED;
     }
+    qp.wrs[n - 1].send_flags |= IBV_SEND_SIGNALED;
     ibv_send_wr* bad = nullptr;
     const int ret = ibv_post_send(qp.ep.ibvHandle.qp, qp.wrs.data(), &bad);
     if (ret != 0) {
@@ -822,6 +952,11 @@ class ProxyWorker {
   OwnedQueue* cur_{nullptr};                // queue whose callbacks are running
   std::vector<int> activePeers_;            // peers with QPs
   std::vector<int> activeQps_;              // indices in qps of every active QP
+  std::vector<OwnedQueue*> flushQueues_;    // queues with FLUSHes pending (and a few drained)
+  size_t ownedSpsc_{0};                     // queues[0, ownedSpsc_) are SPSC
+  int polling_{0};                          // SPSC queues with index < polling_ are polled
+  int shrinkTo_{0};                         // < polling_ while a shrink waits
+  uint32_t shrinkGeneration_{0};            // request generation of that shrink
   std::thread thread_;
 };
 
@@ -860,6 +995,7 @@ class ccoProxyEngine {
     free(scratch);
     if (flushDone) (void)hipFree(flushDone);
     if (flushTicket) (void)hipFree(flushTicket);
+    if (mpscCredit) (void)hipFree(mpscCredit);
   }
 
   void StopAndJoin() {
@@ -875,11 +1011,13 @@ class ccoProxyEngine {
   std::vector<std::unique_ptr<OwnedQueue>> queues;  // SPSC pool, then MPSC pool
   std::vector<std::unique_ptr<ProxyWorker>> workers;
   ProxyErrorState err;
+  ActiveQueueRequest activeQueues;
   int rank{0};
   void* scratch{nullptr};
   ibv_mr* scratchMr{nullptr};      // on the borrowed PD
   uint64_t* flushDone{nullptr};    // [numSpsc + numMpsc]
   uint64_t* flushTicket{nullptr};  // [numSpsc + numMpsc]
+  uint64_t* mpscCredit{nullptr};   // [numMpsc]
   std::atomic<bool> stop{false};
 };
 
@@ -901,6 +1039,7 @@ ccoProxyEngine* ccoProxyEngineCreate(application::Context* ctx,
   const int numMpsc = config.numMpscQueues;
   const int numQueues = numSpsc + numMpsc;  // ccoDevCommCreate keeps it within int
   const int numThreads = config.numThreads;
+  engine->activeQueues.value.store(ActiveQueueRequest::Pack(numSpsc, 0));
   // QPs per peer of thread t: threadQps[t] = min(config.qpsPerPeer, t's queue
   // count), so no QP lacks a queue. Handle (peer, t, slot) sits at
   // local[peer * qpsPerRank + qpBase[t] + slot]; every rank computes the same
@@ -972,6 +1111,8 @@ ccoProxyEngine* ccoProxyEngineCreate(application::Context* ctx,
                                              &engine->err);
       w->scratchAddr = reinterpret_cast<uint64_t>(engine->scratch) + t * kScratchStride;
       w->scratchLkey = engine->scratchMr->lkey;
+      w->numSpsc = numSpsc;
+      w->activeRequest = &engine->activeQueues;
       engine->workers.push_back(std::move(w));
     }
 
@@ -983,6 +1124,12 @@ ccoProxyEngine* ccoProxyEngineCreate(application::Context* ctx,
         hipMalloc(reinterpret_cast<void**>(&engine->flushTicket), sizeof(uint64_t) * numQueues),
         "hipMalloc");
     HipOrThrow(hipMemset(engine->flushTicket, 0, sizeof(uint64_t) * numQueues), "hipMemset");
+    if (numMpsc > 0) {
+      HipOrThrow(
+          hipMalloc(reinterpret_cast<void**>(&engine->mpscCredit), sizeof(uint64_t) * numMpsc),
+          "hipMalloc");
+      HipOrThrow(hipMemset(engine->mpscCredit, 0, sizeof(uint64_t) * numMpsc), "hipMemset");
+    }
     // The memsets land before any host write to flushDone.
     HipOrThrow(hipStreamSynchronize(nullptr), "hipStreamSynchronize");
 
@@ -1119,6 +1266,7 @@ ccoProxyEngine* ccoProxyEngineCreate(application::Context* ctx,
   out->mpscContext = engine->mpsc ? engine->mpsc->device_context() : nullptr;
   out->flushDone = engine->flushDone;
   out->flushTicket = engine->flushTicket;
+  out->mpscCredit = engine->mpscCredit;
   out->maxPutBytes = static_cast<uint32_t>(maxMsgBytes);  // <= impl::ccoProxyMaxPutBytes
   return engine.release();
 }

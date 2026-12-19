@@ -1967,6 +1967,9 @@ enum ccoProxyOp : uint8_t {
   ccoProxyOpFlush = 3,           // no arguments: flushDone += 1 once satisfied
   ccoProxyOpPutValue = 4,        // ccoProxyPutValueDesc: inline RDMA write
   ccoProxyOpPutValueSignal = 5,  // ccoProxyPutValueSignalDesc: inline RDMA write + signal
+  ccoProxyOpActiveQueues = 6,    // ccoProxyActiveQueuesDesc: SPSC queues polled
+  ccoProxyOpPutMulticast4 = 7,   // ccoProxyPutMulticastDesc<4>: one source to <= 4 peers
+  ccoProxyOpPutMulticast8 = 8,   // ccoProxyPutMulticastDesc<8>: one source to <= 8 peers
   ccoProxyOpCount
 };
 
@@ -2009,12 +2012,42 @@ struct ccoProxyPutValueSignalDesc {
   ccoProxySignalDesc signal;  // signal.peer == put.peer
 };
 
+// The SPSC queues [0, count) a launch may push to; see ccoProxy::setActiveQueues.
+struct ccoProxyActiveQueuesDesc {
+  uint32_t count;
+  uint32_t pad;
+};
+
+// One destination of a multicast put: the data, then an 8-byte inline write of
+// the descriptor's signalValue at signalRaddr, on the same QP.
+struct ccoProxyMulticastDest {
+  uint64_t raddr;        // as ccoProxyPutDesc::raddr
+  uint64_t signalRaddr;  // as ccoProxySignalDesc::raddr (a window signal)
+  uint32_t rkey;         // the peer's rkey of the window holding both
+  uint32_t peer;         // world rank
+};
+
+// The same `bytes` from laddr to each of dests[0, count); see ccoProxy::putMulticast.
+template <int N>
+struct ccoProxyPutMulticastDesc {
+  uint64_t laddr;
+  uint32_t lkey;
+  uint32_t bytes;  // <= maxPutBytes
+  uint64_t signalValue;
+  uint32_t count;  // 1..N
+  uint32_t pad;
+  ccoProxyMulticastDest dests[N];
+};
+
 // Ring lines per descriptor: a 64-byte LL8 line carries 32 payload bytes.
 static_assert(sizeof(ccoProxyPutDesc) == 32, "one ring line");
 static_assert(sizeof(ccoProxySignalDesc) == 32, "one ring line");
 static_assert(sizeof(ccoProxyPutSignalDesc) == 64, "two ring lines");
 static_assert(sizeof(ccoProxyPutValueDesc) == 32, "one ring line");
 static_assert(sizeof(ccoProxyPutValueSignalDesc) == 64, "two ring lines");
+static_assert(sizeof(ccoProxyMulticastDest) == 24, "three descriptor words per destination");
+static_assert(sizeof(ccoProxyPutMulticastDesc<4>) == 128, "four ring lines");
+static_assert(sizeof(ccoProxyPutMulticastDesc<8>) == 224, "seven ring lines");
 
 // Cap on one RDMA write; see ccoProxyContext::maxPutBytes.
 inline constexpr uint64_t ccoProxyMaxPutBytes = 1ull << 30;
@@ -2193,6 +2226,29 @@ struct ccoProxy {
   template <typename Coop = ccoCoopWarp, std::enable_if_t<!std::is_integral_v<Coop>, int> = 0>
   [[nodiscard]] __device__ inline int flush(Coop coop, uint64_t timeoutCycles);
 
+  // SPSC: this launch pushes only to queues [0, count) of the pool, so the proxy
+  // stops polling the rest once their earlier messages are drained, and polls
+  // them again as soon as a later launch asks for more. Queue 0 is always
+  // polled. Call it from the full wavefront that owns queue 0, before that
+  // queue's first op of the launch.
+  __device__ inline void setActiveQueues(uint32_t count) {
+    static_assert(kSpsc, "setActiveQueues: SPSC pools only");
+    checkFullWave();
+    pushRetried([&] {
+      return handle.queue.push_lanes(uint64_t{count}, sizeof(impl::ccoProxyActiveQueuesDesc),
+                                     ccoProxyOpActiveQueues);
+    });
+  }
+
+  // From the full issuing wavefront: each lane with `active` puts the same `bytes`
+  // (<= maxPutBytes) of srcWin + srcOffset to its own peer at dstWin + dstOffset,
+  // then sets `signal` there on the same QP, as put(..., ccoCoopLaneMasked{active}),
+  // but as one descriptor per up to 8 peers. Every active lane passes the same
+  // srcWin, srcOffset, bytes and signal value, and signal.win must be dstWin.
+  __device__ inline void putMulticast(int peer, ccoWindow_t dstWin, size_t dstOffset,
+                                      ccoWindow_t srcWin, size_t srcOffset, uint32_t bytes,
+                                      ccoGda_WindowSignalSet signal, bool active);
+
   // Whether the DevComm has failed (one load).
   __device__ inline bool failed() const {
     return (__hip_atomic_load(flushDone, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) &
@@ -2247,6 +2303,7 @@ struct ccoProxy {
   uint64_t* flushTicket;  // this queue's flush ticket counter (device memory)
   bool dirty;             // SPSC: pushed since the handle was loaded / saved
   bool unflushed;         // pushed since the last completed flush (or construction)
+  uint64_t creditSeen;    // MPSC: the credit last published to comm.proxy.mpscCredit
   typename DeviceContext::DeviceHandle handle;
 
   // ── Coop checks and selection ──
@@ -2396,6 +2453,7 @@ struct ccoProxy {
           return handle.queue.push_reg(desc, static_cast<uint32_t>(op));
         }
       });
+      noteCredit(handle.queue.consumer_index_cached);
       unflushed = true;
     }
   }
@@ -2409,6 +2467,7 @@ struct ccoProxy {
     if constexpr (!kSpsc) {  // SPSC: rejected by checkOpCoop
       __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
       handle.queue.push_active_lanes(desc, bytes, static_cast<uint32_t>(op));
+      noteCredit(handle.queue.divergent_consumer_index_cached);
       unflushed = true;
     }
   }
@@ -2417,6 +2476,23 @@ struct ccoProxy {
   __device__ inline void pushFlush() {
     checkFullWave();
     pushRetried([&] { return handle.queue.push_lanes(0, 0, ccoProxyOpFlush); });
+    noteCredit(handle.queue.consumer_index_cached);
+  }
+
+  // MPSC: a push that refreshed its credit from host memory publishes the new consumer line, so
+  // later handles of this queue start from it instead of re-reading host memory on every push
+  // once the ring has wrapped. Any consumer line read earlier is a safe lower bound. `cached` is
+  // the same on every executing lane.
+  __device__ inline void noteCredit([[maybe_unused]] uint64_t cached) {
+    if constexpr (!kSpsc) {
+      if (cached > creditSeen) {
+        if (impl::proxyFirstLane()) {
+          __hip_atomic_fetch_max(comm.proxy.mpscCredit + queueId, cached, __ATOMIC_RELAXED,
+                                 __HIP_MEMORY_SCOPE_AGENT);
+        }
+        creditSeen = cached;
+      }
+    }
   }
 
   // Retries a full SPSC ring, and drops the op once the DevComm failed. MPSC
@@ -2585,7 +2661,8 @@ __device__ inline ccoProxy<Queue>::ccoProxy(ccoDevComm const& comm_, int queueIn
       ctx(nullptr),
       flushTicket(nullptr),
       dirty(false),
-      unflushed(false) {
+      unflushed(false),
+      creditSeen(0) {
   impl::proxyCheckTarget();
   impl::GdaTeamRankSize(comm, comm.proxy.connType, rank, nRanks);
   const int poolSize = kSpsc ? comm.proxy.numSpscQueues : comm.proxy.numMpscQueues;
@@ -2613,6 +2690,20 @@ __device__ inline ccoProxy<Queue>::ccoProxy(ccoDevComm const& comm_, int queueIn
   const int pool = kSpsc ? 0 : comm.proxy.numSpscQueues;
   flushDone = comm.proxy.flushDone + pool + queueId;
   flushTicket = comm.proxy.flushTicket + pool + queueId;
+  if constexpr (!kSpsc) {
+    // Start both credit caches at the queue's last published consumer line (wave-uniform).
+    const uint64_t seen = __hip_atomic_load(comm.proxy.mpscCredit + queueId, __ATOMIC_RELAXED,
+                                            __HIP_MEMORY_SCOPE_AGENT);
+    creditSeen =
+        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(seen >> 32)))
+         << 32) |
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(seen));
+    if (creditSeen > handle.queue.consumer_index_cached)
+      handle.queue.consumer_index_cached = creditSeen;
+    if (creditSeen > handle.queue.divergent_consumer_index_cached) {
+      handle.queue.divergent_consumer_index_cached = creditSeen;
+    }
+  }
 }
 
 template <typename Queue>
@@ -2651,6 +2742,63 @@ __device__ inline void ccoProxy<Queue>::put(int peer, ccoWindow_t dstWin, size_t
                                                             ccoProxyOpPutSignal, d, remoteAction);
   }
   syncGroup(coop);
+}
+
+template <typename Queue>
+__device__ inline void ccoProxy<Queue>::putMulticast(int peer, ccoWindow_t dstWin, size_t dstOffset,
+                                                     ccoWindow_t srcWin, size_t srcOffset,
+                                                     uint32_t bytes, ccoGda_WindowSignalSet signal,
+                                                     bool active) {
+  using Desc4 = impl::ccoProxyPutMulticastDesc<4>;
+  using Desc8 = impl::ccoProxyPutMulticastDesc<8>;
+  checkFullWave();
+  if (__builtin_expect(bytes > maxPutBytes, 0)) {
+    CCO_PROXY_TRAP(__lane_id() == 0, "ccoProxy: putMulticast of %u bytes exceeds maxPutBytes %lu\n",
+                   bytes, static_cast<unsigned long>(maxPutBytes));
+  }
+  impl::ccoProxyPutDesc d{};
+  impl::ccoProxySignalDesc s{};
+  if (active) {
+    const int worldPeer = impl::ResolveWorldPeer<CCO_TEAM_WORLD>(comm, comm.proxy.connType, peer);
+    d = impl::proxyPutDesc(worldPeer, dstWin, dstOffset, srcWin, srcOffset);
+    s = impl::proxyResolveSignal(comm, worldPeer, signal);
+  }
+  const int lane = static_cast<int>(__lane_id());
+  // Lane w supplies descriptor word w: the header in words 0-3, then three words
+  // per destination.
+  const int dest = (lane - 4) / 3;
+  const int field = (lane - 4) % 3;
+  uint64_t left = __ballot(active);
+  while (left) {
+    const int n = __popcll(left) < 8 ? __popcll(left) : 8;
+    const int first = __builtin_ctzll(left);
+    uint64_t word = 0;
+    const uint64_t laddr = __shfl(static_cast<unsigned long long>(d.laddr), first);
+    const uint32_t lkey = __shfl(d.lkey, first);
+    const uint64_t value = __shfl(static_cast<unsigned long long>(s.value), first);
+    if (lane == 0) word = laddr;
+    if (lane == 1) word = lkey | (static_cast<uint64_t>(bytes) << 32);
+    if (lane == 2) word = value;
+    if (lane == 3) word = static_cast<uint64_t>(n);
+    for (int j = 0; j < n; ++j) {
+      const int src = __builtin_ctzll(left);
+      left &= left - 1;
+      const uint64_t raddr = __shfl(static_cast<unsigned long long>(d.raddr), src);
+      const uint64_t signalRaddr = __shfl(static_cast<unsigned long long>(s.raddr), src);
+      const uint64_t keyPeer =
+          __shfl(d.rkey, src) | (static_cast<uint64_t>(__shfl(d.peer, src)) << 32);
+      if (lane >= 4 && dest == j) word = field == 0 ? raddr : field == 1 ? signalRaddr : keyPeer;
+    }
+    const bool four = n <= 4;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+    pushRetried([&] {
+      return handle.queue.push_lanes(
+          word, static_cast<uint32_t>(four ? sizeof(Desc4) : sizeof(Desc8)),
+          static_cast<uint32_t>(four ? ccoProxyOpPutMulticast4 : ccoProxyOpPutMulticast8));
+    });
+    noteCredit(handle.queue.consumer_index_cached);
+  }
+  unflushed = true;
 }
 
 template <typename Queue>
