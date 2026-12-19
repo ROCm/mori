@@ -67,6 +67,7 @@ struct SpdkEnvConfig {
 
   std::string reactor_mask = "0x1";
   int mem_size_mb = 0;
+  bool disable_signal_handlers = false;  // The embedding process owns SIGINT/SIGTERM.
 };
 
 struct SpdkIoRequest {

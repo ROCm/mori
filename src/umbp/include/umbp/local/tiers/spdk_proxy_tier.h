@@ -54,6 +54,7 @@ class SpdkProxyTier : public TierBackend {
   bool ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size) override;
   bool Exists(const std::string& key) const override;
   bool Evict(const std::string& key) override;
+  bool EvictIfPresent(const std::string& key);
   std::pair<size_t, size_t> Capacity() const override;
   void Clear() override;
   TierCapabilities Capabilities() const override;

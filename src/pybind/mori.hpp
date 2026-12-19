@@ -34,6 +34,10 @@ void RegisterMoriCcl(pybind11::module_& m);
 void RegisterXLAFFIOps(pybind11::module_& m);
 #endif
 #ifdef MORI_BUILD_UMBP
+#ifdef MORI_SPARSE_SPDK_PROXY
+void RegisterSparseSpdkStore(pybind11::module_& m);
+#endif
+void RegisterSparseFileReader(pybind11::module_& m);
 void RegisterMoriUmbp(pybind11::module_& m);
 #endif
 }  // namespace mori
