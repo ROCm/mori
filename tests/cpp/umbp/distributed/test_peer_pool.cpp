@@ -3197,8 +3197,12 @@ void ExpectTheWorkOfAPassIsBounded(const char* rules, bool classed, bool copied_
     EXPECT_LE(records, (held ? 5 : 2) * sent + (copied_up ? PoolRules::kWeighedKeysPerHold : 0));
     EXPECT_LE(pool.Rules().MostWeighedInAHoldForTest(), 4096u);
     // One fetch is one hold of the medium's lock: what it returned, and what it walked.
-    // Keys whose copies are held stay in the medium's order, and a window reaches past them.
-    const size_t widest = (held ? 2 : 1) * PoolRules::kWeighedKeysPerHold;
+    // The first window is all a pass asks for when its keys are freed at once and none is
+    // outside the class orders; with one that is, one hold's worth.  Keys whose copies are
+    // held stay in the medium's order, and a window reaches past them.
+    const size_t widest = held        ? 2 * PoolRules::kWeighedKeysPerHold
+                          : copied_up ? PoolRules::kWeighedKeysPerHold
+                                      : 64;
     EXPECT_LE(order->most_offered.load(), widest);
     EXPECT_LE(order->MostWalkedInAHoldForTest(), widest);
     EXPECT_EQ(pool.RunLocalEvictionOnceForTest(), 0u);
