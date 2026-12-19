@@ -788,8 +788,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       return;
     }
     UnregisterAllExternalIdentities();
-    // The pools stop writing evicted content to the store before it closes.
-    if (l1_manager_) l1_manager_->StopBackingStore();
     if (l1_manager_ && client_) client_->SetLocalEvictionHooks(LocalEvictionHooks{});
     {
       std::unique_lock<std::shared_mutex> lock(client_mu_);

@@ -3207,12 +3207,11 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
     idle_.notify_all();
   };
   std::unique_ptr<Pool, decltype(release)> guard(retained, release);
-  if (!options.probe_only && !options.dst_slots.empty()) {
+  if (!options.probe_only) {
     std::unordered_set<uint32_t> unique;
     if (options.dst_slots.size() < keys.size() ||
         (api_->SupportsFabric() &&
-         std::any_of(options.dst_slots.begin(),
-                     options.dst_slots.begin() + std::min(keys.size(), options.dst_slots.size()),
+         std::any_of(options.dst_slots.begin(), options.dst_slots.begin() + keys.size(),
                      [&](uint32_t slot) { return !unique.insert(slot).second; }))) {
       FetchResult bad;
       bad.status = Status::Error("missing or overlapping destination slots");
@@ -3224,9 +3223,10 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
   if (!result.status.ok || result.completion_unknown) return result;
   size_t leading = options.probe_only ? result.available : result.slots.size();
   if (leading >= keys.size()) return result;
-  FetchOptions tail = options;
-  if (!tail.dst_slots.empty())
-    tail.dst_slots.erase(tail.dst_slots.begin(), tail.dst_slots.begin() + leading);
+  FetchOptions tail;
+  tail.probe_only = options.probe_only;
+  if (!tail.probe_only)
+    tail.dst_slots.assign(options.dst_slots.begin() + leading, options.dst_slots.end());
   const std::vector<std::string> suffix(keys.begin() + leading, keys.end());
   FetchResult stored = FetchLocal(pool_id, suffix, tail, true);
   result.status = stored.status;
@@ -3428,24 +3428,6 @@ Status PoolManager::ReleaseRead(const std::string& operation_id,
 FetchResult PoolManager::FetchPeers(const std::string& pool_id,
                                     const std::vector<std::string>& keys,
                                     const FetchOptions& options) {
-  // Validate shape before local work and reject overlapping FABRIC writes.
-  if (!options.probe_only && !options.dst_slots.empty()) {
-    if (options.dst_slots.size() < keys.size()) {
-      FetchResult bad;
-      bad.status = Status::Error("fewer destination slots than keys");
-      return bad;
-    }
-    if (api_->SupportsFabric()) {
-      std::unordered_set<uint32_t> unique;
-      for (size_t i = 0; i < keys.size(); ++i) {
-        if (!unique.insert(options.dst_slots[i]).second) {
-          FetchResult bad;
-          bad.status = Status::Error("overlapping native L1 destination slots");
-          return bad;
-        }
-      }
-    }
-  }
   std::unique_lock<std::mutex> lock(mutex_);
   // Snapshot configuration under the same lock as ConfigurePeers.
   const auto peers = peers_;

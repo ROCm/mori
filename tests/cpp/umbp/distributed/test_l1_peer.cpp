@@ -730,6 +730,19 @@ TEST_F(L1PeerTest, StopsAfterFirstValidFullPeerButContinuesShortOrFailedProbes) 
   EXPECT_TRUE(dest->Detach("dst").ok);
 }
 
+TEST_F(L1PeerTest, PartialPeerProbeIgnoresDestinationSlots) {
+  Publish(*source, "src", {"a", "b"});
+  const std::vector<std::string> keys{"a", "b", "missing"};
+  auto options = Destinations(1);
+  EXPECT_FALSE(dest->Fetch("dst", keys, options).status.ok);
+  options.probe_only = true;
+  const auto hit = dest->Fetch("dst", keys, options);
+  ASSERT_TRUE(hit.status.ok) << hit.status.error;
+  EXPECT_EQ(hit.available, 2u);
+  EXPECT_TRUE(hit.slots.empty());
+  EXPECT_EQ(peer->acquires, 0);
+}
+
 TEST_F(L1PeerTest, ProbeHintCoversOnlyItsProvedPrefix) {
   Publish(*source, "src", {"a", "b"});
   const auto options = Destinations(2);
