@@ -8,6 +8,11 @@ FetchContent_Declare(
   GIT_TAG v1.14.0
   GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(googletest)
+if(MORI_RAS_SANITIZE STREQUAL "memory")
+  get_target_property(_ras_msan_options mori_ras_sanitizer INTERFACE_COMPILE_OPTIONS)
+  target_compile_options(gtest PRIVATE ${_ras_msan_options})
+  target_compile_options(gtest_main PRIVATE ${_ras_msan_options})
+endif()
 
 add_library(test_sdma_allreduce_public_header_compile OBJECT
             collective/test_sdma_allreduce_public_header.hip)
