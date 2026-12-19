@@ -856,9 +856,12 @@ inline __device__ void CombineSync(EpDispatchCombineArgs<T>& args) {
   int startTokenIdx = blockId * tokenPerBlock;
   int endTokenIdx = std::min(startTokenIdx + tokenPerBlock, totalRecvTokenNum);
 #ifndef ENABLE_STANDARD_MOE_ADAPT
-  for (int tokenId = startTokenIdx + warpId; tokenId < endTokenIdx; tokenId += warpNum) {
-    core::WarpCopy(args.interNodeV1TokBufs.combineInp->template GetAs<T*>() + tokenId * hiddenDim,
-                   args.inpTokenBuf + tokenId * hiddenDim, hiddenDim);
+  // Zero-copy: the caller wrote the expert output into the registered combine buffer already.
+  if (args.config.useExternalInpBuffer) {
+    for (int tokenId = startTokenIdx + warpId; tokenId < endTokenIdx; tokenId += warpNum) {
+      core::WarpCopy(args.interNodeV1TokBufs.combineInp->template GetAs<T*>() + tokenId * hiddenDim,
+                     args.inpTokenBuf + tokenId * hiddenDim, hiddenDim);
+    }
   }
 #endif
   if (args.weightsBuf) {

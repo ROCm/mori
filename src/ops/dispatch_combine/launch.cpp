@@ -590,7 +590,9 @@ void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, 
                  args_size);
       break;
     case KernelType::InterNodeV1:
-      reg.Launch(std::string("EpCombineSync_") + sfx, mp, block_x, 0, stream, &args, args_size);
+      // Zero-copy without weights leaves EpCombineSync nothing to copy (same rule as Python).
+      if (args.config.useExternalInpBuffer || hasWeights)
+        reg.Launch(std::string("EpCombineSync_") + sfx, mp, block_x, 0, stream, &args, args_size);
       reg.Launch(std::string("EpCombineSyncBarrier_") + sfx, 1, WARP_SIZE, 0, stream, &args,
                  args_size);
       reg.Launch(std::string("EpCombineInterNodeV1Kernel_") + sfx + af, bn, block_x, smem, stream,
@@ -598,7 +600,8 @@ void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, 
       reg.Launch(std::string("EpCombineAll_") + sfx, mp, block_x, smem, stream, &args, args_size);
       break;
     case KernelType::InterNodeV1LL:
-      reg.Launch(std::string("EpCombineSync_") + sfx, mp, block_x, 0, stream, &args, args_size);
+      if (args.config.useExternalInpBuffer || hasWeights)
+        reg.Launch(std::string("EpCombineSync_") + sfx, mp, block_x, 0, stream, &args, args_size);
       reg.Launch(std::string("EpCombineSyncBarrier_") + sfx, 1, WARP_SIZE, 0, stream, &args,
                  args_size);
       reg.Launch(std::string("EpCombineInterNodeV1KernelLowLatency_") + sfx + af, bn, block_x, smem,
