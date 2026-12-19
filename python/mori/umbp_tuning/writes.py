@@ -76,6 +76,10 @@ def table_write(
             f"not rule fields of pool {pool!r}'s classes: {', '.join(foreign)}"
         )
     table = st["pools"][pool].get("table") or {}
+    if table.get("split"):
+        raise ValueError(
+            f"Cannot replace split tables for {pool!r} from a combined state"
+        )
     in_force = read(st, chain)[0]
     if all(in_force.get(n) == v for n, v in values.items()):
         return None

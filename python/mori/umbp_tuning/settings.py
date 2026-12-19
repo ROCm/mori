@@ -55,8 +55,8 @@ the store counts, `boot_id` its start. A write is checked whole before the store
 between that check and the call another writer of the store's own socket can still get in: the
 store replaces a table without comparing versions.
 
-`advice` is autotune.tune() over the samples this process takes of the store (`sample`), one
-item a class, the class that holds most first. It is a suggestion: nothing is written for it.
+`advice` lists alternative policies from optimize.tune() in rank order. Each item contains
+all changes to apply together. Reading the document never changes the store.
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Mapping, Sequence
 
-from . import autotune, catalog, state, writes
+from . import autotune, catalog, optimize, state, writes
 from .rules import CHAIN_FIXED, FIELD, MARK_STEP
 
 API = "settings/1"
@@ -175,6 +175,10 @@ def _error(word: str, detail: str) -> dict:
     return {"error": word, "detail": detail}
 
 
+def _generation(st: dict) -> tuple:
+    return st.get("started_unix_s"), state.revision(st)
+
+
 class Store:
     """One UMBP store behind the document.
 
@@ -184,6 +188,9 @@ class Store:
     protect  classes (`umbp.<pool>.<tag>`, the library's names) the advice leaves alone
     page     () -> the store's metrics page as text, for the advice; None without one
     window_s, every_s   the advice is read from the samples of the last window_s, one every every_s
+    top_k    maximum number of complete alternative policies
+    facts    optimizer facts or a function of the current samples. For a daily SSD budget,
+             report bytes spent before the window and seconds left at its end.
     """
 
     def __init__(
@@ -197,15 +204,21 @@ class Store:
         every_s: float = 30.0,
         policy: str = API,
         component: str = "umbp",
+        top_k: int = 5,
+        facts: Mapping | Callable[[Sequence[Mapping]], Mapping] | None = None,
     ):
         self.client, self.chain, self.tiers = client, tuple(chain), tiers
         self.protect, self.page, self.policy = tuple(protect), page, policy
         self.component, self.every_s = component, every_s
+        self.top_k = top_k
+        self.facts = {} if facts is None else facts
+        self._ranking = None
         self.lock = (
             threading.Lock()
         )  # one request at a time: a write reads, checks, writes
         self.io = threading.Lock()  # one call into the store at a time
         self.operations: OrderedDict = OrderedDict()
+        self._boot = None
         self.samples: deque = deque(maxlen=max(2, int(window_s / every_s) + 1))
 
     def _state(self) -> dict:
@@ -214,6 +227,14 @@ class Store:
         if not text:
             raise RuntimeError("this store has no pool rules")
         return json.loads(text)
+
+    def _current(self) -> dict:
+        """GET and POST hold self.lock. An operation ID belongs to one store boot."""
+        st = self._state()
+        if self._boot != st.get("started_unix_s"):
+            self.operations.clear()
+            self._boot = st.get("started_unix_s")
+        return st
 
     # ------------------------------------------------------------------------------ advice
     def sample(self) -> None:
@@ -227,10 +248,11 @@ class Store:
         ):  # noqa: BLE001 - the store or its page did not answer this once
             return
         with self.lock:
-            if self.samples and self.samples[-1]["state"].get(
-                "started_unix_s"
-            ) != st.get("started_unix_s"):
-                self.samples.clear()  # the store restarted: its counters began again
+            if self.samples and _generation(self.samples[-1]["state"]) != _generation(
+                st
+            ):
+                self.samples.clear()  # Only compare counters under one policy and boot.
+            self._ranking = None
             self.samples.append({"t": time.time(), "state": st, "page": page})
 
     def keep_sampling(self, stop: threading.Event | None = None) -> None:
@@ -238,53 +260,58 @@ class Store:
             self.sample()
             time.sleep(self.every_s)
 
-    def _advice(self, found: Mapping) -> list:
-        """What autotune.tune() reads in the samples, one item a class. An item whose values are
-        all in force, or that names a value the document does not take, is not listed.
-        """
+    def _advice(self, st: dict, found: Mapping) -> list:
+        """Rank once per sample window and set of facts. A policy is indivisible."""
+        if len(self.samples) < 2 or _generation(
+            self.samples[-1]["state"]
+        ) != _generation(st):
+            return []
+        samples = list(self.samples)
         try:
-            got = autotune.tune(
-                list(self.samples),
-                chain=self.chain,
-                tiers=self.tiers,
-                protect=self.protect,
-                policy=self.policy,
-            )
-        except (
-            Exception
-        ) as e:  # noqa: BLE001 - advice is optional: the settings are told without it
+            facts = dict(self.facts(samples) if callable(self.facts) else self.facts)
+            if self._ranking is None or self._ranking[0] != facts:
+                got = optimize.tune(
+                    samples,
+                    chain=self.chain,
+                    tiers=self.tiers,
+                    protect=self.protect,
+                    policy=self.policy,
+                    facts=facts,
+                    top_k=self.top_k,
+                )
+                self._ranking = facts, got["items"]
+            items = []
+            for item in self._ranking[1]:
+                changes = item["values"]
+                if any(
+                    not writes.rule_name(name) or name.rsplit(".", 1)[0] in self.protect
+                    for name in changes
+                ):
+                    continue
+                values = {n.removeprefix(PREFIX): v for n, v in changes.items()}
+                if any(
+                    n not in found
+                    or found[n].get("writable") is False
+                    or found[n].get("applicable") is False
+                    or refusal(found[n], v)
+                    for n, v in values.items()
+                ) or all(found[n]["current_value"] == v for n, v in values.items()):
+                    continue
+                why = {
+                    "text": " ".join(item["text"]),
+                    "window_s": round(samples[-1]["t"] - samples[0]["t"], 1),
+                    "classes": [c.removeprefix(PREFIX) for c in item["classes"]],
+                    "score_mb_per_s": item["score"],
+                    "projected_bytes": item["projected_bytes"],
+                }
+                items.append({"values": values, "why": why})
+            return items
+        except Exception as e:  # noqa: BLE001 - optional advice must not hide settings
             print(
                 f"mori umbp settings: no advice ({type(e).__name__}: {e})",
                 file=sys.stderr,
             )
             return []
-        by_class: dict = {}
-        for name, v in got["values"].items():
-            by_class.setdefault(name.rsplit(".", 1)[0], {})[name[len(PREFIX) :]] = v
-        items = []
-        for c, values in by_class.items():
-            known = all(
-                n in found
-                and found[n].get("writable") is not False
-                and not refusal(found[n], v)
-                for n, v in values.items()
-            )
-            if not known or all(
-                found[n]["current_value"] == v for n, v in values.items()
-            ):
-                continue
-            counts = got["why"].get("classes", {}).get(c, {})
-            why = {
-                "text": next((t for t in got["text"] if t.startswith(c + " ")), ""),
-                "window_s": round(got["why"].get("window_s", 0.0), 1),
-                **{
-                    k: round(counts[k], 4)
-                    for k in ("held_gb", "held_share", "given_gb")
-                    if isinstance(counts.get(k), (int, float))
-                },
-            }
-            items.append({"values": values, "why": why})
-        return sorted(items, key=lambda a: -a["why"].get("held_share", 0.0))
 
     # ---------------------------------------------------------------------------- document
     def _document(self, st: dict) -> dict:
@@ -295,13 +322,13 @@ class Store:
             "boot_id": str(st.get("started_unix_s")),
             "revision": state.revision(st),
             "settings": found,
-            "advice": self._advice(found),
+            "advice": self._advice(st, found),
             "operations": dict(self.operations),
         }
 
     def get(self) -> dict:
         with self.lock:
-            return self._document(self._state())
+            return self._document(self._current())
 
     def post(self, body) -> tuple:
         """(status, reply) of one write: the module's head lists them."""
@@ -324,18 +351,18 @@ class Store:
             return 400, _error("invalid", "if_revision is an integer")
         with self.lock:
             try:
-                st = self._state()
+                st = self._current()
+                boot, now = str(st.get("started_unix_s")), state.revision(st)
+                if body.get("if_boot_id") not in (None, boot):
+                    return 409, _error(
+                        "conflict", "the store has restarted since that boot_id"
+                    )
                 if op in self.operations:  # the same write again: carried out once
                     if self.operations[op]["values"] != values:
                         return 409, _error(
                             "conflict", f"operation_id {op!r} was used for other values"
                         )
                     return 200, {**self._document(st), "operation_id": op}
-                boot, now = str(st.get("started_unix_s")), state.revision(st)
-                if body.get("if_boot_id") not in (None, boot):
-                    return 409, _error(
-                        "conflict", "the store has restarted since that boot_id"
-                    )
                 if held is not None and held != now:
                     return 409, _error("conflict", f"the revision is {now}, not {held}")
                 found = entries(st, self.chain, self.tiers)
@@ -362,12 +389,14 @@ class Store:
                     self.operations[op] = {"state": "succeeded", "values": dict(values)}
                     while len(self.operations) > OPERATIONS:
                         self.operations.popitem(last=False)
-                reply = self._document(self._state())
+                reply = self._document(self._current())
             except (
                 Exception
             ) as e:  # noqa: BLE001 - what went wrong inside is not the caller's
                 print(f"mori umbp settings: {type(e).__name__}: {e}", file=sys.stderr)
-                return 500, _error("failed", "the store did not take the request")
+                return 500, _error(
+                    "failed", "write unconfirmed, read current settings before retrying"
+                )
             return 200, {**reply, **({"operation_id": op} if op is not None else {})}
 
     def _write(self, st: dict, values: Mapping) -> None:

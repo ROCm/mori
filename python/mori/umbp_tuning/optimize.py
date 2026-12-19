@@ -35,6 +35,7 @@ from . import _optimizer_profile as profile
 from . import rules, state, writes
 
 MOST = 20_000
+WEIGHTS = (0.25, 0.5, 1, 2, 4, 8, 16)
 CONTROLS = ("weight", "retain_s", "demote", "admit")
 # Break ties by making fewer changes, then preferring milder restrictions.
 SIZE = {"weight": 1, "retain_s": 1, "demote": 2, "admit": 3}
@@ -223,6 +224,8 @@ def snapshot(
     return {
         "usable": True,
         "state": st,
+        "current": in_force,
+        "pools": state.pools(st),
         "revision": revision,
         "chain": chain,
         "media": media,
@@ -245,7 +248,7 @@ def snapshot(
 
 
 def actions(snap: Mapping, controls: Sequence[str] = CONTROLS) -> list:
-    """Choose at most one restriction per editable class, or keep its rule."""
+    """Build per-class options independently of scoring and the SSD limit."""
     if not snap.get("usable"):
         return []
     allowed, error = _controls(controls)
@@ -256,26 +259,41 @@ def actions(snap: Mapping, controls: Sequence[str] = CONTROLS) -> list:
         old = row["rule"]
         fixed = row["fixed"]
         skip = fixed if fixed in WAITS else error
-        options = []
+        options = [{}]
         if not fixed:
-            if "weight" in enabled and old["weight"] < rules.W_MAX:
-                options.append(("weight", rules.W_MAX))
-            if "retain_s" in enabled:
+            weights = []
+            if "weight" in enabled and rules.W_MIN <= old["weight"] <= rules.W_MAX:
+                weights = [
+                    w
+                    for w in WEIGHTS
+                    if w != old["weight"]
+                    and (len(snap["media"]) > 1 or w > old["weight"])
+                ]
+                options.extend({"weight": w} for w in weights)
+            if old["demote"] and "retain_s" in enabled:
                 if snap["edges"] is None:
                     skip = NO_BUCKETS
                 else:
                     limit = min(row["stay"] or stay, old["retain_s"] or math.inf)
                     options.extend(
-                        ("retain_s", t) for t in rules.RETAIN if 0 < t < limit
+                        {"retain_s": t} for t in rules.RETAIN if 0 < t < limit
                     )
-            for k in ("demote", "admit"):
-                if k in enabled and old[k]:
-                    options.append((k, False))
-        choices = [{"settings": {}, "size": 0}]
-        choices.extend(
-            {"settings": {f"{name}.{key}": value}, "size": SIZE[key]}
-            for key, value in options
-        )
+            if old["demote"] and "demote" in enabled:
+                options.append({"demote": False})
+                # Retagged keys can still arrive when admission is disabled.
+                # Keep the old tuner's joint eviction and no-spill proposals.
+                options.extend(
+                    {"demote": False, "weight": w} for w in weights if w >= 1
+                )
+            if "admit" in enabled and row["put"]:
+                options.append({"admit": False})
+        choices = [
+            {
+                "settings": {f"{name}.{k}": v for k, v in option.items()},
+                "size": sum(SIZE[k] for k in option),
+            }
+            for option in options
+        ]
         action = {"name": name, "choices": choices, "fixed": fixed}
         if skip:
             action["withheld"] = skip
@@ -284,11 +302,11 @@ def actions(snap: Mapping, controls: Sequence[str] = CONTROLS) -> list:
 
 
 def _effect(snap, settings):
-    """Compute the change in reads, free space and demotions once per policy."""
+    """Compute a policy once. A weight changes modeled space only on a single tier."""
     top, bottom = snap["media"][0], snap["media"][-1]
     reads = low = high = freed = declined = 0.0
-    # Stopping demotion or admission directly prevents writes. Shortening
-    # retention can predict a saving but cannot guarantee one.
+    # Only disabling demotion stops spills from existing and retagged keys.
+    # Admission and retention savings cannot certify the upper projection.
     stopped, inferred = [], []
     error = None
     for name, row in snap["classes"].items():
@@ -301,16 +319,16 @@ def _effect(snap, settings):
             for key in CONTROLS
             if f"{name}.{key}" in settings and settings[f"{name}.{key}"] != old[key]
         }
-        if len(changes) > 1:
-            return {"error": f"Expected a single restriction for {name}"}
+        if len(changes) > 1 and set(changes) != {"weight", "demote"}:
+            return {"error": f"Unsupported combination for {name}"}
         if "admit" in changes:
-            if changes["admit"]:
-                return {"error": f"Cannot estimate new admissions for {name}"}
+            if changes["admit"] or not row["put"]:
+                return {"error": f"Cannot estimate admission changes for {name}"}
             value = minimum = maximum = 0.0
             declined += row["put"] or 0.0
             freed += held
-            if old["demote"]:
-                stopped.append(name)
+            if old["demote"] and row["put"]:
+                inferred.append(name)
         elif "demote" in changes:
             if changes["demote"] or top == bottom:
                 return {"error": f"Cannot estimate new demotions for {name}"}
@@ -346,11 +364,10 @@ def _effect(snap, settings):
                 )
             if top != bottom and old["demote"] and seconds <= (snap["stays"][top] or 0):
                 inferred.append(name)
-        elif "weight" in changes:
+        elif "weight" in changes and top == bottom:
             if changes["weight"] < old["weight"]:
                 return {"error": f"Cannot estimate a smaller weight for {name}"}
-            if top == bottom:
-                freed += held * (1 - old["weight"] / changes["weight"])
+            freed += held * (1 - old["weight"] / changes["weight"])
         reads += value
         low += min(minimum, value)
         high += max(maximum, value)
@@ -441,7 +458,7 @@ def _project_writes(snap, effect):
     notes = []
     if inferred:
         least = snap["credit"](stopped)[0]
-        notes.append("Retention savings are inferred from mean stays.")
+        notes.append("Inferred savings do not reduce the upper projection.")
     if (stopped or inferred) and snap["unsure"]:
         notes.append(snap["unsure"])
     if effect["declined"]:
@@ -499,6 +516,18 @@ def _check_budget(estimate, budget):
 
 
 def _candidate(snap, settings, budget):
+    # Weight alone has no modeled gain on multiple tiers. Try it alone or
+    # with the same class's demotion change, never as an unrelated extra.
+    if len(snap["media"]) > 1 and len(settings) > 1:
+        for key in settings:
+            name, field = key.rsplit(".", 1)
+            if field == "weight" and f"{name}.demote" not in settings:
+                return None
+    reasons = rules.structural(
+        {**snap["current"], **settings}, snap["pools"], snap["chain"], snap["media"], {}
+    )
+    if reasons:
+        return None
     effect = _effect(snap, settings)
     rate = _read_rate(snap, effect)
     check = (
@@ -516,11 +545,6 @@ def _candidate(snap, settings, budget):
     }
 
 
-def _key(changes):
-    """Stable ordering of equally ranked policies across runs."""
-    return ";".join(f"{k}={v!r}" for k, v in sorted(changes.items()))
-
-
 def _rank(candidate):
     """Prefer higher reads, then fewer, milder and deterministic changes."""
     changes, score = candidate["settings"], candidate["score"]
@@ -528,7 +552,7 @@ def _rank(candidate):
         -float(f"{score:.12g}") if score is not None else math.inf,
         len(changes),
         sum(SIZE[k.rsplit(".", 1)[1]] for k in changes),
-        _key(changes),
+        tuple(sorted(changes.items())),
     )
 
 
@@ -553,24 +577,34 @@ def _search(snap, choices, budget, most, now, exhaustive):
 
     # A width of one still considers each editable class, even when
     # the exhaustive-search threshold is smaller than a single pass.
-    def priority(c):
-        score = c["score"]
-        return (
-            _excess(c),
-            -score if score is not None else math.inf,
-            _key(c["settings"]),
-        )
-
     for options in choices:
         grown = list(beam)
-        for option, parent in itertools.product(options[1:], beam):
+        # Always visit single-class options even if the baseline fell out.
+        parents = beam if now in beam else [now, *beam]
+        for option, parent in itertools.product(options[1:], parents):
             candidate = _candidate(snap, {**parent["settings"], **option}, budget)
             yield candidate
-            grown.append(candidate)
-        beam = sorted(grown, key=priority)[:width]
+            if candidate is not None:
+                grown.append(candidate)
+        beam = sorted(grown, key=lambda c: (_excess(c), _rank(c)))[:width]
 
 
-def _decide(snap, controls, budget, most):
+def _advice(candidate):
+    settings = candidate["settings"]
+    check = candidate["check"]
+    reads = candidate["reads"]
+    return {
+        "values": settings,
+        "classes": sorted({k.rsplit(".", 1)[0] for k in settings}),
+        "score": candidate["score"],
+        "projected_bytes": check and check["estimate"]["high"],
+        "text": [
+            f"Cache reads {reads['retained']/MB:.6g} retained + {reads['recovered']/MB:.6g} recovered MB/s"
+        ],
+    }
+
+
+def _decide(snap, controls, budget, most, top_k):
     choices, gaps = [], []
     for action in actions(snap, controls):
         if action.get("withheld"):
@@ -580,14 +614,26 @@ def _decide(snap, controls, budget, most):
     total = math.prod(map(len, choices))
     exhaustive = total <= most
     now = _candidate(snap, {}, budget)
+    if now is None:
+        return _stop("Current policy violates pool constraints"), []
     candidates = _search(snap, choices, budget, most, now, exhaustive)
+    # Keep only the best policy per set of changed fields.
+    ranked = {}
     best = None
     nearest = now
     unresolved = None
     for tried, candidate in enumerate(itertools.chain([now], candidates), 1):
+        if candidate is None:
+            continue
         if candidate["fits"] and candidate["score"] is not None:
-            if best is None or _rank(candidate) < _rank(best):
+            rank = _rank(candidate)
+            if best is None or rank < _rank(best):
                 best = candidate
+            keys = tuple(candidate["settings"])
+            if keys and (keys not in ranked or rank < ranked[keys][0]):
+                ranked[keys] = rank, candidate
+                if len(ranked) > top_k:
+                    del ranked[max(ranked, key=lambda k: ranked[k][0])]
         elif unresolved is None:
             check = candidate["check"]
             if check and check["verdict"] == "unresolved":
@@ -609,7 +655,9 @@ def _decide(snap, controls, budget, most):
     else:
         outcome = "no policy fits" if exhaustive else "search ended"
     search = {"kind": "all" if exhaustive else "bounded", "tried": tried, "of": total}
-    return _report(outcome, search, gaps, now, best, nearest, budget)
+    decision = _report(outcome, search, gaps, now, best, nearest, budget)
+    items = [_advice(c) for _, c in sorted(ranked.values())] if best else []
+    return decision, items
 
 
 def _report(outcome, search, gaps, now, best, nearest, budget):
@@ -659,7 +707,9 @@ def _report(outcome, search, gaps, now, best, nearest, budget):
         text.append(
             f"SSD budget of {budget/TB:g} TB/day. Projection {chosen['check']['verdict']}."
         )
-    changes = {key.rsplit(".", 1)[0]: {key: value} for key, value in settings.items()}
+    changes = {}
+    for key, value in settings.items():
+        changes.setdefault(key.rsplit(".", 1)[0], {})[key] = value
     return {
         "outcome": outcome,
         "settings": settings,
@@ -703,20 +753,27 @@ def tune(
     facts: Mapping | None = None,
     controls: Sequence[str] = CONTROLS,
     most: int = MOST,
+    top_k: int = 5,
     policy: str = POLICY,
 ) -> dict:
-    """Return one recommendation for a recorded store profile, without applying it.
+    """Return the standalone choice and up to top_k alternatives for replay.
+
+    The current policy wins ties. It needs no write, so it never occupies
+    an alternative slot. An alternative can score below the current policy.
 
     Set umbp.ssd_write_budget_tb_per_day to require the upper projection to
     fit within the remaining allowance. Otherwise rank by cache reads alone.
     """
     facts = {} if facts is None else facts
     snap = {}
+    items = []
     _, error = _controls(controls)
     if error:
         decision = _stop(error)
     elif type(most) is not int or most < 1:
         decision = _stop("The search limit must be a positive integer")
+    elif type(top_k) is not int or top_k < 1:
+        decision = _stop("top_k must be a positive integer")
     elif not isinstance(facts, Mapping):
         decision = _stop("Expected a mapping of facts")
     elif profile.bad_fact(facts) == profile.WRITE_BUDGET:
@@ -729,8 +786,8 @@ def tune(
         elif budget is not None and not profile.real(budget * TB):
             decision = _stop(f"Invalid {profile.WRITE_BUDGET}")
         else:
-            decision = _decide(
-                snap, controls, None if budget is None else budget * TB, most
+            decision, items = _decide(
+                snap, controls, None if budget is None else budget * TB, most, top_k
             )
     values = decision["settings"]
     tables = {}
@@ -742,18 +799,6 @@ def tune(
     text = decision["text"] + decision["gaps"]
     if ignored:
         text.append(f"Ignored controls {', '.join(ignored)}")
-    # The selected policy was evaluated as a whole. Applying a subset could
-    # exceed the budget, so return all its changes as a single recommendation.
-    items = []
-    if values:
-        items.append(
-            {
-                "classes": list(decision["choices"]),
-                "values": values,
-                "net_bytes_per_s": None,
-                "text": decision["text"],
-            }
-        )
     return {
         "values": values,
         "tables": tables,

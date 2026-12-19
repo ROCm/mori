@@ -262,6 +262,26 @@ def test_the_same_operation_is_carried_out_once():
     assert len(kept) == settings.OPERATIONS and "ctl.1@1" not in kept
 
 
+def test_an_operation_id_is_scoped_to_one_boot():
+    fake = FakeStore()
+    store = settings.Store(fake)
+    body = {
+        "operation_id": "retry",
+        "if_boot_id": "7",
+        "if_revision": 1,
+        "values": {"state.1.weight": 2},
+    }
+    assert store.post(body)[0] == 200
+    assert store.post(body)[0] == 200  # same boot, original revision
+    fake.st = FakeStore().st
+    fake.st["started_unix_s"] = 8
+    assert store.post(body)[0] == 409  # stale even before the next GET
+    assert store.get()["operations"] == {}
+    code, doc = store.post({**body, "if_boot_id": "8"})
+    assert code == 200 and doc["settings"]["state.1.weight"]["current_value"] == 2
+    assert store.post(body)[0] == 409  # same ID is now in use on boot 8
+
+
 def test_a_store_of_one_tier_says_what_has_no_effect():
     s = settings.Store(FakeStore(tiers=("DRAM",))).get()["settings"]
     assert s["state.1.demote"]["applicable"] is False and s["state.1.demote"]["reason"]
@@ -278,61 +298,88 @@ def test_a_store_that_does_not_tell_its_start_tells_no_initial_value():
     assert s["state.1.weight"]["current_value"] == 1
 
 
-def test_advice_is_what_the_tuner_reads_in_the_samples(monkeypatch):
+def test_advice_keeps_whole_policies_in_optimizer_order(monkeypatch):
     fake = FakeStore()
-    store = settings.Store(fake)
-    assert store.get()["advice"] == []  # no sample yet
-    told = {
-        "values": {
-            "umbp.state.32.admit": False,  # a change
-            "umbp.state.1.weight": 1,  # in force already
-            "umbp.state.7.admit": False,  # of a class the document does not have
-        },
-        "why": {
-            "window_s": 115.04,
-            "classes": {
-                "umbp.state.32": {
-                    "held_gb": 0.42581,
-                    "held_share": 0.4361,
-                    "given_gb": 0.0,
+    store = settings.Store(fake, protect=("umbp.kv.10",), component="cache")
+    assert store.get()["advice"] == []
+    first = {"umbp.state.32.admit": False, "umbp.state.1.weight": 2}
+    second = {"umbp.state.1.demote": False}
+    policies = [
+        first,
+        {**first, "umbp.state.7.weight": 2},  # unknown
+        {**first, "umbp.kv.10.weight": 2},  # protected
+        {**first, "umbp.kv.20.admit": False},  # fixed
+        {**first, "umbp.state.32.weight": -1},  # out of range
+        {**first, "oops.state.32.weight": 2},  # wrong namespace
+        {"umbp.state.1.weight": 1},  # no change
+        second,
+    ]
+    calls = []
+
+    def tune(samples, **options):
+        calls.append(options)
+        return {
+            "values": {},  # Keeping the current policy won. Alternatives still matter.
+            "items": [
+                {
+                    "values": v,
+                    "text": [f"policy {i}"],
+                    "classes": [n.rsplit(".", 1)[0] for n in v],
+                    "score": 10 - i,
+                    "projected_bytes": None,
                 }
-            },
-        },
-        "text": ["umbp.state.32 held 0.4 GB and gave back 0.0 GB"],
-    }
-    seen = {}
+                for i, v in enumerate(policies)
+            ],
+        }
 
-    def tune(samples, **kw):
-        seen.update(kw, n=len(samples))
-        return told
-
-    monkeypatch.setattr(settings.autotune, "tune", tune)
+    monkeypatch.setattr(settings.optimize, "tune", tune)
     store.sample()
     store.sample()
     advice = store.get()["advice"]
-    assert advice == [
-        {
-            "values": {"state.32.admit": False},
-            "why": {
-                "text": "umbp.state.32 held 0.4 GB and gave back 0.0 GB",
-                "window_s": 115.0,
-                "held_gb": 0.4258,
-                "held_share": 0.4361,
-                "given_gb": 0.0,
-            },
-        }
+    assert [item["values"] for item in advice] == [
+        {"state.32.admit": False, "state.1.weight": 2},
+        {"state.1.demote": False},
     ]
-    assert seen["n"] == 2 and seen["chain"] == ("kv",)
-    # taken, it is in force and is advised no longer
+    assert advice[0]["why"]["classes"] == ["state.32", "state.1"]
+    assert advice[0]["why"]["text"] == "policy 0"
+    assert store.get()["advice"] == advice
+    assert len(calls) == 1 and calls[0]["top_k"] == 5
+    assert calls[0]["protect"] == ("umbp.kv.10",)
+    store.sample()
+    store.get()
+    assert len(calls) == 2
     assert store.post({"values": advice[0]["values"]})[0] == 200
-    assert store.get()["advice"] == []
-    # a tuner that fails leaves the settings readable
-    monkeypatch.setattr(settings.autotune, "tune", lambda *a, **k: 1 / 0)
+    assert store.get()["advice"] == []  # the profile predates this write
+    store.sample()
+    assert len(store.samples) == 1
+    store.sample()
+    monkeypatch.setattr(settings.optimize, "tune", lambda *a, **k: 1 / 0)
     assert store.get()["advice"] == [] and store.get()["settings"]
-    # the store's counters began again: the samples of the run before are dropped
     fake.st["started_unix_s"] = 8
     store.sample()
     assert len(store.samples) == 1
+
+
+def test_advice_with_a_write_budget_requires_known_spend():
+    from test_umbp_optimize import BUDGET, LEFT, PROTECTED, SPENT, TB, profile
+
+    samples = profile()
+    fake = FakeStore()
+    fake.st = samples[-1]["state"]
+    facts = {BUDGET: 5.5, LEFT: 85400}
+    store = settings.Store(fake, protect=PROTECTED, top_k=2, facts=lambda window: facts)
+    store.samples.extend(samples)
+    assert store.get()["advice"] == []
+    facts[SPENT] = 0
+    advice = store.get()["advice"]
+    assert len(advice) == 2
+    assert advice[0]["why"]["score_mb_per_s"] >= advice[1]["why"]["score_mb_per_s"]
+    for item in advice:
+        # Both classes must change for the projected daily writes to fit.
+        assert {n.rsplit(".", 1)[0] for n in item["values"]} == {"state.20", "state.30"}
+        assert item["why"]["projected_bytes"] <= facts[BUDGET] * TB
+    facts[SPENT] = 6 * TB
+    assert store.get()["advice"] == []
 
 
 def _call(url, body=None, key="", kind="application/json"):

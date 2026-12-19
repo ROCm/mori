@@ -33,12 +33,30 @@ a shell through `mori umbp state | apply` (mori/umbp_entry.py).
     cat.metrics      # what to read, and from which source
     cat.hints(values, seconds, in_force)   # rule changes the counters put forward
 
-    autotune.tune(samples)                 # one table from a recorded profile of the store
+    optimize.tune(samples)                 # standalone decision and ranked policies for replay
     settings.Store(client).get()           # the same as one settings document (`mori umbp settings`)
 
 See src/umbp/doc/pool-rules-tuning.md.
 """
 
-from . import autotune, catalog, proposals, rules, settings, state, writes  # noqa: F401
+from . import (
+    autotune,
+    catalog,
+    optimize,
+    proposals,
+    rules,
+    settings,
+    state,
+    writes,
+)  # noqa: F401
 
-__all__ = ["autotune", "catalog", "proposals", "rules", "settings", "state", "writes"]
+__all__ = [
+    "autotune",
+    "catalog",
+    "optimize",
+    "proposals",
+    "rules",
+    "settings",
+    "state",
+    "writes",
+]

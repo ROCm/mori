@@ -44,13 +44,13 @@ and mori only; ``mori.umbp`` (the native module) is imported when a command runs
         records a profile of the store: its state, and its metrics page where --metrics-url
         names it (the server's UMBP_STANDALONE_METRICS_PORT), one JSON line a sample
     mori umbp tune --profile FILE [--pages FILE] [--chain kv] [--protect umbp.state.1] [--tiers DRAM,SSD]
-        the rule table a profile speaks for (mori.umbp_tuning.autotune): its writes on stdout, one
+        [--facts JSON]  Use the optimizer with optional SSD accounting facts. Writes on stdout, one
         `apply` object a line, and why on stderr. It reaches no store. --pages: a log of metrics
         pages beside a log of states alone. --protect: classes that keep their rule (the ones a
         key of another class cannot be used without).
     mori umbp settings [--host 127.0.0.1] [--port 9400] [--admin-key-env NAME | --open-writes]
                        [--metrics-url URL] [--window 3600] [--every 30] [--chain kv] [--tiers ...]
-                       [--protect ...] [--address ...]
+                       [--protect ...] [--top-k 5] [--address ...]
         serves the store's rules and watermarks as one settings document at /settings
         (mori.umbp_tuning.settings): GET reads it, POST writes several values whole or not at
         all. It runs until stopped. A write needs the credential the environment variable NAME
@@ -227,10 +227,7 @@ def _tune_options(p) -> None:
     p.add_argument("--profile", help="a profile file")
     p.add_argument("--pages", help="a log of metrics pages beside a log of states")
     p.add_argument(
-        "--demand",
-        type=float,
-        default=0.9,
-        help="the share of the keys asked for again the store should last for",
+        "--facts", type=json.loads, help="SSD accounting facts as a JSON object"
     )
     _tuning(p)
 
@@ -244,7 +241,7 @@ def tune(a) -> None:
         autotune.load(a.profile, a.pages),
         chain=_lists(a.chain),
         tiers=_lists(a.tiers) or None,
-        demand=a.demand,
+        facts=a.facts,
         protect=_lists(a.protect),
     )
     for line in got["text"]:
@@ -257,6 +254,9 @@ def tune(a) -> None:
 def _settings_options(p) -> None:
     p.add_argument("--host", default="127.0.0.1", help="where it listens")
     p.add_argument("--port", type=int, default=9400, help="its port")
+    p.add_argument(
+        "--top-k", type=int, default=5, help="maximum whole policies to offer"
+    )
     p.add_argument(
         "--admin-key-env",
         help="the environment variable that holds the management credential",
@@ -298,6 +298,7 @@ def settings(c, a, stdin=None) -> None:
         tiers=_lists(a.tiers) or None,
         protect=_lists(a.protect),
         page=_page_reader(a.metrics_url) if a.metrics_url else None,
+        top_k=a.top_k,
         window_s=a.window,
         every_s=a.every,
     )

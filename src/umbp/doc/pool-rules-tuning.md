@@ -5,7 +5,17 @@ package holds what a tuner needs to know to replace those tables well: what can 
 to watch, and what the store's own counters suggest. It decides nothing by itself and runs no
 loop; a controller calls it.
 
-![UMBP tuning flow. A recorded profile feeds either CLI and HTTP advice or the Python optimizer. The caller reviews and applies the recommendation.](../../../docs/assets/umbp-tuning-flow.png)
+The CLI, Python API and HTTP service use one pipeline.
+
+```mermaid
+flowchart LR
+    P[Stable profile] --> G[Build complete policies]
+    G --> S[Estimate retained + recovered reads]
+    S --> B[Filter by optional SSD budget]
+    B --> R[Rank by MB/s]
+    R --> A[Standalone · best policy or hold]
+    R --> T[TRIM · replay up to K alternatives]
+```
 
 It is pure Python and imports without the native module, so it works where the controller runs,
 which need not be where the store runs. It talks to no store itself: the controller uses its own
@@ -62,7 +72,7 @@ mori umbp objects --address unix:/tmp/umbp.sock > objects.bin
 | `catalog` | `catalog(facts)`: metrics, one knob per rule field of every class and per watermark, weight shapes, limits, a validity check, proposals |
 | `proposals` | `counted()`: two findings from counts alone; `dense()`: changes ranked by what a class's bytes earn |
 | `writes` | The whole table to send for a few changed values; the watermark pairs to set, one step at a time |
-| `autotune` | One table from a recorded profile of the store: `record()`, `tune()`, `compare()` |
+| `autotune` | Record and compare profiles. `tune()` forwards to `optimize.tune()` |
 | `optimize` | Use `tune()` to maximize estimated cache reads within an optional SSD write budget |
 | `settings` | The rules and watermarks as one settings document over HTTP: `Store.get()`, `Store.post()`, `serve()` |
 
@@ -124,63 +134,15 @@ mori umbp profile --out tuned.jsonl --for 3600 --every 30 --metrics-url http://1
 python3 -c "from mori.umbp_tuning import autotune as a; print(a.compare(a.load('base.jsonl'), a.load('tuned.jsonl')))"
 ```
 
-A profile is one line a sample: the rule state and, with `--metrics-url`, the metrics page
-(the tiers' capacities and fill are read from it). `tune()` reads the part of it in which the top
-tier was at its eviction watermark; a store that never evicted gets no table, since its counts
-do not say what a rule would save. It uses no model of the store and no replay:
+Each line records a rule snapshot and, with `--metrics-url`, a metrics page.
+Use `--protect` for classes that other keys depend on. Profile again after
+each change. A standalone call prints no write when the current policy wins
+or the evidence cannot establish a feasible policy. The reason goes to stderr.
 
-| Step | The count it rests on | What it writes |
-|---|---|---|
-| The price of space | what the last second the store holds a key brings (bytes asked for again at that idle time, a second of idle time: `reuse_by_idle`, and a chain class's `lost_by_idle`, times the key size) over the bytes that second takes (`live`, averaged over the window, over the seconds a key stays) | - |
-| What holding a class longer takes | the bytes it held over the seconds its keys stay (`mean_residency_s`), for each second of idle time | - |
-| What it brings | the keys asked for again at that idle time: the class's reads (`reuse_by_idle`); for a chain class also the keys put again after the store dropped them (`lost_by_idle`), which a checkpoint class is whether it is read or not | - |
-| No idle time brings half the price | a class put by the caller | `admit: false` |
-| | a class its keys are re-tagged into | `demote: false`, `weight: 16` |
-| It pays only while fresh | within the top tier's turnover | `demote: false`, `weight` = turnover over that idle time |
-| | longer, but less than its keys stay | `retain_s` |
-| A short store (a tenth or more of the chain keys asked for again had been dropped) | the classes left, weighed whole, least given back for a byte first: cut while the chain keys put again (`lost_by_idle`) that the longer stay would have held are more than the reads the cut classes lose | `admit: false` (or `demote: false`, `weight: 16`) |
-| Counted | `proposals.counted()` on the table with those classes changed | `retain_s`, `demote: false` |
-
-A class is judged by the space it holds, not by the bytes put to it: a class whose keys leave
-early (re-tagged into another class once they are replaced) holds little for what it puts, and
-a class that is never asked for again holds its space whatever it puts. Nor by the store's
-average: keys read again within a second raise it, and say nothing of what a second of holding
-is worth; the price is what a little more space would bring. On Kimi-K3.1's classes
-the first is the resume point of the prompt end (half of the bytes put, a sixth of the space,
-read like the KV), the second the replaced resume points (a third to a half of the space, a
-byte given back ten times less often than the store's average, next to none of it after the
-first seconds).
-
-A chain class is never cut, nor a class in `protect`, nor the last class of a pool that can
-reach the lower tier, nor a class that held under 0.5 % of the store. `protect` is for what the
-counts cannot tell: that a key of one class is needed to use a key of another (the resume point
-a prefix is continued from). The price is read under the table in force, so one profile gives
-one step: profile again under the new table and tune again. The result carries
-every count it used (`why`, and `text` in sentences).
-
-A class whose keys are read only after longer than the store keeps them looks idle (a key put
-again says it was needed only in a chain): protect it. An older store whose state has no
-`lost_by_idle` cannot tell that it is short of space, and gets the first rule alone. Where the
-store stays too small with the table, the result says so (`why.lost_share_after`): no table of
-these classes makes up for the space.
-
-Measured on one node (Kimi-K3.1-Pro on vLLM, TP8 on 8 MI355X, the connector's classes, 64 GB DRAM
-over 400 GB SSD, agentic traces with 1 output token, periodic checkpoints every 9,216 tokens; an
-hour of load under the default tables, `tune` on its profile with the prompt-end resume point
-protected, an hour under that table; one run each):
-
-| Sessions | | Requests | Prompt tokens a second | From a cache | SSD written |
-|---|---|---|---|---|---|
-| 96 | default tables | 385 | 19,155 | 6.1 % | 4,636 GB |
-| 96 | tuned | 475 | 24,418 | 24.8 % | 1,394 GB |
-| 48 | default tables | 362 | 20,282 | 8.8 % | 4,653 GB |
-| 48 | tuned | 1,021 | 50,440 | 64.1 % | 999 GB |
-
-Both tables decline the six mid-prompt checkpoint classes (two thirds of what the store held, 2 to
-9 GB of reads in the hour). At 96 sessions the result says the store stays too small (83 % of the
-chain keys asked for again were dropped under the tuned table too); at 48 what is left fits. On
-the engine's stock settings (no periodic checkpoints) the same 96 sessions leave 5 % of the space
-to cut, and the result says the store is too small rather than offer that as a remedy.
+The CLI takes the same accounting facts as Python through `--facts`, for example
+`--facts '{"umbp.ssd_write_budget_tb_per_day":8,"umbp.ssd_write_spent_bytes":0}'`
+for a profile starting at the beginning of the day. The old `--demand` and
+price-of-space calculation have been retired.
 
 ## Choose pool rules under an SSD write budget
 
@@ -196,12 +158,13 @@ SSD. Each call evaluates the whole proposed change together.
 
 ### From counters to a score
 
-1. **Build policies.** Keep chain and protected classes fixed. For each
-   editable class choose its current rule or one supported restriction.
-   The options are a higher eviction weight, shorter retention, disabling
-   demotion to a lower tier or disabling admission. In this example A
-   (`state.20`) and B (`state.30`) each have eight choices, including four
-   retention times. Varying only demotion gives four policies.
+1. **Build policies.** Keep chain, protected and young classes fixed. Preserve
+   a route to the lower tier in each pool. For an eligible class try eviction
+   weights, a shorter retention time, stopping demotion (alone or with a
+   weight), or refusing new admissions. Combine changes across classes.
+   In a multi-tier store a weight alone gets no predicted read gain or SSD
+   savings. Replay can measure its impact. Varying only demotion for
+   `state.20` and `state.30` gives four policies.
 2. **Estimate retained reads.** Start with the change in `read_bytes` divided
    by the profile duration. Subtract the reads the rule would lose. Stopping
    A's demotions removes 4 MB/s of SSD hits from 15.1 MB/s, leaving 11.1 MB/s.
@@ -216,7 +179,8 @@ SSD. Each call evaluates the whole proposed change together.
    `95 + 300 / (1 - 9/30)`, about 524 s.
 4. **Check the write budget.** The upper projection includes writes already
    made and the remaining time at the measured rate, subtracting only savings
-   supported by the move counters. For A, `100 GB + (100 - 30) MB/s × 85,400 s`
+   supported by the move counters. Shorter retention and admission cuts
+   cannot guarantee savings on existing or retagged keys. For A, `100 GB + (100 - 30) MB/s × 85,400 s`
    gives 6.078 TB. An unknown projection or one that spans the budget cannot
    pass. The budget filters candidates and contributes no points to the score.
 
@@ -304,9 +268,18 @@ curl -s http://127.0.0.1:9400/settings | python3 -m json.tool
   is the store's `table_at_start` and `at_start`, `revision` the sum of the versions the store
   counts, `boot_id` its `started_unix_s`. A change by another path (`mori umbp apply`, an
   engine) is in the next read, and a write held to an older `revision` is refused.
-- `advice` is `autotune.tune()` over the samples the command takes of the store (`--window`,
-  `--every`, `--metrics-url`), one item a class, the class that holds most first. Nothing is
-  written for it.
+- `advice` contains up to `--top-k` complete alternatives (default 5) from
+  `optimize.tune(...)["items"]`. Each set of changed fields appears once.
+  The standalone result includes the option to keep the current table. Replay
+  can still consider a lower-ranked change. GET never applies a policy.
+  A new boot or revision requires fresh samples.
+- For a rolling budget, pass `Store(..., facts=callback)` where `callback(samples)`
+  returns the accounting facts for that window. The CLI settings server
+  has no source of daily spend and defaults to ranking reads alone.
+- With TRIM, use `umbp_settings` with `own_advice: false`, enable planner hints
+  and verify which proposals were replayed. Check the whole policy and current
+  budget before applying it. Splitting a policy can invalidate its estimate.
+  Use `if_boot_id` and `if_revision`, then read back the settings.
 - A write needs `Authorization: Bearer <key>`, the key in the environment variable
   `--admin-key-env` names. `--open-writes` checks none: for an address only a gateway that
   checks can reach. Reads are open.

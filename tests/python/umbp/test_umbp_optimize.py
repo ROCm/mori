@@ -27,10 +27,11 @@ import math
 
 import pytest
 
-from mori.umbp_tuning import optimize
-from test_umbp_autotune import EDGES, GB, KEY, idle
+from mori.umbp_tuning import optimize, rules
 
-MB, TB = 10**6, 10**12
+MB, GB, TB = 10**6, 10**9, 10**12
+KEY = 10 * MB
+EDGES = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
 A, B = "umbp.state.20", "umbp.state.30"
 PROTECTED = ("umbp.state.1",)
 
@@ -47,6 +48,15 @@ SUCCEEDED = 'mori_umbp_client_tier_transitions_total{outcome="succeeded"}'
 OFFLOADED = 'mori_umbp_client_tier_offloaded_bytes_total{node="store"}'
 PROMOTED = 'mori_umbp_client_tier_promoted_bytes_total{node="store"}'
 EVICTIONS = 'mori_umbp_client_local_evict_total{event="key"}'
+
+
+def idle(**at):
+    """reuse_by_idle / lost_by_idle with `count` at the bucket whose upper edge is the name's
+    number of seconds: idle(s512=40) is 40 keys asked for again after 256 to 512 s."""
+    out = [0] * rules.IDLE_BUCKETS
+    for name, count in at.items():
+        out[EDGES.index(int(name[1:]))] = count
+    return out
 
 
 def profile(*, full=False, a=400, b=200, read_size=KEY, times=(0, 1000)):
@@ -220,7 +230,7 @@ def test_chain_protected_and_young_classes_are_fixed():
     assert result["values"] == {f"{A}.demote": False}
     # Only A may change its weight. The existing policy wins the tie.
     d = decision(tune(samples, controls=("weight",)))
-    assert d["search"]["of"] == 2
+    assert d["search"]["of"] == len(optimize.WEIGHTS)
     assert d["outcome"] == "chosen" and d["settings"] == {}
 
 
@@ -232,12 +242,12 @@ def test_all_controls_export_a_table_without_changing_the_profile():
         }
     before = copy.deepcopy(samples)
     result = optimize.tune(samples, protect=PROTECTED, facts={SPENT: 0, BUDGET: 8})
-    assert result["values"] == {f"{A}.retain_s": 256, f"{B}.admit": False}
+    assert result["values"] == {f"{A}.retain_s": 256, f"{B}.demote": False}
     assert set(result["tables"]) == {"state"}
     rules = result["tables"]["state"]["rules"]
     assert rules["1"]["promote"] == "never"
     assert rules["20"]["retain_s"] == 256
-    assert rules["30"]["admit"] is False
+    assert rules["30"]["demote"] is False
     assert samples == before
 
 
@@ -437,3 +447,47 @@ def test_search_requires_a_positive_integer(most):
 def test_fixed_scoring_api_rejects_custom_objectives(arg):
     with pytest.raises(TypeError, match=arg):
         optimize.tune(profile(), **{arg: None})
+
+
+def test_ranked_policies_share_the_standalone_score_and_budget():
+    samples = profile(full=True)
+    top = tune(samples, 8, top_k=1)
+    ranked = tune(samples, 8, top_k=5)
+    assert top["items"] == ranked["items"][:1]
+    assert ranked["values"] == top["values"] == top["items"][0]["values"]
+    assert [i["values"] for i in ranked["items"]] == [
+        {f"{A}.demote": False},
+        {f"{B}.demote": False},
+        {f"{A}.demote": False, f"{B}.demote": False},
+    ]
+    assert all(i["projected_bytes"] <= 8 * TB for i in ranked["items"])
+    assert tune(samples, 5)["items"] == []
+    assert tune(samples, top_k=0)["items"] == []
+
+
+def test_current_policy_can_win_while_replay_gets_whole_alternatives():
+    samples = profile()
+    result = tune(samples, controls=("weight", "demote"))
+    assert result["values"] == result["tables"] == {}
+    options = optimize.actions(optimize.snapshot(samples, protect=PROTECTED))
+    choices = next(a for a in options if a["name"] == A)["choices"]
+    for w in (2, 4, 8, 16):
+        assert {f"{A}.demote": False, f"{A}.weight": w} in [
+            c["settings"] for c in choices
+        ]
+    assert len({tuple(item["values"]) for item in result["items"]}) == 5
+    assert all(item["projected_bytes"] is None for item in result["items"])
+
+
+def test_admission_cannot_guarantee_savings_for_existing_keys():
+    samples = profile()
+    result = tune(samples, 8, controls=("admit",))
+    assert not result["items"] and not result["values"]
+    snap = optimize.snapshot(samples, facts={SPENT: 0, LEFT: 1})
+    current = optimize.ssd_writes(snap, {})
+    estimate = optimize.ssd_writes(snap, {f"{A}.admit": False})
+    assert estimate["value"] < estimate["high"] == current["high"]
+    for sample in samples:
+        sample["state"]["pools"]["state"]["classes"]["20"]["admitted_bytes"] = 0
+    snap = optimize.snapshot(samples, facts={SPENT: 0})
+    assert optimize.ssd_writes(snap, {f"{A}.admit": False})["high"] is None

@@ -242,6 +242,9 @@ def test_table_write_keeps_the_other_rules_and_skips_what_is_in_force():
     assert new["policy"] == "me" and new["default"]["weight"] == 2
     assert new["rules"]["12"] == {**rules.RULE, "weight": 4.0, "retain_s": 64}
     assert new["rules"]["1"]["demote"] is False
+    st["pools"]["state"]["table"]["split"] = True
+    with pytest.raises(ValueError, match="split"):
+        writes.table_write(st, "state", {"umbp.state.12.weight": 4}, "me")
 
 
 def test_a_watermark_drops_by_one_step_at_most():
