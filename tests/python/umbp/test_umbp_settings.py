@@ -1,0 +1,388 @@
+# Copyright © Advanced Micro Devices, Inc. All rights reserved.
+#
+# MIT License
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""mori.umbp_tuning.settings: a store's rules and watermarks as one settings document. Pure
+Python: the store is a stand-in that keeps tables and pairs as the real one tells them.
+"""
+
+import copy
+import json
+import threading
+import urllib.error
+import urllib.request
+
+import pytest
+
+from mori.umbp_tuning import rules, settings, state, writes
+
+
+class FakeStore:
+    """What a client of a store does for the document: the state as JSON, a pool's table
+    replaced whole (its version counted), a medium's pair replaced on each of its backends.
+    """
+
+    def __init__(self, tiers=("DRAM", "SSD")):
+        cls = {"admitted": 1, "live": {t: {"keys": 1, "bytes": 100} for t in tiers}}
+        start = {
+            "kv": {
+                "policy": "default",
+                "version": 0,
+                "default": dict(rules.RULE),
+                "rules": {},
+            },
+            "state": {
+                "policy": "start",
+                "version": 1,
+                "default": dict(rules.RULE),
+                "rules": {"32": {**rules.RULE, "weight": 4}},
+            },
+        }
+        self.st = {
+            "now_unix_s": 100.0,
+            "started_unix_s": 7,
+            "eviction_watermarks": {
+                t.lower(): {
+                    "tier": t,
+                    "high": 0.95,
+                    "low": 0.9,
+                    "version": 0,
+                    "at_start": {"high": 0.95, "low": 0.9},
+                }
+                for t in tiers
+            },
+            "pools": {
+                p: {
+                    "table": copy.deepcopy(t),
+                    "table_at_start": copy.deepcopy(t),
+                    "classes": {
+                        tag: copy.deepcopy(cls)
+                        for tag in (("10", "20") if p == "kv" else ("1", "32"))
+                    },
+                }
+                for p, t in start.items()
+            },
+        }
+        self.refuse = ""  # a pool whose table the store refuses
+
+    def get_pool_rules_state(self):
+        return json.dumps(self.st)
+
+    def set_pool_rules(self, pool, text):
+        if pool == self.refuse:
+            raise ValueError(f"pool {pool}: refused")
+        entry = self.st["pools"][pool]
+        entry["table"] = {**json.loads(text), "version": entry["table"]["version"] + 1}
+
+    def set_eviction_watermarks(self, tier, high, low):
+        if not 0 < low < high <= 1:
+            raise ValueError("watermarks must satisfy 0 < low < high <= 1")
+        for w in self.st["eviction_watermarks"].values():
+            if w["tier"] == tier:
+                w.update(high=high, low=low, version=w["version"] + 1)
+
+
+def test_every_rule_field_and_watermark_is_a_setting_with_its_start():
+    fake = FakeStore()
+    doc = settings.Store(fake).get()
+    s = doc["settings"]
+    assert doc["api"] == "settings/1" and doc["boot_id"] == "7" and doc["revision"] == 1
+    assert s["state.32.weight"] == {
+        "type": "number",
+        "minimum": rules.W_MIN,
+        "maximum": rules.W_MAX,
+        "current_value": 4,
+        "initial_value": 4,
+        "description": s["state.32.weight"]["description"],
+    }
+    assert s["state.1.retain_s"]["enum"] == list(rules.RETAIN)
+    assert s["state.1.promote"]["enum"] == list(rules.PROMOTE)
+    assert s["state.1.admit"]["type"] == "boolean"
+    # a chain pool's admit and demote are there to be read, and fixed
+    assert s["kv.10.admit"] == {
+        "type": "boolean",
+        "current_value": True,
+        "writable": False,
+        "description": s["kv.10.admit"]["description"],
+    }
+    assert "kv.10.weight" in s and s["kv.10.weight"].get("writable") is not False
+    # the top tier's pair, not the last tier's: lowering that one loses data for good
+    assert "watermarks.DRAM.high" in s and "watermarks.SSD.high" not in s
+    assert all(
+        "initial_value" in e for e in s.values() if e.get("writable") is not False
+    )
+
+
+def test_a_change_by_another_path_is_in_force_and_the_start_stands():
+    fake = FakeStore()
+    store = settings.Store(fake)
+    before = store.get()
+    fake.set_pool_rules(
+        "state", json.dumps({"policy": "x", "rules": {"32": {"weight": 64}}})
+    )
+    fake.set_eviction_watermarks("DRAM", 0.99, 0.97)
+    doc = store.get()
+    w = doc["settings"]["state.32.weight"]
+    assert (w["current_value"], w["initial_value"]) == (64, 4)
+    assert (
+        w["maximum"] == 64
+    )  # what is in force is told, outside what a tuner searches too
+    assert doc["revision"] > before["revision"] and doc["boot_id"] == before["boot_id"]
+    high = doc["settings"]["watermarks.DRAM.high"]
+    assert (high["current_value"], high["initial_value"]) == (0.99, 0.95)
+    # its range holds the start too, and a write of the start is taken although it is two steps down
+    assert high["minimum"] <= 0.95
+    code, _ = store.post({"values": {"watermarks.DRAM.low": 0.9}})
+    assert code == 200
+    assert store.post({"values": {"watermarks.DRAM.high": 0.95}})[0] == 200
+
+
+def test_a_ladder_tells_a_value_in_force_that_is_none_of_its_steps():
+    fake = FakeStore()
+    fake.set_pool_rules("state", json.dumps({"rules": {"1": {"retain_s": 300}}}))
+    enum = settings.Store(fake).get()["settings"]["state.1.retain_s"]["enum"]
+    assert (
+        enum[enum.index(256) + 1] == 300
+        and enum[-1] == 0
+        and len(set(enum)) == len(enum)
+    )
+
+
+def test_a_write_is_taken_whole_or_not_at_all():
+    fake = FakeStore()
+    store = settings.Store(fake)
+    first = json.loads(fake.get_pool_rules_state())
+    for values, word in (
+        ({"state.1.weight": 2, "state.9.weight": 2}, "not a setting"),
+        ({"state.1.weight": 2, "state.32.weight": 64}, "not in"),
+        ({"state.1.weight": 2, "state.1.admit": 1}, "not a boolean"),
+        ({"state.1.weight": 2, "state.1.retain_s": 33}, "not one of"),
+        ({"state.1.weight": 2, "kv.10.admit": False}, "fixed"),
+        ({"watermarks.DRAM.low": 0.5}, "not in"),
+    ):
+        code, reply = store.post({"values": values})
+        assert (
+            code == 400 and reply["error"] == "invalid" and word in reply["detail"]
+        ), reply
+        assert json.loads(fake.get_pool_rules_state()) == first
+    code, doc = store.post(
+        {
+            "values": {
+                "state.1.weight": 2,
+                "kv.20.weight": 0.5,
+                "watermarks.DRAM.high": 0.97,
+            }
+        }
+    )
+    assert code == 200 and doc["revision"] == 4  # two tables and one pair
+    got = {n: e["current_value"] for n, e in doc["settings"].items()}
+    assert (got["state.1.weight"], got["kv.20.weight"]) == (2, 0.5)
+    assert got["watermarks.DRAM.high"] == 0.97
+    assert got["state.32.weight"] == 4  # the rules that were not written stay
+    # the store refuses the second pool's table: the first pool's is put back
+    fake.refuse = "state"
+    before = {n: e["current_value"] for n, e in store.get()["settings"].items()}
+    code, reply = store.post({"values": {"kv.10.weight": 8, "state.1.weight": 4}})
+    assert code == 400 and "refused" in reply["detail"]
+    assert {n: e["current_value"] for n, e in store.get()["settings"].items()} == before
+
+
+def test_a_pair_keeps_its_order_and_drops_by_a_step():
+    fake = FakeStore()
+    store = settings.Store(fake)
+    s = store.get()["settings"]
+    high, low = s["watermarks.DRAM.high"], s["watermarks.DRAM.low"]
+    assert (high["minimum"], high["maximum"]) == (0.93, rules.MARK_MAX)
+    assert (low["minimum"], low["maximum"]) == (0.88, 0.94)
+    # each value is one its setting takes, and together they cross: refused, nothing written
+    code, reply = store.post(
+        {"values": {"watermarks.DRAM.high": 0.93, "watermarks.DRAM.low": 0.94}}
+    )
+    assert code == 400 and "not under" in reply["detail"]
+    assert store.get()["revision"] == 1
+    # the library's own check lets a drop back to the start through, and no other of that size
+    st = json.loads(fake.get_pool_rules_state())
+    assert writes.marks_plan(st, {"umbp.watermarks.DRAM.low": 0.8}, state.at_start(st))[
+        0
+    ]
+
+
+def test_a_write_can_be_held_to_what_the_writer_read():
+    fake = FakeStore()
+    store = settings.Store(fake)
+    doc = store.get()
+    held = {"if_revision": doc["revision"], "if_boot_id": doc["boot_id"]}
+    fake.set_eviction_watermarks("DRAM", 0.96, 0.9)  # somebody else writes
+    code, reply = store.post({"values": {"state.1.weight": 2}, **held})
+    assert (code, reply["error"]) == (409, "conflict")
+    held["if_revision"] = store.get()["revision"]
+    assert store.post({"values": {"state.1.weight": 2}, **held})[0] == 200
+    fake.st["started_unix_s"] = 8  # the store restarted
+    held["if_revision"] = store.get()["revision"]
+    code, reply = store.post({"values": {"state.1.weight": 4}, **held})
+    assert (code, reply["error"]) == (409, "conflict")
+    assert store.post({"values": {"state.1.weight": 4}, "if_revision": 1.5})[0] == 400
+
+
+def test_the_same_operation_is_carried_out_once():
+    fake = FakeStore()
+    store = settings.Store(fake)
+    body = {"values": {"state.1.weight": 2}, "operation_id": "ctl.1@1"}
+    code, doc = store.post(body)
+    assert code == 200 and doc["operation_id"] == "ctl.1@1"
+    assert doc["operations"]["ctl.1@1"] == {
+        "state": "succeeded",
+        "values": body["values"],
+    }
+    code, again = store.post(body)
+    assert code == 200 and again["revision"] == doc["revision"]
+    code, reply = store.post({**body, "values": {"state.1.weight": 4}})
+    assert (code, reply["error"]) == (409, "conflict")
+    assert store.post({"values": {"state.1.weight": 2}, "operation_id": ""})[0] == 400
+    for i in range(settings.OPERATIONS + 2):  # the last ones are kept, no more
+        store.post({"values": {"state.1.weight": 2 + i % 2}, "operation_id": f"op{i}"})
+    kept = store.get()["operations"]
+    assert len(kept) == settings.OPERATIONS and "ctl.1@1" not in kept
+
+
+def test_a_store_of_one_tier_says_what_has_no_effect():
+    s = settings.Store(FakeStore(tiers=("DRAM",))).get()["settings"]
+    assert s["state.1.demote"]["applicable"] is False and s["state.1.demote"]["reason"]
+    assert "applicable" not in s["state.1.weight"]
+    assert not any(n.startswith("watermarks.") for n in s)
+
+
+def test_a_store_that_does_not_tell_its_start_tells_no_initial_value():
+    fake = FakeStore()
+    for e in fake.st["pools"].values():
+        del e["table_at_start"]
+    s = settings.Store(fake).get()["settings"]
+    assert "initial_value" not in s["state.1.weight"]
+    assert s["state.1.weight"]["current_value"] == 1
+
+
+def test_advice_is_what_the_tuner_reads_in_the_samples(monkeypatch):
+    fake = FakeStore()
+    store = settings.Store(fake)
+    assert store.get()["advice"] == []  # no sample yet
+    told = {
+        "values": {
+            "umbp.state.32.admit": False,  # a change
+            "umbp.state.1.weight": 1,  # in force already
+            "umbp.state.7.admit": False,  # of a class the document does not have
+        },
+        "why": {
+            "window_s": 115.04,
+            "classes": {
+                "umbp.state.32": {
+                    "held_gb": 0.42581,
+                    "held_share": 0.4361,
+                    "given_gb": 0.0,
+                }
+            },
+        },
+        "text": ["umbp.state.32 held 0.4 GB and gave back 0.0 GB"],
+    }
+    seen = {}
+
+    def tune(samples, **kw):
+        seen.update(kw, n=len(samples))
+        return told
+
+    monkeypatch.setattr(settings.autotune, "tune", tune)
+    store.sample()
+    store.sample()
+    advice = store.get()["advice"]
+    assert advice == [
+        {
+            "values": {"state.32.admit": False},
+            "why": {
+                "text": "umbp.state.32 held 0.4 GB and gave back 0.0 GB",
+                "window_s": 115.0,
+                "held_gb": 0.4258,
+                "held_share": 0.4361,
+                "given_gb": 0.0,
+            },
+        }
+    ]
+    assert seen["n"] == 2 and seen["chain"] == ("kv",)
+    # taken, it is in force and is advised no longer
+    assert store.post({"values": advice[0]["values"]})[0] == 200
+    assert store.get()["advice"] == []
+    # a tuner that fails leaves the settings readable
+    monkeypatch.setattr(settings.autotune, "tune", lambda *a, **k: 1 / 0)
+    assert store.get()["advice"] == [] and store.get()["settings"]
+    # the store's counters began again: the samples of the run before are dropped
+    fake.st["started_unix_s"] = 8
+    store.sample()
+    assert len(store.samples) == 1
+
+
+def _call(url, body=None, key="", kind="application/json"):
+    data = (
+        None
+        if body is None
+        else (body if isinstance(body, bytes) else json.dumps(body).encode())
+    )
+    headers = {"Content-Type": kind} if data is not None else {}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    try:
+        with urllib.request.urlopen(
+            urllib.request.Request(url, data, headers), timeout=10
+        ) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+@pytest.fixture
+def served():
+    made = []
+
+    def start(**kw):
+        server = settings.serve(settings.Store(FakeStore()), port=0, **kw)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        made.append(server)
+        return "http://%s:%d/settings" % server.server_address[:2]
+
+    yield start
+    for server in made:
+        server.shutdown()
+        server.server_close()
+
+
+def test_over_http_a_write_needs_the_credential_and_json(served):
+    url = served(admin_key="s3cret")
+    code, doc = _call(url)
+    assert code == 200 and doc["api"] == "settings/1"  # reads are open
+    write = {"values": {"state.1.weight": 2}}
+    assert _call(url, write)[0] == 401
+    assert _call(url, write, key="wrong")[0] == 401
+    assert _call(url)[1]["revision"] == doc["revision"]
+    assert _call(url, write, key="s3cret", kind="text/plain")[0] == 415
+    assert _call(url, b"{not json", key="s3cret")[0] == 400
+    code, after = _call(url, write, key="s3cret")
+    assert code == 200 and after["settings"]["state.1.weight"]["current_value"] == 2
+    assert _call(url.replace("/settings", "/other"))[0] == 404
+    # no credential is set up: no write is taken, whatever it carries
+    assert _call(served(), write, key="s3cret")[0] == 403
+    # behind a gateway that checks: none is asked for here
+    assert _call(served(open_writes=True), write)[0] == 200
