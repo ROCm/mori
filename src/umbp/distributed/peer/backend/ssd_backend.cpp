@@ -729,6 +729,9 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
           results[i].page_size = cfg_.page_size;
           results[i].file_ref =
               TransferRef::File(loc->fd, loc->value_offset, loc->readable_size, handle);
+          // The reader keeps the hold until its DMA returns, so the range
+          // cannot go to another key meanwhile (SSDTier::LocateRecord).
+          results[i].hold = loc->hold;
           continue;
         }
       }

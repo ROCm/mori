@@ -291,9 +291,9 @@ TEST_F(OffsetAllocatorLayout, NotReusedWhileReadHolds) {
   EXPECT_TRUE(ReadsBack(*tier, "d", vd));
 }
 
-// Under GDS a FileRef reader holds no pin, so a freed allocation is not
-// reused until the retired-file grace ends.  Meanwhile its bytes count as
-// free (they return without more eviction) but no record can use them.
+// Under GDS a freed allocation is not reused until the retired-file grace
+// ends.  Meanwhile its bytes count as free (they return without more eviction)
+// but no record can use them.
 TEST_F(OffsetAllocatorLayout, FreedAfterRetiredGrace) {
   const auto va = ValueFor(1), vb = ValueFor(2);
   {
@@ -301,9 +301,10 @@ TEST_F(OffsetAllocatorLayout, FreedAfterRetiredGrace) {
     auto tier = MakeTier(dir, 1 * kRecord);
     tier->SetRetiredFileHook(nullptr, std::chrono::seconds(60));
     ASSERT_TRUE(tier->Write("a", va.data(), va.size()));
-    const auto loc = tier->LocateRecord("a");
+    auto loc = tier->LocateRecord("a");
     ASSERT_TRUE(loc.has_value());
     EXPECT_EQ(loc->value_size, va.size());
+    loc->hold.reset();  // the reader is done: only the grace keeps the range
     ASSERT_TRUE(tier->Evict("a"));
     EXPECT_EQ(tier->Capacity().first, 0u);
     EXPECT_EQ(tier->SpaceStats().allocated_bytes, kRecord);
@@ -1074,6 +1075,94 @@ TEST_F(OffsetAllocatorLayout, OrdersEvictionFalse) {
   seg_cfg.layout_mode = UMBPSsdLayoutMode::SegmentedLog;
   SSDTier seg(seg_dir, 4 * kRecord, seg_cfg);
   EXPECT_TRUE(seg.Capabilities().orders_eviction);
+}
+
+// A zero-copy reader keeps RecordLocation::hold until its read returns.  Until
+// then the range stays the record's, also after the grace: a late read must
+// not see another key's bytes.
+TEST_F(OffsetAllocatorLayout, LocateRecordHoldKeepsTheRangeFromReuse) {
+  const std::string dir = Dir("hold");
+  auto tier = MakeTier(dir, 2 * kRecord);
+  tier->SetRetiredFileHook(nullptr, std::chrono::milliseconds(1));
+  const auto va = ValueFor(1), vb = ValueFor(2), vc = ValueFor(3);
+  ASSERT_TRUE(tier->Write("a", va.data(), va.size()));
+  ASSERT_TRUE(tier->Write("b", vb.data(), vb.size()));
+  auto loc = tier->LocateRecord("a");
+  ASSERT_TRUE(loc.has_value());
+  ASSERT_NE(loc->hold, nullptr);
+
+  ASSERT_TRUE(tier->Evict("a"));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));  // the grace ends
+  EXPECT_FALSE(tier->Write("c", vc.data(), vc.size())) << "a held range went to another key";
+  std::vector<char> raw(va.size());
+  ASSERT_EQ(pread(loc->fd, raw.data(), raw.size(), static_cast<off_t>(loc->value_offset)),
+            static_cast<ssize_t>(raw.size()));
+  EXPECT_EQ(raw, va) << "the late read did not see its own bytes";
+
+  const uint64_t held_offset = loc->value_offset;
+  loc.reset();       // the read returns
+  tier->Capacity();  // the tier unpins the range, which then waits out the grace
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  ASSERT_TRUE(tier->Write("c", vc.data(), vc.size()));
+  const auto loc_c = tier->LocateRecord("c");
+  ASSERT_TRUE(loc_c.has_value());
+  EXPECT_EQ(loc_c->value_offset, held_offset);
+  EXPECT_TRUE(ReadsBack(*tier, "c", vc));
+}
+
+// Two zero-copy readers of one record: the range stays held until the last
+// one is done.
+TEST_F(OffsetAllocatorLayout, TwoHoldsKeepTheRangeUntilBothAreDone) {
+  const std::string dir = Dir("two_holds");
+  auto tier = MakeTier(dir, 2 * kRecord);
+  const auto va = ValueFor(1), vb = ValueFor(2), vc = ValueFor(3);
+  ASSERT_TRUE(tier->Write("a", va.data(), va.size()));
+  ASSERT_TRUE(tier->Write("b", vb.data(), vb.size()));
+  auto first = tier->LocateRecord("a");
+  auto second = tier->LocateRecord("a");
+  ASSERT_TRUE(first && second);
+  ASSERT_TRUE(tier->Evict("a"));
+  first.reset();
+  EXPECT_FALSE(tier->Write("c", vc.data(), vc.size())) << "one reader is still reading";
+  second.reset();
+  EXPECT_TRUE(tier->Write("c", vc.data(), vc.size()));
+  EXPECT_TRUE(ReadsBack(*tier, "c", vc));
+}
+
+// A reader can finish after the tier is gone.  Its release then reaches no
+// tier.
+TEST_F(OffsetAllocatorLayout, HoldOutlivesTheTier) {
+  const std::string dir = Dir("hold_outlives");
+  auto tier = MakeTier(dir, 2 * kRecord);
+  const auto va = ValueFor(1);
+  ASSERT_TRUE(tier->Write("a", va.data(), va.size()));
+  auto loc = tier->LocateRecord("a");
+  ASSERT_TRUE(loc.has_value());
+  tier.reset();
+  loc.reset();  // no crash, no use of the destroyed tier
+}
+
+// Clear replaces the allocator.  A hold handed out before the Clear must not
+// unpin a record that the new allocator placed at the same offset.
+TEST_F(OffsetAllocatorLayout, HoldFromBeforeClearDoesNotUnpinAfterIt) {
+  const std::string dir = Dir("hold_clear");
+  auto tier = MakeTier(dir, 2 * kRecord);
+  const auto va = ValueFor(1), vb = ValueFor(2), vx = ValueFor(3), vc = ValueFor(4);
+  ASSERT_TRUE(tier->Write("a", va.data(), va.size()));
+  auto old_loc = tier->LocateRecord("a");
+  ASSERT_TRUE(old_loc.has_value());
+  tier->Clear();
+
+  ASSERT_TRUE(tier->Write("b", vb.data(), vb.size()));
+  ASSERT_TRUE(tier->Write("x", vx.data(), vx.size()));
+  auto loc_b = tier->LocateRecord("b");
+  ASSERT_TRUE(loc_b.has_value());
+  EXPECT_EQ(loc_b->value_offset, old_loc->value_offset);  // same offset, new record
+  old_loc.reset();                                        // the stale release
+  ASSERT_TRUE(tier->Evict("b"));
+  EXPECT_FALSE(tier->Write("c", vc.data(), vc.size())) << "the stale release unpinned \"b\"";
+  loc_b.reset();
+  EXPECT_TRUE(tier->Write("c", vc.data(), vc.size()));
 }
 
 TEST_F(OffsetAllocatorLayout, RestartStartsEmpty) {

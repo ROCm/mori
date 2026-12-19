@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -81,6 +82,10 @@ struct RecordLocation {
   uint64_t readable_size = 0;  // 4 KiB-aligned padded length safe to read
   uint64_t value_size = 0;     // logical value length (<= readable_size)
   bool direct_io = false;      // fd is O_DIRECT — a hipFile fastpath precondition
+  // The bytes at this location stay this record's while any copy of `hold`
+  // lives.  Keep it until the zero-copy read returns.  Empty when the tier
+  // never rewrites the bytes in place.
+  std::shared_ptr<const void> hold;
 };
 
 // Room for one value that a file engine writes in place at `location`.

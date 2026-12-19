@@ -274,6 +274,20 @@ class SSDTier : public TierBackend {
   // offset_allocator layout only: the allocations of the data file (segment
   // 0).  Guarded by mu_.
   std::unique_ptr<offset::RecordAllocator> records_;
+
+  // offset_allocator layout only.  LocateRecord pins the allocation for the
+  // zero-copy reader, and the release of its RecordLocation::hold puts the
+  // value_offset here.  The release does not take mu_, because the reader can
+  // release the hold while it holds its own locks.  The tier unpins these
+  // offsets under mu_ (DrainHoldReleasesLocked).
+  struct HoldReleases {
+    std::mutex mu;
+    std::vector<uint64_t> offsets;
+    std::atomic<size_t> count{0};
+  };
+  std::shared_ptr<HoldReleases> hold_releases_ = std::make_shared<HoldReleases>();
+  // Caller holds mu_.  Unpins the offsets of the released holds.
+  void DrainHoldReleasesLocked() const;
 };
 
 }  // namespace mori::umbp
