@@ -190,6 +190,10 @@ message RegisterMemoryRequest {
   uint64 ipc_offset = 10;
   uint64 alloc_base = 11;
   reserved 12;
+  // GPU_IPC: PCI bus id of device_id ("0000:75:00.0"). device_id is an ordinal
+  // in the worker's HIP_VISIBLE_DEVICES view; the server maps the bus id to its
+  // own ordinal. Empty (older clients) keeps device_id as the server ordinal.
+  string pci_bus_id = 32;
 }
 
 message DeregisterMemoryRequest {

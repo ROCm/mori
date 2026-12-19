@@ -1684,15 +1684,35 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     return true;
   }
 
-  bool HasIdenticalGpuRegion(const ::umbp::RegisterMemoryRequest& request) {
+  bool HasIdenticalGpuRegion(const ::umbp::RegisterMemoryRequest& request, int device_id) {
     std::shared_lock<std::shared_mutex> lock(memory_mu_);
     auto it = memory_.find(request.client_id());
     if (it == memory_.end()) return false;
     return std::any_of(it->second.begin(), it->second.end(), [&](const RegisteredMemory& mem) {
       return mem.kind == MemoryKind::kGpuIpc && mem.worker_base == request.worker_base() &&
-             mem.size == request.size() && mem.device_id == request.device_id() &&
+             mem.size == request.size() && mem.device_id == device_id &&
              mem.alloc_base == request.alloc_base();
     });
+  }
+
+  // The client's device_id is an ordinal in its own HIP_VISIBLE_DEVICES view.
+  // A worker that sees GPUs 2,3 as 0,1 would otherwise have its copies run on
+  // (and its memory opened from) the server's GPUs 0,1. Map the PCI bus id to
+  // this process's ordinal; keep device_id when the client sent none (older
+  // clients) or this server cannot see that GPU.
+  int ServerDeviceFor(const ::umbp::RegisterMemoryRequest& request) {
+    const int client_device = request.device_id();
+    if (request.pci_bus_id().empty()) return client_device;
+    int device = -1;
+    if (hipDeviceGetByPCIBusId(&device, request.pci_bus_id().c_str()) != hipSuccess || device < 0) {
+      (void)hipGetLastError();
+      MORI_UMBP_WARN(
+          "[StandaloneServer] GPU {} is not visible to the server; using the client's "
+          "device={} for client_id={}",
+          request.pci_bus_id(), client_device, request.client_id());
+      return client_device;
+    }
+    return device;
   }
 
   std::optional<RegisteredMemory> InsertOrReplaceRegion(const std::string& client_id,
@@ -1782,13 +1802,14 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       SetBool(response, false, "invalid GPU IPC registration payload");
       return;
     }
-    if (HasIdenticalGpuRegion(request)) {
+    const int device_id = ServerDeviceFor(request);
+    if (HasIdenticalGpuRegion(request, device_id)) {
       SetBool(response, true);
       return;
     }
 
-    const IpcKey key{request.client_id(), request.device_id(), request.alloc_base()};
-    ScopedHipDevice device_guard(request.device_id());
+    const IpcKey key{request.client_id(), device_id, request.alloc_base()};
+    ScopedHipDevice device_guard(device_id);
     if (!device_guard.IsValid()) {
       SetBool(response, false, "hipSetDevice failed for the requested device_id");
       return;
@@ -1831,7 +1852,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     entry.worker_base = request.worker_base();
     entry.size = request.size();
     entry.kind = MemoryKind::kGpuIpc;
-    entry.device_id = request.device_id();
+    entry.device_id = device_id;
     entry.alloc_base = request.alloc_base();
     entry.client_id = request.client_id();
     // Both modes declare the imported mapping to the inner backend; only Local
@@ -1860,9 +1881,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     if (old_mem.has_value()) ReleaseRegisteredMemory(*old_mem);
     MORI_UMBP_INFO(
         "[StandaloneServer] registered GPU IPC client_id={} worker_base=0x{:x} size={}MB "
-        "device={}",
-        request.client_id(), request.worker_base(), request.size() / (1024 * 1024),
-        request.device_id());
+        "device={} client_device={} bus_id={}",
+        request.client_id(), request.worker_base(), request.size() / (1024 * 1024), device_id,
+        request.device_id(), request.pci_bus_id().empty() ? "-" : request.pci_bus_id());
     SetBool(response, true);
   }
 

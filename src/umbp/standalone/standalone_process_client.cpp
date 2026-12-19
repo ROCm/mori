@@ -993,6 +993,16 @@ bool StandaloneProcessClient::RegisterDeviceMemory(uintptr_t ptr, size_t size, i
   for (const auto& tag : standalone_config_.tags) req.add_tags(tag);
   req.set_kind(::umbp::MEMORY_KIND_GPU_IPC);
   req.set_device_id(device_id);
+  // device_id is an ordinal in this process's visible-device view, which the
+  // server may not share; the bus id names the physical GPU.
+  char bus_id[64] = {0};
+  if (hipDeviceGetPCIBusId(bus_id, sizeof(bus_id), device_id) == hipSuccess) {
+    req.set_pci_bus_id(bus_id);
+  } else {
+    (void)hipGetLastError();
+    MORI_UMBP_WARN("[StandaloneProcessClient] hipDeviceGetPCIBusId failed for device {}",
+                   device_id);
+  }
   req.set_ipc_handle(reinterpret_cast<const char*>(&handle), sizeof(handle));
   req.set_ipc_offset(ipc_offset);
   req.set_alloc_base(allocation_address);
