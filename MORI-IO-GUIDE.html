@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-IO Introduction &mdash; MORI development (192b1008) documentation</title>
+  <title>MORI-IO Introduction &mdash; MORI development (e0534a9a) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=4d406fbc"></script>
+      <script src="_static/documentation_options.js?v=26c2c4a9"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -310,10 +310,10 @@
 <td><p>Remove a backend</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">register_remote_engine(desc)</span></code></p></td>
-<td><p>Register a remote engine. A key already registered for another process, e.g. a peer that restarted under its key, is deregistered first, as by <code class="docutils literal notranslate"><span class="pre">deregister_remote_engine</span></code>, with a warning. Each engine draws a random <code class="docutils literal notranslate"><span class="pre">incarnation</span></code> when it is created, so this holds even when the restarted peer has the same address, port and pid. Registering the description it has again changes nothing, nor does one of the same engine taken before it bound its port. Registrations and deregistrations of one key run one at a time. Releases the GIL</p></td>
+<td><p>Register a remote engine. A key already registered for another process, e.g. a peer that restarted under its key, is deregistered first, as by <code class="docutils literal notranslate"><span class="pre">deregister_remote_engine</span></code>, with a warning. Each engine draws a random <code class="docutils literal notranslate"><span class="pre">incarnation</span></code> when it is created, so this holds even when the restarted peer has the same address, port and pid. Registering the description it has again changes nothing, nor does one of the same engine taken before it bound its port. Registrations and deregistrations of one key run one at a time.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">deregister_remote_engine(desc)</span></code></p></td>
-<td><p>Deregister a remote engine. Over RDMA this fences it and at once unfences it: every QP to it is cut and its in-flight transfers fail, sessions to it report <code class="docutils literal notranslate"><span class="pre">alive()</span></code> False, its routes, memory regions, cached sessions and received notifications are forgotten, and its queued <code class="docutils literal notranslate"><span class="pre">pop_peer_failure()</span></code> events are dropped. The cut QPs are destroyed after <code class="docutils literal notranslate"><span class="pre">MORI_IO_FENCE_RELEASE_DELAY_MS</span></code>, and the engine is told in the background which were cut, so if it is still up it rebuilds its ends on its next transfer. To reconnect, for example after the peer restarted under the same key, register it again: new sessions get new QPs and fetch its memory regions anew. Connection builds to it already under way are waited out. An engine the application fenced stays fenced: deregistering it does not unfence it. A description of an engine the key was since registered over is ignored, with a warning, so a late cleanup of a restarted peer leaves its replacement connected. Over XGMI, sessions to it report <code class="docutils literal notranslate"><span class="pre">alive()</span></code> False and refuse transfers, its cached sessions are forgotten, and the IPC mappings of its memory are closed once the transfers already issued have finished (they complete, unlike over RDMA); a session made after registering it again maps its memory anew. Releases the GIL</p></td>
+<td><p>Deregister a remote engine. Over RDMA this fences it and at once unfences it: every QP to it is cut and its in-flight transfers fail, sessions to it report <code class="docutils literal notranslate"><span class="pre">alive()</span></code> False, its routes, memory regions, cached sessions and received notifications are forgotten, and its queued <code class="docutils literal notranslate"><span class="pre">pop_peer_failure()</span></code> events are dropped. The cut QPs are destroyed after <code class="docutils literal notranslate"><span class="pre">MORI_IO_FENCE_RELEASE_DELAY_MS</span></code>, and the engine is told in the background which were cut, so if it is still up it rebuilds its ends on its next transfer. To reconnect, for example after the peer restarted under the same key, register it again: new sessions get new QPs and fetch its memory regions anew. Connection builds to it already under way are waited out. An engine the application fenced stays fenced: deregistering it does not unfence it. A description of an engine the key was since registered over is ignored, with a warning, so a late cleanup of a restarted peer leaves its replacement connected. Over XGMI, sessions to it report <code class="docutils literal notranslate"><span class="pre">alive()</span></code> False and refuse transfers, its cached sessions are forgotten, and the IPC mappings of its memory are closed once the transfers already issued have finished (they complete, unlike over RDMA); a session made after registering it again maps its memory anew.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">fence_remote_engine(engine_key)</span></code></p></td>
 <td><p>Cut a peer off from this engine’s memory so buffers it was writing into can be reused. Returns a <code class="docutils literal notranslate"><span class="pre">FenceResult</span></code>; only trust it when <code class="docutils literal notranslate"><span class="pre">ok</span></code> is set (<code class="docutils literal notranslate"><span class="pre">endpoints_failed</span> <span class="pre">==</span> <span class="pre">0</span></code>, and <code class="docutils literal notranslate"><span class="pre">peer_known</span></code>: this engine had a connection with the key or has it registered, so a mistyped key is not ok). A known key can still be another peer’s; a caller that cannot rule that out should also expect <code class="docutils literal notranslate"><span class="pre">endpoints_fenced</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>. Only RDMA connections can be cut: once XGMI, fabric or OFI could have handed a peer access to this engine’s memory (a mapping, an import or a key, which outlive deregistration), the fence reports that path as a failed endpoint, so <code class="docutils literal notranslate"><span class="pre">ok</span></code> stays false. The peer stays fenced (refused in both directions) until <code class="docutils literal notranslate"><span class="pre">unfence_remote_engine</span></code></p></td>
@@ -350,6 +350,9 @@
 </tr>
 </tbody>
 </table>
+<p>The engine and session methods release the GIL while they run, so other Python threads go on
+while one of them waits on a peer, on a memory registration or on another thread’s backend
+change.</p>
 <p><strong>TransferStatus methods:</strong></p>
 <table class="docutils align-default">
 <thead>
@@ -957,7 +960,7 @@ notification failure tests reproducible; normal builds add no wait.</p>
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-12-18.
+      <span class="lastupdated">Last updated on 2026-12-19.
       </span></p>
   </div>
 
