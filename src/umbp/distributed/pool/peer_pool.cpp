@@ -2243,22 +2243,25 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   size_t ranked_next = 0;
   size_t master_keys = 0;
   size_t window = kLocalEvictBatch;
-  // Stop polling a ranking that returned only stale or in-flight keys.
+  // Stop asking a ranking whose whole answer named no key this pass had not
+  // tried: it repeats itself (a master names the keys in flight for as long
+  // as they are).  One that goes on to other keys (the L1 pools) is asked
+  // again, whatever its last answer freed.
   bool ranking_spent = false;
-  uint64_t covered_at_answer = covered;
+  size_t tried_at_answer = settled.size();
   PoolRules::WeighCursor resume;
   while (covered < budget && !nothing_left && !drained()) {
     if (stopping()) break;
     if (!ranking_spent && (!ranked.has_value() || ranked_next >= ranked->size())) {
       ranked = ranked_for(budget - covered, std::chrono::milliseconds(0));
       ranked_next = 0;
-      covered_at_answer = covered;
+      tried_at_answer = settled.size();
     }
     if (!ranking_spent && ranked.has_value() && ranked_next < ranked->size()) {
       const size_t before = evicted_keys;
       evict_some(*ranked, &ranked_next, /*named=*/true);  // stale entries just yield kNone
       master_keys += evicted_keys - before;
-      if (ranked_next >= ranked->size() && covered == covered_at_answer) ranking_spent = true;
+      if (ranked_next >= ranked->size() && settled.size() == tried_at_answer) ranking_spent = true;
       continue;
     }
     auto offers = backend->EvictionCandidates(window);
