@@ -3,6 +3,9 @@ cmake_minimum_required(VERSION 3.19)
 set(CMAKE_CXX_FLAGS_DEBUG "-g -O0")
 set(CMAKE_CXX_FLAGS_RELEASE "-O3")
 set(CMAKE_CXX_FLAGS_O3DEBUG "-ggdb -O3")
+# Keep frame pointers. The abseil that gRPC links walks them when a mutex is
+# taken and reads past the stack through frames built without them.
+add_compile_options(-fno-omit-frame-pointer)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
