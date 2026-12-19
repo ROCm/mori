@@ -85,6 +85,10 @@ class SpdkSsdTier : public TierBackend {
   bool Exists(const std::string& key) const override;
   bool Evict(const std::string& key) override;
   std::pair<size_t, size_t> Capacity() const override;
+  // What a write asks of the allocator: the value in whole device blocks (AlignUp).
+  uint64_t ChargedBytes(const std::string& /*key*/, size_t size) const override {
+    return AlignUp(size);
+  }
   void Clear() override;
 
   std::vector<bool> BatchWrite(const std::vector<std::string>& keys,
@@ -154,7 +158,7 @@ class SpdkSsdTier : public TierBackend {
   }
 
   size_t AlignUp(size_t size) const {
-    return (size + block_size_ - 1) & ~(static_cast<size_t>(block_size_) - 1);
+    return static_cast<size_t>(BlockChargedBytes(size, block_size_));
   }
 
   SharedDmaPool EnsureDmaPool();

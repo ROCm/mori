@@ -112,6 +112,10 @@ std::pair<size_t, size_t> PeerSsdManager::Capacity() const {
   return backend_->Capacity();
 }
 
+uint64_t PeerSsdManager::ChargedBytes(const std::string& key, uint64_t size) const {
+  return backend_ ? backend_->ChargedBytes(key, static_cast<size_t>(size)) : size;
+}
+
 bool PeerSsdManager::Exists(const std::string& key) const {
   std::lock_guard<std::mutex> lock(mutex_);
   return owned_.find(key) != owned_.end();
@@ -388,7 +392,9 @@ std::vector<EvictionOffer> PeerSsdManager::EvictionCandidates(size_t max_count) 
     if (evicting_.count(key) != 0) continue;
     auto owned_it = owned_.find(key);
     if (owned_it == owned_.end()) continue;  // defensive; lru_/owned_ stay in sync
-    candidates.push_back(EvictionOffer{key, owned_it->second.size});
+    // Report the charge the tier will reclaim. Zero means unknown size.
+    const uint64_t size = owned_it->second.size;
+    candidates.push_back(EvictionOffer{key, size == 0 ? 0 : ChargedBytes(key, size)});
   }
   return candidates;
 }

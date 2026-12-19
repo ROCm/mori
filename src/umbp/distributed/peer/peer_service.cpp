@@ -219,6 +219,8 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     entry.remote_writer = true;
     entry.writer_requires_fabric = request->require_fabric();
     entry.writer_offers_pull = request->offer_owner_pull();
+    entry.rule_pool = request->rule_pool();
+    entry.rule_tag = request->rule_tag();
     auto pool_result = pool_->BatchAllocate({entry}).front();
     auto* backend = Backend(pool_result.backend_id);
     const auto& result = pool_result.allocation;
@@ -341,6 +343,8 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
       entry.remote_writer = true;
       entry.writer_requires_fabric = request->entries(i).require_fabric();
       entry.writer_offers_pull = request->entries(i).offer_owner_pull();
+      entry.rule_pool = request->entries(i).rule_pool();
+      entry.rule_tag = request->entries(i).rule_tag();
       entries.push_back(std::move(entry));
     }
     auto results = pool_->BatchAllocate(entries);
@@ -477,8 +481,21 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     std::vector<BufferMemoryDescBytes> batch_descs;
     std::vector<std::vector<bool>> desc_seen(BackendRegistry::kMaxBackends);
     uint64_t total_bytes = 0;
-    auto resolved = pool_ == nullptr ? std::vector<PoolResolvedEntry>{}
-                                     : pool_->BatchResolve(keys, /*include_descs=*/!omit_descs);
+    // What the reader says its ranges of each key add up to, for the key's
+    // class counters.  The extents name no window: the whole object is
+    // resolved, as for a reader that says nothing.
+    std::vector<ObjectExtent> taken;
+    if (static_cast<size_t>(request->ranged_bytes_size()) == keys.size()) {
+      taken.resize(keys.size());
+      for (size_t i = 0; i < keys.size(); ++i) {
+        taken[i].ranged_bytes = request->ranged_bytes(static_cast<int>(i));
+      }
+    }
+    auto resolved = pool_ == nullptr
+                        ? std::vector<PoolResolvedEntry>{}
+                        : pool_->BatchResolve(keys, /*include_descs=*/!omit_descs,
+                                              /*allow_file_refs=*/false, ResolveReader::kRemote,
+                                              taken.empty() ? nullptr : &taken);
     for (size_t i = 0; i < resolved.size() && i < entries.size(); ++i) {
       auto& result = resolved[i];
       auto& r = result.resolved;

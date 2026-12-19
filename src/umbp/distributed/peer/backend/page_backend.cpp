@@ -917,18 +917,38 @@ std::vector<EvictionOffer> PageBackend::EvictionCandidates(size_t max_count) {
   std::shared_lock<std::shared_mutex> lock(mutex_);
   if (!track_eviction_order_) return out;
   const auto now = std::chrono::steady_clock::now();
+  const int64_t now_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
   std::lock_guard<std::mutex> lru_lock(lru_mutex_);
+  uint64_t walked = 0;
   for (auto it = lru_.rbegin(); it != lru_.rend() && out.size() < max_count; ++it) {
+    ++walked;
     auto owned_it = owned_.find(*it);
     if (owned_it == owned_.end()) continue;  // defensive; lru_/owned_ stay in sync
     // Skip what Evict() refuses for good (a read lease); a pinned key is
     // offered so the caller can count it as in flight.
     if (HasActiveReadLeaseLocked(owned_it->second, now)) continue;
     // Whole pages, as Capacity() counts them.
-    out.push_back(
-        EvictionOffer{*it, static_cast<uint64_t>(owned_it->second.pages.size()) * page_size_});
+    const int64_t idle_ns = now_ns - owned_it->second.last_touch_ns;
+    out.push_back(EvictionOffer{*it,
+                                static_cast<uint64_t>(owned_it->second.pages.size()) * page_size_,
+                                idle_ns > 0 ? idle_ns / 1000000 : 0});
   }
+  most_walked_in_a_hold_ = std::max(most_walked_in_a_hold_, walked);
   return out;
+}
+
+uint64_t PageBackend::MostWalkedInAHoldForTest() const {
+  std::lock_guard<std::mutex> lru_lock(lru_mutex_);
+  return most_walked_in_a_hold_;
+}
+
+MediumBackend::Holding PageBackend::GetHolding(const std::string& key) const {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  const auto it = owned_.find(key);
+  if (it == owned_.end()) return {};
+  const bool leased = HasActiveReadLeaseLocked(it->second, std::chrono::steady_clock::now());
+  return {true, !leased, static_cast<uint64_t>(it->second.pages.size()) * page_size_};
 }
 
 size_t PageBackend::Touch(const std::vector<std::string>& keys) {
@@ -968,6 +988,9 @@ std::vector<bool> PageBackend::Lease(const std::vector<std::string>& keys,
 
 void PageBackend::TouchLruLocked(const std::string& key, OwnedSlot& slot) {
   if (!track_eviction_order_) return;
+  slot.last_touch_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
   if (slot.in_lru) {
     lru_.splice(lru_.begin(), lru_, slot.lru_it);
     return;

@@ -112,6 +112,7 @@ class InstrumentedBackend final : public MediumBackend {
   // Ordering only, not an operation: nothing is freed, so nothing is counted.
   // The eviction that follows is an Evict() call and is measured there.
   void TrackEvictionOrder() override { inner_->TrackEvictionOrder(); }
+  Holding GetHolding(const std::string& key) const override { return inner_->GetHolding(key); }
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override {
     return inner_->EvictionCandidates(max_count);
   }
@@ -147,6 +148,9 @@ class InstrumentedBackend final : public MediumBackend {
 
   // ---- bootstrap / local endpoints: pass-through ----
   uint64_t PageSize() const override { return inner_->PageSize(); }
+  uint64_t ChargedBytes(const std::string& key, uint64_t bytes) const override {
+    return inner_->ChargedBytes(key, bytes);
+  }
   std::vector<BufferMemoryDescBytes> AllBufferDescs() const override {
     return inner_->AllBufferDescs();
   }
@@ -162,6 +166,8 @@ class InstrumentedBackend final : public MediumBackend {
   }
   std::shared_ptr<const ChangeHook> change_hook_;
 
+  static constexpr int kLatencyBuckets = 27;
+
   // One op's accumulators.  Relaxed atomics: these are read once per metrics
   // tick from another thread and are never correctness state, so ordering
   // against the data plane buys nothing.
@@ -169,6 +175,9 @@ class InstrumentedBackend final : public MediumBackend {
     std::atomic<uint64_t> batches{0};
     std::atomic<uint64_t> nanos{0};
     std::atomic<uint64_t> bytes{0};
+    // Calls by duration: bucket 0 is under 1 us, bucket k is [2^(k-1), 2^k) us,
+    // the last one everything from 2^(kLatencyBuckets-2) us (about 33.6 s) up.
+    std::atomic<uint64_t> latency[kLatencyBuckets] = {};
   };
 
   // Per (op, status) entry counts.  A fixed array rather than a map because the

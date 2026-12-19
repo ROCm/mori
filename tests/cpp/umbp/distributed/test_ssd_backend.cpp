@@ -27,25 +27,36 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "umbp/common/fd_limit.h"
+#include "umbp/distributed/peer/backend/instrumented_backend.h"
+#include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/peer/backend/ssd_backend.h"
+#include "umbp/distributed/peer/ssd/peer_ssd_manager.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/pool/tier_transition.h"
 #include "umbp/distributed/transfer/composite_transfer_engine.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp/distributed/transfer/posix_engine.h"
+#include "umbp/local/tiers/segment/segment_format.h"
+#include "umbp/local/tiers/tier_backend.h"
+#include "umbp/storage/spdk/offset_allocator.hpp"
 #ifdef UMBP_ENABLE_GDS
 #include <hip/hip_runtime.h>
 
@@ -170,6 +181,8 @@ class SsdBackendTest : public ::testing::Test {
     std::iota(v.begin(), v.end(), seed);
     return v;
   }
+
+  void CheckCharges(SsdBackend* backend, bool blocks);
 
   uint64_t PagesInUse() {
     return Samples(*backend_, MORI_UMBP_METRIC_BACKEND_MEDIUM_STATE)["staging_pages_in_use"];
@@ -1397,6 +1410,248 @@ TEST_F(SsdBackendExtentTest, KillSwitchRestoresWholeObjectStaging) {
   ASSERT_TRUE(got[0].found);
   EXPECT_EQ(got[0].covered_size, 0u);
   EXPECT_EQ(DeviceReadBytes() - before, kObject);
+}
+
+// A tier move writes the object into the SSD's file ahead of its commit.  The commit's
+// duration, which the metrics decorator's latency buckets hold, has to carry that write.
+TEST_F(SsdBackendTest, ACommitAfterAnInPlaceWriteCarriesTheWriteTime) {
+  constexpr uint64_t kObject = 8ull << 20;
+  Start(/*staging_pages=*/static_cast<uint32_t>(2 * kObject / kPageSize),
+        std::chrono::milliseconds{500}, /*ssd_capacity=*/64 * kObject);
+  auto ssd_owned = MakeInstrumentedBackend(std::move(backend_));
+  MediumBackend* ssd = ssd_owned.get();
+  PageBackend::OwnershipConfig ownership;
+  ownership.buffer_sizes = {2 * kObject};
+  auto dram_owned = MakePageBackend(TierType::DRAM, kPageSize, ownership, std::chrono::seconds{30},
+                                    std::chrono::seconds{30});
+  ASSERT_TRUE(dram_owned->Init(&engine_));
+  MediumBackend* dram = dram_owned.get();
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("dram", std::move(dram_owned)));
+  ASSERT_TRUE(registry.Register("ssd", std::move(ssd_owned)));
+
+  const auto payload = Payload(kObject, 5);
+  const auto slot = dram->BatchAllocate({AllocateRequest{"k", payload.size()}})[0];
+  ASSERT_EQ(slot.outcome, AllocateOutcome::kSuccessAllocated);
+  std::vector<TransferItem> items;
+  for (size_t page = 0; page < slot.pages.size(); ++page) {
+    TransferItem item;
+    item.tag = page;
+    item.size = std::min<uint64_t>(kPageSize, payload.size() - page * kPageSize);
+    item.src =
+        TransferRef::HostBytes(const_cast<char*>(payload.data()) + page * kPageSize, item.size);
+    item.dst = dram->BufferRef(slot.pages[page].buffer_index);
+    item.dst_offset = static_cast<uint64_t>(slot.pages[page].page_index) * kPageSize;
+    items.push_back(item);
+  }
+  ASSERT_TRUE(engine_.Transfer(items, nullptr));
+  ASSERT_TRUE(dram->BatchCommit({CommitRequest{slot.slot_id, "k"}})[0].success);
+
+  TierTransitionExecutor executor(&registry, &engine_);
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(executor
+                  .Execute("k", registry.BackendId(dram), {registry.BackendId(ssd)},
+                           /*remove_source=*/true)
+                  .success);
+  const auto wall_nanos = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
+          .count());
+
+  EXPECT_EQ(Samples(*ssd, MORI_UMBP_METRIC_BACKEND_MEDIUM_EVENTS_TOTAL)["write_in_place"], 1u);
+  uint64_t commit_nanos = 0;
+  for (const auto& m : ssd->SampleMetrics()) {
+    if (std::string(m.name) != MORI_UMBP_METRIC_BACKEND_OP_SECONDS_TOTAL) continue;
+    for (const auto& label : m.labels) {
+      if (label.first == "op" && label.second == "commit") commit_nanos = m.value;
+    }
+  }
+  EXPECT_GE(commit_nanos, wall_nanos / 2)
+      << "the commit of a " << kObject << "-byte object took " << commit_nanos << " ns of a "
+      << wall_nanos << " ns move";
+  ssd->Shutdown();
+}
+
+// Exercise the SPDK tier's accounting without a device. Only allocations matter here.
+class BlockChargingTier final : public TierBackend {
+ public:
+  static constexpr size_t kCapacity = 16 * 8192;
+  BlockChargingTier() : TierBackend(StorageTier::LOCAL_SSD) {}
+
+  uint64_t ChargedBytes(const std::string&, size_t size) const override {
+    return BlockChargedBytes(size, 4096);
+  }
+  bool Write(const std::string& key, const void*, size_t size) override {
+    std::lock_guard lock(mu_);
+    auto allocation = allocator_->allocate(ChargedBytes(key, size));
+    return allocation && held_.emplace(key, std::move(*allocation)).second;
+  }
+  bool ReadIntoPtr(const std::string&, uintptr_t, size_t) override { return false; }
+  bool Exists(const std::string& key) const override {
+    std::lock_guard lock(mu_);
+    return held_.count(key) != 0;
+  }
+  bool Evict(const std::string& key) override {
+    std::lock_guard lock(mu_);
+    return held_.erase(key) != 0;
+  }
+  std::pair<size_t, size_t> Capacity() const override {
+    return {allocator_->get_metrics().allocated_size_, kCapacity};
+  }
+  void Clear() override {
+    std::lock_guard lock(mu_);
+    held_.clear();
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::shared_ptr<::umbp::offset_allocator::OffsetAllocator> allocator_ =
+      ::umbp::offset_allocator::OffsetAllocator::createAligned(0, kCapacity, 4096);
+  std::unordered_map<std::string, ::umbp::offset_allocator::OffsetAllocationHandle> held_;
+};
+
+class BlockSsd final : public SsdBackend {
+ public:
+  using SsdBackend::SsdBackend;
+  bool ranked_only = false;
+  std::vector<EvictionOffer> EvictionCandidates(size_t count) override {
+    if (ranked_only) return {};
+    return SsdBackend::EvictionCandidates(count);
+  }
+};
+
+std::unique_ptr<BlockSsd> MakeBlockSsd() {
+  SsdBackend::Config cfg;
+  cfg.page_size = kPageSize;
+  cfg.staging_pages = 8;
+  cfg.ssd.enabled = true;
+  auto manager = std::make_unique<PeerSsdManager>(std::make_unique<BlockChargingTier>());
+  return std::make_unique<BlockSsd>(std::move(cfg), std::move(manager), nullptr);
+}
+
+uint64_t UsedBytesOf(const MediumBackend& backend) {
+  const auto cap = backend.Capacity();
+  return cap.total_bytes - cap.available_bytes;
+}
+
+void SsdBackendTest::CheckCharges(SsdBackend* backend, bool blocks) {
+  for (size_t size : {1u, 4096u, 4097u, 60000u}) {
+    SCOPED_TRACE(size);
+    const std::string key = "v" + std::to_string(size);
+    const auto before = UsedBytesOf(*backend);
+    ASSERT_TRUE(Put(backend, key, Payload(size, 'a')));
+    const auto took = UsedBytesOf(*backend) - before;
+    const auto record = segment::RecordBytes(key.size(), size);
+    EXPECT_EQ(took, blocks ? BlockChargedBytes(size, 4096) : record);
+    if (blocks) EXPECT_NE(took, record);
+    EXPECT_EQ(backend->ChargedBytes(key, size), took);
+    const auto holding = backend->GetHolding(key);
+    EXPECT_TRUE(holding.held);
+    EXPECT_EQ(holding.charged_bytes, took);
+  }
+  const auto absent = backend->GetHolding("absent");
+  EXPECT_FALSE(absent.held);
+  EXPECT_EQ(absent.charged_bytes, 0u);
+}
+
+TEST_F(SsdBackendTest, SaysAKeyTakesARecordOfTheFile) { CheckCharges(Start(), /*blocks=*/false); }
+
+TEST_F(SsdBackendTest, SaysAKeyTakesWhatATierOfWholeBlocksCharges) {
+  backend_ = MakeBlockSsd();
+  ASSERT_TRUE(backend_->Init(&registrar_));
+  CheckCharges(backend_.get(), /*blocks=*/true);
+}
+
+// Each 4,097-byte value costs two blocks. A missing size costs one staging page,
+// the whole 64 KiB reclaim budget. Disable local fallback when testing a ranking.
+TEST_F(SsdBackendTest, OffersAKeyForWhatTheTierCharges) {
+  enum Order { Local, Ranked, Deferred, Withheld, Unsized };
+  const struct {
+    Order order;
+    size_t freed;
+    size_t ranked;
+    uint64_t reported_bytes = 4097;
+  } cases[] = {{Local, 8, 0},
+               {Ranked, 8, 8},
+               {Deferred, 8, 8, 4096},  // stale ranking says one block, the key now costs two
+               {Withheld, 0, 0},
+               {Unsized, 1, 1, 0}};
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.order);
+    auto owned = MakeBlockSsd();
+    auto* ssd = owned.get();
+    ASSERT_TRUE(ssd->Init(&registrar_));
+    BackendRegistry registry;
+    ASSERT_TRUE(registry.Register("ssd", std::move(owned)));
+    std::vector<EvictionOffer> named;
+    for (int i = 0; i < 16; ++i) {
+      const std::string key = "b" + std::to_string(i);
+      ASSERT_TRUE(Put(ssd, key, Payload(4097, 's')));
+      named.push_back({key, test.reported_bytes});
+    }
+    ASSERT_EQ(UsedBytesOf(*ssd), BlockChargingTier::kCapacity);
+    const auto offers = ssd->EvictionCandidates(16);
+    ASSERT_EQ(offers.size(), 16u);
+    for (const auto& offer : offers) EXPECT_EQ(offer.bytes, 8192u);
+
+    std::promise<void> release;
+    auto ready = release.get_future().share();
+    std::atomic<bool> answered{false};
+    PeerPool pool(&registry, MakeSingleBackendPolicy());
+    if (test.order != Local) {
+      ssd->ranked_only = true;
+      pool.SetEvictionCandidateSource(
+          [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+            if (test.order == Withheld) return std::nullopt;
+            // Keep a second worker pass from consuming another unsized answer.
+            if (test.order == Unsized && answered.exchange(true)) return std::nullopt;
+            if (test.order == Deferred &&
+                ready.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+              ADD_FAILURE() << "Timed out waiting to release the ranking";
+              return std::nullopt;
+            }
+            return named;
+          },
+          /*in_process=*/test.order != Deferred);
+    }
+    ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(ssd), 0.9, 0.5));
+    pool.RunLocalEvictionOnceForTest();
+    if (test.order == Deferred) {
+      EXPECT_EQ(ssd->OwnedKeyCount(), 16u);
+      release.set_value();
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+      while (ssd->OwnedKeyCount() == 16 && std::chrono::steady_clock::now() < deadline) {
+        pool.RunLocalEvictionOnceForTest();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      // Passes are serialized. Wait for any worker pass to publish its counters.
+      pool.RunLocalEvictionOnceForTest();
+    }
+    EXPECT_EQ(ssd->OwnedKeyCount(), 16 - test.freed);
+    EXPECT_EQ(UsedBytesOf(*ssd), (16 - test.freed) * 8192);
+    EXPECT_EQ(pool.LocalEvictionStats().keys, test.freed);
+    EXPECT_EQ(pool.LocalEvictionStats().master_keys, test.ranked);
+  }
+}
+
+TEST(SsdBackendCharge, TheBlockChargeIsWhatTheOffsetAllocatorCounts) {
+  for (uint32_t block : {512u, 4096u}) {
+    auto allocator = ::umbp::offset_allocator::OffsetAllocator::createAligned(0, 1ULL << 30, block);
+    ASSERT_NE(allocator, nullptr);
+    std::vector<::umbp::offset_allocator::OffsetAllocationHandle> held;
+    for (uint64_t size : {1u, 511u, 512u, 513u, 4095u, 4096u, 4097u, 120000u, (2u << 20) + 1}) {
+      SCOPED_TRACE(size);
+      const uint64_t charge = BlockChargedBytes(size, block);
+      EXPECT_EQ(charge % block, 0u);
+      EXPECT_GE(charge, size);
+      EXPECT_LT(charge, size + block);
+      const uint64_t before = allocator->get_metrics().allocated_size_;
+      auto handle = allocator->allocate(charge);
+      ASSERT_TRUE(handle.has_value());
+      EXPECT_EQ(allocator->get_metrics().allocated_size_ - before, charge);
+      held.push_back(std::move(*handle));
+    }
+  }
+  EXPECT_EQ(BlockChargedBytes(4096, 0), 4096u);
 }
 
 }  // namespace

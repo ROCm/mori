@@ -161,6 +161,10 @@ struct AllocateResult {
 struct CommitRequest {
   uint64_t slot_id = 0;
   std::string key;
+  // Time the writer spent putting the bytes into a file range the allocation handed out
+  // (AllocateResult::file_ref).  The metrics decorator adds it to the commit's duration, so a
+  // commit is the device write on both write paths; a medium does not read it.
+  uint64_t in_place_write_nanos = 0;
 };
 
 struct CommitResult {
@@ -239,6 +243,15 @@ inline uint64_t NextCopyGeneration() {
 
 inline ResolveOutcome EffectiveResolveOutcome(const ResolvedEntry& entry) {
   return entry.found ? ResolveOutcome::kFound : entry.outcome;
+}
+
+// Bytes a reader takes from a found entry: the extent it asked for, else the
+// window the medium published, else the whole object.
+inline uint64_t ResolvedReadBytes(const ResolvedEntry& entry, const ObjectExtent* extent) {
+  if (extent != nullptr && extent->length != 0) {
+    return extent->offset < entry.size ? std::min(extent->length, entry.size - extent->offset) : 0;
+  }
+  return entry.covered_size != 0 ? entry.covered_size : entry.size;
 }
 
 struct EvictResult {
@@ -342,6 +355,16 @@ class MediumBackend : public MetricSource {
   // Up to `max_count` unprotected keys, coldest first, with the bytes each
   // frees.  Frees nothing; Evict() re-checks.  Empty if no order is kept.
   virtual std::vector<EvictionOffer> EvictionCandidates(size_t /*max_count*/) { return {}; }
+  // Rankings can name a key the medium did not offer or whose size changed.
+  struct Holding {
+    bool held = false;
+    bool evictable = false;
+    uint64_t charged_bytes = 0;  // Includes leased pages. Zero means unknown.
+  };
+  virtual Holding GetHolding(const std::string& key) const {
+    const bool held = Contains(key);
+    return {held, held, 0};
+  }
 
   // True when EvictionCandidates() is the only order that frees this medium's
   // space, so local eviction must not substitute the master's ranking.  The
@@ -500,6 +523,15 @@ class MediumBackend : public MetricSource {
   // Page size of this medium.  Also mirrored into every AllocateResult /
   // ResolvedEntry so a batch spanning backends stays self-describing.
   virtual uint64_t PageSize() const = 0;
+  // What `bytes` of value stored under `key` take of this medium's capacity, as Capacity()
+  // counts them: whole pages.  A medium that charges something else (an SSD: a record of a
+  // file, whole blocks of a device) says what, so that the bytes a class holds on it add
+  // up with the tier's own figures.  GetHolding() tells the same for a key the medium holds.
+  virtual uint64_t ChargedBytes(const std::string& key, uint64_t bytes) const {
+    (void)key;
+    const uint64_t page = PageSize();
+    return page == 0 ? bytes : (bytes + page - 1) / page * page;
+  }
 
   // Descs for ALL configured buffers, ascending by buffer_index, so a
   // first-contact writer can hydrate its peer-side cache in one round trip

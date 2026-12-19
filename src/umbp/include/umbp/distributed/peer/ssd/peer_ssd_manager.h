@@ -80,6 +80,9 @@ class PeerSsdManager {
 
   // {used_bytes, total_bytes}.  Reported via heartbeat as TierType::SSD.
   std::pair<size_t, size_t> Capacity() const;
+  // What a value of `size` bytes under `key` takes of that capacity: the tier's own word
+  // (TierBackend::ChargedBytes).  No tier: the value's own bytes.
+  uint64_t ChargedBytes(const std::string& key, uint64_t size) const;
 
   bool Exists(const std::string& key) const;
 
@@ -132,7 +135,8 @@ class PeerSsdManager {
   // Coldest first, skipping keys being read, pinned or evicted.  Frees nothing.
   // When the tier orders its own eviction (OrdersEviction()), its order is used
   // and each offer carries the bytes the tier credits it with; otherwise the
-  // order is this class's LRU and an offer carries the key's size.
+  // order is this class's LRU and an offer carries what the tier charges for the
+  // key (ChargedBytes of its size).
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count);
 
   // True when only the tier's own order frees space (the segment-log SSD tier

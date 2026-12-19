@@ -33,6 +33,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -45,6 +46,7 @@
 #include "umbp/distributed/master/master_client.h"
 #include "umbp/distributed/master/master_server.h"
 #include "umbp/distributed/peer/backend/medium_backend.h"
+#include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/pool_client.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp/distributed/transfer/plan_builder.h"
@@ -131,6 +133,115 @@ TEST(PoolClientRangesUnit, FusedCopyDoesNotSkipUnattemptedKey) {
               (std::vector<bool>{copied, true}));
     EXPECT_EQ(fallback, source);
   }
+}
+
+// Simulate file reads on the CPU. The file handle points to the one page
+// backing this test value. Its normal page hold keeps the bytes alive.
+struct FileRefBackend final : PageBackend {
+  using PageBackend::PageBackend;
+  std::atomic<int> busy{0}, file_refs{0}, paged{0};
+  std::atomic<bool> fail{false};
+
+  std::vector<ResolvedEntry> BatchResolve(const std::vector<std::string>& keys, bool descs,
+                                          bool files, ResolveReader reader,
+                                          const std::vector<ObjectExtent>* extents) override {
+    auto out = PageBackend::BatchResolve(keys, descs, false, reader, extents);
+    for (auto& entry : out) {
+      if (!entry.found) continue;
+      if (files) {
+        const auto page = entry.pages.at(0);
+        auto* base = static_cast<char*>(BufferRef(page.buffer_index).host_ptr);
+        entry.file_ref = TransferRef::File(STDIN_FILENO, 0, entry.size,
+                                           base + page.page_index * entry.page_size);
+        entry.pages.clear();
+        ++file_refs;
+      } else if (fail || busy > 0) {
+        entry = {};
+        entry.outcome = fail ? ResolveOutcome::kFailed : ResolveOutcome::kBusy;
+        if (!fail) --busy;
+      } else {
+        ++paged;
+      }
+    }
+    return out;
+  }
+};
+
+struct FileRefTestEngine final : HostTestEngine {
+  bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
+    return (src.IsFile() || src.HasHostPtr()) && dst.HasHostPtr();
+  }
+  std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override {
+    for (auto& plan : plans) {
+      if (!plan.src.IsFile()) continue;
+      EXPECT_EQ(plan.dst.loc, mori::io::MemoryLocationType::GPU);
+      plan.src = TransferRef::HostBytes(plan.src.gds_handle, plan.src.size);
+    }
+    return HostTestEngine::Submit(std::move(plans));
+  }
+};
+
+struct FileRefPlatform final : GatherTestPlatform {
+  FileRefPlatform() : GatherTestPlatform(false) {}
+  FileRefBackend* backend = nullptr;
+  Engines CreateTransferEngine(const PoolClientConfig&,
+                               const std::vector<BackendInstanceConfig>&) override {
+    return {std::make_unique<FileRefTestEngine>(), nullptr};
+  }
+  std::unique_ptr<MediumBackend> CreateBackend(const BackendInstanceConfig&, uint64_t page_size,
+                                               const PoolClientConfig& pool) override {
+    PageBackend::OwnershipConfig ownership;
+    ownership.buffer_sizes.assign(pool.dram.buffer_sizes.begin(), pool.dram.buffer_sizes.end());
+    auto made =
+        std::make_unique<FileRefBackend>(TierType::DRAM, page_size, ownership,
+                                         std::chrono::seconds(30), std::chrono::milliseconds(1));
+    backend = made.get();
+    return made;
+  }
+};
+
+TEST(PoolClientRulesUnit, AFileRefItsReaderCannotReadThroughIsNotCountedAsARead) {
+  PoolClientConfig config;
+  config.dram_page_size = 4096;
+  config.dram.buffer_sizes = {8 * config.dram_page_size};
+  auto platform = std::make_shared<FileRefPlatform>();
+  PoolClient client(config, platform);
+  ASSERT_TRUE(client.Init());
+  auto* backend = platform->backend;
+  ASSERT_NE(backend, nullptr);
+  const std::vector<char> a(32, 'a'), b(32, 'b');
+  const KeyClasses classes{"kv", {4}, {}};
+  ASSERT_EQ(client.BatchPut({"a", "b"}, {a.data(), b.data()}, {32, 32}, &classes),
+            (std::vector<bool>{true, true}));
+  const auto reads = [&] {
+    const std::string state = client.GetPoolRulesState();
+    std::smatch found;
+    const std::regex field(R"("reads"\s*:\s*([0-9]+))");
+    return std::regex_search(state, found, field) ? std::stoi(found[1]) : -1;
+  };
+  ASSERT_EQ(reads(), 0);
+
+  // In one batch, only the host destination needs a second resolve for pages.
+  std::vector<char> device(32), host(32);
+  ASSERT_TRUE(client.RegisterMemory(device.data(), 32, mori::io::MemoryLocationType::GPU, 0));
+  ASSERT_EQ(client.BatchGet({"a", "b"}, {device.data(), host.data()}, {32, 32}),
+            (std::vector<bool>{true, true}));
+  EXPECT_EQ(device, a);
+  EXPECT_EQ(host, b);
+  EXPECT_EQ(backend->file_refs.load(), 2);
+  EXPECT_EQ(backend->paged.load(), 1);
+  EXPECT_EQ(reads(), 2);
+
+  backend->busy = 3;
+  std::fill(host.begin(), host.end(), 0);
+  ASSERT_TRUE(client.Get("b", host.data(), host.size()));
+  EXPECT_EQ(host, b);
+  EXPECT_EQ(backend->busy.load(), 0);
+  EXPECT_EQ(reads(), 3);
+
+  backend->fail = true;
+  EXPECT_FALSE(client.Get("b", host.data(), host.size()));
+  EXPECT_EQ(reads(), 3);
 }
 
 }  // namespace

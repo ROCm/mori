@@ -52,16 +52,25 @@ class DistributedClient : public IUMBPClient {
 
   // ---- IUMBPClient interface ----
   bool Put(const std::string& key, uintptr_t src, size_t size) override;
+  bool Put(const std::string& key, uintptr_t src, size_t size, const KeyClasses& classes) override;
   bool Get(const std::string& key, uintptr_t dst, size_t size) override;
   bool Exists(const std::string& key) const override;
 
   std::vector<bool> BatchPut(const std::vector<std::string>& keys,
                              const std::vector<uintptr_t>& srcs,
                              const std::vector<size_t>& sizes) override;
+  std::vector<bool> BatchPut(const std::vector<std::string>& keys,
+                             const std::vector<uintptr_t>& srcs, const std::vector<size_t>& sizes,
+                             const KeyClasses& classes) override;
   std::vector<bool> BatchPutWithDepth(const std::vector<std::string>& keys,
                                       const std::vector<uintptr_t>& srcs,
                                       const std::vector<size_t>& sizes,
                                       const std::vector<int>& depths) override;
+  std::vector<bool> BatchPutWithDepth(const std::vector<std::string>& keys,
+                                      const std::vector<uintptr_t>& srcs,
+                                      const std::vector<size_t>& sizes,
+                                      const std::vector<int>& depths,
+                                      const KeyClasses& classes) override;
   std::vector<bool> BatchGet(const std::vector<std::string>& keys,
                              const std::vector<uintptr_t>& dsts,
                              const std::vector<size_t>& sizes) override;
@@ -78,6 +87,12 @@ class DistributedClient : public IUMBPClient {
                                    const std::vector<std::vector<uintptr_t>>& srcs,
                                    const std::vector<std::vector<size_t>>& sizes,
                                    const std::vector<std::vector<size_t>>& dst_offsets) override;
+  std::vector<bool> BatchPutRanges(const std::vector<std::string>& keys,
+                                   const std::vector<size_t>& object_sizes,
+                                   const std::vector<std::vector<uintptr_t>>& srcs,
+                                   const std::vector<std::vector<size_t>>& sizes,
+                                   const std::vector<std::vector<size_t>>& dst_offsets,
+                                   const KeyClasses& classes) override;
   std::vector<bool> BatchExists(const std::vector<std::string>& keys) const override;
   std::vector<bool> BatchContains(const std::vector<std::string>& keys) const override;
   size_t BatchExistsConsecutive(const std::vector<std::string>& keys) const override;
@@ -85,6 +100,16 @@ class DistributedClient : public IUMBPClient {
   size_t BatchTouch(const std::vector<std::string>& keys) override;
   size_t BatchRemove(const std::vector<std::string>& keys) override;
   bool SetLocalEvictionHooks(LocalEvictionHooks hooks) override;
+  size_t BatchSetKeyClass(const std::string& pool, const std::vector<std::string>& keys,
+                          const std::vector<uint32_t>& tags,
+                          const std::vector<uint64_t>& labels = {}) override;
+  bool ListPoolObjects(uint64_t cursor, uint64_t epoch, uint32_t max_objects, uint32_t slice_us,
+                       uint32_t gap_us, PoolObjectPage* page) override;
+  bool SetPoolRules(const std::string& pool, const std::string& table_json,
+                    std::string* error = nullptr) override;
+  std::string GetPoolRulesState() override;
+  bool SetEvictionWatermarks(const std::string& tier, double high_watermark, double low_watermark,
+                             std::string* error = nullptr) override;
 
   bool Clear() override;
   bool Flush() override;

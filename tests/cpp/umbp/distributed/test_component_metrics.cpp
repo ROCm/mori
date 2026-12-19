@@ -439,6 +439,52 @@ TEST_F(InstrumentedBackendMetrics, RecordsTimeSpentInsideTheMedium) {
   EXPECT_LT(seconds, 1.0);
 }
 
+TEST_F(InstrumentedBackendMetrics, PublishesCallDurationsAsCumulativeBuckets) {
+  const auto bucket = [this](const char* op, const char* le) {
+    return collector_.Counter(Identity(MORI_UMBP_METRIC_BACKEND_OP_SECONDS_BUCKET,
+                                       {{"tier", TierTypeName(backend_->Tier())},
+                                        {"backend", backend_->Name()},
+                                        {"op", op},
+                                        {"le", le}}));
+  };
+  Publish();
+  EXPECT_DOUBLE_EQ(bucket("commit", "1e-06"), 0.0) << "every bucket exists before its first call";
+  EXPECT_DOUBLE_EQ(bucket("resolve", "+Inf"), 0.0);
+  EXPECT_DOUBLE_EQ(bucket("evict", "+Inf"), -1.0) << "only the write and the read are published";
+
+  PutKey("a", 64);
+  PutKey("b", 64);
+  backend_->BatchResolve({"a", "b"}, false);
+  Publish();
+  // Cumulative: the last bucket is the number of batch calls, and no bucket
+  // holds more than the one after it.  A commit on a mock ends well inside 1 s.
+  EXPECT_DOUBLE_EQ(bucket("commit", "+Inf"), 2.0);
+  EXPECT_DOUBLE_EQ(bucket("commit", "1.048576"), 2.0);
+  EXPECT_DOUBLE_EQ(bucket("resolve", "+Inf"), 1.0);
+  EXPECT_LE(bucket("commit", "1e-06"), bucket("commit", "0.001024"));
+  EXPECT_LE(bucket("commit", "0.001024"), bucket("commit", "1.048576"));
+}
+
+TEST_F(InstrumentedBackendMetrics, TheBucketsComeWithTheirSumAndTheirCount) {
+  // A reader of a Prometheus page takes <base>_bucket for a histogram only
+  // with <base>_sum beside it, and reads the mean from _sum over _count.
+  const auto of = [this](const char* name, const char* op) {
+    return collector_.Counter(Identity(
+        name,
+        {{"tier", TierTypeName(backend_->Tier())}, {"backend", backend_->Name()}, {"op", op}}));
+  };
+  PutKey("a", 64);
+  PutKey("b", 64);
+  Publish();
+  EXPECT_DOUBLE_EQ(of(MORI_UMBP_METRIC_BACKEND_OP_SECONDS_COUNT, "commit"), 2.0);
+  EXPECT_DOUBLE_EQ(of(MORI_UMBP_METRIC_BACKEND_OP_SECONDS_COUNT, "resolve"), 0.0);
+  EXPECT_GT(of(MORI_UMBP_METRIC_BACKEND_OP_SECONDS_SUM, "commit"), 0.0);
+  EXPECT_DOUBLE_EQ(of(MORI_UMBP_METRIC_BACKEND_OP_SECONDS_SUM, "commit"),
+                   of(MORI_UMBP_METRIC_BACKEND_OP_SECONDS_TOTAL, "commit"));
+  EXPECT_DOUBLE_EQ(of(MORI_UMBP_METRIC_BACKEND_OP_SECONDS_SUM, "evict"), -1.0)
+      << "only the ops that publish buckets";
+}
+
 TEST_F(InstrumentedBackendMetrics, ForwardsEveryCallToTheWrappedBackend) {
   // The decorator is on the live data path; behaviour must be untouched.
   PutKey("k", 100);
