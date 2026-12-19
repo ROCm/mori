@@ -125,7 +125,8 @@ class PeerSsdManager {
   // Frees one key; false if it is being read or pinned (inflight_reads_ > 0).
   // Marks the key in evicting_ under the lock, evicts outside it, and only on
   // success removes owned_/lru_ and queues a REMOVE (never while the bytes
-  // still exist; no double evict).  PeerPool::Evict holds the lifecycle lock,
+  // still exist; no double evict).  A tier that dropped the key after a failed
+  // read is a success too.  PeerPool::Evict holds the lifecycle lock,
   // so this never overlaps a Clear.
   bool Evict(const std::string& key);
 
@@ -210,6 +211,12 @@ class PeerSsdManager {
   // re-fetchable).  Call before the copy pipeline starts / before any IO (not
   // synchronized against Write/PrepareRead).  No-op when SSD is disabled.
   void DiscardLeftoverOnStartup();
+
+  // After a failed read: the tier drops a key whose CRC check failed, so a key
+  // the tier no longer holds leaves owned_ too (REMOVE SSD), instead of staying
+  // owned and failing every later read.
+  void ForgetDropped(const std::vector<std::string>& keys);
+  uint64_t ReadDropped() const { return metrics_.read_dropped.load(std::memory_order_relaxed); }
 
   // Prometheus-only observability snapshots (see metrics_ below), sampled by
   // SsdBackend::SampleMetrics; never drive correctness.
@@ -359,6 +366,7 @@ class PeerSsdManager {
     std::atomic<uint64_t> read_not_found{0};
     std::atomic<uint64_t> read_size_too_large{0};
     std::atomic<uint64_t> read_error{0};
+    std::atomic<uint64_t> read_dropped{0};  // keys dropped after a failed CRC check
     // Single-flight accounting.  A requester that finds no in-flight read of
     // the key is a "lead" (it is the one that issues device IO); one that finds
     // an in-flight read is a "dup" — a concurrent request for the identical key

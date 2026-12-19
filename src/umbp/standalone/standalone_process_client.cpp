@@ -197,6 +197,7 @@ void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
   SetEnv("UMBP_SSD_BACKEND", config.ssd.ssd_backend);
   SetEnv("UMBP_SSD_HIGH_WM", config.ssd.high_watermark);
   SetEnv("UMBP_SSD_LOW_WM", config.ssd.low_watermark);
+  SetEnv("UMBP_SSD_VERIFY_CRC", config.ssd.verify_crc);
   SetEnv("UMBP_SPDK_BDEV", config.ssd.spdk_bdev_name);
   SetEnv("UMBP_SPDK_REACTOR_MASK", config.ssd.spdk_reactor_mask);
   SetEnv("UMBP_SPDK_MEM_MB", config.ssd.spdk_mem_size_mb);

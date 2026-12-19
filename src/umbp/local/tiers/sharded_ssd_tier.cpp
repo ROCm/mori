@@ -120,6 +120,7 @@ ShardedSsdTier::ShardedSsdTier(std::vector<std::unique_ptr<TierBackend>> shards,
     auto cap = shards_[i]->Capacity();
     used_hint_[i] = cap.first;
     shard_total_.push_back(cap.second);
+    drops_corrupt_keys_ = drops_corrupt_keys_ && shards_[i]->DropsCorruptKeys();
   }
   io_threads_ = io_threads > 0 ? io_threads : static_cast<int>(shards_.size());
   MORI_UMBP_INFO("[ShardedSsdTier] {} shard(s), io_threads={}", shards_.size(), io_threads_);
@@ -158,6 +159,14 @@ void ShardedSsdTier::RefreshHintsLocked() {
   for (size_t i = 0; i < shards_.size(); ++i) used_hint_[i] = shards_[i]->Capacity().first;
 }
 
+void ShardedSsdTier::RemapLocked(const std::string& key, int shard, size_t size) {
+  // Map the key only if the shard still holds it.  An Evict that ran after the
+  // write removed it from the shard and from the map, and it must stay gone.
+  if (key_shard_.count(key) != 0 || !shards_[shard]->Exists(key)) return;
+  key_shard_.emplace(key, KeyLoc{static_cast<uint32_t>(shard), size});
+  ReserveLocked(shard, size);
+}
+
 int ShardedSsdTier::ShardOf(const std::string& key) const {
   std::shared_lock<std::shared_mutex> lock(map_mu_);
   return LookupLocked(key);
@@ -172,12 +181,10 @@ std::vector<std::pair<size_t, size_t>> ShardedSsdTier::PerShardCapacity() const 
 
 bool ShardedSsdTier::Write(const std::string& key, const void* data, size_t size) {
   int shard;
-  bool is_new;
   {
     std::unique_lock<std::shared_mutex> lock(map_mu_);
     shard = LookupLocked(key);
-    is_new = shard < 0;
-    if (is_new) {
+    if (shard < 0) {
       RefreshHintsLocked();
       shard = PickShardLocked(size);
       if (shard < 0) {
@@ -189,20 +196,26 @@ bool ShardedSsdTier::Write(const std::string& key, const void* data, size_t size
       key_shard_[key] = KeyLoc{static_cast<uint32_t>(shard), size};
       ReserveLocked(shard, size);
     }
+    BeginWriteLocked(key);
   }
 
   const bool ok = shards_[shard]->Write(key, data, size);
-  if (!ok && is_new) {
-    std::unique_lock<std::shared_mutex> lock(map_mu_);
-    key_shard_.erase(key);
-    ReleaseLocked(shard, size);
+  std::unique_lock<std::shared_mutex> lock(map_mu_);
+  EndWriteLocked(key);
+  if (ok) {
+    RemapLocked(key, shard, size);
+  } else {
+    ForgetLocked(key, shard);
   }
   return ok;
 }
 
 bool ShardedSsdTier::ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size) {
   const int shard = ShardOf(key);
-  return shard >= 0 && shards_[shard]->ReadIntoPtr(key, dst_ptr, size);
+  if (shard < 0) return false;
+  if (shards_[shard]->ReadIntoPtr(key, dst_ptr, size)) return true;
+  ForgetIfGone(key, shard);  // a shard drops a key whose CRC check failed
+  return false;
 }
 
 bool ShardedSsdTier::Exists(const std::string& key) const { return ShardOf(key) >= 0; }
@@ -243,7 +256,10 @@ void ShardedSsdTier::Clear() {
 
 std::vector<char> ShardedSsdTier::Read(const std::string& key) {
   const int shard = ShardOf(key);
-  return shard < 0 ? std::vector<char>{} : shards_[shard]->Read(key);
+  if (shard < 0) return {};
+  auto out = shards_[shard]->Read(key);
+  if (out.empty()) ForgetIfGone(key, shard);
+  return out;
 }
 
 TierCapabilities ShardedSsdTier::Capabilities() const {
@@ -351,6 +367,7 @@ TierSpaceStats ShardedSsdTier::SpaceStats() const {
     sum.files_deleted += one.files_deleted;
     sum.bytes_deleted += one.bytes_deleted;
     sum.no_room += one.no_room;
+    sum.crc_failures += one.crc_failures;
   }
   return sum;
 }
@@ -374,9 +391,16 @@ std::optional<RecordReservation> ShardedSsdTier::ReserveRecord(const std::string
       key_shard_[key] = KeyLoc{static_cast<uint32_t>(shard), size};
       ReserveLocked(shard, size);
     }
+    BeginWriteLocked(key);
   }
   auto r = shards_[shard]->ReserveRecord(key, size);
-  if (!r) ForgetIfGone(key, shard);
+  std::unique_lock<std::shared_mutex> lock(map_mu_);
+  EndWriteLocked(key);
+  if (r) {
+    RemapLocked(key, shard, size);
+  } else {
+    ForgetLocked(key, shard);
+  }
   return r;
 }
 
@@ -396,10 +420,24 @@ void ShardedSsdTier::AbortRecord(const std::string& key, const RecordReservation
 }
 
 void ShardedSsdTier::ForgetIfGone(const std::string& key, int shard) {
-  if (shards_[shard]->Exists(key)) return;
+  // The check and the erase hold map_mu_ together, so a write cannot start or
+  // end between them.
   std::unique_lock<std::shared_mutex> lock(map_mu_);
+  ForgetLocked(key, shard);
+}
+
+void ShardedSsdTier::EndWriteLocked(const std::string& key) {
+  auto it = in_flight_.find(key);
+  if (it != in_flight_.end() && --it->second == 0) in_flight_.erase(it);
+}
+
+void ShardedSsdTier::ForgetLocked(const std::string& key, int shard) {
+  // A write in flight keeps the key mapped.  When it ends, it maps the key or
+  // forgets it.
+  if (in_flight_.count(key) != 0) return;
   auto it = key_shard_.find(key);
   if (it == key_shard_.end() || static_cast<int>(it->second.shard) != shard) return;
+  if (shards_[shard]->Exists(key)) return;
   ReleaseLocked(shard, it->second.size);
   key_shard_.erase(it);
 }
@@ -424,7 +462,6 @@ std::vector<bool> ShardedSsdTier::BatchWrite(const std::vector<std::string>& key
   // Assign every key to a shard under one lock, applying the projected
   // reservation as we go so a batch of same-size values spreads evenly.
   std::vector<std::vector<size_t>> buckets(shards_.size());
-  std::vector<char> is_new(keys.size(), 0);
   {
     std::unique_lock<std::shared_mutex> lock(map_mu_);
     RefreshHintsLocked();
@@ -435,8 +472,8 @@ std::vector<bool> ShardedSsdTier::BatchWrite(const std::vector<std::string>& key
         if (shard < 0) continue;  // leaves results[i] == false
         key_shard_[keys[i]] = KeyLoc{static_cast<uint32_t>(shard), sizes[i]};
         ReserveLocked(shard, sizes[i]);
-        is_new[i] = 1;
       }
+      BeginWriteLocked(keys[i]);
       buckets[shard].push_back(i);
     }
   }
@@ -466,15 +503,16 @@ std::vector<bool> ShardedSsdTier::BatchWrite(const std::vector<std::string>& key
         FormatShardFanout(busy, buckets, sizes, shard_ms, shards_.size()));
   }
 
-  // Roll back the map/hint for newly-assigned keys whose write failed, so a
-  // retry is free to pick a different drive.
+  // Roll back the map/hint for keys whose write failed and that the shard does
+  // not hold, so a retry is free to pick a different drive.
   std::unique_lock<std::shared_mutex> lock(map_mu_);
-  for (size_t i = 0; i < keys.size(); ++i) {
-    if (!results[i] && is_new[i]) {
-      auto it = key_shard_.find(keys[i]);
-      if (it != key_shard_.end()) {
-        ReleaseLocked(static_cast<int>(it->second.shard), it->second.size);
-        key_shard_.erase(it);
+  for (int s : busy) {
+    for (size_t i : buckets[s]) {
+      EndWriteLocked(keys[i]);
+      if (results[i]) {
+        RemapLocked(keys[i], s, sizes[i]);
+      } else {
+        ForgetLocked(keys[i], s);
       }
     }
   }
@@ -500,6 +538,11 @@ std::vector<bool> ShardedSsdTier::FanOutRead(const char* label,
   const auto t_fanout = ssdperf::Now();
   std::vector<double> shard_ms(shards_.size(), 0.0);
   FanOutBatches(buckets, busy, io_threads_, results, shard_ms, op);
+  for (size_t s = 0; s < buckets.size(); ++s) {
+    for (size_t i : buckets[s]) {
+      if (!results[i]) ForgetIfGone(keys[i], static_cast<int>(s));
+    }
+  }
 
   if (ssdperf::Enabled()) {
     const double total_ms = ssdperf::MsSince(t_fanout);

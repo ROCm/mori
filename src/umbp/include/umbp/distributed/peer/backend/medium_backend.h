@@ -146,11 +146,18 @@ struct AllocateResult {
   uint64_t pending_ttl_ms = 0;
   // Set instead of `pages` when the bytes go straight into the medium's file.
   TransferRef file_ref{};
+  // For a file_ref slot: true if the medium stores a CRC of the value.  The
+  // writer then computes it and passes it in CommitRequest::crc32.
+  bool wants_crc = false;
 };
 
 struct CommitRequest {
   uint64_t slot_id = 0;
   std::string key;
+  // For a file-ref slot: CRC-32C over the key and the value the writer put in
+  // the file (segment::ComputeRecordCrc32).  Without it the record has no CRC,
+  // and reads do not check it.
+  std::optional<uint32_t> crc32;
 };
 
 struct CommitResult {

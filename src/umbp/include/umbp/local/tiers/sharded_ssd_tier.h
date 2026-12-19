@@ -85,6 +85,7 @@ class ShardedSsdTier : public TierBackend {
   void SetRetiredFileHook(std::function<void(int fd)> on_close,
                           std::chrono::milliseconds grace) override;
   TierSpaceStats SpaceStats() const override;
+  bool DropsCorruptKeys() const override { return drops_corrupt_keys_; }
   std::optional<RecordLocation> LocateRecord(const std::string& key) override;
   std::optional<RecordReservation> ReserveRecord(const std::string& key, size_t size) override;
   bool CommitRecord(const std::string& key, const RecordReservation& r) override;
@@ -138,6 +139,15 @@ class ShardedSsdTier : public TierBackend {
   void RefreshHintsLocked();
   // Drops the placement of a key its shard no longer holds (a failed write).
   void ForgetIfGone(const std::string& key, int shard);
+  // ForgetIfGone with map_mu_ held exclusively.  It keeps the key while a write
+  // of the key is in flight, or if the key is mapped to a different shard.
+  void ForgetLocked(const std::string& key, int shard);
+  // Under map_mu_ held exclusively: a write of each key starts or ends.
+  void BeginWriteLocked(const std::string& key) { ++in_flight_[key]; }
+  void EndWriteLocked(const std::string& key);
+  // After a write or a reserve of |key| on |shard| succeeds: maps the key
+  // again if an Evict unmapped it before the shard wrote it.
+  void RemapLocked(const std::string& key, int shard, size_t size);
 
   // Shard assignment + the byte count needed to release the placement hint on
   // evict, so eviction never has to re-read a key just to learn its size.
@@ -153,6 +163,11 @@ class ShardedSsdTier : public TierBackend {
   mutable std::shared_mutex map_mu_;
   std::unordered_map<std::string, KeyLoc> key_shard_;
   std::vector<size_t> used_hint_;  // guarded by map_mu_
+  // Writes and reservations in flight, per key.  A failed read does not unmap
+  // such a key: a write on its way to the shard would land on a shard that the
+  // map no longer names.  Guarded by map_mu_.
+  std::unordered_map<std::string, int> in_flight_;
+  bool drops_corrupt_keys_ = true;  // every shard drops corrupt keys
 };
 
 }  // namespace mori::umbp

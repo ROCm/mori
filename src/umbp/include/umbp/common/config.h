@@ -146,7 +146,9 @@ struct UMBPSsdConfig {
 
   // Checksum on write, verify on read.  Turning it off isolates how much of the
   // SSD path's cost is integrity work (the DRAM tier does none).  Records written
-  // with it off are marked kFlagNoCrc and stay readable either way.
+  // with it off are marked kFlagNoCrc and stay readable either way.  With it on,
+  // a tier move from host memory into an in-place record also computes a CRC,
+  // on the CPU.
   bool verify_crc = true;
 
   // Split storage_dir on ',' — one entry per drive.  Always returns at least
