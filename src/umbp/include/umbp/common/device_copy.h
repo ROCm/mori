@@ -41,6 +41,12 @@ struct PointerLocation {
 // GPU registration target because its backing pages may migrate.
 PointerLocation DetectPointerLocation(const void* ptr);
 
+// Host memory a tier allocated itself: DetectPointerLocation answers "host" for
+// it without a hipPointerGetAttributes call (the SSD tier's ranged read asks once
+// per range).  Up to 64 regions; past that, pointers are asked about as before.
+void NoteHostRegion(const void* base, size_t bytes);
+void ForgetHostRegion(const void* base);
+
 class ScopedHipDevice {
  public:
   explicit ScopedHipDevice(int device_id);

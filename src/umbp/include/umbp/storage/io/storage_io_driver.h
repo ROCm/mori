@@ -21,6 +21,8 @@
 // SOFTWARE.
 #pragma once
 
+#include <sys/uio.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -45,6 +47,14 @@ struct IoReadOp {
   uint64_t offset = 0;
 };
 
+// One vectored read: fills `iov` in order from bytes [offset, offset + sum of
+// iov_len) of fd.
+struct IoReadvOp {
+  int fd = -1;
+  uint64_t offset = 0;
+  std::vector<iovec> iov;
+};
+
 struct IoCapabilities {
   bool thread_safe = true;
   bool batch_write = false;
@@ -64,6 +74,13 @@ class StorageIoDriver {
   virtual IoStatus WriteBatch(const std::vector<IoWriteOp>& ops);
   virtual IoStatus ReadBatch(const std::vector<IoReadOp>& ops);
   virtual IoStatus SyncMany(const std::vector<int>& fds);
+
+  // Every op on its own: (*ok)[i] says whether op i read all its bytes, and one
+  // failing op fails nothing else.  At most `max_inflight` ops are outstanding
+  // at once (0: as many as the driver can hold).  The default reads them one
+  // after another with preadv.
+  virtual void ReadvEach(const std::vector<IoReadvOp>& ops, size_t max_inflight,
+                         std::vector<bool>* ok);
 };
 
 std::unique_ptr<StorageIoDriver> CreateStorageIoDriver(UMBPIoBackend backend, uint32_t queue_depth);

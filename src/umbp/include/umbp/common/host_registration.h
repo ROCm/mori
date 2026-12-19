@@ -168,6 +168,8 @@ class HostTierRegistration {
   const Piece* FindPiece(const void* ptr, size_t size) const;
 
   char* base_{nullptr};
+  // What the constructor noted with NoteHostRegion, forgotten on destruction.
+  char* noted_{nullptr};
   size_t bytes_{0};
   size_t piece_bytes_{0};
   // Laid out by the constructor, before any reader or the worker exists.

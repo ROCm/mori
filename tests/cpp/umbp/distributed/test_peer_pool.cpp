@@ -1005,9 +1005,10 @@ TEST(PeerPool, TierScopedEvictFreesOnlyThatMediumsCopy) {
   EXPECT_TRUE(registry.Get("hot")->Contains("a"));
   EXPECT_EQ(pool.PlacementBackend("a"), std::optional<uint32_t>{hot});
 
-  // DRAM scope: cold already holds the key, so DRAM frees without a copy.
+  // DRAM scope: cold already holds the key, so DRAM drops its copy on the spot.
   evicted = pool.Evict({PoolEvictRequest{"b", TierType::DRAM}}, PoolEvictMode::kReclaim);
-  EXPECT_EQ(evicted.front().outcome, PoolEvictOutcome::kDemotionQueued);
+  EXPECT_EQ(evicted.front().outcome, PoolEvictOutcome::kFreed);
+  EXPECT_FALSE(registry.Get("hot")->Contains("b"));
   ASSERT_TRUE(WaitForKeyGone(&registry, "hot", "b"));
   EXPECT_EQ(pool.PlacementBackend("b"), std::optional<uint32_t>{cold});
   EXPECT_TRUE(pool.BatchResolve({"b"}, false).front().resolved.found);

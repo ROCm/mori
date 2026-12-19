@@ -25,6 +25,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -62,11 +63,35 @@ class TierTransitionExecutor {
                                const std::vector<uint32_t>& target_backend_ids,
                                bool remove_source) const;
 
+  // Asked when the target has no room for part of a batch: free about `bytes`
+  // of it now.  True if anything was freed (the allocation is then retried once).
+  using MakeRoomFn = std::function<bool(uint32_t target_backend_id, uint64_t bytes)>;
+
+  // Execute for many keys from one source to one target: one allocate (with one
+  // make_room retry for what found no room), one commit.  With io_depth > 0 each
+  // key whose source is an O_DIRECT file is one vectored read on an io_uring,
+  // io_depth in flight; the rest are one synchronous transfer per key on
+  // `threads` threads.  results[i] is what Execute(keys[i], ...) would return.
+  // Keys the shared path cannot take (a staged source) go through Execute.
+  std::vector<TierTransitionResult> ExecuteBatch(const std::vector<std::string>& keys,
+                                                 uint32_t source_backend_id,
+                                                 uint32_t target_backend_id, bool remove_source,
+                                                 const MakeRoomFn& make_room, int threads,
+                                                 uint32_t io_depth) const;
+
  private:
   static bool BuildTransfers(MediumBackend* source, const ResolvedEntry& resolved,
                              MediumBackend* target, const AllocateResult& allocation,
                              std::vector<TransferItem>* items);
   bool FileReachable(MediumBackend* backend) const;
+  // Reads each key in `reading` (positions in held) as one vectored read on an
+  // io_uring and sets (*read_ok)[h]; returns the positions it could not queue.
+  std::vector<size_t> QueuedReads(MediumBackend* source, MediumBackend* target,
+                                  const std::vector<size_t>& reading,
+                                  const std::vector<size_t>& held,
+                                  const std::vector<ResolvedEntry>& resolved,
+                                  const std::vector<AllocateResult>& allocations, uint32_t io_depth,
+                                  std::vector<char>* read_ok) const;
 
   BackendRegistry* backends_;
   TransferEngine* transfer_engine_;

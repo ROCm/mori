@@ -30,6 +30,7 @@
 #include <string>
 
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/device_copy.h"
 
 namespace mori::umbp {
 namespace {
@@ -126,6 +127,9 @@ HostTierRegistration::HostTierRegistration(void* base, size_t bytes)
 
 HostTierRegistration::HostTierRegistration(void* base, size_t bytes, HostRegistrationBudget* budget)
     : base_(static_cast<char*>(base)), bytes_(bytes), piece_bytes_(HostRegistrationChunkBytes()) {
+  // The tier's own host memory, registered with HIP or not.
+  NoteHostRegion(base_, bytes_);
+  noted_ = base_;
   if (base_ == nullptr || bytes_ == 0 || !HostRegistrationEnabled() || !HasDevice()) {
     bytes_ = 0;
     return;
@@ -161,6 +165,7 @@ HostTierRegistration::HostTierRegistration(void* base, size_t bytes, HostRegistr
 
 HostTierRegistration::~HostTierRegistration() {
   if (worker_.joinable()) worker_.join();
+  ForgetHostRegion(noted_);
   const size_t registered = registered_pieces_.load(std::memory_order_acquire);
   for (size_t i = 0; i < registered; ++i) {
     if (hipHostUnregister(pieces_[i].base) != hipSuccess) (void)hipGetLastError();
