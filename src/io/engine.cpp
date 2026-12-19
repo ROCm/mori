@@ -26,6 +26,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -34,6 +35,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "mori/io/env.hpp"
 #include "mori/io/logging.hpp"
@@ -240,6 +242,18 @@ IOEngine::~IOEngine() {
 
 void IOEngine::CreateBackend(BackendType type, const BackendConfig& beConfig) {
   std::unique_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  std::vector<BackendType> existing;
+  for (const auto& it : backends) existing.push_back(it.first);
+  CreateBackendLocked(type, beConfig);
+  // Memory registered before this call goes to the backends it added (an RDMA backend may
+  // add XGMI too), as RegisterMemory gives later memory to every backend.
+  for (auto& it : backends) {
+    if (std::find(existing.begin(), existing.end(), it.first) != existing.end()) continue;
+    for (auto& mem : mems_) it.second->RegisterMemory(mem.second);
+  }
+}
+
+void IOEngine::CreateBackendLocked(BackendType type, const BackendConfig& beConfig) {
   if (sim::IsEnabled()) {
     CreateSimBackend(type, beConfig);
     return;
@@ -493,6 +507,11 @@ void IOEngine::RemoveBackend(BackendType type) {
   InvalidateRouteCache();
 }
 
+EngineDesc IOEngine::GetEngineDesc() const {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  return desc;
+}
+
 void IOEngine::CaptureBackendDesc(BackendType type) {
   auto it = backends.find(type);
   if (it != backends.end()) {
@@ -608,6 +627,7 @@ void IOEngine::DeregisterRemoteEngineLocked(const EngineDesc& remote) {
 }
 
 FenceResult IOEngine::FenceRemoteEngine(const EngineKey& remote) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   FenceResult total;
   std::string unsupported;
   for (auto& it : backends) {
@@ -640,6 +660,7 @@ FenceResult IOEngine::FenceRemoteEngine(const EngineKey& remote) {
 }
 
 bool IOEngine::UnfenceRemoteEngine(const EngineKey& remote) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   bool wasFenced = false;
   for (auto& it : backends) {
     wasFenced = it.second->UnfenceRemoteEngine(remote) || wasFenced;
@@ -664,21 +685,28 @@ MemoryDesc IOEngine::RegisterMemory(void* data, size_t size, int device, MemoryL
     memDesc.numaNode = DetectNumaNode(data);
   }
 
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     it.second->RegisterMemory(memDesc);
   }
-
-  memPool.insert({memDesc.id, memDesc});
+  {
+    std::lock_guard<std::mutex> lock(memsMu_);
+    mems_[memDesc.id] = memDesc;
+  }
   MORI_IO_TRACE("Register memory address {} size {} device {} loc {} with id {}", data, size,
                 device, static_cast<uint32_t>(loc), memDesc.id);
   return memDesc;
 }
 
 void IOEngine::DeregisterMemory(const MemoryDesc& desc) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     it.second->DeregisterMemory(desc);
   }
-  memPool.erase(desc.id);
+  {
+    std::lock_guard<std::mutex> lock(memsMu_);
+    mems_.erase(desc.id);
+  }
   MORI_IO_TRACE("Deregister memory {} at address {}", desc.id, desc.data);
 }
 
@@ -774,6 +802,7 @@ void IOEngine::Read(const MemoryDesc& localDest, size_t localOffset, const Memor
   MORI_IO_FUNCTION_TIMER;
   std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
   internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine read");
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   Backend* backend = nullptr;
   SELECT_BACKEND_AND_RETURN_IF_NONE(localDest, remoteSrc, status, backend);
   backend->Read(localDest, localOffset, remoteSrc, remoteOffset, size, status, id);
@@ -789,6 +818,7 @@ void IOEngine::Write(const MemoryDesc& localSrc, size_t localOffset, const Memor
   MORI_IO_FUNCTION_TIMER;
   std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
   internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine write");
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   Backend* backend = nullptr;
   SELECT_BACKEND_AND_RETURN_IF_NONE(localSrc, remoteDest, status, backend);
   backend->Write(localSrc, localOffset, remoteDest, remoteOffset, size, status, id);
@@ -811,6 +841,7 @@ void IOEngine::BatchRead(const MemDescVec& localDest, const BatchSizeVec& localO
   assert(batchSize == status.size());
   assert(batchSize == ids.size());
 
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (size_t i = 0; i < batchSize; i++) {
     std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
     internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine batch read");
@@ -840,6 +871,7 @@ void IOEngine::BatchWrite(const MemDescVec& localSrc, const BatchSizeVec& localO
   assert(batchSize == status.size());
   assert(batchSize == ids.size());
 
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (size_t i = 0; i < batchSize; i++) {
     std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
     internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine batch write");
@@ -856,6 +888,7 @@ void IOEngine::BatchWrite(const MemDescVec& localSrc, const BatchSizeVec& localO
 
 std::optional<IOEngineSession> IOEngine::CreateSession(const MemoryDesc& local,
                                                        const MemoryDesc& remote) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   IOEngineSession sess{};
   sess.engine = this;
 
@@ -873,6 +906,7 @@ std::optional<IOEngineSession> IOEngine::CreateSession(const MemoryDesc& local,
 }
 
 void IOEngine::LoadScatterGatherModule(const std::string& hsacoPath) {
+  std::unique_lock<std::shared_mutex> backendsGuard(backendsMu_);
   auto it = backends.find(BackendType::XGMI);
   if (it == backends.end()) return;
   // A simulated XGMI backend has no kernels to load.
@@ -882,6 +916,7 @@ void IOEngine::LoadScatterGatherModule(const std::string& hsacoPath) {
 }
 
 void IOEngine::LoadFabricCopyModule(const std::string& hsacoPath) {
+  std::unique_lock<std::shared_mutex> backendsGuard(backendsMu_);
   auto it = backends.find(BackendType::FABRIC);
   if (it == backends.end()) return;
   if (auto* fabric = dynamic_cast<FabricBackend*>(it->second.get())) {
@@ -891,7 +926,7 @@ void IOEngine::LoadFabricCopyModule(const std::string& hsacoPath) {
 
 bool IOEngine::PopInboundTransferStatus(EngineKey remote, TransferUniqueId id,
                                         TransferStatus* status) {
-  // status->SetCode(StatusCode::SUCCESS);
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     bool popped = it.second->PopInboundTransferStatus(remote, id, status);
     if (popped) return true;
@@ -901,6 +936,7 @@ bool IOEngine::PopInboundTransferStatus(EngineKey remote, TransferUniqueId id,
 
 bool IOEngine::PopPeerFailure(PeerFailureEvent* out) {
   if (out == nullptr) return false;
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     if (it.second->PopPeerFailure(out)) return true;
   }
