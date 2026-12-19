@@ -3664,6 +3664,23 @@ TEST(PeerPoolRules, AReadIsCountedOnTheTierThatServedIt) {
   EXPECT_EQ(ClassNumber(state, "state", "1", {"reads_by_tier", "SSD"}), -1) << state;
 }
 
+// A remote reader names the ranges it takes, and this peer writes them into its memory.
+// The key's class counts those ranges, as for a ranged read made here.
+TEST(PeerPoolRules, ARangedReadPushedToARemoteReaderIsCountedForItsRanges) {
+  FabricDirectNode node;
+  auto request = ClassedRequest("a", "kv", 1, "dram");
+  request.size = 100;
+  Commit(node.pool.get(), request);
+  // 30 and 10 of the object's 100 bytes, with a gap between them.
+  ASSERT_EQ(
+      node.pool->PushToReader({"a"}, {{node.Range(60, 30, 100), node.Range(0, 10, 0)}}, node.other),
+      std::vector<bool>{true});
+  const std::string state = node.pool->Rules().StateJson();
+  EXPECT_EQ(ClassNumber(state, "kv", "1", {"reads"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "kv", "1", {"read_bytes"}), 40) << state;
+  EXPECT_EQ(ClassNumber(state, "kv", "1", {"read_bytes_by_tier", "DRAM"}), 40) << state;
+}
+
 // A read between "the source copy is gone" and "the transition is finished" repairs the
 // placement to the target; the finish must still tell the rules the key moved.
 TEST(PeerPoolRules, AMoveIsCountedWhenAReadRepairedThePlacementFirst) {
