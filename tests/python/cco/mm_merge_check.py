@@ -22,7 +22,7 @@
 """MM_RET_MERGE exactness: the merged op's output against its contract, bit for bit.
 
 torchrun --nproc_per_node=4 mm_merge_check.py --net flash --m-max 4096 --tokens 1,64,1024,4096 --merge 3 [--uneven 0]
-  [--rows fp8] [--max-tokens 4096] [--send-slack 0.25] [--rep-experts 1]
+  [--rows fp8] [--max-tokens 4096] [--send-slack 0.25] [--rep-experts 1] [--small 512 --m-max 512]
 Each route's bf16 row r_k comes from the bf16-row merge-off op with only slot k weighted (its output is r_k exactly);
 with --rows fp8 each route's dequantised fp8 row d_k likewise from the fp8-row merge-off op.
 Contract: out = bf16(f32 sum from 0 over the slots k in order: a unit's anchor adds the unit, its other members
@@ -32,7 +32,8 @@ least 2; its anchor: the member of the largest expert (no unit on a tie). The me
 same sum with no unit. fp8 rows under the P2P fallback (``--send-slack``): the combine adds a token's rows from
 ``comb_inp`` after its S / R rows, so a row equal to the sum in that order for some set of slots counts apart
 (``p2p_ord``). ``--uneven 2`` adds a call with rank 1 at 0 tokens; ``--rep-experts 1`` repeats experts within a
-token (ties at a unit's largest expert, which form no unit, and repeated members).
+token (ties at a unit's largest expert, which form no unit, and repeated members). ``--small 512 --m-max 512``: the
+small path (with MM_RET_MERGE_MIN=1 every call merges).
 """
 
 import argparse
@@ -223,6 +224,7 @@ def main():
         default=0,
         help="1: token t %% 3 == 0 repeats slot 0's expert in slot 1, t %% 3 == 1 slot 2's in slot 3",
     )
+    ap.add_argument("--small", type=int, default=0, help="every op's small= (0: none)")
     args = ap.parse_args()
     rank, world, uid = setup()
     net = NETS[args.net]
@@ -237,7 +239,7 @@ def main():
             topk=K,
             hidden=H,
             m_max=args.m_max,
-            small=0,
+            small=args.small,
             comb_rows=cr,
             send_slack=args.send_slack,
         )
@@ -252,7 +254,7 @@ def main():
         expert_weights=w,
         swiglu_limit=net["swiglu_limit"],
         act=net["act"],
-        small=0,
+        small=args.small,
         send_slack=args.send_slack,
     )
     fails = 0

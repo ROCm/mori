@@ -70,6 +70,7 @@ from .gemm_ring import (
 from .fused_gemm import AddrBuffer, load_at, store_at
 from .scatter import (
     _SC0_SC1_CACHE,
+    RowMerge,
     Stage2Meta,
     p2p_scatter_epilog,
 )
@@ -171,6 +172,25 @@ G1_SK_SLOT = 27
 G1_SK_MAXO = 16
 G1_SK_CNT_BYTES = 4096
 G1_SK_PIECE_BYTES = 32 * 256 * 4
+# mori ret_merge (MM_RET_MERGE on the small path): the rank-local merge arena at dispatch-table word MERGE_SLOT
+# (zeroed once): per token the slots the combine skips, an arrival counter a unit and GEMM2 n-block, then R staged
+# BF16 rows a unit; a unit = (source rank past this one, token).
+MERGE_SLOT = STAMP_SLOT + 12
+
+
+def merge_layout(npes: int, mtpr: int, R: int, model_dim: int, n_blocks: int) -> dict:
+    """Byte offsets of the merge arena's regions (``mask``, ``cnt``, ``rows``) and their sizes; ``bytes``: the total."""
+    units = (npes - 1) * mtpr
+    lay, off = {}, 0
+    for name, n in (
+        ("mask", 4 * mtpr),
+        ("cnt", 4 * units * n_blocks),
+        ("rows", 2 * units * R * model_dim),
+    ):
+        lay[name], lay[name + "_bytes"] = off, n
+        off += -(-n // 256) * 256
+    lay["bytes"] = off
+    return lay
 
 
 def g1_sk_scratch_bytes(g1_sk: int) -> int:
@@ -787,7 +807,7 @@ def emit_direct_fixed_slot_payload(
     *, num_waves, fz_npes, fz_epr, fz_k, fz_cap, fz_mtpr, rank, fz_nbytes, fz_scale_n_i32, fz_enable_scales,
     i32_cur_tok, dispatch_blocks, producer_slot, parity, expected, prefetched, route_rounds, prefetch_args,
     direct_done=0, running_half=None, send_cnt=None, done_word=None, cnt_first=False, store_cm=0, lean=False,
-    stamp=None, front_split=0, fs_sync=None, tail=None,
+    stamp=None, front_split=0, fs_sync=None, tail=None, merge=None,
 ):
 # fmt: on
     """Allocate and publish routes directly into destination fixed slots: each token's row once to every
@@ -816,6 +836,8 @@ def emit_direct_fixed_slot_payload(
     "err": the decode error word}: the producers also store chunks S.. to the own rows; a launch that flags phase 1
     with no error bit set opens the gate of its parked tail puts instead of sending phase 2, and publishes only its
     own final flag (the copy engine stores the peers').
+    ``merge`` (mori ret_merge: (R, the rank-local per-token skip words)): each route's srcmap word carries its
+    return-merge field (_merge_field) and the token's skip word the slots of its units' other members.
     """
     assert not lean or (store_cm and send_cnt is None), "prod_lean: written-through stores, global counts"
     assert not front_split or (route_rounds == 1 and not cnt_first and send_cnt is None and fs_sync is not None)
@@ -904,9 +926,17 @@ def emit_direct_fixed_slot_payload(
                 slot_cap = fz_mtpr
             if const_expr(running_half is not None):
                 meta_row = meta_row + running_half * fx.Int32(fz_epr * fz_cap)
+            mg_field = None
+            if const_expr(merge is not None):
+                mg_field, mg_away = _merge_field(valid_expert, rpf["global_expert"], lane, fz_k, fz_epr, rank, merge[0])
+                mg_skip = fx.Int32(fx.Int64(rocdl.ballot(T.i64, mg_away)) & fx.Int64(0xFF))
+                if lane == fx.Int32(0):
+                    comm_ops.store_i32_global_system_monotonic(merge[1] + fx.Int64(source_token) * fx.Int64(4), mg_skip)
             if valid_expert & own_lane & (expert_offset < fx.Int32(slot_cap)):
                 weight_bits = fx.Vector.from_elements([rpf["weight"]], fx.Float32).bitcast(fx.Int32)[0]
                 source_encoding = (rank * fx.Int32(fz_mtpr) + source_token) | (lane << fx.Int32(24))
+                if const_expr(mg_field is not None):
+                    source_encoding = source_encoding | (mg_field << fx.Int32(27))
                 if const_expr(store_cm):
                     # mori coh >= 1: system monotonic stores (sc0 sc1, written through).
                     comm_ops.store_i32_global_system_monotonic(
@@ -1033,6 +1063,33 @@ def emit_direct_fixed_slot_payload(
                 if const_expr(stamp is not None):
                     fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                     stamp(ST["pflag"])
+
+
+def _merge_field(valid, gexp, lane, fz_k, fz_epr, rank, R):
+    """mori ret_merge: lane k's return-merge field of route k (srcmap bits 27-31) and whether the combine skips
+    slot k. A unit = the token's first R routes to one other rank, at least 2, with a unique largest expert (its
+    anchor); field = anchor << 4 | (members - 1) << 2 | its place among them (slot order), 0 outside a unit."""
+    d = valid.select(gexp // fx.Int32(fz_epr), fx.Int32(-1))
+    g = valid.select(gexp, fx.Int32(-1))
+    cnt = fx.Int32(0)
+    place = fx.Int32(0)
+    best = fx.Int32(-1)
+    nbest = fx.Int32(0)
+    for j in range_constexpr(fz_k):
+        dj = fx.Int32(fx.rocdl.readlane(T.i32, d, j))
+        gj = fx.Int32(fx.rocdl.readlane(T.i32, g, j))
+        same = dj == d
+        inm = same & (cnt < fx.Int32(R))
+        place = place + (inm & (lane > fx.Int32(j))).select(fx.Int32(1), fx.Int32(0))
+        gt = inm & (gj > best)
+        nbest = gt.select(fx.Int32(1), nbest + (inm & (gj == best)).select(fx.Int32(1), fx.Int32(0)))
+        best = gt.select(gj, best)
+        cnt = cnt + same.select(fx.Int32(1), fx.Int32(0))
+    n = (cnt < fx.Int32(R)).select(cnt, fx.Int32(R))
+    unit = valid & (d != rank) & (place < fx.Int32(R)) & (n >= fx.Int32(2)) & (nbest == fx.Int32(1))
+    anchor = g == best
+    field = anchor.select(fx.Int32(16), fx.Int32(0)) | ((n - fx.Int32(1)) << fx.Int32(2)) | place
+    return unit.select(field, fx.Int32(0)), unit & ~anchor
 
 
 def _pub_lane(lane, npes, rank, tail_posted):
@@ -1199,7 +1256,7 @@ def _fc_store_row(acc, out_rsrc, index, shared, err=None):
 def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, experts_per_rank, N_OUT,
     flag_is_value=False, l1_acquire=False, row_format=False, reset_running=0, reset_tok=0, tok_done=False,
     n_blocks=1, bf16_head_tokens=0, fp8_flat=False, shared_add=False, hot_reducers=0, flag_first=False, poison_cm=0,
-    lean=False, tail_err=False):
+    lean=False, tail_err=False, merge_skip=False):
     """Combine after this WG's P2P scatter: grid ticket, cross-device flag, reduce by the last WGs.
 
     ``lean`` (mori comb_lean, every store to a peer written through): each WG loads the peers' flag pointers
@@ -1231,6 +1288,8 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
     before their tickets; a reducer loads them with the routes' rows and adds the routed sum (see _fc_store_row).
     ``tail_err`` (mori sdma_tail / dc_err; ``err_word``: the decode words): a reducer loads the error word after the flags
     and stores NaN rows when it is set (a tail wait gave up on some rank).
+    ``merge_skip`` (mori ret_merge, BF16 rows; ``skip_word``: the per-token skip words): a slot whose bit is set is
+    a merged-away member of a unit (its unit returns at the anchor's slot) and adds nothing.
 
     Matches ep_combine_intranode(skip_stage1=True, bf16): out[t] = bf16(sum_k f32(inp[t * topk + k])), where an
     invalid (-1) slot ``k`` of ``idx`` contributes zero.
@@ -1242,6 +1301,7 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
     assert not bf16_head_tokens or row_format
     assert not (shared_add and tok_done), "shared_add needs the reducers to wait for every flag"
     assert not hot_reducers or (row_format and not tok_done)
+    assert not merge_skip or not tok_done
 
     # fmt: off
     @flyc.jit
@@ -1249,7 +1309,7 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
         arg_xdb: fx.Int64, arg_p2p_xdb: fx.Int64, arg_inp: fx.Int64, arg_out: fx.Int64, arg_trecv: fx.Int64,
         arg_idx: fx.Int64, i32_cur_tok: fx.Int32, i32_grid: fx.Int32, i32_fp8_rows: fx.Int32, arg_running: fx.Int64,
         arg_tok_off: fx.Int64, arg_tok_reset: fx.Int64, arg_xdb_off: fx.Int64, retire=None, stamp=None,
-        err_word=None):
+        err_word=None, skip_word=None):
     # fmt: on
         # mori stamp(word, value=None): test-only phase stamps (compile kwarg stamps=1), None otherwise.
         ticket_ptr = lds_typed_ptr(fx.Int32(lds_fc_off), T.i32, align=4)
@@ -1372,6 +1432,9 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
                 # The id and row loads issue together; the row of an invalid (-1) slot is never written this
                 # launch, so it is zeroed after the load instead of gating the load on the id.
                 eids = [load_at(idx_rsrc, tok * fx.Int32(topk) + fx.Int32(k), fx.Int32, 1) for k in range_constexpr(topk)]
+                if const_expr(merge_skip):
+                    # written through by this rank's producers before their tickets: read past the caches
+                    skip = load_at(AddrBuffer(skip_word), tok, fx.Int32, 1, _SC0_SC1_CACHE)
                 # Written through by this rank's CTAs before their tickets (another XCD's, possibly): read past the
                 # caches.
                 shared = load_at(out_rsrc, tok * fx.Int32(row_i32) + col, fx.Int32, 4, _SC0_SC1_CACHE) if const_expr(
@@ -1413,6 +1476,8 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
                     acc = Vec.filled(8, 0.0, fx.Float32)
                     for k in range_constexpr(topk):
                         valid = (eids[k] >= fx.Int32(0)) & (eids[k] < fx.Int32(total_experts))
+                        if const_expr(merge_skip):
+                            valid = valid & (((skip >> fx.Int32(k)) & fx.Int32(1)) == fx.Int32(0))
                         words = fx.Vector(vals[k])
                         words = fx.Vector.from_elements(
                             [valid.select(words[w], fx.Int32(0)) for w in range_constexpr(4)], fx.Int32
@@ -1526,7 +1591,7 @@ def compile_mega_moe_stage1(
     pair_plan: int = 0, plan_fast: int = 0, prod_lean: bool = False, comb_lean: bool = False, prod_ptr: tuple = (),
     prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w1_touch: int = 0, w2s_touch: int = 0, pg_touch: int = 0, sh_wcm: int = 0,
     g_deal: int = 0, g1_hand: int = 0, front_split: int = 0, sh_rec: bool = False, sdma_tail: int = 0,
-    tail_ctl: int = 0, dc_err: bool = False,
+    tail_ctl: int = 0, dc_err: bool = False, ret_merge: int = 0,
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch != "gfx950":
@@ -1548,6 +1613,12 @@ def compile_mega_moe_stage1(
     # comb_lean bit 0: the fences; bit 1: the last WG's retire takes the entry's parity / expected words from LDS
     # instead of loading them again past L2 (the kernel ends that much earlier).
     PLAN_FAST, PROD_LEAN, COMB_LEAN = int(plan_fast), bool(prod_lean), int(comb_lean)
+    # mori ret_merge R (MM_RET_MERGE): a token's first R BF16 rows to one other rank return as one row (summed in f32
+    # in slot order on the expert's rank, rounded once); the merge arena at MERGE_SLOT (merge_layout).
+    RM = int(ret_merge)
+    assert RM in (0, 2, 3, 4)
+    assert not RM or (bf16_rows_always and not tok_done and not g2_epi_lean and int(fuse_topk) <= 8), (
+        "ret_merge: BF16 rows, the wide row stores, flag-gated reducers, topk <= 8")
     assert PLAN_FAST in (0, 1, 2, 3) and COMB_LEAN in (0, 1, 2, 3) and (coh or not (PROD_LEAN or COMB_LEAN & 1))
     assert not PLAN_FAST & 1 or (not local_counts and experts_per_rank <= 64)
     # prod_ptr: the producers' remote pointers from the peers' window bases (dispatch table, PEER_BASE_SLOTS) plus
@@ -1847,7 +1918,8 @@ def compile_mega_moe_stage1(
         n_blocks=g2_n_blocks, bf16_head_tokens=bf16_head_tokens, fp8_flat=comb_fp8_flat,
         shared_add=bool(v41_shared), hot_reducers=int(comb_hot_reducers),
         flag_first=bool(comb_flag_first) and tok_counters, poison_cm=win_cm, lean=bool(COMB_LEAN & 1),
-        tail_err=DC_ERR)
+        tail_err=DC_ERR, merge_skip=bool(RM))
+    mg_lay = merge_layout(fz_npes, fz_mtpr, RM, model_dim, g2_n_blocks) if RM else None
     # The GEMM2 scratch words (the claim result, the plan word) are written while GEMM1 runs: past its A buffers.
     g2_scratch_off = max(g2_lay["bytes"], g1_a_bytes)
     # g2_steal: one more scratch word (at +16), the stolen unit: (XCD offset << 16 | unit in that XCD's slice), so a
@@ -1972,6 +2044,7 @@ def compile_mega_moe_stage1(
         f"{f'_gh{G1_HAND}' if G1_HAND else ''}"
         f"{f'_fs{int(front_split)}' if int(front_split) else ''}{'_shr' if SH_REC else ''}"
         f"{f'_dt{SDMA_TAIL}' if SDMA_TAIL else ''}{f'y{TAIL_CTL}' if TAIL_CTL else ''}{'_de' if dc_err else ''}"
+        f"{f'_rm{RM}' if RM else ''}"
     )
 
     @flyc.jit
@@ -2271,6 +2344,7 @@ def compile_mega_moe_stage1(
                 **({"tail": {"own": fx.Int64(comm_ops.wave_uniform_i64(ptr_buf_tensor(_disp_ptr(
                     DispatchSlot.P2P_TOKEN), fx.Int64)[i32_rank])), "gate": _tl_gate, "err": _tl_word(DC_W_ERR)}}
                     if SDMA_TAIL else {}),
+                **({"merge": (RM, _sgpr_ptr(MERGE_SLOT) + fx.Int64(mg_lay["mask"]))} if RM else {}),
             )
             _stamp(ST["prod"])
 
@@ -3612,7 +3686,10 @@ def compile_mega_moe_stage1(
                 p2p_quant_type="dynamic", store_cm=win_cm, fp8_store_cm=2 | win_cm, fp8_rows=fp8_rows, elem_view_stores=True,
                 lean=g2_epi_lean, tok_off=tok_off if const_expr(tok_done) else None,
                 bf16_head_tokens=bf16_head_tokens, wide_bf16=not g2_epi_lean and not tok_done, acc_t=True,
-                wide_fp8=g2_wide_fp8, wide_spread=bool(g2_spread), wide_tight=bool(epi_tight & 8), wide_wt=wide_mode)
+                wide_fp8=g2_wide_fp8, wide_spread=bool(g2_spread), wide_tight=bool(epi_tight & 8), wide_wt=wide_mode,
+                row_merge=RowMerge(rows=_sgpr_ptr(MERGE_SLOT) + fx.Int64(mg_lay["rows"]), rows_bytes=mg_lay["rows_bytes"],
+                    cnt=_sgpr_ptr(MERGE_SLOT) + fx.Int64(mg_lay["cnt"]), cnt_bytes=mg_lay["cnt_bytes"], R=RM,
+                    rank=i32_rank, mtpr=fz_mtpr) if const_expr(RM) else None)
             # fmt: on
 
         def _run_g2(g2_m, g2_n, g2_cw=None, stolen=None):
@@ -3781,7 +3858,8 @@ def compile_mega_moe_stage1(
             _disp_ptr(DispatchSlot.FC_TRECV), addr_in_idx, i32_cur_tok,
             fx.Int32(launch_grid_x), fp8_rows, reset_running_addr(), tok_off, tok_reset,
             _disp_ptr(DispatchSlot.FC_XDB_OFF), retire=_retire, stamp=_stamp if STAMPS else None,
-            err_word=_sgpr_ptr(DC_WORD_SLOT) if const_expr(DC_ERR) else None)
+            err_word=_sgpr_ptr(DC_WORD_SLOT) if const_expr(DC_ERR) else None,
+            skip_word=_sgpr_ptr(MERGE_SLOT) + fx.Int64(mg_lay["mask"]) if const_expr(RM) else None)
         if const_expr(STAMPS):
             rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             fx.barrier()

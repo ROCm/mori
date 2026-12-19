@@ -398,6 +398,11 @@ def small_from_env(small):
     return None if v == "auto" else int(v)
 
 
+def small_front() -> int:
+    """``MM_FRONT`` (alike on every rank, default 1): bit 0 takes config FRONT_ROWS."""
+    return int(os.environ.get("MM_FRONT", "1").strip() or 0)
+
+
 def small_supported(*, world, epr, hidden, inter, topk, arch, num_cu, uncached) -> bool:
     """Whether the small path can run: gfx950 with 256 CUs (the kernel splits work over 8 XCDs), a shape of
     :data:`LAYOUTS`, and uncached cco windows (peer stores bypass the writer's L2)."""
@@ -506,10 +511,19 @@ class SmallPath:
     dense GEMM's for the call's rows (one kernel per bucket and split). A rank whose rows' dense kernels the tiles do
     not reproduce, or whose token count runs faster as routed + dense (config SH_DENSE_TOKENS), can launch the
     routed-only variant of its bucket (``dense_rows``, ``routed_only``) and add the dense shared expert.
+
+    ``rm`` (MM_RET_MERGE R, BF16 rows): the merge arena (kernel ``merge_layout``); a call with ``merge`` launches
+    the ``ret_merge`` variant of its bucket, or of the next bucket with the wide row stores (``merge_bucket``).
     """
 
     def __init__(
-        self, op, cap: int, coh: int = 0, kmod=None, knobs: dict | None = None
+        self,
+        op,
+        cap: int,
+        coh: int = 0,
+        kmod=None,
+        knobs: dict | None = None,
+        rm: int = 0,
     ):
         import torch
 
@@ -550,7 +564,9 @@ class SmallPath:
         self._peer_slots = tuple(getattr(kmod, "PEER_BASE_SLOTS", ()))
         self._dc_slots = tuple(getattr(kmod, "DC_SLOTS", ()))
         mine = [*self._peer_slots, *self._dc_slots] + [
-            getattr(kmod, n) for n in ("G1_SK_SLOT", "STAMP_SLOT") if hasattr(kmod, n)
+            getattr(kmod, n)
+            for n in ("G1_SK_SLOT", "STAMP_SLOT", "MERGE_SLOT")
+            if hasattr(kmod, n)
         ]
         used = {int(s) for s in slot} if slot is not None else set(_SLOT.values())
         if len(set(mine)) != len(mine) or used & set(mine):
@@ -579,6 +595,10 @@ class SmallPath:
         if self._w2_args:
             extra["w2_args"] = True  # W2, W2-scale and output pointers after i32_rank
         knobs = knobs or {}
+        # MM_FRONT's rows under the knobs, for a kernel module that takes them
+        front = cfg.front_rows(layout, small_front(), self.shared)
+        if any(k not in params for r in front.values() for k in r):
+            front = {}
         self.layout = layout
         self._cfg_layout = layout  # self.layout becomes the window layout below
         self._sh_dense = cfg.SH_DENSE_TOKENS.get(layout, ())
@@ -623,7 +643,12 @@ class SmallPath:
                 )
             for k in missing:
                 kw.pop(k)
-            ov = {**knobs.get(0, {}), **knobs.get(b, {})}
+            ov = {
+                **front.get(0, {}),
+                **front.get(b, {}),
+                **knobs.get(0, {}),
+                **knobs.get(b, {}),
+            }
             if self.shared:
                 # the routed row's rank-local keys, for the bucket's routed-only variant
                 self._ro_kw[b] = {k: ov.get(k, kw.get(k)) for k in cfg.SH_ROUTED_KEYS}
@@ -762,7 +787,9 @@ class SmallPath:
                 device=dev,
             )
             t = [0] * max(
-                [_TABLE_SIZE] + [s + 1 for s in (*self._peer_slots, *self._dc_slots)]
+                [_TABLE_SIZE]
+                + [s + 1 for s in (*self._peer_slots, *self._dc_slots)]
+                + ([kmod.MERGE_SLOT + 1] if rm else [])
             )
             if self.shared:
                 t[_SLOT["SH_ACT"]] = self.sh_bufs[2].data_ptr()
@@ -805,6 +832,16 @@ class SmallPath:
                     kmod.g1_sk_scratch_bytes(sk), dtype=torch.uint8, device=dev
                 )
                 t[kmod.G1_SK_SLOT] = self.g1_sk_buf.data_ptr()
+            # MM_RET_MERGE: the merge arena (rank-local, zeroed once; its counters return to 0 every call)
+            self.rm = int(rm)
+            self.merge_buf = None
+            if self.rm:
+                if not all(kw.get("bf16_rows_always") for kw in self._kw.values()):
+                    raise ValueError("MM_RET_MERGE on the small path needs BF16 rows")
+                nb = H // 256
+                ml = kmod.merge_layout(W, self.cap, self.rm, H, nb)
+                self.merge_buf = torch.zeros(ml["bytes"], dtype=torch.uint8, device=dev)
+                t[kmod.MERGE_SLOT] = self.merge_buf.data_ptr()
             if dc_want:
                 self._dc_setup(t, W)
             for b, kw in self._kw.items():
@@ -1029,8 +1066,25 @@ class SmallPath:
     def kwargs(self, bucket: int) -> dict:
         return dict(self._kw[bucket])
 
-    def _launcher(self, bucket: int, ksplit: int = 0):
-        f = self._launchers.get((bucket, ksplit))
+    def merge_bucket(self, bucket: int, routed_only: bool = False) -> int:
+        """The bucket a merging call of this rank's ``bucket`` launches: it, or the next one whose kernel stores
+        the rows wide and gates the reducers on the flags (no ``tok_done``, no ``g2_epi_lean``).
+        """
+        for b in self.buckets:
+            if b < bucket:
+                continue
+            kw = self._kw[b]
+            if self.shared and routed_only:
+                kw = {
+                    **kw,
+                    **{k: v for k, v in self._ro_kw[b].items() if v is not None},
+                }
+            if not kw.get("tok_done") and not kw.get("g2_epi_lean"):
+                return b
+        raise ValueError(f"MM_RET_MERGE: no bucket from {bucket} stores the rows wide")
+
+    def _launcher(self, bucket: int, ksplit: int = 0, rm: int = 0):
+        f = self._launchers.get((bucket, ksplit, rm))
         if f is None:
             from ._vendor.small import config as cfg
 
@@ -1065,8 +1119,10 @@ class SmallPath:
                     )
                 )
                 kw = cfg.fit_shared(kw)
-            f = self._launchers[(bucket, ksplit)] = self.kmod.compile_mega_moe_stage1(
-                **compile_kwargs(kw)
+            if rm:
+                kw["ret_merge"] = rm
+            f = self._launchers[(bucket, ksplit, rm)] = (
+                self.kmod.compile_mega_moe_stage1(**compile_kwargs(kw))
             )
         return f
 
@@ -1096,15 +1152,19 @@ class SmallPath:
         t = int(tokens)
         return self._split(t) == 0 or any(lo <= t <= hi for lo, hi in self._sh_dense)
 
-    def warm_tokens(self, hint: int, routed_only: bool = False) -> list:
+    def warm_tokens(self, hint: int, routed_only: bool = False, merge: int = 0) -> list:
         """One token count per kernel variant a call of at most ``hint`` tokens can launch (bucket, K split);
-        ``routed_only``: per routed-only variant the ``dense_rows`` calls launch."""
+        ``routed_only``: per routed-only variant the ``dense_rows`` calls launch; ``merge``: their merging variants.
+        """
         first = {}
         for t in range(1, hint + 1):
+            b = self.bucket(t)
             if not routed_only:
-                first.setdefault((self.bucket(t), self.ksplit(t)), t)
+                if merge:
+                    b = self.merge_bucket(b)
+                first.setdefault((b, self.ksplit(t)), t)
             elif self.dense_rows(t):
-                first.setdefault(self.bucket(t), t)
+                first.setdefault(self.merge_bucket(b, True) if merge else b, t)
         return sorted(first.values())
 
     def table(self, out_ptr: int, w):
@@ -1138,10 +1198,12 @@ class SmallPath:
         out_ptr: int,
         stream=None,
         routed_only: bool = False,
+        merge: int = 0,
     ) -> None:
         """One launch: this rank's ``tokens`` rows of ``x`` / ``topk_ids`` / ``topk_weights`` (checked by the
         op), weights ``w`` (MegaMoeWeights), the combined bf16 rows to ``out_ptr`` ([tokens, hidden]).
         ``routed_only``: shared-expert mode, this rank's routed sum only (its bucket's routed-only variant).
+        ``merge``: the call's MM_RET_MERGE R (alike on every rank; 0: none).
         """
         import flydsl.expr as fx
         import torch
@@ -1156,7 +1218,10 @@ class SmallPath:
                 "this call fuses at K split 1, not bit for bit the dense path (pass shared_dense= to run it)",
                 stacklevel=3,
             )
-        launch = self._launcher(self.bucket(tokens), ks)
+        b = self.bucket(tokens)
+        if merge:
+            b = self.merge_bucket(b, routed_only)
+        launch = self._launcher(b, ks, merge)
         tab = self.table(out_ptr, w)
         st = torch.cuda.current_stream(self.device) if stream is None else stream
         args = [

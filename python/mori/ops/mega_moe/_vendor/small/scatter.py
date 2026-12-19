@@ -33,6 +33,8 @@
 """Fused GEMM2 and weighted cross-rank P2P scatter."""
 
 
+from typing import NamedTuple
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
@@ -495,12 +497,146 @@ def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW
         store_valid_row()
 
 
+class RowMerge(NamedTuple):
+    """mori return merge of the wide BF16 rows: the rank-local arena (``rows``: R staged BF16 rows a unit;
+    ``cnt``: an arrival counter a unit and n-block), R, this rank and the token capacity."""
+
+    rows: object
+    rows_bytes: int
+    cnt: object
+    cnt_bytes: int
+    R: int
+    rank: object
+    mtpr: int
+
+
+# fmt: off
+def _scatter_bf16_rows_merge(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW, npes, topk, log2_max_tok,
+    mask_max_tok, recv_cap, token_nbytes, meta, c_pitch, N_OUT, merge, spread=False, wt=False):
+# fmt: on
+    """_scatter_bf16_rows_wide with the return merge: a row whose srcmap word carries a merge field (bits 27-31:
+    anchor << 4 | (members - 1) << 2 | place) is staged rank-locally instead of sent; the unit's last row of an
+    n-block (its arrival counter) sums the members' BF16 rows in f32 in slot order, rounds once to BF16 and sends
+    the unit to the anchor's slot. The anchor adds (slot + 1) << 8 to the counter, the others 1."""
+    vec = 8
+    tpr = BN // vec
+    assert 64 % tpr == 0, BN
+    rpw = 64 // tpr
+    rows_per_pass = NW * rpw
+    assert BM % rows_per_pass == 0, (BM, BN, NW)
+    R = int(merge.R)
+    row_q = N_OUT * 2 // 16
+    nb = N_OUT // BN
+    col = (lane % fx.Int32(tpr)) * fx.Int32(vec)
+    row0 = wave * fx.Int32(rpw) + lane // fx.Int32(tpr)
+    col_off = n_block_idx * fx.Int32(BN * 2) + col * fx.Int32(2)
+    col_q = n_block_idx * fx.Int32(BN // vec) + lane % fx.Int32(tpr)
+    lead = (lane % fx.Int32(tpr)) == fx.Int32(0)
+    rows_buf = ptr_buf_tensor(merge.rows, fx.Int32, unit_elems=4, num_records_bytes=merge.rows_bytes)
+    rows_oob = fx.Int32(merge.rows_bytes // 16)
+    passes = []
+    for it in range_constexpr(BM // rows_per_pass):
+        row = row0 * fx.Int32(BM // rows_per_pass) + fx.Int32(it) if spread else row0 + fx.Int32(it * rows_per_pass)
+        p = meta.packed[row]
+        weight = meta.weight[row]
+        t = p & fx.Int32(0x00FFFFFF)
+        s = p.shrui(fx.Int32(24)) & fx.Int32(7)
+        f = p.shrui(fx.Int32(27))
+        dest_pe = t >> fx.Int32(log2_max_tok)
+        dest_lid = t & fx.Int32(mask_max_tok)
+        valid = (t < fx.Int32(recv_cap)) & (s < fx.Int32(topk)) & (dest_pe < fx.Int32(npes))
+        peer_lo, peer_hi = meta.peer_pair(valid.select(dest_pe, fx.Int32(0)))
+        peer_base = fx.Int64((fx.Uint64(fx.Uint32(peer_hi)) << 32) | fx.Uint64(fx.Uint32(peer_lo)))
+        v8 = fx.Vector(lds_vec_load(lds_acc_base, (row * fx.Int32(c_pitch) + col) * fx.Int32(4),
+            fx.Vector.make_type(vec, fx.Float32), fx.Float32, align=16))
+        pk = fx.Vector.from_elements([v8[i] * weight for i in range_constexpr(vec)], fx.Float32).to(fx.BFloat16)
+        mg = valid & (f != fx.Int32(0))
+        # the unit: (source rank past this one, token)
+        d = dest_pe - merge.rank - fx.Int32(1)
+        d = (d < fx.Int32(0)).select(d + fx.Int32(npes), d)
+        unit = d * fx.Int32(merge.mtpr) + dest_lid
+        n = ((f >> fx.Int32(2)) & fx.Int32(3)) + fx.Int32(1)
+        add = fx.Int32(1) + ((f >> fx.Int32(4)) != fx.Int32(0)).select((s + fx.Int32(1)) << fx.Int32(8), fx.Int32(0))
+        stage = mg.select((unit * fx.Int32(R) + (f & fx.Int32(3))) * fx.Int32(row_q) + col_q, rows_oob)
+        buf_copy_store(rows_buf, stage, pk.bitcast(fx.Int32), unit_elems=4, cache_modifier=_SC0_SC1_CACHE)
+        passes.append((valid & (f == fx.Int32(0)), peer_base, dest_lid, s, pk, mg, unit, n, add))
+    # The staged rows landed (written through) before their arrivals count.
+    fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+    tots = []
+    for _send, _pb, _lid, _s, _pk, mg, unit, _n, add in passes:
+        cnt_addr = merge.cnt + fx.Int64(unit * fx.Int32(nb) + n_block_idx) * fx.Int64(4)
+
+        @flyc.jit
+        def arrive():
+            prev = fx.Int32(0)
+            if mg & lead:
+                prev = fx.Int32(comm_ops.atomic_add_agent(cnt_addr, add))
+            return prev
+
+        tots.append((arrive(), cnt_addr))
+    # every arrival of the tile is out before any is read (one round trip, not one a pass); the row's lead lane
+    # counted it
+    src = (lane & fx.Int32(-tpr)) * fx.Int32(4)
+    tots = [(fx.Int32(fx.rocdl.ds_bpermute(T.i32, src, prev)) + ps[8], cnt_addr)
+        for (prev, cnt_addr), ps in zip(tots, passes)]
+    loads = []
+    for (_send, _pb, _lid, _s, _pk, mg, unit, n, _add), (tot, _a) in zip(passes, tots):
+        last = mg & ((tot & fx.Int32(0xFF)) == n)
+        got = []
+        for k in range_constexpr(R):
+            ok = last & (fx.Int32(k) < n)
+            idx = ok.select((unit * fx.Int32(R) + fx.Int32(k)) * fx.Int32(row_q) + col_q, rows_oob)
+            got.append(fx.Vector(buf_copy_load(rows_buf, idx, unit_elems=4, cache_modifier=_SC0_SC1_CACHE)))
+        loads.append((last, got))
+    stores = []
+    for (send, peer_base, dest_lid, s, pk, _mg, _unit, n, _add), (tot, cnt_addr), (last, got) in zip(
+        passes, tots, loads
+    ):
+        # f32 sum in slot order (place order), rounded once to BF16
+        fs = [fx.Vector(g).bitcast(fx.BFloat16).to(fx.Float32) for g in got]
+        acc = [fs[0][i] + fs[1][i] for i in range_constexpr(vec)]
+        for k in range_constexpr(2, R):
+            acc = [(fx.Int32(k) < n).select(acc[i] + fs[k][i], acc[i]) for i in range_constexpr(vec)]
+        upk = fx.Vector.from_elements(acc, fx.Float32).to(fx.BFloat16)
+        s_a = (tot >> fx.Int32(8)) - fx.Int32(1)
+        slot = last.select(s_a, s)
+        addr = peer_base + fx.Int64((dest_lid * fx.Int32(topk) + slot) * fx.Int32(token_nbytes) + col_off)
+        val = fx.Vector.from_elements(
+            [last.select(fx.Int32(upk.bitcast(fx.Int32)[w]), fx.Int32(pk.bitcast(fx.Int32)[w]))
+             for w in range_constexpr(4)], fx.Int32).bitcast(fx.BFloat16)
+
+        @flyc.jit
+        def reset():
+            # the last arrival leaves the counter 0 for the next launch
+            if last & lead:
+                comm_ops.atomic_add_agent(cnt_addr, fx.Int32(0) - tot)
+
+        reset()
+        stores.append((send | last, addr, val))
+
+    for go, addr, pk in stores:
+
+        @flyc.jit
+        def store_row():
+            if go:
+                if const_expr(wt == 2):
+                    _store_v4_wt(addr, pk)
+                elif const_expr(wt):
+                    words = pk.bitcast(fx.Int64)
+                    for h in range_constexpr(2):
+                        _store_i64_wt(addr + fx.Int64(8 * h), words[h])
+                else:
+                    fx.ptr_store(pk, global_typed_ptr(addr, T.bf16, align=16))
+
+        store_row()
+
+
 # fmt: off
 def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM, BN, npes, topk,
     log2_max_tok, mask_max_tok, recv_cap, comb_inp_nbytes, meta, g2_bf16_lds=False, p2p_quant_type="none",
     scatter_vec=8, NW=4, store_cm=2, fp8_store_cm=None, fp8_rows=None, elem_view_stores=False, lean=0, tok_off=None, bf16_head_tokens=0,
     row_nbytes=None, scale_stage=None, epi_lean=False, route_i8=False, wide_bf16=False, acc_t=False,
-    wide_fp8=False, merge=None, wide_spread=False, wide_tight=False, wide_wt=False):
+    wide_fp8=False, merge=None, wide_spread=False, wide_tight=False, wide_wt=False, row_merge=None):
 # fmt: on
     """CShuffle one GEMM2 tile into weighted BF16 rows and scatter them to peers.
 
@@ -536,6 +672,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     ``merge = (rank-local arena address, RetMerge layout)`` (epi_lean, route_i8): a row whose id carries a pair mask
     (bits 27..31: the other top-k slots of its token on this rank) is staged rank-locally as BF16; the unit that
     completes a (token, n-block) of such a pair sums the staged rows and sends one row to the pair's lowest slot.
+    ``row_merge`` (RowMerge, wide_bf16): the BF16 rows go through _scatter_bf16_rows_merge.
     ``acc_t``: ``accm[i][J]`` holds row ``16 i + lane % 16``, columns ``16 J + 4 (lane // 16)`` .. + 3 of the
     wave's (the MFMA with the weights as operand A); the LDS tile rows are then ``BN + 4`` floats apart.
     """
@@ -573,6 +710,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     assert scale_stage is None or quant_fp8
     assert not wide_bf16 or (dynamic and not lean and not epi_lean and tok_off is None)
     assert not wide_fp8 or wide_bf16
+    assert row_merge is None or (wide_bf16 and topk <= 8 and N_OUT % BN == 0)
     assert merge is None or (epi_lean and route_i8 and scatter_vec == 8 and topk <= 6 and BN // scatter_vec == 64)
     if merge is not None:
         mg_addr, mg, mg_rank = merge
@@ -892,9 +1030,16 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
                 else:
                     scatter_rows_by_wave()
             else:
-                _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, BM=BM, BN=BN, NW=NW, npes=npes,
-                    topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=recv_cap,
-                    token_nbytes=token_nbytes, meta=meta, c_pitch=c_pitch, spread=wide_spread, wt=wide_wt)
+                if const_expr(row_merge is not None):
+                    _scatter_bf16_rows_merge(lds_acc_base, n_block_idx, wave, lane, BM=BM, BN=BN, NW=NW,
+                        npes=npes, topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok,
+                        recv_cap=recv_cap, token_nbytes=token_nbytes, meta=meta, c_pitch=c_pitch, N_OUT=N_OUT,
+                        merge=row_merge, spread=wide_spread, wt=wide_wt)
+                else:
+                    _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, BM=BM, BN=BN, NW=NW,
+                        npes=npes, topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok,
+                        recv_cap=recv_cap, token_nbytes=token_nbytes, meta=meta, c_pitch=c_pitch,
+                        spread=wide_spread, wt=wide_wt)
 
         scatter_rows()
     else:

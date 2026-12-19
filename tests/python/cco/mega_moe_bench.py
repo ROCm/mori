@@ -625,12 +625,15 @@ def small_fp8_ranks(arm, mt, ids, tokens):
 
 
 def arm_merge(arm, mt):
-    """MM_RET_MERGE R of a mori arm's big-path call (0: none), by its first pass's max_tokens (per slice with
-    ``split``)."""
-    if arm.kind != "mega" or arm.small(mt) or not getattr(arm.op, "_rm", 0):
+    """MM_RET_MERGE R of a mori arm's call (0: none): a big-path call's by its first pass's max_tokens (per slice
+    with ``split``), a small-path call's by its max_tokens."""
+    if arm.kind != "mega" or not getattr(arm.op, "_rm", 0):
         return 0
     op = arm.op
     hint = op.m_max if mt is None else mt
+    if arm.small(mt):
+        f = getattr(op, "_small_rm_for", None)
+        return f(hint) if f is not None and getattr(op, "_small_rm", 0) else 0
     if arm.split > 1:
         hint = -(-hint // arm.split)
     n = -(-hint // op.max_tok)
@@ -654,6 +657,9 @@ def check_refs(arm, fp8_ranks=None, merge=0) -> dict:
         return {f"fp8{m}": ROW_TOL}
     if fp8_ranks and arm.split > 1:
         return {"bf16y": SMALL_ROW_TOL, "fp8y": ROW_TOL, "y32": ROW_TOL}
+    if merge:
+        # the merging small path: its own contract, and the unmerged one's distance
+        return {"bf16m": SMALL_ROW_TOL, "bf16y": SMALL_ROW_TOL}
     return {"bf16y": SMALL_ROW_TOL, **({"mixy": SMALL_ROW_TOL} if fp8_ranks else {})}
 
 

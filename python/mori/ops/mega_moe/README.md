@@ -377,6 +377,46 @@ with no host work. The weights are the same `MegaMoeWeights`.
   runs: synchronise the device first. If a post stays, `close()` keeps the
   small window and the decode memory, and `Communicator.destroy()` keeps the
   communicator and its memory, with a warning.
+- **Front rows (`MM_FRONT`, default 1; alike on every rank, ranks that differ
+  raise at construction, naming it).** Bit 0 adds config `FRONT_ROWS` and, in
+  shared-expert mode, `SH_FRONT_ROWS` to the bucket rows. The outputs are bit
+  for bit those without it.
+  - V4 Pro EP4, routed and fused, every bucket: V4.1 Flash EP4's producer
+    protocol (per-token counters, direct done flags, 4 BF16 head tokens,
+    combine flag first, peer bases in the table, early producers:
+    `prod_early` 7, 3 in buckets 256 / 512), and in buckets 8-256 the
+    producers' touch of the W2 scales at launch (`w2s_touch` 2).
+  - Shared-expert mode, `pg_touch` 17 in the shared variants: while wave 0
+    waits for the plan, the first 48 claimers of each XCD load one dword a
+    128 B line of its eighth of the shared gate_up and its scales, and the
+    first 8 one dword a 64 KiB of the shared down weight and its scales. V4
+    Pro EP4 buckets 16-256, V4 Pro EP8 and V4.1 Flash EP8 bucket 512, V4.1
+    Flash EP4 buckets 256 / 512, M3 EP8 bucket 8.
+  - Every other layout and bucket runs the default kernels.
+
+  Against `MM_FRONT=0`, capacity 512 (chain 8, uniform routes, both build
+  orders, EP4 on both halves of the node; us a call):
+
+  | | T | warm | cold |
+  |---|---|---|---|
+  | V4 Pro EP4 routed | 1-256 | -2.6..-5.2 | -0.9..-5.0 |
+  | V4 Pro EP4 fused | 1-8 | -1.2..-7.1 | -1.3..-6.2 |
+  | V4 Pro EP4 fused | 16-256 | -1..-7 | -4..-14 |
+  | V4 Pro EP8 fused | 384-512 | -7.7..-10.0 | -10.6..-14.5 |
+  | V4.1 Flash EP8 fused | 384-512 | -5.3..-6.3 | -8.0..-9.4 |
+  | V4.1 Flash EP4 fused | 256-512 | -1.0..-4.5 | -1.5..-5.4 |
+  | M3 EP8 fused | 6-11 | -0.1..-0.9 | -5.5..-6.3 |
+
+  V4 Pro EP4 T 512 is level. Capacity 256 (`m_max` 256): V4 Pro EP4 routed
+  -2.3..-10.2 warm, fused -2.4..-10.5 warm and -3.1..-10.2 cold at T 1-256;
+  V4.1 Flash EP4 fused T 192 / 256 -10.5 / -5.7 cold. Against aiter
+  `MegaMoEV2` (`combine_wire="bf16"`, same weights, warm): V4 Pro EP4 routed
+  0.90-1.01 at T 1-384 (small route); V4 Pro EP8 fused 0.92 / 0.91 / 0.92 at
+  T 384 / 480 / 512 (aiter routed + the dense shared expert; 0.93-0.95
+  with `MM_FRONT=0`). With `MM_RET_MERGE=3` the two add where the merge is
+  on (V4 Pro EP4 routed T 480 / 512 -8.9 / -14.0 warm, fused T 512 -13.4;
+  V4.1 Flash EP4 fused T 512 -8.3 warm, -9.6 cold), and the outputs are bit
+  for bit those of the merge alone.
 - **DeepSeek V4.** The tables are aiter's own rows (`_fused_config` through
   its launcher and `_kernel_knobs`, aiter `0832c584ee`) with mori's settings
   on top (`OVERRIDES_V4P8`, `OVERRIDES_V41F8`, `OVERRIDES_V41F4`,
@@ -976,6 +1016,9 @@ as the defaults; M3's cells run the default builds.
 Both sides return bf16 expert rows: the op at `comb_rows="bf16"`, aiter at `combine_wire="bf16"` (its small route
 with BF16 rows up to 512 tokens a rank, its staged route above, no large route).
 
+The decode tables below ran with `MM_FRONT=0`; the cells its front rows change are in
+[Small calls](#small-calls).
+
 **Decode, DeepSeek V4.** mori: the small path at capacity 512 on an instance of `m_max` 512; aiter: its instance at
 `m_max` 512 (the small route; at V4 Pro EP4, which has no aiter small-route tune, its staged route). "`m_max` 16384":
 the op with `small=512` against aiter at 16384, the same calls on both sides' prefill-sized instances. Fused: the op
@@ -1249,6 +1292,29 @@ those of the op without it.
 - **Limits.** `topk` up to 8 (`ValueError` otherwise). The merge builds carry
   `_rm{R}` in their kernel names; with the switch off the kernels are those
   without the merge code.
+- **Small path (decode).** With BF16 rows (`comb_rows="bf16"`, the default)
+  the small path merges too, by the same unit rule and rounding, in calls
+  whose `max_tokens` (else `m_max`) is in [`MM_RET_MERGE_MIN`, else
+  `SMALL_MERGE_MIN` of the layout and shared mode in
+  `_vendor/small/config.py`, `MM_RET_MERGE_MAX`]; a layout without an
+  entry merges only from `MM_RET_MERGE_MIN`. The source rank tags each route with its merge field
+  and its token's merged-away slots. In GEMM2's epilogue a tile stages its
+  members' BF16 rows in a rank-local arena, then counts them in their
+  units' arrival counters (per 256 columns, all of the tile's counts
+  issued before any result is read); a unit's last arrival sums the staged
+  rows in f32 in slot order, rounds once and sends the unit to the anchor's
+  slot. Buckets with `tok_done` or `g2_epi_lean` (1 and 4 on some layouts)
+  launch the next wide-store bucket when merging. Arena:
+  `(world - 1) x cap x R x 2 x hidden` bytes a rank plus 4 bytes a (peer,
+  token, 256 columns). Against the same calls without it (`MM_RET_MERGE=3`,
+  capacity 512, EP4, warm / cold, us a call): M3 routed -3.0 / -3.5,
+  -7.3 / -6.5, -16.0 / -12.7, -13.5 / -10.6 at T 192 / 256 / 384 / 512, fused
+  -8.3 / -8.2 and -9.7 / -8.9 at T 384 / 512; V4 Pro routed -8.3 / -7.3 and
+  -11.6 / -14.1 at T 480 / 512, fused -7.2 / -7.8 at T 512; V4.1 Flash
+  routed -7.6 / -7.7 and fused -4.5 / -6.3 at T 512. Below those T and at
+  EP8 the merge step costs more than the saved bytes (+2..+15 us), so
+  `SMALL_MERGE_MIN` has no entry there. relL2 against an f32 reference stays
+  within 0.0035 (0.0027 unmerged).
 
 mori bf16 rows with the merge (on, R=3) and without (off) against aiter
 `MegaMoEV2`'s staged route with `combine_wire="bf16"` (bf16 rows on every

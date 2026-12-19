@@ -5047,6 +5047,16 @@ DC_TAIL = {
     (LAYOUT_V4P4, False): {512: {256: 2, 512: 3}},
     (LAYOUT_V4P4, True): {512: {512: 3}},
 }
+#: MM_RET_MERGE on the small path (BF16 rows): {(layout, shared): {cap: T}}, the smallest max_tokens of a call that
+#: merges when MM_RET_MERGE_MIN does not set it; a layout or capacity not listed merges only from MM_RET_MERGE_MIN
+SMALL_MERGE_MIN = {
+    (LAYOUT_EP4, False): {512: 192},
+    (LAYOUT_EP4, True): {512: 384},
+    (LAYOUT_V41F4, False): {512: 512},
+    (LAYOUT_V41F4, True): {512: 512},
+    (LAYOUT_V4P4, False): {512: 480},
+    (LAYOUT_V4P4, True): {512: 512},
+}
 #: the decode kwargs the runtime sets (not in any table row; dc_err: the buckets without the tail)
 DC_KWARGS = ("sdma_tail", "tail_ctl", "dc_err")
 
@@ -5162,6 +5172,64 @@ def check_kwargs(
 for _lay in LAYOUTS:
     for _cap in caps(_lay):
         for _b, _kw in _rows(_cap, _lay).items():
+            check_kwargs(_cap, _b, _kw, _lay)
+
+#: MM_FRONT bit 0, {layout: {0: every bucket, bucket: that bucket}}: V4 Pro EP4 sends its rows with V4.1 Flash EP4's
+#: producer protocol in place of aiter's (per-token double-buffered counters, flag shares on the direct routes, BF16
+#: head tokens, the combine flag first, peer bases in the table, the rows sent before the entry state's loads; buckets
+#: 256 / 512 a token a wave), and buckets 8-256 touch the W2 scales on the producers only, after their sends
+#: (w2s_touch 2: the consumers' touch at launch held the producers' loads, first rows 6.7 -> 4.9 us at T 8-64).
+#: Routed chain 8, both orders on both halves: T 1-256 warm -2.6..-5.2 us a call, cold -0.9..-5.0; T 512 level.
+FRONT_ROWS = {
+    LAYOUT_V4P4: {
+        0: dict(
+            tok_counters=True,
+            direct_done=8,
+            bf16_head_tokens=4,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+        ),
+        **{b: dict(w2s_touch=2) for b in (8, 16, 32, 64, 128)},
+        256: dict(prod_early=3, w2s_touch=2),
+        512: dict(prod_early=3),
+    },
+}
+
+
+#: MM_FRONT bit 0 in shared-expert mode, on top of FRONT_ROWS: the shared variants' pg_touch 17 (the shared gate_up's
+#: lines and the shared down's pages in the plan wait). Fused chain 8, position-balanced, us a call, warm / cold:
+#: V4 Pro EP4 buckets 16-256 -1..-7 / -4..-14 (on aiter's protocol it lost at T 48-192); V4 Pro EP8 bucket 512
+#: -7.7..-10.0 / -10.6..-14.5; V4.1 Flash EP8 bucket 512 -5.3..-6.3 / -8.0..-9.4; V4.1 Flash EP4 buckets 256-512
+#: -1.0..-4.5 / -1.5..-5.4 (T 256-512); M3 EP8 bucket 8 (T 6-11) -0.1..-0.9 / -5.5..-6.3.
+SH_FRONT_ROWS = {
+    LAYOUT_V4P4: {b: dict(pg_touch=17) for b in (16, 32, 64, 128, 256)},
+    LAYOUT_V4P8: {512: dict(pg_touch=17)},
+    LAYOUT_V41F8: {512: dict(pg_touch=17)},
+    LAYOUT_V41F4: {b: dict(pg_touch=17) for b in (256, 512)},
+    LAYOUT: {8: dict(pg_touch=17)},
+}
+
+
+def front_rows(layout: tuple, front: int, shared: bool = False) -> dict:
+    """MM_FRONT's kwargs of a layout, ``{0: every bucket, bucket: that bucket}`` (empty: none or off); ``shared``:
+    with SH_FRONT_ROWS."""
+    if not int(front) & 1:
+        return {}
+    rows = {b: dict(kw) for b, kw in FRONT_ROWS.get(tuple(layout), {}).items()}
+    for b, kw in (SH_FRONT_ROWS.get(tuple(layout), {}) if shared else {}).items():
+        rows[b] = {**rows.get(b, {}), **kw}
+    return rows
+
+
+for _lay, _fr in FRONT_ROWS.items():
+    for _cap in caps(_lay):
+        _rs = {
+            b: {**kw, **_fr.get(0, {}), **_fr.get(b, {})}
+            for b, kw in _rows(_cap, _lay).items()
+        }
+        assert len({protocol(kw) for kw in _rs.values()}) == 1, (_lay, _cap)
+        for _b, _kw in _rs.items():
             check_kwargs(_cap, _b, _kw, _lay)
 
 

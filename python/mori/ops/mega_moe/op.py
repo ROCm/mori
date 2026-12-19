@@ -59,6 +59,7 @@ from .small import (
     release_parked,
     small_cap_rule,
     small_from_env,
+    small_front,
     small_selected,
     small_window_bytes,
     small_window_cap,
@@ -640,6 +641,16 @@ class MegaMoeOp:
 
             coh = _scfg.default_coh(self._small_cap, (world, epr, hidden, inter, topk))
         self._small_coh = coh
+        # MM_RET_MERGE on the small path (BF16 rows): calls whose max_tokens is in [MM_RET_MERGE_MIN, else config
+        # SMALL_MERGE_MIN of the layout and shared mode, MM_RET_MERGE_MAX] merge
+        self._small_rm, self._small_rm_lo = 0, 0
+        if self._rm and self._small_cap and self._b16:
+            from ._vendor.small import config as _scfg
+
+            key = ((world, epr, hidden, inter, topk), bool(self.shared_inter))
+            lo = self._rm_min or _scfg.SMALL_MERGE_MIN.get(key, {}).get(self._small_cap, 0)
+            if 0 < lo <= min(self._small_cap, self._rm_max or 1 << 30):
+                self._small_rm, self._small_rm_lo = self._rm, lo
         if self.shared_inter and not 0 < m_max <= self._small_cap:
             raise ValueError(
                 f"shared_inter: the shared expert runs on the small path only; m_max={m_max} needs a small "
@@ -761,7 +772,7 @@ class MegaMoeOp:
             # the small path: its own window; GEMM1's output reuses self.tables.out
             if self._small_cap:
                 try:
-                    self._small = SmallPath(self, self._small_cap, self._small_coh)
+                    self._small = SmallPath(self, self._small_cap, self._small_coh, rm=self._small_rm)
                 except RuntimeError as e:
                     mib = small_window_bytes(self._small_cap, world=world, epr=epr, topk=topk, hidden=hidden) >> 20
                     raise RuntimeError(
@@ -811,14 +822,14 @@ class MegaMoeOp:
         word |= self._b16 << 29
         word |= self._rm << 25  # MM_RET_MERGE (bits 25-27)
         word |= self._decode_comm << 30  # MORI_MM_DECODE_COMM (bit 30)
-        got = self._peer_words(word, self._rm_min, self._rm_max)
+        got = self._peer_words(word, self._rm_min, self._rm_max, small_front())
         if len(set(got)) != 1:
             raise ValueError(
                 "ranks disagree on the small path, the pass size, the combine rows, the return merge or the decode "
                 f"communication (capacity | coh << 16 | log2(pass) + 1 << 20 | merge << 25 | shared << 28 | bf16 rows "
-                f"<< 29 | decode comm << 30, merge min, merge max per rank: {got}): set small= / MM_SMALL / "
+                f"<< 29 | decode comm << 30, merge min, merge max, front per rank: {got}): set small= / MM_SMALL / "
                 "MM_PASS_MAX / MM_RET_MERGE / MM_RET_MERGE_MIN / MM_RET_MERGE_MAX / shared_inter= / comb_rows= / "
-                "MM_COMB_ROWS / MORI_MM_DECODE_COMM alike on every rank"
+                "MM_COMB_ROWS / MORI_MM_DECODE_COMM / MM_FRONT alike on every rank"
             )
 
     # --- sizing -------------------------------------------------------------------------------
@@ -961,6 +972,11 @@ class MegaMoeOp:
                 te = tokens
                 break
         return (self._g1_early if te >= self._g1_early_min else 0), 0
+
+    def _small_rm_for(self, hint: int) -> int:
+        """MM_RET_MERGE R of a small-path call whose ``max_tokens`` is ``hint`` (0: no merge)."""
+        hi = self._rm_max or 1 << 30
+        return self._small_rm if self._small_rm_lo <= hint <= hi else 0
 
     def _rm_for(self, hint: int) -> int:
         """MM_RET_MERGE R of a big-path pass whose ``max_tokens`` is ``hint`` (0: no merge)."""
@@ -1115,7 +1131,10 @@ class MegaMoeOp:
         if self._small is not None and small_selected(self._small_cap, self.m_max, max_tokens):
             st = torch.cuda.current_stream(self.device) if stream is None else stream
             dense = shared_dense is not None and self._small.dense_rows(tokens)
-            self._small(x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st, routed_only=dense)
+            self._small(
+                x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st, routed_only=dense,
+                merge=self._small_rm_for(hint) if self._small_rm else 0,
+            )
             if dense:
                 with torch.cuda.stream(st):
                     out_view.add_(shared_dense(x))
@@ -1169,11 +1188,16 @@ class MegaMoeOp:
         if w is None:
             raise ValueError("no weights: pass expert_weights= here or bind them at construction")
         calls: list[tuple[int, int | None]] = []  # (tokens, max_tokens)
-        dense_calls: list[int] = []
+        dense_calls: list[tuple[int, int]] = []
         if self._small is not None:
             hint = min(self._small_cap, self.m_max)
-            calls += [(t, hint) for t in self._small.warm_tokens(hint)]
-            dense_calls = self._small.warm_tokens(hint, routed_only=True)
+            hints = [hint]
+            if self._small_rm:  # the merging and the other calls' variants
+                hints = sorted({h for h in (hint, self._small_rm_lo - 1, self._rm_max) if 1 <= h <= hint})
+            for h in hints:
+                rm = self._small_rm_for(h) if self._small_rm else 0
+                calls += [(t, h) for t in self._small.warm_tokens(h, merge=rm)]
+                dense_calls += [(t, h) for t in self._small.warm_tokens(h, routed_only=True, merge=rm)]
         if self._small is None or self.m_max > self._small_cap:
             calls += self._big_warm_calls(1 if self._small is None else self._small_cap + 1)
         for tokens, hint in calls:
@@ -1181,11 +1205,11 @@ class MegaMoeOp:
             ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
             wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)
             self(x, wts, ids, expert_weights=w, max_tokens=hint)
-        for tokens in dense_calls:  # the routed-only variants of the shared mode's dense rows
+        for tokens, h in dense_calls:  # the routed-only variants of the shared mode's dense rows
             x = torch.zeros((tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
             ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
             wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)
-            self(x, wts, ids, expert_weights=w, max_tokens=hint, shared_dense=torch.zeros_like)
+            self(x, wts, ids, expert_weights=w, max_tokens=h, shared_dense=torch.zeros_like)
         torch.cuda.synchronize(self.device)
 
     def _big_warm_calls(self, lo: int) -> list[tuple[int, int | None]]:
