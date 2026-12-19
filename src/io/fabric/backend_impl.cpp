@@ -32,9 +32,9 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 #include "mori/io/logging.hpp"
 #include "mori/utils/hip_compat.hpp"
@@ -119,70 +119,70 @@ size_t AlignToFabricGranularity(int device, size_t size) {
   return ((size + gran - 1) / gran) * gran;
 }
 
-// Deferred completion for an event-backed transfer. Mirrors the XGMI backend:
-// the status polls/waits on the HIP event and finalizes exactly once.
+// eventMu protects the event until Finish returns it to the pool.
 struct TransferCompletion {
   TransferStatus* status{nullptr};
   hipEvent_t event{nullptr};
   hipStream_t stream{nullptr};
   int eventDevice{-1};
   EventPool* eventPool{nullptr};
-  std::function<void()> cleanup;
-  std::once_flag completionOnce;
-  std::atomic<bool> completed{false};
+  std::shared_ptr<void> mapping;
+  hipError_t queryError{hipSuccess};
   std::mutex eventMu;
+
+  void Finish(hipError_t err) {
+    mapping.reset();
+    eventPool->PutEvent(event, eventDevice);
+    event = nullptr;
+    if (err == hipSuccess) {
+      status->SetCode(StatusCode::SUCCESS);
+    } else {
+      const char* op = queryError == hipSuccess ? "hipEventSynchronize" : "hipEventQuery";
+      status->Update(StatusCode::ERR_GPU_OP,
+                     std::string("FABRIC: ") + op + " failed: " + hipGetErrorString(err));
+    }
+  }
 
   void FinalizeBlocking() {
     std::lock_guard<std::mutex> lock(eventMu);
-    std::call_once(completionOnce, [this]() {
-      hipError_t err = hipEventSynchronize(event);
-      if (err == hipSuccess) {
-        status->SetCode(StatusCode::SUCCESS);
-      } else {
-        WaitForHipStreamDrain(stream, eventDevice, "FABRIC event wait");
-        status->Update(StatusCode::ERR_GPU_OP, std::string("FABRIC: hipEventSynchronize failed: ") +
-                                                   hipGetErrorString(err));
-      }
-      if (cleanup) cleanup();
-      eventPool->PutEvent(event, eventDevice);
-      completed.store(true, std::memory_order_release);
-    });
+    if (!event) return;
+    hipError_t err = queryError == hipSuccess ? hipEventSynchronize(event) : queryError;
+    if (err != hipSuccess) WaitForHipStreamDrain(stream, eventDevice, "FABRIC event wait");
+    Finish(err);
   }
 
   void FinalizeNonBlocking() {
-    std::lock_guard<std::mutex> lock(eventMu);
-    if (completed.load(std::memory_order_acquire)) return;
-
-    hipError_t err = hipEventQuery(event);
-    if (err == hipErrorNotReady) {
-      (void)hipGetLastError();
-      return;
+    std::unique_lock<std::mutex> lock(eventMu, std::try_to_lock);
+    if (!lock || !event) return;
+    auto* hooks = fabric::copyTestHooks;
+    if (queryError == hipSuccess) {
+      const auto err = hooks && hooks->failEventQuery ? hooks->eventError : hipEventQuery(event);
+      if (err != hipSuccess) (void)hipGetLastError();
+      if (err == hipErrorNotReady) return;
+      queryError = err;
     }
-    std::call_once(completionOnce, [this, err]() {
-      if (err == hipSuccess) {
-        status->SetCode(StatusCode::SUCCESS);
-      } else {
-        WaitForHipStreamDrain(stream, eventDevice, "FABRIC event query");
-        status->Update(StatusCode::ERR_GPU_OP,
-                       std::string("FABRIC: hipEventQuery failed: ") + hipGetErrorString(err));
+    // Preserve the first error and keep the mapping until the stream confirms drain.
+    if (queryError != hipSuccess) {
+      ScopedHipDeviceGuard guard;
+      if ((hooks && hooks->delayDrain) || hipSetDevice(eventDevice) != hipSuccess ||
+          hipStreamQuery(stream) != hipSuccess) {
+        (void)hipGetLastError();
+        return;
       }
-      if (cleanup) cleanup();
-      eventPool->PutEvent(event, eventDevice);
-      completed.store(true, std::memory_order_release);
-    });
+    }
+    Finish(queryError);
   }
 };
 
 void ArmTransferCompletion(TransferStatus* status, hipEvent_t event, hipStream_t stream,
-                           int eventDevice, EventPool* eventPool,
-                           std::function<void()> cleanup = {}) {
+                           int eventDevice, EventPool* eventPool, std::shared_ptr<void> mapping) {
   auto completion = std::make_shared<TransferCompletion>();
   completion->status = status;
   completion->event = event;
   completion->stream = stream;
   completion->eventDevice = eventDevice;
   completion->eventPool = eventPool;
-  completion->cleanup = std::move(cleanup);
+  completion->mapping = std::move(mapping);
   status->SetWaitCallback([completion]() { completion->FinalizeBlocking(); });
   status->SetProgressCallback([completion]() { completion->FinalizeNonBlocking(); });
 }
@@ -290,13 +290,11 @@ void FabricFree(void* ptr) {
 /* ---------------------------------------------------------------------------------------------- */
 /*                                     FabricBackendSession                                       */
 /* ---------------------------------------------------------------------------------------------- */
-FabricBackendSession::FabricBackendSession(const FabricBackendConfig& config, void* localAddr,
-                                           void* remoteAddr, int localDevice,
-                                           FabricBackend* backend, StreamPool* streamPool,
-                                           EventPool* eventPool)
-    : config(config),
-      localAddr(localAddr),
-      remoteAddr(remoteAddr),
+FabricBackendSession::FabricBackendSession(void* localAddr, std::shared_ptr<void> remoteAddr,
+                                           int localDevice, FabricBackend* backend,
+                                           StreamPool* streamPool, EventPool* eventPool)
+    : localAddr(localAddr),
+      remoteAddr(std::move(remoteAddr)),
       localDevice(localDevice),
       backend(backend),
       streamPool(streamPool),
@@ -324,7 +322,7 @@ void FabricBackendSession::BatchReadWrite(const SizeVec& localOffsets, const Siz
   segments.reserve(sizes.size());
   for (size_t i = 0; i < sizes.size(); ++i) {
     uint64_t local = reinterpret_cast<uintptr_t>(localAddr) + localOffsets[i];
-    uint64_t remote = reinterpret_cast<uintptr_t>(remoteAddr) + remoteOffsets[i];
+    uint64_t remote = reinterpret_cast<uintptr_t>(remoteAddr.get()) + remoteOffsets[i];
     segments.push_back({isRead ? remote : local, isRead ? local : remote, sizes[i]});
   }
   auto plan = fabric::PlanCopy(std::move(segments), backend->FabricCopyMaxBlocks(),
@@ -423,7 +421,7 @@ void FabricBackendSession::BatchReadWrite(const SizeVec& localOffsets, const Siz
   }
 
   status->SetCode(StatusCode::IN_PROGRESS);
-  ArmTransferCompletion(status, event, stream, localDevice, eventPool);
+  ArmTransferCompletion(status, event, stream, localDevice, eventPool, remoteAddr);
   MORI_IO_TRACE("FABRIC: Transfer issued, id={}, segments={}, isRead={}", id, plan.segments.size(),
                 isRead);
 }
@@ -457,19 +455,6 @@ FabricBackend::FabricBackend(EngineKey k, const IOEngineConfig& /*engConfig*/,
 }
 
 FabricBackend::~FabricBackend() {
-  {
-    std::unique_lock<std::shared_mutex> lock(importMutex);
-    for (auto& entry : importedRegions) {
-      ImportedRegion& region = entry.second;
-      if (region.mappedAddr != nullptr) {
-        (void)hipMemUnmap(region.mappedAddr, region.size);
-        (void)hipMemRelease(region.handle);
-        (void)hipMemAddressFree(region.mappedAddr, region.size);
-      }
-    }
-    importedRegions.clear();
-  }
-
   std::lock_guard<std::mutex> lock(moduleMu_);
   ScopedHipDeviceGuard deviceGuard;
   for (const auto& loaded : fabricCopyModules_) {
@@ -662,27 +647,18 @@ void FabricBackend::RegisterMemory(MemoryDesc& desc) {
 }
 
 void FabricBackend::DeregisterMemory(const MemoryDesc& desc) {
-  {
-    std::unique_lock<std::shared_mutex> lock(importMutex);
-    for (auto it = importedRegions.begin(); it != importedRegions.end();) {
-      if (it->first.memId == desc.id && it->first.engineKey == desc.engineKey) {
-        if (it->second.mappedAddr != nullptr) {
-          (void)hipMemUnmap(it->second.mappedAddr, it->second.size);
-          (void)hipMemRelease(it->second.handle);
-          (void)hipMemAddressFree(it->second.mappedAddr, it->second.size);
-        }
-        it = importedRegions.erase(it);
-      } else {
-        ++it;
-      }
-    }
+  std::unique_lock<std::shared_mutex> lock(importMutex);
+  for (auto it = importedRegions.begin(); it != importedRegions.end();) {
+    if (it->first.memId == desc.id && it->first.engineKey == desc.engineKey)
+      it = importedRegions.erase(it);
+    else
+      ++it;
   }
-  InvalidateSessionsForMemory(desc.id);
   MORI_IO_TRACE("FABRIC: Deregistered memory id={}", desc.id);
 }
 
-void* FabricBackend::GetImportedAddress(const MemoryDesc& desc, int localDeviceId,
-                                        std::string* error) {
+std::shared_ptr<void> FabricBackend::GetImportedAddress(const MemoryDesc& desc, int localDeviceId,
+                                                        std::string* error) {
   auto fail = [&](const std::string& message) {
     if (error) *error = message;
     MORI_IO_WARN("FABRIC: {}", message);
@@ -695,20 +671,21 @@ void* FabricBackend::GetImportedAddress(const MemoryDesc& desc, int localDeviceI
   };
   if (desc.engineKey == myEngKey) {
     if (desc.data == 0) fail("remote memory has null address");
-    return reinterpret_cast<void*>(desc.data);
+    return {std::shared_ptr<void>{}, reinterpret_cast<void*>(desc.data)};
   }
   if (IsFabricHandleEmpty(desc.fabricHandle)) {
     fail("remote memory has no fabric handle");
     return nullptr;
   }
 
+  // A restarted peer can reuse its engine key and memory IDs. Only the
+  // export token identifies the allocation behind this descriptor.
   ImportCacheKey cacheKey{desc.engineKey, desc.id, localDeviceId};
   {
     std::shared_lock<std::shared_mutex> rlock(importMutex);
     auto it = importedRegions.find(cacheKey);
-    if (it != importedRegions.end() && it->second.mappedAddr != nullptr) {
-      return static_cast<char*>(it->second.mappedAddr) + desc.fabricOffset;
-    }
+    if (it != importedRegions.end() && it->second.token == desc.fabricHandle)
+      return it->second.Address(desc.fabricOffset);
   }
 
   hipMemFabricHandle_compat_t fh;
@@ -761,33 +738,26 @@ void* FabricBackend::GetImportedAddress(const MemoryDesc& desc, int localDeviceI
     return nullptr;
   }
 
-  std::unique_lock<std::shared_mutex> wlock(importMutex);
-  // Another thread may have imported concurrently; keep the first winner.
-  auto existing = importedRegions.find(cacheKey);
-  if (existing != importedRegions.end() && existing->second.mappedAddr != nullptr) {
-    void* winner = existing->second.mappedAddr;
-    wlock.unlock();
-    (void)hipMemUnmap(va, mapSize);
-    (void)hipMemAddressFree(va, mapSize);
+  auto unmap = [handle, mapSize](void* addr) {
+    (void)hipMemUnmap(addr, mapSize);
     (void)hipMemRelease(handle);
-    return static_cast<char*>(winner) + desc.fabricOffset;
-  }
-  importedRegions[cacheKey] = {handle, va, mapSize};
+    (void)hipMemAddressFree(addr, mapSize);
+  };
+  ImportedRegion region{desc.fabricHandle, {va, unmap}};
   MORI_IO_TRACE("FABRIC: Imported fabric handle for id={} on device {}, mapped={} offset={}",
                 desc.id, localDeviceId, va, desc.fabricOffset);
-  return static_cast<char*>(va) + desc.fabricOffset;
+  // Share concurrent imports of the same allocation. Replacing a mapping
+  // leaves existing sessions and pending GPU copies holding the old one.
+  std::unique_lock<std::shared_mutex> wlock(importMutex);
+  auto& cached = importedRegions[cacheKey];
+  if (cached.token != desc.fabricHandle) std::swap(cached, region);
+  return cached.Address(desc.fabricOffset);
 }
 
 void FabricBackend::ReadWrite(const MemoryDesc& localDest, size_t localOffset,
                               const MemoryDesc& remoteSrc, size_t remoteOffset, size_t size,
                               TransferStatus* status, TransferUniqueId id, bool isRead) {
-  std::string error;
-  FabricBackendSession* sess = GetOrCreateSessionCached(localDest, remoteSrc, &error);
-  if (sess == nullptr) {
-    status->Update(StatusCode::ERR_BAD_STATE, "FABRIC: import of remote memory failed: " + error);
-    return;
-  }
-  sess->ReadWrite(localOffset, remoteOffset, size, status, id, isRead);
+  BatchReadWrite(localDest, {localOffset}, remoteSrc, {remoteOffset}, {size}, status, id, isRead);
 }
 
 void FabricBackend::BatchReadWrite(const MemoryDesc& localDest, const SizeVec& localOffsets,
@@ -795,56 +765,23 @@ void FabricBackend::BatchReadWrite(const MemoryDesc& localDest, const SizeVec& l
                                    const SizeVec& sizes, TransferStatus* status,
                                    TransferUniqueId id, bool isRead) {
   std::string error;
-  FabricBackendSession* sess = GetOrCreateSessionCached(localDest, remoteSrc, &error);
-  if (sess == nullptr) {
+  auto remoteAddr = GetImportedAddress(remoteSrc, localDest.deviceId, &error);
+  if (!remoteAddr) {
     status->Update(StatusCode::ERR_BAD_STATE, "FABRIC: import of remote memory failed: " + error);
     return;
   }
-  sess->BatchReadWrite(localOffsets, remoteOffsets, sizes, status, id, isRead);
+  FabricBackendSession session(reinterpret_cast<void*>(localDest.data), std::move(remoteAddr),
+                               localDest.deviceId, this, streamPool.get(), eventPool.get());
+  session.BatchReadWrite(localOffsets, remoteOffsets, sizes, status, id, isRead);
 }
 
 BackendSession* FabricBackend::CreateSession(const MemoryDesc& local, const MemoryDesc& remote) {
   int localDevice = local.deviceId;
   void* localAddr = reinterpret_cast<void*>(local.data);
-  void* remoteAddr = GetImportedAddress(remote, localDevice, nullptr);
+  auto remoteAddr = GetImportedAddress(remote, localDevice, nullptr);
   if (localAddr == nullptr || remoteAddr == nullptr) return nullptr;
-  return new FabricBackendSession(config, localAddr, remoteAddr, localDevice, this,
+  return new FabricBackendSession(localAddr, std::move(remoteAddr), localDevice, this,
                                   streamPool.get(), eventPool.get());
-}
-
-FabricBackendSession* FabricBackend::GetOrCreateSessionCached(const MemoryDesc& local,
-                                                              const MemoryDesc& remote,
-                                                              std::string* error) {
-  SessionCacheKey key{remote.engineKey, local.id, remote.id};
-
-  std::lock_guard<std::mutex> lock(sessionCacheMu);
-  auto it = sessionCache.find(key);
-  if (it != sessionCache.end()) {
-    return it->second.get();
-  }
-
-  int localDevice = local.deviceId;
-  void* localAddr = reinterpret_cast<void*>(local.data);
-  void* remoteAddr = GetImportedAddress(remote, localDevice, error);
-  if (remoteAddr == nullptr) return nullptr;
-
-  auto sess = std::make_unique<FabricBackendSession>(config, localAddr, remoteAddr, localDevice,
-                                                     this, streamPool.get(), eventPool.get());
-  FabricBackendSession* rawPtr = sess.get();
-  sessionCache[key] = std::move(sess);
-  MORI_IO_TRACE("FABRIC: Created session for local.id={}, remote.id={}", local.id, remote.id);
-  return rawPtr;
-}
-
-void FabricBackend::InvalidateSessionsForMemory(MemoryUniqueId id) {
-  std::lock_guard<std::mutex> lock(sessionCacheMu);
-  for (auto it = sessionCache.begin(); it != sessionCache.end();) {
-    if (it->first.localMemId == id || it->first.remoteMemId == id) {
-      it = sessionCache.erase(it);
-    } else {
-      ++it;
-    }
-  }
 }
 
 bool FabricBackend::PopInboundTransferStatus(EngineKey /*remote*/, TransferUniqueId /*id*/,
