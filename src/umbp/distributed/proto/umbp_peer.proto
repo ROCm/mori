@@ -250,6 +250,11 @@ message BatchResolveKeysRequest {
   // While it published one medium's, this flag suppressed the descriptors that
   // would have corrected the reader, and the miss became a wrong-memory read.
   bool omit_descs = 2;
+  // Per key, in the order of `keys`: the bytes of the ranges the reader will
+  // take of it, where they are fewer than the object.  Empty, or 0 for a key:
+  // the whole object.  Only the key's class counters read it (read_bytes); the
+  // peer resolves and leases the whole object either way.
+  repeated uint64 ranged_bytes = 3;
 }
 
 enum ResolveStatus {

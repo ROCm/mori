@@ -370,6 +370,52 @@ TEST_F(PeerServiceDispatchTest, BatchResolveAnswersKeysHeldByDifferentMedia) {
   EXPECT_EQ(resp.tier(1), Proto(kSecondByTier));
 }
 
+// A remote reader resolves keys and reads its ranges itself.  It says what the ranges of
+// each key add up to, and the key's class counts that; a reader that says nothing, or 0
+// for a key, is counted the object.
+TEST_F(PeerServiceDispatchTest, BatchResolveCountsTheRangesARemoteReaderNamesForTheKeysClass) {
+  Mock(kFirstByTier)->PublishBuffers(1, 0xA1);
+  for (const char* key : {"ranged", "whole"}) {
+    ::umbp::AllocateSlotRequest put;
+    put.set_key(key);
+    put.set_size(16);
+    put.set_tier(Proto(kFirstByTier));
+    put.set_rule_pool("state");
+    put.set_rule_tag(1);
+    ::umbp::AllocateSlotResponse slot;
+    grpc::ClientContext ctx;
+    ASSERT_TRUE(stub_->AllocateSlot(&ctx, put, &slot).ok());
+    ASSERT_EQ(slot.outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_SUCCESS_ALLOCATED);
+    ASSERT_TRUE(Commit(slot.slot_id(), key));
+  }
+  const auto read_bytes = [&] {
+    const std::string state = pool_->Rules().StateJson();
+    const std::string field = "\"read_bytes\":";
+    const size_t at = state.find(field);
+    return at == std::string::npos ? -1.0 : std::stod(state.substr(at + field.size()));
+  };
+  const auto resolve = [&](const ::umbp::BatchResolveKeysRequest& req) {
+    ::umbp::BatchResolveKeysResponse resp;
+    grpc::ClientContext ctx;
+    ASSERT_TRUE(stub_->BatchResolveKeys(&ctx, req, &resp).ok());
+    ASSERT_EQ(resp.found_size(), req.keys_size());
+    for (int i = 0; i < resp.found_size(); ++i) ASSERT_TRUE(resp.found(i)) << req.keys(i);
+  };
+
+  ::umbp::BatchResolveKeysRequest ranges;  // 6 of the 16 bytes of one key, all of the other
+  ranges.add_keys("ranged");
+  ranges.add_keys("whole");
+  ranges.add_ranged_bytes(6);
+  ranges.add_ranged_bytes(0);
+  ASSERT_NO_FATAL_FAILURE(resolve(ranges));
+  EXPECT_EQ(read_bytes(), 6 + 16);
+
+  ::umbp::BatchResolveKeysRequest silent;  // a reader that says nothing of its ranges
+  silent.add_keys("ranged");
+  ASSERT_NO_FATAL_FAILURE(resolve(silent));
+  EXPECT_EQ(read_bytes(), 6 + 16 + 16);
+}
+
 TEST_F(PeerServiceDispatchTest, AllocateNamesTheBackendItsPagesBelongTo) {
   Mock(kFirstByTier)->PublishBuffers(1, 0xA1);
   Mock(kSecondByTier)->PublishBuffers(1, 0xB2);

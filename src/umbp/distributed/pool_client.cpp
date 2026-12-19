@@ -5531,7 +5531,14 @@ bool PoolClient::PrepareRemoteGetEntries(const std::vector<BatchGetItem>& items,
       peer_directory_ != nullptr && peer_directory_->HasRemoteBuffers(peer.node_id);
 
   ::umbp::BatchResolveKeysRequest resolve_req;
-  for (const auto& item : items) resolve_req.add_keys(*item.key);
+  // A ranged read says what its ranges add up to: the owner counts that for
+  // the key's class, not the object.
+  const bool ranged =
+      std::any_of(items.begin(), items.end(), [](const auto& item) { return item.Ranged(); });
+  for (const auto& item : items) {
+    resolve_req.add_keys(*item.key);
+    if (ranged) resolve_req.add_ranged_bytes(item.Ranged() ? item.DstBytes() : 0);
+  }
   resolve_req.set_omit_descs(have_descs);
 
   DecodedBatchResolve decoded;
