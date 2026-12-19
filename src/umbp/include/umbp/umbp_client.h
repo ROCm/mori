@@ -130,6 +130,41 @@ class IUMBPClient {
                                            const std::vector<std::vector<size_t>>& sizes,
                                            const std::vector<std::vector<size_t>>& dst_offsets) = 0;
 
+  /// BatchPutRanges that also says which keys it answered true for without
+  /// copying anything.  `duplicates`, when given, comes back sized like
+  /// `keys`: true where the object was stored already -- on the word of the
+  /// master's index, or of the node the key was routed to -- or where another
+  /// writer's put of the same key was in flight.  Such a put moves nothing in
+  /// any eviction order, and an index's word can be older than the copy; a
+  /// caller that needs the copy behind it asks the node (BatchRefresh).  A
+  /// client that cannot tell says false for every key.
+  virtual std::vector<bool> BatchPutRangesNotingDuplicates(
+      const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
+      const std::vector<std::vector<uintptr_t>>& srcs,
+      const std::vector<std::vector<size_t>>& sizes,
+      const std::vector<std::vector<size_t>>& dst_offsets, std::vector<bool>* duplicates) {
+    if (duplicates != nullptr) duplicates->assign(keys.size(), false);
+    return BatchPutRanges(keys, object_sizes, srcs, sizes, dst_offsets);
+  }
+
+  /// BatchPutRanges onto THIS node's medium, without asking a master where
+  /// the objects belong or whether they exist: for a caller that was told a
+  /// key is stored already (BatchPutRangesNotingDuplicates) and then heard
+  /// from the node said to hold it that it is not (BatchRefresh).  The master
+  /// would only repeat what its index says until that node's report reaches
+  /// it, so the copy is made here, where this client answers for itself; the
+  /// master hears of it as of any put on this node, on the next heartbeat.
+  /// result[i]: keys[i] is stored on this node now -- a copy this node
+  /// already had counts.  False where this node has no room, and for every
+  /// key from a client with no store of its own (the default).
+  virtual std::vector<bool> BatchPutRangesHere(
+      const std::vector<std::string>& keys, const std::vector<size_t>& /*object_sizes*/,
+      const std::vector<std::vector<uintptr_t>>& /*srcs*/,
+      const std::vector<std::vector<size_t>>& /*sizes*/,
+      const std::vector<std::vector<size_t>>& /*dst_offsets*/) {
+    return std::vector<bool>(keys.size(), false);
+  }
+
   /// A lookup, for keys the caller means to read: whether each exists anywhere
   /// in the pool.  This node leases the keys it holds for UMBP_LOOKUP_LEASE_MS
   /// so the read that follows still finds them (see runtime-env-vars.md).
@@ -163,6 +198,37 @@ class IUMBPClient {
   /// counted each time: 0 where no medium here moves them (DRAM in the
   /// `master` mode), or from an older server.
   virtual size_t BatchTouch(const std::vector<std::string>& /*keys*/) { return 0; }
+
+  /// Whether each object is still stored, asked of the node that holds it,
+  /// and a recency hint for the ones that are: for a caller that keeps the
+  /// content in a faster cache of its own, is about to let go of it there,
+  /// and needs to know that the stored copy is still behind it (the L1 pools,
+  /// before the last L1 copy of a block goes).  result[i]: keys[i] is stored,
+  /// on this node or on the node the master placed it on.  That node answers
+  /// for its own copy -- the master only says which node to ask -- and counts
+  /// a copy it has as just used in its eviction order, as BatchTouch does
+  /// here.  Nothing is read and nothing is leased on any node, so a refreshed
+  /// object is as evictable afterwards as before, only last in line; the
+  /// master's index holds a routed key for its own lease
+  /// (UMBP_LEASE_DURATION_SEC), which keeps it off the master's victim lists
+  /// and stops no eviction.  False also for a key whose node cannot be asked
+  /// (the master or that node does not answer, or runs a build without this
+  /// call): the caller cannot count on that copy.
+  ///
+  /// The default is for a client with no store of its own to ask: BatchContains,
+  /// then BatchTouch for what it found.  Through a client that forwards to a
+  /// server that is a lookup, which leases there; only a client that hosts
+  /// the store gives the no-lease guarantee.
+  virtual std::vector<bool> BatchRefresh(const std::vector<std::string>& keys) {
+    std::vector<bool> found = BatchContains(keys);
+    found.resize(keys.size(), false);
+    std::vector<std::string> held;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (found[i]) held.push_back(keys[i]);
+    }
+    if (!held.empty()) BatchTouch(held);
+    return found;
+  }
 
   /// Drop objects the caller knows it will never read again, so they stop
   /// taking capacity from ones it will: every copy on this node's media, and

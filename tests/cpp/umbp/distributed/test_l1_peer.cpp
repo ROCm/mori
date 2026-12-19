@@ -228,7 +228,12 @@ class AlwaysHitStore final : public BackingStore {
     return !refuse_memory;
   }
   void RemoveMemory(void*) override {}
-  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks,
+                          std::vector<bool>* existed) override {
+    if (existed != nullptr) existed->assign(blocks.size(), false);
+    return std::vector<bool>(blocks.size(), true);
+  }
+  std::vector<bool> WriteCopy(const std::string&, const std::vector<Block>& blocks) override {
     return std::vector<bool>(blocks.size(), true);
   }
   std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
@@ -239,6 +244,9 @@ class AlwaysHitStore final : public BackingStore {
     return std::vector<bool>(blocks.size(), true);
   }
   std::vector<bool> Contains(const std::string&, const std::vector<std::string>& keys) override {
+    return std::vector<bool>(keys.size(), true);
+  }
+  std::vector<bool> Recheck(const std::string&, const std::vector<std::string>& keys) override {
     return std::vector<bool>(keys.size(), true);
   }
   int reads = 0;
@@ -1186,7 +1194,9 @@ class CallbackStore final : public BackingStore {
     return true;
   }
   void RemoveMemory(void*) override {}
-  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks,
+                          std::vector<bool>* existed) override {
+    if (existed != nullptr) existed->assign(blocks.size(), false);
     for (const auto& block : blocks)
       for (const auto& fragment : block.fragments) {
         const auto* bytes = static_cast<const unsigned char*>(fragment.address);
@@ -1195,11 +1205,17 @@ class CallbackStore final : public BackingStore {
     RunOnce(on_write);
     return std::vector<bool>(blocks.size(), true);
   }
+  std::vector<bool> WriteCopy(const std::string&, const std::vector<Block>& blocks) override {
+    return std::vector<bool>(blocks.size(), true);
+  }
   std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
     return std::vector<bool>(blocks.size(), false);
   }
   std::vector<bool> Contains(const std::string&, const std::vector<std::string>& keys) override {
     RunOnce(on_lookup);
+    return std::vector<bool>(keys.size(), false);
+  }
+  std::vector<bool> Recheck(const std::string&, const std::vector<std::string>& keys) override {
     return std::vector<bool>(keys.size(), false);
   }
   std::function<void()> on_lookup, on_write;

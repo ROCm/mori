@@ -543,6 +543,40 @@ TEST_F(PeerServiceDispatchTest, EvictOfAnAbsentKeyReportsZeroBytes) {
   EXPECT_EQ(resp.evicted(0).bytes_freed(), 0u);
 }
 
+// ---- RefreshKeys (a holder elsewhere asks before it lets go of its copy) -----
+
+TEST_F(PeerServiceDispatchTest, RefreshAnswersForEveryMediumInRequestOrder) {
+  SeedKey(kFirstByTier, "first", 11);
+  SeedKey(kSecondByTier, "second", 22);
+
+  ::umbp::RefreshKeysRequest req;
+  for (const char* key : {"first", "absent", "second"}) req.add_keys(key);
+  ::umbp::RefreshKeysResponse resp;
+  grpc::ClientContext ctx;
+  ASSERT_TRUE(stub_->RefreshKeys(&ctx, req, &resp).ok());
+  ASSERT_EQ(resp.held_size(), 3);
+  EXPECT_TRUE(resp.held(0));
+  EXPECT_FALSE(resp.held(1));
+  EXPECT_TRUE(resp.held(2));
+  // Asking changed nothing a later eviction would trip over.
+  EXPECT_TRUE(Backend(kFirstByTier)->Contains("first"));
+  ::umbp::EvictKeyRequest evict;
+  evict.add_keys("first");
+  evict.add_keys("second");
+  ::umbp::EvictKeyResponse evicted;
+  grpc::ClientContext evict_ctx;
+  ASSERT_TRUE(stub_->EvictKey(&evict_ctx, evict, &evicted).ok());
+  ASSERT_EQ(evicted.evicted_size(), 2);
+  EXPECT_EQ(evicted.evicted(0).bytes_freed(), 11u);
+  EXPECT_EQ(evicted.evicted(1).bytes_freed(), 22u);
+
+  ::umbp::RefreshKeysRequest none;
+  ::umbp::RefreshKeysResponse empty;
+  grpc::ClientContext empty_ctx;
+  ASSERT_TRUE(stub_->RefreshKeys(&empty_ctx, none, &empty).ok());
+  EXPECT_EQ(empty.held_size(), 0);
+}
+
 TEST(PeerServiceSameTierDispatch, NamedInstancesAllocateAndCommitIndependently) {
   BackendRegistry registry;
   ASSERT_TRUE(registry.Register("dram_a", std::make_unique<MockBackend>(TierType::DRAM)));
