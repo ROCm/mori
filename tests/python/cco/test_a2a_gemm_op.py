@@ -170,21 +170,26 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
         assert r["ptpc_waves4"].startswith("rejected: ValueError"), r
         assert r["bf16_waves6"].startswith("rejected: ValueError"), r
         assert r["bf16_waves4_segment"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves4_big_b"].startswith("rejected: ValueError"), r
 
 
 @requires_world
 def test_acquire_follows_the_window():
     """acquire=None drops the invalidate on an uncached window, cco's default,
-    and keeps it on a cached one (CCO_UNCACHED_WINDOW=0), which refuses
-    acquire="none"; an explicit "inv" stands on either."""
+    and keeps it on a cached one (CCO_UNCACHED_WINDOW=0), where the fused mode
+    refuses acquire="none" (split mode, with no band waits, takes it); an
+    explicit "inv" stands on either. The op decides before it allocates, from
+    the type of cco's default window: the window it gets is that type."""
     for r in _run("--case", "acquire"):
         for op in ("default", "bf16_4w"):
             want = "none" if r[op]["uncached"] else "inv"
             assert r[op]["acquire"] == want, r
+        assert r["none_split"]["acquire"] == "none", r
         assert r["inv"]["acquire"] == "inv", r
     for r in _run("--case", "acquire", env={"CCO_UNCACHED_WINDOW": "0"}):
         assert r["default"] == {"acquire": "inv", "uncached": False}, r
         assert r["none"]["rejected"].startswith("ValueError"), r
+        assert r["none_split"] == {"acquire": "none", "uncached": False}, r
         assert r["inv"]["acquire"] == "inv", r
 
 

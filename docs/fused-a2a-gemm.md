@@ -182,7 +182,7 @@ A2aGemmOp(comm, *, n, k, m_max, mode="fused", chunks=None, wait=None, acquire=No
 | `mode` | `str` | `"fused"` | `"fused"`: the GEMM posts the bands and each tile waits only for what it reads. `"split"`: push, barrier, GEMM, barrier over the same window; the baseline and a fallback. |
 | `chunks` | `int` or `None` | `None` | Bands per peer per call, 1 to 16. `None` picks a count per M: `default_chunks` in fp8, `BF16_CHUNKS` (4) in bf16. A number is an upper bound: at each M the operator uses the largest divisor of `M/256` that does not exceed it in fp8, and in bf16 the largest count that leaves no band empty (`bf16_bands`). In `"split"` it sets the number of puts per peer. |
 | `wait` | `str` or `None` | `None` | How a tile waits in `"fused"`: `"segment"` (each wave, before its first load of a remote segment) or `"tile"` (once per tile, for every source, before the tile starts). `None` picks per M with `default_wait` in fp8, and `"tile"` (`BF16_WAIT`) in bf16. No effect in `"split"`. |
-| `acquire` | `str` or `None` | `None` | What a tile does after a band has landed, in `"fused"`. `"inv"`: an acquire fence that invalidates the caches. `"none"`: nothing, which is correct only on an uncached window. `None` takes `"none"` when the operator's window is uncached, cco's default, and `"inv"` when it is cached (`CCO_UNCACHED_WINDOW=0`, or a HIP runtime before 7.14), where `"none"` is refused. The README's fp8 tables use `"none"`, its 8-wave bf16 table `"inv"`. |
+| `acquire` | `str` or `None` | `None` | What a tile does after a band has landed, in `"fused"`. `"inv"`: an acquire fence that invalidates the caches. `"none"`: nothing, which is correct only on an uncached window. `None` takes `"none"` when the operator's window is uncached, cco's default, and `"inv"` when it is cached (`CCO_UNCACHED_WINDOW=0`, or a HIP runtime before 7.14), where `"fused"` refuses `"none"`. `"split"` has no band waits and takes either. The README's fp8 tables use `"none"`, its 8-wave bf16 table `"inv"`. |
 | `quant` | `str` | `"ptpc"` | The GEMM's operands: `"ptpc"` (`float8_e4m3fn` with per-token and per-channel scales) or `"bf16"` (`bfloat16`, no scales). |
 | `waves` | `int` | `8` | The GEMM's waves per block. `4`, with `quant="bf16"` only: a 4-wave mainloop on the same 256x256 tile, walk and bands, which returns the same bytes faster ([section 8](#8-choosing-settings)). It waits per tile only: `wait` must be `None` or `"tile"`. |
 
@@ -389,7 +389,7 @@ The operator reads no environment variables itself. These affect it:
 | Variable | Effect |
 |---|---|
 | `MORI_ENABLE_SDMA` | Must be `1` when the communicator is created; without it there are no SDMA queues and the constructor raises |
-| `CCO_UNCACHED_WINDOW` | Unset (default): cco windows are uncached. `0`: cached memory, where `acquire` defaults to `"inv"` and refuses `"none"` |
+| `CCO_UNCACHED_WINDOW` | Unset (default): cco windows are uncached. `0`: cached memory, where `acquire` defaults to `"inv"` and the fused mode refuses `"none"` |
 | `MORI_SOCKET_IFNAME` | Network interface for the communicator's unique-id rendezvous; the tests and benchmarks use `lo` |
 
 ## 9. Performance

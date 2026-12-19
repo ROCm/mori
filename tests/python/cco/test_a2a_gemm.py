@@ -44,6 +44,8 @@ import torch
 from mori.ops.a2a_gemm import BLOCK_K, MAX_CHUNKS, MAX_WORLD, A2aGemmConfig
 from mori.ops.a2a_gemm.layout import BF16_BYTES, BLOCK_K_BF16
 
+from . import isa_4w
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BENCH = REPO_ROOT / "benchmark" / "cco" / "flydsl" / "a2a_gemm" / "bench_a2a_gemm.py"
 _OUTHASH = re.compile(r"OUTHASH (\S+?) rank=(\d+) ([0-9a-f]{64})")
@@ -426,6 +428,48 @@ def test_bf16_four_waves_land_the_eight_wave_bytes(k_steps):
         assert len(want) == 4 and want[2:] == want[:2], (rank, want)
         for tag, got in by_tag.items():
             assert got == want[:2] * (len(got) // 2), (rank, tag, got, want)
+
+
+#: isa_4w.compile_isa's worker for a2a_gemm's 4-wave kernel at world 8 (argv:
+#: fused | plain, M, N, K, chunks, rank).
+_ISA_WORKER = r"""
+import sys
+
+import flydsl.expr as fx
+import torch
+
+from mori.ops.a2a_gemm import A2aGemmConfig
+from mori.ops.a2a_gemm.kernels_bf16_4w import compile_bf16_a2a_gemm_4w
+from mori.ops.a2a_gemm.layout import BF16_BYTES
+
+fuse = sys.argv[1] == "fused"
+m, n, k, chunks, rank = map(int, sys.argv[2:7])
+cfg = A2aGemmConfig(8, m, k, 256, chunks, elem_bytes=BF16_BYTES)
+launch = compile_bf16_a2a_gemm_4w(
+    cfg, rank, N=n, fuse=fuse, self_from_send=True, wait="tile", acquire="none"
+)
+a = torch.empty(cfg.operand_bytes // 2, dtype=torch.int16)
+b = torch.empty(n * k, dtype=torch.int16)
+c = torch.empty(m * n, dtype=torch.bfloat16)
+try:
+    launch(a, b, c, 0, 0, stream=fx.Stream(None))
+except Exception as e:
+    print(f"no launch: {type(e).__name__}")
+"""
+
+
+@pytest.mark.parametrize(
+    "mode, k, chunks, rank", [("fused", 1536, 3, 7), ("plain", 1024, 1, 0)]
+)
+def test_bf16_four_waves_read_their_accumulators_only_after_the_finish(
+    tmp_path, mode, k, chunks, rank
+):
+    """isa_4w's check on a2a_gemm's 4-wave kernel, whose loop also carries the
+    walk's tokens. Fused at K=1536 (3 K tiles per source: 24 tiles, ten pairs)
+    on rank 7, whose sources wrap; plain (gemm-only and split) at K=1024."""
+    pytest.importorskip("flydsl")
+    ins = isa_4w.compile_isa(tmp_path, _ISA_WORKER, mode, 640, 1024, k, chunks, rank)
+    isa_4w.check_accumulators(ins)
 
 
 @pytest.fixture(scope="module")

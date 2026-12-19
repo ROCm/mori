@@ -95,7 +95,9 @@ correct because cco allocates windows uncached by default
 (`CCO_UNCACHED_WINDOW`): A's loads from the window never hit a cached line, so
 there is no stale one to invalidate, and they cannot pass the spin's loads.
 `A2aGemmOp` takes it on such a window unless told otherwise; on a cached one
-(`CCO_UNCACHED_WINDOW=0`) it takes `acquire="inv"` and refuses `"none"`.
+(`CCO_UNCACHED_WINDOW=0`) it takes `acquire="inv"`, and its fused mode refuses
+`"none"` (split mode has no band waits). It decides before it allocates, so
+every rank refuses alike.
 
 ## Measured
 

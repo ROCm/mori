@@ -61,6 +61,7 @@ import flydsl.expr as fx
 import torch
 
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
+from mori.cco import cco as _cco
 from mori.cco.device.flydsl.launch import PinnedLaunch
 from mori.tensor_utils import from_gpu_ptr
 
@@ -201,12 +202,15 @@ class A2aGemmOp:
         it. ``None`` follows the op's window: ``"none"`` on an uncached one,
         cco's default, where A's loads never hit a cached line, so there is
         none to invalidate; ``"inv"``, a cache invalidate, on a cached one
-        (``CCO_UNCACHED_WINDOW=0``, or a HIP runtime before 7.14), which
-        refuses ``"none"``. ``op.acquire`` is the one it took.
+        (``CCO_UNCACHED_WINDOW=0``, or a HIP runtime before 7.14), where the
+        fused mode refuses ``"none"``. Split mode reads A after the exchange
+        has finished, with no band waits, so it takes either. ``op.acquire``
+        is the one it took.
 
         ``waves=4`` takes the bf16 GEMM's 4-wave mainloop (``kernels_bf16_4w``):
         the same tile, walk, bands and bytes as the 8-wave one. It waits per
-        tile only, so it refuses ``wait="segment"``. fp8 runs 8 waves only."""
+        tile only, so it refuses ``wait="segment"``, and its B offsets are
+        32-bit, so ``n * k`` must stay below 2^31. fp8 runs 8 waves only."""
         self._closed = True  # a failed constructor leaves close() a no-op
         self.mem = self.win = self.dev_comm = None
         self._cache: dict[int, _Plan] = {}
@@ -235,6 +239,27 @@ class A2aGemmOp:
             raise ValueError(f"m_max must be >= 1, got {m_max}")
         if n % BLOCK_N:
             raise ValueError(f"n={n} must be a multiple of {BLOCK_N}")
+        # The 4-wave GEMM's B offsets and buffer size are 32-bit. A's are
+        # bounded by the config's own check (operand_bytes below 2 GiB).
+        if waves == 4 and n * k >= 1 << 31:
+            raise ValueError(
+                f"waves=4 addresses B with 32-bit offsets: n*k={n * k} elements "
+                f"must be below 2^31"
+            )
+        # Without the invalidate a tile's loads of a landed band are safe only
+        # while no line of the window can be cached. Decided before any
+        # collective call (alloc_mem is one) from window_uncached(), the type
+        # of cco's default window, which every rank's alloc_mem takes: every
+        # rank refuses alike, rather than one raising while its peers wait.
+        uncached = _cco.window_uncached()
+        if acquire is None:
+            acquire = "none" if uncached else "inv"
+        elif acquire == "none" and mode == "fused" and not uncached:
+            raise ValueError(
+                "acquire='none' needs an uncached window, and cco's is cached "
+                "(CCO_UNCACHED_WINDOW=0, or a HIP runtime before 7.14): pass "
+                "acquire='inv' or leave it None"
+            )
         self.comm = comm
         self.rank = comm.rank
         self.world_size = comm.nranks
@@ -251,17 +276,6 @@ class A2aGemmOp:
         self.window_bytes = _window_bytes(self.world_size, k, self.m_max, quant, chunks)
         try:
             self.mem = comm.alloc_mem(self.window_bytes)
-            # Without the invalidate a tile's loads of a landed band are safe
-            # only while no line of the window can be cached.
-            uncached = self.mem.uncached
-            if self.acquire is None:
-                self.acquire = "none" if uncached else "inv"
-            elif self.acquire == "none" and not uncached:
-                raise ValueError(
-                    "acquire='none' needs an uncached window, and this one is "
-                    "cached (CCO_UNCACHED_WINDOW=0, or a HIP runtime before "
-                    "7.14): pass acquire='inv' or leave it None"
-                )
             self.win = comm.register_window(self.mem.ptr, self.mem.size)
             # The epoch, the barriers and the counter snapshots are read before
             # they are first written, so the window has to start zeroed.

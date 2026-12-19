@@ -189,6 +189,11 @@ def case_reject(comm, n, k):
         "ptpc_waves4": verdict(waves=4),
         "bf16_waves6": verdict(quant="bf16", waves=6),
         "bf16_waves4_segment": verdict(quant="bf16", waves=4, wait="segment"),
+        # Its B offsets are 32-bit: a B of 2^31 elements is refused before
+        # anything is allocated (K in whole 64-wide steps per source at P<=8).
+        "bf16_waves4_big_b": verdict(
+            quant="bf16", waves=4, k=-(-(1 << 31) // (n * 512)) * 512
+        ),
     }
 
 
@@ -206,6 +211,7 @@ def case_acquire(comm, n, k):
     return {
         "default": built(),
         "none": built(acquire="none"),
+        "none_split": built(acquire="none", mode="split"),
         "inv": built(acquire="inv"),
         "bf16_4w": built(quant="bf16", waves=4),
     }

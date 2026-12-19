@@ -532,6 +532,13 @@ def run(args) -> int:
         raise SystemExit("--waves 4 is the bf16 GEMM's; fp8 runs 8 waves")
     if 4 in args.waves and (args.block_m, args.block_n) != (256, 256):
         raise SystemExit("--waves 4 tiles 256x256: --block-m 256 --block-n 256")
+    if 4 in args.waves and "fused-sdma" in args.modes and set(args.wait) == {"segment"}:
+        # _cases would leave the 4-wave GEMM no fused case (and, alone, no
+        # case at all).
+        raise SystemExit(
+            "--waves 4 waits per tile only: its fused cases need --wait tile "
+            "(the default, segment, is the 8-wave GEMM's)"
+        )
     local_rank, rank, world, uid = _setup_distributed()
     bench = Bench(args, world, rank, uid)
     cases = _cases(args, world)
