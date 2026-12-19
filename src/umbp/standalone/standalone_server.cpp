@@ -552,16 +552,15 @@ class EngineL1MemoryApi final : public l1::MemoryApi {
   HbmCopyEngine engine_;
 };
 
-std::shared_ptr<l1::MemoryApi> MakeL1MemoryApi() {
+std::shared_ptr<l1::MemoryApi> MakeL1MemoryApi(const std::string& fabric_kernel_path) {
   const char* kind = std::getenv("UMBP_L1_MEMORY_KIND");
   if (kind != nullptr && kind[0] != '\0' && std::strcmp(kind, "hip_ipc") != 0) {
     if (std::strcmp(kind, "hip_fabric") != 0)
       throw std::invalid_argument("UMBP_L1_MEMORY_KIND must be hip_ipc or hip_fabric");
-    const char* kernel = std::getenv("UMBP_FABRIC_KERNEL_PATH");
     MORI_UMBP_INFO("[StandaloneServer] L1 fetch copies use native FABRIC");
     // Keep tracked completion and direct FABRIC copies: the gather wrapper
     // only implements the HIP IPC path and must not wrap this backend.
-    return l1::MakeFabricMemoryApi(kernel != nullptr ? kernel : "");
+    return l1::MakeFabricMemoryApi(fabric_kernel_path);
   }
   std::shared_ptr<l1::MemoryApi> api = l1::MakeHipMemoryApi();
   const char* raw = std::getenv("UMBP_L1_GATHER_COPY");
@@ -694,7 +693,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     // Build one manager for the local engine and remote L1 control service.
     // Neither memory API initializes a GPU before an engine attaches a pool.
     try {
-      auto api = MakeL1MemoryApi();
+      auto api = MakeL1MemoryApi(backend_config_.distributed
+                                     ? backend_config_.distributed->io_engine.fabric_kernel_path
+                                     : UMBPIoEngineConfig{}.fabric_kernel_path);
       l1_fabric_ = api->SupportsFabric();
       l1_manager_ = std::make_shared<l1::PoolManager>(std::move(api));
       l1_manager_->ConfigurePeers(L1PeersFromEnv());
@@ -778,6 +779,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     const auto deadline = std::chrono::system_clock::now() + ShutdownDeadline();
     if (l1_peer_server_) l1_peer_server_->Shutdown(deadline);
     if (server_) server_->Shutdown(deadline);
+    UnregisterAllExternalIdentities();
     // The pools stop writing evicted content to the store before it closes.
     if (l1_manager_) l1_manager_->StopBackingStore();
     if (l1_manager_ && l1_manager_->HasPendingCopies()) {
@@ -787,7 +789,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
           "all mappings until process exit");
       return;
     }
-    UnregisterAllExternalIdentities();
     if (l1_manager_ && client_) client_->SetLocalEvictionHooks(LocalEvictionHooks{});
     {
       std::unique_lock<std::shared_mutex> lock(client_mu_);

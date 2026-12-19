@@ -11,6 +11,7 @@ Use one integrated L1/Store service per tray with a common Store master:
 
 ```bash
 UMBP_L1_MEMORY_KIND=hip_fabric
+UMBP_L1_PEERS=10.0.0.11:29620        # the other tray's service; on that tray, 10.0.0.10:29620
 UMBP_L1_PEER_SOURCE=1
 UMBP_L1_DRAM_STORE=1
 UMBP_L1_DRAM_WRITE=publish
@@ -22,6 +23,10 @@ UMBP_DISTRIBUTED_STAGING_BUFFER_SIZE=0
 UMBP_DISTRIBUTED_CACHE_REMOTE_FETCHES=0
 UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH=0
 ```
+
+`UMBP_L1_PEERS` names each peer service's gRPC address. A service that listens
+on a Unix socket sets `UMBP_L1_PEER_ADDRESS=host:port` to serve its L1 control
+RPCs over TCP, and its peers name that address instead.
 
 Provide the deployment's DRAM capacity, endpoints and matching FABRIC kernel
 through the existing Store configuration. This is the integrated Store service,
