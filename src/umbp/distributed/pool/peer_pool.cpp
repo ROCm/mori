@@ -135,7 +135,20 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
       }
     }
     evict_demotion_retry_budget_ = EvictDemotionRetryBudget();
-    transition_worker_ = std::thread(&PeerPool::TransitionWorkerLoop, this);
+    if (const char* env = std::getenv("UMBP_EAGER_OFFLOAD_COPY")) {
+      eager_offload_copy_ = (std::string(env) == "1" || std::string(env) == "true");
+    }
+    int n_workers = eager_offload_copy_ ? 4 : 1;
+    if (const char* env = std::getenv("UMBP_TRANSITION_WORKERS")) {
+      try {
+        n_workers = std::clamp(std::stoi(env), 1, 16);
+      } catch (...) {
+      }
+    }
+    transition_workers_.reserve(static_cast<size_t>(n_workers));
+    for (int i = 0; i < n_workers; ++i) {
+      transition_workers_.emplace_back(&PeerPool::TransitionWorkerLoop, this);
+    }
   }
 }
 
@@ -176,7 +189,73 @@ void PeerPool::StopTransitionWorker() {
     std::fill(queued_by_tier_.begin(), queued_by_tier_.end(), 0);
   }
   transition_cv_.notify_all();
-  if (transition_worker_.joinable()) transition_worker_.join();
+  for (auto& w : transition_workers_) {
+    if (w.joinable()) w.join();
+  }
+  transition_workers_.clear();
+}
+
+uint32_t PeerPool::FindCleanBackupLocked(const std::string& key,
+                                         uint32_t source_backend_id) const {
+  if (tier_graph_ == nullptr || backends_ == nullptr) return BackendRegistry::kMaxBackends;
+  const auto tier_index = tier_graph_->TierIndexForBackendId(source_backend_id);
+  if (!tier_index.has_value()) return BackendRegistry::kMaxBackends;
+  for (uint32_t target_id : tier_graph_->TransitionTargetOrder(*tier_index, key)) {
+    if (target_id == source_backend_id) continue;
+    auto* target = backends_->Get(target_id);
+    if (target != nullptr && target->Contains(key)) return target_id;
+  }
+  return BackendRegistry::kMaxBackends;
+}
+
+uint64_t PeerPool::ReclaimCleanDramLocked(uint32_t backend_id, uint64_t need_bytes) {
+  if (need_bytes == 0 || tier_graph_ == nullptr || backends_ == nullptr) return 0;
+  auto* backend = backends_->Get(backend_id);
+  if (backend == nullptr || backend->Tier() != TierType::DRAM) return 0;
+  const auto tier_index = tier_graph_->TierIndexForBackendId(backend_id);
+  if (!tier_index.has_value() || tier_graph_->NodeAt(*tier_index).offload_to.empty()) return 0;
+
+  uint64_t freed = 0;
+  size_t window = std::max<size_t>(128, static_cast<size_t>(need_bytes / (4ULL << 20)) + 64);
+  std::unordered_set<std::string> skipped;
+  while (freed < need_bytes) {
+    auto offers = backend->EvictionCandidates(window);
+    const bool exhausted = offers.size() < window;
+    std::vector<std::string> clean_keys;
+    std::vector<uint32_t> backup_ids;
+    uint64_t planned = 0;
+    for (const auto& offer : offers) {
+      if (skipped.count(offer.key) != 0) continue;
+      skipped.insert(offer.key);
+      if (migrating_keys_.count(offer.key) != 0 || pending_keys_.count(offer.key) != 0) continue;
+      const uint32_t backup_id = FindCleanBackupLocked(offer.key, backend_id);
+      if (backup_id == BackendRegistry::kMaxBackends) continue;
+      clean_keys.push_back(offer.key);
+      backup_ids.push_back(backup_id);
+      planned += offer.bytes;
+      if (freed + planned >= need_bytes) break;
+    }
+    if (!clean_keys.empty()) {
+      auto results = backend->Evict(clean_keys);
+      for (size_t i = 0; i < clean_keys.size() && i < results.size(); ++i) {
+        if (results[i].bytes_freed > 0) {
+          freed += results[i].bytes_freed;
+          auto pl = placements_.find(clean_keys[i]);
+          if (pl != placements_.end() && pl->second == backend_id) {
+            pl->second = backup_ids[i];
+          }
+          auto dr = draining_sources_.find(clean_keys[i]);
+          if (dr != draining_sources_.end()) {
+            dr->second.erase(backend_id);
+            if (dr->second.empty()) draining_sources_.erase(dr);
+          }
+        }
+      }
+    }
+    if (freed >= need_bytes || exhausted || window >= 8192) break;
+    window *= 2;
+  }
+  return freed;
 }
 
 void PeerPool::TouchLocked(const std::string& key) {
@@ -296,7 +375,8 @@ PeerPool::TransitionPlan PeerPool::PlanTransitionLocked(const TransitionJob& job
 
   const bool promotion = job.kind == TierTransitionKind::kPromotion;
   const auto& source_tier = tier_graph_->NodeAt(job.source_tier);
-  plan.remove_source = !promotion || source_tier.promote_mode == PoolTransitionMode::kMove;
+  plan.remove_source =
+      job.keep_source ? false : (!promotion || source_tier.promote_mode == PoolTransitionMode::kMove);
   plan.targets = promotion ? tier_graph_->PromoteTargetOrder(job.source_tier, job.key)
                            : tier_graph_->TransitionTargetOrder(job.source_tier, job.key);
   plan.valid = true;
@@ -331,10 +411,13 @@ void PeerPool::FinishTransitionLocked(const TransitionJob& job,
   }
   // The copy ran with the pool lock released, so another operation may have
   // re-placed the key meanwhile. Only the placement this transition started
-  // from may be advanced to the target.
-  auto placement = placements_.find(job.key);
-  if (placement != placements_.end() && placement->second == job.source_backend_id) {
-    placement->second = result.target_backend_id;
+  // from may be advanced to the target. Write-through backups keep the upper
+  // tier as the active placement.
+  if (!job.keep_source) {
+    auto placement = placements_.find(job.key);
+    if (placement != placements_.end() && placement->second == job.source_backend_id) {
+      placement->second = result.target_backend_id;
+    }
   }
   if (result.source_draining) {
     draining_sources_[job.key].insert(job.source_backend_id);
@@ -362,7 +445,7 @@ void PeerPool::PromoteForRead(const std::vector<std::string>& keys,
   std::vector<TransitionJob> jobs;
   std::vector<TransitionPlan> plans;
   {
-    std::lock_guard<std::mutex> lock(operation_mutex_);
+    std::unique_lock<std::mutex> operation_lock(operation_mutex_);
     if (tier_graph_ == nullptr) return;
     for (size_t i = 0; i < keys.size(); ++i) {
       if (!(*preferred)[i].has_value()) continue;
@@ -378,21 +461,50 @@ void PeerPool::PromoteForRead(const std::vector<std::string>& keys,
       jobs.push_back(std::move(job));
       plans.push_back(std::move(plan));
     }
-  }
-  if (jobs.empty()) return;
+    // Proactively reclaim clean (SSD-backed) DRAM LRU entries so every
+    // promoting read lands straight into DRAM without staging fallback.
+    // Account for concurrent PromoteForRead batches via in_flight_promote_bytes_.
+    uint64_t reserved_promote_bytes = 0;
+    if (!jobs.empty() && backends_ != nullptr) {
+      std::map<uint32_t, size_t> per_target_jobs;
+      for (const auto& plan : plans) {
+        if (!plan.targets.empty()) ++per_target_jobs[plan.targets.front()];
+      }
+      for (const auto& [target_id, count] : per_target_jobs) {
+        auto* target = backends_->Get(target_id);
+        if (target == nullptr || target->Tier() != TierType::DRAM) continue;
+        const TierCapacity cap = target->Capacity();
+        const uint64_t owned = target->OwnedKeyCount();
+        const uint64_t used = UsedBytes(cap);
+        uint64_t est_bytes = owned > 0 ? (used / owned) : (8ULL << 20);
+        est_bytes = std::clamp(est_bytes, uint64_t{4ULL << 20}, uint64_t{16ULL << 20});
+        const uint64_t batch_bytes = static_cast<uint64_t>(count) * est_bytes;
+        const uint64_t need = in_flight_promote_bytes_ + batch_bytes + (64ULL << 20);
+        if (cap.available_bytes < need) {
+          ReclaimCleanDramLocked(target_id, need - cap.available_bytes);
+        }
+        reserved_promote_bytes += batch_bytes;
+      }
+      in_flight_promote_bytes_ += reserved_promote_bytes;
+    }
+    if (jobs.empty()) return;
 
-  // Several at once, so a batch keeps more than one device read in flight.
-  constexpr int kPromoteThreads = 8;
-  std::vector<TierTransitionResult> results(jobs.size());
-  ParallelFor(jobs.size(), kPromoteThreads, [&](size_t j) {
-    results[j] = transition_executor_.Execute(jobs[j].key, jobs[j].source_backend_id,
-                                              plans[j].targets, plans[j].remove_source);
-  });
+    // Unlock for parallel SSD->DRAM promotion, then release reservation.
+    operation_lock.unlock();
+    constexpr int kPromoteThreads = 16;
+    std::vector<TierTransitionResult> results(jobs.size());
+    ParallelFor(jobs.size(), kPromoteThreads, [&](size_t j) {
+      results[j] = transition_executor_.Execute(jobs[j].key, jobs[j].source_backend_id,
+                                                plans[j].targets, plans[j].remove_source);
+    });
 
-  std::lock_guard<std::mutex> lock(operation_mutex_);
-  for (size_t j = 0; j < jobs.size(); ++j) {
-    FinishTransitionLocked(jobs[j], results[j]);
-    if (results[j].success) (*preferred)[at[j]] = results[j].target_backend_id;
+    operation_lock.lock();
+    in_flight_promote_bytes_ -= std::min(in_flight_promote_bytes_, reserved_promote_bytes);
+    for (size_t j = 0; j < jobs.size(); ++j) {
+      FinishTransitionLocked(jobs[j], results[j]);
+      if (results[j].success) (*preferred)[at[j]] = results[j].target_backend_id;
+    }
+    return;
   }
 }
 
@@ -541,7 +653,8 @@ void PeerPool::TransitionWorkerLoop() {
           }
           const bool still_pressured =
               watermark_driven && tier_graph_->AtOrAbove(job.source_tier, tier.low_watermark);
-          retry = (still_pressured && !result.success && job.attempts < 3) || evict_retry;
+          retry = ((still_pressured || job.keep_source) && !result.success && job.attempts < 3) ||
+                  evict_retry;
           // Keep the drain going without waiting for the next commit batch to
           // notice the tier is still above its low watermark. The scan skips
           // whatever is still queued, so this tops the batch back up rather
@@ -700,6 +813,27 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
       }
 
       auto results = backend->BatchAllocate(backend_requests);
+      // If a DRAM tier ran out of space, synchronously reclaim clean (SSD-backed)
+      // LRU entries and retry once before spilling or failing.
+      if (backend->Tier() == TierType::DRAM) {
+        std::vector<size_t> retry_pos;
+        uint64_t need_bytes = 0;
+        for (size_t i = 0; i < indices.size() && i < results.size(); ++i) {
+          if (results[i].outcome == AllocateOutcome::kFailedNoSpace) {
+            retry_pos.push_back(i);
+            need_bytes += requests[indices[i]].size;
+          }
+        }
+        if (!retry_pos.empty() && ReclaimCleanDramLocked(backend_id, need_bytes + (32ULL << 20)) > 0) {
+          std::vector<AllocateRequest> retry_reqs;
+          retry_reqs.reserve(retry_pos.size());
+          for (size_t pos : retry_pos) retry_reqs.push_back(backend_requests[pos]);
+          auto retry_res = backend->BatchAllocate(retry_reqs);
+          for (size_t k = 0; k < retry_pos.size() && k < retry_res.size(); ++k) {
+            results[retry_pos[k]] = std::move(retry_res[k]);
+          }
+        }
+      }
       for (size_t i = 0; i < indices.size(); ++i) {
         const size_t index = indices[i];
         if (i >= results.size()) {
@@ -1059,6 +1193,16 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
         if (backend_results[i].success) {
           placements_[request.key] = backend_id;
           TouchLocked(request.key);
+          if (eager_offload_copy_ && tier_graph_ != nullptr) {
+            const auto tier_index = tier_graph_->TierIndexForBackendId(backend_id);
+            if (tier_index.has_value() && !tier_graph_->NodeAt(*tier_index).offload_to.empty() &&
+                migrating_keys_.count(request.key) == 0 &&
+                FindCleanBackupLocked(request.key, backend_id) == BackendRegistry::kMaxBackends) {
+              TransitionJob job{TierTransitionKind::kOffload, request.key, backend_id, *tier_index};
+              job.keep_source = true;
+              EnqueueTransition(std::move(job));
+            }
+          }
         }
       }
       auto pending = pending_keys_.find(request.key);
@@ -1555,13 +1699,21 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
     }
 
     // Demote the placement copy if its tier has an offload target, whatever
-    // the trigger.
+    // the trigger. If a clean backup copy already exists on an offload target
+    // (e.g. from write-through or copy-promotion), repoint and drop from the
+    // upper tier directly without queueing into the transition worker.
     bool demote = false;
     if (tier_graph_ != nullptr) {
       auto placement = placements_.find(request.key);
       const auto tier_index = tier_graph_->TierIndexForBackendId(source_id);
       demote = placement != placements_.end() && placement->second == source_id &&
                tier_index.has_value() && !tier_graph_->NodeAt(*tier_index).offload_to.empty();
+      if (demote && FindCleanBackupLocked(request.key, source_id) != BackendRegistry::kMaxBackends) {
+        // Leave placements_ intact until backend->Evict actually frees it;
+        // RepairAfterDropLocked will advance placements_ to the SSD backup if
+        // freed, or keep DRAM if an active read lease blocked eviction.
+        demote = false;
+      }
     }
     if (demote) {
       demotions.emplace_back(i, source_id);
