@@ -4139,6 +4139,65 @@ TEST(PeerPoolReview1217, NbKeysWithNoClassAreCountedAsOnTheirWayByTheirNames) {
   EXPECT_EQ(rules.LeavingBytes(t.hot_id), 0u);
 }
 
+// The names of the keys on their way are kept for a weighted pass.  A store that has
+// named no pool keeps none; once it has, they are kept and end with their moves.
+TEST(PeerPoolRules, AStoreThatNamesNoPoolKeepsNoCountOfTheKeysOnTheirWay) {
+  Tiers<GatedEngine> t({100, 400, kShortLease});
+  auto& rules = t.pool->Rules();
+  for (int i = 0; i < 94; ++i) CommitKey(t.pool.get(), "k" + std::to_string(i));
+  const auto marked = [&] {
+    size_t leaving = 0;
+    for (int i = 0; i < 94; ++i) leaving += rules.IsLeaving("k" + std::to_string(i));
+    return leaving;
+  };
+  ASSERT_FALSE(rules.Active());
+  ASSERT_TRUE(t.pool->EnableLocalEviction(t.hot_id, 0.9, 0.8));
+  t.pool->RunLocalEvictionOnceForTest();
+  ASSERT_TRUE(t.engine.WaitForHeld(1));
+  ASSERT_EQ(t.pool->LocalEvictionStats().keys, 14u);  // sent, and their copies held
+  EXPECT_EQ(rules.LeavingBytes(t.hot_id), 0u);
+  EXPECT_EQ(marked(), 0u);
+
+  // The first table arrives while they are on their way.  They were not counted, so the
+  // first weighted pass can send as many again, once; what it sends is counted.
+  ASSERT_TRUE(rules.SetTableJson("other", R"({"rules":{"1":{"weight":2}}})"));
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  t.pool->RunLocalEvictionOnceForTest();
+  const uint64_t sent_since = t.pool->LocalEvictionStats().keys - 14;
+  EXPECT_LE(sent_since, 14u);
+  EXPECT_EQ(rules.LeavingBytes(t.hot_id), sent_since * kHostPage);
+  EXPECT_EQ(marked(), sent_since);
+  EXPECT_EQ(t.pool->RunLocalEvictionOnceForTest(), 0u);
+  t.engine.Release();
+  ASSERT_TRUE(t.Idle());
+  EXPECT_EQ(t.hot->OwnedKeyCount(), 80u - sent_since);
+  EXPECT_EQ(t.cold->OwnedKeyCount(), 14u + sent_since);
+  EXPECT_EQ(rules.LeavingBytes(t.hot_id), 0u);
+  EXPECT_EQ(marked(), 0u);
+}
+
+// The weights go while keys counted under them are on their way: the count ends with
+// their moves all the same.
+TEST(PeerPoolRules, TheCountOfKeysOnTheirWayEndsWithTheirMovesWhenTheWeightsAreGone) {
+  Tiers<GatedEngine> t({100, 400, kShortLease});
+  auto& rules = t.pool->Rules();
+  ASSERT_TRUE(rules.SetTableJson("other", R"({"rules":{"1":{"weight":2}}})"));
+  for (int i = 0; i < 94; ++i) CommitKey(t.pool.get(), "k" + std::to_string(i));
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  ASSERT_TRUE(t.pool->EnableLocalEviction(t.hot_id, 0.9, 0.8));
+  t.pool->RunLocalEvictionOnceForTest();
+  ASSERT_TRUE(t.engine.WaitForHeld(1));
+  ASSERT_EQ(rules.LeavingBytes(t.hot_id), 14 * kHostPage);
+  ASSERT_TRUE(rules.SetTableJson("other", "{}"));
+  ASSERT_FALSE(rules.Weighted());
+  t.engine.Release();
+  ASSERT_TRUE(t.Idle());
+  EXPECT_EQ(t.hot->OwnedKeyCount(), 80u);
+  EXPECT_EQ(t.cold->OwnedKeyCount(), 14u);
+  EXPECT_EQ(rules.LeavingBytes(t.hot_id), 0u);
+  for (int i = 0; i < 94; ++i) EXPECT_FALSE(rules.IsLeaving("k" + std::to_string(i))) << i;
+}
+
 // The overage exceeds one batch.
 TEST(PeerPoolReview1217, F1bOneCallOfTheRulesDoesNotCollectTheWholeOverage) {
   Tiers<> t({60000, 0, kShortLease});
