@@ -291,6 +291,18 @@ TierCapacity SsdBackend::Capacity() const {
   const uint64_t staging_capacity =
       static_cast<uint64_t>(staging_page_used_.size()) * cfg_.page_size;
   cap.max_allocatable_bytes = std::min({cap.available_bytes, cap.total_bytes, staging_capacity});
+  // The tier tells the largest record it can place now (for offset_allocator,
+  // its largest free range).  Under GDS, a freed allocation waits for the end
+  // of the read lease.  Meanwhile it counts as free in `available_bytes`, so
+  // eviction does not evict again for it (SSDTier::Capacity()).  But the tier
+  // cannot place a record on it yet, so the tier does not count it here.  0
+  // means "not reported" to the router, so a tier with free bytes but no room
+  // for a record reports 1.
+  const uint64_t placeable = ssd_->LargestPlaceableBytes();
+  if (placeable < cap.max_allocatable_bytes) {
+    cap.max_allocatable_bytes = std::max<uint64_t>(1, placeable);
+  }
+  cap.contiguous_need_bytes = ssd_->ContiguousNeedBytes();
   return cap;
 }
 
@@ -674,6 +686,9 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
   // Before mutex_: one PeerSsdManager lock, not one per key under ours.  A key
   // evicted or rewritten meanwhile fails its read like any racing evict.
   const std::vector<uint64_t> sizes = ssd_->SizesOf(keys);
+  // Keys served from a staging copy.  They do not read the drive, so they do
+  // not refresh the SSD LRU there (PeerSsdManager::PrepareReadBatch).
+  std::vector<std::string> staged_hits;
 
   // Phase 1 (ONE lock): serve every key that is already staged, size every
   // unique remaining key, then reserve the spans.  A remote reader retries a
@@ -690,6 +705,7 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
           ++it->second.remote_readers;
         }
         publish(results[i], it->second);
+        staged_hits.push_back(keys[i]);
         continue;
       }
 
@@ -824,6 +840,10 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
       }
     }
   }
+  // A read from staging is a use of the key like a read from the drive.
+  // Without this, a key that is read only from staging gets old in the LRU and
+  // eviction can take it.  After mutex_: Touch takes the PeerSsdManager lock.
+  if (!staged_hits.empty()) ssd_->Touch(staged_hits);
   if (reads.empty() && joined.empty()) return results;
 
   // Phase 2 (no lock): ONE batched SSD read.  ShardedSsdTier turns this into
@@ -1310,6 +1330,12 @@ std::vector<MetricSample> SsdBackend::SampleMetrics() const {
   event("segment_no_room", space.no_room);
   state("live_bytes", space.live_bytes);
   state("segment_files", space.files);
+  // offset_allocator layout: per-key reclaim, so fragmentation is the thing to watch.
+  state("offset_allocator_allocated_bytes", space.allocated_bytes);
+  state("offset_allocator_largest_free_bytes", space.largest_free_bytes);
+  state("offset_allocator_contiguous_need_bytes", ssd_->ContiguousNeedBytes());
+  state("offset_allocator_padding_bytes", space.padding_bytes);
+  event("offset_allocator_node_limit_refusals", space.node_limit_refusals);
 
   state("staging_pages_in_use", staging_pages_in_use_.load(std::memory_order_relaxed));
   state("staging_pages_peak", staging_pages_peak_.load(std::memory_order_relaxed));

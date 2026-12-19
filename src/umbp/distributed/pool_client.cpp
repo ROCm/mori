@@ -981,8 +981,9 @@ bool PoolClient::Init() {
 
   // Local watermark eviction, for every medium unless a master's rounds own
   // DRAM/HBM (eviction_mode kMaster; SSD always evicts locally).  A node that
-  // evicts for itself uses a tiered policy's per-tier watermarks when there
-  // is one; otherwise SSD's own pair, or the node pair for paged media.
+  // evicts for itself uses its tier's band from a tiered policy.  An SSD whose
+  // tier sets no band uses its own pair, which follows its layout.  Paged
+  // media outside a policy use the node pair.
   {
     static constexpr const char* kModes[] = {"local", "master_ranked", "master"};
     const std::string mode =
@@ -999,12 +1000,17 @@ bool PoolClient::Init() {
     const bool ssd = backend_config.tier == TierType::SSD;
     if (!ssd && !self_evicting) continue;
     const uint32_t backend_id = registry_.BackendId(backend);
-    double high = ssd ? backend_config.ssd.ssd.high_watermark : config_.local_evict_high_watermark;
-    double low = ssd ? backend_config.ssd.ssd.low_watermark : config_.local_evict_low_watermark;
+    const auto [ssd_high, ssd_low] = backend_config.ssd.ssd.EffectiveWatermarks();
+    double high = ssd ? ssd_high : config_.local_evict_high_watermark;
+    double low = ssd ? ssd_low : config_.local_evict_low_watermark;
     if (self_evicting && tier_graph != nullptr) {
       if (const auto index = tier_graph->TierIndexForBackendId(backend_id)) {
-        high = tier_graph->NodeAt(*index).high_watermark;
-        low = tier_graph->NodeAt(*index).low_watermark;
+        // A tier without a band in the policy leaves an SSD on its own band.
+        const auto& node = tier_graph->NodeAt(*index);
+        if (!ssd || node.watermarks_set) {
+          high = node.high_watermark;
+          low = node.low_watermark;
+        }
       }
     }
     if (!default_pool_->EnableLocalEviction(backend_id, high, low) && ssd) {

@@ -43,6 +43,7 @@
 #include "umbp/distributed/peer/backend/ssd_backend.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/pool/tier_transition.h"
+#include "umbp/distributed/routing/route_put_strategy.h"
 #include "umbp/distributed/transfer/composite_transfer_engine.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp/distributed/transfer/posix_engine.h"
@@ -928,6 +929,30 @@ TEST_F(SsdBackendTest, PoolLookupRenewsTheKeysEvictionOrder) {
   EXPECT_EQ(offers[0].key, "b");
 }
 
+// A read served from a staging copy is a use of the key.  "a" is read from the
+// drive, then "b", then "a" again from its staging copy.  So "a" is the newest
+// and "c" the oldest.  Before, the staging read did not refresh "a", and "a"
+// was the next victim after "c".
+TEST_F(SsdBackendTest, AReadFromStagingRenewsTheKeysEvictionOrder) {
+  SsdBackend* ssd = Start(/*staging_pages=*/8, /*read_lease_ttl=*/std::chrono::milliseconds{100});
+  ASSERT_TRUE(Put(ssd, "a", Payload(1024, 1)));
+  ASSERT_TRUE(Put(ssd, "b", Payload(1024, 2)));
+  ASSERT_TRUE(Put(ssd, "c", Payload(1024, 3)));
+
+  ASSERT_TRUE(ssd->BatchResolve({"a"}, false)[0].found);
+  ASSERT_TRUE(ssd->BatchResolve({"b"}, false)[0].found);
+  ASSERT_TRUE(ssd->BatchResolve({"a"}, false)[0].found);  // from staging
+
+  // The leases end, so every key can be offered again.
+  std::this_thread::sleep_for(std::chrono::milliseconds{200});
+  ssd->RunReaperOnceForTest();
+  const auto offers = ssd->EvictionCandidates(10);
+  ASSERT_EQ(offers.size(), 3u);
+  EXPECT_EQ(offers[0].key, "c");
+  EXPECT_EQ(offers[1].key, "b");
+  EXPECT_EQ(offers[2].key, "a");
+}
+
 // With UMBP_LOOKUP_LEASE_MS=0 a lookup leaves SSD's order alone too.
 TEST_F(SsdBackendTest, PoolLookupLeavesTheOrderAloneWithTheLeaseOff) {
   SsdBackend* ssd = Start();
@@ -981,6 +1006,174 @@ TEST_F(SsdBackendTest, PoolLocalEvictionDrainsTheSsdMediumThroughEvict) {
   EXPECT_FALSE(ssd->Contains(keys.front())) << "the coldest key survived";
   EXPECT_TRUE(ssd->Contains(keys.back())) << "drained past the low watermark";
   EXPECT_GE(pool.LocalEvictionStats().keys, 1u);
+}
+
+// An offset_allocator tier that no free range can serve reports a contiguous
+// need, although half of it is free and it sits under its watermarks.  So the
+// eviction pass a refused put wakes frees a hole at once.  Otherwise the tier
+// would refuse every write of that size until the demotion retry budget is
+// exhausted.  Capacity() reports the real use, and the largest free range as
+// the largest value that the tier can place.
+TEST_F(SsdBackendTest, PoolEvictsAFragmentedOffsetAllocatorTierUnderItsWatermark) {
+  constexpr uint64_t kRecord = 8 * 1024;  // a 4 KiB value's record
+  constexpr uint64_t kCapacity = 16 * kRecord;
+  SsdBackend::Config cfg;
+  cfg.page_size = kPageSize;
+  cfg.staging_pages = 8;
+  cfg.read_lease_ttl = std::chrono::milliseconds{500};
+  cfg.ssd.enabled = true;
+  cfg.ssd.ssd.enabled = true;
+  cfg.ssd.ssd.storage_dir = dir_.string();
+  cfg.ssd.ssd.capacity_bytes = kCapacity;
+  cfg.ssd.ssd.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
+  cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+  cfg.ssd.ssd.direct_io = false;
+  auto owned = std::make_unique<SsdBackend>(std::move(cfg));
+  ASSERT_TRUE(owned->Init(&registrar_));
+  SsdBackend* ssd = owned.get();
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("ssd", std::move(owned)));
+  PeerPool pool(&registry, MakeSingleBackendPolicy());
+
+  for (int i = 0; i < 16; ++i) {
+    ASSERT_TRUE(Put(ssd, "k" + std::to_string(i), Payload(4096, static_cast<char>(i))));
+  }
+  for (int i = 1; i < 16; i += 2) ASSERT_EQ(ssd->Evict({"k" + std::to_string(i)}).size(), 1u);
+
+  // Eight 8 KiB holes: a 12 KiB value (a 16 KiB record) fits none of them.
+  const auto big = Payload(12 * 1024, 42);
+  ASSERT_FALSE(Put(ssd, "big", big));
+  const TierCapacity cap = ssd->Capacity();
+  EXPECT_EQ(cap.available_bytes, 8 * kRecord);
+  EXPECT_EQ(cap.max_allocatable_bytes, kRecord);
+  EXPECT_EQ(cap.contiguous_need_bytes, 2 * kRecord);
+  // Only now: the pool's worker polls every 100 ms, and the tier is over its
+  // high watermark while it fills.  So a worker pass during the setup would
+  // evict keys it needs.  Whichever of that worker and this call takes the
+  // pass, the state after it and the round count are the same.
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(ssd), 0.97, 0.9));
+  pool.RunLocalEvictionOnceForTest();  // the pass the refused put wakes
+  EXPECT_EQ(pool.LocalEvictionStats().rounds, 1u) << "a fragmented tier did not trigger eviction";
+  EXPECT_EQ(ssd->Capacity().contiguous_need_bytes, 0u);
+  ASSERT_TRUE(Put(ssd, "big", big));
+  EXPECT_FALSE(ssd->Contains("k0")) << "the coldest key survived";
+  EXPECT_TRUE(ssd->Contains("k14")) << "evicted past the hole it needed";
+  std::vector<char> out;
+  ASSERT_TRUE(Get(ssd, "big", &out));
+  EXPECT_EQ(out, big);
+}
+
+// The same fragmented tier behind a master.  The router reads the heartbeat
+// capacity, where max_allocatable_bytes is the largest free range.  No tier can
+// place the value now, so the router sends it to the SSD tier with enough free
+// bytes.  The owner refuses it, records the need, and one eviction pass makes a
+// free range.  The retry reads the same heartbeat, because the next heartbeat
+// comes later.  It gets the same route, and the owner stores the value.
+TEST_F(SsdBackendTest, RouterSendsAValueToAFragmentedTierSoItsRetryFits) {
+  constexpr uint64_t kRecord = 8 * 1024;  // a 4 KiB value's record
+  constexpr uint64_t kCapacity = 16 * kRecord;
+  SsdBackend::Config cfg;
+  cfg.page_size = kPageSize;
+  cfg.staging_pages = 8;
+  cfg.read_lease_ttl = std::chrono::milliseconds{500};
+  cfg.ssd.enabled = true;
+  cfg.ssd.ssd.enabled = true;
+  cfg.ssd.ssd.storage_dir = dir_.string();
+  cfg.ssd.ssd.capacity_bytes = kCapacity;
+  cfg.ssd.ssd.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
+  cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+  cfg.ssd.ssd.direct_io = false;
+  auto owned = std::make_unique<SsdBackend>(std::move(cfg));
+  ASSERT_TRUE(owned->Init(&registrar_));
+  SsdBackend* ssd = owned.get();
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("ssd", std::move(owned)));
+  PeerPool pool(&registry, MakeSingleBackendPolicy());
+
+  for (int i = 0; i < 16; ++i) {
+    ASSERT_TRUE(Put(ssd, "k" + std::to_string(i), Payload(4096, static_cast<char>(i))));
+  }
+  for (int i = 1; i < 16; i += 2) ASSERT_EQ(ssd->Evict({"k" + std::to_string(i)}).size(), 1u);
+
+  ClientRecord owner;
+  owner.node_id = "owner";
+  owner.node_address = owner.peer_address = "owner-addr";
+  owner.status = ClientStatus::ALIVE;
+  owner.tier_capacities[TierType::SSD] = ssd->Capacity();  // the heartbeat
+  ASSERT_EQ(owner.tier_capacities[TierType::SSD].max_allocatable_bytes, kRecord);
+  ConfigurableRoutePutStrategy router(ConfigurableRoutePutStrategy::SelectAlgo::kMostAvailable,
+                                      ConfigurableRoutePutStrategy::NodeAffinity::kNone);
+  const auto route = [&] {
+    auto out = router.SelectBatch("client", {12 * 1024}, {false}, {owner}, {});
+    return out.size() == 1 && out[0] && out[0]->node_id == "owner" && out[0]->tier == TierType::SSD;
+  };
+
+  // Eight 8 KiB holes: a 12 KiB value (a 16 KiB record) fits none of them.
+  const auto big = Payload(12 * 1024, 42);
+  ASSERT_TRUE(route()) << "the router did not send the value to the owner";
+  ASSERT_FALSE(Put(ssd, "big", big));
+  EXPECT_EQ(ssd->Capacity().contiguous_need_bytes, 2 * kRecord) << "no need recorded";
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(ssd), 0.97, 0.9));
+  pool.RunLocalEvictionOnceForTest();  // the pass the refused put wakes
+  EXPECT_EQ(pool.LocalEvictionStats().rounds, 1u);
+  EXPECT_EQ(ssd->Capacity().contiguous_need_bytes, 0u);
+
+  ASSERT_TRUE(route()) << "the retry got no route";
+  ASSERT_TRUE(Put(ssd, "big", big));
+  std::vector<char> out;
+  ASSERT_TRUE(Get(ssd, "big", &out));
+  EXPECT_EQ(out, big);
+  EXPECT_FALSE(ssd->Contains("k0")) << "the coldest key survived";
+  EXPECT_TRUE(ssd->Contains("k14")) << "evicted past the hole it needed";
+}
+
+// Under GDS a freed allocation waits for the end of the read lease before it
+// can hold another record.  Those bytes are already on their way back.  So the
+// pass that evicted them must not evict again for them on every poll of the
+// lease.  And placement must not get them until they are back.
+TEST_F(SsdBackendTest, PoolEvictsOnceWhileFreedAllocationsWaitOutTheReadLease) {
+  struct GdsEnvGuard {  // Init then parks freed allocations for read_lease_ttl
+    GdsEnvGuard() { ::setenv("UMBP_ENABLE_GDS", "1", /*overwrite=*/1); }
+    ~GdsEnvGuard() { ::unsetenv("UMBP_ENABLE_GDS"); }
+  } gds_env_guard;
+  constexpr uint64_t kRecord = 8 * 1024;  // a 4 KiB value's record
+  constexpr uint64_t kCapacity = 100 * kRecord;
+  SsdBackend::Config cfg;
+  cfg.page_size = kPageSize;
+  cfg.staging_pages = 8;
+  cfg.read_lease_ttl = std::chrono::seconds{60};
+  cfg.ssd.enabled = true;
+  cfg.ssd.ssd.enabled = true;
+  cfg.ssd.ssd.storage_dir = dir_.string();
+  cfg.ssd.ssd.capacity_bytes = kCapacity;
+  cfg.ssd.ssd.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
+  cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+  cfg.ssd.ssd.direct_io = false;
+  auto owned = std::make_unique<SsdBackend>(std::move(cfg));
+  ASSERT_TRUE(owned->Init(&registrar_));
+  SsdBackend* ssd = owned.get();
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("ssd", std::move(owned)));
+  PeerPool pool(&registry, MakeSingleBackendPolicy());
+
+  for (int i = 0; i < 95; ++i) {
+    ASSERT_TRUE(Put(ssd, "k" + std::to_string(i), Payload(4096, static_cast<char>(i))));
+  }
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(ssd), 0.9, 0.7));
+  pool.RunLocalEvictionOnceForTest();
+  const uint64_t evicted = pool.LocalEvictionStats().keys;
+  ASSERT_GT(evicted, 0u);
+  // Ten more passes inside the lease (the worker polls every 100 ms too).
+  for (int pass = 0; pass < 10; ++pass) pool.RunLocalEvictionOnceForTest();
+  EXPECT_EQ(pool.LocalEvictionStats().rounds, 1u) << "evicted again for bytes already freed";
+  EXPECT_EQ(pool.LocalEvictionStats().keys, evicted);
+  EXPECT_TRUE(ssd->Contains("k94"));
+
+  // Freed but waiting bytes count as free.  But placement gets only what is
+  // not allocated: the 5 records never written.
+  const TierCapacity cap = ssd->Capacity();
+  EXPECT_EQ(cap.total_bytes - cap.available_bytes, (95 - evicted) * kRecord);
+  EXPECT_EQ(cap.max_allocatable_bytes, 5 * kRecord);
 }
 
 TEST_F(SsdBackendTest, ClearLocalDropsEverythingAndGatesAllocation) {

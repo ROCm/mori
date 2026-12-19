@@ -244,7 +244,9 @@ class PeerPool {
   std::map<std::string, uint64_t> TierReadHits() const;
 
   // Background watermark eviction for one backend: at `high` usage, Evict()
-  // its coldest keys down to `low`.  Puts only wake the worker.  False for an
+  // its coldest keys down to `low`.  A backend with a contiguous need
+  // (TierCapacity::contiguous_need_bytes) also gets a pass under `high`.
+  // Puts only wake the worker.  False for an
   // unknown backend or watermarks outside 0 < low < high <= 1.
   bool EnableLocalEviction(uint32_t backend_id, double high_watermark, double low_watermark);
   LocalEvictionMetrics LocalEvictionStats() const;
