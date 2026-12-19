@@ -332,6 +332,44 @@ TEST(InMemoryStore, ExpiredRowExcludedFromAliveAccounting) {
 }
 
 // ---------------------------------------------------------------------------
+// EraseExpiredClients — drop EXPIRED rows whose retention has run out
+// ---------------------------------------------------------------------------
+
+// Without this a master keeps one row per node that ever died, and a node id
+// is new on every server start. Only EXPIRED rows last heard from before the
+// cutoff go; an ALIVE row is the reaper's to expire first, however old.
+TEST(InMemoryStore, EraseExpiredDropsOnlyExpiredRowsBeforeTheCutoff) {
+  InMemoryMasterMetadataStore store;
+  RegisterAlive(store, "old", kT0);
+  RegisterAlive(store, "recent", kT0 + 20s);
+  ASSERT_EQ(store.ExpireStaleClients(kT0 + 30s).size(), 2u);
+  RegisterAlive(store, "alive", kT0);  // ALIVE, last heard at kT0, not reaped yet
+
+  const auto erased = store.EraseExpiredClients(kT0 + 10s);
+  ASSERT_EQ(erased, std::vector<std::string>{"old"});
+  EXPECT_FALSE(store.GetClient("old").has_value());
+  ASSERT_TRUE(store.GetClient("recent").has_value());
+  EXPECT_EQ(store.GetClient("recent")->status, ClientStatus::EXPIRED);
+  EXPECT_TRUE(store.IsClientAlive("alive"));
+
+  EXPECT_TRUE(store.EraseExpiredClients(kT0 + 10s).empty());  // idempotent
+}
+
+// Once its row is erased, a node that comes back is unknown: even a full sync
+// gets UNKNOWN (no row to revive), and the client then registers afresh.
+TEST(InMemoryStore, ErasedNodeIsUnknownUntilItRegistersAgain) {
+  InMemoryMasterMetadataStore store;
+  RegisterAlive(store, "n1", kT0);
+  ASSERT_EQ(store.ExpireStaleClients(kT0 + 10s).size(), 1u);
+  ASSERT_EQ(store.EraseExpiredClients(kT0 + 10s).size(), 1u);
+
+  EXPECT_EQ(store.ApplyHeartbeat("n1", 1, kT0 + 40s, Caps(), {}, /*is_full_sync=*/true).status,
+            HeartbeatResult::UNKNOWN);
+  EXPECT_TRUE(store.RegisterClient(MakeReg("n1"), kT0 + 40s, 30s));
+  EXPECT_TRUE(store.IsClientAlive("n1"));
+}
+
+// ---------------------------------------------------------------------------
 // Block reads — lease/access observed via EnumerateEvictionCandidates
 // ---------------------------------------------------------------------------
 
@@ -651,15 +689,19 @@ TEST(InMemoryStore, GetPeerAddressAliveExpiredAndUnknown) {
   EXPECT_FALSE(store.GetPeerAddress("ghost").has_value());
 }
 
-TEST(InMemoryStore, GetClientTagsReturnsRegisteredTagsAndEmptyForUnknown) {
+TEST(InMemoryStore, GetClientTagsReturnsRegisteredTagsAndNulloptForUnknown) {
   InMemoryMasterMetadataStore store;
   RegisterAlive(store, "n1");  // MakeReg sets tags = {"role=test"}
 
   auto tags = store.GetClientTags("n1");
-  ASSERT_EQ(tags.size(), 1u);
-  EXPECT_EQ(tags[0], "role=test");
+  ASSERT_TRUE(tags.has_value());
+  ASSERT_EQ(tags->size(), 1u);
+  EXPECT_EQ((*tags)[0], "role=test");
 
-  EXPECT_TRUE(store.GetClientTags("ghost").empty());
+  // An EXPIRED record still has its tags; no record at all has none.
+  ASSERT_EQ(store.ExpireStaleClients(kT0 + 31s).size(), 1u);
+  EXPECT_TRUE(store.GetClientTags("n1").has_value());
+  EXPECT_FALSE(store.GetClientTags("ghost").has_value());
 }
 
 TEST(InMemoryStore, ListAliveClientsReturnsAliveRecordsExcludingExpired) {

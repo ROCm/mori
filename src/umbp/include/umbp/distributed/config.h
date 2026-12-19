@@ -65,6 +65,10 @@ struct ClientRegistryConfig {
   std::chrono::seconds heartbeat_ttl{10};
   std::chrono::seconds reaper_interval{5};
   uint32_t max_missed_heartbeats = 3;
+  // How long the master keeps an expired client's record (and its metric
+  // series) before erasing it. Until then the record shows why the node went
+  // away; after it, a node that comes back registers afresh.
+  std::chrono::seconds expired_client_retention{600};
 
   // Overlay UMBP_* env vars on top of the defaults.  Fields are left
   // untouched when the corresponding env is unset or invalid.
@@ -76,6 +80,8 @@ struct ClientRegistryConfig {
         GetEnvSeconds("UMBP_REAPER_INTERVAL_SEC", cfg.reaper_interval, /*min_allowed=*/1);
     cfg.max_missed_heartbeats =
         GetEnvUint32("UMBP_MAX_MISSED_HEARTBEATS", cfg.max_missed_heartbeats, /*min_allowed=*/1);
+    cfg.expired_client_retention = GetEnvSeconds("UMBP_EXPIRED_CLIENT_RETENTION_SEC",
+                                                 cfg.expired_client_retention, /*min_allowed=*/0);
     return cfg;
   }
 

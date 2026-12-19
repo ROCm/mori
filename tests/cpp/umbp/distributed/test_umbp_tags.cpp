@@ -129,16 +129,17 @@ TEST(ClientTagsTest, TagsStoredOnRegister) {
   EXPECT_EQ(store.GetClientTags("n1"), tags);
 }
 
-TEST(ClientTagsTest, EmptyTagsReturnedForUnknownNode) {
+TEST(ClientTagsTest, NoTagsForUnknownNode) {
   InMemoryMasterMetadataStore store;
-  EXPECT_TRUE(store.GetClientTags("ghost").empty());
+  EXPECT_FALSE(store.GetClientTags("ghost").has_value());
 }
 
 TEST(ClientTagsTest, EmptyTagsWhenNoneProvided) {
   InMemoryMasterMetadataStore store;
   const auto now = std::chrono::system_clock::now();
   ASSERT_TRUE(store.RegisterClient(MakeReg("n1", "127.0.0.1:9002"), now, std::chrono::seconds{30}));
-  EXPECT_TRUE(store.GetClientTags("n1").empty());
+  ASSERT_TRUE(store.GetClientTags("n1").has_value());  // known, with no tags
+  EXPECT_TRUE(store.GetClientTags("n1")->empty());
 }
 
 TEST(ClientTagsTest, TagsUnchangedByHeartbeat) {
@@ -163,7 +164,7 @@ TEST(ClientTagsTest, TagsClearedAfterUnregister) {
   ASSERT_TRUE(store.RegisterClient(MakeReg("n1", "127.0.0.1:9004", {"sgl_role=prefill"}), now,
                                    std::chrono::seconds{30}));
   store.UnregisterClient("n1");
-  EXPECT_TRUE(store.GetClientTags("n1").empty());
+  EXPECT_FALSE(store.GetClientTags("n1").has_value());
 }
 
 TEST(ClientTagsTest, MultipleNodesHaveIndependentTags) {
