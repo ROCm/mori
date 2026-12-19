@@ -3455,7 +3455,7 @@ TEST(PeerPoolLocalEviction, ConcurrentSettersLeaveOnePairInForce) {
 class ParkingBackend final : public PageBackend {
  public:
   using PageBackend::PageBackend;
-  enum class At { kNowhere, kAfterResolve, kAfterMigrationRelease };
+  enum class At { kNowhere, kAfterResolve, kAfterMigrationRelease, kAfterCommit };
 
   std::vector<ResolvedEntry> BatchResolve(
       const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
@@ -3468,6 +3468,12 @@ class ParkingBackend final : public PageBackend {
   void ReleaseMigrationRead(const std::string& key) override {
     PageBackend::ReleaseMigrationRead(key);
     Park(At::kAfterMigrationRelease);
+  }
+  // Published, and the caller not told yet.
+  std::vector<CommitResult> BatchCommit(const std::vector<CommitRequest>& entries) override {
+    auto out = PageBackend::BatchCommit(entries);
+    Park(At::kAfterCommit);
+    return out;
   }
   void Arm(At at) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -4623,6 +4629,152 @@ TEST(PeerPoolStaleJobs, ARetryForTheSameObjectStillRuns) {
     EXPECT_EQ(t.pool->TransitionMetrics().dropped, 1u);
     EXPECT_EQ(t.told.Of("b"), 1);
   }
+}
+
+// A put's commit publishes the object on its medium and places it afterwards.  A read in
+// between finds the object and places it first, and a reclaim can send it down from there.
+// The entry the commit then meets is of its own object: it stays where it is, with its job.
+TEST(PeerPoolStaleJobs, ACommitLeavesTheObjectWhereAReadAndAReclaimHaveTakenIt) {
+  enum class Resumes { kWhileTheCopyWaits, kAfterAReadOfTheCopy, kAfterTheMove };
+  for (const Resumes commit :
+       {Resumes::kWhileTheCopyWaits, Resumes::kAfterAReadOfTheCopy, Resumes::kAfterTheMove}) {
+    SCOPED_TRACE(commit == Resumes::kWhileTheCopyWaits ? "the commit goes on before the move ends"
+                 : commit == Resumes::kAfterAReadOfTheCopy ? "a read finds the copy below first"
+                                                           : "the move is over first");
+    LocalCopyEngine engine;
+    BackendRegistry registry;
+    auto* hot = RegisterParkingBackend(&registry, &engine, "hot", TierType::DRAM);
+    auto* warm = RegisterParkingBackend(&registry, &engine, "warm", TierType::SSD);
+    RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 8);
+    auto* cold = registry.Get("cold");
+    auto tiers = HotColdTiers(PoolOffloadTrigger::kOnEvict);  // hot -> warm -> cold
+    tiers.front().offload_to = {"warm"};
+    LogicalTierConfig middle;
+    middle.name = "warm";
+    middle.members = {{"warm", 100}};
+    middle.offload_to = {"cold"};
+    tiers.insert(tiers.begin() + 1, middle);
+    auto compiled = LogicalTierGraph::Compile(tiers, registry);
+    ASSERT_TRUE(compiled.ok()) << compiled.error;
+    PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+    const uint32_t hot_id = registry.BackendId(hot);
+    const uint32_t warm_id = registry.BackendId(warm);
+    const auto idle = [&] { return WaitUntil([&] { return pool.TransitionsIdleForTest(); }); };
+    const auto reclaim = [&](TierType tier, uint32_t backend_id) {
+      return pool.Evict({PoolEvictRequest{"k", tier, backend_id}}, PoolEvictMode::kReclaim)
+          .front()
+          .outcome;
+    };
+
+    // The commit stops once hot has published the object.
+    const auto slot = pool.BatchAllocate({ClassedRequest("k", "state", 1)}).front();
+    ASSERT_EQ(slot.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+    hot->Arm(ParkingBackend::At::kAfterCommit);
+    auto committed = std::async(std::launch::async, [&] {
+      return pool.BatchCommit({PoolCommitRequest{{slot.backend_id, slot.allocation.slot_id}, "k"}})
+          .front()
+          .commit.success;
+    });
+    ASSERT_TRUE(hot->WaitUntilParked());
+    // A read finds it there and places it.  Once the read's hold on the pages has run out
+    // (1 ms), a reclaim sends it down: the copy is on warm, hot's is gone, the job not over.
+    ASSERT_TRUE(pool.BatchResolve({"k"}, false).front().resolved.found);
+    ASSERT_EQ(pool.PlacementBackend("k"), hot_id);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    warm->Arm(ParkingBackend::At::kAfterMigrationRelease);
+    ASSERT_EQ(reclaim(TierType::DRAM, hot_id), PoolEvictOutcome::kDemotionQueued);
+    ASSERT_TRUE(warm->WaitUntilParked());
+    ASSERT_FALSE(hot->Contains("k"));
+    ASSERT_TRUE(warm->Contains("k"));
+    if (commit == Resumes::kAfterAReadOfTheCopy) {
+      ASSERT_TRUE(pool.BatchResolve({"k"}, false).front().resolved.found);
+      ASSERT_EQ(pool.PlacementBackend("k"), warm_id);
+    }
+    if (commit == Resumes::kAfterTheMove) {
+      warm->Release();
+      ASSERT_TRUE(idle());
+      ASSERT_EQ(pool.PlacementBackend("k"), warm_id);
+    }
+    hot->Release();
+    ASSERT_TRUE(committed.get());
+    warm->Release();
+    ASSERT_TRUE(idle());
+
+    // The object is on warm, placed there, and its class has it there.
+    EXPECT_EQ(pool.PlacementBackend("k"), warm_id) << "placed where the object is not";
+    std::string state = pool.Rules().StateJson();
+    EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "keys"}), 1) << state;
+    EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "bytes"}), kHostPage) << state;
+    EXPECT_LE(ClassNumber(state, "state", "1", {"live", "DRAM", "keys"}), 0) << state;
+    EXPECT_EQ(pool.Rules().LeavingBytes(hot_id), 0u);
+    EXPECT_FALSE(pool.Rules().IsLeaving("k"));
+    for (const size_t queued : pool.QueuedByTierForTest()) EXPECT_EQ(queued, 0u);
+
+    // A reclaim of warm sends the placed copy on to cold.  A copy the entry does not name
+    // is dropped as a spare one, and here it is the only one.
+    EXPECT_EQ(reclaim(TierType::SSD, warm_id), PoolEvictOutcome::kDemotionQueued);
+    ASSERT_TRUE(idle());
+    EXPECT_TRUE(cold->Contains("k")) << "the only copy was dropped";
+    EXPECT_EQ(pool.PlacementBackend("k"), registry.BackendId(cold));
+    EXPECT_TRUE(pool.BatchResolve({"k"}, false).front().resolved.found);
+    state = pool.Rules().StateJson();
+    EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "keys"}), 1) << state;
+    EXPECT_LE(ClassNumber(state, "state", "1", {"dropped"}), 0) << state;
+  }
+}
+
+// The same before the reclaim's job has begun: it waits behind a copy that is held.  The
+// job is still the object's when the commit has gone on, its bytes are counted as on their
+// way by the key's name, and a discard takes the count away with the key.
+TEST(PeerPoolStaleJobs, AKeySentOnBeforeItsCommitWentOnIsNotLeftCountedWhenItIsDiscarded) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  auto* hot = RegisterParkingBackend(&registry, &engine, "hot", TierType::DRAM);
+  auto* cold = RegisterParkingBackend(&registry, &engine, "cold", TierType::SSD);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  const uint32_t hot_id = registry.BackendId(hot);
+  const auto reclaim = [&](const std::string& key) {
+    return pool.Evict({PoolEvictRequest{key, TierType::DRAM, hot_id}}, PoolEvictMode::kReclaim)
+        .front()
+        .outcome;
+  };
+
+  // The worker is held in the move of another key.
+  CommitClassed(&pool, "held", "state", 1);
+  cold->Arm(ParkingBackend::At::kAfterMigrationRelease);
+  ASSERT_EQ(reclaim("held"), PoolEvictOutcome::kDemotionQueued);
+  ASSERT_TRUE(cold->WaitUntilParked());
+  // "k" is published, read, and sent down before its commit goes on.
+  const auto slot = pool.BatchAllocate({ClassedRequest("k", "state", 1)}).front();
+  ASSERT_EQ(slot.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+  hot->Arm(ParkingBackend::At::kAfterCommit);
+  auto committed = std::async(std::launch::async, [&] {
+    return pool.BatchCommit({PoolCommitRequest{{slot.backend_id, slot.allocation.slot_id}, "k"}})
+        .front()
+        .commit.success;
+  });
+  ASSERT_TRUE(hot->WaitUntilParked());
+  ASSERT_TRUE(pool.BatchResolve({"k"}, false).front().resolved.found);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));  // the read's hold runs out
+  ASSERT_EQ(reclaim("k"), PoolEvictOutcome::kDemotionQueued);
+  ASSERT_EQ(pool.Rules().LeavingBytes(hot_id), 2 * kHostPage);
+  hot->Release();
+  ASSERT_TRUE(committed.get());
+  EXPECT_EQ(pool.Rules().LeavingBytes(hot_id), 2 * kHostPage) << "the commit called the job off";
+
+  EXPECT_EQ(pool.Evict({"k"}, PoolEvictMode::kDiscard).front().outcome, PoolEvictOutcome::kFreed);
+  EXPECT_EQ(pool.Rules().LeavingBytes(hot_id), kHostPage) << "only the held key is on its way";
+  EXPECT_FALSE(pool.Rules().IsLeaving("k"));
+  cold->Release();
+  ASSERT_TRUE(WaitUntil([&] { return pool.TransitionsIdleForTest(); }));
+  EXPECT_EQ(pool.Rules().LeavingBytes(hot_id), 0u);
+  for (const size_t queued : pool.QueuedByTierForTest()) EXPECT_EQ(queued, 0u);
+  EXPECT_EQ(pool.TransitionMetrics().attempted, 1u) << "a copy was made of the discarded key";
+  EXPECT_FALSE(hot->Contains("k"));
+  EXPECT_FALSE(cold->Contains("k"));
+  EXPECT_TRUE(cold->Contains("held"));
 }
 
 // Concurrent changes to the amount a weighted pass should reclaim.
