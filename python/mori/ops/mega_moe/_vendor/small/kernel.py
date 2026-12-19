@@ -1609,7 +1609,7 @@ def compile_mega_moe_stage1(
     pair_plan: int = 0, plan_fast: int = 0, prod_lean: bool = False, comb_lean: bool = False, prod_ptr: tuple = (),
     prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w1_touch: int = 0, w2s_touch: int = 0, pg_touch: int = 0, sh_wcm: int = 0,
     g_deal: int = 0, g1_hand: int = 0, front_split: int = 0, sh_rec: bool = False, sdma_tail: int = 0,
-    tail_ctl: int = 0, dc_err: bool = False, ret_merge: int = 0, split_in: bool = False,
+    tail_ctl: int = 0, dc_err: bool = False, ret_merge: int = 0, split_in: bool = False, sh_xq_fix: bool = False,
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch != "gfx950":
@@ -1793,6 +1793,9 @@ def compile_mega_moe_stage1(
     sh_prod_xcds = int(num_dispatch_cu) // (num_cu // 8) if SH_PROD_XCD else 0
     assert not SH_PROD_XCD or (v41_shared and grid_mult == 2 and num_cu % 8 == 0 and 0 < sh_prod_xcds < 8
         and sh_prod_xcds * (num_cu // 8) == int(num_dispatch_cu))
+    # mori sh_xq_fix (v41_shared): x's rows by the free CTA's index, no claims (claimed rows: 12-17 us at T 256).
+    SH_XQ_FIX = bool(v41_shared) and bool(sh_xq_fix)
+    assert not SH_XQ_FIX or (not SH_PROD_XCD and launch_grid_x // 2 > dispatch_blocks + 1)
 
     fz_npes, fz_epr, fz_k = int(fuse_npes), int(experts_per_rank), int(fuse_topk)
     fz_cap, fz_mtpr = int(fuse_cap), int(fuse_mtpr)
@@ -2052,7 +2055,7 @@ def compile_mega_moe_stage1(
         f"{f'_nm{n_major}' if n_major else ''}{'_cff' if comb_fp8_flat else ''}{'_lc' if local_counts else ''}{'_gp' if g1_pair else ''}{'_gpf' if g1_pair_first else ''}{f'_sw{sh_slice_w}' if sh_slice_w else ''}{'_gcf' if g1_cache_follow else ''}{'_wf8' if g2_wide_fp8 else ''}{'_nh' if n_major_halves else ''}"
         f"{f'_hr{comb_hot_reducers}' if comb_hot_reducers else ''}{'_gs' if g2_steal else ''}"
         f"{'_afp4' if a_fp4 else ''}"
-        f"{'_px' if sh_prod_xcd else ''}{'_ff' if comb_flag_first else ''}{'_gs' if g2_spread else ''}"
+        f"{'_px' if sh_prod_xcd else ''}{'_xf' if v41_shared and sh_xq_fix else ''}{'_ff' if comb_flag_first else ''}{'_gs' if g2_spread else ''}"
         f"{'_pc' if PROD_CNT_FIRST else ''}{f'_et{epi_tight}' if epi_tight else ''}"
         f"{f'_v41sh{v41_shared}m{sh_bm}n{sh_g1_cols}x{sh_g2_cols}' if v41_shared else ''}"
         f"{f'_q{sh_qgroup}' if v41_shared and sh_qgroup != 32 else ''}"
@@ -2997,6 +3000,36 @@ def compile_mega_moe_stage1(
                     fx.barrier()
                     xq_active = xq_base < i32_cur_tok
 
+            def _sh_xquant_fixed():
+                # mori sh_xq_fix: free CTA f (low half first by CU) quantizes rows 4 (f + k n_free) + wave.
+                xq_half = launch_grid_x // 2
+                xq_cta = fx.Int32(fx.block_idx.x)
+                xq_hi = xq_cta >= fx.Int32(xq_half)
+                xq_lo = xq_hi.select(xq_cta - fx.Int32(xq_half), xq_cta)
+                n_free = 2 * (xq_half - dispatch_blocks - 1)
+                if xq_lo > fx.Int32(dispatch_blocks):
+                    xq_f = (xq_lo - fx.Int32(dispatch_blocks + 1)) * fx.Int32(2) + xq_hi.select(fx.Int32(1), fx.Int32(0))
+                    xq_w = fx.Int32(rocdl.readfirstlane(T.i32, tid // fx.Int32(64)))
+                    xq_n = fx.Int32(0)
+                    for k in range_constexpr(ceildiv(fz_mtpr, NUM_WAVES * n_free)):
+                        xq_base = (xq_f + fx.Int32(k * n_free)) * fx.Int32(NUM_WAVES)
+                        xq_row = xq_base + xq_w
+                        if xq_row < i32_cur_tok:
+                            sh_xq_row(
+                                x=fx.Int64(addr_in_tok) + fx.Int64(xq_row) * fx.Int64(model_dim * 2),
+                                xq=fx.Int64(comm_ops.wave_uniform_i64(sh_args[0])) + fx.Int64(xq_row)
+                                * fx.Int64(model_dim),
+                                xs=fx.Int64(comm_ops.wave_uniform_i64(sh_args[1])) + fx.Int64(xq_row)
+                                * fx.Int64(model_dim // 32),
+                                lane=tid & fx.Int32(63))
+                        xq_left = i32_cur_tok - xq_base
+                        xq_left = (xq_left < fx.Int32(0)).select(fx.Int32(0), xq_left)
+                        xq_n = xq_n + (xq_left < fx.Int32(NUM_WAVES)).select(xq_left, fx.Int32(NUM_WAVES))
+                    fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                    fx.barrier()
+                    if (tid == fx.Int32(0)) & (xq_n > fx.Int32(0)):
+                        comm_ops.atomic_add_agent(_sgpr_ptr(DispatchSlot.SH_SYNC) + fx.Int64(_SH_XQ_DONE * 4), xq_n)
+
             def _sh_g1_unit(sh_u):
                 sh_x, sh_xs, sh_gu, sh_gus = (fx.Int64(comm_ops.wave_uniform_i64(a)) for a in sh_args[:4])
                 sh_sync = _sgpr_ptr(DispatchSlot.SH_SYNC)
@@ -3036,7 +3069,10 @@ def compile_mega_moe_stage1(
 
             def _sh_gemm1():
                 _stamp(ST["sh1s"])
-                _sh_xquant()
+                if const_expr(SH_XQ_FIX):
+                    _sh_xquant_fixed()
+                else:
+                    _sh_xquant()
                 _stamp(ST["sh1q"])
                 sh_active = fx.Int32(1) == fx.Int32(1)
                 while sh_active:

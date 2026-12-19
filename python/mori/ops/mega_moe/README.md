@@ -392,6 +392,12 @@ with no host work. The weights are the same `MegaMoeWeights`.
     first 8 one dword a 64 KiB of the shared down weight and its scales. V4
     Pro EP4 buckets 16-256, V4 Pro EP8 and V4.1 Flash EP8 bucket 512, V4.1
     Flash EP4 buckets 256 / 512, M3 EP8 bucket 8.
+  - Shared-expert mode, `sh_xq_fix`: the kernel's MXFP8 quant of x for the
+    shared GEMM1 (a wave a row) runs on fixed rows by the free CTA's index
+    instead of rows claimed four at a time from a counter. At V4.1 Flash EP8
+    T 256 the rows are stored by 2.6 us (p50) instead of 15.2 us, and the
+    shared GEMM1 units, which wait for every row, start that much earlier.
+    V4.1 Flash EP8 bucket 256.
   - Every other layout and bucket runs the default kernels.
 
   Against `MM_FRONT=0`, capacity 512 (chain 8, uniform routes, both build
@@ -403,6 +409,7 @@ with no host work. The weights are the same `MegaMoeWeights`.
   | V4 Pro EP4 fused | 1-8 | -1.2..-7.1 | -1.3..-6.2 |
   | V4 Pro EP4 fused | 16-256 | -1..-7 | -4..-14 |
   | V4 Pro EP8 fused | 384-512 | -7.7..-10.0 | -10.6..-14.5 |
+  | V4.1 Flash EP8 fused | 192-383 | -1.7..-3.4 | -1.8..-3.6 |
   | V4.1 Flash EP8 fused | 384-512 | -5.3..-6.3 | -8.0..-9.4 |
   | V4.1 Flash EP4 fused | 256-512 | -1.0..-4.5 | -1.5..-5.4 |
   | M3 EP8 fused | 6-11 | -0.1..-0.9 | -5.5..-6.3 |
@@ -413,7 +420,9 @@ with no host work. The weights are the same `MegaMoeWeights`.
   `MegaMoEV2` (`combine_wire="bf16"`, same weights, warm): V4 Pro EP4 routed
   0.90-1.01 at T 1-384 (small route); V4 Pro EP8 fused 0.92 / 0.91 / 0.92 at
   T 384 / 480 / 512 (aiter routed + the dense shared expert; 0.93-0.95
-  with `MM_FRONT=0`). With `MM_RET_MERGE=3` the two add where the merge is
+  with `MM_FRONT=0`); V4.1 Flash EP8 fused 1.000-1.017 at T 192-384 (aiter's
+  fused shared expert, the faster of its small and default routes; 1.012-1.028
+  without `sh_xq_fix`). With `MM_RET_MERGE=3` the two add where the merge is
   on (V4 Pro EP4 routed T 480 / 512 -8.9 / -14.0 warm, fused T 512 -13.4;
   V4.1 Flash EP4 fused T 512 -8.3 warm, -9.6 cold), and the outputs are bit
   for bit those of the merge alone.

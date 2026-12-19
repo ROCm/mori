@@ -5218,11 +5218,12 @@ FRONT_ROWS = {
 #: lines and the shared down's pages in the plan wait). Fused chain 8, position-balanced, us a call, warm / cold:
 #: V4 Pro EP4 buckets 16-256 -1..-7 / -4..-14 (on aiter's protocol it lost at T 48-192); V4 Pro EP8 bucket 512
 #: -7.7..-10.0 / -10.6..-14.5; V4.1 Flash EP8 bucket 512 -5.3..-6.3 / -8.0..-9.4; V4.1 Flash EP4 buckets 256-512
-#: -1.0..-4.5 / -1.5..-5.4 (T 256-512); M3 EP8 bucket 8 (T 6-11) -0.1..-0.9 / -5.5..-6.3.
+#: -1.0..-4.5 / -1.5..-5.4 (T 256-512); M3 EP8 bucket 8 (T 6-11) -0.1..-0.9 / -5.5..-6.3. sh_xq_fix (x's rows by
+#: the free CTA's index, no claims): V4.1 Flash EP8 bucket 256 (T 192-383) -1.7..-3.4 / -1.8..-3.6.
 SH_FRONT_ROWS = {
     LAYOUT_V4P4: {b: dict(pg_touch=17) for b in (16, 32, 64, 128, 256)},
     LAYOUT_V4P8: {512: dict(pg_touch=17)},
-    LAYOUT_V41F8: {512: dict(pg_touch=17)},
+    LAYOUT_V41F8: {256: dict(sh_xq_fix=True), 512: dict(pg_touch=17)},
     LAYOUT_V41F4: {b: dict(pg_touch=17) for b in (256, 512)},
     LAYOUT: {8: dict(pg_touch=17)},
 }
@@ -5387,6 +5388,7 @@ SH_ONLY_KWARGS = (
     "sh_qgroup",
     "sh_wcm",
     "sh_prod_xcd",
+    "sh_xq_fix",
 )
 #: aiter's rings of a 128-row shared tile
 _SH_RING_128 = (1, 3, 2, 4)
