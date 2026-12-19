@@ -62,6 +62,8 @@ unless those are already set.
 - The master serves Prometheus metrics on port 9091 (or its second argument). A
   standalone server without a master serves its own on 9092
   (`UMBP_STANDALONE_METRICS_PORT`). Dashboards: [Monitoring](umbp-monitoring.md).
+- The same port of the master answers read-only key and node queries, and the
+  `mori umbp` CLI prints them: [Admin API and CLI](umbp-admin-http-cli.md).
 - Each client (an engine's, or the one inside `umbp_standalone_server`) logs a
   one-line activity summary once a minute at INFO (`UMBP_SUMMARY_INTERVAL_MS`);
   `umbp_master` does not. UMBP logs at `error` by default, so set

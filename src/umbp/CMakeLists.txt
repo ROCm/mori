@@ -415,6 +415,7 @@ add_library(
   distributed/benchmark/workload_trace.cpp
   distributed/benchmark/workload_trace_recorder.cpp
   distributed/master/in_memory_master_metadata_store.cpp
+  distributed/master/master_admin.cpp
   distributed/master/master_server.cpp
   distributed/master/master_client.cpp
   distributed/master/rpc_latency_timer.cpp

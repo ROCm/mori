@@ -103,6 +103,7 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
 
   // --- Block reads ---
   std::vector<Location> LookupBlock(const std::string& key) const override;
+  std::optional<BlockInspection> InspectBlock(const std::string& key) const override;
   std::vector<Location> LookupBlockForRouteGet(
       const std::string& key, const std::unordered_set<std::string>& exclude_nodes,
       std::chrono::system_clock::time_point now,

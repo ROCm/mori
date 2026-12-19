@@ -36,6 +36,7 @@
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/eviction_manager.h"
 #include "umbp/distributed/master/in_memory_master_metadata_store.h"
+#include "umbp/distributed/master/master_admin.h"
 #include "umbp/distributed/master/master_metadata_store.h"
 #include "umbp/distributed/routing/route_get_strategy.h"
 #include "umbp/distributed/routing/route_put_strategy.h"
@@ -73,6 +74,9 @@ class MasterServer {
   std::unique_ptr<IMasterMetadataStore> store_;
   Router router_;
 
+  // Read-only /admin/v1 routes, served on the metrics port. Declared before
+  // metrics_server_ so it outlives the route handler that points at it.
+  std::unique_ptr<MasterAdmin> admin_;
   std::unique_ptr<mori::metrics::MetricsServer> metrics_server_;
   std::unique_ptr<grpc::Server> server_;
 

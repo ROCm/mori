@@ -305,6 +305,12 @@ class IMasterMetadataStore {
   // effects on lease_expiry, last_accessed_at, or access_count.
   virtual std::vector<Location> LookupBlock(const std::string& key) const = 0;
 
+  // Operator inspection (admin HTTP/CLI). Returns the key's locations plus its
+  // lease and recency metadata, or nullopt when the key has no location. Pure
+  // read, like LookupBlock: it must not grant a lease, record an access, or
+  // otherwise move the key in eviction order.
+  virtual std::optional<BlockInspection> InspectBlock(const std::string& key) const = 0;
+
   // RouteGet primitive. Atomically reads every location for `key`,
   // filters out locations whose node_id is in `exclude_nodes`,
   // and — only if at least one location survives the filter — sets

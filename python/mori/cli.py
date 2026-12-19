@@ -218,6 +218,28 @@ def _cmd_netmon_import(rest: List[str]) -> int:
     return netmon_entry.import_main(rest)
 
 
+# `mori umbp <subcommand>` is one command for UMBP's operator tools: each
+# subcommand names the module (under mori/) whose main() handles it. A tool adds
+# its subcommands here.
+UMBP_SUBCOMMANDS = {
+    "key": "umbp_admin",  # a running master, read-only (umbp_admin.py)
+    "node": "umbp_admin",
+    "nodes": "umbp_admin",
+}
+
+
+def _cmd_umbp(rest: List[str]) -> int:
+    """``mori umbp <subcommand> ...``: the tool that owns the subcommand."""
+    import importlib
+
+    # The first argument naming a subcommand picks the tool; options may come
+    # before it. Without one, the admin CLI prints its usage.
+    module = next(
+        (UMBP_SUBCOMMANDS[a] for a in rest if a in UMBP_SUBCOMMANDS), "umbp_admin"
+    )
+    return importlib.import_module(f".{module}", __package__).main(rest)
+
+
 def _cmd_version(_rest: List[str]) -> int:
     try:
         from . import __version__  # type: ignore[attr-defined]
@@ -251,6 +273,10 @@ _COMMANDS = {
         _cmd_xgmi_netmon,
         "XGMI bandwidth recorder (same as `xgmi-netmon`)",
     ),
+    "umbp": (
+        _cmd_umbp,
+        "inspect a running UMBP master: key / node / nodes (read-only)",
+    ),
     "version": (_cmd_version, "print mori version"),
 }
 
@@ -274,6 +300,7 @@ def _print_usage() -> None:
             "  mori path check              # print path to env_check.sh",
             "  mori netmon record -o DIR -d 60s   # record AINIC counters (see tools/netmon)",
             "  mori xgmi-netmon record -o DIR -d 60s   # record XGMI bandwidth (see tools/xgmi_netmon)",
+            "  mori umbp --url http://MASTER:9091 nodes   # UMBP node health and capacity",
         ]
     )
     print("\n".join(lines))
