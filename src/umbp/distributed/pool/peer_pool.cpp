@@ -692,12 +692,16 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
         continue;
       }
 
+      const bool fabric = FabricDirectEnabled();
       std::vector<AllocateRequest> backend_requests;
       backend_requests.reserve(indices.size());
       for (size_t index : indices) {
-        backend_requests.push_back(AllocateRequest{requests[index].key, requests[index].size,
-                                                   requests[index].preferred_numa_node, false,
-                                                   FabricDirectEnabled()});
+        const auto& request = requests[index];
+        AllocateRequest entry{request.key, request.size, request.preferred_numa_node};
+        entry.hold_until_commit = fabric;
+        entry.writer_offers_pull = fabric && request.remote_writer && request.writer_offers_pull;
+        entry.writer_requires_fabric = request.writer_requires_fabric;
+        backend_requests.push_back(std::move(entry));
       }
 
       auto results = backend->BatchAllocate(backend_requests);
@@ -711,10 +715,11 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
         out[index].allocation = std::move(results[i]);
         switch (out[index].allocation.outcome) {
           case AllocateOutcome::kSuccessAllocated: {
-            const uint64_t slot_id = out[index].allocation.slot_id;
-            const auto ttl_ms = out[index].allocation.pending_ttl_ms;
-            if (FabricDirectEnabled() && ttl_ms != 0) {
-              // This medium cannot protect an in-flight GPU write from its reaper.
+            auto& allocation = out[index].allocation;
+            const uint64_t slot_id = allocation.slot_id;
+            const auto ttl_ms = allocation.pending_ttl_ms;
+            if (fabric && ttl_ms != 0 && !allocation.owner_pull) {
+              // Never expose an expiring destination to a GPU writer.
               backend->BatchAbort({slot_id});
               out[index].allocation = AllocateResult{};
               pending_keys_.erase(requests[index].key);
@@ -723,8 +728,15 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
             const auto expires_at =
                 ttl_ms == 0 ? std::chrono::steady_clock::time_point::max()
                             : std::chrono::steady_clock::now() + std::chrono::milliseconds(ttl_ms);
-            pending_keys_[requests[index].key] = PendingPlacement{
-                backend_id, slot_id, expires_at, PlanOwnerPull(requests[index], &out[index])};
+            auto& pending = pending_keys_[requests[index].key];
+            pending = PendingPlacement{backend_id, slot_id, expires_at, nullptr};
+            if (allocation.owner_pull) {
+              pending.pull = std::make_shared<PullSlot>(
+                  PullSlot{std::move(allocation.pages), allocation.page_size, allocation.size});
+              allocation.pages.clear();
+              allocation.descs.clear();
+              out[index].owner_pull = true;
+            }
             pending_slots_[{backend_id, slot_id}] = requests[index].key;
             break;
           }
@@ -745,30 +757,6 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
     active = std::move(retry);
   }
   return out;
-}
-
-std::shared_ptr<const PeerPool::PullSlot> PeerPool::PlanOwnerPull(
-    const PoolPlacementRequest& request, PoolAllocateResult* result) const {
-  auto& allocation = result->allocation;
-  if (!request.remote_writer || !request.writer_offers_pull || !FabricDirectEnabled() ||
-      allocation.pages.empty() || allocation.file_ref.IsFile())
-    return nullptr;
-  auto* backend = backends_->Get(result->backend_id);
-  if (backend == nullptr) return nullptr;
-  // Pages the writer can name need no help: HBM, or host memory another
-  // transport registered -- unless the fabric is all the writer has.
-  const TransferRef storage = backend->BufferRef(allocation.pages.front().buffer_index);
-  if (storage.loc != mori::io::MemoryLocationType::CPU ||
-      (storage.HasMemoryDesc() && !request.writer_requires_fabric))
-    return nullptr;
-  auto slot = std::make_shared<PullSlot>();
-  slot->pages = std::move(allocation.pages);
-  slot->page_size = allocation.page_size;
-  slot->size = request.size;
-  allocation.pages.clear();
-  allocation.descs.clear();
-  result->owner_pull = true;
-  return slot;
 }
 
 namespace {
@@ -1011,14 +999,13 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
   // key, and until this copy has finished its pages hold nothing. An exception
   // leaves the backend hold intact: completion has not been confirmed.
   std::set<size_t> unfilled;
-  std::set<size_t> unconfirmed;
   if (!to_pull.empty()) {
     const bool writer_known = writer != nullptr && KnowsFabricPeer("pull:", *writer);
     for (const auto& [index, slot] : to_pull) {
       bool settled = true;
       const bool copied = writer_known && PullIntoSlot(requests[index].slot.backend_id, *slot,
                                                        requests[index].pull, &settled);
-      if (!settled) unconfirmed.insert(index);
+      out[index].completion_unknown = !settled;
       if (copied && settled) {
         pulled_writes_.fetch_add(1, std::memory_order_relaxed);
         pulled_bytes_.fetch_add(slot->size, std::memory_order_relaxed);
@@ -1038,7 +1025,7 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
     backend_requests.reserve(indices.size());
     for (size_t i = 0; i < indices.size(); ++i) {
       const size_t index = indices[i];
-      if (unconfirmed.count(index) != 0) continue;
+      if (out[index].completion_unknown) continue;
       if (to_pull.count(index) != 0) {
         // Wait returned: finish and publish/abort atomically, without a gap in
         // which the expired pending slot could be reaped under this commit.
@@ -1070,7 +1057,7 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
         }
       }
       auto pending = pending_keys_.find(request.key);
-      if (unconfirmed.count(indices[i]) == 0 && pending != pending_keys_.end() &&
+      if (!out[indices[i]].completion_unknown && pending != pending_keys_.end() &&
           pending->second.backend_id == backend_id &&
           pending->second.local_slot_id == request.slot.local_slot_id) {
         pending_keys_.erase(pending);

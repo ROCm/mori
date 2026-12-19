@@ -130,9 +130,16 @@ struct AllocateRequest {
   // The writer is a local file engine: a file-backed medium may hand out a
   // file range (AllocateResult::file_ref) instead of staged pages.
   bool allow_file_ref = false;
-  // GPU writes can outlive an RPC or timeout. In this mode only an explicit
-  // commit/abort may release the reservation; report pending_ttl_ms == 0.
+  // A GPU can keep writing after a timeout. Hold exposed pages until commit/abort.
   bool hold_until_commit = false;
+  bool writer_offers_pull = false;
+  bool writer_requires_fabric = false;
+
+  // Private host pages can expire until the owner starts copying into them.
+  bool NeedsOwnerPull(const TransferRef& buffer) const {
+    return writer_offers_pull && buffer.loc == mori::io::MemoryLocationType::CPU &&
+           (writer_requires_fabric || !buffer.HasMemoryDesc());
+  }
 };
 
 // Populated fields below `outcome` are meaningful ONLY when
@@ -151,6 +158,7 @@ struct AllocateResult {
   uint64_t pending_ttl_ms = 0;
   // Set instead of `pages` when the bytes go straight into the medium's file.
   TransferRef file_ref{};
+  bool owner_pull = false;  // Withhold these pages from the writer.
 };
 
 struct CommitRequest {

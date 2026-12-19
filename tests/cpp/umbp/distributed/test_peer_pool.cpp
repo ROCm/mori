@@ -30,6 +30,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <memory>
@@ -44,6 +45,7 @@
 #include "umbp/distributed/peer/backend/instrumented_backend.h"
 #include "umbp/distributed/peer/backend/mock_backend.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
+#include "umbp/distributed/peer/backend/ssd_backend.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp/distributed/transfer/plan_builder.h"
@@ -2251,10 +2253,13 @@ TEST(PeerPoolFabricDirect, OwnerPullIsOnlyForWritesThatNeedAndOfferIt) {
   const auto plain = node.pool->BatchAllocate({node.Write("plain", 64, /*offer=*/false)}).front();
   EXPECT_FALSE(plain.owner_pull);
   EXPECT_FALSE(plain.allocation.pages.empty());
+  EXPECT_EQ(plain.allocation.pending_ttl_ms, 0u);
   // A writer in this process copies into the tier itself.
   auto local = node.Write("local", 64);
   local.remote_writer = false;
-  EXPECT_FALSE(node.pool->BatchAllocate({local}).front().owner_pull);
+  const auto direct = node.pool->BatchAllocate({local}).front();
+  EXPECT_FALSE(direct.owner_pull);
+  EXPECT_EQ(direct.allocation.pending_ttl_ms, 0u);
   // Without the fabric enabled on this node there is no GPU to copy with.
   node.pool->EnableFabricDirect(nullptr);
   EXPECT_FALSE(node.pool->BatchAllocate({node.Write("off", 64)}).front().owner_pull);
@@ -2274,7 +2279,96 @@ TEST(PeerPoolFabricDirect, OwnerPullIsOnlyForWritesThatNeedAndOfferIt) {
   const auto reachable = pool.BatchAllocate({mixed}).front();
   EXPECT_FALSE(reachable.owner_pull);
   EXPECT_FALSE(reachable.allocation.pages.empty());
-  EXPECT_TRUE(pool.BatchAllocate({node.Write("strict", 64)}).front().owner_pull);
+  EXPECT_EQ(reachable.allocation.pending_ttl_ms, 0u);
+  const auto strict = pool.BatchAllocate({node.Write("strict", 64)}).front();
+  EXPECT_TRUE(strict.owner_pull);
+  EXPECT_GT(strict.allocation.pending_ttl_ms, 0u);
+}
+
+TEST(PeerPoolFabricDirect, FullDramSpillsToSsdAndHoldsStagingUntilAbortOrCommit) {
+  std::string path = ::testing::TempDir() + "/umbp-peer-pool-XXXXXX";
+  ASSERT_NE(::mkdtemp(path.data()), nullptr);
+  struct Cleanup {
+    const std::string& path;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  } cleanup{path};
+
+  FabricShapedEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 1);
+  SsdBackend::Config cfg;
+  cfg.page_size = kHostPage;
+  cfg.staging_pages = 1;
+  cfg.pending_ttl = std::chrono::milliseconds(50);
+  cfg.ssd.enabled = true;
+  cfg.ssd.ssd.enabled = true;
+  cfg.ssd.ssd.storage_dir = path;
+  cfg.ssd.ssd.capacity_bytes = 64ULL << 20;
+  cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+  auto backend = std::make_unique<SsdBackend>(std::move(cfg));
+  auto* ssd = backend.get();
+  auto cold = MakeInstrumentedBackend(std::move(backend));
+  ASSERT_TRUE(cold->Init(&engine));
+  ASSERT_TRUE(registry.Register("cold", std::move(cold)));
+  const auto cold_id = registry.BackendId(registry.Get("cold"));
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  KnownPeers peers;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  pool.EnableFabricDirect(&peers);
+  ASSERT_EQ(CommitKey(&pool, "resident").backend_id, registry.BackendId(registry.Get("hot")));
+  ASSERT_EQ(registry.Get("hot")->Capacity().available_bytes, 0u);
+
+  auto request = PutRequest("spill");
+  const auto local = pool.BatchAllocate({request}).front();
+  ASSERT_EQ(local.backend_id, cold_id);
+  ASSERT_EQ(local.allocation.pages.size(), 1u);
+  EXPECT_EQ(local.allocation.pending_ttl_ms, 0u);
+  ASSERT_TRUE(pool.BatchAbort({{cold_id, local.allocation.slot_id}}).front());
+
+  // Sweep an abandoned remote write. A different key must reuse the only span
+  // without relying on same-key cleanup in PeerPool.
+  request.remote_writer = request.writer_offers_pull = request.writer_requires_fabric = true;
+  const auto abandoned = pool.BatchAllocate({request}).front();
+  ASSERT_TRUE(abandoned.owner_pull);
+  EXPECT_EQ(abandoned.allocation.pending_ttl_ms, 50u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(75));
+  ssd->RunReaperOnceForTest();
+
+  std::string payload(request.size, 's');
+  const auto source =
+      engine.RegisterMemory(payload.data(), payload.size(), mori::io::MemoryLocationType::GPU, 0);
+  const FabricDirectPeer writer{"tray-b", "engine-desc"};
+  const auto late =
+      FabricDirectNode::Commit(abandoned, request.key, {{0, request.size, source, 0}});
+  request.key = "replacement";
+  const auto remote = pool.BatchAllocate({request}).front();
+  ASSERT_TRUE(remote.owner_pull);
+  EXPECT_TRUE(remote.allocation.pages.empty());
+  EXPECT_FALSE(pool.BatchCommit({late}, &writer).front().commit.success);
+
+  // Once the copy starts the same sweep can no longer reclaim the span.
+  engine.before_copy = [&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(75));
+    ssd->RunReaperOnceForTest();
+    EXPECT_EQ(pool.BatchAllocate({PutRequest("other")}).front().allocation.outcome,
+              AllocateOutcome::kFailedNoSpace);
+  };
+  const auto commit = FabricDirectNode::Commit(remote, request.key, {{0, request.size, source, 0}});
+  ASSERT_TRUE(pool.BatchCommit({commit}, &writer).front().commit.success);
+  const auto read = pool.BatchResolve({request.key}, false, false, ResolveReader::kLocal).front();
+  ASSERT_TRUE(read.resolved.found);
+  ASSERT_EQ(read.backend_id, cold_id);
+  ASSERT_EQ(read.resolved.pages.size(), 1u);
+  ASSERT_EQ(read.resolved.size, payload.size());
+  const auto page = read.resolved.pages.front();
+  const auto buffer = ssd->BufferRef(page.buffer_index);
+  ASSERT_TRUE(buffer.HasHostPtr());
+  const auto* data = static_cast<const char*>(buffer.host_ptr) + page.page_index * kHostPage;
+  EXPECT_EQ(std::string(data, read.resolved.size), payload);
 }
 
 TEST(PeerPoolFabricDirect, OwnerPullPublishesNothingItDidNotFill) {
@@ -2405,10 +2499,13 @@ TEST(PeerPoolFabricDirect, UnconfirmedOwnerPullKeepsPagesAcrossAbortClearAndShut
       return node.pool->BatchCommit(
           {FabricDirectNode::Commit(allocation, "kv", {node.Range(0, 64, 0)})}, &node.other);
     };
-    if (throws)
+    if (throws) {
       EXPECT_THROW(commit(), std::runtime_error);
-    else
-      EXPECT_FALSE(commit().front().commit.success);
+    } else {
+      const auto result = commit().front();
+      EXPECT_FALSE(result.commit.success);
+      EXPECT_TRUE(result.completion_unknown);
+    }
     EXPECT_FALSE(node.pool->BatchAbort({{allocation.backend_id, slot}}).front());
     node.pool->ClearLocal();
     backend->ClearFullSyncAcked();

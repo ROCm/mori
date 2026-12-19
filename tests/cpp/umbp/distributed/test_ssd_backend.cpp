@@ -106,11 +106,13 @@ class SsdBackendTest : public ::testing::Test {
   // about exhaustion set it small.
   SsdBackend* Start(uint32_t staging_pages = 8,
                     std::chrono::milliseconds read_lease_ttl = std::chrono::milliseconds{500},
-                    uint64_t ssd_capacity = 64ULL * 1024 * 1024) {
+                    uint64_t ssd_capacity = 64ULL * 1024 * 1024,
+                    std::chrono::milliseconds pending_ttl = std::chrono::milliseconds{30000}) {
     SsdBackend::Config cfg;
     cfg.page_size = kPageSize;
     cfg.staging_pages = staging_pages;
     cfg.read_lease_ttl = read_lease_ttl;
+    cfg.pending_ttl = pending_ttl;
     cfg.ssd.enabled = true;
     cfg.ssd.ssd.enabled = true;
     cfg.ssd.ssd.storage_dir = dir_.string();
@@ -445,6 +447,82 @@ TEST_F(SsdBackendTest, CommitReturnsTheStagingPageToTheArena) {
         << "put " << i << " failed — staging page leaked?";
   }
   EXPECT_EQ(backend->OwnedKeyCount(), 10u);
+}
+
+TEST_F(SsdBackendTest, HeldWriteOutlivesOrdinaryTtlAndCommitsEveryPage) {
+  using namespace std::chrono_literals;
+  auto* backend = Start(3, 500ms, 64ULL << 20, 1ms);
+  const auto payload = Payload(kPageSize + 1, 'a');
+  AllocateRequest held{"gpu", payload.size()};
+  held.hold_until_commit = true;
+  held.allow_file_ref = true;  // A held GPU write must still get addressable staging.
+  const auto slots = backend->BatchAllocate({held, {"ordinary", 32}});
+  ASSERT_EQ(slots[0].outcome, AllocateOutcome::kSuccessAllocated);
+  ASSERT_EQ(slots[0].pages.size(), 2u);
+  EXPECT_EQ(slots[0].pending_ttl_ms, 0u);
+  ASSERT_EQ(slots[1].outcome, AllocateOutcome::kSuccessAllocated);
+  EXPECT_EQ(slots[1].pending_ttl_ms, 1u);
+  std::this_thread::sleep_for(3ms);
+  backend->RunReaperOnceForTest();
+  EXPECT_EQ(PagesInUse(), 2u);
+  EXPECT_FALSE(backend->BeginOwnerPull(slots[1].slot_id));
+  const auto page = slots[0].pages.front();
+  const auto buffer = backend->BufferRef(page.buffer_index);
+  ASSERT_TRUE(buffer.HasHostPtr());
+  std::memcpy(static_cast<char*>(buffer.host_ptr) + page.page_index * kPageSize, payload.data(),
+              payload.size());
+  const auto results =
+      backend->BatchCommit({{slots[0].slot_id, "gpu"}, {slots[1].slot_id, "ordinary"}});
+  EXPECT_TRUE(results[0].success);
+  EXPECT_EQ(results[0].bytes_committed, payload.size());
+  EXPECT_FALSE(results[1].success);
+  EXPECT_EQ(PagesInUse(), 0u);
+  std::vector<char> read;
+  ASSERT_TRUE(Get(backend, "gpu", &read));
+  EXPECT_EQ(read, payload);
+}
+
+TEST_F(SsdBackendTest, OwnerPullOnlyReleasesOnConfirmedCompletion) {
+  auto* backend = Start(1);
+  AllocateRequest request{"pull", 128};
+  const auto allocation = backend->BatchAllocate({request}).front();
+  ASSERT_EQ(allocation.outcome, AllocateOutcome::kSuccessAllocated);
+  EXPECT_GT(allocation.pending_ttl_ms, 0u);
+  const auto id = allocation.slot_id;
+  ASSERT_TRUE(backend->BeginOwnerPull(id));
+  EXPECT_FALSE(backend->BeginOwnerPull(id));
+  EXPECT_FALSE(backend->BatchAbort({id}).front());
+  EXPECT_FALSE(backend->BatchCommit({{id, "pull"}}).front().success);
+  EXPECT_EQ(PagesInUse(), 1u);
+  EXPECT_FALSE(backend->FinishOwnerPull(id, "pull", false).success);
+  EXPECT_EQ(PagesInUse(), 0u);
+  EXPECT_FALSE(backend->FinishOwnerPull(id, "pull", true).success);
+  EXPECT_FALSE(backend->Contains("pull"));
+  EXPECT_TRUE(backend->DrainPendingEvents().empty());
+}
+
+TEST_F(SsdBackendTest, ClearInvalidatesHeldWritesWithoutRecyclingTheirSpans) {
+  auto* backend = Start(2);
+  const auto slots = backend->BatchAllocate({{"direct", 64, -1, false, true}, {"pull", 64}});
+  ASSERT_EQ(slots[0].outcome, AllocateOutcome::kSuccessAllocated);
+  ASSERT_EQ(slots[1].outcome, AllocateOutcome::kSuccessAllocated);
+  ASSERT_TRUE(backend->BeginOwnerPull(slots[1].slot_id));
+  backend->ClearLocal();
+  backend->ClearFullSyncAcked();
+  backend->RunReaperOnceForTest();
+  EXPECT_EQ(PagesInUse(), 2u);
+  EXPECT_EQ(backend->BatchAllocate({{"new", 64}}).front().outcome, AllocateOutcome::kFailedNoSpace);
+  EXPECT_FALSE(backend->BeginOwnerPull(slots[0].slot_id));
+  EXPECT_FALSE(backend->BatchCommit({{slots[0].slot_id, "direct"}}).front().success);
+  EXPECT_EQ(PagesInUse(), 1u);
+  backend->Shutdown();
+  EXPECT_EQ(registrar_.deregistrations, 0);
+  EXPECT_FALSE(backend->FinishOwnerPull(slots[1].slot_id, "pull", true).success);
+  EXPECT_EQ(PagesInUse(), 0u);
+  EXPECT_EQ(backend->OwnedKeyCount(), 0u);
+  EXPECT_TRUE(backend->DrainPendingEvents().empty());
+  backend->Shutdown();
+  EXPECT_EQ(registrar_.deregistrations, 1);
 }
 
 TEST_F(SsdBackendTest, AbortReturnsTheStagingPage) {

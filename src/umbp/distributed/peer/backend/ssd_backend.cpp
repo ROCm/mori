@@ -69,8 +69,12 @@ SsdBackend::SsdBackend(Config cfg, std::unique_ptr<PeerSsdManager> manager,
 }
 
 SsdBackend::~SsdBackend() {
-  StopReaper();
   Shutdown();
+  if (initialized_) {
+    // A GPU may still hold the address. Do not let the source's destructor
+    // free its backing memory after Shutdown refused to deregister it.
+    (void)staging_source_.release();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -169,6 +173,15 @@ bool SsdBackend::Init(MemoryRegistrar* registrar) {
 void SsdBackend::Shutdown() {
   if (!initialized_) return;
   StopReaper();
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (std::any_of(pending_.begin(), pending_.end(),
+                    [](const auto& entry) { return entry.second.Held(); })) {
+      MORI_UMBP_ERROR("[SsdBackend] retaining staging arena: GPU write completion is unconfirmed");
+      return;
+    }
+  }
 
   if (registrar_ != nullptr && buffer_ref_.Valid()) registrar_->Deregister(buffer_ref_);
   buffer_ref_ = TransferRef{};
@@ -323,8 +336,15 @@ void SsdBackend::ClearLocal() {
     std::lock_guard<std::mutex> lock(mutex_);
     // Invalidate outstanding slots so a late Commit fails rather than
     // resurrecting a key the cluster believes is gone.
-    for (auto& [slot_id, slot] : pending_) ReleaseStagingSpanLocked(slot.span);
-    pending_.clear();
+    for (auto it = pending_.begin(); it != pending_.end();) {
+      if (it->second.Held()) {
+        it->second.invalidated = true;
+        ++it;
+      } else {
+        ReleaseStagingSpanLocked(it->second.span);
+        it = pending_.erase(it);
+      }
+    }
     // A span a local reader still copies out of goes back with its last hold.
     for (auto& [key, lease] : read_leases_)
       extent_stages_.push_back(
@@ -413,7 +433,7 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
   std::vector<std::optional<RecordReservation>> records(entries.size());
   for (size_t i = 0; i < entries.size(); ++i) {
     const auto& req = entries[i];
-    if (req.allow_file_ref && fits(req.size) && !ssd_->Exists(req.key)) {
+    if (req.allow_file_ref && !req.hold_until_commit && fits(req.size) && !ssd_->Exists(req.key)) {
       records[i] = ssd_->Reserve(req.key, req.size);
     }
   }
@@ -472,8 +492,11 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
     }
 
     const uint64_t slot_id = next_slot_id_.fetch_add(1, std::memory_order_relaxed);
-    pending_.emplace(slot_id,
-                     PendingSlot{slot_id, req.key, span, req.size, now + cfg_.pending_ttl});
+    out.owner_pull = req.NeedsOwnerPull(buffer_ref_);
+    const bool hold = req.hold_until_commit && !out.owner_pull;
+    const auto deadline =
+        hold ? std::chrono::steady_clock::time_point::max() : now + cfg_.pending_ttl;
+    pending_.emplace(slot_id, PendingSlot{slot_id, req.key, span, req.size, deadline});
 
     out.outcome = AllocateOutcome::kSuccessAllocated;
     out.slot_id = slot_id;
@@ -483,7 +506,7 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
     }
     out.size = req.size;
     out.page_size = cfg_.page_size;
-    out.pending_ttl_ms = static_cast<uint64_t>(cfg_.pending_ttl.count());
+    out.pending_ttl_ms = hold ? 0 : static_cast<uint64_t>(cfg_.pending_ttl.count());
     if (!buffer_desc_.empty()) {
       out.descs = {BufferMemoryDescBytes{kStagingBufferIndex, buffer_desc_}};
     }
@@ -494,6 +517,30 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
 }
 
 std::vector<CommitResult> SsdBackend::BatchCommit(const std::vector<CommitRequest>& entries) {
+  return CompleteSlots(entries, Completion::kCommit);
+}
+
+bool SsdBackend::BeginOwnerPull(uint64_t slot_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = pending_.find(slot_id);
+  if (it == pending_.end()) return false;
+  auto& slot = it->second;
+  if (slot.record || slot.owner_pull || slot.invalidated ||
+      slot.deadline <= std::chrono::steady_clock::now())
+    return false;
+  slot.deadline = std::chrono::steady_clock::time_point::max();
+  slot.owner_pull = true;
+  return true;
+}
+
+CommitResult SsdBackend::FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied) {
+  return CompleteSlots({{slot_id, key}},
+                       copied ? Completion::kPullSucceeded : Completion::kPullFailed)
+      .front();
+}
+
+std::vector<CommitResult> SsdBackend::CompleteSlots(const std::vector<CommitRequest>& entries,
+                                                    Completion completion) {
   std::vector<CommitResult> results(entries.size());
   if (entries.empty()) return results;
 
@@ -508,7 +555,16 @@ std::vector<CommitResult> SsdBackend::BatchCommit(const std::vector<CommitReques
     for (size_t i = 0; i < entries.size(); ++i) {
       auto it = pending_.find(entries[i].slot_id);
       if (it == pending_.end()) continue;  // results[i].success stays false
-      slots[i] = it->second;
+      // Only the copy owner can settle a claimed span. Take it out of the
+      // table under the same lock so no abort can recycle it during disk I/O.
+      const bool pull = completion != Completion::kCommit;
+      if (it->second.owner_pull != pull || it->second.key != entries[i].key) continue;
+      if (it->second.invalidated || completion == Completion::kPullFailed) {
+        ReleaseStagingSpanLocked(it->second.span);
+        pending_.erase(it);
+        continue;
+      }
+      slots[i] = std::move(it->second);
       pending_.erase(it);
       todo.push_back(i);
     }
@@ -581,9 +637,13 @@ std::vector<bool> SsdBackend::BatchAbort(const std::vector<uint64_t>& slot_ids) 
   std::vector<PendingSlot> reserved;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (uint64_t slot_id : slot_ids) {
-      auto it = pending_.find(slot_id);
+    for (size_t i = 0; i < slot_ids.size(); ++i) {
+      auto it = pending_.find(slot_ids[i]);
       if (it == pending_.end()) continue;  // idempotent: already reaped or unknown
+      if (it->second.owner_pull) {
+        results[i] = false;
+        continue;
+      }
       ReleaseStagingSpanLocked(it->second.span);
       if (it->second.record) reserved.push_back(std::move(it->second));
       pending_.erase(it);
