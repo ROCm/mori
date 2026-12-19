@@ -1863,9 +1863,10 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
       if (placement != placements_.end() && placement->second.backend_id == source_id) {
         if (placement->second.record != 0) {
           rules_.OnLeaving(&*placement, true);
-        } else {
+        } else if (rules_.Active()) {
           // Keys without a class have no record. Use the offer size or ask the
-          // source under the pool lock for its charge.
+          // source under the pool lock for its charge.  Not for a store that
+          // has named no pool: nothing there reads the count.
           uint64_t bytes = requests[index].bytes;
           auto* held_on = bytes == 0 ? backends_->Get(source_id) : nullptr;
           if (held_on != nullptr) {
