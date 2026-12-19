@@ -483,9 +483,23 @@ target_link_libraries(test_backend_registry PRIVATE umbp_common GTest::gtest_mai
 target_compile_features(test_backend_registry PRIVATE cxx_std_17)
 add_test(NAME test_backend_registry COMMAND test_backend_registry)
 
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(test_umbp_client_no_rtti test_umbp_client_no_rtti.cpp)
+  target_link_libraries(test_umbp_client_no_rtti PRIVATE umbp_common)
+  target_compile_features(test_umbp_client_no_rtti PRIVATE cxx_std_17)
+  target_compile_options(test_umbp_client_no_rtti PRIVATE -fno-rtti)
+  add_test(NAME umbp_client_no_rtti COMMAND test_umbp_client_no_rtti)
+  set_tests_properties(umbp_client_no_rtti PROPERTIES
+                       ENVIRONMENT "UMBP_SOFT_RETENTION=1;UMBP_L1_DRAM_STORE=0")
+endif()
+
+add_executable(test_context_registry test_context_registry.cpp)
+target_link_libraries(test_context_registry PRIVATE umbp_common GTest::gtest_main)
+target_compile_features(test_context_registry PRIVATE cxx_std_17)
+add_test(NAME umbp_context_registry COMMAND test_context_registry)
+
 # test_peer_pool — implicit default Pool, SingleBackendPolicy compatibility,
 # logical key placement, named same-tier backend dispatch, and recovery fallback.
-# Registered under the umbp_ prefix so CI's ctest filter picks it up.
 add_executable(test_peer_pool test_peer_pool.cpp)
 target_link_libraries(test_peer_pool PRIVATE umbp_common GTest::gtest_main)
 target_compile_features(test_peer_pool PRIVATE cxx_std_17)
