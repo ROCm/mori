@@ -36,9 +36,6 @@
 namespace mori::umbp {
 namespace {
 
-// Limit work per lock hold so puts and transitions can proceed between batches.
-constexpr size_t kWeighedKeysPerHold = 4096;
-
 using google::protobuf::Struct;
 using google::protobuf::Value;
 

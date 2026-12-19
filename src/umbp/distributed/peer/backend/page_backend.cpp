@@ -918,7 +918,9 @@ std::vector<EvictionOffer> PageBackend::EvictionCandidates(size_t max_count) {
   const int64_t now_ns =
       std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
   std::lock_guard<std::mutex> lru_lock(lru_mutex_);
+  uint64_t walked = 0;
   for (auto it = lru_.rbegin(); it != lru_.rend() && out.size() < max_count; ++it) {
+    ++walked;
     auto owned_it = owned_.find(*it);
     if (owned_it == owned_.end()) continue;  // defensive; lru_/owned_ stay in sync
     // Skip what Evict() refuses for good (a read lease); a pinned key is
@@ -930,7 +932,13 @@ std::vector<EvictionOffer> PageBackend::EvictionCandidates(size_t max_count) {
                                 static_cast<uint64_t>(owned_it->second.pages.size()) * page_size_,
                                 idle_ns > 0 ? idle_ns / 1000000 : 0});
   }
+  most_walked_in_a_hold_ = std::max(most_walked_in_a_hold_, walked);
   return out;
+}
+
+uint64_t PageBackend::MostWalkedInAHoldForTest() const {
+  std::lock_guard<std::mutex> lru_lock(lru_mutex_);
+  return most_walked_in_a_hold_;
 }
 
 MediumBackend::Holding PageBackend::GetHolding(const std::string& key) const {

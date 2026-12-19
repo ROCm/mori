@@ -244,6 +244,7 @@ class PoolRules {
   // lets the cutoff account for a medium containing only classed keys.
   // Add up to 4,096 class candidates per call. Resume for any remaining
   // need_bytes. The lock is released between batches and before sorting.
+  static constexpr size_t kWeighedKeysPerHold = 4096;  // looked at in one hold
   void ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers,
                     uint64_t need_bytes = 0, uint64_t medium_keys = UINT64_MAX,
                     const std::function<bool(const std::string&)>* can_leave = nullptr,
