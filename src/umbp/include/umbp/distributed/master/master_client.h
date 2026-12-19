@@ -173,6 +173,10 @@ class MasterClient : public MetricSink {
   void StopHeartbeat();
   // Wake the heartbeat thread immediately to drain pending KV events.
   void FlushHeartbeat();
+  // Send the heartbeat on the caller's thread and return once the master has
+  // applied it, for a caller that must not let the master's index lag behind
+  // a change it just made.  False if it could not be sent.
+  bool SendHeartbeatNow();
 
   // Synchronously clear this node's UMBP-owned and external HiCache
   // placement from master. When a registry is bound, caller MUST have already

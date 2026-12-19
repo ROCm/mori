@@ -622,6 +622,8 @@ void MasterClient::FlushHeartbeat() {
   hb_cv_.notify_one();
 }
 
+bool MasterClient::SendHeartbeatNow() { return SendHeartbeatOnce(); }
+
 void MasterClient::HeartbeatLoop() {
   while (heartbeat_running_) {
     {
