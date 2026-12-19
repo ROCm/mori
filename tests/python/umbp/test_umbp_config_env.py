@@ -32,3 +32,27 @@ def test_config_constructor_reads_environment(monkeypatch):
     assert cfg.sim.enabled
     assert cfg.sim.profile_path == "/tmp/sim-profile.json"
     assert not cfg.ssd.single_flight_reads
+
+
+def test_standalone_tenant_config_round_trip():
+    standalone = umbp.UMBPStandaloneProcessConfig()
+    assert standalone.tenant_id == ""
+    assert standalone.tenant_dram_budgets == {}
+
+    # Exercise the full uint64_t range across Python and C++ without allocating DRAM.
+    budgets = {"blue": (1 << 64) - 1, "green": 0}
+    standalone.tenant_id = "blue"
+    standalone.tenant_dram_budgets = budgets
+    cfg = umbp.UMBPConfig()
+    cfg.standalone_process = standalone
+    assert cfg.standalone_process.tenant_id == "blue"
+    assert cfg.standalone_process.tenant_dram_budgets == budgets
+
+
+@pytest.mark.parametrize("invalid_budget", [-1, 1 << 64, "8192"])
+def test_standalone_budget_assignment_rejects_invalid_values(invalid_budget):
+    standalone = umbp.UMBPStandaloneProcessConfig()
+    standalone.tenant_dram_budgets = {"blue": 8192}
+    with pytest.raises(TypeError):
+        standalone.tenant_dram_budgets = {"green": invalid_budget}
+    assert standalone.tenant_dram_budgets == {"blue": 8192}

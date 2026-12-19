@@ -129,16 +129,7 @@ class RealPoolPlatform final : public PoolPlatform {
                                                const PoolClientConfig& pool_config) override {
     switch (config.tier) {
       case TierType::DRAM: {
-        PageBackend::OwnershipConfig ownership;
-        ownership.buffer_sizes = config.dram.buffer_sizes;
-        ownership.use_hugepages = config.dram.use_hugepages;
-        ownership.hugepage_size = config.dram.hugepage_size;
-        ownership.numa_nodes = config.dram.numa_nodes;
-        ownership.prefault = config.dram.prefault;
-        ownership.numa_strict = config.dram.numa_strict;
-        ownership.prefault_threads = config.dram.prefault_threads;
-        ownership.max_mr_bytes = config.dram.max_mr_bytes;
-        return MakePageBackend(TierType::DRAM, page_size, std::move(ownership),
+        return MakePageBackend(TierType::DRAM, page_size, config.dram,
                                /*pending_ttl=*/std::chrono::milliseconds{30000},
                                /*read_lease_ttl=*/DramReadLeaseTtl());
       }

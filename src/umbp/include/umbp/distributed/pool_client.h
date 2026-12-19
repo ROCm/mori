@@ -113,6 +113,9 @@ class PoolClient {
   // / ClearFullSync() for the semantics of the write gate and the
   // best-effort caveat around in-flight remote reads.
   bool Clear();
+  // Local-only removal of one standalone tenant's keys; see
+  // PeerPool::ClearKeyPrefix.  Requires a budgeted pool without a master.
+  bool ClearKeyPrefix(const std::string& prefix);
 
   const std::string& NodeId() const { return config_.master_config.node_id; }
 

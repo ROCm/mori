@@ -52,11 +52,28 @@ namespace mori::umbp {
 
 namespace {
 
-// Round size up to whole pages of `page_size`.  Returns 0 only when
-// size == 0; the allocator treats num_pages == 0 as ENOSPC anyway.
+// Return a new allocation to its pool if preparing the reply or publishing
+// the pending slot fails. Once published, the slot owns the pages.
+class UnpublishedPages {
+ public:
+  UnpublishedPages(PagePool& pool, const std::vector<PageLocation>& pages)
+      : pool_(pool), pages_(&pages) {}
+  ~UnpublishedPages() {
+    if (pages_) pool_.Deallocate(*pages_);
+  }
+  UnpublishedPages(const UnpublishedPages&) = delete;
+  UnpublishedPages& operator=(const UnpublishedPages&) = delete;
+  void Release() noexcept { pages_ = nullptr; }
+
+ private:
+  PagePool& pool_;
+  const std::vector<PageLocation>* pages_;
+};
+
+// Round up to whole pages. Zero denotes an empty or unrepresentable request.
 uint32_t SizeToPages(uint64_t size, uint64_t page_size) {
   if (page_size == 0 || size == 0) return 0;
-  uint64_t pages = (size + page_size - 1) / page_size;
+  const uint64_t pages = 1 + (size - 1) / page_size;
   // Cap at uint32_t — PageBitmapAllocator uses uint32_t for page counts.
   if (pages > std::numeric_limits<uint32_t>::max()) {
     return 0;
@@ -130,7 +147,9 @@ PageBackend::PageBackend(TierType tier, uint64_t page_size, OwnershipConfig owne
                       ownership.use_hugepages, ownership.hugepage_size, ownership.numa_nodes,
                       ownership.prefault, ownership.numa_strict, ownership.prefault_threads}),
                   ownership.buffer_sizes, pending_ttl, read_lease_ttl, reaper_interval,
-                  ownership.max_mr_bytes, ownership.numa_nodes) {}
+                  ownership.max_mr_bytes, ownership.numa_nodes) {
+  quota_ = std::move(ownership.quota);
+}
 
 PageBackend::PageBackend(TierType tier, uint64_t page_size,
                          std::unique_ptr<PageMemorySource> source,
@@ -420,28 +439,30 @@ AllocateResult PageBackend::Allocate(const std::string& key, uint64_t size) {
   return AllocateLocked(key, size);
 }
 
+AllocateResult PageBackend::AllocationFailureLocked(const std::string& key, uint64_t size,
+                                                    AllocateOutcome outcome, const char* reason) {
+  // A full tier fails every put and promotion; sample the warnings under the exclusive lock.
+  const uint64_t n = ++alloc_failures_;
+  if (n <= 16 || n % 10000 == 0) {
+    MORI_UMBP_WARN("[PageBackend] Allocate reason={} key='{}' size={} tier={} [{} failed so far]",
+                   reason, key, size, static_cast<int>(tier_), n);
+  }
+  AllocateResult result;
+  result.outcome = outcome;
+  return result;
+}
+
 AllocateResult PageBackend::AllocateLocked(const std::string& key, uint64_t size,
                                            int preferred_numa_node) {
-  auto fail = [&](AllocateOutcome outcome, const char* reason) {
-    // A full tier fails every put and promotion; log a sample, not each key,
-    // since this runs under the exclusive lock.
-    const uint64_t n = ++alloc_failures_;
-    if (n <= 16 || n % 10000 == 0) {
-      MORI_UMBP_WARN("[PageBackend] Allocate reason={} key='{}' size={} tier={} [{} failed so far]",
-                     reason, key, size, static_cast<int>(tier_), n);
-    }
-    AllocateResult r;
-    r.outcome = outcome;
-    return r;
-  };
-
   const uint32_t num_pages = SizeToPages(size, page_size_);
-  if (num_pages == 0) return fail(AllocateOutcome::kFailed, "ZERO_SIZE");
+  if (num_pages == 0) {
+    return AllocationFailureLocked(key, size, AllocateOutcome::kFailed, "INVALID_SIZE");
+  }
 
   // Block new allocations between ClearLocal() and full-sync ack — any
   // owned key created here would miss the empty snapshot to master.
   if (clear_full_sync_pending_.load(std::memory_order_acquire)) {
-    return fail(AllocateOutcome::kFailed, "CLEAR_PENDING");
+    return AllocationFailureLocked(key, size, AllocateOutcome::kFailed, "CLEAR_PENDING");
   }
 
   // owned_ dedup (master-index-lag fallback).  pending_ deliberately
@@ -452,7 +473,9 @@ AllocateResult PageBackend::AllocateLocked(const std::string& key, uint64_t size
     return out;
   }
 
-  if (!allocator_) return fail(AllocateOutcome::kFailed, "NOT_CONFIGURED");
+  if (!allocator_) {
+    return AllocationFailureLocked(key, size, AllocateOutcome::kFailed, "NOT_CONFIGURED");
+  }
   std::optional<size_t> preferred_buffer;
   int node = preferred_numa_node;
   if (node < 0) {
@@ -483,26 +506,45 @@ AllocateResult PageBackend::AllocateLocked(const std::string& key, uint64_t size
       }
     }
   }
-  auto pages = allocator_->Allocate(num_pages, preferred_buffer);
-  if (!pages) return fail(AllocateOutcome::kFailedNoSpace, "NO_SPACE");
+  return AllocatePendingSlotLocked(key, size, num_pages, preferred_buffer);
+}
 
+AllocateResult PageBackend::AllocatePendingSlotLocked(const std::string& key, uint64_t size,
+                                                      uint32_t num_pages,
+                                                      std::optional<size_t> preferred_buffer) {
   PendingSlot slot;
-  slot.slot_id = next_slot_id_.fetch_add(1, std::memory_order_relaxed);
+  if (quota_) {
+    if (num_pages > std::numeric_limits<uint64_t>::max() / page_size_)
+      return AllocationFailureLocked(key, size, AllocateOutcome::kFailed, "INVALID_SIZE");
+    slot.quota_charge = quota_->Reserve(key, page_size_ * num_pages);
+    // A full budget is an owner's steady state, not a pool fault: the quota
+    // counts these per owner, and they stay out of the failure log sampling.
+    // kFailed, not kFailedNoSpace: no other backend or eviction can help.
+    if (!slot.quota_charge) {
+      AllocateResult rejected;
+      rejected.outcome = AllocateOutcome::kFailed;
+      return rejected;
+    }
+  }
+  auto pages = allocator_->Allocate(num_pages, preferred_buffer);
+  if (!pages)
+    return AllocationFailureLocked(key, size, AllocateOutcome::kFailedNoSpace, "NO_SPACE");
   slot.pages = std::move(*pages);
+  UnpublishedPages unpublished(*allocator_, slot.pages);
+  const uint64_t slot_id = next_slot_id_.fetch_add(1, std::memory_order_relaxed);
+  slot.key = key;
   slot.size = size;
   slot.deadline = std::chrono::steady_clock::now() + pending_ttl_;
   slot.generation = allocator_generation_;
-  const uint64_t slot_id = slot.slot_id;
-  const auto slot_pages = slot.pages;
-  pending_[slot_id] = std::move(slot);
-
   AllocateResult out;
   out.outcome = AllocateOutcome::kSuccessAllocated;
   out.slot_id = slot_id;
-  out.pages = slot_pages;
+  out.pages = slot.pages;
   out.size = size;
   out.page_size = page_size_;
   out.pending_ttl_ms = PendingTtlMs();
+  pending_[slot_id] = std::move(slot);
+  unpublished.Release();
   return out;
 }
 
@@ -538,39 +580,37 @@ bool PageBackend::CommitLocked(uint64_t slot_id, const std::string& key,
     return false;
   }
   if (it->second.owner_pull) return false;
+  if (it->second.key != key) {
+    MORI_UMBP_WARN("[PageBackend] Commit reason=KEY_MISMATCH key='{}' allocated for '{}'", key,
+                   it->second.key);
+    return false;
+  }
 
   // Pre-clear pending slot: free pages, report Put failure, no ADD.
-  if (it->second.generation != allocator_generation_) {
+  if (!SurvivedClearLocked(it->second)) {
     MORI_UMBP_WARN("[PageBackend] Commit reason=PRE_CLEAR key='{}' slot_id={}", key, slot_id);
     if (allocator_) allocator_->Deallocate(it->second.pages);
     pending_.erase(it);
     return false;
   }
 
-  // Race-window safety net: two writers passed Allocate() before either
-  // committed.  Keep first, drop new pages, idempotent success.
-  auto existing = owned_.find(key);
-  if (existing != owned_.end()) {
+  auto [entry, inserted] = owned_.try_emplace(key, it->second);
+  auto& owned = entry->second;
+  if (inserted) {
+    owned.pages = std::move(it->second.pages);
+    owned.generation = NextCopyGeneration();
+    QueueEventLocked(KvEvent{KvEvent::Kind::ADD, key, tier_, owned.size});
+    TouchLru(key, owned);
+  } else {
+    // Both writes allocated before either committed. Keep the first.
     MORI_UMBP_WARN(
         "[PageBackend] duplicate Commit for key='{}' (existing size={}, new size={}) — keeping "
         "prior slot",
-        key, existing->second.size, it->second.size);
+        key, owned.size, it->second.size);
     if (allocator_) allocator_->Deallocate(it->second.pages);
-    bytes_committed = existing->second.size;
-    pending_.erase(it);
-    return true;
   }
-
-  OwnedSlot owned;
-  owned.pages = std::move(it->second.pages);
-  owned.size = it->second.size;
-  owned.hold = std::make_shared<char>();
-  owned.generation = NextCopyGeneration();
-  QueueEventLocked(KvEvent{KvEvent::Kind::ADD, key, tier_, owned.size});
-  owned_[key] = std::move(owned);
-  TouchLru(key, owned_[key]);
+  bytes_committed = owned.size;
   pending_.erase(it);
-  bytes_committed = owned_[key].size;
   return true;
 }
 
@@ -587,8 +627,7 @@ std::vector<CommitResult> PageBackend::BatchCommit(const std::vector<CommitReque
 bool PageBackend::BeginOwnerPull(uint64_t slot_id) {
   std::unique_lock<std::shared_mutex> lock(mutex_);
   auto it = pending_.find(slot_id);
-  if (it == pending_.end() || it->second.owner_pull ||
-      it->second.generation != allocator_generation_ ||
+  if (it == pending_.end() || it->second.owner_pull || !SurvivedClearLocked(it->second) ||
       it->second.deadline <= std::chrono::steady_clock::now())
     return false;
   it->second.owner_pull = true;
@@ -797,7 +836,6 @@ bool PageBackend::HasActivePinLocked(const std::string& key) const {
 
 void PageBackend::ClearLocal() {
   std::unique_lock<std::shared_mutex> lock(mutex_);
-  const auto now = std::chrono::steady_clock::now();
 
   // Pending slots become pre-clear via generation mismatch; their pages
   // stay reserved (RDMA write may still be in flight) and are freed by the
@@ -819,29 +857,9 @@ void PageBackend::ClearLocal() {
     assert(pins_.empty() && "ClearLocal called with active migration pins");
   }
 
-  // Owned: defer pages a read lease or a local reader still covers (a read
-  // may be in flight); free the rest immediately.  No
-  // REMOVE events — the upcoming full-sync empty snapshot collapses
+  // No REMOVE events — the upcoming full-sync empty snapshot collapses
   // master's index.
-  const int64_t now_ns = SteadyNs(now);
-  for (auto& [key, slot] : owned_) {
-    const int64_t lease_ns = slot.read_lease_ns.load(std::memory_order_relaxed);
-    if (lease_ns > now_ns || slot.hold.use_count() > 1) {
-      DeferredFree df;
-      df.key = key;
-      df.pages = std::move(slot.pages);
-      df.release_at = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(lease_ns));
-      df.hold = std::move(slot.hold);
-      deferred_frees_.push_back(std::move(df));
-      continue;
-    }
-    if (allocator_) allocator_->Deallocate(slot.pages);
-  }
-  owned_.clear();
-  {
-    std::lock_guard<std::mutex> lru_lock(lru_mutex_);
-    lru_.clear();
-  }
+  ReleaseOwnedLocked(/*prefix=*/{});
 
   // Deadlines that mattered are already in deferred_frees_; the rest went
   // with owned_.
@@ -853,6 +871,44 @@ void PageBackend::ClearLocal() {
 
   clear_full_sync_pending_.store(true, std::memory_order_release);
   MORI_UMBP_INFO("[PageBackend] ClearLocal — pending writes will be rejected until ack");
+}
+
+bool PageBackend::ClearKeyPrefix(const std::string& prefix) {
+  if (prefix.empty()) return false;  // Not a namespace: a full clear is ClearLocal().
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  // As in ClearLocal(): an in-flight write keeps its pages (and charge) until
+  // its Commit or the reaper frees them, but can no longer publish them.
+  for (auto& [slot_id, slot] : pending_) {
+    if (slot.key.compare(0, prefix.size(), prefix) == 0) slot.cleared = true;
+  }
+  // A scoped clear runs only on a standalone pool, which has no master
+  // snapshot to send and so no write gate to close.
+  ReleaseOwnedLocked(prefix);
+  return true;
+}
+
+void PageBackend::ReleaseOwnedLocked(const std::string& prefix) {
+  const int64_t now_ns = SteadyNs(std::chrono::steady_clock::now());
+  std::lock_guard<std::mutex> lru_lock(lru_mutex_);
+  for (auto it = owned_.begin(); it != owned_.end();) {
+    auto& [key, slot] = *it;
+    if (key.compare(0, prefix.size(), prefix) != 0) {
+      ++it;
+      continue;
+    }
+    const int64_t lease_ns = slot.read_lease_ns.load(std::memory_order_relaxed);
+    if (lease_ns > now_ns || slot.hold.use_count() > 1) {
+      auto& df = deferred_frees_.emplace_back();
+      df.key = key;
+      df.pages = std::move(slot.pages);
+      df.release_at = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(lease_ns));
+      df.hold = std::move(slot.hold);
+    } else if (allocator_) {
+      allocator_->Deallocate(slot.pages);
+    }
+    RemoveFromLruLocked(slot);
+    it = owned_.erase(it);
+  }
 }
 
 void PageBackend::ClearFullSyncAcked() {

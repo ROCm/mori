@@ -31,6 +31,7 @@
 #include <set>
 #include <shared_mutex>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -603,16 +604,25 @@ void PeerPool::PreferSourceDevice(int device, std::vector<uint32_t>* order) cons
 }
 
 std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
-    const std::vector<PoolPlacementRequest>& requests) {
+    const std::vector<PoolPlacementRequest>& requests, BatchDuplicates* duplicates) {
   std::lock_guard<std::mutex> operation_lock(operation_mutex_);
   std::vector<PoolAllocateResult> out(requests.size());
+  BatchDuplicates remote_duplicates;
+  auto& repeated = duplicates ? *duplicates : remote_duplicates;
+  repeated.clear();
   if (backends_ == nullptr || policy_ == nullptr) return out;
 
   std::vector<std::vector<uint32_t>> put_orders(requests.size());
   std::vector<size_t> next_candidate(requests.size(), 0);
   std::vector<size_t> active;
   active.reserve(requests.size());
+  std::unordered_map<std::string_view, size_t> first_request;
   for (size_t i = 0; i < requests.size(); ++i) {
+    const auto first = first_request.find(requests[i].key);
+    if (first != first_request.end()) {
+      repeated.emplace_back(i, first->second);
+      continue;
+    }
     auto existing = placements_.find(requests[i].key);
     if (existing != placements_.end()) {
       auto* existing_backend = backends_->Get(existing->second);
@@ -655,9 +665,7 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
     put_orders[i] = policy_->PutOrder(*backends_, requests[i]);
     PreferSourceDevice(requests[i].preferred_device, &put_orders[i]);
     if (!put_orders[i].empty()) {
-      const uint32_t selected = put_orders[i].front();
-      pending_keys_[requests[i].key] =
-          PendingPlacement{selected, 0, std::chrono::steady_clock::time_point::max()};
+      first_request.emplace(requests[i].key, i);
       active.push_back(i);
     }
   }
@@ -671,18 +679,9 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
       by_backend[put_orders[index][next_candidate[index]]].push_back(index);
     }
     std::vector<size_t> retry;
-    // Moves a request onto its next policy candidate, or drops the reservation
-    // once the candidates run out.
+    // Queue the next candidate if the placement policy supplied one.
     auto advance = [&](size_t index) {
-      ++next_candidate[index];
-      if (next_candidate[index] >= put_orders[index].size()) {
-        pending_keys_.erase(requests[index].key);
-        return;
-      }
-      pending_keys_[requests[index].key] =
-          PendingPlacement{put_orders[index][next_candidate[index]], 0,
-                           std::chrono::steady_clock::time_point::max()};
-      retry.push_back(index);
+      if (++next_candidate[index] < put_orders[index].size()) retry.push_back(index);
     };
 
     for (const auto& [backend_id, indices] : by_backend) {
@@ -702,10 +701,7 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
       auto results = backend->BatchAllocate(backend_requests);
       for (size_t i = 0; i < indices.size(); ++i) {
         const size_t index = indices[i];
-        if (i >= results.size()) {
-          pending_keys_.erase(requests[index].key);
-          continue;
-        }
+        if (i >= results.size()) continue;
         out[index].backend_id = backend_id;
         out[index].allocation = std::move(results[i]);
         switch (out[index].allocation.outcome) {
@@ -722,10 +718,8 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
           }
           case AllocateOutcome::kSuccessAlreadyExists:
             placements_[requests[index].key] = backend_id;
-            pending_keys_.erase(requests[index].key);
             break;
           case AllocateOutcome::kFailed:
-            pending_keys_.erase(requests[index].key);
             break;
           case AllocateOutcome::kFailedNoSpace:
             WakeLocalEviction();  // don't wait for the poll; the put never evicts
@@ -735,6 +729,17 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
       }
     }
     active = std::move(retry);
+  }
+  for (const auto& [i, first] : repeated) {
+    const auto outcome = out[first].allocation.outcome;
+    if (outcome == AllocateOutcome::kSuccessAllocated) {
+      // The owner alone receives the slot. A caller tracking repeats will supply its final result.
+      out[i].in_flight = duplicates == nullptr;
+    } else {
+      // Failed or already stored: the repeat has the same answer, on the same backend.
+      out[i].backend_id = out[first].backend_id;
+      out[i].allocation.outcome = outcome;
+    }
   }
   return out;
 }
@@ -1936,6 +1941,51 @@ void PeerPool::SetDropObserver(DropObserver observer) {
 std::shared_ptr<const PeerPool::DropObserver> PeerPool::DropObserverNow() const {
   std::lock_guard<std::mutex> lock(local_evict_mutex_);
   return drop_observer_;
+}
+
+bool PeerPool::ClearKeyPrefix(const std::string& prefix) {
+  if (prefix.empty()) return false;  // Not a namespace: a full clear is ClearLocal().
+  std::unique_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
+  std::lock_guard<std::mutex> operation_lock(operation_mutex_);
+  if (backends_ == nullptr) return true;
+  // Tier copies, prefetched copies and draining sources hold a key in a second
+  // place. ClearLocal() drains or drops all of them; a budgeted pool never
+  // creates them (PoolClient refuses tier offload with quotas), so refuse
+  // rather than leave a cleared key alive in one of them.
+  {
+    std::lock_guard<std::mutex> transition_lock(transition_mutex_);
+    if (!transition_queue_.empty() || !migrating_keys_.empty() || !prefetched_.empty() ||
+        !draining_sources_.empty()) {
+      MORI_UMBP_ERROR(
+          "[PeerPool] ClearKeyPrefix refused: the pool has tier transitions or prefetched copies");
+      return false;
+    }
+  }
+
+  bool cleared = true;
+  for (auto* backend : backends_->All()) cleared = backend->ClearKeyPrefix(prefix) && cleared;
+  const auto matches = [&](const std::string& key) {
+    return key.compare(0, prefix.size(), prefix) == 0;
+  };
+  for (auto it = placements_.begin(); it != placements_.end();) {
+    if (matches(it->first)) {
+      ForgetAccessLocked(it->first);
+      it = placements_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  // The writer's commit now finds no reservation and aborts its backend slot.
+  for (auto it = pending_keys_.begin(); it != pending_keys_.end();) {
+    if (matches(it->first)) {
+      pending_slots_.erase({it->second.backend_id, it->second.local_slot_id});
+      it = pending_keys_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  ++clear_epoch_;
+  return cleared;
 }
 
 void PeerPool::ClearLocal() {

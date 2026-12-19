@@ -22,6 +22,7 @@
 #include "umbp/distributed/distributed_client.h"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -36,7 +37,8 @@
 
 namespace mori::umbp {
 
-DistributedClient::DistributedClient(const UMBPConfig& config)
+DistributedClient::DistributedClient(const UMBPConfig& config,
+                                     std::shared_ptr<DramQuota> dram_quota)
     : config_(config), platform_(MakePoolPlatform(config.sim)) {
   if (!config.distributed.has_value()) {
     throw std::runtime_error("DistributedClient requires UMBPConfig::distributed to be set");
@@ -73,6 +75,7 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
   dram_ownership.numa_strict = config.dram.numa_strict;
   dram_ownership.prefault_threads = config.dram.prefault_threads;
   dram_ownership.max_mr_bytes = config.dram.max_mr_bytes;
+  dram_ownership.quota = std::move(dram_quota);
 
   // SSD came back to the distributed data plane as a MediumBackend: Phase 0
   // unwired the old PeerSsdManager special case, and PoolClient::Init builds an
@@ -190,6 +193,22 @@ DistributedClient::~DistributedClient() { Close(); }
 // ---------------------------------------------------------------------------
 // Core KV Operations
 // ---------------------------------------------------------------------------
+
+DistributedClient::LocalDramSize DistributedClient::LocalDram() const {
+  std::shared_lock lock(op_mutex_);
+  LocalDramSize size;
+  if (!pool_client_) return size;
+  for (const auto* backend : pool_client_->Backends().All()) {
+    if (backend->Tier() != TierType::DRAM) continue;
+    const uint64_t bytes = backend->Capacity().total_bytes;
+    if (bytes > std::numeric_limits<uint64_t>::max() - size.usable_bytes)
+      throw std::overflow_error("local DRAM capacity exceeds uint64_t");
+    size.usable_bytes += bytes;
+    // The registry makes every pool of a tier agree on its page size.
+    size.page_bytes = backend->PageSize();
+  }
+  return size;
+}
 
 void DistributedClient::ConfigureKvIndexer(const KvIndexerConfig& config) {
   std::unique_lock lock(op_mutex_);
@@ -427,6 +446,16 @@ bool DistributedClient::Clear() {
     MORI_UMBP_WARN("[DistributedClient] Clear() full-sync empty snapshot failed");
   }
   return call.Result(ok);
+}
+
+bool DistributedClient::ClearKeyPrefix(const std::string& prefix) {
+  SimCall call(sim_trace_.get(), "clear", 0, 0);
+  if (closing_) return call.Result(true);
+  // Excludes every other operation, as Clear() does: no write can be between
+  // allocation and commit while the prefix is removed.
+  std::unique_lock lk(op_mutex_);
+  if (closed_ || !pool_client_) return call.Result(true);
+  return call.Result(pool_client_->ClearKeyPrefix(prefix));
 }
 
 bool DistributedClient::Flush() {

@@ -117,6 +117,17 @@ namespace mori::umbp {
 #define MORI_UMBP_METRIC_BACKEND_MEDIUM_STATE_HELP \
   "Medium-internal live state a backend chose to publish (arena occupancy, queue depth)"
 
+// --- Standalone tenant DRAM budgets (emitted by TenantQuotaManager) --------
+// Labels: tenant=<tenant_id>
+#define MORI_UMBP_METRIC_TENANT_DRAM_BUDGET_BYTES "mori_umbp_tenant_dram_budget_bytes"
+#define MORI_UMBP_METRIC_TENANT_DRAM_BUDGET_BYTES_HELP "Fixed DRAM limit configured for a tenant"
+#define MORI_UMBP_METRIC_TENANT_DRAM_CHARGED_BYTES "mori_umbp_tenant_dram_charged_bytes"
+#define MORI_UMBP_METRIC_TENANT_DRAM_CHARGED_BYTES_HELP \
+  "Whole pages a tenant holds, including pending writes and pages awaiting reuse"
+#define MORI_UMBP_METRIC_TENANT_DRAM_REJECTIONS_TOTAL "mori_umbp_tenant_dram_rejections_total"
+#define MORI_UMBP_METRIC_TENANT_DRAM_REJECTIONS_TOTAL_HELP \
+  "Writes refused because the tenant's DRAM budget was full"
+
 // --- Generic transfer-layer metrics (emitted by CompositeTransferEngine) ----
 // Labels: engine=<TransferEngine::Name>, direction=<push|pull|local>
 

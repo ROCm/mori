@@ -116,7 +116,7 @@ class StandaloneProcessClient : public IUMBPClient {
   // Not const: a successful Ping is where the server's backend mode and ranged
   // capability become known, and they are cached on the client.
   bool WaitReady(int timeout_ms);
-  void MaybeAutoStart();
+  bool Connect();
   std::string ClientId();
   void DeregisterMemoryLocked();
   bool RegisterDeviceMemory(uintptr_t ptr, size_t size, int device_id);

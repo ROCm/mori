@@ -639,6 +639,52 @@ TEST(PeerPool, ReservesDuplicateKeysUntilCommitOrAbort) {
   EXPECT_EQ(retried.backend_id, registry.BackendId(registry.Get("dram_b")));
 }
 
+TEST(PeerPool, RepeatedKeyAnswersWithTheFirstEntrysFailure) {
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("dram", std::make_unique<NoSpaceBackend>(TierType::DRAM)));
+  PeerPool pool(&registry, MakeSingleBackendPolicy());
+  const uint32_t dram = registry.BackendId(registry.Get("dram"));
+
+  // A remote writer passes no duplicate list: each repeat carries the answer.
+  auto remote = pool.BatchAllocate({PutRequest("same"), PutRequest("same")});
+  ASSERT_EQ(remote.size(), 2u);
+  for (const auto& result : remote) {
+    EXPECT_EQ(result.allocation.outcome, AllocateOutcome::kFailedNoSpace);
+    EXPECT_FALSE(result.in_flight);
+    EXPECT_EQ(result.backend_id, dram);
+  }
+
+  PeerPool::BatchDuplicates duplicates;
+  auto local = pool.BatchAllocate({PutRequest("same"), PutRequest("other"), PutRequest("same")},
+                                  &duplicates);
+  EXPECT_EQ(duplicates, (PeerPool::BatchDuplicates{{2, 0}}));
+  EXPECT_EQ(local[2].allocation.outcome, AllocateOutcome::kFailedNoSpace);
+}
+
+TEST(PeerPool, ClearKeyPrefixDropsOnlyThatNamespace) {
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, nullptr, "dram", TierType::DRAM, 4096, 4);
+  PeerPool pool(&registry, MakeSingleBackendPolicy());
+  CommitKey(&pool, "1:akey");
+  CommitKey(&pool, "1:bkey");
+  const auto pending = pool.BatchAllocate({PutRequest("1:apending")}).front();
+  ASSERT_EQ(pending.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+  const PoolSlotRef slot{pending.backend_id, pending.allocation.slot_id};
+
+  EXPECT_FALSE(pool.ClearKeyPrefix(""));
+  ASSERT_TRUE(pool.ClearKeyPrefix("1:a"));
+  auto* dram = registry.Get("dram");
+  EXPECT_EQ(pool.PlacementCount(), 1u);
+  EXPECT_FALSE(dram->Contains("1:akey"));
+  EXPECT_TRUE(dram->Contains("1:bkey"));
+  // The write in flight lost its reservation: it cannot publish the key, and
+  // its abort returns the pages.
+  EXPECT_FALSE(pool.BatchCommit({PoolCommitRequest{slot, "1:apending"}}).front().commit.success);
+  EXPECT_TRUE(pool.BatchAbort({slot}).front());
+  EXPECT_FALSE(dram->Contains("1:apending"));
+  CommitKey(&pool, "1:akey");
+}
+
 TEST(PeerPool, CommitMustMatchReservedSlotAndKey) {
   BackendRegistry registry;
   ASSERT_TRUE(registry.Register("dram", std::make_unique<MockBackend>(TierType::DRAM)));

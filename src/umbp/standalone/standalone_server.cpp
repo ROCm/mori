@@ -62,6 +62,7 @@
 #include "umbp/common/device_copy.h"
 #include "umbp/common/grpc_limits.h"
 #include "umbp/distributed/config.h"
+#include "umbp/distributed/distributed_client.h"
 #include "umbp/distributed/metrics/prometheus_metric_sink.h"
 #include "umbp/distributed/tier_proto.h"
 #include "umbp/distributed/transfer/hbm_copy_engine.h"
@@ -70,6 +71,7 @@
 #include "umbp/standalone/external_kv_identity_client.h"
 #include "umbp/standalone/ipc.h"
 #include "umbp/standalone/l1_backing_store.h"
+#include "umbp/standalone/tenant_quota_manager.h"
 #include "umbp/umbp_client.h"
 #include "umbp_standalone.grpc.pb.h"
 
@@ -96,6 +98,15 @@ bool FillSockaddr(const std::string& path, sockaddr_un* addr, socklen_t* addr_le
 void SetBool(::umbp::BoolResponse* response, bool ok, const std::string& error = {}) {
   response->set_ok(ok);
   if (!error.empty()) response->set_error(error);
+}
+
+std::vector<std::string> StorageKeys(const std::string& prefix,
+                                     const google::protobuf::RepeatedPtrField<std::string>& keys) {
+  if (prefix.empty()) return {keys.begin(), keys.end()};
+  std::vector<std::string> result;
+  result.reserve(keys.size());
+  for (const auto& key : keys) result.push_back(prefix + key);
+  return result;
 }
 
 bool SetFdSocketTimeouts(int fd, std::chrono::milliseconds timeout) {
@@ -192,9 +203,8 @@ class DataPathLock {
 // revoked for the entry to go away. That is what keeps a client crash, a server
 // restart, or a caller that simply forgets from mattering at all.
 //
-// The fingerprint is the safety property. It is recorded when the handle is
-// minted and checked on every use, so the handle cannot name a list other than
-// the one it was minted for even if a caller confuses two of its own.
+// Each handle records the tenant and the caller's fingerprint. Lookup checks
+// both before returning the stored list of backend keys.
 // Whether the handles are doing anything is not something a caller can see: a
 // hit and a miss both return the right bytes, and a miss only shows up as a
 // request that was larger than it had to be. UMBP_KEY_HANDLE_DEBUG=1 makes the
@@ -213,11 +223,12 @@ class KeyHandleTable {
   using Keys = std::shared_ptr<const std::vector<std::string>>;
 
   // Nullptr when the handle is not held, or is held for different keys.
-  Keys Lookup(uint64_t handle, uint64_t fingerprint) {
+  Keys Lookup(uint64_t handle, uint64_t fingerprint, const std::string& tenant_id) {
     if (handle == 0) return nullptr;
     std::lock_guard<std::mutex> lock(mu_);
     auto it = entries_.find(handle);
-    if (it == entries_.end() || it->second.fingerprint != fingerprint) {
+    if (it == entries_.end() || it->second.fingerprint != fingerprint ||
+        it->second.tenant_id != tenant_id) {
       ++misses_;
       MaybeReportLocked();
       return nullptr;
@@ -230,7 +241,7 @@ class KeyHandleTable {
   // Zero when this table is remembering nothing, which the caller reads as
   // "do not offer a handle back". Handing one out that will never be found
   // would cost every later call an extra round trip to be told so.
-  uint64_t Insert(Keys keys, uint64_t fingerprint) {
+  uint64_t Insert(Keys keys, uint64_t fingerprint, const std::string& tenant_id) {
     const size_t capacity = Capacity();
     if (capacity == 0) return 0;
     std::lock_guard<std::mutex> lock(mu_);
@@ -249,7 +260,7 @@ class KeyHandleTable {
       held_[victim] = held_.back();
       held_.pop_back();
     }
-    entries_.emplace(handle, Entry{std::move(keys), fingerprint});
+    entries_.emplace(handle, Entry{std::move(keys), fingerprint, tenant_id});
     held_.push_back(handle);
     return handle;
   }
@@ -291,6 +302,7 @@ class KeyHandleTable {
   struct Entry {
     Keys keys;
     uint64_t fingerprint;
+    std::string tenant_id;
   };
 
   std::mutex mu_;
@@ -613,11 +625,16 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   };
 
  public:
-  // `config` must already be normalized (see NormalizeBackendConfig) — the
-  // constructor hands it straight to CreateUMBPClient.
-  Impl(const UMBPConfig& config, std::string address)
+  // The backend configuration has already been normalized by StandaloneServer.
+  // An empty budget map leaves the pool shared and keys unscoped.
+  Impl(const UMBPConfig& config, std::string address,
+       std::map<std::string, uint64_t> tenant_budgets)
       : backend_config_(config),
-        client_(CreateUMBPClient(backend_config_)),
+        // Built before client_, which hands it to the DRAM pools.
+        tenant_quotas_(tenant_budgets.empty()
+                           ? nullptr
+                           : std::make_shared<TenantQuotaManager>(std::move(tenant_budgets))),
+        client_(CreateBackendClient()),
         // Concurrent reads for every medium but SSD, whose manager serializes
         // around its staging arena.  Keyed on the LIVE medium rather than on
         // ssd.enabled: that flag defaults to true and now describes a tier the
@@ -733,7 +750,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     unlink(fd_socket_path_.c_str());
   }
 
-  grpc::Status Ping(grpc::ServerContext*, const ::umbp::Empty*,
+  grpc::Status Ping(grpc::ServerContext*, const ::umbp::StandaloneTenantRequest* request,
                     ::umbp::PingResponse* response) override {
     response->set_ready(!shutdown_.load());
     response->set_deployment_mode(BackendModeToProto(client_->GetDeploymentMode()));
@@ -741,11 +758,22 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     // extra ssd.enabled veto here would keep refusing a backend that can.
     response->set_supports_ranged_io(client_->SupportsRangedIO());
     response->set_simulation(backend_config_.sim.enabled);
+    response->set_tenant_quotas_enabled(tenant_quotas_ != nullptr);
+    if (tenant_quotas_) {
+      // Lets a worker carrying budgets detect that a server started by another
+      // deployment enforces different ones.
+      for (const auto& [tenant_id, bytes] : tenant_quotas_->Budgets())
+        (*response->mutable_tenant_dram_budgets())[tenant_id] = bytes;
+    }
+    if (request->has_tenant_id() && !TenantPrefix(request->tenant_id()))
+      return InvalidTenant(request->tenant_id());
     return grpc::Status::OK;
   }
 
   grpc::Status Put(grpc::ServerContext*, const ::umbp::PutRequest* request,
                    ::umbp::BoolResponse* response) override {
+    const auto* prefix = TenantPrefix(request->tenant_id());
+    if (!prefix) return InvalidTenant(request->tenant_id());
     DataPathLock lock(client_mu_, WriteLocking());
     uintptr_t ptr = 0;
     if (!ResolveRange(request->client_id(), request->region_base(), request->shm_offset(),
@@ -757,12 +785,15 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       SetBool(response, false, "server is shutting down");
       return grpc::Status::OK;
     }
-    SetBool(response, client_->Put(request->key(), ptr, static_cast<size_t>(request->size())));
+    const auto key = *prefix + request->key();
+    SetBool(response, client_->Put(key, ptr, static_cast<size_t>(request->size())));
     return grpc::Status::OK;
   }
 
   grpc::Status Get(grpc::ServerContext*, const ::umbp::GetRequest* request,
                    ::umbp::BoolResponse* response) override {
+    const auto* prefix = TenantPrefix(request->tenant_id());
+    if (!prefix) return InvalidTenant(request->tenant_id());
     DataPathLock lock(client_mu_, ReadLocking());
     uintptr_t ptr = 0;
     if (!ResolveRange(request->client_id(), request->region_base(), request->shm_offset(),
@@ -774,13 +805,16 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       SetBool(response, false, "server is shutting down");
       return grpc::Status::OK;
     }
-    SetBool(response, client_->Get(request->key(), ptr, static_cast<size_t>(request->size())));
+    const auto key = *prefix + request->key();
+    SetBool(response, client_->Get(key, ptr, static_cast<size_t>(request->size())));
     return grpc::Status::OK;
   }
 
   grpc::Status BatchPut(grpc::ServerContext*, const ::umbp::BatchDataRequest* request,
                         ::umbp::BatchBoolResponse* response) override {
-    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    const auto* prefix = TenantPrefix(request->tenant_id());
+    if (!prefix) return InvalidTenant(request->tenant_id());
+    const auto keys = StorageKeys(*prefix, request->keys());
     std::vector<size_t> sizes = Sizes(*request);
     DataPathLock lock(client_mu_, WriteLocking());
     std::vector<uintptr_t> ptrs;
@@ -801,6 +835,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status BatchPutRanges(grpc::ServerContext*, const ::umbp::BatchRangeDataRequest* request,
                               ::umbp::BatchBoolResponse* response) override {
+    const auto* prefix = TenantPrefix(request->tenant_id());
+    if (!prefix) return InvalidTenant(request->tenant_id());
     size_t total_ranges = 0;
     if (!ValidateRangeRequest(*request, /*put=*/true, request->keys_size(), &total_ranges)) {
       FillFalse(request->keys_size(), response);
@@ -823,7 +859,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       return grpc::Status::OK;
     }
 
-    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    const auto keys = StorageKeys(*prefix, request->keys());
     std::vector<size_t> object_sizes;
     object_sizes.reserve(keys.size());
     for (uint64_t size : request->object_sizes()) object_sizes.push_back(static_cast<size_t>(size));
@@ -853,6 +889,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status BatchPutWithDepth(grpc::ServerContext*,
                                  const ::umbp::BatchDataWithDepthRequest* request,
                                  ::umbp::BatchBoolResponse* response) override {
+    const auto* prefix = TenantPrefix(request->tenant_id());
+    if (!prefix) return InvalidTenant(request->tenant_id());
     // region_bases is optional for legacy single-region callers; when present it
     // must be parallel to keys.
     const bool has_region_bases = request->region_bases_size() > 0;
@@ -862,7 +900,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       FillFalse(request->keys_size(), response);
       return grpc::Status::OK;
     }
-    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    const auto keys = StorageKeys(*prefix, request->keys());
     std::vector<size_t> sizes;
     sizes.reserve(request->sizes_size());
     for (uint64_t size : request->sizes()) sizes.push_back(static_cast<size_t>(size));
@@ -893,7 +931,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status BatchGet(grpc::ServerContext*, const ::umbp::BatchDataRequest* request,
                         ::umbp::BatchBoolResponse* response) override {
-    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    const auto* prefix = TenantPrefix(request->tenant_id());
+    if (!prefix) return InvalidTenant(request->tenant_id());
+    const auto keys = StorageKeys(*prefix, request->keys());
     std::vector<size_t> sizes = Sizes(*request);
     DataPathLock lock(client_mu_, ReadLocking());
     std::vector<uintptr_t> ptrs;
@@ -911,6 +951,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status BatchGetRanges(grpc::ServerContext*, const ::umbp::BatchRangeDataRequest* request,
                               ::umbp::BatchBoolResponse* response) override {
+    const auto* prefix = TenantPrefix(request->tenant_id());
+    if (!prefix) return InvalidTenant(request->tenant_id());
     // The key list either rides on the request or is one the server was asked
     // to remember on an earlier call. A handle it no longer holds is not an
     // error -- say so, and the caller repeats the call carrying its keys.
@@ -920,7 +962,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
         FillFalse(request->keys_size(), response);
         return grpc::Status::OK;
       }
-      keys = key_handles_.Lookup(request->key_handle(), request->key_fingerprint());
+      keys = key_handles_.Lookup(request->key_handle(), request->key_fingerprint(),
+                                 request->tenant_id());
       // Counted before the early return: a handle the table has dropped is
       // exactly the event worth measuring, and range_counts still says how
       // many keys the request was about even when they did not travel.
@@ -933,12 +976,13 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
         return grpc::Status::OK;
       }
     } else {
-      auto owned = std::make_shared<std::vector<std::string>>(request->keys().begin(),
-                                                              request->keys().end());
+      auto owned =
+          std::make_shared<std::vector<std::string>>(StorageKeys(*prefix, request->keys()));
       // A zero fingerprint means the caller does not intend to come back, so
       // there is nothing to remember for it.
       if (request->key_fingerprint() != 0) {
-        response->set_key_handle(key_handles_.Insert(owned, request->key_fingerprint()));
+        response->set_key_handle(
+            key_handles_.Insert(owned, request->key_fingerprint(), request->tenant_id()));
       }
       key_handle_stats_.Observe(request->client_id(), request->key_fingerprint(), owned->size(),
                                 KeyHandleStats::Event::kMint);
@@ -990,18 +1034,22 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status Exists(grpc::ServerContext*, const ::umbp::KeyRequest* request,
                       ::umbp::BoolResponse* response) override {
+    const auto* prefix = TenantPrefix(request->tenant_id());
+    if (!prefix) return InvalidTenant(request->tenant_id());
     DataPathLock lock(client_mu_, LookupLocking());
     if (shutdown_.load()) {
       SetBool(response, false, "server is shutting down");
       return grpc::Status::OK;
     }
-    SetBool(response, client_->Exists(request->key()));
+    SetBool(response, client_->Exists(*prefix + request->key()));
     return grpc::Status::OK;
   }
 
   grpc::Status BatchExists(grpc::ServerContext*, const ::umbp::BatchKeysRequest* request,
                            ::umbp::BatchBoolResponse* response) override {
-    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    const auto* prefix = TenantPrefix(request->tenant_id());
+    if (!prefix) return InvalidTenant(request->tenant_id());
+    const auto keys = StorageKeys(*prefix, request->keys());
     DataPathLock lock(client_mu_, LookupLocking());
     if (shutdown_.load()) {
       FillFalse(request->keys_size(), response);
@@ -1013,7 +1061,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status BatchExistsConsecutive(grpc::ServerContext*, const ::umbp::BatchKeysRequest* request,
                                       ::umbp::CountResponse* response) override {
-    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    const auto* prefix = TenantPrefix(request->tenant_id());
+    if (!prefix) return InvalidTenant(request->tenant_id());
+    const auto keys = StorageKeys(*prefix, request->keys());
     DataPathLock lock(client_mu_, LookupLocking());
     if (shutdown_.load()) {
       response->set_count(0);
@@ -1026,6 +1076,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status ConfigureKvIndexer(grpc::ServerContext*,
                                   const ::umbp::StandaloneKvIndexerConfig* request,
                                   ::umbp::BoolResponse* response) override {
+    if (tenant_quotas_)
+      return {grpc::StatusCode::FAILED_PRECONDITION, "external KV indexer has no tenant namespace"};
     std::unique_lock<std::shared_mutex> lock(client_mu_);
     if (shutdown_) return {grpc::StatusCode::UNAVAILABLE, "server is shutting down"};
     try {
@@ -1058,6 +1110,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status PrepareKvMetadata(
       const google::protobuf::RepeatedPtrField<::umbp::StandaloneKvBlock>& blocks,
       std::vector<KvMetadataPin>& pins) {
+    if (tenant_quotas_ && !blocks.empty())
+      return {grpc::StatusCode::FAILED_PRECONDITION, "external KV indexer has no tenant namespace"};
     try {
       for (const auto& block : blocks) pins.push_back(RegisterKvMetadata(block));
       return grpc::Status::OK;
@@ -1068,7 +1122,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status BatchPrefetch(grpc::ServerContext*, const ::umbp::BatchKeysRequest* request,
                              ::umbp::CountResponse* response) override {
-    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    const auto* prefix = TenantPrefix(request->tenant_id());
+    if (!prefix) return InvalidTenant(request->tenant_id());
+    const auto keys = StorageKeys(*prefix, request->keys());
     DataPathLock lock(client_mu_, LookupLocking());
     response->set_count(shutdown_.load() ? 0 : client_->BatchPrefetch(keys));
     return grpc::Status::OK;
@@ -1078,7 +1134,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // no caller memory, so it takes the lookup lock.
   grpc::Status BatchTouch(grpc::ServerContext*, const ::umbp::BatchKeysRequest* request,
                           ::umbp::CountResponse* response) override {
-    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    const auto* prefix = TenantPrefix(request->tenant_id());
+    if (!prefix) return InvalidTenant(request->tenant_id());
+    const auto keys = StorageKeys(*prefix, request->keys());
     DataPathLock lock(client_mu_, LookupLocking());
     if (shutdown_.load()) {
       response->set_count(0);
@@ -1091,7 +1149,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // Frees bytes, so it locks as the writers do.
   grpc::Status BatchRemove(grpc::ServerContext*, const ::umbp::BatchKeysRequest* request,
                            ::umbp::CountResponse* response) override {
-    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    const auto* prefix = TenantPrefix(request->tenant_id());
+    if (!prefix) return InvalidTenant(request->tenant_id());
+    const auto keys = StorageKeys(*prefix, request->keys());
     DataPathLock lock(client_mu_, WriteLocking());
     if (shutdown_.load()) {
       response->set_count(0);
@@ -1103,12 +1163,26 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status Clear(grpc::ServerContext*, const ::umbp::Empty*,
                      ::umbp::BoolResponse* response) override {
+    if (tenant_quotas_)
+      return {grpc::StatusCode::FAILED_PRECONDITION, "use ClearTenant on a tenant-scoped server"};
     std::unique_lock<std::shared_mutex> lock(client_mu_);
     if (shutdown_.load()) {
       SetBool(response, false, "server is shutting down");
       return grpc::Status::OK;
     }
     SetBool(response, client_->Clear());
+    return grpc::Status::OK;
+  }
+
+  grpc::Status ClearTenant(grpc::ServerContext*, const ::umbp::StandaloneTenantRequest* request,
+                           ::umbp::BoolResponse* response) override {
+    if (!tenant_quotas_)
+      return {grpc::StatusCode::FAILED_PRECONDITION, "tenant quotas are disabled"};
+    const auto* prefix = TenantPrefix(request->tenant_id());
+    if (!prefix) return InvalidTenant(request->tenant_id());
+    std::unique_lock<std::shared_mutex> lock(client_mu_);
+    if (shutdown_) return {grpc::StatusCode::UNAVAILABLE, "server is shutting down"};
+    SetBool(response, client_->ClearKeyPrefix(*prefix));
     return grpc::Status::OK;
   }
 
@@ -1232,6 +1306,40 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   }
 
  private:
+  // Reads backend_config_ and tenant_quotas_, which are declared (and so
+  // initialized) before client_.
+  std::unique_ptr<DistributedClient> CreateBackendClient() const {
+    if (!tenant_quotas_) return CreateDistributedClient(backend_config_);
+
+    const auto& deployment = backend_config_.distributed.value();
+    if (backend_config_.sim.enabled || !deployment.master_config.master_address.empty() ||
+        deployment.peer_service_port != 0 || deployment.auto_peer_service_port)
+      throw std::invalid_argument("tenant DRAM budgets require a local standalone DRAM pool");
+    if (EnvSwitchOn("UMBP_L1_DRAM_STORE"))
+      throw std::invalid_argument("UMBP_L1_DRAM_STORE does not supply tenant IDs for DRAM writes");
+    if (backend_config_.kv_indexer)
+      throw std::invalid_argument("external KV indexer has no tenant namespace");
+
+    auto client = CreateDistributedClient(backend_config_, tenant_quotas_);
+    const auto dram = client->LocalDram();
+    tenant_quotas_->ValidateCapacity(dram.usable_bytes, dram.page_bytes);
+    return client;
+  }
+
+  const std::string* TenantPrefix(const std::string& tenant_id) const {
+    if (tenant_quotas_) return tenant_quotas_->FindKeyPrefix(tenant_id);
+    static const std::string unscoped_prefix;
+    return tenant_id.empty() ? &unscoped_prefix : nullptr;
+  }
+
+  grpc::Status InvalidTenant(const std::string& tenant_id) const {
+    if (!tenant_quotas_)
+      return {grpc::StatusCode::FAILED_PRECONDITION, "tenant quotas are disabled"};
+    if (tenant_id.empty())
+      return {grpc::StatusCode::INVALID_ARGUMENT, "server requires a tenant_id"};
+    return {grpc::StatusCode::INVALID_ARGUMENT, "unknown tenant_id '" + tenant_id + "'"};
+  }
+
   enum class MemoryKind { kHostShm, kGpuIpc, kVirtual };
 
   struct RegisteredMemory {
@@ -2134,7 +2242,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   }
 
   UMBPConfig backend_config_;
-  std::unique_ptr<IUMBPClient> client_;
+  // Null when the server has no tenant budgets. Must stay declared before
+  // client_: CreateBackendClient() reads it.
+  const std::shared_ptr<TenantQuotaManager> tenant_quotas_;
+  std::unique_ptr<DistributedClient> client_;
   std::unique_ptr<MemoryImporter> memory_importer_;
   const bool shared_reads_;
   // A distributed backend on a non-SSD medium synchronizes concurrent puts,
@@ -2219,8 +2330,17 @@ int ResolveMetricsPortFromEnv(bool* ok, std::string* error) {
   }
 }
 
-StandaloneServer::StandaloneServer(UMBPConfig config, std::string address)
-    : config_(NormalizeBackendConfig(std::move(config))), address_(std::move(address)) {
+StandaloneServer::StandaloneServer(UMBPConfig config, std::string address,
+                                   std::map<std::string, uint64_t> tenant_dram_budgets)
+    : config_(std::move(config)), address_(std::move(address)) {
+  // Budgets are whole pages of the page size the operator chose. The embedded
+  // defaults would otherwise refit an unpinned page size to a small pool,
+  // changing the unit the budgets were written in.
+  if (!tenant_dram_budgets.empty() && !config_.page_size.has_value() && config_.distributed &&
+      config_.distributed->dram_page_size != 0) {
+    config_.page_size = config_.distributed->dram_page_size;
+  }
+  config_ = NormalizeBackendConfig(std::move(config_));
   // Metrics are only this process's job when it has no master.  With one, the
   // PoolClient below ships every series to that master, which already owns a
   // MetricsServer and merges them there — binding a second endpoint here would
@@ -2277,7 +2397,7 @@ StandaloneServer::StandaloneServer(UMBPConfig config, std::string address)
     }
   }
 
-  impl_ = std::make_unique<Impl>(config_, address_);
+  impl_ = std::make_unique<Impl>(config_, address_, std::move(tenant_dram_budgets));
 }
 
 StandaloneServer::~StandaloneServer() { Shutdown(); }
