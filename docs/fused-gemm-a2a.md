@@ -90,7 +90,8 @@ one whole GQA group per rank. `A` and `B` are `torch.float8_e4m3fn`, or
 ## 2. How it works
 
 The GEMM is `gemm_ar`'s 8-wave fp8 kernel, or with `quant="bf16"` the 8-wave
-bf16 kernel `gemm_ag` uses; only where C goes is different.
+bf16 kernel `gemm_ag` uses, or with `waves=4` a 4-wave bf16 kernel on the same
+tile (`kernels_fused_bf16_4w.py`); only where C goes is different.
 
 1. **Staging.** Tiles are 256 columns wide and `s` is a whole number of tiles,
    so each tile belongs to one destination. In bf16, `s` need only be whole
@@ -139,7 +140,7 @@ For this operator:
 
 | Requirement | Detail |
 |---|---|
-| GPU | gfx950 (MI355X). The GEMM is `gemm_ar`'s FlyDSL 8-wave fp8 kernel or the 8-wave bf16 one, both gfx950 only. |
+| GPU | gfx950 (MI355X). The GEMM is `gemm_ar`'s FlyDSL 8-wave fp8 kernel, the 8-wave bf16 one, or the 4-wave bf16 one, all gfx950 only. |
 | FlyDSL | `pip install 'amd_mori[flydsl]'`. `import mori.ops.gemm_a2a` works without it; importing `GemmA2AOp` raises `ModuleNotFoundError`. |
 | SDMA | MORI built with `BUILD_CCO_SDMA=ON` (the default), and `MORI_ENABLE_SDMA=1` set before the communicator is created. The constructor raises if the communicator has fewer SDMA queues than `sdma_queues`; `self_test()` checks that bytes actually move. |
 | Ranks | P from 2 to 8, all in one node (one LSA domain), one process per GPU. Set the device before constructing: the operator reads its CU count, which the tile, the chunks and the schedule depend on. |
@@ -165,6 +166,7 @@ can share one instance.
 | `k` | `int` | *(required)* | K, the hidden size. fp8: a multiple of 128, at least 256. bf16: a multiple of 64, at least 128. |
 | `m_max` | `int` | *(required)* | The largest per-rank M any call passes, at least 1. Rounded up to the M granule (128, or 256 for mxfp8). Sizes the window, which cannot grow. |
 | `quant` | `str` | `"ptpc"` | `"ptpc"`: fp32 per-token A scale and per-channel B scale. `"mxfp8"`: ue8m0 scales, 1x32 blocks for A and 32x32 for B; raises the M granule to 256. `"bf16"`: bf16 A and B as stored, no scales, a 256x256 tile, and a last row tile that may be partial (M in 128-row granules). |
+| `waves` | `int` | `8` | The GEMM's waves per block. `4`, with `quant="bf16"` only: a 4-wave mainloop on the same 256x256 tile, walk and chunks, which returns the same bytes. At MiniMax-H3's N and K, from M = 256 to 13696, its GEMM was 3.8-5.8% faster and the fused path 1.2-4.6% (README, "BF16 on four waves"). |
 | `mode` | `str` | `"fused"` | `"fused"`: puts posted from the GEMM epilogue, chunk by chunk. `"split"`: the GEMM, then one put per destination. Same window, same result. |
 | `sdma_queues` | `int` | `1` | SDMA queues per peer, at least 1. The first dev-comm on the communicator that asks for SDMA queues fixes the count, and the constructor raises if it has fewer. Leave it at 1 (section 8). |
 | `max_shapes` | `int` | `8` | How many distinct padded M values the instance serves, at least 1. Each takes a counter set and a tile-order table in the window; `self_test()` takes one for `m_max`. Pass the same value to `window_bytes_for`. |
@@ -287,6 +289,7 @@ constructor arguments are kept under their own names.
 | N | fp8: a multiple of `P * 256` (2048 at P=8); bf16: a multiple of `P * 128`, `N/P` at least 256 | `ValueError`: `n=... must be a multiple of world_size*256=...` (bf16: `world_size*128=... and give each destination at least 256 columns`) |
 | K | fp8: a multiple of 128, at least 256; bf16: a multiple of 64, at least 128 | `ValueError`: `k=... must be a multiple of 128` (64), or `k=... is below the minimum 256` (128) |
 | `quant`, `mode`, `chunk_rule`, `ctr_order`, `schedule` | `ptpc`, `mxfp8` or `bf16`; `fused` or `split`; `waves` or `even`; `monotonic` or `acq_rel`; `auto`, `rotated` or `boundary` | `ValueError`: `... is not one of ...` |
+| `waves` | 8 or 4; 4 with `quant="bf16"` only, and A (`m_max` rows, in 256-row tiles) and B under 2^31 elements each | `ValueError`: `waves=... is not one of (8, 4)`, `waves=4 is the bf16 GEMM's; quant=... runs 8 waves`, or `waves=4 addresses A and B with 32-bit offsets: ...` |
 | `m_max`, `sdma_queues`, `max_shapes`, `chunks` | at least 1 (`chunks` may be `None`) | `ValueError`: `... must be >= 1` |
 | SDMA queues on the communicator | at least `sdma_queues` | `RuntimeError`: `GemmA2AOp needs 1 SDMA queue(s) per peer but the communicator has 0: build mori with BUILD_CCO_SDMA=ON, set MORI_ENABLE_SDMA=1, ...` |
 | VMM reservation | holds the window | `RuntimeError`: `ccoMemAlloc failed`, with `slot exhausted` in the log |
@@ -463,9 +466,10 @@ pytest tests/python/cco/test_gemm_a2a_op.py   # GemmA2AOp on 8 ranks
 
 `test_gemm_a2a_op.py` needs 8 GPUs and FlyDSL, and skips without them. It runs
 `self_test()`; both modes in each quantisation at two M values, eager and
-through a CUDA graph (bf16 with a ragged shard and a partial row tile); on the
-fused path, even chunks with the `acq_rel` counter, the boundary schedule, a
-`chunks=` above 16 and bf16 in several chunks; the receive-reuse race (with
+through a CUDA graph (bf16 with a ragged shard and a partial row tile, on 8 and
+4 waves); on the fused path, even chunks with the `acq_rel` counter, the
+boundary schedule, a `chunks=` above 16 and bf16 in several chunks (on 8 and 4
+waves, and the boundary schedule on 4); the receive-reuse race (with
 `war_credit=False` as the negative control); and the constructor's refusals.
 Each runs through `tests/python/cco/gemm_a2a_op_worker.py` under
 `torch.distributed.run`. CI runs both files from `/tmp` with absolute paths, so
@@ -480,8 +484,10 @@ operator's fp8 tile rule; in bf16 pass `--block-m 256`, the operator's tile.
 `--mode` is `gemm-only`, `gemm-staging`, `split-sdma`, `split-rccl`,
 `fused-sdma` or `gemm-to-window`; other flags include `--quant`,
 `--chunk-plan`, `--ctr-order`, `--timing {sync,b2b,stream}`, `--timeline PATH`
-and `--no-war-credit`. The transfer modes check what arrived from every source
-against a host reference; each run prints one `RESULT_JSON` line.
+and `--no-war-credit`; `--waves 4` runs the 4-wave bf16 GEMM (`--quant bf16`;
+its tile, 256x256, is what `--block-m 0` picks). The transfer modes check what
+arrived from every source against a host reference; each run prints one
+`RESULT_JSON` line.
 `sweep_inproc.py` runs a whole table in one process and skips rows its `--out`
 already holds, so a stopped sweep resumes.
 

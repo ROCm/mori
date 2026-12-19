@@ -29,7 +29,9 @@ the shape a QKV projection under Ulysses sequence parallelism needs.
 (``kernels_fused.py``), or ``bf16``, plain bf16 operands and no scales
 (``kernels_fused_bf16.py``, always 256x256 tiles). bf16 also takes a shard that
 is not whole 256-wide tiles (MiniMax-H3's 2688 columns) and an ``M`` that is not
-whole row tiles, in 128-row granules.
+whole row tiles, in 128-row granules. ``waves=4`` runs bf16 on the 4-wave GEMM
+(``kernels_fused_bf16_4w.py``), which returns the same bytes faster at
+MiniMax-H3's shapes (README, "BF16 on four waves").
 
 Two modes, both over the copy engines:
 
@@ -72,6 +74,7 @@ from ..gemm_ar._gemm_a16w16_8wave import BLOCK_K as BF16_BLOCK_K
 from ..gemm_ar.op import MIN_K, FP8_DTYPES, _flatten_mxfp8_a_scale
 from .kernels_fused import BLOCK_K, compile_fused_gemm_a2a
 from .kernels_fused_bf16 import compile_bf16_gemm_a2a
+from .kernels_fused_bf16_4w import compile_bf16_gemm_a2a_4w
 from .kernels_sdma import build_sdma_phases
 from .layout import (
     BLOCK_N_NARROW,
@@ -97,6 +100,8 @@ QUANTS = ("ptpc", "mxfp8", "bf16")
 #: The bf16 GEMM's tile, at every M: 256x256 runs at hipBLASLt's speed and the
 #: 128-wide tiles do not (README, "BF16").
 BF16_BLOCK_M = LARGE_BLOCK_M
+#: The GEMM's waves per block: 8, or for bf16 4 (``kernels_fused_bf16_4w``).
+WAVES = (8, 4)
 MODES = ("fused", "split")
 #: How the fused path chunks a destination's slab when ``chunks`` is not given:
 #: one chunk per GEMM wave, or ``default_chunks``' even split (the rule before
@@ -143,6 +148,7 @@ class GemmA2AOp:
         k: int,
         m_max: int,
         quant: str = "ptpc",
+        waves: int = 8,
         mode: str = "fused",
         sdma_queues: int = 1,
         max_shapes: int = 8,
@@ -167,6 +173,12 @@ class GemmA2AOp:
         capture cannot record: when that call is captured, ``"auto"`` keeps the
         kernel's own order for the M (with a warning), ``"boundary"`` raises.
 
+        ``waves=4`` takes the bf16 GEMM's 4-wave mainloop
+        (``kernels_fused_bf16_4w``): the same tile, walk, chunks and bytes as
+        the 8-wave one, faster at MiniMax-H3's shapes. fp8 runs 8 waves only.
+        Its offsets are 32-bit: A (``m_max`` rows, in whole row tiles) and B
+        under 2^31 elements each.
+
         ``war_credit=False`` drops the recv-reuse credit. It exists only so
         the race test can show the credit is what keeps it from failing."""
         self._closed = True  # a failed constructor leaves close() a no-op
@@ -177,6 +189,12 @@ class GemmA2AOp:
 
         if quant not in QUANTS:
             raise ValueError(f"quant={quant!r} is not one of {QUANTS}")
+        if waves not in WAVES:
+            raise ValueError(f"waves={waves!r} is not one of {WAVES}")
+        if waves != 8 and quant != "bf16":
+            raise ValueError(
+                f"waves={waves} is the bf16 GEMM's; quant={quant!r} runs 8 waves"
+            )
         if mode not in MODES:
             raise ValueError(f"mode={mode!r} is not one of {MODES}")
         if m_max < 1 or sdma_queues < 1 or max_shapes < 1:
@@ -210,6 +228,7 @@ class GemmA2AOp:
         self.world_size = comm.nranks
         self.n, self.k = n, k
         self.quant, self.mode = quant, mode
+        self.waves = waves
         self.sdma_queues = sdma_queues
         self.max_shapes = max_shapes
         self.chunks = chunks
@@ -245,6 +264,16 @@ class GemmA2AOp:
                 f"{self.world_size * DEFAULT_BLOCK_N}: each destination's shard is whole "
                 f"{DEFAULT_BLOCK_N}-wide tiles of the fp8 GEMM"
             )
+        # The 4-wave GEMM's row offsets and buffer sizes are 32-bit: A, up to
+        # its last row tile, and B each under 2^31 elements (4 GiB).
+        if waves == 4:
+            a_elems = -(-self.m_max // BF16_BLOCK_M) * BF16_BLOCK_M * k
+            if max(a_elems, n * k) >= 1 << 31:
+                raise ValueError(
+                    f"waves=4 addresses A and B with 32-bit offsets: A's {a_elems} "
+                    f"elements (m_max={self.m_max} in {BF16_BLOCK_M}-row tiles) and "
+                    f"B's {n * k} must each be below 2^31"
+                )
         self._nbp = _n_blocks_per_peer(n, self.world_size)
         self._sched_capacity = _sched_capacity(self.m_max, n, self.world_size)
         cap = self._cfg(self.m_max, slot=0)
@@ -507,7 +536,9 @@ class GemmA2AOp:
             ctr_order=self.ctr_order,
             sched_off=cfg.sched_off if order is not None else 0,
         )
-        if self.quant == "bf16":
+        if self.quant == "bf16" and self.waves == 4:
+            gemm = compile_bf16_gemm_a2a_4w(cfg, self.rank, **common)
+        elif self.quant == "bf16":
             gemm = compile_bf16_gemm_a2a(cfg, self.rank, **common)
         else:
             gemm = compile_fused_gemm_a2a(cfg, self.rank, quant=self.quant, **common)
