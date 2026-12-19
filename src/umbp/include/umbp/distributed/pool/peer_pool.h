@@ -394,7 +394,7 @@ class PeerPool {
   bool TransitionQueued(const std::string& key);  // queued or running
   // True for an inline promotion or a job still bound to its original placement.
   bool TransitionCurrent(const TransitionJob& job);
-  // Invalidate pending work before removing or replacing a key. Requires operation_mutex_.
+  // Invalidate pending work before removing a key. Requires operation_mutex_.
   void UnbindTransitionLocked(const std::string& key);
   void TransitionWorkerLoop();
   void StopTransitionWorker();

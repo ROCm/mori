@@ -1240,23 +1240,23 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
         if (backend_results[i].success) {
           const auto [entry, fresh] = placements_.try_emplace(request.key);
           PoolPlacedKey& placed = *entry;
-          // A prior job under this name belongs to the replaced object.
-          if (!fresh) {
-            UnbindTransitionLocked(request.key);
-            if (placed.second.record == 0) rules_.OnPlainLeft(request.key);
-          }
+          // The name is reserved from its allocation, which leaves no entry
+          // without a copy, to here.  An entry met here is of this object: a
+          // read placed it once the medium had published it, and it may have
+          // been sent on since.  It stays where it is, with the job bound to it.
+          const uint32_t placed_on = fresh ? backend_id : placed.second.backend_id;
           TouchLocked(request.key);
           const PoolRules::ClassId cls = reserved ? pending->second.cls : PoolRules::ClassId{};
           // The class comes with this put; a record an earlier object of the
           // name left behind goes either way.
           if (cls || placed.second.record != 0) {
-            auto* stored_on = backends_->Get(backend_id);
+            auto* stored_on = backends_->Get(placed_on);
             rules_.OnStored(
-                &placed, cls, backend_id,
+                &placed, cls, placed_on,
                 stored_on == nullptr ? TierType::UNKNOWN : stored_on->Tier(),
                 CapacityBytes(stored_on, request.key, backend_results[i].bytes_committed));
           }
-          placed.second.backend_id = backend_id;
+          placed.second.backend_id = placed_on;
         }
       }
       if (unconfirmed.count(indices[i]) == 0 && reserved) pending_keys_.erase(pending);
@@ -1767,9 +1767,10 @@ PoolPlacements::iterator PeerPool::PlaceLocked(const std::string& key, uint32_t 
 }
 
 void PeerPool::ForgetLocked(PoolPlacements::iterator placement) {
-  // OnDropped clears class records. Unclassified keys are tracked by name.
+  // OnDropped clears class records.  A key sent on with no class is tracked by
+  // name, and stays so when its put's commit brings the class afterwards.
   UnbindTransitionLocked(placement->first);
-  if (placement->second.record == 0) rules_.OnPlainLeft(placement->first);
+  rules_.OnPlainLeft(placement->first);
   rules_.OnDropped(&*placement);
   placements_.erase(placement);
 }
