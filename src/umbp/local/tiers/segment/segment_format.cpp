@@ -21,6 +21,7 @@
 // SOFTWARE.
 #include "umbp/local/tiers/segment/segment_format.h"
 
+#include <charconv>
 #include <cstring>
 #include <string>
 
@@ -99,6 +100,17 @@ uint32_t ComputeRecordCrc32(const std::string& key, const void* value, size_t va
 
 std::string BuildFileName(uint64_t segment_id) {
   return "segment_" + std::to_string(segment_id) + ".log";
+}
+
+bool ParseFileName(const std::string& name, uint64_t* segment_id) {
+  if (name.rfind("segment_", 0) != 0) return false;
+  if (name.size() <= 12 || name.substr(name.size() - 4) != ".log") return false;
+  const std::string id_s = name.substr(8, name.size() - 12);
+  uint64_t sid = 0;
+  auto [ptr, ec] = std::from_chars(id_s.data(), id_s.data() + id_s.size(), sid);
+  if (ec != std::errc{} || ptr != id_s.data() + id_s.size()) return false;
+  *segment_id = sid;
+  return true;
 }
 
 }  // namespace mori::umbp::segment

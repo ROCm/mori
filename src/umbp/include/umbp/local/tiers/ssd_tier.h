@@ -53,9 +53,18 @@ namespace mori::umbp {
 //     first (see segment::Index::EvictionOrder);
 //   * a segment is deleted as soon as it is sealed, empty and has no read or
 //     write in flight on its fd.
+//
+// One process at a time uses a directory: the tier holds a lock file in it for
+// its whole life, and a second tier on the same directory fails to construct.
+// A child that fork() makes closes the lock file, so it does not hold the lock.
+// Thus a process that calls fork() without exec() and then ends the parent
+// loses the lock.  Neither process holds it.
 class SSDTier : public TierBackend {
  public:
-  SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config);
+  // discard_existing unlinks the segments that a previous process left, without
+  // scanning them.  Use it when the caller would discard them anyway.
+  SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config,
+          bool discard_existing = false);
   ~SSDTier() override;
 
   SSDTier(const SSDTier&) = delete;
@@ -103,6 +112,14 @@ class SSDTier : public TierBackend {
                           std::chrono::milliseconds grace) override;
 
   TierSpaceStats SpaceStats() const override;
+  // How long a new tier waits for the directory lock (default 10 s).  For tests.
+  static void SetDirLockWaitForTest(std::chrono::milliseconds wait);
+  // Runs each time a tier releases its directory lock, after the release.  For
+  // tests: a fork() in the hook is a fork() by another thread at that time.
+  static void SetDirLockReleaseHookForTest(void (*hook)());
+  // Replaces flock() in the lock of the directory.  nullptr sets flock() again.
+  // For tests: they make the lock fail as a filesystem without flock does.
+  static void SetDirLockFlockForTest(int (*flock_fn)(int fd, int operation));
   // Segment size in effect: ssd.segment_size_bytes, capped for a small tier.
   uint64_t segment_size() const { return segment_size_; }
   std::optional<RecordLocation> LocateRecord(const std::string& key) override;
@@ -161,6 +178,10 @@ class SSDTier : public TierBackend {
   // Closes parked fds whose grace has run out (all of them when `all`).
   void SweepGraveyard(bool all, bool run_hook = true) const;
 
+  // Startup: take the directory lock, or throw if another tier holds it.
+  void LockDir();
+  // Startup: unlink every segment file in the directory, without a scan.
+  void UnlinkSegmentFiles();
   // Startup: index every committed record already in the directory.
   bool ScanDiskLocked();
   // Startup repair: truncate each segment to the last record the scanner could
@@ -185,6 +206,15 @@ class SSDTier : public TierBackend {
   int TierThreads() const;
 
   std::string dir_;
+  // Closes the lock file last, after every member declared below it.  A member,
+  // not a plain fd, so that a constructor that throws still releases the lock.
+  struct DirLock {
+    int fd = -1;
+    DirLock() = default;
+    DirLock(const DirLock&) = delete;
+    DirLock& operator=(const DirLock&) = delete;
+    ~DirLock();
+  } dir_lock_;
   size_t capacity_;
   UMBPSsdConfig ssd_config_;
   bool direct_io_ = false;

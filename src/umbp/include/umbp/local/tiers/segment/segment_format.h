@@ -90,5 +90,7 @@ constexpr uint64_t RecordBytes(size_t key_len, size_t value_size) {
 uint32_t CrcUpdate(const void* data, size_t size, uint32_t crc = 0xFFFFFFFFu);
 uint32_t ComputeRecordCrc32(const std::string& key, const void* value, size_t value_size);
 std::string BuildFileName(uint64_t segment_id);
+// Inverse of BuildFileName: true, with *segment_id set, only for a segment file name.
+bool ParseFileName(const std::string& name, uint64_t* segment_id);
 
 }  // namespace mori::umbp::segment
