@@ -177,6 +177,8 @@ AREAS = [
         r"^(src|include/mori|python/mori)/cco/|^python/mori/ir/triton/cco/",
     ),
     ("umbp", {"umbp"}, r"(^|/|_)umbp(/|_|\.|$)"),
+    # The M2N planner is host-only; only the build job's planner step builds it.
+    ("m2n", {"build"}, r"^(src|tests/cpp)/m2n/"),
     (
         "kiwi",
         {"kiwi"},

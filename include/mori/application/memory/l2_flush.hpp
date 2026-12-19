@@ -54,5 +54,11 @@ bool FlushL2BeforeRelease(const std::vector<hipMemGenericAllocationHandle_t>& ha
 // is freed: waits for the device, then flushes it the same way.
 bool FlushL2BeforeFree(int device);
 
+// Unconditional: waits for `device`, then writes back and invalidates its whole L2 as above,
+// whatever MORI_FLUSH_L2_ON_UNCACHED_FREE says. For callers that free uncached memory in their
+// normal lifecycle (M2N's detach frees its cco window), where a stale line would otherwise
+// be written over the next allocation. A no-op off gfx942/gfx950. Returns true if it flushed.
+bool FlushL2Now(int device);
+
 }  // namespace application
 }  // namespace mori
