@@ -170,8 +170,8 @@ win. Set them before constructing the config — they are read once, there.
 | `UMBP_SPDK_PROXY_DATA_PER_CHANNEL_MB` (alias `UMBP_SPDK_PROXY_DATA_MB`) | `32` | MB of SHM data region per channel. |
 | `UMBP_SPDK_PROXY_BIN` | (auto) | Path to the `spdk_proxy` binary. The Python `mori.umbp` package auto-fills this from the packaged binary. |
 | `UMBP_SPDK_PROXY_AUTO_START` | `1` | Auto-spawn the proxy daemon if not already running. |
-| `UMBP_SPDK_PROXY_ALLOW_BORROW` | `0` | Allow tenants to borrow capacity from the shared pool. |
-| `UMBP_SPDK_PROXY_RESERVED_SHARED_BYTES` | `0` | Reserved shared bytes that cannot be borrowed. |
+| `UMBP_SPDK_PROXY_ALLOW_BORROW` | `0` | Accepted for compatibility. The proxy warns on nonzero values and enforces tenant quotas without borrowing. |
+| `UMBP_SPDK_PROXY_RESERVED_SHARED_BYTES` | `0` | Bytes excluded from the capacity available to tenants. |
 
 ---
 

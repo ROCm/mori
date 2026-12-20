@@ -1215,7 +1215,11 @@ int main(int argc, char** argv) {
   bool write_back = getenv_int("UMBP_SPDK_PROXY_WRITE_BACK", 0) != 0;
   int idle_exit_timeout_ms = getenv_int("UMBP_SPDK_PROXY_IDLE_EXIT_TIMEOUT_MS", 30000);
   size_t default_tenant_quota_bytes = getenv_size("UMBP_SPDK_PROXY_DEFAULT_TENANT_QUOTA_BYTES", 0);
-  bool allow_borrow = getenv_int("UMBP_SPDK_PROXY_ALLOW_BORROW", 0) != 0;
+  if (getenv_int("UMBP_SPDK_PROXY_ALLOW_BORROW", 0) != 0) {
+    MORI_UMBP_WARN(
+        "spdk_proxy: ignoring UMBP_SPDK_PROXY_ALLOW_BORROW because tenant borrowing "
+        "is unsupported");
+  }
   size_t reserved_shared_bytes = getenv_size("UMBP_SPDK_PROXY_RESERVED_SHARED_BYTES", 0);
   uint64_t tenant_grace_ms =
       static_cast<uint64_t>(getenv_int("UMBP_SPDK_PROXY_TENANT_GRACE_MS", 30000));
@@ -1324,10 +1328,10 @@ int main(int argc, char** argv) {
   MORI_UMBP_INFO(
       "spdk_proxy: READY — capacity={}MB usable={}MB ring={}MB "
       "channels={} tenants={} data_region={}MB/channel idle_exit={}ms "
-      "borrow={} write_back={}",
+      "write_back={}",
       service_capacity / (1024 * 1024), tenants.usable_capacity_bytes() / (1024 * 1024), ring_mb,
       max_channels, max_tenants, data_per_channel_mb, idle_exit_timeout_ms,
-      allow_borrow ? "ON" : "OFF", write_back ? "ON" : "OFF");
+      write_back ? "ON" : "OFF");
   fflush(stdout);
 
   PollLoop(shm, tenants, channel_dma, write_back, idle_exit_timeout_ms);
