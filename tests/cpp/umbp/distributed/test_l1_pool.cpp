@@ -1603,6 +1603,23 @@ TEST_F(L1StoreTest, LoadAndRemoveKeepsTheMarkOfAKeyTheStoreKeeps) {
   EXPECT_EQ(manager->Fetch("p0", {"a"}).slots.size(), 1u);
 }
 
+// Without a write at eviction a block the store gave up would never come back:
+// the switch is ignored, and the store keeps what a pool loads.
+TEST_F(L1StoreTest, LoadAndRemoveIsIgnoredWhenEvictionCannotWrite) {
+  remove_on_load = true;
+  BringWriteThrough(/*ahead=*/0.0, /*write_at_eviction=*/false);
+  Cache(0, {"a"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_EQ(store->remove_calls, 0);
+  EvictAll(1);
+  FetchResult back = manager->Fetch("p0", {"a"});
+  ASSERT_EQ(back.slots.size(), 1u);
+  EXPECT_TRUE(Holds(0, back.slots[0], 1));
+}
+
 TEST_F(L1StoreTest, WithoutLoadAndRemoveTheStoreIsNeverAskedToGiveAKeyUp) {
   Bring();
   Cache(0, {"a"}, 1);

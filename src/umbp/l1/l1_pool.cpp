@@ -612,6 +612,12 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
     stopping_ = false;
     store_worker_ = std::thread(&PoolManager::StoreWorker, this);
   }
+  if (store_options_.remove_on_load && !store_options_.write_at_eviction) {
+    MORI_UMBP_WARN(
+        "[L1Pool] load and remove is off: with UMBP_L1_DRAM_WRITE_AT_EVICTION=0 a block the store "
+        "gave up would not be written again");
+    store_options_.remove_on_load = false;
+  }
   if (store_options_.remove_on_load) {
     MORI_UMBP_INFO(
         "[L1Pool] load and remove: the store gives up a block {} ms after a pool has loaded it "
@@ -1652,17 +1658,14 @@ void PoolManager::RemoveWorker() {
                                                    static_cast<uint8_t>(item.tries + 1)});
         } else {
           ++removes_skipped_;
-          ++removes_gone_;
         }
         continue;
       }
       // Being written or dropped right now: left to that.
       if (entry->second.writing || entry->second.dropping != 0) {
         ++removes_skipped_;
-        ++removes_busy_;
         continue;
       }
-      if (!entry->second.stored) ++removes_unmarked_;  // an engine's load: published as unwritten
       const Holder& holder = entry->second[entry->second.size() - 1];
       ++holder.pool->slots[holder.slot].pins;
       ++holder.pool->busy;
@@ -1708,16 +1711,6 @@ void PoolManager::RemoveWorker() {
     }
     idle_.notify_all();
     if (unstored) store_wake_.notify_one();
-    ++remove_calls_;
-    removes_asked_ += keys.size();
-    if (remove_calls_ <= 40 || remove_calls_ % 200 == 0) {
-      MORI_UMBP_INFO(
-          "[L1Pool] load and remove call {}: asked {} keys, the store freed {} (answer size {}); "
-          "totals asked={} freed={} kept={} skipped={} (gone={} unmarked={} busy={}) waiting={}",
-          remove_calls_, keys.size(), removes_done_ - before, removed.size(), removes_asked_,
-          removes_done_, removes_kept_, removes_skipped_, removes_gone_, removes_unmarked_,
-          removes_busy_, pending_removes_.size());
-    }
     if (removes_done_ / kRemoveLogEvery != before / kRemoveLogEvery) {
       MORI_UMBP_INFO(
           "[L1Pool] load and remove: the store gave up {} loaded keys, kept {}, {} were no longer "
@@ -1725,6 +1718,10 @@ void PoolManager::RemoveWorker() {
           removes_done_, removes_kept_, removes_skipped_, pending_removes_.size());
     }
   }
+  MORI_UMBP_INFO(
+      "[L1Pool] load and remove, at stop: the store gave up {} loaded keys, kept {}, {} were no "
+      "longer held or were in flight; {} waiting",
+      removes_done_, removes_kept_, removes_skipped_, pending_removes_.size());
 }
 
 void PoolManager::StoreWorker() {

@@ -1038,12 +1038,7 @@ class PoolManager {
   std::shared_ptr<std::atomic<bool>> remove_alive_ = std::make_shared<std::atomic<bool>>(true);
   uint64_t removes_done_ = 0;  // the store freed its copy; the block is written again at eviction
   uint64_t removes_kept_ = 0;  // the store kept it (leased, in flight): it stays marked stored
-  uint64_t removes_skipped_ = 0;   // no pool held it any more, or it was being written or dropped
-  uint64_t remove_calls_ = 0;      // store calls made
-  uint64_t removes_asked_ = 0;     // keys those calls named
-  uint64_t removes_gone_ = 0;      // skipped: no pool held the key any more
-  uint64_t removes_unmarked_ = 0;  // skipped: no longer marked stored
-  uint64_t removes_busy_ = 0;      // skipped: being written or dropped
+  uint64_t removes_skipped_ = 0;  // no pool held it any more, or it was being written or dropped
   void RemoveWorker();
   // The writer ahead's sweep over the pools, the pool it walked last, and
   // when it may walk again: it leaves the lock alone nine tenths of the time.

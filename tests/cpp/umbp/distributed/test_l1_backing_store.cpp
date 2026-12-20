@@ -578,7 +578,6 @@ TEST_F(L1BackingStoreTest, WithTheSwitchOffAFullStoreGoesByItsOwnOrderAlone) {
   EXPECT_TRUE(manager->Fetch("r0", {"c"}).slots.empty()) << "gone for good";
 }
 
-// Clearing the store is told to the pools too: what they hold is written again.
 // UMBP_L1_DRAM_LOAD_REMOVE=1 against the real store: the copy it served is given
 // up once its read lease is over (the first try, made at once here, finds the
 // lease and is repeated), and the block is written again when r1 lets it go.
@@ -612,6 +611,7 @@ TEST_F(L1BackingStoreTest, LoadAndRemoveFreesTheStoresCopyOnceItsReadLeaseIsOver
   EXPECT_TRUE(Holds(0, back.slots[1], 2));
 }
 
+// Clearing the store is told to the pools too: what they hold is written again.
 TEST_F(L1BackingStoreTest, AClearedStoreIsToldToThePools) {
   BringEvicting(l1::BackingStoreOptions{});
   Cache(0, {"a"}, 5);

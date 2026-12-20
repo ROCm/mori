@@ -6022,16 +6022,7 @@ std::vector<bool> PoolClient::BatchDiscard(const std::vector<std::string>& keys)
       missed.push_back(i);
     }
   }
-  static std::atomic<uint64_t> discard_calls{0};
-  const uint64_t call = ++discard_calls;
-  const bool say = call <= 40 || call % 200 == 0;
-  if (master_client_ == nullptr || missed.empty()) {
-    if (say) {
-      MORI_UMBP_INFO("[PoolClient] BatchDiscard call {}: {} keys, {} freed here, {} not", call,
-                     keys.size(), keys.size() - missed.size(), missed.size());
-    }
-    return gone;
-  }
+  if (master_client_ == nullptr || missed.empty()) return gone;
 
   // The rest may sit on another node: ask the master where, then that node.
   std::vector<std::string> route_keys;
@@ -6040,19 +6031,8 @@ std::vector<bool> PoolClient::BatchDiscard(const std::vector<std::string>& keys)
   std::unordered_set<std::string> excludes{config_.master_config.node_id};
   std::vector<std::optional<RouteGetResult>> routes;
   auto status = master_client_->BatchRouteGet(route_keys, excludes, &routes);
-  if (!status.ok()) {
-    if (say) {
-      MORI_UMBP_INFO(
-          "[PoolClient] BatchDiscard call {}: {} keys, {} freed here; routing the other "
-          "{} failed: {}",
-          call, keys.size(), keys.size() - missed.size(), missed.size(), status.error_message());
-    }
-    return gone;
-  }
+  if (!status.ok()) return gone;
   routes.resize(route_keys.size());
-  size_t routed = 0;
-  size_t remote_freed = 0;
-  size_t remote_failed_calls = 0;
   struct Target {
     std::string peer_address;
     std::vector<size_t> indices;  // into `keys`
@@ -6063,7 +6043,6 @@ std::vector<bool> PoolClient::BatchDiscard(const std::vector<std::string>& keys)
     Target& target = by_node[routes[j]->node_id];
     target.peer_address = routes[j]->peer_address;
     target.indices.push_back(missed[j]);
-    ++routed;
   }
   for (auto& [node_id, target] : by_node) {
     PeerConnection& peer = GetOrConnectPeer(node_id, target.peer_address);
@@ -6075,25 +6054,12 @@ std::vector<bool> PoolClient::BatchDiscard(const std::vector<std::string>& keys)
     ::umbp::EvictKeyResponse response;
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
-    const grpc::Status evicted = stub->EvictKey(&ctx, request, &response);
-    if (!evicted.ok()) {
-      ++remote_failed_calls;
-      continue;
-    }
+    if (!stub->EvictKey(&ctx, request, &response).ok()) continue;
     for (int j = 0; j < response.evicted_size() && j < static_cast<int>(target.indices.size());
          ++j) {
-      if (response.evicted(j).bytes_freed() > 0) {
+      if (response.evicted(j).bytes_freed() > 0)
         gone[target.indices[static_cast<size_t>(j)]] = true;
-        ++remote_freed;
-      }
     }
-  }
-  if (say) {
-    MORI_UMBP_INFO(
-        "[PoolClient] BatchDiscard call {}: {} keys, {} freed here, {} not; of those {} are on "
-        "{} other node(s), {} freed there ({} peer calls failed)",
-        call, keys.size(), keys.size() - missed.size(), missed.size(), routed, by_node.size(),
-        remote_freed, remote_failed_calls);
   }
   return gone;
 }
