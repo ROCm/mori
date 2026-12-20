@@ -94,7 +94,8 @@ uintptr_t HeapVAManager::Allocate(size_t size, size_t alignment) {
       size_t nextBoundary = startBoundary + granularity_;
       uintptr_t nextBoundaryAddr = baseAddr_ + nextBoundary;
 
-      if (allocEnd > nextBoundaryAddr) {
+      // A start already on a boundary has nothing to skip.
+      if (relativeOffset != startBoundary && allocEnd > nextBoundaryAddr) {
         MORI_APP_TRACE(
             "HeapVAManager::Allocate: allocation would cross granularity boundary "
             "at relative offset 0x{:x}, skipping to next boundary at 0x{:x}",

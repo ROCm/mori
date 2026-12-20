@@ -229,6 +229,22 @@ def _ipc_export_frees_memory():
     return before - torch.cuda.mem_get_info()[0] < size // 2
 
 
+def _settled_free_memory():
+    """Free device memory once it stops rising: some kernels return a freed VMM chunk a few ms
+    after hipMemRelease."""
+    import time
+
+    best = torch.cuda.mem_get_info()[0]
+    deadline = time.monotonic() + 2.0
+    quiet_until = time.monotonic() + 0.2
+    while time.monotonic() < min(deadline, quiet_until):
+        time.sleep(0.02)
+        free = torch.cuda.mem_get_info()[0]
+        if free > best:
+            best, quiet_until = free, time.monotonic() + 0.2
+    return best
+
+
 def _checks_free_memory(rank, mode):
     if mode == "vmm_heap" or _ipc_export_frees_memory():
         return True
@@ -264,7 +280,7 @@ def _test_finalize_with_live_allocations(rank, world_size, port, mode, sdma):
             assert torch.ones(1024, device="cuda").sum().item() == 1024
             torch.distributed.barrier()
             torch.cuda.synchronize()
-            free.append(torch.cuda.mem_get_info()[0])
+            free.append(_settled_free_memory())
         # Every rank freed its allocations and closed its mappings of the peers' memory.
         assert not check_free or abs(free[1] - free[0]) < (
             256 << 20
@@ -315,7 +331,7 @@ def _test_register_shmem_buffer(rank, world_size, port, mode):
             assert torch.ones(1024, device="cuda").sum().item() == 1024
             torch.distributed.barrier()
             torch.cuda.synchronize()
-            free.append(torch.cuda.mem_get_info()[0])
+            free.append(_settled_free_memory())
         del ag
         assert _hip_last_error() == "hipSuccess"
         assert not check_free or abs(free[1] - free[0]) < (
@@ -458,8 +474,7 @@ def test_finalize_with_live_allocations(world_size, mode, sdma):
     )
 
 
-# Not vmm_heap: AllgatherSdma moves data with SDMA, and VMM heap objects carry no SDMA resources.
-@pytest.mark.parametrize("mode", ("static_heap", "isolation"))
+@pytest.mark.parametrize("mode", ("static_heap", "vmm_heap", "isolation"))
 @pytest.mark.parametrize("world_size", (2, 8))
 def test_register_shmem_buffer(world_size, mode):
     """Symmetric registration of a shmem_malloc'd buffer (AllgatherSdma's own buffers)"""

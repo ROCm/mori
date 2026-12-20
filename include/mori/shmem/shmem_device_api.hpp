@@ -163,10 +163,9 @@ inline __device__ uint64_t ShmemPtrP2p(const uint64_t destPtr, const int myPe, i
   size_t offset = localAddrInt - globalGpuStates->heapBaseAddr;
 
   application::SymmMemObj* heapObj = globalGpuStates->heapObj;
-  // Use p2pPeerPtrs directly - returns 0 for non-P2P peers
-  uint64_t raddr = heapObj->p2pPeerPtrs[destPe] + offset;
-
-  return raddr;
+  // p2pPeerPtrs is 0 for peers without a P2P mapping
+  uint64_t base = heapObj->p2pPeerPtrs[destPe];
+  return base == 0 ? 0 : base + offset;
 }
 
 // Overload that gets myPe from globalGpuStates
@@ -183,11 +182,9 @@ inline __device__ uint64_t ShmemPtrP2p(const application::SymmMemObjPtr& memObjP
     return reinterpret_cast<uintptr_t>(memObjPtr->localPtr) + offset;
   }
 
-  // Use p2pPeerPtrs directly - returns 0 for non-P2P peers
-  // operator-> automatically returns gpu pointer in device code
-  uint64_t raddr = memObjPtr->p2pPeerPtrs[destPe] + offset;
-
-  return raddr;
+  // p2pPeerPtrs is 0 for peers without a P2P mapping
+  uint64_t base = memObjPtr->p2pPeerPtrs[destPe];
+  return base == 0 ? 0 : base + offset;
 }
 
 // Overload that takes SymmMemObjPtr with offset and gets myPe from globalGpuStates

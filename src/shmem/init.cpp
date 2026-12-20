@@ -316,6 +316,7 @@ static bool TryInitializeVMMHeap(ShmemStates* states, application::HeapType heap
     // Store VMM heap metadata
     states->memoryStates->useVMMHeap = true;
     states->memoryStates->vmmHeapInitialized = true;
+    vmmHeapSize = states->memoryStates->symmMemMgr->GetVMMHeapSize();
     states->memoryStates->vmmHeapVirtualSize = vmmHeapSize;
     states->memoryStates->vmmHeapChunkSize = states->memoryStates->symmMemMgr->GetVMMChunkSize();
     states->memoryStates->vmmHeapObj = states->memoryStates->symmMemMgr->GetVMMHeapObj();
@@ -349,8 +350,9 @@ void MemoryStatesInit(ShmemStates* states) {
   states->memoryStates = new MemoryStates();
   states->memoryStates->symmMemMgr =
       new application::SymmMemManager(*states->bootStates->bootNet, *context);
-  states->memoryStates->mrMgr =
-      new application::RdmaMemoryRegionManager(*context->GetRdmaDeviceContext());
+  // No RDMA device, no memory regions: P2P and SDMA address peers without them.
+  if (application::RdmaDeviceContext* rdma = context->GetRdmaDeviceContext())
+    states->memoryStates->mrMgr = new application::RdmaMemoryRegionManager(*rdma);
 
   // Handle Isolation mode (no heap allocation needed)
   if (states->mode == ShmemMode::Isolation) {
