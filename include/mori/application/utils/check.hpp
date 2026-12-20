@@ -77,6 +77,15 @@ namespace application {
     }                                                                      \
   } while (0)
 
+// Resets HIP's last error on scope exit unless ok is set, so a call that fails does not
+// leave its HIP error for the caller's next launch to report.
+struct ResetHipErrorOnFailure {
+  bool ok = false;
+  ~ResetHipErrorOnFailure() {
+    if (!ok) (void)hipGetLastError();
+  }
+};
+
 // Bootstrap-only helper: this macro terminates the process and should not be
 // used in per-connection or per-transfer runtime paths.
 #define SYSCALL_RETURN_ZERO(stmt)                                                               \

@@ -975,6 +975,7 @@ static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
     *outPtr = nullptr;
     return 0;
   }
+  application::ResetHipErrorOnFailure hipErrorReset;
 
   hipMemAllocationProp allocProp = {};
   allocProp.type = allocType;
@@ -999,7 +1000,6 @@ static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
                                                     hipMemAllocationGranularityRecommended);
     if (err != hipSuccess || granularity == 0) {
       if (outUnsupported && CcoIsUnsupportedAllocType(err)) {
-        (void)hipGetLastError();
         CcoWarnUncachedFallback(err);
         *outUnsupported = true;
         return -1;
@@ -1065,15 +1065,11 @@ static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
     err = hipMemCreate(&physHandle, alignedSize, &allocProp, 0);
     if (err != hipSuccess) {
       if (outUnsupported && CcoIsUnsupportedAllocType(err)) {
-        (void)hipGetLastError();
         CcoWarnUncachedFallback(err);
         *outUnsupported = true;
       } else {
         MORI_SHMEM_ERROR("ccoMemAlloc: hipMemCreate failed: {} ({})", static_cast<int>(err),
                          hipGetErrorString(err));
-        // Reset the runtime's last error, as on the unsupported-type path: the
-        // caller's next framework launch would report it as its own.
-        (void)hipGetLastError();
       }
       rollbackSlot();
       return -1;
@@ -1084,7 +1080,6 @@ static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
       MORI_SHMEM_ERROR("ccoMemAlloc: hipMemMap failed: {} ({})", static_cast<int>(err),
                        hipGetErrorString(err));
       (void)hipMemRelease(physHandle);
-      (void)hipGetLastError();
       rollbackSlot();
       return -1;
     }
@@ -1110,7 +1105,6 @@ static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
       (void)hipMemUnmap(localVa, alignedSize);
       (void)hipMemRelease(physHandle);
     }
-    (void)hipGetLastError();
     rollbackSlot();
     return -1;
   }
@@ -1152,6 +1146,7 @@ static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
 
   *outPtr = localVa;
   MORI_SHMEM_TRACE("ccoMemAlloc: done, localPtr={}", localVa);
+  hipErrorReset.ok = true;
   return 0;
 }
 
@@ -2181,6 +2176,7 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
     MORI_SHMEM_WARN("ccoDevCommCreate: reqs->version={} > runtime CCO_API_VERSION={}",
                     reqs->version, CCO_API_VERSION);
   }
+  application::ResetHipErrorOnFailure hipErrorReset;
 
   // Comm SDMA queues first: the resource window below holds their signal pool.
   ccoSdmaSetupCommQueues(comm, reqs->sdmaQueueCount);
@@ -2611,6 +2607,7 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
     }
   }
 
+  hipErrorReset.ok = true;
   return 0;
 }
 
