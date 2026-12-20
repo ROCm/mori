@@ -330,8 +330,9 @@ lease expiry and last access.
 - An incremental ADD identifies a location by `(node_id, tier, logical_tier)`.
   Duplicate ADDs keep the original size. REMOVE drops only the matching
   location and deletes the key when its last location disappears.
-- A full sync replaces one node's locations in each shard. Replicas
-  on other nodes survive.
+- A full sync replaces one node's locations in each shard. Keys still
+  present keep their lease and last access time, even with one replica.
+  Other nodes' locations are unchanged.
 - `LookupBlock` and `BatchExistsBlock` leave both timestamps unchanged.
   A key with only an SSD copy still counts as resident.
 - `BatchLookupBlockForRouteGet` filters out excluded nodes under the

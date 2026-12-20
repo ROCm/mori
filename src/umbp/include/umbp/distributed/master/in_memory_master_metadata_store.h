@@ -209,7 +209,8 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
                                        std::chrono::system_clock::time_point now);
   // Drop every location owned by node_id in one shard, driven by the shard-local
   // reverse index (O(node's keys in this shard), not a full scan).
-  static void RemoveNodeLocationsLocked(Shard& shard, const std::string& node_id);
+  static void RemoveNodeLocationsLocked(Shard& shard, const std::string& node_id,
+                                        const std::unordered_set<std::string>& retained = {});
 
   // --- Meta-domain locked helpers (caller MUST hold meta_mutex_'s unique lock
   // for the mutators, shared for IsClientAliveLocked) ---

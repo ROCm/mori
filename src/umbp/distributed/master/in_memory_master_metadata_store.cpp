@@ -137,8 +137,8 @@ size_t InMemoryMasterMetadataStore::ApplyAddOrRemoveLocked(
   return 1;
 }
 
-void InMemoryMasterMetadataStore::RemoveNodeLocationsLocked(Shard& shard,
-                                                            const std::string& node_id) {
+void InMemoryMasterMetadataStore::RemoveNodeLocationsLocked(
+    Shard& shard, const std::string& node_id, const std::unordered_set<std::string>& retained) {
   auto rev_it = shard.node_to_keys.find(node_id);
   if (rev_it == shard.node_to_keys.end()) return;
   auto keys = std::move(rev_it->second);
@@ -150,7 +150,7 @@ void InMemoryMasterMetadataStore::RemoveNodeLocationsLocked(Shard& shard,
     locs.erase(std::remove_if(locs.begin(), locs.end(),
                               [&](const Location& l) { return l.node_id == node_id; }),
                locs.end());
-    if (locs.empty()) shard.entries.erase(eit);
+    if (locs.empty() && !retained.count(key)) shard.entries.erase(eit);
   }
 }
 
@@ -201,21 +201,20 @@ void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
   // never tears), but a concurrent reader may observe some shards replaced and
   // others not — see the atomicity contract in master_metadata_store.h.
   for (size_t si = 0; si < num_shards_; ++si) {
+    std::unordered_set<std::string> next_keys;
+    for (const KvEvent* ev : adds_by_shard[si]) next_keys.insert(ev->key);
+
     auto& sh = shard_at(si);
     std::unique_lock lock(sh.mutex);
-
-    // O(N_node_in_shard) clear via the shard-local reverse index.
-    RemoveNodeLocationsLocked(sh, node_id);
-
+    // Keep leases and recency even when this node owns the only copy of a retained key.
+    RemoveNodeLocationsLocked(sh, node_id, next_keys);
     for (const KvEvent* ev : adds_by_shard[si]) {
-      auto& entry = sh.entries[ev->key];
-      if (entry.locations.empty()) entry.RecordAccessAtomic(now);
-      auto [loc, inserted] =
-          FindOrInsertLocation(entry.locations, node_id, ev->tier, ev->logical_tier);
-      (void)inserted;
-      loc->size = ev->size;
-      sh.node_to_keys[node_id].insert(ev->key);
+      auto [it, inserted] = sh.entries.try_emplace(ev->key);
+      if (inserted) it->second.RecordAccessAtomic(now);
+      FindOrInsertLocation(it->second.locations, node_id, ev->tier, ev->logical_tier).first->size =
+          ev->size;
     }
+    if (!next_keys.empty()) sh.node_to_keys.emplace(node_id, std::move(next_keys));
   }
 }
 
