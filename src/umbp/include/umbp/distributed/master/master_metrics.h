@@ -64,15 +64,6 @@
 #define MORI_UMBP_METRIC_EXT_KV_MATCH_MATCHED_BLOCKS_TOTAL_HELP \
   "Total number of KV blocks matched across all MatchExternalKv calls"
 
-// --- Per-node live external KV block count (gauge) -------------------------
-// The full metric name is the prefix concatenated with the node_id.
-// The full help string is the prefix concatenated with the node_id.
-
-#define MORI_UMBP_METRIC_EXT_KV_LIVE_COUNT_PREFIX "mori_umbp_external_kv_live_count_"
-#define MORI_UMBP_METRIC_EXT_KV_LIVE_COUNT_HELP_PREFIX "Live external KV block count for node "
-#define MORI_UMBP_METRIC_EXT_KV_LIVE_COUNT "mori_umbp_external_kv_live_count"
-#define MORI_UMBP_METRIC_EXT_KV_LIVE_COUNT_HELP "Live external KV block count"
-
 // --- Per-client live KV key count (reported by clients in heartbeat) -------
 // Labels: node=<node_id>, tier=<hbm|dram|ssd>
 
@@ -102,27 +93,16 @@
   "Unix time the node last refreshed its sampled series (once per metrics interval)"
 
 // --- Per-client tier capacity gauges ---------------------------------------
-// Full name: prefix + sanitized_node_id + "_" + tier (hbm|dram|ssd)
 
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_TOTAL_PREFIX "mori_umbp_client_capacity_total_bytes_"
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_TOTAL_HELP_PREFIX "Total capacity bytes for client "
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_TOTAL "mori_umbp_client_capacity_total_bytes"
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_TOTAL_HELP "Total capacity bytes"
 
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_AVAIL_PREFIX "mori_umbp_client_capacity_available_bytes_"
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_AVAIL_HELP_PREFIX "Available capacity bytes for client "
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_AVAIL "mori_umbp_client_capacity_available_bytes"
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_AVAIL_HELP "Available capacity bytes"
 
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_USED_PREFIX "mori_umbp_client_capacity_used_bytes_"
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_USED_HELP_PREFIX "Used capacity bytes for client "
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_USED "mori_umbp_client_capacity_used_bytes"
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_USED_HELP "Used capacity bytes (total - available)"
 
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_UTILIZATION_PREFIX \
-  "mori_umbp_client_capacity_utilization_ratio_"
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_UTILIZATION_HELP_PREFIX \
-  "Capacity utilization ratio for client "
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_UTILIZATION "mori_umbp_client_capacity_utilization_ratio"
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_UTILIZATION_HELP \
   "Capacity utilization ratio (used / total) in [0,1]"
@@ -210,35 +190,18 @@
   "Local watermark eviction on this client's pool, by event"
 
 // --- Per-client RPC call counters ------------------------------------------
-// Full name: prefix + sanitized_node_id
 
-#define MORI_UMBP_METRIC_CLIENT_ROUTE_PUT_PREFIX "mori_umbp_client_route_put_total_"
-#define MORI_UMBP_METRIC_CLIENT_ROUTE_PUT_HELP_PREFIX "Total RoutePut calls targeting client "
 #define MORI_UMBP_METRIC_CLIENT_ROUTE_PUT "mori_umbp_client_route_put_total"
 #define MORI_UMBP_METRIC_CLIENT_ROUTE_PUT_HELP "Total RoutePut calls targeting client"
 
-#define MORI_UMBP_METRIC_CLIENT_ROUTE_GET_PREFIX "mori_umbp_client_route_get_total_"
-#define MORI_UMBP_METRIC_CLIENT_ROUTE_GET_HELP_PREFIX "Total RouteGet hits served by client "
 #define MORI_UMBP_METRIC_CLIENT_ROUTE_GET "mori_umbp_client_route_get_total"
 #define MORI_UMBP_METRIC_CLIENT_ROUTE_GET_HELP "Total RouteGet hits served by client"
 
-#define MORI_UMBP_METRIC_CLIENT_LOOKUP_PREFIX "mori_umbp_client_lookup_total_"
-#define MORI_UMBP_METRIC_CLIENT_LOOKUP_HELP_PREFIX "Total Lookup (exists) hits for keys on client "
-#define MORI_UMBP_METRIC_CLIENT_LOOKUP "mori_umbp_client_lookup_total"
-#define MORI_UMBP_METRIC_CLIENT_LOOKUP_HELP "Total Lookup (exists) hits for keys on client"
-
 // --- Per-client batch RPC call counters ------------------------------------
-// Full name: prefix + sanitized_node_id
 
-#define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_PUT_PREFIX "mori_umbp_client_batch_route_put_total_"
-#define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_PUT_HELP_PREFIX \
-  "Total BatchRoutePut entries targeting client "
 #define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_PUT "mori_umbp_client_batch_route_put_total"
 #define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_PUT_HELP "Total BatchRoutePut entries targeting client"
 
-#define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_GET_PREFIX "mori_umbp_client_batch_route_get_total_"
-#define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_GET_HELP_PREFIX \
-  "Total BatchRouteGet hits served by client "
 #define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_GET "mori_umbp_client_batch_route_get_total"
 #define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_GET_HELP "Total BatchRouteGet hits served by client"
 
@@ -272,16 +235,6 @@
 #define MORI_UMBP_METRIC_CLIENT_REMOTE_GET_DROPPED_TOTAL "mori_umbp_client_remote_get_dropped_total"
 #define MORI_UMBP_METRIC_CLIENT_REMOTE_GET_DROPPED_TOTAL_HELP \
   "Remote reads returned as misses because the copy could not be confirmed after the read"
-
-// --- Heartbeat / event-shipping counters (master-as-advisor) ----------------
-
-#define MORI_UMBP_METRIC_HEARTBEAT_EVENTS_APPLIED_TOTAL "mori_umbp_heartbeat_events_applied_total"
-#define MORI_UMBP_METRIC_HEARTBEAT_EVENTS_APPLIED_TOTAL_HELP \
-  "KvEvents applied to GlobalBlockIndex via heartbeat"
-
-#define MORI_UMBP_METRIC_HEARTBEAT_SEQ_GAP_TOTAL "mori_umbp_heartbeat_seq_gap_total"
-#define MORI_UMBP_METRIC_HEARTBEAT_SEQ_GAP_TOTAL_HELP \
-  "Heartbeats rejected due to seq gap (full sync requested)"
 
 // --- Per-client batch bandwidth histograms (reported by clients) -----------
 
