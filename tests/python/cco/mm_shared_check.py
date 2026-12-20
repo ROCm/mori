@@ -23,16 +23,17 @@
 
 torchrun --nproc_per_node=8 tests/python/cco/mm_shared_check.py --part check|ab [--net m3|flash|v4_pro] [--tokens ...]
 
-check: a routed-only op R and a shared op S (same routed weights, m_max 512 -> small cap 512, --hint). Per case,
+check: a routed-only op R and a shared op S (same routed weights, m_max 512 -> small cap 512 = max_tokens). Per case,
 expected = bf16(f32(R's output) + f32(ATOM's dense shared expert)) (M3, mm_atom_ref: ATOM's Triton quant / swigluoai,
 AITER's 1x32 MXFP8 GEMMs; DeepSeek V4.1 Flash / V4 Pro, mega_moe_bench.Model.dense_shared: ATOM's Expert on 32x32 /
 128x128 block-scaled weights; the framework's routed.add_(shared)); S's output is compared bit for bit (and by relL2,
 worst element in BF16 ulps). Cases: eager per T; T lists that differ per rank (T = 0 ranks, mixed GEMM1 K splits); a
 late rank (sleep before its call); back-to-back graph replays with fresh inputs per replay; back-to-back calls with
 per-rank T and a late rank, no host sync (skew); odd ranks on the routed-only variant + ``shared_dense`` (fallback);
-``shared_dense`` on every call, the layout's dense buckets on routed + dense (rule).
-ab: arm "d" = R + the ATOM dense chain + add, arm "s" = S, one CUDA graph each, rounds interleaved in both orders
-(d s / s d); a round = the slowest rank's median of the replays.
+``shared_dense`` on every call, the layout's dense buckets on routed + dense (rule); opt-in: constructor refusals
+(reject).
+ab: arm "r" = R, "d" = R + the ATOM dense chain + add, "s" = S ("t" = S2 with --env2), one CUDA graph each, rounds
+interleaved in both orders; a round = the slowest rank's median of the replays.
 """
 
 from __future__ import annotations

@@ -56,6 +56,8 @@ from .dispatch import Arena, Stage1SdmaPrepare, sched_lds_words
 from .options import Options, disagreement
 from .small import (
     SmallPath,
+    exchange_words,
+    peer_ptrs,
     release_parked,
     small_cap_rule,
     small_selected,
@@ -133,7 +135,8 @@ _LAY1_MAX_BY = {(8, 48, 7168, 3072, 6): 768, (8, 48, 5120, 2304, 6): 640}
 _NT, _NT_TOKENS = (3, 3), (4, 128)
 #: (GEMM1 tile_n, up to tokens) and (short rows of a 64-row tile, up to tokens)
 _G1_TN, _G1_SH = (256, 2), (32, 2)
-#: per-rank VMM besides the windows: the device communicators (two; three with the decode tail) and VMM rounding
+#: per-rank VMM besides the windows: the device communicators (two; three with the decode communication or split
+#: calls), the decode and split windows and VMM rounding
 _VMM_EXTRA = 512 << 20
 #: shared expert weight-scale grids (MegaMoeSharedWeights.scale_block) by the dense format's key (config SH_FORMAT)
 _SH_GRID = {1: "1x32", 32: "32x32", 128: "128x128"}
@@ -390,7 +393,8 @@ class MegaMoeOp:
     the layer (a8w4); the output is bf16. The expert rows travel back as bf16 or, with
     ``comb_rows="fp8"``, as fp8 1x32. One instance serves any token count from 0 to ``m_max``
     per rank, and every MoE layer of a shape: the weights can be bound at construction or passed per
-    call. It owns two cco windows (three with the small path), which cannot grow.
+    call. It owns two cco windows, three with the small path (and one more each for its decode
+    communication and split calls), which cannot grow.
 
     Small path (gfx950; MiniMax M3 / M3.1 Flash and DeepSeek V4 Pro / V4.1 Flash, EP8 and EP4): a call
     whose EP-wide token bound (``max_tokens=``, else ``m_max``) fits the instance's small capacity runs
@@ -705,8 +709,7 @@ class MegaMoeOp:
             self.inv = from_gpu_ptr(self.mem.ptr + lay.off_inv, (lay.slot_cap,), torch.int32)
             self.inv.fill_(-1)
             # Each peer's comb_inp, by LSA rank (GEMM2 stores rows past the end of S there).
-            dc = self.dev_comm
-            p2p = [self.mem.ptr + self.off_comb + (p - dc.lsa_rank) * dc.per_rank_size for p in range(world)]
+            p2p = peer_ptrs(self.dev_comm, self.mem.ptr + self.off_comb, world)
             if self._rm:
                 # MM_RET_MERGE: the merge arena ([peer][token][R - 1] bf16 rows; fp8 rows: then the anchors' own,
                 # [peer][token]), its unit counters (one per 256 columns) and the items' pending words ([sort
@@ -763,10 +766,9 @@ class MegaMoeOp:
             self.hbar = torch.zeros(_fused.hbar_words(self.num_cu), **i32)
             self.stamps = torch.zeros(self.num_cu * _fused.STAMP_W, dtype=torch.int64, device=self.device)
             # every rank must resolve the alike switches the same (env is per process): checked through comb_inp's
-            # first words so a mismatch raises on every rank instead of hanging
+            # first words (restored: the FP8 combine's P2P branch loads row 0 for the slots it masks, times 0) so a
+            # mismatch raises on every rank instead of hanging
             self._agree()
-            # the FP8 combine's P2P branch loads comb_inp row 0 for the slots it masks (times 0): keep it finite
-            from_gpu_ptr(self.mem.ptr + self.off_comb, (self.layout.row_bytes,), torch.uint8).zero_()
             # tail posts an aborted call of another op left parked would block this op's tail queue
             if release_parked(self.device):
                 warnings.warn(
@@ -794,23 +796,15 @@ class MegaMoeOp:
             raise
         self._closed = False
 
-    def _peer_words(self, *words: int) -> list:
-        """Every rank's ``words`` (i32, a tuple a rank) through the first words of each peer's comb_inp; collective,
-        needs no SDMA queue."""
-        dc, at, n = self.dev_comm, self.mem.ptr + self.off_comb, len(words)
-        from_gpu_ptr(at, (n,), torch.int32).copy_(torch.tensor(words, dtype=torch.int32, device=self.device))
-        torch.cuda.synchronize()
-        self.comm.barrier()
-        peer = [at + (p - dc.lsa_rank) * dc.per_rank_size for p in range(self.world_size)]
-        got = [tuple(from_gpu_ptr(a, (n,), torch.int32).tolist()) for a in peer]
-        self.comm.barrier()
-        return got
+    def _peer_words(self, words: list) -> list:
+        """Every rank's i32 ``words`` (:func:`.small.exchange_words` through comb_inp's first words)."""
+        return exchange_words(self.comm, self.dev_comm, self.mem.ptr + self.off_comb, words)
 
     def _no_queues(self, world: int) -> None:
         # cco gives every rank none when ranks ask different counts; the queue switches (options) set the first ask
         if self.dev_comm.lsa_size == world:
             pairs = self._opts.queue_words()
-            got = self._peer_words(*(w for _, w in pairs))
+            got = self._peer_words([w for _, w in pairs])
             if len(set(got)) != 1:
                 raise ValueError(
                     f"ranks disagree on {disagreement([n for n, _ in pairs], got)} (per rank): they set the SDMA "
@@ -830,7 +824,7 @@ class MegaMoeOp:
             ("the pass size (m_max / MM_PASS_MAX / MM_B16_SEND)", self.max_tok),
             ("shared_inter=", int(bool(self.shared_inter))),
         ]
-        got = self._peer_words(*(w for _, w in pairs))
+        got = self._peer_words([w for _, w in pairs])
         if len(set(got)) != 1:
             raise ValueError(
                 f"ranks disagree on {disagreement([n for n, _ in pairs], got)} (per rank): set them alike on every "
@@ -868,8 +862,9 @@ class MegaMoeOp:
                       shared_inter: int | None = None, comb_rows: str | None = None) -> int:
         """The ``per_rank_vmm`` for ``Communicator.init`` that one instance needs: its windows
         (:meth:`window_bytes_for`) plus its device communicators' resource windows (two; three with
-        the decode tail) and the rounding of each allocation to the VMM granularity. Add the needs
-        of every other operator alive on the same communicator."""
+        the decode communication or split calls), the decode and split windows and the rounding of
+        each allocation to the VMM granularity. Add the needs of every other operator alive on the
+        same communicator."""
         return MegaMoeOp.window_bytes_for(
             world_size, experts=experts, topk=topk, hidden=hidden, m_max=m_max,
             send_slack=send_slack, _head_rows=_head_rows, small=small, shared_inter=shared_inter,

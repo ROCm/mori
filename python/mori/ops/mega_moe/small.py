@@ -20,11 +20,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 """The small-call path of ``MegaMoeOp``: aiter's small-input kernel (quant, dispatch, GEMM1, GEMM2 and
-combine in one launch, ``_vendor/small``) on one extra cco window.
+combine in one launch, ``_vendor/small``) on its own cco window (the decode communication and split calls
+add one each).
 
-Every call is one launch with no host work: each rank picks its own token bucket, the launch protocol
-(epoch / parity words, double-buffered counters) is the same in every bucket. The window holds what peers
-write: token rows and scales, the routes' srcmap and weights, the expert counters, the source flags, the
+Every call is one launch (a split call two) with no host work: each rank picks its own token bucket, the
+launch protocol (epoch / parity words, double-buffered counters) is the same in every bucket. The window holds
+what peers write: token rows and scales, the routes' srcmap and weights, the expert counters, the source flags, the
 combine input, the per-token GEMM2 counts and the combine flags. GEMM1's output reuses the op's
 ``tables.out``. The layout functions here import nothing heavy (the CPU test loads this file alone).
 """
@@ -200,7 +201,36 @@ _AT_EXIT: list = []
 _KEPT: list = []
 
 
-def _idle(timeout: float) -> bool:
+def peer_ptrs(dc, at: int, world: int) -> list:
+    """Address ``at`` of this rank's window memory at every rank, by rank (``dc``: a device communicator of the
+    window's communicator; its per-rank stride)."""
+    return [at + (p - dc.lsa_rank) * dc.per_rank_size for p in range(world)]
+
+
+def exchange_words(comm, dc, at: int, words) -> list:
+    """Every rank's i32 ``words`` (a tuple a rank, by rank) through the words at window address ``at``, restored
+    after; collective, needs no SDMA queue."""
+    import torch
+    from mori.tensor_utils import from_gpu_ptr
+
+    n = len(words)
+    mine = from_gpu_ptr(at, (n,), torch.int32)
+    keep = mine.clone()
+    mine.copy_(torch.tensor(list(words), dtype=torch.int32, device=mine.device))
+    torch.cuda.synchronize()
+    comm.barrier()
+    got = [
+        tuple(from_gpu_ptr(a, (n,), torch.int32).tolist())
+        for a in peer_ptrs(dc, at, comm.nranks)
+    ]
+    comm.barrier()
+    mine.copy_(keep)
+    torch.cuda.synchronize()
+    comm.barrier()
+    return got
+
+
+def _stream_done(timeout: float) -> bool:
     """Whether the current stream's work ends within ``timeout`` seconds (polled, never blocks longer)."""
     import time
 
@@ -323,7 +353,7 @@ def _tail_guard(comm, rel):
             rel, self.rel = self.rel, None
             if rel is None or id(rel) not in _TAILS:
                 return
-            if _idle(2.0) and (
+            if _stream_done(2.0) and (
                 not rel.state()[1] or rel not in _release_device(rel.device)
             ):
                 _TAILS.pop(id(rel), None)
@@ -369,7 +399,7 @@ def _release_at_exit() -> None:
     if not _TAILS:
         return
     try:
-        n = release_parked(timeout=1.0) if _idle(1.0) else -1
+        n = release_parked(timeout=1.0) if _stream_done(1.0) else -1
     except Exception:
         n = -1
     if n:
@@ -392,6 +422,11 @@ def small_supported(*, world, epr, hidden, inter, topk, arch, num_cu, uncached) 
         and (world, epr, hidden, inter, topk) in LAYOUTS
         and bool(uncached)
     )
+
+
+def _auto_cap(m_max: int) -> int:
+    """``small=None``'s capacity on a supported layout: the smallest of :data:`CAPS` that holds ``m_max``, else 0."""
+    return next((c for c in CAPS if m_max <= c), 0)
 
 
 def small_cap_rule(
@@ -428,7 +463,7 @@ def small_cap_rule(
         act_ok = act == LAYOUT_ACT.get((world, epr, hidden, inter, topk))
         if not (ok and act_ok and swiglu_limit > 0):
             return 0
-        return 256 if m_max <= 256 else 512 if m_max <= 512 else 0
+        return _auto_cap(m_max)
     small = int(small)
     if small == 0:
         return 0
@@ -457,7 +492,7 @@ def small_window_cap(small, *, m_max, world, epr, hidden, topk) -> int:
             (w, e, h, k) for w, e, h, _, k in LAYOUTS
         }:
             return 0
-        return 256 if m_max <= 256 else 512 if m_max <= 512 else 0
+        return _auto_cap(m_max)
     small = int(small)
     return small if small in CAPS else 0
 
@@ -586,8 +621,7 @@ class SmallPath:
         front = cfg.front_rows(layout, opts.front_rows, self.shared)
         if any(k not in params for r in front.values() for k in r):
             front = {}
-        self.layout = layout
-        self._cfg_layout = layout  # self.layout becomes the window layout below
+        self._cfg_layout = layout  # (world, epr, hidden, inter, topk); self.layout is the window layout
         self._sh_dense = cfg.SH_DENSE_TOKENS.get(layout, ())
         self.buckets = cfg.buckets(self.cap, layout, shared=self.shared)
         self._nearest = cfg.nearest_token_bucket
@@ -729,14 +763,11 @@ class SmallPath:
                 .view(torch.int32)
                 .view(W * self.cap, H // 128)
             )
-            # views for audits
+            # views for the probe
             meta = lay["meta_rows"]
             self.srcmap = u8("srcmap", 4 * meta).view(torch.int32)
             self.wts = u8("wts", 4 * meta).view(torch.float32)
             self.running = u8("running", 4 * 2 * E * W).view(torch.int32)
-            self.count_done = u8("count_done", 4 * 2 * W).view(torch.int32)
-            self.tok_done = u8("tok_done", 4 * 2 * self.cap).view(torch.int32)
-            self.xdb = u8("xdb", 8 * W).view(torch.int64)
             # rank-local protocol words (aiter SM:2390-2435)
             self.launch_epoch = torch.zeros(11, **i32)
             # (8 x 16 words a XCD; then the g1_hand position masks, 8 x 16 words)
@@ -782,8 +813,8 @@ class SmallPath:
                 torch.zeros((1, K), dtype=torch.float32, device=dev),
                 torch.full((1, K), op.experts, **i32),
             )
-            # peer addresses by the window's per-rank stride (as op.p2p_comb)
-            peer = [(p - dc.lsa_rank) * dc.per_rank_size for p in range(W)]
+            # peer offsets by the window's per-rank stride (as op.p2p_comb)
+            peer = peer_ptrs(dc, 0, W)
             self.p2p = torch.tensor(
                 [[base + lay[r] + d for d in peer] for _, r in _P2P],
                 dtype=torch.int64,
@@ -910,7 +941,7 @@ class SmallPath:
                 "MORI_MM_DECODE_COMM=engine before the op's first device communicator)"
             )
         # every rank takes the same decision before the collective create
-        votes = self._dc_vote(t, W, why is None)
+        votes = self._dc_vote(why is None)
         if why is None and any(v != 1 for v in votes):
             why = f"a rank votes off: {votes}"
         if why is not None:
@@ -931,7 +962,7 @@ class SmallPath:
         mem.zero_()
         dc = op.dev_comm
         stride = dc.per_rank_size
-        self._dc_peer = [base + (p - dc.lsa_rank) * stride for p in range(W)]
+        self._dc_peer = peer_ptrs(dc, base, W)
         # the probe: 64 bytes to every peer on the tail queue, landing at probe row ``rank``
         probe = from_gpu_ptr(base + _DC_PROBE, (W + 1, 64), torch.uint8)
         probe[W].fill_(self.rank + 1)
@@ -957,7 +988,7 @@ class SmallPath:
                 break
             time.sleep(0.01)
         ok = ok and got and bool(getattr(self.dc_mem, "uncached", True))
-        votes = self._dc_vote(t, W, ok)
+        votes = self._dc_vote(ok)
         mem.zero_()
         torch.cuda.synchronize()
         comm.barrier()
@@ -967,7 +998,7 @@ class SmallPath:
                 flush=True,
             )
             return
-        self.dc = dict(base=base, queues=nq, qid=qid)
+        self.dc = dict(base=base, qid=qid)
         self.dc_words = from_gpu_ptr(base, (_DC_WORDS,), torch.int64)
         for s, v in zip(self._dc_slots, (self.dc_comm.ptr, base, self.dc_win.handle)):
             t[s] = v
@@ -1050,8 +1081,8 @@ class SmallPath:
         merge: int = 0,
         pack: bool = False,
     ) -> None:
-        """A split call's dispatch kernel (see :func:`split_dispatch`); the next ``__call__`` computes it (with the
-        same ``merge``)."""
+        """A split call's dispatch kernel (:func:`.dc_kernels.build_split_dispatch`); the next ``__call__`` computes
+        it (with the same ``merge`` and ``pack``)."""
         import flydsl.expr as fx
 
         if tokens == 0:
@@ -1092,28 +1123,15 @@ class SmallPath:
             "slow": w[self.kmod.SPLIT_W_SLOW // 4],
         }
 
-    def _dc_vote(self, t: list, W: int, ok: bool) -> list:
-        """Every rank's vote (1 on, 2 off) through the first word of each peer's combine input (rewritten by
-        every call); collective."""
-        import torch
-        from mori.tensor_utils import from_gpu_ptr
-
-        comm = self.op.comm
-        off = t[_SLOT["FC_INP"]] - t[self._peer_slots[self.rank]]
-        word = from_gpu_ptr(t[_SLOT["FC_INP"]], (1,), torch.int32)
-        keep = word.clone()
-        word.fill_(1 if ok else 2)
-        torch.cuda.synchronize()
-        comm.barrier()
-        votes = [
-            int(from_gpu_ptr(t[self._peer_slots[p]] + off, (1,), torch.int32).item())
-            for p in range(W)
+    def _dc_vote(self, ok: bool) -> list:
+        """Every rank's vote (1 on, 2 off) through the first word of the combine input; collective."""
+        at = self.mem.ptr + self.layout["comb_inp"]
+        return [
+            v
+            for (v,) in exchange_words(
+                self.op.comm, self.op.dev_comm, at, (1 if ok else 2,)
+            )
         ]
-        comm.barrier()
-        word.copy_(keep)
-        torch.cuda.synchronize()
-        comm.barrier()
-        return votes
 
     def reset_tail(self, timeout: float = 2.0) -> bool:
         """Re-base hook of the SDMA dispatch tail (collective; nothing in flight on the device): the tail posts
@@ -1123,7 +1141,7 @@ class SmallPath:
         parity's last final value and the error bits, kick state and counters are cleared, so the next call posts
         again. Returns False on every rank (every rank's error word left set: no posts, NaN rows) when a post on
         some rank's device does not finish within ``timeout`` seconds; only the ranks whose device holds it warn.
-        No-op (True) without the tail.
+        No-op (True) without the decode communicator (``MORI_MM_DECODE_COMM=engine`` or split calls).
         """
         if self.dc is None:
             return True
@@ -1142,7 +1160,7 @@ class SmallPath:
                 stacklevel=3,
             )
         # every rank re-bases or none (a peer's stale flags would reach this rank's plan)
-        ok = all(v == 1 for v in self._dc_vote(self._template, W, not left))
+        ok = all(v == 1 for v in self._dc_vote(not left))
         w = self.dc_words
         if ok:
             # this rank's source flag at every peer: each parity's last final value
@@ -1274,7 +1292,9 @@ class SmallPath:
             )
         return f
 
-    def _split(self, tokens: int):
+    def _dense_ksplit(self, tokens: int) -> int | None:
+        """The K split that gives ``tokens`` rows the dense shared expert's bits (``shared_split``: 0 none, None no
+        AITER)."""
         from ._vendor.small import config as cfg
         from ._vendor.small.shared_expert import shared_split
 
@@ -1289,7 +1309,7 @@ class SmallPath:
         """
         if not self.shared:
             return 0
-        return self._split(tokens) or 1
+        return self._dense_ksplit(tokens) or 1
 
     def dense_rows(self, tokens: int) -> bool:
         """Shared-expert mode: whether a rank with ``tokens`` rows runs the routed-only variant and the dense shared
@@ -1298,7 +1318,9 @@ class SmallPath:
         if not (self.shared and tokens):
             return False
         t = int(tokens)
-        return self._split(t) == 0 or any(lo <= t <= hi for lo, hi in self._sh_dense)
+        return self._dense_ksplit(t) == 0 or any(
+            lo <= t <= hi for lo, hi in self._sh_dense
+        )
 
     def warm_tokens(self, hint: int, routed_only: bool = False, merge: int = 0) -> list:
         """One token count per kernel variant a call of at most ``hint`` tokens can launch (bucket, K split);
@@ -1364,7 +1386,7 @@ class SmallPath:
         if tokens == 0:
             x, topk_weights, topk_ids = self._idle
         ks = 0 if routed_only else self.ksplit(tokens)
-        if ks and not self._warned and self._split(tokens) == 0:
+        if ks and not self._warned and self._dense_ksplit(tokens) == 0:
             self._warned = True
             warnings.warn(
                 f"shared expert: AITER's dense kernels for {int(tokens)} rows are not ones the fused tiles reproduce; "
@@ -1423,7 +1445,7 @@ class SmallPath:
         from mori.tensor_utils import from_gpu_ptr
 
         rel, W, t0 = self._dc_rel, len(self._dc_peer), time.monotonic()
-        if not _idle(timeout):
+        if not _stream_done(timeout):
             return dict(free=False, why="a call still runs")
         err, pend = rel.state()
         if not err and not pend:
@@ -1451,11 +1473,11 @@ class SmallPath:
         )
 
     def close(self) -> None:
-        """Release the window. Idempotent; synchronise first if a call may still be in flight. With the SDMA tail
-        nothing may be in flight on the device (any op, any stream): when this tail has an error bit or a post not
-        done, the posts aborted calls left parked on the device (this op's and every other op's there) are released
-        first (``_dc_close``: bounded, through the decode memory); if a rank's own cannot be, the decode memory and
-        the window are kept (leaked) with a warning.
+        """Release the windows. Idempotent; synchronise first if a call may still be in flight. With the decode
+        communicator nothing may be in flight on the device (any op, any stream): when this tail has an error bit or
+        a post not done, the posts aborted calls left parked on the device (this op's and every other op's there)
+        are released first (``_dc_close``: bounded, through the decode memory); if a rank's own cannot be, the
+        decode memory and the windows are kept (leaked) with a warning.
         """
         self._tabs.clear()
         self._launchers.clear()
@@ -1488,17 +1510,15 @@ class SmallPath:
 
 
 __all__ = [
-    "CAPS",
     "LAYOUT",
     "LAYOUTS",
     "LAYOUT_ACT",
     "SmallPath",
-    "compile_kwargs",
-    "peer_offsets",
+    "exchange_words",
+    "peer_ptrs",
     "release_parked",
     "small_cap_rule",
     "small_selected",
-    "small_supported",
     "small_window_bytes",
     "small_window_cap",
     "small_window_layout",

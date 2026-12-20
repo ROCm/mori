@@ -29,14 +29,14 @@ computes what its own experts add to every token, and one all-reduce gives each 
 its tokens' sums. A row is wrong if its relative error is above ``ROW_TOL``: a lost
 or stale expert row moves its token by about ``1 / sqrt(topk)``.
 
-``--case small`` / ``--case mixed`` (``--net m3``) test the small path (``MegaMoeOp(small=)``,
+``--case small`` / ``--case mixed`` (``--net m3`` / ``v4flash``) test the small path (``MegaMoeOp(small=)``,
 ``op(..., max_tokens=)``): a call on it is checked against the reference with BF16 expert rows
 (``rows="bf16"``) at ``SMALL_ROW_TOL`` a row and relL2 ``L2_TOL``; in a call where some rank sends FP8 rows
 (the kernel's rule, ``_fp8_senders``; only with ``comb_rows="fp8"``) also against that call's own mix
 (``fp8_from=``, ``check(..., bf16_ref=)``), the closer one passing decides, so these cases also accept such a
 call against the BF16-row reference. ``--case fp8rows`` sends such calls on purpose and checks them against the
 mix only (``--seed``: other weights and inputs).
-On an op without those keywords they print a skip, or with ``--control`` run the same calls on the big path.
+Where the small path is off (an unsupported node, ``MM_SMALL=0``) they print a skip.
 An op with BF16 combine rows (``comb_rows="bf16"``, the default) is checked against the BF16-row reference on
 the big path too, at ``B16_ROW_TOL`` a row (``ROW_TOL`` on ``MAX_TOKENS_NET``) and relL2 ``B16_L2_TOL``.
 
@@ -46,7 +46,6 @@ Prints one ``RESULT_JSON`` line per case from rank 0 with every rank's verdict.
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
 import os
 import sys
@@ -103,7 +102,7 @@ L2_TOL = 0.02
 #: ``MAX_TOKENS_NET``, whose top-1 rows of 256 activations reach 2.47 %) and relL2 (measured <= 0.28 %; FP8 rows 2.6 %).
 B16_ROW_TOL = 0.03
 B16_L2_TOL = 0.01
-#: Spans both GEMM1 tile heights (64 rows up to 2048 tokens, 128 above), one token,
+#: Spans both GEMM1 tile heights (64 rows up to 1024 tokens, 128 above), one token,
 #: a count that is not a multiple of anything, and a return to a count seen before.
 M_PLAN = (1024, 1, 4096, 777, 128, 1024)
 #: ``--case max_tokens``: a shape whose GEMM1 tile table fits at the largest ``m_max`` (1 << 15) on 4 ranks
@@ -120,8 +119,6 @@ UNEVEN = (256, 1, 0, 17, 3, 0, 128, 5)
 #: an uneven big-path call whose ranks fall on both sides of the per-call build thresholds (GEMM1 tile height,
 #: single-workgroup layout, GEMM2 item, streamed weights): rank r runs SPREAD[r]
 SPREAD = (2048, 700, 300, 0, 4096, 17, 1024, 129)
-_HAS_SMALL = "small" in inspect.signature(MegaMoeOp.__init__).parameters
-_HAS_HINT = "max_tokens" in inspect.signature(MegaMoeOp.__call__).parameters
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
@@ -308,29 +305,15 @@ def check(out, ref, tol=ROW_TOL, bf16_ref=None, l2=None):
 # --- the small path ----------------------------------------------------------------------
 
 
-def _missing_api(case):
-    """Why this ``MegaMoeOp`` cannot run ``case`` (small / mixed) on the small path ("" if it can)."""
-    need = (("small=", _HAS_SMALL), ("max_tokens=", _HAS_HINT or case != "mixed"))
-    miss = " / ".join(k for k, has in need if not has)
-    return f"MegaMoeOp has no {miss} keyword (no small path)" if miss else ""
-
-
 def _small_cap(op) -> int:
-    """The instance's small-path capacity (``MegaMoeOp._small_cap``; 0 = off or no small path)."""
-    return int(op._small_cap) if _HAS_SMALL else 0
+    """The instance's small-path capacity (``MegaMoeOp._small_cap``; 0 = off)."""
+    return int(op._small_cap)
 
 
 def _is_small(op, max_tokens=None) -> bool:
     """The op's selection rule: small iff cap > 0 and (the hint, else m_max) <= cap."""
     cap = _small_cap(op)
     return cap > 0 and (op.m_max if max_tokens is None else max_tokens) <= cap
-
-
-def _call(op, x, wts, ids, max_tokens=None, **kw):
-    """``op(...)``, with ``max_tokens=`` only when given and the op takes it (``--control``)."""
-    if max_tokens is not None and _HAS_HINT:
-        kw["max_tokens"] = max_tokens
-    return op(x, wts, ids, **kw)
 
 
 def _fp8_senders(op, model, tokens, salt, kind="uniform"):
@@ -778,7 +761,7 @@ def case_mixed(op, model, world):
     for j, ((x, ids, wts), (t, hint)) in enumerate(zip(ins, plan)):
         if j in (1, 2) and j % world == model.rank:
             torch.cuda._sleep(20_000_000)
-        outs.append(_call(op, x, wts, ids, max(t) if hint else None).clone())
+        outs.append(op(x, wts, ids, max_tokens=max(t) if hint else None).clone())
     torch.cuda.synchronize()
     checks, ok = [], True
     for j, (o, (t, hint)) in enumerate(zip(outs, plan)):
@@ -807,7 +790,7 @@ def case_mixed_graph(op, model, world):
             out = torch.empty(
                 (t[model.rank], NET["hidden"]), dtype=torch.bfloat16, device="cuda"
             )
-            _call(op, x, wts, ids, hint, out=out)
+            op(x, wts, ids, max_tokens=hint, out=out)
             calls.append((t, hint, salt, x, ids, wts, out))
     checks, ok = [], True
     for step in (1, 2):
@@ -828,19 +811,11 @@ def case_mixed_graph(op, model, world):
     return {"ok": ok, "checks": checks}
 
 
-def _refused(fn):
-    try:
-        fn()
-        return "accepted"
-    except (ValueError, RuntimeError, TypeError) as e:
-        return f"rejected: {type(e).__name__}: {e}"
-
-
 def case_hint_rejects(op, model):
     """What a call refuses (every rank alike): a hint below the rank's T, a hint above m_max."""
     x, ids, wts = model.inputs(model.rank, 16, salt=1200)
     out = {
-        name: _refused(lambda mt=mt: op(x, wts, ids, max_tokens=mt))
+        name: _outcome(lambda mt=mt: op(x, wts, ids, max_tokens=mt))
         for name, mt in (("hint_below_tokens", 8), ("hint_above_m_max", 2 * op.m_max))
     }
     torch.cuda.synchronize()
@@ -848,13 +823,13 @@ def case_hint_rejects(op, model):
 
 
 def case_small_reject(comm):
-    """What the constructor refuses with ``small=``: a cap on V4-Flash's shape (unsupported),
+    """What the constructor refuses with ``small=``: a cap on a shape without a small-path layout (64 experts),
     and a cap that is not 256 / 512."""
     flash = dict(experts=64, topk=6, hidden=5120, inter=2304, swiglu_limit=10.0)
     m3 = dict(experts=NET["experts"], topk=NET["topk"], hidden=NET["hidden"], inter=NET["inter"],
               swiglu_limit=NET["swiglu_limit"], **_act_kw())  # fmt: skip
     return {
-        name: _refused(lambda kw=kw: MegaMoeOp(comm, m_max=128, **kw).close())
+        name: _outcome(lambda kw=kw: MegaMoeOp(comm, m_max=128, **kw).close())
         for name, kw in (
             ("small_on_flash", dict(small=256, **flash)),
             ("small_not_a_cap", dict(small=128, **m3)),
@@ -892,11 +867,6 @@ def main():
         help="override the net's; swigluoai: MiniMax M3's activation (alpha 1.702, limit 7.0)",
     )
     p.add_argument(
-        "--control",
-        action="store_true",
-        help="small / mixed on an op without a small path: run the calls on the big path",
-    )
-    p.add_argument(
         "--seed",
         type=int,
         default=0,
@@ -913,13 +883,9 @@ def main():
         NET.update(act="silu")
     rank, world, uid = _setup()
     small = args.case in ("small", "fp8rows", "mixed")
-    why = _missing_api(args.case) if small else ""
     results = []
-    if why and not args.control:
-        results.append(("path", {"ok": True, "skip": why}))
-        return _report(results, rank, world)
     if small:
-        # several ops in one process (known issue 6)
+        # several ops in one process: MORI_FLUSH_L2_ON_UNCACHED_FREE (docs/fused-mega-moe.md)
         os.environ.setdefault("MORI_FLUSH_L2_ON_UNCACHED_FREE", "1")
     m_max = {
         "big": 8192,
@@ -932,17 +898,14 @@ def main():
     if args.case == "max_tokens":
         NET.update(MAX_TOKENS_NET)
     # mixed: an explicit cap (auto is off above m_max 512); small: auto
-    skw = dict(small=MIXED_CAP) if args.case == "mixed" and not why else {}
-    wkw = (
-        skw if "small" in inspect.signature(MegaMoeOp.vmm_bytes_for).parameters else {}
-    )
+    skw = dict(small=MIXED_CAP) if args.case == "mixed" else {}
     vmm = MegaMoeOp.vmm_bytes_for(
         world,
         experts=NET["experts"],
         topk=NET["topk"],
         hidden=NET["hidden"],
         m_max=m_max,
-        **wkw,
+        **skw,
     )
     with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
         if args.case == "reject":
@@ -964,14 +927,12 @@ def main():
                 return _report(results, rank, world)
             with op:
                 cap = _small_cap(op)
-                if small and not cap and not args.control:
+                if small and not cap:
                     why = "the small path is off (unsupported shape / node, or MM_SMALL=0)"
                     results.append(("path", {"ok": True, "skip": why}))
                     small = False
                 elif small:
-                    results.append(
-                        ("path", {"ok": True, "cap": cap, "control": not cap})
-                    )
+                    results.append(("path", {"ok": True, "cap": cap}))
                 if args.case == "big":
                     # warmup() includes the inv_pipe build, with nothing routed
                     op.warmup()
@@ -1008,8 +969,7 @@ def main():
                     op.warmup()
                     results.append(("mixed", case_mixed(op, model, world)))
                     results.append(("mixed_graph", case_mixed_graph(op, model, world)))
-                    if not why:
-                        results.append(("hint_rejects", case_hint_rejects(op, model)))
+                    results.append(("hint_rejects", case_hint_rejects(op, model)))
                 elif args.case == "max_tokens":
                     results.append(("max_tokens", case_max_tokens(op, model, world)))
                 elif args.case == "passes":
@@ -1059,7 +1019,7 @@ def main():
                         case_layers(comm, model, mb, world, m_max, m=128, canary=16),
                     )
                 )
-            elif args.case == "mixed" and small and not why:
+            elif args.case == "mixed" and small:
                 results.append(("small_reject", case_small_reject(comm)))
     return _report(results, rank, world)
 

@@ -21,7 +21,7 @@
 # SOFTWARE.
 """F4 lever 2: GEMM2 items start in GEMM1's tail, inside the one-launch kernel (``fused``), without handoff A.
 
-A GEMM2 row tile (256 rows of one local expert, ``gemm2.tile_find``'s numbering) is ready when every GEMM1 tile
+A GEMM2 row tile (``bm`` rows of one local expert, ``gemm2.tile_find``'s numbering) is ready when every GEMM1 tile
 over its rows is done: per row tile a counter, target = its GEMM1 m-tiles x GEMM1 n-tiles.
 
 * GEMM1 (producer): the epilogue's stores (fp8 rows and E8M0 scales) are written through (``sc0 sc1``, as example
@@ -56,7 +56,7 @@ WT_CM = 1 | 16
 
 
 def l2_bmx(recv_cap, experts, *, bm):
-    """Row tiles at most: every expert's rows padded to 256 (``bm``: the GEMM2 item's rows, the row tile's height)."""
+    """Row tiles at most: every expert's rows padded to ``bm`` (the GEMM2 item's rows, the row tile's height)."""
     return (int(recv_cap) + bm - 1) // bm + int(experts) + 1
 
 
@@ -196,7 +196,7 @@ def store_quant_wt(
     remat,
     lean=0,
 ):
-    """Example 13's ``store_quant_remat`` (= aiter's ``SiluQuantEpilogue._store_quant_vec8`` with the lane id from
+    """:func:`.tile_hoist.store_quant_remat` (= aiter's ``SiluQuantEpilogue._store_quant_vec8`` with the lane id from
     ``opaque_lane`` when ``remat``) with both stores written through (``WT_CM``): the same values to the same
     addresses (the tile view's and the scale view's own buffer resources), only the cache policy differs.
     """
@@ -275,4 +275,5 @@ def store_quant_wt(
     wait_lds_barrier()
 
 
-# The GEMM2 side's ticket loop and spin are in gemm2 (``l2_addr``): a dynamic loop must be in the kernel body.
+# The GEMM2 side's ticket loop and spin are in gemm2's kernel body (its ``l2_add`` on the head word): a dynamic loop
+# must be in the kernel body.

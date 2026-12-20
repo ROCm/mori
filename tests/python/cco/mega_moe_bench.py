@@ -44,7 +44,7 @@ returned as one row), aiter's other routes against ``fp8y`` / ``y32``; every che
 the closest reference passed decides. ``--rounds 0`` skips timing.
 
 Arm spec: ``--arms "a:MM_X=1,MM_Y=2;b:"``; an UPPERCASE key is an env var, a lowercase key is a
-``MegaMoeOp`` constructor keyword (value parsed as a python literal, e.g. ``head_rows=128``).
+``MegaMoeOp`` constructor keyword (value parsed as a python literal, e.g. ``_head_rows=128``).
 Small path: ``--arms "final:MM_SMALL=0;small:"`` (auto up to m_max 512), ``small=512`` as a keyword;
 ``small_set=512.tail_ctl=8`` sets the small kernel's compile kwargs (``key=v+bucket.key=v``, test only);
 ``--hint`` passes ``max_tokens`` = the max T over ranks to every op arm (with m_max > cap, the hint is what

@@ -29,9 +29,13 @@ replaces a fixed sleep before every launch.
 
 import os
 import subprocess
+import sys
 import time
 
 _KFD_PROC = "/sys/class/kfd/kfd/proc"
+#: SDMA queues of the previous launch are not always reclaimed at once (anvil.cpp): the one failure worth a retry
+QUEUE_EXHAUSTED = "anvil.cpp"
+SETTLE_SECONDS = 20
 
 
 def kfd_pids():
@@ -49,3 +53,42 @@ def run(cmd, settle_timeout=20, **kwargs):
     while kfd_pids() - before and time.monotonic() < deadline:
         time.sleep(0.1)
     return result
+
+
+def torchrun(script, *args, world, env=None, timeout=1200, cwd=None):
+    """``script`` on ``world`` local ranks (``torch.distributed.run``, loopback sockets, SDMA on unless ``env``
+    says otherwise), retried once after an anvil.cpp failure; returns stdout + stderr. A failed launch raises
+    AssertionError with the output's tail."""
+    env = {**os.environ, **(env or {})}
+    env.setdefault("MORI_SOCKET_IFNAME", "lo")
+    env.setdefault("MORI_ENABLE_SDMA", "1")
+    cmd = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        f"--nproc_per_node={world}",
+        str(script),
+        *args,
+    ]
+    for last in (False, True):
+        result = run(
+            cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout
+        )
+        output = result.stdout + result.stderr
+        if result.returncode == 0:
+            return output
+        if last or QUEUE_EXHAUSTED not in output:
+            raise AssertionError(output[-4000:])
+        time.sleep(SETTLE_SECONDS * 3)
+
+
+def need_gpus(world):
+    """A pytest mark: skip without ``world`` GPUs."""
+    import pytest
+    import torch
+
+    return pytest.mark.skipif(
+        not torch.cuda.is_available() or torch.cuda.device_count() < world,
+        reason=f"needs {world} GPUs",
+    )

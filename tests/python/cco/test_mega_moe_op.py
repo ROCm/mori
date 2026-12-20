@@ -19,24 +19,21 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""``MegaMoeOp`` on 8 ranks (and 2), against a torch reference (``mega_moe_op_worker.py``):
+"""``MegaMoeOp`` on 8 ranks (and 4 and 2), against a torch reference (``mega_moe_op_worker.py``):
 several token counts on one instance (up to 8192, ``inv_pipe``), ``warmup()``, a graph
 captured at a new token count into an ``out`` allocated in the capture and replayed with fresh
 inputs, back-to-back calls with a late rank and a different token count per rank, every
 route on one rank's experts, ``-1`` ids, a rank with no tokens, the P2P fallback, two
 layers through one instance with ``out=``, the SDMA self-test, and what the constructor
 refuses. MiniMax M3's small path (``small=``, ``max_tokens=``), alone and mixed with the big
-one on an instance; skipped where the op has none. DeepSeek V4.1 Flash with its 384 experts: 96 a rank
+one on an instance; skipped where the path is off. DeepSeek V4.1 Flash with its 384 experts: 96 a rank
 on 4 ranks through every big-path case, and its small path at EP4 and EP8.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import pathlib
-import sys
-import time
 
 import pytest
 
@@ -49,65 +46,21 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 WORKER = pathlib.Path(__file__).with_name("mega_moe_op_worker.py")
 WORLD = 8
 
-#: SDMA queues from the previous 8-rank launch are not always reclaimed at once
-#: (anvil.cpp); the only failure worth one retry.
-_QUEUE_EXHAUSTED = "anvil.cpp"
-_SETTLE_SECONDS = 20
-
-requires_world = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.device_count() < WORLD,
-    reason=f"needs {WORLD} GPUs",
-)
+_gpus = kfd_settle.need_gpus
+requires_world = _gpus(WORLD)
 
 
-def _spawn(
-    *args: str, timeout: int = 1200, last: bool = False, env=None, world: int = WORLD
-):
-    env = {**os.environ, **(env or {})}
-    env.setdefault("MORI_SOCKET_IFNAME", "lo")
-    env.setdefault("MORI_ENABLE_SDMA", "1")
-    result = kfd_settle.run(
-        [
-            sys.executable,
-            "-m",
-            "torch.distributed.run",
-            "--standalone",
-            f"--nproc_per_node={world}",
-            str(WORKER),
-            *args,
-        ],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
+def _run_cases(*args: str, env=None, world: int = WORLD):
+    """The worker's ``RESULT_JSON`` records by case: ``{case: [one record a rank]}``."""
+    output = kfd_settle.torchrun(
+        WORKER, *args, world=world, env=env, timeout=1200, cwd=REPO_ROOT
     )
-    output = result.stdout + result.stderr
-    if result.returncode != 0:
-        if _QUEUE_EXHAUSTED in output and not last:
-            return None
-        raise AssertionError(output[-4000:])
     lines = [ln for ln in output.splitlines() if ln.startswith("RESULT_JSON ")]
     assert lines, output[-4000:]
     return {
         r["case"]: r["ranks"]
         for r in (json.loads(ln.removeprefix("RESULT_JSON ")) for ln in lines)
     }
-
-
-def _run_cases(*args: str, env=None, world: int = WORLD):
-    recs = _spawn(*args, env=env, world=world)
-    if recs is None:
-        time.sleep(_SETTLE_SECONDS * 3)
-        recs = _spawn(*args, last=True, env=env, world=world)
-    return recs
-
-
-def _gpus(world):
-    return pytest.mark.skipif(
-        not torch.cuda.is_available() or torch.cuda.device_count() < world,
-        reason=f"needs {world} GPUs",
-    )
 
 
 @pytest.fixture(scope="module")
@@ -241,10 +194,7 @@ def test_swigluoai_activation():
         assert not bad, (key, bad)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.device_count() < 4,
-    reason="needs 4 GPUs",
-)
+@_gpus(4)
 def test_the_largest_token_count():
     """``T == m_max == 1 << 15`` on 4 ranks (hidden 2048, inter 256, 16 experts, top-1): the
     token count fills the 16 bits of the kernel argument it is packed into."""
@@ -253,10 +203,7 @@ def test_the_largest_token_count():
     assert not bad, bad
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.device_count() < 2,
-    reason="needs 2 GPUs",
-)
+@_gpus(2)
 def test_two_ranks():
     recs = _run_cases("--case", "all", world=2)
     for key in ("correct", "skew", "routes", "layers", "p2p", "warmup"):
@@ -265,7 +212,7 @@ def test_two_ranks():
 
 
 def _small_ran(recs):
-    """Skip unless the launch ran the small path (an op without one, or the path off here)."""
+    """Skip unless the launch ran the small path (off here: an unsupported node or ``MM_SMALL=0``)."""
     skips = [r["skip"] for r in recs["path"] if "skip" in r]
     if skips:
         pytest.skip(skips[0])

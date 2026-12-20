@@ -58,7 +58,8 @@ variable                  kwarg            kind        alike  default     meanin
 ``MM_SPLIT_GATE``         ..               tuning      no     1           0: split calls post their copies after the rows
 ``MM_SPLIT_ADD``          ..               tuning      no     1           0: the op adds ``shared_dense``'s rows after the
                                                                           compute kernel
-``MM_SPLIT_CTAS``         ..               tuning      no     64          workgroups of the split dispatch kernel
+``MM_SPLIT_CTAS``         ..               tuning      no     64          the split dispatch kernel's quantizing
+                                                                          workgroups (plus the poster with the gate)
 ``MM_FX``                 ..               tuning      yes    1279        big path: fixed-cost bits (op.py)
 ``MM_RULE``               ..               tuning      yes    by layout   big path: bit 1 the wide GEMM2 items and grid
                                                                           layout, bit 2 the streamed weights (op.py)
@@ -234,4 +235,4 @@ def switches() -> list:
     ]
 
 
-__all__ = ["KINDS", "Options", "disagreement", "mori_flag", "switches"]
+__all__ = ["Options", "disagreement", "mori_flag", "switches"]

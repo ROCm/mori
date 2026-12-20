@@ -98,7 +98,7 @@ def test_layout_sizes(cap, layout):
         meta,
     )
     assert S.small_window_bytes(cap, world=W, epr=E, topk=K, hidden=H) == lay["total"]
-    # M3 ~37 / ~74 MiB at EP8 (plan sec. 1 A5: aiter's comb_inp size), ~19 / ~37 at EP4; DSv4 by layout
+    # M3 ~37 / ~74 MiB at EP8 (aiter's comb_inp size), ~19 / ~37 at EP4; DSv4 by layout
     want = {
         M3_LAYOUTS[0]: (36.9, 73.8),
         EP4: (18.7, 37.4),
@@ -160,7 +160,7 @@ def _grid():
 
 
 def test_cap_rule_subset_of_window_rule():
-    """The constructor allocates the small window => window_bytes_for counted it (plan sec. 2)."""
+    """The constructor allocates the small window => window_bytes_for counted it."""
     n_on = 0
     for g in _grid():
         try:
@@ -523,7 +523,7 @@ def test_bucket_table(cap, layout):
         == 1
     )
     if m3:
-        assert rows[64] == rows[256]  # one kernel (plan sec. 3 table)
+        assert rows[64] == rows[256]  # one kernel
         assert rows[128]["b_nt"] == 0 and rows[128]["g2_early"] == (2, 2)
     act0 = "swigluoai" if m3 else "silu"
     assert rows[1]["act"] == act0 and rows[1]["swiglu_limit"] == (7.0 if m3 else 10.0)

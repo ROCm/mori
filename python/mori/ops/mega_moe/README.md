@@ -119,7 +119,7 @@ tuning (A/B and measurement; the defaults are the measured best), test (diagnost
 | `MM_SPLIT_PACK` | | tuning | yes | config | `1` / `0`: every split call / none sends a peer only its tokens' rows (config `SPLIT_PACK`) |
 | `MM_SPLIT_GATE` | | tuning | no | 1 | 0: split calls post their copies after the rows |
 | `MM_SPLIT_ADD` | | tuning | no | 1 | 0: the op adds `shared_dense`'s rows after the compute kernel |
-| `MM_SPLIT_CTAS` | | tuning | no | 64 | workgroups of the split dispatch kernel |
+| `MM_SPLIT_CTAS` | | tuning | no | 64 | the split dispatch kernel's quantizing workgroups (plus the poster with the gate) |
 | `MM_FX` | | tuning | yes | 1279 | big path: the fixed-cost bits ([How it works](#how-it-works)) |
 | `MM_RULE` | | tuning | yes | by layout | big path: bit 1 the wide GEMM2 items and grid layout, bit 2 the streamed weights ([DeepSeek V4](#deepseek-v4)) |
 | `MM_SILU_RCP` | | tuning | no | 0 | 1: GEMM1's SiLU with a reciprocal (`act="silu"`, 1 ulp); 2: in every build |
@@ -1804,7 +1804,8 @@ Measured at EP8 and EP4 (the tables above):
 | file | |
 |---|---|
 | `op.py` | `MegaMoeOp`: windows, tables, builds, the call |
-| `weights.py` | `preshuffle_weights` |
+| `options.py` | every switch the op reads (the [Switches](#switches) table), read once at construction |
+| `weights.py` | `MegaMoeWeights`, `preshuffle_weights`, `preshuffle_shared_weights` |
 | `fused.py` | the one-launch kernel: stage1 phase, GEMM2 phase, handoff, combine |
 | `dispatch.py` | prepare, SDMA dispatch, device-side arm, layout, tile scheduler |
 | `gemm1.py`, `tile_hoist.py` | GEMM1 over the landed rows (ready-first, tile-loop changes) |
@@ -1812,7 +1813,7 @@ Measured at EP8 and EP4 (the tables above):
 | `gemm2.py` | the 8-wave GEMM2 with SDMA return puts |
 | `stage2.py` | the return window layout, the SDMA helpers, the combine |
 | `small.py` | the small path: its window, tables, selection rule and launch |
-| `dc_kernels.py` | the small path's decode-communication setup and release kernels (queue probe, re-ring) |
+| `dc_kernels.py` | the small path's decode-communication setup and release kernels (queue probe, re-ring) and the split calls' dispatch kernel |
 | `_vendor/` | the aiter helpers, copied |
 | `_vendor/small/` | aiter's small-input kernel and its helpers, copied; `config.py` = the token buckets' compile settings |
 | `tests/python/cco/gen_small_config_dsv4.py` | regenerates and checks `config.py`'s DeepSeek V4 rows from aiter's `mega_moe_config.py` (CPU) |

@@ -55,8 +55,8 @@ skewed routing can make several times the even share -- and is sized ``send_slac
 fallback: GEMM2 stores it into the origin rank's ``comb_inp[slot]`` (a second region of the same
 window, reached through ``lsa_ptr``), and the combine reads it from there.
 
-Rows are transported as fp8 with one e8m0 scale per 32 values, payload then scales, inline, so one
-contiguous put still carries a whole row.
+Rows are transported as bf16 (the default) or, with ``comb_rows="fp8"``, as fp8 with one e8m0 scale per 32
+values, payload then scales, inline; either way one contiguous put carries a whole row.
 
 ``build_combine(opt=True)``: the combine without its per-block release before the counter atomic
 (the inv resets are write-through stores, waited for before the atomic), with the block's inv slots
@@ -206,8 +206,8 @@ def sdma_put_run(
     ATOMIC into our own signal pool, and nothing here waits on it -- completion
     is the peer's remote signal or ``quiet_queue``. Dropping it is one packet
     less per put (-3.6% stage2+combine at 2048 tokens/rank, -0.5% at 8192).
-    ``remote_signal`` hangs the completion signal on this put instead (see
-    ``sdma_finish_peer``).
+    ``remote_signal`` hangs the completion signal on this put instead (a run's last put;
+    :func:`sdma_signal_peer` signals a peer whose last chunk was empty).
 
     One put for the whole run. Puts are asynchronous -- each reserves a slot,
     writes the copy descriptor and rings the doorbell -- but a queue is a ring
@@ -276,9 +276,10 @@ def build_combine(
     act_only=False,
     ld_first=0,
 ):
-    """Kernel 3: finish the transfer and reduce.
+    """The combine: finish the transfer and reduce (traced into the one-launch kernel as its last phase,
+    ``fused.kernel_of``).
 
-    One launch, in phases:
+    In phases:
 
       A. wait for every peer's flag for this call (acquire);
       B. ``out[t] = sum_k row[inv[t*topk+k]]`` in f32, one block per token in turn. A slot's

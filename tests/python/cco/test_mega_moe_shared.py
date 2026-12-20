@@ -31,10 +31,7 @@ the constructor and a call refuse.
 
 from __future__ import annotations
 
-import os
 import pathlib
-import sys
-import time
 
 import pytest
 
@@ -46,72 +43,24 @@ pytest.importorskip("triton")
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 WORKER = pathlib.Path(__file__).with_name("mm_shared_check.py")
-_QUEUE_EXHAUSTED = "anvil.cpp"
-_SETTLE_SECONDS = 20
-#: the layouts' small-path keys (world, experts a rank, hidden, inter, topk) by net and world
-_LAYOUTS = {
-    ("m3", 8): (8, 16, 6144, 3072, 4),
-    ("m3", 4): (4, 32, 6144, 3072, 4),
-    ("flash", 8): (8, 48, 5120, 2304, 6),
-    ("flash", 4): (4, 96, 5120, 2304, 6),
-    ("v4_pro", 8): (8, 48, 7168, 3072, 6),
-    ("v4_pro", 4): (4, 96, 7168, 3072, 6),
-}
-
-
-def _gpus(world):
-    return pytest.mark.skipif(
-        not torch.cuda.is_available() or torch.cuda.device_count() < world,
-        reason=f"needs {world} GPUs",
-    )
-
-
-def _spawn(world, *args, last=False):
-    env = {**os.environ}
-    env.setdefault("MORI_SOCKET_IFNAME", "lo")
-    env.setdefault("MORI_ENABLE_SDMA", "1")
-    result = kfd_settle.run(
-        [
-            sys.executable,
-            "-m",
-            "torch.distributed.run",
-            "--standalone",
-            f"--nproc_per_node={world}",
-            str(WORKER),
-            *args,
-        ],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=1800,
-    )
-    output = result.stdout + result.stderr
-    if result.returncode != 0:
-        if _QUEUE_EXHAUSTED in output and not last:
-            return None
-        raise AssertionError(output[-4000:])
-    return output
+_gpus = kfd_settle.need_gpus
 
 
 def _check(world, net="m3"):
-    small = pytest.importorskip("mori.ops.mega_moe.small")
-    if _LAYOUTS[(net, world)] not in getattr(small, "LAYOUTS", (small.LAYOUT,)):
-        pytest.skip(f"the small path has no {net} EP{world} layout")
     if net != "m3":
         pytest.importorskip("aiter")
-    args = (
+    out = kfd_settle.torchrun(
+        WORKER,
         "--part",
         "check",
         "--net",
         net,
         "--cases",
         "eager,uneven,late,graph,skew,fallback,rule,reject",
+        world=world,
+        timeout=1800,
+        cwd=REPO_ROOT,
     )
-    out = _spawn(world, *args)
-    if out is None:
-        time.sleep(_SETTLE_SECONDS * 3)
-        out = _spawn(world, *args, last=True)
     lines = [ln for ln in out.splitlines() if ln.startswith("CHECK")]
     done = [ln for ln in lines if ln.startswith("CHECK_DONE")]
     assert done, out[-4000:]
@@ -130,7 +79,7 @@ def test_shared_mode_ep8_matches_the_dense_shared_expert():
 
 @_gpus(4)
 def test_shared_mode_ep4_matches_the_dense_shared_expert():
-    """EP4 (32 experts a rank), when the small path supports the layout."""
+    """EP4 (32 experts a rank)."""
     _check(4)
 
 
