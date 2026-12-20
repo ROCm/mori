@@ -708,9 +708,8 @@ class SmallPath:
         for b, kw in self._kw.items():
             if b in tail and "sdma_tail" not in kw:
                 kw["sdma_tail"] = tail[b]
-        # MM_SPLIT=1: a routed op adds shared_dense itself, split or not
-        self.split_req = opts.split_calls
-        self.split = self.split_req and "split_in" in params
+        # split calls (split_calls / MM_SPLIT=1), where the kernel has the split entry
+        self.split = opts.split_calls and "split_in" in params
         if self.split:
             # calls whose EP-wide hint has at least split_min tokens split (config SPLIT_MIN, env MM_SPLIT_MIN)
             self.split_min = opts.split_min

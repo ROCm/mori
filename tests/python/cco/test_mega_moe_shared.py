@@ -25,8 +25,8 @@ ATOM's Expert on block-scaled weights), with ``routed.add_(shared)``.
 
 Every case runs ``mm_shared_check.py --part check`` (one torchrun): eager calls at the decode token counts and every
 GEMM1 K split, per-rank token counts with empty ranks and mixed splits, a late rank, back-to-back graph replays with
-fresh inputs, back-to-back calls with a late rank, the routed-only fallback with ``shared_dense``, and the arguments
-the constructor and a call refuse.
+fresh inputs, back-to-back calls with a late rank, the routed-only fallback with ``shared_dense``, a routed op with
+``shared_dense`` (its routed sum plus it), and the arguments the constructor and a call refuse.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ def _check(world, net="m3"):
         "--net",
         net,
         "--cases",
-        "eager,uneven,late,graph,skew,fallback,rule,reject",
+        "eager,uneven,late,graph,skew,fallback,rule,routed,reject",
         world=world,
         timeout=1800,
         cwd=REPO_ROOT,

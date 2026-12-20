@@ -1136,7 +1136,7 @@ def main():
         type=int,
         default=0,
         help="the net's shared expert intermediate size (3072 for M3); builds its weights and "
-        "checks every arm with dense=1 or shared_inter= against routed + shared",
+        "checks every arm with dense=, sd=1 or shared_inter= against routed + shared",
     )
     p.add_argument(
         "--shared-fmt",
@@ -1144,8 +1144,8 @@ def main():
         default="1x32",
         help="with --shared: the shared expert's format; v41 / pro: DeepSeek V4.1 Flash (32x32) / V4 Pro (128x128) "
         "block-scaled weights from aiter_arm (aiter's shared arms use the same), op arms dense=3 / dense=4 add ATOM's "
-        "dense chain; a shared_inter= or MM_SPLIT=1 arm with sd=1 passes it (1x32: dense=2's) as the op's "
-        "shared_dense",
+        "dense chain; an op arm with sd=1 passes it (1x32: dense=2's) as the op's shared_dense (checked as "
+        "routed + shared)",
     )
     p.add_argument(
         "--tpat",
@@ -1328,9 +1328,6 @@ def main():
                         fn = dsv4_dense_fn(model, fn, pre=dense == 3)
                     elif dense:
                         fn = dense_shared_fn(model, fn, dense, n_copies)
-                    sp = bool(sd) and getattr(
-                        getattr(op, "_small", None), "split_req", False
-                    )
                     arms.append(
                         Arm(
                             name,
@@ -1338,7 +1335,7 @@ def main():
                             fn,
                             op,
                             mm_a,
-                            shared=bool(dense) or fused_sh or sp,
+                            shared=bool(dense or sd) or fused_sh,
                         )
                     )
                     if dense == 3 or (sd and pre):

@@ -30,8 +30,8 @@ AITER's 1x32 MXFP8 GEMMs; DeepSeek V4.1 Flash / V4 Pro, mega_moe_bench.Model.den
 worst element in BF16 ulps). Cases: eager per T; T lists that differ per rank (T = 0 ranks, mixed GEMM1 K splits); a
 late rank (sleep before its call); back-to-back graph replays with fresh inputs per replay; back-to-back calls with
 per-rank T and a late rank, no host sync (skew); odd ranks on the routed-only variant + ``shared_dense`` (fallback);
-``shared_dense`` on every call, the layout's dense buckets on routed + dense (rule); opt-in: constructor refusals
-(reject).
+``shared_dense`` on every call, the layout's dense buckets on routed + dense (rule); R with ``shared_dense``
+against R's output plus it (routed); opt-in: constructor refusals (reject).
 ab: arm "r" = R, "d" = R + the ATOM dense chain + add, "s" = S ("t" = S2 with --env2), one CUDA graph each, rounds
 interleaved in both orders; a round = the slowest rank's median of the replays.
 """
@@ -119,7 +119,9 @@ def main():
         default=0,
         help="1: op.warmup() both ops first (compiles every variant)",
     )
-    p.add_argument("--cases", default="eager,uneven,late,graph,skew,fallback,rule")
+    p.add_argument(
+        "--cases", default="eager,uneven,late,graph,skew,fallback,rule,routed"
+    )
     args = p.parse_args()
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
     dist.init_process_group(backend="cpu:gloo")
@@ -359,6 +361,15 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
             exp = (r.float() + dense(x).float()).bfloat16()
             torch.cuda.synchronize()
             report(f"rule{int(op_s._small.dense_rows(Tr))}", Tr, compare(s, exp))
+    # 4e. a routed op with shared_dense: its routed sum plus shared_dense(x), as a caller adding it
+    for j, T in enumerate((0, 1, 7, 64, 200) if "routed" in cases else ()):
+        Tr = T + rank if T else 0
+        ((x, wts, ids),) = mb.make_inputs(net, Tr, "uniform", rank, 980 + j)
+        r = op_r(x, wts, ids, max_tokens=hint).clone()
+        s = op_r(x, wts, ids, max_tokens=hint, shared_dense=dense).clone()
+        exp = (r.float() + dense(x).float()).bfloat16() if Tr else r
+        torch.cuda.synchronize()
+        report(f"routed{j}", Tr, compare(s, exp))
     # 5. what the API refuses (before any window is allocated)
     if "reject" in cases:
 

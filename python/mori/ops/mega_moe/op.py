@@ -1090,7 +1090,7 @@ class MegaMoeOp:
         ``-1`` gets zeros; ids >= ``experts`` are undefined), ``0 <= T <= m_max``, all contiguous and on the
         instance's device, which must be the current device. ``T`` may differ per rank (0 included). Returns bf16
         ``[T, hidden]``: the top-k weighted sum of the experts' outputs (a ``routed_scaling_factor`` must be folded
-        into ``topk_weights``), plus the shared expert in shared-expert mode.
+        into ``topk_weights``), plus the shared expert (shared-expert mode, or ``shared_dense``).
 
         ``expert_weights``: this call's layer (:func:`preshuffle_weights`), instead of the bound
         one; every rank passes the same layer. ``out``: a caller-owned contiguous bf16
@@ -1111,16 +1111,15 @@ class MegaMoeOp:
         ``[T, hidden]``, called on ``stream`` (not at ``T = 0``); the op adds its rows to the output (as
         ``routed.add_(shared)``). Pass it on every rank or on none.
 
+        - Routed op: the output is the routed sum plus ``shared_dense(x)`` on every path (small, split, big, several
+          passes: called once on all of ``x``), bit for bit what the caller gets adding it after the call. Split calls
+          (``split_calls`` / ``MM_SPLIT=1``) take ``max_tokens`` at least the layout's SPLIT_MIN, with or without it.
         - Shared-expert op (``shared_inter``), small path only: a rank whose ``T`` rows take dense kernels the fused
           tiles do not reproduce, or whose ``T`` runs faster as routed + dense (config SH_DENSE_TOKENS), runs the
           routed-only kernel and adds ``shared_dense(x)`` (bit for bit the dense path); without it that rank fuses
           (at K split 1 where the rows are not reproduced, with a warning). With split calls on, a call with
           ``shared_dense`` and ``max_tokens`` at least the layout's shared-mode SPLIT_MIN splits; one without it
           fuses. The choice must be the same on every rank: ranks that differ hang.
-        - Routed op with split calls requested (``split_calls`` / ``MM_SPLIT=1``): every small-path call adds
-          ``shared_dense(x)`` when given, split or not; split calls take ``max_tokens`` at least the layout's
-          SPLIT_MIN, with or without it. Big-path calls do not use it.
-        - Routed op otherwise: not used.
 
         Split calls run as three launches on ``stream``: the dispatch kernel (this rank's rows to the peers on the
         copy engines), ``shared_dense(x)`` while they move, then the bucket's compute kernel, which adds
@@ -1149,10 +1148,13 @@ class MegaMoeOp:
                 raise ValueError(f"out must be on {self.device}, got {out.device}")
             out_view = out
         hint = self.m_max if max_tokens is None else max_tokens
+        st = torch.cuda.current_stream(self.device) if stream is None else stream
+        # a routed op adds shared_dense on every path; a shared-expert op only where it runs routed-only
+        add = None if self.shared_inter else shared_dense
         if hint > self.max_tok:
-            return self._call_passes(x, topk_weights, topk_ids, w, out_view, stream, hint)
+            self._call_passes(x, topk_weights, topk_ids, w, out_view, st, hint)
+            return self._add_dense(out_view, x, add, st)
         if self._small is not None and small_selected(self._small_cap, self.m_max, max_tokens):
-            st = torch.cuda.current_stream(self.device) if stream is None else stream
             rm = self._small_rm_for(hint) if self._small_rm else 0
             if (
                 self._small.split
@@ -1181,17 +1183,12 @@ class MegaMoeOp:
                     with torch.cuda.stream(st):
                         out_view.add_(z)
                 return out_view
-            dense = shared_dense is not None and (
-                self._small.dense_rows(tokens)
-                or (self._small.split_req and not self.shared_inter and tokens > 0)
-            )
+            # shared-expert op: a rank whose rows run routed-only (dense_rows) adds shared_dense
+            ro = shared_dense is not None and self._small.dense_rows(tokens)
             self._small(
-                x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st, routed_only=dense, merge=rm,
+                x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st, routed_only=ro, merge=rm,
             )
-            if dense:
-                with torch.cuda.stream(st):
-                    out_view.add_(shared_dense(x))
-            return out_view
+            return self._add_dense(out_view, x, shared_dense if ro else add, st)
         if self.shared_inter:
             raise ValueError("shared_inter: the shared expert runs on the small path only (max_tokens > m_max?)")
         key = self._key(tokens, hint, max_tokens)
@@ -1203,11 +1200,17 @@ class MegaMoeOp:
             self.tables.out.view(torch.uint8).view(-1), w.w2.view(-1), self.tables.out_scale,
             w.w2_scale.view(-1), fx.Int64(self.p2p_comb.data_ptr()), fx.Int64(self._tabs[key[7]].data_ptr()),
         ]
-        st = torch.cuda.current_stream(self.device) if stream is None else stream
         _run_compiled(
             b.fused, *args1, *args2, fx.Int64(self.hbar.data_ptr()), fx.Int64(out_ptr | tokens << 48),
             fx.Stream(st.cuda_stream),
         )
+        return self._add_dense(out_view, x, add, st)
+
+    def _add_dense(self, out_view, x, shared_dense, st) -> torch.Tensor:
+        """``out_view.add_(shared_dense(x))`` on stream ``st`` when given (not at ``T = 0``)."""
+        if shared_dense is not None and x.shape[0]:
+            with torch.cuda.stream(st):
+                out_view.add_(shared_dense(x))
         return out_view
 
     def _call_passes(self, x, wts, ids, w, out, stream, hint: int) -> torch.Tensor:
@@ -1256,8 +1259,8 @@ class MegaMoeOp:
                 rm = self._small_rm_for(h) if self._small_rm else 0
                 calls += [(t, h) for t in self._small.warm_tokens(h, merge=rm)]
                 dense_calls += [(t, h) for t in self._small.warm_tokens(h, routed_only=True, merge=rm)]
-                if sp and self.shared_inter and h >= self._small.split_min:
-                    # the fused op's split calls (they take shared_dense): every bucket's routed-only variant
+                if sp and h >= self._small.split_min:
+                    # split calls with shared_dense (a fused op's only ones): every bucket's adding variant
                     dense_calls += [(t, h) for t in self._small.warm_tokens(h, merge=rm)]
         if self._small is None or self.m_max > self._small_cap:
             calls += self._big_warm_calls(1 if self._small is None else self._small_cap + 1)
@@ -1266,7 +1269,7 @@ class MegaMoeOp:
             ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
             wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)
             self(x, wts, ids, expert_weights=w, max_tokens=hint)
-        for tokens, h in dense_calls:  # the routed-only variants of the shared mode's dense rows
+        for tokens, h in dense_calls:  # the variants of calls with shared_dense
             x = torch.zeros((tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
             ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
             wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)

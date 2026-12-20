@@ -151,13 +151,12 @@ The decode communication and split calls also need mori's `MORI_ENABLE_SDMA=1` a
   number of passes ([Passes](#passes)), the return merge and split calls.
 - `shared_dense=`: the layer's dense shared expert as the framework runs it, a callable `x -> bf16 [T, H]` called on
   `stream` (not at `T = 0`); the op adds its rows to the output. Pass it on every rank or on none.
+  - A routed op: the output is the routed sum plus `shared_dense(x)` on every path (small, split, big, several
+    passes: called once on all of `x`), bit for bit what the caller gets adding it after the call.
   - An op with `shared_inter=`: a rank whose rows take dense kernels the fused tiles do not reproduce, or whose `T`
     runs faster as routed + dense (config `SH_DENSE_TOKENS`), runs the routed-only kernel and adds
     `shared_dense(x)`; with split calls on, a call with `shared_dense` and `max_tokens` at least the layout's
     shared-mode `SPLIT_MIN` splits. Ranks that differ hang.
-  - A routed op with split calls requested: every small-path call adds `shared_dense(x)` when given, split or not.
-    Big-path calls do not use it.
-  - A routed op otherwise: not used.
 
 ### Lifetime and limits
 
@@ -553,27 +552,26 @@ with no host work. The weights are the same `MegaMoeWeights`.
   M3 EP4 fused 0.88-0.92 / 0.82-0.91 at T 3-5 (aiter + ATOM's dense shared
   expert).
 - **Split calls (`split_calls=True` / `MM_SPLIT=1`, alike on every rank with `MM_SPLIT_MIN`;
-  ranks that differ raise at construction, naming them).** A call that
-  passes `shared_dense=` (on every rank, as the call's other arguments)
-  with a hint of at least the layout's threshold
+  ranks that differ raise at construction, naming them).** A call with a
+  hint of at least the layout's threshold
   (config `SPLIT_MIN`: M3 EP8 256, M3 EP4 256, V4 Pro EP8 192 and 512 for
   the fused op, V4 Pro EP4 192 and 448 for the fused op, V4.1 Flash EP8 256,
-  V4.1 Flash EP4 256 and 512 for the fused op; `MM_SPLIT_MIN` overrides)
-  runs as three launches on the caller's stream: a dispatch kernel that
-  quantizes the rows and sends them, with their routes, to every peer on
-  copy-engine queues 1-3; the caller's `shared_dense(x)` while they move;
-  then the bucket's compute kernel on the landed rows, whose reducers add
-  `shared_dense`'s rows to the routed sum (`MM_SPLIT_ADD=0`: the op adds
-  them after the kernel).
+  V4.1 Flash EP4 256 and 512 for the fused op; `MM_SPLIT_MIN` overrides),
+  on a fused op one that passes `shared_dense=` (on every rank, as the
+  call's other arguments), runs as three launches on the caller's stream:
+  a dispatch kernel that quantizes the rows and sends them, with their
+  routes, to every peer on copy-engine queues 1-3; the caller's
+  `shared_dense(x)` while they move; then the bucket's compute kernel on
+  the landed rows, whose reducers add `shared_dense`'s rows to the routed
+  sum (`MM_SPLIT_ADD=0`: the op adds them after the kernel).
   An extra workgroup of the dispatch kernel posts the copies at its start,
   parked on the engines until the last workgroup tags the call
   (`MM_SPLIT_GATE=0`: posted after the rows). Split calls with a hint of at
   least 384 (V4.1 Flash EP8 / EP4) or 512 (M3 EP8) send a peer only its
   tokens' rows (config `SPLIT_PACK`; `MM_SPLIT_PACK=1` / `0`: every split
   call / none, alike on every rank).
-  Other calls run routed + `shared_dense` (routed op) or fused (fused op),
-  and a routed op built with it adds `shared_dense` itself on every call.
-  The outputs are bit for bit those of routed + `shared_dense`. It needs
+  Other calls run as without split calls. The outputs are bit for bit those
+  of routed + `shared_dense`. It needs
   what the decode communication needs (above; it does not turn on the
   tail); without that split calls are off, with one log line. A late peer
   is waited for as long as it takes, as in the other calls.
