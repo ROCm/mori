@@ -902,11 +902,13 @@ def dsv4_dense_fn(model, inner, pre=False):
 
 
 def split_stamp_log(live, T, rank, world):
-    """MM_SPLIT_STAMPS=1 (test): the last split call's phases per rank (us from the dispatch kernel's entry, or
-    from the compute kernel's for its own), median and max over ranks."""
+    """MM_SPLIT_STAMPS=1 (test; the process's or an arm's): the last split call's phases per rank (us from the
+    dispatch kernel's entry, or from the compute kernel's for its own), median and max over ranks.
+    """
     for a in live:
         sp = getattr(getattr(a.op, "_small", None), "split", False)
-        if not sp:
+        # the op's own switch (read at construction: the arm's env, else the process's)
+        if not sp or not getattr(getattr(a.op, "_opts", None), "split_stamps", False):
             continue
         st = a.op._small.split_stamps()
 
@@ -2331,8 +2333,7 @@ def main():
                     dist.all_gather_object(gat, meds)
                     for a in live:
                         per_round[a.name].append(max(m[a.name] for m in gat))
-                if os.environ.get("MM_SPLIT_STAMPS") == "1":
-                    split_stamp_log(live, T, rank, world)
+                split_stamp_log(live, T, rank, world)
                 for a in live:
                     rs = sorted(per_round[a.name])
                     rec = dict(
