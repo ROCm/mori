@@ -169,3 +169,29 @@ def test_alloc_mem_cached_live_bindings():
 
         with pytest.raises(RuntimeError):
             raw_cco.mem_alloc_ex(comm._raw, 4096, 99)
+
+
+def test_failed_alloc_mem_leaves_no_hip_error():
+    """A failed alloc_mem must not leave its HIP error for the next torch launch."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 1:
+        pytest.skip("requires a GPU")
+
+    from mori.cco import Communicator
+    from mori.jit.hip_driver import _get_hip_lib
+
+    torch.cuda.set_device(0)
+    vram = torch.cuda.get_device_properties(0).total_memory
+    x = torch.ones(1024, device="cuda")
+    hip = _get_hip_lib()
+    uid = Communicator.get_unique_id()
+    # The slot fits twice the VRAM, so it is hipMemCreate that fails.
+    with Communicator.init(1, 0, uid, per_rank_vmm=2 * vram + (4 << 30)) as comm:
+        hip.hipGetLastError()
+        try:
+            with pytest.raises(RuntimeError, match="ccoMemAlloc failed"):
+                comm.alloc_mem(2 * vram)
+            assert hip.hipPeekAtLastError() == 0
+            assert (x + 1).sum().item() == 2 * x.numel()
+        finally:
+            hip.hipGetLastError()  # a failure here must not fail the tests after it
