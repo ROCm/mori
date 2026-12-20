@@ -19,6 +19,9 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+
+// Exercise master victim selection and PeerPool::Evict together. Dropping a key
+// frees as many bytes as demoting it, so check where each victim ends up.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -59,10 +62,7 @@ void RegisterPageBackend(BackendRegistry* registry, TransferEngine* engine, cons
   ASSERT_TRUE(registry->Register(name, std::move(backend)));
 }
 
-// hot offloads to cold on evict, which is the trigger whose only driver is the
-// master. Cold is a distinct medium so the two tiers land in different master
-// buckets; a two-DRAM-tier policy would collapse into one, since the master
-// tracks capacity per TierType and knows nothing of logical tiers.
+// Use distinct media so the master tracks hot and cold capacity separately.
 std::vector<LogicalTierConfig> HotColdOnEvict() {
   LogicalTierConfig hot;
   hot.name = "hot";
@@ -203,11 +203,6 @@ bool WaitFor(const std::function<bool()>& done, std::chrono::milliseconds budget
   return done();
 }
 
-// The whole chain: a tier over its high watermark, through victim selection and
-// the dispatch the master performs, into the pool that owns the bytes. on_evict
-// has to demote here -- dropping the key instead would free the same bytes and
-// look identical to the master, which is why the assertion is on where the key
-// ended up and not on how much was freed.
 TEST(MasterEvictionChain, OverWatermarkTierDemotesIntoTheColdTier) {
   LocalCopyEngine engine;
   BackendRegistry registry;
@@ -293,16 +288,8 @@ TEST(MasterEvictionChain, TierBelowWatermarkIsLeftAlone) {
   }
 }
 
-// promote_mode=move deletes the cold copy once a key is promoted, but the
-// delete races the read lease the triggering read still holds, so it defers: the
-// source parks in draining_sources_ and the promotion reports success. Nothing
-// requeues it, and the one place that drains it is PeerPool::Evict -- so whether
-// `move` ever reclaims anything at all depends entirely on this chain, and a
-// benchmark with no eviction driver reports move and copy as byte-identical.
-//
-// This pins the reclamation down: a master round that names the key frees the
-// parked source and leaves the promoted copy alone. Losing the target instead
-// would be silent data loss, which is the one way move can be worse than copy.
+// The triggering read's lease defers deletion of the cold copy after a move.
+// Once the lease expires, eviction must reclaim only that parked source.
 TEST(MasterEvictionChain, MasterRoundReclaimsTheParkedSourceOfAMovePromotion) {
   // Short enough that the lease which defers the source delete has expired by
   // the time the master's round arrives a second later.

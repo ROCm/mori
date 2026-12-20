@@ -469,9 +469,21 @@ def test_umbpclient_clear_allows_rebind_and_second_clear(master_address):
 
 
 def test_umbpclient_empty_external_kv_updates_are_noops(master_address):
-    with _registered_client(master_address, "empty-update-node") as client:
-        assert client.report_external_kv_blocks([], UMBPTierType.DRAM)
-        assert client.revoke_external_kv_blocks([], UMBPTierType.DRAM)
+    node_id = "empty-update-node"
+    hashes = _make_hashes("empty-update", 3)
+    tier = UMBPTierType.DRAM
+    with _registered_client(master_address, node_id) as client:
+        _bind(client, hashes, tier)
+        for update in (
+            client.report_external_kv_blocks,
+            client.revoke_external_kv_blocks,
+        ):
+            assert update([], tier)
+            matches = client.match_external_kv(hashes)
+            assert len(matches) == 1
+            assert matches[0].node_id == node_id
+            assert set(matches[0].hashes_by_tier) == {tier}
+            assert set(matches[0].hashes_by_tier[tier]) == set(hashes)
 
 
 def test_report_and_match_external_kv_dram(master_address):
