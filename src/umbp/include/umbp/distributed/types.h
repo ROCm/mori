@@ -244,6 +244,7 @@ enum class ClientStatus : int {
   EXPIRED = 2,
 };
 
+// Retained for source compatibility. The master no longer populates these fields.
 struct BlockMetrics {
   std::chrono::system_clock::time_point created_at;
   std::chrono::system_clock::time_point last_accessed_at;

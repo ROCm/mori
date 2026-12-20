@@ -1,15 +1,12 @@
 # UMBP Master Control Plane — Design
 
-**Scope:** Master control plane (`MasterServer`) and the peer-side state it
-projects from (`PoolClient` + `PeerServiceServer` + `PeerDramAllocator`).
-Authoritative for the Mori C++ tree under `src/umbp/`.
+This document covers the master control plane and the peer state
+reported by `PoolClient` and `PeerServiceServer`.
 
-The earlier draft of this doc described a master-led `BlockIndex` that
-serviced `Register`/`Unregister`/`Lookup` RPCs. That design has been
-replaced. The current design is **master-as-advisor**: master holds no
-per-key allocator or page state, peers are the canonical owners of every
-KV block they hold, and the master's `GlobalBlockIndex` is a downstream
-projection driven exclusively by heartbeat-shipped `KvEvent`s.
+Peers own their KV blocks. The master receives location updates in
+heartbeat `KvEvent`s and uses them for routing and eviction. The diagrams
+call this projection `GlobalBlockIndex`. Its implementation is part of
+`InMemoryMasterMetadataStore` (§4.2).
 
 ---
 
@@ -492,8 +489,9 @@ Master-facing service. Sources of truth are the proto file and the
 | `UnregisterClient(UnregisterClientRequest)` | Graceful shutdown. |
 | `Heartbeat(HeartbeatRequest)` | The authoritative update channel. Carries `tier_capacities` (ground truth, including SSD) and `bundles[]` — seq-numbered `EventBundle`s of `KvEvent`s since the last ack, with DRAM/HBM and SSD events merged into one bundle under one monotonic seq. `is_full_sync` flips the request into a complete owned-key set replay; `delta_seq_baseline` carries the cursor for that replay. Response has `acked_seq` and `request_full_sync` for gap recovery. |
 | `RouteGet(RouteGetRequest)` | Pick a replica. A successful lookup refreshes the key's recency and grants a lease. |
-| `RoutePut(RoutePutRequest)` | Pick a target node + tier. Read-only against `ClientRegistry`. |
-| `BatchRouteGet`/`BatchRoutePut` | Parallel-key variants. `BatchRoutePut` also performs **master-side Put dedup**: any key already present in `GlobalBlockIndex` is returned with `already_exists=true` (and no node selection) so the caller can skip the Put entirely — primary defense against re-uploading the same kv-cache from multiple ranks (sglang DP-attention). Peer's `AllocateSlot` carries a key field and applies the same dedup as a defensive layer against master-index lag. |
+| `RoutePut(RoutePutRequest)` | Use the batch placement path for a single key. |
+| `BatchRouteGet` | Fetch eligible locations with `BatchLookupBlockForRouteGet` and select a replica per key. |
+| `BatchRoutePut` | Check residency with `BatchExistsBlock`. Existing keys return `ROUTE_PUT_OUTCOME_ALREADY_EXISTS` without selecting a target, so callers can skip the upload. |
 | `BatchLookup(BatchLookupRequest)` | Probe key residency with `BatchExistsBlock`. Leaves leases, eviction order and per-node RouteGet counters unchanged. |
 | `ReportExternalKvBlocks`/`RevokeExternalKvBlocks`/`MatchExternalKv` | External (unmanaged) cache index. |
 | `ReportMetrics(ReportMetricsRequest)` | Client-side counters/gauges/histograms forwarded to master's Prometheus exposition. |
