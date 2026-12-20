@@ -67,37 +67,11 @@ extent-aware staging (§4).
 
 ## 3. D0 — lift the gate, and be honest about what it buys
 
-Trace what actually happens with the medium test removed.
-
-**Ranged get, key held on this node.** `PoolClient::BatchGetRanges` Phase 1
-resolves the key against each registered backend (`pool_client.cpp:1715`).
-`SsdBackend::BatchResolve` stages the whole object into a DRAM page and
-publishes it under a read lease (`ssd_backend.cpp:380`). `BuildLocalRangeTransfers`
-copies only the requested ranges out of that page. **Correct today.**
-
-**Ranged get, key held remotely.** Phase 2 fetches the whole object into the
-ranged scratch arena via `ExecuteBatchGetPlan` and copies the ranges out
-(`pool_client.cpp:1758`). The owning peer's `SsdBackend` stages it; the wire
-carries the whole object. **Correct today.**
-
-**Ranged put, routed to this node.** `ExecuteLocalPutRangesBatch` allocates a
-slot — for `SsdBackend`, a staging page (`ssd_backend.cpp:243`) — writes the
-ranges straight into it, and commits, which spills the page to disk
-(`ssd_backend.cpp:295`). Because a ranged put *tiles* its object (invariant 3),
-every byte of the page is written before the spill. **Correct today, and with no
-penalty**: the disk sees exactly the one whole-object write it would have seen
-anyway.
-
-**Ranged put, routed remotely.** Assembled in the scratch arena and sent as one
-contiguous object. **Correct today.**
-
-So D0 is: delete the medium test and let `SupportsRangedIO()` mean what its name
-says — the arena check above it already carries the opt-in.
-
-```diff
--  return config_.distributed.has_value() && config_.distributed->medium != UMBPMedium::SSD;
-+  return true;   // ranged_scratch_size_ != 0 was already checked above
-```
+D0 removed the SSD exclusion from `SupportsRangedIO()`. At that stage, a
+local put filled the SSD staging page directly and a remote put assembled
+the object in scratch first. Both wrote the complete object once. A get
+still staged the entire object on the owner and transferred it in full
+for a remote read. Only the final copy selected the requested ranges.
 
 What D0 buys, and what it does not:
 
@@ -110,25 +84,10 @@ What D0 buys, and what it does not:
 
 ### 3.1 The flag is a declaration, not a guard
 
-Worth stating plainly because it changes how the rest of this document reads,
-and the implementation is what made it obvious:
-`DistributedClient::BatchGetRanges` and `BatchPutRanges` forward to `PoolClient`
-**unconditionally** — neither consults `SupportsRangedIO()`. The flag is
-something callers *ask*, and the sglang tree connector is the caller that asks.
-
-So D0 does not unblock a code path. It stops the client misreporting a
-capability it always had. Two consequences:
-
-- **The characterization tests had to be written to the conjunction.** A test
-  that only drove the data path would pass against the pre-D0 gate and pin
-  nothing, because the gate never stood in the data path's way. Every case in
-  §10 therefore opens by asserting `SupportsRangedIO()`, so what is pinned is
-  "the client says yes, *and* the bytes are right" — and all five fail against
-  the old gate.
-- **Anything reached by bypassing the flag was already live.** A caller that
-  never asked has been issuing correct ranged I/O against SSD nodes all along.
-  That is not an argument for having left the gate — the connector *did* ask,
-  which is the whole reason the deployment lost the feature.
+`DistributedClient::BatchGetRanges` and `BatchPutRanges` forward to
+`PoolClient` without checking `SupportsRangedIO()`. A successful data
+transfer alone would have missed the original bug. The SSD tests therefore
+check both the advertised capability and the bytes transferred.
 
 ### 3.2 What D0 buys
 
@@ -339,27 +298,14 @@ a shared fix that ranged work happens to force.
 
 ## 7. The standalone UMBP server
 
-The server has no ranged logic of its own — it forwards to the client it was
-configured with, so it inherits D0–D2 whole. Three things must be checked rather
-than assumed:
+The server forwards ranged requests to its backend. A worker caches the
+backend's `supports_ranged_io` flag from `Ping` at connection time.
+`BatchRangeDataRequest` uses `range_counts` to group ranges by key on
+every medium.
 
-- **Capability propagation.** `supports_ranged_io` rides on the `Ping` response
-  (`umbp_standalone.proto:38`, `standalone_server.cpp:265`) and is cached in
-  `StandaloneProcessClient` (`standalone_process_client.h:80`). It is read from
-  the *server's* client, so a server over a distributed backend on an SSD-medium
-  node starts reporting true at D0 with no code change. The flag is cached at
-  connect time; a client that connected before the server's capability changed
-  keeps the stale answer for its lifetime. Pre-existing and acceptable
-  (capabilities do not change under a running server), recorded so it is not
-  later mistaken for a bug.
-- **The opt-in is an env var here.** The server parses
-  `UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES` into `dist.ranged_scratch_size`
-  (`standalone_server_main.cpp:160`), which defaults to zero and therefore
-  defaults ranged I/O off. D0 does not change that — a pure-SSD deployment must
-  set it, and `pure-ssd-mode.md`'s env list should gain it when D0 lands.
-- **The wire format needs nothing.** `BatchRangeDataRequest` flattens ranges
-  behind a `range_counts` prefix (`umbp_standalone.proto:92`) and is
-  medium-agnostic, through D2 included.
+With a master, set `UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES` on the standalone
+server. An engine hosting its own client sets `UMBPDistributedConfig.ranged_scratch_size`
+directly. Masterless clients serve local ranges without scratch.
 
 ---
 
@@ -374,20 +320,10 @@ than assumed:
 | **X1** | `MediumBackend::Contains` probe (§6) | — | removes a resolve-as-probe cost D0 exposes |
 | **D2** | ranged resolve on the peer wire (§5) | D1b | owner reads only the requested extent from SSD |
 
-Recommended order: **D1a → D0 → D1b+D1c → X1 → D2.**
-
-D0 went first in practice, because it is two lines and unblocks the deployment
-immediately; D1a is inert on its own and unblocks the only phase that delivers
-a disk-side saving, so it is next. D1b and D1c ship together — D1b without D1c
-is a silent-wrong-bytes bug on the default configuration.
-
-**Landed for D0** (`feat/umbp-ssd-ranged-io`):
-`distributed_client.cpp` `SupportsRangedIO()` reduced to the arena check;
-`distributed_client.h`'s comment corrected (it justified the gate by saying
-`SsdBackend` publishes storage refs — it does not, and never did: `ssd_backend.h`
-weighs a file endpoint against staging and picks staging, so the gate rested on
-a backend nobody built); `tests/cpp/umbp/distributed/test_ssd_ranged_io.cpp`
-added and registered as the `umbp_ssd_ranged_io` integration case.
+D0 shipped first. `SupportsRangedIO()` returns true without a master.
+With a master it requires both the get and put scratch arenas, independent
+of the medium. D1b and D1c belong together to prevent concurrent readers
+from receiving bytes from the wrong extent.
 
 ---
 
@@ -431,29 +367,13 @@ added and registered as the `umbp_ssd_ranged_io` integration case.
 
 ## 10. Verification
 
-**Unit.** `tests/cpp/umbp/distributed/test_pool_client_ranges.cpp` is the
-fixture — it drives `BackendRegistry` / `MediumBackend` directly, so it can host
-an `SsdBackend` without a master.
-
-- **D0** — *written, in `test_ssd_ranged_io.cpp`; 5 cases, all passing.*
-  `SupportsRangedIO()` true for an SSD medium with an arena and false without;
-  local ranged put assembling an object from out-of-order tiling ranges
-  (verified by a whole-object read-back, since a ranged read-back would agree
-  with a consistently wrong mapping); local ranged get of a non-tiling subset;
-  a guard-byte case proving a ranged get writes only what was asked for; and a
-  remote round trip through an SSD-only peer. Each drives a real
-  `IUMBPClient` and asserts the advertised capability first — see §3.1 for why
-  that assertion is load-bearing rather than decorative. All five fail against
-  the pre-D0 gate.
-
-  A sixth case covers §7's hop, which the other five do not touch: a standalone
-  server holding the `DistributedClient` while a worker forwards to it over
-  gRPC, asserting `GetBackendMode() == Distributed`, the capability surviving
-  the `Ping`, and a ranged round trip. Writing it surfaced a trap worth
-  repeating: the standalone-process data plane is **shared memory**, so caller
-  buffers must be shm-backed and registered. An ordinary heap pointer fails
-  `ResolveRanges` server-side and returns a per-key `false` — correct, but at
-  the call site indistinguishable from the store refusing the write.
+- **D0.** `test_ssd_ranged_io.cpp` uses a master. It checks that the SSD
+  client advertises ranged I/O only with scratch, verifies out-of-order
+  puts by reading back whole objects, checks guard bytes on partial reads
+  and exercises remote and standalone round trips. The standalone test
+  registers shared memory so the server can resolve the worker's buffers.
+  In the masterless case, `test_standalone_shm_ipc.cpp` checks that the
+  worker sees `SupportsRangedIO()` even without scratch.
 - **D1a**: a new `test_sharded_ssd_tier_ranges.cpp` asserting keys land on the
   shard `ShardOf` names, that a batch spanning shards issues **one call per
   shard** (counted via a mock `TierBackend`), and that `ranged_read` is the AND
@@ -518,8 +438,6 @@ why the ratio, not the absolute, is the reported figure.
   `dev_GB_s` movement between D0 and D1 is measuring the page cache, not the
   drive.
 
-**End to end.** The sglang tree connector with `ssd_enabled=true` on a
-`pure-ssd-mode.md` deployment, plus `UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES` set:
-before D0 it declines ranged I/O outright; after, it should negotiate ranged and
-produce identical output. Equality of generated tokens against a whole-object run
-is the acceptance test.
+**End to end.** Configure the [pure SSD deployment](pure-ssd-mode.md)
+with scratch as described in §7. Check that the SGLang tree connector
+negotiates ranged I/O and produces the same tokens as a whole-object run.

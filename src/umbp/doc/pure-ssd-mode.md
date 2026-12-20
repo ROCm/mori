@@ -51,7 +51,11 @@ export UMBP_DISTRIBUTED_SSD_STAGING_USE_HUGEPAGES=1
 
 For ranged I/O with a master, set `ranged_scratch_size` on the engine's
 `UMBPDistributedConfig` or `UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES` on the
-standalone server. Size the scratch space to fit the largest remote object.
+standalone server. The server splits each arena across NUMA nodes with GPUs
+by default. Each node's share must fit the largest remote put object and the
+widest single remote get span. A call that exceeds one shard can use the
+node's entire share exclusively.
+
 A local ranged get on file-backed SSD can read just the aligned extent.
 For remote reads, the owner stages the whole object and the reader can
 transfer only the requested spans. See
