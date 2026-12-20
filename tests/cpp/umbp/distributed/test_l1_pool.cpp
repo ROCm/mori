@@ -1381,6 +1381,19 @@ class L1StoreTest : public L1PoolTest {
     return keys;
   }
 
+  // Allocate one slot of p<device> and publish and release it under `key` at
+  // `stamp`: cached, and not readable before a Commit reaches the stamp.
+  uint32_t CacheAt(int device, const std::string& key, uint64_t stamp) {
+    const std::string id = "p" + std::to_string(device);
+    AllocateResult got = manager->Allocate(id, 1);
+    EXPECT_EQ(got.slots.size(), 1u);
+    const uint32_t slot = got.slots[0];
+    EXPECT_TRUE(
+        manager->Apply(id, {Op{OpKind::kPublish, slot, key}, Op{OpKind::kRelease, slot, ""}}, stamp)
+            .ok);
+    return slot;
+  }
+
   std::shared_ptr<FakeStore> store;
   bool release_held = true;      // UMBP_L1_STORE_EVICT_HELD
   bool remove_on_load = false;   // UMBP_L1_DRAM_LOAD_REMOVE
@@ -1766,7 +1779,7 @@ TEST_F(L1StoreTest, WritingAheadSkipsWhatItsOwnerIsStillWriting) {
   EXPECT_TRUE(Holds(1, fetched.slots[0], 9));
 }
 
-TEST_F(L1StoreTest, AnEvictedSlotItsOwnerIsStillWritingIsLostNotWritten) {
+TEST_F(L1StoreTest, ASlotItsOwnerIsStillWritingIsWithheldNotLost) {
   Bring();
   AllocateResult got = manager->Allocate("p0", 1);
   ASSERT_TRUE(manager
@@ -1775,9 +1788,12 @@ TEST_F(L1StoreTest, AnEvictedSlotItsOwnerIsStillWritingIsLostNotWritten) {
                            Op{OpKind::kRelease, got.slots[0], ""}},
                           /*stamp=*/900)
                   .ok);
-  EvictAll(0);  // before the owner's Commit reaches the stamp
+  // Before the owner's Commit reaches the stamp, eviction returns a short grant.
+  const AllocateResult evict = manager->Allocate("p0", kSlots);
+  EXPECT_EQ(evict.slots.size(), kSlots - 1u) << "one slot withheld: unwritable last copy";
+  EXPECT_EQ(evict.unwritable_withheld, 1u);
   EXPECT_EQ(store->write_calls, 0);
-  EXPECT_EQ(StatsOf("p0").lost_slots, 1u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u) << "withheld, not lost";
 }
 
 TEST_F(L1StoreTest, AnEvictionThatMayNotWaitForTheStoreLosesWhatWasNotWrittenAhead) {
@@ -2510,6 +2526,85 @@ TEST_F(L1StoreTest, ALastCopyEvictedWhileTheStoreIsDroppingItsKeyIsCountedLost) 
   EvictAll(1);
   EXPECT_EQ(store->write_calls, writes);
   EXPECT_EQ(StatsOf("p1").lost_slots, 1u);
+}
+
+// ---- R1 repro: a last copy the store still needs, whose owner's writes have
+// not landed yet. The owner reports its progress (committed != 0), so the
+// pools can wait for it. Added to confirm the R1 problem exists on main. --
+
+TEST_F(L1StoreTest, AnEvictionTakesWhatLosesNothingBeforeALastCopyItsOwnerIsStillWriting) {
+  Bring();
+  ASSERT_TRUE(manager->Commit("p0", 1).ok);  // the owner reports its device's progress
+  const uint32_t late = CacheAt(0, "late", /*stamp=*/900);
+  Cache(0, {"old"}, 1);  // landed, and released after "late"
+  ASSERT_EQ(manager->Allocate("p0", kSlots - 2).slots.size(), kSlots - 2);
+  // "late" is the colder of the two, but the store cannot be given it yet.
+  const AllocateResult first = manager->Allocate("p0", 1);
+  EXPECT_EQ(first.evicted_keys, std::vector<std::string>{"old"});
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 1u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  EXPECT_EQ(StatsOf("p0").cached, 1u);
+  Fill(0, late, 9);  // the forward lands
+  ASSERT_TRUE(manager->Commit("p0", 900).ok);
+  const AllocateResult second = manager->Allocate("p0", 1);
+  EXPECT_EQ(second.slots, std::vector<uint32_t>{late});
+  EXPECT_EQ(second.evicted_keys, std::vector<std::string>{"late"});
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 2u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  const FetchResult fetched = manager->Fetch("p1", {"late"});
+  ASSERT_EQ(fetched.slots.size(), 1u);
+  EXPECT_TRUE(Holds(1, fetched.slots[0], 9));
+}
+
+TEST_F(L1StoreTest, AnEvictionWithNothingElseToTakeReturnsShortGrant) {
+  Bring();
+  ASSERT_TRUE(manager->Commit("p0", 1).ok);
+  CacheAt(0, "late", /*stamp=*/900);  // only cached slot; unwritable last copy
+  ASSERT_EQ(manager->Allocate("p0", kSlots - 1).slots.size(), kSlots - 1);  // the rest is held
+  const auto started = std::chrono::steady_clock::now();
+  const AllocateResult granted = manager->Allocate("p0", 1);
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::milliseconds(100))
+      << "returns immediately as a short grant, not blocked waiting for Commit";
+  EXPECT_TRUE(granted.slots.empty()) << "no slots: late is an unwritable last copy";
+  EXPECT_EQ(granted.unwritable_withheld, 1u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u) << "nothing was silently dropped";
+}
+
+TEST_F(L1StoreTest, AShortGrantAfterCommitTakesThePreviouslyUnwritableSlot) {
+  Bring();
+  ASSERT_TRUE(manager->Commit("p0", 1).ok);
+  const uint32_t late = CacheAt(0, "late", /*stamp=*/900);
+  ASSERT_EQ(manager->Allocate("p0", kSlots - 1).slots.size(), kSlots - 1);
+  // No commit yet: short grant.
+  const AllocateResult short_grant = manager->Allocate("p0", 1);
+  EXPECT_TRUE(short_grant.slots.empty());
+  EXPECT_EQ(short_grant.unwritable_withheld, 1u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  // The owner commits: now the slot is writable.
+  Fill(0, late, 9);
+  ASSERT_TRUE(manager->Commit("p0", 900).ok);
+  const AllocateResult granted = manager->Allocate("p0", 1);
+  EXPECT_EQ(granted.slots, std::vector<uint32_t>{late});
+  EXPECT_EQ(granted.evicted_keys, std::vector<std::string>{"late"});
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 1u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  const FetchResult fetched = manager->Fetch("p1", {"late"});
+  ASSERT_EQ(fetched.slots.size(), 1u);
+  EXPECT_TRUE(Holds(1, fetched.slots[0], 9));
+}
+
+TEST_F(L1StoreTest, AWritableLastCopyIsStillTakenNormally) {
+  // Regression: a committed last copy (not unwritable) must still be evictable.
+  Bring();
+  ASSERT_TRUE(manager->Commit("p0", 1).ok);
+  Cache(0, {"a"}, 1);  // committed (stamp=1 <= committed=1): readable and writable
+  ASSERT_EQ(manager->Allocate("p0", kSlots - 1).slots.size(), kSlots - 1);
+  const AllocateResult granted = manager->Allocate("p0", 1);
+  EXPECT_EQ(granted.slots.size(), 1u) << "writable last copy must be taken";
+  EXPECT_EQ(granted.evicted_keys, std::vector<std::string>{"a"});
+  EXPECT_EQ(granted.unwritable_withheld, 0u);
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 1u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
 }
 
 TEST_F(L1StoreTest, AKeyTheStoreIsDroppingIsNotOfferedUntilTheStoreSaysWhatBecameOfIt) {
