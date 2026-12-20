@@ -148,6 +148,8 @@ def snapshot(
         for name, records in histories.items():
             try:
                 row = profile.class_stats(records, fields, seconds, media)
+                start = profile.first_seen(samples, name, records)
+                row["age"] = None if start is None else samples[-1]["t"] - start
             except (KeyError, ValueError, TypeError, AttributeError) as e:
                 raise ValueError(f"{name} has invalid counters ({e})") from e
             row["rule"] = {

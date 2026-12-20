@@ -119,8 +119,8 @@ def _vector(records, field):
     return [out[i] for i in range(rules.IDLE_BUCKETS)] if histogram else out
 
 
-def histories(samples):
-    """Collect one time series per class from a single stable measurement window."""
+def histories(samples, *, rates=True):
+    """Only class lifetimes can span changes to policy, never rate estimates."""
     times = [s["t"] for s in samples]
     if (
         len(times) < 2
@@ -131,7 +131,7 @@ def histories(samples):
     states = [s["state"] for s in samples]
     if len({st.get("started_unix_s") for st in states}) != 1:
         raise ValueError("Store restarted during the profile")
-    if any(moved(a, b) for a, b in zip(states, states[1:])):
+    if rates and any(moved(a, b) for a, b in zip(states, states[1:])):
         raise ValueError("Rules or watermarks changed during the profile")
     rows = {}
     for i, st in enumerate(states):
@@ -149,6 +149,50 @@ def histories(samples):
     if not rows or any(len(h) != len(samples) for h in rows.values()):
         raise ValueError("No classes or a class disappeared during the profile")
     return rows
+
+
+def first_seen(samples, name, records):
+    """First positive declaration observed on this boot, even if traffic stops."""
+    count = "declared" if any(r and "declared" in r for r in records) else "admitted"
+    if _steps(records, count) is None:
+        return None
+    for s, row in zip(samples, records):
+        if row and row[count]:
+            start = s.get("_first_seen", {}).get(name, s["t"])
+            return start if real(start) and start <= s["t"] else None
+    return None
+
+
+def _carry(samples):
+    """Keep only each class's first observation on the new window's first sample."""
+    try:
+        rows = histories(samples, rates=False)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return samples[-1]  # No history across an invalid interval.
+    seen = {}
+    for name, records in rows.items():
+        start = first_seen(samples, name, records)
+        if start is not None:
+            seen[name] = start
+    return dict(samples[-1], _first_seen=seen)
+
+
+def generation(st: dict) -> tuple:
+    return st.get("started_unix_s"), state.revision(st)
+
+
+def append_sample(samples, sample):
+    """Reset the rate window on a rule change. Class counters survive it."""
+    if samples:
+        boot, revision = generation(samples[-1]["state"])
+        new_boot, new_revision = generation(sample["state"])
+        if boot != new_boot or revision != new_revision:
+            if boot is not None and boot == new_boot and revision < new_revision:
+                sample = _carry([*samples, sample])
+            samples.clear()
+        elif len(samples) == samples.maxlen:
+            samples[1] = _carry((samples[0], samples[1]))
+    samples.append(sample)
 
 
 def class_stats(records, fields, seconds, media):
@@ -214,18 +258,10 @@ def class_stats(records, fields, seconds, media):
     shape = None
     if reuse is not None and (accesses or not total):
         shape = [total / seconds * v / (accesses or 1) for v in reuse]
-    count = "declared" if "declared" in records[-1] else "admitted"
-    before, arrived = (records[0] or {}).get(count, 0), delta(count)
-    age = None
-    if arrived:
-        age = seconds * before / arrived
-    elif arrived == 0 and before:
-        age = seconds
     put, moved_bytes = delta("admitted_bytes"), delta("demoted_bytes")
     stay = records[-1].get("mean_residency_s")
     return {
         "held": held,
-        "age": age,
         "stay": stay if real(stay) and stay > 0 else None,
         "put": None if put is None else put / seconds,
         "moved": None if moved_bytes is None else moved_bytes / seconds,

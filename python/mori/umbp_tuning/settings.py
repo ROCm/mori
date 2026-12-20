@@ -72,6 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Mapping, Sequence
 
 from . import autotune, catalog, optimize, state, writes
+from ._optimizer_profile import append_sample, generation as _generation
 from .rules import CHAIN_FIXED, FIELD, MARK_STEP
 
 API = "settings/1"
@@ -175,10 +176,6 @@ def _error(word: str, detail: str) -> dict:
     return {"error": word, "detail": detail}
 
 
-def _generation(st: dict) -> tuple:
-    return st.get("started_unix_s"), state.revision(st)
-
-
 class Store:
     """One UMBP store behind the document.
 
@@ -248,12 +245,8 @@ class Store:
         ):  # noqa: BLE001 - the store or its page did not answer this once
             return
         with self.lock:
-            if self.samples and _generation(self.samples[-1]["state"]) != _generation(
-                st
-            ):
-                self.samples.clear()  # Only compare counters under one policy and boot.
             self._ranking = None
-            self.samples.append({"t": time.time(), "state": st, "page": page})
+            append_sample(self.samples, {"t": time.time(), "state": st, "page": page})
 
     def keep_sampling(self, stop: threading.Event | None = None) -> None:
         while not (stop and stop.is_set()):

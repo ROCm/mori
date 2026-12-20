@@ -224,7 +224,7 @@ def test_legacy_profiles_flag_reads_estimated_from_key_size():
 def test_chain_protected_and_young_classes_are_fixed():
     samples = profile()
     for sample in samples:
-        # B has only 1,000 seconds of history before the window.
+        # B has only 1,000 seconds of observed history.
         sample["state"]["pools"]["state"]["classes"]["30"]["mean_residency_s"] = 1200
     result = tune(samples, 8)
     assert result["values"] == {f"{A}.demote": False}
@@ -232,6 +232,39 @@ def test_chain_protected_and_young_classes_are_fixed():
     d = decision(tune(samples, controls=("weight",)))
     assert d["search"]["of"] == len(optimize.WEIGHTS)
     assert d["outcome"] == "chosen" and d["settings"] == {}
+
+
+@pytest.mark.parametrize(
+    "counts", [(1000, 1100, 11000), (1000, 11000, 11100), (1000,) * 3]
+)
+def test_observed_class_age_survives_demand_steps_and_idle(counts):
+    samples = profile(times=(0, 500, 1000))
+    for sample, count in zip(samples, counts):
+        row = sample["state"]["pools"]["state"]["classes"]["30"]
+        row["admitted"] = row["admitted_bytes"] = 0  # Entered by retagging.
+        row["declared"] = count
+        row["mean_residency_s"] = 1000
+    row = optimize.snapshot(samples)["classes"][B]
+    assert row["age"] == 1000 and row["fixed"] is None
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_class_age_starts_at_first_positive_observation(legacy):
+    samples = profile(times=(0, 860, 1000))
+    del samples[0]["state"]["pools"]["state"]["classes"]["30"]
+    if legacy:
+        for sample in samples[1:]:
+            del sample["state"]["pools"]["state"]["classes"]["30"]["declared"]
+    row = optimize.snapshot(samples)["classes"][B]
+    assert row["age"] == 140 and row["fixed"] == optimize.YOUNG
+
+
+@pytest.mark.parametrize("value", [0, None, -1])
+def test_invalid_or_reset_declaration_count_blocks_the_class(value):
+    samples = profile()
+    samples[-1]["state"]["pools"]["state"]["classes"]["30"]["declared"] = value
+    row = optimize.snapshot(samples)["classes"][B]
+    assert row["age"] is None and row["fixed"] == optimize.NO_AGE
 
 
 def test_all_controls_export_a_table_without_changing_the_profile():

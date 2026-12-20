@@ -382,6 +382,38 @@ def test_advice_with_a_write_budget_requires_known_spend():
     assert store.get()["advice"] == []
 
 
+@pytest.mark.parametrize("change", ["policy", "boot", "counter"])
+def test_class_lifetime_and_rate_window(monkeypatch, change):
+    from test_umbp_optimize import B, profile
+
+    fake = FakeStore()
+    store = settings.Store(fake, window_s=200, every_s=100)
+    monkeypatch.setattr(settings.time, "time", lambda: fake.st["now_unix_s"])
+    for sample in profile(times=(0, 100, 200, 300, 400, 500)):
+        fake.st = sample["state"]
+        if sample["t"] >= 400:
+            pool = fake.st["pools"]["state"]
+            if change == "boot":
+                fake.st["started_unix_s"] += 1
+            else:
+                pool["table"].update(version=1, rules={"20": {"weight": 2}})
+                if change == "counter":
+                    pool["classes"]["30"]["declared"] -= 1000
+        store.sample()
+        if sample["t"] == 300:
+            window = list(store.samples)
+            row = settings.optimize.snapshot(window)["classes"][B]
+            assert window[-1]["t"] - window[0]["t"] == 200 < row["stay"]
+            assert row["age"] == 300 and row["fixed"] is None
+    window = list(store.samples)
+    assert len(window) == 2 and window[-1]["t"] - window[0]["t"] == 100
+    row = settings.optimize.snapshot(window)["classes"][B]
+    if change == "policy":
+        assert row["age"] == 500 and row["fixed"] is None
+    else:
+        assert row["age"] == 100 and row["fixed"] == settings.optimize.YOUNG
+
+
 def test_retagged_keys_can_still_spill_when_admission_is_off():
     from test_umbp_optimize import BUDGET, PROTECTED, SPENT, TB, profile
 

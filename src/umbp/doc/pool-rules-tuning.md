@@ -112,7 +112,10 @@ Setting `admit=False` declines new puts for that class. Existing keys stay
 in the store, and other keys can still be retagged into the class. Its
 eviction and demotion rules still apply to those keys. The optimizer
 requires evidence that a class has been present for at least one mean
-residency time before recommending a restriction.
+residency time before recommending a restriction. Standalone profiles count from
+the first observed positive declaration. The settings sampler carries that time
+across rolling windows and rule changes on the same boot while counters stay
+continuous, restarting the rate window on each rule change.
 
 ## Missing counters and watermarks
 
