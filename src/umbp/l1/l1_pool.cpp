@@ -1695,6 +1695,7 @@ void PoolManager::RemoveWorker() {
       --pinned[i].pool->busy;
       if (i < removed.size() && removed[i]) {
         ++removes_done_;
+        NoteStoreDropLocked(space, &keys[i]);
         if (group != nullptr) {
           const auto entry = group->content.find(keys[i]);
           if (entry != group->content.end() && entry->second.stored) {
