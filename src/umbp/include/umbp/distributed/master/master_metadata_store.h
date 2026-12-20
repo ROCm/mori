@@ -73,7 +73,8 @@
 //   4. RouteGet must update the lease and recency while looking up the
 //      locations. A separate lease request would leave an eviction window.
 //
-//   5. BatchRouteGet looks up block locations for all keys in one call.
+//   5. BatchLookupBlockForRouteGet fetches locations for every key in a
+//      BatchRouteGet request in one store call.
 //
 //   6. Sync vs async. Methods are synchronous; concurrency comes from
 //      the gRPC handler threads.

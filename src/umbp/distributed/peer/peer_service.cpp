@@ -53,8 +53,9 @@ std::chrono::seconds GrpcShutdownDeadline() {
   return v;
 }
 
-// Only RPCs tag the high byte with a backend ID to distinguish same-tier slots in commit and
-// abort.
+// Backends number slots independently. RPCs carry the backend ID in bits 56-63 and the local
+// slot ID in the low 56 bits so commit and abort reach the right backend. The local fast path
+// uses untagged slot IDs.
 constexpr int kSlotBackendShift = 56;
 constexpr uint64_t kSlotLocalMask = (1ULL << kSlotBackendShift) - 1;
 

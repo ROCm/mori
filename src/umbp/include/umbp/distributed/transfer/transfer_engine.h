@@ -257,11 +257,11 @@ struct TransferPlanSet {
 
 // Plans a batch one item at a time; Finish() hands the plans over once.
 // Every builder keeps these rules:
-// Add() may register and cache fabric views before any payload transfer.
+//   * Add() may register and cache fabric views before any payload transfer.
 //   * An empty item is dropped.
 //   * An item the engine cannot carry (CanHandle() refuses the pair, or a range
 //     is out of bounds) goes to rejected_tags; the caller fails its key.
-// Every plan carrying part of an item retains its tag.
+//   * Every plan carrying part of an item retains its tag.
 //   * Plan order is deterministic.
 // Shared pieces are in plan_builder.h.
 class TransferPlanBuilder {

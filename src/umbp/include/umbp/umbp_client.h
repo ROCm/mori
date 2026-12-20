@@ -120,8 +120,8 @@ class IUMBPClient {
                                            const std::vector<std::vector<size_t>>& sizes,
                                            const std::vector<std::vector<size_t>>& dst_offsets) = 0;
 
-  /// Local-first probes can lease local DRAM and HBM hits for UMBP_LOOKUP_LEASE_MS outside master
-  /// eviction mode.
+  /// Reports whether each key exists anywhere in the pool. Outside master eviction mode,
+  /// local-first probes can lease local DRAM and HBM hits for UMBP_LOOKUP_LEASE_MS.
   virtual std::vector<bool> BatchExists(const std::vector<std::string>& keys) const = 0;
 
   /// The same answer as BatchExists, but changes nothing: no lease, no

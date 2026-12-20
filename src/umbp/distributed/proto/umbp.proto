@@ -160,8 +160,6 @@ message HeartbeatResponse {
   bool         request_full_sync = 3;  // master detected gap; peer reships
 }
 
-// A successful RouteGet refreshes recency and grants a read lease.
-
 message RoutePutRequest {
   string key                   = 1;
   string node_id               = 2;   // Requesting client (locality hints / metrics)
@@ -176,6 +174,7 @@ message RoutePutResponse {
   string          logical_tier = 5;
 }
 
+// A successful RouteGet refreshes recency and grants a read lease.
 message RouteGetRequest {
   string key                    = 1;
   string node_id                = 2;

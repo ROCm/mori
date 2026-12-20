@@ -291,7 +291,6 @@ class KeyHandleStats {
 
     auto seen = state.at.find(fingerprint);
     if (seen == state.at.end()) {
-      // A set absent from the tracking window may be new or previously evicted.
       ++state.first_sight;
     } else {
       ++state.reuse_bins[BinOf(
@@ -339,7 +338,7 @@ class KeyHandleStats {
     uint64_t misses = 0;
     uint64_t mints = 0;
     uint64_t reminted = 0;     // a set seen before, minted again: client-side thrash
-    uint64_t first_sight = 0;  // unavoidable: no cache could have held it
+    uint64_t first_sight = 0;  // new set or one evicted from the tracking window
     std::map<size_t, uint64_t> key_counts;
     std::array<uint64_t, kBins> reuse_bins{};
     size_t tracked_max = 0;

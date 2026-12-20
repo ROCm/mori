@@ -147,8 +147,6 @@ class PoolClient {
   std::vector<bool> BatchGet(const std::vector<std::string>& keys, const std::vector<void*>& dsts,
                              const std::vector<size_t>& sizes);
 
-  // Ranges must be disjoint and in bounds. Writes must cover the entire object to avoid undefined
-  // gaps.
   // One caller range against one stored object.  `user` is the caller's buffer
   // for this range (the whole of it — the range's own base), `object_offset`
   // where the range starts inside the stored object.
@@ -174,10 +172,13 @@ class PoolClient {
     const TransferEngine::StepTiming* steps = nullptr;
   };
 
+  // Read ranges for each key must be nonempty, disjoint and within the object.
   std::vector<bool> BatchGetRanges(const std::vector<std::string>& keys,
                                    const std::vector<std::vector<void*>>& dsts,
                                    const std::vector<std::vector<size_t>>& sizes,
                                    const std::vector<std::vector<size_t>>& src_offsets);
+
+  // Write ranges for each key must cover [0, object_size) exactly, without overlaps or gaps.
   std::vector<bool> BatchPutRanges(const std::vector<std::string>& keys,
                                    const std::vector<size_t>& object_sizes,
                                    const std::vector<std::vector<const void*>>& srcs,
