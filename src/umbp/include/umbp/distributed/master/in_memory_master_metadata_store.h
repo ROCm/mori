@@ -142,11 +142,16 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   // lease/access state stays in atomics so the RouteGet path can mutate it
   // under the shared lock of the key's shard, exactly as today (§2a).
   struct BlockEntry {
-    std::vector<Location> locations;
-    BlockMetrics metrics;
+    explicit BlockEntry(std::chrono::system_clock::time_point now)
+        : metrics{now}, last_accessed_rep(now.time_since_epoch().count()) {}
 
+    std::vector<Location> locations;
+    // Only creation time is immutable. Inspection reads recency and count from the atomics.
+    struct {
+      const std::chrono::system_clock::time_point created_at;
+    } metrics;
     std::atomic<int64_t> lease_expiry_rep{0};
-    std::atomic<int64_t> last_accessed_rep{0};
+    std::atomic<int64_t> last_accessed_rep;
     std::atomic<uint64_t> atomic_access_count{0};
 
     void GrantLease(std::chrono::system_clock::time_point now,
@@ -213,7 +218,8 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
                                        std::chrono::system_clock::time_point now);
   // Drop every location owned by node_id in one shard, driven by the shard-local
   // reverse index (O(node's keys in this shard), not a full scan).
-  static void RemoveNodeLocationsLocked(Shard& shard, const std::string& node_id);
+  static void RemoveNodeLocationsLocked(Shard& shard, const std::string& node_id,
+                                        const std::unordered_set<std::string>& retained = {});
 
   // --- Meta-domain locked helpers (caller MUST hold meta_mutex_'s unique lock
   // for the mutators, shared for IsClientAliveLocked) ---

@@ -244,6 +244,7 @@ enum class ClientStatus : int {
   EXPIRED = 2,
 };
 
+// Per-key inspection snapshot. The master stores recency and access count atomically.
 struct BlockMetrics {
   std::chrono::system_clock::time_point created_at;
   std::chrono::system_clock::time_point last_accessed_at;

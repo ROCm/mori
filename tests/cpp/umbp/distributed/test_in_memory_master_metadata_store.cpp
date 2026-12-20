@@ -471,6 +471,31 @@ TEST(InMemoryStore, EvictionSkipsLeased) {
                   .empty());
 }
 
+TEST(InMemoryStore, FullSyncPreservesLeaseAndRecencyForRetainedKey) {
+  InMemoryMasterMetadataStore store;
+  RegisterAlive(store, "n1");
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k1", TierType::HBM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(store.LookupBlockForRouteGet("k1", {}, kT0 + 1s, 10s).size(), 1u);
+
+  ASSERT_EQ(store
+                .ApplyHeartbeat("n1", 5, kT0 + 2s, Caps(), {Add("k1", TierType::HBM, 20)},
+                                /*is_full_sync=*/true)
+                .status,
+            HeartbeatResult::APPLIED);
+  auto candidates = [&](Clock::time_point now) {
+    return store.EnumerateEvictionCandidates(Buckets("n1", TierType::HBM),
+                                             EvictionOrder::kLeastRecentlyAccessed, 0, now);
+  };
+  EXPECT_TRUE(candidates(kT0 + 10s).empty());
+  auto expired = candidates(kT0 + 11s);
+  ASSERT_EQ(expired.size(), 1u);
+  const auto& bucket = expired.begin()->second;
+  ASSERT_EQ(bucket.size(), 1u);
+  EXPECT_EQ(bucket.front().last_accessed_at, kT0 + 1s);
+  EXPECT_EQ(bucket.front().size, 20u);
+}
+
 TEST(InMemoryStore, EvictionTieTimestampsAllSurvive) {
   // §2d correctness claim: many candidates sharing one identical last_accessed_at
   // (the common case, since a batch RouteGet stamps one `now` across all keys)

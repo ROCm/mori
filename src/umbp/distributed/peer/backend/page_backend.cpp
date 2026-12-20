@@ -713,7 +713,7 @@ bool PageBackend::AcquireMigrationRead(const std::string& key, ResolvedEntry* re
   resolved->pages = owned->second.pages;
   resolved->size = owned->second.size;
   resolved->page_size = page_size_;
-  pins_[key] = PinState{next_pin_token_++, std::chrono::steady_clock::now()};
+  pins_[key] = std::chrono::steady_clock::now();
   return true;
 }
 
@@ -1169,8 +1169,8 @@ void PageBackend::ReaperSweep() {
   // segments — freeing would be a use-after-free); this is purely an
   // observability signal that a copy worker is stuck.
   constexpr std::chrono::seconds kLongRunningPinWarn{30};
-  for (const auto& [key, pin] : pins_) {
-    if (now - pin.acquired_at > kLongRunningPinWarn) {
+  for (const auto& [key, acquired_at] : pins_) {
+    if (now - acquired_at > kLongRunningPinWarn) {
       MORI_UMBP_WARN("[PageBackend] copy pin for key='{}' held >{}s — copy worker stuck?", key,
                      kLongRunningPinWarn.count());
     }

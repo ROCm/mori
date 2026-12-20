@@ -1128,8 +1128,6 @@ bool PoolClient::Init() {
         "cache_remote_range_fetches (UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES) instead.");
   }
 
-  if (master_client_) master_client_->SetBackendRegistry(&registry_);
-
   // Pick this node's metrics destination once, here, so that no emission site
   // below ever has to ask whether there is a master.  With a master the
   // MasterClient IS the sink; without one the owner of this client may have

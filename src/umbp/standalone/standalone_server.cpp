@@ -131,18 +131,6 @@ UMBPMedium BackendMedium(const UMBPConfig& config) {
   return config.distributed.has_value() ? config.distributed->medium : UMBPMedium::DRAM;
 }
 
-::umbp::StandaloneBackendMode BackendModeToProto(UMBPDeploymentMode mode) {
-  switch (mode) {
-    case UMBPDeploymentMode::Distributed:
-      return ::umbp::STANDALONE_BACKEND_DISTRIBUTED;
-    case UMBPDeploymentMode::Local:
-      return ::umbp::STANDALONE_BACKEND_LOCAL;
-    case UMBPDeploymentMode::StandaloneProcess:
-    default:
-      return ::umbp::STANDALONE_BACKEND_UNKNOWN;
-  }
-}
-
 std::chrono::milliseconds FdHandshakeTimeout() {
   const char* raw = std::getenv("UMBP_STANDALONE_FD_HANDSHAKE_TIMEOUT_MS");
   if (!raw || raw[0] == '\0') return std::chrono::milliseconds(5000);
@@ -639,19 +627,13 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   };
 
  public:
-  // `config` must already be normalized (see NormalizeBackendConfig) — the
-  // constructor hands it straight to CreateUMBPClient.
+  // NormalizeBackendConfig selects a DistributedClient even without a master.
   Impl(const UMBPConfig& config, std::string address)
       : backend_config_(config),
         client_(CreateUMBPClient(backend_config_)),
-        // Concurrent reads for every medium but SSD, whose manager serializes
-        // around its staging arena.  Keyed on the LIVE medium rather than on
-        // ssd.enabled: that flag defaults to true and now describes a tier the
-        // backend may not serve at all, so reading it here would serialize a
-        // DRAM server for no reason.
-        shared_reads_(BackendMedium(backend_config_) != UMBPMedium::SSD),
-        concurrent_backend_(shared_reads_ && client_ != nullptr &&
-                            client_->GetDeploymentMode() == UMBPDeploymentMode::Distributed),
+        // Only the SSD medium needs to serialize access to its staging arena.
+        // ssd.enabled also defaults to true on DRAM servers.
+        concurrent_backend_(BackendMedium(backend_config_) != UMBPMedium::SSD),
         address_(std::move(address)),
         fd_socket_path_(DeriveFdSocketPath(address_)) {
     if (backend_config_.sim.enabled)
@@ -749,9 +731,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
           "[StandaloneServer] data plane: concurrent reads and writes, unlocked lookups "
           "(medium={})",
           TierTypeName(ToTierType(BackendMedium(backend_config_))));
-    } else if (shared_reads_) {
-      MORI_UMBP_INFO("[StandaloneServer] data plane: concurrent reads (medium={})",
-                     TierTypeName(ToTierType(BackendMedium(backend_config_))));
     } else {
       MORI_UMBP_INFO("[StandaloneServer] data plane: serialized reads (SSD medium)");
     }
@@ -803,7 +782,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status Ping(grpc::ServerContext*, const ::umbp::Empty*,
                     ::umbp::PingResponse* response) override {
     response->set_ready(!shutdown_.load());
-    response->set_deployment_mode(BackendModeToProto(client_->GetDeploymentMode()));
+    response->set_deployment_mode(::umbp::STANDALONE_BACKEND_DISTRIBUTED);
     // The inner client is the authority now that local SSD serves ranges; the
     // extra ssd.enabled veto here would keep refusing a backend that can.
     response->set_supports_ranged_io(client_->SupportsRangedIO());
@@ -820,7 +799,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status Put(grpc::ServerContext*, const ::umbp::PutRequest* request,
                    ::umbp::BoolResponse* response) override {
-    DataPathLock lock(client_mu_, WriteLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     uintptr_t ptr = 0;
     if (!ResolveRange(request->client_id(), request->region_base(), request->shm_offset(),
                       request->size(), &ptr)) {
@@ -838,7 +817,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status Get(grpc::ServerContext*, const ::umbp::GetRequest* request,
                    ::umbp::BoolResponse* response) override {
-    DataPathLock lock(client_mu_, ReadLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     uintptr_t ptr = 0;
     if (!ResolveRange(request->client_id(), request->region_base(), request->shm_offset(),
                       request->size(), &ptr)) {
@@ -857,7 +836,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                         ::umbp::BatchBoolResponse* response) override {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
     std::vector<size_t> sizes = Sizes(*request);
-    DataPathLock lock(client_mu_, WriteLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     std::vector<uintptr_t> ptrs;
     if (!ResolveBatch(*request, &ptrs)) {
       FillFalse(request->keys_size(), response);
@@ -890,7 +869,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                          request->sizes(static_cast<int>(i))});
     }
 
-    DataPathLock lock(client_mu_, WriteLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     std::vector<uintptr_t> flat_ptrs;
     if (!ResolveRanges(request->client_id(), queries, &flat_ptrs, /*allow_zero=*/true) ||
         shutdown_.load()) {
@@ -951,7 +930,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                          request->sizes(i)});
     }
 
-    DataPathLock lock(client_mu_, WriteLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     std::vector<uintptr_t> ptrs;
     if (!ResolveRanges(request->client_id(), queries, &ptrs, /*allow_zero=*/false)) {
       FillFalse(request->keys_size(), response);
@@ -974,7 +953,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                         ::umbp::BatchBoolResponse* response) override {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
     std::vector<size_t> sizes = Sizes(*request);
-    DataPathLock lock(client_mu_, ReadLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     std::vector<uintptr_t> ptrs;
     if (!ResolveBatch(*request, &ptrs)) {
       FillFalse(request->keys_size(), response);
@@ -1039,7 +1018,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                          request->sizes(static_cast<int>(i))});
     }
 
-    DataPathLock lock(client_mu_, ReadLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     std::vector<uintptr_t> flat_ptrs;
     if (!ResolveRanges(request->client_id(), queries, &flat_ptrs, /*allow_zero=*/true) ||
         shutdown_.load()) {
@@ -1171,7 +1150,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status BatchRemove(grpc::ServerContext*, const ::umbp::BatchKeysRequest* request,
                            ::umbp::CountResponse* response) override {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
-    DataPathLock lock(client_mu_, WriteLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     if (shutdown_.load()) {
       response->set_count(0);
       return grpc::Status::OK;
@@ -1331,10 +1310,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status ReportExternalKvBlocks(grpc::ServerContext*,
                                       const ::umbp::StandaloneExternalKvMutationRequest* request,
                                       ::umbp::BoolResponse* response) override {
-    if (!BackendIsDistributed()) {
-      SetBool(response, true);
-      return grpc::Status::OK;
-    }
     auto identity = GetExternalIdentity(request->client_id());
     if (!identity) {
       SetBool(response, false, "external-KV identity is not registered for client_id");
@@ -1348,10 +1323,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status RevokeExternalKvBlocks(grpc::ServerContext*,
                                       const ::umbp::StandaloneExternalKvMutationRequest* request,
                                       ::umbp::BoolResponse* response) override {
-    if (!BackendIsDistributed()) {
-      SetBool(response, true);
-      return grpc::Status::OK;
-    }
     auto identity = GetExternalIdentity(request->client_id());
     if (!identity) {
       SetBool(response, false, "external-KV identity is not registered for client_id");
@@ -1365,10 +1336,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status RevokeAllExternalKvBlocksAtTier(
       grpc::ServerContext*, const ::umbp::StandaloneExternalKvTierRequest* request,
       ::umbp::BoolResponse* response) override {
-    if (!BackendIsDistributed()) {
-      SetBool(response, true);
-      return grpc::Status::OK;
-    }
     auto identity = GetExternalIdentity(request->client_id());
     if (!identity) {
       SetBool(response, false, "external-KV identity is not registered for client_id");
@@ -1381,13 +1348,12 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status MatchExternalKv(grpc::ServerContext*,
                                const ::umbp::StandaloneMatchExternalKvRequest* request,
                                ::umbp::StandaloneMatchExternalKvResponse* response) override {
-    if (!BackendIsDistributed()) return grpc::Status::OK;
     std::vector<std::string> hashes(request->hashes().begin(), request->hashes().end());
     std::vector<IUMBPClient::ExternalKvMatch> matches;
     if (auto identity = GetExternalIdentity(request->client_id())) {
       matches = identity->MatchExternalKv(hashes, request->count_as_hit());
     } else {
-      DataPathLock lock(client_mu_, ReadLocking());
+      DataPathLock lock(client_mu_, DataLocking());
       if (!shutdown_.load()) matches = client_->MatchExternalKv(hashes, request->count_as_hit());
     }
     FillExternalKvMatches(matches, response);
@@ -1397,13 +1363,12 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status GetExternalKvHitCounts(
       grpc::ServerContext*, const ::umbp::StandaloneExternalKvHitCountsRequest* request,
       ::umbp::StandaloneExternalKvHitCountsResponse* response) override {
-    if (!BackendIsDistributed()) return grpc::Status::OK;
     std::vector<std::string> hashes(request->hashes().begin(), request->hashes().end());
     std::vector<IUMBPClient::ExternalKvHitCountEntry> entries;
     if (auto identity = GetExternalIdentity(request->client_id())) {
       entries = identity->GetExternalKvHitCounts(hashes);
     } else {
-      DataPathLock lock(client_mu_, ReadLocking());
+      DataPathLock lock(client_mu_, DataLocking());
       if (!shutdown_.load()) entries = client_->GetExternalKvHitCounts(hashes);
     }
     FillExternalKvHitCounts(entries, response);
@@ -1477,14 +1442,14 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
     std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks) override {
       Stage stage(this, kWrite);
-      DataPathLock lock(server_->client_mu_, server_->WriteLocking());
+      DataPathLock lock(server_->client_mu_, server_->DataLocking());
       stage.Entered();
       if (server_->shutdown_.load()) return std::vector<bool>(blocks.size(), false);
       return inner_->Write(space, blocks);
     }
     std::vector<bool> Read(const std::string& space, const std::vector<Block>& blocks) override {
       Stage stage(this, kRead);
-      DataPathLock lock(server_->client_mu_, server_->ReadLocking());
+      DataPathLock lock(server_->client_mu_, server_->DataLocking());
       stage.Entered();
       if (server_->shutdown_.load()) return std::vector<bool>(blocks.size(), false);
       return inner_->Read(space, blocks);
@@ -1510,7 +1475,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     std::vector<bool> Remove(const std::string& space,
                              const std::vector<std::string>& keys) override {
       Stage stage(this, kWrite);
-      DataPathLock lock(server_->client_mu_, server_->WriteLocking());
+      DataPathLock lock(server_->client_mu_, server_->DataLocking());
       stage.Entered();
       if (server_->shutdown_.load()) return std::vector<bool>(keys.size(), false);
       return inner_->Remove(space, keys);
@@ -1586,7 +1551,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // where, is the store's own configuration (UMBP_DRAM_CAPACITY and the rest).
   void PutStoreUnderL1Pools() {
     if (!EnvSwitchOn("UMBP_L1_DRAM_STORE")) return;
-    if (!BackendIsDistributed() || backend_config_.sim.enabled) {
+    if (backend_config_.sim.enabled) {
       MORI_UMBP_ERROR(
           "[StandaloneServer] UMBP_L1_DRAM_STORE needs a real store in this server; the L1 "
           "pools keep no evicted content");
@@ -1621,20 +1586,13 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
         has_master ? "placed by the master" : "this node's DRAM");
   }
 
-  bool BackendIsDistributed() const {
-    return client_ && client_->GetDeploymentMode() == UMBPDeploymentMode::Distributed;
-  }
-
-  DataPathLocking ReadLocking() const {
-    return shared_reads_ ? DataPathLocking::kShared : DataPathLocking::kExclusive;
-  }
-  DataPathLocking WriteLocking() const {
+  DataPathLocking DataLocking() const {
     return concurrent_backend_ ? DataPathLocking::kShared : DataPathLocking::kExclusive;
   }
   // A lookup dereferences no registered memory, so it needs the lifetime
   // barrier no more than the backend needs the serialization.
   DataPathLocking LookupLocking() const {
-    return concurrent_backend_ ? DataPathLocking::kNone : ReadLocking();
+    return concurrent_backend_ ? DataPathLocking::kNone : DataPathLocking::kExclusive;
   }
 
   std::string BackendPeerAddress() const {
@@ -1645,7 +1603,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   }
 
   bool EnsureExternalIdentity(const ::umbp::RegisterMemoryRequest& request) {
-    if (!BackendIsDistributed()) return true;
     if (request.worker_node_id().empty()) return true;
     if (!backend_config_.distributed.has_value()) return false;
 
@@ -1960,11 +1917,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   void RegisterGpuIpc(const ::umbp::RegisterMemoryRequest& request,
                       ::umbp::BoolResponse* response) {
-    const UMBPDeploymentMode mode = client_->GetDeploymentMode();
-    if (mode != UMBPDeploymentMode::Distributed) {
-      SetBool(response, false, "GPU IPC registration requires a Distributed backend");
-      return;
-    }
     if (BackendMedium(backend_config_) == UMBPMedium::SSD) {
       SetBool(response, false,
               "GPU IPC registration is not supported on an SSD medium "
@@ -2030,23 +1982,12 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     entry.device_id = request.device_id();
     entry.alloc_base = request.alloc_base();
     entry.client_id = request.client_id();
-    // Both modes declare the imported mapping to the inner backend; only Local
-    // pins it. Ranged distributed I/O stages remote objects through a registered
-    // host arena, so an RDMA MR over this mapping buys nothing, and the dmabuf
-    // fallback is unsafe for IPC-imported ROCm mappings.
-    //
-    // Declaring it is not optional in either mode. Leaving it out is correct --
-    // an unregistered device pointer is classified rather than assumed host, so
-    // HbmCopyEngine still claims the pair -- but a range that misses the region
-    // table is described by its own address instead of its region base, so it
-    // becomes its own transfer plan instead of sharing one. Measured on
-    // DSv4-Pro/TP8 at 256K, that is plan = 23.2% of a ranged call against 1.4%
-    // once declared.
+    // Register the region so ranges share one transfer plan. Remote I/O uses
+    // a host staging arena, and the dmabuf fallback for pinning is unsafe for
+    // IPC-imported ROCm mappings.
     if (!RegisterBackendMemory(entry.base, static_cast<size_t>(entry.size),
                                mori::io::MemoryLocationType::GPU, entry.device_id,
-                               mode == UMBPDeploymentMode::Local
-                                   ? MemoryRegistration::kPinned
-                                   : MemoryRegistration::kLocalCopyOnly)) {
+                               MemoryRegistration::kLocalCopyOnly)) {
       ReleaseIpcMapping(key);
       SetBool(response, false, "inner backend RegisterMemory failed");
       return;
@@ -2332,7 +2273,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   UMBPConfig backend_config_;
   std::unique_ptr<IUMBPClient> client_;
   std::unique_ptr<MemoryImporter> memory_importer_;
-  const bool shared_reads_;
   // A distributed backend on a non-SSD medium synchronizes concurrent puts,
   // gets and lookups itself -- it is driven that way by an embedded client's
   // threads -- so client_mu_ only has to be the lifetime barrier for it.
@@ -2353,8 +2293,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // Data operations acquire client_mu_ before memory_mu_ and keep the client
   // lock through the backend call, making it the lifetime barrier for resolved
   // host/GPU mappings. Lifecycle paths never hold the two locks at once.
-  // Registration changes take it exclusively; how data operations take it is
-  // ReadLocking()/WriteLocking()/LookupLocking().
+  // Registration changes take it exclusively. See DataLocking() and LookupLocking().
   std::shared_mutex client_mu_;
   mutable std::shared_mutex memory_mu_;
   std::mutex ipc_mu_;

@@ -61,9 +61,6 @@
 //   - Hit-index GC loop scheduling (timer + cv). Only the per-pass
 //     action is here, via GarbageCollectHits.
 //
-// lease_expiry / last_accessed_at / access_count and the per-hash hit
-// counts DO live in the store -- see hazards #4 and #7.
-//
 // =====================================================================
 // Critical design decisions / hazards:
 // =====================================================================
@@ -88,12 +85,8 @@
 //      Consumers must filter on status when counting (use
 //      AliveClientCount).
 //
-//   4. lease_expiry, last_accessed_at, access_count are IN the store.
-//      RouteGet goes through LookupBlockForRouteGet, which reads the
-//      locations, sets lease_expiry, and bumps last_accessed_at /
-//      access_count in one atomic step, so an eviction pass can never
-//      see a key as unleased between the lookup and the lease.
-//      BatchLookupBlockForRouteGet does the same for a batch.
+//   4. RouteGet must update the lease and recency while looking up the
+//      locations. A separate lease request would leave an eviction window.
 //
 //   5. BatchLookupBlockForRouteGet exists so the router resolves a
 //      whole batch in one call instead of issuing N lookups in a hot
@@ -300,23 +293,12 @@ class IMasterMetadataStore {
 
   // --- Block locations ---
 
-  // Plain location lookup. Returns every location for `key` without
-  // granting a lease or recording an access. Pure read — no side
-  // effects on lease_expiry, last_accessed_at, or access_count.
+  // LookupBlock leaves leases and eviction order unchanged.
   virtual std::vector<Location> LookupBlock(const std::string& key) const = 0;
 
   // RouteGet primitive. Atomically reads every location for `key`,
-  // filters out locations whose node_id is in `exclude_nodes`,
-  // and — only if at least one location survives the filter — sets
-  // lease_expiry to now + lease_duration and bumps last_accessed_at
-  // to now / access_count by 1. Returns the filtered locations, or
-  // empty if the key has no locations or all were excluded.
-  // Filtering inside the store (not post-hoc in the caller) is
-  // required so that fully-excluded keys do not receive a lease or
-  // an access bump — granting those would perturb LRU ordering and
-  // extend eviction protection for keys the caller explicitly chose
-  // to skip. Splitting this into separate Lookup / GrantLease /
-  // RecordAccess methods would not be atomic — see hazard #4.
+  // filters out `exclude_nodes` and, for a nonempty result, grants a lease
+  // and records one access (hazard #4).
   virtual std::vector<Location> LookupBlockForRouteGet(
       const std::string& key, const std::unordered_set<std::string>& exclude_nodes,
       std::chrono::system_clock::time_point now,
@@ -333,9 +315,8 @@ class IMasterMetadataStore {
       std::chrono::system_clock::time_point now,
       std::chrono::system_clock::duration lease_duration) = 0;
 
-  // Records an access (last_accessed_at = now, access_count + 1) for every key
-  // that still exists: reads a peer served locally (heartbeat local_reads),
-  // which RouteGet never sees.  No lease.
+  // Heartbeats report local reads that bypass RouteGet. Refresh recency for
+  // these keys without granting a lease.
   virtual void RecordLocalReads(const std::vector<std::string>& keys,
                                 std::chrono::system_clock::time_point now) = 0;
 

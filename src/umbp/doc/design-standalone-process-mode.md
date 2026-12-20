@@ -115,33 +115,14 @@ separate raw `AF_UNIX` socket alongside the gRPC control-plane UDS.
 
 ### 3.1 Deployment shapes
 
-`umbp_standalone_server`'s `client_` member is `IUMBPClient`-typed and
-constructed through the existing `CreateUMBPClient(config)` factory
-(`umbp_client_factory.cpp`). This yields three deployment shapes:
+The server always creates a `DistributedClient`. The presence of a master
+determines whether it can route requests to other nodes. Earlier references
+to a local backend describe the masterless configuration.
 
-> **Superseded.** `StandaloneClient` no longer exists.  The server's
-> backend is always a `DistributedClient`; what the shapes below called
-> "local-backend" is now that same client deployed with no master, which
-> the factory synthesizes when the config names no deployment.  The
-> distinction the table draws is real, but it is a property of the
-> configuration, not of which class is constructed.
-
-| Shape | `client_` backend | Cross-node | Server's own storage |
-|---|---|---|---|
-| **embedded** (same-host, no master) | `DistributedClient`, `master_address` empty | no | its own DRAM pool; nothing routed, registered or heartbeated, and it evicts on its own watermarks |
-| **master-backed** (Mooncake-parity shape) | `DistributedClient`, `master_address` set | yes, via Master + RDMA | its own DRAM pool, with eviction driven by master |
-
-**master-backed is the primary target this feature builds toward**,
-since it is the shape that actually matches Mooncake parity (goal 2).
-**embedded is a same-host fallback / dev-convenience shape**, not a
-co-equal alternative — it remains fully supported and is what the
-server runs when given no distributed configuration.
-
-Existing data-path RPC handlers (Put/Get/BatchPut/BatchGet/Exists/
-Clear/Flush) require no logic changes across these shapes: they
-already resolve `(client_id, shm_offset)` to a plain pointer before
-calling into `client_` (§4.2), so `client_`'s concrete type was never
-load-bearing for them.
+| Server configuration | Routing |
+|---|---|
+| Masterless (empty `master_address`) | The server serves its own pool. A local miss is final. |
+| Master-backed | The master routes requests to peers for cross-node transfers. |
 
 ## 4. IPC Mechanism
 
@@ -167,9 +148,8 @@ Design:
     `ReportExternalKvBlocks`, `RevokeExternalKvBlocks`,
     `RevokeAllExternalKvBlocksAtTier`, `MatchExternalKv`,
     `GetExternalKvHitCounts`.
-  - `Ping(Empty) -> PingResponse{ready: bool, deployment_mode: LOCAL|DISTRIBUTED}`:
-    a new RPC with no `IUMBPClient` analog, used for readiness probing
-    and deployment-mode signaling (§6.4).
+  - `Ping(Empty) -> PingResponse` reports readiness, backend mode and
+    capabilities (§6.4).
   - Methods that stay entirely client-local in `StandaloneProcessClient`
     (no RPC): `Close()` (tears down the local gRPC channel + fd-handoff
     socket + registry state) and `get_deployment_mode()` (a pure local
@@ -420,54 +400,11 @@ describes the server's behavior when they do.
 
 ### 6.1 Two independent `UMBPConfig` instances
 
-There are two separate configuration surfaces, and they stay separate:
-
-1. **Worker-facing** (`standalone_process` field): what a
-   `StandaloneProcessClient` inside an SGLang worker uses to find and
-   talk to the server over UDS. A worker never knows or cares whether
-   the server it's talking to is itself distributed-backed.
-2. **Server's own internal config** (`distributed` field): what
-   `umbp_standalone_server` itself uses to decide whether its
-   `client_` backend should be a `StandaloneClient` or a
-   `DistributedClient`. This is a second, independent `UMBPConfig`
-   instance, built by `standalone_server_main.cpp` from the server's
-   own process environment (§6.6) — never the same object as #1.
-
-`UMBPConfig::Validate()` rejects `distributed.has_value() &&
-standalone_process.has_value()` *within one config instance* — it does
-not constrain two different `UMBPConfig` objects existing in the same
-process, so this split requires no change to that check.
-
-```
- Worker process                    umbp_standalone_server process
- ┌────────────────────────┐        ┌───────────────────────────────────┐
- │ UMBPConfig #1           │  UDS + │ UMBPConfig #1 (mirror of the       │
- │  standalone_process =   │─SCM_──▶│  worker's, address/fd-socket)      │
- │   {address}             │ RIGHTS │  -> used only to open sockets      │
- │  distributed = null     │        │                                     │
- └────────────────────────┘        │ UMBPConfig #2 (server's own)       │
-                                    │  distributed = {master_address,    │
-                                    │    node_id, node_address,          │
-                                    │    io_engine, ...}  (if enabled)   │
-                                    │  standalone_process = null         │
-                                    │       │                             │
-                                    │       ▼                             │
-                                    │  client_ = CreateUMBPClient(#2)    │
-                                    │   -> DistributedClient             │
-                                    │      (Master + RDMA)               │
-                                    │      -- or, if #2.distributed      │
-                                    │         is unset --                │
-                                    │   -> StandaloneClient              │
-                                    │      (local-backend, unchanged)    │
-                                    └───────────────────────────────────┘
-                                                  │  RDMA (if DistributedClient)
-                                                  ▼
-                                    ┌───────────────────────────────────┐
-                                    │  umbp_master + other nodes'        │
-                                    │  peers (existing distributed/      │
-                                    │  cluster, entirely unmodified)     │
-                                    └───────────────────────────────────┘
-```
+The worker sets `standalone_process` to connect to the server over a Unix
+domain socket. The server builds its own configuration from its environment
+(§6.6). `NormalizeBackendConfig` clears `standalone_process` before calling
+the client factory so the server cannot connect to itself. The resulting
+`DistributedClient` runs with or without a master (§3.1).
 
 ### 6.2 Zero-copy RDMA registration of a shared mapping
 
@@ -517,110 +454,43 @@ received that response.
 
 ### 6.3 Backend registration lifecycle
 
-`RegisterMemory`/`DeregisterMemory` currently only perform fd/mmap
-bookkeeping and never touch `client_`. They are extended to also
-register/deregister the mapped region with the backend:
+The server registers its local mapping with the backend before publishing
+it to workers. Failed registration releases the mapping. Deregistration
+waits for in-flight users (§6.5) and removes the backend registration
+before releasing the mapping. Shutdown performs this cleanup before
+closing the client. See §8, item 9 for interrupted fd handoffs.
 
-- `client_->RegisterMemory(server_local_ptr, size)` is safe to call
-  unconditionally regardless of backend — `IUMBPClient::RegisterMemory`'s
-  default (used by `StandaloneClient`, which never overrides it) is
-  already a no-op returning `true` ("standalone mode needs no
-  registration — CPU-local memcpy").
-- **Registration**: the call is placed inside the existing fd
-  registration path, immediately after `mmap` succeeds and before the
-  registry entry is written. If it fails, the just-created mapping is
-  `munmap`'d and the call returns failure without writing the registry
-  entry — the same single-phase-commit shape the registration path
-  already has for an `mmap` failure.
-- **Deregistration**: `client_->DeregisterMemory(server_local_ptr)` is
-  called before `munmap`-ing, so the backend's view of the memory is
-  torn down before the memory itself disappears.
-- **Shutdown**: every registered mapping is deregistered from `client_`
-  before being `munmap`'d, and this whole sequence runs before
-  `client_->Close()` (§5.3).
-
-Out of scope, tracked as a pre-existing characteristic orthogonal to
-backend choice: if a worker sends its fd via the fd-handoff socket and
-then crashes before issuing the confirming gRPC `RegisterMemory` call,
-the mapping stays live indefinitely — there is no timeout/reaper for
-this today (§8, item 9).
-
-`Flush()`/`Clear()` have backend-dependent meaning, by design: under
-`StandaloneClient` they drain `CopyPipeline` to SSD; under
-`DistributedClient` they operate on the pool client's own state
-(heartbeat/registration bookkeeping — there is no local SSD tier in
-this backend, §6.5). The server passes both calls through unchanged;
-this is the correct, existing behavior of each `IUMBPClient`
-implementation, not something this design needs to reconcile.
+`Clear()` clears the pool. `Flush()` requests a heartbeat when a master is
+configured and flushes the KV indexer.
 
 ### 6.4 Deployment-mode signaling
 
-`PingResponse` includes a `deployment_mode` field (`LOCAL`/
-`DISTRIBUTED`), populated from `client_->GetDeploymentMode()`. A
-single `UMBP_STANDALONE_ADDRESS` can resolve to either a local-backed
-or a distributed-backed server, and the failure mode this guards
-against is silent: a distributed-backend deployment whose server
-ends up local-backed anyway (e.g. an operator's launch script forgot
-`UMBP_MASTER_ADDRESS`) would otherwise have every RPC succeed while
-the feature's entire purpose — cross-node capability — silently does
-not exist. Launch/health-check/integration-test tooling for the
-distributed-backend shape must assert `deployment_mode == DISTRIBUTED`
-after startup; a distributed-backend server that comes up as `LOCAL`
-is a failed deployment, not a degraded-but-working one.
+`PingResponse.deployment_mode` is always `STANDALONE_BACKEND_DISTRIBUTED`,
+including on a masterless server. Check master registration separately
+when verifying a cross-node deployment.
 
-### 6.5 The server's own storage, under each backend
+The worker's `GetDeploymentMode()` returns `StandaloneProcess`.
+`GetBackendMode()` reports the value learned from `Ping`. The worker still
+decodes `STANDALONE_BACKEND_LOCAL` from older servers.
 
-When `client_` is a `DistributedClient`, the server's
-`LocalStorageManager`/`DRAMTier`/`SSDTier` concept does not apply at
-all — `DistributedClient` doesn't use `LocalStorageManager`; it has
-its own separately-owned DRAM pool (built via `HostMemAllocator`
-inside `PoolClient`/`DistributedClient`'s own construction), used as
-its local slice of the distributed pool, not as a passthrough cache
-for registered worker buffers. The registered worker buffers (§6.3)
-exist purely so RDMA can target them directly; `DistributedClient`
-does not manage them as cache storage. See the deployment-shapes table
-in §3.1.
+### 6.5 Server storage and locking
+
+The server's pool owns its storage. Registered worker buffers remain
+transfer sources and destinations (§6.3). For SSD, `DataLocking()` and
+`LookupLocking()` take the client lock exclusively to serialize access to
+the staging arena. On other media, reads and writes share the lock to keep
+mappings alive. Lookups use no registered memory and skip that lock.
 
 ### 6.6 Server-side distributed configuration
 
-`standalone_server_main.cpp` builds the second, independent
-`UMBPConfig` (§6.1) for the backend from its own process environment —
-never from the worker's environment. A `BuildDistributedBackendConfigFromEnv()`
-helper mirrors `umbp_store.py`'s env-var-driven construction of
-`UMBPDistributedConfig`:
+With no backend selectors, `umbp_standalone_server` defaults to an embedded
+DRAM pool. A masterless server can also select a medium or backend policy
+explicitly.
 
-- **Required** (absence means "distributed backend not requested" —
-  falls back to local-backend; some-but-not-all set is a
-  misconfiguration and hard-fails): `UMBP_MASTER_ADDRESS`,
-  `UMBP_NODE_ADDRESS`, `UMBP_NODE_ID`, `UMBP_IO_ENGINE_HOST`.
-- **Optional**, defaulting the same way `UMBPDistributedConfig`
-  already does when unset: `UMBP_IO_ENGINE_PORT`,
-  `UMBP_PEER_SERVICE_PORT` (reusing the worker-side env-var names,
-  since those refer to the same concept in both places), and four
-  server-backend-only names with a `UMBP_DISTRIBUTED_` prefix (chosen
-  because these four have no existing worker-side env-var form to
-  collide with — worker-side they are `extra_config`-only):
-  `UMBP_DISTRIBUTED_STAGING_BUFFER_SIZE`,
-  `UMBP_DISTRIBUTED_SSD_STAGING_BUFFER_SLOTS`,
-  `UMBP_DISTRIBUTED_CACHE_REMOTE_FETCHES`,
-  `UMBP_DISTRIBUTED_DRAM_PAGE_SIZE`.
-- `dram_page_size` is normally auto-derived by probing a worker's own
-  `mem_pool_host`; this does not apply server-side, since the server's
-  backend isn't attached to any one worker's tensor layout and may
-  serve workers with different layouts. The server-side builder only
-  supports the explicit-override env var above, defaulting to `0`
-  (delegating to the master's own default) when unset.
-- `auto_heartbeat` has no dedicated env var; the server-side helper
-  keeps the `UMBPMasterClientConfig` default (`true`) unconditionally.
-
-If `UMBP_MASTER_ADDRESS` is set but the IO engine cannot actually be
-stood up (e.g. `UMBP_IO_ENGINE_HOST` empty), **server startup hard-fails**
-rather than silently falling back to a `StandaloneClient` backend — a
-misconfigured distributed-backend server must refuse to start, not
-quietly become a smaller feature.
-
-Distributed-backend supports external launch only (§5.2) — no
-auto-start for any deployment shape.
+Setting `UMBP_MASTER_ADDRESS` requires `UMBP_NODE_ADDRESS`, `UMBP_NODE_ID`,
+`UMBP_IO_ENGINE_HOST` and a positive `UMBP_DISTRIBUTED_DRAM_PAGE_SIZE`.
+Startup fails if any are missing. See [runtime environment variables](runtime-env-vars.md)
+for the remaining server settings.
 
 ## 7. External-KV Per-Worker Identity (`ExternalKvIdentityClient`)
 
