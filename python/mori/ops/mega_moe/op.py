@@ -765,6 +765,8 @@ class MegaMoeOp:
             # every rank must resolve the alike switches the same (env is per process): checked through comb_inp's
             # first words so a mismatch raises on every rank instead of hanging
             self._agree()
+            # the FP8 combine's P2P branch loads comb_inp row 0 for the slots it masks (times 0): keep it finite
+            from_gpu_ptr(self.mem.ptr + self.off_comb, (self.layout.row_bytes,), torch.uint8).zero_()
             # tail posts an aborted call of another op left parked would block this op's tail queue
             if release_parked(self.device):
                 warnings.warn(
