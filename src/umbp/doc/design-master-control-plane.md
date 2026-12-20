@@ -1128,32 +1128,14 @@ binary inside the wheel; `UMBP_MASTER_BIN` overrides that path.
 
 ## 13. Testing
 
-Unit and integration tests live in `tests/cpp/umbp/`:
+From the repository root, build with UMBP and tests enabled, then run the
+C++ and Python suites.
 
-- `distributed/test_global_block_index.cpp` — index ApplyEvents /
-  ReplaceNodeLocations / lease / metrics edge cases,
-- `distributed/test_client_registry.cpp` — heartbeat seq / gap /
-  full-sync / reaper expiry,
-- `distributed/test_router_*.cpp` — strategies + the Router façade,
-- `distributed/test_eviction_manager.cpp` — watermark-driven dispatch,
-- `distributed/test_peer_dram_allocator.cpp` — pending / owned /
-  read-lease / reaper sweeps,
-- `distributed/test_peer_service.cpp` — `UMBPPeer` end-to-end via real
-  gRPC,
-- `distributed/test_pool_client_*.cpp` — full Put/Get round-trips
-  including `BatchPut` / `BatchGet`,
-- `distributed/test_env_time.cpp` — `UMBP_*` parser helpers,
-- SSD tier (under `src/umbp/tests/`): `test_peer_ssd_manager.cpp`
-  (write / read / capacity), `test_peer_ssd_eviction.cpp` (peer-local
-  watermark + LRU), `test_ssd_copy_pipeline.cpp` (copy-on-commit),
-  `test_peer_ssd_read_rpc.cpp` / `test_ssd_read_lease_gating.cpp`
-  (`PrepareSsdRead` / lease staging), `test_tier_priority_route_get.cpp`
-  (HBM > DRAM > SSD selection), `test_ssd_reliability.cpp` (end-to-end),
-- Python: `tests/python/test_umbp_master_client.py`,
-  `tests/python/test_umbp_packaging.py`.
-
-The runner scripts under `src/umbp/scripts/` build the binary and run
-the integration suites end-to-end inside Docker.
+```bash
+BUILD_UMBP=ON BUILD_TESTS=ON pip install -e .
+ctest --test-dir build/tests/cpp/umbp --output-on-failure --no-tests=error
+pytest tests/python/umbp/
+```
 
 ---
 

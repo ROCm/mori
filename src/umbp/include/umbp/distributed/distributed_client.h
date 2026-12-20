@@ -74,10 +74,6 @@ class DistributedClient : public IUMBPClient {
   std::vector<bool> BatchGet(const std::vector<std::string>& keys,
                              const std::vector<uintptr_t>& dsts,
                              const std::vector<size_t>& sizes) override;
-  // Not implemented — see src/umbp/doc/design-tree-connector-port.md §5.  The
-  // transfer layer can already express a range (TransferItem carries
-  // src_offset/dst_offset/size); what is missing is the object-range to
-  // page-range mapping and the master-side metadata question.
   std::vector<bool> BatchGetRanges(const std::vector<std::string>& keys,
                                    const std::vector<std::vector<uintptr_t>>& dsts,
                                    const std::vector<std::vector<size_t>>& sizes,
@@ -117,18 +113,7 @@ class DistributedClient : public IUMBPClient {
   void Close() override;
   bool IsDistributed() const override;
   UMBPDeploymentMode GetDeploymentMode() const override { return UMBPDeploymentMode::Distributed; }
-  // One condition: the scratch arena must exist, because the remote direction
-  // has nowhere to land otherwise — that is upstream's opt-in rule, and it
-  // defaults to off.
-  //
-  // There is deliberately no medium condition. This used to also exclude SSD,
-  // on the reasoning that ranged I/O maps object ranges onto pages a backend
-  // publishes as in-process endpoints and SSD publishes storage refs instead.
-  // That describes a backend nobody built: ssd_backend.h weighs a file endpoint
-  // against staging and picks staging, so SsdBackend publishes ordinary
-  // registered host pages like every other medium. Every ranged path works on
-  // an SSD node. See the definition for what the medium does still change (the
-  // device read is whole-object until D1) and doc/design-ssd-ranged-io.md.
+  // Masterless clients serve ranges locally. With a master, both scratch arenas are required.
   bool SupportsRangedIO() const override;
 
   bool RegisterMemory(uintptr_t ptr, size_t size,

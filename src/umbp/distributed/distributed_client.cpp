@@ -648,27 +648,6 @@ bool DistributedClient::SupportsRangedIO() const {
   // This capability covers arbitrary caller buffers. Strict fabric can
   // also transfer registered ranges directly, but an unregistered range
   // still needs scratch when its key routes to a peer.
-  //
-  // Deliberately NOT gated on the medium.  SSD used to be excluded here on the
-  // reasoning that its bytes are not addressable by the transfer layer, but
-  // that is exactly what SsdBackend already solves for every other operation:
-  // it publishes a registered host staging arena and spills behind it, so a
-  // resolved SSD key reaches BuildLocalRangeTransfers as ordinary pages and the
-  // object-range -> page-range arithmetic never learns which medium it is
-  // walking (ssd_backend.h).  All four ranged paths therefore work on an SSD
-  // node: get and put, each local and remote.
-  //
-  // What the medium changes is the saving, not the correctness.  A local
-  // ranged get off SSD reads only its extent (design-ssd-ranged-io.md D1); a
-  // remote one still stages the whole object (D2).  Ranged put tiles its
-  // object, so the single whole-object write was always going to happen.
-  //
-  // The one exception is a node with no master.  Nothing can route a key off
-  // this node, so every ranged operation it will ever serve is the local path
-  // -- which reads and writes the medium's own pages directly and never
-  // touches an arena.  Requiring one there would make an embedded deployment
-  // either report ranged I/O as unsupported or allocate two arenas it cannot
-  // use.
   if (local_only_) return true;
   return !ranged_get_scratch_.empty() && !ranged_put_scratch_.empty();
 }
