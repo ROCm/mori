@@ -282,7 +282,7 @@ class TenantRegistry {
  public:
   TenantRegistry(ProxyShmRegion& shm, const UMBPSsdConfig& tier_cfg, size_t total_capacity_bytes,
                  size_t reserved_shared_bytes, size_t default_tenant_quota_bytes,
-                 uint32_t block_size, bool allow_borrow, bool write_back, uint64_t tenant_grace_ms,
+                 uint32_t block_size, bool write_back, uint64_t tenant_grace_ms,
                  SpdkSsdTier::SharedDmaPool shared_dma_pool)
       : shm_(shm),
         tier_cfg_(tier_cfg),
@@ -291,7 +291,6 @@ class TenantRegistry {
         usable_capacity_bytes_(total_capacity_bytes_ - reserved_shared_bytes_),
         default_tenant_quota_bytes_(default_tenant_quota_bytes),
         block_size_(std::max<uint32_t>(block_size, 4096)),
-        allow_borrow_(allow_borrow),
         write_back_(write_back),
         tenant_grace_ms_(tenant_grace_ms),
         shared_dma_pool_(std::move(shared_dma_pool)) {
@@ -604,7 +603,6 @@ class TenantRegistry {
   size_t usable_capacity_bytes_ = 0;
   size_t default_tenant_quota_bytes_ = 0;
   uint32_t block_size_ = 4096;
-  bool allow_borrow_ = false;
   bool write_back_ = false;
   uint64_t tenant_grace_ms_ = 0;
   SpdkSsdTier::SharedDmaPool shared_dma_pool_;
@@ -1318,8 +1316,8 @@ int main(int argc, char** argv) {
   AllocChannelDmaPools(channel_dma, max_channels);
 
   TenantRegistry tenants(shm, tier_cfg, service_capacity, reserved_shared_bytes,
-                         default_tenant_quota_bytes, block_size, allow_borrow, write_back,
-                         tenant_grace_ms, std::move(shared_dma_pool));
+                         default_tenant_quota_bytes, block_size, write_back, tenant_grace_ms,
+                         std::move(shared_dma_pool));
   tenants.SyncTelemetry();
   hdr->state.store(static_cast<uint32_t>(ProxyState::READY), std::memory_order_release);
 

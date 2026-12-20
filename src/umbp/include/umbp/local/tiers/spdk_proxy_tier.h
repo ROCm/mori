@@ -77,7 +77,6 @@ class SpdkProxyTier : public TierBackend {
                                      const std::vector<size_t>& sizes) override;
 
   std::string GetLRUKey() const override;
-  std::vector<std::string> GetLRUCandidates(size_t max_candidates) const override;
 
   bool Flush() override;
 

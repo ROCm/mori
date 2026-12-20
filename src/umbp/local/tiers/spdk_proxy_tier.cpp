@@ -737,13 +737,5 @@ std::string SpdkProxyTier::GetLRUKey() const {
   return std::string(buf, std::min(static_cast<size_t>(result_size), sizeof(buf) - 1));
 }
 
-std::vector<std::string> SpdkProxyTier::GetLRUCandidates(size_t max_candidates) const {
-  (void)max_candidates;
-  std::vector<std::string> result;
-  std::string k = GetLRUKey();
-  if (!k.empty()) result.push_back(std::move(k));
-  return result;
-}
-
 }  // namespace umbp
 }  // namespace mori
