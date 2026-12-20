@@ -14,7 +14,7 @@ flowchart LR
     S --> B[Filter by optional SSD budget]
     B --> R[Rank by MB/s]
     R --> A[Standalone · best policy or hold]
-    R --> T[TRIM · replay up to K alternatives]
+    R --> T[External tuner · choose from up to K alternatives or hold]
 ```
 
 It is pure Python and imports without the native module, so it works where the controller runs,
