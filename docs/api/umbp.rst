@@ -89,10 +89,9 @@ The server exits cleanly on ``SIGINT`` / ``SIGTERM`` (e.g. ``Ctrl-C`` or ``kill`
    cmake .. -DBUILD_UMBP=ON
    make -j$(nproc) umbp_master
 
-The Python ``mori.umbp`` package auto-detects ``umbp_master`` packaged inside the
-wheel and exports ``UMBP_MASTER_BIN`` to that path (see
-``mori/python/mori/umbp/__init__.py::_configure_packaged_umbp_master``). Set
-``UMBP_MASTER_BIN`` explicitly to point at a custom build.
+Importing ``mori.umbp`` sets ``UMBP_MASTER_BIN`` to the executable
+``umbp_master`` bundled in the wheel when available. To use a custom
+build, set ``UMBP_MASTER_BIN`` before importing the package.
 
 ----
 
