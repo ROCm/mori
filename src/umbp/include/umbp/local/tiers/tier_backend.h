@@ -91,25 +91,18 @@ struct RecordReservation {
   uint64_t token = 0;  // tier-private
 };
 
-// Abstract base class for storage tier backends (SSD, SPDK, ...).
-// All tiers share a common interface for write/read/evict; tier-specific
-// extensions (e.g. SSDTier::direct_io_active) live in the concrete subclass.
 class TierBackend {
  public:
   virtual ~TierBackend() = default;
 
-  // Non-copyable
   TierBackend(const TierBackend&) = delete;
   TierBackend& operator=(const TierBackend&) = delete;
-
-  // --- Core interface (pure virtual) ---
 
   // Write data. Returns false if no space available.
   // Eviction semantics are tier-defined: some tiers may auto-evict,
   // others return false and let the upper layer decide.
   virtual bool Write(const std::string& key, const void* data, size_t size) = 0;
 
-  // Copy data for |key| into the buffer at |dst_ptr|.
   virtual bool ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size) = 0;
 
   virtual bool Exists(const std::string& key) const = 0;
@@ -126,8 +119,6 @@ class TierBackend {
 
   virtual void Clear() = 0;
 
-  // --- Extended interface (with default implementations) ---
-
   // Write from a raw pointer. Default casts to const void* and calls Write().
   virtual bool WriteFromPtr(const std::string& key, uintptr_t src_ptr, size_t size);
 
@@ -135,7 +126,6 @@ class TierBackend {
   // Default returns empty vector. Override in subclasses that track per-key sizes.
   virtual std::vector<char> Read(const std::string& key);
 
-  // Optional capability-based extensions.
   virtual TierCapabilities Capabilities() const;
   virtual bool WriteBatch(const std::vector<std::string>& keys,
                           const std::vector<const void*>& data_ptrs,
@@ -210,7 +200,6 @@ class TierBackend {
   }
   virtual void AbortRecord(const std::string& /*key*/, const RecordReservation& /*r*/) {}
 
-  // Which StorageTier does this backend represent?
   StorageTier tier_id() const { return tier_id_; }
 
  protected:

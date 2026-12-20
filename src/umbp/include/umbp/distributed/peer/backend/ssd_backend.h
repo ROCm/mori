@@ -55,20 +55,12 @@ namespace mori::umbp {
 class SsdBackend : public MediumBackend {
  public:
   struct Config {
-    // Must match the DRAM/HBM page size the node registered with master: a
-    // batch spanning media stays self-describing only if every medium agrees.
+    // All backends on this peer must agree on page size for mixed batches.
     uint64_t page_size = 2ULL * 1024 * 1024;
 
-    // Staging pages held in host DRAM.  This is the backend's aggregate
-    // in-flight capacity: an object of N pages consumes N entries until its
-    // write commits or its read lease expires.
     uint32_t staging_pages = 64;
 
-    // Back the staging arena with hugetlbfs pages.  Every byte this backend
-    // moves crosses the arena twice (device <-> arena, arena <-> wire), so its
-    // TLB behaviour is on the critical path in a way an ordinary buffer's is
-    // not.  Falls back to 4 KiB pages with a warning when hugepages cannot be
-    // reserved — a failure here must not stop the node coming up.
+    // Use huge pages for the arena when available and fall back to 4 KiB pages.
     bool staging_use_hugepages = false;
     uint64_t staging_hugepage_size = 2ULL * 1024 * 1024;
 
@@ -368,8 +360,6 @@ class SsdBackend : public MediumBackend {
   std::condition_variable reaper_cv_;
 };
 
-// The one place a caller outside this file obtains an SSD backend — same Phase 5
-// Rule A shape as MakePageBackend / MakeHbmBackend.
 std::unique_ptr<MediumBackend> MakeSsdBackend(SsdBackend::Config cfg);
 
 }  // namespace mori::umbp

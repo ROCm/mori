@@ -313,12 +313,7 @@ TEST_F(L1BackingStoreTest, KeysOfOpaqueBytesAreStoredUnderTextKeys) {
   EXPECT_NE(standalone::L1StoreKey("g/1", binary), standalone::L1StoreKey("g/1", plain));
 }
 
-// The pools' share of DRAM is whatever the store's own configuration and
-// eviction leave them. A put into a full store is refused -- the store evicts
-// in the background, at its watermarks, never inside a put -- so of a burst
-// larger than the room it has, the excess is lost and counted; the pools
-// neither fail nor serve a slot the store does not hold; and once the store
-// has evicted, later evictions are kept again.
+// Eviction runs asynchronously, so a burst can exceed free space before the next watermark pass.
 TEST_F(L1BackingStoreTest, TheStoresCapacityAndEvictionDecideWhatIsKept) {
   Bring(/*pages=*/12);  // four slots' worth: a slot takes three pages
   const std::vector<std::string> first = {"a0", "a1", "a2", "a3", "a4", "a5"};
@@ -467,7 +462,6 @@ TEST_F(L1BackingStoreTest, AnAllocationTwoPoolsShareIsRegisteredOnce) {
 
 // ---- The store's own eviction, over the real store. ----
 
-// A store key names its key space and the pools' key, in either spelling.
 TEST_F(L1BackingStoreTest, AStoreKeyGivesBackThePoolsKeyAndItsSpace) {
   const std::vector<std::string> spaces = {"g/2x00/7", "g/2x00/71", "h/1xff/7"};
   const std::string binary("\x00\xff\x80 k\n", 6);
@@ -488,8 +482,6 @@ TEST_F(L1BackingStoreTest, AStoreKeyGivesBackThePoolsKeyAndItsSpace) {
                                            &space_index, &back));
 }
 
-// The store evicts a key a pool still holds: the pools are told, the key is
-// written again, and its last L1 copy is then evicted without loss.
 TEST_F(L1BackingStoreTest, AKeyTheStoreEvictsWhileAPoolHoldsItIsWrittenAgainAndNotLost) {
   l1::BackingStoreOptions options;
   options.ahead = 1.0;  // every cached last copy is kept written: none is named to the store

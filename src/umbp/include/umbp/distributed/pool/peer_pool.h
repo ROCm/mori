@@ -223,9 +223,7 @@ class PeerPool {
   // prefetched copies are dropped past `budget_bytes`. Returns the keys copied.
   size_t Prefetch(const std::vector<std::string>& keys, uint64_t budget_bytes);
 
-  // A caller's recency hint (IUMBPClient::BatchTouch), passed to every medium
-  // that holds the keys: their eviction order is the only thing that changes.
-  // Returns the number of (medium, key) copies touched.
+  // Refresh recency on each copy, record class touches and return the number of copies touched.
   size_t BatchTouch(const std::vector<std::string>& keys);
 
   // After a remote reader's copy: is each (backend, key, generation) it was
@@ -474,10 +472,7 @@ class PeerPool {
   // cannot invalidate an SSD staging result while a resolve is between its plan
   // and publish phases, or wipe a key a commit is still writing.
   mutable std::shared_mutex lifecycle_mutex_;
-  // Serializes policy decisions with backend lifecycle operations. The first
-  // Pool still uses one metadata lock, but slow resolve dispatch does not hold
-  // it; later policies can shard the protected state by key without changing
-  // the public interface.
+  // Protects policy decisions and placement updates.
   mutable std::mutex operation_mutex_;
   // The pool's key table: one entry per stored key, with the medium that holds
   // it and, for a key stored with a class, its pool-rules record (see

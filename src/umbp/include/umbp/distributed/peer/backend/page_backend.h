@@ -46,29 +46,7 @@
 
 namespace mori::umbp {
 
-// ---------------------------------------------------------------------------
-//  PageMemorySource — the ONE medium-specific part of a paged backend
-//
-//  PageBackend's class comment has always claimed it serves "DRAM or HBM", and
-//  everything below the ownership line genuinely was medium-agnostic: the
-//  bitmap allocator, slot lifecycle, event outbox, reaper, read leases and copy
-//  pins never look at the tier.  But Init/Shutdown/BuildBufferRefs hardcoded
-//  HostMemAllocator, MemoryLocationType::CPU and device=-1, so the claim did not
-//  survive contact with an actual second medium.
-//
-//  This interface is that hardcoding, lifted.  It holds exactly the three things
-//  that differ per medium, and nothing else:
-//    * how the pool is allocated and released
-//    * the location type a descriptor cannot recover
-//    * the device a descriptor cannot recover
-//
-//  This is the same rule the MediumBackend header states for the backend/
-//  transfer split, applied one level down: registration is the conversion from
-//  medium-specific to medium-agnostic, and belongs to whoever allocated.  A
-//  PageMemorySource is "whoever allocated"; PageBackend is everything after.
-//
-//  Adding a paged medium is therefore implementing FIVE methods, not
-//  reimplementing MediumBackend's twenty-three.
+// The source allocates and releases memory and supplies the location and device for registration.
 class PageMemorySource {
  public:
   virtual ~PageMemorySource() = default;
@@ -107,9 +85,7 @@ class PageMemorySource {
   PageMemorySource() = default;
 };
 
-// Host DRAM: anonymous or hugetlb pages via HostMemAllocator, optionally
-// NUMA-bound and prefaulted.  loc=CPU, device=-1.  This is verbatim what
-// PageBackend::Init used to do inline.
+// HostMemAllocator supplies DRAM with optional huge pages, NUMA binding and prefaulting.
 class HostPageMemorySource final : public PageMemorySource {
  public:
   struct Options {
@@ -138,43 +114,18 @@ class HostPageMemorySource final : public PageMemorySource {
   std::vector<HostBufferHandle> handles_;
 };
 
-// One medium's (DRAM or HBM) peer-owned allocator + key map.  One instance ==
-// one medium: the tier is the identity of the object, which is
-// why no method below takes a TierType — PeerDramAllocator's internal
-// map<TierType, ...> is gone, relocated to BackendRegistry (one PageBackend
-// instance per registry entry).
-//
-// In the master-as-advisor design, this object is the canonical owner of
-// every per-key page set on the local node — master's GlobalBlockIndex is a
-// downstream projection of the events this object emits.
+// PageBackend owns a DRAM or HBM pool and reports ownership changes to the master.
 //
 // Lifecycle of a Put on this peer:
 //   1. Allocate(size) -> AllocateResult { slot_id, pages, ... }
 //   2. (Writer RDMAs into the slot's pages.)
 //   3. Commit(slot_id, key) -> moves pending -> owned, queues an ADD event.
 //      OR Abort(slot_id) -> drops pending; no event.
-// If the writer dies between (1) and (3), the reaper drops the pending
-// slot at `pending_ttl` and no event is ever emitted.
 //
-// Lifecycle of an Evict (master-driven):
-//   1. Master sends EvictKey(keys[]) — handled by the peer service.
-//   2. Peer service calls Evict(keys) here.
-//   3. For each key actually freed, a REMOVE event is queued.
-//   4. Heartbeat ships the REMOVE events and master drops the index entry.
-//
-// MediumBackend is the only base: the Phase 2 transitional second base
-// (OwnedLocationSource) is gone, along with the type itself — MasterClient now
-// consumes BackendRegistry directly and MediumBackend carries the heartbeat
-// event contract.
+// PeerPool may demote a key or evict it, queuing REMOVE for each freed copy.
 class PageBackend : public MediumBackend {
  public:
-  // Buffers already known (bases/descs supplied by the caller at
-  // construction).  Used directly by tests that want to exercise the
-  // allocator's bookkeeping without a real TransferEngine/IOEngine —
-  // Init() on an instance built this way is a no-op success (already
-  // configured).  Production backends use the OwnershipConfig constructor
-  // below instead, so no buffer pointer ever crosses PoolClientConfig
-  // (backend-agnostic refactor Phase 2b).
+  // TierConfig supplies preconfigured buffers for tests, so Init succeeds without allocating.
   struct TierConfig {
     std::vector<uint64_t> buffer_sizes;
     std::vector<std::vector<uint8_t>> buffer_descs;  // packed mori::io::MemoryDesc bytes
@@ -183,10 +134,7 @@ class PageBackend : public MediumBackend {
     std::vector<void*> buffer_bases;
   };
 
-  // Ownership config: sizes only.  Init(TransferEngine*) self-allocates one
-  // HostMemAllocator buffer per entry and registers it with the engine —
-  // PageBackend is the allocator now, not a bookkeeper over memory handed to
-  // it from outside.
+  // Init allocates and registers host buffers using this policy.
   struct OwnershipConfig {
     std::vector<uint64_t> buffer_sizes;
     bool use_hugepages = false;
@@ -210,10 +158,6 @@ class PageBackend : public MediumBackend {
               std::chrono::milliseconds read_lease_ttl = std::chrono::milliseconds{500},
               std::chrono::milliseconds reaper_interval = std::chrono::milliseconds{200});
 
-  // Production constructor: no memory yet.  Init(TransferEngine*) performs
-  // the actual self-allocation + registration.  Sugar for the
-  // PageMemorySource constructor below with a HostPageMemorySource — kept so
-  // existing DRAM call sites and their tests read unchanged.
   PageBackend(TierType tier, uint64_t page_size, OwnershipConfig ownership,
               std::chrono::milliseconds pending_ttl,
               std::chrono::milliseconds read_lease_ttl = std::chrono::milliseconds{500},
@@ -286,13 +230,7 @@ class PageBackend : public MediumBackend {
   TransferRef BufferRef(uint32_t buffer_index) const override;
 
   // ==================== Single-key convenience ====================
-  // NOT part of MediumBackend: the single-key Allocate/Commit/Abort/Resolve
-  // RPCs are served by one-element batches there.
-  // Kept as dedicated (non-wrapping) methods for the hot single-key path in
-  // PoolClient/PeerServiceServer — same shape as before, minus the tier
-  // parameter.  `descs` is left empty on the AllocateResult/ResolvedEntry
-  // returned here; callers that need descs call BufferDescsForPages
-  // separately (mirrors pre-refactor behavior).
+  // Use BufferDescsForPages because single-key helpers leave descs empty.
 
   AllocateResult Allocate(const std::string& key, uint64_t size);
   bool Commit(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed);
@@ -592,15 +530,6 @@ class PageBackend : public MediumBackend {
   MemoryRegistrar* registrar_ = nullptr;  // non-owning; set at Init(), used at Shutdown()
 };
 
-// The one place a caller outside this file obtains a PageBackend.
-//
-// Phase 5 Rule A ("only one place may name a concrete backend") was blocked on
-// PoolClient::Init needing LocalBufferViews() for the local memcpy path; Phase 6
-// deleted that call, so construction can go through a factory returning the
-// interface.  The class itself stays in this header because its unit tests
-// drive the allocator bookkeeping directly through the TierConfig constructor —
-// what matters for the acceptance test is that the PRODUCTION path names no
-// concrete type, and it no longer does.
 std::unique_ptr<MediumBackend> MakePageBackend(TierType tier, uint64_t page_size,
                                                PageBackend::OwnershipConfig ownership,
                                                std::chrono::milliseconds pending_ttl,

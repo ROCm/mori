@@ -2322,8 +2322,6 @@ TEST_F(L1StoreTest, WriteThroughMakesItsStoreCallsWithoutThePoolsLockAndThePinne
   EXPECT_EQ(manager->Allocate("p0", kSlots).slots.size(), kSlots);
 }
 
-// The unstored gauge follows a key through every way it can gain and lose a
-// holder and the store can gain and lose it.
 TEST_F(L1StoreTest, TheUnstoredCountFollowsEveryHolderAndEveryWrite) {
   Bring();  // written only at eviction: nothing moves by itself
   Cache(0, {"a", "b"}, 1);
@@ -2345,8 +2343,6 @@ TEST_F(L1StoreTest, TheUnstoredCountFollowsEveryHolderAndEveryWrite) {
   EXPECT_EQ(StatsOf("p1").published_slots, 0u);
 }
 
-// The writer ahead walks a pool a slice at a time and comes back to where it
-// was: every cached slot is still written, past the end of the first slices.
 TEST_F(L1StoreTest, TheWriterAheadReachesEverySlotOfAPoolItWalksInSlices) {
   constexpr uint32_t kMany = 5000;
   constexpr uint64_t kUnit = 8;
@@ -3015,8 +3011,6 @@ TEST_F(L1PartsTest, PoolsWithADifferentNumberOfPartsDoNotShareStoreContent) {
   EXPECT_EQ(manager->Fetch("single", {"k"}, probe).available, 0u);
 }
 
-// Without peer sources, under pools of two parts: nothing from the other rank
-// until its eviction has put the slot in the store, then every part of it.
 TEST_F(L1PartsTest, WithoutPeerSourcesEveryPartComesFromTheStoreAndNoneFromTheOtherRank) {
   api = std::make_shared<RecordingApi>();
   auto store = std::make_shared<FakeStore>();
@@ -3046,8 +3040,6 @@ TEST_F(L1PartsTest, WithoutPeerSourcesEveryPartComesFromTheStoreAndNoneFromTheOt
   EXPECT_EQ(api->copies, 0);
 }
 
-// Write-through under pools of two parts: every part of a published slot goes
-// to the store once both devices have got there.
 TEST_F(L1PartsTest, WriteThroughWritesEveryPartOnceEveryPartsDeviceHasLanded) {
   api = std::make_shared<RecordingApi>();
   auto store = std::make_shared<FakeStore>();

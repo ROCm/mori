@@ -65,13 +65,8 @@ std::unique_ptr<PageBackend> MakeAllocator(
                                        read_lease_ttl);
 }
 
-// True iff `r` carries a live allocated slot (mirrors the pre-refactor
-// AllocateResult::slot.has_value(), now folded into AllocateResult's own
-// fields — see medium_backend.h).
 bool HasSlot(const AllocateResult& r) { return r.outcome == AllocateOutcome::kSuccessAllocated; }
 
-// Strip AllocateResult down to itself for tests that don't exercise the
-// dedup outcome — nullopt unless the allocation actually landed a slot.
 std::optional<AllocateResult> AllocateOk(PageBackend& a, const std::string& key, uint64_t size) {
   auto r = a.Allocate(key, size);
   if (!HasSlot(r)) return std::nullopt;
@@ -596,7 +591,6 @@ TEST(PageBackend, EvictDefersWhenReadLeaseActive) {
   EXPECT_EQ(events[0].kind, KvEvent::Kind::REMOVE);
 }
 
-// A local reader's hold fences eviction past any lease, until it is dropped.
 TEST(PageBackend, ALocalHoldFencesEvictionUntilDropped) {
   auto a = std::make_unique<PageBackend>(TierType::DRAM, kPageSize, MakeDramCfg(),
                                          /*pending_ttl=*/std::chrono::milliseconds{5000},
@@ -1071,7 +1065,6 @@ TEST(PageBackend, PendingGenerationRejectsPreClearCommit) {
   EXPECT_TRUE(a->Resolve("C").found);
 }
 
-// Repeated Clears still reject the original pre-clear pending Commit.
 TEST(PageBackend, PendingGenerationSurvivesDoubleClear) {
   auto a = MakeAllocator();
 
@@ -1210,9 +1203,6 @@ TEST(PageBackend, OwnedKeyCountTracksCommitsAndEvicts) {
   EXPECT_EQ(a->OwnedKeyCount(), 2u);
 }
 
-// A DRAM instance and an HBM instance are fully independent objects — one
-// instance == one medium (backend-agnostic refactor Phase 2), so there is no
-// shared multi-tier state to cross-check beyond each Tier() staying fixed.
 TEST(PageBackend, SeparateInstancesPerMediumAreIndependent) {
   auto dram = MakeAllocator();
   PageBackend::TierConfig hbm_cfg;
@@ -1267,7 +1257,6 @@ TEST(PageBackendAutoFlush, FiresAtThreshold) {
   EXPECT_EQ(fires, 1);  // reached threshold -> exactly one fire
 }
 
-// ---- No hook registered -> auto-flush disabled by default (never fires) ----
 TEST(PageBackendAutoFlush, NoHookNoFire) {
   auto a = MakeAllocator();
   for (int i = 0; i < 10; ++i) {
@@ -1393,7 +1382,6 @@ TEST(PageBackendLease, FencesEvictionWithoutMovingRecency) {
   EXPECT_EQ(OfferedOrder(*backend), (std::vector<std::string>{"a", "b", "c"}));
 }
 
-// A leased key is stepped over inside the walk: a call walks more than it returns.
 TEST(PageBackendLease, ALeasedKeyIsWalkedOverInTheSameHold) {
   auto backend = MakeOrderedBackend(std::chrono::milliseconds{1});
   for (const char* key : {"a", "b", "c", "d"}) PutKey(*backend, key);

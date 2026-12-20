@@ -254,9 +254,7 @@ TEST(MasterEvictionChain, OverWatermarkTierDemotesIntoTheColdTier) {
   EXPECT_EQ(registry.Get("hot")->OwnedKeyCount() + evicted.size(), keys.size());
 }
 
-// A tier under its watermark must produce no eviction at all. Without this the
-// test above would still pass if RunOnce evicted unconditionally, which is the
-// same observation -- keys moving to cold -- for an entirely different reason.
+// This negative control catches eviction that runs unconditionally below the watermark.
 TEST(MasterEvictionChain, TierBelowWatermarkIsLeftAlone) {
   LocalCopyEngine engine;
   BackendRegistry registry;

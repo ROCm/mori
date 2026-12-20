@@ -58,11 +58,9 @@ class ProxyShmRegion {
 
   bool IsValid() const { return base_ != nullptr; }
 
-  // Access the header
   ProxyShmHeader* Header() { return static_cast<ProxyShmHeader*>(base_); }
   const ProxyShmHeader* Header() const { return static_cast<const ProxyShmHeader*>(base_); }
 
-  // Access a channel
   ClientChannel* Channel(uint32_t channel) { return GetChannel(base_, Header(), channel); }
 
   TenantInfo* Tenant(uint32_t tenant_slot) { return GetTenantInfo(base_, Header(), tenant_slot); }
@@ -71,7 +69,6 @@ class ProxyShmRegion {
     return GetTenantInfo(base_, Header(), tenant_slot);
   }
 
-  // Access a channel's data region
   void* DataRegion(uint32_t channel) { return proxy::GetDataRegion(base_, Header(), channel); }
 
   void* Base() { return base_; }

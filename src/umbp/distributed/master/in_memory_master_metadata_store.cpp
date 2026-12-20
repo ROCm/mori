@@ -63,7 +63,6 @@ size_t IndexShardCount() {
   return kDefaultIndexShards;
 }
 
-// Locate (or insert) the location for (node_id, tier) within a location list.
 // Caller MUST hold the shard's unique lock. Returns a pointer into `locations`
 // that's stable until the next mutation.
 std::pair<Location*, bool> FindOrInsertLocation(std::vector<Location>& locations,
@@ -316,11 +315,7 @@ HeartbeatResult InMemoryMasterMetadataStore::ApplyHeartbeat(
     const std::string& node_id, uint64_t seq, std::chrono::system_clock::time_point now,
     const std::map<TierType, TierCapacity>& caps, const std::vector<KvEvent>& events,
     bool is_full_sync, const std::map<std::string, LogicalTierCapacity>& logical_caps) {
-  // Cross-domain write (approach A), hot path: seq-CAS + client-record update
-  // under meta_mutex_, then the block apply AFTER releasing it so heartbeats to
-  // different shards apply in parallel (PR #440's win) instead of serializing on
-  // the meta lock. Never nested; not globally atomic. See the atomicity contract
-  // in master_metadata_store.h.
+  // Release meta_mutex_ before applying events so separate shards can advance in parallel.
   bool apply = false;
   {
     std::unique_lock lock(meta_mutex_);
@@ -373,9 +368,6 @@ HeartbeatResult InMemoryMasterMetadataStore::ApplyHeartbeat(
 
 std::vector<std::string> InMemoryMasterMetadataStore::ExpireStaleClients(
     std::chrono::system_clock::time_point cutoff) {
-  // Cross-domain write (approach A): flip ALIVE→EXPIRED + drop external-kv under
-  // meta_mutex_; drop block locations AFTER releasing it, per-shard. Non-nested,
-  // not globally atomic (same benign residue window as UnregisterClient).
   std::vector<std::string> dead_nodes;
   {
     std::unique_lock lock(meta_mutex_);

@@ -34,16 +34,8 @@ namespace mori::umbp {
 
 namespace {
 
-// Run `op(shard, key indices)` on every busy shard in parallel across drives,
-// and scatter the per-key results back; `op` gathers its own sub-batch (see
-// Gather) and makes the backend call.  Buckets touch disjoint
-// shards and disjoint result indices, so nothing here needs a lock -- PROVIDED
-// the per-key slots are separate memory locations.  std::vector<bool> packs
-// them into shared words, and two drives finishing together would each
-// rewrite the word holding the other's results: a read or write that succeeded
-// came back false (seen as rare "PrepareReadBatch read failed" under parallel
-// SSD load).  So the workers fill a vector<char> and `results` is written once
-// they have all joined.
+// Workers write disjoint byte slots. Pack them into vector<bool> only after joining because
+// adjacent bits can share a word.
 template <typename Op>
 void FanOutBatches(const std::vector<std::vector<size_t>>& buckets, const std::vector<int>& busy,
                    int io_threads, std::vector<bool>& results, std::vector<double>& shard_ms,
@@ -64,7 +56,6 @@ void FanOutBatches(const std::vector<std::vector<size_t>>& buckets, const std::v
   }
 }
 
-// The entries of `v` at `idxs`, in order: one shard's slice of a batch argument.
 template <typename T>
 std::vector<T> Gather(const std::vector<T>& v, const std::vector<size_t>& idxs) {
   std::vector<T> out;
@@ -73,7 +64,6 @@ std::vector<T> Gather(const std::vector<T>& v, const std::vector<size_t>& idxs) 
   return out;
 }
 
-// Indices of the shards this batch actually touches.
 std::vector<int> BusyShards(const std::vector<std::vector<size_t>>& buckets) {
   std::vector<int> busy;
   for (size_t s = 0; s < buckets.size(); ++s) {

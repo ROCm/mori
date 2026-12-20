@@ -56,10 +56,7 @@ class Router {
   std::optional<RouteGetResolution> RouteGet(const std::string& key, const std::string& node_id,
                                              const std::unordered_set<std::string>& exclude_nodes);
 
-  // Pick a target node to write to.  Master holds no per-Put state in
-  // the new design: the writer follows up with peer.AllocateSlot to
-  // actually reserve capacity, and on ENOSPC at the peer the writer
-  // retries RoutePut with the failed node added to `exclude_nodes`.
+  // Return a candidate without reserving peer capacity.
   std::optional<RoutePutResult> RoutePut(const std::string& key, const std::string& node_id,
                                          uint64_t block_size,
                                          const std::unordered_set<std::string>& exclude_nodes);

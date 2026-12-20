@@ -111,10 +111,7 @@ bool SsdBackend::Init(MemoryRegistrar* registrar) {
   // what the backend publishes, and publishing ordinary registered DRAM is the
   // entire reason SSD needs no transfer-layer change (see the header).
   staging_size_ = static_cast<uint64_t>(cfg_.staging_pages) * cfg_.page_size;
-  // Every byte this backend moves crosses the arena twice (device <-> arena,
-  // arena <-> wire), so hugepage backing matters here more than for an ordinary
-  // buffer.  HostMemAllocator falls back to 4 KiB pages on its own when no
-  // hugetlb pages are free, which is what we want: a node must still come up.
+  // Huge pages reduce overhead on staged transfers, with a fallback to 4 KiB pages.
   HostPageMemorySource::Options staging_opts;
   staging_opts.use_hugepages = cfg_.staging_use_hugepages;
   staging_opts.hugepage_size = cfg_.staging_hugepage_size;
@@ -828,7 +825,6 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
       reads.push_back(Read{{i}, std::move(schedule_key), window, page_count});
     }
 
-    // Marks every key of `from` onward with `outcome`.
     auto fail_from = [&](size_t from, ResolveOutcome outcome) {
       for (size_t j = from; j < reads.size(); ++j) {
         for (size_t index : reads[j].results) results[index].outcome = outcome;
@@ -1099,9 +1095,7 @@ std::vector<EvictResult> SsdBackend::Evict(const std::vector<std::string>& keys)
     EvictResult r;
     r.key = key;
 
-    // A staged read holds the bytes live for its lease; PeerSsdManager::Evict
-    // would refuse anyway (inflight_reads_), but reporting 0 here keeps the
-    // master's retry behavior explicit rather than incidental.
+    // A staged lease can outlast device I/O, so defer eviction until the lease clears.
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (read_leases_.count(key) != 0 || migration_reads_.count(key) != 0) {
@@ -1291,16 +1285,7 @@ std::unique_ptr<MediumBackend> MakeSsdBackend(SsdBackend::Config cfg) {
 }
 
 std::vector<MetricSample> SsdBackend::SampleMetrics() const {
-  // Everything a caller can see from OUTSIDE this class — resolve hits and
-  // misses, bytes handed out, eviction volume, per-call latency — is already
-  // measured by InstrumentedBackend against the MediumBackend interface, and is
-  // NOT repeated here.  What is left is exactly what the interface hides: what
-  // the drive itself did, and how full the staging arena is.
-  //
-  // These go out under the generic MORI_UMBP_METRIC_BACKEND_MEDIUM_* names with
-  // the specifics in an event= / state= label, which is what lets one dashboard
-  // panel render this medium beside every other one.  tier= and backend= are
-  // added by the publisher.
+  // Report drive and arena metrics here, leaving logical operations to InstrumentedBackend.
   std::vector<MetricSample> out;
   if (ssd_ == nullptr) return out;
 
@@ -1345,9 +1330,6 @@ std::vector<MetricSample> SsdBackend::SampleMetrics() const {
   // drive refused is counted here.
   event("eviction_backend_failed", ssd_->EvictionBackendFailures());
 
-  // Staging pressure.  slot_full_reject is the one to watch: it counts resolves
-  // that reported a miss for a key this node HOLDS, purely because the arena
-  // was full — indistinguishable from a real miss anywhere else.
   event("staging_slot_full_reject", slot_full_rejects_.load(std::memory_order_relaxed));
   // The put side of the same pressure: allocations refused for lack of a span.
   event("staging_put_full_reject", put_full_rejects_.load(std::memory_order_relaxed));

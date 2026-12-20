@@ -279,11 +279,7 @@
   "BatchGetRanges e2e call bandwidth in GiB/s (delivered range bytes only, split by client and " \
   "local/remote traffic)"
 
-// --- MasterClient -> MasterServer RPC latency (client-perceived) -----------
-// Histogram of round-trip latency for every RPC method on the
-// MasterClient channel, reported by clients via ReportMetrics.  Labels
-// added by the binary: rpc=<MethodName>, status=ok|error.  Master then
-// injects node=<node_id> as a third label.
+// Timed MasterClient RPCs carry rpc and status labels plus the node and its registered tags.
 
 #define MORI_UMBP_METRIC_MASTER_CLIENT_RPC_LATENCY "mori_umbp_master_client_rpc_latency_seconds"
 #define MORI_UMBP_METRIC_MASTER_CLIENT_RPC_LATENCY_HELP \
@@ -299,14 +295,4 @@
   "Number of histogram observations dropped client-side because the pending buffer hit its cap " \
   "(see kMasterClientMaxPendingHistograms in master_client.h)"
 
-// --- Storage-backend and transfer-layer metrics -----------------------------
-//
-// NOT here.  Everything a medium or a transport reports now lives in
-// umbp/distributed/metrics/component_metrics.h under names that carry the
-// medium in a LABEL rather than in the identifier, because the previous
-// arrangement — mori_umbp_ssd_* beside an implicit DRAM set — is what forced a
-// separate dashboard per medium and left an SSD panel wired to counters that
-// no longer had a publisher after the backend-agnostic refactor.
-//
-// This header keeps what the MASTER itself measures.  A peer-side component's
-// metrics arrive through ReportMetrics and are named by the component.
+// See umbp/distributed/metrics/component_metrics.h for backend and transfer metrics.

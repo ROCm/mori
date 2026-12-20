@@ -40,16 +40,8 @@ namespace mori::umbp {
 class IMasterMetadataStore;
 class MasterEvictStrategy;
 
-// Fire-and-forget callback for shipping EvictKey RPCs to a peer.  The
-// EvictionManager calls this once per (node_id, peer_address) group of
-// victims; master state does not change as a result.  The matching
-// REMOVE events arrive on the peer's next heartbeat and that's where
-// the index actually shrinks.
-//
-// Each victim names the medium to free the key from.
-//
-// The implementation lives in master_server.cpp (MasterPeerStubPool)
-// where the gRPC stub plumbing belongs.  Tests can swap in a fake.
+// Dispatch one chunk of tier-specific victims to a peer and let subsequent heartbeat REMOVE events
+// update the index.
 class EvictKeyDispatcher {
  public:
   virtual ~EvictKeyDispatcher() = default;

@@ -119,8 +119,6 @@ PageBackend::PageBackend(TierType tier, uint64_t page_size, TierConfig cfg,
   InstallTierConfig(std::move(cfg));
 }
 
-// Sugar: build the host source these knobs describe and delegate, so there is
-// one self-allocating constructor body and one Init path.
 PageBackend::PageBackend(TierType tier, uint64_t page_size, OwnershipConfig ownership,
                          std::chrono::milliseconds pending_ttl,
                          std::chrono::milliseconds read_lease_ttl,
@@ -338,10 +336,6 @@ void PageBackend::Shutdown() {
   owns_memory_ = false;
   registrar_ = nullptr;
 }
-
-// ---------------------------------------------------------------------------
-//  HostPageMemorySource — host DRAM, verbatim what Init() used to do inline
-// ---------------------------------------------------------------------------
 
 bool HostPageMemorySource::Allocate(const std::vector<uint64_t>& sizes, std::vector<Buffer>* out) {
   HostMemAllocator allocator;
@@ -730,8 +724,7 @@ bool PageBackend::Contains(const std::string& key) const {
 std::vector<bool> PageBackend::BatchContains(const std::vector<std::string>& keys) const {
   std::vector<bool> out(keys.size(), false);
   if (keys.empty()) return out;
-  // One lock and one hash lookup per key, and nothing allocated per key: an
-  // existence answer needs no page vector, no lease renewal and no LRU touch.
+  // One shared lock covers the batch. Probes leave leases and LRU order unchanged.
   std::shared_lock<std::shared_mutex> lock(mutex_);
   for (size_t i = 0; i < keys.size(); ++i) out[i] = owned_.find(keys[i]) != owned_.end();
   return out;
@@ -860,10 +853,6 @@ void PageBackend::ClearLocal() {
 void PageBackend::ClearFullSyncAcked() {
   clear_full_sync_pending_.store(false, std::memory_order_release);
 }
-
-// ---------------------------------------------------------------------------
-//  Heartbeat events (drain / snapshot) — MediumBackend + OwnedLocationSource
-// ---------------------------------------------------------------------------
 
 void PageBackend::QueueEventLocked(KvEvent event) {
   // No master, no consumer: DrainPendingEvents is called only by the
@@ -1188,10 +1177,6 @@ void PageBackend::ReaperSweep() {
     }
   }
 }
-
-// ---------------------------------------------------------------------------
-//  Factory
-// ---------------------------------------------------------------------------
 
 std::unique_ptr<MediumBackend> MakePageBackend(TierType tier, uint64_t page_size,
                                                PageBackend::OwnershipConfig ownership,

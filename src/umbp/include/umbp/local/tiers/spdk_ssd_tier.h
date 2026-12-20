@@ -163,7 +163,6 @@ class SpdkSsdTier : public TierBackend {
 
   SharedDmaPool EnsureDmaPool();
 
-  // -- Write helpers (common Phase 1 / Phase 3 for all BatchWrite*) --------
   struct PendingWrite {
     int idx;
     size_t aligned_size;
@@ -178,7 +177,6 @@ class SpdkSsdTier : public TierBackend {
                           std::vector<PendingWrite>& pending, const std::vector<bool>& item_ok,
                           std::vector<bool>& results);
 
-  // -- Read helper (common Phase 1 for all BatchRead*) ---------------------
   struct ReadInfo {
     int idx;
     uint64_t offset;
@@ -191,7 +189,6 @@ class SpdkSsdTier : public TierBackend {
                                           const std::vector<size_t>& sizes,
                                           std::vector<bool>& results);
 
-  // -- Member data ---------------------------------------------------------
   bool initialized_ = false;
   std::shared_ptr<::umbp::offset_allocator::OffsetAllocator> allocator_;
   uint32_t block_size_ = 4096;
