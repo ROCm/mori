@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (479f98fa) documentation</title>
+  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (8f56f98b) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=ea05d019"></script>
+      <script src="_static/documentation_options.js?v=c8f067b7"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -131,7 +131,6 @@
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="MORI_JIT_ARCHITECTURE.html">JIT compilation framework</a></li>
 <li class="toctree-l1"><a class="reference internal" href="MORI_JIT_V2_DESIGN.html">JIT v2 (in Chinese)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-SINGLE-NODE-GUIDE.html">UMBP single-node smoke test</a></li>
 </ul>
 
         </div>
@@ -431,7 +430,7 @@ that has loaded <code class="docutils literal notranslate"><span class="pre">lib
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
 <td><p>bytes</p></td>
-<td><p>Size of the registered host arena backing ranged (sub-object) multi-buffer I/O, and <strong>the entire opt-in for the feature</strong>: at <code class="docutils literal notranslate"><span class="pre">0</span></code> the client allocates and registers nothing and <code class="docutils literal notranslate"><span class="pre">SupportsRangedIO()</span></code> reports false, so a caller that asks — the SGLang tree connector does — falls back to whole-object I/O. Purely a remote-path resource: remote gets are staged in it and remote puts assembled in it, while ranged I/O served by this node’s own medium never touches it. Must exceed the largest object a ranged batch will move remotely; an object bigger than the arena fails that key with an error rather than the batch. Applies on <strong>every</strong> medium including SSD (that exclusion was lifted — see <code class="docutils literal notranslate"><span class="pre">doc/design-ssd-ranged-io.md</span></code>). In the standalone server each arena is laid out by NUMA node (<code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_RANGED_SCRATCH_NUMA</span></code>): the bytes are split evenly over the nodes that have GPUs, one shard per GPU by default, so the largest object it can stage is one node’s share. Each arena, or each node’s part, is one NIC memory region, and AINIC firmware before 1.117.5-a-190 translates only its first 2^18 page entries: on 4 KiB pages keep a region within 1 GiB or use <code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_RANGED_SCRATCH_USE_HUGEPAGES</span></code>; on such firmware the client warns at startup otherwise. Standalone server binary only; the SGLang path uses the pybind <code class="docutils literal notranslate"><span class="pre">ranged_scratch_size</span></code> field.</p></td>
+<td><p>Standalone server budget for each of the get and put arenas. With a master, zero disables advertised ranged I/O on all media. Masterless clients need no scratch. By default each arena is split evenly across NUMA nodes with GPUs. Each node’s share (the whole arena without the NUMA layout) must fit the largest remote put object and the widest single remote get span. An oversized object or span fails only its key. Calls that outgrow a shard can use the full share exclusively. Each share is one NIC memory region. AINIC firmware before 1.117.5-a-190 translates only its first 2^18 pages, so with 4 KiB pages keep each region within 1 GiB or enable <code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_RANGED_SCRATCH_USE_HUGEPAGES</span></code>. The client warns at startup if this limit is exceeded. SGLang uses the pybind <code class="docutils literal notranslate"><span class="pre">ranged_scratch_size</span></code> field.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_RANGED_SCRATCH_USE_HUGEPAGES</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>

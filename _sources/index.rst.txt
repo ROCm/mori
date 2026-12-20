@@ -101,7 +101,6 @@ New to MORI? :doc:`Install it <installation>`, then work through the :doc:`quick
 
    JIT compilation framework <MORI_JIT_ARCHITECTURE>
    JIT v2 (in Chinese) <MORI_JIT_V2_DESIGN>
-   UMBP single-node smoke test <MORI-UMBP-SINGLE-NODE-GUIDE>
 
 Components
 ----------

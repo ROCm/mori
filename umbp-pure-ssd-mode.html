@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Pure-SSD mode and multi-drive SSD tiers &mdash; MORI development (479f98fa) documentation</title>
+  <title>Pure-SSD mode and multi-drive SSD tiers &mdash; MORI development (8f56f98b) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=ea05d019"></script>
+      <script src="_static/documentation_options.js?v=c8f067b7"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -126,7 +126,6 @@
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="MORI_JIT_ARCHITECTURE.html">JIT compilation framework</a></li>
 <li class="toctree-l1"><a class="reference internal" href="MORI_JIT_V2_DESIGN.html">JIT v2 (in Chinese)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-SINGLE-NODE-GUIDE.html">UMBP single-node smoke test</a></li>
 </ul>
 
         </div>
@@ -196,19 +195,17 @@ HiCache.</p>
 <span class="nb">export</span><span class="w"> </span><span class="nv">UMBP_SSD_READ_LEASE_MS</span><span class="o">=</span><span class="m">30000</span>
 <span class="nb">export</span><span class="w"> </span><span class="nv">UMBP_DRAM_USE_HUGEPAGES</span><span class="o">=</span><span class="m">1</span>
 <span class="nb">export</span><span class="w"> </span><span class="nv">UMBP_DISTRIBUTED_SSD_STAGING_USE_HUGEPAGES</span><span class="o">=</span><span class="m">1</span>
-
-<span class="c1"># Only if the engine issues ranged (sub-object) I/O -- the SGLang tree</span>
-<span class="c1"># connector does.  Zero is the default and turns the feature off, and on a</span>
-<span class="c1"># pure-SSD deployment every node is SSD, so leaving it unset costs ranged I/O</span>
-<span class="c1"># cluster-wide.  Size it above the largest object a remote ranged batch moves.</span>
-<span class="nb">export</span><span class="w"> </span><span class="nv">UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES</span><span class="o">=</span><span class="m">268435456</span>
 </pre></div>
 </div>
-<p>Ranged I/O on an SSD medium used to be refused outright regardless of this
-variable; that exclusion is gone. Note what it does and does not buy: a ranged
-<strong>put</strong> runs at full speed, while a ranged <strong>get</strong> still reads the whole object
-off the drive and saves only the final copy into the caller’s buffers, because
-a resolve stages the object before the requested ranges are known. See
+<p>For ranged I/O with a master, set <code class="docutils literal notranslate"><span class="pre">ranged_scratch_size</span></code> on the engine’s
+<code class="docutils literal notranslate"><span class="pre">UMBPDistributedConfig</span></code> or <code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES</span></code> on the
+standalone server. The server splits each arena across NUMA nodes with GPUs
+by default. Each node’s share must fit the largest remote put object and the
+widest single remote get span. A call that exceeds one shard can use the
+node’s entire share exclusively.</p>
+<p>A local ranged get on file-backed SSD can read just the aligned extent.
+For remote reads, the owner stages the whole object and the reader can
+transfer only the requested spans. See
 <a class="reference external" href="https://github.com/ROCm/mori/blob/main/src/umbp/doc/design-ssd-ranged-io.md">design-ssd-ranged-io.md</a>.</p>
 <p>Deliberately <strong>not</strong> in that list: <code class="docutils literal notranslate"><span class="pre">UMBP_SSD_TIMING=1</span></code>. It is a diagnostic, not a
 production setting — it prints several <code class="docutils literal notranslate"><span class="pre">[SsdPerf/*]</span></code> lines per batch, which on a
