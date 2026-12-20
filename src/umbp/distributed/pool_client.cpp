@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -796,6 +797,21 @@ void ApplyRejectedTags(std::vector<Entry>& entries, const std::vector<size_t>& t
   }
 }
 
+// A pending host push can expire, but a remote FABRIC write to HBM holds
+// its slot until commit or abort. An owner pull takes its hold at commit.
+void AbortRemoteSlots(::umbp::UMBPPeer::Stub* stub, const std::vector<uint64_t>& slots) {
+  if (slots.empty()) return;
+  ::umbp::BatchAbortSlotsRequest request;
+  for (uint64_t slot : slots) request.add_slot_ids(slot);
+  ::umbp::BatchAbortSlotsResponse response;
+  grpc::ClientContext context;
+  const auto status = stub->BatchAbortSlots(&context, request, &response);
+  if (!status.ok()) {
+    MORI_UMBP_WARN("[PoolClient] BatchAbortSlots({} slots) failed: {}", slots.size(),
+                   status.error_message());
+  }
+}
+
 std::vector<BackendInstanceConfig> EffectiveBackendConfigs(const PoolClientConfig& config) {
   if (!config.backends.empty()) return config.backends;
 
@@ -1437,7 +1453,8 @@ LocalEvictionMetrics PoolClient::LocalEvictionStats() const {
 // ---------------------------------------------------------------------------
 
 bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocationType loc,
-                                int device, MemoryRegistration mode) {
+                                int device, MemoryRegistration mode,
+                                const mori::io::MemoryDesc* fabric) {
   if (!transfer_engine_ && mode == MemoryRegistration::kPinned) {
     MORI_UMBP_ERROR("[PoolClient] RegisterMemory: transfer engine not available");
     return false;
@@ -1455,11 +1472,19 @@ bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocation
     // Re-registering the same base with a larger size is not idempotent: the
     // existing registration covers fewer bytes, so FindRegisteredMemory would
     // start rejecting the tail and silently fall back to unregistered bytes.
-    if (size <= reg.size) return true;
-    MORI_UMBP_ERROR(
-        "[PoolClient] RegisterMemory: ptr={} already registered with smaller size {}<{}", ptr,
-        reg.size, size);
-    return false;
+    if (size > reg.size) {
+      MORI_UMBP_ERROR(
+          "[PoolClient] RegisterMemory: ptr={} already registered with smaller size {}<{}", ptr,
+          reg.size, size);
+      return false;
+    }
+    if (fabric && (reg.ref.mem.fabricHandle != fabric->fabricHandle ||
+                   reg.ref.mem.fabricOffset != fabric->fabricOffset)) {
+      MORI_UMBP_ERROR("[PoolClient] RegisterMemory: FABRIC token or offset mismatch for ptr={}",
+                      ptr);
+      return false;
+    }
+    return true;
   }
 
   if (mode == MemoryRegistration::kLocalCopyOnly) {
@@ -1475,7 +1500,8 @@ bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocation
   // map).  A throw here would propagate out through the pybind boundary; the
   // documented contract is a bool.
   try {
-    TransferRef ref = transfer_engine_->RegisterMemory(ptr, size, loc, device);
+    TransferRef ref = fabric ? transfer_engine_->RegisterFabricMemory(ptr, size, device, *fabric)
+                             : transfer_engine_->RegisterMemory(ptr, size, loc, device);
     // Validate what came back rather than trusting it. A ref whose location or
     // device disagrees with what the caller allocated would send every later
     // transfer to the wrong engine, and one that covers fewer bytes than asked
@@ -2821,27 +2847,25 @@ void PoolClient::ExecuteBatchPutPlan(const BatchPutPlan& plan,
     }
   };
 
-  // Submit every peer (not waited) to overlap the wire across peers, run the
-  // local puts in that window, then wait all + commit.  On early exit the
-  // engine handle's destructor drains; the wait does mapping + commit/abort.
-  //
-  // There is no longer an all-zero-copy / all-staging fork here.  Staging is
-  // the engine's bounce pool, and a plan that needs it settles inside Submit,
-  // so submit-all is unconditionally safe — a batch that mixes registered and
-  // unregistered buffers, which used to be a contract violation the client
-  // failed, now just works.
+  // Each peer allocates synchronously. Overlap the posted transfers with
+  // one another and with local writes, then settle every peer's slots.
   std::vector<std::unique_ptr<RemotePutInFlight>> inflights;
   inflights.reserve(plan.remote_groups.size());
-  {
-    // NOTE: SubmitRemoteBatchPut's BatchAllocateSlots is a SYNCHRONOUS RPC, so
-    // this loop serializes one allocate round trip per peer even though the
-    // comment above promises overlap -- only the RDMA that follows overlaps.
-    for (const auto& [node_id, items] : plan.remote_groups) {
-      if (auto f = SubmitRemoteBatchPut(items, results)) inflights.push_back(std::move(f));
-    }
+  for (const auto& [node_id, items] : plan.remote_groups) {
+    if (auto f = SubmitRemoteBatchPut(items, results)) inflights.push_back(std::move(f));
   }
   run_local_put();
-  for (auto& f : inflights) WaitRemoteBatchPut(*f, results);
+  // A lost commit reply leaves that peer's pull in doubt. Every other
+  // peer still needs its own commit or abort before we notify the caller.
+  std::exception_ptr unknown;
+  for (auto& f : inflights) {
+    try {
+      WaitRemoteBatchPut(*f, results);
+    } catch (const TransferCompletionUnknown&) {
+      if (!unknown) unknown = std::current_exception();
+    }
+  }
+  if (unknown) std::rethrow_exception(unknown);
 }
 
 std::unique_ptr<PoolClient::RemotePutInFlight> PoolClient::SubmitRemoteBatchPut(
@@ -2876,24 +2900,6 @@ std::unique_ptr<PoolClient::RemotePutInFlight> PoolClient::SubmitRemoteBatchPut(
   inflight->peer = &peer;
   inflight->stub = stub;
 
-  // Abort already-allocated slots on a synchronous failure that returns nullptr
-  // (no WaitRemoteBatchPut/finalize will run for them).
-  auto abort_now = [&](std::vector<uint64_t> slot_ids) {
-    if (slot_ids.empty()) return;
-    ::umbp::BatchAbortSlotsRequest abort_req;
-    for (uint64_t slot_id : slot_ids) abort_req.add_slot_ids(slot_id);
-    ::umbp::BatchAbortSlotsResponse abort_resp;
-    grpc::ClientContext abort_ctx;
-    // Best-effort: a failed abort just leaves the slots for the peer reaper to
-    // reclaim at pending_ttl. Warn to aid diagnosis but do not propagate.
-    auto s = stub->BatchAbortSlots(&abort_ctx, abort_req, &abort_resp);
-    if (!s.ok()) {
-      MORI_UMBP_WARN(
-          "[PoolClient] SubmitRemoteBatchPut: BatchAbortSlots({} slots) failed on {}: {}",
-          slot_ids.size(), first.route.node_id, s.error_message());
-    }
-  };
-
   // Allocate RPC + per-key dedup/failure mapping; malformed slots go to
   // inflight->abort_slots. On total failure results are written and the
   // malformed list already aborted inside the callee — nothing left in flight.
@@ -2909,7 +2915,7 @@ std::unique_ptr<PoolClient::RemotePutInFlight> PoolClient::SubmitRemoteBatchPut(
       all.push_back(entry.slot_id);
       (*results)[entry.result_index] = PutEntryOutcome::kFailed;
     }
-    abort_now(std::move(all));
+    AbortRemoteSlots(stub, all);
   };
 
   std::vector<TransferItem> transfer_items;
@@ -3060,21 +3066,7 @@ bool PoolClient::AllocateRemotePutEntries(const std::vector<BatchPutItem>& items
   }
 
   if (entries->empty()) {
-    if (!abort_slots->empty()) {
-      ::umbp::BatchAbortSlotsRequest abort_req;
-      for (uint64_t slot_id : *abort_slots) abort_req.add_slot_ids(slot_id);
-      ::umbp::BatchAbortSlotsResponse abort_resp;
-      grpc::ClientContext abort_ctx;
-      // Best-effort: a failed abort just leaves the slots for the peer reaper to
-      // reclaim at pending_ttl. Warn to aid diagnosis but do not propagate.
-      auto abort_status = stub->BatchAbortSlots(&abort_ctx, abort_req, &abort_resp);
-      if (!abort_status.ok()) {
-        MORI_UMBP_WARN(
-            "[PoolClient] AllocateRemotePutEntries: BatchAbortSlots({} slots) failed: {}",
-            abort_slots->size(), abort_status.error_message());
-      }
-      abort_slots->clear();
-    }
+    AbortRemoteSlots(stub, *abort_slots);
     return false;
   }
   return true;
@@ -3247,6 +3239,17 @@ void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
     auto commit_status = stub->BatchCommitSlots(&commit_ctx, commit_req, &commit_resp);
     if (!commit_status.ok() ||
         commit_resp.success_size() != static_cast<int>(commit_indices.size())) {
+      if (any_pull && commit_status.error_code() != grpc::StatusCode::UNIMPLEMENTED &&
+          commit_status.error_code() != grpc::StatusCode::INVALID_ARGUMENT) {
+        // Pushes are drained and abort is idempotent after commit. Leave
+        // pulls alone: the owner may still be reading their sources.
+        for (size_t idx : commit_indices) {
+          if (!entries[idx].plan.owner_pull) abort_slots.push_back(entries[idx].slot_id);
+        }
+        AbortRemoteSlots(stub, abort_slots);
+        throw TransferCompletionUnknown("owner pull completion unknown: " +
+                                        commit_status.error_message());
+      }
       const std::string& node_id = entries[commit_indices.front()].item->route.node_id;
       MORI_UMBP_WARN("[PoolClient] BatchCommitSlots failed on {}: {}", node_id,
                      commit_status.error_message());
@@ -3276,20 +3279,7 @@ void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
     }
   }
 
-  if (!abort_slots.empty()) {
-    ::umbp::BatchAbortSlotsRequest abort_req;
-    for (uint64_t slot_id : abort_slots) abort_req.add_slot_ids(slot_id);
-    ::umbp::BatchAbortSlotsResponse abort_resp;
-    grpc::ClientContext abort_ctx;
-    // Best-effort: a failed abort just leaves the slots for the peer reaper to
-    // reclaim at pending_ttl. Warn to aid diagnosis but do not propagate.
-    auto abort_status = stub->BatchAbortSlots(&abort_ctx, abort_req, &abort_resp);
-    if (!abort_status.ok()) {
-      MORI_UMBP_WARN("[PoolClient] FinalizeRemotePutEntries: BatchAbortSlots({} slots) failed: {}",
-                     abort_slots.size(), abort_status.error_message());
-    }
-    abort_slots.clear();
-  }
+  AbortRemoteSlots(stub, abort_slots);
 }
 
 // ---------------------------------------------------------------------------
@@ -5220,8 +5210,15 @@ void PoolClient::ExecuteRemoteBatchGetPlan(const BatchGetPlan& plan, std::vector
   // Submit, so submit-all is unconditionally safe.
   std::vector<std::unique_ptr<RemoteGetInFlight>> inflights;
   inflights.reserve(plan.remote_groups.size());
-  for (const auto& [node_id, items] : plan.remote_groups) {
-    if (auto f = SubmitRemoteBatchGet(items, results)) inflights.push_back(std::move(f));
+  try {
+    for (const auto& [node_id, items] : plan.remote_groups) {
+      if (auto f = SubmitRemoteBatchGet(items, results)) inflights.push_back(std::move(f));
+    }
+  } catch (const TransferCompletionUnknown&) {
+    // A push may still be writing. Drain earlier reads and release their
+    // peer leases without doing more work on the caller's buffers.
+    for (auto& f : inflights) WaitRemoteBatchGet(*f, results, /*recache_remote=*/false);
+    throw;
   }
   if (in_flight_window) in_flight_window();
   for (auto& f : inflights) WaitRemoteBatchGet(*f, results, recache_remote);
@@ -5281,9 +5278,12 @@ bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, ::umbp::UM
   grpc::ClientContext context;
   const auto status = stub->BatchPushKeys(&context, request, &response);
   if (!status.ok() || response.success_size() != static_cast<int>(items.size())) {
-    // An owner without owner push answers UNIMPLEMENTED before touching
-    // anything; the keys go through the ordinary path.
-    return false;
+    // These rejections occur before submission. A broken connection, malformed
+    // reply or other RPC error cannot prove that the owner stopped writing.
+    if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED ||
+        status.error_code() == grpc::StatusCode::INVALID_ARGUMENT)
+      return false;
+    throw TransferCompletionUnknown("owner push completion unknown: " + status.error_message());
   }
   std::vector<BatchGetItem> unpushed;
   for (size_t i = 0; i < items.size(); ++i) {

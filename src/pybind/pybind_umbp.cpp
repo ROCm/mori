@@ -54,6 +54,9 @@ KeyClasses ClassesOf(const std::string& pool, const std::vector<uint32_t>& tags,
 }  // namespace
 
 void RegisterMoriUmbp(py::module_& m) {
+  py::register_exception<TransferCompletionUnknown>(m, "TransferCompletionUnknown",
+                                                    PyExc_RuntimeError);
+
   py::enum_<HostBufferBacking>(m, "UMBPHostBufferBacking")
       .value("Anonymous", HostBufferBacking::kAnonymous)
       .value("AnonymousHugetlb", HostBufferBacking::kAnonymousHugetlb)

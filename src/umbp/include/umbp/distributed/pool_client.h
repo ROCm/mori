@@ -134,7 +134,8 @@ class PoolClient {
 
   bool RegisterMemory(void* ptr, size_t size,
                       mori::io::MemoryLocationType loc = mori::io::MemoryLocationType::CPU,
-                      int device = -1, MemoryRegistration mode = MemoryRegistration::kPinned);
+                      int device = -1, MemoryRegistration mode = MemoryRegistration::kPinned,
+                      const mori::io::MemoryDesc* fabric = nullptr);
 
   void DeregisterMemory(void* ptr);
 

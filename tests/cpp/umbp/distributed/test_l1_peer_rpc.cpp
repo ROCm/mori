@@ -417,5 +417,41 @@ TEST(L1ClientPolicyTest, CommitOptionalDeadlineBoundsAnUnresponsiveControlRPC) {
   EXPECT_LE(service.commit_deadline_ms, 1100);
   service.Unblock();
 }
+TEST(L1NamedWire, RoundTripsSchemaAndMultipleHandles) {
+  auto owner = std::make_shared<PoolManager>(std::make_shared<RpcMemory>());
+  for (uint32_t p : {0u, 1u}) {
+    ASSERT_TRUE(
+        owner->Attach("pp", "named", p, 256, {RpcDescriptor(256 + p), 0, "hip_fabric"}, {p, 2})
+            .status.ok);
+    ASSERT_TRUE(owner->BindLayout("pp", {8, {{0, 16, p == 0 ? "K" : "V"}}}, p).ok);
+  }
+  ASSERT_EQ(owner->Allocate("pp", 1).slots.size(), 1u);
+  ASSERT_TRUE(owner->Apply("pp", {{OpKind::kPublish, 0, "key"}}).ok);
+  auto service = MakeL1PoolService(owner);
+  PeerServer server(*service);
+  const std::string schema = "named-v1:1:K:16;1:V:16;";
+  auto probe = server.peer->Probe("named", {"key"}, {16, 16}, schema);
+  ASSERT_TRUE(probe.status.ok) << probe.status.error;
+  EXPECT_EQ(probe.layout, schema);
+  EXPECT_EQ(probe.available, 1u);
+  PeerReadRequest request{std::to_string(probe.read_epoch) + ":named",
+                          owner->Incarnation(),
+                          "named",
+                          {"key"},
+                          {16, 16},
+                          schema};
+  auto read = server.peer->AcquireRead(request);
+  ASSERT_TRUE(read.status.ok) << read.status.error;
+  EXPECT_EQ(read.layout, schema);
+  ASSERT_EQ(read.handles.size(), 2u);
+  ASSERT_EQ(read.regions.size(), 2u);
+  EXPECT_EQ(read.regions[0].handle_index, 0u);
+  EXPECT_EQ(read.regions[1].handle_index, 1u);
+  request.layout += "wrong";
+  EXPECT_FALSE(server.peer->AcquireRead(request).status.ok);
+  EXPECT_TRUE(server.peer->ReleaseRead(request.operation_id, owner->Incarnation(), true).status.ok);
+  EXPECT_TRUE(owner->Detach("pp").ok);
+}
+
 }  // namespace
 }  // namespace mori::umbp::l1

@@ -201,9 +201,8 @@ class PageBackend : public MediumBackend {
     uint64_t max_mr_bytes = kDefaultDramMaxMrBytes;
   };
 
-  // `pending_ttl` is the only TTL in the system.  After this elapses
-  // without a matching Commit / Abort, the reaper frees the slot's
-  // pages.  `read_lease_ttl` is how long a single Resolve protects its
+  // After `pending_ttl` the reaper frees uncommitted pages unless a GPU
+  // writer holds them. `read_lease_ttl` is how long a single Resolve protects its
   // key from concurrent Evict.  `reaper_interval` is the wakeup cadence
   // for sweeping expired pendings and read leases.
   PageBackend(TierType tier, uint64_t page_size, TierConfig cfg,
@@ -433,8 +432,8 @@ class PageBackend : public MediumBackend {
     }
   }
 
-  AllocateResult AllocateLocked(const std::string& key, uint64_t size,
-                                int preferred_numa_node = -1);
+  AllocateResult AllocateLocked(const std::string& key, uint64_t size, int preferred_numa_node = -1,
+                                bool hold_until_commit = false);
   bool CommitLocked(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed);
   bool AbortLocked(uint64_t slot_id);
 

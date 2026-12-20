@@ -98,9 +98,8 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
   // NUMA layout for a client many GPUs share.  Its page size matters too: each
   // arena is one NIC memory region, and hugepages cut its translation entries.
   //
-  // Zero-sized is the default and means "this deployment does not do ranged
-  // I/O": no arena, no registration, and SupportsRangedIO() reports false, so
-  // a client that never issues ranged operations stops paying for the arena.
+  // Zero (the default) skips both arenas. Local operations and direct
+  // fabric ranges need neither.
   if (dc.ranged_scratch_size > 0) AllocateRangedScratch(dc);
 
   auto pc_config = ToPoolClientConfig(dc, std::move(dram_ownership), std::move(ssd_ownership),
@@ -470,6 +469,16 @@ bool DistributedClient::RegisterMemory(uintptr_t ptr, size_t size, mori::io::Mem
       pool_client_->RegisterMemory(reinterpret_cast<void*>(ptr), size, loc, device, mode));
 }
 
+bool DistributedClient::RegisterFabricMemory(uintptr_t ptr, size_t size, int device,
+                                             const mori::io::MemoryDesc& exported) {
+  if (closing_) return false;
+  std::shared_lock lock(op_mutex_);
+  if (closed_) return false;
+  return pool_client_->RegisterMemory(reinterpret_cast<void*>(ptr), size,
+                                      mori::io::MemoryLocationType::GPU, device,
+                                      MemoryRegistration::kPinned, &exported);
+}
+
 void DistributedClient::DeregisterMemory(uintptr_t ptr) {
   SimCall call(sim_trace_.get(), "deregister_memory", 0, 0, -1);
   if (closing_) return;
@@ -629,10 +638,9 @@ void DistributedClient::FreeRangedScratch() {
 bool DistributedClient::IsDistributed() const { return true; }
 
 bool DistributedClient::SupportsRangedIO() const {
-  // The scratch arenas are the whole opt-in.  They are purely a remote-path
-  // resource -- remote gets are staged in them, remote puts assembled in them --
-  // and they default to zero, so a deployment that never issues ranged I/O
-  // allocates and registers nothing.
+  // This capability covers arbitrary caller buffers. Strict fabric can
+  // also transfer registered ranges directly, but an unregistered range
+  // still needs scratch when its key routes to a peer.
   //
   // Deliberately NOT gated on the medium.  SSD used to be excluded here on the
   // reasoning that its bytes are not addressable by the transfer layer, but

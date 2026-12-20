@@ -101,7 +101,7 @@ def runtime(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "mori_umbp_l1",
-        SimpleNamespace(NATIVE_L1_FABRIC_VERSION=2, export_fabric_memory=export),
+        SimpleNamespace(NATIVE_L1_FABRIC_VERSION=3, export_fabric_memory=export),
     )
     return SimpleNamespace(calls=calls, torch=torch)
 
@@ -112,7 +112,7 @@ def unconfirmed(*args, **kwargs):
 
 def test_old_extension_rejected_before_allocation(helper):
     old = SimpleNamespace(NATIVE_L1_FABRIC_VERSION=1, export_fabric_memory=lambda: None)
-    with pytest.raises(RuntimeError, match="NATIVE_L1_FABRIC_VERSION=2"):
+    with pytest.raises(RuntimeError, match="NATIVE_L1_FABRIC_VERSION=3"):
         helper.require_native_l1_support(old)
 
 
@@ -244,3 +244,50 @@ def test_native_ipc_detach_preserves_restart_behavior():
     old_client.detach("owner")
     assert new_client.stats() == []
     new_client.detach("owner")
+
+
+def test_multipart_owner_registers_its_stage_without_changing_slot_layout(
+    helper, runtime
+):
+    from unittest.mock import Mock
+
+    client = Mock()
+    owner = helper.NativeL1Memory(client, "pp", "m31", part=3, num_parts=4)
+    arena = owner.allocate(1024, "cuda")
+    owner.bind_layout(arena, 4, [(0, 32), (160, 17)])
+    assert client.attach.call_args.kwargs["part"] == 3
+    assert client.attach.call_args.kwargs["num_parts"] == 4
+    client.bind_layout.assert_called_once_with("pp", 4, [(0, 32), (160, 17)], part=3)
+    owner.close()
+    client.detach.assert_called_once_with("pp")
+
+
+@pytest.mark.parametrize("part,count", [(-1, 4), (4, 4), (0, 0), (0, 65), (False, 4)])
+def test_invalid_part_rejected_before_native_runtime_import(helper, part, count):
+    with pytest.raises(ValueError, match="part"):
+        helper.NativeL1Memory(None, "pp", "m31", part=part, num_parts=count)
+
+
+def test_named_layout_forwards_identity_after_capability_check(helper, runtime):
+    native = sys.modules["mori_umbp_l1"]
+    client, owner, arena = allocate(helper, runtime)
+    with pytest.raises(RuntimeError, match="named layout support"):
+        owner.bind_layout(arena, 2, [(0, 16)], identities=["target/K/0"])
+    assert not owner._attach_attempted
+    native.NATIVE_L1_NAMED_LAYOUT_VERSION = 1
+    observed = []
+    client.bind_layout = lambda *args, **kwargs: observed.append((args, kwargs))
+    owner.bind_layout(arena, 2, [(0, 16)], identities=["target/K/0"])
+    assert observed[0][1] == {"identities": ["target/K/0"]}
+    owner.close()
+
+
+@pytest.mark.parametrize("identities", [[], [""], ["x", "x"], ["x" * 1025]])
+def test_invalid_named_layout_never_exports(helper, runtime, identities):
+    sys.modules["mori_umbp_l1"].NATIVE_L1_NAMED_LAYOUT_VERSION = 1
+    _, owner, arena = allocate(helper, runtime)
+    with pytest.raises(ValueError, match="identity"):
+        owner.bind_layout(arena, 2, [(0, 16)], identities=identities)
+    assert not owner._attach_attempted
+    assert not any(call[0] == "export" for call in runtime.calls)
+    owner.close()

@@ -128,6 +128,8 @@ struct AllocateRequest {
   // The writer is a local file engine: a file-backed medium may hand out a
   // file range (AllocateResult::file_ref) instead of staged pages.
   bool allow_file_ref = false;
+  // A GPU can keep writing after a timeout. Hold exposed pages until commit/abort.
+  bool hold_until_commit = false;
 };
 
 // Populated fields below `outcome` are meaningful ONLY when
@@ -146,6 +148,14 @@ struct AllocateResult {
   uint64_t pending_ttl_ms = 0;
   // Set instead of `pages` when the bytes go straight into the medium's file.
   TransferRef file_ref{};
+
+  // The pool and the backend reaper must agree on which slots can expire.
+  std::chrono::steady_clock::time_point SetPendingLease(
+      bool hold, std::chrono::milliseconds ttl,
+      std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
+    pending_ttl_ms = hold ? 0 : static_cast<uint64_t>(ttl.count());
+    return hold ? std::chrono::steady_clock::time_point::max() : now + ttl;
+  }
 };
 
 struct CommitRequest {
@@ -409,7 +419,8 @@ class MediumBackend : public MetricSource {
   // and publish descriptors for them.  The bytes move through the transfer
   // engine, not through here.
 
-  // One result per request, in request order.
+  // One result per request, in request order. Use SetPendingLease for the
+  // slot deadline. A hold_until_commit slot must also survive shutdown.
   virtual std::vector<AllocateResult> BatchAllocate(const std::vector<AllocateRequest>&) = 0;
   virtual std::vector<CommitResult> BatchCommit(const std::vector<CommitRequest>&) = 0;
 

@@ -152,6 +152,18 @@ void PlainRegistration(Pair& p, const std::string& ownerReason,
 void FailureReasons(Pair& p) {
   PlainRegistration(p, "FabricMalloc");
   Buffers mem(p, 64);
+  for (bool emptyToken : {false, true}) {
+    auto exported = mem.ld;
+    if (emptyToken)
+      exported.fabricHandle.fill(0);
+    else
+      exported.size = 63;
+    try {
+      p.a.RegisterFabricMemory(mem.local, 64, p.local, exported);
+      throw std::runtime_error("adopted memory without a valid export");
+    } catch (const std::invalid_argument&) {
+    }
+  }
   auto local = mem.ld;
   local.loc = MemoryLocationType::CPU;
   Require(Rejected(p, local, mem.rd).find("local memory is not GPU memory") != std::string::npos,
@@ -279,6 +291,56 @@ void Fallback(Pair& p) {
   Require(
       mem.Download(source.size(), false) == std::vector<unsigned char>(source.size(), kSentinel),
       "rejected batch changed destination");
+}
+
+void ReusedPeerId(Pair& p) {
+  Buffers first(p, 4096), next(p, 4096);
+  const std::vector<unsigned char> payload(4096, 0x37);
+  first.Upload(payload, false);
+  next.Upload(payload, false);
+  auto write = [&](const MemoryDesc& remote) {
+    TransferStatus status;
+    p.a.Write(first.ld, 0, remote, 0, 4096, &status, p.a.AllocateTransferUniqueId());
+    Success(status);
+  };
+  write(first.rd);
+  first.Upload(payload, false);
+  auto original = first.Session();
+  // A restarted peer exports a new allocation with the same engine key and ID.
+  auto replacement = next.rd;
+  replacement.id = first.rd.id;
+  write(replacement);
+  Require(next.Download(4096, false) == payload, "copy used a stale peer mapping");
+
+  TransferStatus retained;
+  Submit(original, false, {0}, {0}, {4096}, &retained);
+  Success(retained);
+  Require(first.Download(4096, false) == payload, "replacement invalidated an active session");
+}
+
+void QueryFailure(Pair& p, bool blocking) {
+  Buffers mem(p, 4096);
+  auto s = mem.Session();
+  TransferStatus status;
+  fabric::CopyTestHooks hooks;
+  hooks.failEventQuery = true;
+  hooks.delayDrain = true;
+  fabric::SetCopyTestHooks(&hooks);
+  Submit(s, false, {0}, {0}, {4096}, &status);  // Session polls once during submission.
+  const auto poll = status.WaitFor(0);
+  hooks.failEventQuery = false;
+  const auto timed = status.WaitFor(5);
+  const auto pending = status.Message();
+  hooks.delayDrain = blocking;  // Force WaitFor(-1) through the blocking callback.
+  const auto result = status.WaitFor(blocking ? -1 : 5000);
+  fabric::SetCopyTestHooks(nullptr);
+  Require(poll == StatusCode::IN_PROGRESS && timed == StatusCode::IN_PROGRESS,
+          "query failure settled before stream drain");
+  Require(pending.find("Retain buffers") != std::string::npos,
+          "pending failure did not warn the caller to retain buffers");
+  Require(result == StatusCode::ERR_GPU_OP &&
+              status.Message().find("hipEventQuery failed") != std::string::npos,
+          "lost event query failure after drain");
 }
 
 void Failure(Pair& p, bool eventFailure, bool drainFailure, bool read) {
@@ -478,6 +540,9 @@ int main(int argc, char** argv) {
     Fallback(p);
     p.a.LoadFabricCopyModule(hsaco);
     p.b.LoadFabricCopyModule(hsaco);
+    ReusedPeerId(p);
+    QueryFailure(p, false);
+    QueryFailure(p, true);
     std::mt19937 rng(17);
     for (bool read : {false, true}) {
       for (size_t n : {1, 2, 7, 16, 17, 512, 513, 1000, 5000}) {

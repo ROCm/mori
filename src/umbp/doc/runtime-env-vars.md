@@ -257,6 +257,9 @@ with what else is in flight.
 | Env var | Default | Description |
 |---|---|---|
 | `UMBP_L1_PEER_SOURCE` | `1` | `0`: the pools of a group are not each other's fetch sources and share only the store. A fetch or a probe finds a key its pool does not hold in the store or not at all; every copy is written to the store as a last copy is, once; eviction is least recently released whatever `UMBP_L1_KEEP_COPIES` says. For measuring, on one binary and one server, what the HBM-to-HBM exchange adds over the shared store: run it with `UMBP_L1_DRAM_WRITE=publish`, since a key another pool computed is reachable only once it is in the store. Not a mode to serve in. |
+| `UMBP_L1_MEMORY_KIND` | `hip_ipc` | How an engine's GPU allocation reaches the server. `hip_ipc`: a HIP IPC handle, pools on this node only. `hip_fabric`: FABRIC-exported memory, needed for a pool over several allocations and for peers on another tray; uses the kernel at `UMBP_FABRIC_KERNEL_PATH`. |
+| `UMBP_L1_PEERS` | unset | Comma-separated `host:port` of the other servers whose pools are fetch sources for this one (their gRPC address, or their `UMBP_L1_PEER_ADDRESS`). Unset: no remote HBM source. |
+| `UMBP_L1_PEER_ADDRESS` | unset | `host:port` on which this server also serves the L1 control RPCs over TCP, for peers on another tray when its own address is a Unix socket. |
 
 ---
 
