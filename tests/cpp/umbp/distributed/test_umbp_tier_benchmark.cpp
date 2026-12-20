@@ -97,11 +97,6 @@ bool WaitForAdvertisedDram(MasterServer* master, const std::string& node_id,
   return false;
 }
 
-bool WaitForAdvertisedDramTotal(MasterServer* master, const std::string& node_id,
-                                uint64_t expected) {
-  return WaitForAdvertisedDram(master, node_id, expected);
-}
-
 class VectorSource final : public bench::WorkloadSource {
  public:
   explicit VectorSource(std::vector<Event> events, uint64_t seed)

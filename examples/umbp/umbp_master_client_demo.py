@@ -127,7 +127,7 @@ def master_server():
 
 
 @contextlib.contextmanager
-def registered_client(master_address: str, node_id: str, tier_caps: dict):
+def registered_client(master_address: str, node_id: str):
     """Yield a distributed UMBPClient that is registered and auto-unregisters on exit."""
     from mori.cpp import UMBPClient, UMBPConfig, UMBPDistributedConfig
 
@@ -165,17 +165,13 @@ def unbind_external(client, hashes, tier) -> None:
 def run_demo(master_address: str) -> None:
     from mori.cpp import UMBPMasterClient, UMBPTierType
 
-    _1GB = 1 * 1024 * 1024 * 1024
-    DRAM_CAPS = {UMBPTierType.DRAM: (_1GB, _1GB)}
-    HBM_CAPS = {UMBPTierType.HBM: (_1GB, _1GB)}
-
     # ------------------------------------------------------------------
     # Scenario 1 – single node: report then match
     # ------------------------------------------------------------------
     print("\n--- Scenario 1: report and match (single node) ---")
     hashes_a = [f"block-{i:04d}" for i in range(5)]
 
-    with registered_client(master_address, "node-a", DRAM_CAPS) as ca:
+    with registered_client(master_address, "node-a") as ca:
         bind_external(ca, hashes_a, UMBPTierType.DRAM)
         print(f"[node-a] reported {len(hashes_a)} blocks on DRAM")
 
@@ -199,8 +195,8 @@ def run_demo(master_address: str) -> None:
     shared_hashes = [f"shared-{i:04d}" for i in range(4)]
 
     with (
-        registered_client(master_address, "node-b", DRAM_CAPS) as cb,
-        registered_client(master_address, "node-c", HBM_CAPS) as cc,
+        registered_client(master_address, "node-b") as cb,
+        registered_client(master_address, "node-c") as cc,
     ):
 
         bind_external(cb, shared_hashes, UMBPTierType.DRAM)
@@ -224,7 +220,7 @@ def run_demo(master_address: str) -> None:
     to_revoke = hashes_d[:3]
     to_keep = hashes_d[3:]
 
-    with registered_client(master_address, "node-d", DRAM_CAPS) as cd:
+    with registered_client(master_address, "node-d") as cd:
         bind_external(cd, hashes_d, UMBPTierType.DRAM)
         unbind_external(cd, to_revoke, UMBPTierType.DRAM)
         print(f"[node-d] revoked {len(to_revoke)} blocks, kept {len(to_keep)}")
