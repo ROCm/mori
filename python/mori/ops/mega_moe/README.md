@@ -487,11 +487,14 @@ with no host work. The weights are the same `MegaMoeWeights`.
     instead of rows claimed four at a time from a counter. At V4.1 Flash EP8
     T 256 the rows are stored by 2.6 us (p50) instead of 15.2 us, and the
     shared GEMM1 units, which wait for every row, start that much earlier.
-    V4.1 Flash EP8 bucket 256.
+    V4.1 Flash EP8 bucket 256, V4 Pro EP8 buckets 256 / 512, V4.1 Flash EP4
+    bucket 512.
   - V4 Pro EP4: `b_nt` 3 in bucket 1 (routed), and `g2_steal` (a GEMM2 CTA
     out of units takes one from another XCD's slice) in buckets 8-256 routed,
     16-64 in the shared variants.
   - V4.1 Flash EP8 routed: `grid_mult` 2 in buckets 4 / 16.
+  - V4 Pro EP8 routed: `g2_steal` in bucket 64 (the shared variant keeps it
+    off).
   - Shared-expert mode, `sh_wcm` 515 (the shared GEMM1 weights loaded sc0 nt,
     the GEMM2 weights nt: a call of one shared m-tile reads each line once):
     V4.1 Flash EP8 buckets 8-32, V4.1 Flash EP4 buckets 8 / 16, V4 Pro EP8,
@@ -542,6 +545,10 @@ with no host work. The weights are the same `MegaMoeWeights`.
   | V4 Pro EP8 fused | 4-5 | -1.1..-1.5 | -6.6..-7.2 |
   | M3 EP8 fused | 3-5 | -1.8..-2.5 | -5.1..-5.2 |
   | M3 EP4 fused | 3-5 | -1.4..-2.4 | -3.1..-4.9 |
+  | V4 Pro EP8 routed | 48-95 | -0.8..-3.0 | -1.2..-4.5 |
+  | V4 Pro EP8 fused | 192-383 | -1.0..-4.0 (level at T 352) | -0.8..-5.1 |
+  | V4 Pro EP8 fused | 384-512 | -0.8..-2.9 | -1.0..-3.3 |
+  | V4.1 Flash EP4 fused | 384-512 | -1.0..-3.3 (level at T 384-400) | -0.9..-2.8 |
 
   Against aiter with them (EP4 warm / cold, EP8 warm): V4 Pro EP4 routed
   0.86-1.00 / 0.83-0.98 at T 1-320 (0.90-1.01 / 0.91-0.99 without them); V4 Pro EP4 fused 0.92-0.94 /
@@ -550,13 +557,18 @@ with no host work. The weights are the same `MegaMoeWeights`.
   V4.1 Flash EP8 routed 0.94-0.96 at T 3-23; V4.1 Flash EP8 fused 0.96-1.00
   at T 6-47; V4 Pro EP8 fused 0.87-0.90 at T 3-5; M3 EP8 fused 0.83-0.87 and
   M3 EP4 fused 0.88-0.92 / 0.82-0.91 at T 3-5 (aiter + ATOM's dense shared
-  expert).
+  expert). With the later rows (aiter routed + V4 Pro's dense shared
+  expert; aiter's fused shared expert at V4.1 Flash): V4 Pro EP8 fused
+  0.91-0.93 at T 192-383 and 0.90-0.92 at T 384-512 (0.91-0.94 without
+  them); V4.1 Flash EP4 fused 0.99-1.01 / 0.98-1.01 at T 384-512
+  (0.99-1.02 / 0.98-1.01 without them); V4 Pro EP8 routed 0.97-0.98 at
+  T 48-95 (0.98 without them).
 - **Split calls (`split_calls=True` / `MM_SPLIT=1`, alike on every rank with `MM_SPLIT_MIN`;
   ranks that differ raise at construction, naming them).** A call with a
   hint of at least the layout's threshold
-  (config `SPLIT_MIN`: M3 EP8 256, M3 EP4 256, V4 Pro EP8 192 and 512 for
-  the fused op, V4 Pro EP4 192 and 448 for the fused op, V4.1 Flash EP8 256,
-  V4.1 Flash EP4 256 and 512 for the fused op; `MM_SPLIT_MIN` overrides),
+  (config `SPLIT_MIN`: M3 EP8 256, M3 EP4 224, V4 Pro EP8 192 and 456 for
+  the fused op, V4 Pro EP4 144 and 336 for the fused op, V4.1 Flash EP8 256,
+  V4.1 Flash EP4 160 and 384 for the fused op; `MM_SPLIT_MIN` overrides),
   on a fused op one that passes `shared_dense=` (on every rank, as the
   call's other arguments), runs as three launches on the caller's stream:
   a dispatch kernel that quantizes the rows and sends them, with their
@@ -596,11 +608,32 @@ with no host work. The weights are the same `MegaMoeWeights`.
   | | T 384 | T 448 | T 480 | T 512 |
   |---|---|---|---|---|
   | M3 EP8 | -0.4 / +1.4 | +6.1 / +7.2 | | +2.6 / +3.0 |
-  | V4 Pro EP8 | +11.1 / +15.1 | -2.8 / +0.9 | | -9.7 / -5.2 |
-  | V4 Pro EP4 | +1.1 / +1.5 | -10.9 / -8.6 | -20.7 / -17.5 | -23.6 / -19.5 |
-  | V4.1 Flash EP4 | +1.2 / +0.2 | -4.7 / -2.9 | -6.1 / -4.3 | -10.1 / -8.1 |
+  | V4 Pro EP8 | +11.1 / +15.1 | -2.8 / +0.9 | -5.7 / -2.0 | -9.7 / -5.2 |
+  | V4 Pro EP4 | -5.3 / -5.9 | -10.9 / -8.6 | -20.7 / -17.5 | -23.6 / -19.5 |
+  | V4.1 Flash EP4 | -2.5 / -2.0 | -4.7 / -2.9 | -6.1 / -4.3 | -10.1 / -8.1 |
 
   M3 EP4 and V4.1 Flash EP8 lose to the fused op at every T.
+
+  The thresholds against the previous ones (chain 8, a / new / a2 / new2 in
+  a Latin square, EP4 on both halves; us a call at the T that split only
+  with the new one, warm / cold):
+
+  | | threshold | T | warm | cold |
+  |---|---|---|---|---|
+  | M3 EP4 routed | 256 -> 224 | 224-255 | -8.3..-12.3 | -6.7..-10.8 |
+  | V4 Pro EP8 fused op | 512 -> 456 | 456-511 | -4.3..-9.5 | -1.2..-5.0 (T 472 level) |
+  | V4 Pro EP4 routed | 192 -> 144 | 144-191 | -1.8..-9.7 | -2.5..-9.1 |
+  | V4 Pro EP4 fused op | 448 -> 336 | 336-447 | -5.3..-33.7 | -5.9..-41.7 |
+  | V4.1 Flash EP4 routed | 256 -> 160 | 160-255 | -3.3..-12.6 | -1.6..-9.2 |
+  | V4.1 Flash EP4 fused op | 512 -> 384 | 384-511 | -2.5..-9.7 | -2.0..-9.1 |
+
+  One step lower loses cold (M3 EP4 routed T 200-216 +1.4..+4.2, V4 Pro EP8
+  fused op T 448 +3.4, V4 Pro EP4 fused op T 320 +9.9 / +5.0, V4.1 Flash EP4
+  routed T 128 +0.7, fused op T 352-383 +0.8..+1.2) or is level (V4 Pro EP4
+  routed T 128). M3 EP8 routed from 224 and V4 Pro EP8 routed from 160 lose
+  cold (+1.3 at T 224, +0.5..+2.8 at T 160-184): they stay at 256 and 192.
+  At V4 Pro EP4 T 336-383 the fused op takes 676-690 us a call (631 at
+  T 320) and its split calls 645-657.
 
   With `MM_RET_MERGE=3` (EP4 routed; us a call, warm / cold; the outputs are
   bit for bit those of the merge alone):
@@ -621,6 +654,12 @@ with no host work. The weights are the same `MegaMoeWeights`.
   (V4.1 Flash): EP4 routed 0.984-0.993 (0.971 with the merge at T 512),
   EP4 fused op T 512 0.989 (0.968); EP8 routed T 256 / 384 1.116 / 1.111
   (the fused op is the faster option there), T 512 0.971.
+  At the new thresholds (aiter with its shared expert): M3 EP4 routed
+  T 224 / 240 0.93 (both), V4 Pro EP4 routed T 144 / 160 0.95 (both), V4
+  Pro EP8 fused op T 456-496 0.89 (warm), V4.1 Flash EP4 routed T 160 /
+  176 1.003 / 1.005 warm, 0.989 / 0.992 cold, fused op T 384 / 392 0.983 /
+  0.986 warm, 0.974 / 0.978 cold; V4 Pro EP4 fused op T 336 / 384 0.945 /
+  0.934 warm, 0.952 / 0.943 cold (the fused op 0.99-1.00 / 0.94-0.95).
 - **DeepSeek V4.** The tables are aiter's own rows (`_fused_config` through
   its launcher and `_kernel_knobs`, aiter `0832c584ee`) with mori's settings
   on top (`OVERRIDES_V4P8`, `OVERRIDES_V41F8`, `OVERRIDES_V41F4`,
@@ -1274,8 +1313,23 @@ those of the op without it.
   -7.3 / -6.5, -16.0 / -12.7, -13.5 / -10.6 at T 192 / 256 / 384 / 512, fused
   -8.3 / -8.2 and -9.7 / -8.9 at T 384 / 512; V4 Pro routed -8.3 / -7.3 and
   -11.6 / -14.1 at T 480 / 512, fused -7.2 / -7.8 at T 512; V4.1 Flash
-  routed -7.6 / -7.7 and fused -4.5 / -6.3 at T 512. Below those T and at
-  EP8 the merge step costs more than the saved bytes (+2..+15 us), so
+  routed -7.6 / -7.7 and fused -4.5 / -6.3 at T 512. Config
+  `SMALL_MERGE_MIN` (EP4): M3 routed 184, fused 320; V4 Pro routed 464,
+  fused 496; V4.1 Flash routed 448, fused 496. Against the previous
+  thresholds (chain 8, a / new / a2 / new2 in a Latin square on both
+  halves, warm / cold): M3 routed T 184-191 -2.0..-2.9 / -1.8..-4.1 (from
+  192), fused T 320-383 -2.6..-5.5 / -1.4..-5.0 (from 384); V4 Pro routed
+  T 464-479 -4.2..-6.9 / -3.9..-7.0 (from 480), fused T 496-511
+  -6.8..-7.5 / -6.4..-8.4 (from 512); V4.1 Flash routed T 448-511
+  -2.0..-7.4 / -2.8..-6.2, fused T 496-511 -5.8..-7.1 / -5.7..-7.3 (from
+  512). Against aiter `MegaMoEV2` there (bf16 combine, warm / cold; with
+  its shared expert for the fused op): M3 routed T 184 / 191 0.90-0.91 /
+  0.88-0.89, fused T 320 / 352 0.81-0.82; V4 Pro routed T 464 0.985 /
+  0.986, fused T 496 / 511 0.94-0.96 / 0.94-0.95; V4.1 Flash routed T 448 /
+  480 0.98-0.99, fused T 496 / 511 0.987 / 0.98.
+  Below those T (M3 routed T 160-168 +1.8..+2.6, fused T 224-288
+  +1.8..+3.7; V4 Pro routed T 416-440 and fused T 448 up to +7) and at EP8
+  the merge step costs more than the saved bytes (+2..+15 us), so
   `SMALL_MERGE_MIN` has no entry there. relL2 against an f32 reference stays
   within 0.0035 (0.0027 unmerged).
 

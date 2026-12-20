@@ -5048,14 +5048,19 @@ DC_TAIL = {
     (LAYOUT_V4P4, True): {512: {512: 3}},
 }
 #: MM_RET_MERGE on the small path (BF16 rows): {(layout, shared): {cap: T}}, the smallest max_tokens of a call that
-#: merges when MM_RET_MERGE_MIN does not set it; a layout or capacity not listed merges only from MM_RET_MERGE_MIN
+#: merges when MM_RET_MERGE_MIN does not set it; a layout or capacity not listed merges only from MM_RET_MERGE_MIN.
+#: Chain 8, a / new / a2 / new2 Latin square on both halves, us a call warm / cold: M3 EP4 routed from 184
+#: (T 184-191 -2.0..-2.9 / -1.8..-4.1; T 160-168 +1.8..+2.6) and fused from 320 (T 320-383 -2.6..-5.5 / -1.4..-5.0;
+#: T 224-288 +1.8..+3.7); V4.1 Flash EP4 routed from 448 (T 448-511 -2.0..-7.4 / -2.8..-6.2) and fused from 496
+#: (T 496-511 -5.8..-7.1 / -5.7..-7.3; T 480 cold not significant); V4 Pro EP4 routed from 464 (T 464-479 -4.2..-6.9 /
+#: -3.9..-7.0; T 448 warm -2.2 and +0.8 in two runs) and fused from 496 (T 496-511 -6.8..-7.5 / -6.4..-8.4)
 SMALL_MERGE_MIN = {
-    (LAYOUT_EP4, False): {512: 192},
-    (LAYOUT_EP4, True): {512: 384},
-    (LAYOUT_V41F4, False): {512: 512},
-    (LAYOUT_V41F4, True): {512: 512},
-    (LAYOUT_V4P4, False): {512: 480},
-    (LAYOUT_V4P4, True): {512: 512},
+    (LAYOUT_EP4, False): {512: 184},
+    (LAYOUT_EP4, True): {512: 320},
+    (LAYOUT_V41F4, False): {512: 448},
+    (LAYOUT_V41F4, True): {512: 496},
+    (LAYOUT_V4P4, False): {512: 464},
+    (LAYOUT_V4P4, True): {512: 496},
 }
 #: the decode kwargs the runtime sets (not in any table row; dc_err: the buckets without the tail)
 DC_KWARGS = ("sdma_tail", "tail_ctl", "dc_err")
@@ -5067,17 +5072,23 @@ def dc_tail_rows(cap: int, layout: tuple = LAYOUT, shared: bool = False) -> dict
 
 
 #: mori split calls (MM_SPLIT=1): the smallest EP-wide token hint that splits, by (layout, shared-expert op); a
-#: layout not listed does not split (MM_SPLIT_MIN overrides)
+#: layout not listed does not split (MM_SPLIT_MIN overrides). Chain 8, a / new / a2 / new2 Latin square on both
+#: halves, us a call warm / cold: M3 EP4 routed from 224 (T 224-255 -8.3..-12.3 / -6.7..-10.8 against routed +
+#: shared_dense), V4.1 Flash EP4 routed from 160 (T 160-255 -3.3..-12.6 / -1.6..-9.2), V4.1 Flash EP4 fused op from
+#: 384 (T 384-511 -2.5..-9.7 / -2.0..-9.1 against the fused op; T 352-383 cold +0.8..+1.2), V4 Pro EP8 fused op
+#: from 456 (T 456-511 -4.3..-9.5 / -1.2..-5.0, cold level at T 472; T 448 cold +3.4), V4 Pro EP4 routed from 144
+#: (T 144-191 -1.8..-9.7 / -2.5..-9.1), V4 Pro EP4 fused op from 336 (T 336-447 -5.3..-33.7 / -5.9..-41.7; T 320
+#: +9.9 / +5.0)
 SPLIT_MIN = {
     (LAYOUT, False): 256,
-    (LAYOUT_EP4, False): 256,
+    (LAYOUT_EP4, False): 224,
     (LAYOUT_V4P8, False): 192,
-    (LAYOUT_V4P8, True): 512,
-    (LAYOUT_V4P4, False): 192,
-    (LAYOUT_V4P4, True): 448,
+    (LAYOUT_V4P8, True): 456,
+    (LAYOUT_V4P4, False): 144,
+    (LAYOUT_V4P4, True): 336,
     (LAYOUT_V41F8, False): 256,
-    (LAYOUT_V41F4, False): 256,
-    (LAYOUT_V41F4, True): 512,
+    (LAYOUT_V41F4, False): 160,
+    (LAYOUT_V41F4, True): 384,
 }
 
 
@@ -5217,7 +5228,8 @@ for _lay in LAYOUTS:
 #: On top (cap 512, chain 8, position-balanced with an A/A copy, us a call, warm / cold): V4 Pro EP4 bucket 1 b_nt 3
 #: (T 1-2 -2.4..-3.1 / -2.2..-5.5) and g2_steal in buckets 8-256 (a GEMM2 CTA out of units takes one from another
 #: XCD's slice: T 8-160 -8..-37 / -10..-38, T 192-383 -6..-16 / -3..-14); V4.1 Flash EP8 grid_mult 2 in buckets 4 /
-#: 16 (T 3-5 -1.2..-3.1 / -1.3..-3.2, T 12-23 -3.5..-4.6 / -4.4..-5.8; bucket 8 loses at T 7).
+#: 16 (T 3-5 -1.2..-3.1 / -1.3..-3.2, T 12-23 -3.5..-4.6 / -4.4..-5.8; bucket 8 loses at T 7); V4 Pro EP8 routed
+#: g2_steal in bucket 64 (T 48-95 -0.8..-3.0 / -1.2..-4.5, a / new / a2 / new2 Latin square).
 FRONT_ROWS = {
     LAYOUT_V4P4: {
         0: dict(
@@ -5233,6 +5245,7 @@ FRONT_ROWS = {
         256: dict(prod_early=3, w2s_touch=2, g2_steal=True),
         512: dict(prod_early=3),
     },
+    LAYOUT_V4P8: {64: dict(g2_steal=True)},
     LAYOUT_V41F8: {
         4: dict(grid_mult=2, waves_per_eu_hint=2),
         16: dict(grid_mult=2),
@@ -5245,14 +5258,16 @@ FRONT_ROWS = {
 #: V4 Pro EP4 buckets 16-256 -1..-7 / -4..-14 (on aiter's protocol it lost at T 48-192); V4 Pro EP8 bucket 512
 #: -7.7..-10.0 / -10.6..-14.5; V4.1 Flash EP8 bucket 512 -5.3..-6.3 / -8.0..-9.4; V4.1 Flash EP4 buckets 256-512
 #: -1.0..-4.5 / -1.5..-5.4 (T 256-512); M3 EP8 bucket 8 (T 6-11) -0.1..-0.9 / -5.5..-6.3. sh_xq_fix (x's rows by
-#: the free CTA's index, no claims): V4.1 Flash EP8 bucket 256 (T 192-383) -1.7..-3.4 / -1.8..-3.6.
+#: the free CTA's index, no claims): V4.1 Flash EP8 bucket 256 (T 192-383) -1.7..-3.4 / -1.8..-3.6; V4 Pro EP8
+#: buckets 256 (T 192-383 -1.0..-4.0, level at T 352 / -0.8..-5.1) and 512 (T 384-512 -0.8..-2.9 / -1.0..-3.3);
+#: V4.1 Flash EP4 bucket 512 (T 416-512 -1.0..-3.3, level at T 384-400 / T 384-512 -0.9..-2.8).
 #: sh_wcm 515 (the shared GEMM1 weights sc0 nt, GEMM2 nt; one shared m-tile a call reads each line once): V4.1
 #: Flash EP8 buckets 8-32 (T 6-47 -0.9..-2.3 / -3.3..-5.1), V4.1 Flash EP4 buckets 8 / 16 (T 8-23 -1.2..-2.5 /
 #: -2.4..-3.8), V4 Pro EP8 bucket 4 (T 4-5 -1.1..-1.5 / -6.6..-7.2), M3 EP8 bucket 4 (T 3-5 -1.8..-2.5 / -5.1..-5.2),
 #: M3 EP4 bucket 4 (T 3-5 -1.4..-2.4 / -3.1..-4.9); elsewhere it wins cold only. The shared variants drop the routed
 #: rows that lose there: V4 Pro EP4 b_nt 0 in bucket 1 (T 2 cold +0.7), g2_steal off in buckets 8 / 128 / 256 (T 9
 #: +2.8, T 160 +2.1..+2.8, T 256 +8.5; buckets 16-64 keep it: T 12-95 -3.6..-14 / -4.8..-12); V4.1 Flash EP8
-#: grid_mult 1 in buckets 4 / 16 (level).
+#: grid_mult 1 in buckets 4 / 16 (level); V4 Pro EP8 g2_steal off in bucket 64 (T 48-95 +2.1..+5.3).
 SH_FRONT_ROWS = {
     LAYOUT_V4P4: {
         1: dict(b_nt=0),
@@ -5260,7 +5275,12 @@ SH_FRONT_ROWS = {
         **{b: dict(pg_touch=17) for b in (16, 32, 64)},
         **{b: dict(pg_touch=17, g2_steal=False) for b in (128, 256)},
     },
-    LAYOUT_V4P8: {4: dict(sh_wcm=515), 512: dict(pg_touch=17)},
+    LAYOUT_V4P8: {
+        4: dict(sh_wcm=515),
+        64: dict(g2_steal=False),
+        256: dict(sh_xq_fix=True),
+        512: dict(pg_touch=17, sh_xq_fix=True),
+    },
     LAYOUT_V41F8: {
         4: dict(grid_mult=1, waves_per_eu_hint=1),
         8: dict(sh_wcm=515),
@@ -5271,7 +5291,8 @@ SH_FRONT_ROWS = {
     },
     LAYOUT_V41F4: {
         **{b: dict(sh_wcm=515) for b in (8, 16)},
-        **{b: dict(pg_touch=17) for b in (256, 512)},
+        256: dict(pg_touch=17),
+        512: dict(pg_touch=17, sh_xq_fix=True),
     },
     LAYOUT: {4: dict(sh_wcm=515), 8: dict(pg_touch=17)},
     LAYOUT_EP4: {4: dict(sh_wcm=515)},
