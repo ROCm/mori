@@ -4999,17 +4999,22 @@ SH_AITER_ROWS = {
 #: The upper part of a bucket's range on the next bucket's build, where it is faster (chain 8, a / new / a2 / new2,
 #: EP4 on both halves, us a call warm / cold): M3 EP8 416, T 336-463 on bucket 512's (T 336-383 -3.3..-4.7 /
 #: -1.0..-2.8; T 288-320 cold level), M3 EP4 384, T 320-447 on bucket 512's (T 320-383 -3.0..-3.5 / -2.2..-3.3;
-#: T 288 cold level); routed only, the fused op level there. V4 Pro EP8 routed, bucket 256's range in three: 340 on
-#: its build with g2_pf 1 (FRONT_ROWS; T 298-352 -2.6..-8.7 / -1.8..-10.1; T 360-383 +0.7..+5.5), 366 on its build
-#: as before (T 353-367), 370 on bucket 512's (T 368-383 -1.2..-1.8 / -2.2..-5.4; T 352 warm level).
+#: T 288 cold level); routed only, the fused op level there. V4 Pro EP8 routed, bucket 256's range past T 256 in
+#: four: 258 / 340 on its build with g2_pf 1 (FRONT_ROWS; T 257-352 -2.3..-8.7 / -1.8..-10.1; T 192-208 +0.6..+0.9,
+#: T 360-383 +0.7..+5.5), 366 on its build as before (T 353-367), 370 on bucket 512's (T 368-383 -1.2..-1.8 /
+#: -2.2..-5.4; T 352 warm level).
 EXTRA_BUCKETS = {
     LAYOUT: {512: {176: 128, 416: 512}},
     LAYOUT_EP4: {256: {192: 128}, 512: {192: 128, 384: 512}},
-    LAYOUT_V4P8: {512: {340: 256, 366: 256, 370: 512}},
+    LAYOUT_V4P8: {512: {258: 256, 340: 256, 366: 256, 370: 512}},
 }
 #: extra buckets the shared-expert mode does not take: EP4's 192 is for bucket 128's front_split, which shared drops
-#: (M3 EP8 416, M3 EP4 384, V4 Pro EP8 340 / 366 / 370: routed only)
-SH_SKIP_EXTRA = {LAYOUT: (416,), LAYOUT_EP4: (192, 384), LAYOUT_V4P8: (340, 366, 370)}
+#: (M3 EP8 416, M3 EP4 384, V4 Pro EP8 258 / 340 / 366 / 370: routed only)
+SH_SKIP_EXTRA = {
+    LAYOUT: (416,),
+    LAYOUT_EP4: (192, 384),
+    LAYOUT_V4P8: (258, 340, 366, 370),
+}
 #: extra buckets of the shared-expert mode only (as EXTRA_BUCKETS; fused op, chain 8, a / new / a2 / new2, EP4 on both
 #: halves, us a call warm / cold): on bucket 512's build M3 EP8 and V4 Pro EP4 385, T 321-448 (bucket 256's build
 #: steps up past T 320: M3 EP8 T 321-383 -14.6..-18.8 / -14.3..-17.4, V4 Pro EP4 -29..-34), V4 Pro EP8 448,
@@ -5253,7 +5258,7 @@ for _lay in LAYOUTS:
 #: XCD's slice: T 8-160 -8..-37 / -10..-38, T 192-383 -6..-16 / -3..-14); V4.1 Flash EP8 grid_mult 2 in buckets 4 /
 #: 16 (T 3-5 -1.2..-3.1 / -1.3..-3.2, T 12-23 -3.5..-4.6 / -4.4..-5.8; bucket 8 loses at T 7); V4 Pro EP8 routed
 #: g2_steal in bucket 64 (T 48-95 -0.8..-3.0 / -1.2..-4.5, a / new / a2 / new2 Latin square) and g2_pf 1 in the
-#: extra bucket 340 (EXTRA_BUCKETS).
+#: extra buckets 258 / 340 (EXTRA_BUCKETS).
 FRONT_ROWS = {
     LAYOUT_V4P4: {
         0: dict(
@@ -5269,7 +5274,7 @@ FRONT_ROWS = {
         256: dict(prod_early=3, w2s_touch=2, g2_steal=True),
         512: dict(prod_early=3),
     },
-    LAYOUT_V4P8: {64: dict(g2_steal=True), 340: dict(g2_pf=1)},
+    LAYOUT_V4P8: {64: dict(g2_steal=True), **{b: dict(g2_pf=1) for b in (258, 340)}},
     LAYOUT_V41F8: {
         4: dict(grid_mult=2, waves_per_eu_hint=2),
         16: dict(grid_mult=2),

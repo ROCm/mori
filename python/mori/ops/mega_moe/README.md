@@ -459,13 +459,14 @@ with no host work. The weights are the same `MegaMoeWeights`.
   | M3 EP8 fused | 385 (512) | 321-383 | -14.6..-18.8 | -14.3..-17.4 |
   | V4 Pro EP8 fused | 448 (512) | 352-383 | -2.1..-4.9 | -1.4..-6.8 |
   | V4.1 Flash EP4 fused | 66 (128) | 65-95 | -7.6..-10.4 | -6.2..-8.9 |
-  | V4 Pro EP8 routed | 340 (256, `g2_pf` 1) | 298-352 | -2.6..-8.7 | -1.8..-10.1 |
+  | V4 Pro EP8 routed | 258 / 340 (256, `g2_pf` 1) | 257-352 | -2.3..-8.7 | -1.8..-10.1 |
   | V4 Pro EP8 routed | 370 (512) | 368-383 | -1.2..-1.8 | -2.2..-5.4 |
 
-  V4 Pro EP8 routed splits bucket 256's range in three: 340 (T 298-352) on
-  bucket 256's build with `g2_pf` 1 (one W2 step in flight, a front row; it
-  loses from T 360 on), 366 (T 353-367) on bucket 256's build as before, and
-  370 (T 368-440) on bucket 512's.
+  V4 Pro EP8 routed splits bucket 256's range past T 256 in four: 258 and
+  340 (T 257-298 / 299-352) on bucket 256's build with `g2_pf` 1 (one W2
+  step in flight, a front row; it loses at T 192-208 and from T 360 on), 366
+  (T 353-367) on bucket 256's build as before, and 370 (T 368-440) on bucket
+  512's.
 - **Decode communication (`MORI_MM_DECODE_COMM=engine`, alike on every rank;
   ranks that differ raise at construction, naming it).** With it the op's
   first device communicator asks four SDMA queues a peer. In the buckets of
@@ -524,7 +525,7 @@ with no host work. The weights are the same `MegaMoeWeights`.
     16-64 in the shared variants.
   - V4.1 Flash EP8 routed: `grid_mult` 2 in buckets 4 / 16.
   - V4 Pro EP8 routed: `g2_steal` in bucket 64 (the shared variant keeps it
-    off), `g2_pf` 1 in the extra bucket 340 (above).
+    off), `g2_pf` 1 in the extra buckets 258 / 340 (above).
   - Shared-expert mode, `sh_wcm` 515 (the shared GEMM1 weights loaded sc0 nt,
     the GEMM2 weights nt: a call of one shared m-tile reads each line once):
     V4.1 Flash EP8 buckets 8-32, V4.1 Flash EP4 buckets 8 / 16, V4 Pro EP8,

@@ -469,13 +469,13 @@ def test_bucket_table(cap, layout):
     assert tuple(sorted(rows)) == aiter_buckets
     # mori's extra buckets, {bucket: the bucket whose build it runs}, routed and shared: EP8 cap 512's 176 and EP4's
     # 192 (routed only) on bucket 128's; at capacity 512, M3 EP8 416 / M3 EP4 384 / V4 Pro EP8 370 routed and M3 EP8
-    # / V4 Pro EP4 385, V4 Pro EP8 448 shared on bucket 512's, V4 Pro EP8 340 / 366 routed on bucket 256's, V4.1 Flash
-    # EP4 66 shared on bucket 128's
+    # / V4 Pro EP4 385, V4 Pro EP8 448 shared on bucket 512's, V4 Pro EP8 258 / 340 / 366 routed on bucket 256's,
+    # V4.1 Flash EP4 66 shared on bucket 128's
     ro = {
         (M3_LAYOUTS[0], 512): {176: 128, 416: 512},
         (EP4, 256): {192: 128},
         (EP4, 512): {192: 128, 384: 512},
-        (V4P8, 512): {340: 256, 366: 256, 370: 512},
+        (V4P8, 512): {258: 256, 340: 256, 366: 256, 370: 512},
     }
     sh = {
         (M3_LAYOUTS[0], 512): {176: 128, 385: 512},
@@ -775,7 +775,7 @@ def test_prod_early_bound(cap, layout):
         (M3_LAYOUTS[0], 512): {128: 151, 176: 215, 416: 463},
         (EP4, 256): {128: 159, 192: 223},
         (EP4, 512): {128: 159, 192: 223, 384: 447},
-        (V4P8, 512): {340: 352, 366: 367, 370: 440},
+        (V4P8, 512): {258: 298, 340: 352, 366: 367, 370: 440},
     }
     assert tops == {1: 2, 128: 191, cap: cap, **want.get((layout, cap), {})}
     assert C.max_tokens(cap, 128, layout, shared=True) == (151 if 176 in extra else 191)
