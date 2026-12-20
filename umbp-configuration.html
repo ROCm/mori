@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (795c90ce) documentation</title>
+  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (df171144) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=13bdac29"></script>
+      <script src="_static/documentation_options.js?v=6c12652e"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -107,6 +107,8 @@
 <li class="toctree-l1"><a class="reference internal" href="umbp-pure-ssd-mode.html">Pure-SSD mode and multi-drive tiers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-numa-tier-placement.html">NUMA placement for a DRAM tier</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-ualink-fabric.html">UALink fabric</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/native-l1-cross-tray.html">Native L1 cross-tray sharing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/multipart-fabric-dram.html">Multipart FABRIC DRAM pools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-pool-rules.html">Pool rules: per-pool management policy</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-kv-indexer-export.html">KV indexer export</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-monitoring.html">Monitoring</a></li>
@@ -114,7 +116,6 @@
 <li class="toctree-l1"><a class="reference internal" href="UMBP-TIER-MANAGEMENT-BENCHMARK.html">Tier-management benchmark</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-simulation.html">Simulation</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-calibration.html">Calibration</a></li>
-<li class="toctree-l1"><a class="reference internal" href="umbp/native-l1-cross-tray.html">Native L1 sharing across trays</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Tools</span></p>
 <ul>
@@ -856,6 +857,18 @@ with what else is in flight.</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code>: the pools of a group are not each other’s fetch sources and share only the store. A fetch or a probe finds a key its pool does not hold in the store or not at all; every copy is written to the store as a last copy is, once; eviction is least recently released whatever <code class="docutils literal notranslate"><span class="pre">UMBP_L1_KEEP_COPIES</span></code> says. For measuring, on one binary and one server, what the HBM-to-HBM exchange adds over the shared store: run it with <code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_WRITE=publish</span></code>, since a key another pool computed is reachable only once it is in the store. Not a mode to serve in.</p></td>
 </tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_MEMORY_KIND</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">hip_ipc</span></code></p></td>
+<td><p>How an engine’s GPU allocation reaches the server. <code class="docutils literal notranslate"><span class="pre">hip_ipc</span></code>: a HIP IPC handle, pools on this node only. <code class="docutils literal notranslate"><span class="pre">hip_fabric</span></code>: FABRIC-exported memory, needed for a pool over several allocations and for peers on another tray; uses the kernel at <code class="docutils literal notranslate"><span class="pre">UMBP_FABRIC_KERNEL_PATH</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_PEERS</span></code></p></td>
+<td><p>unset</p></td>
+<td><p>Comma-separated <code class="docutils literal notranslate"><span class="pre">host:port</span></code> of the other servers whose pools are fetch sources for this one (their gRPC address, or their <code class="docutils literal notranslate"><span class="pre">UMBP_L1_PEER_ADDRESS</span></code>). Unset: no remote HBM source.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_PEER_ADDRESS</span></code></p></td>
+<td><p>unset</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">host:port</span></code> on which this server also serves the L1 control RPCs over TCP, for peers on another tray when its own address is a Unix socket.</p></td>
+</tr>
 </tbody>
 </table>
 </section>
@@ -936,7 +949,7 @@ entire process.</p></li>
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-12-19.
+      <span class="lastupdated">Last updated on 2026-12-20.
       </span></p>
   </div>
 

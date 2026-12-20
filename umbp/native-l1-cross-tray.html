@@ -6,21 +6,21 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Native L1 sharing across trays &mdash; MORI development (795c90ce) documentation</title>
+  <title>Native L1 sharing across trays &mdash; MORI development (df171144) documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
 
   
       <script src="../_static/jquery.js?v=5d32c60e"></script>
       <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../_static/documentation_options.js?v=13bdac29"></script>
+      <script src="../_static/documentation_options.js?v=6c12652e"></script>
       <script src="../_static/doctools.js?v=9bcbadda"></script>
       <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/js/theme.js"></script>
     <link rel="index" title="Index" href="../genindex.html" />
     <link rel="search" title="Search" href="../search.html" />
-    <link rel="next" title="MORI-VIZ (Visualizer)" href="../PROFILER.html" />
-    <link rel="prev" title="UMBP transfer calibration" href="../umbp-calibration.html" /> 
+    <link rel="next" title="Multipart FABRIC HBM and DRAM pools" href="multipart-fabric-dram.html" />
+    <link rel="prev" title="UMBP over a UALink fabric" href="../umbp-ualink-fabric.html" /> 
 </head>
 
 <body class="wy-body-for-nav"> 
@@ -91,6 +91,12 @@
 <li class="toctree-l1"><a class="reference internal" href="../umbp-pure-ssd-mode.html">Pure-SSD mode and multi-drive tiers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../umbp-numa-tier-placement.html">NUMA placement for a DRAM tier</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../umbp-ualink-fabric.html">UALink fabric</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Native L1 cross-tray sharing</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#deployment">Deployment</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#ownership-and-shutdown">Ownership and shutdown</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="multipart-fabric-dram.html">Multipart FABRIC DRAM pools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../umbp-pool-rules.html">Pool rules: per-pool management policy</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../umbp-kv-indexer-export.html">KV indexer export</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../umbp-monitoring.html">Monitoring</a></li>
@@ -98,11 +104,6 @@
 <li class="toctree-l1"><a class="reference internal" href="../UMBP-TIER-MANAGEMENT-BENCHMARK.html">Tier-management benchmark</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../umbp-simulation.html">Simulation</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../umbp-calibration.html">Calibration</a></li>
-<li class="toctree-l1 current"><a class="current reference internal" href="#">Native L1 sharing across trays</a><ul>
-<li class="toctree-l2"><a class="reference internal" href="#deployment">Deployment</a></li>
-<li class="toctree-l2"><a class="reference internal" href="#ownership-and-shutdown">Ownership and shutdown</a></li>
-</ul>
-</li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Tools</span></p>
 <ul>
@@ -150,17 +151,18 @@
 <p>Built on <a class="reference external" href="https://github.com/ROCm/mori/pull/1045">MORI #1045</a>, with
 <a class="reference external" href="https://github.com/ROCm/ATOM/pull/3828">ATOM #3828</a>. The consumer imports the
 owner’s FABRIC HBM and copies directly into its held KV slots. gRPC carries
-metadata; there is no staging buffer, lower tier, or persistent mapping cache.
+metadata. The peer copy uses no staging buffer or persistent mapping cache.
+An <a class="reference internal" href="multipart-fabric-dram.html"><span class="std std-doc">optional backing store</span></a> can restore missing blocks
+after the source pool detaches.
 Local sharing runs first; peers extend the prefix in windows of up to 128 keys.
 Each window selects one peer and is pinned, copied and released before the next
 window. Peer discovery stops at the first valid full-window hit. Fetch stops at
 an incomplete window, an unrecovered read/copy failure, or an unconfirmed release,
 returning the confirmed prefix unless completion is unknown.
 Probe-only Fetch counts the same windowed prefix without acquiring read pins.
-Limits are eight peers, 64 layout regions, and serialized mapping/copy operations.
-FABRIC pools have one part; an Attach with <code class="docutils literal notranslate"><span class="pre">num_parts</span> <span class="pre">&gt;</span> <span class="pre">1</span></code> is rejected before
-importing or replacing memory. The default IPC service supports multi-part pools.
-<code class="docutils literal notranslate"><span class="pre">UMBP_L1_PEER_SOURCE=0</span></code> disables both local pool sharing and cross-tray peer reads.</p>
+Limits are eight peers, 4,096 layout regions, and 8,192 region entries per
+read window, with serialized mapping/copy operations. A 380-region layout
+therefore uses at most 21 keys per window.</p>
 <p>Probe-only Fetch saves one first-remote-window hint per destination pool. Fetch
 consumes it only when its current window fits the proved key prefix; AcquireRead
 still resolves and pins current data. A stale or rejected hint can retry discovery
@@ -170,6 +172,9 @@ release or unknown copy completion never retries discovery or copying.
 Drained ReleaseRead itself can retry in the background as described below.
 Concurrent requests can replace
 the hint, reducing its hit rate without bypassing read validation.</p>
+<p>Multipart HBM pools and PP/DP layout reuse use the same peer protocol. See
+<a class="reference internal" href="multipart-fabric-dram.html"><span class="std std-doc">multipart FABRIC pools</span></a> for named PAGE regions,
+all-part Commit, and integrated DRAM fallback.</p>
 <section id="deployment">
 <h2>Deployment<a class="headerlink" href="#deployment" title="Link to this heading"></a></h2>
 <p>Both trays need HIP FABRIC GPUs in the same active vPOD/fabric domain. Workers,
@@ -182,11 +187,11 @@ authenticate callers; even client-side read-only mappings would not isolate
 tenants because a descriptor holder controls its own mappings.</p>
 <p>GPU ordinals and visibility must match between each worker and its service.
 Install matching MORI Python and native packages on all workers and services
-(<code class="docutils literal notranslate"><span class="pre">NATIVE_L1_FABRIC_VERSION=2</span></code>); #1045 alone lacks the FABRIC helper APIs.
-Rebuild both clients and services after this main integration: Attach preserves
-main’s <code class="docutils literal notranslate"><span class="pre">part</span></code> / <code class="docutils literal notranslate"><span class="pre">num_parts</span></code> wire fields and uses field 9 for <code class="docutils literal notranslate"><span class="pre">external_kind</span></code>.
-Python callers should pass <code class="docutils literal notranslate"><span class="pre">external_kind</span></code> and <code class="docutils literal notranslate"><span class="pre">timeout_ms</span></code> by keyword; the
-positional Attach and Commit arguments retain main’s part indices.
+(<code class="docutils literal notranslate"><span class="pre">NATIVE_L1_FABRIC_VERSION=3</span></code>, named-layout API v1). Attach preserves main’s
+<code class="docutils literal notranslate"><span class="pre">part</span></code> / <code class="docutils literal notranslate"><span class="pre">num_parts</span></code> fields 7 / 8 and <code class="docutils literal notranslate"><span class="pre">external_kind</span></code> field 9; Python Attach
+and Commit preserve main’s positional part arguments. Pass <code class="docutils literal notranslate"><span class="pre">external_kind</span></code>
+and <code class="docutils literal notranslate"><span class="pre">timeout_ms</span></code> by keyword. Rebuild both clients and services together for
+multipart/named layouts; the earlier integration snapshots use different tags.
 The worker also requires the MORI-IO allocator and PyTorch MemPool support.
 Only arenas allocated through MORI-IO <code class="docutils literal notranslate"><span class="pre">FabricMalloc</span></code> / <code class="docutils literal notranslate"><span class="pre">make_fabric_mem_pool</span></code>
 are supported: one exportable allocation handle mapped at offset zero.
@@ -256,15 +261,15 @@ source <code class="docutils literal notranslate"><span class="pre">served_out_s
            </div>
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
-        <a href="../umbp-calibration.html" class="btn btn-neutral float-left" title="UMBP transfer calibration" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
-        <a href="../PROFILER.html" class="btn btn-neutral float-right" title="MORI-VIZ (Visualizer)" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+        <a href="../umbp-ualink-fabric.html" class="btn btn-neutral float-left" title="UMBP over a UALink fabric" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="multipart-fabric-dram.html" class="btn btn-neutral float-right" title="Multipart FABRIC HBM and DRAM pools" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 
   <hr/>
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-12-19.
+      <span class="lastupdated">Last updated on 2026-12-20.
       </span></p>
   </div>
 
