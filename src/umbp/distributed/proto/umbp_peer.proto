@@ -55,10 +55,6 @@ message GetPeerInfoResponse {
   uint64 page_size                       = 11;
 }
 
-// ============================================================
-//  DRAM/HBM allocator + key map (new)
-// ============================================================
-
 // Reserve a peer-local pending slot for `size` bytes on `tier`.  Failure
 // modes (ENOSPC etc.) are signaled via `outcome`, not an RPC error, so
 // the writer can retry RoutePut with `exclude_nodes`.  `slot_id` is
@@ -139,9 +135,7 @@ message AbortSlotResponse {
   bool success = 1;
 }
 
-// Resolve a key the writer has been routed to.  Returns the page set
-// the reader needs to RDMA from.  Peer bumps its in-flight read counter
-// for `key` to defer concurrent eviction.
+// Resolve the reader's key and lease its pages against concurrent eviction.
 message ResolveKeyRequest {
   string key = 1;
 }
@@ -234,14 +228,7 @@ message BatchAbortSlotsResponse {
 
 message BatchResolveKeysRequest {
   repeated string keys = 1;
-  // When set, the peer omits the per-buffer descriptors from the response: the
-  // client has already hydrated (backend_id, buffer_index) -> MemoryDesc from
-  // GetPeerInfo (buffer_descs) and the read path looks descriptors up in that
-  // cache.  A wrongly-omitted descriptor degrades to a cache miss on the client
-  // (the transfer-build guard rejects the entry), never to a corrupt read —
-  // which holds only because GetPeerInfo now publishes EVERY backend's buffers.
-  // While it published one medium's, this flag suppressed the descriptors that
-  // would have corrected the reader, and the miss became a wrong-memory read.
+  // Set only after caching every (backend_id, buffer_index) descriptor from GetPeerInfo.
   bool omit_descs = 2;
   // Per key, in the order of `keys`: the bytes of the ranges the reader will
   // take of it, where they are fewer than the object.  Empty, or 0 for a key:

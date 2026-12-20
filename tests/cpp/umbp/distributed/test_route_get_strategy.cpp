@@ -181,8 +181,6 @@ TEST(LocalPreferringRouteGetStrategyTest, LocalReplicaBeatsRemotePeersOnTheSameT
   }
 }
 
-// With every medium equivalent, a non-local request can reach every replica
-// rather than being confined to a preferred tier.
 TEST(LocalPreferringRouteGetStrategyTest, NonLocalRequesterSpreadsAcrossEveryTier) {
   LocalPreferringRouteGetStrategy strategy;
   std::vector<Location> locations = {

@@ -58,17 +58,7 @@ namespace mori::umbp {
 // holding, because it is the one that allocated it.  Everything downstream of
 // registration works off the descriptor and needs no per-medium branch.
 //
-// One instance == one medium.  That is why no method takes a TierType: the
-// tier is the identity of the object, and the caller has already dispatched on
-// it via BackendRegistry.  This inverts PeerDramAllocator's internal
-// map<TierType, ...>, relocating the multi-medium generality to the registry
-// where it is exercised.
-//
-// This interface absorbs OwnedLocationSource: the heartbeat drains/snapshots
-// every registered backend and concatenates the events into ONE bundle under a
-// single monotonic seq — never one seq per medium (that breaks the ack /
-// seq-gap full-sync recovery).
-//
+// The registry selects a backend instance serving one medium.
 // The backend contract treats media as equivalent: it has no built-in read
 // priority or put-eligibility flag. Legacy policies retain that behavior. The
 // optional JSON TieredPlacementPolicy supplies ordering and offload topology
@@ -76,40 +66,7 @@ namespace mori::umbp {
 //
 // Threading: implementations must be safe to call from the peer service's gRPC
 // handler threads and the heartbeat thread concurrently.
-//
-// NOT part of this contract, deliberately.  The first three were each proposed
-// and then rejected once the transfer engine was settled; they are listed
-// so they are not rediscovered and re-added:
-//   * LocalCopyIn / LocalCopyOut — local access is a transfer whose endpoints
-//     are both local; the engine's planner picks a memcpy or pread path for it.
-//     A copy method here would re-admit a second byte-moving path, which is the
-//     coupling this whole refactor exists to remove.
-//   * a staging / bounce pool — belongs to the transfer engine, the only layer
-//     that can observe completion.  A pool here would have to fall back to a
-//     TTL, which is the deleted PrepareSsdRead lease under another name.
-//   * byte-moving or staging methods — staging ownership stays an
-//     implementation detail.  ResolveOutcome::kBusy is intentionally part of
-//     the RESULT, however: a staged backend must distinguish transient pressure
-//     from kMissing or the client excludes a node that does hold the key.
-//   * local mode's TierBackend (blocking read/write of bytes) — a different
-//     medium contract at a different layer, fenced off by lint in Phase 5
-//   * single-key Allocate/Commit/Abort/Resolve — the single-key RPCs are
-//     served by one-element batches
-//
-// A backend also must not move bytes itself, and since Phase 6 that is a
-// COMPILE ERROR rather than a lint rule: Init receives a MemoryRegistrar, which
-// has only RegisterMemory/Deregister on it.  The object behind that pointer is
-// the same TransferEngine everything else holds — one object, two views.
-
-// ---------------------------------------------------------------------------
-//  Data-plane value types
-//
-//  These are the medium-agnostic forms of PeerDramAllocator's nested request /
-//  result structs.  Two differences from those, both intentional:
-//    * no `tier` field — see the "one instance == one medium" note above
-//    * no allocator-internal state (generation, deadline) — the wire carries
-//      pending_ttl_ms, and generation is a backend implementation detail
-// ---------------------------------------------------------------------------
+// Backends may stage internally but cannot submit transfers through the registrar.
 
 // Outcome of one slot allocation.  kFailedNoSpace is split out from kFailed so
 // the writer can keep retrying on other peers; every other failure collapses
@@ -172,10 +129,7 @@ struct CommitResult {
   uint64_t bytes_committed = 0;
 };
 
-// Who reads what a resolve publishes.  kRemote is a peer, which cannot say when
-// it is done, so its bytes stay put for the read lease.  kLocal is this process:
-// it keeps each hit's `hold` until its copy returns, and comes back for any key
-// a staged medium answered kBusy.
+// Remote readers may release leases early, while local readers keep holds and retry busy keys.
 enum class ResolveReader {
   kRemote,
   kLocal,
@@ -280,11 +234,6 @@ class MediumBackend : public MetricSource {
   // supplying the facts a descriptor cannot recover: location type, device,
   // NUMA node.  PoolClient hands over the registrar; it does NOT hand over
   // memory.
-  //
-  // This is the inversion the refactor turns on.  Before Phase 2 allocation
-  // lived in DistributedClient and registration in PoolClient::Init with
-  // MemoryLocationType::CPU hardcoded, so a "backend" was a bookkeeper over
-  // memory it did not own.
   virtual bool Init(MemoryRegistrar* registrar) = 0;
 
   // Deregister and release the pool.  Must tolerate being called after a failed
@@ -414,10 +363,6 @@ class MediumBackend : public MetricSource {
   // tier= and backend= are added by the publisher; do not set them here.
 
   // ---- slot lifecycle (peer-side; driven by PeerServiceServer handlers) ----
-  //
-  // Deliberately not called "data plane": these calls hand out and retire slots
-  // and publish descriptors for them.  The bytes move through the transfer
-  // engine, not through here.
 
   // One result per request, in request order. Use SetPendingLease for the
   // slot deadline. A hold_until_commit slot must also survive shutdown.
@@ -549,13 +494,6 @@ class MediumBackend : public MetricSource {
   // against — i.e. the UNPACKED, in-process counterpart of
   // AllBufferDescs()[i], with no msgpack round trip on the local hot path.
   // Returns an invalid ref for an out-of-range index.
-  //
-  // This is what replaced PageBackend::LocalBufferViews() in Phase 6, and the
-  // difference is the point: a TransferRef is medium-agnostic (bytes addressed
-  // by a descriptor are already medium-agnostic), a raw base pointer
-  // was not.  Publishing refs instead of pointers is what let PoolClient stop
-  // naming a concrete backend type, and what makes a second medium's local
-  // access work with no tier branch in a copy loop.
   virtual TransferRef BufferRef(uint32_t buffer_index) const = 0;
 
  protected:
@@ -707,15 +645,6 @@ class BackendRegistry {
   std::unordered_map<std::string, uint32_t> id_by_name_;
   uint64_t page_size_ = 0;
 };
-
-// ---------------------------------------------------------------------------
-//  Heartbeat event aggregation
-//
-//  These absorb the deleted OwnedLocationSource free functions; MediumBackend
-//  carries the event contract that type had.  Exposed rather than private to
-//  MasterClient so they can be unit tested against backends without standing
-//  up a master RPC.
-// ---------------------------------------------------------------------------
 
 // Drain every backend and concat into ONE event list, in the given order.  The
 // heartbeat shipper wraps the result in a SINGLE EventBundle under one

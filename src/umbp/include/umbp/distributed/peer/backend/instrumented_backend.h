@@ -31,32 +31,7 @@
 
 namespace mori::umbp {
 
-// ---------------------------------------------------------------------------
-//  InstrumentedBackend — generic storage metrics for EVERY medium, for free
-//
-//  A MediumBackend decorator that forwards every call and measures the slot
-//  lifecycle on the way through: entries by outcome, bytes, batch count, and
-//  time spent inside the medium.  It is the answer to "how do we keep metrics
-//  working when a backend is added" — the answer is that adding a backend is
-//  not a metrics event at all.  PoolClient::Init wraps whatever the medium
-//  switch produced, so a medium written next year emits the same series as
-//  DRAM does today, lands in the same dashboard panels, and its author never
-//  opens this file.
-//
-//  Why a decorator rather than counters at the call sites: the backends are
-//  driven from three places (PeerServiceServer for remote callers, PoolClient
-//  for same-node access, the eviction path), and instrumenting callers means
-//  every new caller is a new hole.  There is exactly one interface, so there is
-//  exactly one place to stand.
-//
-//  What it deliberately does NOT do: name a medium, look at a TierType, or
-//  branch on the wrapped type.  Tier() and Name() are pass-through, and they
-//  become the tier= / backend= labels on everything published.
-//
-//  Cost: one steady_clock pair and a handful of relaxed atomic adds per BATCH
-//  call (not per key).  Against a call that touches a medium — a hipMemcpy, a
-//  drive read, a bitmap allocation under a mutex — that is not measurable.
-// ---------------------------------------------------------------------------
+// Record batch latency and per-entry outcomes for local access, peer RPCs and eviction.
 class InstrumentedBackend final : public MediumBackend {
  public:
   explicit InstrumentedBackend(std::unique_ptr<MediumBackend> inner);

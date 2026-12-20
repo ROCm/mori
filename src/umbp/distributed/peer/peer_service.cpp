@@ -53,22 +53,8 @@ std::chrono::seconds GrpcShutdownDeadline() {
   return v;
 }
 
-// ---------------------------------------------------------------------------
-//  Slot-id backend tagging
-//
-//  Commit / Abort carry only a slot_id — the proto has no tier field on them,
-//  and umbp_peer.proto documents the id as "opaque; echoed back by Commit /
-//  Abort".  Every backend numbers its own slots from 1 independently, so a bare
-//  id is ambiguous the moment a second medium is live.
-//
-//  So the peer service tags the backend instance id into the high byte on the
-//  way out and strips it on the way back in.  TierType is not sufficient: a
-//  topology may contain ssd_a and ssd_b.  The tag is peer-local — PoolClient's
-//  local fast path talks to a backend directly and never sees a tagged id.
-//
-//  next_slot_id_ is a per-backend counter starting at 1, so the low 56 bits
-//  cannot reach the tag in any realistic process lifetime.
-// ---------------------------------------------------------------------------
+// Only RPCs tag the high byte with a backend ID to distinguish same-tier slots in commit and
+// abort.
 constexpr int kSlotBackendShift = 56;
 constexpr uint64_t kSlotLocalMask = (1ULL << kSlotBackendShift) - 1;
 
@@ -163,22 +149,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     if (!engine_desc_bytes_.empty()) {
       response->set_engine_desc(std::string(engine_desc_bytes_.begin(), engine_desc_bytes_.end()));
     }
-    // Ship EVERY backend's buffer descs so first-contact writers can hydrate
-    // without a follow-up Allocate / Resolve.
-    //
-    // This used to publish one medium and log an error about the rest, because
-    // the wire carried a flat buffer_index space with no way to say which
-    // backend an index belonged to.  That was not merely incomplete: the reader
-    // caches descriptors by index and asks the peer to omit them once it
-    // believes it has them (BatchResolveKeysRequest.omit_descs), so an
-    // unadvertised medium's pages were resolved against the advertised
-    // medium's memory — a hit, with bytes from the wrong pool.  Every backend
-    // publishes exactly one buffer today, so index 0 collided on every
-    // mixed-media node and the corruption was deterministic.
-    //
-    // BufferMemoryDesc.backend_id closes it.  buffer_index stays backend-local
-    // and no backend changed; the id is stamped here, at the boundary that
-    // knows it.
+    // Publish all (backend_id, buffer_index) pairs so later reads can omit descriptors.
     for (auto* backend : Media()) {
       const uint32_t backend_id = registry_->BackendId(backend);
       for (const auto& d : backend->AllBufferDescs()) {
@@ -193,10 +164,6 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     if (registry_ != nullptr) response->set_page_size(registry_->PageSize());
     return grpc::Status::OK;
   }
-
-  // ============================================================
-  //  DRAM/HBM allocator + key map (master-as-advisor design)
-  // ============================================================
 
   // The single-key RPCs below are served by one-element batches
   // — there is no separate single-key path on MediumBackend to keep in sync.
@@ -638,14 +605,7 @@ bool PeerServiceServer::Start(uint16_t port) {
 
   grpc::ServerBuilder builder;
   ApplyGrpcLimits(&builder);
-  // gRPC turns SO_REUSEPORT ON by default for TCP servers on Linux, which means
-  // a SECOND server binding this same port SUCCEEDS and the kernel then splits
-  // incoming connections between the two.  For a peer service that is never
-  // right: a client dialing this address would be answered, some fraction of
-  // the time, by a different process's peer service with different backends
-  // registered — a wrong answer rather than a connection error.  It also made
-  // the "port may be in use" check below dead code, since BuildAndStart could
-  // not fail that way.  Exactly one peer service owns a port.
+  // Disable gRPC port sharing so requests cannot reach another peer's backends on the same port.
   builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
 
   // gRPC's default sync poller pool is small, and every peer RPC that stages

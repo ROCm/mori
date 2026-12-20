@@ -136,8 +136,6 @@ class SsdBackendTest : public ::testing::Test {
     return backend_.get();
   }
 
-  // The full Put path a real writer takes: reserve a page, move bytes into it
-  // through the transfer layer, commit.
   bool Put(SsdBackend* backend, const std::string& key, const std::vector<char>& payload) {
     auto allocated = backend->BatchAllocate({AllocateRequest{key, payload.size()}});
     if (allocated.size() != 1 || allocated[0].outcome != AllocateOutcome::kSuccessAllocated) {
@@ -158,7 +156,6 @@ class SsdBackendTest : public ::testing::Test {
     return committed.size() == 1 && committed[0].success;
   }
 
-  // The full Get path: resolve (which stages off the SSD), then move bytes out.
   bool Get(SsdBackend* backend, const std::string& key, std::vector<char>* out) {
     auto resolved = backend->BatchResolve({key}, /*include_descs=*/false);
     if (resolved.size() != 1 || !resolved[0].found) return false;
@@ -289,10 +286,6 @@ TEST_F(SsdBackendTest, ExecutorDemotesAndPromotesWithoutStaging) {
   ssd->Shutdown();
 }
 
-// ---------------------------------------------------------------------------
-//  The design invariant
-// ---------------------------------------------------------------------------
-
 // What the staged path publishes is ordinary registered HOST memory, so a
 // remote peer reads and writes it with no SSD awareness.
 TEST_F(SsdBackendTest, PublishesPlainHostMemorySoNoNewEngineIsNeeded) {
@@ -308,7 +301,6 @@ TEST_F(SsdBackendTest, PublishesPlainHostMemorySoNoNewEngineIsNeeded) {
   EXPECT_TRUE(ref.HasHostPtr());
   EXPECT_EQ(ref.loc, mori::io::MemoryLocationType::CPU);
 
-  // Which means the plain host engine claims its pairs, with nothing new added.
   LocalCopyEngine local;
   EXPECT_TRUE(local.CanHandle(ref, ref));
 }
@@ -544,7 +536,6 @@ TEST_F(SsdBackendTest, AbortReturnsTheStagingPage) {
   auto first = backend->BatchAllocate({AllocateRequest{"key-a", 1024}});
   ASSERT_EQ(first[0].outcome, AllocateOutcome::kSuccessAllocated);
 
-  // The only page is taken, so a second reservation must report exhaustion.
   auto blocked = backend->BatchAllocate({AllocateRequest{"key-b", 1024}});
   EXPECT_EQ(blocked[0].outcome, AllocateOutcome::kFailedNoSpace);
 
@@ -554,9 +545,6 @@ TEST_F(SsdBackendTest, AbortReturnsTheStagingPage) {
   EXPECT_EQ(after[0].outcome, AllocateOutcome::kSuccessAllocated);
 }
 
-// A full arena fails puts with NO_SPACE, and nothing else on the peer reports
-// it: this counter (plus a sampled WARN) is the trace, and the reader-side
-// staging_slot_full_reject does not move.
 TEST_F(SsdBackendTest, APutRefusedForAFullArenaIsCounted) {
   SsdBackend* backend = Start(/*staging_pages=*/1);
   auto held = backend->BatchAllocate({AllocateRequest{"key-a", 1024}});
@@ -645,7 +633,6 @@ TEST_F(SsdBackendTest, ReaperReclaimsStagingPagesFromExpiredReadLeases) {
   auto resolved = backend->BatchResolve({"key-a"}, false);
   ASSERT_TRUE(resolved[0].found);
 
-  // The single page is now leased, so a write cannot get one.
   EXPECT_EQ(backend->BatchAllocate({AllocateRequest{"key-b", 512}})[0].outcome,
             AllocateOutcome::kFailedNoSpace);
 
@@ -742,8 +729,6 @@ TEST_F(SsdBackendTest, ALocalBatchOverHalfTheArenaIsStagedInParts) {
   EXPECT_TRUE(backend->BatchResolve({"large-b"}, false, false, ResolveReader::kLocal)[0].found);
 }
 
-// Local staging lives exactly as long as its holds, whatever the lease clock
-// and the reaper say.
 TEST_F(SsdBackendTest, LocalStagingLivesAsLongAsItsHolds) {
   SsdBackend* backend = Start(/*staging_pages=*/1, /*read_lease_ttl=*/std::chrono::milliseconds{1});
   ASSERT_TRUE(Put(backend, "key-a", Payload(1024, 1)));
@@ -826,10 +811,7 @@ TEST_F(SsdBackendTest, StillHoldsTracksTheStagingLeaseNotTheDrive) {
   EXPECT_EQ(backend->BatchStillHolds({"key-a"}, {again[0].generation}), std::vector<bool>{false});
 }
 
-// The other half of #749: a staging span stayed claimed for the whole read
-// lease however fast the read was.  A remote reader that reports back
-// (ValidateReads with release) ends its lease there and then.  The leases here
-// are a minute long, so only the report can free the one staging page.
+// A completion report makes the staging span reusable before lease expiry.
 TEST_F(SsdBackendTest, ARemoteReaderThatReportsBackFreesItsStagingAtOnce) {
   SsdBackend* backend = Start(/*staging_pages=*/1, /*read_lease_ttl=*/std::chrono::seconds{60});
   ASSERT_TRUE(Put(backend, "key-a", Payload(1024, 1)));
@@ -1019,7 +1001,6 @@ TEST_F(SsdBackendTest, PoolLookupRenewsTheKeysEvictionOrder) {
   EXPECT_EQ(offers[0].key, "b");
 }
 
-// With UMBP_LOOKUP_LEASE_MS=0 a lookup leaves SSD's order alone too.
 TEST_F(SsdBackendTest, PoolLookupLeavesTheOrderAloneWithTheLeaseOff) {
   SsdBackend* ssd = Start();
   ASSERT_TRUE(Put(ssd, "a", Payload(1024, 1)));
@@ -1138,7 +1119,6 @@ TEST(SsdBackendGds, ResolvePublishesFileRefAndReadsIntoDeviceMemory) {
   SsdBackend backend(std::move(cfg));
   ASSERT_TRUE(backend.Init(&composite));
 
-  // Put: allocate a staging page, move the payload in, commit (spills to SSD).
   std::vector<char> payload(8192);
   std::iota(payload.begin(), payload.end(), 3);
   auto alloc = backend.BatchAllocate({AllocateRequest{"k/gds", payload.size()}});
@@ -1168,7 +1148,6 @@ TEST(SsdBackendGds, ResolvePublishesFileRefAndReadsIntoDeviceMemory) {
   }
   EXPECT_EQ(resolved[0].size, payload.size());
 
-  // Read the file range straight into device memory through GdsEngine.
   void* dbuf = nullptr;
   ASSERT_EQ(hipSuccess, hipMalloc(&dbuf, payload.size()));
   ASSERT_EQ(hipSuccess, hipMemset(dbuf, 0, payload.size()));
@@ -1237,7 +1216,6 @@ class SsdBackendExtentTest : public SsdBackendTest {
   }
 };
 
-// A window of a 1 MiB object, widened to 4 KiB, is all that comes off the drive.
 TEST_F(SsdBackendExtentTest, LocalExtentResolveReadsOnlyTheWindow) {
   Start(/*staging_pages=*/32, std::chrono::seconds{60});
   const auto object = Aperiodic(kObject);
@@ -1261,7 +1239,6 @@ TEST_F(SsdBackendExtentTest, LocalExtentResolveReadsOnlyTheWindow) {
   EXPECT_EQ(PagesInUse(), 0u) << "an extent stage goes back with its last hold";
 }
 
-// A dropped extent hold frees its span at the next resolve, not at the next reaper sweep.
 TEST_F(SsdBackendExtentTest, ADroppedHoldFreesItsSpanWithoutTheReaper) {
   Start(/*staging_pages=*/32, std::chrono::seconds{60});
   ASSERT_TRUE(Put(backend_.get(), "a", Aperiodic(kObject)));

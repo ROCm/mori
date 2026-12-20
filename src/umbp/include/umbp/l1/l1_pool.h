@@ -41,42 +41,14 @@
 
 namespace mori::umbp::l1 {
 
-// UMBP-owned L1 (GPU HBM) block pools.
+// Pool parts share one slot table and eviction order. Each part owns or imports a device
+// allocation and reports progress independently. Group copies pair named regions by identity and
+// unnamed regions by position.
 //
-// A pool is one allocation on one device, owned by this process and mapped by
-// one engine process, which reads and writes slots in place. This class owns
-// what the engine used to own itself: the memory, the free list, eviction, and
-// the content index. Pools in the same group share that index, so content one
-// engine published can be copied into another engine's pool on request.
-//
-// A pool may also be several such allocations, its parts: an engine rank that
-// runs tensor-parallel attention keeps slot i of its KV on every one of its
-// devices, a different shard on each. The parts share one slot table -- one
-// free list, one index, one eviction order -- so slot i is the same slot on
-// every device; each part has its own memory and layout and reports its own
-// device's progress. A copy between two pools copies part p to part p.
-//
-// Below the pools (write-back): this class manages HBM and nothing else. With
-// a backing store set (`SetBackingStore`; in the standalone server, the UMBP
-// store the same process hosts, so DRAM on this node or wherever its master
-// routes the put), a cached slot's content is written there when the slot is
-// taken for new content and no other pool of the group holds that key -- the
-// last L1 copy, and only then: content an engine has just computed stays in L1
-// alone, and a spare copy another pool also holds is simply dropped. A fetch
-// finds a key no pool holds in the store and has it read into the requester's
-// slots. What the store keeps, for how long and on which node is the store's
-// business; this class only remembers which of the keys it still holds it has
-// already written, so that one is not written twice.
-//
-// The store evicts on its own, and says so (`StoreWillDrop`, `StoreDropped`,
-// `StoreCleared`: the standalone server wires its store's eviction to them).
-// A key the store drops while a pool still holds it is then no longer
-// remembered as written: it is written again before its last L1 copy goes,
-// or counted lost if it cannot be. And a store that must evict may ask which
-// of its keys the pools still hold (`ReleaseToStore`): dropping those first
-// costs nothing, so the pools' memory adds to the store's instead of holding
-// a second copy of what the store also keeps.
-//
+// The default backing policy writes the last L1 copy on eviction and reads missing keys from the
+// store. See BackingStoreOptions for earlier writes and removal after a load.
+// Store callbacks invalidate the stored flag on eviction. ReleaseToStore identifies keys that
+// still have an L1 copy.
 // Nothing here knows what a slot holds. A slot is `sum(region.unit_bytes)`
 // bytes, spread over the pool's regions; a key is opaque bytes.
 //
@@ -153,12 +125,7 @@ class MemoryApi {
   virtual CopyOutcome CopyBatchTracked(int dst_device, const std::vector<Fragment>& fragments);
 };
 
-// Where the last L1 copy of a key goes when its slot is taken, and where a
-// fetch looks for a key no pool holds. The pools hand it addresses inside
-// their own memory; it moves the bytes, by whatever path it has, and decides
-// on its own what it keeps. Injectable: the standalone server supplies the
-// UMBP store it hosts, a test a fake.
-//
+// Backing store calls may move data directly to or from pool memory.
 // Every call may come from several threads at once, and none is made with the
 // pool manager's lock held.
 // A store operation may still access its source or destination memory.
@@ -176,9 +143,8 @@ class BackingStore {
     void* address = nullptr;
     uint64_t bytes = 0;
   };
-  // One slot's content. The fragments stand part by part and, within a part,
-  // region by region: the same order and sizes for every pool that shares a
-  // `space`, so what one pool wrote another reads.
+  // Pools sharing a space serialize named fragments by identity and unnamed fragments by part and
+  // region.
   struct Block {
     std::string key;
     std::vector<Fragment> fragments;
@@ -253,23 +219,15 @@ struct PartSpec {
 
 // How the pools use their backing store (`PoolManager::SetBackingStore`).
 struct BackingStoreOptions {
-  // Keep the content of this fraction of every pool's slots -- the cached last
-  // copies an eviction takes next -- already written to the store, by a
-  // background thread, so the eviction does not wait for the write. 0 writes
-  // only at eviction, inside the Allocate that evicts.
+  // Fraction of slots whose coldest last copies should be written ahead of eviction. Zero disables
+  // write-ahead.
   double ahead = 0.0;
   // Whether an eviction writes a last copy that was not written ahead before
   // it hands the slot out. Off, the engine never waits for the store: such
   // content is lost (and counted), which is the trade when the write is slow.
   bool write_at_eviction = true;
-  // Write-through: offer every published block to the store as soon as its
-  // owner's writes have landed, the newest first, whether or not it is cold,
-  // held, or the last copy -- the first holder whose copy has settled writes
-  // it, once. For a store other ranks and nodes are to read what this rank
-  // just computed from, and one that must already hold a block by the time
-  // an eviction that does not wait takes it. The rules above stay as the
-  // fallback for what this missed: a block the store refused, or one
-  // published before the store was there.
+  // Write settled publications newest first, once per key across holders. When enabled,
+  // write-ahead and eviction can retry missed writes.
   bool write_at_publish = false;
   // Store calls one write-back or load is split over, side by side: the store
   // copies one call's blocks on the calling thread.
@@ -279,11 +237,8 @@ struct BackingStoreOptions {
   // Off, the store evicts in its own order alone (the pools are still told
   // what it dropped).
   bool release_held = true;
-  // Load and remove: once a pool has loaded a block from the store, the store
-  // gives its copy up, so the block is in L1 or in the store and never both.
-  // The pool then writes it again when its last L1 copy goes, which is when
-  // its age in the store should start. Off, the store keeps the copy it
-  // served, aged from that read. (UMBP_L1_DRAM_LOAD_REMOVE, default 0)
+  // UMBP_L1_DRAM_LOAD_REMOVE requests delayed best-effort removal while an L1 copy is pinned. It
+  // requires write_at_eviction to restore the last copy.
   bool remove_on_load = false;
   // How long after the load the removal is asked for: the store leases what
   // it has just served to its reader and frees nothing under a lease.
@@ -336,7 +291,6 @@ struct FetchResult {
   uint32_t copied_slots = 0;
   uint64_t copied_bytes = 0;
   uint64_t copy_micros = 0;
-  // probe_only: leading keys this pool or another pool of the group holds.
   uint32_t available = 0;
 };
 
@@ -449,18 +403,14 @@ class PoolManager {
   PoolManager(const PoolManager&) = delete;
   PoolManager& operator=(const PoolManager&) = delete;
 
-  // Create the pool, or return the existing one when group, device and size
-  // match. A pool with the same id and a different shape is replaced.
-  // With `external.handle` the pool adopts that memory instead: the owner keeps
-  // allocating and freeing it, the server only maps it and manages its slots.
-  // With `part.count` > 1 this is one part of the pool: the others arrive in
-  // their own calls, in any order, and the pool serves once all are bound. A
-  // part attached again with another shape replaces the whole pool.
+  // Reuse requires matching group, part count, device, size and external memory identity. A
+  // mismatch replaces the pool. The owner retains external allocations. Parts may attach in any
+  // order and serve once all are bound.
   AttachResult Attach(const std::string& pool_id, const std::string& group, int device,
                       uint64_t bytes, const ExternalMemory& external = {},
                       const PartSpec& part = {});
-  // Every pool of a group must declare the same per-region slot sizes, part by
-  // part, and every part of a pool the same number of slots.
+  // All parts of a pool share a slot count. Across a group, region sizes must match by identity
+  // for named layouts or by part and region position otherwise.
   Status BindLayout(const std::string& pool_id, const Layout& layout, uint32_t part = 0);
   // Reset every slot to vacant and drop the pool's keys.
   OpenResult Open(const std::string& pool_id);
@@ -481,33 +431,22 @@ class PoolManager {
   // Every write the owner's device was issued before `committed` has landed.
   // A pool of several parts has got as far as its slowest part.
   Status Commit(const std::string& pool_id, uint64_t committed, uint32_t part = 0);
-  // For each key in order: already in this pool -> its slot; held, settled,
-  // by another pool of the group -> copied into a settled free slot here,
-  // which becomes cached under that key. Stops at the first key no settled
-  // slot holds or no settled slot is free for.
+  // Return the leading prefix available locally or copied into settled free slots from a group
+  // pool or the backing store.
   //
-  // With `options.dst_slots` key i is copied into dst_slots[i] instead, which
-  // the caller must hold without an indexed key; keys already in this pool are not looked up here,
-  // and nothing in this pool is evicted, indexed or changes state, so the
-  // caller may keep allocating and applying while the copy runs. With
-  // `options.probe_only` nothing is copied: `available` counts the leading
-  // keys this pool or another pool of the group holds readable.
+  // With dst_slots, copy from outside this pool into caller-held unindexed slots. Allocation and
+  // apply may continue during the copy. Probes count the readable prefix across enabled sources
+  // without copying.
   FetchResult Fetch(const std::string& pool_id, const std::vector<std::string>& keys,
                     const FetchOptions& options = {});
   Status Clear(const std::string& pool_id);
   Status Detach(const std::string& pool_id);
   std::vector<PoolStats> Stats() const;
 
-  // Which cached slot an eviction takes. With `keep_copies` 0 it is the least
-  // recently released one. With `keep_copies` N > 0 it is the least recently
-  // released spare copy: a slot whose key N pools of the group hold a newer
-  // copy of, where the newest copy is the one last published, fetched or
-  // taken by its engine for a request. A copy to keep goes only when the
-  // pool has no spare copy left. Ranks that copy each other's prefixes end
-  // up with several copies of the same content: this drops the old ones
-  // first and keeps the N newest, which are where the conversation is being
-  // served now. Read from UMBP_L1_KEEP_COPIES at construction (default 1;
-  // 0 is plain least-recently-released).
+  // Prefer the least recently released spare. With keep_copies=N, a copy is spare if at least N
+  // other pools still hold copies used more recently through publish, fetch or owner access. Fall
+  // back to protected copies when necessary. UMBP_L1_KEEP_COPIES defaults to 1. Set it to 0 for
+  // plain release order.
   void SetEvictionPolicy(uint32_t keep_copies);
   // Put a store under the pools. Before any pool is attached: a pool's
   // memory is made known to the store as it attaches, and a pool attached
@@ -520,7 +459,6 @@ class PoolManager {
   void StopBackingStore();
   bool HasPendingCopies() const;
 
-  // ---- The store's own eviction, as the store reports it. ----
   // A store key space and keys in it, as the pools name them.
   struct StoreKeys {
     std::string space;

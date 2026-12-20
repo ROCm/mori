@@ -466,8 +466,6 @@ class PoolClientRangesTest : public ::testing::Test {
     // Smaller than one object: ranged remote I/O can pass only through the
     // registered arena's zero-copy descriptor, never the legacy staging path.
     cfg.staging_buffer_size = 1024;
-    // The DRAM backend self-allocates its own pool (refactor Phase 2b), so the
-    // test hands it a size rather than a buffer.
     cfg.dram.buffer_sizes = {dram_capacity};
     // Separate GET and PUT arenas so remote ranged get/put run concurrently.
     cfg.ranged_get_scratch = {{get_scratch.data(), get_scratch.size()}};
@@ -1089,15 +1087,9 @@ TEST_F(PoolClientRangesTest, GpuRangesUseGatherKernel) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Separate GET / PUT scratch arenas: a remote ranged get and put use different
-// buffers under different mutexes, so they overlap and must never clobber each
-// other.  The fixture already gives every client a separate get arena and put
-// arena (each one object); these exercise the two together.
-// ---------------------------------------------------------------------------
+// GET and PUT use separate scratch buffers and locks so concurrent requests must preserve both
+// results.
 
-// A remote ranged put (PUT arena) then a remote ranged get (GET arena) of the
-// same keys round-trips the exact bytes.
 TEST_F(PoolClientRangesTest, SplitRemotePutThenGetRoundTrips) {
   constexpr size_t kKeys = 3;
   std::vector<std::string> keys = {"split-0", "split-1", "split-2"};
@@ -1207,14 +1199,8 @@ TEST_F(PoolClientRangesTest, NumaGroupedArenasStageOnTheCallersNode) {
   numa_client->Shutdown();
 }
 
-// One object too big for the WHOLE arena must not decide arena sizing for its
-// batch-mates.  Sharding sizes a call against one shard and falls back to the
-// whole arena exclusively for anything that needs more; asking that question as
-// a batch-wide maximum let the oversized key answer it -- it fails the "fits the
-// full arena" half, exclusivity is switched off for everyone, and a batch-mate
-// that needed the full arena is then rejected at shard size although it was
-// servable before sharding existed.
-//
+// One object larger than the arena must leave the full arena available to batch peers that cannot
+// fit in a shard.
 // Only bites at shards > 1 (UMBP_DISTRIBUTED_RANGED_SCRATCH_SHARDS); at the
 // default of 1 the shard IS the arena and this passes either way.
 TEST_F(PoolClientRangesTest, OversizedObjectDoesNotVetoArenaFallbackForItsBatch) {
@@ -1479,15 +1465,8 @@ TEST_F(PoolClientRangesTest, PartialReadSplitsWhenSpansExceedArena) {
   }
 }
 
-// One span bigger than the whole arena is the only remaining unservable shape,
-// and it must fail that key alone.
-// A single range bigger than the whole arena is the one shape that is still
-// unservable.  It must fail that key ALONE, and -- the part worth testing --
-// it must not leave the key half-delivered: the object here is larger than the
-// arena, so the earlier ranges have already been split into their own fetch
-// unit by the time the oversized one is seen.  Committing those units would
-// fetch part of the key and still report it whole, which the caller has no way
-// to detect.
+// An oversized span must fail only its key and leave even that key's previously split ranges
+// undelivered.
 TEST_F(PoolClientRangesTest, OversizedRangeFailsItsKeyWholeAndAlone) {
   constexpr size_t kBigObject = 5 * kPageSize;  // > kScratchSize
   static_assert(kBigObject > kScratchSize, "the split path needs an oversized object");
@@ -1624,13 +1603,8 @@ TEST_F(PoolClientRangesTest, BatchPrefetchPullsAPeersKeyIntoThisNode) {
   node->Shutdown();
 }
 
-// Eight layer groups over one cold key must schedule ONE whole-object pull, not
-// one per group: the dedup set is what keeps the duplicate traffic bounded at
-// 1x the object instead of 8x.
-// The switch buys off the SECOND fetch, not locality itself.  A whole-object
-// read already has every byte in hand, so landing it in a slot costs nothing on
-// the wire and must still happen -- gating it would silently undo what the
-// pre-ranged code did on every remote ranged read.
+// A whole-object read already has every byte, so it can populate the cache even with background
+// prefetch disabled.
 TEST_F(PoolClientRangesTest, WholeObjectReadStillInstallsWithPrefetchOff) {
   std::vector<char> quiet_get(kScratchSize), quiet_put(kScratchSize);
   auto quiet = MakeClient("ranges-quiet-whole", kCallerCapacity, quiet_get, quiet_put,
@@ -1665,15 +1639,8 @@ TEST_F(PoolClientRangesTest, WholeObjectReadStillInstallsWithPrefetchOff) {
   quiet->Shutdown();
 }
 
-// The sglang shape against a cold key: eight layer groups, each naming the same
-// key, with the object only ever arriving from the peer.  Every group must
-// return its own bytes and the key must end up local.
-//
-// This does NOT pin the in-flight dedup (prefetch_inflight_).  Dedup has no
-// external observable -- a duplicate pull is absorbed by the worker's
-// BatchResolve check and by kSuccessAlreadyExists, so removing the set changes
-// nothing a caller can see.  Naming it here would claim coverage that does not
-// exist; it is a throughput guard, and the bench is where it shows up.
+// The final contents prove residency but cannot expose repeated background pulls because duplicate
+// installs are absorbed.
 TEST_F(PoolClientRangesTest, LayerWiseGroupsOverOneColdKeyAllReturnTheirBytes) {
   const std::string key = "prefetch-dedup";
   std::vector<char> object(kObjectSize);
@@ -1693,8 +1660,6 @@ TEST_F(PoolClientRangesTest, LayerWiseGroupsOverOneColdKeyAllReturnTheirBytes) {
   EXPECT_EQ(std::memcmp(restored.data(), object.data(), kObjectSize), 0);
 
   ASSERT_TRUE(WaitLocallyResident(caller_.get(), key));
-  // A second pull would have had to allocate a second slot for the same key;
-  // the medium reports one, and the bytes are intact.
   std::vector<char> whole(kObjectSize, 0);
   std::vector<std::vector<void*>> whole_ptrs = {{whole.data()}};
   std::vector<std::vector<size_t>> whole_sizes = {{kObjectSize}};
@@ -1907,14 +1872,8 @@ TEST_F(PoolClientRangesTest, PartialFailureAttributionAcrossKeys) {
   EXPECT_EQ(bad_out, std::vector<char>(600, 0x5a)) << "failed key's buffer was written";
 }
 
-// Everything above reads one or two keys from one thread.  The paths this
-// change added only diverge under load: which keys are local when a call
-// starts, whether a slot can be had, whether the background pull lands before
-// the next group asks -- all of it decided by a race.  So drive every shape at
-// once over an overlapping key set and check the bytes afterwards.
-//
-// The caller's medium deliberately cannot hold all the keys, so slot
-// allocation fails part of the time and the arena fallback is exercised too.
+// Overlap mixed read shapes and exceed the caller's slot capacity to exercise arena fallback while
+// background pulls are in flight.
 TEST_F(PoolClientRangesTest, ConcurrentMixedShapesAllReturnCorrectBytes) {
   constexpr size_t kKeys = 12;  // > kCallerCapacity / kObjectSize, so slots run out
   constexpr size_t kThreads = 4;

@@ -468,9 +468,6 @@ if(NOT EXISTS "${_PROTOBUF_COMPAT_DIR}/google")
 endif()
 target_include_directories(umbp_common BEFORE PUBLIC "${_PROTOBUF_COMPAT_DIR}")
 
-# umbp_core provides the SSD tier backend (SSDTier/TierBackend) that
-# PeerSsdManager builds on.  This is the one new link dependency the SSD-tier
-# redesign introduces (umbp_core does not depend on umbp_common, so no cycle).
 target_link_libraries(
   umbp_common PUBLIC mori_logging mori_io mori_metrics umbp_core
                      ${_PROTOBUF_LIBS} ${_GRPCPP_LIB})
@@ -571,10 +568,7 @@ endif()
 # should link umbp_common directly.
 target_link_libraries(umbp_core PUBLIC mori_logging)
 
-# Factory: every client it can return (DistributedClient, StandaloneProcessClient)
-# lives in umbp_common, so it belongs there too.  Which one a config selects --
-# including the embedded deployment it synthesizes when a config names none --
-# is decided at runtime in WithEmbeddedDefaults/CreateUMBPClient.
+# Both client implementations live in umbp_common.
 target_sources(umbp_common
                PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/umbp_client_factory.cpp)
 
@@ -658,7 +652,3 @@ target_link_libraries(umbp_standalone_server PRIVATE umbp_common ${_PROTOBUF_LIB
 set_target_properties(umbp_standalone_server PROPERTIES BUILD_RPATH "$ORIGIN;${ROCM_PATH}/lib"
                                                         INSTALL_RPATH "$ORIGIN;${ROCM_PATH}/lib"
                                                         BUILD_WITH_INSTALL_RPATH TRUE)
-
-# UMBP unit tests live under tests/cpp/umbp (built when BUILD_TESTS=ON); they
-# were previously duplicated here under src/umbp/tests with a second GoogleTest
-# fetch.

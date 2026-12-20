@@ -223,7 +223,6 @@ class SimSsdTier final : public TierBackend {
     std::lock_guard<std::mutex> lock(mutex_);
     return index_.Capacity();
   }
-  // A record, as the file tier this stands for.
   uint64_t ChargedBytes(const std::string& key, size_t size) const override {
     return segment::RecordBytes(key.size(), size);
   }

@@ -1540,7 +1540,6 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(
   // against future lifecycle paths that may invalidate an in-flight plan.
   if (clear_epoch_ != planned_clear_epoch) return out;
 
-  // `current`: where the key is in the table now, or end().
   const auto placement_unchanged = [&](size_t index, PoolPlacements::iterator current) {
     if (!preferred[index].has_value()) return current == placements_.end();
     return current != placements_.end() && current->second.backend_id == *preferred[index];

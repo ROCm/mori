@@ -201,9 +201,7 @@ struct Location {
   }
 };
 
-// Identifies one (node, tier) capacity bucket — the granularity at which
-// eviction budgets and overload are tracked.  Hoisted from
-// GlobalBlockIndex because it is part of the master metadata store contract.
+// Eviction and overload accounting use a separate capacity bucket for each node and tier.
 struct NodeTierKey {
   std::string node_id;
   TierType tier;
@@ -229,8 +227,6 @@ inline size_t CountDistinctHashes(
 // appear in MORE THAN ONE tier bucket when a node holds multiple physical
 // copies (e.g. HBM + DRAM mirror).  std::map iterates in sorted TierType
 // order, so the first non-empty bucket is the fastest available tier.
-// Hoisted from ExternalKvBlockIndex because it is part of the master
-// metadata store contract.
 struct NodeMatch {
   std::string node_id;
   std::map<TierType, std::vector<std::string>> hashes_by_tier;
@@ -251,10 +247,7 @@ struct BlockMetrics {
   uint64_t access_count = 0;
 };
 
-// One eviction-eligible (key, location) row returned by the master metadata
-// store's candidate enumeration.  Hoisted from GlobalBlockIndex because it is
-// part of the IMasterMetadataStore contract (EnumerateEvictionCandidates
-// returns these; MasterEvictStrategy consumes them).
+// The metadata store enumerates eligible copies for MasterEvictStrategy.
 struct EvictionCandidate {
   std::string key;
   Location location;

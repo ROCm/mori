@@ -135,18 +135,8 @@ class DistributedClient : public IUMBPClient {
  private:
   UMBPConfig config_;
   std::shared_ptr<PoolPlatform> platform_;
-  // The only buffers this class still allocates. Phase 2b moved medium pools
-  // into the backends, but the ranged scratch arenas are not a medium: they are
-  // client-side staging regions for objects fetched from, or assembled for,
-  // another node, so they belong to whoever owns the PoolClient.
-  //
-  // Separate arenas for remote ranged GET and remote ranged PUT — each
-  // RDMA-registered and each under its own mutex in PoolClient, so a remote get
-  // and a remote put run concurrently instead of serializing on one lock (the
-  // load/offload overlap sglang's direct linker wants). Each direction has
-  // config.distributed.ranged_scratch_size in one arena, or laid out by NUMA node
-  // (config.distributed.ranged_scratch_numa_layout); allocated only when the
-  // size is > 0.
+  // The client owns separate GET and PUT arenas so opposite directions can overlap until Shutdown
+  // deregisters them.
   std::vector<PoolClientConfig::RangedScratchArena> ranged_get_scratch_;
   std::vector<PoolClientConfig::RangedScratchArena> ranged_put_scratch_;
   std::vector<HostBufferHandle> ranged_scratch_handles_;

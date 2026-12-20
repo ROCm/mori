@@ -20,20 +20,6 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// ---------------------------------------------------------------------------
-//  The metrics seam: MetricPublisher, InstrumentedBackend, and the transfer
-//  layer's per-engine accounting.
-//
-//  The load-bearing test in this file is InstrumentedBackendMetrics.
-//  MetricsAreGenericOverBackends: MockBackend contains NOT ONE LINE of metrics
-//  code, and the assertions still hold.  That is the property the refactor is
-//  supposed to guarantee — a medium added later reports the same series and
-//  lands in the same dashboard panels — and it is the property that silently
-//  rots if someone reintroduces per-medium metric names or moves counting back
-//  into the call sites.  Keep this test backend-agnostic: if it ever needs to
-//  know which medium it wrapped, the property is gone.
-// ---------------------------------------------------------------------------
-
 #include <gtest/gtest.h>
 
 #include <map>

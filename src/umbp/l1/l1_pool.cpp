@@ -1330,13 +1330,7 @@ size_t PoolManager::ReleaseSliceLocked(Pool* pool, size_t want,
   return walked;
 }
 
-// Which of the store's keys it may drop for nothing: those a pool holds, the
-// most recently used first -- they stay in L1 the longest, so their copy in
-// the store is the one least likely to be asked for. Naming changes nothing:
-// a key counts as stored until the store reports that it drops it, and then
-// it is written again when its last L1 copy cools into the share the writer
-// ahead keeps written, as content never written is.
-//
+// Prefer recently used keys because their L1 copies are likely to survive longest.
 // The pools take turns, a slice each, with the lock given up after every
 // slice and left alone for several times as long as the slice took: every
 // call of every engine needs it. One call looks at no more than
@@ -1516,18 +1510,8 @@ PoolManager::WriterRound PoolManager::WriteFresh() {
   return round;
 }
 
-// The slots an eviction takes next are a pool's coldest last copies: write the
-// content of up to `ahead` of its slots to the store before they are asked
-// for, so the Allocate that evicts them has nothing to write.
-//
-// A slice of one pool at a time. Nearly every slot the walk passes has been
-// written already, a pool has hundreds of thousands of them, and the walk is
-// made under the lock every call of every engine takes: a pool walked whole
-// for every batch holds that lock most of the time and finds a hundred slots
-// a pass (two pools of 400k slots: 17k slots a second, and a Commit waiting
-// 17 ms for the lock). So a walk gives the lock up after `kAheadSlice` slots,
-// comes back to where it was, and after a slice that found nothing stays
-// away for several times as long as the slice took.
+// Write the coldest last copies ahead of eviction. Resume after each bounded slice so scanning
+// already-written slots cannot monopolize the mutex needed by Commit. Back off after empty slices.
 PoolManager::WriterRound PoolManager::WriteAhead() {
   WriterRound round;
   std::unique_lock<std::mutex> lock(mutex_);
@@ -2000,10 +1984,7 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
     pool->vacant.erase(it);
     return true;
   }
-  // A slot its owner released a moment ago is the last one to hand out: what
-  // is put there from outside -- a fetch into it -- has to wait for the
-  // owner's device, a forward or two, and holds up everything fetched with
-  // it. It is settled, and first in line, by the time of the next grants.
+  // Use unsettled vacancies last because fetching into one can delay the entire batch.
   const auto take_unsettled = [&]() {
     if (settled_only) return false;
     for (auto it = pool->unsettled.begin(); it != pool->unsettled.end(); ++it) {
@@ -2023,13 +2004,8 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
   const auto copies = [&](const Slot& s) -> size_t {
     return s.content == nullptr ? 0 : s.content->second.size();
   };
-  // The coldest slot that may be taken. With `keep_copies_` it is the coldest
-  // spare copy: a slot whose key `keep_copies_` pools or more hold a newer
-  // copy of (`IsSpareLocked`). The copies to keep met on the way are set
-  // aside in `kept`, in their age order, so each is looked at once and not on
-  // every eviction (a prefix is a run of hundreds of slots of the same age,
-  // all to keep or all spare). `kept` is evicted from only when `lru` holds
-  // nothing to take.
+  // Move protected slots to kept in age order to avoid rescanning long prefixes. Use them only
+  // after exhausting eligible LRU slots.
   bool found = false;
   uint32_t victim = 0;
   for (uint32_t it = pool->lru.head; it != kNoSlot;) {
@@ -2236,7 +2212,6 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
     }
     if (existing->group == group && existing->parts.size() == spec.count) {
       const Part& have = existing->parts[spec.index];
-      // The pool's other parts came first and it is waiting for this one.
       if (!have.attached) break;
       if (have.device == device && have.bytes == bytes && have.external == adopt &&
           have.external_handle == external.handle && have.external_kind == external.kind &&

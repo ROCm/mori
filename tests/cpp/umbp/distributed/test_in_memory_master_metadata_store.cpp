@@ -702,8 +702,6 @@ TEST(InMemoryStore, ListAliveClientsReturnsAliveRecordsExcludingExpired) {
   EXPECT_EQ(alive[0].peer_address, "peer:n2");
 }
 
-// The lightweight peer view maps node->peer (no capacity) and reflects
-// membership changes. Ported from the old ClientRegistry peer-view tests.
 TEST(InMemoryStore, GetAlivePeerViewTracksMembership) {
   InMemoryMasterMetadataStore store;
   RegisterAlive(store, "n1");
@@ -780,8 +778,7 @@ TEST(InMemoryStore, ConcurrentHeartbeatCasExactlyOneApplied) {
   EXPECT_EQ(store.GetClient("n1")->last_applied_seq, 1u);
 }
 
-// ThreadSanitizer safety net for collapsing four lock domains into one: a mixed
-// read/write workload across the shared/unique split must be race-free.
+// Run mixed reads and writes under ThreadSanitizer to exercise the metadata and shard locks.
 TEST(InMemoryStore, MixedWorkloadIsRaceFree) {
   InMemoryMasterMetadataStore store;
   RegisterAlive(store, "n1");
@@ -832,16 +829,6 @@ TEST(InMemoryStore, MixedWorkloadIsRaceFree) {
   ASSERT_EQ(counts.size(), 1u);
   EXPECT_EQ(counts[0].hit_count_total, 500u);
 }
-
-// ---------------------------------------------------------------------------
-// Cross-domain atomicity conformance (approach A). These make the intermediate-
-// state declarations in master_metadata_store.h executable: with the block
-// index split into key-hashed shards and cross-domain writes running
-// meta→block WITHOUT nesting the locks, a concurrent RouteGet reader must still
-// (a) never observe a torn per-key location, and (b) never resolve a peer for a
-// node that isn't in the alive-peer view (residual block locations for an
-// erased node are simply skipped by the router-style join — router.cpp).
-// ---------------------------------------------------------------------------
 
 // A writer repeatedly full-syncs a node's whole key set between two well-formed
 // shapes (size 100 vs size 200). full_sync clears+replays per shard; within a

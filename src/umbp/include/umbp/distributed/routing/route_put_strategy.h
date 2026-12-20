@@ -33,10 +33,7 @@
 
 namespace mori::umbp {
 
-/// Result of RoutePut: a routing advisory only.  Master owns no per-Put
-/// state — the writer follows up with peer.AllocateSlot to actually
-/// reserve capacity.  ENOSPC at peer triggers a retry with the failed
-/// node added to the exclude set.
+/// A put route is advisory until the peer reserves capacity.
 /// BatchRoutePut per-key outcome.  "Unavailable" is the outer
 /// `std::optional<RoutePutResult>::nullopt`.
 enum class RoutePutOutcome {
@@ -52,10 +49,7 @@ struct RoutePutResult {
   std::string logical_tier;
 };
 
-/// Abstract interface for batch RoutePut node placement.  Implement this to
-/// plug in a custom write-path placement strategy.  The Router always routes
-/// through SelectBatch — a single-key RoutePut is just a size-1 batch — so this
-/// is the one and only extension point.
+/// Both single and batched puts use SelectBatch.
 class RoutePutStrategy {
  public:
   virtual ~RoutePutStrategy() = default;
@@ -85,16 +79,7 @@ class RoutePutStrategy {
       const std::unordered_set<std::string>& exclude_nodes) = 0;
 };
 
-/// Configurable batch put strategy combining two orthogonal knobs:
-///   - base select algorithm: most-available vs capacity-weighted random;
-///   - node affinity: none / same-node / local-node.
-///
-/// Both knobs are wired from env vars at master startup
-/// (UMBP_ROUTE_PUT_SELECT_ALGO / UMBP_ROUTE_PUT_NODE_AFFINITY).  There is no
-/// tier order: every medium is treated as equivalent, so any tier a node
-/// advertises capacity for is a valid put target (backend-agnostic refactor
-/// Phase 4).  Projected capacity is deducted on the batch-local candidates copy
-/// within SelectBatch; nothing is written back to the registry.
+/// UMBP_ROUTE_PUT_SELECT_ALGO and UMBP_ROUTE_PUT_NODE_AFFINITY configure placement independently.
 class ConfigurableRoutePutStrategy : public RoutePutStrategy {
  public:
   enum class SelectAlgo { kMostAvailable, kRandom };

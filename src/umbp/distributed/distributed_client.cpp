@@ -52,17 +52,8 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
   if (config.page_size.has_value()) dc.dram_page_size = *config.page_size;
   local_only_ = dc.master_config.master_address.empty();
 
-  // All three ownership blocks are lowered unconditionally; dc.medium selects
-  // the one PoolClient::Init actually builds a backend from (exactly one medium
-  // per node — see UMBPMedium in common/config.h).  Lowering all three keeps
-  // this function free of medium branching and lets one deployment template
-  // carry dram/hbm/ssd sizing while choosing between them with a single field.
-  //
-  // Ownership (ptr, hugepages, NUMA, prefault) moved into PoolClient's DRAM
-  // PageBackend — it self-allocates at Init() instead of DistributedClient
-  // calling HostMemAllocator and handing over a buffer pointer
-  // (backend-agnostic refactor Phase 2b).  Only the
-  // sizing/policy knobs cross this boundary now.
+  // Lower all three options so a legacy configuration can select one medium while backends own
+  // their allocations.
   DramOwnershipConfig dram_ownership;
   dram_ownership.numa_nodes = NormalizeNumaNodes(config.dram.numa_nodes);
   dram_ownership.buffer_sizes = SplitNumaCapacity(
@@ -74,23 +65,10 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
   dram_ownership.prefault_threads = config.dram.prefault_threads;
   dram_ownership.max_mr_bytes = config.dram.max_mr_bytes;
 
-  // SSD came back to the distributed data plane as a MediumBackend: Phase 0
-  // unwired the old PeerSsdManager special case, and PoolClient::Init builds an
-  // SsdBackend from PoolClientConfig::ssd the same way it builds DRAM and HBM.
-  //
-  // PeerSsdConfig::enabled is set by ToPoolClientConfig from dc.medium, NOT
-  // from config.ssd.enabled — that flag defaults to true and describes the
-  // LOCAL-mode tier, so keying the distributed medium off it would make every
-  // existing distributed deployment start advertising SSD capacity it had never
-  // opted into.
+  // Use dc.medium to opt into SSD because config.ssd.enabled defaults to true.
   PeerSsdConfig ssd_ownership;
   ssd_ownership.ssd = config.ssd;
 
-  // HBM is different again: dc.hbm carries everything PoolClient's HBM
-  // PageBackend needs (device/capacity), and ToPoolClientConfig lowers it
-  // directly from dc — no ownership struct crosses this boundary the way dram's
-  // hugepages/NUMA/prefault knobs do, because hipMalloc has none of those
-  // dimensions.
   // The ranged scratch arena. It is registered with the transfer engine below.
   // It is touched once per remote ranged operation, not held as a cache, but
   // where it lives matters: its NUMA node picks the NICs its RDMA leg uses, and
@@ -147,9 +125,7 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
     tags_str += t;
   }
 
-  // Only the live medium's sizing is logged: the other two blocks were lowered
-  // but never allocated from, and printing them invites reading a config that
-  // is not in effect (the exact confusion the single selector removes).
+  // This summary describes the legacy selector and can differ from a policy's active backends.
   const auto mb = [](uint64_t bytes) { return std::to_string(bytes / (1024 * 1024)); };
   std::string medium_desc;
   switch (dc.medium) {
@@ -276,9 +252,7 @@ std::vector<bool> DistributedClient::BatchPutWithDepth(const std::vector<std::st
                                                        const std::vector<int>& /*depths*/,
                                                        const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put_with_depth", keys.size(), sizes);
-  // Depth was a master-side hint for the prior allocator; in the
-  // master-as-advisor design master no longer tracks per-key depth.
-  // Forward to the depth-less BatchPut and silently drop the hint.
+  // Depth is accepted for compatibility.
   if (closing_) return std::vector<bool>(keys.size(), false);
   auto metadata = PrepareKvMetadata(keys);
   std::shared_lock lk(op_mutex_);
@@ -352,9 +326,6 @@ std::vector<bool> DistributedClient::BatchExists(const std::vector<std::string>&
   std::shared_lock lk(op_mutex_);
   if (closed_) return std::vector<bool>(keys.size(), false);
 
-  // Single batched gRPC instead of N per-key Lookup RPCs (was the #5
-  // bottleneck — sglang probes with batch_size=128 used to emit 128
-  // roundtrips per BatchExists call).
   return call.Result(pool_client_->BatchExists(keys));
 }
 
@@ -378,10 +349,7 @@ size_t DistributedClient::BatchExistsConsecutive(const std::vector<std::string>&
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
 
-  // One batched gRPC, then scan the parallel result vector for the first
-  // missing key.  A wire failure or size mismatch surfaces as an all-false
-  // vector from BatchExists and we return 0 (same failure posture as
-  // the old loop-over-Exists path).
+  // A failed master lookup leaves the local hit prefix intact.
   auto found = pool_client_->BatchExists(keys);
   for (size_t i = 0; i < found.size(); ++i) {
     if (!found[i]) return call.Result(i);
@@ -504,11 +472,7 @@ bool DistributedClient::Clear() {
   // converge with master, so callers in close paths should not see a
   // spurious failure.
   if (closing_) return call.Result(true);
-  // Exclusive lock: Clear races with every Put/Get/Batch* (which take
-  // shared_lock) and with Close (which takes unique_lock).  Holding it
-  // here keeps local in-flight public API calls out of the clear
-  // window — remote in-flight RDMA reads are not in scope (best
-  // effort; see distributed-clear-full-sync-plan-zh.md).
+  // Exclude local operations and Close during Clear. Remote reads remain best effort.
   std::unique_lock lk(op_mutex_);
   if (closed_ || !pool_client_) return call.Result(true);
   const bool ok = pool_client_->Clear();

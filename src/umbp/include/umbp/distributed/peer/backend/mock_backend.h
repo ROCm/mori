@@ -35,16 +35,7 @@
 
 namespace mori::umbp {
 
-// Second registered backend proving BackendRegistry dispatch: cheap, proves
-// the registry and dispatch paths, keeps the local path honestly
-// single-medium.
-//
-// Deliberately NOT wired into live routing: Capacity() always reports zero,
-// so master never picks this node's MockBackend-fronted tier as a Put/Get
-// target — the DRAM backend's behavior stays byte-for-byte unchanged with
-// this second backend registered alongside it.  The point of this class is
-// to be a real, in-memory, fully-functional MediumBackend implementation
-// that a test can drive through BackendRegistry — not a no-op stub.
+// In-memory backend for registry and dispatch tests.
 class MockBackend : public MediumBackend {
  public:
   // The registry requires every backend on a peer to agree on a page size, so
@@ -178,8 +169,6 @@ class MockBackend : public MediumBackend {
       out[i].found = true;
       out[i].size = it->second.size();
       if (published_buffers_ == 0) continue;
-      // Every published mock hands out buffer 0, which is the collision a real
-      // peer has too (each backend publishes exactly one buffer today).
       out[i].pages = {PageLocation{0, 0}};
       out[i].page_size = PageSize();
       if (include_descs) out[i].descs = AllBufferDescsLocked();

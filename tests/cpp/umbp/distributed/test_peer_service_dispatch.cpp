@@ -20,24 +20,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// PeerServiceServer tier dispatch (backend-agnostic refactor Phase 3).
-//
-// The peer service used to hold one typed PageBackend* and serve every RPC from
-// it.  It now holds a PeerPool*, which owns logical placement and dispatches to
-// the backend the policy picked.  These tests drive the real gRPC surface with
-// two MockBackends registered, so they assert the wire-visible contract rather
-// than the handlers' internals:
-//
-//   * a request routes to the backend registered for its tier, and a tier with
-//     no backend fails cleanly instead of hitting whichever one happens to be
-//     there
-//   * Commit / Abort carry NO backend selector on the wire, yet still reach the
-//     backend that handed the slot out — the peer tags backend_id into the opaque
-//     slot_id (this is what makes two backends numbering their slots from 1
-//     unambiguous)
-//   * a mixed-tier batch is grouped per backend but answered in request order
-//   * Resolve / Evict, which carry no tier either, walk the peer-local
-//     read-rank order and fan out respectively
+// Commit and abort carry only a slot ID. Its backend tag must distinguish overlapping slot numbers
+// across media.
 
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
@@ -59,10 +43,7 @@
 namespace mori::umbp {
 namespace {
 
-// Every medium is equivalent (Phase 4), so the registry walks them in dense
-// backend-id order, i.e. the order SetUp registers them — HBM before DRAM here.
-// The Resolve test depends only on that order being deterministic, not on it
-// meaning "faster".
+// Resolve follows backend registration order regardless of medium speed.
 constexpr TierType kFirstByTier = TierType::HBM;
 constexpr TierType kSecondByTier = TierType::DRAM;
 
@@ -299,12 +280,8 @@ TEST_F(PeerServiceDispatchTest, CommitOfAnUnknownSlotFails) {
   EXPECT_FALSE(Commit(0, "nope"));
 }
 
-// ---- Two live media share one buffer_index space ----------------------------
-//
-// buffer_index is BACKEND-local: every backend numbers its buffers from 0, and
-// every real backend publishes exactly one buffer, so on a peer with two live
-// media both claim index 0.  These tests pin the two wire surfaces where that
-// used to lose data.  Both fail without BufferMemoryDesc.backend_id.
+// Indices start at zero on each backend, so descriptors must distinguish buffers by both backend
+// ID and buffer index.
 
 TEST_F(PeerServiceDispatchTest, GetPeerInfoPublishesEveryBackendsBuffers) {
   // Distinct first descriptor byte per backend so we can tell whose is whose.
@@ -318,11 +295,8 @@ TEST_F(PeerServiceDispatchTest, GetPeerInfoPublishesEveryBackendsBuffers) {
   grpc::ClientContext ctx;
   ASSERT_TRUE(stub_->GetPeerInfo(&ctx, req, &resp).ok());
 
-  // Both media must be advertised.  The bootstrap wire used to carry one, and
-  // dropping the other was not merely incomplete: the reader caches by index
-  // and then asks the peer to omit descriptors it believes it holds, so the
-  // unadvertised medium's pages were read against the advertised medium's
-  // memory — a hit, with the wrong bytes.
+  // Readers can omit cached descriptors, so confusing the two buffers can silently return the
+  // wrong bytes.
   ASSERT_EQ(resp.buffer_descs_size(), 2);
 
   std::map<uint8_t, uint32_t> backend_id_by_tag;
@@ -726,20 +700,7 @@ TEST(PeerServiceNoRegistry, AnswersWithoutCrashing) {
   server.Stop();
 }
 
-// ---- One peer service owns a port -------------------------------------------
-//
-// gRPC enables SO_REUSEPORT by default for TCP servers on Linux, so before
-// PeerServiceServer::Start passed GRPC_ARG_ALLOW_REUSEPORT=0 a SECOND server
-// bound the same port successfully and the kernel split incoming connections
-// between the two.  A client dialing that address was then answered, some
-// fraction of the time, by a peer service with entirely different backends
-// registered — a wrong answer, not a connection error.
-//
-// That is a production hazard (two UMBP processes sharing a peer port silently
-// mis-serve each other's traffic) and it was also the cause of the umbp suite's
-// random cross-test flakiness: PeerServiceDispatchTest::SetUp picks a random
-// port in [20000,60000) and relies on Start() failing to detect a collision, so
-// with reuseport on it never retried and instead talked to the wrong server.
+// Disable SO_REUSEPORT so two peer services cannot silently split requests on a single address.
 TEST(PeerServicePortExclusivity, SecondServerCannotBindTheSamePort) {
   BackendRegistry registry_a;
   BackendRegistry registry_b;
