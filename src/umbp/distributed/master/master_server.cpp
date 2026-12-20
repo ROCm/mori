@@ -420,15 +420,15 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     }
 
     if (request_full_sync && metrics_ != nullptr) {
-      metrics_->addCounter("mori_umbp_heartbeat_seq_gap_total",
-                           "Heartbeats rejected due to seq gap (full sync requested)",
+      metrics_->addCounter(MORI_UMBP_METRIC_HEARTBEAT_SEQ_GAP_TOTAL,
+                           MORI_UMBP_METRIC_HEARTBEAT_SEQ_GAP_TOTAL_HELP,
                            {{"node", request->node_id()}});
     }
     size_t event_count = 0;
     for (const auto& bundle : bundles) event_count += bundle.events.size();
     if (metrics_ != nullptr && event_count > 0) {
-      metrics_->addCounter("mori_umbp_heartbeat_events_applied_total",
-                           "KvEvents applied to GlobalBlockIndex via heartbeat",
+      metrics_->addCounter(MORI_UMBP_METRIC_HEARTBEAT_EVENTS_APPLIED_TOTAL,
+                           MORI_UMBP_METRIC_HEARTBEAT_EVENTS_APPLIED_TOTAL_HELP,
                            {{"node", request->node_id()}}, static_cast<uint64_t>(event_count));
     }
     return grpc::Status::OK;

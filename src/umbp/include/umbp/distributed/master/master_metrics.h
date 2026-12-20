@@ -236,6 +236,16 @@
 #define MORI_UMBP_METRIC_CLIENT_REMOTE_GET_DROPPED_TOTAL_HELP \
   "Remote reads returned as misses because the copy could not be confirmed after the read"
 
+// --- Heartbeat / event-shipping counters (master-as-advisor) ----------------
+
+#define MORI_UMBP_METRIC_HEARTBEAT_EVENTS_APPLIED_TOTAL "mori_umbp_heartbeat_events_applied_total"
+#define MORI_UMBP_METRIC_HEARTBEAT_EVENTS_APPLIED_TOTAL_HELP \
+  "KvEvents applied to GlobalBlockIndex via heartbeat"
+
+#define MORI_UMBP_METRIC_HEARTBEAT_SEQ_GAP_TOTAL "mori_umbp_heartbeat_seq_gap_total"
+#define MORI_UMBP_METRIC_HEARTBEAT_SEQ_GAP_TOTAL_HELP \
+  "Heartbeats rejected due to seq gap (full sync requested)"
+
 // --- Per-client batch bandwidth histograms (reported by clients) -----------
 
 #define MORI_UMBP_METRIC_CLIENT_BATCH_PUT_BANDWIDTH "mori_umbp_client_batch_put_bandwidth_gibps"
