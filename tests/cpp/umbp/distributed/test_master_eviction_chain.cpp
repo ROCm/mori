@@ -19,21 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
-//
-// The master decides what to evict and the peer executes it, and until now the
-// two halves were only tested apart: test_master_evict_strategy covers victim
-// selection given candidates, and test_peer_pool covers PeerPool::Evict given
-// keys. Nothing joined them, so a break anywhere between "this tier is over its
-// watermark" and "the key moved to the tier below" was invisible.
-//
-// That gap is not hypothetical. offload_trigger=on_evict and promote_mode=move
-// both do their work inside PeerPool::Evict, whose only production caller is the
-// EvictKey handler the master drives. Measuring them under umbp_tier_bench --
-// which starts no EvictionManager -- reports zero offloads and no reclamation,
-// which reads exactly like the features being unimplemented.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -121,13 +106,12 @@ class PoolDispatcher final : public EvictKeyDispatcher {
       requests[i].key = victims[i].key;
       requests[i].tier = victims[i].tier;
     }
-    auto results = pool_->Evict(requests, PoolEvictMode::kReclaim);
+    pool_->Evict(requests, PoolEvictMode::kReclaim);
     std::lock_guard<std::mutex> lock(mutex_);
     ++rounds_;
-    for (size_t i = 0; i < victims.size(); ++i) {
-      dispatched_.push_back(victims[i].key);
-      victims_.push_back(victims[i]);
-      if (i < results.size()) freed_bytes_ += results[i].bytes_freed;
+    for (const auto& victim : victims) {
+      dispatched_.push_back(victim.key);
+      victims_.push_back(victim);
     }
     node_ids_.push_back(node_id);
   }
@@ -144,10 +128,6 @@ class PoolDispatcher final : public EvictKeyDispatcher {
     std::lock_guard<std::mutex> lock(mutex_);
     return rounds_;
   }
-  uint64_t FreedBytes() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return freed_bytes_;
-  }
   std::vector<std::string> NodeIds() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return node_ids_;
@@ -160,7 +140,6 @@ class PoolDispatcher final : public EvictKeyDispatcher {
   std::vector<EvictionVictim> victims_;
   std::vector<std::string> node_ids_;
   size_t rounds_ = 0;
-  uint64_t freed_bytes_ = 0;
 };
 
 void RegisterNode(InMemoryMasterMetadataStore* store, Clock::time_point now) {
