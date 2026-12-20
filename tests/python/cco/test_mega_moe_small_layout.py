@@ -467,14 +467,21 @@ def test_bucket_table(cap, layout):
     rows = C.TABLES[layout][1][cap]
     aiter_buckets = tuple(b for b in (1, 4, 8, 16, 32, 64, 128, 256, 512) if b <= cap)
     assert tuple(sorted(rows)) == aiter_buckets
-    # mori's extra buckets on bucket 128's build: EP8 cap 512's 176; EP4's 192, routed only; none for DSv4
+    # mori's extra buckets on bucket 128's build: EP8 cap 512's 176; EP4's 192, routed only; V4 Pro EP4 cap 512's
+    # 385 on bucket 512's, shared only
     extra = {}
     if layout == EP4:
         extra = {192: 128}
     elif m3 and cap == 512:
         extra = {176: 128}
     sh_extra = {} if layout == EP4 else extra
-    assert C._extra(cap, layout) == extra and C._extra(cap, layout, True) == sh_extra
+    if layout == V4P4 and cap == 512:
+        sh_extra = {385: 512}
+    assert (
+        C._extra(cap, layout, False) == extra
+        and C._extra(cap, layout, True) == sh_extra
+    )
+    assert C._extra(cap, layout) == {**extra, **sh_extra}
     assert C.buckets(cap, layout) == tuple(sorted({*aiter_buckets, *extra}))
     assert C.buckets(cap, layout, True) == tuple(sorted({*aiter_buckets, *sh_extra}))
     tuned = layout != V4P4
@@ -737,7 +744,7 @@ def test_default_coh():
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("cap", [256, 512])
 def test_prod_early_bound(cap, layout):
-    extra = C._extra(cap, layout)
+    extra = C._extra(cap, layout, False)
     # prod_early bit 4 gives every token of a launch its own producer CTA: num_dispatch_cu >= the bucket's largest T
     for b in C.buckets(cap, layout):
         kw = C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai", layout=layout)
@@ -761,6 +768,9 @@ def test_prod_early_bound(cap, layout):
         **(want[next(iter(extra))] if extra else {}),
     }
     assert C.max_tokens(cap, 128, layout, shared=True) == (151 if 176 in extra else 191)
+    if layout == V4P4 and cap == 512:
+        sh_tops = [C.max_tokens(cap, b, layout, shared=True) for b in (256, 385)]
+        assert sh_tops == [320, 448]
 
 
 def test_config_kwargs_are_kernel_kwargs():
@@ -883,3 +893,15 @@ def test_dsv4_shared_cap_rows():
         assert lay in DSV4
         for lo, hi in ranges:
             assert 1 <= lo <= hi <= min(C.caps(lay)), (lay, lo, hi)
+
+
+def test_shared_extra_buckets():
+    # a shared-only extra bucket runs its source's shared build: row, shared rows, front rows, dispatch tail
+    for lay, by_cap in C.SH_EXTRA_BUCKETS.items():
+        fr = C.front_rows(lay, 1, True)
+        for cap, extra in by_cap.items():
+            tail = C.dc_tail_rows(cap, lay, True)
+            for b, src in extra.items():
+                assert b not in C.buckets(cap, lay) and b in C.buckets(cap, lay, True)
+                assert _shared_bucket(cap, b, lay) == _shared_bucket(cap, src, lay)
+                assert fr.get(b) == fr.get(src) and tail.get(b) == tail.get(src)

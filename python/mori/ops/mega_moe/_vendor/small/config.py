@@ -5002,12 +5002,19 @@ EXTRA_BUCKETS = {
 }
 #: extra buckets the shared-expert mode does not take: EP4's 192 is for bucket 128's front_split, which shared drops
 SH_SKIP_EXTRA = {LAYOUT_EP4: (192,)}
+#: extra buckets of the shared-expert mode only (as EXTRA_BUCKETS; the bucket-keyed shared tables repeat the source's
+#: entries): V4 Pro EP4's 385 runs T 321-448 on bucket 512's build (T 321-383 -29..-34 us against bucket 256's)
+SH_EXTRA_BUCKETS = {LAYOUT_V4P4: {512: {385: 512}}}
 
 
-def _extra(cap: int, layout: tuple, shared: bool = False) -> dict:
+def _extra(cap: int, layout: tuple, shared: bool | None = None) -> dict:
+    """{bucket: source} of a capacity's extra buckets: the routed (False) or shared (True) mode's, None: either's."""
     extra = EXTRA_BUCKETS.get(tuple(layout), {}).get(cap, {})
     skip = SH_SKIP_EXTRA.get(tuple(layout), ()) if shared else ()
-    return {b: src for b, src in extra.items() if b not in skip}
+    extra = {b: src for b, src in extra.items() if b not in skip}
+    if shared is not False:
+        extra.update(SH_EXTRA_BUCKETS.get(tuple(layout), {}).get(cap, {}))
+    return extra
 
 
 def _row(cap: int, bucket: int, layout: tuple = LAYOUT) -> dict:
@@ -5024,7 +5031,7 @@ def caps(layout: tuple = LAYOUT) -> tuple:
 
 
 def _rows(cap: int, layout: tuple = LAYOUT) -> dict:
-    keys = sorted({*TABLES[tuple(layout)][1][cap], *_extra(cap, layout)})
+    keys = sorted({*TABLES[tuple(layout)][1][cap], *_extra(cap, layout, False)})
     return {b: _row(cap, b, layout) for b in keys}
 
 
@@ -5045,7 +5052,7 @@ DC_TAIL = {
     (LAYOUT_EP4, False): {512: {256: 2, 512: 2}},
     (LAYOUT_V41F4, False): {512: {256: 2, 512: 2}},
     (LAYOUT_V4P4, False): {512: {256: 2, 512: 3}},
-    (LAYOUT_V4P4, True): {512: {512: 3}},
+    (LAYOUT_V4P4, True): {512: {385: 3, 512: 3}},
 }
 #: MM_RET_MERGE on the small path (BF16 rows): {(layout, shared): {cap: T}}, the smallest max_tokens of a call that
 #: merges when MM_RET_MERGE_MIN does not set it; a layout or capacity not listed merges only from MM_RET_MERGE_MIN.
@@ -5274,6 +5281,7 @@ SH_FRONT_ROWS = {
         8: dict(g2_steal=False),
         **{b: dict(pg_touch=17) for b in (16, 32, 64)},
         **{b: dict(pg_touch=17, g2_steal=False) for b in (128, 256)},
+        385: FRONT_ROWS[LAYOUT_V4P4][512],
     },
     LAYOUT_V4P8: {
         4: dict(sh_wcm=515),
@@ -5510,7 +5518,7 @@ SH_CAP_KWARGS = {
             (1, 4, 8, 16, 32, 64, 128, 256), {256: _SH_DCU160, 512: _SH_DCU160}
         )
     },
-    LAYOUT_V4P4: {512: _sh_rows((1, 4, 512), {512: _SH_DCU160})},
+    LAYOUT_V4P4: {512: _sh_rows((1, 4, 385, 512), {385: _SH_DCU160, 512: _SH_DCU160})},
 }
 for _lay, _caps in SH_CAP_KWARGS.items():
     for _cap, _sh in _caps.items():

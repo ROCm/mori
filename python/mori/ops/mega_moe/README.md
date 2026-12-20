@@ -436,6 +436,14 @@ with no host work. The weights are the same `MegaMoeWeights`.
   (`EXTRA_BUCKETS`): EP8 176 at capacity 512 (T 152-215) and EP4 192 at
   capacities 256 and 512 (T 160-223). Each bucket compiles at its first use,
   in seconds.
+  In shared-expert mode V4 Pro EP4 adds 385 at capacity 512
+  (`SH_EXTRA_BUCKETS`) on bucket 512's kernel: T 321-383 leave bucket 256,
+  whose kernel takes about 40 us more from T 321 on, and T 384-448 run
+  bucket 512's kernel as before. Fused, chain 8, a / new / a2 / new2 on both
+  halves of the node: T 321-383 -29.3..-30.8 us warm, -32.0..-34.2 cold;
+  with `MM_SPLIT=1` T 321 / 324 -31 / -32, and the split calls of T 336-383
+  level. Against aiter `MegaMoEV2` (routed + V4 Pro's dense shared expert):
+  0.95-0.96 at T 321-383, warm and cold (1.00 before).
 - **Decode communication (`MORI_MM_DECODE_COMM=engine`, alike on every rank;
   ranks that differ raise at construction, naming it).** With it the op's
   first device communicator asks four SDMA queues a peer. In the buckets of
@@ -668,10 +676,11 @@ with no host work. The weights are the same `MegaMoeWeights`.
   settings keep the math, so the outputs are bit-identical to aiter's small
   route at the same capacity. V4 Pro EP4 is not an aiter fused layout: its
   rows are aiter's untuned base rows. Buckets 1-256, and 512 at capacity 512;
-  no extra buckets. aiter's V4.1 Flash EP8 capacity-512 rows set
-  `comb_flag_first` in buckets 256 and 512 only: with double-buffered
-  counters it only orders a rank's own last-workgroup steps, so it may differ
-  per bucket (`RANK_LOCAL_KWARGS`). Combine rows: bf16 at the default
+  one extra bucket: V4 Pro EP4's 385 in shared-expert mode (above). aiter's
+  V4.1 Flash EP8 capacity-512 rows set `comb_flag_first` in buckets 256 and
+  512 only: with double-buffered counters it only orders a rank's own
+  last-workgroup steps, so it may differ per bucket (`RANK_LOCAL_KWARGS`).
+  Combine rows: bf16 at the default
   `comb_rows="bf16"` (`bf16_rows_always` on every bucket, as aiter's
   `combine_wire="bf16"`). With `comb_rows="fp8"` they follow aiter's rule: a
   rank whose experts get `512 * (topk + 1)` routed rows or more in a call
