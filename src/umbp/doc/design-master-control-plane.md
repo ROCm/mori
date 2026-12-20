@@ -321,63 +321,25 @@ Membership ledger + heartbeat ingestion.
 | `reaper_interval` | 5 s |
 | `max_missed_heartbeats` | 3 |
 
-### 4.2 GlobalBlockIndex  (`include/umbp/distributed/master/global_block_index.h`)
+### 4.2 GlobalBlockIndex
 
-A `std::unordered_map<key, BlockEntry>` projection, mutated **only** by
-heartbeat ingestion.
+`InMemoryMasterMetadataStore` implements the block index as a set of
+shards. Each key has a list of locations and two atomic timestamps for
+lease expiry and last access.
 
-```cpp
-struct BlockEntry {
-  std::vector<Location> locations;     // dedup key = (node_id, tier)
-  BlockMetrics metrics;                // created_at, ...
-  std::atomic<int64_t> lease_expiry_rep{0};
-  std::atomic<int64_t> last_accessed_rep{0};
-  std::atomic<uint64_t> atomic_access_count{0};
-  // GrantLease, IsLeased, RecordAccessAtomic, GetLastAccessed
-};
-```
-
-The index is **additive over `(key, node, tier)`**. A location's dedup
-key is `(node_id, tier)`, so the same key on the same node can carry a
-DRAM (or HBM) location and an SSD location side by side, as two
-independent `Location` entries. This is what lets a key remain
-discoverable on SSD after its DRAM copy is gone, and is the only
-master-side support the SSD cold tier needs — ADD/REMOVE/exists/route
-all fall out of the per-tier bookkeeping.
-
-Mutators:
-
-- `ApplyEvents(node_id, events[])` — apply a peer's batch.
-  - **ADD** inserts a `(node_id, tier)` location with the event's
-    `size`. A duplicate ADD for an existing `(node_id, tier)` is an
-    idempotent no-op (the existing location is kept and a warning is
-    logged); it does not overwrite the stored size.
-  - **REMOVE** drops only the location matching `(key, node_id, tier)`.
-    Removing the DRAM copy leaves the SSD copy (and vice versa)
-    untouched; REMOVE for an unknown `(key, node_id, tier)` is a silent
-    no-op. The key's entry is erased only once its last location is
-    gone.
-- `ReplaceNodeLocations(node_id, adds[])` — drop every prior location
-  for `node_id` and reseed from `adds` (which may mix DRAM/HBM and SSD
-  ADDs). Used on full-sync.
-- `RecordAccess(key)` / `GrantLease(key, duration)` — under the shared
-  lock; both `last_accessed_rep` and `lease_expiry_rep` are atomic
-  reps, so neither needs an exclusive lock.
-
-Queries:
-
-- `Lookup(key)` / `BatchLookupExists(keys[])` / `GetMetrics(key)`.
-  `BatchLookupExists` returns `true` as long as the key has **any**
-  location, so a key that lives only on SSD still reports as resident —
-  hicache will prefetch it.
-- `BatchLookupForRouteGet(keys[], exclude_nodes, lease_duration)` —
-  returns **all** tiers' locations per key (so RouteGet sees SSD
-  replicas), and on a non-empty result bumps `RecordAccess` + grants a
-  lease, under one shared lock.
-- `FindEvictionCandidates(overloaded_node_tiers)` — returns
-  `EvictionCandidate{key, location, last_accessed_at, size}` rows for
-  the given `(node_id, tier)` set. Skips entries with active leases.
-  Only DRAM/HBM `(node, tier)` pairs are ever passed in (see §4.5).
+- An incremental ADD identifies a location by `(node_id, tier, logical_tier)`.
+  Duplicate ADDs keep the original size. REMOVE drops only the matching
+  location and deletes the key when its last location disappears.
+- A full sync replaces one node's locations in each shard. Replicas
+  on other nodes survive.
+- `LookupBlock` and `BatchExistsBlock` leave both timestamps unchanged.
+  A key with only an SSD copy still counts as resident.
+- `BatchLookupBlockForRouteGet` filters out excluded nodes under the
+  shard's shared lock. Only keys with a remaining location receive a
+  lease and a new last-access timestamp. `RecordLocalReads` updates
+  recency for reads served locally without granting a lease.
+- `EnumerateEvictionCandidates` skips leased keys. When LRU ordering is
+  requested, it sorts each node and tier by last access time.
 
 ### 4.3 ExternalKvBlockIndex  (`external_kv_block_index.h`)
 
@@ -528,10 +490,10 @@ Master-facing service. Sources of truth are the proto file and the
 | `RegisterClient(RegisterClientRequest)` | Membership announce. Carries `peer_address`, packed `engine_desc`, optional `tags`, and per-tier `tier_capacities` — **SSD capacity rides here as `TierCapacity{tier=TIER_SSD}`**, there is no separate `ssd_store_capacities` field. Response includes recommended heartbeat interval and the initial `ack_seq`. |
 | `UnregisterClient(UnregisterClientRequest)` | Graceful shutdown. |
 | `Heartbeat(HeartbeatRequest)` | The authoritative update channel. Carries `tier_capacities` (ground truth, including SSD) and `bundles[]` — seq-numbered `EventBundle`s of `KvEvent`s since the last ack, with DRAM/HBM and SSD events merged into one bundle under one monotonic seq. `is_full_sync` flips the request into a complete owned-key set replay; `delta_seq_baseline` carries the cursor for that replay. Response has `acked_seq` and `request_full_sync` for gap recovery. |
-| `RouteGet(RouteGetRequest)` | Pick a replica. Read-only against `GlobalBlockIndex`. |
+| `RouteGet(RouteGetRequest)` | Pick a replica. A successful lookup refreshes the key's recency and grants a lease. |
 | `RoutePut(RoutePutRequest)` | Pick a target node + tier. Read-only against `ClientRegistry`. |
 | `BatchRouteGet`/`BatchRoutePut` | Parallel-key variants. `BatchRoutePut` also performs **master-side Put dedup**: any key already present in `GlobalBlockIndex` is returned with `already_exists=true` (and no node selection) so the caller can skip the Put entirely — primary defense against re-uploading the same kv-cache from multiple ranks (sglang DP-attention). Peer's `AllocateSlot` carries a key field and applies the same dedup as a defensive layer against master-index lag. |
-| `BatchLookup(BatchLookupRequest)` | Read-only batched existence probe. Goes straight to `GlobalBlockIndex::BatchLookupExists` — no `RecordAccess`, no `GrantLease`, no per-node RouteGet counters. Used by `PoolClient::Exists` / `BatchExists` for the sglang probe path where the caller only wants to know "is the key resident?" and is not about to RDMA-read it. |
+| `BatchLookup(BatchLookupRequest)` | Probe key residency with `BatchExistsBlock`. Leaves leases, eviction order and per-node RouteGet counters unchanged. |
 | `ReportExternalKvBlocks`/`RevokeExternalKvBlocks`/`MatchExternalKv` | External (unmanaged) cache index. |
 | `ReportMetrics(ReportMetricsRequest)` | Client-side counters/gauges/histograms forwarded to master's Prometheus exposition. |
 
@@ -925,7 +887,7 @@ the defaults; see `runtime-env-vars.md` for the full list.
 
 | Object | Mutex | Notes |
 |---|---|---|
-| `GlobalBlockIndex::entries_` | `shared_mutex` | `ApplyEvents` / `ReplaceNodeLocations` exclusive; `Lookup` / `BatchLookupExists` / `GetMetrics` shared. `RecordAccess` and `GrantLease` use `std::atomic` reps under shared lock. |
+| `InMemoryMasterMetadataStore::Shard::entries` | `shared_mutex` | Location changes take the shard lock exclusively. RouteGet updates the atomic lease and recency timestamps under a shared lock. |
 | `ExternalKvBlockIndex::entries_` | `shared_mutex` | `Register`/`Unregister`/`UnregisterByNode` exclusive; `Match` / `GetKvCount` shared. |
 | `ClientRegistry::clients_` | `shared_mutex` | `RegisterClient`/`Heartbeat`/`UnregisterClient`/reaper exclusive; `IsClientAlive`/`ClientCount`/`GetAliveClients` shared. |
 | `PeerDramAllocator` | `std::mutex` | One coarse mutex over `pending_` / `owned_` / `read_lease_until_` / `pending_events_`. Page bitmaps live under it too — fine-grained pages are not split out. |

@@ -120,10 +120,8 @@ class MasterClient : public MetricSink {
                              const std::unordered_set<std::string>& exclude_nodes,
                              std::vector<std::optional<RouteGetResult>>* out);
 
-  // Read-only batched existence probe.  out[i] mirrors keys[i].  No
-  // access-count / lease side effects on master, no per-node RouteGet
-  // counters — use this instead of BatchRouteGet when the caller only
-  // wants to know "is the key resident?" and is not about to RDMA-read.
+  // out[i] reports whether keys[i] is resident. This probe leaves leases,
+  // eviction order and per-node RouteGet counters unchanged.
   grpc::Status BatchLookup(const std::vector<std::string>& keys, std::vector<bool>* out);
 
   // --- Peer-driven eviction ---

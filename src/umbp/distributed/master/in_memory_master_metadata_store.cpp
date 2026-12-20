@@ -99,13 +99,7 @@ size_t InMemoryMasterMetadataStore::ApplyAddOrRemoveLocked(
     std::chrono::system_clock::time_point now) {
   if (ev.kind == KvEvent::Kind::ADD) {
     auto& entry = shard.entries[ev.key];
-    if (entry.locations.empty()) {
-      entry.metrics.created_at = now;
-      entry.metrics.last_accessed_at = now;
-      entry.metrics.access_count = 0;
-      entry.last_accessed_rep.store(now.time_since_epoch().count(), std::memory_order_release);
-      entry.atomic_access_count.store(0, std::memory_order_relaxed);
-    }
+    if (entry.locations.empty()) entry.RecordAccessAtomic(now);
     auto [loc, inserted] = FindOrInsertLocation(entry.locations, node_id, ev.tier, ev.logical_tier);
     // Idempotent; must run on duplicate ADDs too.
     shard.node_to_keys[node_id].insert(ev.key);
@@ -215,13 +209,7 @@ void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
 
     for (const KvEvent* ev : adds_by_shard[si]) {
       auto& entry = sh.entries[ev->key];
-      if (entry.locations.empty()) {
-        entry.metrics.created_at = now;
-        entry.metrics.last_accessed_at = now;
-        entry.metrics.access_count = 0;
-        entry.last_accessed_rep.store(now.time_since_epoch().count(), std::memory_order_release);
-        entry.atomic_access_count.store(0, std::memory_order_relaxed);
-      }
+      if (entry.locations.empty()) entry.RecordAccessAtomic(now);
       auto [loc, inserted] =
           FindOrInsertLocation(entry.locations, node_id, ev->tier, ev->logical_tier);
       (void)inserted;

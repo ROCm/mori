@@ -534,12 +534,7 @@ class PageBackend : public MediumBackend {
 
   // Migration pins (AcquireMigrationRead): the pages stay until the
   // migration releases them.  The key stays an eviction candidate.
-  struct PinState {
-    uint64_t token = 0;
-    std::chrono::steady_clock::time_point acquired_at;  // for long-running warning only
-  };
-  std::unordered_map<std::string, PinState> pins_;
-  uint64_t next_pin_token_ = 1;
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point> pins_;
 
   std::vector<DeferredFree> deferred_frees_;
 
