@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: MIT
+"""Graph-safe scatter into a bounded engine arena. No native queue addresses."""
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _copy(src, dst, pairs, size, fault, stride):
+    count = tl.where(tl.load(fault) == 0, tl.load(size), 0)
+    for i in range(tl.program_id(0), count, tl.num_programs(0)):
+        page = tl.load(pairs + i * 2).to(tl.int64)
+        slot = tl.load(pairs + i * 2 + 1).to(tl.int64)
+        offset = page * stride
+        x = tl.arange(0, 4096)
+        a = (src + offset).to(tl.pointer_type(tl.int32))
+        b = (dst + slot * 16384).to(tl.pointer_type(tl.int32))
+        tl.store(b + x, tl.load(a + x))
+
+
+@triton.jit
+def _copy_tiles(
+    src, dst, pairs, size, fault, stride, capacity, pages, slots, CHECK: tl.constexpr
+):
+    # One wave per workgroup. Split the transfer, not the logical page.
+    count = tl.where(tl.load(fault) == 0, tl.load(size), 0)
+    if CHECK:
+        invalid = (count < 0) | (count > capacity)
+        if invalid:
+            tl.atomic_or(fault, 8)
+        count = tl.where(invalid, 0, count)
+    for job in range(tl.program_id(0), count * 4, tl.num_programs(0)):
+        i = job // 4
+        page = tl.load(pairs + i * 2).to(tl.int64)
+        slot = tl.load(pairs + i * 2 + 1).to(tl.int64)
+        x = tl.arange(0, 1024) + (job % 4) * 1024
+        a = (src + page * stride).to(tl.pointer_type(tl.int32))
+        b = (dst + slot * 16384).to(tl.pointer_type(tl.int32))
+        if CHECK:
+            if (page > 0) & (page < pages) & (slot > 0) & (slot < slots):
+                tl.store(b + x, tl.load(a + x))
+            else:
+                tl.atomic_or(fault, 8)
+        else:
+            tl.store(b + x, tl.load(a + x))
+
+
+@triton.jit
+def _check(pairs, count, error, pages, slots, capacity):
+    i = tl.program_id(0) * 128 + tl.arange(0, 128)
+    n = tl.load(count)
+    mask = (i < n) & (i < capacity)
+    p = tl.load(pairs + i * 2, mask, other=1)
+    s = tl.load(pairs + i * 2 + 1, mask, other=1)
+    bad = (p <= 0) | (p >= pages) | (s <= 0) | (s >= slots)
+    if (n < 0) | (n > capacity) | (tl.max(bad.to(tl.int32), 0) != 0):
+        tl.atomic_or(error, 8)
+
+
+class MappedPages:
+    """Graph enqueue interface over the caller's registered 16 KiB pages.
+
+    The producer must order the history writes and give each copy a unique
+    nonzero destination. Keep buffers disjoint and alive through graph teardown.
+    finish() pairs host submissions. It never waits on the CPU. Record a GPU
+    event after issue and join before consuming on a different stream.
+    A device fault invalidates the entire step, even after a partial write.
+    """
+
+    def __init__(self, source, *, max_ctas=None, tile_kib=16, max_requests=None):
+        if max_ctas is not None and (type(max_ctas) is not int or max_ctas < 1):
+            raise ValueError("invalid copy grid")
+        if max_requests is not None and (
+            type(max_requests) is not int or not 0 < max_requests <= ((1 << 31) - 1) // 4
+        ):
+            raise ValueError("invalid request capacity")
+        self.max_requests = max_requests
+        self.max_ctas = max_ctas
+        self.fused_check = False
+        if tile_kib not in (4, 16) or (tile_kib == 4 and max_ctas is None):
+            raise ValueError("4 KiB DRAM transfers require a bounded copy grid")
+        self.tile_kib = tile_kib
+        if (
+            source.ndim != 3
+            or len(source) < 2
+            or tuple(source.shape[1:]) != (64, 256)
+            or source.element_size() != 1
+            or not source.is_cuda
+            or source.stride()[1:] != (256, 1)
+            or source.stride(0) < 16384
+            or source.stride(0) % 4
+            or source.data_ptr() % 4
+        ):
+            raise ValueError("expected aligned mapped pages")
+        self.source = source.view(torch.uint8)
+        self.pending = None
+
+    def observe_tail(self, tail):
+        # Live views of DRAM need no publication bookkeeping.
+        pass
+
+    def _validate(self, out, pairs, size, error):
+        if (
+            self.pending is not None
+            or self.source is None
+            or any(
+                t.device != self.source.device or not t.is_contiguous()
+                for t in (pairs, size, error, out)
+            )
+            or any(t.dtype != torch.int32 for t in (pairs, size, error))
+            or size.numel() != 1
+            or error.numel() != 1
+            or pairs.ndim != 2
+            or pairs.shape[1] != 2
+            or not len(pairs)
+            or (self.max_requests is not None and len(pairs) > self.max_requests)
+            or len(pairs) > ((1 << 31) - 1) // 4
+            or out.ndim != 3
+            or len(out) < 2
+            or out.dtype != torch.uint8
+            or out.data_ptr() % 4
+            or tuple(out.shape[1:]) != (64, 256)
+        ):
+            raise ValueError("invalid or overlapping refill")
+        if not (self.tile_kib == 4 and self.fused_check):
+            _check[(triton.cdiv(len(pairs), 128),)](
+                pairs, size, error, len(self.source), len(out), len(pairs)
+            )
+
+    def issue(self, out, pairs, size, error, versions):
+        self._validate(out, pairs, size, error)
+        if self.tile_kib == 4:
+            _copy_tiles[(min(4 * len(pairs), self.max_ctas),)](
+                self.source,
+                out,
+                pairs,
+                size,
+                error,
+                self.source.stride(0),
+                len(pairs),
+                len(self.source),
+                len(out),
+                self.fused_check,
+                num_warps=1,
+            )
+        else:
+            _copy[(min(len(pairs), self.max_ctas or len(pairs)),)](
+                self.source, out, pairs, size, error, self.source.stride(0)
+            )
+        self.pending = object()
+        return self.pending
+
+    def finish(self, ticket):
+        if ticket is None or ticket is not self.pending:
+            raise RuntimeError("foreign or stale ticket")
+        self.pending = None
+
+    def close(self):
+        if self.pending is not None:
+            raise RuntimeError("finish before releasing pages")
+        self.source = None
+
+
+def open_refill(source, *, backend, rank, layer, max_requests, options=None):
+    """Worker startup only. max_requests counts 16 KiB destination pages."""
+    opts = dict(options or {})
+    if type(max_requests) is not int or max_requests < 1:
+        raise ValueError("invalid request capacity")
+    if backend == "dram":
+        return MappedPages(source, max_requests=max_requests, **opts)
+    raise ValueError("this transport supports mapped DRAM only")
