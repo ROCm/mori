@@ -261,36 +261,6 @@ def _uniform_i64(x):
     return fx.Int64(rocdl.readfirstlane(T.i64, fx.Int64(x).ir_value()))
 
 
-@dataclass(frozen=True)
-class CommSpec:
-    """Compile-time description of the fused SDMA comm workgroups.
-
-    ``comm_wgs`` workgroups of 4 waves each; one wave per peer needs
-    ``comm_wgs * 4 >= npes``. ``queues`` is the SDMA channels reserved per
-    (src, dst) pair; peer ``p`` uses channel ``p % queues`` for everything it
-    sends, so a chunk is never split across channels -- splitting measured
-    slower, and on this topology KFD recommends one engine per peer link
-    anyway, which makes extra channels pure overhead.
-    """
-
-    layout: ArenaLayout
-    rank: int
-    queues: int
-    chunk_tiles: int
-    comm_wgs: int = 1
-    #: How a sender tells a peer its rows have landed; see
-    #: ``sdma_finish_peer``. "remote" needs the signal to ride
-    #: the channel the data went out on, which ``queues`` already guarantees.
-    signal_mode: str = "remote"
-    #: Rows past the end of S go to the origin rank's ``comb_inp`` (fp8 rows,
-    #: aiter's P2P layout) instead of being dropped; needs the fields below.
-    p2p_fallback: bool = False
-    topk: int = 0
-    max_tok: int = 0
-    #: Bytes of one rank's ``comb_inp``: the bound of the direct stores.
-    comb_bytes: int = 0
-
-
 def build_combine(
     *,
     layout,
@@ -764,21 +734,3 @@ def build_combine(
             grid=(i32_nblocks, 1, 1), block=(BLOCK, 1, 1), stream=stream)
 
     return launch
-
-
-def _torch_view(ptr, nbytes, dtype):
-    import torch
-
-    class _View:
-        def __init__(self):
-            self.__cuda_array_interface__ = {
-                "data": (int(ptr), False),
-                "shape": (int(nbytes),),
-                "strides": None,
-                "typestr": "|u1",
-                "version": 3,
-            }
-
-    return torch.as_tensor(_View(), device=f"cuda:{torch.cuda.current_device()}").view(
-        dtype
-    )

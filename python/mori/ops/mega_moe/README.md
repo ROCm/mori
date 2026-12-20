@@ -28,7 +28,7 @@ rewritten and compile options added (`swiglu_alpha`, `coh`, W2 as launch
 arguments, and the settings under Small calls, which `config.py` turns on).
 Each copy carries the upstream license notice.
 
-## Usage
+## User guide
 
 ```python
 from mori.cco import Communicator, UniqueId
@@ -44,6 +44,11 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
             out = op(x, topk_weights, topk_ids, expert_weights=w)  # bf16 [T, H]; aliases the op's buffer
 ```
 
+The package exports `MegaMoeOp`, `MegaMoeWeights`, `MegaMoeSharedWeights`, `preshuffle_weights` and
+`preshuffle_shared_weights`.
+
+### Weights
+
 - `preshuffle_weights(w1, w1_scale, w2, w2_scale)` returns a `MegaMoeWeights`
   (this rank's experts of one layer). `w1`: `[E/world, 2*I, H/2]`, rows
   `[gate | up]`. `w2`: `[E/world, H, I/2]`. Both are MX fp4 with e8m0 scales,
@@ -54,138 +59,115 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
   `MegaMoeWeights.from_aiter(w1, w1_scale, w2, w2_scale)`, which checks the
   shapes.
 - Weights are bound at construction (`expert_weights=`) or passed per call
-  (`op(..., expert_weights=w)`), so one instance (two windows, three with the small
-  path; two device communicators; the decode tail adds one of each) can serve
-  every MoE layer of a shape. In a given call every rank passes the same layer's
-  weights; a mismatch is not detected and gives wrong output.
+  (`op(..., expert_weights=w)`), so one instance can serve every MoE layer of a
+  shape. In a given call every rank passes the same layer's weights; a mismatch
+  is not detected and gives wrong output.
+- The shared expert in the launch (`shared_inter=`): `preshuffle_shared_weights(ws1, ws1_scale, ws2, ws2_scale)`
+  passed as `preshuffle_weights(..., shared=)` ([Small calls](#small-calls), Shared expert).
 - Ids are physical expert slots: rank `r` owns experts
   `[r * E/world, (r+1) * E/world)` and its `MegaMoeWeights` hold exactly
   those, in order. With EPLB or redundant experts, map logical ids to physical
   slots before the call; `experts` is the physical count (at most 128 per
   rank, whose W1, `experts / world * inter * hidden` bytes, stays under
   2 GiB).
+
+### Constructor
+
+`MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max, ...)`; every rank constructs it with the same arguments.
+
+| kwarg | default | meaning |
+|---|---|---|
+| `experts`, `topk`, `hidden`, `inter` | | the layer's shape: `experts` divides over the ranks (at most 128 a rank), `topk` 1-16, `hidden` and `inter` multiples of 256 |
+| `m_max` | | the most tokens a rank passes in one call, a power of two up to 32768; the windows are sized for it |
+| `expert_weights` | `None` | weights bound to the instance; `None`: every call passes its layer's |
+| `swiglu_limit` | `None` | `L > 0`: `silu(min(gate, L)) * clamp(up, -L, L)`, as in DeepSeek-V4; `None`: plain SwiGLU. Compiled into the kernels, so it belongs to the instance |
+| `act` | `"silu"` | `"swigluoai"` (MiniMax M3 / M3.1, with `swiglu_alpha=1.702` and `swiglu_limit=7.0`): `g * sigmoid(alpha * g) * (u + 1)` with `g = min(gate, L)`, `u = clamp(up, -L, L)`, as aiter's `MegaMoEV2` `act="swigluoai"`; needs a `swiglu_limit` |
+| `swiglu_alpha` | 1.702 | the `alpha` of `"swigluoai"` |
+| `send_slack` | 4.0 | the return send buffer holds this many times `m_max * topk` rows; rows past it take a slower path (CU stores) |
+| `small` | auto | the small path's capacity a rank: auto, `0` (off), `256`, `512` ([Small calls](#small-calls)) |
+| `shared_inter` | `None` | `inter`: the call also computes the layer's shared expert (small path only) |
+| `comb_rows` | `"bf16"` | the return rows: `"bf16"`, or `"fp8"` (1x32 MX fp8) ([Combine rows](#combine-rows)) |
+| `front_rows` | 1 | bit 0: config `FRONT_ROWS` / `SH_FRONT_ROWS` on the small path's bucket rows, bit for bit the outputs without them ([Small calls](#small-calls)) |
+| `ret_merge` | 0 | R in 2..4: a token's first R rows bound for one rank return as one row; changes the rounding ([Return merge](#return-merge-mm_ret_merge-opt-in)) |
+| `split_calls` | `False` | split decode calls ([Small calls](#small-calls), Split calls) |
+
+The last five have an environment variable (next section). A variable that is set wins over the kwarg; an unset or
+empty one leaves the kwarg, and the kwarg `None` (not passed) the default.
+
+### Switches
+
+Every environment variable the op reads (`options.py` holds the same table). The op reads them once, at construction
+(`window_bytes_for` / `vmm_bytes_for`: when called). "alike": the value must be the same on every rank; the
+constructor exchanges these values and raises `ValueError` on every rank, naming the ones that differ. "voted": a rank
+that cannot run the decode communication turns it off on every rank. Kinds: production (a deployment setting),
+tuning (A/B and measurement; the defaults are the measured best), test (diagnostics).
+
+| variable | kwarg | kind | alike | default | meaning |
+|---|---|---|---|---|---|
+| `MM_SMALL` | `small` | production | yes | auto | small-path capacity a rank: `auto`, `0` (off), `256`, `512` |
+| `MM_COMB_ROWS` | `comb_rows` | production | yes | `bf16` | return rows: `bf16` or `fp8` |
+| `MM_FRONT` | `front_rows` | production | yes | 1 | bit 0: config `FRONT_ROWS` (shared mode: and `SH_FRONT_ROWS`) |
+| `MM_RET_MERGE` | `ret_merge` | production | yes | 0 | R in 2..4: the return merge (changes the rounding) |
+| `MM_SPLIT` | `split_calls` | production | yes | 0 | 1: split decode calls |
+| `MORI_MM_DECODE_COMM` | | production | yes | off | `engine`: the small path's SDMA dispatch tail (config `DC_TAIL`) |
+| `MORI_MM_DC_VF` | | production | voted | 0 | 1: the decode communication on an SR-IOV VF too |
+| `MM_PASS_MAX` | | tuning | yes | 32768 | at most this many tokens a pass (a power of two) |
+| `MM_B16_SEND` | | tuning | yes | 1.5 | bf16 rows: a pass is halved until the return send buffer holds this many times its rows |
+| `MM_RET_MERGE_MIN` | | tuning | yes | 0 | the merge only from this `max_tokens` (0: big path from 0, small path config `SMALL_MERGE_MIN`) |
+| `MM_RET_MERGE_MAX` | | tuning | yes | 0 | the merge only up to this `max_tokens` (0: no bound) |
+| `MM_SPLIT_MIN` | | tuning | yes | config | the smallest `max_tokens` that splits (config `SPLIT_MIN`) |
+| `MM_SPLIT_PACK` | | tuning | yes | config | `1` / `0`: every split call / none sends a peer only its tokens' rows (config `SPLIT_PACK`) |
+| `MM_SPLIT_GATE` | | tuning | no | 1 | 0: split calls post their copies after the rows |
+| `MM_SPLIT_ADD` | | tuning | no | 1 | 0: the op adds `shared_dense`'s rows after the compute kernel |
+| `MM_SPLIT_CTAS` | | tuning | no | 64 | workgroups of the split dispatch kernel |
+| `MM_FX` | | tuning | yes | 1279 | big path: the fixed-cost bits ([How it works](#how-it-works)) |
+| `MM_RULE` | | tuning | yes | by layout | big path: bit 1 the wide GEMM2 items and grid layout, bit 2 the streamed weights ([DeepSeek V4](#deepseek-v4)) |
+| `MM_SILU_RCP` | | tuning | no | 0 | 1: GEMM1's SiLU with a reciprocal (`act="silu"`, 1 ulp); 2: in every build |
+| `MM_SPLIT_STAMPS` | | test | no | 0 | 1: split calls record both kernels' clocks (`SmallPath.split_stamps`) |
+
+The decode communication and split calls also need mori's `MORI_ENABLE_SDMA=1` and
+`MORI_SDMA_ALIGN_DEVICE_DOORBELL=1`, and SDMA queues: the op's first device communicator asks four a peer when
+`MORI_MM_DECODE_COMM=engine` or `MM_SPLIT=1`.
+
+### Call
+
+`op(x, topk_weights, topk_ids, *, expert_weights=None, out=None, stream=None, max_tokens=None, shared_dense=None)`
+
 - `x`: bf16 `[T, H]`. `topk_weights`: fp32 `[T, K]`. `topk_ids`: int32
   `[T, K]`, global expert ids. The argument order is aiter's
-  `MegaMoEV2.forward(x, wts, topk_ids)`. All on the op's device, which must be
+  `MegaMoEV2.forward(x, wts, topk_ids)`. All contiguous, on the op's device, which must be
   the current device.
 - `topk_ids == -1` is no expert: the slot adds nothing (a token of only `-1`
   gets zeros). Ids `>= experts` are undefined. There is no
   `routed_scaling_factor`: fold it into `topk_weights`.
-- `swiglu_limit=L > 0` gives `silu(min(gate, L)) * clamp(up, -L, L)`, as in
-  DeepSeek-V4; `None` (the default) is plain SwiGLU. The limit is compiled into
-  the kernels, so it belongs to the instance.
-- `act="swigluoai"` (MiniMax M3 / M3.1, with `swiglu_alpha=1.702` and
-  `swiglu_limit=7.0`) gives `g * sigmoid(alpha * g) * (u + 1)` with
-  `g = min(gate, L)`, `u = clamp(up, -L, L)`, as aiter's `MegaMoEV2`
-  `act="swigluoai"`. It needs a `swiglu_limit`. The default is `act="silu"`.
-- `m_max` must be a power of two. Every rank calls the op the same number of
-  times. The token count may differ per rank and between calls (0 to
-  `m_max`): a rank with no tokens still calls, with `T = 0`, because the call
-  is collective. There is no padding.
-- A pass of the kernel holds as many tokens per rank as GEMM1's LDS tile
-  table and the 2 GiB of a 32-bit buffer offset allow (M3: 16384 at EP8 and
-  EP4; with fp8 rows 32768 at EP4). Past that, a call runs as `n = ceil(max_tokens / pass)` passes of
-  `ceil(max_tokens / n)` rows, one after the other on the stream (`m_max`
-  without `max_tokens`: then every call runs `n` passes, so pass the hint).
-  Two passes cost the same as two calls of half the tokens (M3 EP8, fp8 rows, T 20000
-  to 32768, both orders, outputs bit for bit equal). `MM_PASS_MAX=N` (alike on
-  every rank) caps a pass at N tokens: M3 at EP4 with fp8 rows, 16384 against one 32768
-  pass is 0.4-0.9 % faster at T 8192, 16384 and 32768 and 0-1.3 % slower at
-  24576 (both orders).
-- At 4 ranks, in calls of 2048 or more tokens per rank:
-  - The last 96 of 256 workgroups run no GEMM1 tile. They start GEMM2 at once, with lever 2 waiting for each row
-    tile, so GEMM2 items, and with them the combine's puts, start while GEMM1 runs.
-  - Why it pays at 4 ranks: the combine moves its rows over 3 links instead of 7, at the copy engine's ~57 GB/s a
-    link. In M3 at T 32768 (fp8 rows) it landed 1.3 ms after GEMM2's end; now it lands 0.3 ms after.
-  - M3 EP4 against none (fp8 rows, chain 8, both orders, outputs bit for bit equal):
-
-    | tokens per rank | change |
-    |---|---|
-    | 2048 | -3 % |
-    | 4096 | -9 % |
-    | 8192-32768 | -12..-14 % |
-    | 640-1024 | +1..+2 % (hence the 2048 floor) |
-
-  - 80 and 112 early workgroups lose to 96.
-  - With bf16 rows (twice the return bytes) 8 ranks take 96 from 4096 tokens: Flash / V4 Pro / M3 against none,
-    both orders, -9 / -6 / -3 % at 4096, -15 / -8 / -7 % at 8192, -15 / -8 / -9 % at 16384; at 2048 -1.6 / +0.1 /
-    +3.9 % (hence the floor); at Flash 64 and 128 lose to 96. With fp8 rows 32 or 64 early workgroups cost 0.4-3 %
-    at EP8, so there only 4 ranks take them.
-  - Moving the combine's puts to a second SDMA channel, issued by the last early workgroup, measured
-    1.000-1.005 at EP4 T 2048-32768: dispatch and combine share one copy engine per link, which is
-    busy 88-94 % of the call from T 8192.
-  - `_G1_EARLY_SPANS` (V4.1 Flash EP4, V4 Pro EP4): inside a span the last 128 workgroups first run GEMM1 tiles,
-    then leave for GEMM2 once their XCD's list of GEMM1 work has passed 8/16 of the call's work items. Kernels carry
-    `_ew128f8`. A span needs 128-row GEMM1 tiles: a call of up to 1024 tokens on 64-row tiles (V4.1 Flash EP4 at
-    `m_max` 4096 or less) keeps the rule. Against the rule above at `m_max` 16384 (both orders, warm and cold, outputs
-    bit for bit equal):
-
-    | layout, rows | span (tokens a rank) | gain |
-    |---|---|---|
-    | Flash EP4, fp8 | 1024-3072 | -2.1..-3.6 % at 1024-2048, -1.1..-1.4 % at 2560, -1.5..-2.5 % at 3072 |
-    | Flash EP4, bf16 | 768-2047 | -4.3..-4.9 % at 768, -10..-11.5 % at 1024, -10..-10.4 % at 1280-1792, -11..-12 % at 1920-2047 |
-    | Pro EP4, fp8 | 1792-4096 | -1.8..-2.7 % at 1792-2048, -3.0..-3.2 % at 2560, -1.7..-2.0 % at 3072, -2.1..-2.8 % at 4096 |
-    | Pro EP4, bf16 | 1152-2047 | -6.8..-7.4 % at 1152, -10.8..-11 % at 1280, -13.1..-13.8 % at 1536, -14.5..-14.9 % at 1792, -15.6..-16.8 % at 1920-2047 |
-
-    Slower, level, or behind the span build: from T 513, 32-96 workgroups that skip GEMM1, Flash bf16 rows at 2048,
-    Pro fp8 rows at 768-1536, Flash fp8 rows at 4096, and EP8 (+3..+6 %, fp8 rows, Flash and Pro, T 1024-2048).
-  - A layout listed in `_G1_EARLY_SPANS` (V4.1 Flash EP4, V4 Pro EP4; with bf16 rows V4.1 Flash EP8 and V4 Pro EP8)
-    picks its early builds by `max_tokens`: every rank of an uneven call takes the largest rank's (a rank of at most
-    256 tokens inside a span keeps its own). With fp8 rows at EP4 (`_G1_SPAN_TOP`) only the largest rank runs the span
-    build; a lighter rank (at Flash, one above 256 tokens) takes the rule by `max_tokens` (span builds on every rank:
-    Flash 2560, 2048, 1024, 512 -4.3..-5.4 %, Pro 4096, 2048, 2048, 0 0..+0.2 %). Uneven calls against c0505909b
-    (both orders, warm and cold):
-
-    | tokens a rank | Flash fp8 rows | Flash bf16 rows | Pro fp8 rows | Pro bf16 rows |
-    |---|---|---|---|---|
-    | 2048, 1024, 1024, 0 | +0.3..+0.5 % | -1.5..-1.6 % | -2.0..-2.9 % | -16.5..-17.4 % |
-    | 2560, 2048, 1024, 512 | -7.8..-9.0 % | | | |
-    | 3072, 1536, 1536, 512 | | | -13.6..-14.4 % | |
-    | 4096, 2048, 2048, 0 | -6.2..-6.3 % | -8.3..-8.5 % | -7.4..-8.7 % | -17.5..-18.5 % |
-    | 8192, 4096, 4096, 0 | -12.8..-13.3 % | -10.5..-10.9 % | -14.0..-14.7 % | -19.5..-19.7 % |
-
-    The 2048-token rank of 2048, 1024, 1024, 0 runs its span build as in a uniform call (it cannot tell the two
-    apart): +0.3..+0.5 % here against -2.8..-3.3 % at T 2048.
-
-    | EP8 bf16 rows, tokens a rank | Flash | Pro |
-    |---|---|---|
-    | 4096, 2048, 2048, 0, 2048, 2048, 1024, 0 | -2.0..-2.2 % | -9.2..-9.6 % |
-    | 8192, 4096, 4096, 0, 4096, 4096, 2048, 0 | -11 % | -16..-16.5 % |
-- `comb_rows=` (env `MM_COMB_ROWS=bf16|fp8`, alike on every rank, wins; ranks that disagree get a
-  ValueError at construction) is the precision of the expert rows the combine sums.
-  - `"bf16"` (the default): each expert row returns as `bf16(f32(row) * f32(weight))` and the combine
-    sums a token's rows in f32 in top-k slot order and rounds once, as aiter's `combine_wire="bf16"`.
-    The small path sends bf16 rows on every rank and bucket (`bf16_rows_always`). bf16 rows are 1.94x
-    the bytes, so the return window (2 GiB) holds fewer rows: a pass is halved until the return send
-    buffer has room for 1.5x its rows (`MM_B16_SEND`). GEMM2 stages the rows one N-half of an item at a
-    time (the LDS stage holds half the rows' bytes), each put returns 4 sort tiles instead of 16
-    (1.5-6 % faster at T 1024-2048, at EP8 also 1.4 % at 4096, level from 8192), and 8
-    ranks start 96 early GEMM2 workgroups from 4096 tokens (above). The big path's kernels carry `_cb16`
-    (and `_ct4`) in their names.
-  - `"fp8"`: the rows return as fp8 1x32 (e8m0 scales), half the bytes, as aiter's fp8 return. The
-    big path's passes and outputs are the ones it had before bf16 rows existed (on DeepSeek V4 some of its
-    kernels differ: DeepSeek V4 per-call settings, below). On the
-    small path a DeepSeek V4 rank may then send fp8 rows by aiter's rule (Small calls); M3's small
-    path sends bf16 rows in both modes.
-  - MiniMax M3: the default moves the big path's rows from fp8 1x32 to bf16 (the small path's were
-    bf16 already, and its kernels and outputs are the same in both modes). At EP4 a pass then holds
-    16384 tokens instead of 32768; at EP8 it stays 16384. relL2 against the f32 reference without row
-    rounding is at most 0.37 % with bf16 rows (EP8, T 1-16384); fp8 rows add their 1x32 rounding (2.7 %
-    at DeepSeek V4).
-  - `window_bytes_for` / `vmm_bytes_for` take the same `comb_rows=`.
+- Every rank calls the op the same number of times. The token count may differ per rank and between calls (0 to
+  `m_max`): a rank with no tokens still calls, with `T = 0`, because the call is collective. There is no padding.
 - `out=`: a caller-owned bf16 `[T, H]` to write. Without it the result is a
   view of the op's buffer and the next call overwrites it. `stream=`: where to
   issue (default: the current stream).
 - `max_tokens=`: the largest `T` any rank passes in this call, the same on
-  every rank. It picks the path (Small calls) and the number of passes;
-  `None` stands for `m_max`.
+  every rank (`T <= max_tokens <= m_max`; a rank passing another value hangs the call). `None` stands for
+  `m_max`. It picks the path (the small path iff the instance has one and `max_tokens` fits its capacity), the
+  number of passes ([Passes](#passes)), the return merge and split calls.
+- `shared_dense=`: the layer's dense shared expert as the framework runs it, a callable `x -> bf16 [T, H]` called on
+  `stream` (not at `T = 0`); the op adds its rows to the output. Pass it on every rank or on none.
+  - An op with `shared_inter=`: a rank whose rows take dense kernels the fused tiles do not reproduce, or whose `T`
+    runs faster as routed + dense (config `SH_DENSE_TOKENS`), runs the routed-only kernel and adds
+    `shared_dense(x)`; with split calls on, a call with `shared_dense` and `max_tokens` at least the layout's
+    shared-mode `SPLIT_MIN` splits. Ranks that differ hang.
+  - A routed op with split calls requested: every small-path call adds `shared_dense(x)` when given, split or not.
+    Big-path calls do not use it.
+  - A routed op otherwise: not used.
+
+### Lifetime and limits
+
 - Calls must not overlap: not two calls of one instance, and not calls of two
   instances on different streams (each call is a persistent grid that waits
   for the peers' grids). Two-batch overlap of two layer calls is not possible.
 - A failure is fatal for the communicator. The kernel waits for its peers
   without a time limit, so if one rank raises before its launch (a refused
   input, an OOM) or dies, the other ranks wait in the kernel for good, and
-  nothing recovers the communicator. There is no peer-wait timeout yet.
+  nothing recovers the communicator. There is no peer-wait timeout.
 - Each per-call choice (How it works) is a separate build that compiles at
   its first call. `warmup()` (collective) compiles all of the builds `m_max`
   can reach, at load time. MiniMax M3 at `m_max` 16384 with `small=512` has
@@ -199,16 +181,23 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
   the instance served, and waits for the device. `p2p_rows`: expert rows that
   did not fit the return send buffer and took a slower path (CU stores;
   nothing is lost). `misplaced_rows`: 0 unless the layout has a bug.
-- `vmm_bytes_for(...)` is the `per_rank_vmm` one instance needs: its two
-  windows plus its device communicators' resources (two; three with the
-  decode tail). Add the needs of every other operator on the communicator.
+- `vmm_bytes_for(...)` is the `per_rank_vmm` one instance needs: its windows (two; three with the small path; the
+  decode communication adds a 4 KiB one and split calls a stage window) plus its device communicators' resources
+  and the VMM rounding. It takes `small=` and `comb_rows=` as the constructor does. Add the needs of every other
+  operator on the communicator.
 - The op creates two device communicators that ask for one SDMA queue per
-  peer (the first asks four with `MORI_MM_DECODE_COMM=engine`; an op with the
-  decode tail creates a third that asks four). A communicator's queue count is
+  peer (the first asks four with `MORI_MM_DECODE_COMM=engine` or `MM_SPLIT=1`; an op with the
+  decode tail or split calls creates a third that asks four). A communicator's queue count is
   fixed by the first device communicator that asks for queues, so create an
   operator that needs more queues on the same communicator before this one.
+- With the decode communication, nothing may be in flight on the device when `reset_decode_comm()`, `close()`,
+  `Communicator.destroy()`, a new op's constructor or `self_test()` runs ([Small calls](#small-calls), Decode
+  communication).
+- Limits: [Limits](#limits).
 
-## How it works
+## Design
+
+### How it works
 
 One grid, one 512-thread workgroup per CU. Workgroup 0 is the comm workgroup in
 every phase.
@@ -308,7 +297,109 @@ The op owns two cco windows: the dispatch window and the return window, with
 stages keep separate SDMA signal counters. The two stages share the per-peer
 queue. The small path adds a third window.
 
-## Small calls
+### Passes
+
+A pass of the kernel holds as many tokens per rank as GEMM1's LDS tile
+table and the 2 GiB of a 32-bit buffer offset allow (M3: 16384 at EP8 and
+EP4; with fp8 rows 32768 at EP4). Past that, a call runs as `n = ceil(max_tokens / pass)` passes of
+`ceil(max_tokens / n)` rows, one after the other on the stream (`m_max`
+without `max_tokens`: then every call runs `n` passes, so pass the hint).
+Two passes cost the same as two calls of half the tokens (M3 EP8, fp8 rows, T 20000
+to 32768, both orders, outputs bit for bit equal). `MM_PASS_MAX=N` (alike on
+every rank) caps a pass at N tokens: M3 at EP4 with fp8 rows, 16384 against one 32768
+pass is 0.4-0.9 % faster at T 8192, 16384 and 32768 and 0-1.3 % slower at
+24576 (both orders).
+
+### Early GEMM2 workgroups
+
+At 4 ranks, in calls of 2048 or more tokens per rank:
+
+- The last 96 of 256 workgroups run no GEMM1 tile. They start GEMM2 at once, with lever 2 waiting for each row
+  tile, so GEMM2 items, and with them the combine's puts, start while GEMM1 runs.
+- Why it pays at 4 ranks: the combine moves its rows over 3 links instead of 7, at the copy engine's ~57 GB/s a
+  link. In M3 at T 32768 (fp8 rows) it landed 1.3 ms after GEMM2's end; now it lands 0.3 ms after.
+- M3 EP4 against none (fp8 rows, chain 8, both orders, outputs bit for bit equal):
+
+  | tokens per rank | change |
+  |---|---|
+  | 2048 | -3 % |
+  | 4096 | -9 % |
+  | 8192-32768 | -12..-14 % |
+  | 640-1024 | +1..+2 % (hence the 2048 floor) |
+
+- 80 and 112 early workgroups lose to 96.
+- With bf16 rows (twice the return bytes) 8 ranks take 96 from 4096 tokens: Flash / V4 Pro / M3 against none,
+  both orders, -9 / -6 / -3 % at 4096, -15 / -8 / -7 % at 8192, -15 / -8 / -9 % at 16384; at 2048 -1.6 / +0.1 /
+  +3.9 % (hence the floor); at Flash 64 and 128 lose to 96. With fp8 rows 32 or 64 early workgroups cost 0.4-3 %
+  at EP8, so there only 4 ranks take them.
+- Moving the combine's puts to a second SDMA channel, issued by the last early workgroup, measured
+  1.000-1.005 at EP4 T 2048-32768: dispatch and combine share one copy engine per link, which is
+  busy 88-94 % of the call from T 8192.
+- `_G1_EARLY_SPANS` (V4.1 Flash EP4, V4 Pro EP4): inside a span the last 128 workgroups first run GEMM1 tiles,
+  then leave for GEMM2 once their XCD's list of GEMM1 work has passed 8/16 of the call's work items. Kernels carry
+  `_ew128f8`. A span needs 128-row GEMM1 tiles: a call of up to 1024 tokens on 64-row tiles (V4.1 Flash EP4 at
+  `m_max` 4096 or less) keeps the rule. Against the rule above at `m_max` 16384 (both orders, warm and cold, outputs
+  bit for bit equal):
+
+  | layout, rows | span (tokens a rank) | gain |
+  |---|---|---|
+  | Flash EP4, fp8 | 1024-3072 | -2.1..-3.6 % at 1024-2048, -1.1..-1.4 % at 2560, -1.5..-2.5 % at 3072 |
+  | Flash EP4, bf16 | 768-2047 | -4.3..-4.9 % at 768, -10..-11.5 % at 1024, -10..-10.4 % at 1280-1792, -11..-12 % at 1920-2047 |
+  | Pro EP4, fp8 | 1792-4096 | -1.8..-2.7 % at 1792-2048, -3.0..-3.2 % at 2560, -1.7..-2.0 % at 3072, -2.1..-2.8 % at 4096 |
+  | Pro EP4, bf16 | 1152-2047 | -6.8..-7.4 % at 1152, -10.8..-11 % at 1280, -13.1..-13.8 % at 1536, -14.5..-14.9 % at 1792, -15.6..-16.8 % at 1920-2047 |
+
+  Slower, level, or behind the span build: from T 513, 32-96 workgroups that skip GEMM1, Flash bf16 rows at 2048,
+  Pro fp8 rows at 768-1536, Flash fp8 rows at 4096, and EP8 (+3..+6 %, fp8 rows, Flash and Pro, T 1024-2048).
+- A layout listed in `_G1_EARLY_SPANS` (V4.1 Flash EP4, V4 Pro EP4; with bf16 rows V4.1 Flash EP8 and V4 Pro EP8)
+  picks its early builds by `max_tokens`: every rank of an uneven call takes the largest rank's (a rank of at most
+  256 tokens inside a span keeps its own). With fp8 rows at EP4 (`_G1_SPAN_TOP`) only the largest rank runs the span
+  build; a lighter rank (at Flash, one above 256 tokens) takes the rule by `max_tokens` (span builds on every rank:
+  Flash 2560, 2048, 1024, 512 -4.3..-5.4 %, Pro 4096, 2048, 2048, 0 0..+0.2 %). Uneven calls against c0505909b
+  (both orders, warm and cold):
+
+  | tokens a rank | Flash fp8 rows | Flash bf16 rows | Pro fp8 rows | Pro bf16 rows |
+  |---|---|---|---|---|
+  | 2048, 1024, 1024, 0 | +0.3..+0.5 % | -1.5..-1.6 % | -2.0..-2.9 % | -16.5..-17.4 % |
+  | 2560, 2048, 1024, 512 | -7.8..-9.0 % | | | |
+  | 3072, 1536, 1536, 512 | | | -13.6..-14.4 % | |
+  | 4096, 2048, 2048, 0 | -6.2..-6.3 % | -8.3..-8.5 % | -7.4..-8.7 % | -17.5..-18.5 % |
+  | 8192, 4096, 4096, 0 | -12.8..-13.3 % | -10.5..-10.9 % | -14.0..-14.7 % | -19.5..-19.7 % |
+
+  The 2048-token rank of 2048, 1024, 1024, 0 runs its span build as in a uniform call (it cannot tell the two
+  apart): +0.3..+0.5 % here against -2.8..-3.3 % at T 2048.
+
+  | EP8 bf16 rows, tokens a rank | Flash | Pro |
+  |---|---|---|
+  | 4096, 2048, 2048, 0, 2048, 2048, 1024, 0 | -2.0..-2.2 % | -9.2..-9.6 % |
+  | 8192, 4096, 4096, 0, 4096, 4096, 2048, 0 | -11 % | -16..-16.5 % |
+
+### Combine rows
+
+`comb_rows=` (env `MM_COMB_ROWS=bf16|fp8`, alike on every rank, wins; ranks that disagree get a
+ValueError at construction) is the precision of the expert rows the combine sums.
+
+- `"bf16"` (the default): each expert row returns as `bf16(f32(row) * f32(weight))` and the combine
+  sums a token's rows in f32 in top-k slot order and rounds once, as aiter's `combine_wire="bf16"`.
+  The small path sends bf16 rows on every rank and bucket (`bf16_rows_always`). bf16 rows are 1.94x
+  the bytes, so the return window (2 GiB) holds fewer rows: a pass is halved until the return send
+  buffer has room for 1.5x its rows (`MM_B16_SEND`). GEMM2 stages the rows one N-half of an item at a
+  time (the LDS stage holds half the rows' bytes), each put returns 4 sort tiles instead of 16
+  (1.5-6 % faster at T 1024-2048, at EP8 also 1.4 % at 4096, level from 8192), and 8
+  ranks start 96 early GEMM2 workgroups from 4096 tokens (above). The big path's kernels carry `_cb16`
+  (and `_ct4`) in their names.
+- `"fp8"`: the rows return as fp8 1x32 (e8m0 scales), half the bytes, as aiter's fp8 return. The
+  big path's passes and outputs are the ones it had before bf16 rows existed (on DeepSeek V4 some of its
+  kernels differ: DeepSeek V4 per-call settings, below). On the
+  small path a DeepSeek V4 rank may then send fp8 rows by aiter's rule (Small calls); M3's small
+  path sends bf16 rows in both modes.
+- MiniMax M3: the default moves the big path's rows from fp8 1x32 to bf16 (the small path's were
+  bf16 already, and its kernels and outputs are the same in both modes). At EP4 a pass then holds
+  16384 tokens instead of 32768; at EP8 it stays 16384. relL2 against the f32 reference without row
+  rounding is at most 0.37 % with bf16 rows (EP8, T 1-16384); fp8 rows add their 1x32 rounding (2.7 %
+  at DeepSeek V4).
+- `window_bytes_for` / `vmm_bytes_for` take the same `comb_rows=`.
+
+### Small calls
 
 MiniMax M3 / M3.1 Flash (hidden 6144, inter 3072, 128 experts, top-4,
 `act="swigluoai"`) and DeepSeek V4 Pro / V4.1 Flash (384 experts, top-6,
@@ -377,7 +468,7 @@ with no host work. The weights are the same `MegaMoeWeights`.
   runs: synchronise the device first. If a post stays, `close()` keeps the
   small window and the decode memory, and `Communicator.destroy()` keeps the
   communicator and its memory, with a warning.
-- **Front rows (`MM_FRONT`, default 1; alike on every rank, ranks that differ
+- **Front rows (`front_rows=` / `MM_FRONT`, default 1; alike on every rank, ranks that differ
   raise at construction, naming it).** Bit 0 adds config `FRONT_ROWS` and, in
   shared-expert mode, `SH_FRONT_ROWS` to the bucket rows. The outputs are bit
   for bit those without it.
@@ -426,7 +517,7 @@ with no host work. The weights are the same `MegaMoeWeights`.
   on (V4 Pro EP4 routed T 480 / 512 -8.9 / -14.0 warm, fused T 512 -13.4;
   V4.1 Flash EP4 fused T 512 -8.3 warm, -9.6 cold), and the outputs are bit
   for bit those of the merge alone.
-- **Split calls (`MM_SPLIT=1`, alike on every rank with `MM_SPLIT_MIN`;
+- **Split calls (`split_calls=True` / `MM_SPLIT=1`, alike on every rank with `MM_SPLIT_MIN`;
   ranks that differ raise at construction, naming them).** A call that
   passes `shared_dense=` (on every rank, as the call's other arguments)
   with a hint of at least the layout's threshold
@@ -734,7 +825,7 @@ sides (aiter's faster arm is a small route with BF16 rows at every token count):
 | 384 | 201.4 | 236.5 (0.85) | 245.6 (fused) | 292.9 (0.84) | 279.7 | 291.1 (0.96) | 292.7 (fused) | 346.3 (0.85) |
 | 512 | 265.7 | 288.8 (0.92) | 308.7 (fused) | 352.3 (0.88) | 329.4 | 376.5 (0.87) | 354.9 (fused) | 438.9 (0.81) |
 
-## DeepSeek V4
+### DeepSeek V4
 
 V4 Pro (hidden 7168, inter 3072) and V4.1 Flash (hidden 5120, inter 2304):
 384 experts, top-6, `act="silu"`, `swiglu_limit=10.0`. The shared expert runs
@@ -1072,7 +1163,188 @@ call warm, ratios warm / cold):
 | | 2048 | 936.0 | 917.2 | 1.02 | 1.02 | 1052.2 | 1542.4 | 0.68 | 0.69 |
 | | 4096, 2048, 2048, 0, 2048, 2048, 1024, 0 | 1387.0 | 1062.0 | 1.31 | 1.31 | 1599.5 | 2188.6 | 0.73 | 0.73 |
 
-## Performance
+### Return merge (`MM_RET_MERGE`, opt-in)
+
+`ret_merge=R` / `MM_RET_MERGE=R` (R from 2 to 4, alike on every rank) returns a token's first
+R expert rows bound for one other rank as one row. It is off by default: it
+changes the rounding, so its outputs are bit for bit neither aiter's nor
+those of the op without it.
+
+- **What it does.** A unit is a token's first R routes, in top-k slot order,
+  to one other rank: at least two, with a unique largest expert id, whose row
+  is the unit's anchor (on a tie at the largest id the routes stay single
+  rows; a rank's own routes never merge). GEMM2 computes every row as before.
+  A unit's other rows go to a merge arena on the expert's rank instead of the
+  send buffer; the last of the unit's rows to finish (per 256 columns, an
+  arrival counter, no waits) sums the members in f32 in slot order and writes
+  the unit over the anchor's row. The return then carries one row per unit.
+  Return bytes at R=3, uniform routing: 384 experts top-6 -42 % at EP4 and
+  -26 % at EP8, MiniMax M3 -31 % / -16 %. R=2 cuts 31 % / 22 % (384 experts
+  top-6), R=4 45 % / 26 %.
+- **Rounding.** `r_k = bf16(f32(acc_k) * f32(w_k))` is route k's bf16 row.
+  bf16 rows: a unit is `bf16(f32 sum of its members' r_k in slot order)`, and
+  the combine sums in f32, in slot order, the unit at the anchor's slot,
+  nothing at its other members' slots and `r_k` at every other slot, then
+  rounds once (so a unit's rows are rounded twice). fp8 rows: a unit is the
+  1x32 fp8 quant (the kernel's rule) of that f32 sum; every other row and the
+  combine are as without the merge.
+- **Where it pays.** bf16 rows at EP4 from T 2048 (table), at V4.1 Flash
+  EP4 from T 1024 (With `MM_RULE`, below). At EP8 only near T 2048: bf16
+  rows on / off 0.92 (V4.1 Flash) and 0.95 (V4 Pro) at T 2048, 1.01 to 1.02
+  at T 4096 (same rule and aiter arm as the table: on / aiter 0.61 and 0.65
+  at T 2048; A/A 0.5 %); `MM_RET_MERGE_MAX=2048` with `max_tokens=` per call
+  keeps it to such calls. With fp8 rows it does not pay: on / off 1.00 to
+  1.03 at EP4 and 1.04 to 1.15 at EP8 (T 2048 to 8192, against the fp8-row
+  op; V4 Pro EP8 merged runs pass 4096 against 8192). The figures in this
+  bullet and the table ran with the builds of `MM_RULE=0`; at EP4 with bf16
+  rows from T 2048 the defaults build the same.
+- **Bounds.** `MM_RET_MERGE_MIN=T` / `MM_RET_MERGE_MAX=T` (0: none; alike on
+  every rank): the merge runs only in passes whose `max_tokens` is in
+  [MIN, MAX]. Each pass of a call compares its own share of the call's
+  `max_tokens` (else `m_max`), so a MIN above the pass size never merges a
+  multi-pass call. `warmup()` compiles the merged and unmerged builds
+  the bounds can select. Neither bound is set by default.
+- **Memory.** The merge arena, `(world - 1) x pass x (R - 1) x 2 x hidden`
+  bytes a rank with bf16 rows (`R` rows with fp8 rows), is allocated at
+  construction whenever `MM_RET_MERGE` is set, whatever the bounds; plus
+  8 bytes a (peer, token, 256 columns) for the arrival counters. R=3,
+  `m_max` 16384, bf16 rows: 0.50 GB (V4.1 Flash EP4), 0.70 GB (V4 Pro EP4),
+  1.21 GB (M3 EP4), 1.17 / 1.64 / 1.41 GB at EP8; fp8 rows at EP4 (pass
+  16384): 1.51 GB and 2.11 GB.
+- **Pass size and LDS.** With the merge on, a pass is also halved until the
+  arena is under 2 GiB (32-bit buffer offsets). At `m_max` 16384 this binds
+  at V4 Pro EP8 with fp8 rows (4096, else 8192) and at M3 EP8 in both modes
+  (8192, else 16384); the other layouts here keep their pass. The layout
+  phase takes 3 more words a (expert, source rank) cell of GEMM1's LDS pool
+  (7 instead of 4; 4.6 KB at 384 cells), checked at build; GEMM2's LDS is
+  unchanged.
+- **Limits.** `topk` up to 8 (`ValueError` otherwise). The merge builds carry
+  `_rm{R}` in their kernel names; with the switch off the kernels are those
+  without the merge code.
+- **Small path (decode).** With BF16 rows (`comb_rows="bf16"`, the default)
+  the small path merges too, by the same unit rule and rounding, in calls
+  whose `max_tokens` (else `m_max`) is in [`MM_RET_MERGE_MIN`, else
+  `SMALL_MERGE_MIN` of the layout and shared mode in
+  `_vendor/small/config.py`, `MM_RET_MERGE_MAX`]; a layout without an
+  entry merges only from `MM_RET_MERGE_MIN`. The source rank tags each route with its merge field
+  and its token's merged-away slots (in a split call, `MM_SPLIT=1`, its
+  dispatch kernel does, in the staged ids). In GEMM2's epilogue a tile stages its
+  members' BF16 rows in a rank-local arena, then counts them in their
+  units' arrival counters (per 256 columns, all of the tile's counts
+  issued before any result is read); a unit's last arrival sums the staged
+  rows in f32 in slot order, rounds once and sends the unit to the anchor's
+  slot. Buckets with `tok_done` or `g2_epi_lean` (1 and 4 on some layouts)
+  launch the next wide-store bucket when merging. Arena:
+  `(world - 1) x cap x R x 2 x hidden` bytes a rank plus 4 bytes a (peer,
+  token, 256 columns). Against the same calls without it (`MM_RET_MERGE=3`,
+  capacity 512, EP4, warm / cold, us a call): M3 routed -3.0 / -3.5,
+  -7.3 / -6.5, -16.0 / -12.7, -13.5 / -10.6 at T 192 / 256 / 384 / 512, fused
+  -8.3 / -8.2 and -9.7 / -8.9 at T 384 / 512; V4 Pro routed -8.3 / -7.3 and
+  -11.6 / -14.1 at T 480 / 512, fused -7.2 / -7.8 at T 512; V4.1 Flash
+  routed -7.6 / -7.7 and fused -4.5 / -6.3 at T 512. Below those T and at
+  EP8 the merge step costs more than the saved bytes (+2..+15 us), so
+  `SMALL_MERGE_MIN` has no entry there. relL2 against an f32 reference stays
+  within 0.0035 (0.0027 unmerged).
+
+mori bf16 rows with the merge (on, R=3) and without (off) against aiter
+`MegaMoEV2`'s staged route with `combine_wire="bf16"` (bf16 rows on every
+side), EP4, `m_max` 16384, uniform routes; chain 8, both build orders, two
+arms a side on the same weights, warm ("A/A": the largest gap between two
+arms of one side; cold, 1 GiB flushed, within 0.008):
+
+| net | T | off us | on us | aiter us | on / off | on / aiter | A/A |
+|---|---|---|---|---|---|---|---|
+| V4.1 Flash | 2048 | 885.3 | 828.8 | 1492.5 | 0.936 | 0.555 | 0.2 % |
+| V4.1 Flash | 4096 | 1700.2 | 1337.5 | 2653.2 | 0.787 | 0.504 | 0.3 % |
+| V4.1 Flash | 8192 | 3143.9 | 2334.4 | 4793.1 | 0.743 | 0.487 | 0.2 % |
+| V4.1 Flash | 16384 | 6283.5 | 4675.3 | 9562.9 | 0.744 | 0.489 | 0.3 % |
+| V4 Pro | 2048 | 1283.9 | 1252.7 | 2177.5 | 0.976 | 0.575 | 0.2 % |
+| V4 Pro | 4096 | 2295.7 | 2006.8 | 3845.2 | 0.874 | 0.522 | 0.3 % |
+| V4 Pro | 8192 | 4306.0 | 3512.2 | 7116.6 | 0.816 | 0.494 | 0.2 % |
+| V4 Pro | 16384 | 8613.5 | 7042.9 | 14226.3 | 0.818 | 0.495 | 0.2 % |
+| M3 | 2048 | 748.9 | 710.1 | 1177.5 | 0.948 | 0.603 | 0.5 % |
+| M3 | 4096 | 1418.9 | 1123.9 | 2175.1 | 0.792 | 0.517 | 0.5 % |
+| M3 | 8192 | 2655.8 | 2095.7 | 4153.4 | 0.789 | 0.505 | 0.2 % |
+
+**With `MM_RULE`.** The two compose. With the merge on, `MM_RULE`'s builds
+return the merged rows bit for bit by the contract above (V4.1 Flash, whose
+calls in `MM_RULE`'s token ranges run 128 x 512 GEMM2 items: bf16 rows at
+EP4 T 513 / 1024 and EP8 T 1024 / 2048, fp8 rows at EP4 T 768 / 2048; even
+and uneven counts, a rank at 0 tokens, ranks of one call on different
+builds). V4.1 Flash EP4, bf16 rows on every arm (aiter as in the table),
+`m_max` 16384, measured as the table, warm (cold within 0.004 of each
+ratio; A/A 0.9 %; "=": level within it); "off": `MM_RULE=0`; "default": `MM_RULE`'s default (3
+here); "merge": `MM_RULE=0` with `MM_RET_MERGE=3`; "both": the default with
+`MM_RET_MERGE=3`:
+
+| T | off us | default us | merge us | both us | aiter us | both / default | both / merge | both / off | both / aiter |
+|---|---|---|---|---|---|---|---|---|---|
+| 1024 | 679.0 | 643.4 | 630.9 | 559.7 | 947.4 | 0.870 | 0.887 | 0.824 | 0.591 |
+| 4096 | 1696.7 | 1696.6 | 1323.3 | 1324.0 | 2625.6 | 0.780 | 1.001= | 0.780 | 0.504 |
+
+At T 1024 the merge pays alone too (merge / off 0.929), and the two together
+gain more than each alone multiplied (0.824 against 0.948 x 0.929 = 0.881).
+At T 4096 the default builds as `MM_RULE=0` (default / off 1.000), so both /
+merge is level.
+
+### Limits
+
+- gfx950 only. 2 to 8 ranks in one node (one LSA domain). Measured on 8, and
+  on 4 for MiniMax M3 and DeepSeek V4.
+- At most 128 experts per rank, whose W1 (`experts / world * inter * hidden`
+  bytes) stays under 2 GiB, since the weight loaders' byte offsets are signed
+  32-bit: V4 Pro up to 97 a rank. `topk` up to 16. `hidden` and `inter` must
+  be multiples of 256.
+- A pass is limited by GEMM1's LDS table at 128-row tiles and by 2 GiB for
+  the dispatch window and GEMM1's output; a larger `m_max` runs larger calls as
+  several passes ([Passes](#passes)). With bf16 rows (the default) the return send buffer
+  must also hold 1.5x a pass's rows beside the receive buffer under 2 GiB
+  (`MM_B16_SEND`). One pass on 8 ranks, both row types: flash 8192, v4_pro
+  8192 (its GEMM1 output passes 2 GiB at 16384: fa28211fb failed there at the
+  first call), M3 16384. At EP4 with bf16 rows: M3 16384, DeepSeek V4 (96 a
+  rank) 8192; with fp8 rows: M3 32768, DeepSeek V4 16384 at `m_max` 16384.
+  Flash EP4 with one 16384 pass
+  (`MM_B16_SEND=1`, room for 1.13x) is 1.6 / 0.9 % faster at T 12288 / 16384
+  (both orders), but a skewed call then sends more rows by CU stores, which
+  measured 2x slower (send_slack 0.8 at Flash EP8 T 8192 / 16384).
+- Small calls on a large `m_max` cost more: some per-call work scales with the
+  capacity, and if 64-row tiles of the capacity do not fit GEMM1's LDS table,
+  small calls use 128-row tiles too. Size `m_max` to the largest batch you
+  serve.
+- Combine rows: bf16 by default, fp8 1x32 with `comb_rows="fp8"` ([Combine rows](#combine-rows)).
+  aiter's with `combine_wire="auto"`: its small route as mori's small path
+  with fp8 rows, its staged route bf16 below a capacity of 1024 tokens per
+  rank and fp8 from 1024, its large route fp8; with `combine_wire="bf16"`:
+  bf16 on every route. Where one side's rows are bf16 and the other's fp8,
+  the outputs differ by the fp8 rounding of the expert rows (relL2 about
+  2.7e-2).
+- NaN: when a 32-value group of GEMM2's output holds a NaN, aiter writes a NaN
+  scale for the whole group. This kernel quantises the other values of the
+  group, so only that element is NaN.
+- The grid is persistent and has grid barriers. A kernel that waits on this
+  one must not run at the same time.
+- The shared expert is in the launch only on the small path (`shared_inter=`, Small calls).
+
+### Changes from example 14
+
+- One communicator with two device communicators, in place of two
+  communicators. Timing is the same.
+- The first call runs from zeroed state, with no setup call through the
+  standalone kernels.
+- There is no extra doorbell after each call. Main's SDMA drain re-rings a
+  lost doorbell.
+- One instance serves any token count up to `m_max`, and the count may differ
+  per rank. Example 14 ran one token count per process.
+- The 64 -> 128 tile fallback (above).
+- The per-call choices (How it works) have no switch; `MM_FX=0` turns off the
+  fixed-cost set and `MM_RULE=0` DeepSeek V4's layout settings, at construction.
+- GEMM2's items are 128 x 512 from `inter` 3072 and 256 x 256 below it (V4.1
+  Flash: but see `MM_RULE`, DeepSeek V4): with the single-workgroup layout
+  Flash (`inter` 2304) ran 5-12 % slower with 128 x 512 at up to 1024 tokens.
+
+## Results
+
+### Performance
 
 us per call: the slowest rank's median over the replays of a CUDA graph of 8 layer calls, each layer on its own
 weight copy (5 rounds x 20 replays), one node of 8x MI355X (gfx950), uniform routing; aiter is `MegaMoEV2` at
@@ -1091,7 +1363,7 @@ T 1024 / 2048, V4 Pro EP4 0.988 at T 1024; fp8 rows, V4.1 Flash 0.894 / 0.976 / 
 and 0.935 / 0.946 at EP8 T 1024 / 2048, V4 Pro EP4 0.943 at T 1024. Every other cell runs the same `MM_RULE` builds
 as the defaults; M3's cells run the default builds.
 
-### BF16 combine rows (the default)
+#### BF16 combine rows (the default)
 
 Both sides return bf16 expert rows: the op at `comb_rows="bf16"`, aiter at `combine_wire="bf16"` (its small route
 with BF16 rows up to 512 tokens a rank, its staged route above, no large route).
@@ -1249,7 +1521,7 @@ EP4:
 | 8192 | 3145 | 4800 | 0.66 | 0.66 | 4305 | 7101 | 0.61 | 0.61 | 2652 | 4138 | 0.64 | 0.64 |
 | 16384 | 6278 | 9495 | 0.66 | 0.66 | 8609 | 14182 | 0.61 | 0.61 | 5244 | 8087 | 0.65 | 0.65 |
 
-### FP8 combine rows (`comb_rows="fp8"`)
+#### FP8 combine rows (`comb_rows="fp8"`)
 
 The op with fp8 1x32 rows against aiter's default (`combine_wire="auto"`) at `m_max` 16384, which returns fp8 1x32
 rows above 512 tokens a rank: V4.1 Flash its large route, V4 Pro its large route at EP8 and its staged route at EP4,
@@ -1280,7 +1552,7 @@ EP4 (A/A up to 2.3 %):
 | 8192 | 2073 | 2102 | 0.99 | 0.98 | 3274 | 6505 | 0.50 | 0.51 | 1842 | 3726 | 0.49 | 0.50 |
 | 16384 | 4081 | 4044 | 1.01 | 1.01 | 6107 | 12790 | 0.48 | 0.48 | 3489 | 7200 | 0.48 | 0.48 |
 
-### The cost of bf16 rows
+#### The cost of bf16 rows
 
 bf16 / fp8 rows on the op itself (both modes in the same processes as the BF16 prefill tables; warm / cold; A/A up to
 1.3 %): the rows are 1.94x the bytes, and the return carries them over the XGMI links. At EP4 each GPU
@@ -1295,7 +1567,7 @@ passes of 8192 with bf16 rows and as one pass with fp8 rows.
 | 8192 | 1.10 / 1.09 | 1.10 / 1.10 | 1.12 / 1.13 | 1.52 / 1.52 | 1.32 / 1.33 | 1.43 / 1.44 |
 | 16384 | 1.11 / 1.11 | 1.10 / 1.11 | 1.12 / 1.12 | 1.54 / 1.54 | 1.39 / 1.40 | 1.50 / 1.50 |
 
-### Per token count
+#### Per token count
 
 Measured at EP8 and EP4 (the tables above):
 
@@ -1314,186 +1586,7 @@ Measured at EP8 and EP4 (the tables above):
   default at T 1024 / 2048 / 4096 with fp8 rows, and 0.61 of aiter's `"bf16"` at T 1024 with bf16 rows
   ([DeepSeek V4](#deepseek-v4)).
 
-## Return merge (`MM_RET_MERGE`, opt-in)
-
-`MM_RET_MERGE=R` (R from 2 to 4, alike on every rank) returns a token's first
-R expert rows bound for one other rank as one row. It is off by default: it
-changes the rounding, so its outputs are bit for bit neither aiter's nor
-those of the op without it.
-
-- **What it does.** A unit is a token's first R routes, in top-k slot order,
-  to one other rank: at least two, with a unique largest expert id, whose row
-  is the unit's anchor (on a tie at the largest id the routes stay single
-  rows; a rank's own routes never merge). GEMM2 computes every row as before.
-  A unit's other rows go to a merge arena on the expert's rank instead of the
-  send buffer; the last of the unit's rows to finish (per 256 columns, an
-  arrival counter, no waits) sums the members in f32 in slot order and writes
-  the unit over the anchor's row. The return then carries one row per unit.
-  Return bytes at R=3, uniform routing: 384 experts top-6 -42 % at EP4 and
-  -26 % at EP8, MiniMax M3 -31 % / -16 %. R=2 cuts 31 % / 22 % (384 experts
-  top-6), R=4 45 % / 26 %.
-- **Rounding.** `r_k = bf16(f32(acc_k) * f32(w_k))` is route k's bf16 row.
-  bf16 rows: a unit is `bf16(f32 sum of its members' r_k in slot order)`, and
-  the combine sums in f32, in slot order, the unit at the anchor's slot,
-  nothing at its other members' slots and `r_k` at every other slot, then
-  rounds once (so a unit's rows are rounded twice). fp8 rows: a unit is the
-  1x32 fp8 quant (the kernel's rule) of that f32 sum; every other row and the
-  combine are as without the merge.
-- **Where it pays.** bf16 rows at EP4 from T 2048 (table), at V4.1 Flash
-  EP4 from T 1024 (With `MM_RULE`, below). At EP8 only near T 2048: bf16
-  rows on / off 0.92 (V4.1 Flash) and 0.95 (V4 Pro) at T 2048, 1.01 to 1.02
-  at T 4096 (same rule and aiter arm as the table: on / aiter 0.61 and 0.65
-  at T 2048; A/A 0.5 %); `MM_RET_MERGE_MAX=2048` with `max_tokens=` per call
-  keeps it to such calls. With fp8 rows it does not pay: on / off 1.00 to
-  1.03 at EP4 and 1.04 to 1.15 at EP8 (T 2048 to 8192, against the fp8-row
-  op; V4 Pro EP8 merged runs pass 4096 against 8192). The figures in this
-  bullet and the table ran with the builds of `MM_RULE=0`; at EP4 with bf16
-  rows from T 2048 the defaults build the same.
-- **Bounds.** `MM_RET_MERGE_MIN=T` / `MM_RET_MERGE_MAX=T` (0: none; alike on
-  every rank): the merge runs only in passes whose `max_tokens` is in
-  [MIN, MAX]. Each pass of a call compares its own share of the call's
-  `max_tokens` (else `m_max`), so a MIN above the pass size never merges a
-  multi-pass call. `warmup()` compiles the merged and unmerged builds
-  the bounds can select. Neither bound is set by default.
-- **Memory.** The merge arena, `(world - 1) x pass x (R - 1) x 2 x hidden`
-  bytes a rank with bf16 rows (`R` rows with fp8 rows), is allocated at
-  construction whenever `MM_RET_MERGE` is set, whatever the bounds; plus
-  8 bytes a (peer, token, 256 columns) for the arrival counters. R=3,
-  `m_max` 16384, bf16 rows: 0.50 GB (V4.1 Flash EP4), 0.70 GB (V4 Pro EP4),
-  1.21 GB (M3 EP4), 1.17 / 1.64 / 1.41 GB at EP8; fp8 rows at EP4 (pass
-  16384): 1.51 GB and 2.11 GB.
-- **Pass size and LDS.** With the merge on, a pass is also halved until the
-  arena is under 2 GiB (32-bit buffer offsets). At `m_max` 16384 this binds
-  at V4 Pro EP8 with fp8 rows (4096, else 8192) and at M3 EP8 in both modes
-  (8192, else 16384); the other layouts here keep their pass. The layout
-  phase takes 3 more words a (expert, source rank) cell of GEMM1's LDS pool
-  (7 instead of 4; 4.6 KB at 384 cells), checked at build; GEMM2's LDS is
-  unchanged.
-- **Limits.** `topk` up to 8 (`ValueError` otherwise). The merge builds carry
-  `_rm{R}` in their kernel names; with the switch off the kernels are those
-  without the merge code.
-- **Small path (decode).** With BF16 rows (`comb_rows="bf16"`, the default)
-  the small path merges too, by the same unit rule and rounding, in calls
-  whose `max_tokens` (else `m_max`) is in [`MM_RET_MERGE_MIN`, else
-  `SMALL_MERGE_MIN` of the layout and shared mode in
-  `_vendor/small/config.py`, `MM_RET_MERGE_MAX`]; a layout without an
-  entry merges only from `MM_RET_MERGE_MIN`. The source rank tags each route with its merge field
-  and its token's merged-away slots (in a split call, `MM_SPLIT=1`, its
-  dispatch kernel does, in the staged ids). In GEMM2's epilogue a tile stages its
-  members' BF16 rows in a rank-local arena, then counts them in their
-  units' arrival counters (per 256 columns, all of the tile's counts
-  issued before any result is read); a unit's last arrival sums the staged
-  rows in f32 in slot order, rounds once and sends the unit to the anchor's
-  slot. Buckets with `tok_done` or `g2_epi_lean` (1 and 4 on some layouts)
-  launch the next wide-store bucket when merging. Arena:
-  `(world - 1) x cap x R x 2 x hidden` bytes a rank plus 4 bytes a (peer,
-  token, 256 columns). Against the same calls without it (`MM_RET_MERGE=3`,
-  capacity 512, EP4, warm / cold, us a call): M3 routed -3.0 / -3.5,
-  -7.3 / -6.5, -16.0 / -12.7, -13.5 / -10.6 at T 192 / 256 / 384 / 512, fused
-  -8.3 / -8.2 and -9.7 / -8.9 at T 384 / 512; V4 Pro routed -8.3 / -7.3 and
-  -11.6 / -14.1 at T 480 / 512, fused -7.2 / -7.8 at T 512; V4.1 Flash
-  routed -7.6 / -7.7 and fused -4.5 / -6.3 at T 512. Below those T and at
-  EP8 the merge step costs more than the saved bytes (+2..+15 us), so
-  `SMALL_MERGE_MIN` has no entry there. relL2 against an f32 reference stays
-  within 0.0035 (0.0027 unmerged).
-
-mori bf16 rows with the merge (on, R=3) and without (off) against aiter
-`MegaMoEV2`'s staged route with `combine_wire="bf16"` (bf16 rows on every
-side), EP4, `m_max` 16384, uniform routes; chain 8, both build orders, two
-arms a side on the same weights, warm ("A/A": the largest gap between two
-arms of one side; cold, 1 GiB flushed, within 0.008):
-
-| net | T | off us | on us | aiter us | on / off | on / aiter | A/A |
-|---|---|---|---|---|---|---|---|
-| V4.1 Flash | 2048 | 885.3 | 828.8 | 1492.5 | 0.936 | 0.555 | 0.2 % |
-| V4.1 Flash | 4096 | 1700.2 | 1337.5 | 2653.2 | 0.787 | 0.504 | 0.3 % |
-| V4.1 Flash | 8192 | 3143.9 | 2334.4 | 4793.1 | 0.743 | 0.487 | 0.2 % |
-| V4.1 Flash | 16384 | 6283.5 | 4675.3 | 9562.9 | 0.744 | 0.489 | 0.3 % |
-| V4 Pro | 2048 | 1283.9 | 1252.7 | 2177.5 | 0.976 | 0.575 | 0.2 % |
-| V4 Pro | 4096 | 2295.7 | 2006.8 | 3845.2 | 0.874 | 0.522 | 0.3 % |
-| V4 Pro | 8192 | 4306.0 | 3512.2 | 7116.6 | 0.816 | 0.494 | 0.2 % |
-| V4 Pro | 16384 | 8613.5 | 7042.9 | 14226.3 | 0.818 | 0.495 | 0.2 % |
-| M3 | 2048 | 748.9 | 710.1 | 1177.5 | 0.948 | 0.603 | 0.5 % |
-| M3 | 4096 | 1418.9 | 1123.9 | 2175.1 | 0.792 | 0.517 | 0.5 % |
-| M3 | 8192 | 2655.8 | 2095.7 | 4153.4 | 0.789 | 0.505 | 0.2 % |
-
-**With `MM_RULE`.** The two compose. With the merge on, `MM_RULE`'s builds
-return the merged rows bit for bit by the contract above (V4.1 Flash, whose
-calls in `MM_RULE`'s token ranges run 128 x 512 GEMM2 items: bf16 rows at
-EP4 T 513 / 1024 and EP8 T 1024 / 2048, fp8 rows at EP4 T 768 / 2048; even
-and uneven counts, a rank at 0 tokens, ranks of one call on different
-builds). V4.1 Flash EP4, bf16 rows on every arm (aiter as in the table),
-`m_max` 16384, measured as the table, warm (cold within 0.004 of each
-ratio; A/A 0.9 %; "=": level within it); "off": `MM_RULE=0`; "default": `MM_RULE`'s default (3
-here); "merge": `MM_RULE=0` with `MM_RET_MERGE=3`; "both": the default with
-`MM_RET_MERGE=3`:
-
-| T | off us | default us | merge us | both us | aiter us | both / default | both / merge | both / off | both / aiter |
-|---|---|---|---|---|---|---|---|---|---|
-| 1024 | 679.0 | 643.4 | 630.9 | 559.7 | 947.4 | 0.870 | 0.887 | 0.824 | 0.591 |
-| 4096 | 1696.7 | 1696.6 | 1323.3 | 1324.0 | 2625.6 | 0.780 | 1.001= | 0.780 | 0.504 |
-
-At T 1024 the merge pays alone too (merge / off 0.929), and the two together
-gain more than each alone multiplied (0.824 against 0.948 x 0.929 = 0.881).
-At T 4096 the default builds as `MM_RULE=0` (default / off 1.000), so both /
-merge is level.
-
-## Limits
-
-- gfx950 only. 2 to 8 ranks in one node (one LSA domain). Measured on 8, and
-  on 4 for MiniMax M3 and DeepSeek V4.
-- At most 128 experts per rank, whose W1 (`experts / world * inter * hidden`
-  bytes) stays under 2 GiB, since the weight loaders' byte offsets are signed
-  32-bit: V4 Pro up to 97 a rank. `topk` up to 16. `hidden` and `inter` must
-  be multiples of 256.
-- A pass is limited by GEMM1's LDS table at 128-row tiles and by 2 GiB for
-  the dispatch window and GEMM1's output; a larger `m_max` runs larger calls as
-  several passes (Usage). With bf16 rows (the default) the return send buffer
-  must also hold 1.5x a pass's rows beside the receive buffer under 2 GiB
-  (`MM_B16_SEND`). One pass on 8 ranks, both row types: flash 8192, v4_pro
-  8192 (its GEMM1 output passes 2 GiB at 16384: fa28211fb failed there at the
-  first call), M3 16384. At EP4 with bf16 rows: M3 16384, DeepSeek V4 (96 a
-  rank) 8192; with fp8 rows: M3 32768, DeepSeek V4 16384 at `m_max` 16384.
-  Flash EP4 with one 16384 pass
-  (`MM_B16_SEND=1`, room for 1.13x) is 1.6 / 0.9 % faster at T 12288 / 16384
-  (both orders), but a skewed call then sends more rows by CU stores, which
-  measured 2x slower (send_slack 0.8 at Flash EP8 T 8192 / 16384).
-- Small calls on a large `m_max` cost more: some per-call work scales with the
-  capacity, and if 64-row tiles of the capacity do not fit GEMM1's LDS table,
-  small calls use 128-row tiles too. Size `m_max` to the largest batch you
-  serve.
-- Combine rows: bf16 by default, fp8 1x32 with `comb_rows="fp8"` (Usage).
-  aiter's with `combine_wire="auto"`: its small route as mori's small path
-  with fp8 rows, its staged route bf16 below a capacity of 1024 tokens per
-  rank and fp8 from 1024, its large route fp8; with `combine_wire="bf16"`:
-  bf16 on every route. Where one side's rows are bf16 and the other's fp8,
-  the outputs differ by the fp8 rounding of the expert rows (relL2 about
-  2.7e-2).
-- NaN: when a 32-value group of GEMM2's output holds a NaN, aiter writes a NaN
-  scale for the whole group. This kernel quantises the other values of the
-  group, so only that element is NaN.
-- The grid is persistent and has grid barriers. A kernel that waits on this
-  one must not run at the same time.
-- The shared expert is in the launch only on the small path (`shared_inter=`, Small calls).
-
-## Changes from example 14
-
-- One communicator with two device communicators, in place of two
-  communicators. Timing is the same.
-- The first call runs from zeroed state, with no setup call through the
-  standalone kernels.
-- There is no extra doorbell after each call. Main's SDMA drain re-rings a
-  lost doorbell.
-- One instance serves any token count up to `m_max`, and the count may differ
-  per rank. Example 14 ran one token count per process.
-- The 64 -> 128 tile fallback (above).
-- The per-call choices (How it works) have no switch; `MM_FX=0` turns off the
-  fixed-cost set and `MM_RULE=0` DeepSeek V4's layout settings, at construction.
-- GEMM2's items are 128 x 512 from `inter` 3072 and 256 x 256 below it (V4.1
-  Flash: but see `MM_RULE`, DeepSeek V4): with the single-workgroup layout
-  Flash (`inter` 2304) ran 5-12 % slower with 128 x 512 at up to 1024 tokens.
-
-## Validation
+### Validation
 
 - `tests/python/cco/test_mega_moe_op.py` (8 ranks) checks against a torch
   reference that emulates the three rounding points (MX fp8 at the input and

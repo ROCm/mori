@@ -19,15 +19,17 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""CPU checks of the MegaMoE small path's window layout, capacity rules and bucket table.
+"""CPU checks of the MegaMoE small path's window layout, capacity rules and bucket table, and of the switches.
 
-Loads ``mega_moe/small.py`` and ``_vendor/small/config.py`` by path: both import nothing heavy, so this
-runs without a GPU, torch or a built mori.
+Loads ``mega_moe/small.py``, ``options.py`` and ``_vendor/small/config.py`` by path: they import nothing heavy, so
+this runs without a GPU, torch or a built mori.
 """
 
 import importlib.util
 import itertools
 import os
+import re
+import sys
 
 import pytest
 
@@ -39,11 +41,13 @@ _PKG = os.path.join(
 def _load(name, rel):
     spec = importlib.util.spec_from_file_location(name, os.path.join(_PKG, rel))
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
 
 
 S = _load("mm_small", "small.py")
+OPT = _load("mm_options", "options.py")
 C = _load("mm_small_config", os.path.join("_vendor", "small", "config.py"))
 W, E, H, NI, K = 8, 16, 6144, 3072, 4
 #: M3 / M3.1 Flash at EP8 and EP4
@@ -308,12 +312,151 @@ def test_selection_rule():
     assert not sel(512, 4096, None) and sel(512, 4096, 512) and not sel(512, 4096, 513)
 
 
+def _clean_env(monkeypatch):
+    for name, *_ in OPT.switches():
+        monkeypatch.delenv(name, raising=False)
+
+
 def test_env_override(monkeypatch):
-    monkeypatch.delenv("MM_SMALL", raising=False)
-    assert S.small_from_env(256) == 256 and S.small_from_env(None) is None
+    _clean_env(monkeypatch)
+    read = OPT.Options.read
+    assert read(small=256).small == 256 and read(small=None).small is None
     for v, want in (("auto", None), ("0", 0), ("512", 512)):
         monkeypatch.setenv("MM_SMALL", v)
-        assert S.small_from_env(256) == want
+        assert read(small=256).small == want
+
+
+def test_switch_values(monkeypatch):
+    """Defaults, parsing and precedence: a set variable, else the kwarg, else the default; empty is unset."""
+    _clean_env(monkeypatch)
+    read = OPT.Options.read
+    o = read()
+    assert (o.small, o.comb_rows, o.front_rows, o.ret_merge, o.split_calls) == (
+        None,
+        "bf16",
+        1,
+        0,
+        False,
+    )
+    assert (o.decode_comm, o.dc_vf, o.pass_max, o.b16_send) == (
+        False,
+        False,
+        1 << 15,
+        1.5,
+    )
+    assert (o.ret_merge_min, o.ret_merge_max, o.split_min, o.split_pack) == (
+        0,
+        0,
+        None,
+        None,
+    )
+    assert (o.split_gate, o.split_add, o.split_ctas, o.split_stamps) == (
+        True,
+        True,
+        64,
+        False,
+    )
+    assert (o.fx, o.rule, o.silu_rcp) == (1279, None, 0)
+    kw = dict(comb_rows="fp8", front_rows=0, ret_merge=3, split_calls=True)
+    o = read(**kw)
+    assert (o.comb_rows, o.front_rows, o.ret_merge, o.split_calls) == (
+        "fp8",
+        0,
+        3,
+        True,
+    )
+    for name, v in (
+        ("MM_COMB_ROWS", "bf16"),
+        ("MM_FRONT", "1"),
+        ("MM_RET_MERGE", "0"),
+        ("MM_SPLIT", "0"),
+    ):
+        monkeypatch.setenv(name, v)
+    o = read(**kw)
+    assert (o.comb_rows, o.front_rows, o.ret_merge, o.split_calls) == (
+        "bf16",
+        1,
+        0,
+        False,
+    )
+    monkeypatch.setenv("MM_FRONT", " ")
+    assert read(front_rows=0).front_rows == 0
+    cases = (
+        ("MM_SPLIT", (("1", True), ("2", False))),
+        ("MORI_MM_DECODE_COMM", (("engine", True), ("1", False))),
+        ("MORI_MM_DC_VF", (("1", True), ("0", False))),
+        ("MM_SPLIT_GATE", (("0", False), ("x", True))),
+        ("MM_SPLIT_ADD", (("0", False), ("1", True))),
+        ("MM_SPLIT_PACK", (("1", 1), ("0", 0), ("2", None))),
+        ("MM_SPLIT_STAMPS", (("1", True), ("2", False))),
+        ("MM_RULE", (("0", 0), ("3", 3))),
+        ("MM_B16_SEND", (("2", 2.0),)),
+    )
+    field = {
+        name: f
+        for f, (name, *_) in zip(OPT.Options.__dataclass_fields__, OPT.switches())
+    }
+    for name, vals in cases:
+        for v, want in vals:
+            monkeypatch.setenv(name, v)
+            assert getattr(read(), field[name]) == want, (name, v)
+    monkeypatch.delenv("MM_COMB_ROWS")
+    with pytest.raises(ValueError):
+        read(comb_rows="fp16")
+    with pytest.raises(TypeError):
+        read(split=True)
+
+
+def test_switch_agreement(monkeypatch):
+    """The alike switches give the rank-agreement words; the queue words are the SDMA-queue switches."""
+    _clean_env(monkeypatch)
+    o = OPT.Options.read()
+    names = [n for n, _ in o.agreement()]
+    alike = [(n, k) for n, k, _, a, _ in OPT.switches() if a]
+    assert names == [n + (f" / {k}=" if k else "") for n, k in alike]
+    assert [n for n, _ in o.queue_words()] == [
+        "MM_SPLIT / split_calls=",
+        "MORI_MM_DECODE_COMM",
+    ]
+    assert dict(o.agreement(small=512))["MM_SMALL / small="] == 512
+    monkeypatch.setenv("MM_FRONT", "0")
+    a, b = o.agreement(), OPT.Options.read().agreement()
+    msg = OPT.disagreement(names, [tuple(w for _, w in a), tuple(w for _, w in b)])
+    assert msg == "MM_FRONT / front_rows=: [1, 0]"
+
+
+_SWITCH = re.compile(r"\b(?:MORI_)?MM_[A-Z0-9_]+\b")
+#: the package files that read the environment besides options.py: vendored FlyDSL / aiter helpers
+_ENV_OK = {
+    os.path.join("_vendor", "buffer_ops.py"),
+    os.path.join("_vendor", "small", "buffer_ops.py"),
+    os.path.join("_vendor", "small", "tensor_shim.py"),
+}
+
+
+def test_switches_in_one_place():
+    """Every environment read is in options.py (or a vendored helper), and every MM_* name in the package and its
+    README is a switch of the table, which the options docstring and the README's switch table both list.
+    """
+    names = {n for n, *_ in OPT.switches()}
+    seen = set()
+    for d, _, files in os.walk(_PKG):
+        for f in files:
+            rel = os.path.relpath(os.path.join(d, f), _PKG)
+            if not f.endswith((".py", ".md")) or "__pycache__" in rel:
+                continue
+            src = open(os.path.join(d, f)).read()
+            if f.endswith(".py") and rel not in _ENV_OK | {"options.py"}:
+                assert not re.search(r"os\.environ|getenv", src), rel
+            found = set(_SWITCH.findall(src))
+            assert found <= names, (rel, sorted(found - names))
+            seen |= found
+    assert seen == names
+    doc = OPT.__doc__
+    readme = open(os.path.join(_PKG, "README.md")).read()
+    for n in names:
+        assert re.search(rf"^``{n}``", doc, re.M), n
+        assert re.search(rf"^\| `{n}`", readme, re.M), n
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)

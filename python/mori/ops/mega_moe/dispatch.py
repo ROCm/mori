@@ -73,7 +73,6 @@ from ._vendor.quant import (
 )
 
 PREP_BLOCK = 512
-PREP_WAVES = PREP_BLOCK // 64
 #: Row stores go through to memory (sc0|sc1), so retiring them is the release the copy
 #: engine needs; see ``gemm2_8wave.SEND_CM`` in example 11.
 SEND_CM = 1 | 16
@@ -1593,9 +1592,6 @@ def make_prepare_phase(
         return q0
 
     return prepare_phase, cfg
-
-
-LAYOUT_BLOCKS = 64
 
 
 def layout_lds_words(arena, ret_merge=0):

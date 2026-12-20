@@ -32,7 +32,6 @@ combine input, the per-token GEMM2 counts and the combine flags. GEMM1's output 
 from __future__ import annotations
 
 import inspect
-import os
 import warnings
 
 #: (world, experts per rank, hidden, inter, topk) of MiniMax M3 / M3.1 Flash at EP8
@@ -173,45 +172,6 @@ def _sriov_vf() -> bool:
     import glob
 
     return bool(glob.glob("/sys/bus/pci/drivers/amdgpu/*/physfn"))
-
-
-def decode_comm() -> bool:
-    """Env ``MORI_MM_DECODE_COMM=engine`` (alike on every rank): the small path's SDMA dispatch tail in the buckets
-    config DC_TAIL selects."""
-    return os.environ.get("MORI_MM_DECODE_COMM", "").strip() == "engine"
-
-
-def split_dispatch() -> bool:
-    """Env ``MM_SPLIT=1`` (alike on every rank): split decode calls, the dispatch kernel (rows to the peers on the copy
-    engines), the caller's ``shared_dense``, then the compute kernel; on the decode communicator (its queues come
-    from the op's first device communicator: ``MM_SPLIT=1`` or ``MORI_MM_DECODE_COMM=engine`` there). Calls below
-    the layout's threshold (config SPLIT_MIN, env ``MM_SPLIT_MIN``) and layouts without one run as before.
-    """
-    return os.environ.get("MM_SPLIT", "").strip() == "1"
-
-
-def split_pack(layout: tuple | None = None):
-    """The smallest EP-wide hint whose split calls send a peer only the rows of its tokens, None for none: config
-    SPLIT_PACK (env ``MM_SPLIT_PACK=1`` / ``0``: every split call / none); alike on every rank.
-    """
-    env = os.environ.get("MM_SPLIT_PACK", "").strip()
-    if env in ("0", "1"):
-        return 0 if env == "1" else None
-    from ._vendor.small import config as cfg
-
-    return None if layout is None else cfg.split_pack(layout)
-
-
-def split_gate() -> bool:
-    """Split calls post their copies at the dispatch kernel's entry, parked until it sets the call's epoch (env
-    ``MM_SPLIT_GATE=0``: posted after the rows)."""
-    return os.environ.get("MM_SPLIT_GATE", "").strip() != "0"
-
-
-def split_add() -> bool:
-    """Split calls' compute kernels add the caller's shared-expert rows to the routed sum (env ``MM_SPLIT_ADD=0``: the
-    op adds them after the kernel)."""
-    return os.environ.get("MM_SPLIT_ADD", "").strip() != "0"
 
 
 _DC_KERNELS: dict = {}
@@ -423,19 +383,6 @@ def small_window_bytes(
     return small_window_layout(world, epr, topk, hidden, cap)["total"] if cap else 0
 
 
-def small_from_env(small):
-    """``MM_SMALL=auto|0|256|512`` overrides ``small`` (set it alike on every rank)."""
-    v = os.environ.get("MM_SMALL", "").strip()
-    if not v:
-        return small
-    return None if v == "auto" else int(v)
-
-
-def small_front() -> int:
-    """``MM_FRONT`` (alike on every rank, default 1): bit 0 takes config FRONT_ROWS."""
-    return int(os.environ.get("MM_FRONT", "1").strip() or 0)
-
-
 def small_supported(*, world, epr, hidden, inter, topk, arch, num_cu, uncached) -> bool:
     """Whether the small path can run: gfx950 with 256 CUs (the kernel splits work over 8 XCDs), a shape of
     :data:`LAYOUTS`, and uncached cco windows (peer stores bypass the writer's L2)."""
@@ -611,6 +558,7 @@ class SmallPath:
         if len(set(mine)) != len(mine) or used & set(mine):
             raise RuntimeError(f"the kernel module's extra table words overlap: {mine}")
         self.op, self.cap, self.coh, self.kmod = op, int(cap), int(coh), kmod
+        opts = self.opts = op._opts
         self.rank, self.device = op.rank, op.device
         self._run = getattr(kmod, "_run_compiled", None)
         if self._run is None:
@@ -635,7 +583,7 @@ class SmallPath:
             extra["w2_args"] = True  # W2, W2-scale and output pointers after i32_rank
         knobs = knobs or {}
         # MM_FRONT's rows under the knobs, for a kernel module that takes them
-        front = cfg.front_rows(layout, small_front(), self.shared)
+        front = cfg.front_rows(layout, opts.front_rows, self.shared)
         if any(k not in params for r in front.values() for k in r):
             front = {}
         self.layout = layout
@@ -727,17 +675,23 @@ class SmallPath:
             if b in tail and "sdma_tail" not in kw:
                 kw["sdma_tail"] = tail[b]
         # MM_SPLIT=1: a routed op adds shared_dense itself, split or not
-        self.split_req = split_dispatch()
+        self.split_req = opts.split_calls
         self.split = self.split_req and "split_in" in params
         if self.split:
             # calls whose EP-wide hint has at least split_min tokens split (config SPLIT_MIN, env MM_SPLIT_MIN)
-            env = os.environ.get("MM_SPLIT_MIN", "")
-            self.split_min = int(env) if env else cfg.split_min(layout, self.shared)
+            self.split_min = opts.split_min
+            if self.split_min is None:
+                self.split_min = cfg.split_min(layout, self.shared)
             self.split = self.split_min is not None
-        self.split_pack_min = split_pack(layout)
+        # the smallest EP-wide hint whose split calls send a peer only its tokens' rows, None for none: config
+        # SPLIT_PACK (env MM_SPLIT_PACK=1 / 0: every split call / none)
+        pk = opts.split_pack
+        self.split_pack_min = (
+            cfg.split_pack(layout) if pk is None else (0 if pk else None)
+        )
         self._sp_pack = self.split_pack_min is not None
         dc_want = self.split or (
-            decode_comm()
+            opts.decode_comm
             and "sdma_tail" in params
             and any(_tail_s(kw) for kw in self._kw.values())
         )
@@ -897,7 +851,7 @@ class SmallPath:
             if self.split:
                 self._split_setup(t, W)
             # the tail only with MORI_MM_DECODE_COMM=engine (split calls set up the communicator too)
-            self._tail_on = self.dc is not None and decode_comm()
+            self._tail_on = self.dc is not None and opts.decode_comm
             for b, kw in self._kw.items():
                 if not self._tail_on or not _tail_s(kw):
                     kw.pop("sdma_tail", None)
@@ -935,17 +889,19 @@ class SmallPath:
         from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
         from mori.tensor_utils import from_gpu_ptr
 
+        from .options import mori_flag
+
         op, kmod, comm = self.op, self.kmod, self.op.comm
         nq, qid = kmod.DC_QUEUES, kmod.TAIL_Q
         if kmod.DC_WORDS != _DC_WORDS:
             raise RuntimeError("the kernel module's DC_WORDS differs from small.py's")
         have = op.prep.dev_comm.sdma_num_queue if op.prep is not None else 0
         why = None
-        if _sriov_vf() and os.environ.get("MORI_MM_DC_VF", "") != "1":
+        if _sriov_vf() and not self.opts.dc_vf:
             why = "an SR-IOV VF (MORI_MM_DC_VF=1 allows it)"
-        elif os.environ.get("MORI_ENABLE_SDMA", "") != "1":
+        elif not mori_flag("MORI_ENABLE_SDMA"):
             why = "MORI_ENABLE_SDMA=1 is not set"
-        elif os.environ.get("MORI_SDMA_ALIGN_DEVICE_DOORBELL", "") != "1":
+        elif not mori_flag("MORI_SDMA_ALIGN_DEVICE_DOORBELL"):
             # without it queues q and q ^ 1 may share an engine
             why = "MORI_SDMA_ALIGN_DEVICE_DOORBELL=1 is not set"
         elif have < nq:
@@ -1038,7 +994,7 @@ class SmallPath:
             )
             return
         # MM_SPLIT_STAMPS=1 (test): both kernels' clocks in the split words (split_stamps)
-        self._sp_stamps = os.environ.get("MM_SPLIT_STAMPS", "") == "1"
+        self._sp_stamps = self.opts.split_stamps
         n = kmod.split_layout(W, self.cap, op.topk)["total"]
         self.sp_mem = op.comm.alloc_mem(n, cached=False)
         self.sp_win = op.comm.register_window(self.sp_mem.ptr, self.sp_mem.size)
@@ -1055,7 +1011,7 @@ class SmallPath:
             self.srcmap.numel(), dtype=torch.int32, device=self.device
         )
         t[kmod.SPLIT_MAP_SLOT] = self._sp_map.data_ptr()
-        ctas = int(os.environ.get("MM_SPLIT_CTAS", "") or 64)
+        ctas = self.opts.split_ctas
         # by the call's MM_RET_MERGE R (the merging variant stages the merge fields and the skip words) and packing
         self._sp_launch = {
             (r, p): dc_kernels.build_split_dispatch(
@@ -1068,7 +1024,7 @@ class SmallPath:
                 merge=r,
                 epr=op.experts // W,
                 pack=p,
-                gate=split_gate(),
+                gate=self.opts.split_gate,
             )
             for r in {0, self.rm}
             for p in ({False, True} if self._sp_pack else {False})
@@ -1538,16 +1494,12 @@ __all__ = [
     "LAYOUT_ACT",
     "SmallPath",
     "compile_kwargs",
-    "decode_comm",
     "peer_offsets",
+    "release_parked",
     "small_cap_rule",
-    "small_from_env",
     "small_selected",
     "small_supported",
     "small_window_bytes",
     "small_window_cap",
     "small_window_layout",
-    "split_dispatch",
-    "split_add",
-    "split_pack",
 ]
