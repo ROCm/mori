@@ -5214,6 +5214,10 @@ for _lay in LAYOUTS:
 #: 256 / 512 a token a wave), and buckets 8-256 touch the W2 scales on the producers only, after their sends
 #: (w2s_touch 2: the consumers' touch at launch held the producers' loads, first rows 6.7 -> 4.9 us at T 8-64).
 #: Routed chain 8, both orders on both halves: T 1-256 warm -2.6..-5.2 us a call, cold -0.9..-5.0; T 512 level.
+#: On top (cap 512, chain 8, position-balanced with an A/A copy, us a call, warm / cold): V4 Pro EP4 bucket 1 b_nt 3
+#: (T 1-2 -2.4..-3.1 / -2.2..-5.5) and g2_steal in buckets 8-256 (a GEMM2 CTA out of units takes one from another
+#: XCD's slice: T 8-160 -8..-37 / -10..-38, T 192-383 -6..-16 / -3..-14); V4.1 Flash EP8 grid_mult 2 in buckets 4 /
+#: 16 (T 3-5 -1.2..-3.1 / -1.3..-3.2, T 12-23 -3.5..-4.6 / -4.4..-5.8; bucket 8 loses at T 7).
 FRONT_ROWS = {
     LAYOUT_V4P4: {
         0: dict(
@@ -5224,9 +5228,14 @@ FRONT_ROWS = {
             prod_ptr=True,
             prod_early=7,
         ),
-        **{b: dict(w2s_touch=2) for b in (8, 16, 32, 64, 128)},
-        256: dict(prod_early=3, w2s_touch=2),
+        1: dict(b_nt=3),
+        **{b: dict(w2s_touch=2, g2_steal=True) for b in (8, 16, 32, 64, 128)},
+        256: dict(prod_early=3, w2s_touch=2, g2_steal=True),
         512: dict(prod_early=3),
+    },
+    LAYOUT_V41F8: {
+        4: dict(grid_mult=2, waves_per_eu_hint=2),
+        16: dict(grid_mult=2),
     },
 }
 
@@ -5237,12 +5246,35 @@ FRONT_ROWS = {
 #: -7.7..-10.0 / -10.6..-14.5; V4.1 Flash EP8 bucket 512 -5.3..-6.3 / -8.0..-9.4; V4.1 Flash EP4 buckets 256-512
 #: -1.0..-4.5 / -1.5..-5.4 (T 256-512); M3 EP8 bucket 8 (T 6-11) -0.1..-0.9 / -5.5..-6.3. sh_xq_fix (x's rows by
 #: the free CTA's index, no claims): V4.1 Flash EP8 bucket 256 (T 192-383) -1.7..-3.4 / -1.8..-3.6.
+#: sh_wcm 515 (the shared GEMM1 weights sc0 nt, GEMM2 nt; one shared m-tile a call reads each line once): V4.1
+#: Flash EP8 buckets 8-32 (T 6-47 -0.9..-2.3 / -3.3..-5.1), V4.1 Flash EP4 buckets 8 / 16 (T 8-23 -1.2..-2.5 /
+#: -2.4..-3.8), V4 Pro EP8 bucket 4 (T 4-5 -1.1..-1.5 / -6.6..-7.2), M3 EP8 bucket 4 (T 3-5 -1.8..-2.5 / -5.1..-5.2),
+#: M3 EP4 bucket 4 (T 3-5 -1.4..-2.4 / -3.1..-4.9); elsewhere it wins cold only. The shared variants drop the routed
+#: rows that lose there: V4 Pro EP4 b_nt 0 in bucket 1 (T 2 cold +0.7), g2_steal off in buckets 8 / 128 / 256 (T 9
+#: +2.8, T 160 +2.1..+2.8, T 256 +8.5; buckets 16-64 keep it: T 12-95 -3.6..-14 / -4.8..-12); V4.1 Flash EP8
+#: grid_mult 1 in buckets 4 / 16 (level).
 SH_FRONT_ROWS = {
-    LAYOUT_V4P4: {b: dict(pg_touch=17) for b in (16, 32, 64, 128, 256)},
-    LAYOUT_V4P8: {512: dict(pg_touch=17)},
-    LAYOUT_V41F8: {256: dict(sh_xq_fix=True), 512: dict(pg_touch=17)},
-    LAYOUT_V41F4: {b: dict(pg_touch=17) for b in (256, 512)},
-    LAYOUT: {8: dict(pg_touch=17)},
+    LAYOUT_V4P4: {
+        1: dict(b_nt=0),
+        8: dict(g2_steal=False),
+        **{b: dict(pg_touch=17) for b in (16, 32, 64)},
+        **{b: dict(pg_touch=17, g2_steal=False) for b in (128, 256)},
+    },
+    LAYOUT_V4P8: {4: dict(sh_wcm=515), 512: dict(pg_touch=17)},
+    LAYOUT_V41F8: {
+        4: dict(grid_mult=1, waves_per_eu_hint=1),
+        8: dict(sh_wcm=515),
+        16: dict(grid_mult=1, sh_wcm=515),
+        32: dict(sh_wcm=515),
+        256: dict(sh_xq_fix=True),
+        512: dict(pg_touch=17),
+    },
+    LAYOUT_V41F4: {
+        **{b: dict(sh_wcm=515) for b in (8, 16)},
+        **{b: dict(pg_touch=17) for b in (256, 512)},
+    },
+    LAYOUT: {4: dict(sh_wcm=515), 8: dict(pg_touch=17)},
+    LAYOUT_EP4: {4: dict(sh_wcm=515)},
 }
 
 

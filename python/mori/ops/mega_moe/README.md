@@ -489,6 +489,14 @@ with no host work. The weights are the same `MegaMoeWeights`.
     T 256 the rows are stored by 2.6 us (p50) instead of 15.2 us, and the
     shared GEMM1 units, which wait for every row, start that much earlier.
     V4.1 Flash EP8 bucket 256.
+  - V4 Pro EP4: `b_nt` 3 in bucket 1 (routed), and `g2_steal` (a GEMM2 CTA
+    out of units takes one from another XCD's slice) in buckets 8-256 routed,
+    16-64 in the shared variants.
+  - V4.1 Flash EP8 routed: `grid_mult` 2 in buckets 4 / 16.
+  - Shared-expert mode, `sh_wcm` 515 (the shared GEMM1 weights loaded sc0 nt,
+    the GEMM2 weights nt: a call of one shared m-tile reads each line once):
+    V4.1 Flash EP8 buckets 8-32, V4.1 Flash EP4 buckets 8 / 16, V4 Pro EP8,
+    M3 EP8 and M3 EP4 bucket 4.
   - Every other layout and bucket runs the default kernels.
 
   Against `MM_FRONT=0`, capacity 512 (chain 8, uniform routes, both build
@@ -517,6 +525,33 @@ with no host work. The weights are the same `MegaMoeWeights`.
   on (V4 Pro EP4 routed T 480 / 512 -8.9 / -14.0 warm, fused T 512 -13.4;
   V4.1 Flash EP4 fused T 512 -8.3 warm, -9.6 cold), and the outputs are bit
   for bit those of the merge alone.
+
+  Those rows against the rows before them (capacity 512, chain 8, uniform
+  routes, a / new / a2 / new2 in a Latin square, EP4 on both halves; us a
+  call):
+
+  | | T | warm | cold |
+  |---|---|---|---|
+  | V4 Pro EP4 routed | 1-2 | -2.4..-3.1 | -2.2..-5.5 |
+  | V4 Pro EP4 routed | 8-160 | -8..-37 | -10..-38 |
+  | V4 Pro EP4 routed | 192-383 | -5.6..-16.4 | -3.3..-13.8 |
+  | V4 Pro EP4 fused | 12-95 | -3.6..-14.1 | -4.8..-12.3 |
+  | V4.1 Flash EP8 routed | 3-5 | -1.2..-3.1 | -1.3..-3.2 |
+  | V4.1 Flash EP8 routed | 12-23 | -3.5..-4.6 | -4.4..-5.8 |
+  | V4.1 Flash EP8 fused | 6-47 | -0.9..-2.3 | -3.3..-5.1 |
+  | V4.1 Flash EP4 fused | 8-23 | -1.2..-2.5 | -2.4..-3.8 |
+  | V4 Pro EP8 fused | 4-5 | -1.1..-1.5 | -6.6..-7.2 |
+  | M3 EP8 fused | 3-5 | -1.8..-2.5 | -5.1..-5.2 |
+  | M3 EP4 fused | 3-5 | -1.4..-2.4 | -3.1..-4.9 |
+
+  Against aiter with them (EP4 warm / cold, EP8 warm): V4 Pro EP4 routed
+  0.86-1.00 / 0.83-0.98 at T 1-320 (0.90-1.01 / 0.91-0.99 without them); V4 Pro EP4 fused 0.92-0.94 /
+  0.92-0.95 at T 12-80 (aiter routed + the dense shared expert); V4.1 Flash
+  EP4 fused 0.95-0.98 / 0.92-0.97 at T 8-23 (aiter's fused shared expert);
+  V4.1 Flash EP8 routed 0.94-0.96 at T 3-23; V4.1 Flash EP8 fused 0.96-1.00
+  at T 6-47; V4 Pro EP8 fused 0.87-0.90 at T 3-5; M3 EP8 fused 0.83-0.87 and
+  M3 EP4 fused 0.88-0.92 / 0.82-0.91 at T 3-5 (aiter + ATOM's dense shared
+  expert).
 - **Split calls (`split_calls=True` / `MM_SPLIT=1`, alike on every rank with `MM_SPLIT_MIN`;
   ranks that differ raise at construction, naming them).** A call that
   passes `shared_dense=` (on every rank, as the call's other arguments)
