@@ -142,9 +142,17 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   // lease/access state stays in atomics so the RouteGet path can mutate it
   // under the shared lock of the key's shard, exactly as today (§2a).
   struct BlockEntry {
+    explicit BlockEntry(std::chrono::system_clock::time_point now)
+        : metrics{now}, last_accessed_rep(now.time_since_epoch().count()) {}
+
     std::vector<Location> locations;
+    // Only creation time is immutable. Inspection reads recency and count from the atomics.
+    struct {
+      const std::chrono::system_clock::time_point created_at;
+    } metrics;
     std::atomic<int64_t> lease_expiry_rep{0};
-    std::atomic<int64_t> last_accessed_rep{0};
+    std::atomic<int64_t> last_accessed_rep;
+    std::atomic<uint64_t> atomic_access_count{0};
 
     void GrantLease(std::chrono::system_clock::time_point now,
                     std::chrono::system_clock::duration duration) {
@@ -158,6 +166,7 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
 
     void RecordAccessAtomic(std::chrono::system_clock::time_point now) {
       last_accessed_rep.store(now.time_since_epoch().count(), std::memory_order_release);
+      atomic_access_count.fetch_add(1, std::memory_order_relaxed);
     }
 
     std::chrono::system_clock::time_point GetLastAccessed() const {

@@ -98,8 +98,7 @@ size_t InMemoryMasterMetadataStore::ApplyAddOrRemoveLocked(
     Shard& shard, const std::string& node_id, const KvEvent& ev,
     std::chrono::system_clock::time_point now) {
   if (ev.kind == KvEvent::Kind::ADD) {
-    auto& entry = shard.entries[ev.key];
-    if (entry.locations.empty()) entry.RecordAccessAtomic(now);
+    auto& entry = shard.entries.try_emplace(ev.key, now).first->second;
     auto [loc, inserted] = FindOrInsertLocation(entry.locations, node_id, ev.tier, ev.logical_tier);
     // Idempotent; must run on duplicate ADDs too.
     shard.node_to_keys[node_id].insert(ev.key);
@@ -209,9 +208,8 @@ void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
     // Keep leases and recency even when this node owns the only copy of a retained key.
     RemoveNodeLocationsLocked(sh, node_id, next_keys);
     for (const KvEvent* ev : adds_by_shard[si]) {
-      auto [it, inserted] = sh.entries.try_emplace(ev->key);
-      if (inserted) it->second.RecordAccessAtomic(now);
-      FindOrInsertLocation(it->second.locations, node_id, ev->tier, ev->logical_tier).first->size =
+      auto& entry = sh.entries.try_emplace(ev->key, now).first->second;
+      FindOrInsertLocation(entry.locations, node_id, ev->tier, ev->logical_tier).first->size =
           ev->size;
     }
     if (!next_keys.empty()) sh.node_to_keys.emplace(node_id, std::move(next_keys));

@@ -296,8 +296,9 @@ class IMasterMetadataStore {
   // LookupBlock leaves leases and eviction order unchanged.
   virtual std::vector<Location> LookupBlock(const std::string& key) const = 0;
 
-  // Return the locations outside `exclude_nodes`. Only a nonempty result
-  // grants a lease until now + lease_duration and updates recency (hazard #4).
+  // RouteGet primitive. Atomically reads every location for `key`,
+  // filters out `exclude_nodes` and, for a nonempty result, grants a lease
+  // and records one access (hazard #4).
   virtual std::vector<Location> LookupBlockForRouteGet(
       const std::string& key, const std::unordered_set<std::string>& exclude_nodes,
       std::chrono::system_clock::time_point now,

@@ -321,16 +321,18 @@ Membership ledger + heartbeat ingestion.
 ### 4.2 GlobalBlockIndex
 
 `InMemoryMasterMetadataStore` implements the block index as a set of
-shards. Each key has a list of locations and two atomic timestamps for
-lease expiry and last access.
+shards. The master records creation time when it first registers a key.
+The access count starts at zero. Each successful route lookup and each
+local read reported by a peer counts once. Peers can coalesce local
+reads of the same key within a heartbeat.
 
 - An incremental ADD identifies a location by `(node_id, tier, logical_tier)`.
   Duplicate ADDs keep the original size. REMOVE drops only the matching
   location and deletes the key when its last location disappears.
 - A full sync replaces one node's locations in each shard. Keys still
-  present keep their lease and last access time, even with one replica.
-  Other nodes' locations are unchanged.
-- `LookupBlock` and `BatchExistsBlock` leave both timestamps unchanged.
+  present keep their lease, creation time, last access time and access
+  count, even with one replica. Other nodes' locations are unchanged.
+- `LookupBlock` and `BatchExistsBlock` leave leases and access metrics unchanged.
   A key with only an SSD copy still counts as resident.
 - `BatchLookupBlockForRouteGet` filters out excluded nodes under the
   shard's shared lock. Only keys with a remaining location receive a
