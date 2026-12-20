@@ -5,6 +5,20 @@
 
 find_library(_TEST_PROTOBUF_LIB NAMES protobuf libprotobuf REQUIRED)
 
+# The flavor src/umbp/CMakeLists.txt picks: umbp_common brings that one in, and a
+# test linking the other as well would load two copies of gRPC. Its gRPC targets
+# are not visible from this directory, hence the second find_package.
+find_package(gRPC CONFIG QUIET)
+if(TARGET gRPC::grpc++_unsecure)
+  set(_TEST_GRPCPP_LIB gRPC::grpc++_unsecure)
+elseif(TARGET gRPC::grpc++)
+  set(_TEST_GRPCPP_LIB gRPC::grpc++)
+elseif(TARGET grpc++)
+  set(_TEST_GRPCPP_LIB grpc++)
+else()
+  find_library(_TEST_GRPCPP_LIB NAMES grpc++ REQUIRED)
+endif()
+
 function(umbp_add_gtest_binary target)
   add_executable(${target} ${target}.cpp)
   target_link_libraries(${target} PRIVATE ${ARGN} GTest::gtest_main)
@@ -23,20 +37,6 @@ target_link_libraries(umbp_ualink_direct_driver PRIVATE umbp_core umbp_common
 
 umbp_add_gtest_binary(test_kv_indexer_reporter umbp_common)
 add_test(NAME umbp_kv_indexer_reporter COMMAND test_kv_indexer_reporter)
-
-# The flavor src/umbp/CMakeLists.txt picks: umbp_common brings that one in, and a
-# test linking the other as well would load two copies of gRPC. Its gRPC targets
-# are not visible from this directory, hence the second find_package.
-find_package(gRPC CONFIG QUIET)
-if(TARGET gRPC::grpc++_unsecure)
-  set(_TEST_GRPCPP_LIB gRPC::grpc++_unsecure)
-elseif(TARGET gRPC::grpc++)
-  set(_TEST_GRPCPP_LIB gRPC::grpc++)
-elseif(TARGET grpc++)
-  set(_TEST_GRPCPP_LIB grpc++)
-else()
-  find_library(_TEST_GRPCPP_LIB NAMES grpc++ REQUIRED)
-endif()
 
 function(umbp_add_grpc_binary target source gtest_target)
   add_executable(${target} ${source})

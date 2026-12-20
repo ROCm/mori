@@ -244,6 +244,9 @@ class ScopedStandaloneServer {
   ~ScopedStandaloneServer() {
     server_.Shutdown();
     if (thread_.joinable()) thread_.join();
+    // Shutdown can retain resources while L1 copies are pending.
+    unlink(standalone::UnixPathFromGrpcAddress(server_.address()).c_str());
+    unlink(standalone::DeriveFdSocketPath(server_.address()).c_str());
   }
 
   auto Connect() const { return CreateUMBPClient(config_); }

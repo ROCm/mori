@@ -21,6 +21,7 @@
 # SOFTWARE.
 import ctypes
 import gc
+import json
 import weakref
 
 import pytest
@@ -74,10 +75,10 @@ class MockPageFirstKVCache:
         return bytes(ctypes.string_at(self._buffer_ptr + v_offset, self.element_size))
 
 
-def _make_client(dram_capacity_bytes=4 * 1024 * 1024, ssd_dir=None, kv_indexer=None):
+def _make_client(*, kv_indexer=None, ssd_dir=None, serve_ssd=False):
     config = UMBPConfig()
     config.kv_indexer = kv_indexer
-    config.dram.capacity_bytes = dram_capacity_bytes
+    config.dram.capacity_bytes = 4 * 1024 * 1024
     config.ssd.enabled = ssd_dir is not None
     if ssd_dir is not None:
         config.ssd.storage_dir = str(ssd_dir)
@@ -85,6 +86,7 @@ def _make_client(dram_capacity_bytes=4 * 1024 * 1024, ssd_dir=None, kv_indexer=N
         config.ssd.segment_size_bytes = 4 * 1024 * 1024
         config.ssd.io.backend = umbp.UMBPIoBackend.Posix
         config.ssd.direct_io = False
+    if serve_ssd:
         dist = umbp.UMBPDistributedConfig()
         dist.medium = umbp.UMBPMedium.SSD
         config.distributed = dist
@@ -197,9 +199,18 @@ def test_batch_put_get_ranges_round_trip_and_shape_failure():
     assert client.clear()
 
 
-@pytest.fixture(params=["dram", "ssd"])
+@pytest.fixture(params=["dram", "ssd-enabled", "ssd"])
 def page_client(tmp_path, request):
-    return _make_client(ssd_dir=tmp_path / "ssd" if request.param == "ssd" else None)
+    # Enabling SSD alone keeps the implicit DRAM backend.
+    serve_ssd = request.param == "ssd"
+    client = _make_client(
+        ssd_dir=None if request.param == "dram" else tmp_path / "ssd",
+        serve_ssd=serve_ssd,
+    )
+    state = json.loads(client.get_pool_rules_state())
+    (backend,) = state["eviction_watermarks"].values()
+    assert backend["tier"] == ("SSD" if serve_ssd else "DRAM")
+    return client
 
 
 def test_batch_put_get_multiple_page_components(page_client):
