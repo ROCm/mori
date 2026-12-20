@@ -1,19 +1,16 @@
-# --------------------------------------------------------------------------
-# Tests in this directory compile against the current MasterClient /
-# MasterServer / PoolClient / PeerDramAllocator surface (Route* / Batch* /
-# event-driven index). They are split into three groups:
-#
-# * unit        - pure-logic tests (no gRPC / RDMA); always registered as CTest
-#   cases.
-# * integration - stand up in-process master/peer servers and exercise the gRPC
-#   + RDMA data path; registered as CTest cases under the "integration" label so
-#   environments without the required transport can skip them via `ctest -LE
-#   integration`.
-# * manual      - built but not registered with add_test, so `ctest` never runs
-#   it. One target: umbp_ualink_direct_driver.
-# --------------------------------------------------------------------------
+# Skip transport-dependent cases with ctest -LE integration.
+
+# Use add_test because discovery embeds paths and CMake versions from the build
+# image that can differ in the test image.
 
 find_library(_TEST_PROTOBUF_LIB NAMES protobuf libprotobuf REQUIRED)
+
+function(umbp_add_gtest_binary target)
+  add_executable(${target} ${target}.cpp)
+  target_link_libraries(${target} PRIVATE ${ARGN} GTest::gtest_main)
+  target_compile_features(${target} PRIVATE cxx_std_17)
+endfunction()
+
 # Manual two-tray UALink validation: every DRAM/HBM combination with the fabric
 # as the only transport. Needs fabric-ready GPUs on two trays of one vPOD, so
 # it is built but not registered with add_test.
@@ -24,10 +21,9 @@ endif()
 target_link_libraries(umbp_ualink_direct_driver PRIVATE umbp_core umbp_common
                       ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB})
 
-add_executable(test_kv_indexer_reporter test_kv_indexer_reporter.cpp)
-target_link_libraries(test_kv_indexer_reporter PRIVATE umbp_common GTest::gtest_main)
-target_compile_features(test_kv_indexer_reporter PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_kv_indexer_reporter umbp_common)
 add_test(NAME umbp_kv_indexer_reporter COMMAND test_kv_indexer_reporter)
+
 # The flavor src/umbp/CMakeLists.txt picks: umbp_common brings that one in, and a
 # test linking the other as well would load two copies of gRPC. Its gRPC targets
 # are not visible from this directory, hence the second find_package.
@@ -42,54 +38,33 @@ else()
   find_library(_TEST_GRPCPP_LIB NAMES grpc++ REQUIRED)
 endif()
 
+function(umbp_add_grpc_binary target source gtest_target)
+  add_executable(${target} ${source})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_link_options(${target} PRIVATE -Wl,--no-as-needed)
+  endif()
+  target_link_libraries(
+    ${target} PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
+                      ${_TEST_GRPCPP_LIB} ${gtest_target})
+endfunction()
+
 # MasterClient::FlushHeartbeat: immediate wakeup, no-op before start,
 # flush-while-in-flight.
-add_executable(test_umbp_master_client_flush_heartbeat
-               test_master_client_flush_heartbeat.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_master_client_flush_heartbeat PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_master_client_flush_heartbeat
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
+umbp_add_grpc_binary(test_umbp_master_client_flush_heartbeat
+                     test_master_client_flush_heartbeat.cpp gtest_main)
 add_test(NAME umbp_master_client_flush_heartbeat
          COMMAND test_umbp_master_client_flush_heartbeat)
 
-# NOTE: the metadata-store / external-KV / SSD-tier suite below registers each
-# binary as a single ctest via add_test(NAME ... COMMAND ...) rather than
-# gtest_discover_tests(). gtest_discover_tests bakes the build-time cmake's
-# version and absolute paths into the generated ctest include files; when the
-# suite is later run by the image's (different, and for pip builds already
-# deleted) ctest, parsing/running those files fails -- which made this job
-# red/flaky. add_test needs no build-time discovery and is independent of the
-# cmake version. Per-case granularity is lost (one ctest entry per binary), but
-# a failing case still fails its binary's entry.
-
 # MasterClient lifecycle: destructor budget, heartbeat thread shutdown, etc.
-add_executable(test_umbp_master_client_lifecycle
-               test_master_client_lifecycle.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_master_client_lifecycle PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_master_client_lifecycle
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
+umbp_add_grpc_binary(test_umbp_master_client_lifecycle
+                     test_master_client_lifecycle.cpp gtest_main)
 add_test(NAME umbp_master_client_lifecycle
          COMMAND test_umbp_master_client_lifecycle)
 
 # MasterClient AddCounter / SetGauge / Observe buffering + PoolClient byte
 # tracking integration.
-add_executable(test_umbp_client_metrics test_umbp_client_metrics.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_client_metrics PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_client_metrics PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
-                                   ${_TEST_GRPCPP_LIB} gtest)
+umbp_add_grpc_binary(test_umbp_client_metrics
+                     test_umbp_client_metrics.cpp gtest)
 # Registered as two cases from one binary: the buffering suites talk to a mock
 # service, while PoolClientLocalByteTracking stands up a real MasterServer and
 # belongs to the integration tier below. The default case excludes by name, so a
@@ -102,43 +77,21 @@ add_test(NAME umbp_client_metrics_pool_bytes
                  --gtest_filter=PoolClientLocalByteTrackingTest.*)
 
 # ScopedRpcTimer / MasterClient RPC latency instrumentation.
-add_executable(test_umbp_master_client_rpc_latency
-               test_master_client_rpc_latency.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_master_client_rpc_latency PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_master_client_rpc_latency
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
+umbp_add_grpc_binary(test_umbp_master_client_rpc_latency
+                     test_master_client_rpc_latency.cpp gtest_main)
 add_test(NAME umbp_master_client_rpc_latency
          COMMAND test_umbp_master_client_rpc_latency)
 
 # BatchRouteGet columnar response wire-format round-trip (node-table dedup,
 # 1-based node_ref, node_ref==0 -> not found, parallel tier/size columns). gRPC
 # mock master + real MasterClient; no RDMA.
-add_executable(test_umbp_batch_route_get_columnar
-               test_batch_route_get_columnar.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_batch_route_get_columnar PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_batch_route_get_columnar
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
+umbp_add_grpc_binary(test_umbp_batch_route_get_columnar
+                     test_batch_route_get_columnar.cpp gtest_main)
 add_test(NAME umbp_batch_route_get_columnar
          COMMAND test_umbp_batch_route_get_columnar)
 
 # Client-tag registration + metrics label injection.
-add_executable(test_umbp_tags test_umbp_tags.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_tags PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_tags PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
-                         ${_TEST_GRPCPP_LIB} gtest_main)
+umbp_add_grpc_binary(test_umbp_tags test_umbp_tags.cpp gtest_main)
 # Split like umbp_client_metrics: RealMasterServerTags needs a live MasterServer
 # with a Prometheus port; the other suites run against the store or a mock
 # service.
@@ -168,8 +121,7 @@ add_test(NAME umbp_types COMMAND test_umbp_types)
 add_executable(test_umbp_backend_policy_config test_backend_policy_config.cpp)
 target_link_libraries(test_umbp_backend_policy_config PRIVATE umbp_common
                                                               gtest_main)
-# The test loads the example policy shipped in configs/ instead of keeping its
-# own copy, so the file and the parser cannot drift apart unnoticed.
+# Test the shipped example to catch drift between the policy and parser.
 target_compile_definitions(
   test_umbp_backend_policy_config
   PRIVATE
@@ -234,7 +186,6 @@ target_compile_features(test_umbp_master_eviction_chain PRIVATE cxx_std_17)
 add_test(NAME umbp_master_eviction_chain
          COMMAND test_umbp_master_eviction_chain)
 
-# PageBitmapAllocator (peer-side per-tier page allocator primitive).
 add_executable(test_umbp_page_bitmap_allocator test_page_bitmap_allocator.cpp)
 target_link_libraries(test_umbp_page_bitmap_allocator PRIVATE umbp_common
                                                               gtest_main)
@@ -246,25 +197,12 @@ add_test(NAME umbp_page_bitmap_allocator
 # Registered as CTest cases under the "integration" label.
 # --------------------------------------------------------------------------
 
-add_executable(test_umbp_cross_node_smoke test_cross_node_smoke.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_cross_node_smoke PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_cross_node_smoke
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
+umbp_add_grpc_binary(test_umbp_cross_node_smoke
+                     test_cross_node_smoke.cpp gtest_main)
 add_test(NAME umbp_cross_node_smoke COMMAND test_umbp_cross_node_smoke)
 
-add_executable(test_umbp_pool_client_batch_put test_pool_client_batch_put.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_pool_client_batch_put PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_pool_client_batch_put
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
+umbp_add_grpc_binary(test_umbp_pool_client_batch_put
+                     test_pool_client_batch_put.cpp gtest_main)
 add_test(NAME umbp_pool_client_batch_put
          COMMAND test_umbp_pool_client_batch_put)
 
@@ -284,66 +222,34 @@ add_test(NAME umbp_tier_benchmark COMMAND test_umbp_tier_benchmark)
 # test_umbp_medium_selection — one medium per node: the UMBPMedium -> TierType
 # lowering, the per-medium validation, and (live, 2-node) the registry holding
 # exactly one backend plus a cross-node BatchPut onto an SSD-only peer.
-add_executable(test_umbp_medium_selection test_medium_selection.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_medium_selection PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_medium_selection
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
+umbp_add_grpc_binary(test_umbp_medium_selection
+                     test_medium_selection.cpp gtest_main)
 add_test(NAME umbp_medium_selection COMMAND test_umbp_medium_selection)
 
 # test_umbp_local_first — PoolClientConfig::local_first: a fully-local batch
 # never contacts the master.  Asserted by STOPPING the master and reading
 # anyway, with a local_first=false twin that must fail on the same data.
-add_executable(test_umbp_local_first test_local_first.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_local_first PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_local_first
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
+umbp_add_grpc_binary(test_umbp_local_first test_local_first.cpp gtest_main)
 add_test(NAME umbp_local_first COMMAND test_umbp_local_first)
 
 # test_umbp_peer_driven_eviction — a real master and DRAM node in each eviction
 # mode: local (default), master_ranked, and master (the master's rounds).
-add_executable(test_umbp_peer_driven_eviction test_peer_driven_eviction.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_peer_driven_eviction PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_peer_driven_eviction
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
+umbp_add_grpc_binary(test_umbp_peer_driven_eviction
+                     test_peer_driven_eviction.cpp gtest_main)
 add_test(NAME umbp_peer_driven_eviction COMMAND test_umbp_peer_driven_eviction)
 
 # test_umbp_no_master — the distributed client with master_address empty: same
 # data plane, no routing/registration/heartbeat, a local miss is final.  No
 # master is started in that file, so reaching for one hangs or crashes rather
 # than passing quietly.
-add_executable(test_umbp_no_master test_no_master.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_no_master PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_no_master
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
+umbp_add_grpc_binary(test_umbp_no_master test_no_master.cpp gtest_main)
 add_test(NAME umbp_no_master COMMAND test_umbp_no_master)
 
 # test_umbp_pool_client_ranges — ranged multi-buffer I/O through PoolClient:
 # local range reads/writes against the node's own medium, the remote path via
 # the scratch arena, range validation, and GPU caller buffers.
-add_executable(test_umbp_pool_client_ranges test_pool_client_ranges.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_pool_client_ranges PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_pool_client_ranges
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
+umbp_add_grpc_binary(test_umbp_pool_client_ranges
+                     test_pool_client_ranges.cpp gtest_main)
 add_test(NAME umbp_pool_client_ranges COMMAND test_umbp_pool_client_ranges
          --gtest_filter=-PoolClientRangesUnit.*)
 add_test(NAME umbp_pool_client_ranges_unit COMMAND test_umbp_pool_client_ranges
@@ -359,26 +265,14 @@ set_tests_properties(umbp_pool_client_ranges_fused PROPERTIES
 
 # test_umbp_cache_remote_range_fetches — what each cache_remote_range_fetches mode leaves on the
 # reading node after a remote ranged read, for whole and partial reads.
-add_executable(test_umbp_cache_remote_range_fetches test_cache_remote_range_fetches.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_cache_remote_range_fetches PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_cache_remote_range_fetches PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
-                                    ${_TEST_GRPCPP_LIB} gtest_main)
+umbp_add_grpc_binary(test_umbp_cache_remote_range_fetches
+                     test_cache_remote_range_fetches.cpp gtest_main)
 add_test(NAME umbp_cache_remote_range_fetches COMMAND test_umbp_cache_remote_range_fetches)
 
 # test_umbp_ssd_ranged_io — ranged multi-buffer I/O on an SSD-medium node
 # (doc/design-ssd-ranged-io.md, D0): the capability flag now turning on the
 # arena alone, plus local and remote ranged put/get against an SSD-only peer.
-add_executable(test_umbp_ssd_ranged_io test_ssd_ranged_io.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_ssd_ranged_io PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_umbp_ssd_ranged_io
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
+umbp_add_grpc_binary(test_umbp_ssd_ranged_io test_ssd_ranged_io.cpp gtest_main)
 add_test(NAME umbp_ssd_ranged_io COMMAND test_umbp_ssd_ranged_io)
 
 # test_umbp_range_map — the object-range -> page-range arithmetic on its own.
@@ -410,17 +304,9 @@ set_tests_properties(umbp_cross_node_smoke umbp_pool_client_batch_put
 add_executable(bench_umbp_pool_rules bench_pool_rules.cpp)
 target_link_libraries(bench_umbp_pool_rules PRIVATE umbp_common)
 
-# ===========================================================================
-# Metadata-store / external-KV / SSD-tier suite (migrated from src/umbp/tests).
-# These link umbp_common (pure logic). Each binary is registered as a single
-# ctest via add_test (see the NOTE above).
-# ===========================================================================
+# Metadata, storage and L1 tests.
 
-# IMasterMetadataStore header self-compile gate: this TU includes only the
-# interface header, so building it proves the header is self-contained. No
-# add_test — there is nothing to assert at runtime, and the interface's
-# polymorphic use is exercised for real by test_in_memory_master_metadata_store,
-# which drives every case through IMasterMetadataStore&.
+# Compile the interface header in isolation to catch missing includes.
 add_library(umbp_master_metadata_store_self_compile OBJECT
             master_metadata_store_self_compile.cpp)
 target_link_libraries(umbp_master_metadata_store_self_compile
@@ -428,100 +314,63 @@ target_link_libraries(umbp_master_metadata_store_self_compile
 target_compile_features(umbp_master_metadata_store_self_compile
                         PRIVATE cxx_std_17)
 
-# test_in_memory_master_metadata_store — behavioral suite for the
-# InMemoryMasterMetadataStore implementation of IMasterMetadataStore.
-add_executable(test_in_memory_master_metadata_store
-               test_in_memory_master_metadata_store.cpp)
-target_link_libraries(test_in_memory_master_metadata_store
-                      PRIVATE umbp_common GTest::gtest_main)
-target_compile_features(test_in_memory_master_metadata_store PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_in_memory_master_metadata_store umbp_common)
 add_test(NAME test_in_memory_master_metadata_store COMMAND test_in_memory_master_metadata_store)
 
-# test_page_backend — PageBackend (formerly PeerDramAllocator), one instance
-# == one medium (backend-agnostic refactor Phase 2)
 # L1 block pools: slot table, eviction order, cross-pool fetch and the gRPC
 # round trip, all over host memory.
-add_executable(test_l1_pool test_l1_pool.cpp)
-target_link_libraries(test_l1_pool PRIVATE umbp_l1 GTest::gtest_main)
-target_compile_features(test_l1_pool PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_l1_pool umbp_l1)
 add_test(NAME umbp_l1_pool COMMAND test_l1_pool)
 
 # The L1 pools over the UMBP store: what they evict becomes objects of an
 # embedded client's DRAM medium and is read back out of it. Host memory
 # throughout, so it needs no GPU and no fabric.
-add_executable(test_l1_backing_store test_l1_backing_store.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_l1_backing_store PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  test_l1_backing_store PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
-                                ${_TEST_GRPCPP_LIB} gtest_main)
+umbp_add_grpc_binary(test_l1_backing_store test_l1_backing_store.cpp gtest_main)
 add_test(NAME umbp_l1_backing_store COMMAND test_l1_backing_store)
 
 # HipMemoryApi::CopyBatch when the runtime fails under it, on real devices
 # (skipped with fewer than two GPUs). The two HIP calls are wrapped at link
 # time so the test can make one of them fail.
-add_executable(test_l1_hip_copy test_l1_hip_copy.cpp)
-target_link_libraries(test_l1_hip_copy PRIVATE umbp_l1 hip::host
-                                               GTest::gtest_main)
+umbp_add_gtest_binary(test_l1_hip_copy umbp_l1 hip::host)
 target_link_options(
   test_l1_hip_copy PRIVATE -Wl,--wrap=hipMemcpyAsync
   -Wl,--wrap=hipStreamCreateWithFlags)
-target_compile_features(test_l1_hip_copy PRIVATE cxx_std_17)
 add_test(NAME test_l1_hip_copy COMMAND test_l1_hip_copy)
 
-add_executable(test_l1_peer test_l1_peer.cpp)
-target_link_libraries(test_l1_peer PRIVATE umbp_l1 GTest::gtest_main)
-target_compile_features(test_l1_peer PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_l1_peer umbp_l1)
 add_test(NAME test_l1_peer COMMAND test_l1_peer)
 
-add_executable(test_l1_peer_rpc test_l1_peer_rpc.cpp)
-target_link_libraries(test_l1_peer_rpc PRIVATE umbp_l1 GTest::gtest_main)
-target_compile_features(test_l1_peer_rpc PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_l1_peer_rpc umbp_l1)
 add_test(NAME test_l1_peer_rpc COMMAND test_l1_peer_rpc)
 
-add_executable(test_page_backend test_page_backend.cpp)
-target_link_libraries(test_page_backend PRIVATE umbp_common
-                                                GTest::gtest_main)
-target_compile_features(test_page_backend PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_page_backend umbp_common)
 add_test(NAME test_page_backend COMMAND test_page_backend)
 
 # BackendRegistry dispatch and the heartbeat event aggregation MediumBackend
 # absorbed from OwnedLocationSource. MockBackend is only the test double.
-add_executable(test_backend_registry test_backend_registry.cpp)
-target_link_libraries(test_backend_registry PRIVATE umbp_common GTest::gtest_main)
-target_compile_features(test_backend_registry PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_backend_registry umbp_common)
 add_test(NAME test_backend_registry COMMAND test_backend_registry)
 
 # test_peer_pool — implicit default Pool, SingleBackendPolicy compatibility,
 # logical key placement, named same-tier backend dispatch, and recovery fallback.
-# Registered under the umbp_ prefix so CI's ctest filter picks it up.
-add_executable(test_peer_pool test_peer_pool.cpp)
-target_link_libraries(test_peer_pool PRIVATE umbp_common GTest::gtest_main)
-target_compile_features(test_peer_pool PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_peer_pool umbp_common)
 add_test(NAME umbp_peer_pool COMMAND test_peer_pool)
 
 # test_pool_rules — per-pool rule tables: parsing, the four decisions, the
 # weighted eviction order and the per-class counters, on a hand-moved clock.
-add_executable(test_pool_rules test_pool_rules.cpp)
-target_link_libraries(test_pool_rules PRIVATE umbp_common GTest::gtest_main)
-target_compile_features(test_pool_rules PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_pool_rules umbp_common)
 add_test(NAME umbp_pool_rules COMMAND test_pool_rules)
 
 # test_transfer_engine — the Phase 6 transfer layer without gRPC or RDMA:
 # every engine's planner, LocalCopyEngine's executor and the composite's routing.
 # MoriIoEngine's transfers need a fabric: see test_cross_node_smoke.
-add_executable(test_transfer_engine test_transfer_engine.cpp)
-target_link_libraries(test_transfer_engine PRIVATE umbp_common GTest::gtest_main)
-target_compile_features(test_transfer_engine PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_transfer_engine umbp_common)
 add_test(NAME test_transfer_engine COMMAND test_transfer_engine)
 
 # test_local_rdma_copy — UMBP_LOCAL_RDMA_COPY end to end: a registered host buffer and
 # a registered GPU buffer copied through the NIC loopback, both ways, bytes checked.
 # Needs a GPU and an RDMA NIC; skips without them.
-add_executable(test_local_rdma_copy test_local_rdma_copy.cpp)
-target_link_libraries(test_local_rdma_copy PRIVATE umbp_common GTest::gtest_main)
-target_compile_features(test_local_rdma_copy PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_local_rdma_copy umbp_common)
 add_test(NAME test_local_rdma_copy COMMAND test_local_rdma_copy)
 
 # test_component_metrics — the observability seam: MetricPublisher's delta /
@@ -529,27 +378,19 @@ add_test(NAME test_local_rdma_copy COMMAND test_local_rdma_copy)
 # series from the MediumBackend interface alone (asserted against MockBackend,
 # which carries no metrics code — that is the genericity guarantee), and the
 # composite transfer engine's per-engine byte/plan accounting.
-add_executable(test_component_metrics test_component_metrics.cpp)
-target_link_libraries(test_component_metrics PRIVATE umbp_common
-                                                     GTest::gtest_main)
-target_compile_features(test_component_metrics PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_component_metrics umbp_common)
 add_test(NAME test_component_metrics COMMAND test_component_metrics)
 
 # test_prometheus_metric_sink — the masterless end of the same seam: the sink
 # that serves a node's own metrics when there is no master to ship them to, and
 # the rule deciding whether the standalone server binds a port for it at all.
-add_executable(test_prometheus_metric_sink test_prometheus_metric_sink.cpp)
-target_link_libraries(test_prometheus_metric_sink PRIVATE umbp_common
-                                                          GTest::gtest_main)
-target_compile_features(test_prometheus_metric_sink PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_prometheus_metric_sink umbp_common)
 add_test(NAME test_prometheus_metric_sink COMMAND test_prometheus_metric_sink)
 
 # test_activity_summary — the periodic INFO line that replaced the per-key DEBUG
 # logs on the offload / load / evict / promote / demote paths. Pure rendering,
 # so the deltas, units and the idle case are testable without a pool.
-add_executable(test_activity_summary test_activity_summary.cpp)
-target_link_libraries(test_activity_summary PRIVATE umbp_common GTest::gtest_main)
-target_compile_features(test_activity_summary PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_activity_summary umbp_common)
 add_test(NAME test_activity_summary COMMAND test_activity_summary)
 
 # test_gds_engine — GdsEngine routing/planning (no GPU) plus a GPU + hipFile
@@ -558,19 +399,14 @@ add_test(NAME test_activity_summary COMMAND test_activity_summary)
 # already carries the UMBP_ENABLE_GDS definition in that case and dlopen's
 # libhipfile itself, so this target links no hipfile library.
 if(TARGET hip::hipfile)
-  add_executable(test_gds_engine test_gds_engine.cpp)
-  target_link_libraries(test_gds_engine PRIVATE umbp_common hip::host GTest::gtest_main)
-  target_compile_features(test_gds_engine PRIVATE cxx_std_17)
+  umbp_add_gtest_binary(test_gds_engine umbp_common hip::host)
   add_test(NAME test_gds_engine COMMAND test_gds_engine)
 endif()
 
 # test_hbm_backend — the HBM medium and the engine that had to exist for it:
 # HbmCopyEngine's selection/planner (no GPU needed) plus real H2D/D2H/D2D bytes
 # and a Put/Get round trip against an hipMalloc'd pool (skipped without a GPU).
-add_executable(test_hbm_backend test_hbm_backend.cpp)
-target_link_libraries(test_hbm_backend PRIVATE umbp_common hip::host
-                                               GTest::gtest_main)
-target_compile_features(test_hbm_backend PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_hbm_backend umbp_common hip::host)
 add_test(NAME test_hbm_backend COMMAND test_hbm_backend)
 
 # test_hbm_copy_hsa — the SDMA batch copy (UMBP_HBM_COPY_HSA): fragment batches
@@ -604,9 +440,7 @@ set_tests_properties(
 # test_ssd_backend — SSD as a MediumBackend, staged through registered host
 # DRAM: Put spills to the tier, Get stages back under a read lease, and the
 # staging arena's exhaustion / reaping / eviction interactions.
-add_executable(test_ssd_backend test_ssd_backend.cpp)
-target_link_libraries(test_ssd_backend PRIVATE umbp_common GTest::gtest_main)
-target_compile_features(test_ssd_backend PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_ssd_backend umbp_common)
 add_test(NAME umbp_ssd_backend COMMAND test_ssd_backend)
 
 # test_peer_service_dispatch — PeerServiceServer dispatch through
@@ -614,67 +448,43 @@ add_test(NAME umbp_ssd_backend COMMAND test_ssd_backend)
 # backend-id-tagged opaque slot_id that makes Commit/Abort unambiguous,
 # mixed-backend batch ordering, and resolve/evict fan-out. Drives the real gRPC
 # surface, so it needs the generated proto + protobuf.
-add_executable(test_peer_service_dispatch test_peer_service_dispatch.cpp)
+umbp_add_gtest_binary(test_peer_service_dispatch umbp_common ${_TEST_PROTOBUF_LIB})
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_link_options(test_peer_service_dispatch PRIVATE -Wl,--no-as-needed)
 endif()
-target_link_libraries(
-  test_peer_service_dispatch PRIVATE umbp_common ${_TEST_PROTOBUF_LIB}
-                                     GTest::gtest_main)
-target_compile_features(test_peer_service_dispatch PRIVATE cxx_std_17)
 add_test(NAME test_peer_service_dispatch COMMAND test_peer_service_dispatch)
 
 # test_router_dedup — master-side BatchRoutePut dedup via IMasterMetadataStore
-add_executable(test_router_dedup test_router_dedup.cpp)
-target_link_libraries(test_router_dedup PRIVATE umbp_common GTest::gtest_main)
-target_compile_features(test_router_dedup PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_router_dedup umbp_common)
 add_test(NAME test_router_dedup COMMAND test_router_dedup)
 
 # test_peer_ssd_manager — SSD tier ownership (reachable again: SsdBackend is the
 # MediumBackend adapter that drives it)
-add_executable(test_peer_ssd_manager test_peer_ssd_manager.cpp)
-target_link_libraries(test_peer_ssd_manager PRIVATE umbp_common
-                                                    GTest::gtest_main)
-target_compile_features(test_peer_ssd_manager PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_peer_ssd_manager umbp_common)
 add_test(NAME test_peer_ssd_manager COMMAND test_peer_ssd_manager)
 
 # test_peer_ssd_single_flight — same-key read coalescing (leader/follower)
-add_executable(test_peer_ssd_single_flight test_peer_ssd_single_flight.cpp)
-target_link_libraries(test_peer_ssd_single_flight PRIVATE umbp_common
-                                                          GTest::gtest_main)
-target_compile_features(test_peer_ssd_single_flight PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_peer_ssd_single_flight umbp_common)
 add_test(NAME umbp_peer_ssd_single_flight COMMAND test_peer_ssd_single_flight)
 
 # test_peer_ssd_eviction — LRU + watermark eviction + in-flight guard
-add_executable(test_peer_ssd_eviction test_peer_ssd_eviction.cpp)
-target_link_libraries(test_peer_ssd_eviction PRIVATE umbp_common
-                                                     GTest::gtest_main)
-target_compile_features(test_peer_ssd_eviction PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_peer_ssd_eviction umbp_common)
 add_test(NAME test_peer_ssd_eviction COMMAND test_peer_ssd_eviction)
 
 # test_cache_remote_admission — cache_remote_fetches admission-gate unit test
 # (hermetic; no GPU/RDMA/master).
-add_executable(test_cache_remote_admission test_cache_remote_admission.cpp)
-target_link_libraries(test_cache_remote_admission PRIVATE umbp_common
-                                                          GTest::gtest_main)
-target_compile_features(test_cache_remote_admission PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_cache_remote_admission umbp_common)
 add_test(NAME test_cache_remote_admission COMMAND test_cache_remote_admission)
 
 # test_standalone_shm_ipc — memfd-backed host allocator registry plus raw UDS
 # fd handoff used by standalone-process mode.
-add_executable(test_standalone_shm_ipc test_standalone_shm_ipc.cpp)
-target_link_libraries(test_standalone_shm_ipc PRIVATE umbp_common
-                                                      GTest::gtest_main)
-target_compile_features(test_standalone_shm_ipc PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_standalone_shm_ipc umbp_common)
 add_test(NAME test_standalone_shm_ipc COMMAND test_standalone_shm_ipc)
 
 # test_standalone_gem_dmabuf — HIP GEM allocator buffers registered with a real
 # umbp_standalone_server through their dma-buf (they have no IPC handle). Skips
 # without a GPU and an RDMA NIC whose dma-buf MRs pin memory.
-add_executable(test_standalone_gem_dmabuf test_standalone_gem_dmabuf.cpp)
-target_link_libraries(test_standalone_gem_dmabuf PRIVATE umbp_common
-                                                         GTest::gtest_main)
-target_compile_features(test_standalone_gem_dmabuf PRIVATE cxx_std_17)
+umbp_add_gtest_binary(test_standalone_gem_dmabuf umbp_common)
 add_test(NAME test_standalone_gem_dmabuf COMMAND test_standalone_gem_dmabuf)
 # The server's RPATH is $ORIGIN (right once installed next to its libraries); in the
 # build tree they sit in their own directories, so the test hands it their paths.
@@ -694,22 +504,13 @@ set_tests_properties(
 # codec (batch_resolve_codec.h): encode/decode round-trip, page flattening, desc
 # dedup / omit_descs, malformed-response rejection, and the payload-size win.
 # Needs the generated proto (carried by umbp_common) + protobuf.
-add_executable(test_batch_resolve_codec test_batch_resolve_codec.cpp)
+umbp_add_gtest_binary(test_batch_resolve_codec umbp_common ${_TEST_PROTOBUF_LIB})
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_link_options(test_batch_resolve_codec PRIVATE -Wl,--no-as-needed)
 endif()
-target_link_libraries(
-  test_batch_resolve_codec PRIVATE umbp_common ${_TEST_PROTOBUF_LIB}
-                                   GTest::gtest_main)
-target_compile_features(test_batch_resolve_codec PRIVATE cxx_std_17)
 add_test(NAME test_batch_resolve_codec COMMAND test_batch_resolve_codec)
 # Virtual storage and modeled transfers through the production control plane; no GPU needed.
-add_executable(test_umbp_sim test_sim.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(test_umbp_sim PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(test_umbp_sim PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
-                                           ${_TEST_GRPCPP_LIB} GTest::gtest_main)
+umbp_add_grpc_binary(test_umbp_sim test_sim.cpp GTest::gtest_main)
 add_test(NAME umbp_sim COMMAND test_umbp_sim)
 set_tests_properties(umbp_sim PROPERTIES ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=0")
 add_test(NAME umbp_sim_fused COMMAND test_umbp_sim

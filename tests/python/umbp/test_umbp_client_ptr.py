@@ -82,6 +82,12 @@ def _make_client(dram_capacity_bytes=4 * 1024 * 1024, ssd_dir=None, kv_indexer=N
     if ssd_dir is not None:
         config.ssd.storage_dir = str(ssd_dir)
         config.ssd.capacity_bytes = 16 * 1024 * 1024
+        config.ssd.segment_size_bytes = 4 * 1024 * 1024
+        config.ssd.io.backend = umbp.UMBPIoBackend.Posix
+        config.ssd.direct_io = False
+        dist = umbp.UMBPDistributedConfig()
+        dist.medium = umbp.UMBPMedium.SSD
+        config.distributed = dist
     return UMBPClient(config)
 
 
@@ -191,8 +197,12 @@ def test_batch_put_get_ranges_round_trip_and_shape_failure():
     assert client.clear()
 
 
-def test_batch_put_get_multiple_page_components():
-    client = _make_client()
+@pytest.fixture(params=["dram", "ssd"])
+def page_client(tmp_path, request):
+    return _make_client(ssd_dir=tmp_path / "ssd" if request.param == "ssd" else None)
+
+
+def test_batch_put_get_multiple_page_components(page_client):
     mem_pool = MockPageFirstKVCache(num_pages=4, page_size=1, element_size=256)
 
     for page_idx in range(4):
@@ -200,20 +210,20 @@ def test_batch_put_get_multiple_page_components():
 
     keys = _expanded_keys([f"hash_{i}" for i in range(4)])
     ptrs, sizes = mem_pool.get_page_buffer_meta([0, 1, 2, 3])
-    assert client.batch_put_from_ptr(keys, ptrs, sizes) == [True] * len(keys)
+    assert page_client.batch_put_from_ptr(keys, ptrs, sizes) == [True] * len(keys)
 
     for page_idx in range(4):
         mem_pool.fill_page(page_idx, 0, 0)
 
-    assert client.batch_get_into_ptr(keys, ptrs, sizes) == [True] * len(keys)
+    assert page_client.batch_get_into_ptr(keys, ptrs, sizes) == [True] * len(keys)
 
     for page_idx in range(4):
         assert mem_pool.read_page_k(page_idx)[0] == ord("A") + page_idx
         assert mem_pool.read_page_v(page_idx)[0] == ord("a") + page_idx
 
-    assert client.batch_exists_consecutive(keys + ["missing_k"]) == len(keys)
-    assert client.clear()
-    assert client.batch_exists_consecutive(keys) == 0
+    assert page_client.batch_exists_consecutive(keys + ["missing_k"]) == len(keys)
+    assert page_client.clear()
+    assert page_client.batch_exists_consecutive(keys) == 0
 
 
 def test_repeated_put_keeps_original_value():
@@ -237,36 +247,18 @@ def test_repeated_put_keeps_original_value():
     assert client.clear()
 
 
-def test_batch_get_with_ssd_enabled(tmp_path):
-    client = _make_client(ssd_dir=tmp_path / "umbp_segmented")
-    mem_pool = MockPageFirstKVCache(num_pages=2, page_size=1, element_size=256)
-
-    mem_pool.fill_page(0, ord("M"), ord("N"))
-    keys = _expanded_keys(["seg_hash_0"])
-    ptrs, sizes = mem_pool.get_page_buffer_meta([0])
-
-    assert client.batch_put_from_ptr(keys, ptrs, sizes) == [True, True]
-    mem_pool.fill_page(0, 0, 0)
-    assert client.batch_get_into_ptr(keys, ptrs, sizes) == [True, True]
-    assert mem_pool.read_page_k(0)[0] == ord("M")
-    assert mem_pool.read_page_v(0)[0] == ord("N")
-    assert client.clear()
-
-
-@pytest.mark.parametrize("ssd_enabled", [False, True])
-def test_no_master_clear_allows_new_ranged_put_and_restore(tmp_path, ssd_enabled):
+def test_no_master_clear_allows_new_ranged_put_and_restore(page_client):
     """A successful local clear must reopen every backend for fresh writes."""
-    client = _make_client(ssd_dir=tmp_path / "reset-ssd" if ssd_enabled else None)
     key = "reset-range"
     for cycle in range(3):
         data = (ctypes.c_ubyte * 256)(*([cycle + 1] * 256))
         out = (ctypes.c_ubyte * 256)()
-        assert client.batch_put_ranges_from_ptr(
+        assert page_client.batch_put_ranges_from_ptr(
             [key], [256], [[ctypes.addressof(data)]], [[256]], [[0]]
         ) == [True]
-        assert client.batch_get_ranges_into_ptr(
+        assert page_client.batch_get_ranges_into_ptr(
             [key], [[ctypes.addressof(out)]], [[256]], [[0]]
         ) == [True]
         assert bytes(out) == bytes(data)
-        assert client.clear()
-        assert not client.exists(key)
+        assert page_client.clear()
+        assert not page_client.exists(key)
