@@ -1,42 +1,19 @@
 # Ranged I/O on the SSD Medium — Standalone UMBP Server and Distributed Master
 
-Ranged (sub-object) I/O is unavailable on any node whose medium is SSD. One
-expression turns it off:
+SSD supports ranged I/O. Masterless clients serve ranges locally. With a
+master, set `UMBPDistributedConfig.ranged_scratch_size` or, on a standalone
+server, `UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES` to provision both scratch
+arenas. Connectors should check `supports_ranged_io()` before issuing a
+ranged batch. A forwarding client learns the capability from `Ping`.
 
-```cpp
-// distributed_client.cpp:388
-return config_.distributed.has_value() && config_.distributed->medium != UMBPMedium::SSD;
-```
+A ranged put must cover the entire object. A local ranged get on file-backed
+SSD can stage only the aligned extent (§4.5). For a remote read the owner
+still stages the whole object, but the reader can transfer just the requested
+spans. See [pure SSD mode](pure-ssd-mode.md) for deployment.
 
-`pure-ssd-mode.md` describes the deployment this blocks: **every** node sets
-`medium: SSD`, so on that deployment `SupportsRangedIO()` is false cluster-wide,
-and the sglang tree connector falls back to whole-object I/O for every request.
-
-**Status: D0 landed** on `feat/umbp-ssd-ranged-io`. §3 is implemented and
-tested; D1, D1c, X1 and D2 remain open. §3.1 records one thing the
-implementation corrected about the shape of the fix.
-
-**Update: D1a + D1b + D1c implemented** (§4.5); X1 and D2 remain open. A
-layer-wise restore (1024 x 1.97 MB objects, 8 groups, two NVMe drives,
-io_uring) reads 1.88 GiB off the drives instead of 15.00 GiB, 0.32 s vs 1.52 s.
-
-This document covers the distributed data plane only — a client talking to a
-master, whether that client is a `DistributedClient` in-process or a standalone
-UMBP server forwarding for one. Written against `refactor/umbp-backend-agnostic`
-at `84adf761`.
-
-**Out of scope: local mode.** `StandaloneClient`, `LocalStorageManager` and the
-DRAM tier are not touched. Where this design reaches `SSDTier` /
-`ShardedSsdTier` it does so through `PeerSsdManager`, which deliberately owns a
-bare `TierBackend` and must not pull in `LocalStorageManager` or
-`LocalBlockIndex` (`peer_ssd_manager.h:55`); that is a peer-side dependency of
-the distributed path, not local mode leaking in. See §9 for the rest of the
-non-goals.
-
-Companion reading: `medium_backend.h` for the `MediumBackend` split,
-[`design-tree-connector-port.md`](design-tree-connector-port.md)
-§10.3/§12 for how ranged I/O entered the distributed data plane, and
-[`pure-ssd-mode.md`](pure-ssd-mode.md) for the deployment this work serves.
+The sections below record the original design at `84adf761` and the D0 and
+D1 implementation notes. Earlier limitations and proposals reflect those
+stages.
 
 ---
 
@@ -56,11 +33,8 @@ The consequence for ranged I/O is the crux of this document:
 > disk read happened at Resolve time, at full object size, before anyone said
 > which bytes they wanted.
 
-So the gate at `distributed_client.cpp:388` is not protecting a correctness
-hole. Lifting it yields a *correct* ranged path immediately, with **zero
-disk-side savings**. That is exactly the follow-up
-`design-tree-connector-port.md` §8 item 4 predicted, and it is why this work
-splits into "make it work" (§3) and "make it worth it" (§4, §5).
+D0 removed the SSD capability check (§3). Reducing the disk read required
+extent-aware staging (§4).
 
 ---
 
@@ -68,8 +42,7 @@ splits into "make it work" (§3) and "make it worth it" (§4, §5).
 
 1. **A backend does not move bytes.** `MediumBackend::Init` receives a
    `MemoryRegistrar`, not memory, and that is a compile-time fence
-   (`medium_backend.h`; §5 Rule C of the refactor doc). Nothing here adds a copy
-   method to a backend.
+   (`medium_backend.h`). Nothing here adds a copy method to a backend.
 2. **Pages tile the object, in order.** `PageLocation` carries
    `(buffer_index, page_index)` and nothing else (`types.h:149`);
    `BuildLocalRangeTransfers` maps an object offset to a page by division
@@ -319,31 +292,21 @@ needs a test that asserts *content*, not success.
 - `UMBP_SSD_EXTENT_STAGING=0` restores whole-object staging. `extent_stage`
   counts extent reads; `device_read` bytes count the window.
 
-## 5. D2 — ranged resolve on the peer wire
+In the original layer-wise restore benchmark (1,024 objects of 1.97 MB,
+eight groups, two NVMe drives and io_uring), D1 reduced device reads from
+15.00 GiB to 1.88 GiB and elapsed time from 1.52 s to 0.32 s.
 
-After D1 a locally-held key reads only its extent off disk. A remotely-held one
-still crosses the wire whole, because Phase 2 fetches the object into the scratch
-arena and slices it client-side (`pool_client.cpp:1758`).
+## 5. D2 — proposed ranged resolve on the peer wire
 
-Closing that means the requested extent must travel to the peer, and
-`umbp_peer.proto` has no notion of ranges today. Concretely: `ResolveKeyRequest`
-and `BatchResolveKeysRequest` gain an optional extent per key;
-`ResolveKeyResponse` and `BatchResolveKeysResponse` gain the matching
-`covered_offset`. `peer_service.cpp` passes both through to `BatchResolve`, which
-D1 already taught to take them.
+A reader can now transfer selected spans from an object staged by a remote
+peer. To also reduce disk reads on the peer, the resolve request would need
+to convey the requested extent before staging.
 
-The client then also stops needing the scratch arena for a remote ranged *get*:
-with the peer publishing an extent-scoped page, the reader can RDMA directly into
-its own scattered destinations, which is what `BuildLocalRangeTransfers` does for
-the local case. The arena stays required for remote ranged *put* — the object
-must be contiguous on the wire.
-
-D2 is deliberately last. It is the only piece with a wire-compatibility story: an
-old peer ignores the optional field and answers whole-object, which a new client
-must detect via `covered_offset == 0 && covered_size == size` and handle by
-slicing — i.e. exactly D0's behaviour, so the fallback is code that already
-exists. It is also the only piece that helps DRAM and HBM as much as SSD, so it
-can be justified on its own and does not need to wait for an SSD argument.
+The proposal adds an optional extent per key to `ResolveKeyRequest` and
+`BatchResolveKeysRequest`. The peer would pass the extents to `BatchResolve`
+and return the covered offset and size. Older peers may ignore the request,
+so readers must still accept a whole-object response and select the requested
+ranges from it.
 
 ---
 
@@ -409,7 +372,7 @@ than assumed:
 | **D1b** | extent-scoped staging via `ResolvedEntry::covered_offset` (§4.1, §4.2) | D0, D1a | **ranged get reads only its extent off disk** |
 | **D1c** | extent-aware single-flight coalescing (§4.4) | D1b | correctness — must land with D1b, not after |
 | **X1** | `MediumBackend::Contains` probe (§6) | — | removes a resolve-as-probe cost D0 exposes |
-| **D2** | ranged resolve on the peer wire (§5) | D1b | remote ranged get stops shipping whole objects |
+| **D2** | ranged resolve on the peer wire (§5) | D1b | owner reads only the requested extent from SSD |
 
 Recommended order: **D1a → D0 → D1b+D1c → X1 → D2.**
 
@@ -459,11 +422,10 @@ added and registered as the `umbp_ssd_ranged_io` integration case.
    argument — if anything D1 strengthens it, since an extent-scoped stage is a
    smaller bounce than a whole-object one. A `FileRef` backend remains the right
    answer for zero-copy and remains a strictly larger change.
-6. **Collapsing whole-object I/O into the degenerate ranged case.** Still open
-   from `design-tree-connector-port.md` §8 item 2; still not this work.
-7. **Making ranged I/O the default.** It stays opt-in behind the scratch arena.
-   Below some fetched fraction it wins and above it it loses; nothing here
-   changes that trade-off, only where it applies.
+6. **Combining whole-object and ranged I/O.** Whole-object operations keep
+   their own fast paths.
+7. **Making ranged I/O the default with a master.** It stays opt-in through
+   the scratch arenas.
 
 ---
 
@@ -561,18 +523,3 @@ why the ratio, not the absolute, is the reported figure.
 before D0 it declines ranged I/O outright; after, it should negotiate ranged and
 produce identical output. Equality of generated tokens against a whole-object run
 is the acceptance test.
-
----
-
-## 11. Support matrix, after
-
-| Client | Backend | Ranged get | Ranged put |
-|---|---|---|---|
-| `DistributedClient` | — | opt-in, all media incl. SSD (D0); extent-scoped disk reads (D1); extent-scoped wire (D2) | opt-in, all media incl. SSD (D0) |
-| `StandaloneProcessClient` | Distributed | same, inherited | same, inherited |
-| `StandaloneProcessClient` | Local | unchanged — out of scope (§9.1) | unchanged — out of scope (§9.1) |
-| `StandaloneClient` | — | unchanged — out of scope (§9.1) | unchanged — out of scope (§9.1) |
-
-`design-tree-connector-port.md` §9's matrix predates `abf38df7` and is stale on
-the local-mode rows independently of this work; it should be corrected to point
-here for the distributed rows once D0 lands.
