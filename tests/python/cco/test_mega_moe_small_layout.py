@@ -467,16 +467,23 @@ def test_bucket_table(cap, layout):
     rows = C.TABLES[layout][1][cap]
     aiter_buckets = tuple(b for b in (1, 4, 8, 16, 32, 64, 128, 256, 512) if b <= cap)
     assert tuple(sorted(rows)) == aiter_buckets
-    # mori's extra buckets on bucket 128's build: EP8 cap 512's 176; EP4's 192, routed only; V4 Pro EP4 cap 512's
-    # 385 on bucket 512's, shared only
-    extra = {}
-    if layout == EP4:
-        extra = {192: 128}
-    elif m3 and cap == 512:
-        extra = {176: 128}
-    sh_extra = {} if layout == EP4 else extra
-    if layout == V4P4 and cap == 512:
-        sh_extra = {385: 512}
+    # mori's extra buckets, {bucket: the bucket whose build it runs}, routed and shared: EP8 cap 512's 176 and EP4's
+    # 192 (routed only) on bucket 128's; at capacity 512, M3 EP8 416 / M3 EP4 384 / V4 Pro EP8 370 routed and M3 EP8
+    # / V4 Pro EP4 385, V4 Pro EP8 448 shared on bucket 512's, V4 Pro EP8 340 / 366 routed on bucket 256's, V4.1 Flash
+    # EP4 66 shared on bucket 128's
+    ro = {
+        (M3_LAYOUTS[0], 512): {176: 128, 416: 512},
+        (EP4, 256): {192: 128},
+        (EP4, 512): {192: 128, 384: 512},
+        (V4P8, 512): {340: 256, 366: 256, 370: 512},
+    }
+    sh = {
+        (M3_LAYOUTS[0], 512): {176: 128, 385: 512},
+        (V4P8, 512): {448: 512},
+        (V41F4, 512): {66: 128},
+        (V4P4, 512): {385: 512},
+    }
+    extra, sh_extra = ro.get((layout, cap), {}), sh.get((layout, cap), {})
     assert (
         C._extra(cap, layout, False) == extra
         and C._extra(cap, layout, True) == sh_extra
@@ -622,6 +629,10 @@ def test_overrides(cap, layout):
             "g2_steal",
         }
         for b in C.buckets(cap, layout):
+            if b not in table[cap]:
+                # an extra bucket runs its source's row
+                assert kw_of(b) == kw_of(C._extra(cap, layout)[b])
+                continue
             own = ovr.get(cap, {}).get(b, {})
             assert set(own) <= same_math, (b, set(own) - same_math)
             assert all(table[cap][b].get(k, 0) != v for k, v in own.items())
@@ -760,17 +771,22 @@ def test_prod_early_bound(cap, layout):
     with pytest.raises(ValueError, match="prod_early bit 4"):
         C.check_kwargs(cap, cap, {**kw, "prod_early": 7})
     tops = {b: C.max_tokens(cap, b, layout) for b in (1, 128, *extra, cap)}
-    want = {176: {128: 151, 176: 215}, 192: {128: 159, 192: 223}}
-    assert tops == {
-        1: 2,
-        128: 191,
-        cap: cap,
-        **(want[next(iter(extra))] if extra else {}),
+    want = {
+        (M3_LAYOUTS[0], 512): {128: 151, 176: 215, 416: 463},
+        (EP4, 256): {128: 159, 192: 223},
+        (EP4, 512): {128: 159, 192: 223, 384: 447},
+        (V4P8, 512): {340: 352, 366: 367, 370: 440},
     }
+    assert tops == {1: 2, 128: 191, cap: cap, **want.get((layout, cap), {})}
     assert C.max_tokens(cap, 128, layout, shared=True) == (151 if 176 in extra else 191)
-    if layout == V4P4 and cap == 512:
-        sh_tops = [C.max_tokens(cap, b, layout, shared=True) for b in (256, 385)]
-        assert sh_tops == [320, 448]
+    sh_want = {
+        (M3_LAYOUTS[0], 512): {256: 320, 385: 448},
+        (V4P8, 512): {256: 351, 448: 479},
+        (V41F4, 512): {64: 64, 66: 96},
+        (V4P4, 512): {256: 320, 385: 448},
+    }
+    for b, top in sh_want.get((layout, cap), {}).items():
+        assert C.max_tokens(cap, b, layout, shared=True) == top
 
 
 def test_config_kwargs_are_kernel_kwargs():

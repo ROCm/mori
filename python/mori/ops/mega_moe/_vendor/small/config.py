@@ -4996,15 +4996,31 @@ SH_AITER_ROWS = {
 #: EP4's 192: T 160-223 on bucket 128's build, so T 192-223 leave bucket 256 for front_split (per call, chain of 8,
 #: both orders, caps 256 and 512: uniform warm -1.9..-5.8 us, cold -3.2..-7.7; zipf -2.2..-12.7 as the mean of the
 #: two orders; hot within the A/A spread; the build without front_split: -1.6..+0.1). Routed only (SH_SKIP_EXTRA).
+#: The upper part of a bucket's range on the next bucket's build, where it is faster (chain 8, a / new / a2 / new2,
+#: EP4 on both halves, us a call warm / cold): M3 EP8 416, T 336-463 on bucket 512's (T 336-383 -3.3..-4.7 /
+#: -1.0..-2.8; T 288-320 cold level), M3 EP4 384, T 320-447 on bucket 512's (T 320-383 -3.0..-3.5 / -2.2..-3.3;
+#: T 288 cold level); routed only, the fused op level there. V4 Pro EP8 routed, bucket 256's range in three: 340 on
+#: its build with g2_pf 1 (FRONT_ROWS; T 298-352 -2.6..-8.7 / -1.8..-10.1; T 360-383 +0.7..+5.5), 366 on its build
+#: as before (T 353-367), 370 on bucket 512's (T 368-383 -1.2..-1.8 / -2.2..-5.4; T 352 warm level).
 EXTRA_BUCKETS = {
-    LAYOUT: {512: {176: 128}},
-    LAYOUT_EP4: {256: {192: 128}, 512: {192: 128}},
+    LAYOUT: {512: {176: 128, 416: 512}},
+    LAYOUT_EP4: {256: {192: 128}, 512: {192: 128, 384: 512}},
+    LAYOUT_V4P8: {512: {340: 256, 366: 256, 370: 512}},
 }
 #: extra buckets the shared-expert mode does not take: EP4's 192 is for bucket 128's front_split, which shared drops
-SH_SKIP_EXTRA = {LAYOUT_EP4: (192,)}
-#: extra buckets of the shared-expert mode only (as EXTRA_BUCKETS; the bucket-keyed shared tables repeat the source's
-#: entries): V4 Pro EP4's 385 runs T 321-448 on bucket 512's build (T 321-383 -29..-34 us against bucket 256's)
-SH_EXTRA_BUCKETS = {LAYOUT_V4P4: {512: {385: 512}}}
+#: (M3 EP8 416, M3 EP4 384, V4 Pro EP8 340 / 366 / 370: routed only)
+SH_SKIP_EXTRA = {LAYOUT: (416,), LAYOUT_EP4: (192, 384), LAYOUT_V4P8: (340, 366, 370)}
+#: extra buckets of the shared-expert mode only (as EXTRA_BUCKETS; fused op, chain 8, a / new / a2 / new2, EP4 on both
+#: halves, us a call warm / cold): on bucket 512's build M3 EP8 and V4 Pro EP4 385, T 321-448 (bucket 256's build
+#: steps up past T 320: M3 EP8 T 321-383 -14.6..-18.8 / -14.3..-17.4, V4 Pro EP4 -29..-34), V4 Pro EP8 448,
+#: T 352-479 (T 352-383 -2.1..-4.9 / -1.4..-6.8; T 344 cold level); on bucket 128's V4.1 Flash EP4 66, T 65-96
+#: (T 72-95 -7.6..-10.4 / -6.2..-8.9). The T past them up to the next bucket's own run that bucket's kernel as before.
+SH_EXTRA_BUCKETS = {
+    LAYOUT: {512: {385: 512}},
+    LAYOUT_V4P8: {512: {448: 512}},
+    LAYOUT_V41F4: {512: {66: 128}},
+    LAYOUT_V4P4: {512: {385: 512}},
+}
 
 
 def _extra(cap: int, layout: tuple, shared: bool | None = None) -> dict:
@@ -5052,7 +5068,7 @@ DC_TAIL = {
     (LAYOUT_EP4, False): {512: {256: 2, 512: 2}},
     (LAYOUT_V41F4, False): {512: {256: 2, 512: 2}},
     (LAYOUT_V4P4, False): {512: {256: 2, 512: 3}},
-    (LAYOUT_V4P4, True): {512: {385: 3, 512: 3}},
+    (LAYOUT_V4P4, True): {512: {512: 3}},
 }
 #: MM_RET_MERGE on the small path (BF16 rows): {(layout, shared): {cap: T}}, the smallest max_tokens of a call that
 #: merges when MM_RET_MERGE_MIN does not set it; a layout or capacity not listed merges only from MM_RET_MERGE_MIN.
@@ -5236,7 +5252,8 @@ for _lay in LAYOUTS:
 #: (T 1-2 -2.4..-3.1 / -2.2..-5.5) and g2_steal in buckets 8-256 (a GEMM2 CTA out of units takes one from another
 #: XCD's slice: T 8-160 -8..-37 / -10..-38, T 192-383 -6..-16 / -3..-14); V4.1 Flash EP8 grid_mult 2 in buckets 4 /
 #: 16 (T 3-5 -1.2..-3.1 / -1.3..-3.2, T 12-23 -3.5..-4.6 / -4.4..-5.8; bucket 8 loses at T 7); V4 Pro EP8 routed
-#: g2_steal in bucket 64 (T 48-95 -0.8..-3.0 / -1.2..-4.5, a / new / a2 / new2 Latin square).
+#: g2_steal in bucket 64 (T 48-95 -0.8..-3.0 / -1.2..-4.5, a / new / a2 / new2 Latin square) and g2_pf 1 in the
+#: extra bucket 340 (EXTRA_BUCKETS).
 FRONT_ROWS = {
     LAYOUT_V4P4: {
         0: dict(
@@ -5252,7 +5269,7 @@ FRONT_ROWS = {
         256: dict(prod_early=3, w2s_touch=2, g2_steal=True),
         512: dict(prod_early=3),
     },
-    LAYOUT_V4P8: {64: dict(g2_steal=True)},
+    LAYOUT_V4P8: {64: dict(g2_steal=True), 340: dict(g2_pf=1)},
     LAYOUT_V41F8: {
         4: dict(grid_mult=2, waves_per_eu_hint=2),
         16: dict(grid_mult=2),
@@ -5281,7 +5298,6 @@ SH_FRONT_ROWS = {
         8: dict(g2_steal=False),
         **{b: dict(pg_touch=17) for b in (16, 32, 64)},
         **{b: dict(pg_touch=17, g2_steal=False) for b in (128, 256)},
-        385: FRONT_ROWS[LAYOUT_V4P4][512],
     },
     LAYOUT_V4P8: {
         4: dict(sh_wcm=515),
@@ -5518,7 +5534,7 @@ SH_CAP_KWARGS = {
             (1, 4, 8, 16, 32, 64, 128, 256), {256: _SH_DCU160, 512: _SH_DCU160}
         )
     },
-    LAYOUT_V4P4: {512: _sh_rows((1, 4, 385, 512), {385: _SH_DCU160, 512: _SH_DCU160})},
+    LAYOUT_V4P4: {512: _sh_rows((1, 4, 512), {512: _SH_DCU160})},
 }
 for _lay, _caps in SH_CAP_KWARGS.items():
     for _cap, _sh in _caps.items():
@@ -5528,6 +5544,29 @@ for _lay, _caps in SH_CAP_KWARGS.items():
             _bad = set(_kw) - set(SH_ONLY_KWARGS) - {"num_dispatch_cu", "pg_touch"}
             assert not _bad, f"SH_CAP_KWARGS {_lay} {_cap} {_b}: unknown kwargs {_bad}"
             check_kwargs(_cap, _b, {**_row(_cap, _b, _lay), **_kw}, _lay, shared=True)
+
+
+def _fill_extra() -> None:
+    """An extra bucket takes its source's entries in the bucket-keyed tables, its own on top (as OVERRIDES)."""
+    for lay in LAYOUTS:
+        for cap in caps(lay):
+            tabs = [t.get(lay, {}) for t in (FRONT_ROWS, SH_FRONT_ROWS, SH_KWARGS)]
+            tabs.append(SH_CAP_KWARGS.get(lay, {}).get(cap, {}))
+            for b, src in _extra(cap, lay).items():
+                for rows in tabs:
+                    if src in rows:
+                        rows[b] = {**rows[src], **rows.get(b, {})}
+                keys = SH_AITER_KEYS.get(lay, {})
+                if src in keys:
+                    keys[b] = tuple(dict.fromkeys((*keys[src], *keys.get(b, ()))))
+            for shared in (False, True):
+                tail = DC_TAIL.get((lay, shared), {}).get(cap, {})
+                for b, src in _extra(cap, lay, shared).items():
+                    if src in tail:
+                        tail.setdefault(b, tail[src])
+
+
+_fill_extra()
 
 #: a rank's token counts (inclusive ranges) at which it runs the routed-only variant + the framework's dense shared
 #: expert when the call passes one (MegaMoeOp ``shared_dense``): routed + dense faster (chain of 8, both orders, us a
