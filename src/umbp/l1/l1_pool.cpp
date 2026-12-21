@@ -910,10 +910,8 @@ bool PoolManager::PeerHeldLocked(const Slot& slot) const {
              std::chrono::milliseconds(store_options_.peer_last_copy_ttl_ms);
 }
 
-bool PoolManager::WithdrawPeerAnswerLocked(const Holders& holders) {
-  if (!store_options_.peer_last_copy) return false;
+bool PoolManager::WithdrawPeerAnswerLocked(const Holders& holders, Clock::time_point at) {
   bool had = false;
-  const auto at = now_();
   for (const Holder& holder : holders) {
     Slot& slot = holder.pool->slots[holder.slot];
     had = had || slot.peer_held;
@@ -923,10 +921,15 @@ bool PoolManager::WithdrawPeerAnswerLocked(const Holders& holders) {
   return had;
 }
 
+bool PoolManager::WithdrawPeerAnswerLocked(const Holders& holders) {
+  return store_options_.peer_last_copy && WithdrawPeerAnswerLocked(holders, now_());
+}
+
 bool PoolManager::WithdrawPeerAnswersLocked(Group* group) {
   if (!store_options_.peer_last_copy) return false;
   bool had = false;
-  for (const auto& entry : group->content) had = WithdrawPeerAnswerLocked(entry.second) || had;
+  const auto at = now_();
+  for (const auto& entry : group->content) had = WithdrawPeerAnswerLocked(entry.second, at) || had;
   return had;
 }
 
@@ -1226,7 +1229,8 @@ void PoolManager::StoreWillDrop(const std::string& space, const std::vector<std:
   Group* group = GroupOfSpaceLocked(space);
   if (group == nullptr) return;
   if (!keys.empty()) NoteStorePressureLocked();
-  bool withdrawn = false;
+  const bool peer_last_copy = store_options_.peer_last_copy;
+  const auto at = peer_last_copy ? now_() : Clock::time_point{};
   for (const std::string& key : keys) {
     const auto entry = group->content.find(key);
     if (entry == group->content.end()) continue;
@@ -1237,10 +1241,10 @@ void PoolManager::StoreWillDrop(const std::string& space, const std::vector<std:
     if (holders.dropping == 0) holders.drop_gone = false;
     if (holders.dropping != UINT8_MAX) ++holders.dropping;
     // Peer last copy: a peer may have had its write of this key answered
-    // with the copy that is going. What it said before does not stand.
-    withdrawn = WithdrawPeerAnswerLocked(holders) || withdrawn;
+    // with the copy that is going. What it said before does not stand. The
+    // writer is woken by StoreDropped: until then the key is not offered.
+    if (peer_last_copy) WithdrawPeerAnswerLocked(holders, at);
   }
-  if (withdrawn) store_wake_.notify_one();
 }
 
 void PoolManager::StoreDropped(const std::string& space, const std::vector<std::string>& keys,
@@ -1253,6 +1257,8 @@ void PoolManager::StoreDropped(const std::string& space, const std::vector<std::
     }
     Group* group = GroupOfSpaceLocked(space);
     if (group == nullptr) return;
+    const bool peer_last_copy = store_options_.peer_last_copy;
+    const auto at = peer_last_copy ? now_() : Clock::time_point{};
     const uint64_t before = group->store_dropped_keys;
     for (size_t i = 0; i < keys.size(); ++i) {
       const bool dropped = i >= gone.size() || gone[i];
@@ -1275,7 +1281,7 @@ void PoolManager::StoreDropped(const std::string& space, const std::vector<std::
       ClearStoredLocked(&holders);
       unstored = true;
       // Peer last copy: as in StoreWillDrop, for an answer given since.
-      WithdrawPeerAnswerLocked(holders);
+      if (peer_last_copy) WithdrawPeerAnswerLocked(holders, at);
       // Held in L1: nothing is lost with it. Counted once, for the pool whose
       // copy is the newest.
       if (!holders.empty()) {
@@ -1735,6 +1741,10 @@ void PoolManager::AskPeersLocked(std::unique_lock<std::mutex>& lock, Pool* pool,
   // writes where a fetch here does not look.
   const Group* asked_group = pool->content_group;
   const uint64_t generation = asked_group == nullptr ? 0 : asked_group->generation;
+  // A Clear gave this group a key space of its own (a time stamp no other
+  // server has): no peer can answer for it, so none is asked and every last
+  // copy is written here, until this server restarts.
+  if (generation != 0) return;
   // An answer is as old as its question: stamped with the time before it.
   const auto asked_at = now_();
   peer_holds_retry_.resize(peers.size());
@@ -3708,6 +3718,13 @@ Status PoolManager::Clear(const std::string& pool_id) {
     // Peer last copy: what the group's other pools were told a peer holds was
     // said for the key space left behind, where the peer goes on writing.
     if (WithdrawPeerAnswersLocked(group)) store_wake_.notify_one();
+    if (store_options_.peer_last_copy) {
+      MORI_UMBP_WARN(
+          "[L1Pool] peer last copy: a Clear of pool {} moved group {} to a key space of its own; "
+          "no peer shares it, so nothing of this group is left to a peer until this server "
+          "restarts",
+          pool_id, pool->group);
+    }
     // Write-through: what the group's other pools still hold is written
     // again, where the group now looks.
     if (WriteAtPublishLocked()) {
