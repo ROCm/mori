@@ -32,10 +32,10 @@ The master server is a standalone binary built alongside the mori wheel.
    # After cmake build
    build/src/umbp/umbp_master
 
-   # Inside an installed wheel (auto-detected by UMBPMasterClient)
-   python/mori/umbp_master
+   # Importing mori.umbp discovers this binary under site-packages
+   mori/umbp_master
 
-   # Override at runtime
+   # Set the override before importing mori.umbp
    export UMBP_MASTER_BIN=/path/to/umbp_master
 
 **Usage:**
