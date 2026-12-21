@@ -355,6 +355,12 @@ class PeerPool {
   // abort is about to free. Pushes (reads of this node's tier) only read pages
   // their resolve holds in place, so they share the lock: several readers'
   // batches are copied side by side, and a pull or an abort waits for them.
+  // Known limit: the lock is not fair to its exclusive side. std::shared_mutex
+  // on glibc lets a new push in while a pull or an abort is waiting, so a pull,
+  // and every abort (BatchAbort takes the lock whenever fabric direct is on),
+  // waits for as long as pushes keep overlapping, and nothing bounds that wait.
+  // If writes or aborts are seen to stall under steady cross-tray reads, have
+  // new pushes wait while a pull or an abort is waiting.
   std::shared_mutex fabric_direct_mutex_;
   std::atomic<uint64_t> pulled_writes_{0};
   std::atomic<uint64_t> pulled_bytes_{0};
