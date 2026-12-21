@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (c0ec3fc2a) documentation</title>
+  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (61c489c1c) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=2ceb5297"></script>
+      <script src="_static/documentation_options.js?v=44af70cc"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -96,6 +96,7 @@
 <li class="toctree-l2"><a class="reference internal" href="#deployment-launcher-env-vars">Deployment / launcher env vars</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#host-memory-registered-for-gpu-access">Host memory registered for GPU access</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#l1-pools-over-the-store">L1 pools over the store</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#adaptive-l1-writeback">Adaptive L1 writeback</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#a-diagnostic-switch">A diagnostic switch</a></li>
 </ul>
 </li>
@@ -810,7 +811,7 @@ dropped, not written.</p>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_WRITE</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ahead</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">publish</span></code>: write-through. Every published block is offered to the store as soon as its owner’s writes have landed, the newest first, whether or not it is cold, held or a last copy; the first holder whose copy has landed writes it, once. For a store other ranks and nodes read what a rank has just computed from, and one that must already hold a block when an eviction that does not wait takes it. <code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_AHEAD</span></code> and the write at eviction stay as the fallback for a block the store refused.</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">adaptive</span></code> starts with publish writes and retains loaded copies until the first store pressure signal. It then follows the configured ahead and eviction rules and honors load removal. See the transition details below. <code class="docutils literal notranslate"><span class="pre">publish</span></code>: write-through. Every published block is offered to the store as soon as its owner’s writes have landed, the newest first, whether or not it is cold, held or a last copy; the first holder whose copy has landed writes it, once. For a store other ranks and nodes read what a rank has just computed from, and one that must already hold a block when an eviction that does not wait takes it. <code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_AHEAD</span></code> and the write at eviction stay as the fallback for a block the store refused.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_AHEAD</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
@@ -842,6 +843,27 @@ dropped, not written.</p>
 </tr>
 </tbody>
 </table>
+<section id="adaptive-l1-writeback">
+<h3>Adaptive L1 writeback<a class="headerlink" href="#adaptive-l1-writeback" title="Link to this heading"></a></h3>
+<p>Set <code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_WRITE=adaptive</span></code> on the L1 service. Initially, offer each
+published block to the background writer and keep a copy in the store after
+loading. The first request for space through held-key reporting (positive
+byte and key limits), or the first nonempty eviction notice for a known
+store space, changes the policy for all pools backed by this store.</p>
+<p>From that point, new publications use <code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_AHEAD</span></code> and
+<code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_WRITE_AT_EVICTION</span></code>. If <code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_LOAD_REMOVE=1</span></code>, future
+loads use the configured removal delay. Previously loaded copies remain
+eligible for ordinary store eviction. Outstanding copies and queued publish
+hints can still drain. Hints identify slots, so a reused slot can contribute
+an extra write after the switch.</p>
+<p>The switch stays in effect until the backing store is cleared or replaced.
+A pool clear or a temporary fall in utilization does not reset the policy.
+Without a pressure signal, the service stays in its initial mode.</p>
+<p>Keep a write path for after the switch: <code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_AHEAD</span></code> above 0,
+<code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_WRITE_AT_EVICTION=1</span></code> (the default), or both. With
+<code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_AHEAD=0</span></code> and <code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_WRITE_AT_EVICTION=0</span></code> nothing is
+written once the store has asked for space, and every last copy evicted from
+L1 after that is lost. The service warns about this combination at startup.</p>
 <p>The L1 stats (<code class="docutils literal notranslate"><span class="pre">Stats</span></code> RPC, <code class="docutils literal notranslate"><span class="pre">L1Client.stats()</span></code>) say what the store was given:
 <code class="docutils literal notranslate"><span class="pre">written_back_slots</span></code> (at eviction), <code class="docutils literal notranslate"><span class="pre">written_ahead_slots</span></code> (before it,
 write-through included), <code class="docutils literal notranslate"><span class="pre">loaded_slots</span></code>, <code class="docutils literal notranslate"><span class="pre">lost_slots</span></code>, and <code class="docutils literal notranslate"><span class="pre">published_slots</span></code>,
@@ -851,6 +873,7 @@ write-through is the writer’s backlog.</p>
 <p>A store call or a copy between pools that takes more than a second is logged
 at WARN when it returns, and one still out after ten seconds is logged once
 with what else is in flight.</p>
+</section>
 <section id="a-diagnostic-switch">
 <h3>A diagnostic switch<a class="headerlink" href="#a-diagnostic-switch" title="Link to this heading"></a></h3>
 <table class="docutils align-default">
