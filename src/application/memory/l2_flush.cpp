@@ -126,6 +126,8 @@ bool FlushL2BeforeFree(int device) {
   return env::IsEnvVarEnabled("MORI_FLUSH_L2_ON_UNCACHED_FREE") && FlushDevice(device, true);
 }
 
+bool FlushL2Now(int device) { return FlushDevice(device, true); }
+
 bool FlushL2BeforeRelease(const std::vector<hipMemGenericAllocationHandle_t>& handles) {
   if (!env::IsEnvVarEnabled("MORI_FLUSH_L2_ON_UNCACHED_FREE")) return false;
   std::unordered_set<int> devices;
