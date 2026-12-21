@@ -127,7 +127,7 @@ from mori.cco.device.flydsl.buffer import (
     _CDNA_BUFFER_FLAGS,
     create_buffer_resource_from_addr,
 )
-from mori.cco.device.fusion import MAX_PLAN_CHUNKS
+from mori.cco.device.fusion import MAX_PLAN_CHUNKS, PRODUCER_FENCES
 
 from ..gemm_ar._compat import i32_type, wave_uniform_i64
 from ..gemm_ar._gemm_a8w8_8wave import (
@@ -271,6 +271,8 @@ def compile_bf16_gemm_a2a_4w(
     war_credit: bool = True,
     ctr_order: str = "monotonic",
     sched_off: int = 0,
+    fence: str = "none",
+    peer_uncached: bool = True,
 ):
     """``compile_bf16_gemm_a2a`` on four waves: the same arguments, less
     ``waves_per_eu`` and ``wait_policy``, and the same launch,
@@ -284,6 +286,10 @@ def compile_bf16_gemm_a2a_4w(
         raise ValueError("the fused path stages C: build the config with staged=True")
     if ctr_order not in ("monotonic", "acq_rel"):
         raise ValueError(f"ctr_order must be monotonic or acq_rel, got {ctr_order!r}")
+    if fence not in PRODUCER_FENCES:
+        raise ValueError(
+            f"fence must be one of {tuple(PRODUCER_FENCES)}, got {fence!r}"
+        )
     if (BLOCK_M, BLOCK_N) != (TILE, TILE) or (cfg.block_m, cfg.block_n) != (TILE, TILE):
         raise ValueError(
             f"the 4-wave bf16 GEMM's tile is {TILE}x{TILE}; got ({BLOCK_M}, "
@@ -341,6 +347,10 @@ def compile_bf16_gemm_a2a_4w(
     KI = K // BLOCK_K
 
     mode = "sdma" if fuse else ("local" if local else "stage")
+    # The fused path's publication in the name, as the 8-wave kernel's:
+    # write-through (U) or cached (C) staged C, then the fence's initial.
+    write_through = bool(fuse and peer_uncached)
+    publication = f"_{'U' if write_through else 'C'}{fence[0]}" if fuse else ""
     _kname = (
         f"mori_a2a_bf16_{mode}_4w_{TILE}x{TILE}x{BLOCK_K}_k{K}_"
         f"{'r' if rotated else 'l'}s{n_stripe}"
@@ -349,6 +359,7 @@ def compile_bf16_gemm_a2a_4w(
         f"{'p' if emit_put else 'x'}"
         f"{'' if credit or not fuse else '_nc'}"
         f"{'_ar' if fuse and ctr_order == 'acq_rel' else ''}"
+        f"{publication}"
         f"{f'_sc{sched_off}' if sched_off else ''}"
         f"{f'_rg{shard_n}' if ragged else ''}{f'_pm{cfg.m}' if cfg.partial_m else ''}"
         f"_x{xcd_swizzle}_r{rank}"
@@ -758,6 +769,7 @@ def compile_bf16_gemm_a2a_4w(
                         store_base, num_records_bytes=slab_bytes
                     ),
                     dest_col_base=dest_blk * fx.Int32(shard_n),
+                    peer_uncached=write_through,
                 )
             )
 
@@ -804,6 +816,7 @@ def compile_bf16_gemm_a2a_4w(
                 credit=1 if credit else 0,
                 emit_put=1 if emit_put else 0,
                 ctr_acq_rel=1 if ctr_order == "acq_rel" else 0,
+                fence=PRODUCER_FENCES[fence],
             )
 
         if const_expr(partial):
