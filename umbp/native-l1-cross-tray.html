@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Native L1 sharing across trays &mdash; MORI development (6f6e2f620) documentation</title>
+  <title>Native L1 sharing across trays &mdash; MORI development (2b2352124) documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
 
   
       <script src="../_static/jquery.js?v=5d32c60e"></script>
       <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../_static/documentation_options.js?v=77cc3c3f"></script>
+      <script src="../_static/documentation_options.js?v=63d40d91"></script>
       <script src="../_static/doctools.js?v=9bcbadda"></script>
       <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/js/theme.js"></script>
@@ -187,7 +187,8 @@ authenticate callers; even client-side read-only mappings would not isolate
 tenants because a descriptor holder controls its own mappings.</p>
 <p>GPU ordinals and visibility must match between each worker and its service.
 Install matching MORI Python and native packages on all workers and services
-(<code class="docutils literal notranslate"><span class="pre">NATIVE_L1_FABRIC_VERSION=3</span></code>, named-layout API v1). Attach preserves main’s
+(<code class="docutils literal notranslate"><span class="pre">mori.umbp_l1.require_native_l1_support</span></code> tells whether the extension serves
+FABRIC; <code class="docutils literal notranslate"><span class="pre">NATIVE_L1_FABRIC_VERSION</span></code> is deprecated and not to be compared). Attach preserves main’s
 <code class="docutils literal notranslate"><span class="pre">part</span></code> / <code class="docutils literal notranslate"><span class="pre">num_parts</span></code> fields 7 / 8 and <code class="docutils literal notranslate"><span class="pre">external_kind</span></code> field 9; Python Attach
 and Commit preserve main’s positional part arguments. Pass <code class="docutils literal notranslate"><span class="pre">external_kind</span></code>
 and <code class="docutils literal notranslate"><span class="pre">timeout_ms</span></code> by keyword. Rebuild both clients and services together for
