@@ -1585,8 +1585,6 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
       slots.push_back(StoreSlot{slot, s.content->first});
     }
     const auto walked_for = std::chrono::steady_clock::now() - started;
-    round.scan_micros = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(walked_for).count());
     if (!slots.empty()) {
       round.written = WritePinnedLocked(lock, pool, slots);
     } else {

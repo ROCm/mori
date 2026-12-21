@@ -901,9 +901,8 @@ class PoolManager {
   void DropQueuedLocked(Pool* pool, Slot& slot);
   // What one round of a writer did.
   struct WriterRound {
-    int written = -1;          // slots the store took; -1: none were offered
-    bool sweep_done = true;    // (ahead) every pool has been walked to its end
-    uint64_t scan_micros = 0;  // (ahead) time spent walking under the lock
+    int written = -1;        // slots the store took; -1: none were offered
+    bool sweep_done = true;  // (ahead) every pool has been walked to its end
   };
   // Write-through: the newest settled published blocks of one pool.
   WriterRound WriteFresh();
