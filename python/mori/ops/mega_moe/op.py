@@ -122,6 +122,11 @@ _UNIT = 128
 #: GEMM1's columns per tile (``_G1_TN``: narrower in the smallest calls)
 _TILE_N = 512
 _FP8_ROW_GROUP = 32
+#: fp8 rows: GEMM1 tiles published at once (fixed-cost bit 128, with ``epi_t0``) in calls of these tokens (inclusive)
+_PUB_CALL = {
+    (8, 48, 5120, 2304, 6): (257, 768),  # V4.1 Flash EP8
+    (4, 96, 5120, 2304, 6): (1025, 4096),  # V4.1 Flash EP4
+}
 #: the combine of the blocks that own a token, for calls with fewer tokens than combine blocks
 _COMB_ACT = 2
 #: fp8 rows: the loads-first combine in calls of up to these many tokens where the instance's own combine is not one
@@ -204,7 +209,7 @@ _RULE_G2_SPANS = {
     (True, True): ((513, 1024),),
     (False, True): ((513, 1024), (2048, 4096)),
     (True, False): ((1024, 2048),),
-    (False, False): ((1024, 2048),),
+    (False, False): ((513, 2048),),
 }
 #: the rule bits by (bf16 rows, ranks, experts a rank, hidden, inter, topk); 0 elsewhere
 _RULE_DEFAULT: dict[tuple, int] = {
@@ -556,6 +561,8 @@ class MegaMoeOp:
         self._ct8 = (0, 0) if self._b16 else _CHUNK_TILES_FP8.get((world, epr, hidden, inter, topk), (0, 0))
         self._g2_lay1 = True  # whether a call with the rule's 128 x 512 items may build its layout in one workgroup
         self._g2_spans = ((0, 1 << 30),)  # the token ranges of the calls with self._g2's items
+        # fp8 rows: GEMM1 tiles published at once (with epi_t0) in calls of these tokens
+        self._pub = (1, 0) if self._b16 else _PUB_CALL.get((world, epr, hidden, inter, topk), (1, 0))
         if self._rule & 1:
             if epr > 64:
                 self._lay1_max = 0
@@ -875,7 +882,7 @@ class MegaMoeOp:
         """The build a big-path call of ``tokens`` (``mt``: ``max_tokens`` as passed) uses: (rows per GEMM1 M tile,
         ``inv_pipe``, ``pad_skip``, ``no_plan``, ``eager``, ``solo``, ``lay1``, ``cact``, the g1small choices, the
         GEMM2 item, the early workgroups, the sixteenths of GEMM1 they run first, the sort tiles a return put, the
-        loads-first combine)."""
+        loads-first combine, GEMM1 tiles published at once with ``epi_t0``)."""
         solo = bool(self._fx & 256) and tokens <= _SOLO_MAX
         eager = bool(self._fx & 128) and tokens <= _CHUNK_ROWS
         te = max(tokens, mt or 0) if self._g1_mt else tokens
@@ -887,6 +894,7 @@ class MegaMoeOp:
             and (self._g2_lay1 or self._g2_for(tokens) == _G2_DEFAULT),
             self._comb_act_for(tokens), self._small_for(tokens), self._g2_for(tokens),
             early, efrac, self._ct_for(tokens), self._ldf_for(tokens),
+            not eager and self._pub[0] <= tokens <= self._pub[1],
         )
 
     def _early_for(self, tokens: int, te: int, frac_ok: bool) -> tuple:
@@ -919,12 +927,12 @@ class MegaMoeOp:
         )
 
     def _build(self, key: tuple, x, ids, wts, w) -> _Build:
-        sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, ct, ldc = key
+        sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, ct, ldc, pub = key
         g2bm, g2bn, g2lr, g2hk = g2
         if g2 != _G2_DEFAULT and (g2bm == sbm or g2hk):
             # a row tile of one sort tile has no padding half to skip; with half_k the half item skips it
             pad_skip = False
-        key = (sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, ct, ldc)
+        key = (sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, ct, ldc, pub)
         b = self._builds.get(key)
         if b is not None:
             return b
@@ -942,6 +950,8 @@ class MegaMoeOp:
             kw.pop("epi_t0", None)
         if solo:
             kw["fx_bits"] = kw.get("fx_bits", 0) | 256
+        if pub:
+            kw["fx_bits"] = kw.get("fx_bits", 0) | 128
         if lay1:
             kw["lay1"] = True
         info1, _ = self._gemm1_args(x, ids, wts, w, kw)
