@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/env_time.h"
 #include "umbp/l1/l1_fabric.h"
 
 namespace mori::umbp::l1 {
@@ -574,8 +575,10 @@ BackingStoreOptions BackingStoreOptionsFromEnv() {
   options.remove_on_load = EnvCount("UMBP_L1_DRAM_LOAD_REMOVE", 0) != 0;
   options.remove_delay_ms = EnvCount("UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS", options.remove_delay_ms);
   options.peer_last_copy = EnvCount("UMBP_L1_PEER_LAST_COPY", 0) != 0;
+  // Bounds what a peer that died costs: a value that does not parse is
+  // refused with a warning, not read as a very long time.
   options.peer_last_copy_ttl_ms =
-      EnvCount("UMBP_L1_PEER_LAST_COPY_TTL_MS", options.peer_last_copy_ttl_ms);
+      GetEnvUint32("UMBP_L1_PEER_LAST_COPY_TTL_MS", options.peer_last_copy_ttl_ms);
   const char* write = std::getenv("UMBP_L1_DRAM_WRITE");
   if (write != nullptr && *write != '\0') {
     const std::string policy(write);
@@ -613,6 +616,12 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
       "(UMBP_L1_STORE_EVICT_HELD={})",
       store_options_.release_held ? "named first" : "not named",
       store_options_.release_held ? 1 : 0);
+  if (store_options_.peer_last_copy && !store_options_.store_shared) {
+    MORI_UMBP_WARN(
+        "[L1Pool] peer last copy is switched off: this server's store is not one its peers "
+        "write to (no master), so a block left to a peer could not be read back from here");
+    store_options_.peer_last_copy = false;
+  }
   if (store_options_.peer_last_copy) {
     MORI_UMBP_INFO(
         "[L1Pool] peer last copy: a last copy a peer said it holds less than {} ms ago is neither "
@@ -889,7 +898,29 @@ bool PoolManager::PeerHeldLocked(const Slot& slot) const {
              std::chrono::milliseconds(store_options_.peer_last_copy_ttl_ms);
 }
 
+bool PoolManager::WithdrawPeerAnswerLocked(const Holders& holders) {
+  if (!store_options_.peer_last_copy) return false;
+  bool had = false;
+  const auto at = now_();
+  for (const Holder& holder : holders) {
+    Slot& slot = holder.pool->slots[holder.slot];
+    had = had || slot.peer_held;
+    slot.peer_held = false;
+    slot.peer_withdrawn_at = at;
+  }
+  return had;
+}
+
+bool PoolManager::WithdrawPeerAnswersLocked(Group* group) {
+  if (!store_options_.peer_last_copy) return false;
+  bool had = false;
+  for (const auto& entry : group->content) had = WithdrawPeerAnswerLocked(entry.second) || had;
+  return had;
+}
+
 bool PoolManager::NeedsWriteBackLocked(const Pool* pool, const Slot& slot) const {
+  // `Holds` promises a peer what this and the eviction in `TakeFreeLocked`
+  // write (`WritesLastCopyLocked`): keep the three in step.
   // A write in flight counts as done: the slot it reads is pinned, so this is
   // another holder's copy of a key about to be in the store.
   return BackedLocked(pool) && LastCopyLocked(slot) && !slot.content->second.stored &&
@@ -1169,6 +1200,7 @@ void PoolManager::StoreWillDrop(const std::string& space, const std::vector<std:
   for (const std::string& key : keys) NoteStoreDropLocked(space, &key);
   Group* group = GroupOfSpaceLocked(space);
   if (group == nullptr) return;
+  bool withdrawn = false;
   for (const std::string& key : keys) {
     const auto entry = group->content.find(key);
     if (entry == group->content.end()) continue;
@@ -1178,7 +1210,11 @@ void PoolManager::StoreWillDrop(const std::string& space, const std::vector<std:
     // each has said what became of it.
     if (holders.dropping == 0) holders.drop_gone = false;
     if (holders.dropping != UINT8_MAX) ++holders.dropping;
+    // Peer last copy: a peer may have had its write of this key answered
+    // with the copy that is going. What it said before does not stand.
+    withdrawn = WithdrawPeerAnswerLocked(holders) || withdrawn;
   }
+  if (withdrawn) store_wake_.notify_one();
 }
 
 void PoolManager::StoreDropped(const std::string& space, const std::vector<std::string>& keys,
@@ -1212,6 +1248,8 @@ void PoolManager::StoreDropped(const std::string& space, const std::vector<std::
       holders.drop_gone = holders.dropping != 0;
       ClearStoredLocked(&holders);
       unstored = true;
+      // Peer last copy: as in StoreWillDrop, for an answer given since.
+      WithdrawPeerAnswerLocked(holders);
       // Held in L1: nothing is lost with it. Counted once, for the pool whose
       // copy is the newest.
       if (!holders.empty()) {
@@ -1235,7 +1273,11 @@ void PoolManager::StoreCleared() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     NoteStoreDropLocked(std::string(), nullptr);
-    for (auto& entry : groups_) ForgetStoredLocked(&entry.second);
+    for (auto& entry : groups_) {
+      ForgetStoredLocked(&entry.second);
+      // Peer last copy: whatever a peer wrote for a key it held is gone too.
+      WithdrawPeerAnswersLocked(&entry.second);
+    }
   }
   MORI_UMBP_INFO("[L1Pool] the backing store was cleared: nothing the pools hold counts as stored");
   store_wake_.notify_one();
@@ -1736,10 +1778,11 @@ void PoolManager::AskPeersLocked(std::unique_lock<std::mutex>& lock, Pool* pool,
     Slot& s = pool->slots[candidate.slot];
     // Another key by now, or none: the answer was not about this content.
     if (s.content == nullptr || s.content->first != candidate.key) continue;
-    // Load and remove gave the key up in the store after the peer was asked:
-    // the peer may hold it on the strength of a write the store answered with
-    // that copy. Neither believed nor written now; asked about again.
-    if (held[i] && s.peer_removed_at >= asked_at) continue;
+    // The store gave the key up, or the group changed key space, after the
+    // peer was asked (`WithdrawPeerAnswerLocked`): the answer may rest on a
+    // write the store answered with that copy. Neither believed nor written
+    // now; asked about again.
+    if (held[i] && s.peer_withdrawn_at >= asked_at) continue;
     if (held[i]) {
       if (!s.peer_held) ++pool->peer_held_ahead_slots;
       s.peer_held = true;
@@ -1859,15 +1902,9 @@ void PoolManager::RemoveWorker() {
           // Peer last copy: a peer may have had its write of this key answered
           // with the copy the store has just freed, and dropped its own. What
           // it said before does not stand: the slots are asked about again.
-          if (entry != group->content.end() && store_options_.peer_last_copy) {
-            const auto removed_at = now_();
-            for (const Holder& holder : entry->second) {
-              Slot& held = holder.pool->slots[holder.slot];
-              // Only a slot that had an answer has the writer woken for it.
-              if (held.peer_held) unstored = true;
-              held.peer_held = false;
-              held.peer_removed_at = removed_at;
-            }
+          // Only a slot that had an answer has the writer woken for it.
+          if (entry != group->content.end() && WithdrawPeerAnswerLocked(entry->second)) {
+            unstored = true;
           }
         }
       } else if (pinned[i].tries + 1 < kRemoveTries) {
@@ -2245,6 +2282,8 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
       // Peer last copy comes first: content a peer lately said it holds is
       // the peer's to write, and is neither written nor counted lost here.
       // Nobody is asked now: only the answer the writer ahead left counts.
+      // The other way round, what this branch writes is what `Holds` promises
+      // a peer (`WritesLastCopyLocked`): a change here has to change that.
       if (PeerHeldLocked(s)) {
         if (++pool->peer_held_evictions % kStoreLogEvery == 0) LogStoreLocked(pool);
       } else if (store_options_.write_at_eviction && Readable(*pool, s) &&
@@ -3458,6 +3497,9 @@ Status PoolManager::Clear(const std::string& pool_id) {
                                   .count());
     group->generation = std::max(group->generation + 1, now);
     ForgetStoredLocked(group);
+    // Peer last copy: what the group's other pools were told a peer holds was
+    // said for the key space left behind, where the peer goes on writing.
+    if (WithdrawPeerAnswersLocked(group)) store_wake_.notify_one();
     // Write-through: what the group's other pools still hold is written
     // again, where the group now looks.
     if (store_options_.write_at_publish) {
@@ -3706,8 +3748,16 @@ PeerHoldsResult PoolManager::Holds(const std::string& group, const std::vector<s
   // does not leave them to its peers in turn, and writes where the asker
   // looks (after a Clear on either side the two use different key spaces).
   const auto found = groups_.find(group);
-  const bool writes = store_options_.write_at_eviction && !store_options_.peer_last_copy &&
-                      found != groups_.end() && found->second.generation == generation;
+  const bool same_space = found != groups_.end() && found->second.generation == generation;
+  if (found != groups_.end() && !same_space && holds_other_generation_++ % 4096 == 0) {
+    MORI_UMBP_WARN(
+        "[L1Pool] peer last copy: a peer asks about group {} in store generation {}, which is "
+        "in generation {} here (a Clear on one of the two servers): nothing here is left to "
+        "this server until both are in one generation again ({} such calls)",
+        group, generation, found->second.generation, holds_other_generation_);
+  }
+  const bool writes = store_options_.store_shared && store_options_.write_at_eviction &&
+                      !store_options_.peer_last_copy && same_space;
   result.held.reserve(keys.size());
   for (const std::string& key : keys)
     result.held.push_back(writes && WritesLastCopyLocked(group, key, layout));
