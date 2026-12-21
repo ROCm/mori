@@ -27,6 +27,7 @@
 
 #if defined(__HIPCC__) || defined(__HIP__)
 #include "mori/cco/cco.hpp"
+#include "mori/core/transport/p2p/device_primitives.hpp"
 #endif  // __HIPCC__ || __HIP__
 
 #include "mori/core/transport/sdma/sdma_pkt_struct.h"
@@ -211,14 +212,6 @@ struct AddressPairs {
 #endif
 #endif
 
-template <int TVecBytes>
-using TVecType = std::conditional_t<
-    TVecBytes == 1, uint8_t,
-        std::conditional_t<TVecBytes == 2, uint16_t,
-        std::conditional_t<TVecBytes == 4, uint32_t,
-        std::conditional_t<TVecBytes == 8, uint64_t,
-        std::conditional_t<TVecBytes == 16, cco::ccoUint4, void>>>>>;
-
 enum StreamScope {
   ESystemScope = 0,
   EAgentScope = 1,
@@ -247,21 +240,20 @@ __device__ __forceinline__ T AtomicAdd(T* p, T v) {
 
 
 template <StreamScope Scope, int Bytes = VecBytes>
-__device__ __forceinline__ TVecType<Bytes> StreamLoad(const void* p) {
+__device__ __forceinline__ core::VecTypeT<Bytes> StreamLoad(const void* p) {
   static_assert(Bytes == 1 || Bytes == 2 || Bytes == 4 || Bytes == 8 || Bytes == 16,
                 "StreamLoad supports 1/2/4/8/16 byte accesses");
   // Intrinsic takes a non-const pointer
   auto non_const = const_cast<void*>(p);
-  auto ptr = cco::impl::global(static_cast<TVecType<Bytes>*>(non_const)); 
+  auto ptr = core::detail::addr_cast<core::VecTypeT<Bytes>, core::EAddrGlobal>(non_const);
 #if USE_NONTEMPORAL_LOAD
   return __builtin_nontemporal_load(ptr);
 #else
-  using V128 = CCO_GLOBAL_SPACE cco::ccoUint4*;
   if constexpr (Bytes == 16) {
     if constexpr (Scope == ESystemScope) {
-      return __builtin_amdgcn_global_load_b128((V128)ptr, "");
+      return __builtin_amdgcn_global_load_b128(ptr, "");
     } else {
-      return __builtin_amdgcn_global_load_b128((V128)ptr, "agent");
+      return __builtin_amdgcn_global_load_b128(ptr, "agent");
     }
   } else {
     return AtomicLoad<Scope>(ptr);
@@ -270,19 +262,18 @@ __device__ __forceinline__ TVecType<Bytes> StreamLoad(const void* p) {
 }
 
 template <StreamScope Scope, int Bytes = VecBytes>
-__device__ __forceinline__ void StreamStore(void* p, TVecType<Bytes> v) {
+__device__ __forceinline__ void StreamStore(void* p, core::VecTypeT<Bytes> v) {
   static_assert(Bytes == 1 || Bytes == 2 || Bytes == 4 || Bytes == 8 || Bytes == 16,
                 "StreamStore supports 1/2/4/8/16 byte accesses");
-  auto ptr = cco::impl::global(static_cast<TVecType<Bytes>*>(p));
+  auto ptr = core::detail::addr_cast<core::VecTypeT<Bytes>, core::EAddrGlobal>(p);
 #if USE_NONTEMPORAL_LOAD
   __builtin_nontemporal_store(v, ptr);
 #else
-  using V128 = CCO_GLOBAL_SPACE cco::ccoUint4*;
   if constexpr (Bytes == 16) {
     if constexpr (Scope == ESystemScope) {
-      __builtin_amdgcn_global_store_b128((V128)ptr, v, "");
+      __builtin_amdgcn_global_store_b128(ptr, v, "");
     } else {
-      __builtin_amdgcn_global_store_b128((V128)ptr, v, "agent");
+      __builtin_amdgcn_global_store_b128(ptr, v, "agent");
     }
   } else {
     AtomicStore<Scope>(ptr, v);
@@ -314,7 +305,7 @@ __device__ __forceinline__ std::pair<A*, B*> PeerPtrs(A* a, B* b,
 // wraps on its own: slots are only 32B-aligned, so a 64B slot may span the
 // ring end, but no 16B chunk (nor any single packet) does.
 __device__ __forceinline__ void StoreSlotLane(uint32_t* queueBuf, uint64_t pos, int lane,
-                                              const cco::ccoUint4& v) {
+                                              const core::VecTypeT<16>& v) {
   const uint64_t at = (pos + lane * 16) % cco::CCO_SDMA_QUEUE_SIZE;
   StreamStore<EAgentScope, 16>(queueBuf + at / sizeof(uint32_t), v);
 }
@@ -376,7 +367,7 @@ __device__ __forceinline__ void WriteFusedPacket(int lane,
     dw[2] = (uint32_t)(uintptr_t)dstBuf & mask;
     dw[3] = (uint32_t)((uintptr_t)dstBuf >> 32) & mask;
   }
-  const cco::ccoUint4 v = {dw[0], dw[1], dw[2], dw[3]};
+  const core::VecTypeT<16> v = {dw[0], dw[1], dw[2], dw[3]};
   StoreSlotLane(queueBuf, pos, lane, v);
 } 
 
@@ -400,7 +391,7 @@ __device__ __forceinline__ void WriteSignalPacket(int lane, const uint64_t* slot
   } else {
     dw[0] = static_cast<uint32_t>(value >> 32);
   }
-  const cco::ccoUint4 v = {dw[0], dw[1], dw[2], dw[3]};
+  const core::VecTypeT<16> v = {dw[0], dw[1], dw[2], dw[3]};
   StoreSlotLane(queueBuf, pos, lane, v);
 }
 
@@ -431,7 +422,7 @@ __device__ __forceinline__ void WriteTwoCopyPackets(int lane, const void* srcBuf
     dw[2] = static_cast<uint32_t>(dst);
     dw[3] = static_cast<uint32_t>(dst >> 32);
   }
-  const cco::ccoUint4 v = {dw[0], dw[1], dw[2], dw[3]};
+  const core::VecTypeT<16> v = {dw[0], dw[1], dw[2], dw[3]};
   StoreSlotLane(queueBuf, pos, lane, v);
 }
 
@@ -461,7 +452,7 @@ __device__ __forceinline__ void WritePollPacket(int lane, const uint32_t* flag, 
     dw[0] = 0xffffffffu;  // mask: compare the whole dword
     dw[1] = d5.DW_5_DATA;
   }
-  const cco::ccoUint4 v = {dw[0], dw[1], dw[2], dw[3]};
+  const core::VecTypeT<16> v = {dw[0], dw[1], dw[2], dw[3]};
   StoreSlotLane(queueBuf, pos, lane, v);
 }
 

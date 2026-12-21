@@ -203,7 +203,7 @@ __global__ void CollectivePermutePushKernel(int npes, int dstPe, int srcPe,
 template <int NumVecs, StreamScope StoreScope = ESystemScope>
 __device__ __forceinline__ void PullCopySegments(
                   const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, size_t bytes) {
-  using Vec = TVecType<VecBytes>;
+  using Vec = core::VecTypeT<VecBytes>;
   const size_t n = bytes / VecBytes;  // whole 16B units per segment
   const size_t gstride = static_cast<size_t>(blockDim.x) * gridDim.x;
   const size_t gtid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;

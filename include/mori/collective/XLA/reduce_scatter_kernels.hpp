@@ -62,7 +62,7 @@ __device__ __forceinline__ void ReduceVecGroup(const T* __restrict__ input,
                                   size_t v, size_t lstride, size_t inputStride,
                                   size_t slotStride) {
   constexpr int vecSize = VecBytes / sizeof(T);
-  using Vec = TVecType<VecBytes>;
+  using Vec = core::VecTypeT<VecBytes>;
   using AccType = typename AccumulatorType<T>::type;
   using Data = std::array<T, vecSize>;
 
@@ -219,7 +219,7 @@ __device__ __forceinline__ void WaitAndReduceSlice(
   // Scalar tail (only the last slice can be non-vecSize-aligned).
   v = blockIdx.x * BlockDimX + threadIdx.x + totalVecs * vecSize;
   for (; v < sCnt; v += lstride) {
-    using Vec = TVecType<sizeof(T)>;
+    using Vec = core::VecTypeT<sizeof(T)>;
     using AccType = typename AccumulatorType<T>::type;
     const T *ptr = input + myPe * inputStride;
     Vec V = StreamLoad<EAgentScope, sizeof(T)>(ptr + v);
@@ -256,7 +256,7 @@ template <int M, int NPES, class ReduceOp, StreamScope LoadScope, class SrcBaseF
 __device__ __forceinline__ void ReduceAllPeersGroup(SrcBaseFn srcBase, StoreFn store, size_t g,
                                                     size_t gstride) {
   constexpr int vecSize = VecBytes / sizeof(T);
-  using Vec = TVecType<VecBytes>;
+  using Vec = core::VecTypeT<VecBytes>;
   using AccType = typename AccumulatorType<T>::type;
   using Data = std::array<T, vecSize>;
   Vec regs[M][NPES];
@@ -340,7 +340,7 @@ __device__ __forceinline__ void PullReduceShard(int myPe, uint32_t stride4G,
 
   // Scalar tail for elements not covered by the vectorized loop.
   for (size_t i = totalVecs * vecSize + gtid; i < lenElems; i += gstride) {
-    using Vec = TVecType<sizeof(T)>;
+    using Vec = core::VecTypeT<sizeof(T)>;
     using AccType = typename AccumulatorType<T>::type;
     auto V = StreamLoad<ESystemScope, sizeof(T)>(srcBase(0) + i);
     AccType a = UpcastF<T>(__builtin_bit_cast(T, V));

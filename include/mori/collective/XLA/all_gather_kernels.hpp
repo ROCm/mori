@@ -55,7 +55,7 @@ template <int NPES, int NumVecs, StreamScope StoreScope = ESystemScope,
 __device__ __forceinline__ void PullCopyInterleaved(size_t bytes, SrcDstFn srcDstOf) {
   static_assert(NumVecs % NPES == 0, "NPES must divide NumVecs");
   constexpr int V = NumVecs / NPES;  // units in flight per peer
-  using Vec = TVecType<VecBytes>;
+  using Vec = core::VecTypeT<VecBytes>;
   const size_t N = bytes / VecBytes;  // whole 16B units per peer chunk
   const size_t gstride = static_cast<size_t>(blockDim.x) * gridDim.x;
   const size_t gtid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
