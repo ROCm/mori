@@ -144,6 +144,36 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           "Up to count slots, evicting cached content only to reach min_count. "
           "Returns (slots, evicted_keys).")
       .def(
+          "reserve",
+          [](L1Client& client, const std::string& pool_id, uint32_t count, uint32_t min_count) {
+            AllocateResult result;
+            {
+              py::gil_scoped_release release;
+              result = client.Reserve(pool_id, count, min_count);
+            }
+            Check(result.status);
+            return py::make_tuple(result.slots, BytesList(result.evicted_keys), result.reservation,
+                                  result.pending_slots);
+          },
+          py::arg("pool_id"), py::arg("count"), py::arg("min_count"),
+          "Return (slots, evicted_keys, reservation, pending_slots). Call wait_writable "
+          "before overwriting or releasing any pending slot.")
+      .def(
+          "wait_writable",
+          [](L1Client& client, const std::string& pool_id, uint64_t reservation,
+             const std::vector<uint32_t>& slots, bool drop_queued) {
+            Status status;
+            {
+              py::gil_scoped_release release;
+              status = client.WaitWritable(pool_id, reservation, slots, drop_queued);
+            }
+            Check(status);
+          },
+          py::arg("pool_id"), py::arg("reservation"), py::arg("slots"),
+          py::arg("drop_queued") = false,
+          "For immediate reuse, drop_queued can skip unstarted victim saves. Always wait for "
+          "in-flight reads. On error keep the slots held and untouched.")
+      .def(
           "apply",
           [](L1Client& client, const std::string& pool_id, const std::vector<uint32_t>& kinds,
              const std::vector<uint32_t>& slots, const std::vector<std::string>& keys,
@@ -264,6 +294,7 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           d["written_ahead_slots"] = stats.written_ahead_slots;
           d["loaded_slots"] = stats.loaded_slots;
           d["lost_slots"] = stats.lost_slots;
+          d["dropped_queued_slots"] = stats.dropped_queued_slots;
           d["tier_micros"] = stats.tier_micros;
           d["published_slots"] = stats.published_slots;
           d["offered_slots"] = stats.offered_slots;
