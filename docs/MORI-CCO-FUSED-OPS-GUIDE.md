@@ -36,6 +36,14 @@ epilogue stores each C tile straight into the window of the rank that reduces it
 and one tail kernel reduces and all-gathers. How to call it and how it works are
 in its
 [README](https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_ar_gfx1250/README.md).
+The other gfx1250 operators take the same mxfp8 operands and run the same vendored
+GEMM, each with an epilogue or an A-side mode of its own:
+[`GemmA2AGfx1250Op`](https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_a2a_gfx1250/README.md),
+[`GemmAgGfx1250Op`](https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_ag_gfx1250/README.md),
+[`A2aGemmGfx1250Op`](https://github.com/ROCm/mori/blob/main/python/mori/ops/a2a_gemm_gfx1250/README.md)
+and
+[`AgGemmGfx1250Op`](https://github.com/ROCm/mori/blob/main/python/mori/ops/ag_gemm_gfx1250/README.md),
+each linked to its README.
 
 This page covers what the seven have in common and the headline numbers. Each
 operator has its own page in this section, with how to call it and its
