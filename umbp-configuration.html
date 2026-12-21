@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (c0a731173) documentation</title>
+  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (58d7e1132) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=4815d9df"></script>
+      <script src="_static/documentation_options.js?v=9e989608"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -690,11 +690,11 @@ win. Set them before constructing the config — they are read once, there.</p>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_SPDK_PROXY_ALLOW_BORROW</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
-<td><p>Allow tenants to borrow capacity from the shared pool.</p></td>
+<td><p>Accepted for compatibility. The proxy warns on nonzero values and enforces tenant quotas without borrowing.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_SPDK_PROXY_RESERVED_SHARED_BYTES</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
-<td><p>Reserved shared bytes that cannot be borrowed.</p></td>
+<td><p>Bytes excluded from the capacity available to tenants.</p></td>
 </tr>
 </tbody>
 </table>
