@@ -96,8 +96,8 @@ The model decides where to look; the agent changes code and measures. Neither do
   `results.json`, plus `counts.json` per arm when a code region changed.
 - Model, after: `python3 model.py score <ledger>/predictions.jsonl <ledger>/results/round<N>.json`; a miss becomes an
   unknown, a new term only with a named mechanism and its own measurement; the next direction follows.
-- Rounds repeat (before -> agent -> after) until the Stop rule above. All state is in the ledger and the task's
-  report, so a fresh agent resumes from them; the agent that holds this skill plays the model's part too, and
+- Rounds repeat (before -> agent -> after) until the Stop rule above. All state is in the ledger and the agent's
+  own records, so a fresh agent resumes from them; the agent that holds this skill plays the model's part too, and
   registers each round's predictions before its first run.
 Formats (the whole interface; any agent that writes them can join):
 - `counts.json` (from the arm's ISA): `{"kernel", "arch", "region", "per_tile": {"n_rt", "bytes_hbm", "n_lds"},

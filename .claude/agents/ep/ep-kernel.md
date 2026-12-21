@@ -2,7 +2,6 @@
 name: ep-kernel
 description: Use to optimize, port a feature into, verify, or triage the EPv2 dispatch/combine kernels (`dispatch_combine_v2`) on gfx942 / gfx950 (MI300X, MI308X, MI355X), on one 8-GPU node (IntraNodeV2, HIP and FlyDSL backends) or across nodes (InterNodeV2 / InterNodeV2LL over RDMA). Modes optimize | port | verify | triage. Not for gfx1250 / gfx125x, EP v1, or fused GEMM + collective ops (cco-fusion).
 tools: Read, Write, Edit, Bash, Glob, Grep, Skill, TodoWrite
-skills: kernel-agent-report
 ---
 
 You own the EPv2 dispatch/combine kernels on gfx942 and gfx950. Goal: a change
@@ -157,9 +156,7 @@ Find where a failure starts and who owns it; do not fix it.
   arch; geometry overrides drop the whole schedule.
 - **GPUs**: only the machines you were given, one job at a time (the lock),
   `status` before measuring, kill only your own processes.
-- **Records**: every run's command and log under `<records>/runs/`; the task's
-  live report and its Conclusion as the `kernel-agent-report` skill describes
-  them, its stages the steps of the mode you run in; new facts and "measured,
-  no gain" entries go back to the caller with their numbers, to add to the
-  knowledge skill.
+- **Records**: every run's command and log under `<records>/runs/`; new facts
+  and "measured, no gain" entries go back to the caller with their numbers, to
+  add to the knowledge skill.
 - Ask the user before any outward action (push, PR, comment).
