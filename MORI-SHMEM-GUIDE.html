@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI Shmem Guide &mdash; MORI development (f0edf8867) documentation</title>
+  <title>MORI Shmem Guide &mdash; MORI development (ea79d2b22) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=5339cd0e"></script>
+      <script src="_static/documentation_options.js?v=7eb34656"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -482,10 +482,11 @@ unique ID and cannot carry an <code class="docutils literal notranslate"><span c
 <td><p>P2P address on <code class="docutils literal notranslate"><span class="pre">dest_pe</span></code> (same-node, XGMI-connected GPUs)</p></td>
 </tr>
 <tr class="row-odd"><td><p>0</p></td>
-<td><p>Connection uses RDMA transport (different nodes) or pointer is invalid</p></td>
+<td><p>Connection uses RDMA transport (different nodes, or <code class="docutils literal notranslate"><span class="pre">MORI_DISABLE_P2P</span></code>) or pointer is invalid</p></td>
 </tr>
 </tbody>
 </table>
+<p>The device-side <code class="docutils literal notranslate"><span class="pre">ShmemPtrP2p</span></code> (<code class="docutils literal notranslate"><span class="pre">ptr_p2p</span></code> in Triton) returns the same values.</p>
 </section>
 <hr class="docutils" />
 <section id="synchronization">
@@ -977,11 +978,11 @@ torchrun<span class="w"> </span>--nproc_per_node<span class="o">=</span><span cl
 </thead>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_SHMEM_HEAP_SIZE</span></code></p></td>
-<td><p>Symmetric heap size (e.g., <code class="docutils literal notranslate"><span class="pre">&quot;6G&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;2G&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;512M&quot;</span></code>). Must be set before initialization.</p></td>
+<td><p>Symmetric heap size (e.g., <code class="docutils literal notranslate"><span class="pre">&quot;6G&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;2G&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;512M&quot;</span></code>). Must be set before initialization. <code class="docutils literal notranslate"><span class="pre">vmm_heap</span></code> rounds it up to a whole number of chunks.</p></td>
 <td><p>4 GB (<code class="docutils literal notranslate"><span class="pre">static_heap</span></code>), 16 GB (<code class="docutils literal notranslate"><span class="pre">vmm_heap</span></code>)</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_SHMEM_MODE</span></code></p></td>
-<td><p>Heap mode: <code class="docutils literal notranslate"><span class="pre">&quot;static_heap&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;vmm_heap&quot;</span></code>, or <code class="docutils literal notranslate"><span class="pre">&quot;isolation&quot;</span></code>. Any other value logs a warning and falls back to <code class="docutils literal notranslate"><span class="pre">static_heap</span></code>.</p></td>
+<td><p>Heap mode: <code class="docutils literal notranslate"><span class="pre">&quot;static_heap&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;vmm_heap&quot;</span></code>, or <code class="docutils literal notranslate"><span class="pre">&quot;isolation&quot;</span></code>. Any other value logs a warning and falls back to <code class="docutils literal notranslate"><span class="pre">static_heap</span></code>. <code class="docutils literal notranslate"><span class="pre">vmm_heap</span></code> also falls back to <code class="docutils literal notranslate"><span class="pre">static_heap</span></code> when HIP has no VMM support, or when <code class="docutils literal notranslate"><span class="pre">MORI_ENABLE_HOST_PROXY</span></code> is set and a peer is reached over RDMA. <code class="docutils literal notranslate"><span class="pre">vmm_heap</span></code> holds an fd per chunk and per mapped peer chunk: init raises the soft <code class="docutils literal notranslate"><span class="pre">RLIMIT_NOFILE</span></code> as far as the hard limit allows and warns if that is short of a full heap (raise <code class="docutils literal notranslate"><span class="pre">ulimit</span> <span class="pre">-n</span></code>); an allocation that would run out of fds fails on every PE.</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;static_heap&quot;</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_SHMEM_HEAP_TYPE</span></code></p></td>
@@ -989,8 +990,8 @@ torchrun<span class="w"> </span>--nproc_per_node<span class="o">=</span><span cl
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;uncached&quot;</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_SHMEM_VMM_CHUNK_SIZE</span></code></p></td>
-<td><p>VMM mode chunk size in bytes</p></td>
-<td><p>Auto</p></td>
+<td><p>VMM mode chunk size in bytes. Rounded up, with a warning, to a power of two that is at least 64 MiB and at least the HIP allocation granularity.</p></td>
+<td><p>HIP’s recommended granularity, rounded the same way</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_FLUSH_L2_ON_UNCACHED_FREE</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">1</span></code> writes back and invalidates the owning GPU’s L2 before an uncached heap is released, on gfx942/gfx950. There uncached memory is cached in L2 on its own GPU, and nothing else cleans the L2 when memory is freed, so a stale line can later be written over whatever reuses the memory. Each release takes about 0.13 ms and keeps a code object (2 MB of VRAM) loaded; past 8 of them, each release also unloads the oldest (about 1.5 ms). Also flushes before shmem frees its GPU-side RDMA rings. Partition modes where several GPUs share a memory partition are not covered.</p></td>
