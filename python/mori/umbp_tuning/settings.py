@@ -24,8 +24,8 @@
 `mori umbp state | apply` speak UMBP's words: a pool's table, a tier's pair. A tool that tunes
 several components the same way needs no word of any of them if each tells its settings in one
 shape: every setting under a flat name with its type and the values it takes, the value in force
-and the value at start; a write of several that is taken whole or not at all and can be held to
-what the writer read; and what the component itself would try next. This is that shape for one
+and the value at start, a write of several that can be held to what the writer read,
+and what the component itself would try next. This is that shape for one
 store (`mori umbp settings`):
 
     GET  /settings
@@ -36,11 +36,12 @@ store (`mori umbp settings`):
     POST /settings   Content-Type: application/json
         {"values": {name: value}, "if_revision": N, "if_boot_id": "...", "operation_id": "..."}
         200  the document after the write: every value is in force
-        400  {"error": "invalid"}   nothing changed: no such setting, not one of its values, fixed
+        400  {"error": "invalid"}   settings unchanged or restored. Versions may have advanced.
         409  {"error": "conflict"}  nothing changed: the revision or the start is another, or the
                                     operation_id was used for other values
         401, 403                    nothing changed: no management credential, or none is set up
-        415, 500                    nothing changed: not JSON; the store did not take the write
+        415                         expected JSON
+        500  {"error": "failed"}    outcome unconfirmed. Read the settings before retrying.
 
 The names are the tuning library's without their `umbp.`, which the document's `component`
 says once: `<pool>.<tag>.<weight|retain_s|admit|demote|promote>` and
@@ -72,7 +73,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Mapping, Sequence
 
 from . import autotune, catalog, optimize, state, writes
-from ._optimizer_profile import append_sample, generation as _generation
+from ._optimizer_profile import _carry, append_sample, generation, in_force
 from .rules import CHAIN_FIXED, FIELD, MARK_STEP
 
 API = "settings/1"
@@ -104,9 +105,10 @@ def entries(
     range also holds the value in force and the value at start, wherever another path put them.
     """
     facts = state.facts(st, chain=chain, tiers=tiers)
-    values = state.read(st, chain)[0]
+    # Include chain fields set by the operator, even though this API cannot change them.
+    values = state.read(st)[0]
     began = state.at_start(st)
-    start = state.read(began, chain)[0] if began else {}
+    start = state.read(began)[0] if began else {}
     pairs, lower = state.marks(st), len(facts["umbp.tiers"]) > 1
     out = {}
     for k in catalog.catalog(facts).knobs:
@@ -140,12 +142,17 @@ def entries(
     for pool in facts["umbp.chain_pools"]:  # fixed, and there to be read
         for tag in facts["umbp.pools"][pool]:
             for field in CHAIN_FIXED:
-                out[f"{pool}.{tag}.{field}"] = {
+                name = f"{pool}.{tag}.{field}"
+                if PREFIX + name not in values:
+                    continue
+                out[name] = {
                     "type": _TYPE[FIELD[field].kind],
-                    "current_value": FIELD[field].default,
+                    "current_value": values[PREFIX + name],
                     "writable": False,
                     "description": "fixed: a gap in a prefix chain loses what follows it",
                 }
+                if PREFIX + name in start:
+                    out[name]["initial_value"] = start[PREFIX + name]
     return out
 
 
@@ -204,6 +211,10 @@ class Store:
         top_k: int = 5,
         facts: Mapping | Callable[[Sequence[Mapping]], Mapping] | None = None,
     ):
+        if not 0 < every_s < window_s < math.inf:
+            raise ValueError(
+                "settings require 0 < every_s < window_s and a finite window"
+            )
         self.client, self.chain, self.tiers = client, tuple(chain), tiers
         self.protect, self.page, self.policy = tuple(protect), page, policy
         self.component, self.every_s = component, every_s
@@ -216,6 +227,7 @@ class Store:
         self.io = threading.Lock()  # one call into the store at a time
         self.operations: OrderedDict = OrderedDict()
         self._boot = None
+        self.window_s = window_s
         self.samples: deque = deque(maxlen=max(2, int(window_s / every_s) + 1))
 
     def _state(self) -> dict:
@@ -255,9 +267,15 @@ class Store:
 
     def _advice(self, st: dict, found: Mapping) -> list:
         """Rank once per sample window and set of facts. A policy is indivisible."""
-        if len(self.samples) < 2 or _generation(
-            self.samples[-1]["state"]
-        ) != _generation(st):
+        # A failed scrape leaves a gap. Expire old rates even if the deque is not full.
+        cutoff = time.time() - self.window_s
+        while len(self.samples) > 1 and self.samples[0]["t"] < cutoff:
+            oldest = self.samples.popleft()
+            self.samples[0] = _carry((oldest, self.samples[0]))
+            self._ranking = None
+        if len(self.samples) < 2 or generation(self.samples[-1]["state"]) != generation(
+            st
+        ):
             return []
         samples = list(self.samples)
         try:
@@ -345,8 +363,8 @@ class Store:
         with self.lock:
             try:
                 st = self._current()
-                boot, now = str(st.get("started_unix_s")), state.revision(st)
-                if body.get("if_boot_id") not in (None, boot):
+                boot, now = self._boot, state.revision(st)
+                if body.get("if_boot_id") not in (None, str(boot)):
                     return 409, _error(
                         "conflict", "the store has restarted since that boot_id"
                     )
@@ -374,15 +392,26 @@ class Store:
                     bad += [f"{n}: {why}"] if why else []
                 if bad:
                     return 400, _error("invalid", "; ".join(bad))
+                requested = {PREFIX + n: v for n, v in values.items()}
                 try:
-                    self._write(st, {PREFIX + n: v for n, v in values.items()})
-                except ValueError as e:  # the store's own refusal, or the pair's
+                    self._write(st, requested)
+                except ValueError as e:
+                    # The native client also raises ValueError for a lost RPC response.
+                    after = self._current()
+                    if self._boot != boot or in_force(after) != in_force(st):
+                        raise RuntimeError("could not confirm rollback") from e
                     return 400, _error("invalid", str(e))
+                after = self._current()
+                actual = state.read(after)[0]
+                if self._boot != boot or any(
+                    actual.get(n) != v for n, v in requested.items()
+                ):
+                    raise RuntimeError("could not confirm settings after write")
                 if op is not None:
                     self.operations[op] = {"state": "succeeded", "values": dict(values)}
                     while len(self.operations) > OPERATIONS:
                         self.operations.popitem(last=False)
-                reply = self._document(self._current())
+                reply = self._document(after)
             except (
                 Exception
             ) as e:  # noqa: BLE001 - what went wrong inside is not the caller's
@@ -393,10 +422,9 @@ class Store:
             return 200, {**reply, **({"operation_id": op} if op is not None else {})}
 
     def _write(self, st: dict, values: Mapping) -> None:
-        """All of `values` (by the library's names) or none. What can be checked is checked
-        before the store is called: a pool's table is taken whole by the store, a tier's pair
-        too, and what was written is put back if a later call is refused all the same.
-        ValueError: a refusal."""
+        """Validate all values before writing. Each pool table and tier pair is atomic.
+        On failure, try to restore every completed write, even if another restore fails.
+        """
         tables = {
             pool: writes.table_write(st, pool, vals, self.policy, self.chain)
             for pool, vals in writes.by_pool(values).items()
@@ -427,8 +455,14 @@ class Store:
                         )
                     )
             except Exception:
+                failed = None
                 for call, args in reversed(done):
-                    call(*args)
+                    try:
+                        call(*args)
+                    except Exception as e:
+                        failed = e
+                if failed is not None:
+                    raise RuntimeError("settings rollback failed") from failed
                 raise
 
 
@@ -444,6 +478,8 @@ def serve(
     it, 403 when none is set up. `open_writes`: no check here, for an address that only a
     gateway which checks reaches. Reads are open; no reply or log line holds a credential.
     """
+    if admin_key and open_writes:
+        raise ValueError("admin_key and open_writes are mutually exclusive")
 
     class Handler(BaseHTTPRequestHandler):
         def _reply(self, status: int, body: dict) -> None:

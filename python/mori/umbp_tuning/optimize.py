@@ -132,7 +132,8 @@ def snapshot(
         histories = profile.histories(samples)
         st = samples[-1]["state"]
         seconds = samples[-1]["t"] - samples[0]["t"]
-        supplied = _names(tiers) if tiers is not None else state.tiers(st)
+        observed = state.tiers(st)
+        supplied = _names(tiers) if tiers is not None else observed
         media = tuple(t for t in rules.MEDIA if t in (supplied or ()))
         if (
             not media
@@ -140,9 +141,13 @@ def snapshot(
             or (not isinstance(tiers, (set, frozenset)) and supplied != media)
         ):
             raise ValueError("Expected distinct tiers in HBM, DRAM, SSD order")
+        # Class demotion counters do not separate moves to intermediate tiers.
+        if len(media) > 2 or len(observed) > 2:
+            raise ValueError("The optimizer supports one or two tiers")
         if any((e.get("table") or {}).get("split") for e in st["pools"].values()):
             raise ValueError("Expected a single store's rules")
-        in_force, _ = state.read(st, chain)
+        # Read the actual fixed fields too. An external writer can change them.
+        in_force, _ = state.read(st)
         fields = {k for records in histories.values() for r in records if r for k in r}
         classes = {}
         for name, records in histories.items():
@@ -156,6 +161,10 @@ def snapshot(
                 k: in_force.get(f"{name}.{k}", v) for k, v in rules.RULE.items()
             }
             rule = row["rule"]
+            if name.split(".")[1] in chain:
+                for field in rules.CHAIN_FIXED:
+                    if rule[field] is not rules.RULE[field]:
+                        raise ValueError(f"{name}.{field} conflicts with a chain rule")
             if not (
                 profile.real(rule["weight"])
                 and rule["weight"] > 0
@@ -224,6 +233,11 @@ def snapshot(
     # Chain classes stay fixed. Their histogram is shared by every candidate.
     losses = [row["gone_by_idle"] for row in classes.values() if row["gone_by_idle"]]
     measured = "read_bytes" in fields
+    proxy = None if measured else PROXY
+    if measured and any(
+        not row["read"] and any(row["gone_by_idle"] or ()) for row in classes.values()
+    ):
+        proxy = "Recovery for chain classes without reads uses mean live key size."
     return {
         "usable": True,
         "state": st,
@@ -232,7 +246,7 @@ def snapshot(
         "revision": revision,
         "chain": chain,
         "media": media,
-        "weights": weights,
+        "weights": weights and media[0] != "SSD",  # File SSD owns its eviction order.
         "classes": classes,
         "edges": edges,
         "losses": list(map(sum, zip(*losses))),
@@ -244,7 +258,7 @@ def snapshot(
         "credit": credit,
         "unsure": unsure,
         "measured": measured,
-        "reads_proxy": None if measured else PROXY,
+        "reads_proxy": proxy,
         "moves_why": "Missing demoted bytes" if moved is None else None,
         "puts_why": "Missing admitted bytes" if put is None else None,
     }
@@ -376,6 +390,8 @@ def _effect(snap, settings):
             if top != bottom and old["demote"] and seconds <= (snap["stays"][top] or 0):
                 inferred.append(name)
         elif "weight" in changes and top == bottom:
+            if not snap["weights"]:
+                return {"error": "This store does not use eviction weights"}
             if changes["weight"] < old["weight"]:
                 return {"error": f"Cannot estimate a smaller weight for {name}"}
             freed += held * (1 - old["weight"] / changes["weight"])

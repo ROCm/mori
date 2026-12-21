@@ -44,6 +44,7 @@ def a_state(**over):
         "reads_by_tier": {"DRAM": 2, "SSD": 1},
         "demoted": 4,
         "demoted_bytes": 400,
+        "dropped": 3,
         "reuse_by_idle": [1] * rules.IDLE_BUCKETS,
         "mean_residency_s": 120.0,
         "live": {"DRAM": {"keys": 3, "bytes": 300}, "SSD": {"keys": 4, "bytes": 400}},
@@ -134,6 +135,23 @@ def test_two_stores_read_as_one():
     assert set(joined["eviction_watermarks"]) == {"0:dram", "0:ssd", "1:dram", "1:ssd"}
     # a table the stores do not agree on is not read back
     assert not any(name.startswith("umbp.state.") for name in state.read(joined)[0])
+    with pytest.raises(ValueError, match="split"):
+        writes.table_write(joined, "state", {"umbp.state.12.weight": 4}, "me")
+
+
+def test_join_weights_residency_by_dropped_keys():
+    stores = [a_state() for _ in range(3)]
+    for st, (drops, mean) in zip(stores, [(10, 80), (0, 0), (2, 20)]):
+        classes = st["pools"]["kv"]["classes"]
+        classes["10"].update(dropped=drops, mean_residency_s=mean)
+        classes["20"].update(dropped=0, mean_residency_s=0)
+    for order in (stores, stores[::-1]):
+        classes = state.join(order)["pools"]["kv"]["classes"]
+        assert classes["10"]["dropped"] == 12
+        assert classes["10"]["mean_residency_s"] == 70
+        assert classes["20"]["mean_residency_s"] == 0
+    del stores[0]["pools"]["kv"]["classes"]["10"]["dropped"]
+    assert "mean_residency_s" not in state.join(stores)["pools"]["kv"]["classes"]["10"]
 
 
 def test_refusals_count_only_while_the_class_may_demote():
@@ -199,6 +217,17 @@ def test_catalogue_of_a_two_tier_store():
     assert w0.active({"umbp.DRAM.fill": 0.93}, {}) == ""
 
 
+def test_watermark_offload_uses_the_pair_but_ignores_weights():
+    facts = state.facts(a_state(), trigger={"DRAM": "watermark"})
+    knobs = {k.name: k for k in catalog.catalog(facts).knobs}
+    busy = {catalog.HIT_SHARE: 0.5, "umbp.DRAM.fill": 0.93}
+    for mark in ("high", "low"):
+        knob = knobs[f"umbp.watermarks.DRAM.{mark}"]
+        assert knob.active(busy, {}) == ""
+        assert knob.active({catalog.HIT_SHARE: 0.01}, {})
+    assert knobs["umbp.state.12.weight"].active(busy, {})
+
+
 def test_a_table_no_class_of_which_reaches_the_lower_tier_is_refused():
     cat = catalog.catalog(state.facts(a_state()))
     values = {
@@ -231,6 +260,9 @@ def test_shape_moves_every_weight_of_a_pool():
         "umbp.state.12.weight": 2.0,
     }  # band 0 and band 1
     assert shape.expand({}, cur) == cur
+    manual = {"umbp.state.1.weight": 1 / 32, "umbp.state.12.weight": 32}
+    assert shape.expand({}, manual) == manual
+    assert shape.expand({"umbp.state.shape.level": 1.0}, manual) == manual
 
 
 def test_table_write_keeps_the_other_rules_and_skips_what_is_in_force():
@@ -242,9 +274,6 @@ def test_table_write_keeps_the_other_rules_and_skips_what_is_in_force():
     assert new["policy"] == "me" and new["default"]["weight"] == 2
     assert new["rules"]["12"] == {**rules.RULE, "weight": 4.0, "retain_s": 64}
     assert new["rules"]["1"]["demote"] is False
-    st["pools"]["state"]["table"]["split"] = True
-    with pytest.raises(ValueError, match="split"):
-        writes.table_write(st, "state", {"umbp.state.12.weight": 4}, "me")
 
 
 def test_a_watermark_drops_by_one_step_at_most():

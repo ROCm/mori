@@ -196,7 +196,7 @@ def append_sample(samples, sample):
 
 
 def class_stats(records, fields, seconds, media):
-    """Read rates in bytes/s. Use key size only on profiles without byte counters."""
+    """Read rates in bytes/s. A class with no reads can still have reinsertions."""
 
     def delta(key):
         steps = _steps(records, key)
@@ -223,7 +223,12 @@ def class_stats(records, fields, seconds, media):
             "reads" in fields and (reads is None or bool(reads) != bool(total))
         ):
             raise ValueError("Missing or inconsistent read_bytes and reads")
-        size = total / reads if reads else None
+        # With zero hits, estimate the bytes of reinserted keys from live keys.
+        # Missing read counts still leave the size of a measured read unknown.
+        if reads:
+            size = total / reads
+        elif reads is None:
+            size = None
         split = _vector(records, "read_bytes_by_tier")
         if (
             split is not None

@@ -119,6 +119,7 @@ def test_every_rule_field_and_watermark_is_a_setting_with_its_start():
     assert s["kv.10.admit"] == {
         "type": "boolean",
         "current_value": True,
+        "initial_value": True,
         "writable": False,
         "description": s["kv.10.admit"]["description"],
     }
@@ -128,6 +129,19 @@ def test_every_rule_field_and_watermark_is_a_setting_with_its_start():
     assert all(
         "initial_value" in e for e in s.values() if e.get("writable") is not False
     )
+
+
+def test_fixed_chain_fields_show_operator_rules():
+    fake = FakeStore()
+    fake.set_pool_rules(
+        "kv",
+        json.dumps({"default": {"admit": False}, "rules": {"10": {"demote": False}}}),
+    )
+    s = settings.Store(fake).get()["settings"]
+    for name in ("kv.10.admit", "kv.10.demote"):
+        assert s[name]["current_value"] is False and s[name]["initial_value"] is True
+        assert s[name]["writable"] is False
+    assert s["kv.20.demote"]["current_value"] is True
 
 
 def test_a_change_by_another_path_is_in_force_and_the_start_stands():
@@ -202,6 +216,36 @@ def test_a_write_is_taken_whole_or_not_at_all():
     code, reply = store.post({"values": {"kv.10.weight": 8, "state.1.weight": 4}})
     assert code == 400 and "refused" in reply["detail"]
     assert {n: e["current_value"] for n, e in store.get()["settings"].items()} == before
+
+
+def test_rollback_failure_is_unconfirmed_and_other_tables_are_restored():
+    class Client(FakeStore):
+        def set_eviction_watermarks(self, *args):
+            self.refuse = "state"  # also refuse the first rollback
+            raise ValueError("pair refused")
+
+    store = settings.Store(Client())
+    values = {"kv.10.weight": 8, "state.1.weight": 4, "watermarks.DRAM.high": 0.97}
+    status, reply = store.post({"values": values})
+    assert status == 500 and "unconfirmed" in reply["detail"]
+    s = store.get()["settings"]
+    assert s["state.1.weight"]["current_value"] == 4
+    assert s["kv.10.weight"]["current_value"] == 1
+
+
+@pytest.mark.parametrize("lost_reply", [True, False])
+def test_write_confirmation_checks_the_store(lost_reply):
+    class Client(FakeStore):
+        def set_pool_rules(self, pool, text):
+            if lost_reply:
+                super().set_pool_rules(pool, text)
+                raise ValueError("lost response")
+            # Acknowledged, but the readback still has the old value.
+
+    store = settings.Store(Client())
+    status, reply = store.post({"values": {"state.1.weight": 2}, "operation_id": "op"})
+    assert status == 500 and "unconfirmed" in reply["detail"]
+    assert store.get()["operations"] == {}
 
 
 def test_a_pair_keeps_its_order_and_drops_by_a_step():
@@ -360,10 +404,11 @@ def test_advice_keeps_whole_policies_in_optimizer_order(monkeypatch):
     assert len(store.samples) == 1
 
 
-def test_advice_with_a_write_budget_requires_known_spend():
+def test_advice_with_a_write_budget_requires_known_spend(monkeypatch):
     from test_umbp_optimize import BUDGET, LEFT, PROTECTED, SPENT, TB, profile
 
     samples = profile()
+    monkeypatch.setattr(settings.time, "time", lambda: samples[-1]["t"])
     fake = FakeStore()
     fake.st = samples[-1]["state"]
     facts = {BUDGET: 5.5, LEFT: 85400}
@@ -414,10 +459,11 @@ def test_class_lifetime_and_rate_window(monkeypatch, change):
         assert row["age"] == 100 and row["fixed"] == settings.optimize.YOUNG
 
 
-def test_retagged_keys_can_still_spill_when_admission_is_off():
+def test_retagged_keys_can_still_spill_when_admission_is_off(monkeypatch):
     from test_umbp_optimize import BUDGET, PROTECTED, SPENT, TB, profile
 
     samples = profile(a=0)
+    monkeypatch.setattr(settings.time, "time", lambda: samples[-1]["t"])
     for s in samples:
         pool = s["state"]["pools"]["state"]
         pool["table"]["rules"] = {"20": {"admit": False}}
@@ -433,6 +479,30 @@ def test_retagged_keys_can_still_spill_when_admission_is_off():
         i["values"] for i in items
     ]
     assert all(i["why"]["projected_bytes"] <= 6.5 * TB for i in items)
+
+
+def test_settings_window_must_fit_two_samples():
+    with pytest.raises(ValueError, match="every_s"):
+        settings.Store(None, window_s=30, every_s=30)
+
+
+def test_cached_advice_expires_when_sampling_stops(monkeypatch):
+    from test_umbp_optimize import profile
+
+    samples = profile(full=True)
+    fake = FakeStore()
+    fake.st = samples[-1]["state"]
+    store = settings.Store(fake, window_s=1200)
+    store.samples.extend(samples)
+    monkeypatch.setattr(settings.time, "time", lambda: samples[-1]["t"])
+    assert store.get()["advice"]
+    monkeypatch.setattr(settings.time, "time", lambda: samples[-1]["t"] + 1201)
+    assert store.get()["advice"] == []
+
+
+def test_auth_modes_are_mutually_exclusive():
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        settings.serve(settings.Store(FakeStore()), admin_key="key", open_writes=True)
 
 
 def _call(url, body=None, key="", kind="application/json"):

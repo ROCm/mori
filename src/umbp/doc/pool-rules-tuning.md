@@ -1,21 +1,12 @@
 # Tuning pool rules: `mori.umbp_tuning`
 
-Pool rules (`pool-rules.md`) give a store one table per pool, replaceable while it runs. This
-package holds what a tuner needs to know to replace those tables well: what can be changed, what
-to watch, and what the store's own counters suggest. It decides nothing by itself and runs no
-loop; a controller calls it.
+UMBP stores one rule table per pool. This package uses recent cache activity to recommend
+which data to admit, what to evict first, how long to retain idle keys and what to move to SSD.
+The caller decides whether to apply a recommendation.
 
 The CLI, Python API and HTTP service use one pipeline.
 
-```mermaid
-flowchart LR
-    P[Stable profile] --> G[Build complete policies]
-    G --> S[Estimate retained + recovered reads]
-    S --> B[Filter by optional SSD budget]
-    B --> R[Rank by MB/s]
-    R --> A[Standalone · best policy or hold]
-    R --> T[External tuner · choose from up to K alternatives or hold]
-```
+![Standalone tuning returns one recommendation. An external tuner can replay alternatives before applying one or keeping the current rules.](../../../docs/assets/umbp-tuning-flow.png)
 
 It is pure Python and imports without the native module, so it works where the controller runs,
 which need not be where the store runs. It talks to no store itself: the controller uses its own
@@ -55,7 +46,8 @@ For tier read counts and rule defaults, read the class counters and pool
 tables directly. `state.facts()` no longer returns `umbp.counts_reads_by_tier`
 or `umbp.rule_defaults`.
 
-`writes.table_write` raises `ValueError` for a value of another pool than the one named, and for a
+`writes.table_write` rejects a pool with conflicting rule tables in a joined snapshot.
+It raises `ValueError` for a value of another pool than the one named, and for a
 name that is no rule field of a class. A shape's parameter (`umbp.<pool>.shape.<axis>`) is such a
 name: expand it into the weights it sets first (`Shape.expand`).
 
@@ -156,8 +148,15 @@ each policy by **retained + recovered cache reads in MB/s**. If you set a
 daily SSD write budget, only policies whose upper write estimate fits the
 budget can win. Omit the budget to rank by reads alone.
 
-Use one profile per store and SSD budget. The example below has a single
-SSD. Each call evaluates the whole proposed change together.
+Use one profile per store and SSD budget. The optimizer models one or two tiers.
+It withholds recommendations for three tiers because the counters cannot separate
+intermediate moves. A file SSD manages its own eviction order, so the optimizer
+skips weight changes on SSD-only stores. For pools listed in `--chain`, a missing
+prefix can make later keys unusable. The optimizer requires admission and demotion
+to be enabled for those classes and keeps their rules fixed.
+
+The example below varies only demotion. The workflow diagram above also allows
+retention changes, so the two examples have different winning policies.
 
 ![Four demotion policies under an 8 TB daily write budget. Stopping A's demotions retains 11.1 MB/s and recovers an estimated 3.5 MB/s, the highest total within budget.](../../../docs/assets/umbp-unified-optimizer.png)
 
@@ -194,7 +193,9 @@ groups them by time from last use to reinsertion. The model uses chain
 classes and credits buckets newly reached by the longer stay. It assumes
 reinsertions in a bucket crossing the old stay occurred after that stay.
 For a new stay inside a bucket, it estimates the fraction reached on a
-logarithmic time scale. Without evidence of pressure it credits no recovery.
+logarithmic time scale. For a class with reinsertions and zero reads, it uses the
+mean live key size when available and labels the estimate. Without evidence of
+pressure it credits no recovery.
 
 Here 350 reinsertions land in the (256, 512] s bucket. With A off the new
 stay reaches the bucket's upper edge, so the estimate is
@@ -236,6 +237,8 @@ rate for the rest of the day (`umbp.ssd_write_other_bytes_per_s`).
 Use at least two samples with increasing timestamps, unchanged pool rules
 and no store restart. Incomplete evidence can prevent a recommendation.
 The budget filters predictions. It cannot enforce a physical write cap.
+Other keys can occupy the freed space, and a demotion can duplicate a key
+already on SSD. Measure device writes again after applying a policy.
 
 By default the optimizer checks all combinations through 20,000 policies,
 then uses a bounded beam search for larger spaces. Ties favor the current
@@ -253,7 +256,7 @@ watermarks that way (`mori.umbp_tuning.settings`), over HTTP:
 | | |
 |---|---|
 | `GET /settings` | every setting with its type, its range or its steps, `current_value` and `initial_value`; `revision` and `boot_id`; `advice`; the last `operations` |
-| `POST /settings` | `{"values": {name: value}, "if_revision", "if_boot_id", "operation_id"}`: taken whole (`200`) or not at all (`400` invalid, `409` conflict, `401` / `403` no credential, `415` not JSON) |
+| `POST /settings` | Submit `values` with optional `if_revision`, `if_boot_id` and `operation_id`. Responses include `200` confirmed, `400` invalid, `409` conflict, `401` / `403` access denied, `415` wrong content type and `500` unconfirmed. |
 
 ```bash
 UMBP_ADMIN_KEY=... mori umbp settings --address unix:/tmp/umbp.sock --port 9400 \
@@ -284,6 +287,8 @@ curl -s http://127.0.0.1:9400/settings | python3 -m json.tool
   The standalone result includes the option to keep the current table. Replay
   can still consider a lower-ranked change. GET never applies a policy.
   A new boot or revision requires fresh samples.
+- Set `--window` longer than `--every` to allow for sampling overhead. Advice
+  requires at least two samples in the window and expires if sampling stops.
 - For a rolling budget, pass `Store(..., facts=callback)` where `callback(samples)`
   returns the accounting facts for that window. The CLI settings server
   has no source of daily spend and defaults to ranking reads alone.
@@ -295,16 +300,19 @@ curl -s http://127.0.0.1:9400/settings | python3 -m json.tool
   `--admin-key-env` names. `--open-writes` checks none: for an address only a gateway that
   checks can reach. Reads are open.
 
-What it does not do: it speaks for one store (the stores of a cluster are not written all or
-none), and the check of `if_revision` and the write are two calls, so a writer on the store's
-own socket can get between them: the store replaces a table without comparing versions.
+The service validates all values before writing. Each pool table or watermark pair
+is updated atomically. A request spanning several updates uses best-effort rollback.
+Even a successful rollback can advance the revision or leave keys evicted.
+After a `500`, read the settings again before retrying. Use one writer per store
+because another client can change the rules between the revision check and the write.
 
 ## Limits it brings
 
 - `umbp_no_refused.<pool>.<tag>`: the share of a class's puts that are refused for lack of room
   stays under a tolerance, counted only while the class may demote.
-- `ssd_write_budget`: bytes written to the SSD device per second stay under
-  `umbp.ssd_write_budget_tb_per_day`, where the caller gives one.
+- The catalog's `ssd_write_budget` compares measured SSD bytes per second with
+  `umbp.ssd_write_budget_tb_per_day × 10¹² / 86400`. The optimizer separately
+  projects total bytes for the day using prior spend and time remaining.
 
 ## Tests
 

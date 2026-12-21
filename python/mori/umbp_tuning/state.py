@@ -79,13 +79,6 @@ def tiers(st: dict) -> tuple:
 _tiers_of = tiers  # facts() has an argument of the name
 
 
-def fault(st: dict):
-    """The state's runtime_params["fault.ssd"] as a number; None on a store without it."""
-    v = (st.get("runtime_params") or {}).get("fault.ssd")
-    v = v.get("value") if isinstance(v, dict) else v
-    return float(v) if isinstance(v, (int, float)) else None
-
-
 def pools(st: dict) -> dict:
     """pool -> its class tags, shortest first then by value ("2" before "10")."""
     return {
@@ -121,23 +114,25 @@ def flat(st: dict) -> list:
                 out.append(
                     (f"{pool}.{tag}.puts", {}, float(c["admitted"] + c["refused"]))
                 )
-    if fault(st) is not None:
-        out.append(("fault.ssd", {}, fault(st)))
     return out
 
 
 def _sum(a, b):
-    """Two stores' counts of one class as one: numbers added, lists by position, a mean residency
-    as the mean of the two."""
+    """Combine class counters, weighting residency by the number of dropped keys."""
     if isinstance(a, dict) and isinstance(b, dict):
-        return {
-            k: (
-                (a[k] + b[k]) / 2
-                if k == "mean_residency_s" and k in a and k in b
-                else _sum(a[k], b[k]) if k in a and k in b else a.get(k, b.get(k))
-            )
+        merged = {
+            k: _sum(a[k], b[k]) if k in a and k in b else a.get(k, b.get(k))
             for k in {**a, **b}
         }
+        mean = "mean_residency_s"
+        if mean in merged:
+            if any("dropped" not in c or mean not in c for c in (a, b)):
+                del merged[mean]  # An incomplete sample cannot supply a weighted mean.
+            else:
+                total = sum(c[mean] * c["dropped"] for c in (a, b))
+                drops = merged["dropped"]
+                merged[mean] = total / drops if drops else 0.0
+        return merged
     if isinstance(a, list) and isinstance(b, list):
         return [_sum(x, y) for x, y in zip(a, b)] + a[len(b) :] + b[len(a) :]
     numbers = all(
@@ -276,7 +271,7 @@ def facts(
         )
         if None not in pair:
             pairs[t] = pair
-    out = {
+    return {
         "umbp.pools": found,
         "umbp.chain_pools": tuple(p for p in chain if p in found),
         "umbp.tiers": media,
@@ -288,9 +283,6 @@ def facts(
             for c in e.get("classes", {}).values()
         ),
     }
-    if fault(st) is not None:
-        out["umbp.fault"] = True
-    return out
 
 
 @dataclass(frozen=True)
@@ -305,7 +297,6 @@ class Facts:
     counts_refusals: (
         bool  # the state counts refused puts (taken as yes where it is not said)
     )
-    fault: bool  # the store reports SSD IO faults
 
     @classmethod
     def of(cls, facts: Mapping[str, object]) -> "Facts":
@@ -316,7 +307,6 @@ class Facts:
             trigger=facts.get("umbp.offload_trigger", {}),
             marks=facts.get("umbp.watermarks", {}),
             counts_refusals=bool(facts.get("umbp.counts_refusals", True)),
-            fault=bool(facts.get("umbp.fault")),
         )
 
     @property

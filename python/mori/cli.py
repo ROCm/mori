@@ -219,7 +219,7 @@ def _cmd_netmon_import(rest: List[str]) -> int:
 
 
 def _cmd_umbp(rest: List[str]) -> int:
-    """``mori umbp state|apply|objects``: a running UMBP store's pool rules (umbp_entry.py)."""
+    """Inspect and tune UMBP pool rules."""
     from . import umbp_entry
 
     return umbp_entry.main(rest) or 0
@@ -260,7 +260,7 @@ _COMMANDS = {
     ),
     "umbp": (
         _cmd_umbp,
-        "read or change a running UMBP store's pool rules (state | apply | objects)",
+        "inspect or tune pool rules (state | apply | objects | profile | tune | settings)",
     ),
     "version": (_cmd_version, "print mori version"),
 }

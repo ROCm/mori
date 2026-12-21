@@ -209,6 +209,28 @@ def test_full_capacity_alone_does_not_earn_recovery():
     assert tune(samples, 8)["values"] == {f"{B}.demote": False}
 
 
+def test_recovery_uses_live_key_size_when_no_reads_succeed():
+    samples = profile(full=True)
+    for sample in samples:
+        for pool in sample["state"]["pools"].values():
+            for row in pool["classes"].values():
+                row.update(
+                    reads=0,
+                    read_bytes=0,
+                    reads_by_tier={},
+                    read_bytes_by_tier={},
+                    reuse_by_idle=idle(),
+                )
+    result = tune(samples)
+    assert result["values"] == {f"{A}.demote": False}
+    reads = decision(result)["metrics"][0]["chosen"]
+    assert reads["retained"] == 0 and reads["recovered"] == 350 * KEY / 1000
+    assert "live" in reads["proxy"]
+    for sample in samples:
+        sample["state"]["pools"]["kv"]["classes"]["0"]["live"] = {}
+    assert decision(tune(samples))["score"]["chosen"] == 0
+
+
 def test_legacy_profiles_flag_reads_estimated_from_key_size():
     samples = profile()
     for sample in samples:
@@ -232,6 +254,51 @@ def test_chain_protected_and_young_classes_are_fixed():
     d = decision(tune(samples, controls=("weight",)))
     assert d["search"]["of"] == len(optimize.WEIGHTS)
     assert d["outcome"] == "chosen" and d["settings"] == {}
+
+
+@pytest.mark.parametrize("field", ["admit", "demote"])
+def test_chain_conflict_uses_the_effective_rule(field):
+    samples = profile()
+    for sample in samples:
+        sample["state"]["pools"]["kv"]["table"]["default"] = {field: False}
+    result = tune(samples, 8)
+    assert_insufficient(result)
+    assert not result["items"] and "umbp.kv.0" in decision(result)["gaps"][0]
+    for sample in samples:
+        sample["state"]["pools"]["kv"]["table"]["rules"] = {"0": {field: True}}
+    assert tune(samples, 8)["values"] == {f"{B}.demote": False}
+
+
+@pytest.mark.parametrize("tiers", [None, ("DRAM", "SSD")])
+def test_three_tiers_cannot_be_scored_as_two(tiers):
+    samples = profile()
+    for sample in samples:
+        sample["state"]["eviction_watermarks"]["hbm"] = {
+            "tier": "HBM",
+            "high": 0.95,
+            "low": 0.9,
+        }
+    result = tune(samples, 8, tiers=tiers)
+    assert_insufficient(result)
+    assert not result["items"] and "two tiers" in decision(result)["gaps"][0]
+
+
+def test_ssd_only_eviction_ignores_weights():
+    samples = profile(full=True)
+    for sample in samples:
+        del sample["state"]["eviction_watermarks"]["dram"]
+        for pool in sample["state"]["pools"].values():
+            for row in pool["classes"].values():
+                del row["live"]["DRAM"]
+                row["reads_by_tier"] = {"SSD": row["reads"]}
+                row["read_bytes_by_tier"] = {"SSD": row["read_bytes"]}
+                row["demoted"] = row["demoted_bytes"] = 0
+    result = tune(samples, controls=("weight",))
+    assert decision(result)["outcome"] == "chosen"
+    assert result["values"] == {} and not result["items"]
+    snap = optimize.snapshot(samples)
+    assert optimize.reads(snap, {f"{A}.weight": 16})["value"] is None
+    assert tune(samples, controls=("admit",))["items"]
 
 
 @pytest.mark.parametrize(
