@@ -135,12 +135,17 @@ _VMM_ALLOC_ALIGN = 2 << 20
 _VMM_DEVCOMM_SLACK = 256 << 20
 
 
-def v2sdma_per_rank_vmm(cfg, n_ops=1):
-    """Bytes of ``Communicator.init(per_rank_vmm=...)`` that ``n_ops`` v2_sdma ops
-    built from ``cfg`` need on one communicator: the arena as SymmArena packs it,
-    plus the device communicator's window."""
+def arena_per_rank_vmm(regions, n_ops=1):
+    """Bytes of ``Communicator.init(per_rank_vmm=...)`` that ``n_ops`` ops whose
+    arena holds ``regions`` need on one communicator: the arena as SymmArena packs
+    it, plus the device communicator's window."""
     off = 0
-    for _, nbytes in v2sdma_regions(cfg):
+    for _, nbytes in regions:
         off = _align(off) + nbytes
     arena = max(_align(off), _ALIGN)
     return n_ops * (_align(arena, _VMM_ALLOC_ALIGN) + _VMM_DEVCOMM_SLACK)
+
+
+def v2sdma_per_rank_vmm(cfg, n_ops=1):
+    """:func:`arena_per_rank_vmm` for ``n_ops`` v2_sdma ops built from ``cfg``."""
+    return arena_per_rank_vmm(v2sdma_regions(cfg), n_ops)

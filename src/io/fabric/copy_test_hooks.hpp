@@ -26,11 +26,13 @@
 #include <functional>
 
 namespace mori::io::fabric {
-// Internal synchronous-submission test seam. Borrowed, thread-local, disabled by
+// Internal submission and polling test seam. Borrowed, thread-local, disabled by
 // default; never exposed by the installed public headers or environment.
 struct CopyTestHooks {
   unsigned failLaunch{0};  // 1-based within this transfer; zero disables
   bool failEventRecord{false};
+  bool failEventQuery{false};
+  bool delayDrain{false};
   hipError_t launchError{hipErrorInvalidValue};
   hipError_t eventError{hipErrorInvalidResourceHandle};
   hipError_t drainError{hipSuccess};  // override only AFTER the real drain

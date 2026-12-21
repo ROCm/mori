@@ -39,6 +39,7 @@ namespace pb = ::umbp::l1;
 
 // Everything but Attach is slot bookkeeping or a bounded copy.
 constexpr std::chrono::seconds kCallDeadline{120};
+constexpr std::chrono::seconds kReservationDeadline{90};
 // Peer RPCs only probe or acquire/release metadata; they never copy payload.
 // Each Fetch window may visit eight peers, then acquire/release one read.
 // Bound each control call so one unavailable peer does not consume the caller's
@@ -78,9 +79,10 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
     layout.num_slots = request->num_slots();
     layout.regions.reserve(request->regions_size());
     for (const pb::Region& region : request->regions()) {
-      layout.regions.push_back(Region{region.offset(), region.unit_bytes()});
+      layout.regions.push_back(Region{region.offset(), region.unit_bytes(), region.identity()});
     }
     SetStatus(manager_->BindLayout(request->pool_id(), layout, request->part()), response);
+    response->set_named_layout_version(1);
     return grpc::Status::OK;
   }
 
@@ -101,6 +103,27 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
     SetStatus(result.status, response);
     for (uint32_t slot : result.slots) response->add_slots(slot);
     for (std::string& key : result.evicted_keys) response->add_evicted_keys(std::move(key));
+    return grpc::Status::OK;
+  }
+
+  grpc::Status Reserve(grpc::ServerContext*, const pb::AllocateRequest* request,
+                       pb::AllocateResponse* response) override {
+    AllocateResult result =
+        manager_->Reserve(request->pool_id(), request->count(), request->min_count());
+    SetStatus(result.status, response);
+    for (uint32_t slot : result.slots) response->add_slots(slot);
+    for (std::string& key : result.evicted_keys) response->add_evicted_keys(std::move(key));
+    response->set_reservation(result.reservation);
+    for (uint32_t slot : result.pending_slots) response->add_pending_slots(slot);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status WaitWritable(grpc::ServerContext*, const pb::WaitWritableRequest* request,
+                            pb::StatusResponse* response) override {
+    std::vector<uint32_t> slots(request->slots().begin(), request->slots().end());
+    SetStatus(manager_->WaitWritable(request->pool_id(), request->reservation(), slots,
+                                     request->drop_queued()),
+              response);
     return grpc::Status::OK;
   }
 
@@ -159,11 +182,12 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
                          pb::PeerProbeResponse* response) override {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
     std::vector<uint64_t> unit_bytes(request->unit_bytes().begin(), request->unit_bytes().end());
-    PeerProbeResult result = manager_->Probe(request->group(), keys, unit_bytes);
+    PeerProbeResult result = manager_->Probe(request->group(), keys, unit_bytes, request->layout());
     SetStatus(result.status, response);
     response->set_incarnation(result.incarnation);
     response->set_available(result.available);
     response->set_read_epoch(result.read_epoch);
+    response->set_layout(result.layout);
     return grpc::Status::OK;
   }
 
@@ -173,12 +197,14 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
     read.operation_id = request->operation_id();
     read.expected_incarnation = request->expected_incarnation();
     read.group = request->group();
+    read.layout = request->layout();
     read.keys.assign(request->keys().begin(), request->keys().end());
     read.unit_bytes.assign(request->unit_bytes().begin(), request->unit_bytes().end());
     PeerReadResult result = manager_->AcquireRead(read);
     SetStatus(result.status, response);
     response->set_incarnation(result.incarnation);
     response->set_available(result.available);
+    response->set_layout(result.layout);
     for (const std::string& handle : result.handles) response->add_handles(handle);
     response->mutable_regions()->Reserve(result.regions.size());
     for (const PeerReadRegion& region : result.regions) {
@@ -239,6 +265,7 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
       out->set_written_ahead_slots(stats.written_ahead_slots);
       out->set_loaded_slots(stats.loaded_slots);
       out->set_lost_slots(stats.lost_slots);
+      out->set_dropped_queued_slots(stats.dropped_queued_slots);
       out->set_tier_micros(stats.tier_micros);
       out->set_published_slots(stats.published_slots);
       out->set_offered_slots(stats.offered_slots);
@@ -276,9 +303,11 @@ class L1Peer final : public PeerApi {
             grpc::CreateChannel(address, grpc::InsecureChannelCredentials()))) {}
 
   PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
-                        const std::vector<uint64_t>& unit_bytes) override {
+                        const std::vector<uint64_t>& unit_bytes,
+                        const std::string& layout) override {
     pb::PeerProbeRequest request;
     request.set_group(group);
+    request.set_layout(layout);
     for (const std::string& key : keys) request.add_keys(key);
     for (uint64_t bytes : unit_bytes) request.add_unit_bytes(bytes);
     pb::PeerProbeResponse response;
@@ -289,6 +318,7 @@ class L1Peer final : public PeerApi {
     result.incarnation = response.incarnation();
     result.available = response.available();
     result.read_epoch = response.read_epoch();
+    result.layout = response.layout();
     if (result.status.ok && result.read_epoch == 0)
       result.status =
           Status::Error("native L1 peer does not support admission epochs; update both services");
@@ -300,6 +330,7 @@ class L1Peer final : public PeerApi {
     request.set_operation_id(read.operation_id);
     request.set_expected_incarnation(read.expected_incarnation);
     request.set_group(read.group);
+    request.set_layout(read.layout);
     for (const std::string& key : read.keys) request.add_keys(key);
     for (uint64_t bytes : read.unit_bytes) request.add_unit_bytes(bytes);
     pb::AcquireReadResponse response;
@@ -311,6 +342,7 @@ class L1Peer final : public PeerApi {
     // Only a received owner reply can prove an incarnation mismatch rejected
     // the request before creating a grant; a failed RPC has unknown effects.
     if (!rpc.ok()) return result;
+    result.layout = response.layout();
     result.incarnation = response.incarnation();
     result.available = response.available();
     if (!result.status.ok) return result;
@@ -475,11 +507,17 @@ Status L1Client::BindLayout(const std::string& pool_id, const Layout& layout, ui
     pb::Region* out = request.add_regions();
     out->set_offset(region.offset);
     out->set_unit_bytes(region.unit_bytes);
+    out->set_identity(region.identity);
   }
   pb::StatusResponse response;
   grpc::ClientContext context;
   Impl::Bound(&context);
-  return FromResponse(impl_->stub_->BindLayout(&context, request, &response), response);
+  Status result = FromResponse(impl_->stub_->BindLayout(&context, request, &response), response);
+  if (result.ok && response.named_layout_version() != 1 &&
+      std::any_of(layout.regions.begin(), layout.regions.end(),
+                  [](const Region& r) { return !r.identity.empty(); }))
+    return Status::Error("L1 service lacks named layout support; update both client and service");
+  return result;
 }
 
 OpenResult L1Client::Open(const std::string& pool_id) {
@@ -520,6 +558,42 @@ AllocateResult L1Client::Allocate(const std::string& pool_id, uint32_t count, ui
   result.slots.assign(response.slots().begin(), response.slots().end());
   result.evicted_keys.assign(response.evicted_keys().begin(), response.evicted_keys().end());
   return result;
+}
+
+AllocateResult L1Client::Reserve(const std::string& pool_id, uint32_t count, uint32_t min_count) {
+  pb::AllocateRequest request;
+  request.set_pool_id(pool_id);
+  request.set_count(count);
+  request.set_min_count(min_count);
+  pb::AllocateResponse response;
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + kReservationDeadline);
+  AllocateResult result;
+  result.status = FromResponse(impl_->stub_->Reserve(&context, request, &response), response);
+  if (!result.status.ok) return result;
+  if (response.pending_slots_size() && !response.reservation()) {
+    result.status = Status::Error("reserve: pending slots returned without a reservation");
+    return result;
+  }
+  result.slots.assign(response.slots().begin(), response.slots().end());
+  result.evicted_keys.assign(response.evicted_keys().begin(), response.evicted_keys().end());
+  result.reservation = response.reservation();
+  result.pending_slots.assign(response.pending_slots().begin(), response.pending_slots().end());
+  return result;
+}
+
+Status L1Client::WaitWritable(const std::string& pool_id, uint64_t reservation,
+                              const std::vector<uint32_t>& slots, bool drop_queued) {
+  pb::WaitWritableRequest request;
+  request.set_pool_id(pool_id);
+  request.set_reservation(reservation);
+  request.set_drop_queued(drop_queued);
+  request.mutable_slots()->Reserve(static_cast<int>(slots.size()));
+  for (uint32_t slot : slots) request.add_slots(slot);
+  pb::StatusResponse response;
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + kReservationDeadline);
+  return FromResponse(impl_->stub_->WaitWritable(&context, request, &response), response);
 }
 
 Status L1Client::Commit(const std::string& pool_id, uint64_t committed, uint32_t part,
@@ -654,6 +728,7 @@ Status L1Client::Stats(std::vector<PoolStats>* out) {
     stats.written_ahead_slots = in.written_ahead_slots();
     stats.loaded_slots = in.loaded_slots();
     stats.lost_slots = in.lost_slots();
+    stats.dropped_queued_slots = in.dropped_queued_slots();
     stats.tier_micros = in.tier_micros();
     stats.published_slots = in.published_slots();
     stats.offered_slots = in.offered_slots();

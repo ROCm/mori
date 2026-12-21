@@ -62,7 +62,8 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
   m.attr("OP_HOLD") = static_cast<uint32_t>(OpKind::kHold);
   m.attr("OP_RELEASE") = static_cast<uint32_t>(OpKind::kRelease);
   m.attr("OP_PUBLISH") = static_cast<uint32_t>(OpKind::kPublish);
-  m.attr("NATIVE_L1_FABRIC_VERSION") = 2;
+  m.attr("NATIVE_L1_FABRIC_VERSION") = 3;
+  m.attr("NATIVE_L1_NAMED_LAYOUT_VERSION") = 1;
   py::register_exception<FetchInDoubtError>(m, "FetchInDoubtError", PyExc_RuntimeError);
 
   py::class_<L1Client>(m, "L1Client")
@@ -92,15 +93,19 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           "instead of allocating: the server neither zeroes nor frees it. With `num_parts` > 1 "
           "this is part `part` of a pool over several allocations that share one slot table. "
           "FABRIC callers pass external_kind='hip_fabric' and an "
-          "export_fabric_memory descriptor; FABRIC currently requires one part.")
+          "export_fabric_memory descriptor; multipart FABRIC supports named layouts.")
       .def(
           "bind_layout",
           [](L1Client& client, const std::string& pool_id, uint32_t num_slots,
-             const std::vector<std::pair<uint64_t, uint64_t>>& regions, uint32_t part) {
+             const std::vector<std::pair<uint64_t, uint64_t>>& regions, uint32_t part,
+             const std::vector<std::string>& identities) {
             Layout layout;
             layout.num_slots = num_slots;
-            for (const auto& region : regions) {
-              layout.regions.push_back(Region{region.first, region.second});
+            if (!identities.empty() && identities.size() != regions.size())
+              throw py::value_error("one identity is required for every region");
+            for (size_t i = 0; i < regions.size(); ++i) {
+              layout.regions.push_back(Region{regions[i].first, regions[i].second,
+                                              identities.empty() ? "" : identities[i]});
             }
             Status status;
             {
@@ -110,6 +115,7 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
             Check(status);
           },
           py::arg("pool_id"), py::arg("num_slots"), py::arg("regions"), py::arg("part") = 0,
+          py::arg("identities") = std::vector<std::string>{},
           "Declare the slot layout of a part as (offset, unit_bytes) regions.")
       .def(
           "open",
@@ -137,6 +143,36 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           py::arg("pool_id"), py::arg("count"), py::arg("min_count"),
           "Up to count slots, evicting cached content only to reach min_count. "
           "Returns (slots, evicted_keys).")
+      .def(
+          "reserve",
+          [](L1Client& client, const std::string& pool_id, uint32_t count, uint32_t min_count) {
+            AllocateResult result;
+            {
+              py::gil_scoped_release release;
+              result = client.Reserve(pool_id, count, min_count);
+            }
+            Check(result.status);
+            return py::make_tuple(result.slots, BytesList(result.evicted_keys), result.reservation,
+                                  result.pending_slots);
+          },
+          py::arg("pool_id"), py::arg("count"), py::arg("min_count"),
+          "Return (slots, evicted_keys, reservation, pending_slots). Call wait_writable "
+          "before overwriting or releasing any pending slot.")
+      .def(
+          "wait_writable",
+          [](L1Client& client, const std::string& pool_id, uint64_t reservation,
+             const std::vector<uint32_t>& slots, bool drop_queued) {
+            Status status;
+            {
+              py::gil_scoped_release release;
+              status = client.WaitWritable(pool_id, reservation, slots, drop_queued);
+            }
+            Check(status);
+          },
+          py::arg("pool_id"), py::arg("reservation"), py::arg("slots"),
+          py::arg("drop_queued") = false,
+          "For immediate reuse, drop_queued can skip unstarted victim saves. Always wait for "
+          "in-flight reads. On error keep the slots held and untouched.")
       .def(
           "apply",
           [](L1Client& client, const std::string& pool_id, const std::vector<uint32_t>& kinds,
@@ -258,6 +294,7 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           d["written_ahead_slots"] = stats.written_ahead_slots;
           d["loaded_slots"] = stats.loaded_slots;
           d["lost_slots"] = stats.lost_slots;
+          d["dropped_queued_slots"] = stats.dropped_queued_slots;
           d["tier_micros"] = stats.tier_micros;
           d["published_slots"] = stats.published_slots;
           d["offered_slots"] = stats.offered_slots;

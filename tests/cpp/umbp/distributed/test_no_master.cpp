@@ -20,18 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// The distributed client with NO master configured.
-//
-// An empty master_address is the single-node deployment: the whole data plane
-// -- backends, transfer engine, peer service -- is built exactly as it would be
-// in a cluster, but nothing is routed, registered or heartbeated, and a local
-// miss is the final answer rather than a question for someone else.
-//
-// The point of these tests is that this is the SAME client, not a fallback to
-// local mode: GetDeploymentMode() still reports Distributed, and the config
-// alone decides which it is.  No master is started anywhere in this file, so
-// any attempt to reach one shows up as a hang or a crash rather than passing
-// quietly.
+// No master runs in this fixture, so a local miss is final.
 
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -70,11 +59,7 @@ class NoMasterTest : public ::testing::Test {
     cfg.master_config.master_address = "";  // <-- the whole difference
     cfg.io_engine.host = "0.0.0.0";
     cfg.io_engine.port = 0;
-    // A peer service is required for the node to register a peer_address and
-    // serve remote AllocateSlot/CommitSlot RPCs; without one, remote access
-    // fails with "peer service connection unavailable".  Let gRPC choose the
-    // port: probing for a free one and closing the socket before PoolClient
-    // binds it races with everything else on a shared CI host.
+    // Let gRPC bind an available port atomically to avoid a race between probing and binding.
     cfg.auto_peer_service_port = true;
     cfg.dram_page_size = kPageSize;
     cfg.medium = TierType::DRAM;
@@ -250,9 +235,7 @@ TEST_F(NoMasterTest, ClearAndFlushSucceed) {
   EXPECT_EQ(node->BatchExists({"nml-a"}), std::vector<bool>({true}));
 }
 
-// The same process, the same client class, both deployments -- which is the
-// property that makes single-node and clustered a config choice rather than a
-// code path.  Runs them in sequence so a leak of one into the other shows up.
+// Run both deployments in sequence to detect state leaking between them.
 TEST_F(NoMasterTest, SameClientClassServesBothDeployments) {
   auto* solo = Start(Config("no-master-mode"));
   ASSERT_NE(solo, nullptr);

@@ -45,16 +45,6 @@
 
 namespace mori::umbp {
 
-// ---------------------------------------------------------------------------
-//  Block copy
-//
-//  In distributed mode 1 key == 1 page (master page_size == KV block size), so
-//  a self-target copy moves one ~MiB-scale block per call.  Local mode's
-//  DRAMTier optimization parallelizes WITHIN a call's pages (always 1 here) and
-//  so never applied; the cross-key parallelism lives in PoolClient's batch
-//  executors instead, and what is left to win per key is the cache bypass.
-// ---------------------------------------------------------------------------
-
 namespace {
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -86,8 +76,6 @@ inline void NtCopyAvx2(char* d, const char* s, size_t n) { std::memcpy(d, s, n);
 inline bool NtSupported() { return false; }
 #endif
 
-// Every plan this engine produces is executed before Submit returns, so the
-// handle only has to replay the outcome.
 class SettledHandle final : public TransferHandle {
  public:
   explicit SettledHandle(std::vector<TransferFailure> failures) : failures_(std::move(failures)) {}
@@ -106,21 +94,8 @@ class SettledHandle final : public TransferHandle {
   bool reported_ = false;
 };
 
-// Tuning knobs for the copy itself.  Kept internal: they describe how this
-// engine schedules work, not anything a caller can act on.
-
-// Smallest block the non-temporal path is used for.
-//
-// This was 256 KiB, a figure that came from whole-object copies where one key
-// is one ~MiB page.  A RANGED copy moves one LAYER of one page, and layers are
-// small: DeepSeek-V4-Pro's three pools are 37,440 B, 8,448 B and 1,728 B.  So
-// every ranged copy fell under the old threshold and took the ordinary memcpy,
-// paying read-for-ownership on a destination it completely overwrites.
-//
-// The threshold has to be set against a real model's fragment sizes, not a
-// synthetic one: a uniform 73,728 B shape is larger than anything the model
-// actually has, so a threshold that looks right there never fires in practice.
-//
+// Tune the non-temporal cutoff for real ranged fragments, which can be much smaller than a whole
+// page.
 // 2 KiB, measured on DeepSeek-V4-Pro's geometry (8 ranks, 32 pages, served
 // entirely from the local medium, medians of 3): restore 12.04 -> 11.43 ms and
 // TTFL 1,529 -> 1,353 us.  Below 2 KiB the remaining movement is inside this
@@ -139,8 +114,6 @@ size_t NtMinBytes() {
   return n;
 }
 
-// Backing store for MarkThreadBackgroundCopies(); see the header for why a
-// thread would declare itself background.
 bool& ThreadBackgroundFlag() {
   static thread_local bool background = false;
   return background;
@@ -232,11 +205,6 @@ class CopyPool {
   }
 
   // Adds threads only for the helpers this batch cannot get from the idle ones.
-  //
-  // The previous version sized the pool to `helpers` outright, which with the
-  // default of one helper per call meant ONE thread for the whole process: the
-  // second concurrent caller onwards got no help at all and still paid the
-  // queue, the wake and the wait.
   void GrowLocked(int helpers) {
     const int deficit = helpers - idle_;
     for (int i = 0; i < deficit && static_cast<int>(threads_.size()) < PoolCap(); ++i) {
@@ -279,34 +247,8 @@ class CopyPool {
   int idle_ = 0;
 };
 
-// How many threads to spread one Submit's copies over, counting the caller.
-//
-// A single memcpy stream tops out well below what the memory system can do --
-// measured at ~6 GB/s here, and the same ~6 GB/s whether 1 rank or 8 are
-// copying concurrently, so the ceiling is the stream and not the DRAM.  Local
-// mode already knew this: DRAMTier fans its batch reads out over
-// UMBP_DRAM_READ_THREADS (default 4), and its comment says ">1 breaks the
-// single-core memcpy ceiling".  The distributed path never did, because
-// LocalCopyEngine was written when one key was one whole page and the batch
-// executors above it supplied the parallelism.  Ranged I/O broke that
-// assumption: a layer-wise reader hands one thread thousands of small copies.
-//
-// 4, matching local mode's UMBP_DRAM_READ_THREADS.  On DeepSeek-V4-Pro's real
-// pool geometry it is best or tied-best on every shape measured (medians of 3,
-// restore ms / TTFL us):
-//
-//                     threads=1        threads=2        threads=4        threads=8
-//   local  1 rank    9.88 / 690       9.71 / 518       9.61 / 425       9.57 / 381
-//   local  8 ranks  10.06 / 853      10.03 / 723       9.83 / 611       9.94 / 682
-//   remote 1 rank   13.23 / 2294     12.06 / 2229     11.50 / 2304     11.51 / 2284
-//   remote 8 ranks  84.44 / 12399    90.55 / 12860    82.58 / 11384    79.78 / 11600
-//
-// An earlier revision defaulted to 2, because 4 appeared to cost a concurrent
-// remote half its first layer group.  That was not bandwidth: it was this
-// file's own pool handing out one helper for the whole process and making
-// everyone else spin waiting for it.  With that fixed the effect is gone, and
-// the value that looked reckless is simply the right one.  8 buys a little more
-// at one rank and gives it back at eight, so 4 is where this stops.
+// Four threads, including the caller, balanced bandwidth and contention across ranks in the
+// ranged-copy benchmark.
 //
 // Below the byte floor the threads cost more than they save, so a small batch
 // stays on the calling thread and pays nothing.
@@ -351,10 +293,6 @@ void HostCopyBlock(void* dst, const void* src, size_t size) {
     std::memcpy(dst, src, size);
   }
 }
-
-// ---------------------------------------------------------------------------
-//  TransferEngine
-// ---------------------------------------------------------------------------
 
 bool LocalCopyEngine::CanHandle(const TransferRef& src, const TransferRef& dst) const {
   return src.HasHostPtr() && dst.HasHostPtr() && src.loc == mori::io::MemoryLocationType::CPU &&

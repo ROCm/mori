@@ -51,7 +51,7 @@
 
 // The hooks' ABI version. A bitcode carries it in the name of the function
 // below, and the bindings check that name before they call a hook in it.
-#define CCO_FUSION_ABI_VERSION 1
+#define CCO_FUSION_ABI_VERSION 2
 #define CCO_FUSION_ABI_SYMBOL_(v) cco_fusion_abi_v##v
 #define CCO_FUSION_ABI_SYMBOL(v) CCO_FUSION_ABI_SYMBOL_(v)
 CCO_DEV int CCO_FUSION_ABI_SYMBOL(CCO_FUSION_ABI_VERSION)() { return CCO_FUSION_ABI_VERSION; }
@@ -534,22 +534,32 @@ __device__ __attribute__((always_inline)) inline int FusionPlanSize(uint64_t p0,
 
 // GEMM + all-to-all tail over a chunk plan (gemm_a2a: even or uneven chunks --
 // the GEMM's waves, or the order's). Block-cooperative, after the tile's C
-// stores into destination dest's staging slab: thread 0 fences and counts the
-// tile on (dest, chunk), relaxed or acq_rel (ctrAcqRel); the fence before it is
-// the release either way, and the counting thread never reads the tiles. The
-// block completing the chunk resets the counter, waits for dest's credit, and
-// pushes the chunk's rows behind dest's submit lock. With constant arguments
-// the plan lookup folds to a compare and select per boundary.
+// stores into destination dest's staging slab: the stores retire, fence
+// publishes them, and thread 0 counts the tile on (dest, chunk), relaxed or
+// acq_rel (ctrAcqRel); the counting thread never reads the tiles. The block
+// completing the chunk resets the counter, waits for dest's credit, and pushes
+// the chunk's rows behind dest's submit lock. With constant arguments the plan
+// lookup folds to a compare and select per boundary.
+//
+// fence is numbered as gemm_ag_tile_done's (PRODUCER_FENCES). 0, none: the stores
+// were write-through (sc0|sc1), so FusionRetire's s_waitcnt vmcnt(0) has
+// already waited for them to reach memory, which is where the copy engine reads
+// them; gemm_a2a's default. 1, thread 0's system fence: the default here, for
+// cached stores. On gfx950 it is buffer_wbl2 + buffer_inv of this XCD's L2,
+// whose cost is the operation more than the lines it writes, once per tile.
+// 2, every lane's. 3, thread 0's system-scope release (buffer_wbl2 alone).
 CCO_DEV int cco_fusion_gemm_a2a_tile_done(
     uint64_t dc, uint64_t win, int blockM, int blockN, int rank, int nbp, int chunks,
     uint64_t plan0, uint64_t plan1, uint64_t plan2, uint64_t plan3, uint64_t rowTileBytes,
     uint64_t recvOff, uint64_t stagingOff, uint64_t capSlabBytes, uint64_t counterOff,
     uint64_t lockOff, uint64_t creditOff, uint64_t flagOff, int queues, int credit, int emitPut,
-    int ctrAcqRel, uint64_t stampOff, int stampGrid, int stampChunk0) {
+    int ctrAcqRel, uint64_t stampOff, int stampGrid, int stampChunk0, int fence) {
   const FusionWin fw = FusionLoadWin(win);
   FusionRetire();
+  if (fence == 2) __threadfence_system();
   if (threadIdx.x == 0) {
-    __threadfence_system();
+    if (fence == 1) __threadfence_system();
+    if (fence == 3) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
     // The timeline (stampOff != 0, gemm_a2a's stamp_off): the tail's entry at
     // slot block + stampGrid, and a posting chunk's three moments -- before the
     // credit, holding the lock, put issued -- from slot stampChunk0 + 3 *

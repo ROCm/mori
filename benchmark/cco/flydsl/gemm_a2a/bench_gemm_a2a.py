@@ -70,6 +70,7 @@ from mori.cco import (
 )
 from mori.tensor_utils import from_gpu_ptr
 from mori.cco.device.flydsl.launch import PinnedLaunch
+from mori.cco.device.fusion import PRODUCER_FENCES
 
 from mori.ops.gemm_ar import preshuffle_a_scale
 from mori.ops.gemm_a2a import (
@@ -371,6 +372,13 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     num_cus = torch.cuda.get_device_properties(local_rank).multi_processor_count
     use_triton = args.gemm_impl == "triton"
     bf16 = args.quant == "bf16"
+    # The publication's defaults are GemmA2AOp's, write-through and no fence,
+    # except that the copy staging store cannot be write-through, and cached
+    # stores take the leader fence unless --fence names another.
+    if args.peer_uncached is None:
+        args.peer_uncached = args.staging_store != "copy"
+    if args.fence is None:
+        args.fence = "none" if args.peer_uncached else "leader"
     if args.block_n == 0:
         # 256: the fp8 GEMM's only N tile, and the bf16 one's at a shard that is
         # not whole 256-wide tiles too (a ragged shard; --block-n 128 for the
@@ -391,15 +399,11 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
         # the chunk plan counts in it and the GEMM scales it to its own tile.
         args.block_m = math.lcm(triton_cfg["BLOCK_SIZE_M"], 128)
         n_tile = triton_cfg["BLOCK_SIZE_N"]
-    if args.block_m == 0 and args.waves == 4:
-        # The 4-wave bf16 GEMM's only tile, GemmA2AOp's at waves=4.
-        from mori.ops.gemm_a2a.kernels_fused_bf16_4w import TILE
-
-        args.block_m = TILE
     if args.block_m == 0:
-        # mxfp8's 256 is a property of the packed A scale; ptpc's is 128 when
-        # the call is link-bound, else the larger tile whenever there are at
-        # least two waves of it -- GemmA2AOp's rule.
+        # mxfp8's 256 is a property of the packed A scale and bf16's is its
+        # GEMMs' tile at every M, the 4-wave one's only tile; ptpc's is 128
+        # when the call is link-bound, else the larger tile whenever there are
+        # at least two waves of it -- GemmA2AOp's rule.
         args.block_m = default_block_m(
             args.m,
             args.n,
@@ -600,6 +604,8 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
                 emit_put=not args.no_put,
                 ctr_order=args.ctr_order,
                 sched_off=cfg.sched_off if P.sched_codes is not None else 0,
+                fence=args.fence,
+                peer_uncached=args.peer_uncached,
             )
         )
 
@@ -655,6 +661,8 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             emit_put=not args.no_put,
             ctr_order=args.ctr_order,
             sched_off=cfg.sched_off if P.sched_codes is not None else 0,
+            fence=args.fence,
+            peer_uncached=args.peer_uncached,
         )
     else:
         gemm = compile_gemm_local(
@@ -913,6 +921,18 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             "chunk_plan": list(cfg.chunk_tiles) if needs_sdma else [],
             "chunk_rule": args.chunk_rule,
             "ctr_order": args.ctr_order,
+            # The fused tail's publication; the Triton kernel keeps the hook's
+            # default (cached stores, thread 0's system fence).
+            "fence": (
+                None
+                if args.mode != "fused-sdma"
+                else "leader" if args.gemm_impl == "triton" else args.fence
+            ),
+            "peer_uncached": (
+                None
+                if args.mode != "fused-sdma"
+                else args.gemm_impl != "triton" and args.peer_uncached
+            ),
             "schedule": "boundary" if P.sched_codes is not None else "rotated",
             "us": max(g["us"] for g in gathered),
             "rel_l2": rel_l2,
@@ -1008,7 +1028,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--chunk-plan",
         default="",
         help="row tiles per chunk, comma-separated, e.g. 1,3,8,3,1; must sum to "
-        "m/block_m and overrides --chunks",
+        "the row tiles, ceil(m/block_m), and overrides --chunks",
     )
     p.add_argument(
         "--chunk-rule",
@@ -1050,6 +1070,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="the chunk counter's ordering; acq_rel is the earlier default",
     )
     p.add_argument("--staging-store", choices=("buffer", "copy"), default="buffer")
+    p.add_argument(
+        "--fence",
+        choices=tuple(PRODUCER_FENCES),
+        default=None,
+        help="fused-sdma's publication fence after the staged C stores "
+        "(cco_fusion_gemm_a2a_tile_done's fence). Default: none with write-through, "
+        "leader with cached stores, the publication before write-through. Cached "
+        "stores with none are correct only on an uncached window, which GemmA2AOp "
+        "checks and the bench does not. The Triton kernel ignores it",
+    )
+    p.add_argument(
+        "--peer-uncached",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="fused-sdma stores the staged C write-through (sc0|sc1), so no fence "
+        "is needed; --no-peer-uncached stores it cached. Default: write-through, "
+        "except with --staging-store copy, which stores through C and cannot be",
+    )
     p.add_argument("--sdma-queues", type=int, default=1)
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--iters", type=int, default=20)

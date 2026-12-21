@@ -243,6 +243,7 @@ void RegisterMoriIo(pybind11::module_& m) {
         return out.get().as<mori::io::MemoryDesc>();
       });
 
+  // Engine and session calls can wait on a peer or on another thread, so none holds the GIL.
   py::class_<mori::io::IOEngineSession>(m, "IOEngineSession")
       .def("AllocateTransferUniqueId", &mori::io::IOEngineSession::AllocateTransferUniqueId,
            py::call_guard<py::gil_scoped_release>())
@@ -252,26 +253,33 @@ void RegisterMoriIo(pybind11::module_& m) {
       .def("Write", &mori::io::IOEngineSession::Write, py::call_guard<py::gil_scoped_release>())
       .def("BatchWrite", &mori::io::IOEngineSession::BatchWrite,
            py::call_guard<py::gil_scoped_release>())
-      .def("Alive", &mori::io::IOEngineSession::Alive);
+      .def("Alive", &mori::io::IOEngineSession::Alive, py::call_guard<py::gil_scoped_release>());
 
   py::class_<mori::io::IOEngine>(m, "IOEngine")
-      .def(py::init<const mori::io::EngineKey&, const mori::io::IOEngineConfig&>())
-      .def("GetEngineDesc", &mori::io::IOEngine::GetEngineDesc)
-      .def("CreateBackend", &mori::io::IOEngine::CreateBackend)
-      .def("RemoveBackend", &mori::io::IOEngine::RemoveBackend)
+      .def(py::init<const mori::io::EngineKey&, const mori::io::IOEngineConfig&>(),
+           py::call_guard<py::gil_scoped_release>())
+      .def("GetEngineDesc", &mori::io::IOEngine::GetEngineDesc,
+           py::call_guard<py::gil_scoped_release>())
+      .def("CreateBackend", &mori::io::IOEngine::CreateBackend,
+           py::call_guard<py::gil_scoped_release>())
+      .def("RemoveBackend", &mori::io::IOEngine::RemoveBackend,
+           py::call_guard<py::gil_scoped_release>())
       .def("RegisterRemoteEngine", &mori::io::IOEngine::RegisterRemoteEngine,
            py::call_guard<py::gil_scoped_release>())
       .def("DeregisterRemoteEngine", &mori::io::IOEngine::DeregisterRemoteEngine,
            py::call_guard<py::gil_scoped_release>())
-      .def("RegisterMemory", &mori::io::IOEngine::RegisterMemory)
-      .def("DeregisterMemory", &mori::io::IOEngine::DeregisterMemory)
+      .def("RegisterMemory", &mori::io::IOEngine::RegisterMemory,
+           py::call_guard<py::gil_scoped_release>())
+      .def("DeregisterMemory", &mori::io::IOEngine::DeregisterMemory,
+           py::call_guard<py::gil_scoped_release>())
       .def("AllocateTransferUniqueId", &mori::io::IOEngine::AllocateTransferUniqueId,
            py::call_guard<py::gil_scoped_release>())
       .def("Read", &mori::io::IOEngine::Read, py::call_guard<py::gil_scoped_release>())
       .def("BatchRead", &mori::io::IOEngine::BatchRead, py::call_guard<py::gil_scoped_release>())
       .def("Write", &mori::io::IOEngine::Write, py::call_guard<py::gil_scoped_release>())
       .def("BatchWrite", &mori::io::IOEngine::BatchWrite, py::call_guard<py::gil_scoped_release>())
-      .def("CreateSession", &mori::io::IOEngine::CreateSession)
+      .def("CreateSession", &mori::io::IOEngine::CreateSession,
+           py::call_guard<py::gil_scoped_release>())
       .def(
           "PopPeerFailure",
           [](mori::io::IOEngine& self) -> std::optional<mori::io::PeerFailureEvent> {
@@ -288,8 +296,10 @@ void RegisterMoriIo(pybind11::module_& m) {
            py::call_guard<py::gil_scoped_release>())
       .def("WaitAll", &mori::io::IOEngine::WaitAll, py::arg("statuses"), py::arg("timeout_ms") = -1,
            py::call_guard<py::gil_scoped_release>())
-      .def("LoadScatterGatherModule", &mori::io::IOEngine::LoadScatterGatherModule)
-      .def("LoadFabricCopyModule", &mori::io::IOEngine::LoadFabricCopyModule);
+      .def("LoadScatterGatherModule", &mori::io::IOEngine::LoadScatterGatherModule,
+           py::call_guard<py::gil_scoped_release>())
+      .def("LoadFabricCopyModule", &mori::io::IOEngine::LoadFabricCopyModule,
+           py::call_guard<py::gil_scoped_release>());
 }
 
 }  // namespace mori

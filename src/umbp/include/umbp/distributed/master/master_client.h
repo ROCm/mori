@@ -86,10 +86,6 @@ class MasterClient : public MetricSink {
 
   // --- Client lifecycle ---
 
-  // Register with master.  In the master-as-advisor design only
-  // membership + capacity-snapshot metadata is shipped — DRAM/HBM
-  // descriptors are peer-internal now.  `tier_capacities` is the single
-  // source of per-tier capacity, including SSD (TierType::SSD).
   grpc::Status RegisterSelf(
       const std::map<TierType, TierCapacity>& tier_capacities, const std::string& peer_address = "",
       const std::vector<uint8_t>& engine_desc_bytes = {},
@@ -120,10 +116,8 @@ class MasterClient : public MetricSink {
                              const std::unordered_set<std::string>& exclude_nodes,
                              std::vector<std::optional<RouteGetResult>>* out);
 
-  // Read-only batched existence probe.  out[i] mirrors keys[i].  No
-  // access-count / lease side effects on master, no per-node RouteGet
-  // counters — use this instead of BatchRouteGet when the caller only
-  // wants to know "is the key resident?" and is not about to RDMA-read.
+  // out[i] reports whether keys[i] is resident. This probe leaves leases,
+  // eviction order and per-node RouteGet counters unchanged.
   grpc::Status BatchLookup(const std::vector<std::string>& keys, std::vector<bool>* out);
 
   // --- Peer-driven eviction ---
@@ -149,14 +143,8 @@ class MasterClient : public MetricSink {
   void NoteLocalReads(const std::vector<std::string>& keys);
 
   // --- Heartbeat (event-driven) ---
-  // Bind every storage medium live on this peer.  The heartbeat drains each
-  // backend's outbox and concatenates them into ONE bundle under a single
-  // monotonic seq, and derives tier_capacities / tier_kv_counts by aggregating
-  // over the same set — so a backend added to the registry participates with
-  // no change here (backend-agnostic refactor Phase 3).  Also installs the
-  // auto-flush hook on each backend.  Pass nullptr to unbind.  Must be set
-  // before StartHeartbeat() — the heartbeat thread reads the registry once per
-  // tick.
+  // Bind the registry before StartHeartbeat to hook auto-flush and share one event sequence across
+  // backends, or pass nullptr to unbind.
   void SetBackendRegistry(BackendRegistry* registry);
   void SetPeerPool(PeerPool* pool) { peer_pool_ = pool; }
 
@@ -174,13 +162,8 @@ class MasterClient : public MetricSink {
   // Wake the heartbeat thread immediately to drain pending KV events.
   void FlushHeartbeat();
 
-  // Synchronously clear this node's UMBP-owned and external HiCache
-  // placement from master. When a registry is bound, caller MUST have already
-  // invoked ClearLocal() on every backend (PoolClient::Clear() handles this);
-  // SSD-only peers skip that step. Returns true only after both the full-sync
-  // heartbeat and the external KV revoke RPC are acknowledged by master; on any
-  // failure returns false and leaves each backend's clear-full-sync gate closed
-  // for the caller to retry.
+  // Call ClearLocal on every bound backend first, including SSD. On failure, keep writes gated
+  // until a retry confirms both the empty full sync and external KV revocation.
   bool ClearFullSync();
 
   // --- Client-side metrics ---
@@ -299,11 +282,8 @@ class MasterClient : public MetricSink {
   grpc::Status SendHeartbeatRpcLocked(::umbp::HeartbeatRequest& req,
                                       ::umbp::HeartbeatResponse* resp);
 
-  // Snapshot the freshest tier capacities and refresh the
-  // current_capacities_ fallback cache. When a registry is bound, returns each
-  // backend's live (bitmap-derived) capacity merged with cached entries for
-  // tiers no backend manages (e.g. SSD). When it is null, returns the cached
-  // snapshot unchanged. Acquires caps_mutex_ internally.
+  // Use live backend capacities where available and retain cached values for missing tiers under
+  // caps_mutex_.
   std::map<TierType, TierCapacity> SnapshotAndCacheTierCapacities();
 
   // Owned-key count per tier, aggregated over every registered backend.

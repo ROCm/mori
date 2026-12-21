@@ -71,6 +71,8 @@ _EARLY_CHUNKS = 2
 _CHUNK_TILES = 16
 #: the compact receive capacity's padding unit (aiter's ``capacity_tile_m``)
 _UNIT = 128
+#: GEMM1's columns per tile
+_TILE_N = 512
 _FP8_ROW_GROUP = 32
 #: per-rank VMM an instance needs besides its two windows: the two device communicators' resource windows and
 #: the rounding of every allocation to the VMM granularity (``vmm_bytes_for``)
@@ -170,12 +172,12 @@ def _stage1_arena(world_size, max_tok, hidden, topk, epr, head_rows) -> Arena:
     )
 
 
-def _sbm_fits(arena: Arena, hidden: int, sbm: int) -> bool:
+def _sbm_fits(arena: Arena, sbm: int) -> bool:
     """Whether GEMM1's ready-first scheduler fits at ``sbm``: it keeps one word per M tile of the
-    receive capacity in the A-scale LDS (``sbm * hidden / 32`` bytes)."""
+    receive capacity in the comm workgroup's LDS pool (``gemm1.pool_bytes``)."""
     tiles = -(-arena.max_routes // sbm)
-    return 4 * sched_lds_words(tiles, _TILE_OPT["xcd_order"]) <= sbm * (
-        hidden // _FP8_ROW_GROUP
+    return 4 * sched_lds_words(tiles, _TILE_OPT["xcd_order"]) <= _gemm1.pool_bytes(
+        sbm, _TILE_N
     )
 
 
@@ -324,13 +326,13 @@ class MegaMoeOp:
         self._weights = None if expert_weights is None else self._bind(expert_weights)
         head_rows = _default_head_rows(self.max_tok) if _head_rows is None else int(_head_rows)
         arena = _stage1_arena(world, self.max_tok, hidden, topk, epr, head_rows)
-        if not _sbm_fits(arena, hidden, 128):
+        if not _sbm_fits(arena, 128):
             raise ValueError(
                 f"m_max={m_max} is too large for topk={topk}, hidden={hidden} on {world} ranks: "
                 "GEMM1's tile table does not fit in LDS"
             )
         # Small calls use 64-row tiles, unless the capacity has too many tiles for them.
-        self._sbm64 = _sbm_fits(arena, hidden, 64)
+        self._sbm64 = _sbm_fits(arena, 64)
 
         try:
             # Stage1: dispatch window, counters and the receiver's tables.
@@ -443,7 +445,7 @@ class MegaMoeOp:
     def _g1_kwargs(self, sbm: int) -> dict:
         kw = dict(
             model_dim=self.hidden, inter_dim=self.inter, expert_offset=self.rank * self.epr,
-            sort_block_m=sbm, tile_n=512, tile_k=256, num_waves=8, pipe_weights=True,
+            sort_block_m=sbm, tile_n=_TILE_N, tile_k=256, num_waves=8, pipe_weights=True,
             mfma_amajor=True, swizzle_a=True, async_a_copy=True, use_tile_resource=True,
             waves_per_eu_hint=2, b_cache_modifier=0, swiglu_limit=self.swiglu_limit or 0.0,
             num_cu=self.num_cu, ready_first=True, device_arm=True,
