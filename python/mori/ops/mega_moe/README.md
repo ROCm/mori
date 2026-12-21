@@ -460,11 +460,11 @@ per T (cold within 0.02):
 
 | T | DeepSeek V4.1 Flash EP8 | DeepSeek V4.1 Flash EP4 | DeepSeek V4 Pro EP8 |
 |---|---|---|---|
-| 513 | 1.28 | 1.03 | 0.97 |
-| 768 | 1.17 | 1.02 | 1.00 |
-| 1024 | 1.15 | 1.04 | 1.04 |
-| 2048 | 0.90 | 1.04 | 0.98 |
-| 4096 | 0.97 | 0.96 | 0.94 |
+| 513 | 1.25 | 1.03 | 0.97 |
+| 768 | 1.14 | 1.02 | 1.00 |
+| 1024 | 1.13 | 1.04 | 1.04 |
+| 2048 | 0.89 | 1.04 | 0.98 |
+| 4096 | 0.96 | 0.96 | 0.94 |
 | 8192 | 0.87 | 0.90 | 0.92 |
 | 16384 | 0.89 | 0.92 | 0.93 |
 
@@ -487,6 +487,34 @@ against the previous version), with the same output bits. The same on DeepSeek V
 within noise, or up to 3.5% slower with 1- or 2-tile units. A 4-byte copy
 behind each peer's last return put instead of its signal atomic saved 2-4 us
 (0.997 on Flash, 1.000 on V4 Pro EP8), below the 1% bar.
+
+Combine: on DeepSeek V4.1 Flash EP8 with fp8 rows, the calls of up to 8192
+tokens a rank run the loads-first combine (one release in its last block
+instead of one per block), as Flash EP4 and V4 Pro EP4 do. Against the previous
+version: 0.979-0.988 of the time at T 513-1024 and 0.986-0.997 at T 2048-8192,
+warm and cold, every round faster but 2 of 10 at T 4096, with the same output
+bits. That build spills one 64-bit register, reloaded twice per GEMM2 item; the
+times include it.
+Storing the peers' done words after a wait for the last block's own stores,
+without its acquire and system release (the window is uncached), saved nothing:
+0.999-1.004 on Flash EP8, 0.996-1.002 on V4 Pro EP8 and Flash EP4.
+
+A combine that sums each token as soon as its rows land (a 4-byte copy behind
+each return put into a per-chunk landing word; each token waits for the words of
+its rows' chunks, or the tokens whose rows have all landed go first) saved
+nothing at T 513-2048: a token's rows come from up to 6 sources, and almost every
+token has one in some source's last chunk, so the tokens become ready at the last
+landing. On Flash EP8 at T 513/768/1024/2048 (one traced run each), from GEMM2's
+end to the combine's end: 22/27/30/41 us against 24/29/36/48 us for the
+loads-first combine, and 328/349/398/615 us a layer against 328/353/398/609 us;
+on Flash EP4 and V4 Pro EP8 within 6 us either way.
+
+Return at T 4096-8192 (fp8 rows, bound from traced put times, not built): after
+the first return put the link stays busy to the last landing on Flash EP8 and
+EP4 (every chunk ready at the first put would land 0-4 us earlier), and on
+Flash EP4 at T 8192 it carries the dispatch until the return starts (65 MB a
+link of return rows land at 55 GB/s). Ordering GEMM2's rows by destination
+cannot shorten that tail; on V4 Pro EP8 it is bounded by the 32-46 us tail.
 
 ## Files
 

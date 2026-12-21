@@ -140,6 +140,7 @@ _COMB_ACT = 2
 _LDF_CALL = {
     (4, 96, 5120, 2304, 6): 8192,  # V4.1 Flash EP4
     (4, 96, 7168, 3072, 6): 4096,  # V4 Pro EP4
+    (8, 48, 5120, 2304, 6): 8192,  # V4.1 Flash EP8
 }
 #: calls of at most this many tokens on a rank build the layout in one workgroup (above it every worker does)
 _LAY1_MAX = 512
