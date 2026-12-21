@@ -385,13 +385,13 @@ def _copy_jit_sources(root_dir: Path) -> None:
         shutil.copy2(symm_src, symm_dst / "symm_backend.cpp")
 
     # cco device-API wrapper — built into libmori_cco_device.bc ahead of time
-    # (python -m mori.cco.device.aot) or on first use (mori.cco.device.bitcode).
-    # Headers come from the include/ copy above.
-    cco_dev_src = root_dir / "src" / "cco" / "device" / "cco_device_wrapper.cpp"
-    if cco_dev_src.is_file():
-        cco_dst = jit_dir / "src" / "cco" / "device"
-        cco_dst.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(cco_dev_src, cco_dst / "cco_device_wrapper.cpp")
+    # (python -m mori.cco.device.aot) or on first use (mori.cco.device.bitcode) —
+    # with the fusion hooks and the header they share, which
+    # mori.cco.device.fusion also reads. Other headers come from the include/ copy
+    # above.
+    cco_dev_src = root_dir / "src" / "cco" / "device"
+    if cco_dev_src.is_dir():
+        _copytree(cco_dev_src, jit_dir / "src" / "cco" / "device")
 
     for subdir in ["spdlog/include", "msgpack-c/include"]:
         src = root_dir / "3rdparty" / subdir
@@ -1286,6 +1286,7 @@ mori_package_data = [
     "_jit-sources/3rdparty/**/*.hpp",
     "_jit-sources/tools/**/*.py",
     "ops/tuning_configs/*.json",
+    "ops/gemm_ar_decode/*.hip",  # built at first use (GemmAllReduceDecodeOp)
     "ops/dispatch_combine_v2/tuning_configs/*.csv",
     "io/sim_catalog.yaml",  # MORI_IO_SIM_CATALOG timing for measured hardware
     "tools/*.sh",

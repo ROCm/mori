@@ -26,6 +26,10 @@
 
 #include "umbp/l1/l1_pool.h"
 
+namespace mori::io {
+struct MemoryDesc;
+}
+
 namespace mori::umbp::l1 {
 
 // Export one contiguous view of fabric-exportable HBM. The token includes the
@@ -40,6 +44,11 @@ bool IsFabricHandle(const std::string& handle);
 bool GetFabricViewBytes(const std::string& handle, uint64_t* bytes, std::string* error);
 bool ValidateFabricRange(const std::string& handle, uint64_t offset, uint64_t bytes,
                          std::string* error);
+
+// Translate the original native token for a store importing the same view.
+// Engine identity and local VA/device are assigned by the adopting IOEngine.
+bool DescribeFabricMemory(const ExternalMemory& external, uint64_t bytes,
+                          mori::io::MemoryDesc* desc, std::string* error);
 
 // HBM-only, externally owned native L1 memory. Imports use HIP FABRIC VMM for
 // both the local service and peer trays. Copies launch the existing mori-io

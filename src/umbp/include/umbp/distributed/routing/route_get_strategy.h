@@ -56,8 +56,7 @@ class RouteGetStrategy {
       const std::vector<std::vector<Location>>& per_key_locations, const std::string& node_id);
 };
 
-/// Default strategy: uniform random selection among replicas.
-/// Uses thread_local RNG — no contention under concurrent calls.
+/// Select a uniform random replica using a thread-local generator.
 class RandomRouteGetStrategy : public RouteGetStrategy {
  public:
   Location Select(const std::vector<Location>& locations, const std::string& node_id) override;
@@ -68,12 +67,7 @@ class RandomRouteGetStrategy : public RouteGetStrategy {
 /// Locality-preferring strategy and the distributed read path's default: if the
 /// requesting node holds a replica, read it locally (no RDMA); otherwise pick a
 /// random replica.
-///
-/// It does NOT rank tiers.  The former HBM > DRAM > SSD order was deleted in the
-/// backend-agnostic refactor Phase 4 rather than reimplemented, because every
-/// medium is currently equivalent.  Restoring a read preference is a matter of
-/// the backend advertising one, not of adding
-/// a tier list back here.
+/// Replica selection ignores the tier.
 class LocalPreferringRouteGetStrategy : public RouteGetStrategy {
  public:
   Location Select(const std::vector<Location>& locations, const std::string& node_id) override;

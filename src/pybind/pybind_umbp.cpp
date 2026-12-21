@@ -54,6 +54,9 @@ KeyClasses ClassesOf(const std::string& pool, const std::vector<uint32_t>& tags,
 }  // namespace
 
 void RegisterMoriUmbp(py::module_& m) {
+  py::register_exception<TransferCompletionUnknown>(m, "TransferCompletionUnknown",
+                                                    PyExc_RuntimeError);
+
   py::enum_<HostBufferBacking>(m, "UMBPHostBufferBacking")
       .value("Anonymous", HostBufferBacking::kAnonymous)
       .value("AnonymousHugetlb", HostBufferBacking::kAnonymousHugetlb)
@@ -545,10 +548,6 @@ void RegisterMoriUmbp(py::module_& m) {
       .def("get_external_kv_hit_counts", &IUMBPClient::GetExternalKvHitCounts, py::arg("hashes"),
            py::call_guard<py::gil_scoped_release>());
 
-  // UMBPMasterClient is a read-only query client for the UMBP master.
-  // It is intended solely for information lookup (e.g. matching external KV
-  // blocks) and does not register with the master, send heartbeats, or mutate
-  // any master state.
   py::class_<MasterClient::ExternalKvNodeMatch>(m, "UMBPExternalKvNodeMatch")
       .def(py::init<>())
       .def_readwrite("node_id", &MasterClient::ExternalKvNodeMatch::node_id)
@@ -560,6 +559,7 @@ void RegisterMoriUmbp(py::module_& m) {
                "' matched=" + std::to_string(m.MatchedHashCount()) + ">";
       });
 
+  // UMBPMasterClient registers through register_self and disables automatic heartbeats.
   py::class_<MasterClient>(m, "UMBPMasterClient")
       .def(py::init([](const std::string& master_address, const std::string& node_id,
                        const std::string& node_address) {

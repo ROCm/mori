@@ -20,20 +20,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Two test suites:
-//
-// 1. MasterClientMetricsTest — unit tests for MasterClient::AddCounter,
-//    SetGauge, and Observe buffering.  Uses a fake recording server that
-//    captures ReportMetrics calls. main() sets the metrics reporting interval
-//    to 10ms so buffering semantics can be verified without one-second waits.
-//
-// 2. PoolClientLocalByteTrackingTest — integration test verifying that a
-//    single-node PoolClient reports correct Put/Get byte counts (traffic=local)
-//    through the full pipeline: PoolClient → MasterClient buffer →
-//    ReportMetrics RPC → MasterServer → Prometheus HTTP endpoint.
-//
-// main() shortens the independently configured heartbeat and metrics intervals
-// before either suite constructs a client.
+// The recording service checks buffering. The live master tests verify publication through
+// Prometheus.
 
 #include <arpa/inet.h>
 #include <grpcpp/grpcpp.h>
@@ -217,8 +205,6 @@ class MasterClientMetricsTest : public ::testing::Test {
   std::unique_ptr<MasterClient> client_;
 };
 
-// Three AddCounter calls with the same name+labels are accumulated and sent
-// as a single delta equal to their sum in the next flush.
 TEST_F(MasterClientMetricsTest, AddCounterAccumulatesDeltas) {
   service_->Clear();
   client_->AddCounter("test_counter", "help", {{"traffic", "local"}}, 100.0);
@@ -230,7 +216,6 @@ TEST_F(MasterClientMetricsTest, AddCounterAccumulatesDeltas) {
   EXPECT_DOUBLE_EQ(SumCounterDelta(samples, "test_counter", "local"), 350.0);
 }
 
-// AddCounter calls with different label values produce separate entries.
 TEST_F(MasterClientMetricsTest, AddCounterDistinctLabelsAreSeparate) {
   service_->Clear();
   client_->AddCounter("test_bytes", "help", {{"traffic", "local"}}, 1024.0);
@@ -242,8 +227,6 @@ TEST_F(MasterClientMetricsTest, AddCounterDistinctLabelsAreSeparate) {
   EXPECT_DOUBLE_EQ(SumCounterDelta(samples, "test_bytes", "remote"), 2048.0);
 }
 
-// Multiple SetGauge calls for the same series collapse: only the last value
-// is present in the flushed request.
 TEST_F(MasterClientMetricsTest, SetGaugeLastWriteWins) {
   service_->Clear();
   client_->SetGauge("test_gauge", "help", {}, 10.0);
@@ -459,9 +442,7 @@ class PoolClientLocalByteTrackingTest : public ::testing::Test {
   std::unique_ptr<PoolClient> client_;
 };
 
-// Single-node Put + Get: both must appear as local traffic in Prometheus.
-// With UMBP_HEARTBEAT_TTL_SEC=1, the flush interval is ≈500ms; sleeping 1.5s
-// ensures at least one complete flush cycle.
+// Allow time for the metrics reporting thread to publish before scraping.
 TEST_F(PoolClientLocalByteTrackingTest, LocalPutGetBytesCounted) {
   const std::string key = "metric-tracking-key";
 
@@ -591,14 +572,7 @@ TEST_F(PoolClientLocalByteTrackingTest, LocalRangedPutGetBandwidthCounted) {
       << "Ranged get leaked into the whole-object BatchGet bandwidth histogram";
 }
 
-// End-to-end proof that the refactored data plane is still wired to Prometheus:
-// a Put and a Get on the live path must show up as the GENERIC backend and
-// transfer series, carrying the medium and the engine as labels.
-//
-// This is the test that fails if someone unwires the instrumentation decorator
-// in PoolClient::Init, or reintroduces medium-specific metric names — either of
-// which leaves the dashboard rendering an empty panel while the system runs
-// perfectly, which is exactly how the SSD panels ended up dead.
+// Backend and engine names belong in labels so one query covers every implementation.
 TEST_F(PoolClientLocalByteTrackingTest, BackendAndTransferSeriesReachPrometheus) {
   ASSERT_TRUE(client_->Put("generic-metrics-key", src_, kLocalPageSize));
   ASSERT_TRUE(client_->Get("generic-metrics-key", dst_, kLocalPageSize));
@@ -681,9 +655,6 @@ TEST_F(PoolClientLocalByteTrackingTest, BackendAndTransferSeriesReachPrometheus)
   EXPECT_EQ(body.find("mori_umbp_hbm_"), std::string::npos);
 }
 
-// Verifies that the four per-(node,tier) capacity gauges (total / available /
-// used / utilization_ratio) reach Prometheus via the heartbeat path, and that
-// available/used/utilization react to an allocation.
 TEST_F(PoolClientLocalByteTrackingTest, TierCapacityGaugesPublished) {
   // First heartbeat must reach the master so the allocator snapshot lands in
   // ClientRecord.tier_capacities and the gauges fire.
@@ -703,7 +674,6 @@ TEST_F(PoolClientLocalByteTrackingTest, TierCapacityGaugesPublished) {
   const double util0 =
       ParseMetricValue(body, "mori_umbp_client_capacity_utilization_ratio", dram_label);
 
-  // All four gauges must be present (-1.0 sentinel = not found in scrape).
   ASSERT_GE(total0, 0.0) << "capacity_total_bytes missing from /metrics";
   ASSERT_GE(avail0, 0.0) << "capacity_available_bytes missing from /metrics";
   ASSERT_GE(used0, 0.0) << "capacity_used_bytes missing from /metrics";

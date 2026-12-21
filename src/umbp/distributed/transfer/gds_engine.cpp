@@ -123,8 +123,6 @@ void GdsEngine::Deregister(const TransferRef& ref) {
 }
 
 bool GdsEngine::CanHandle(const TransferRef& src, const TransferRef& dst) const {
-  // Read path only: a file source into a device buffer.  A file destination or
-  // a host destination is not ours.
   return src.IsFile() && !dst.IsFile() && dst.HasHostPtr() && IsGpu(dst);
 }
 

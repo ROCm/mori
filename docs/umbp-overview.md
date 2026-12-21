@@ -80,5 +80,3 @@ unless those are already set.
 - [Tier-management benchmark](UMBP-TIER-MANAGEMENT-BENCHMARK.md):
   `umbp_tier_bench` on synthetic or recorded workloads.
 - [Simulation](umbp-simulation.md) and [Calibration](umbp-calibration.md).
-- [Single-node smoke test](MORI-UMBP-SINGLE-NODE-GUIDE.md): the developer
-  runbook for an end-to-end SGLang check on one node.

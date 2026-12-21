@@ -1507,8 +1507,9 @@ class V2SdmaLaunchTest(unittest.TestCase):
         self.assertIsNone(op._error_after_launch)
 
 
-class V2SdmaStageInputTest(unittest.TestCase):
-    """A combine input peers may overwrite moves to combine_in_view() first."""
+class StageOffPeerWrittenTest(unittest.TestCase):
+    """A combine input peers may overwrite moves to combine_in_view() first (v2_sdma and
+    compact reserve share the helper)."""
 
     @staticmethod
     def op(name, region):
@@ -1526,15 +1527,23 @@ class V2SdmaStageInputTest(unittest.TestCase):
 
     def test_inputs_peers_write_move_out(self):
         buf = self.buffer()
-        for name in EpDispatchCombineOpHip._V2SDMA_PEER_WRITTEN:
+        for name in EpDispatchCombineOpHip._PEER_WRITTEN_VIEWS:
             op, staging = self.op(name, buf[16:32])
             for rows in (slice(18, 21), slice(10, 17), slice(31, 40), slice(16, 32)):
                 with self.subTest(region=name, rows=rows):
                     src = buf[rows]
-                    got = op._v2sdma_stage_input(src)
+                    got = op._stage_off_peer_written(src)
                     self.assertEqual(got.data_ptr(), staging.data_ptr())
                     self.assertEqual(tuple(got.shape), tuple(src.shape))
                     self.assertTrue(torch.equal(got, src))
+
+    def test_no_copy_returns_the_view(self):
+        buf = self.buffer()
+        op, staging = self.op("inter_dispatch_out", buf[16:32])
+        got = op._stage_off_peer_written(buf[18:21], copy=False)
+        self.assertEqual(got.data_ptr(), staging.data_ptr())
+        self.assertEqual(tuple(got.shape), (3, 64))
+        self.assertEqual(int(torch.count_nonzero(staging)), 0)
 
     def test_other_inputs_stay_in_place(self):
         buf = self.buffer()
@@ -1542,11 +1551,11 @@ class V2SdmaStageInputTest(unittest.TestCase):
         # Touching the region's edges, empty, or elsewhere in memory.
         for src in (buf[0:16], buf[32:40], buf[20:20], torch.zeros(4, 64)):
             with self.subTest(shape=tuple(src.shape)):
-                self.assertIs(op._v2sdma_stage_input(src), src)
+                self.assertIs(op._stage_off_peer_written(src), src)
         # A region peers do not write.
         op, _ = self.op("inter_combine_out", buf[16:32])
         src = buf[18:21]
-        self.assertIs(op._v2sdma_stage_input(src), src)
+        self.assertIs(op._stage_off_peer_written(src), src)
 
     def test_combine_in_view_is_local(self):
         op, _, _ = _ready()
@@ -1875,6 +1884,9 @@ class V2SdmaArenaTest(unittest.TestCase):
         )
         bigger = v2sdma_per_rank_vmm(_cfg(max_num_inp_token_per_rank=1024))
         self.assertGreater(bigger, one)
+        # The op-level entry point, on the backend the constructor picks (hip).
+        with patch.dict(os.environ, {"MORI_V2_KERNEL_BACKEND": "flydsl"}):
+            self.assertEqual(dcop.EpDispatchCombineOp.per_rank_vmm(cfg, 2), 2 * one)
 
 
 class V2SdmaWordViewTest(unittest.TestCase):

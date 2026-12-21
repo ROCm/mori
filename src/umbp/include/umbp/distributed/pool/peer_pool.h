@@ -19,9 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
 #pragma once
 
 #include <atomic>
@@ -95,6 +92,8 @@ struct PoolCommitRequest {
 struct PoolCommitResult {
   uint32_t backend_id = BackendRegistry::kMaxBackends;
   CommitResult commit;
+  // An owner pull may still be reading the writer's source memory.
+  bool completion_unknown = false;
 };
 
 struct PoolResolvedEntry {
@@ -134,6 +133,8 @@ struct PoolEvictRequest {
   std::string key;
   TierType tier = TierType::UNKNOWN;                    // UNKNOWN: the medium holding the placement
   uint32_t backend_id = BackendRegistry::kMaxBackends;  // overrides tier when set
+  // Capacity charge for queued demotions of unclassified keys.
+  uint64_t bytes = 0;
 };
 
 // The implicit peer-local default Pool. It owns logical key placement and
@@ -197,10 +198,14 @@ class PeerPool {
   std::vector<bool> BatchAbort(const std::vector<PoolSlotRef>& slots);
   // `reader` and `extents` (parallel to `keys`, or null) are passed to every
   // backend asked (see MediumBackend::BatchResolve).
-  std::vector<PoolResolvedEntry> BatchResolve(const std::vector<std::string>& keys,
-                                              bool include_descs, bool allow_file_refs = false,
-                                              ResolveReader reader = ResolveReader::kRemote,
-                                              const std::vector<ObjectExtent>* extents = nullptr);
+  // Optional reads_file_ref(i) runs outside operation_mutex_ while holding
+  // lifecycle_mutex_ shared. It must never clear the pool. For a host fallback,
+  // only the resolve that supplies the pages counts as a class read.
+  std::vector<PoolResolvedEntry> BatchResolve(
+      const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
+      ResolveReader reader = ResolveReader::kRemote,
+      const std::vector<ObjectExtent>* extents = nullptr,
+      const std::function<bool(size_t)>* reads_file_ref = nullptr);
   // Existence only, in request order. Cheaper than BatchResolve, which
   // heap-copies the page vector of every key it finds -- work an existence
   // check discards. Changes nothing.
@@ -218,9 +223,7 @@ class PeerPool {
   // prefetched copies are dropped past `budget_bytes`. Returns the keys copied.
   size_t Prefetch(const std::vector<std::string>& keys, uint64_t budget_bytes);
 
-  // A caller's recency hint (IUMBPClient::BatchTouch), passed to every medium
-  // that holds the keys: their eviction order is the only thing that changes.
-  // Returns the number of (medium, key) copies touched.
+  // Refresh recency on each copy, record class touches and return the number of copies touched.
   size_t BatchTouch(const std::vector<std::string>& keys);
 
   // After a remote reader's copy: is each (backend, key, generation) it was
@@ -276,10 +279,15 @@ class PeerPool {
   }
   // Test seam: one synchronous pass.  Returns keys dropped or queued.
   size_t RunLocalEvictionOnceForTest() { return LocalEvictionPass(); }
-  // Test seam: no transition is queued or running.
+  // Test seam includes stale jobs waiting for the worker to discard them.
   bool TransitionsIdleForTest() {
     std::lock_guard<std::mutex> lock(transition_mutex_);
-    return queued_transition_keys_.empty();
+    return queued_transition_keys_.empty() && transition_queue_.empty() && !transition_running_;
+  }
+  // Test seam: the work counted as queued for each tier (queued_by_tier_).
+  std::vector<size_t> QueuedByTierForTest() {
+    std::lock_guard<std::mutex> lock(transition_mutex_);
+    return queued_by_tier_;
   }
   // UMBP_EVICT_DEMOTION_RETRY_MS override; set it before queueing work.
   void SetEvictDemotionRetryBudgetForTest(std::chrono::milliseconds budget) {
@@ -332,10 +340,6 @@ class PeerPool {
     // The class the put carried, applied when the slot commits.
     PoolRules::ClassId cls;
   };
-  // Whether a fresh remote allocation should be filled by owner pull, and if
-  // so withholds its pages.
-  std::shared_ptr<const PullSlot> PlanOwnerPull(const PoolPlacementRequest& request,
-                                                PoolAllocateResult* result) const;
   // Reads the writer's ranges into `slot`'s tier pages. Runs without
   // operation_mutex_. False when anything was refused or failed; nothing of
   // the object is then published.
@@ -367,6 +371,8 @@ class PeerPool {
     // A promotion made for a read in progress (PromoteForRead), which pool rules count
     // where the key was; false for a copy made ahead of any read (Prefetch).
     bool for_read = false;
+    // Retries keep this token. Inline promotions have token zero.
+    uint64_t token = 0;
   };
 
   // What the copy phase needs, resolved while the pool lock is still held.
@@ -379,6 +385,10 @@ class PeerPool {
   // False if the key already has a job or the worker is stopping.
   bool EnqueueTransition(TransitionJob job);
   bool TransitionQueued(const std::string& key);  // queued or running
+  // True for an inline promotion or a job still bound to its original placement.
+  bool TransitionCurrent(const TransitionJob& job);
+  // Invalidate pending work before removing a key. Requires operation_mutex_.
+  void UnbindTransitionLocked(const std::string& key);
   void TransitionWorkerLoop();
   void StopTransitionWorker();
   void DropEvictedCopyLocked(const TransitionJob& job);
@@ -462,10 +472,7 @@ class PeerPool {
   // cannot invalidate an SSD staging result while a resolve is between its plan
   // and publish phases, or wipe a key a commit is still writing.
   mutable std::shared_mutex lifecycle_mutex_;
-  // Serializes policy decisions with backend lifecycle operations. The first
-  // Pool still uses one metadata lock, but slow resolve dispatch does not hold
-  // it; later policies can shard the protected state by key without changing
-  // the public interface.
+  // Protects policy decisions and placement updates.
   mutable std::mutex operation_mutex_;
   // The pool's key table: one entry per stored key, with the medium that holds
   // it and, for a key stored with a class, its pool-rules record (see
@@ -520,10 +527,21 @@ class PeerPool {
   std::mutex transition_mutex_;
   std::condition_variable transition_cv_;
   std::deque<TransitionJob> transition_queue_;
-  std::unordered_set<std::string> queued_transition_keys_;
-  // Outstanding jobs per source tier. A tier that already has work queued needs
-  // no rescan, which is what keeps repeated commits off the placement map.
+  // A key can be reused while its previous transition is queued or running.
+  // Only the job whose token matches the current binding may act on that placement.
+  struct TransitionBinding {
+    uint64_t token = 0;
+    LogicalTierGraph::TierIndex tier = 0;
+  };
+  using TransitionBindings = std::unordered_map<std::string, TransitionBinding>;
+  TransitionBindings queued_transition_keys_;
+  uint64_t transition_tokens_ = 0;   // the last token given out; guarded by transition_mutex_
+  bool transition_running_ = false;  // the worker has a job off the queue
+  // Count live bindings per source tier to avoid redundant scans. A stale job
+  // can remain queued after its binding and count have been removed.
   std::vector<size_t> queued_by_tier_;
+  // The binding at `bound` ends; transition_mutex_ is held.
+  void EndBindingLocked(TransitionBindings::iterator bound);
   bool stop_transition_worker_ = false;
   std::thread transition_worker_;
   std::chrono::milliseconds evict_demotion_retry_budget_{30000};  // transition worker only

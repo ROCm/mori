@@ -45,14 +45,23 @@ Symbol tags (must match the wrapper):
   * the handle's doorbell mode ends the data-path tag (``__deferred`` /
     ``__caller_ordered``) and the flush / counter tag (``__caller_ordered``);
     see ``GDA_DOORBELL_TAG``.
+
+The fusion hooks (``cco_fusion_*``) take keyword arguments instead, named as the
+C++ parameters in snake_case (:class:`FusionHook`).
 """
 
+import types
+
+from mori.cco.device.fusion_abi import HOOKS as _FUSION_HOOKS
+from mori.cco.device.fusion_abi import bind as _bind_fusion
+from mori.cco.device.fusion_abi import check_bitcode as _check_fusion_bitcode
 from mori.cco.device.ops import (
     CCO_DEVICE_FUNCTIONS,
     COOP_TAGS,
+    FUSION_ABI_VERSION,
 )
 
-from ._internal import _ffi
+from ._internal import _ffi, fx
 
 
 def _make(meta):
@@ -112,6 +121,7 @@ SDMA_XFER2D = {
 SDMA_QUIET = {s: _binding(f"sdma_quiet_{s}") for s in ("thread", "warp", "block")}
 SDMA_COMMIT = {s: _binding(f"sdma_commit_{s}") for s in ("thread", "warp", "block")}
 cco_sdma_quiet_queue = _binding("sdma_quiet_queue")
+cco_sdma_kick_queue = _binding("sdma_kick_queue")
 # ccoSdma::putPtr / getPtr by coop tag; the last argument is SdmaFlags.
 SDMA_PUT_PTR = {s: _binding(f"sdma_put_ptr_{s}") for s in ("thread", "warp", "block")}
 SDMA_GET_PTR = {s: _binding(f"sdma_get_ptr_{s}") for s in ("thread", "warp", "block")}
@@ -145,6 +155,95 @@ cco_lsa_win_base = _binding("lsa_win_base")
 cco_lsa_stride = _binding("lsa_stride")
 cco_local_ptr = _binding("local_ptr")
 cco_system_fence = _binding("system_fence")
+
+# ── compute-communication fusion hooks ──
+
+
+class FusionHook:
+    """A fusion hook, called with keyword arguments only.
+
+    The keywords are the C++ parameter names in snake_case
+    (:mod:`mori.cco.device.fusion_abi`), plus ``seg0`` / ``seg1`` (a Segment)
+    and ``plan`` (a chunk plan's sizes). Each value is a Python int or a kernel
+    value; it goes to the hook as ``fx.Int32`` or ``fx.Int64``, by the
+    parameter's type. Before the first call links the bitcode, the hook checks
+    that it carries this ABI version.
+    """
+
+    def __init__(self, spec, *, prefix="", bitcode=None, version=FUSION_ABI_VERSION):
+        self.spec = spec
+        self.__name__ = prefix + spec.symbol
+        self.__doc__ = f"Keyword-only FlyDSL call of {spec.describe()}."
+        self._extern = _ffi(
+            self.__name__,
+            spec.types,
+            spec.ret,
+            pure=spec.pure,
+            bitcode=bitcode,
+            on_link=lambda path: _check_fusion_bitcode(
+                path, prefix=prefix, version=version
+            ),
+        )
+
+    def __call__(self, *args, **kwargs):
+        if args:
+            raise TypeError(
+                f"{self.__name__} takes keyword arguments only: {self.spec.describe()}"
+            )
+        values = _bind_fusion(self.spec, kwargs)
+        return self._extern(
+            *(
+                fx.Int32(v) if t == "int32" else fx.Int64(v)
+                for v, t in zip(values, self.spec.types)
+            )
+        )
+
+    def __repr__(self):
+        return f"FusionHook({self.spec.describe()})"
+
+
+def fusion_namespace(hooks, *, prefix="", bitcode=None, version=FUSION_ABI_VERSION):
+    """``cco_fusion_<name>`` for every hook in ``hooks`` ({name: HookSpec}),
+    calling ``prefix + cco_fusion_<name>`` in ``bitcode`` (None: the cco device
+    bitcode), as one namespace: what ``mori.cco.device.fusion.compile_hooks``
+    hands a FlyDSL kernel in place of this module."""
+    return types.SimpleNamespace(
+        **{
+            f"cco_fusion_{name}": FusionHook(
+                spec, prefix=prefix, bitcode=bitcode, version=version
+            )
+            for name, spec in hooks.items()
+        }
+    )
+
+
+def _fusion(name):
+    return FusionHook(_FUSION_HOOKS[name])
+
+
+# One set per fused op; see ops.py and docs/fused-hooks.md.
+cco_fusion_gemm_ar_tile_m = _fusion("gemm_ar_tile_m")
+cco_fusion_gemm_ar_tile_n = _fusion("gemm_ar_tile_n")
+cco_fusion_gemm_ar_tile_done = _fusion("gemm_ar_tile_done")
+cco_fusion_rowmajor_tile_m = _fusion("rowmajor_tile_m")
+cco_fusion_rowmajor_tile_n = _fusion("rowmajor_tile_n")
+cco_fusion_credit_begin = _fusion("credit_begin")
+cco_fusion_gemm_ag_tile_done = _fusion("gemm_ag_tile_done")
+cco_fusion_gemm_a2a_tile_m = _fusion("gemm_a2a_tile_m")
+cco_fusion_gemm_a2a_tile_n = _fusion("gemm_a2a_tile_n")
+cco_fusion_sched_code = _fusion("sched_code")
+cco_fusion_gemm_a2a_tile_done = _fusion("gemm_a2a_tile_done")
+cco_fusion_ag_gemm_epoch = _fusion("ag_gemm_epoch")
+cco_fusion_ag_gemm_post = _fusion("ag_gemm_post")
+cco_fusion_ag_gemm_tile_m = _fusion("ag_gemm_tile_m")
+cco_fusion_ag_gemm_tile_n = _fusion("ag_gemm_tile_n")
+cco_fusion_ag_gemm_wait_tile = _fusion("ag_gemm_wait_tile")
+cco_fusion_a2a_gemm_post = _fusion("a2a_gemm_post")
+cco_fusion_a2a_gemm_tile_m = _fusion("a2a_gemm_tile_m")
+cco_fusion_a2a_gemm_tile_n = _fusion("a2a_gemm_tile_n")
+cco_fusion_a2a_gemm_wait_band = _fusion("a2a_gemm_wait_band")
+cco_fusion_a2a_gemm_wait_tile = _fusion("a2a_gemm_wait_tile")
+cco_fusion_a2a_gemm_drain = _fusion("a2a_gemm_drain")
 
 cco_devcomm_rank = _binding("devcomm_rank")
 cco_devcomm_world_size = _binding("devcomm_world_size")

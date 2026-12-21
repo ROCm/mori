@@ -64,6 +64,9 @@ inline constexpr uint32_t kMaxBackendsPerPeer = 16;
 struct ObjectExtent {
   uint64_t offset = 0;
   uint64_t length = 0;
+  // The bytes of the ranges inside it, where they leave gaps (fewer than `length`); 0: all
+  // of it.  What the read takes back; a medium makes the whole extent readable.
+  uint64_t ranged_bytes = 0;
 };
 
 // [first byte, last byte) of nonempty ranges; an empty extent means no ranges.
@@ -71,13 +74,15 @@ inline ObjectExtent ReadExtent(const std::vector<size_t>& sizes,
                                const std::vector<size_t>& offsets) {
   uint64_t lo = std::numeric_limits<uint64_t>::max();
   uint64_t hi = 0;
+  uint64_t bytes = 0;
   for (size_t r = 0; r < sizes.size() && r < offsets.size(); ++r) {
     if (sizes[r] == 0) continue;
     lo = std::min<uint64_t>(lo, offsets[r]);
     hi = std::max<uint64_t>(hi, static_cast<uint64_t>(offsets[r]) + sizes[r]);
+    bytes += sizes[r];
   }
   if (hi <= lo) return ObjectExtent{};
-  return ObjectExtent{lo, hi - lo};
+  return ObjectExtent{lo, hi - lo, bytes < hi - lo ? bytes : 0};
 }
 
 struct TierCapacity {
@@ -196,9 +201,7 @@ struct Location {
   }
 };
 
-// Identifies one (node, tier) capacity bucket — the granularity at which
-// eviction budgets and overload are tracked.  Hoisted from
-// GlobalBlockIndex because it is part of the master metadata store contract.
+// Eviction and overload accounting use a separate capacity bucket for each node and tier.
 struct NodeTierKey {
   std::string node_id;
   TierType tier;
@@ -224,8 +227,6 @@ inline size_t CountDistinctHashes(
 // appear in MORE THAN ONE tier bucket when a node holds multiple physical
 // copies (e.g. HBM + DRAM mirror).  std::map iterates in sorted TierType
 // order, so the first non-empty bucket is the fastest available tier.
-// Hoisted from ExternalKvBlockIndex because it is part of the master
-// metadata store contract.
 struct NodeMatch {
   std::string node_id;
   std::map<TierType, std::vector<std::string>> hashes_by_tier;
@@ -239,16 +240,14 @@ enum class ClientStatus : int {
   EXPIRED = 2,
 };
 
+// Per-key inspection snapshot. The master stores recency and access count atomically.
 struct BlockMetrics {
   std::chrono::system_clock::time_point created_at;
   std::chrono::system_clock::time_point last_accessed_at;
   uint64_t access_count = 0;
 };
 
-// One eviction-eligible (key, location) row returned by the master metadata
-// store's candidate enumeration.  Hoisted from GlobalBlockIndex because it is
-// part of the IMasterMetadataStore contract (EnumerateEvictionCandidates
-// returns these; MasterEvictStrategy consumes them).
+// The metadata store enumerates eligible copies for MasterEvictStrategy.
 struct EvictionCandidate {
   std::string key;
   Location location;
@@ -266,7 +265,8 @@ struct EvictionVictim {
   }
 };
 
-// A key offered for local eviction, with the (page-rounded) bytes it frees.
+// A key offered for local eviction, with the bytes it frees as its medium charges them
+// (whole pages on a page medium; a record of a file or whole blocks of a device on an SSD).
 struct EvictionOffer {
   std::string key;
   uint64_t bytes = 0;

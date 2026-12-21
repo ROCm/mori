@@ -313,12 +313,7 @@ TEST_F(L1BackingStoreTest, KeysOfOpaqueBytesAreStoredUnderTextKeys) {
   EXPECT_NE(standalone::L1StoreKey("g/1", binary), standalone::L1StoreKey("g/1", plain));
 }
 
-// The pools' share of DRAM is whatever the store's own configuration and
-// eviction leave them. A put into a full store is refused -- the store evicts
-// in the background, at its watermarks, never inside a put -- so of a burst
-// larger than the room it has, the excess is lost and counted; the pools
-// neither fail nor serve a slot the store does not hold; and once the store
-// has evicted, later evictions are kept again.
+// Eviction runs asynchronously, so a burst can exceed free space before the next watermark pass.
 TEST_F(L1BackingStoreTest, TheStoresCapacityAndEvictionDecideWhatIsKept) {
   Bring(/*pages=*/12);  // four slots' worth: a slot takes three pages
   const std::vector<std::string> first = {"a0", "a1", "a2", "a3", "a4", "a5"};
@@ -467,7 +462,6 @@ TEST_F(L1BackingStoreTest, AnAllocationTwoPoolsShareIsRegisteredOnce) {
 
 // ---- The store's own eviction, over the real store. ----
 
-// A store key names its key space and the pools' key, in either spelling.
 TEST_F(L1BackingStoreTest, AStoreKeyGivesBackThePoolsKeyAndItsSpace) {
   const std::vector<std::string> spaces = {"g/2x00/7", "g/2x00/71", "h/1xff/7"};
   const std::string binary("\x00\xff\x80 k\n", 6);
@@ -488,8 +482,6 @@ TEST_F(L1BackingStoreTest, AStoreKeyGivesBackThePoolsKeyAndItsSpace) {
                                            &space_index, &back));
 }
 
-// The store evicts a key a pool still holds: the pools are told, the key is
-// written again, and its last L1 copy is then evicted without loss.
 TEST_F(L1BackingStoreTest, AKeyTheStoreEvictsWhileAPoolHoldsItIsWrittenAgainAndNotLost) {
   l1::BackingStoreOptions options;
   options.ahead = 1.0;  // every cached last copy is kept written: none is named to the store
@@ -576,6 +568,39 @@ TEST_F(L1BackingStoreTest, WithTheSwitchOffAFullStoreGoesByItsOwnOrderAlone) {
   EXPECT_TRUE(InStore("a"));
   EXPECT_TRUE(InStore("b"));
   EXPECT_TRUE(manager->Fetch("r0", {"c"}).slots.empty()) << "gone for good";
+}
+
+// UMBP_L1_DRAM_LOAD_REMOVE=1 against the real store: the copy it served is given
+// up once its read lease is over (the first try, made at once here, finds the
+// lease and is repeated), and the block is written again when r1 lets it go.
+TEST_F(L1BackingStoreTest, LoadAndRemoveFreesTheStoresCopyOnceItsReadLeaseIsOver) {
+  l1::BackingStoreOptions options;
+  options.remove_on_load = true;
+  options.remove_delay_ms = 0;
+  BringEvicting(options);
+  Cache(0, {"a", "b"}, 1);
+  EvictAll(0);
+  ASSERT_TRUE(InStore("a"));
+  ASSERT_TRUE(InStore("b"));
+  FetchResult fetched = manager->Fetch("r1", {"a", "b"});
+  ASSERT_EQ(fetched.slots.size(), 2u);
+  bool gone = false;
+  for (int i = 0; i < 12000 && !gone; ++i) {
+    gone = !InStore("a") && !InStore("b");
+    if (!gone) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(gone) << "the store kept what r1 had loaded";
+  EXPECT_TRUE(Holds(1, fetched.slots[0], 1));
+  EXPECT_TRUE(Holds(1, fetched.slots[1], 2));
+  const uint64_t written_before = StatsOf("r1").written_back_slots;
+  EvictAll(1);
+  EXPECT_EQ(StatsOf("r1").written_back_slots, written_before + 2) << "not written again";
+  EXPECT_EQ(StatsOf("r1").lost_slots, 0u);
+  EXPECT_TRUE(InStore("a"));
+  FetchResult back = manager->Fetch("r0", {"a", "b"});
+  ASSERT_EQ(back.slots.size(), 2u);
+  EXPECT_TRUE(Holds(0, back.slots[0], 1));
+  EXPECT_TRUE(Holds(0, back.slots[1], 2));
 }
 
 // Clearing the store is told to the pools too: what they hold is written again.

@@ -55,23 +55,52 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The compile check and the two EP-only jobs below need no NIC-to-NIC
+          # traffic. Let mi355-gpu-49 take them between internode jobs.
           - platform: MI355X_AINIC
-            runner: [self-hosted, MI355X-AINIC-PIT-G17]
+            runner: [self-hosted, MI355X-1N]
           # Runner 325_bnxt_108 is decommissioned.
           # - platform: MI325X_BNXT
           #   runner: [self-hosted, 325_bnxt_108]
     timeout-minutes: 15
     steps:
-      - name: Fix workspace permissions
+      - &mi355x-1n-host
+        name: Host settings
+        id: host
         run: |
-          # Docker pytest/pip runs as root; stale root-owned files break actions/checkout cleanup.
-          WS="${GITHUB_WORKSPACE}"
-          if [ -d "$WS" ]; then
+          case "$RUNNER_NAME" in
+            pit2-p03-g17)
+              # MORI's bootstrap needs eno0 here even for local JAX workers.
+              printf 'CT=docker\nMORI_SOCKET_IFNAME=eno0\nNCCL_SOCKET_IFNAME=eno0\n' >> "$GITHUB_ENV"
+              echo 'MORI_RDMA_DEVICES=rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7' >> "$GITHUB_ENV"
+              ;;
+            mi355-gpu-49)
+              # Interface auto-detection works here; see internode-test for the SVM workaround.
+              printf 'CT=podman\nHSA_USE_SVM=0\n' >> "$GITHUB_ENV"
+              echo 'MORI_RDMA_DEVICES=ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7' >> "$GITHUB_ENV"
+              ;;
+            *)
+              echo "::error::no host settings for runner $RUNNER_NAME"
+              exit 1
+              ;;
+          esac
+
+      - &mi355x-1n-perms
+        name: Fix workspace permissions
+        run: |
+          # Repair stale files before checkout. Rootless podman maps container
+          # uid 0 to the runner; chown to the host uid would give them to a subuid.
+          WS="$GITHUB_WORKSPACE"
+          [ -d "$WS" ] || exit 0
+          if [ "$CT" = podman ] && [ "$(id -u)" != 0 ]; then
+            podman unshare chown -R 0:0 "$WS" || true
+          else
             $CT run --rm -v "$WS:$WS" "$BASE_IMAGE" \
               chown -R $(id -u):$(id -g) "$WS" 2>/dev/null || true
           fi
 
-      - name: Checkout
+      - &mi355x-1n-checkout
+        name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: true
@@ -85,6 +114,7 @@ jobs:
         run: |
           $CT rm -f $CONTAINER 2>/dev/null || true
           CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
+            ${HSA_USE_SVM:+-e HSA_USE_SVM=$HSA_USE_SVM} \
             -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE \
             -w $GITHUB_WORKSPACE \
             $IMAGE sleep infinity
@@ -134,12 +164,16 @@ jobs:
         # EP backend was gone from the package.
         run: $CT exec $CONTAINER python tools/verify_install.py
 
-      - name: Cleanup
-        if: always()
+      - &mi355x-1n-cleanup
+        name: Cleanup
+        if: always() && steps.host.outcome == 'success'
         run: |
           $CT rm -f $CONTAINER || true
-          $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE $BASE_IMAGE \
-              chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
+          if [ "$CT" = podman ] && [ "$(id -u)" != 0 ]; then exit 0; fi
+          if $CT image inspect "$IMAGE" &>/dev/null; then
+            $CT run --rm -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" "$IMAGE" \
+              chown -R $(id -u):$(id -g) "$GITHUB_WORKSPACE" 2>/dev/null || true
+          fi
 
   intranode-test:
     name: mori intranode test (${{ matrix.platform }})
@@ -320,7 +354,7 @@ jobs:
               timeout 120 pytest tests/python/io/test_discrete_buffer.py -v -k 'not performance'
           "
 
-      - name: MORI-IO C++ (test_engine, test_transfer_wait, test_fence)
+      - name: MORI-IO C++ (test_engine, test_transfer_wait, test_fence, test_peer_failure)
         if: contains(fromJSON(needs.scope.outputs.groups), 'io')
         run: |
           # `pip install .` leaves BUILD_TESTS off, so the tests are built here.
@@ -334,7 +368,8 @@ jobs:
             set -e
             cd $GITHUB_WORKSPACE
             cmake -B build_io -DBUILD_IO=ON -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_OPS=OFF -DBUILD_SHMEM=OFF -DBUILD_CCO=OFF -DBUILD_COLLECTIVE=OFF -DBUILD_METRICS=OFF
-            cmake --build build_io -j --target test_engine test_transfer_wait test_fence
+            cmake --build build_io -j --target test_engine test_transfer_wait test_fence test_peer_failure
+            timeout 60 ./build_io/tests/cpp/test_peer_failure
             timeout 300 ./build_io/tests/cpp/test_engine
             timeout 120 ./build_io/tests/cpp/test_transfer_wait
             MORI_IO_RDMA_NIC_IDX=0 timeout 120 ./build_io/tests/cpp/test_fence
@@ -365,14 +400,16 @@ jobs:
           # known_bug are expected to fail until fixed. The step fails on a new failure,
           # or on a known bug that now passes (its fix PR removes the known_bug lines).
           # MORI_IO_FAULT_TARGET_GPU=0 keeps both ends on one NIC if two cannot reach each other.
+          # test_engine runs here too: some of its cases inject faults and skip in the plain build.
           REPORT=$GITHUB_WORKSPACE/build_fault/fault_report.md
           set +e
           $CT exec -e GITHUB_ACTIONS=true -e MORI_IO_FAULT_REPORT=$REPORT $CONTAINER bash -c "
             set -e
             cd $GITHUB_WORKSPACE
             cmake -B build_fault -DBUILD_IO=ON -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_OPS=OFF -DBUILD_SHMEM=OFF -DBUILD_CCO=OFF -DBUILD_COLLECTIVE=OFF -DBUILD_METRICS=OFF -DENABLE_IO_FAULT_INJECTION=ON
-            cmake --build build_fault -j --target test_fault_injection test_fault_injector test_flat_yaml
+            cmake --build build_fault -j --target test_fault_injection test_fault_injector test_flat_yaml test_engine
             timeout 60 ./build_fault/tests/cpp/test_flat_yaml
+            timeout 300 ./build_fault/tests/cpp/test_engine
             MORI_IO_LOG_LEVEL=error ./build_fault/tests/cpp/test_fault_injection --check-catalog
             MORI_IO_LOG_LEVEL=error MORI_IO_FAULT_CATALOG=async_events.yaml ./build_fault/tests/cpp/test_fault_injection --check-catalog
             MORI_IO_LOG_LEVEL=error ./build_fault/tests/cpp/test_fault_injection --check-async-sources
@@ -476,6 +513,10 @@ jobs:
             timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/concurrent_put_signal_thread
             timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/atomic_nonfetch_thread
             timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/atomic_fetch_thread
+            # Every PE against every PE on the static and the VMM heap, over P2P and SDMA.
+            timeout 180 mpirun --allow-run-as-root -np 8 ./build/examples/symm_heap_stress
+            MORI_SHMEM_MODE=vmm_heap timeout 180 mpirun --allow-run-as-root -np 8 ./build/examples/symm_heap_stress
+            MORI_SHMEM_MODE=vmm_heap MORI_ENABLE_SDMA=1 timeout 180 mpirun --allow-run-as-root -np 8 ./build/examples/symm_heap_stress
           "
 
       - name: MORI-CPP shmem (IBGDA)
@@ -490,6 +531,8 @@ jobs:
             MORI_DISABLE_P2P=ON timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/concurrent_put_signal_thread
             MORI_DISABLE_P2P=ON timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/atomic_nonfetch_thread
             MORI_DISABLE_P2P=ON timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/atomic_fetch_thread
+            MORI_DISABLE_P2P=ON timeout 180 mpirun --allow-run-as-root -np 8 ./build/examples/symm_heap_stress
+            MORI_DISABLE_P2P=ON MORI_SHMEM_MODE=vmm_heap timeout 180 mpirun --allow-run-as-root -np 8 ./build/examples/symm_heap_stress
           "
 
       - name: MORI-CCL/shmem
@@ -566,39 +609,24 @@ jobs:
     steps: *intranode-steps
 
   # Gate for "does mori still build and run on ROCm 7.14"; every other job runs
-  # on 10.1. Kept to the EP intranode test on one runner: the rest of the
-  # intranode suite is ROCm-version agnostic.
+  # on 10.1. Kept to the EP intranode test: the rest of the intranode suite
+  # is ROCm-version agnostic.
   intranode-test-rocm714:
     name: mori intranode test (ROCm 7.14, MI355X_AINIC)
     needs: scope
     if: needs.scope.outputs.mori == 'true' && contains(fromJSON(needs.scope.outputs.groups), 'ep')
-    runs-on: [self-hosted, MI355X-AINIC-PIT-G17]
+    runs-on: [self-hosted, MI355X-1N]
     env:
       BASE_IMAGE: rocm/pytorch:rocm7.14_ubuntu24.04_py3.12_pytorch_release_2.12.0
       IMAGE: rocm/mori:ci-rocm714
       CONTAINER: mori_ci_rocm714_${{ github.run_id }}
-      MORI_RDMA_DEVICES: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7
       MORI_RDMA_SL: 3
       MORI_RDMA_TC: 104
-      # Pinned for the same reason as intranode-test's socket_ifname, see above.
-      MORI_SOCKET_IFNAME: eno0
-      NCCL_SOCKET_IFNAME: eno0
     timeout-minutes: 60
     steps:
-      - name: Fix workspace permissions
-        run: |
-          WS="${GITHUB_WORKSPACE}"
-          if [ -d "$WS" ]; then
-            $CT run --rm -v "$WS:$WS" "$BASE_IMAGE" \
-              chown -R $(id -u):$(id -g) "$WS" 2>/dev/null || true
-          fi
-
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          submodules: true
-          # No ref: every attempt, approved or re-run, tests this run's own merge
-          # commit, the one its workflow files came from (see ci-rerun.yml).
+      - *mi355x-1n-host
+      - *mi355x-1n-perms
+      - *mi355x-1n-checkout
 
       # ROCm 7.14 ships in a different apt repo than 10.x, hence the ROCM_APT_* args.
       - name: Build CI image
@@ -610,15 +638,17 @@ jobs:
             --build-arg ROCM_APT_LIST="https://repo.amd.com/rocm/packages-multi-arch/ubuntu2404 stable main" \
             -t $IMAGE -f docker/Dockerfile.dev .
 
-      - name: Start container
+      - &mi355x-ep-start
+        name: Start container
         run: |
           $CT rm -f $CONTAINER 2>/dev/null || true
           CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
             -e MORI_RDMA_DEVICES=$MORI_RDMA_DEVICES \
-            -e MORI_RDMA_SL=$MORI_RDMA_SL \
-            -e MORI_RDMA_TC=$MORI_RDMA_TC \
-            -e MORI_SOCKET_IFNAME=$MORI_SOCKET_IFNAME \
-            -e NCCL_SOCKET_IFNAME=$NCCL_SOCKET_IFNAME \
+            ${MORI_RDMA_SL:+-e MORI_RDMA_SL=$MORI_RDMA_SL} \
+            ${MORI_RDMA_TC:+-e MORI_RDMA_TC=$MORI_RDMA_TC} \
+            ${MORI_SOCKET_IFNAME:+-e MORI_SOCKET_IFNAME=$MORI_SOCKET_IFNAME} \
+            ${NCCL_SOCKET_IFNAME:+-e NCCL_SOCKET_IFNAME=$NCCL_SOCKET_IFNAME} \
+            ${HSA_USE_SVM:+-e HSA_USE_SVM=$HSA_USE_SVM} \
             -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE \
             -w $GITHUB_WORKSPACE \
             $IMAGE sleep infinity
@@ -647,14 +677,7 @@ jobs:
             cd $GITHUB_WORKSPACE && timeout 360 pytest tests/python/ops/test_dispatch_combine_intranode.py -v
           "
 
-      - name: Cleanup
-        if: always()
-        run: |
-          $CT rm -f $CONTAINER || true
-          if $CT image inspect $IMAGE &>/dev/null; then
-            $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE $IMAGE \
-                chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
-          fi
+      - *mi355x-1n-cleanup
 
   jax-intranode-test:
     name: mori JAX intranode test (${{ matrix.platform }})
@@ -666,37 +689,19 @@ jobs:
       matrix:
         include:
           - platform: MI355X_AINIC
-            runner: [self-hosted, MI355X-AINIC-PIT-G17]
-            rdma_devices: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7
-            socket_ifname: eno0
+            runner: [self-hosted, MI355X-1N]
           # Runner 325_bnxt_108 is decommissioned.
           # - platform: MI325X_BNXT
           #   runner: [self-hosted, 325_bnxt_108]
-          #   rdma_devices: bnxt_re0,bnxt_re1,bnxt_re2,bnxt_re3,bnxt_re4,bnxt_re5,bnxt_re7,bnxt_re8
-          #   socket_ifname: enp49s0f1np1
     env:
-      # jax.distributed rendezvouses over localhost, but mori.jax.shmem_init_attr
-      # goes through MORI's own bootstrap, which needs the same eno0 pin as
-      # intranode-test.
-      MORI_SOCKET_IFNAME: ${{ matrix.socket_ifname }}
-      NCCL_SOCKET_IFNAME: ${{ matrix.socket_ifname }}
-      JAX_BASE_IMAGE: rocm/jax:rocm10.1.0_ubuntu24.04_py3.12_jax_release_0.10.2
+      BASE_IMAGE: rocm/jax:rocm10.1.0_ubuntu24.04_py3.12_jax_release_0.10.2
+      IMAGE: rocm/mori:jax-ci
+      CONTAINER: mori_ci_${{ github.run_id }}_jax
     timeout-minutes: 90
     steps:
-      - name: Fix workspace permissions
-        run: |
-          WS="${GITHUB_WORKSPACE}"
-          if [ -d "$WS" ]; then
-            $CT run --rm -v "$WS:$WS" "$BASE_IMAGE" \
-              chown -R $(id -u):$(id -g) "$WS" 2>/dev/null || true
-          fi
-
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          submodules: true
-          # No ref: every attempt, approved or re-run, tests this run's own merge
-          # commit, the one its workflow files came from (see ci-rerun.yml).
+      - *mi355x-1n-host
+      - *mi355x-1n-perms
+      - *mi355x-1n-checkout
 
       # The JAX image has no ROCm dev stack either, so it takes the same
       # Dockerfile as the torch images.
@@ -707,22 +712,11 @@ jobs:
             BUILD_ARGS="$BUILD_ARGS --isolation=chroot"
           fi
           $CT build $BUILD_ARGS \
-            --build-arg BASE_IMAGE=$JAX_BASE_IMAGE \
-            -t rocm/mori:jax-ci \
+            --build-arg BASE_IMAGE=$BASE_IMAGE \
+            -t $IMAGE \
             -f docker/Dockerfile.dev .
 
-      - name: Start container
-        run: |
-          $CT rm -f ${CONTAINER}_jax 2>/dev/null || true
-          CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name ${CONTAINER}_jax \
-            -e MORI_RDMA_DEVICES=${{ matrix.rdma_devices }} \
-            ${MORI_SOCKET_IFNAME:+-e MORI_SOCKET_IFNAME=$MORI_SOCKET_IFNAME} \
-            ${NCCL_SOCKET_IFNAME:+-e NCCL_SOCKET_IFNAME=$NCCL_SOCKET_IFNAME} \
-            -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE \
-            -w $GITHUB_WORKSPACE \
-            rocm/mori:jax-ci sleep infinity
-          $CT exec ${CONTAINER}_jax \
-            git config --global --add safe.directory $GITHUB_WORKSPACE
+      - *mi355x-ep-start
 
       - name: Install mori (XLA FFI)
         run: |
@@ -730,14 +724,14 @@ jobs:
           # isolated build env (build isolation hides system site-packages, so
           # CMake can't `import jax` during configure). Pass it via env var.
           # The JAX image ships no pytest.
-          $CT exec ${CONTAINER}_jax bash -c \
+          $CT exec $CONTAINER bash -c \
             "cd $GITHUB_WORKSPACE && \
              export XLA_FFI_INCLUDE_DIR=\$(python3 -c 'from jax import ffi; print(ffi.include_dir())') && \
              BUILD_UMBP=OFF BUILD_XLA_FFI_OPS=ON pip install . && pip install pytest"
 
       - name: MORI-EP JAX test
         run: |
-          $CT exec ${CONTAINER}_jax bash -c "
+          $CT exec $CONTAINER bash -c "
             cd $GITHUB_WORKSPACE
             MORI_KERNEL_DIR=\$(ls -d $GITHUB_WORKSPACE/build/lib/gfx* | head -1) \
             timeout 300 pytest tests/python/ops/test_dispatch_combine_jax.py -s -v
@@ -745,20 +739,13 @@ jobs:
 
       - name: MORI-EP JAX MoE example
         run: |
-          $CT exec ${CONTAINER}_jax bash -c "
+          $CT exec $CONTAINER bash -c "
             cd $GITHUB_WORKSPACE
             MORI_KERNEL_DIR=\$(ls -d $GITHUB_WORKSPACE/build/lib/gfx* | head -1) \
             timeout 300 python3 examples/ops/dispatch_combine/moe_block_jax.py
           "
 
-      - name: Cleanup
-        if: always()
-        run: |
-          $CT rm -f ${CONTAINER}_jax || true
-          if $CT image inspect rocm/mori:jax-ci &>/dev/null; then
-            $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE rocm/mori:jax-ci \
-                chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
-          fi
+      - *mi355x-1n-cleanup
 
   umbp-unit-test:
     name: mori umbp unit test (${{ matrix.platform }})
@@ -884,7 +871,7 @@ jobs:
 
   internode-test:
     name: mori internode test (${{ matrix.platform }})
-    # Not on build: that runs on another runner, and this job builds mori itself.
+    # Independent of the compile check: this job builds mori itself.
     needs: scope
     if: needs.scope.outputs.mori == 'true' && (contains(fromJSON(needs.scope.outputs.groups), 'ep') || contains(fromJSON(needs.scope.outputs.groups), 'ccl') || contains(fromJSON(needs.scope.outputs.groups), 'io'))
     runs-on: ${{ matrix.runner }}

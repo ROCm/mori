@@ -410,7 +410,6 @@ void TestFreeInvalidatesEvenOnMunmapFailure() {
   assert(handle.requested_size == 0);
   assert(handle.mapped_size == 0);
 
-  // A subsequent Free must also short-circuit cleanly.
   allocator.Free(handle);
   assert(!handle.valid());
   std::printf("    PASS\n");

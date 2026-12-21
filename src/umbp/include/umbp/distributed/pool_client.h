@@ -116,16 +116,6 @@ class PoolClient {
 
   const std::string& NodeId() const { return config_.master_config.node_id; }
 
-  // Record a caller-owned region.  The descriptor is cached and looked up by
-  // (ptr, size) on the Put/Get hot paths; `loc`/`device` describe the caller's
-  // allocation (CPU, or a GPU ordinal) so the transfer layer routes to
-  // HbmCopyEngine instead of assuming host memory.
-  //
-  // kPinned also hands the region to the IO engine for zero-copy RDMA.
-  // kLocalCopyOnly skips that, for a region that is only ever a local copy
-  // endpoint -- it still has to be recorded, because a range that misses this
-  // table is described by its own address rather than its region base and so
-  // becomes its own transfer plan.
   // Bytes of remote writes the owner's GPU read straight from this node's
   // HBM (owner pull), and of remote reads the owner's GPU wrote straight into
   // it (owner push). Neither passes through this node's transfer engine.
@@ -134,7 +124,8 @@ class PoolClient {
 
   bool RegisterMemory(void* ptr, size_t size,
                       mori::io::MemoryLocationType loc = mori::io::MemoryLocationType::CPU,
-                      int device = -1, MemoryRegistration mode = MemoryRegistration::kPinned);
+                      int device = -1, MemoryRegistration mode = MemoryRegistration::kPinned,
+                      const mori::io::MemoryDesc* fabric = nullptr);
 
   void DeregisterMemory(void* ptr);
 
@@ -143,9 +134,6 @@ class PoolClient {
   KvMetadataPin RegisterKvBlock(const KvBlockMetadata& block);
   bool FlushKvIndexer();
 
-  // Hot paths.  Both retry up to `max_route_retries` times when the
-  // chosen peer reports ENOSPC (Put) or unknown-key (Get); each retry
-  // adds the failed node to the exclude set.
   bool Put(const std::string& key, const void* src, size_t size);
   bool Get(const std::string& key, void* dst, size_t size);
 
@@ -159,27 +147,6 @@ class PoolClient {
   std::vector<bool> BatchGet(const std::vector<std::string>& keys, const std::vector<void*>& dsts,
                              const std::vector<size_t>& sizes);
 
-  // Ranged multi-buffer I/O.  One stored object is backed by scattered tier
-  // pages while the caller supplies several disjoint object-relative ranges,
-  // each with its own buffer.  This is what a KV connector wants: read layer k
-  // of every block without materializing the blocks.
-  //
-  // Both directions map a range onto pages the same way the whole-object path
-  // does, because a TransferItem already carries src_offset/dst_offset/size —
-  // it *is* a range.  Whole-object I/O is the degenerate case with the range
-  // pinned to [0, size); nothing in the backend, the engine or the wire format
-  // changes to support this.
-  //
-  // Get: ranges must be disjoint and inside the stored object.  Keys held by
-  // this node are served straight out of its medium; the rest are fetched whole
-  // into the registered scratch arena, installed locally, and served from
-  // there.
-  //
-  // Put: ranges must *tile* the object — disjoint and covering [0, object_size)
-  // exactly — since a partial write would commit a slot with undefined gaps.
-  // A key routed to this node is written range-by-range directly into its
-  // pages, with no assembly step; a key routed elsewhere is assembled in the
-  // scratch arena and sent as one object.
   // One caller range against one stored object.  `user` is the caller's buffer
   // for this range (the whole of it — the range's own base), `object_offset`
   // where the range starts inside the stored object.
@@ -205,10 +172,13 @@ class PoolClient {
     const TransferEngine::StepTiming* steps = nullptr;
   };
 
+  // Read ranges for each key must be nonempty, disjoint and within the object.
   std::vector<bool> BatchGetRanges(const std::vector<std::string>& keys,
                                    const std::vector<std::vector<void*>>& dsts,
                                    const std::vector<std::vector<size_t>>& sizes,
                                    const std::vector<std::vector<size_t>>& src_offsets);
+
+  // Write ranges for each key must cover [0, object_size) exactly, without overlaps or gaps.
   std::vector<bool> BatchPutRanges(const std::vector<std::string>& keys,
                                    const std::vector<size_t>& object_sizes,
                                    const std::vector<std::vector<const void*>>& srcs,
@@ -216,9 +186,8 @@ class PoolClient {
                                    const std::vector<std::vector<size_t>>& dst_offsets,
                                    const KeyClasses* classes = nullptr);
 
-  // Cluster-wide existence check: this node's media first, the master for the
-  // rest.  No RDMA.  BatchExists is a lookup and leases what this node holds
-  // (IUMBPClient::BatchExists); BatchContains changes nothing.
+  // BatchExists may lease local hits when LookupsLease permits, while BatchContains leaves them
+  // unchanged.
   bool Exists(const std::string& key);
   std::vector<bool> BatchExists(const std::vector<std::string>& keys);
   std::vector<bool> BatchContains(const std::vector<std::string>& keys);
@@ -234,6 +203,9 @@ class PoolClient {
   // this node only, and only without a master, whose index would still name
   // the dropped copies.  Returns the keys that had a copy freed.
   size_t BatchRemove(const std::vector<std::string>& keys);
+  // Free every local copy of each key and, with a master, the copy on the node that
+  // holds it (peer EvictKey).  result[i]: keys[i] had a copy freed.
+  std::vector<bool> BatchDiscard(const std::vector<std::string>& keys);
 
   // IUMBPClient::SetLocalEvictionHooks, on this node's pool.  The drop hooks
   // always apply; `candidates` only where this node chooses its own victims
@@ -335,11 +307,6 @@ class PoolClient {
   // is registered as a MasterClient metrics provider and runs on that client's
   // metrics thread; without one it runs on local_metrics_thread_ below.  Either
   // way it is a tick, never a data-plane path.
-  //
-  // There is no per-component code here and no place to add any: a component is
-  // a MetricSource, the labels that identify it come from Tier() plus the
-  // registry instance name, and MetricPublisher does the differencing. That makes a new backend
-  // or a new transfer engine visible in Grafana without touching this file.
   void PublishComponentMetrics();
 
   // What a master derives from this node's heartbeats -- per-tier capacity,
@@ -442,9 +409,7 @@ class PoolClient {
   std::unique_ptr<TransferEngine> transfer_engine_;
   PeerDirectory* peer_directory_ = nullptr;
 
-  // Lazy peer connections (one per remote node).  Purely control plane since
-  // Phase 6: the peer's engine desc and buffer descriptors moved into
-  // MoriIoEngine, which is the layer that uses them.
+  // Cache one control-plane connection per peer.
   struct PeerConnection {
     std::string node_id;
     std::string peer_address;
@@ -461,14 +426,8 @@ class PoolClient {
 
   bool EnsurePeerServiceConnection(PeerConnection& peer);
 
-  // Endpoint for a caller-supplied buffer, plus the offset of `ptr` within it:
-  // the registered region when RegisterMemory pinned it (zero copy, ref covers
-  // the whole region), otherwise a plain host-bytes ref at offset 0 that the
-  // engine will stage through its own bounce buffer.
-  //
-  // One ref instead of the old optional<MemoryDesc> + use_staging + staging
-  // offset triple, because whether a transfer needs staging is the transfer
-  // layer's decision, not the client's.
+  // Use the registered region and byte offset when available, otherwise classify the pointer and
+  // use offset zero.
   std::pair<TransferRef, uint64_t> UserBufferRef(void* ptr, size_t size) const;
   TransferRef LocalUserBytes(void* ptr, size_t size) const;
   int PreferredNumaNodeFor(void* ptr, size_t size) const;
@@ -532,10 +491,7 @@ class PoolClient {
   // keys.size(); `candidates` selects which indices are asked about, so a
   // caller can skip entries it has already rejected.
   //
-  // `resolutions` may be null for a caller that only needs to know WHETHER a
-  // key is here -- an Exists does, and materializing an entry per key costs it
-  // a pages vector and a descs vector it never reads (measured 6-15%).
-  //
+  // A null resolutions argument discards resolved entries.
   // One pool batch preserves placement/read-order, tier touches, and promotion
   // semantics while avoiding one resolve call per key.
   // `dst_is_device` answers, for an ORIGINAL key index, whether that key's
@@ -622,15 +578,6 @@ class PoolClient {
   // Item builders for ranged <-> contiguous copies.  They append to `items`
   // instead of transferring, so a caller with MANY objects can issue ONE
   // Transfer for all of them.
-  //
-  // This is the difference between the local and remote ranged paths, and it
-  // was worth ~65% of remote transfer time: ExecuteLocalPutRangesBatch
-  // accumulates every request's items and transfers once, while the remote
-  // arena loop used to copy per key -- one blocking transfer, one kernel
-  // launch and one hipStreamSynchronize EACH.  Measured on an
-  // 8-rank embedded deployment: 369 transfers carrying 369 segments, 14.5 us
-  // apiece, of which only ~5 us was the copy.
-  //
   // `tag` is the caller's key index; a failure comes back through
   // Transfer's failed_tags so one bad object does not fail the batch.
   // `dst` is a REF plus a base offset rather than a raw pointer so the arena
@@ -674,39 +621,15 @@ class PoolClient {
   // wrote.  Deliberately not derivable from `results`: a key already present in
   // the medium reports success without moving anything, and crediting it would
   // inflate the bandwidth histogram.
-  //
-  // `sinks`, when non-null, attributes the call's time to phases; see
-  // RangedPhaseSinks.  Its members are independently nullable too, and a null
-  // one costs nothing -- that is what keeps this off the hot path when the
-  // ranged debug switch is off.
   void ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteRequest>& requests,
                                   std::vector<bool>* results, double* committed_bytes = nullptr,
                                   const RangedPhaseSinks* sinks = nullptr);
-  // After a successful remote DRAM fetch, if cache_remote_fetches is enabled and
-  // the admission gate admits the block, enqueue it for asynchronous install into
-  // this node's local DRAM tier (see ReCacheWorkerLoop). The install (DRAM
-  // Allocate + copy + Commit→KvEvent::ADD publish) happens OFF the Get critical
-  // path so it does not add latency to concurrent Gets. Idempotent
-  // (kSuccessAlreadyExists) and best-effort: the queue is bounded and drops on
-  // full; failure does not affect the returned Get result.
+  // Admitted whole-object reads queue an idempotent local install, and a full queue or failed
+  // install leaves the read successful.
   void MaybeReCacheAfterRemote(const std::string& key, const void* src, size_t size);
 
-  // After a remote RANGED read served `fetched_bytes` of `object_size`, queue a
-  // background pull of the WHOLE object into this node's medium, so the next
-  // read of the key is a local hit instead of another trip to the peer.
-  //
-  // Why this exists at all: a ranged read holds only the caller's spans, so
-  // MaybeReCacheAfterRemote — which installs the buffer it is handed — has
-  // nothing legal to install.  Locality has to be rebuilt from the peer.
-  //
-  // Skipped when this call already covered the object (`fetched_bytes ==
-  // object_size`): the whole-object reader would otherwise pull every object
-  // twice, once for itself and once for a cache it just filled.
-  //
-  // Best-effort in every direction: gated by cache_remote_range_fetches = whole_and_partial and the
-  // re-cache admission policy, deduplicated against both the queue and this
-  // node's medium, bounded, and silent on failure.  It never runs on, and never
-  // blocks, the read that scheduled it.  True if a pull was queued.
+  // After a partial read, return true only if the admission policy allows a background
+  // whole-object pull and the bounded queue accepts it.
   bool MaybePrefetchWholeObject(const std::string& key, size_t object_size,
                                 const RouteGetResult& route);
   // Queues the pull with no admission check; false if not queued.
@@ -733,9 +656,7 @@ class PoolClient {
   // copy of it on the wire.  Only whole_and_partial does that, sized by the re-cache
   // admission policy.
   bool LocalityPrefetchAdmits(size_t object_size) const;
-  // Background worker that drains recache_queue_ and performs the DRAM install
-  // via ExecuteLocalPut. Started in Init (when cache_remote_fetches), stopped in
-  // Shutdown before peer_alloc_ is torn down.
+  // Join the install and prefetch worker before releasing its registry and master client.
   void ReCacheWorkerLoop();
 
   // Async re-cache install queue. MaybeReCacheAfterRemote copies the block bytes
@@ -844,8 +765,8 @@ class PoolClient {
       char* base_ = nullptr;
     };
 
-    // Blocks until a shard is free, and until no AcquireAll is queued.  Empty
-    // lease if Reset never got a usable buffer; the caller rejects that upstream.
+    // Wait for a free shard and for earlier exclusive requests to enter. An unusable arena returns
+    // an empty lease.
     Lease Acquire();
 
     // Blocks until EVERY shard is free, then leases the whole buffer.  Sharding
@@ -897,13 +818,8 @@ class PoolClient {
   bool recache_stop_ = false;
   size_t recache_queue_max_ = 1024;
 
-  // Outcome counts for the local-tier admission path, reported by the periodic
-  // activity summary.  These replaced per-key DEBUG lines at each of these
-  // sites: every one of them is a best-effort give-up that leaves the read it
-  // was helping perfectly correct, so the only way to see one was to turn on a
-  // level that prints a line per key and changes the timing of the thing being
-  // measured.  Relaxed atomics — read once per summary window, sampled from
-  // another thread, never correctness state.
+  // Relaxed counters track best-effort admissions for periodic summaries and never govern
+  // correctness.
   struct ReCacheCounters {
     std::atomic<uint64_t> admitted{0};
     std::atomic<uint64_t> rejected{0};
@@ -1001,12 +917,8 @@ class PoolClient {
     // BatchGet wants and why it needs no changes.
     size_t dst_bytes = 0;                          // 0 => size
     const std::vector<ByteSpan>* spans = nullptr;  // null/empty => whole object
-    // Pre-resolved destination, used instead of `dst` when set.  UserBufferRef
-    // only knows regions registered through PoolClient::RegisterMemory, so a
-    // destination inside a medium backend's own pool — which is RDMA-reachable
-    // but was never handed to RegisterMemory — has to be named by the ref the
-    // backend publishes.  Locality prefetch writes straight into a medium slot
-    // and is the only user.
+    // Use the backend's own destination descriptor for slots outside the caller registration
+    // table.
     const TransferRef* dst_ref = nullptr;
     uint64_t dst_ref_offset = 0;
     // Set with `spans` for a ranged read that lands each span straight in the
@@ -1018,11 +930,6 @@ class PoolClient {
     bool Ranged() const { return spans != nullptr && !spans->empty(); }
   };
 
-  // Routing plan for one BatchGet: which keys go to which target.  Pure
-  // grouping — no IO is issued here.  Remote reads go through the batched RDMA
-  // path (remote_groups, keyed by peer node_id); self-target reads are
-  // deferred (collected as indices) so ExecuteBatchGetPlan can place them
-  // inside the remote-DRAM in-flight window when overlapping.
   // What a key that no PEER can serve should fall back to.  Route-first has not
   // looked locally yet, so an unroutable or self-routed key still deserves a
   // local read.  Local-first has already asked every medium on this node, so the
@@ -1077,9 +984,8 @@ class PoolClient {
 
   // ---- local-first get (PoolClientConfig::local_first) ----
 
-  // Serve `indices` from this node's own media in one resolve and one transfer.
-  // Hits go into *results; unservable keys are appended to *missed, which may be
-  // null when the caller has no fallback left.  Shared by both BatchGet arms.
+  // Write local hits to results and append unserved indices to missed when the caller has a
+  // fallback.
   void ServeLocalGets(const std::vector<std::string>& keys, const std::vector<void*>& dsts,
                       const std::vector<size_t>& sizes, const std::vector<size_t>& indices,
                       std::vector<bool>* results, std::vector<size_t>* missed);
@@ -1113,26 +1019,14 @@ class PoolClient {
   void ObserveBatchGetBandwidth(const std::vector<bool>& results, const std::vector<size_t>& sizes,
                                 const std::vector<std::optional<RouteGetResult>>& routes,
                                 std::chrono::steady_clock::time_point call_start);
-  // Execute a BatchGetPlan: local reads and the remote-DRAM submit/wait
-  // arrangement.  Zero-copy remote DRAM submits all peers, runs local reads
-  // INSIDE that submit..wait gap (so they overlap the DRAM wire), then waits
-  // all peers.  Staging (non-zero-copy) runs per peer serially (submit ->
-  // wait).  Reads the plan; writes per-key outcomes into *results.
-  // `recache_remote=false` suppresses the asynchronous re-cache of remotely
-  // fetched blocks.
+  // Overlap local reads with posted remote transfers and disable asynchronous re-caching when
+  // recache_remote is false.
   void ExecuteBatchGetPlan(const BatchGetPlan& plan, const std::vector<std::string>& keys,
                            const std::vector<void*>& dsts, const std::vector<size_t>& sizes,
                            std::vector<bool>* results, bool recache_remote = true);
 
-  // The remote half of ExecuteBatchGetPlan: submit every peer, then wait every
-  // peer.  Split out for the ranged path, whose plan has no local half by
-  // construction (BatchGetRanges filters unroutable and self-routed keys out
-  // before building it), so threading the keys/dsts/sizes the local half needs
-  // would only pass three vectors nothing reads.
-  // `in_flight_window`, when set, runs after every peer has been posted and
-  // before any of them is waited on -- which is where local reads belong, so
-  // they overlap the wire instead of following it.  A ranged plan has no local
-  // half by construction and passes nothing.
+  // Run in_flight_window after submitting all peers and before waiting, omitting the callback for
+  // remote-only ranged reads.
   void ExecuteRemoteBatchGetPlan(const BatchGetPlan& plan, std::vector<bool>* results,
                                  bool recache_remote,
                                  const std::function<void()>& in_flight_window = {});
@@ -1255,11 +1149,6 @@ class PoolClient {
   // confirmed) failed, so they become misses instead of another key's bytes.
   void ValidateRemoteGetEntries(PeerConnection& peer, std::vector<RemoteGetEntry>& entries);
 
-  // One posted-but-not-yet-waited remote read for a single peer; the scheduler
-  // waits it later.  The lifetime contract that used to live here — statuses
-  // sized once and never moved, drained by the destructor — moved into the
-  // engine's TransferHandle, which is where the raw TransferStatus* the RDMA
-  // backend holds actually live.
   // Asks the owner to copy these keys' ranges straight into the caller's
   // exportable HBM. True when the batch was settled that way (results
   // written); false when owner push does not apply and the caller should
@@ -1288,12 +1177,8 @@ class PoolClient {
   // waited).  Returns the in-flight handle, or nullptr if nothing is in flight
   // (peer unreachable / resolve / build failure — failed keys already written
   // to *results).
-  //
-  // There is no longer a permit_staging flag: a batch whose dst is unregistered
-  // is staged INSIDE the engine's Submit and comes back already settled, so a
-  // submit-all loop over several peers cannot deadlock on the bounce pool and a
-  // batch that mixes registered and unregistered buffers is no longer a
-  // contract violation — it just works.
+  // Submit settles staged work inline so submitting other peers cannot deadlock on the bounce
+  // pool.
   std::unique_ptr<RemoteGetInFlight> SubmitRemoteBatchGet(const std::vector<BatchGetItem>& items,
                                                           std::vector<bool>* results);
   // Wait half: wait the handle (never breaks early), map per-plan failure back

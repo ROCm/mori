@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,57 +35,26 @@
 
 namespace mori::umbp {
 
-// ---------------------------------------------------------------------------
-//  The transfer layer
-//
-//  There is exactly ONE byte-moving path in the system and it is here.  A
-//  storage backend owns bytes and publishes endpoints for them; the transfer
-//  layer decides how to move bytes between two endpoints.  Admitting a second
-//  byte-moving path at the backend level is what produced the coupling this
-//  refactor exists to remove.
-//
-//  mori-io is a MEMORY-to-memory engine (BackendType is {XGMI, RDMA, TCP,
-//  FABRIC}, MemoryLocationType is {CPU, GPU}); it has no file or object
-//  endpoint.  Rather than teach it one, UMBP abstracts the transfer engine on
-//  its own side and makes mori-io one implementation — so mori-io's other
-//  consumers see no blast radius.
-// ---------------------------------------------------------------------------
+// The caller's buffers may still be used by a peer. This must never become a
+// cache miss: keep their registrations and ownership until the peer is drained.
+class TransferCompletionUnknown : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
 
-// One endpoint of a transfer.
-//
-// NOT a std::variant.  Registration FANS OUT: the same
-// buffer is reachable as a raw process-local pointer AND as an RDMA-registered
-// MR at the same time, and which one is used is a property of the (src, dst)
-// PAIR, not of the buffer.  A variant would force a buffer to be one or the
-// other, and would make the case this phase turns on — memcpy between two
-// buffers that also happen to be RDMA-registered — inexpressible.  So a
-// TransferRef carries the per-transport handles side by side and each engine
-// reads the one it needs.
-//
-// mori::io::MemoryDesc already works this way, and says so: ipcHandle and
-// fabricHandle sit next to each other "so XGMI and Fabric backends can register
-// the same memory without clobbering each other's handle."
-//
+// Storage backends publish endpoints. Transfer engines select how to move data between them.
+
+// A buffer can support both local copies and RDMA. The endpoint pair determines which handle to
+// use.
 // Empty handles are how an endpoint says "not reachable that way":
 //   * host_ptr == nullptr  -> not addressable in this process (a peer's memory)
 //   * mem.size == 0        -> not registered with mori-io (a plain user buffer,
 //                             or a node with no RDMA configured)
-// An endpoint with neither is invalid and no engine will accept it.
-//
-// FILE ENDPOINT (kind == File): the "one-file change" the note below predicted.
-// A `kind` tag plus a second handle set — an O_DIRECT fd, a file offset, and an
-// opaque engine handle — lets a backend publish a byte range of a file that a
-// file engine moves in place: GdsEngine to device memory, PosixEngine to and
-// from host memory.  The memory-only engines ignore it for free: their
-// CanHandle keys on HasHostPtr()/HasMemoryDesc(), both false for a file ref, so
-// the existing per-pair selection already routes it to the only engine that
-// claims it.  SsdBackend is the backend that needed it.
+// File endpoints need neither memory handle. PosixEngine moves data to or from host memory and
+// GdsEngine reads into GPU memory.
 struct TransferRef {
   enum class Kind : uint8_t { Memory, File };
 
-  // Which handle set below is authoritative.  Memory refs (the default) carry a
-  // process-local pointer and/or a mori-io descriptor; File refs carry an
-  // O_DIRECT fd and offset.
   Kind kind = Kind::Memory;
 
   // Process-local view.  Set for anything this node allocated or a caller
@@ -147,16 +117,7 @@ struct TransferRef {
   }
 };
 
-// ---------------------------------------------------------------------------
-//  MemoryRegistrar — the ONLY view a storage backend gets
-//
-//  Phase 5 Rule C ("no backend may call Plan/Submit/Wait") was going to be a
-//  lint rule because registration is folded into TransferEngine, handing
-//  backends an object they could transfer with.  That conflated ONE CLASS with
-//  ONE INTERFACE.  Keeping one object and giving it two views turns the rule
-//  into a compile error at zero runtime cost: MediumBackend::Init takes a
-//  MemoryRegistrar*, which has no Submit to call.
-// ---------------------------------------------------------------------------
+// Backends receive only MemoryRegistrar so they cannot submit transfers.
 class MemoryRegistrar {
  public:
   virtual ~MemoryRegistrar() = default;
@@ -175,12 +136,13 @@ class MemoryRegistrar {
   virtual TransferRef RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
                                      int device) = 0;
 
-  // Register an O_DIRECT file range so a file engine can move it directly
-  // between the drive and device memory, returning a File TransferRef with the
-  // engine's handle filled in.  Default: no file-capable engine, so the range
-  // is unservable and an invalid ref comes back.  Only GdsEngine (and the
-  // composite that fans out to it) overrides this — the memory-only engines
-  // never touch a file.
+  // Native L1 imported arenas cannot be re-exported by HIP. Adopt the original
+  // owner token while assigning an identity in this process's engine.
+  virtual TransferRef RegisterFabricMemory(void*, size_t, int, const mori::io::MemoryDesc&) {
+    return {};
+  }
+
+  // Return a registered file range or an invalid ref if registration is unavailable or fails.
   virtual TransferRef RegisterFile(int fd, uint64_t offset, uint64_t size) {
     (void)fd;
     (void)offset;
@@ -195,25 +157,8 @@ class MemoryRegistrar {
   MemoryRegistrar() = default;
 };
 
-// ---------------------------------------------------------------------------
-//  PeerDirectory — learning how to reach another node
-//
-//  Some transports cannot address a peer until they have been TOLD about it:
-//  mori-io needs the peer's EngineDesc registered and the peer's published
-//  MemoryDescs unpacked before a single byte can move.  That handshake is not a
-//  transfer, so it does not belong on TransferEngine — but it is also not the
-//  client's business HOW it happens, so it must not be reached by naming a
-//  concrete engine either.
-//
-//  So it is its own interface, implemented by the engines that need it.
-//  PoolClient obtains one at composition time and drives peer setup through it;
-//  a second remote transport implements this and PoolClient does not change.
-//  A memcpy engine has no peers and implements nothing.
-//
-//  Note "directory", not "cache": these calls are the authority on what this
-//  process knows about a peer's transport identity, and ForgetRemote is how a
-//  failed handshake is undone.
-// ---------------------------------------------------------------------------
+// PoolClient uses this optional interface for transport handshakes. ForgetRemote rolls back a
+// failed handshake.
 class PeerDirectory {
  public:
   virtual ~PeerDirectory() = default;
@@ -225,9 +170,7 @@ class PeerDirectory {
   // Empty when the transport is not active.
   virtual std::vector<uint8_t> PackedLocalEngineDesc() const = 0;
 
-  // Learn a peer's transport identity from its packed descriptor.  Idempotent.
-  // False only when the descriptor cannot be understood.  An empty descriptor
-  // means "nothing new" and succeeds iff the peer is already known.
+  // An active MoriIoEngine accepts an empty descriptor only for a known peer.
   virtual bool EnsureRemoteEngine(const std::string& node_id, const std::string& packed) = 0;
   virtual bool HasRemoteEngine(const std::string& node_id) const = 0;
 
@@ -237,12 +180,7 @@ class PeerDirectory {
   // Learn the endpoints a peer published, by (backend_id, buffer_index).
   // Idempotent: an address already known is left alone, so a stale descriptor
   // cannot overwrite a live one.
-  //
-  // The address is the PAIR.  buffer_index is backend-local — every backend on
-  // a peer numbers from 0, and each publishes exactly one buffer today — so
-  // caching by index alone let one medium's descriptor stand in for another's
-  // and served reads out of the wrong memory.  See BufferMemoryDesc in
-  // umbp.proto.
+  // Buffer indices are local to each backend and may collide across media.
   virtual void CacheRemoteBuffers(const std::string& node_id,
                                   const std::vector<BufferMemoryDescBytes>& descs) = 0;
   virtual bool HasRemoteBuffers(const std::string& node_id) const = 0;
@@ -259,10 +197,6 @@ class PeerDirectory {
  protected:
   PeerDirectory() = default;
 };
-
-// ---------------------------------------------------------------------------
-//  Work
-// ---------------------------------------------------------------------------
 
 // One contiguous copy request.  `tag` is the caller's own per-entry index; it
 // survives grouping so a per-plan failure maps back to the keys that
@@ -284,14 +218,8 @@ enum class TransferDirection {
   kLocal  // local -> local   (no wire)
 };
 
-// One grouped unit of work, produced by an engine's plan builder and consumed
-// by Submit().
-//
-// Collapsing a scatter into one plan per endpoint pair is an RDMA optimization
-// — it cuts CQE and post count — which is exactly why each engine supplies its
-// own builder: a memcpy engine gains little from pair grouping and a file
-// engine would rather group by file and merge adjacent offset ranges.
-// Submit-all-then-wait IS universal, and lives with the caller's scheduler.
+// Each engine groups work to suit its transport. RDMA batches endpoint pairs to reduce posts and
+// completions.
 struct TransferPlan {
   TransferRef src;
   TransferRef dst;
@@ -329,11 +257,11 @@ struct TransferPlanSet {
 
 // Plans a batch one item at a time; Finish() hands the plans over once.
 // Every builder keeps these rules:
-//   * Add() does no IO and changes no engine state.
+//   * Add() may register and cache fabric views before any payload transfer.
 //   * An empty item is dropped.
 //   * An item the engine cannot carry (CanHandle() refuses the pair, or a range
 //     is out of bounds) goes to rejected_tags; the caller fails its key.
-//   * Every other item lands in one plan whose `tags` name it.
+//   * Every plan carrying part of an item retains its tag.
 //   * Plan order is deterministic.
 // Shared pieces are in plan_builder.h.
 class TransferPlanBuilder {
@@ -343,8 +271,7 @@ class TransferPlanBuilder {
   virtual TransferPlanSet Finish() = 0;
 };
 
-// One failed plan, mapped back to the keys that rode in it.  Carries enough to
-// reproduce the pre-refactor per-transfer error log.
+// A failure identifies every key that contributed to the failed plan.
 struct TransferFailure {
   std::vector<size_t> tags;
   uint32_t code = 0;
@@ -375,9 +302,6 @@ class TransferHandle {
   TransferHandle() = default;
 };
 
-// ---------------------------------------------------------------------------
-//  TransferEngine
-// ---------------------------------------------------------------------------
 class TransferEngine : public MemoryRegistrar, public MetricSource {
  public:
   virtual const char* Name() const = 0;
@@ -410,8 +334,7 @@ class TransferEngine : public MemoryRegistrar, public MetricSource {
   virtual std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(
       size_t expected_items = 0) const = 0;
 
-  // CreatePlanBuilder() over `items`.  Pure, so a caller may plan on one thread
-  // and submit on another.
+  // Plan builds a batch without submitting payload transfers. It may populate registration caches.
   TransferPlanSet Plan(const std::vector<TransferItem>& items) const;
 
   // Post `plans`.  Returns a handle to wait on, or nullptr if nothing was

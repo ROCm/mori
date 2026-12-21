@@ -26,7 +26,8 @@ launches, so a box spends most of a sweep with its GPUs idle -- which a cluster
 that reclaims idle GPUs reads, correctly, as idle. Here one job builds every
 case on the same communicator, window and dev-comm, interleaves the rounds
 in-process, and times each case with ``bench_gemm_a2a``'s ``stream`` mode
-(launches back to back, an event between each, for at least ``--min-seconds``),
+(launches back to back, an event between each, for about ``--min-seconds``,
+in a batch count every rank agrees on),
 so the GPUs stay busy from the first case to the last.
 
 The window is sized for the largest case and zeroed before each one: the
@@ -41,6 +42,41 @@ resumes where it was.
         --alt-tile --rounds 3 --out models.jsonl
     torchrun --nproc_per_node=4 sweep_inproc.py --suite minimax --rounds 1 \\
         --round-offset 0 --out minimax.jsonl
+
+``--arms ab`` replaces each suite's arms with GemmA2AOp's chunking and counter
+before and after the wave rule, at the op's tile: ``default_chunks``' count with
+the ``acq_rel`` counter (before), the same count relaxed, and one chunk per wave
+relaxed (after), with ``gemm-only`` for scale:
+
+    torchrun --nproc_per_node=8 sweep_inproc.py --suite models --arms ab --out ab8.jsonl
+    torchrun --nproc_per_node=4 sweep_inproc.py --suite minimax --arms ab --out ab4.jsonl
+
+``--arms tiles`` checks the tile rule and the boundary schedule: both tiles with
+one chunk per wave, and the boundary schedule at the rule's tile, at M=2048 to
+16384, on shapes either side of ``layout.LINK_BOUND_WK`` (``models``: 70B,
+405B, 8B and Qwen3-32B at the launch's world size; ``minimax``: M3 dense and
+indexer, 70B and 405B):
+
+    torchrun --nproc_per_node=8 sweep_inproc.py --suite models --arms tiles --out t8.jsonl
+    torchrun --nproc_per_node=4 sweep_inproc.py --suite minimax --arms tiles --out t4.jsonl
+
+``--arms confirm`` runs GemmA2AOp's fused defaults before and after the tile rule
+and the schedule rule on the same shapes: the P=8 tile rule with the kernel's
+order, against ``default_block_m`` with world_size and k and ``--schedule auto``.
+
+``--arms publish`` compares the fused tail's publication at the op's defaults
+otherwise: the staged C cached with thread 0's system fence on every tile
+(``fenced``, the publication before) against write-through with no fence
+(``write-through``, the default), with the staging GEMM alone for scale.
+``wt+release`` adds thread 0's system-scope release to write-through
+(``gemm_ag``'s default publication): an L2 writeback per tile with no dirty C
+in it, so what it costs is the operation itself.
+``--suite h3`` is MiniMax-H3's bf16 QKV at P=8 (``--quant bf16``), and
+``--waves 4`` runs it on the 4-wave bf16 GEMM:
+
+    torchrun --nproc_per_node=8 sweep_inproc.py --suite models --arms publish --out p8.jsonl
+    torchrun --nproc_per_node=8 sweep_inproc.py --suite h3 --quant bf16 --arms publish \\
+        --out h3.jsonl
 """
 
 from __future__ import annotations
@@ -62,7 +98,12 @@ from mori.cco import (  # noqa: E402
     Communicator,
     GDA_CONNECTION_NONE,
 )
-from mori.ops.gemm_a2a.layout import default_block_m  # noqa: E402
+from mori.ops.gemm_a2a.layout import (  # noqa: E402
+    boundary_schedule,
+    default_block_m,
+    default_chunks,
+)
+import mori.ops.gemm_a2a.kernels_fused_bf16 as _KB  # noqa: E402
 
 #: The two QKV shapes of the README's model tables, at P=8.
 MODELS = {"70B": dict(n=10240, k=8192), "405B": dict(n=18432, k=16384)}
@@ -91,6 +132,13 @@ MINIMAX_ARMS = {  # M -> (block_m, chunks); the first is GemmA2AOp's pick at P=4
     8192: [(256, 8), (128, 16), (256, 16)],
 }
 
+#: MiniMax-H3's QKV under Ulysses SP8, bf16 (``--suite h3``, ``--arms publish``
+#: only): 2688 columns per destination, a ragged shard of 10.5 tiles; M rows per
+#: rank for 5 / 10 / 15 s of 1344x768 t2va (the whole sequence, video, audio
+#: and text padded to 1024, over 8 ranks): 18.5, 36 and 53.5 row tiles of 256.
+H3 = {"qkv": dict(n=21504, k=5376)}
+H3_MS = (4736, 9216, 13696)
+
 
 def _memo(fn):
     """``fn`` with its results kept per argument list (configs are frozen
@@ -112,6 +160,8 @@ for _name in (
     "build_sdma_phases",
 ):
     setattr(B, _name, _memo(getattr(B, _name)))
+# The bench imports the bf16 builder when it runs a case, from the module.
+_KB.compile_bf16_gemm_a2a = _memo(_KB.compile_bf16_gemm_a2a)
 
 
 def _done(path: str) -> set:
@@ -122,9 +172,134 @@ def _done(path: str) -> set:
         return {(d["round"], d["key"]) for d in map(json.loads, f) if "us" in d}
 
 
+def _ab_arms(m: int, n: int, quant: str, world: int, num_cus: int):
+    """(label, mode, extra argv) of ``--arms ab`` at one shape, at the op's tile."""
+    bm = default_block_m(m, n, quant, num_cus=num_cus)
+    c = default_chunks(m, n // world, bm)
+    return [
+        ("gemm-only", "gemm-only", []),
+        (f"c{c} acq_rel", "fused-sdma", ["--chunks", str(c), "--ctr-order", "acq_rel"]),
+        (f"c{c}", "fused-sdma", ["--chunks", str(c)]),
+        ("waves", "fused-sdma", ["--chunk-rule", "waves"]),
+    ]
+
+
+def _publish_arms(quant: str):
+    """(label, mode, extra argv) of ``--arms publish`` at one shape: the op's
+    tile, chunk rule and schedule, with the staging GEMM alone for scale."""
+    tile = ["--block-m", "256", "--block-n", "256"] if quant == "bf16" else []
+    tile = tile or ["--block-m", "0"]
+    fused = ["--chunk-rule", "waves", "--schedule", "auto", *tile]
+    return [
+        ("gemm-staging", "gemm-staging", tile),
+        ("fenced", "fused-sdma", [*fused, "--no-peer-uncached", "--fence", "leader"]),
+        ("write-through", "fused-sdma", fused),
+        ("wt+release", "fused-sdma", [*fused, "--fence", "release"]),
+    ]
+
+
+#: ``--arms tiles``: QKV shapes either side of LINK_BOUND_WK at each world size.
+#: 8B (Llama-3.1-8B, K=4096) and 70B at P=4 are link-bound by the rule; Qwen3-32B
+#: (K=5120) at P=8 sits just above it.
+TILE_SHAPES = {
+    "models": {
+        "70B": dict(n=10240, k=8192),
+        "405B": dict(n=18432, k=16384),
+        "8B": dict(n=6144, k=4096),
+        "32B": dict(n=10240, k=5120),
+    },
+    "minimax": {
+        "dense": dict(n=9216, k=6144),
+        "indexer": dict(n=10240, k=6144),
+        "70B": dict(n=10240, k=8192),
+        "405B": dict(n=18432, k=16384),
+    },
+}
+
+
+def _tile_arms(m: int, n: int, k: int, quant: str, world: int, num_cus: int):
+    """(label, extra argv) of ``--arms tiles`` at one shape."""
+    pick = default_block_m(m, n, quant, num_cus=num_cus, world_size=world, k=k)
+    arms = [(f"t{bm}", ["--block-m", str(bm)]) for bm in (128, 256)]
+    # The boundary arm only where the schedule applies on every rank.
+    if all(
+        boundary_schedule(m // pick, n // world // 256, world, r, num_cus) is not None
+        for r in range(world)
+    ):
+        arms.append(
+            (f"boundary t{pick}", ["--block-m", str(pick), "--schedule", "boundary"])
+        )
+    return arms
+
+
 def _cases(a, world: int, num_cus: int):
     out = []
-    if a.suite == "models":
+    if a.suite == "h3" and (a.arms != "publish" or a.quant != "bf16"):
+        raise SystemExit("--suite h3 takes --arms publish --quant bf16 only")
+    if a.waves != 8 and (a.arms != "publish" or a.quant != "bf16"):
+        raise SystemExit("--waves 4 takes --arms publish --quant bf16 only")
+    waves = ["--waves", str(a.waves)] if a.waves != 8 else []
+    if a.arms == "publish":
+        shapes = {"models": MODELS, "minimax": MINIMAX, "h3": H3}[a.suite]
+        ms = {"models": MS, "minimax": tuple(MINIMAX_ARMS), "h3": H3_MS}[a.suite]
+        for m in ms:
+            for name, shape in shapes.items():
+                n, k = shape["n"], shape["k"]
+                if waves:
+                    name = f"{name}/4w"
+                for label, mode, extra in _publish_arms(a.quant):
+                    argv = ["--mode", mode, "-m", str(m), "-n", str(n), "-k", str(k)]
+                    argv += ["--quant", a.quant, *extra, *waves]
+                    out.append((f"{name}@M{m} {label}", name, m, argv))
+    elif a.arms == "confirm":
+        for m in MS:
+            for name, shape in TILE_SHAPES[a.suite].items():
+                n, k = shape["n"], shape["k"]
+                before = default_block_m(m, n, a.quant, num_cus=num_cus)
+                for label, extra in (
+                    (f"before t{before}", ["--block-m", str(before)]),
+                    ("after", ["--block-m", "0", "--schedule", "auto"]),
+                ):
+                    argv = [
+                        "--mode",
+                        "fused-sdma",
+                        "-m",
+                        str(m),
+                        "-n",
+                        str(n),
+                        "-k",
+                        str(k),
+                    ]
+                    argv += ["--quant", a.quant, "--chunk-rule", "waves", *extra]
+                    out.append((f"{name}@M{m} {label}", name, m, argv))
+    elif a.arms == "tiles":
+        for m in MS:
+            for name, shape in TILE_SHAPES[a.suite].items():
+                n, k = shape["n"], shape["k"]
+                for label, extra in _tile_arms(m, n, k, a.quant, world, num_cus):
+                    argv = [
+                        "--mode",
+                        "fused-sdma",
+                        "-m",
+                        str(m),
+                        "-n",
+                        str(n),
+                        "-k",
+                        str(k),
+                    ]
+                    argv += ["--quant", a.quant, "--chunk-rule", "waves", *extra]
+                    out.append((f"{name}@M{m} {label}", name, m, argv))
+    elif a.arms == "ab":
+        shapes = MODELS if a.suite == "models" else MINIMAX
+        ms = MS if a.suite == "models" else tuple(MINIMAX_ARMS)
+        for m in ms:
+            for name, shape in shapes.items():
+                n, k = shape["n"], shape["k"]
+                for label, mode, extra in _ab_arms(m, n, a.quant, world, num_cus):
+                    argv = ["--mode", mode, "-m", str(m), "-n", str(n), "-k", str(k)]
+                    argv += ["--quant", a.quant, "--block-m", "0", *extra]
+                    out.append((f"{name}@M{m} {label}", name, m, argv))
+    elif a.suite == "models":
         for m in MS:
             for name, shape in MODELS.items():
                 n, k = shape["n"], shape["k"]
@@ -168,9 +343,16 @@ def _cases(a, world: int, num_cus: int):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--suite", choices=("models", "minimax"), required=True)
+    ap.add_argument("--suite", choices=("models", "minimax", "h3"), required=True)
     ap.add_argument("--quant", default="ptpc")
     ap.add_argument("--alt-tile", action="store_true")
+    ap.add_argument(
+        "--arms",
+        choices=("default", "ab", "tiles", "confirm", "publish"),
+        default="default",
+    )
+    # --arms publish --quant bf16: 4 runs the 4-wave bf16 GEMM.
+    ap.add_argument("--waves", type=int, choices=(8, 4), default=8)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--round-offset", type=int, default=0)
     ap.add_argument("--warmup", type=int, default=30)

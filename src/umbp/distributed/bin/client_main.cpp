@@ -36,9 +36,6 @@ static void SignalHandler(int /*signum*/) { g_running = 0; }
 
 static bool IsRunning() { return g_running != 0; }
 
-// Generate a batch of synthetic KV hashes for simulation purposes.
-// Each hash is a hex-formatted 16-character string derived from the node id,
-// iteration number, and index within the batch.
 static std::vector<std::string> MakeHashes(const std::string& node_id, uint64_t iteration,
                                            int count) {
   std::vector<std::string> hashes;
@@ -83,7 +80,6 @@ int main(int argc, char** argv) {
 
   mori::umbp::MasterClient client(config);
 
-  // Report some example capacities
   std::map<mori::umbp::TierType, mori::umbp::TierCapacity> caps;
   caps[mori::umbp::TierType::HBM] = {80ULL * 1024 * 1024 * 1024, 80ULL * 1024 * 1024 * 1024};
   caps[mori::umbp::TierType::DRAM] = {512ULL * 1024 * 1024 * 1024, 512ULL * 1024 * 1024 * 1024};
@@ -120,10 +116,7 @@ int main(int argc, char** argv) {
     ++iteration;
     const std::string key = "demo-block-iter-" + std::to_string(iteration);
 
-    // RoutePut + RouteGet — pure routing advisory in the new design.
-    // The full Put/Get pipeline now goes through PoolClient (peer
-    // RPCs handle the actual data path); this demo just exercises
-    // the master surface.
+    // The demo asks the master for routes without transferring any data.
     std::unordered_set<std::string> excludes;
     std::optional<mori::umbp::RoutePutResult> put_target;
     auto route_put_status = client.RoutePut(key, 4ULL * 1024 * 1024, excludes, &put_target);
@@ -152,9 +145,6 @@ int main(int argc, char** argv) {
                      get_result->size);
     }
 
-    // ---- External KV simulation ----
-    // Revoke the previous batch (simulates KV cache eviction), then report a
-    // fresh batch (simulates new KV cache tokens being prefilled).
     constexpr int kExtKvBatchSize = 10;
 
     if (!live_ext_kv_hashes.empty()) {
@@ -181,7 +171,6 @@ int main(int argc, char** argv) {
       live_ext_kv_hashes.clear();
     }
 
-    // Query back the hashes we just reported to exercise MatchExternalKv.
     std::vector<mori::umbp::MasterClient::ExternalKvNodeMatch> matches;
     auto match_status = client.MatchExternalKv(live_ext_kv_hashes, &matches);
     if (match_status.ok()) {

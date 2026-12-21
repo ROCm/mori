@@ -30,33 +30,11 @@
 
 namespace mori::umbp {
 
-// Holds the concrete engines and IS a TransferEngine, so the rest of the system
-// holds exactly one pointer to exactly one type: PoolClient owns it, and
-// backends receive the same object narrowed to MemoryRegistrar at Init.
-//
-// Registration FANS OUT — every engine that can reach a buffer gets to publish
-// its handle, and the handles are merged into one TransferRef (see the comment
-// on TransferRef for why that is a struct and not a variant).  Transfer
-// DISPATCHES — a (src, dst) pair goes to exactly one engine.  That asymmetry is
-// the whole reason this class exists; it does not need a second class,
-// only a second method shape.
-//
-// Selection is first-match in registration order, so order encodes preference:
-// register LocalCopyEngine before MoriIoEngine and a both-endpoints-local pair
-// never reaches the wire.  In practice the two are disjoint (mori-io requires
-// exactly one remote endpoint), so the order is documentation rather than a
-// tie-break — but a future engine pair may genuinely overlap.
-//
-// NOT implemented: chaining, where no single engine spans the pair and the
-// layer composes two hops through a bounce buffer (e.g. a 3FS file on node A,
-// reader on node B).  It cannot arise while every endpoint is memory; it
-// arrives with the first non-memory endpoint, which is SsdBackend's FileRef.
-// It is also the transfer layer's OBSERVABILITY point, for the same reason it
-// is the dispatch point: it is the one place that knows which engine carried
-// which plan.  Bytes, plan counts, failures and in-flight time are measured
-// here and published under engine= / direction= labels, so an engine added
-// with AddEngine() shows up in the existing dashboard panels without writing
-// or wiring a single metric (see component_metrics.h).
+// Memory registration merges handles from all engines. Each transfer item goes to one engine.
+// Registration order breaks ties. If no engine accepts the item size, retry by endpoint pair
+// alone.
+// The composite cannot chain engines to serve an unsupported endpoint pair.
+// The composite attributes bytes, plans, failures and elapsed time to each engine and direction.
 class CompositeTransferEngine final : public TransferEngine {
  public:
   // Order is preference order.  Null is ignored.
@@ -68,10 +46,11 @@ class CompositeTransferEngine final : public TransferEngine {
   // merged.  Returns an invalid ref only when no engine claimed the memory.
   TransferRef RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
                              int device) override;
-  // Fan out to the first file-capable sub-engine (GdsEngine): it owns the fd
-  // registration outright and returns a File ref carrying its handle.  Invalid
-  // when no file engine is configured.
+  // The first successful engine owns the registration. An invalid ref means no engine registered
+  // this range.
   TransferRef RegisterFile(int fd, uint64_t offset, uint64_t size) override;
+  TransferRef RegisterFabricMemory(void* base, size_t size, int device,
+                                   const mori::io::MemoryDesc& exported) override;
   void Deregister(const TransferRef& ref) override;
 
   bool CanHandle(const TransferRef& src, const TransferRef& dst) const override;
@@ -82,9 +61,7 @@ class CompositeTransferEngine final : public TransferEngine {
 
   std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override;
 
-  // Which engine would carry this pair, or null.  Exposed for tests and for
-  // callers that want to know whether a transfer is servicable before building
-  // a whole item list.
+  // Return the first matching engine or nullptr.
   TransferEngine* SelectEngine(const TransferRef& src, const TransferRef& dst) const;
   // The same for an item of `item_bytes`: first engine whose CanHandleSized
   // accepts.  This is what the planner uses per item.

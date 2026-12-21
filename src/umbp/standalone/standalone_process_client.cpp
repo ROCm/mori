@@ -19,9 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
 #include "umbp/standalone/standalone_process_client.h"
 
 #include <fcntl.h>
@@ -665,12 +662,7 @@ uint64_t StandaloneProcessClient::LookupKeyHandle(const std::vector<std::string>
     *fingerprint = 0;
     return 0;
   }
-  // Same signal when this client keeps no handles at all. Without it the switch
-  // is only half a switch: RememberKeyHandle drops the handle, but the server
-  // has already been told to keep the key set alive for a client that will
-  // never ask for it -- a table of them, at the server's whole capacity. It
-  // also skips fingerprinting every key on a call that has no use for the
-  // answer.
+  // When the client cache is off, suppress server caching too by sending a zero fingerprint.
   if (KeyHandleSlots() == 0) {
     *fingerprint = 0;
     return 0;
@@ -678,9 +670,7 @@ uint64_t StandaloneProcessClient::LookupKeyHandle(const std::vector<std::string>
   {
     std::lock_guard<std::mutex> lock(key_handle_mu_);
     for (size_t i = 0; i < key_handles_.size(); ++i) {
-      // Size, then the two ends, then the whole thing. The cheap checks reject
-      // a different set outright; the full compare runs only for the set that
-      // is about to be a hit, and is what makes the match exact.
+      // Size and endpoints are cheap filters. Compare every key before accepting a hit.
       const KeyHandle& entry = key_handles_[i];
       if (entry.keys.size() != keys.size()) continue;
       if (entry.keys.front() != keys.front() || entry.keys.back() != keys.back()) continue;
@@ -695,9 +685,6 @@ uint64_t StandaloneProcessClient::LookupKeyHandle(const std::vector<std::string>
 
 size_t StandaloneProcessClient::KeyHandleSlots() {
   static const size_t slots = [] {
-    // Enough for a layer group's worth of chunks several times over. The cost
-    // of being too small is a resend, the cost of being too large is memory,
-    // and only one of those is recoverable at runtime.
     size_t configured = 128;
     if (const char* raw = std::getenv("UMBP_KEY_HANDLE_SLOTS")) {
       char* end = nullptr;
@@ -719,9 +706,6 @@ void StandaloneProcessClient::RememberKeyHandle(const std::vector<std::string>& 
     key_handles_.push_back(KeyHandle{keys, handle, fingerprint});
     return;
   }
-  // Full: draw the victim rather than dropping the oldest. See the header --
-  // the sets arrive as a fixed-order cycle, and evicting by age under a cycle
-  // means evicting exactly the set about to be asked for.
   key_handles_[key_handle_rng_() % key_handles_.size()] = KeyHandle{keys, handle, fingerprint};
 }
 
@@ -768,9 +752,7 @@ std::vector<bool> StandaloneProcessClient::BatchGetRanges(
     }
   }
 
-  // At most twice: once naming a handle, and if the server no longer holds it,
-  // once carrying the keys. A handle is only ever offered after the server
-  // handed it out, so the retry is the rare path.
+  // Retry an unknown handle once with the complete key list.
   for (int attempt = 0; attempt < 2; ++attempt) {
     if (handle != 0) {
       req.set_key_handle(handle);
