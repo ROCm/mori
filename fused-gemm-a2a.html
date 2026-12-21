@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GEMM + all-to-all &mdash; MORI development (3b227ad5) documentation</title>
+  <title>GEMM + all-to-all &mdash; MORI development (75e28bb1d) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=9e16e1e6"></script>
+      <script src="_static/documentation_options.js?v=c3e084af"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -271,7 +271,8 @@ one whole GQA group per rank. <code class="docutils literal notranslate"><span c
 <section id="how-it-works">
 <h2>2. How it works<a class="headerlink" href="#how-it-works" title="Link to this heading"></a></h2>
 <p>The GEMM is <code class="docutils literal notranslate"><span class="pre">gemm_ar</span></code>’s 8-wave fp8 kernel, or with <code class="docutils literal notranslate"><span class="pre">quant=&quot;bf16&quot;</span></code> the 8-wave
-bf16 kernel <code class="docutils literal notranslate"><span class="pre">gemm_ag</span></code> uses; only where C goes is different.</p>
+bf16 kernel <code class="docutils literal notranslate"><span class="pre">gemm_ag</span></code> uses, or with <code class="docutils literal notranslate"><span class="pre">waves=4</span></code> a 4-wave bf16 kernel on the same
+tile (<code class="docutils literal notranslate"><span class="pre">kernels_fused_bf16_4w.py</span></code>); only where C goes is different.</p>
 <ol class="arabic simple">
 <li><p><strong>Staging.</strong> Tiles are 256 columns wide and <code class="docutils literal notranslate"><span class="pre">s</span></code> is a whole number of tiles,
 so each tile belongs to one destination. In bf16, <code class="docutils literal notranslate"><span class="pre">s</span></code> need only be whole
@@ -322,7 +323,7 @@ For this operator:</p>
 </thead>
 <tbody>
 <tr class="row-even"><td><p>GPU</p></td>
-<td><p>gfx950 (MI355X). The GEMM is <code class="docutils literal notranslate"><span class="pre">gemm_ar</span></code>’s FlyDSL 8-wave fp8 kernel or the 8-wave bf16 one, both gfx950 only.</p></td>
+<td><p>gfx950 (MI355X). The GEMM is <code class="docutils literal notranslate"><span class="pre">gemm_ar</span></code>’s FlyDSL 8-wave fp8 kernel, the 8-wave bf16 one, or the 4-wave bf16 one, all gfx950 only.</p></td>
 </tr>
 <tr class="row-odd"><td><p>FlyDSL</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">'amd_mori[flydsl]'</span></code>. <code class="docutils literal notranslate"><span class="pre">import</span> <span class="pre">mori.ops.gemm_a2a</span></code> works without it; importing <code class="docutils literal notranslate"><span class="pre">GemmA2AOp</span></code> raises <code class="docutils literal notranslate"><span class="pre">ModuleNotFoundError</span></code>.</p></td>
@@ -384,42 +385,47 @@ can share one instance.</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;ptpc&quot;</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;ptpc&quot;</span></code>: fp32 per-token A scale and per-channel B scale. <code class="docutils literal notranslate"><span class="pre">&quot;mxfp8&quot;</span></code>: ue8m0 scales, 1x32 blocks for A and 32x32 for B; raises the M granule to 256. <code class="docutils literal notranslate"><span class="pre">&quot;bf16&quot;</span></code>: bf16 A and B as stored, no scales, a 256x256 tile, and a last row tile that may be partial (M in 128-row granules).</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mode</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">waves</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">8</span></code></p></td>
+<td><p>The GEMM’s waves per block. <code class="docutils literal notranslate"><span class="pre">4</span></code>, with <code class="docutils literal notranslate"><span class="pre">quant=&quot;bf16&quot;</span></code> only: a 4-wave mainloop on the same 256x256 tile, walk and chunks, which returns the same bytes. At MiniMax-H3’s N and K, from M = 256 to 13696, its GEMM was 3.8-5.8% faster and the fused path 1.2-4.6% (README, “BF16 on four waves”).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mode</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">str</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;fused&quot;</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;fused&quot;</span></code>: puts posted from the GEMM epilogue, chunk by chunk. <code class="docutils literal notranslate"><span class="pre">&quot;split&quot;</span></code>: the GEMM, then one put per destination. Same window, same result.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">sdma_queues</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">sdma_queues</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 <td><p>SDMA queues per peer, at least 1. The first dev-comm on the communicator that asks for SDMA queues fixes the count, and the constructor raises if it has fewer. Leave it at 1 (section 8).</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">max_shapes</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">max_shapes</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">8</span></code></p></td>
 <td><p>How many distinct padded M values the instance serves, at least 1. Each takes a counter set and a tile-order table in the window; <code class="docutils literal notranslate"><span class="pre">self_test()</span></code> takes one for <code class="docutils literal notranslate"><span class="pre">m_max</span></code>. Pass the same value to <code class="docutils literal notranslate"><span class="pre">window_bytes_for</span></code>.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">chunks</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">chunks</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code> or <code class="docutils literal notranslate"><span class="pre">None</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">None</span></code></p></td>
 <td><p>Puts per destination per call, at least 1. <code class="docutils literal notranslate"><span class="pre">None</span></code> lets <code class="docutils literal notranslate"><span class="pre">chunk_rule</span></code> pick per M (section 8). A number means that many even chunks, at most 16, the most a fused chunk plan holds: a larger one is capped at 16, then rounded down per M to a divisor of the row tiles. No effect with <code class="docutils literal notranslate"><span class="pre">mode=&quot;split&quot;</span></code>. It does not change the window.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">war_credit</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">war_credit</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">True</span></code></p></td>
 <td><p>The receive-reuse credit. <code class="docutils literal notranslate"><span class="pre">False</span></code> exists only as the race test’s negative control: a peer can then overwrite a result this rank has not read.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">chunk_rule</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">chunk_rule</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">str</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;waves&quot;</span></code></p></td>
 <td><p>How the chunks are picked when <code class="docutils literal notranslate"><span class="pre">chunks</span></code> is <code class="docutils literal notranslate"><span class="pre">None</span></code>. <code class="docutils literal notranslate"><span class="pre">&quot;waves&quot;</span></code>: one per GEMM wave, the rows that wave completes for every destination, at most 16 (section 8). <code class="docutils literal notranslate"><span class="pre">&quot;even&quot;</span></code>: the earlier default, the largest count up to 8 that divides the row tiles and keeps every put at least 1 MiB. No effect with <code class="docutils literal notranslate"><span class="pre">mode=&quot;split&quot;</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">ctr_order</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ctr_order</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">str</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;monotonic&quot;</span></code></p></td>
 <td><p>The memory ordering of the fused epilogue’s chunk counter. <code class="docutils literal notranslate"><span class="pre">&quot;monotonic&quot;</span></code> (relaxed): each block’s system fence, issued before the increment, is its release. <code class="docutils literal notranslate"><span class="pre">&quot;acq_rel&quot;</span></code>: the earlier ordering, which adds an L2 writeback and invalidate per block; kept for comparison. The relaxed counter was 0.3-3.6% faster in every measured cell.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">schedule</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">schedule</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">str</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code></p></td>
 <td><p>The fused GEMM’s tile order. <code class="docutils literal notranslate"><span class="pre">&quot;rotated&quot;</span></code>: the kernel’s own (section 2). <code class="docutils literal notranslate"><span class="pre">&quot;boundary&quot;</span></code>: a host-built order that leaves about half as many rows to send in the last wave, where it applies, else the kernel’s own. <code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code>: <code class="docutils literal notranslate"><span class="pre">&quot;boundary&quot;</span></code> where <code class="docutils literal notranslate"><span class="pre">P</span> <span class="pre">*</span> <span class="pre">K</span> <span class="pre">&gt;=</span> <span class="pre">60000</span></code> and the grid is at least 5 waves, else <code class="docutils literal notranslate"><span class="pre">&quot;rotated&quot;</span></code> (section 8). When the first call at an M that would run the host-built order is under CUDA graph capture, <code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code> runs the kernel’s own order at that M and warns, and <code class="docutils literal notranslate"><span class="pre">&quot;boundary&quot;</span></code> raises (section 5). No effect with <code class="docutils literal notranslate"><span class="pre">mode=&quot;split&quot;</span></code>.</p></td>
@@ -580,39 +586,43 @@ constructor arguments are kept under their own names.</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">ptpc</span></code>, <code class="docutils literal notranslate"><span class="pre">mxfp8</span></code> or <code class="docutils literal notranslate"><span class="pre">bf16</span></code>; <code class="docutils literal notranslate"><span class="pre">fused</span></code> or <code class="docutils literal notranslate"><span class="pre">split</span></code>; <code class="docutils literal notranslate"><span class="pre">waves</span></code> or <code class="docutils literal notranslate"><span class="pre">even</span></code>; <code class="docutils literal notranslate"><span class="pre">monotonic</span></code> or <code class="docutils literal notranslate"><span class="pre">acq_rel</span></code>; <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">rotated</span></code> or <code class="docutils literal notranslate"><span class="pre">boundary</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: <code class="docutils literal notranslate"><span class="pre">...</span> <span class="pre">is</span> <span class="pre">not</span> <span class="pre">one</span> <span class="pre">of</span> <span class="pre">...</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">m_max</span></code>, <code class="docutils literal notranslate"><span class="pre">sdma_queues</span></code>, <code class="docutils literal notranslate"><span class="pre">max_shapes</span></code>, <code class="docutils literal notranslate"><span class="pre">chunks</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">waves</span></code></p></td>
+<td><p>8 or 4; 4 with <code class="docutils literal notranslate"><span class="pre">quant=&quot;bf16&quot;</span></code> only, and A (<code class="docutils literal notranslate"><span class="pre">m_max</span></code> rows, in 256-row tiles) and B under 2^31 elements each</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: <code class="docutils literal notranslate"><span class="pre">waves=...</span> <span class="pre">is</span> <span class="pre">not</span> <span class="pre">one</span> <span class="pre">of</span> <span class="pre">(8,</span> <span class="pre">4)</span></code>, <code class="docutils literal notranslate"><span class="pre">waves=4</span> <span class="pre">is</span> <span class="pre">the</span> <span class="pre">bf16</span> <span class="pre">GEMM's;</span> <span class="pre">quant=...</span> <span class="pre">runs</span> <span class="pre">8</span> <span class="pre">waves</span></code>, or <code class="docutils literal notranslate"><span class="pre">waves=4</span> <span class="pre">addresses</span> <span class="pre">A</span> <span class="pre">and</span> <span class="pre">B</span> <span class="pre">with</span> <span class="pre">32-bit</span> <span class="pre">offsets:</span> <span class="pre">...</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">m_max</span></code>, <code class="docutils literal notranslate"><span class="pre">sdma_queues</span></code>, <code class="docutils literal notranslate"><span class="pre">max_shapes</span></code>, <code class="docutils literal notranslate"><span class="pre">chunks</span></code></p></td>
 <td><p>at least 1 (<code class="docutils literal notranslate"><span class="pre">chunks</span></code> may be <code class="docutils literal notranslate"><span class="pre">None</span></code>)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: <code class="docutils literal notranslate"><span class="pre">...</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">&gt;=</span> <span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p>SDMA queues on the communicator</p></td>
+<tr class="row-odd"><td><p>SDMA queues on the communicator</p></td>
 <td><p>at least <code class="docutils literal notranslate"><span class="pre">sdma_queues</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">RuntimeError</span></code>: <code class="docutils literal notranslate"><span class="pre">GemmA2AOp</span> <span class="pre">needs</span> <span class="pre">1</span> <span class="pre">SDMA</span> <span class="pre">queue(s)</span> <span class="pre">per</span> <span class="pre">peer</span> <span class="pre">but</span> <span class="pre">the</span> <span class="pre">communicator</span> <span class="pre">has</span> <span class="pre">0:</span> <span class="pre">build</span> <span class="pre">mori</span> <span class="pre">with</span> <span class="pre">BUILD_CCO_SDMA=ON,</span> <span class="pre">set</span> <span class="pre">MORI_ENABLE_SDMA=1,</span> <span class="pre">...</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p>VMM reservation</p></td>
+<tr class="row-even"><td><p>VMM reservation</p></td>
 <td><p>holds the window</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">RuntimeError</span></code>: <code class="docutils literal notranslate"><span class="pre">ccoMemAlloc</span> <span class="pre">failed</span></code>, with <code class="docutils literal notranslate"><span class="pre">slot</span> <span class="pre">exhausted</span></code> in the log</p></td>
 </tr>
-<tr class="row-even"><td><p>M per call</p></td>
+<tr class="row-odd"><td><p>M per call</p></td>
 <td><p>a multiple of 128 (256 for mxfp8), at most <code class="docutils literal notranslate"><span class="pre">op.m_max</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: <code class="docutils literal notranslate"><span class="pre">M=...</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">a</span> <span class="pre">multiple</span> <span class="pre">of</span> <span class="pre">128;</span> <span class="pre">use</span> <span class="pre">padded_m()</span> <span class="pre">and</span> <span class="pre">pad_rows()</span></code>, or <code class="docutils literal notranslate"><span class="pre">M=...</span> <span class="pre">exceeds</span> <span class="pre">the</span> <span class="pre">window's</span> <span class="pre">m_max=...</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p>Distinct M per instance</p></td>
+<tr class="row-even"><td><p>Distinct M per instance</p></td>
 <td><p>at most <code class="docutils literal notranslate"><span class="pre">max_shapes</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: <code class="docutils literal notranslate"><span class="pre">this</span> <span class="pre">op</span> <span class="pre">already</span> <span class="pre">serves</span> <span class="pre">8</span> <span class="pre">distinct</span> <span class="pre">M</span> <span class="pre">values</span> <span class="pre">...;</span> <span class="pre">Raise</span> <span class="pre">max_shapes</span> <span class="pre">or</span> <span class="pre">pad</span> <span class="pre">to</span> <span class="pre">fewer</span> <span class="pre">distinct</span> <span class="pre">M.</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p>First call at an M that runs the boundary schedule, <code class="docutils literal notranslate"><span class="pre">schedule=&quot;boundary&quot;</span></code></p></td>
+<tr class="row-odd"><td><p>First call at an M that runs the boundary schedule, <code class="docutils literal notranslate"><span class="pre">schedule=&quot;boundary&quot;</span></code></p></td>
 <td><p>not under CUDA graph capture</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">RuntimeError</span></code>: <code class="docutils literal notranslate"><span class="pre">the</span> <span class="pre">first</span> <span class="pre">call</span> <span class="pre">with</span> <span class="pre">M=...</span> <span class="pre">is</span> <span class="pre">under</span> <span class="pre">CUDA</span> <span class="pre">graph</span> <span class="pre">capture,</span> <span class="pre">but</span> <span class="pre">it</span> <span class="pre">writes</span> <span class="pre">this</span> <span class="pre">M's</span> <span class="pre">tile</span> <span class="pre">schedule</span> <span class="pre">into</span> <span class="pre">the</span> <span class="pre">window;</span> <span class="pre">make</span> <span class="pre">one</span> <span class="pre">eager</span> <span class="pre">call</span> <span class="pre">with</span> <span class="pre">this</span> <span class="pre">M</span> <span class="pre">first</span></code> (<code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code> warns and runs the kernel’s own order at that M)</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">a</span></code>, <code class="docutils literal notranslate"><span class="pre">b</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">a</span></code>, <code class="docutils literal notranslate"><span class="pre">b</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[M,</span> <span class="pre">K]</span></code> and <code class="docutils literal notranslate"><span class="pre">[N,</span> <span class="pre">K]</span></code>, <code class="docutils literal notranslate"><span class="pre">float8_e4m3fn</span></code> (bf16: <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>), on the GPU</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: <code class="docutils literal notranslate"><span class="pre">a</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">(M,</span> <span class="pre">K),</span> <span class="pre">got</span> <span class="pre">...</span></code>, <code class="docutils literal notranslate"><span class="pre">...</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">one</span> <span class="pre">of</span> <span class="pre">[...]</span> <span class="pre">for</span> <span class="pre">quant=...,</span> <span class="pre">got</span> <span class="pre">...</span></code>, or <code class="docutils literal notranslate"><span class="pre">...</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">on</span> <span class="pre">a</span> <span class="pre">GPU</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p>Scales</p></td>
+<tr class="row-odd"><td><p>Scales</p></td>
 <td><p>fp8: dtype and element count as in section 5, on the GPU; bf16: none</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: <code class="docutils literal notranslate"><span class="pre">quant=...</span> <span class="pre">needs</span> <span class="pre">a_scale</span> <span class="pre">and</span> <span class="pre">b_scale</span></code>, <code class="docutils literal notranslate"><span class="pre">a_scale</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">torch.float32,</span> <span class="pre">got</span> <span class="pre">...</span></code>, <code class="docutils literal notranslate"><span class="pre">a_scale</span> <span class="pre">must</span> <span class="pre">have</span> <span class="pre">M</span> <span class="pre">elements,</span> <span class="pre">got</span> <span class="pre">...</span></code>; mxfp8: <code class="docutils literal notranslate"><span class="pre">a_scale</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">the</span> <span class="pre">flat</span> <span class="pre">buffer</span> <span class="pre">preshuffle_a_scale</span> <span class="pre">returns</span></code>; bf16: <code class="docutils literal notranslate"><span class="pre">quant='bf16'</span> <span class="pre">takes</span> <span class="pre">no</span> <span class="pre">scales</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p>Instance open</p></td>
+<tr class="row-even"><td><p>Instance open</p></td>
 <td><p>not closed</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">RuntimeError</span></code>: <code class="docutils literal notranslate"><span class="pre">this</span> <span class="pre">GemmA2AOp</span> <span class="pre">has</span> <span class="pre">been</span> <span class="pre">closed</span></code></p></td>
 </tr>
@@ -944,9 +954,10 @@ pytest<span class="w"> </span>tests/python/cco/test_gemm_a2a_op.py<span class="w
 </div>
 <p><code class="docutils literal notranslate"><span class="pre">test_gemm_a2a_op.py</span></code> needs 8 GPUs and FlyDSL, and skips without them. It runs
 <code class="docutils literal notranslate"><span class="pre">self_test()</span></code>; both modes in each quantisation at two M values, eager and
-through a CUDA graph (bf16 with a ragged shard and a partial row tile); on the
-fused path, even chunks with the <code class="docutils literal notranslate"><span class="pre">acq_rel</span></code> counter, the boundary schedule, a
-<code class="docutils literal notranslate"><span class="pre">chunks=</span></code> above 16 and bf16 in several chunks; the receive-reuse race (with
+through a CUDA graph (bf16 with a ragged shard and a partial row tile, on 8 and
+4 waves); on the fused path, even chunks with the <code class="docutils literal notranslate"><span class="pre">acq_rel</span></code> counter, the
+boundary schedule, a <code class="docutils literal notranslate"><span class="pre">chunks=</span></code> above 16 and bf16 in several chunks (on 8 and 4
+waves, and the boundary schedule on 4); the receive-reuse race (with
 <code class="docutils literal notranslate"><span class="pre">war_credit=False</span></code> as the negative control); and the constructor’s refusals.
 Each runs through <code class="docutils literal notranslate"><span class="pre">tests/python/cco/gemm_a2a_op_worker.py</span></code> under
 <code class="docutils literal notranslate"><span class="pre">torch.distributed.run</span></code>. CI runs both files from <code class="docutils literal notranslate"><span class="pre">/tmp</span></code> with absolute paths, so
@@ -960,8 +971,10 @@ operator’s tile rule (<code class="docutils literal notranslate"><span class="
 <code class="docutils literal notranslate"><span class="pre">--mode</span></code> is <code class="docutils literal notranslate"><span class="pre">gemm-only</span></code>, <code class="docutils literal notranslate"><span class="pre">gemm-staging</span></code>, <code class="docutils literal notranslate"><span class="pre">split-sdma</span></code>, <code class="docutils literal notranslate"><span class="pre">split-rccl</span></code>,
 <code class="docutils literal notranslate"><span class="pre">fused-sdma</span></code> or <code class="docutils literal notranslate"><span class="pre">gemm-to-window</span></code>; other flags include <code class="docutils literal notranslate"><span class="pre">--quant</span></code>,
 <code class="docutils literal notranslate"><span class="pre">--chunk-plan</span></code>, <code class="docutils literal notranslate"><span class="pre">--ctr-order</span></code>, <code class="docutils literal notranslate"><span class="pre">--timing</span> <span class="pre">{sync,b2b,stream}</span></code>, <code class="docutils literal notranslate"><span class="pre">--timeline</span> <span class="pre">PATH</span></code>
-and <code class="docutils literal notranslate"><span class="pre">--no-war-credit</span></code>. The transfer modes check what arrived from every source
-against a host reference; each run prints one <code class="docutils literal notranslate"><span class="pre">RESULT_JSON</span></code> line.
+and <code class="docutils literal notranslate"><span class="pre">--no-war-credit</span></code>; <code class="docutils literal notranslate"><span class="pre">--waves</span> <span class="pre">4</span></code> runs the 4-wave bf16 GEMM (<code class="docutils literal notranslate"><span class="pre">--quant</span> <span class="pre">bf16</span></code>;
+its tile, 256x256, is what <code class="docutils literal notranslate"><span class="pre">--block-m</span> <span class="pre">0</span></code> picks). The transfer modes check what
+arrived from every source against a host reference; each run prints one
+<code class="docutils literal notranslate"><span class="pre">RESULT_JSON</span></code> line.
 <code class="docutils literal notranslate"><span class="pre">sweep_inproc.py</span></code> runs a whole table in one process and skips rows its <code class="docutils literal notranslate"><span class="pre">--out</span></code>
 already holds, so a stopped sweep resumes.</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># one cell</span>
