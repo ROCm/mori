@@ -124,12 +124,9 @@ uintptr_t HeapVAManager::Allocate(size_t size, size_t alignment) {
       // Remove old end address mapping
       endAddrToStartAddr_.erase(block.startAddr + block.size);
 
-      // Insert waste block
-      blocks_[wasteBlock.startAddr] = wasteBlock;
+      // The free prefix keeps the old block's key, so shrink that entry in place.
+      it->second = wasteBlock;
       endAddrToStartAddr_[wasteBlock.startAddr + wasteBlock.size] = wasteBlock.startAddr;
-
-      // Remove the old block (iterator will be invalidated, but we don't use it anymore)
-      blocks_.erase(it);
 
       // Now allocate directly from the adjusted block
       // Case 1: Exact fit after adjustment

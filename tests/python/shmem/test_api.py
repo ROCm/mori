@@ -439,6 +439,43 @@ def _test_reregister_after_free(rank, world_size, port):
         assert _hip_last_error() == "hipSuccess"
 
 
+def _test_init_fails_on_every_pe(rank, world_size, port):
+    """With rank 0 short of fds, the VMM heap cannot allocate its internal sync buffer: init
+    fails on every PE, and a later init with the limit restored succeeds."""
+    import os
+    import resource
+
+    os.environ["MORI_SHMEM_MODE"] = "vmm_heap"
+    os.environ["MORI_SHMEM_HEAP_SIZE"] = str(256 << 20)
+    with TorchDistContext(rank=rank, world_size=world_size, master_port=port):
+        old = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if rank == 0:
+            # Below the 64-fd margin VMM allocation keeps, with room left for the rest of init.
+            lim = len(os.listdir("/proc/self/fd")) + 60
+            resource.setrlimit(resource.RLIMIT_NOFILE, (lim, lim))
+        ret = shmem.shmem_torch_process_group_init("default")
+        rets = [None] * world_size
+        torch.distributed.all_gather_object(rets, ret)
+        assert all(r != 0 for r in rets), f"init results {rets}"
+
+        restored = True
+        if rank == 0:
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, old)
+            except (ValueError, OSError):
+                restored = False  # raising the hard limit needs root
+        flags = [None] * world_size
+        torch.distributed.all_gather_object(flags, restored)
+        if not all(flags):
+            return
+        assert shmem.shmem_torch_process_group_init("default") == 0
+        ptr = shmem.shmem_malloc(1 << 20)
+        assert ptr != 0
+        shmem.shmem_barrier_all()
+        shmem.shmem_free(ptr)
+        shmem.shmem_finalize()
+
+
 @pytest.mark.parametrize("world_size", (2, 4, 8))
 def test_shmem_apis(world_size):
     """Test shmem APIs (init, malloc, barrier, stream barrier, buffer register)"""
@@ -502,6 +539,17 @@ def test_reregister_after_free(world_size):
     """Registering memory at a freed, deregistered buffer's address maps the new memory"""
     torch.multiprocessing.spawn(
         _test_reregister_after_free,
+        args=(world_size, get_free_port()),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("world_size", (2, 8))
+def test_init_fails_on_every_pe(world_size):
+    """A PE that cannot allocate the internal sync buffer fails init on every PE"""
+    torch.multiprocessing.spawn(
+        _test_init_fails_on_every_pe,
         args=(world_size, get_free_port()),
         nprocs=world_size,
         join=True,

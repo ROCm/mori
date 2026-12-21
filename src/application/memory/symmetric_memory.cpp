@@ -207,9 +207,11 @@ SymmMemObjPtr SymmMemManager::ExtMallocWithFlags(size_t size, unsigned int flags
   return obj;
 }
 
+// Collective: the memory is released only after every peer has closed its mapping of it.
 void SymmMemManager::Free(void* localPtr) {
-  HIP_RUNTIME_CHECK(hipFree(localPtr));
   DropPoolObj(localPtr);
+  bootNet.Barrier();
+  HIP_RUNTIME_CHECK(hipFree(localPtr));
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -337,6 +339,8 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
       bootNet.Allgather(&cpuMemObj->peerRkeys[rank], cpuMemObj->peerRkeys, sizeof(uint32_t));
       heapLkey_ = mr.lkey;
       heapRkeys_.assign(cpuMemObj->peerRkeys, cpuMemObj->peerRkeys + worldSize);
+      heapAddr_ = reinterpret_cast<uintptr_t>(localPtr);
+      heapBytes_ = size;
 
       const auto& allCtxs = context.GetAllRdmaDeviceContexts();
       int numNics = static_cast<int>(allCtxs.size());
@@ -355,10 +359,26 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
         }
       }
     } else {
-      cpuMemObj->lkey = heapLkey_;
-      if (!heapRkeys_.empty()) {
-        memcpy(cpuMemObj->peerRkeys, heapRkeys_.data(), worldSize * sizeof(uint32_t));
+      uintptr_t addr = reinterpret_cast<uintptr_t>(localPtr);
+      bool inHeap = heapBytes_ != 0 && addr >= heapAddr_ && addr + size <= heapAddr_ + heapBytes_;
+      if (inHeap) {
+        cpuMemObj->lkey = heapLkey_;
+        cpuMemObj->peerRkeys[rank] = heapRkeys_[rank];
+      } else {
+        // Memory outside the static heap needs its own region; over several NICs the proxy
+        // replaces the keys with the heap's per-NIC ones, so only one NIC can reach it.
+        if (context.GetAllRdmaDeviceContexts().size() > 1) {
+          MORI_APP_WARN(
+              "host proxy: buffer {:p} is outside the static heap, which is the only memory the "
+              "proxy reaches over several NICs",
+              localPtr);
+        }
+        application::RdmaMemoryRegion mr =
+            rdmaDeviceContext->RegisterRdmaMemoryRegionAuto(localPtr, size);
+        cpuMemObj->lkey = mr.lkey;
+        cpuMemObj->peerRkeys[rank] = mr.rkey;
       }
+      bootNet.Allgather(&cpuMemObj->peerRkeys[rank], cpuMemObj->peerRkeys, sizeof(uint32_t));
     }
   } else {
     // Native path — main's original code

@@ -96,6 +96,8 @@ class SymmMemManager {
   // redundant ibv_reg_mr + Allgather for each shmem_malloc.
   uint32_t heapLkey_{0};
   std::vector<uint32_t> heapRkeys_;
+  uintptr_t heapAddr_{0};  // the registered static heap
+  size_t heapBytes_{0};
 
   // Common Utilities
   SymmMemObjPtr Get(void* localPtr) const;

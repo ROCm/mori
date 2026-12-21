@@ -27,9 +27,8 @@
 // (MORI_DISABLE_P2P=1 for IBGDA, MORI_ENABLE_SDMA=1 for SDMA).
 //
 // Launch with mpirun, or without MPI (e.g. across nodes) with RANK, WORLD_SIZE, LOCAL_RANK,
-// MASTER_ADDR and MASTER_PORT set for each process. MORI_SHMEM_VMM_CHUNK_SIZE should match the
-// heap's chunk size so the transfers straddle chunk boundaries. Exit status is the failed-test
-// count.
+// MASTER_ADDR and MASTER_PORT set for each process. Heap mode, size and chunk size are read from
+// the library. Exit status is the failed-test count.
 #include <mpi.h>
 #include <strings.h>
 #include <sys/resource.h>
@@ -68,6 +67,8 @@ int gWs = 1;
 // finalizing shmem over an MPI bootstrap finalizes MPI.
 UniqueId gUids[3];
 size_t gChunk = 64ull << 20;
+bool gVmm = false;
+size_t gHeapBytes = 0;  // 0: isolation mode, no heap
 BootstrapNetwork* gBoot = nullptr;
 std::vector<std::string> gHosts;
 
@@ -84,6 +85,15 @@ __global__ void FillKernel(uint32_t* p, size_t words, int pe, size_t wordBase, u
     p[i] = Pattern(pe, wordBase + i, salt);
 }
 
+// SDMA completes per destination object; its per-PE quiet is a no-op.
+__device__ void QuietPut(SymmMemObjPtr dst, int pe) {
+  if (IsSdmaPeer(pe)) {
+    ShmemQuietThread(pe, dst);
+  } else {
+    ShmemQuietThread(pe);
+  }
+}
+
 // Block b puts to PE b: bytes from src+srcOff into dst+dstOff[me] on that PE.
 __global__ void PutAllKernel(SymmMemObjPtr dst, const size_t* dstOff, SymmMemObjPtr src,
                              size_t srcOff, size_t bytes, int me, int scope) {
@@ -91,20 +101,14 @@ __global__ void PutAllKernel(SymmMemObjPtr dst, const size_t* dstOff, SymmMemObj
   if (pe == me) return;
   size_t d = dstOff[me];
   if (scope == kThread) {
-    if (threadIdx.x == 0) {
-      ShmemPutMemNbiThread(dst, d, src, srcOff, bytes, pe);
-      ShmemQuietThread(pe);
-    }
+    if (threadIdx.x == 0) ShmemPutMemNbiThread(dst, d, src, srcOff, bytes, pe);
   } else if (scope == kWarp) {
-    if (threadIdx.x < warpSize) {
-      ShmemPutMemNbiWarp(dst, d, src, srcOff, bytes, pe);
-      if (threadIdx.x == 0) ShmemQuietThread(pe);
-    }
+    if (threadIdx.x < warpSize) ShmemPutMemNbiWarp(dst, d, src, srcOff, bytes, pe);
   } else {
     ShmemPutMemNbiBlock(dst, d, src, srcOff, bytes, pe);
-    __syncthreads();
-    if (threadIdx.x == 0) ShmemQuietThread(pe);
   }
+  __syncthreads();
+  if (threadIdx.x == 0) QuietPut(dst, pe);
 }
 
 // Block b gets from PE b: bytes at src+srcOff on that PE into local dst+dstOff[b].
@@ -147,6 +151,13 @@ __global__ void PtrP2pKernel(SymmMemObjPtr obj, size_t off, uint64_t* byObj, uin
     byObj[pe] = ShmemPtrP2p(obj, off, pe);
     byAddr[pe] = ShmemPtrP2p(reinterpret_cast<uint64_t>(obj->localPtr) + off, me, pe);
   }
+}
+
+// The heap the library set up: VMM chunk size (0 for a static heap) and heap bytes.
+__global__ void HeapInfoKernel(uint64_t* out) {
+  GpuStates* s = GetGlobalGpuStatesPtr();
+  out[0] = s->vmmChunkSizeShift ? 1ull << s->vmmChunkSizeShift : 0;
+  out[1] = s->heapEndAddr - s->heapBaseAddr;
 }
 
 // Writes this PE's pattern into slot `me` of every peer through the given P2P pointers.
@@ -294,8 +305,15 @@ void TestChunkCrossing() {
 // Two small allocations share a chunk; freeing one must leave the other mapped and registered.
 void TestSharedChunkFree(bool freeFirst) {
   const size_t sz = 1 << 20;
+  const std::string name = std::string("shared_chunk_free ") + (freeFirst ? "first" : "second");
   void* a = ShmemMalloc(sz);
   void* b = ShmemMalloc(sz);
+  if (a == nullptr || b == nullptr) {
+    Report(name + " alloc", 1);
+    if (a) ShmemFree(a);
+    if (b) ShmemFree(b);
+    return;
+  }
   void* keep = freeFirst ? b : a;
   void* drop = freeFirst ? a : b;
   const size_t bytes = 4096 + 12;
@@ -313,22 +331,34 @@ void TestSharedChunkFree(bool freeFirst) {
   ShmemFree(keep);
   // The chunk is gone now; a new allocation maps and registers it again.
   void* c = ShmemMalloc(sz);
-  for (bool get : {false, true})
-    bad += Exchange(get, ShmemQueryMemObjPtr(c), dstOff, ShmemQueryMemObjPtr(c), 0, bytes,
-                    gSdma && !get ? kWarp : kBlock, get ? 8 : 7);
-  ShmemFree(c);
-  Report(std::string("shared_chunk_free ") + (freeFirst ? "first" : "second"), bad);
+  if (c == nullptr) {
+    bad++;
+  } else {
+    for (bool get : {false, true})
+      bad += Exchange(get, ShmemQueryMemObjPtr(c), dstOff, ShmemQueryMemObjPtr(c), 0, bytes,
+                      gSdma && !get ? kWarp : kBlock, get ? 8 : 7);
+    ShmemFree(c);
+  }
+  Report(name, bad);
 }
 
 // A hipMalloc'd buffer registered with ShmemSymmetricRegister as source and destination.
 void TestRegisteredBuffer() {
-  const size_t regBytes = 8 << 20;
+  const size_t bytes = (256 << 10) + 4;
+  // Slot s ends at (s + 1) * (bytes + 4096); both buffers take the destination side.
+  const size_t regBytes = std::max<size_t>(8 << 20, gNpes * (bytes + 4096));
   void* reg = nullptr;
   HIP_RUNTIME_CHECK(hipMalloc(&reg, regBytes));
   SymmMemObjPtr regObj = ShmemSymmetricRegister(reg, regBytes);
   void* heap = ShmemMalloc(regBytes);
+  if (heap == nullptr || !regObj.IsValid()) {
+    Report("registered_buffer setup", 1);
+    if (heap) ShmemFree(heap);
+    if (regObj.IsValid()) ShmemSymmetricDeregister(reg, regBytes);
+    HIP_RUNTIME_CHECK(hipFree(reg));
+    return;
+  }
   SymmMemObjPtr heapObj = ShmemQueryMemObjPtr(heap);
-  const size_t bytes = (256 << 10) + 4;
   std::vector<size_t> dstOff(gNpes);
   for (int s = 0; s < gNpes; s++) dstOff[s] = 4096 + s * (bytes + 4096);
   for (bool get : {false, true}) {
@@ -349,6 +379,12 @@ void TestPtrP2p() {
   const size_t bytes = gNpes * slotWords * 4;
   void* small = ShmemMalloc(64);  // the next one starts mid-chunk
   void* buf = ShmemMalloc(bytes);
+  if (small == nullptr || buf == nullptr) {
+    Report("ptr_p2p alloc", 1);
+    if (buf) ShmemFree(buf);
+    if (small) ShmemFree(small);
+    return;
+  }
   SymmMemObjPtr obj = ShmemQueryMemObjPtr(buf);
   uint64_t* d = nullptr;
   HIP_RUNTIME_CHECK(hipMalloc(&d, 2 * gNpes * sizeof(uint64_t)));
@@ -361,23 +397,12 @@ void TestPtrP2p() {
   for (int pe = 0; pe < gNpes; pe++) {
     host[pe] = ShmemPtrP2p(reinterpret_cast<uint64_t>(buf), gMe, pe);
     if (pe == gMe) continue;
-    if (!SameHost(pe) && (byObj[pe] || byAddr[pe] || host[pe])) {
-      printf("  PE %d -> PE %d (other host): P2P pointers obj=0x%lx addr=0x%lx host=0x%lx\n", gMe,
-             pe, byObj[pe], byAddr[pe], host[pe]);
-      bad++;
-    }
-    if (SameHost(pe) && byObj[pe] != byAddr[pe]) {
-      printf("  PE %d -> PE %d: device obj 0x%lx != device addr 0x%lx\n", gMe, pe, byObj[pe],
-             byAddr[pe]);
-      bad++;
-    }
-    if (SameHost(pe) && !gP2pOff && (host[pe] == 0 || byObj[pe] == 0)) {
-      printf("  PE %d -> PE %d (same host): P2P pointer host=0x%lx device=0x%lx\n", gMe, pe,
-             host[pe], byObj[pe]);
-      bad++;
-    }
-    if (SameHost(pe) && host[pe] && host[pe] != byObj[pe]) {
-      printf("  PE %d -> PE %d: host 0x%lx != device 0x%lx\n", gMe, pe, host[pe], byObj[pe]);
+    // Host and device agree; only same-host peers off the NIC have a pointer (SDMA wins over
+    // MORI_DISABLE_P2P).
+    bool expect = SameHost(pe) && (gSdma || !gP2pOff);
+    if ((host[pe] != 0) != expect || host[pe] != byObj[pe] || byObj[pe] != byAddr[pe]) {
+      printf("  PE %d -> PE %d: P2P pointers host=0x%lx obj=0x%lx addr=0x%lx, want %s\n", gMe, pe,
+             host[pe], byObj[pe], byAddr[pe], expect ? "equal non-zero" : "zero");
       bad++;
     }
   }
@@ -416,6 +441,10 @@ void TestPtrP2p() {
 // over RDMA use separate counters: GPU atomics and NIC atomics are not atomic with each other.
 void TestAtomics() {
   void* buf = ShmemMalloc(gChunk + 4096);
+  if (buf == nullptr) {
+    Report("atomics alloc", 1);
+    return;
+  }
   SymmMemObjPtr obj = ShmemQueryMemObjPtr(buf);
   const size_t off = gChunk + 64;
   std::vector<int> group(gNpes);
@@ -461,8 +490,10 @@ void TestChurn() {
     if (live.size() < 3 || (live.size() < 12 && rng() % 3 != 0)) {
       size_t sz = sizes[rng() % sizes.size()];
       void* p = ShmemMalloc(sz);
-      if (p == nullptr) {
-        printf("  PE %d churn step %d: ShmemMalloc(%zu) failed\n", gMe, step, sz);
+      // Every PE leaves at the same step; a pointer only some PEs got is left to finalize.
+      if (SumAll(p == nullptr) > 0) {
+        printf("  PE %d churn step %d: ShmemMalloc(%zu) %s\n", gMe, step, sz,
+               p ? "failed on another PE" : "failed");
         bad++;
         break;
       }
@@ -481,10 +512,8 @@ void TestChurn() {
     for (bool get : {false, true})
       bad += Exchange(get, ShmemQueryMemObjPtr(p), dstOff, ShmemQueryMemObjPtr(p), 0, bytes,
                       step % 3 == 2 && gSdma && !get ? kWarp : step % 3, 40 + step);
-    if (bad) {
-      printf("  PE %d churn: failed at step %d (%zu live)\n", gMe, step, live.size());
-      break;
-    }
+    if (bad) printf("  PE %d churn: failed at step %d (%zu live)\n", gMe, step, live.size());
+    if (SumAll(bad > 0) > 0) break;
   }
   for (auto& [p, sz] : live) ShmemFree(p);
   Report("malloc_free_churn", bad);
@@ -501,24 +530,10 @@ void TestOversize() {
   Report("oversize_malloc", bad);
 }
 
-// "16G", "9000M", "65536": a size from the environment.
-size_t EnvSize(const char* name, size_t dflt) {
-  const char* v = getenv(name);
-  if (v == nullptr) return dflt;
-  char* end = nullptr;
-  size_t n = strtoull(v, &end, 10);
-  if (*end == 'G' || *end == 'g') n <<= 30;
-  if (*end == 'M' || *end == 'm') n <<= 20;
-  if (*end == 'K' || *end == 'k') n <<= 10;
-  return n;
-}
-
 // Three quarters of the heap in one allocation, with transfers at its far end. On the VMM heap
 // that maps hundreds of chunks from every P2P peer at once: more fds than a 1024 soft limit.
 void TestLargeAlloc() {
-  const char* mode = getenv("MORI_SHMEM_MODE");
-  bool vmm = mode != nullptr && strcmp(mode, "vmm_heap") == 0;
-  size_t size = EnvSize("MORI_SHMEM_HEAP_SIZE", vmm ? (16ull << 30) : (4ull << 30)) / 4 * 3;
+  size_t size = (gHeapBytes ? gHeapBytes : (4ull << 30)) / 4 * 3;
   void* p = ShmemMalloc(size);
   int bad = p == nullptr;
   if (p != nullptr) {
@@ -534,6 +549,10 @@ void TestLargeAlloc() {
 
 void TestSmallExchange(const std::string& name) {
   void* p = ShmemMalloc(1 << 20);
+  if (p == nullptr) {
+    Report(name + " alloc", 1);
+    return;
+  }
   std::vector<size_t> dstOff(gNpes);
   for (int s = 0; s < gNpes; s++) dstOff[s] = (512 << 10) + s * 8192;
   int bad = 0;
@@ -555,6 +574,15 @@ void Init(const UniqueId& uid) {
   }
   gMe = ShmemMyPe();
   gNpes = ShmemNPes();
+  uint64_t* d = nullptr;
+  uint64_t h[2];
+  HIP_RUNTIME_CHECK(hipMalloc(&d, sizeof(h)));
+  HeapInfoKernel<<<1, 1>>>(d);
+  HIP_RUNTIME_CHECK(hipMemcpy(h, d, sizeof(h), hipMemcpyDeviceToHost));
+  HIP_RUNTIME_CHECK(hipFree(d));
+  gVmm = h[0] != 0;
+  if (gVmm) gChunk = h[0];
+  gHeapBytes = h[1];
 }
 
 }  // namespace
@@ -589,11 +617,6 @@ int main(int argc, char* argv[]) {
   int ndev = 0;
   HIP_RUNTIME_CHECK(hipGetDeviceCount(&ndev));
   HIP_RUNTIME_CHECK(hipSetDevice(localRank % ndev));
-  gChunk = EnvSize("MORI_SHMEM_VMM_CHUNK_SIZE", gChunk);
-  // The heap uses a power of two of at least 64 MiB.
-  size_t pow2 = 64ull << 20;
-  while (pow2 < gChunk) pow2 <<= 1;
-  gChunk = pow2;
   const char* sdma = getenv("MORI_ENABLE_SDMA");
   auto enabled = [](const char* v) {
     return v && (atoi(v) != 0 || !strcasecmp(v, "on") || !strcasecmp(v, "true"));
@@ -617,8 +640,8 @@ int main(int argc, char* argv[]) {
   gBoot->Allgather(hostname, hosts.data(), 64);
   for (int pe = 0; pe < gNpes; pe++) gHosts.emplace_back(&hosts[64 * pe]);
   if (gMe == 0) {
-    printf("symm_heap_stress: %d PEs, mode=%s, chunk=%zu, P2P %s, SDMA %s\n", gNpes,
-           getenv("MORI_SHMEM_MODE") ? getenv("MORI_SHMEM_MODE") : "default", gChunk,
+    printf("symm_heap_stress: %d PEs, %s heap of %zu bytes, chunk=%zu, P2P %s, SDMA %s\n", gNpes,
+           gVmm ? "VMM" : (gHeapBytes ? "static" : "no (isolation)"), gHeapBytes, gChunk,
            gP2pOff ? "disabled" : "enabled", gSdma ? "on" : "off");
     fflush(stdout);
   }
@@ -629,10 +652,10 @@ int main(int argc, char* argv[]) {
   if (want("shared")) TestSharedChunkFree(true);
   if (want("shared")) TestSharedChunkFree(false);
   if (want("registered")) TestRegisteredBuffer();
-  if (want("ptr")) TestPtrP2p();
+  if (want("ptr") && gHeapBytes) TestPtrP2p();  // isolation: no heap to translate addresses in
   if (want("atomic")) TestAtomics();
   if (want("churn")) TestChurn();
-  if (want("oversize")) TestOversize();
+  if (want("oversize") && gHeapBytes) TestOversize();  // isolation: hipMalloc aborts
   if (want("large")) TestLargeAlloc();
   if (want("reinit")) {
     Barrier();

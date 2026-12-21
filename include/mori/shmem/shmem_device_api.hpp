@@ -39,6 +39,12 @@ inline __device__ bool IsSdmaPeer(int destPe) {
   return GetGlobalGpuStatesPtr()->transportTypes[destPe] == application::TransportType::SDMA;
 }
 
+// Peers reached through a NIC get no P2P pointer, as from the host ShmemPtrP2p.
+inline __device__ bool IsNicPeer(int destPe) {
+  application::TransportType t = GetGlobalGpuStatesPtr()->transportTypes[destPe];
+  return t == application::TransportType::RDMA || t == application::TransportType::PROXY;
+}
+
 #ifdef MORI_PROXY_ENABLED
 #define _PROXY_ELSE(func, ...)                                   \
   else if (transportType == application::TransportType::PROXY) { \
@@ -156,7 +162,7 @@ inline __device__ uint64_t ShmemPtrP2p(const uint64_t destPtr, const int myPe, i
   uintptr_t localAddrInt = static_cast<uintptr_t>(destPtr);
 
   if (localAddrInt < globalGpuStates->heapBaseAddr ||
-      localAddrInt >= globalGpuStates->heapEndAddr) {
+      localAddrInt >= globalGpuStates->heapEndAddr || IsNicPeer(destPe)) {
     return 0;
   }
 
@@ -181,6 +187,7 @@ inline __device__ uint64_t ShmemPtrP2p(const application::SymmMemObjPtr& memObjP
   if (myPe == destPe) {
     return reinterpret_cast<uintptr_t>(memObjPtr->localPtr) + offset;
   }
+  if (IsNicPeer(destPe)) return 0;
 
   // p2pPeerPtrs is 0 for peers without a P2P mapping
   uint64_t base = memObjPtr->p2pPeerPtrs[destPe];
