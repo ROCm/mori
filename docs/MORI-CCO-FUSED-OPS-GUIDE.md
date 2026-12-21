@@ -30,6 +30,13 @@ shape is refused). Its
 [README](https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_ar_decode/README.md)
 has the design and the measurements.
 
+On **gfx1250**, `GemmAllReduceGfx1250Op` (`mori.ops.gemm_ar_gfx1250`) is the GEMM +
+all-reduce for mxfp8 operands. It does not use the copy engines: the GEMM's
+epilogue stores each C tile straight into the window of the rank that reduces it,
+and one tail kernel reduces and all-gathers. How to call it and how it works are
+in its
+[README](https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_ar_gfx1250/README.md).
+
 This page covers what the seven have in common and the headline numbers. Each
 operator has its own page in this section, with how to call it and its
 measurements; its README, next to its code, has the full design, every

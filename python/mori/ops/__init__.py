@@ -30,11 +30,12 @@ from .local_expert_count import (
     launch_local_expert_count,
 )
 
-# dispatch_combine_v2, gemm_ar, gemm_a2a, a2a_gemm, gemm_ag, ag_gemm, mega_moe and
-# sdma_allgather (FlyDSL) require the optional `flydsl` dependency,
-# gemm_ar_decode requires aiter at call time, and dispatch_combine_kiwi requires
-# a BUILD_OPS_KIWI build, so they are imported lazily: `import mori.ops` stays
-# usable without them, and each submodule resolves on first access.
+# dispatch_combine_v2, gemm_ar, gemm_a2a, a2a_gemm, gemm_ag, ag_gemm, their gfx1250
+# packages, mega_moe and sdma_allgather (FlyDSL) require the optional `flydsl`
+# dependency, gemm_ar_decode requires aiter at call time, and
+# dispatch_combine_kiwi requires a BUILD_OPS_KIWI build, so they are imported
+# lazily: `import mori.ops` stays usable without them, and each submodule
+# resolves on first access.
 _LAZY_SUBMODULES = {
     "a2a_gemm",
     "ag_gemm",
@@ -44,6 +45,7 @@ _LAZY_SUBMODULES = {
     "gemm_ag",
     "gemm_ar",
     "gemm_ar_decode",
+    "gemm_ar_gfx1250",
     "mega_moe",
     "sdma_allgather",
 }
