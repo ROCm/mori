@@ -257,13 +257,43 @@ TEST_F(L1PeerRpcTest, ReleaseTimeoutDoesNotUnpinAndConfirmedRetryIsIdempotent) {
   CheckReadTimeout(ControlledPeer::Block::kReleaseRequest);
 }
 
+// A store that takes what it is given: the server over it writes its own
+// last copies, which is what Holds asks.
+class TakingStore final : public BackingStore {
+ public:
+  bool AddMemory(void*, uint64_t, int, std::string*, const ExternalMemory* = nullptr) override {
+    return true;
+  }
+  void RemoveMemory(void*) override {}
+  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+    return std::vector<bool>(blocks.size(), true);
+  }
+  std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
+    return std::vector<bool>(blocks.size(), false);
+  }
+  std::vector<bool> Contains(const std::string&, const std::vector<std::string>& keys) override {
+    return std::vector<bool>(keys.size(), false);
+  }
+};
+
 TEST_F(L1PeerRpcTest, HoldsAnswersPerKeyAndAnOwnerFromBeforeTheCallHoldsNothing) {
-  auto service = MakeL1PoolService(std::shared_ptr<PoolManager>(owner.get(), [](PoolManager*) {}));
+  auto writer = std::make_shared<PoolManager>(std::make_shared<RpcMemory>());
+  writer->SetBackingStore(std::make_shared<TakingStore>(), BackingStoreOptions{});
+  Attach(*writer, "source");
+  ASSERT_EQ(writer->Allocate("source", 1).slots, (std::vector<uint32_t>{0}));
+  ASSERT_TRUE(writer->Apply("source", {{OpKind::kPublish, 0, "a"}}).ok);
+  auto service = MakeL1PoolService(writer);
   PeerServer current(*service);
   const auto answer = current.peer->Holds("g", {"missing", "a"}, {16});
   ASSERT_TRUE(answer.status.ok) << answer.status.error;
   EXPECT_EQ(answer.held, (std::vector<bool>{false, true}));
   EXPECT_FALSE(current.peer->Holds("g", {"a"}, {17}).status.ok);  // another shape, as PeerProbe
+  // The asker's store generation travels with the question.
+  EXPECT_EQ(current.peer->Holds("g", {"a"}, {16}, "", 7).held, (std::vector<bool>{false}));
+  // A server with no store under its pools writes nothing: it holds nothing.
+  auto bare = MakeL1PoolService(std::shared_ptr<PoolManager>(owner.get(), [](PoolManager*) {}));
+  PeerServer unbacked(*bare);
+  EXPECT_EQ(unbacked.peer->Holds("g", {"a"}, {16}).held, (std::vector<bool>{false}));
   // ControlledPeer implements the service as it was before PeerHolds: the
   // call comes back UNIMPLEMENTED, and nothing counts as held.
   ControlledPeer old(owner.get());
