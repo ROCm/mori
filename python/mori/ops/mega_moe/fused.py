@@ -206,6 +206,7 @@ def compile_fused(
     land=None,
     stage1_only=False,
     tel_ring_mask=0,
+    route_lut_slots=0,
 ):
     """``g1`` / ``g2``: ``gemm1.BUILT[...]`` / ``gemm2.BUILT[...]`` of the lever-2 phase builds;
     ``combine``: the combine's kernel function (``kernel_of(MegaMoeOp._combine)``); ``l2`` = dict(state=,
@@ -221,6 +222,7 @@ def compile_fused(
     HB_OFF = hbar_b_off(num_cu)  # a scalar of the JIT key: handoff B's counters
     S1_ONLY = int(bool(stage1_only))
     TEL_MASK = int(tel_ring_mask)
+    RLUT_SLOTS = int(route_lut_slots)
     assert not (S1_ONLY and land), "stage1_only has no landing / combine stamps"
     # scalars (in the JIT key), not a tuple
     LAND_ON = int(land is not None)
@@ -273,6 +275,7 @@ def compile_fused(
     @flyc.kernel(name=f"mega_moe_fused_c{num_cu}" + ("_nohandoffb" if skip_handoff_b else "") + ("_land" if land else "")
                       + ("_s1only" if S1_ONLY else "")
                       + (f"_tel{TEL_MASK}" if TEL_MASK else "")
+                      + (f"_rl{RLUT_SLOTS}" if RLUT_SLOTS else "")
                       + ("" if rank is None else f"_r{rank}"),  # one dump per rank
                  known_block_size=[512, 1, 1])
     def fused(
@@ -295,6 +298,7 @@ def compile_fused(
         _ = S1_ONLY
         _ = L2_WORDS
         _ = TEL_MASK
+        _ = RLUT_SLOTS
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         alloc_ = fx.SharedAllocator()

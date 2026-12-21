@@ -463,7 +463,7 @@ class MegaMoeOp:
 
     # --- builds -------------------------------------------------------------------------------
 
-    def _g1_kwargs(self, sbm: int) -> dict:
+    def _g1_kwargs(self, sbm: int, route_lut_slots: int = 0) -> dict:
         kw = dict(
             model_dim=self.hidden, inter_dim=self.inter, expert_offset=self.rank * self.epr,
             sort_block_m=sbm, tile_n=_TILE_N, tile_k=256, num_waves=8, pipe_weights=True,
@@ -472,32 +472,33 @@ class MegaMoeOp:
             num_cu=self.num_cu, ready_first=True, device_arm=True,
             l2_state=self.l2_state.data_ptr(), l2_bmx=self.l2_bmx,
             tel_ring_mask=self._tel_ring_mask,
+            prep_route_lut_slots=route_lut_slots,
         )
         kw.update(_TILE_OPT)
         kw.update(_TILE_OPT_SBM[sbm])
         return kw
 
-    def _gemm1_args(self, x, ids, wts, w: MegaMoeWeights, kw):
+    def _gemm1_args(self, x, ids, wts, w: MegaMoeWeights, kw, route_lut=None):
         t, prep = self.tables, self.prep
         fuse = prep.fused_layout_args(t)
-        fuse["prepare"] = prep.fused_prepare_args(x, ids, wts)
+        fuse["prepare"] = prep.fused_prepare_args(x, ids, wts, route_lut=route_lut)
         return _gemm1.run_gemm1_sdma(
             t.out, self.window.view(torch.float8_e4m3fn), w.w1, w.w1_scale, t.tile_row_base,
             t.tile_input_base, t.sorted_expert_ids, t.num_valid, t.out_scale, prep.rowmap, t.nvm,
             None, prep=prep, fuse=fuse, collect=True, tel_buf=self._tel_buf, **kw,
         )
 
-    def _key(self, tokens: int) -> tuple[int, bool, bool]:
-        """The build a call of ``tokens`` uses: (rows per GEMM1 M tile, ``inv_pipe``, ``pad_skip``)."""
-        return self._sort_block_m(tokens), _inv_pipe_for(tokens), _pad_skip_for(tokens)
+    def _key(self, tokens: int, route_lut_slots: int = 0) -> tuple[int, bool, bool, int]:
+        """The build a call of ``tokens`` uses: (sbm, ``inv_pipe``, ``pad_skip``, ``route_lut_slots``)."""
+        return self._sort_block_m(tokens), _inv_pipe_for(tokens), _pad_skip_for(tokens), int(route_lut_slots)
 
-    def _build(self, key: tuple[int, bool, bool], x, ids, wts, w) -> _Build:
+    def _build(self, key: tuple[int, bool, bool, int], x, ids, wts, w, route_lut=None) -> _Build:
         b = self._builds.get(key)
         if b is not None:
             return b
-        sbm, inv_pipe, pad_skip = key
-        kw = self._g1_kwargs(sbm)
-        info1, _ = self._gemm1_args(x, ids, wts, w, kw)
+        sbm, inv_pipe, pad_skip, rlut_slots = key
+        kw = self._g1_kwargs(sbm, route_lut_slots=rlut_slots)
+        info1, _ = self._gemm1_args(x, ids, wts, w, kw, route_lut=route_lut)
         g2 = _gemm2.compile_gemm2_8wave_sdma(
             K=self.inter, N=self.hidden, experts=self.epr, topk=self.topk, npes=self.world_size,
             max_tok=self.max_tok, recv_cap=self.world_size * self.max_tok, SBM=sbm, rank=self.rank,
@@ -511,6 +512,7 @@ class MegaMoeOp:
             info1, info2, _fused.kernel_of(self._combine), num_cu=self.num_cu,
             l2=dict(state=self.l2_state.data_ptr(), words=self.l2_state.numel()), rank=self.rank,
             tel_ring_mask=self._tel_ring_mask,
+            route_lut_slots=rlut_slots,
         )
         b = self._builds[key] = _Build(launch, kw)
         return b
@@ -539,6 +541,7 @@ class MegaMoeOp:
 
     def __call__(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, *,
                  expert_weights: MegaMoeWeights | None = None, out: torch.Tensor | None = None,
+                 route_lut: torch.Tensor | None = None,
                  stream: torch.cuda.Stream | None = None) -> torch.Tensor:
         """``x`` bf16 ``[T, hidden]``, ``topk_weights`` fp32 ``[T, topk]`` and ``topk_ids`` int32
         ``[T, topk]`` (global expert ids; ``-1`` = no expert: the slot adds nothing, a token of only
@@ -572,8 +575,17 @@ class MegaMoeOp:
             if out.device != self.device:
                 raise ValueError(f"out must be on {self.device}, got {out.device}")
             out_view = out
-        b = self._build(self._key(tokens), x, topk_ids, topk_weights, w)
-        _, args1 = self._gemm1_args(x, topk_ids, topk_weights, w, b.g1_kwargs)
+        rlut_slots = 0
+        if route_lut is not None:
+            if route_lut.dtype != torch.int32 or route_lut.ndim != 2 or not route_lut.is_contiguous():
+                raise ValueError("route_lut must be a contiguous int32 [E_logical, slots] tensor")
+            if route_lut.device != self.device:
+                raise ValueError(f"route_lut must be on {self.device}, got {route_lut.device}")
+            rlut_slots = int(route_lut.shape[1])
+            if rlut_slots <= 0 or (rlut_slots & (rlut_slots - 1)):
+                raise ValueError(f"route_lut.shape[1] must be a power of two, got {rlut_slots}")
+        b = self._build(self._key(tokens, rlut_slots), x, topk_ids, topk_weights, w, route_lut=route_lut)
+        _, args1 = self._gemm1_args(x, topk_ids, topk_weights, w, b.g1_kwargs, route_lut=route_lut)
         out_ptr = self.out.data_ptr() if out is None else out.data_ptr()
         args2 = [
             self.tables.out.view(torch.uint8).view(-1), w.w2.view(-1), self.tables.out_scale,
@@ -595,7 +607,7 @@ class MegaMoeOp:
         sbm = _sort_block_m_for(tokens)
         return 128 if sbm == 64 and not self._sbm64 else sbm
 
-    def warmup(self, *, expert_weights: MegaMoeWeights | None = None) -> None:
+    def warmup(self, *, expert_weights: MegaMoeWeights | None = None, route_lut_slots: int = 0) -> None:
         """Compile every kernel variant a call of this instance can use (up to four, by token
         count), so that no call compiles while serving or inside a CUDA graph capture. Collective:
         it makes one call per variant, with every id ``-1`` (nothing routed), so every rank calls it
@@ -606,13 +618,18 @@ class MegaMoeOp:
         if w is None:
             raise ValueError("no weights: pass expert_weights= here or bind them at construction")
         first: dict[tuple, int] = {}
+        dummy_lut = (
+            torch.zeros((1, route_lut_slots), dtype=torch.int32, device=self.device)
+            if route_lut_slots > 0
+            else None
+        )
         for tokens in range(1, self.m_max + 1):
-            first.setdefault(self._key(tokens), tokens)
+            first.setdefault(self._key(tokens, route_lut_slots), tokens)
         for tokens in first.values():
             x = torch.zeros((tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
             ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
             wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)
-            self(x, wts, ids, expert_weights=w)
+            self(x, wts, ids, expert_weights=w, route_lut=dummy_lut)
         torch.cuda.synchronize(self.device)
 
     def stats(self, reset: bool = True) -> dict[str, int]:

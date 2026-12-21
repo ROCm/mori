@@ -242,6 +242,7 @@ def compile_gemm1_sdma(
     xcd_steal: int = 1, fin_off: bool = False, sa_pack: bool = False, a_dbuf: int = 0,
     epi_remat: int = 0, device_arm: bool = False, ph_addr: int = 0, l2_state: int = 0, l2_bmx: int = 0,
     short_rows: int = 0, mid_rows: int = 0, tel_ring_mask: int = 0,
+    prep_route_lut_slots: int = 0,
 ):
     # fmt: on
     """Persistent GEMM1, one workgroup per CU, flat (m tile, n tile) work item per step.
@@ -443,7 +444,7 @@ def compile_gemm1_sdma(
         prepare_phase, pcfg = make_prepare_phase(
             rank=gate_rank, arena=gate_arena, epr=gate_epr, quant_blocks=num_cu - 1,
             trace=prep_trace, split=prep_split, unroll=prep_unroll, prep_block=total_threads,
-            fused=True, no_plan=no_plan,
+            fused=True, no_plan=no_plan, route_lut_slots=prep_route_lut_slots,
         )
         if pcfg.nblocks != num_cu or pcfg.PB != total_threads:
             raise ValueError("the prepare's grid must be the GEMM1's grid")
@@ -524,7 +525,8 @@ def compile_gemm1_sdma(
                       + ("_ph" if ph_addr else "")
                       + ("_l2" if l2_state else "")
                       + (f"_sh{SHORT}" if SHORT else "") + (f"m{MID}" if MID else "")
-                      + (f"_tel{TEL_MASK}" if TEL_MASK else ""),
+                      + (f"_tel{TEL_MASK}" if TEL_MASK else "")
+                      + (f"_rl{prep_route_lut_slots}" if prep_route_lut_slots else ""),
                  known_block_size=[total_threads, 1, 1])
     def kernel(
         out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_w: fx.Tensor, tile_row_base: fx.Tensor,

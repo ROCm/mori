@@ -550,6 +550,7 @@ def make_prepare_phase(
     prep_block=PREP_BLOCK,
     fused=False,
     no_plan=False,
+    route_lut_slots=0,
 ):
     """The prepare as code a resident kernel can run: returns ``(prepare_phase, cfg)``.
     The fused GEMM1 (``gemm1``, ``fuse_prepare``) calls it at its front.
@@ -658,6 +659,11 @@ def make_prepare_phase(
     if npes > PW:
         raise ValueError(f"one comm wave per peer needs npes <= {PW} waves")
     NOPLAN = int(no_plan)
+    RLUT_SLOTS = int(route_lut_slots)
+    if RLUT_SLOTS < 0 or (RLUT_SLOTS and (RLUT_SLOTS & (RLUT_SLOTS - 1))):
+        raise ValueError(f"route_lut_slots must be 0 or a power of two, got {RLUT_SLOTS}")
+    if RLUT_SLOTS and trace:
+        raise ValueError("cannot enable prepare trace and route_lut_slots simultaneously")
     E = npes * epr
     NW = quant_blocks  # the blocks that own tokens (every worker)
     nblocks = quant_blocks + 1
@@ -747,6 +753,21 @@ def make_prepare_phase(
                             fx.Int64(a_sch) + fx.Int64(fx.Int32(a_xb) + tid) * fx.Int64(4), fx.Int32(0))
 
         trace_buf = ptr_buf_tensor(arg_trace, fx.Int64)
+        lut_buf = ptr_buf_tensor(arg_trace, fx.Int32)
+
+        def resolve_id(lid, tok):
+            if const_expr(RLUT_SLOTS > 0):
+                safe_lid = (lid >= fx.Int32(0)).select(lid, fx.Int32(0))
+                # Deterministic per-(token, rank) hash into [0, RLUT_SLOTS - 1];
+                # identical across plan (firsts), count, and write passes.
+                h = (
+                    (tok + fx.Int32(rank * 5)) * fx.Int32(1664525)
+                    + fx.Int32(1013904223)
+                ) >> fx.Int32(16)
+                slot = h & fx.Int32(RLUT_SLOTS - 1)
+                phys = lut_buf[safe_lid * fx.Int32(RLUT_SLOTS) + slot]
+                return (lid >= fx.Int32(0)).select(phys, lid)
+            return lid
 
         # fused: the value of ``qdone`` before anyone can have arrived (see ``make_prepare_phase``)
         q0 = fx.Int32(0)
@@ -801,7 +822,7 @@ def make_prepare_phase(
             ``epr`` if it has none there (an id of -1 counts for no rank)."""
             f = [fx.Int32(epr) for _ in range_constexpr(npes)]
             for j in range_constexpr(topk):
-                g = ids[t * fx.Int32(topk) + fx.Int32(j)]
+                g = resolve_id(ids[t * fx.Int32(topk) + fx.Int32(j)], t)
                 d = g // fx.Int32(epr)
                 local = g - d * fx.Int32(epr)
                 for dd in range_constexpr(npes):
@@ -1018,8 +1039,9 @@ def make_prepare_phase(
             fx.barrier()
             for r in range(r0, r_end, r_step):
                 r = fx.Int32(r)
-                i = tok_of(r // fx.Int32(topk)) * fx.Int32(topk) + r % fx.Int32(topk)
-                g = ids[i]
+                tok_ = tok_of(r // fx.Int32(topk))
+                i = tok_ * fx.Int32(topk) + r % fx.Int32(topk)
+                g = resolve_id(ids[i], tok_)
                 if g >= fx.Int32(0):
                     comm_ops.atomic_add_lds(
                         l_cnt + fx.Int64(g // fx.Int32(epr)) * fx.Int64(4), fx.Int32(1)
@@ -1045,8 +1067,9 @@ def make_prepare_phase(
             fx.barrier()
             for r in range(r0, r_end, r_step):
                 r = fx.Int32(r)
-                i = tok_of(r // fx.Int32(topk)) * fx.Int32(topk) + r % fx.Int32(topk)
-                g = ids[i]
+                tok_ = tok_of(r // fx.Int32(topk))
+                i = tok_ * fx.Int32(topk) + r % fx.Int32(topk)
+                g = resolve_id(ids[i], tok_)
                 if g >= fx.Int32(0):
                     dst = g // fx.Int32(epr)
                     e_local = g - dst * fx.Int32(epr)
@@ -2046,13 +2069,15 @@ class Stage1SdmaPrepare:
             ete=t.expert_tile_end.data_ptr(),
         )
 
-    def fused_prepare_args(self, x, ids, wts):
+    def fused_prepare_args(self, x, ids, wts, *, route_lut=None):
         """What the fused GEMM1 needs to run the prepare itself (``run_gemm1_sdma(fuse=...)``,
         under the key ``"prepare"``): the inputs and the prepare's state, as pointers.
         """
         tokens = int(x.shape[0])
         if tokens > self.max_tok:
             raise ValueError(f"tokens={tokens} > max_tok={self.max_tok}")
+        if route_lut is not None and self.trace:
+            raise ValueError("cannot pass route_lut when prepare trace is enabled")
         return dict(
             ids=ids.data_ptr(),
             x=x.data_ptr(),
@@ -2063,7 +2088,7 @@ class Stage1SdmaPrepare:
             cursor=self.cursor.data_ptr(),
             bar=self.bar.data_ptr(),
             wts=wts.data_ptr(),
-            trace=0,
+            trace=0 if route_lut is None else route_lut.data_ptr(),
             done=self.done.data_ptr(),
             qdone=self.qdone.data_ptr(),
             tokens=tokens,
