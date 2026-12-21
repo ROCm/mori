@@ -47,10 +47,11 @@ service UMBPL1Pool {
   // Explicit release after every submitted device read has drained. Reads
   // are never freed by a lease timeout; an unreachable reader retains pins.
   rpc ReleaseRead(ReleaseReadRequest) returns (StatusResponse);
-  // Which of the keys this server's pools hold readable now, one answer per
-  // key: PeerProbe's lookup without the prefix rule. Pins nothing and issues
-  // no epoch. A server that predates the call answers UNIMPLEMENTED, which
-  // the caller must read as "holds none".
+  // Which of the keys this server will write to the store itself when its
+  // last copy goes, one answer per key: PeerProbe's lookup without the prefix
+  // rule, for copies not yet stored on a server that writes at eviction. Pins
+  // nothing and issues no epoch. A server that predates the call answers
+  // UNIMPLEMENTED, which the caller must read as "holds none".
   rpc PeerHolds(PeerHoldsRequest) returns (PeerHoldsResponse);
 }
 
@@ -240,6 +241,9 @@ message PeerHoldsRequest {
   // As in PeerProbeRequest.
   repeated uint64 unit_bytes = 3 [packed = true];
   string layout = 4;
+  // The asker's store generation of the group (its key space in the store). A
+  // server in another one answers that it holds nothing.
+  uint64 generation = 5;
 }
 
 message PeerHoldsResponse {
@@ -336,10 +340,10 @@ message PoolStats {
   // ahead left unwritten because a peer said it holds their key, evictions of
   // a last copy dropped without a write on such an answer (not in
   // lost_slots), and the PeerHolds calls made for this pool and their keys.
-  uint64 peer_held_ahead_slots = 28;
-  uint64 peer_held_evictions = 29;
-  uint64 peer_holds_calls = 30;
-  uint64 peer_holds_keys = 31;
+  uint64 peer_held_ahead_slots = 40;
+  uint64 peer_held_evictions = 41;
+  uint64 peer_holds_calls = 42;
+  uint64 peer_holds_keys = 43;
 }
 
 message StatsResponse {

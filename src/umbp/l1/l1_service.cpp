@@ -173,7 +173,8 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
                          pb::PeerHoldsResponse* response) override {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
     std::vector<uint64_t> unit_bytes(request->unit_bytes().begin(), request->unit_bytes().end());
-    PeerHoldsResult result = manager_->Holds(request->group(), keys, unit_bytes, request->layout());
+    PeerHoldsResult result = manager_->Holds(request->group(), keys, unit_bytes, request->layout(),
+                                             request->generation());
     SetStatus(result.status, response);
     for (bool held : result.held) response->add_held(held);
     return grpc::Status::OK;
@@ -379,11 +380,12 @@ class L1Peer final : public PeerApi {
   // An owner that predates the call fails it (UNIMPLEMENTED), as an
   // unreachable one does: either way the caller is told nothing is held.
   PeerHoldsResult Holds(const std::string& group, const std::vector<std::string>& keys,
-                        const std::vector<uint64_t>& unit_bytes,
-                        const std::string& layout) override {
+                        const std::vector<uint64_t>& unit_bytes, const std::string& layout,
+                        uint64_t generation) override {
     pb::PeerHoldsRequest request;
     request.set_group(group);
     request.set_layout(layout);
+    request.set_generation(generation);
     for (const std::string& key : keys) request.add_keys(key);
     for (uint64_t bytes : unit_bytes) request.add_unit_bytes(bytes);
     pb::PeerHoldsResponse response;
