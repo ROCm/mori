@@ -26,7 +26,8 @@ ATOM's Expert on block-scaled weights), with ``routed.add_(shared)``.
 Every case runs ``mm_shared_check.py --part check`` (one torchrun): eager calls at the decode token counts and every
 GEMM1 K split, per-rank token counts with empty ranks and mixed splits, a late rank, back-to-back graph replays with
 fresh inputs, back-to-back calls with a late rank, the routed-only fallback with ``shared_dense``, a routed op with
-``shared_dense`` (its routed sum plus it), and the arguments the constructor and a call refuse.
+``shared_dense`` (its routed sum plus it), and the arguments the constructor and a call refuse. MiniMax M3's big path
+(m_max 4096): eager calls up to m_max, per-rank token counts with empty ranks, graph replays and a late rank.
 """
 
 from __future__ import annotations
@@ -46,7 +47,12 @@ WORKER = pathlib.Path(__file__).with_name("mm_shared_check.py")
 _gpus = kfd_settle.need_gpus
 
 
-def _check(world, net="m3"):
+def _check(
+    world,
+    net="m3",
+    cases="eager,uneven,late,graph,skew,fallback,rule,routed,reject",
+    m_max=512,
+):
     pytest.importorskip("aiter")
     out = kfd_settle.torchrun(
         WORKER,
@@ -55,7 +61,9 @@ def _check(world, net="m3"):
         "--net",
         net,
         "--cases",
-        "eager,uneven,late,graph,skew,fallback,rule,routed,reject",
+        cases,
+        "--m-max",
+        str(m_max),
         world=world,
         timeout=1800,
         cwd=REPO_ROOT,
@@ -65,8 +73,8 @@ def _check(world, net="m3"):
     assert done, out[-4000:]
     bad = [ln for ln in lines if " DIFF " in ln or " BAD " in ln]
     assert not bad and done[-1] == "CHECK_DONE bad_cases=0", "\n".join(bad or lines)
-    eager = [ln for ln in lines if ln.startswith("CHECK eager")]
-    assert len(eager) >= 14, lines
+    if "eager" in cases.split(","):
+        assert len([ln for ln in lines if ln.startswith("CHECK eager")]) >= 14, lines
     return lines
 
 
@@ -94,3 +102,17 @@ def test_dsv4_shared_mode_ep8_matches_the_dense_shared_expert(net):
 def test_dsv4_shared_mode_ep4_matches_the_dense_shared_expert(net):
     """DeepSeek V4.1 Flash and V4 Pro at EP4 (96 experts a rank)."""
     _check(4, net)
+
+
+@_gpus(8)
+def test_shared_big_path_ep8_matches_the_dense_shared_expert():
+    """MiniMax M3 big path (m_max 4096): routed + shared in the fused prefill launch, bit-identical at EP8."""
+    lines = _check(8, cases="big", m_max=4096)
+    assert len([ln for ln in lines if ln.startswith("CHECK big_eager")]) >= 6, lines
+
+
+@_gpus(4)
+def test_shared_big_path_ep4_matches_the_dense_shared_expert():
+    """MiniMax M3 big path at EP4."""
+    lines = _check(4, cases="big", m_max=4096)
+    assert len([ln for ln in lines if ln.startswith("CHECK big_eager")]) >= 6, lines

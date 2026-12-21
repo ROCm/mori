@@ -1207,7 +1207,7 @@ def main():
                     if dense == 3 or (sd and pre):
                         arms[-1].prep = model.sh_obj.prep
                     arms[-1].split = split
-                    if fused_sh and small_cap(op):
+                    if fused_sh and small_cap(op) and not getattr(op, "_sh_big", False):
                         arms[-1].t_max = min(mm_a, small_cap(op))
                     if small_cap(op):
                         log(rank, f"NOTE: {name}: small path cap {small_cap(op)}")

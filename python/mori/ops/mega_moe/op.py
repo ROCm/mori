@@ -33,6 +33,7 @@ return puts leave while GEMM2 still computes. See ``README.md``.
 from __future__ import annotations
 
 import functools
+import warnings
 from typing import NamedTuple
 
 import flydsl.compiler as flyc
@@ -49,6 +50,7 @@ from . import fused as _fused
 from . import gemm1 as _gemm1
 from . import gemm2 as _gemm2
 from . import lever2 as _lever2
+from . import shared_big as _shb
 from ._vendor.small import config as _scfg
 from ._vendor.tensor_shim import _run_compiled
 from .dispatch import Arena, Stage1SdmaPrepare, sched_lds_words
@@ -499,8 +501,9 @@ class MegaMoeOp:
         ``bf16(f32(routed) + f32(shared))``, routed and shared each rounded to bf16 first (the framework's
         ``routed.add_(shared)``). The shared expert gives the bits of AITER's dense path for the layout (MiniMax M3:
         1x32 scales, swigluoai; DeepSeek V4.1 Flash: 32x32 blocks, V4 Pro: 128x128 blocks and group-128 quants, the
-        clamped SiLU-mul). Needs ``swiglu_limit`` > 0 and every call on the small path (the small path on, ``m_max``
-        at most its capacity); otherwise ``ValueError``.
+        clamped SiLU-mul). Needs ``swiglu_limit`` > 0; MiniMax M3 runs it on the big path too (its tiles after GEMM2,
+        ``shared_big``), the other layouts need every call on the small path (the small path on, ``m_max`` at most its
+        capacity); otherwise ``ValueError``.
         ``comb_rows``: the format of the expert rows on their way back to the token's rank, ``"bf16"`` (default;
         each row ``bf16(f32(row) * f32(weight))``, summed in f32 in top-k slot order and rounded once: aiter's
         ``combine_wire="bf16"``; the small path sends bf16 rows on every rank) or ``"fp8"`` (1x32 MX fp8 with e8m0
@@ -605,10 +608,13 @@ class MegaMoeOp:
                 f"swiglu_limit > 0, got {self.swiglu_limit}"
             )
         self._sh_block = 1
+        # the shared expert on the big path too (MiniMax M3: 1x32 weights and x groups, swigluoai)
+        self._sh_big, self._sh_off, self._sh_warned = False, None, False
         if self.shared_inter:
             # the weight-scale grid of the layout's dense shared expert
             key = _scfg.SH_FORMAT[(world, epr, hidden, inter, topk)][0]
             self._sh_block = {v: k for k, v in _SH_GRID.items()}[key]
+            self._sh_big = _scfg.SH_FORMAT[(world, epr, hidden, inter, topk)] == ("1x32", 32) and act == "swigluoai"
         # Token indices are packed with ``log2(max_tok)`` bits; the windows hold at least 16 rows, and one
         # pass's tokens (a call of more runs as several passes, _call_passes)
         self.m_max = m_max
@@ -638,7 +644,7 @@ class MegaMoeOp:
         if self._small_cap:
             coh = _scfg.default_coh(self._small_cap, (world, epr, hidden, inter, topk))
         self._small_coh = coh
-        if self.shared_inter and not 0 < m_max <= self._small_cap:
+        if self.shared_inter and not self._sh_big and not 0 < m_max <= self._small_cap:
             raise ValueError(
                 f"shared_inter: the shared expert runs on the small path only; m_max={m_max} needs a small "
                 f"capacity >= m_max (small={self._small_cap})"
@@ -707,14 +713,14 @@ class MegaMoeOp:
             self._combine = build_combine(
                 layout=lay, rank=rank, hidden=hidden, topk=topk, quant=cq,
                 signal_mode="remote", p2p_fallback=True, opt=opt, fin_group=fin_group,
-                acq_pair=bool(self._fx & 32), ld_first=ldf,
+                acq_pair=bool(self._fx & 32), ld_first=ldf, shared_out=self._sh_big,
             )
             # a second combine for the calls with fewer tokens than combine blocks (the only ones where some block
             # owns no token), with its own counters (it zeroes them; the plain one counts modulo)
             self._combine_act = build_combine(
                 layout=lay, rank=rank, hidden=hidden, topk=topk, quant=cq,
                 signal_mode="remote", p2p_fallback=True, opt=opt, fin_group=fin_group,
-                acq_pair=bool(self._fx & 32), act_only=_COMB_ACT,
+                acq_pair=bool(self._fx & 32), act_only=_COMB_ACT, shared_out=self._sh_big,
             )
             self.combine_fin_act = torch.zeros_like(self.combine_fin)
             self._combine_ldf = None  # _LDF_CALL's combine (the plain one's counters)
@@ -723,7 +729,7 @@ class MegaMoeOp:
                 self._combine_ldf = build_combine(
                     layout=lay, rank=rank, hidden=hidden, topk=topk, quant=cq,
                     signal_mode="remote", p2p_fallback=True, opt=True, fin_group=fin_group,
-                    acq_pair=bool(self._fx & 32), ld_first=1,
+                    acq_pair=bool(self._fx & 32), ld_first=1, shared_out=self._sh_big,
                 )
             # GEMM2 in GEMM1's tail: per-row-tile ready counters, zeroed by every call.
             # GEMM2's row tiles are over the rows this rank RECEIVES (a token with several experts here is
@@ -732,6 +738,22 @@ class MegaMoeOp:
             self.l2_state = torch.zeros(_lever2.l2_words(self.l2_bmx), **i32)
             self.hbar = torch.zeros(_fused.hbar_words(self.num_cu), **i32)
             self.stamps = torch.zeros(self.num_cu * _fused.STAMP_W, dtype=torch.int64, device=self.device)
+            self._shp = None
+            if self._sh_big:
+                # the big path's shared expert: x's and the activation's MXFP8 rows, counters, per-WG call scalars
+                rows, u8 = _shb.sh_rows(self.max_tok), dict(dtype=torch.uint8, device=self.device)
+                self.sh_xq = torch.empty(rows * hidden, **u8)
+                self.sh_xs = torch.empty(rows * hidden // 32, **u8)
+                self.sh_aq = torch.empty(rows * inter, **u8)
+                self.sh_as = torch.empty(rows * inter // 32, **u8)
+                self.sh_state = torch.zeros(_shb.sh_state_words(self.max_tok), **i32)
+                self.sh_ctx = torch.zeros(self.num_cu * _shb.CTX_W, dtype=torch.int64, device=self.device)
+                self._shp = _shb.make_shared_phase(
+                    hidden=hidden, inter=inter, swiglu_limit=self.swiglu_limit, swiglu_alpha=self.swiglu_alpha,
+                    max_tok=self.max_tok, state=self.sh_state.data_ptr(), ctx=self.sh_ctx.data_ptr(),
+                    xq=self.sh_xq.data_ptr(), xs=self.sh_xs.data_ptr(), aq=self.sh_aq.data_ptr(),
+                    a_s=self.sh_as.data_ptr(),
+                )
             # every rank must pass the same small / comb_rows / shared_inter: checked through comb_inp's first words
             # (restored: the FP8 combine's P2P branch loads row 0 for the slots it masks, times 0) so a mismatch
             # raises on every rank instead of hanging
@@ -981,6 +1003,7 @@ class MegaMoeOp:
             + ("_cb16" if self._b16 else "")
             + (f"_ct{ct[0]}" if ct[0] != _CHUNK_TILES else "")
             + ("" if ct[1] == _CHUNK_GRP else "_cg" + "x".join(map(str, ct[1]))) + ("_cl" if ldc else "") + self._disp_tag,
+            shared=self._shp,
         )
         b = self._builds[key] = _Build(launch, kw)
         return b
@@ -1039,10 +1062,13 @@ class MegaMoeOp:
 
         - Routed op: the output is the routed sum plus ``shared_dense(x)`` on every path (small, big, several
           passes: called once on all of ``x``), bit for bit what the caller gets adding it after the call.
-        - Shared-expert op (``shared_inter``), small path only: a rank whose ``T`` rows take dense kernels the fused
+        - Shared-expert op (``shared_inter``), small path: a rank whose ``T`` rows take dense kernels the fused
           tiles do not reproduce, or whose ``T`` is in config SH_DENSE_TOKENS, runs the
           routed-only kernel and adds ``shared_dense(x)`` (bit for bit the dense path); without it that rank fuses
-          (at K split 1 where the rows are not reproduced, with a warning)."""
+          (at K split 1 where the rows are not reproduced, with a warning).
+        - Shared-expert op, big path (MiniMax M3): a rank whose ``T`` rows take a split-K dense GEMM1 writes
+          ``shared_dense(x)`` to the output first and launches without its shared rows (the combine adds the routed
+          sum to them); without it that rank fuses at K split 1, with a warning."""
         if self.prep is None:
             raise RuntimeError("this MegaMoeOp has been closed")
         if torch.cuda.current_device() != self.device.index:
@@ -1069,15 +1095,24 @@ class MegaMoeOp:
         st = torch.cuda.current_stream(self.device) if stream is None else stream
         # a routed op adds shared_dense on every path; a shared-expert op only where it runs routed-only
         add = None if self.shared_inter else shared_dense
+        # a pass of a call: the call decided (True: its rows hold shared_dense already)
+        sh_off = bool(self._sh_off)
+        big = not (self._small is not None and small_selected(self._small_cap, self.m_max, max_tokens))
+        if self._sh_big and tokens and self._sh_off is None and big:
+            sh_off = self._sh_dense_first(out_view, x, tokens, shared_dense, st)
         if hint > self.max_tok:
-            self._call_passes(x, topk_weights, topk_ids, w, out_view, st, hint)
+            self._sh_off = sh_off
+            try:
+                self._call_passes(x, topk_weights, topk_ids, w, out_view, st, hint)
+            finally:
+                self._sh_off = None
             return self._add_dense(out_view, x, add, st)
         if self._small is not None and small_selected(self._small_cap, self.m_max, max_tokens):
             # shared-expert op: a rank whose rows run routed-only (dense_rows) adds shared_dense
             ro = shared_dense is not None and self._small.dense_rows(tokens)
             self._small(x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st, routed_only=ro)
             return self._add_dense(out_view, x, shared_dense if ro else add, st)
-        if self.shared_inter:
+        if self.shared_inter and not self._sh_big:
             raise ValueError("shared_inter: the shared expert runs on the small path only (max_tokens > m_max?)")
         key = self._key(tokens, max_tokens)
         self.prep.no_plan = key[3]  # read by the GEMM1 build / arguments below
@@ -1088,11 +1123,34 @@ class MegaMoeOp:
             self.tables.out.view(torch.uint8).view(-1), w.w2.view(-1), self.tables.out_scale,
             w.w2_scale.view(-1), fx.Int64(self.p2p_comb.data_ptr()), fx.Int64(self._tabs[key[7]].data_ptr()),
         ]
+        # the shared expert's weights (0: a routed-only op, or this rank's rows hold shared_dense)
+        sw = w.shared if self._sh_big and not sh_off else None
+        shw = [fx.Int64(t.data_ptr() if sw is not None else 0) for t in (sw[:4] if sw is not None else range(4))]
         _run_compiled(
-            b.fused, *args1, *args2, fx.Int64(self.hbar.data_ptr()), fx.Int64(out_ptr | tokens << 48),
+            b.fused, *args1, *args2, fx.Int64(self.hbar.data_ptr()), fx.Int64(out_ptr | tokens << 48), *shw,
             fx.Stream(st.cuda_stream),
         )
         return self._add_dense(out_view, x, add, st)
+
+    def _sh_dense_first(self, out_view, x, tokens, shared_dense, st) -> bool:
+        """Big path, shared expert: whether ``shared_dense(x)`` goes to ``out_view`` before the launch (the dense
+        GEMM1 of ``tokens`` rows is split-K: its bits are not the tiles'); without it, warns once and fuses."""
+        from ._vendor.small.shared_expert import shared_split
+
+        ks = shared_split(tokens, self.hidden, self.shared_inter, "1x32")
+        if ks in (None, 1):
+            return False
+        if shared_dense is None:
+            if not self._sh_warned:
+                self._sh_warned = True
+                warnings.warn(
+                    f"MegaMoeOp: the dense shared expert runs {tokens} rows at GEMM1 K split {ks}; the big path "
+                    "fuses them at split 1 (pass shared_dense= for its bits)"
+                )
+            return False
+        with torch.cuda.stream(st):
+            out_view.copy_(shared_dense(x))
+        return True
 
     def _add_dense(self, out_view, x, shared_dense, st) -> torch.Tensor:
         """``out_view.add_(shared_dense(x))`` on stream ``st`` when given (not at ``T = 0``)."""

@@ -271,6 +271,7 @@ def build_combine(
     acq_pair=False,
     act_only=False,
     ld_first=0,
+    shared_out=False,
 ):
     """The combine: finish the transfer and reduce (traced into the one-launch kernel as its last phase,
     ``fused.kernel_of``).
@@ -292,6 +293,8 @@ def build_combine(
     at the end with write-through stores, so no inv line is dirty in L2 and no per-block release is
     needed before the counter atomic; the last block computes the peers' done addresses once and
     stores them relaxed after its one system release.
+    ``shared_out``: the output already holds the shared expert's bf16 rows (written before handoff B); the combine
+    stores ``bf16(f32(bf16(routed)) + f32(shared))``.
     """
     import mori.cco.device.flydsl as cco
 
@@ -328,11 +331,12 @@ def build_combine(
     units = hidden // 8
     chunks = (units + BLOCK - 1) // BLOCK
     row_bytes = layout.row_bytes
+    SH_OUT = int(bool(shared_out))
 
     # fmt: off
     @flyc.kernel(name=f"mega_combine_p{npes}_s{layout.send_rows}r{layout.recv_rows}_h{hidden}_k{topk}_{quant}_{signal_mode}"
                  f"_f{int(p2p_fallback)}_r{rank}{'_p6s' if P6S else ''}{f'_fg{FING}' if FING else ''}{'_ap' if ACQP else ''}"
-                 f"{f'_act{ACT}' if ACT else ''}{f'_ldf{LDF}' if LDF else ''}",
+                 f"{f'_act{ACT}' if ACT else ''}{f'_ldf{LDF}' if LDF else ''}{'_sh' if SH_OUT else ''}",
                  known_block_size=[BLOCK, 1, 1])
     def combine(win: fx.Int64, arg_inv: fx.Int64, arg_out: fx.Int64, arg_comb_inp: fx.Int64,
         arg_fin: fx.Int64, arg_dev_comm: fx.Int64,
@@ -342,6 +346,7 @@ def build_combine(
         _ = ACQP
         _ = ACT
         _ = LDF
+        _ = SH_OUT
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         w = cco.Window(win)
@@ -420,6 +425,16 @@ def build_combine(
                 c_rows = ptr_buf_tensor(_uniform_i64(arg_comb_inp), fx.Int32, unit_elems=4)
         out = ptr_buf_tensor(arg_out, fx.BFloat16, unit_elems=8)
         v2f32 = T.vec(2, T.f32)
+        sh_rows = None
+        if const_expr(SH_OUT):
+            sh_rows = ptr_buf_tensor(arg_out, fx.Int32, unit_elems=4)
+
+        def fin(acc, tok, u):
+            """Out unit ``u`` of ``tok``: the routed sum in bf16, plus the shared row already there (``shared_out``)."""
+            if const_expr(SH_OUT):
+                sw = fx.Vector(buf_copy_load(sh_rows, tok * fx.Int32(units) + u, fx.Int32, unit_elems=4))
+                return (acc.to(fx.BFloat16).to(fx.Float32) + sw.bitcast(fx.BFloat16).to(fx.Float32)).to(fx.BFloat16)
+            return acc.to(fx.BFloat16)
 
         def b16_load(rows_t, row, u):
             """Unit ``u`` of bf16 row ``row`` as 4 i32."""
@@ -532,18 +547,18 @@ def build_combine(
                                 keep = direct[k].select(fx.Float32(1.0), fx.Float32(0.0))
                                 acc = acc + pvals * (pscale * keep)
                     if const_expr(FULL):
-                        buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16, unit_elems=8)
+                        buf_copy_store(out, tok * fx.Int32(units) + u, fin(acc, tok, u), fx.BFloat16, unit_elems=8)
                     else:
                         if u < fx.Int32(units):
-                            buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16,
+                            buf_copy_store(out, tok * fx.Int32(units) + u, fin(acc, tok, u), fx.BFloat16,
                                            unit_elems=8)
 
             def b16_store(tok, u, acc):
                 if const_expr(FULL):
-                    buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16, unit_elems=8)
+                    buf_copy_store(out, tok * fx.Int32(units) + u, fin(acc, tok, u), fx.BFloat16, unit_elems=8)
                 else:
                     if u < fx.Int32(units):
-                        buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16,
+                        buf_copy_store(out, tok * fx.Int32(units) + u, fin(acc, tok, u), fx.BFloat16,
                                        unit_elems=8)
 
             def tok_finish_b16(tok, sl, per_chunks):
@@ -603,15 +618,15 @@ def build_combine(
                             if const_expr(p2p_fallback):
                                 if bany:
                                     acc = b16_sum(slots, words, tok, u, bdir)
-                                    buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16),
+                                    buf_copy_store(out, tok * fx.Int32(units) + u, fin(acc, tok, u),
                                                    fx.BFloat16, unit_elems=8)
                                 else:
                                     acc = b16_sum(slots, words, tok, u)
-                                    buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16),
+                                    buf_copy_store(out, tok * fx.Int32(units) + u, fin(acc, tok, u),
                                                    fx.BFloat16, unit_elems=8)
                             else:
                                 acc = b16_sum(slots, words, tok, u)
-                                buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16,
+                                buf_copy_store(out, tok * fx.Int32(units) + u, fin(acc, tok, u), fx.BFloat16,
                                                unit_elems=8)
                     else:
                         if u < fx.Int32(units):
@@ -638,7 +653,7 @@ def build_combine(
                                         keep = direct[k].select(fx.Float32(1.0), fx.Float32(0.0))
                                         acc = acc + pvals * (pscale * keep)
                             buf_copy_store(
-                                out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16, unit_elems=8
+                                out, tok * fx.Int32(units) + u, fin(acc, tok, u), fx.BFloat16, unit_elems=8
                             )
                 if const_expr(not P6S):
                     # Every thread has the slots in registers; only then may they be reset.

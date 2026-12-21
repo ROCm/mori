@@ -29,15 +29,17 @@ aiter's license notice and its source.
 
 | Model | EP | `experts` (a rank) | `hidden`, `inter`, `topk` | Activation | Decode (small path) | Fused shared expert | Prefill (big path): tokens a rank per pass |
 |---|---|---|---|---|---|---|---|
-| MiniMax M3 | 8 | 128 (16) | 6144, 3072, 4 | `swigluoai`, alpha 1.702, limit 7 | yes | yes (MXFP8, 1x32 scales) | 16384 |
-| MiniMax M3 | 4 | 128 (32) | 6144, 3072, 4 | `swigluoai`, alpha 1.702, limit 7 | yes | yes (MXFP8, 1x32 scales) | 16384 (32768 with `comb_rows="fp8"`) |
+| MiniMax M3 | 8 | 128 (16) | 6144, 3072, 4 | `swigluoai`, alpha 1.702, limit 7 | yes | yes (MXFP8, 1x32 scales), prefill too | 16384 |
+| MiniMax M3 | 4 | 128 (32) | 6144, 3072, 4 | `swigluoai`, alpha 1.702, limit 7 | yes | yes (MXFP8, 1x32 scales), prefill too | 16384 (32768 with `comb_rows="fp8"`) |
 | DeepSeek V4.1 Flash | 8 | 384 (48) | 5120, 2304, 6 | `silu`, limit 10 | yes | yes (FP8, 32x32 block scales) | 8192 (16384 with `comb_rows="fp8"`) |
 | DeepSeek V4.1 Flash | 4 | 384 (96) | 5120, 2304, 6 | `silu`, limit 10 | yes | yes (FP8, 32x32 block scales) | 8192 (32768 with `comb_rows="fp8"`) |
 | DeepSeek V4 Pro | 8 | 384 (48) | 7168, 3072, 6 | `silu`, limit 10 | yes | yes (FP8, 128x128 block scales) | 8192 |
 | DeepSeek V4 Pro | 4 | 384 (96) | 7168, 3072, 6 | `silu`, limit 10 | yes | yes (FP8, 128x128 block scales) | 8192 (16384 with `comb_rows="fp8"`) |
 
-- Prefill is routed only. For a big-path call the shared expert is the
-  framework's: pass it as `shared_dense=` or add it to the output yourself.
+- Prefill: MiniMax M3 computes the shared expert in the big-path launch too
+  (`shared_inter=`). On the DeepSeek V4 layouts a big-path call is routed
+  only: pass the shared expert as `shared_dense=` or add it to the output
+  yourself.
 - A call larger than one pass runs as several passes inside the call, up to
   `m_max` 32768.
 - **Other shapes** (another model, or EPLB / redundant experts that change the
@@ -115,7 +117,7 @@ arguments on every rank (ranks that differ in `small`, `comb_rows`,
 | `swiglu_limit` | `None` | `L > 0`: `g = min(gate, L)`, `u = clamp(up, -L, L)` before the activation; `None`: no clamp. Compiled into the kernels |
 | `send_slack` | 4.0 | big path: the return send buffer holds this many times `m_max * topk` rows; rows past it take a slower CU-store path |
 | `small` | `None` | small-path capacity per rank. `None`: 256 if `m_max <= 256`, 512 if `m_max <= 512`, on a supported instance; else off. `0`: off. `256` / `512`: on at any `m_max`, `ValueError` if unsupported |
-| `shared_inter` | `None` | `inter`: every call also computes the layer's shared expert (small path only, six layouts) |
+| `shared_inter` | `None` | `inter`: every call also computes the layer's shared expert (six layouts; MiniMax M3 on both paths, DeepSeek V4 on the small path only) |
 | `comb_rows` | `"bf16"` | the expert rows on their way back: `"bf16"`, or `"fp8"` (1x32 MX fp8, half the bytes) |
 
 A supported instance for the small path: gfx950 with 256 CUs, a layout from
@@ -176,9 +178,18 @@ a `swiglu_limit`. An explicit `small=` accepts the layout's activation or
   V4 Pro 3072) computes the shared expert in the decode launch, with the
   routed experts' activation and limit, and returns
   `bf16(f32(routed) + f32(shared))`, routed and shared each rounded to bf16
-  first: the framework's `routed.add_(shared)`. It needs the small path on
-  every call (`m_max` at most the small capacity), a `swiglu_limit > 0`, and
-  `shared_inter == inter`.
+  first: the framework's `routed.add_(shared)`. It needs a `swiglu_limit > 0`
+  and `shared_inter == inter`; on DeepSeek V4 also the small path on every
+  call (`m_max` at most the small capacity).
+- MiniMax M3 (EP8, EP4) also computes it on the big path, so one instance
+  serves prefill and decode. After its GEMM2 items each workgroup takes the
+  shared expert's tiles: x to MXFP8, GEMM1 with swigluoai and the MXFP8 quant,
+  and GEMM2 into the output; the combine adds the routed sum to those rows.
+  Its GEMMs accumulate K in one pass, the dense GEMMs' order at every row
+  count except where aiter's tuned GEMM1 splits K (T 33-64 and 177-192 with
+  the tuned tables tested): such a rank writes `shared_dense(x)` to the
+  output first and runs without its shared rows; without `shared_dense` it
+  fuses in one pass and warns once.
 - The shared GEMM1 uses the K split of aiter's tuned dense MXFP8 GEMM for the
   rank's row count when aiter is importable, so the result matches the dense
   shared expert bit for bit; without aiter it uses split 1. A rank whose row
@@ -187,9 +198,9 @@ a `swiglu_limit`. An explicit `small=` accepts the layout's activation or
   routed-only kernel and adds `shared_dense(x)`. Without `shared_dense` such
   a rank fuses; where the tiles do not reproduce the dense kernels it fuses at
   split 1 and warns once.
-- For prefill, use a second, routed-only instance for the large calls, pick
-  the instance per call by `max_tokens` (the same on every rank), and size the
-  communicator for both:
+- DeepSeek V4: for prefill, use a second, routed-only instance for the large
+  calls, pick the instance per call by `max_tokens` (the same on every rank),
+  and size the communicator for both:
 
 ```python
 from mori.ops.mega_moe import preshuffle_shared_weights
@@ -232,7 +243,9 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
   two, three with the small path) plus its two device communicators and the
   VMM rounding. Pass the constructor's `small`, `comb_rows` and `send_slack`,
   and add the needs of every other operator on the communicator. The fused
-  shared expert's buffers are ordinary device memory, outside the windows.
+  shared expert's buffers are ordinary device memory, outside the windows; on
+  the big path (MiniMax M3) they hold one pass of x and of the activation in
+  MXFP8, about 150 MiB at 16384 tokens a pass.
 - The op creates two device communicators that ask for one SDMA queue per
   peer. A communicator's queue count is fixed by the first device communicator
   that asks for queues, so create an operator that needs more queues on the
@@ -281,8 +294,10 @@ tables from the counts the senders published, with no host round trip.
 row tile. (5) A workgroup with no GEMM1 tile left takes GEMM2 items, each
 waiting only for its own row tile; workgroup 0 puts the weighted rows back to
 the token owners, a chunk of sort tiles once all its items have stored (rows
-past the send buffer are stored by the CUs). (6) After
-one grid barrier, the combine sums each token's rows.
+past the send buffer are stored by the CUs). With the shared expert (MiniMax
+M3), a workgroup with no GEMM2 item left takes the shared expert's tiles from
+per-XCD queues, its XCD's first. (6) After one grid barrier, the combine sums
+each token's rows (plus the shared row).
 
 Tile sizes, GEMM2 items, the layout and the combine are chosen per call from
 this rank's token count (on some layouts also `max_tokens`); each choice is a
@@ -338,7 +353,8 @@ pytest tests/python/cco/test_mega_moe_shared.py         # 8 and 4 GPUs; needs Tr
 - `test_mega_moe_shared.py`: `shared_inter=` on all six layouts, bit for bit
   against the routed-only op plus ATOM's dense shared expert
   (`routed.add_(shared)`), eager and in graphs, with uneven, empty and late
-  ranks and the routed-only fallback.
+  ranks and the routed-only fallback; MiniMax M3's big path (`m_max` 4096)
+  from 1 token to `m_max`, with `shared_dense` at the split-K row counts.
 - `mm_soak.py` (needs aiter and Triton) drives a routed and a shared-expert
   MiniMax M3 instance as a serving framework does, with graphs, eager calls,
   prefill and late ranks: `torchrun --standalone --nproc_per_node 8 tests/python/cco/mm_soak.py`.
@@ -398,6 +414,23 @@ Prefill (big path, `m_max` 16384), BF16 rows against aiter's staged route
 | DeepSeek V4 Pro EP4 | 1027 / 1375 | 2279 / 3846 | 8534 / 14253 | 0.59-0.78 | 0.59-0.79 |
 | MiniMax M3 EP8 | 412 / 488 | 1023 / 1592 | 3576 / 5939 | 0.60-0.98 | 0.60-0.98 |
 | MiniMax M3 EP4 | 540 / 696 | 1414 / 2176 | 5192 / 8111 | 0.64-0.85 | 0.63-0.85 |
+
+Prefill with the fused shared expert (MiniMax M3, `shared_inter=3072`, BF16
+rows): the fused op's time over the routed-only op plus ATOM's dense shared
+expert, and over aiter's staged route plus the same dense shared expert:
+
+| T | EP8: / mori + dense | EP8: / aiter + dense | EP4: / mori + dense | EP4: / aiter + dense |
+|---|---|---|---|---|
+| 513 | 0.85 | 0.79 | 0.84 | 0.70 |
+| 768 | 0.88 | 0.76 | 0.85 | 0.67 |
+| 1024 | 0.87 | 0.74 | 0.87 | 0.67 |
+| 2048 | 0.86 | 0.65 | 0.85 | 0.56 |
+| 4096 | 0.95 | 0.66 | 0.84 | 0.56 |
+| 8192 | 0.98 | 0.65 | 0.85 | 0.55 |
+| 16384 | 0.99 | 0.65 | 0.84 | 0.56 |
+
+At T 16384: EP8 4451 us fused, 4491 us routed + dense, 6899 us aiter + dense;
+EP4 5026, 5937 and 9052 us. Cold: within 0.01 of these.
 
 `comb_rows="fp8"` against aiter's large-input kernel (fp8 rows, its default
 `combine_wire="auto"`), on the layouts where aiter has that kernel, built for the

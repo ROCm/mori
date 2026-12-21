@@ -13,7 +13,8 @@ outputs. A call runs on one of two paths:
 - the **small path** (decode, up to 256 or 512 tokens a rank), aiter's
   MegaMoE small-input kernel with per-layout settings, for MiniMax M3,
   DeepSeek V4.1 Flash and DeepSeek V4 Pro at EP8 and EP4. It can also compute
-  the layer's shared expert in the same launch.
+  the layer's shared expert in the same launch; for MiniMax M3 the big path
+  can too.
 
 Unlike the GEMM + collective operators, this one quantises its own activations
 (a8w4: MX fp8 activations, MX fp4 weights). It takes a token count per call
@@ -146,7 +147,7 @@ MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max,
 | `swiglu_limit` | `None`: no clamp; `L > 0`: the clamp in section 1. Compiled into the kernels, so it belongs to the instance |
 | `send_slack` | big path: the return send buffer holds this many times `m_max * topk` rows; rows past it take a slower CU-store path |
 | `small` | the small path's capacity per rank. `None`: 256 / 512 when `m_max` <= 256 / 512 on a supported layout with its activation and a `swiglu_limit`, else off; `0`: off; `256` / `512`: on at any `m_max`, `ValueError` when unsupported |
-| `shared_inter` | `None`: routed experts only. `inter` (with `swiglu_limit > 0` and `m_max` at most the small capacity): every call also computes the shared expert, on the six layouts of section 7 only; otherwise `ValueError` |
+| `shared_inter` | `None`: routed experts only. `inter` (with `swiglu_limit > 0`; on DeepSeek V4 also `m_max` at most the small capacity): every call also computes the shared expert, on the six layouts of section 7 only; otherwise `ValueError` |
 | `comb_rows` | the expert rows on the way back: `"bf16"` (`None`, the default) or `"fp8"` |
 
 Every rank passes the same arguments; ranks that differ in `small`,
@@ -205,7 +206,9 @@ The result is bf16 `[T, H]`.
 - `shared_dense`: the layer's dense shared expert, a callable `x -> bf16 [T, H]`
   run on `stream` (not at `T = 0`); pass it on every rank or on none. A
   routed-only op adds it to the output on every path. A shared-expert op uses
-  it on the ranks whose token count runs the routed-only kernel (section 8).
+  it on the ranks whose token count runs the routed-only kernel (section 8),
+  and on MiniMax M3's big path on the ranks whose token count aiter's dense
+  GEMM1 runs split-K (it goes to the output before the launch).
 - `topk_ids == -1` is no expert: the slot adds nothing, and a token of only
   `-1` gets zeros. Ids `>= experts` are undefined. There is no
   `routed_scaling_factor`: fold it into `topk_weights`.
@@ -251,7 +254,8 @@ shape runs on the big path only:
 | DeepSeek V4 Pro | 8 | 384, 6, 7168, 3072 | `"silu"`, 10.0 | yes | yes, 128x128 blocks | 8192 / 8192 |
 | DeepSeek V4 Pro | 4 | 384, 6, 7168, 3072 | `"silu"`, 10.0 | yes | yes, 128x128 blocks | 8192 / 16384 |
 
-- Prefill is routed only: on the big path the shared expert is the
+- Prefill: MiniMax M3 computes the shared expert on the big path too. On
+  DeepSeek V4 the big path is routed only: the shared expert is the
   framework's (`shared_dense=`, or added after the call).
 - A call above one pass runs as `n = ceil(max_tokens / pass)` passes of
   `ceil(max_tokens / n)` rows (`m_max` without `max_tokens`).
@@ -266,7 +270,7 @@ shape runs on the big path only:
 
 The op replaces the routed half of a model's MoE layer: dispatch, the expert
 GEMMs and combine. The router and the routed scaling factor stay in the model,
-and so does the shared expert unless `shared_inter=` puts it into decode
+and so does the shared expert unless `shared_inter=` puts it into the launch
 calls. One instance serves every MoE layer of a shape.
 
 - **Every rank calls every MoE layer, in the same order.** A rank with no
@@ -286,8 +290,14 @@ calls. One instance serves every MoE layer of a shape.
   padded rows `topk_ids = -1` (they route nothing and come back as zeros).
 - **Output lifetime.** Without `out=`, the next MoE layer overwrites the
   result.
-- **Shared expert in the decode launch.** Build a decode instance with
-  `m_max=512` (or 256) and `shared_inter=inter`, with the shared weights in
+- **Shared expert in the launch, MiniMax M3.** One instance with
+  `shared_inter=inter` and the shared weights in `preshuffle_weights(...,
+  shared=)` serves prefill and decode (`small=512` with `max_tokens` for
+  decode). Pass the dense shared expert as `shared_dense=`: the ranks whose
+  token count its kernels run in another order use it.
+- **Shared expert in the decode launch, DeepSeek V4.** Build a decode
+  instance with `m_max=512` (or 256) and `shared_inter=inter`, with the shared
+  weights in
   `preshuffle_weights(..., shared=preshuffle_shared_weights(...))`, and a
   routed-only instance for the larger calls. Pick the instance per call by
   `max_tokens` (`<= 512`: the decode instance) and size the communicator for
@@ -314,7 +324,7 @@ calls. One instance serves every MoE layer of a shape.
 |---|---|
 | weights shuffled for aiter | `MegaMoeWeights.from_aiter(w1, w1_scale, w2, w2_scale)` |
 | `forward(x, wts, topk_ids, max_tokens=)` | `op(x, wts, topk_ids, max_tokens=)`, with the same meaning of `max_tokens` |
-| `forward(shared_in=)` | `shared_inter=inter` on the decode instance, or `shared_dense=` |
+| `forward(shared_in=)` | `shared_inter=inter` (MiniMax M3: any instance; DeepSeek V4: the decode instance), or `shared_dense=` |
 | `combine_wire="bf16"` / the fp8 return | `comb_rows="bf16"` (the default) / `comb_rows="fp8"` |
 | `mask_invalid_slots` | none: `-1` ids are always skipped |
 
@@ -333,7 +343,7 @@ ranks and uneven counts, hot routes, `-1` ids, empty ranks, the CU-store
 fallback, several layers, calls past one pass, both activations, both
 `comb_rows`, and what the constructor refuses. `test_mega_moe_shared.py`
 checks `shared_inter=` on the six layouts bit for bit against the routed-only
-op plus the dense shared expert. The README lists the cases and describes the
+op plus the dense shared expert, and MiniMax M3's big path. The README lists the cases and describes the
 benchmark, `tests/python/cco/mega_moe_bench.py`.
 
 ## Further reading
