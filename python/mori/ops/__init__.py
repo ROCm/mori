@@ -38,6 +38,7 @@ from .local_expert_count import (
 # resolves on first access.
 _LAZY_SUBMODULES = {
     "a2a_gemm",
+    "a2a_gemm_gfx1250",
     "ag_gemm",
     "dispatch_combine_kiwi",
     "dispatch_combine_v2",
