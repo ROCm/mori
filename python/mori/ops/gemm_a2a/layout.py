@@ -137,6 +137,11 @@ BOUNDARY_MIN_WK = 60_000
 BOUNDARY_MIN_WAVES = 5
 
 
+#: The bf16 GEMM's tile, at every M: 256x256 runs at hipBLASLt's speed and the
+#: 128-row tiles do not (README, "BF16").
+BF16_BLOCK_M = LARGE_BLOCK_M
+
+
 def link_bound(world_size: int, k: int) -> bool:
     """Whether a row's transfer over one link outlasts its GEMM (LINK_BOUND_WK).
 
@@ -155,7 +160,7 @@ def default_block_m(
     world_size: int | None = None,
     k: int | None = None,
 ) -> int:
-    """BLOCK_M for a shape: 256 for mxfp8, 256 for ptpc/blockscale with enough work.
+    """BLOCK_M for a shape: 256 for mxfp8 and bf16, 256 for ptpc with enough work.
 
     ptpc takes 128 when the call is link-bound (``world_size`` and ``k`` given,
     ``link_bound``) and has at most LINK_BOUND_MAX_WAVES waves of 256x256
@@ -163,11 +168,17 @@ def default_block_m(
     first put waits for the GEMM's first wave, which a 128-row tile ends
     sooner. Without ``world_size`` and ``k`` the rule is the one fitted at P=8.
 
+    bf16 takes 256 at every M (``BF16_BLOCK_M``): its 256x256 tile runs at
+    hipBLASLt's speed and the 128-row one does not (README, "BF16"). The tile
+    need not divide M: the bf16 GEMM runs a partial last row tile.
+
     blockscale is left at 128: its per-K-block promotion doubles the
     accumulators and 256x256 spills there (``gemm_ar/op.py``).
     """
     if quant == "mxfp8":
         return MXFP8_BLOCK_M
+    if quant == "bf16":
+        return BF16_BLOCK_M
     if quant != "ptpc" or m % LARGE_BLOCK_M:
         return DEFAULT_BLOCK_M
     tiles = (m // LARGE_BLOCK_M) * (n // DEFAULT_BLOCK_N)
@@ -880,6 +891,7 @@ __all__ = [
     "BLOCK_N_NARROW",
     "BLOCK_N_CHOICES",
     "LARGE_BLOCK_M",
+    "BF16_BLOCK_M",
     "LARGE_TILE_MIN_WAVES",
     "MXFP8_BLOCK",
     "MXFP8_BLOCK_M",
