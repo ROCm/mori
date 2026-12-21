@@ -1,44 +1,21 @@
 ---
 name: known-issues
 description: >-
-  Known environment issues that make MORI slow, hang or behave oddly without being MORI
-  bugs — currently: (1) HIP VMM peer memory pinned into host memory instead of peer VRAM
-  when the kernel lacks CONFIG_DMABUF_MOVE_NOTIFY AND the loaded amdgpu build checks that
-  option (most DKMS builds do), which hits mori-cco (EPv2) but not mori-shmem (EPv1) and
-  shows up as a ~9x slowdown or as EPv2 hanging / never finishing startup. Use when EPv2 /
-  dispatch_combine_v2 / cco is much slower than expected, or hangs on one box but not on
-  another, when EPv2 is far slower than EPv1 on the same box, when a2a bandwidth does not
-  scale with the number of peers, or when the user asks whether a perf problem is a MORI
-  bug or an environment/toolchain problem. Also: (2) on ROCm 7.0-7.2.x a clr
-  hipMemSetAccess sub-buffer bug makes mori-cco 2-node ccoDevCommCreate fail with
-  "hipMemSetAccess ... invalid argument"; (3) on ROCm 7.2.x clr routes uncached VMM
-  allocations to the coarse-grained pool, making cco combine ~10-15us slower; (4) amdgpu
-  miscounts VRAM registered with a NIC (MoRI-IO, UMBP, Mooncake): later allocations, kernel
-  loads or new streams fail with OOM, HIP error 209 or a segfault in HIPStream::stream()
-  although VRAM is free, or hipMemGetInfo exceeds the card. It behaves differently on
-  amdgpu-dkms 30.x and 31.10-31.60. The fix is upstream and in an internal amdgpu-dkms
-  build; no public amdgpu-dkms release has it, but the upstream patch applies to DKMS.
-  (5) AMD Pollara (AINIC) 1.117.5 firmware after a-45 can mishandle retransmitted
-  RDMA READs, so MORI-IO / UMBP transfers fail with flush errors and no root cause, or
-  report success with data missing or landing late. Use when MORI-IO or UMBP reads fail
-  or return wrong data on AINIC. (6) On gfx942/gfx950 the L2 is not cleaned when uncached
-  memory (cco windows, the shmem heap) is freed, so a later kernel-module load writes stale
-  256 B runs over the next allocation, e.g. test_asyncll back_to_back "recv hidden mismatch
-  in N rows from rank X"; workaround MORI_FLUSH_L2_ON_UNCACHED_FREE=1. (7) On gfx942/gfx950
-  with an amdgpu driver that lacks drm/amdkfd ee1379e6d7da, a GPU kernel cannot start a copy
-  on the first four queues of an odd SDMA engine (the doorbell write rings the previous
-  engine), so a second SDMA queue per peer is slower or stalls; MORI uses the odd engines
-  only where a kernel can ring them. Use when an SDMA put, an SDMA allgather or AsyncLL with
-  2 or more queues per peer is slow or stalls on one driver and not on another, or when
-  asked about MORI_SDMA_ALIGN_DEVICE_DOORBELL. (8) The ROCm 7.14 HIP runtime needs a VMM fd
-  after the call that took it: an exported fd closed before hipMemRelease leaks the memory,
-  and a received fd closed before hipMemSetAccess makes it fail with invalid argument.
-  (9) ROCm 10 keeps an fd per imported VMM allocation, so a large mori-shmem VMM heap reaches
-  the open-file limit and hipMemImportFromShareableHandle fails with invalid argument
-  (EMFILE). (10) Released VMM memory shows up as free late: on ROCm 7.2.x only once the VA
-  reservation it was mapped in is freed, on kernel 5.15 up to ~20 ms later. Use when the
-  shmem VMM heap (MORI_SHMEM_MODE=vmm_heap) loses memory across init/finalize, fails to
-  import or map peer chunks, or a free-memory check after shmem_free or finalize fails.
+  Known environment issues (kernel, amdgpu, NIC firmware, HIP runtime) that make MORI slow,
+  hang, fail or lose memory without a MORI bug. Read before debugging MORI when a problem
+  shows on one machine, driver or ROCm version and not another, or when asked whether a
+  problem is MORI's or the environment's. Covers: (1) EPv2/cco ~9x slow or hanging while EPv1
+  is fine, a2a not scaling with peers (VMM peer memory pinned in host memory: kernel without
+  CONFIG_DMABUF_MOVE_NOTIFY plus an amdgpu that checks it); (2) ROCm 7.0-7.2.x cco 2-node
+  "hipMemSetAccess ... invalid argument"; (3) ROCm 7.2.x cco combine ~10-15 us slow; (4) OOM,
+  HIP error 209 or a HIPStream segfault with VRAM free, or hipMemGetInfo above the card, after
+  VRAM is registered with a NIC (MoRI-IO, UMBP, Mooncake); (5) MORI-IO/UMBP RDMA READ errors
+  or wrong data on AINIC 1.117.5 firmware after a-45; (6) "recv hidden mismatch" or stale 256
+  B runs after uncached memory is freed (MORI_FLUSH_L2_ON_UNCACHED_FREE); (7) SDMA with 2+
+  queues per peer slow or stalling (MORI_SDMA_ALIGN_DEVICE_DOORBELL); (8) ROCm 7.14 shmem VMM
+  heap losing memory, or hipMemSetAccess invalid argument on an import; (9) ROCm 10 shmem VMM
+  heap import failing with hipError 1 at the open-file limit; (10) free memory low right after
+  a VMM release (ROCm 7.2.x, kernel 5.15).
 ---
 
 # MORI Known Issues
@@ -859,8 +836,10 @@ at most 2 s.
 
 ## `vmm_release_probe`: Issues 8-10 on one machine
 
-It needs two GPUs and takes a few seconds. An owner process exports VMM chunks as fds and a
-peer process imports and maps them, as the mori-shmem VMM heap does.
+It needs two GPUs and takes a few seconds; on ROCm 7.2.x about 4 s more, because it waits
+out a 2 s timeout before it frees each VA reservation (in the first round only). An owner
+process exports VMM chunks as fds and a peer process imports and maps them, as the mori-shmem
+VMM heap does.
 
 ```bash
 hipcc -O2 vmm_release_probe.cpp -o vmm_release_probe
