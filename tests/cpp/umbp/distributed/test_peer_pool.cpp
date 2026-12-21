@@ -19,8 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-#include <google/protobuf/struct.pb.h>
-#include <google/protobuf/util/json_util.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -45,6 +43,7 @@
 #include <utility>
 #include <vector>
 
+#include "pool_rules_test_utils.h"
 #include "umbp/distributed/peer/backend/instrumented_backend.h"
 #include "umbp/distributed/peer/backend/mock_backend.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
@@ -56,6 +55,8 @@
 
 namespace mori::umbp {
 namespace {
+
+using test::ClassNumber;
 
 PoolPlacementRequest PutRequest(std::string key, std::string backend_name = {}) {
   PoolPlacementRequest request;
@@ -1389,10 +1390,7 @@ TEST(PeerPool, ReadPromotesColdKeyWithoutDeletingSource) {
   EXPECT_EQ(moves.write_bytes, (std::map<std::string, uint64_t>{{"DRAM", 64}}));
 }
 
-// The on_hits trigger, which is what made promote_trigger a key-value policy
-// rather than a boolean. The threshold has to be counted per key, so one key
-// crossing it must not carry another one along, and the count must not survive
-// the promotion it caused.
+// Promotion thresholds apply per key, even when two keys share the same cold tier.
 TEST(PeerPool, ReadPromotesOnlyAfterConfiguredHitCount) {
   constexpr uint64_t kPageSize = 64;
   constexpr uint32_t kHits = 3;
@@ -1428,8 +1426,6 @@ TEST(PeerPool, ReadPromotesOnlyAfterConfiguredHitCount) {
   EXPECT_TRUE(registry.Get("cold")->Contains("bystander"));
 }
 
-// The move half of promote_mode: the source goes away and the bytes survive
-// the hop, since the promoted copy is then the only one.
 TEST(PeerPool, ReadPromotesWithMoveDropsSourceAndKeepsBytes) {
   constexpr uint64_t kPageSize = 64;
   LocalCopyEngine engine;
@@ -2750,33 +2746,6 @@ TEST(PeerPoolLocalEviction, AWatermarkOffloadTierFollowsTheReplacedWatermarks) {
 
 // ---- Pool rules: the four management decisions follow the key's class ----
 
-// Reads one number out of PoolRules::StateJson() by path, e.g.
-// {"pools", "state", "classes", "7", "declined"}.  -1 when the path is absent.
-double StateNumber(const std::string& json, const std::vector<std::string>& path) {
-  google::protobuf::Struct root;
-  if (!google::protobuf::util::JsonStringToMessage(json, &root).ok()) return -1;
-  const google::protobuf::Struct* node = &root;
-  for (size_t i = 0; i < path.size(); ++i) {
-    auto it = node->fields().find(path[i]);
-    if (it == node->fields().end()) return -1;
-    if (i + 1 == path.size()) {
-      return it->second.kind_case() == google::protobuf::Value::kNumberValue
-                 ? it->second.number_value()
-                 : -1;
-    }
-    if (it->second.kind_case() != google::protobuf::Value::kStructValue) return -1;
-    node = &it->second.struct_value();
-  }
-  return -1;
-}
-
-double ClassNumber(const std::string& json, const std::string& pool, const std::string& tag,
-                   const std::vector<std::string>& field) {
-  std::vector<std::string> path = {"pools", pool, "classes", tag};
-  path.insert(path.end(), field.begin(), field.end());
-  return StateNumber(json, path);
-}
-
 // A put that names its class: the pool and tag travel in the request.
 PoolPlacementRequest ClassedRequest(std::string key, const std::string& rule_pool, uint32_t tag,
                                     std::string backend_name = {}) {
@@ -3037,12 +3006,7 @@ TEST(PeerPoolRules, AFastAgeingClassLeavesBeforeOlderUnclassifiedKeys) {
   for (int i = 1; i <= 5; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
 }
 
-// Found in an E2E run (2026-12-09). A lookup leases the keys it finds (UMBP_LOOKUP_LEASE_MS), and
-// the medium leaves leased keys out of its eviction offers. With weighted rules the pass ranks only
-// what scores above the medium's coldest window: when that window is full of slow-ageing keys
-// nothing in it qualifies, and the only candidates left are the fast-ageing keys from the rules'
-// own list. If those are leased the pass frees nothing and gives up, although unleased keys further
-// up could go.
+// If the highest-scoring keys are leased, eviction must look beyond the initial window.
 TEST(PeerPoolRules, LeasedFastAgeingKeysDoNotHoldUpEviction) {
   setenv("UMBP_LOOKUP_LEASE_MS", "8000", 1);
   LocalCopyEngine engine;
@@ -3991,17 +3955,7 @@ TEST(PeerPoolRules, APrefetchedCopyDroppedByTheBudgetLeavesTheClassWhereTheKeyIs
   EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "keys"}), 1) << state;
 }
 
-// The class records against the pool's own placements, whatever the pool did before: puts
-// with and without a class, reads that promote by copy, touches, evictions that demote or
-// drop, scoped evictions of one copy, discards, prefetches with a budget, changes of class,
-// new tables and clears.  At every check (every 50 operations, and after each prefetch):
-//   - a classed key the pool has placed is in its class's order on the medium the placement
-//     names, and in no other;
-//   - no order holds a key the pool has not placed, or one stored without a class;
-//   - the live counts of each class say as many keys per tier, and a listing gives as many
-//     objects as there are classed keys.
-// The pool keeps one entry per key for both, so none of this can come apart; before, the
-// rules kept a table of their own and were told of some changes of medium and not of others.
+// Class orders, counts and listings must agree with placements and exclude unclassified keys.
 TEST(PeerPoolRules, TheClassRecordsFollowThePlacementsWhateverThePoolDoes) {
   struct Cls {
     std::string pool;

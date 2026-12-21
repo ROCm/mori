@@ -2,7 +2,8 @@
 
 Measurements for `mori.ops.gemm_a2a`, the column-sharded all-to-all fused into
 the epilogue of mori's 8-wave fp8 GEMM (`GemmA2AOp`), and of its 8-wave bf16
-GEMM (`compile_bf16_gemm_a2a`; see "BF16 — MiniMax-H3's QKV at P=8" below).
+GEMM (`compile_bf16_gemm_a2a`; see "BF16 — MiniMax-H3's QKV at P=8" below) or
+4-wave one (`compile_bf16_gemm_a2a_4w`, `waves=4`; "BF16 on four waves").
 
 ## What the operator is
 
@@ -582,6 +583,83 @@ What is left, in three parts:
 * The fused path is 73–121 us over that staged GEMM (834 / 1560 / 2217 us in
   the same run).
 
+## BF16 on four waves
+
+`GemmA2AOp(quant="bf16", waves=4)`, and the bench's `--waves 4`, run the bf16
+GEMM of `kernels_fused_bf16_4w.compile_bf16_gemm_a2a_4w`: four waves of
+128x128 each on the 256x256 tile, the design aiter's asm bf16 kernel
+(`bf16gemm_bf16_tn_256x256`) and hipBLASLt's tuned solutions share at these
+shapes, around the 8-wave kernel's walk, staging map, store and tail. Every C
+element's MFMAs run in the 8-wave kernel's order, so the two return the same
+bytes (`test_gemm_a2a.py` checks it plain and fused, and on each of the
+mainloop's K paths), and the operator keeps its chunks and schedules. 8 stays
+the default.
+
+Measured at MiniMax-H3's `N = 21504` and `K = 5376`, P=8, on one node of 8x
+MI355X (bare metal; torch 2.11.0+rocm10.0.0, FlyDSL 0.5.5; 2026-12-18), with
+stream timing and the op's fused defaults (`--chunk-rule waves --schedule
+auto`, which keeps the rotated schedule at every M here). The 8- and 4-wave
+runs were interleaved, and each cell is the mean of two passes, which
+differed by at most 1.2%. Every case validated against an fp32 reference
+(relL2 1.66e-3), and in every cell the 4-wave GEMM landed the 8-wave bytes on
+all 8 ranks. Times in us:
+
+| M | gemm-only, 8 waves | gemm-only, 4 waves | Δ | fused, 8 waves | fused, 4 waves | Δ |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 98.6 | 92.8 | -5.8% | 132.6 | 126.5 | **-4.6%** |
+| 640 | 128.3 | 122.4 | -4.6% | 228.7 | 220.7 | **-3.5%** |
+| 1024 | 220.8 | 212.3 | -3.8% | 288.3 | 280.9 | **-2.5%** |
+| 2048 | 368.8 | 352.5 | -4.4% | 453.4 | 443.1 | **-2.3%** |
+| 3072 | 516.5 | 492.6 | -4.6% | 642.8 | 623.7 | **-3.0%** |
+| 4736 | 854.0 | 815.9 | -4.5% | 965.6 | 946.2 | **-2.0%** |
+| 9216 | 1552.3 | 1484.9 | -4.3% | 1757.1 | 1722.8 | **-2.0%** |
+| 13696 | 2317.3 | 2216.5 | -4.4% | 2637.5 | 2604.7 | **-1.2%** |
+
+Up to M = 1024 the fused path keeps all of the GEMM's gain, 6-8 us; at
+M = 2048 and 3072 it keeps 10-19 us of 16-24 us, and from M = 4736 on 19-34 us
+of 38-101 us. On the GEMM alone in plain memory, one process per GPU (other
+runs, on other nodes of the same kind), the 4-wave GEMM was 2.2-3.3% faster
+than the 8-wave one on the same tile walk before its copies went into the
+MFMAs' asm, at M 4736, 9216 and 13696 and at 9216 x 5376 x 7168; the copies'
+asm took another 0.8-1.2% off.
+
+What it took, each step timed on the GEMM alone:
+
+* **Copies spread over the K tile.** Each wave issues 16 direct-to-LDS copies
+  per K tile. Issued eight at a time, one every other MFMA in two of the four
+  phases, by all four waves of a CU at once, each copy stalled about 50 cycles
+  at issue in a thread trace (`rocprofv3 --att`). Four per phase, after MFMAs
+  16, 20, 24 and 28, with the same waits, took 2.4-3.2% off the GEMM; where in
+  the phase they go moved it by 0.5% at most.
+* **Waits LLVM can see.** The phase waits and barriers are the `s_waitcnt` and
+  `s_barrier` intrinsics, so LLVM's wait insertion counts them and drops its
+  own redundant waits; after inline asm it keeps them. 0.3-0.5%.
+* **The wave index in an SGPR** (`readfirstlane`), so a copy's LDS address
+  (M0) is scalar arithmetic, without a `v_readfirstlane` and its `s_nop` per
+  copy: 1.8-2.1%.
+* **Accumulators in AGPRs** and operands in VGPRs, through inline-asm MFMAs:
+  asm's register split. Through LLVM's MFMA intrinsic the mainloop compiled
+  with some 650 AGPR<->VGPR copies per 1024 MFMAs; this way it has none. 428
+  registers, one wave per SIMD, no scratch.
+* **Copies in the MFMAs' asm.** Each mainloop copy is in one inline-asm
+  statement with the MFMA before it, M0 an `{m0}` operand. LLVM counts no wait
+  states across inline asm, so after an inline-asm MFMA it padded an `s_nop`
+  before each copy of its own; in the MFMA's statement the MFMA is the wait
+  state the copy needs after M0's write. Each half's descriptor starts at the
+  half's first row, as in asm, so `soffset` is the K offset alone: 17 fewer
+  SALU instructions per two K tiles, besides the 24 `s_nop`. 0.8-1.2% on the
+  GEMM alone, the `s_nop` about 0.3% of it; asm's even copy spacing, one
+  every 8 MFMAs, gave most of it back.
+
+What is left: on the GEMM alone the asm kernel is still 0.4-1.7% faster at
+`N = 21504`, with the same tile walk; in the same runs the kernel was 1.4-2.4%
+behind it before the copies' asm. A K scan at M = 9216 puts about half of the
+rest in the mainloop (0.6% per K tile) and half in the fixed cost, the
+prologue and epilogue (about 6 us). asm's walk, N in groups of 32 tiles and
+M-major within a group, is itself 1.0-2.7% faster than mori's XCD walk there,
+for either GEMM, but the fused path cannot take it: a chunk is a band of rows,
+which needs every N tile.
+
 ## Shape constraints
 
 `validate()` takes a shard of whole 128-column granules
@@ -596,8 +674,9 @@ What is left, in three parts:
   checks N before it allocates, and `compile_fused_gemm_a2a` refuses a ragged
   shard or a partial row tile.
 * **The bf16 kernel also takes a ragged shard and a partial last row tile**
-  (above), and so does `GemmA2AOp(quant="bf16")`: N a multiple of
-  `world_size * 128` with a shard at least 256 wide, M a multiple of 128.
+  (above), and so do its 4-wave twin and `GemmA2AOp(quant="bf16")` on either:
+  N a multiple of `world_size * 128` with a shard at least 256 wide, M a
+  multiple of 128.
 
 Checked against real QKV widths at P=8:
 
@@ -673,7 +752,8 @@ MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
 # ... and with HIP_VISIBLE_DEVICES=0,1,2,3, --nproc_per_node=4 and --suite minimax at P=4
 
 # bf16: one cell of the MiniMax-H3 table (--mode gemm-only | split-sdma |
-# split-rccl for its other columns), then the torch path around both projections
+# split-rccl for its other columns; --waves 4 for the 4-wave GEMM, "BF16 on four
+# waves"), then the torch path around both projections
 MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
   python -m torch.distributed.run --standalone --nproc_per_node=8 \
   benchmark/cco/flydsl/gemm_a2a/bench_gemm_a2a.py --quant bf16 --block-m 256 \

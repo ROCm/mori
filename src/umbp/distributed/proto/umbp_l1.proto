@@ -25,6 +25,11 @@ service UMBPL1Pool {
   // Hand out slots for new content, evicting cached content only as far as
   // the caller says it must have.
   rpc Allocate(AllocateRequest) returns (AllocateResponse);
+  // Return final slot IDs while eviction reads may still be in flight.
+  // A separate method keeps old clients on synchronous Allocate.
+  rpc Reserve(AllocateRequest) returns (AllocateResponse);
+  // Fence a subset of the pending slots from one Reserve call.
+  rpc WaitWritable(WaitWritableRequest) returns (StatusResponse);
   // Hold / release / publish transitions, applied in order.
   rpc Apply(ApplyRequest) returns (StatusResponse);
   // The owner's device has finished every write issued up to a point in time.
@@ -155,6 +160,19 @@ message AllocateResponse {
   repeated uint32 slots = 3 [packed = true];
   // Keys whose content was destroyed to hand these slots out.
   repeated bytes evicted_keys = 4;
+  // Reserve only. WaitWritable must succeed before the owner overwrites
+  // or releases any of these slots.
+  uint64 reservation = 5;
+  repeated uint32 pending_slots = 6 [packed = true];
+}
+
+message WaitWritableRequest {
+  string pool_id = 1;
+  uint64 reservation = 2;
+  repeated uint32 slots = 3 [packed = true];
+  // Imminent overwrite only. Skip queued victim saves for these slots.
+  // A worker that already owns a source must always finish first.
+  bool drop_queued = 4;
 }
 
 enum OpKind {
@@ -336,6 +354,8 @@ message PoolStats {
   uint64 store_released_slots = 25;
   uint64 store_dropped_held_slots = 26;
   uint64 store_dropped_keys = 27;
+  // Subset of lost_slots deliberately skipped at a reservation fence.
+  uint64 dropped_queued_slots = 28;
   // Peer last copy (UMBP_L1_PEER_LAST_COPY; 0 without it): slots the writer
   // ahead left unwritten because a peer said it holds their key, evictions of
   // a last copy dropped without a write on such an answer (not in
