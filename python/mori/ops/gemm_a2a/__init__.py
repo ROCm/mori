@@ -46,6 +46,7 @@ _LAZY = {
     "GemmA2AOp": "op",
     "build_sdma_phases": "kernels_sdma",
     "compile_bf16_gemm_a2a": "kernels_fused_bf16",
+    "compile_bf16_gemm_a2a_4w": "kernels_fused_bf16_4w",
     "compile_fused_gemm_a2a": "kernels_fused",
     "compile_gemm_local": "kernels_fused",
 }
@@ -57,6 +58,7 @@ __all__ = [
     "a2a_config",
     "build_sdma_phases",
     "compile_bf16_gemm_a2a",
+    "compile_bf16_gemm_a2a_4w",
     "compile_fused_gemm_a2a",
     "compile_gemm_local",
     "counter_chunks",
