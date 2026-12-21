@@ -35,9 +35,6 @@
 
 namespace mori::umbp {
 
-// The registry dispatches to whichever concrete backend is registered for a
-// tier, without the caller naming MockBackend anywhere below this line — this
-// is the acceptance property of the backend-agnostic refactor Phase 2.
 TEST(BackendRegistryDispatch, RoutesByTierThroughTheInterfaceOnly) {
   BackendRegistry registry;
   registry.Register(std::make_unique<MockBackend>(TierType::HBM));
@@ -80,13 +77,7 @@ TEST(BackendRegistryDispatch, NamedSameTierInstancesKeepDenseStableIds) {
   EXPECT_EQ(registry.All()[1], registry.Get("dram-secondary"));
 }
 
-// ---- Heartbeat event aggregation -------------------------------------------
-// These replace the OwnedLocationSourceAgg tests that lived in
-// test_peer_ssd_manager.cpp: OwnedLocationSource is gone and MediumBackend
-// carries the event contract (backend-agnostic refactor
-// Phase 3).  What matters is unchanged — every medium's events concat into ONE
-// list, in order, so the shipper can wrap them in a single bundle under one
-// monotonic seq.
+// The heartbeat combines ordered events from every medium under one sequence number.
 
 namespace {
 

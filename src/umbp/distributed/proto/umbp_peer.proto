@@ -6,13 +6,8 @@ import "umbp.proto";
 service UMBPPeer {
   rpc GetPeerInfo(GetPeerInfoRequest) returns (GetPeerInfoResponse);
 
-  // PrepareSsdRead / ReleaseSsdLease (SSD read-staging lease protocol) were
-  // removed in the backend-agnostic refactor Phase 0: SSD is unwired from the
-  // distributed data plane. SSD returns post-refactor as an
-  // SsdBackend : MediumBackend adapter that will not reuse this lease shape —
-  // do not reuse these RPC names for anything else in the meantime.
+  // Keep the retired PrepareSsdRead and ReleaseSsdLease RPC names unused.
 
-  // DRAM/HBM allocator + key map (new — peer is now the canonical owner).
   rpc AllocateSlot(AllocateSlotRequest) returns (AllocateSlotResponse);
   rpc CommitSlot  (CommitSlotRequest)   returns (CommitSlotResponse);
   rpc AbortSlot   (AbortSlotRequest)    returns (AbortSlotResponse);
@@ -40,9 +35,7 @@ message GetPeerInfoRequest {}
 message GetPeerInfoResponse {
   bytes  engine_desc           = 1;
   // SSD capacity is reported via heartbeat tier_capacities, not here.
-  reserved 6, 7;  // ssd_staging_mem_desc, ssd_staging_size — SSD read-staging
-                  // buffer publication, removed with the lease protocol
-                  // (Phase 0 of the backend-agnostic refactor)
+  reserved 6, 7;  // Former SSD read-staging lease protocol.
   reserved "ssd_staging_mem_desc", "ssd_staging_size";
 
   reserved 8, 9;  // dram_memory_descs, dram_page_size — a flat, single-medium
@@ -61,10 +54,6 @@ message GetPeerInfoResponse {
   // that disagrees, because every wire carrying pages carries ONE page_size.
   uint64 page_size                       = 11;
 }
-
-// ============================================================
-//  DRAM/HBM allocator + key map (new)
-// ============================================================
 
 // Reserve a peer-local pending slot for `size` bytes on `tier`.  Failure
 // modes (ENOSPC etc.) are signaled via `outcome`, not an RPC error, so
@@ -90,6 +79,10 @@ message AllocateSlotRequest {
   // host-resident tier may then copy the source itself, in one hop, when the
   // write commits: see AllocateSlotResponse.owner_pull.
   bool offer_owner_pull = 8;
+  // The object's class, as the put gave it (doc/pool-rules.md): this node's
+  // rule for the pool and tag manages it here.  An empty pool: no class.
+  string rule_pool = 9;
+  uint32 rule_tag = 10;
 }
 // AllocateSlot / BatchAllocateSlots per-entry outcome.
 // FAILED_NO_SPACE is split out so the writer can keep retrying with
@@ -142,9 +135,7 @@ message AbortSlotResponse {
   bool success = 1;
 }
 
-// Resolve a key the writer has been routed to.  Returns the page set
-// the reader needs to RDMA from.  Peer bumps its in-flight read counter
-// for `key` to defer concurrent eviction.
+// Resolve the reader's key and lease its pages against concurrent eviction.
 message ResolveKeyRequest {
   string key = 1;
 }
@@ -237,15 +228,13 @@ message BatchAbortSlotsResponse {
 
 message BatchResolveKeysRequest {
   repeated string keys = 1;
-  // When set, the peer omits the per-buffer descriptors from the response: the
-  // client has already hydrated (backend_id, buffer_index) -> MemoryDesc from
-  // GetPeerInfo (buffer_descs) and the read path looks descriptors up in that
-  // cache.  A wrongly-omitted descriptor degrades to a cache miss on the client
-  // (the transfer-build guard rejects the entry), never to a corrupt read —
-  // which holds only because GetPeerInfo now publishes EVERY backend's buffers.
-  // While it published one medium's, this flag suppressed the descriptors that
-  // would have corrected the reader, and the miss became a wrong-memory read.
+  // Set only after caching every (backend_id, buffer_index) descriptor from GetPeerInfo.
   bool omit_descs = 2;
+  // Per key, in the order of `keys`: the bytes of the ranges the reader will
+  // take of it, where they are fewer than the object.  Empty, or 0 for a key:
+  // the whole object.  Only the key's class counters read it (read_bytes); the
+  // peer resolves and leases the whole object either way.
+  repeated uint64 ranged_bytes = 3;
 }
 
 enum ResolveStatus {

@@ -62,7 +62,8 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
   m.attr("OP_HOLD") = static_cast<uint32_t>(OpKind::kHold);
   m.attr("OP_RELEASE") = static_cast<uint32_t>(OpKind::kRelease);
   m.attr("OP_PUBLISH") = static_cast<uint32_t>(OpKind::kPublish);
-  m.attr("NATIVE_L1_FABRIC_VERSION") = 2;
+  m.attr("NATIVE_L1_FABRIC_VERSION") = 3;
+  m.attr("NATIVE_L1_NAMED_LAYOUT_VERSION") = 1;
   py::register_exception<FetchInDoubtError>(m, "FetchInDoubtError", PyExc_RuntimeError);
 
   py::class_<L1Client>(m, "L1Client")
@@ -92,15 +93,19 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           "instead of allocating: the server neither zeroes nor frees it. With `num_parts` > 1 "
           "this is part `part` of a pool over several allocations that share one slot table. "
           "FABRIC callers pass external_kind='hip_fabric' and an "
-          "export_fabric_memory descriptor; FABRIC currently requires one part.")
+          "export_fabric_memory descriptor; multipart FABRIC supports named layouts.")
       .def(
           "bind_layout",
           [](L1Client& client, const std::string& pool_id, uint32_t num_slots,
-             const std::vector<std::pair<uint64_t, uint64_t>>& regions, uint32_t part) {
+             const std::vector<std::pair<uint64_t, uint64_t>>& regions, uint32_t part,
+             const std::vector<std::string>& identities) {
             Layout layout;
             layout.num_slots = num_slots;
-            for (const auto& region : regions) {
-              layout.regions.push_back(Region{region.first, region.second});
+            if (!identities.empty() && identities.size() != regions.size())
+              throw py::value_error("one identity is required for every region");
+            for (size_t i = 0; i < regions.size(); ++i) {
+              layout.regions.push_back(Region{regions[i].first, regions[i].second,
+                                              identities.empty() ? "" : identities[i]});
             }
             Status status;
             {
@@ -110,6 +115,7 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
             Check(status);
           },
           py::arg("pool_id"), py::arg("num_slots"), py::arg("regions"), py::arg("part") = 0,
+          py::arg("identities") = std::vector<std::string>{},
           "Declare the slot layout of a part as (offset, unit_bytes) regions.")
       .def(
           "open",

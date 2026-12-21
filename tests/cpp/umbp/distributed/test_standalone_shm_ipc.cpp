@@ -19,9 +19,8 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
+#include <google/protobuf/struct.pb.h>
+#include <google/protobuf/util/json_util.h>
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 #include <sys/mman.h>
@@ -1238,6 +1237,163 @@ TEST(StandaloneShmIpcTest, BatchRemoveDropsTheKeysTheServerHolds) {
   ASSERT_TRUE(client->Get("remove-a", reinterpret_cast<uintptr_t>(bytes + 256), 32));
   EXPECT_EQ(std::vector<unsigned char>(bytes + 256, bytes + 288),
             std::vector<unsigned char>(32, 0xa5));
+
+  client->DeregisterMemory(reinterpret_cast<uintptr_t>(handle.ptr));
+  client->Close();
+  allocator.Free(handle);
+  server.Shutdown();
+  server_thread.join();
+  unlink(grpc_path.c_str());
+  unlink(fd_path.c_str());
+}
+
+TEST(StandaloneShmIpcTest, PoolRulesReachTheServerThroughTheClient) {
+  const std::string address =
+      "unix:///tmp/umbp_standalone_rules_" + std::to_string(getpid()) + ".grpc.sock";
+  const std::string grpc_path = standalone::UnixPathFromGrpcAddress(address);
+  const std::string fd_path = standalone::DeriveFdSocketPath(address);
+  unlink(grpc_path.c_str());
+  unlink(fd_path.c_str());
+
+  UMBPConfig server_cfg;
+  server_cfg.dram.capacity_bytes = 1 << 20;
+  server_cfg.ssd.enabled = false;
+  UMBPStandaloneProcessConfig sp_cfg;
+  sp_cfg.address = address;
+  sp_cfg.startup_timeout_ms = 5000;
+  server_cfg.standalone_process = sp_cfg;
+
+  standalone::StandaloneServer server(server_cfg, address);
+  ASSERT_TRUE(server.Start());
+  std::thread server_thread([&]() { server.Run(); });
+  auto client = CreateUMBPClient(server_cfg);
+
+  HostMemAllocator allocator;
+  HostBufferOptions opts;
+  opts.backing = HostBufferBacking::kAnonymousShm;
+  opts.prefault = false;
+  HostBufferHandle handle = allocator.Alloc(4096, opts);
+  ASSERT_TRUE(handle.valid());
+  auto* bytes = static_cast<unsigned char*>(handle.ptr);
+  ASSERT_TRUE(client->RegisterMemory(reinterpret_cast<uintptr_t>(handle.ptr), handle.mapped_size));
+  std::memset(bytes, 0x5a, 512);
+  const auto at = [&](size_t offset) { return reinterpret_cast<uintptr_t>(bytes + offset); };
+  // Every put names its class; `tag` 0 with no pool is the plain put.
+  const auto put = [&](const std::string& key, size_t offset, uint32_t tag) {
+    return client->Put(key, at(offset), 32, KeyClasses{"state", {tag}});
+  };
+
+  // A malformed table is refused with the reason and changes nothing.
+  std::string error;
+  EXPECT_FALSE(client->SetPoolRules("state", R"({"default": {"weight": 0}})", &error));
+  EXPECT_NE(error.find("weight"), std::string::npos) << error;
+
+  ASSERT_TRUE(client->SetPoolRules(
+      "state", R"({"policy": "test", "rules": {"7": {"admit": false}}})", &error))
+      << error;
+  EXPECT_FALSE(put("declined", 0, 7)) << "its class is not admitted";
+  EXPECT_TRUE(put("kept", 32, 1));
+  EXPECT_TRUE(client->Put("unclassified", at(64), 32));
+  EXPECT_EQ(client->BatchExists({"declined", "kept", "unclassified"}),
+            (std::vector<bool>{false, true, true}));
+
+  // The class crosses the process boundary on each of the batch puts too: one
+  // tag per key, a single tag for all, and a ranged put.
+  EXPECT_EQ(
+      client->BatchPut({"b0", "b1"}, {at(96), at(128)}, {32, 32}, KeyClasses{"state", {7, 2}}),
+      (std::vector<bool>{false, true}));
+  EXPECT_EQ(client->BatchPutWithDepth({"d0", "d1"}, {at(160), at(192)}, {32, 32}, {0, 1},
+                                      KeyClasses{"state", {2}}),
+            (std::vector<bool>{true, true}));
+  EXPECT_EQ(client->BatchPutRanges({"r0", "r1"}, {32, 32}, {{at(224), at(240)}, {at(256)}},
+                                   {{16, 16}, {32}}, {{0, 16}, {0}}, KeyClasses{"state", {7, 3}}),
+            (std::vector<bool>{false, true}));
+  // Tags that do not fit the batch fail it whole; nothing is stored.
+  EXPECT_EQ(
+      client->BatchPut({"m0", "m1"}, {at(288), at(320)}, {32, 32}, KeyClasses{"state", {1, 2, 3}}),
+      (std::vector<bool>{false, false}));
+  EXPECT_EQ(client->BatchExists({"b0", "b1", "d0", "d1", "r0", "r1", "m0", "m1"}),
+            (std::vector<bool>{false, true, true, true, false, true, false, false}));
+
+  const auto class_number = [](const std::string& json, const std::string& tag,
+                               const std::string& field) -> double {
+    google::protobuf::Struct root;
+    if (!google::protobuf::util::JsonStringToMessage(json, &root).ok()) return -1;
+    const google::protobuf::Struct* node = &root;
+    for (const std::string& name :
+         {std::string("pools"), std::string("state"), std::string("classes"), tag}) {
+      auto it = node->fields().find(name);
+      if (it == node->fields().end()) return -1;
+      node = &it->second.struct_value();
+    }
+    auto it = node->fields().find(field);
+    return it == node->fields().end() ? -1 : it->second.number_value();
+  };
+  std::string state = client->GetPoolRulesState();
+  EXPECT_NE(state.find("\"policy\":\"test\""), std::string::npos) << state;
+  EXPECT_EQ(class_number(state, "7", "declined"), 3) << state;
+  EXPECT_EQ(class_number(state, "7", "admitted"), 0) << state;
+  EXPECT_EQ(class_number(state, "1", "admitted"), 1) << state;
+  EXPECT_EQ(class_number(state, "2", "admitted"), 3) << state;
+  EXPECT_EQ(class_number(state, "3", "admitted"), 1) << state;
+
+  // Re-tagging reaches the server: stored keys with a class change it, the
+  // key stored without one and the key that is not stored do not.
+  EXPECT_EQ(client->BatchSetKeyClass("state", {"kept", "unclassified", "declined"}, {3}), 1u);
+
+  // Replace the table while the server runs: the class is stored from now on.
+  ASSERT_TRUE(client->SetPoolRules("state", "{}", &error)) << error;
+  EXPECT_TRUE(put("declined", 0, 7));
+  EXPECT_TRUE(client->Exists("kept")) << "a table change must not touch stored keys";
+  state = client->GetPoolRulesState();
+  EXPECT_NE(state.find("\"version\":2"), std::string::npos) << state;
+  EXPECT_EQ(class_number(state, "7", "admitted"), 1) << state;
+
+  // The eviction watermarks are replaced through the same server, and the
+  // state shows the pair in force.
+  EXPECT_FALSE(client->SetEvictionWatermarks("DRAM", 0.5, 0.7, &error));
+  EXPECT_NE(error.find("0 < low < high <= 1"), std::string::npos) << error;
+  EXPECT_FALSE(client->SetEvictionWatermarks("tape", 0.9, 0.5, &error));
+  EXPECT_NE(error.find("unknown tier"), std::string::npos) << error;
+  EXPECT_FALSE(client->SetEvictionWatermarks("backend:absent", 0.9, 0.5, &error));
+  EXPECT_NE(error.find("no 'absent' backend"), std::string::npos) << error;
+  ASSERT_TRUE(client->SetEvictionWatermarks("DRAM", 0.8, 0.6, &error)) << error;
+  state = client->GetPoolRulesState();
+  EXPECT_NE(state.find("\"high\":0.8"), std::string::npos) << state;
+  EXPECT_NE(state.find("\"low\":0.6"), std::string::npos) << state;
+
+  // A label given with the class comes back in the listing of the stored objects, through the
+  // server, one object a call or all at once; a key without a class is not listed.
+  EXPECT_EQ(client->BatchSetKeyClass("state", {"kept", "declined"}, {1, 7}, {0x1111, 0x2222}), 2u);
+  for (const uint32_t step : {1u, 1000u}) {
+    PoolObjectPage page;
+    int calls = 0;
+    do {
+      ASSERT_TRUE(client->ListPoolObjects(page.cursor, page.epoch, step, 1000, 1, &page));
+    } while (!page.done && ++calls < 100000);
+    ASSERT_TRUE(page.done);
+    // Every key stored with a class is listed (the puts above gave six of them one); the two
+    // that were given a label carry it, the others have none.
+    ASSERT_EQ(page.records.size() % sizeof(PoolObjectRecord), 0u) << "step " << step;
+    const size_t listed = page.records.size() / sizeof(PoolObjectRecord);
+    ASSERT_GE(listed, 2u) << "step " << step;
+    ASSERT_EQ(page.pools, (std::vector<std::string>{"state"}));
+    uint64_t labels = 0;
+    size_t labelled = 0;
+    for (size_t i = 0; i < listed; ++i) {
+      PoolObjectRecord record;
+      std::memcpy(&record, page.records.data() + i * sizeof(record), sizeof(record));
+      EXPECT_GE(record.bytes, 32u);
+      EXPECT_EQ(record.tier, static_cast<uint8_t>(TierType::DRAM));
+      if (record.label == 0) continue;
+      ++labelled;
+      labels += record.label;
+      EXPECT_EQ(record.tag, record.label == 0x1111 ? 1u : 7u);
+    }
+    EXPECT_EQ(labelled, 2u);
+    EXPECT_EQ(labels, 0x3333u);
+    EXPECT_GT(page.max_hold_ns, 0u);
+  }
 
   client->DeregisterMemory(reinterpret_cast<uintptr_t>(handle.ptr));
   client->Close();

@@ -190,6 +190,239 @@ def _test_uniqueid_init(rank, world_size, port):
                 shutil.rmtree(uid_dir, ignore_errors=True)
 
 
+def _mori_hip():
+    """The HIP runtime mori links. A torch wheel can map a second copy with its own state; a
+    symbol looked up through mori's library resolves in its dependencies."""
+    import ctypes
+    import os
+
+    import mori
+
+    return ctypes.CDLL(
+        os.path.join(os.path.dirname(mori.__file__), "libmori_application.so")
+    )
+
+
+def _hip_last_error():
+    import ctypes
+
+    hip = _mori_hip()
+    hip.hipGetErrorName.restype = ctypes.c_char_p
+    return hip.hipGetErrorName(hip.hipGetLastError()).decode()
+
+
+def _ipc_export_frees_memory():
+    """Whether hipFree returns memory exported with hipIpcGetMemHandle to the device. Some HIP
+    runtimes keep it; static heap and isolation export every allocation."""
+    import ctypes
+
+    hip = _mori_hip()
+    size = 128 << 20
+    ptr = ctypes.c_void_p()
+    handle = ctypes.create_string_buffer(64)  # hipIpcMemHandle_t
+    assert hip.hipSetDevice(torch.cuda.current_device()) == 0
+    torch.cuda.synchronize()
+    before = torch.cuda.mem_get_info()[0]
+    assert hip.hipMalloc(ctypes.byref(ptr), ctypes.c_size_t(size)) == 0
+    assert hip.hipIpcGetMemHandle(handle, ptr) == 0
+    assert hip.hipFree(ptr) == 0
+    return before - torch.cuda.mem_get_info()[0] < size // 2
+
+
+def _checks_free_memory(rank, mode):
+    if mode == "vmm_heap" or _ipc_export_frees_memory():
+        return True
+    print(
+        f"Rank {rank}: hipFree keeps IPC-exported memory here; free memory not checked"
+    )
+    return False
+
+
+def _test_finalize_with_live_allocations(rank, world_size, port, mode, sdma):
+    """shmem_finalize with allocations still live: no error is left pending for the caller's
+    next HIP call, and a second init/finalize cycle starts from the same free memory."""
+    import os
+
+    os.environ["MORI_SHMEM_MODE"] = mode
+    os.environ["MORI_ENABLE_SDMA"] = "1" if sdma else "0"
+    with TorchDistContext(rank=rank, world_size=world_size, master_port=port):
+        check_free = _checks_free_memory(rank, mode)
+        free = []
+        for _ in range(2):
+            shmem.shmem_torch_process_group_init("default")
+            # Large enough that a leaked allocation shows in free memory.
+            live = [shmem.shmem_malloc(128 << 20) for _ in range(4)]
+            assert all(live), "shmem_malloc returned NULL"
+            shmem.shmem_free(shmem.shmem_malloc(128 << 20))
+            torch.cuda.synchronize()
+            assert _hip_last_error() == "hipSuccess"
+            shmem.shmem_finalize()
+            assert (
+                _hip_last_error() == "hipSuccess"
+            ), "shmem_finalize left a HIP error pending"
+            # The first kernel after finalize: torch checks the last error after the launch.
+            assert torch.ones(1024, device="cuda").sum().item() == 1024
+            torch.distributed.barrier()
+            torch.cuda.synchronize()
+            free.append(torch.cuda.mem_get_info()[0])
+        # Every rank freed its allocations and closed its mappings of the peers' memory.
+        assert not check_free or abs(free[1] - free[0]) < (
+            256 << 20
+        ), f"free memory {free[0]} -> {free[1]}"
+
+
+def _test_register_shmem_buffer(rank, world_size, port, mode):
+    """Registering a shmem_malloc'd buffer again shares its object: deregistering it leaves the
+    buffer to shmem_free, and finalize releases it once. A handle destroyed after finalize, or in
+    the next session, frees nothing that session owns."""
+    import os
+
+    os.environ["MORI_SHMEM_MODE"] = mode
+    os.environ["MORI_ENABLE_SDMA"] = "1"
+    from mori.ccl import AllgatherSdma
+
+    n = 1 << 16
+    with TorchDistContext(rank=rank, world_size=world_size, master_port=port):
+        check_free = _checks_free_memory(rank, mode)
+        free = []
+        ag = None
+        for _ in range(2):
+            shmem.shmem_torch_process_group_init("default")
+            # Registers its shmem_malloc'd transit buffers on top of their allocation. The
+            # previous cycle's handle is destroyed after this one is built, likely at the same
+            # addresses.
+            ag = AllgatherSdma(
+                rank,
+                world_size,
+                input_buffer_size=n * 4,
+                output_buffer_size=n * 4 * world_size,
+            )
+            out = shmem.mori_shmem_create_tensor((n * world_size,), torch.uint32)
+            ag.register_output_buffer(out)
+            ag.deregister_output_buffer(out)
+            inp = torch.full((n,), rank + 1, dtype=torch.uint32, device="cuda")
+            assert ag(inp, out, n)
+            torch.cuda.synchronize()
+            want = torch.arange(1, world_size + 1, dtype=torch.int32, device="cuda")
+            assert torch.equal(
+                out.view(torch.int32), want.repeat_interleave(n)
+            ), "allgather after deregister"
+            torch.distributed.barrier()
+            shmem.shmem_finalize()  # ag's buffers and out are still live
+            assert (
+                _hip_last_error() == "hipSuccess"
+            ), "shmem_finalize left a HIP error pending"
+            assert torch.ones(1024, device="cuda").sum().item() == 1024
+            torch.distributed.barrier()
+            torch.cuda.synchronize()
+            free.append(torch.cuda.mem_get_info()[0])
+        del ag
+        assert _hip_last_error() == "hipSuccess"
+        assert not check_free or abs(free[1] - free[0]) < (
+            256 << 20
+        ), f"free memory {free[0]} -> {free[1]}"
+
+
+def _allgather_handles(rank, world_size, n, count):
+    from mori.ccl import AllgatherSdma
+
+    return [
+        AllgatherSdma(
+            rank,
+            world_size,
+            input_buffer_size=n * 4,
+            output_buffer_size=n * 4 * world_size,
+        )
+        for _ in range(count)
+    ]
+
+
+def _gathers_into(ag, out, rank, world_size, n):
+    """Whether ag gathers every rank's (rank + 1) into out."""
+    out.zero_()
+    torch.cuda.synchronize()
+    torch.distributed.barrier()  # no peer writes into out before it is cleared
+    inp = torch.full((n,), rank + 1, dtype=torch.uint32, device="cuda")
+    assert ag(inp, out, n)
+    torch.cuda.synchronize()
+    want = torch.arange(1, world_size + 1, dtype=torch.int32, device="cuda")
+    return torch.equal(out.view(torch.int32), want.repeat_interleave(n))
+
+
+def _test_register_other_peers(rank, world_size, port):
+    """A buffer pooled with other peers is not shared: every PE rejects the registration, and
+    the pooled one keeps working."""
+    import os
+
+    os.environ["MORI_ENABLE_SDMA"] = "1"
+    n = 1 << 16
+    with TorchDistContext(rank=rank, world_size=world_size, master_port=port):
+        shmem.shmem_torch_process_group_init("default")
+        ag1, ag2, ag3 = _allgather_handles(rank, world_size, n, 3)
+        a = torch.zeros(n * world_size, dtype=torch.uint32, device="cuda")
+        b = torch.zeros_like(a)
+        ag1.register_output_buffer(a)
+        ag2.register_output_buffer(a)  # every PE names a: shared
+        assert _gathers_into(ag2, a, rank, world_size, n), "shared registration"
+        # PE 0 names a, pooled with every PE's a; the others name b.
+        with pytest.raises(RuntimeError):
+            ag3.register_output_buffer(a if rank == 0 else b)
+        assert not ag3.is_output_registered(a if rank == 0 else b)
+        assert _gathers_into(ag1, a, rank, world_size, n), "first registration"
+        ag1.deregister_output_buffer(a)
+        torch.distributed.barrier()
+        del ag1, ag2, ag3
+        shmem.shmem_finalize()
+        assert _hip_last_error() == "hipSuccess"
+
+
+def _test_reregister_after_free(rank, world_size, port):
+    """A buffer registered twice and deregistered once leaves the pool: memory allocated later
+    at its address gets its own registration, not the freed buffer's mappings."""
+    import ctypes
+    import os
+
+    from mori.shmem.tensor_utils import MoriShmemBuffer
+
+    os.environ["MORI_ENABLE_SDMA"] = "1"
+    # HIP hands a freed 4 MiB buffer's address back with new memory; smaller buffers can come
+    # back with the old memory, where a stale mapping still works.
+    nbytes = 4 << 20
+    n = nbytes // 4 // world_size
+    with TorchDistContext(rank=rank, world_size=world_size, master_port=port):
+        shmem.shmem_torch_process_group_init("default")
+        hip = _mori_hip()
+        assert hip.hipSetDevice(torch.cuda.current_device()) == 0
+
+        def raw_buffer():
+            ptr = ctypes.c_void_p()
+            assert hip.hipMalloc(ctypes.byref(ptr), ctypes.c_size_t(nbytes)) == 0
+            buf = MoriShmemBuffer(ptr.value, nbytes, torch.uint8)
+            return ptr, torch.as_tensor(buf, device="cuda").view(torch.uint32)
+
+        ag1, ag2 = _allgather_handles(rank, world_size, n, 2)
+        p, tp = raw_buffer()
+        ag1.register_output_buffer(tp)
+        ag2.register_output_buffer(tp)  # never deregistered before q is registered
+        ag1.deregister_output_buffer(tp)
+        del tp
+        torch.cuda.synchronize()
+        # HIP can fail to export new memory at an address a peer still maps.
+        torch.distributed.barrier()
+        assert hip.hipFree(p) == 0
+        q, tq = raw_buffer()
+        print(f"Rank {rank}: freed address reused: {q.value == p.value}")
+        ag1.register_output_buffer(tq)
+        assert _gathers_into(ag1, tq, rank, world_size, n), "buffer at a freed address"
+        ag1.deregister_output_buffer(tq)
+        torch.distributed.barrier()
+        del ag1, ag2, tq
+        torch.cuda.synchronize()
+        assert hip.hipFree(q) == 0
+        shmem.shmem_finalize()
+        assert _hip_last_error() == "hipSuccess"
+
+
 @pytest.mark.parametrize("world_size", (2, 4, 8))
 def test_shmem_apis(world_size):
     """Test shmem APIs (init, malloc, barrier, stream barrier, buffer register)"""
@@ -206,6 +439,54 @@ def test_uniqueid_init(world_size):
     """Test UniqueID-based initialization (without PyTorch distributed)"""
     torch.multiprocessing.spawn(
         _test_uniqueid_init,
+        args=(world_size, get_free_port()),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("sdma", (False, True))
+@pytest.mark.parametrize("mode", ("static_heap", "vmm_heap", "isolation"))
+@pytest.mark.parametrize("world_size", (2, 8))
+def test_finalize_with_live_allocations(world_size, mode, sdma):
+    """shmem_finalize releases allocations that are still live (issue #1169)"""
+    torch.multiprocessing.spawn(
+        _test_finalize_with_live_allocations,
+        args=(world_size, get_free_port(), mode, sdma),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+# Not vmm_heap: AllgatherSdma moves data with SDMA, and VMM heap objects carry no SDMA resources.
+@pytest.mark.parametrize("mode", ("static_heap", "isolation"))
+@pytest.mark.parametrize("world_size", (2, 8))
+def test_register_shmem_buffer(world_size, mode):
+    """Symmetric registration of a shmem_malloc'd buffer (AllgatherSdma's own buffers)"""
+    torch.multiprocessing.spawn(
+        _test_register_shmem_buffer,
+        args=(world_size, get_free_port(), mode),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("world_size", (2, 8))
+def test_register_other_peers(world_size):
+    """A registration whose pointer is pooled with other peers fails on every PE"""
+    torch.multiprocessing.spawn(
+        _test_register_other_peers,
+        args=(world_size, get_free_port()),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("world_size", (2, 8))
+def test_reregister_after_free(world_size):
+    """Registering memory at a freed, deregistered buffer's address maps the new memory"""
+    torch.multiprocessing.spawn(
+        _test_reregister_after_free,
         args=(world_size, get_free_port()),
         nprocs=world_size,
         join=True,

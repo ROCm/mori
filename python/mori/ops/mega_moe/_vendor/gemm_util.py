@@ -43,50 +43,23 @@ from .tensor_shim import buf_copy_store
 from .tensor_shim import ptr_buf_tensor
 from . import comm_ops as _comm_ops
 
-#: below this ``b = 1 + exp2(.)`` 1 / b is a normal float, so the Markstein steps stay in the normal range
-_SILU_FAST_B = 2.0**126
-
 
 @_comm_ops.traced
 def _silu4(g0, g1, g2, g3):
-    """``g * (1 / (1 + exp2(-g log2 e)))`` for 4 values, bit for bit the IEEE expression, in fewer instructions:
-
-    * exp2 without its denormal range reduction (``afn``): that only changes results below 2^-126, and ``1 + e``
-      rounds to 1 for every e < 2^-24 either way, so ``b`` is the same;
-    * 1 / b as the steps LLVM's IEEE fdiv runs when ``v_div_scale`` does not scale (rcp, then 6 fma), which round
-      correctly while 1 / b is a normal float (b < 2^126): the same value, without the two div_scale, div_fmas and
-      div_fixup. A lane with any b >= 2^126 (or inf) takes the IEEE division for its 4 values.
-    """
-    gs = [g0, g1, g2, g3]
-    bs = [
-        fx.Float32(1.0)
-        + fx.exp2(gs[i] * fx.Float32(-1.4426950408889634), fastmath="afn")
-        for i in range_constexpr(4)
-    ]
-    one = fx.Float32(1.0)
-    qs = []
-    for i in range_constexpr(4):
-        b = bs[i]
-        r = fx.Float32(rocdl.rcp(T.f32, b.ir_value()))
-        e0 = fx.Float32(fx.fma(-b, r, one))
-        r1 = fx.Float32(fx.fma(e0, r, r))
-        e1 = fx.Float32(fx.fma(-b, r1, one))
-        q1 = fx.Float32(fx.fma(e1, r1, r1))
-        e2 = fx.Float32(fx.fma(-b, q1, one))
-        qs.append(fx.Float32(fx.fma(e2, r1, q1)))
-    q0, q1_, q2, q3 = qs
-    big = (
-        (bs[0] >= fx.Float32(_SILU_FAST_B))
-        | (bs[1] >= fx.Float32(_SILU_FAST_B))
-        | (bs[2] >= fx.Float32(_SILU_FAST_B))
-        | (bs[3] >= fx.Float32(_SILU_FAST_B))
-    )
-    if big:
-        q0 = one / bs[0]
-        q1_ = one / bs[1]
-        q2 = one / bs[2]
-        q3 = one / bs[3]
-    return g0 * q0, g1 * q1_, g2 * q2, g3 * q3
+    """``g * v_rcp_f32(1 + exp2(-g log2 e))`` for 4 values (mori: aiter's IEEE ``g / (1 + exp(-g))`` was the
+    largest VALU cost of GEMM1's epilogue, and its division fallback path spilled VGPRs). ``v_rcp_f32`` is within
+    1 ulp of 1 / b, not correctly rounded, so a result can differ from the IEEE one in the last place; the product
+    is quantised to fp8 1x32 right after. exp2 skips its denormal range reduction (``afn``): that changes only
+    results below 2^-126, and ``1 + e`` rounds to 1 for every e < 2^-24 either way. For g < -88.7, b = inf and the
+    reciprocal is 0, so the result is -0 (not NaN); for b >= 2^126 the reciprocal flushes to 0 where IEEE gives
+    a subnormal (|result| < 2^-119)."""
+    out = []
+    for g in (g0, g1, g2, g3):
+        b = fx.Float32(1.0) + fx.exp2(
+            g * fx.Float32(-1.4426950408889634), fastmath="afn"
+        )
+        out.append(g * fx.Float32(rocdl.rcp(T.f32, b.ir_value())))
+    return tuple(out)
 
 
 _PACK = 2  # fp4 micro-scale pack (per-32 E8M0): pack_M = pack_N = pack_K = 2
@@ -808,7 +781,7 @@ class SiluQuantEpilogue:
                 for i in range_constexpr(4)
             ]
             return Vec.from_elements(elems, fx.Float32)
-        # ``_silu4``: the bits of g * (1 / (1 + exp2(-g log2 e))) in fewer instructions (-9 / -34 us at 2048 / 8192)
+        # ``_silu4``: g * v_rcp(1 + exp2(-g log2 e)), 1 ulp (flash EP8: -4 / -34 / -63 us at 2048 / 4096 / 8192)
         if self._swiglu_limit <= 0:
             sil = _silu4(*[gv[i] for i in range_constexpr(4)])
             elems = [sil[i] * uv[i] for i in range_constexpr(4)]

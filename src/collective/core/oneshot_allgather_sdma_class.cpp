@@ -143,7 +143,8 @@ AllgatherSdma<T>::~AllgatherSdma() {
   if (async_in_progress_) {
     cancel_async();
   }
-  if (!shmem::ShmemIsInitialized()) {
+  // Finalize already released the memory and registrations of an earlier session.
+  if (!flags_.get_deleter().Live()) {
     registered_output_buffers_.clear();
     flags_.release();
     gen_.release();

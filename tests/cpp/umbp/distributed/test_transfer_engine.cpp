@@ -20,9 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Phase 6 transfer layer, without gRPC or RDMA: every engine's planner,
-// LocalCopyEngine's executor, and CompositeTransferEngine's routing.
-// MoriIoEngine's transfers need a fabric: see test_cross_node_smoke.
+// For fabric-backed MoriIoEngine transfers, see test_cross_node_smoke.
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -98,10 +96,6 @@ void ExpectPlanContract(const std::vector<TransferItem>& items, const TransferPl
   }
   EXPECT_EQ(accepted_bytes, planned_bytes);
 }
-
-// ---------------------------------------------------------------------------
-//  LocalCopyEngine
-// ---------------------------------------------------------------------------
 
 TEST(LocalCopyEngine, CopiesEveryScatteredPage) {
   LocalCopyEngine engine;
@@ -225,10 +219,6 @@ TEST(LocalCopyEngine, MergesWithinEachPairWhenPairsInterleave) {
   EXPECT_EQ(std::vector<size_t>({0, 64}), built.plans[1].dst_offsets);
 }
 
-// ---------------------------------------------------------------------------
-//  HbmCopyEngine
-// ---------------------------------------------------------------------------
-
 TEST(HbmCopyEngine, BuilderMergesAdjacentRanges) {
   HbmCopyEngine engine;
   std::vector<char> src(64, 'x'), dst(64, 0);
@@ -280,7 +270,6 @@ TEST(HbmCopyEngine, BuilderRejectsOutOfBoundsRanges) {
   EXPECT_TRUE(planned.plans.empty());
 }
 
-// A segment never crosses a host registration piece.
 TEST(HbmCopyEngine, BuilderSplitsAtHostRegistrationPieces) {
   HbmCopyEngine engine;
   const uintptr_t piece = HostRegistrationChunkBytes();
@@ -721,8 +710,6 @@ std::vector<TransferFailure> SubmitAndWait(HbmCopyEngine& engine,
   return failures;
 }
 
-// A copy between two buffers on one GPU needs no host registration: the whole
-// batch is one kernel launch, where it used to be one hipMemcpy per fragment.
 TEST(HbmCopyEngine, SameGpuFragmentsTakeOneGatherLaunch) {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
@@ -1200,8 +1187,6 @@ TEST(MoriIoEngine, LocalLoopbackMakesTheGpuTheInitiator) {
   ExpectPlanContract(items, on);
 }
 
-// Unregistered memory is staged through the bounce pool; a full pool starts a
-// new plan.
 TEST(MoriIoEngine, StagesUnregisteredMemoryThroughTheBouncePool) {
   constexpr uint64_t kPool = 1 << 20;
   constexpr uint64_t kItem = 384 << 10;

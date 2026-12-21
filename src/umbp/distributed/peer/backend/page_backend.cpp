@@ -119,8 +119,6 @@ PageBackend::PageBackend(TierType tier, uint64_t page_size, TierConfig cfg,
   InstallTierConfig(std::move(cfg));
 }
 
-// Sugar: build the host source these knobs describe and delegate, so there is
-// one self-allocating constructor body and one Init path.
 PageBackend::PageBackend(TierType tier, uint64_t page_size, OwnershipConfig ownership,
                          std::chrono::milliseconds pending_ttl,
                          std::chrono::milliseconds read_lease_ttl,
@@ -163,7 +161,7 @@ PageBackend::PageBackend(TierType tier, uint64_t page_size,
 PageBackend::~PageBackend() {
   StopReaper();
   Shutdown();
-  // Shutdown cannot release a pool with an unconfirmed owner-pull copy.
+  // Shutdown cannot release a pool with an unconfirmed GPU write.
   // Keep its backing allocation alive until process exit in that case.
   if (owns_memory_) (void)source_.release();
 }
@@ -320,9 +318,10 @@ bool PageBackend::Init(MemoryRegistrar* registrar) {
 void PageBackend::Shutdown() {
   if (!owns_memory_) return;
   std::unique_lock<std::shared_mutex> lock(mutex_);
-  if (std::any_of(pending_.begin(), pending_.end(),
-                  [](const auto& entry) { return entry.second.owner_pull; })) {
-    MORI_UMBP_ERROR("[PageBackend] retaining pool: owner-pull completion is unconfirmed");
+  if (std::any_of(pending_.begin(), pending_.end(), [](const auto& entry) {
+        return entry.second.deadline == std::chrono::steady_clock::time_point::max();
+      })) {
+    MORI_UMBP_ERROR("[PageBackend] retaining pool: GPU write completion is unconfirmed");
     return;
   }
   if (registrar_ != nullptr) {
@@ -337,10 +336,6 @@ void PageBackend::Shutdown() {
   owns_memory_ = false;
   registrar_ = nullptr;
 }
-
-// ---------------------------------------------------------------------------
-//  HostPageMemorySource — host DRAM, verbatim what Init() used to do inline
-// ---------------------------------------------------------------------------
 
 bool HostPageMemorySource::Allocate(const std::vector<uint64_t>& sizes, std::vector<Buffer>* out) {
   HostMemAllocator allocator;
@@ -421,7 +416,7 @@ AllocateResult PageBackend::Allocate(const std::string& key, uint64_t size) {
 }
 
 AllocateResult PageBackend::AllocateLocked(const std::string& key, uint64_t size,
-                                           int preferred_numa_node) {
+                                           int preferred_numa_node, bool hold_until_commit) {
   auto fail = [&](AllocateOutcome outcome, const char* reason) {
     // A full tier fails every put and promotion; log a sample, not each key,
     // since this runs under the exclusive lock.
@@ -486,23 +481,22 @@ AllocateResult PageBackend::AllocateLocked(const std::string& key, uint64_t size
   auto pages = allocator_->Allocate(num_pages, preferred_buffer);
   if (!pages) return fail(AllocateOutcome::kFailedNoSpace, "NO_SPACE");
 
+  AllocateResult out;
   PendingSlot slot;
   slot.slot_id = next_slot_id_.fetch_add(1, std::memory_order_relaxed);
   slot.pages = std::move(*pages);
   slot.size = size;
-  slot.deadline = std::chrono::steady_clock::now() + pending_ttl_;
+  slot.deadline = out.SetPendingLease(hold_until_commit, pending_ttl_);
   slot.generation = allocator_generation_;
   const uint64_t slot_id = slot.slot_id;
   const auto slot_pages = slot.pages;
   pending_[slot_id] = std::move(slot);
 
-  AllocateResult out;
   out.outcome = AllocateOutcome::kSuccessAllocated;
   out.slot_id = slot_id;
   out.pages = slot_pages;
   out.size = size;
   out.page_size = page_size_;
-  out.pending_ttl_ms = PendingTtlMs();
   return out;
 }
 
@@ -512,7 +506,8 @@ std::vector<AllocateResult> PageBackend::BatchAllocate(
   if (entries.empty()) return out;
   std::unique_lock<std::shared_mutex> lock(mutex_);
   for (size_t i = 0; i < entries.size(); ++i) {
-    out[i] = AllocateLocked(entries[i].key, entries[i].size, entries[i].preferred_numa_node);
+    const auto& req = entries[i];
+    out[i] = AllocateLocked(req.key, req.size, req.preferred_numa_node, req.hold_until_commit);
     if (out[i].outcome == AllocateOutcome::kSuccessAllocated) {
       out[i].descs = BuildBufferDescsLocked(out[i].pages);
     }
@@ -591,6 +586,7 @@ bool PageBackend::BeginOwnerPull(uint64_t slot_id) {
       it->second.generation != allocator_generation_ ||
       it->second.deadline <= std::chrono::steady_clock::now())
     return false;
+  it->second.deadline = std::chrono::steady_clock::time_point::max();
   it->second.owner_pull = true;
   return true;
 }
@@ -711,7 +707,7 @@ bool PageBackend::AcquireMigrationRead(const std::string& key, ResolvedEntry* re
   resolved->pages = owned->second.pages;
   resolved->size = owned->second.size;
   resolved->page_size = page_size_;
-  pins_[key] = PinState{next_pin_token_++, std::chrono::steady_clock::now()};
+  pins_[key] = std::chrono::steady_clock::now();
   return true;
 }
 
@@ -728,8 +724,7 @@ bool PageBackend::Contains(const std::string& key) const {
 std::vector<bool> PageBackend::BatchContains(const std::vector<std::string>& keys) const {
   std::vector<bool> out(keys.size(), false);
   if (keys.empty()) return out;
-  // One lock and one hash lookup per key, and nothing allocated per key: an
-  // existence answer needs no page vector, no lease renewal and no LRU touch.
+  // One shared lock covers the batch. Probes leave leases and LRU order unchanged.
   std::shared_lock<std::shared_mutex> lock(mutex_);
   for (size_t i = 0; i < keys.size(); ++i) out[i] = owned_.find(keys[i]) != owned_.end();
   return out;
@@ -859,10 +854,6 @@ void PageBackend::ClearFullSyncAcked() {
   clear_full_sync_pending_.store(false, std::memory_order_release);
 }
 
-// ---------------------------------------------------------------------------
-//  Heartbeat events (drain / snapshot) — MediumBackend + OwnedLocationSource
-// ---------------------------------------------------------------------------
-
 void PageBackend::QueueEventLocked(KvEvent event) {
   // No master, no consumer: DrainPendingEvents is called only by the
   // heartbeat, so queueing here would grow by one entry per put forever.
@@ -915,18 +906,38 @@ std::vector<EvictionOffer> PageBackend::EvictionCandidates(size_t max_count) {
   std::shared_lock<std::shared_mutex> lock(mutex_);
   if (!track_eviction_order_) return out;
   const auto now = std::chrono::steady_clock::now();
+  const int64_t now_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
   std::lock_guard<std::mutex> lru_lock(lru_mutex_);
+  uint64_t walked = 0;
   for (auto it = lru_.rbegin(); it != lru_.rend() && out.size() < max_count; ++it) {
+    ++walked;
     auto owned_it = owned_.find(*it);
     if (owned_it == owned_.end()) continue;  // defensive; lru_/owned_ stay in sync
     // Skip what Evict() refuses for good (a read lease); a pinned key is
     // offered so the caller can count it as in flight.
     if (HasActiveReadLeaseLocked(owned_it->second, now)) continue;
     // Whole pages, as Capacity() counts them.
-    out.push_back(
-        EvictionOffer{*it, static_cast<uint64_t>(owned_it->second.pages.size()) * page_size_});
+    const int64_t idle_ns = now_ns - owned_it->second.last_touch_ns;
+    out.push_back(EvictionOffer{*it,
+                                static_cast<uint64_t>(owned_it->second.pages.size()) * page_size_,
+                                idle_ns > 0 ? idle_ns / 1000000 : 0});
   }
+  most_walked_in_a_hold_ = std::max(most_walked_in_a_hold_, walked);
   return out;
+}
+
+uint64_t PageBackend::MostWalkedInAHoldForTest() const {
+  std::lock_guard<std::mutex> lru_lock(lru_mutex_);
+  return most_walked_in_a_hold_;
+}
+
+MediumBackend::Holding PageBackend::GetHolding(const std::string& key) const {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  const auto it = owned_.find(key);
+  if (it == owned_.end()) return {};
+  const bool leased = HasActiveReadLeaseLocked(it->second, std::chrono::steady_clock::now());
+  return {true, !leased, static_cast<uint64_t>(it->second.pages.size()) * page_size_};
 }
 
 size_t PageBackend::Touch(const std::vector<std::string>& keys) {
@@ -966,6 +977,9 @@ std::vector<bool> PageBackend::Lease(const std::vector<std::string>& keys,
 
 void PageBackend::TouchLruLocked(const std::string& key, OwnedSlot& slot) {
   if (!track_eviction_order_) return;
+  slot.last_touch_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
   if (slot.in_lru) {
     lru_.splice(lru_.begin(), lru_, slot.lru_it);
     return;
@@ -1129,7 +1143,7 @@ void PageBackend::ReaperSweep() {
   // Expire pending slots whose deadline has passed.  No event is emitted:
   // the slot was never owned, master never indexed it.
   for (auto it = pending_.begin(); it != pending_.end();) {
-    if (!it->second.owner_pull && it->second.deadline <= now) {
+    if (it->second.deadline <= now) {
       if (allocator_) allocator_->Deallocate(it->second.pages);
       MORI_UMBP_DEBUG("[PageBackend] reaped pending slot {} ({} bytes)", it->first,
                       it->second.size);
@@ -1144,8 +1158,8 @@ void PageBackend::ReaperSweep() {
   // segments — freeing would be a use-after-free); this is purely an
   // observability signal that a copy worker is stuck.
   constexpr std::chrono::seconds kLongRunningPinWarn{30};
-  for (const auto& [key, pin] : pins_) {
-    if (now - pin.acquired_at > kLongRunningPinWarn) {
+  for (const auto& [key, acquired_at] : pins_) {
+    if (now - acquired_at > kLongRunningPinWarn) {
       MORI_UMBP_WARN("[PageBackend] copy pin for key='{}' held >{}s — copy worker stuck?", key,
                      kLongRunningPinWarn.count());
     }
@@ -1163,10 +1177,6 @@ void PageBackend::ReaperSweep() {
     }
   }
 }
-
-// ---------------------------------------------------------------------------
-//  Factory
-// ---------------------------------------------------------------------------
 
 std::unique_ptr<MediumBackend> MakePageBackend(TierType tier, uint64_t page_size,
                                                PageBackend::OwnershipConfig ownership,

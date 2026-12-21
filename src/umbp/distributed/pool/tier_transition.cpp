@@ -19,9 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
 #include "umbp/distributed/pool/tier_transition.h"
 
 #include <algorithm>
@@ -122,14 +119,23 @@ TierTransitionResult TierTransitionExecutor::Execute(
 
     if (allocation.outcome == AllocateOutcome::kSuccessAllocated) {
       std::vector<TransferItem> transfers;
+      const auto transfer_start = std::chrono::steady_clock::now();
       if (!BuildTransfers(source, resolved, target, allocation, &transfers) ||
           !transfer_engine_->Transfer(transfers, nullptr)) {
         target->BatchAbort({allocation.slot_id});
         result.retryable = true;
         continue;
       }
+      // Written into the target's file: that was its device write, the commit only seals it.
+      const uint64_t in_place_nanos =
+          allocation.file_ref.IsFile()
+              ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - transfer_start)
+                                          .count())
+              : 0;
       result.bytes_read += resolved.size;
-      auto committed = target->BatchCommit({CommitRequest{allocation.slot_id, key}});
+      auto committed =
+          target->BatchCommit({CommitRequest{allocation.slot_id, key, in_place_nanos}});
       if (committed.empty() || !committed.front().success) {
         target->BatchAbort({allocation.slot_id});
         result.retryable = true;

@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -806,6 +807,8 @@ int ShmemInit(application::BootstrapNetwork* bootNet) {
     }
   }
 
+  static std::atomic<uint64_t> lastSessionId{0};
+  states->sessionId = ++lastSessionId;
   states->status = ShmemStatesStatus::Initialized;
   MORI_SHMEM_INFO("Shmem initialization completed");
   return 0;
@@ -813,6 +816,11 @@ int ShmemInit(application::BootstrapNetwork* bootNet) {
 
 bool ShmemIsInitialized() {
   return ShmemStatesSingleton::GetInstance()->status == ShmemStatesStatus::Initialized;
+}
+
+uint64_t ShmemSessionId() {
+  ShmemStates* states = ShmemStatesSingleton::GetInstance();
+  return states->status == ShmemStatesStatus::Initialized ? states->sessionId : 0;
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -852,24 +860,10 @@ static void FinalizeVMMHeap(ShmemStates* states) {
 static void FinalizeStaticHeap(ShmemStates* states) {
   MORI_SHMEM_TRACE("Finalizing static heap");
 
-  // Free CPU-side metadata
-  free(states->memoryStates->staticHeapObj.cpu->peerPtrs);
-  free(states->memoryStates->staticHeapObj.cpu->peerRkeys);
-  free(states->memoryStates->staticHeapObj.cpu->ipcMemHandles);
-
-  // Deregister RDMA memory region
-  application::RdmaDeviceContext* rdmaDeviceContext =
-      states->rdmaStates->commContext->GetRdmaDeviceContext();
-  if (rdmaDeviceContext) {
-    rdmaDeviceContext->DeregisterRdmaMemoryRegion(states->memoryStates->staticHeapBasePtr);
-  }
-
-  free(states->memoryStates->staticHeapObj.cpu);
-
-  // Clean up GPU side metadata
-  HIP_RUNTIME_CHECK(hipFree(states->memoryStates->staticHeapObj.gpu->peerPtrs));
-  HIP_RUNTIME_CHECK(hipFree(states->memoryStates->staticHeapObj.gpu->peerRkeys));
-  HIP_RUNTIME_CHECK(hipFree(states->memoryStates->staticHeapObj.gpu));
+  // Releases what registration set up: the RDMA region, the peers' IPC mappings, the SDMA
+  // resources and the metadata. Sub-regions still live are released after, with the manager.
+  states->memoryStates->symmMemMgr->DeregisterHeapObj(states->memoryStates->staticHeapObj);
+  states->memoryStates->staticHeapObj = application::SymmMemObjPtr{};
 
   // Free the actual heap memory
   HIP_RUNTIME_CHECK(hipFree(states->memoryStates->staticHeapBasePtr));

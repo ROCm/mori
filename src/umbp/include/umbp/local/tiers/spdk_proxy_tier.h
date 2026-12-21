@@ -55,6 +55,9 @@ class SpdkProxyTier : public TierBackend {
   bool Exists(const std::string& key) const override;
   bool Evict(const std::string& key) override;
   std::pair<size_t, size_t> Capacity() const override;
+  // What the daemon's tier charges for the value: whole blocks of the device, whose size
+  // the daemon tells in the shared header.  Not attached: the value's own bytes.
+  uint64_t ChargedBytes(const std::string& key, size_t size) const override;
   void Clear() override;
   TierCapabilities Capabilities() const override;
 
