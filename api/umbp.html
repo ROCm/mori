@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Master Client &mdash; MORI development (58d7e1132) documentation</title>
+  <title>UMBP Master Client &mdash; MORI development (c0ec3fc2a) documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
 
   
       <script src="../_static/jquery.js?v=5d32c60e"></script>
       <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../_static/documentation_options.js?v=9e989608"></script>
+      <script src="../_static/documentation_options.js?v=2ceb5297"></script>
       <script src="../_static/doctools.js?v=9bcbadda"></script>
       <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/js/theme.js"></script>
@@ -180,10 +180,10 @@ event forwarding normally uses the distributed UMBP client owned by
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span># After cmake build
 build/src/umbp/umbp_master
 
-# Inside an installed wheel (auto-detected by UMBPMasterClient)
-python/mori/umbp_master
+# Importing mori.umbp discovers this binary under site-packages
+mori/umbp_master
 
-# Override at runtime
+# Set the override before importing mori.umbp
 export UMBP_MASTER_BIN=/path/to/umbp_master
 </pre></div>
 </div>
@@ -239,10 +239,9 @@ cmake<span class="w"> </span>..<span class="w"> </span>-DBUILD_UMBP<span class="
 make<span class="w"> </span>-j<span class="k">$(</span>nproc<span class="k">)</span><span class="w"> </span>umbp_master
 </pre></div>
 </div>
-<p>The Python <code class="docutils literal notranslate"><span class="pre">mori.umbp</span></code> package auto-detects <code class="docutils literal notranslate"><span class="pre">umbp_master</span></code> packaged inside the
-wheel and exports <code class="docutils literal notranslate"><span class="pre">UMBP_MASTER_BIN</span></code> to that path (see
-<code class="docutils literal notranslate"><span class="pre">mori/python/mori/umbp/__init__.py::_configure_packaged_umbp_master</span></code>). Set
-<code class="docutils literal notranslate"><span class="pre">UMBP_MASTER_BIN</span></code> explicitly to point at a custom build.</p>
+<p>Importing <code class="docutils literal notranslate"><span class="pre">mori.umbp</span></code> sets <code class="docutils literal notranslate"><span class="pre">UMBP_MASTER_BIN</span></code> to the executable
+<code class="docutils literal notranslate"><span class="pre">umbp_master</span></code> bundled in the wheel when available. To use a custom
+build, set <code class="docutils literal notranslate"><span class="pre">UMBP_MASTER_BIN</span></code> before importing the package.</p>
 <hr class="docutils" />
 <p><strong>Imports:</strong></p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">mori.cpp</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
