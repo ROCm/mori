@@ -37,6 +37,20 @@ class L1MemoryInDoubtError(RuntimeError):
 _LIVE_NATIVE_L1_MEMORY: dict[int, NativeL1Memory] = {}
 
 
+# The interface levels of the native extension this helper was written for.
+# A level grows only by additions (a new function, a new keyword argument with
+# a default), so an extension at a higher level serves this helper and any
+# caller written for a lower one. Compare with a minimum, never for equality:
+# an equality check turns every addition into a failure to start.
+_NATIVE_L1_FABRIC_LEVEL = 3
+_NATIVE_L1_NAMED_LAYOUT_LEVEL = 1
+
+
+def _at_least(module, name: str, level: int) -> bool:
+    value = getattr(module, name, None)
+    return type(value) is int and value >= level
+
+
 def require_native_l1_support(module=None):
     """Return the compatible native extension without initializing a GPU."""
     if module is None:
@@ -47,12 +61,14 @@ def require_native_l1_support(module=None):
                 "Native L1 FABRIC needs mori_umbp_l1 on PYTHONPATH, built with "
                 "-DBUILD_UMBP_L1_PYTHON=ON"
             ) from exc
-    if getattr(module, "NATIVE_L1_FABRIC_VERSION", None) != 3 or not callable(
-        getattr(module, "export_fabric_memory", None)
-    ):
+    if not _at_least(
+        module, "NATIVE_L1_FABRIC_VERSION", _NATIVE_L1_FABRIC_LEVEL
+    ) or not callable(getattr(module, "export_fabric_memory", None)):
         raise RuntimeError(
-            "Native L1 FABRIC needs the matching mori_umbp_l1 extension "
-            "(NATIVE_L1_FABRIC_VERSION=3 with export_fabric_memory)"
+            "Native L1 FABRIC needs a mori_umbp_l1 extension with "
+            f"NATIVE_L1_FABRIC_VERSION >= {_NATIVE_L1_FABRIC_LEVEL} and "
+            "export_fabric_memory (found "
+            f"{getattr(module, 'NATIVE_L1_FABRIC_VERSION', None)!r})"
         )
     return module
 
@@ -175,7 +191,11 @@ class NativeL1Memory:
 
             if identities is not None:
                 identities = list(identities)
-                if getattr(self._module, "NATIVE_L1_NAMED_LAYOUT_VERSION", 0) != 1:
+                if not _at_least(
+                    self._module,
+                    "NATIVE_L1_NAMED_LAYOUT_VERSION",
+                    _NATIVE_L1_NAMED_LAYOUT_LEVEL,
+                ):
                     raise RuntimeError("native L1 named layout support is required")
                 if (
                     len(identities) != len(layout)

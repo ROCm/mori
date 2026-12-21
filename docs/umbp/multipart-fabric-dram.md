@@ -71,7 +71,10 @@ The service acknowledges named layout support and peer grants echo the full
 schema; older services cannot silently ignore identities.
 
 Install matching Python, native L1, MORI-IO and kernel artifacts on both sides:
-`NATIVE_L1_FABRIC_VERSION=3` and `NATIVE_L1_NAMED_LAYOUT_VERSION=1`.
+`NATIVE_L1_FABRIC_VERSION` 3 or later and `NATIVE_L1_NAMED_LAYOUT_VERSION` 1 or
+later. The two are interface levels of the Python extension, not wire versions:
+they grow only by additions, and a caller compares with a minimum
+(`mori.umbp_l1.require_native_l1_support` does it for FABRIC).
 FABRIC v3 preserves current main's Attach tags (part 7, count 8, kind 9)
 and positional part arguments. Earlier integration snapshots used other
 wire tags; rebuild matching clients and services together.

@@ -62,6 +62,10 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
   m.attr("OP_HOLD") = static_cast<uint32_t>(OpKind::kHold);
   m.attr("OP_RELEASE") = static_cast<uint32_t>(OpKind::kRelease);
   m.attr("OP_PUBLISH") = static_cast<uint32_t>(OpKind::kPublish);
+  // Interface levels of this module. Raise one only for an addition (a new
+  // function, a new keyword argument with a default): callers compare with a
+  // minimum, so a module at a higher level still serves them. A change that
+  // breaks an existing call needs a new name, not a new number.
   m.attr("NATIVE_L1_FABRIC_VERSION") = 3;
   m.attr("NATIVE_L1_NAMED_LAYOUT_VERSION") = 1;
   py::register_exception<FetchInDoubtError>(m, "FetchInDoubtError", PyExc_RuntimeError);
