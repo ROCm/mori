@@ -1971,7 +1971,8 @@ void PoolManager::UnvacateLocked(Pool* pool, uint32_t slot) {
 }
 
 bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::string>* evicted,
-                                 bool settled_only, std::vector<StoreSlot>* victims) {
+                                 bool settled_only, std::vector<StoreSlot>* victims,
+                                 uint32_t* unwritable_withheld) {
   // Vacant slots whose owner's writes have landed since they were released.
   while (!pool->unsettled.empty() && pool->unsettled.begin()->first <= pool->committed) {
     pool->vacant.insert(pool->unsettled.begin()->second);
@@ -2000,6 +2001,11 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
   const auto takeable = [&](const Slot& s) {
     return s.pins == 0 && s.writers == 0 && (!settled_only || Fillable(*pool, s));
   };
+  // A last copy whose owner has not committed the stamp yet cannot be written
+  // to the backing store: skip it and return a short grant instead of losing it.
+  const auto unwritable_last_copy = [&](const Slot& s) {
+    return NeedsWriteBackLocked(pool, s) && !Readable(*pool, s);
+  };
   // How many pools of the group hold `s`'s key, this one included.
   const auto copies = [&](const Slot& s) -> size_t {
     return s.content == nullptr ? 0 : s.content->second.size();
@@ -2008,10 +2014,16 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
   // after exhausting eligible LRU slots.
   bool found = false;
   uint32_t victim = 0;
+  uint32_t skipped_unwritable = 0;
   for (uint32_t it = pool->lru.head; it != kNoSlot;) {
     Slot& s = pool->slots[it];
     const uint32_t next = s.next;
     if (!takeable(s)) {
+      it = next;
+      continue;
+    }
+    if (unwritable_last_copy(s)) {
+      ++skipped_unwritable;
       it = next;
       continue;
     }
@@ -2028,14 +2040,22 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
   if (!found) {
     for (uint32_t candidate = pool->kept.head; candidate != kNoSlot;
          candidate = pool->slots[candidate].next) {
-      if (takeable(pool->slots[candidate])) {
-        victim = candidate;
-        found = true;
-        break;
+      const Slot& s = pool->slots[candidate];
+      if (!takeable(s)) continue;
+      if (unwritable_last_copy(s)) {
+        ++skipped_unwritable;
+        continue;
       }
+      victim = candidate;
+      found = true;
+      break;
     }
   }
-  if (!found) return take_unsettled();
+  if (!found) {
+    if (skipped_unwritable > 0 && unwritable_withheld != nullptr)
+      *unwritable_withheld += skipped_unwritable;
+    return take_unsettled();
+  }
   Slot& s = pool->slots[victim];
   *slot = victim;
   UncacheLocked(pool, victim);
@@ -2543,7 +2563,8 @@ AllocateResult PoolManager::Allocate(const std::string& pool_id, uint32_t count,
     uint32_t slot = 0;
     const bool required = result.slots.size() < min_count;
     if (TakeFreeLocked(pool, &slot, required ? &result.evicted_keys : nullptr,
-                       /*settled_only=*/false, &victims)) {
+                       /*settled_only=*/false, &victims,
+                       required ? &result.unwritable_withheld : nullptr)) {
       pool->slots[slot].state = SlotState::kHeld;
       ++pool->held;
       result.slots.push_back(slot);

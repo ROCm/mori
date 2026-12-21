@@ -269,6 +269,7 @@ struct AllocateResult {
   Status status;
   std::vector<uint32_t> slots;
   std::vector<std::string> evicted_keys;
+  uint32_t unwritable_withheld = 0;
 };
 
 // How a Fetch places what it copies (`PoolManager::Fetch`).
@@ -830,7 +831,8 @@ class PoolManager {
   // and not yet in the backing store is appended: the caller writes it back
   // before anything writes the slot.
   bool TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::string>* evicted,
-                      bool settled_only = false, std::vector<StoreSlot>* victims = nullptr);
+                      bool settled_only = false, std::vector<StoreSlot>* victims = nullptr,
+                      uint32_t* unwritable_withheld = nullptr);
   // The pool's store call; `.store` is null when the pool has none.
   StoreCall StoreCallLocked(const Pool* pool) const;
   bool BackedLocked(const Pool* pool) const {

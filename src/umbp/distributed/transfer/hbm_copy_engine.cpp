@@ -1035,6 +1035,67 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
   return done;
 }
 
+// ---------------------------------------------------------------------------
+//  Per-thread async copy streams
+//
+//  One stream per thread per device.  hipMemcpy submits to the null (default)
+//  stream, which is serialized across all threads on a device — multiple
+//  threads calling hipMemcpy to the same device cannot overlap even when the
+//  hardware has several SDMA channels.  Using per-thread non-blocking streams
+//  lets each thread's copies proceed on an independent SDMA channel; with N
+//  threads (UMBP_L1_DRAM_THREADS) each holding a stream, we can saturate up
+//  to N SDMA channels at once instead of one.
+//
+//  Streams are created lazily on first use and are never destroyed (device
+//  lifetimes outlast threads in the typical teardown order; leaking them avoids
+//  a use-after-destroy race during static teardown).
+//
+//  UMBP_HBM_COPY_ASYNC=0 falls back to the original blocking hipMemcpy, for
+//  debugging or platforms where the per-thread stream is slower.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool AsyncCopyEnabled() {
+  static const bool enabled = [] {
+    const char* val = std::getenv("UMBP_HBM_COPY_ASYNC");
+    // On by default; opt out with =0, off, or false.
+    if (val == nullptr) return true;
+    const std::string s(val);
+    return !s.empty() && s != "0" && s != "off" && s != "false";
+  }();
+  return enabled;
+}
+
+// Per-thread copy stream, one per device ordinal.  -1 means "not yet created"
+// or "creation failed for this device".  Stored as raw handles because
+// thread_local destructors race with the HIP runtime shutdown.
+struct ThreadCopyStreams {
+  static constexpr int kMaxDevices = 16;
+  hipStream_t streams[kMaxDevices];
+  ThreadCopyStreams() {
+    for (auto& s : streams) s = reinterpret_cast<hipStream_t>(-1);
+  }
+};
+
+thread_local ThreadCopyStreams tl_copy_streams;
+
+// Returns the thread's stream for `device`, creating it on first call.
+// Returns nullptr when stream creation fails.
+hipStream_t GetAsyncStream(int device) {
+  if (device < 0 || device >= ThreadCopyStreams::kMaxDevices) return nullptr;
+  hipStream_t& ref = tl_copy_streams.streams[device];
+  if (ref == reinterpret_cast<hipStream_t>(-1)) {
+    // hipStreamNonBlocking: does not synchronize with the null stream, so
+    // it is fully independent and can run on its own SDMA channel.
+    hipStream_t s = nullptr;
+    ref = (hipStreamCreateWithFlags(&s, hipStreamNonBlocking) == hipSuccess) ? s : nullptr;
+  }
+  return ref;
+}
+
+}  // namespace
+
 std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> plans) {
   if (plans.empty()) return nullptr;
 
@@ -1076,11 +1137,31 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
   // The pass may have left the current device anywhere.
   current_device = -1;
 
+  // Whether to use per-thread async streams (the default) or fall back to
+  // blocking hipMemcpy (UMBP_HBM_COPY_ASYNC=0).  The async path pipelines all
+  // of this thread's copies onto one SDMA channel; combined with
+  // UMBP_L1_DRAM_THREADS > 1, threads run on independent channels.
+  const bool use_async = AsyncCopyEnabled();
+  hipStream_t async_stream = nullptr;  // current thread's stream for current_device
+  int async_stream_device = -1;        // device the stream was acquired for
+  int stream_failed_device = -2;       // device whose stream creation failed (mismatch = ok)
+
   for (size_t plan_index = 0; plan_index < plans.size(); ++plan_index) {
     const auto& plan = plans[plan_index];
     if (gathered[plan_index] != 0) continue;
     const int want_device = DeviceFor(plan);
     if (want_device >= 0 && want_device != current_device) {
+      // Switching device: sync the previous device's stream before moving on.
+      if (use_async && async_stream != nullptr && async_stream_device == current_device) {
+        const hipError_t serr = hipStreamSynchronize(async_stream);
+        if (serr != hipSuccess) {
+          MORI_UMBP_ERROR("[HbmCopyEngine] hipStreamSynchronize dev={} failed: {}", current_device,
+                          hipGetErrorString(serr));
+          // Don't add a failure here: individual plan failures were already added.
+        }
+        async_stream = nullptr;
+        async_stream_device = -1;
+      }
       if (!device_touched) {
         if (hipGetDevice(&entry_device) != hipSuccess) entry_device = -1;
         device_touched = true;
@@ -1095,6 +1176,15 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
         continue;
       }
       current_device = want_device;
+      if (use_async && want_device != stream_failed_device) {
+        async_stream = GetAsyncStream(want_device);
+        if (async_stream == nullptr) {
+          stream_failed_device = want_device;
+          MORI_UMBP_WARN("[HbmCopyEngine] async stream unavailable for dev={}, using hipMemcpy",
+                         want_device);
+        }
+        async_stream_device = want_device;
+      }
     }
 
     const hipMemcpyKind kind = KindFor(plan.src, plan.dst);
@@ -1104,52 +1194,86 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
     // One failure per PLAN, not per segment: the plan is the unit a tag set
     // maps back to, and a partially-copied key is failed wholesale anyway.
     //
-    // hipMemcpy is BLOCKING, so this loop is already launch-to-completion and
-    // the debug clock below needs no synchronize of its own.
-    //
-    // Coalesce adjacent segments before issuing hipMemcpy.  When DRAM pages are
-    // sequential in both source and destination (the common case: a key's pages
-    // occupy a contiguous run in both the DRAM pool buffer and the caller's GPU
-    // buffer) each run merges into one large call.  This is critical on the H2D
-    // pageable path: hipMemcpy without hipHostRegister allocates a temporary
-    // pinned staging buffer per call, and the per-call overhead dominates for
-    // small (e.g. 64 KiB) pages — 32,000 calls × ~50 µs ≈ 1.6 s for 500 keys.
+    // Coalesce adjacent segments before issuing the copy call.  When DRAM
+    // pages are sequential in both source and destination (the common case:
+    // a key's pages occupy a contiguous run in both the DRAM pool buffer and
+    // the caller's GPU buffer) each run merges into one large call.  This is
+    // critical on the H2D pageable path: hipMemcpy without hipHostRegister
+    // allocates a temporary pinned staging buffer per call, and the per-call
+    // overhead dominates for small (e.g. 64 KiB) pages.
     size_t plan_bytes = 0;
     const auto started = std::chrono::steady_clock::now();
     hipError_t err = hipSuccess;
     const size_t piece = HostRegistrationChunkBytes();
+    hipStream_t stream = (use_async && async_stream != nullptr) ? async_stream : nullptr;
     for (size_t i = 0; i < plan.sizes.size();) {
       // Never across a host registration piece: the builder split there, and a
       // merged call fails with "invalid argument" (CoalescedRunEnd).
       size_t coalesced = 0;
       const size_t j = CoalescedRunEnd(plan, i, piece, &coalesced);
-      err = hipMemcpy(dst + plan.dst_offsets[i], src + plan.src_offsets[i], coalesced, kind);
+      if (stream != nullptr) {
+        // Async: submit to per-thread stream; sync happens after all plans for
+        // this device (or at the end of Submit).  Multiple threads submit to
+        // independent streams → independent SDMA channels run in parallel.
+        err = hipMemcpyAsync(dst + plan.dst_offsets[i], src + plan.src_offsets[i], coalesced, kind,
+                             stream);
+      } else {
+        // Fallback: blocking hipMemcpy (null stream, serialized across threads).
+        err = hipMemcpy(dst + plan.dst_offsets[i], src + plan.src_offsets[i], coalesced, kind);
+      }
       if (err != hipSuccess) break;
       plan_bytes += coalesced;
       i = j;
     }
+    // Sync the per-plan stream only in the blocking fallback; in the async path
+    // we batch the sync over all plans (after the loop).
+    if (stream != nullptr && err == hipSuccess) {
+      // No per-plan sync here: let all plans for this device pile onto the
+      // stream and sync once at the end.  If a later plan fails, the stream
+      // sync below will drain any in-flight copies for that device.
+    } else if (stream != nullptr && err != hipSuccess) {
+      // Drain the stream so none of the queued copies land on partially-failed
+      // destinations.
+      (void)hipStreamSynchronize(stream);
+    }
     if (debug && err == hipSuccess) {
+      // For the async path, started→now measures submission time, not
+      // completion.  Completion time is not attributed per plan in the async
+      // path; the aggregate is visible through UMBP_HBM_COPY_DEBUG_SUMMARY_SEC.
       const double seconds = Seconds(started, std::chrono::steady_clock::now());
       Stats().Record(CopyPath::kHipMemcpy, plan.sizes.size(), static_cast<double>(plan_bytes),
                      seconds);
       if (DebugSampleThisCall()) {
         const size_t mean = plan.sizes.empty() ? 0 : plan_bytes / plan.sizes.size();
         MORI_UMBP_INFO(
-            "[HbmCopyEngine][dbg] path=hipMemcpy dev={} kind={} segs={} bytes={} seg_mean={} "
+            "[HbmCopyEngine][dbg] path={} dev={} kind={} segs={} bytes={} seg_mean={} "
             "seconds={:.6f} GiBps={:.3f} why_not_gather={}",
-            want_device, KindName(kind), plan.sizes.size(), plan_bytes, mean, seconds,
+            stream != nullptr ? "hipMemcpyAsync" : "hipMemcpy", want_device, KindName(kind),
+            plan.sizes.size(), plan_bytes, mean, seconds,
             GiBps(static_cast<double>(plan_bytes), seconds),
             GatherSkipName(plan_index < skips.size() ? skips[plan_index]
                                                      : GatherSkip::kUnrecorded));
-        LogPlanGeometry("hipMemcpy", plan_index, plan, want_device);
+        LogPlanGeometry(stream != nullptr ? "hipMemcpyAsync" : "hipMemcpy", plan_index, plan,
+                        want_device);
       }
     }
     if (err != hipSuccess) {
-      MORI_UMBP_ERROR("[HbmCopyEngine] hipMemcpy kind={} dev={} failed: {}", static_cast<int>(kind),
+      MORI_UMBP_ERROR("[HbmCopyEngine] {} kind={} dev={} failed: {}",
+                      stream != nullptr ? "hipMemcpyAsync" : "hipMemcpy", static_cast<int>(kind),
                       want_device, hipGetErrorString(err));
       failures.push_back(TransferFailure{plan.tags, static_cast<uint32_t>(err),
                                          std::string("hipMemcpy: ") + hipGetErrorString(err),
                                          std::string("hbm:dev") + std::to_string(want_device)});
+    }
+  }
+
+  // Drain the per-thread stream for the last device: all async copies for
+  // this Submit call must have landed before we return a SettledHandle.
+  if (use_async && async_stream != nullptr) {
+    const hipError_t serr = hipStreamSynchronize(async_stream);
+    if (serr != hipSuccess) {
+      MORI_UMBP_ERROR("[HbmCopyEngine] final hipStreamSynchronize dev={} failed: {}",
+                      async_stream_device, hipGetErrorString(serr));
     }
   }
 

@@ -410,6 +410,24 @@ set_tests_properties(umbp_cross_node_smoke umbp_pool_client_batch_put
 add_executable(bench_umbp_pool_rules bench_pool_rules.cpp)
 target_link_libraries(bench_umbp_pool_rules PRIVATE umbp_common)
 
+# HBM→DRAM write-path bandwidth benchmark: L1 pool eviction → DRAM backing
+# store under realistic KV-block sizes.  Requires real GPU hardware; use
+# BENCH_BLOCK_MB / BENCH_TOTAL_MB / UMBP_L1_DRAM_THREADS / UMBP_HBM_COPY_ASYNC
+# to control the benchmark.  Built but NOT registered with add_test (manual).
+add_executable(bench_hbm_dram_bandwidth bench_hbm_dram_bandwidth.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(bench_hbm_dram_bandwidth PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  bench_hbm_dram_bandwidth
+  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
+          gtest_main)
+if(TARGET hip::host)
+  target_link_libraries(bench_hbm_dram_bandwidth PRIVATE hip::host)
+  target_compile_definitions(bench_hbm_dram_bandwidth
+                             PRIVATE __HIP_PLATFORM_AMD__)
+endif()
+
 # ===========================================================================
 # Metadata-store / external-KV / SSD-tier suite (migrated from src/umbp/tests).
 # These link umbp_common (pure logic). Each binary is registered as a single
