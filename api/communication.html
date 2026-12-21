@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Communication APIs &mdash; MORI development (61c489c1c) documentation</title>
+  <title>Communication APIs &mdash; MORI development (f0edf8867) documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
 
   
       <script src="../_static/jquery.js?v=5d32c60e"></script>
       <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../_static/documentation_options.js?v=44af70cc"></script>
+      <script src="../_static/documentation_options.js?v=5339cd0e"></script>
       <script src="../_static/doctools.js?v=9bcbadda"></script>
       <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/js/theme.js"></script>
@@ -278,28 +278,147 @@ settings do not fail.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_FUSED_RECV</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code>. Set <code class="docutils literal notranslate"><span class="pre">1</span></code> to fold receive waits into the copy passes. One wave
-per CTA waits, then an acquire and CTA barrier release the copy waves.</p></td>
+per block waits, then an acquire and block barrier release the copy waves.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_FUSED_RECV_CTAS</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_FUSED_RECV_BLOCKS</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code>, meaning half the compute units this process may use: the
 device’s, or its share under <code class="docutils literal notranslate"><span class="pre">HSA_CU_MASK</span></code>. Grid ceiling for the
-fused receive copies; ignored unless <code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_FUSED_RECV=1</span></code>.</p></td>
+fused receive copies; ignored unless <code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_FUSED_RECV=1</span></code>.
+The former name, <code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_FUSED_RECV_CTAS</span></code>, is still accepted.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_DIRECT</span></code></p></td>
+<td><p>Unset: on for an op on gfx950 without a quantized combine (the
+segmented layout directly, the compact one through
+<code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_COMPACT_RESERVE</span></code>), off otherwise. <code class="docutils literal notranslate"><span class="pre">1</span></code> turns it on
+(also on gfx942), <code class="docutils literal notranslate"><span class="pre">0</span></code> off, which also turns compact reserve off. Direct sources have the copy engines read the tokens where the
+caller left them: dispatch posts each peer’s rows from the input, one
+packet per run of adjacent source tokens (and, in the segmented layout,
+one more for the run’s scale rows), and combine posts each peer’s rows
+from the expert output, so neither send phase gathers them first. The
+dispatch input and scales and the combine input are read until the
+matching <code class="docutils literal notranslate"><span class="pre">dispatch_recv</span></code> / <code class="docutils literal notranslate"><span class="pre">combine_recv</span></code>: do not write them in between,
+and do not pass a tensor this op returns from a receive as the dispatch
+input. The op’s arena then leaves out the send staging the engines no
+longer read, about a third of it, so every rank must use the same
+value. Needs early notification; ignored
+without it. <code class="docutils literal notranslate"><span class="pre">1</span></code> is refused with a quantized combine (<code class="docutils literal notranslate"><span class="pre">quant_type</span></code>),
+which is packed on the send side. gfx942 and gfx950 only.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_FUSE_META</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code>. With direct sources (<code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_DIRECT</span></code>) on an op whose
+<code class="docutils literal notranslate"><span class="pre">async_ll_recv_layout</span></code> resolves to <code class="docutils literal notranslate"><span class="pre">&quot;segmented&quot;</span></code>, slot assignment
+also writes the metadata rows, so a segmented round’s <code class="docutils literal notranslate"><span class="pre">dispatch_send</span></code>
+runs two passes instead of three; compact reserve needs it. <code class="docutils literal notranslate"><span class="pre">0</span></code> keeps
+the separate metadata pass, and on a compact op also turns compact
+reserve off, which changes the arena, so every rank must use the same
+value. Otherwise ignored without direct sources.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_COMPACT_RESERVE</span></code></p></td>
+<td><p>Applies to a compact op with early notification (single-node SDMA);
+segmented, LSA and multi-node ops ignore it. Unset: on for such an op on
+gfx950 without a <code class="docutils literal notranslate"><span class="pre">quant_type</span></code> unless <code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_DIRECT</span></code> or
+<code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_FUSE_META</span></code> is <code class="docutils literal notranslate"><span class="pre">0</span></code>; <code class="docutils literal notranslate"><span class="pre">0</span></code> turns it off; <code class="docutils literal notranslate"><span class="pre">1</span></code> requires
+it, and is refused there on another arch, with a <code class="docutils literal notranslate"><span class="pre">quant_type</span></code>, or with
+either of those set to <code class="docutils literal notranslate"><span class="pre">0</span></code>. Each source reserves its rows’
+range in every receiver’s recv views with one remote atomic per peer,
+and the copy engines place rows, scales and metadata there, so
+<code class="docutils literal notranslate"><span class="pre">dispatch_recv</span></code> copies nothing. Direct sources and fused metadata
+come with it. The views keep the compact contract, a dense prefix of
+<code class="docutils literal notranslate"><span class="pre">total_recv</span></code> rows located by the reverse map, but sources appear in
+arrival order (each source’s rows contiguous, in slot order), and since
+peers write them the views are valid only until this rank’s
+<code class="docutils literal notranslate"><span class="pre">combine_send</span></code>. A combine input inside the recv views (an expert run
+in place on them) is first copied to <code class="docutils literal notranslate"><span class="pre">combine_in_view()</span></code>; any other
+tensor, or <code class="docutils literal notranslate"><span class="pre">combine_in_view()</span></code> itself, is sent in place. The arena
+leaves out the dispatch landing, so every rank must use the same value.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_SEND_BLOCKS</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code>, meaning the whole device. Grid ceiling for the send-side copy
+passes: slot assignment and the dispatch and combine gathers (not the
+LSA transport’s fused dispatch gather). A positive value is rounded down
+to a multiple of the world size, and up to the world size if smaller; it
+never widens a pass’s default grid. With direct sources and
+fused metadata (<code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_FUSE_META</span></code>, on by default) in the
+segmented layout, or with compact reserve, it also
+sets the send transfer’s blocks per peer,
+ceiling / world size (one when 0), up to the device.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_RECV_BLOCKS</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code>, meaning the whole device. Grid ceiling for the receive-side copy
+passes: the dispatch and combine receive copies, in either receive
+layout. Rounded like <code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_SEND_BLOCKS</span></code>. On gfx942 and gfx950
+the segmented <code class="docutils literal notranslate"><span class="pre">dispatch_recv</span></code>, which copies no tokens, already runs
+on at most two rows per thread of its largest round, world size times
+the largest segment stride (16 blocks of 1024 threads at EP8 and 4096
+tokens per rank); the ceiling only lowers that. With
+<code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_FUSED_RECV=1</span></code> the lower of this and the fused receive
+ceiling (<code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_FUSED_RECV_BLOCKS</span></code>, half the usable compute units
+by default) applies.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_SEND_BLOCKS_SCHEDULE</span></code>,
+<code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_RECV_BLOCKS_SCHEDULE</span></code></p></td>
+<td><p>Unset: one ceiling per op, from the two variables above. Set to
+<code class="docutils literal notranslate"><span class="pre">tokens:blocks</span></code> pairs, for example <code class="docutils literal notranslate"><span class="pre">128:64,0:128</span></code>, to pick the
+ceiling per call: the first pair with T &lt;= <code class="docutils literal notranslate"><span class="pre">tokens</span></code> applies,
+<code class="docutils literal notranslate"><span class="pre">tokens</span></code> 0 matches any T, and a T past every bound keeps the single
+ceiling. The send schedule uses the call’s token count; the receive
+schedule uses the matching send’s token count, or the segment stride
+for a segmented <code class="docutils literal notranslate"><span class="pre">dispatch_recv</span></code>. <code class="docutils literal notranslate"><span class="pre">blocks</span></code> follows the rounding above
+and 0 means no ceiling. All entries share one compiled module.</p></td>
 </tr>
 </tbody>
 </table>
-<p>The first three variables accept <code class="docutils literal notranslate"><span class="pre">0</span></code> or <code class="docutils literal notranslate"><span class="pre">1</span></code>. Skipping the reset or fusing
-receive requires early notification. Set all three to <code class="docutils literal notranslate"><span class="pre">0</span></code> for the legacy sequence.
-LSA and multi-node ops retain their existing protocol and ignore these SDMA
-options. The resolved notification mode is part of every native Plan’s
+<p><code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_EARLY_NOTIFY</span></code>, <code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_SKIP_RESET</span></code>,
+<code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_FUSED_RECV</span></code>, <code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_DIRECT</span></code>,
+<code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_FUSE_META</span></code> and <code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_COMPACT_RESERVE</span></code> accept <code class="docutils literal notranslate"><span class="pre">0</span></code> or <code class="docutils literal notranslate"><span class="pre">1</span></code>; the <code class="docutils literal notranslate"><span class="pre">*_BLOCKS</span></code> variables
+accept a non-negative integer and the schedules a comma-separated list of
+<code class="docutils literal notranslate"><span class="pre">tokens:blocks</span></code> pairs. Skipping the reset or fusing receive requires
+early notification. Set the first three to <code class="docutils literal notranslate"><span class="pre">0</span></code> for the legacy sequence.
+LSA and multi-node ops retain their existing protocol and ignore the SDMA
+options; <code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_SEND_BLOCKS</span></code> and <code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_RECV_BLOCKS</span></code> apply to
+every AsyncLL op. The resolved notification mode is part of every native Plan’s
 configuration and generated source, so different ops can coexist without
 changing the protocol of an already constructed Plan.</p>
+<p>Migrating from earlier releases: on single-node gfx950 SDMA without a
+<code class="docutils literal notranslate"><span class="pre">quant_type</span></code>, an AsyncLL op runs direct sources (segmented layout) or compact
+reserve (compact layout) by default. Three behaviors a caller may rely on change:</p>
+<ul class="simple">
+<li><p>Compact row order. Sources appear in arrival order, so the row order of the
+compact recv views can differ between runs; each source’s rows stay
+contiguous. Locate a row through the reverse map, not by its position.</p></li>
+<li><p>Compact recv view lifetime. Peers write the compact recv views (tokens,
+indices, weights, scales, reverse map), so they are valid only until this
+rank’s <code class="docutils literal notranslate"><span class="pre">combine_send</span></code>, not until the next dispatch. Copy what is needed
+later before <code class="docutils literal notranslate"><span class="pre">combine_send</span></code>.</p></li>
+<li><p>Source buffers, in both layouts. The copy engines read the dispatch input
+and scales until <code class="docutils literal notranslate"><span class="pre">dispatch_recv</span></code>, and the combine input until
+<code class="docutils literal notranslate"><span class="pre">combine_recv</span></code>, so do not write them in between. The op keeps them alive
+until then.</p></li>
+</ul>
+<p><code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_COMPACT_RESERVE=0</span></code> restores the earlier compact behavior, and
+<code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_DIRECT=0</span></code> restores the earlier source-buffer behavior in both
+layouts. Neither is checked at run time.</p>
+<p>For two-batch overlap on the fewest compute units on gfx950, either receive
+layout works: the segmented one turns on direct sources by default, and the
+compact one compact reserve, which runs the same send and combine passes and
+keeps the dense compact views (on gfx942 use the segmented layout with
+<code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_DIRECT=1</span></code>). Add <code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_FUSED_RECV=1</span></code> when
+both micro-batches run on one stream (see below), with schedules such as
+<code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_SEND_BLOCKS_SCHEDULE=1024:8,0:32</span></code> and
+<code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_RECV_BLOCKS_SCHEDULE=128:64,0:128</span></code>. Both send phases then run on
+eight blocks, the dispatch receive only marks the unused rows of each segment
+on its own small grid (compact reserve: one block, nothing to mark), and the
+combine receive, the one phase whose time follows
+its block count, is sized by the token count. The send schedule assumes direct
+sources: without them the send passes gather the token rows and need the whole
+device.</p>
 <p>The default targets single-node gfx950 and gfx1250 overlap. On MI355X (gfx950,
 EP8, hidden 7168, top-6), early notification beat the legacy sequence at every
 token count from 128 to 4096: by 2-5% on one stream and 3-11% with two
 overlapping streams. Receive fusion remains opt-in because its additional
 benefit depends on the token count and compute window.</p>
 <p>Receive fusion is a single-stream optimisation. A fused receive copy waits for
-its peers inside every CTA, so its whole grid stays resident for the wait. When
+its peers inside every block, so its whole grid stays resident for the wait. When
 two micro-batches overlap on two streams (two-batch overlap), that grid can
 crowd out the send pass the other stream must run before any peer’s wait can
 end, and the ranks deadlock. The grid ceiling makes this unlikely but cannot
