@@ -33,33 +33,34 @@ CLK = 2.03e9  # Hz: the clock the per-clk ceilings are converted at; set it to t
 R = {
     r.name: r
     for r in [
-        # xGMI: 7 links (one per peer, ag_gemm/README.md:79), line rate 76.8 GB/s each (gemm_a2a/README.md:252), but
-        # the GPU tops out at 470 GB/s out with all seven busy (gemm_ar/README.md:1089) -> 67 GB/s per link when all are
-        # used. Single link alone ~55 GB/s achieved (known-issues/SKILL.md:68, gemm_ar/kernels_lsa.py:296).
+        # xGMI: 7 links (one per peer, ag_gemm/README.md:79), line rate 76.8 GB/s each (gemm_a2a/README.md:504), but
+        # the GPU tops out at 470 GB/s out with all seven busy (gemm_ar/README.md:1174) -> 67 GB/s per link when all are
+        # used. Single link alone ~55 GB/s achieved (known-issues/SKILL.md:86, gemm_ar/kernels_lsa.py:300).
         Resource(
             "xgmi",
             P_sat=470e9,
             p_unit=76.8e9,
             units=7,
-            src="gemm_ar/README.md:1089; gemm_a2a/README.md:252",
+            src="gemm_ar/README.md:1174; gemm_a2a/README.md:504",
         ),
         # SDMA transport: one queue per peer as mori builds it; 60.9 GB/s per queue at large puts (sdmabw.py); the repo
-        # records ~60 GB/s at 8 MB, one queue, 2 ranks (cco-sdma-api/SKILL.md:277-284, benchmark/cco/README.md:129).
+        # records 59 GB/s at 4 MB, one queue, 2 ranks, and a fit of that table gives 59.0 (cco-sdma-api/SKILL.md:334-345,
+        # benchmark/cco/README.md:176).
         # Engines per GPU: not recorded in this repo, so units = queues used, not engines owned.
         Resource(
             "sdma",
             p_unit=60.9e9,
             units=7,
-            src="sdmabw.py (example 11); cco-sdma-api/SKILL.md:284",
+            src="sdmabw.py (example 11); cco-sdma-api/SKILL.md:345",
             kind="transport",
         ),
-        # CU peer stores (LSA push): ~44 GB/s per link (gemm_ar/README.md:2053), 46.1 (gemm_a2a/README.md:258). Pull
+        # CU peer stores (LSA push): ~44 GB/s per link (gemm_ar/README.md:2165), 46.1 (gemm_a2a/README.md:510). Pull
         # rate is not given as a bandwidth.
         Resource(
             "lsa_push",
             p_unit=46e9,
             units=7,
-            src="gemm_ar/README.md:2053; gemm_a2a/README.md:258",
+            src="gemm_ar/README.md:2165; gemm_a2a/README.md:510",
             kind="transport",
         ),
         # LSA pull (CU reads of peers' windows, 7 peers at once): ~412-415 GB/s per GPU, reached at 16-48 blocks by a
@@ -71,11 +72,16 @@ R = {
             src="loads-only probe 2026-11-19: 413 GB/s with 7 peers = 59 GB/s per link read",
             kind="transport",
         ),
-        # HBM: ~7 TB/s local gather measured (cco-sdma-api/SKILL.md:312); the part is ~8 TB/s. Per-block rate is
+        # HBM: 7 TB/s was a local gather cco-sdma-api quoted until #1131 removed it; no record in this repo now, and
+        # G950-XGMI-03 measures less (DISPUTED below). The part is ~8 TB/s. Per-block rate is
         # kernel-specific (bytes in flight: 24 blocks of a reduce 1.11 TB/s, gemm_ar/kernels_sdma.py:67) so p_unit is
         # left to the stage.
-        Resource("hbm", P_sat=7.0e12, src="cco-sdma-api/SKILL.md:312"),
-        # LLC (MALL, 256 MB): hot loop 4308 GB/s, one cold pass 2561 (benchmark/cco/flydsl/gemm_ar/timing.py:34-36).
+        Resource(
+            "hbm",
+            P_sat=7.0e12,
+            src="unsourced since #1131 (cco-sdma-api quoted a ~7 TB/s local gather)",
+        ),
+        # LLC (MALL, 256 MB): hot loop 4308 GB/s, one cold pass 2561 (benchmark/cco/flydsl/gemm_ar/timing.py:35-37).
         Resource(
             "llc", P_sat=4.308e12, src="benchmark/cco/flydsl/gemm_ar/timing.py:36"
         ),
@@ -125,57 +131,58 @@ R = {
 # ---- costs per event (us): name -> (value or (lo, hi), condition, source) ----
 # Handoffs, alphas and probe prices for the tree. Not a rate: never in the roofline.
 COST = {
-    # SDMA engine
+    # SDMA engine. mori from #1131 (0a93187c3) on: before it cco padded every COPY with a NOP that the engine drained
+    # (~2 us per packet); arch/corrections.md C-009 has the old values.
     "sdma_packet": (
-        2.0,
-        "engine time per packet, 64 B to 4 KB",
-        "cco-sdma-api/SKILL.md:301",
+        0.1,
+        "engine time per packet beyond its data time, 64 B to 7 KB",
+        "cco-sdma-api/SKILL.md:355",
     ),
     "sdma_issue_64": (
-        1.3,
-        "issuing 64 packets; the engine then runs them in 128 us",
-        "cco-sdma-api/SKILL.md:304",
+        (1.9, 3.22),
+        "one wave issuing 64 packets as one SameQueue group (~30 ns/packet in the text, 50 in the table)",
+        "cco-sdma-api/SKILL.md:204, 361-362",
     ),
-    # A node's alpha for an SDMA put: fits of t = alpha + V / beta; the README rounds them to ~6 and ~3 us at 1 KB.
+    # A node's alpha for an SDMA put: fits of t = alpha + V / beta.
     "sdma_put": (
         5.8,
-        "put + completion, serial per message",
-        "sdmabw.py (example 11); benchmark/cco/README.md:130",
+        "put + completion, serial per message; measured before #1131, not re-measured since",
+        "sdmabw.py (example 11); benchmark/cco/README.md:177 (~6 us round trip at 1 KB)",
     ),
     "sdma_put_pipelined": (
-        2.94,
-        "pipelined put interval",
-        "fit of cco-sdma-api/SKILL.md:277-284; benchmark/cco/README.md:131",
+        0.52,
+        "pipelined put interval: fit of back-to-back puts, 32 KB to 4 MB, one link",
+        "fit of cco-sdma-api/SKILL.md:334-345",
     ),
     "sdma_signal": (
-        1.8,
-        "a trailing signal ATOMIC: 64 signalled copies 248 us against 132",
-        "cco-sdma-api/SKILL.md:174",
+        0.1,
+        "a trailing signal is one 32 B ATOMIC packet, retired like any other packet",
+        "cco-sdma-api/SKILL.md:233-235, 355",
     ),
     "waitsignal_vs_quiet": (
         (0.24, 0.62),
         "waitSignal faster than quiet, 8 B / 64 KB",
-        "cco-sdma-api/SKILL.md:201",
+        "cco-sdma-api/SKILL.md:263-264",
     ),
     "cu_poll_then_put": (
         (7.1, 8.5),
         "CU polls a set flag then puts, 4 KB / 64 KB",
-        "cco-sdma-api/SKILL.md:356",
+        "cco-sdma-api/SKILL.md:433",
     ),
     "prebuilt_ring": (
         (5.9, 7.3),
         "packets pre-placed, CU only rings, 4 KB / 64 KB",
-        "cco-sdma-api/SKILL.md:357",
+        "cco-sdma-api/SKILL.md:434",
     ),
     "post_wait_mem": (
         (4.4, 5.8),
         "engine-side wait then put, 4 KB / 64 KB",
-        "cco-sdma-api/SKILL.md:358",
+        "cco-sdma-api/SKILL.md:435",
     ),
     "post_wait_mem_held": (
         1.6,
         "over a plain put when the wait already holds",
-        "cco-sdma-api/SKILL.md:383",
+        "cco-sdma-api/SKILL.md:460",
     ),
     # xGMI and polls
     "xgmi_round_trip": (
@@ -185,7 +192,7 @@ COST = {
     ),
     "signal_poll": (0.12, "one poll of a peer's signal", "sdma_allgather/op.py:46"),
     # launch and graph
-    "kernel_launch": ((2.0, 5.0), "one launch, eager", "gemm_ar/README.md:1644"),
+    "kernel_launch": ((2.0, 5.0), "one launch, eager", "gemm_ar/README.md:1752"),
     "graph_floor_1call": (
         13.40,
         "single-call graph replay of a tiny kernel",
@@ -208,9 +215,8 @@ DISPUTED = {
     "R.hbm": "G950-XGMI-03: own memory reads 5.2-5.3 TB/s and writes 4.6, against 7.0 here",
     "R.mfma_fp8": "U-07: not measured on gfx950; bound_latency.py falls back to the "
     "vendor's 5000 TFLOPS, which no run in this repository shows",
-    "COST.sdma_put": "G950-SDMA-01, G950-SDMA-02: 4.4-8.5 us by how the put is issued and "
-    "about 2 us per extra packet, against a flat 5.8 us here",
-    "COST.sdma_put_pipelined": "G950-SDMA-02: about 2 us per extra packet, against 2.94 here",
+    "COST.sdma_put": "G950-SDMA-01: 4.4-8.5 us by how the put is issued, against a flat 5.8 us "
+    "here; both measured before #1131",
 }
 
 ALPHA_PUT = COST["sdma_put"][0]  # us; names examples/gemm_ar.py imports
@@ -219,9 +225,9 @@ ALPHA_PIPE = COST["sdma_put_pipelined"][0]
 # ---- factors (dimensionless) ----
 # couple k: GEMM tiles while an SDMA transfer runs (47.5 -> 56 us); the engines are not slowed by the GEMM.
 K_GEMM_BESIDE_SDMA = (
-    1.18  # a2a_gemm/README.md:242 (m_local=4096); a2a_gemm/README.md:175
+    1.18  # a2a_gemm/README.md:249 (m_local=4096); a2a_gemm/README.md:182
 )
-QUEUE_SHARED_8 = 3.2  # 8 warps on one queue against the same 8 on 8 queues (cco-sdma-api/SKILL.md:259)
+QUEUE_SHARED_8 = 3.2  # 8 warps on one queue against the same 8 on 8 queues (cco-sdma-api/SKILL.md:321)
 
 # ---- capacity (space, not rate) ----
 CAPS = {

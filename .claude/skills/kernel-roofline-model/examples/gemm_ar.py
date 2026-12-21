@@ -222,15 +222,15 @@ if __name__ == "__main__":
         )
 
     print("\nevidence (model vs measured):")
-    pts = [
-        (64, 17),
-        (128, 26),
-        (256, 36),
-        (512, 46),
-        (1024, 52),
-        (2048, 56),
+    pts = [  # back-to-back puts, one link, mori from #1131 on
+        (32, 35),
+        (64, 50),
+        (128, 53),
+        (256, 54),
+        (512, 55),
+        (1024, 56),
+        (2048, 57),
         (4096, 59),
-        (8192, 60),
     ]
     Vs = [kb * 1024 for kb, _ in pts]
     a, b = linear_fit(Vs, [V / (g * 1e9) * 1e6 for V, (_, g) in zip(Vs, pts)])
@@ -239,9 +239,9 @@ if __name__ == "__main__":
         1e6 / b / 1e9,
         R["sdma"].p_unit / 1e9,
         0.05,
-        "cco-sdma-api/SKILL.md:277-284",
+        "cco-sdma-api/SKILL.md:334-345",
     )
-    ev("pipelined put interval", a, ALPHA_PIPE, 0.05, "cco-sdma-api/SKILL.md:277-284")
+    ev("pipelined put interval", a, ALPHA_PIPE, 0.05, "cco-sdma-api/SKILL.md:334-345")
     for name, (Tg, drain, c, MN_, w_) in {
         "Pro c=1": (257.5, 493.8, 1, 16384 * 7168, 8),
         "Pro c=8": (265.0, 303.7, 8, 16384 * 7168, 8),

@@ -10,8 +10,8 @@ description: >-
   one with an ID, a scope, a source and a label, plus the corrections log and the quantities still in conflict: cite
   a fact ID rather than quoting a number from memory. Use to model or predict kernel time, explain where the time
   goes, rank levers, find the headroom or the roofline, decide what to measure next, look up or add a measured
-  number for an AMD Instinct GPU, or plan and score an optimisation round with any kernel agent (cco-fusion,
-  ep-kernel, ...).
+  number for an AMD Instinct GPU, or plan and score an optimisation round with a kernel agent (cco-fusion, or any
+  agent that writes the formats below).
 ---
 
 # Kernel roofline model
@@ -88,7 +88,7 @@ predictions file it is given.
    "hit" | "miss" | "open", "evidence"}. A build is a hit if it is kept (faster, correct); a measurement is a hit if it
    decided the next direction. `model.py score` prints the hit rate.
 
-## Loop with a kernel agent (cco-fusion, ep-kernel, ...)
+## Loop with a kernel agent (cco-fusion, or any agent that writes these formats)
 The model decides where to look; the agent changes code and measures. Neither does the other's part.
 - Model, before any run: state -> breakdown -> headroom -> unknowns -> predictions with `depends_on`, and the
   candidate or probe to run (a probe removes one cost alone, to price it).

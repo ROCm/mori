@@ -34,7 +34,7 @@ R = {
         Resource("xgmi", src="unmeasured"),
         # Copy engines: a peer's queues go to the engines KFD recommends for its link. An MI308X has three xGMI engines
         # (2, 4, 6) of 8 queue slots each for seven peers, so peers share engines (src/application/transport/sdma/
-        # anvil.cpp:74-77); the MI300X's count is not recorded here.
+        # anvil.cpp:87-90); the MI300X's count is not recorded here.
         Resource("sdma", src="unmeasured", kind="transport"),
         Resource("lsa_push", src="unmeasured", kind="transport"),
         Resource("lsa_pull", src="unmeasured", kind="transport"),
@@ -44,7 +44,7 @@ R = {
         Resource("lds_read", src="unmeasured"),
         Resource("lds_write", src="unmeasured"),
         Resource(
-            "mfma_fp8", src="unmeasured: FP8 here is FNUZ (gemm_ar/op.py:504-509)"
+            "mfma_fp8", src="unmeasured: FP8 here is FNUZ (gemm_ar/op.py:539-544)"
         ),
     ]
 }
@@ -54,12 +54,12 @@ COST = {
     "gda_agent_fence": (
         2.0,
         "MI308X: agent-scope acquire/release added to every GDA post",
-        "include/mori/cco/cco_scale_out.hpp:618",
+        "include/mori/cco/cco_scale_out.hpp:706-709",
     ),
     "gda_ready_load": (
         1.0,
         "MI308X: one coherent load of a ready mark",
-        "include/mori/cco/cco_scale_out.hpp:714",
+        "include/mori/cco/cco_scale_out.hpp:795-797",
     ),
 }
 

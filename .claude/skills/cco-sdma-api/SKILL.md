@@ -22,8 +22,8 @@ Only for peers on the same node (LSA). Cross-node goes through `ccoGda`.
 
 Every number quoted below was measured on MI355X (gfx950), two ranks over
 intra-node xGMI. Treat them as shape, not as a spec. MI300X (gfx942) has its own:
-`G942-SDMA-02` and `-03` in `kernel-roofline-model's arch/gfx942.md`. There a put costs 6-10 µs
-before its bytes count.
+`G942-SDMA-02` and `-03` in `kernel-roofline-model's arch/gfx942.md`. There a put cost 6-10 µs
+before its bytes counted, measured before #1131.
 
 ## Turning it on
 
