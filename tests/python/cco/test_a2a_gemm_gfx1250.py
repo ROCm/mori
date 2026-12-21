@@ -47,6 +47,7 @@ from mori.ops.a2a_gemm_gfx1250 import (  # noqa: E402
     bands,
     bucket_for,
     padded_m,
+    padded_rows,
     resolve_buckets,
     shape_problem,
     split_rows,
@@ -109,6 +110,38 @@ def test_padded_m_rounds_up_to_whole_groups(m):
     p = padded_m(m, b)
     assert p >= m and p % (b.config.tile_m * b.config.cluster_m) == 0
     assert p - m < b.config.tile_m * b.config.cluster_m
+
+
+def _check_padded_rows(buckets, top):
+    """``padded_rows(m)`` for ``m`` up to ``top`` is the fewest rows, ``m`` or more, that
+    the bucket holding them runs (``padded_m`` under that bucket keeps them)."""
+    ps = {m: padded_rows(m, buckets) for m in range(1, top + 1)}
+    fewest = None
+    for r in range(max(ps.values()), 0, -1):
+        if padded_m(r, bucket_for(r, buckets)) == r:
+            fewest = r
+        if r in ps:
+            assert ps[r] == fewest, (r, ps[r], fewest)
+
+
+def test_padded_rows_run_in_the_bucket_holding_them():
+    """A call runs with the fewest rows, ``m`` or more, that the bucket holding them runs:
+    ``m`` padded under its own bucket or, past a bound that is no whole number of the
+    bucket's granule, the next bucket's rows. The default bounds are whole: there no
+    call leaves its bucket."""
+    for m in range(1, 12000):
+        assert padded_rows(m) == padded_m(m, bucket_for(m))
+    c2 = GemmConfig(tile_m=256, tile_n=256, num_buffers=2, cluster_m=2, cluster_n=4)
+    c4 = GemmConfig(tile_m=256, tile_n=256, num_buffers=2, cluster_m=4, cluster_n=4)
+    odd = resolve_buckets((Bucket(1000, c2), Bucket(None, c4, run=8)))
+    got = [padded_rows(m, odd) for m in (1, 512, 513, 1000, 1001, 2049)]
+    assert got == [512, 512, 2048, 2048, 2048, 4096]
+    # a first bucket whose granule passes its bound runs no call: its calls take the
+    # second bucket's rows from its first row, so fewer rows never pad to more
+    wide = resolve_buckets((Bucket(1000, c4, run=8), Bucket(None, c2)))
+    assert padded_rows(1, wide) == padded_rows(1001, wide) == 1024
+    for buckets in (DEFAULT_BUCKETS, odd, wide):
+        _check_padded_rows(buckets, 12000)
 
 
 def test_bands_cover_the_rows_in_order():

@@ -46,8 +46,6 @@ LDS and nothing else: ``s_wait_dscnt 0`` and the split ``s_barrier``.
 
 from __future__ import annotations
 
-import os
-
 import flydsl.expr as fx
 from flydsl.expr import rocdl
 from flydsl.expr.meta import dsl_loc_tracing
@@ -56,10 +54,9 @@ from flydsl.expr.rocdl import cluster, tdm_ops
 #: LDS one gfx1250 workgroup may allocate.
 LDS_CAPACITY_BYTES = 327680
 
-#: Kernel-argument preloading hints of the compute-bound GEMM (upstream's
-#: defaults). ``MORI_FLYDSL_KERNARG_PRELOAD=0`` turns preloading off.
-KERNARG_PRELOAD = bool(int(os.environ.get("MORI_FLYDSL_KERNARG_PRELOAD", "1")))
-KERNARG_PRELOAD_COUNT = int(os.environ.get("MORI_FLYDSL_KERNARG_PRELOAD_COUNT", "32"))
+#: Kernel-argument preloading hints of the compute-bound GEMM (upstream's defaults).
+KERNARG_PRELOAD = True
+KERNARG_PRELOAD_COUNT = 32
 
 WGP_BARRIER_ID = -1
 

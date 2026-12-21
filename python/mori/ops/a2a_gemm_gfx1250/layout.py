@@ -150,7 +150,8 @@ def resolve_buckets(buckets=None) -> tuple:
 
 
 def bucket_for(m: int, buckets=DEFAULT_BUCKETS) -> Bucket:
-    """The bucket of a call with ``m`` rows (padded or not)."""
+    """The bucket whose range holds ``m`` rows; a call runs in that of its padded rows
+    (``padded_rows``)."""
     for b in buckets:
         if b.hi is None or m <= b.hi:
             return b
@@ -165,6 +166,23 @@ def padded_m(m: int, bucket: Bucket) -> int:
     cfg = bucket.config
     g = cfg.tile_m * max(cfg.cluster_m, bucket.run)
     return (m + g - 1) // g * g
+
+
+def padded_rows(m: int, buckets=DEFAULT_BUCKETS) -> int:
+    """Rows a call with ``m`` logical rows runs with: the fewest rows, ``m`` or more,
+    that the bucket holding them runs (``padded_m`` under that bucket keeps them). That
+    is ``m`` padded under its own bucket unless that passes the bucket's bound (a bound
+    that is no whole number of its granule); then the same from the next bucket's first
+    row."""
+    lo = m
+    for b in buckets:
+        if b.hi is not None and lo > b.hi:
+            continue
+        p = padded_m(lo, b)
+        if b.hi is None or p <= b.hi:
+            return p
+        lo = b.hi + 1
+    raise ValueError(f"no bucket for m={m}")
 
 
 def bands(m: int, bucket: Bucket) -> list:

@@ -44,7 +44,7 @@ from .layout import (
     WindowLayout,
     bands,
     bucket_for,
-    padded_m,
+    padded_rows,
     resolve_buckets,
     shape_problem,
     split_rows,
@@ -91,9 +91,12 @@ class A2aGemmGfx1250Op:
 
     The op asks the communicator for a device communicator with ``layout.SDMA_QUEUES``
     copy-engine queues and refuses one with fewer: a put on a queue that does not exist
-    moves nothing. Its copy engines' signal counters for this rank (one per source) must
-    carry this op's bands only: another user of the communicator that signals on the
-    same queue needs another queue.
+    moves nothing. The signal counters it waits on (one per source) are its own: they are
+    in the signal pool of the device communicator the op creates, which only this op's
+    puts signal, so other ops on the same communicator (on the same queue too) do not
+    move them. The queues are the communicator's: the first device communicator that asks
+    for queues fixes their count, so on a communicator shared with ``GemmAgGfx1250Op``'s
+    ``sdma`` or ``split`` transport, which needs more, build that op first.
     """
 
     def __init__(self, comm, *, n: int, k: int, m_max: int, buckets=None):
@@ -155,8 +158,8 @@ class A2aGemmGfx1250Op:
             from_gpu_ptr(ctrl + CTRL_DEVCOMM, (1,), torch.int64).fill_(self._dc_ptr)
             torch.cuda.synchronize()
             comm.barrier()
-            # the signal counters run on across ops: count this op's bands from where
-            # they stand now, with nothing in flight anywhere
+            # count this op's bands from where its counters stand (its own device
+            # communicator's, zero when new), with nothing in flight anywhere
             _Launch(build_arm(self.world_size))(
                 (),
                 self.win.handle,
@@ -228,21 +231,21 @@ class A2aGemmGfx1250Op:
     def window_bytes_for(
         world_size: int, *, n: int, k: int, m_max: int, buckets=None
     ) -> int:
-        """Window bytes the constructor allocates at most (``m_max`` padded generously;
-        ``buckets`` as the constructor's), for sizing the communicator's VMM."""
-        m = m_max + 4096
-        split_m = split_rows(m, resolve_buckets(buckets))
-        return window_layout(world_size, m, n, k, split_m).total
+        """Window bytes the constructor allocates (``buckets`` as the constructor's), for
+        sizing the communicator's VMM."""
+        bk = resolve_buckets(buckets)
+        m = padded_rows(m_max, bk)
+        return window_layout(world_size, m, n, k, split_rows(m, bk)).total
 
     def bucket(self, m: int) -> Bucket:
-        """The bucket a call with ``m`` rows uses."""
-        return bucket_for(m, self.buckets)
+        """The bucket a call with ``m`` rows (padded or not) runs in."""
+        return bucket_for(self.padded_m(m), self.buckets)
 
     def padded_m(self, m: int) -> int:
         """Tokens per rank a call with ``m`` logical tokens runs with (its bucket's
-        granule). Pad each destination's rows before quantising; the padding rows give
-        zero rows of the result."""
-        return padded_m(m, self.bucket(m))
+        granule, ``layout.padded_rows``). Pad each destination's rows before quantising;
+        the padding rows give zero rows of the result."""
+        return padded_rows(m, self.buckets)
 
     def send_buffers(self, m: int) -> tuple:
         """The window's ``[W * m, k / W]`` e4m3 and ``[W * m, k / (32 W)]`` uint8 views a

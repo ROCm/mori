@@ -106,7 +106,8 @@ def resolve_own_front(own_front, *, tiles_per_dest: int, order: int, skew: int) 
 
 
 def config_for(m: int, configs=DEFAULT_CONFIGS) -> GemmConfig:
-    """The bucket config of a call with ``m`` rows (padded or not)."""
+    """The config of the bucket whose range holds ``m`` rows; a call runs with that of
+    its padded rows (``padded_m``)."""
     for hi, cfg in configs:
         if hi is None or m <= hi:
             return cfg
@@ -119,11 +120,23 @@ def granule(cfg: GemmConfig) -> int:
 
 
 def padded_m(m: int, configs=DEFAULT_CONFIGS) -> int:
-    """Rows a call with ``m`` logical rows runs with: its bucket's granule, rounded up."""
+    """Rows a call with ``m`` logical rows runs with: the fewest rows, ``m`` or more,
+    that are a whole number of granules of the bucket holding them. That is ``m``
+    rounded up to its bucket's granule unless that passes the bucket's bound (a bound
+    that is no whole number of its granule); then the same from the next bucket's
+    first row."""
     if m < 1:
         raise ValueError(f"m must be >= 1, got {m}")
-    g = granule(config_for(m, configs))
-    return (m + g - 1) // g * g
+    lo = m
+    for hi, cfg in configs:
+        if hi is not None and lo > hi:
+            continue
+        g = granule(cfg)
+        p = (lo + g - 1) // g * g
+        if hi is None or p <= hi:
+            return p
+        lo = hi + 1
+    raise ValueError(f"no bucket for m={m}")
 
 
 def column_tile(

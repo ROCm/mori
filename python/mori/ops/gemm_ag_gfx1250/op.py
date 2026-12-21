@@ -45,6 +45,7 @@ from .layout import (
     chunk_m_tiles,
     chunks,
     padded_m,
+    padded_rows,
     resolve_buckets,
     shape_problem,
     window_layout,
@@ -85,9 +86,9 @@ class GemmAgGfx1250Op:
 
     The ``sdma`` and ``split`` transports ask the communicator for a device communicator with
     ``layout.SDMA_QUEUES`` queues per peer. The first device communicator on a
-    communicator fixes that count; a put on a queue past it moves nothing, so a
-    communicator whose first device communicator asked for fewer queues returns wrong rows
-    from calls with more chunks than it has queues.
+    communicator fixes that count; a put on a queue past it moves nothing, so the op
+    refuses a communicator that reports fewer. On a communicator shared with
+    ``A2aGemmGfx1250Op`` or ``AgGemmGfx1250Op`` (one queue each), build this op first.
     """
 
     def __init__(
@@ -126,7 +127,7 @@ class GemmAgGfx1250Op:
                 raise ValueError(f"unsupported shape for {b!r}: {why}")
             if b.transport == "sdma":
                 top = self.m_max if b.hi is None else min(self.m_max, b.hi)
-                top = self.padded_m(top) if top >= 1 else 0
+                top = padded_m(top, b, self._chunk_tiles[b]) if top >= 1 else 0
                 if top and chunks(top, b.config, self._chunk_tiles[b]) > MAX_CHUNKS:
                     raise ValueError(
                         f"{b!r}: {chunks(top, b.config, self._chunk_tiles[b])} chunks at "
@@ -169,7 +170,8 @@ class GemmAgGfx1250Op:
                         f"communicator has {have}: build mori with BUILD_CCO_SDMA=ON, set "
                         "MORI_ENABLE_SDMA=1, and make the first device communicator on "
                         "this communicator that asks for SDMA queues ask for at least "
-                        "that many"
+                        "that many (build this op before A2aGemmGfx1250Op or "
+                        "AgGemmGfx1250Op, which ask for one)"
                     )
                 if self.dev_comm.lsa_size != self.world_size:
                     raise RuntimeError(
@@ -228,24 +230,38 @@ class GemmAgGfx1250Op:
         )
 
     @staticmethod
-    def window_bytes_for(world_size: int, *, n: int, m_max: int) -> int:
-        """Window bytes the constructor allocates at most (``m_max`` padded generously),
-        for sizing the communicator's VMM."""
-        return window_layout(world_size, m_max + 4096, n).total
+    def window_bytes_for(
+        world_size: int,
+        *,
+        n: int,
+        m_max: int,
+        buckets=None,
+        transport: str | None = None,
+        cus: int | None = None,
+    ) -> int:
+        """Window bytes the constructor allocates (``buckets`` and ``transport`` as the
+        constructor's), for sizing the communicator's VMM. ``cus``: the device's compute
+        units, which size an SDMA bucket's chunks (default: the current device's)."""
+        bk = resolve_buckets(buckets, transport)
+        sdma = [b for b in bk if b.transport == "sdma"]
+        if sdma and cus is None:
+            props = torch.cuda.get_device_properties(torch.cuda.current_device())
+            cus = props.multi_processor_count
+        tiles = {b: chunk_m_tiles(b.config, n, cus) for b in sdma}
+        return window_layout(world_size, padded_rows(m_max, bk, tiles), n).total
 
     def bucket(self, m: int) -> Bucket:
-        """The bucket a call with ``m`` rows uses."""
-        return bucket_for(m, self.buckets)
+        """The bucket a call with ``m`` rows (padded or not) runs in."""
+        return bucket_for(self.padded_m(m), self.buckets)
 
     def padded_m(self, m: int) -> int:
         """Rows a call with ``m`` logical rows runs with (its bucket's granule, and whole
-        chunks for an SDMA bucket).
+        chunks for an SDMA bucket; ``layout.padded_rows``).
 
         Pad before quantising; the added rows give zero rows in every source's block of
         the result, which the caller slices off per source.
         """
-        b = self.bucket(m)
-        return padded_m(m, b, self._chunk_tiles[b])
+        return padded_rows(m, self.buckets, self._chunk_tiles)
 
     def _check(self, a, a_scale, w, w_scale) -> int:
         if self._closed:

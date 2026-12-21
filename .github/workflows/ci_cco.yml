@@ -632,6 +632,23 @@ jobs:
       - *cco-build-mori
       - *cco-verify
 
+      - name: Check the gfx1250 fused operators' host rules (no gfx1250 needed)
+        run: |
+          # The five gfx1250 packages' window layouts, buckets, padding, shape rules and
+          # preshuffles are pure functions, so they run here. Their GPU cases need
+          # gfx1250, which no runner has, and skip. From /tmp, as the steps below, so
+          # the tests import the installed package.
+          $CT exec $CONTAINER bash -c "\
+            cd /tmp && \
+            timeout 300 python -m pytest -v -rs \
+              $GITHUB_WORKSPACE/tests/python/cco/test_gemm_ar_gfx1250.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_gemm_ar_decode_gfx1250.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_gemm_ar_auto_gfx1250.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_gemm_a2a_gfx1250.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_gemm_ag_gfx1250.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_a2a_gemm_gfx1250.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_ag_gemm_gfx1250.py"
+
       - name: Run CCO fused GEMM single-GPU kernel tests (a GPU per worker)
         run: |
           # The single_gpu cases check one kernel each against an fp32 reference,

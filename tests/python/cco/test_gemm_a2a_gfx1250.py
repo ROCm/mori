@@ -193,6 +193,26 @@ def test_padded_m_rounds_up_inside_the_bucket(m):
     assert p - m < granule(config_for(m))
 
 
+def test_padded_m_takes_the_fewest_rows_a_bucket_runs():
+    """A call runs with the fewest rows, ``m`` or more, that are whole granules of the
+    bucket holding them: ``m`` rounded up in its own bucket or, past a bound that is no
+    whole number of the bucket's granule, the next bucket's rows. The review's case:
+    900 rows pad to 1024 under the first bucket, past its bound, so the call takes the
+    second bucket's 1536 (granules of 768)."""
+    small = DEFAULT_CONFIGS[0][1]
+    c3 = GemmConfig(tile_m=256, tile_n=256, cluster_m=3, cluster_n=1)
+    odd = ((1000, small), (None, c3))
+    assert padded_m(900, odd) == 1536 and config_for(1536, odd) == c3
+    for configs in (DEFAULT_CONFIGS, odd):
+        ps = {m: padded_m(m, configs) for m in range(1, 10000)}
+        fewest = None
+        for r in range(max(ps.values()), 0, -1):
+            if r % granule(config_for(r, configs)) == 0:
+                fewest = r
+            if r in ps:
+                assert ps[r] == fewest, (r, ps[r], fewest)
+
+
 # --- host-only: the window and the shape rules -------------------------------
 
 

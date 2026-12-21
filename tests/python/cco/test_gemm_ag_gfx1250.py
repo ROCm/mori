@@ -50,6 +50,7 @@ from mori.ops.gemm_ag_gfx1250 import (  # noqa: E402
     chunk_m_tiles,
     chunks,
     padded_m,
+    padded_rows,
     resolve_buckets,
     shape_problem,
     window_layout,
@@ -142,6 +143,56 @@ def test_padded_m_rounds_up_to_whole_groups_and_chunks(transport, m):
         assert gx // nch <= tiles and nch <= MAX_CHUNKS
     else:
         assert p - m < cfg.tile_m * cfg.cluster_m
+
+
+def _tiles(buckets, n=2048):
+    """Each SDMA bucket's ``chunk_m_tiles``, by bucket."""
+    return {
+        b: chunk_m_tiles(b.config, n, CUS) for b in buckets if b.transport == "sdma"
+    }
+
+
+def _check_padded_rows(buckets, top):
+    """``padded_rows(m)`` for ``m`` up to ``top`` is the fewest rows, ``m`` or more, that
+    the bucket holding them runs (``padded_m`` under that bucket keeps them)."""
+    tiles = _tiles(buckets)
+    ps = {m: padded_rows(m, buckets, tiles) for m in range(1, top + 1)}
+    fewest = None
+    for r in range(max(ps.values()), 0, -1):
+        b = bucket_for(r, buckets)
+        if padded_m(r, b, tiles.get(b, 0)) == r:
+            fewest = r
+        if r in ps:
+            assert ps[r] == fewest, (r, ps[r], fewest)
+
+
+@pytest.mark.parametrize("transport", (None,) + TRANSPORTS)
+def test_padded_rows_stay_in_the_default_buckets(transport):
+    """The default bounds are row counts their buckets run: no call leaves its bucket."""
+    bk = resolve_buckets(None, transport)
+    tiles = _tiles(bk)
+    for m in range(1, 10000):
+        b = bucket_for(m, bk)
+        assert padded_rows(m, bk, tiles) == padded_m(m, b, tiles.get(b, 0))
+    _check_padded_rows(bk, 10000)
+
+
+def test_padded_rows_past_a_bound_the_bucket_does_not_run():
+    """A call runs with the fewest rows, ``m`` or more, that the bucket holding them runs:
+    past a bound its bucket does not run, the next bucket's from its first row."""
+    cfg = DEFAULT_BUCKETS[0].config
+    g = cfg.tile_m * cfg.cluster_m
+    cu_odd = (Bucket(4 * g - 1, cfg, "cu"), Bucket(None, cfg, "sdma"))
+    want = padded_m(4 * g, cu_odd[1], chunk_m_tiles(cfg, 2048, CUS))
+    assert padded_rows(4 * g - 1, cu_odd, _tiles(cu_odd)) == want
+    # on sdma the rows also split into whole chunks of whole clusters: some whole
+    # number of groups is no row count of the bucket
+    sdma, tiles = Bucket(None, cfg, "sdma"), chunk_m_tiles(cfg, 2048, CUS)
+    hi = next(h for h in range(g, 64 * g, g) if padded_m(h, sdma, tiles) != h)
+    sdma_odd = (Bucket(hi, cfg, "sdma"), Bucket(None, cfg, "cu"))
+    assert padded_rows(hi, sdma_odd, _tiles(sdma_odd)) == hi + g
+    for buckets in (cu_odd, sdma_odd):
+        _check_padded_rows(buckets, 10000)
 
 
 def test_the_model_shape_runs_whole_chunks_without_padding():

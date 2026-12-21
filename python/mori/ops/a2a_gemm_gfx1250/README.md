@@ -93,8 +93,11 @@ Measure on the target before changing them.
 
 **Copy-engine queues and signals.** The op asks for a device communicator with
 `SDMA_QUEUES` queues and refuses one with fewer (a put on a missing queue moves nothing).
-The signal counters for this rank belong to the communicator: the queue this op uses must
-carry no other user's signalled puts. Build mori with `BUILD_CCO_SDMA=ON` and run with
+The signal counters the op waits on are its own: they are in the signal pool of the device
+communicator the op creates, so other ops on the same communicator (on the same queue too) do
+not move them. The queues are the communicator's: the first device communicator that asks
+for queues fixes their count, so on a communicator shared with `GemmAgGfx1250Op`'s `sdma` or
+`split` transport, which needs more, build that op first. Build mori with `BUILD_CCO_SDMA=ON` and run with
 `MORI_ENABLE_SDMA=1`.
 
 ## Tests

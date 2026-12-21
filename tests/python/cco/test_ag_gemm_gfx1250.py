@@ -51,6 +51,7 @@ from mori.ops.ag_gemm_gfx1250 import (  # noqa: E402
     default_buckets,
     granule,
     padded_m,
+    padded_rows,
     resolve_buckets,
     row_pitch,
     shape_problem,
@@ -125,6 +126,43 @@ def test_padded_m_rounds_up_to_whole_groups(n, m):
     assert p % granule(b) == 0 and p - m < granule(b)
     assert granule(b) == b.config.tile_m * b.config.cluster_m
     assert bucket_for(p, default_buckets(n)) == b  # padding stays in the bucket
+
+
+def _check_padded_rows(buckets, top):
+    """``padded_rows(m)`` for ``m`` up to ``top`` is the fewest rows, ``m`` or more, that
+    the bucket holding them runs (``padded_m`` under that bucket keeps them)."""
+    ps = {m: padded_rows(m, buckets) for m in range(1, top + 1)}
+    fewest = None
+    for r in range(max(ps.values()), 0, -1):
+        if padded_m(r, bucket_for(r, buckets)) == r:
+            fewest = r
+        if r in ps:
+            assert ps[r] == fewest, (r, ps[r], fewest)
+
+
+@pytest.mark.parametrize("n", MODEL_N)
+def test_padded_rows_run_in_the_bucket_holding_them(n):
+    """A call runs with the fewest rows a rank, ``m`` or more, that the bucket holding them
+    runs: ``m`` padded under its own bucket or, past a bound that is no whole number of
+    the bucket's granule, the next bucket's rows. The default bounds are whole: there no
+    call leaves its bucket. With z-slices of 8 row tiles in every bucket (granules of
+    2048 rows) the first bound is not, and its calls run in the second bucket."""
+    bs = default_buckets(n)
+    for m in range(1, 10000):
+        assert padded_rows(m, bs) == padded_m(m, bucket_for(m, bs))
+    z8 = resolve_buckets(tuple(Bucket(b.hi, b.config, b.band0, b.band, 8) for b in bs))
+    assert {padded_rows(m, z8) for m in range(1, 2049)} == {2048}
+    assert bucket_for(2048, z8) == z8[1]
+    for buckets in (bs, z8):
+        _check_padded_rows(buckets, 10000)
+
+
+def test_padded_rows_past_a_bound_the_bucket_does_not_run():
+    """The review's case: 900 rows pad to 1024 under the first bucket, past its bound, so
+    the call takes the second bucket's rows (whole z-slices of 2048)."""
+    odd = resolve_buckets((Bucket(1000, _cfg(2, 2)), Bucket(None, _cfg(4, 1), run=8)))
+    assert padded_rows(900, odd) == 2048 and padded_rows(512, odd) == 512
+    _check_padded_rows(odd, 10000)
 
 
 @pytest.mark.parametrize("m", [512, 1024, 1536, 2048, 3072, 4096, 8192, 16384, 24576])

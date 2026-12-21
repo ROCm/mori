@@ -446,6 +446,13 @@ def case_correct(comm, rank, world, args):
     with A2aGemmGfx1250Op(
         comm, n=n, k=k, m_max=args.m_max, buckets=_buckets(args)
     ) as op:
+        # the size a caller gives the communicator's VMM is what the op allocates
+        assert (
+            A2aGemmGfx1250Op.window_bytes_for(
+                world, n=n, k=k, m_max=args.m_max, buckets=_buckets(args)
+            )
+            == op.layout.total
+        ), "window_bytes_for differs from the window"
         logical = [op.m_max, 4096, 1024, 1, 700] if not args.ms else args.ms
         for valid in logical:
             if valid > op.m_max:

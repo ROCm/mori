@@ -314,11 +314,13 @@ def case_refuse(comm, rank, world, args):
 
 def _refuses_other_layouts(op, a, sa, wq, swq, buf, rows: int) -> bool:
     """The call refuses an ``out`` of the right shape whose rows are not ``row_pitch``
-    apart (column major; contiguous where the pitch is padded), before it launches."""
-    n = op.n
+    apart (column major; contiguous where the pitch is padded), and one of the right
+    layout whose start is not 16-byte aligned, before it launches."""
+    n, pitch = op.n, op.row_pitch
     wrong = [buf[: rows * n].view(n, rows).t()]
-    if op.row_pitch != n:
+    if pitch != n:
         wrong.append(buf[: rows * n].view(rows, n))
+    wrong.append(buf[1 : 1 + rows * pitch].view(rows, pitch)[:, :n])
     for t in wrong:
         try:
             op(a, sa, wq, swq, out=t)
@@ -345,6 +347,13 @@ def case_correct(comm, rank, world, args):
     n, k = _shape(args)
     rows_out = []
     with _op(comm, args) as op:
+        # the size a caller gives the communicator's VMM is what the op allocates
+        assert (
+            AgGemmGfx1250Op.window_bytes_for(
+                world, n=n, k=k, m_max=args.m_max, buckets=_buckets(args)
+            )
+            == op.layout.total
+        ), "window_bytes_for differs from the window"
         pitch = op.row_pitch
         logical = [op.m_max, 4096, 2048, 1024, 1, 700] if not args.ms else args.ms
         for valid in logical:

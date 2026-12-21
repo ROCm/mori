@@ -82,7 +82,8 @@ a graph.
 **Copy-engine queues.** The `sdma` and `split` transports ask the communicator for a device
 communicator with `SDMA_QUEUES` queues per peer and refuses one that reports fewer: the first
 device communicator on a communicator fixes the count, and a put on a queue past it moves
-nothing. Build mori with `BUILD_CCO_SDMA=ON` and run with `MORI_ENABLE_SDMA=1`.
+nothing. On a communicator shared with `A2aGemmGfx1250Op` or `AgGemmGfx1250Op` (one queue
+each), build this op first. Build mori with `BUILD_CCO_SDMA=ON` and run with `MORI_ENABLE_SDMA=1`.
 
 ## Tests
 

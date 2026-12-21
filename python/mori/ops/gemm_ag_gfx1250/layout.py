@@ -128,7 +128,8 @@ def resolve_buckets(buckets=None, transport: str | None = None) -> tuple:
 
 
 def bucket_for(m: int, buckets=DEFAULT_BUCKETS) -> Bucket:
-    """The bucket of a call with ``m`` rows (padded or not)."""
+    """The bucket whose range holds ``m`` rows; a call runs in that of its padded rows
+    (``padded_rows``)."""
     for b in buckets:
         if b.hi is None or m <= b.hi:
             return b
@@ -169,6 +170,24 @@ def padded_m(m: int, bucket: Bucket, chunk_tiles: int = 0) -> int:
                 return p
             p += g
     return p
+
+
+def padded_rows(m: int, buckets=DEFAULT_BUCKETS, chunk_tiles=None) -> int:
+    """Rows a call with ``m`` logical rows runs with: the fewest rows, ``m`` or more,
+    that the bucket holding them runs (``padded_m`` under that bucket keeps them).
+    That is ``m`` padded under its own bucket unless that passes the bucket's bound (a
+    bound that is no row count of the bucket); then the same from the next bucket's
+    first row. ``chunk_tiles``: each SDMA bucket's ``chunk_m_tiles``, by bucket."""
+    tiles = chunk_tiles or {}
+    lo = m
+    for b in buckets:
+        if b.hi is not None and lo > b.hi:
+            continue
+        p = padded_m(lo, b, tiles.get(b, 0))
+        if b.hi is None or p <= b.hi:
+            return p
+        lo = b.hi + 1
+    raise ValueError(f"no bucket for m={m}")
 
 
 def shape_problem(

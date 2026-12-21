@@ -161,6 +161,13 @@ def case_correct(comm, rank, world, args):
     n, k = _shape(args)
     rows_out = []
     with _op(comm, args, n, k, args.m_max) as op:
+        # the size a caller gives the communicator's VMM is what the op allocates
+        assert (
+            GemmAgGfx1250Op.window_bytes_for(
+                world, n=n, m_max=args.m_max, transport=args.transport or None
+            )
+            == op.layout.total
+        ), "window_bytes_for differs from the window"
         logical = [op.m_max, 4096, 1024, 1, 700] if not args.ms else args.ms
         for valid in logical:
             if valid > op.m_max:

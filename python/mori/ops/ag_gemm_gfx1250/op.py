@@ -42,7 +42,7 @@ from .layout import (
     bands,
     bucket_for,
     call_run,
-    padded_m,
+    padded_rows,
     resolve_buckets,
     row_pitch,
     shape_problem,
@@ -92,15 +92,18 @@ class AgGemmGfx1250Op:
 
     The op asks the communicator for a device communicator with ``layout.SDMA_QUEUES``
     copy-engine queues and refuses one with fewer: a put on a queue that does not exist
-    moves nothing. Its copy engines' signal counters for this rank (one per source) must
-    carry this op's bands only: another user of the communicator that signals on the
-    same queue needs another queue.
+    moves nothing. The signal counters it waits on (one per source) are its own: they are
+    in the signal pool of the device communicator the op creates, which only this op's
+    puts signal, so other ops on the same communicator (on the same queue too) do not
+    move them. The queues are the communicator's: the first device communicator that asks
+    for queues fixes their count, so on a communicator shared with ``GemmAgGfx1250Op``'s
+    ``sdma`` or ``split`` transport, which needs more, build that op first.
     """
 
     def __init__(self, comm, *, n: int, k: int, m_max: int, buckets=None):
         self._closed = True  # a failed constructor leaves close() a no-op
         self.mem = self.win = self.dev_comm = None
-        self._outs: dict[int, torch.Tensor] = {}
+        self._out = None
         arch = device_arch()
         if arch and not arch.startswith("gfx1250"):
             raise RuntimeError(f"this op is built for gfx1250, the device is {arch}")
@@ -156,8 +159,8 @@ class AgGemmGfx1250Op:
             from_gpu_ptr(ctrl + CTRL_DEVCOMM, (1,), torch.int64).fill_(self._dc_ptr)
             torch.cuda.synchronize()
             comm.barrier()
-            # the signal counters run on across ops: count this op's bands from where
-            # they stand now, with nothing in flight anywhere
+            # count this op's bands from where its counters stand (its own device
+            # communicator's, zero when new), with nothing in flight anywhere
             _Launch(build_arm(self.world_size))(
                 (),
                 self.win.handle,
@@ -222,18 +225,18 @@ class AgGemmGfx1250Op:
     def window_bytes_for(world_size: int, *, n: int, k: int, m_max: int, buckets=None):
         """Window bytes the constructor allocates (``buckets`` as the constructor's), for
         sizing the communicator's VMM."""
-        m = padded_m(m_max, bucket_for(m_max, resolve_buckets(buckets, n)))
+        m = padded_rows(m_max, resolve_buckets(buckets, n))
         return window_layout(world_size, m, k).total
 
     def bucket(self, m: int) -> Bucket:
-        """The bucket a call with ``m`` rows a rank uses."""
-        return bucket_for(m, self.buckets)
+        """The bucket a call with ``m`` rows a rank (padded or not) runs in."""
+        return bucket_for(self.padded_m(m), self.buckets)
 
     def padded_m(self, m: int) -> int:
-        """Rows a rank a call with ``m`` logical rows runs with (its bucket's granule).
-        Pad the rows before quantising; the padding rows give zero rows of the result.
-        """
-        return padded_m(m, self.bucket(m))
+        """Rows a rank a call with ``m`` logical rows runs with (its bucket's granule,
+        ``layout.padded_rows``). Pad the rows before quantising; the padding rows give
+        zero rows of the result."""
+        return padded_rows(m, self.buckets)
 
     def pad_rows(self, x: torch.Tensor, m_pad: int) -> torch.Tensor:
         """``x`` (``[m, k]``, any dtype) zero-extended to ``m_pad`` rows in a buffer the op
@@ -328,6 +331,16 @@ class AgGemmGfx1250Op:
                 f"elements apart), got {tuple(out.shape)} {out.dtype} strides "
                 f"{tuple(out.stride())}"
             )
+        # the GEMM stores the result at its offset from this rank's window: on the op's
+        # device, from a 16-byte aligned start
+        if out is not None and (
+            out.device.index != self._device or out.data_ptr() % 16
+        ):
+            raise ValueError(
+                f"out must be on the op's device cuda:{self._device} with a 16-byte "
+                f"aligned start, got {out.device} with its start "
+                f"{out.data_ptr() % 16} bytes past a 16-byte boundary"
+            )
         return m
 
     def _post(self, m: int, b: Bucket) -> _Launch:
@@ -346,19 +359,22 @@ class AgGemmGfx1250Op:
         return spec
 
     def output(self, m: int) -> torch.Tensor:
-        """The op's ``[W*m, n]`` result buffer for calls of ``m`` rows (made on first use),
-        its rows :attr:`row_pitch` elements apart."""
+        """The op's ``[W*m, n]`` result buffer for calls of ``m`` (padded) rows, its rows
+        :attr:`row_pitch` elements apart: the first ``W*m`` rows of one ``[W*m_max,
+        row_pitch]`` buffer, made on first use, which every call without ``out``
+        overwrites (pass ``out`` to keep a result past the next call)."""
         if self._closed:
             raise RuntimeError("the op is closed")
-        out = self._outs.get(m)
-        if out is None:
-            out = self._outs[m] = torch.empty(
-                self.world_size * m,
+        if not 1 <= m <= self.m_max:
+            raise ValueError(f"m={m} must be in [1, m_max={self.m_max}]")
+        if self._out is None:
+            self._out = torch.empty(
+                self.world_size * self.m_max,
                 self.row_pitch,
                 dtype=torch.bfloat16,
                 device=torch.device("cuda", self._device),
-            )[:, : self.n]
-        return out
+            )
+        return self._out[: self.world_size * m, : self.n]
 
     def __call__(self, a, a_scale, w, w_scale, out=None) -> torch.Tensor:
         m = self._check(a, a_scale, w, w_scale, out)
@@ -449,7 +465,7 @@ class AgGemmGfx1250Op:
         if self._closed:
             return
         self._closed = True
-        self._outs = {}
+        self._out = None
         for handle in (self.win, self.mem):
             if handle is not None:
                 handle.close()

@@ -207,8 +207,8 @@ class GemmA2AGfx1250Op:
         return padded_m(m, self.configs)
 
     def config(self, m: int) -> GemmConfig:
-        """The GEMM build a call with ``m`` rows uses."""
-        return config_for(m, self.configs)
+        """The GEMM build a call with ``m`` rows (padded or not) uses."""
+        return config_for(self.padded_m(m), self.configs)
 
     def _check(self, a, a_scale, w, w_scale) -> int:
         if self._closed:
