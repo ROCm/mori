@@ -2191,14 +2191,18 @@ class FabricShapedEngine final : public TransferEngine {
 };
 
 // Every remote node is reachable: these tests are about what the pool does.
+// The pool asks on whichever thread a request arrives on, several at once, as
+// it does of the real directory: the two calls that touch `ensured` lock.
 class KnownPeers final : public PeerDirectory {
  public:
   std::vector<uint8_t> PackedLocalEngineDesc() const override { return {}; }
   bool EnsureRemoteEngine(const std::string& node, const std::string&) override {
+    std::lock_guard<std::mutex> lock(mutex);
     if (reachable) ensured.push_back(node);
     return reachable;
   }
   bool HasRemoteEngine(const std::string& node) const override {
+    std::lock_guard<std::mutex> lock(mutex);
     return std::find(ensured.begin(), ensured.end(), node) != ensured.end();
   }
   void ForgetRemote(const std::string&) override {}
@@ -2209,6 +2213,7 @@ class KnownPeers final : public PeerDirectory {
   }
   bool reachable = true;
   std::vector<std::string> ensured;
+  mutable std::mutex mutex;
 };
 
 // A node whose only tier is host memory, with a GPU that can copy for it, and
@@ -5615,9 +5620,12 @@ TEST(PeerPoolFabricDirect, OwnerPushesRunSideBySideAndAPullWaitsForThem) {
   std::atomic<int> inside{0};
   std::promise<void> both_inside, release;
   auto released = release.get_future().share();
+  // Holds the two pushes, and only them: the pull's copy is the third one in,
+  // and runs straight through here if nothing has held the pull back.
   node.engine.before_copy = [&] {
-    if (++inside == 2) both_inside.set_value();
-    released.wait();
+    const int entered = ++inside;
+    if (entered == 2) both_inside.set_value();
+    if (entered <= 2) released.wait();
   };
   // `-> bool`: front() of a temporary vector<bool> is a proxy into it.
   auto first = std::async(std::launch::async, [&]() -> bool {
@@ -5626,10 +5634,23 @@ TEST(PeerPoolFabricDirect, OwnerPushesRunSideBySideAndAPullWaitsForThem) {
   auto second = std::async(std::launch::async, [&]() -> bool {
     return node.pool->PushToReader({"b"}, {{node.Range(0, 64, 64)}}, node.other).front();
   });
+  std::future<bool> pulling;
+  // However the test ends, the pushes are let go before the futures above are
+  // destroyed: a future from std::async joins its thread there, and a failed
+  // ASSERT would otherwise leave the test hanging instead of failed.
+  struct LetGo {
+    std::promise<void>& gate;
+    bool done = false;
+    void operator()() {
+      if (!std::exchange(done, true)) gate.set_value();
+    }
+    ~LetGo() { (*this)(); }
+  } let_go{release};
   // Both copies are in flight at once: the second did not wait for the first.
   ASSERT_EQ(both_inside.get_future().wait_for(std::chrono::seconds(20)), std::future_status::ready);
-  // A pull writes this node's pages and reads the writer's memory: it waits.
-  auto pulling = std::async(std::launch::async, [&] {
+  // A pull writes this node's pages and reads the writer's memory: it waits,
+  // and its copy has not begun.
+  pulling = std::async(std::launch::async, [&]() -> bool {
     return node.pool
         ->BatchCommit({FabricDirectNode::Commit(written, "w", {node.Range(0, 64, 128)})},
                       &node.other)
@@ -5637,7 +5658,8 @@ TEST(PeerPoolFabricDirect, OwnerPushesRunSideBySideAndAPullWaitsForThem) {
         .commit.success;
   });
   EXPECT_EQ(pulling.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
-  release.set_value();
+  EXPECT_EQ(inside.load(), 2) << "the pull copied while the pushes were still in flight";
+  let_go();
   EXPECT_TRUE(first.get());
   EXPECT_TRUE(second.get());
   EXPECT_TRUE(pulling.get());
