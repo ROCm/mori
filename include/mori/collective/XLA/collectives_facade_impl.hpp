@@ -847,3 +847,26 @@ hipError_t CollectivesFacade::RunFence() { return hipErrorNotSupported; }
 }  // namespace mori
 
 #endif // !__HIP_DEVICE_COMPILE__ || __gfx942__ || __gfx950__ || __gfx1250__
+
+#if !defined(__HIP_DEVICE_COMPILE__)
+// Empty L2 flush table (see src/application/memory/l2_flush_code_objects.hpp)
+// for the Bazel build, which does not generate the real one. Weak, so the
+// table CMake generates takes precedence; without it,
+// MORI_FLUSH_L2_ON_UNCACHED_FREE only logs a warning.
+namespace mori {
+namespace application {
+
+struct L2FlushCodeObject {
+  const char* arch;
+  const unsigned char* data;
+  size_t size;
+};
+
+extern const L2FlushCodeObject kL2FlushCodeObjects[];
+__attribute__((weak)) const L2FlushCodeObject kL2FlushCodeObjects[] = {
+    {nullptr, nullptr, 0},
+};
+
+}  // namespace application
+}  // namespace mori
+#endif  // !__HIP_DEVICE_COMPILE__
