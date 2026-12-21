@@ -136,10 +136,8 @@ _LDF_CALL = {
     (4, 96, 5120, 2304, 6): 8192,  # V4.1 Flash EP4
     (4, 96, 7168, 3072, 6): 4096,  # V4 Pro EP4
 }
-#: calls of at most this many tokens on a rank build the layout in one workgroup
-_LAY1_MAX = 1024
-#: the same on V4 Pro / V4.1 Flash EP8
-_LAY1_MAX_BY = {(8, 48, 7168, 3072, 6): 768, (8, 48, 5120, 2304, 6): 640}
+#: calls of at most this many tokens on a rank build the layout in one workgroup (above it every worker does)
+_LAY1_MAX = 512
 #: W1 / W2 load cache modifiers (3 = nt | sc0) and the token range of the calls that stream them
 _NT, _NT_TOKENS = (3, 3), (4, 128)
 #: (GEMM1 tile_n, up to tokens) and (short rows of a 64-row tile, up to tokens)
@@ -560,7 +558,7 @@ class MegaMoeOp:
         self._g1_mt, self._g1_spans = lk in _G1_EARLY_SPANS, _G1_EARLY_SPANS.get(lk, ())
         self._g1_top = _G1_SPAN_TOP.get(lk)
         self._rule = _RULE_DEFAULT.get((self._b16, world, epr, hidden, inter, topk), 0)
-        self._lay1_max = _LAY1_MAX_BY.get((world, epr, hidden, inter, topk), _LAY1_MAX)
+        self._lay1_max = _LAY1_MAX
         self._ct8 = (0, 0) if self._b16 else _CHUNK_TILES_FP8.get((world, epr, hidden, inter, topk), (0, 0))
         self._g2_lay1 = True  # whether a call with the rule's 128 x 512 items may build its layout in one workgroup
         self._g2_spans = ((0, 1 << 30),)  # the token ranges of the calls with self._g2's items
