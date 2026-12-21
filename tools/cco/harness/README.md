@@ -5,8 +5,6 @@ kernel agent working on mori's fused ops and on EP (`tools/ep/harness` builds th
 and launches the runs; these time and judge them). They need nothing beyond bash, Python 3
 and the benches already in the repository.
 
-Unit tests run on the CPU: `python -m pytest tests/python/cco/harness`.
-
 **Two architectures:** gfx950 (MI355X) and gfx942 (MI300X, MI308X). `preflight.py --arch`
 takes the architecture, and the facts come from that architecture's file in the
 `kernel-roofline-model` skill.

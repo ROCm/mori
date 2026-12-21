@@ -76,12 +76,6 @@ carries a legend for its column tags). INTERLEAVE the arms of any
 A/B on this path -- a block of runs can sit in one regime for reasons that have
 nothing to do with the change under test.
 
-``MORI_EP_TEST_DIAG=1`` makes every rank print a ``# DIAG`` line for each failed
-test or stress check: the rows that differ and their 128-element slices, which
-tells an ordering race (whole aligned slices) from an arithmetic bug.
-``MORI_EP_BENCH_NO_CHECK=1`` times a bench whose pre-bench check failed, marked
-``# BENCH UNCHECKED``; it is for ceiling experiments that remove work on purpose.
-
 COMPARING AGAINST THE v1 BENCH
 ------------------------------
 The reference numbers come from ``run_bench_once`` in
@@ -660,24 +654,6 @@ def _rdma_algo_token_count(idx, cfg, ll):
     return int(seen[:, :nodes].sum().item())
 
 
-def _diag_fingerprint(got, want, bound, segment=128):
-    """MORI_EP_TEST_DIAG: where a failed check differs.
-
-    The rows that differ and, per row, which `segment`-element slices do ('z'
-    when the slice is all zero). Data that lost an ordering race lands in whole
-    aligned slices (256 B of bf16 at 128); an arithmetic bug smears the row.
-    """
-    bad = (got.float() - want.float()).abs() > bound
-    rows = bad.any(dim=1).nonzero().view(-1).tolist()
-    seg = segment if bad.shape[1] % segment == 0 else bad.shape[1]
-    parts = []
-    for row in rows[:6]:
-        hit = bad[row].view(-1, seg).any(dim=1).nonzero().view(-1).tolist()
-        zero = bool((got[row].view(-1, seg)[hit] == 0).all()) if hit else False
-        parts.append(f"{row}:{hit}{'z' if zero else ''}")
-    return f"bad_rows={len(rows)} segs={' '.join(parts)}"
-
-
 def _phase_stats(column):
     """(worst, best, avg) over a (rounds, ranks) tensor, as v1's _compute_stats:
     worst/best are extremes over individual samples, avg is the grand mean."""
@@ -902,15 +878,7 @@ def _bench(op, cfg, dist_handle, device, args, comm):
     # --bench-weights says, because the point is to check them.
     verified = _verify_once(op, cfg, dist_handle, args, comm, inp, idx, wts, sc)
     failed_ranks = dist_handle.allreduce_sum(0 if verified else 1)
-    if failed_ranks and os.environ.get("MORI_EP_BENCH_NO_CHECK"):
-        # Ceiling experiments remove work on purpose, so the output is wrong.
-        if dist_handle.rank == 0:
-            print(
-                f"# BENCH UNCHECKED: {failed_ranks} of {dist_handle.world} ranks "
-                f"failed the pre-bench check; timed anyway (MORI_EP_BENCH_NO_CHECK)",
-                flush=True,
-            )
-    elif failed_ranks:
+    if failed_ranks:
         if dist_handle.rank == 0:
             print(
                 f"# BENCH ABORTED: {failed_ranks} of {dist_handle.world} ranks "
@@ -1521,14 +1489,9 @@ def _stress(op, cfg, dist_handle, device, args, comm):
         if args.stress_check_interval and i % args.stress_check_interval == 0:
             golden, tolerance = expected[i % len(datasets)]
             checks += 1
-            mismatch = not bool(((out.float() - golden).abs() <= tolerance).all())
-            failed_checks += int(mismatch)
-            if mismatch and os.environ.get("MORI_EP_TEST_DIAG"):
-                print(
-                    f"# DIAG stress rank={dist_handle.rank} round={i} "
-                    f"{_diag_fingerprint(out, golden, tolerance)}",
-                    flush=True,
-                )
+            failed_checks += int(
+                not bool(((out.float() - golden).abs() <= tolerance).all())
+            )
         if i % args.stress_sync_interval == 0:
             torch.cuda.synchronize()
     torch.cuda.synchronize()
@@ -2420,12 +2383,6 @@ def main(argv):
             got = out.float().cpu()
             input_magnitude = _payload_f32(cfg, inp).cpu().abs()
             hidden_ok = bool(((got - expected).abs() <= bound).all())
-            if not hidden_ok and os.environ.get("MORI_EP_TEST_DIAG"):
-                print(
-                    f"# DIAG rank={rank} round={round_index} "
-                    f"{_diag_fingerprint(got, expected, bound)}",
-                    flush=True,
-                )
             got_weights = out_w.cpu() if out_w is not None else None
             weights_ok = got_weights is None or bool(
                 (
