@@ -106,6 +106,7 @@ def package(build, destination):
                 continue
             if prop["name"] not in (
                 "ENVIRONMENT",
+                "FAIL_REGULAR_EXPRESSION",
                 "TIMEOUT",
                 "LABELS",
                 "RUN_SERIAL",

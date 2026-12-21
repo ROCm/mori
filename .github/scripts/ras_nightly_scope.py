@@ -31,8 +31,7 @@ from ci_scope import area_of, gh_lines
 RAS_CI_FILES = {
     ".github/scripts/ras_nightly_scope.py",
     ".github/workflows/nightly.yml",
-    ".github/workflows/ras-msan.yml",
-    ".github/workflows/ras-tsan.yml",
+    ".github/workflows/ras-sanitizer.yml",
 }
 
 

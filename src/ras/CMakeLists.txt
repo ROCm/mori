@@ -31,6 +31,10 @@ if(MORI_RAS_SANITIZE)
   target_compile_options(mori_ras_sanitizer INTERFACE -fsanitize=${MORI_RAS_SANITIZE}
                          -fno-omit-frame-pointer)
   if(MORI_RAS_SANITIZE STREQUAL "address,undefined")
+    # The IO engine and its integration tests use -mllvm -asan-globals=0.
+    if(BUILD_IO AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      message(FATAL_ERROR "RAS ASan+UBSan with BUILD_IO=ON requires Clang")
+    endif()
     target_compile_options(mori_ras_sanitizer INTERFACE -fno-sanitize-recover=undefined)
   endif()
   target_link_options(mori_ras_sanitizer INTERFACE -fsanitize=${MORI_RAS_SANITIZE})
