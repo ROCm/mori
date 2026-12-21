@@ -1548,13 +1548,15 @@ TEST_F(L1PeerLastCopyTest, ARemovalTheStoreConfirmsWithdrawsThePeersAnswer) {
 }
 
 TEST_F(L1PeerLastCopyTest, AnAnswerAskedBeforeARemovalIsNotBelieved) {
-  Bring(/*peer_last_copy=*/true, nullptr, /*remove_on_load=*/true, /*remove_delay_ms=*/300);
+  Bring(/*peer_last_copy=*/true, nullptr, /*remove_on_load=*/true);
+  store->keep = true;  // the removal is tried again later, once the question is out
   peer->block_holds = true;
   const uint32_t loaded = LoadHeld("a");
   Publish(*source, "src", {"a"});  // the peer has it by the time it is cached here
   PublishLoaded(loaded, "a");
   ASSERT_TRUE(Eventually([&] { return peer->holds >= 1; }));  // asked, no reply yet
   clock_ms += 5;  // the removal is confirmed later than the question was asked
+  store->keep = false;
   ASSERT_TRUE(Eventually([&] { return store->removed == 1; }));
   peer->block_holds = false;  // "the peer holds a", asked before the store gave it up
   ASSERT_TRUE(Eventually([&] { return peer->holds_answered >= 2; }));
@@ -1592,14 +1594,19 @@ TEST_F(L1PeerLastCopyTest, ARememberedAnswerDoesNotOutliveAClearOfTheGroup) {
   Publish(*source, "src", {"a"});
   Cache({"a"});
   ASSERT_TRUE(Eventually([&] { return Dst().peer_held_ahead_slots == 1; }));
+  const int asked = peer->holds;
   ASSERT_TRUE(dest->Clear("other").ok);
-  // Asked about again at once, although the answer was fresh: the peer is in
+  // Looked at again at once, although the answer was fresh: the peer is in
   // the old key space, so "a" is written here, in the new one.
   ASSERT_TRUE(Eventually([&] { return store->Has("a"); }));
   EvictAll();
   const PoolStats stats = Dst();
   EXPECT_EQ(stats.peer_held_evictions, 0u);
   EXPECT_EQ(stats.lost_slots, 0u);
+  // No peer can share the new key space: none is asked about it.
+  Cache({"b"});
+  ASSERT_TRUE(Eventually([&] { return store->Has("b"); }));
+  EXPECT_EQ(peer->holds, asked);
 }
 
 // The store's own eviction, as the removal above: the peer's write of the key

@@ -1020,8 +1020,10 @@ class PoolManager {
   // Peer last copy: what a peer said about `holders`' key, or about every key
   // of `group`, no longer stands. The slots lose the answer and are asked
   // about again; an answer still on its way is not believed. Returns whether
-  // a slot had one.
+  // a slot had one. `at` is the time of the event, read once by a caller that
+  // withdraws for many keys.
   bool WithdrawPeerAnswerLocked(const Holders& holders);
+  static bool WithdrawPeerAnswerLocked(const Holders& holders, Clock::time_point at);
   bool WithdrawPeerAnswersLocked(Group* group);
   // Peer last copy: ask the peers which of `slots`' keys they hold, outside
   // the lock (which `lock` holds on entry and on return) and without pinning
