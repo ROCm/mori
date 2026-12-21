@@ -285,8 +285,49 @@ def _resolve_all2all_blocks() -> int:
     return value
 
 
-def _tdm_ll128_blocks(nbytes: int, npes: int, most: int) -> int:
+# Blocks of a large call into an output that is not registered that only copy what
+# the peers pushed, while the other blocks push (CclTdmA2aCopyWhilePush); 0 pushes
+# everything first and copies afterwards. MORI_CCL_ALL2ALL_COPY_BLOCKS overrides it,
+# for comparison runs; MORI_CCL_ALL2ALL_TEST_COPY_PROBE sets the probes of that path.
+_TDM_A2A_COPY_BLOCKS = 0
+# Without an override, a call of at least _TDM_A2A_COPY_WHILE_PUSH_MIN_BYTES a rank has 12
+# such blocks, and 14 from twice that on. Measured on 4 ranks, 64 blocks: all-to-all
+# 256 MiB / 512 MiB / 1 GiB 175.0 / 311.4 / 594.8 us, 183 / 351 / 691 us when the copies
+# follow the push (2026-12-10).
+_TDM_A2A_COPY_WHILE_PUSH_MIN_BYTES = 256 << 20
+# With the copy engine's queues (MORI_ENABLE_SDMA), such a call of at least this many bytes a
+# rank hands its copies to the engine and pushes with every block but one.
+_TDM_A2A_ENGINE_COPY_MIN_BYTES = 1 << 30
+# Then this many of the blocks copy what the other peers pushed instead of pushing, and the
+# engine copies, besides the chunk the rank keeps, this many eighths of what the first peer
+# pushes. Measured on 4 ranks at 256 MiB to 1 GiB a rank (2026-12-09).
+_TDM_A2A_ENGINE_COPY_BLOCKS = 11
+_TDM_A2A_ENGINE_SHARE = 2
+
+
+def _resolve_all2all_copy_blocks(blocks: int) -> int:
+    raw = os.environ.get("MORI_CCL_ALL2ALL_COPY_BLOCKS", "").strip()
+    if not raw:
+        return min(_TDM_A2A_COPY_BLOCKS, blocks - 1)
+    try:
+        value = int(raw, 0)
+    except ValueError:
+        value = -1
+    if not 0 <= value < min(blocks, 128):
+        raise ValueError(
+            f"MORI_CCL_ALL2ALL_COPY_BLOCKS must be from 0 to {min(blocks, 128) - 1}, "
+            f"got {raw!r}"
+        )
+    return value
+
+
+def _tdm_ll128_blocks(nbytes: int, npes: int, most: int, pairwise: bool = False) -> int:
+    # pairwise: an all-to-all proper, whose bytes go to the other ranks a share each. The
+    # other libraries send it rank to rank and launch about half the blocks of a
+    # collective of the same size, so it counts a block for every twice as many bytes.
     block = _TDM_A2A_LL128_BLOCK_BYTES * (2 if npes >= _TDM_A2A_LL128_MANY_RANKS else 1)
+    if pairwise:
+        block *= 2
     need = -(-nbytes // block)
     blocks = 1
     while blocks < need and blocks < most:
@@ -454,6 +495,32 @@ class All2allSdma:
         if self._backend == "tdm":
             self._tdm_ll_max = _TDM_A2A_LL128_MAX_BYTES if _ll_max is None else _ll_max
             self._tdm_blocks = _resolve_all2all_blocks()
+            self._tdm_copy_blocks = _resolve_all2all_copy_blocks(self._tdm_blocks)
+            self._tdm_copy_probe = (
+                int(os.environ.get("MORI_CCL_ALL2ALL_TEST_COPY_PROBE", "0") or 0) & 3
+            )
+            # Bytes a rank from which a call into an output that is not registered leaves
+            # its copies to the copy engine; 0 never. Needs the engine's queues.
+            self._tdm_engine_share = min(
+                8,
+                int(
+                    os.environ.get(
+                        "MORI_CCL_ALL2ALL_ENGINE_SHARE", str(_TDM_A2A_ENGINE_SHARE)
+                    )
+                    or 0
+                ),
+            )
+            self._tdm_engine_copy_min = (
+                int(
+                    os.environ.get(
+                        "MORI_CCL_ALL2ALL_ENGINE_COPY_MIN_BYTES",
+                        str(_TDM_A2A_ENGINE_COPY_MIN_BYTES),
+                    )
+                    or 0
+                )
+                if _sdma_env_enabled()
+                else 0
+            )
             ll_half = _tdm_ll128_half_bytes(npes, self._tdm_ll_max)
             # The room the caller asked for, split as below.
             if input_buffer_size is not None and output_buffer_size is not None:
@@ -810,6 +877,43 @@ class All2allSdma:
         if ll and self._tdm_ll_scratch:
             # Bit 51: the LL128 area is the one in the scratch.
             word |= 1 << 51
+        # Bits 40-46: the blocks that only copy, in a large call into an output that
+        # is not registered, on a handle that has registered nothing and whose scratch
+        # every rank reaches; the kernel checks the same. Its words are the ones in
+        # the scratch. Bits 52-53: the probes of that path.
+        # Bit 54: the copies go to the copy engine and one block alone does not push. Only
+        # on a handle built with the engine's queues (MORI_ENABLE_SDMA) and from
+        # _tdm_engine_copy_min bytes a rank on.
+        while_push = (
+            self._copy_out
+            and not self._reduce
+            and not ll
+            and self._tdm_scratch_ok
+            and not self._tdm_reg_count
+            and nbytes >= _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
+            and -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
+            >= self._tdm_blocks
+        )
+        engine = (
+            while_push
+            and self._tdm_engine_copy_min
+            and nbytes >= self._tdm_engine_copy_min
+        )
+        copy_blocks = self._tdm_copy_blocks
+        if not copy_blocks and engine:
+            copy_blocks = _TDM_A2A_ENGINE_COPY_BLOCKS
+        elif not copy_blocks and nbytes >= _TDM_A2A_COPY_WHILE_PUSH_MIN_BYTES:
+            copy_blocks = 14 if nbytes >= 2 * _TDM_A2A_COPY_WHILE_PUSH_MIN_BYTES else 12
+        copy_blocks = min(copy_blocks, self._tdm_blocks - 1)
+        while_push = while_push and copy_blocks > 0
+        if while_push:
+            word |= copy_blocks << 40
+            word |= self._tdm_copy_probe << 52
+            if engine:
+                word |= 1 << 54
+                # Bits 48-51: the eighths of what the first peer pushes that the engine
+                # copies on top of the chunk this rank keeps.
+                word |= self._tdm_engine_share << 48
         if self._scatter:
             word |= 1 << 57
         if self._gather:
@@ -824,7 +928,12 @@ class All2allSdma:
         name = "TdmAll2allKernel_u32"
         grid = self._tdm_blocks
         if ll:
-            grid = _tdm_ll128_blocks(count * self._tdm_count_bytes, self.npes, grid)
+            grid = _tdm_ll128_blocks(
+                count * self._tdm_count_bytes,
+                self.npes,
+                grid,
+                pairwise=not (self._gather or self._reduce or self._scatter),
+            )
         threads = _TDM_THREADS
         smem = _TDM_A2A_SHARED_MEM
         if self._reduce and not ll:
@@ -837,7 +946,8 @@ class All2allSdma:
             self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 24
         ).value = (
             self._tdm_words_scratch
-            if name == "TdmWideReduceKernel_u32"
+            if while_push
+            or name == "TdmWideReduceKernel_u32"
             or (name == "TdmReduceOneKernel_u32" and self._tdm_scratch_ok)
             else self._tdm_words_at
         )
