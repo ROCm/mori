@@ -52,6 +52,12 @@ service UMBPL1Pool {
   // Explicit release after every submitted device read has drained. Reads
   // are never freed by a lease timeout; an unreachable reader retains pins.
   rpc ReleaseRead(ReleaseReadRequest) returns (StatusResponse);
+  // Which of the keys this server will write to the store itself when its
+  // last copy goes, one answer per key: PeerProbe's lookup without the prefix
+  // rule, for copies not yet stored on a server that writes at eviction. Pins
+  // nothing and issues no epoch. A server that predates the call answers
+  // UNIMPLEMENTED, which the caller must read as "holds none".
+  rpc PeerHolds(PeerHoldsRequest) returns (PeerHoldsResponse);
 }
 
 message StatusResponse {
@@ -247,6 +253,24 @@ message PeerProbeResponse {
   string layout = 6;
 }
 
+message PeerHoldsRequest {
+  string group = 1;
+  repeated bytes keys = 2;
+  // As in PeerProbeRequest.
+  repeated uint64 unit_bytes = 3 [packed = true];
+  string layout = 4;
+  // The asker's store generation of the group (its key space in the store). A
+  // server in another one answers that it holds nothing.
+  uint64 generation = 5;
+}
+
+message PeerHoldsResponse {
+  bool ok = 1;
+  string error = 2;
+  // One per requested key, in request order.
+  repeated bool held = 3 [packed = true];
+}
+
 message AcquireReadRequest {
   // Immutable owner-issued epoch prefix followed by a consumer-unique suffix.
   string operation_id = 1;
@@ -332,6 +356,14 @@ message PoolStats {
   uint64 store_dropped_keys = 27;
   // Subset of lost_slots deliberately skipped at a reservation fence.
   uint64 dropped_queued_slots = 28;
+  // Peer last copy (UMBP_L1_PEER_LAST_COPY; 0 without it): slots the writer
+  // ahead left unwritten because a peer said it holds their key, evictions of
+  // a last copy dropped without a write on such an answer (not in
+  // lost_slots), and the PeerHolds calls made for this pool and their keys.
+  uint64 peer_held_ahead_slots = 50;
+  uint64 peer_held_evictions = 51;
+  uint64 peer_holds_calls = 52;
+  uint64 peer_holds_keys = 53;
 }
 
 message StatsResponse {
