@@ -20,7 +20,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 """The shared expert of a big-path call (``MegaMoeOp(shared_inter=...)``), a phase of the one-launch kernel
-(``fused``): MXFP8 weights with row-major 1x32 scales, swigluoai (MiniMax M3).
+(``fused``): MXFP8 weights with row-major 1x32 scales (DeepSeek V4's block scales expanded to them); swigluoai
+(MiniMax M3) or the clamped SiLU-mul (DeepSeek V4), x and the activation quantized in groups of 32 (V4 Pro: 128).
 
 Workgroups 1.. take items by ticket after their GEMM2 phase, before handoff B: first the x quant items (one queue),
 then the GEMM1 items from 8 queues, one per XCD (workgroup ``bid`` runs on XCD ``bid % 8``), its own first and the
@@ -30,8 +31,8 @@ slices of W1 / W2 and the row blocks its items share. Items:
 
   x quant  32 rows an item, a wave a row (``make_shared_xquant``), written through.
   GEMM1    SH_BM rows x 128 activation columns c: x times W1's gate rows ``128 c ..`` and up rows
-           ``inter + 128 c ..`` (one SH_BM x 256 tile, B in two halves), then gate / up rounded to BF16 -> swigluoai
-           (BF16) -> MXFP8 1x32, written through.
+           ``inter + 128 c ..`` (one SH_BM x 256 tile, B in two halves), then gate / up rounded to BF16 -> the
+           activation (BF16) -> MXFP8, written through.
   GEMM2    SH_BM rows x 256 hidden columns: the activation times W2 -> BF16 rows into the call's output.
 
 A GEMM1 item waits for its row block's quant items, a GEMM2 item for the block's GEMM1 items: per row block a
@@ -43,9 +44,9 @@ near the end the workgroup takes one after the item, so the last items go to idl
 handoff B) adds the routed sum to them: ``bf16(f32(routed) + f32(shared))``.
 
 The GEMMs accumulate K ascending from zero in the 16x16x128 scaled MFMA (gemm_ar's 8-wave mxfp8 tile, its scales
-staged through LDS), the activation and its quant are the small path's (``_swiglu_oai_bf16``, ``_group_code``,
-``_quant_words``): ATOM's dense path (``quantize_fp8`` -> MXFP8 GEMM -> ``swiglu_oai_split_mxfp8`` -> MXFP8 GEMM)
-where its GEMMs are unsplit.
+staged through LDS), the activation and its quant are the small path's (``_swiglu_oai_bf16`` / ``_silu_mul_bf16``
+with FP32 denormals flushed, ``_group_code``, ``_quant_words``): the framework's dense path (x quant -> MXFP8 GEMM ->
+activation and quant -> MXFP8 GEMM) where its GEMMs are unsplit.
 
 Per workgroup the kernel stores the call's x and token count at its entry (``entry``) and its output and shared
 weights where the stage1 phase ends (``stash``, next to the GEMM2 table's loads), so the phase reads them back without
@@ -73,8 +74,13 @@ from ..gemm_ar._mxfp8_scale_lds import Mxfp8ScaleLds
 from ._vendor import comm_ops
 from ._vendor.mxfp4_gemm_common import global_typed_ptr, lds_typed_ptr, lds_vec_load
 from ._vendor.small.shared_expert import (
+    _FP32_DENORM_KEPT,
+    QUANT_GROUPS,
     _group_code,
+    _pinned,
     _quant_words,
+    _set_fp32_denormals,
+    _silu_mul_bf16,
     _swiglu_oai_bf16,
     make_shared_xquant,
 )
@@ -83,7 +89,7 @@ from .gemm2 import opaque_i32
 from .lever2 import WT_CM
 
 #: in the kernel name (``fused``): bump when this module or a helper it calls changes
-SH_VER = 9
+SH_VER = 10
 #: rows of a GEMM item, of an x-quant item; activation columns of a GEMM1 item, hidden columns of a GEMM2 item
 SH_BM, SH_QR, SH_N1, SH_N2 = 128, 32, 128, 256
 #: rows of an A half, 16-row MFMA tiles of a wave in it; steady K steps per rolled iteration (LDS and scale slots
@@ -402,20 +408,27 @@ def make_shared_phase(
     aq,
     a_s,
     swiglu_beta=1.0,
+    act="swigluoai",
+    qgroup=32,
 ):
     """The phase for one instance: ``state`` (``sh_state_words`` int32, zero between calls), ``ctx`` (``CTX_W``
     int64 a workgroup), ``xq`` / ``xs`` / ``aq`` / ``a_s`` (``sh_rows`` rows of x's and the activation's MXFP8 and
-    their row-major E8M0 scales): device addresses. Returns ``storage`` (the phase's LDS struct),
-    ``entry(bid, x, tokens)`` (thread 0, at the kernel's entry), ``stash(bid, out, w)`` (thread 0, after the stage1
-    phase; ``w``: the call's w1, w1_scale, w2, w2_scale), ``run(lds, bid)`` (a workgroup >= 1, after its GEMM2 phase)
-    and ``words`` (the state to zero after handoff B)."""
+    their row-major E8M0 scales): device addresses. ``act``: "swigluoai" or "silu" (clamped at ``swiglu_limit``);
+    ``qgroup``: the x / activation quant group (32, or 128 in four equal 1x32 scale bytes). Returns ``storage`` (the
+    phase's LDS struct), ``entry(bid, x, tokens)`` (thread 0, at the kernel's entry), ``stash(bid, out, w)``
+    (thread 0, after the stage1 phase; ``w``: the call's w1, w1_scale, w2, w2_scale), ``run(lds, bid)`` (a workgroup
+    >= 1, after its GEMM2 phase) and ``words`` (the state to zero after handoff B)."""
     H, NI = int(hidden), int(inter)
     assert H % 512 == 0 and H % SH_N2 == 0 and NI % SH_N1 == 0 and SH_BM % SH_QR == 0
     assert NI // SH_N1 >= _NX and H // SH_N2 >= _NX  # every XCD queue has column tiles
+    assert (
+        act in ("swigluoai", "silu") and qgroup in QUANT_GROUPS and SH_N1 % qgroup == 0
+    )
+    SILU, QG = act == "silu", int(qgroup)
     NC1, NC2 = NI // SH_N1, H // SH_N2
     STATE, CTX, XQ, XS, AQ, AS = (int(v) for v in (state, ctx, xq, xs, aq, a_s))
     LIM, ALPHA, BETA = float(swiglu_limit), float(swiglu_alpha), float(swiglu_beta)
-    xrow = make_shared_xquant(model_dim=H, out_cm=WT_CM)
+    xrow = make_shared_xquant(model_dim=H, out_cm=WT_CM, group=QG)
     A_LDS = 128 * 128
     BMX = sh_blocks(max_tok)
 
@@ -525,13 +538,29 @@ def make_shared_phase(
         _to_lds(wl, nxt)
 
     def _g1_epilogue(lds, accs, row0, c, ntok):
-        """gate / up -> BF16 -> swigluoai (BF16) into an LDS tile (word (r // 2) * 128 + col: rows 2k, 2k+1), then a
-        row pass: a lane 8 columns, a lane quad a 32-column group -> MXFP8, written through.
+        """gate / up -> BF16 -> the activation (BF16) into an LDS tile (word (r // 2) * 128 + col: rows 2k, 2k+1),
+        then a row pass: a lane 8 columns, a lane quad a 32-column group (a 16-lane row: 128) -> MXFP8, written
+        through.
         """
         tid, lane, _, wave_m, wave_n = _lane()
         c00, c01, c10, c11 = accs
         mf = Mfma16x16x128(_NTA, 2)
         base = fx.Int32(fx.ptrtoint(lds.A_lds_cur_0.ptr))
+        rnd = {}
+        if const_expr(SILU):
+            # gate / up rounded in the kernel's float mode, the rest with FP32 denormals flushed (the dense
+            # activation kernel's) until the row pass is done
+            for h, (g, u) in enumerate(((c00, c01), (c10, c11))):
+                for ti in range_constexpr(_NTA):
+                    for tj in range_constexpr(2):
+                        rnd[(h, ti, tj)] = tuple(
+                            _pinned(
+                                Vec(v[mf.idx(ti, tj)]).to(fx.BFloat16).bitcast(fx.Int32)
+                            )
+                            for v in (g, u)
+                        )
+            _set_fp32_denormals(0)
+            rnd = {k: (_pinned(a), _pinned(b)) for k, (a, b) in rnd.items()}
         for h, (g, u) in enumerate(((c00, c01), (c10, c11))):
             for ti in range_constexpr(_NTA):
                 r0 = (
@@ -543,11 +572,15 @@ def make_shared_phase(
                     col = (
                         wave_n * fx.Int32(32) + fx.Int32(tj * 16) + lane % fx.Int32(16)
                     )
-                    gw = Vec(g[mf.idx(ti, tj)]).to(fx.BFloat16).bitcast(fx.Int32)
-                    uw = Vec(u[mf.idx(ti, tj)]).to(fx.BFloat16).bitcast(fx.Int32)
-                    aw = _swiglu_oai_bf16(
-                        [gw[0], gw[1]], [uw[0], uw[1]], LIM, ALPHA, BETA
-                    )
+                    if const_expr(SILU):
+                        gw, uw = rnd[(h, ti, tj)]
+                        aw = _silu_mul_bf16([gw[0], gw[1]], [uw[0], uw[1]], LIM)
+                    else:
+                        gw = Vec(g[mf.idx(ti, tj)]).to(fx.BFloat16).bitcast(fx.Int32)
+                        uw = Vec(u[mf.idx(ti, tj)]).to(fx.BFloat16).bitcast(fx.Int32)
+                        aw = _swiglu_oai_bf16(
+                            [gw[0], gw[1]], [uw[0], uw[1]], LIM, ALPHA, BETA
+                        )
                     for p in range_constexpr(2):
                         off = (
                             (r0 // fx.Int32(2) + fx.Int32(p)) * fx.Int32(128) + col
@@ -588,7 +621,7 @@ def make_shared_phase(
                 half[2 * k] | (half[2 * k + 1] << fx.Int32(16))
                 for k in range_constexpr(4)
             ]
-            code = _group_code(words, 32)
+            code = _group_code(words, QG)
             quant = _quant_words(words, code)
             grow = row0 + r
             buf_copy_store(aq_t, (grow * fx.Int32(NI) + gcol) // fx.Int32(8), Vec.from_elements(quant, fx.Int32),
@@ -596,6 +629,8 @@ def make_shared_phase(
             sidx = grow * fx.Int32(NI // 32) + gcol // fx.Int32(32)
             buf_copy_store(as_t, writer.select(sidx, fx.Int32(0x7FFFFFF0)), fx.Int8(code), fx.Int8,
                            cache_modifier=WT_CM)  # fmt: skip
+        if const_expr(SILU):
+            _set_fp32_denormals(_FP32_DENORM_KEPT)
 
     @comm_ops.traced
     def _g1_item(lds, bid, r, c, wl, word, pf):
@@ -738,5 +773,7 @@ def make_shared_phase(
         words=sh_state_words(max_tok),
         state=STATE,
         ver=SH_VER,
-        key=repr((SH_VER, H, NI, BMX, LIM, ALPHA, BETA, STATE, CTX, XQ, XS, AQ, AS)),
+        key=repr(
+            (SH_VER, H, NI, BMX, LIM, ALPHA, BETA, SILU, QG, STATE, CTX, XQ, XS, AQ, AS)
+        ),
     )

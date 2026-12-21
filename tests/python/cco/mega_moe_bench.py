@@ -1302,8 +1302,14 @@ def main():
                 # small_buckets reads its small-input route's FP8-row rule
                 arms[-1].layer = f
                 if args.aiter_dense:
-                    # the same aiter instance + the dense shared expert (an arm of its own)
-                    fd = dense_shared_fn(model, fa, args.aiter_dense, n_copies)
+                    # the same aiter instance + the dense shared expert (an arm of its own; DeepSeek V4: ATOM's
+                    # Expert, as the op arms' sd=1)
+                    v4 = (model.shared or {}).get("fmt", "1x32") != "1x32"
+                    pre_a = v4 and model.shared["fmt"] == "v41"
+                    if v4:
+                        fd = dsv4_dense_fn(model, fa, pre=pre_a)
+                    else:
+                        fd = dense_shared_fn(model, fa, args.aiter_dense, n_copies)
                     arms.append(
                         Arm(
                             uniq(f"{an}+sh@{mm}" if tag_mm else f"{an}+sh"),
@@ -1316,6 +1322,8 @@ def main():
                         )
                     )
                     arms[-1].layer = f
+                    if pre_a:
+                        arms[-1].prep = model.sh_obj.prep
                 for mode in [m for m in args.aiter_shin.split(",") if m]:
                     # the same aiter instance called with shared_in= (an arm of its own)
                     fs = aiter_arm.shared_layer(

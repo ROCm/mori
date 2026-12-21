@@ -112,7 +112,8 @@ def test_shared_big_path_ep8_matches_the_dense_shared_expert():
 
 
 @_gpus(4)
-def test_shared_big_path_ep4_matches_the_dense_shared_expert():
-    """MiniMax M3 big path at EP4."""
-    lines = _check(4, cases="big", m_max=4096)
+@pytest.mark.parametrize("net", ["m3", "flash", "v4_pro"])
+def test_shared_big_path_ep4_matches_the_dense_shared_expert(net):
+    """MiniMax M3, DeepSeek V4.1 Flash and V4 Pro big path at EP4."""
+    lines = _check(4, net, cases="big", m_max=4096)
     assert len([ln for ln in lines if ln.startswith("CHECK big_eager")]) >= 6, lines

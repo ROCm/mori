@@ -31,9 +31,9 @@ worst element in BF16 ulps). Cases: eager per T; T lists that differ per rank (T
 late rank (sleep before its call); back-to-back graph replays with fresh inputs per replay; back-to-back calls with
 per-rank T and a late rank, no host sync (skew); odd ranks on the routed-only variant + ``shared_dense`` (fallback);
 ``shared_dense`` on every call, the layout's dense buckets on routed + dense (rule); R with ``shared_dense``
-against R's output plus it (routed); opt-in: constructor refusals (reject); MiniMax M3's big path (big, with
-``--m-max`` above the small capacity: eager T up to m_max, per-rank T with T = 0 ranks, graph replays, back-to-back
-calls with a late rank).
+against R's output plus it (routed); opt-in: constructor refusals (reject); the big path where the layout has it (big,
+with ``--m-max`` above the small capacity: eager T up to m_max, per-rank T with T = 0 ranks, graph replays,
+back-to-back calls with a late rank, the dense-first row counts).
 ab: arm "r" = R, "d" = R + the ATOM dense chain + add, "s" = S ("t" = S2 with --kw2), one CUDA graph each, rounds
 interleaved in both orders; a round = the slowest rank's median of the replays.
 """
@@ -403,7 +403,7 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
         exp = (r.float() + dense(x).float()).bfloat16() if Tr else r
         torch.cuda.synchronize()
         report(f"routed{j}", Tr, compare(s, exp))
-    # 4f. the big path (MiniMax M3, m_max above the small capacity): every call at max_tokens = m_max
+    # 4f. the big path (op_s._sh_big, m_max above the small capacity): every call at max_tokens = m_max
     if "big" in cases:
         mm = op_s.m_max
         for j, T in enumerate(sorted({1, 300, 513, 1024, 2048, mm})):
@@ -472,7 +472,7 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
         from mori.ops.mega_moe._vendor.small.shared_expert import shared_split
 
         sp = [
-            shared_split(t, net["hidden"], net["shared_inter"], "1x32")
+            shared_split(t, net["hidden"], net["shared_inter"], op_s._sh_key)
             for t in range(1, mm + 1)
         ]
         runs = [t for t in range(1, mm + 1) if sp[t - 1] not in (None, 1)]
@@ -517,10 +517,10 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
             "shared_other_act": outcome(
                 lambda: MegaMoeOp(comm, shared_inter=si, **{**kw, "act": other})
             ),
-            # MiniMax M3 takes the shared expert on the big path too ("big")
+            # a layout that takes the shared expert on the big path too ("big")
             "shared_m_max_4096": (
                 "rejected: skipped"
-                if net["act"] == "swigluoai"
+                if op_s._sh_big
                 else outcome(
                     lambda: MegaMoeOp(comm, shared_inter=si, **{**kw, "m_max": 4096})
                 )
@@ -532,7 +532,7 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
             ),
             "shared_m_max_4096_small_512": (
                 "rejected: skipped"
-                if net["act"] == "swigluoai"
+                if op_s._sh_big
                 else outcome(
                     lambda: MegaMoeOp(
                         comm, shared_inter=si, small=512, **{**kw, "m_max": 4096}
