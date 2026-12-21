@@ -1,7 +1,7 @@
 # EP harness
 
 `ep.py` builds EPv2 dispatch/combine trees and launches the runs on one 8-GPU
-box (intranode) or a cluster (internode); the shared `tools/cco/harness` times
+box (intranode) or a cluster (internode); the shared `tools/harness/cco` times
 them (`ab.py`) and checks the GPUs (`preflight.py`). One machine file
 (`machines.example.env`, named by `EP_MACHINES`) holds every machine detail.
 Every run, build, clone and sync takes `EP_LOCK`, so campaigns started from
@@ -64,7 +64,7 @@ routes to them by scope and mode, and a person can read one directly:
 
 ```bash
 export EP_MACHINES=~/machines/mi355x.env
-E=tools/ep/harness/ep.py A=tools/cco/harness
+E=tools/harness/ep/ep.py A=tools/harness/cco
 $E status && $E build ~/mori-wt base && $E clone base exp1
 $E sync ~/mori-wt exp1                       # after a kernel edit
 $E gate exp1 quick

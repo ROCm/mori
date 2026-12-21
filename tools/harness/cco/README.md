@@ -1,7 +1,7 @@
-# tools/cco/harness
+# tools/harness/cco
 
 The measurement core: scripts that make a number trustworthy or refuse it, used by every
-kernel agent working on mori's fused ops and on EP (`tools/ep/harness` builds the EP trees
+kernel agent working on mori's fused ops and on EP (`tools/harness/ep` builds the EP trees
 and launches the runs; these time and judge them). They need nothing beyond bash, Python 3
 and the benches already in the repository.
 
@@ -70,7 +70,7 @@ new: mixed: keep at m=64; slower at m=2048
 ### Examples
 
 ```bash
-H=tools/cco/harness
+H=tools/harness/cco
 
 # fused op, one result per run
 MORI_ENABLE_SDMA=1 $H/preflight.py --arch gfx950 --gpus 0-7
@@ -116,7 +116,7 @@ $H/ab.py --rounds 3 --out runs/ep1 --key max_tokens --metric dispatch_lat_us+com
 Each script's docstring has its options and what it guarantees.
 
 ```bash
-python3 tools/cco/harness/isa_check.py <dump> [--baseline <comm-off dump>] [--json report.json] \
+python3 tools/harness/cco/isa_check.py <dump> [--baseline <comm-off dump>] [--json report.json] \
     [--counts counts.json]
-python3 tools/cco/harness/bound_latency.py <probe.json> [--out-md bounds.md]
+python3 tools/harness/cco/bound_latency.py <probe.json> [--out-md bounds.md]
 ```

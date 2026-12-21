@@ -118,7 +118,7 @@ def put_then_drain(dev_comm, window, peer: tl.constexpr, dst_off, src_off, nbyte
 
 The coop scope is a constexpr, `cco.CoopScope.THREAD`, `WARP` or `BLOCK`. Everything in
 "Turning it on" still holds: a mori built with `BUILD_CCO_SDMA`
-(`tools/cco/harness/preflight.py` records `build_cco_sdma`) and `MORI_ENABLE_SDMA=1` at run time.
+(`tools/harness/cco/preflight.py` records `build_cco_sdma`) and `MORI_ENABLE_SDMA=1` at run time.
 
 To try it, and to measure it on a new GPU before a design relies on it:
 - `examples/cco/ir/test_triton_cco.py --transport sdma`: put, get, `put_ptr` with a

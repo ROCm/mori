@@ -8,7 +8,7 @@ change anywhere can move time between them and between ranks, so every claim
 is made on the phase totals, over all ranks, against the old code in the same
 session. `levers-internode.md` lists what has and has not paid off, with effect sizes;
 the commands named here are `ep.py` subcommands
-(`tools/ep/harness/`, README there) and the shared `ab.py`.
+(`tools/harness/ep/`, README there) and the shared `ab.py`.
 
 ## Measurement rules
 
@@ -147,5 +147,5 @@ when the following combine can start.
 
 `tools/roofline.py` (bytes, the L0 + bytes / bandwidth floor, the fit) and the
 XGMI probes (`tools/xgmi_probe.hip`, `tools/xgmi_gather_probe.hip`). The
-harness is `tools/ep/harness/ep.py`: trees, runs (`--prof` breakdown,
+harness is `tools/harness/ep/ep.py`: trees, runs (`--prof` breakdown,
 `--nic` NIC counter deltas), the gate, the soak and the compile check.

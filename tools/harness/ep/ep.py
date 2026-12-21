@@ -26,7 +26,7 @@
 
 The machine file (machines.example.env) names the nodes: one node is the
 intranode scope, several the internode one. Timing and the keep/reject verdict
-belong to the shared harness (tools/cco/harness: ab.py, preflight.py); this
+belong to the shared harness (tools/harness/cco: ab.py, preflight.py); this
 script builds the trees, launches the runs ab.py times, and runs the
 correctness gate. Every GPU run, build, clone and sync holds EP_LOCK, so
 campaigns started from several shells interleave and never overlap.
@@ -82,7 +82,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SHARED = HERE.parent.parent / "cco" / "harness"
+SHARED = HERE.parent / "cco"
 T2 = "tests/python/ops/dispatch_combine_v2"
 INTER_TEST = f"{T2}/test_dispatch_combine_v2_internode.py"
 SYNC_PATHS = [

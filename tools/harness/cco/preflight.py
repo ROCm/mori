@@ -21,7 +21,7 @@
 # SOFTWARE.
 """Record the environment of a GPU run and refuse a run that cannot be valid.
 
-Run it on its own, or before a launch (``tools/ep/harness/ep.py status`` runs it on every node):
+Run it on its own, or before a launch (``tools/harness/ep/ep.py status`` runs it on every node):
 
     python preflight.py [--out env.json] [--repo <mori checkout>] [--allow-busy]
                         [--require-arch gfx942] [--require-gpu MI300X] [--gpus 0-7]

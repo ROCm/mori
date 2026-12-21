@@ -145,8 +145,8 @@ does not say.
   that rests on one gives both values until it is made. A claim with no source in this repository lives there too and
   is used in nothing.
 - **Sources in run records.** A source under `tools/kernel-loop/cases/`, `tools/cco/harness/probes/` or
-  `tools/cco/harness/experiments/` (or on a named branch or commit) is a run record kept outside this repository: it
-  says where the number was measured, and you cannot open it here. Facts measured in evaluation cases
+  `tools/cco/harness/experiments/` (or on a named branch or commit) is a run record kept outside this repository (the path is where it was
+  made, not this tree's `tools/harness/`): it says where the number was measured, and you cannot open it here. Facts measured in evaluation cases
   (`G950-SDMA-07`, `G950-SYNC-05`, `G950-GAR-08`, `-10` .. `-12`, `G950-DEC-*`, `G942-SDMA-04`, `G942-DEC-*`) are
   kept with those cases, not in these files; a number that depends on one is `inferred` here until you measure it.
 - **Searching for a fact that is not here:** a negative result names the terms and the paths searched, and the commit.

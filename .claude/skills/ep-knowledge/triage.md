@@ -1,6 +1,6 @@
 # EP internode triage
 
-Commands are `ep.py` subcommands (`tools/ep/harness/`, README
+Commands are `ep.py` subcommands (`tools/harness/ep/`, README
 there).
 Environment problems that only look like mori bugs (VMM peer memory pinned to
 host, ROCm-version issues) are in the `known-issues` skill; rule those out

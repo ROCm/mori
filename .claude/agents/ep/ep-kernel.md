@@ -19,8 +19,8 @@ before the first run:
 Read the "always" column before the first run, and the mode column when the
 mode calls for it; a file the row does not name is not yours to load.
 
-Tools: `tools/ep/harness/ep.py` (trees, runs, the gate; its README
-maps each step below to a command) and the shared `tools/cco/harness/`
+Tools: `tools/harness/ep/ep.py` (trees, runs, the gate; its README
+maps each step below to a command) and the shared `tools/harness/cco/`
 (`preflight.py`, `ab.py`). The machine file (`EP_MACHINES`) decides the scope:
 one node is intranode, several are internode. On gfx125x stop and return:
 nothing here is measured there, and this repository has no agent that covers
