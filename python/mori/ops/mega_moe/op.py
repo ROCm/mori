@@ -142,6 +142,15 @@ _LDF_CALL = {
     (4, 96, 7168, 3072, 6): 4096,  # V4 Pro EP4
     (8, 48, 5120, 2304, 6): 8192,  # V4.1 Flash EP8
 }
+#: (fp8 rows, bf16 rows): 128-row GEMM1 tiles from these many tokens a rank, 64-row below (unlisted: 1025)
+_SBM128_FROM = {
+    (8, 48, 7168, 3072, 6): (512, 512),  # V4 Pro EP8
+    (8, 48, 5120, 2304, 6): (512, 512),  # V4.1 Flash EP8
+    (8, 16, 6144, 3072, 4): (1024, 1024),  # M3 EP8
+    (4, 96, 7168, 3072, 6): (1024, 1024),  # V4 Pro EP4
+    (4, 96, 5120, 2304, 6): (1024, 768),  # V4.1 Flash EP4
+    (4, 32, 6144, 3072, 4): (1024, 513),  # M3 EP4
+}
 #: calls of at most this many tokens on a rank build the layout in one workgroup (above it every worker does)
 _LAY1_MAX = 512
 #: W1 / W2 load cache modifiers (3 = nt | sc0) and the token range of the calls that stream them
@@ -189,12 +198,6 @@ def _comb_rows_arg(comb_rows) -> str:
     if comb_rows not in ("fp8", "bf16"):
         raise ValueError(f"comb_rows must be 'fp8' or 'bf16', got {comb_rows!r}")
     return comb_rows
-
-
-def _sort_block_m_for(tokens: int) -> int:
-    """GEMM1's rows per M tile (and GEMM2's sort tile) for a call of ``tokens`` per rank: 64 up to
-    1024, 128 above."""
-    return 64 if tokens <= 1024 else 128
 
 
 def _pad_skip_for(tokens: int) -> bool:
@@ -340,7 +343,7 @@ def _sbm_fits(arena: Arena, sbm: int) -> bool:
 
 
 def _sbm64_small(arena: Arena, hidden: int) -> bool:
-    """Whether calls of up to 1024 tokens a rank use 64-row tiles: while the capacity's 64-row table
+    """Whether small calls (``_SBM128_FROM``) use 64-row tiles: while the capacity's 64-row table
     takes at most ``2 * hidden`` bytes, else 128-row tiles (large ``m_max``)."""
     tiles = -(-arena.max_routes // 64)
     return (
@@ -645,8 +648,9 @@ class MegaMoeOp:
                 f"m_max={m_max} is too large for topk={topk}, hidden={hidden} on {world} ranks: "
                 "GEMM1's tile table does not fit in LDS"
             )
-        # Small calls use 64-row tiles, unless the capacity has too many tiles for them.
-        self._sbm64 = _sbm64_small(arena, hidden)
+        # 128-row tiles from this many tokens (64 below), from 0 when the capacity has too many 64-row tiles
+        sbm_from = _SBM128_FROM.get((world, epr, hidden, inter, topk), (1025, 1025))[int(self._b16)]
+        self._sbm_from = sbm_from if _sbm64_small(arena, hidden) else 0
         # the small path's capacity (0 = off) and its cache-scope level (1 = window stores written through)
         arch = torch.cuda.get_device_properties(self.device).gcnArchName.split(":")[0]
         self._small_cap = small_cap_rule(
@@ -1191,11 +1195,10 @@ class MegaMoeOp:
         return out
 
     def _sort_block_m(self, tokens: int) -> int:
-        """Rows per GEMM1 M tile for a call of ``tokens``: :func:`_sort_block_m_for`, but 128 when
-        64-row tiles of this instance's capacity do not fit GEMM1's LDS table (a large
-        ``m_max``)."""
-        sbm = _sort_block_m_for(tokens)
-        return 128 if sbm == 64 and not self._sbm64 else sbm
+        """Rows per GEMM1 M tile (and GEMM2's sort tile) for a call of ``tokens`` per rank: 64 below the layout's
+        ``_SBM128_FROM``, 128 from it, and 128 when 64-row tiles of this instance's capacity do not fit GEMM1's LDS
+        table (a large ``m_max``)."""
+        return 128 if tokens >= self._sbm_from else 64
 
     def warmup(self, *, expert_weights: MegaMoeWeights | None = None) -> None:
         """Compile every kernel variant a call of this instance can use (by token count, and the
