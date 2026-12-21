@@ -27,7 +27,7 @@ One grid (one 512-thread workgroup per CU; workgroup 0 is the comm workgroup in 
      ready-first GEMM1 tiles; workgroup 0 puts the dispatch chunks and runs the tile scheduler). Each GEMM1 tile
      publishes its GEMM2 row tile when it is in memory (lever 2, ``lever2``);
   2. the GEMM2 phase: the body of ``gemm2``'s kernel (plan-free on the layout's counts), entered by each
-     workgroup as soon as its GEMM1 tiles are done: items are taken by ticket, row tiles in readiness order, each
+     workgroup as soon as its GEMM1 tiles are done: items are taken by ticket, row tiles in row order, each
      after its row tile is published (no grid barrier between the phases). Workgroup 0 pushes the inv entries and
      puts the finished chunks back with remote signals;
   3. handoff B: one grid barrier (release + acquire: GEMM2's own rows and inv entries were written by other
@@ -35,7 +35,7 @@ One grid (one 512-thread workgroup per CU; workgroup 0 is the comm workgroup in 
   4. the combine phase: example 11's combine body, its 512 blocks of 256 threads as two virtual blocks per
      workgroup (``fx.thread_idx.x`` / ``fx.block_idx.x`` read the virtual ids while its body is traced).
 
-LDS (F4, U10): one ``fx.union`` of the stage1 struct and GEMM2's struct minus its epilogue's per-row tables
+LDS: one ``fx.union`` of the stage1 struct and GEMM2's struct minus its epilogue's per-row tables
 (out_row / src / weight), which are their own LDS globals. FlyDSL allocates a union as ONE LDS global; LLVM's
 module-LDS lowering adds alias scopes only when a kernel has more than one LDS variable, and without them every
 LDS read of GEMM2's K loop waits for all LDS-DMA loads in flight. With the tables as separate globals the kernel
@@ -50,10 +50,10 @@ after handoff B (release / acquire). So every call can use its own output buffer
 The kernel is SGPR-bound: the stamps pointer is in the table and ``g2_out`` takes its argument slot, and nothing the
 stage1 phase does not use is touched before it ends (a value used there stays live across GEMM1: more spills).
 
-``stage1_only`` (F8, measurement build: U13 and the per-phase L2 / SQ counters): the stage1 phase, handoff B and the
+``stage1_only`` (measurement build, for per-phase L2 / SQ counters): the stage1 phase, handoff B and the
 lever-2 reset only -- no GEMM2, no combine (the layer's output is not produced).
 
-``skip_handoff_b`` (must-fail control): no grid barrier before the combine. ``land`` (F5, trace builds): before
+``skip_handoff_b`` (must-fail control): no grid barrier before the combine. ``land`` (trace builds): before
 the combine, its wait for the peers' data is done first and stamped, and the combine's end is stamped.
 """
 
@@ -204,6 +204,8 @@ def compile_fused(
     comb_block=256,
     land=None,
     stage1_only=False,
+    end_stamp=False,
+    fx_tag="",
 ):
     """``g1`` / ``g2``: ``gemm1.BUILT[...]`` / ``gemm2.BUILT[...]`` of the lever-2 phase builds;
     ``combine``: the combine's kernel function (``kernel_of(MegaMoeOp._combine)``); ``l2`` = dict(state=,
@@ -231,11 +233,15 @@ def compile_fused(
         if land
         else (0,) * 4
     )
-    # F6 (trace): a copy of this call's inv entries (the combine resets them to -1 as it reads them), topk per token
+    # trace: a copy of this call's inv entries (the combine resets them to -1 as it reads them), topk per token
     INV_SNAP, LAND_TOPK = (
         (int(land.get("inv_snap", 0)), int(land.get("topk", 0))) if land else (0, 0)
     )
-    SW = STAMP_W_LAND if LAND_ON else STAMP_W
+    END_ON = int(
+        bool(end_stamp)
+    )  # trace builds: [5] = combine end, without the landing wait
+    FX_TAG = str(fx_tag)  # fx_bits: the phases' switches, in the name and the JIT key
+    SW = STAMP_W_LAND if (LAND_ON or END_ON) else STAMP_W
     k1, k2 = g1["kernel"], g2["kernel"]
     assert g1["threads"] == 512 and g1["num_cu"] == num_cu and g2["grid"] == num_cu
     WPE = int(g2["waves_per_eu"])
@@ -268,7 +274,7 @@ def compile_fused(
 
     # fmt: off
     @flyc.kernel(name=f"mega_moe_fused_c{num_cu}" + ("_nohandoffb" if skip_handoff_b else "") + ("_land" if land else "")
-                      + ("_s1only" if S1_ONLY else "")
+                      + ("_s1only" if S1_ONLY else "") + ("_es" if END_ON else "") + FX_TAG
                       + ("" if rank is None else f"_r{rank}"),  # one dump per rank
                  known_block_size=[512, 1, 1])
     def fused(
@@ -289,6 +295,8 @@ def compile_fused(
     # fmt: on
         _ = COMB_KEY
         _ = S1_ONLY
+        _ = END_ON
+        _ = FX_TAG
         _ = L2_WORDS
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -354,7 +362,7 @@ def compile_fused(
         vtid = fx.Int32(tid) % fx.Int32(comb_block)
         vbid = fx.Int32(bid) * fx.Int32(512 // comb_block) + fx.Int32(tid) // fx.Int32(comb_block)
         if const_expr(LAND_ON):
-            # F5 (trace): the combine's first wait (the peers' flags and remote signals of this call), done here
+            # trace: the combine's first wait (the peers' flags and remote signals of this call), done here
             # without its acquire and stamped; the combine's own wait then passes at once
             import mori.cco.device.flydsl as cco
             from ._vendor import comm_ops
@@ -388,7 +396,7 @@ def compile_fused(
             _phase_remap(combine, vtid, vbid, win=tv("c_win"), arg_inv=tv("c_inv"), arg_out=tv("c_out"),
                          arg_comb_inp=tv("c_comb_inp"), arg_fin=tv("c_fin"), arg_dev_comm=tv("c_dev_comm"),
                          i32_nblocks=fx.Int32(tv("c_nblocks")), i32_tokens=fx.Int32(tv("c_tokens")))
-        if const_expr(LAND_ON):
+        if const_expr(LAND_ON or END_ON):
             fx.barrier()
             t_c = memrealtime()
             if tid == fx.Int32(0):

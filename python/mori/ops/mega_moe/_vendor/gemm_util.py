@@ -28,8 +28,8 @@
 #     Copyright (c) 2025 FlyDSL Project Contributors
 
 """Vendored from aiter ``aiter/ops/flydsl/kernels/mega_moe/gemm_util.py`` at bc55ab2cc: only the definitions the
-MegaMoE operator uses, unchanged. mori does not depend on aiter, so they are
-copied rather than imported."""
+MegaMoE operator uses, unchanged but for the SiLU (``_silu4``) and the ``swigluoai`` activation. mori does not
+depend on aiter, so they are copied rather than imported."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -37,6 +37,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from .act import situ_mul
+from .act import swiglu_mul_batch
 from .act import tanh_via_sigmoid_f32
 from .tensor_shim import buf_copy_load
 from .tensor_shim import buf_copy_store
@@ -46,8 +47,8 @@ from . import comm_ops as _comm_ops
 
 @_comm_ops.traced
 def _silu4(g0, g1, g2, g3):
-    """``g * v_rcp_f32(1 + exp2(-g log2 e))`` for 4 values (mori: aiter's IEEE ``g / (1 + exp(-g))`` was the
-    largest VALU cost of GEMM1's epilogue, and its division fallback path spilled VGPRs). ``v_rcp_f32`` is within
+    """``g * v_rcp_f32(1 + exp2(-g log2 e))`` for 4 values (mori: in place of aiter's IEEE ``g / (1 + exp(-g))``,
+    whose division fallback path spills VGPRs). ``v_rcp_f32`` is within
     1 ulp of 1 / b, not correctly rounded, so a result can differ from the IEEE one in the last place; the product
     is quantised to fp8 1x32 right after. exp2 skips its denormal range reduction (``afn``): that changes only
     results below 2^-126, and ``1 + e`` rounds to 1 for every e < 2^-24 either way. For g < -88.7, b = inf and the
@@ -714,7 +715,8 @@ class SiluQuantEpilogue:
     # fmt: off
     def __init__(self, *, out_rsrc, out_scale_rsrc, sorted_rsrc, tokens, inter_dim, m_repeat, num_acc_n,
         sort_block_m, tile_n, num_waves, lds_out, evec, swiglu_limit=0.0, always_valid=False,
-        out_tensor=None, out_dtype="fp8", act="silu", situ_beta=1.0, situ_linear_beta=1.0):
+        out_tensor=None, out_dtype="fp8", act="silu", situ_beta=1.0, situ_linear_beta=1.0,
+        swiglu_alpha=1.702):
     # fmt: on
         self._out_rsrc = out_rsrc
         self._out_scale_rsrc = out_scale_rsrc
@@ -731,7 +733,9 @@ class SiluQuantEpilogue:
         self._act = act
         self._situ_beta = float(situ_beta)
         self._situ_linear_beta = float(situ_linear_beta)
-        assert act in ("silu", "situv2"), f"unsupported mega_moe act {act!r}"
+        self._swiglu_alpha = float(swiglu_alpha)
+        assert act in ("silu", "situv2", "swigluoai"), f"unsupported mega_moe act {act!r}"
+        assert act != "swigluoai" or self._swiglu_limit > 0, "swigluoai requires a positive swiglu_limit"
         if act == "situv2":
             assert self._situ_beta > 0.0 and self._situ_linear_beta > 0.0, \
                 "situv2 requires positive beta / linear_beta"
@@ -781,7 +785,15 @@ class SiluQuantEpilogue:
                 for i in range_constexpr(4)
             ]
             return Vec.from_elements(elems, fx.Float32)
-        # ``_silu4``: g * v_rcp(1 + exp2(-g log2 e)), 1 ulp (flash EP8: -4 / -34 / -63 us at 2048 / 4096 / 8192)
+        if const_expr(self._act == "swigluoai"):
+            # aiter main's gated_act_f32(act="swigluoai"), per element
+            neg = fx.Float32(-self._swiglu_limit)
+            elems = [
+                swiglu_mul_batch([gv[i]], [uv[i]], neg, self._swiglu_alpha)[0]
+                for i in range_constexpr(4)
+            ]
+            return Vec.from_elements(elems, fx.Float32)
+        # ``_silu4``: g * v_rcp(1 + exp2(-g log2 e)), 1 ulp
         if self._swiglu_limit <= 0:
             sil = _silu4(*[gv[i] for i in range_constexpr(4)])
             elems = [sil[i] * uv[i] for i in range_constexpr(4)]

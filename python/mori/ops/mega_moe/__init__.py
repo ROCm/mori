@@ -25,13 +25,24 @@
 # FlyDSL and resolves on first access, as in mori.ops.gemm_ar.
 import importlib
 
-from .weights import MegaMoeWeights, preshuffle_weights
+from .weights import (
+    MegaMoeSharedWeights,
+    MegaMoeWeights,
+    preshuffle_shared_weights,
+    preshuffle_weights,
+)
 
 _LAZY = {
     "MegaMoeOp": "op",
 }
 
-__all__ = ["MegaMoeOp", "MegaMoeWeights", "preshuffle_weights"]
+__all__ = [
+    "MegaMoeOp",
+    "MegaMoeSharedWeights",
+    "MegaMoeWeights",
+    "preshuffle_shared_weights",
+    "preshuffle_weights",
+]
 
 
 def __getattr__(name: str):

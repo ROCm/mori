@@ -1,12 +1,19 @@
 # Dispatch + MoE + combine
 
 `MegaMoeOp` (`mori.ops.mega_moe`) runs an expert-parallel MoE layer in one
-persistent kernel launch: dispatch, GEMM1 + SwiGLU, GEMM2 and combine. Each
+kernel launch: dispatch, GEMM1 + gated activation, GEMM2 and combine. Each
 rank passes its tokens `x [T, H]` and their top-k routing, and gets back
 `[T, H]` in bf16: for each token, the top-k weighted sum of its experts'
-outputs. The SDMA copy engines move the tokens to the experts' ranks and the
-expert rows back. GEMM1 starts on rows that have landed, GEMM2 on row tiles
-that GEMM1 has finished, and the return puts leave while GEMM2 still runs.
+outputs. A call runs on one of two paths:
+
+- the **big path** (prefill and large calls), where the SDMA copy engines move
+  the tokens to the experts' ranks and the expert rows back, GEMM1 starts on
+  rows that have landed, GEMM2 on row tiles that GEMM1 has finished, and the
+  return puts leave while GEMM2 still runs;
+- the **small path** (decode, up to 256 or 512 tokens a rank), aiter's
+  MegaMoE small-input kernel with per-layout settings, for MiniMax M3,
+  DeepSeek V4.1 Flash and DeepSeek V4 Pro at EP8 and EP4. It can also compute
+  the layer's shared expert in the same launch.
 
 Unlike the GEMM + collective operators, this one quantises its own activations
 (a8w4: MX fp8 activations, MX fp4 weights). It takes a token count per call
@@ -22,7 +29,8 @@ that can differ per rank and needs no padding.
 - [5. Calling the operator](#5-calling-the-operator)
 - [6. Other methods](#6-other-methods)
 - [7. Shapes and limits](#7-shapes-and-limits)
-- [8. Testing](#8-testing)
+- [8. Integrating into a serving framework](#8-integrating-into-a-serving-framework)
+- [9. Testing](#9-testing)
 - [Further reading](#further-reading)
 
 ## Quick Reference
@@ -34,47 +42,54 @@ The snippet assumes the setup in
 from mori.cco import Communicator, UniqueId
 from mori.ops.mega_moe import MegaMoeOp, preshuffle_weights
 
-# rank, world and uid (a mori.cco.UniqueId) as in the guide
-vmm = MegaMoeOp.vmm_bytes_for(world, experts=384, topk=6, hidden=5120, m_max=2048)
+# rank, world and uid (a mori.cco.UniqueId) as in the guide; DeepSeek V4.1 Flash
+shape = dict(experts=384, topk=6, hidden=5120, m_max=8192)
+vmm = MegaMoeOp.vmm_bytes_for(world, **shape, small=512)
 with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
     w = preshuffle_weights(w1_fp4, w1_scale, w2_fp4, w2_scale)  # this rank's experts, MegaMoeWeights
-    with MegaMoeOp(comm, experts=384, topk=6, hidden=5120, inter=2304, m_max=2048,
-                   swiglu_limit=10.0) as op:
+    with MegaMoeOp(comm, **shape, inter=2304, swiglu_limit=10.0, small=512) as op:
         op.self_test()                       # collective; raises if no bytes move
         op.warmup(expert_weights=w)          # collective; compiles every kernel variant
-        out = op(x, topk_weights, topk_ids, expert_weights=w)  # [T, 5120] bf16, 0 <= T <= 2048
+        out = op(x, topk_weights, topk_ids, expert_weights=w,
+                 max_tokens=max_t)           # [T, 5120] bf16; max_t <= 512 takes the small path
 ```
 
 | What | Import |
 |---|---|
 | the operator | `from mori.ops.mega_moe import MegaMoeOp` |
 | the weight layout | `from mori.ops.mega_moe import MegaMoeWeights, preshuffle_weights` |
+| the shared expert's weights | `from mori.ops.mega_moe import MegaMoeSharedWeights, preshuffle_shared_weights` |
 
 ## 1. What it computes
 
 For each token `t` of this rank:
 
-    out[t] = sum_k  w[t, k] * W2[e] @ SwiGLU(W1[e] @ x[t]),   e = topk_ids[t, k]
+    out[t] = sum_k  w[t, k] * W2[e] @ act(W1[e] @ x[t]),   e = topk_ids[t, k]
 
-`W1[e]` is `[2*I, H]` with rows `[gate | up]`. `W2[e]` is `[H, I]`.
-`SwiGLU(g, u) = silu(g) * u`. With `swiglu_limit = L > 0`, it is
-`silu(min(g, L)) * clamp(u, -L, L)`, as in DeepSeek-V4.
+`W1[e]` is `[2*I, H]` with rows `[gate | up]`. `W2[e]` is `[H, I]`. With
+`swiglu_limit = L > 0` the inputs are clamped first, `g = min(gate, L)` and
+`u = clamp(up, -L, L)`. `act="silu"` gives `silu(g) * u`;
+`act="swigluoai"` gives `g * sigmoid(alpha * g) * (u + 1)`.
 
-The layer rounds in three places, all 1x32 MX fp8 (e4m3, e8m0 scales):
+The layer rounds in three places, as aiter's `MegaMoEV2` with `quant="a8w4"`:
 
-- the input token, before dispatch;
-- the SwiGLU output;
-- each expert's weighted output, before the return.
+- the input token, to 1x32 MX fp8 (e4m3, e8m0 scales), before dispatch;
+- the activation output, to 1x32 MX fp8;
+- each expert's weighted output, before the return: bf16 by default
+  (`bf16(f32(row) * f32(weight))`, aiter's `combine_wire="bf16"`), or 1x32
+  MX fp8 with `comb_rows="fp8"`.
 
-The combine sums in fp32 and writes bf16. The result is that of aiter's
-`MegaMoEV2` with `quant="a8w4"` and the fp8 return, except that GEMM1's SiLU
-uses `v_rcp_f32` (1 ulp) in place of the IEEE division, so some fp8 roundings
-differ.
+On the big path, `act="silu"` computes `silu(g)` as `g * v_rcp_f32(1 + exp2(-g log2 e))`
+(1 ulp) instead of an IEEE division, so some fp8 roundings differ from aiter's.
+
+The combine sums each token's rows in fp32, in top-k slot order, and writes
+bf16. With `shared_inter=` the output is `bf16(f32(routed) + f32(shared))`,
+routed and shared each rounded to bf16 first.
 
 ## 2. How it works
 
-One grid runs every phase: one 512-thread workgroup per CU, with workgroup 0 as
-the comm workgroup.
+Big path: one grid runs every phase, one 512-thread workgroup per CU, with
+workgroup 0 as the comm workgroup.
 
 1. Every workgroup counts and places its tokens per destination rank, then
    quantises them into a send buffer grouped by destination. A token goes to
@@ -84,10 +99,13 @@ the comm workgroup.
 3. Each receiver lays out the landed rows expert-major from the counts the
    senders published. GEMM1 takes M tiles in the order their rows landed.
 4. When a workgroup has no GEMM1 tiles left, it starts GEMM2 items. An item
-   waits only for its own row tile. GEMM2 writes weighted, fp8-quantised rows
-   to a send buffer, and workgroup 0 puts them back to the token owners.
+   waits only for its own row tile. GEMM2 writes weighted rows to a send
+   buffer, and workgroup 0 puts them back to the token owners.
 5. After one grid barrier, the combine sums each token's rows.
 
+Small path: one launch of the vendored small-input kernel does the quant, the
+dispatch (CU stores into the peers' windows), GEMM1, GEMM2 and the combine,
+with no host work. Each rank runs the kernel of its own token count's bucket.
 The [README](https://github.com/ROCm/mori/blob/main/python/mori/ops/mega_moe/README.md)
 has more detail and the measurements.
 
@@ -97,43 +115,63 @@ has more detail and the measurements.
   [fused operator](MORI-CCO-FUSED-OPS-GUIDE.md#what-every-operator-has-in-common).
   The constructor refuses a communicator with no SDMA queues.
 - 2 to 8 ranks in one node (one LSA domain).
-- The op does not need aiter.
+- The small path also needs 256 CUs and uncached cco windows
+  (`mori.cco.window_uncached()`: the default on a HIP runtime that honours
+  uncached VMM, 7.14 or later, unless `CCO_UNCACHED_WINDOW=0`).
+- The op does not need aiter. With `shared_inter=`, when aiter is importable,
+  the shared expert follows the K split of aiter's tuned dense GEMM, so its
+  result matches the dense shared expert bit for bit.
+- The op has no environment switches.
 
 ## 4. Constructor
 
 ```python
 MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max,
-          expert_weights=None, swiglu_limit=None, send_slack=4.0)
+          expert_weights=None, swiglu_limit=None, send_slack=4.0,
+          act="silu", swiglu_alpha=1.702, small=None, shared_inter=None,
+          comb_rows=None)
 ```
 
 | Argument | Meaning |
 |---|---|
-| `experts`, `topk` | global expert count (a multiple of the world size, at most 64 per rank) and top-k (1 to 16) |
+| `experts`, `topk` | global expert count (a multiple of the world size, at most 128 per rank, a rank's W1 of `experts / P * inter * hidden` bytes under 2 GiB) and top-k (1 to 16) |
 | `hidden`, `inter` | `H` and `I`, multiples of 256 |
-| `m_max` | the largest token count per rank and call, a power of two up to 32768 |
-| `expert_weights` | this rank's experts (global ids `rank*E/P ...`) as a `MegaMoeWeights`; `None`: every call passes `expert_weights=` |
-| `swiglu_limit` | `None`: plain SwiGLU; `L > 0`: the clamped form above. Compiled into the kernels, so it belongs to the instance |
-| `send_slack` | the return send buffer holds this many times `m_max * topk` rows; rows past it take a slower CU-store path |
+| `m_max` | the largest token count per rank and call, a power of two up to 32768; above one pass (section 7) a call runs as several passes |
+| `expert_weights` | this rank's experts as a `MegaMoeWeights`; `None`: every call passes `expert_weights=` |
+| `act`, `swiglu_alpha` | `"silu"` or `"swigluoai"` (section 1; needs a `swiglu_limit`); `swiglu_alpha` is used by `"swigluoai"` |
+| `swiglu_limit` | `None`: no clamp; `L > 0`: the clamp in section 1. Compiled into the kernels, so it belongs to the instance |
+| `send_slack` | big path: the return send buffer holds this many times `m_max * topk` rows; rows past it take a slower CU-store path |
+| `small` | the small path's capacity per rank. `None`: 256 / 512 when `m_max` <= 256 / 512 on a supported layout with its activation and a `swiglu_limit`, else off; `0`: off; `256` / `512`: on at any `m_max`, `ValueError` when unsupported |
+| `shared_inter` | `None`: routed experts only. `inter` (with `swiglu_limit > 0` and `m_max` at most the small capacity): every call also computes the shared expert, on the six layouts of section 7 only; otherwise `ValueError` |
+| `comb_rows` | the expert rows on the way back: `"bf16"` (`None`, the default) or `"fp8"` |
 
-`preshuffle_weights(w1, w1_scale, w2, w2_scale)` takes `w1 [E/P, 2*I, H/2]`
-and `w2 [E/P, H, I/2]` in MX fp4 (two values per byte, lower K in the low
-nibble) and their e8m0 scales `[E/P * rows, K/32]`. It returns a
-`MegaMoeWeights` in the layout the GEMMs read, which is the same as aiter's
-`shuffle_weight_a16w4` / `shuffle_scale_a16w4` at aiter `bc55ab2cc`. Wrap
-weights already shuffled for aiter with
-`MegaMoeWeights.from_aiter(w1, w1_scale, w2, w2_scale)`, which checks the
-shapes. The op accepts weights only in this type.
+Every rank passes the same arguments; ranks that differ in `small`,
+`comb_rows`, `shared_inter` or the pass size get a `ValueError` on every rank.
+
+`preshuffle_weights(w1, w1_scale, w2, w2_scale, *, shared=None)` takes
+`w1 [E/P, 2*I, H/2]` and `w2 [E/P, H, I/2]` in MX fp4 (two values per byte,
+lower K in the low nibble) and their e8m0 scales `[E/P * rows, K/32]`. It
+returns a `MegaMoeWeights` in the layout the GEMMs read, which is aiter's
+`shuffle_weight_a16w4` / `shuffle_scale_a16w4`. Wrap weights already shuffled
+for aiter with `MegaMoeWeights.from_aiter(w1, w1_scale, w2, w2_scale)`, which
+checks the shapes. The op accepts weights only in this type.
+
+`preshuffle_shared_weights(ws1, ws1_scale, ws2, ws2_scale)` takes the shared
+expert's E4M3 weights `ws1 [2*I, H]` and `ws2 [H, I]` with e8m0 scales (1x32
+groups, or 32x32 / 128x128 blocks) and returns a `MegaMoeSharedWeights`;
+attach it as `preshuffle_weights(..., shared=)`. A routed-only op ignores it.
 
 Ids are physical expert slots: rank `r` owns experts `[r*E/P, (r+1)*E/P)`, and
 its `MegaMoeWeights` hold exactly those, in order. With EPLB or redundant
 experts, the caller maps logical ids to physical slots before the call, and
 `experts` is the physical count.
 
-`MegaMoeOp.vmm_bytes_for(world, *, experts, topk, hidden, m_max)` gives the
-`per_rank_vmm` one instance needs: its two windows
-(`window_bytes_for(...)`) plus its two device communicators' resources. Add
-the needs of every other operator on the communicator. Example: flash
-(`hidden=5120`, top-6) at `m_max=2048` on 8 ranks has 539 MiB of windows.
+`MegaMoeOp.vmm_bytes_for(world, *, experts, topk, hidden, m_max, send_slack=4.0,
+small=None, shared_inter=None, comb_rows=None)` gives the `per_rank_vmm` one
+instance needs: its windows (`window_bytes_for(...)`: two, three with the
+small path) plus its two device communicators' resources. Pass the
+constructor's `small` and `comb_rows`, and add the needs of every other
+operator on the communicator.
 
 The op creates two device communicators that ask for one SDMA queue per peer.
 A communicator's queue count is fixed by the first device communicator that
@@ -142,11 +180,12 @@ communicator before this one.
 
 ## 5. Calling the operator
 
-`op(x, topk_weights, topk_ids, *, expert_weights=None, out=None, stream=None)`: `x` is
-bf16 `[T, H]`, `topk_weights` is fp32 `[T, topk]` and `topk_ids` is int32
-`[T, topk]` (global expert ids), `0 <= T <= m_max`, all contiguous and on the
-op's device, which must be the current device. This is the argument order of
-aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
+`op(x, topk_weights, topk_ids, *, expert_weights=None, out=None, stream=None,
+max_tokens=None, shared_dense=None)`: `x` is bf16 `[T, H]`, `topk_weights` is
+fp32 `[T, topk]` and `topk_ids` is int32 `[T, topk]` (global expert ids),
+`0 <= T <= m_max`, all contiguous and on the op's device, which must be the
+current device. This is the argument order of aiter's `MegaMoEV2.forward`.
+The result is bf16 `[T, H]`.
 
 - `expert_weights`: this call's layer, instead of the bound one. One instance
   can serve every MoE layer of a shape. Every rank passes the same layer's
@@ -154,79 +193,148 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
 - `out`: a caller-owned bf16 `[T, H]` to write. Without it the result aliases
   the operator's buffer, and the next call overwrites it.
 - `stream`: where to issue; default: the current stream.
+- `max_tokens`: the largest `T` any rank passes in this call, the same on
+  every rank (`T <= max_tokens <= m_max`; a rank passing another value hangs
+  the call). `None` stands for `m_max`. It picks the path (the small path when
+  the instance has one and `max_tokens` fits its capacity) and the number of
+  passes.
+- `shared_dense`: the layer's dense shared expert, a callable `x -> bf16 [T, H]`
+  run on `stream` (not at `T = 0`); pass it on every rank or on none. A
+  routed-only op adds it to the output on every path. A shared-expert op uses
+  it on the ranks whose token count runs the routed-only kernel (section 8).
 - `topk_ids == -1` is no expert: the slot adds nothing, and a token of only
   `-1` gets zeros. Ids `>= experts` are undefined. There is no
   `routed_scaling_factor`: fold it into `topk_weights`.
 - Every rank calls the op the same number of times, in the same order. A rank
-  with no tokens calls with `T = 0`.
-- `T` may differ per rank and between calls. This differs from the other
-  fused operators.
+  with no tokens calls with `T = 0`. `T` may differ per rank and between
+  calls. This differs from the other fused operators.
 - Calls must not overlap: not two calls of one instance, and not calls of two
   instances on different streams (each call is a persistent grid that waits
   for the peers' grids).
 - A failure is fatal for the communicator. The kernel waits for its peers
   without a time limit: if one rank raises before its launch (a refused input,
-  an OOM) or dies, the other ranks wait in the kernel for good, and nothing
-  recovers the communicator. There is no peer-wait timeout yet.
-- The first call in a token range compiles a kernel variant (about 10 s): up
-  to 1024, 1025 to 2048, 2049 to 4096 and above 4096 tokens. Call `warmup()`
-  at load time. After it, any token count and any `out` buffer can be
-  captured in a CUDA graph with no earlier call.
+  an OOM) or dies, the other ranks wait in the kernel for good. There is no
+  peer-wait timeout.
+- The first call of a kernel variant compiles it. Call `warmup()` at load
+  time. After it, any token count and any `out` buffer can be captured in a
+  CUDA graph with no earlier call.
 
 ## 6. Other methods
 
 - `self_test()`: a collective that puts 64 bytes to every peer with SDMA and
   raises if they do not arrive.
 - `warmup(*, expert_weights=None)`: a collective that compiles every kernel
-  variant `m_max` can reach, with one call per variant that routes nothing
-  (every id `-1`).
-- `stats(reset=True)`: counters since the last reset, over every layer the
-  instance served; waits for the device. `p2p_rows`: expert rows that went
-  past the return send buffer and took the CU-store path (nothing is lost).
-  `misplaced_rows`: 0 unless the layout has a bug.
+  variant the instance can launch, with one call per variant that routes
+  nothing (every id `-1`).
+- `stats(reset=True)`: big-path counters since the last reset, over every
+  layer the instance served; waits for the device. `p2p_rows`: expert rows
+  that went past the return send buffer and took the CU-store path (nothing is
+  lost). `misplaced_rows`: 0 unless the layout has a bug.
 - `close()` and `with`: these release the windows. Synchronise first. The two
-  device communicators belong to the communicator and are released with it;
-  creating and closing instances on one communicator does not leak them.
+  device communicators belong to the communicator and are released with it.
 
 ## 7. Shapes and limits
 
-- `m_max` is at most 32768. GEMM1's tile scheduler keeps its table in the
-  comm workgroup's LDS pool, which fits it up to 32768 for flash and v4_pro
-  (top-6, 8 ranks; tested to 16384). The constructor raises `ValueError` where
-  it does not fit.
-- With a large `m_max`, small calls cost more. Some per-call work scales with
-  the capacity, and when 64-row tiles of the capacity do not fit the table
-  (top-6, 8 ranks: above 16384), small calls use 128-row tiles.
-- The return is always fp8. aiter returns bf16 below a capacity of 1024
-  tokens per rank, so its default output differs there by the fp8 rounding.
-- The shared expert is not in the launch.
+The small path and the fused shared expert serve six layouts; every other
+shape runs on the big path only:
 
-## 8. Testing
+| Model | EP | `experts`, `topk`, `hidden`, `inter` | `act`, `swiglu_limit` | Small path | Fused shared expert | Tokens a rank per pass, bf16 / fp8 rows |
+|---|---|---|---|---|---|---|
+| MiniMax M3 | 8 | 128, 4, 6144, 3072 | `"swigluoai"` (alpha 1.702), 7.0 | yes | yes, 1x32 scales | 16384 / 16384 |
+| MiniMax M3 | 4 | 128, 4, 6144, 3072 | `"swigluoai"` (alpha 1.702), 7.0 | yes | yes, 1x32 scales | 16384 / 32768 |
+| DeepSeek V4.1 Flash | 8 | 384, 6, 5120, 2304 | `"silu"`, 10.0 | yes | yes, 32x32 blocks | 8192 / 16384 |
+| DeepSeek V4.1 Flash | 4 | 384, 6, 5120, 2304 | `"silu"`, 10.0 | yes | yes, 32x32 blocks | 8192 / 32768 |
+| DeepSeek V4 Pro | 8 | 384, 6, 7168, 3072 | `"silu"`, 10.0 | yes | yes, 128x128 blocks | 8192 / 8192 |
+| DeepSeek V4 Pro | 4 | 384, 6, 7168, 3072 | `"silu"`, 10.0 | yes | yes, 128x128 blocks | 8192 / 16384 |
+
+- Prefill is routed only: on the big path the shared expert is the
+  framework's (`shared_dense=`, or added after the call).
+- A call above one pass runs as `n = ceil(max_tokens / pass)` passes of
+  `ceil(max_tokens / n)` rows (`m_max` without `max_tokens`).
+- Other shapes, including EPLB or redundant experts that change the experts
+  per rank: the small path is off with `small=None`, and an explicit
+  `small=256` / `512` or a `shared_inter=` raises `ValueError`.
+- With a large `m_max`, small calls on the big path cost more: some per-call
+  work scales with the capacity. Size `m_max` to the largest batch, and give
+  decode calls the small path (`small=512` with `max_tokens`).
+
+## 8. Integrating into a serving framework
+
+The op replaces the routed half of a model's MoE layer: dispatch, the expert
+GEMMs and combine. The router and the routed scaling factor stay in the model,
+and so does the shared expert unless `shared_inter=` puts it into decode
+calls. One instance serves every MoE layer of a shape.
+
+- **Every rank calls every MoE layer, in the same order.** A rank with no
+  tokens, such as an idle DP rank, calls with `T = 0`. A rank that skips a
+  layer hangs every rank.
+- **`m_max`** is the per-rank share of the largest prefill chunk, rounded up
+  to a power of two.
+- **`max_tokens`**: pass the largest `T` of any rank in this call, the same
+  value on every rank. With DP attention it is the maximum of the per-rank
+  token counts the framework already gathers; in a CUDA graph, the graph's
+  padded batch size. Without it a call takes the path of `m_max`.
+- **Rows.** Each rank gets back the output of the rows it passes. With TP
+  attention, pass each rank a disjoint share of the tokens and gather the
+  outputs.
+- **CUDA graphs.** Capture after `warmup()`. A captured call keeps its token
+  count and its path: pad each rank to the graph's batch size and give the
+  padded rows `topk_ids = -1` (they route nothing and come back as zeros).
+- **Output lifetime.** Without `out=`, the next MoE layer overwrites the
+  result.
+- **Shared expert in the decode launch.** Build a decode instance with
+  `m_max=512` (or 256) and `shared_inter=inter`, with the shared weights in
+  `preshuffle_weights(..., shared=preshuffle_shared_weights(...))`, and a
+  routed-only instance for the larger calls. Pick the instance per call by
+  `max_tokens` (`<= 512`: the decode instance) and size the communicator for
+  both. Pass the model's dense shared expert as `shared_dense=` to both: the
+  routed-only instance adds it, and the decode instance runs it on the ranks
+  whose token count the fused tiles do not reproduce or that run faster as
+  routed + dense.
+- **Shared expert in the model.** Otherwise compute it in the model and add it
+  to the output on the same stream, or pass it as `shared_dense=`. It does not
+  overlap the call on a side stream: the grid fills every CU and waits for its
+  peers.
+- **Routed scaling.** Fold the model's `routed_scaling_factor` into
+  `topk_weights` (fp32).
+- **Concurrency.** No call may overlap another MegaMoE call, so two-batch
+  overlap of two layers is not possible.
+- **Environment.** `MORI_ENABLE_SDMA=1` is required. If the process closes an
+  op or a communicator and keeps running (for example, a profiling instance
+  created before the serving one), set `MORI_FLUSH_L2_ON_UNCACHED_FREE=1` (see
+  the [CCO guide](MORI-CCO-GUIDE.md)).
+
+**Coming from aiter's `MegaMoEV2`.**
+
+| aiter `MegaMoEV2` | `MegaMoeOp` |
+|---|---|
+| weights shuffled for aiter | `MegaMoeWeights.from_aiter(w1, w1_scale, w2, w2_scale)` |
+| `forward(x, wts, topk_ids, max_tokens=)` | `op(x, wts, topk_ids, max_tokens=)`, with the same meaning of `max_tokens` |
+| `forward(shared_in=)` | `shared_inter=inter` on the decode instance, or `shared_dense=` |
+| `combine_wire="bf16"` / the fp8 return | `comb_rows="bf16"` (the default) / `comb_rows="fp8"` |
+| `mask_invalid_slots` | none: `-1` ids are always skipped |
+
+## 9. Testing
 
 ```bash
 export MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo
+pytest tests/python/cco/test_mega_moe_small_layout.py   # CPU only
 pytest tests/python/cco/test_mega_moe_op.py
+pytest tests/python/cco/test_mega_moe_shared.py         # needs Triton and aiter
 ```
 
-The test runs 8 ranks against a torch reference that emulates the three
-rounding points. It checks:
-
-- several token counts on one instance, up to 8192 (`inv_pipe`);
-- `warmup()`, then a graph captured at a token count never called before,
-  into an `out` allocated inside the capture, replayed with fresh inputs;
-- back-to-back calls with a late rank and a different token count per rank;
-- every route on one rank's experts (hot rank), `-1` ids, and a rank with no
-  tokens;
-- rows that take the P2P fallback (a small `send_slack`);
-- two layers through one instance (`expert_weights=` per call) and `out=`;
-- 16384 tokens per rank at `m_max=16384`;
-- 2 ranks;
-- the self-test;
-- what the constructor refuses.
+`test_mega_moe_op.py` runs 8, 4 and 2 ranks against a torch reference that
+emulates the three rounding points, on both paths: token counts, graphs, late
+ranks and uneven counts, hot routes, `-1` ids, empty ranks, the CU-store
+fallback, several layers, calls past one pass, both activations, both
+`comb_rows`, and what the constructor refuses. `test_mega_moe_shared.py`
+checks `shared_inter=` on the six layouts bit for bit against the routed-only
+op plus the dense shared expert. The README lists the cases and describes the
+benchmark, `tests/python/cco/mega_moe_bench.py`.
 
 ## Further reading
 
 - [What every operator has in common](MORI-CCO-FUSED-OPS-GUIDE.md#what-every-operator-has-in-common)
 - The operator's [README](https://github.com/ROCm/mori/blob/main/python/mori/ops/mega_moe/README.md):
-  design, measurements, changes from the harness example, validation.
+  usage, supported configurations, design, tests and benchmark.
 - [CCO device API](cco-device-api.md) for the SDMA puts and signals.
