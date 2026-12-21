@@ -44,6 +44,7 @@ _LAZY_SUBMODULES = {
     "gemm_a2a",
     "gemm_a2a_gfx1250",
     "gemm_ag",
+    "gemm_ag_gfx1250",
     "gemm_ar",
     "gemm_ar_decode",
     "gemm_ar_gfx1250",
