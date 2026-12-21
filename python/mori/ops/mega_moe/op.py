@@ -104,12 +104,17 @@ _HEAD_ROWS = (32,) * 16
 _SOLO_MAX = 64
 #: sort tiles per stage2 return put
 _CHUNK_TILES = 16
-#: with fp8 rows by (ranks, experts a rank, hidden, inter, topk): (sort tiles, up to tokens)
+#: with fp8 rows by (ranks, experts a rank, hidden, inter, topk): (sort tiles a completion unit, up to tokens[,
+#: (head, group, tail)]): the first ``head`` and last ``tail`` units of a peer's run go one a put, the rest ``group``
+#: units a put (small first and last puts: the first starts sooner, the last lands sooner after GEMM2)
 _CHUNK_TILES_FP8 = {
     (4, 96, 5120, 2304, 6): (4, 2048),  # V4.1 Flash EP4
     (4, 96, 7168, 3072, 6): (4, 2048),  # V4 Pro EP4
     (8, 48, 5120, 2304, 6): (8, 4096),  # V4.1 Flash EP8
+    (8, 48, 7168, 3072, 6): (4, 1024, (1, 4, 4)),  # V4 Pro EP8
 }
+#: one return put a completion unit
+_CHUNK_GRP = (0, 1, 0)
 #: with bf16 rows (twice the bytes a tile)
 _CHUNK_TILES_B16 = 4
 #: the compact receive capacity's padding unit (aiter's ``capacity_tile_m``)
@@ -898,10 +903,11 @@ class MegaMoeOp:
                 break
         return (self._g1_early if te >= self._g1_early_min else 0), 0
 
-    def _ct_for(self, tokens: int) -> int:
-        """Sort tiles a return put for a call of ``tokens`` (fp8 rows: ``_CHUNK_TILES_FP8``)."""
-        ct, top = self._ct8
-        return ct if ct and tokens <= top else self._g2_ct
+    def _ct_for(self, tokens: int) -> tuple:
+        """(sort tiles a completion unit, (head, group, tail) units a put) for a call of ``tokens`` (fp8 rows:
+        ``_CHUNK_TILES_FP8``)."""
+        ct, top, *grp = self._ct8
+        return (ct, tuple(grp[0]) if grp else _CHUNK_GRP) if ct and tokens <= top else (self._g2_ct, _CHUNK_GRP)
 
     def _ldf_for(self, tokens: int) -> bool:
         """Per call: ``_LDF_CALL``'s combine up to its tokens, where every block's inv slots fit its registers."""
@@ -942,7 +948,7 @@ class MegaMoeOp:
         g2k = _gemm2.compile_gemm2_8wave_sdma(
             K=self.inter, N=self.hidden, experts=self.epr, topk=self.topk, npes=self.world_size,
             max_tok=self.max_tok, recv_cap=self.world_size * self.max_tok, SBM=sbm, rank=self.rank,
-            layout=self.layout, chunk_tiles=ct, grid_ctas=self.num_cu,
+            layout=self.layout, chunk_tiles=ct[0], chunk_grp=ct[1], grid_ctas=self.num_cu,
             comb_bytes=self.comb_bytes, plan_free=True, total_segments=self.total_segments,
             inv_pipe=inv_pipe, pad_skip=pad_skip, a_skip=True, l2_state=self.l2_state.data_ptr(),
             l2_bmx=self.l2_bmx, w2_cm=small[1],
@@ -963,7 +969,8 @@ class MegaMoeOp:
             + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}")
             + (f"_ew{early}" if early else "") + (f"f{efrac}" if efrac else "") + ("_rcp" if self.act == "silu" else "")
             + ("_cb16" if self._b16 else "")
-            + (f"_ct{ct}" if ct != _CHUNK_TILES else "") + ("_cl" if ldc else "") + self._disp_tag,
+            + (f"_ct{ct[0]}" if ct[0] != _CHUNK_TILES else "")
+            + ("" if ct[1] == _CHUNK_GRP else "_cg" + "x".join(map(str, ct[1]))) + ("_cl" if ldc else "") + self._disp_tag,
         )
         b = self._builds[key] = _Build(launch, kw)
         return b

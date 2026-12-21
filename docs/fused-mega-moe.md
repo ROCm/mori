@@ -103,7 +103,8 @@ workgroup 0 as the comm workgroup.
    senders published. GEMM1 takes M tiles in the order their rows landed.
 4. When a workgroup has no GEMM1 tiles left, it starts GEMM2 items. An item
    waits only for its own row tile. GEMM2 writes weighted rows to a send
-   buffer, and workgroup 0 puts them back to the token owners.
+   buffer, and workgroup 0 puts them back to the token owners, one chunk of
+   row tiles at a time, as soon as all of the chunk's items have stored.
 5. After one grid barrier, the combine sums each token's rows.
 
 Small path: one launch of the vendored small-input kernel does the quant, the

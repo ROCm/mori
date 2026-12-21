@@ -123,7 +123,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 12
+G2_VER = 13
 #: trace stamps per workgroup (int64) and items stamped per workgroup; item k's epilogue steps at
 #: [G2_TR_EPI + 8 k + j] (j: entry, row descriptors + S guard, quant 0, stores 0, quant 1, stores 1,
 #: vmcnt(0) + barrier, atomics)
@@ -956,6 +956,7 @@ def compile_gemm2_8wave_sdma(
     layout,
     chunk_tiles: int,
     grid_ctas: int,
+    chunk_grp: tuple = (0, 1, 0),
     comb_bytes: int,
     waves_per_eu: int = 2,
     plan_free: bool = False,
@@ -989,8 +990,9 @@ def compile_gemm2_8wave_sdma(
     padding entry of the sorted source map (plan-free builds, any sort grid). Bit-identical output.
 
     ``layout``: the ``mega_moe_gemm2_with_sdma.ArenaLayout`` of the cco window; ``chunk_tiles``: sort
-    tiles per shipped chunk; ``grid_ctas``: one per CU, workgroup 0 being the comm
-    workgroup; ``comb_bytes``: size of a rank's ``comb_inp`` (rows past the end of ``S``).
+    tiles per completion counter (a unit); ``chunk_grp`` = (head, group, tail): the first ``head`` and the last
+    ``tail`` units of a call ship one each, the units between ``group`` to a put; ``grid_ctas``: one per CU,
+    workgroup 0 being the comm workgroup; ``comb_bytes``: size of a rank's ``comb_inp`` (rows past the end of ``S``).
 
     ``plan_free``: no plan kernel runs before this one. Every workgroup builds the section table
     of aiter's compact layout (``total_segments`` = bigcnt's row length) in LDS in its prologue;
@@ -1119,6 +1121,8 @@ def compile_gemm2_8wave_sdma(
     # ``hold_us`` / ``hold_comm_us`` (delay-injection control): WG 1's second item, or every comm wave's last put,
     # held that long.
     LAND_ADDR, HOLD_US, HOLD_COMM_US = int(land_addr), int(hold_us), int(hold_comm_us)
+    CGRP = tuple(int(x) for x in chunk_grp)
+    assert len(CGRP) == 3 and CGRP[0] >= 0 and CGRP[1] >= 1 and CGRP[2] >= 0
     # the landing poller samples one row per LAND_NB (its last), LAND_K blocks per lane (a 64-bit seen mask)
     LAND_NB = G2_LAND_NB
     LAND_K = min(63, max(1, -(-int(layout.recv_rows) // (LAND_NB * 64))))
@@ -1144,6 +1148,7 @@ def compile_gemm2_8wave_sdma(
         f"{'' if (BLOCK_M, BLOCK_N) == (256, 256) else f'_sh{BLOCK_M}x{BLOCK_N}v{G2_SHAPE_VER}'}"
         f"{f'_elr{G2_EPI_LR}' if G2_EPI_LR else ''}{f'_hk{G2_HK}' if G2_HK else ''}"
         f"{'_cb16' if B16 else ''}{'' if WA or B16 else '_nwa'}"
+        f"{'' if CGRP == (0, 1, 0) else '_cg' + 'x'.join(map(str, CGRP))}"
     )
 
     @fx.struct
@@ -2899,9 +2904,37 @@ def compile_gemm2_8wave_sdma(
             total_tiles = (
                 global_typed_ptr(num_valid, T.i32)[0] + fx.Int32(SBM - 1)
             ) // fx.Int32(SBM)
-            n_chunks = (total_tiles + fx.Int32(chunk_tiles - 1)) // fx.Int32(
-                chunk_tiles
-            )
+            # completion counters: one per unit of ``chunk_tiles`` sort tiles
+            n_units = (total_tiles + fx.Int32(chunk_tiles - 1)) // fx.Int32(chunk_tiles)
+            # puts: ``head`` single units, then groups of ``grp`` units, then ``tail`` single units
+            CH, CG, CTL = CGRP
+            h_u = (n_units < fx.Int32(CH)).select(n_units, fx.Int32(CH))
+            t_u = ((n_units - h_u) < fx.Int32(CTL)).select(n_units - h_u, fx.Int32(CTL))
+            m_u = n_units - h_u - t_u
+            n_mid = (m_u + fx.Int32(CG - 1)) // fx.Int32(CG)
+            n_chunks = n_units if const_expr(CGRP == (0, 1, 0)) else h_u + n_mid + t_u
+
+            def unit_bounds(c):
+                k = c - h_u
+                j = c - h_u - n_mid
+                u0 = (c < h_u).select(
+                    c, (k < n_mid).select(h_u + k * fx.Int32(CG), h_u + m_u + j)
+                )
+                u1m = h_u + (k + fx.Int32(1)) * fx.Int32(CG)
+                u1m = (u1m < h_u + m_u).select(u1m, h_u + m_u)
+                u1 = ((c >= h_u) & (k < n_mid)).select(u1m, u0 + fx.Int32(1))
+                return u0, u1
+
+            def tile_bounds(c):
+                if const_expr(CGRP == (0, 1, 0)):
+                    u0, u1 = c, c + fx.Int32(1)
+                else:
+                    u0, u1 = unit_bounds(c)
+                t1 = u1 * fx.Int32(chunk_tiles)
+                return u0 * fx.Int32(chunk_tiles), (t1 < total_tiles).select(
+                    t1, total_tiles
+                )
+
             # Rows past the end of S go through the P2P fallback; count them as the plan did.
             if tid == fx.Int32(0):
                 over = fx.Int32(0)
@@ -2987,9 +3020,7 @@ def compile_gemm2_8wave_sdma(
                         inv_p = fx.Int64(w.lsa_ptr(p, lay.off_inv))
                         land0 = fx.Int32(send_rows) + land_p
                         # Chunk 0's entries while the GEMM computes chunk 0.
-                        t1_0 = (total_tiles < fx.Int32(chunk_tiles)).select(
-                            total_tiles, fx.Int32(chunk_tiles)
-                        )
+                        _, t1_0 = tile_bounds(fx.Int32(0))
                         pf_push(
                             p,
                             fx.Int32(0),
@@ -3003,19 +3034,29 @@ def compile_gemm2_8wave_sdma(
                     last = n_chunks - fx.Int32(1)
                     for c in range(fx.Int32(0), n_chunks, fx.Int32(1)):
                         ci = fx.Int32(c)
-                        t0 = ci * fx.Int32(chunk_tiles)
-                        t1 = t0 + fx.Int32(chunk_tiles)
-                        t1 = (t1 < total_tiles).select(t1, total_tiles)
+                        t0, t1 = tile_bounds(ci)
                         # The chunk's bounds come from LDS: ready before its spin ends.
                         lo = pf_tile_base(t0, p, total_tiles, pv)
                         hi = pf_tile_base(t1, p, total_tiles, pv)
                         # Every (sort tile, N-block) of this chunk has stored.
                         if is_lane0:
-                            comm_ops.spin_until_ge_i32_agent(
-                                fx.Int64(cdone)
-                                + fx.Int64(ci) * fx.Int64(CDONE_STRIDE * 4),
-                                (t1 - t0) * n_blocks,
-                            )
+                            if const_expr(CGRP == (0, 1, 0)):
+                                comm_ops.spin_until_ge_i32_agent(
+                                    fx.Int64(cdone)
+                                    + fx.Int64(ci) * fx.Int64(CDONE_STRIDE * 4),
+                                    (t1 - t0) * n_blocks,
+                                )
+                            else:
+                                u0, u1 = unit_bounds(ci)
+                                for u in range(u0, u1, fx.Int32(1)):
+                                    u = fx.Int32(u)
+                                    ue = (u + fx.Int32(1)) * fx.Int32(chunk_tiles)
+                                    ue = (ue < total_tiles).select(ue, total_tiles)
+                                    comm_ops.spin_until_ge_i32_agent(
+                                        fx.Int64(cdone)
+                                        + fx.Int64(u) * fx.Int64(CDONE_STRIDE * 4),
+                                        (ue - u * fx.Int32(chunk_tiles)) * n_blocks,
+                                    )
                             if const_expr(
                                 TRACE_ADDR
                             ):  # trace: the chunk is complete (every item published)
@@ -3068,8 +3109,7 @@ def compile_gemm2_8wave_sdma(
                         if const_expr(inv_pipe):
                             # The next chunk's entries while the copy engine moves this one
                             # (none after the last chunk).
-                            t2 = t1 + fx.Int32(chunk_tiles)
-                            t2 = (t2 < total_tiles).select(t2, total_tiles)
+                            _, t2 = tile_bounds(ci + fx.Int32(1))
                             pf_push(
                                 p,
                                 hi,
@@ -3084,7 +3124,7 @@ def compile_gemm2_8wave_sdma(
                         # Before the signal-only put below (no chunk put carried the signal).
                         rocdl.s_waitcnt(vmcnt=0)
                     if is_lane0:
-                        t_last = last * fx.Int32(chunk_tiles)
+                        t_last, _ = tile_bounds(last)
                         t_last = (t_last > fx.Int32(0)).select(t_last, fx.Int32(0))
                         lo_l = pf_tile_base(t_last, p, total_tiles, pv)
                         hi_l = pf_tile_base(total_tiles, p, total_tiles, pv)
@@ -3113,7 +3153,7 @@ def compile_gemm2_8wave_sdma(
             # has landed: zero this call's counters for the next one (the plan zeroed them at
             # the start of each call; the kernel boundary orders these stores before them).
             fx.barrier()
-            for c in range(tid, n_chunks, fx.Int32(512)):
+            for c in range(tid, n_units, fx.Int32(512)):
                 _st_i32(
                     fx.Int64(cdone), fx.Int32(c) * fx.Int32(CDONE_STRIDE), fx.Int32(0)
                 )

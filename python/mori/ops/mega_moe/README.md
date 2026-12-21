@@ -280,7 +280,8 @@ tables from the counts the senders published, with no host round trip.
 (4) GEMM1 runs M tiles in the order their rows landed and publishes each GEMM2
 row tile. (5) A workgroup with no GEMM1 tile left takes GEMM2 items, each
 waiting only for its own row tile; workgroup 0 puts the weighted rows back to
-the token owners (rows past the send buffer are stored by the CUs). (6) After
+the token owners, a chunk of sort tiles once all its items have stored (rows
+past the send buffer are stored by the CUs). (6) After
 one grid barrier, the combine sums each token's rows.
 
 Tile sizes, GEMM2 items, the layout and the combine are chosen per call from
@@ -421,6 +422,17 @@ chunks, against 256-row chunks with a signal each: 0.93-0.99 of the time at
 T 513-2048, 0.94-1.00 at T 4096-16384 (the most on 4 ranks), on every layout
 and row type, with the same output bits. Small head chunks with a signal each
 were 1-2.5% slower.
+
+Return chunks: GEMM2's last items finish together, so the last return chunks
+queue on the link after GEMM2 ends. With fp8 rows on DeepSeek V4 Pro EP8 up to
+T 1024, a 4-tile first chunk and four 4-tile last chunks around 16-tile ones
+start the return 14-34 us earlier and cut the time from GEMM2's end to the
+rows landing from 24-28 us to 10-12 us: 0.988-0.994 of the time at T 513-1024
+against the same build without them (0.988 at T 513, 0.994-1.003 at 768-1024
+against the previous version), with the same output bits. The same on DeepSeek V4.1 Flash EP8 and EP4 was
+within noise, or up to 3.5% slower with 1- or 2-tile units. A 4-byte copy
+behind each peer's last return put instead of its signal atomic saved 2-4 us
+(0.997 on Flash, 1.000 on V4 Pro EP8), below the 1% bar.
 
 ## Files
 
