@@ -304,6 +304,12 @@ struct BackingStoreOptions {
   // How long an eviction believes such an answer; the writer ahead asks again
   // once it is half as old. (UMBP_L1_PEER_LAST_COPY_TTL_MS, default 10000)
   uint32_t peer_last_copy_ttl_ms = 10000;
+  // Whether the store under the pools is one the peer servers read and write
+  // too (a master places the keys of all of them). Without that a block left
+  // to a peer ends up where this server cannot read it: `peer_last_copy` is
+  // switched off, and `Holds` answers that nothing is held. The standalone
+  // server sets it from whether it has a master.
+  bool store_shared = true;
   // Adaptive mode overrides write_at_publish. Keep copies on both publish
   // and load until the store first needs space. From then until a store
   // clear, use the configured ahead, eviction and load-removal policies.
@@ -767,10 +773,12 @@ class PoolManager {
     // never outlives the key it was given for.
     bool peer_held = false;
     Clock::time_point peer_held_at{};
-    // Peer last copy with load and remove: when the store gave up this slot's
-    // key on this server's request. A peer's answer asked up to then may rest
-    // on a write of its own that the store answered with the copy now gone.
-    Clock::time_point peer_removed_at{};
+    // Peer last copy: when what a peer said about this slot's key stopped
+    // standing (`WithdrawPeerAnswerLocked`): the store gave the key up or is
+    // dropping it, or the group moved to another key space. A peer's answer
+    // asked up to then may rest on a write of its own that the store answered
+    // with the copy now gone, or be for the key space left behind.
+    Clock::time_point peer_withdrawn_at = Clock::time_point::min();
   };
 
   // Slots linked through `Slot::prev` / `Slot::next`.
@@ -1051,8 +1059,16 @@ class PoolManager {
   bool PeerHeldLocked(const Slot& slot) const;
   // Whether this server will write `key` to the store when its last copy
   // here goes: what `Holds` answers a peer that would otherwise write it.
+  // The promise is kept by the eviction in `TakeFreeLocked`: a change to what
+  // that writes has to change this too.
   bool WritesLastCopyLocked(const std::string& group, const std::string& key,
                             const std::string& layout);
+  // Peer last copy: what a peer said about `holders`' key, or about every key
+  // of `group`, no longer stands. The slots lose the answer and are asked
+  // about again; an answer still on its way is not believed. Returns whether
+  // a slot had one.
+  bool WithdrawPeerAnswerLocked(const Holders& holders);
+  bool WithdrawPeerAnswersLocked(Group* group);
   // Peer last copy: ask the peers which of `slots`' keys they hold, outside
   // the lock (which `lock` holds on entry and on return) and without pinning
   // anything. A slot a peer holds is stamped and taken out of `slots`; so is
@@ -1218,6 +1234,9 @@ class PoolManager {
   // Peer last copy: per peer, when it may be asked again after a Holds call
   // of it failed (an old or unreachable peer is not asked every round).
   std::vector<Clock::time_point> peer_holds_retry_;
+  // Holds calls answered "nothing held" because the asker is in another store
+  // generation of the group, for a log line now and then.
+  uint64_t holds_other_generation_ = 0;
   std::unordered_map<std::string, ReadGrant> read_grants_;
   std::function<Clock::time_point()> now_;
   uint64_t read_epoch_ = 1;
