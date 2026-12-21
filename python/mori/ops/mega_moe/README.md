@@ -272,8 +272,10 @@ Big path: one grid, one 512-thread workgroup per CU; workgroup 0 is the comm
 workgroup. (1) Every workgroup counts its tokens per destination rank and
 quantises them into a send buffer grouped by destination; a token goes to a
 rank once, whatever the number of its experts there. (2) Workgroup 0 puts each
-destination's run with SDMA in 256-row chunks, each with a remote signal; the
-first chunks leave before GEMM1. (3) Each receiver builds its expert-major
+destination's run with SDMA, one wave per destination posting all its chunks
+at once: 16 chunks of 32 rows, then 256-row chunks, each followed on the same
+queue by a 4-byte copy of the running chunk count into the receiver's ready
+word (no signal atomic per chunk); the first 512 rows leave before GEMM1. (3) Each receiver builds its expert-major
 tables from the counts the senders published, with no host round trip.
 (4) GEMM1 runs M tiles in the order their rows landed and publishes each GEMM2
 row tile. (5) A workgroup with no GEMM1 tile left takes GEMM2 items, each
@@ -397,18 +399,28 @@ Prefill (big path, `m_max` 16384), BF16 rows against aiter's staged route
 | MiniMax M3 EP4 | 540 / 696 | 1414 / 2176 | 5192 / 8111 | 0.64-0.85 | 0.63-0.85 |
 
 `comb_rows="fp8"` against aiter's large-input kernel (fp8 rows, its default
-`combine_wire="auto"`), on the layouts where aiter has that kernel; mori / aiter
+`combine_wire="auto"`), on the layouts where aiter has that kernel, built for the
+next power of two at or above T or for 16384, whichever is faster; mori / aiter
 per T (cold within 0.02):
 
 | T | DeepSeek V4.1 Flash EP8 | DeepSeek V4.1 Flash EP4 | DeepSeek V4 Pro EP8 |
 |---|---|---|---|
-| 513 | 1.21 | 1.10 | 1.06 |
-| 768 | 1.15 | 1.08 | 1.04 |
-| 1024 | 1.14 | 1.08 | 1.10 |
-| 2048 | 0.94 | 1.06 | 1.01 |
-| 4096 | 0.98 | 1.01 | 0.96 |
-| 8192 | 0.90 | 0.95 | 0.94 |
-| 16384 | 0.91 | 0.98 | 0.96 |
+| 513 | 1.28 | 1.03 | 0.97 |
+| 768 | 1.17 | 1.02 | 1.00 |
+| 1024 | 1.15 | 1.04 | 1.04 |
+| 2048 | 0.90 | 1.04 | 0.98 |
+| 4096 | 0.97 | 0.96 | 0.94 |
+| 8192 | 0.87 | 0.90 | 0.92 |
+| 16384 | 0.89 | 0.92 | 0.93 |
+
+Dispatch chunks, measured with 8 ranks each putting to its 7 peers at once: a
+signal atomic behind a chunk costs the copy engine about 6 us; a 4-byte copy
+behind it costs nothing at 16 rows or more a chunk (1.3 us at 8 rows), and the
+copies of one queue land in order on gfx950. Ready words with 32-row head
+chunks, against 256-row chunks with a signal each: 0.93-0.99 of the time at
+T 513-2048, 0.94-1.00 at T 4096-16384 (the most on 4 ranks), on every layout
+and row type, with the same output bits. Small head chunks with a signal each
+were 1-2.5% slower.
 
 ## Files
 

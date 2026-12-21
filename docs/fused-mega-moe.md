@@ -94,8 +94,11 @@ workgroup 0 as the comm workgroup.
 1. Every workgroup counts and places its tokens per destination rank, then
    quantises them into a send buffer grouped by destination. A token goes to
    a rank once, whatever the number of its experts there.
-2. Workgroup 0 puts each destination's run with SDMA, in 256-row chunks, each
-   with a remote signal. The first chunks leave before GEMM1.
+2. Workgroup 0 puts each destination's run with SDMA, one wave per
+   destination posting all its chunks at once: 16 chunks of 32 rows, then
+   256-row chunks. Each chunk is followed on the same queue by a 4-byte copy
+   of the running chunk count into the receiver's ready word, which the
+   receiver reads instead of a signal. The first 512 rows leave before GEMM1.
 3. Each receiver lays out the landed rows expert-major from the counts the
    senders published. GEMM1 takes M tiles in the order their rows landed.
 4. When a workgroup has no GEMM1 tiles left, it starts GEMM2 items. An item

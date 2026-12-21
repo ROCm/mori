@@ -83,7 +83,7 @@ PREP_SLOTS = 10
 #: Bump when ``layout_phase`` / ``prepare_phase`` (or anything else a kernel calls through a
 #: module-level helper) changes: FlyDSL's cache key sees the kernel's own source and closure
 #: scalars, not the source of the helpers it calls, so this goes into the kernel names.
-PHASES_VER = 13
+PHASES_VER = 15
 
 
 def lds_only_barrier():
@@ -152,28 +152,39 @@ class Arena:
     experts_per_rank: int
     #: chunks of each run that ``prepare`` puts itself; the GEMM1 comm workgroup puts the rest
     early_chunks: int = 1
-    #: rows of the FIRST chunk of every run (0 = off: every chunk is ``chunk_rows``). A small
-    #: head lets ``prepare`` post chunk 0 sooner -- quant pass 1 only has to cover ``head_rows``
-    #: + ``(early_chunks - 1) * chunk_rows`` rows -- without making every later chunk small
-    #: (which would cost more puts, signals and per-tile gate checks in GEMM1).
-    head_rows: int = 0
+    #: rows of the head chunks of every run, before the ``chunk_rows`` ones: an int (one head; 0 =
+    #: none) or a tuple. Small heads land the first experts' rows sooner.
+    head_rows: object = 0
+
+    @property
+    def heads(self):
+        h = self.head_rows
+        return (
+            tuple(int(x) for x in h)
+            if isinstance(h, (tuple, list))
+            else ((int(h),) if h else ())
+        )
+
+    def bound(self, k):
+        """First row of chunk ``k`` (host)."""
+        hs = self.heads
+        if k <= len(hs):
+            return sum(hs[:k])
+        return sum(hs) + (k - len(hs)) * self.chunk_rows
 
     @property
     def early_rows(self):
         """Rows ``prepare`` itself puts, i.e. the rows quant pass 1 must have quantised."""
-        if self.head_rows > 0:
-            return self.head_rows + (self.early_chunks - 1) * self.chunk_rows
-        return self.early_chunks * self.chunk_rows
+        return self.bound(self.early_chunks)
 
     def host_chunks(self, rows):
         """Puts a run of ``rows`` rows is cut into (host side; mirrors ``chunks_for_rows``)."""
         rows = int(rows)
-        H, CR = self.head_rows, self.chunk_rows
-        if H <= 0:
-            return -(-rows // CR)
+        hs, CR = self.heads, self.chunk_rows
         if rows <= 0:
             return 0
-        return 1 + max(0, -(-(rows - H) // CR))
+        n = sum(1 for k in range(len(hs)) if rows > self.bound(k))
+        return n + max(0, -(-(rows - sum(hs)) // CR))
 
     @property
     def max_chunks(self):
@@ -267,8 +278,24 @@ class Arena:
         return self.off_landoff + _align128(self.npes * 4)
 
     @property
-    def total_bytes(self):
+    def off_landed(self):
+        """``landed[s]``: source ``s``'s running total of chunks landed here, its ready word (its copy engine
+        writes it behind each chunk)."""
         return self.off_nchunks + _align128(self.npes * 4)
+
+    @property
+    def off_sent(self):
+        """``sent[d]``: my running total of chunks put to ``d`` (comm wave ``d`` only)."""
+        return self.off_landed + _align128(self.npes * 4)
+
+    @property
+    def off_vals(self):
+        """``vals[d * max_chunks + c]``: the ready word chunk ``c`` of my run for ``d`` writes on ``d``."""
+        return self.off_sent + _align128(self.npes * 4)
+
+    @property
+    def total_bytes(self):
+        return self.off_vals + _align128(self.npes * self.max_chunks * 4)
 
     def check(self):
         # The quant kernel addresses S through one 32-bit buffer-resource offset.
@@ -284,10 +311,10 @@ class Arena:
         # pulled into L2 on the way.
         if self.chunk_rows * self.row_bytes % 128:
             raise ValueError(f"chunk_rows={self.chunk_rows} must be a multiple of 8")
-        if self.head_rows:
-            if self.head_rows < 0 or self.head_rows * self.row_bytes % 128:
+        for h in self.heads:
+            if h <= 0 or h * self.row_bytes % 128:
                 raise ValueError(
-                    f"head_rows={self.head_rows} must be positive and a multiple of 8"
+                    f"head_rows={self.head_rows}: every head must be positive and a multiple of 8"
                 )
 
 
@@ -486,18 +513,34 @@ def _store_round(s_rsrc, pieces, sc, lane, out_byte, scale_byte, avail):
 
 
 def chunks_for_rows(n, arena):
-    """Device expression: the puts a run of ``n`` rows is cut into.
-
-    Uniform chunking is ``ceil(n / CR)``; with a ``head_rows`` head it is 1 put for the head
-    plus ``ceil((n - H) / CR)`` for the rest (and 0 for an empty run)."""
-    CR, H = arena.chunk_rows, arena.head_rows
-    if const_expr(H <= 0):
+    """Device expression: the puts a run of ``n`` rows is cut into (``Arena.host_chunks``)."""
+    CR, hs = arena.chunk_rows, arena.heads
+    if const_expr(not hs):
         return (n + fx.Int32(CR - 1)) // fx.Int32(CR)
-    rest = n - fx.Int32(H)
-    more = (rest > fx.Int32(0)).select(
+    rest = n - fx.Int32(sum(hs))
+    cnt = (rest > fx.Int32(0)).select(
         (rest + fx.Int32(CR - 1)) // fx.Int32(CR), fx.Int32(0)
     )
-    return (n > fx.Int32(0)).select(fx.Int32(1) + more, fx.Int32(0))
+    for k in range_constexpr(len(hs)):
+        cnt = cnt + (n > fx.Int32(arena.bound(k))).select(fx.Int32(1), fx.Int32(0))
+    return cnt
+
+
+def chunk_rows_of(c, n, arena):
+    """Device: rows ``[lo, hi)`` of chunk ``c`` of a run of ``n`` rows."""
+    CR, hs = arena.chunk_rows, arena.heads
+    lo = fx.Int32(sum(hs)) + (c - fx.Int32(len(hs))) * fx.Int32(CR)
+    end = lo + fx.Int32(CR)
+    for k in range_constexpr(len(hs)):
+        lo = (c == fx.Int32(k)).select(fx.Int32(arena.bound(k)), lo)
+        end = (c == fx.Int32(k)).select(fx.Int32(arena.bound(k + 1)), end)
+    return lo, (end < n).select(end, n)
+
+
+def landed_addr(win, s, arena):
+    """Address of ``landed[s]`` in my window (``win``: its address): the chunks of source ``s`` landed
+    here, a running total."""
+    return fx.Int64(win) + fx.Int64(arena.off_landed) + fx.Int64(s) * fx.Int64(4)
 
 
 def window_geometry(win, hoist):
@@ -520,37 +563,46 @@ def peer_addr(w, wb, ws, hoist, p, off):
     return fx.Int64(w.lsa_ptr(p, off))
 
 
-def put_chunk(sdma, win, peer, c, n, *, rank, arena, cco):
-    """Put chunk ``c`` of my run for ``peer`` (``n`` rows in all) into the same place of its
-    ``R``, with a remote signal: the peer's copy engine bumps a counter on the peer when the
-    bytes are there.
-
-    Chunk ``c`` covers ``[c * CR, (c + 1) * CR)`` clipped to ``n``, or, with a ``head_rows``
-    head H, ``[0, H)`` for ``c == 0`` and ``[H + (c - 1) * CR, H + c * CR)`` after it.
+@comm_ops.traced
+def put_chunks(sdma, win, peer, c0, c1, n, lane, *, rank, arena, cco):
+    """Wave: put chunks ``[c0, c1)`` of my run for ``peer`` (``n`` rows in all) into the same place of
+    its ``R``, each followed by its ready word: a 4 B copy of ``vals[peer][c]`` into the peer's
+    ``landed[rank]``. Lane ``2i`` posts a chunk and lane ``2i + 1`` its word, 32 chunks to a
+    ``same_queue`` group. The copies of a queue land in order (gfx9), so the word means the chunk is
+    there, and a copy does not make the engine drain as a signal does.
     """
-    rb, cap, CR = arena.row_bytes, arena.cap, arena.chunk_rows
-    if const_expr(arena.head_rows > 0):
-        H = arena.head_rows
-        head = c == fx.Int32(0)
-        lo = head.select(fx.Int32(0), fx.Int32(H) + (c - fx.Int32(1)) * fx.Int32(CR))
-        end = head.select(fx.Int32(H), fx.Int32(H) + c * fx.Int32(CR))
-    else:
-        lo = c * fx.Int32(CR)
-        end = lo + fx.Int32(CR)
-    hi = (end < n).select(end, n)
-    sdma.put(
-        peer,
-        win,
-        fx.Int64(arena.off_r + rank * cap * rb) + fx.Int64(lo) * fx.Int64(rb),
-        win,
-        fx.Int64(arena.off_s)
-        + (fx.Int64(peer) * fx.Int64(cap) + fx.Int64(lo)) * fx.Int64(rb),
-        fx.Int64(hi - lo) * fx.Int64(rb),
-        0,
-        coop=cco.CoopScope.THREAD,
-        local_signal=False,
-        remote_signal=True,
-    )
+    rb, cap = arena.row_bytes, arena.cap
+    for g in range(c0, c1, fx.Int32(32)):
+        g = fx.Int32(g)
+        c = g + lane // fx.Int32(2)
+        if c < c1:
+            lo, hi = chunk_rows_of(c, n, arena)
+            word = lane % fx.Int32(2) == fx.Int32(1)
+            dst = word.select(
+                fx.Int64(arena.off_landed + rank * 4),
+                fx.Int64(arena.off_r + rank * cap * rb) + fx.Int64(lo) * fx.Int64(rb),
+            )
+            src = word.select(
+                fx.Int64(arena.off_vals)
+                + (fx.Int64(peer) * fx.Int64(arena.max_chunks) + fx.Int64(c))
+                * fx.Int64(4),
+                fx.Int64(arena.off_s)
+                + (fx.Int64(peer) * fx.Int64(cap) + fx.Int64(lo)) * fx.Int64(rb),
+            )
+            nby = word.select(fx.Int64(4), fx.Int64(hi - lo) * fx.Int64(rb))
+            sdma.put(
+                peer,
+                win,
+                dst,
+                win,
+                src,
+                nby,
+                0,
+                coop=cco.CoopScope.THREAD,
+                local_signal=False,
+                remote_signal=False,
+                same_queue=True,
+            )
 
 
 @comm_ops.traced
@@ -563,11 +615,18 @@ def post_rest_chunks(sdma, win, wave, lane, cnt, *, rank, arena, cco):
     if (wave < fx.Int32(arena.npes)) & (wave != fx.Int32(rank)):
         n = cnt[wave]
         n_chunks = chunks_for_rows(n, arena)
-        for c in range(fx.Int32(arena.early_chunks), n_chunks, fx.Int32(1)):
-            if lane == fx.Int32(0):
-                put_chunk(
-                    sdma, win, wave, fx.Int32(c), n, rank=rank, arena=arena, cco=cco
-                )
+        put_chunks(
+            sdma,
+            win,
+            wave,
+            fx.Int32(arena.early_chunks),
+            n_chunks,
+            n,
+            lane,
+            rank=rank,
+            arena=arena,
+            cco=cco,
+        )
 
 
 def make_prepare_phase(
@@ -657,7 +716,7 @@ def make_prepare_phase(
 
     The grid rendezvous B3 after the first pass makes every early row visible, and comm wave
     ``p`` (one per peer, ``npes <= 8``) then posts the puts of run ``p``'s early chunks with a
-    remote signal (``put_chunk``), with nothing to check. The second quant pass runs after
+    ready word (``put_chunks``), with nothing to check. The second quant pass runs after
     that rendezvous, so it does not delay the first puts. **Those are the only puts prepare
     posts**: the other chunks are put by the GEMM1 kernel's comm workgroup
     (``post_rest_chunks``), off prepare's critical path. The put names a fixed place in the
@@ -1525,13 +1584,24 @@ def make_prepare_phase(
                      if NOPLAN else cnt[peer])
                 n_chunks = chunks_for_rows(n, arena)
                 early = (n_chunks < fx.Int32(arena.early_chunks)).select(n_chunks, fx.Int32(arena.early_chunks))
+                # this call's ready words for peer: my running total after each chunk (written through and
+                # retired before the first put reads them)
+                my_ = fx.Int64(cco.Window(arg_win).lsa_ptr(rank, 0))
+                sent_a = my_ + fx.Int64(arena.off_sent) + fx.Int64(peer) * fx.Int64(4)
+                base = fx.Int32(comm_ops.load_i32_global_system(sent_a))
+                for c in range(lane, n_chunks, fx.Int32(64)):
+                    c = fx.Int32(c)
+                    comm_ops.store_i32_global_system_monotonic(
+                        my_ + fx.Int64(arena.off_vals)
+                        + (fx.Int64(peer) * fx.Int64(arena.max_chunks) + fx.Int64(c)) * fx.Int64(4),
+                        base + c + fx.Int32(1))
                 if lane == fx.Int32(0):
-                    for c in range(fx.Int32(0), early, fx.Int32(1)):
-                        put_chunk(
-                            cco.DevComm(arg_dev_comm).sdma(), arg_win, peer, fx.Int32(c), n,
-                            rank=rank, arena=arena, cco=cco,
-                        )
-                    if const_expr(trace):
+                    comm_ops.store_i32_global_system_monotonic(sent_a, base + n_chunks)
+                rocdl.s_waitcnt(vmcnt=0)
+                put_chunks(cco.DevComm(arg_dev_comm).sdma(), arg_win, peer, fx.Int32(0), early, n, lane,
+                           rank=rank, arena=arena, cco=cco)
+                if const_expr(trace):
+                    if lane == fx.Int32(0):
                         trace_buf[fx.Int32(PREP_SLOTS * nblocks) + peer] = memrealtime()
             # with no grid barrier after the placement, the rendezvous above is the first point
             # at which every block is known to be done with ``hist`` and ``cursor`` (a block
@@ -2012,7 +2082,7 @@ def scheduler_phase(
     lay1=False,
 ):
     """The tile scheduler: ONE wave (``lane`` 0..63) of the comm workgroup. The GEMM workers do
-    not look at SDMA signals at all: they take tickets and read the READY QUEUE this wave
+    not look at the ready words at all: they take tickets and read the READY QUEUE this wave
     writes: ``rq[pos] = m-tile`` in the order the tiles became ready, then ``rq_tail`` = pos
     count (both write-through system stores, a ``s_waitcnt vmcnt(0)`` in between).
 
@@ -2020,7 +2090,7 @@ def scheduler_phase(
        ``ldone`` (they do so after the rendezvous that RELEASES the tables), then one system
        acquire; so ``num_valid`` and ``eids`` are visible. Read them once into LDS: tile t =
        its expert (word ``t`` of ``L``; lane owns t = lane mod 64).
-    2. rounds: read every source's SDMA signal level ONCE (non-blocking, monotonic); then for
+    2. rounds: read every source's ready word (``landed``) ONCE (non-blocking, monotonic); then for
        every unpublished tile, lane-parallel, ``ready = AND over sources s != rank of level[s]
        >= sig_base[s] + need[s][expert]`` (``need`` is read from the window, published by the
        source before its flag, which the layout already waited for). Newly ready tiles of a
@@ -2184,8 +2254,8 @@ def scheduler_phase(
         for s_ in range_constexpr(npes):
             if const_expr(s_ != rank):
                 lvl[s_] = fx.Int64(
-                    comm_ops.load_i64_acquire(
-                        fx.Int64(sdma.signal_slot(fx.Int32(s_), 0))
+                    fx.Int32(
+                        comm_ops.load_i32_global_system(landed_addr(win, s_, arena))
                     )
                 )
         if const_expr(trace):
@@ -2388,7 +2458,7 @@ class Stage1SdmaPrepare:
     Collective constructor (it creates the cco window). ``max_tok`` is the most tokens a rank
     sends per call; ``chunk_rows`` the rows of one put. Every counter starts at zero; each
     call leaves the per-call ones at zero and advances the never-reset ones (barriers, the
-    running signal totals) on the device.
+    running chunk totals) on the device.
     """
 
     def __init__(
@@ -2425,7 +2495,7 @@ class Stage1SdmaPrepare:
             topk,
             self.epr,
             early_chunks,
-            head_rows=int(head_rows),
+            head_rows=head_rows,
         )
         a.check()
         self.mem = self.win = self.dev_comm = None
@@ -2480,8 +2550,8 @@ class Stage1SdmaPrepare:
         # The workers' one-way arrivals at the end of their quant (never reset: comm reads the
         # value before the first grid barrier and waits for ``+ quant_blocks``).
         self.qdone = torch.zeros(BAR_STRIDE, **i32)
-        # Running totals the GEMM1 gate waits for: signals per source, then route flags; and the
-        # signal totals as they were before this call. The fused GEMM1 arms them on the device.
+        # Running totals the GEMM1 gate waits for: chunks per source, then route flags; and the
+        # chunk totals as they were before this call. The fused GEMM1 arms them on the device.
         self.expected = torch.zeros(2 * self.npes, **i32)
         self.sig_base = torch.zeros(self.npes, **i32)
         self.rowmap = from_gpu_ptr(

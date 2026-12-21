@@ -75,7 +75,7 @@ _TILE_OPT_SBM = {
     64: dict(kunroll=2),
 }
 
-#: rows of one stage1 put, and how many of each run the prepare puts before GEMM1 starts
+#: rows of one stage1 put past the head chunks
 _CHUNK_ROWS = 256
 #: (workgroups of 256, from tokens) that start GEMM2 at once at 4 ranks (bit-identical output)
 _G1_EARLY_EP4 = (96, 2048)
@@ -96,7 +96,10 @@ _G1_SPAN_TOP = {
     (False, 4, 96, 7168, 3072, 6): -1,  # V4 Pro EP4: every lighter rank
     (False, 4, 96, 5120, 2304, 6): _CHUNK_ROWS,  # V4.1 Flash EP4: not an eager rank
 }
-_EARLY_CHUNKS = 2
+#: rows of each run, at most, that quant pass 1 covers and the prepare puts itself (whole chunks)
+_EARLY_ROWS = 512
+#: the head chunks of each run: small, so the first experts' rows land early (a chunk's ready word is free)
+_HEAD_ROWS = (32,) * 16
 #: fixed-cost bit 256: the largest call whose prepare runs in the comm block alone (one token a thread)
 _SOLO_MAX = 64
 #: sort tiles per stage2 return put
@@ -289,15 +292,17 @@ def _stage2_layout(
 
 
 def _stage1_arena(world_size, max_tok, hidden, topk, epr, head_rows) -> Arena:
+    """``head_rows``: ``None`` (``_HEAD_ROWS``), an int, a tuple or ``"32x64"``."""
+    h = _HEAD_ROWS if head_rows is None else head_rows
+    if isinstance(h, str):
+        h = tuple(int(x) for x in h.split("x"))
+    h = tuple(int(x) for x in h) if isinstance(h, (tuple, list)) else int(h)
+    a = Arena(world_size, max_tok, hidden, _CHUNK_ROWS, topk, epr, 1, head_rows=h)
+    early = 1  # whole chunks within _EARLY_ROWS, at least one
+    while a.bound(early + 1) <= _EARLY_ROWS:
+        early += 1
     return Arena(
-        world_size,
-        max_tok,
-        hidden,
-        _CHUNK_ROWS,
-        topk,
-        epr,
-        _EARLY_CHUNKS,
-        head_rows=head_rows,
+        world_size, max_tok, hidden, _CHUNK_ROWS, topk, epr, early, head_rows=h
     )
 
 
@@ -355,12 +360,6 @@ def _pass_tok(
             break
         max_tok //= 2
     return max_tok
-
-
-def _default_head_rows(max_tok: int) -> int:
-    """Rows of the first put of each run: 128 at ``max_tok`` 2048 (the first GEMM1 tiles start
-    sooner), else 0 (uniform chunks)."""
-    return 128 if max_tok == 2048 else 0
 
 
 @functools.cache
@@ -460,7 +459,7 @@ class MegaMoeOp:
     # fmt: off
     def __init__(self, comm, *, experts: int, topk: int, hidden: int, inter: int, m_max: int,
                  expert_weights: MegaMoeWeights | None = None, swiglu_limit: float | None = None,
-                 send_slack: float = 4.0, _head_rows: int | None = None, act: str = "silu",
+                 send_slack: float = 4.0, _head_rows: int | tuple | None = None, act: str = "silu",
                  swiglu_alpha: float = 1.702, small: int | None = None, shared_inter: int | None = None,
                  comb_rows: str | None = None):
         # fmt: on
@@ -474,7 +473,7 @@ class MegaMoeOp:
         SwiGLU inputs (DeepSeek V4); it is compiled into the kernels, so one instance serves the
         layers of one limit. ``send_slack``: the return send buffer holds this many times
         ``m_max * topk`` rows; rows past it take a slower path (CU stores into the token rank's
-        window). ``_head_rows`` (tuning, not API): rows of the first dispatch put of each run.
+        window). ``_head_rows`` (tuning, not API): rows of the first dispatch puts of each run (int or tuple).
         ``act``: GEMM1's gated activation, ``"silu"`` (``silu(gate) * up``) or ``"swigluoai"``
         (``gate * sigmoid(swiglu_alpha * gate) * (up + 1)``, MiniMax M3; needs a ``swiglu_limit``), with the
         gate clamped above and up to +-``swiglu_limit``.
@@ -609,8 +608,7 @@ class MegaMoeOp:
         if self.num_cu > 256:
             raise ValueError(f"at most 256 CUs, got {self.num_cu}")
         self._weights = None if expert_weights is None else self._bind(expert_weights)
-        head_rows = _default_head_rows(self.max_tok) if _head_rows is None else int(_head_rows)
-        arena = _stage1_arena(world, self.max_tok, hidden, topk, epr, head_rows)
+        arena = _stage1_arena(world, self.max_tok, hidden, topk, epr, _head_rows)
         if not _sbm_fits(arena, 128):
             raise ValueError(
                 f"m_max={m_max} is too large for topk={topk}, hidden={hidden} on {world} ranks: "
@@ -638,10 +636,12 @@ class MegaMoeOp:
             # Stage1: dispatch window, counters and the receiver's tables.
             self.prep = Stage1SdmaPrepare(
                 comm, experts=experts, topk=topk, hidden=hidden, max_tok=self.max_tok,
-                chunk_rows=_CHUNK_ROWS, early_chunks=_EARLY_CHUNKS, head_rows=head_rows,
+                chunk_rows=_CHUNK_ROWS, early_chunks=arena.early_chunks, head_rows=arena.head_rows,
                 num_cu=self.num_cu,
             )
             a = self.prep.arena
+            # a non-default dispatch geometry in the fused kernel's name (its JIT key does not see GEMM1's arena)
+            self._disp_tag = "" if a.heads == _HEAD_ROWS else f"_dg{'x'.join(map(str, a.heads)) or 0}"
             self.window = from_gpu_ptr(self.prep.mem.ptr, (2 * a.n_rows, a.row_bytes), torch.uint8)
             self.tables = _stage1_tables(world, self.max_tok, topk, epr, inter, self.device)
 
@@ -767,7 +767,7 @@ class MegaMoeOp:
 
     @staticmethod
     def window_bytes_for(world_size: int, *, experts: int, topk: int, hidden: int, m_max: int,
-                         send_slack: float = 4.0, _head_rows: int | None = None, small: int | None = None,
+                         send_slack: float = 4.0, _head_rows: int | tuple | None = None, small: int | None = None,
                          shared_inter: int | None = None, comb_rows: str | None = None) -> int:
         """Bytes of the windows the constructor allocates. To size the communicator, use
         :meth:`vmm_bytes_for`, which adds the device communicators' resources. ``small`` as the constructor's; auto
@@ -779,8 +779,7 @@ class MegaMoeOp:
         epr = experts // world_size
         b16 = _comb_rows_arg(comb_rows) == "bf16"
         max_tok = _pass_tok(world_size, max(16, m_max), hidden, topk, epr, b16=b16)
-        head = _default_head_rows(max_tok) if _head_rows is None else int(_head_rows)
-        a = _stage1_arena(world_size, max_tok, hidden, topk, epr, head)
+        a = _stage1_arena(world_size, max_tok, hidden, topk, epr, _head_rows)
         lay, off_comb = _stage2_layout(world_size, max_tok, topk, hidden, send_slack, b16)
         cap = small_window_cap(_small_arg(small), m_max=m_max, world=world_size, epr=epr, hidden=hidden, topk=topk)
         sw = small_window_bytes(cap, world=world_size, epr=epr, topk=topk, hidden=hidden)
@@ -788,7 +787,7 @@ class MegaMoeOp:
 
     @staticmethod
     def vmm_bytes_for(world_size: int, *, experts: int, topk: int, hidden: int, m_max: int,
-                      send_slack: float = 4.0, _head_rows: int | None = None, small: int | None = None,
+                      send_slack: float = 4.0, _head_rows: int | tuple | None = None, small: int | None = None,
                       shared_inter: int | None = None, comb_rows: str | None = None) -> int:
         """The ``per_rank_vmm`` for ``Communicator.init`` that one instance needs: its windows
         (:meth:`window_bytes_for`) plus its device communicators' resource windows (two) and the rounding
@@ -854,7 +853,7 @@ class MegaMoeOp:
 
     def _no_plan_for(self, tokens: int) -> bool:
         """Fixed-cost bit 4 (and 128, GEMM1 tiles published at once, by the same rule): the prepare without its counting sort (no B1, no ``need``) for a call whose runs
-        are one put (``tokens <= _CHUNK_ROWS``): the scheduler then waits for a source's whole run."""
+        are short (``tokens <= _CHUNK_ROWS``): the scheduler then waits for a source's whole run."""
         return bool(self._fx & 4) and tokens <= _CHUNK_ROWS
 
     def _gemm1_args(self, x, ids, wts, w: MegaMoeWeights, kw):
@@ -964,7 +963,7 @@ class MegaMoeOp:
             + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}")
             + (f"_ew{early}" if early else "") + (f"f{efrac}" if efrac else "") + ("_rcp" if self.act == "silu" else "")
             + ("_cb16" if self._b16 else "")
-            + (f"_ct{ct}" if ct != _CHUNK_TILES else "") + ("_cl" if ldc else ""),
+            + (f"_ct{ct}" if ct != _CHUNK_TILES else "") + ("_cl" if ldc else "") + self._disp_tag,
         )
         b = self._builds[key] = _Build(launch, kw)
         return b

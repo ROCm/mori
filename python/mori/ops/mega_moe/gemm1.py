@@ -78,6 +78,7 @@ from .dispatch import (
     SCH_XLISTS,
     SCH_XTAIL,
     Arena,
+    landed_addr,
     layout_lds_words,
     layout_phase,
     make_prepare_phase,
@@ -259,7 +260,7 @@ def compile_gemm1_sdma(
       for every source's route flag, does the one acquire, and ends in a rendezvous that
       releases the tables it wrote; only then is ``num_valid`` read to size the tile loop;
     * then, before each tile, a workgroup waits for the chunks of every peer's run that the
-      tile's expert needs (``need``, and the SDMA signal counters, which count from
+      tile's expert needs (``need``, and the ready words, running chunk totals that count from
       ``sig_base``). A tile whose chunks have landed starts at once, so the GEMM runs while
       later chunks are in flight. There is no fence per tile: see the comment there.
 
@@ -272,12 +273,12 @@ def compile_gemm1_sdma(
     The prepare's LDS (plan + quant store swizzle) is lent out of the pool.
 
     ``ready_first`` (with ``gate_arena``): no per-tile SDMA gate. One wave of the comm
-    workgroup is a TILE SCHEDULER (``scheduler_phase``): it watches the SDMA signal levels and
+    workgroup is a TILE SCHEDULER (``scheduler_phase``): it watches the ready words and
     appends m-tiles to a ready queue (``Stage1SdmaPrepare.sched``) in the order they become
     ready. A worker takes a ticket (``atomic_add`` on ``head``), q = ticket // n_tiles, waits
     for ``rq_tail > q`` (one lane, ``s_sleep``), reads ``rq[q]`` = the m-tile and runs its
     (n_tile = ticket % n_tiles) work item. It exits when its ticket is past the last m-tile.
-    No worker reads a signal or ``need``. ``arm`` must zero ``sched`` (``sched=True``).
+    No worker reads a ready word or ``need``. ``arm`` must zero ``sched`` (``sched=True``).
 
     ``no_plan`` (the prepare's): no ``need`` exists, so a tile (or the scheduler) waits for ALL
     of every source's chunks of this call (``expected``).
@@ -783,9 +784,7 @@ def compile_gemm1_sdma(
                     if const_expr(no_plan):
                         # the prepare wrote no ``need`` (no counting sort): an expert's rows can be
                         # anywhere in a source's run, so wait for all of its chunks of this call
-                        comm_ops.spin_until_signal_i32(
-                            fx.Int64(cco.DevComm(arg_dev_comm).sdma().signal_slot(tid, 0)), expected[tid]
-                        )
+                        comm_ops.spin_until_ge_i32_system(landed_addr(arg_win, tid, gate_arena), expected[tid])
                     else:
                         need = fx.Int32(
                             comm_ops.load_i32_global_system(
@@ -793,9 +792,7 @@ def compile_gemm1_sdma(
                                 + fx.Int64(tid * fx.Int32(gate_epr) + e_local) * fx.Int64(4),
                             )
                         )
-                        comm_ops.spin_until_signal_i32(
-                            fx.Int64(cco.DevComm(arg_dev_comm).sdma().signal_slot(tid, 0)), sig_base[tid] + need
-                        )
+                        comm_ops.spin_until_ge_i32_system(landed_addr(arg_win, tid, gate_arena), sig_base[tid] + need)
                 fx.barrier()
                 stamp(trace_buf, slot0 + fx.Int32(1))
                 stamp_mt(trace_buf, slot0 + fx.Int32(3))
@@ -920,9 +917,22 @@ def compile_gemm1_sdma(
                     # here): ``trace[8 + peer]``. Not with ``ready_first``: this wait would hold
                     # the scheduler wave (wave 0) until EVERY chunk has landed.
                     if (tid < fx.Int32(gate_npes)) & (tid != fx.Int32(gate_rank)):
-                        comm_ops.spin_until_signal_i32(
-                            fx.Int64(cco.DevComm(arg_dev_comm).sdma().signal_slot(tid, 0)), expected[tid])
+                        comm_ops.spin_until_ge_i32_system(landed_addr(arg_win, tid, gate_arena), expected[tid])
                         stamp_at(trace_buf, fx.Int32(8) + tid)
+                if const_expr(trace and ready_first):
+                    # trace: chunk c of source ``wave`` landed at ``trace[256 + 64 * wave + min(c, 62)]``, the last at 63
+                    w_ = tid // fx.Int32(64)
+                    if (w_ < fx.Int32(gate_npes)) & (w_ != fx.Int32(gate_rank)) & (tid % fx.Int32(64) == fx.Int32(0)):
+                        comm_ops.spin_until_ge_i32_agent(
+                            fx.Int64(arg_sched) + fx.Int64(SCH_LDONE * 4), fx.Int32(num_cu - 1))
+                        sb_ = fx.Int32(comm_ops.load_i32_global_system(fx.Int64(arg_sig_base) + fx.Int64(w_) * fx.Int64(4)))
+                        n_c = fx.Int32(comm_ops.load_i32_global_system(
+                            fx.Int64(arg_expected) + fx.Int64(w_) * fx.Int64(4))) - sb_
+                        for c in range(fx.Int32(1), n_c + fx.Int32(1), fx.Int32(1)):
+                            c = fx.Int32(c)
+                            comm_ops.spin_until_ge_i32_system(landed_addr(arg_win, w_, gate_arena), sb_ + c, sleep=False)
+                            ci = (c == n_c).select(fx.Int32(63), (c < fx.Int32(62)).select(c, fx.Int32(62)))
+                            stamp_at(trace_buf, fx.Int32(256) + w_ * fx.Int32(64) + ci)
                 if const_expr(ready_first):
                     # wave ``rank`` of the comm workgroup is the tile scheduler: it serves no peer, so it
                     # posts no rest chunks above and starts as soon as the layout is done. Its tile table
@@ -951,7 +961,7 @@ def compile_gemm1_sdma(
                 # the front of the workers IS the layout: it waits for the route flags and does
                 # the one acquire, and its last rendezvous releases the tables the tiles below
                 # read from other workgroups (and, ready_first, tells the scheduler). A tile does
-                # no cache invalidation after it has seen its chunks land (the SDMA signal is a
+                # no cache invalidation after it has seen its chunks land (the ready word is a
                 # relaxed load): SDMA writes memory without touching this GPU's L2, lines of
                 # earlier calls are gone by now, and a line of this call is only read after its
                 # chunk has landed, because a chunk starts on a 128 B line (``Arena.check``).
