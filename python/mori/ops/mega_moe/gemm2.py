@@ -44,16 +44,25 @@ A and B through LDS with cur/next double buffers), grouped by expert and with an
 fp4 B operand. A 256-row tile never straddles experts: each expert's SBM-padded
 segment is split into 256-row tiles, found in-kernel from ``expert_tile_end``.
 
-Epilogue: a wave's 32 columns of an N-half are exactly one fp8 1x32 group, so rows
-are weighted and quantised in registers (group max over 16 lanes x 2 tiles) -- the
-bytes the default Stage2 writes. fp8 rows and e8m0 go to a dedicated LDS stage,
-then two rows per store (lanes 0-31 / 32-63) are written through (sc0|sc1) to
-``S``; a row the plan marked ``OUT_ROW_P2P`` goes to the origin rank's
-``comb_inp[slot]`` instead. Each finished work item counts once per sort tile
-toward its chunk's completion counter.
+With fp8 rows (``w2_a``) the MFMAs take W2 (fp4) as their A operand and the activations
+(fp8) as B, so each 16 x 16 accumulator holds the transposed tile: a lane has one output
+row and 4 consecutive columns (same products, same results as the activation-as-A form).
+bf16 rows keep the activation-as-A MFMAs.
 
-The quant's group max is 4 DPP max steps, its e8m0 takes 3 integer ops and its fp8 pack
-needs no zeroed register.
+Epilogue: a wave's 32 columns of an N-half are one fp8 1x32 group (two with 512-column
+items), so rows are weighted and quantised in registers -- the bytes the default Stage2
+writes. A lane holds 8 values of a row's group and the row's 4 lanes are 16 apart: tiles
+go in pairs, and the pair's 4 groups of a row are reduced over those 4 lanes by
+reduce-scatter (lane ^ 32, then lane ^ 16), so each lane computes one group's e8m0; the
+block scales come back through a per-wave LDS scratch. 4 fp8 bytes go into the LDS stage
+per ds_write_b32 (rows padded by 16 B: bank-conflict free and 16-B aligned), then 16 B a
+lane (4 rows a store, 2 with 512-column items) are written through (sc0|sc1) to ``S``; a
+row the plan marked ``OUT_ROW_P2P`` goes to the origin rank's ``comb_inp[slot]``
+instead. Each finished work item counts once per sort tile toward its chunk's
+completion counter.
+
+Without ``w2_a`` the quant's group max is 4 DPP max steps (or ``epi_lr``'s one pass), its
+e8m0 takes 3 integer ops and its fp8 pack needs no zeroed register.
 
 Persistent: one workgroup per CU; workgroup 0 is the comm workgroup, the others
 walk the (tile, N-block) work items.
@@ -114,7 +123,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 9
+G2_VER = 12
 #: trace stamps per workgroup (int64) and items stamped per workgroup; item k's epilogue steps at
 #: [G2_TR_EPI + 8 k + j] (j: entry, row descriptors + S guard, quant 0, stores 0, quant 1, stores 1,
 #: vmcnt(0) + barrier, atomics)
@@ -331,19 +340,27 @@ class S2RF4G:
 
 
 class MxMfma:
-    """n_tiles_a x n_tiles_b scaled 16x16x128 fp8 x fp4 MFMAs; a scale word's byte is
-    ``k_pack * 2 + tile parity``."""
+    """n_tiles_a x n_tiles_b scaled 16x16x128 MFMAs of fp8 activation tiles and fp4 weight tiles; a scale
+    word's byte is ``k_pack * 2 + tile parity``. ``w_a``: the weight is the instruction's A operand and the
+    activation its B, so an accumulator holds the transposed tile (a lane: one row, 4 columns).
+    """
 
-    def __init__(self, n_tiles_a, n_tiles_b):
+    def __init__(self, n_tiles_a, n_tiles_b, w_a=False):
+        # keyed by (activation opsel, weight opsel)
         self.atoms = {
             (osa, osb): fx.make_mma_atom(
                 fx.rocdl.cdna4.MFMA_Scale(
+                    16, 16, 128, Float4E2M1FN, fx.Float8E4M3FN, opsel_a=osb, opsel_b=osa
+                )
+                if w_a
+                else fx.rocdl.cdna4.MFMA_Scale(
                     16, 16, 128, fx.Float8E4M3FN, Float4E2M1FN, opsel_a=osa, opsel_b=osb
                 )
             )
             for osa in range(4)
             for osb in range(4)
         }
+        self.w_a = w_a
         self.zero_value = fx.full(4, 0.0, fx.Float32)
         self.n_tiles_a = n_tiles_a
         self.n_tiles_b = n_tiles_b
@@ -365,15 +382,27 @@ class MxMfma:
         for i in range_constexpr(self.n_tiles_a):
             for j in range_constexpr(self.n_tiles_b):
                 cf = c_frags[self.idx(i, j)]
-                fx.gemm(
-                    self.atoms[(k_pack * 2 + i % 2, k_pack * 2 + j % 2)],
-                    cf,
-                    a_frags[i],
-                    b_frags[j],
-                    cf,
-                    scale_a=sa[i],
-                    scale_b=sb[j],
-                )
+                atom = self.atoms[(k_pack * 2 + i % 2, k_pack * 2 + j % 2)]
+                if const_expr(self.w_a):
+                    fx.gemm(
+                        atom,
+                        cf,
+                        b_frags[j],
+                        a_frags[i],
+                        cf,
+                        scale_a=sb[j],
+                        scale_b=sa[i],
+                    )
+                else:
+                    fx.gemm(
+                        atom,
+                        cf,
+                        a_frags[i],
+                        b_frags[j],
+                        cf,
+                        scale_a=sa[i],
+                        scale_b=sb[j],
+                    )
         if const_expr(set_prio):
             rocdl.s_setprio(0)
             rocdl.s_barrier()
@@ -603,15 +632,18 @@ def epi_quant_half(
     n_tiles_b=2,
     rh=128,
     lr=False,
+    stg=None,
 ):
-    """Weight and fp8 1x32-quantise one 128-row half in registers; bytes and e8m0 to LDS.
+    """Weight and fp8 1x32-quantise one 128-row half in registers; bytes and e8m0 to LDS (activation-as-A
+    accumulators).
 
     A wave's 32 columns of an N-half are exactly one quant group: per row the group
     max spans the 16 lanes of a lane-quarter and its two 16-column tiles.
 
     Item shape: ``n_tiles_b`` 16-column tiles per wave and N-half (``n_tiles_b // 2`` quant groups), ``rh`` rows
-    per half; the stage holds ``rh`` rows of ``n_tiles_b * 128`` columns. The defaults are the 256x256 item.
-    ``lr`` (``epi_lr``): a 16-row tile's four row scales in one pass (the same bytes).
+    per half; the stage holds ``rh`` rows of ``n_tiles_b * 128`` columns, ``stg`` bytes apart (default: unpadded).
+    The defaults are the 256x256 item. ``lr`` (``epi_lr``): a 16-row tile's four row scales in one pass (the same
+    bytes).
     """
     st_p = lds_typed_ptr(stage_lds, T.i8, align=1)
     sc_p = lds_typed_ptr(scale_lds, T.i8, align=1)
@@ -619,10 +651,11 @@ def epi_quant_half(
     # the lane's part of each address once; the (tile, row, N-half) part is a constant the LDS access takes as
     # its offset (row r = r_lane + 16 ti + i)
     bn = n_tiles_b * 128  # the item's columns
+    stg = bn if stg is None else stg  # the stage's row stride
     npair = n_tiles_b // 2  # quant groups of a wave per N-half
     r_lane = wave_m * (n_tiles_a * 16) + (lane_id // 16) * 4
     w_base = fx.Int32(h_m * rh) + r_lane
-    st_base = r_lane * bn + wave_n * (n_tiles_b * 16) + lane_id % 16
+    st_base = r_lane * stg + wave_n * (n_tiles_b * 16) + lane_id % 16
     # a group's e8m0 is the same in its 16 lanes; lanes 0-7 store N-half 0's, lanes 8-15 N-half 1's (one byte
     # store per row)
     if const_expr(npair == 1):
@@ -682,7 +715,7 @@ def epi_quant_half(
                     rowmax = _dpp_max(_dpp_max(rowmax, 0x124), 0x128)
                     e8m0 = e8m0_of(rowmax)
                     scale_bits = e8m0 << 23
-                    c0 = (ti * 16) * bn + h_n * (bn // 2) + jp * 32
+                    c0 = (ti * 16) * stg + h_n * (bn // 2) + jp * 32
                     for i in range_constexpr(4):
                         block_scale = _dpp_mov(scale_bits, i * 0x55).bitcast(
                             fx.Float32
@@ -696,10 +729,10 @@ def epi_quant_half(
                             0,
                         )
                         word = fx.Vector(pkw).bitcast(fx.Int32)[0]
-                        st_p[st_base + fx.Int32(c0 + i * bn)] = (
+                        st_p[st_base + fx.Int32(c0 + i * stg)] = (
                             word & fx.Int32(0xFF)
                         ).to(fx.Int8)
-                        st_p[st_base + fx.Int32(c0 + i * bn + 16)] = (
+                        st_p[st_base + fx.Int32(c0 + i * stg + 16)] = (
                             (word >> fx.Int32(8)) & fx.Int32(0xFF)
                         ).to(fx.Int8)
                     e8.append(e8m0)
@@ -753,7 +786,7 @@ def epi_quant_half(
                     )
                     word = fx.Vector(pkw).bitcast(fx.Int32)[0]
                     c0 = (
-                        rc * bn + h_n * (bn // 2) + jp * 32
+                        rc * stg + h_n * (bn // 2) + jp * 32
                     )  # the group's first column in the staged row
                     st_p[st_base + fx.Int32(c0)] = (word & fx.Int32(0xFF)).to(fx.Int8)
                     st_p[st_base + fx.Int32(c0 + 16)] = (
@@ -772,6 +805,138 @@ def epi_quant_half(
                     ),
                 )
                 sc_p[sc_base + fx.Int32(rc * (bn // 32))] = e_sel.to(fx.Int8)
+
+
+def epi_quant_wa(
+    frags_n0,
+    frags_n1,
+    *,
+    h_m,
+    wave_m,
+    wave_n,
+    lane_id,
+    mfma_idx,
+    n_tiles_a,
+    n_tiles_b,
+    rh,
+    stg,
+    wts_lds,
+    stage_lds,
+    scale_lds,
+    sw_lds,
+):
+    """``epi_quant_half`` for weight-as-A accumulators (``w2_a``): the same max, e8m0 and bytes.
+
+    Accumulator (ti, j) holds row 16 ti + lane % 16 and columns 16 j + 4 (lane // 16) + 0..3 of the wave's
+    ``16 n_tiles_b`` columns of an N-half, so a lane has 8 values of one row's group (tiles 2 jp, 2 jp + 1) and the
+    row's 4 lanes are 16 apart. Tiles go in pairs: per group pair jp, the pair's 4 groups of a row (g = 2 tt + h_n)
+    are reduced over the row's 4 lanes by reduce-scatter (lane ^ 32 keeps by bit 5, lane ^ 16 by bit 4), so lane
+    q = lane // 16 owns group g = q and computes its e8m0 once; the 4 block scales come back through ``sw_lds``
+    (16 rows x 4 floats per wave and jp). Stage rows are ``stg`` bytes apart (16 mod 256: the 16 rows of one
+    ds_write_b32 fall in different banks).
+    """
+    assert n_tiles_a % 2 == 0, "the quant pairs row tiles"
+    bn = n_tiles_b * 128  # the item's columns
+    npair = n_tiles_b // 2  # quant groups of a wave per N-half
+    st32 = lds_typed_ptr(stage_lds, T.i32, align=4)
+    sc_p = lds_typed_ptr(scale_lds, T.i8, align=1)
+    wt_p = lds_typed_ptr(wts_lds, T.f32)
+    pk_ty = T.vec(2, T.i16)
+    nnan = _ir.Attribute.parse("#arith.fastmath<nnan>")
+    q = lane_id // fx.Int32(16)
+    l16 = lane_id % fx.Int32(16)
+    row_l = wave_m * (n_tiles_a * 16) + l16
+    # the lane's stage word; the (tile, N-half, column tile) part is the ds_write's constant offset
+    st_w = row_l * fx.Int32(stg // 4) + wave_n * fx.Int32(n_tiles_b * 4) + q
+    x32 = (lane_id + fx.Int32(32)) & fx.Int32(63)  # lane ^ 32
+    x16 = lane_id + fx.Int32(16) - ((lane_id & fx.Int32(16)) << 1)  # lane ^ 16
+    hi32 = (lane_id & fx.Int32(32)) != fx.Int32(0)
+    hi16 = (lane_id & fx.Int32(16)) != fx.Int32(0)
+
+    def bperm(v, src_lane):
+        return fx.Int32(
+            rocdl.ds_bpermute(
+                T.i32, src_lane * fx.Int32(4), fx.Int32(v.bitcast(fx.Int32))
+            )
+        ).bitcast(fx.Float32)
+
+    for tp in range_constexpr(n_tiles_a // 2):
+        grp = (2 * tp, 2 * tp + 1)
+        ws = [fx.Float32(wt_p[fx.Int32(h_m * rh + ti * 16) + row_l]) for ti in grp]
+        for jp in range_constexpr(npair):
+            # per-lane max of the pair's 4 groups: max|acc| * |w| == max|acc * w| (rounding is monotonic)
+            am = []
+            for tt, ti in enumerate(grp):
+                aw = fabs_f32(ws[tt])
+                for h_n, frags in ((0, frags_n0), (1, frags_n1)):
+                    a = None
+                    for j in (2 * jp, 2 * jp + 1):
+                        v = Vec(frags[mfma_idx(ti, j)])
+                        for r in range_constexpr(4):
+                            a = (
+                                fabs_f32(v[r])
+                                if a is None
+                                else a.maximumf(fabs_f32(v[r]))
+                            )
+                    am.append(a * aw)
+            # reduce-scatter over the row's 4 lanes: 4 -> 2 -> 1 groups per lane
+            keep = [hi32.select(am[k + 2], am[k]) for k in (0, 1)]
+            send = [hi32.select(am[k], am[k + 2]) for k in (0, 1)]
+            am2 = [
+                fx.Float32(fxa.maxnumf(keep[k], bperm(send[k], x32), fastmath=nnan))
+                for k in (0, 1)
+            ]
+            keep0 = hi16.select(am2[1], am2[0])
+            send0 = hi16.select(am2[0], am2[1])
+            amax = fx.Float32(fxa.maxnumf(keep0, bperm(send0, x16), fastmath=nnan))
+            e8m0 = e8m0_of(amax)
+            # lane q owns group q (tile grp[q >> 1], N-half q & 1): byte h_n bn / 64 + wave_n npair + jp of its row
+            row_o = row_l + fx.Int32(grp[0] * 16) + (q >> fx.Int32(1)) * fx.Int32(16)
+            sc_p[
+                row_o * fx.Int32(bn // 32)
+                + wave_n * fx.Int32(npair)
+                + (q & fx.Int32(1)) * fx.Int32(bn // 64)
+                + fx.Int32(jp)
+            ] = e8m0.to(fx.Int8)
+            sw = sw_lds + fx.Int32(jp * 256)
+            lds_typed_ptr(sw, T.f32)[l16 * fx.Int32(4) + q] = (e8m0 << 23).bitcast(
+                fx.Float32
+            )
+            bsv = Vec(
+                lds_vec_load(
+                    sw,
+                    l16 * fx.Int32(16),
+                    Vec.make_type(4, fx.Float32),
+                    fx.Float32,
+                    align=16,
+                )
+            )
+            for tt, ti in enumerate(grp):
+                for h_n, frags in ((0, frags_n0), (1, frags_n1)):
+                    block_scale = bsv[2 * tt + h_n]
+                    for j in (2 * jp, 2 * jp + 1):
+                        fv = [Vec(frags[mfma_idx(ti, j)])[r] * ws[tt] for r in range(4)]
+                        # the first pack's ``old`` is undef: word 1 is written by the second pack
+                        pk0 = rocdl.cvt_scalef32_pk_fp8_f32(
+                            pk_ty,
+                            _llvm.mlir_undef(pk_ty),
+                            fv[0].ir_value(),
+                            fv[1].ir_value(),
+                            block_scale.ir_value(),
+                            0,
+                        )
+                        pk1 = rocdl.cvt_scalef32_pk_fp8_f32(
+                            pk_ty,
+                            pk0,
+                            fv[2].ir_value(),
+                            fv[3].ir_value(),
+                            block_scale.ir_value(),
+                            1,
+                        )
+                        st32[
+                            st_w
+                            + fx.Int32((ti * 16 * stg + h_n * (bn // 2) + 16 * j) // 4)
+                        ] = fx.Vector(pk1).bitcast(fx.Int32)[0]
 
 
 # --- The kernel ------------------------------------------------------------------------
@@ -812,6 +977,7 @@ def compile_gemm2_8wave_sdma(
     epi_lr: int = 0,
     half_k: int = 0,
     b16_rows: bool = False,
+    w2_a: bool = True,
 ):
     """Build the launcher of the 8-wave GEMM2 + SDMA comm kernel.
 
@@ -845,6 +1011,9 @@ def compile_gemm2_8wave_sdma(
 
     ``b16_rows`` (``comb_rows="bf16"``): each row leaves as bf16, ``bf16(f32(acc) * f32(weight))``, no scales
     (``layout.row_bytes == 2 * N``); the epilogue stages one N-half of a half at a time.
+
+    ``w2_a`` (fp8 rows): the MFMAs take W2 as their A operand and the epilogue quantises row-major
+    (``epi_quant_wa``; ``epi_lr`` applies only without it). The same bytes.
     """
     BLOCK_M, BLOCK_N = int(block_m), int(block_n)  # shadow the module defaults
     assert (
@@ -856,6 +1025,7 @@ def compile_gemm2_8wave_sdma(
     assert npes <= 8, "the comm workgroup has one wave per peer"
     B16 = int(bool(b16_rows))
     assert layout.row_bytes == (2 * N if B16 else N + N // 32)
+    WA = int(bool(w2_a) and not B16)
     plan_free = bool(plan_free)
     TE = npes * experts
     TS = total_segments
@@ -886,17 +1056,20 @@ def compile_gemm2_8wave_sdma(
     B_ROW_BYTES = BLOCK_K // 2  # fp4: one K step of a B row is 64 bytes
     N_LDS_STEPS_B = LDS_BLOCK_N * B_ROW_BYTES // (8 * 1024)  # 16 B per lane, 8 waves
     assert N_LDS_STEPS_B == (1 if BLOCK_N == 256 else 2)
-    # the epilogue's geometry (256x256: 128-row halves of 256 columns, two rows per 512-byte store, 8 e8m0 per row)
+    # the epilogue's geometry (256x256: 128-row halves of 256 columns, four rows per 1 KB store, 8 e8m0 per row)
     EPI_RH = LDS_BLOCK_M  # rows of a half
-    EPI_ROW_LANES = BLOCK_N // 8  # lanes that store one row (8 bytes each)
+    EPI_ROW_LANES = BLOCK_N // 16  # lanes that store one row (16 bytes each)
     EPI_RPS = 64 // EPI_ROW_LANES  # rows per store
     EPI_WAVE_ROWS = EPI_RH // 8  # rows of the half a wave copies
     EPI_STORES = EPI_WAVE_ROWS // EPI_RPS
     EPI_SC = BLOCK_N // 32  # e8m0 bytes of a row in one item
-    assert EPI_RPS in (1, 2) and EPI_STORES == 8 and EPI_SC in (8, 16)
+    # fp8 stage row stride: +16 B keeps the quant's ds_write_b32 conflict free and rows 16-B aligned
+    STG = BLOCK_N + 16
+    assert EPI_RPS in (2, 4) and EPI_STORES == 4 and EPI_SC in (8, 16)
     assert (
         EPI_RH * BLOCK_N == 128 * 256 and EPI_RH * EPI_SC == 128 * 8
     )  # E_stage / E_scale sizes
+    E_STAGE = EPI_RH * (BLOCK_N if B16 else STG)
     # b16_rows: a pass stages one N-half (BLOCK_N bytes a row) of the half's rows; 16 B a lane, B16_RPS rows a store
     B16_ROW_LANES = BLOCK_N // 16
     B16_RPS = 64 // B16_ROW_LANES
@@ -908,6 +1081,8 @@ def compile_gemm2_8wave_sdma(
     A_GRP_ROWS = N_TILES_A * 16  # rows one wave_m owns inside one LDS half
     B_GRP_ROWS = N_TILES_B * 16
     B_K_STEP = 1024  # one 16-row group x 128 K of the a16w4 layout
+    # w2_a: the quant's per-wave block-scale scratch (256 B per group pair) in B_lds_next_1
+    assert not WA or 8 * 256 * (N_TILES_B // 2) <= b_lds_size
     send_nbytes = layout.send_rows * layout.row_bytes
     row_bytes = layout.row_bytes
     gemm_ctas = grid_ctas - 1
@@ -952,7 +1127,7 @@ def compile_gemm2_8wave_sdma(
     # per-expert LDS rows: one word an expert (65-128 experts: lane l holds experts l and 64 + l)
     TW = table_width(experts)
     WIDE = TW > 64
-    epi_bytes = 128 * 256 + 128 * 8 + 3 * 256 * 4 + (5 if G2_HK == 3 else 4) * TW * 4
+    epi_bytes = E_STAGE + 128 * 8 + 3 * 256 * 4 + (5 if G2_HK == 3 else 4) * TW * 4
     assert 4 * (a_lds_size + b_lds_size) + epi_bytes + pf_bytes <= LDS_LIMIT_BYTES
     if plan_free:
         # WG 0 keeps one start-of-expert array per wave in a main-loop buffer it never uses.
@@ -968,7 +1143,7 @@ def compile_gemm2_8wave_sdma(
         f"{f'_w2c{W2_CM}' if W2_CM else ''}"
         f"{'' if (BLOCK_M, BLOCK_N) == (256, 256) else f'_sh{BLOCK_M}x{BLOCK_N}v{G2_SHAPE_VER}'}"
         f"{f'_elr{G2_EPI_LR}' if G2_EPI_LR else ''}{f'_hk{G2_HK}' if G2_HK else ''}"
-        f"{'_cb16' if B16 else ''}"
+        f"{'_cb16' if B16 else ''}{'' if WA or B16 else '_nwa'}"
     )
 
     @fx.struct
@@ -983,8 +1158,8 @@ def compile_gemm2_8wave_sdma(
         B_lds_next_1: fx.Array[fx.Float8E4M3FN, b_lds_size, 16]
         # Epilogue, never aliased with the main loop's buffers.
         E_stage: fx.Array[
-            fx.Float8E4M3FN, 128 * 256, 16
-        ]  # fp8 rows of one 128-row half
+            fx.Float8E4M3FN, E_STAGE, 16
+        ]  # the rows of one half (fp8: STG bytes apart)
         E_scale: fx.Array[fx.Float8E4M3FN, 128 * 8, 16]  # their e8m0, 8 per row
         E_orow: fx.Array[fx.Float8E4M3FN, 256 * 4, 16]  # out_row per tile row
         E_src: fx.Array[fx.Float8E4M3FN, 256 * 4, 16]  # packed srcmap word per tile row
@@ -1382,7 +1557,39 @@ def compile_gemm2_8wave_sdma(
             g_nrm = seg0 + mem.select(gpad, fx.Int32(0)) + pfx_n + j - cum_n
             return (mem & (j < cum_n)).select(g_grp, g_nrm)
 
-        def process_tile(block_m, block_n, tab_lds):
+        def next_ticket():
+            """lever 2: thread 0 takes the next ticket before the item's first loads (the prologue's wait drains
+            it); an opaque address keeps LLVM's atomic optimizer (a readfirstlane that waits at once) off.
+            """
+            nxt_ = fx.Int32(0)
+            if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+                nxt_ = fx.Int32(
+                    comm_ops.atomic_add_agent(
+                        fx.Int64(L2_STATE)
+                        + fx.Int64(l2_off_head(L2_BMX)) * fx.Int64(4)
+                        + fx.Int64(opaque_i32(fx.Int32(0))),
+                        fx.Int32(1),
+                    )
+                )
+            return nxt_
+
+        def ticket_to_lds(tk, nxt_):
+            """lever 2: the next ticket to LDS after the prologue's first wait (not live through the main loop)."""
+            if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+                comm_ops.store_i32_lds(tk, nxt_)
+
+        def row_base_early(row_base, n_valid):
+            """The row descriptors' first (dependent) load, after the item's last vmcnt wait (under the last MFMAs)."""
+            tid_rd = lane_ids()[0]
+            row_rd = tid_rd % fx.Int32(BLOCK_M)
+            in_rd = (row_rd < n_valid) & (tid_rd < fx.Int32(BLOCK_M))
+            return fx.Int32(
+                global_typed_ptr(trb, T.i32)[
+                    (row_base + in_rd.select(row_rd, fx.Int32(0))) // fx.Int32(SBM)
+                ]
+            )
+
+        def process_tile(block_m, block_n, tab_lds, tk=None):
             _, lane_id, wave_id, wave_m, wave_n = lane_ids()
             a_cur0, a_cur1 = lds.A_lds_cur_0, lds.A_lds_cur_1
             a_next0, a_next1 = lds.A_lds_next_0, lds.A_lds_next_1
@@ -1415,7 +1622,7 @@ def compile_gemm2_8wave_sdma(
                     (wave_id + fx.Int32(8 * st_b)) * (16 * (K // 2)) + lane_id * 16
                 )
 
-            mfma = MxMfma(N_TILES_A, N_TILES_B)
+            mfma = MxMfma(N_TILES_A, N_TILES_B, w_a=bool(WA))
             a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id)
             a_g2s1 = a_g2s
             if const_expr(A_SKIP):
@@ -1525,6 +1732,8 @@ def compile_gemm2_8wave_sdma(
                 rocdl.s_barrier()
                 return c
 
+            if const_expr(tk is not None):
+                nxt_ = next_ticket()
             sc_pf = scale_prefetch({}, 0)
             b_g2s.load(b_cur0, B0_gl_offset)
             a_g2s.load(a_cur0, A0_gl_offset)
@@ -1534,6 +1743,8 @@ def compile_gemm2_8wave_sdma(
             if wave_m == 1:
                 rocdl.s_barrier()
             wait_barrier(N_LDS_STEPS_A + N_LDS_STEPS_B)
+            if const_expr(tk is not None):
+                ticket_to_lds(tk, nxt_)
             b_g2s.load(b_next0, B0_gl_offset + B_K_STEP)
             a_g2s.load(a_next0, A0_gl_offset + BLOCK_K)
             b_g2s.load(b_next1, B1_gl_offset + B_K_STEP)
@@ -1612,6 +1823,7 @@ def compile_gemm2_8wave_sdma(
             sb0 = scale_read(sc_pf, k, "b0")
             a0_frag = a_s2r.load(a_cur0)
             wait_barrier(0)
+            trb_v = row_base_early(row_base, n_valid)
             c00_frag = mma(act0, a0_frag, b0_frag, c00_frag, sa0, sb0, k % 2)
             sb1 = scale_read(sc_pf, k, "b1")
             b1_frag = b_s2r.load(b_cur1)
@@ -1661,9 +1873,10 @@ def compile_gemm2_8wave_sdma(
                 n_valid,
                 block_n,
                 mfma.idx,
+                trb_v,
             )
 
-        def process_tile_half(block_m, block_n, tab_lds, tf):
+        def process_tile_half(block_m, block_n, tab_lds, tf, tk=None):
             """``half_k``: the item of a row tile whose valid (HK=3: real) rows are all in
             its first LDS half (``tf`` = its ``tile_find``). Per K step: the three tiles' LDS reads, barrier, c00's
             MFMAs (barrier), the three tiles of step k + 2 into the buffers just read, a wait for step k + 1's tiles
@@ -1695,7 +1908,7 @@ def compile_gemm2_8wave_sdma(
                 gl_off_b.append(
                     (wave_id + fx.Int32(8 * st_b)) * (16 * (K // 2)) + lane_id * 16
                 )
-            mfma = MxMfma(N_TILES_A, N_TILES_B)
+            mfma = MxMfma(N_TILES_A, N_TILES_B, w_a=bool(WA))
             if const_expr(A_SKIP):
                 # ``a_skip`` as in ``process_tile``: a padding row's lane loads from past the end of A's buffer
                 far = fx.Int32(0x7FFFFF00)
@@ -1756,6 +1969,8 @@ def compile_gemm2_8wave_sdma(
             c00_frag = [mfma.zero_value] * N_ACCUMS
             c01_frag = [mfma.zero_value] * N_ACCUMS
             mfma_call = mfma.call
+            if const_expr(tk is not None):
+                nxt_ = next_ticket()
             sc_pf = scale_prefetch({}, 0)
             b_g2s.load(b_cur0, B0_gl_offset)
             a_g2s.load(a_cur0, A0_gl_offset)
@@ -1766,6 +1981,8 @@ def compile_gemm2_8wave_sdma(
             wait_barrier(
                 0
             )  # step 0's tiles (the lagging group's wait pairs with the leading group's next barrier)
+            if const_expr(tk is not None):
+                ticket_to_lds(tk, nxt_)
             b_g2s.load(b_next0, B0_gl_offset + B_K_STEP)
             a_g2s.load(a_next0, A0_gl_offset + BLOCK_K)
             b_g2s.load(b_next1, B1_gl_offset + B_K_STEP)
@@ -1789,6 +2006,7 @@ def compile_gemm2_8wave_sdma(
                     wait_barrier(n_tile_loads)
                 elif const_expr(k + 2 == K_ITERS):
                     wait_barrier(0)  # the last step's tiles, loaded a step ago
+                    trb_v = row_base_early(row_base, n_valid)
                 else:
                     rocdl.s_barrier()
                 c01_frag = mfma_call(
@@ -1807,6 +2025,7 @@ def compile_gemm2_8wave_sdma(
                 n_valid,
                 block_n,
                 mfma.idx,
+                trb_v,
                 half0_only=True,
             )
 
@@ -1919,7 +2138,7 @@ def compile_gemm2_8wave_sdma(
             )
             return row_base, e, valid, half
 
-        def run_item(block_m, block_n, tab_lds):
+        def run_item(block_m, block_n, tab_lds, tk=None):
             """``half_k``: a row tile with no valid (HK=3: no real) row in its second LDS half takes the half item,
             else the full one (every wave of the workgroup finds the same)."""
             lane_o = opaque_i32(fx.thread_idx.x) % fx.Int32(64)
@@ -1935,9 +2154,9 @@ def compile_gemm2_8wave_sdma(
                 one = nv <= fx.Int32(LDS_BLOCK_M)
             kind = one.select(fx.Int32(1), fx.Int32(2))
             if kind == fx.Int32(1):
-                process_tile_half(block_m, block_n, tab_lds, (rb, e, nv))
+                process_tile_half(block_m, block_n, tab_lds, (rb, e, nv), tk=tk)
             if kind == fx.Int32(2):
-                process_tile(block_m, block_n, tab_lds)
+                process_tile(block_m, block_n, tab_lds, tk=tk)
 
         def epi_stamp(j):
             """Trace: the clock at epilogue step ``j`` of item ``tr_box[0]`` (thread 0)."""
@@ -1956,7 +2175,7 @@ def compile_gemm2_8wave_sdma(
                     )
 
         def epilogue(
-            half0, half1, row_base, n_valid, block_n, mfma_idx, half0_only=False
+            half0, half1, row_base, n_valid, block_n, mfma_idx, trb_v, half0_only=False
         ):
             epi_stamp(0)
             tid, lane_id, wave_id, wave_m, wave_n = lane_ids()
@@ -1990,9 +2209,7 @@ def compile_gemm2_8wave_sdma(
             row = tid % fx.Int32(BLOCK_M)
             in_tile = (row < n_valid) & (tid < fx.Int32(BLOCK_M))
             grow = row_base + in_tile.select(row, fx.Int32(0))
-            sm_idx = global_typed_ptr(trb, T.i32)[
-                grow // fx.Int32(SBM)
-            ] + grow % fx.Int32(SBM)
+            sm_idx = trb_v + grow % fx.Int32(SBM)  # trb_v: loaded under the last K step
             if const_expr(plan_free):
                 packed = fx.Int32(global_typed_ptr(stids, T.i32)[sm_idx])
                 weight = fx.Float32(global_typed_ptr(sweights, T.f32)[sm_idx])
@@ -2023,70 +2240,79 @@ def compile_gemm2_8wave_sdma(
                 num_records_bytes=send_nbytes,
             )
             orow_p = lds_typed_ptr(orow_lds, T.i32)
-            if const_expr(EPI_RPS == 2):
-                half = lane_id // fx.Int32(32)
-                col = (lane_id % fx.Int32(32)) * fx.Int32(8)
-                row_lead = (lane_id % fx.Int32(32)) == fx.Int32(0)
-                sc_col = None
-            else:
-                # 512-column items: a store is one row; lanes 0 / 1 store its 16 e8m0 bytes
-                half = fx.Int32(0)
-                col = lane_id * fx.Int32(8)
-                row_lead = lane_id < fx.Int32(EPI_SC // 8)
-                sc_col = row_lead.select(col, fx.Int32(0))
+            # copy-out: EPI_RPS rows a store, EPI_ROW_LANES lanes x 16 B a row; the row's first lane stores its e8m0
+            half = lane_id // fx.Int32(EPI_ROW_LANES)
+            col = (lane_id % fx.Int32(EPI_ROW_LANES)) * fx.Int32(16)
+            row_lead = (lane_id % fx.Int32(EPI_ROW_LANES)) == fx.Int32(0)
 
             def epi_half(h_m):
                 if const_expr(h_m > 0):
                     lds_barrier()
                 frags = half1 if h_m else half0
-                epi_quant_half(
-                    frags[0],
-                    frags[1],
-                    h_m=h_m,
-                    wave_m=wave_m,
-                    wave_n=wave_n,
-                    lane_id=lane_id,
-                    mfma_idx=mfma_idx,
-                    n_tiles_a=N_TILES_A,
-                    wts_lds=wts_lds,
-                    stage_lds=stage_lds,
-                    scale_lds=scale_lds,
-                    **(
-                        {}
-                        if const_expr(BLOCK_N == 256)
-                        else dict(n_tiles_b=N_TILES_B, rh=EPI_RH)
-                    ),
-                    **(dict(lr=True) if const_expr(G2_EPI_LR) else {}),
-                )
+                if const_expr(WA):
+                    epi_quant_wa(
+                        frags[0],
+                        frags[1],
+                        h_m=h_m,
+                        wave_m=wave_m,
+                        wave_n=wave_n,
+                        lane_id=lane_id,
+                        mfma_idx=mfma_idx,
+                        n_tiles_a=N_TILES_A,
+                        n_tiles_b=N_TILES_B,
+                        rh=EPI_RH,
+                        stg=STG,
+                        wts_lds=wts_lds,
+                        stage_lds=stage_lds,
+                        scale_lds=scale_lds,
+                        # B_lds_next_1 is free: reads drained at the epilogue's first barrier, rewritten after publish
+                        sw_lds=lds_addr(lds.B_lds_next_1)
+                        + wave_id * fx.Int32(256 * (N_TILES_B // 2)),
+                    )
+                else:
+                    epi_quant_half(
+                        frags[0],
+                        frags[1],
+                        h_m=h_m,
+                        wave_m=wave_m,
+                        wave_n=wave_n,
+                        lane_id=lane_id,
+                        mfma_idx=mfma_idx,
+                        n_tiles_a=N_TILES_A,
+                        wts_lds=wts_lds,
+                        stage_lds=stage_lds,
+                        scale_lds=scale_lds,
+                        n_tiles_b=N_TILES_B,
+                        rh=EPI_RH,
+                        stg=STG,
+                        **(dict(lr=True) if const_expr(G2_EPI_LR) else {}),
+                    )
                 lds_barrier()
                 epi_stamp(2 + 2 * h_m)
-                # Each wave copies 16 rows of the half, two per store (lanes 0-31 / 32-63); 128x512: 8 rows, one a store
+                # Each wave copies EPI_WAVE_ROWS rows of the half, EPI_RPS a store (lanes EPI_ROW_LANES q ..: row q)
                 for it in range_constexpr(EPI_STORES):
-                    if const_expr(EPI_RPS == 2):
-                        r = wave_id * fx.Int32(16) + fx.Int32(2 * it) + half
-                    else:
-                        r = wave_id * fx.Int32(EPI_WAVE_ROWS) + fx.Int32(it)
+                    r = (
+                        wave_id * fx.Int32(EPI_WAVE_ROWS)
+                        + fx.Int32(EPI_RPS * it)
+                        + half
+                    )
                     o = fx.Int32(orow_p[fx.Int32(h_m * EPI_RH) + r])
                     payload = Vec(
                         lds_vec_load(
                             stage_lds,
-                            r * BLOCK_N + col,
-                            Vec.make_type(2, fx.Int32),
+                            r * STG + col,
+                            Vec.make_type(4, fx.Int32),
                             fx.Int32,
-                            align=8,
+                            align=16,
                         )
                     )
                     scales = Vec(
                         lds_vec_load(
                             scale_lds,
-                            (
-                                r * EPI_SC
-                                if const_expr(sc_col is None)
-                                else r * EPI_SC + sc_col
-                            ),
-                            Vec.make_type(2, fx.Int32),
+                            r * EPI_SC,
+                            Vec.make_type(EPI_SC // 4, fx.Int32),
                             fx.Int32,
-                            align=8,
+                            align=EPI_SC,
                         )
                     )
                     s_pair(
@@ -2101,7 +2327,6 @@ def compile_gemm2_8wave_sdma(
                         col,
                         block_n,
                         send,
-                        sc_col,
                     )
                 epi_stamp(3 + 2 * h_m)
 
@@ -2293,12 +2518,9 @@ def compile_gemm2_8wave_sdma(
             col,
             block_n,
             send,
-            sc_col=None,
         ):
-            """The store pair (rows r, r+1 of the wave's 16, lanes 0-31 / 32-63) into S at its plan places;
-            rows past the end of S straight to the origin rank. ``sc_col`` (item shape,
-            one row per store): the lane's byte offset in the row's e8m0 of this item.
-            """
+            """One store (rows EPI_RPS it .. of the wave's, lane group ``half``: row ``half``) into S at its plan
+            places; rows past the end of S straight to the origin rank."""
             orow_p = lds_typed_ptr(lds_addr(lds.E_orow), T.i32)
             src_p = lds_typed_ptr(lds_addr(lds.E_src), T.i32)
             base = o * fx.Int32(row_bytes)
@@ -2309,15 +2531,9 @@ def compile_gemm2_8wave_sdma(
             buffer_store(
                 payload, send, p_off, cache_modifier=SEND_CM, offset_is_bytes=True
             )
-            if const_expr(sc_col is None):
-                s_off = (ok & row_lead).select(
-                    base + fx.Int32(N) + block_n * fx.Int32(8), fx.Int32(send_nbytes)
-                )
-            else:
-                s_off = (ok & row_lead).select(
-                    base + fx.Int32(N) + block_n * fx.Int32(EPI_SC) + sc_col,
-                    fx.Int32(send_nbytes),
-                )
+            s_off = (ok & row_lead).select(
+                base + fx.Int32(N) + block_n * fx.Int32(EPI_SC), fx.Int32(send_nbytes)
+            )
             buffer_store(
                 scales, send, s_off, cache_modifier=SEND_CM, offset_is_bytes=True
             )
@@ -2339,10 +2555,9 @@ def compile_gemm2_8wave_sdma(
                         row_lead,
                         col,
                         block_n,
-                        sc_col,
                     )
 
-        def direct_row(p, payload, scales, mine, row_lead, col, block_n, sc_col=None):
+        def direct_row(p, payload, scales, mine, row_lead, col, block_n):
             """Store one row's 256 (``BLOCK_N``) columns into ``comb_inp[slot]`` of its origin rank, as
             the default Stage2 does, and point that rank's ``inv[slot]`` at it."""
             t = p & fx.Int32(0x00FFFFFF)
@@ -2375,21 +2590,13 @@ def compile_gemm2_8wave_sdma(
             buffer_store(
                 payload, buf, p_off, cache_modifier=SEND_CM, offset_is_bytes=True
             )
-            if const_expr(sc_col is None):
-                s_off = (mine & row_lead).select(
-                    base + fx.Int32(N) + block_n * fx.Int32(8), fx.Int32(comb_bytes)
-                )
-                inv_lead = row_lead
-            else:
-                s_off = (mine & row_lead).select(
-                    base + fx.Int32(N) + block_n * fx.Int32(EPI_SC) + sc_col,
-                    fx.Int32(comb_bytes),
-                )
-                inv_lead = col == fx.Int32(0)  # one lane writes the row's inv entry
+            s_off = (mine & row_lead).select(
+                base + fx.Int32(N) + block_n * fx.Int32(EPI_SC), fx.Int32(comb_bytes)
+            )
             buffer_store(
                 scales, buf, s_off, cache_modifier=SEND_CM, offset_is_bytes=True
             )
-            if (block_n == fx.Int32(0)) & mine & inv_lead:
+            if (block_n == fx.Int32(0)) & mine & row_lead:
                 comm_ops.store_i32_global_system_monotonic(
                     fx.Int64(w.lsa_ptr(dest_pe, layout.off_inv))
                     + fx.Int64(slot) * fx.Int64(4),
@@ -2984,9 +3191,7 @@ def compile_gemm2_8wave_sdma(
                                     fx.Int32(l2_off_done(L2_BMX)) + t_ // n_blocks,
                                 )
                             comm_ops.store_i32_lds(l2w + fx.Int64(4), t_ // n_blocks)
-                        comm_ops.store_i32_lds(
-                            l2w, l2_add(L2_STATE, l2_off_head(L2_BMX), 1)
-                        )
+                        # the next ticket: the item takes it under its prologue loads
                     fx.barrier()
                     bm_ = fx.Int32(comm_ops.load_i32_lds(l2w + fx.Int64(4)))
                     if const_expr(TRACE_ADDR):
@@ -3015,9 +3220,9 @@ def compile_gemm2_8wave_sdma(
                             ):
                                 hold(HOLD_US)
                     if const_expr(G2_HK):
-                        run_item(bm_, t_ % n_blocks, tab_lds)
+                        run_item(bm_, t_ % n_blocks, tab_lds, tk=l2w)
                     else:
-                        process_tile(bm_, t_ % n_blocks, tab_lds)
+                        process_tile(bm_, t_ % n_blocks, tab_lds, tk=l2w)
                     if const_expr(TRACE_ADDR):
                         if (fx.Int32(fx.thread_idx.x) == fx.Int32(0)) & (
                             kk_ < fx.Int32(G2_TR_ITEMS)
@@ -3137,6 +3342,11 @@ def compile_gemm2_8wave_sdma(
 
     r = set_slp_vectorize_once_used(launch, False)
     BUILT[id(r)] = dict(
-        kernel=kernel, storage=SharedStorage, waves_per_eu=waves_per_eu, grid=grid_ctas
+        kernel=kernel,
+        storage=SharedStorage,
+        waves_per_eu=waves_per_eu,
+        grid=grid_ctas,
+        name=kname,
+        ver=G2_VER,
     )
     return r

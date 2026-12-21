@@ -241,6 +241,8 @@ def compile_fused(
         bool(end_stamp)
     )  # trace builds: [5] = combine end, without the landing wait
     FX_TAG = str(fx_tag)  # fx_bits: the phases' switches, in the name and the JIT key
+    # the GEMM2 body is part of this kernel: its build (name, with the version of its helpers) in the name and key
+    G2_NAME, G2V = str(g2["name"]), int(g2["ver"])
     SW = STAMP_W_LAND if (LAND_ON or END_ON) else STAMP_W
     k1, k2 = g1["kernel"], g2["kernel"]
     assert g1["threads"] == 512 and g1["num_cu"] == num_cu and g2["grid"] == num_cu
@@ -273,7 +275,7 @@ def compile_fused(
     FusedLds = fx.union(FusedLds)
 
     # fmt: off
-    @flyc.kernel(name=f"mega_moe_fused_c{num_cu}" + ("_nohandoffb" if skip_handoff_b else "") + ("_land" if land else "")
+    @flyc.kernel(name=f"mega_moe_fused_c{num_cu}_g2v{G2V}" + ("_nohandoffb" if skip_handoff_b else "") + ("_land" if land else "")
                       + ("_s1only" if S1_ONLY else "") + ("_es" if END_ON else "") + FX_TAG
                       + ("" if rank is None else f"_r{rank}"),  # one dump per rank
                  known_block_size=[512, 1, 1])
@@ -297,6 +299,7 @@ def compile_fused(
         _ = S1_ONLY
         _ = END_ON
         _ = FX_TAG
+        _ = G2_NAME
         _ = L2_WORDS
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
