@@ -184,7 +184,7 @@ A2aGemmOp(comm, *, n, k, m_max, mode="fused", chunks=None, wait=None, acquire=No
 | `wait` | `str` or `None` | `None` | How a tile waits in `"fused"`: `"segment"` (each wave, before its first load of a remote segment) or `"tile"` (once per tile, for every source, before the tile starts). `None` picks per M with `default_wait` in fp8, and `"tile"` (`BF16_WAIT`) in bf16. No effect in `"split"`. |
 | `acquire` | `str` or `None` | `None` | What a tile does after a band has landed, in `"fused"`. `"inv"`: an acquire fence that invalidates the caches. `"none"`: nothing, which is correct only on an uncached window. `None` takes `"none"` when the operator's window is uncached, cco's default, and `"inv"` when it is cached (`CCO_UNCACHED_WINDOW=0`, or a HIP runtime before 7.14), where `"fused"` refuses `"none"`. `"split"` has no band waits and takes either. The README's fp8 tables use `"none"`, its 8-wave bf16 table `"inv"`. |
 | `quant` | `str` | `"ptpc"` | The GEMM's operands: `"ptpc"` (`float8_e4m3fn` with per-token and per-channel scales) or `"bf16"` (`bfloat16`, no scales). |
-| `waves` | `int` | `8` | The GEMM's waves per block. `4`, with `quant="bf16"` only: a 4-wave mainloop on the same 256x256 tile, walk and bands, which returns the same bytes faster ([section 8](#8-choosing-settings)). It waits per tile only: `wait` must be `None` or `"tile"`. |
+| `waves` | `int` | `8` | The GEMM's waves per block. `4`, with `quant="bf16"` only: a 4-wave mainloop on the same 256x256 tile, walk and bands, which returns the same bytes faster ([section 8](#8-choosing-settings)). Its fused mode waits per tile only: there `wait` must be `None` or `"tile"`, and `"split"` takes either. B's offsets are 32-bit: `n * k` must be below 2^31. |
 
 The constructor is collective: call it on every rank with the same arguments.
 It checks its arguments before allocating, then allocates and zeroes the
@@ -334,8 +334,9 @@ fails releases the window before it raises.
 | Window span | `2 * m_max * K` below 2 GiB | `ValueError`: send+recv span ... bytes; the A buffer descriptor takes 32-bit offsets |
 | Per-rank VMM | holds the window | `RuntimeError`: ccoMemAlloc failed, with "slot exhausted ... Increase perRankVmmSize" in the log |
 | `mode`, `wait`, `acquire`, `waves` | the values in [section 4](#4-constructor) | `ValueError`: ... is not one of ... |
-| `acquire="none"` | an uncached window | `ValueError`: acquire='none' needs an uncached window, and this one is cached |
-| `waves=4` | `quant="bf16"`, and `wait` `None` or `"tile"` | `ValueError`: waves=4 is the bf16 GEMM's; quant=... runs 8 waves, or waves=4 waits per tile only |
+| `acquire="none"` with `mode="fused"` | an uncached window (`"split"` takes it on either) | `ValueError`: acquire='none' needs an uncached window, and cco's is cached (CCO_UNCACHED_WINDOW=0, or a HIP runtime before 7.14): pass acquire='inv' or leave it None |
+| `waves=4` | `quant="bf16"`; with `mode="fused"`, `wait` `None` or `"tile"` | `ValueError`: waves=4 is the bf16 GEMM's; quant=... runs 8 waves, or waves=4's fused mode waits per tile only |
+| `waves=4`, B's size | `n * k` below 2^31 | `ValueError`: waves=4 addresses B with 32-bit offsets: n*k=... elements must be below 2^31 |
 | `chunks` | `None` or 1 to 16 | `ValueError`: chunks must be in [1, 16] |
 | `a` shape | 2-D `[P*M, K/P]` | `ValueError`: a must be [world*M, K/P] |
 | M per call | multiple of 256 (fp8) or 128 (bf16), at most `m_max` | `ValueError`: M must be a multiple of 256 (128); use padded_m(), or M exceeds the window's m_max |

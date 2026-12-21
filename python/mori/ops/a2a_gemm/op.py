@@ -208,9 +208,10 @@ class A2aGemmOp:
         is the one it took.
 
         ``waves=4`` takes the bf16 GEMM's 4-wave mainloop (``kernels_bf16_4w``):
-        the same tile, walk, bands and bytes as the 8-wave one. It waits per
-        tile only, so it refuses ``wait="segment"``, and its B offsets are
-        32-bit, so ``n * k`` must stay below 2^31. fp8 runs 8 waves only."""
+        the same tile, walk, bands and bytes as the 8-wave one. Its fused mode
+        waits per tile only, so it refuses ``wait="segment"`` (split mode has
+        no band waits and takes either), and its B offsets are 32-bit, so
+        ``n * k`` must stay below 2^31. fp8 runs 8 waves only."""
         self._closed = True  # a failed constructor leaves close() a no-op
         self.mem = self.win = self.dev_comm = None
         self._cache: dict[int, _Plan] = {}
@@ -227,9 +228,10 @@ class A2aGemmOp:
             raise ValueError(f"mode={mode!r} is not one of {MODES}")
         if wait is not None and wait not in WAIT_MODES:
             raise ValueError(f"wait={wait!r} is not one of {WAIT_MODES}")
-        if waves == 4 and wait not in (None, "tile"):
+        if waves == 4 and mode == "fused" and wait not in (None, "tile"):
             raise ValueError(
-                f"waves=4 waits per tile only; wait={wait!r} is the 8-wave GEMM's"
+                f"waves=4's fused mode waits per tile only; wait={wait!r} is the "
+                f"8-wave GEMM's"
             )
         if acquire is not None and acquire not in ACQUIRE_MODES:
             raise ValueError(f"acquire={acquire!r} is not one of {ACQUIRE_MODES}")
@@ -239,8 +241,10 @@ class A2aGemmOp:
             raise ValueError(f"m_max must be >= 1, got {m_max}")
         if n % BLOCK_N:
             raise ValueError(f"n={n} must be a multiple of {BLOCK_N}")
-        # The 4-wave GEMM's B offsets and buffer size are 32-bit. A's are
-        # bounded by the config's own check (operand_bytes below 2 GiB).
+        # The 4-wave GEMM's B offsets and buffer size are 32-bit. Its compile
+        # refuses such a B too, but only at the first call, after the window is
+        # allocated. A's are bounded by the config's own check (operand_bytes
+        # below 2 GiB).
         if waves == 4 and n * k >= 1 << 31:
             raise ValueError(
                 f"waves=4 addresses B with 32-bit offsets: n*k={n * k} elements "

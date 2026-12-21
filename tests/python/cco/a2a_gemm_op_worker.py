@@ -173,6 +173,21 @@ def case_reject(comm, n, k):
         except (ValueError, RuntimeError) as e:
             return f"rejected: {type(e).__name__}"
 
+    def computes(**kw):
+        """Built, and a call at ``m_max`` returns the reference."""
+        kw = {"n": n, "k": k, "m_max": 256, **kw}
+        m = kw["m_max"]
+        quant = kw.get("quant", "ptpc")
+        x = _Inputs(comm.rank, comm.nranks, kw["n"], kw["k"], quant)
+        try:
+            with A2aGemmOp(comm, **kw) as op:
+                c = op(x.a(m, 30), x.b_pre, *x.scales(m, 30))
+                torch.cuda.synchronize()
+                rel = x.rel(c, m, 30)
+        except (ValueError, RuntimeError) as e:
+            return f"rejected: {type(e).__name__}"
+        return "computes" if rel < TOL else f"wrong: rel {rel:.3g}"
+
     return {
         "ok_args": verdict(),
         "k_not_whole_steps": verdict(k=k + 64),
@@ -183,12 +198,16 @@ def case_reject(comm, n, k):
         "bf16_ok": verdict(quant="bf16", k=k + 64 * 8, m_max=384),
         "bf16_k_not_whole_steps": verdict(quant="bf16", k=k + 32 * 8),
         "bad_quant": verdict(quant="fp16"),
-        # waves=4 is the bf16 GEMM's, waits per tile only, and 4 and 8 are the
-        # only counts.
+        # waves=4 is the bf16 GEMM's, its fused mode waits per tile only, and 4
+        # and 8 are the only counts.
         "bf16_waves4": verdict(quant="bf16", k=k + 64 * 8, m_max=384, waves=4),
         "ptpc_waves4": verdict(waves=4),
         "bf16_waves6": verdict(quant="bf16", waves=6),
         "bf16_waves4_segment": verdict(quant="bf16", waves=4, wait="segment"),
+        # Split mode has no band waits, so on 4 waves too it takes either wait.
+        "bf16_waves4_split_segment": computes(
+            quant="bf16", waves=4, mode="split", wait="segment"
+        ),
         # Its B offsets are 32-bit: a B of 2^31 elements is refused before
         # anything is allocated (K in whole 64-wide steps per source at P<=8).
         "bf16_waves4_big_b": verdict(

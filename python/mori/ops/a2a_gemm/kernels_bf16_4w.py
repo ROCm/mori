@@ -159,8 +159,9 @@ def compile_bf16_a2a_gemm_4w(
     """``compile_bf16_a2a_gemm`` on four waves: the same arguments, less
     ``waves_per_eu`` and ``wait_policy``, and the same launch,
     ``launch(A, B_T, C, dev_comm, win, stream=...)``. The tile is 256x256
-    only (``cfg.block_m`` and ``BLOCK_N``), and the fused path waits per tile
-    (``wait`` in ``WAIT_MODES_4W``; ``fuse=False`` ignores it).
+    only (``cfg.block_m`` and ``BLOCK_N``), the fused path waits per tile
+    (``wait`` in ``WAIT_MODES_4W``; ``fuse=False`` ignores it), and B's row
+    offsets and size are 32-bit (``N * cfg.k`` below 2^31).
     """
     cfg.validate()
     if cfg.elem_bytes != BF16_BYTES:
@@ -175,6 +176,12 @@ def compile_bf16_a2a_gemm_4w(
         )
     if N % TILE:
         raise ValueError(f"N={N} must be a multiple of {TILE}")
+    # B's row offsets (col0 * K) are i32, and its descriptor's size is 32-bit.
+    if N * cfg.k >= 1 << 31:
+        raise ValueError(
+            f"the 4-wave GEMM addresses B with 32-bit offsets: N*K={N * cfg.k} "
+            f"elements must be below 2^31"
+        )
     if fuse and wait not in WAIT_MODES_4W:
         raise ValueError(
             f"the 4-wave GEMM waits per tile: wait must be one of {WAIT_MODES_4W}, "

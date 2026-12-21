@@ -189,8 +189,8 @@ def test_the_bf16_defaults_import_from_the_package():
 
 
 def test_the_4_wave_bf16_gemm_refuses_what_it_cannot_run():
-    """256x256 tiles of bf16 and per-tile waits only, refused before anything
-    compiles. No GPU."""
+    """256x256 tiles of bf16, per-tile waits and a B under 2^31 elements only,
+    refused before anything compiles. No GPU."""
     pytest.importorskip("flydsl")
     from mori.ops.a2a_gemm import compile_bf16_a2a_gemm_4w
 
@@ -201,6 +201,7 @@ def test_the_4_wave_bf16_gemm_refuses_what_it_cannot_run():
         (A2aGemmConfig(**shape, block_m=128, elem_bytes=BF16_BYTES), {}),
         (ok, dict(BLOCK_N=128)),
         (ok, dict(N=1024 + 128)),
+        (ok, dict(N=(1 << 31) // ok.k)),  # B's offsets are 32-bit
         (ok, dict(wait="segment")),
         (ok, dict(acquire="wb")),
         (ok, dict(self_from_send=False)),

@@ -332,9 +332,9 @@ MFMAs run in the 8-wave kernel's order and the two return the same bytes
 source). Where K tile `k` lies, which source's segment and which step of it,
 is the `soffset` of the tile's copies: a constant in the unrolled tiles, and
 in the loop over pairs of tiles a token the loop carries and steps with adds
-and selects between its MFMAs (below). It waits per tile only; a gate before
-each remote segment would sit inside that loop, and `segment` does not pay
-here anyway (above). 8 stays the default.
+and selects between its MFMAs (below). Its fused path waits per tile only; a
+gate before each remote segment would sit inside that loop, and `segment` does
+not pay here anyway (above). 8 stays the default.
 
 Measured at MiniMax-H3's o-projection (N 5376, K 7168, P=8) at its real rows,
 on one node of 8x MI355X (bare metal; torch 2.11.0+rocm10.0.0, FlyDSL 0.5.5;

@@ -157,7 +157,9 @@ def test_back_to_back_with_a_late_rank(mode, quant, waves, cases):
 @requires_world
 def test_constructor_refuses_what_the_kernel_cannot_express():
     """K and N the kernels cannot tile, an unknown mode or quant, and waves=4
-    anywhere but quant="bf16" with its per-tile wait."""
+    anywhere but quant="bf16", in fused mode with any wait but its per-tile
+    one, or with a B of 2^31 elements. Split mode on 4 waves takes either
+    wait, and computes."""
     for r in _run("--case", "reject"):
         assert r["ok_args"] == "accepted", r
         assert r["k_not_whole_steps"].startswith("rejected: ValueError"), r
@@ -170,6 +172,7 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
         assert r["ptpc_waves4"].startswith("rejected: ValueError"), r
         assert r["bf16_waves6"].startswith("rejected: ValueError"), r
         assert r["bf16_waves4_segment"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves4_split_segment"] == "computes", r
         assert r["bf16_waves4_big_b"].startswith("rejected: ValueError"), r
 
 
