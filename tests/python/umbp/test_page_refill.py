@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Optional ROCm graph checks for the mapped DRAM transport."""
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -9,7 +10,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 
 @pytest.mark.parametrize(("tile", "fused"), [(4, True), (4, False), (16, False)])
 def test_view_replay(tile, fused):
-    from mori.umbp_sparse.page_refill import MappedPages
+    from mori.umbp_sparse.page_refill import MappedPages, open_refill
 
     # Model the engine's block-major interleaved layer views.
     src = torch.randint(256, (8, 3, 64, 256), device="cuda", dtype=torch.uint8)
@@ -22,8 +23,14 @@ def test_view_replay(tile, fused):
     with pytest.raises(ValueError):
         limited.issue(out, pairs, count, error, None)
     limited.close()
-    t = MappedPages(src, tile_kib=tile, max_ctas=2, max_requests=2)
-    t.fused_check = fused
+    t = open_refill(
+        src,
+        backend="dram",
+        rank=0,
+        layer=1,
+        max_requests=2,
+        options={"tile_kib": tile, "max_ctas": 2, "fused_check": fused},
+    )
 
     def enqueue():
         ticket = t.issue(out, pairs, count, error, None)
@@ -48,12 +55,51 @@ def test_view_replay(tile, fused):
     out.zero_()
     graph.replay()
     assert not out.any().item()
-    count.fill_(3)
-    graph.replay()
-    assert error.item() != 0 and not out.any().item()
-    count.fill_(1)
-    pairs[0, 0].fill_(8)
+    for n, page, slot in (
+        (3, 2, 1),
+        (-1, 2, 1),
+        (1, 8, 1),
+        (1, 0, 1),
+        (1, 2, 0),
+        (1, 2, 5),
+    ):
+        count.fill_(n)
+        pairs[0, 0].fill_(page)
+        pairs[0, 1].fill_(slot)
+        error.zero_()
+        graph.replay()
+        assert error.item() != 0 and not out.any().item()
+
+    # A fused copy may write some valid tiles before a later fault. The
+    # caller must discard the entire step and never consume such a result.
+    count.fill_(2)
     error.zero_()
     graph.replay()
-    assert error.item() != 0 and not out.any().item()
+    assert error.item() != 0
+    if not fused:
+        assert not out.any().item()
+    del graph
     t.close()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+def test_source_device_and_ticket_lifetime():
+    from mori.umbp_sparse.page_refill import MappedPages
+
+    src = torch.ones(3, 64, 256, device="cuda:1", dtype=torch.uint8)
+    out = torch.zeros_like(src)
+    pairs = torch.tensor([[1, 2]], dtype=torch.int32, device=src.device)
+    count = torch.ones(1, device=src.device, dtype=torch.int32)
+    error = torch.zeros_like(count)
+    pages = MappedPages(src)
+    with torch.cuda.device(0):
+        ticket = pages.issue(out, pairs, count, error, None)
+        with pytest.raises(RuntimeError, match="finish"):
+            pages.close()
+        pages.finish(ticket)
+        assert torch.cuda.current_device() == 0
+    assert error.item() == 0
+    assert torch.equal(out[2], src[1])
+    pages.close()
+    with pytest.raises(ValueError):
+        pages.issue(out, pairs, count, error, None)

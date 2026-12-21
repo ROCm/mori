@@ -8,7 +8,7 @@ and fills exactly the selected slots. The reference integration runs eagerly.
 
 ## Choosing a refill path
 
-Both entry points use the same backend factory. The engine supplies logical
+`SparseRefill` and `SparseKV` share a backend factory. The engine supplies logical
 selections, owns the destination and orders attention after the read.
 
 * Use `SparseRefill` when the engine already maintains a live host pool.
@@ -80,6 +80,56 @@ uses pinned CPU memory and Triton. Unsupported backends raise an error.
 4. Drain the streams and destroy the graphs before `window.close()`.
    Fixed windows reserve storage for all history slots. This experiment
    does not measure a reduction in device memory.
+
+## Graph refill from an engine-managed DRAM pool
+
+An engine that already registered its backing pages can bypass publication.
+Use the optional `mori.umbp_sparse.page_refill` module on a ROCm worker
+with Triton. Importing the base sparse APIs does not import this module.
+The engine owns replacement, page generations, tail refresh and stream
+ordering. This path does not register a second store or allocate an HBM
+history pool.
+
+```python
+from mori.umbp_sparse.page_refill import MappedPages
+
+# Once per worker and source view, before capture
+pages = MappedPages(source, max_requests=capacity, tile_kib=4, max_ctas=32)
+
+# In the producer stream during graph capture
+ticket = pages.issue(out, pairs, count, error, versions=None)
+pages.finish(ticket)
+ready.record()
+```
+
+* Supply GPU-visible source pages and contiguous uint8 output with trailing
+  shape `[64, 256]`. The source may interleave layers. Page 0 and slot 0
+  are reserved. Keep the registered source, its owner, the output and the
+  work buffers live and disjoint until all graph replays have drained.
+* The int32 `pairs[capacity, 2]` array gives source page and destination
+  slot. Use each destination at most once. The int32 device scalars
+  `count` and `error` hold the active length and sticky error flags.
+  Start a fresh run with zero error. Reject the whole step on error,
+  including partial writes. Resolve ownership and generation before issue.
+* `finish` consumes one host ticket. Record a device event on the issuing
+  stream and have other streams wait on the event before consuming bytes.
+  Call `pages.close()` after the final graph drain. A 4 KiB copy tile
+  splits a 16 KiB transfer into four units without changing cache identity.
+  With the default 16 KiB tile the kernel copies a whole page.
+  Set `fused_check=True` on the 4 KiB path to validate during the copy.
+  A failing fused copy may have written other valid tiles before the fault.
+
+### Validation by component
+
+| Scope | Tests under `tests/python/umbp/` |
+| --- | --- |
+| Host rows and recovery | `test_sparse_refill.py` |
+| Sealed objects, dependencies and counters | `test_sparse_kv.py`, `test_sparse_topology.py`, `test_sparse_debug.py` |
+| Mapped pages and graph replay | `test_page_refill.py` on a GPU with Triton |
+| Device tiers and direct readers | `test_sparse_refill_device.py`, `test_sparse_refill_mflash.py`, `test_sparse_refill_xio.py` |
+
+Run `bench_sparse_refill.py` separately for timing. Host tests do not
+establish GPU correctness or device latency.
 
 ## One HiSparse decode step
 

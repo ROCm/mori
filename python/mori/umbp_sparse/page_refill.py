@@ -68,16 +68,27 @@ class MappedPages:
     A device fault invalidates the entire step, even after a partial write.
     """
 
-    def __init__(self, source, *, max_ctas=None, tile_kib=16, max_requests=None):
+    def __init__(
+        self,
+        source,
+        *,
+        max_ctas=None,
+        tile_kib=16,
+        max_requests=None,
+        fused_check=False,
+    ):
         if max_ctas is not None and (type(max_ctas) is not int or max_ctas < 1):
             raise ValueError("invalid copy grid")
         if max_requests is not None and (
-            type(max_requests) is not int or not 0 < max_requests <= ((1 << 31) - 1) // 4
+            type(max_requests) is not int
+            or not 0 < max_requests <= ((1 << 31) - 1) // 4
         ):
             raise ValueError("invalid request capacity")
         self.max_requests = max_requests
         self.max_ctas = max_ctas
-        self.fused_check = False
+        if type(fused_check) is not bool or (fused_check and tile_kib != 4):
+            raise ValueError("fused validation requires 4 KiB tiles")
+        self.fused_check = fused_check
         if tile_kib not in (4, 16) or (tile_kib == 4 and max_ctas is None):
             raise ValueError("4 KiB DRAM transfers require a bounded copy grid")
         self.tile_kib = tile_kib
@@ -123,31 +134,35 @@ class MappedPages:
             or tuple(out.shape[1:]) != (64, 256)
         ):
             raise ValueError("invalid or overlapping refill")
-        if not (self.tile_kib == 4 and self.fused_check):
-            _check[(triton.cdiv(len(pairs), 128),)](
-                pairs, size, error, len(self.source), len(out), len(pairs)
-            )
 
     def issue(self, out, pairs, size, error, versions):
         self._validate(out, pairs, size, error)
-        if self.tile_kib == 4:
-            _copy_tiles[(min(4 * len(pairs), self.max_ctas),)](
-                self.source,
-                out,
-                pairs,
-                size,
-                error,
-                self.source.stride(0),
-                len(pairs),
-                len(self.source),
-                len(out),
-                self.fused_check,
-                num_warps=1,
-            )
-        else:
-            _copy[(min(len(pairs), self.max_ctas or len(pairs)),)](
-                self.source, out, pairs, size, error, self.source.stride(0)
-            )
+        # Worker threads can enter with a different current device. Both the
+        # validation and copy must run on the source device's current stream.
+        with torch.cuda.device(self.source.device):
+            if not (self.tile_kib == 4 and self.fused_check):
+                _check[(triton.cdiv(len(pairs), 128),)](
+                    pairs, size, error, len(self.source), len(out), len(pairs)
+                )
+
+            if self.tile_kib == 4:
+                _copy_tiles[(min(4 * len(pairs), self.max_ctas),)](
+                    self.source,
+                    out,
+                    pairs,
+                    size,
+                    error,
+                    self.source.stride(0),
+                    len(pairs),
+                    len(self.source),
+                    len(out),
+                    self.fused_check,
+                    num_warps=1,
+                )
+            else:
+                _copy[(min(len(pairs), self.max_ctas or len(pairs)),)](
+                    self.source, out, pairs, size, error, self.source.stride(0)
+                )
         self.pending = object()
         return self.pending
 
@@ -157,6 +172,7 @@ class MappedPages:
         self.pending = None
 
     def close(self):
+        """Call after draining submissions and destroying all referencing graphs."""
         if self.pending is not None:
             raise RuntimeError("finish before releasing pages")
         self.source = None
@@ -167,6 +183,8 @@ def open_refill(source, *, backend, rank, layer, max_requests, options=None):
     opts = dict(options or {})
     if type(max_requests) is not int or max_requests < 1:
         raise ValueError("invalid request capacity")
+    if "max_requests" in opts:
+        raise ValueError("pass max_requests once, outside options")
     if backend == "dram":
         return MappedPages(source, max_requests=max_requests, **opts)
     raise ValueError("this transport supports mapped DRAM only")
