@@ -81,6 +81,8 @@ def _make_client(*, kv_indexer=None, ssd_dir=None, serve_ssd=False):
     config.dram.capacity_bytes = 4 * 1024 * 1024
     config.ssd.enabled = ssd_dir is not None
     if ssd_dir is not None:
+        # Keep clear() confined to the test directory even if the environment selects SPDK.
+        config.ssd.ssd_backend = "file"
         config.ssd.storage_dir = str(ssd_dir)
         config.ssd.capacity_bytes = 16 * 1024 * 1024
         config.ssd.segment_size_bytes = 4 * 1024 * 1024
