@@ -13,8 +13,9 @@ the return puts leave while GEMM2 still runs.
 
 The operator is example 14 of `mori-harness` (the SDMA MegaMoE layer in one
 launch) made into a library op. Its kernels are examples 13 and 11 of
-`examples/cco/python` with that example's changes. For finite inputs the output
-is bit for bit that of aiter's `MegaMoEV2` (a8w4, fp8 return).
+`examples/cco/python` with that example's changes. The output is that of aiter's
+`MegaMoEV2` (a8w4, fp8 return), except that GEMM1's SiLU uses `v_rcp_f32`
+(1 ulp) in place of the IEEE division, so some fp8 roundings differ.
 
 The package does not depend on aiter, and all communication is cco. The
 helpers the kernels need from aiter (FlyDSL buffer ops, the MegaMoE GEMM1 tile,
@@ -133,13 +134,15 @@ queue.
 - gfx950 only. 2 to 8 ranks in one node (one LSA domain). Measured on 8.
 - At most 64 experts per rank. `topk` up to 16. `hidden` and `inter` must be
   multiples of 256.
-- `m_max` is limited by GEMM1's LDS table at 128-row tiles. The constructor
-  raises `ValueError` beyond that limit. For top-6: flash up to 8192, v4_pro
-  up to 16384.
+- `m_max` is at most 32768. GEMM1's tile scheduler keeps one word per M tile
+  of the receive capacity in the comm workgroup's LDS pool (128 KB at 128-row
+  tiles; that workgroup runs no tile). For top-6 on 8 ranks it fits up to
+  32768 for flash and v4_pro (tested to 16384); the constructor raises
+  `ValueError` where it does not fit.
 - Small calls on a large `m_max` cost more: some per-call work scales with the
-  capacity, and if 64-row tiles of the capacity do not fit GEMM1's LDS table,
-  small calls use 128-row tiles too. Size `m_max` to the largest batch you
-  serve.
+  capacity, and if 64-row tiles of the capacity do not fit the scheduler's
+  table (top-6 on 8 ranks: above 16384), small calls use 128-row tiles too.
+  Size `m_max` to the largest batch you serve.
 - The return is always fp8 1x32. aiter's default returns bf16 below a capacity
   of 1024 tokens per rank. In that range the outputs differ from aiter's
   default by the fp8 rounding of the expert rows (relL2 about 2.7e-2).
@@ -164,6 +167,34 @@ queue.
 - Development switches that read the environment are gone: the land-offset
   skew control.
 
+## Large token counts
+
+Four changes after example 14, for large token counts per rank:
+
+- GEMM1's SiLU is `g * v_rcp_f32(1 + exp2(-g log2 e))`. The IEEE division's
+  fallback path caused VGPR spill reloads (126 -> 23 scratch loads).
+- Prepare: the plan's reservation is the return value of its `hist` atomic
+  (no cursor round). Each quant pass walks only its own tokens, from lists in
+  LDS. The route staging is sorted by destination, with one 16-byte store per
+  route.
+- Layout: wave 0 of each block does the route-flag acquire, then a block
+  barrier. The `hist` rendezvous (B1) has no acquire; `hist` is read with
+  system-scope loads.
+- GEMM1's tile scheduler keeps its table in the comm workgroup's LDS pool, not
+  in its A-scale LDS. flash now fits `m_max` 16384 and 32768 (was 8192), and
+  small calls on `m_max` 8192 and 16384 use 64-row tiles (flash, 128 tokens at
+  `m_max` 8192: 346 -> 317 us).
+
+flash, EP8, `m_max` 8192, one MI355X node. Layer time is the slowest rank's
+median of 30 graph replays, 5 interleaved rounds. The table is for the first
+three changes; with the fourth, these times are within run-to-run noise:
+
+| tokens per rank | before (ms) | after (ms) | change (median of rounds) |
+|---:|---:|---:|---:|
+| 2048 | 0.668 | 0.660 | -10.2 us (-1.5 %), faster in 4 / 5 rounds |
+| 4096 | 1.079 | 1.036 | -43.5 us (-4.0 %), 5 / 5 |
+| 8192 | 1.930 | 1.823 | -108.0 us (-5.6 %), 5 / 5 |
+
 ## Validation
 
 - `tests/python/cco/test_mega_moe_op.py` (8 ranks) checks against a torch
@@ -171,12 +202,17 @@ queue.
   - one instance, token counts 1, 128, 777, 1024 and 4096;
   - graph replay with fresh inputs;
   - back-to-back calls with a late rank and a different token count per rank;
+  - 16384 tokens per rank at `m_max=16384`;
   - the self-test;
   - what the constructor refuses, with SDMA on and off.
 
-  Per-row relative error is at most 1.8 % (tolerance 8 %). relL2 is 0.35 %.
-  It passes under FlyDSL 0.4.0, 0.4.1 and 0.5.5.
-- Bit for bit against aiter `MegaMoEV2` (dev script, not shipped): flash and
+  Per-row relative error is at most 1.9 % (tolerance 8 %). relL2 is at most
+  0.65 %, 0.35 % at 4096 tokens. The `v_rcp` SiLU does not change these
+  figures. Before these changes it passed under FlyDSL 0.4.0, 0.4.1 and 0.5.5;
+  with them it is tested under 0.5.0 only. The SiLU's `rocdl.rcp` was in use
+  before too.
+- With the IEEE-division SiLU, bit for bit against aiter `MegaMoEV2` (dev
+  script, not shipped): flash and
   v4_pro, 1 to 8192 tokens, on `m_max` 256 to 8192. Each run covers:
   - several token counts in one process;
   - uneven counts per rank;

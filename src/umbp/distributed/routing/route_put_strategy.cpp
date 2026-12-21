@@ -220,9 +220,6 @@ bool ApplyProjectedDeduction(std::vector<ClientRecord>& candidates, const RouteP
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
-//  ConfigurableRoutePutStrategy
-// ---------------------------------------------------------------------------
 ConfigurableRoutePutStrategy::ConfigurableRoutePutStrategy(SelectAlgo algo, NodeAffinity affinity)
     : algo_(algo), affinity_(affinity) {}
 
@@ -289,8 +286,7 @@ std::optional<RoutePutResult> ConfigurableRoutePutStrategy::TrySelectOnNode(
                          [&](const ClientRecord& c) { return c.node_id == node_id; });
   if (it == candidates.end()) return std::nullopt;
 
-  // With every medium equivalent, "the best tier on this node" is just the one
-  // with the most room; ascending-TierType map order breaks ties.
+  // Equal free space keeps the first eligible tier in map order.
   const TierCapacity* best = nullptr;
   TierType best_tier = TierType::UNKNOWN;
   std::string best_logical;
@@ -321,8 +317,6 @@ std::optional<RoutePutResult> ConfigurableRoutePutStrategy::SelectByAlgo(
     const std::vector<ClientRecord>& candidates, uint64_t block_size, bool honor_floor,
     const std::unordered_set<std::string>& exclude_nodes,
     const std::optional<std::string>& preferred_node) {
-  // A preferred node now wins outright when it has room anywhere: with no tier
-  // order left, there is no "remote HBM beats local DRAM" case for it to break.
   if (preferred_node) {
     if (auto r =
             TrySelectOnNode(candidates, *preferred_node, block_size, honor_floor, exclude_nodes)) {
@@ -365,20 +359,8 @@ std::vector<std::optional<RoutePutResult>> ConfigurableRoutePutStrategy::SelectB
   const std::string exclude_snapshot = FormatExcludeSet(exclude_nodes);
   const std::string algo_desc = Describe();
 
-  // Affinity anchor: the node (and optionally tier) we try first for each key
-  // before the explicit SelectByAlgo fallback.  Affinity biases node choice and
-  // never makes a key fail that SelectByAlgo could route.
-  //   - kNone:  no anchor; every key goes straight to SelectByAlgo.
-  //   - kLocal: anchor fixed to the requester node, tried node-first across its
-  //             own tiers (local HBM then local DRAM) before the global
-  //             fallback; never re-anchored.  This intentionally prefers a local
-  //             DRAM placement over a remote HBM one (locality for later gets).
-  //   - kSame:  if one node/tier fits the whole non-dedup total, anchor is
-  //             pinned to that exact node AND tier so the batch lands together.
-  //             Otherwise each key is placed tier-first with the sticky node
-  //             only preferred within a tier (so a spill never beats a remote
-  //             HBM with the anchor's DRAM); the anchor re-points to the latest
-  //             pick as nodes fill.
+  // Local affinity prefers the requester, while same-node affinity tries to pin the batch and
+  // otherwise follows the last successful node.
   std::optional<std::string> anchor_node;
   std::optional<TierType> anchor_tier;  // pinned only for the kSame whole-batch hit
   std::string anchor_logical_tier;
@@ -390,8 +372,6 @@ std::vector<std::optional<RoutePutResult>> ConfigurableRoutePutStrategy::SelectB
       if (!already_exists[i]) total += block_sizes[i];
     }
     if (total > 0) {
-      // SelectByAlgo honors HBM-before-DRAM, so a hit here is the fastest tier
-      // on which the whole batch fits — pin both node and tier to it.
       if (auto whole = SelectByAlgo(candidates, total, /*honor_floor=*/false, exclude_nodes)) {
         anchor_node = whole->node_id;
         anchor_tier = whole->tier;
@@ -444,8 +424,8 @@ std::vector<std::optional<RoutePutResult>> ConfigurableRoutePutStrategy::SelectB
                                        honor_floor, exclude_nodes, anchor_logical_tier);
       }
       if (!selected) {
-        // The pinned tier is full.  Drop the tier pin, keep preferring the
-        // sticky node, and re-anchor to wherever this key actually landed.
+        // If no pinned tier fits, prefer the last successful node and update the anchor on
+        // success.
         selected = SelectByAlgo(candidates, block_size, honor_floor, exclude_nodes, anchor_node);
         anchor_tier = std::nullopt;
         anchor_logical_tier.clear();

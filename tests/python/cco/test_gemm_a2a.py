@@ -460,6 +460,19 @@ def test_the_tile_rule_takes_128_where_the_link_bounds_the_call(
     assert layout.default_block_m(8192, n, num_cus=256) == 256
 
 
+@pytest.mark.parametrize("m", (1024, 2048, 3968, 16384))
+def test_the_tile_rule_gives_bf16_256_rows_at_every_m(m):
+    # GemmA2AOp and bench_gemm_a2a.py both take it from here.
+    for world_size, k in ((8, 8192), (4, 6144)):
+        assert (
+            layout.default_block_m(
+                m, 18432, "bf16", num_cus=256, world_size=world_size, k=k
+            )
+            == layout.BF16_BLOCK_M
+            == 256
+        )
+
+
 @pytest.mark.parametrize(
     "m_tiles, n_blocks, world_size, k, want",
     [

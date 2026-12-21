@@ -62,7 +62,11 @@ class SymmMemManager {
   // still runs (rkey=0) so init stays in lockstep across PEs.
   SymmMemObjPtr RegisterSymmMemObj(void* localPtr, size_t size, bool heap_begin = false,
                                    bool rdmaRegister = true);
+  // Registering a pointer already in the pool returns its object. The first DeregisterSymmMemObj
+  // releases it, however many times it was registered. Heap allocations stay until their free.
   void DeregisterSymmMemObj(void* localPtr);
+  // The static heap is registered outside the pool (heap_begin): release it like a pool object.
+  void DeregisterHeapObj(SymmMemObjPtr heapObj);
 
   // Static Heap Operations
   SymmMemObjPtr RegisterStaticHeapSubRegion(void* localPtr, size_t size, SymmMemObjPtr* heapObj);
@@ -104,6 +108,19 @@ class SymmMemManager {
   BootstrapNetwork& bootNet;
   Context& context;
   std::unordered_map<void*, SymmMemObjPtr> memObjPool;
+  // How each pool object was registered; the destructor releases it the same way its free path
+  // does. Registered: the caller's memory, released by the first deregistration. Malloc/HostMalloc:
+  // memory this manager allocated. Heap sub-regions own no IPC mappings, RDMA registrations or SDMA
+  // resources. Only the free path releases objects of these kinds.
+  enum class ObjKind { Registered, Malloc, HostMalloc, StaticHeapSubRegion, VMM };
+  struct ObjInfo {
+    ObjKind kind;
+    uint64_t key;  // Names the collective registration, the same on every PE
+  };
+  std::unordered_map<void*, ObjInfo> objInfos;
+  SymmMemObjPtr AddToPool(void* localPtr, SymmMemObjPtr obj, ObjKind kind, uint64_t key);
+  void DropPoolObj(void* localPtr);
+  void ReleaseSymmMemObj(void* localPtr, SymmMemObjPtr memObjPtr);
 
   // VMM Heap State
   struct VMMChunkInfo {

@@ -397,9 +397,10 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
 
         args.block_m = TILE
     if args.block_m == 0:
-        # mxfp8's 256 is a property of the packed A scale; ptpc's is 128 when
-        # the call is link-bound, else the larger tile whenever there are at
-        # least two waves of it -- GemmA2AOp's rule.
+        # mxfp8's 256 is a property of the packed A scale and bf16's is its
+        # GEMM's tile at every M; ptpc's is 128 when the call is link-bound,
+        # else the larger tile whenever there are at least two waves of it --
+        # GemmA2AOp's rule.
         args.block_m = default_block_m(
             args.m,
             args.n,
@@ -1008,7 +1009,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--chunk-plan",
         default="",
         help="row tiles per chunk, comma-separated, e.g. 1,3,8,3,1; must sum to "
-        "m/block_m and overrides --chunks",
+        "the row tiles, ceil(m/block_m), and overrides --chunks",
     )
     p.add_argument(
         "--chunk-rule",

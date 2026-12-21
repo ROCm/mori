@@ -41,6 +41,9 @@ the bench uses it unless `--block-m` is given:
   wave runs on a fraction of the CUs and that costs more than the reuse saves.
   A link-bound call takes 128x256 up to 8 waves of 256x256 tiles (below:
   "A tile rule for link-bound calls").
+* **bf16: 256x256**, always (`BF16_BLOCK_M`). Its 256x256 tile runs at
+  hipBLASLt's speed and the 128-row one does not (below: "BF16 — MiniMax-H3's
+  QKV at P=8"). The tile need not divide `m`: the last row tile may be partial.
 * **blockscale: 128x256.** Its per-K-block promotion doubles the accumulators
   and 256x256 spills (`gemm_ar/op.py`).
 
@@ -695,9 +698,10 @@ condition showing up in this kernel, not a separate limitation.
 Head alignment is exact for the others and needs no padding: 70B's `s = 1280`
 is 8 q heads + 1 k + 1 v at 128 each, which is one whole GQA group per rank.
 
-For the fp8 kernel `m` must also be a multiple of `block_m`; `default_block_m`
-only picks 256 when it divides `m`. The bf16 kernel takes any `m` of whole
-128-row granules at either tile height.
+For the fp8 kernel `m` must also be a multiple of `block_m`; for ptpc
+`default_block_m` picks 256 only when it divides `m`. The bf16 kernel takes any
+`m` of whole 128-row granules at either tile height; at its default 256 the
+last row tile may be partial.
 
 ## Reproducing
 

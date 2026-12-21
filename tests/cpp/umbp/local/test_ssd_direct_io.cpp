@@ -213,14 +213,11 @@ void test_locate_record() {
   CHECK(loc->value_offset % kRecordAlign == 0);
   CHECK(loc->direct_io == tier.direct_io_active());
 
-  // The offset/size must point at the real bytes: pread the fd ourselves and
-  // compare — exactly what a GDS read does, but on the CPU.
   std::vector<char> got(loc->value_size, 0);
   const ssize_t n = ::pread(loc->fd, got.data(), got.size(), static_cast<off_t>(loc->value_offset));
   CHECK(n == static_cast<ssize_t>(got.size()));
   CHECK(std::memcmp(got.data(), value.data(), value.size()) == 0);
 
-  // An unknown key has no location.
   CHECK(!tier.LocateRecord("k/missing").has_value());
 
   fs::remove_all(dir);

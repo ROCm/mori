@@ -20,21 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// ---------------------------------------------------------------------------
-//  The masterless observability path.
-//
-//  What used to happen: everything a peer measured went to MasterClient, which
-//  shipped it to a master.  A node with no master measured all of it and then
-//  had nowhere to put it, so the standalone server — the deployment sglang's
-//  direct external linker actually runs — served no /metrics at all and no
-//  flag could make it.
-//
-//  These tests cover the two halves of the fix that can be asserted without
-//  standing up a server: the sink that writes into a local MetricsServer, and
-//  the port-resolution rule that decides whether one is created.  The wiring
-//  (PoolClient choosing a sink, StandaloneServer owning it) is exercised by
-//  the standalone server's own integration tests.
-// ---------------------------------------------------------------------------
+// These tests isolate the metric sink and port selection from server wiring.
 
 #include <arpa/inet.h>
 #include <gtest/gtest.h>
@@ -174,14 +160,7 @@ TEST(PrometheusMetricSink, EmptyNodeIdStampsNothing) {
   EXPECT_EQ(body.find("node=\"\""), std::string::npos);
 }
 
-// --------------------------------------------------------------------------
-//  Port resolution
-//
-//  The distinction these pin down: "serve nothing" and "the operator typed
-//  something impossible" must not produce the same outcome, because the first
-//  is a choice and the second is a typo that would otherwise be discovered as
-//  a blank dashboard days later.
-// --------------------------------------------------------------------------
+// A malformed port must produce an error so a typo cannot silently disable monitoring.
 
 TEST(StandaloneMetricsPort, UnsetUsesTheDefault) {
   ScopedEnv env("UMBP_STANDALONE_METRICS_PORT", nullptr);

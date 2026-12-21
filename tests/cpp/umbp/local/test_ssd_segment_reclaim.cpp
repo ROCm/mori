@@ -265,8 +265,7 @@ TEST_F(SegmentReclaimTest, TouchCountsAsAnAccess) {
   }
 }
 
-// A batch reports each key: one that does not fit fails alone, and is not
-// left looking stored.  Before, a key refused for space came back `true`.
+// A failed write must leave that key absent without failing its batch neighbors.
 TEST_F(SegmentReclaimTest, BatchWriteReportsKeysThatDidNotFit) {
   auto tier = MakeTier();
   for (int i = 0; i < 120; ++i) ASSERT_TRUE(Write(*tier, i));  // 7.5 MiB

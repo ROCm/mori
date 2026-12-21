@@ -308,10 +308,10 @@ def case_p2p(comm, model, world, m_max):
     }
 
 
-def case_big(op, model, world):
+def case_big(op, model, world, counts=(8192, 5000)):
     """Above 4096 tokens per rank (``inv_pipe``) and a count that is not a power of two."""
     checks, ok = [], True
-    for i, m in enumerate((8192, 5000)):
+    for i, m in enumerate(counts):
         x, ids, wts = model.inputs(model.rank, m, salt=600 + i)
         out = op(x, wts, ids).clone()
         r = check(out, model.reference([m] * world, salt=600 + i))
@@ -387,11 +387,13 @@ def case_reject(comm, world):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument(
-        "--case", choices=("all", "big", "max_tokens", "reject"), required=True
+        "--case", choices=("all", "big", "16k", "max_tokens", "reject"), required=True
     )
     args = p.parse_args()
     rank, world, uid = _setup()
-    m_max = {"big": 8192, "max_tokens": 1 << 15}.get(args.case, max(M_PLAN))
+    m_max = {"big": 8192, "16k": 1 << 14, "max_tokens": 1 << 15}.get(
+        args.case, max(M_PLAN)
+    )
     if args.case == "max_tokens":
         NET.update(MAX_TOKENS_NET)
     vmm = MegaMoeOp.vmm_bytes_for(
@@ -415,6 +417,13 @@ def main():
                     # warmup() includes the inv_pipe build, with nothing routed
                     op.warmup()
                     results.append(("big", case_big(op, model, world)))
+                elif args.case == "16k":
+                    # the scheduler's tile table no longer fits the A-scale LDS: it takes the comm
+                    # workgroup's LDS pool
+                    op.warmup()
+                    results.append(
+                        ("16k", case_big(op, model, world, counts=(1 << 14, 12000)))
+                    )
                 elif args.case == "max_tokens":
                     results.append(("max_tokens", case_max_tokens(op, model, world)))
                 else:

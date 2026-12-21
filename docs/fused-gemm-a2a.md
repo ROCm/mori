@@ -480,7 +480,7 @@ not `GemmA2AOp`, and not all its defaults are the operator's: `--chunks`
 defaults to 1 and `--schedule` to `rotated`. Pass
 `--chunk-rule waves --schedule auto` for the operator's fused defaults, or
 `--chunks` with the count you want. `--block-m 0` (the default) applies the
-operator's fp8 tile rule; in bf16 pass `--block-m 256`, the operator's tile.
+operator's tile rule (`layout.default_block_m`), in bf16 too.
 `--mode` is `gemm-only`, `gemm-staging`, `split-sdma`, `split-rccl`,
 `fused-sdma` or `gemm-to-window`; other flags include `--quant`,
 `--chunk-plan`, `--ctr-order`, `--timing {sync,b2b,stream}`, `--timeline PATH`

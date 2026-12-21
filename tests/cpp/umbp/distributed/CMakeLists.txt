@@ -400,6 +400,16 @@ set_tests_properties(umbp_cross_node_smoke umbp_pool_client_batch_put
                        ENVIRONMENT
                          "MORI_IO_QP_MAX_SEND_WR=1024;MORI_IO_QP_MAX_CQE=4096")
 
+# --------------------------------------------------------------------------
+# Benchmark (manual; built but NOT registered with add_test).
+# --------------------------------------------------------------------------
+
+# PoolRules bench: what a weighted eviction pass (ApplyWeights) and a read
+# (OnAccess) cost, by the keys of the class on the medium and off it.  Pure
+# logic (umbp_common only); standalone executable, not a CTest target.
+add_executable(bench_umbp_pool_rules bench_pool_rules.cpp)
+target_link_libraries(bench_umbp_pool_rules PRIVATE umbp_common)
+
 # ===========================================================================
 # Metadata-store / external-KV / SSD-tier suite (migrated from src/umbp/tests).
 # These link umbp_common (pure logic). Each binary is registered as a single
@@ -490,6 +500,13 @@ add_executable(test_peer_pool test_peer_pool.cpp)
 target_link_libraries(test_peer_pool PRIVATE umbp_common GTest::gtest_main)
 target_compile_features(test_peer_pool PRIVATE cxx_std_17)
 add_test(NAME umbp_peer_pool COMMAND test_peer_pool)
+
+# test_pool_rules — per-pool rule tables: parsing, the four decisions, the
+# weighted eviction order and the per-class counters, on a hand-moved clock.
+add_executable(test_pool_rules test_pool_rules.cpp)
+target_link_libraries(test_pool_rules PRIVATE umbp_common GTest::gtest_main)
+target_compile_features(test_pool_rules PRIVATE cxx_std_17)
+add_test(NAME umbp_pool_rules COMMAND test_pool_rules)
 
 # test_transfer_engine — the Phase 6 transfer layer without gRPC or RDMA:
 # every engine's planner, LocalCopyEngine's executor and the composite's routing.

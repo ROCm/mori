@@ -112,6 +112,10 @@ std::pair<size_t, size_t> PeerSsdManager::Capacity() const {
   return backend_->Capacity();
 }
 
+uint64_t PeerSsdManager::ChargedBytes(const std::string& key, uint64_t size) const {
+  return backend_ ? backend_->ChargedBytes(key, static_cast<size_t>(size)) : size;
+}
+
 bool PeerSsdManager::Exists(const std::string& key) const {
   std::lock_guard<std::mutex> lock(mutex_);
   return owned_.find(key) != owned_.end();
@@ -181,8 +185,7 @@ std::vector<bool> PeerSsdManager::WriteBatch(const std::vector<std::string>& key
   const auto t_begin = ssdperf::Now();
   double dedup_ms = 0.0, backend_ms = 0.0, record_ms = 0.0;
 
-  // Pass 1 — dedup under one lock.  Already-owned keys succeed with no IO (same
-  // rationale as Write: a sequential re-put must not repeat the device write).
+  // Skip device I/O for keys the peer already owns.
   std::vector<size_t> todo;
   todo.reserve(keys.size());
   {
@@ -219,9 +222,7 @@ std::vector<bool> PeerSsdManager::WriteBatch(const std::vector<std::string>& key
   ok.resize(todo.size(), false);
   backend_ms = ssdperf::MsSince(t_backend);
 
-  // Pass 3 — record locations + ADD events under one lock.  The owned_ re-check
-  // matches Write: a concurrent writer may have landed the same content-addressed
-  // bytes, and only the first recorder emits ADD SSD.
+  // Recheck ownership under the lock so concurrent writers emit only one ADD.
   const auto t_record = ssdperf::Now();
   uint64_t written_bytes = 0;
   {
@@ -388,7 +389,9 @@ std::vector<EvictionOffer> PeerSsdManager::EvictionCandidates(size_t max_count) 
     if (evicting_.count(key) != 0) continue;
     auto owned_it = owned_.find(key);
     if (owned_it == owned_.end()) continue;  // defensive; lru_/owned_ stay in sync
-    candidates.push_back(EvictionOffer{key, owned_it->second.size});
+    // Report the charge the tier will reclaim. Zero means unknown size.
+    const uint64_t size = owned_it->second.size;
+    candidates.push_back(EvictionOffer{key, size == 0 ? 0 : ChargedBytes(key, size)});
   }
   return candidates;
 }
@@ -545,8 +548,7 @@ SsdReadOutcome PeerSsdManager::PrepareRead(const std::string& key, void* staging
   }
 
   if (!read_ok) {
-    // owned_ had the key but the backend couldn't serve it (e.g. a local evict
-    // raced us, or a corrupt record): kError, not a definitive miss.
+    // An owned key whose read fails gets kError so callers can distinguish it from a miss.
     metrics_.read_error.fetch_add(1, std::memory_order_relaxed);
     MORI_UMBP_WARN("[PeerSsdManager] PrepareRead backend read failed key={} size={}", key, size);
     return SsdReadOutcome{SsdReadStatus::kError, size};
@@ -579,10 +581,7 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
   // UMBP_SSD_TIMING is set).
   const auto t_begin = ssdperf::Now();
   double resolve_ms = 0.0, backend_ms = 0.0, release_ms = 0.0;
-  // fanout_ms: Pass 2b, single-threaded memcpy + per-key lock/unlock/notify_all
-  // serving OTHER concurrent callers' follower reads off of our own device read.
-  // wait_ms: Pass 2c, time spent blocked on someone else's episode as a follower.
-  // Both are 0 for calls that neither lead anyone nor follow anyone.
+  // fanout_ms measures delivery to followers and wait_ms measures time waiting for another leader.
   double fanout_ms = 0.0, wait_ms = 0.0;
   uint64_t fanout_bytes = 0;
   size_t fanout_count = 0;
@@ -797,8 +796,7 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
       if (from_device) read_bytes += wants[i].length;
       metrics_.read_ok.fetch_add(1, std::memory_order_relaxed);
     } else {
-      // owned_ had the key but it couldn't be served (a local evict raced us, a
-      // corrupt record, or our leader failed): kError, not a definitive miss.
+      // Failed device or follower reads of owned keys return kError.
       out[i].status = SsdReadStatus::kError;
       metrics_.read_error.fetch_add(1, std::memory_order_relaxed);
       MORI_UMBP_WARN("[PeerSsdManager] PrepareReadBatch read failed key={} size={} (merged={})",
@@ -844,10 +842,6 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
 bool PeerSsdManager::SupportsRangedRead() const {
   return backend_ != nullptr && backend_->Capabilities().ranged_read;
 }
-
-// ---------------------------------------------------------------------------
-//  OwnedLocationSource (heartbeat event drain / snapshot)
-// ---------------------------------------------------------------------------
 
 void PeerSsdManager::SetEventPublishing(bool enabled) {
   std::lock_guard<std::mutex> lock(mutex_);

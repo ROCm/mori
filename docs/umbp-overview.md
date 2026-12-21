@@ -44,6 +44,8 @@ including in prefill-decode disaggregated serving.
   [tier-management benchmark](UMBP-TIER-MANAGEMENT-BENCHMARK.md) page.
 - SSD tiers, including multi-drive ones: [Pure-SSD mode](umbp-pure-ssd-mode.md).
 - DRAM on multi-socket hosts: [NUMA placement](umbp-numa-tier-placement.md).
+- Managing groups of keys differently (what to store, what to evict first, what
+  to demote): [Pool rules](umbp-pool-rules.md).
 
 ## Building
 
@@ -78,5 +80,3 @@ unless those are already set.
 - [Tier-management benchmark](UMBP-TIER-MANAGEMENT-BENCHMARK.md):
   `umbp_tier_bench` on synthetic or recorded workloads.
 - [Simulation](umbp-simulation.md) and [Calibration](umbp-calibration.md).
-- [Single-node smoke test](MORI-UMBP-SINGLE-NODE-GUIDE.md): the developer
-  runbook for an end-to-end SGLang check on one node.

@@ -19,7 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "umbp/distributed/benchmark/workload_trace.h"
 
@@ -34,9 +33,7 @@ namespace {
 constexpr std::array<char, 8> kMagic = {'U', 'M', 'B', 'P', 'T', 'R', 'C', 'E'};
 constexpr uint32_t kEnvelopeVersion = 1;
 
-// Ceilings that stop a truncated or hostile trace from being read into
-// unbounded memory. Fixed on purpose: a per-instance limit was threaded through
-// every reader and writer and no caller ever set anything but the defaults.
+// Bound allocations when reading malformed or truncated traces.
 constexpr size_t kMaxHeaderBytes = 1 << 20;
 constexpr size_t kMaxEventBytes = 2 << 20;
 constexpr size_t kMaxKeyBytes = 1 << 20;
