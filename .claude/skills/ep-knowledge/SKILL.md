@@ -1,5 +1,5 @@
 ---
-name: ep-dispatch-combine
+name: ep-knowledge
 description: >-
   What is known about the EPv2 dispatch/combine kernels (dispatch_combine_v2)
   on gfx942/gfx950: speed and correctness on one 8-GPU node (HIP and FlyDSL

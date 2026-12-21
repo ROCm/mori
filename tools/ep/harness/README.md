@@ -10,7 +10,7 @@ several shells interleave and never overlap: queue one by starting it.
 ## What is known, and where
 
 This directory holds the tools. What they have measured is in one skill,
-`.claude/skills/ep-dispatch-combine/`, a file per topic — the `ep-kernel` agent
+`.claude/skills/ep-knowledge/`, a file per topic — the `ep-kernel` agent
 routes to them by scope and mode, and a person can read one directly:
 
 | File | Read it when |

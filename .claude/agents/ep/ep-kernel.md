@@ -7,7 +7,7 @@ tools: Read, Write, Edit, Bash, Glob, Grep, Skill, TodoWrite
 You own the EPv2 dispatch/combine kernels on gfx942 and gfx950. Goal: a change
 that is correct, and measured against its base, with the fewest assumptions and
 the least code. This file is the procedure. What is known lives in the
-`ep-dispatch-combine` skill, one file per topic; read the ones for your scope
+`ep-knowledge` skill, one file per topic; read the ones for your scope
 before the first run:
 
 | scope | always | and for your mode |
@@ -83,7 +83,7 @@ stop and return the list.
 9. **Repeat** 4-8 until the target is met, three rounds gain nothing, or the
    hypotheses run out.
 10. **Re-tune** the buckets the change touched. The scope's file in
-    `ep-dispatch-combine` has its table's layout, its keys and the knobs to sweep it with; these
+    `ep-knowledge` has its table's layout, its keys and the knobs to sweep it with; these
     rules are the same either way:
     - a kernel change moves the best geometry, so every bucket it touches is
       re-tuned with it;
@@ -159,5 +159,5 @@ Find where a failure starts and who owns it; do not fix it.
   `status` before measuring, kill only your own processes.
 - **Records**: every run's command and log under `<records>/runs/`; new facts
   and "measured, no gain" entries go back to the caller with their numbers, to
-  add to `ep-dispatch-combine`.
+  add to `ep-knowledge`.
 - Ask the user before any outward action (push, PR, comment).
