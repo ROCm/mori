@@ -1168,6 +1168,24 @@ class FakeStore final : public BackingStore {
     return Contains(space, keys);
   }
 
+  // Load and remove: the store gives up what it is asked to, unless told to
+  // keep it (as a real one keeps a key a reader still leases).
+  std::vector<bool> Remove(const std::string& space,
+                           const std::vector<std::string>& keys) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++remove_calls;
+    std::vector<bool> gone(keys.size(), false);
+    if (keep_on_remove) return gone;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const std::string name = space + '\n' + keys[i];
+      if (objects_.erase(name) == 0) continue;
+      order_.erase(std::find(order_.begin(), order_.end(), name));
+      gone[i] = true;
+      ++removed;
+    }
+    return gone;
+  }
+
   // The store evicts `key`, in whichever space it is.
   void Drop(const std::string& key) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1216,6 +1234,9 @@ class FakeStore final : public BackingStore {
   std::atomic<int> lookups{0};
   // Of `lookups`, those a probe made, which may keep the keys for a later read.
   std::atomic<int> probe_lookups{0};
+  std::atomic<int> remove_calls{0};
+  std::atomic<int> removed{0};  // objects given up to a Remove
+  bool keep_on_remove = false;
   std::atomic<int> written{0};  // objects copied in; a key already there is not
   std::atomic<int> read{0};
   size_t largest_write = 0;
@@ -1267,6 +1288,8 @@ class L1StoreTest : public L1PoolTest {
     options.write_at_publish = write_at_publish;
     options.threads = 2;
     options.release_held = release_held;
+    options.remove_on_load = remove_on_load;
+    options.remove_delay_ms = remove_delay_ms;
     manager->SetBackingStore(store, options);
     L1PoolTest::BringPools();
   }
@@ -1332,7 +1355,9 @@ class L1StoreTest : public L1PoolTest {
   }
 
   std::shared_ptr<FakeStore> store;
-  bool release_held = true;  // UMBP_L1_STORE_EVICT_HELD
+  bool release_held = true;      // UMBP_L1_STORE_EVICT_HELD
+  bool remove_on_load = false;   // UMBP_L1_DRAM_LOAD_REMOVE
+  uint32_t remove_delay_ms = 0;  // UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS
 };
 
 TEST_F(L1StoreTest, UnknownStoreReadRetainsDestinationAndRegistration) {
@@ -1444,6 +1469,121 @@ TEST_F(L1StoreTest, AKeyLoadedFromTheStoreIsNotWrittenAgain) {
   EXPECT_EQ(Written(), 1u);
   EXPECT_EQ(store->write_calls, 1);
   EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+}
+
+TEST_F(L1StoreTest, LoadAndRemoveGivesUpTheStoresCopyAndWritesTheBlockAgainAtEviction) {
+  remove_on_load = true;
+  Bring();
+  Cache(0, {"a", "b"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(store->Objects(), 2u);
+  ASSERT_EQ(manager->Fetch("p1", {"a", "b"}).slots.size(), 2u);  // back in L1
+  ASSERT_TRUE(Eventually([&] { return store->removed == 2; })) << "the store keeps what it served";
+  EXPECT_EQ(store->Objects(), 0u) << "a loaded block is in L1 or in the store, never both";
+  EXPECT_EQ(Written(), 2u);
+  EvictAll(1);  // the last L1 copies go: nothing else holds the content now
+  EXPECT_EQ(Written(), 4u) << "a block the store gave up is written again";
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  EXPECT_EQ(store->Objects(), 2u);
+  FetchResult back = manager->Fetch("p0", {"a", "b"});
+  ASSERT_EQ(back.slots.size(), 2u);
+  EXPECT_TRUE(Holds(0, back.slots[0], 1));
+  EXPECT_TRUE(Holds(0, back.slots[1], 2));
+}
+
+// As an engine loads: into slots it holds, which it then publishes itself.
+TEST_F(L1StoreTest, LoadAndRemoveGivesUpTheCopyOfABlockLoadedIntoHeldSlots) {
+  remove_on_load = true;
+  Bring();
+  Cache(0, {"a", "b"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(store->Objects(), 2u);
+  AllocateResult held = manager->Allocate("p1", 2);
+  ASSERT_EQ(held.slots.size(), 2u);
+  FetchOptions into;
+  into.dst_slots = held.slots;
+  FetchResult filled = manager->Fetch("p1", {"a", "b"}, into);
+  ASSERT_EQ(filled.copied_slots, 2u);
+  ASSERT_TRUE(manager
+                  ->Apply("p1", {Op{OpKind::kPublish, held.slots[0], "a"},
+                                 Op{OpKind::kPublish, held.slots[1], "b"}})
+                  .ok);
+  bool gone = false;
+  for (int i = 0; i < 12000 && !gone; ++i) {
+    gone = store->removed == 2;
+    if (!gone) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(gone) << "the store keeps what the engine loaded";
+  EXPECT_EQ(store->Objects(), 0u);
+  ASSERT_TRUE(manager
+                  ->Apply("p1", {Op{OpKind::kRelease, held.slots[0], ""},
+                                 Op{OpKind::kRelease, held.slots[1], ""}})
+                  .ok);
+  const int written_before = store->written;
+  EvictAll(1);
+  EXPECT_EQ(store->written, written_before + 2) << "a real write, not one the store already had";
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  FetchResult back = manager->Fetch("p0", {"a", "b"});
+  ASSERT_EQ(back.slots.size(), 2u);
+  EXPECT_TRUE(Holds(0, back.slots[0], 1));
+  EXPECT_TRUE(Holds(0, back.slots[1], 2));
+}
+
+// Without the switch the same load leaves the store's copy where it is, and
+// the write of the block when it leaves L1 copies nothing.
+TEST_F(L1StoreTest, WithoutLoadAndRemoveABlockLoadedIntoHeldSlotsIsNotCopiedAgain) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  AllocateResult held = manager->Allocate("p1", 1);
+  FetchOptions into;
+  into.dst_slots = held.slots;
+  ASSERT_EQ(manager->Fetch("p1", {"a"}, into).copied_slots, 1u);
+  ASSERT_TRUE(manager->Apply("p1", {Op{OpKind::kPublish, held.slots[0], "a"}}).ok);
+  ASSERT_TRUE(manager->Apply("p1", {Op{OpKind::kRelease, held.slots[0], ""}}).ok);
+  const int written_before = store->written;
+  EvictAll(1);
+  EXPECT_EQ(store->written, written_before) << "the store had it: nothing is copied";
+  EXPECT_EQ(store->remove_calls, 0);
+}
+
+TEST_F(L1StoreTest, LoadAndRemoveLeavesAKeyNoPoolHoldsAnyMore) {
+  remove_on_load = true;
+  remove_delay_ms = 300;
+  Bring();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);
+  EvictAll(1);  // gone from L1 before the removal is due: the store has the only copy
+  std::this_thread::sleep_for(std::chrono::milliseconds(6500));  // every retry has run
+  EXPECT_EQ(store->removed, 0);
+  EXPECT_EQ(store->Objects(), 1u);
+  EXPECT_EQ(Written(), 1u);
+  EXPECT_EQ(manager->Fetch("p0", {"a"}).slots.size(), 1u) << "the last copy was removed";
+}
+
+TEST_F(L1StoreTest, LoadAndRemoveKeepsTheMarkOfAKeyTheStoreKeeps) {
+  remove_on_load = true;
+  Bring();
+  store->keep_on_remove = true;  // as a store whose reader still leases the key
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);
+  ASSERT_TRUE(Eventually([&] { return store->remove_calls >= 1; }));
+  EvictAll(1);
+  EXPECT_EQ(Written(), 1u) << "the store still has it: evicting the copy writes nothing";
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  EXPECT_EQ(manager->Fetch("p0", {"a"}).slots.size(), 1u);
+}
+
+TEST_F(L1StoreTest, WithoutLoadAndRemoveTheStoreIsNeverAskedToGiveAKeyUp) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_EQ(store->remove_calls, 0);
+  EXPECT_EQ(store->Objects(), 1u);
 }
 
 TEST_F(L1StoreTest, FetchIntoHeldSlotsFillsThemFromTheStore) {

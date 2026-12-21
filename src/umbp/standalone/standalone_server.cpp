@@ -1397,6 +1397,16 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       if (server_->shutdown_.load()) return std::vector<bool>(keys.size(), false);
       return inner_->Lookup(space, keys);
     }
+    // Load and remove: the store gives up keys a pool has just loaded. Taken
+    // as a write is: it changes what the store holds.
+    std::vector<bool> Remove(const std::string& space,
+                             const std::vector<std::string>& keys) override {
+      Stage stage(this, kWrite);
+      DataPathLock lock(server_->client_mu_, server_->WriteLocking());
+      stage.Entered();
+      if (server_->shutdown_.load()) return std::vector<bool>(keys.size(), false);
+      return inner_->Remove(space, keys);
+    }
 
     // For the pool manager's report of a call that does not come back: where
     // this wrapper's calls are. One waiting for client_mu_ is behind a

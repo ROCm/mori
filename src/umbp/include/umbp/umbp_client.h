@@ -172,6 +172,16 @@ class IUMBPClient {
   /// monitoring: 0 where unsupported, or from an older server.
   virtual size_t BatchRemove(const std::vector<std::string>& /*keys*/) { return 0; }
 
+  /// Give up objects whose content the caller holds a copy of elsewhere (the
+  /// L1 pools, for a block they have just loaded): free every copy on this
+  /// node, and, with a master, the copy on the node that holds it.  Unlike
+  /// BatchRemove this works with a master: the freeing node reports the
+  /// removal on its next heartbeat.  Best effort: a copy under a read lease,
+  /// pinned or in flight is kept.  result[i]: keys[i] had a copy freed.
+  virtual std::vector<bool> BatchDiscard(const std::vector<std::string>& keys) {
+    return std::vector<bool>(keys.size(), false);
+  }
+
   /// Install (or, with empty functions, remove) the hooks above on this
   /// node's store.  False where there is no store in this process to hook: a
   /// client that forwards to a server.  The functions must stay callable
