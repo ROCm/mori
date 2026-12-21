@@ -27,7 +27,8 @@
 //   import  whether the peer may close the received fd before hipMemSetAccess
 //   fds     fds the peer still holds per imported chunk after closing the received ones
 //   leak    memory lost when the owner closes the exported fd before or after hipMemRelease
-//   free    when hipMemGetInfo shows released memory again
+//   free    when hipMemGetInfo shows released memory again (not the kernel 5.15 delay, which
+//           needs more processes)
 //
 // Build: hipcc -O2 vmm_release_probe.cpp -o vmm_release_probe
 // Run:   ./vmm_release_probe [owner=0] [peer=1] [chunks=16] [chunk_MiB=64] [rounds=5]

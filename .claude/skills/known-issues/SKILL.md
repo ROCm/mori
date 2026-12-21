@@ -846,9 +846,10 @@ finalize returned everything. Two cases; neither is a leak.
   64-512 MiB still missing right after finalize 11 times, all of it back at the next check
   20 ms later. The same DKMS on kernel 6.8 returned everything at once.
 
-**Detection:** `vmm_release_probe` prints `free: ... <-- HELD` for the first case. For the
-second it prints the worst delay over its rounds (`<-- LATE` from 1 ms); the delay is
-intermittent, so give it more rounds (fifth argument) or poll free memory after a release.
+**Detection:** `vmm_release_probe` prints `free: ... <-- HELD` for the first case. It does
+not show the second: on the same kernel 5.15 machine its two processes saw no delay in 20
+rounds. Poll free memory after the release in the workload itself, e.g. an 8-rank
+init/finalize loop.
 
 **What MORI does:** nothing at run time. Tests that compare free memory before and after
 (`_settled_free_memory` in `tests/python/shmem/test_api.py`) poll until it stops rising, for
@@ -867,7 +868,8 @@ hipcc -O2 vmm_release_probe.cpp -o vmm_release_probe
 ./vmm_release_probe 6 7 16 64 20 # other GPUs, 20 rounds
 ```
 
-A line marked `<--` is one of the issues above. Results with an MI355X:
+A line marked `<--` is one of the issues above. Results with an MI355X (MI300X with ROCm 7.14,
+on kernels 5.15 and 6.8, gives the same as the 7.14 row):
 
 | HIP runtime | `import` (Issue 8) | `fds` (Issue 9) | `leak` (Issue 8) | `free` (Issue 10) |
 |---|---|---|---|---|
