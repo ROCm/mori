@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GEMM + all-to-all &mdash; MORI development (733c8cf83) documentation</title>
+  <title>GEMM + all-to-all &mdash; MORI development (8709fb8ce) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=3499e86a"></script>
+      <script src="_static/documentation_options.js?v=988c2cc5"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -292,7 +292,10 @@ tiles: by default one per GEMM wave, the rows that wave completes for every
 destination (section 8). A counter per (destination, chunk) finds the block
 that finishes a chunk’s last outstanding tile; that block posts one SDMA put
 of the chunk, and the copy engine moves it while the GEMM computes later
-tiles.</p></li>
+tiles. The staging stores are write-through (<code class="docutils literal notranslate"><span class="pre">sc0|sc1</span></code>), so by the time a
+block counts its tile its bytes are in memory, where the copy engine reads
+them: the wait that retires the stores is the publication, and no cache is
+flushed (<code class="docutils literal notranslate"><span class="pre">fence</span></code> and <code class="docutils literal notranslate"><span class="pre">peer_uncached</span></code> below).</p></li>
 <li><p><strong>Close.</strong> A one-block kernel waits for this rank’s puts to drain and meets
 every peer at a barrier. The receive region then holds all <code class="docutils literal notranslate"><span class="pre">P</span></code> blocks.</p></li>
 </ol>
@@ -345,7 +348,8 @@ For this operator:</p>
 <h2>4. Constructor<a class="headerlink" href="#constructor" title="Link to this heading"></a></h2>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">GemmA2AOp</span><span class="p">(</span><span class="n">comm</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">n</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">m_max</span><span class="p">,</span> <span class="n">quant</span><span class="o">=</span><span class="s2">"ptpc"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"fused"</span><span class="p">,</span>
           <span class="n">sdma_queues</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">max_shapes</span><span class="o">=</span><span class="mi">8</span><span class="p">,</span> <span class="n">chunks</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">war_credit</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
-          <span class="n">chunk_rule</span><span class="o">=</span><span class="s2">"waves"</span><span class="p">,</span> <span class="n">ctr_order</span><span class="o">=</span><span class="s2">"monotonic"</span><span class="p">,</span> <span class="n">schedule</span><span class="o">=</span><span class="s2">"auto"</span><span class="p">)</span>
+          <span class="n">chunk_rule</span><span class="o">=</span><span class="s2">"waves"</span><span class="p">,</span> <span class="n">ctr_order</span><span class="o">=</span><span class="s2">"monotonic"</span><span class="p">,</span> <span class="n">schedule</span><span class="o">=</span><span class="s2">"auto"</span><span class="p">,</span>
+          <span class="n">fence</span><span class="o">=</span><span class="s2">"none"</span><span class="p">,</span> <span class="n">peer_uncached</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
 </pre></div>
 </div>
 <p>Collective: every rank passes the same arguments. It allocates and zeroes the
@@ -389,7 +393,7 @@ can share one instance.</p>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">waves</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">8</span></code></p></td>
-<td><p>The GEMM’s waves per block. <code class="docutils literal notranslate"><span class="pre">4</span></code>, with <code class="docutils literal notranslate"><span class="pre">quant=&quot;bf16&quot;</span></code> only: a 4-wave mainloop on the same 256x256 tile, walk and chunks, which returns the same bytes. At MiniMax-H3’s N and K, from M = 256 to 13696, its GEMM was 3.8-5.8% faster and the fused path 1.2-4.6% (README, “BF16 on four waves”).</p></td>
+<td><p>The GEMM’s waves per block. <code class="docutils literal notranslate"><span class="pre">4</span></code>, with <code class="docutils literal notranslate"><span class="pre">quant=&quot;bf16&quot;</span></code> only: a 4-wave mainloop on the same 256x256 tile, walk and chunks, which returns the same bytes. At MiniMax-H3’s N and K, from M = 256 to 13696, its GEMM was 3.8-5.8% faster and the fused path 1.2-4.6% with the publication before write-through (README, “BF16 on four waves”); with write-through on both, the fused path was 2.4-3.1% faster at M = 4736 to 13696 (“The publication”).</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mode</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">str</span></code></p></td>
@@ -424,12 +428,22 @@ can share one instance.</p>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ctr_order</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">str</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;monotonic&quot;</span></code></p></td>
-<td><p>The memory ordering of the fused epilogue’s chunk counter. <code class="docutils literal notranslate"><span class="pre">&quot;monotonic&quot;</span></code> (relaxed): each block’s system fence, issued before the increment, is its release. <code class="docutils literal notranslate"><span class="pre">&quot;acq_rel&quot;</span></code>: the earlier ordering, which adds an L2 writeback and invalidate per block; kept for comparison. The relaxed counter was 0.3-3.6% faster in every measured cell.</p></td>
+<td><p>The memory ordering of the fused epilogue’s chunk counter. <code class="docutils literal notranslate"><span class="pre">&quot;monotonic&quot;</span></code> (relaxed): what precedes the increment publishes the block’s tile, by default the wait that retires its write-through stores (<code class="docutils literal notranslate"><span class="pre">fence</span></code>, <code class="docutils literal notranslate"><span class="pre">peer_uncached</span></code>). <code class="docutils literal notranslate"><span class="pre">&quot;acq_rel&quot;</span></code>: the earlier ordering, which adds an L2 writeback and invalidate per block; kept for comparison. The relaxed counter was 0.3-3.6% faster in every measured cell.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">schedule</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">str</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code></p></td>
 <td><p>The fused GEMM’s tile order. <code class="docutils literal notranslate"><span class="pre">&quot;rotated&quot;</span></code>: the kernel’s own (section 2). <code class="docutils literal notranslate"><span class="pre">&quot;boundary&quot;</span></code>: a host-built order that leaves about half as many rows to send in the last wave, where it applies, else the kernel’s own. <code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code>: <code class="docutils literal notranslate"><span class="pre">&quot;boundary&quot;</span></code> where <code class="docutils literal notranslate"><span class="pre">P</span> <span class="pre">*</span> <span class="pre">K</span> <span class="pre">&gt;=</span> <span class="pre">60000</span></code> and the grid is at least 5 waves, else <code class="docutils literal notranslate"><span class="pre">&quot;rotated&quot;</span></code> (section 8). When the first call at an M that would run the host-built order is under CUDA graph capture, <code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code> runs the kernel’s own order at that M and warns, and <code class="docutils literal notranslate"><span class="pre">&quot;boundary&quot;</span></code> raises (section 5). No effect with <code class="docutils literal notranslate"><span class="pre">mode=&quot;split&quot;</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">fence</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">str</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;none&quot;</span></code></p></td>
+<td><p>The fused path’s fence after a block’s staging stores, before it counts its tile: <code class="docutils literal notranslate"><span class="pre">&quot;none&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;leader&quot;</span></code> (thread 0’s system fence), <code class="docutils literal notranslate"><span class="pre">&quot;all&quot;</span></code> (every thread’s), or <code class="docutils literal notranslate"><span class="pre">&quot;release&quot;</span></code> (thread 0’s system-scope release). Keep the default with <code class="docutils literal notranslate"><span class="pre">peer_uncached=True</span></code>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">peer_uncached</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">True</span></code></p></td>
+<td><p>Store the staged C write-through (`sc0</p></td>
 </tr>
 </tbody>
 </table>
@@ -670,6 +684,10 @@ Ulysses at P=8 would have to replicate KV.</p>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">m_max</span></code>, <code class="docutils literal notranslate"><span class="pre">max_shapes=8</span></code></p></td>
 <td><p>The window is about <code class="docutils literal notranslate"><span class="pre">4</span> <span class="pre">*</span> <span class="pre">m_max</span> <span class="pre">*</span> <span class="pre">N</span></code> bytes and cannot grow; each distinct padded M is one counter set, one tile-order table and one compile.</p></td>
 <td><p>Set <code class="docutils literal notranslate"><span class="pre">m_max</span></code> to the largest S/P you serve. If M varies, pad to a few buckets, or raise <code class="docutils literal notranslate"><span class="pre">max_shapes</span></code>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">fence=&quot;none&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">peer_uncached=True</span></code></p></td>
+<td><p>The staged C is stored write-through and no tile flushes the L2; correct on cached and uncached cco windows alike.</p></td>
+<td><p>Leave them. <code class="docutils literal notranslate"><span class="pre">peer_uncached=False,</span> <span class="pre">fence=&quot;leader&quot;</span></code> is the publication before it, kept for comparison.</p></td>
 </tr>
 </tbody>
 </table>
@@ -959,8 +977,11 @@ through a CUDA graph (bf16 with a ragged shard and a partial row tile, on 8 and
 4 waves); on the fused path, even chunks with the <code class="docutils literal notranslate"><span class="pre">acq_rel</span></code> counter, the
 boundary schedule, a <code class="docutils literal notranslate"><span class="pre">chunks=</span></code> above 16 and bf16 in several chunks (on 8 and 4
 waves, and the boundary schedule on 4); the receive-reuse race (with
-<code class="docutils literal notranslate"><span class="pre">war_credit=False</span></code> as the negative control); and the constructor’s refusals.
-Each runs through <code class="docutils literal notranslate"><span class="pre">tests/python/cco/gemm_a2a_op_worker.py</span></code> under
+<code class="docutils literal notranslate"><span class="pre">war_credit=False</span></code> as the negative control); the constructor’s refusals; and the
+publication, bf16 on 8 and 4 waves: the earlier one (<code class="docutils literal notranslate"><span class="pre">peer_uncached=False,</span> <span class="pre">fence=&quot;leader&quot;</span></code>), and the default on a cached window (<code class="docutils literal notranslate"><span class="pre">CCO_UNCACHED_WINDOW=0</span></code>),
+once plainly and once over 400 back-to-back calls at the H3 and 70B shapes
+compared bit for bit, with cached stores and no fence as that stress’s negative
+control. Each runs through <code class="docutils literal notranslate"><span class="pre">tests/python/cco/gemm_a2a_op_worker.py</span></code> under
 <code class="docutils literal notranslate"><span class="pre">torch.distributed.run</span></code>. CI runs both files from <code class="docutils literal notranslate"><span class="pre">/tmp</span></code> with absolute paths, so
 the installed <code class="docutils literal notranslate"><span class="pre">mori</span></code> is tested.</p>
 <p><code class="docutils literal notranslate"><span class="pre">benchmark/cco/flydsl/gemm_a2a/bench_gemm_a2a.py</span></code> calls the kernel builders,
@@ -971,11 +992,11 @@ defaults to 1 and <code class="docutils literal notranslate"><span class="pre">-
 operator’s tile rule (<code class="docutils literal notranslate"><span class="pre">layout.default_block_m</span></code>), in bf16 too.
 <code class="docutils literal notranslate"><span class="pre">--mode</span></code> is <code class="docutils literal notranslate"><span class="pre">gemm-only</span></code>, <code class="docutils literal notranslate"><span class="pre">gemm-staging</span></code>, <code class="docutils literal notranslate"><span class="pre">split-sdma</span></code>, <code class="docutils literal notranslate"><span class="pre">split-rccl</span></code>,
 <code class="docutils literal notranslate"><span class="pre">fused-sdma</span></code> or <code class="docutils literal notranslate"><span class="pre">gemm-to-window</span></code>; other flags include <code class="docutils literal notranslate"><span class="pre">--quant</span></code>,
-<code class="docutils literal notranslate"><span class="pre">--chunk-plan</span></code>, <code class="docutils literal notranslate"><span class="pre">--ctr-order</span></code>, <code class="docutils literal notranslate"><span class="pre">--timing</span> <span class="pre">{sync,b2b,stream}</span></code>, <code class="docutils literal notranslate"><span class="pre">--timeline</span> <span class="pre">PATH</span></code>
-and <code class="docutils literal notranslate"><span class="pre">--no-war-credit</span></code>; <code class="docutils literal notranslate"><span class="pre">--waves</span> <span class="pre">4</span></code> runs the 4-wave bf16 GEMM (<code class="docutils literal notranslate"><span class="pre">--quant</span> <span class="pre">bf16</span></code>;
-its tile, 256x256, is what <code class="docutils literal notranslate"><span class="pre">--block-m</span> <span class="pre">0</span></code> picks). The transfer modes check what
-arrived from every source against a host reference; each run prints one
-<code class="docutils literal notranslate"><span class="pre">RESULT_JSON</span></code> line.
+<code class="docutils literal notranslate"><span class="pre">--chunk-plan</span></code>, <code class="docutils literal notranslate"><span class="pre">--ctr-order</span></code>, <code class="docutils literal notranslate"><span class="pre">--timing</span> <span class="pre">{sync,b2b,stream}</span></code>, <code class="docutils literal notranslate"><span class="pre">--timeline</span> <span class="pre">PATH</span></code>,
+<code class="docutils literal notranslate"><span class="pre">--no-war-credit</span></code>, <code class="docutils literal notranslate"><span class="pre">--fence</span></code> and <code class="docutils literal notranslate"><span class="pre">--[no-]peer-uncached</span></code>; <code class="docutils literal notranslate"><span class="pre">--waves</span> <span class="pre">4</span></code> runs the
+4-wave bf16 GEMM (<code class="docutils literal notranslate"><span class="pre">--quant</span> <span class="pre">bf16</span></code>; its tile, 256x256, is what <code class="docutils literal notranslate"><span class="pre">--block-m</span> <span class="pre">0</span></code>
+picks). The transfer modes check what arrived from every source against a host
+reference; each run prints one <code class="docutils literal notranslate"><span class="pre">RESULT_JSON</span></code> line.
 <code class="docutils literal notranslate"><span class="pre">sweep_inproc.py</span></code> runs a whole table in one process and skips rows its <code class="docutils literal notranslate"><span class="pre">--out</span></code>
 already holds, so a stopped sweep resumes.</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># one cell</span>
@@ -1044,7 +1065,10 @@ on a pure GEMM and changed which chunk count won.</p>
 <tr class="row-odd"><td><p>Wrong values, no error</p></td>
 <td><p>B differs between ranks; a scale is in the wrong layout (mxfp8 <code class="docutils literal notranslate"><span class="pre">a_scale</span></code> not through <code class="docutils literal notranslate"><span class="pre">preshuffle_a_scale</span></code>, <code class="docutils literal notranslate"><span class="pre">b_scale</span></code> not K-block major); or the scales were computed before padding.</p></td>
 </tr>
-<tr class="row-even"><td><p>Any other <code class="docutils literal notranslate"><span class="pre">ValueError</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ValueError:</span> <span class="pre">fence='none'</span> <span class="pre">with</span> <span class="pre">peer_uncached=False</span> <span class="pre">leaves</span> <span class="pre">the</span> <span class="pre">staged</span> <span class="pre">C</span> <span class="pre">in</span> <span class="pre">L2</span> <span class="pre">...</span></code></p></td>
+<td><p>Cached staging stores with no fence, on a cached cco window (<code class="docutils literal notranslate"><span class="pre">CCO_UNCACHED_WINDOW=0</span></code>): the copy engine would read memory the L2 has not written back. Keep the defaults, or pass <code class="docutils literal notranslate"><span class="pre">fence=&quot;leader&quot;</span></code>.</p></td>
+</tr>
+<tr class="row-odd"><td><p>Any other <code class="docutils literal notranslate"><span class="pre">ValueError</span></code></p></td>
 <td><p>An argument check; <a class="reference internal" href="#shapes-and-limits">7. Shapes and limits</a> lists them.</p></td>
 </tr>
 </tbody>

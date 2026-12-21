@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Attaching your own GEMM: the fusion hooks &mdash; MORI development (733c8cf83) documentation</title>
+  <title>Attaching your own GEMM: the fusion hooks &mdash; MORI development (8709fb8ce) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=3499e86a"></script>
+      <script src="_static/documentation_options.js?v=988c2cc5"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -259,7 +259,7 @@ checks that they do. A change to a signature, or to what an argument means,
 bumps the ABI version: <code class="docutils literal notranslate"><span class="pre">CCO_FUSION_ABI_VERSION</span></code> in the C++ and
 <code class="docutils literal notranslate"><span class="pre">FUSION_ABI_VERSION</span></code> in <code class="docutils literal notranslate"><span class="pre">ops.py</span></code>. The test records each version’s signatures,
 so a signature that changes without a bump fails it. The bitcode carries its
-version in a function name (<code class="docutils literal notranslate"><span class="pre">cco_fusion_abi_v1</span></code>). A binding checks it before
+version in a function name (<code class="docutils literal notranslate"><span class="pre">cco_fusion_abi_v2</span></code>). A binding checks it before
 its first call into that bitcode, so a stale bitcode (<code class="docutils literal notranslate"><span class="pre">MORI_CCO_BC</span></code>, a
 prebuilt one) is refused rather than called with misplaced arguments. A
 parameter added later gets the default that keeps the old behaviour, so the
@@ -355,7 +355,10 @@ layout.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">gemm_ag_tile_done</span></code>: the producer fence (<code class="docutils literal notranslate"><span class="pre">fence</span></code>, as <code class="docutils literal notranslate"><span class="pre">PRODUCER_FENCES</span></code>) and
 <code class="docutils literal notranslate"><span class="pre">post=&quot;lanes&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;serial&quot;</span></code>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">gemm_a2a_tile_done</span></code>: an even or uneven chunk plan (<code class="docutils literal notranslate"><span class="pre">chunk_plan_args</span></code>), either
-counter ordering (<code class="docutils literal notranslate"><span class="pre">ctr_order</span></code>), and the timeline stamps.</p></li>
+counter ordering (<code class="docutils literal notranslate"><span class="pre">ctr_order</span></code>), the timeline stamps, and the producer fence
+(<code class="docutils literal notranslate"><span class="pre">fence</span></code>, as <code class="docutils literal notranslate"><span class="pre">PRODUCER_FENCES</span></code>; ABI v2). Its default, <code class="docutils literal notranslate"><span class="pre">leader</span></code>, keeps v1’s
+behaviour, the publication for cached C stores. <code class="docutils literal notranslate"><span class="pre">gemm_a2a</span></code>’s FlyDSL kernels
+store their staged C write-through and pass <code class="docutils literal notranslate"><span class="pre">none</span></code>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">ag_gemm_wait_tile</span></code>: keyed by the row tile, so it serves the hook’s walk and a
 GEMM’s own order alike.</p></li>
 </ul>
