@@ -262,6 +262,12 @@ The switch stays in effect until the backing store is cleared or replaced.
 A pool clear or a temporary fall in utilization does not reset the policy.
 Without a pressure signal, the service stays in its initial mode.
 
+Keep a write path for after the switch: `UMBP_L1_DRAM_AHEAD` above 0,
+`UMBP_L1_DRAM_WRITE_AT_EVICTION=1` (the default), or both. With
+`UMBP_L1_DRAM_AHEAD=0` and `UMBP_L1_DRAM_WRITE_AT_EVICTION=0` nothing is
+written once the store has asked for space, and every last copy evicted from
+L1 after that is lost. The service warns about this combination at startup.
+
 The L1 stats (`Stats` RPC, `L1Client.stats()`) say what the store was given:
 `written_back_slots` (at eviction), `written_ahead_slots` (before it,
 write-through included), `loaded_slots`, `lost_slots`, and `published_slots`,

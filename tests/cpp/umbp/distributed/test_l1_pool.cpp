@@ -1829,6 +1829,25 @@ TEST_F(L1StoreTest, AdaptiveStoreDropTriggersEvenWithReleaseAndLoadRemoveDisable
   EXPECT_FALSE(store->Object("cold").empty());
 }
 
+// What the startup warning is about: adaptive with no write path for after the
+// switch. A block published before the store asks for space is written; one
+// published after it is written by nobody, and is lost when L1 evicts it.
+TEST_F(L1StoreTest, AdaptiveWithoutAheadOrEvictionWritesLosesWhatIsPublishedAfterPressure) {
+  adaptive = true;
+  Bring(/*ahead=*/0.0, /*write_at_eviction=*/false);
+  Cache(0, {"before"}, 1);
+  ASSERT_TRUE(Eventually([&] { return !store->Object("before").empty(); }));
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  manager->ReleaseToStore(kSlotBytes, 1);
+  Cache(0, {"after"}, 2);
+  EvictAll(0);
+  manager->StopBackingStore();
+  EXPECT_FALSE(store->Object("before").empty());
+  EXPECT_TRUE(store->Object("after").empty());
+  EXPECT_EQ(StatsOf("p0").lost_slots, 1u);
+}
+
 TEST_F(L1StoreTest, LoadAndRemoveGivesUpTheStoresCopyAndWritesTheBlockAgainAtEviction) {
   remove_on_load = true;
   Bring();

@@ -633,6 +633,12 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
         "gave up would not be written again");
     store_options_.remove_on_load = false;
   }
+  if (store_options_.adaptive && store_options_.ahead <= 0 && !store_options_.write_at_eviction) {
+    MORI_UMBP_WARN(
+        "[L1Pool] UMBP_L1_DRAM_WRITE=adaptive with UMBP_L1_DRAM_AHEAD=0 and "
+        "UMBP_L1_DRAM_WRITE_AT_EVICTION=0: once the store asks for space no block is written any "
+        "more, and a last L1 copy evicted after that is lost");
+  }
   if (store_options_.remove_on_load) {
     MORI_UMBP_INFO(
         "[L1Pool] load and remove{}: the store gives up a block {} ms after a pool has loaded it "
