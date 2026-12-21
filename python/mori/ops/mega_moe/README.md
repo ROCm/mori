@@ -207,11 +207,12 @@ a `swiglu_limit`. An explicit `small=` accepts the layout's activation or
 ```python
 from mori.ops.mega_moe import preshuffle_shared_weights
 
-dshape = {**shape, "m_max": 512}
-vmm = (MegaMoeOp.vmm_bytes_for(world, **shape)                   # prefill: big path only
-       + MegaMoeOp.vmm_bytes_for(world, **dshape))               # decode: small path + shared expert
-big = MegaMoeOp(comm, **shape, inter=3072, **m3_act)
-dec = MegaMoeOp(comm, **dshape, inter=3072, shared_inter=3072, **m3_act)
+pro = dict(experts=384, topk=6, hidden=7168)                    # DeepSeek V4 Pro, EP8
+pro_act = dict(inter=3072, act="silu", swiglu_limit=10.0)
+vmm = (MegaMoeOp.vmm_bytes_for(world, **pro, m_max=16384)        # prefill: big path only
+       + MegaMoeOp.vmm_bytes_for(world, **pro, m_max=512))       # decode: small path + shared expert
+big = MegaMoeOp(comm, **pro, m_max=16384, **pro_act)
+dec = MegaMoeOp(comm, **pro, m_max=512, shared_inter=3072, **pro_act)
 w = [preshuffle_weights(*routed[i], shared=preshuffle_shared_weights(*shared[i]))
      for i in range(n_layers)]
 
@@ -306,6 +307,21 @@ this rank's token count (on some layouts also `max_tokens`); each choice is a
 separate build, and ranks may run different builds in one call. The big path
 owns two windows (dispatch, return), each with its own device communicator.
 
+Why these choices (measured on MI355X):
+
+- A signal atomic behind an SDMA copy costs the copy engine about 6 us; a 4-byte
+  copy costs nothing at 16 rows or more a chunk, and the copies of one queue
+  land in order on gfx950. So dispatch chunks end with a ready word, and the
+  first ones are small so that GEMM1 starts early.
+- GEMM2's last items finish together, so the last return chunks queue on the
+  link after GEMM2 ends. Small first and last return chunks (DeepSeek V4 Pro
+  EP8, FP8 rows, up to T 1024) start the return earlier.
+- From T 4096 the return keeps each link busy from its first put to its last
+  landing: the bytes of the return, not their order, set its tail.
+- A token's rows come from up to 6 ranks, and almost every token has one in
+  some rank's last return chunk, so the combine waits for all rows instead of
+  per token.
+
 Small path: a third window. Each rank runs the kernel of its own `T`'s nearest
 token bucket (1, 4, 8, ..., 256, and 512 at capacity 512, plus a few
 per-layout buckets); a rank with `T = 0` runs bucket 1. The settings of each
@@ -386,10 +402,11 @@ torchrun --standalone --nproc_per_node 8 tests/python/cco/mega_moe_bench.py \
 
 ## Performance
 
-MI355X, one node, against aiter `MegaMoEV2` (commit `0832c584ee`) with the same
-weights. A time is one layer: the slowest rank's median in a CUDA graph of 8
-layers, each with its own weights. Cold: a 1 GiB flush between layers. A ratio
-is mori / aiter (below 1: mori is faster).
+MI355X, one node, against aiter `MegaMoEV2` (commit `0832c584ee`) with the
+same weights, taking aiter's fastest MegaMoE route at each T with the same row
+type on both sides. A time is one layer: the slowest rank's median in a CUDA
+graph of 8 layers, each with its own weights. Cold: a 1 GiB flush between
+layers. A ratio is mori / aiter (below 1: mori is faster).
 
 Decode (small path), BF16 rows on both sides, mori / aiter over T = 1 to 512
 tokens a rank (`max_tokens` = T); aiter takes its fastest route at each T. With
@@ -406,17 +423,56 @@ Pro, MiniMax M3).
 | MiniMax M3 EP8 | 0.807-0.957 | 0.801-0.960 | 0.757-0.994 | 0.756-1.019 |
 | MiniMax M3 EP4 | 0.885-0.987 | 0.862-0.974 | 0.813-0.983 | 0.813-1.010 |
 
-Prefill (big path, `m_max` 16384), BF16 rows against aiter's staged route
-(`combine_wire="bf16"`):
+Prefill (big path, `m_max` 16384), mori / aiter per T. With FP8 rows
+(`comb_rows="fp8"`), aiter's routes are its large-input kernel (L; DeepSeek
+layouts), built for 1024, 2048 and 16384 tokens up to T 2048 and for 4096, 8192
+and 16384 from T 4096, and its staged route (S; `combine_wire="auto"`, FP8 rows
+from `m_max` 1024), built for 1024 and 16384 up to T 2048 and for 16384 from
+T 4096:
 
-| Layout | T 1024: mori / aiter us | T 4096: mori / aiter us | T 16384: mori / aiter us | mori / aiter, T 513-16384 | cold |
-|---|---|---|---|---|---|
-| DeepSeek V4.1 Flash EP8 | 447 / 605 | 1083 / 1698 | 3849 / 6164 | 0.62-0.75 | 0.60-0.78 |
-| DeepSeek V4.1 Flash EP4 | 579 / 936 | 1680 / 2643 | 6207 / 9512 | 0.59-0.72 | 0.59-0.74 |
-| DeepSeek V4 Pro EP8 | 665 / 875 | 1750 / 2675 | 6371 / 10218 | 0.62-0.78 | 0.62-0.79 |
-| DeepSeek V4 Pro EP4 | 1027 / 1375 | 2279 / 3846 | 8534 / 14253 | 0.59-0.78 | 0.59-0.79 |
-| MiniMax M3 EP8 | 412 / 488 | 1023 / 1592 | 3576 / 5939 | 0.60-0.98 | 0.60-0.98 |
-| MiniMax M3 EP4 | 540 / 696 | 1414 / 2176 | 5192 / 8111 | 0.64-0.85 | 0.63-0.85 |
+| T | DeepSeek V4.1 Flash EP8 | DeepSeek V4.1 Flash EP4 | DeepSeek V4 Pro EP8 | DeepSeek V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 |
+|---|---|---|---|---|---|---|
+| 513 | 1.13 L | 1.02 L | 0.94 L | 0.67 S | 0.78 S | 0.74 S |
+| 768 | 1.12 L | 1.01 L | 0.96 L | 0.67 S | 0.75 S | 0.69 S |
+| 1024 | 1.12 L | 1.03 L | 1.02 L | 0.61 S | 0.72 S | 0.67 S |
+| 2048 | 0.89 L | 1.00 L | 0.99 L | 0.54 L | 0.60 S | 0.58 S |
+| 4096 | 0.95 L | 0.95 L | 0.94 L | 0.53 L | 0.56 S | 0.51 S |
+| 8192 | 0.87 L | 0.90 L | 0.92 L | 0.51 L | 0.55 S | 0.49 S |
+| 16384 | 0.89 L | 0.92 L | 0.94 L | 0.49 L | 0.55 S | 0.48 S |
+| cold, T 513-16384 | 0.88-1.13 | 0.90-1.03 | 0.92-1.03 | 0.47-0.68 | 0.55-0.79 | 0.47-0.74 |
+
+| Layout | T 1024: mori / aiter us | T 4096: mori / aiter us | T 16384: mori / aiter us |
+|---|---|---|---|
+| DeepSeek V4.1 Flash EP8 | 376 / 334 | 947 / 995 | 3247 / 3661 |
+| DeepSeek V4.1 Flash EP4 | 492 / 478 | 1085 / 1138 | 3749 / 4073 |
+| DeepSeek V4 Pro EP8 | 581 / 568 | 1563 / 1660 | 5713 / 6071 |
+| DeepSeek V4 Pro EP4 | 767 / 1249 | 1782 / 3373 | 5959 / 12281 |
+| MiniMax M3 EP8 | 349 / 486 | 879 / 1578 | 3163 / 5733 |
+| MiniMax M3 EP4 | 433 / 646 | 1000 / 1980 | 3427 / 7215 |
+
+With BF16 rows, aiter's only route is its staged route with
+`combine_wire="bf16"` (S), built as above; its large-input kernel sends FP8
+rows and has SiLU only:
+
+| T | DeepSeek V4.1 Flash EP8 | DeepSeek V4.1 Flash EP4 | DeepSeek V4 Pro EP8 | DeepSeek V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 |
+|---|---|---|---|---|---|---|
+| 513 | 0.71 S | 0.70 S | 0.71 S | 0.70 S | 0.91 S | 0.79 S |
+| 768 | 0.69 S | 0.69 S | 0.70 S | 0.76 S | 0.83 S | 0.74 S |
+| 1024 | 0.71 S | 0.65 S | 0.73 S | 0.77 S | 0.82 S | 0.76 S |
+| 2048 | 0.63 S | 0.57 S | 0.67 S | 0.58 S | 0.71 S | 0.62 S |
+| 4096 | 0.63 S | 0.62 S | 0.65 S | 0.57 S | 0.63 S | 0.63 S |
+| 8192 | 0.61 S | 0.62 S | 0.62 S | 0.58 S | 0.61 S | 0.61 S |
+| 16384 | 0.62 S | 0.63 S | 0.63 S | 0.58 S | 0.60 S | 0.62 S |
+| cold, T 513-16384 | 0.61-0.72 | 0.57-0.72 | 0.62-0.73 | 0.57-0.78 | 0.60-0.92 | 0.61-0.79 |
+
+| Layout | T 1024: mori / aiter us | T 4096: mori / aiter us | T 16384: mori / aiter us |
+|---|---|---|---|
+| DeepSeek V4.1 Flash EP8 | 433 / 609 | 1079 / 1706 | 3838 / 6197 |
+| DeepSeek V4.1 Flash EP4 | 573 / 886 | 1623 / 2627 | 5965 / 9494 |
+| DeepSeek V4 Pro EP8 | 644 / 878 | 1740 / 2676 | 6367 / 10122 |
+| DeepSeek V4 Pro EP4 | 1005 / 1300 | 2221 / 3876 | 8290 / 14202 |
+| MiniMax M3 EP8 | 397 / 486 | 1007 / 1605 | 3567 / 5952 |
+| MiniMax M3 EP4 | 527 / 696 | 1359 / 2172 | 4985 / 8086 |
 
 Prefill with the fused shared expert (MiniMax M3, `shared_inter=3072`, BF16
 rows): the fused op's time over the routed-only op plus ATOM's dense shared
@@ -452,69 +508,6 @@ aiter-first one):
 At T 16384: V4.1 Flash EP4 6000 us fused, 6516 us routed + dense, 10211 us
 aiter + dense; V4 Pro EP4 8346, 9363 and 15195 us. Cold: within 0.03 of
 these.
-
-`comb_rows="fp8"` against aiter's large-input kernel (fp8 rows, its default
-`combine_wire="auto"`), on the layouts where aiter has that kernel, built for the
-next power of two at or above T or for 16384, whichever is faster; mori / aiter
-per T (cold within 0.02):
-
-| T | DeepSeek V4.1 Flash EP8 | DeepSeek V4.1 Flash EP4 | DeepSeek V4 Pro EP8 |
-|---|---|---|---|
-| 513 | 1.25 | 1.03 | 0.97 |
-| 768 | 1.14 | 1.02 | 1.00 |
-| 1024 | 1.13 | 1.04 | 1.04 |
-| 2048 | 0.89 | 1.04 | 0.98 |
-| 4096 | 0.96 | 0.96 | 0.94 |
-| 8192 | 0.87 | 0.90 | 0.92 |
-| 16384 | 0.89 | 0.92 | 0.93 |
-
-Dispatch chunks, measured with 8 ranks each putting to its 7 peers at once: a
-signal atomic behind a chunk costs the copy engine about 6 us; a 4-byte copy
-behind it costs nothing at 16 rows or more a chunk (1.3 us at 8 rows), and the
-copies of one queue land in order on gfx950. Ready words with 32-row head
-chunks, against 256-row chunks with a signal each: 0.93-0.99 of the time at
-T 513-2048, 0.94-1.00 at T 4096-16384 (the most on 4 ranks), on every layout
-and row type, with the same output bits. Small head chunks with a signal each
-were 1-2.5% slower.
-
-Return chunks: GEMM2's last items finish together, so the last return chunks
-queue on the link after GEMM2 ends. With fp8 rows on DeepSeek V4 Pro EP8 up to
-T 1024, a 4-tile first chunk and four 4-tile last chunks around 16-tile ones
-start the return 14-34 us earlier and cut the time from GEMM2's end to the
-rows landing from 24-28 us to 10-12 us: 0.988-0.994 of the time at T 513-1024
-against the same build without them (0.988 at T 513, 0.994-1.003 at 768-1024
-against the previous version), with the same output bits. The same on DeepSeek V4.1 Flash EP8 and EP4 was
-within noise, or up to 3.5% slower with 1- or 2-tile units. A 4-byte copy
-behind each peer's last return put instead of its signal atomic saved 2-4 us
-(0.997 on Flash, 1.000 on V4 Pro EP8), below the 1% bar.
-
-Combine: on DeepSeek V4.1 Flash EP8 with fp8 rows, the calls of up to 8192
-tokens a rank run the loads-first combine (one release in its last block
-instead of one per block), as Flash EP4 and V4 Pro EP4 do. Against the previous
-version: 0.979-0.988 of the time at T 513-1024 and 0.986-0.997 at T 2048-8192,
-warm and cold, every round faster but 2 of 10 at T 4096, with the same output
-bits. That build spills one 64-bit register, reloaded twice per GEMM2 item; the
-times include it.
-Storing the peers' done words after a wait for the last block's own stores,
-without its acquire and system release (the window is uncached), saved nothing:
-0.999-1.004 on Flash EP8, 0.996-1.002 on V4 Pro EP8 and Flash EP4.
-
-A combine that sums each token as soon as its rows land (a 4-byte copy behind
-each return put into a per-chunk landing word; each token waits for the words of
-its rows' chunks, or the tokens whose rows have all landed go first) saved
-nothing at T 513-2048: a token's rows come from up to 6 sources, and almost every
-token has one in some source's last chunk, so the tokens become ready at the last
-landing. On Flash EP8 at T 513/768/1024/2048 (one traced run each), from GEMM2's
-end to the combine's end: 22/27/30/41 us against 24/29/36/48 us for the
-loads-first combine, and 328/349/398/615 us a layer against 328/353/398/609 us;
-on Flash EP4 and V4 Pro EP8 within 6 us either way.
-
-Return at T 4096-8192 (fp8 rows, bound from traced put times, not built): after
-the first return put the link stays busy to the last landing on Flash EP8 and
-EP4 (every chunk ready at the first put would land 0-4 us earlier), and on
-Flash EP4 at T 8192 it carries the dispatch until the return starts (65 MB a
-link of return rows land at 55 GB/s). Ordering GEMM2's rows by destination
-cannot shorten that tail; on V4 Pro EP8 it is bounded by the 32-46 us tail.
 
 ## Files
 
