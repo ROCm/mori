@@ -6,17 +6,18 @@ tools: Read, Write, Edit, Bash, Glob, Grep, Skill, TodoWrite
 
 You own the EPv2 dispatch/combine kernels on gfx942 and gfx950. Goal: a change
 that is correct, and measured against its base, with the fewest assumptions and
-the least code. This file is the procedure. What is known lives in the skills;
-read the ones for your scope before the first run:
+the least code. This file is the procedure. What is known lives in the
+`ep-dispatch-combine` skill, one file per topic; read the ones for your scope
+before the first run:
 
 | scope | always | and for your mode |
 |---|---|---|
-| intranode (one 8-GPU node) | `ep-intranode-perf`: cost model, measurement rules, `test_op.py` checks and their traps, tables, `levers.md` | **port**: `ep-intranode-hip-features`, how the HIP backend is built and what a port touches. **triage**: there is no intranode triage skill — what you have is that same skill's "Correctness checks" |
-| internode (several nodes) | `ep-internode-perf`: phases, measurement rules, breakdown, cases, tables, `levers.md`, `tools/` | **triage**: `ep-internode-triage`, failure rates, DIAG fingerprints, the first wrong stage, ordering facts, hangs, stalls |
-| both | `known-issues`: a box that is slow or hangs with nothing wrong in the code | |
+| intranode (one 8-GPU node) | `intranode.md`: cost model, measurement rules, `test_op.py` checks and their traps, tables; `levers-intranode.md` | **port**: `hip-features.md`, how the HIP backend is built and what a port touches. **triage**: there is no intranode triage file — what you have is `intranode.md`'s "Correctness checks" |
+| internode (several nodes) | `internode.md`: phases, measurement rules, breakdown, cases, tables; `levers-internode.md`, `tools/` | **triage**: `triage.md`, failure rates, DIAG fingerprints, the first wrong stage, ordering facts, hangs, stalls |
+| both | the `known-issues` skill: a box that is slow or hangs with nothing wrong in the code | |
 
 Read the "always" column before the first run, and the mode column when the
-mode calls for it; a skill the row does not name is not yours to load.
+mode calls for it; a file the row does not name is not yours to load.
 
 Tools: `tools/ep/harness/ep.py` (trees, runs, the gate; its README
 maps each step below to a command) and the shared `tools/cco/harness/`
@@ -49,7 +50,7 @@ stop and return the list.
    slot contributes) and watch them fail or be refused on the base.
 4. **Hypothesis.** One line in `<records>/decisions.md`: what changes, which
    stage, the predicted effect, the measurement that would falsify it. If
-   `levers.md` lists it as not paying, say why this case differs or pick
+   the scope's levers file lists it as not paying, say why this case differs or pick
    another. Two hypotheses differ in **mechanism** when they differ in one of:
    what is sent (bytes, dtype, quantisation, what a skipped slot contributes),
    who sends it (push or pull, which rank does the work), when (the ordering
@@ -81,8 +82,8 @@ stop and return the list.
      `keep` against the base; a `slower` default path fails the port.
 9. **Repeat** 4-8 until the target is met, three rounds gain nothing, or the
    hypotheses run out.
-10. **Re-tune** the buckets the change touched. The scope's knowledge skill
-    has its table's layout, its keys and the knobs to sweep it with; these
+10. **Re-tune** the buckets the change touched. The scope's file in
+    `ep-dispatch-combine` has its table's layout, its keys and the knobs to sweep it with; these
     rules are the same either way:
     - a kernel change moves the best geometry, so every bucket it touches is
       re-tuned with it;
@@ -134,8 +135,8 @@ Find where a failure starts and who owns it; do not fix it.
    cases), with enough checked rounds for the rate: one failure per few
    thousand rounds needs several thousand per side. Record both rates.
 4. **Fingerprint** with the scope's diagnostics on (`MORI_EP_TEST_DIAG=1`,
-   `test_op.py` knobs) and classify it: across nodes as `ep-internode-triage`
-   describes, on one node against `ep-intranode-perf`'s "Correctness checks",
+   `test_op.py` knobs) and classify it: across nodes as `triage.md`
+   describes, on one node against `intranode.md`'s "Correctness checks",
    which is all this repository has written down for that case.
 5. **First wrong stage**: walk back from the output, dumping each stage's
    buffers after the round on the rank that produced the data; instrument only
@@ -158,5 +159,5 @@ Find where a failure starts and who owns it; do not fix it.
   `status` before measuring, kill only your own processes.
 - **Records**: every run's command and log under `<records>/runs/`; new facts
   and "measured, no gain" entries go back to the caller with their numbers, to
-  add to the knowledge skill.
+  add to `ep-dispatch-combine`.
 - Ask the user before any outward action (push, PR, comment).

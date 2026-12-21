@@ -1,19 +1,3 @@
----
-name: ep-internode-triage
-description: >-
-  What is known about failures of the EPv2 internode dispatch/combine
-  (dispatch_combine_v2 InterNodeV2 / InterNodeV2LL) across nodes: what an
-  intermittent failure rate means and how many rounds decide it, what each
-  MORI_EP_TEST_DIAG fingerprint says ("never written", an ordering race,
-  arithmetic), how to find the first stage whose bytes are wrong (source rows,
-  sender staging, wire, forwarder, reduction), the ordering facts of
-  flag-after-data signalling, where hangs come from, and the retransmit stalls
-  of a lossy fabric. The ep-kernel agent runs its triage mode on it. Read it
-  directly when test or stress reports mismatches, a run hangs or returns NO
-  RESULT, or a bench has rounds tens to hundreds of milliseconds slower than
-  the rest. Harness: ep-internode-perf/harness.
----
-
 # EP internode triage
 
 Commands are `ep.py` subcommands (`tools/ep/harness/`, README

@@ -1,18 +1,3 @@
----
-name: ep-intranode-perf
-description: >-
-  What is known about EPv2 intranode dispatch/combine speed and correctness on
-  one 8-GPU gfx942/gfx950 node (dispatch_combine_v2, HIP and FlyDSL backends):
-  where a call spends its time, the measurement rules and why each exists, the
-  test_op.py checks that catch the bugs kernel changes make and how such checks
-  go vacuous, how the tuning tables compose and how a row is chosen, which
-  levers moved latency and which did not (levers.md). The ep-kernel agent runs
-  its loop on it, with the harness in tools/ep/harness. Read it
-  directly to judge an intranode number, a tuning row or a test. Multi-node:
-  ep-internode-perf. HIP backend structure: ep-intranode-hip-features. Not
-  gfx1250 / gfx125x.
----
-
 # EP intranode: speed and correctness
 
 ## Where the time goes
@@ -40,7 +25,7 @@ rows.
   one with `MORI_V2_KERNEL_BACKEND` or `cfg.kernel_backend`. A result never
   carries over between backends, archs or device models.
 
-`levers.md` has the effect sizes behind these statements.
+`levers-intranode.md` has the effect sizes behind these statements.
 
 ## Measurement rules
 

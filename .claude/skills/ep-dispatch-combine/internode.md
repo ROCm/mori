@@ -1,19 +1,3 @@
----
-name: ep-internode-perf
-description: >-
-  What is known about EPv2 internode dispatch/combine speed across nodes
-  (dispatch_combine_v2 InterNodeV2 / InterNodeV2LL,
-  src/ops/dispatch_combine_v2/ep_internode_kernel.hpp, their tuning tables):
-  how a phase spends its time, the measurement rules that keep a multi-node
-  A/B honest, how to break a phase down and what a ceiling experiment or a
-  compile check tells you, the correctness cases that matter, how a tuning row
-  is chosen, which levers moved latency and which did not (levers.md), and
-  reference tools (tools/: the roofline model, XGMI probes). The ep-kernel
-  agent runs its loop on it, with the harness in tools/ep/harness.
-  Read it directly to judge an internode number or a tuning row. Wrong data, hangs and stalls:
-  ep-internode-triage.
----
-
 # EP internode: speed
 
 The internode op runs each phase as a short sequence of kernels: dispatch is a
@@ -22,7 +6,7 @@ PEs, syncs); combine is an optional sync copy, the network kernel (intra-node
 gather, relay gather to the remote nodes, barrier) and a final reduction. A
 change anywhere can move time between them and between ranks, so every claim
 is made on the phase totals, over all ranks, against the old code in the same
-session. `levers.md` lists what has and has not paid off, with effect sizes;
+session. `levers-internode.md` lists what has and has not paid off, with effect sizes;
 the commands named here are `ep.py` subcommands
 (`tools/ep/harness/`, README there) and the shared `ab.py`.
 
@@ -107,7 +91,7 @@ The agent's Rules hold; several nodes add these.
   NIC and divide by what the NIC sustains at that QP count and message size
   (`ib_write_bw` between two nodes). If the marginal cost per token already
   matches line rate, the remaining time is network and kernel work will not
-  move it; spread it over more QPs instead (levers.md). `tools/roofline.py`
+  move it; spread it over more QPs instead (`levers-internode.md`). `tools/roofline.py`
   does this per token count: NIC and XGMI bytes (metadata included), the
   floor L0 + bytes / bandwidth, a fixed + bytes / BW fit, and the measured
   share. Keep the L0 term: bytes over bandwidth alone puts small token counts
@@ -146,7 +130,7 @@ passed with `--cases`.
 After each: no `NO RESULT` (hang), no leftover ranks (`ep.py run` clears its
 own). A failure rate only means something next to the old tree's rate on the
 same nodes in the same session (`ep.py soak` runs both in one invocation;
-ep-internode-triage).
+`triage.md`).
 
 ## Tuning tables
 

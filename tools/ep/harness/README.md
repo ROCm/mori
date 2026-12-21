@@ -9,16 +9,16 @@ several shells interleave and never overlap: queue one by starting it.
 
 ## What is known, and where
 
-This directory holds the tools. What they have measured is in four skills, each
-entered on its own — the `ep-kernel` agent routes to them by scope and mode, and a
-person can read one directly:
+This directory holds the tools. What they have measured is in one skill,
+`.claude/skills/ep-dispatch-combine/`, a file per topic — the `ep-kernel` agent
+routes to them by scope and mode, and a person can read one directly:
 
-| Skill | Read it when |
+| File | Read it when |
 |---|---|
-| `ep-intranode-perf` | judging a number, a tuning row or a `test_op.py` check on one 8-GPU box |
-| `ep-internode-perf` | the same across nodes: phases, the breakdown, the wire bound, `levers.md`, `tools/` |
-| `ep-internode-triage` | wrong data, a hang or `NO RESULT`, or rounds far slower than the rest |
-| `ep-intranode-hip-features` | adding or reviewing a feature in the HIP intranode backend |
+| `intranode.md` | judging a number, a tuning row or a `test_op.py` check on one 8-GPU box |
+| `internode.md` | the same across nodes: phases, the breakdown, the wire bound, `levers-internode.md`, `tools/` |
+| `triage.md` | wrong data, a hang or `NO RESULT`, or rounds far slower than the rest |
+| `hip-features.md` | adding or reviewing a feature in the HIP intranode backend |
 
 ## Steps the ep-kernel agent names
 

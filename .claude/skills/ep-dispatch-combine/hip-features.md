@@ -1,16 +1,3 @@
----
-name: ep-intranode-hip-features
-description: >-
-  How the EPv2 HIP intranode backend on gfx942/gfx950 (dispatch_combine_v2) is
-  put together, and what a feature added or ported to it has to touch and
-  prove: EpRequest/EpCfg fields, MakeEpCfg and EpCfgIsValid, entry names and
-  body selection, the kernel as a template over the Cfg, the local-kernel
-  family, hip_backend's plan requests, gate and capabilities, the base-op
-  seam, the rules that kept earlier ports correct, and the tests each port
-  needs. The ep-kernel agent reads it in port mode; read it directly
-  to review such a change. Speed, checks and the harness: ep-intranode-perf.
----
-
 # Adding a feature to the EPv2 HIP intranode backend
 
 The HIP backend renders a C++ Cfg into JIT source, so every feature is a
@@ -80,8 +67,7 @@ Python (`python/mori/ops/dispatch_combine_v2/`):
 - **Stage reads through the arena are peer-written.** Read them at system
   scope or after the kernel boundary, and drain a block's peer stores before
   it signals (`s_waitcnt 0` before the grid arrival).
-- **Issue loads before using them** in new device loops (levers.md in
-  ep-intranode-perf) -- write it that way the first time.
+- **Issue loads before using them** in new device loops (`levers-intranode.md`) -- write it that way the first time.
 - **FlyDSL behaviour changes are deliberate**, stated in the PR, and covered
   by a test (an exception type, a capability that became conditional).
 
@@ -92,7 +78,7 @@ Python (`python/mori/ops/dispatch_combine_v2/`):
 - **Gate unit tests** without a GPU: build the backend with
   `object.__new__(EpDispatchCombineOpHip)` and set `_arch` and `_is1250`.
 - **`test_op.py`** with `MORI_V2_KERNEL_BACKEND=hip`, using the knobs in
-  ep-intranode-perf's correctness gate; add a knob when the feature needs its
+  `intranode.md`'s "Correctness checks"; add a knob when the feature needs its
   own invariant, and make its expectation independent of the kernel's output.
 - **The intranode pytest suite**: a `hip-...` case per mode (the case env sets
   `MORI_V2_KERNEL_BACKEND`), skipped on archs whose backend refuses it.
