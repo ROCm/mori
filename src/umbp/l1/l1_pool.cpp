@@ -1689,6 +1689,10 @@ void PoolManager::AskPeersLocked(std::unique_lock<std::mutex>& lock, Pool* pool,
   const std::string group = pool->group;
   const std::string layout = pool->peer_layout;
   const std::vector<uint64_t> units = Units(*pool);
+  // The key space this server reads the store in: a peer in another one
+  // writes where a fetch here does not look.
+  const Group* asked_group = pool->content_group;
+  const uint64_t generation = asked_group == nullptr ? 0 : asked_group->generation;
   // An answer is as old as its question: stamped with the time before it.
   const auto asked_at = now_();
   peer_holds_retry_.resize(peers.size());
@@ -1716,7 +1720,7 @@ void PoolManager::AskPeersLocked(std::unique_lock<std::mutex>& lock, Pool* pool,
       if (keys.empty() || !ValidPeerShape(keys, units)) continue;
       PeerHoldsResult answer;
       try {
-        answer = peers[p]->Holds(group, keys, units, layout);
+        answer = peers[p]->Holds(group, keys, units, layout, generation);
       } catch (const std::exception& error) {
         answer.status = Status::Error(error.what());
       } catch (...) {
@@ -1750,6 +1754,11 @@ void PoolManager::AskPeersLocked(std::unique_lock<std::mutex>& lock, Pool* pool,
   }
   pool->peer_holds_calls += calls;
   pool->peer_holds_keys += asked;
+  // A Clear meanwhile: the answers were for a key space this group has left.
+  if (pool->content_group != asked_group ||
+      (asked_group != nullptr && asked_group->generation != generation)) {
+    std::fill(held.begin(), held.end(), false);
+  }
   const uint64_t before = pool->peer_held_ahead_slots;
   std::vector<StoreSlot> write;
   for (size_t i = 0; i < slots->size(); ++i) {
@@ -1758,6 +1767,10 @@ void PoolManager::AskPeersLocked(std::unique_lock<std::mutex>& lock, Pool* pool,
     Slot& s = pool->slots[candidate.slot];
     // Another key by now, or none: the answer was not about this content.
     if (s.content == nullptr || s.content->first != candidate.key) continue;
+    // Load and remove gave the key up in the store after the peer was asked:
+    // the peer may hold it on the strength of a write the store answered with
+    // that copy. Neither believed nor written now; asked about again.
+    if (held[i] && s.peer_removed_at >= asked_at) continue;
     if (held[i]) {
       if (!s.peer_held) ++pool->peer_held_ahead_slots;
       s.peer_held = true;
@@ -1875,6 +1888,19 @@ void PoolManager::RemoveWorker() {
           if (entry != group->content.end() && entry->second.stored) {
             ClearStoredLocked(&entry->second);
             unstored = true;
+          }
+          // Peer last copy: a peer may have had its write of this key answered
+          // with the copy the store has just freed, and dropped its own. What
+          // it said before does not stand: the slots are asked about again.
+          if (entry != group->content.end() && store_options_.peer_last_copy) {
+            const auto removed_at = now_();
+            for (const Holder& holder : entry->second) {
+              Slot& held = holder.pool->slots[holder.slot];
+              // Only a slot that had an answer has the writer woken for it.
+              if (held.peer_held) unstored = true;
+              held.peer_held = false;
+              held.peer_removed_at = removed_at;
+            }
           }
         }
       } else if (RemoveOnLoadLocked() && pinned[i].tries + 1 < kRemoveTries) {
@@ -3865,9 +3891,24 @@ PeerProbeResult PoolManager::Probe(const std::string& group, const std::vector<s
   return result;
 }
 
+bool PoolManager::WritesLastCopyLocked(const std::string& group, const std::string& key,
+                                       const std::string& layout) {
+  // What a fetch could read from here, as Probe counts it: a copy still
+  // being written, or in a pool that is no fetch source, is not held.
+  if (PeerSourceLocked(group, key, layout) == nullptr) return false;
+  const Holders& holders = groups_.find(group)->second.content.find(key)->second;
+  // In the store already, on its way there, or being dropped by it: nothing
+  // this server writes again when the copy goes. Another server's load and
+  // remove may have freed a stored key since, which this one is not told.
+  if (!OfferableLocked(holders)) return false;
+  // Whichever copy goes last has to have the store under it.
+  return std::all_of(holders.begin(), holders.end(),
+                     [this](const Holder& holder) { return BackedLocked(holder.pool); });
+}
+
 PeerHoldsResult PoolManager::Holds(const std::string& group, const std::vector<std::string>& keys,
                                    const std::vector<uint64_t>& unit_bytes,
-                                   const std::string& layout) {
+                                   const std::string& layout, uint64_t generation) {
   PeerHoldsResult result;
   std::lock_guard<std::mutex> lock(mutex_);
   if (!ValidPeerShape(keys, unit_bytes) || layout.size() > (1 << 20)) {
@@ -3878,11 +3919,16 @@ PeerHoldsResult PoolManager::Holds(const std::string& group, const std::vector<s
     result.status = Status::Error("native L1 peer layout does not match group");
     return result;
   }
-  // What a fetch could read from here, as Probe counts it: a copy still
-  // being written, or in a pool that is no fetch source, is not held.
+  // The asker leaves what is held here to this server, so only a key this
+  // server will write itself counts: it writes last copies at their eviction,
+  // does not leave them to its peers in turn, and writes where the asker
+  // looks (after a Clear on either side the two use different key spaces).
+  const auto found = groups_.find(group);
+  const bool writes = store_options_.write_at_eviction && !store_options_.peer_last_copy &&
+                      found != groups_.end() && found->second.generation == generation;
   result.held.reserve(keys.size());
   for (const std::string& key : keys)
-    result.held.push_back(PeerSourceLocked(group, key, layout) != nullptr);
+    result.held.push_back(writes && WritesLastCopyLocked(group, key, layout));
   return result;
 }
 
