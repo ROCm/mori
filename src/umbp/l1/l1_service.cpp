@@ -39,6 +39,7 @@ namespace pb = ::umbp::l1;
 
 // Everything but Attach is slot bookkeeping or a bounded copy.
 constexpr std::chrono::seconds kCallDeadline{120};
+constexpr std::chrono::seconds kReservationDeadline{90};
 // Peer RPCs only probe or acquire/release metadata; they never copy payload.
 // Each Fetch window may visit eight peers, then acquire/release one read.
 // Bound each control call so one unavailable peer does not consume the caller's
@@ -102,6 +103,26 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
     SetStatus(result.status, response);
     for (uint32_t slot : result.slots) response->add_slots(slot);
     for (std::string& key : result.evicted_keys) response->add_evicted_keys(std::move(key));
+    return grpc::Status::OK;
+  }
+
+  grpc::Status Reserve(grpc::ServerContext*, const pb::AllocateRequest* request,
+                       pb::AllocateResponse* response) override {
+    AllocateResult result =
+        manager_->Reserve(request->pool_id(), request->count(), request->min_count());
+    SetStatus(result.status, response);
+    for (uint32_t slot : result.slots) response->add_slots(slot);
+    for (std::string& key : result.evicted_keys) response->add_evicted_keys(std::move(key));
+    response->set_reservation(result.reservation);
+    for (uint32_t slot : result.pending_slots) response->add_pending_slots(slot);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status WaitWritable(grpc::ServerContext*, const pb::WaitWritableRequest* request,
+                            pb::StatusResponse* response) override {
+    std::vector<uint32_t> slots(request->slots().begin(), request->slots().end());
+    SetStatus(manager_->WaitWritable(request->pool_id(), request->reservation(), slots,
+                                     request->drop_queued()), response);
     return grpc::Status::OK;
   }
 
@@ -243,6 +264,7 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
       out->set_written_ahead_slots(stats.written_ahead_slots);
       out->set_loaded_slots(stats.loaded_slots);
       out->set_lost_slots(stats.lost_slots);
+      out->set_dropped_queued_slots(stats.dropped_queued_slots);
       out->set_tier_micros(stats.tier_micros);
       out->set_published_slots(stats.published_slots);
       out->set_offered_slots(stats.offered_slots);
@@ -537,6 +559,42 @@ AllocateResult L1Client::Allocate(const std::string& pool_id, uint32_t count, ui
   return result;
 }
 
+AllocateResult L1Client::Reserve(const std::string& pool_id, uint32_t count, uint32_t min_count) {
+  pb::AllocateRequest request;
+  request.set_pool_id(pool_id);
+  request.set_count(count);
+  request.set_min_count(min_count);
+  pb::AllocateResponse response;
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + kReservationDeadline);
+  AllocateResult result;
+  result.status = FromResponse(impl_->stub_->Reserve(&context, request, &response), response);
+  if (!result.status.ok) return result;
+  if (response.pending_slots_size() && !response.reservation()) {
+    result.status = Status::Error("reserve: pending slots returned without a reservation");
+    return result;
+  }
+  result.slots.assign(response.slots().begin(), response.slots().end());
+  result.evicted_keys.assign(response.evicted_keys().begin(), response.evicted_keys().end());
+  result.reservation = response.reservation();
+  result.pending_slots.assign(response.pending_slots().begin(), response.pending_slots().end());
+  return result;
+}
+
+Status L1Client::WaitWritable(const std::string& pool_id, uint64_t reservation,
+                              const std::vector<uint32_t>& slots, bool drop_queued) {
+  pb::WaitWritableRequest request;
+  request.set_pool_id(pool_id);
+  request.set_reservation(reservation);
+  request.set_drop_queued(drop_queued);
+  request.mutable_slots()->Reserve(static_cast<int>(slots.size()));
+  for (uint32_t slot : slots) request.add_slots(slot);
+  pb::StatusResponse response;
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + kReservationDeadline);
+  return FromResponse(impl_->stub_->WaitWritable(&context, request, &response), response);
+}
+
 Status L1Client::Commit(const std::string& pool_id, uint64_t committed, uint32_t part,
                         uint32_t timeout_ms) {
   if (timeout_ms == 0) return Status::Error("commit timeout_ms must be positive");
@@ -669,6 +727,7 @@ Status L1Client::Stats(std::vector<PoolStats>* out) {
     stats.written_ahead_slots = in.written_ahead_slots();
     stats.loaded_slots = in.loaded_slots();
     stats.lost_slots = in.lost_slots();
+    stats.dropped_queued_slots = in.dropped_queued_slots();
     stats.tier_micros = in.tier_micros();
     stats.published_slots = in.published_slots();
     stats.offered_slots = in.offered_slots();

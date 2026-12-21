@@ -29,6 +29,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -1286,6 +1287,7 @@ class L1StoreTest : public L1PoolTest {
     options.ahead = ahead;
     options.write_at_eviction = write_at_eviction;
     options.write_at_publish = write_at_publish;
+    options.adaptive = adaptive;
     options.threads = 2;
     options.release_held = release_held;
     options.remove_on_load = remove_on_load;
@@ -1355,10 +1357,254 @@ class L1StoreTest : public L1PoolTest {
   }
 
   std::shared_ptr<FakeStore> store;
+  bool adaptive = false;
   bool release_held = true;      // UMBP_L1_STORE_EVICT_HELD
   bool remove_on_load = false;   // UMBP_L1_DRAM_LOAD_REMOVE
   uint32_t remove_delay_ms = 0;  // UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS
 };
+
+TEST_F(L1StoreTest, ReservationProtectsOldBytesAndExpiresOnRelease) {
+  Bring();
+  const auto ids = Cache(0, {"a", "b"}, 17);
+  ASSERT_EQ(manager->Allocate("p0", kSlots - 2).slots.size(), kSlots - 2);
+  std::promise<void> allow_copy;
+  store->on_call = [gate = allow_copy.get_future().share()] {
+    gate.wait_for(std::chrono::seconds(5));
+  };
+  const auto grant = manager->Reserve("p0", 2);
+  ASSERT_TRUE(grant.status.ok);
+  ASSERT_NE(grant.reservation, 0u);
+  ASSERT_EQ(grant.slots, ids);
+  EXPECT_EQ(grant.pending_slots, ids);
+  EXPECT_TRUE(manager->HasPendingCopies());
+  EXPECT_FALSE(manager->Apply("p0", {{OpKind::kRelease, ids[0], ""}}).ok);
+  EXPECT_FALSE(manager->Apply("p0", {{OpKind::kPublish, ids[0], "new"}}).ok);
+  FetchOptions into;
+  into.dst_slots = ids;
+  EXPECT_FALSE(manager->Fetch("p0", {"a", "b"}, into).status.ok);
+  EXPECT_FALSE(manager->WaitWritable("p0", grant.reservation + 1, ids).ok);
+  EXPECT_FALSE(manager->WaitWritable("p1", grant.reservation, ids).ok);
+  EXPECT_FALSE(manager->WaitWritable("p0", grant.reservation, {ids[0], kSlots}).ok);
+  auto wait = std::async(std::launch::async, [&] {
+    return manager->WaitWritable("p0", grant.reservation, {ids[0]});
+  });
+  EXPECT_EQ(wait.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+  allow_copy.set_value();
+  EXPECT_TRUE(wait.get().ok);
+  EXPECT_TRUE(manager->WaitWritable("p0", grant.reservation, ids).ok);
+  Fill(0, ids[0], 90);
+  std::vector<uint8_t> old(kUnitA, 17);
+  old.insert(old.end(), kUnitB, 117);
+  EXPECT_EQ(store->Object("a"), old);
+  ASSERT_TRUE(manager->Apply("p0", {{OpKind::kPublish, ids[0], "new"},
+                                    {OpKind::kRelease, ids[0], ""}}).ok);
+  EXPECT_FALSE(manager->WaitWritable("p0", grant.reservation, ids).ok);
+  const auto again = manager->Reserve("p0", 1);
+  ASSERT_EQ(again.pending_slots, std::vector<uint32_t>{ids[0]});
+  EXPECT_NE(again.reservation, grant.reservation);
+  EXPECT_TRUE(manager->WaitWritable("p0", again.reservation, {ids[0]}).ok);
+  EXPECT_FALSE(manager->WaitWritable("p0", grant.reservation, {ids[0]}).ok);
+  EXPECT_TRUE(manager->WaitWritable("p0", grant.reservation, {ids[1]}).ok);
+  ASSERT_TRUE(manager->Open("p0").status.ok);
+  EXPECT_FALSE(manager->WaitWritable("p0", grant.reservation, {ids[1]}).ok);
+}
+
+TEST_F(L1StoreTest, ReservationOnlyFencesDirtyRequiredVictims) {
+  Bring();
+  const auto ids = Cache(0, {"a", "b"}, 1);
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);
+  const auto clean = manager->Reserve("p0", kSlots, kSlots - 2);
+  ASSERT_EQ(clean.slots.size(), kSlots - 2);
+  EXPECT_EQ(clean.reservation, 0u);
+  EXPECT_TRUE(clean.pending_slots.empty());
+  const auto mixed = manager->Reserve("p0", 2);
+  ASSERT_TRUE(mixed.status.ok);
+  EXPECT_EQ(mixed.slots.size(), 2u);
+  EXPECT_EQ(mixed.pending_slots, std::vector<uint32_t>{ids[1]});
+  EXPECT_FALSE(manager->WaitWritable("p0", mixed.reservation, {ids[0]}).ok);
+  ASSERT_TRUE(manager->WaitWritable("p0", mixed.reservation, {ids[1]}).ok);
+  EXPECT_EQ(store->written, 1);
+  EXPECT_EQ(Written(), 1u);
+}
+
+TEST_F(L1StoreTest, ReservationMakesEarlierBatchesWritableBeforeLaterCopiesFinish) {
+  Bring();
+  constexpr uint32_t kMany = 257;
+  constexpr uint64_t kUnit = 8;
+  Layout layout;
+  layout.num_slots = kMany;
+  layout.regions = {Region{0, kUnit}};
+  ASSERT_TRUE(manager->Attach("big", "many", 2, kMany * kUnit).status.ok);
+  ASSERT_TRUE(manager->BindLayout("big", layout).ok);
+  ASSERT_EQ(manager->Open("big").num_slots, kMany);
+  const auto original = manager->Allocate("big", kMany);
+  ASSERT_EQ(original.slots.size(), kMany);
+  std::vector<Op> ops;
+  for (uint32_t id : original.slots) {
+    std::memset(api->bases[2] + id * kUnit, 7, kUnit);
+    ops.push_back(Op{OpKind::kPublish, id, "k" + std::to_string(id)});
+    ops.push_back(Op{OpKind::kRelease, id, ""});
+  }
+  ASSERT_TRUE(manager->Apply("big", ops).ok);
+  // Two store calls in the first 128-slot batch. Block all later calls.
+  auto calls = std::make_shared<std::atomic<int>>(0);
+  std::promise<void> allow_tail;
+  store->on_call = [calls, gate = allow_tail.get_future().share()] {
+    if (++*calls > 2) gate.wait_for(std::chrono::seconds(5));
+  };
+  const auto grant = manager->Reserve("big", kMany);
+  ASSERT_EQ(grant.pending_slots.size(), kMany);
+  ASSERT_TRUE(manager->WaitWritable("big", grant.reservation, {grant.pending_slots[0]}).ok);
+  EXPECT_EQ(store->written, 128);
+  EXPECT_FALSE(manager->Apply("big", {{OpKind::kRelease, grant.pending_slots.back(), ""}}).ok);
+  auto detach = std::async(std::launch::async, [&] { return manager->Detach("big"); });
+  EXPECT_EQ(detach.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+  allow_tail.set_value();
+  EXPECT_TRUE(detach.get().ok);
+  EXPECT_EQ(store->written, kMany);
+  EXPECT_EQ(store->removes, 1);
+  EXPECT_FALSE(manager->WaitWritable("big", grant.reservation, grant.pending_slots).ok);
+}
+
+// Signal entry to the fake store before it reads any bytes. The 5 s bound
+// lets a failing test unwind even if a wait unexpectedly blocks the caller.
+struct ReservationStoreGate {
+  explicit ReservationStoreGate(FakeStore& store) {
+    auto entered = std::make_shared<std::promise<void>>();
+    started = entered->get_future();
+    store.on_call = [entered, first = std::make_shared<std::atomic<bool>>(true),
+                     gate = resume.get_future().share()] {
+      if (first->exchange(false)) entered->set_value();
+      gate.wait_for(std::chrono::seconds(5));
+    };
+  }
+  std::future<void> started;
+  std::promise<void> resume;
+};
+
+TEST_F(L1StoreTest, ReservationDropQueuedIsSelectiveAtomicAndSafeAcrossReuse) {
+  Bring();
+  const auto ids = Cache(0, {"head", "keep-a", "drop", "keep-b", "tail"}, 10);
+  ASSERT_EQ(manager->Allocate("p0", kSlots - 5).slots.size(), kSlots - 5);
+  ReservationStoreGate gate(*store);
+  const auto head = manager->Reserve("p0", 1);
+  ASSERT_EQ(head.pending_slots, std::vector<uint32_t>{ids[0]});
+  ASSERT_EQ(gate.started.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  const auto middle = manager->Reserve("p0", 3);
+  const auto tail = manager->Reserve("p0", 1);
+  ASSERT_EQ(middle.pending_slots, (std::vector<uint32_t>{ids[1], ids[2], ids[3]}));
+  ASSERT_EQ(tail.pending_slots, std::vector<uint32_t>{ids[4]});
+
+  // Validate every ID before dropping any. A valid prefix followed by a
+  // foreign ticket or an invalid ID must leave the entire batch protected.
+  EXPECT_FALSE(manager->WaitWritable("p0", middle.reservation, {ids[1], ids[4]}, true).ok);
+  EXPECT_FALSE(manager->WaitWritable("p0", middle.reservation, {ids[3], kSlots}, true).ok);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  EXPECT_FALSE(manager->Apply("p0", {{OpKind::kRelease, ids[1], ""}}).ok);
+  EXPECT_FALSE(manager->Apply("p0", {{OpKind::kRelease, ids[3], ""}}).ok);
+
+  // Drop the middle entry twice and then an entire queued batch. Neither
+  // duplicates nor repeated waits can count a slot as lost more than once.
+  ASSERT_TRUE(manager->WaitWritable("p0", middle.reservation, {ids[2], ids[2]}, true).ok);
+  ASSERT_TRUE(manager->WaitWritable("p0", middle.reservation, {ids[2]}, true).ok);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 1u);
+  ASSERT_TRUE(manager->WaitWritable("p0", tail.reservation, tail.pending_slots, true).ok);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 2u);
+  EXPECT_EQ(store->write_calls, 0);
+
+  // Requeue the very same physical address under a new key and ticket
+  // before the worker has a chance to dequeue the old batch.
+  Fill(0, ids[2], 77);
+  ASSERT_TRUE(manager->Apply("p0", {{OpKind::kPublish, ids[2], "replacement"},
+                                    {OpKind::kRelease, ids[2], ""}}).ok);
+  const auto next = manager->Reserve("p0", 1);
+  ASSERT_EQ(next.pending_slots, std::vector<uint32_t>{ids[2]});
+  EXPECT_FALSE(manager->WaitWritable("p0", middle.reservation, {ids[2]}, true).ok);
+  EXPECT_FALSE(manager->Apply("p0", {{OpKind::kRelease, ids[2], ""}}).ok);
+
+  gate.resume.set_value();
+  manager->StopBackingStore();
+  EXPECT_TRUE(manager->WaitWritable("p0", next.reservation, next.pending_slots).ok);
+  EXPECT_TRUE(manager->WaitWritable("p0", middle.reservation, {ids[1], ids[3]}).ok);
+  EXPECT_FALSE(manager->HasPendingCopies());
+  EXPECT_EQ(StatsOf("p0").lost_slots, 2u);
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 4u);
+  EXPECT_EQ(store->Order(), (std::vector<std::string>{"head", "keep-a", "keep-b", "replacement"}));
+  std::vector<uint8_t> expected(kUnitA, 77);
+  expected.insert(expected.end(), kUnitB, 177);
+  EXPECT_EQ(store->Object("replacement"), expected);
+  EXPECT_TRUE(store->Object("drop").empty());
+}
+
+TEST_F(L1StoreTest, ReservationDropQueuedStillFencesInFlightPartOfSameTicket) {
+  Bring();
+  constexpr uint32_t kMany = 129;  // one active batch of 128, one queued slot
+  constexpr uint64_t kUnit = 8;
+  Layout layout;
+  layout.num_slots = kMany;
+  layout.regions = {Region{0, kUnit}};
+  ASSERT_TRUE(manager->Attach("big", "many", 2, kMany * kUnit).status.ok);
+  ASSERT_TRUE(manager->BindLayout("big", layout).ok);
+  ASSERT_EQ(manager->Open("big").num_slots, kMany);
+  const auto original = manager->Allocate("big", kMany);
+  ASSERT_EQ(original.slots.size(), kMany);
+  std::memset(api->bases[2], 9, kMany * kUnit);
+  std::vector<Op> ops;
+  for (uint32_t id : original.slots) {
+    ops.push_back(Op{OpKind::kPublish, id, "k" + std::to_string(id)});
+    ops.push_back(Op{OpKind::kRelease, id, ""});
+  }
+  ASSERT_TRUE(manager->Apply("big", ops).ok);
+  ReservationStoreGate gate(*store);
+  const auto grant = manager->Reserve("big", kMany);
+  ASSERT_EQ(grant.pending_slots.size(), kMany);
+  ASSERT_EQ(gate.started.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  const auto first = grant.pending_slots.front();
+  const auto last = grant.pending_slots.back();
+  auto waiter = std::async(std::launch::async, [&] {
+    return manager->WaitWritable("big", grant.reservation, {first, last}, /*drop_queued=*/true);
+  });
+  // Seeing the loss proves the mixed wait has acquired the pool lock and
+  // processed the request, so this check needs no scheduler timing guess.
+  EXPECT_TRUE(Eventually([&] { return StatsOf("big").lost_slots == 1; }));
+  EXPECT_EQ(waiter.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  EXPECT_FALSE(manager->Apply("big", {{OpKind::kRelease, first, ""}}).ok);
+  EXPECT_TRUE(manager->WaitWritable("big", grant.reservation, {last}).ok);
+  std::memset(api->bases[2] + last * kUnit, 42, kUnit);
+  EXPECT_TRUE(manager->Apply("big", {{OpKind::kPublish, last, "new-tail"}}).ok);
+  gate.resume.set_value();
+  EXPECT_TRUE(waiter.get().ok);
+  EXPECT_TRUE(manager->WaitWritable("big", grant.reservation, {first}, true).ok);
+  EXPECT_EQ(StatsOf("big").written_back_slots, 128u);
+  EXPECT_EQ(StatsOf("big").lost_slots, 1u);
+  EXPECT_TRUE(store->Object("k128").empty());
+  EXPECT_FALSE(manager->HasPendingCopies());
+}
+
+TEST_F(L1StoreTest, ReservationKnownRefusalReleasesSourceAndCountsLoss) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  store->refuse_writes = true;
+  const auto grant = manager->Reserve("p0", kSlots);
+  ASSERT_EQ(grant.pending_slots.size(), 1u);
+  manager->StopBackingStore();
+  EXPECT_TRUE(manager->WaitWritable("p0", grant.reservation, grant.pending_slots).ok);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 1u);
+  EXPECT_FALSE(manager->HasPendingCopies());
+}
+
+TEST_F(L1StoreTest, ReservationUnknownCompletionQuarantinesSourceAndRegistration) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  store->unknown_write = true;
+  const auto grant = manager->Reserve("p0", kSlots);
+  ASSERT_EQ(grant.pending_slots.size(), 1u);
+  EXPECT_FALSE(manager->WaitWritable("p0", grant.reservation, grant.pending_slots).ok);
+  EXPECT_TRUE(manager->HasPendingCopies());
+  EXPECT_FALSE(manager->Open("p0").status.ok);
+  EXPECT_FALSE(manager->Detach("p0").ok);
+  EXPECT_EQ(store->removes, 0);
+}
 
 TEST_F(L1StoreTest, UnknownStoreReadRetainsDestinationAndRegistration) {
   Bring();
@@ -1469,6 +1715,89 @@ TEST_F(L1StoreTest, AKeyLoadedFromTheStoreIsNotWrittenAgain) {
   EXPECT_EQ(Written(), 1u);
   EXPECT_EQ(store->write_calls, 1);
   EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+}
+
+TEST_F(L1StoreTest, AdaptiveKeepsEarlyLoadsAndRemovesOnlyLoadsAfterPressure) {
+  adaptive = true;
+  remove_on_load = true;
+  remove_delay_ms = 10;  // allow the engine to publish before the first removal attempt
+  Bring();
+  Cache(0, {"early", "early-held", "late", "late-held"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").written_ahead_slots == 4; }));
+  EvictAll(0);
+  EXPECT_EQ(Written(), 0u);
+
+  // Exercise both store read paths. For an engine-owned destination the
+  // engine itself publishes the key after the copy completes.
+  const auto load_held = [&](const std::string& key) {
+    FetchOptions into;
+    into.dst_slots = manager->Allocate("p1", 1).slots;
+    ASSERT_EQ(into.dst_slots.size(), 1u);
+    ASSERT_EQ(manager->Fetch("p1", {key}, into).copied_slots, 1u);
+    ASSERT_TRUE(manager
+                    ->Apply("p1", {{OpKind::kPublish, into.dst_slots[0], key},
+                                   {OpKind::kRelease, into.dst_slots[0], ""}})
+                    .ok);
+  };
+  ASSERT_EQ(manager->Fetch("p1", {"early"}).copied_slots, 1u);
+  load_held("early-held");
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p1").unstored_slots == 0; }));
+  manager->ReleaseToStore(kSlotBytes, 1);
+  ASSERT_EQ(manager->Fetch("p1", {"late"}).copied_slots, 1u);
+  load_held("late-held");
+  // The later removals give the worker a chance to process any earlier
+  // loads. No sleep is needed to check that those copies were kept.
+  ASSERT_TRUE(Eventually(
+      [&] { return store->Object("late").empty() && store->Object("late-held").empty(); }));
+  EXPECT_EQ(store->removed, 2);
+  EXPECT_FALSE(store->Object("early").empty());
+  EXPECT_FALSE(store->Object("early-held").empty());
+  EvictAll(1);
+  EXPECT_EQ(Written(), 2u);
+  EXPECT_EQ(store->Objects(), 4u);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+}
+
+TEST_F(L1StoreTest, AdaptiveEmptyHintsAreIgnoredAndStoreClearRestartsPublish) {
+  adaptive = true;
+  Bring(/*ahead=*/1.0);
+  EXPECT_TRUE(manager->ReleaseToStore(0, 1).empty());
+  EXPECT_TRUE(manager->ReleaseToStore(kSlotBytes, 0).empty());
+  manager->StoreWillDrop(Space(), {});
+  PublishHeld(0, "initial", 1);
+  ASSERT_TRUE(Eventually([&] { return !store->Object("initial").empty(); }));
+  // Even with nothing eligible to name, a positive request means pressure.
+  EXPECT_TRUE(manager->ReleaseToStore(kSlotBytes, 1).empty());
+  PublishHeld(0, "held", 2);
+  Cache(0, {"cold"}, 3);
+  // A held block is only eligible for publish. A cached one can still be
+  // written by the regular ahead worker after the publish queue is idle.
+  ASSERT_TRUE(Eventually([&] { return !store->Object("cold").empty(); }));
+  EXPECT_TRUE(store->Object("held").empty());
+  store->Drop("initial");
+  store->Drop("cold");
+  manager->StoreCleared();
+  PublishHeld(0, "restart", 4);
+  ASSERT_TRUE(Eventually([&] { return !store->Object("restart").empty(); }));
+}
+
+TEST_F(L1StoreTest, AdaptiveStoreDropTriggersEvenWithReleaseAndLoadRemoveDisabled) {
+  adaptive = true;
+  release_held = false;
+  Bring(/*ahead=*/1.0);
+  EXPECT_TRUE(manager->ReleaseToStore(kSlotBytes, 1).empty());
+  PublishHeld(0, "initial", 1);
+  ASSERT_TRUE(Eventually([&] { return !store->Object("initial").empty(); }));
+  StoreEvicts("initial");
+  PublishHeld(0, "held", 2);
+  Cache(1, {"cold"}, 3);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p1").written_ahead_slots == 1; }));
+  EXPECT_TRUE(store->Object("held").empty());
+  EvictAll(1);
+  ASSERT_EQ(manager->Fetch("p0", {"cold"}).copied_slots, 1u);
+  manager->StopBackingStore();
+  EXPECT_EQ(store->remove_calls, 0);
+  EXPECT_FALSE(store->Object("cold").empty());
 }
 
 TEST_F(L1StoreTest, LoadAndRemoveGivesUpTheStoresCopyAndWritesTheBlockAgainAtEviction) {
