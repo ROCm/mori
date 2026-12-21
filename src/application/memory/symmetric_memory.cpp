@@ -22,6 +22,8 @@
 #include "mori/application/memory/symmetric_memory.hpp"
 
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -106,6 +108,29 @@ void FreeGpuMemObj(SymmMemObj* gpuMemObj, bool withSdma) {
     (void)hipGetLastError();
   }
   FreeDeviceTolerant(gpuMemObj, "SymmMemObj");
+}
+
+// A chunk's exported FD and the dma-buf it names. HIP runtimes disagree on who owns that FD:
+// ROCm 7.14 caches it, closes it in hipMemRelease and never frees memory whose FD was closed
+// first; ROCm 10 leaves it to the caller. So release first, then close the FD only if it is
+// still open and still names the same dma-buf: on 7.14 the number may belong to another file.
+struct ExportedFd {
+  int fd{-1};
+  dev_t dev{0};
+  ino_t ino{0};
+};
+
+ExportedFd RecordExportedFd(int fd) {
+  struct stat st{};
+  if (fd < 0 || fstat(fd, &st) != 0) return {};
+  return {fd, st.st_dev, st.st_ino};
+}
+
+void CloseExportedFdIfOpen(const ExportedFd& e) {
+  struct stat st{};
+  if (e.fd >= 0 && fstat(e.fd, &st) == 0 && st.st_dev == e.dev && st.st_ino == e.ino) {
+    close(e.fd);
+  }
 }
 
 // The host copy's arrays; vmmLkeyInfo/vmmRkeyInfo belong to the VMM heap object.
@@ -1021,16 +1046,15 @@ void SymmMemManager::FinalizeVMMHeap() {
 
   // Step 2: Free all allocated chunks in local PE's virtual address space
   std::vector<hipMemGenericAllocationHandle_t> toRelease;
+  std::vector<ExportedFd> toClose;
   for (size_t i = 0; i < vmmMaxChunks; ++i) {
     if (vmmChunks[i].isAllocated) {
       void* chunkPtr =
           static_cast<void*>(static_cast<char*>(vmmPeerBasePtrs[rank]) + i * vmmChunkSize);
 
-      // Close shareable file descriptor to prevent FD leak (shared by P2P and RDMA)
+      // The shareable FD (shared by P2P and RDMA) is closed after the release, if HIP left it.
       if (vmmChunks[i].shareableHandle != -1) {
-        close(vmmChunks[i].shareableHandle);
-        MORI_APP_TRACE("FinalizeVMMHeap: Closed FD {} for chunk {} (P2P & RDMA)",
-                       vmmChunks[i].shareableHandle, i);
+        toClose.push_back(RecordExportedFd(vmmChunks[i].shareableHandle));
         vmmChunks[i].shareableHandle = -1;
       }
 
@@ -1051,6 +1075,7 @@ void SymmMemManager::FinalizeVMMHeap() {
   // The unmaps waited for every device with access; write back the L2 while the pages are ours.
   FlushL2BeforeRelease(toRelease);
   for (auto handle : toRelease) HIP_RUNTIME_CHECK(hipMemRelease(handle));
+  for (const ExportedFd& e : toClose) CloseExportedFdIfOpen(e);
 
   // Step 3: Synchronize GPU to ensure all operations are complete
   hipError_t syncResult = hipDeviceSynchronize();
@@ -1805,6 +1830,7 @@ void SymmMemManager::VMMFreeChunk(void* localPtr) {
   // Step 2: Free chunks from local PE's virtual address space
   RdmaDeviceContext* rdmaDeviceContext = context.GetRdmaDeviceContext();
   std::vector<hipMemGenericAllocationHandle_t> toRelease;
+  std::vector<ExportedFd> toClose;
   for (size_t i = 0; i < chunksToFree; ++i) {
     size_t idx = chunkIdx + i;
     if (idx < vmmMaxChunks && vmmChunks[idx].isAllocated) {
@@ -1835,11 +1861,9 @@ void SymmMemManager::VMMFreeChunk(void* localPtr) {
                          chunkPtr);
         }
 
-        // Close shareable file descriptor to prevent FD leak (shared by P2P and RDMA)
+        // The shareable FD (shared by P2P and RDMA) is closed after the release, if HIP left it.
         if (vmmChunks[idx].shareableHandle != -1) {
-          close(vmmChunks[idx].shareableHandle);
-          MORI_APP_TRACE("VMMFreeChunk: RANK {} closed FD {} for chunk {} (P2P & RDMA)", rank,
-                         vmmChunks[idx].shareableHandle, idx);
+          toClose.push_back(RecordExportedFd(vmmChunks[idx].shareableHandle));
         }
 
         HIP_RUNTIME_CHECK(hipMemUnmap(chunkPtr, vmmChunkSize));
@@ -1863,6 +1887,7 @@ void SymmMemManager::VMMFreeChunk(void* localPtr) {
   // The unmaps waited for every device with access; write back the L2 while the pages are ours.
   FlushL2BeforeRelease(toRelease);
   for (auto handle : toRelease) HIP_RUNTIME_CHECK(hipMemRelease(handle));
+  for (const ExportedFd& e : toClose) CloseExportedFdIfOpen(e);
 
   // Step 3: Synchronize cleared VMMChunkKey to GPU for fully freed chunks (refCount == 0)
   for (size_t i = 0; i < chunksToFree; ++i) {
