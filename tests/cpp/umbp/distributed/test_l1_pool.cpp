@@ -19,6 +19,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -42,6 +43,7 @@
 
 #include "umbp/l1/l1_pool.h"
 #include "umbp/l1/l1_service.h"
+#include "umbp_l1.grpc.pb.h"
 
 namespace mori::umbp::l1 {
 namespace {
@@ -3444,6 +3446,93 @@ TEST(L1ServiceTest, RoundTripsOverAUnixSocket) {
     ASSERT_EQ(stats.size(), 3u);
     EXPECT_EQ(stats[1].parts, 2u);
   }
+  unlink(path.c_str());
+}
+
+// The reservation calls as an owner makes them, over the wire: a grant that
+// evicts nothing carries no ticket; a save in flight keeps its slot pending and
+// refuses a release; another grant's ticket is refused; a queued save can be
+// dropped, and the stats report it.
+TEST(L1ServiceTest, ReservationsRoundTripOverAUnixSocket) {
+  const std::string path = "/tmp/umbp_l1_reserve_test_" + std::to_string(getpid()) + ".sock";
+  unlink(path.c_str());
+  const std::string address = "unix://" + path;
+  auto api = std::make_shared<RecordingApi>();
+  auto store = std::make_shared<FakeStore>();
+  auto manager = std::make_shared<PoolManager>(api);
+  manager->SetBackingStore(store, BackingStoreOptions{});  // written at eviction only
+  auto service = MakeL1PoolService(manager);
+  grpc::ServerBuilder builder;
+  builder.AddListeningPort(address, grpc::InsecureServerCredentials());
+  builder.RegisterService(service.get());
+  std::unique_ptr<grpc::Server> server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  {
+    L1Client client(address);
+    ASSERT_TRUE(client.Attach("p0", "g", 0, kBytes).status.ok);
+    ASSERT_TRUE(client.BindLayout("p0", TestLayout()).ok);
+    ASSERT_EQ(client.Open("p0").num_slots, kSlots);
+    // Nothing is cached yet, so nothing is evicted: no ticket, nothing pending.
+    AllocateResult all = client.Reserve("p0", kSlots, kSlots);
+    ASSERT_TRUE(all.status.ok) << all.status.error;
+    ASSERT_EQ(all.slots.size(), kSlots);
+    EXPECT_EQ(all.reservation, 0u);
+    EXPECT_TRUE(all.pending_slots.empty());
+    std::vector<Op> ops;
+    for (uint32_t slot : all.slots) {
+      ops.push_back(Op{OpKind::kPublish, slot, "k" + std::to_string(slot)});
+      ops.push_back(Op{OpKind::kRelease, slot, ""});
+    }
+    ASSERT_TRUE(client.Apply("p0", ops).ok);
+
+    // The first save blocks in the store; the second queues behind it, unclaimed.
+    ReservationStoreGate gate(*store);
+    AllocateResult head = client.Reserve("p0", 1, 1);
+    ASSERT_TRUE(head.status.ok) << head.status.error;
+    ASSERT_NE(head.reservation, 0u);
+    ASSERT_EQ(head.slots.size(), 1u);
+    ASSERT_EQ(head.pending_slots, head.slots);
+    ASSERT_EQ(head.evicted_keys.size(), 1u);
+    ASSERT_EQ(gate.started.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    AllocateResult tail = client.Reserve("p0", 1, 1);
+    ASSERT_TRUE(tail.status.ok) << tail.status.error;
+    ASSERT_EQ(tail.pending_slots, tail.slots);
+    ASSERT_EQ(tail.evicted_keys.size(), 1u);
+    EXPECT_NE(tail.reservation, head.reservation);
+
+    EXPECT_FALSE(client.WaitWritable("p0", tail.reservation, head.pending_slots).ok);
+    EXPECT_FALSE(client.Apply("p0", {Op{OpKind::kRelease, head.slots[0], ""}}).ok);
+    auto waiter = std::async(std::launch::async, [&] {
+      return client.WaitWritable("p0", head.reservation, head.pending_slots);
+    });
+    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+
+    // The queued save is dropped at once; the one in flight is still waited for.
+    EXPECT_TRUE(
+        client.WaitWritable("p0", tail.reservation, tail.pending_slots, /*drop_queued=*/true).ok);
+    std::vector<PoolStats> stats;
+    ASSERT_TRUE(client.Stats(&stats).ok);
+    ASSERT_EQ(stats.size(), 1u);
+    EXPECT_EQ(stats[0].dropped_queued_slots, 1u);
+    EXPECT_EQ(stats[0].lost_slots, 1u);
+    EXPECT_EQ(waiter.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+
+    gate.resume.set_value();
+    const Status waited = waiter.get();
+    EXPECT_TRUE(waited.ok) << waited.error;
+    ASSERT_TRUE(client.Stats(&stats).ok);
+    EXPECT_EQ(stats[0].written_back_slots, 1u);
+    EXPECT_EQ(stats[0].dropped_queued_slots, 1u);
+    EXPECT_EQ(stats[0].lost_slots, 1u);
+    EXPECT_EQ(store->written, 1);
+    EXPECT_FALSE(store->Object(head.evicted_keys[0]).empty());
+    EXPECT_TRUE(store->Object(tail.evicted_keys[0]).empty());
+    // A finished ticket still answers for its slot until the slot is released.
+    EXPECT_TRUE(client.WaitWritable("p0", head.reservation, head.pending_slots).ok);
+    ASSERT_TRUE(client.Apply("p0", {Op{OpKind::kRelease, head.slots[0], ""}}).ok);
+    EXPECT_FALSE(client.WaitWritable("p0", head.reservation, head.pending_slots).ok);
+  }
+  server->Shutdown();
   unlink(path.c_str());
 }
 
