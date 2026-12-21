@@ -441,7 +441,8 @@ def _test_reregister_after_free(rank, world_size, port):
 
 def _test_init_fails_on_every_pe(rank, world_size, port):
     """With rank 0 short of fds, the VMM heap cannot allocate its internal sync buffer: init
-    fails on every PE, and a later init with the limit restored succeeds."""
+    fails on every PE, and once rank 0 closes the fds a retry succeeds with a stream barrier.
+    """
     import os
     import resource
 
@@ -449,31 +450,34 @@ def _test_init_fails_on_every_pe(rank, world_size, port):
     os.environ["MORI_SHMEM_HEAP_SIZE"] = str(256 << 20)
     with TorchDistContext(rank=rank, world_size=world_size, master_port=port):
         old = resource.getrlimit(resource.RLIMIT_NOFILE)
+        held = []
         if rank == 0:
-            # Below the 64-fd margin VMM allocation keeps, with room left for the rest of init.
-            lim = len(os.listdir("/proc/self/fd")) + 60
-            resource.setrlimit(resource.RLIMIT_NOFILE, (lim, lim))
+            # Above the limit init raises to, so only the fds held below decide.
+            lim = min(old[1], 4096)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (lim, old[1]))
+            # Fill the top of the table: 60 slots stay free, below the 64-fd margin VMM
+            # allocation keeps, and init's own fds keep low numbers.
+            null = os.open(os.devnull, os.O_RDONLY)
+            used = {int(f) for f in os.listdir("/proc/self/fd")}
+            free = [fd for fd in range(lim - 1, -1, -1) if fd not in used]
+            held = [os.dup2(null, fd) for fd in free[: len(free) - 60]] + [null]
         ret = shmem.shmem_torch_process_group_init("default")
+        for fd in held:
+            os.close(fd)
         rets = [None] * world_size
         torch.distributed.all_gather_object(rets, ret)
         assert all(r != 0 for r in rets), f"init results {rets}"
 
-        restored = True
-        if rank == 0:
-            try:
-                resource.setrlimit(resource.RLIMIT_NOFILE, old)
-            except (ValueError, OSError):
-                restored = False  # raising the hard limit needs root
-        flags = [None] * world_size
-        torch.distributed.all_gather_object(flags, restored)
-        if not all(flags):
-            return
         assert shmem.shmem_torch_process_group_init("default") == 0
         ptr = shmem.shmem_malloc(1 << 20)
         assert ptr != 0
+        stream = torch.cuda.Stream()
+        shmem.shmem_barrier_on_stream(stream)
+        stream.synchronize()
         shmem.shmem_barrier_all()
         shmem.shmem_free(ptr)
         shmem.shmem_finalize()
+        resource.setrlimit(resource.RLIMIT_NOFILE, old)
 
 
 @pytest.mark.parametrize("world_size", (2, 4, 8))

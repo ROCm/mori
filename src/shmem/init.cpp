@@ -964,6 +964,7 @@ int ShmemFinalize() {
   // FinalizeInternalSync early-return and leak the sync memory.
   FinalizeInternalSync(states);
   TeardownStates(states);
+  UnloadShmemModule(states);
 
   // Reset to New so the slot can be reused (e.g. SPMT test suites that run
   // multiple init/finalize cycles in the same process on the same GPU).
