@@ -128,13 +128,19 @@ def test_op_lands_at_the_fp8_floor(mode, quant, cases):
     assert not bad, bad
 
 
+def _waves_key(waves: int) -> str:
+    return "/4w" if waves == 4 else ""
+
+
 @requires_world
+@pytest.mark.parametrize("waves", [8, 4])
 @pytest.mark.parametrize("mode", ["fused", "split"])
-def test_bf16_op_lands_with_a_ragged_shard_and_a_partial_tile(mode, cases):
-    """quant="bf16": a shard of 1.5 tiles (ragged) and an M of 3.5 row tiles
-    (partial), alternating with a whole-tile M, then graph replays at the
-    partial M; every received block, from every source, against fp32."""
-    ranks = cases[f"correct/{mode}/bf16"]
+def test_bf16_op_lands_with_a_ragged_shard_and_a_partial_tile(mode, waves, cases):
+    """quant="bf16", on the 8- and the 4-wave GEMM: a shard of 1.5 tiles
+    (ragged) and an M of 3.5 row tiles (partial), alternating with a whole-tile
+    M, then graph replays at the partial M; every received block, from every
+    source, against fp32."""
+    ranks = cases[f"correct/{mode}/bf16{_waves_key(waves)}"]
     bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
     assert not bad, bad
     for r in ranks:
@@ -147,11 +153,13 @@ def test_bf16_op_lands_with_a_ragged_shard_and_a_partial_tile(mode, cases):
 
 
 @requires_world
-def test_bf16_op_lands_in_several_chunks(cases):
+@pytest.mark.parametrize("waves", [8, 4])
+def test_bf16_op_lands_in_several_chunks(waves, cases):
     """quant="bf16" at MiniMax-H3's shard, 2688 columns (88 N tiles over 8
-    destinations): more than one wave at both M, so the wave rule cuts several
-    chunks, at the partial M too, where the last ends in the partial tile."""
-    ranks = cases["correct/fused/bf16/wide"]
+    destinations), on the 8- and the 4-wave GEMM: more than one wave at both M,
+    so the wave rule cuts several chunks, at the partial M too, where the last
+    ends in the partial tile."""
+    ranks = cases[f"correct/fused/bf16/wide{_waves_key(waves)}"]
     bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
     assert not bad, bad
     for r in ranks:
@@ -211,6 +219,20 @@ def test_the_boundary_schedule_lands(cases):
 
 
 @requires_world
+def test_the_4_wave_bf16_gemm_takes_the_boundary_schedule(cases):
+    """waves=4 with schedule="boundary" at MiniMax-H3's shard: the host-built
+    order applies at both M (2.75 and 1.4 waves of 256x256 tiles), so every
+    tile of the 4-wave GEMM was found through the table, and every block
+    still landed."""
+    ranks = cases["correct/fused/bf16/wide/boundary/4w"]
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+    assert all(all(r["scheduled"].values()) for r in ranks), [
+        r["scheduled"] for r in ranks
+    ]
+
+
+@requires_world
 def test_a_first_call_under_capture_keeps_the_kernels_own_order():
     """The first call at an M, captured into a CUDA graph: its host-built order
     would be copied from the host, which a capture cannot record. Under "auto"
@@ -247,7 +269,8 @@ def test_without_the_credit_the_race_is_real(mode, cases):
 @requires_world
 def test_constructor_refuses_what_would_return_wrong_bytes():
     """K below two K blocks, and more SDMA queues than the communicator has: both
-    used to construct fine and return relL2 ~1.0 on every rank."""
+    used to construct fine and return relL2 ~1.0 on every rank. waves=4 is
+    bf16's only, and takes A and B under 2^31 elements each."""
     for r in _run("--case", "reject"):
         assert r["queues_on_comm"] == 1, r
         assert r["k128"].startswith("rejected: ValueError"), r
@@ -256,6 +279,11 @@ def test_constructor_refuses_what_would_return_wrong_bytes():
         assert r["bf16_ragged"] == "accepted", r
         assert r["bf16_n_not_granules"].startswith("rejected: ValueError"), r
         assert r["bf16_k64"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves4"] == "accepted", r
+        assert r["ptpc_waves4"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves6"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves4_big_a"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves4_big_b"].startswith("rejected: ValueError"), r
 
 
 @requires_world

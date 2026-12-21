@@ -180,9 +180,9 @@ def case_reject(comm, n, k):
     first = comm.create_dev_comm(reqs)
 
     def verdict(**kw):
-        kw = {"n": n, **kw}
+        kw = {"n": n, "m_max": 256, **kw}
         try:
-            with GemmA2AOp(comm, m_max=256, **kw):
+            with GemmA2AOp(comm, **kw):
                 return "accepted"
         except (ValueError, RuntimeError) as e:
             return f"rejected: {type(e).__name__}"
@@ -197,6 +197,18 @@ def case_reject(comm, n, k):
         "bf16_ragged": verdict(k=k, quant="bf16", n=BF16_N),
         "bf16_n_not_granules": verdict(k=k, quant="bf16", n=BF16_N + 8 * 64),
         "bf16_k64": verdict(k=64, quant="bf16", n=BF16_N),
+        # waves=4 is the bf16 GEMM's, and 4 and 8 are the only counts.
+        "bf16_waves4": verdict(k=k, quant="bf16", n=BF16_N, waves=4),
+        "ptpc_waves4": verdict(k=k, waves=4),
+        "bf16_waves6": verdict(k=k, quant="bf16", n=BF16_N, waves=6),
+        # Its offsets are 32-bit: an A (m_max rows) or B of 2^31 elements is
+        # refused before anything is allocated.
+        "bf16_waves4_big_a": verdict(
+            k=k, quant="bf16", n=BF16_N, waves=4, m_max=-(-(1 << 31) // k)
+        ),
+        "bf16_waves4_big_b": verdict(
+            k=-(-(1 << 31) // (BF16_N * 64)) * 64, quant="bf16", n=BF16_N, waves=4
+        ),
     }
     first.close()
     return out
@@ -319,7 +331,8 @@ def main() -> int:
     # The op's defaults run the wave rule's chunks and the relaxed counter;
     # correct/fused/ptpc/even runs the earlier even chunks and acq_rel counter,
     # correct/fused/ptpc/chunks32 asks for more chunks than a fused plan holds,
-    # and correct/fused/bf16/wide runs bf16 in several chunks.
+    # correct/fused/bf16/wide runs bf16 in several chunks, and the /4w keys
+    # run the bf16 cases on the 4-wave GEMM, its host-built order included.
     if args.case == "all":
         runs = [("self_test", "fused", "ptpc", False, "self_test", {})]
         runs += [
@@ -333,10 +346,11 @@ def main() -> int:
                 mode,
                 "bf16",
                 False,
-                f"correct/{mode}/bf16",
-                {"n": BF16_N, "k": BF16_K},
+                f"correct/{mode}/bf16" + ("/4w" if waves == 4 else ""),
+                {"n": BF16_N, "k": BF16_K, "waves": waves},
             )
             for mode in ("fused", "split")
+            for waves in (8, 4)
         ]
         runs += [
             (
@@ -375,6 +389,22 @@ def main() -> int:
                 False,
                 "correct/fused/bf16/wide",
                 {"n": BF16_WIDE_N, "k": BF16_K},
+            ),
+            (
+                "correct",
+                "fused",
+                "bf16",
+                False,
+                "correct/fused/bf16/wide/4w",
+                {"n": BF16_WIDE_N, "k": BF16_K, "waves": 4},
+            ),
+            (
+                "correct",
+                "fused",
+                "bf16",
+                False,
+                "correct/fused/bf16/wide/boundary/4w",
+                {"n": BF16_WIDE_N, "k": BF16_K, "waves": 4, "schedule": "boundary"},
             ),
         ]
         runs += [
