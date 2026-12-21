@@ -78,6 +78,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from ._vendor import comm_ops
 from ._vendor.gemm_util import (
     _PACK,
     ATileLoader,
@@ -558,7 +559,130 @@ def a_load_scoped(a_s2r, lds_src, mi, ksub, base_i32, scopes):
     return Vec.from_elements([lo[0], lo[1], hi[0], hi[1]], fx.Int64).bitcast(fx.Int32)
 
 
-def _pipe_am_khm(mfma, a_load, b_prev, acc, sa, sb, load_half=None, a_copy=None):
+# fmt: off
+#: a fold tile's 16 tail rows in the pool past the A double buffer (bytes): A k-step s at FOLD_A + (s & 1) * 8192
+#: (waves 0-3 write rows 0-15 as an A buffer's, waves 4-7 the same bytes 4 KB on), scale words at FOLD_S (up to 32
+#: k-steps), each lane's DMA source byte at FOLD_R
+FOLD_A, FOLD_S, FOLD_R = 65536, 81920, 90112
+FOLD_POOL = FOLD_R + 512 * 4
+
+
+def _pool_addr(pool):
+    return fx.Int64(fx.ptrtoint(pool.ptr))
+
+
+class FoldTail:
+    """``tile_main``'s ``TAIL``: 16 rows past the tile's (its last m-repeat), the next m-tile's rows 0-15. A k-step 0
+    and the scale words are staged (``fold_issue`` / ``fold_store``), the next k-steps go by LDS DMA from ``vo``,
+    this lane's source byte (row (tid % 256) // 16, physical chunk tid % 16). Scale word of (k-step k, lane) at
+    FOLD_S + ((4 k + lane // 16) * 16 + lane % 16) * 4: byte 0 K half 0, byte 2 K half 1."""
+
+    def __init__(self, a_gather, pool, vo):
+        self.g = a_gather
+        self.pool = pool
+        self.vo = vo
+
+    def dma(self, koff, par, scopes):
+        """k-step at byte ``koff`` -> parity ``par``: one 16-byte ``buffer_load ... lds`` a lane, the DMA scope"""
+        from ._vendor.buffer_ops import create_buffer_resource_from_addr
+
+        g = self.g
+        dma_s, read_s = scopes
+        rsrc = create_buffer_resource_from_addr(
+            fx.Int64(fx.ptrtoint(fx.get_iter(g._x_tensor))).ir_value(),
+            num_records_bytes=g._source_rows * g._row_bytes,
+        )
+        lds0 = fx.Int32(fx.ptrtoint(self.pool.ptr))
+        wave_lds = lds0 + fx.Int32(FOLD_A) + par * fx.Int32(8192) + g._wave * fx.Int32(1024)
+        lds_ptr = fx.to_llvm_ptr(fx.inttoptr(_lds_i8(), fx.Int64(wave_lds)))
+        rocdl.raw_ptr_buffer_load_lds(
+            rsrc, lds_ptr, size=16, voffset=self.vo, soffset=fx.Int32(koff), offset=0, aux=0,
+            alias_scopes=dma_s, noalias_scopes=read_s,
+        )
+
+    def sa(self, k):
+        """the scale word of k-step ``k``"""
+        lane = fx.Int32(fx.thread_idx.x) % fx.Int32(64)
+        rec = (fx.Int32(k) * fx.Int32(4) + lane // fx.Int32(16)) * fx.Int32(16) + lane % fx.Int32(16)
+        return fx.Int32(comm_ops.load_i32_lds(
+            _pool_addr(self.pool) + fx.Int64(fx.Int32(FOLD_S) + rec * fx.Int32(4))))
+
+
+def fold_raws(a_gather, a_scale, tib, fold):
+    """the rowmap words of this lane's tail rows (A chunk row, scale row) of the tile at ``tib`` if ``fold`` (its
+    first rows otherwise: in range, unused)"""
+    tx = fx.Int32(fx.thread_idx.x)
+    gpr = a_scale._n_scale // 16
+    base = tib + fold.select(fx.Int32(a_gather._sort_block_m), fx.Int32(0))
+    rs = tx // fx.Int32(gpr)
+    rs = (rs < fx.Int32(16)).select(rs, fx.Int32(15))
+    return [
+        fx.Int32(a_gather._row_map_rsrc[base + (tx % fx.Int32(256)) // fx.Int32(16)]),
+        fx.Int32(a_gather._row_map_rsrc[base + rs]),
+    ]
+
+
+def fold_issue(a_gather, a_scale, raws):
+    """the tail rows' A k-step 0 (16 bytes a lane) and scales (16 bytes a lane below 16 x groups a row), global ->
+    registers, and this lane's DMA source byte"""
+    tx = fx.Int32(fx.thread_idx.x)
+    row = (tx % fx.Int32(256)) // fx.Int32(16)
+    logical = (tx % fx.Int32(16)) ^ (row & fx.Int32(15))
+    src = raws[0] & fx.Int32(0xFFFFFF)
+    vo = src * fx.Int32(a_gather._row_bytes) + logical * fx.Int32(16)
+    va = buf_copy_load(
+        a_gather._tile_rsrc, src * fx.Int32(a_gather._row_bytes // 16) + logical, fx.Int32, unit_elems=4
+    )
+    q = tx % fx.Int32(a_scale._n_scale // 16)
+    vs = buf_copy_load(
+        a_scale._rsrc,
+        (raws[1] & fx.Int32(0xFFFFFF)) * fx.Int32(a_scale._row_groups) + fx.Int32(a_scale._first_group) + q,
+        fx.Int32,
+        unit_elems=4,
+    )
+    return vo, va, vs
+
+
+@flyc.jit
+def _fold_sc_store(at, active, w):
+    if active:
+        comm_ops.store_i32_lds(at, w)
+
+
+def fold_store(a_gather, a_scale, pool, issued):
+    """``fold_issue``'s registers to LDS (after the epilogue's closing barrier: the pool past the A double buffer
+    is free): A k-step 0 as parity 0, the scale words, this lane's DMA source byte"""
+    vo, va, vs = issued
+    tx = fx.Int32(fx.thread_idx.x)
+    a_gather.store(pool, [(fx.Int32(FOLD_A) + tx * fx.Int32(16), va)], 0)
+    gpr = a_scale._n_scale // 16
+    q = tx % fx.Int32(gpr)
+    row = tx // fx.Int32(gpr)
+    active = tx < fx.Int32(16 * gpr)
+    v = Vec(vs)
+    base = _pool_addr(pool)
+
+    def byte(x, j):
+        return (x >> fx.Int32(8 * j)) & fx.Int32(0xFF)
+
+    for s in range_constexpr(2):
+        for j in range_constexpr(4):
+            w = byte(fx.Int32(v[2 * s]), j) | (byte(fx.Int32(v[2 * s + 1]), j) << fx.Int32(16))
+            rec = ((q * fx.Int32(2) + fx.Int32(s)) * fx.Int32(4) + fx.Int32(j)) * fx.Int32(16) + row
+            _fold_sc_store(base + fx.Int64(fx.Int32(FOLD_S) + rec * fx.Int32(4)), active, w)
+    comm_ops.store_i32_lds(base + fx.Int64(fx.Int32(FOLD_R) + tx * fx.Int32(4)), vo)
+
+
+def fold_vo(pool):
+    """this lane's DMA source byte (``fold_store``: the lane's own word, no barrier)"""
+    tx = fx.Int32(fx.thread_idx.x)
+    return fx.Int32(comm_ops.load_i32_lds(_pool_addr(pool) + fx.Int64(fx.Int32(FOLD_R) + tx * fx.Int32(4))))
+# fmt: on
+
+
+def _pipe_am_khm(
+    mfma, a_load, b_prev, acc, sa, sb, load_half=None, a_copy=None, tail_dma=None
+):
     """``_pipe_am_dbuf`` with the MFMAs K-half major (every group's K half 0, then every group's K half 1), so a
     step never holds two k-steps of B: at mid-step the next step's K-half-0 B is issued into the dead half, the
     K-half-1 B after the last group. The next A k-step (``a_copy`` = (a_gather, a_buf, k-step byte offset, the
@@ -581,6 +705,8 @@ def _pipe_am_khm(mfma, a_load, b_prev, acc, sa, sb, load_half=None, a_copy=None)
         assert len(full) >= 2
         if dma:
             a_dma_scoped(a_gather, koff, a_buf, nxt_off, range(half), a_copy[4])
+            if tail_dma is not None:
+                tail_dma()
         else:
             a_gather._chunks = full[:half]
             regs = a_gather.load_regs(koff)
@@ -649,13 +775,16 @@ def _opaque_i32(v):
 @flyc.jit
 def tile_main(b_row, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, a_buf, a_scale_lds, a_lds_i32,
               K_ITERS, M_REPEAT, NUM_ACC_N, A_K_STEP_BYTES, front_vmcnt, tbuf, tslot, ttrace, hook,
-              KPIPE, KUNROLL, FINOFF, ADBUF, KHM=0):
+              KPIPE, KUNROLL, FINOFF, ADBUF, KHM=0, TAIL=None):
 # fmt: on
     # ``KHM`` (with KPIPE 1, KUNROLL 1, ADBUF): the k-step K-half major (``_pipe_am_khm``); same sums, same order
     assert not KHM or (KPIPE and KUNROLL == 1 and ADBUF)
+    # ``TAIL`` (``FoldTail``, KHM with KPIPE 2): m-repeat M_REPEAT - 1 is its 16 rows
+    assert TAIL is None or (KHM and KPIPE == 2 and M_REPEAT % _PACK == 1)
     N_ACC = M_REPEAT * NUM_ACC_N
     NUM_B_SCALE = NUM_ACC_N // _PACK
-    NUM_A_SCALE = M_REPEAT // _PACK
+    NUM_A_SCALE = (M_REPEAT + 1) // _PACK
+    TM = M_REPEAT - 1
     B_STATE_END = N_ACC + NUM_ACC_N * _PACK
     SB_STATE_END = B_STATE_END + NUM_B_SCALE
     last = fx.Int32(K_ITERS - 1)
@@ -668,6 +797,8 @@ def tile_main(b_row, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, a_buf, a
     init += [h for ni_list in b0 for h in ni_list]
     init += b_scale.load_step(b_row, fx.Int32(0))
     init += a_scale.load_step(a_scale_lds, fx.Int32(0))
+    if const_expr(TAIL is not None):
+        init += [TAIL.sa(fx.Int32(0))]
     if const_expr(hook is not None):
         hook()
     if const_expr(ttrace):
@@ -690,6 +821,8 @@ def tile_main(b_row, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, a_buf, a
         sa = [fx.Int32(state[SB_STATE_END + group]) for group in range_constexpr(NUM_A_SCALE)]
 
         def a_load(mi, ks, _base=cur_off):
+            if const_expr(TAIL is not None and mi == TM):
+                return a_load_scoped(a_s2r, a_buf, 0, ks, fx.Int32(FOLD_A // 4) + (sp & 1) * fx.Int32(2048), scopes)
             if const_expr(KPIPE == 2):
                 return a_load_scoped(a_s2r, a_buf, mi, ks, _base, scopes)
             return a_s2r.load_operand(a_buf, mi, ks, _base)
@@ -705,6 +838,12 @@ def tile_main(b_row, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, a_buf, a
         rocdl.sched_barrier(0)
         sb_next = b_scale.load_step(b_row, spn)
         sa_next = a_scale.load_step(a_scale_lds, spn)
+        tail_dma = None
+        if const_expr(TAIL is not None):
+            sa_next += [TAIL.sa(spn)]
+
+            def tail_dma(_kn=spn):
+                TAIL.dma(_kn * fx.Int32(A_K_STEP_BYTES), (_kn & 1), scopes)
 
         def load_next(ni, _kn=spn):
             return b_loader.load_ni(b_row, ni, _kn)
@@ -715,7 +854,7 @@ def tile_main(b_row, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, a_buf, a
         if const_expr(KHM):
             acc, b_next = _pipe_am_khm(mfma, a_load, b_prev, acc, sa, sb, load_half,
                                        (a_gather, a_buf, spn * fx.Int32(A_K_STEP_BYTES), nxt_off)
-                                       + ((scopes,) if KPIPE == 2 else ()))
+                                       + ((scopes,) if KPIPE == 2 else ()), tail_dma)
         elif const_expr(ADBUF):
             acc, b_next = _pipe_am_dbuf(mfma, a_load, b_prev, acc, sa, sb, load_next)
         else:
@@ -761,6 +900,8 @@ def tile_main(b_row, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, a_buf, a
     final_off = final_par * fx.Int32(a_lds_i32)
 
     def final_a_load(mi, ks, _base=final_off):
+        if const_expr(TAIL is not None and mi == TM):
+            return a_s2r.load_operand(a_buf, 0, ks, fx.Int32(FOLD_A // 4) + final_par * fx.Int32(2048))
         return a_s2r.load_operand(a_buf, mi, ks, _base)
 
     sb = [fx.Int32(state[B_STATE_END + group]) for group in range_constexpr(NUM_B_SCALE)]

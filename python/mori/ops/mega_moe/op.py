@@ -129,6 +129,11 @@ _PUB_CALL = {
     (8, 48, 5120, 2304, 6): (257, 768),  # V4.1 Flash EP8
     (4, 96, 5120, 2304, 6): (1025, 4096),  # V4.1 Flash EP4
 }
+#: GEMM1 fold tiles (an expert's last m-tile of at most 16 rows runs in the m-tile before it) in calls of these tokens
+#: (inclusive), by (bf16 rows, ranks, experts a rank, hidden, inter, topk)
+_FOLD_CALL: dict[tuple, tuple] = {
+    (False, 8, 48, 7168, 3072, 6): (1024, 1024),  # V4 Pro EP8
+}
 #: the combine of the blocks that own a token, for calls with fewer tokens than combine blocks
 _COMB_ACT = 2
 #: fp8 rows: the loads-first combine in calls of up to these many tokens where the instance's own combine is not one
@@ -571,6 +576,8 @@ class MegaMoeOp:
         self._g2_spans = ((0, 1 << 30),)  # the token ranges of the calls with self._g2's items
         # fp8 rows: GEMM1 tiles published at once (with epi_t0) in calls of these tokens
         self._pub = (1, 0) if self._b16 else _PUB_CALL.get((world, epr, hidden, inter, topk), (1, 0))
+        # GEMM1 fold tiles in calls of these tokens
+        self._fold = _FOLD_CALL.get((self._b16, world, epr, hidden, inter, topk), (1, 0))
         if self._rule & 1:
             if epr > 64:
                 self._lay1_max = 0
@@ -909,7 +916,7 @@ class MegaMoeOp:
         """The build a big-path call of ``tokens`` (``mt``: ``max_tokens`` as passed) uses: (rows per GEMM1 M tile,
         ``inv_pipe``, ``pad_skip``, ``no_plan``, ``eager``, ``solo``, ``lay1``, ``cact``, the g1small choices, the
         GEMM2 item, the early workgroups, the sixteenths of GEMM1 they run first, the sort tiles a return put, the
-        loads-first combine, GEMM1 tiles published at once with ``epi_t0``)."""
+        loads-first combine, GEMM1 tiles published at once with ``epi_t0``, GEMM1 fold tiles)."""
         solo = bool(self._fx & 256) and tokens <= _SOLO_MAX
         eager = bool(self._fx & 128) and tokens <= _CHUNK_ROWS
         te = max(tokens, mt or 0) if self._g1_mt else tokens
@@ -922,6 +929,8 @@ class MegaMoeOp:
             self._comb_act_for(tokens), self._small_for(tokens), self._g2_for(tokens),
             early, efrac, self._ct_for(tokens), self._ldf_for(tokens),
             not eager and self._pub[0] <= tokens <= self._pub[1],
+            not eager and self._sort_block_m(tokens) == 128 and not self._small_for(tokens)[2]
+            and self._fold[0] <= tokens <= self._fold[1],
         )
 
     def _early_for(self, tokens: int, te: int, frac_ok: bool) -> tuple:
@@ -954,12 +963,12 @@ class MegaMoeOp:
         )
 
     def _build(self, key: tuple, x, ids, wts, w) -> _Build:
-        sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, ct, ldc, pub = key
+        sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, ct, ldc, pub, fold = key
         g2bm, g2bn, g2lr, g2hk = g2
         if g2 != _G2_DEFAULT and (g2bm == sbm or g2hk):
             # a row tile of one sort tile has no padding half to skip; with half_k the half item skips it
             pad_skip = False
-        key = (sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, ct, ldc, pub)
+        key = (sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, ct, ldc, pub, fold)
         b = self._builds.get(key)
         if b is not None:
             return b
@@ -979,6 +988,8 @@ class MegaMoeOp:
             kw["fx_bits"] = kw.get("fx_bits", 0) | 256
         if pub:
             kw["fx_bits"] = kw.get("fx_bits", 0) | 128
+        if fold:
+            kw["fold_rows"] = 16
         if lay1:
             kw["lay1"] = True
         info1, _ = self._gemm1_args(x, ids, wts, w, kw)
@@ -1001,7 +1012,7 @@ class MegaMoeOp:
             + (f"_ca{_COMB_ACT}" if cact else "") + ("_ly2" if lay1 else "")
             + (f"_ws{small[0]}{small[1]}n{small[2]}" if any(small) else "") + (f"s{small[3]}" if small[3] else "")
             + (f"_khm{kw['khm']}" if kw.get("khm") else "") + ("_et0" if kw.get("epi_t0") else "") + ("_el" if kw.get("epi_lean") else "")
-            + ("_dma" if kw.get("kpipe") == 2 else "")
+            + ("_dma" if kw.get("kpipe") == 2 else "") + ("_fd16" if fold else "")
             + (f"_ldf{self._comb_ldf}" if self._comb_ldf else "")
             + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}")
             + (f"_ew{early}" if early else "") + (f"f{efrac}" if efrac else "") + ("_rcp" if self.act == "silu" else "")

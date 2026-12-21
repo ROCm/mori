@@ -97,9 +97,15 @@ from .lever2 import off_q as l2_off_q
 from .lever2 import off_tail as l2_off_tail
 from ._vendor.dispatch import _wave_inclusive_scan_i32
 from .tile_hoist import (
+    FOLD_POOL,
+    FoldTail,
     HoistATileLoader,
     do_tile_split,
     epi_stage_c,
+    fold_issue,
+    fold_raws,
+    fold_store,
+    fold_vo,
     sa_pack_issue,
     sa_pack_rows,
     sa_pack_store,
@@ -136,10 +142,10 @@ HX_Q = 8
 #: ``xcd_steal`` 2: word of ``rf`` = 1 once thread 0 has seen the whole ready queue published
 HX_F = 9
 #: ``short_rows``: word of ``rf`` = the kind of the tile in HA_*: 0 full, 1 short (its row ``short_rows`` is
-#: padding), 2 mid (``mid_rows``)
+#: padding), 2 mid (``mid_rows``), 3 fold (``fold_rows``: it runs the next m-tile's rows too)
 HA_SH = 10
 #: in the kernel name and closure of a ``hoist_prologue`` build: bump when ``tile_hoist`` changes
-HOIST_VER = 11
+HOIST_VER = 12
 #: trace (phase-stamp builds with lever 2): past the per-workgroup stamps, per ready-queue
 #: position q < G1_RQ_MAX [G1_RQ0 + 2 q] = when the row tile was published, [+1] = the row tile; per workgroup b and
 #: tile i < G1_T_MAX [G1_T0 + G1_T_MAX b + i] = when tile i's K loop was done (after its vmcnt(0) + barrier)
@@ -245,7 +251,7 @@ def compile_gemm1_sdma(
     epi_remat: int = 0, epi_lean: int = 0, device_arm: bool = False, ph_addr: int = 0, l2_state: int = 0, l2_bmx: int = 0,
     short_rows: int = 0, mid_rows: int = 0, fx_bits: int = 0, act: str = "silu", swiglu_alpha: float = 1.702,
     lay1: bool = False, khm: int = 0, epi_t0: int = 0, l2_g2bm: int = 256, early_wgs: int = 0,
-    early_frac: int = 0,
+    early_frac: int = 0, fold_rows: int = 0,
 ):
     # fmt: on
     """Persistent GEMM1, one workgroup per CU, flat (m tile, n tile) work item per step.
@@ -351,6 +357,14 @@ def compile_gemm1_sdma(
     reads the tile's ``srcmap`` word(s) with its table entries (``HA_SH``). Padding sits at the end of
     an expert's rows, and a row's output does not depend on the tile height: same results.
 
+    ``fold_rows`` (16, with ``short_rows``, ``epi_t0`` and the DMA K loop; 0 = off): a full tile whose expert's next
+    m-tile has at most 16 rows (its row 16 is padding) runs those 16 rows too, a ``tile_main`` of one more
+    m-repeat (``tile_hoist.FoldTail``), and stores them first, as that m-tile's rows 0-15; that m-tile's work
+    items run nothing (thread 0 takes another ticket). Its rows 16 on are not written (GEMM2 drops padding rows).
+    The fold tile publishes both row tiles. An expert's m-tiles become ready together (one ``need`` per expert),
+    and m-tile m + 1's rows follow m-tile m's (``tile_row_base`` = ``tile_input_base`` = m x 128). Same sums in
+    the same order: same results.
+
     ``trace`` (with ``gate_arena``): thread 0 of each workgroup writes the clock (100 MHz) to
     ``trace[bid * TRACE_STRIDE + ...]``: ``[0]`` kernel start, ``[1]`` layout done, ``[2]``
     end, ``[3]`` its number of work items, and from ``[8]`` per item ``(gate start, gate
@@ -433,6 +447,7 @@ def compile_gemm1_sdma(
         raise ValueError("mid_rows: between short_rows and sort_block_m, a multiple of 32")
     if a_dbuf not in (0, 1) or (a_dbuf and kpipe not in (1, 2)):
         raise ValueError("a_dbuf: 0, or 1 with kpipe 1 or 2")
+    FOLD = int(fold_rows)
     # ``khm`` (bits; 0 = off): the K loop K-half major (``tile_hoist._pipe_am_khm``): 1 = full tiles, 2 = short / mid
     if khm not in (0, 1, 3) or (khm and not (hoist_prologue and kpipe in (1, 2) and kunroll == 1 and a_dbuf)):
         raise ValueError("khm: 0, 1 or 3, with hoist_prologue, kpipe 1 or 2, kunroll 1 and a_dbuf")
@@ -479,6 +494,9 @@ def compile_gemm1_sdma(
     # (issued before the epilogue, used between its halves); same words, same values
     EPI_T0 = int(bool(epi_t0) and l2_state and hoist_prologue and xcd_order and xcd_steal == 2)
     KHM_FULL, KHM_SHORT = int(khm & 1), int(bool(khm & 2))
+    if FOLD and not (FOLD == 16 and SHORT and sort_block_m == 128 and kpipe == 2 and KHM_FULL and EPI_T0 and sa_pack
+                     and lds_pool_bytes >= FOLD_POOL and k_iters <= 32 and model_dim % 512 == 0):
+        raise ValueError("fold_rows: 16, with short_rows, 128-row tiles, kpipe 2, khm, epi_t0, sa_pack")
     # ``early_wgs`` (0 = off): the last ``early_wgs`` workgroups claim no GEMM1 ticket and go to GEMM2 at
     # once, where lever 2 waits for each row tile: GEMM2 items, and so the combine's puts, start in GEMM1's time
     G1_EARLY = int(early_wgs)
@@ -576,7 +594,7 @@ def compile_gemm1_sdma(
                       + ("_ph" if ph_addr else "")
                       + ("_l2" if l2_state else "")
                       + (f"_g2bm{L2_G2BM}" if L2_G2BM != 256 else "")
-                      + (f"_sh{SHORT}" if SHORT else "") + (f"m{MID}" if MID else "")
+                      + (f"_sh{SHORT}" if SHORT else "") + (f"m{MID}" if MID else "") + (f"f{FOLD}" if FOLD else "")
                       + (f"_fx{FX_BITS}" if FX_BITS else "")
                       + ("_ly2" if LAY1_KEY else "")
                       + (f"_w1c{int(b_cache_modifier)}" if b_cache_modifier else "")
@@ -655,12 +673,20 @@ def compile_gemm1_sdma(
         mfma = MfmaScaleGU(m_repeat=m_repeat, num_acc_n=num_acc_n)
         mfma_s = MfmaScaleGU(m_repeat=SHORT // 16, num_acc_n=num_acc_n) if SHORT else None
         mfma_m = MfmaScaleGU(m_repeat=MID // 16, num_acc_n=num_acc_n) if MID else None
+        mfma_f = MfmaScaleGU(m_repeat=m_repeat + 1, num_acc_n=num_acc_n) if FOLD else None
         epi = SiluQuantEpilogue(
             out_rsrc=None, out_scale_rsrc=os_rsrc, sorted_rsrc=trb_rsrc, tokens=0, inter_dim=inter_dim,
             m_repeat=m_repeat, num_acc_n=num_acc_n, sort_block_m=sort_block_m, tile_n=tile_n,
             num_waves=num_waves, lds_out=c_tile, swiglu_limit=swiglu_limit, always_valid=True,
             out_tensor=out, evec=8, act=ACT, swiglu_alpha=ALPHA,
         )
+        # ``fold_rows``: the tail rows' epilogue (one m-repeat, the C rows at the pool's start)
+        epi_t = SiluQuantEpilogue(
+            out_rsrc=None, out_scale_rsrc=os_rsrc, sorted_rsrc=trb_rsrc, tokens=0, inter_dim=inter_dim,
+            m_repeat=1, num_acc_n=num_acc_n, sort_block_m=sort_block_m, tile_n=tile_n,
+            num_waves=num_waves, lds_out=c_tile, swiglu_limit=swiglu_limit, always_valid=True,
+            out_tensor=out, evec=8, act=ACT, swiglu_alpha=ALPHA,
+        ) if FOLD else None
 
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -855,6 +881,31 @@ def compile_gemm1_sdma(
                 bid * fx.Int32(TRACE_STRIDE) + slot0, trace, hook, kpipe, kunroll, FINOFF_KEY, ADBUF_KEY, KHM_SHORT,
             )
             return list(acc_s) + [mfma.zero_value for _ in range((m_repeat - rows // 16) * num_acc_n)]
+
+        def hp_tile_fold(b_row, r0, r1, r2, r3, slot0, hook):
+            # a fold tile: one more m-repeat, the next m-tile's rows 0-15 (``FoldTail``)
+            a_gather.set_rows([r0, r1, r2, r3][:n_rounds])
+            return tile_main(
+                b_row, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma_f, a_buf, a_scale_lds,
+                a_lds_i32, k_iters, m_repeat + 1, num_acc_n, a_k_step_bytes, 63, trace_buf,
+                bid * fx.Int32(TRACE_STRIDE) + slot0, trace, hook, kpipe, kunroll, FINOFF_KEY, ADBUF_KEY, KHM_FULL,
+                FoldTail(a_gather, a_buf, fold_vo(a_buf)),
+            )
+
+        def hp_fold_rows(tib, fold):
+            return fold_raws(a_gather, a_scale, tib, fold)
+
+        def hp_fold_issue(fr):
+            return fold_issue(a_gather, a_scale, fr)
+
+        def hp_fold_store(fv):
+            fold_store(a_gather, a_scale, a_buf, fv)
+
+        def hp_fold_epi(acc_t, hm, trb, n_base):
+            # the tail rows = m-tile hm + 1's rows 0-15 (its row base follows: ``fold_rows``)
+            ct_ = epi_stage_c(epi_t, acc_t)
+            store_quant_wt(epi_t, hm + fx.Int32(1), trb + fx.Int32(sort_block_m), n_base, ct_[0], ct_[1], ct_[2],
+                           bool(epi_remat), EL_KEY, rows=16)
 
         def hp_epi_c(acc):
             return epi_stage_c(epi, acc)
@@ -1224,13 +1275,16 @@ def compile_gemm1_sdma(
 
                         def publish(t, m):
                             """thread 0: ticket ``t`` (m-tile ``m``) is the next tile: HA_* = it and its
-                            table entries."""
+                            table entries. ``fold_rows``: returns 1 if the tile runs nothing (the last
+                            m-tile's fold tile runs its rows)."""
                             wr(HA_T, t)
                             wr(HA_M, m)
                             trb_m = fx.Int32(trb_rsrc[m])
                             wr(HA_TRB, trb_m)
                             wr(HA_TIB, fx.Int32(tib_rsrc[m]))
-                            wr(HA_EXP, hp_expert(m))
+                            e_m = hp_expert(m)
+                            wr(HA_EXP, e_m)
+                            skip_ = fx.Int32(0)
                             if const_expr(SHORT):
                                 # padding sits at the end of an expert's rows: row SHORT padding = a short tile
                                 src_ = ptr_buf_tensor(arg_srcmap, fx.Int32)
@@ -1242,11 +1296,34 @@ def compile_gemm1_sdma(
                                     swm_ = fx.Int32(src_[trb_m + fx.Int32(MID)])
                                     kind_ = (((swm_ & fx.Int32(0xFFFFFF)) >= pad_) & (kind_ == fx.Int32(0))).select(
                                         fx.Int32(2), kind_)
+                                if const_expr(FOLD):
+                                    # 3: the expert's next m-tile has at most 16 rows; skip: this one has, after one
+                                    nx_ = (m + fx.Int32(1)) < total_work // fx.Int32(n_tiles)
+                                    pv_ = m > fx.Int32(0)
+                                    e_n = hp_expert(nx_.select(m + fx.Int32(1), m))
+                                    e_p = hp_expert(pv_.select(m - fx.Int32(1), m))
+                                    s_n = fx.Int32(src_[nx_.select(trb_m + fx.Int32(sort_block_m + FOLD), trb_m)])
+                                    s_s = fx.Int32(src_[trb_m + fx.Int32(FOLD)])
+                                    f_ = nx_ & (e_n == e_m) & ((s_n & fx.Int32(0xFFFFFF)) >= pad_)
+                                    kind_ = f_.select(fx.Int32(3), kind_)
+                                    skip_ = (pv_ & (e_p == e_m) & ((s_s & fx.Int32(0xFFFFFF)) >= pad_)).select(
+                                        fx.Int32(1), fx.Int32(0))
                                 wr(HA_SH, kind_)
+                            return skip_
 
                         def take(t):
-                            """thread 0: ticket ``t`` is the next tile (blocking)"""
-                            if const_expr(xcd_order):
+                            """thread 0: ticket ``t`` is the next tile (blocking). ``fold_rows``: a tile that
+                            runs nothing is passed over (a ticket claimed for it; ``t`` < 0: claim one first)."""
+                            if const_expr(FOLD):
+                                t_ = t
+                                if t_ < fx.Int32(0):
+                                    t_ = claim_t()
+                                w = xresolve(t_)
+                                sk = publish(w, (w < total_work).select(w // fx.Int32(n_tiles), fx.Int32(0)))
+                                while sk != fx.Int32(0):
+                                    w = xresolve(claim_t())
+                                    sk = publish(w, (w < total_work).select(w // fx.Int32(n_tiles), fx.Int32(0)))
+                            elif const_expr(xcd_order):
                                 w = xresolve(t)
                                 publish(w, (w < total_work).select(w // fx.Int32(n_tiles), fx.Int32(0)))
                             else:
@@ -1259,10 +1336,45 @@ def compile_gemm1_sdma(
 
                         def hook():
                             """In ``tile_main``, after the K loop's first loads: the next tile's table
-                            entries, if its ready-queue slot was read in the last epilogue."""
+                            entries, if its ready-queue slot was read in the last epilogue (``fold_rows``: a
+                            tile that runs nothing leaves a ticket to claim after the K loop)."""
                             if tid == fx.Int32(0):
                                 if rd(HB_OK) != fx.Int32(0):
-                                    publish(rd(HB_T), rd(HB_M))
+                                    if const_expr(FOLD):
+                                        if publish(rd(HB_T), rd(HB_M)) != fx.Int32(0):
+                                            wr(HB_OK, fx.Int32(0))
+                                            wr(HB_T, fx.Int32(-1))
+                                    else:
+                                        publish(rd(HB_T), rd(HB_M))
+
+                        def l2_fold_rt(pm, pe):
+                            """thread 0 (``fold_rows``): a pending tile's row tile, target and add, and its tail
+                            rows' row tile and target (the same row tile: one add of 2)"""
+                            e_ = pe & fx.Int32(0xFFFF)
+                            f_ = pe >> fx.Int32(16)
+                            bm_, tg_ = l2_row_tile(pm, e_, l2t_addr, sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM, w=L2W)
+                            bt_, tt_ = l2_row_tile(pm + f_, e_, l2t_addr, sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM,
+                                                   w=L2W)
+                            return bm_, tg_, (bt_ == bm_).select(fx.Int32(1) + f_, fx.Int32(1)), bt_, tt_
+
+                        def l2_fin(bm_):
+                            """thread 0: row tile ``bm_`` is complete: queue it, set its done word"""
+                            pos_ = l2_add(L2_STATE, l2_off_tail(L2_BMX), 1)
+                            l2_add(L2_STATE, fx.Int32(l2_off_q(L2_BMX)) + pos_, bm_ + fx.Int32(1))
+                            l2_add(L2_STATE, fx.Int32(l2_off_done(L2_BMX)) + bm_, 1)
+                            rq_rec(pos_, bm_)
+
+                        def l2_pub_now(pm, pe):
+                            """thread 0 (``fold_rows``): publish a pending tile (and its tail rows) at once"""
+                            bm_, tg_, d_, bt_, tt_ = l2_fold_rt(pm, pe)
+                            old_ = l2_add(L2_STATE, bm_, d_)
+                            oldt_ = fx.Int32(0)
+                            if bt_ != bm_:
+                                oldt_ = l2_add(L2_STATE, bt_, 1)
+                            if old_ == tg_ - d_:
+                                l2_fin(bm_)
+                            if (bt_ != bm_) & (oldt_ == tt_ - fx.Int32(1)):
+                                l2_fin(bt_)
 
                         # first tile: ticket, slot and front blocking, as the plain loop; the ticket after it
                         # is claimed now and its slot read after the first K loop
@@ -1296,7 +1408,11 @@ def compile_gemm1_sdma(
                         # not have landed (or may not exist). The loop below does not run: gather nothing.
                         if tk < total_work:
                             raw0 = hp_rows(rd(HA_TIB))
+                            if const_expr(FOLD):
+                                fr0 = hp_fold_rows(rd(HA_TIB), rd(HA_SH) == fx.Int32(3))
                             hp_stage_store(hp_issue(raw0, hp_sa_rows(rd(HA_TIB))))
+                            if const_expr(FOLD):
+                                hp_fold_store(hp_fold_issue(fr0))
                             raw0 = raw0 + [fx.Int32(0)] * (4 - n_rounds)
                             r0 = raw0[0]
                             r1 = raw0[1]
@@ -1313,7 +1429,12 @@ def compile_gemm1_sdma(
                             if const_expr(L2_STATE):
                                 if tid == fx.Int32(0):
                                     comm_ops.store_i32_lds(l2a(l2t_addr, L2_CUR), hm)
-                                    comm_ops.store_i32_lds(l2a(l2t_addr, L2_CUR + 1), rd(HA_EXP))
+                                    if const_expr(FOLD):
+                                        # bit 16: a fold tile (its tail rows' row tile too)
+                                        comm_ops.store_i32_lds(l2a(l2t_addr, L2_CUR + 1), rd(HA_EXP) + (
+                                            rd(HA_SH) == fx.Int32(3)).select(fx.Int32(1 << 16), fx.Int32(0)))
+                                    else:
+                                        comm_ops.store_i32_lds(l2a(l2t_addr, L2_CUR + 1), rd(HA_EXP))
                             hn = tk - (tk // fx.Int32(n_tiles)) * fx.Int32(n_tiles)
                             n_base = n_wave_base + hn * fx.Int32(tile_n)
                             b_row = hp_b_row(rd(HA_EXP), n_base)
@@ -1324,16 +1445,24 @@ def compile_gemm1_sdma(
                                 # re-schedule the K loop
                                 stamp(trace_buf, slot0)
                             if const_expr(SHORT):
-                                acc = [mfma.zero_value for _ in range(m_repeat * num_acc_n)]
+                                # ``fold_rows``: the tail rows' accumulators after the tile's (zero but in a fold tile)
+                                zt = [mfma.zero_value for _ in range(num_acc_n if FOLD else 0)]
+                                acc = [mfma.zero_value for _ in range(m_repeat * num_acc_n)] + zt
                                 kind = rd(HA_SH)
                                 if kind == fx.Int32(1):
-                                    acc = hp_tile_rows(SHORT, mfma_s, b_row, r0, r1, r2, r3, slot0, hook)
+                                    acc = hp_tile_rows(SHORT, mfma_s, b_row, r0, r1, r2, r3, slot0, hook) + zt
                                 else:
                                     if const_expr(MID):
                                         if kind == fx.Int32(2):
-                                            acc = hp_tile_rows(MID, mfma_m, b_row, r0, r1, r2, r3, slot0, hook)
+                                            acc = hp_tile_rows(MID, mfma_m, b_row, r0, r1, r2, r3, slot0, hook) + zt
                                         else:
-                                            acc = hp_tile(b_row, r0, r1, r2, r3, slot0, hook)
+                                            if const_expr(FOLD):
+                                                if kind == fx.Int32(3):
+                                                    acc = list(hp_tile_fold(b_row, r0, r1, r2, r3, slot0, hook))
+                                                else:
+                                                    acc = list(hp_tile(b_row, r0, r1, r2, r3, slot0, hook)) + zt
+                                            else:
+                                                acc = hp_tile(b_row, r0, r1, r2, r3, slot0, hook)
                                     else:
                                         acc = hp_tile(b_row, r0, r1, r2, r3, slot0, hook)
                             else:
@@ -1341,6 +1470,7 @@ def compile_gemm1_sdma(
                             if const_expr(EPI_T0):
                                 cj = fx.Int32(0)
                                 old_e = fx.Int32(0)
+                                old_t = fx.Int32(0)
                                 # a slot the hook could not read is taken before the barrier (it then publishes
                                 # HA_* too); the claim, tail and counter atomics are only issued here
                                 if tid == fx.Int32(0):
@@ -1391,9 +1521,15 @@ def compile_gemm1_sdma(
                                     tl2 = fx.Int32(comm_ops.load_i32_global_system(xtail(y_e)))
                                     pm_e = l2_lds(l2t_addr, L2_PREV)
                                     if pm_e >= fx.Int32(0):
-                                        bm_e, tg_e = l2_row_tile(pm_e, l2_lds(l2t_addr, L2_PREV + 1), l2t_addr,
-                                                                 sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM, w=L2W)
-                                        old_e = l2_add(L2_STATE, bm_e, 1)
+                                        if const_expr(FOLD):
+                                            bm_e, tg_e, d_e, bt_e, tt_e = l2_fold_rt(pm_e, l2_lds(l2t_addr, L2_PREV + 1))
+                                            old_e = l2_add(L2_STATE, bm_e, d_e)
+                                            if bt_e != bm_e:
+                                                old_t = l2_add(L2_STATE, bt_e, 1)
+                                        else:
+                                            bm_e, tg_e = l2_row_tile(pm_e, l2_lds(l2t_addr, L2_PREV + 1), l2t_addr,
+                                                                     sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM, w=L2W)
+                                            old_e = l2_add(L2_STATE, bm_e, 1)
                                 tile_rec(item)
                             else:
                                 if tid == fx.Int32(0):
@@ -1409,9 +1545,17 @@ def compile_gemm1_sdma(
                                         tl2 = fx.Int32(comm_ops.load_i32_global_system(tail_addr))
                                 # every wave is past its last A read (``do_tile``'s barrier); HA_* = the next tile
                                 wait_lds_barrier()
+                            if const_expr(FOLD):
+                                # a fold tile's tail rows first (m-tile hm + 1's rows 0-15), then its own
+                                acc_t = acc[m_repeat * num_acc_n:]
+                                acc = acc[:m_repeat * num_acc_n]
+                                if kind == fx.Int32(3):
+                                    hp_fold_epi(acc_t, hm, trb, n_base)
                             tk_n = rd(HA_T)
                             raw_n = hp_rows(rd(HA_TIB))
                             sar_n = hp_sa_rows(rd(HA_TIB))
+                            if const_expr(FOLD):
+                                fr_n = hp_fold_rows(rd(HA_TIB), rd(HA_SH) == fx.Int32(3))
                             ce = hp_epi_c(acc)
                             # between the epilogue halves. Thread 0: the slot of the ticket after next if the
                             # tail already covers it. All: the next tile's A k-step 0 and A scales -> registers.
@@ -1421,16 +1565,25 @@ def compile_gemm1_sdma(
                                 # the next tile's A loads first; then thread 0 finishes the last tile's publication
                                 # (its counter atomic landed under the activation) and resolves the ticket
                                 sv = hp_issue(raw_n, sar_n)
+                                if const_expr(FOLD):
+                                    fv = hp_fold_issue(fr_n)
                                 if tid == fx.Int32(0):
                                     pm_f = l2_lds(l2t_addr, L2_PREV)
                                     if pm_f >= fx.Int32(0):
-                                        bm_f, tgt_f = l2_row_tile(pm_f, l2_lds(l2t_addr, L2_PREV + 1), l2t_addr,
-                                                                  sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM, w=L2W)
-                                        if old_e == tgt_f - fx.Int32(1):
-                                            pos_f = l2_add(L2_STATE, l2_off_tail(L2_BMX), 1)
-                                            l2_add(L2_STATE, fx.Int32(l2_off_q(L2_BMX)) + pos_f, bm_f + fx.Int32(1))
-                                            l2_add(L2_STATE, fx.Int32(l2_off_done(L2_BMX)) + bm_f, 1)
-                                            rq_rec(pos_f, bm_f)
+                                        if const_expr(FOLD):
+                                            bm_f, tgt_f, d_f, bt_f, tt_f = l2_fold_rt(pm_f, l2_lds(l2t_addr, L2_PREV + 1))
+                                            if old_e == tgt_f - d_f:
+                                                l2_fin(bm_f)
+                                            if (bt_f != bm_f) & (old_t == tt_f - fx.Int32(1)):
+                                                l2_fin(bt_f)
+                                        else:
+                                            bm_f, tgt_f = l2_row_tile(pm_f, l2_lds(l2t_addr, L2_PREV + 1), l2t_addr,
+                                                                      sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM, w=L2W)
+                                            if old_e == tgt_f - fx.Int32(1):
+                                                pos_f = l2_add(L2_STATE, l2_off_tail(L2_BMX), 1)
+                                                l2_add(L2_STATE, fx.Int32(l2_off_q(L2_BMX)) + pos_f, bm_f + fx.Int32(1))
+                                                l2_add(L2_STATE, fx.Int32(l2_off_done(L2_BMX)) + bm_f, 1)
+                                                rq_rec(pos_f, bm_f)
                                     comm_ops.store_i32_lds(l2a(l2t_addr, L2_PREV), l2_lds(l2t_addr, L2_CUR))
                                     comm_ops.store_i32_lds(l2a(l2t_addr, L2_PREV + 1), l2_lds(l2t_addr, L2_CUR + 1))
                                     ct = cj * fx.Int32(8) + rd(HX_Q)
@@ -1461,6 +1614,8 @@ def compile_gemm1_sdma(
                             # after the epilogue's closing barrier (the C tile is read): the next tile's A
                             # k-step 0 and A scales to LDS; thread 0 keeps the ticket after next for the hook
                             hp_stage_store(sv)
+                            if const_expr(FOLD):
+                                hp_fold_store(fv)
                             if const_expr(L2_STATE and (FX_BITS & 128)):
                                 # fx_bits bit 128 (small calls): publish THIS tile once its stores retire, not one
                                 # tile late (a workgroup's last tile otherwise waits for its next-ticket claim,
@@ -1470,14 +1625,17 @@ def compile_gemm1_sdma(
                                 if tid == fx.Int32(0):
                                     pe = l2_lds(l2t_addr, L2_PREV)
                                     if pe >= fx.Int32(0):
-                                        bme, tge = l2_row_tile(pe, l2_lds(l2t_addr, L2_PREV + 1), l2t_addr,
-                                                               sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM, w=L2W)
-                                        olde = l2_add(L2_STATE, bme, 1)
-                                        if olde == tge - fx.Int32(1):
-                                            pose = l2_add(L2_STATE, l2_off_tail(L2_BMX), 1)
-                                            l2_add(L2_STATE, fx.Int32(l2_off_q(L2_BMX)) + pose, bme + fx.Int32(1))
-                                            l2_add(L2_STATE, fx.Int32(l2_off_done(L2_BMX)) + bme, 1)
-                                            rq_rec(pose, bme)
+                                        if const_expr(FOLD):
+                                            l2_pub_now(pe, l2_lds(l2t_addr, L2_PREV + 1))
+                                        else:
+                                            bme, tge = l2_row_tile(pe, l2_lds(l2t_addr, L2_PREV + 1), l2t_addr,
+                                                                   sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM, w=L2W)
+                                            olde = l2_add(L2_STATE, bme, 1)
+                                            if olde == tge - fx.Int32(1):
+                                                pose = l2_add(L2_STATE, l2_off_tail(L2_BMX), 1)
+                                                l2_add(L2_STATE, fx.Int32(l2_off_q(L2_BMX)) + pose, bme + fx.Int32(1))
+                                                l2_add(L2_STATE, fx.Int32(l2_off_done(L2_BMX)) + bme, 1)
+                                                rq_rec(pose, bme)
                                     comm_ops.store_i32_lds(l2a(l2t_addr, L2_PREV), fx.Int32(-1))
                             if tid == fx.Int32(0):
                                 if const_expr(G1_FRAC):
@@ -1520,14 +1678,17 @@ def compile_gemm1_sdma(
                             if tid == fx.Int32(0):
                                 pm2 = l2_lds(l2t_addr, L2_PREV)
                                 if pm2 >= fx.Int32(0):
-                                    bm2, tgt2 = l2_row_tile(pm2, l2_lds(l2t_addr, L2_PREV + 1), l2t_addr,
-                                                            sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM, w=L2W)
-                                    old2 = l2_add(L2_STATE, bm2, 1)
-                                    if old2 == tgt2 - fx.Int32(1):
-                                        pos2 = l2_add(L2_STATE, l2_off_tail(L2_BMX), 1)
-                                        l2_add(L2_STATE, fx.Int32(l2_off_q(L2_BMX)) + pos2, bm2 + fx.Int32(1))
-                                        l2_add(L2_STATE, fx.Int32(l2_off_done(L2_BMX)) + bm2, 1)
-                                        rq_rec(pos2, bm2)
+                                    if const_expr(FOLD):
+                                        l2_pub_now(pm2, l2_lds(l2t_addr, L2_PREV + 1))
+                                    else:
+                                        bm2, tgt2 = l2_row_tile(pm2, l2_lds(l2t_addr, L2_PREV + 1), l2t_addr,
+                                                                sbm=sort_block_m, n_tiles=n_tiles, bm=L2_G2BM, w=L2W)
+                                        old2 = l2_add(L2_STATE, bm2, 1)
+                                        if old2 == tgt2 - fx.Int32(1):
+                                            pos2 = l2_add(L2_STATE, l2_off_tail(L2_BMX), 1)
+                                            l2_add(L2_STATE, fx.Int32(l2_off_q(L2_BMX)) + pos2, bm2 + fx.Int32(1))
+                                            l2_add(L2_STATE, fx.Int32(l2_off_done(L2_BMX)) + bm2, 1)
+                                            rq_rec(pos2, bm2)
                         stamp(trace_buf, fx.Int32(2))
                         ph(2)
                         ph(3, fx.Int64(item))

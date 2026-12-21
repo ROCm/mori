@@ -197,10 +197,12 @@ def store_quant_wt(
     cs_tile_n,
     remat,
     lean=0,
+    rows=0,
 ):
     """:func:`.tile_hoist.store_quant_remat` (= aiter's ``SiluQuantEpilogue._store_quant_vec8`` with the lane id from
     ``opaque_lane`` when ``remat``) with both stores written through (``WT_CM``): the same values to the same
     addresses (the tile view's and the scale view's own buffer resources), only the cache policy differs.
+    ``rows`` (0 = the tile's): the C tile's first ``rows`` rows only.
     """
     EVEC = 8
     NLANE = cs_tile_n // EVEC
@@ -213,8 +215,9 @@ def store_quant_wt(
     rows_per_iter = epi._num_waves * 64 // NLANE
     mlane = tx // fx.Int32(NLANE)
     nlane = tx % fx.Int32(NLANE)
-    m_reps = epi._sort_block_m // rows_per_iter
-    assert m_reps * rows_per_iter == epi._sort_block_m
+    n_rows = rows or epi._sort_block_m
+    m_reps = n_rows // rows_per_iter
+    assert m_reps * rows_per_iter == n_rows
     out_tile_base = n_tile_base_i32 // fx.Int32(2) - cbase
     out_vec = epi._tile_out(tile_i32, fx.Int32, unit_elems=2)
     out_rsrc = fx.rocdl.get_buffer_rsrc(fx.get_iter(out_vec))
