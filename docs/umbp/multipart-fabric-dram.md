@@ -74,7 +74,7 @@ Install matching Python, native L1, MORI-IO and kernel artifacts on both sides.
 `mori.umbp_l1.require_native_l1_support` tells whether the installed extension
 serves FABRIC, and a bind with identities fails unless both the extension and
 the service bind by name. Do not compare `NATIVE_L1_FABRIC_VERSION` or
-`NATIVE_L1_NAMED_LAYOUT_VERSION`: both are deprecated and stay at 3 and 1 only
+`NATIVE_L1_NAMED_LAYOUT_VERSION`: both are deprecated and stay at 2 and 1 only
 until the last caller that reads them is gone.
 FABRIC v3 preserves current main's Attach tags (part 7, count 8, kind 9)
 and positional part arguments. Earlier integration snapshots used other

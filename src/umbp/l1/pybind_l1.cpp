@@ -23,7 +23,6 @@
 // Python client for UMBP L1 block pools. Its own module, with only the L1
 // proto in it, so an engine process loads nothing else of UMBP.
 
-#include <pybind11/eval.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -68,36 +67,12 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
   // and `bind_layout` reads the second only as a flag (present and nonzero:
   // identities are forwarded). Delete both once no caller compares them.
   //
-  // Callers do compare the first one, for equality and with different values:
-  // ATOM main with 2 (written before #1119 raised it), ATOM's M31 branch
-  // (lirui/m31-20261208-rebase) and ATOM #4003 with 3. The interface of 3 is
-  // that of 2 with keyword arguments added, so every one of them is served,
-  // but a plain number fails one side. Until they stop reading it, the
-  // attribute is the int 3 that also compares equal to 2.
-  {
-    py::dict scope;
-    scope["__builtins__"] = py::module_::import("builtins");
-    py::exec(R"(
-class _LegacyFabricVersion(int):
-    """The int 3, equal to 2 as well: callers compare it with either."""
-
-    __slots__ = ()
-
-    def __eq__(self, other):
-        if isinstance(other, int) and not isinstance(other, bool):
-            return int(other) in (2, 3)
-        return NotImplemented
-
-    def __ne__(self, other):
-        if isinstance(other, int) and not isinstance(other, bool):
-            return int(other) not in (2, 3)
-        return NotImplemented
-
-    __hash__ = int.__hash__
-)",
-             scope);
-    m.attr("NATIVE_L1_FABRIC_VERSION") = scope["_LegacyFabricVersion"](3);
-  }
+  // The first one is 2 because that is what ATOM main compares it with, for
+  // equality. #1119 had raised it to 3 for multipart pools and named layouts,
+  // which only added keyword arguments to the interface of 2, and ATOM main
+  // with `transport: fabric` stopped starting. A caller that compares it with
+  // 3 has to drop that check.
+  m.attr("NATIVE_L1_FABRIC_VERSION") = 2;
   m.attr("NATIVE_L1_NAMED_LAYOUT_VERSION") = 1;
   py::register_exception<FetchInDoubtError>(m, "FetchInDoubtError", PyExc_RuntimeError);
 
