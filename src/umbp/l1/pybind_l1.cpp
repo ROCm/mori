@@ -62,10 +62,12 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
   m.attr("OP_HOLD") = static_cast<uint32_t>(OpKind::kHold);
   m.attr("OP_RELEASE") = static_cast<uint32_t>(OpKind::kRelease);
   m.attr("OP_PUBLISH") = static_cast<uint32_t>(OpKind::kPublish);
-  // Interface levels of this module. Raise one only for an addition (a new
-  // function, a new keyword argument with a default): callers compare with a
-  // minimum, so a module at a higher level still serves them. A change that
-  // breaks an existing call needs a new name, not a new number.
+  // Deprecated, and not to be changed again. MORI reads neither number:
+  // `mori.umbp_l1.require_native_l1_support` tests for `export_fabric_memory`,
+  // and `bind_layout` reads the second only as a flag (present and nonzero:
+  // identities are forwarded). They stay at 3 and 1 because ATOM's M31 branch
+  // (lirui/m31-20261208-rebase) and ATOM #4003 still compare them for
+  // equality. Delete both once those checks are gone.
   m.attr("NATIVE_L1_FABRIC_VERSION") = 3;
   m.attr("NATIVE_L1_NAMED_LAYOUT_VERSION") = 1;
   py::register_exception<FetchInDoubtError>(m, "FetchInDoubtError", PyExc_RuntimeError);

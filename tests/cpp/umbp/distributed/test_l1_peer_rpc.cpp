@@ -400,6 +400,36 @@ TEST(L1ClientPolicyTest, IPCPreservesRestartDetachAndFabricKeepsItsFence) {
   EXPECT_TRUE(unknown.Fetch("pool", {"a"}).completion_unknown);
 }
 
+// A service that answers BindLayout with a given named_layout_version: 0 is
+// what one from before named layouts leaves there.
+class LayoutReplyService final : public ControlledPeer {
+ public:
+  std::atomic<uint32_t> named_layout_version{0};
+  grpc::Status BindLayout(grpc::ServerContext*, const pb::BindLayoutRequest*,
+                          pb::StatusResponse* out) override {
+    out->set_ok(true);
+    out->set_named_layout_version(named_layout_version);
+    return grpc::Status::OK;
+  }
+};
+
+TEST(L1ClientPolicyTest, NamedLayoutNeedsAServiceThatSaysItBindsByName) {
+  LayoutReplyService service;
+  PeerServer server(service);
+  L1Client client(server.address);
+  const Layout named{1, {{0, 16, "target/K/0"}}};
+  const Layout positional{1, {{0, 16}}};
+  // An old service ignores the identities and binds by position: refused for
+  // a named layout, fine for a positional one.
+  EXPECT_FALSE(client.BindLayout("pool", named).ok);
+  EXPECT_TRUE(client.BindLayout("pool", positional).ok);
+  // The field is a flag: any value but 0 says the service bound by name.
+  for (uint32_t version : {1u, 2u, 7u}) {
+    service.named_layout_version = version;
+    EXPECT_TRUE(client.BindLayout("pool", named).ok) << version;
+  }
+}
+
 TEST(L1ClientPolicyTest, CommitOptionalDeadlineBoundsAnUnresponsiveControlRPC) {
   ClientPolicyService service;
   PeerServer server(service);

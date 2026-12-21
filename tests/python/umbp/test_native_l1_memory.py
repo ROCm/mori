@@ -109,28 +109,22 @@ def unconfirmed(*args, **kwargs):
     raise RuntimeError("operation was not confirmed")
 
 
-@pytest.mark.parametrize("version", [1, 2, None, "3", True, 3.0])
-def test_old_extension_rejected_before_allocation(helper, version):
-    old = SimpleNamespace(export_fabric_memory=lambda: None)
+@pytest.mark.parametrize("version", [None, 3])
+def test_extension_without_the_export_rejected_before_allocation(helper, version):
+    old = SimpleNamespace()
     if version is not None:
         old.NATIVE_L1_FABRIC_VERSION = version
-    with pytest.raises(RuntimeError, match="NATIVE_L1_FABRIC_VERSION >= 3"):
+    with pytest.raises(RuntimeError, match="export_fabric_memory"):
         helper.require_native_l1_support(old)
 
 
-@pytest.mark.parametrize("version", [3, 4, 17])
-def test_extension_at_or_above_the_level_is_accepted(helper, version):
-    # A level only grows by additions: a newer extension serves this helper.
-    native = SimpleNamespace(
-        NATIVE_L1_FABRIC_VERSION=version, export_fabric_memory=lambda: None
-    )
+@pytest.mark.parametrize("version", [None, 1, 2, 3, 4])
+def test_extension_with_the_export_is_accepted_whatever_its_number(helper, version):
+    # The deprecated number is not read: what is tested is what is called.
+    native = SimpleNamespace(export_fabric_memory=lambda: None)
+    if version is not None:
+        native.NATIVE_L1_FABRIC_VERSION = version
     assert helper.require_native_l1_support(native) is native
-
-
-def test_extension_without_the_export_is_rejected_at_any_level(helper):
-    native = SimpleNamespace(NATIVE_L1_FABRIC_VERSION=4)
-    with pytest.raises(RuntimeError, match="export_fabric_memory"):
-        helper.require_native_l1_support(native)
 
 
 def allocate(helper, runtime):
@@ -285,13 +279,17 @@ def test_invalid_part_rejected_before_native_runtime_import(helper, part, count)
         helper.NativeL1Memory(None, "pp", "m31", part=part, num_parts=count)
 
 
-def test_named_layout_forwards_identity_after_capability_check(helper, runtime):
+@pytest.mark.parametrize("flag", [1, 2])
+def test_named_layout_forwards_identity_after_capability_check(helper, runtime, flag):
     native = sys.modules["mori_umbp_l1"]
     client, owner, arena = allocate(helper, runtime)
-    with pytest.raises(RuntimeError, match="named layout support"):
-        owner.bind_layout(arena, 2, [(0, 16)], identities=["target/K/0"])
-    assert not owner._attach_attempted
-    native.NATIVE_L1_NAMED_LAYOUT_VERSION = 2  # a later level serves as well
+    for missing in (None, 0):  # no flag, or a flag that says no
+        if missing is not None:
+            native.NATIVE_L1_NAMED_LAYOUT_VERSION = missing
+        with pytest.raises(RuntimeError, match="named layout support"):
+            owner.bind_layout(arena, 2, [(0, 16)], identities=["target/K/0"])
+        assert not owner._attach_attempted
+    native.NATIVE_L1_NAMED_LAYOUT_VERSION = flag  # read as a flag, not compared
     observed = []
     client.bind_layout = lambda *args, **kwargs: observed.append((args, kwargs))
     owner.bind_layout(arena, 2, [(0, 16)], identities=["target/K/0"])

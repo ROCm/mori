@@ -37,22 +37,13 @@ class L1MemoryInDoubtError(RuntimeError):
 _LIVE_NATIVE_L1_MEMORY: dict[int, NativeL1Memory] = {}
 
 
-# The interface levels of the native extension this helper was written for.
-# A level grows only by additions (a new function, a new keyword argument with
-# a default), so an extension at a higher level serves this helper and any
-# caller written for a lower one. Compare with a minimum, never for equality:
-# an equality check turns every addition into a failure to start.
-_NATIVE_L1_FABRIC_LEVEL = 3
-_NATIVE_L1_NAMED_LAYOUT_LEVEL = 1
-
-
-def _at_least(module, name: str, level: int) -> bool:
-    value = getattr(module, name, None)
-    return type(value) is int and value >= level
-
-
 def require_native_l1_support(module=None):
-    """Return the compatible native extension without initializing a GPU."""
+    """Return the native extension if it serves FABRIC, without initializing a GPU.
+
+    The test is what this helper calls, `export_fabric_memory`. The
+    extension's NATIVE_L1_FABRIC_VERSION is not read: it said no more than
+    that, and a caller that compared it had to follow every release.
+    """
     if module is None:
         try:
             import mori_umbp_l1 as module
@@ -61,14 +52,10 @@ def require_native_l1_support(module=None):
                 "Native L1 FABRIC needs mori_umbp_l1 on PYTHONPATH, built with "
                 "-DBUILD_UMBP_L1_PYTHON=ON"
             ) from exc
-    if not _at_least(
-        module, "NATIVE_L1_FABRIC_VERSION", _NATIVE_L1_FABRIC_LEVEL
-    ) or not callable(getattr(module, "export_fabric_memory", None)):
+    if not callable(getattr(module, "export_fabric_memory", None)):
         raise RuntimeError(
             "Native L1 FABRIC needs a mori_umbp_l1 extension with "
-            f"NATIVE_L1_FABRIC_VERSION >= {_NATIVE_L1_FABRIC_LEVEL} and "
-            "export_fabric_memory (found "
-            f"{getattr(module, 'NATIVE_L1_FABRIC_VERSION', None)!r})"
+            "export_fabric_memory (MORI built with native L1 FABRIC support)"
         )
     return module
 
@@ -191,11 +178,9 @@ class NativeL1Memory:
 
             if identities is not None:
                 identities = list(identities)
-                if not _at_least(
-                    self._module,
-                    "NATIVE_L1_NAMED_LAYOUT_VERSION",
-                    _NATIVE_L1_NAMED_LAYOUT_LEVEL,
-                ):
+                # A flag: present and nonzero says the extension forwards
+                # identities. Its value is not compared.
+                if not getattr(self._module, "NATIVE_L1_NAMED_LAYOUT_VERSION", 0):
                     raise RuntimeError("native L1 named layout support is required")
                 if (
                     len(identities) != len(layout)
