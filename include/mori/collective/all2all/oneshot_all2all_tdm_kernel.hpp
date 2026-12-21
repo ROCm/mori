@@ -196,38 +196,53 @@ __device__ __forceinline__ bool CclTdmA2aLanesRead(uint32_t chunk4, const uint32
 
 // What TDM takes of a copy of n four-byte elements whose addresses are off 128 bytes, or off
 // each other. The engine wants both of its addresses in memory on a 128 B boundary, but the tile
-// in LDS may start anywhere: loadElems elements, rows of 128 bytes, go from src + loadAt, the
-// first boundary of the source, to the start of the tile, and storeElems of them from where
-// element storeAt is in the tile to dst + storeAt, the first boundary of the destination at or
-// after loadAt, both a whole number of pairs of rows, which the engine moves as two long rows
-// (many short ones are a third slower). storeElems is 0 when either would be less than two rows.
-// The lanes copy the fewer than 64 elements before storeAt and the fewer than 128 after the rows
-// stored; those of them that are in the tile they take from there (CclTdmA2aShiftedElem).
+// in LDS may start anywhere: storeElems elements, rows of 128 bytes, go from where element
+// storeAt is in the tile to dst + storeAt, a boundary of the destination, and loadElems of them
+// from src + loadAt, the boundary of the source at or before that element, to the start of the
+// tile; both a whole number of pairs of rows, which the engine moves as two long rows (many
+// short ones are a third slower). storeElems is 0 when there would be less than two rows.
+// The lanes copy the elements before storeAt and those after the rows stored; what of them is
+// in the tile they take from there (CclTdmA2aShiftedElem).
+//   The load takes two rows more than the store when the two are off each other. A caller that
+// may read `before` elements ahead of src and `after` behind src + n, and whose tile in LDS is
+// kCclTdmA2aTileSlack elements longer than n, has them loaded from there: a tile inside a chunk
+// whose destination sits on a boundary then goes through the engine whole. Without that the
+// load stays inside the n elements: storeAt is two rows on when the boundary of the source is
+// ahead of src, and two rows fewer are stored when the load would end behind src + n. The lanes
+// copy fewer than 96 elements before storeAt and fewer than 128 after the rows stored.
 struct CclTdmA2aShifted {
-  uint32_t loadAt;
+  int32_t loadAt;
   uint32_t loadElems;
   uint32_t storeAt;
   uint32_t storeElems;
 };
 constexpr uint32_t kCclTdmRowElems = 32;
+constexpr uint32_t kCclTdmA2aTileSlack = 3 * kCclTdmRowElems;
 __device__ __forceinline__ CclTdmA2aShifted CclTdmA2aPlanShifted(const uint32_t* dst,
-                                                                 const uint32_t* src, uint32_t n) {
+                                                                 const uint32_t* src, uint32_t n,
+                                                                 uint32_t before = 0,
+                                                                 uint32_t after = 0) {
   CclTdmA2aShifted p{0, 0, 0, 0};
   const uintptr_t d = reinterpret_cast<uintptr_t>(dst);
   const uintptr_t s = reinterpret_cast<uintptr_t>(src);
   if (((d | s) & 3) != 0) return p;
-  const uint32_t hs = (kCclTdmRowElems - (static_cast<uint32_t>(s >> 2) & (kCclTdmRowElems - 1))) &
-                      (kCclTdmRowElems - 1);
-  uint32_t hd = (kCclTdmRowElems - (static_cast<uint32_t>(d >> 2) & (kCclTdmRowElems - 1))) &
-                (kCclTdmRowElems - 1);
-  if (hd < hs) hd += kCclTdmRowElems;
-  if (n < hs + 2 * kCclTdmRowElems) return p;
-  const uint32_t loaded = (n - hs) & ~(2 * kCclTdmRowElems - 1);
-  if (hs + loaded < hd + 2 * kCclTdmRowElems) return p;
-  p.loadAt = hs;
-  p.loadElems = loaded;
-  p.storeAt = hd;
-  p.storeElems = (hs + loaded - hd) & ~(2 * kCclTdmRowElems - 1);
+  constexpr uint32_t kRow = kCclTdmRowElems;
+  constexpr uint32_t kPair = 2 * kRow;
+  const uint32_t first = (kRow - (static_cast<uint32_t>(d >> 2) & (kRow - 1))) & (kRow - 1);
+  // How far the element on the destination's first boundary is past a boundary of the source.
+  const uint32_t back = (static_cast<uint32_t>(s >> 2) + first) & (kRow - 1);
+  const uint32_t at = back > first + before ? first + kPair : first;
+  if (n < at + kPair) return p;
+  uint32_t stored = (n - at) & ~(kPair - 1);
+  if (back != 0 && at + stored + kPair - back > n + after) {
+    // The two rows more that the load takes would end behind what may be read: two rows less.
+    if (stored < 2 * kPair) return p;
+    stored -= kPair;
+  }
+  p.loadAt = static_cast<int32_t>(at) - static_cast<int32_t>(back);
+  p.loadElems = back != 0 ? stored + kPair : stored;
+  p.storeAt = at;
+  p.storeElems = stored;
   return p;
 }
 
@@ -244,20 +259,34 @@ __device__ __forceinline__ gfx1250_TDM_GROUP1 CclTdmA2aShapeShifted(uint32_t ele
 __device__ __forceinline__ uint32_t CclTdmA2aShiftedElem(const CclTdmA2aShifted& p,
                                                          const uint32_t* src,
                                                          const uint32_t* ldsTile, uint32_t e) {
-  const uint32_t q = e - p.loadAt;
+  const uint32_t q = e - static_cast<uint32_t>(p.loadAt);
   return q < p.loadElems ? ldsTile[q] : src[e];
+}
+
+// Where in its tile a warp loads what CclTdmA2aPlanShifted planned as p: such that the store,
+// which starts p.storeAt - p.loadAt elements into the load, starts on a row of the LDS. A store
+// whose LDS address is off the rows crosses the link about a fifth slower (3704 us against 3107
+// for 1 GiB a rank on four ranks at 0.25 MiB/us a GPU); a load so placed costs under 1 %.
+__device__ __forceinline__ uint32_t* CclTdmA2aShiftedLds(const CclTdmA2aShifted& p,
+                                                         uint32_t* ldsTile) {
+  const uint32_t back = p.storeAt - static_cast<uint32_t>(p.loadAt);
+  return back != 0 ? ldsTile + (kCclTdmRowElems - back) : ldsTile;
 }
 
 // Whether the lanes of CclTdmA2aWarpCopy read any of src in memory, the tile aside. If src is
 // what another GPU stored, those reads need an acquire at system scope first.
 __device__ __forceinline__ bool CclTdmA2aCopyLanesReadSrc(const uint32_t* dst, const uint32_t* src,
-                                                          uint32_t n, bool shifted = true) {
+                                                          uint32_t n, bool shifted = true,
+                                                          uint32_t before = 0, uint32_t after = 0) {
   const uintptr_t addrBits = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
   if ((addrBits & 127) == 0 && n / MORI_CCL_TDM_A2A_TILE_W >= 2) {
     return n % MORI_CCL_TDM_A2A_TILE_W != 0;
   }
-  const CclTdmA2aShifted p = CclTdmA2aPlanShifted(dst, src, n);
-  return !shifted || p.storeElems == 0 || p.loadAt != 0 || p.loadElems < n;
+  const CclTdmA2aShifted p = CclTdmA2aPlanShifted(dst, src, n, before, after);
+  if (!shifted || p.storeElems == 0) return true;
+  // What the lanes copy that is not in the tile: ahead of what was loaded, or behind it.
+  return p.loadAt > 0 ||
+         (p.storeAt + p.storeElems < n && static_cast<uint32_t>(p.loadAt) + p.loadElems < n);
 }
 
 // One warp copies n <= MORI_CCL_TDM_A2A_TILE_ELEMS four-byte elements from src to dst through its
@@ -267,7 +296,8 @@ __device__ __forceinline__ bool CclTdmA2aCopyLanesReadSrc(const uint32_t* dst, c
 // finds. The lanes copy the rest.
 __device__ __forceinline__ void CclTdmA2aWarpCopy(uint32_t* dst, const uint32_t* src, uint32_t n,
                                                   uint32_t* ldsTile, int laneId, int waveSize,
-                                                  bool shifted = true) {
+                                                  bool shifted = true, uint32_t before = 0,
+                                                  uint32_t after = 0) {
   uint32_t done = 0;
   const uintptr_t addrBits = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
   const int rows = static_cast<int>(n / MORI_CCL_TDM_A2A_TILE_W);
@@ -279,17 +309,18 @@ __device__ __forceinline__ void CclTdmA2aWarpCopy(uint32_t* dst, const uint32_t*
     __builtin_amdgcn_s_wait_tensorcnt(0);
     done = static_cast<uint32_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
   } else if (shifted) {
-    const CclTdmA2aShifted p = CclTdmA2aPlanShifted(dst, src, n);
+    const CclTdmA2aShifted p = CclTdmA2aPlanShifted(dst, src, n, before, after);
     if (p.storeElems != 0) {
-      CclTdmIssueLoadSys(ldsTile, src + p.loadAt, CclTdmA2aShapeShifted(p.loadElems));
+      uint32_t* const lds = CclTdmA2aShiftedLds(p, ldsTile);
+      CclTdmIssueLoadSys(lds, src + p.loadAt, CclTdmA2aShapeShifted(p.loadElems));
       __builtin_amdgcn_s_wait_tensorcnt(0);
-      CclTdmIssueStore(dst + p.storeAt, ldsTile + (p.storeAt - p.loadAt),
+      CclTdmIssueStore(dst + p.storeAt, lds + (p.storeAt - p.loadAt),
                        CclTdmA2aShapeShifted(p.storeElems));
       for (uint32_t e = laneId; e < p.storeAt; e += waveSize) {
-        dst[e] = CclTdmA2aShiftedElem(p, src, ldsTile, e);
+        dst[e] = CclTdmA2aShiftedElem(p, src, lds, e);
       }
       for (uint32_t e = p.storeAt + p.storeElems + laneId; e < n; e += waveSize) {
-        dst[e] = CclTdmA2aShiftedElem(p, src, ldsTile, e);
+        dst[e] = CclTdmA2aShiftedElem(p, src, lds, e);
       }
       __builtin_amdgcn_s_wait_tensorcnt(0);
       return;
@@ -302,7 +333,8 @@ __device__ __forceinline__ void CclTdmA2aWarpCopy(uint32_t* dst, const uint32_t*
 // builtin's last operand. Returns whether the lanes stored any of it.
 __device__ __forceinline__ bool CclTdmA2aWarpCopySys(uint32_t* dst, const uint32_t* src, uint32_t n,
                                                      uint32_t* ldsTile, int laneId, int waveSize,
-                                                     bool shifted = true) {
+                                                     bool shifted = true, uint32_t before = 0,
+                                                     uint32_t after = 0) {
   typedef int _v4i __attribute__((ext_vector_type(4)));
   typedef int _v8i __attribute__((ext_vector_type(8)));
   constexpr int kCpolScopeSys = 0x18;
@@ -322,24 +354,25 @@ __device__ __forceinline__ bool CclTdmA2aWarpCopySys(uint32_t* dst, const uint32
     __builtin_amdgcn_s_wait_tensorcnt(0);
     done = static_cast<uint32_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
   } else if (shifted) {
-    const CclTdmA2aShifted p = CclTdmA2aPlanShifted(dst, src, n);
+    const CclTdmA2aShifted p = CclTdmA2aPlanShifted(dst, src, n, before, after);
     if (p.storeElems != 0) {
-      CclTdmIssueLoadSys(ldsTile, src + p.loadAt, CclTdmA2aShapeShifted(p.loadElems));
+      uint32_t* const lds = CclTdmA2aShiftedLds(p, ldsTile);
+      CclTdmIssueLoadSys(lds, src + p.loadAt, CclTdmA2aShapeShifted(p.loadElems));
       __builtin_amdgcn_s_wait_tensorcnt(0);
       const gfx1250_TDM_GROUP1 g1 = CclTdmA2aShapeShifted(p.storeElems);
       gfx1250_TDM_GROUP0 g0;
-      g0.ldsAddr(reinterpret_cast<uintptr_t>(ldsTile + (p.storeAt - p.loadAt)));
+      g0.ldsAddr(reinterpret_cast<uintptr_t>(lds + (p.storeAt - p.loadAt)));
       g0.globalAddr(reinterpret_cast<uintptr_t>(dst + p.storeAt));
       _v4i z4{0, 0, 0, 0};
       _v8i z8{0, 0, 0, 0, 0, 0, 0, 0};
       __builtin_amdgcn_tensor_store_from_lds(g0.m_bitfield, g1.m_bitfield, z4, z4, z8,
                                              kCpolScopeSys);
       for (uint32_t e = laneId; e < p.storeAt; e += waveSize) {
-        __scoped_atomic_store_n(dst + e, CclTdmA2aShiftedElem(p, src, ldsTile, e), __ATOMIC_RELAXED,
+        __scoped_atomic_store_n(dst + e, CclTdmA2aShiftedElem(p, src, lds, e), __ATOMIC_RELAXED,
                                 __MEMORY_SCOPE_SYSTEM);
       }
       for (uint32_t e = p.storeAt + p.storeElems + laneId; e < n; e += waveSize) {
-        __scoped_atomic_store_n(dst + e, CclTdmA2aShiftedElem(p, src, ldsTile, e), __ATOMIC_RELAXED,
+        __scoped_atomic_store_n(dst + e, CclTdmA2aShiftedElem(p, src, lds, e), __ATOMIC_RELAXED,
                                 __MEMORY_SCOPE_SYSTEM);
       }
       __builtin_amdgcn_s_wait_tensorcnt(0);
@@ -350,6 +383,54 @@ __device__ __forceinline__ bool CclTdmA2aWarpCopySys(uint32_t* dst, const uint32
     __scoped_atomic_store_n(dst + i, src[i], __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   }
   return done < n;
+}
+
+// A chunk goes in tiles of one size, whole pairs of rows, and where it lands may be off 128
+// bytes. A tile then takes the elements from the first boundary of the destination in it up to
+// the first one behind it, `lo` to `hi` counted from the tile's first element: it starts and
+// ends where the engine does, and the lanes copy nothing between two tiles. The first tile has
+// the elements before its boundary as well and the last ends with the chunk. `to` is where the
+// tile lands, `off` the elements of the chunk before it and `after` those behind it.
+//   The sender and the receiver that copies the tile on find the same span, the landing memory
+// starting on a page for both: what a warp stores as tile t is what a warp copies as tile t.
+__device__ __forceinline__ void CclTdmA2aTileSpan(const uint32_t* to, uint32_t n, uint32_t off,
+                                                  uint32_t after, uint32_t* lo, uint32_t* hi) {
+  const uint32_t first =
+      (kCclTdmRowElems -
+       (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(to) >> 2) & (kCclTdmRowElems - 1))) &
+      (kCclTdmRowElems - 1);
+  *lo = off == 0 ? 0 : (first < n ? first : n);
+  *hi = n + (first < after ? first : after);
+}
+
+// Sends the tile of n elements at `off` of a chunk of chunk4 elements, src and dst being the
+// chunk's first element on either side: the tile's span through CclTdmA2aWarpCopySys, whose
+// load may start in the tile before and end in the one behind. Returns whether the lanes stored
+// any of it.
+__device__ __forceinline__ bool CclTdmA2aPushTile(uint32_t* dst, const uint32_t* src, uint32_t off,
+                                                  uint32_t n, uint32_t chunk4, uint32_t* ldsTile,
+                                                  int laneId, int waveSize) {
+  uint32_t lo = 0;
+  uint32_t hi = n;
+  CclTdmA2aTileSpan(dst + off, n, off, chunk4 - off - n, &lo, &hi);
+  if (hi == lo) return false;
+  return CclTdmA2aWarpCopySys(dst + off + lo, src + off + lo, hi - lo, ldsTile, laneId, waveSize,
+                              true, off + lo, chunk4 - off - hi);
+}
+
+// Copies the tile CclTdmA2aPushTile sent to `land` on into dst, both the chunk's first element.
+// With `acquire`, the lanes' reads of what landed are preceded by the acquire they need.
+__device__ __forceinline__ void CclTdmA2aTakeTile(uint32_t* dst, const uint32_t* land, uint32_t off,
+                                                  uint32_t n, uint32_t chunk4, uint32_t* ldsTile,
+                                                  int laneId, int waveSize, bool acquire) {
+  uint32_t lo = 0;
+  uint32_t hi = n;
+  CclTdmA2aTileSpan(land + off, n, off, chunk4 - off - n, &lo, &hi);
+  if (hi == lo) return;
+  if (acquire && CclTdmA2aCopyLanesReadSrc(dst + off + lo, land + off + lo, hi - lo)) {
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+  }
+  CclTdmA2aWarpCopy(dst + off + lo, land + off + lo, hi - lo, ldsTile, laneId, waveSize);
 }
 
 __device__ __forceinline__ void CclTdmA2aWaitPeer(const uint64_t* flag, uint64_t token, int myPe,
@@ -828,8 +909,8 @@ __device__ __forceinline__ void CclTdmA2aCopyOverlapped(
     // follows s_wait_tensorcnt(0) without the system fence of the zero-copy path, whose global_wb
     // writes this GPU's dirty lines back. Lanes' stores are not counted by tensorcnt, so a tile
     // that has any takes the fence.
-    if (CclTdmA2aWarpCopySys(peerLand + half + me * chunk4 + off, src, n, ldsTile, laneId,
-                             waveSize)) {
+    if (CclTdmA2aPushTile(peerLand + half + me * chunk4, src4 + destPe * srcStride, off, n, chunk4,
+                          ldsTile, laneId, waveSize)) {
       __threadfence_system();
     }
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -879,8 +960,8 @@ __device__ __forceinline__ void CclTdmA2aCopyOverlapped(
     if (CclTdmA2aLanesRead(chunk4, out4, 0, np)) {
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
     }
-    const uint32_t at = srcPe * chunk4 + off;
-    CclTdmA2aWarpCopy(out4 + at, from + at, n, ldsTile, laneId, waveSize);
+    CclTdmA2aTakeTile(out4 + srcPe * chunk4, from + srcPe * chunk4, off, n, chunk4, ldsTile,
+                      laneId, waveSize, false);
   }
 }
 
@@ -1060,8 +1141,8 @@ __device__ __forceinline__ void CclTdmA2aCopyAfterPush(
                  outputTransitMemObj->GetAs<uint8_t*>(static_cast<int>(destPe))) +
              peerOff;
     }
-    CclTdmA2aWarpCopySys(peer + me * chunk4 + off, src4 + destPe * srcStride + off, n, ldsTile,
-                         laneId, waveSize);
+    CclTdmA2aPushTile(peer + me * chunk4, src4 + destPe * srcStride, off, n, chunk4, ldsTile,
+                      laneId, waveSize);
   }
 
   while (tailItems != 0) {
@@ -1080,8 +1161,8 @@ __device__ __forceinline__ void CclTdmA2aCopyAfterPush(
     // Only with every peer delivering directly: copyBlocks is 0 otherwise.
     uint32_t* const peer =
         reinterpret_cast<uint32_t*>(outputMemObj->GetAs<uint8_t*>(static_cast<int>(destPe)));
-    CclTdmA2aWarpCopySys(peer + me * chunk4 + off, src4 + destPe * srcStride + off, n, ldsTile,
-                         laneId, waveSize);
+    CclTdmA2aPushTile(peer + me * chunk4, src4 + destPe * srcStride, off, n, chunk4, ldsTile,
+                      laneId, waveSize);
   }
 
   // One lane per peer, all in warp 0, as in the zero-copy path. s_wait_tensorcnt(0) retired the
@@ -1133,8 +1214,8 @@ __device__ __forceinline__ void CclTdmA2aCopyAfterPush(
     const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
                            ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
                            : chunk4 - off;
-    const uint32_t at = srcPe * chunk4 + off;
-    CclTdmA2aWarpCopy(res4 + at, from + at, n, ldsTile, laneId, waveSize);
+    CclTdmA2aTakeTile(res4 + srcPe * chunk4, from + srcPe * chunk4, off, n, chunk4, ldsTile,
+                      laneId, waveSize, false);
   }
 }
 
@@ -1204,8 +1285,12 @@ __device__ __forceinline__ void CclTdmA2aCopyEngine(
         CclTdmA2aWaitPeer(words + (srcPe * wordStride + b) * wordGap, want, myPe,
                           static_cast<int>(srcPe));
       }
-      put(from + srcPe * chunk4 + beg, res4 + srcPe * chunk4 + beg,
-          static_cast<uint64_t>(end - beg) * 4);
+      // The span of the segment.s tiles, as CclTdmA2aPushTile sent them.
+      uint32_t lo = 0;
+      uint32_t hi = end - beg;
+      CclTdmA2aTileSpan(from + srcPe * chunk4 + beg, end - beg, beg, chunk4 - end, &lo, &hi);
+      put(from + srcPe * chunk4 + beg + lo, res4 + srcPe * chunk4 + beg + lo,
+          static_cast<uint64_t>(hi - lo) * 4);
     }
   }
   if (has) {
@@ -1307,7 +1392,7 @@ __device__ __forceinline__ void CclTdmA2aCopyWhilePush(
             half;
         // s_wait_tensorcnt(0) retired the engine and the tile went out at system scope; what
         // the lanes stored of a tail takes the fence, before this warp counts itself.
-        if (CclTdmA2aWarpCopySys(peer + me * chunk4 + off, src4 + destPe * srcStride + off, n,
+        if (CclTdmA2aPushTile(peer + me * chunk4, src4 + destPe * srcStride, off, n, chunk4,
                                  ldsTile, laneId, waveSize)) {
           __threadfence_system();
         }
@@ -1340,7 +1425,7 @@ __device__ __forceinline__ void CclTdmA2aCopyWhilePush(
                              : chunk4 - off;
       uint32_t* const peer =
           reinterpret_cast<uint32_t*>(landMemObj->GetAs<uint8_t*>(static_cast<int>(destPe))) + half;
-      if (CclTdmA2aWarpCopySys(peer + me * chunk4 + off, src4 + destPe * srcStride + off, n,
+      if (CclTdmA2aPushTile(peer + me * chunk4, src4 + destPe * srcStride, off, n, chunk4,
                                ldsTile, laneId, waveSize)) {
         __threadfence_system();
       }
@@ -1413,11 +1498,8 @@ __device__ __forceinline__ void CclTdmA2aCopyWhilePush(
           CclTdmA2aWaitPeer(words + (srcPe * wordStride + pushBlocks) * wordGap, (call << 6) | 1ULL,
                             myPe, static_cast<int>(srcPe));
         }
-        const uint32_t at = srcPe * chunk4 + off;
-        if (CclTdmA2aCopyLanesReadSrc(res4 + at, from + at, n)) {
-          __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
-        }
-        CclTdmA2aWarpCopy(res4 + at, from + at, n, ldsTile, laneId, waveSize);
+        CclTdmA2aTakeTile(res4 + srcPe * chunk4, from + srcPe * chunk4, off, n, chunk4, ldsTile,
+                          laneId, waveSize, true);
         continue;
       }
       const uint32_t s = q / pushWarps;
@@ -1441,14 +1523,32 @@ __device__ __forceinline__ void CclTdmA2aCopyWhilePush(
           CclTdmA2aWaitPeer(words + (srcPe * wordStride + b) * wordGap, want, myPe,
                             static_cast<int>(srcPe));
         }
-        const uint32_t at = srcPe * chunk4 + off;
-        if (CclTdmA2aCopyLanesReadSrc(res4 + at, from + at, n)) {
-          __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
-        }
-        CclTdmA2aWarpCopy(res4 + at, from + at, n, ldsTile, laneId, waveSize);
+        CclTdmA2aTakeTile(res4 + srcPe * chunk4, from + srcPe * chunk4, off, n, chunk4, ldsTile,
+                          laneId, waveSize, true);
       }
     }
   }
+}
+
+// The rows of a warp's tile of tileRows rows that a rank's piece of a reduce takes with np ranks,
+// 0 with more ranks than the tile has pairs of rows. From four rows on it is whole batches of
+// four: CclTdmArSumPiece and CclTdmArSumUnit add whole batches of eight rows of 16 bytes a lane,
+// which is four rows of a tile, and go a row at a time for any other piece (three ranks would
+// otherwise have five rows each of sixteen, and no piece in whole batches).
+__device__ __forceinline__ uint32_t CclTdmArSlotRows(uint32_t tileRows, uint32_t np) {
+  const uint32_t rows = np <= tileRows / 2 ? tileRows / np : 0;
+  return rows >= 4 ? rows & ~3U : rows;
+}
+
+// Whether the lanes read what the peers stored when a reduce adds pieces of `slot` elements
+// out of the landing memory (CclTdmArSumPiece, CclTdmArSumUnit): not when the engine loads
+// every piece, which it does with the landing memory and its regions on 128 bytes and pieces of
+// two rows of a tile or more. The lanes then read LDS and this rank.s own input only, and need
+// no acquire.
+__device__ __forceinline__ bool CclTdmArLanesRead(const uint32_t* land, uint32_t region,
+                                                  uint32_t slot) {
+  return ((reinterpret_cast<uintptr_t>(land) | (region * 4)) & 127) != 0 ||
+         slot < 2 * MORI_CCL_TDM_A2A_TILE_W;
 }
 
 // Four words of an all-reduce at once.
@@ -1464,13 +1564,30 @@ __device__ __forceinline__ void CclTdmArStoreTile(uint32_t* dst, uint32_t* ldsTi
                                                   bool sys, int laneId, int waveSize) {
   typedef int _v4i __attribute__((ext_vector_type(4)));
   typedef int _v8i __attribute__((ext_vector_type(8)));
+  // The engine stores the elements from `at` up to `done`.
+  uint32_t at = 0;
   uint32_t done = 0;
   const int rows = static_cast<int>(n / MORI_CCL_TDM_A2A_TILE_W);
-  if ((reinterpret_cast<uintptr_t>(dst) & 127) == 0 && rows >= 2) {
-    const gfx1250_TDM_GROUP1 g1 = CclTdmShape2D(MORI_CCL_TDM_A2A_TILE_W, rows);
+  const uintptr_t d = reinterpret_cast<uintptr_t>(dst);
+  gfx1250_TDM_GROUP1 g1;
+  if ((d & 127) == 0 && rows >= 2) {
+    g1 = CclTdmShape2D(MORI_CCL_TDM_A2A_TILE_W, rows);
+    done = static_cast<uint32_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
+  } else if ((d & 3) == 0) {
+    // Off 128 bytes: the rows from the first boundary of dst on, whole pairs of them, from
+    // where they are in the tile.
+    const uint32_t first = (kCclTdmRowElems - (static_cast<uint32_t>(d >> 2) & (kCclTdmRowElems - 1))) &
+                           (kCclTdmRowElems - 1);
+    if ((d & 127) != 0 && n >= first + 2 * kCclTdmRowElems) {
+      at = first;
+      done = first + ((n - first) & ~(2 * kCclTdmRowElems - 1));
+      g1 = CclTdmA2aShapeShifted(done - at);
+    }
+  }
+  if (done != 0) {
     gfx1250_TDM_GROUP0 g0;
-    g0.ldsAddr(reinterpret_cast<uintptr_t>(ldsTile));
-    g0.globalAddr(reinterpret_cast<uintptr_t>(dst));
+    g0.ldsAddr(reinterpret_cast<uintptr_t>(ldsTile + at));
+    g0.globalAddr(reinterpret_cast<uintptr_t>(dst + at));
     _v4i z4{0, 0, 0, 0};
     _v8i z8{0, 0, 0, 0, 0, 0, 0, 0};
     if (sys) {
@@ -1478,7 +1595,13 @@ __device__ __forceinline__ void CclTdmArStoreTile(uint32_t* dst, uint32_t* ldsTi
     } else {
       __builtin_amdgcn_tensor_store_from_lds(g0.m_bitfield, g1.m_bitfield, z4, z4, z8, 0);
     }
-    done = static_cast<uint32_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
+  }
+  for (uint32_t i = laneId; i < at; i += waveSize) {
+    if (sys) {
+      __scoped_atomic_store_n(dst + i, ldsTile[i], __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    } else {
+      dst[i] = ldsTile[i];
+    }
   }
   for (uint32_t i = done + laneId; i < n; i += waveSize) {
     if (sys) {
@@ -1598,14 +1721,13 @@ __device__ __forceinline__ uint32_t* CclTdmArSumPiece(const uint32_t* own, const
 }
 
 // Whether CclTdmArSumUnit takes a unit of n elements at `off`, pieces of `slot`: whole pieces of
-// whole batches of rows of 16 bytes a lane, at least two rows of a tile each, everything on
-// 128 bytes.
+// whole batches of rows of 16 bytes a lane, at least two rows of a tile each, the landing
+// memory on 128 bytes. `out` may sit anywhere: CclTdmArStoreTile stores from its first boundary.
 __device__ __forceinline__ bool CclTdmArSumUnitFits(const uint32_t* land, uint32_t region,
                                                     uint32_t off, uint32_t n, uint32_t slot,
                                                     const uint32_t* out, int waveSize) {
-  return ((reinterpret_cast<uintptr_t>(land + off) | reinterpret_cast<uintptr_t>(out) |
-           (region * 4)) &
-          127) == 0 &&
+  static_cast<void>(out);
+  return ((reinterpret_cast<uintptr_t>(land + off) | (region * 4)) & 127) == 0 &&
          n != 0 && n % slot == 0 && slot >= 2 * MORI_CCL_TDM_A2A_TILE_W &&
          slot % (8 * 4 * static_cast<uint32_t>(waveSize)) == 0;
 }
@@ -1754,7 +1876,7 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
   const uint32_t* const land = reinterpret_cast<const uint32_t*>(landMemObj->localPtr) + half;
   const uint64_t* const words = reinterpret_cast<const uint64_t*>(localTransit + wordsElems);
   // More ranks than the tile has pairs of rows: a row at a time, all of it by the lanes.
-  const uint32_t slotRows = np <= MORI_CCL_TDM_A2A_TILE_H / 2 ? MORI_CCL_TDM_A2A_TILE_H / np : 0;
+  const uint32_t slotRows = CclTdmArSlotRows(MORI_CCL_TDM_A2A_TILE_H, np);
   const uint32_t slot = slotRows != 0 ? slotRows * MORI_CCL_TDM_A2A_TILE_W
                                       : static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_W);
   const uint32_t pieces = (MORI_CCL_TDM_A2A_TILE_ELEMS + slot - 1) / slot;
@@ -1777,7 +1899,8 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
     uint32_t* const dst =
         reinterpret_cast<uint32_t*>(landMemObj->GetAs<uint8_t*>(static_cast<int>(destPe))) + half +
         me * region + off;
-    if (CclTdmA2aWarpCopySys(dst, src, n, ldsTile, laneId, waveSize, false)) {
+    if (CclTdmA2aWarpCopySys(dst, src, n, ldsTile, laneId, waveSize, true, off,
+                             chunk4 - off - n)) {
       __threadfence_system();
     }
     if (blockWords) continue;
@@ -1811,7 +1934,7 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
                         call, myPe, laneId);
     }
     __syncthreads();
-    if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
+    if (CclTdmArLanesRead(land, region, slot)) {
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
     }
   }
@@ -1835,7 +1958,7 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
             words + (static_cast<uint32_t>(laneId) * tileStride + tile) * kCclTdmA2aWordGap, call,
             myPe, laneId);
       }
-      if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
+      if (CclTdmArLanesRead(land, region, slot)) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
       }
     }
@@ -1857,12 +1980,26 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
 // Issues the load of n elements at src into lds: whole rows through TDM, the rest by the lanes.
 __device__ __forceinline__ void CclTdmWideLoad(uint32_t* lds, const uint32_t* src, uint32_t n,
                                                int laneId, int waveSize) {
+  // The engine loads the elements from `at` up to `done`.
+  uint32_t at = 0;
   uint32_t done = 0;
   const int rows = static_cast<int>(n / MORI_CCL_TDM_A2A_TILE_W);
-  if ((reinterpret_cast<uintptr_t>(src) & 127) == 0 && rows >= 2) {
+  const uintptr_t s = reinterpret_cast<uintptr_t>(src);
+  if ((s & 127) == 0 && rows >= 2) {
     CclTdmIssueLoadSys(lds, src, CclTdmShape2D(MORI_CCL_TDM_A2A_TILE_W, rows));
     done = static_cast<uint32_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
+  } else if ((s & 3) == 0 && (s & 127) != 0) {
+    // Off 128 bytes: the rows from the first boundary of src on, whole pairs of them, to where
+    // they belong in lds.
+    const uint32_t first = (kCclTdmRowElems - (static_cast<uint32_t>(s >> 2) & (kCclTdmRowElems - 1))) &
+                           (kCclTdmRowElems - 1);
+    if (n >= first + 2 * kCclTdmRowElems) {
+      at = first;
+      done = first + ((n - first) & ~(2 * kCclTdmRowElems - 1));
+      CclTdmIssueLoadSys(lds + at, src + at, CclTdmA2aShapeShifted(done - at));
+    }
   }
+  for (uint32_t i = laneId; i < at; i += waveSize) lds[i] = src[i];
   for (uint32_t i = done + laneId; i < n; i += waveSize) lds[i] = src[i];
 }
 
@@ -2403,14 +2540,17 @@ __device__ __forceinline__ void CclTdmWide(
         __builtin_amdgcn_s_wait_tensorcnt(0);
         for (uint32_t k = 0; k < fan; ++k) CclTdmIssueStoreSys(to(k), ldsTile, g1);
         p.loadElems = p.storeElems = static_cast<uint32_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
-      } else if (!reduces && (toBits & 127) == 0) {
-        p = CclTdmA2aPlanShifted(to(0), src, n);
+      } else if ((toBits & 127) == 0) {
+        // The load may start in the tile before and end in the one behind, inside the chunk.
+        p = CclTdmA2aPlanShifted(to(0), src, n, off, chunk4 - off - n);
         if (p.storeElems != 0) {
-          CclTdmIssueLoadSys(ldsTile, src + p.loadAt, CclTdmA2aShapeShifted(p.loadElems));
+          CclTdmIssueLoadSys(CclTdmA2aShiftedLds(p, ldsTile), src + p.loadAt,
+                             CclTdmA2aShapeShifted(p.loadElems));
           __builtin_amdgcn_s_wait_tensorcnt(0);
           const gfx1250_TDM_GROUP1 g1 = CclTdmA2aShapeShifted(p.storeElems);
           for (uint32_t k = 0; k < fan; ++k) {
-            CclTdmIssueStoreSys(to(k) + p.storeAt, ldsTile + (p.storeAt - p.loadAt), g1);
+            CclTdmIssueStoreSys(to(k) + p.storeAt,
+                                CclTdmA2aShiftedLds(p, ldsTile) + (p.storeAt - p.loadAt), g1);
           }
         }
       }
@@ -2423,14 +2563,15 @@ __device__ __forceinline__ void CclTdmWide(
       if (warpId == 0) tell();
       if (sent != 0) __builtin_amdgcn_s_wait_tensorcnt(0);
       if (sent < n) {
+        const uint32_t* const lds = CclTdmA2aShiftedLds(p, ldsTile);
         for (uint32_t k = 0; k < fan; ++k) {
           uint32_t* const dst = to(k);
           for (uint32_t e = laneId; e < p.storeAt; e += waveSize) {
-            __scoped_atomic_store_n(dst + e, CclTdmA2aShiftedElem(p, src, ldsTile, e),
+            __scoped_atomic_store_n(dst + e, CclTdmA2aShiftedElem(p, src, lds, e),
                                     __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
           }
           for (uint32_t e = p.storeAt + sent + laneId; e < n; e += waveSize) {
-            __scoped_atomic_store_n(dst + e, CclTdmA2aShiftedElem(p, src, ldsTile, e),
+            __scoped_atomic_store_n(dst + e, CclTdmA2aShiftedElem(p, src, lds, e),
                                     __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
           }
         }
@@ -2493,17 +2634,16 @@ __device__ __forceinline__ void CclTdmWide(
       if (s == me) {
         if (res4 + me * chunk4 != own) {
           CclTdmA2aWarpCopy(res4 + me * chunk4 + off, own + off, n, ldsTile, laneId, waveSize,
-                            !reduces);
+                            true, off, chunk4 - off - n);
         }
         continue;
       }
       if (laneId == 0) landed(s, tile);
-      if (CclTdmA2aCopyLanesReadSrc(res4 + s * chunk4 + off, land + s * region + off, n,
-                                    !reduces)) {
+      if (CclTdmA2aCopyLanesReadSrc(res4 + s * chunk4 + off, land + s * region + off, n)) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
       }
       CclTdmA2aWarpCopy(res4 + s * chunk4 + off, land + s * region + off, n, ldsTile, laneId,
-                        waveSize, !reduces);
+                        waveSize);
     }
     return;
   }
@@ -2512,7 +2652,7 @@ __device__ __forceinline__ void CclTdmWide(
 
   // More ranks than the tile has pairs of rows: a row at a time, all of it by the lanes.
   const uint32_t tileRows = tileElems / MORI_CCL_TDM_A2A_TILE_W;
-  const uint32_t slotRows = np <= tileRows / 2 ? tileRows / np : 0;
+  const uint32_t slotRows = CclTdmArSlotRows(tileRows, np);
   const uint32_t slot = slotRows != 0 ? slotRows * MORI_CCL_TDM_A2A_TILE_W
                                       : static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_W);
   const bool sends = gatherOff != 0;
@@ -2565,7 +2705,7 @@ __device__ __forceinline__ void CclTdmWide(
   };
   // The tile of the warp that transfers on this warp's channel, this warp's once that one is
   // through (`wide`).
-  uint32_t* const pair = ldsTile - warpsPerBlock * tileElems;
+  uint32_t* const pair = ldsTile - warpsPerBlock * (tileElems + kCclTdmA2aTileSlack);
   bool wide = false;
   for (;;) {
     unsigned j32 = 0;
@@ -2583,7 +2723,7 @@ __device__ __forceinline__ void CclTdmWide(
       wide = __shfl(idle32, 0) != 0;
     }
     if (peerLane) landed(static_cast<uint32_t>(laneId), u * span / pieces);
-    if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
+    if (CclTdmArLanesRead(land, region, slot)) {
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
     }
     bool lanesStored = false;
@@ -2638,14 +2778,24 @@ __device__ __forceinline__ void CclTdmWide(
           words + static_cast<uint32_t>(laneId) * tileStride * kCclTdmA2aWordGap + slotWord, call,
           myPe, laneId);
     }
-    if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
+    // The lanes read what the peers sent only where the engine does not take it: the end of a
+    // chunk that is not whole rows, or all of it off 128 bytes.
+    bool lanesRead = span == 1 && (((reinterpret_cast<uintptr_t>(got) | (region * 4)) & 127) != 0 ||
+                                   n % MORI_CCL_TDM_A2A_TILE_W != 0 ||
+                                   n < 2 * MORI_CCL_TDM_A2A_TILE_W);
+    for (uint32_t k = 1; span != 1 && k < np; ++k) {
+      const uint32_t s = (me + k) % np;
+      lanesRead = lanesRead ||
+                  CclTdmA2aCopyLanesReadSrc(res4 + s * chunk4 + at0, got + s * region + at0, n);
+    }
+    if (lanesRead) {
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
     }
     if (span != 1) {
       for (uint32_t k = 1; k < np; ++k) {
         const uint32_t s = (me + k) % np;
         CclTdmA2aWarpCopy(res4 + s * chunk4 + at0, got + s * region + at0, n, ldsTile, laneId,
-                          waveSize, false);
+                          waveSize);
       }
       continue;
     }
@@ -2799,7 +2949,8 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
 
   extern __shared__ char _cclTdmSmem[];
   uint32_t* ldsTile = reinterpret_cast<uint32_t*>(_cclTdmSmem) +
-                      static_cast<uint32_t>(warpId) * MORI_CCL_TDM_A2A_TILE_ELEMS;
+                      static_cast<uint32_t>(warpId) *
+                      (MORI_CCL_TDM_A2A_TILE_ELEMS + detail::kCclTdmA2aTileSlack);
 
   uint32_t* const out4 = reinterpret_cast<uint32_t*>(output);
   uint32_t* const localTransit = reinterpret_cast<uint32_t*>(outputTransitMemObj->localPtr);
@@ -3081,7 +3232,8 @@ __device__ __forceinline__ void TdmReduceOneKernel_body(
 
   extern __shared__ char _cclTdmSmem[];
   uint32_t* ldsTile = reinterpret_cast<uint32_t*>(_cclTdmSmem) +
-                      static_cast<uint32_t>(warpId) * MORI_CCL_TDM_A2A_TILE_ELEMS;
+                      static_cast<uint32_t>(warpId) *
+                      (MORI_CCL_TDM_A2A_TILE_ELEMS + detail::kCclTdmA2aTileSlack);
   const uint64_t grid = gridDim.x;
   const uint32_t blk = blockIdx.x;
 
@@ -3145,7 +3297,8 @@ __device__ __forceinline__ void TdmWideKernel_body(
   extern __shared__ char _cclTdmSmem[];
   const uint32_t tileElems = ((outputReg >> 32) & 63ULL) * MORI_CCL_TDM_A2A_TILE_W;
   uint32_t* ldsTile =
-      reinterpret_cast<uint32_t*>(_cclTdmSmem) + static_cast<uint32_t>(blockWarp) * tileElems;
+      reinterpret_cast<uint32_t*>(_cclTdmSmem) +
+      static_cast<uint32_t>(blockWarp) * (tileElems + detail::kCclTdmA2aTileSlack);
 
   const uint32_t grid = gridDim.x;
   const uint32_t blk = sums ? grid + blockIdx.x : blockIdx.x;

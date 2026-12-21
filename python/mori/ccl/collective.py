@@ -147,8 +147,12 @@ def _tdm_shared_mem(threads: int) -> int:
 
 # Must equal MORI_CCL_TDM_A2A_TILE_BYTES in
 # include/mori/collective/all2all/oneshot_all2all_tdm_kernel.hpp, for the same
-# reason as _TDM_TILE_BYTES. 16 warps x 16 KiB is 256 KiB of LDS a block.
+# reason as _TDM_TILE_BYTES. 16 warps x 16 KiB is 256 KiB of LDS a block, and the
+# slack below 4 KiB more.
 _TDM_A2A_TILE_BYTES = 256 * 16 * 4
+# A warp has this much of LDS past its tile, for a load that starts ahead of the tile:
+# kCclTdmA2aTileSlack elements in the same header.
+_TDM_A2A_TILE_SLACK_BYTES = 384
 # 64 blocks x 16 wave32 is the 1024 warps in flight the AllReduce launch uses.
 # Must not exceed MORI_CCL_TDM_A2A_MAX_BLOCKS: every block owns a slot in the
 # sync array and, without copy_output_to_user, a word per rank in the output
@@ -157,7 +161,9 @@ _TDM_A2A_BLOCKS = 64
 # MORI_CCL_ALL2ALL_BLOCKS overrides the block count per handle, for comparison
 # only: 64 is what ships. Must equal MORI_CCL_TDM_A2A_MAX_BLOCKS.
 _TDM_A2A_MAX_BLOCKS = 128
-_TDM_A2A_SHARED_MEM = (_TDM_THREADS // _TDM_WAVE_SIZE) * _TDM_A2A_TILE_BYTES
+_TDM_A2A_SHARED_MEM = (_TDM_THREADS // _TDM_WAVE_SIZE) * (
+    _TDM_A2A_TILE_BYTES + _TDM_A2A_TILE_SLACK_BYTES
+)
 # A reduce-scatter and the all-reduce in one transfer take the kernel in which half the
 # warps of a block transfer and the other half sum (TdmWideKernel_u32), as lines, above this many
 # bytes a rank, the most that go as LL128 lines, up to _TDM_WIDE_SCATTER_LINES_MAX_BYTES
@@ -941,7 +947,11 @@ class All2allSdma:
         if wide:
             name = "TdmWideKernel_u32" if lines else "TdmWideReduceKernel_u32"
             threads = _TDM_WIDE_THREADS
-            smem = _TDM_WIDE_THREADS // _TDM_WAVE_SIZE * _TDM_WIDE_TILE_ROWS * 1024
+            smem = (
+                _TDM_WIDE_THREADS
+                // _TDM_WAVE_SIZE
+                * (_TDM_WIDE_TILE_ROWS * 1024 + _TDM_A2A_TILE_SLACK_BYTES)
+            )
         ctypes.c_uint64.from_buffer(
             self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 24
         ).value = (
