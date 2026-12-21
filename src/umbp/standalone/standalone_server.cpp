@@ -1511,7 +1511,12 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
           "[StandaloneServer] UMBP_L1_DRAM_STORE with a master and no ranged scratch arena: an "
           "evicted L1 slot the master routes to another node cannot be sent and is lost");
     }
-    l1_manager_->SetBackingStore(std::make_shared<L1Store>(this), l1::BackingStoreOptionsFromEnv());
+    l1::BackingStoreOptions options = l1::BackingStoreOptionsFromEnv();
+    // Without a master the store is this node's own DRAM: no peer server
+    // writes to it or reads from it, so no last copy is left to a peer or
+    // taken over from one (UMBP_L1_PEER_LAST_COPY).
+    options.store_shared = has_master;
+    l1_manager_->SetBackingStore(std::make_shared<L1Store>(this), options);
     // The store evicts on its own: the pools hear what it drops, and name the
     // keys they still hold for it to drop first.
     const bool told = ConnectL1StoreEviction(client_.get(), l1_manager_);

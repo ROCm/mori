@@ -340,10 +340,10 @@ message PoolStats {
   // ahead left unwritten because a peer said it holds their key, evictions of
   // a last copy dropped without a write on such an answer (not in
   // lost_slots), and the PeerHolds calls made for this pool and their keys.
-  uint64 peer_held_ahead_slots = 40;
-  uint64 peer_held_evictions = 41;
-  uint64 peer_holds_calls = 42;
-  uint64 peer_holds_keys = 43;
+  uint64 peer_held_ahead_slots = 50;
+  uint64 peer_held_evictions = 51;
+  uint64 peer_holds_calls = 52;
+  uint64 peer_holds_keys = 53;
 }
 
 message StatsResponse {
