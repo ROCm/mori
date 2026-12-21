@@ -44,11 +44,11 @@ Status ExecuteOnHost(const LogicalReshardPlan& plan, const SrcTileFn& src, const
   }
   for (size_t i = 0; i < fragments.size(); ++i) {
     const Fragment& f = fragments[i];
-    const uint8_t* s = src(f.entry, plan.owner[i]);
+    const uint8_t* s = src(f.srcEntry, plan.owner[i]);
     uint8_t* d = dst(f.entry, f.dstRank);
     if (!s || !d) {
-      return Status::Invalid("entry " + std::to_string(f.entry) + ": no tile for rank " +
-                             std::to_string(s ? f.dstRank : plan.owner[i]));
+      return Status::Invalid("entry " + std::to_string(s ? f.entry : f.srcEntry) +
+                             ": no tile for rank " + std::to_string(s ? f.dstRank : plan.owner[i]));
     }
     CopyRegion(f.region, s, d);
   }
