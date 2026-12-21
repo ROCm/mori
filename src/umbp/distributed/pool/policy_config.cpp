@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <limits>
@@ -452,6 +453,45 @@ BackendPolicyConfig ParsePolicy(const Struct& root) {
   return policy;
 }
 
+// True when a and b name one directory.  fs::equivalent is the check that
+// MakeFileSsdBackend uses inside one ssd.storage_dir.  It compares the device
+// and the inode, so it needs both directories to exist.  The backends make
+// them later, so a directory that does not exist yet is compared by its
+// weakly_canonical path: "/mnt/a", "/mnt/a/" and "/mnt/b/../a" match.  If
+// that fails, for example on a parent that cannot be read, it compares the
+// lexically normal paths.  So a policy that applied before still applies.
+bool SameDirectory(const std::string& a, const std::string& b) {
+  std::error_code ec;
+  if (std::filesystem::equivalent(a, b, ec)) return true;
+  const auto resolved = [](const std::string& dir) {
+    std::error_code error;
+    std::filesystem::path path = std::filesystem::weakly_canonical(dir, error);
+    if (error) path = std::filesystem::path(dir).lexically_normal();
+    return path.has_filename() ? path : path.parent_path();
+  };
+  return resolved(a) == resolved(b);
+}
+
+// Two SSD backends on one directory cannot both start.  The second waits 10 s
+// for the lock of the first, then fails as if another UMBP store held the
+// directory.  So the policy is refused before a backend is built.
+void RejectSharedSsdDirectories(const std::vector<BackendInstanceConfig>& backends) {
+  for (size_t i = 0; i < backends.size(); ++i) {
+    if (backends[i].tier != TierType::SSD) continue;
+    for (size_t j = 0; j < i; ++j) {
+      if (backends[j].tier != TierType::SSD) continue;
+      for (const std::string& a : backends[j].ssd.ssd.StorageDirs()) {
+        for (const std::string& b : backends[i].ssd.ssd.StorageDirs()) {
+          if (SameDirectory(a, b)) {
+            Invalid("SSD backends '" + backends[j].name + "' and '" + backends[i].name +
+                    "' share one directory: '" + a + "' and '" + b + "'");
+          }
+        }
+      }
+    }
+  }
+}
+
 BackendPolicyLoadResult ErrorResult(std::string error) {
   BackendPolicyLoadResult result;
   result.error = std::move(error);
@@ -651,6 +691,7 @@ bool ApplyBackendPolicy(const BackendPolicyConfig& policy, PoolClientConfig* con
         Invalid("backend expansion produces duplicate concrete name '" + backend.name + "'");
       }
     }
+    RejectSharedSsdDirectories(concrete_backends);
 
     std::vector<LogicalTierConfig> concrete_tiers;
     concrete_tiers.reserve(policy.logical_tiers.size());
