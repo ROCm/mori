@@ -399,6 +399,11 @@ constexpr size_t kRemoveBatch = 1024;
 constexpr uint8_t kRemoveTries = 3;
 constexpr std::chrono::milliseconds kRemoveRetry{2500};
 constexpr uint64_t kRemoveLogEvery = 65536;
+// Reservations: one log line per this many victims reserved in a pool and per
+// this many waits on it, and one for any single wait at least this long.
+constexpr uint64_t kReservationLogEvery = 8192;
+constexpr uint64_t kReservationWaitLogEvery = 1024;
+constexpr int64_t kReservationSlowWaitMicros = 1000000;
 // How long the report of a stuck call tries for the pool manager's lock.
 constexpr int kLockProbes = 20;
 constexpr std::chrono::milliseconds kLockProbeGap{10};
@@ -2610,13 +2615,20 @@ AllocateResult PoolManager::Grant(const std::string& pool_id, uint32_t count, ui
           }
           ++pool->busy;
         }
+        const uint64_t reserved_before = pool->reserved_victims;
         pool->reserved_victims += victims.size();
         --pool->busy;
-        MORI_UMBP_INFO(
-            "[L1Pool] reserve pool={} reservation={} granted={} pending={} "
-            "reserved_total={} drained_total={}",
-            pool_id, result.reservation, result.slots.size(), victims.size(),
-            pool->reserved_victims, pool->drained_victims);
+        // The pool's first reservation, then one line per kReservationLogEvery
+        // victims: a burst reserves on every grant.
+        const bool crossed =
+            pool->reserved_victims / kReservationLogEvery != reserved_before / kReservationLogEvery;
+        if (reserved_before == 0 || crossed) {
+          MORI_UMBP_INFO(
+              "[L1Pool] reserve pool={} reservation={} granted={} pending={} "
+              "reserved_total={} drained_total={}",
+              pool_id, result.reservation, result.slots.size(), victims.size(),
+              pool->reserved_victims, pool->drained_victims);
+        }
         reservation_wake_.notify_one();
         return result;
       }
@@ -2752,7 +2764,10 @@ Status PoolManager::WaitWritable(const std::string& pool_id, uint64_t reservatio
                               .count();
       ++pool->reservation_waits;
       pool->reservation_wait_micros += micros;
-      if (dropped || waited_for_copy || micros >= 1000 || pool->reservation_waits % 128 == 1)
+      // An owner waits before every chunk it computes: the totals in one line
+      // per kReservationWaitLogEvery waits, and any single slow wait.
+      if (micros >= kReservationSlowWaitMicros ||
+          pool->reservation_waits % kReservationWaitLogEvery == 1)
         MORI_UMBP_INFO(
             "[L1Pool] wait writable pool={} reservation={} slots={} micros={} "
             "outstanding={} waits={} wait_micros_total={} dropped_queued={} "
