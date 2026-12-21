@@ -32,7 +32,7 @@ routes to them by scope and mode, and a person can read one directly:
 | full gate | `ep.py gate <tree> full`, and on one box `ep.py gate <tree> suite` |
 | soak | `ep.py soak <rounds> <loops> base:128:v2_ll exp1:128:v2_ll ...` (several nodes) |
 | A/B | `ab.py --key m --arm base="ep.py run --tokens ... base ''" --arm new="ep.py run --tokens ... exp1 ''"` |
-| ceiling | an A/B arm with `MORI_JIT_EXTRA_FLAGS=-DMORI_EXP_NO_<X>` (several nodes also `MORI_EP_BENCH_NO_CHECK=1`) |
+| ceiling | an A/B arm with `MORI_JIT_EXTRA_FLAGS=-DMORI_EXP_NO_<X>`; one box also `CHECK=0`; several nodes also `MORI_EP_BENCH_NO_CHECK=1`, which main's internode test does not have yet (`ep.py` refuses the run) |
 | breakdown | `ep.py run --prof ...` (per kernel and gaps); `--nic` for NIC counter deltas |
 | sweep | `ab.py` arms that differ in geometry env (one box `CBN`/`CWPB`/`DBN`/`DWPB`; several `MORI_EP_COMB_GEOM`/`MORI_EP_DISP_GEOM`) |
 | row | edit the tuning table and bench again without overrides |

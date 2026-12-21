@@ -23,7 +23,8 @@ moves a little in either direction is not evidence on its own.
 
 ## Fingerprints
 
-Run with `MORI_EP_TEST_DIAG=1` (`ep.py soak` sets it). Each rank prints, per failed
+Run with `MORI_EP_TEST_DIAG=1` (`ep.py soak` sets it when the tree's test has
+the switch; main's internode test does not yet, so there nothing below is printed). Each rank prints, per failed
 check, the rows that differ and their 128-element slices:
 
     # DIAG stress rank=17 round=350 bad_rows=1 segs=351:[16, 17]

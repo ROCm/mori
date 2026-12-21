@@ -27,7 +27,9 @@ question needs; each is self-contained.
 | adding or reviewing a feature in the HIP intranode backend | `hip-features.md` |
 | bytes and the floor per token count; XGMI ceilings on one node | `tools/roofline.py`; `tools/xgmi_probe.hip`, `tools/xgmi_gather_probe.hip` |
 
-The commands these files name are `ep.py` subcommands (`tools/harness/ep/` at
-the repository root, README there) and the shared `tools/harness/cco/ab.py`.
+A bare `tools/` in these files is this skill's own directory
+(`.claude/skills/ep-knowledge/tools/`). The commands they name are `ep.py`
+subcommands (`tools/harness/ep/` at the repository root, README there) and the
+shared `tools/harness/cco/ab.py`.
 A box that is slow or hangs with nothing wrong in the code: the `known-issues`
 skill.

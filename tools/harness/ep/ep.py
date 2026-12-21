@@ -652,9 +652,14 @@ def run(
                         rows += json.loads(ln.strip()).get("rows", [])
                 if rows:
                     multi = len({(x.get("backend"), x.get("mode")) for x in rows}) > 1
+                    # a point that failed its check has err_msg and no timings
                     s = " | ".join(
                         (f"{x.get('backend')}/{x.get('mode')} " if multi else "")
-                        + f"T={x['m']} D={x['dispatch_us']:.1f} C={x['combine_us']:.1f}"
+                        + (
+                            f"T={x['m']} ERR {x['err_msg']}"
+                            if x.get("err_msg")
+                            else f"T={x['m']} D={x['dispatch_us']:.1f} C={x['combine_us']:.1f}"
+                        )
                         for x in rows
                     )
                     if any(x.get("verified") == "none" for x in rows):
@@ -800,13 +805,13 @@ ll_t512     | test   | 512  | v2_ll |                           |
 *v2_t1024   | test   | 1024 | v2    |                           |
 v2_t4096    | test   | 4096 | v2    |                           |
 auto_t128   | test   | 128  | auto  |                           |
-auto_t1024  | test   | 1024 | auto  |                           | --auto-ll-max-tokens 1024
+auto_t1024  | test   | 1024 | auto  |                           | --auto-ll-max-tokens 512
 *skewed     | test   | 128  | v2_ll |                           | --routing skewed
 *local      | test   | 128  | v2_ll |                           | --routing local
 bf16        | test   | 128  | v2_ll |                           | --dtype bf16
-qp_sched    | test   | 128  | v2_ll |                           | --active-qp-counts 1,2,4,8
+qp_sched    | test   | 128  | v2_ll |                           | --num-qp 8 --active-qp-counts 1,2,4,8
 small_grid  | test   | 4    | v2_ll | MORI_EP_COMB_GEOM=8,1,4   |
-small_v2    | test   | 1024 | v2    | MORI_EP_COMB_GEOM=8,1,4,4 |
+small_v2    | test   | 1024 | v2    | MORI_EP_COMB_GEOM=8,1,4,4 | --num-qp 4
 st_t4       | stress | 4    | v2_ll |                           | --rounds 500 --stress-check-interval 1
 st_t128     | stress | 128  | v2_ll |                           | --rounds 500 --stress-check-interval 1
 st_t1024    | stress | 1024 | v2    |                           | --rounds 200 --stress-check-interval 1

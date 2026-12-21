@@ -38,13 +38,18 @@ The agent's Rules hold; one box adds these.
   GPU's NUMA node (`EP_PIN=1`). Every phase waits for the slowest
   rank, so a descheduled host thread becomes kernel time on all ranks; on a
   busy shared box unpinned runs had millisecond outliers in graph mode.
-- **The geometry knobs are `DBN/DWPB/CBN/CWPB`**, and the unset leg falls back
-  to the single-shot default (dispatch 64x16, combine 80x4). Read only the leg
-  you swept. (That an override drops the whole schedule is the agent's Rules.)
+- **The geometry knobs are `DBN/DWPB/CBN/CWPB`**, and an unset field falls back
+  to the single-shot default (dispatch 64x16, combine 80x4). The HIP backend on
+  gfx942/gfx950 derives the dispatch's warp count from the payload unless
+  `DWPB` is set (`hip_backend._dispatch_warps`), so there the 16 does not apply.
+  Read only the leg you swept. (That an override drops the whole schedule is
+  the agent's Rules.)
 - **bench_ep checks what it can.** It verifies the gather against an identity
   expert; the scatter combines run unchecked (`"verified": "none"`, `UNCHECKED`
   in `ep.py run`'s summary) -- their correctness comes from `test_op.py`.
-  `bench_ep.py` defaults to `COMB_MODE=push` (the gfx125x path): set
+  `bench_ep.py` defaults to `COMB_MODE=push`: gfx125x's push, and on
+  gfx942/gfx950 the quantized scatter, unchecked, with `PUSH_QUANT` defaulting
+  to fp4 -- which gfx942 refuses, so the default bench fails on MI300X. Set
   `COMB_MODE=pull` (gather) or `scatter`, and `BACKENDS`.
 
 ## Correctness checks
@@ -89,8 +94,11 @@ HIP (`hip_tuning_configs.py`), composed per call by `lookup()`:
 - combine half: the CSV for an unquantized gather, `_SCATTER_COMBINE_TABLE`
   for a scatter (quantized or not), else `_COMBINE_TABLE`, else the
   single-shot default;
-- a row is `(world, hidden, topk, experts_per_rank | None) -> ((max_tok | None,
-  block, warp), ...)`, ascending; `None` experts means "measured not to matter".
+- each table is keyed by device model first; a row is `(world, hidden, topk,
+  experts_per_rank | None) -> ((max_tok | None, block, warp), ...)`, ascending;
+  `None` experts means "measured not to matter". `_DISPATCH_TABLE` puts a dtype
+  layer between the two (`{dtype | None: buckets}`), and on gfx942/gfx950 its
+  warp column is unused: the dispatch derives its warps.
 
 FlyDSL (`tuning_configs.py`): a per-model single-shot default plus per-shape
 `(max_tok, disp_block, disp_warp, comb_block, comb_warp)` schedules per dtype;

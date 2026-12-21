@@ -154,7 +154,8 @@ Find where a failure starts and who owns it; do not fix it.
 - **JIT**: kernels build from `python/mori/_jit-sources/`, not `src/`; each
   tree has its own `MORI_JIT_CACHE_DIR`. `ep.py sync` handles both.
 - **Tables** key on the device model (`mi300x`, `mi308x`, `mi355x`), not the
-  arch; geometry overrides drop the whole schedule.
+  arch. On one node a geometry override drops the whole schedule; across nodes
+  it replaces its own leg only (`internode.md`, "Tuning tables").
 - **GPUs**: only the machines you were given, one job at a time (the lock),
   `status` before measuring, kill only your own processes.
 - **Records**: every run's command and log under `<records>/runs/`; new facts

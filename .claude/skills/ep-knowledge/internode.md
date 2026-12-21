@@ -75,7 +75,9 @@ The agent's Rules hold; several nodes add these.
   including overlap effects a trace cannot show: wrap the stage in
   `#ifndef MORI_EXP_NO_<X>` and bench with
   `MORI_JIT_EXTRA_FLAGS=-DMORI_EXP_NO_<X> MORI_EP_BENCH_NO_CHECK=1` (the
-  output is wrong on purpose; results come back marked `UNCHECKED`). The
+  output is wrong on purpose; results come back marked `UNCHECKED`). Main's
+  internode test does not have that switch yet, and `ep.py` refuses the run
+  until it does. The
   difference is the most any optimisation of that stage can buy; below ~2% of
   the phase, it is not worth a change. Removing the intra-node gather of
   combine, for instance, saved almost nothing: it was hidden under the relay.
@@ -115,18 +117,24 @@ The agent's Rules hold; several nodes add these.
 
 ## Correctness cases (before any A/B counts)
 
-`ep.py gate <tree> full` runs this list (`quick` the five marked cases); keep
-cases for a branch's own features (a new flag, a new output) in a cases file
-passed with `--cases`.
+`ep.py gate <tree> full` runs the cases in `ep.py`'s `INTER_CASES` (`quick`
+the five marked `*`); keep cases for a branch's own features (a new flag, a new
+output) in a cases file passed with `--cases`.
 
-`--cmd test --rounds 3`, both kernel types the change can reach:
-- `v2_ll` at 1, 4, 32, 128, 512 tokens and the largest count you claim; `v2` at
-  1024 and 4096; `auto` across its switch point (`--auto-ll-max-tokens`).
+`--cmd test --rounds 3`:
+- `v2_ll` at 1, 4, 32, 128 and 512 tokens; `v2` at 1024 and 4096; `auto` on
+  each side of its switch point (128 tokens takes `v2_ll`; 1024 with
+  `--auto-ll-max-tokens 512` takes `v2`).
 - `--routing skewed` and `--routing local` (zero-token ranks, all-local tokens).
-- bf16 and fp8 dispatch; a hidden size that takes the vector path and one that
-  takes the fallback; combine weights on and off.
-- `--cmd stress --stress-check-interval 1 --rounds 1000` at a small and a large
-  token count.
+- `--dtype bf16` beside the dtype `EP_SHAPE` sets; per-QP schedules
+  (`--num-qp 8 --active-qp-counts 1,2,4,8`); small grids
+  (`MORI_EP_COMB_GEOM=8,1,4` at 4 tokens, `8,1,4,4` with `--num-qp 4` at 1024).
+- `--cmd stress --stress-check-interval 1`: 500 rounds at 4 and 128 tokens
+  (`v2_ll`), 200 at 1024 (`v2`).
+
+Not in the gate, so add them with `--cases` when the change reaches them: the
+largest token count you claim, a hidden size that takes the fallback rather
+than the vector path, and combine weights off.
 After each: no `NO RESULT` (hang), no leftover ranks (`ep.py run` clears its
 own). A failure rate only means something next to the old tree's rate on the
 same nodes in the same session (`ep.py soak` runs both in one invocation;
@@ -139,6 +147,10 @@ experts, top-k, phase, dtype, hidden and tokens; geometry is
 `block,rdma,warp,active_qps` (README.md there). For a new shape or platform use
 the test's own `--cmd tuning`. Sweep it with `ab.py` arms that set
 `MORI_EP_COMB_GEOM` / `MORI_EP_DISP_GEOM`, under the agent's step 10 rules.
+An override replaces only its own leg, in every bucket; the other leg keeps its
+table rows. A combine override also turns off the load-first gather, so a `v2`
+combine sweep times the plain gather, not the kernel the table picks
+(`hip_tuning_configs.internode_schedule`).
 
 Judge a dispatch candidate on dispatch + combine: dispatch geometry decides
 when the following combine can start.
