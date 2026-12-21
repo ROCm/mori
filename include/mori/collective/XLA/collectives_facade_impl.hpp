@@ -302,6 +302,7 @@ hipError_t CollectivesFacade::launchReduceScatterBatch(RsGroup& g, bool isAsync)
     const auto& en = g.batch.p[0];
     return runReduceScatter(en.input, en.output, en.elems, g.dt, g.op, g.stream, isAsync);
   }
+  isAsync = startAsync(isAsync);
   const int phase = isAsync ? kAsyncStart : kSync;
   hipError_t err = detail::DispatchReduceType(g.dt, [&](auto typeTag) {
     using T = decltype(typeTag);
@@ -327,6 +328,7 @@ hipError_t CollectivesFacade::launchReduceScatterBatch(RsGroup& g, bool isAsync)
 hipError_t CollectivesFacade::runReduceScatter(const void* input, void* output, size_t count,
                                                DataType dt, ReduceOpKind op, hipStream_t stream,
                                                bool isAsync) {
+  isAsync = startAsync(isAsync);
   const int phase = isAsync ? kAsyncStart : kSync;
   auto go = [=](auto typeTag) {
     using T = decltype(typeTag);
@@ -502,7 +504,7 @@ hipError_t CollectivesFacade::launchAllGather(const AllGatherGroup& g, bool isAs
   constexpr int kThreads = 64;
   const CopyTuple& tuple = g.tuple;
   hipStream_t stream = g.stream;
-  if (isAsync) {
+  if (startAsync(isAsync)) {
     // Start only: issue the SDMA scatter and exit; AsyncDone waits for it.
     AllGatherPushKernel<kAsyncStart><<<1, kThreads, 0, stream>>>(myPe_, nPes_, tuple,
                                      devComm_, state_.heapWin, barrierCtr_, arrived_);
@@ -608,7 +610,7 @@ hipError_t CollectivesFacade::RunAllToAll(const AddressVector& addrs, size_t chu
   }
 
   constexpr int kThreads = 64;
-  if (isAsync) {
+  if (startAsync(isAsync)) {
     // Start only: issue the SDMA scatter and exit; AsyncDone waits for it.
     AllToAllPushKernel<kAsyncStart><<<1, kThreads, 0, stream>>>(myPe_, nPes_,
                       pairs, chunkBytes, devComm_,
@@ -665,7 +667,7 @@ hipError_t CollectivesFacade::RunRaggedAllToAll(const void* input, void* output,
   // 4 issue lanes per peer: nPes_ <= kCCLMaxPeers fills at most one wave.
   constexpr int kThreads = 64;
   static_assert(kCCLMaxPeers * 4 <= kThreads);
-  if (isAsync) {
+  if (startAsync(isAsync)) {
     RaggedAllToAllPushKernel<kAsyncStart><<<1, kThreads, 0, stream>>>(myPe_, nPes_, input,
                       output, inOffs, sendSizes, outOffs, numUpdates, rowBytes, devComm_,
                       state_.heapWin, barrierCtr_, arrived_);
@@ -763,7 +765,7 @@ hipError_t CollectivesFacade::launchPermute(const PermuteGroup& g, bool isAsync)
   const int srcPe = g.srcPe >= 0 ? g.srcPe + peBase_ : -1;
   const int npes = peBase_ + nPes_;
   constexpr int kThreads = 64;
-  if (isAsync) {
+  if (startAsync(isAsync)) {
     // Start only: issue the SDMA copies and exit; AsyncDone waits for them.
     CollectivePermutePushKernel<kAsyncStart><<<1, kThreads, 0, stream>>>(
                 npes, dstPe, srcPe, tuple, state_.devComm, state_.heapWin,

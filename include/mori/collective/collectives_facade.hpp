@@ -688,6 +688,10 @@ class CollectivesFacade {
     return hipSuccess;
   }
 
+  // One async start awaits AsyncDone at a time: while one is pending, a launch
+  // runs synchronously instead, and the next AsyncDone completes the pending one.
+  bool startAsync(bool isAsync) const { return isAsync && pending_.op == AsyncOp::kNone; }
+
 private:
   SharedState& state_;
   int myPe_, nPes_, peBase_, logS_;
