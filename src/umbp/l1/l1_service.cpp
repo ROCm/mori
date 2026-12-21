@@ -513,7 +513,10 @@ Status L1Client::BindLayout(const std::string& pool_id, const Layout& layout, ui
   grpc::ClientContext context;
   Impl::Bound(&context);
   Status result = FromResponse(impl_->stub_->BindLayout(&context, request, &response), response);
-  if (result.ok && response.named_layout_version() != 1 &&
+  // A service from before named layouts leaves the field at 0: it ignored the
+  // identities and bound the regions by position. Any other value says it
+  // bound them by name; the value is not compared.
+  if (result.ok && response.named_layout_version() == 0 &&
       std::any_of(layout.regions.begin(), layout.regions.end(),
                   [](const Region& r) { return !r.identity.empty(); }))
     return Status::Error("L1 service lacks named layout support; update both client and service");
