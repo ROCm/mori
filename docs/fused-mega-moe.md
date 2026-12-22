@@ -79,10 +79,11 @@ The layer rounds in three places, as aiter's `MegaMoEV2` with `quant="a8w4"`:
 - the activation output, to 1x32 MX fp8;
 - each expert's weighted output, before the return: bf16 by default
   (`bf16(f32(row) * f32(weight))`, aiter's `combine_wire="bf16"`), or 1x32
-  MX fp8 with `comb_rows="fp8"`. On DeepSeek V4 and MiniMax M3, big-path calls
-  with BF16 rows from 513 to 896 tokens a rank on (by layout) return a token's
-  rows from the experts of one other rank as one row, the bf16 of their f32
-  sum (up to three rows).
+  MX fp8 with `comb_rows="fp8"`. On DeepSeek V4 and MiniMax M3, a token's rows
+  from the experts of one other rank (up to three) return as one row, their
+  f32 sum rounded once more: with BF16 rows in big-path calls from 513 to 896
+  tokens a rank on (by layout), with fp8 rows on 4 ranks from a rank whose
+  link carries more than an even share.
 
 On the big path, `act="silu"` computes `silu(g)` as `g * v_rcp_f32(1 + exp2(-g log2 e))`
 (1 ulp) instead of an IEEE division, so some fp8 roundings differ from aiter's.
@@ -193,7 +194,7 @@ small path) plus its two device communicators' resources. Pass the
 constructor's `small` and `comb_rows`, and add the needs of every other
 operator on the communicator.
 
-The op creates two device communicators that ask for one SDMA queue per peer.
+The op creates two device communicators that ask for two SDMA queues per peer.
 A communicator's queue count is fixed by the first device communicator that
 asks for queues, so create an operator that needs more queues on the same
 communicator before this one.

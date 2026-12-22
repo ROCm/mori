@@ -83,9 +83,13 @@ PREP_SLOTS = 10
 #: Bump when ``layout_phase`` / ``prepare_phase`` (or anything else a kernel calls through a
 #: module-level helper) changes: FlyDSL's cache key sees the kernel's own source and closure
 #: scalars, not the source of the helpers it calls, so this goes into the kernel names.
-PHASES_VER = 22
+PHASES_VER = 23
 #: merged return rows: deferred rows a token's final row takes at most (the link table's rows a token)
 MRG_J_MAX = 3
+#: merged return rows: a layout cell's count holds its returned rows in the low bits, its deferred rows from this bit on: up
+#: to 1 << 17 - 1 and 1 << 14 rows, so a merging call has at most ``MRG_TOK_MAX`` tokens a rank and topk 7
+MRG_SH = 17
+MRG_LOW, MRG_TOK_MAX = (1 << MRG_SH) - 1, 1 << 14
 
 
 def _row_scan_i32(value):
@@ -592,9 +596,9 @@ def put_chunks(sdma, win, peer, c0, c1, n, lane, *, rank, arena, cco, ring=True)
     """Wave: put chunks ``[c0, c1)`` of my run for ``peer`` (``n`` rows in all) into the same place of
     its ``R``, each followed by its ready word: a 4 B copy of ``vals[peer][c]`` into the peer's
     ``landed[rank]``. Lane ``2i`` posts a chunk and lane ``2i + 1`` its word, 32 chunks to a
-    ``same_queue`` group. The copies of a queue land in order (gfx9), so the word means the chunk is
-    there, and a copy does not make the engine drain as a signal does. ``ring`` False: the packets only,
-    ``commit`` rings the doorbell.
+    ``same_queue`` group. A copy does not make the engine drain as a signal does. Nor does it wait for every
+    write of the chunk ahead of it (README, the return's progress words): GEMM1 reads a tile's rows a few us after
+    their word, once the scheduler has published it. ``ring`` False: the packets only, ``commit`` rings the doorbell.
     """
     rb, cap = arena.row_bytes, arena.cap
     for g in range(c0, c1, fx.Int32(32)):
@@ -1315,8 +1319,8 @@ def make_prepare_phase(
         def stage_routes():
             """Push my routes to every destination's staging area, then ``need``, then (last
             block out) the counts and flags. Only ``rowpos`` and ``cum`` are needed, both ready
-            once the plan is done, so this runs BEFORE the quant: the destination then runs its
-            layout while I am still quantising."""
+            once the plan is done, so this runs before the quant (its second pass, where the plan has a first
+            one): the destination then runs its layout while I am still quantising."""
             stamp(trace_buf, bid * fx.Int32(PREP_SLOTS) + fx.Int32(4))
             weights = ptr_buf_tensor(arg_wts, fx.Float32)
             w = cco.Window(arg_win)
@@ -1819,7 +1823,7 @@ def layout_phase(
     other rank, behind its own dispatch to it or the time until the first rows are ready, MRG_IDLE / 64 of its rows),
     or from that many rows on (0: no such bound); else it drops the marks and every row goes alone. A
     route whose srcmap word has bit 31 set (mark 8 + j) is a deferred row. A cell holds its returned rows first, its
-    deferred rows behind them; its counters hold both (returned | deferred << 16). The deferred rows of all cells sit
+    deferred rows behind them; its counters hold both (returned | deferred << MRG_SH). The deferred rows of all cells sit
     in S behind every returned row, cells in (expert, source) order; a cell is staged only if it fits whole
     (``pf`` deferred base -1 otherwise: its rows go alone). Each deferred row writes its link entry.
     """
@@ -1951,9 +1955,9 @@ def layout_phase(
         e = stage[w0]
         inc = fx.Int32(1)
         if const_expr(MRG_J):
-            # a deferred row (srcmap bit 31) counts in the cell's high half
+            # a deferred row (srcmap bit 31) counts in the cell's high bits
             inc = (stage[w0 + fx.Int32(3)] < fx.Int32(0)).select(
-                fx.Int32(1 << 16), fx.Int32(1)
+                fx.Int32(1 << MRG_SH), fx.Int32(1)
             )
         comm_ops.atomic_add_lds(lw(fx.Int32(L_H) + e * fx.Int32(npes) + src), inc)
     fx.barrier()
@@ -2007,7 +2011,7 @@ def layout_phase(
             v = lld(fx.Int32(L_BASE) + c)
             comm_ops.atomic_add_lds(
                 lw(fx.Int32(L_RT) + c % fx.Int32(npes)),
-                (v & fx.Int32(0xFFFF)) + v.shrui(fx.Int32(16)),
+                (v & fx.Int32(MRG_LOW)) + v.shrui(fx.Int32(MRG_SH)),
             )
         fx.barrier()
         most, rows = fx.Int32(0), fx.Int32(0)
@@ -2030,7 +2034,7 @@ def layout_phase(
                 lst(
                     i_c,
                     (merge != fx.Int32(0)).select(
-                        v, (v & fx.Int32(0xFFFF)) + v.shrui(fx.Int32(16))
+                        v, (v & fx.Int32(MRG_LOW)) + v.shrui(fx.Int32(MRG_SH))
                     ),
                 )
         fx.barrier()
@@ -2044,7 +2048,7 @@ def layout_phase(
             if lbid == fx.Int32(0):
                 wst(pf, pf_base, fx.Int32(s_ * epr) + tid, c_es)
             if const_expr(MRG_J):
-                c_es = (c_es & fx.Int32(0xFFFF)) + c_es.shrui(fx.Int32(16))
+                c_es = (c_es & fx.Int32(MRG_LOW)) + c_es.shrui(fx.Int32(MRG_SH))
             run_s = run_s + c_es
         lst(fx.Int32(L_T) + tid, run_s)
     if (lbid == fx.Int32(0)) & (tid < fx.Int32(npes)):
@@ -2081,8 +2085,8 @@ def layout_phase(
                     lld(fx.Int32(L_BASE) + (c < fx.Int32(EP)).select(c, fx.Int32(0))),
                     fx.Int32(0),
                 )
-                n_r = n_r + (v & fx.Int32(0xFFFF))
-                n_d = n_d + v.shrui(fx.Int32(16)) * fx.Int32(MRG_W)
+                n_r = n_r + (v & fx.Int32(MRG_LOW))
+                n_d = n_d + v.shrui(fx.Int32(MRG_SH)) * fx.Int32(MRG_W)
             inc_r = _row_scan_i32(n_r)
             inc_d = _row_scan_i32(n_d)
             r_tot = fx.Int32(
@@ -2096,7 +2100,7 @@ def layout_phase(
                 ok = c < fx.Int32(EP)
                 cc = ok.select(c, fx.Int32(0))
                 d_c = ok.select(
-                    lld(fx.Int32(L_BASE) + cc).shrui(fx.Int32(16)) * fx.Int32(MRG_W),
+                    lld(fx.Int32(L_BASE) + cc).shrui(fx.Int32(MRG_SH)) * fx.Int32(MRG_W),
                     fx.Int32(0),
                 )
                 db = (run_d + d_c <= fx.Int32(MRG_SEND)).select(run_d, fx.Int32(-1))
@@ -2128,17 +2132,17 @@ def layout_phase(
         if const_expr(MRG_J):
             # returned rows from the cell's start, deferred rows behind all of the cell's returned rows
             start = lld(fx.Int32(L_EB) + c // fx.Int32(npes)) + lld(fx.Int32(L_SB) + c)
-            t_d = taken.shrui(fx.Int32(16))
+            t_d = taken.shrui(fx.Int32(MRG_SH))
             lst(
                 fx.Int32(L_DB) + c,
-                start + (lld(fx.Int32(L_BASE) + c) & fx.Int32(0xFFFF)) + t_d,
+                start + (lld(fx.Int32(L_BASE) + c) & fx.Int32(MRG_LOW)) + t_d,
             )
             db = lld(fx.Int32(L_DEF) + c)
             lst(
                 fx.Int32(L_DS) + c,
                 (db >= fx.Int32(0)).select(db + t_d * fx.Int32(MRG_W), fx.Int32(-1)),
             )
-            lst(fx.Int32(L_BASE) + c, start + (taken & fx.Int32(0xFFFF)))
+            lst(fx.Int32(L_BASE) + c, start + (taken & fx.Int32(MRG_LOW)))
         else:
             lst(
                 fx.Int32(L_BASE) + c,
@@ -2166,13 +2170,13 @@ def layout_phase(
                 slot = fx.Int32(
                     comm_ops.atomic_add_lds(
                         lw(fx.Int32(L_SLOT) + cell),
-                        dfr.select(fx.Int32(1 << 16), fx.Int32(1)),
+                        dfr.select(fx.Int32(1 << MRG_SH), fx.Int32(1)),
                     )
                 )
-                s_d = slot.shrui(fx.Int32(16))
+                s_d = slot.shrui(fx.Int32(MRG_SH))
                 r = dfr.select(
                     lld(fx.Int32(L_DB) + cell) + s_d,
-                    lld(fx.Int32(L_BASE) + cell) + (slot & fx.Int32(0xFFFF)),
+                    lld(fx.Int32(L_BASE) + cell) + (slot & fx.Int32(MRG_LOW)),
                 )
                 wst(rowmap, rowmap_base, r, stage[w0 + fx.Int32(1)])
                 wst(wts, arg_wts, r, stage[w0 + fx.Int32(2)])
@@ -2336,7 +2340,7 @@ def sched_xcd_base(arena):
 
 
 def sched_xcd_cap(arena):
-    """words of one XCD list: up to 4 n-tiles of one m-tile per list (N <= 32)"""
+    """words of one XCD list: an m-tile's n-tiles over the lists, or all in one (``by_tile``)"""
     return 4 * sched_tiles_max(arena)
 
 
@@ -2498,8 +2502,8 @@ def scheduler_phase(
     MRG = int(bool(mrg))
 
     def cell_rows(v):
-        """A layout cell's rows from its count (``mrg``: returned | deferred << 16)."""
-        return (v & fx.Int32(0xFFFF)) + v.shrui(fx.Int32(16)) if MRG else v
+        """A layout cell's rows from its count (``mrg``: returned | deferred << MRG_SH)."""
+        return (v & fx.Int32(MRG_LOW)) + v.shrui(fx.Int32(MRG_SH)) if MRG else v
 
     sched = fx.Int64(arg_sched)
     exp_v = None

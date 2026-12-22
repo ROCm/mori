@@ -101,6 +101,7 @@ from ._vendor.dispatch import (
     _wave_inclusive_scan_i32,
     _wave_reduce_max_i32,
 )
+from .dispatch import MRG_LOW, MRG_SH
 from .lever2 import l2_add, l2_poll
 from .lever2 import off_done as l2_off_done
 from .lever2 import off_head as l2_off_head
@@ -127,7 +128,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 24
+G2_VER = 26
 #: ``tail``: an item claims its next ticket in its epilogue from this many rounds of tickets before the last one
 G2_LATE_ROUNDS = 3
 #: trace stamps per workgroup (int64) and items stamped per workgroup; item k's epilogue steps at
@@ -1062,7 +1063,7 @@ def compile_gemm2_8wave_sdma(
 
     ``mrg`` = (J, ``dispatch.pf_words``' deferred word, its link word; not ``tail``): merged return
     rows. The srcmap word's bits 28-31 hold the token owner's mark: n in 1..J = the final row of n deferred rows,
-    8 + j = deferred row j. A layout cell holds its returned rows first (``pf`` counts: returned | deferred << 16), so
+    8 + j = deferred row j. A layout cell holds its returned rows first (``pf`` counts: returned | deferred << ``MRG_SH``), so
     the runs, packets and inv pushes count returned rows only. A deferred row goes to its S place behind the returned
     runs (``pf`` deferred base of its cell; -1: straight to the origin rank). An item's epilogue is the plain one
     (pass A: every row, a final row as its own bf16 row, to its place); a chunk's slot holds two i64 masks, bit = sort
@@ -1106,8 +1107,8 @@ def compile_gemm2_8wave_sdma(
     assert PW == 0 or (PW % RP == 0 and PW >= RET_PROG_ROWS)
     assert PW == 0 or layout.send_rows >= RP * NW * RET_PROG_LAG  # no word below 0
     MRG_J, PF_DEFB, PF_LINK = tuple(int(v) for v in mrg) or (0, 0, 0)
-    if MRG_J and not ((B16 or WA) and not tail and 1 <= MRG_J <= 7 and topk <= 16):
-        raise ValueError("mrg: J in 1..7, with b16_rows or w2_a, not tail")
+    if MRG_J and not ((B16 or WA) and not tail and 1 <= MRG_J <= 7 and topk <= 7):
+        raise ValueError("mrg: J in 1..7, topk <= 7, with b16_rows or w2_a, not tail")
     if MRG_J and chunk_tiles * (N // BLOCK_N) > 63:
         raise ValueError(
             "mrg: a chunk's completion bits (chunk_tiles * N // block_n) must fit 63"
@@ -1228,7 +1229,7 @@ def compile_gemm2_8wave_sdma(
         + 3 * 256 * 4
         + TAB_ROWS * TW * 4
         + ((MRG_J + 1) * BLOCK_M * 4 + 16 if MRG_J else 0)
-        + ((MRG_J + 2) * BLOCK_M * 4 if MRG8 else 0)
+        + ((MRG_J + 2) * BLOCK_M * 4 + 16 if MRG8 else 0)
     )
     assert 4 * (a_lds_size + b_lds_size) + epi_bytes + pf_bytes <= LDS_LIMIT_BYTES
     # mrg8: the final rows' own bf16 copies (one a tile row) over the main loop's buffers and the stage, a half's
@@ -1290,7 +1291,8 @@ def compile_gemm2_8wave_sdma(
             E_fin: fx.Array[
                 fx.Float8E4M3FN, BLOCK_M * 4, 16
             ]  # mrg: the item's final rows (with a member), the count in E_fcnt
-            E_fcnt: fx.Array[fx.Float8E4M3FN, 16, 16]  # mrg: final rows per row wave
+            # mrg: final rows per row wave (mrg8: grouped rows, then from word 4 final rows)
+            E_fcnt: fx.Array[fx.Float8E4M3FN, 32 if MRG8 else 16, 16]
         if MRG8:
             E_lkt: fx.Array[
                 fx.Float8E4M3FN, MRG_J * BLOCK_M * 4, 16
@@ -1420,8 +1422,8 @@ def compile_gemm2_8wave_sdma(
                 (b <= lane) & (b != a)
             ).select(fx.Int32(1), fx.Int32(0))
             nle = enabled.select(le, fx.Int32(0))
-            # mrg: the runs count returned rows (the count's low half)
-            n_r = cnt & fx.Int32(0xFFFF) if MRG_J else cnt
+            # mrg: the runs count returned rows (the count's low bits)
+            n_r = cnt & fx.Int32(MRG_LOW) if MRG_J else cnt
             incl = _wave_inclusive_scan_i32(n_r, lane)
             cum_n = incl - n_r + nle * gcol
             tot = fx.Int32(
@@ -1497,8 +1499,8 @@ def compile_gemm2_8wave_sdma(
                     (b <= jc) & (b != a)
                 ).select(fx.Int32(1), fx.Int32(0))
                 nle = enabled.select(le, fx.Int32(0))
-                # mrg: the runs count returned rows (the count's low half)
-                n_r = cnt_c & fx.Int32(0xFFFF) if MRG_J else cnt_c
+                # mrg: the runs count returned rows (the count's low bits)
+                n_r = cnt_c & fx.Int32(MRG_LOW) if MRG_J else cnt_c
                 incl = _wave_inclusive_scan_i32(n_r, lane) + tot
                 cum_n = incl - n_r + nle * gcol
                 tot = fx.Int32(
@@ -1537,7 +1539,7 @@ def compile_gemm2_8wave_sdma(
                     ) * fx.Int32(PF_REC_W)
                     c = pf_ld(i + fx.Int32(2))
                     if const_expr(MRG_J):
-                        c = (c & fx.Int32(0xFFFF)) + c.shrui(fx.Int32(16))
+                        c = (c & fx.Int32(MRG_LOW)) + c.shrui(fx.Int32(MRG_SH))
                     pf_st(i + fx.Int32(1), run)
                     run = run + c
             if tid == fx.Int32(128 if WIDE else 64):
@@ -1634,8 +1636,8 @@ def compile_gemm2_8wave_sdma(
             avail, sbase = fx.Int32(per[2]), fx.Int32(per[3])
             if const_expr(MRG_J):
                 # mrg: the cell's returned rows, then its deferred rows (rec[3]: their S base, -1: not staged)
-                n_ret = cnt_n & fx.Int32(0xFFFF)
-                cnt_n = n_ret + cnt_n.shrui(fx.Int32(16))
+                n_ret = cnt_n & fx.Int32(MRG_LOW)
+                cnt_n = n_ret + cnt_n.shrui(fx.Int32(MRG_SH))
             rel = grow - seg0
             is_g = mem & (rel < gpad)
             off = is_g.select(rel - pfx_g, rel - mem.select(gpad, fx.Int32(0)) - pfx_n)
@@ -1691,9 +1693,8 @@ def compile_gemm2_8wave_sdma(
             )
             cum_n, pfx_n, cnt_n = fx.Int32(rec[0]), fx.Int32(rec[1]), fx.Int32(rec[2])
             if const_expr(MRG_J):
-                cnt_n = cnt_n & fx.Int32(
-                    0xFFFF
-                )  # mrg: the cell's returned rows come first
+                # mrg: the cell's returned rows come first
+                cnt_n = cnt_n & fx.Int32(MRG_LOW)
 
             def clamp(x, hi):
                 x = (x > fx.Int32(0)).select(x, fx.Int32(0))
@@ -2697,8 +2698,11 @@ def compile_gemm2_8wave_sdma(
                 )
                 if tid < fx.Int32(BLOCK_M):
                     if lane_id == fx.Int32(0):
+                        # own words: another wave may still read the grouped rows' counts
                         _st_lds_i32(
-                            lds_addr(lds.E_fcnt), wave_id, fx.Int32(fx.math.ctpop(bal))
+                            lds_addr(lds.E_fcnt),
+                            wave_id + fx.Int32(4),
+                            fx.Int32(fx.math.ctpop(bal)),
                         )
                     for j in range_constexpr(MRG_J):
                         at = fx.Int32(j * BLOCK_M) + row
@@ -2723,7 +2727,7 @@ def compile_gemm2_8wave_sdma(
                 f_base = fx.Int32(0)
                 n_fin = fx.Int32(0)
                 for w in range_constexpr(BLOCK_M // 64):
-                    c_w = fx.Int32(fcnt[fx.Int32(w)])
+                    c_w = fx.Int32(fcnt[fx.Int32(w + 4)])
                     f_base = f_base + (fx.Int32(w) < wave_id).select(c_w, fx.Int32(0))
                     n_fin = n_fin + c_w
                 if fin:
@@ -3269,7 +3273,7 @@ def compile_gemm2_8wave_sdma(
                         m_off = has.select(
                             sr * fx.Int32(row_bytes) + col_b, fx.Int32(send_nbytes)
                         )
-                        # SEND_CM (past L1 and L2): no acquire follows the member's spin, keep it uncached
+                        # SEND_CM (past L1), with uncached windows only: no acquire follows the member's spin
                         mj.append(
                             (
                                 has,
@@ -3366,7 +3370,7 @@ def compile_gemm2_8wave_sdma(
                     m_off = oks[s].select(
                         srs[s * MRG_J + j] + col_b, fx.Int32(send_nbytes)
                     )
-                    # SEND_CM (past L1 and L2): no acquire follows the member's spin, keep it uncached
+                    # SEND_CM (past L1), with uncached windows only: no acquire follows the member's spin
                     mem.append(
                         Vec(
                             buffer_load(
@@ -3633,6 +3637,20 @@ def compile_gemm2_8wave_sdma(
                     over = over + (d > fx.Int32(0)).select(d, fx.Int32(0))
                 if over > fx.Int32(0):
                     comm_ops.atomic_add_agent(fx.Int64(idx_send), over)
+            if const_expr(MRG_J):
+                # and the deferred rows of the cells that are not staged
+                if tid < fx.Int32(experts):
+                    over_d = fx.Int32(0)
+                    for q in range_constexpr(npes):
+                        i_d = fx.Int32(PF_REC) + (
+                            tid * fx.Int32(npes) + fx.Int32(q)
+                        ) * fx.Int32(PF_REC_W)
+                        n_d = pf_ld(i_d + fx.Int32(2)).shrui(fx.Int32(MRG_SH))
+                        over_d = over_d + (pf_ld(i_d + fx.Int32(3)) < fx.Int32(0)).select(
+                            n_d, fx.Int32(0)
+                        )
+                    if over_d > fx.Int32(0):
+                        comm_ops.atomic_add_agent(fx.Int64(idx_send), over_d)
             if wave < fx.Int32(npes):
                 p = wave
                 pv = pf_peer_vals(p)
@@ -3719,7 +3737,7 @@ def compile_gemm2_8wave_sdma(
                                     * fx.Int32(PF_REC_W)
                                 )
                                 dfr_l = dfr_l + ok_.select(
-                                    v_.shrui(fx.Int32(16)), fx.Int32(0)
+                                    v_.shrui(fx.Int32(MRG_SH)), fx.Int32(0)
                                 )
                             cnt_q = cnt_p + fx.Int32(
                                 rocdl.readfirstlane(

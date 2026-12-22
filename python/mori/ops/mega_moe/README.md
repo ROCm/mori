@@ -159,7 +159,8 @@ layout's activation or `"silu"`.
   to issue (default: the current stream).
 - `max_tokens=`: the largest `T` any rank passes in this call, the same value
   on every rank (`T <= max_tokens <= m_max`; a rank passing a different value
-  hangs the call). `None` stands for `m_max`. It picks the path (small iff the
+  hangs the call). `None` stands for `m_max` (each rank's build then goes by
+  its own `T` alone). It picks the path (small iff the
   instance has one and `max_tokens` fits its capacity, or its `_SMALL_TO`
   limit when `m_max` is above that capacity), the number of passes and, with
   this rank's `T`, the big-path build.
@@ -249,7 +250,9 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
 - Each big-path build, each small-path token bucket and, with
   `shared_inter`, each GEMM1 K split compiles at its first call.
   `warmup(*, expert_weights=None)` compiles every variant the instance can
-  launch, with one call per variant that routes nothing (every id `-1`). It is
+  launch with these weights' shared format (MXFP8 or MXFP4: an op that serves
+  both warms up with each), with one call per variant that routes nothing
+  (every id `-1`). It is
   collective: call it on every rank at the same point, at load time. After it,
   any token count and any `out=` buffer can be captured in a CUDA graph with
   no earlier call.
@@ -270,7 +273,7 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
   shared expert's buffers are ordinary device memory, outside the windows; on
   the big path they hold one pass of x and of the activation in MXFP8, about
   150 MiB at 16384 tokens a pass (MiniMax M3).
-- The op creates two device communicators that ask for one SDMA queue per
+- The op creates two device communicators that ask for two SDMA queues per
   peer. A communicator's queue count is fixed by the first device communicator
   that asks for queues, so create an operator that needs more queues on the
   same communicator before this one.
@@ -307,7 +310,8 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
   its rows of the next lower experts on that rank (up to two, in expert
   order), which do not return. A token with a repeated expert id merges
   nothing.
-- Merged rows with `comb_rows="fp8"`, on 4 ranks from 1025 tokens: such a row
+- Merged rows with `comb_rows="fp8"`, on 4 ranks with `max_tokens` of 1025 to
+  16384 (a pass's): such a row
   returns as `fp8(f32(bf16(row)) + f32(bf16(row_0)) + f32(bf16(row_1)))`, 1x32
   MX fp8 rounded once from the sum. Each rank decides on the GPU, call by
   call, whether it merges ([How it works](#how-it-works)); a rank that does not
@@ -358,7 +362,9 @@ Why these choices (measured on MI355X):
 
 - A signal atomic behind an SDMA copy costs the copy engine about 6 us; a 4-byte
   copy costs nothing at 16 rows or more a chunk. So dispatch chunks end with a
-  ready word, and the first ones are small so that GEMM1 starts early.
+  ready word, and the first ones are small so that GEMM1 starts early. GEMM1
+  reads a tile's rows a few us after their word (no wrong row in 5.76 M checked
+  calls); holding each word back behind the next chunk would cost up to 5.6%.
 - An expert's rows fill whole 128-row GEMM1 tiles and one partly filled tail.
   A tail runs only 32, 64 or 96 rows of MFMAs, and where many experts have at
   most 16 rows too many, those rows run inside the tile before them (V4.1
@@ -436,8 +442,7 @@ per-layout buckets); a rank with `T = 0` runs bucket 1. The settings of each
   `RuntimeError`); at most 256 CUs.
 - The constructor raises `ValueError` for an argument outside the ranges in
   [Constructor](#constructor), an unsupported explicit `small=` or
-  `shared_inter=`, `shared_inter` with `m_max` above the small capacity, and
-  ranks that disagree. It raises `RuntimeError` for a communicator with no
+  `shared_inter=`, and ranks that disagree. It raises `RuntimeError` for a communicator with no
   SDMA queues (build mori with `BUILD_CCO_SDMA=ON` and set
   `MORI_ENABLE_SDMA=1`) or a small-path window that does not fit the VMM.
 - A call raises `ValueError` for a wrong dtype, shape, device or contiguity,
