@@ -307,7 +307,7 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
   `bf16(f32(row) * f32(weight))`, as aiter's `combine_wire="bf16"`.
 - Merged rows: with BF16 rows on DeepSeek V4.1 Flash, V4 Pro and MiniMax M3,
   in calls whose `max_tokens` (else `m_max`) is at least 513 on 4 ranks, and
-  896, 704 and 640 on 8 ranks, the row of a token's highest expert on another
+  513, 704 and 640 on 8 ranks, the row of a token's highest expert on another
   rank returns as
   `bf16(f32(row) + f32(row_0) + f32(row_1))`, where `row_0` and `row_1` are
   its rows of the next lower experts on that rank (up to two, in expert
@@ -404,7 +404,7 @@ Why these choices (measured on MI355X):
 - From T 4096 the return keeps each link busy from its first put to its last
   landing: the bytes of the return, not their order, set its tail.
 - Routed-only calls of up to 1024 to 1280 tokens with FP8 rows (2048 on V4.1
-  Flash EP8) and 512 to 895 with BF16 rows (`_G2_TAIL` in `op.py`) end GEMM2
+  Flash EP8) and 512 to 639 with BF16 rows (`_G2_TAIL` in `op.py`) end GEMM2
   differently: its last three rounds of items claim the next one at their
   epilogue, and the last round runs its full row tiles first. With the shared
   expert, its tiles fill that tail instead, and the change made the call
@@ -429,7 +429,7 @@ Why these choices (measured on MI355X):
   gain is the sums done while the rest lands. With FP8 rows the calls took
   0.2-2.5% less at T 1024-8192 on V4.1 Flash, 0-1.5% on V4 Pro and 0-1.9% on
   MiniMax M3, and about the same at T 513. With BF16 rows they took 1.6-3.1%
-  less at T 513-8192 on V4.1 Flash EP8, 0.4-2.6% at T 1024-8192 on V4 Pro and
+  less at T 513-8192 on V4.1 Flash EP8, 1.4-3.2% at T 1024-8192 on V4 Pro and
   MiniMax M3 EP8, and 1.1-3.2% at T 1024-8192 on V4.1 Flash and MiniMax M3 EP4.
 - A copy that has landed says nothing certain about the last writes of the
   copies just ahead of it on its queue. So a progress word counts only the

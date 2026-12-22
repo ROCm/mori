@@ -165,7 +165,7 @@ _RET_MERGE_FROM: dict[tuple, tuple] = {
     (True, 4, 96, 5120, 2304, 6): (513,),  # V4.1 Flash EP4
     (True, 4, 96, 7168, 3072, 6): (513,),  # V4 Pro EP4
     (True, 4, 32, 6144, 3072, 4): (513,),  # MiniMax M3 EP4
-    (True, 8, 48, 5120, 2304, 6): (896,),  # V4.1 Flash EP8
+    (True, 8, 48, 5120, 2304, 6): (513,),  # V4.1 Flash EP8
     (True, 8, 48, 7168, 3072, 6): (704,),  # V4 Pro EP8
     (True, 8, 16, 6144, 3072, 4): (640,),  # MiniMax M3 EP8
     (False, 4, 96, 5120, 2304, 6): (1025, 28, 11500),  # V4.1 Flash EP4
@@ -344,7 +344,7 @@ _SH_LAYOUT_NAMES = ", ".join(
         ("DeepSeek V4 Pro EP4", _scfg.LAYOUT_V4P4),
     )
 )
-#: the fixed per-call cost bits every build takes (the constructor lists them)
+#: the fixed per-call cost bits every build takes: all of the constructor's list but 256 and 512
 _FX = 7423
 
 
@@ -411,7 +411,7 @@ _RULE_DEFAULT: dict[tuple, int] = {
 #: hidden, inter, topk), in big-path calls without the shared expert
 _G2_TAIL: dict[tuple, tuple] = {
     (False, 8, 48, 5120, 2304, 6): (0, 2048),  # V4.1 Flash EP8
-    (True, 8, 48, 5120, 2304, 6): (0, 895),  # V4.1 Flash EP8
+    (True, 8, 48, 5120, 2304, 6): (0, 512),  # V4.1 Flash EP8
     (False, 8, 48, 7168, 3072, 6): (257, 1280),  # V4 Pro EP8
     (True, 8, 48, 7168, 3072, 6): (257, 512),  # V4 Pro EP8
     (False, 8, 16, 6144, 3072, 4): (8, 1151),  # MiniMax M3 EP8
@@ -724,15 +724,14 @@ class MegaMoeOp:
         self.mem = self.win = self.dev_comm = None
         self._builds: dict[tuple, _Build] = {}
         self._load16 = 12  # sixteenths of max_tokens a lighter rank's build is chosen for
-        # fixed per-call cost bits (_FX): 1 = the layout's acquire by one wave a block, 2 = its final
-        # release only by the blocks that wrote, 4 = no_plan prepare for T <= 256, 8 = one layout-done atomic,
-        # 16 = two-level combine done count, 32 = one combine acquire a workgroup, 64 = the scheduler starts at
-        # the layout's first rendezvous, 128 = GEMM1 tiles published at once (T <= 256), 256 = single-block
-        # prepare (T <= 64), 512 = no_plan publish in one remote-store round, 1024 = the prepare's peer addresses by
-        # arithmetic and its publish's reads before its remote stores, 2048 = the prepare's reservation from its
-        # hist atomic, per-pass LDS token lists and sorted 16-byte route staging (not with 256; off where the
-        # lists do not fit the GEMM1 LDS pool), 4096 = the layout's flag poll and acquire by wave 0 (one barrier),
-        # no acquire at its count rendezvous
+        # fixed per-call cost bits (_FX): 1 = the layout's acquire by one wave a block, 2 = its final release only by
+        # the blocks that wrote, 4 = no_plan prepare for T <= 256, 8 = one layout-done atomic, 16 = two-level combine
+        # done count, 32 = one combine acquire a workgroup, 64 = the scheduler starts at the layout's first
+        # rendezvous, 128 = GEMM1 tiles published at once (T <= 256), 256 = single-block prepare (T <= 64; off), 512 =
+        # no_plan publish in one remote-store round (off), 1024 = the prepare's peer addresses by arithmetic and its
+        # publish's reads before its remote stores, 2048 = the prepare's reservation from its hist atomic, per-pass
+        # LDS token lists and sorted 16-byte route staging (not with 256; off where the lists do not fit the GEMM1 LDS
+        # pool), 4096 = the layout's flag poll and acquire by wave 0 (one barrier), no acquire at its count rendezvous
         self._fx = _FX
         self._nt, self._nt_t = _NT, _NT_TOKENS
         (self._g1_tn, self._g1_tn_t), (self._g1_sh, self._g1_sh_t) = _G1_TN, _G1_SH
