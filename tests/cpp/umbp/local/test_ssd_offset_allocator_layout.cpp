@@ -106,6 +106,14 @@ uint64_t BytesOnDisk(const std::string& dir) {
   return total;
 }
 
+size_t SegmentFilesIn(const std::string& dir) {
+  size_t n = 0;
+  for (const auto& e : fs::directory_iterator(dir)) {
+    n += e.path().filename().string().rfind("segment_", 0) == 0 ? 1 : 0;
+  }
+  return n;
+}
+
 bool ReadsBack(TierBackend& tier, const std::string& key, const std::vector<char>& want) {
   std::vector<char> out(want.size(), 0);
   return tier.ReadIntoPtr(key, reinterpret_cast<uintptr_t>(out.data()), out.size()) && out == want;
@@ -1165,10 +1173,40 @@ TEST_F(OffsetAllocatorLayout, HoldFromBeforeClearDoesNotUnpinAfterIt) {
   EXPECT_TRUE(tier->Write("c", vc.data(), vc.size()));
 }
 
+// Each layout removes the files of the other at startup, so a restart on the
+// same directory with the other layout has the whole share of the drive.
+TEST_F(OffsetAllocatorLayout, EachLayoutRemovesTheFilesOfTheOther) {
+  const std::string dir = Dir("back_to_segments");
+  {
+    auto tier = MakeTier(dir, 4 * kRecord);
+  }
+  ASSERT_TRUE(fs::exists(dir + "/offset_allocator.dat"));
+  UMBPSsdConfig seg_cfg = OffsetAllocatorConfig(dir, 4 * kRecord);
+  seg_cfg.layout_mode = UMBPSsdLayoutMode::SegmentedLog;
+  seg_cfg.segment_size_bytes = 2 * kRecord;
+  const auto v = ValueFor(1);
+  {
+    SSDTier seg(dir, 4 * kRecord, seg_cfg);
+    EXPECT_FALSE(fs::exists(dir + "/offset_allocator.dat"));
+    for (int i = 0; i < 3; ++i) {  // two segment files
+      const auto w = ValueFor(i);
+      ASSERT_TRUE(seg.Write(Key(i), w.data(), w.size()));
+    }
+    EXPECT_TRUE(ReadsBack(seg, Key(2), ValueFor(2)));
+  }
+  ASSERT_GE(SegmentFilesIn(dir), 2u);
+  auto tier = MakeTier(dir, 4 * kRecord);
+  EXPECT_EQ(SegmentFilesIn(dir), 0u) << "segment files stayed";
+  EXPECT_FALSE(tier->Exists(Key(2)));
+  ASSERT_TRUE(tier->Write("a", v.data(), v.size()));
+  EXPECT_TRUE(ReadsBack(*tier, "a", v));
+}
+
 TEST_F(OffsetAllocatorLayout, RestartStartsEmpty) {
   const std::string dir = Dir("restart");
   const auto v = ValueFor(1);
-  // Segment-layout records left in the directory are not loaded either.
+  // Segment-layout records left in the directory are not loaded, and their
+  // files are removed.
   {
     UMBPSsdConfig seg_cfg = OffsetAllocatorConfig(dir, 4 * kRecord);
     seg_cfg.layout_mode = UMBPSsdLayoutMode::SegmentedLog;
@@ -1178,6 +1216,7 @@ TEST_F(OffsetAllocatorLayout, RestartStartsEmpty) {
   {
     auto tier = MakeTier(dir, 4 * kRecord);
     EXPECT_FALSE(tier->Exists("from_segment"));
+    EXPECT_EQ(SegmentFilesIn(dir), 0u) << "segment files stayed";
     ASSERT_TRUE(tier->Write("a", v.data(), v.size()));
     EXPECT_TRUE(tier->Exists("a"));
   }

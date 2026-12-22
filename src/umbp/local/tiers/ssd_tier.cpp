@@ -140,6 +140,22 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
     return;
   }
 
+  // A data file left by the offset_allocator layout holds this drive's whole
+  // share, so new segments could find no room.  That layout discards the file
+  // contents at each start, so nothing in it is usable.  Remove it.
+  if (const std::string stale = dir_ + "/offset_allocator.dat"; fs::exists(stale)) {
+    std::error_code ec;
+    if (fs::remove(stale, ec)) {
+      MORI_UMBP_WARN("[SSDTier] {}: removed {}, the data file of the offset_allocator layout", dir_,
+                     stale);
+    } else {
+      MORI_UMBP_ERROR(
+          "[SSDTier] {}: cannot remove {}, the data file of the offset_allocator "
+          "layout: {}; it still holds disk",
+          dir_, stale, ec.message());
+    }
+  }
+
   std::vector<segment::Meta> doomed;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -292,14 +308,27 @@ void SSDTier::OpenOffsetAllocatorFileLocked() {
         "[SSDTier] {}: offset_allocator layout starts empty; discarding the contents of {}", dir_,
         path);
   }
-  size_t old_segments = 0;
+  // Segment files left by the segment layout hold disk that the data file needs,
+  // and this layout cannot read them.  Remove them, as the segment layout removes
+  // this layout's data file.
+  size_t old_segments = 0, removed = 0;
   for (const auto& e : fs::directory_iterator(dir_)) {
-    if (e.path().filename().string().rfind("segment_", 0) == 0) ++old_segments;
+    const std::string name = e.path().filename().string();
+    if (name.rfind("segment_", 0) != 0 || name.size() <= 12 ||
+        name.compare(name.size() - 4, 4, ".log") != 0) {
+      continue;
+    }
+    std::error_code ec;
+    if (fs::remove(e.path(), ec)) {
+      ++removed;
+    } else {
+      ++old_segments;
+      MORI_UMBP_ERROR("[SSDTier] {}: cannot remove {}, a file of the segment layout: {}", dir_,
+                      e.path().string(), ec.message());
+    }
   }
-  if (old_segments > 0) {
-    MORI_UMBP_WARN(
-        "[SSDTier] {}: ignoring {} segment files of the segment layout; they still hold disk", dir_,
-        old_segments);
+  if (removed > 0) {
+    MORI_UMBP_WARN("[SSDTier] {}: removed {} segment files of the segment layout", dir_, removed);
   }
 
   const auto fail = [&](const char* what) {
