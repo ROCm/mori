@@ -1817,7 +1817,6 @@ def main():
                 ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
                     enable_timing=True
                 )
-                k = 0
                 flush_buf = (
                     torch.empty(args.flush_mb << 20, dtype=torch.uint8, device="cuda")
                     if args.flush_mb > 0
@@ -1825,12 +1824,11 @@ def main():
                 )
 
                 def replay(arm, n):
-                    nonlocal k
+                    # every arm sees the same input sets (their routings differ with zipf)
                     ts = []
                     g = graphs[arm.name]
-                    for _ in range(n):
+                    for k in range(n):
                         s = sets[k % N_SETS]
-                        k += 1
                         sx.copy_(s[0]), sw.copy_(s[1]), sids.copy_(s[2])
                         if arm.prep is not None:
                             arm.prep(sx)
