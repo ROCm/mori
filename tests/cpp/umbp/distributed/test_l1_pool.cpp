@@ -2224,6 +2224,12 @@ TEST(L1StoreOptionsTest, TheWritePathsAreReadAsBeforeFromEveryOldValue) {
   EXPECT_EQ(options.ahead, 0.5);
   EXPECT_TRUE(options.write_at_eviction);
   EXPECT_TRUE(options.write_at_publish);
+  // Main's adaptive policy still starts with publish writes without a fallback.
+  options = OptionsFromEnv("adaptive", "0", "0");
+  EXPECT_TRUE(options.adaptive);
+  EXPECT_FALSE(options.write_at_publish);
+  EXPECT_FALSE(options.write_at_eviction);
+  EXPECT_TRUE(options.Writes());
 }
 
 TEST(L1StoreOptionsTest, OffLeavesNoWritePathOnWhateverTheOtherVariablesSay) {
@@ -2286,6 +2292,10 @@ TEST(L1StoreOptionsTest, TheStartupLineSaysWhatIsWrittenAndWhenNothingIs) {
       "at once";
   EXPECT_EQ(DescribeBackingStoreWrites(OptionsFromEnv("off", "1", "1")), never);
   EXPECT_EQ(DescribeBackingStoreWrites(OptionsFromEnv("ahead", "0", "0")), never);
+  EXPECT_EQ(
+      DescribeBackingStoreWrites(OptionsFromEnv("adaptive", "0", "0")),
+      "publish and retain loaded copies until pressure (UMBP_L1_DRAM_WRITE=adaptive); "
+      "a key's last L1 copy is written only ahead of its eviction, over 4 store calls at once");
 }
 
 // The two ways to have pools that never write: the switch, here over

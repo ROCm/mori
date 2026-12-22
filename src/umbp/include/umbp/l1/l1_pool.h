@@ -279,7 +279,7 @@ struct BackingStoreOptions {
 // What a server is started with. UMBP_L1_DRAM_WRITE=off leaves no write path
 // on (`Writes()` is false), whatever the other variables say.
 // From UMBP_L1_DRAM_AHEAD, UMBP_L1_DRAM_WRITE_AT_EVICTION, UMBP_L1_DRAM_THREADS,
-// UMBP_L1_DRAM_WRITE (`ahead`, the default, `publish`, or `adaptive`),
+// UMBP_L1_DRAM_WRITE (`ahead`, the default, `publish`, `adaptive`, or `off`),
 // UMBP_L1_STORE_EVICT_HELD (default 1), UMBP_L1_DRAM_LOAD_REMOVE,
 // UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS, UMBP_L1_PEER_LAST_COPY and
 // UMBP_L1_PEER_LAST_COPY_TTL_MS.
