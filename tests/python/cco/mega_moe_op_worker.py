@@ -161,7 +161,8 @@ UNEVEN = (256, 1, 0, 17, 3, 0, 128, 5)
 #: single-workgroup layout, GEMM2 item, streamed weights): rank r runs SPREAD[r]
 SPREAD = (2048, 700, 300, 0, 4096, 17, 1024, 129)
 #: ``case_edges``: calls without the plan (at most 256 tokens) on every rank but one, which has EDGE_BIG
-EDGE_SMALL, EDGE_BIG = (64, 17, 1, 0, 256, 64, 5, 48), 1024
+#: (``max_tokens``: at most 256 * 4 / 3, where the lighter ranks still take the build of at most 256)
+EDGE_SMALL, EDGE_BIG = (64, 17, 1, 0, 256, 64, 5, 48), 320
 #: ``case_edges``: the largest pass and just below it (at top-16: 128 inv slots a combine block, and fewer)
 EDGE_FULL = (4096, 4095, 4096, 0, 3585, 4096, 512, 4033)
 #: ``--case keys``: the layouts with schedule tables, by ranks, and the instances ``(m_max, small)``: without and with
@@ -655,7 +656,7 @@ def case_edges(op, model, world):
         words.zero_()
         torch.cuda.synchronize()
         dist.barrier()
-        out = op(x, wts, ids).clone()
+        out = op(x, wts, ids, max_tokens=EDGE_BIG).clone()
         torch.cuda.synchronize()
         dist.barrier()
         wrong = {}  # {source: experts whose word is not its run's chunks}
@@ -674,7 +675,8 @@ def case_edges(op, model, world):
     x, ids, wts = model.inputs(rank, op.max_tok, 910)
     op(x, wts, ids)
     x, ids, wts = model.inputs(rank, ts[rank], 911)
-    r = _verify(op, model, op(x, wts, ids).clone(), ts, 911)
+    out = op(x, wts, ids, max_tokens=EDGE_BIG).clone()
+    r = _verify(op, model, out, ts, 911)
     res["stale"] = {"ok": r[0], "checks": [ts[rank], *r[1:]]}
     res["full"] = case_skew(op, model, world, list(EDGE_FULL[:world]))
     return res

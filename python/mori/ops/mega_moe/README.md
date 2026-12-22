@@ -298,24 +298,25 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
 - Rounding points, as in aiter's `MegaMoEV2` with `quant="a8w4"`: the input
   token to 1x32 MX fp8 before dispatch, the activation output to 1x32 MX fp8,
   and each weighted expert row before the return. The combine sums a token's
-  rows in f32 in top-k slot order and writes bf16.
+  rows in f32 in top-k slot order and writes bf16 (with FP8 rows, those the CUs
+  stored past the send buffer come after the token's other rows).
 - Big path, `act="silu"`: GEMM1's SiLU is `g * v_rcp_f32(1 + exp2(-g log2 e))`
   (1 ulp) in place of the IEEE division, so some fp8 roundings differ from
   aiter's. The small path keeps aiter's activation, and `situv2` is aiter's on
   both paths.
 - `comb_rows="bf16"` (default): each row returns as
   `bf16(f32(row) * f32(weight))`, as aiter's `combine_wire="bf16"`.
-- Merged rows: with BF16 rows on DeepSeek V4.1 Flash, V4 Pro and MiniMax M3,
-  in calls whose `max_tokens` (else `m_max`) is at least 513 on 4 ranks, and
-  513, 704 and 640 on 8 ranks, the row of a token's highest expert on another
+- Merged rows: with BF16 rows on DeepSeek V4.1 Flash, V4 Pro, MiniMax M3 and
+  Kimi K3, in calls whose `max_tokens` (else `m_max`) is at least 513 (V4 Pro
+  EP8: 704, MiniMax M3 EP8: 640), the row of a token's highest expert on another
   rank returns as
   `bf16(f32(row) + f32(row_0) + f32(row_1))`, where `row_0` and `row_1` are
   its rows of the next lower experts on that rank (up to two, in expert
-  order), which do not return. A token with a repeated expert id merges
-  nothing.
+  order), which do not return; its rows of still lower experts there return by
+  themselves. A token with a repeated expert id merges nothing.
 - Merged rows with `comb_rows="fp8"`, with `max_tokens` (a pass's) of up to
-  16384 and at least 1025 on 4 ranks, and 2049 (V4.1 Flash) and 1152 (MiniMax
-  M3) on 8: such a row returns as
+  16384 and at least 1025 on 4 ranks, and 2049 (V4.1 Flash), 1152 (MiniMax M3)
+  and 513 (Kimi K3) on 8: such a row returns as
   `fp8(f32(bf16(row)) + f32(bf16(row_0)) + f32(bf16(row_1)))`, 1x32 MX fp8
   rounded once from the sum. Each rank decides on the GPU, call by call,
   whether it merges ([How it works](#how-it-works)); a rank that does not
@@ -405,7 +406,7 @@ Why these choices (measured on MI355X):
   less).
 - From T 4096 the return keeps each link busy from its first put to its last
   landing: the bytes of the return, not their order, set its tail.
-- Routed-only calls of up to 768 to 1280 tokens with FP8 rows (2048 on V4.1
+- Routed-only calls of up to 512 to 1280 tokens with FP8 rows (2048 on V4.1
   Flash EP8) and 256 to 639 with BF16 rows (`_G2_TAIL` in `op.py`; not on
   DeepSeek V4 EP4) end GEMM2 differently: its last three rounds of items claim the next one at their
   epilogue, and the last round runs its full row tiles first. With the shared
@@ -422,8 +423,8 @@ Why these choices (measured on MI355X):
   many tokens. So a rank merges only if its busiest link carries much: the
   rows it returns to one other rank, behind its own dispatch to it, are at
   least 28 (V4.1 Flash), 36 (V4 Pro) or 30 (MiniMax M3) 64ths of the rows it
-  passes on 4 ranks (even calls: 25, 25 and 27), and 18 (V4.1 Flash) and 22
-  (MiniMax M3) on 8 (even calls: 16), or, on V4.1 Flash EP4, it passes as many
+  passes on 4 ranks (even calls: 25, 25 and 27), and 18 (V4.1 Flash, Kimi K3)
+  and 22 (MiniMax M3) on 8 (even calls: 16), or, on V4.1 Flash EP4, it passes as many
   rows as in an even call of 11500 tokens. The links of a rank that skewed
   routing makes hot carry equal shares, so it does not merge by this rule.
 - A token's rows come from up to 6 ranks, and almost every token has one in

@@ -79,12 +79,12 @@ The layer rounds in three places, as aiter's `MegaMoEV2` with `quant="a8w4"`:
 - the activation output, to 1x32 MX fp8;
 - each expert's weighted output, before the return: bf16 by default
   (`bf16(f32(row) * f32(weight))`, aiter's `combine_wire="bf16"`), or 1x32
-  MX fp8 with `comb_rows="fp8"`. On DeepSeek V4 and MiniMax M3, a token's rows
-  from the experts of one other rank (up to three) return as one row, their
-  f32 sum rounded once more: with BF16 rows in big-path calls from 513 to 704
-  tokens a rank on (by layout), with fp8 rows, on 4 ranks and on V4.1 Flash and
-  MiniMax M3 at 8, from a rank whose busiest link carries well more than an
-  even share.
+  MX fp8 with `comb_rows="fp8"`. On DeepSeek V4, MiniMax M3 and Kimi K3, a
+  token's rows from the experts of one other rank (up to three) return as one
+  row, their f32 sum rounded once more: with BF16 rows in big-path calls from
+  513 to 704 tokens a rank on (by layout), with fp8 rows, on 4 ranks and on V4.1
+  Flash, MiniMax M3 and Kimi K3 at 8, from a rank whose busiest link carries
+  well more than an even share.
 
 On the big path, `act="silu"` computes `silu(g)` as `g * v_rcp_f32(1 + exp2(-g log2 e))`
 (1 ulp) instead of an IEEE division, so some fp8 roundings differ from aiter's.

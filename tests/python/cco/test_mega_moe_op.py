@@ -213,11 +213,15 @@ def test_96_experts_per_rank():
 
 
 @requires_world
-def test_merged_rows_of_uneven_calls_and_repeated_ids():
-    """V4 Pro on 8 ranks with merged BF16 rows and a repeated expert id in every third token: an uneven call against
-    the reference, and an even one bit for bit by the README's rule, by which those tokens merge nothing (the
-    reference's tolerance is wider than what a merge of BF16 rows changes)."""
-    recs = _run_cases("--case", "merged", "--net", "v4pro")
+@pytest.mark.parametrize(
+    "net", ["v4pro", pytest.param("k3", marks=pytest.mark.ci_full)]
+)
+def test_merged_rows_of_uneven_calls_and_repeated_ids(net):
+    """V4 Pro and Kimi K3 (up to 16 rows of a token on one rank) on 8 ranks with merged BF16 rows and a repeated
+    expert id in every third token: an uneven call against the reference, and an even one bit for bit by the README's
+    rule, by which those tokens merge nothing (the reference's tolerance is wider than what a merge of BF16 rows
+    changes)."""
+    recs = _run_cases("--case", "merged", "--net", net)
     for key in ("merged", "merge_rule"):
         bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
         assert not bad, (key, bad)

@@ -168,11 +168,13 @@ _RET_MERGE_FROM: dict[tuple, tuple] = {
     (True, 8, 48, 5120, 2304, 6): (513,),  # V4.1 Flash EP8
     (True, 8, 48, 7168, 3072, 6): (704,),  # V4 Pro EP8
     (True, 8, 16, 6144, 3072, 4): (640,),  # MiniMax M3 EP8
+    (True, 8, 112, 3584, 3072, 16): (513,),  # Kimi K3 EP8
     (False, 4, 96, 5120, 2304, 6): (1025, 28, 11500),  # V4.1 Flash EP4
     (False, 4, 96, 7168, 3072, 6): (1025, 36, 0),  # V4 Pro EP4
     (False, 4, 32, 6144, 3072, 4): (1025, 30, 0),  # MiniMax M3 EP4
     (False, 8, 48, 5120, 2304, 6): (2049, 18, 0),  # V4.1 Flash EP8
     (False, 8, 16, 6144, 3072, 4): (1152, 22, 0, 1),  # MiniMax M3 EP8
+    (False, 8, 112, 3584, 3072, 16): (513, 18, 0),  # Kimi K3 EP8
 }
 #: merged return rows: deferred rows a final row takes at most (J)
 _RET_MERGE_J = 2
@@ -418,7 +420,7 @@ _G2_TAIL: dict[tuple, tuple] = {
     (True, 8, 16, 6144, 3072, 4): (8, 639),  # MiniMax M3 EP8
     (False, 4, 32, 6144, 3072, 4): (257, 1024),  # MiniMax M3 EP4
     (True, 4, 32, 6144, 3072, 4): (257, 512),  # MiniMax M3 EP4
-    (False, 8, 112, 3584, 3072, 16): (0, 768),  # Kimi K3 EP8
+    (False, 8, 112, 3584, 3072, 16): (0, 512),  # Kimi K3 EP8
     (True, 8, 112, 3584, 3072, 16): (0, 256),  # Kimi K3 EP8
 }
 

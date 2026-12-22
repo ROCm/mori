@@ -101,7 +101,7 @@ from ._vendor.dispatch import (
     _wave_inclusive_scan_i32,
     _wave_reduce_max_i32,
 )
-from .dispatch import MRG_LOW, MRG_SH
+from .dispatch import MRG_LOW, MRG_SH, MRG_TOK_MAX
 from .lever2 import l2_add, l2_poll
 from .lever2 import off_done as l2_off_done
 from .lever2 import off_head as l2_off_head
@@ -1075,7 +1075,7 @@ def compile_gemm2_8wave_sdma(
     after any wait (at the epilogue, as ``tail``'s late items), so no claimed ticket waits behind a waiting item.
     With fp8 rows (``w2_a``; ``mrg8_*``) a returned row with members is fp8_1x32(f32(bf16(own)) + f32(bf16(member 0))
     + ...); rows without one and rows of a rank that drops the marks (``dispatch.layout_phase``) take the plain fp8
-    epilogue. A deferred row leaves as bf16 only, in two places of S (from their first 256-byte line on); a final
+    epilogue. A deferred row leaves as bf16 only, in two places of S (from their first ``MRG_AL``-byte line on); a final
     row's own bf16 copy stays in LDS (the main loop's buffers, free in the epilogue), so it is stored once, by pass B.
     A deferred row's inv entry is ``INV_MERGED``: the early combine does not wait for it. ``mrg_pro`` (fp8 rows): a rank
     that merges nothing in a call claims its tickets at the prologue in that call.
@@ -1109,8 +1109,12 @@ def compile_gemm2_8wave_sdma(
     assert PW == 0 or (PW % RP == 0 and PW >= RET_PROG_ROWS)
     assert PW == 0 or layout.send_rows >= RP * NW * RET_PROG_LAG  # no word below 0
     MRG_J, PF_DEFB, PF_LINK = tuple(int(v) for v in mrg) or (0, 0, 0)
-    if MRG_J and not ((B16 or WA) and not tail and 1 <= MRG_J <= 7 and topk <= 7):
-        raise ValueError("mrg: J in 1..7, topk <= 7, with b16_rows or w2_a, not tail")
+    if MRG_J and not ((B16 or WA) and not tail and 1 <= MRG_J <= 7):
+        raise ValueError("mrg: J in 1..7, with b16_rows or w2_a, not tail")
+    if MRG_J and topk * min(max_tok, MRG_TOK_MAX) > MRG_LOW:
+        raise ValueError(
+            f"mrg: a layout cell's count holds {MRG_LOW} returned rows, topk={topk} with {max_tok} tokens"
+        )
     if MRG_J and chunk_tiles * (N // BLOCK_N) > 63:
         raise ValueError(
             "mrg: a chunk's completion bits (chunk_tiles * N // block_n) must fit 63"
@@ -1122,12 +1126,13 @@ def compile_gemm2_8wave_sdma(
     MRG_L = BLOCK_N // 8
     MRG_R = 512 // MRG_L
     MRG_G = max(1, (24 if B16 else MRG8_LOADS) // (MRG_J + 1)) if MRG_J else 0
-    # fp8 rows: a grouped row's bf16 copy is staged in two places of S, from a 256-byte line on
+    # fp8 rows: a grouped row's bf16 copy is staged in two places of S, from an MRG_AL-byte line on
     MRG8 = int(bool(MRG_J and not B16))
     MRG_W = 2 if MRG8 else 1
     # ``mrg_pro``: a call that merges nothing claims its tickets at the prologue, as a build without mrg
     MG_PRO = int(bool(MRG8 and l2_state and mrg_pro))
-    assert not MRG8 or 2 * layout.row_bytes >= 2 * N + 255
+    MRG_AL = 256 if 2 * layout.row_bytes >= 2 * N + 255 else 128  # 128: N 3584
+    assert not MRG8 or 2 * layout.row_bytes >= 2 * N + MRG_AL - 1
     assert (
         not MRG8 or chunk_tiles * (N // BLOCK_N) < CDONE_STRIDE * 4
     )  # E_lkt: slot offset + bit
@@ -2478,8 +2483,8 @@ def compile_gemm2_8wave_sdma(
                         lds_addr(lds.E_sto),
                         row,
                         dfr.select(
-                            (orow * fx.Int32(row_bytes) + fx.Int32(255))
-                            & fx.Int32(-256),
+                            (orow * fx.Int32(row_bytes) + fx.Int32(MRG_AL - 1))
+                            & fx.Int32(-MRG_AL),
                             pfin.select(fx.Int32(-2), fx.Int32(-1)),
                         ),
                     )
@@ -2733,8 +2738,8 @@ def compile_gemm2_8wave_sdma(
                             lds_addr(lds.E_lnk),
                             at,
                             has[j].select(
-                                (l_row[j] * fx.Int32(row_bytes) + fx.Int32(255))
-                                & fx.Int32(-256),
+                                (l_row[j] * fx.Int32(row_bytes) + fx.Int32(MRG_AL - 1))
+                                & fx.Int32(-MRG_AL),
                                 fx.Int32(send_nbytes),
                             ),
                         )

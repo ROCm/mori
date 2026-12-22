@@ -87,7 +87,8 @@ PHASES_VER = 23
 #: merged return rows: deferred rows a token's final row takes at most (the link table's rows a token)
 MRG_J_MAX = 3
 #: merged return rows: a layout cell's count holds its returned rows in the low bits, its deferred rows from this bit on: up
-#: to 1 << 17 - 1 and 1 << 14 rows, so a merging call has at most ``MRG_TOK_MAX`` tokens a rank and topk 7
+#: to 1 << 17 - 1 and 1 << 14 rows, so a merging call has at most ``MRG_TOK_MAX`` tokens a rank, and topk times a pass's
+#: tokens fits the low bits
 MRG_SH = 17
 MRG_LOW, MRG_TOK_MAX = (1 << MRG_SH) - 1, 1 << 14
 
