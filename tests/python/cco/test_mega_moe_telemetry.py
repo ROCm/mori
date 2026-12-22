@@ -645,7 +645,7 @@ def test_arena_phys_cnt_ring_alignment():
     """Verify Arena reserves a 128B-aligned 4-slot symmetric ring buffer for global phys counts."""
     from mori.ops.mega_moe.dispatch import Arena
 
-    a = Arena(npes=8, cap=2048, hidden=5120, experts_per_rank=48, topk=6)
+    a = Arena(npes=8, cap=2048, hidden=5120, experts_per_rank=48, topk=6, chunk_rows=128)
     assert a.phys_cnt_stride % 128 == 0
     assert a.phys_cnt_stride >= a.experts_per_rank * 4
     assert a.off_phys_cnt % 128 == 0
