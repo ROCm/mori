@@ -83,7 +83,18 @@ PREP_SLOTS = 10
 #: Bump when ``layout_phase`` / ``prepare_phase`` (or anything else a kernel calls through a
 #: module-level helper) changes: FlyDSL's cache key sees the kernel's own source and closure
 #: scalars, not the source of the helpers it calls, so this goes into the kernel names.
-PHASES_VER = 18
+PHASES_VER = 19
+
+
+def _row_scan_i32(value):
+    """Inclusive sum over a wave's 64 lanes from DPP row moves alone (no lane masks for LLVM to keep)."""
+    zero = fx.Int32(0).ir_value()
+    # row_shr 1, 2, 4, 8, then lane 15 into rows 1 and 3, then lane 31 into rows 2 and 3
+    steps = [(0x110 + s, 0xF) for s in (1, 2, 4, 8)] + [(0x142, 0xA), (0x143, 0xC)]
+    for ctrl, rows in steps:
+        dpp = rocdl.update_dpp(T.i32, zero, value.ir_value(), ctrl, rows, 0xF, False)
+        value = value + fx.Int32(dpp)
+    return value
 
 
 def lds_only_barrier():
@@ -1063,7 +1074,7 @@ def make_prepare_phase(
                 h = fx.Int32(0)
                 if e < fx.Int32(epr):
                     h = hist[g]
-                incl = _wave_inclusive_scan_i32(h, lane) + run
+                incl = _row_scan_i32(h) + run
                 if e < fx.Int32(epr):
                     at_b = lds_base + fx.Int64(g) * fx.Int64(4)
                     if const_expr(LISTS):
