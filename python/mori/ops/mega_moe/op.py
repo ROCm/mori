@@ -100,18 +100,37 @@ _G1_EARLY_B16_EP8 = (96, 4096)
 #: early GEMM2 spans by (bf16 rows, ranks, experts a rank, hidden, inter, topk): (from, to tokens, workgroups of 256,
 #: sixteenths of GEMM1 they run first), on 128-row GEMM1 tiles; a listed layout keys its early builds on max_tokens
 _G1_EARLY_SPANS: dict[tuple, tuple] = {
-    (False, 4, 96, 5120, 2304, 6): ((1024, 3072, 128, 8),),  # V4.1 Flash EP4
-    (True, 4, 96, 5120, 2304, 6): ((768, 2047, 128, 8),),
-    (False, 4, 96, 7168, 3072, 6): ((1792, 4096, 128, 8),),  # V4 Pro EP4
-    (True, 4, 96, 7168, 3072, 6): ((1152, 2047, 128, 8),),
-    (True, 8, 48, 5120, 2304, 6): (),  # V4.1 Flash EP8: _G1_EARLY_B16_EP8 by max_tokens
-    (True, 8, 48, 7168, 3072, 6): (),  # V4 Pro EP8
+    (False, 4, 96, 5120, 2304, 6): (
+        (1024, 2624, 128, 8),
+        (2625, 3327, 128, 10),
+        (3328, 3839, 128, 8),
+    ),  # V4.1 Flash EP4
+    (True, 4, 96, 5120, 2304, 6): (
+        (1280, 1663, 128, 10),
+        (1664, 3583, 128, 8),
+    ),  # V4.1 Flash EP4
+    (False, 4, 96, 7168, 3072, 6): (
+        (1408, 1823, 128, 10),
+        (1824, 2495, 128, 8),
+        (2496, 3583, 160, 12),
+        (3584, 1 << 15, 128, 8),
+    ),  # V4 Pro EP4
+    (True, 4, 96, 7168, 3072, 6): (
+        (1600, 3712, 128, 8),
+        (3713, 1 << 15, 160, 10),
+    ),  # V4 Pro EP4
+    (False, 4, 32, 6144, 3072, 4): (
+        (1057, 3583, 128, 10),
+        (3584, 1 << 15, 128, 8),
+    ),  # MiniMax M3 EP4
+    (True, 4, 32, 6144, 3072, 4): ((1184, 5119, 128, 8),),  # MiniMax M3 EP4
+    (True, 8, 48, 5120, 2304, 6): ((3584, 6143, 128, 8),),  # V4.1 Flash EP8
+    (True, 8, 48, 7168, 3072, 6): ((4096, 1 << 15, 128, 8),),  # V4 Pro EP8
+    (True, 8, 16, 6144, 3072, 4): (
+        (2560, 3583, 96, 8),
+        (3584, 1 << 15, 128, 8),
+    ),  # MiniMax M3 EP8
     (True, 8, 112, 3584, 3072, 16): ((768, 4096, 144, 11),),  # Kimi K3 EP8
-}
-#: layouts whose spans serve only the call's largest rank: a lighter rank above the value takes the rule by max_tokens
-_G1_SPAN_TOP = {
-    (False, 4, 96, 7168, 3072, 6): -1,  # V4 Pro EP4: every lighter rank
-    (False, 4, 96, 5120, 2304, 6): _CHUNK_ROWS,  # V4.1 Flash EP4: not an eager rank
 }
 #: rows of each run, at most, that quant pass 1 covers and the prepare puts itself (whole chunks)
 _EARLY_ROWS = 512
@@ -134,12 +153,12 @@ _RET_DUAL_FROM: dict[tuple, int] = {
 #: rows below it) in calls whose ``max_tokens`` (else ``m_max``) is at least these many tokens a rank, by (bf16 rows,
 #: ranks, experts a rank, hidden, inter, topk); such a call uses the build of max(T, the threshold) tokens
 _RET_MERGE_FROM: dict[tuple, int] = {
-    (True, 4, 96, 5120, 2304, 6): 1024,  # V4.1 Flash EP4
-    (True, 4, 96, 7168, 3072, 6): 1024,  # V4 Pro EP4
-    (True, 4, 32, 6144, 3072, 4): 1024,  # MiniMax M3 EP4
-    (True, 8, 48, 5120, 2304, 6): 1024,  # V4.1 Flash EP8
-    (True, 8, 48, 7168, 3072, 6): 1024,  # V4 Pro EP8
-    (True, 8, 16, 6144, 3072, 4): 1024,  # MiniMax M3 EP8
+    (True, 4, 96, 5120, 2304, 6): 513,  # V4.1 Flash EP4
+    (True, 4, 96, 7168, 3072, 6): 513,  # V4 Pro EP4
+    (True, 4, 32, 6144, 3072, 4): 513,  # MiniMax M3 EP4
+    (True, 8, 48, 5120, 2304, 6): 896,  # V4.1 Flash EP8
+    (True, 8, 48, 7168, 3072, 6): 704,  # V4 Pro EP8
+    (True, 8, 16, 6144, 3072, 4): 640,  # MiniMax M3 EP8
 }
 #: merged return rows: deferred rows a final row takes at most (J)
 _RET_MERGE_J = 2
@@ -152,16 +171,16 @@ _FP8_ROW_GROUP = 32
 #: ranges), by (bf16 rows, ranks, experts a rank, hidden, inter, topk)
 _PUB_CALL: dict[tuple, tuple] = {
     (False, 8, 48, 5120, 2304, 6): ((257, 1184),),  # V4.1 Flash EP8
-    (True, 8, 48, 5120, 2304, 6): ((513, 1184), (4096, 1 << 15)),
+    (True, 8, 48, 5120, 2304, 6): ((513, 1248), (3584, 1 << 15)),  # V4.1 Flash EP8
     (True, 8, 48, 7168, 3072, 6): ((4096, 1 << 15),),  # V4 Pro EP8
     (False, 8, 16, 6144, 3072, 4): ((465, 1408),),  # MiniMax M3 EP8
-    (True, 8, 16, 6144, 3072, 4): ((465, 1072), (4096, 1 << 15)),
-    (False, 4, 96, 5120, 2304, 6): ((1025, 8192),),  # V4.1 Flash EP4
-    (True, 4, 96, 5120, 2304, 6): ((2048, 2239),),
-    (False, 4, 96, 7168, 3072, 6): ((1793, 1 << 15),),  # V4 Pro EP4
-    (True, 4, 96, 7168, 3072, 6): ((1121, 1663), (2048, 3200)),
-    (False, 4, 32, 6144, 3072, 4): ((257, 1120), (2048, 1 << 15)),  # MiniMax M3 EP4
-    (True, 4, 32, 6144, 3072, 4): ((257, 512), (2048, 2623)),
+    (True, 8, 16, 6144, 3072, 4): ((465, 1408), (3584, 1 << 15)),  # MiniMax M3 EP8
+    (False, 4, 96, 5120, 2304, 6): ((1025, 1 << 15),),  # V4.1 Flash EP4
+    (True, 4, 96, 5120, 2304, 6): ((832, 1 << 15),),  # V4.1 Flash EP4
+    (False, 4, 96, 7168, 3072, 6): ((1408, 1 << 15),),  # V4 Pro EP4
+    (True, 4, 96, 7168, 3072, 6): ((832, 1 << 15),),  # V4 Pro EP4
+    (False, 4, 32, 6144, 3072, 4): ((257, 1 << 15),),  # MiniMax M3 EP4
+    (True, 4, 32, 6144, 3072, 4): ((928, 1 << 15),),  # MiniMax M3 EP4
 }
 #: the same with 64-row GEMM1 tiles (small capacities): in calls of ``_CHUNK_ROWS`` + 1 to these many tokens
 _PUB64_TO: dict[tuple, int] = {
@@ -182,23 +201,36 @@ _FOLD_CALL: dict[tuple, tuple] = {
         (2945, 3328),
         (3969, 4352),
     ),  # V4.1 Flash EP8
-    (True, 8, 48, 5120, 2304, 6): ((897, 1248), (1953, 2304)),
+    (True, 8, 48, 5120, 2304, 6): (
+        (897, 1248),
+        (1953, 2239),
+        (3009, 3263),
+    ),  # V4.1 Flash EP8
     (False, 8, 48, 7168, 3072, 6): (
         (929, 1280),
         (1905, 2303),
         (2945, 3200),
     ),  # V4 Pro EP8
-    (True, 8, 48, 7168, 3072, 6): ((929, 1280), (1889, 2303), (2945, 3264)),
+    (True, 8, 48, 7168, 3072, 6): (
+        (929, 1280),
+        (1889, 2303),
+        (2945, 3264),
+    ),  # V4 Pro EP8
     (True, 8, 16, 6144, 3072, 4): ((961, 1072),),  # MiniMax M3 EP8
     (False, 4, 96, 5120, 2304, 6): ((2081, 2624), (3905, 4672)),  # V4.1 Flash EP4
+    (True, 4, 96, 5120, 2304, 6): (
+        (1793, 1951),
+        (2145, 2495),
+        (4033, 4480),
+    ),  # V4.1 Flash EP4
     (False, 4, 96, 7168, 3072, 6): (
-        (1793, 2624),
+        (1824, 2624),
         (3713, 4672),
         (5889, 6656),
     ),  # V4 Pro EP4
-    (True, 4, 96, 7168, 3072, 6): ((2048, 2624),),
-    (False, 4, 32, 6144, 3072, 4): ((977, 1296),),  # MiniMax M3 EP4
-    (True, 4, 32, 6144, 3072, 4): ((977, 1296),),
+    (True, 4, 96, 7168, 3072, 6): ((1729, 2559),),  # V4 Pro EP4
+    (False, 4, 32, 6144, 3072, 4): ((945, 1056),),  # MiniMax M3 EP4
+    (True, 4, 32, 6144, 3072, 4): ((945, 1183),),  # MiniMax M3 EP4
     (True, 8, 112, 3584, 3072, 16): ((896, 1024),),  # Kimi K3 EP8
     (False, 8, 112, 3584, 3072, 16): ((896, 1024),),
 }
@@ -217,13 +249,13 @@ _SBM128_FROM = {
     (8, 48, 7168, 3072, 6): (512, 512),  # V4 Pro EP8
     (8, 48, 5120, 2304, 6): (512, 512),  # V4.1 Flash EP8
     (8, 16, 6144, 3072, 4): (1024, 1024),  # M3 EP8
-    (4, 96, 7168, 3072, 6): (1024, 1024),  # V4 Pro EP4
-    (4, 96, 5120, 2304, 6): (1024, 768),  # V4.1 Flash EP4
-    (4, 32, 6144, 3072, 4): (1024, 513),  # M3 EP4
+    (4, 96, 7168, 3072, 6): (1024, 832),  # V4 Pro EP4
+    (4, 96, 5120, 2304, 6): (1024, 832),  # V4.1 Flash EP4
+    (4, 32, 6144, 3072, 4): (1024, 928),  # M3 EP4
     (8, 112, 3584, 3072, 16): (352, 352),  # Kimi K3 EP8
 }
 #: calls of at most this many tokens on a rank build the layout in one workgroup (above it every worker does)
-_LAY1_MAX = 512
+_LAY1_MAX = 256
 #: W1 / W2 load cache modifiers (3 = nt | sc0) and the token range of the calls that stream them
 _NT, _NT_TOKENS = (3, 3), (4, 128)
 #: (GEMM1 tile_n, up to tokens) and (short rows of a 64-row tile, up to tokens)
@@ -286,10 +318,10 @@ _G2_WIDE_MIN_INTER = 3072
 #: bit 1's 128 x 512 calls by (bf16 rows, > 64 experts a rank): token ranges a rank (inclusive); with bf16 rows above
 #: 1024 every call merges its return rows (_RET_MERGE_FROM), faster with these items
 _RULE_G2_SPANS = {
-    (True, True): ((513, 1 << 15),),
-    (False, True): ((513, 1024), (2048, 4096)),
-    (True, False): ((1024, 8192),),
-    (False, False): ((513, 8192),),
+    (True, True): ((0, 1 << 15),),
+    (False, True): ((0, 1024), (2048, 4096)),
+    (True, False): ((0, 8192),),
+    (False, False): ((0, 8192),),
 }
 #: the rule bits by (bf16 rows, ranks, experts a rank, hidden, inter, topk); 0 elsewhere
 _RULE_DEFAULT: dict[tuple, int] = {
@@ -299,6 +331,8 @@ _RULE_DEFAULT: dict[tuple, int] = {
         ((4, 96, 5120, 2304, 6), 3),  # V4.1 Flash EP4
         ((4, 96, 7168, 3072, 6), 3),  # V4 Pro EP4
         ((8, 48, 5120, 2304, 6), 3),  # V4.1 Flash EP8
+        ((8, 16, 6144, 3072, 4), 2),  # MiniMax M3 EP8
+        ((4, 32, 6144, 3072, 4), 2),  # MiniMax M3 EP4
         ((8, 48, 7168, 3072, 6), 2),  # V4 Pro EP8 (bit 1 changes nothing there)
         ((8, 112, 3584, 3072, 16), 3),  # Kimi K3 EP8
     )
@@ -308,11 +342,14 @@ _RULE_DEFAULT: dict[tuple, int] = {
 #: GEMM2's ``tail`` in calls of these tokens (inclusive) with 128 x 512 items, by (bf16 rows, ranks, experts a rank,
 #: hidden, inter, topk), in big-path calls without the shared expert
 _G2_TAIL: dict[tuple, tuple] = {
-    (False, 8, 48, 5120, 2304, 6): (513, 2048),  # V4.1 Flash EP8
-    (True, 8, 48, 5120, 2304, 6): (1024, 1024),  # V4.1 Flash EP8
-    (False, 8, 48, 7168, 3072, 6): (768, 1024),  # V4 Pro EP8
-    (False, 8, 16, 6144, 3072, 4): (1024, 1024),  # MiniMax M3 EP8
-    (False, 4, 32, 6144, 3072, 4): (513, 1024),  # MiniMax M3 EP4
+    (False, 8, 48, 5120, 2304, 6): (1, 2048),  # V4.1 Flash EP8
+    (True, 8, 48, 5120, 2304, 6): (1, 895),  # V4.1 Flash EP8
+    (False, 8, 48, 7168, 3072, 6): (257, 1280),  # V4 Pro EP8
+    (True, 8, 48, 7168, 3072, 6): (257, 512),  # V4 Pro EP8
+    (False, 8, 16, 6144, 3072, 4): (8, 1151),  # MiniMax M3 EP8
+    (True, 8, 16, 6144, 3072, 4): (8, 639),  # MiniMax M3 EP8
+    (False, 4, 32, 6144, 3072, 4): (257, 1024),  # MiniMax M3 EP4
+    (True, 4, 32, 6144, 3072, 4): (257, 512),  # MiniMax M3 EP4
 }
 
 
@@ -653,7 +690,6 @@ class MegaMoeOp:
         # early GEMM2 spans of this layout (_G1_EARLY_SPANS); a listed layout keys its early builds on max_tokens
         lk = (self._b16, world, epr, hidden, inter, topk)
         self._g1_mt, self._g1_spans = lk in _G1_EARLY_SPANS, _G1_EARLY_SPANS.get(lk, ())
-        self._g1_top = _G1_SPAN_TOP.get(lk)
         self._rule = _RULE_DEFAULT.get((self._b16, world, epr, hidden, inter, topk), 0)
         self._g2_tail = _G2_TAIL.get((self._b16, world, epr, hidden, inter, topk), (1, 0))
         self._lay1_max = _LAY1_MAX
@@ -974,8 +1010,8 @@ class MegaMoeOp:
         nt = self._nt if self._nt_t[0] <= tokens <= self._nt_t[1] else (0, 0)
         if self._rule & 2 and tokens >= self._nt_t[0] and not any(nt):
             # rule bit 2: weights streamed while an expert averages at most 3/4 of a GEMM1 M tile (read once)
-            rows4 = 4 * tokens * self.topk * self.world_size
-            nt = self._nt if rows4 <= 3 * self._sort_block_m(tokens) * self.experts else nt
+            rows = 32 * tokens * self.topk * self.world_size
+            nt = self._nt if rows <= 27 * self._sort_block_m(tokens) * self.experts else nt
         tn = self._g1_tn if tokens <= self._g1_tn_t else 0
         sh = self._g1_sh if tokens <= self._g1_sh_t and self._sort_block_m(tokens) == 64 else 0
         return (*nt, tn, sh)
@@ -1079,10 +1115,10 @@ class MegaMoeOp:
     def _early_for(self, tokens: int, te: int, frac_ok: bool) -> tuple:
         """(early workgroups, sixteenths of GEMM1 they run first) of a call of ``tokens`` whose early key is ``te``.
         A span needs the 128-row GEMM1 build with ``epi_t0`` (``frac_ok``); without it the rule by ``tokens``.
-        With ``_G1_SPAN_TOP`` a rank below ``te`` and above the layout's value takes the rule by ``te``."""
+        On 4 ranks a rank below ``te`` takes the rule by ``te`` instead (from ``_g1_early_min``): less GEMM1 work."""
         for a, b, k, f in self._g1_spans:
             if a <= te <= b:
-                if self._g1_top is not None and self._g1_top < tokens < te:
+                if self.world_size == 4 and tokens < te and te >= self._g1_early_min:
                     break
                 if frac_ok:
                     return k * self.num_cu // 256, f
