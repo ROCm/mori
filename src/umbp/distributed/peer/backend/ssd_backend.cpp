@@ -732,6 +732,8 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
           // The reader keeps the hold until its DMA returns, so the range
           // cannot go to another key meanwhile (SSDTier::LocateRecord).
           results[i].hold = loc->hold;
+          // A GDS read is a use of the key: refresh the LRU as for a staged hit.
+          staged_hits.push_back(keys[i]);
           continue;
         }
       }
@@ -843,9 +845,9 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
       }
     }
   }
-  // A read from staging is a use of the key like a read from the drive.
-  // Without this, a key that is read only from staging gets old in the LRU and
-  // eviction can take it.  After mutex_: Touch takes the PeerSsdManager lock.
+  // A read from staging or through GDS is a use of the key like a read from
+  // the drive.  Without this, a key that is read only that way gets old in the
+  // LRU and eviction can take it.  After mutex_: Touch takes the PeerSsdManager lock.
   if (!staged_hits.empty()) ssd_->Touch(staged_hits);
   if (reads.empty() && joined.empty()) return results;
 

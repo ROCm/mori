@@ -953,6 +953,73 @@ TEST_F(SsdBackendTest, AReadFromStagingRenewsTheKeysEvictionOrder) {
   EXPECT_EQ(offers[2].key, "a");
 }
 
+// Hands out a file ref with a handle, as GdsEngine does, without a GPU.
+class FakeGdsRegistrar final : public MemoryRegistrar {
+ public:
+  TransferRef RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
+                             int device) override {
+    return TransferRef::HostBytes(base, size, loc, device);
+  }
+  void Deregister(const TransferRef&) override {}
+  TransferRef RegisterFile(int fd, uint64_t offset, uint64_t size) override {
+    return TransferRef::File(fd, offset, size, &handle_);
+  }
+
+ private:
+  int handle_ = 0;
+};
+
+// The offset_allocator layout evicts by this backend's LRU and gives a freed
+// range to the next record.  So a GDS read must refresh the LRU like any read,
+// and the reader must hold the record until its DMA returns: a late read must
+// not see the bytes of a key written after the grace.
+TEST_F(SsdBackendTest, AGdsReadRenewsTheOrderAndHoldsTheRecord) {
+  struct GdsEnvGuard {
+    GdsEnvGuard() { ::setenv("UMBP_ENABLE_GDS", "1", /*overwrite=*/1); }
+    ~GdsEnvGuard() { ::unsetenv("UMBP_ENABLE_GDS"); }
+  } gds_env_guard;
+  constexpr uint64_t kRecord = 8 * 1024;  // a 4 KiB value's record
+  FakeGdsRegistrar registrar;
+  SsdBackend::Config cfg;
+  cfg.page_size = kPageSize;
+  cfg.staging_pages = 8;
+  cfg.read_lease_ttl = std::chrono::milliseconds{1};  // the grace of a freed range
+  cfg.ssd.enabled = true;
+  cfg.ssd.ssd.enabled = true;
+  cfg.ssd.ssd.storage_dir = dir_.string();
+  cfg.ssd.ssd.capacity_bytes = 3 * kRecord;
+  cfg.ssd.ssd.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
+  cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+  cfg.ssd.ssd.direct_io = true;
+  SsdBackend ssd(std::move(cfg));
+  ASSERT_TRUE(ssd.Init(&registrar));
+  ASSERT_TRUE(Put(&ssd, "a", Payload(4096, 1)));
+  ASSERT_TRUE(Put(&ssd, "b", Payload(4096, 2)));
+  ASSERT_TRUE(Put(&ssd, "c", Payload(4096, 3)));
+
+  auto resolved = ssd.BatchResolve({"a"}, /*include_descs=*/false, /*allow_file_refs=*/true,
+                                   ResolveReader::kLocal);
+  ASSERT_EQ(resolved.size(), 1u);
+  ASSERT_TRUE(resolved[0].found);
+  if (!resolved[0].file_ref.IsFile()) GTEST_SKIP() << "no O_DIRECT in TMPDIR, so no GDS branch";
+  EXPECT_NE(resolved[0].hold, nullptr);
+
+  const auto offers = ssd.EvictionCandidates(10);
+  ASSERT_EQ(offers.size(), 3u);
+  EXPECT_EQ(offers[0].key, "b");
+  EXPECT_EQ(offers[2].key, "a") << "the GDS read did not refresh the LRU";
+
+  // The read is late: "a" goes and the grace ends, but the range stays "a"'s.
+  ASSERT_EQ(ssd.Evict({"a"}).size(), 1u);
+  std::this_thread::sleep_for(std::chrono::milliseconds{20});
+  EXPECT_FALSE(Put(&ssd, "d", Payload(4096, 4))) << "a held range went to another key";
+  resolved.clear();  // the DMA returns
+  ssd.Capacity();    // the tier unpins the range, which then waits out the grace
+  std::this_thread::sleep_for(std::chrono::milliseconds{20});
+  EXPECT_TRUE(Put(&ssd, "d", Payload(4096, 4)));
+  ssd.Shutdown();
+}
+
 // With UMBP_LOOKUP_LEASE_MS=0 a lookup leaves SSD's order alone too.
 TEST_F(SsdBackendTest, PoolLookupLeavesTheOrderAloneWithTheLeaseOff) {
   SsdBackend* ssd = Start();
@@ -1285,6 +1352,115 @@ TEST(SsdBackendGds, ResolvePublishesFileRefAndReadsIntoDeviceMemory) {
   std::vector<char> got(payload.size(), 0);
   ASSERT_EQ(hipSuccess, hipMemcpy(got.data(), dbuf, payload.size(), hipMemcpyDeviceToHost));
   EXPECT_EQ(payload, got);
+
+  (void)hipFree(dbuf);
+  backend.Shutdown();
+  fs::remove_all(dir);
+}
+
+// offset_allocator layout, real GdsEngine and GPU.  A GDS read of "a" refreshes
+// the LRU.  Then "a" is evicted, the grace ends and another key is written, all
+// before the read's DMA starts.  The DMA must still see "a"'s bytes: the reader's
+// hold keeps the range from the new key.
+TEST(SsdBackendGds, ALateGdsReadOfAnEvictedRecordSeesItsOwnBytes) {
+  struct GdsEnvGuard {
+    GdsEnvGuard() { ::setenv("UMBP_ENABLE_GDS", "1", /*overwrite=*/1); }
+    ~GdsEnvGuard() { ::unsetenv("UMBP_ENABLE_GDS"); }
+  } gds_env_guard;
+  int ndev = 0;
+  if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) GTEST_SKIP() << "no HIP device";
+
+  const auto dir = fs::temp_directory_path() / ("umbp_ssd_gds_late_" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  CompositeTransferEngine composite;
+  composite.AddEngine(std::make_unique<LocalCopyEngine>());
+  composite.AddEngine(std::make_unique<HbmCopyEngine>());
+  composite.AddEngine(std::make_unique<GdsEngine>());
+
+  constexpr size_t kValue = 4096;  // its record: 4 KiB prefix + 4 KiB value
+  constexpr uint64_t kRecord = 2 * kValue;
+  SsdBackend::Config cfg;
+  cfg.page_size = kPageSize;
+  cfg.staging_pages = 8;
+  cfg.read_lease_ttl = std::chrono::milliseconds{1};  // the grace of a freed range
+  cfg.ssd.enabled = true;
+  cfg.ssd.ssd.enabled = true;
+  cfg.ssd.ssd.storage_dir = dir.string();
+  cfg.ssd.ssd.capacity_bytes = 3 * kRecord;
+  cfg.ssd.ssd.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
+  cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+  cfg.ssd.ssd.direct_io = true;
+  SsdBackend backend(std::move(cfg));
+  ASSERT_TRUE(backend.Init(&composite));
+
+  auto payload = [](char seed) {
+    std::vector<char> v(kValue);
+    std::iota(v.begin(), v.end(), seed);
+    return v;
+  };
+  auto put = [&](const std::string& key, const std::vector<char>& v) {
+    auto alloc = backend.BatchAllocate({AllocateRequest{key, v.size()}});
+    if (alloc.size() != 1 || alloc[0].outcome != AllocateOutcome::kSuccessAllocated) return false;
+    TransferItem in;
+    in.src = TransferRef::HostBytes(const_cast<char*>(v.data()), v.size());
+    in.dst = backend.BufferRef(alloc[0].pages[0].buffer_index);
+    in.dst_offset = static_cast<uint64_t>(alloc[0].pages[0].page_index) * kPageSize;
+    in.size = v.size();
+    if (!composite.Transfer({in}, nullptr)) return false;
+    auto commit = backend.BatchCommit({CommitRequest{alloc[0].slot_id, key}});
+    return commit.size() == 1 && commit[0].success;
+  };
+  void* dbuf = nullptr;
+  ASSERT_EQ(hipSuccess, hipMalloc(&dbuf, kValue));
+  auto dma = [&](const ResolvedEntry& entry) {
+    EXPECT_EQ(hipSuccess, hipMemset(dbuf, 0, kValue));
+    TransferItem out;
+    out.src = entry.file_ref;
+    out.dst = TransferRef::HostBytes(dbuf, kValue, mori::io::MemoryLocationType::GPU, 0);
+    out.size = entry.size;
+    std::vector<size_t> failed;
+    EXPECT_TRUE(composite.Transfer({out}, &failed));
+    EXPECT_TRUE(failed.empty());
+    std::vector<char> got(kValue, 0);
+    EXPECT_EQ(hipSuccess, hipMemcpy(got.data(), dbuf, kValue, hipMemcpyDeviceToHost));
+    return got;
+  };
+  const auto va = payload(1), vb = payload(2), vc = payload(3), vd = payload(4);
+  ASSERT_TRUE(put("a", va));
+  ASSERT_TRUE(put("b", vb));
+  ASSERT_TRUE(put("c", vc));
+
+  auto resolved = backend.BatchResolve({"a"}, /*include_descs=*/false, /*allow_file_refs=*/true,
+                                       ResolveReader::kLocal);
+  ASSERT_EQ(1u, resolved.size());
+  ASSERT_TRUE(resolved[0].found);
+  if (!resolved[0].file_ref.IsFile()) {
+    (void)hipFree(dbuf);
+    backend.Shutdown();
+    fs::remove_all(dir);
+    GTEST_SKIP() << "GDS branch inactive (filesystem rejects O_DIRECT?)";
+  }
+  const auto offers = backend.EvictionCandidates(10);
+  ASSERT_EQ(3u, offers.size());
+  EXPECT_EQ("b", offers[0].key);
+  EXPECT_EQ("a", offers[2].key) << "the GDS read did not refresh the LRU";
+
+  ASSERT_EQ(1u, backend.Evict({"a"}).size());
+  std::this_thread::sleep_for(std::chrono::milliseconds{20});  // the grace ends
+  const bool d_stored = put("d", vd);
+  EXPECT_FALSE(d_stored) << "the held range went to another key";
+  EXPECT_EQ(va, dma(resolved[0])) << (d_stored ? "the late read saw the bytes of \"d\""
+                                               : "the late read saw wrong bytes");
+
+  resolved.clear();    // the DMA returned
+  backend.Capacity();  // the tier unpins the range, which then waits out the grace
+  std::this_thread::sleep_for(std::chrono::milliseconds{20});
+  if (!d_stored) EXPECT_TRUE(put("d", vd));
+  auto rd = backend.BatchResolve({"d"}, false, true, ResolveReader::kLocal);
+  ASSERT_EQ(1u, rd.size());
+  ASSERT_TRUE(rd[0].found && rd[0].file_ref.IsFile());
+  EXPECT_EQ(vd, dma(rd[0]));
+  rd.clear();
 
   (void)hipFree(dbuf);
   backend.Shutdown();
