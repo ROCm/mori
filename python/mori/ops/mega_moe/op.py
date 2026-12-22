@@ -228,6 +228,12 @@ _RULE_DEFAULT: dict[tuple, int] = {
 }
 
 
+#: GEMM2's ``tail`` in the calls with 128 x 512 items, by (bf16 rows, ranks, experts a rank, hidden, inter, topk)
+_G2_TAIL = {
+    (False, 8, 48, 5120, 2304, 6),  # V4.1 Flash EP8
+}
+
+
 def _g2_default(inter: int) -> tuple:
     """``()`` (256 x 256 items) below ``_G2_WIDE_MIN_INTER``, else (block_m, block_n, epi_lr, half_k, tmin, tmax) of the
     128 x 512 items with one-pass row scales and half items, in every call."""
@@ -562,6 +568,7 @@ class MegaMoeOp:
         self._g1_mt, self._g1_spans = lk in _G1_EARLY_SPANS, _G1_EARLY_SPANS.get(lk, ())
         self._g1_top = _G1_SPAN_TOP.get(lk)
         self._rule = _RULE_DEFAULT.get((self._b16, world, epr, hidden, inter, topk), 0)
+        self._g2_tail = (self._b16, world, epr, hidden, inter, topk) in _G2_TAIL
         self._lay1_max = _LAY1_MAX
         self._ret_dual_from = _RET_DUAL_FROM.get((self._b16, world, epr, hidden, inter, topk), 1 << 30)
         self._g2_lay1 = True  # whether a call with the rule's 128 x 512 items may build its layout in one workgroup
@@ -983,6 +990,7 @@ class MegaMoeOp:
         if lay1:
             kw["lay1"] = True
         info1, _ = self._gemm1_args(x, ids, wts, w, kw)
+        tail = self._g2_tail and g2 != _G2_DEFAULT and g2hk == 3
         g2k = _gemm2.compile_gemm2_8wave_sdma(
             K=self.inter, N=self.hidden, experts=self.epr, topk=self.topk, npes=self.world_size,
             max_tok=self.max_tok, recv_cap=self.world_size * self.max_tok, SBM=sbm, rank=self.rank,
@@ -992,6 +1000,7 @@ class MegaMoeOp:
             pad_skip=pad_skip, a_skip=True, l2_state=self.l2_state.data_ptr(),
             l2_bmx=self.l2_bmx, w2_cm=small[1],
             **({} if g2 == _G2_DEFAULT else dict(block_m=g2bm, block_n=g2bn, epi_lr=g2lr, half_k=g2hk)),
+            **(dict(tail=True) if tail else {}),
             **(dict(b16_rows=True) if self._b16 else {}),
         )
         info2 = _gemm2.BUILT[id(g2k)]
@@ -1005,7 +1014,7 @@ class MegaMoeOp:
             + (f"_khm{kw['khm']}" if kw.get("khm") else "") + ("_et0" if kw.get("epi_t0") else "") + ("_el" if kw.get("epi_lean") else "")
             + ("_dma" if kw.get("kpipe") == 2 else "") + ("_fd16" if fold else "")
             + (f"_ldf{self._comb_ldf}" if self._comb_ldf else "")
-            + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}")
+            + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}{'t' if tail else ''}")
             + (f"_ew{early}" if early else "") + (f"f{efrac}" if efrac else "") + ("_rcp" if self.act == "silu" else "")
             + ("_cb16" if self._b16 else "")
             + ("_r2" if dual else "") + ("_cl" if ldc else "") + self._disp_tag,

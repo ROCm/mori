@@ -122,7 +122,9 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 14
+G2_VER = 16
+#: ``tail``: an item claims its next ticket in its epilogue from this many rounds of tickets before the last one
+G2_LATE_ROUNDS = 3
 #: trace stamps per workgroup (int64) and items stamped per workgroup; item k's epilogue steps at
 #: [G2_TR_EPI + 8 k + j] (j: entry, row descriptors + S guard, quant 0, stores 0, quant 1, stores 1,
 #: vmcnt(0) + barrier, atomics)
@@ -975,6 +977,7 @@ def compile_gemm2_8wave_sdma(
     block_n: int = BLOCK_N,
     epi_lr: int = 0,
     half_k: int = 0,
+    tail: bool = False,
     b16_rows: bool = False,
     w2_a: bool = True,
 ):
@@ -986,6 +989,8 @@ def compile_gemm2_8wave_sdma(
     1 = a row tile whose valid rows all lie in its first LDS half (n_valid <= 64: the 64-row sort grid) runs a half
     item (the K loop of the first half only, its epilogue); 3 = also an expert's last row tile whose row 64 is a
     padding entry of the sorted source map (plan-free builds, any sort grid). Bit-identical output.
+    ``tail`` (``half_k`` 3, lever 2): the last ``G2_LATE_ROUNDS`` rounds of tickets claim the next one at the
+    epilogue instead of the prologue, and the last round's row tiles run full ones first, half items last.
 
     ``layout``: the ``mega_moe_gemm2_with_sdma.ArenaLayout`` of the cco window; ``chunk_tiles``: sort
     tiles per completion counter (a chunk); ``ret_pkt_rows``: rows of every return packet; ``ret_dual``: packets
@@ -1110,6 +1115,13 @@ def compile_gemm2_8wave_sdma(
         raise ValueError("half_k: 1 or 3, with 128x512 items only")
     if G2_HK == 3 and not plan_free:
         raise ValueError("half_k=3: plan-free builds only")
+    G2_TAIL = int(bool(tail))
+    if G2_TAIL and (G2_HK != 3 or not L2_STATE or L2_NOWAIT or experts > 64):
+        raise ValueError("tail: half_k=3 lever-2 builds of at most 64 experts")
+    # ``tail``: the row tiles of one round of tickets (the LDS table's sixth row) and the late-claim tickets
+    TQ = -(-(grid_ctas - 1) // (N // BLOCK_N))
+    assert not G2_TAIL or TQ <= 64
+    LATE_T = G2_LATE_ROUNDS * (grid_ctas - 1)
     # trace builds: the comm WG's chunk records (block 0's stamps, ``G2_TR_CHUNK``) and, with ``land_addr``, the
     # landing time of every R row this rank receives (one int64 per row, polled by the comm WG's spare wave).
     # ``hold_us`` (delay-injection control): WG 1's second item held that long.
@@ -1122,7 +1134,8 @@ def compile_gemm2_8wave_sdma(
     # per-expert LDS rows: one word an expert (65-128 experts: lane l holds experts l and 64 + l)
     TW = table_width(experts)
     WIDE = TW > 64
-    epi_bytes = E_STAGE + 128 * 8 + 3 * 256 * 4 + (5 if G2_HK == 3 else 4) * TW * 4
+    TAB_ROWS = (5 if G2_HK == 3 else 4) + G2_TAIL
+    epi_bytes = E_STAGE + 128 * 8 + 3 * 256 * 4 + TAB_ROWS * TW * 4
     assert 4 * (a_lds_size + b_lds_size) + epi_bytes + pf_bytes <= LDS_LIMIT_BYTES
     if plan_free:
         # WG 0 keeps one start-of-expert array per wave in a main-loop buffer it never uses.
@@ -1137,7 +1150,7 @@ def compile_gemm2_8wave_sdma(
         f"{'_hl' if HOLD_LAST else ''}{'_ps' if PAD_SKIP else ''}{'_as' if A_SKIP else ''}"
         f"{f'_w2c{W2_CM}' if W2_CM else ''}"
         f"{'' if (BLOCK_M, BLOCK_N) == (256, 256) else f'_sh{BLOCK_M}x{BLOCK_N}v{G2_SHAPE_VER}'}"
-        f"{f'_elr{G2_EPI_LR}' if G2_EPI_LR else ''}{f'_hk{G2_HK}' if G2_HK else ''}"
+        f"{f'_elr{G2_EPI_LR}' if G2_EPI_LR else ''}{f'_hk{G2_HK}' if G2_HK else ''}{'_tl' if G2_TAIL else ''}"
         f"{'_cb16' if B16 else ''}{'' if WA or B16 else '_nwa'}"
         f"_rp{RP}{'d' if RDUAL else ''}"
     )
@@ -1161,8 +1174,8 @@ def compile_gemm2_8wave_sdma(
         E_src: fx.Array[fx.Float8E4M3FN, 256 * 4, 16]  # packed srcmap word per tile row
         E_wts: fx.Array[fx.Float8E4M3FN, 256 * 4, 16]  # routing weight per tile row
         E_tab: fx.Array[
-            fx.Float8E4M3FN, (5 if G2_HK == 3 else 4) * TW * 4, 16
-        ]  # the tile table (HK=3: + flags)
+            fx.Float8E4M3FN, TAB_ROWS * TW * 4, 16
+        ]  # the tile table (HK=3: + flags; tail: + the last round's row tiles)
         if plan_free:
             E_pf: fx.Array[fx.Float8E4M3FN, pf_bytes, 16]  # the section table
         if l2_state:
@@ -1553,12 +1566,16 @@ def compile_gemm2_8wave_sdma(
             g_nrm = seg0 + mem.select(gpad, fx.Int32(0)) + pfx_n + j - cum_n
             return (mem & (j < cum_n)).select(g_grp, g_nrm)
 
-        def next_ticket():
+        def next_ticket(late=None, at=0):
             """lever 2: thread 0 takes the next ticket before the item's first loads (the prologue's wait drains
             it); an opaque address keeps LLVM's atomic optimizer (a readfirstlane that waits at once) off.
+            ``tail``: an item with ``late`` set takes it at its epilogue (``at`` 1) instead.
             """
             nxt_ = fx.Int32(0)
-            if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+            go = fx.Int32(fx.thread_idx.x) == fx.Int32(0)
+            if const_expr(late is not None):
+                go = go & (late == fx.Int32(at))
+            if go:
                 nxt_ = fx.Int32(
                     comm_ops.atomic_add_agent(
                         fx.Int64(L2_STATE)
@@ -1569,9 +1586,12 @@ def compile_gemm2_8wave_sdma(
                 )
             return nxt_
 
-        def ticket_to_lds(tk, nxt_):
+        def ticket_to_lds(tk, nxt_, late=None, at=0):
             """lever 2: the next ticket to LDS after the prologue's first wait (not live through the main loop)."""
-            if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+            go = fx.Int32(fx.thread_idx.x) == fx.Int32(0)
+            if const_expr(late is not None):
+                go = go & (late == fx.Int32(at))
+            if go:
                 comm_ops.store_i32_lds(tk, nxt_)
 
         def row_base_early(row_base, n_valid):
@@ -1585,7 +1605,7 @@ def compile_gemm2_8wave_sdma(
                 ]
             )
 
-        def process_tile(block_m, block_n, tab_lds, tk=None):
+        def process_tile(block_m, block_n, tab_lds, tk=None, late=None):
             _, lane_id, wave_id, wave_m, wave_n = lane_ids()
             a_cur0, a_cur1 = lds.A_lds_cur_0, lds.A_lds_cur_1
             a_next0, a_next1 = lds.A_lds_next_0, lds.A_lds_next_1
@@ -1729,7 +1749,7 @@ def compile_gemm2_8wave_sdma(
                 return c
 
             if const_expr(tk is not None):
-                nxt_ = next_ticket()
+                nxt_ = next_ticket(late)
             sc_pf = scale_prefetch({}, 0)
             b_g2s.load(b_cur0, B0_gl_offset)
             a_g2s.load(a_cur0, A0_gl_offset)
@@ -1740,7 +1760,7 @@ def compile_gemm2_8wave_sdma(
                 rocdl.s_barrier()
             wait_barrier(N_LDS_STEPS_A + N_LDS_STEPS_B)
             if const_expr(tk is not None):
-                ticket_to_lds(tk, nxt_)
+                ticket_to_lds(tk, nxt_, late)
             b_g2s.load(b_next0, B0_gl_offset + B_K_STEP)
             a_g2s.load(a_next0, A0_gl_offset + BLOCK_K)
             b_g2s.load(b_next1, B1_gl_offset + B_K_STEP)
@@ -1870,9 +1890,10 @@ def compile_gemm2_8wave_sdma(
                 block_n,
                 mfma.idx,
                 trb_v,
+                claim=None if tk is None or late is None else (tk, late),
             )
 
-        def process_tile_half(block_m, block_n, tab_lds, tf, tk=None):
+        def process_tile_half(block_m, block_n, tab_lds, tf, tk=None, late=None):
             """``half_k``: the item of a row tile whose valid (HK=3: real) rows are all in
             its first LDS half (``tf`` = its ``tile_find``). Per K step: the three tiles' LDS reads, barrier, c00's
             MFMAs (barrier), the three tiles of step k + 2 into the buffers just read, a wait for step k + 1's tiles
@@ -1966,7 +1987,7 @@ def compile_gemm2_8wave_sdma(
             c01_frag = [mfma.zero_value] * N_ACCUMS
             mfma_call = mfma.call
             if const_expr(tk is not None):
-                nxt_ = next_ticket()
+                nxt_ = next_ticket(late)
             sc_pf = scale_prefetch({}, 0)
             b_g2s.load(b_cur0, B0_gl_offset)
             a_g2s.load(a_cur0, A0_gl_offset)
@@ -1978,7 +1999,7 @@ def compile_gemm2_8wave_sdma(
                 0
             )  # step 0's tiles (the lagging group's wait pairs with the leading group's next barrier)
             if const_expr(tk is not None):
-                ticket_to_lds(tk, nxt_)
+                ticket_to_lds(tk, nxt_, late)
             b_g2s.load(b_next0, B0_gl_offset + B_K_STEP)
             a_g2s.load(a_next0, A0_gl_offset + BLOCK_K)
             b_g2s.load(b_next1, B1_gl_offset + B_K_STEP)
@@ -2023,6 +2044,7 @@ def compile_gemm2_8wave_sdma(
                 mfma.idx,
                 trb_v,
                 half0_only=True,
+                claim=None if tk is None or late is None else (tk, late),
             )
 
         def hk_flags(values, tab_lds, lane_id):
@@ -2134,7 +2156,43 @@ def compile_gemm2_8wave_sdma(
             )
             return row_base, e, valid, half
 
-        def run_item(block_m, block_n, tab_lds, tk=None):
+        def tail_map(tab_lds, n_tiles, lane_id):
+            """``tail``: the table's sixth row = the last TQ row tiles (one round of tickets) in run order, full items'
+            row tiles first, then the half items' (an expert's last row tile, ``tile_find_hk``'s rule); lane j: the
+            row tile n_tiles - qn + j, its expert by a binary search of the cumulative tile counts.
+            """
+            p = lds_typed_ptr(tab_lds, T.i32)
+            qn = (n_tiles < fx.Int32(TQ)).select(n_tiles, fx.Int32(TQ))
+            j = n_tiles - qn + lane_id
+            lo, hi = fx.Int32(0), fx.Int32(experts)
+            for _ in range_constexpr(experts.bit_length()):
+                act = lo < hi
+                mid = (lo + hi) >> fx.Int32(1)
+                c = fx.Int32(p[fx.Int32(3 * 64) + act.select(mid, fx.Int32(0))])
+                lo = (act & (c <= j)).select(mid + fx.Int32(1), lo)
+                hi = (act & (c > j)).select(mid, hi)
+            e = (lo < fx.Int32(experts)).select(lo, fx.Int32(experts - 1))
+            seg_e, tiles_e, cum_e, flag_e = [
+                fx.Int32(p[fx.Int32(r * 64) + e]) for r in (1, 2, 3, 4)
+            ]
+            left = seg_e - (tiles_e - fx.Int32(1)) * fx.Int32(BLOCK_M)
+            half = (
+                (lane_id < qn)
+                & (cum_e == j + fx.Int32(1))
+                & ((left <= fx.Int32(LDS_BLOCK_M)) | (flag_e != fx.Int32(0)))
+            )
+            hv = half.select(fx.Int32(1), fx.Int32(0))
+            inc = _wave_inclusive_scan_i32(hv, lane_id)
+            nh = fx.Int32(
+                rocdl.readfirstlane(
+                    T.i32, fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(63 * 4), inc))
+                )
+            )
+            below = inc - hv
+            if lane_id < qn:
+                p[fx.Int32(5 * 64) + half.select(qn - nh + below, lane_id - below)] = j
+
+        def run_item(block_m, block_n, tab_lds, tk=None, late=None):
             """``half_k``: a row tile with no valid (HK=3: no real) row in its second LDS half takes the half item,
             else the full one (every wave of the workgroup finds the same)."""
             lane_o = opaque_i32(fx.thread_idx.x) % fx.Int32(64)
@@ -2150,9 +2208,11 @@ def compile_gemm2_8wave_sdma(
                 one = nv <= fx.Int32(LDS_BLOCK_M)
             kind = one.select(fx.Int32(1), fx.Int32(2))
             if kind == fx.Int32(1):
-                process_tile_half(block_m, block_n, tab_lds, (rb, e, nv), tk=tk)
+                process_tile_half(
+                    block_m, block_n, tab_lds, (rb, e, nv), tk=tk, late=late
+                )
             if kind == fx.Int32(2):
-                process_tile(block_m, block_n, tab_lds, tk=tk)
+                process_tile(block_m, block_n, tab_lds, tk=tk, late=late)
 
         def epi_stamp(j):
             """Trace: the clock at epilogue step ``j`` of item ``tr_box[0]`` (thread 0)."""
@@ -2171,7 +2231,15 @@ def compile_gemm2_8wave_sdma(
                     )
 
         def epilogue(
-            half0, half1, row_base, n_valid, block_n, mfma_idx, trb_v, half0_only=False
+            half0,
+            half1,
+            row_base,
+            n_valid,
+            block_n,
+            mfma_idx,
+            trb_v,
+            half0_only=False,
+            claim=None,
         ):
             epi_stamp(0)
             tid, lane_id, wave_id, wave_m, wave_n = lane_ids()
@@ -2230,6 +2298,10 @@ def compile_gemm2_8wave_sdma(
                     _spin_ge_from(done_a, done_v, consumed)
             lds_barrier()
             epi_stamp(1)
+            nxt_c = None
+            if const_expr(claim is not None):
+                # ``tail``: a late item's next ticket, in flight under the quant and the stores (publish drains it)
+                nxt_c = next_ticket(claim[1], 1)
 
             send = create_buffer_resource_from_addr(
                 fx.Int64(rocdl.readfirstlane(T.i64, fx.Int64(send_base).ir_value())),
@@ -2376,7 +2448,7 @@ def compile_gemm2_8wave_sdma(
                         epi_stamp(5)
                 else:
                     epi_half(1)
-            publish(row_base, n_valid)
+            publish(row_base, n_valid, claim, nxt_c)
 
         def b16_stage(
             frags, h_m, wave_m, wave_n, lane_id, mfma_idx, wts_lds, stage_lds
@@ -2599,10 +2671,12 @@ def compile_gemm2_8wave_sdma(
                     fx.Int32(INV_P2P),
                 )
 
-        def publish(row_base, n_valid):
+        def publish(row_base, n_valid, claim=None, nxt_c=None):
             """Every wave's rows have retired (written through); count each sort tile
             of the item once toward its chunk."""
             rocdl.s_waitcnt(vmcnt=0)
+            if const_expr(claim is not None):
+                ticket_to_lds(claim[0], nxt_c, claim[1], 1)
             fx.barrier()
             epi_stamp(6)
             if fx.thread_idx.x == fx.Int32(0):
@@ -3020,6 +3094,8 @@ def compile_gemm2_8wave_sdma(
             if const_expr(plan_free):
                 (pf_write2 if WIDE else pf_write)(ld)
             lds_barrier()
+            if const_expr(G2_TAIL):
+                tail_map(tab_lds, n_tiles, lane)
             if const_expr(plan_free):
                 pf_prefix()
                 lds_barrier()
@@ -3031,6 +3107,10 @@ def compile_gemm2_8wave_sdma(
                 # ticket and waits for its row tile, both through LDS
                 l2w = fx.Int64(fx.ptrtoint(lds.E_l2.ptr))
                 n_items = n_tiles * n_blocks
+                if const_expr(G2_TAIL):
+                    tq_base = n_tiles - (n_tiles < fx.Int32(TQ)).select(
+                        n_tiles, fx.Int32(TQ)
+                    )
                 if const_expr(
                     TRACE_ADDR
                 ):  # trace: the call's GEMM2 items on this rank (block 1's [G2_TR_W - 2])
@@ -3065,16 +3145,29 @@ def compile_gemm2_8wave_sdma(
                             # row tile t_ // n_blocks (row order), waited for on its ``done`` word (set by
                             # GEMM1 right after the counter's last add). No bound: giving up would compute on a row
                             # tile GEMM1 has not published (a long stall would return plausible wrong output)
-                            v_ = l2_poll(
-                                L2_STATE, fx.Int32(l2_off_done(L2_BMX)) + t_ // n_blocks
-                            )
+                            if const_expr(G2_TAIL):
+                                # ``tail``: the last round's row tiles in the table's order
+                                q_ = t_ // n_blocks - tq_base
+                                in_q = q_ >= fx.Int32(0)
+                                rt_ = in_q.select(
+                                    fx.Int32(
+                                        lds_typed_ptr(tab_lds, T.i32)[
+                                            fx.Int32(5 * 64)
+                                            + in_q.select(q_, fx.Int32(0))
+                                        ]
+                                    ),
+                                    t_ // n_blocks,
+                                )
+                            else:
+                                rt_ = t_ // n_blocks
+                            v_ = l2_poll(L2_STATE, fx.Int32(l2_off_done(L2_BMX)) + rt_)
                             while v_ < fx.Int32(1):
                                 rocdl.s_sleep(1)
                                 v_ = l2_poll(
                                     L2_STATE,
-                                    fx.Int32(l2_off_done(L2_BMX)) + t_ // n_blocks,
+                                    fx.Int32(l2_off_done(L2_BMX)) + rt_,
                                 )
-                            comm_ops.store_i32_lds(l2w + fx.Int64(4), t_ // n_blocks)
+                            comm_ops.store_i32_lds(l2w + fx.Int64(4), rt_)
                         # the next ticket: the item takes it under its prologue loads
                     fx.barrier()
                     bm_ = fx.Int32(comm_ops.load_i32_lds(l2w + fx.Int64(4)))
@@ -3103,7 +3196,13 @@ def compile_gemm2_8wave_sdma(
                                 kk_ == fx.Int32(1)
                             ):
                                 hold(HOLD_US)
-                    if const_expr(G2_HK):
+                    if const_expr(G2_TAIL):
+                        # the last G2_LATE_ROUNDS rounds claim at the epilogue
+                        late_ = (t_ >= n_items - fx.Int32(LATE_T)).select(
+                            fx.Int32(1), fx.Int32(0)
+                        )
+                        run_item(bm_, t_ % n_blocks, tab_lds, tk=l2w, late=late_)
+                    elif const_expr(G2_HK):
                         run_item(bm_, t_ % n_blocks, tab_lds, tk=l2w)
                     else:
                         process_tile(bm_, t_ % n_blocks, tab_lds, tk=l2w)
