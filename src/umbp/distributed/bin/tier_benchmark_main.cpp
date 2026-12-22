@@ -19,7 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include <algorithm>
 #include <atomic>
@@ -76,8 +75,6 @@ struct Options {
   std::string command;
   std::string trace_path;
   std::string policy_path;
-  // Parsed once by LoadPolicy; the clients lower it per node rather than
-  // reading and reparsing the file.
   std::optional<mori::umbp::BackendPolicyConfig> policy;
   // Largest object that can fit one SSD backend's contiguous staging arena.
   uint64_t max_ssd_staging_object_bytes = std::numeric_limits<uint64_t>::max();
@@ -506,9 +503,6 @@ void PrintSummary(const Options& options, const bench::WorkloadMetrics& metrics,
   const double ops_per_second = seconds == 0 ? 0 : metrics.total.succeeded / seconds;
   const double gib_per_second =
       seconds == 0 ? 0 : metrics.total.succeeded_bytes / static_cast<double>(1ULL << 30) / seconds;
-  // When a recorded trace supplies the workload, the generator's knobs kept
-  // their defaults and describe nothing; reporting them invents a shape the run
-  // never had. The topology is always reported from the pool itself below.
   const auto generated = [&](std::string_view value) {
     return options.trace_defines_workload ? Csv("") : Csv(value);
   };

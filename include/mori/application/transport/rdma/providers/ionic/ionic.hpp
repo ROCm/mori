@@ -127,6 +127,7 @@ class IonicQpContainer {
   ionic_dv_ctx dvctx;
   ibv_qp* qp{nullptr};
   void* gpu_db_page{nullptr};
+  bool dbPageLocked{false};
   uint64_t* db_page_u64{nullptr};
   uint64_t* gpu_db_page_u64{nullptr};
   uint64_t* gpu_db_ptr{nullptr};

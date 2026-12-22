@@ -3,17 +3,18 @@
 Built on [MORI #1045](https://github.com/ROCm/mori/pull/1045), with
 [ATOM #3828](https://github.com/ROCm/ATOM/pull/3828). The consumer imports the
 owner's FABRIC HBM and copies directly into its held KV slots. gRPC carries
-metadata; there is no staging buffer, lower tier, or persistent mapping cache.
+metadata. The peer copy uses no staging buffer or persistent mapping cache.
+An [optional backing store](multipart-fabric-dram.md) can restore missing blocks
+after the source pool detaches.
 Local sharing runs first; peers extend the prefix in windows of up to 128 keys.
 Each window selects one peer and is pinned, copied and released before the next
 window. Peer discovery stops at the first valid full-window hit. Fetch stops at
 an incomplete window, an unrecovered read/copy failure, or an unconfirmed release,
 returning the confirmed prefix unless completion is unknown.
 Probe-only Fetch counts the same windowed prefix without acquiring read pins.
-Limits are eight peers, 64 layout regions, and serialized mapping/copy operations.
-FABRIC pools have one part; an Attach with `num_parts > 1` is rejected before
-importing or replacing memory. The default IPC service supports multi-part pools.
-`UMBP_L1_PEER_SOURCE=0` disables both local pool sharing and cross-tray peer reads.
+Limits are eight peers, 4,096 layout regions, and 8,192 region entries per
+read window, with serialized mapping/copy operations. A 380-region layout
+therefore uses at most 21 keys per window.
 
 Probe-only Fetch saves one first-remote-window hint per destination pool. Fetch
 consumes it only when its current window fits the proved key prefix; AcquireRead
@@ -24,6 +25,10 @@ release or unknown copy completion never retries discovery or copying.
 Drained ReleaseRead itself can retry in the background as described below.
 Concurrent requests can replace
 the hint, reducing its hit rate without bypassing read validation.
+
+Multipart HBM pools and PP/DP layout reuse use the same peer protocol. See
+[multipart FABRIC pools](multipart-fabric-dram.md) for named PAGE regions,
+all-part Commit, and integrated DRAM fallback.
 
 ## Deployment
 
@@ -38,11 +43,12 @@ tenants because a descriptor holder controls its own mappings.
 
 GPU ordinals and visibility must match between each worker and its service.
 Install matching MORI Python and native packages on all workers and services
-(`NATIVE_L1_FABRIC_VERSION=2`); #1045 alone lacks the FABRIC helper APIs.
-Rebuild both clients and services after this main integration: Attach preserves
-main's `part` / `num_parts` wire fields and uses field 9 for `external_kind`.
-Python callers should pass `external_kind` and `timeout_ms` by keyword; the
-positional Attach and Commit arguments retain main's part indices.
+(`mori.umbp_l1.require_native_l1_support` tells whether the extension serves
+FABRIC; `NATIVE_L1_FABRIC_VERSION` is deprecated and not to be compared). Attach preserves main's
+`part` / `num_parts` fields 7 / 8 and `external_kind` field 9; Python Attach
+and Commit preserve main's positional part arguments. Pass `external_kind`
+and `timeout_ms` by keyword. Rebuild both clients and services together for
+multipart/named layouts; the earlier integration snapshots use different tags.
 The worker also requires the MORI-IO allocator and PyTorch MemPool support.
 Only arenas allocated through MORI-IO `FabricMalloc` / `make_fabric_mem_pool`
 are supported: one exportable allocation handle mapped at offset zero.

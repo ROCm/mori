@@ -64,15 +64,6 @@
 #define MORI_UMBP_METRIC_EXT_KV_MATCH_MATCHED_BLOCKS_TOTAL_HELP \
   "Total number of KV blocks matched across all MatchExternalKv calls"
 
-// --- Per-node live external KV block count (gauge) -------------------------
-// The full metric name is the prefix concatenated with the node_id.
-// The full help string is the prefix concatenated with the node_id.
-
-#define MORI_UMBP_METRIC_EXT_KV_LIVE_COUNT_PREFIX "mori_umbp_external_kv_live_count_"
-#define MORI_UMBP_METRIC_EXT_KV_LIVE_COUNT_HELP_PREFIX "Live external KV block count for node "
-#define MORI_UMBP_METRIC_EXT_KV_LIVE_COUNT "mori_umbp_external_kv_live_count"
-#define MORI_UMBP_METRIC_EXT_KV_LIVE_COUNT_HELP "Live external KV block count"
-
 // --- Per-client live KV key count (reported by clients in heartbeat) -------
 // Labels: node=<node_id>, tier=<hbm|dram|ssd>
 
@@ -89,28 +80,29 @@
 #define MORI_UMBP_METRIC_CLIENT_COUNT "mori_umbp_client_count"
 #define MORI_UMBP_METRIC_CLIENT_COUNT_HELP "Number of alive clients registered with the master"
 
-// --- Per-client tier capacity gauges ---------------------------------------
-// Full name: prefix + sanitized_node_id + "_" + tier (hbm|dram|ssd)
+// --- Freshness of a masterless node's series (gauges) -----------------------
+// A scrape always succeeds, so a reader needs these to tell a restarted pool
+// (counters began again) and a stalled publisher (values no longer move).
 
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_TOTAL_PREFIX "mori_umbp_client_capacity_total_bytes_"
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_TOTAL_HELP_PREFIX "Total capacity bytes for client "
+#define MORI_UMBP_METRIC_CLIENT_START_TIME "mori_umbp_client_start_time_seconds"
+#define MORI_UMBP_METRIC_CLIENT_START_TIME_HELP \
+  "Unix time the node's pool started, the started_unix_s of its pool-rules state"
+
+#define MORI_UMBP_METRIC_CLIENT_PUBLISH_TIME "mori_umbp_client_publish_time_seconds"
+#define MORI_UMBP_METRIC_CLIENT_PUBLISH_TIME_HELP \
+  "Unix time the node last refreshed its sampled series (once per metrics interval)"
+
+// --- Per-client tier capacity gauges ---------------------------------------
+
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_TOTAL "mori_umbp_client_capacity_total_bytes"
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_TOTAL_HELP "Total capacity bytes"
 
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_AVAIL_PREFIX "mori_umbp_client_capacity_available_bytes_"
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_AVAIL_HELP_PREFIX "Available capacity bytes for client "
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_AVAIL "mori_umbp_client_capacity_available_bytes"
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_AVAIL_HELP "Available capacity bytes"
 
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_USED_PREFIX "mori_umbp_client_capacity_used_bytes_"
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_USED_HELP_PREFIX "Used capacity bytes for client "
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_USED "mori_umbp_client_capacity_used_bytes"
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_USED_HELP "Used capacity bytes (total - available)"
 
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_UTILIZATION_PREFIX \
-  "mori_umbp_client_capacity_utilization_ratio_"
-#define MORI_UMBP_METRIC_CLIENT_CAPACITY_UTILIZATION_HELP_PREFIX \
-  "Capacity utilization ratio for client "
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_UTILIZATION "mori_umbp_client_capacity_utilization_ratio"
 #define MORI_UMBP_METRIC_CLIENT_CAPACITY_UTILIZATION_HELP \
   "Capacity utilization ratio (used / total) in [0,1]"
@@ -198,35 +190,18 @@
   "Local watermark eviction on this client's pool, by event"
 
 // --- Per-client RPC call counters ------------------------------------------
-// Full name: prefix + sanitized_node_id
 
-#define MORI_UMBP_METRIC_CLIENT_ROUTE_PUT_PREFIX "mori_umbp_client_route_put_total_"
-#define MORI_UMBP_METRIC_CLIENT_ROUTE_PUT_HELP_PREFIX "Total RoutePut calls targeting client "
 #define MORI_UMBP_METRIC_CLIENT_ROUTE_PUT "mori_umbp_client_route_put_total"
 #define MORI_UMBP_METRIC_CLIENT_ROUTE_PUT_HELP "Total RoutePut calls targeting client"
 
-#define MORI_UMBP_METRIC_CLIENT_ROUTE_GET_PREFIX "mori_umbp_client_route_get_total_"
-#define MORI_UMBP_METRIC_CLIENT_ROUTE_GET_HELP_PREFIX "Total RouteGet hits served by client "
 #define MORI_UMBP_METRIC_CLIENT_ROUTE_GET "mori_umbp_client_route_get_total"
 #define MORI_UMBP_METRIC_CLIENT_ROUTE_GET_HELP "Total RouteGet hits served by client"
 
-#define MORI_UMBP_METRIC_CLIENT_LOOKUP_PREFIX "mori_umbp_client_lookup_total_"
-#define MORI_UMBP_METRIC_CLIENT_LOOKUP_HELP_PREFIX "Total Lookup (exists) hits for keys on client "
-#define MORI_UMBP_METRIC_CLIENT_LOOKUP "mori_umbp_client_lookup_total"
-#define MORI_UMBP_METRIC_CLIENT_LOOKUP_HELP "Total Lookup (exists) hits for keys on client"
-
 // --- Per-client batch RPC call counters ------------------------------------
-// Full name: prefix + sanitized_node_id
 
-#define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_PUT_PREFIX "mori_umbp_client_batch_route_put_total_"
-#define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_PUT_HELP_PREFIX \
-  "Total BatchRoutePut entries targeting client "
 #define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_PUT "mori_umbp_client_batch_route_put_total"
 #define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_PUT_HELP "Total BatchRoutePut entries targeting client"
 
-#define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_GET_PREFIX "mori_umbp_client_batch_route_get_total_"
-#define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_GET_HELP_PREFIX \
-  "Total BatchRouteGet hits served by client "
 #define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_GET "mori_umbp_client_batch_route_get_total"
 #define MORI_UMBP_METRIC_CLIENT_BATCH_ROUTE_GET_HELP "Total BatchRouteGet hits served by client"
 
@@ -304,11 +279,7 @@
   "BatchGetRanges e2e call bandwidth in GiB/s (delivered range bytes only, split by client and " \
   "local/remote traffic)"
 
-// --- MasterClient -> MasterServer RPC latency (client-perceived) -----------
-// Histogram of round-trip latency for every RPC method on the
-// MasterClient channel, reported by clients via ReportMetrics.  Labels
-// added by the binary: rpc=<MethodName>, status=ok|error.  Master then
-// injects node=<node_id> as a third label.
+// Timed MasterClient RPCs carry rpc and status labels plus the node and its registered tags.
 
 #define MORI_UMBP_METRIC_MASTER_CLIENT_RPC_LATENCY "mori_umbp_master_client_rpc_latency_seconds"
 #define MORI_UMBP_METRIC_MASTER_CLIENT_RPC_LATENCY_HELP \
@@ -324,14 +295,4 @@
   "Number of histogram observations dropped client-side because the pending buffer hit its cap " \
   "(see kMasterClientMaxPendingHistograms in master_client.h)"
 
-// --- Storage-backend and transfer-layer metrics -----------------------------
-//
-// NOT here.  Everything a medium or a transport reports now lives in
-// umbp/distributed/metrics/component_metrics.h under names that carry the
-// medium in a LABEL rather than in the identifier, because the previous
-// arrangement — mori_umbp_ssd_* beside an implicit DRAM set — is what forced a
-// separate dashboard per medium and left an SSD panel wired to counters that
-// no longer had a publisher after the backend-agnostic refactor.
-//
-// This header keeps what the MASTER itself measures.  A peer-side component's
-// metrics arrive through ReportMetrics and are named by the component.
+// See umbp/distributed/metrics/component_metrics.h for backend and transfer metrics.

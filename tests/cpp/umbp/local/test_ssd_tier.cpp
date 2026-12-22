@@ -129,7 +129,6 @@ void test_ssd_batch_read() {
 
   SSDTier tier(dir, cfg.ssd.capacity_bytes, cfg.ssd);
 
-  // Write 10 keys to SSD.
   constexpr size_t kNumKeys = 10;
   constexpr size_t kValueSize = 4096;
   std::vector<std::vector<char>> payloads(kNumKeys);
@@ -140,7 +139,6 @@ void test_ssd_batch_read() {
     assert(tier.Write(keys[i], payloads[i].data(), payloads[i].size()));
   }
 
-  // Batch read all 10 via ReadBatchIntoPtr.
   auto* ssd = &tier;
 
   std::vector<std::vector<char>> buffers(kNumKeys, std::vector<char>(kValueSize, 0));
@@ -171,7 +169,6 @@ void test_ssd_batch_read_partial() {
 
   SSDTier tier(dir, cfg.ssd.capacity_bytes, cfg.ssd);
 
-  // Write only 5 keys to SSD.
   constexpr size_t kExist = 5;
   constexpr size_t kTotal = 7;
   constexpr size_t kValueSize = 2048;
@@ -185,7 +182,6 @@ void test_ssd_batch_read_partial() {
     assert(tier.Write(keys[i], payloads[i].data(), payloads[i].size()));
   }
 
-  // Batch read all 7 keys — first 5 should succeed, last 2 fail.
   auto* ssd = &tier;
 
   std::vector<std::vector<char>> buffers(kTotal, std::vector<char>(kValueSize, 0));

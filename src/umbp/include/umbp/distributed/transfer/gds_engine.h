@@ -34,18 +34,8 @@ namespace mori::umbp {
 
 // The SSD-file-to-GPU implementation of TransferEngine, over AMD hipFile (GDS).
 //
-// WHY THIS EXISTS.  SsdBackend publishes a File TransferRef (an O_DIRECT fd + a
-// byte range) instead of staging its bytes through host DRAM.  No memory engine
-// can move a file endpoint — their CanHandle keys on HasHostPtr() /
-// HasMemoryDesc(), both false for a file ref — so a (file, GPU) pair was
-// unservable until this engine.  It reads the range straight into device memory
-// with hipFileRead, which DMAs drive -> GPU with no host bounce.
-//
-// READ ONLY, FOR NOW.  CanHandle claims exactly (file source, device
-// destination): the prefill KV-load path.  The reverse (GPU -> file, via
-// hipFileWrite) is a later change, and a host destination is left to the staged
-// path, so this engine never widens what the memory engines already serve.
-//
+// GdsEngine reads file ranges into GPU buffers. PosixEngine handles direct file transfers with
+// host memory.
 // The fd handle is registered once per fd and shared by every range on that
 // segment (a segment file holds many keys): RegisterFile ref-counts, Deregister
 // releases at zero.  hipFileHandle_t is kept as an opaque void* so this header
@@ -60,9 +50,7 @@ namespace mori::umbp {
 // contributors (https://github.com/ROCm/hipFile/graphs/contributors).
 class GdsEngine final : public TransferEngine {
  public:
-  // libhipfile is dlopen'd, not linked (see hipfile_dl.h), so its presence is a
-  // runtime question: ask before registering this engine.  Without it every
-  // RegisterFile returns an invalid ref and the SSD path stays host-staged.
+  // Check availability before adding this engine because libhipfile loads at runtime.
   static bool Available();
 
   GdsEngine() = default;
@@ -94,8 +82,6 @@ class GdsEngine final : public TransferEngine {
   std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override;
 
  private:
-  // One registered fd: its opaque hipFileHandle_t and a ref count so a segment
-  // shared by many keys registers once and releases once.
   struct HandleEntry {
     void* handle = nullptr;  // hipFileHandle_t
     int refcount = 0;

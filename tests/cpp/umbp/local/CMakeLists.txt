@@ -1,11 +1,5 @@
 # Storage-tier unit tests.
-#
-# These cover umbp_core's tier layer -- the SSD/SPDK/segment backends and the
-# host allocator -- which outlived the local client that used to sit on top of
-# them: PeerSsdManager builds the distributed SSD medium on exactly these
-# classes.  The tests that drove StandaloneClient, LocalStorageManager,
-# LocalBlockIndex and DRAMTier went with those types; DRAM is now covered by the
-# PageBackend tests under ../distributed.
+# DRAM coverage lives in the distributed PageBackend tests.
 add_executable(test_umbp_host_mem_allocator test_host_mem_allocator.cpp)
 target_link_libraries(test_umbp_host_mem_allocator PRIVATE umbp_core)
 add_test(NAME umbp_host_mem_allocator COMMAND test_umbp_host_mem_allocator)
