@@ -42,6 +42,7 @@
 #include "mori/utils/host_utils.hpp"
 #include "src/io/fabric/copy_plan.hpp"
 #include "src/io/fabric/copy_test_hooks.hpp"
+#include "src/io/fabric/sdma_completion.hpp"
 #include "src/io/fabric/sdma_copy.hpp"
 
 namespace mori {
@@ -194,34 +195,23 @@ void ArmTransferCompletion(TransferStatus* status, hipEvent_t event, hipStream_t
 
 // Completion of a transfer the SDMA engines carry: the status polls or waits
 // on the copy and settles exactly once, and never while a copy is in flight.
-struct SdmaTransferCompletion {
-  TransferStatus* status{nullptr};
-  std::unique_ptr<fabric::SdmaCopy> copy;
-  std::mutex mu;
-  bool completed{false};
-
-  void Finalize(bool blocking) {
-    std::lock_guard<std::mutex> lock(mu);
-    if (completed) return;
-    const auto state = blocking ? copy->Wait() : copy->Poll();
-    if (state == fabric::SdmaCopy::State::kPending) return;
-    completed = true;
-    if (state == fabric::SdmaCopy::State::kDone) {
-      status->SetCode(StatusCode::SUCCESS);
-    } else {
-      // Nothing is in flight, and the destination is not complete. The next
-      // transfers use the copy kernel.
-      status->Update(StatusCode::ERR_GPU_OP, "FABRIC: SDMA copy failed: " + copy->error());
-    }
-  }
-};
-
-void ArmSdmaTransferCompletion(TransferStatus* status, std::unique_ptr<fabric::SdmaCopy> copy) {
-  auto completion = std::make_shared<SdmaTransferCompletion>();
-  completion->status = status;
-  completion->copy = std::move(copy);
-  status->SetWaitCallback([completion]() { completion->Finalize(true); });
-  status->SetProgressCallback([completion]() { completion->Finalize(false); });
+// `mapping` is the imported remote allocation, held as the kernel's completion
+// holds it: the session that issued the transfer does not outlive this call.
+void ArmSdmaTransferCompletion(TransferStatus* status, std::unique_ptr<fabric::SdmaCopy> copy,
+                               std::shared_ptr<void> mapping) {
+  auto completion = std::make_shared<fabric::SdmaCompletion<fabric::SdmaCopy>>(
+      std::move(copy), std::move(mapping), [status](bool ok, const std::string& error) {
+        if (ok) {
+          status->SetCode(StatusCode::SUCCESS);
+        } else {
+          // The copy is waited for as long as it takes, so nothing is in flight;
+          // the destination is not complete. The next transfers use the copy
+          // kernel.
+          status->Update(StatusCode::ERR_GPU_OP, "FABRIC: SDMA copy failed: " + error);
+        }
+      });
+  status->SetWaitCallback([completion]() { completion->FinalizeBlocking(); });
+  status->SetProgressCallback([completion]() { completion->FinalizeNonBlocking(); });
 }
 
 // Registry backing FabricMalloc / FabricFree.
@@ -381,7 +371,7 @@ void FabricBackendSession::BatchReadWrite(const SizeVec& localOffsets, const Siz
     if (auto copy = fabric::SdmaCopy::Submit(localDevice, plan.segments, &sdmaError,
                                              fabric::SdmaCopy::Stalled::kKeepWaiting)) {
       status->SetCode(StatusCode::IN_PROGRESS);
-      ArmSdmaTransferCompletion(status, std::move(copy));
+      ArmSdmaTransferCompletion(status, std::move(copy), remoteAddr);
       MORI_IO_TRACE("FABRIC: Transfer issued on SDMA, id={}, segments={}, isRead={}", id,
                     plan.segments.size(), isRead);
       return;
