@@ -173,24 +173,29 @@ def shared_ring(rows, ksplit=1, large_from=_TILE_LARGE_FROM, qgroup=32):
 
 
 # Dense group-32 MXFP8 kernel families whose split-K <N> kernels add N partial sums of K-contiguous slices, each
-# accumulated from zero over its 128-K steps in ascending K with the 16x16x128 scaled MFMA (unsplit: N = 1): the
-# order the tiles reproduce. Another family or split syntax is not assumed to match (0).
-_SPLIT_K_NAME = re.compile(r"^flydsl_(?:mxpsh|bmm_mxfp8_mfma)_.*?_sk(\d+)(?:_|$)")
+# accumulated from zero over its 128-K steps in ascending K with the 16x16x128 scaled MFMA (unsplit: N = 1), in
+# split order (decsk: across workgroups): the order the tiles reproduce. Another family or split syntax is not
+# assumed to match (0).
+_SPLIT_K_NAME = re.compile(
+    r"^flydsl_(?:mxpsh|bmm_mxfp8_mfma|mxfp8_decsk)_.*?_sk(\d+)(?:_|$)"
+)
 # The K-wave kernel: four K-contiguous partials from zero, summed in K order (bmm's split-K 4).
 _KWAVE_NAME = re.compile(r"^flydsl_mxfp8_kw_.*?_kw4(?:_|$)")
+# opus families without a K split (their tuned rows' splitK 1) whose K order the unsplit tiles reproduce
+_OPUS_K1 = ("_staged_b_", "_direct_b_", "_b_vgpr_", "_4wave_pin_agpr_")
 
 
 def kernel_name_ksplit(name):
     """The K split of the dense kernel ``name`` (a tuned row's kernelName) when the tiles reproduce it, else 0.
     flydsl_mxfp8_8w_*: 1 without ``_ns<N>`` (a split tail is another order: 0); flydsl_mxfp8_4w_*: 1;
-    flydsl_mxfp8_kw_*_kw4: 4; opus_gemm_*_staged_b_*: 1 (no K split).
+    flydsl_mxfp8_kw_*_kw4: 4; opus_gemm_* staged_b / direct_b / b_vgpr / 4wave_pin_agpr: 1 (no K split).
     """
     name = str(name)
     if name.startswith("flydsl_mxfp8_4w_"):
         return 1
     if _KWAVE_NAME.match(name):
         return 4
-    if name.startswith("opus_gemm_") and "_staged_b_" in name:
+    if name.startswith("opus_gemm_") and any(f in name for f in _OPUS_K1):
         return 1
     if name.startswith("flydsl_mxfp8_8w_"):
         return (
