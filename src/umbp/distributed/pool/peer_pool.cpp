@@ -1053,7 +1053,10 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
   // are until this function drops it, which is after the copies finish.
   auto resolved = BatchResolve(keys, /*include_descs=*/false, /*allow_file_refs=*/false,
                                ResolveReader::kLocal, &taken);
-  std::lock_guard<std::mutex> direct_lock(fabric_direct_mutex_);
+  {
+    std::lock_guard<std::mutex> gate(fabric_direct_gate_);
+  }  // behind a queued pull or abort
+  std::shared_lock<std::shared_mutex> direct_lock(fabric_direct_mutex_);
   std::vector<TransferItem> items;
   std::vector<char> failed(keys.size(), 1);
   std::vector<uint64_t> bytes(keys.size(), 0);
@@ -1125,8 +1128,11 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
   // slot answers only once the first one's copy has finished.
   const bool pulling = std::any_of(requests.begin(), requests.end(),
                                    [](const auto& request) { return !request.pull.empty(); });
-  std::unique_lock<std::mutex> direct_lock(fabric_direct_mutex_, std::defer_lock);
-  if (pulling) direct_lock.lock();
+  std::unique_lock<std::shared_mutex> direct_lock(fabric_direct_mutex_, std::defer_lock);
+  if (pulling) {
+    std::lock_guard<std::mutex> gate(fabric_direct_gate_);
+    direct_lock.lock();
+  }
   std::unique_lock<std::mutex> operation_lock(operation_mutex_);
   std::vector<PoolCommitResult> out(requests.size());
   if (backends_ == nullptr) return out;
@@ -1281,8 +1287,11 @@ std::vector<bool> PeerPool::BatchAbort(const std::vector<PoolSlotRef>& slots) {
   // An abort answers "these pages are free again". Wait out an owner-pull
   // copy first: it may be the one writing them, and the writer takes this
   // answer as leave to reuse the memory that copy is reading.
-  std::unique_lock<std::mutex> direct_lock(fabric_direct_mutex_, std::defer_lock);
-  if (FabricDirectEnabled()) direct_lock.lock();
+  std::unique_lock<std::shared_mutex> direct_lock(fabric_direct_mutex_, std::defer_lock);
+  if (FabricDirectEnabled()) {
+    std::lock_guard<std::mutex> gate(fabric_direct_gate_);
+    direct_lock.lock();
+  }
   std::lock_guard<std::mutex> operation_lock(operation_mutex_);
   std::vector<bool> out(slots.size(), true);
   if (backends_ == nullptr) return out;

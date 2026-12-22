@@ -293,6 +293,14 @@ class PeerPool {
   void SetEvictDemotionRetryBudgetForTest(std::chrono::milliseconds budget) {
     evict_demotion_retry_budget_ = budget;
   }
+  // Test seam: whether the gate of the fabric copy lock is held. A pull or an
+  // abort holds it while it waits for the lock, a push for an instant on its
+  // way through.
+  bool FabricWriteQueuedForTest() {
+    if (!fabric_direct_gate_.try_lock()) return true;
+    fabric_direct_gate_.unlock();
+    return false;
+  }
 
   // Victims for a backend over its watermark, coldest first, before the
   // medium's own order: (tier, logical tier, bytes) -> offers, or nullopt when
@@ -349,10 +357,22 @@ class PeerPool {
   // its own so it never collides with that node's entry as a storage peer.
   bool KnowsFabricPeer(const char* role, const FabricDirectPeer& peer) const;
   PeerDirectory* fabric_peers_ = nullptr;
-  // One owner-side copy at a time, and an abort or a repeated commit waits
-  // for it: both would otherwise answer while this node's GPU is still
-  // reading the writer's memory or writing pages the abort is about to free.
-  std::mutex fabric_direct_mutex_;
+  // One owner-side pull (a write into this node's tier) at a time, and an
+  // abort or a repeated commit waits for it: both would otherwise answer while
+  // this node's GPU is still reading the writer's memory or writing pages the
+  // abort is about to free. Pushes (reads of this node's tier) only read pages
+  // their resolve holds in place, so they share the lock: several readers'
+  // batches are copied side by side, and a pull or an abort waits for them.
+  // On glibc std::shared_mutex lets a new push in while a pull or an abort is
+  // waiting, so by itself it would keep them out for as long as pushes
+  // overlap. Hence the gate: a pull or an abort holds fabric_direct_gate_ while
+  // it waits for the lock and lets it go once it has the lock, and a push
+  // passes through the gate before it takes the lock. A push that arrives
+  // meanwhile waits at the gate; the pushes that are through it go in when the
+  // lock is next free, ahead of the next pull or abort. So the two sides take
+  // turns, and neither waits for as long as the other keeps arriving.
+  std::shared_mutex fabric_direct_mutex_;
+  std::mutex fabric_direct_gate_;
   std::atomic<uint64_t> pulled_writes_{0};
   std::atomic<uint64_t> pulled_bytes_{0};
   std::atomic<uint64_t> pushed_reads_{0};
