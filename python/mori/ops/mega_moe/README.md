@@ -265,14 +265,17 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
 ### Memory
 
 - `MegaMoeOp.vmm_bytes_for(world, *, experts, topk, hidden, m_max,
-  send_slack=4.0, small=None, shared_inter=None, comb_rows=None)` is the
-  `per_rank_vmm` one instance needs: its windows (`window_bytes_for(...)`:
-  two, three with the small path) plus its two device communicators and the
-  VMM rounding. Pass the constructor's `small`, `comb_rows` and `send_slack`,
-  and add the needs of every other operator on the communicator. The fused
-  shared expert's buffers are ordinary device memory, outside the windows; on
-  the big path they hold one pass of x and of the activation in MXFP8, about
-  150 MiB at 16384 tokens a pass (MiniMax M3).
+  send_slack=4.0, small=None, shared_inter=None, comb_rows=None, inter=None)`
+  is the `per_rank_vmm` one instance needs: its windows
+  (`window_bytes_for(...)`: two, three with the small path) plus its two device
+  communicators and the VMM rounding. Pass the constructor's `small`,
+  `comb_rows`, `send_slack` and `inter` (without `inter` it is an upper bound:
+  3001 MiB instead of 1632 for Kimi K3 at `m_max` 16384), and add the needs of
+  every other operator on the communicator. An op closed and built again on the
+  same communicator can need the size twice. The fused shared expert's buffers
+  are ordinary device memory, outside the windows; on the big path they hold
+  one pass of x and of the activation in MXFP8, about 150 MiB at 16384 tokens a
+  pass (MiniMax M3).
 - The op creates two device communicators that ask for two SDMA queues per
   peer. A communicator's queue count is fixed by the first device communicator
   that asks for queues, so create an operator that needs more queues on the

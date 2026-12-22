@@ -216,14 +216,26 @@ _PUB64_TO: dict[tuple, int] = {
     )
 }
 #: rows a 128-row GEMM1 tail tile runs (short, mid; elsewhere 32, 64, and 128 for a fuller one) in calls of these tokens
-#: (inclusive), by the same key: (from, to, short, mid), where many experts get 65 to 96 rows past a multiple of 128
+#: (inclusive), by the same key: (from, to, short, mid) spans, where many experts get 65 to 96 rows past a multiple of 128
 _TAIL_ROWS_CALL: dict[tuple, tuple] = {
-    (False, 8, 48, 7168, 3072, 6): (513, 800, 64, 96),  # V4 Pro EP8
-    (True, 8, 16, 6144, 3072, 4): (257, 352, 64, 96),  # MiniMax M3 EP8
-    (False, 4, 32, 6144, 3072, 4): (577, 800, 64, 96),  # MiniMax M3 EP4
-    (True, 4, 32, 6144, 3072, 4): (513, 720, 64, 96),
-    (False, 8, 112, 3584, 3072, 16): (480, 767, 32, 96),  # Kimi K3 EP8
-    (True, 8, 112, 3584, 3072, 16): (480, 767, 32, 96),
+    (False, 8, 48, 5120, 2304, 6): ((570, 740, 64, 96),),  # V4.1 Flash EP8
+    (False, 8, 48, 7168, 3072, 6): ((513, 800, 64, 96),),  # V4 Pro EP8
+    (True, 8, 16, 6144, 3072, 4): ((257, 352, 64, 96),),  # MiniMax M3 EP8
+    (False, 4, 96, 5120, 2304, 6): (
+        (1040, 1664, 64, 96),
+        (3136, 3520, 64, 96),
+    ),  # V4.1 Flash EP4
+    (False, 4, 96, 7168, 3072, 6): (
+        (1040, 1620, 32, 96),
+        (3072, 3584, 32, 96),
+    ),  # V4 Pro EP4
+    (False, 4, 32, 6144, 3072, 4): (
+        (577, 800, 64, 96),
+        (1560, 1830, 64, 96),
+    ),  # MiniMax M3 EP4
+    (True, 4, 32, 6144, 3072, 4): ((513, 720, 64, 96),),
+    (False, 8, 112, 3584, 3072, 16): ((480, 767, 32, 96),),  # Kimi K3 EP8
+    (True, 8, 112, 3584, 3072, 16): ((480, 767, 32, 96),),
 }
 #: GEMM1 fold tiles (an expert's last m-tile of at most 16 rows runs in the m-tile before it) in calls of these tokens
 #: (inclusive ranges), by the same key: where many experts get a few rows more than a multiple of 128
@@ -751,7 +763,7 @@ class MegaMoeOp:
         # GEMM1 tiles published at once (128-row and 64-row builds), GEMM1 fold tiles: in calls of these tokens
         self._pub, self._pub64, self._fold = _PUB_CALL.get(lk, ()), _PUB64_TO.get(lk, 0), _FOLD_CALL.get(lk, ())
         self._xt_to = _XCD_TILE_TO.get(lk[1:], 0)
-        self._tails = _TAIL_ROWS_CALL.get(lk, (1, 0, 0, 0))
+        self._tails = _TAIL_ROWS_CALL.get(lk, ())
         if self._rule & 1:
             if epr > 64:
                 self._lay1_max = 0
@@ -1024,17 +1036,18 @@ class MegaMoeOp:
     @staticmethod
     def window_bytes_for(world_size: int, *, experts: int, topk: int, hidden: int, m_max: int,
                          send_slack: float = 4.0, _head_rows: int | tuple | None = None, small: int | None = None,
-                         shared_inter: int | None = None, comb_rows: str | None = None) -> int:
+                         shared_inter: int | None = None, comb_rows: str | None = None, inter: int | None = None) -> int:
         """Bytes of the windows the constructor allocates. To size the communicator, use
         :meth:`vmm_bytes_for`, which adds the device communicators' resources. ``small`` as the constructor's; auto
         counts the small window for every ``m_max`` <= 512 of a ``small.LAYOUTS`` shape (at least what the
         constructor allocates). ``shared_inter`` as the constructor's: the small path keeps the shared expert's
-        buffers outside the windows (0 bytes here). ``comb_rows`` as the constructor's."""
+        buffers outside the windows (0 bytes here). ``comb_rows`` and ``inter`` as the constructor's; without ``inter``
+        an upper bound (it can halve a pass)."""
         if m_max < 1 or m_max & (m_max - 1):
             raise ValueError(f"m_max must be a power of two, got {m_max}")
         epr = experts // world_size
         b16 = _comb_rows_arg(comb_rows) == "bf16"
-        max_tok = _pass_tok(world_size, max(16, m_max), hidden, topk, epr, b16=b16)
+        max_tok = _pass_tok(world_size, max(16, m_max), hidden, topk, epr, inter or 0, b16)
         a = _stage1_arena(world_size, max_tok, hidden, topk, epr, _head_rows)
         lay, off_comb = _stage2_layout(world_size, max_tok, topk, hidden, send_slack, b16)
         cap = small_window_cap(_small_arg(small), m_max=m_max, world=world_size, epr=epr, hidden=hidden, topk=topk)
@@ -1044,7 +1057,7 @@ class MegaMoeOp:
     @staticmethod
     def vmm_bytes_for(world_size: int, *, experts: int, topk: int, hidden: int, m_max: int,
                       send_slack: float = 4.0, _head_rows: int | tuple | None = None, small: int | None = None,
-                      shared_inter: int | None = None, comb_rows: str | None = None) -> int:
+                      shared_inter: int | None = None, comb_rows: str | None = None, inter: int | None = None) -> int:
         """The ``per_rank_vmm`` for ``Communicator.init`` that one instance needs: its windows
         (:meth:`window_bytes_for`) plus its device communicators' resource windows (two) and the rounding
         of each allocation to the VMM granularity. Add the needs of every other operator alive on the
@@ -1052,7 +1065,7 @@ class MegaMoeOp:
         return MegaMoeOp.window_bytes_for(
             world_size, experts=experts, topk=topk, hidden=hidden, m_max=m_max,
             send_slack=send_slack, _head_rows=_head_rows, small=small, shared_inter=shared_inter,
-            comb_rows=comb_rows,
+            comb_rows=comb_rows, inter=inter,
         ) + _VMM_EXTRA
 
     # --- builds -------------------------------------------------------------------------------
@@ -1170,7 +1183,7 @@ class MegaMoeOp:
             not eager and self._sort_block_m(tokens) == 128 and not self._small_for(tokens)[2]
             and any(a <= tokens <= b for a, b in self._fold),
             not eager and tokens <= self._xt_to,
-            self._tails[2:] if self._sort_block_m(tokens) == 128 and self._tails[0] <= tokens <= self._tails[1] else (),
+            next((s[2:] for s in self._tails if s[0] <= tokens <= s[1] and self._sort_block_m(tokens) == 128), ()),
             self._g2_for(tokens)[3] == 3 and self._g2_tail[0] <= tokens <= self._g2_tail[1],
         )
 

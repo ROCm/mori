@@ -188,11 +188,11 @@ experts, the caller maps logical ids to physical slots before the call, and
 `experts` is the physical count.
 
 `MegaMoeOp.vmm_bytes_for(world, *, experts, topk, hidden, m_max, send_slack=4.0,
-small=None, shared_inter=None, comb_rows=None)` gives the `per_rank_vmm` one
-instance needs: its windows (`window_bytes_for(...)`: two, three with the
-small path) plus its two device communicators' resources. Pass the
-constructor's `small` and `comb_rows`, and add the needs of every other
-operator on the communicator.
+small=None, shared_inter=None, comb_rows=None, inter=None)` gives the
+`per_rank_vmm` one instance needs: its windows (`window_bytes_for(...)`: two,
+three with the small path) plus its two device communicators' resources. Pass
+the constructor's `small`, `comb_rows` and `inter` (without `inter` it is an
+upper bound), and add the needs of every other operator on the communicator.
 
 The op creates two device communicators that ask for two SDMA queues per peer.
 A communicator's queue count is fixed by the first device communicator that
