@@ -329,10 +329,9 @@ class PoolClient {
 
   std::unique_ptr<MasterClient> master_client_;
 
-  // Where this node's metrics go.  Points at master_client_ when this node has
-  // a master, otherwise at config_.metric_sink (a PrometheusMetricSink owned by
-  // whoever built this client), and is null when neither exists — the case
-  // where metrics are measured and discarded.  Never owns.
+  // Owned internal lookup-metrics adapter, borrowing master_client_ or the
+  // caller's config_.metric_sink as its destination. Null without a destination.
+  // Destroyed after the publishing threads and before master_client_.
   MetricSink* metric_sink_ = nullptr;
 
   // Drives PublishComponentMetrics() when there is no MasterClient whose

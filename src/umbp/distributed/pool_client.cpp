@@ -44,6 +44,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "metrics/client_lookup_metrics.h"
 #include "mori/application/utils/cpu_affinity.hpp"
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_copy.h"
@@ -1099,10 +1100,12 @@ bool PoolClient::Init() {
   // supplied a local Prometheus sink (the standalone server does).  Deliberately
   // not both: the same series arriving at a master AND at a locally scraped
   // endpoint would be double-counted by any Prometheus that scrapes the pair.
-  if (master_client_) {
-    metric_sink_ = master_client_.get();
-  } else {
-    metric_sink_ = config_.metric_sink;
+  MetricSink* destination =
+      master_client_ ? static_cast<MetricSink*>(master_client_.get()) : config_.metric_sink;
+  if (destination != nullptr) {
+    metric_sink_ = new detail::ClientLookupMetrics(*destination);
+    // Seed all bounded lookup series before traffic and before either publishing thread starts.
+    static_cast<detail::ClientLookupMetrics*>(metric_sink_)->Publish();
   }
   SeedEventCounters();
 
@@ -1302,9 +1305,9 @@ void PoolClient::Shutdown() {
   peer_directory_ = nullptr;
   transfer_engine_.reset();
 
-  // Drop the sink before the object it may point at. In the master-backed
-  // deployment metric_sink_ aliases master_client_, so leaving it set here
-  // would leave a dangling pointer that any late CountMetric would follow.
+  // Both publishing threads and the peer service have stopped. The adapter
+  // borrows its destination, so destroy it before the MasterClient it may use.
+  delete metric_sink_;
   metric_sink_ = nullptr;
   master_client_.reset();
 }
@@ -5769,6 +5772,11 @@ std::vector<bool> PoolClient::BatchContains(const std::vector<std::string>& keys
 std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys, bool lease) {
   if (!initialized_ || keys.empty()) return std::vector<bool>(keys.size(), false);
 
+  auto* metrics = static_cast<detail::ClientLookupMetrics*>(metric_sink_);
+  // One logical batch, including classification, optional RPC and result merging.
+  // Exists delegates here through BatchExists and must not add another timer.
+  detail::ScopedLookupTimer total_timer(metrics ? &metrics->For(lease, false) : nullptr);
+
   // Local-first: this node's own backends answer conclusively for the keys they
   // hold, so a batch that is entirely local needs no master round trip at all.
   // The misses are NOT conclusive -- a peer may hold them -- so they still go to
@@ -5782,8 +5790,12 @@ std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys,
     // and every byte of that is discarded one line below.  A lookup leases
     // what it finds (PeerPool::Lookup); BatchContains changes nothing.
     if (default_pool_ != nullptr) {
-      const auto local = lease && LookupsLease() ? default_pool_->Lookup(keys)
-                                                 : default_pool_->BatchContains(keys);
+      const auto local = [&] {
+        // Only the pool call: do not charge result merging or RPC work to local.
+        detail::ScopedLookupTimer local_timer(metrics ? &metrics->For(lease, true) : nullptr);
+        return lease && LookupsLease() ? default_pool_->Lookup(keys)
+                                       : default_pool_->BatchContains(keys);
+      }();
       for (size_t i = 0; i < keys.size() && i < local.size(); ++i) out[i] = local[i];
     }
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -6116,6 +6128,8 @@ bool PoolClient::EnsurePeerServiceConnection(PeerConnection& peer) {
 
 void PoolClient::PublishComponentMetrics() {
   if (metric_sink_ == nullptr) return;
+
+  static_cast<detail::ClientLookupMetrics*>(metric_sink_)->Publish();
 
   MetricPublisher::Sink sink{
       [this](const char* name, const char* help, const MetricLabels& labels, double delta) {
