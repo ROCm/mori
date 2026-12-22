@@ -136,14 +136,32 @@ static_assert(kBcastArrived + 2 <= kArrivedStride, "arrived row too small");
 // Per-communicator control slot: uint64 barrierCtr[kCCLMaxPeers] (gen-barrier
 // flags, see GenBarrier) followed by arrived[kCCLMaxPeers][kArrivedStride]. Both
 // count launches of one communicator, so communicators with different members
-// must not share them. The facade carves one slot per contiguous PE range
-// (peBase, nPes) at index peBase * kCCLMaxPeers + nPes - 1: a fixed layout, so
+// must not share them. The facade carves one slot per PE set
+// {peBase + r * peStride : r < nPes} at index CommCtlSlot(): a fixed layout, so
 // every rank finds the same slot without a collective allocation. Communicators
-// over the same range share a slot, so their members must issue them in the
+// over the same set share a slot, so their members must issue them in the
 // same order.
+//
+// Slot of the set (peBase, peStride, nPes), which must lie within
+// [0, kCCLMaxPeers): the singletons first (their stride is irrelevant), then
+// every (peStride, peBase) pair in order, each with one slot per nPes >= 2 that
+// fits. A peStride of kCCLMaxPeers matches no pair and so yields the slot count.
+constexpr int CommCtlSlot(int peBase, int peStride, int nPes) {
+  if (nPes == 1) return peBase;
+  int slot = kCCLMaxPeers;
+  for (int s = 1; s < kCCLMaxPeers; ++s) {
+    for (int b = 0; b + s < kCCLMaxPeers; ++b) {
+      if (s == peStride && b == peBase) return slot + nPes - 2;
+      slot += (kCCLMaxPeers - 1 - b) / s;  // sizes 2 .. (kCCLMaxPeers - 1 - b) / s + 1
+    }
+  }
+  return slot;
+}
 static constexpr size_t kCommCtlWords = kCCLMaxPeers + kCCLMaxPeers * kArrivedStride,
-                        kCommCtlSlots = kCCLMaxPeers * kCCLMaxPeers,
+                        kCommCtlSlots = CommCtlSlot(0, kCCLMaxPeers, 2),
                         kCommCtlBytes = kCommCtlSlots * kCommCtlWords * sizeof(uint64_t);
+static_assert(CommCtlSlot(kCCLMaxPeers - 2, 1, 2) + 1 == CommCtlSlot(0, 2, 2),
+              "control slots must be dense");
 
 // groupCtr layout (local uint32 buffer, 8B-aligned base): [0, 2) all-reduce's
 // two broadcast release counters, read together as one uint64; then the

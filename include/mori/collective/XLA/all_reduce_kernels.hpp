@@ -106,7 +106,7 @@ __global__ void __launch_bounds__(256, 1)
 AllReducePushKernel(int myPe, int npes, int logS, const T* __restrict__ input,
                     T* __restrict__ output, uint32_t* __restrict__ groupCtr,
                     size_t strideElems, size_t totalElems, cco::ccoDevComm devComm,
-                    T* __restrict__ staging, cco::ccoWindow_t heapWin,
+                    T* __restrict__ staging, uint32_t stride4G,
                     uint64_t* __restrict__ barrierCtr, uint64_t* __restrict__ arrived) {
 
   // 16B-aligned uniform shard STRIDE; the last active PE's shard is shorter so
@@ -145,7 +145,6 @@ AllReducePushKernel(int myPe, int npes, int logS, const T* __restrict__ input,
       __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     }
 
-    uint32_t stride4G = heapWin->stride4G;
     // Each peer's queue polls for that peer's arrival in this launch before
     // writing into its staging: staging is shared with the other push
     // collectives, so a peer may finish before my previous launch is done with
@@ -268,7 +267,7 @@ AllReducePushKernel(int myPe, int npes, int logS, const T* __restrict__ input,
                   MORI_PT_ARGS(PT().bArr[0]));
       MORI_PT_IF(PT().tBDone[0] = wall_clock64();)
     }
-    WaitDelivered(arrived, kBcastArrived + 1, pushGen, myPe, npes, heapWin->stride4G,
+    WaitDelivered(arrived, kBcastArrived + 1, pushGen, myPe, npes, stride4G,
                   [=](int peer) { return peer != myPe; } MORI_PT_ARGS(PT().bDlv));
     if (threadIdx.x == 0) {
       AtomicStore<ESystemScope>(&barrierCtr[myPe], pushGen);
@@ -323,12 +322,11 @@ AllReducePushKernel(int myPe, int npes, int logS, const T* __restrict__ input,
 //                   (see GenBarrier).
 template <int NumVecs, int NPES, class ReduceOp, class T = typename ReduceOp::Type>
 __global__ void __launch_bounds__(256, 1)
-AllReducePullKernel(int myPe, cco::ccoWindow_t heapWin,
+AllReducePullKernel(int myPe, uint32_t stride4G,
                        const T* __restrict__ input, T* __restrict__ output,
                        size_t strideElems, size_t myElems,
                        uint32_t* __restrict__ groupCtr,
                        uint64_t* __restrict__ arrived) {
-  const uint32_t stride4G = heapWin->stride4G;
   // My reduced shard sits at the uniform offset myPe*strideElems in every peer.
   const size_t baseElems = static_cast<size_t>(myPe) * strideElems;
   T* __restrict__ myShard = output + baseElems;

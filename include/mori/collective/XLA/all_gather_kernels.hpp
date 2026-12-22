@@ -131,10 +131,9 @@ __device__ __forceinline__ void PullCopyInterleaved(size_t bytes, SrcDstFn srcDs
 template <int Flags>
 __global__ void AllGatherPushKernel(int myPe, int npes, CopyTuple tuple,
                                     cco::ccoDevComm devComm,
-                                    cco::ccoWindow_t heapWin,
+                                    uint32_t stride4G,
                                     uint64_t* __restrict__ barrierCtr,
                                     uint64_t* __restrict__ arrived) {
-  const uint32_t stride4G = heapWin->stride4G;
   MORI_PT(const uint64_t tEntry = wall_clock64();)
   // Every lane of the first wave reads my slot before lane myPe posts. A
   // kAsyncDone launch finds the start's pushGen - 1 there, so it gets the same.
@@ -210,11 +209,10 @@ __global__ void AllGatherPushKernel(int myPe, int npes, CopyTuple tuple,
 // redundantly self-copy output[myPe], which is harmless.
 template <int NPES, int NumVecs>
 __global__ void __launch_bounds__(256, 1)
-AllGatherPullKernel(int myPe, int npes, cco::ccoWindow_t heapWin,
+AllGatherPullKernel(int myPe, int npes, uint32_t stride4G,
                      const void* __restrict__ input, void* __restrict__ output,
                      size_t chunkBytes, uint32_t* __restrict__ groupCtr,
                      uint64_t* __restrict__ arrived) {
-  const uint32_t stride4G = heapWin->stride4G;
   // In block 0's first wave every lane loads this before lane myPe posts.
   const uint64_t gen = AtomicLoad<EAgentScope>(&arrived[myPe]) & ~1ULL;
   GenBarrier<true>(arrived, gen + 1, myPe, npes, stride4G);

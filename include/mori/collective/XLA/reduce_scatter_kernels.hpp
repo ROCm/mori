@@ -419,7 +419,7 @@ template <int NumVecs, class ReduceOp, class T = typename ReduceOp::Type>
 __global__ void __launch_bounds__(256, 1)
 ReduceScatterPushKernel(int myPe, int npes, int logS, T* __restrict__ output,
                                     uint32_t* __restrict__ groupCtr, size_t chunkElems,
-                                    cco::ccoDevComm devComm, cco::ccoWindow_t heapWin,
+                                    cco::ccoDevComm devComm, uint32_t stride4G,
                                     const T* __restrict__ input, T* __restrict__ staging,
                                     uint64_t* __restrict__ barrierCtr,
                                     uint64_t* __restrict__ arrived, bool doScatter) {
@@ -431,7 +431,6 @@ ReduceScatterPushKernel(int myPe, int npes, int logS, T* __restrict__ output,
   // Every block reads the launch generation before counting in; only the last
   // block out advances it, after every block has counted in.
   const uint64_t pushGen = LoadPushGen(barrierCtr, myPe);
-  const uint32_t stride4G = heapWin->stride4G;
   // Phase 1: scatter the input to the staging buffer (already done by
   // ReduceScatterPushStart when doScatter is false)
   if (doScatter && blockIdx.x == 0) {
@@ -477,14 +476,14 @@ ReduceScatterPushKernel(int myPe, int npes, int logS, T* __restrict__ output,
 // with ReduceScatterPushKernel(doScatter=false).
 template <class T>
 __global__ void ReduceScatterPushStart(int myPe, int npes, int logS, size_t chunkElems,
-                                         cco::ccoDevComm devComm, cco::ccoWindow_t heapWin,
+                                         cco::ccoDevComm devComm, uint32_t stride4G,
                                          const T* __restrict__ input,
                                          T* __restrict__ staging,
                                          uint64_t* __restrict__ barrierCtr,
                                          uint64_t* __restrict__ arrived) {
   MORI_PT_IF(PT().tStart = wall_clock64();)
   const uint64_t pushGen = LoadPushGen(barrierCtr, myPe);
-  detail::IssueRs(myPe, npes, logS, chunkElems, /*async=*/true, devComm, heapWin->stride4G,
+  detail::IssueRs(myPe, npes, logS, chunkElems, /*async=*/true, devComm, stride4G,
                   input, staging, barrierCtr, arrived, pushGen);
 }
 
@@ -506,7 +505,7 @@ __global__ void ReduceScatterPushStart(int myPe, int npes, int logS, size_t chun
 template <int NumVecs, class ReduceOp, class T = typename ReduceOp::Type>
 __global__ void __launch_bounds__(256, 1)
 ReduceScatterBatchPushKernel(int myPe, int npes, RsBatch batch, uint32_t* __restrict__ groupCtr,
-                             cco::ccoDevComm devComm, cco::ccoWindow_t heapWin,
+                             cco::ccoDevComm devComm, uint32_t stride4G,
                              T* __restrict__ staging, uint64_t* __restrict__ barrierCtr,
                              uint64_t* __restrict__ arrived, bool doScatter) {
   MORI_PT(if (PtTimedBlock() && threadIdx.x == 0) {
@@ -514,7 +513,6 @@ ReduceScatterBatchPushKernel(int myPe, int npes, RsBatch batch, uint32_t* __rest
     if (blockIdx.x == 0) PT().grid = gridDim.x;
   })
   const uint64_t pushGen = LoadPushGen(barrierCtr, myPe);
-  const uint32_t stride4G = heapWin->stride4G;
 
   if (doScatter && blockIdx.x == 0) {
     detail::IssueRsBatch<sizeof(T)>(myPe, npes, batch, /*async=*/false, devComm, stride4G,
@@ -555,14 +553,14 @@ ReduceScatterBatchPushKernel(int myPe, int npes, RsBatch batch, uint32_t* __rest
 // Finish with ReduceScatterBatchPushKernel(doScatter=false).
 template <size_t ElemBytes>
 __global__ void ReduceScatterBatchPushStart(int myPe, int npes, RsBatch batch,
-                                            cco::ccoDevComm devComm, cco::ccoWindow_t heapWin,
+                                            cco::ccoDevComm devComm, uint32_t stride4G,
                                             uint8_t* __restrict__ staging,
                                             uint64_t* __restrict__ barrierCtr,
                                             uint64_t* __restrict__ arrived) {
   MORI_PT_IF(PT().tStart = wall_clock64();)
   const uint64_t pushGen = LoadPushGen(barrierCtr, myPe);
   detail::IssueRsBatch<ElemBytes>(myPe, npes, batch, /*async=*/true, devComm,
-                                  heapWin->stride4G, staging, barrierCtr, arrived, pushGen);
+                                  stride4G, staging, barrierCtr, arrived, pushGen);
 }
 
 // ---------------------------------------------------------------------------
@@ -594,11 +592,10 @@ __global__ void ReduceScatterBatchPushStart(int myPe, int npes, RsBatch batch,
 // ---------------------------------------------------------------------------
 template <int NumVecs, int NPES, class ReduceOp, class T = typename ReduceOp::Type>
 __global__ void __launch_bounds__(256, 1)
-ReduceScatterPullKernel(int myPe, cco::ccoWindow_t heapWin,
+ReduceScatterPullKernel(int myPe, uint32_t stride4G,
                         const T* __restrict__ input, T* __restrict__ output,
                         size_t chunkElems, uint32_t* __restrict__ groupCtr,
                         uint64_t* __restrict__ arrived) {
-  const uint32_t stride4G = heapWin->stride4G;
   // In block 0's first wave every lane loads this before lane myPe posts.
   const uint64_t gen = AtomicLoad<EAgentScope>(&arrived[myPe]) & ~1ULL;
   GenBarrier<true>(arrived, gen + 1, myPe, NPES, stride4G);

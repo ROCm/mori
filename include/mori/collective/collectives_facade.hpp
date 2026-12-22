@@ -110,20 +110,22 @@ class CollectivesFacade {
   CollectivesFacade& operator=(const CollectivesFacade&) = delete;
 
   // This device's rank within the (sub-)communicator, the communicator size,
-  // and the global PE of rank 0 (rank r is PE PeBase() + r).
+  // and the global PE of rank 0 and PE stride (rank r is PE
+  // PeBase() + r * PeStride()).
   int MyPe() const { return myPe_; }
   int NumPes() const { return nPes_; }
   int PeBase() const { return peBase_; }
+  int PeStride() const { return peStride_; }
 
   static bool PullNpesSupported(int n) { return n == 2 || n == 4 || n == 8; }
 
   // Creates a facade for rank `myPe` of a (sub-)communicator of `nPes` ranks,
-  // where rank r maps to global PE rank_to_pe[r]. Only contiguous mappings
-  // (rank_to_pe[r] == rank_to_pe[0] + r) within this node's LSA team are
-  // supported. Collectives of different communicators on the same device may
-  // interleave but must not run concurrently: they share staging and SDMA queues.
-  // Gen-barrier and completion flags are per PE range (kCommCtlWords); permute
-  // flags are pairwise and global.
+  // where rank r maps to global PE rank_to_pe[r]. Only mappings with a constant
+  // positive stride (rank_to_pe[r] == rank_to_pe[0] + r * stride) within this
+  // node's LSA team are supported. Collectives of different communicators on
+  // the same device may interleave but must not run concurrently: they share
+  // staging and SDMA queues. Gen-barrier and completion flags are per PE set
+  // (kCommCtlWords); permute flags are pairwise and global.
   static std::unique_ptr< CollectivesFacade > Get(int myPe, int nPes,
                                                 const int *rank_to_pe) {
     auto *state = GetState();
@@ -140,22 +142,35 @@ class CollectivesFacade {
       return nullptr;
     }
     const int peBase = rank_to_pe[0];
+    const int peStride = nPes > 1 ? rank_to_pe[1] - peBase : 1;
+    if (peStride < 1) {
+      FACADE_PRINTF("rank_to_pe must ascend: rank_to_pe[0]=%d, rank_to_pe[1]=%d", peBase,
+                    rank_to_pe[1]);
+      return nullptr;
+    }
     for (int i = 0; i < nPes; ++i) {
-      if (rank_to_pe[i] != peBase + i) {
-        FACADE_PRINTF("rank_to_pe must be contiguous: rank_to_pe[%d]=%d, expected %d",
-                      i, rank_to_pe[i], peBase + i);
+      if (rank_to_pe[i] != peBase + i * peStride) {
+        FACADE_PRINTF("rank_to_pe must have a constant stride: rank_to_pe[%d]=%d, expected %d",
+                      i, rank_to_pe[i], peBase + i * peStride);
         return nullptr;
       }
     }
-    const int lsaSize = state->devComm.lsaSize;
-    if (peBase < 0 || peBase + nPes > lsaSize) {
-      FACADE_PRINTF("PE range [%d, %d) exceeds the LSA team size %d", peBase,
-                    peBase + nPes, lsaSize);
+    const int lsaSize = std::min(state->devComm.lsaSize, kCCLMaxPeers);
+    const int lastPe = peBase + (nPes - 1) * peStride;
+    if (peBase < 0 || lastPe >= lsaSize) {
+      FACADE_PRINTF("PEs %d..%d (stride %d) exceed the LSA team size %d", peBase, lastPe,
+                    peStride, lsaSize);
       return nullptr;
     }
-    if (peBase + myPe != state->devComm.lsaRank) {
+    if (peBase + myPe * peStride != state->devComm.lsaRank) {
       FACADE_PRINTF("rank %d maps to PE %d, but this device is PE %d", myPe,
-                    peBase + myPe, state->devComm.lsaRank);
+                    peBase + myPe * peStride, state->devComm.lsaRank);
+      return nullptr;
+    }
+    auto** handles = SdmaHandles(*state, peBase, peStride);
+    if (handles == nullptr) {
+      FACADE_PRINTF("failed to build the SDMA queue table for PE base %d, stride %d", peBase,
+                    peStride);
       return nullptr;
     }
 
@@ -192,7 +207,8 @@ class CollectivesFacade {
       }
     }
     return std::unique_ptr<CollectivesFacade>(
-                   new CollectivesFacade(*state, myPe, nPes, peBase, logS, mode));
+                   new CollectivesFacade(*state, myPe, nPes, peBase, peStride, handles,
+                                         logS, mode));
   }
 
   // CCO-backed factory. Records the device's CCO comm, and registers ONE big 
@@ -278,6 +294,10 @@ class CollectivesFacade {
                     state.devComm.sdma.sdmaNumQueue);
       return -1;
     }
+    // The window descriptor is device memory.
+    cco::ccoWindowDevice win;
+    HIP_RUNTIME_CHECK(hipMemcpy(&win, state.heapWin, sizeof(win), hipMemcpyDeviceToHost));
+    state.stride4G = win.stride4G;
     return 0;
   }
 
@@ -506,7 +526,7 @@ class CollectivesFacade {
     uint32_t* groupCtr{nullptr};  // local, sub-region of the permuteNum buffer
     uint64_t* permuteCtr{nullptr};  // symmetric, consolidated permute handshake flags
                                       // [kPermuteFlagSlots][kCCLMaxPeers] (slot [idx][p] written by PE p)
-    uint64_t* commCtl{nullptr};  // symmetric, [kCommCtlSlots][kCommCtlWords] per-range
+    uint64_t* commCtl{nullptr};  // symmetric, [kCommCtlSlots][kCommCtlWords] per-PE-set
                                  // gen-barrier flags + SDMA completion slots
     cco::ccoComm* ccoComm{nullptr};
     // Static heap: one symmetric window backing all user buffers. Sub-allocated
@@ -518,12 +538,23 @@ class CollectivesFacade {
     // CCO-backed push: staging (above) is a sub-region of heapWin (peer-writable
     // SDMA target); devComm is the SDMA device comm.
     cco::ccoDevComm devComm{};
+    uint32_t stride4G{0};  // heapWin's flat-VA stride between consecutive PEs
+    // SDMA queue tables of the strided communicators (see SdmaHandles), kept
+    // until teardown: queued launches hold the pointers.
+    struct StridedHandles {
+      int peBase, peStride;
+      cco::ccoSdmaQueueDeviceHandle** table;
+    };
+    std::vector<StridedHandles> stridedHandles;
     int MP_count{0};    // Number of CUs per device
     int maxNBlocks{0};  // MORI_CCL_MAX_NBLOCKS grid cap (default 128); <= 0 means no cap
 
     // Release this device's heap window, counters, and SDMA comm. Staging is a
     // sub-region of heapWin, so it needs no separate deregistration.
     ~SharedState() {
+      for (const auto& h : stridedHandles) {
+        HIP_RUNTIME_CHECK(hipFree(h.table));
+      }
       // heapVA holds only VA bookkeeping (no device memory); release it before
       // the window it indexes into is torn down.
       heapVA.reset();
@@ -563,7 +594,7 @@ class CollectivesFacade {
     state.permuteCtr = reinterpret_cast<uint64_t*>(
         static_cast<uint8_t*>(state.staging) + maxStagingBytes);
     // Per-communicator gen-barrier flags and SDMA completion slots, one slot per
-    // contiguous PE range (see kCommCtlWords); never reset after this.
+    // PE set (see kCommCtlWords); never reset after this.
     state.commCtl = state.permuteCtr + kPermuteFlagSlots * kCCLMaxPeers;
     HIP_RUNTIME_CHECK(hipMemset(state.permuteCtr, 0, controlBytes));
     return 0;
@@ -615,18 +646,43 @@ class CollectivesFacade {
     return v;
   }
 
-  // The kernels run in the communicator's local rank space [0, nPes): the flat-VA
-  // peer delta (peer - myPe) is unchanged by the PE base, the SDMA queue table is
-  // shifted so local rank r addresses global PE peBase + r, and the barrier and
-  // completion slots come from this range's own control slot.
-  CollectivesFacade(SharedState& state, int myPe, int nPes, int peBase, int logS,
-                    RsMode mode) :
-           state_(state), myPe_(myPe), nPes_(nPes), peBase_(peBase),
-           logS_(logS), mode_(mode), devComm_(state.devComm),
+  // The SDMA queue table of the PEs peBase + r * peStride, indexed by r: a
+  // suffix of the device's own table at stride 1, else a gathered copy that is
+  // built once per (peBase, peStride) and owned by `state`.
+  static cco::ccoSdmaQueueDeviceHandle** SdmaHandles(SharedState& state, int peBase,
+                                                     int peStride) {
+    auto** all = state.devComm.sdma.deviceHandles;
+    if (peStride == 1) return all + peBase;
+    for (const auto& h : state.stridedHandles) {
+      if (h.peBase == peBase && h.peStride == peStride) return h.table;
+    }
+    const int n = (state.devComm.lsaSize - 1 - peBase) / peStride + 1;
+    cco::ccoSdmaQueueDeviceHandle** table = nullptr;
+    if (hipMalloc(reinterpret_cast<void**>(&table), n * sizeof(*table)) != hipSuccess) {
+      return nullptr;
+    }
+    for (int r = 0; r < n; ++r) {
+      HIP_RUNTIME_CHECK(hipMemcpy(table + r, all + peBase + r * peStride, sizeof(*table),
+                                  hipMemcpyDeviceToDevice));
+    }
+    state.stridedHandles.push_back({peBase, peStride, table});
+    return table;
+  }
+
+  // The kernels run in the communicator's local rank space [0, nPes), where
+  // rank r is global PE peBase + r * peStride: the flat-VA delta between two
+  // ranks is their rank delta times stride4G_, the SDMA queue table `handles`
+  // is indexed by rank, and the barrier and completion slots come from this PE
+  // set's own control slot.
+  CollectivesFacade(SharedState& state, int myPe, int nPes, int peBase, int peStride,
+                    cco::ccoSdmaQueueDeviceHandle** handles, int logS, RsMode mode) :
+           state_(state), myPe_(myPe), nPes_(nPes), peBase_(peBase), peStride_(peStride),
+           logS_(logS), mode_(mode), stride4G_(state.stride4G * peStride),
+           devComm_(state.devComm),
            barrierCtr_(state.commCtl +
-                       (peBase * kCCLMaxPeers + nPes - 1) * kCommCtlWords),
+                       CommCtlSlot(peBase, peStride, nPes) * kCommCtlWords),
            arrived_(barrierCtr_ + kCCLMaxPeers) {
-    devComm_.sdma.deviceHandles += peBase;
+    devComm_.sdma.deviceHandles = handles;
   }
 
   RsMode resolveMode(size_t totalBytes, bool allReduce) const;
@@ -697,10 +753,11 @@ class CollectivesFacade {
 
 private:
   SharedState& state_;
-  int myPe_, nPes_, peBase_, logS_;
+  int myPe_, nPes_, peBase_, peStride_, logS_;
   RsMode mode_;
-  cco::ccoDevComm devComm_;  // state_.devComm with the SDMA tables shifted by peBase_
-  uint64_t* barrierCtr_;     // this range's control slot in state_.commCtl
+  uint32_t stride4G_;        // flat-VA stride between consecutive ranks
+  cco::ccoDevComm devComm_;  // state_.devComm with this communicator's SDMA queue table
+  uint64_t* barrierCtr_;     // this PE set's control slot in state_.commCtl
   uint64_t* arrived_;        // barrierCtr_ + kCCLMaxPeers
   // The async collective awaiting AsyncDone.
   enum class AsyncOp {

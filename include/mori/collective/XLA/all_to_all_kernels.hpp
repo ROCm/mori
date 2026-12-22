@@ -52,10 +52,9 @@ namespace ccl {
 template <int Flags>
 __global__ void AllToAllPushKernel(int myPe, int npes, const AddressPairs pairs,
                                    size_t chunkBytes, cco::ccoDevComm devComm,
-                                   cco::ccoWindow_t heapWin,
+                                   uint32_t stride4G,
                                    uint64_t* __restrict__ barrierCtr,
                                    uint64_t* __restrict__ arrived) {
-  const uint32_t stride4G = heapWin->stride4G;
   MORI_PT(const uint64_t tEntry = wall_clock64();)
   // Every lane of the first wave reads my slot before lane myPe posts. A
   // kAsyncDone launch finds the start's pushGen - 1 there, so it gets the same.
@@ -133,10 +132,9 @@ __global__ void RaggedAllToAllPushKernel(int myPe, int npes, const void* input, 
                                          const int64_t* __restrict__ sendSizes,
                                          const int64_t* __restrict__ outOffs, int U,
                                          size_t rowBytes, cco::ccoDevComm devComm,
-                                         cco::ccoWindow_t heapWin,
+                                         uint32_t stride4G,
                                          uint64_t* __restrict__ barrierCtr,
                                          uint64_t* __restrict__ arrived) {
-  const uint32_t stride4G = heapWin->stride4G;
   MORI_PT(const uint64_t tEntry = wall_clock64();)
   const uint64_t pushGen = LoadPushGen(barrierCtr, myPe);
 
@@ -192,10 +190,9 @@ __global__ void RaggedAllToAllPushKernel(int myPe, int npes, const void* input, 
 // reading my send slots).
 template <int NPES, int NumVecs>
 __global__ void __launch_bounds__(256, 1)
-AllToAllPullKernel(int myPe, int npes, cco::ccoWindow_t heapWin,
+AllToAllPullKernel(int myPe, int npes, uint32_t stride4G,
                     const AddressPairs pairs, size_t chunkBytes,
                     uint32_t* __restrict__ groupCtr, uint64_t* __restrict__ arrived) {
-  const uint32_t stride4G = heapWin->stride4G;
   // Hoist the per-thread-indexed dests into LDS once per block, so the copy
   // loop's statically indexed dsts[j] needs no kernel-argument reloads.
   __shared__ uint8_t* dsts[NPES];

@@ -43,8 +43,8 @@
 //   --logS   push slice count log2, -1 = auto                          [0]
 //   --warmup <n>                                                       [2]
 //   --iters  <n>                                                       [5]
-//   --sub    base:n run on the contiguous sub-communicator of PEs
-//            [base, base+n); size is then split over n ranks        [0:npes]
+//   --sub    base:n[:stride] run on the sub-communicator of PEs
+//            base + r*stride, r < n; size is then split over n ranks [0:npes:1]
 //   --tuple  all_gather / collective_permute / reduce_scatter: issue <n> calls
 //            (separate buffers) inside one GroupStart/GroupEnd, so they are
 //            batched into tuples of at most Size per launch            [1]
@@ -129,11 +129,12 @@ struct Config {
   int logS{0};
   int warmup{2};
   int iters{5};
-  // --sub base:n runs the collective on the contiguous sub-communicator of PEs
-  // [subBase, subBase + subN); the other PEs only join the host barriers.
-  // Defaults to the whole world (0:npes).
+  // --sub base:n[:stride] runs the collective on the sub-communicator of PEs
+  // subBase + r * subStride, r < subN; the other PEs only join the host
+  // barriers. Defaults to the whole world (0:npes:1).
   int subBase{0};
   int subN{0};
+  int subStride{1};
   bool mix{false};
   int tuple{1};  // --tuple: grouped all_gather / collective_permute / reduce_scatter calls
   bool mixedSizes{false};
@@ -860,17 +861,18 @@ static void RunThreaded(const Config& cfg, const ccoUniqueId& uid, ThreadInfo& i
   hipStream_t stream;
   HIP_RUNTIME_CHECK(hipStreamCreate(&stream));
 
-  // Runs the collective on the contiguous communicator [base, base + n); the PEs
-  // outside it only match the two host barriers RunCollective issues.
-  auto runOn = [&](int base, int n) {
-    if (myPe < base || myPe >= base + n) {
+  // Runs the collective on the communicator of PEs base + r * stride, r < n; the
+  // PEs outside it only match the two host barriers RunCollective issues.
+  auto runOn = [&](int base, int n, int stride) {
+    const int rank = (myPe - base) / stride;
+    if (myPe < base || (myPe - base) % stride != 0 || rank >= n) {
       ccoBarrierAll(comm);
       ccoBarrierAll(comm);
       return 0;
     }
     std::vector<int> rank_to_pe(n);
-    std::iota(rank_to_pe.begin(), rank_to_pe.end(), base);
-    auto facade = CollectivesFacade::Get(myPe - base, n, rank_to_pe.data());
+    for (int r = 0; r < n; ++r) rank_to_pe[r] = base + r * stride;
+    auto facade = CollectivesFacade::Get(rank, n, rank_to_pe.data());
     if (facade == nullptr) {
       XPUT("ERROR: No CollectivesFacade for device %d", info.deviceId);
       return 1;
@@ -879,14 +881,14 @@ static void RunThreaded(const Config& cfg, const ccoUniqueId& uid, ThreadInfo& i
         !facade->SetPushLogSlices(cfg.logS)) {
       return 1;
     }
-    return RunCollective(cfg, facade.get(), comm, myPe - base, n, stream);
+    return RunCollective(cfg, facade.get(), comm, rank, n, stream);
   };
 
   int rc = 1;
   if (CollectivesFacade::Create(comm, cfg.heapBytes, cfg.stagingBytes) != 0) {
     XPUT("ERROR: Failed to create CollectivesFacade");
   } else {
-    rc = runOn(cfg.subBase, cfg.subN);
+    rc = runOn(cfg.subBase, cfg.subN, cfg.subStride);
     if (cfg.mix) {
       // Only the sub-communicator's PEs allocated buffers above, so their heaps
       // now differ from the idle PEs'. Barrier, then reclaim every user buffer
@@ -895,7 +897,7 @@ static void RunThreaded(const Config& cfg, const ccoUniqueId& uid, ThreadInfo& i
       // at the same symmetric offsets on every rank.
       ccoBarrierAll(comm);
       CollectivesFacade::Reset();
-      const int rcFull = runOn(0, cfg.npes);
+      const int rcFull = runOn(0, cfg.npes, 1);
       rc = rc != 0 ? rc : rcFull;
     }
   }
@@ -983,7 +985,7 @@ static void Usage(const char* prog) {
   XPUT("Usage: %s --coll <name> --npes <n> --size <num_elems> "
        "[--dtype f32|bf16|f16|s32|s64|u8] [--op sum|prod|min|max] "
        "[--mode push|pull|auto|alt (alt: flip push/pull every call)] "
-       "[--logS <n>, -1 = auto] [--warmup <n>] [--iters <n>] [--sub base:n [--mix]] "
+       "[--logS <n>, -1 = auto] [--warmup <n>] [--iters <n>] [--sub base:n[:stride] [--mix]] "
        "[--tuple <n>] [--mixed-sizes] [--async] [--staging <bytes>] "
        "[--row <elems>] [--updates <n>] [--zero-frac <f>] [--seed <n>] [--uniform]\n"
        "  coll: reduce_scatter|all_reduce|all_gather|all_to_all|collective_permute|"
@@ -1096,8 +1098,8 @@ int main(int argc, char* argv[]) {
     } else if (!std::strcmp(argv[i], "--iters")) {
       cfg.iters = std::atoi(need("--iters"));
     } else if (!std::strcmp(argv[i], "--sub")) {
-      if (std::sscanf(need("--sub"), "%d:%d", &cfg.subBase, &cfg.subN) != 2) {
-        XPUT("ERROR: --sub expects base:n");
+      if (std::sscanf(need("--sub"), "%d:%d:%d", &cfg.subBase, &cfg.subN, &cfg.subStride) < 2) {
+        XPUT("ERROR: --sub expects base:n[:stride]");
         return 1;
       }
     } else if (!std::strcmp(argv[i], "--mix")) {
@@ -1143,8 +1145,10 @@ int main(int argc, char* argv[]) {
     cfg.subBase = 0;
     cfg.subN = cfg.npes;
   }
-  if (cfg.subBase < 0 || cfg.subN < 1 || cfg.subBase + cfg.subN > cfg.npes) {
-    XPUT("ERROR: --sub %d:%d must lie within [0, %d)", cfg.subBase, cfg.subN, cfg.npes);
+  if (cfg.subBase < 0 || cfg.subN < 1 || cfg.subStride < 1 ||
+      cfg.subBase + (cfg.subN - 1) * cfg.subStride >= cfg.npes) {
+    XPUT("ERROR: --sub %d:%d:%d must lie within [0, %d)", cfg.subBase, cfg.subN, cfg.subStride,
+         cfg.npes);
     return 1;
   }
   if (cfg.tuple < 1 || (cfg.tuple > 1 && cfg.coll != Collective::kAllGather &&
@@ -1186,9 +1190,10 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
-  XPUT("collectives_benchmark: coll=%s npes=%d sub=%d:%d%s size=%zu dtype=%s op=%s mode=%s "
+  XPUT("collectives_benchmark: coll=%s npes=%d sub=%d:%d:%d%s size=%zu dtype=%s op=%s mode=%s "
        "logS=%d",
-       CollName(cfg.coll), cfg.npes, cfg.subBase, cfg.subN, cfg.mix ? " (mix)" : "",
+       CollName(cfg.coll), cfg.npes, cfg.subBase, cfg.subN, cfg.subStride,
+       cfg.mix ? " (mix)" : "",
        cfg.numElems,
        detail::DataTypeName(cfg.dt),
        detail::ReduceOpName(cfg.op),

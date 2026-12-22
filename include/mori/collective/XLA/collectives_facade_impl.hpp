@@ -168,10 +168,10 @@ hipError_t CollectivesFacade::reduceScatterImpl(const void* input_v, void* outpu
   if (mode == RsMode::kPull) {
     // The kernel resolves peer pe's copy of `input` device-side by the same
     // flat-VA rank delta the push path uses: input + (pe - myPe)*stride4G<<32,
-    // with stride4G read from heapWin_.
+    // with stride4G the communicator's (stride4G_).
     return detail::DispatchNpes(nPes_, [&](auto NPES_c) {
       ReduceScatterPullKernel<NumVecs, decltype(NPES_c)::value, ReduceOp>
-          <<<blocks, kThreads, 0, stream>>>(myPe_, state_.heapWin,
+          <<<blocks, kThreads, 0, stream>>>(myPe_, stride4G_,
                                   reinterpret_cast<const ComputeT*>(input),
                                   reinterpret_cast<ComputeT*>(output), chunkElemsC,
                                   state_.groupCtr, barrierCtr_);
@@ -193,7 +193,7 @@ hipError_t CollectivesFacade::reduceScatterImpl(const void* input_v, void* outpu
   if (phase == kAsyncStart) {
     // Start only: issue the SDMA scatter and exit; AsyncDone reduces.
     ReduceScatterPushStart<ComputeT><<<1, 64, 0, stream>>>(
-        myPe_, nPes_, logS, chunkElemsC, devComm_, state_.heapWin,
+        myPe_, nPes_, logS, chunkElemsC, devComm_, stride4G_,
         reinterpret_cast<const ComputeT*>(input),
         reinterpret_cast<ComputeT*>(state_.staging), barrierCtr_, arrived_);
   } else {
@@ -202,7 +202,7 @@ hipError_t CollectivesFacade::reduceScatterImpl(const void* input_v, void* outpu
     // count and facade state, so a kAsyncDone launch matches its start.
     ReduceScatterPushKernel<NumVecs, ReduceOp><<<blocks, kThreads, 0, stream>>>(
         myPe_, nPes_, logS, reinterpret_cast<ComputeT*>(output),
-        state_.groupCtr, chunkElemsC, devComm_, state_.heapWin,
+        state_.groupCtr, chunkElemsC, devComm_, stride4G_,
         reinterpret_cast<const ComputeT*>(input),
         reinterpret_cast<ComputeT*>(state_.staging), barrierCtr_, arrived_,
         /*doScatter=*/phase == kSync);
@@ -226,11 +226,11 @@ hipError_t CollectivesFacade::reduceScatterBatchImpl(const RsBatch& batch, hipSt
   if (phase == kAsyncStart) {
     // Start only: issue the SDMA scatter and exit; AsyncDone reduces.
     ReduceScatterBatchPushStart<sizeof(ComputeT)><<<1, 64, 0, stream>>>(
-        myPe_, nPes_, batch, devComm_, state_.heapWin, static_cast<uint8_t*>(state_.staging),
+        myPe_, nPes_, batch, devComm_, stride4G_, static_cast<uint8_t*>(state_.staging),
         barrierCtr_, arrived_);
   } else {
     ReduceScatterBatchPushKernel<NumVecs, Op><<<blocks, kThreads, 0, stream>>>(
-        myPe_, nPes_, batch, state_.groupCtr, devComm_, state_.heapWin,
+        myPe_, nPes_, batch, state_.groupCtr, devComm_, stride4G_,
         reinterpret_cast<ComputeT*>(state_.staging), barrierCtr_, arrived_,
         /*doScatter=*/phase == kSync);
   }
@@ -412,7 +412,7 @@ hipError_t CollectivesFacade::allReduceImpl(const void* input_v, void* output_v,
     // only). No SDMA/staging; entry+exit GenBarrier rounds on barrierCtr.
     return detail::DispatchNpes(nPes_, [&](auto NPES_c) {
       AllReducePullKernel<NumVecs, decltype(NPES_c)::value, ReduceOp>
-          <<<blocks, kThreads, 0, stream>>>(myPe_, state_.heapWin,
+          <<<blocks, kThreads, 0, stream>>>(myPe_, stride4G_,
                                             reinterpret_cast<const ComputeT*>(input),
                                             reinterpret_cast<ComputeT*>(output),
                                             strideElemsC, myElemsC,
@@ -445,7 +445,7 @@ hipError_t CollectivesFacade::allReduceImpl(const void* input_v, void* output_v,
   AllReducePushKernel<NumVecs, ReduceOp><<<blocks, kThreads, 0, stream>>>(
         myPe_, nPes_, logS, reinterpret_cast<const ComputeT*>(input),
         reinterpret_cast<ComputeT*>(output), state_.groupCtr, strideElemsC, totalElemsC,
-        devComm_, reinterpret_cast<ComputeT*>(state_.staging), state_.heapWin,
+        devComm_, reinterpret_cast<ComputeT*>(state_.staging), stride4G_,
         barrierCtr_, arrived_);
   return hipGetLastError();
 }
@@ -507,7 +507,7 @@ hipError_t CollectivesFacade::launchAllGather(const AllGatherGroup& g, bool isAs
   if (startAsync(isAsync)) {
     // Start only: issue the SDMA scatter and exit; AsyncDone waits for it.
     AllGatherPushKernel<kAsyncStart><<<1, kThreads, 0, stream>>>(myPe_, nPes_, tuple,
-                                     devComm_, state_.heapWin, barrierCtr_, arrived_);
+                                     devComm_, stride4G_, barrierCtr_, arrived_);
     hipError_t err = hipGetLastError();
     if (err == hipSuccess) pending_ = {AsyncOp::kAllGather};
     return err;
@@ -531,7 +531,7 @@ hipError_t CollectivesFacade::launchAllGather(const AllGatherGroup& g, bool isAs
     // above guarantees nPes_ is 2/4/8, so DispatchNpes never hits its default.
     return detail::DispatchNpes(nPes_, [&](auto NPES_c) {
       AllGatherPullKernel<decltype(NPES_c)::value, kPullCopyVecs><<<blocks, kPullThreads, 0, stream>>>(
-          myPe_, nPes_, state_.heapWin, input, output, chunkBytes, state_.groupCtr,
+          myPe_, nPes_, stride4G_, input, output, chunkBytes, state_.groupCtr,
           barrierCtr_);
       return hipGetLastError();
     });
@@ -539,7 +539,7 @@ hipError_t CollectivesFacade::launchAllGather(const AllGatherGroup& g, bool isAs
   // Single block: SDMA pushes every entry's shard to every peer's output[myPe]
   // slot (+ self).
   AllGatherPushKernel<kSync><<<1, kThreads, 0, stream>>>(myPe_, nPes_, tuple,
-                                     devComm_, state_.heapWin, barrierCtr_, arrived_);
+                                     devComm_, stride4G_, barrierCtr_, arrived_);
   return hipGetLastError();
 }
 
@@ -553,15 +553,15 @@ hipError_t CollectivesFacade::AsyncDone(hipStream_t stream) {
       return hipSuccess;
     case AsyncOp::kAllGather:
       AllGatherPushKernel<kAsyncDone><<<1, kThreads, 0, stream>>>(myPe_, nPes_, CopyTuple{},
-                       devComm_, state_.heapWin, barrierCtr_, arrived_);
+                       devComm_, stride4G_, barrierCtr_, arrived_);
       break;
     case AsyncOp::kAllToAll:
       AllToAllPushKernel<kAsyncDone><<<1, kThreads, 0, stream>>>(myPe_, nPes_, AddressPairs{}, 0,
-                       devComm_, state_.heapWin, barrierCtr_, arrived_);
+                       devComm_, stride4G_, barrierCtr_, arrived_);
       break;
     case AsyncOp::kRaggedAllToAll:
       RaggedAllToAllPushKernel<kAsyncDone><<<1, kThreads, 0, stream>>>(myPe_, nPes_, nullptr,
-                       nullptr, nullptr, nullptr, nullptr, 0, 0, devComm_, state_.heapWin,
+                       nullptr, nullptr, nullptr, nullptr, 0, 0, devComm_, stride4G_,
                        barrierCtr_, arrived_);
       break;
     case AsyncOp::kPermute:
@@ -614,7 +614,7 @@ hipError_t CollectivesFacade::RunAllToAll(const AddressVector& addrs, size_t chu
     // Start only: issue the SDMA scatter and exit; AsyncDone waits for it.
     AllToAllPushKernel<kAsyncStart><<<1, kThreads, 0, stream>>>(myPe_, nPes_,
                       pairs, chunkBytes, devComm_,
-                      state_.heapWin, barrierCtr_, arrived_);
+                      stride4G_, barrierCtr_, arrived_);
     hipError_t err = hipGetLastError();
     if (err == hipSuccess) pending_ = {AsyncOp::kAllToAll};
     return err;
@@ -637,7 +637,7 @@ hipError_t CollectivesFacade::RunAllToAll(const AddressVector& addrs, size_t chu
     // above guarantees nPes_ is 2/4/8, so DispatchNpes never hits its default.
     return detail::DispatchNpes(nPes_, [&](auto NPES_c) {
       AllToAllPullKernel<decltype(NPES_c)::value, kPullCopyVecs><<<blocks, kPullThreads, 0, stream>>>(
-          myPe_, nPes_, state_.heapWin, pairs, chunkBytes, state_.groupCtr,
+          myPe_, nPes_, stride4G_, pairs, chunkBytes, state_.groupCtr,
           barrierCtr_);
       return hipGetLastError();
     });
@@ -645,7 +645,7 @@ hipError_t CollectivesFacade::RunAllToAll(const AddressVector& addrs, size_t chu
   // Single block: SDMA pushes each send slot p to peer p's recv slot (+ self).
   AllToAllPushKernel<kSync><<<1, kThreads, 0, stream>>>(myPe_, nPes_, 
                     pairs, chunkBytes, devComm_,
-                    state_.heapWin, barrierCtr_, arrived_);
+                    stride4G_, barrierCtr_, arrived_);
   return hipGetLastError();
 }
 
@@ -670,14 +670,14 @@ hipError_t CollectivesFacade::RunRaggedAllToAll(const void* input, void* output,
   if (startAsync(isAsync)) {
     RaggedAllToAllPushKernel<kAsyncStart><<<1, kThreads, 0, stream>>>(myPe_, nPes_, input,
                       output, inOffs, sendSizes, outOffs, numUpdates, rowBytes, devComm_,
-                      state_.heapWin, barrierCtr_, arrived_);
+                      stride4G_, barrierCtr_, arrived_);
     hipError_t err = hipGetLastError();
     if (err == hipSuccess) pending_ = {AsyncOp::kRaggedAllToAll};
     return err;
   }
   RaggedAllToAllPushKernel<kSync><<<1, kThreads, 0, stream>>>(myPe_, nPes_, input, output,
                     inOffs, sendSizes, outOffs, numUpdates, rowBytes, devComm_,
-                    state_.heapWin, barrierCtr_, arrived_);
+                    stride4G_, barrierCtr_, arrived_);
   return hipGetLastError();
 }
 
@@ -761,9 +761,9 @@ hipError_t CollectivesFacade::launchPermute(const PermuteGroup& g, bool isAsync)
   hipStream_t stream = g.stream;
   // The permute kernels address peers by global LSA rank (heapWin->lsaRank) with
   // the unshifted devComm, so map the communicator-local ranks to global PEs.
-  const int dstPe = g.dstPe >= 0 ? g.dstPe + peBase_ : -1;
-  const int srcPe = g.srcPe >= 0 ? g.srcPe + peBase_ : -1;
-  const int npes = peBase_ + nPes_;
+  const int dstPe = g.dstPe >= 0 ? peBase_ + g.dstPe * peStride_ : -1;
+  const int srcPe = g.srcPe >= 0 ? peBase_ + g.srcPe * peStride_ : -1;
+  const int npes = peBase_ + (nPes_ - 1) * peStride_ + 1;
   constexpr int kThreads = 64;
   if (startAsync(isAsync)) {
     // Start only: issue the SDMA copies and exit; AsyncDone waits for them.
