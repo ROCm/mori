@@ -262,8 +262,8 @@ class EpDispatchCombineOp:
     ):
         n_tokens = self.config.max_num_inp_token_per_rank
         has_weights = weights is not None
-        # Routing mode gathers from caller-owned maps/count rather than handle state
-        # and skips resetting the handle's shared receive count.
+        # Routing mode gathers from the caller-owned maps/count rather than handle
+        # state; LaunchCombine then zeroes the handle's receive count.
         has_routing = routing is not None
         is_inter = self._is_internode_v1()
         if has_routing:
