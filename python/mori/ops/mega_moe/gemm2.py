@@ -112,6 +112,7 @@ from .stage2 import (
     PROG_ONE,
     PUSH_U,
     RET_PKT_ROWS,
+    RET_PROG_LAG,
     RET_PROG_ROWS,
     RET_QUEUES,
     publish_flag,
@@ -125,7 +126,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 21
+G2_VER = 22
 #: ``tail``: an item claims its next ticket in its epilogue from this many rounds of tickets before the last one
 G2_LATE_ROUNDS = 3
 #: trace stamps per workgroup (int64) and items stamped per workgroup; item k's epilogue steps at
@@ -1075,6 +1076,7 @@ def compile_gemm2_8wave_sdma(
     # progress words: one per queue the return uses (NW), behind every PW rows of a run
     PW, NW, WCELLS = int(ret_prog_rows), 1 + RDUAL, layout.wsrc_cells
     assert PW == 0 or (PW % RP == 0 and PW >= RET_PROG_ROWS)
+    assert PW == 0 or layout.send_rows >= RP * NW * RET_PROG_LAG  # no word below 0
     MRG_J, PF_DEFB, PF_LINK = tuple(int(v) for v in mrg) or (0, 0, 0)
     if MRG_J and not (B16 and not tail and 1 <= MRG_J <= 7 and topk <= 16):
         raise ValueError("mrg: J in 1..7, with b16_rows, not tail")
@@ -3381,14 +3383,14 @@ def compile_gemm2_8wave_sdma(
                                         - fx.Int32(1)
                                     ) * fx.Int64(4)
                                     if go & is_word:
-                                        # rows up to each queue's last packet: a 4-byte copy can land before the copy
-                                        # just ahead of it
+                                        # rows short of each queue's last RET_PROG_LAG packets, tagged with the call
                                         comm_ops.store_i32_global_system_monotonic(
                                             fx.Int64(w.lsa_ptr(rank, 0)) + wsrc,
                                             land0
                                             + wb * fx.Int32(PW)
-                                            - fx.Int32(RP * NQ)
-                                            + fx.Int32(PROG_ONE if NW == 1 else 0),
+                                            - fx.Int32(RP * NQ * RET_PROG_LAG)
+                                            + fx.Int32(PROG_ONE if NW == 1 else 0)
+                                            + ((phase & fx.Int32(3)) << fx.Int32(30)),
                                         )
                                 cell = i - n_reg - pn  # from 0: completion packets
                                 is_end = (cell >= fx.Int32(0)) & last

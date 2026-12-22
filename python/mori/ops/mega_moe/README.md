@@ -334,10 +334,11 @@ per-XCD queues, its XCD's first. (6) After one grid barrier, the combine sums
 each token's rows (plus the shared row). With FP8 rows, on most calls, it
 does not wait for the whole return: behind every 32 rows of a run the sender
 also puts, on each queue it uses, a 4-byte copy of how many of the run's rows
-have landed (all but each queue's last packet) into the receiver's progress
-word, and each wave sums the tokens whose rows are all below their senders'
-words while the rest is still landing. Only the tokens left wait for the
-senders' flags.
+have landed (all but each queue's last 8 packets, with the call number's low
+bits on top) into the receiver's progress word, and each wave sums the tokens
+whose rows are all below their senders' words while the rest is still
+landing, until every completion packet is in. Only the tokens left wait for
+the senders' flags.
 
 Tile sizes, GEMM2 items, the layout and the combine are chosen per call from
 this rank's token count and `max_tokens`; each choice is a separate build, and
@@ -390,15 +391,21 @@ Why these choices (measured on MI355X):
   then counts toward its return chunk. An item takes its next ticket only
   after that wait, so no claimed ticket waits behind it.
 - A token's rows come from up to 6 ranks, and almost every token has one in
-  some rank's last return packets, so a token rarely gets its rows sooner;
-  the gain is the sums done while the rest lands. With FP8 rows the calls
-  took 0.3-2.5% less at T 1024-8192 on all six layouts, up to 1.4% less at
-  T 513.
-- Part of an SDMA copy can land after a 4-byte copy posted behind it on the
-  same queue (about once in 37 k calls of V4.1 Flash EP8 at T 2048: 256 bytes
-  or 4 KB of the copy just ahead). So a progress word vouches only for the
-  rows with a full packet behind them, as the completion packets do for the
-  whole run.
+  some rank's last return packets, so a token rarely gets its rows sooner; the
+  gain is the sums done while the rest lands. With FP8 rows the calls took
+  0.2-2.5% less at T 1024-8192 on V4.1 Flash, 0-1.5% on V4 Pro and 0-1.9% on
+  MiniMax M3, and about the same at T 513.
+- Part of an SDMA copy can land after copies posted behind it on the same
+  queue. A progress word right behind the rows it counts let a wrong token
+  through about once in 37 k calls of V4.1 Flash EP8 at T 2048 (256 bytes or
+  4 KB of the copy just ahead); a word one packet a queue short, 7 times in
+  1.43 M calls at T 513; 8 packets short, with a completion packet trusted
+  3 us after it was seen, once in 757 k. So a word counts only the rows 8
+  packets a queue ahead of it and carries the call number's low two bits (a
+  late word of the call before is not taken for this call's), and the sums
+  stop at the completion packets, leaving the rows no word covers to the
+  reduce after the flags: no wrong token in 3.05 M calls at T 513, 562 k at
+  T 1024 and 394 k at T 2048, each call checked.
 
 Small path: a third window. Each rank runs the kernel of its own `T`'s nearest
 token bucket (1, 4, 8, ..., 256, and 512 at capacity 512, plus a few

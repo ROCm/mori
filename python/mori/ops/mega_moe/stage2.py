@@ -42,11 +42,13 @@ the sending rank above it (``INV_SRC_SHIFT``), or -1. The SENDER writes it -- GE
 no table. ``sig`` is scratch for the 4-byte put that carries the completion signal.
 
 Progress words: behind every so many rows of its run (a multiple of ``RET_PROG_ROWS``), a sender puts
-a 4-byte copy of the landing row its rows have reached into ``prog[q * npes + sender]`` on each queue
-``q`` it uses, each from its own source cell. A sender on one queue marks its words ``PROG_ONE``: that
+a 4-byte copy of the landing row its rows have reached, short of each queue's last ``RET_PROG_LAG``
+packets, into ``prog[q * npes + sender]`` on each queue ``q`` it uses, each from its own source cell,
+with the call number's low two bits on top. A sender on one queue marks its words ``PROG_ONE``: that
 word alone bounds its rows. Otherwise a row has landed when its landing row is below both of its
-sender's words. Once a queue's completion packet is in, its word counts as every row. Block 0 of the
-combine zeroes the words once it has seen every completion packet of the call.
+sender's words. Once a queue's completion packet is in, the early combine stops waiting for it and
+leaves the rows no word covers to the reduce after the flags. Block 0 of the combine zeroes the words
+once it has seen every completion packet of the call.
 
 ``flags[src]`` says "src's data for call n has landed". ``done[dst]`` says "dst has finished
 reading call n": a sender waits for it before overwriting that peer's ``R`` and ``inv`` with call
@@ -108,6 +110,8 @@ RET_QUEUES = 2
 RET_PKT_ROWS = 4
 #: the fewest rows of a run between two progress words (the word source cells are sized for it)
 RET_PROG_ROWS = 32
+#: packets a queue a progress word trails: part of a copy can land after copies posted behind it
+RET_PROG_LAG = 8
 #: a progress word of a sender on one queue (its queue-0 word bounds all its rows)
 PROG_ONE = 1 << 29
 #: an inv entry's source rank sits above its landing row
@@ -337,8 +341,8 @@ def build_combine(
     if EARLY and 2 * WAVE // topk > 32:
         raise ValueError(f"early needs topk >= 4, got {topk}")
     NCELL, PROG0, SR = RET_QUEUES * npes, layout.off_prog, layout.send_rows
-    # a queue whose completion packet is in: every row, and done
-    LANDED = INV_ROW_MASK | (1 << 30)
+    # bit 31 of a cell: its queue's completion packet is in
+    DONE = -(1 << 31)
     # the LDS mailbox: the words, the poll time, a vote a wave
     assert NCELL + 1 + 2 * BLOCK // WAVE <= WAVE
     POLL = 50  # 100 MHz ticks between two polls of the progress words by one workgroup
@@ -631,7 +635,10 @@ def build_combine(
                     if in_c:
                         c = fx.Int32(comm_ops.load_i32_global_system(prog_a))
                         e = fx.Int32(comm_ops.load_i32_global_system(end_a))
-                        c = ((e - phase) >= fx.Int32(0)).select(fx.Int32(LANDED), c)
+                        # a word of this call: the call number's low two bits on top
+                        okw = (c.shrui(fx.Int32(30)) & fx.Int32(3)) == (phase & fx.Int32(3))
+                        c = okw.select(c & fx.Int32((1 << 30) - 1), fx.Int32(0))
+                        c = ((e - phase) >= fx.Int32(0)).select(c | fx.Int32(DONE), c)
                         mbp[lane] = c
                 else:
                     if in_c:
@@ -639,12 +646,12 @@ def build_combine(
                 # lane s < npes: the landing row source s's rows have reached, and whether all its queues are done
                 fr = c & fx.Int32(INV_ROW_MASK)
                 two = (c & fx.Int32(PROG_ONE)) == fx.Int32(0)
-                fn = (c == fx.Int32(LANDED)).select(fx.Int32(1), fx.Int32(0))
+                fn = (c < fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
                 for q_ in range_constexpr(1, RET_QUEUES):
                     cq = fx.Int32(rocdl.ds_bpermute(T.i32, (lane + fx.Int32(q_ * npes)) * fx.Int32(4), c))
                     fq = cq & fx.Int32(INV_ROW_MASK)
                     fr = ((fq < fr) & two).select(fq, fr)
-                    fn = fn & (cq == fx.Int32(LANDED)).select(fx.Int32(1), fx.Int32(0))
+                    fn = fn & (cq < fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
                 open_ = (lane < fx.Int32(npes)) & (lane != fx.Int32(rank)) & (fn == fx.Int32(0))
                 fin_all = (fx.Int64(rocdl.ballot(T.i64, open_)) == fx.Int64(0)).select(fx.Int32(1), fx.Int32(0))
                 # the block's inv slots not in yet

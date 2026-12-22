@@ -109,8 +109,8 @@ workgroup 0 as the comm workgroup.
 5. After one grid barrier, the combine sums each token's rows. With FP8 rows,
    on most calls, it sums the tokens whose rows have landed while the rest of
    the return lands: behind every 32 rows of a run the sender puts a 4-byte
-   copy of how many have landed (all but each queue's last packet) into the
-   receiver's progress word.
+   copy of how many have landed (all but each queue's last 8 packets) into the
+   receiver's progress word. The sums stop once every completion packet is in.
 
 Small path: one launch of the vendored small-input kernel does the quant, the
 dispatch (CU stores into the peers' windows), GEMM1, GEMM2 and the combine,
