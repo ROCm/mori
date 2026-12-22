@@ -179,7 +179,7 @@ a `swiglu_limit`. An explicit `small=` accepts the layout's activation or
 - An instance that serves prefill and decode: pass `small=512` (or 256) and
   `max_tokens` on every call; calls with `max_tokens <= 512` take the small
   path. On a routed-only op some layouts switch earlier, where the big path is
-  faster (`_SMALL_TO` in `op.py`: from 305 to 481 tokens). Without
+  faster (`_SMALL_TO` in `op.py`: from 289 to 497 tokens). Without
   `max_tokens` every call takes the path of `m_max` (the big path, as several
   passes when `m_max` is above one pass).
 - With DP attention, `max_tokens` is the maximum of the per-rank token counts

@@ -174,11 +174,13 @@ _FP8_ROW_GROUP = 32
 #: a rank, hidden, inter, topk); routed-only op
 _SMALL_TO: dict[tuple, int] = {
     (True, 8, 48, 7168, 3072, 6): 480,  # V4 Pro EP8
-    (False, 8, 48, 7168, 3072, 6): 384,
-    (False, 8, 16, 6144, 3072, 4): 368,  # MiniMax M3 EP8
-    (True, 4, 96, 7168, 3072, 6): 432,  # V4 Pro EP4
-    (False, 4, 96, 7168, 3072, 6): 416,
-    (False, 4, 32, 6144, 3072, 4): 304,  # MiniMax M3 EP4
+    (False, 8, 48, 7168, 3072, 6): 416,
+    (False, 8, 48, 5120, 2304, 6): 496,  # V4.1 Flash EP8
+    (False, 8, 16, 6144, 3072, 4): 384,  # MiniMax M3 EP8
+    (True, 4, 96, 7168, 3072, 6): 416,  # V4 Pro EP4
+    (False, 4, 96, 7168, 3072, 6): 384,
+    (False, 4, 96, 5120, 2304, 6): 400,  # V4.1 Flash EP4
+    (False, 4, 32, 6144, 3072, 4): 288,  # MiniMax M3 EP4
 }
 #: 128-row GEMM1 tiles published at once (fixed-cost bit 128, with ``epi_t0``) in calls of these tokens (inclusive
 #: ranges), by (bf16 rows, ranks, experts a rank, hidden, inter, topk)

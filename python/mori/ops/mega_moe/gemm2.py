@@ -68,6 +68,8 @@ Persistent: one workgroup per CU; workgroup 0 is the comm workgroup, the others
 walk the (tile, N-block) work items.
 """
 
+import math
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir as _ir
@@ -126,7 +128,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 22
+G2_VER = 23
 #: ``tail``: an item claims its next ticket in its epilogue from this many rounds of tickets before the last one
 G2_LATE_ROUNDS = 3
 #: trace stamps per workgroup (int64) and items stamped per workgroup; item k's epilogue steps at
@@ -1072,6 +1074,14 @@ def compile_gemm2_8wave_sdma(
         assert TS == TE + npes, f"bigcnt rows hold {TS} segments, expected {TE + npes}"
     assert plan_free, "the comm workgroup needs plan_free"
     RP, RDUAL = int(ret_pkt_rows), int(bool(ret_dual))
+    # rows a rank keeps for its own tokens over the rows it returns to an equally loaded peer (uniform routing; merged rows:
+    # k experts of a token on a rank return max(1, k - J) rows), x 16 x 1.25
+    MJ = int(mrg[0]) if mrg else 0
+    ret_k = sum(
+        math.comb(topk, k) * (npes - 1) ** (topk - k) / npes**topk * (max(1, k - MJ) if MJ else k)
+        for k in range(1, topk + 1)
+    )
+    ONE_Q16 = round(16 * 1.25 * (topk / npes) / ret_k)
     assert 1 <= RP <= RET_PKT_ROWS
     # progress words: one per queue the return uses (NW), behind every PW rows of a run
     PW, NW, WCELLS = int(ret_prog_rows), 1 + RDUAL, layout.wsrc_cells
@@ -3246,6 +3256,12 @@ def compile_gemm2_8wave_sdma(
                     land_t = land0 + fx.Int32(rank << INV_SRC_SHIFT)
                     CELL = lay.end_cell
                     NQ = 1 + RDUAL
+                    one_q = fx.Int32(0)
+                    if const_expr(RDUAL):
+                        # a rank that passes more tokens than p: its dispatch to p (queue 0) holds the call up, so its
+                        # rows for p queue behind it instead of sharing the link from queue 1
+                        own_n = pf_peer_vals(fx.Int32(rank))[4]
+                        one_q = (own_n * fx.Int32(16) > cnt_p * fx.Int32(ONE_Q16)).select(fx.Int32(1), fx.Int32(0))
                     kp = (cnt_p >= fx.Int32(RP)).select(fx.Int32(RP), fx.Int32(1))
                     nb_p = fx.Int64(kp) * fx.Int64(lay.row_bytes)
                     if const_expr(PW):
@@ -3382,6 +3398,11 @@ def compile_gemm2_8wave_sdma(
                                         + wb
                                         - fx.Int32(1)
                                     ) * fx.Int64(4)
+                                    one_mark = fx.Int32(PROG_ONE if NW == 1 else 0)
+                                    if const_expr(RDUAL):
+                                        # one queue in use: its word alone, marked
+                                        go = go & ((one_q == fx.Int32(0)) | ~is_word | (wq == fx.Int32(0)))
+                                        one_mark = one_q * fx.Int32(PROG_ONE)
                                     if go & is_word:
                                         # rows short of each queue's last RET_PROG_LAG packets, tagged with the call
                                         comm_ops.store_i32_global_system_monotonic(
@@ -3389,7 +3410,7 @@ def compile_gemm2_8wave_sdma(
                                             land0
                                             + wb * fx.Int32(PW)
                                             - fx.Int32(RP * NQ * RET_PROG_LAG)
-                                            + fx.Int32(PROG_ONE if NW == 1 else 0)
+                                            + one_mark
                                             + ((phase & fx.Int32(3)) << fx.Int32(30)),
                                         )
                                 cell = i - n_reg - pn  # from 0: completion packets
@@ -3411,6 +3432,8 @@ def compile_gemm2_8wave_sdma(
                                 )
                                 nb_i = nb_p
                                 qj = j
+                                if const_expr(RDUAL):
+                                    qj = (one_q != fx.Int32(0)).select(fx.Int32(0), j)
                                 if const_expr(PW):
                                     dst = is_word.select(
                                         fx.Int64(lay.off_prog)
@@ -3420,7 +3443,7 @@ def compile_gemm2_8wave_sdma(
                                     )
                                     src = is_word.select(wsrc, src)
                                     nb_i = is_word.select(fx.Int64(4), nb_p)
-                                    qj = is_word.select(wq, j)
+                                    qj = is_word.select(wq, qj)
                                 qx = is_end.select(cell, qj) % fx.Int32(NQ)
                                 for q in range_constexpr(NQ):
                                     if go & (qx == fx.Int32(q)):
