@@ -596,124 +596,46 @@ def test_eplb_stage_timings_and_interlayer_dp_gap():
     assert tot == pytest.approx(600.0, abs=0.5)
 
 
-def test_build_route_lut_proportional_and_collapse():
-    from mori.ops.mega_moe.fast_route import ROUTE_LUT_SLOTS, build_route_lut
+def test_route_state_layout_and_placement_update():
+    from mori.ops.mega_moe import (
+        ROUTE_LUT_SLOTS,
+        ROUTE_STATE_HDR,
+        hash_route_slot,
+        make_route_state,
+        route_state_ema,
+        route_state_lut,
+        update_route_state_placement,
+    )
 
-    # 3 logical experts, EP4 with epr=2:
-    # e0 -> 2 replicas on rank 0 (phys 0) and rank 1 (phys 2)
-    # e1 -> 1 replica on rank 2 (phys 4)
-    # e2 -> 3 replicas on ranks 0, 1, 3 (phys 1, 3, 6)
     log2phy = torch.tensor([[0, 2, -1], [4, -1, -1], [1, 3, 6]], dtype=torch.int32)
     rep_cnt = torch.tensor([2, 1, 3], dtype=torch.int32)
+    state = make_route_state(log2phy, rep_cnt, world_size=4)
+    assert state.ndim == 1 and state.dtype == torch.int32
+    assert state.numel() == ROUTE_STATE_HDR + 3 * (ROUTE_LUT_SLOTS + 3 + 3) + 4
 
-    # Equal weights -> e0 is 8/8, e1 is 16/0
-    w_eq = torch.ones(4, dtype=torch.float32)
-    lut = build_route_lut(log2phy, rep_cnt, w_eq, epr=2, num_slots=ROUTE_LUT_SLOTS)
-    assert lut.shape == (3, 16)
-    assert (lut[0] == 0).sum().item() == 8
-    assert (lut[0] == 2).sum().item() == 8
+    lut = route_state_lut(state)
+    assert lut.shape == (3, ROUTE_LUT_SLOTS)
+    assert (lut[0] == 0).sum().item() == 8 and (lut[0] == 2).sum().item() == 8
     assert (lut[1] == 4).sum().item() == 16
+    assert (lut[2] == 1).sum().item() >= 5 and (lut[2] == 6).sum().item() >= 5
 
-    # Rank 1 throttled to 1/3 capacity (rank 0=1.0, rank 1=1/3 -> 3:1 = 12:4 slots)
-    w_slow = torch.tensor([1.0, 1.0 / 3.0, 1.0, 1.0], dtype=torch.float32)
-    out = torch.empty_like(lut)
-    ptr_before = out.data_ptr()
-    res = build_route_lut(log2phy, rep_cnt, w_slow, epr=2, out=out)
-    assert res.data_ptr() == ptr_before
-    assert (out[0] == 0).sum().item() == 12
-    assert (out[0] == 2).sum().item() == 4
-    assert (out[1] == 4).sum().item() == 16
+    ema = route_state_ema(state)
+    assert ema.shape == (3,) and ema.sum().item() == 0
+    ema.fill_(160)
 
-    # Collapse mode: all 16 slots go to highest-weight replica (rank 0 phys 0 for e0)
-    build_route_lut(log2phy, rep_cnt, w_slow, epr=2, collapse_to_primary=True, out=out)
-    assert (out[0] == 0).sum().item() == 16
-    assert (out[1] == 4).sum().item() == 16
+    # Slow-loop EPLB migration updates placement in-place while preserving pointer
+    ptr0 = state.data_ptr()
+    new_l2p = torch.tensor([[0, 6, -1], [2, -1, -1], [1, 3, 4]], dtype=torch.int32)
+    update_route_state_placement(state, new_l2p, rep_cnt, reset_ema=False)
+    assert state.data_ptr() == ptr0
+    assert (route_state_lut(state)[0] == 6).sum().item() == 8
+    assert (route_state_lut(state)[1] == 2).sum().item() == 16
+    assert route_state_ema(state)[0].item() == 160
 
+    update_route_state_placement(state, new_l2p, rep_cnt, reset_ema=True)
+    assert route_state_ema(state).sum().item() == 0
 
-def test_fast_replica_router_telemetry_ema_and_coact():
-    from mori.ops.mega_moe.fast_route import FastReplicaRouter, hash_route_slot
-    from mori.ops.mega_moe.telemetry import (
-        TEL_HDR,
-        TEL_SEQ,
-        TEL_T_COMB_WAIT,
-        TEL_T_RET_FLAG0,
-        TEL_T_START,
-        TEL_WORDS,
-        WALL_CLOCK_MHZ,
-    )
-
-    world_size, epr, e_log = 4, 2, 4
-    # Each logical expert has 2 replicas: (r, (r+1)%4)
-    log2phy = torch.tensor([[0, 2], [2, 4], [4, 6], [6, 0]], dtype=torch.int32)
-    rep_cnt = torch.full((e_log,), 2, dtype=torch.int32)
-
-    # Co-activation: expert 0 in Layer 0 strongly activates experts 2 & 3 (ranks 2,3) in Layer 1
-    coact = torch.zeros((e_log, e_log), dtype=torch.float32)
-    coact[0, 2] = 0.8
-    coact[0, 3] = 0.2
-    coact[1:, :] = 0.25
-
-    router = FastReplicaRouter(
-        [log2phy.clone(), log2phy.clone()],
-        [rep_cnt.clone(), rep_cnt.clone()],
-        self_rank=0,
-        world_size=world_size,
-        epr=epr,
-        ema_alpha=0.5,
-        deadband_us=50.0,
-        scale_us=150.0,
-        min_weight=0.25,
-        coact_matrices=[coact, None],
-        coact_beta=0.5,
-    )
-    lut1_ptr = router.get_lut(1).data_ptr()
-
-    # Build a synthetic telemetry ring buffer with 4 slots (mask=3)
-    ring_size = 4
-    tel = torch.zeros(TEL_HDR + ring_size * TEL_WORDS, dtype=torch.int64)
-    tel[1] = ring_size - 1
-
-    def write_slot(seq_id: int, rank1_lag_us: float):
-        slot = (seq_id - 1) & (ring_size - 1)
-        base = TEL_HDR + slot * TEL_WORDS
-        t0 = 1_000_000
-        t_cw = t0 + int(1000 * WALL_CLOCK_MHZ)
-        tel[base + TEL_SEQ] = seq_id
-        tel[base + TEL_T_START] = t0
-        tel[base + TEL_T_COMB_WAIT] = t_cw
-        for p in range(world_size):
-            if p == 0:
-                continue
-            extra = int(rank1_lag_us * WALL_CLOCK_MHZ) if p == 1 else 0
-            tel[base + TEL_T_RET_FLAG0 + p] = t_cw + extra
-        tel[0] = seq_id
-
-    # Step 1: 20 us jitter (< 50 us deadband) -> weights stay at 1.0
-    write_slot(1, rank1_lag_us=20.0)
-    router.update_next_layer_gpu(tel, 0, 1)
-    assert torch.allclose(router.rank_ema_weight, torch.ones(world_size))
-    assert router.get_lut(1).data_ptr() == lut1_ptr
-
-    # Steps 2..5: Rank 1 lags by +200 us -> rank 1 EMA weight drops sharply, LUT shifts off rank 1
-    for s in range(2, 6):
-        write_slot(s, rank1_lag_us=200.0)
-        router.update_next_layer_gpu(tel, 0, 1)
-    assert router.rank_ema_weight[1].item() < 0.6
-    assert router.rank_ema_weight[0].item() == pytest.approx(1.0)
-    # e0 has replicas on rank 0 (phys 0) and rank 1 (phys 2): rank 0 must get strictly > 8 slots
-    lut1 = router.get_lut(1)
-    assert (lut1[0] == 0).sum().item() > (lut1[0] == 2).sum().item()
-
-    # Step 6: With prev_topk_ids concentrated on e0 -> co-activation predicts heavy load on rank 2 & 3
-    prev_ids = torch.zeros((64, 2), dtype=torch.int32)  # all logical expert 0
-    router.reset_weights()
-    write_slot(6, rank1_lag_us=0.0)  # no straggler, pure co-activation test
-    router.update_next_layer_gpu(tel, 0, 1, prev_topk_ids=prev_ids)
-    lut1_coact = router.get_lut(1)
-    # e1 has replicas on rank 1 (phys 2, light) and rank 2 (phys 4, predicted hot) -> prefer phys 2
-    assert (lut1_coact[1] == 2).sum().item() > (lut1_coact[1] == 4).sum().item()
-
-    # Hash distribution sanity: 4096 tokens spread evenly across 16 slots
+    # Hash distribution sanity across 16 slots
     slots = hash_route_slot(torch.arange(4096), rank=3)
     counts = torch.bincount(slots, minlength=16)
     assert counts.min().item() > 200 and counts.max().item() < 310

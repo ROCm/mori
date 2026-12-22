@@ -44,6 +44,7 @@ from flydsl.expr.typing import T
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
 from mori.tensor_utils import from_gpu_ptr
 
+from . import dispatch as _dispatch
 from . import fused as _fused
 from . import gemm1 as _gemm1
 from . import gemm2 as _gemm2
@@ -51,6 +52,7 @@ from . import lever2 as _lever2
 from ._vendor.tensor_shim import _run_compiled
 from .dispatch import Arena, Stage1SdmaPrepare, sched_lds_words
 from .stage2 import CDONE_STRIDE, MIN_SBM, WAVE, ArenaLayout, _align, build_combine
+from .route_state import ROUTE_LUT_SLOTS, ROUTE_STATE_HDR, make_route_state as _make_route_state
 from .telemetry import (
     DEFAULT_TEL_RING,
     AsyncTelemetryReporter,
@@ -301,6 +303,7 @@ class MegaMoeOp:
         self.prep = None
         self.mem = self.win = self.dev_comm = None
         self._builds: dict[tuple, _Build] = {}
+        self._route_update = None
 
         world, rank = comm.nranks, comm.rank
         if not 2 <= world <= 8:
@@ -478,10 +481,10 @@ class MegaMoeOp:
         kw.update(_TILE_OPT_SBM[sbm])
         return kw
 
-    def _gemm1_args(self, x, ids, wts, w: MegaMoeWeights, kw, route_lut=None):
+    def _gemm1_args(self, x, ids, wts, w: MegaMoeWeights, kw, route_state=None):
         t, prep = self.tables, self.prep
         fuse = prep.fused_layout_args(t)
-        fuse["prepare"] = prep.fused_prepare_args(x, ids, wts, route_lut=route_lut)
+        fuse["prepare"] = prep.fused_prepare_args(x, ids, wts, route_state=route_state)
         return _gemm1.run_gemm1_sdma(
             t.out, self.window.view(torch.float8_e4m3fn), w.w1, w.w1_scale, t.tile_row_base,
             t.tile_input_base, t.sorted_expert_ids, t.num_valid, t.out_scale, prep.rowmap, t.nvm,
@@ -492,13 +495,13 @@ class MegaMoeOp:
         """The build a call of ``tokens`` uses: (sbm, ``inv_pipe``, ``pad_skip``, ``route_lut_slots``)."""
         return self._sort_block_m(tokens), _inv_pipe_for(tokens), _pad_skip_for(tokens), int(route_lut_slots)
 
-    def _build(self, key: tuple[int, bool, bool, int], x, ids, wts, w, route_lut=None) -> _Build:
+    def _build(self, key: tuple[int, bool, bool, int], x, ids, wts, w, route_state=None) -> _Build:
         b = self._builds.get(key)
         if b is not None:
             return b
         sbm, inv_pipe, pad_skip, rlut_slots = key
         kw = self._g1_kwargs(sbm, route_lut_slots=rlut_slots)
-        info1, _ = self._gemm1_args(x, ids, wts, w, kw, route_lut=route_lut)
+        info1, _ = self._gemm1_args(x, ids, wts, w, kw, route_state=route_state)
         g2 = _gemm2.compile_gemm2_8wave_sdma(
             K=self.inter, N=self.hidden, experts=self.epr, topk=self.topk, npes=self.world_size,
             max_tok=self.max_tok, recv_cap=self.world_size * self.max_tok, SBM=sbm, rank=self.rank,
@@ -539,9 +542,15 @@ class MegaMoeOp:
 
     # --- the call -----------------------------------------------------------------------------
 
+    def make_route_state(self, log2phy: torch.Tensor, replica_count: torch.Tensor) -> torch.Tensor:
+        """Create a static per-layer ``route_state`` buffer for in-kernel multi-step hotspot balancing."""
+        return _make_route_state(
+            log2phy.to(self.device), replica_count.to(self.device), world_size=self.world_size
+        )
+
     def __call__(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, *,
                  expert_weights: MegaMoeWeights | None = None, out: torch.Tensor | None = None,
-                 route_lut: torch.Tensor | None = None,
+                 route_state: torch.Tensor | None = None,
                  stream: torch.cuda.Stream | None = None) -> torch.Tensor:
         """``x`` bf16 ``[T, hidden]``, ``topk_weights`` fp32 ``[T, topk]`` and ``topk_ids`` int32
         ``[T, topk]`` (global expert ids; ``-1`` = no expert: the slot adds nothing, a token of only
@@ -576,16 +585,14 @@ class MegaMoeOp:
                 raise ValueError(f"out must be on {self.device}, got {out.device}")
             out_view = out
         rlut_slots = 0
-        if route_lut is not None:
-            if route_lut.dtype != torch.int32 or route_lut.ndim != 2 or not route_lut.is_contiguous():
-                raise ValueError("route_lut must be a contiguous int32 [E_logical, slots] tensor")
-            if route_lut.device != self.device:
-                raise ValueError(f"route_lut must be on {self.device}, got {route_lut.device}")
-            rlut_slots = int(route_lut.shape[1])
-            if rlut_slots <= 0 or (rlut_slots & (rlut_slots - 1)):
-                raise ValueError(f"route_lut.shape[1] must be a power of two, got {rlut_slots}")
-        b = self._build(self._key(tokens, rlut_slots), x, topk_ids, topk_weights, w, route_lut=route_lut)
-        _, args1 = self._gemm1_args(x, topk_ids, topk_weights, w, b.g1_kwargs, route_lut=route_lut)
+        if route_state is not None:
+            if route_state.dtype != torch.int32 or route_state.ndim != 1 or not route_state.is_contiguous():
+                raise ValueError("route_state must be a contiguous 1D int32 tensor from make_route_state()")
+            if route_state.numel() < ROUTE_STATE_HDR or route_state.device != self.device:
+                raise ValueError(f"route_state must be on {self.device} with >= {ROUTE_STATE_HDR} elements")
+            rlut_slots = ROUTE_LUT_SLOTS
+        b = self._build(self._key(tokens, rlut_slots), x, topk_ids, topk_weights, w, route_state=route_state)
+        _, args1 = self._gemm1_args(x, topk_ids, topk_weights, w, b.g1_kwargs, route_state=route_state)
         out_ptr = self.out.data_ptr() if out is None else out.data_ptr()
         args2 = [
             self.tables.out.view(torch.uint8).view(-1), w.w2.view(-1), self.tables.out_scale,
@@ -596,6 +603,14 @@ class MegaMoeOp:
             b.fused, *args1, *args2, fx.Int64(self.hbar.data_ptr()), fx.Int64(out_ptr | tokens << 48),
             fx.Stream(st.cuda_stream),
         )
+        if route_state is not None:
+            if self._route_update is None:
+                self._route_update = _dispatch.compile_route_state_update(
+                    npes=self.world_size, epr=self.epr, num_slots=ROUTE_LUT_SLOTS
+                )
+            _run_compiled(
+                self._route_update, fx.Int64(route_state.data_ptr()), fx.Stream(st.cuda_stream)
+            )
         if self._tel_reporter is not None:
             self._tel_reporter.maybe_snapshot(st)
         return out_view
@@ -607,7 +622,7 @@ class MegaMoeOp:
         sbm = _sort_block_m_for(tokens)
         return 128 if sbm == 64 and not self._sbm64 else sbm
 
-    def warmup(self, *, expert_weights: MegaMoeWeights | None = None, route_lut_slots: int = 0) -> None:
+    def warmup(self, *, expert_weights: MegaMoeWeights | None = None, use_route_state: bool = False) -> None:
         """Compile every kernel variant a call of this instance can use (up to four, by token
         count), so that no call compiles while serving or inside a CUDA graph capture. Collective:
         it makes one call per variant, with every id ``-1`` (nothing routed), so every rank calls it
@@ -618,18 +633,22 @@ class MegaMoeOp:
         if w is None:
             raise ValueError("no weights: pass expert_weights= here or bind them at construction")
         first: dict[tuple, int] = {}
-        dummy_lut = (
-            torch.zeros((1, route_lut_slots), dtype=torch.int32, device=self.device)
-            if route_lut_slots > 0
+        rlut_slots = ROUTE_LUT_SLOTS if use_route_state else 0
+        dummy_state = (
+            self.make_route_state(
+                torch.zeros((1, 1), dtype=torch.int32, device=self.device),
+                torch.ones((1,), dtype=torch.int32, device=self.device),
+            )
+            if use_route_state
             else None
         )
         for tokens in range(1, self.m_max + 1):
-            first.setdefault(self._key(tokens, route_lut_slots), tokens)
+            first.setdefault(self._key(tokens, rlut_slots), tokens)
         for tokens in first.values():
             x = torch.zeros((tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
             ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
             wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)
-            self(x, wts, ids, expert_weights=w, route_lut=dummy_lut)
+            self(x, wts, ids, expert_weights=w, route_state=dummy_state)
         torch.cuda.synchronize(self.device)
 
     def stats(self, reset: bool = True) -> dict[str, int]:

@@ -55,6 +55,7 @@ from dataclasses import dataclass
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr
+import functools
 from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import ReductionOp, T
@@ -765,7 +766,7 @@ def make_prepare_phase(
                     + fx.Int32(1013904223)
                 ) >> fx.Int32(16)
                 slot = h & fx.Int32(RLUT_SLOTS - 1)
-                phys = lut_buf[safe_lid * fx.Int32(RLUT_SLOTS) + slot]
+                phys = lut_buf[fx.Int32(8) + safe_lid * fx.Int32(RLUT_SLOTS) + slot]
                 return (lid >= fx.Int32(0)).select(phys, lid)
             return lid
 
@@ -1031,22 +1032,39 @@ def make_prepare_phase(
             l_base = lds_hist + fx.Int64(npes * 4)
             l_slot = lds_hist + fx.Int64(2 * npes * 4)
             l_last = lds_hist + fx.Int64(3 * npes * 4)   # "I am the last block" flag
+            rs_e_log_s = lut_buf[fx.Int32(0)] if const_expr(RLUT_SLOTS > 0) else fx.Int32(0)
+            rs_step_off = lut_buf[fx.Int32(6)] if const_expr(RLUT_SLOTS > 0) else fx.Int32(0)
             if tid < fx.Int32(npes):
                 comm_ops.store_i32_lds(l_cnt + fx.Int64(tid) * fx.Int64(4), fx.Int32(0))
                 comm_ops.store_i32_lds(l_slot + fx.Int64(tid) * fx.Int64(4), fx.Int32(0))
             if tid == fx.Int32(0):
                 comm_ops.store_i32_lds(l_last, fx.Int32(0))
+            if const_expr(RLUT_SLOTS > 0):
+                for e in range(tid, rs_e_log_s, fx.Int32(PB)):
+                    comm_ops.store_i32_lds(lds_base + fx.Int64(e) * fx.Int64(4), fx.Int32(0))
             fx.barrier()
             for r in range(r0, r_end, r_step):
                 r = fx.Int32(r)
                 tok_ = tok_of(r // fx.Int32(topk))
                 i = tok_ * fx.Int32(topk) + r % fx.Int32(topk)
-                g = resolve_id(ids[i], tok_)
+                lid = ids[i]
+                if const_expr(RLUT_SLOTS > 0):
+                    if lid >= fx.Int32(0):
+                        comm_ops.atomic_add_lds(lds_base + fx.Int64(lid) * fx.Int64(4), fx.Int32(1))
+                g = resolve_id(lid, tok_)
                 if g >= fx.Int32(0):
                     comm_ops.atomic_add_lds(
                         l_cnt + fx.Int64(g // fx.Int32(epr)) * fx.Int64(4), fx.Int32(1)
                     )
             fx.barrier()
+            if const_expr(RLUT_SLOTS > 0):
+                for e in range(tid, rs_e_log_s, fx.Int32(PB)):
+                    v_e = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(e) * fx.Int64(4)))
+                    if v_e > fx.Int32(0):
+                        comm_ops.atomic_add_agent(
+                            fx.Int64(arg_trace) + fx.Int64(rs_step_off + e) * fx.Int64(4),
+                            v_e,
+                        )
             # cursor[E + d] (past the plan's, left at zero by the last call) numbers my routes
             # per destination for this call.
             if tid < fx.Int32(npes):
@@ -1280,6 +1298,159 @@ def make_prepare_phase(
 
     return prepare_phase, cfg
 
+
+@functools.cache
+def compile_route_state_update(*, npes: int, epr: int, num_slots: int = 16):
+    """Compile a tiny 1-CTA FlyDSL kernel that updates multi-step EMA hotness and
+    water-fills the 16-slot routing LUT inside ``route_state`` in-place.
+
+    Uses LDS for ``rank_load`` / ``ema`` / ``rcnt`` / ``l2p`` so the entire update
+    takes only a few microseconds, while staying outside ``fused`` so GEMM1/GEMM2
+    keep zero extra VGPR pressure.
+    """
+    import flydsl.compiler as flyc
+
+    PB = 256
+    RLUT_SLOTS = int(num_slots)
+    MAX_LDS_INTS = 4096  # 16 KB LDS: easily holds npes + 2*E_log + E_log*max_rep
+
+    @fx.struct
+    class RouteUpdateLds:
+        mem: fx.Array[fx.Int32, MAX_LDS_INTS, 16]
+
+    @flyc.kernel(name=f"mega_moe_route_update_w{npes}_e{epr}_s{RLUT_SLOTS}_v3", known_block_size=[PB, 1, 1])
+    def _route_update(arg_state: fx.Int64):
+        tid = fx.thread_idx.x
+        lds_ = fx.SharedAllocator().allocate(RouteUpdateLds).peek()
+        lds_base = fx.Int64(fx.ptrtoint(lds_.mem.ptr))
+
+        buf = ptr_buf_tensor(arg_state, fx.Int32)
+        rs_e_log = buf[fx.Int32(0)]
+        rs_max_rep = buf[fx.Int32(1)]
+        rs_lut_off = buf[fx.Int32(2)]
+        rs_l2p_off = buf[fx.Int32(3)]
+        rs_rcnt_off = buf[fx.Int32(4)]
+        rs_ema_off = buf[fx.Int32(5)]
+        rs_step_off = buf[fx.Int32(6)]
+
+        # LDS layout:
+        #   [0 .. npes)                : rank_load
+        #   [npes]                     : step_sum
+        #   [npes + 1]                 : ema_sum
+        #   [o_ema .. o_ema + e_log)   : ema[e]
+        #   [o_rc  .. o_rc  + e_log)   : rcnt[e]
+        #   [o_l2p .. o_l2p + e*mrep)  : log2phy[e, r]
+        o_ema = fx.Int32(npes + 2)
+        o_rc = o_ema + rs_e_log
+        o_l2p = o_rc + rs_e_log
+        o_k0 = o_l2p + rs_e_log * rs_max_rep  # for 2-rep fast path: parallel LUT write!
+
+        if tid < fx.Int32(npes + 2):
+            comm_ops.store_i32_lds(lds_base + fx.Int64(tid) * fx.Int64(4), fx.Int32(0))
+        fx.barrier()
+
+        for e in range(tid, rs_e_log, fx.Int32(PB)):
+            cnt_e = buf[rs_step_off + e]
+            comm_ops.store_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4), cnt_e)
+            if cnt_e > fx.Int32(0):
+                comm_ops.atomic_add_lds(lds_base + fx.Int64(npes) * fx.Int64(4), cnt_e)
+        fx.barrier()
+
+        step_sum = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(npes) * fx.Int64(4)))
+        if step_sum > fx.Int32(0):
+            # Parallel EMA update, step_hist clear, single-replica baseline load, and LDS preload.
+            for e in range(tid, rs_e_log, fx.Int32(PB)):
+                cnt_e = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4)))
+                buf[rs_step_off + e] = fx.Int32(0)
+                old_ema = buf[rs_ema_off + e]
+                cur_s = cnt_e * fx.Int32(16)
+                new_ema = (old_ema == fx.Int32(0)).select(
+                    cur_s,
+                    (old_ema * fx.Int32(3) + cur_s + fx.Int32(2)) >> fx.Int32(2),
+                )
+                buf[rs_ema_off + e] = new_ema
+                comm_ops.store_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4), new_ema)
+                comm_ops.atomic_add_lds(lds_base + fx.Int64(npes + 1) * fx.Int64(4), new_ema)
+                rc = buf[rs_rcnt_off + e]
+                comm_ops.store_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4), rc)
+                if rc == fx.Int32(1):
+                    pid = buf[rs_l2p_off + e * rs_max_rep]
+                    if pid >= fx.Int32(0):
+                        own = pid // fx.Int32(epr)
+                        comm_ops.atomic_add_lds(lds_base + fx.Int64(own) * fx.Int64(4), new_ema)
+            total_l2p = rs_e_log * rs_max_rep
+            for idx in range(tid, total_l2p, fx.Int32(PB)):
+                comm_ops.store_i32_lds(
+                    lds_base + fx.Int64(o_l2p + idx) * fx.Int64(4), buf[rs_l2p_off + idx]
+                )
+            fx.barrier()
+
+            # 100% LDS-resident two-tier water-filling (hot multi-replica experts first).
+            if tid == fx.Int32(0):
+                ema_sum = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(npes + 1) * fx.Int64(4)))
+                mean_ema = ema_sum // rs_e_log
+                for tier in range(fx.Int32(0), fx.Int32(2), fx.Int32(1)):
+                    for e in range(fx.Int32(0), rs_e_log, fx.Int32(1)):
+                        rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
+                        em = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4)))
+                        in_tier = ((tier == fx.Int32(0)) & (em >= mean_ema)) | ((tier != fx.Int32(0)) & (em < mean_ema))
+                        if (rc > fx.Int32(1)) & in_tier:
+                            chunk = (em + fx.Int32(RLUT_SLOTS - 1)) // fx.Int32(RLUT_SLOTS)
+                            chunk = (chunk > fx.Int32(0)).select(chunk, fx.Int32(1))
+                            base_l2p = o_l2p + e * rs_max_rep
+                            base_lut = rs_lut_off + e * fx.Int32(RLUT_SLOTS)
+                            # Fast path for 2 replicas (common case): load both PIDs/owners ONCE!
+                            if rc == fx.Int32(2):
+                                p0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p) * fx.Int64(4)))
+                                p1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p + fx.Int32(1)) * fx.Int64(4)))
+                                o0 = p0 // fx.Int32(epr)
+                                o1 = p1 // fx.Int32(epr)
+                                l0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4)))
+                                l1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4)))
+                                # Closed-form O(1) slot split between 2 replicas!
+                                # Give replica 0 k0 slots so l0 + k0*chunk ~= l1 + (S-k0)*chunk:
+                                # k0 = clamp(round((l1 - l0 + S*chunk) / (2*chunk)), 0, S)
+                                num = l1 - l0 + fx.Int32(RLUT_SLOTS) * chunk + chunk
+                                k0 = num // (fx.Int32(2) * chunk)
+                                k0 = (k0 < fx.Int32(0)).select(fx.Int32(0), k0)
+                                k0 = (k0 > fx.Int32(RLUT_SLOTS)).select(fx.Int32(RLUT_SLOTS), k0)
+                                comm_ops.store_i32_lds(lds_base + fx.Int64(o_k0 + e) * fx.Int64(4), k0)
+                                comm_ops.store_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4), l0 + k0 * chunk)
+                                comm_ops.store_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4), l1 + (fx.Int32(RLUT_SLOTS) - k0) * chunk)
+                            else:
+                                for s in range(fx.Int32(0), fx.Int32(RLUT_SLOTS), fx.Int32(1)):
+                                    best_pid = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p) * fx.Int64(4)))
+                                    best_own = best_pid // fx.Int32(epr)
+                                    best_ld = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(best_own) * fx.Int64(4)))
+                                    for r in range(fx.Int32(1), rc, fx.Int32(1)):
+                                        pid_r = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p + r) * fx.Int64(4)))
+                                        own_r = pid_r // fx.Int32(epr)
+                                        ld_r = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(own_r) * fx.Int64(4)))
+                                        better = (pid_r >= fx.Int32(0)) & (ld_r < best_ld)
+                                        best_pid = better.select(pid_r, best_pid)
+                                        best_own = better.select(own_r, best_own)
+                                        best_ld = better.select(ld_r, best_ld)
+                                    buf[base_lut + s] = best_pid
+                                    comm_ops.store_i32_lds(lds_base + fx.Int64(best_own) * fx.Int64(4), best_ld + chunk)
+            fx.barrier()
+            # Parallel coalesced LUT flush for all 2-replica experts across all 256 threads!
+            total_lut = rs_e_log * fx.Int32(RLUT_SLOTS)
+            for idx in range(tid, total_lut, fx.Int32(PB)):
+                e = idx >> fx.Int32(4)
+                s = idx & fx.Int32(RLUT_SLOTS - 1)
+                rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
+                if rc == fx.Int32(2):
+                    k0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_k0 + e) * fx.Int64(4)))
+                    b_l2p = o_l2p + e * rs_max_rep
+                    p0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(b_l2p) * fx.Int64(4)))
+                    p1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(b_l2p + fx.Int32(1)) * fx.Int64(4)))
+                    buf[rs_lut_off + idx] = (s < k0).select(p0, p1)
+
+    @flyc.jit
+    def launch(arg_state: fx.Int64, stream: fx.Stream):
+        _route_update(arg_state).launch(grid=(1, 1, 1), block=(PB, 1, 1), stream=stream)
+
+    return launch
 
 LAYOUT_BLOCKS = 64
 
@@ -2069,15 +2240,15 @@ class Stage1SdmaPrepare:
             ete=t.expert_tile_end.data_ptr(),
         )
 
-    def fused_prepare_args(self, x, ids, wts, *, route_lut=None):
+    def fused_prepare_args(self, x, ids, wts, *, route_state=None):
         """What the fused GEMM1 needs to run the prepare itself (``run_gemm1_sdma(fuse=...)``,
         under the key ``"prepare"``): the inputs and the prepare's state, as pointers.
         """
         tokens = int(x.shape[0])
         if tokens > self.max_tok:
             raise ValueError(f"tokens={tokens} > max_tok={self.max_tok}")
-        if route_lut is not None and self.trace:
-            raise ValueError("cannot pass route_lut when prepare trace is enabled")
+        if route_state is not None and self.trace:
+            raise ValueError("cannot pass route_state when prepare trace is enabled")
         return dict(
             ids=ids.data_ptr(),
             x=x.data_ptr(),
@@ -2088,7 +2259,7 @@ class Stage1SdmaPrepare:
             cursor=self.cursor.data_ptr(),
             bar=self.bar.data_ptr(),
             wts=wts.data_ptr(),
-            trace=0 if route_lut is None else route_lut.data_ptr(),
+            trace=0 if route_state is None else route_state.data_ptr(),
             done=self.done.data_ptr(),
             qdone=self.qdone.data_ptr(),
             tokens=tokens,

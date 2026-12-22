@@ -32,13 +32,14 @@ from .eplb_straggler import (
     StageTiming,
     StragglerMetrics,
 )
-from .fast_route import (
+from .route_state import (
     ROUTE_LUT_SLOTS,
-    FastReplicaRouter,
-    build_route_lut,
+    ROUTE_STATE_HDR,
     hash_route_slot,
-    predict_next_layer_rank_weights_gpu,
-    update_rank_weights_from_telemetry_gpu,
+    make_route_state,
+    route_state_ema,
+    route_state_lut,
+    update_route_state_placement,
 )
 from .telemetry import (
     AsyncTelemetryReporter,
@@ -60,9 +61,9 @@ __all__ = [
     "AsyncTelemetryReporter",
     "CallTelemetry",
     "DetectorConfig",
-    "FastReplicaRouter",
     "GpuStragglerRecorder",
     "ROUTE_LUT_SLOTS",
+    "ROUTE_STATE_HDR",
     "SchedulerStragglerInput",
     "SlowRank",
     "StageTiming",
@@ -74,11 +75,12 @@ __all__ = [
     "StragglerDetector",
     "StragglerKind",
     "StragglerReport",
-    "build_route_lut",
     "hash_route_slot",
-    "predict_next_layer_rank_weights_gpu",
+    "make_route_state",
     "preshuffle_weights",
-    "update_rank_weights_from_telemetry_gpu",
+    "route_state_ema",
+    "route_state_lut",
+    "update_route_state_placement",
 ]
 
 

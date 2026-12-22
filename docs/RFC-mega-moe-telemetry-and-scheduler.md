@@ -224,7 +224,7 @@ sched_in = metrics.to_scheduler_input()
 
 | 验证项 | 条件 | 实测结果 |
 |---|---|---|
-| **单元测试** | CPU 11 项（遥测环形回绕、XCD 降频、空载/热点/链路、5 阶段、层间 `route_lut` + `FastReplicaRouter`） | **11 / 11 通过** |
+| **单元测试** | CPU 10 项（遥测环形回绕、XCD 降频、空载/热点/链路、5 阶段、同层多步热点 `route_state`） | **10 / 10 通过** |
 | **采样热路径开销** | 8×MI355X A/B（`telemetry=True` vs `False`） | **-0.33%**（噪声带内，零可测退化） |
 | **CUDA Graph 兼容性** | 4 层入图，连续 100 次 replay（400 次调用） | 8 卡游标精确 `[400]×8`，稳态 `{"stragglers": []}` |
 | **大负载自然物理慢卡识别** | `8192 tok/rank`（总 65,536），DeepSeek-R1 形状，均匀路由 | 零干扰自然检出 **rank 4**（`+55 µs`, XCD `-9.9%`）与 **rank 7**（`+64 µs`, XCD `-9.2%`） |
@@ -233,14 +233,16 @@ sched_in = metrics.to_scheduler_input()
 | **hipBLASLt M 跳变实测** | GPU 0 独立扫 4 个 BF16 GEMM（`M=3840..7680`） | `6144`（`2306 µs`）→ `6208` 暴涨 `+126.5 µs`（反慢于 `6272` 的 `2372 µs`）；平滑线性区 `5120..5888` |
 | **ROCm Event 插桩验证** | GPU 1 60 层 GEMM（0 vs 120 Events） | Eager 开销 **`+3.5 µs/Event`（+13%）**；HIP Graph 内 `elapsed_time` 抛 `hipErrorInvalidHandle` |
 
-### 6.1 全 GPU 层间快环动态副本路由（`route_lut` + `FastReplicaRouter`）`[实测]`
-- **架构**：
-  1. 在 `dispatch.py` `prepare_phase`（`firsts`、count、write 3 处读 `ids`）融合确定性 16 槽加权查找表 `route_lut[E_log, 16]`（复用 `p_trace`，0 新增内核参数，0 额外 HBM 访存；`route_lut=None` 时编译期零开销）。
-  2. `FastReplicaRouter.update_next_layer_gpu(...)`（`fast_route.py`）通过**单 CTA 融合 Triton 内核**在层 `L` 与 `L+1` 之间 100% GPU 执行：直读 `op._tel_buf` 最新 `TEL_T_RET_FLAG0..W-1` + `TEL_T_COMB_WAIT` → 计算中位滞后 → 死区 + EMA 阻尼更新 `rank_ema_weight` → 原地重写下一层静态 `layer_luts[L+1]`（可选折叠至最快单副本与跨层共激活矩阵预测），**零 CPU 同步、零额外通信、可直接捕获进同一 CUDA Graph**。
-- **4×MI355X 实测结果**（`HIP_VISIBLE_DEVICES=4,5,6,7`，`E_phys=128 / E_log=64 / 2 副本`，`2048 tok/rank`，4 层入图）：
-  - **比特一致性**：融合 `route_lut` vs 预映射物理 ID `max_diff = 0.000000`；50/50 vs 80/20 相同副本权重 `max_diff = 0.000000`。
-  - **稳态 CUDA Graph 开销**：基线 `650.2 µs` → 仅融合 LUT `651.7 µs`（核内 `+0.6 µs`）→ LUT + 层间单核快环更新 `653.3 µs`（**总计仅 `+1.6 µs/层`，`+0.25%`**）。
-  - **突发过载自治减载（CUDA Graph 内，零 CPU 介入）**：Rank 1 突发热点过载下，静态 50/50 为 **`1129.2 µs/层`**（`rank1_lag = +371.2 µs`）；开启 GPU 快环后自动将 EMA 权重收至 `[1.0, 0.271, 1.0, 1.0]`、下一层副本槽位由 `8:8` 迁至 `13:3`，实测降至 **`1037.6 µs/层`**（**`-91.7 µs/层`，`+8.12%` 提速**）。
+### 6.1 `MegaMoeOp` 内置同层多步热点拉平（`route_state`）`[实测]`
+- **架构（零外部控制器、零超参、纯 FlyDSL、可入 CUDA Graph）**：
+  1. 每层仅维护一个静态一维 `int32` GPU 张量 `state = op.make_route_state(log2phy, replica_count)`（含 `lut[E_log, 16]`、基线副本表 `log2phy/rep_cnt` 与多步历史热度 `ema[E_log]`），前向直接传 `op(x, wts, logical_ids, route_state=state)`。
+  2. `dispatch.py` `prepare_phase` 在 `firsts` / count / write 三处复用 `p_trace` 查 `lut[lid, hash(tok, rank) & 15]`（0 新增内核参数），并在 Pass 2 利用空闲 LDS 聚合本步逻辑专家直方图写入 `step_hist`。
+  3. `MegaMoeOp.__call__` 末尾同流追加 1-CTA FlyDSL 内核 `compile_route_state_update`（避免给 GEMM1/GEMM2 引入 VGPR 压力）：更新多步历史热度 EMA（`alpha = 1/4`），将单副本专家计入各卡基线负载，再对多副本专家做两级水填充（热专家优先，2 副本 O(1) 闭式分配 + 256 线程并行写回 16 槽 `lut`），原地更新供该层下次 forward 使用。
+- **4×MI355X 实测结果**（`HIP_VISIBLE_DEVICES=4,5,6,7`，`E_phys=128 / E_log=64`，`2048 tok/rank`，4 层 CUDA Graph）：
+  - **比特一致性**：Step 0 vs 预映射物理 ID `max_diff = 0.000000`；Step 1 重均衡后同权副本输出 `max_diff = 0.000000`。
+  - **热点拉平实测（Graph 内，零外部调用）**：Rank 1 单副本突发热点下，静态 50/50 为 **`1117.8 µs/层`**（核内 `1112.1 µs`）；开启 `route_state` 后自动将多副本槽位由 `[224, 224, 224, 224]` 拉至 `[302, 0, 292, 302]`（Rank 1 多副本全部腾空），核内降至 **`978.8 µs`（+12.0%）**，端到端降至 **`1018.1 µs/层`（`-99.7 µs/层`，`+8.91%` 净提速）**。
+  - **热点迁移自适应**：突发热点由 Rank 1 切至 Rank 2 后，12 步内自动将多副本槽位迁至 `[303, 294, 0, 299]`（自动腾空 Rank 2）。
+  - **均匀无热点基线开销**：`647.5 → 699.0 µs/层`（核内 `+17.6 µs` + 1-CTA epilogue `+33.9 µs`）。
 
 ### 量化收益预期（5% 物理降频 / 真实线上不均）
 - **纯物理 5% 降频（1–2 张慢卡）**：仅配 EPLB 整层预计 **`+1.2%–1.6%`**；叠加无跳变 DP 减载整层预计 **`+2.5%–3.8%`**。
