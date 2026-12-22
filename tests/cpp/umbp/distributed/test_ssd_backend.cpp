@@ -531,6 +531,32 @@ TEST_F(SsdBackendTest, RejectsAKeyLargerThanSsdEvenWhenItFitsStaging) {
   EXPECT_EQ(backend->Capacity().max_allocatable_bytes, 2 * kPageSize);
 }
 
+// Eviction makes free bytes but not a larger staging arena, so the arena is part
+// of the hard limit.  segmented_log has no free ranges.  There the limit is the
+// same as max_allocatable_bytes, so the router has no reason to send a value
+// that does not fit now.
+TEST_F(SsdBackendTest, TheObjectLimitIsTheStagingArenaOnBothLayouts) {
+  for (const auto layout : {UMBPSsdLayoutMode::SegmentedLog, UMBPSsdLayoutMode::OffsetAllocator}) {
+    SsdBackend::Config cfg;
+    cfg.page_size = kPageSize;
+    cfg.staging_pages = 2;
+    cfg.ssd.enabled = true;
+    cfg.ssd.ssd.enabled = true;
+    cfg.ssd.ssd.storage_dir = dir_.string();
+    cfg.ssd.ssd.capacity_bytes = 64 * kPageSize;
+    cfg.ssd.ssd.layout_mode = layout;
+    cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+    cfg.ssd.ssd.direct_io = false;
+    SsdBackend backend(std::move(cfg));
+    ASSERT_TRUE(backend.Init(&registrar_));
+    const TierCapacity cap = backend.Capacity();
+    EXPECT_GT(cap.available_bytes, 2 * kPageSize);
+    EXPECT_EQ(cap.object_limit_bytes, 2 * kPageSize);
+    EXPECT_EQ(cap.max_allocatable_bytes, 2 * kPageSize);
+    backend.Shutdown();
+  }
+}
+
 TEST_F(SsdBackendTest, RejectsAnOverflowingStagingArenaConfiguration) {
   SsdBackend::Config cfg;
   cfg.page_size = std::numeric_limits<uint64_t>::max();
@@ -1113,6 +1139,7 @@ TEST_F(SsdBackendTest, PoolEvictsAFragmentedOffsetAllocatorTierUnderItsWatermark
   const TierCapacity cap = ssd->Capacity();
   EXPECT_EQ(cap.available_bytes, 8 * kRecord);
   EXPECT_EQ(cap.max_allocatable_bytes, kRecord);
+  EXPECT_EQ(cap.object_limit_bytes, std::min<uint64_t>(8 * kRecord, 8 * kPageSize));
   EXPECT_EQ(cap.contiguous_need_bytes, 2 * kRecord);
   // Only now: the pool's worker polls every 100 ms, and the tier is over its
   // high watermark while it fills.  So a worker pass during the setup would

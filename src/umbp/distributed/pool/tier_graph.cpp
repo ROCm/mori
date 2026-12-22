@@ -178,6 +178,8 @@ std::map<std::string, LogicalTierCapacity> LogicalTierGraph::CapacitySnapshot() 
                                        : std::min(cap.available_bytes, cap.max_allocatable_bytes);
       logical.capacity.max_allocatable_bytes =
           std::max(logical.capacity.max_allocatable_bytes, allocatable);
+      logical.capacity.object_limit_bytes =
+          std::max(logical.capacity.object_limit_bytes, cap.object_limit_bytes);
     }
     logical.peak_member_utilization = PeakMemberUtilization(tier);
     // The lowest floor among the members a put into this tier can land on.
@@ -199,6 +201,8 @@ std::map<std::string, LogicalTierCapacity> LogicalTierGraph::CapacitySnapshot() 
         SaturatingAdd(entry_pool.available_bytes, capacity.available_bytes);
     entry_pool.max_allocatable_bytes =
         std::max(entry_pool.max_allocatable_bytes, capacity.max_allocatable_bytes);
+    entry_pool.object_limit_bytes =
+        std::max(entry_pool.object_limit_bytes, capacity.object_limit_bytes);
   }
   snapshot.at(NodeAt(entry_tier_).name).capacity = entry_pool;
   return snapshot;

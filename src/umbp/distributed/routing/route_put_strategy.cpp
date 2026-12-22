@@ -223,9 +223,12 @@ bool ApplyProjectedDeduction(std::vector<ClientRecord>& candidates, const RouteP
 // can have enough free bytes but no free range for the value.  Only the owner
 // can start the eviction that makes a free range: a refused write records a
 // need, and the need starts one eviction pass.  So send the value to the SSD
-// tier with the most free bytes.  Then a retry can fit.  Do not do this for a
-// DRAM or HBM tier.  For those tiers, max_allocatable_bytes is the limit of the
-// largest single backend.
+// tier with the most free bytes.  Then a retry can fit.  But a free range does
+// not help a value over object_limit_bytes (the staging buffer, or the largest
+// single backend), so skip a tier with a lower limit.  Also skip an older peer,
+// which does not report the limit (0).  Do not do this for a DRAM or HBM tier.
+// For those tiers, max_allocatable_bytes is the limit of the largest single
+// backend.
 std::optional<RoutePutResult> SelectSsdForReclaim(
     const std::vector<ClientRecord>& candidates, uint64_t block_size, bool honor_floor,
     const std::unordered_set<std::string>& exclude_nodes) {
@@ -234,8 +237,12 @@ std::optional<RoutePutResult> SelectSsdForReclaim(
   std::string best_logical;
   uint64_t best_available = 0;
   const auto consider = [&](const ClientRecord& client, TierType tier, const std::string& logical,
-                            uint64_t available) {
-    if (tier != TierType::SSD || available < block_size || available <= best_available) return;
+                            const TierCapacity& cap) {
+    const uint64_t available = cap.available_bytes;
+    if (tier != TierType::SSD || available < block_size || cap.object_limit_bytes < block_size ||
+        available <= best_available) {
+      return;
+    }
     best = &client;
     best_tier = tier;
     best_logical = logical;
@@ -248,11 +255,11 @@ std::optional<RoutePutResult> SelectSsdForReclaim(
         if (!logical.put_eligible || (honor_floor && block_size < logical.min_object_bytes)) {
           continue;
         }
-        consider(client, logical.representative_tier, name, logical.capacity.available_bytes);
+        consider(client, logical.representative_tier, name, logical.capacity);
       }
     } else {
       for (const auto& [tier, cap] : client.tier_capacities) {
-        consider(client, tier, {}, cap.available_bytes);
+        consider(client, tier, {}, cap);
       }
     }
   }

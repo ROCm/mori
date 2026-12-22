@@ -290,7 +290,8 @@ TierCapacity SsdBackend::Capacity() const {
   cap.available_bytes = total > used ? static_cast<uint64_t>(total - used) : 0;
   const uint64_t staging_capacity =
       static_cast<uint64_t>(staging_page_used_.size()) * cfg_.page_size;
-  cap.max_allocatable_bytes = std::min({cap.available_bytes, cap.total_bytes, staging_capacity});
+  cap.object_limit_bytes = std::min({cap.available_bytes, cap.total_bytes, staging_capacity});
+  cap.max_allocatable_bytes = cap.object_limit_bytes;
   // The tier tells the largest record it can place now (for offset_allocator,
   // its largest free range).  Under GDS, a freed allocation waits for the end
   // of the read lease.  Meanwhile it counts as free in `available_bytes`, so
