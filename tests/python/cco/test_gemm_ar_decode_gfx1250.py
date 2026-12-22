@@ -46,6 +46,7 @@ from mori.ops.gemm_ar_gfx1250.decode_layout import (  # noqa: E402
     REGION_ALIGN,
     WORLD_SIZES,
     config_for,
+    used_configs,
 )
 
 from . import kfd_settle  # noqa: E402
@@ -96,6 +97,24 @@ def test_each_m_takes_its_buckets_config():
         assert config_for(m, DECODE_CONFIGS) is DECODE_CONFIGS[bound]
     with pytest.raises(ValueError):
         config_for(bounds[-1] + 1, DECODE_CONFIGS)
+
+
+def test_only_the_buckets_up_to_m_max_must_serve_the_shape():
+    """A decode op uses the buckets up to the one that holds ``m_max``, and only those
+    must serve ``n`` and ``k``. The review's case: n = 2880 with m_max = 16, which the
+    16-row bucket serves and the 128-column buckets above it do not."""
+    used = used_configs(16, DECODE_CONFIGS)
+    assert list(used) == [16]
+    assert list(used_configs(17, DECODE_CONFIGS)) == [16, 32]
+    assert list(used_configs(max(DECODE_CONFIGS), DECODE_CONFIGS)) == sorted(
+        DECODE_CONFIGS
+    )
+    with pytest.raises(ValueError):
+        used_configs(max(DECODE_CONFIGS) + 1, DECODE_CONFIGS)
+    assert all(c.problem(2880, 2048) is None for c in used.values())
+    assert any(c.problem(2880, 2048) is not None for c in DECODE_CONFIGS.values())
+    lay = decode_window_layout(4, 16, 2880, DECODE_CONFIGS)
+    assert lay.max_wg == DECODE_CONFIGS[16].grid(16, 2880)
 
 
 @pytest.mark.parametrize("world_size", WORLD_SIZES)

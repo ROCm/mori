@@ -26,7 +26,8 @@ from __future__ import annotations
 
 import torch
 
-from .decode_layout import DecodeConfig
+from .decode_layout import DEFAULT_CONFIGS as DECODE_CONFIGS
+from .decode_layout import DecodeConfig, decode_window_layout
 from .layout import GemmConfig
 
 #: The largest M the decode op serves; larger calls go to the prefill op. Measured
@@ -43,11 +44,42 @@ def padded_rows(m: int, crossover: int, granule: int) -> int:
     return m if m <= crossover else -(-m // granule) * granule
 
 
+def fitting_crossover(
+    crossover: int,
+    m_max: int,
+    world_size: int,
+    n: int,
+    configs: dict[int, DecodeConfig],
+    cus: int | None,
+) -> int:
+    """``crossover``, when the decode op for its calls (up to ``min(m_max, crossover)``
+    rows) launches no more workgroups than ``cus`` compute units hold at once (the op
+    needs its grid resident); else the largest decode bucket below that whose launch
+    they hold. ``cus`` None (no device to ask): ``crossover``."""
+    top = min(m_max, crossover)
+
+    def fits(m: int) -> bool:
+        return decode_window_layout(world_size, m, n, configs).max_wg <= cus
+
+    if cus is None or fits(top):
+        return crossover
+    for b in sorted(configs, reverse=True):
+        if b < top and fits(b):
+            return b
+    raise ValueError(
+        f"the decode op launches more workgroups than the device's {cus} compute units "
+        "hold at once in every bucket: pass decode_configs with larger tiles"
+    )
+
+
 class GemmAllReduceAutoGfx1250Op:
     """``out = all_reduce(a @ w.T)`` over the communicator's ranks, on gfx1250, for
     any ``m`` up to ``m_max``: calls of up to ``crossover`` rows go to
     :class:`GemmAllReduceDecodeGfx1250Op`, larger ones to
-    :class:`GemmAllReduceGfx1250Op`.
+    :class:`GemmAllReduceGfx1250Op`. Without a ``crossover`` the op takes
+    ``DEFAULT_CROSSOVER`` or, where the decode op's launch for it would not be resident
+    at once on the device (a wide ``n``), the largest decode bucket below it whose launch
+    is (``fitting_crossover``); a given ``crossover`` that does not fit is refused.
 
     Operands per rank, as both ops take them (one weight preparation serves both):
 
@@ -72,7 +104,7 @@ class GemmAllReduceAutoGfx1250Op:
         n: int,
         k: int,
         m_max: int,
-        crossover: int = DEFAULT_CROSSOVER,
+        crossover: int | None = None,
         decode_configs: dict[int, DecodeConfig] | None = None,
         prefill_config: GemmConfig | None = None,
     ):
@@ -83,13 +115,33 @@ class GemmAllReduceAutoGfx1250Op:
 
         self._closed = True  # so a failed constructor leaves close() a no-op
         self.decode = self.prefill = None
-        if crossover < 1:
+        if crossover is not None and crossover < 1:
             raise ValueError(f"crossover must be >= 1, got {crossover}")
         if m_max < 1:
             raise ValueError(f"m_max must be >= 1, got {m_max}")
         self.comm = comm
         self.world_size, self.rank = comm.nranks, comm.rank
         self.n, self.k = n, k
+        cus = None
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(torch.cuda.current_device())
+            cus = props.multi_processor_count
+        fit = fitting_crossover(
+            crossover or DEFAULT_CROSSOVER,
+            m_max,
+            self.world_size,
+            n,
+            dict(decode_configs or DECODE_CONFIGS),
+            cus,
+        )
+        if crossover is not None and fit != crossover:
+            raise ValueError(
+                f"crossover={crossover}: the decode op for calls of up to "
+                f"{min(m_max, crossover)} rows launches more workgroups than the device "
+                f"holds at once (its grid must be resident): lower crossover (at most "
+                f"{fit}) or pass decode_configs with larger tiles"
+            )
+        crossover = fit
         self.crossover = crossover
         cfg = prefill_config or GemmConfig()
         self._granule = cfg.tile_m * cfg.cluster_m

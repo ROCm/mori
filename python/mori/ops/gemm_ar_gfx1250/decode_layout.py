@@ -197,6 +197,18 @@ class DecodeWindowLayout:
         return self.dflags + ((sender * 2 + bank) * self.max_wg + wg) * FLAG_STRIDE
 
 
+def used_configs(
+    m_max: int, configs: dict[int, DecodeConfig]
+) -> dict[int, DecodeConfig]:
+    """The buckets calls of up to ``m_max`` rows use: every one up to the bucket that
+    holds ``m_max``, that one included."""
+    bounds = sorted(configs)
+    top = next((b for b in bounds if m_max <= b), None)
+    if top is None:
+        raise ValueError(f"m_max={m_max} exceeds the largest bucket ({bounds[-1]})")
+    return {b: configs[b] for b in bounds if b <= top}
+
+
 def decode_window_layout(
     world_size: int, m_max: int, n: int, configs: dict[int, DecodeConfig]
 ) -> DecodeWindowLayout:
@@ -205,13 +217,7 @@ def decode_window_layout(
         raise ValueError(f"world_size must be one of {WORLD_SIZES}, got {world_size}")
     if m_max < 1 or n < 1:
         raise ValueError(f"bad m_max={m_max} or n={n}")
-    used = {b: c for b, c in configs.items() if b <= m_max} or {}
-    bounds = sorted(configs)
-    # the bucket that holds m_max and every one below it
-    top = next((b for b in bounds if m_max <= b), None)
-    if top is None:
-        raise ValueError(f"m_max={m_max} exceeds the largest bucket ({bounds[-1]})")
-    used[top] = configs[top]
+    used = used_configs(m_max, configs)
     max_wg = max(c.grid(min(b, m_max), n) for b, c in used.items())
     region_bytes = _align(max(c.region_bytes for c in used.values()), 256)
     inbox = 0

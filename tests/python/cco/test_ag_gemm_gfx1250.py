@@ -116,6 +116,11 @@ def test_resolve_buckets_checks():
         resolve_buckets((Bucket(None, cfg, run=2 * MAX_RUN),))
     with pytest.raises(ValueError):
         resolve_buckets()  # neither buckets nor n
+    # run 0 takes a power of two of row tiles per call: whole clusters only for a
+    # power-of-two cluster_m
+    with pytest.raises(ValueError, match="power of two"):
+        resolve_buckets((Bucket(None, _cfg(3, 1)),))
+    resolve_buckets((Bucket(None, _cfg(3, 1), run=3),))
 
 
 @pytest.mark.parametrize("n", MODEL_N)

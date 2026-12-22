@@ -46,6 +46,7 @@ from mori.ops.gemm_ar_gfx1250 import (  # noqa: E402
 )
 from mori.ops.gemm_ar_gfx1250.auto import (  # noqa: E402
     DEFAULT_CROSSOVER,
+    fitting_crossover,
     padded_rows,
 )
 
@@ -84,6 +85,34 @@ def test_the_decode_op_has_a_bucket_for_the_default_crossover():
         assert cfg.problem(N, K) is None, bound
     lay = decode_window_layout(4, DEFAULT_CROSSOVER, N, DECODE_CONFIGS)
     assert lay.out + DEFAULT_CROSSOVER * N * 2 <= lay.total
+
+
+def _wg(m, n):
+    """Workgroups the decode op for calls of up to ``m`` rows launches (4 ranks)."""
+    return decode_window_layout(4, m, n, DECODE_CONFIGS).max_wg
+
+
+def test_the_crossover_fits_the_device():
+    """The decode op needs its launch resident at once. A crossover whose decode op
+    launches more workgroups than the device holds gives way to the largest decode
+    bucket below it whose launch fits; a smaller m_max builds the decode op for fewer
+    rows; without a device to ask the crossover stays."""
+    big = 1 << 20
+    cus = _wg(DEFAULT_CROSSOVER, N)  # the default's launch just fits
+    fit = fitting_crossover(DEFAULT_CROSSOVER, big, 4, N, DECODE_CONFIGS, cus)
+    assert fit == DEFAULT_CROSSOVER
+    n = 2 * N  # a wider n: the default's launch does not fit
+    cus = _wg(DEFAULT_CROSSOVER, n) - 1
+    got = fitting_crossover(DEFAULT_CROSSOVER, big, 4, n, DECODE_CONFIGS, cus)
+    assert got in DECODE_CONFIGS and got < DEFAULT_CROSSOVER and _wg(got, n) <= cus
+    assert all(_wg(b, n) > cus for b in DECODE_CONFIGS if got < b < DEFAULT_CROSSOVER)
+    small = fitting_crossover(DEFAULT_CROSSOVER, 100, 4, n, DECODE_CONFIGS, _wg(100, n))
+    assert small == DEFAULT_CROSSOVER
+    assert fitting_crossover(DEFAULT_CROSSOVER, big, 4, n, DECODE_CONFIGS, None) == (
+        DEFAULT_CROSSOVER
+    )
+    with pytest.raises(ValueError):
+        fitting_crossover(DEFAULT_CROSSOVER, big, 4, n, DECODE_CONFIGS, 1)
 
 
 # --- GPU: the dispatcher under torchrun -------------------------------------------

@@ -36,6 +36,7 @@ from .decode_layout import (
     DecodeWindowLayout,
     config_for,
     decode_window_layout,
+    used_configs,
 )
 from .op import _E8M0, _FP8, _Launch, _ptr, _raw_stream, device_arch
 
@@ -58,7 +59,8 @@ class GemmAllReduceDecodeGfx1250Op:
     a call can be captured in a graph. One instance must not be used concurrently.
 
     ``configs`` maps a bucket's largest M to its GEMM build (``DecodeConfig``); the
-    default is ``DEFAULT_CONFIGS``. ``poll_group`` forces how many of a thread's
+    default is ``DEFAULT_CONFIGS``. Only the buckets calls of up to ``m_max`` rows use
+    (``used_configs``) must serve ``n`` and ``k``. ``poll_group`` forces how many of a thread's
     exchange lines it polls together, all peers at once, in every bucket (0: one peer
     after another); None takes each bucket's ``DecodeConfig.poll_group``.
     ``transport`` forces the exchange's format in every bucket (0 LL lines, 1 plain
@@ -101,9 +103,11 @@ class GemmAllReduceDecodeGfx1250Op:
                 f"transport must be None, 0 (LL), 1 (flag), 2 (two-stage) or 3 (the GEMM "
                 f"alone), got {transport}"
             )
-        for bound, cfg in self.configs.items():
-            used = cfg.transport if transport is None else transport
-            if used == 2 and cfg.tile_n % (4 * comm.nranks):
+        # the buckets calls of up to m_max rows use: only they must serve n and k
+        used = used_configs(m_max, self.configs)
+        for bound, cfg in used.items():
+            fmt = cfg.transport if transport is None else transport
+            if fmt == 2 and cfg.tile_n % (4 * comm.nranks):
                 raise ValueError(
                     f"bucket <= {bound}: the two-stage format needs tile_n a multiple of "
                     f"{4 * comm.nranks}, got {cfg.tile_n}"
@@ -118,7 +122,7 @@ class GemmAllReduceDecodeGfx1250Op:
         self.poll_sleep = poll_sleep
         self.world_size, self.rank = comm.nranks, comm.rank
         self.n, self.k, self.m_max = n, k, m_max
-        for bound, cfg in self.configs.items():
+        for bound, cfg in used.items():
             why = cfg.problem(n, k)
             if why is not None:
                 raise ValueError(f"bucket <= {bound}: {why}")
@@ -138,7 +142,7 @@ class GemmAllReduceDecodeGfx1250Op:
         self._gemm = _Launch(launch_gemm_ar_decode_gfx1250)
         # Everything a call's launch takes but its operands and M is fixed here: the
         # specialization of every row count (index m), the device, the window's part.
-        specs = {bound: self._spec(cfg) for bound, cfg in self.configs.items()}
+        specs = {bound: self._spec(cfg) for bound, cfg in used.items()}
         bounds = sorted(specs)
         self._spec_of_m = [None] + [
             specs[next(b for b in bounds if m <= b)] for m in range(1, m_max + 1)

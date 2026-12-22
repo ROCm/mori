@@ -162,7 +162,10 @@ under torchrun against an fp32 reference).
 
 One object for every M up to `m_max`: calls of up to `crossover` rows go to the
 decode op, larger ones to the prefill op (`auto.py`; the default crossover is the
-measured one for the model shape, `auto.DEFAULT_CROSSOVER`).
+measured one for the model shape, `auto.DEFAULT_CROSSOVER`). The decode op needs its
+launch resident at once: where it would not be at the default crossover (a wide `n`),
+the op lowers the crossover to the largest decode bucket whose launch is, and it
+refuses a given `crossover` that does not fit.
 
 ```python
 from mori.ops.gemm_ar_gfx1250 import GemmAllReduceAutoGfx1250Op

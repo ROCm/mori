@@ -163,6 +163,12 @@ def resolve_buckets(buckets=None, n: int | None = None) -> tuple:
                 f"{b!r}: bands and z-slices of whole cluster rows ({cm} row tiles), "
                 f"z-slices of at most {MAX_RUN}"
             )
+        if not b.run and cm & (cm - 1):
+            # call_run's power of two holds whole clusters only for such a cluster_m
+            raise ValueError(
+                f"{b!r}: z-slices per call (run 0) need cluster_m a power of two: give "
+                f"run, a multiple of {cm}"
+            )
     return out
 
 
