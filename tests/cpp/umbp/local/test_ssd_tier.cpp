@@ -32,6 +32,7 @@
 #include <cstring>
 #include <iostream>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "umbp/common/aligned_buffer.h"
@@ -385,6 +386,75 @@ void test_reserved_records() {
   std::cout << "PASSED" << std::endl;
 }
 
+// A read op with a tail fills two buffers from consecutive file bytes, wherever
+// the 1 MiB request boundaries fall, writes nothing past either buffer, and
+// fails when the file ends inside the tail.
+void test_read_batch_tail(UMBPIoBackend backend) {
+  const bool uring = backend == UMBPIoBackend::IoUring;
+  std::cout << "test_read_batch_tail(" << (uring ? "io_uring" : "posix") << ")... ";
+  auto driver = CreateStorageIoDriver(backend, 8);
+  if (uring && !driver->Capabilities().native_async) {
+    std::cout << "SKIPPED (io_uring unavailable)" << std::endl;
+    return;
+  }
+  const std::string path = "/tmp/umbp_test_read_batch_tail";
+  int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  assert(fd >= 0);
+  const size_t kib = 1 << 10, mib = 1 << 20;
+  std::vector<char> file(4 * mib);
+  for (size_t i = 0; i < file.size(); ++i) file[i] = static_cast<char>((i * 131) ^ (i >> 12));
+  assert(driver->WriteAt(fd, file.data(), file.size(), 0).ok());
+
+  // {size, tail_size}: both in one request; the tail ends a request; the tail is
+  // a request of its own; the tail spans requests; only a tail; no tail.
+  const std::vector<std::pair<size_t, size_t>> shapes = {
+      {648 * kib, 4 * kib}, {mib - 4 * kib, 4 * kib},
+      {mib, 4 * kib},       {mib / 2, 2 * mib},
+      {0, 4 * kib},         {8 * kib, 0}};
+  const uint64_t offset = 4 * kib;
+  std::vector<std::vector<char>> heads, tails;
+  auto make_ops = [&] {
+    heads.clear();
+    tails.clear();
+    std::vector<IoReadOp> ops;
+    for (const auto& [size, tail_size] : shapes) {
+      heads.emplace_back(size + 1, 'G');
+      tails.emplace_back(tail_size + 1, 'G');
+    }
+    for (size_t i = 0; i < shapes.size(); ++i) {
+      ops.push_back(
+          {fd, heads[i].data(), shapes[i].first, offset, tails[i].data(), shapes[i].second});
+    }
+    return ops;
+  };
+  auto check = [&] {
+    for (size_t i = 0; i < shapes.size(); ++i) {
+      const auto [size, tail_size] = shapes[i];
+      assert(std::memcmp(heads[i].data(), file.data() + offset, size) == 0);
+      assert(std::memcmp(tails[i].data(), file.data() + offset + size, tail_size) == 0);
+      assert(heads[i][size] == 'G' && tails[i][tail_size] == 'G');
+    }
+  };
+  assert(driver->ReadBatch(make_ops()).ok());
+  check();
+  if (uring) {  // requests answered with EAGAIN are read again into both buffers
+    assert(CreateIoUringStorageIoDriverForTest(8, 3)->ReadBatch(make_ops()).ok());
+    check();
+  }
+
+  // 8 KiB before the end of the file: the head fits, the tail does not.
+  std::vector<char> head(4 * kib), tail(8 * kib);
+  assert(!driver
+              ->ReadBatch(
+                  {{fd, head.data(), head.size(), file.size() - 8 * kib, tail.data(), tail.size()}})
+              .ok());
+  assert(driver->ReadAt(fd, head.data(), head.size(), 0).ok());
+
+  ::close(fd);
+  ::unlink(path.c_str());
+  std::cout << "PASSED" << std::endl;
+}
+
 int main() {
   std::cout << "=== Segmented SSD Tier Tests ===" << std::endl;
   test_reserved_records();
@@ -396,6 +466,8 @@ int main() {
   test_ssd_batch_read_io_uring();
   test_io_uring_error_fails_only_its_call();
   test_io_uring_eagain_is_retried();
+  test_read_batch_tail(UMBPIoBackend::Posix);
+  test_read_batch_tail(UMBPIoBackend::IoUring);
   std::cout << "All Segmented SSD Tier tests passed!" << std::endl;
   return 0;
 }

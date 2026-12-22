@@ -267,24 +267,30 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
     struct SqeDesc {
       int fd;
       uint64_t file_offset;
-      struct iovec iov;
+      size_t size;
+      uint32_t iov_cnt;
+      struct iovec iov[2];  // a chunk of op.data, of op.tail, or the end of one and the other
     };
 
     std::vector<SqeDesc> descs;
     descs.reserve(ops.size());
     for (const auto& op : ops) {
-      size_t remaining = op.size;
-      size_t buf_offset = 0;
-      while (remaining > 0) {
-        size_t chunk = std::min(kChunkBytes, remaining);
+      const size_t total = op.size + op.tail_size;
+      size_t pos = 0;
+      while (pos < total) {
         SqeDesc d;
         d.fd = op.fd;
-        d.file_offset = op.offset + buf_offset;
-        d.iov.iov_base = static_cast<char*>(op.data) + buf_offset;
-        d.iov.iov_len = chunk;
+        d.file_offset = op.offset + pos;
+        d.size = std::min(kChunkBytes, total - pos);
+        d.iov_cnt = 0;
+        const size_t in_data = pos < op.size ? std::min(d.size, op.size - pos) : 0;
+        if (in_data > 0) d.iov[d.iov_cnt++] = {static_cast<char*>(op.data) + pos, in_data};
+        if (in_data < d.size) {
+          d.iov[d.iov_cnt++] = {static_cast<char*>(op.tail) + (pos + in_data - op.size),
+                                d.size - in_data};
+        }
         descs.push_back(d);
-        buf_offset += chunk;
-        remaining -= chunk;
+        pos += d.size;
       }
     }
 
@@ -316,8 +322,8 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
         sqe->opcode = IORING_OP_READV;
         sqe->fd = descs[op_idx].fd;
         sqe->off = descs[op_idx].file_offset;
-        sqe->addr = reinterpret_cast<uint64_t>(&descs[op_idx].iov);
-        sqe->len = 1;
+        sqe->addr = reinterpret_cast<uint64_t>(descs[op_idx].iov);
+        sqe->len = descs[op_idx].iov_cnt;
         sqe->user_data = static_cast<uint64_t>(op_idx + 1);
         sq_array_[idx] = idx;
         ++tail;
@@ -357,7 +363,7 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
         if (res < 0) {
           return FailBatch(IoStatus::IoError("io_uring batch read failed", -res), cq_h, inflight);
         }
-        if (static_cast<size_t>(res) != descs[op_idx].iov.iov_len) {
+        if (static_cast<size_t>(res) != descs[op_idx].size) {
           return FailBatch(IoStatus::ShortRead("io_uring batch read completed partially"), cq_h,
                            inflight);
         }
