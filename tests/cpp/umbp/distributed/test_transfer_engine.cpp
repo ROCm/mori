@@ -1599,10 +1599,50 @@ class TimedHostCopy final : public TransferEngine {
   std::chrono::milliseconds in_wait_;
 };
 
-double TransferSecondsTotal(const CompositeTransferEngine& engine) {
+// Label lookup by name: SampleMetrics() is free to order a sample's labels
+// however it likes, so nothing here may depend on their position.
+const std::string* LabelValue(const MetricLabels& labels, const char* key) {
+  for (const std::pair<std::string, std::string>& kv : labels) {
+    if (kv.first == key) {
+      return &kv.second;
+    }
+  }
+  return nullptr;
+}
+
+bool IsTransferSeconds(const MetricSample& s) {
+  return std::string(s.name) == MORI_UMBP_METRIC_TRANSFER_SECONDS_TOTAL;
+}
+
+// True for the one series these tests charge: the TimedHostCopy engine carrying
+// a host-to-host copy, which the composite labels direction="local".
+bool IsTimedLocal(const MetricSample& s) {
+  const std::string* engine = LabelValue(s.labels, "engine");
+  const std::string* direction = LabelValue(s.labels, "direction");
+  return engine != nullptr && *engine == "TimedHostCopy" && direction != nullptr &&
+         *direction == "local";
+}
+
+// Seconds charged to engine="TimedHostCopy", direction="local" only.  Summing
+// every series instead would let a double-charge on one series cancel against
+// time that went missing from another.
+double TimedLocalSeconds(const CompositeTransferEngine& engine) {
   double seconds = 0;
   for (const MetricSample& s : engine.SampleMetrics()) {
-    if (std::string(s.name) == MORI_UMBP_METRIC_TRANSFER_SECONDS_TOTAL) {
+    if (IsTransferSeconds(s) && IsTimedLocal(s)) {
+      seconds += static_cast<double>(s.value) * s.scale;
+    }
+  }
+  return seconds;
+}
+
+// Seconds charged to any OTHER (engine, direction) of the same metric.  The
+// filter above is only safe if this stays zero: on its own it would hide time
+// booked to the wrong direction rather than catch it.
+double OtherTransferSeconds(const CompositeTransferEngine& engine) {
+  double seconds = 0;
+  for (const MetricSample& s : engine.SampleMetrics()) {
+    if (IsTransferSeconds(s) && !IsTimedLocal(s)) {
       seconds += static_cast<double>(s.value) * s.scale;
     }
   }
@@ -1623,21 +1663,37 @@ void ExpectSubmitToSettledSeconds(std::chrono::milliseconds in_submit,
   TransferPlanSet planned = composite.Plan({MakeItem(s, 0, d, 0, src.size(), 1)});
   ASSERT_EQ(1u, planned.plans.size());
 
+  const auto start = std::chrono::steady_clock::now();
   auto handle = composite.Submit(std::move(planned.plans));
   ASSERT_NE(nullptr, handle);
   std::vector<TransferFailure> failures;
   handle->Wait(&failures);
+  const double elapsed =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 
   EXPECT_TRUE(failures.empty());
   EXPECT_EQ(src, dst);
-  const double seconds = TransferSecondsTotal(composite);
+  const double seconds = TimedLocalSeconds(composite);
   const double floor = std::chrono::duration<double>(in_submit + in_wait).count();
   EXPECT_GE(seconds, floor) << "in_submit=" << in_submit.count() << "ms in_wait=" << in_wait.count()
                             << "ms";
+  // Upper bound against the wall clock measured around Submit..Wait, which
+  // catches an interval charged twice or charged from too early a start.  It
+  // holds because this test drives a single engine and a single FanOutHandle
+  // entry, so the accumulated seconds cannot exceed the wall time around Submit
+  // through Wait; with overlapping handles they can, which is why the metric's
+  // HELP says overlapping handles count separately.
+  EXPECT_LE(seconds, elapsed) << "in_submit=" << in_submit.count()
+                              << "ms in_wait=" << in_wait.count() << "ms";
+  // The filter above only proves something if no time landed elsewhere: without
+  // this, time booked to the wrong engine or direction would be filtered out
+  // and silently pass.
+  EXPECT_EQ(0.0, OtherTransferSeconds(composite));
 
   // A drained handle is a no-op: a second Wait must not charge time again.
   handle->Wait(&failures);
-  EXPECT_EQ(seconds, TransferSecondsTotal(composite));
+  EXPECT_EQ(seconds, TimedLocalSeconds(composite));
+  EXPECT_EQ(0.0, OtherTransferSeconds(composite));
 }
 
 TEST(CompositeTransferEngine, TransferSecondsCountTimeSpentInSubmit) {

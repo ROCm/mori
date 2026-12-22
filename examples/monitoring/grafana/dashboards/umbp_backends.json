@@ -1432,7 +1432,7 @@
     },
     {
       "type": "timeseries",
-      "title": "Achieved bandwidth by engine and direction",
+      "title": "Transfer rate by engine and direction",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1484,7 +1484,7 @@
           }
         }
       ],
-      "description": "Bytes divided by time actually in flight \u2014 the rate while transferring, not averaged over idle gaps.",
+      "description": "Posted bytes divided by the sum of elapsed times from each engine's Submit() until its Wait() returns. Each interval can include work for other engines or peers. Overlapping intervals count separately, so this rate can understate aggregate throughput: with N peers doing similar work, a per-engine rate can read as roughly 1/N of what the link actually moved. It does not measure physical link bandwidth.",
       "id": 27
     },
     {

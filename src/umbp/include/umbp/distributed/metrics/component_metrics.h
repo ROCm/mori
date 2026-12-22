@@ -132,11 +132,19 @@ namespace mori::umbp {
   "Bytes posted through a transfer engine, by engine and direction"
 
 // Wall time from Submit to the completion of Wait, charged to the engine that
-// carried the plans.  rate(bytes)/rate(seconds) is achieved bandwidth.
+// carried the plans.  This is an interval of the CALLER's wall clock, not the
+// engine's service time: between Submit and the end of Wait the thread may also
+// have carried work for other engines, or waited on another peer, and all of it
+// lands here.  Handles whose intervals overlap each accumulate their own, so the
+// sum can exceed the wall time that elapsed.  Both effects make
+// bytes / accumulated seconds a LOWER bound on what the link moved; it is not a
+// measure of physical link throughput.
 #define MORI_UMBP_METRIC_TRANSFER_SECONDS_TOTAL "mori_umbp_transfer_seconds_total"
-#define MORI_UMBP_METRIC_TRANSFER_SECONDS_TOTAL_HELP                                \
-  "Cumulative seconds transfers were in flight (submit to settled), by engine and " \
-  "direction. Divide mori_umbp_transfer_bytes_total by this for achieved bandwidth"
+#define MORI_UMBP_METRIC_TRANSFER_SECONDS_TOTAL_HELP                                   \
+  "Cumulative wall time in seconds from each engine's Submit() to its Wait() return, " \
+  "by engine and direction. Includes intervening work for other engines or peers. "    \
+  "Overlapping handles count separately. The bytes/time ratio does not measure link "  \
+  "throughput"
 
 // ---------------------------------------------------------------------------
 //  Sample types

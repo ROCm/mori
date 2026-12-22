@@ -314,7 +314,7 @@ std::unique_ptr<TransferHandle> CompositeTransferEngine::Submit(std::vector<Tran
 
     // In-flight time starts here, not at Wait: HbmCopyEngine, LocalCopyEngine,
     // GdsEngine and PosixEngine move every byte inside Submit, so timing Wait
-    // alone would charge them ~0 s and inflate achieved bandwidth.
+    // alone would charge them ~0 s and inflate the reported rate.
     const auto submitted_at = std::chrono::steady_clock::now();
     auto sub = engine->Submit(std::move(engine_plans));
     if (sub != nullptr) {
