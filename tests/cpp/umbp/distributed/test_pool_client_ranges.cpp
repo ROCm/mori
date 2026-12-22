@@ -20,6 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 #include <hip/hip_runtime_api.h>
 #include <netinet/in.h>
@@ -42,6 +43,7 @@
 #include <vector>
 
 #include "mori/application/utils/cpu_affinity.hpp"
+#include "umbp.grpc.pb.h"
 #include "umbp/common/device_gather.h"
 #include "umbp/common/host_registration.h"
 #include "umbp/distributed/config.h"
@@ -53,6 +55,7 @@
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp/distributed/transfer/plan_builder.h"
 #include "umbp/umbp_client.h"
+#include "umbp_peer.grpc.pb.h"
 
 namespace mori::umbp {
 
@@ -116,6 +119,155 @@ class GatherTestPlatform : public PoolPlatform {
   bool copied_;
   std::shared_ptr<PoolPlatform> inner_;
 };
+
+// Real client and gRPC transports, with only the remote services controlled.
+// Three stalled peers used to consume three independent two-second deadlines.
+class RefreshPeer final : public ::umbp::UMBPPeer::Service {
+ public:
+  std::atomic<bool> stall{false};
+  std::atomic<bool> malformed{false};
+  std::atomic<int> calls{0};
+  std::atomic<int> max_keys{0};
+  std::atomic<int> handshakes{0};
+  grpc::Status GetPeerInfo(grpc::ServerContext*, const ::umbp::GetPeerInfoRequest*,
+                           ::umbp::GetPeerInfoResponse*) override {
+    ++handshakes;
+    return grpc::Status::OK;
+  }
+  grpc::Status RefreshKeys(grpc::ServerContext* ctx, const ::umbp::RefreshKeysRequest* req,
+                           ::umbp::RefreshKeysResponse* resp) override {
+    ++calls;
+    int old = max_keys.load();
+    while (old < req->keys_size() && !max_keys.compare_exchange_weak(old, req->keys_size())) {
+    }
+    if (stall) {
+      const auto stop = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (!ctx->IsCancelled() && std::chrono::steady_clock::now() < stop)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      return {grpc::StatusCode::DEADLINE_EXCEEDED, "injected stall"};
+    }
+    if (!malformed)
+      for (const auto& key : req->keys()) resp->add_held(key.find("missing") == std::string::npos);
+    return grpc::Status::OK;
+  }
+};
+
+struct RefreshServer {
+  std::unique_ptr<grpc::Server> server;
+  std::string address;
+  explicit RefreshServer(grpc::Service* service) {
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(service);
+    server = builder.BuildAndStart();
+    address = "127.0.0.1:" + std::to_string(port);
+    EXPECT_NE(server, nullptr);
+  }
+  ~RefreshServer() {
+    if (server) {
+      server->Shutdown();
+      server->Wait();
+    }
+  }
+};
+
+class RefreshMaster final : public ::umbp::UMBPMaster::Service {
+ public:
+  std::vector<std::string> peers;
+  std::atomic<bool> stall{false};
+  grpc::Status RegisterClient(grpc::ServerContext*, const ::umbp::RegisterClientRequest*,
+                              ::umbp::RegisterClientResponse* resp) override {
+    resp->set_heartbeat_interval_ms(100000);
+    return grpc::Status::OK;
+  }
+  grpc::Status UnregisterClient(grpc::ServerContext*, const ::umbp::UnregisterClientRequest*,
+                                ::umbp::UnregisterClientResponse*) override {
+    return grpc::Status::OK;
+  }
+  grpc::Status BatchRouteGet(grpc::ServerContext* ctx, const ::umbp::BatchRouteGetRequest* req,
+                             ::umbp::BatchRouteGetResponse* resp) override {
+    if (stall) {
+      const auto stop = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (!ctx->IsCancelled() && std::chrono::steady_clock::now() < stop)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      return {grpc::StatusCode::DEADLINE_EXCEEDED, "injected master stall"};
+    }
+    for (size_t i = 0; i < peers.size(); ++i) {
+      auto* node = resp->add_nodes();
+      node->set_node_id("peer-" + std::to_string(i));
+      node->set_peer_address(peers[i]);
+    }
+    for (const auto& key : req->keys()) {
+      resp->add_node_ref(1 + (key[0] - '0') % peers.size());
+      resp->add_tier(::umbp::TIER_DRAM);
+      resp->add_size(32);
+    }
+    return grpc::Status::OK;
+  }
+};
+
+class RefreshTestClient {
+ public:
+  explicit RefreshTestClient(const std::string& master) {
+    PoolClientConfig config;
+    config.dram_page_size = 4096;
+    config.dram.buffer_sizes = {4 * config.dram_page_size};
+    config.master_config.master_address = master;
+    config.master_config.node_id = "reader";
+    config.master_config.auto_heartbeat = false;
+    client = std::make_unique<PoolClient>(config, std::make_shared<GatherTestPlatform>(false));
+    EXPECT_TRUE(client->Init());
+  }
+  std::unique_ptr<PoolClient> client;
+};
+
+TEST(PoolClientRangesUnit, RefreshSharesOneDeadlineAcrossStalledPeersAndKeepsHealthyAnswers) {
+  RefreshPeer peers[4];
+  RefreshMaster master;
+  std::vector<std::unique_ptr<RefreshServer>> servers;
+  for (int i = 0; i < 4; ++i) {
+    peers[i].stall = i < 3;
+    servers.push_back(std::make_unique<RefreshServer>(&peers[i]));
+    master.peers.push_back(servers.back()->address);
+  }
+  RefreshServer routing(&master);
+  RefreshTestClient c(routing.address);
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(c.client->BatchRefresh({"0/a", "1/b", "2/c", "3/present", "3/missing"}),
+            (std::vector<bool>{false, false, false, true, false}));
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(3500));
+  for (const auto& peer : peers) {
+    EXPECT_EQ(peer.calls, 1);
+    EXPECT_EQ(peer.handshakes, 0);
+  }
+}
+
+TEST(PoolClientRangesUnit, RefreshBudgetAlsoBoundsAnUnresponsiveMaster) {
+  RefreshMaster master;
+  master.stall = true;
+  RefreshServer routing(&master);
+  RefreshTestClient c(routing.address);
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(c.client->BatchRefresh({"0/a"}), std::vector<bool>{false});
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(3500));
+}
+
+TEST(PoolClientRangesUnit, RefreshChunksLargeBatchesAndRejectsMalformedAnswers) {
+  RefreshPeer peer;
+  RefreshServer serving(&peer);
+  RefreshMaster master;
+  master.peers = {serving.address};
+  RefreshServer routing(&master);
+  RefreshTestClient c(routing.address);
+  std::vector<std::string> keys;
+  for (int i = 0; i < 600; ++i) keys.push_back("0/" + std::to_string(i));
+  EXPECT_EQ(c.client->BatchRefresh(keys), std::vector<bool>(keys.size(), true));
+  EXPECT_EQ(peer.calls, 3);
+  EXPECT_LE(peer.max_keys, 256);
+  peer.malformed = true;
+  EXPECT_EQ(c.client->BatchRefresh({"0/a", "0/b"}), (std::vector<bool>{false, false}));
+}
 
 TEST(PoolClientRangesUnit, FusedCopyDoesNotSkipUnattemptedKey) {
   for (bool copied : {false, true}) {

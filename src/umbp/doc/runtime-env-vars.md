@@ -249,6 +249,20 @@ dropped, not written.
 | `UMBP_L1_DRAM_THREADS` | `4` | Store calls one burst of evictions, or one load, is split over. |
 | `UMBP_L1_KEEP_COPIES` | `1` | Copies of a key eviction keeps in L1: a pool gives up a copy that this many other pools hold a newer copy of before it gives up its coldest slot. `0`: least recently released. |
 
+Recheck and dedup refresh share a two-second remote deadline per call,
+including master routing and peer RPCs. Peer refreshes run concurrently, with
+at most 16 requests in flight; each request carries at most 256 keys and about
+1 MiB of key data. A peer timeout or malformed reply leaves its keys
+unconfirmed while successful peers retain their answers. Refresh does not
+perform a transfer-engine handshake.
+
+Recovery still writes to this node's store to bypass stale master deduplication.
+A full local store can refuse recovery even if another node has space; such
+keys stay unstored for retry, or count as lost at eviction. A timeout does not
+prove absence, but it also cannot justify dropping the last L1 copy as stored.
+A cancelled reservation that was awaiting recheck counts as
+`store_unchecked_evictions`, rather than a confirmed loss.
+
 ### Adaptive L1 writeback
 
 Set `UMBP_L1_DRAM_WRITE=adaptive` on the L1 service. Initially, offer each

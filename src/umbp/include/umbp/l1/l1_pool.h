@@ -1187,7 +1187,6 @@ class PoolManager {
   // `WriteBack` is, before it: without the lock, the caller holding the slots
   // and `busy` on the pool.
   void RecheckVictims(Pool* pool, std::vector<StoreSlot>* victims, const StoreCall& call);
-  // The per-pool line of the store's counters.
   // A key gained or is about to lose `pool` as a holder; the store was given
   // a key; nothing a group wrote can be found any more.
   static void HolderGainedLocked(Pool* pool, const Holders& holders);

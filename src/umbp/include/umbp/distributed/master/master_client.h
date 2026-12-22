@@ -25,6 +25,7 @@
 #include <grpcpp/support/status.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -114,7 +115,9 @@ class MasterClient : public MetricSink {
                              std::vector<std::optional<RoutePutResult>>* out);
   grpc::Status BatchRouteGet(const std::vector<std::string>& keys,
                              const std::unordered_set<std::string>& exclude_nodes,
-                             std::vector<std::optional<RouteGetResult>>* out);
+                             std::vector<std::optional<RouteGetResult>>* out,
+                             std::chrono::system_clock::time_point deadline =
+                                 std::chrono::system_clock::time_point::max());
 
   // out[i] reports whether keys[i] is resident. This probe leaves leases,
   // eviction order and per-node RouteGet counters unchanged.

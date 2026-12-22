@@ -1701,6 +1701,29 @@ TEST_F(L1StoreTest, ReservationDropQueuedIsSelectiveAtomicAndSafeAcrossReuse) {
   EXPECT_TRUE(store->Object("drop").empty());
 }
 
+TEST_F(L1StoreTest, DroppingAQueuedRecheckCountsAnUncheckedEvictionInsteadOfALoss) {
+  recheck = true;
+  recheck_valid_ms = 0;
+  Bring();
+  Cache(0, {"head"}, 10);
+  Cache(1, {"saved"}, 20);
+  EvictAll(1);
+  ASSERT_EQ(manager->Fetch("p0", {"saved"}).slots.size(), 1u);
+  ASSERT_EQ(manager->Allocate("p0", kSlots - 2).slots.size(), kSlots - 2);
+  ReservationStoreGate gate(*store);
+  const auto head = manager->Reserve("p0", 1);
+  ASSERT_EQ(gate.started.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  const auto queued = manager->Reserve("p0", 1);
+  ASSERT_EQ(queued.pending_slots.size(), 1u);
+  ASSERT_TRUE(manager->WaitWritable("p0", queued.reservation, queued.pending_slots, true).ok);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  EXPECT_EQ(StatsOf("p0").store_unchecked_evictions, 1u);
+  EXPECT_FALSE(store->Object("saved").empty());
+  gate.resume.set_value();
+  manager->StopBackingStore();
+  EXPECT_TRUE(manager->WaitWritable("p0", head.reservation, head.pending_slots).ok);
+}
+
 TEST_F(L1StoreTest, ReservationDropQueuedStillFencesInFlightPartOfSameTicket) {
   Bring();
   constexpr uint32_t kMany = 129;  // one active batch of 128, one queued slot

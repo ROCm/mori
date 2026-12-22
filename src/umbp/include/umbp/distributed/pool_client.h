@@ -437,6 +437,9 @@ class PoolClient {
     // Guards first-contact connection setup (stub creation + engine/buffer-desc
     // hydration via GetPeerInfo) in EnsurePeerServiceConnection.
     std::mutex conn_mutex;
+    // Control-only refresh must not wait behind an unbounded GetPeerInfo.
+    std::mutex refresh_mutex;
+    std::shared_ptr<grpc::Channel> refresh_channel;
   };
   std::mutex peers_mutex_;
   std::unordered_map<std::string, std::unique_ptr<PeerConnection>> peers_;

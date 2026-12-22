@@ -340,6 +340,7 @@ std::vector<bool> DistributedClient::BatchPutRangesHere(
     const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
     const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
     const std::vector<std::vector<size_t>>& dst_offsets) {
+  SimCall call(sim_trace_.get(), "batch_put_ranges_here", keys.size(), sizes);
   if (closing_) return std::vector<bool>(keys.size(), false);
   auto metadata = PrepareKvMetadata(keys);
   std::shared_lock lk(op_mutex_);
@@ -349,7 +350,8 @@ std::vector<bool> DistributedClient::BatchPutRangesHere(
     src_ptrs[i].reserve(srcs[i].size());
     for (uintptr_t ptr : srcs[i]) src_ptrs[i].push_back(reinterpret_cast<const void*>(ptr));
   }
-  return pool_client_->BatchPutRangesHere(keys, object_sizes, src_ptrs, sizes, dst_offsets);
+  return call.Result(
+      pool_client_->BatchPutRangesHere(keys, object_sizes, src_ptrs, sizes, dst_offsets));
 }
 
 std::vector<bool> DistributedClient::BatchExists(const std::vector<std::string>& keys) const {

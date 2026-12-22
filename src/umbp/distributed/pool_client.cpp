@@ -602,7 +602,7 @@ inline std::chrono::milliseconds ResolveBusyRetryTimeout() {
 // pools make that call inside an eviction when their writer ahead has not got
 // to a block first, so a node that does not answer must not hold it up for
 // long: its keys are then reported as not stored, and written again.
-constexpr std::chrono::seconds kRefreshPeerDeadline{2};
+constexpr std::chrono::seconds kRefreshDeadline{2};
 
 // Check-after-read for remote readers (#749).  On by default;
 // UMBP_REMOTE_READ_VALIDATE=0 turns it off for an A/B of its cost, which also
@@ -4699,6 +4699,13 @@ std::vector<bool> PoolClient::BatchPutRangesHere(
         "node confirmed, {} stored on this node",
         call, n, static_cast<size_t>(std::count(results.begin(), results.end(), true)));
   }
+  if (workload_recorder_ != nullptr) {
+    std::vector<benchmark::WorkloadTraceOutcome> recorded(results.size());
+    for (size_t i = 0; i < results.size(); ++i)
+      recorded[i] = results[i] ? benchmark::WorkloadTraceOutcome::kSuccess
+                               : benchmark::WorkloadTraceOutcome::kFailure;
+    workload_recorder_->RecordBatchPut(keys, object_sizes, recorded);
+  }
   return results;
 }
 
@@ -5883,6 +5890,11 @@ std::vector<bool> PoolClient::BatchRefresh(const std::vector<std::string>& keys)
   std::vector<bool> held(keys.size(), false);
   if (!initialized_ || keys.empty()) return held;
 
+  // One remote budget includes routing, connection establishment and every
+  // peer/chunk. A slow node must not multiply an eviction's wait by the number
+  // of peers, and a hung master must not bypass the budget.
+  const auto deadline = std::chrono::system_clock::now() + kRefreshDeadline;
+
   // This node's copies: found and renewed in its own media, nothing leased.
   std::vector<size_t> elsewhere;
   if (default_pool_ != nullptr) {
@@ -5924,7 +5936,8 @@ std::vector<bool> PoolClient::BatchRefresh(const std::vector<std::string>& keys)
     for (size_t i : elsewhere) route_keys.push_back(keys[i]);
     const std::unordered_set<std::string> excludes{config_.master_config.node_id};
     std::vector<std::optional<RouteGetResult>> routes;
-    const grpc::Status status = master_client_->BatchRouteGet(route_keys, excludes, &routes);
+    const grpc::Status status =
+        master_client_->BatchRouteGet(route_keys, excludes, &routes, deadline);
     if (!status.ok()) {
       ++failed_calls;
       unasked += elsewhere.size();
@@ -5943,37 +5956,99 @@ std::vector<bool> PoolClient::BatchRefresh(const std::vector<std::string>& keys)
         target.indices.push_back(elsewhere[r]);
         ++routed;
       }
-      for (const auto& [node_id, target] : by_node) {
-        PeerConnection& peer = GetOrConnectPeer(node_id, target.peer_address);
-        auto* stub = EnsurePeerServiceConnection(peer)
-                         ? static_cast<::umbp::UMBPPeer::Stub*>(peer.peer_stub.get())
-                         : nullptr;
-        if (stub == nullptr) {
-          ++failed_calls;
-          unasked += target.indices.size();
-          failure = node_id + ": no peer service connection";
-          continue;
-        }
+      struct RefreshCall {
+        std::string node_id;
+        std::vector<size_t> indices;
         ::umbp::RefreshKeysRequest request;
-        request.mutable_keys()->Reserve(static_cast<int>(target.indices.size()));
-        for (size_t index : target.indices) request.add_keys(keys[index]);
         ::umbp::RefreshKeysResponse response;
-        grpc::ClientContext ctx;
-        ctx.set_deadline(std::chrono::system_clock::now() + kRefreshPeerDeadline);
-        const grpc::Status refreshed = stub->RefreshKeys(&ctx, request, &response);
-        if (!refreshed.ok() || response.held_size() != request.keys_size()) {
+        grpc::ClientContext context;
+        grpc::Status status;
+        std::unique_ptr<::umbp::UMBPPeer::Stub> stub;
+        std::unique_ptr<grpc::ClientAsyncResponseReader<::umbp::RefreshKeysResponse>> reader;
+      };
+      grpc::CompletionQueue completions;
+      std::vector<std::unique_ptr<RefreshCall>> calls;
+      constexpr size_t kKeysPerCall = 256;
+      constexpr size_t kBytesPerCall = 1024 * 1024;
+      constexpr size_t kConcurrentCalls = 16;
+      for (const auto& [node_id, target] : by_node) {
+        // Refresh is a control-only operation: it needs neither GetPeerInfo nor
+        // a transfer-engine handshake. Both can otherwise wait without a bound.
+        PeerConnection& peer = GetOrConnectPeer(node_id, target.peer_address);
+        std::shared_ptr<grpc::Channel> channel;
+        {
+          std::lock_guard<std::mutex> lock(peer.refresh_mutex);
+          if (!peer.refresh_channel)
+            peer.refresh_channel = grpc::CreateCustomChannel(
+                target.peer_address, grpc::InsecureChannelCredentials(), GrpcChannelArgs());
+          channel = peer.refresh_channel;
+        }
+        for (size_t begin = 0; begin < target.indices.size();) {
+          auto call = std::make_unique<RefreshCall>();
+          call->node_id = node_id;
+          call->stub = ::umbp::UMBPPeer::NewStub(channel);
+          size_t bytes = 0;
+          while (begin < target.indices.size() && call->indices.size() < kKeysPerCall) {
+            const size_t index = target.indices[begin];
+            const size_t encoded = keys[index].size() + 16;
+            if (!call->indices.empty() && bytes + encoded > kBytesPerCall) break;
+            ++begin;
+            if (encoded > kBytesPerCall) {
+              ++unasked;
+              ++failed_calls;
+              failure = node_id + ": key exceeds refresh request limit";
+              continue;
+            }
+            bytes += encoded;
+            call->indices.push_back(index);
+            call->request.add_keys(keys[index]);
+          }
+          if (!call->indices.empty()) calls.push_back(std::move(call));
+        }
+      }
+      size_t next = 0, pending = 0;
+      const auto submit = [&] {
+        while (next < calls.size() && pending < kConcurrentCalls &&
+               std::chrono::system_clock::now() < deadline) {
+          RefreshCall& call = *calls[next++];
+          call.context.set_deadline(deadline);
+          call.reader = call.stub->AsyncRefreshKeys(&call.context, call.request, &completions);
+          call.reader->Finish(&call.response, &call.status, &call);
+          ++pending;
+        }
+      };
+      submit();
+      while (pending != 0) {
+        void* tag = nullptr;
+        bool ok = false;
+        if (!completions.Next(&tag, &ok)) break;
+        --pending;
+        auto& call = *static_cast<RefreshCall*>(tag);
+        if (!ok || !call.status.ok() || call.response.held_size() != call.request.keys_size()) {
           ++failed_calls;
-          unasked += target.indices.size();
-          failure =
-              node_id + ": " +
-              (refreshed.ok() ? std::string("answer count mismatch") : refreshed.error_message());
-          continue;
+          unasked += call.indices.size();
+          failure = call.node_id + ": " +
+                    (call.status.ok() ? "missing or malformed refresh response"
+                                      : call.status.error_message());
+        } else {
+          for (int j = 0; j < call.response.held_size(); ++j) {
+            if (!call.response.held(j)) continue;
+            held[call.indices[static_cast<size_t>(j)]] = true;
+            ++remote_hits;
+          }
         }
-        for (int j = 0; j < response.held_size(); ++j) {
-          if (!response.held(j)) continue;
-          held[target.indices[static_cast<size_t>(j)]] = true;
-          ++remote_hits;
-        }
+        submit();
+      }
+      // Calls not submitted before the budget expired stay unconfirmed.
+      for (; next < calls.size(); ++next) {
+        ++failed_calls;
+        unasked += calls[next]->indices.size();
+        failure = "refresh deadline exhausted";
+      }
+      completions.Shutdown();
+      void* tag = nullptr;
+      bool ok = false;
+      while (completions.Next(&tag, &ok)) {
       }
     }
   }

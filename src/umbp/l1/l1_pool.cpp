@@ -1323,6 +1323,10 @@ std::vector<bool> PoolManager::AskStore(const StoreCall& call, const std::string
         keys.size(), pool_id, error.what());
     held.clear();
   } catch (...) {
+    MORI_UMBP_WARN(
+        "[L1Pool] store recheck of {} keys of pool={} failed with an unknown "
+        "exception; they are offered to the store again",
+        keys.size(), pool_id);
     held.clear();
   }
   held.resize(keys.size(), false);
@@ -3306,6 +3310,7 @@ void PoolManager::DropQueuedLocked(Pool* pool, Slot& slot) {
   // entry itself before releasing its pin. The same physical ID may be
   // reserved again before this batch reaches the front of the queue.
   auto batch = slot.queued_batch;
+  const bool unchecked = batch->slots[slot.queued_index].recheck;
   batch->slots[slot.queued_index].slot = kNoSlot;
   slot.queued_index = kNoSlot;
   slot.queued_batch = {};
@@ -3317,7 +3322,10 @@ void PoolManager::DropQueuedLocked(Pool* pool, Slot& slot) {
   slot.writeback_pending = false;
   ++pool->drained_victims;
   ++pool->dropped_queued_slots;
-  ++pool->lost_slots;
+  if (unchecked)
+    ++pool->unchecked_evictions;
+  else
+    ++pool->lost_slots;
 }
 
 void PoolManager::ReservationWorker() {
