@@ -167,11 +167,11 @@ def fast_eplb_lds_ints(npes: int, epr: int, e_log: int, max_rep: int) -> int:
     """Number of ``int32`` LDS words required by :func:`fast_eplb_update_device`.
 
     Layout from ``lds_base``:
-      ``[0 .. npes)`` rank_load | ``[npes]`` step_sum | ``[npes + 1]`` ema_sum |
-      ``[npes + 2 .. +npes*epr)`` phys_cnt | ``ema[e_log]`` | ``rcnt[e_log]`` |
+      ``[0 .. npes)`` rank_load | ``[npes]`` step_sum | ``[npes + 1]`` ema_sum | ``[npes + 2]`` old_ema_sum |
+      ``[npes + 3 .. +npes*epr)`` phys_cnt | ``ema[e_log]`` | ``rcnt[e_log]`` |
       ``log2phy[e_log * max_rep]`` | ``k0[e_log]``.
     """
-    return int(npes) + 2 + int(npes) * int(epr) + int(e_log) * (3 + int(max_rep))
+    return int(npes) + 3 + int(npes) * int(epr) + int(e_log) * (3 + int(max_rep))
 
 
 def fast_eplb_resolve_id(
@@ -220,30 +220,37 @@ def _emit_fast_eplb_solve(
     sbm: int,
     pb: int,
 ):
-    """Shared FlyDSL device body for fast-loop EPLB water-filling + 2-round coordinate descent.
+    """Shared FlyDSL device body for unified Prefill + Decode fast-loop EPLB.
 
     Precondition:
-      - ``lds[0 .. npes + 2)`` zeroed.
+      - ``lds[0 .. npes + 3)`` zeroed (``rank_load[0..npes)``, ``step_sum``, ``ema_sum``, ``old_ema_sum``).
       - ``lds[o_phys .. o_phys + npes * epr)`` populated with exact global physical expert row counts.
 
-    Algorithm (100% LUT-invariant / oscillation-free):
-      1. Reconstruct global logical demand ``cnt_e = sum_{j < rc[e]} phys_cnt[log2phy[e, j]]``.
-      2. Update fixed-point (x16) EMA and accumulate tile-quantized single-replica baseline load.
-      3. Run hot-first greedy initialization + 2 rounds of coupled coordinate descent in LDS:
-         - **Decode / tile-affinity consolidation** (``em <= sbm * 16``, fits in 1 M-tile):
-           do NOT split across replicas (``k0 in {0, 16}`` for 2-rep, single lightest rank for rc>2),
-           eliminating duplicate MXFP4 weight loads and equalizing active physical experts per rank.
-         - **Prefill / multi-tile** (``em > sbm * 16``):
-           continuous closed-form / 16-slot water-fill refined by 2 rounds of coordinate descent.
-      4. Parallel 256-thread coalesced LUT flush for all 2-replica experts.
+    Unified Prefill + Decode strategy (100% LUT-invariant / oscillation-free):
+      1. Reconstruct global logical demand ``cnt_e = sum_{j < rc[e]} phys_cnt[log2phy[e, j]]``
+         and total ``step_sum`` + previous ``old_ema_sum``.
+      2. **Instant Prefill <-> Decode phase reset**: if global batch volume shifts by >4x
+         (``step_sum * 64 < old_ema_sum`` or ``step_sum * 4 > old_ema_sum``), reset ``ema = cur_s``
+         immediately to eliminate multi-step EMA hangover when switching between Prefill and Decode.
+      3. **Decode stage (weight-load bound, ``em <= sbm * 16``)**:
+         - Never split multi-replica experts fitting in 1 M-tile (``k0 in {0, 16}`` for 2-rep,
+           single lightest rank for ``rc > 2``), eliminating duplicate MXFP4 weight HBM reads.
+         - Primary load metric = active physical expert count (``SBM_Q4`` per active expert) +
+           token tie-breaker (``+ em``).
+         - Cold experts (``em == 0``) add virtual weight ``1`` so they consolidate cleanly AND
+           spread evenly across ranks instead of colliding on rank 0 when woken up.
+      4. **Prefill stage (compute bound, ``em > sbm * 16``)**:
+         - Continuous closed-form / 16-slot water-fill refined by 2 rounds of coupled coordinate
+           descent in LDS.
+      5. Parallel 256-thread coalesced LUT flush for all 2-replica experts.
 
     Returns ``step_sum`` (``fx.Int32``): total global routed rows observed on this call.
     """
     TOTAL_PHY = int(npes * epr)
     RLUT_SLOTS = int(num_slots)
-    SBM_Q4 = int(sbm) * 16  # 1 full M-tile in Q4 (x16) token units
+    SBM_Q4 = int(sbm) * 16  # 1 full M-tile / 1 active weight load in Q4 (x16) token units
 
-    # 1. Reconstruct exact, LUT-invariant global logical demand per expert.
+    # 1. Reconstruct exact, LUT-invariant global logical demand per expert + old_ema_sum.
     for e in range(tid, rs_e_log, fx.Int32(pb)):
         e = fx.Int32(e)
         rc = buf[rs_rcnt_off + e]
@@ -257,19 +264,29 @@ def _emit_fast_eplb_solve(
                 )
         if cnt_e > fx.Int32(0):
             comm_ops.atomic_add_lds(lds_base + fx.Int64(npes) * fx.Int64(4), cnt_e)
+        old_e = buf[rs_ema_off + e]
+        if old_e > fx.Int32(0):
+            comm_ops.atomic_add_lds(lds_base + fx.Int64(npes + 2) * fx.Int64(4), old_e)
         comm_ops.store_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4), cnt_e)
     fx.barrier()
 
     step_sum = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(npes) * fx.Int64(4)))
+    old_ema_sum = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(npes + 2) * fx.Int64(4)))
 
     if step_sum > fx.Int32(0):
-        # 2. Parallel EMA update, tile-quantized single-replica baseline load, and LDS preload.
+        # Instant EMA reset on >4x batch regime shift (Prefill <-> Decode).
+        cur_sum_q4 = step_sum * fx.Int32(16)
+        regime_shift = (old_ema_sum == fx.Int32(0)) | (
+            cur_sum_q4 * fx.Int32(4) < old_ema_sum
+        ) | (cur_sum_q4 > old_ema_sum * fx.Int32(4))
+
+        # 2. Parallel EMA update, tile/weight-load baseline for single-replica experts, and LDS preload.
         for e in range(tid, rs_e_log, fx.Int32(pb)):
             e = fx.Int32(e)
             acc_e = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4)))
             old_ema = buf[rs_ema_off + e]
             cur_s = acc_e * fx.Int32(16)
-            new_ema = (old_ema == fx.Int32(0)).select(
+            new_ema = regime_shift.select(
                 cur_s,
                 (old_ema * fx.Int32(3) + cur_s + fx.Int32(2)) >> fx.Int32(2),
             )
@@ -282,10 +299,13 @@ def _emit_fast_eplb_solve(
                 pid = buf[rs_l2p_off + e * rs_max_rep]
                 if pid >= fx.Int32(0):
                     own = pid // fx.Int32(epr)
-                    # Tile-quantized load: 1..sbm rows = 1 tile (SBM_Q4); large prefill ~= new_ema.
-                    t_cost = (
+                    # Decode (<= sbm): 1 weight load (SBM_Q4) + token tie-breaker (new_ema).
+                    # Prefill (> sbm): tile-quantized row load.
+                    t_small = fx.Int32(SBM_Q4) + new_ema
+                    t_large = (
                         (new_ema + fx.Int32(SBM_Q4 - 1)) // fx.Int32(SBM_Q4)
                     ) * fx.Int32(SBM_Q4)
+                    t_cost = (new_ema <= fx.Int32(SBM_Q4)).select(t_small, t_large)
                     comm_ops.atomic_add_lds(lds_base + fx.Int64(own) * fx.Int64(4), t_cost)
         total_l2p = rs_e_log * rs_max_rep
         for idx in range(tid, total_l2p, fx.Int32(pb)):
@@ -311,6 +331,9 @@ def _emit_fast_eplb_solve(
                         base_l2p = o_l2p + e * rs_max_rep
                         base_lut = rs_lut_off + e * fx.Int32(RLUT_SLOTS)
                         is_small = em <= fx.Int32(SBM_Q4)
+                        # Decode active cost = 1 weight load (SBM_Q4) + em tie-breaker;
+                        # cold expert (em == 0) uses virtual weight 1 to spread evenly across ranks!
+                        cost1 = (em > fx.Int32(0)).select(fx.Int32(SBM_Q4) + em, fx.Int32(1))
                         if rc == fx.Int32(2):
                             p0 = fx.Int32(
                                 comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p) * fx.Int64(4))
@@ -325,10 +348,8 @@ def _emit_fast_eplb_solve(
                             l0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4)))
                             l1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4)))
                             if is_small:
-                                # Decode tile-affinity: consolidate 100% onto lighter rank (0 or 16).
                                 pick0 = l0 <= l1
                                 k0 = pick0.select(fx.Int32(RLUT_SLOTS), fx.Int32(0))
-                                cost1 = (em > fx.Int32(0)).select(fx.Int32(SBM_Q4), fx.Int32(0))
                                 comm_ops.store_i32_lds(lds_base + fx.Int64(o_k0 + e) * fx.Int64(4), k0)
                                 comm_ops.store_i32_lds(
                                     lds_base + fx.Int64(o0) * fx.Int64(4),
@@ -378,7 +399,6 @@ def _emit_fast_eplb_solve(
                                     best_ld = better.select(ld_r, best_ld)
                                 for s in range(fx.Int32(0), fx.Int32(RLUT_SLOTS), fx.Int32(1)):
                                     buf[base_lut + s] = best_pid
-                                cost1 = (em > fx.Int32(0)).select(fx.Int32(SBM_Q4), fx.Int32(0))
                                 comm_ops.store_i32_lds(
                                     lds_base + fx.Int64(best_own) * fx.Int64(4), best_ld + cost1
                                 )
@@ -430,6 +450,7 @@ def _emit_fast_eplb_solve(
                         base_l2p = o_l2p + e * rs_max_rep
                         base_lut = rs_lut_off + e * fx.Int32(RLUT_SLOTS)
                         is_small = em <= fx.Int32(SBM_Q4)
+                        cost1 = (em > fx.Int32(0)).select(fx.Int32(SBM_Q4) + em, fx.Int32(1))
                         if rc == fx.Int32(2):
                             p0 = fx.Int32(
                                 comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p) * fx.Int64(4))
@@ -445,7 +466,6 @@ def _emit_fast_eplb_solve(
                                 comm_ops.load_i32_lds(lds_base + fx.Int64(o_k0 + e) * fx.Int64(4))
                             )
                             if is_small:
-                                cost1 = (em > fx.Int32(0)).select(fx.Int32(SBM_Q4), fx.Int32(0))
                                 was0 = old_k0 > fx.Int32(0)
                                 l0 = fx.Int32(
                                     comm_ops.load_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4))
@@ -493,7 +513,6 @@ def _emit_fast_eplb_solve(
                                 )
                         else:
                             if is_small:
-                                cost1 = (em > fx.Int32(0)).select(fx.Int32(SBM_Q4), fx.Int32(0))
                                 old_own = buf[base_lut] // fx.Int32(epr)
                                 old_ld = fx.Int32(
                                     comm_ops.load_i32_lds(lds_base + fx.Int64(old_own) * fx.Int64(4))
@@ -592,8 +611,6 @@ def _emit_fast_eplb_solve(
 
     return step_sum
 
-
-
 def _emit_fast_eplb_update_device(
     *,
     tid,
@@ -624,7 +641,7 @@ def _emit_fast_eplb_update_device(
     rs_rcnt_off = buf[fx.Int32(4)]
     rs_ema_off = buf[fx.Int32(5)]
 
-    o_phys = fx.Int32(npes + 2)
+    o_phys = fx.Int32(npes + 3)
     o_ema = o_phys + fx.Int32(TOTAL_PHY)
     o_rc = o_ema + rs_e_log
     o_l2p = o_rc + rs_e_log
@@ -636,7 +653,7 @@ def _emit_fast_eplb_update_device(
         if tid == fx.Int32(0):
             buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
     if do_update:
-        if tid < fx.Int32(npes + 2):
+        if tid < fx.Int32(npes + 3):
             comm_ops.store_i32_lds(lds_base + fx.Int64(tid) * fx.Int64(4), fx.Int32(0))
 
         if const_expr(arg_p2p_phys is not None):
@@ -712,7 +729,7 @@ def fast_eplb_update_device(
     Supports 3 input modes (selected at trace time via ``const_expr``):
       1. ``arg_phys_cnt``: contiguous ``int32[npes * epr]`` global counts buffer in global memory.
       2. ``arg_p2p_phys`` + ``arg_expected`` + ``phys_cnt_stride``: 4-slot xGMI symmetric ring buffers.
-      3. Both ``None``: caller pre-populated ``lds[npes + 2 .. npes + 2 + npes * epr)`` directly in LDS.
+      3. Both ``None``: caller pre-populated ``lds[npes + 3 .. npes + 3 + npes * epr)`` directly in LDS.
     """
     global _TRACED_UPDATE
     if _TRACED_UPDATE is None:
@@ -761,7 +778,7 @@ def compile_route_state_update(
         mem: _fx.Array[_fx.Int32, MAX_LDS_INTS, 16]
 
     @flyc.kernel(
-        name=f"mega_moe_route_update_g_w{npes}_e{epr}_ps{int(phys_cnt_stride)}_s{int(num_slots)}_m{int(sbm)}_u{int(update_mask)}_v7",
+        name=f"mega_moe_route_update_g_w{npes}_e{epr}_ps{int(phys_cnt_stride)}_s{int(num_slots)}_m{int(sbm)}_u{int(update_mask)}_v8",
         known_block_size=[PB, 1, 1],
     )
     def _route_update(arg_state: _fx.Int64, arg_p2p_phys: _fx.Int64, arg_expected: _fx.Int64):
@@ -815,7 +832,7 @@ def compile_fast_eplb_kernel(
         mem: _fx.Array[_fx.Int32, MAX_LDS_INTS, 16]
 
     @flyc.kernel(
-        name=f"fast_eplb_solve_w{npes}_e{epr}_s{int(num_slots)}_m{int(sbm)}_u{int(update_mask)}_v7",
+        name=f"fast_eplb_solve_w{npes}_e{epr}_s{int(num_slots)}_m{int(sbm)}_u{int(update_mask)}_v8",
         known_block_size=[PB, 1, 1],
     )
     def _fast_eplb(arg_state: _fx.Int64, arg_phys_cnt: _fx.Int64):

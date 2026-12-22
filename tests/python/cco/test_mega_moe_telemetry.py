@@ -722,3 +722,64 @@ def test_global_coordinate_descent_hetero_dp_and_chain():
     # 2-round coordinate descent strictly reduces max-min spread across the 3-hop chain.
     assert max(rl_cd2) <= max(rl_greedy)
     assert (max(rl_cd2) - min(rl_cd2)) < (max(rl_greedy) - min(rl_greedy))
+
+
+def test_decode_strategy_consolidation_regime_reset_and_cold_spread():
+    """Verify fast_eplb_lds_ints and Decode-stage consolidation, instant Prefill->Decode
+    EMA reset, active-expert equalization, and cold-expert anti-collision spreading."""
+    from mori.ops.mega_moe.route_state import fast_eplb_lds_ints
+
+    assert fast_eplb_lds_ints(npes=8, epr=48, e_log=256, max_rep=4) == 8 + 3 + 384 + 256 * 7
+
+    # Simulate exact Decode solver logic matching _emit_fast_eplb_solve:
+    # 4 ranks, 128 logical experts, 64 single-rep + 64 2-rep across (0,2) and (1,3), sbm=64.
+    world, e_log, epr, sbm = 4, 128, 48, 64
+    sbm_q4 = sbm * 16
+    per_r = e_log // world
+    reps = [[r * epr + i] for r in range(world) for i in range(per_r)]
+    for r in range(world):
+        dst_r = (r + 2) % world
+        for i in range(16):
+            reps[r * per_r + i].append(dst_r * epr + per_r + i)
+
+    # Start from Prefill EMA (200 tokens/expert), then abruptly drop to Decode:
+    # Rank 0 single-rep [16..31] active (8 tok each), shared (0,2) [0..15] active (12 tok each),
+    # shared (1,3) [32..47] cold (0 tok each).
+    old_ema = [200 * 16] * e_log
+    cnt = [0] * e_log
+    for e in range(16, 32):
+        cnt[e] = 8
+    for e in range(0, 16):
+        cnt[e] = 12
+
+    step_sum = sum(cnt)
+    old_ema_sum = sum(old_ema)
+    cur_sum_q4 = step_sum * 16
+    regime_shift = (old_ema_sum == 0) or (cur_sum_q4 * 4 < old_ema_sum) or (cur_sum_q4 > old_ema_sum * 4)
+    assert regime_shift is True  # Instant Prefill -> Decode detection!
+
+    ema = [cnt[e] * 16 if regime_shift else ((old_ema[e] * 3 + cnt[e] * 16 + 2) >> 2) for e in range(e_log)]
+    rank_load = [0] * world
+    for e, ps in enumerate(reps):
+        if len(ps) == 1 and ema[e] > 0:
+            rank_load[ps[0] // epr] += sbm_q4 + ema[e]
+
+    k0 = [8] * e_log
+    mean_ema = sum(ema) // e_log
+    for tier in (0, 1):
+        for e, ps in enumerate(reps):
+            if len(ps) == 2 and ((tier == 0 and ema[e] >= mean_ema) or (tier == 1 and ema[e] < mean_ema)):
+                assert ema[e] <= sbm_q4
+                cost1 = (sbm_q4 + ema[e]) if ema[e] > 0 else 1
+                o0, o1 = ps[0] // epr, ps[1] // epr
+                pick0 = rank_load[o0] <= rank_load[o1]
+                k0[e] = 16 if pick0 else 0
+                rank_load[o0 if pick0 else o1] += cost1
+
+    # 1. All active shared (0,2) experts [0..15] must consolidate 100% onto Rank 2 (k0=0) to relieve Rank 0!
+    assert all(k0[e] == 0 for e in range(0, 16))
+    # 2. Cold shared (1,3) experts [32..47] must consolidate (0 or 16) AND spread evenly 8 vs 8 across Ranks 1 & 3!
+    assert all(k0[e] in (0, 16) for e in range(32, 48))
+    r1_cold = sum(1 for e in range(32, 48) if k0[e] == 16)
+    r3_cold = sum(1 for e in range(32, 48) if k0[e] == 0)
+    assert r1_cold == 8 and r3_cold == 8
