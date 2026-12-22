@@ -75,6 +75,7 @@ New to MORI? :doc:`Install it <installation>`, then work through the :doc:`quick
    Multipart FABRIC DRAM pools <umbp/multipart-fabric-dram>
    L1 writeback reservations <umbp/l1-writeback-reservations>
    Pool rules: per-pool management policy <umbp-pool-rules>
+   Tuning pool rules <umbp-pool-rules-tuning>
    KV indexer export <umbp-kv-indexer-export>
    Monitoring <umbp-monitoring>
    PD disaggregation benchmark <MORI-UMBP-PD-BENCHMARK>
