@@ -79,7 +79,9 @@ class TCPContext {
   void Listen();
   void Close();
 
-  TCPEndpointHandle Connect(std::string remote, uint16_t port);
+  // `timeoutMs` > 0 bounds this connection's connect, sends and receives when it is shorter
+  // than the control-plane timeout (MORI_IO_CP_TIMEOUT_MS); 0 keeps that timeout.
+  TCPEndpointHandle Connect(std::string remote, uint16_t port, int timeoutMs = 0);
   TCPEndpointHandleVec Accept();
   void CloseEndpoint(TCPEndpointHandle);
   bool CloseEndpointNoThrow(TCPEndpointHandle) noexcept;

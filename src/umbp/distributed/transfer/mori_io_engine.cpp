@@ -52,12 +52,8 @@ bool SameEndpoints(const TransferPlan& plan, const TransferRef& src, const Trans
 //  Handles
 // ---------------------------------------------------------------------------
 
-// A handle over posted-but-not-waited mori-io work.
-//
-// Lifetime contract, inherited verbatim from the pre-refactor
-// RemoteDram{Get,Put}InFlight: the RDMA backend keeps a RAW TransferStatus*
-// into `statuses`, so each PostSet is heap-owned and its status vector is built
-// once at final size and never resized or moved.
+// The backend retains raw status pointers. Keep each PostSet on the heap and its status vector at
+// a fixed address and size until completion.
 class MoriIoEngine::RdmaHandle final : public TransferHandle {
  public:
   // One BatchRead or one BatchWrite.  mori-io's batch calls are direction-typed
@@ -262,6 +258,14 @@ void MoriIoEngine::Shutdown() {
 //  Registration
 // ---------------------------------------------------------------------------
 
+TransferRef MoriIoEngine::RegisterFabricMemory(void* base, size_t size, int device,
+                                               const mori::io::MemoryDesc& exported) {
+  if (!io_engine_ || transport_.mode != UMBPTransferMode::kFabricStrict) return {};
+  auto ref = TransferRef::HostBytes(base, size, mori::io::MemoryLocationType::GPU, device);
+  ref.mem = io_engine_->RegisterFabricMemory(base, size, device, exported);
+  return ref;
+}
+
 TransferRef MoriIoEngine::RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
                                          int device) {
   TransferRef ref = TransferRef::HostBytes(base, size, loc, device);
@@ -458,12 +462,8 @@ void MoriIoEngine::CacheRemoteBuffers(const std::string& node_id,
     }
 
     if (shelf[d.buffer_index].HasMemoryDesc()) {
-      // Already hydrated.  First-write-wins is only safe while a descriptor is
-      // immutable for a given address — a CHANGED descriptor means two buffers
-      // are claiming one address, which does not fail loudly on its own: the
-      // reader would keep planning RDMA against valid-looking memory and return
-      // the wrong bytes as a hit.  That is exactly how the pre-backend_id
-      // collision stayed invisible, so say so and keep the incumbent.
+      // A conflicting descriptor can silently redirect RDMA to the wrong buffer. Keep the first
+      // mapping until the peer is forgotten.
       const auto& held = shelf[d.buffer_index].mem;
       if (!(held == mem)) {
         MORI_UMBP_ERROR(
@@ -507,17 +507,12 @@ std::vector<TransferRef> MoriIoEngine::RemoteBufferSnapshot(const std::string& n
 
 namespace {
 
-// A ref names memory this engine could reach over the wire.
 bool IsRemoteMemory(const TransferRef& ref, const std::string& local_key) {
   return ref.HasMemoryDesc() && ref.mem.engineKey != local_key;
 }
 
-// Which endpoints the wire sees as remote.  Normally the ones whose descriptor
-// names another engine.  With local loopback, a registered local host buffer
-// paired with a registered local GPU buffer (the pair HbmCopyEngine normally
-// owns) is carried by the NIC too, the engine being its own remote: the HOST
-// side plays the remote, so the GPU initiates -- host -> GPU is a pull, GPU ->
-// host a push.
+// For local loopback the host buffer acts as the remote endpoint so the GPU initiates the
+// transfer.
 struct WireRoles {
   bool src_remote;
   bool dst_remote;
@@ -536,15 +531,7 @@ WireRoles ClassifyEndpoints(const TransferRef& src, const TransferRef& dst,
   return roles;
 }
 
-// Whether the local endpoint can be staged through the host bounce pool.
-//
-// Addressability is not enough: staging is a std::memcpy in and out of a
-// host-allocated region, so a GPU endpoint cannot take this path at all.  An
-// unregistered GPU buffer is therefore rejected by Plan and surfaces as a
-// per-key failure, rather than faulting inside the memcpy.  This is the single
-// place the decision is made, which is why it belongs here and not at each of
-// PoolClient's call sites — the transfer layer is the only layer that knows
-// whether staging is involved.
+// The bounce path uses std::memcpy, so an unregistered GPU pointer cannot be staged.
 bool IsBounceable(const TransferRef& local) {
   return local.HasHostPtr() && local.loc == mori::io::MemoryLocationType::CPU;
 }
@@ -801,7 +788,6 @@ std::unique_ptr<TransferPlanBuilder> MakeRdmaPlanBuilder(const std::string& loca
 // ---------------------------------------------------------------------------
 
 bool MoriIoEngine::PostPlans(const std::vector<TransferPlan>& plans, RdmaHandle* handle) {
-  // One PostSet per direction: mori-io's batch calls are direction-typed.
   RdmaHandle::PostSet* pull = nullptr;
   RdmaHandle::PostSet* push = nullptr;
   auto set_for = [&](TransferDirection dir) -> RdmaHandle::PostSet* {

@@ -19,8 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-// MIT License
 //
 // SpdkProxyTier: TierBackend that communicates with a multitenant spdk_proxy
 // daemon via POSIX shared memory.
@@ -64,9 +62,6 @@ uint64_t HeartbeatStaleMs() {
 #define CPU_PAUSE() ((void)0)
 #endif
 
-// ---------------------------------------------------------------------------
-// Construction / Destruction
-// ---------------------------------------------------------------------------
 SpdkProxyTier::SpdkProxyTier(const UMBPSsdConfig& config) : TierBackend(StorageTier::LOCAL_SSD) {
   std::string shm_name = config.spdk_proxy_shm_name;
   if (shm_name.empty()) shm_name = kDefaultShmName;
@@ -181,9 +176,6 @@ SpdkProxyTier::~SpdkProxyTier() {
   shm_.Detach();
 }
 
-// ---------------------------------------------------------------------------
-// IsProxyAlive — check proxy heartbeat
-// ---------------------------------------------------------------------------
 bool SpdkProxyTier::IsProxyAlive() const {
   if (!shm_.IsValid()) return false;
   auto* hdr = shm_.Header();
@@ -193,9 +185,6 @@ bool SpdkProxyTier::IsProxyAlive() const {
   return (now - hb) < HeartbeatStaleMs();
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 uint32_t SpdkProxyTier::NextSeqId() const { return static_cast<uint32_t>(++seq_counter_); }
 
 void SpdkProxyTier::ReleaseChannel() const {
@@ -556,9 +545,6 @@ std::vector<bool> SpdkProxyTier::SubmitBatch(RequestType type, const std::vector
   return results;
 }
 
-// ---------------------------------------------------------------------------
-// TierBackend interface
-// ---------------------------------------------------------------------------
 bool SpdkProxyTier::Write(const std::string& key, const void* data, size_t size) {
   auto rc = SubmitAndWait(RequestType::PUT, key, data, size, nullptr, 0);
   return rc == ResultCode::OK;
@@ -581,6 +567,11 @@ bool SpdkProxyTier::Exists(const std::string& key) const {
 bool SpdkProxyTier::Evict(const std::string& key) {
   auto rc = SubmitAndWait(RequestType::REMOVE, key, nullptr, 0, nullptr, 0);
   return rc == ResultCode::OK;
+}
+
+uint64_t SpdkProxyTier::ChargedBytes(const std::string& /*key*/, size_t size) const {
+  if (!connected_ || !shm_.IsValid()) return size;
+  return BlockChargedBytes(size, shm_.Header()->block_size);
 }
 
 std::pair<size_t, size_t> SpdkProxyTier::Capacity() const {
@@ -659,9 +650,6 @@ bool SpdkProxyTier::TryShmCacheReadOne(const std::string& key, uintptr_t dst, si
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// Capabilities — advertise batch support so CopyToSSDBatch uses WriteBatch.
-// ---------------------------------------------------------------------------
 TierCapabilities SpdkProxyTier::Capabilities() const {
   return {/*.zero_copy_read=*/false,
           /*.batch_write=*/true,
@@ -732,14 +720,6 @@ std::string SpdkProxyTier::GetLRUKey() const {
       SubmitAndWait(RequestType::GET_LRU_KEY, "", nullptr, 0, buf, sizeof(buf), 0, &result_size);
   if (rc != ResultCode::OK || result_size == 0) return "";
   return std::string(buf, std::min(static_cast<size_t>(result_size), sizeof(buf) - 1));
-}
-
-std::vector<std::string> SpdkProxyTier::GetLRUCandidates(size_t max_candidates) const {
-  (void)max_candidates;
-  std::vector<std::string> result;
-  std::string k = GetLRUKey();
-  if (!k.empty()) result.push_back(std::move(k));
-  return result;
 }
 
 }  // namespace umbp

@@ -55,20 +55,12 @@ namespace mori::umbp {
 class SsdBackend : public MediumBackend {
  public:
   struct Config {
-    // Must match the DRAM/HBM page size the node registered with master: a
-    // batch spanning media stays self-describing only if every medium agrees.
+    // All backends on this peer must agree on page size for mixed batches.
     uint64_t page_size = 2ULL * 1024 * 1024;
 
-    // Staging pages held in host DRAM.  This is the backend's aggregate
-    // in-flight capacity: an object of N pages consumes N entries until its
-    // write commits or its read lease expires.
     uint32_t staging_pages = 64;
 
-    // Back the staging arena with hugetlbfs pages.  Every byte this backend
-    // moves crosses the arena twice (device <-> arena, arena <-> wire), so its
-    // TLB behaviour is on the critical path in a way an ordinary buffer's is
-    // not.  Falls back to 4 KiB pages with a warning when hugepages cannot be
-    // reserved — a failure here must not stop the node coming up.
+    // Use huge pages for the arena when available and fall back to 4 KiB pages.
     bool staging_use_hugepages = false;
     uint64_t staging_hugepage_size = 2ULL * 1024 * 1024;
 
@@ -117,6 +109,8 @@ class SsdBackend : public MediumBackend {
 
   std::vector<AllocateResult> BatchAllocate(const std::vector<AllocateRequest>& entries) override;
   std::vector<CommitResult> BatchCommit(const std::vector<CommitRequest>& entries) override;
+  bool BeginOwnerPull(uint64_t slot_id) override;
+  CommitResult FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied) override;
   std::vector<bool> BatchAbort(const std::vector<uint64_t>& slot_ids) override;
   std::vector<ResolvedEntry> BatchResolve(
       const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
@@ -153,6 +147,12 @@ class SsdBackend : public MediumBackend {
   std::vector<MetricSample> SampleMetrics() const override;
 
   uint64_t PageSize() const override { return cfg_.page_size; }
+  // PageSize() is the staging page, which is not what the SSD charges.  The tier under
+  // this medium says what it does: a segment file a record (prefix and padded value), an
+  // SPDK device the value in whole blocks.
+  uint64_t ChargedBytes(const std::string& key, uint64_t bytes) const override;
+  // As the default, and with what each held key takes: the charge of its stored size.
+  Holding GetHolding(const std::string& key) const override;
   std::vector<BufferMemoryDescBytes> AllBufferDescs() const override;
 
   size_t BufferCount() const override { return buffer_ref_.Valid() ? 1 : 0; }
@@ -176,7 +176,15 @@ class SsdBackend : public MediumBackend {
     uint64_t size = 0;
     std::chrono::steady_clock::time_point deadline;
     std::optional<RecordReservation> record;
+    bool owner_pull = false;
+    bool invalidated = false;  // Clear prevents publication but cannot stop a GPU write.
+
+    bool Held() const { return deadline == std::chrono::steady_clock::time_point::max(); }
   };
+
+  enum class Completion { kCommit, kPullSucceeded, kPullFailed };
+  std::vector<CommitResult> CompleteSlots(const std::vector<CommitRequest>& entries,
+                                          Completion completion);
 
   struct ReadLease {
     StagingSpan span;
@@ -352,8 +360,6 @@ class SsdBackend : public MediumBackend {
   std::condition_variable reaper_cv_;
 };
 
-// The one place a caller outside this file obtains an SSD backend — same Phase 5
-// Rule A shape as MakePageBackend / MakeHbmBackend.
 std::unique_ptr<MediumBackend> MakeSsdBackend(SsdBackend::Config cfg);
 
 }  // namespace mori::umbp

@@ -679,10 +679,7 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
   const auto t_begin = ssdperf::Now();
   double build_ms = 0.0, lock_ms = 0.0, reserve_ms = 0.0, io_ms = 0.0, sync_ms = 0.0;
 
-  // Phase 1a (NO lock): checksum + assemble every record.  This is the expensive
-  // half of the old Prepare() and it touches no shared state, so keeping it out
-  // of mu_ stops a write batch from blocking concurrent reads on this drive for
-  // the whole of its CRC + copy time.
+  // Build records outside mu_ so checksum and copy work cannot block readers.
   std::vector<segment::PreparedRecord> built(keys.size());
   ParallelFor(keys.size(), TierThreads(),
               [&](size_t i) { writer_->Build(keys[i], data_ptrs[i], sizes[i], &built[i]); });
@@ -964,10 +961,7 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
 
   io_ms = ssdperf::MsSince(t_io);
 
-  // Phase 3 (no lock): copy out of any bounce buffers, then verify checksums.
-  // Both are pure CPU over disjoint indices, so they fan out across
-  // tier_io_threads — this is the phase that was single-threaded while the DRAM
-  // tier's equivalent memcpy ran on read_threads_ workers.
+  // Copy bounced data and verify checksums in parallel across disjoint indices outside the lock.
   const auto t_crc = ssdperf::Now();
   uint64_t verified_bytes = 0;
   for (size_t j = 0; j < lookups.size(); ++j) {
@@ -1313,6 +1307,10 @@ std::pair<size_t, size_t> SSDTier::Capacity() const {
   SweepGraveyard(/*all=*/false);
   std::lock_guard<std::mutex> lock(mu_);
   return index_.Capacity();
+}
+
+uint64_t SSDTier::ChargedBytes(const std::string& key, size_t size) const {
+  return segment::RecordBytes(key.size(), size);
 }
 
 TierSpaceStats SSDTier::SpaceStats() const {

@@ -101,6 +101,8 @@ class SSDTier : public TierBackend {
   bool Evict(const std::string& key) override;
   // {bytes on disk, capacity}: the segments' total size, not just live records.
   std::pair<size_t, size_t> Capacity() const override;
+  // A record: the prefix (header and key) and the padded value.
+  uint64_t ChargedBytes(const std::string& key, size_t size) const override;
   void Clear() override;
   std::vector<char> Read(const std::string& key) override;
   TierCapabilities Capabilities() const override;

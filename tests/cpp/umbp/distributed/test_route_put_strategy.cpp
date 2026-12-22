@@ -52,9 +52,6 @@ constexpr uint64_t GB = 1024ULL * 1024 * 1024;
 using Algo = ConfigurableRoutePutStrategy::SelectAlgo;
 using Affinity = ConfigurableRoutePutStrategy::NodeAffinity;
 
-// Single-key convenience over the batch interface (the Router routes single-key
-// RoutePut as a size-1 batch).  Returns the per-key result, or nullopt when the
-// key is unroutable.
 std::optional<RoutePutResult> SelectOne(ConfigurableRoutePutStrategy& strat,
                                         const std::vector<ClientRecord>& clients,
                                         uint64_t block_size,
@@ -64,12 +61,6 @@ std::optional<RoutePutResult> SelectOne(ConfigurableRoutePutStrategy& strat,
   return out.front();
 }
 
-// ---- most_available / none: single-key placement (migrated from the old
-//      TierAwareMostAvailableStrategy::Select coverage) ----
-
-// INVERTS the old PrefersHBMOverDRAM.  Phase 4 deleted the HBM -> DRAM put
-// order, so on a node advertising both, most-available picks whichever tier
-// actually has more room — here DRAM's 400GB over HBM's 10GB.
 TEST(MostAvailableNoneTest, PicksTheRoomiestTierOnANodeRegardlessOfMedium) {
   ConfigurableRoutePutStrategy strategy(Algo::kMostAvailable, Affinity::kNone);
 
@@ -98,7 +89,6 @@ TEST(MostAvailableNoneTest, RoutesOnlyToNamedEntryPool) {
   EXPECT_EQ(result->tier, TierType::HBM);
 }
 
-// Unchanged by Phase 4: HBM has no room, so DRAM is the only eligible tier.
 TEST(MostAvailableNoneTest, PicksTheOnlyTierWithRoom) {
   ConfigurableRoutePutStrategy strategy(Algo::kMostAvailable, Affinity::kNone);
 
@@ -112,11 +102,6 @@ TEST(MostAvailableNoneTest, PicksTheOnlyTierWithRoom) {
   EXPECT_EQ(result->tier, TierType::DRAM);
 }
 
-// INVERTS the old SsdIsNotADirectPutTarget.  Phase 4 treats every medium as
-// equivalent, so a tier a node advertises capacity for is a tier it accepts
-// puts on.  When SSD returns as an SsdBackend that genuinely takes no direct
-// puts, it advertises that itself (design doc §3 put_eligible) — the router
-// does not assume it.
 TEST(MostAvailableNoneTest, EveryAdvertisedTierIsAValidPutTarget) {
   ConfigurableRoutePutStrategy strategy(Algo::kMostAvailable, Affinity::kNone);
 
@@ -192,8 +177,6 @@ TEST(MostAvailableNoneTest, PicksMostAvailableOnSameTier) {
   EXPECT_EQ(result->tier, TierType::HBM);
 }
 
-// INVERTS the old HBMPreferredEvenIfDRAMHasMoreSpace: free space is now the
-// only signal, so the tier with more of it wins.
 TEST(MostAvailableNoneTest, MoreFreeSpaceWinsAcrossTiersOnTheSameNode) {
   ConfigurableRoutePutStrategy strategy(Algo::kMostAvailable, Affinity::kNone);
 
@@ -234,7 +217,6 @@ TEST(MostAvailableNoneTest, RespectsExcludeNodes) {
       MakeClient("node-b", "addr-b", {{TierType::HBM, {80 * GB, 10 * GB}}}),
   };
 
-  // node-a is the most-available pick, but excluded: must fall to node-b.
   auto result = SelectOne(strategy, clients, 4096, /*exclude=*/{"node-a"});
   ASSERT_TRUE(result.has_value());
   EXPECT_EQ(result->node_id, "node-b");
@@ -306,8 +288,6 @@ TEST(SelectBatchTest, AlreadyExistsLengthMismatchYieldsAllNullopt) {
   EXPECT_FALSE(results[1].has_value());
 }
 
-// The by-value candidates copy is never mutated for the caller: passing the
-// same snapshot again yields the same placement (no projected state leaks out).
 TEST(SelectBatchTest, DoesNotMutateCallerCandidates) {
   ConfigurableRoutePutStrategy strategy(Algo::kMostAvailable, Affinity::kNone);
 
@@ -322,11 +302,6 @@ TEST(SelectBatchTest, DoesNotMutateCallerCandidates) {
   EXPECT_EQ(clients[0].tier_capacities.at(TierType::HBM).available_bytes, 10 * GB);
   EXPECT_EQ(clients[1].tier_capacities.at(TierType::HBM).available_bytes, 8 * GB);
 }
-
-// ---- ConfigurableRoutePutStrategy tests ----
-//
-// Deterministic, master-free: build capacity snapshots directly, call
-// SelectBatch(), and assert on the node_id / tier distribution of the routes.
 
 namespace {
 
@@ -349,8 +324,6 @@ TEST(ConfigurableRoutePut, MostAvailablePicksLargestFreeNode) {
   EXPECT_EQ(out[0]->tier, TierType::DRAM);
 }
 
-// Projected capacity de-clusters within a batch: once a's free space drops
-// below the next block, the planner moves to b.
 TEST(ConfigurableRoutePut, ProjectedCapacityDeclustersBatch) {
   ConfigurableRoutePutStrategy strat(Algo::kMostAvailable, Affinity::kNone);
   std::vector<ClientRecord> clients{DramClient("a", 10 * GB), DramClient("b", 6 * GB)};
@@ -381,9 +354,6 @@ TEST(ConfigurableRoutePut, OrderAndDedupPreserved) {
   EXPECT_EQ(out[2]->outcome, RoutePutOutcome::kAlreadyExists);
 }
 
-// INVERTS the old NeverRoutesToSsd.  Phase 4 removed the "SSD is not a direct
-// put target" rule from the router; a medium that cannot take direct puts will
-// advertise that itself when one exists (design doc §3 put_eligible).
 TEST(ConfigurableRoutePut, RoutesToSsdLikeAnyOtherAdvertisedTier) {
   ConfigurableRoutePutStrategy strat(Algo::kMostAvailable, Affinity::kNone);
   std::vector<ClientRecord> only_ssd{
@@ -459,8 +429,6 @@ TEST(ConfigurableRoutePut, SmallObjectsSkipTiersAboveTheirFloor) {
   EXPECT_EQ(only->node_id, "decode");
 }
 
-// NODE_AFFINITY = same: a node fits the whole non-dedup total -> all keys land
-// on it.
 TEST(ConfigurableRoutePut, SameWholeBatchOnOneNode) {
   ConfigurableRoutePutStrategy strat(Algo::kMostAvailable, Affinity::kSame);
   std::vector<ClientRecord> clients{DramClient("a", 100 * GB), DramClient("b", 100 * GB)};
@@ -486,9 +454,6 @@ TEST(ConfigurableRoutePut, SamePerKeyStickyFallback) {
   EXPECT_NE(out[1]->node_id, out[2]->node_id);
 }
 
-// Affinity must never make a key fail that the base algorithm could route: no
-// single node fits the whole batch, but the keys still route by spilling across
-// nodes via the explicit fallback.
 TEST(ConfigurableRoutePut, SameNeverDropsRoutableKey) {
   ConfigurableRoutePutStrategy strat(Algo::kMostAvailable, Affinity::kSame);
   std::vector<ClientRecord> clients{DramClient("a", 3 * GB), DramClient("b", 3 * GB)};
@@ -516,10 +481,6 @@ TEST(ConfigurableRoutePut, SameWholeBatchPinsNodeAndTier) {
   }
 }
 
-// INVERTS the old SameFallbackPrefersRemoteHbmOverAnchorDram.  With no tier
-// order there is nothing for node stickiness to break, so when the anchor's
-// first tier fills, the spill stays on the anchor node and changes tier rather
-// than jumping to a remote node's "faster" medium.
 TEST(ConfigurableRoutePut, SameFallbackKeepsTheAnchorNodeAndChangesTier) {
   ConfigurableRoutePutStrategy strat(Algo::kMostAvailable, Affinity::kSame);
   std::vector<ClientRecord> clients{
@@ -541,8 +502,6 @@ TEST(ConfigurableRoutePut, SameFallbackKeepsTheAnchorNodeAndChangesTier) {
   EXPECT_EQ(out[1]->tier, TierType::DRAM);
 }
 
-// dedup keys consume no projected capacity and do not count toward the same-node
-// whole-batch total.
 TEST(ConfigurableRoutePut, SameDedupExcludedFromBatchTotal) {
   ConfigurableRoutePutStrategy strat(Algo::kMostAvailable, Affinity::kSame);
   std::vector<ClientRecord> clients{DramClient("a", 4 * GB)};
@@ -559,7 +518,6 @@ TEST(ConfigurableRoutePut, SameDedupExcludedFromBatchTotal) {
   EXPECT_EQ(out[3]->node_id, "a");
 }
 
-// NODE_AFFINITY = local: requester node preferred over a node with more space.
 TEST(ConfigurableRoutePut, LocalPrefersRequesterNode) {
   ConfigurableRoutePutStrategy strat(Algo::kMostAvailable, Affinity::kLocal);
   std::vector<ClientRecord> clients{DramClient("a", 100 * GB), DramClient("b", 10 * GB)};
@@ -571,7 +529,6 @@ TEST(ConfigurableRoutePut, LocalPrefersRequesterNode) {
   }
 }
 
-// Per-key local-first: spill to the base algorithm once local is full.
 TEST(ConfigurableRoutePut, LocalFallsBackWhenLocalFull) {
   ConfigurableRoutePutStrategy strat(Algo::kMostAvailable, Affinity::kLocal);
   std::vector<ClientRecord> clients{DramClient("a", 100 * GB), DramClient("b", 2 * GB)};
@@ -583,8 +540,6 @@ TEST(ConfigurableRoutePut, LocalFallsBackWhenLocalFull) {
   EXPECT_EQ(out[2]->node_id, "a");  // local exhausted -> base algo
 }
 
-// Requester not in the candidate set: every key falls back to the base
-// algorithm, none dropped.
 TEST(ConfigurableRoutePut, LocalUnknownRequesterFallsBack) {
   ConfigurableRoutePutStrategy strat(Algo::kMostAvailable, Affinity::kLocal);
   std::vector<ClientRecord> clients{DramClient("a", 100 * GB)};

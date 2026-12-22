@@ -361,9 +361,6 @@ void ProxyShmRegion::Detach() {
   fd_ = -1;
 }
 
-// ---------------------------------------------------------------------------
-// CleanupStale — forcefully remove SHM artifacts from a dead proxy.
-// ---------------------------------------------------------------------------
 void ProxyShmRegion::CleanupStale(const std::string& name) {
 #ifdef __linux__
   std::string hp = HugepagePath(name);

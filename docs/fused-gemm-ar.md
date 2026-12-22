@@ -69,8 +69,8 @@ the reduce adds the `P` partials in fp32 and rounds once to bf16.
 
 | | Shape | dtype |
 |---|---|---|
-| A (`a_fp8`) | `[M, K]`, `M = op.padded_m(rows)`, the same on every rank | `float8_e4m3fn`; bf16 with `quant="bf16"` |
-| B (`b_preshuffled`) | `[N, K]` | `float8_e4m3fn` through `preshuffle_b`; with `quant="bf16"` the row-major bf16 weight |
+| A (`a`) | `[M, K]`, `M = op.padded_m(rows)`, the same on every rank | `float8_e4m3fn`; bf16 with `quant="bf16"` |
+| B (`b`) | `[N, K]` | `float8_e4m3fn` through `preshuffle_b`; with `quant="bf16"` the row-major bf16 weight |
 | Scales | per `quant`, see [section 5](#5-calling-the-operator) | fp32, int32, uint8, or none |
 | Result | `[M, N]` row-major; padded rows are zero | bf16 |
 
@@ -172,13 +172,13 @@ take; N and K against the GEMM are the constructor's checks.
 ## 5. Calling the operator
 
 ```python
-out = op(a_fp8, b_preshuffled, a_scale=None, b_scale=None, *, logical_m=None)
+out = op(a, b, a_scale=None, b_scale=None, *, logical_m=None)
 ```
 
 | Argument | Shape | dtype | Notes |
 |---|---|---|---|
-| `a_fp8` | `[M, K]` | `float8_e4m3fn` (bf16 with `quant="bf16"`) | `M = op.padded_m(rows)`, the same on every rank, at most `op.m_max`. On the GPU; a non-contiguous tensor is copied. |
-| `b_preshuffled` | `[N, K]` | `float8_e4m3fn` (bf16 with `quant="bf16"`) | `preshuffle_b(w)`, once per weight (the byte order of aiter's `shuffle_weight(x, layout=(16, 16))`); for `"bf16"` the checkpoint's row-major weight, not shuffled. |
+| `a` | `[M, K]` | `float8_e4m3fn` (bf16 with `quant="bf16"`) | `M = op.padded_m(rows)`, the same on every rank, at most `op.m_max`. On the GPU; a non-contiguous tensor is copied. |
+| `b` | `[N, K]` | `float8_e4m3fn` (bf16 with `quant="bf16"`) | `preshuffle_b(w)`, once per weight (the byte order of aiter's `shuffle_weight(x, layout=(16, 16))`); for `"bf16"` the checkpoint's row-major weight, not shuffled. |
 | `a_scale`, `b_scale` | per `quant`, below | per `quant`, below | On the GPU; `None` for `"bf16"`. |
 | `logical_m` | | `int` | Keyword-only: the rows before padding. Selects the fitted plan with `schedule="wo_b"`; otherwise optional, and `op.padded_m(logical_m)` must equal M. |
 
@@ -269,7 +269,7 @@ shape is expressible, not whether fusing it is faster.
 | Ranks `P` | 2, 4 or 8 (in [2, 8] and dividing 512) | `ValueError`: `world_size must be in [2, 8]`, `threads (512) must be divisible by world_size ...` |
 | Call M | `op.padded_m(logical)`, at most `op.m_max` | `ValueError`: `M=... does not match planned padded M=...; use padded_m()/pad_rows() and pass the original logical_m`, `M=... exceeds the window's m_max=...` |
 | Distinct M plans | at most `max_shapes` | `ValueError`: `this op already serves ... distinct M values ...; raise max_shapes, or pad to fewer distinct M` |
-| A and B | exact shape; dtype per `quant` (`float8_e4m3fnuz` refused); on the GPU | `ValueError`: `a_fp8 must be (M, K), got ...`, `a_fp8 must be one of ['torch.float8_e4m3fn'], got ...`, `... must be on a GPU` |
+| A and B | exact shape; dtype per `quant` (`float8_e4m3fnuz` refused); on the GPU | `ValueError`: `a must be (M, K), got ...`, `a must be one of ['torch.float8_e4m3fn'], got ...`, `... must be on a GPU` |
 | Scales | dtype, element count and layout per `quant` | `ValueError`: `a_scale must be torch.float32, got ...`, `... must have ... elements`, `a_scale is (M, K/128) row-major, which is ambiguous ...`, `quant='bf16' takes no scales; pass None` |
 | Lifetime | not closed | `RuntimeError`: `this GemmAllReduceOp has been closed` |
 | Window | fits the free VMM reservation | `RuntimeError`: `ccoMemAlloc failed: ...` (logged: `slot exhausted ... Increase perRankVmmSize`) |

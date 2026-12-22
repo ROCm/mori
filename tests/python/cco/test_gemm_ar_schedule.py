@@ -181,6 +181,67 @@ def test_invalid_modes_fail_before_allocation(make_op, kwargs):
         make_op(4, **kwargs)
 
 
+@pytest.mark.parametrize(
+    "schedule,expect",
+    [
+        # wo_b's Flash plans at 4200/8200 relax the rows and 11264's chunk bands do
+        # not divide its 11 bands: those keep the default schedule.
+        ("wo_b", {4200: 0, 8200: 0, 11264: 0, 16384: 2}),
+        # 5, 3 and 1 chunks would take 1 group, which pipelines nothing: those keep
+        # the default schedule too. 16384's 8 chunks take 2.
+        ("default", {4200: 0, 8200: 0, 11264: 0, 16384: 2}),
+        # 2, 4, 6 and 8 chunks (padded to 2048, 4096, 12288 and 16384): every M
+        # pipelines, as in the tp4-mxfp8-pipe-default case below.
+        ("default", {2000: 2, 4000: 2, 12000: 2, 16384: 2}),
+    ],
+)
+def test_pipe_groups_per_plan(make_op, schedule, expect):
+    op = make_op(4, schedule=schedule, pipe_groups=2)
+    for m, groups in expect.items():
+        mp = op.padded_m(m)
+        plan = op._row_plan(mp, m)
+        assert op._pipe_groups_for(op._make_cfg(mp, m), plan) == groups, m
+    assert (
+        make_op(4, schedule=schedule)._pipe_groups_for(
+            op._make_cfg(16384, 16384), op._row_plan(16384, 16384)
+        )
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "world,kwargs,match",
+    [
+        (4, dict(pipe_groups=5), r"0 \(off\) or 2-4"),
+        (4, dict(pipe_groups=1), r"0 \(off\) or 2-4, got 1 \(one group pipelines"),
+        (4, dict(pipe_groups=2, gather_dtype="fp8"), "BF16 on both"),
+        (4, dict(pipe_groups=2, scatter_dtype="fp8"), "BF16 on both"),
+        (8, dict(pipe_groups=2), "world_size <= 4"),
+        (4, dict(pipe_groups=2, quant="bf16", schedule="default"), "fp8 quantisation"),
+    ],
+)
+def test_pipe_groups_constraints_fail_before_allocation(make_op, world, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        make_op(world, **kwargs)
+    n = 7168 if world == 8 else 5120
+    quant = kwargs.get("quant", "blockscale" if world == 8 else "mxfp8")
+    rest = {k: v for k, v in kwargs.items() if k != "quant"}
+    assert not supports(16384, n, 2048, world, quant=quant, **rest)
+    assert supports(16384, 5120, 2048, 4, quant="mxfp8", pipe_groups=2)
+
+
+def test_pipe_groups_does_not_change_the_window(make_op):
+    op = make_op(4, pipe_groups=2)
+    sizing = dict(n=op.n, k=op.k, m_max=16384, quant=op.quant, schedule="wo_b")
+    assert (
+        op.window_bytes
+        == GemmAllReduceOp.window_bytes_for(4, **sizing)
+        == GemmAllReduceOp.window_bytes_for(4, pipe_groups=2, **sizing)
+    )
+    with pytest.raises(ValueError, match="world_size <= 4"):
+        GemmAllReduceOp.window_bytes_for(8, n=7168, k=2048, m_max=16384, pipe_groups=2)
+
+
 def test_sizing_requires_target_k_and_positive_slots():
     with pytest.raises(ValueError, match="k is required"):
         GemmAllReduceOp.window_bytes_for(8, m_max=16384, n=7168, schedule="wo_b")
@@ -231,6 +292,37 @@ _WORKER = Path(__file__).resolve().parent / "gemm_ar_schedule_worker.py"
             4,
             ["--quant", "mxfp8", "--scatter", "fp8"],
             id="tp4-fp8-scatter",
+            marks=pytest.mark.gpu_group,
+        ),
+        # pipe_groups beside wo_b's relaxed-row plans (mixed pipelined and default
+        # calls on one op), and with every M pipelined, at 2-8 chunks: at the
+        # worker's own M values the default schedule pipelines only 16384.
+        pytest.param(
+            4,
+            ["--quant", "mxfp8", "--pipe-groups", "2"],
+            id="tp4-mxfp8-pipe",
+            marks=pytest.mark.gpu_group,
+        ),
+        pytest.param(
+            4,
+            [
+                "--quant",
+                "mxfp8",
+                "--schedule",
+                "default",
+                "--pipe-groups",
+                "2",
+                "--ms",
+                "2000,4000,12000,16384",
+            ],
+            id="tp4-mxfp8-pipe-default",
+            marks=pytest.mark.gpu_group,
+        ),
+        # More than one queue per peer: a peer's signals land in its queue's slot.
+        pytest.param(
+            4,
+            ["--quant", "mxfp8", "--pipe-groups", "2", "--sdma-queues", "8"],
+            id="tp4-mxfp8-pipe-q8",
             marks=pytest.mark.gpu_group,
         ),
         pytest.param(

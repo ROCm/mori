@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <utility>
 
 namespace mori::umbp {
@@ -84,21 +85,39 @@ constexpr bool kProduces[5][5] = {
 // Ops that move bytes, so their bytes counter exists from the first tick.
 constexpr bool kCarriesBytes[5] = {false, true, false, true, true};
 
+// Ops whose duration histogram is published: the write and the read.
+constexpr bool kPublishesLatency[5] = {false, true, false, true, false};
+
 // Scoped timer that charges elapsed nanoseconds to an op on destruction, so an
-// early return inside a forwarded call still gets measured.
+// early return inside a forwarded call still gets measured.  `buckets` is the
+// op's duration histogram (kLatencyBuckets wide): one more relaxed add.
 class ScopedNanos {
  public:
-  explicit ScopedNanos(std::atomic<uint64_t>& sink)
-      : sink_(sink), start_(std::chrono::steady_clock::now()) {}
+  // `before`: time already spent on this op ahead of the call
+  // (CommitRequest::in_place_write_nanos).
+  ScopedNanos(std::atomic<uint64_t>& sink, std::atomic<uint64_t>* buckets, int bucket_count,
+              uint64_t before = 0)
+      : sink_(sink),
+        buckets_(buckets),
+        last_bucket_(bucket_count - 1),
+        before_(before),
+        start_(std::chrono::steady_clock::now()) {}
   ~ScopedNanos() {
     const auto elapsed = std::chrono::steady_clock::now() - start_;
-    sink_.fetch_add(static_cast<uint64_t>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()),
-                    std::memory_order_relaxed);
+    const auto nanos =
+        before_ + static_cast<uint64_t>(
+                      std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    sink_.fetch_add(nanos, std::memory_order_relaxed);
+    const uint64_t micros = nanos / 1000;
+    const int width = micros == 0 ? 0 : 64 - __builtin_clzll(micros);  // std::bit_width
+    buckets_[std::min(width, last_bucket_)].fetch_add(1, std::memory_order_relaxed);
   }
 
  private:
   std::atomic<uint64_t>& sink_;
+  std::atomic<uint64_t>* buckets_;
+  int last_bucket_;
+  uint64_t before_;
   std::chrono::steady_clock::time_point start_;
 };
 
@@ -118,7 +137,7 @@ std::vector<AllocateResult> InstrumentedBackend::BatchAllocate(
   ops_[kAllocate].batches.fetch_add(1, std::memory_order_relaxed);
   std::vector<AllocateResult> out;
   {
-    ScopedNanos timer(ops_[kAllocate].nanos);
+    ScopedNanos timer(ops_[kAllocate].nanos, ops_[kAllocate].latency, kLatencyBuckets);
     out = inner_->BatchAllocate(reqs);
   }
   // Outcome mapping is the medium-agnostic half of AllocateOutcome: kFailedNoSpace
@@ -147,7 +166,9 @@ std::vector<CommitResult> InstrumentedBackend::BatchCommit(const std::vector<Com
   ops_[kCommit].batches.fetch_add(1, std::memory_order_relaxed);
   std::vector<CommitResult> out;
   {
-    ScopedNanos timer(ops_[kCommit].nanos);
+    uint64_t in_place = 0;
+    for (const CommitRequest& req : reqs) in_place += req.in_place_write_nanos;
+    ScopedNanos timer(ops_[kCommit].nanos, ops_[kCommit].latency, kLatencyBuckets, in_place);
     out = inner_->BatchCommit(reqs);
   }
   uint64_t bytes = 0;
@@ -179,7 +200,7 @@ CommitResult InstrumentedBackend::FinishOwnerPull(uint64_t slot_id, const std::s
   ops_[kCommit].batches.fetch_add(1, std::memory_order_relaxed);
   CommitResult result;
   {
-    ScopedNanos timer(ops_[kCommit].nanos);
+    ScopedNanos timer(ops_[kCommit].nanos, ops_[kCommit].latency, kLatencyBuckets);
     result = inner_->FinishOwnerPull(slot_id, key, copied);
   }
   Add(kCommit, result.success ? kOk : kFailed, 1);
@@ -194,7 +215,7 @@ std::vector<bool> InstrumentedBackend::BatchAbort(const std::vector<uint64_t>& s
   ops_[kAbort].batches.fetch_add(1, std::memory_order_relaxed);
   std::vector<bool> out;
   {
-    ScopedNanos timer(ops_[kAbort].nanos);
+    ScopedNanos timer(ops_[kAbort].nanos, ops_[kAbort].latency, kLatencyBuckets);
     out = inner_->BatchAbort(slot_ids);
   }
   for (bool ok : out) Add(kAbort, ok ? kOk : kFailed, 1);
@@ -207,7 +228,7 @@ std::vector<ResolvedEntry> InstrumentedBackend::BatchResolve(
   ops_[kResolve].batches.fetch_add(1, std::memory_order_relaxed);
   std::vector<ResolvedEntry> out;
   {
-    ScopedNanos timer(ops_[kResolve].nanos);
+    ScopedNanos timer(ops_[kResolve].nanos, ops_[kResolve].latency, kLatencyBuckets);
     out = inner_->BatchResolve(keys, include_descs, allow_file_refs, reader, extents);
   }
   uint64_t bytes = 0;
@@ -217,13 +238,8 @@ std::vector<ResolvedEntry> InstrumentedBackend::BatchResolve(
       case ResolveOutcome::kFound: {
         Add(kResolve, kOk, 1);
         // Count what the reader touches, so a DRAM slice is not charged the whole object.
-        const ObjectExtent* e =
-            extents != nullptr && i < extents->size() ? &(*extents)[i] : nullptr;
-        if (e != nullptr && e->length != 0) {
-          bytes += e->offset < r.size ? std::min(e->length, r.size - e->offset) : 0;
-        } else {
-          bytes += r.covered_size != 0 ? r.covered_size : r.size;
-        }
+        bytes += ResolvedReadBytes(
+            r, extents != nullptr && i < extents->size() ? &(*extents)[i] : nullptr);
         break;
       }
       case ResolveOutcome::kMissing:
@@ -244,7 +260,7 @@ std::vector<EvictResult> InstrumentedBackend::Evict(const std::vector<std::strin
   ops_[kEvict].batches.fetch_add(1, std::memory_order_relaxed);
   std::vector<EvictResult> out;
   {
-    ScopedNanos timer(ops_[kEvict].nanos);
+    ScopedNanos timer(ops_[kEvict].nanos, ops_[kEvict].latency, kLatencyBuckets);
     out = inner_->Evict(keys);
   }
   uint64_t bytes = 0;
@@ -267,7 +283,7 @@ std::vector<MetricSample> InstrumentedBackend::SampleMetrics() const {
   std::vector<MetricSample> out;
   static_assert(kOpCount == 5 && kStatusCount == 5,
                 "kProduces / kCarriesBytes must list every op and status");
-  out.reserve(kOpCount * 4 + 8);
+  out.reserve(kOpCount * 4 + 2 * (kLatencyBuckets + 2) + 8);
 
   for (int op = 0; op < kOpCount; ++op) {
     const char* op_name = OpName(op);
@@ -305,11 +321,34 @@ std::vector<MetricSample> InstrumentedBackend::SampleMetrics() const {
                                  {{"op", op_name}},
                                  bytes});
     }
+
+    if (!kPublishesLatency[op]) continue;
+    uint64_t at_most = 0;  // cumulative, as Prometheus buckets are
+    for (int bucket = 0; bucket < kLatencyBuckets; ++bucket) {
+      at_most += ops_[op].latency[bucket].load(std::memory_order_relaxed);
+      char le[24] = "+Inf";
+      if (bucket + 1 < kLatencyBuckets) {
+        std::snprintf(le, sizeof(le), "%.9g", static_cast<double>(uint64_t{1} << bucket) / 1e6);
+      }
+      out.push_back(MetricSample{MORI_UMBP_METRIC_BACKEND_OP_SECONDS_BUCKET,
+                                 MORI_UMBP_METRIC_BACKEND_OP_SECONDS_BUCKET_HELP,
+                                 {{"op", op_name}, {"le", le}},
+                                 at_most});
+    }
+    // What makes the buckets a histogram to whoever reads the page: the sum of
+    // what they count, and their count (the +Inf bucket, so the two agree).
+    out.push_back(MetricSample{MORI_UMBP_METRIC_BACKEND_OP_SECONDS_SUM,
+                               MORI_UMBP_METRIC_BACKEND_OP_SECONDS_SUM_HELP,
+                               {{"op", op_name}},
+                               nanos,
+                               MetricKind::kCounter,
+                               1.0 / kNanosPerSecond});
+    out.push_back(MetricSample{MORI_UMBP_METRIC_BACKEND_OP_SECONDS_COUNT,
+                               MORI_UMBP_METRIC_BACKEND_OP_SECONDS_COUNT_HELP,
+                               {{"op", op_name}},
+                               at_most});
   }
 
-  // The medium's own view, appended unchanged.  The publisher stamps tier= and
-  // backend= on both halves, so a medium counter and a decorator counter are
-  // indistinguishable to a dashboard — which is the point.
   for (MetricSample& s : inner_->SampleMetrics()) out.push_back(std::move(s));
   return out;
 }

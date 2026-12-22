@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -41,9 +42,11 @@ import pytest
 import torch
 
 from mori.ops.a2a_gemm import BLOCK_K, MAX_CHUNKS, MAX_WORLD, A2aGemmConfig
+from mori.ops.a2a_gemm.layout import BF16_BYTES, BLOCK_K_BF16
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BENCH = REPO_ROOT / "benchmark" / "cco" / "flydsl" / "a2a_gemm" / "bench_a2a_gemm.py"
+_OUTHASH = re.compile(r"OUTHASH (\S+?) rank=(\d+) ([0-9a-f]{64})")
 
 
 def test_control_send_and_recv_do_not_overlap_and_are_page_aligned():
@@ -83,19 +86,104 @@ def test_own_segment_reads_send_unless_told_otherwise():
     )
 
 
+def test_a_bf16_slab_is_twice_the_bytes_in_twice_the_k_steps():
+    """bf16 doubles every payload byte and halves the K step's elements; a K
+    step is 128 bytes either way."""
+    fp8 = A2aGemmConfig(world_size=8, m_local=3968, k=7168, block_m=128)
+    bf16 = A2aGemmConfig(
+        world_size=8, m_local=3968, k=7168, block_m=128, elem_bytes=BF16_BYTES
+    )
+    bf16.validate()
+    assert bf16.block_k == BLOCK_K_BF16 and BLOCK_K_BF16 * 2 == BLOCK_K
+    assert bf16.k_steps_per_shard == 2 * fp8.k_steps_per_shard == 896 // 64
+    assert bf16.slab_bytes == 2 * fp8.slab_bytes == 3968 * 896 * 2
+    assert bf16.chunk_bytes * bf16.chunks == bf16.slab_bytes
+    assert bf16.recv_off % 4096 == 0
+    assert bf16.recv_slot_off(7) + bf16.slab_bytes <= bf16.window_bytes
+    # Element offsets into the int16 A view are whole: every segment starts on
+    # an even byte.
+    for src in range(8):
+        assert bf16.segment_off(src, 3, self_from_send=True) % BF16_BYTES == 0
+
+
+def test_window_bytes_for_refuses_what_the_constructor_refuses():
+    """bf16's window depends on ``chunks`` (uneven bands pad the recv slots), so
+    sizing takes the constructor's ``chunks``, and refuses a count or a quant
+    the constructor would refuse rather than size a window for it."""
+    from mori.ops.a2a_gemm import A2aGemmOp
+
+    size = dict(k=7168, m_max=3968, quant="bf16")
+    assert A2aGemmOp.window_bytes_for(8, chunks=MAX_CHUNKS, **size) > 0
+    for bad in (0, MAX_CHUNKS + 1):
+        with pytest.raises(ValueError, match="chunks must be in"):
+            A2aGemmOp.window_bytes_for(8, chunks=bad, **size)
+    with pytest.raises(ValueError, match="quant="):
+        A2aGemmOp.window_bytes_for(8, k=7168, m_max=4096, quant="fp16")
+
+
+def test_uneven_bands_pad_the_recv_slots_and_the_last_put_stays_in_the_window():
+    """MiniMax-H3's 3968 rows per rank are 31 tiles of 128, a prime: four bands
+    are 8, 8, 8 and 7 tiles, and the last band's put still moves 8 tiles' bytes.
+    Its source reads run past the slab into the window, never out of it, and its
+    destination is the slot's padding, never the next slot."""
+    cfg = A2aGemmConfig(
+        world_size=8, m_local=3968, k=7168, block_m=128, chunks=4, elem_bytes=BF16_BYTES
+    )
+    cfg.validate()
+    row = cfg.k_shard * BF16_BYTES
+    assert cfg.m_tiles_per_chunk == 8 and cfg.chunk_rows == 1024
+    assert cfg.chunk_bytes == 1024 * row
+    assert cfg.recv_slot_bytes == 4096 * row == cfg.slab_bytes + 128 * row
+    for src in range(7):
+        nxt = cfg.recv_slot_off(src + 1)
+        assert cfg.recv_slot_off(src) + cfg.recv_slot_bytes == nxt
+    last = cfg.chunks - 1
+    # Source: send[7]'s last band, read whole.
+    src_end = cfg.send_slot_off(7) + last * cfg.chunk_bytes + cfg.chunk_bytes
+    assert src_end > cfg.send_slot_off(7) + cfg.slab_bytes  # past the slab...
+    assert src_end <= cfg.window_bytes  # ...but inside the window
+    # Destination: recv[7]'s last band, inside its own slot.
+    assert cfg.recv_slot_off(7) + cfg.chunks * cfg.chunk_bytes <= cfg.recv_end
+    assert cfg.segment_off(7, 0, self_from_send=True) + cfg.recv_slot_bytes == (
+        cfg.operand_bytes
+    )
+    # Even bands keep the slots slab-sized.
+    even = A2aGemmConfig(
+        world_size=8, m_local=4096, k=7168, block_m=128, chunks=4, elem_bytes=BF16_BYTES
+    )
+    assert even.recv_slot_bytes == even.slab_bytes
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
-        dict(world_size=4, m_local=768, k=6144, chunks=2),  # 3 row tiles, 2 chunks
+        dict(world_size=4, m_local=2304, k=6144, chunks=4),  # bands of 3 of 9 tiles
+        dict(world_size=4, m_local=768, k=6144, chunks=4),  # more bands than tiles
+        dict(world_size=4, m_local=600, k=6144),  # not whole 128-row granules
         dict(world_size=4, m_local=512, k=6144, chunks=MAX_CHUNKS + 1),
         dict(world_size=9, m_local=512, k=9216),
         dict(world_size=8, m_local=512, k=6144 + 512),  # k_shard not whole K steps
         dict(world_size=4, m_local=512, k=6144, block_m=192),
+        dict(world_size=8, m_local=512, k=8 * 96, elem_bytes=BF16_BYTES),
+        dict(world_size=4, m_local=512, k=6144, elem_bytes=4),
     ],
 )
 def test_validate_rejects_what_the_kernel_cannot_express(kwargs):
     with pytest.raises(ValueError):
         A2aGemmConfig(**kwargs).validate()
+
+
+def test_the_bf16_defaults_import_from_the_package():
+    """docs/fused-a2a-gemm.md imports BF16_CHUNKS, BF16_WAIT and bf16_bands from
+    the package, beside default_chunks and default_wait; like them, they
+    resolve from op.py on first access. No GPU."""
+    pytest.importorskip("flydsl")
+    import mori.ops.a2a_gemm as pkg
+    from mori.ops.a2a_gemm import op
+
+    assert [name for name in pkg.__all__ if not hasattr(pkg, name)] == []
+    for name in ("BF16_CHUNKS", "BF16_WAIT", "bf16_bands"):
+        assert name in pkg.__all__ and getattr(pkg, name) is getattr(op, name)
 
 
 requires_gpus = pytest.mark.skipif(
@@ -106,9 +194,10 @@ requires_gpus = pytest.mark.skipif(
 WORKER = Path(__file__).with_name("a2a_gemm_worker.py")
 
 
-def _torchrun(script, *args, timeout=1800):
-    """Run ``script`` on every GPU; return its ``RESULT_JSON`` lines. A hang is
-    a failure, and the timeout is what turns it into one."""
+def _torchrun(script, *args, timeout=1800, with_output=False):
+    """Run ``script`` on every GPU; return its ``RESULT_JSON`` lines (and the
+    whole output, ``with_output``). A hang is a failure, and the timeout is what
+    turns it into one."""
     env = os.environ.copy()
     env.setdefault("MORI_SOCKET_IFNAME", "lo")
     env.setdefault("MORI_ENABLE_SDMA", "1")
@@ -131,11 +220,12 @@ def _torchrun(script, *args, timeout=1800):
     )
     out = result.stdout + result.stderr
     assert result.returncode == 0, out[-4000:]
-    return world, [
+    rows = [
         json.loads(ln.removeprefix("RESULT_JSON "))
         for ln in out.splitlines()
         if ln.startswith("RESULT_JSON ")
     ]
+    return (world, rows, out) if with_output else (world, rows)
 
 
 @requires_gpus
@@ -167,6 +257,108 @@ def test_every_mode_is_exact_to_the_fp8_floor_back_to_back(acquire):
     }, seen
     for r in rows:
         assert r["validated"] and r["rel_l2"] < 3e-3, r
+
+
+def _hashes_by_rank(out):
+    """``OUTHASH <tag> rank=<r> <sha>`` records -> {rank: {tag: [sha, ...]}}, in
+    the order each rank printed them (one per validated call: two operand sets
+    per case). Matched anywhere in the output rather than per line: with
+    unbuffered output a rank's newline is a write of its own, so the ranks'
+    records can run together on one line."""
+    got = {}
+    for tag, rank, sha in _OUTHASH.findall(out):
+        got.setdefault(rank, {}).setdefault(tag, []).append(sha)
+    return got
+
+
+@requires_gpus
+@pytest.mark.parametrize("block_m, block_n", [(256, 256), (128, 128)])
+def test_bf16_every_mode_is_bit_exact_to_the_others_back_to_back(block_m, block_n):
+    """The bf16 GEMM (kernels_bf16.py) in every mode. Each tile accumulates the
+    same K steps in the same order whatever the mode, so every mode's C is the
+    same bytes as gemm-only's, not just close to the reference; 128x128 is the
+    tile MiniMax-H3's 3968-row shard needs."""
+    world, rows, out = _torchrun(
+        BENCH,
+        "--dtype", "bf16",
+        "--block-m", str(block_m),
+        "--block-n", str(block_n),
+        "-m", "512",
+        "-n", "1024",
+        "-k", str(min(8, torch.cuda.device_count()) * 256),
+        "--chunks", "1", "2",
+        "--wait", "segment", "tile",
+        "--acquire", "none",
+        "--warmup", "2",
+        "--iters", "3",
+        "--min-seconds", "0",
+        "--back-to-back", "8",
+        "--print-hash",
+        with_output=True,
+    )  # fmt: skip
+    seen = {(r["mode"], r["chunks"], r["wait"]) for r in rows}
+    assert seen == {
+        ("gemm-only", None, None),
+        ("split-rccl", None, None),
+        ("split-sdma", None, None),
+        *{("fused-sdma", c, w) for c in (1, 2) for w in ("segment", "tile")},
+    }, seen
+    for r in rows:
+        assert r["dtype"] == "bf16" and r["block_n"] == block_n, r
+        assert r["validated"] and r["rel_l2"] < 3e-3, r
+    hashes = _hashes_by_rank(out)
+    assert len(hashes) == world, sorted(hashes)
+    for rank, by_tag in hashes.items():
+        want = by_tag["gemm-only-m512-c1"]
+        assert len(want) == 2, by_tag
+        for tag, got in by_tag.items():
+            # fused-sdma prints one line per wait mode under the same tag.
+            assert got == want * (len(got) // 2), (rank, tag, got, want)
+
+
+@requires_gpus
+@pytest.mark.parametrize(
+    "dtype, block_m, m", [("fp8", 256, 768), ("bf16", 128, 640), ("bf16", 256, 640)]
+)
+def test_uneven_bands_land_the_same_bytes_as_gemm_only(dtype, block_m, m):
+    """Bands of ``ceil(m_tiles/chunks)`` tiles, the last one short: 3 tiles in
+    2 + 1, 5 in 3 + 2 and 2 + 2 + 1. The short band's put moves a whole band's
+    bytes into the recv slot's padding, so every fused C is still gemm-only's,
+    byte for byte, back to back. 640 rows at block_m=256 are 2.5 tiles: the
+    partial last tile reads padding past its rows and stores none of them."""
+    world, rows, out = _torchrun(
+        BENCH,
+        "--dtype", dtype,
+        "--block-m", str(block_m),
+        "--modes", "gemm-only", "split-sdma", "fused-sdma",
+        "-m", str(m),
+        "-n", "1024",
+        "-k", str(min(8, torch.cuda.device_count()) * 256),
+        "--chunks", "1", "2", "3",
+        "--wait", "segment", "tile",
+        "--acquire", "none",
+        "--warmup", "2",
+        "--iters", "3",
+        "--min-seconds", "0",
+        "--back-to-back", "8",
+        "--print-hash",
+        with_output=True,
+    )  # fmt: skip
+    seen = {(r["mode"], r["chunks"], r["wait"]) for r in rows}
+    assert seen == {
+        ("gemm-only", None, None),
+        ("split-sdma", None, None),
+        *{("fused-sdma", c, w) for c in (1, 2, 3) for w in ("segment", "tile")},
+    }, seen
+    for r in rows:
+        assert r["validated"] and r["rel_l2"] < 3e-3, r
+    hashes = _hashes_by_rank(out)
+    assert len(hashes) == world, sorted(hashes)
+    for rank, by_tag in hashes.items():
+        want = by_tag[f"gemm-only-m{m}-c1"]
+        assert len(want) == 2, by_tag
+        for tag, got in by_tag.items():
+            assert got == want * (len(got) // 2), (rank, tag, got, want)
 
 
 @pytest.fixture(scope="module")

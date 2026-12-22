@@ -255,7 +255,9 @@ remote_ptr = mori.shmem.shmem_ptr_p2p(local_ptr, my_pe, dest_pe)
 | Return Value | Meaning |
 |-------------|---------|
 | Non-zero | P2P address on `dest_pe` (same-node, XGMI-connected GPUs) |
-| 0 | Connection uses RDMA transport (different nodes) or pointer is invalid |
+| 0 | Connection uses RDMA transport (different nodes, or `MORI_DISABLE_P2P`) or pointer is invalid |
+
+The device-side `ShmemPtrP2p` (`ptr_p2p` in Triton) returns the same values.
 
 ---
 
@@ -579,10 +581,10 @@ cd examples/shmem/ir && bash run.sh 2 gfx942
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `MORI_SHMEM_HEAP_SIZE` | Symmetric heap size (e.g., `"6G"`, `"2G"`, `"512M"`). Must be set before initialization. | 4 GB (`static_heap`), 16 GB (`vmm_heap`) |
-| `MORI_SHMEM_MODE` | Heap mode: `"static_heap"`, `"vmm_heap"`, or `"isolation"`. Any other value logs a warning and falls back to `static_heap`. | `"static_heap"` |
+| `MORI_SHMEM_HEAP_SIZE` | Symmetric heap size (e.g., `"6G"`, `"2G"`, `"512M"`). Must be set before initialization. `vmm_heap` rounds it up to a whole number of chunks. | 4 GB (`static_heap`), 16 GB (`vmm_heap`) |
+| `MORI_SHMEM_MODE` | Heap mode: `"static_heap"`, `"vmm_heap"`, or `"isolation"`. Any other value logs a warning and falls back to `static_heap`. `vmm_heap` also falls back to `static_heap` when HIP has no VMM support, or when `MORI_ENABLE_HOST_PROXY` is set and a peer is reached over RDMA. `vmm_heap` holds an fd per chunk and per mapped peer chunk: init raises the soft `RLIMIT_NOFILE` as far as the hard limit allows and warns if that is short of a full heap (raise `ulimit -n`); an allocation that would run out of fds fails on every PE. | `"static_heap"` |
 | `MORI_SHMEM_HEAP_TYPE` | Heap memory type: `"normal"` (cached) or `"uncached"` | `"uncached"` |
-| `MORI_SHMEM_VMM_CHUNK_SIZE` | VMM mode chunk size in bytes | Auto |
+| `MORI_SHMEM_VMM_CHUNK_SIZE` | VMM mode chunk size in bytes. Rounded up, with a warning, to a power of two that is at least 64 MiB and at least the HIP allocation granularity. | HIP's recommended granularity, rounded the same way |
 | `MORI_FLUSH_L2_ON_UNCACHED_FREE` | `1` writes back and invalidates the owning GPU's L2 before an uncached heap is released, on gfx942/gfx950. There uncached memory is cached in L2 on its own GPU, and nothing else cleans the L2 when memory is freed, so a stale line can later be written over whatever reuses the memory. Each release takes about 0.13 ms and keeps a code object (2 MB of VRAM) loaded; past 8 of them, each release also unloads the oldest (about 1.5 ms). Also flushes before shmem frees its GPU-side RDMA rings. Partition modes where several GPUs share a memory partition are not covered. | Off |
 | `MORI_SOCKET_IFNAME` | Network interface for shmem bootstrap TCP connections (e.g., `"lo"`, `"eth0"`) | Auto-detect |
 | `MORI_RDMA_DEVICES` | RDMA NIC selection. Include: `mlx5_0,mlx5_1`. Exclude: `^mlx5_2,mlx5_3` | All available |
