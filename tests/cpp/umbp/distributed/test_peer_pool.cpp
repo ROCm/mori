@@ -5671,5 +5671,68 @@ TEST(PeerPoolFabricDirect, OwnerPushesRunSideBySideAndAPullWaitsForThem) {
   EXPECT_EQ(node.engine.copies, 3);
 }
 
+TEST(PeerPoolFabricDirect, QueuedPullsAndAbortsBlockNewPushes) {
+  using namespace std::chrono_literals;
+  for (bool aborting : {false, true}) {
+    SCOPED_TRACE(aborting ? "abort" : "owner pull");
+    FabricDirectNode node(8);
+    for (const std::string key : {"a", "b"}) {
+      auto req = PutRequest(key, "dram");
+      req.size = 64;
+      auto slot = node.pool->BatchAllocate({req}).front();
+      ASSERT_EQ(slot.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+      ASSERT_TRUE(
+          node.pool
+              ->BatchCommit({PoolCommitRequest{{slot.backend_id, slot.allocation.slot_id}, key}})
+              .front()
+              .commit.success);
+    }
+    const auto written = node.pool->BatchAllocate({node.Write("w", 64)}).front();
+    ASSERT_TRUE(written.owner_pull);
+    std::promise<void> first_inside, release;
+    auto released = release.get_future().share();
+    std::atomic<int> calls{0};
+    node.engine.before_copy = [&] {
+      if (calls.fetch_add(1) == 0) {
+        first_inside.set_value();
+        released.wait();
+      }
+    };
+    std::future<bool> first, writer, newcomer;
+    struct LetGo {
+      std::promise<void>& gate;
+      bool done = false;
+      void Run() {
+        if (!std::exchange(done, true)) gate.set_value();
+      }
+      ~LetGo() { Run(); }
+    } let_go{release};
+    first = std::async(std::launch::async, [&]() -> bool {
+      return node.pool->PushToReader({"a"}, {{node.Range(0, 64, 0)}}, node.other).front();
+    });
+    ASSERT_EQ(first_inside.get_future().wait_for(5s), std::future_status::ready);
+    writer = std::async(std::launch::async, [&]() -> bool {
+      if (aborting)
+        return node.pool->BatchAbort({{written.backend_id, written.allocation.slot_id}}).front();
+      return node.pool
+          ->BatchCommit({FabricDirectNode::Commit(written, "w", {node.Range(0, 64, 128)})},
+                        &node.other)
+          .front()
+          .commit.success;
+    });
+    ASSERT_TRUE(WaitUntil([&] { return node.pool->WaitingFabricWritesForTest() == 1; }));
+    newcomer = std::async(std::launch::async, [&]() -> bool {
+      return node.pool->PushToReader({"b"}, {{node.Range(0, 64, 64)}}, node.other).front();
+    });
+    EXPECT_EQ(newcomer.wait_for(100ms), std::future_status::timeout)
+        << "a new push bypassed the queued exclusive operation";
+    EXPECT_EQ(writer.wait_for(0ms), std::future_status::timeout);
+    let_go.Run();
+    EXPECT_TRUE(first.get());
+    EXPECT_TRUE(writer.get());
+    EXPECT_TRUE(newcomer.get());
+  }
+}
+
 }  // namespace
 }  // namespace mori::umbp

@@ -293,6 +293,8 @@ class PeerPool {
   void SetEvictDemotionRetryBudgetForTest(std::chrono::milliseconds budget) {
     evict_demotion_retry_budget_ = budget;
   }
+  // Test seam: synchronize arrivals after an exclusive fabric copy is queued.
+  size_t WaitingFabricWritesForTest() { return fabric_direct_mutex_.WaitingWriters(); }
 
   // Victims for a backend over its watermark, coldest first, before the
   // medium's own order: (tier, logical tier, bytes) -> offers, or nullopt when
@@ -355,13 +357,48 @@ class PeerPool {
   // abort is about to free. Pushes (reads of this node's tier) only read pages
   // their resolve holds in place, so they share the lock: several readers'
   // batches are copied side by side, and a pull or an abort waits for them.
-  // Known limit: the lock is not fair to its exclusive side. std::shared_mutex
-  // on glibc lets a new push in while a pull or an abort is waiting, so a pull,
-  // and every abort (BatchAbort takes the lock whenever fabric direct is on),
-  // waits for as long as pushes keep overlapping, and nothing bounds that wait.
-  // If writes or aborts are seen to stall under steady cross-tray reads, have
-  // new pushes wait while a pull or an abort is waiting.
-  std::shared_mutex fabric_direct_mutex_;
+  // Stop admitting pushes as soon as a pull or abort queues. Exclusive
+  // operations run in arrival order after the active pushes drain; sustained
+  // overlapping pushes cannot keep either operation waiting indefinitely.
+  class FabricCopyMutex {
+   public:
+    void lock() {
+      std::unique_lock<std::mutex> lock(mutex_);
+      const uint64_t ticket = next_writer_++;
+      ++waiting_writers_;
+      changed_.wait(lock, [&] { return readers_ == 0 && !writer_ && ticket == serving_writer_; });
+      --waiting_writers_;
+      writer_ = true;
+    }
+    void unlock() {
+      std::lock_guard<std::mutex> lock(mutex_);
+      writer_ = false;
+      ++serving_writer_;
+      changed_.notify_all();
+    }
+    void lock_shared() {
+      std::unique_lock<std::mutex> lock(mutex_);
+      changed_.wait(lock, [&] { return !writer_ && waiting_writers_ == 0; });
+      ++readers_;
+    }
+    void unlock_shared() {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (--readers_ == 0) changed_.notify_all();
+    }
+    size_t WaitingWriters() {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return waiting_writers_;
+    }
+
+   private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    size_t readers_ = 0;
+    size_t waiting_writers_ = 0;
+    uint64_t next_writer_ = 0;
+    uint64_t serving_writer_ = 0;
+    bool writer_ = false;
+  } fabric_direct_mutex_;
   std::atomic<uint64_t> pulled_writes_{0};
   std::atomic<uint64_t> pulled_bytes_{0};
   std::atomic<uint64_t> pushed_reads_{0};
