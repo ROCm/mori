@@ -19,34 +19,14 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""aiter MegaMoEV2 (aiter main) as a bench arm: ``make_aiter_layer(...) -> f(x, topk_weights, topk_ids)``.
+"""aiter MegaMoEV2 (aiter main, from 408a2ebfd1 on) as a bench arm: ``make_aiter_layer(...) -> f(x, topk_weights, topk_ids)``.
 
-Default route ("auto"): what MegaMoEV2 builds and picks itself, the way ATOM builds it (``routed=True``,
-``forward(max_tokens=<EP-wide max rows>, mask_invalid_slots=True)``). On a layout aiter's fused kernels serve
-natively (DeepSeek V4 Pro EP8, V4.1 Flash EP8 / EP4 / EP2, MiniMax M3 EP4; ``fused_layout_supported``) that is its
-small-input kernel at capacities (256, 512) up to 512 rows a rank, and its large-input kernel above (m_max in
-LARGE_M_MTPRS), each with aiter's own per-layout tune. For MiniMax M3 at EP8 the layout is not one of aiter's
-FUSED_LAYOUTS, so every call takes the staged route (compact dispatch + Stage1 + Stage2 launches).
-AITER_ARM_CAPS="a,b,..." (process env) pins the small-input capacities of every native instance.
-
-Forced routes (``route=`` or env AITER_ARM_ROUTE):
-  "staged"      routed=False: the staged route only.
-  "small"       native layout: the small-input kernel at the one capacity m_max (<= 512) with aiter's own tune.
-                Other layouts: the small-input fused kernel (mega_moe_small_m.py, aiter's MiniMax EP4 route) at this
-                layout: our module adds the layout to aiter's FUSED_LAYOUTS as a small-input-only layout (like
-                M31_EP4_LAYOUT) while the instance is built; untuned base config. Capacities: m_max if m_max <= 512,
-                else (256, 512) and the staged route above 512 rows.
-  "small_m31"   as "small" with aiter's MiniMax EP4 tune (_tune_m31_ep4_small: BF16 combine rows, its bucket
-                knobs); the forced route for MiniMax M3 (aiter's MiniMax numerics; "small" mixes FP8 rows under skew).
-  "small_draft" as "small" with the EP8 16-experts-a-rank tune of the V4.1-Flash draft MoE (BF16 rows).
-  "small_v41e8" / "small_v4pro": aiter's EP8 V4.1-Flash tune + the per-bucket knobs of EP8 V4.1-Flash / V4-Pro.
-  "fused_silu" / "large_silu": SiLU only (bench --act silu), the large-input kernel as a timing reference.
-  "large"       the large-input fused kernel: refused for swigluoai (its epilogue is SiLU only; aiter keeps MiniMax M3
-                small-input-only for that reason).
+Route "auto", the only one: what MegaMoEV2 builds and picks itself, the way ATOM builds it (``forward(max_tokens=<EP-wide
+max rows>)``): its small-input kernel at capacities (256, 512) up to 512 rows a rank, its large-input kernel above, each
+with aiter's per-layout tune. AITER_ARM_CAPS="a,b,..." (process env) pins the small-input capacities of every instance.
 Shared expert (``shared_layer``): forward(shared_in=) with a V4.1-Flash-shaped FP8 shared expert (E4M3 weights in
 the (16, 16) preshuffle, 32x32-block E8M0 scales, aiter's op test recipe); AITER_MEGA_SHARED_IN=1 (the shared
-expert inside aiter's kernels where it takes it: V4.1-Flash layouts only) or 0 (routed + its dense launches).
-aiter itself is never edited: the tables are monkeypatched from here and restored after construction.
+expert inside aiter's kernels where it takes it) or 0 (routed + its dense launches).
 """
 
 from __future__ import annotations
@@ -58,14 +38,8 @@ import torch
 import torch.distributed as dist
 
 NAME = "auto"
-# forced small-input routes -> the config tune applied at this layout
-_SMALL_TUNES = {
-    "small": "base",
-    "small_m31": "m31",
-    "small_draft": "draft",
-    "small_v41e8": "v41e8",
-    "small_v4pro": "v4pro",
-}
+
+
 _SHMEM_READY = False
 
 
@@ -101,76 +75,6 @@ def _shuffle(w1, w1_scale, w2, w2_scale):
     return w1k, w1s, w2k, w2s
 
 
-@contextlib.contextmanager
-def _fused_layout(
-    world, experts, topk, hidden, inter, limit, act, tune, small_only=True
-):
-    """Register (world, hidden, inter, experts, topk) as a fused layout of aiter (small-input-only unless
-    ``small_only=False``) while an instance is built (restored afterwards)."""
-    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_config as C
-    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_large_m as L
-    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2 as V
-
-    fused = (world, hidden, inter, experts, topk)
-    layout = (world, experts // world, hidden, inter)
-    saved = dict(
-        FUSED_LAYOUTS=C.FUSED_LAYOUTS,
-        SMALL_M_ONLY_LAYOUTS=C.SMALL_M_ONLY_LAYOUTS,
-        _FUSED_SWIGLU_LIMITS=C._FUSED_SWIGLU_LIMITS,
-        _FUSED_ACTS=C._FUSED_ACTS,
-        _fused_config=C._fused_config,
-    )
-    # modules holding their own copy (older aiter; 0832c584ee reads it in mega_moe_config only)
-    copies = {
-        m: m.SMALL_M_ONLY_LAYOUTS for m in (V, L) if hasattr(m, "SMALL_M_ONLY_LAYOUTS")
-    }
-    base_cfg = C._fused_config
-
-    def tuned(bucket, mtpr, world_size, experts_per_rank, model_dim, inter_dim, quant):
-        cfg = base_cfg(
-            bucket, mtpr, world_size, experts_per_rank, model_dim, inter_dim, quant
-        )
-        if (
-            world_size,
-            experts_per_rank,
-            model_dim,
-            inter_dim,
-        ) != layout or mtpr > C.SMALL_M_MAX_MTPR:
-            return cfg
-        if tune == "m31":
-            return C._tune_m31_ep4_small(cfg, bucket)
-        if tune == "draft":
-            return C._tune_v41_flash_ep8_draft_small(cfg, bucket)
-        if tune == "v41e8":
-            return C._with_bucket_knobs(
-                C._tune_v41_flash_ep8_small(cfg, bucket),
-                C._V41_FLASH_EP8_SMALL_KNOBS.get(bucket),
-            )
-        if tune == "v4pro":
-            return C._with_bucket_knobs(
-                C._tune_v41_flash_ep8_small(cfg, bucket),
-                C._V4_PRO_EP8_SMALL_KNOBS.get(bucket),
-            )
-        return cfg
-
-    try:
-        C.FUSED_LAYOUTS = C.FUSED_LAYOUTS | {fused}
-        if small_only:
-            C.SMALL_M_ONLY_LAYOUTS = C.SMALL_M_ONLY_LAYOUTS | {layout}
-        for m in copies:
-            m.SMALL_M_ONLY_LAYOUTS = C.SMALL_M_ONLY_LAYOUTS
-        C._FUSED_SWIGLU_LIMITS = {**C._FUSED_SWIGLU_LIMITS, fused: float(limit)}
-        C._FUSED_ACTS = {**C._FUSED_ACTS, fused: act}
-        if tune != "base":
-            C._fused_config = tuned
-        yield
-    finally:
-        for k, v in saved.items():
-            setattr(C, k, v)
-        for m, v in copies.items():
-            m.SMALL_M_ONLY_LAYOUTS = v
-
-
 class AiterLayer:
     def __init__(self, moe, route, m_max, world, sync_max):
         self.moe, self.route, self.m_max, self.world = moe, route, m_max, world
@@ -204,7 +108,6 @@ class AiterLayer:
             topk_weights.float().contiguous(),
             topk_ids.to(torch.int32).contiguous(),
             max_tokens=mt,
-            mask_invalid_slots=True,
         )
 
 
@@ -228,7 +131,6 @@ def make_aiter_layer(
     torch.cuda.set_device(device)
     _ensure_shmem()
     from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
-    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_config as C
 
     experts, topk, hidden, inter = (
         int(net["experts"]),
@@ -239,10 +141,8 @@ def make_aiter_layer(
     act, limit = net.get("act", "silu"), float(net.get("swiglu_limit") or 0.0)
     if act == "swigluoai" and abs(float(net.get("swiglu_alpha", 1.702)) - 1.702) > 1e-6:
         raise ValueError("aiter's swigluoai has alpha 1.702 baked in")
-    if route == "large" or (route in ("fused_silu", "large_silu") and act != "silu"):
-        raise ValueError(
-            "aiter's large-input kernel has a SiLU-only epilogue (no act=); not an M3 route"
-        )
+    if route != "auto":
+        raise ValueError(f"unknown aiter route {route!r}: MegaMoEV2 picks its kernel itself (auto)")
     w1k, w1s, w2k, w2s = _shuffle(w1, w1_scale, w2, w2_scale)
     kw = dict(
         rank=rank,
@@ -267,69 +167,19 @@ def make_aiter_layer(
             else {}
         ),
     )
-    from aiter.jit.utils.chip_info import get_gfx_runtime
-
-    native = C.fused_layout_supported(
-        arch=get_gfx_runtime(),
-        world_size=world,
-        model_dim=hidden,
-        inter_dim=inter,
-        experts=experts,
-        topk=topk,
-        quant=quant,
-        swiglu_limit=limit,
-        act=act,
-    )
     caps_env = tuple(
         int(c) for c in os.environ.get("AITER_ARM_CAPS", "").split(",") if c.strip()
     )
-    if route == "auto":
-        pin = dict(small_m_mtprs=caps_env) if native and caps_env else {}
-        moe = MegaMoEV2(routed=True, **pin, **kw)
-    elif route == "small" and native:
-        # aiter's own small-input route and tune at the one capacity m_max (no large-input kernel at <= 512)
-        top = C.small_m_max_mtpr(world, experts // world, hidden, inter)
-        if int(m_max) > top:
-            raise ValueError(f"route small (native): m_max {m_max} > {top}; use auto")
-        moe = MegaMoEV2(routed=True, small_m_mtprs=caps_env or (int(m_max),), **kw)
-        if not moe._small_m_runtimes:
-            raise RuntimeError("route small: aiter built no small-input runtime")
-    elif route == "staged":
-        moe = MegaMoEV2(routed=False, **kw)
-    elif route in _SMALL_TUNES:
-        tune = _SMALL_TUNES[route]
-        caps = (int(m_max),) if m_max <= C.SMALL_M_MAX_MTPR else C.DEFAULT_SMALL_M_MTPRS
-        with _fused_layout(world, experts, topk, hidden, inter, limit, act, tune):
-            moe = MegaMoEV2(routed=True, small_m_mtprs=caps, **kw)
-        if not moe._small_m_runtimes:
-            raise RuntimeError(f"route {route}: aiter built no small-input runtime")
-    elif route in ("fused_silu", "large_silu"):
-        # SiLU only (bench --act silu): the large-input kernel at this layout, as a timing reference.
-        # fused_silu: small-input up to 512 rows + large-input above (a full fused layout); large_silu: large only.
-        if int(m_max) not in C.LARGE_M_MTPRS:
-            raise ValueError(f"the large-input kernel needs m_max in {C.LARGE_M_MTPRS}")
-        caps = C.DEFAULT_SMALL_M_MTPRS if route == "fused_silu" else ()
-        with _fused_layout(
-            world, experts, topk, hidden, inter, limit, act, "base", small_only=False
-        ):
-            moe = MegaMoEV2(routed=True, small_m_mtprs=caps, **kw)
-        if moe._large_m is None:
-            raise RuntimeError(f"route {route}: aiter built no large-input runtime")
-    else:
-        raise ValueError(f"unknown aiter route {route!r}")
+    moe = MegaMoEV2(**(dict(small_m_mtprs=caps_env) if caps_env else {}), **kw)
     plan = moe._bundle_plan
-    routes = (
-        len(plan.small_m_mtprs)
-        + (1 if plan.large_m else 0)
-        + (0 if plan.small_m_mtprs and plan.small_m_mtprs[-1] >= m_max else 1)
-    )
+    routes = len(plan.small_m_mtprs) + (1 if plan.large_m else 0)
     layer = AiterLayer(moe, route, int(m_max), world, sync_max=routes > 1)
-    layer.cfg = dict(hidden=hidden, inter=inter, limit=limit, native=native)
+    layer.cfg = dict(hidden=hidden, inter=inter, limit=limit)
     if rank == 0:
         print(
             f"[aiter_arm] route={route} m_max={m_max} wire={combine_wire} small_m={plan.small_m_mtprs} "
             f"large_m={plan.large_m} small_m_max_tokens={plan.small_m_max_tokens} "
-            f"fixed_slot={plan.fixed_slot_dispatch} routes={routes} native={native} quant={quant} "
+            f"routes={routes} quant={quant} "
             f"act={act} limit={limit}",
             flush=True,
         )
@@ -604,7 +454,7 @@ class AiterSharedLayer:
     def _fwd(self, x, w, ids, mt, s, env):
         with _shared_in_env(env):
             return self.moe.forward(
-                x, w, ids, max_tokens=mt, mask_invalid_slots=True, shared_in=s
+                x, w, ids, max_tokens=mt, shared_in=s
             )
 
     def _shared(self, x):
@@ -624,7 +474,7 @@ class AiterSharedLayer:
             s1 = self._shared(x)
             got = self._fwd(x, w, ids, mt, s1, "1")[:rows].clone()
             routed = self.moe.forward(
-                x, w, ids, max_tokens=mt, mask_invalid_slots=True
+                x, w, ids, max_tokens=mt
             )[:rows].clone()
             ref = routed + self._shared(x).dense()
             bad = int((got.view(torch.int16) != ref.view(torch.int16)).sum().item())
@@ -649,13 +499,13 @@ class AiterSharedLayer:
     def _serial_or_alt(self, x, w, ids, mt, rows):
         if self.mode != "proalt" or not rows:
             sh = self._shared_out(x) if rows else None
-            routed = self.moe.forward(x, w, ids, max_tokens=mt, mask_invalid_slots=True)
+            routed = self.moe.forward(x, w, ids, max_tokens=mt)
             return routed if sh is None else routed[:rows] + sh
         # ATOM's dual_stream_moe_forward: routed issued (captured) first, shared on alt_stream
         cur = torch.cuda.current_stream()
         alt = _alt_stream(x.device)
         alt.wait_stream(cur)
-        routed = self.moe.forward(x, w, ids, max_tokens=mt, mask_invalid_slots=True)
+        routed = self.moe.forward(x, w, ids, max_tokens=mt)
         with torch.cuda.stream(alt):
             sh = self._shared_out(x)
         cur.wait_stream(alt)

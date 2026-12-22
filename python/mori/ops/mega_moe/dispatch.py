@@ -1846,7 +1846,7 @@ def layout_phase(
     L_MET = L_TOT + 1
     # ``mrg``: per cell this block's deferred sorted base, its deferred S base (-1: not staged), the rank's S base
     MRG_J, MRG_SEND, PF_DEFB, PF_LINK, MRG_W, MRG_SHARE, MRG_ROWS, MRG_DISP = (
-        tuple(mrg) or (0, 0, 0, 0, 1, 0, 0, 0)
+        tuple(mrg) if len(mrg) > 0 else (0, 0, 0, 0, 1, 0, 0, 0)
     )
     L_DB, L_DS, L_DEF = L_MET + 1, L_MET + 1 + EP, L_MET + 1 + 2 * EP
     L_RT = L_DEF + EP
@@ -2414,7 +2414,7 @@ def scheduler_phase(
     PUB, FOLDED, ONLY = 1 << 30, 1 << 20, 1 << 21
     if fold and (early is None or not xcd_n):
         raise ValueError("fold: with early and the XCD lists (xcd_n)")
-    if (kinds or by_tile) and (early is None or not xcd_n):
+    if (len(kinds) > 0 or by_tile) and (early is None or not xcd_n):
         raise ValueError("kinds, by_tile: with early and the XCD lists (xcd_n)")
     W_CNT = max_tiles + 1
     W_F = max_tiles + 2

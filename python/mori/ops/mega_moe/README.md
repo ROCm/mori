@@ -366,8 +366,7 @@ Why these choices (measured on MI355X):
 - A signal atomic behind an SDMA copy costs the copy engine about 6 us; a 4-byte
   copy costs nothing at 16 rows or more a chunk. So dispatch chunks end with a
   ready word, and the first ones are small so that GEMM1 starts early. GEMM1
-  reads a tile's rows a few us after their word (no wrong row in 5.76 M checked
-  calls); holding each word back behind the next chunk would cost up to 5.6%.
+  reads a tile's rows a few us after their word.
 - An expert's rows fill whole 128-row GEMM1 tiles and one partly filled tail.
   A tail runs only 32, 64 or 96 rows of MFMAs, and where many experts have at
   most 16 rows too many, those rows run inside the tile before them (V4.1
@@ -381,12 +380,10 @@ Why these choices (measured on MI355X):
 - A light rank that ran the build of its own few tokens held back the whole
   call: with the rule above, calls with uneven token counts and FP8 rows take
   13-27% less time.
-- Return packets have one size. A copy engine can stop for good after a doorbell
-  that puts a small copy before a large one (one queue in millions of
-  doorbells); packets of one size, about 20 KB, ran without a stop, also with
-  a 4-byte copy behind every 8 of them (1.27 G doorbells). They also
-  leave earlier than large chunks, so less of the return is left when GEMM2
-  ends. A run's remainder goes as a full packet that ends at its last row.
+- Return packets have one size, about 20 KB, where a copy engine reaches the
+  link's rate; no doorbell puts a small copy before a large one. They leave
+  earlier than large chunks, so less of the return is left when GEMM2 ends. A
+  run's remainder goes as a full packet that ends at its last row.
 - Large calls on 4 ranks send the return over both SDMA engines of a link,
   which carry about 3% more than one: BF16 rows (twice the bytes) on V4.1
   Flash and MiniMax M3 from T 4096, FP8 rows on V4.1 Flash from T 8192. On 8
@@ -422,17 +419,12 @@ Why these choices (measured on MI355X):
   gain is the sums done while the rest lands. With FP8 rows the calls took
   0.2-2.5% less at T 1024-8192 on V4.1 Flash, 0-1.5% on V4 Pro and 0-1.9% on
   MiniMax M3, and about the same at T 513.
-- Part of an SDMA copy can land after copies posted behind it on the same
-  queue. A progress word right behind the rows it counts let a wrong token
-  through about once in 37 k calls of V4.1 Flash EP8 at T 2048 (256 bytes or
-  4 KB of the copy just ahead); a word one packet a queue short, 7 times in
-  1.43 M calls at T 513; 8 packets short, with a completion packet trusted
-  3 us after it was seen, once in 757 k. So a word counts only the rows 8
-  packets a queue ahead of it and carries the call number's low two bits (a
-  late word of the call before is not taken for this call's), and the sums
-  stop at the completion packets, leaving the rows no word covers to the
-  reduce after the flags: no wrong token in 3.05 M calls at T 513, 562 k at
-  T 1024 and 394 k at T 2048, each call checked.
+- A copy that has landed says nothing certain about the last writes of the
+  copies just ahead of it on its queue. So a progress word counts only the
+  rows 8 packets a queue ahead of it and carries the call number's low two
+  bits (a late word of the call before is not taken for this call's). The
+  sums stop at the completion packets and leave the rows no word covers to
+  the reduce after the flags.
 
 Small path: a third window. Each rank runs the kernel of its own `T`'s nearest
 token bucket (1, 4, 8, ..., 256, and 512 at capacity 512, plus a few

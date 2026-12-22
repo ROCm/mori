@@ -1334,7 +1334,7 @@ def main():
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
             import aiter_arm  # noqa: E402
 
-            # --aiter-routes (or env AITER_ARM_ROUTES) "auto,small,...": one aiter arm per route and m_max;
+            # --aiter-routes (or env AITER_ARM_ROUTES) "auto~bf16@1024,...": one aiter arm per route and m_max;
             # "route:N" skips that route on instances with m_max > N
             spec = args.aiter_routes or os.environ.get("AITER_ARM_ROUTES", "")
             routes = [r for r in spec.split(",") if r] or [None]
