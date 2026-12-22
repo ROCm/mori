@@ -28,7 +28,7 @@ layers through one instance with ``out=``, the SDMA self-test, and what the cons
 refuses. MiniMax M3's small path (``small=``, ``max_tokens=``), alone and mixed with the big
 one on an instance; skipped where the path is off. DeepSeek V4.1 Flash with its 384 experts: 96 a rank
 on 4 ranks through every big-path case, and its small path at EP4 and EP8. Kimi K3's routed experts (112 a
-rank, top-16, ``act="situv2"``) on the big path.
+rank, top-16, ``act="situv2"``) on both paths.
 """
 
 from __future__ import annotations
@@ -275,6 +275,19 @@ def test_small_path_m3():
         assert not bad, (key, bad)
 
 
+@requires_world
+def test_small_path_kimi_k3():
+    """Kimi K3 (896 experts, top-16, a token row of three and a half 1024-value chunks) on an m_max 256 instance (the
+    small path, automatic) through ``test_small_path_m3``'s cases, both ``comb_rows`` (BF16 rows either way).
+    """
+    for rows in ("bf16", "fp8"):
+        recs = _run_cases("--case", "small", "--net", "k3", "--comb-rows", rows)
+        assert all(c == 256 for c in _small_ran(recs)), recs["path"]
+        for key in ("correct", "uneven", "skew", "routes", "layers", "stress"):
+            bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
+            assert not bad, (rows, key, bad)
+
+
 @_gpus(4)
 def test_small_path_m3_ep4():
     """The small path's EP4 layout (4 ranks x 32 experts, its own tables): ``test_small_path_m3``'s
@@ -323,6 +336,7 @@ def test_small_path_v4_flash_fp8_rows(world, rows):
     "world,net",
     [
         pytest.param(8, "m3", marks=_gpus(8)),
+        pytest.param(8, "k3", marks=_gpus(8)),
         pytest.param(4, "m3", marks=_gpus(4)),
         pytest.param(4, "v4flash", marks=_gpus(4)),
     ],
@@ -331,8 +345,8 @@ def test_small_and_big_calls_on_one_instance(world, net):
     """m_max 4096 with ``small=512``: small and big calls back to back on one instance, the
     path picked by ``max_tokens=``, a late rank, then one graph holding a small and a big call,
     captured after ``warmup()`` with no earlier call, into ``out`` buffers allocated inside the
-    capture; plus what a call and the constructor refuse. M3 on 8 ranks and on 4 (EP4); V4.1 Flash on 4
-    (96 experts a rank on both paths)."""
+    capture; plus what a call and the constructor refuse. M3 on 8 ranks and on 4 (EP4); Kimi K3 on 8; V4.1 Flash
+    on 4 (96 experts a rank on both paths)."""
     recs = _run_cases("--case", "mixed", "--net", net, world=world)
     assert all(c == 512 for c in _small_ran(recs)), recs["path"]
     for key in ("mixed", "mixed_graph"):
@@ -379,7 +393,7 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
             "situ_with_limit",
             "situ_betas_for_silu",
             "k3_ep4",
-            "k3_small",
+            "k3_small_wrong_act",
             "k3_shared",
             "from_aiter_bad_shape",
             "experts_over_128_per_rank",
@@ -393,7 +407,7 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
         assert r["weights_not_preshuffled_type"].startswith("rejected: TypeError"), r
         assert r["from_aiter_ok"] == "accepted", r
         assert r["experts_128_per_rank"] == "accepted", r
-        assert r["k3"] == "accepted", r
+        assert r["k3"] == r["k3_small"] == "accepted", r
         assert "outside the op" in r["k3_shared"], r
         assert r["small_coh_wide_fp8"] == "accepted", r
         for key in ("small_wrong_act", "small_shared_v4_pro"):

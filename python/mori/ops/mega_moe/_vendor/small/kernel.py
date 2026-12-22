@@ -273,17 +273,32 @@ def _e8m0_round_up(local_max, max_pos_inv_bits):
     return fx.min(fx.max(exp_field, 0), 0xFF).ir_value()
 
 
-def _row_loads(row_rsrc, lane, chunks):
-    """The bf16 row's loads of _quantize_row_mx (lane l: 16 B at c * 1024 + l * 16 values, two halves)."""
+def _row_chunks(fz_dim):
+    """(1024-value chunks of a row, the last one's lanes: 64, or 32 where the row ends with half a chunk)."""
+    assert fz_dim % 512 == 0, "rows must be whole or half 1024-value wave chunks"
+    return ceildiv(fz_dim, 1024), 64 if fz_dim % 1024 == 0 else 32
+
+
+def _row_loads(row_rsrc, lane, fz_dim):
+    """The bf16 row's loads of _quantize_row_mx (lane l: 16 B at c * 1024 + l * 16 values, two halves); mori: past the
+    row in a half last chunk, lane l - 32's."""
+    chunks, tail = _row_chunks(fz_dim)
     return [
-        load_at(row_rsrc, lane * fx.Int32(8) + fx.Int32(c * 512 + h * 4), fx.Int32, 4)
+        load_at(
+            row_rsrc,
+            (lane & fx.Int32(31) if tail < 64 and c == chunks - 1 else lane)
+            * fx.Int32(8)
+            + fx.Int32(c * 512 + h * 4),
+            fx.Int32,
+            4,
+        )
         for c in range(chunks)
         for h in range(2)
     ]
 
 
 def _quantize_row_mx(
-    row_rsrc, lane, chunks, fz_scale_n_i32, fp4=False, raw=None, chunk_ids=None
+    row_rsrc, lane, fz_dim, fz_scale_n_i32, fp4=False, raw=None, chunk_ids=None
 ):
     """Quantize one bf16 row per wave to MXFP8 (MXFP4 with ``fp4``) in the fixed-slot payload layout.
 
@@ -291,12 +306,12 @@ def _quantize_row_mx(
     scale group is a lane pair. Lane w < fz_scale_n_i32 returns packed scale word w (groups 4w..4w+3), matching the
     [token, n/32] u8 scales. Matches quant.per_1x32_mx_quant for finite inputs.
     """
-    assert fz_scale_n_i32 * 4 == chunks * 32, "1x32 scales must cover the row"
+    assert fz_scale_n_i32 * 4 * 32 == fz_dim, "1x32 scales must cover the row"
     # chunk_ids (mori prod_early bit 4): raw holds these chunks of the row (two loads each), not chunks 0..n-1.
     # mori: 1/max_pos bits of FP4_E2M1 / FP8_E4M3 (aiter quant_utils._DTYPE_CFG).
     max_pos_inv_bits = 0x3E2AAAAB if fp4 else 0x3B124925
     if const_expr(raw is None):
-        raw = _row_loads(row_rsrc, lane, chunks)
+        raw = _row_loads(row_rsrc, lane, fz_dim)
     row_values = []
     e8m0_chunks = []
     for c in range_constexpr(len(raw) // 2):
@@ -451,24 +466,31 @@ def prefetch_direct_fixed_slot_token(
     if const_expr(qsplit_waves):
         # prod_early bit 4: wave w loads and quantizes chunks w, w + num_waves, ... of the row (a clamped duplicate
         # where past the row) and sends them to every destination.
-        n_chunks = fz_dim // 1024
-        chunk_ids, chunk_ok = [], []
+        n_chunks, tail = _row_chunks(fz_dim)
+        chunk_ids, chunk_ok, chunk_lane = [], [], []
         for i in range_constexpr(ceildiv(n_chunks, qsplit_waves)):
             cid = warp + fx.Int32(i * qsplit_waves)
             ok = cid < fx.Int32(n_chunks)
-            chunk_ok.append(ok)
             chunk_ids.append(ok.select(cid, warp))
+            ln = lane
+            if const_expr(tail < 64):
+                # a half last chunk: lanes 32.. repeat lanes 0..31's loads and store nothing
+                half = cid == fx.Int32(n_chunks - 1)
+                ok = ok & (~half | (lane < fx.Int32(tail)))
+                ln = half.select(lane & fx.Int32(tail - 1), lane)
+            chunk_ok.append(ok)
+            chunk_lane.append(ln)
         row_rsrc = AddrBuffer(
             addr_in_tok + fx.Int64(source_token) * fx.Int64(2 * fz_dim)
         )
         raw = [
             load_at(
                 row_rsrc,
-                lane * fx.Int32(8) + cid * fx.Int32(512) + fx.Int32(h * 4),
+                ln * fx.Int32(8) + cid * fx.Int32(512) + fx.Int32(h * 4),
                 fx.Int32,
                 4,
             )
-            for cid in chunk_ids
+            for cid, ln in zip(chunk_ids, chunk_lane)
             for h in range(2)
         ]
         token_regions = (dp(DispatchSlot.TOKEN_ROWS), dp(DispatchSlot.TOKEN_SCALES))
@@ -477,7 +499,7 @@ def prefetch_direct_fixed_slot_token(
         row_rsrc = AddrBuffer(
             addr_in_tok + fx.Int64(source_token) * fx.Int64(2 * fz_dim)
         )
-        raw = _row_loads(row_rsrc, lane, fz_dim // 1024)
+        raw = _row_loads(row_rsrc, lane, fz_dim)
         token_regions = (dp(DispatchSlot.TOKEN_ROWS), dp(DispatchSlot.TOKEN_SCALES))
     route = source_token * fx.Int32(fz_k) + (lane < fx.Int32(fz_k)).select(
         lane, fx.Int32(0)
@@ -518,7 +540,6 @@ def prefetch_direct_fixed_slot_token(
         # Raw v_readlane (scalar result), as _readlane_i64.
         dj = fx.Int32(fx.rocdl.readlane(T.i32, lane_destination, j))
         send = send & ~((fx.Int32(j) < lane) & (dj == destination))
-    assert fz_dim % 1024 == 0, "rows must be whole 1024-value wave chunks"
     if const_expr(not uniform_tok and not qsplit_waves):
         row_rsrc = AddrBuffer(
             addr_in_tok + fx.Int64(source_token) * fx.Int64(2 * fz_dim)
@@ -526,7 +547,7 @@ def prefetch_direct_fixed_slot_token(
     row_values, scale = _quantize_row_mx(
         row_rsrc,
         lane,
-        fz_dim // 1024,
+        fz_dim,
         fz_scale_n_i32,
         fz_fp4,
         raw=raw,
@@ -606,8 +627,14 @@ def _send_token_rows(rpf, source_token, lane, spread, warp_u, *, num_waves, fz_k
                     fx.Int32, unit_elems=lane_i32)
                 for i in range_constexpr(n_rows):
                     if const_expr(phase == 0 or (i < fs) == (phase == 1)):
-                        buf_copy_store(destination_row, lane + fx.Int32(i * 64), rpf["row_values"][i], fx.Int32,
-                            unit_elems=lane_i32, cache_modifier=store_cm)
+                        if const_expr(i == n_rows - 1 and fz_nbytes % (256 * lane_i32) != 0):
+                            # half a chunk at the row's end (mori)
+                            if lane < fx.Int32(32):
+                                buf_copy_store(destination_row, lane + fx.Int32(i * 64), rpf["row_values"][i], fx.Int32,
+                                    unit_elems=lane_i32, cache_modifier=store_cm)
+                        else:
+                            buf_copy_store(destination_row, lane + fx.Int32(i * 64), rpf["row_values"][i], fx.Int32,
+                                unit_elems=lane_i32, cache_modifier=store_cm)
                 if const_expr(fz_enable_scales and phase != 2):
                     if lane < fx.Int32(fz_scale_n_i32):
                         if const_expr(store_cm):
@@ -1404,9 +1431,9 @@ def _use_direct_fixed_slot(npes, experts_per_rank, max_tokens_per_rank, cap, til
         return False
     required_cap = ((npes * max_tokens_per_rank + tile_m - 1) // tile_m) * tile_m
     # 384 + R (0 <= R <= 64) experts over EP8 / EP4 / EP2, plus the MiniMax M3 layouts (EP8 / 16 experts, EP4 / 32
-    # experts).
+    # experts) and Kimi K3's (EP8 / 112 experts, mori).
     family = npes in (8, 4, 2) and 0 <= npes * experts_per_rank - 384 <= 64
-    return (family or (npes, experts_per_rank) in ((8, 16), (4, 32))) and cap == required_cap
+    return (family or (npes, experts_per_rank) in ((8, 16), (4, 32), (8, 112))) and cap == required_cap
 
 
 # fmt: off
@@ -1431,6 +1458,7 @@ def compile_mega_moe_stage1(
     pair_plan: int = 0, plan_fast: int = 0, prod_lean: bool = False, comb_lean: bool = False, prod_ptr: tuple = (),
     prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w1_touch: int = 0, w2s_touch: int = 0, pg_touch: int = 0, sh_wcm: int = 0,
     g_deal: int = 0, g1_hand: int = 0, front_split: int = 0, sh_rec: bool = False, sh_xq_fix: bool = False,
+    situ_betas: tuple = (),
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch != "gfx950":
@@ -1537,7 +1565,7 @@ def compile_mega_moe_stage1(
     win_cm = _SC0_SC1_CACHE if coh else 0
     NUM_WAVES = int(num_waves)
     assert NUM_WAVES > 1, "planner needs one communication wave and at least one grouping wave"
-    assert not PROD_EARLY & 4 or model_dim // 1024 >= NUM_WAVES, "prod_early bit 4: a 1024-value chunk per wave"
+    assert not PROD_EARLY & 4 or ceildiv(model_dim, 1024) >= NUM_WAVES, "prod_early bit 4: a 1024-value chunk per wave"
     assert 1 <= waves_per_eu_hint <= 4
     # The ring GEMM cores: 32- or 64-row m-tiles, each wave 64 GEMM1 columns (32 intermediate) and 64 GEMM2 columns.
     # A 64-row m-tile of at most 32 rows runs the half-height bodies.
@@ -1611,8 +1639,8 @@ def compile_mega_moe_stage1(
     assert fz_cap % fz_tile_m == 0, f"fuse_cap({fz_cap}) % tile_m({fz_tile_m}) != 0"
     if not _use_direct_fixed_slot(fz_npes, fz_epr, fz_mtpr, fz_cap, fz_tile_m):
         raise ValueError(
-            "small-input stage1 needs an EP8 / EP4 / EP2 fixed-slot layout of 384 + R experts, the EP8 / 16-expert "
-            "or the EP4 / 32-expert one"
+            "small-input stage1 needs an EP8 / EP4 / EP2 fixed-slot layout of 384 + R experts, the EP8 / 16-expert, "
+            "the EP4 / 32-expert or the EP8 / 112-expert one"
         )
     fz_total_experts = fz_npes * fz_epr
     # local_counts: see emit_direct_fixed_slot_payload's send_cnt. An expert's slots are then grouped by source rank.
@@ -1836,6 +1864,7 @@ def compile_mega_moe_stage1(
     kernel_name = (
         f"mori_small{SMALL_VER}_megamoe_small_stage1_bm{sort_block_m}_w{NUM_WAVES}_gm{grid_mult}_dcu{dispatch_blocks}_wpe{waves_per_eu_hint}"
         f"_bnt{b_cache_modifier}{swiglu_suffix}{'' if act == 'silu' else '_' + act}"
+        f"{''.join(f'_{round(v * 1000)}' for v in situ_betas)}"
         f"_fused{'_'.join(str(v) for v in fused)}"
         f"{f'_g2l{g2_epi_lean}' if g2_epi_lean else ''}"
         f"{'_hu' if head_uniform else ''}{f'_dn{direct_done}' if direct_done else ''}"
@@ -2218,22 +2247,22 @@ def compile_mega_moe_stage1(
 
         ring_g1 = {cm: make_ring_gemm1(gate_step=FS_GATE_STEP, a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=sort_block_m, pf=ring_pf1, nbuf=ring_nb1, w_cm=cm, swiglu_limit=swiglu_limit,
-            act=act, tight=G1_TIGHT, swiglu_alpha=swiglu_alpha, **_g1_cm(cm))
+            act=act, tight=G1_TIGHT, swiglu_alpha=swiglu_alpha, situ_betas=situ_betas, **_g1_cm(cm))
             for cm in {b_cache_modifier, 0}}
         # An m-tile of at most half the rows is its expert's only one: its half-height bodies stream the weights.
         ring_g1_half = make_ring_gemm1(gate_step=FS_GATE_STEP, a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=half_rows, pf=ring_pf1, nbuf=ring_nb1, w_cm=b_cache_modifier,
             swiglu_limit=swiglu_limit, act=act, tile_rows=sort_block_m, tight=G1_TIGHT, swiglu_alpha=swiglu_alpha,
-            **_g1_cm(b_cache_modifier)) if half_rows else None
+            situ_betas=situ_betas, **_g1_cm(b_cache_modifier)) if half_rows else None
         ring_g1_sk = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=sort_block_m, pf=ring_pf1, nbuf=ring_nb1, w_cm=b_cache_modifier,
             swiglu_limit=swiglu_limit, act=act, tight=G1_TIGHT, swiglu_alpha=swiglu_alpha, k_split=G1_SK,
-            **_g1_cm(b_cache_modifier)) if G1_SK else None
+            situ_betas=situ_betas, **_g1_cm(b_cache_modifier)) if G1_SK else None
         # pair_plan: the pair body streams W1 as the single bodies do (bit 4: through the cache).
         pair_cm = b_cache_modifier if PAIR_PLAN and not PAIR_PLAN & 4 else 0
         ring_g1_pair = make_ring_gemm1(gate_step=FS_GATE_STEP, a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=2 * sort_block_m, pf=ring_pfp, nbuf=ring_nbp, w_cm=pair_cm, swiglu_limit=swiglu_limit,
-            act=act, tile_rows=sort_block_m, tight=G1_TIGHT, swiglu_alpha=swiglu_alpha,
+            act=act, tile_rows=sort_block_m, tight=G1_TIGHT, swiglu_alpha=swiglu_alpha, situ_betas=situ_betas,
             **_g1_cm(pair_cm), **({"w_gap": PAIR_WGAP} if PAIR_WGAP else {}),
             **({"a_ahead": True} if PAIR_PLAN & 64 else {})) if G1_PAIR or PAIR_PLAN else None
         ring_g2_start, ring_g2_run = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sort_block_m,

@@ -61,7 +61,9 @@ V4P8, V41F8, V41F4, V4P4 = (
 )
 M3_LAYOUTS = [(W, E, H, NI, K), EP4]
 DSV4 = [V4P8, V41F8, V41F4, V4P4]
-LAYOUTS = M3_LAYOUTS + DSV4
+#: Kimi K3 at EP8 (routed experts only, no aiter rows)
+K3 = (8, 112, 3584, 3072, 16)
+LAYOUTS = M3_LAYOUTS + DSV4 + [K3]
 #: aiter's u32 bound on the token-row regions (mega_moe_small_m.py _TOKEN_REGION_END)
 _TOKEN_REGION_END = (1 << 31) - (1 << 16)
 
@@ -106,6 +108,7 @@ def test_layout_sizes(cap, layout):
         V41F8: (31.8, 63.6),
         V41F4: (21.7, 43.3),
         V4P4: (29.7, 59.4),
+        K3: (38.7, 77.5),
     }[layout][cap // 512]
     assert abs(lay["total"] / 2**20 - want) < 0.1, lay["total"] / 2**20
     # aiter's u32 offsets from the row / scale bases; 16 B aligned rows
@@ -288,16 +291,44 @@ def test_cap_rule_values():
             with pytest.raises(ValueError):
                 rule(256, m_max=256, **{**v4, **bad})
         assert wcap(None, m_max=512, world=dw, epr=de, hidden=dh, topk=dk) == 512
+    # Kimi K3: auto takes situv2, which has no limit; EP4 (224 experts a rank) is no small-path shape
+    k3 = {
+        **m3,
+        **dict(zip(("world", "epr", "hidden", "inter", "topk"), K3)),
+        "act": "situv2",
+        "swiglu_limit": 0.0,
+    }
+    assert [rule(None, m_max=m, **k3) for m in (1, 256, 512, 1024)] == [
+        256,
+        256,
+        512,
+        0,
+    ]
+    assert rule(512, m_max=16384, **k3) == 512
+    assert rule(None, m_max=256, **{**k3, "act": "silu"}) == 0
+    for bad in (
+        dict(act="swigluoai"),
+        dict(world=4, epr=224),
+        dict(topk=8),
+        dict(uncached=False),
+    ):
+        with pytest.raises(ValueError):
+            rule(256, m_max=256, **{**k3, **bad})
+    assert (
+        wcap(None, m_max=512, world=K3[0], epr=K3[1], hidden=K3[2], topk=K3[4]) == 512
+    )
 
 
 def test_layouts_agree():
     assert tuple(S.LAYOUTS) == tuple(C.LAYOUTS) == tuple(map(tuple, LAYOUTS))
     assert S.LAYOUT == C.LAYOUT == LAYOUTS[0] and C.LAYOUT_EP4 == EP4
     assert (C.LAYOUT_V4P8, C.LAYOUT_V41F8, C.LAYOUT_V41F4, C.LAYOUT_V4P4) == tuple(DSV4)
+    assert C.LAYOUT_K3 == K3
     # small.py's copy of the activations (it imports no config)
     assert S.LAYOUT_ACT == C.LAYOUT_ACT
     assert {S.LAYOUT_ACT[lay] for lay in M3_LAYOUTS} == {"swigluoai"}
     assert {S.LAYOUT_ACT[lay] for lay in DSV4} == {"silu"}
+    assert S.LAYOUT_ACT[K3] == "situv2"
     # EP8's table is the default of every entry point
     assert C.buckets(512) == C.buckets(512, LAYOUTS[0])
     assert C.kernel_kwargs(
@@ -336,7 +367,35 @@ def test_no_env_switches():
         assert not _SWITCH.findall(src), (rel, sorted(set(_SWITCH.findall(src))))
 
 
-@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("cap", [256, 512])
+def test_k3_rows(cap):
+    # Kimi K3: mori's own rows: its shape, BF16 rows on every rank, no per-token done counts (top-16), one protocol
+    W, E, H, NI, K = K3
+    rows = C.TABLES[K3][1][cap]
+    assert C.buckets(cap, K3) == tuple(
+        b for b in (1, 4, 8, 16, 32, 64, 128, 256, 512) if b <= cap
+    )
+    for b in C.buckets(cap, K3):
+        kw = C.kernel_kwargs(cap, b, swiglu_limit=0.0, act="situv2", layout=K3)
+        assert (
+            kw["model_dim"],
+            kw["inter_dim"],
+            kw["experts_per_rank"],
+            kw["fuse_npes"],
+            kw["fuse_topk"],
+        ) == (H, NI, E, W, K)
+        assert (kw["fuse_mtpr"], kw["fuse_cap"], kw["fuse_scale_dim"]) == (
+            cap,
+            W * cap,
+            H // 32,
+        )
+        assert kw["bf16_rows_always"] and not kw["tok_done"] and kw["tok_counters"]
+        # plan_fast bit 1 holds at most 64 experts a rank
+        assert not kw["plan_fast"] & 1
+    assert len({C.protocol(kw) for kw in rows.values()}) == 1
+
+
+@pytest.mark.parametrize("layout", LAYOUTS[:-1])
 @pytest.mark.parametrize("cap", [256, 512])
 def test_bucket_table(cap, layout):
     W, E, H, NI, K = layout
@@ -481,7 +540,7 @@ def test_dsv4_rows():
     assert not any(C.SH_AITER_ROWS[lay] for lay in (V4P8, V41F4, V4P4))
 
 
-@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("layout", LAYOUTS[:-1])
 @pytest.mark.parametrize("cap", [256, 512])
 def test_overrides(cap, layout):
     # mori's overrides on top of aiter's table
@@ -609,6 +668,7 @@ def test_default_coh():
         V41F8: (1, 1),
         V41F4: (1, 1),
         V4P4: (1, 1),
+        K3: (1, 1),
     }
     for layout, (c256, c512) in want.items():
         assert (C.default_coh(256, layout), C.default_coh(512, layout)) == (c256, c512)
@@ -626,7 +686,7 @@ def test_default_coh():
         (V4P8, 512),
         (V41F8, 512),
     }
-    assert set(C.COH) == set(M3_LAYOUTS) | set(C.COH_DSV4)
+    assert set(C.COH) == set(M3_LAYOUTS) | set(C.COH_DSV4) | {K3}
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
@@ -720,7 +780,7 @@ def test_nearest_bucket():
 
 def test_shared_format():
     # the shared expert's dense format: M3 1x32, V4.1 Flash 32x32 blocks, V4 Pro 128x128 blocks + group-128 quants
-    assert set(C.SH_FORMAT) == set(LAYOUTS)
+    assert set(C.SH_FORMAT) == set(LAYOUTS) - {K3}
     assert all(C.SH_FORMAT[lay] == ("1x32", 32) for lay in M3_LAYOUTS)
     assert C.SH_FORMAT[V41F8] == C.SH_FORMAT[V41F4] == ("32x32", 32)
     assert C.SH_FORMAT[V4P8] == C.SH_FORMAT[V4P4] == ("128x128", 128)
@@ -743,7 +803,7 @@ def _shared_bucket(cap, b, layout):
     return C.fit_shared(kw)
 
 
-@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("layout", LAYOUTS[:-1])
 @pytest.mark.parametrize("cap", [256, 512])
 def test_shared_rows(cap, layout):
     # every shared bucket can take the shared units: none of the keys the kernel refuses next to them, no producers

@@ -181,6 +181,7 @@ _SMALL_TO: dict[tuple, int] = {
     (False, 4, 96, 7168, 3072, 6): 384,
     (False, 4, 96, 5120, 2304, 6): 400,  # V4.1 Flash EP4
     (False, 4, 32, 6144, 3072, 4): 288,  # MiniMax M3 EP4
+    (False, 8, 112, 3584, 3072, 16): 448,  # Kimi K3 EP8
 }
 #: 128-row GEMM1 tiles published at once (fixed-cost bit 128, with ``epi_t0``) in calls of these tokens (inclusive
 #: ranges), by (bf16 rows, ranks, experts a rank, hidden, inter, topk)

@@ -778,13 +778,17 @@ def case_reject(comm, world):
         out["small_wrong_act"] = _outcome(lambda: MegaMoeOp(comm, **flash).close())
         psh = dict(pro, m_max=512, small=512, shared_inter=3072, **oai)
         out["small_shared_v4_pro"] = _outcome(lambda: MegaMoeOp(comm, **psh).close())
-        # Kimi K3: routed experts at EP8 on the big path; not 224 experts a rank (EP4), nor its shared expert
+        # Kimi K3: routed experts at EP8, both paths; not 224 experts a rank (EP4), nor its shared expert, nor another
+        # activation on the small path
         k3 = {k: NET_K3[k] for k in ("experts", "topk", "hidden", "inter", "act")}
         k3.update(m_max=256, situ_beta=4.0, situ_linear_beta=25.0)
         for name, kw in {
             "k3": {},
             "k3_ep4": dict(experts=224 * world),
             "k3_small": dict(small=256),
+            "k3_small_wrong_act": dict(
+                small=256, situ_beta=None, situ_linear_beta=None, **oai
+            ),
             "k3_shared": dict(shared_inter=3072),
         }.items():
             out[name] = _outcome(lambda: MegaMoeOp(comm, **{**k3, **kw}).close())

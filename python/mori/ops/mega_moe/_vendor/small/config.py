@@ -25,7 +25,7 @@
 # (_fused_config + _tune_m31_ep4_small at (8, 16, 6144, 3072), a8w4) through mega_moe_small_m.py's _launcher and
 # _kernel_knobs, plus mori's per-layout OVERRIDES.
 """compile_mega_moe_stage1 kwargs of the small-input kernel per (layout, capacity, token bucket): MiniMax M3 EP8 /
-EP4, DeepSeek V4 Pro / V4.1 Flash EP8 / EP4."""
+EP4, DeepSeek V4 Pro / V4.1 Flash EP8 / EP4, Kimi K3 EP8."""
 
 from bisect import bisect_left
 
@@ -4917,6 +4917,80 @@ for _rows, _bs in (
 ):
     for _b in _bs:
         _rows[_b] = {**_rows[_b], "w2s_touch": 3}
+#: Kimi K3 EP8 (mori: aiter has no small-input rows for it): one row for every bucket, with BF16 rows on every rank
+LAYOUT_K3 = (8, 112, 3584, 3072, 16)
+PROTOCOL_K3 = {256: (True, True, 4, False), 512: (True, True, 4, False)}
+_K3_ROW = dict(
+    model_dim=3584,
+    inter_dim=3072,
+    experts_per_rank=112,
+    fuse_npes=8,
+    fuse_topk=16,
+    fuse_scale_dim=112,
+    num_cu=256,
+    tile_n=256,
+    num_waves=4,
+    b_nt=3,
+    swiglu_limit=0.0,
+    a_dtype="fp8",
+    act="situv2",
+    g2_early=(0, 0),
+    head_uniform=False,
+    g2_epi_lean=0,
+    direct_done=8,
+    tok_done=False,
+    tok_counters=True,
+    bf16_head_tokens=4,
+    stream_w=False,
+    n_major=0,
+    comb_fp8_flat=False,
+    local_counts=False,
+    g1_pair=False,
+    g2_wide_fp8=False,
+    n_major_halves=False,
+    comb_hot_reducers=0,
+    bf16_rows_always=True,
+    plan_fast=2,
+    prod_lean=True,
+    comb_lean=3,
+    comb_flag_first=True,
+    prod_ptr=True,
+)
+#: and what differs per bucket (an expert averages a seventh of the rank's tokens in rows):
+#: - two CTAs a CU; the producers send before the entry state's loads, a wave a chunk of the row (from bucket 256 a token);
+_K3_GRID = dict(grid_mult=2, waves_per_eu_hint=2, num_dispatch_cu=224, prod_early=7)
+_K3_G2 = dict(w2s_touch=2, g2_steal=True)
+#: - buckets 1 / 4: two W2 steps in flight, the entry pointers in SGPRs;
+#: - buckets 8-256: the producers touch the W2 scales after their sends, a GEMM2 CTA out of units takes another slice's;
+#: - bucket 256 streams W1 whatever the rank's rows; bucket 512 pairs an expert's two m-tiles (W1 read once)
+_K3_BUCKETS = {
+    1: {
+        **_K3_GRID,
+        "num_dispatch_cu": 128,
+        "sort_block_m": 32,
+        "g2_pf": 2,
+        "head_uniform": True,
+    },
+    4: {**_K3_GRID, "sort_block_m": 32, "g2_pf": 2, "head_uniform": True},
+    **{b: {**_K3_GRID, **_K3_G2, "sort_block_m": 32} for b in (8, 16, 32, 64)},
+    128: {**_K3_GRID, **_K3_G2, "sort_block_m": 64},
+    256: {**_K3_GRID, **_K3_G2, "sort_block_m": 64, "prod_early": 3, "stream_w": True},
+    512: {**_K3_GRID, "sort_block_m": 64, "prod_early": 3, "pair_plan": 241},
+}
+KERNEL_KWARGS_K3 = {
+    cap: {
+        b: {
+            **_K3_ROW,
+            "fuse_cap": 8 * cap,
+            "fuse_mtpr": cap,
+            "fused": (256, 256, 8 * cap, 256),
+            **row,
+        }
+        for b, row in _K3_BUCKETS.items()
+        if b <= cap
+    }
+    for cap in PROTOCOL_K3
+}
 #: {layout: (PROTOCOL, KERNEL_KWARGS, OVERRIDES)}
 TABLES = {
     LAYOUT: (PROTOCOL, KERNEL_KWARGS, OVERRIDES),
@@ -4925,6 +4999,7 @@ TABLES = {
     LAYOUT_V41F8: (PROTOCOL_V41F8, KERNEL_KWARGS_V41F8, OVERRIDES_V41F8),
     LAYOUT_V41F4: (PROTOCOL_V41F4, KERNEL_KWARGS_V41F4, OVERRIDES_V41F4),
     LAYOUT_V4P4: (PROTOCOL_V4P4, KERNEL_KWARGS_V4P4, OVERRIDES_V4P4),
+    LAYOUT_K3: (PROTOCOL_K3, KERNEL_KWARGS_K3, {}),
 }
 LAYOUTS = tuple(TABLES)
 #: each layout's activation (small.LAYOUT_ACT mirrors it): what auto (small=None) turns the path on for
@@ -4935,6 +5010,7 @@ LAYOUT_ACT = {
     LAYOUT_V41F8: "silu",
     LAYOUT_V41F4: "silu",
     LAYOUT_V4P4: "silu",
+    LAYOUT_K3: "situv2",
 }
 #: aiter's shared-mode keys per layout, {cap: {bucket: keys}}
 SH_AITER_ROWS = {
@@ -5022,8 +5098,8 @@ def coh0_kwargs(kw: dict) -> dict:
     return out
 
 
-#: the cache-scope level: 1 for the layouts whose OVERRIDES assume it (M3, COH_DSV4), else 0 (aiter's)
-COH = {LAYOUT: 1, LAYOUT_EP4: 1, **dict.fromkeys(COH_DSV4, 1)}
+#: the cache-scope level: 1 for the layouts whose rows assume it (M3, K3, COH_DSV4), else 0 (aiter's)
+COH = {LAYOUT: 1, LAYOUT_EP4: 1, LAYOUT_K3: 1, **dict.fromkeys(COH_DSV4, 1)}
 
 
 def wide_fp8(cap: int, layout: tuple = LAYOUT) -> bool:

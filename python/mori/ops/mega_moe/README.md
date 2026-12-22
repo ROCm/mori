@@ -18,8 +18,9 @@ MX fp8 itself (a8w4). A call runs on one of two paths, the same on every rank:
 - **Small path** (decode: `max_tokens` up to 256 or 512 a rank). aiter's
   MegaMoE small-input kernel, vendored under `_vendor/small/` with per-layout
   settings: quant, dispatch (CU stores into the peers' windows), GEMM1, GEMM2
-  and combine in one launch with no host work. Six layouts only (below). It
-  can also compute the layer's shared expert in the same launch.
+  and combine in one launch with no host work. The layouts below only. On all
+  of them but Kimi K3 it can also compute the layer's shared expert in the
+  same launch.
 
 The package does not depend on aiter, and all communication is cco. The aiter
 code it uses is copied into `_vendor/` and `_vendor/small/`, each file with
@@ -35,7 +36,7 @@ aiter's license notice and its source.
 | DeepSeek V4.1 Flash | 4 | 384 (96) | 5120, 2304, 6 | `silu`, limit 10 | yes | yes (FP8, 32x32 block scales), prefill too | 8192 (32768 with `comb_rows="fp8"`) |
 | DeepSeek V4 Pro | 8 | 384 (48) | 7168, 3072, 6 | `silu`, limit 10 | yes | yes (FP8, 128x128 block scales), prefill too | 8192 |
 | DeepSeek V4 Pro | 4 | 384 (96) | 7168, 3072, 6 | `silu`, limit 10 | yes | yes (FP8, 128x128 block scales), prefill too | 8192 (16384 with `comb_rows="fp8"`) |
-| Kimi K3 (routed experts) | 8 | 896 (112) | 3584 (latent), 3072, 16 | `situv2`, betas 4 and 25 | big path | no | 4096 |
+| Kimi K3 (routed experts) | 8 | 896 (112) | 3584 (latent), 3072, 16 | `situv2`, betas 4 and 25 | yes | no | 4096 |
 
 - Prefill: every layout above but Kimi K3 computes the shared expert in the
   big-path launch too (`shared_inter=`).
@@ -135,9 +136,9 @@ arguments on every rank (ranks that differ in `small`, `comb_rows`,
 A supported instance for the small path: gfx950 with 256 CUs, a layout from
 the table, and uncached cco windows (`mori.cco.window_uncached()`: the default
 on a HIP runtime that honours uncached VMM, 7.14 or later, unless
-`CCO_UNCACHED_WINDOW=0`). `small=None` also needs the layout's activation and
-a `swiglu_limit`. An explicit `small=` accepts the layout's activation or
-`"silu"`.
+`CCO_UNCACHED_WINDOW=0`). `small=None` also needs the layout's activation and,
+except for `"situv2"`, a `swiglu_limit`. An explicit `small=` accepts the
+layout's activation or `"silu"`.
 
 ### Calls
 
@@ -294,7 +295,7 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
 - Big path, `act="silu"`: GEMM1's SiLU is `g * v_rcp_f32(1 + exp2(-g log2 e))`
   (1 ulp) in place of the IEEE division, so some fp8 roundings differ from
   aiter's. The small path keeps aiter's activation, and `situv2` is aiter's on
-  the big path too.
+  both paths.
 - `comb_rows="bf16"` (default): each row returns as
   `bf16(f32(row) * f32(weight))`, as aiter's `combine_wire="bf16"`.
 - Merged rows: with BF16 rows on DeepSeek V4.1 Flash, V4 Pro and MiniMax M3,
@@ -306,9 +307,9 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
   order), which do not return. A token with a repeated expert id merges
   nothing.
 - `comb_rows="fp8"`: big-path rows return as 1x32 MX fp8, half the bytes (at
-  EP4 a pass holds twice the tokens). On the small path MiniMax M3 still
-  returns bf16 rows; on DeepSeek V4 a rank whose experts get many routed rows
-  in a call sends fp8 rows, by the rule of aiter's small route.
+  EP4 a pass holds twice the tokens). On the small path MiniMax M3 and Kimi
+  K3 still return bf16 rows; on DeepSeek V4 a rank whose experts get many
+  routed rows in a call sends fp8 rows, by the rule of aiter's small route.
 
 ## How it works
 
@@ -451,9 +452,9 @@ pytest tests/python/cco/test_mega_moe_shared.py         # 8 and 4 GPUs; needs Tr
   late ranks and uneven counts, hot routes, `-1` ids, empty ranks, the
   CU-store fallback, two layers with `out=`, calls past one pass, 2 / 4 / 8
   ranks, all activations and both `comb_rows`, the small path (MiniMax M3,
-  DeepSeek V4.1 Flash; EP8 and EP4), small and big calls on one instance, Kimi
-  K3's 896 experts with ranks at very different token counts, and what the
-  constructor refuses.
+  DeepSeek V4.1 Flash; EP8 and EP4; Kimi K3), small and big calls on one
+  instance, Kimi K3's 896 experts with ranks at very different token counts,
+  and what the constructor refuses.
 - `test_mega_moe_shared.py`: `shared_inter=` on all six layouts, bit for bit
   against the routed-only op plus ATOM's dense shared expert
   (`routed.add_(shared)`), eager and in graphs, with uneven, empty and late
@@ -503,7 +504,7 @@ Decode (small path), BF16 rows on both sides, mori / aiter over T = 1 to 512
 tokens a rank (`max_tokens` = T); aiter takes its fastest route at each T. With
 the fused shared expert, aiter runs its in-kernel shared expert (DeepSeek V4.1
 Flash) or its routed layer followed by the dense shared expert (DeepSeek V4
-Pro, MiniMax M3).
+Pro, MiniMax M3). For Kimi K3 its staged route is its only one.
 
 | Layout | Routed | Routed, cold | Fused shared expert | Fused, cold |
 |---|---|---|---|---|
@@ -513,6 +514,7 @@ Pro, MiniMax M3).
 | DeepSeek V4 Pro EP4 | 0.846-0.994 | 0.825-0.998 | 0.857-0.986 | 0.859-0.964 |
 | MiniMax M3 EP8 | 0.807-0.957 | 0.801-0.960 | 0.757-0.994 | 0.756-1.019 |
 | MiniMax M3 EP4 | 0.885-0.987 | 0.862-0.974 | 0.813-0.983 | 0.813-1.010 |
+| Kimi K3 EP8 | 0.324-0.599 | 0.337-0.615 | | |
 
 Prefill (big path, `m_max` 16384), mori / aiter per T. With FP8 rows
 (`comb_rows="fp8"`), aiter's routes are its large-input kernel (L; DeepSeek
@@ -563,18 +565,16 @@ rows and has SiLU only:
 | MiniMax M3 EP8 | 392 / 486 | 1020 / 1603 | 3546 / 5952 |
 | MiniMax M3 EP4 | 511 / 693 | 1266 / 2174 | 4858 / 8076 |
 
-Kimi K3 EP8 (routed experts) runs decode and prefill on the big path, up to
-T 512 on an instance of `m_max` 512 and above on one of 16384 (which takes 5 to
-8 % longer up to T 256 and no longer from T 384).
-aiter's staged route is its only one for this model at this commit. BF16 rows
-on both sides, aiter built for 256 and 512 tokens up to T 512 and for 1024 to
-16384 above:
+Kimi K3 EP8 (routed experts) in us: decode on the small path (`m_max` 512) up to
+T 512, prefill on the big path (`m_max` 16384) above. aiter's staged route is
+its only one for this model at this commit. BF16 rows on both sides, aiter
+built for 256 and 512 tokens up to T 512 and for 1024 to 16384 above:
 
 | T | 1 | 4 | 16 | 64 | 128 | 256 | 384 | 512 |
 |---|---|---|---|---|---|---|---|---|
-| mori us | 152 | 258 | 395 | 429 | 438 | 461 | 509 | 553 |
-| aiter us | 237 | 373 | 520 | 601 | 639 | 748 | 830 | 1035 |
-| mori / aiter | 0.64 | 0.69 | 0.76 | 0.71 | 0.69 | 0.62 | 0.61 | 0.53 |
+| mori us | 76 | 178 | 311 | 338 | 353 | 394 | 471 | 554 |
+| aiter us | 236 | 372 | 518 | 598 | 630 | 740 | 826 | 1017 |
+| mori / aiter | 0.32 | 0.48 | 0.60 | 0.56 | 0.56 | 0.53 | 0.57 | 0.54 |
 
 | T | 513 | 768 | 1024 | 2048 | 4096 | 8192 | 16384 |
 |---|---|---|---|---|---|---|---|
@@ -582,14 +582,7 @@ on both sides, aiter built for 256 and 512 tokens up to T 512 and for 1024 to
 | aiter us | 1032 | 1158 | 1465 | 2442 | 4064 | 7725 | 14437 |
 | mori / aiter | 0.54 | 0.55 | 0.57 | 0.54 | 0.56 | 0.58 | 0.63 |
 
-FP8 rows on both sides, aiter built for 1024 tokens up to T 512 (its staged
-route sends FP8 rows from there) and as above past it:
-
-| T | 1 | 4 | 16 | 64 | 128 | 256 | 384 | 512 |
-|---|---|---|---|---|---|---|---|---|
-| mori us | 161 | 267 | 399 | 435 | 445 | 459 | 493 | 527 |
-| aiter us | 248 | 385 | 531 | 611 | 654 | 766 | 875 | 1076 |
-| mori / aiter | 0.65 | 0.69 | 0.75 | 0.71 | 0.68 | 0.60 | 0.56 | 0.49 |
+Prefill with FP8 rows on both sides, aiter built as above:
 
 | T | 513 | 768 | 1024 | 2048 | 4096 | 8192 | 16384 |
 |---|---|---|---|---|---|---|---|

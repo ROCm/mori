@@ -270,6 +270,7 @@ def make_ring_gemm1(
     w_gap=0,
     a_ahead=None,
     gate_step=0,
+    situ_betas=(),
 ):
     """GEMM1 + ``act`` (gated_act_f32) + MXFP8 quant of one unit (``bm`` rows x ``tile_n // 2``
     intermediate columns), traced in the kernel by the returned ``tile``; its output
@@ -582,6 +583,7 @@ def make_ring_gemm1(
                                 swiglu_limit,
                                 afn=bool(tight & 1),
                                 alpha=swiglu_alpha,
+                                situ_betas=situ_betas,
                             )
                             for v in range(4)
                         ]

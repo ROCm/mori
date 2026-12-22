@@ -12,8 +12,9 @@ outputs. A call runs on one of two paths:
   return puts leave while GEMM2 still runs;
 - the **small path** (decode, up to 256 or 512 tokens a rank), aiter's
   MegaMoE small-input kernel with per-layout settings, for MiniMax M3,
-  DeepSeek V4.1 Flash and DeepSeek V4 Pro at EP8 and EP4. It can also compute
-  the layer's shared expert in the same launch, and so can the big path.
+  DeepSeek V4.1 Flash and DeepSeek V4 Pro at EP8 and EP4 and Kimi K3 at EP8.
+  Except on Kimi K3 it can also compute the layer's shared expert in the same
+  launch, and so can the big path.
 
 Unlike the GEMM + collective operators, this one quantises its own activations
 (a8w4: MX fp8 activations, MX fp4 weights). It takes a token count per call
@@ -155,7 +156,7 @@ MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max,
 | `situ_beta`, `situ_linear_beta` | `b` and `lb` of `"situv2"`, which needs both and takes no `swiglu_limit`: the model config's `activation_situ_beta` and `activation_situ_linear_beta` |
 | `swiglu_limit` | `None`: no clamp; `L > 0`: the clamp in section 1. Compiled into the kernels, so it belongs to the instance |
 | `send_slack` | big path: the return send buffer holds this many times `m_max * topk` rows; rows past it take a slower CU-store path |
-| `small` | the small path's capacity per rank. `None`: 256 / 512 when `m_max` <= 256 / 512 on a supported layout with its activation and a `swiglu_limit`, else off; `0`: off; `256` / `512`: on at any `m_max`, `ValueError` when unsupported |
+| `small` | the small path's capacity per rank. `None`: 256 / 512 when `m_max` <= 256 / 512 on a supported layout with its activation and a `swiglu_limit` (`"situv2"`: none), else off; `0`: off; `256` / `512`: on at any `m_max`, `ValueError` when unsupported |
 | `shared_inter` | `None`: routed experts only. `inter` (with `swiglu_limit > 0`): every call also computes the shared expert, on the six layouts of section 7 only; otherwise `ValueError` |
 | `comb_rows` | the expert rows on the way back: `"bf16"` (`None`, the default) or `"fp8"` |
 
@@ -253,8 +254,8 @@ The result is bf16 `[T, H]`.
 
 ## 7. Shapes and limits
 
-The small path and the fused shared expert serve six layouts; every other
-shape runs on the big path only:
+The small path serves these layouts, the fused shared expert all of them but
+Kimi K3; every other shape runs on the big path only:
 
 | Model | EP | `experts`, `topk`, `hidden`, `inter` | `act`, `swiglu_limit` | Small path | Fused shared expert | Tokens a rank per pass, bf16 / fp8 rows |
 |---|---|---|---|---|---|---|
@@ -264,7 +265,7 @@ shape runs on the big path only:
 | DeepSeek V4.1 Flash | 4 | 384, 6, 5120, 2304 | `"silu"`, 10.0 | yes | yes, 32x32 blocks, prefill too | 8192 / 32768 |
 | DeepSeek V4 Pro | 8 | 384, 6, 7168, 3072 | `"silu"`, 10.0 | yes | yes, 128x128 blocks, prefill too | 8192 / 8192 |
 | DeepSeek V4 Pro | 4 | 384, 6, 7168, 3072 | `"silu"`, 10.0 | yes | yes, 128x128 blocks, prefill too | 8192 / 16384 |
-| Kimi K3, routed experts | 8 | 896, 16, 3584, 3072 | `"situv2"` (betas 4 and 25), `None` | no | no | 4096 / 4096 |
+| Kimi K3, routed experts | 8 | 896, 16, 3584, 3072 | `"situv2"` (betas 4 and 25), `None` | yes | no | 4096 / 4096 |
 
 - Prefill: the six layouts compute the shared expert on the big path too.
 - Kimi K3: pass `x` after `routed_expert_down_proj` and apply the norm and the

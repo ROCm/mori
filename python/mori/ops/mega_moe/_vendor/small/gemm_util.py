@@ -33,6 +33,7 @@
 
 import flydsl.expr as fx
 from flydsl.expr import const_expr
+from ..act import situ_mul, tanh_via_sigmoid_f32
 from .act import sigmoid_f32, swiglu_mul_batch
 from .kernels_common import LOG2E
 
@@ -73,9 +74,20 @@ def silu_mul_f32(g, u, swiglu_limit=0.0, fast=False, afn=False):
     return _silu_f32(-(-g).maximumf(-limit), fast, afn) * fx.clampf(u, -limit, limit)
 
 
-def gated_act_f32(g, u, act, swiglu_limit=0.0, fast=False, afn=False, alpha=1.702):
-    """``act`` of gate g and up u: silu_mul_f32, or SwiGLU-OAI ("swigluoai": g clamped above and u to
-    +-swiglu_limit, then g * sigmoid(1.702 * g) * (u + 1))."""
+def gated_act_f32(
+    g, u, act, swiglu_limit=0.0, fast=False, afn=False, alpha=1.702, situ_betas=()
+):
+    """``act`` of gate g and up u: silu_mul_f32, SwiGLU-OAI ("swigluoai": g clamped above and u to
+    +-swiglu_limit, then g * sigmoid(1.702 * g) * (u + 1)), or mori "situv2" (``situ_betas``: the big path's
+    ``situ_mul``, unclamped)."""
+    if act == "situv2":
+        b, lb = situ_betas
+        return situ_mul(
+            g,
+            u,
+            *(fx.Float32(v) for v in (b, 1.0 / b, lb, 1.0 / lb)),
+            tanh=tanh_via_sigmoid_f32,
+        )
     if act == "swigluoai":
         return swiglu_mul_batch([g], [u], fx.Float32(-swiglu_limit), alpha)[0]
     assert act == "silu", f"unsupported gated act {act!r}"

@@ -37,7 +37,7 @@ import warnings
 #: (world, experts per rank, hidden, inter, topk) of MiniMax M3 at EP8
 LAYOUT = (8, 16, 6144, 3072, 4)
 #: the layouts the small path supports (config.TABLES): MiniMax M3, DeepSeek V4 Pro and DeepSeek V4.1 Flash at EP8
-#: and EP4 (routed experts only)
+#: and EP4, Kimi K3 at EP8 (routed experts only)
 LAYOUTS = (
     LAYOUT,
     (4, 32, 6144, 3072, 4),
@@ -45,9 +45,10 @@ LAYOUTS = (
     (8, 48, 5120, 2304, 6),
     (4, 96, 5120, 2304, 6),
     (4, 96, 7168, 3072, 6),
+    (8, 112, 3584, 3072, 16),
 )
 #: each layout's activation, the one auto turns the path on for (mirrors config.LAYOUT_ACT)
-LAYOUT_ACT = dict(zip(LAYOUTS, ("swigluoai",) * 2 + ("silu",) * 4))
+LAYOUT_ACT = dict(zip(LAYOUTS, ("swigluoai",) * 2 + ("silu",) * 4 + ("situv2",)))
 #: token capacities per rank (aiter's DEFAULT_SMALL_M_MTPRS)
 CAPS = (256, 512)
 _ALIGN = 256
@@ -231,9 +232,9 @@ def small_cap_rule(
     uncached,
 ) -> int:
     """The constructor's capacity: ``None`` (auto) = 256 / 512 for ``m_max`` <= 256 / 512 on a supported
-    instance with its layout's activation (:data:`LAYOUT_ACT`) and a ``swiglu_limit``, else 0; ``0`` = off;
-    ``256`` / ``512`` = explicit (ValueError when unsupported, or with an activation other than the layout's and
-    the kernel's own ``"silu"``).
+    instance with its layout's activation (:data:`LAYOUT_ACT`) and, but for ``"situv2"``, a ``swiglu_limit``, else 0;
+    ``0`` = off; ``256`` / ``512`` = explicit (ValueError when unsupported, or with an activation other than the
+    layout's and the kernel's own ``"silu"``).
     """
     ok = small_supported(
         world=world,
@@ -247,7 +248,7 @@ def small_cap_rule(
     )
     if small is None:
         act_ok = act == LAYOUT_ACT.get((world, epr, hidden, inter, topk))
-        if not (ok and act_ok and swiglu_limit > 0):
+        if not (ok and act_ok and (swiglu_limit > 0 or act == "situv2")):
             return 0
         return _auto_cap(m_max)
     small = int(small)
@@ -385,6 +386,8 @@ class SmallPath:
             extra["coh"] = self.coh
         elif self.coh:
             raise ValueError(f"coh={self.coh}: this small kernel has no coh levels")
+        if getattr(op, "situ_betas", None):
+            extra["situ_betas"] = op.situ_betas
         self._w2_args = "w2_args" in params
         if self._w2_args:
             extra["w2_args"] = True  # W2, W2-scale and output pointers after i32_rank
