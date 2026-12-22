@@ -70,6 +70,17 @@ The decode tray's server logs `[L1Pool] backing store: this server's L1 pools
 never write to the store ...` at startup and counts the last copies it evicts
 in `dropped_unwritten_slots`.
 
+This counter also replaces `lost_slots` for the equivalent older no-write
+configuration below. Dashboards tracking dropped last copies should include
+`dropped_unwritten_slots`; `lost_slots` continues to report failed required writes.
+
+`off` preserves the store's eviction policy, including `UMBP_L1_STORE_EVICT_HELD=1`.
+With local store eviction, this favors dropping a duplicate still held in L1
+before a block held only by the store. A decode pool will not write that duplicate
+back later, so its last L1 eviction can lose the cached prefix. Set
+`UMBP_L1_STORE_EVICT_HELD=0` on the decode server to keep the store's own recency
+order instead. Both settings still report store drops to L1.
+
 Measured with MiniMax-M3.1 on 1 prefill + 1 decode tray, AgentX at 192
 concurrent sessions for 900 s, steady window. The two runs with decode writes
 off are independent, on two different pairs of trays; they set the equivalent
@@ -84,8 +95,11 @@ off are independent, on two different pairs of trays; they set the equivalent
 
 The decode pools turn over in about a minute and the prefill pool in about 2.5
 minutes, so the decode pools were making 72% of all store writes, of blocks
-the prefill pool still held. With decode writes off, store writes fell from
-1.09M to 0.79M blocks and the prefill tray lost nothing.
+the prefill pool still held in the control run. Across the separate runs,
+total store writes fell from 1.09M to 0.79M blocks (about 27%), and the prefill
+tray lost nothing. The 72% is the control run's attribution, not a predicted
+reduction: disabling decode writes also changes which blocks prefill later
+writes and how often prefixes are recomputed.
 
 ## Sharing different PP and DP partitions
 

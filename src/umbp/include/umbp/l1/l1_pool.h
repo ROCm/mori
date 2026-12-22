@@ -549,7 +549,7 @@ class PoolManager {
   // write-through to serve.
   bool StoreWriterStarted() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return store_worker_.joinable();
+    return store_writer_started_;
   }
   bool HasPendingCopies() const;
 
@@ -1136,7 +1136,8 @@ class PoolManager {
   bool RemoveOnLoadLocked() const {
     return store_options_.remove_on_load && (!store_options_.adaptive || store_pressure_);
   }
-  std::thread store_worker_;  // the writer: write-through and ahead of eviction
+  bool store_writer_started_ = false;  // protected by mutex_, including after join
+  std::thread store_worker_;           // the writer: write-through and ahead of eviction
   std::condition_variable store_wake_;
   std::thread reservation_worker_;
   std::condition_variable reservation_wake_;

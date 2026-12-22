@@ -2283,8 +2283,7 @@ TEST(L1StoreOptionsTest, TheStartupLineSaysWhatIsWrittenAndWhenNothingIs) {
   options.write_at_eviction = false;
   EXPECT_EQ(DescribeBackingStoreWrites(options),
             "every block is written once its publish has landed (UMBP_L1_DRAM_WRITE=publish); "
-            "what that misses, a key's last L1 copy is written only ahead of its eviction, over 2 "
-            "store calls at once");
+            "what that misses, no fallback write is enabled, over 2 store calls at once");
   const std::string never =
       "this server's L1 pools never write to the store (UMBP_L1_DRAM_WRITE=off, or "
       "UMBP_L1_DRAM_AHEAD=0 with UMBP_L1_DRAM_WRITE_AT_EVICTION=0): a block whose last L1 copy "
@@ -2292,10 +2291,9 @@ TEST(L1StoreOptionsTest, TheStartupLineSaysWhatIsWrittenAndWhenNothingIs) {
       "at once";
   EXPECT_EQ(DescribeBackingStoreWrites(OptionsFromEnv("off", "1", "1")), never);
   EXPECT_EQ(DescribeBackingStoreWrites(OptionsFromEnv("ahead", "0", "0")), never);
-  EXPECT_EQ(
-      DescribeBackingStoreWrites(OptionsFromEnv("adaptive", "0", "0")),
-      "publish and retain loaded copies until pressure (UMBP_L1_DRAM_WRITE=adaptive); "
-      "a key's last L1 copy is written only ahead of its eviction, over 4 store calls at once");
+  EXPECT_EQ(DescribeBackingStoreWrites(OptionsFromEnv("adaptive", "0", "0")),
+            "publish and retain loaded copies until pressure (UMBP_L1_DRAM_WRITE=adaptive); "
+            "after pressure no block is written, over 4 store calls at once");
 }
 
 // The two ways to have pools that never write: the switch, here over

@@ -595,11 +595,11 @@ BackingStoreOptions BackingStoreOptionsFromEnv() {
     } else if (policy == "off") {
       // No write path at all, whatever the other two variables say.
       const char* at_eviction = std::getenv("UMBP_L1_DRAM_WRITE_AT_EVICTION");
-      if (options.ahead > 0 || EnvCount("UMBP_L1_DRAM_WRITE_AT_EVICTION", 0) != 0) {
+      if (options.ahead > 0 || options.write_at_eviction) {
         MORI_UMBP_WARN(
             "[L1Pool] UMBP_L1_DRAM_WRITE=off overrides UMBP_L1_DRAM_AHEAD={} and "
             "UMBP_L1_DRAM_WRITE_AT_EVICTION={}: the L1 pools never write to the store",
-            options.ahead, at_eviction == nullptr ? "" : at_eviction);
+            options.ahead, at_eviction == nullptr ? "1 (default)" : at_eviction);
       }
       options.ahead = 0.0;
       options.write_at_eviction = false;
@@ -626,6 +626,12 @@ std::string DescribeBackingStoreWrites(const BackingStoreOptions& options) {
     text =
         "every block is written once its publish has landed (UMBP_L1_DRAM_WRITE=publish); "
         "what that misses, ";
+  }
+  if (options.ahead <= 0 && !options.write_at_eviction) {
+    return text +
+           (options.adaptive ? "after pressure no block is written"
+                             : "no fallback write is enabled") +
+           calls;
   }
   text += "a key's last L1 copy is written ";
   text += options.write_at_eviction ? "at its eviction" : "only ahead of its eviction";
@@ -674,11 +680,14 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
   if ((store_options_.ahead > 0 || WriteAtPublishLocked()) && !store_worker_.joinable()) {
     stopping_ = false;
     store_worker_ = std::thread(&PoolManager::StoreWorker, this);
+    store_writer_started_ = true;
   }
   if (store_options_.remove_on_load && !store_options_.write_at_eviction) {
     MORI_UMBP_WARN(
-        "[L1Pool] load and remove is off: with UMBP_L1_DRAM_WRITE_AT_EVICTION=0 a block the store "
-        "gave up would not be written again");
+        "[L1Pool] load and remove is off: {} means a block the store gave up would not be "
+        "written again",
+        store_options_.Writes() ? "UMBP_L1_DRAM_WRITE_AT_EVICTION=0"
+                                : "the L1 write policy disables all writes");
     store_options_.remove_on_load = false;
   }
   if (store_options_.adaptive && store_options_.ahead <= 0 && !store_options_.write_at_eviction) {
@@ -708,6 +717,10 @@ void PoolManager::StopStoreWorker() {
   remove_wake_.notify_all();
   reservation_wake_.notify_all();
   if (store_worker_.joinable()) store_worker_.join();
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    store_writer_started_ = false;
+  }
   if (reservation_worker_.joinable()) reservation_worker_.join();
   if (remove_worker_.joinable()) {
     if (std::this_thread::get_id() == remove_worker_.get_id()) {
@@ -1117,6 +1130,8 @@ void PoolManager::LogStoreLocked(const Pool* pool) const {
            " peer_holds_calls=" + std::to_string(pool->peer_holds_calls) +
            " peer_holds_keys=" + std::to_string(pool->peer_holds_keys);
   }
+  if (!store_options_.Writes())
+    peer += " writes=off dropped_unwritten=" + std::to_string(pool->dropped_unwritten_slots);
   MORI_UMBP_INFO(
       "[L1Pool] backing store pool={} published={} offered={} written_at_eviction={} "
       "written_ahead={} unstored={} loaded={} lost={} micros={} named_to_store={} "
@@ -2356,14 +2371,7 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
           pool->id, pool->evicted, pool->evicted_spare, pool->lru.size + pool->kept.size,
           pool->kept.size, pool->vacant.size() + pool->unsettled.size());
       // Pools that never write never reach the line a write-back logs.
-      if (BackedLocked(pool) && !store_options_.Writes()) {
-        MORI_UMBP_INFO(
-            "[L1Pool] backing store pool={} writes=off dropped_unwritten={} loaded={} "
-            "unstored={} micros={} named_to_store={} store_dropped_held={} store_dropped_keys={}",
-            pool->id, pool->dropped_unwritten_slots, pool->loaded_slots, pool->unstored,
-            pool->tier_micros, pool->store_released_slots, pool->store_dropped_held_slots,
-            pool->content_group == nullptr ? 0 : pool->content_group->store_dropped_keys);
-      }
+      if (BackedLocked(pool) && !store_options_.Writes()) LogStoreLocked(pool);
     }
   }
   return true;
