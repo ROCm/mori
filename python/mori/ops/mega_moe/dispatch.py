@@ -1039,9 +1039,11 @@ def make_prepare_phase(
                 comm_ops.store_i32_lds(l_slot + fx.Int64(tid) * fx.Int64(4), fx.Int32(0))
             if tid == fx.Int32(0):
                 comm_ops.store_i32_lds(l_last, fx.Int32(0))
+            rs_sample = (bid & fx.Int32(7)) == fx.Int32(1)
             if const_expr(RLUT_SLOTS > 0):
-                for e in range(tid, rs_e_log_s, fx.Int32(PB)):
-                    comm_ops.store_i32_lds(lds_base + fx.Int64(e) * fx.Int64(4), fx.Int32(0))
+                if rs_sample:
+                    for e in range(tid, rs_e_log_s, fx.Int32(PB)):
+                        comm_ops.store_i32_lds(lds_base + fx.Int64(e) * fx.Int64(4), fx.Int32(0))
             fx.barrier()
             for r in range(r0, r_end, r_step):
                 r = fx.Int32(r)
@@ -1049,7 +1051,7 @@ def make_prepare_phase(
                 i = tok_ * fx.Int32(topk) + r % fx.Int32(topk)
                 lid = ids[i]
                 if const_expr(RLUT_SLOTS > 0):
-                    if lid >= fx.Int32(0):
+                    if rs_sample & (lid >= fx.Int32(0)):
                         comm_ops.atomic_add_lds(lds_base + fx.Int64(lid) * fx.Int64(4), fx.Int32(1))
                 g = resolve_id(lid, tok_)
                 if g >= fx.Int32(0):
@@ -1058,13 +1060,14 @@ def make_prepare_phase(
                     )
             fx.barrier()
             if const_expr(RLUT_SLOTS > 0):
-                for e in range(tid, rs_e_log_s, fx.Int32(PB)):
-                    v_e = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(e) * fx.Int64(4)))
-                    if v_e > fx.Int32(0):
-                        comm_ops.atomic_add_agent(
-                            fx.Int64(arg_trace) + fx.Int64(rs_step_off + e) * fx.Int64(4),
-                            v_e,
-                        )
+                if rs_sample:
+                    for e in range(tid, rs_e_log_s, fx.Int32(PB)):
+                        v_e = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(e) * fx.Int64(4)))
+                        if v_e > fx.Int32(0):
+                            comm_ops.atomic_add_agent(
+                                fx.Int64(arg_trace) + fx.Int64(rs_step_off + e) * fx.Int64(4),
+                                v_e,
+                            )
             # cursor[E + d] (past the plan's, left at zero by the last call) numbers my routes
             # per destination for this call.
             if tid < fx.Int32(npes):
@@ -1318,7 +1321,7 @@ def compile_route_state_update(*, npes: int, epr: int, num_slots: int = 16):
     class RouteUpdateLds:
         mem: fx.Array[fx.Int32, MAX_LDS_INTS, 16]
 
-    @flyc.kernel(name=f"mega_moe_route_update_w{npes}_e{epr}_s{RLUT_SLOTS}_v3", known_block_size=[PB, 1, 1])
+    @flyc.kernel(name=f"mega_moe_route_update_w{npes}_e{epr}_s{RLUT_SLOTS}_v4", known_block_size=[PB, 1, 1])
     def _route_update(arg_state: fx.Int64):
         tid = fx.thread_idx.x
         lds_ = fx.SharedAllocator().allocate(RouteUpdateLds).peek()
@@ -1345,19 +1348,28 @@ def compile_route_state_update(*, npes: int, epr: int, num_slots: int = 16):
         o_l2p = o_rc + rs_e_log
         o_k0 = o_l2p + rs_e_log * rs_max_rep  # for 2-rep fast path: parallel LUT write!
 
+        # Only run full EMA + water-fill every 8 steps (and immediately on step 0);
+        # step_hist naturally accumulates across the 8-step window in between.
+        step_cnt = buf[fx.Int32(7)]
+        do_update = (step_cnt & fx.Int32(7)) == fx.Int32(0)
         if tid < fx.Int32(npes + 2):
             comm_ops.store_i32_lds(lds_base + fx.Int64(tid) * fx.Int64(4), fx.Int32(0))
         fx.barrier()
 
-        for e in range(tid, rs_e_log, fx.Int32(PB)):
-            cnt_e = buf[rs_step_off + e]
-            comm_ops.store_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4), cnt_e)
-            if cnt_e > fx.Int32(0):
-                comm_ops.atomic_add_lds(lds_base + fx.Int64(npes) * fx.Int64(4), cnt_e)
+        if do_update:
+            for e in range(tid, rs_e_log, fx.Int32(PB)):
+                cnt_e = buf[rs_step_off + e]
+                comm_ops.store_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4), cnt_e)
+                if cnt_e > fx.Int32(0):
+                    comm_ops.atomic_add_lds(lds_base + fx.Int64(npes) * fx.Int64(4), cnt_e)
         fx.barrier()
 
         step_sum = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(npes) * fx.Int64(4)))
-        if step_sum > fx.Int32(0):
+        if tid == fx.Int32(0):
+            # Advance step counter only after real tokens (warmup ids=-1 keeps step_cnt=0).
+            if ((step_cnt & fx.Int32(7)) != fx.Int32(0)) | (step_sum > fx.Int32(0)):
+                buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
+        if do_update & (step_sum > fx.Int32(0)):
             # Parallel EMA update, step_hist clear, single-replica baseline load, and LDS preload.
             for e in range(tid, rs_e_log, fx.Int32(PB)):
                 cnt_e = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4)))

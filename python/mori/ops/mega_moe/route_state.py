@@ -16,7 +16,7 @@ from __future__ import annotations
 import torch
 
 ROUTE_LUT_SLOTS = 16
-ROUTE_STATE_HDR = 8  # [e_log, max_rep, lut_off, l2p_off, rcnt_off, ema_off, step_off, load_off]
+ROUTE_STATE_HDR = 8  # [e_log, max_rep, lut_off, l2p_off, rcnt_off, ema_off, step_off, step_cnt]
 
 
 def hash_route_slot(
@@ -69,12 +69,11 @@ def make_route_state(
     rcnt_off = l2p_off + e_log * max_rep
     ema_off = rcnt_off + e_log
     step_off = ema_off + e_log
-    load_off = step_off + e_log
-    total = load_off + int(world_size)
+    total = step_off + e_log
 
     buf = torch.zeros(total, dtype=torch.int32, device=device)
     hdr = torch.tensor(
-        [e_log, max_rep, lut_off, l2p_off, rcnt_off, ema_off, step_off, load_off],
+        [e_log, max_rep, lut_off, l2p_off, rcnt_off, ema_off, step_off, 0],
         dtype=torch.int32,
         device=device,
     )

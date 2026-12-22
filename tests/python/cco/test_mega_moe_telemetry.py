@@ -611,7 +611,7 @@ def test_route_state_layout_and_placement_update():
     rep_cnt = torch.tensor([2, 1, 3], dtype=torch.int32)
     state = make_route_state(log2phy, rep_cnt, world_size=4)
     assert state.ndim == 1 and state.dtype == torch.int32
-    assert state.numel() == ROUTE_STATE_HDR + 3 * (ROUTE_LUT_SLOTS + 3 + 3) + 4
+    assert state.numel() == ROUTE_STATE_HDR + 3 * (ROUTE_LUT_SLOTS + 3 + 3)
 
     lut = route_state_lut(state)
     assert lut.shape == (3, ROUTE_LUT_SLOTS)
