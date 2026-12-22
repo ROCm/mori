@@ -27,10 +27,8 @@ C++ (`include/mori/ops/dispatch_combine_v2/`, `src/ops/dispatch_combine_v2/`):
    write a policy template with specializations when two features share a
    skeleton (the scatter combine: `EpCombineScatterBody<kCfg, T>` over
    `EpScatterCodec<kCfg, T>`, quantized and unquantized). Share per-item code
-   through a `__forceinline__` template helper for the routing and replay
-   passes so two paths cannot drift. (This skill called that helper
-   `EpPublishSlot<kCfg, T>`; no branch has that name, so read the kernel for
-   the one it does have.)
+   through `EpDispatchWriteMap<kCfg>`. `EpDispatchRoute<kCfg>` selects
+   `EpDispatchComputeRoute` or `EpDispatchReplayRoute`.
 5. **Local kernels.** Work that reads and writes only this rank's rows
    (`local_expert_count`, the StdMoE converts) belongs in the local-kernel
    family: `EpLocalCfg` / `EpLocalArgs` (`ep_local_cfg.hpp`), bodies in

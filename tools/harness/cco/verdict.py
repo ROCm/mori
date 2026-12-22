@@ -32,7 +32,7 @@ real, whatever a quiet A/A pair happens to show.
 
 The words, lower is better (cco-fusion "Decide and score", ep-kernel step 8):
 
-    keep          faster by more than the noise in every round
+    keep          median gain exceeds the noise, and faster in every round
     more-rounds   faster everywhere but by under twice the noise, with fewer than 5 rounds
     reject        within the noise: no measured difference
     slower        slower by more than the noise

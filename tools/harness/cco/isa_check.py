@@ -420,12 +420,14 @@ class Report:
         self.strict = strict
         self.findings = []
 
-    def add(self, level, code, message, where=None):
+    def add(self, level, code, message, where=None, *, cache_key=None):
         if level == "WARN" and self.strict:
             level = "FAIL"
         self.findings.append(
             {"level": level, "code": code, "message": message, "where": where}
         )
+        if cache_key is not None:
+            self.findings[-1]["cache_key"] = (code, *cache_key)
 
     @property
     def failed(self):
@@ -504,6 +506,7 @@ def check_cache_ops(dump, kernel, report):
                     "cache-op-in-loop",
                     f"{op['text']} inside {KIND_NAME[loop.kind]} {loop.header}: {why}",
                     f"{dump.path.name}:{op['line']} ({name})",
+                    cache_key=("" if func is kernel else name, loop.kind, op["text"]),
                 )
         for ins, callee in call_sites(func):
             loop = func.innermost_loop(ins.idx)
@@ -533,6 +536,7 @@ def check_cache_ops(dump, kernel, report):
                     "cache-op-via-call-in-loop",
                     f"{callee} reaches {kind} and is called inside {KIND_NAME[loop.kind]} {loop.header}: {why}",
                     where,
+                    cache_key=("" if func is kernel else name, loop.kind, callee, kind),
                 )
     return [op for name in funcs for op in ops[name]]
 
@@ -904,7 +908,19 @@ def run(args):
             raise DumpError(
                 "--baseline compares one kernel with one kernel; use --kernel / --baseline-kernel"
             )
-        base = analyze_kernel(base_dump, base_names[0], Report(False), False)
+        base_report = Report(args.strict)
+        base = analyze_kernel(base_dump, base_names[0], base_report, False)
+        existing = [
+            (finding["level"], finding["cache_key"])
+            for finding in base_report.findings
+            if "cache_key" in finding
+        ]
+        for finding in report.findings:
+            key = (finding["level"], finding.get("cache_key"))
+            if key in existing:
+                existing.remove(key)
+                finding["level"] = "INFO"
+                finding["message"] += " (also present in baseline)"
         deltas = compare(kernels[0], base, report, args.max_distance_drop)
 
     payload = {

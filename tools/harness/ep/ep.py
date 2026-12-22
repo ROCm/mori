@@ -133,6 +133,7 @@ class Machines:
             'source "$1" || exit 3; printf "%s\\0" "${EP_HOSTS[@]}"; printf "\\1\\0";'
             f' for v in {" ".join(VARS)}; do [ -n "${{!v+x}}" ] && printf "%s=%s\\0" "$v" "${{!v}}"; done'
         )
+        dump += "; true"
         p = subprocess.run(["bash", "-c", dump, "_", f], capture_output=True, text=True)
         if p.returncode:
             die(f"cannot source {f}: {p.stderr.strip()}")
@@ -302,17 +303,24 @@ def do_sync(wt, tree, quiet=False):
     local = {f: hashlib.md5(Path(src[f]).read_bytes()).hexdigest() for f in files}
     dest = f"{M.root}/{tree}"
     listing = "\0".join(files).encode()
+    manifest = ".ep-sync-files.json"
 
     def one(r):
         # md5 of the tree's copies, then of the JIT's copies (python/mori/_jit-sources)
         _, out, _ = M.sh(
             r,
-            f"mkdir -p {dest} && cd {dest} && xargs -0 md5sum 2>/dev/null; echo __JIT__; "
+            f"mkdir -p {dest} && cd {dest} || exit 1; "
+            f"if [[ -f {manifest} ]]; then cat {manifest}; fi; echo __FILES__; "
+            "xargs -0 md5sum 2>/dev/null; echo __JIT__; "
             f"cd python/mori/_jit-sources 2>/dev/null && find src include -type f -print0 "
             f"2>/dev/null | xargs -0 -r md5sum",
             stdin=listing,
             timeout=600,
         )
+        previous, marker, out = out.partition("__FILES__\n")
+        if not marker:
+            raise RuntimeError(f"n{r}: could not read sync manifest")
+        removed = sorted(set(json.loads(previous or "[]")) - src.keys())
         tree_part, _, jit_part = out.partition("__JIT__\n")
         have = dict(
             reversed(ln.split("  ", 1)) for ln in tree_part.splitlines() if "  " in ln
@@ -324,7 +332,7 @@ def do_sync(wt, tree, quiet=False):
         # refresh every JIT copy that differs, even when src/ is current; which
         # files the JIT gets at all is setup.py's call, so a new one needs build
         mirror = [f for f in files if f in jit and jit[f] != local[f]]
-        if not changed and not mirror:
+        if previous and not (changed or mirror or removed):
             return 0
         buf = io.BytesIO()
         now = time.time()
@@ -340,12 +348,18 @@ def do_sync(wt, tree, quiet=False):
                     os.stat(src[f]).st_mode & 0o777,
                 )
                 tar.addfile(ti, io.BytesIO(data))
+        if any(Path(f).is_absolute() or ".." in Path(f).parts for f in removed):
+            raise RuntimeError(f"n{r}: invalid path in sync manifest")
+        stale = removed + [f"python/mori/_jit-sources/{f}" for f in removed if f in jit]
+        delete = "rm -f -- " + shlex.join(stale) + " && " if stale else ""
         rc, _, err = M.sh(
-            r, f"cd {dest} && tar xf -", stdin=buf.getvalue(), timeout=1800
+            r, f"cd {dest} && {delete}tar xf -", stdin=buf.getvalue(), timeout=1800
         )
         if rc:
             raise RuntimeError(f"n{r}: unpack failed: {err.strip()[:200]}")
-        return len(set(changed) | set(mirror))
+        if not M.put(r, json.dumps(files).encode(), f"{dest}/{manifest}"):
+            raise RuntimeError(f"n{r}: could not save sync manifest")
+        return len(set(changed) | set(mirror) | set(removed))
 
     with cf.ThreadPoolExecutor(M.n) as ex:
         counts = list(ex.map(one, range(M.n)))
@@ -1038,6 +1052,12 @@ def cmd_summary(a):
                     {r: x for r, x in series[base].items() if r not in drop},
                     {r: x for r, x in series[n].items() if r not in drop},
                 )[:2]
+                if v == "keep" and len(stalls[n]) > len(stalls[base]):
+                    v = "inconclusive"
+                    why = (
+                        f"candidate stalled in {len(stalls[n])} rounds, "
+                        f"baseline in {len(stalls[base])}; rerun or investigate"
+                    )
             med = f"{statistics.median(got):10.2f}" if got else f"{'-':>10}"
             print(
                 f"{p:>10} {n:>12} {med} {len(stalls[n]):>6}  {v}{': ' + why if why else ''}"
@@ -1239,6 +1259,8 @@ def pin_rank():
         )
         == c
     ]
+    allowed = os.sched_getaffinity(0)
+    cores = [core for core in cores if core in allowed]
     if cores[slot * per : (slot + 1) * per]:
         os.sched_setaffinity(0, cores[slot * per : (slot + 1) * per])
 
@@ -1297,6 +1319,11 @@ def cmd_status(a):
             f"--no-sdma --out /dev/null"
         )
     ):
+        if rc:
+            for line in (out + "\n" + err).strip().splitlines() or [f"exit {rc}"]:
+                print(f"n{r} {M.hosts[r].split('@')[-1]}: {line}")
+            busy = True
+            continue
         print(
             f"n{r} {M.hosts[r].split('@')[-1]}: {(out or err).strip().splitlines()[-1] if (out or err).strip() else rc}"
         )

@@ -54,8 +54,8 @@ node by D pays `(1-1/c) min(D, T_k - M2) + D/c`; **D4** a trade (critical L -> L
    each probe price on its own; a probe that also changes an overflow is **confounded** (prices nothing: price the
    overflow first); a node whose capacity is full gets "adds to it risks an overflow - measure first" on every lever. Other rewrites by hand: change a loop's n (chunks), an edge's map (order).
 4. A concrete candidate: the agent counts the changed region (`counts.json`), `delta_tau` turns counts into a
-   node-time range, `evaluate(root, R, {node: (lo, hi)}, noise, on=U)` gives the gain range and `clear` or
-   `TOO CLOSE: measure U first`. Build only clear ones. After a kept change, re-derive (sensitivities move).
+   node-time range. Build only on `clear gain`; reject `clear loss`. For `TOO CLOSE: measure U first`, measure U.
+   After a kept change, re-derive (sensitivities move).
 5. `curve()`: knees where the most exposed node changes - the shape to verify (slopes and knees over totals).
 6. Price a cost only by a probe that removes it alone (its marginal worth), never by its share of a decomposition,
    and never assume it is hidden: whether other waves hide a stall depends on the shape (occupancy, free registers,

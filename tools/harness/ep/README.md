@@ -31,12 +31,12 @@ routes to them by scope and mode, and a person can read one directly:
 | quick gate | `ep.py gate <tree> quick` |
 | full gate | `ep.py gate <tree> full`, and on one box `ep.py gate <tree> suite` |
 | soak | `ep.py soak <rounds> <loops> base:128:v2_ll exp1:128:v2_ll ...` (several nodes) |
-| A/B | `ab.py --key m --arm base="ep.py run --tokens ... base ''" --arm new="ep.py run --tokens ... exp1 ''"` |
+| A/B | `ab.py --key m --arm base="ep.py run --tokens ... base '' bench" --arm new="ep.py run --tokens ... exp1 '' bench"` |
 | ceiling | an A/B arm with `MORI_JIT_EXTRA_FLAGS=-DMORI_EXP_NO_<X>`; one box also `CHECK=0`; several nodes also `MORI_EP_BENCH_NO_CHECK=1`, which main's internode test does not have yet (`ep.py` refuses the run) |
 | breakdown | `ep.py run --prof ...` (per kernel and gaps); `--nic` for NIC counter deltas |
 | sweep | `ab.py` arms that differ in geometry env (one box `CBN`/`CWPB`/`DBN`/`DWPB`; several `MORI_EP_COMB_GEOM`/`MORI_EP_DISP_GEOM`) |
 | row | edit the tuning table and bench again without overrides |
-| stalls | `ep.py summary <ab.py --out dir>` re-judges with rounds over 1.08x the arm's fastest dropped |
+| stalls | `ep.py summary <ab.py --out dir>` re-judges with rounds over 1.08x the arm's fastest dropped |; a candidate with more stalled rounds cannot be kept
 
 ## `ep.py run`
 
@@ -71,8 +71,8 @@ $E status && $E build ~/mori-wt base && $E clone base exp1
 $E sync ~/mori-wt exp1                       # after a kernel edit
 $E gate exp1 quick
 $A/ab.py --rounds 3 --key m --select mode=graph --out runs/exp1 \
-  --arm base="$E run --tokens 32,128,512,4096 base 'BACKENDS=hip COMB_MODE=pull'" \
-  --arm new="$E run --tokens 32,128,512,4096 exp1 'BACKENDS=hip COMB_MODE=pull'"
+  --arm base="$E run --tokens 32,128,512,4096 base 'BACKENDS=hip COMB_MODE=pull' bench" \
+  --arm new="$E run --tokens 32,128,512,4096 exp1 'BACKENDS=hip COMB_MODE=pull' bench"
 $E run exp1 "MORI_V2_KERNEL_BACKEND=hip MAXRECV=1024 REPLAY=1" test
 
 export EP_MACHINES=~/machines/cluster4.env    # several nodes

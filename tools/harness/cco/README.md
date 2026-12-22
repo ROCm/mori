@@ -39,7 +39,7 @@ The first arm is the baseline; lower is better. Per round and point,
 
 | verdict | when |
 |---|---|
-| `keep` | faster by more than the noise in every round |
+| `keep` | median gain exceeds the noise, and faster in every round |
 | `more-rounds` | faster everywhere, but by under twice the noise, with fewer than 5 rounds |
 | `reject` | within the noise: no measured difference |
 | `slower` | slower by more than the noise |
@@ -117,7 +117,7 @@ $H/ab.py --rounds 3 --out runs/ep1 --key max_tokens --metric dispatch_lat_us+com
 Each script's docstring has its options and what it guarantees.
 
 ```bash
-python3 tools/harness/cco/isa_check.py <dump> [--baseline <comm-off dump>] [--json report.json] \
+python3 tools/harness/cco/isa_check.py <dump> [--baseline <previous same-path or comm-off dump>] [--json report.json] \
     [--counts counts.json]
 python3 tools/harness/cco/bound_latency.py <probe.json> [--out-md bounds.md]
 ```

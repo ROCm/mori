@@ -488,7 +488,7 @@ def fuse(root, a, b):
 
 def evaluate(root, R, changes, noise=0.0, on=None):
     """Gain range (us, negative = faster) of node-time changes {name: (lo, hi)}, by re-scheduling at every corner.
-    'clear' needs the whole range beyond `noise` on one side of zero; otherwise TOO CLOSE: measure `on` first.
+    A clear gain or loss needs the whole range beyond `noise` on one side of zero.
     """
     base = op(root, R)
     T = {k: node_time(find(root, k), R) for k in changes}
@@ -497,11 +497,12 @@ def evaluate(root, R, changes, noise=0.0, on=None):
         for ends in itertools.product(*changes.values())
     ]
     lo, hi = min(g), max(g)
-    clear = hi < -noise or lo > noise
-    return dict(
-        gain=(lo, hi),
-        verdict="clear" if clear else f"TOO CLOSE: measure {on or 'the change'} first",
-    )
+    verdict = f"TOO CLOSE: measure {on or 'the change'} first"
+    if hi < -noise:
+        verdict = "clear gain"
+    elif lo > noise:
+        verdict = "clear loss"
+    return dict(gain=(lo, hi), verdict=verdict)
 
 
 # ------------------------------------------------------------------------------------------- directions

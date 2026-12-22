@@ -268,8 +268,13 @@ check(
     "-1..-5 vs noise 2 -> TOO CLOSE", float(ev["verdict"].startswith("TOO CLOSE")), 1.0
 )
 check(
-    "-25 vs noise 2 -> clear",
-    float(M.evaluate(case, R, {"B": (-30, -30)}, noise=2.0)["verdict"] == "clear"),
+    "-25 vs noise 2 -> clear gain",
+    float(M.evaluate(case, R, {"B": (-30, -30)}, noise=2.0)["verdict"] == "clear gain"),
+    1.0,
+)
+check(
+    "positive delta beyond noise -> clear loss",
+    float(M.evaluate(case, R, {"B": (5, 10)}, noise=2.0)["verdict"] == "clear loss"),
     1.0,
 )
 

@@ -17,3 +17,15 @@ jobs:
       - uses: pre-commit/action@v3.0.1
         with:
           extra_args: --from-ref ${{ github.event.pull_request.base.sha }} --to-ref ${{ github.event.pull_request.head.sha }}
+
+  harness-cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest
+      - run: |
+          python .claude/skills/kernel-roofline-model/check.py
+          python -m pytest --confcutdir=tests/python/cco/harness tests/python/cco/harness

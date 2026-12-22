@@ -23,7 +23,7 @@
 """Roofline for the EPv2 internode v2_ll dispatch/combine: bytes per phase, the floor they
 imply, a fixed-cost model, and how measured numbers compare.
 
-    roofline.py [shape options] [--log epab.log ...] [--tokens 4,32,128,...]
+    roofline.py [shape options] [--log OUT/r1-base.log ...] [--tokens 4,32,128,...]
 
 Bytes per GPU and phase (v2_ll sends every token to every remote node, and combine
 returns one partial per token from each of them):
@@ -43,6 +43,7 @@ compare the residuals to see which term moved.
 
 import argparse
 import collections
+import json
 import re
 import statistics
 
@@ -69,6 +70,18 @@ def read_logs(paths):
     runs = collections.defaultdict(list)
     for p in paths:
         for text in open(p):
+            if text.startswith("RESULT_JSON "):
+                row = json.loads(text.removeprefix("RESULT_JSON "))
+                if (
+                    row.get("validated") is not False
+                    and row.get("m") is not None
+                    and "dispatch_us" in row
+                    and "combine_us" in row
+                ):
+                    runs[(row["tree"], int(row["m"]))].append(
+                        (row["dispatch_us"], row["combine_us"])
+                    )
+                continue
             m = line.search(text)
             if m:
                 runs[(m.group(1), int(m.group(2)))].append(
@@ -113,7 +126,10 @@ def main():
     ap.add_argument("--c-bw", type=float, default=44.0)
     ap.add_argument("--tokens", default="4,16,32,64,128,256,512,1024,2048,4096")
     ap.add_argument(
-        "--log", nargs="*", default=[], help="epab logs; one variant name, or --variant"
+        "--log",
+        nargs="*",
+        default=[],
+        help="ep.py or A/B logs with RESULT_JSON; tree name via --variant",
     )
     ap.add_argument("--variant")
     a = ap.parse_args()

@@ -24,9 +24,9 @@
 # run.sh [--timeout SEC] [--expect N] [--log FILE] -- COMMAND [ARGS...]
 #
 # One benchmark run that cannot pass by accident. COMMAND runs in its own
-# process group with stdout and stderr in FILE. On timeout the whole group gets
-# SIGTERM, then SIGKILL after 15 s: only this run's processes, never others'
-# found by name. It passes only when COMMAND exits 0, produced exactly N
+# process group with stdout and stderr in FILE. On timeout or signal, give the
+# launcher up to 35 s after SIGTERM, then kill any tagged ranks still running.
+# It passes only when COMMAND exits 0, produced exactly N
 # results (default: at least one) in any of mori's formats, and none failed
 # (results.py: RESULT_JSON lines, the EP bench's JSON table, or the perf records
 # a bench writes to MORI_PERF_OUT, which is set to FILE.perf.jsonl).
@@ -55,20 +55,29 @@ rm -f "$perf"
 export MORI_PERF_OUT="$perf"
 
 # setsid: the command leads a new process group, so its pid is the group id.
-setsid "$@" >"$log" 2>&1 </dev/null &
+run_id="$$-$RANDOM-$RANDOM"
+MORI_RUN_ID="$run_id" setsid "$@" >"$log" 2>&1 </dev/null &
 pid=$!
 pgid=$pid
-cleanup() { kill -KILL -- "-$pgid" 2>/dev/null; }
-trap 'cleanup; exit 130' INT TERM
+marked() { grep -lzFx -- "MORI_RUN_ID=$run_id" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3; }
+cleanup() {
+  kill -KILL -- "-$pgid" 2>/dev/null
+  for worker in $(marked); do kill -KILL "$worker" 2>/dev/null; done
+}
+stop() {
+  trap '' INT TERM
+  kill -TERM -- "-$pgid" 2>/dev/null
+  for _ in $(seq 35); do [[ -z "$(marked)" ]] && break; sleep 1; done
+  cleanup
+}
+trap 'stop; exit 130' INT TERM
 
 deadline=$((SECONDS + timeout))
 while kill -0 "$pid" 2>/dev/null && [ $SECONDS -lt $deadline ]; do sleep 1; done
 timed_out=0
 if kill -0 "$pid" 2>/dev/null; then
   timed_out=1
-  kill -TERM -- "-$pgid" 2>/dev/null
-  for _ in $(seq 15); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-  cleanup
+  stop
 fi
 wait "$pid" 2>/dev/null
 rc=$?
