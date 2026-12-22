@@ -24,7 +24,7 @@
 arms 'c1r1' (C1 LDS-staged epilogue + R1 wide reduce) and 'fp8' (unchanged).
 
   1. shape -> loop nest: nodes, their work, loops and dependency edges     work(), tree()
-  2. calibrate each stage ONCE from one same-config trace (v3-088, 16k)    TR, eta(), K sweep
+  2. calibrate each stage ONCE from one same-config trace (16k)    TR, eta(), K sweep
   3. schedule it; bound, breakdown, directions on the same structure      op(), bound(), breakdown(), headroom()
   4. ONE size-independent share PHI, fitted on a second size (8k)          PHI
   5. check sizes and shapes that were not fitted                           __main__ (4k, K=1024)
@@ -172,7 +172,7 @@ if __name__ == "__main__":
         16384: (851.7, 952.5),
         8192: (457.0, 492.3),
         4096: (267.7, 282.2),
-    }  # v3-088 graph medians
+    }  # measured graph medians
     for M, (c, f) in meas.items():
         tag = {16384: "calibration", 8192: "fits PHI", 4096: "held out"}[M]
         print(

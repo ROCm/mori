@@ -36,7 +36,7 @@ routes to them by scope and mode, and a person can read one directly:
 | breakdown | `ep.py run --prof ...` (per kernel and gaps); `--nic` for NIC counter deltas |
 | sweep | `ab.py` arms that differ in geometry env (one box `CBN`/`CWPB`/`DBN`/`DWPB`; several `MORI_EP_COMB_GEOM`/`MORI_EP_DISP_GEOM`) |
 | row | edit the tuning table and bench again without overrides |
-| stalls | `ep.py summary <ab.py --out dir>` re-judges with rounds over 1.08x the arm's fastest dropped |; a candidate with more stalled rounds cannot be kept
+| stalls | `ep.py summary <ab.py --out dir>` re-judges with rounds over 1.08x the arm's fastest dropped; a candidate with more stalled rounds cannot be kept |
 
 ## `ep.py run`
 

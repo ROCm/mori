@@ -304,6 +304,11 @@ def do_sync(wt, tree, quiet=False):
     dest = f"{M.root}/{tree}"
     listing = "\0".join(files).encode()
     manifest = ".ep-sync-files.json"
+    skipped = tuple(
+        f"{sub}/"
+        for sub in SUBMODULES
+        if not any(f.startswith(f"{sub}/") for f in files)
+    )
 
     def one(r):
         # md5 of the tree's copies, then of the JIT's copies (python/mori/_jit-sources)
@@ -320,7 +325,9 @@ def do_sync(wt, tree, quiet=False):
         previous, marker, out = out.partition("__FILES__\n")
         if not marker:
             raise RuntimeError(f"n{r}: could not read sync manifest")
-        removed = sorted(set(json.loads(previous or "[]")) - src.keys())
+        previous_files = set(json.loads(previous or "[]"))
+        kept = {f for f in previous_files if f.startswith(skipped)}
+        removed = sorted(previous_files - src.keys() - kept)
         tree_part, _, jit_part = out.partition("__JIT__\n")
         have = dict(
             reversed(ln.split("  ", 1)) for ln in tree_part.splitlines() if "  " in ln
@@ -357,7 +364,8 @@ def do_sync(wt, tree, quiet=False):
         )
         if rc:
             raise RuntimeError(f"n{r}: unpack failed: {err.strip()[:200]}")
-        if not M.put(r, json.dumps(files).encode(), f"{dest}/{manifest}"):
+        snapshot = json.dumps(sorted(src.keys() | kept)).encode()
+        if not M.put(r, snapshot, f"{dest}/{manifest}"):
             raise RuntimeError(f"n{r}: could not save sync manifest")
         return len(set(changed) | set(mirror) | set(removed))
 

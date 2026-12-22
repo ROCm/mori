@@ -39,8 +39,9 @@ FLYDSL_DUMP_DIR=<dir>`` writes and reports, per kernel:
   loop and there is no back edge; the same metrics are then taken over the span from
   the first to the last MFMA.
 
-With ``--baseline`` (the same kernel compiled with the communication code off) it
-also compares the resources and the K loop.
+With ``--baseline`` it compares resources and the K loop, and marks matching cache-loop
+findings as informational. Use the previous build of the same path for cache regressions
+and a separate communication-off build to isolate the K-loop impact of communication.
 
 FAIL: scratch or VGPR spills; an acquire inside any loop; a release inside a K loop
 or a poll loop; against the baseline, a different MFMA count or set of mnemonics, or
@@ -951,7 +952,8 @@ def main(argv=None):
     )
     parser.add_argument("--kernel", help="regex selecting the kernel(s) to check")
     parser.add_argument(
-        "--baseline", help="the same kernel compiled with communication off"
+        "--baseline",
+        help="previous same-path dump for cache regressions, or communication-off dump for K-loop comparison",
     )
     parser.add_argument("--baseline-kernel", help="regex selecting the baseline kernel")
     parser.add_argument(
