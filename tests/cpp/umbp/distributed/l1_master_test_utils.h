@@ -163,6 +163,24 @@ class SharedStore final : public BackingStore {
   std::vector<std::string> removed_;
 };
 
+// A peer that holds nothing: a server reads from somebody, as every server
+// that takes part does, without the test caring whom.
+class NoPeer final : public PeerApi {
+ public:
+  PeerProbeResult Probe(const std::string&, const std::vector<std::string>&,
+                        const std::vector<uint64_t>&, const std::string& = "") override {
+    return {};
+  }
+  PeerReadResult AcquireRead(const PeerReadRequest&) override {
+    PeerReadResult result;
+    result.status = Status::Error("no such peer");
+    return result;
+  }
+  PeerReleaseResult ReleaseRead(const std::string&, const std::string&, bool) override {
+    return {};
+  }
+};
+
 class LoopPeer final : public PeerApi {
  public:
   explicit LoopPeer(PoolManager* owner) : owner(owner) {}

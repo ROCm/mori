@@ -224,6 +224,60 @@ TEST_F(L1DirectoryTest, AServerLeftAKeyTakesItBackWhenNoServerItReadsFromStaysRe
   EXPECT_EQ(c.Ask({"k"}), (std::vector<bool>{true}));
 }
 
+TEST_F(L1DirectoryTest, AGrantTakesTheKeyBackForAServerThatCannotReadWhoIsLeftResponsible) {
+  // a reads from b alone; b and c read from everybody.
+  Server a(&directory, "a", true, /*settled=*/false), b(&directory, "b"), c(&directory, "c");
+  a.peers = {"b:1"};
+  a.Call();
+  a.Call();
+  a.Hold({"k"});
+  b.Hold({"k"});
+  c.Hold({"k"});
+  ASSERT_EQ(a.Ask({"k"}), (std::vector<bool>{true}));  // on b's account
+  // b is left the key in turn, on c's account. That leaves a relying on c,
+  // which it cannot read: a takes the key back.
+  ASSERT_EQ(b.Ask({"k"}), (std::vector<bool>{true}));
+  EXPECT_EQ(Of(a.Call(), Kind::kTakenBack), Keys{"k"});
+  EXPECT_TRUE(b.Call().runs.empty());
+}
+
+TEST_F(L1DirectoryTest, AServerStillSayingWhatItHeldIsNotTheWriterAnotherReliesOn) {
+  Server a(&directory, "a"), c(&directory, "c");
+  a.Hold({"k"});
+  c.Hold({"k"});
+  ASSERT_EQ(a.Ask({"k"}), (std::vector<bool>{true}));  // on c's account
+  // b has a new session and holds the key too, with whatever it believed
+  // stored before. When c's copy goes, b is no writer to rely on yet.
+  Server b(&directory, "b", true, /*settled=*/false);
+  b.complete = false;
+  b.Hold({"k"});
+  EXPECT_TRUE(a.Call().runs.empty());  // a reads from b, and the master knows by now
+  c.Drop({"k"});
+  EXPECT_EQ(Of(a.Call(), Kind::kTakenBack), Keys{"k"});
+}
+
+TEST_F(L1DirectoryTest, ANoticeAboutACopySinceDroppedDoesNotCountAsHearingALaterOne) {
+  Server a(&directory, "a"), b(&directory, "b");
+  a.Hold({"k"});
+  b.Hold({"k"});
+  const std::string k = standalone::L1StoreKey(kSpace, "k");
+  // The store loses the block; before b hears, its copy goes and it holds
+  // the key anew. The call that says so brings it the first notice.
+  directory.StoreDropped({k});
+  EXPECT_EQ(
+      Of(b.Call({{Kind::kDrop, kSpace, {"k"}}, {Kind::kHold, kSpace, {"k"}}}), Kind::kStoreDropped),
+      Keys{"k"});
+  // The store loses the block again. b's next call says it has the first
+  // notice, and brings it the second: of that one it has not heard.
+  directory.StoreDropped({k});
+  a.Call();
+  a.Call();
+  EXPECT_EQ(Of(b.Call(), Kind::kStoreDropped), Keys{"k"});
+  EXPECT_EQ(a.Ask({"k"}), (std::vector<bool>{false}));
+  b.Call();
+  EXPECT_EQ(a.Ask({"k"}), (std::vector<bool>{true}));
+}
+
 TEST_F(L1DirectoryTest, WhenTheResponsibleServersCopyGoesAServerTheKeyWasLeftToGetsItBack) {
   Server a(&directory, "a"), b(&directory, "b"), c(&directory, "c");
   a.Hold({"k"});
@@ -582,13 +636,14 @@ TEST_F(L1DirectoryTest, ThePlaceOfAServerThatIsGoneIsGivenToANewOneOnceAllAreTak
   }
 }
 
-TEST_F(L1DirectoryTest, WhenTheLastServerHasGoneSilentNobodyIsListening) {
+TEST_F(L1DirectoryTest, WhenTheLastServerHasGoneSilentItsSessionEndsWithoutAnotherCall) {
   Server a(&directory, "a");
   a.Hold({"k"});
-  EXPECT_TRUE(directory.Listening());
-  // It stops calling, and there is no other server whose call would notice.
+  EXPECT_TRUE(directory.Active());
+  // It stops calling, and there is no other server whose call would notice:
+  // the master's reaper looks.
   ms += 6000;
-  EXPECT_FALSE(directory.Listening());
+  directory.ExpireStale();
   EXPECT_FALSE(directory.Active());
   EXPECT_EQ(directory.GetStats().entries, 0u);
 }

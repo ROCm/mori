@@ -117,6 +117,9 @@ struct ServerOptions {
   bool remove_on_load = false;
   uint32_t remove_delay_ms = 0;
   std::vector<Server*> peers;
+  // Without `peers`: whether the server reads from anybody at all (a peer
+  // that holds nothing, by default) or from nobody.
+  bool reads_from_somebody = true;
   // Told to the master as the servers read from; by default every server a
   // test brings.
   std::vector<std::string> reads_from = {"d", "p", "q", "old", "s1", "s2", "dst"};
@@ -148,6 +151,7 @@ class L1MasterTest : public ::testing::Test {
       server.peers.push_back(std::make_shared<LoopPeer>(peer->pools.get()));
       peers.push_back(server.peers.back());
     }
+    if (peers.empty() && options.reads_from_somebody) peers.push_back(std::make_shared<NoPeer>());
     server.pools->ConfigurePeers(peers);
     BackingStoreOptions store_options;
     store_options.ahead = options.ahead;
@@ -458,6 +462,60 @@ TEST_F(L1MasterTest, AServerThatDoesNotWriteAtEvictionIsLeftNothing) {
   Cache(p, {"a"});
   ASSERT_TRUE(Eventually([&] { return store->Has("a") && Stats(p).written_ahead_slots == 1; }));
   EXPECT_EQ(Stats(p).left_to_peer_slots, 0u);
+}
+
+TEST_F(L1MasterTest, AServerThatCouldNotBeLeftAKeyOrDoWithoutWritingItAsksNothing) {
+  // p does not write at eviction: a slot the writer ahead passed over while
+  // the master was being asked would go unwritten. q reads from no peer:
+  // the master leaves a key only on the account of a server the asker reads.
+  ServerOptions no_eviction_write;
+  no_eviction_write.write_at_eviction = false;
+  ServerOptions alone;
+  alone.reads_from_somebody = false;
+  Server& d = Bring("d");
+  Server& p = Bring("p", no_eviction_write);
+  Server& q = Bring("q", alone);
+  Publish(d, {"a", "b"});
+  PumpAll();
+  Cache(p, {"a"});
+  Cache(q, {"b"});
+  // Both write ahead as without the master, at once and without a question.
+  ASSERT_TRUE(Eventually([&] { return store->Has("a") && store->Has("b"); }));
+  EXPECT_EQ(Stats(p).master_asked_keys, 0u);
+  EXPECT_EQ(Stats(q).master_asked_keys, 0u);
+  EXPECT_EQ(Stats(p).left_to_peer_slots + Stats(q).left_to_peer_slots, 0u);
+  // What they hold is told all the same.
+  EXPECT_EQ(directory->GetStats().entries, 2u);
+}
+
+TEST_F(L1MasterTest, AStoreDropWhileThereIsNoSessionIsRememberedInTheNextOne) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  Publish(d, {"a"});
+  PumpAll();
+  Cache(p, {"a"});
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1; }));
+  // p loses its session, and while it has none its own node's store drops a
+  // copy of "a". (The store takes nothing for that moment, so that what the
+  // test sees is the session after.)
+  store->refuse = true;
+  p.pools->MasterLost();
+  p.pools->StoreDropped(Space(p), {"a"}, {true});
+  PumpAll();
+  store->refuse = false;
+  // The new session does not ask about the key: the master has not heard of
+  // the drop, and would leave it to d, whose mark may be as stale as the
+  // copy. Longer than the writer rests after a write the store refused.
+  for (int i = 0; i < 140; ++i) {
+    PumpAll();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_FALSE(store->Has("a"));
+  EXPECT_EQ(Stats(p).master_asked_keys, 1u);
+  directory->StoreDropped({standalone::L1StoreKey(Space(p), "a")});
+  PumpAll();
+  clock_ms += 250;
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 2; }));
 }
 
 TEST_F(L1MasterTest, WithoutASessionEveryLastCopyIsWrittenAndANewSessionStartsOver) {

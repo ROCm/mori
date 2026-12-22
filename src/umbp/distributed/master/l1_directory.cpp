@@ -103,7 +103,17 @@ bool L1Directory::SpaceId(const std::string& space, bool create, uint32_t* id) {
     *id = found->second;
     return true;
   }
-  if (space_names_.size() >= kMaxSpaces) return false;
+  if (space_names_.size() >= kMaxSpaces) {
+    if (!spaces_full_said_.exchange(true)) {
+      MORI_UMBP_ERROR(
+          "[L1Directory] {} key spaces have been named since this master started (a Clear of a "
+          "group makes one): no room for {}; keys of further spaces are not kept, so nothing of "
+          "them is left to a peer and no store drop of them is passed on, until the master "
+          "restarts",
+          kMaxSpaces, space);
+    }
+    return false;
+  }
   *id = static_cast<uint32_t>(space_names_.size());
   space_names_.push_back(space);
   space_ids_.emplace(space, *id);
@@ -153,23 +163,30 @@ bool L1Directory::Alive(uint16_t node) const {
 }
 
 bool L1Directory::Counts(const Holder& holder) const {
-  return !holder.left && holder.unheard == 0 && Alive(holder.node) &&
+  return !holder.left && !holder.unheard && Alive(holder.node) &&
          sessions_[holder.node]->settled.load(std::memory_order_relaxed) &&
          sessions_[holder.node]->takes_keys.load(std::memory_order_relaxed);
 }
 
-void L1Directory::Notify(uint16_t node, bool taken_back, uint32_t space, const std::string& key) {
+uint32_t L1Directory::Notify(uint16_t node, bool taken_back, uint32_t space,
+                             const std::string& key) {
   Session* session = sessions_[node].get();
   std::lock_guard<std::mutex> lock(session->mutex);
-  (taken_back ? session->taken_back : session->store_dropped).push_back(Notice{space, key});
+  const uint32_t id = ++session->notices;
+  (taken_back ? session->taken_back : session->store_dropped).push_back(Notice{space, key, id});
+  return id;
 }
 
 void L1Directory::KeepWriterLocked(Holders* holders, uint32_t space, const std::string& key) {
-  // Responsible: not left the key, alive, and a server that writes. One that
-  // has not heard yet that it took the key back is responsible all the same.
+  // Responsible: not left the key, alive, a server that writes, and one that
+  // has had the answer to its account of what it held (until then it may
+  // still believe the block stored). One that has not heard yet that it took
+  // the key back is responsible all the same: it will, and writes then.
   const auto responsible = [this](const Holder& holder) {
-    return !holder.left && Alive(holder.node) &&
-           sessions_[holder.node]->takes_keys.load(std::memory_order_relaxed);
+    if (holder.left || !Alive(holder.node)) return false;
+    const Session* session = sessions_[holder.node].get();
+    return session->takes_keys.load(std::memory_order_relaxed) &&
+           session->settled.load(std::memory_order_relaxed);
   };
   // Every server the key was left to needs such a holder among the servers
   // it reads from, for as long as it is left the key and not only when it
@@ -194,8 +211,7 @@ void L1Directory::KeepWriterLocked(Holders* holders, uint32_t space, const std::
       }
       if (kept) continue;
       holder.left = false;
-      Unheard(&holder);
-      Notify(holder.node, /*taken_back=*/true, space, key);
+      Told(&holder, Notify(holder.node, /*taken_back=*/true, space, key));
       taken_back_.fetch_add(1, std::memory_order_relaxed);
     }
   }
@@ -209,7 +225,7 @@ void L1Directory::Hold(Session* session, uint32_t space, const std::string& key)
   // Said twice (a new session sends what it holds beside what happens
   // meanwhile): what the directory has for the key stands, left or not.
   if (holders.find(session->index) != holders.size()) return;
-  holders.push_back(Holder{session->index, false, 0});
+  holders.push_back(Holder{session->index, false, false, 0});
   ++session->holdings;
 }
 
@@ -246,7 +262,7 @@ bool L1Directory::Ask(Session* session, uint32_t space, const std::string& key) 
   // the entry's lock: of two servers asking about each other's copy, the
   // second finds the first already left. A server with a notice of its own to
   // hear is not left the key by asking.
-  if (holders[own].unheard == 0) {
+  if (!holders[own].unheard) {
     for (size_t i = 0; i < holders.size(); ++i) {
       if (i == own || !Counts(holders[i])) continue;
       if (std::find(session->peers.begin(), session->peers.end(), holders[i].node) ==
@@ -256,6 +272,9 @@ bool L1Directory::Ask(Session* session, uint32_t space, const std::string& key) 
       // Asked again by one it is still left to: the same answer.
       if (!holders[own].left) granted_.fetch_add(1, std::memory_order_relaxed);
       holders[own].left = true;
+      // The asker was responsible until now: a server the key was left to on
+      // its account, and that reads from none of the others, takes it back.
+      KeepWriterLocked(&holders, space, key);
       return true;
     }
   }
@@ -276,8 +295,10 @@ void L1Directory::Confirm(Session* session, const std::vector<Notice>& notices) 
     if (entry == shard.entries.end()) continue;
     const size_t own = entry->second.find(session->index);
     if (own == entry->second.size()) continue;
-    uint8_t& unheard = entry->second[own].unheard;
-    if (unheard != 0 && unheard != UINT8_MAX) --unheard;
+    // The last notice this holder was sent, not an earlier one, and not one
+    // about a copy of the key the server has dropped since.
+    Holder& holder = entry->second[own];
+    if (holder.unheard && holder.notice == notice.id) holder.unheard = false;
   }
 }
 
@@ -618,8 +639,7 @@ void L1Directory::StoreDropped(const std::vector<std::string>& store_keys) {
       if (!Alive(holders[i].node)) continue;
       // Until it has heard, its mark may still say the block is stored: it
       // would not write it, so nobody is left the key on its account.
-      Unheard(&holders[i]);
-      Notify(holders[i].node, /*taken_back=*/false, space, key);
+      Told(&holders[i], Notify(holders[i].node, /*taken_back=*/false, space, key));
       store_dropped_.fetch_add(1, std::memory_order_relaxed);
     }
   }

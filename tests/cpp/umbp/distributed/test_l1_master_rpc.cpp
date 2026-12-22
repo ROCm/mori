@@ -113,6 +113,7 @@ class L1MasterRpcTest : public ::testing::Test {
       apis.push_back(server.peers.back());
     }
     config.locate = !peers.empty();
+    if (apis.empty()) apis.push_back(std::make_shared<NoPeer>());
     server.pools->ConfigurePeers(apis);
     BackingStoreOptions store_options;
     store_options.ahead = 1.0;
@@ -251,6 +252,13 @@ class L1MasterRpcTest : public ::testing::Test {
   std::thread master_thread;
   uint16_t master_port = 0;
   ::umbp::UMBPMaster::Service old_service;
+  class Hanging final : public ::umbp::UMBPMaster::Service {
+    grpc::Status L1Sync(grpc::ServerContext*, const ::umbp::L1SyncRequest*,
+                        ::umbp::L1SyncResponse*) override {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+      return grpc::Status::OK;
+    }
+  } hanging;
   std::unique_ptr<grpc::Server> old_master;
   std::vector<std::unique_ptr<Server>> servers;
   int tokens = 0;
@@ -448,14 +456,8 @@ TEST_F(L1MasterRpcTest, WhatANodeOfTheStoreNoLongerHasAfterAFullSyncOrWhenItLeav
 }
 
 TEST_F(L1MasterRpcTest, AMasterThatHangsHoldsNothingUp) {
-  // A master that takes the call and never answers in time.
-  class Hanging final : public ::umbp::UMBPMaster::Service {
-    grpc::Status L1Sync(grpc::ServerContext*, const ::umbp::L1SyncRequest*,
-                        ::umbp::L1SyncResponse*) override {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-      return grpc::Status::OK;
-    }
-  } hanging;
+  // A master that takes the call and never answers in time (`hanging`, a
+  // member: its handlers may still be asleep when this body ends).
   grpc::ServerBuilder builder;
   int port = 0;
   builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);

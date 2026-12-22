@@ -1567,6 +1567,18 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     } else if (address_.compare(0, 5, "unix:") != 0) {
       config.l1_address = address_;
     }
+    // The master finds a server by this address, letter for letter as the
+    // others list it in UMBP_L1_PEERS: an address every server would announce
+    // alike names none of them.
+    const std::string host = config.l1_address.substr(0, config.l1_address.rfind(':'));
+    if (config.l1_address.empty() || host.empty() || host == "0.0.0.0" || host == "[::]" ||
+        host == "::" || host == "*") {
+      MORI_UMBP_WARN(
+          "[StandaloneServer] L1 master: this server announces '{}' as its L1 address, which the "
+          "other servers cannot list as a peer: nothing will be left to them on this server's "
+          "account. Set UMBP_L1_PEER_ADDRESS to the address they list in UMBP_L1_PEERS",
+          config.l1_address);
+    }
     config.peer_addresses = peer_addresses;
     config.locate = EnvSwitchOn("UMBP_L1_MASTER_LOCATE");
     l1_master_ = std::make_shared<L1MasterClient>(config, l1_manager_.get());

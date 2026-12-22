@@ -963,7 +963,7 @@ MasterServer::MasterServer(MasterServerConfig config)
   // Only while some server has a session with the directory.
   store_->SetBlocksGoneObserver(
       [this](std::vector<std::string>&& keys) { l1_directory_.StoreDropped(keys); },
-      [this] { return l1_directory_.Listening(); });
+      [this] { return l1_directory_.Active(); });
   service_->SetEvictionManager(eviction_manager_.get());
 }
 
@@ -1100,6 +1100,9 @@ void MasterServer::ReaperLoop() {
     for (const auto& node_id : expired) {
       MORI_UMBP_WARN("[Reaper] Expired client: {}", node_id);
     }
+    // An L1 server that went silent is noticed on another one's call; this
+    // is for when none calls any more.
+    l1_directory_.ExpireStale();
   }
 }
 

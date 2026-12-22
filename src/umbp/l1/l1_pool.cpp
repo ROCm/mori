@@ -2112,12 +2112,15 @@ void PoolManager::SetMaster(std::shared_ptr<MasterApi> master) {
       "[L1Pool] L1 master: a last copy the master leaves to another server that holds the key is "
       "neither written ahead nor at its eviction; without an answer from the master every last "
       "copy is written here");
-  if (store_on_ && store_options_.ahead <= 0) {
+  if (store_on_ &&
+      (store_options_.ahead <= 0 || peers_.empty() || !store_options_.write_at_eviction)) {
     MORI_UMBP_WARN(
-        "[L1Pool] L1 master: nothing is ever left to another server from here, since the master "
-        "is asked by the writer ahead (UMBP_L1_DRAM_AHEAD={}); this server's keys still count for "
-        "the others",
-        store_options_.ahead);
+        "[L1Pool] L1 master: nothing is ever left to another server from here. The master is "
+        "asked by the writer ahead (UMBP_L1_DRAM_AHEAD={}), about what a peer this server reads "
+        "from may hold (UMBP_L1_PEERS: {}), and only by a server that writes at eviction "
+        "(UMBP_L1_DRAM_WRITE_AT_EVICTION={}). What this server holds is still told to the "
+        "master",
+        store_options_.ahead, peers_.size(), store_options_.write_at_eviction ? 1 : 0);
   }
 }
 
@@ -2125,8 +2128,14 @@ bool PoolManager::MasterAsksLocked(const Pool* pool) const {
   // Only what another server could be reading from here and writing itself:
   // pools that are fetch sources, a group the master can name, and the key
   // space every server starts in (after a Clear it is this server's alone).
-  return master_state_ == MasterState::kReady && peer_source_ &&
-         MasterNamesLocked(pool->content_group) && pool->content_group->generation == 0;
+  // And only a server that could be left a key and can do without writing
+  // it: one that reads from some peer (the master leaves a key only on the
+  // account of a server the asker reads from), and that writes at eviction
+  // (the slots asked about are passed over by the writer ahead until the
+  // answer is in, and an eviction in that time is then the only write).
+  return master_state_ == MasterState::kReady && peer_source_ && !peers_.empty() &&
+         store_options_.write_at_eviction && MasterNamesLocked(pool->content_group) &&
+         pool->content_group->generation == 0;
 }
 
 bool PoolManager::MasterTakesKeysLocked() const {
@@ -2161,7 +2170,9 @@ bool PoolManager::TakeBackLocked(Holders* holders) {
 }
 
 void PoolManager::DroppedHereLocked(Holders* holders) {
-  if (master_state_ < MasterState::kSyncing) return;
+  // Also while there is no session: the next one would otherwise ask about
+  // the key at once, before the master has heard of this drop.
+  if (master_state_ == MasterState::kOff) return;
   // Whatever it was: left, being asked about, this server's, or not asked
   // yet. Asked now, the master would leave the key to a server whose own mark
   // is as stale as the copy that went. The master hears of the drop with the

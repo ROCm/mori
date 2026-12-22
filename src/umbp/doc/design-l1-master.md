@@ -105,9 +105,11 @@ counters. What is needed beyond a map is exactly what it lacks.
 `L1Directory` (`distributed/master/l1_directory.h`), owned by `MasterServer`:
 
 - **Entries**: key space and key → the servers that hold the block in L1,
-  each with a bit, *left* (the key was left to another server), and a count,
-  *unheard*: notices about the key that are on their way to the server (it
-  took the key back; the store dropped the block). The
+  each with two bits: *left* (the key was left to another server) and
+  *unheard* (a notice about the key is on its way to the server: it took the
+  key back, the store dropped the block). With the second goes the number of
+  the last notice sent, so that hearing an earlier one, or one about a copy
+  the server has dropped since, is not taken for hearing the last. The
   key space is the one the pools write the block to the store under: it names
   the group, how its slots are cut and the store generation, so two servers
   meet in an entry exactly when a block one of them writes is the block the
@@ -136,7 +138,11 @@ granted, and only to the server that asked.
 - **Ask.** The writer ahead already walks the coldest last copies of each
   pool (`UMBP_L1_DRAM_AHEAD`). With the master on, a last copy it has not
   asked about is not written: the key is queued as an ask, and the slot is
-  passed over until the answer is in.
+  passed over until the answer is in. Only a server that could be left a
+  key and can do without writing it asks: one that reads from some peer, and
+  that writes at eviction (while a slot is passed over, an eviction is its
+  only write). Any other writes ahead as without the master, and still tells
+  the master what it holds.
 - **Grant.** The master leaves the key to the asker if another server holds
   it that (a) the asker reads from, (b) was not left the key itself, (c) has
   heard everything it was told about the key (that it took it back, that the
@@ -156,11 +162,14 @@ granted, and only to the server that asked.
   it back for (below).
 - **Take back.** For every server a key was left to, the master keeps a
   responsible holder among the servers it reads from, for as long as it
-  holds the key: when the last such holder goes (its copy evicted, its pool
-  reopened, its server gone) the server is made responsible again and told
-  so (`TAKEN_BACK`). Until it calls again, which says it has the notice,
-  nobody else is left the key on its account. The key is then its own like
-  any other: written ahead if it is in the writer's window, at its eviction
+  holds the key. Responsible: not left the key itself, alive, a server that
+  takes keys, and one that has had the answer to its account (4.3). When
+  the last such holder goes (its copy evicted, its pool reopened, its server
+  gone, or the key left to it in turn on the account of a server the first
+  cannot read) the server is made responsible again and told so
+  (`TAKEN_BACK`). Until it calls again, which says it has the notice, nobody
+  else is left the key on its account. The key is then its own like any
+  other: written ahead if it is in the writer's window, at its eviction
   otherwise; if the departing server did write the block, the store answers
   "already there" and nothing is copied. An answer that grants a key and
   takes it back at once (the holder went while the master was answering) is
@@ -244,8 +253,9 @@ and whatever the master has for this server:
 - **Liveness.** A server that has had no reply for 2 s forgets its grants and
   writes everything until it has a session again; it only probes the master
   meanwhile, and queues nothing. The master drops a session that has not
-  called for 5 s (it looks every 1.25 s), as if every key of it had been
-  dropped. A server that
+  called for 5 s, as if every key of it had been dropped: it looks on a
+  server's call, every 1.25 s at most, and from its reaper when no server
+  calls any more. A server that
   stops says so (an empty new session), so its peers do not wait 5 s.
 
 Cost: an event is a key (the space is sent once per run), a batch at most
@@ -397,12 +407,12 @@ New: `L1Sync` and `L1Locate` on `UMBPMaster`; `PoolStats` fields 54 to 57.
 | B's eviction cannot write (store refuses, content not landed) | B counts it in `lost_slots` as today and queues `DROP`; A's grant is taken back. A server that does not write at eviction at all (`UMBP_L1_DRAM_WRITE_AT_EVICTION=0`) does not take keys to begin with. |
 | B skips a queued save (#1258 `drop_queued`) | As the line above (`dropped_queued_slots`). |
 | A's own load and remove (#1192) frees the store copy B relied on | A takes the key back at once. The node that held the copy reports the `REMOVE`; the master tells both `STORE_DROPPED`; B's mark is cleared; A asks again 200 ms later and is left the key if B has called since. |
-| A's own node's store evicts a copy B relied on | The same. |
+| A's own node's store evicts a copy B relied on | The same, also while A has no session with the master: its next session does not ask about the key before the master's notice. |
 | The store evicts a copy on a third node | The master tells every server that holds the key, after that node's heartbeat (4.4). Until then both marks stand: see 10. |
 | `Clear` moves a group to another generation | Another key space, so other entries: nothing is shared with a server in another generation, by construction. The clearing server starts a new session. |
 | A reads from servers that do not hold the key, or cannot read B | Not granted: A writes its last copy. |
 | B's copy goes while a third server, which A does not read from, still holds the key and writes it | A takes the key back all the same: it is left a key only while a responsible holder is among the servers it reads from. |
-| A lists B under an address B does not announce (`UMBP_L1_PEERS` against B's `UMBP_L1_PEER_ADDRESS`) | Nothing is ever left to A on B's account: A writes its own last copies (B may still be left keys on A's account, if it lists A as A announces itself). The master warns once per session of A that no server announces the address. |
+| A lists B under an address B does not announce (`UMBP_L1_PEERS` against B's `UMBP_L1_PEER_ADDRESS`) | Nothing is ever left to A on B's account: A writes its own last copies (B may still be left keys on A's account, if it lists A as A announces itself). The master warns once per session of A that no server announces the address; a server that announces a wildcard address (`0.0.0.0`) warns at its start. |
 | A is still saying what it holds (new session) | It asks nothing yet and writes its last copies. Nobody is left a key on A's account until A has said everything and has had the answer: until then A still believes the marks from before its session, and a drop while it had none was told to nobody. |
 | Master restarts | Every server gets `restart`, forgets its grants, writes what it is responsible for (everything, at first), says again what it holds, and then forgets its marks. A grant from before the restart is acted on for at most 2 s. |
 | Master unreachable, or hangs | After 2 s without an answer no grant is believed, and every last copy is written as without the switch. Fetches probe every peer. No call of an engine waits for the master: asks and events are queued (and dropped with the session), `Locate` has a 200 ms deadline and is then left alone for 5 s. Whether the store can take the write without the master is the store's matter, as today. |
@@ -467,8 +477,8 @@ The master logs sessions as they start and end.
   forced on purpose. After every step, a block that a pool held or the store
   was given is in a pool or in the store, unless the store dropped it while
   no pool had it. Every fifth seed runs without the master.
-- Checked while writing this: each of 64 small changes that break one of
-  the above (30 in the pool manager, 24 in the directory, 4 in the client, 4
+- Checked while writing this: each of 69 small changes that break one of
+  the above (33 in the pool manager, 26 in the directory, 4 in the client, 4
   in the index, 2 in the wiring) makes at least one of these tests fail.
 
 ## 10. Known limits
@@ -507,6 +517,9 @@ The master logs sessions as they start and end.
   the tree, implements it) would send no notices: marks would not be cleared
   for a drop on another node, as before this change, and a key taken back
   at a drop here would stay this server's.
+- **A master keeps 65,536 key spaces for as long as it runs** (a `Clear` of
+  a group makes one). Past that it says so once and keeps no key of a new
+  space: its servers write everything, as without the switch.
 - **A key published on a peer within its last call interval** is not in the
   directory yet: with `UMBP_L1_MASTER_LOCATE` such a fetch does not probe
   that peer for it.

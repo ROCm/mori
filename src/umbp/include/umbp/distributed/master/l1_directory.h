@@ -131,14 +131,11 @@ class L1Directory {
 
   // Whether a server has a session: nothing below does anything without one.
   bool Active() const { return active_sessions_.load(std::memory_order_relaxed) != 0; }
-  // The same, for whoever feeds `StoreDropped`, asked before every change of
-  // the block index. A server that went silent is otherwise only noticed
-  // when another one calls: with none left to call, this is where its
-  // session ends, and with the last session the listening.
-  bool Listening() {
-    ExpireStale();
-    return Active();
-  }
+  // Ends the session of every server that has not called for the session
+  // TTL. Looked at on every call of a server, at most every quarter of the
+  // TTL; the master's reaper calls it too, for when no server calls any
+  // more.
+  void ExpireStale();
   // No node stores `store_keys` any more (as the pools name a block to the
   // store; other keys are passed over): every server that holds one of them
   // in L1 is told.
@@ -161,11 +158,14 @@ class L1Directory {
   struct Holder {
     uint16_t node = 0;
     bool left = false;  // the key was left to another server: this one need not write it
-    // Notices about the key that this server has not heard yet (it took the
-    // key back, the store dropped the block): it may be the one responsible,
-    // but nobody else is left the key on its account until it has. A count,
-    // since two can be on their way at once; one that would overflow stays.
-    uint8_t unheard = 0;
+    // A notice about the key is on its way to this server (it took the key
+    // back, the store dropped the block): it may be the one responsible, but
+    // nobody else is left the key on its account until it has heard.
+    // `notice` is the last one queued for this holder: only the call that
+    // confirms that one clears the bit, so neither an earlier notice of two
+    // nor one about a copy this server has since dropped does.
+    bool unheard = false;
+    uint32_t notice = 0;
   };
   // The servers that hold one key: nearly always one or two.
   class Holders {
@@ -191,6 +191,7 @@ class L1Directory {
   struct Notice {
     uint32_t space = 0;
     std::string key;
+    uint32_t id = 0;  // counted per session
   };
   struct Session {
     Session(std::string id, uint16_t at) : node_id(std::move(id)), index(at) {}
@@ -226,6 +227,7 @@ class L1Directory {
     std::vector<uint32_t> spaces;  // the key spaces it holds keys of
     std::deque<Notice> taken_back;
     std::deque<Notice> store_dropped;
+    uint32_t notices = 0;  // queued so far in this slot: the next one's number
   };
 
   static std::string EntryKey(uint32_t space, const std::string& key);
@@ -236,13 +238,16 @@ class L1Directory {
   // Whether a key can be left to another server on `holder`'s account.
   bool Counts(const Holder& holder) const;
   bool Alive(uint16_t node) const;
-  void Notify(uint16_t node, bool taken_back, uint32_t space, const std::string& key);
-  // `holders` lost one: if none that is responsible is left, one the key was
-  // left to is made responsible again.
-  // One more notice about the key is on its way to `holder`'s server.
-  static void Unheard(Holder* holder) {
-    if (holder->unheard != UINT8_MAX) ++holder->unheard;
+  // Queues a notice for `node`'s server and returns its number.
+  uint32_t Notify(uint16_t node, bool taken_back, uint32_t space, const std::string& key);
+  // Notice `id` about the key is on its way to `holder`'s server.
+  static void Told(Holder* holder, uint32_t id) {
+    holder->unheard = true;
+    holder->notice = id;
   }
+  // After a holder of the key went, or was left it: every server the key is
+  // left to that no longer reads from a responsible holder is made
+  // responsible again and told.
   void KeepWriterLocked(Holders* holders, uint32_t space, const std::string& key);
   void Hold(Session* session, uint32_t space, const std::string& key);
   void Drop(Session* session, uint32_t space, const std::string& key);
@@ -252,7 +257,6 @@ class L1Directory {
   // Take `session`'s node out of every entry. With its call lock held.
   void DropNode(Session* session);
   void EndSession(Session* session);
-  void ExpireStale();
   void TakeNotices(Session* session, SyncReply* reply);
   bool SplitStoreKey(const std::string& store_key, uint32_t* space, std::string* key);
 
@@ -264,6 +268,7 @@ class L1Directory {
   // `session_count_`.
   std::unique_ptr<Session> sessions_[kMaxNodes];
   std::atomic<uint32_t> session_count_{0};
+  std::atomic<bool> spaces_full_said_{false};
   std::atomic<uint32_t> active_sessions_{0};
   mutable std::shared_mutex spaces_mutex_;
   std::vector<std::string> space_names_;
