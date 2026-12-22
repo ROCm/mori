@@ -460,23 +460,25 @@ def emit_arrive_headers(
     fz_k,
     fz_npes,
     fz_epr,
-    fz_total_experts,
     rank,
     fz_mtpr,
-    half,
-    epoch,
+    old_epoch,
     threads,
 ):
     """One CTA (the owner): this rank's routes counted per global expert in LDS (``lds_base``), then each destination
     gets its fz_epr counts as tagged words (relaxed system stores: every word is its own flag). A route counts iff its
-    id is a valid expert, as in the payload. The route loop is unrolled to the capacity, so a thread's id loads go out
-    back to back."""
+    id is a valid expert, as in the payload. The id loads are unrolled to the capacity, so they go out back to back with
+    the destinations' bases, behind the caller's load of ``old_epoch`` (the previous launch's).
+    """
+    experts = fz_npes * fz_epr
     tid = fx.thread_idx.x
-    for b in range(tid, fz_total_experts, threads):
-        fx.ptr_store(
-            fx.Int32(0),
-            lds_typed_ptr(fx.Int32(lds_base) + b * fx.Int32(4), T.i32, align=4),
-        )
+    # the thread's global experts and their counts in LDS
+    ex = [tid + fx.Int32(i * threads) for i in range(ceildiv(experts, threads))]
+    words = [
+        lds_typed_ptr(fx.Int32(lds_base) + b * fx.Int32(4), T.i32, align=4) for b in ex
+    ]
+    for i in range_constexpr(len(ex)):
+        fx.ptr_store(fx.Int32(0), words[i])
     fx.barrier()
     limit = i32_cur_tok * fx.Int32(fz_k)
     n_iter = ceildiv(fz_mtpr * fz_k, threads)
@@ -490,31 +492,32 @@ def emit_arrive_headers(
         )
         for i in range(n_iter)
     ]
+    dests = [
+        (b < fx.Int32(experts)).select(b, fx.Int32(0)) // fx.Int32(fz_epr) for b in ex
+    ]
+    remotes = [
+        load_at(AddrBuffer(addr_disp), fx.Int32(PEER_BASE_SLOTS[0]) + d, fx.Int64, 1)
+        for d in dests
+    ]
     for i in range_constexpr(n_iter):
         e = ids[i]
-        if in_range[i] & (e >= fx.Int32(0)) & (e < fx.Int32(fz_total_experts)):
+        if in_range[i] & (e >= fx.Int32(0)) & (e < fx.Int32(experts)):
             comm_ops.atomic_add_lds(
                 fx.Int64(lds_base) + fx.Int64(e) * fx.Int64(4), fx.Int32(1)
             )
     fx.barrier()
-    tag = _arrive_hdr_tag(epoch)
-    for b in range(tid, fz_total_experts, threads):
-        count = fx.Int32(
-            fx.ptr_load(
-                lds_typed_ptr(fx.Int32(lds_base) + b * fx.Int32(4), T.i32, align=4),
-                result_type=T.i32,
+    epoch = fx.Int32(old_epoch) + fx.Int32(1)
+    row = (epoch & fx.Int32(1)) * fx.Int32(fz_npes) + rank
+    for i in range_constexpr(len(ex)):
+        if ex[i] < fx.Int32(experts):
+            count = fx.Int32(fx.ptr_load(words[i], result_type=T.i32))
+            index = row * fx.Int32(fz_epr) + ex[i] - dests[i] * fx.Int32(fz_epr)
+            comm_ops.store_i32_global_system_monotonic(
+                fx.Int64(remotes[i])
+                + fx.Int64(hdr_off)
+                + fx.Int64(index) * fx.Int64(4),
+                count | _arrive_hdr_tag(epoch),
             )
-        )
-        dest = b // fx.Int32(fz_epr)
-        local = b - dest * fx.Int32(fz_epr)
-        remote = load_at(
-            AddrBuffer(addr_disp), fx.Int32(PEER_BASE_SLOTS[0]) + dest, fx.Int64, 1
-        )
-        index = (half * fx.Int32(fz_npes) + rank) * fx.Int32(fz_epr) + local
-        comm_ops.store_i32_global_system_monotonic(
-            fx.Int64(remote) + fx.Int64(hdr_off) + fx.Int64(index) * fx.Int64(4),
-            count | tag,
-        )
 
 
 def _dispatch_tables(addr_disp, uniform):
@@ -2197,6 +2200,12 @@ def compile_mega_moe_stage1(
             )
             _stamp(ST["prod"])
 
+        def _send_headers(old_epoch):
+            emit_arrive_headers(
+                lds_base=fx.Int32(fx.ptrtoint(lds.pool.ptr)), addr_disp=addr_disp, hdr_off=HDR_OFF,
+                addr_in_idx=addr_in_idx, i32_cur_tok=i32_cur_tok, fz_k=fz_k, fz_npes=fz_npes, fz_epr=fz_epr,
+                rank=i32_rank, fz_mtpr=fz_mtpr, old_epoch=old_epoch, threads=TOTAL_THREADS)
+
         if const_expr(PROD_EARLY & 1):
             # prod_early bit 1: the producers first (see PROD_EARLY); the entry state is read after their flags.
             pe_cta = fx.Int32(fx.block_idx.x)
@@ -2214,6 +2223,9 @@ def compile_mega_moe_stage1(
             cta = fx.Int32(fx.block_idx.x)
             old_epoch = buf_copy_load(ptr_buf_tensor(fx.Int64(comm_ops.wave_uniform_i64(pe_epoch_ptr)), fx.Int32),
                 fx.Int32(entry_slot), cache_modifier=_SC0_SC1_CACHE)
+            if const_expr(ARRIVE):
+                if cta == fx.Int32(0):
+                    _send_headers(old_epoch)
             launch_epoch = fx.Int32(rocdl.readfirstlane(T.i32, old_epoch)) + fx.Int32(1)
             payload_parity, payload_expected = _epoch_vals(pe_words)
         else:
@@ -2225,6 +2237,9 @@ def compile_mega_moe_stage1(
             cta = fx.Int32(fx.block_idx.x)
             old_epoch = buf_copy_load(ptr_buf_tensor(_disp_ptr(DispatchSlot.LAUNCH_EPOCH), fx.Int32),
                 fx.Int32(entry_slot), cache_modifier=_SC0_SC1_CACHE)
+            if const_expr(ARRIVE):
+                if cta == fx.Int32(0):
+                    _send_headers(old_epoch)
             launch_epoch = fx.Int32(rocdl.readfirstlane(T.i32, old_epoch)) + fx.Int32(1)
             payload_parity, payload_expected = _next_epoch()
         if const_expr(COMB_LEAN & 2):
@@ -2251,18 +2266,6 @@ def compile_mega_moe_stage1(
         def _slot_meta_ptr(slot):
             v = _disp_ptr(slot)
             return v + meta_half if const_expr(tok_counters) else v
-
-        def _own_window(off):
-            # arrive: address of a region of this rank's own window.
-            return fx.Int64(comm_ops.wave_uniform_i64(disp_t[fx.Int32(PEER_BASE_SLOTS[0]) + i32_rank])) + fx.Int64(off)
-
-        if const_expr(ARRIVE):
-            if owner:
-                emit_arrive_headers(
-                    lds_base=fx.Int32(fx.ptrtoint(lds.pool.ptr)), addr_disp=addr_disp, hdr_off=HDR_OFF,
-                    addr_in_idx=addr_in_idx, i32_cur_tok=i32_cur_tok, fz_k=fz_k, fz_npes=fz_npes, fz_epr=fz_epr,
-                    fz_total_experts=fz_total_experts, rank=i32_rank, fz_mtpr=fz_mtpr, half=running_half,
-                    epoch=launch_epoch, threads=TOTAL_THREADS)
 
         def _retire(tx):
             # The last WG of the launch (every CTA read the entry state and took its last work, G2 and producer
@@ -2489,7 +2492,9 @@ def compile_mega_moe_stage1(
         a_g2_cnt = _sgpr_ptr(DispatchSlot.G2_CNT)
         a_g2_ready = _sgpr_ptr(DispatchSlot.G2_READY)
         if const_expr(ARR):
-            a_arrived = fx.Int64(comm_ops.wave_uniform_i64(_own_window(ARR_OFF) + meta_half))
+            # This rank's own window, for the headers and the arrival words.
+            own_win = fx.Int64(comm_ops.wave_uniform_i64(disp_t[fx.Int32(PEER_BASE_SLOTS[0]) + i32_rank]))
+            a_arrived = fx.Int64(comm_ops.wave_uniform_i64(own_win + fx.Int64(ARR_OFF) + meta_half))
         g2_lane = tid % fx.Int32(64)
         g2_wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tid // fx.Int32(64)))
         lds_base_i32 = fx.Int32(fx.ptrtoint(lds.pool.ptr))
@@ -2816,7 +2821,7 @@ def compile_mega_moe_stage1(
                 # The lane's expert's rows from every source.
                 if const_expr(ARR):
                     counts = _arrive_header_counts(
-                        _own_window(HDR_OFF), running_half, lane, fz_npes, fz_epr, launch_epoch)
+                        own_win + fx.Int64(HDR_OFF), running_half, lane, fz_npes, fz_epr, launch_epoch)
                     _stamp(ST["src"])
                     comm_ops.invalidate_l1()
                     return counts

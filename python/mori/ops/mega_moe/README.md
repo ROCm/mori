@@ -222,8 +222,8 @@ layout's activation or `"silu"`.
   split 1 and warns once.
 - MiniMax M3's MXFP4 checkpoint: x and the activation go to E2M1 with
   AITER's per_1x32 quant, as in ATOM's dense path on gfx950, and both GEMMs
-  accumulate K ascending at every row count, so every call fuses (no
-  `shared_dense` rows). That is ATOM's dense FP4 chain bit for bit where
+  accumulate K ascending at every row count, so no row count needs
+  `shared_dense`. That is ATOM's dense FP4 chain bit for bit where
   AITER's two FP4 GEMMs accumulate K in that order (aiter `0832c584ee`: up to
   640 and 1000 to 1024 tokens a rank, so all of decode). Elsewhere AITER's
   FP4 gate_up GEMM adds K in an order the fused tiles do not reproduce; where

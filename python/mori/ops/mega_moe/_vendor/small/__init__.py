@@ -19,7 +19,8 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""aiter's small-input MegaMoE kernel (66f3ad1ee5 mega_moe_small_m.py), vendored for MegaMoeOp's small path.
+"""aiter's small-input MegaMoE kernel (66f3ad1ee5 mega_moe_small_m.py, with parts of b5d9d1bac9's), vendored for
+MegaMoeOp's small path.
 
 Self-contained: nothing here imports from the parent ``_vendor`` (the big path's JIT keys stay as they are).
 ``kernel.compile_mega_moe_stage1`` is aiter's compile function plus mori's compile kwargs: ``swiglu_alpha``,
