@@ -672,9 +672,13 @@ and runs the default schedule at an M whose chunks would give one group.
 | `pipe_groups=4` | -3.4% | -0.3% | -2.6% | -2.5% |
 
 Every output was bit-for-bit the baseline's on every rank: the pipe sums the peers in the
-default reduce's order. At M=2048 the baseline is bimodal across op instances (190.6-196.1 µs
-in six calls; every pipelined call was 184.3-187.6). `pipe_groups=0` with the wider counters
-alone, which moves the payload by 0-256 bytes, was within 0.8% of the baseline.
+default reduce's order. `pipe_groups=0` with the wider counters alone, which moves the payload
+by 0-256 bytes, was within 0.8% of the baseline.
+
+At M=2048 the baseline is bimodal across op instances: 190.6-196.1 µs in the six baseline and
+A/A runs, hence the A/A's +2.4%. Every pipelined run (184.3-187.6) was still faster than every
+one of them. Two more rounds, where the baseline was not bimodal (190.7 µs both times, A/A
++0.0% and +0.4%), gave -3.8% and -3.3% at M=2048.
 
 Two more savings were measured with the pipe and are not in the op:
 - fewer scatter chunks at M=4096 and 8192;

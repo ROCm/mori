@@ -373,7 +373,7 @@ def _pipe_constraint(
         # default schedule's does, while it still pays for the pipe's in-order
         # posts and remote signals.
         return (
-            f"pipe_groups must be 0 (off) or 2-4, got {pipe_groups!r} "
+            f"pipe_groups must be 0 (off) or 2-{PIPE_TICKETS}, got {pipe_groups!r} "
             "(one group pipelines nothing)"
         )
     if quant == BF16_QUANT:

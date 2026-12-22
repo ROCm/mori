@@ -348,7 +348,8 @@ _WORKER = Path(__file__).resolve().parent / "gemm_ar_schedule_worker.py"
             marks=pytest.mark.gpu_group,
         ),
         # pipe_groups at 8 ranks, whose counters outgrow the gather's default 8 band
-        # counters (12): every M pipelined, at 2-8 chunks.
+        # counters (12): every M pipelined, at 2-8 chunks. Not gpu_group, whose
+        # launches get 4 GPUs: a pull request runs it with the 8-rank cases.
         pytest.param(
             8,
             [
@@ -362,7 +363,6 @@ _WORKER = Path(__file__).resolve().parent / "gemm_ar_schedule_worker.py"
                 "2048,4096,8192,16384",
             ],
             id="tp8-blockscale-pipe-default",
-            marks=pytest.mark.gpu_group,
         ),
         # More than one queue per peer: a peer's signals land in its queue's slot.
         pytest.param(

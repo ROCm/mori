@@ -842,8 +842,9 @@ def test_bf16_all_reduce_lands_at_the_bf16_floor(worker_results):
     assert r["refuses_fp8_a"] and r["refuses_with_scale"] and r["refuses_wrong_n"], r
 
 
-@pytest.mark.gpu_group
-@pytest.mark.parametrize("world", [4, 8])
+# gpu_group's launches get 4 GPUs, so only the 4-rank case is in it; the 8-rank
+# one runs with the other 8-rank cases.
+@pytest.mark.parametrize("world", [pytest.param(4, marks=pytest.mark.gpu_group), 8])
 def test_counters_cross_the_2_32_and_2_31_wraps(world):
     """The counters that run on from call to call, started just below 2^32 and
     then 2^31 on four ranks, and on eight, where the pipe's counters outgrow the
