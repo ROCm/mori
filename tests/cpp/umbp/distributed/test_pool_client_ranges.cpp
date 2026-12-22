@@ -31,12 +31,14 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <optional>
 #include <regex>
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "mori/application/utils/cpu_affinity.hpp"
@@ -132,6 +134,95 @@ TEST(PoolClientRangesUnit, FusedCopyDoesNotSkipUnattemptedKey) {
                                     {{32}, {32}}, {{0}, {0}}),
               (std::vector<bool>{copied, true}));
     EXPECT_EQ(fallback, source);
+  }
+}
+
+// Keep a real PoolClient reservation pending while another caller attempts
+// the local recovery path used by BackingStore::WriteCopy.
+struct PendingWriteGate {
+  std::promise<void> entered, release;
+  std::shared_future<void> released = release.get_future().share();
+  bool fail = false;
+  unsigned copies = 0;
+};
+
+class PendingWriteEngine final : public HostTestEngine {
+ public:
+  explicit PendingWriteEngine(std::shared_ptr<PendingWriteGate> gate) : gate_(std::move(gate)) {}
+  std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override {
+    if (++gate_->copies == 1) {
+      gate_->entered.set_value();
+      gate_->released.wait();
+      if (gate_->fail) {
+        class Failed final : public TransferHandle {
+         public:
+          explicit Failed(std::vector<TransferPlan> plans) : plans_(std::move(plans)) {}
+          void Wait(std::vector<TransferFailure>* failures) override {
+            for (const auto& plan : plans_)
+              failures->push_back({plan.tags, 1, "injected write failure", "test"});
+          }
+
+         private:
+          std::vector<TransferPlan> plans_;
+        };
+        return std::make_unique<Failed>(std::move(plans));
+      }
+    }
+    return HostTestEngine::Submit(std::move(plans));
+  }
+
+ private:
+  std::shared_ptr<PendingWriteGate> gate_;
+};
+
+class PendingWritePlatform final : public GatherTestPlatform {
+ public:
+  PendingWritePlatform() : GatherTestPlatform(false) {}
+  std::shared_ptr<PendingWriteGate> gate = std::make_shared<PendingWriteGate>();
+  Engines CreateTransferEngine(const PoolClientConfig&,
+                               const std::vector<BackendInstanceConfig>&) override {
+    return {std::make_unique<PendingWriteEngine>(gate), nullptr};
+  }
+};
+
+TEST(PoolClientRangesUnit, RecoveryRequiresACommittedCopyInsteadOfAcceptingPendingWrites) {
+  for (bool fail : {false, true}) {
+    SCOPED_TRACE(fail ? "first writer aborts" : "first writer commits");
+    PoolClientConfig config;
+    config.dram_page_size = 4096;
+    config.dram.buffer_sizes = {4 * config.dram_page_size};
+    auto platform = std::make_shared<PendingWritePlatform>();
+    platform->gate->fail = fail;
+    PoolClient client(config, platform);
+    ASSERT_TRUE(client.Init());
+    std::vector<char> source(32, 'a'), output(32, 0);
+    auto first = std::async(std::launch::async, [&] {
+      return client.BatchPutRanges({"a"}, {32}, {{source.data()}}, {{32}}, {{0}});
+    });
+    // Release before joining the future even when an assertion fails.
+    struct Release {
+      std::promise<void>& gate;
+      bool done = false;
+      void Run() {
+        if (!std::exchange(done, true)) gate.set_value();
+      }
+      ~Release() { Run(); }
+    } release{platform->gate->release};
+    ASSERT_EQ(platform->gate->entered.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(client.BatchRefresh({"a"}), std::vector<bool>{false});
+    EXPECT_EQ(client.BatchPutRangesHere({"a"}, {32}, {{source.data()}}, {{32}}, {{0}}),
+              std::vector<bool>{false});
+    release.Run();
+    EXPECT_EQ(first.get(), std::vector<bool>{!fail});
+    EXPECT_EQ(client.BatchRefresh({"a"}), std::vector<bool>{!fail});
+    // Retrying succeeds after either completion, and a committed duplicate
+    // needs no additional copy.
+    EXPECT_EQ(client.BatchPutRangesHere({"a"}, {32}, {{source.data()}}, {{32}}, {{0}}),
+              std::vector<bool>{true});
+    EXPECT_EQ(platform->gate->copies, fail ? 2u : 1u);
+    ASSERT_TRUE(client.Get("a", output.data(), output.size()));
+    EXPECT_EQ(output, source);
   }
 }
 

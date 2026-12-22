@@ -1154,6 +1154,7 @@ class FakeStore final : public BackingStore {
   std::vector<bool> WriteCopy(const std::string& space, const std::vector<Block>& blocks) override {
     std::lock_guard<std::mutex> lock(mutex_);
     ++copy_calls;
+    if (unknown_copy) throw BackingStoreCompletionUnknown("injected unknown recovery copy");
     std::vector<bool> stored(blocks.size(), false);
     for (size_t i = 0; i < blocks.size(); ++i) {
       const Block& block = blocks[i];
@@ -1163,6 +1164,11 @@ class FakeStore final : public BackingStore {
       if (objects_.count(name) == 0) CopyInLocked(name, block);
     }
     return stored;
+  }
+
+  void RefuseCopies(bool refuse) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    refuse_copies = refuse;
   }
 
   std::vector<bool> Read(const std::string& space, const std::vector<Block>& blocks) override {
@@ -1339,6 +1345,7 @@ class FakeStore final : public BackingStore {
   std::atomic<int> duplicate_writes{0};  // blocks a Write answered for without a copy
   std::atomic<int> copy_calls{0};        // WriteCopy calls
   bool refuse_copies = false;            // WriteCopy takes nothing (no room on this node)
+  bool unknown_copy = false;
   bool renew_on_read = false;            // a read moves the object last in `Order`
   // Keys a Write answers "already there" for though the store does not hold
   // them: the word of a master's index that has not heard of a drop.
@@ -3196,6 +3203,96 @@ TEST_F(L1StoreTest, ARecheckAtEvictionWritesAgainWhatTheStoreSilentlyDropped) {
   EXPECT_TRUE(Holds(0, fetched.slots[1], 2));
 }
 
+// A denied copy must bypass a stale master index even with refresh_on_dedup off.
+// Include an ordinary new write and a still-present stored key in the same eviction.
+TEST_F(L1StoreTest, RecheckRewritesMissingCopiesDespiteStaleDeduplication) {
+  recheck = true;
+  Bring();
+  LoadBackIntoP1({"a", "b"});
+  Cache(1, {"new"}, 7);
+  store->Drop("a");
+  store->Phantoms({"a"});
+  EvictAll(1);
+  EXPECT_EQ(StatsOf("p1").store_recheck_missing_slots, 1u);
+  EXPECT_EQ(StatsOf("p1").written_back_slots, 2u);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  EXPECT_EQ(StatsOf("p1").store_dedup_slots, 0u);
+  EXPECT_EQ(store->copy_calls, 1);
+  FetchResult fetched = manager->Fetch("p0", {"a", "b", "new"});
+  ASSERT_EQ(fetched.slots.size(), 3u);
+  EXPECT_TRUE(Holds(0, fetched.slots[0], 1));
+  EXPECT_TRUE(Holds(0, fetched.slots[1], 2));
+  EXPECT_TRUE(Holds(0, fetched.slots[2], 7));
+}
+
+TEST_F(L1StoreTest, RecheckAheadRetriesARefusedCopyWithoutBelievingTheOldIndex) {
+  recheck = true;
+  Bring(/*ahead=*/1.0);
+  LoadBackIntoP1();
+  store->Phantoms({"a"});
+  store->RefuseCopies(true);
+  store->Drop("a");
+  ASSERT_TRUE(Eventually([&] { return store->copy_calls >= 2; }));
+  EXPECT_EQ(StatsOf("p1").unstored_slots, 1u);
+  EXPECT_EQ(StatsOf("p1").written_ahead_slots, 0u);
+  EXPECT_TRUE(store->Object("a").empty());
+  store->RefuseCopies(false);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p1").unstored_slots == 0; }));
+  EvictAll(1);
+  EXPECT_EQ(StatsOf("p1").store_dedup_slots, 0u);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  FetchResult fetched = manager->Fetch("p0", {"a"});
+  ASSERT_EQ(fetched.slots.size(), 1u);
+  EXPECT_TRUE(Holds(0, fetched.slots[0], 1));
+}
+
+TEST_F(L1StoreTest, RecheckCountsARefusedRecoveryAtEvictionAsLost) {
+  recheck = true;
+  Bring();
+  LoadBackIntoP1();
+  store->Phantoms({"a"});
+  store->Drop("a");
+  store->RefuseCopies(true);
+  EvictAll(1);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 1u);
+  EXPECT_EQ(StatsOf("p1").written_back_slots, 0u);
+  EXPECT_FALSE(manager->HasPendingCopies());
+}
+
+TEST_F(L1StoreTest, ReservationRechecksVictimsAndReleasesThoseThatNeedNoWrite) {
+  recheck = true;
+  Bring();
+  LoadBackIntoP1({"a", "b"});
+  store->Phantoms({"a"});
+  store->Drop("a");
+  const auto grant = manager->Reserve("p1", kSlots);
+  ASSERT_EQ(grant.pending_slots.size(), 2u);
+  ASSERT_TRUE(manager->WaitWritable("p1", grant.reservation, grant.pending_slots).ok);
+  EXPECT_EQ(StatsOf("p1").store_rechecked_at_eviction_slots, 2u);
+  EXPECT_EQ(StatsOf("p1").store_recheck_missing_slots, 1u);
+  EXPECT_EQ(StatsOf("p1").written_back_slots, 1u);
+  EXPECT_FALSE(manager->HasPendingCopies());
+  std::memset(api->bases[1], 0xEE, kBytes);
+  FetchResult fetched = manager->Fetch("p0", {"a", "b"});
+  ASSERT_EQ(fetched.slots.size(), 2u);
+  EXPECT_TRUE(Holds(0, fetched.slots[0], 1));
+  EXPECT_TRUE(Holds(0, fetched.slots[1], 2));
+}
+
+TEST_F(L1StoreTest, RecheckRetainsSourcesWhenRecoveryCompletionIsUnknown) {
+  recheck = true;
+  Bring();
+  LoadBackIntoP1();
+  store->Drop("a");
+  store->unknown_copy = true;
+  const auto grant = manager->Allocate("p1", kSlots);
+  EXPECT_FALSE(grant.status.ok);
+  EXPECT_TRUE(manager->HasPendingCopies());
+  EXPECT_FALSE(manager->Open("p1").status.ok);
+  EXPECT_FALSE(manager->Detach("p1").ok);
+  EXPECT_EQ(store->removes, 0);
+}
+
 TEST_F(L1StoreTest, ARecheckRenewsAKeyTheStoreStillHasAndWritesNothing) {
   recheck = true;
   Bring();
@@ -3307,9 +3404,10 @@ TEST_F(L1StoreTest, AStoreThatCannotAnswerARecheckIsOfferedTheKeyAgain) {
   const PoolStats stats = StatsOf("p1");
   EXPECT_EQ(stats.store_recheck_missing_slots, 1u) << "not vouched for";
   EXPECT_EQ(stats.written_back_slots, 1u) << "offered again";
-  EXPECT_EQ(store->duplicate_writes, 1) << "which a store that has the key takes as a duplicate";
+  EXPECT_EQ(store->duplicate_writes, 0) << "an unconfirmed copy bypasses the index";
+  EXPECT_EQ(store->copy_calls, 1) << "the node can confirm its existing committed copy";
   EXPECT_EQ(store->written, 1);
-  EXPECT_EQ(stats.store_dedup_slots, 0u) << "the other switch is off: a duplicate is believed";
+  EXPECT_EQ(stats.store_dedup_slots, 0u) << "the other switch is off";
   EXPECT_EQ(stats.lost_slots, 0u);
   EXPECT_EQ(manager->Fetch("p0", {"a"}).slots.size(), 1u);
 }

@@ -650,10 +650,13 @@ class PoolClient {
   // `duplicates`, when non-null, is indexed like `results` and set true for a
   // key this node's pool answered without a copy: stored already, or another
   // writer's put of it in flight.
+  // Recovery writes require a committed copy: with `accept_in_flight` false,
+  // a pending reservation returns false so the caller can retry it later.
   void ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteRequest>& requests,
                                   std::vector<bool>* results, double* committed_bytes = nullptr,
                                   const RangedPhaseSinks* sinks = nullptr,
-                                  std::vector<bool>* duplicates = nullptr);
+                                  std::vector<bool>* duplicates = nullptr,
+                                  bool accept_in_flight = true);
   // Admitted whole-object reads queue an idempotent local install, and a full queue or failed
   // install leaves the read successful.
   void MaybeReCacheAfterRemote(const std::string& key, const void* src, size_t size);

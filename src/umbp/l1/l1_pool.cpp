@@ -1109,14 +1109,24 @@ std::vector<bool> PoolManager::WriteBack(Pool* pool, const std::vector<StoreSlot
     };
     std::vector<BackingStore::Block> blocks;
     blocks.reserve(slots.size());
+    std::vector<size_t> normal;
+    std::vector<size_t> missing;
     uint64_t bytes = 0;
-    for (size_t i = 0; i < slots.size(); ++i) blocks.push_back(block_of(i, &bytes));
+    for (size_t i = 0; i < slots.size(); ++i) {
+      if (slots[i].force_copy) {
+        missing.push_back(i);
+      } else {
+        normal.push_back(i);
+        blocks.push_back(block_of(i, &bytes));
+      }
+    }
     std::vector<bool> existed;
-    {
-      Flight flight(this, ahead ? "store write" : "store write at eviction", pool->id, slots.size(),
-                    bytes);
-      stored = StoreBlocks(call, std::move(blocks), /*write=*/true,
-                           call.refresh_on_dedup ? &existed : nullptr);
+    if (!blocks.empty()) {
+      Flight flight(this, ahead ? "store write" : "store write at eviction", pool->id,
+                    blocks.size(), bytes);
+      const auto done = StoreBlocks(call, std::move(blocks), /*write=*/true,
+                                    call.refresh_on_dedup ? &existed : nullptr);
+      for (size_t j = 0; j < normal.size(); ++j) stored[normal[j]] = done[j];
     }
     // The refresh on a deduplicated write. The store answered "already there"
     // and copied nothing: it had the key -- a block an engine loaded into its
@@ -1131,13 +1141,13 @@ std::vector<bool> PoolManager::WriteBack(Pool* pool, const std::vector<StoreSlot
     if (call.refresh_on_dedup) {
       std::vector<std::string> keys;
       std::vector<size_t> at;
-      for (size_t i = 0; i < slots.size(); ++i) {
-        if (!stored[i] || i >= existed.size() || !existed[i]) continue;
+      for (size_t j = 0; j < normal.size(); ++j) {
+        const size_t i = normal[j];
+        if (!stored[i] || j >= existed.size() || !existed[j]) continue;
         keys.push_back(slots[i].key);
         at.push_back(i);
       }
       deduplicated = keys.size();
-      std::vector<size_t> missing;
       if (!keys.empty()) {
         const std::vector<bool> held = AskStore(call, pool->id, keys);
         for (size_t j = 0; j < keys.size(); ++j) {
@@ -1148,33 +1158,37 @@ std::vector<bool> PoolManager::WriteBack(Pool* pool, const std::vector<StoreSlot
           }
         }
       }
-      if (!missing.empty()) {
-        std::vector<BackingStore::Block> copies;
-        copies.reserve(missing.size());
-        uint64_t copy_bytes = 0;
-        for (size_t i : missing) copies.push_back(block_of(i, &copy_bytes));
-        std::vector<bool> copied;
-        {
-          Flight flight(this, "store write of a key the store did not have after all", pool->id,
-                        missing.size(), copy_bytes);
-          try {
-            copied = call.store->WriteCopy(call.space, copies);
-          } catch (const BackingStoreCompletionUnknown&) {
-            throw;
-          } catch (const std::exception& error) {
-            throw BackingStoreCompletionUnknown(error.what());
-          } catch (...) {
-            throw BackingStoreCompletionUnknown("store threw without a completion proof");
-          }
+    }
+    // A recheck has already denied the copy. Do not ask the master's stale
+    // index to deduplicate it again, even when refresh_on_dedup is off.
+    if (!missing.empty()) {
+      std::vector<BackingStore::Block> copies;
+      copies.reserve(missing.size());
+      uint64_t copy_bytes = 0;
+      for (size_t i : missing) copies.push_back(block_of(i, &copy_bytes));
+      std::vector<bool> copied;
+      {
+        Flight flight(this, "store write of a key the store did not have after all", pool->id,
+                      missing.size(), copy_bytes);
+        try {
+          copied = call.store->WriteCopy(call.space, copies);
+        } catch (const BackingStoreCompletionUnknown&) {
+          throw;
+        } catch (const std::exception& error) {
+          throw BackingStoreCompletionUnknown(error.what());
+        } catch (...) {
+          throw BackingStoreCompletionUnknown("store threw without a completion proof");
         }
-        copied.resize(missing.size(), false);
-        for (size_t k = 0; k < missing.size(); ++k) {
-          if (copied[k]) {
+      }
+      copied.resize(missing.size(), false);
+      for (size_t k = 0; k < missing.size(); ++k) {
+        const size_t i = missing[k];
+        stored[i] = copied[k];
+        if (!slots[i].force_copy) {
+          if (copied[k])
             ++rewritten;
-          } else {
-            stored[missing[k]] = false;
+          else
             ++unconfirmed;
-          }
         }
       }
     }
@@ -1355,6 +1369,7 @@ size_t PoolManager::RecheckAheadLocked(std::unique_lock<std::mutex>& lock, Pool*
     // than its answer.
     if (holders.vouched > asked) continue;
     ClearStoredLocked(&holders);
+    holders.store_copy_required = true;
     ++missing;
   }
   pool = FindLocked(pool_id);
@@ -1414,6 +1429,7 @@ void PoolManager::RecheckVictims(Pool* pool, std::vector<StoreSlot>* victims,
       }
       ++missing;
       victim.recheck = false;
+      victim.force_copy = true;
     }
     to_write.push_back(std::move(victim));
   }
@@ -1440,6 +1456,7 @@ void PoolManager::MarkStoredLocked(Holders* holders) {
   if (holders->dropping) return;
   // The store took the key or supplied it: its word, as of now.
   holders->vouched = std::chrono::steady_clock::now();
+  holders->store_copy_required = false;
   if (holders->stored) return;
   for (const Holder& holder : *holders) --holder.pool->unstored;
   holders->stored = true;
@@ -1455,6 +1472,7 @@ void PoolManager::ForgetStoredLocked(Group* group) {
   for (auto& entry : group->content) {
     entry.second.dropping = 0;
     entry.second.drop_gone = false;
+    entry.second.store_copy_required = false;
     ClearStoredLocked(&entry.second);
   }
 }
@@ -1874,12 +1892,13 @@ std::vector<PoolManager::StoreKeys> PoolManager::ReleaseToStore(uint64_t bytes, 
 }
 
 int PoolManager::WritePinnedLocked(std::unique_lock<std::mutex>& lock, Pool* pool,
-                                   const std::vector<StoreSlot>& slots) {
+                                   std::vector<StoreSlot>& slots) {
   // Pinned: an eviction leaves them alone until the copy is out. A held slot
   // is read as a fetch from another pool reads it: its content has landed,
   // and its owner does not write a block it has published.
-  for (const StoreSlot& slot : slots) {
+  for (StoreSlot& slot : slots) {
     Slot& s = pool->slots[slot.slot];
+    slot.force_copy = s.content->second.store_copy_required;
     ++s.pins;
     s.content->second.writing = true;
   }
@@ -2658,7 +2677,8 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
         if (++pool->peer_held_evictions % kStoreLogEvery == 0) LogStoreLocked(pool);
       } else if (store_options_.write_at_eviction && Readable(*pool, s) &&
                  !s.content->second.dropping) {
-        victims->push_back(StoreSlot{victim, s.content->first});
+        victims->push_back(StoreSlot{victim, s.content->first, /*recheck=*/false,
+                                     s.content->second.store_copy_required});
       } else {
         ++pool->lost_slots;
       }
@@ -3321,8 +3341,14 @@ void PoolManager::ReservationWorker() {
     }
     pending_writes_.pop_front();
     if (pool->quarantined) continue;
+    // Recheck can remove victims whose store copies are still present. Every
+    // original reservation must nevertheless be unpinned and made writable.
+    std::vector<uint32_t> pinned;
+    pinned.reserve(work.slots.size());
+    for (const StoreSlot& source : work.slots) pinned.push_back(source.slot);
     lock.unlock();
     try {
+      RecheckVictims(pool, &work.slots, work.call);
       WriteBack(pool, work.slots, work.call, /*ahead=*/false);
     } catch (...) {
       // Unknown completion may leave DMA reading the old bytes indefinitely.
@@ -3334,12 +3360,12 @@ void PoolManager::ReservationWorker() {
       continue;
     }
     lock.lock();
-    for (const StoreSlot& source : work.slots) {
-      Slot& slot = pool->slots[source.slot];
+    for (uint32_t source : pinned) {
+      Slot& slot = pool->slots[source];
       --slot.pins;
       slot.writeback_pending = false;
     }
-    pool->drained_victims += work.slots.size();
+    pool->drained_victims += pinned.size();
     --pool->busy;
     idle_.notify_all();
   }

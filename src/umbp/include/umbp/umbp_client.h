@@ -144,9 +144,11 @@ class IUMBPClient {
   /// would only repeat what its index says until that node's report reaches
   /// it, so the copy is made here, where this client answers for itself; the
   /// master hears of it as of any put on this node, on the next heartbeat.
-  /// result[i]: keys[i] is stored on this node now -- a copy this node
-  /// already had counts.  False where this node has no room, and for every
-  /// key from a client with no store of its own (the default).
+  /// result[i]: keys[i] is committed on this node now -- a committed copy
+  /// this node already had counts. A pending reservation returns false so
+  /// the caller can retry after it completes. Also false where this node
+  /// has no room, and for every key from a client with no store of its own
+  /// (the default).
   virtual std::vector<bool> BatchPutRangesHere(
       const std::vector<std::string>& keys, const std::vector<size_t>& /*object_sizes*/,
       const std::vector<std::vector<uintptr_t>>& /*srcs*/,

@@ -178,8 +178,9 @@ class BackingStore {
   // the node said to hold it then denied (`Recheck`): the store copies them
   // without asking anybody whether the key exists -- onto a node that answers
   // for itself, which for a store with a master is the node this process is
-  // on. result[i]: block i is stored there now. Only made with
-  // `BackingStoreOptions::refresh_on_dedup`. No default: see `Recheck`.
+  // on. Also used after a recheck found a stored key missing, independently
+  // of refresh_on_dedup. result[i]: block i is committed there now; another
+  // writer's pending reservation does not count. No default: see `Recheck`.
   virtual std::vector<bool> WriteCopy(const std::string& space,
                                       const std::vector<Block>& blocks) = 0;
   // Fill every block's fragments with what is stored under (`space`, key);
@@ -766,6 +767,9 @@ class PoolManager {
     // The backing store was given this key's content (written ahead, or it
     // was loaded from there): its last copy needs no write when evicted.
     bool stored = false;
+    // A recheck found the copy missing. Bypass the master's possibly stale
+    // deduplication until a real write or read confirms a stored copy.
+    bool store_copy_required = false;
     // A write of this key's content to the store is in flight.
     bool writing = false;
     // Drops of this key the store has announced and not yet reported the
@@ -980,6 +984,7 @@ class PoolManager {
     // store that has not vouched for it lately: written only if the store,
     // asked now, no longer has it (`RecheckVictims`).
     bool recheck = false;
+    bool force_copy = false;  // the store has already denied this key
   };
 
   // What a store call made without the lock needs: taken under it.
@@ -1126,7 +1131,7 @@ class PoolManager {
   // Pin `slots` of `pool` and write them outside the lock (which `lock`
   // holds on entry and on return); mark what the store took as stored.
   int WritePinnedLocked(std::unique_lock<std::mutex>& lock, Pool* pool,
-                        const std::vector<StoreSlot>& slots);
+                        std::vector<StoreSlot>& slots);
   // Whether the peers are asked before a last copy is written ahead.
   bool PeerLastCopyLocked() const {
     return store_options_.peer_last_copy && peer_source_ && !peers_.empty();

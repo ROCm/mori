@@ -2033,7 +2033,7 @@ bool PoolClient::BuildRangesToContiguousItems(const std::vector<ObjectRange>& ra
 void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteRequest>& requests,
                                             std::vector<bool>* results, double* committed_bytes,
                                             const RangedPhaseSinks* sinks_or_null,
-                                            std::vector<bool>* duplicates) {
+                                            std::vector<bool>* duplicates, bool accept_in_flight) {
   static const RangedPhaseSinks kNoSinks;
   const RangedPhaseSinks& sinks = sinks_or_null != nullptr ? *sinks_or_null : kNoSinks;
   if (requests.empty()) return;
@@ -2093,7 +2093,8 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
     MediumBackend* const backend = backend_of[r];
     const auto& request = requests[r];
     const AllocateResult& alloc_res = allocations[r].allocation;
-    if (alloc_res.outcome == AllocateOutcome::kSuccessAlreadyExists || allocations[r].in_flight) {
+    if (alloc_res.outcome == AllocateOutcome::kSuccessAlreadyExists ||
+        (accept_in_flight && allocations[r].in_flight)) {
       (*results)[request.result_index] = true;
       if (duplicates != nullptr) (*duplicates)[request.result_index] = true;
       continue;
@@ -4688,7 +4689,8 @@ std::vector<bool> PoolClient::BatchPutRangesHere(
                             routes[i]->logical_tier});
   }
   double local_bytes = 0.0;
-  ExecuteLocalPutRangesBatch(local_writes, &results, &local_bytes);
+  ExecuteLocalPutRangesBatch(local_writes, &results, &local_bytes, nullptr, nullptr,
+                             /*accept_in_flight=*/false);
   static std::atomic<uint64_t> here_calls{0};
   const uint64_t call = ++here_calls;
   if (call <= 10 || call % 1000 == 0) {
