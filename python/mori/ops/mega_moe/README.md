@@ -204,33 +204,32 @@ layout's activation or `"silu"`.
   the activation and its quant, and GEMM2 into the output; the combine adds
   the routed sum to those rows. Its GEMMs accumulate K in one pass, the dense
   GEMMs' order at every row count except where aiter's tuned GEMM1 splits K
-  (with the tuned tables tested: MiniMax M3 T 33-64 and 177-192; V4.1 Flash
-  33-64, 193-240 and 449-480; V4 Pro 33-96, 129-160 and 177-256): such a rank
-  writes `shared_dense(x)` to the output first and runs without its shared
-  rows; without `shared_dense` it fuses in one pass and warns once.
-  On 8 ranks a rank given `shared_dense` also writes it first from its
-  layout's `_SH_DENSE_FROM` tokens (`op.py`: V4.1 Flash 6144, V4 Pro and
-  MiniMax M3 8192; MXFP8 or MXFP4 shared weights), where the dense GEMMs are
-  faster than the fused tiles.
-- The shared GEMM1 uses the K split of aiter's tuned dense MXFP8 GEMM for the
-  rank's row count when aiter is importable, so the result matches the dense
-  shared expert bit for bit; without aiter it uses split 1. A rank whose row
-  count the fused tiles do not reproduce, or that runs faster as routed +
-  dense (`SH_DENSE_TOKENS` in `_vendor/small/config.py`), runs the
-  routed-only kernel and adds `shared_dense(x)`. Without `shared_dense` such
-  a rank fuses; where the tiles do not reproduce the dense kernels it fuses at
-  split 1 and warns once.
-- MiniMax M3's MXFP4 checkpoint: x and the activation go to E2M1 with
-  AITER's per_1x32 quant, as in ATOM's dense path on gfx950, and both GEMMs
-  accumulate K ascending at every row count, so no row count needs
-  `shared_dense`. That is ATOM's dense FP4 chain bit for bit where
-  AITER's two FP4 GEMMs accumulate K in that order (aiter `0832c584ee`: up to
-  640 and 1000 to 1024 tokens a rank, so all of decode). Elsewhere AITER's
-  FP4 gate_up GEMM adds K in an order the fused tiles do not reproduce; where
-  a gate or up value then rounds to another activation E2M1 code (13 of 50M
-  codes at T 16384), that row's output differs. In the checks 4e-6 to 6e-5 of
-  the output values differ from ATOM's, each by at most 0.75% of its row's
-  largest value.
+  (aiter `f1408f7483`: V4.1 Flash T 17-416 and 449-512, V4 Pro 33-96, MiniMax
+  M3 33-64 and 177-192): such a rank writes `shared_dense(x)` to the output
+  first and runs without its shared rows; without `shared_dense` it fuses in
+  one pass and warns once. On 8 ranks a rank given `shared_dense` also writes
+  it first from its layout's `_SH_DENSE_FROM` tokens (`op.py`: V4.1 Flash
+  6144, V4 Pro and MiniMax M3 8192; MXFP8 or MXFP4 shared weights), where the
+  dense GEMMs are faster than the fused tiles.
+- On the small path the shared GEMM1 uses the K split of aiter's tuned dense
+  MXFP8 GEMM for the rank's row count when aiter is importable, so the result
+  matches the dense shared expert bit for bit; without aiter it uses split 1.
+  A rank whose row count the fused tiles do not reproduce (aiter `f1408f7483`:
+  V4.1 Flash T 81-128 and 145-160), or that runs faster as routed + dense
+  (`SH_DENSE_TOKENS` in `_vendor/small/config.py`), runs the routed-only
+  kernel and adds `shared_dense(x)`. Without `shared_dense` such a rank fuses;
+  where the tiles do not reproduce the dense kernels it fuses at split 1 and
+  warns once.
+- MiniMax M3's MXFP4 checkpoint: x and the activation go to E2M1 with AITER's
+  per_1x32 quant, as in ATOM's dense path on gfx950, and both GEMMs accumulate
+  K ascending at every row count, so no row count needs `shared_dense`. That
+  is ATOM's dense FP4 chain bit for bit where AITER's two FP4 GEMMs accumulate
+  K in that order (with the aiter versions tested: up to 640 and 1000 to 1024
+  tokens a rank, so all of decode). Elsewhere AITER's FP4 gate_up GEMM adds K
+  in an order the fused tiles do not reproduce; where a gate or up value then
+  rounds to another activation E2M1 code (13 of 50M codes at T 16384), that
+  row's output differs. In the checks 4e-6 to 6e-5 of the output values differ
+  from ATOM's, each by at most 0.75% of its row's largest value.
 - DeepSeek V4 Pro EP8, one instance with the shared expert for prefill and
   decode:
 
@@ -536,177 +535,203 @@ torchrun --standalone --nproc_per_node 8 tests/python/cco/mega_moe_bench.py \
 
 ## Performance
 
-MI355X, one node, against aiter `MegaMoEV2` (commit `0832c584ee`) with the
-same weights, taking aiter's fastest MegaMoE route at each T with the same row
-type on both sides. A time is one layer: the slowest rank's median in a CUDA
-graph of 8 layers, each with its own weights. Cold: a 1 GiB flush between
-layers. A ratio is mori / aiter (below 1: mori is faster).
+MI355X, one node, against aiter `MegaMoEV2` at commit `f1408f7483`
+(2026-12-22) with the same weights and the same row type on both sides. aiter
+picks its kernel per call: small-input up to 512 tokens a rank, large-input
+above. A time is one layer: the slowest rank's median in a CUDA graph of 8
+layers, each with its own weights; `max_tokens` is the largest T. Cold: a
+1 GiB flush between layers. A ratio is mori / aiter (below 1: mori is faster).
 
-Decode (small path), BF16 rows on both sides, mori / aiter over T = 1 to 512
-tokens a rank (`max_tokens` = T); aiter takes its fastest route at each T. With
-the fused shared expert, aiter runs its in-kernel shared expert (DeepSeek V4.1
-Flash) or its routed layer followed by the dense shared expert (DeepSeek V4
-Pro, MiniMax M3). For Kimi K3 its staged route is its only one.
+Decode (small path, `m_max` 512), BF16 rows on both sides, over T = 1 to 512
+tokens a rank:
 
 | Layout | Routed | Routed, cold | Fused shared expert | Fused, cold |
 |---|---|---|---|---|
-| DeepSeek V4.1 Flash EP8 | 0.907-1.006 | 0.884-1.003 | 0.869-1.012 | 0.899-1.001 |
-| DeepSeek V4.1 Flash EP4 | 0.953-0.998 | 0.937-0.993 | 0.894-1.020 | 0.894-1.000 |
-| DeepSeek V4 Pro EP8 | 0.926-1.009 | 0.913-1.005 | 0.888-0.970 | 0.879-0.976 |
-| DeepSeek V4 Pro EP4 | 0.846-0.994 | 0.825-0.998 | 0.857-0.986 | 0.859-0.964 |
-| MiniMax M3 EP8 | 0.807-0.957 | 0.801-0.960 | 0.757-0.994 | 0.756-1.019 |
-| MiniMax M3 EP4 | 0.885-0.987 | 0.862-0.974 | 0.813-0.983 | 0.813-1.010 |
-| Kimi K3 EP8 | 0.324-0.599 | 0.337-0.615 | | |
+| DeepSeek V4.1 Flash EP8 | 0.890-0.974 | 0.881-0.965 | 0.935-1.025 | 0.900-1.006 |
+| DeepSeek V4.1 Flash EP4 | 0.954-1.003 | 0.930-0.997 | 0.944-1.015 | 0.916-0.995 |
+| DeepSeek V4 Pro EP8 | 0.919-0.996 | 0.925-0.992 | 0.926-1.007 | 0.928-0.994 |
+| DeepSeek V4 Pro EP4 | 0.919-1.010 | 0.918-1.000 | 0.936-1.031 | 0.914-1.021 |
+| MiniMax M3 EP8 | 0.858-0.996 | 0.868-0.986 | 0.897-1.066 | 0.876-1.033 |
+| MiniMax M3 EP4 | 0.934-1.002 | 0.951-1.021 | 0.914-1.070 | 0.916-1.067 |
+| Kimi K3 EP8 | 0.900-1.017 | 0.894-0.981 | - | - |
 
-Prefill (big path, `m_max` 16384), mori / aiter per T. With FP8 rows
-(`comb_rows="fp8"`), aiter's routes are its large-input kernel (L; DeepSeek
-layouts), built for 1024, 2048 and 16384 tokens up to T 2048 and for 4096, 8192
-and 16384 from T 4096, and its staged route (S; `combine_wire="auto"`, FP8 rows
-from `m_max` 1024), built for 1024 and 16384 up to T 2048 and for 16384 from
-T 4096:
+Per T, routed experts, warm:
 
-| T | DeepSeek V4.1 Flash EP8 | DeepSeek V4.1 Flash EP4 | DeepSeek V4 Pro EP8 | DeepSeek V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 |
-|---|---|---|---|---|---|---|
-| 513 | 1.09 L | 1.01 L | 0.94 L | 0.67 S | 0.78 S | 0.68 S |
-| 768 | 1.05 L | 1.01 L | 0.95 L | 0.68 S | 0.71 S | 0.63 S |
-| 1024 | 1.11 L | 1.03 L | 1.01 L | 0.61 S | 0.68 S | 0.62 S |
-| 2048 | 0.87 L | 1.00 L | 0.98 L | 0.54 L | 0.59 S | 0.57 S |
-| 4096 | 0.93 L | 0.93 L | 0.95 L | 0.52 L | 0.56 S | 0.49 S |
-| 8192 | 0.86 L | 0.88 L | 0.92 L | 0.49 L | 0.54 S | 0.48 S |
-| 16384 | 0.89 L | 0.90 L | 0.95 L | 0.48 L | 0.54 S | 0.47 S |
+| T | V4.1 Flash EP8 | V4.1 Flash EP4 | V4 Pro EP8 | V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 | Kimi K3 EP8 |
+|---|---|---|---|---|---|---|---|
+| 1 | 0.96 | 0.95 | 0.94 | 0.92 | 0.93 | 0.93 | 0.94 |
+| 4 | 0.95 | 0.99 | 0.94 | 0.92 | 0.87 | 0.97 | 0.98 |
+| 8 | 0.95 | 1.00 | 0.96 | 0.97 | 0.96 | 1.00 | 0.97 |
+| 16 | 0.93 | 0.99 | 0.98 | 0.93 | 0.97 | 0.99 | 0.97 |
+| 32 | 0.95 | 0.99 | 0.99 | 0.92 | 0.97 | 0.98 | 0.95 |
+| 64 | 0.96 | 0.98 | 0.96 | 0.93 | 0.97 | 0.99 | 0.97 |
+| 96 | 0.97 | 0.99 | 0.98 | 0.93 | 0.97 | 0.99 | 1.00 |
+| 128 | 0.97 | 0.99 | 0.99 | 0.95 | 0.97 | 0.98 | 1.01 |
+| 192 | 0.96 | 1.00 | 0.99 | 0.97 | 0.97 | 0.99 | 1.02 |
+| 256 | 0.94 | 1.00 | 1.00 | 0.97 | 0.95 | 0.97 | 1.00 |
+| 320 | 0.94 | 1.00 | 0.98 | 0.98 | 1.00 | 0.96 | 0.97 |
+| 384 | 0.93 | 0.99 | 0.99 | 1.00 | 0.88 | 0.98 | 1.01 |
+| 448 | 0.91 | 0.99 | 0.95 | 1.00 | 0.89 | 0.99 | 0.95 |
+| 512 | 0.89 | 1.00 | 0.92 | 1.01 | 0.86 | 0.98 | 0.90 |
 
-| Layout | T 1024: mori / aiter us | T 4096: mori / aiter us | T 16384: mori / aiter us |
-|---|---|---|---|
-| DeepSeek V4.1 Flash EP8 | 369 / 332 | 922 / 992 | 3221 / 3634 |
-| DeepSeek V4.1 Flash EP4 | 485 / 472 | 1047 / 1128 | 3682 / 4073 |
-| DeepSeek V4 Pro EP8 | 575 / 567 | 1557 / 1646 | 5705 / 6025 |
-| DeepSeek V4 Pro EP4 | 768 / 1258 | 1767 / 3393 | 5935 / 12410 |
-| MiniMax M3 EP8 | 324 / 475 | 877 / 1579 | 3131 / 5756 |
-| MiniMax M3 EP4 | 399 / 647 | 971 / 1981 | 3387 / 7237 |
+Prefill (big path, `m_max` 16384) with FP8 rows (`comb_rows="fp8"`). aiter's
+time is the fastest of its instances built for 1024, 2048 and 16384 tokens up
+to T 2048, and for 4096, 8192 and 16384 from T 4096:
 
-With BF16 rows, aiter's only route is its staged route with
-`combine_wire="bf16"` (S), built as above; its large-input kernel sends FP8
-rows and has SiLU only:
+| T | V4.1 Flash EP8 | V4.1 Flash EP4 | V4 Pro EP8 | V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 | Kimi K3 EP8 |
+|---|---|---|---|---|---|---|---|
+| 513 | 1.04 | 1.01 | 0.90 | 0.87 | 0.85 | 0.82 | 0.92 |
+| 768 | 1.00 | 0.99 | 0.91 | 0.80 | 0.71 | 0.84 | 0.94 |
+| 1024 | 1.04 | 1.01 | 0.95 | 0.84 | 0.86 | 0.88 | 0.94 |
+| 2048 | 0.85 | 0.96 | 0.95 | 0.85 | 0.84 | 0.86 | 0.92 |
+| 4096 | 0.91 | 0.85 | 0.93 | 0.81 | 0.79 | 0.78 | 0.89 |
+| 8192 | 0.83 | 0.85 | 0.91 | 0.74 | 0.69 | 0.66 | 0.94 |
+| 16384 | 0.87 | 0.86 | 0.93 | 0.68 | 0.63 | 0.53 | 0.96 |
 
-| T | DeepSeek V4.1 Flash EP8 | DeepSeek V4.1 Flash EP4 | DeepSeek V4 Pro EP8 | DeepSeek V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 |
-|---|---|---|---|---|---|---|
-| 513 | 0.69 S | 0.69 S | 0.71 S | 0.70 S | 0.92 S | 0.77 S |
-| 768 | 0.68 S | 0.68 S | 0.70 S | 0.75 S | 0.82 S | 0.72 S |
-| 1024 | 0.68 S | 0.63 S | 0.73 S | 0.72 S | 0.81 S | 0.74 S |
-| 2048 | 0.63 S | 0.54 S | 0.67 S | 0.57 S | 0.71 S | 0.60 S |
-| 4096 | 0.62 S | 0.57 S | 0.65 S | 0.53 S | 0.64 S | 0.58 S |
-| 8192 | 0.59 S | 0.60 S | 0.62 S | 0.57 S | 0.61 S | 0.59 S |
-| 16384 | 0.61 S | 0.61 S | 0.62 S | 0.57 S | 0.60 S | 0.60 S |
+With BF16 rows, aiter built as above (Kimi K3 up to 8192):
 
-| Layout | T 1024: mori / aiter us | T 4096: mori / aiter us | T 16384: mori / aiter us |
-|---|---|---|---|
-| DeepSeek V4.1 Flash EP8 | 414 / 608 | 1060 / 1709 | 3747 / 6149 |
-| DeepSeek V4.1 Flash EP4 | 559 / 881 | 1487 / 2627 | 5794 / 9506 |
-| DeepSeek V4 Pro EP8 | 639 / 879 | 1738 / 2674 | 6316 / 10163 |
-| DeepSeek V4 Pro EP4 | 925 / 1282 | 2061 / 3871 | 8050 / 14198 |
-| MiniMax M3 EP8 | 392 / 486 | 1020 / 1603 | 3546 / 5952 |
-| MiniMax M3 EP4 | 511 / 693 | 1266 / 2174 | 4858 / 8076 |
+| T | V4.1 Flash EP8 | V4.1 Flash EP4 | V4 Pro EP8 | V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 | Kimi K3 EP8 |
+|---|---|---|---|---|---|---|---|
+| 513 | 1.02 | 0.94 | 0.94 | 0.86 | 0.81 | 0.82 | 0.90 |
+| 768 | 0.95 | 0.86 | 0.90 | 0.80 | 0.73 | 0.82 | 0.87 |
+| 1024 | 0.93 | 0.82 | 0.93 | 0.85 | 0.83 | 0.81 | 0.91 |
+| 2048 | 0.76 | 0.75 | 0.85 | 0.80 | 0.80 | 0.73 | 0.82 |
+| 4096 | 0.78 | 0.60 | 0.86 | 0.65 | 0.74 | 0.59 | 0.84 |
+| 8192 | 0.69 | 0.52 | 0.78 | 0.52 | 0.62 | 0.47 | 0.84 |
+| 16384 | 0.71 | 0.53 | 0.79 | 0.47 | 0.55 | 0.47 | - |
 
-Kimi K3 EP8 (routed experts) in us: decode on the small path (`m_max` 512) up to
-T 512, prefill on the big path (`m_max` 16384) above. aiter's staged route is
-its only one for this model at this commit. BF16 rows on both sides, aiter
-built for 256 and 512 tokens up to T 512 and for 1024 to 16384 above:
+In us, mori / aiter:
 
-| T | 1 | 4 | 16 | 64 | 128 | 256 | 384 | 512 |
+| Layout | FP8, T 513 | FP8, T 1024 | FP8, T 4096 | FP8, T 16384 | BF16, T 513 | BF16, T 1024 | BF16, T 4096 | BF16, T 16384 |
 |---|---|---|---|---|---|---|---|---|
-| mori us | 76 | 178 | 311 | 338 | 353 | 394 | 471 | 554 |
-| aiter us | 236 | 372 | 518 | 598 | 630 | 740 | 826 | 1017 |
-| mori / aiter | 0.32 | 0.48 | 0.60 | 0.56 | 0.56 | 0.53 | 0.57 | 0.54 |
+| DeepSeek V4.1 Flash EP8 | 270 / 261 | 347 / 333 | 892 / 983 | 3177 / 3638 | 286 / 281 | 378 / 405 | 987 / 1262 | 3575 / 5057 |
+| DeepSeek V4.1 Flash EP4 | 398 / 395 | 473 / 470 | 968 / 1132 | 3473 / 4051 | 415 / 441 | 491 / 602 | 1089 / 1810 | 3820 / 7238 |
+| DeepSeek V4 Pro EP8 | 416 / 465 | 552 / 583 | 1519 / 1640 | 5575 / 5988 | 442 / 470 | 581 / 625 | 1629 / 1893 | 6031 / 7588 |
+| DeepSeek V4 Pro EP4 | 661 / 759 | 743 / 887 | 1668 / 2054 | 5681 / 8352 | 664 / 773 | 784 / 924 | 1791 / 2776 | 6424 / 13606 |
+| MiniMax M3 EP8 | 256 / 300 | 319 / 373 | 859 / 1087 | 3061 / 4892 | 267 / 332 | 340 / 410 | 934 / 1265 | 3328 / 6054 |
+| MiniMax M3 EP4 | 279 / 339 | 365 / 416 | 914 / 1174 | 3123 / 5947 | 316 / 386 | 409 / 506 | 1030 / 1740 | 3646 / 7691 |
+| Kimi K3 EP8 | 521 / 568 | 770 / 820 | 2109 / 2379 | 8465 / 8803 | 556 / 621 | 814 / 891 | 2281 / 2721 | - |
 
-| T | 513 | 768 | 1024 | 2048 | 4096 | 8192 | 16384 |
+Ranks with different token counts: on 8 ranks 700 / 600 / 520 / 640 / 700 /
+300 / 0 / 513, 2048 / 1024 / 1024 / 512 / 2048 / 256 / 0 / 1500 and 8192 /
+4096 / 4096 / 2048 / 8192 / 1024 / 0 / 6000 tokens; on 4 ranks 700 / 600 /
+300 / 0, 2048 / 1024 / 512 / 0 and 8192 / 4096 / 2048 / 0:
+
+| Layout | FP8 rows | BF16 rows |
+|---|---|---|
+| DeepSeek V4.1 Flash EP8 | 1.02 / 0.88 / 0.72 | 0.96 / 0.80 / 0.65 |
+| DeepSeek V4.1 Flash EP4 | 0.99 / 0.90 / 0.85 | 0.91 / 0.65 / 0.56 |
+| DeepSeek V4 Pro EP8 | 0.89 / 0.97 / 0.92 | 0.90 / 0.85 / 0.68 |
+| DeepSeek V4 Pro EP4 | 0.91 / 0.89 / 0.69 | 0.89 / 0.71 / 0.59 |
+| MiniMax M3 EP8 | 0.80 / 0.88 / 0.68 | 0.76 / 0.85 / 0.58 |
+| MiniMax M3 EP4 | 0.84 / 0.78 / 0.72 | 0.81 / 0.71 / 0.69 |
+| Kimi K3 EP8 | 0.93 / 0.92 / 1.00 | 0.83 / 0.76 / 0.80 |
+
+Skewed routing (`--routing zipf`: the busiest rank gets about twice the rows
+of an average one):
+
+FP8 rows:
+
+| T | V4.1 Flash EP8 | V4.1 Flash EP4 | V4 Pro EP8 | V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 | Kimi K3 EP8 |
 |---|---|---|---|---|---|---|---|
-| mori us | 553 | 638 | 831 | 1324 | 2261 | 4516 | 9043 |
-| aiter us | 1032 | 1158 | 1465 | 2442 | 4064 | 7725 | 14437 |
-| mori / aiter | 0.54 | 0.55 | 0.57 | 0.54 | 0.56 | 0.58 | 0.63 |
+| 513 | 1.10 | 0.95 | 0.97 | 0.94 | 0.76 | 0.85 | 0.93 |
+| 1024 | 1.04 | 0.96 | 0.98 | 0.82 | 0.73 | 0.79 | 0.89 |
+| 2048 | 0.96 | 0.83 | 0.99 | 0.66 | 0.71 | 0.62 | 0.90 |
+| 4096 | 1.01 | 0.98 | 0.96 | 0.61 | 0.68 | 0.59 | 0.89 |
+| 8192 | 0.99 | 0.99 | 1.03 | 0.61 | 0.65 | 0.64 | 0.92 |
+| 16384 | 1.09 | 0.95 | 1.03 | 0.57 | 0.62 | 0.58 | 0.92 |
 
-Prefill with FP8 rows on both sides, aiter built as above:
+BF16 rows:
 
-| T | 513 | 768 | 1024 | 2048 | 4096 | 8192 | 16384 |
+| T | V4.1 Flash EP8 | V4.1 Flash EP4 | V4 Pro EP8 | V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 | Kimi K3 EP8 |
 |---|---|---|---|---|---|---|---|
-| mori us | 522 | 603 | 782 | 1240 | 2116 | 4229 | 8467 |
-| aiter us | 1110 | 1228 | 1530 | 2521 | 4235 | 7969 | 15049 |
-| mori / aiter | 0.47 | 0.49 | 0.51 | 0.49 | 0.50 | 0.53 | 0.56 |
+| 513 | 1.07 | 0.92 | 0.98 | 0.93 | 0.72 | 0.79 | 0.94 |
+| 1024 | 0.89 | 0.78 | 0.93 | 0.66 | 0.65 | 0.67 | 0.87 |
+| 2048 | 0.83 | 0.67 | 0.91 | 0.50 | 0.59 | 0.50 | 0.85 |
+| 4096 | 0.82 | 0.70 | 0.84 | 0.46 | 0.56 | 0.49 | 0.85 |
+| 8192 | 0.83 | 0.65 | 1.00 | 0.45 | 0.52 | 0.49 | 0.87 |
+| 16384 | 0.82 | 0.63 | 0.88 | 0.43 | 0.70 | 0.49 | - |
 
-Prefill with the fused shared expert (BF16 rows; `shared_inter` 2304 on
-DeepSeek V4.1 Flash, 3072 on DeepSeek V4 Pro and MiniMax M3), warm: the fused
-op's time over the routed-only op plus ATOM's dense shared expert (the higher
-of the two build orders):
+With the fused shared expert (`shared_inter` 2304 on DeepSeek V4.1 Flash,
+3072 on DeepSeek V4 Pro and MiniMax M3), BF16 rows, warm, decode (small path,
+`m_max` 512) up to T 512 and prefill (big path, `m_max` 16384) from T 513.
+The fused op is called with `shared_dense=` set to ATOM's dense shared expert,
+as in the example under "Shared expert": where aiter's dense GEMM kernels for
+a rank's rows are not ones the fused tiles reproduce bit for bit, and at
+`SH_DENSE_TOKENS`, it runs the routed experts alone and adds the dense result
+(the big path writes it first, as it does on 8 ranks from `_SH_DENSE_FROM`
+tokens a rank: V4.1 Flash 6144, V4 Pro and MiniMax M3 8192). MiniMax M3's
+MXFP4 shared expert fuses at every other T.
+Routed + dense is the routed-only op, then ATOM's dense shared expert and
+`routed + shared` (for the MXFP4 checkpoint on gfx950: AITER's per_1x32 FP4
+quant and `gemm_a4w4`). The fused op's time over routed + dense, in the same
+aiter-first runs:
 
-| T | DeepSeek V4.1 Flash EP8 | DeepSeek V4.1 Flash EP4 | DeepSeek V4 Pro EP8 | DeepSeek V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 |
-|---|---|---|---|---|---|---|
-| 513 | 1.04 | 0.95 | 0.96 | 1.00 | 0.83 | 0.84 |
-| 768 | 0.97 | 0.92 | 0.91 | 0.91 | 0.89 | 0.85 |
-| 1024 | 0.90 | 0.90 | 0.91 | 0.90 | 0.87 | 0.86 |
-| 2048 | 0.87 | 0.90 | 0.91 | 0.91 | 0.87 | 0.85 |
-| 4096 | 0.95 | 0.89 | 0.97 | 0.88 | 0.95 | 0.82 |
-| 8192 | 0.98 | 0.91 | 0.99 | 0.88 | 0.98 | 0.84 |
-| 16384 | 1.00 | 0.92 | 1.00 | 0.89 | 1.00 | 0.84 |
+| T | DeepSeek V4.1 Flash EP8 | DeepSeek V4.1 Flash EP4 | DeepSeek V4 Pro EP8 | DeepSeek V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 | MiniMax M3 MXFP4 EP8 | MiniMax M3 MXFP4 EP4 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 1.00 | 0.99 | 0.99 | 1.04 | 1.00 | 0.98 | 0.83 | 0.83 |
+| 8 | 0.94 | 0.93 | 1.00 | 1.00 | 0.99 | 0.98 | 0.83 | 0.86 |
+| 16 | 0.96 | 0.95 | 0.96 | 0.96 | 1.00 | 0.98 | 0.85 | 0.88 |
+| 32 | 0.96 | 0.99 | 0.96 | 0.97 | 0.97 | 0.95 | 0.86 | 0.88 |
+| 64 | 0.93 | 0.97 | 0.95 | 0.96 | 0.94 | 0.95 | 0.87 | 0.89 |
+| 96 | 1.00 | 1.00 | 0.92 | 0.97 | 0.92 | 0.94 | 0.87 | 0.91 |
+| 128 | 1.00 | 1.00 | 0.92 | 0.97 | 0.91 | 0.94 | 0.87 | 0.91 |
+| 192 | 0.93 | 0.97 | 0.92 | 0.95 | 0.91 | 0.93 | 0.88 | 0.91 |
+| 256 | 0.91 | 0.96 | 0.92 | 0.95 | 0.93 | 0.93 | 0.91 | 0.92 |
+| 320 | 0.89 | 0.96 | 0.94 | 0.97 | 0.90 | 0.90 | 0.89 | 0.92 |
+| 384 | 0.89 | 0.96 | 0.92 | 0.96 | 0.98 | 0.91 | 0.94 | 0.91 |
+| 448 | 0.91 | 0.96 | 0.96 | 0.96 | 0.96 | 0.90 | 0.94 | 0.92 |
+| 512 | 0.93 | 0.95 | 0.96 | 0.97 | 0.98 | 0.93 | 0.96 | 0.92 |
+| 513 | 0.95 | 1.00 | 0.96 | 0.97 | 0.87 | 0.90 | 0.85 | 0.87 |
+| 768 | 0.91 | 0.97 | 0.97 | 0.96 | 0.96 | 0.88 | 0.93 | 0.87 |
+| 1024 | 0.97 | 0.92 | 0.98 | 0.94 | 0.95 | 0.88 | 0.88 | 0.83 |
+| 2048 | 0.97 | 0.92 | 1.00 | 0.93 | 0.96 | 0.91 | 0.95 | 0.90 |
+| 4096 | 0.99 | 0.94 | 1.00 | 0.99 | 0.98 | 0.92 | 0.97 | 0.90 |
+| 8192 | 1.00 | 0.96 | 1.00 | 0.99 | 1.00 | 0.97 | 1.00 | 0.98 |
+| 16384 | 1.00 | 0.97 | 1.00 | 0.99 | 1.00 | 0.95 | 1.00 | 0.96 |
 
-and over aiter's staged route (`combine_wire="bf16"`) plus the same dense
-shared expert (aiter-first order):
+and over aiter's fastest (aiter-first order): its MegaMoE layer plus the same
+dense shared expert, or its own fused shared expert (`forward(shared_in=)`,
+marked i), which aiter computes in its kernels for DeepSeek V4.1 Flash and V4
+Pro at every T and for MiniMax M3 FP8 on its small-input route (up to 512
+tokens a rank), not for the MXFP4 shared expert. aiter is built for 512 and
+1024 tokens at decode and for 16384 at prefill:
 
-| T | DeepSeek V4.1 Flash EP8 | DeepSeek V4.1 Flash EP4 | DeepSeek V4 Pro EP8 | DeepSeek V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 |
-|---|---|---|---|---|---|---|
-| 513 | 0.74 | 0.66 | 0.70 | 0.71 | 0.77 | 0.67 |
-| 768 | 0.69 | 0.64 | 0.66 | 0.70 | 0.75 | 0.64 |
-| 1024 | 0.65 | 0.55 | 0.69 | 0.63 | 0.72 | 0.66 |
-| 2048 | 0.58 | 0.53 | 0.63 | 0.55 | 0.65 | 0.55 |
-| 4096 | 0.62 | 0.52 | 0.67 | 0.51 | 0.65 | 0.53 |
-| 8192 | 0.62 | 0.57 | 0.65 | 0.53 | 0.65 | 0.54 |
-| 16384 | 0.65 | 0.58 | 0.65 | 0.53 | 0.65 | 0.54 |
+| T | DeepSeek V4.1 Flash EP8 | DeepSeek V4.1 Flash EP4 | DeepSeek V4 Pro EP8 | DeepSeek V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 | MiniMax M3 MXFP4 EP8 | MiniMax M3 MXFP4 EP4 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 1.02 i | 1.02 i | 0.98 i | 1.01 i | 0.95 | 0.95 | 0.80 | 0.80 |
+| 8 | 0.99 i | 0.96 i | 1.01 i | 1.02 i | 1.07 i | 1.07 i | 0.81 | 0.86 |
+| 16 | 0.96 i | 0.94 i | 0.96 i | 0.94 i | 0.98 | 1.01 i | 0.85 | 0.87 |
+| 32 | 0.97 i | 0.97 i | 1.00 i | 0.94 i | 1.07 i | 0.99 i | 0.85 | 0.88 |
+| 64 | 0.95 i | 0.97 i | 0.96 i | 0.94 i | 1.07 i | 1.01 i | 0.84 | 0.88 |
+| 96 | 1.03 i | 1.00 i | 0.93 i | 0.94 i | 0.96 i | 0.99 i | 0.86 | 0.90 |
+| 128 | 1.01 i | 1.00 i | 0.96 i | 0.97 i | 0.92 i | 1.00 i | 0.85 | 0.89 |
+| 192 | 0.94 i | 0.96 i | 0.99 i | 0.97 i | 0.90 | 0.91 | 0.86 | 0.89 |
+| 256 | 0.94 i | 0.97 i | 1.00 i | 0.98 i | 1.01 i | 1.05 i | 0.87 | 0.89 |
+| 320 | 0.99 i | 0.97 i | 1.00 i | 0.99 i | 1.02 i | 1.04 i | 0.86 | 0.88 |
+| 384 | 0.99 i | 0.97 i | 0.99 i | 0.99 i | 0.91 i | 1.06 i | 0.83 | 0.90 |
+| 448 | 0.97 i | 0.99 i | 0.97 i | 1.01 i | 0.91 i | 1.04 i | 0.85 | 0.91 |
+| 512 | 1.01 i | 1.00 i | 0.96 i | 1.03 i | 0.93 i | 1.06 i | 0.85 | 0.90 |
+| 513 | 0.96 i | 0.95 | 0.90 | 0.85 | 0.74 | 0.75 | 0.71 | 0.72 |
+| 768 | 0.89 i | 0.86 | 0.90 i | 0.80 i | 0.74 | 0.74 | 0.71 | 0.73 |
+| 1024 | 0.90 i | 0.78 | 0.95 i | 0.82 i | 0.82 | 0.74 | 0.77 | 0.70 |
+| 2048 | 0.77 | 0.71 i | 0.87 | 0.76 | 0.80 | 0.70 | 0.79 | 0.69 |
+| 4096 | 0.82 i | 0.61 i | 0.88 | 0.68 | 0.76 | 0.61 | 0.72 | 0.60 |
+| 8192 | 0.74 i | 0.54 i | 0.81 | 0.56 | 0.68 | 0.51 | 0.65 | 0.50 |
+| 16384 | 0.74 i | 0.56 i | 0.82 | 0.54 | 0.61 | 0.51 | 0.60 | 0.50 |
 
-In us, fused / routed + dense / aiter + dense:
+In us, fused / routed + dense / aiter:
 
-| Layout | T 1024 | T 4096 | T 16384 |
-|---|---|---|---|
-| DeepSeek V4.1 Flash EP8 | 438 / 484 / 674 | 1193 / 1263 / 1903 | 4327 / 4339 / 6678 |
-| DeepSeek V4.1 Flash EP4 | 554 / 616 / 999 | 1492 / 1670 / 2847 | 5832 / 6349 / 10063 |
-| DeepSeek V4 Pro EP8 | 687 / 755 / 995 | 1998 / 2055 / 2986 | 7395 / 7419 / 11328 |
-| DeepSeek V4 Pro EP4 | 931 / 1037 / 1489 | 2114 / 2395 / 4153 | 8113 / 9151 / 15375 |
-| MiniMax M3 EP8 | 415 / 478 / 579 | 1227 / 1296 / 1859 | 4496 / 4521 / 6889 |
-| MiniMax M3 EP4 | 515 / 598 / 780 | 1280 / 1554 / 2436 | 4898 / 5815 / 9059 |
-
-MiniMax M3 with its MXFP4 shared expert (BF16 rows; the dense shared expert
-is ATOM's on gfx950: AITER's per_1x32 FP4 quant and `gemm_a4w4`), warm, decode
-(small path, `m_max` 512) up to T 512 and prefill (big path, `m_max` 16384)
-from T 513: the fused op's time over the routed-only op plus that dense shared
-expert (the higher of the two build orders), and over aiter's fastest route
-plus the same dense shared expert (aiter-first order; decode `small_m31`, at
-EP4 also `auto`; prefill the staged route with `combine_wire="bf16"`, built
-for 16384):
-
-| T | EP8: over routed + dense | EP8: over aiter + dense | EP4: over routed + dense | EP4: over aiter + dense |
-|---|---|---|---|---|
-| 1 | 0.85 | 0.78 | 0.84 | 0.78 |
-| 8 | 0.80 | 0.77 | 0.84 | 0.82 |
-| 16 | 0.84 | 0.81 | 0.86 | 0.84 |
-| 32 | 0.83 | 0.80 | 0.88 | 0.85 |
-| 64 | 0.84 | 0.80 | 0.89 | 0.86 |
-| 96 | 0.85 | 0.78 | 0.92 | 0.83 |
-| 128 | 0.85 | 0.78 | 0.92 | 0.83 |
-| 192 | 0.85 | 0.81 | 0.89 | 0.84 |
-| 256 | 0.89 | 0.75 | 0.88 | 0.84 |
-| 384 | 0.92 | 0.80 | 0.88 | 0.84 |
-| 512 | 0.92 | 0.87 | 0.90 | 0.80 |
-| 513 | 0.86 | 0.79 | 0.88 | 0.69 |
-| 768 | 0.86 | 0.73 | 0.88 | 0.66 |
-| 1024 | 0.83 | 0.69 | 0.86 | 0.66 |
-| 2048 | 0.87 | 0.65 | 0.89 | 0.56 |
-| 4096 | 0.94 | 0.65 | 0.87 | 0.53 |
-| 8192 | 0.99 | 0.64 | 0.89 | 0.55 |
-| 16384 | 1.01 | 0.64 | 0.89 | 0.56 |
-
-In us, fused / routed + dense / aiter + dense:
-
-| Layout | T 1 | T 64 | T 512 | T 1024 | T 4096 | T 16384 |
-|---|---|---|---|---|---|---|
-| MiniMax M3 EP8 | 69 / 81 / 88 | 117 / 139 / 147 | 291 / 316 / 338 | 394 / 476 / 570 | 1158 / 1236 / 1793 | 4238 / 4205 / 6575 |
-| MiniMax M3 EP4 | 67 / 80 / 86 | 185 / 207 / 214 | 339 / 378 / 425 | 518 / 600 / 781 | 1277 / 1466 / 2388 | 4899 / 5502 / 8756 |
+| Layout | T 64 | T 512 | T 1024 | T 4096 | T 16384 |
+|---|---|---|---|---|---|
+| DeepSeek V4.1 Flash EP8 | 178 / 192 / 187 | 294 / 315 / 290 | 431 / 446 / 479 | 1151 / 1160 / 1400 | 4098 / 4081 / 5523 |
+| DeepSeek V4.1 Flash EP4 | 310 / 319 / 321 | 462 / 488 / 461 | 515 / 558 / 662 | 1187 / 1260 / 1957 | 4265 / 4380 / 7579 |
+| DeepSeek V4 Pro EP8 | 317 / 335 / 329 | 502 / 523 / 524 | 671 / 687 / 709 | 1945 / 1938 / 2199 | 7142 / 7136 / 8661 |
+| DeepSeek V4 Pro EP4 | 545 / 567 / 577 | 761 / 786 / 738 | 824 / 878 / 1006 | 2055 / 2086 / 3040 | 7418 / 7459 / 13824 |
+| MiniMax M3 EP8 | 122 / 129 / 115 | 312 / 318 / 334 | 408 / 428 / 498 | 1178 / 1202 / 1542 | 4285 / 4283 / 6988 |
+| MiniMax M3 EP4 | 188 / 198 / 186 | 353 / 381 / 333 | 438 / 495 / 593 | 1216 / 1318 / 2009 | 4432 / 4650 / 8629 |
+| MiniMax M3 MXFP4 EP8 | 117 / 135 / 139 | 289 / 302 / 338 | 379 / 428 / 494 | 1085 / 1116 / 1513 | 3988 / 3995 / 6692 |
+| MiniMax M3 MXFP4 EP4 | 182 / 206 / 207 | 339 / 367 / 376 | 413 / 498 / 591 | 1130 / 1252 / 1897 | 4150 / 4317 / 8261 |
 
 ## Files
 

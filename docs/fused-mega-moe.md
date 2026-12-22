@@ -140,8 +140,8 @@ has more detail and the measurements.
   the shared expert follows the K split of aiter's tuned dense GEMM, so its
   result matches the dense shared expert bit for bit. MiniMax M3's MXFP4
   shared expert accumulates K ascending at every row count: bit for bit where
-  AITER's FP4 GEMMs do the same (aiter `0832c584ee`: up to 640 and 1000 to
-  1024 tokens a rank), and up to 6e-5 of the values off elsewhere.
+  AITER's FP4 GEMMs do the same (up to 640 and 1000 to 1024 tokens a rank with
+  the aiter versions tested), and up to 6e-5 of the values off elsewhere.
 - The op has no environment switches.
 
 ## 4. Constructor
