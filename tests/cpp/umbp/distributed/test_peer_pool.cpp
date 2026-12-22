@@ -5720,7 +5720,7 @@ TEST(PeerPoolFabricDirect, QueuedPullsAndAbortsBlockNewPushes) {
           .front()
           .commit.success;
     });
-    ASSERT_TRUE(WaitUntil([&] { return node.pool->WaitingFabricWritesForTest() == 1; }));
+    ASSERT_TRUE(WaitUntil([&] { return node.pool->FabricWriteQueuedForTest(); }));
     newcomer = std::async(std::launch::async, [&]() -> bool {
       return node.pool->PushToReader({"b"}, {{node.Range(0, 64, 64)}}, node.other).front();
     });
@@ -5732,6 +5732,105 @@ TEST(PeerPoolFabricDirect, QueuedPullsAndAbortsBlockNewPushes) {
     EXPECT_TRUE(writer.get());
     EXPECT_TRUE(newcomer.get());
   }
+}
+
+// The other way round: pulls that keep arriving do not keep a push out. The
+// push here comes to wait behind a pull, and whenever a pull is done the next
+// one is already waiting for the lock; the push gets its turn all the same.
+TEST(PeerPoolFabricDirect, PullsThatKeepArrivingDoNotKeepAPushOut) {
+  using namespace std::chrono_literals;
+  constexpr size_t kPulls = 64;
+  FabricDirectNode node(/*tier_pages=*/kPulls + 8);
+  {
+    auto request = PutRequest("a", "dram");
+    request.size = 64;
+    const auto slot = node.pool->BatchAllocate({request}).front();
+    ASSERT_EQ(slot.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+    ASSERT_TRUE(
+        node.pool->BatchCommit({PoolCommitRequest{{slot.backend_id, slot.allocation.slot_id}, "a"}})
+            .front()
+            .commit.success);
+  }
+  std::mutex mutex;
+  std::condition_variable changed;
+  size_t begun = 0;     // pulls whose copy has begun: one at a time, each holds the lock
+  size_t let_go = 0;    // how many of them may finish
+  bool pushed = false;  // the push's copy has begun
+  std::thread::id pusher;
+  // Holds every pull in its copy until the test lets it go; the push runs
+  // straight through, and is noted.
+  node.engine.before_copy = [&] {
+    std::unique_lock<std::mutex> lock(mutex);
+    if (std::this_thread::get_id() == pusher) {
+      pushed = true;
+      changed.notify_all();
+      return;
+    }
+    const size_t mine = ++begun;
+    changed.notify_all();
+    changed.wait(lock, [&] { return let_go >= mine; });
+  };
+  const auto happens = [&](const std::function<bool()>& what) {
+    std::unique_lock<std::mutex> lock(mutex);
+    return changed.wait_for(lock, 5s, what);
+  };
+  const auto pulling = [&](size_t i) {
+    const std::string key = "w" + std::to_string(i);
+    const auto slot = node.pool->BatchAllocate({node.Write(key, 64)}).front();
+    EXPECT_TRUE(slot.owner_pull);
+    return std::async(std::launch::async, [&node, slot, key]() -> bool {
+      return node.pool
+          ->BatchCommit({FabricDirectNode::Commit(slot, key, {node.Range(0, 64, 64)})}, &node.other)
+          .front()
+          .commit.success;
+    });
+  };
+  // No ASSERT from here to the line that lets the pulls go: a future from
+  // std::async joins its thread when destroyed, and a held pull never ends.
+  std::vector<std::future<bool>> pulls;
+  // One pull is copying, a second waits for the lock, and then the push arrives.
+  pulls.push_back(pulling(0));
+  bool in_step = happens([&] { return begun == 1; });
+  pulls.push_back(pulling(1));
+  in_step = in_step && WaitUntil([&] { return node.pool->FabricWriteQueuedForTest(); });
+  auto pushing = std::async(std::launch::async, [&]() -> bool {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      pusher = std::this_thread::get_id();
+    }
+    return node.pool->PushToReader({"a"}, {{node.Range(0, 64, 0)}}, node.other).front();
+  });
+  bool got_in = false;
+  while (in_step && !got_in && pulls.size() < kPulls) {
+    // The pull that is copying is done; the one that waited takes the lock,
+    // unless the push does.
+    const size_t next = pulls.size();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      let_go = begun;
+    }
+    changed.notify_all();
+    in_step = happens([&] { return pushed || begun == next; });
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      got_in = pushed;
+    }
+    if (!in_step || got_in) break;
+    // Another pull arrives and waits, before the one that is copying is done.
+    pulls.push_back(pulling(next));
+    in_step = WaitUntil([&] { return node.pool->FabricWriteQueuedForTest(); });
+    std::this_thread::sleep_for(5ms);
+  }
+  const size_t arrived = pulls.size();
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    let_go = kPulls;
+  }
+  changed.notify_all();
+  EXPECT_TRUE(in_step);
+  EXPECT_TRUE(got_in) << "the push was still waiting when " << arrived << " pulls had arrived";
+  EXPECT_TRUE(pushing.get());
+  for (auto& pull : pulls) EXPECT_TRUE(pull.get());
 }
 
 }  // namespace
