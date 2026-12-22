@@ -692,10 +692,11 @@ TEST_F(SsdBackendTest, BusyBatchRollsBackEveryNewReservation) {
   ASSERT_TRUE(Put(backend, "large-b", Payload(2 * kPageSize, 3)));
   ASSERT_TRUE(backend->BatchResolve({"blocker"}, false)[0].found);  // one page remains leased
 
-  auto resolved = backend->BatchResolve({"large-a", "large-b"}, false);
-  ASSERT_EQ(resolved.size(), 2u);
+  auto resolved = backend->BatchResolve({"large-a", "absent", "large-b"}, false);
+  ASSERT_EQ(resolved.size(), 3u);
   EXPECT_EQ(resolved[0].outcome, ResolveOutcome::kBusy);
-  EXPECT_EQ(resolved[1].outcome, ResolveOutcome::kBusy);
+  EXPECT_EQ(resolved[1].outcome, ResolveOutcome::kMissing);
+  EXPECT_EQ(resolved[2].outcome, ResolveOutcome::kBusy);
 
   // The first two-page reservation was returned when the second could not fit.
   EXPECT_EQ(PagesInUse(), 1u);
