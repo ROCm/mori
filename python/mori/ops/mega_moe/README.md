@@ -558,37 +558,37 @@ rows and has SiLU only:
 
 Kimi K3 EP8 (routed experts) runs decode and prefill on the big path, up to
 T 512 on an instance of `m_max` 512 and above on one of 16384 (which takes 5 to
-7 % longer from T 4 to 256, about 10 % at T 1, and no longer from T 384).
+8 % longer up to T 256 and no longer from T 384).
 aiter's staged route is its only one for this model at this commit. BF16 rows
 on both sides, aiter built for 256 and 512 tokens up to T 512 and for 1024 to
 16384 above:
 
 | T | 1 | 4 | 16 | 64 | 128 | 256 | 384 | 512 |
 |---|---|---|---|---|---|---|---|---|
-| mori us | 164 | 258 | 395 | 431 | 440 | 460 | 519 | 566 |
-| aiter us | 236 | 373 | 514 | 601 | 633 | 744 | 823 | 1025 |
-| mori / aiter | 0.69 | 0.69 | 0.77 | 0.72 | 0.69 | 0.62 | 0.63 | 0.55 |
+| mori us | 152 | 258 | 395 | 429 | 438 | 461 | 509 | 553 |
+| aiter us | 237 | 373 | 520 | 601 | 639 | 748 | 830 | 1035 |
+| mori / aiter | 0.64 | 0.69 | 0.76 | 0.71 | 0.69 | 0.62 | 0.61 | 0.53 |
 
 | T | 513 | 768 | 1024 | 2048 | 4096 | 8192 | 16384 |
 |---|---|---|---|---|---|---|---|
-| mori us | 572 | 673 | 849 | 1333 | 2283 | 4562 | 9131 |
-| aiter us | 1028 | 1159 | 1464 | 2436 | 4063 | 7710 | 14422 |
-| mori / aiter | 0.56 | 0.58 | 0.58 | 0.55 | 0.56 | 0.59 | 0.63 |
+| mori us | 553 | 638 | 831 | 1324 | 2261 | 4516 | 9043 |
+| aiter us | 1032 | 1158 | 1465 | 2442 | 4064 | 7725 | 14437 |
+| mori / aiter | 0.54 | 0.55 | 0.57 | 0.54 | 0.56 | 0.58 | 0.63 |
 
 FP8 rows on both sides, aiter built for 1024 tokens up to T 512 (its staged
 route sends FP8 rows from there) and as above past it:
 
 | T | 1 | 4 | 16 | 64 | 128 | 256 | 384 | 512 |
 |---|---|---|---|---|---|---|---|---|
-| mori us | 173 | 266 | 401 | 438 | 447 | 463 | 504 | 536 |
-| aiter us | 247 | 381 | 530 | 608 | 659 | 774 | 882 | 1070 |
-| mori / aiter | 0.70 | 0.70 | 0.76 | 0.72 | 0.68 | 0.60 | 0.57 | 0.50 |
+| mori us | 161 | 267 | 399 | 435 | 445 | 459 | 493 | 527 |
+| aiter us | 248 | 385 | 531 | 611 | 654 | 766 | 875 | 1076 |
+| mori / aiter | 0.65 | 0.69 | 0.75 | 0.71 | 0.68 | 0.60 | 0.56 | 0.49 |
 
 | T | 513 | 768 | 1024 | 2048 | 4096 | 8192 | 16384 |
 |---|---|---|---|---|---|---|---|
-| mori us | 539 | 593 | 798 | 1259 | 2146 | 4284 | 8585 |
-| aiter us | 1103 | 1226 | 1525 | 2513 | 4232 | 7989 | 15012 |
-| mori / aiter | 0.49 | 0.48 | 0.52 | 0.50 | 0.51 | 0.54 | 0.57 |
+| mori us | 522 | 603 | 782 | 1240 | 2116 | 4229 | 8467 |
+| aiter us | 1110 | 1228 | 1530 | 2521 | 4235 | 7969 | 15049 |
+| mori / aiter | 0.47 | 0.49 | 0.51 | 0.49 | 0.50 | 0.53 | 0.56 |
 
 Prefill with the fused shared expert (BF16 rows; `shared_inter` 2304 on
 DeepSeek V4.1 Flash, 3072 on DeepSeek V4 Pro and MiniMax M3), warm: the fused

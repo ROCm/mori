@@ -85,7 +85,7 @@ _TILE_OPT = dict(
     hoist_prologue=True, kpipe=1, a_dbuf=1, xcd_order=True, xcd_steal=2, fin_off=True
 )
 #: at 128 rows an expert's tail tile runs 32 or 64 rows of MFMAs when the rest is padding (aiter's short and
-#: mid tails; 64 or 96 rows in ``_KIND96_CALL``'s calls)
+#: mid tails; other rows in ``_TAIL_ROWS_CALL``'s calls)
 _TILE_OPT_SBM = {
     128: dict(sa_pack=True, epi_remat=1, short_rows=32, mid_rows=64),
     64: dict(kunroll=2),
@@ -130,7 +130,10 @@ _G1_EARLY_SPANS: dict[tuple, tuple] = {
         (2560, 3583, 96, 8),
         (3584, 1 << 15, 128, 8),
     ),  # MiniMax M3 EP8
-    (True, 8, 112, 3584, 3072, 16): ((768, 4096, 144, 11),),  # Kimi K3 EP8
+    (True, 8, 112, 3584, 3072, 16): (
+        (512, 1023, 144, 13),
+        (1024, 4096, 144, 11),
+    ),  # Kimi K3 EP8
 }
 #: rows of each run, at most, that quant pass 1 covers and the prepare puts itself (whole chunks)
 _EARLY_ROWS = 512
@@ -202,13 +205,15 @@ _PUB64_TO: dict[tuple, int] = {
         ((4, 32, 6144, 3072, 4), 416),  # MiniMax M3 EP4
     )
 }
-#: GEMM1's tail tiles run 64 or 96 rows (elsewhere 32 or 64) in calls of these tokens (inclusive), by the same key: where
-#: many experts get 65 to 96 rows past a multiple of 128
-_KIND96_CALL: dict[tuple, tuple] = {
-    (False, 8, 48, 7168, 3072, 6): (513, 800),  # V4 Pro EP8
-    (True, 8, 16, 6144, 3072, 4): (257, 352),  # MiniMax M3 EP8
-    (False, 4, 32, 6144, 3072, 4): (577, 800),  # MiniMax M3 EP4
-    (True, 4, 32, 6144, 3072, 4): (513, 720),
+#: rows a 128-row GEMM1 tail tile runs (short, mid; elsewhere 32, 64, and 128 for a fuller one) in calls of these tokens
+#: (inclusive), by the same key: (from, to, short, mid), where many experts get 65 to 96 rows past a multiple of 128
+_TAIL_ROWS_CALL: dict[tuple, tuple] = {
+    (False, 8, 48, 7168, 3072, 6): (513, 800, 64, 96),  # V4 Pro EP8
+    (True, 8, 16, 6144, 3072, 4): (257, 352, 64, 96),  # MiniMax M3 EP8
+    (False, 4, 32, 6144, 3072, 4): (577, 800, 64, 96),  # MiniMax M3 EP4
+    (True, 4, 32, 6144, 3072, 4): (513, 720, 64, 96),
+    (False, 8, 112, 3584, 3072, 16): (480, 767, 32, 96),  # Kimi K3 EP8
+    (True, 8, 112, 3584, 3072, 16): (480, 767, 32, 96),
 }
 #: GEMM1 fold tiles (an expert's last m-tile of at most 16 rows runs in the m-tile before it) in calls of these tokens
 #: (inclusive ranges), by the same key: where many experts get a few rows more than a multiple of 128
@@ -279,7 +284,7 @@ _SBM128_FROM = {
     (4, 96, 7168, 3072, 6): (1024, 832),  # V4 Pro EP4
     (4, 96, 5120, 2304, 6): (1024, 832),  # V4.1 Flash EP4
     (4, 32, 6144, 3072, 4): (1024, 928),  # M3 EP4
-    (8, 112, 3584, 3072, 16): (352, 352),  # Kimi K3 EP8
+    (8, 112, 3584, 3072, 16): (379, 379),  # Kimi K3 EP8
 }
 #: calls of at most this many tokens on a rank build the layout in one workgroup (above it every worker does)
 _LAY1_MAX = 256
@@ -377,6 +382,8 @@ _G2_TAIL: dict[tuple, tuple] = {
     (True, 8, 16, 6144, 3072, 4): (8, 639),  # MiniMax M3 EP8
     (False, 4, 32, 6144, 3072, 4): (257, 1024),  # MiniMax M3 EP4
     (True, 4, 32, 6144, 3072, 4): (257, 512),  # MiniMax M3 EP4
+    (False, 8, 112, 3584, 3072, 16): (0, 768),  # Kimi K3 EP8
+    (True, 8, 112, 3584, 3072, 16): (0, 256),  # Kimi K3 EP8
 }
 
 
@@ -730,7 +737,7 @@ class MegaMoeOp:
         # GEMM1 tiles published at once (128-row and 64-row builds), GEMM1 fold tiles: in calls of these tokens
         self._pub, self._pub64, self._fold = _PUB_CALL.get(lk, ()), _PUB64_TO.get(lk, 0), _FOLD_CALL.get(lk, ())
         self._xt_to = _XCD_TILE_TO.get(lk[1:], 0)
-        self._kind96 = _KIND96_CALL.get(lk, (1, 0))  # GEMM1's tail tiles of 64 / 96 rows
+        self._tails = _TAIL_ROWS_CALL.get(lk, (1, 0, 0, 0))
         if self._rule & 1:
             if epr > 64:
                 self._lay1_max = 0
@@ -1113,7 +1120,7 @@ class MegaMoeOp:
         ``pad_skip``, ``no_plan``, ``eager``, ``solo``, ``lay1``, ``cact``, the g1small choices, the
         GEMM2 item, the early workgroups, the sixteenths of GEMM1 they run first, the return over both engines, the
         loads-first combine, GEMM1 tiles published at once with ``epi_t0``, GEMM1 fold tiles, an m-tile's work items on
-        one XCD, GEMM1 tail tiles of 64 / 96 rows, GEMM2's ``tail``, merged return rows' J).
+        one XCD, the rows GEMM1's tail tiles run, GEMM2's ``tail``, merged return rows' J).
         A rank with less than 3/4 of the call's largest token count takes the build of that
         many: its experts get rows from every rank. A merging call takes the build of at least the threshold's tokens,
         without ``tail``."""
@@ -1140,7 +1147,7 @@ class MegaMoeOp:
             not eager and self._sort_block_m(tokens) == 128 and not self._small_for(tokens)[2]
             and any(a <= tokens <= b for a, b in self._fold),
             not eager and tokens <= self._xt_to,
-            self._sort_block_m(tokens) == 128 and self._kind96[0] <= tokens <= self._kind96[1],
+            self._tails[2:] if self._sort_block_m(tokens) == 128 and self._tails[0] <= tokens <= self._tails[1] else (),
             self._g2_for(tokens)[3] == 3 and self._g2_tail[0] <= tokens <= self._g2_tail[1],
         )
 
@@ -1182,14 +1189,14 @@ class MegaMoeOp:
         return self._shp[fp4]
 
     def _build(self, key: tuple, x, ids, wts, w) -> _Build:
-        sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, k96, tail, mg = key
+        sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, tails, tail, mg = key
         g2bm, g2bn, g2lr, g2hk = g2
         if g2 != _G2_DEFAULT and (g2bm == sbm or g2hk):
             # a row tile of one sort tile has no padding half to skip; with half_k the half item skips it
             pad_skip = False
         # the shared weights' format: its own phase
         fp4 = self._sh_big and _sh_fp4(w)
-        key = (sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, k96, tail, mg, fp4)
+        key = (sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, tails, tail, mg, fp4)
         b = self._builds.get(key)
         if b is not None:
             return b
@@ -1211,8 +1218,8 @@ class MegaMoeOp:
             kw["fx_bits"] = kw.get("fx_bits", 0) | 128
         if fold:
             kw["fold_rows"] = 16
-        if k96:
-            kw.update(short_rows=64, mid_rows=96)
+        if tails:
+            kw.update(short_rows=tails[0], mid_rows=tails[1])
         if lay1:
             kw["lay1"] = True
         if xt:
@@ -1244,7 +1251,7 @@ class MegaMoeOp:
             + (f"_ca{_COMB_ACT}" if cact else "") + ("_ly2" if lay1 else "")
             + (f"_ws{small[0]}{small[1]}n{small[2]}" if any(small) else "") + (f"s{small[3]}" if small[3] else "")
             + (f"_khm{kw['khm']}" if kw.get("khm") else "") + ("_et0" if kw.get("epi_t0") else "") + ("_el" if kw.get("epi_lean") else "")
-            + ("_dma" if kw.get("kpipe") == 2 else "") + ("_fd16" if fold else "") + ("_xt" if xt else "") + ("_k96" if k96 else "")
+            + ("_dma" if kw.get("kpipe") == 2 else "") + ("_fd16" if fold else "") + ("_xt" if xt else "") + (f"_ts{tails[0]}m{tails[1]}" if tails else "")
             + (f"_ldf{self._comb_ldf}" if self._comb_ldf else "")
             + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}{'t' if tail else ''}")
             + (f"_ew{early}" if early else "") + (f"f{efrac}" if efrac else "") + ("_rcp" if self.act == "silu" else "")
