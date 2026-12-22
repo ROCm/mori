@@ -184,6 +184,7 @@ def test_large_calls():
     assert not bad, bad
 
 
+@pytest.mark.ci_full
 @_gpus(4)
 def test_96_experts_per_rank():
     """V4.1 Flash on 4 ranks (384 experts, 96 a rank: two experts a lane in the per-expert wave tables)
@@ -221,6 +222,7 @@ def test_merged_rows_of_uneven_calls_and_repeated_ids():
         assert not bad, (key, bad)
 
 
+@pytest.mark.ci_full
 @requires_world
 def test_swigluoai_activation():
     """MiniMax M3's ``act="swigluoai"`` (alpha 1.702, limit 7) through every case."""
@@ -230,6 +232,7 @@ def test_swigluoai_activation():
         assert not bad, (key, bad)
 
 
+@pytest.mark.ci_full
 @requires_world
 def test_kimi_k3(k3_cases):
     """Kimi K3's routed experts on 8 ranks (896 experts, 112 a rank, top-16, hidden 3584, ``act="situv2"``)
@@ -251,6 +254,7 @@ def test_kimi_k3(k3_cases):
         assert sum(r["rows"] for r in recs["p2p"]) > 0, recs["p2p"]
 
 
+@pytest.mark.ci_full
 @requires_world
 def test_kimi_k3_calls_of_two_passes(k3_cases):
     """One pass holds 4096 K3 tokens: on an ``m_max`` 8192 instance 8192 and 5000 tokens per rank run as two."""
@@ -258,6 +262,7 @@ def test_kimi_k3_calls_of_two_passes(k3_cases):
     assert not bad, bad
 
 
+@pytest.mark.ci_full
 @requires_world
 def test_more_experts_than_threads_and_a_full_combine(k3_cases):
     """K3's 896 experts exceed a workgroup's 512 threads: ranks with at most 256 tokens, which sort nothing, must
@@ -321,6 +326,7 @@ def test_small_path_kimi_k3():
         assert not bad, (key, bad)
 
 
+@pytest.mark.ci_full
 @_gpus(4)
 def test_small_path_m3_ep4():
     """The small path's EP4 layout (4 ranks x 32 experts, its own tables): ``test_small_path_m3``'s
@@ -333,7 +339,11 @@ def test_small_path_m3_ep4():
 
 
 @pytest.mark.parametrize(
-    "world", [pytest.param(8, marks=_gpus(8)), pytest.param(4, marks=_gpus(4))]
+    "world",
+    [
+        pytest.param(8, marks=[_gpus(8), pytest.mark.ci_full]),
+        pytest.param(4, marks=_gpus(4)),
+    ],
 )
 def test_small_path_v4_flash(world):
     """V4.1 Flash (384 experts) on an m_max 256 instance: ``test_small_path_m3``'s cases at the default
@@ -346,6 +356,7 @@ def test_small_path_v4_flash(world):
         assert not bad, (key, bad)
 
 
+@pytest.mark.ci_full
 @pytest.mark.parametrize(
     "world", [pytest.param(8, marks=_gpus(8)), pytest.param(4, marks=_gpus(4))]
 )
@@ -368,11 +379,11 @@ def test_small_path_v4_flash_fp8_rows(world, rows):
 @pytest.mark.parametrize(
     "world,net,rows,top",
     [
-        pytest.param(8, "m3", "bf16", 512, marks=_gpus(8)),
-        pytest.param(8, "k3", "fp8", 448, marks=_gpus(8)),
-        pytest.param(4, "m3", "bf16", 512, marks=_gpus(4)),
+        pytest.param(8, "m3", "bf16", 512, marks=[_gpus(8), pytest.mark.ci_full]),
+        pytest.param(8, "k3", "fp8", 448, marks=[_gpus(8), pytest.mark.ci_full]),
+        pytest.param(4, "m3", "bf16", 512, marks=[_gpus(4), pytest.mark.ci_full]),
         pytest.param(4, "m3", "fp8", 288, marks=_gpus(4)),
-        pytest.param(4, "v4flash", "bf16", 512, marks=_gpus(4)),
+        pytest.param(4, "v4flash", "bf16", 512, marks=[_gpus(4), pytest.mark.ci_full]),
     ],
 )
 def test_small_and_big_calls_on_one_instance(world, net, rows, top):
@@ -380,10 +391,10 @@ def test_small_and_big_calls_on_one_instance(world, net, rows, top):
     path picked by ``max_tokens=``, a late rank, then one graph holding a small and a big call,
     captured after ``warmup()`` with no earlier call, into ``out`` buffers allocated inside the
     capture; plus what a call and the constructor refuse. M3 on 8 ranks and on 4 (EP4); Kimi K3 on 8; V4.1 Flash
-    on 4 (96 experts a rank on both paths). ``top``: calls of more tokens take the big path (``_SMALL_TO``). K3 without
-    ``warmup()``, which ``test_kimi_k3`` and ``test_small_path_kimi_k3`` run.
+    on 4 (96 experts a rank on both paths). ``top``: calls of more tokens take the big path (``_SMALL_TO``). Only M3 on 8
+    ranks calls ``warmup()``, which compiles many times the builds the calls use.
     """
-    warm = ["--no-warmup"] if net == "k3" else []
+    warm = [] if (world, net) == (8, "m3") else ["--no-warmup"]
     recs = _run_cases(
         "--case", "mixed", "--net", net, "--comb-rows", rows, *warm, world=world
     )
