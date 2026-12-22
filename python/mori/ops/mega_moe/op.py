@@ -398,6 +398,12 @@ class MegaMoeOp:
                 [self.mem.ptr + self.off_comb + (p - dc.lsa_rank) * dc.per_rank_size for p in range(world)],
                 dtype=torch.int64, device=self.device,
             )
+            # Each peer's 4-slot physical-expert count ring buffer in Stage1 symmetric memory.
+            dc_prep = self.prep.dev_comm
+            self.p2p_phys_cnt = torch.tensor(
+                [self.prep.mem.ptr + a.off_phys_cnt + (p - dc_prep.lsa_rank) * dc_prep.per_rank_size for p in range(world)],
+                dtype=torch.int64, device=self.device,
+            )
             max_tiles = self.tables.nvm // MIN_SBM + 2
             self.cdone = torch.zeros((max_tiles + 1) * CDONE_STRIDE, **i32)
             # [rows past the end of S, rows outside their closed-form run], read by stats()
@@ -606,10 +612,17 @@ class MegaMoeOp:
         if route_state is not None:
             if self._route_update is None:
                 self._route_update = _dispatch.compile_route_state_update(
-                    npes=self.world_size, epr=self.epr, num_slots=ROUTE_LUT_SLOTS
+                    npes=self.world_size,
+                    epr=self.epr,
+                    phys_cnt_stride=self.prep.arena.phys_cnt_stride,
+                    num_slots=ROUTE_LUT_SLOTS,
                 )
             _run_compiled(
-                self._route_update, fx.Int64(route_state.data_ptr()), fx.Stream(st.cuda_stream)
+                self._route_update,
+                fx.Int64(route_state.data_ptr()),
+                fx.Int64(self.p2p_phys_cnt.data_ptr()),
+                fx.Int64(self.prep.expected.data_ptr()),
+                fx.Stream(st.cuda_stream),
             )
         if self._tel_reporter is not None:
             self._tel_reporter.maybe_snapshot(st)

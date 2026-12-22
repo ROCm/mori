@@ -639,3 +639,86 @@ def test_route_state_layout_and_placement_update():
     slots = hash_route_slot(torch.arange(4096), rank=3)
     counts = torch.bincount(slots, minlength=16)
     assert counts.min().item() > 200 and counts.max().item() < 310
+
+
+def test_arena_phys_cnt_ring_alignment():
+    """Verify Arena reserves a 128B-aligned 4-slot symmetric ring buffer for global phys counts."""
+    from mori.ops.mega_moe.dispatch import Arena
+
+    a = Arena(npes=8, cap=2048, hidden=5120, experts_per_rank=48, topk=6)
+    assert a.phys_cnt_stride % 128 == 0
+    assert a.phys_cnt_stride >= a.experts_per_rank * 4
+    assert a.off_phys_cnt % 128 == 0
+    assert a.total_bytes == a.off_phys_cnt + 4 * a.phys_cnt_stride
+
+
+def test_global_coordinate_descent_hetero_dp_and_chain():
+    """Reference check: global phys_cnt sum is LUT-invariant, and 2-round coordinate descent
+    solves both heterogeneous-DP imbalance and 3-hop coupled chains."""
+    import torch
+
+    epr, world, e_log, slots = 48, 4, 128, 16
+    per_r = e_log // world
+    # 3-hop chain: (0,1), (1,2), (2,3), (3,0) + single-replica experts on each rank.
+    reps = [[r * epr + i] for r in range(world) for i in range(per_r)]
+    for i in range(16):
+        reps[0 * per_r + i].append(1 * epr + per_r + i)
+        reps[1 * per_r + i].append(2 * epr + per_r + i)
+        reps[2 * per_r + i].append(3 * epr + per_r + i)
+        reps[3 * per_r + i].append(0 * epr + per_r + i)
+
+    # Rank 0 single-replica experts are heavily overloaded; shared chain pairs carry heavy traffic.
+    demand = [100] * e_log
+    for e in range(16, 32):
+        demand[e] = 800  # Rank 0 single-replica burst
+    for e in list(range(0, 16)) + list(range(32, 48)) + list(range(64, 80)):
+        demand[e] = 600  # Shared (0,1), (1,2), (2,3)
+
+    # Verify LUT invariance: ANY split of demand across replicas sums back to exact demand[e].
+    phys_cnt = [0] * (world * epr)
+    for e, ps in enumerate(reps):
+        if len(ps) == 1:
+            phys_cnt[ps[0]] += demand[e]
+        else:
+            split = int(demand[e] * 0.25)
+            phys_cnt[ps[0]] += split
+            phys_cnt[ps[1]] += demand[e] - split
+    reconstructed = [sum(phys_cnt[p] for p in ps) for ps in reps]
+    assert reconstructed == demand
+
+    # Compare 1-pass greedy vs 2-round coupled coordinate descent (matching dispatch.py _route_update).
+    def solve(cd_rounds: int):
+        rank_load = [0] * world
+        for e, ps in enumerate(reps):
+            if len(ps) == 1:
+                rank_load[ps[0] // epr] += demand[e] * slots
+        k0 = [slots // 2] * e_log
+        mean_d = sum(demand) // e_log
+        for tier in (0, 1):
+            for e, ps in enumerate(reps):
+                if len(ps) == 2 and ((tier == 0 and demand[e] >= mean_d) or (tier == 1 and demand[e] < mean_d)):
+                    chunk = max(1, (demand[e] * slots + slots - 1) // slots)
+                    o0, o1 = ps[0] // epr, ps[1] // epr
+                    l0, l1 = rank_load[o0], rank_load[o1]
+                    k = max(0, min(slots, (l1 - l0 + slots * chunk + chunk) // (2 * chunk)))
+                    k0[e] = k
+                    rank_load[o0] = l0 + k * chunk
+                    rank_load[o1] = l1 + (slots - k) * chunk
+        for _ in range(cd_rounds):
+            for e, ps in enumerate(reps):
+                if len(ps) == 2:
+                    chunk = max(1, (demand[e] * slots + slots - 1) // slots)
+                    o0, o1 = ps[0] // epr, ps[1] // epr
+                    l0 = rank_load[o0] - k0[e] * chunk
+                    l1 = rank_load[o1] - (slots - k0[e]) * chunk
+                    k = max(0, min(slots, (l1 - l0 + slots * chunk + chunk) // (2 * chunk)))
+                    k0[e] = k
+                    rank_load[o0] = l0 + k * chunk
+                    rank_load[o1] = l1 + (slots - k) * chunk
+        return rank_load
+
+    rl_greedy = solve(cd_rounds=0)
+    rl_cd2 = solve(cd_rounds=2)
+    # 2-round coordinate descent strictly reduces max-min spread across the 3-hop chain.
+    assert max(rl_cd2) <= max(rl_greedy)
+    assert (max(rl_cd2) - min(rl_cd2)) < (max(rl_greedy) - min(rl_greedy))
