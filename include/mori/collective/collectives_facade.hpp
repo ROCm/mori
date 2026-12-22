@@ -411,6 +411,9 @@ class CollectivesFacade {
   // copies (and reducing, for reduce-scatter); a no-op if none is pending.
   hipError_t AsyncDone(hipStream_t stream);
 
+  // Whether an async start awaits AsyncDone.
+  bool AsyncPending() const { return pending_.op != AsyncOp::kNone; }
+
   // All-to-all: addrs[p] = {chunk sent to peer p, recv slot for sender p}, one
   // pair per peer (addrs.size() == npes). Pure byte movement, so chunkBytes is
   // the per-peer chunk byte count. Push needs the recv slots in the symmetric
