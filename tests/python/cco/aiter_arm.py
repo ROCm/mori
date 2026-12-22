@@ -174,7 +174,7 @@ def make_aiter_layer(
     plan = moe._bundle_plan
     routes = len(plan.small_m_mtprs) + (1 if plan.large_m else 0)
     layer = AiterLayer(moe, route, int(m_max), world, sync_max=routes > 1)
-    layer.cfg = dict(hidden=hidden, inter=inter, limit=limit)
+    layer.cfg = dict(hidden=hidden, inter=inter, limit=limit, act=act)
     if rank == 0:
         print(
             f"[aiter_arm] route={route} m_max={m_max} wire={combine_wire} small_m={plan.small_m_mtprs} "
@@ -202,11 +202,13 @@ class SharedIn:
     activation is aiter's silu_and_mul_mxfp8 (ATOM's Expert), "split": silu_and_mul then per_1x32_mx_quant.
     """
 
-    def __init__(self, device, hidden, inter, limit, seed=5, copies=1):
+    def __init__(self, device, hidden, inter, limit, seed=5, copies=1, act="silu"):
         from aiter import dtypes
         from aiter.ops.shuffle import shuffle_weight
 
         self.dev, self.hidden, self.inter, self.limit = device, hidden, inter, limit
+        # act "swigluoai" (MiniMax M3): 1x32 scales, as aiter's test builds them; the kernels read them block-major
+        self.oai = act == "swigluoai"
         gen = torch.Generator(device=device).manual_seed(seed)
         e8 = dtypes.fp8_e8m0
 
@@ -215,9 +217,9 @@ class SharedIn:
                 torch.float8_e4m3fn
             )
             scale = torch.randint(
-                117,
-                122,
-                (rows // 32, cols // 32),
+                122 if self.oai else 117,
+                126 if self.oai else 122,
+                (rows if self.oai else rows // 32, cols // 32),
                 device=device,
                 generator=gen,
                 dtype=torch.uint8,
@@ -232,11 +234,25 @@ class SharedIn:
         self.sets = [base] + [
             tuple(t.clone() for t in base) for _ in range(max(1, copies) - 1)
         ]
+        self._ks_of, self._ks = None, None
         self.layer = 0
         self.pairs = {}
 
     def select_layer(self, layer):
         self.layer = layer % len(self.sets)
+
+    def _kscales(self):
+        """The current set's scales as aiter's kernels read them (M3: block-major), converted once a ``sets`` list
+        (the bench replaces it with the chain's copies before the first call)."""
+        if self._ks_of is not self.sets:
+            self._ks_of, self._ks = self.sets, [(b, d) for _, b, _, d in self.sets]
+            if self.oai:
+                from aiter.ops.flydsl.kernels.mega_moe.weights import (
+                    block_major_shared_scales as bm,
+                )
+
+                self._ks = [(bm(b), bm(d)) for b, d in self._ks]
+        return self._ks[self.layer]
 
     def prep(self, x):
         """x's MXFP8 pair into this row count's static buffers (the seam's output)."""
@@ -265,6 +281,7 @@ class SharedIn:
 
         e8 = dtypes.fp8_e8m0
         gate_up, gate_up_scale, down, down_scale = self.sets[self.layer]
+        k_gu_scale, k_dn_scale = self._kscales()
         rows = int(x.shape[0])
         if pre:
             if rows not in self.pairs or not torch.cuda.is_current_stream_capturing():
@@ -289,7 +306,15 @@ class SharedIn:
                 dtype=dtypes.bf16,
                 isBpreshuffled=True,
             )
-            if act == "fused":
+            if self.oai:
+                from aiter import swiglu_and_mul
+
+                mid = torch.empty(
+                    (rows, self.inter), dtype=dtypes.bf16, device=x.device
+                )
+                swiglu_and_mul(mid, gu)
+                mid_fp8, mid_scale = per_1x32_mx_quant(mid, quant_mode="fp8")
+            elif act == "fused":
                 import aiter
 
                 mid_fp8 = torch.empty(
@@ -314,15 +339,18 @@ class SharedIn:
                 isBpreshuffled=True,
             )
 
-        return SharedExpertInput(
+        kw = dict(
             x_fp8=x_fp8,
             x_scale=x_scale.view(e8),
             gate_up=gate_up,
-            gate_up_scale=gate_up_scale,
+            gate_up_scale=k_gu_scale,
             down=down,
-            down_scale=down_scale,
-            dense=dense,
+            down_scale=k_dn_scale,
         )
+        # aiter main's input has no dense run (a call past the kernels' limits raises): the arm keeps it
+        s = SharedExpertInput(**kw)
+        s.dense = dense
+        return s
 
 
 class ProShared:
@@ -460,6 +488,11 @@ class AiterSharedLayer:
     def _shared(self, x):
         return self.shared(x, pre=self.pre, act=self.act)
 
+    def _takes(self, mt):
+        """Whether the call computes shared_in in aiter's kernels (fused modes, a route that takes it); else the arm
+        runs routed + the dense run (aiter main raises past its limits)."""
+        return self.fused and self.moe.shared_in_violation(mt) is None
+
     def __call__(self, x, topk_weights, topk_ids):
         rows = int(x.shape[0])
         x = x.contiguous()
@@ -468,26 +501,33 @@ class AiterSharedLayer:
         mt = self.base._max_tokens(rows)
         if not self.shin:
             return self._serial_or_alt(x, w, ids, mt, rows)
+        take = self._takes(mt)
         capturing = torch.cuda.is_current_stream_capturing()
         if self.fused and not capturing and rows and rows not in self.checked:
+            # the first eager call of each T: in aiter's kernels (bit for bit against routed + dense) or not
             self.checked.add(rows)
-            s1 = self._shared(x)
-            got = self._fwd(x, w, ids, mt, s1, "1")[:rows].clone()
-            routed = self.moe.forward(
-                x, w, ids, max_tokens=mt
-            )[:rows].clone()
-            ref = routed + self._shared(x).dense()
-            bad = int((got.view(torch.int16) != ref.view(torch.int16)).sum().item())
-            t = torch.tensor([bad, int(not s1.used_dense), 1], dtype=torch.int64)
+            bad = 0
+            if take:
+                s1 = self._shared(x)
+                got = self._fwd(x, w, ids, mt, s1, "1")[:rows].clone()
+                routed = self.moe.forward(x, w, ids, max_tokens=mt)[:rows].clone()
+                ref = routed + self._shared(x).dense()
+                bad = int((got.view(torch.int16) != ref.view(torch.int16)).sum().item())
+            t = torch.tensor([bad, int(take), 1], dtype=torch.int64)
             dist.all_reduce(t)
             self.paths[rows] = (int(t[1]), int(t[2]))
             if self.rank == 0:
                 print(
                     f"[aiter_arm] SHIN_CHECK {self.name} T={rows} max_tokens={mt} "
                     f"route={self.moe._route(rows, mt)[0]} in_kernel_ranks={int(t[1])}/{int(t[2])} "
-                    f"bad_elements={int(t[0])} {'PASS' if int(t[0]) == 0 else 'FAIL'}",
+                    f"bad_elements={int(t[0])} "
+                    f"{('PASS' if int(t[0]) == 0 else 'FAIL') if take else 'routed+dense'}",
                     flush=True,
                 )
+        if not take:
+            # routed + the dense run (aiter main raises on shared_in past its limits)
+            routed = self.moe.forward(x, w, ids, max_tokens=mt)
+            return routed[:rows] + self._shared(x).dense() if rows else routed
         s = self._shared(x)
         return self._fwd(x, w, ids, mt, s, self.env)
 
@@ -532,6 +572,12 @@ def shared_layer(
         return AiterSharedLayer(layer, layer._pro_shared, mode, rank)
     if not hasattr(layer, "_shared_in"):
         layer._shared_in = SharedIn(
-            layer.moe.dev, cfg["hidden"], cfg["inter"], cfg["limit"], seed, copies
+            layer.moe.dev,
+            cfg["hidden"],
+            cfg["inter"],
+            cfg["limit"],
+            seed,
+            copies,
+            act=cfg.get("act", "silu"),
         )
     return AiterSharedLayer(layer, layer._shared_in, mode, rank)
