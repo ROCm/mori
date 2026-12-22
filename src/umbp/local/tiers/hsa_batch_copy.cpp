@@ -292,10 +292,10 @@ bool HsaBatchCopyAvailable() {
                                                (fan_out_host && std::strcmp(b2b, "1") == 0));
     if (!acceptable) {
       MORI_UMBP_WARN(
-          "[HsaBatchCopy] UMBP_HBM_COPY_HSA is set but HSA_SDMA_LINEAR_B2B={} is not in the "
-          "environment: ROCr's other modes are slower than hipMemcpy or hang on this GPU, "
+          "[HsaBatchCopy] a caller requested HSA copies but HSA_SDMA_LINEAR_B2B={} (expected {}): "
+          "ROCr's other modes are slower than hipMemcpy or hang on this GPU, "
           "keeping hipMemcpy",
-          want);
+          b2b == nullptr ? "(unset)" : b2b, want);
       return false;
     }
     if (fan_out_host && std::strcmp(b2b, want) != 0) {

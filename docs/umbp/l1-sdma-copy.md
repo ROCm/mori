@@ -17,7 +17,9 @@ export UMBP_L1_GATHER_COPY=0
 
 Set `HSA_SDMA_LINEAR_B2B` before the process's first HIP call. The standalone
 server sets it automatically, unless explicitly set by the caller, when either
-the L1 or HbmCopyEngine batch-copy switch requests batching. Embedded users must
+the HbmCopyEngine switch requests batching, or the L1 switch does with
+`UMBP_L1_GATHER_COPY=0`. A startup warning explains an L1 switch masked by
+the gather engine. Embedded users must
 set it themselves before initializing HIP. This path requires ROCr headers and
 runtime with `hsa_amd_memory_async_batch_copy` support.
 
@@ -62,7 +64,9 @@ completion is unknown, it latches batching off and retains potentially live
 descriptors and signals. `CopyBatchTracked` returns `drained=false`, preserving
 PoolManager's source pins/destination writers and quarantine behavior. It must
 not retry those writes through HIP: a HIP stream/device wait cannot establish
-completion of raw HSA operations. The legacy bool API throws on this outcome.
+completion of raw HSA operations. The legacy bool API throws on this outcome. A HIP fallback whose stream wait
+fails first tries a device-wide drain; only a failed device drain reports
+unknown HIP completion. This cannot be used to drain raw HSA work.
 
 ## Validation
 

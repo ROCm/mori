@@ -341,6 +341,17 @@ target_link_options(
   -Wl,--wrap=hipStreamCreateWithFlags)
 add_test(NAME test_l1_hip_copy COMMAND test_l1_hip_copy)
 
+# Fault handling also runs on CPU CI, through the real HipMemoryApi.
+umbp_add_gtest_binary(test_l1_hip_copy_cpu umbp_l1 hip::host)
+target_link_options(test_l1_hip_copy_cpu PRIVATE
+  -Wl,--wrap=hipGetDevice -Wl,--wrap=hipSetDevice
+  -Wl,--wrap=hipStreamCreateWithFlags -Wl,--wrap=hipMemcpyAsync
+  -Wl,--wrap=hipStreamSynchronize -Wl,--wrap=hipDeviceSynchronize
+  -Wl,--wrap=hipDeviceCanAccessPeer -Wl,--wrap=hipDeviceEnablePeerAccess
+  -Wl,--wrap=hipGetLastError)
+add_test(NAME test_l1_hip_copy_cpu COMMAND test_l1_hip_copy_cpu)
+
+
 # The direct L1 path: fragmented SDMA batches and the NoCU fallbacks. Its own
 # main sets ROCr's B2B mode before HIP initialization.
 add_executable(test_l1_hsa_copy test_l1_hsa_copy.cpp)

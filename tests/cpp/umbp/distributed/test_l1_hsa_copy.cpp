@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "umbp/common/hsa_batch_copy.h"
@@ -67,7 +68,12 @@ struct DeviceBuffer {
 
 class L1HsaCopyTest : public ::testing::Test {
  protected:
+  std::optional<std::string> saved_env_0;
+  std::optional<std::string> saved_env_1;
   void SetUp() override {
+    if (const char* raw = std::getenv("UMBP_L1_HSA_BATCH")) saved_env_0 = raw;
+    if (const char* raw = std::getenv("UMBP_HBM_COPY_HSA")) saved_env_1 = raw;
+
     ::setenv("UMBP_L1_HSA_BATCH", "1", 1);
     ::setenv("UMBP_HBM_COPY_HSA", "0", 1);
     int count = 0;
@@ -82,7 +88,16 @@ class L1HsaCopyTest : public ::testing::Test {
     api = MakeHipMemoryApi();
   }
 
-  void TearDown() override { ::setenv("UMBP_L1_HSA_BATCH", "1", 1); }
+  void TearDown() override {
+    if (saved_env_0)
+      ::setenv("UMBP_L1_HSA_BATCH", saved_env_0->c_str(), 1);
+    else
+      ::unsetenv("UMBP_L1_HSA_BATCH");
+    if (saved_env_1)
+      ::setenv("UMBP_HBM_COPY_HSA", saved_env_1->c_str(), 1);
+    else
+      ::unsetenv("UMBP_HBM_COPY_HSA");
+  }
 
   // Source bytes vary by offset. Reversed destination slots simulate eviction
   // reuse, with sentinel-filled gaps verified in full after the copy returns.
