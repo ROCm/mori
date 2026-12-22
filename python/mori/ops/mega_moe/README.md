@@ -439,19 +439,19 @@ T 4096:
 
 | T | DeepSeek V4.1 Flash EP8 | DeepSeek V4.1 Flash EP4 | DeepSeek V4 Pro EP8 | DeepSeek V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 |
 |---|---|---|---|---|---|---|
-| 513 | 1.08 L | 1.01 L | 0.94 L | 0.67 S | 0.78 S | 0.68 S |
+| 513 | 1.09 L | 1.01 L | 0.94 L | 0.67 S | 0.78 S | 0.68 S |
 | 768 | 1.05 L | 1.01 L | 0.95 L | 0.68 S | 0.71 S | 0.63 S |
-| 1024 | 1.11 L | 1.03 L | 1.04 L | 0.61 S | 0.68 S | 0.62 S |
-| 2048 | 0.88 L | 1.00 L | 0.98 L | 0.54 L | 0.59 S | 0.57 S |
+| 1024 | 1.11 L | 1.03 L | 1.01 L | 0.61 S | 0.68 S | 0.62 S |
+| 2048 | 0.87 L | 1.00 L | 0.98 L | 0.54 L | 0.59 S | 0.57 S |
 | 4096 | 0.96 L | 0.93 L | 0.95 L | 0.52 L | 0.56 S | 0.49 S |
 | 8192 | 0.86 L | 0.88 L | 0.92 L | 0.49 L | 0.54 S | 0.48 S |
 | 16384 | 0.89 L | 0.90 L | 0.95 L | 0.48 L | 0.54 S | 0.47 S |
 
 | Layout | T 1024: mori / aiter us | T 4096: mori / aiter us | T 16384: mori / aiter us |
 |---|---|---|---|
-| DeepSeek V4.1 Flash EP8 | 367 / 331 | 952 / 990 | 3227 / 3636 |
+| DeepSeek V4.1 Flash EP8 | 369 / 332 | 952 / 990 | 3227 / 3636 |
 | DeepSeek V4.1 Flash EP4 | 485 / 472 | 1047 / 1128 | 3682 / 4073 |
-| DeepSeek V4 Pro EP8 | 586 / 565 | 1557 / 1646 | 5705 / 6025 |
+| DeepSeek V4 Pro EP8 | 575 / 567 | 1557 / 1646 | 5705 / 6025 |
 | DeepSeek V4 Pro EP4 | 768 / 1258 | 1767 / 3393 | 5935 / 12410 |
 | MiniMax M3 EP8 | 324 / 475 | 877 / 1579 | 3131 / 5756 |
 | MiniMax M3 EP4 | 399 / 647 | 971 / 1981 | 3387 / 7237 |
@@ -462,22 +462,22 @@ rows and has SiLU only:
 
 | T | DeepSeek V4.1 Flash EP8 | DeepSeek V4.1 Flash EP4 | DeepSeek V4 Pro EP8 | DeepSeek V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 |
 |---|---|---|---|---|---|---|
-| 513 | 0.69 S | 0.69 S | 0.71 S | 0.70 S | 0.92 S | 0.78 S |
-| 768 | 0.68 S | 0.69 S | 0.70 S | 0.75 S | 0.82 S | 0.73 S |
-| 1024 | 0.68 S | 0.64 S | 0.73 S | 0.72 S | 0.81 S | 0.75 S |
-| 2048 | 0.63 S | 0.55 S | 0.67 S | 0.57 S | 0.71 S | 0.61 S |
-| 4096 | 0.62 S | 0.58 S | 0.65 S | 0.55 S | 0.64 S | 0.60 S |
-| 8192 | 0.60 S | 0.62 S | 0.62 S | 0.58 S | 0.61 S | 0.61 S |
-| 16384 | 0.62 S | 0.63 S | 0.62 S | 0.58 S | 0.60 S | 0.62 S |
+| 513 | 0.69 S | 0.69 S | 0.71 S | 0.70 S | 0.92 S | 0.77 S |
+| 768 | 0.68 S | 0.69 S | 0.70 S | 0.75 S | 0.82 S | 0.72 S |
+| 1024 | 0.68 S | 0.64 S | 0.73 S | 0.72 S | 0.81 S | 0.74 S |
+| 2048 | 0.63 S | 0.55 S | 0.67 S | 0.57 S | 0.71 S | 0.60 S |
+| 4096 | 0.62 S | 0.57 S | 0.65 S | 0.53 S | 0.64 S | 0.58 S |
+| 8192 | 0.60 S | 0.60 S | 0.62 S | 0.57 S | 0.61 S | 0.59 S |
+| 16384 | 0.62 S | 0.61 S | 0.62 S | 0.57 S | 0.60 S | 0.60 S |
 
 | Layout | T 1024: mori / aiter us | T 4096: mori / aiter us | T 16384: mori / aiter us |
 |---|---|---|---|
 | DeepSeek V4.1 Flash EP8 | 414 / 608 | 1080 / 1733 | 3821 / 6144 |
-| DeepSeek V4.1 Flash EP4 | 562 / 882 | 1529 / 2625 | 5952 / 9507 |
+| DeepSeek V4.1 Flash EP4 | 562 / 882 | 1487 / 2627 | 5794 / 9506 |
 | DeepSeek V4 Pro EP8 | 639 / 879 | 1738 / 2674 | 6316 / 10163 |
-| DeepSeek V4 Pro EP4 | 925 / 1282 | 2121 / 3877 | 8273 / 14209 |
+| DeepSeek V4 Pro EP4 | 925 / 1282 | 2061 / 3871 | 8050 / 14198 |
 | MiniMax M3 EP8 | 392 / 486 | 1020 / 1603 | 3546 / 5952 |
-| MiniMax M3 EP4 | 519 / 694 | 1300 / 2174 | 4977 / 8073 |
+| MiniMax M3 EP4 | 511 / 693 | 1266 / 2174 | 4858 / 8076 |
 
 Prefill with the fused shared expert (MiniMax M3, `shared_inter=3072`, BF16
 rows): the fused op's time over the routed-only op plus ATOM's dense shared
