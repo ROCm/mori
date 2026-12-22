@@ -26,8 +26,9 @@ ATOM's Expert on block-scaled weights), with ``routed.add_(shared)``.
 Every case runs ``mm_shared_check.py --part check`` (one torchrun): eager calls at the decode token counts and every
 GEMM1 K split, per-rank token counts with empty ranks and mixed splits, a late rank, back-to-back graph replays with
 fresh inputs, back-to-back calls with a late rank, the routed-only fallback with ``shared_dense``, a routed op with
-``shared_dense`` (its routed sum plus it), and the arguments the constructor and a call refuse. MiniMax M3's big path
-(m_max 4096): eager calls up to m_max, per-rank token counts with empty ranks, graph replays and a late rank.
+``shared_dense`` (its routed sum plus it), and the arguments the constructor and a call refuse. The big path of every
+layout (m_max 4096): eager calls up to m_max, per-rank token counts with empty ranks, graph replays, a late rank and
+the split-K row counts with ``shared_dense``.
 """
 
 from __future__ import annotations
@@ -105,9 +106,10 @@ def test_dsv4_shared_mode_ep4_matches_the_dense_shared_expert(net):
 
 
 @_gpus(8)
-def test_shared_big_path_ep8_matches_the_dense_shared_expert():
-    """MiniMax M3 big path (m_max 4096): routed + shared in the fused prefill launch, bit-identical at EP8."""
-    lines = _check(8, cases="big", m_max=4096)
+@pytest.mark.parametrize("net", ["m3", "flash", "v4_pro"])
+def test_shared_big_path_ep8_matches_the_dense_shared_expert(net):
+    """Big path (m_max 4096): routed + shared in the fused prefill launch, bit-identical at EP8."""
+    lines = _check(8, net, cases="big", m_max=4096)
     assert len([ln for ln in lines if ln.startswith("CHECK big_eager")]) >= 6, lines
 
 

@@ -158,13 +158,6 @@ _G1_TN, _G1_SH = (256, 2), (32, 2)
 _VMM_EXTRA = 512 << 20
 #: shared expert weight-scale grids (MegaMoeSharedWeights.scale_block) by the dense format's key (config SH_FORMAT)
 _SH_GRID = {1: "1x32", 32: "32x32", 128: "128x128"}
-#: the layouts whose big path computes the shared expert too, with their activation
-_SH_BIG_ACT = {
-    _scfg.LAYOUT: "swigluoai",
-    _scfg.LAYOUT_EP4: "swigluoai",
-    _scfg.LAYOUT_V41F4: "silu",
-    _scfg.LAYOUT_V4P4: "silu",
-}
 #: the layouts with a fused shared expert (config SH_FORMAT), for the error message
 _SH_LAYOUT_NAMES = ", ".join(
     f"{name} {lay}"
@@ -232,7 +225,7 @@ _RULE_DEFAULT: dict[tuple, int] = {
 
 
 #: GEMM2's ``tail`` in calls of these tokens (inclusive) with 128 x 512 items, by (bf16 rows, ranks, experts a rank,
-#: hidden, inter, topk)
+#: hidden, inter, topk), in big-path calls without the shared expert
 _G2_TAIL: dict[tuple, tuple] = {
     (False, 8, 48, 5120, 2304, 6): (513, 2048),  # V4.1 Flash EP8
     (True, 8, 48, 5120, 2304, 6): (1024, 1024),  # V4.1 Flash EP8
@@ -522,9 +515,8 @@ class MegaMoeOp:
         ``bf16(f32(routed) + f32(shared))``, routed and shared each rounded to bf16 first (the framework's
         ``routed.add_(shared)``). The shared expert gives the bits of AITER's dense path for the layout (MiniMax M3:
         1x32 scales, swigluoai; DeepSeek V4.1 Flash: 32x32 blocks, V4 Pro: 128x128 blocks and group-128 quants, the
-        clamped SiLU-mul). Needs ``swiglu_limit`` > 0; MiniMax M3 and DeepSeek V4 EP4 run it on the big path too (its
-        tiles after GEMM2, ``shared_big``), DeepSeek V4 EP8 needs every call on the small path (the small path on,
-        ``m_max`` at most its capacity); otherwise ``ValueError``.
+        clamped SiLU-mul). Needs ``swiglu_limit`` > 0; with the layout's activation the big path runs it too (its
+        tiles after GEMM2, ``shared_big``), with another every call takes the small path; otherwise ``ValueError``.
         ``comb_rows``: the format of the expert rows on their way back to the token's rank, ``"bf16"`` (default;
         each row ``bf16(f32(row) * f32(weight))``, summed in f32 in top-k slot order and rounded once: aiter's
         ``combine_wire="bf16"``; the small path sends bf16 rows on every rank) or ``"fp8"`` (1x32 MX fp8 with e8m0
@@ -631,13 +623,16 @@ class MegaMoeOp:
                 f"swiglu_limit > 0, got {self.swiglu_limit}"
             )
         self._sh_block, self._sh_key, self._sh_group = 1, "1x32", 32
-        # the shared expert on the big path too (_SH_BIG_ACT)
+        # the shared expert on the big path too, with the layout's activation
         self._sh_big, self._sh_off, self._sh_warned = False, None, False
         if self.shared_inter:
             # the weight-scale grid and x / activation quant group of the layout's dense shared expert
             self._sh_key, self._sh_group = _scfg.SH_FORMAT[(world, epr, hidden, inter, topk)]
             self._sh_block = {v: k for k, v in _SH_GRID.items()}[self._sh_key]
-            self._sh_big = _SH_BIG_ACT.get((world, epr, hidden, inter, topk)) == act
+            self._sh_big = _scfg.LAYOUT_ACT.get((world, epr, hidden, inter, topk)) == act
+            if self._sh_big:
+                # the shared tiles fill GEMM2's tail: its late claims only cost there
+                self._g2_tail = (1, 0)
         # Token indices are packed with ``log2(max_tok)`` bits; the windows hold at least 16 rows, and one
         # pass's tokens (a call of more runs as several passes, _call_passes)
         self.m_max = m_max
@@ -1094,9 +1089,9 @@ class MegaMoeOp:
           tiles do not reproduce, or whose ``T`` is in config SH_DENSE_TOKENS, runs the
           routed-only kernel and adds ``shared_dense(x)`` (bit for bit the dense path); without it that rank fuses
           (at K split 1 where the rows are not reproduced, with a warning).
-        - Shared-expert op, big path (MiniMax M3, DeepSeek V4 EP4): a rank whose ``T`` rows take a split-K dense
-          GEMM1 writes ``shared_dense(x)`` to the output first and launches without its shared rows (the combine
-          adds the routed sum to them); without it that rank fuses at K split 1, with a warning."""
+        - Shared-expert op, big path: a rank whose ``T`` rows take a split-K dense GEMM1 writes ``shared_dense(x)``
+          to the output first and launches without its shared rows (the combine adds the routed sum to them);
+          without it that rank fuses at K split 1, with a warning."""
         if self.prep is None:
             raise RuntimeError("this MegaMoeOp has been closed")
         if torch.cuda.current_device() != self.device.index:
