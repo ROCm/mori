@@ -213,10 +213,10 @@ _G2_WIDE_MIN_INTER = 3072
 #: average at most 3/4 of a GEMM1 M tile
 #: bit 1's 128 x 512 calls by (bf16 rows, > 64 experts a rank): token ranges a rank (inclusive)
 _RULE_G2_SPANS = {
-    (True, True): ((513, 1024),),
+    (True, True): ((513, 1024), (2048, 2559)),
     (False, True): ((513, 1024), (2048, 4096)),
-    (True, False): ((1024, 2048),),
-    (False, False): ((513, 2048),),
+    (True, False): ((1024, 8192),),
+    (False, False): ((513, 8192),),
 }
 #: the rule bits by (bf16 rows, ranks, experts a rank, hidden, inter, topk); 0 elsewhere
 _RULE_DEFAULT: dict[tuple, int] = {
