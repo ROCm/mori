@@ -339,9 +339,9 @@ def _small_cap(op) -> int:
 
 
 def _is_small(op, max_tokens=None) -> bool:
-    """The op's selection rule: small iff cap > 0 and (the hint, else m_max) <= cap."""
-    cap = _small_cap(op)
-    return cap > 0 and (op.m_max if max_tokens is None else max_tokens) <= cap
+    """The op's selection rule: small iff (the hint, else m_max) <= the largest one its small path serves (0: off)."""
+    top = int(op._small_top)
+    return top > 0 and (op.m_max if max_tokens is None else max_tokens) <= top
 
 
 def _fp8_senders(op, model, tokens, salt, kind="uniform"):

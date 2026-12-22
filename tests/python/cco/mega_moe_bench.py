@@ -619,9 +619,9 @@ def small_cap(op) -> int:
 
 
 def is_small(op, max_tokens=None) -> bool:
-    """The op's selection rule: small iff cap > 0 and (the hint, else m_max) <= cap."""
-    cap = small_cap(op)
-    return cap > 0 and (op.m_max if max_tokens is None else max_tokens) <= cap
+    """The op's selection rule: small iff (the hint, else m_max) <= the largest one its small path serves (0: off)."""
+    top = int(getattr(op, "_small_top", small_cap(op)) or 0)
+    return top > 0 and (op.m_max if max_tokens is None else max_tokens) <= top
 
 
 def small_buckets(arm, mt, ts):

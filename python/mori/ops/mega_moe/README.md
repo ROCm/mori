@@ -160,9 +160,9 @@ layout's activation or `"silu"`.
 - `max_tokens=`: the largest `T` any rank passes in this call, the same value
   on every rank (`T <= max_tokens <= m_max`; a rank passing a different value
   hangs the call). `None` stands for `m_max`. It picks the path (small iff the
-  instance has one, `max_tokens` fits its capacity and the big path is not the
-  faster one there), the number of passes and, with this rank's `T`, the
-  big-path build.
+  instance has one and `max_tokens` fits its capacity, or its `_SMALL_TO`
+  limit when `m_max` is above that capacity), the number of passes and, with
+  this rank's `T`, the big-path build.
 - `shared_dense=`: the layer's dense shared expert as the framework runs it,
   a callable `x -> bf16 [T, hidden]`, called on `stream` (not at `T = 0`).
   Pass it on every rank or on none. On a routed-only op the output is the
@@ -180,9 +180,10 @@ layout's activation or `"silu"`.
 - An instance that serves prefill and decode: pass `small=512` (or 256) and
   `max_tokens` on every call; calls with `max_tokens <= 512` take the small
   path. On a routed-only op some layouts switch earlier, where the big path is
-  faster (`_SMALL_TO` in `op.py`: from 289 to 497 tokens). Without
-  `max_tokens` every call takes the path of `m_max` (the big path, as several
-  passes when `m_max` is above one pass).
+  faster (`_SMALL_TO` in `op.py`: from 289 to 497 tokens), so pass the real
+  maximum, not a loose bound. Without `max_tokens` every call takes the path
+  of `m_max`: the big path, as several passes when `m_max` is above one pass
+  (a pass with no tokens costs a launch and its handshakes too).
 - With DP attention, `max_tokens` is the maximum of the per-rank token counts
   the framework already gathers; in a CUDA graph, the graph's padded batch
   size. With TP attention every rank holds the same tokens: give each rank a
@@ -376,7 +377,11 @@ Why these choices (measured on MI355X):
   which carry about 3% more than one: BF16 rows (twice the bytes) on V4.1
   Flash and MiniMax M3 from T 4096, FP8 rows on V4.1 Flash from T 8192. On 8
   ranks, and on V4 Pro EP4 with merged rows, the same traffic slows GEMM2 down
-  by as much as it saves or more.
+  by as much as it saves or more. A rank with over 1.25 times a peer's tokens
+  returns that peer's rows on the first engine alone, behind its own dispatch
+  to it: the dispatch holds such a call up, and the second engine would take
+  link time from it (calls with uneven counts at T 8192 on 4 ranks: 7-12%
+  less).
 - From T 4096 the return keeps each link busy from its first put to its last
   landing: the bytes of the return, not their order, set its tail.
 - Routed-only calls of up to about 1000 tokens (2048 on V4.1 Flash EP8 with

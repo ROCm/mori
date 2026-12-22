@@ -268,6 +268,7 @@ _XCD_TILE_TO: dict[tuple, int] = {
     (4, 96, 5120, 2304, 6): 2304,  # V4.1 Flash EP4
     (4, 96, 7168, 3072, 6): 2048,  # V4 Pro EP4
     (4, 32, 6144, 3072, 4): 896,  # MiniMax M3 EP4
+    (8, 112, 3584, 3072, 16): 1024,  # Kimi K3 EP8
 }
 #: the combine of the blocks that own a token, for calls with fewer tokens than combine blocks
 _COMB_ACT = 2
@@ -799,6 +800,8 @@ class MegaMoeOp:
         self._sh_block, self._sh_key, self._sh_group = 1, "1x32", 32
         # the shared expert on the big path too, with the layout's activation
         self._sh_big, self._sh_off, self._sh_warned = False, None, False
+        # inside the passes of a call without max_tokens: the passes' own bound says nothing about the ranks' tokens
+        self._loose = False
         if self.shared_inter:
             # the weight-scale grid and x / activation quant group of the layout's dense shared expert
             self._sh_key, self._sh_group = _scfg.SH_FORMAT[(world, epr, hidden, inter, topk)]
@@ -840,8 +843,10 @@ class MegaMoeOp:
         if self._small_cap:
             coh = _scfg.default_coh(self._small_cap, (world, epr, hidden, inter, topk))
         self._small_coh = coh
-        # the largest max_tokens the small path serves
-        self._small_top = self._small_cap if self.shared_inter else min(self._small_cap, _SMALL_TO.get(lk, self._small_cap))
+        # the largest max_tokens the small path serves; a decode-only instance (m_max within the capacity): every call
+        self._small_top = self._small_cap
+        if not self.shared_inter and m_max > self._small_cap:
+            self._small_top = min(self._small_cap, _SMALL_TO.get(lk, self._small_cap))
         if self.shared_inter and not self._sh_big and not 0 < m_max <= self._small_cap:
             raise ValueError(
                 f"shared_inter: the shared expert runs on the small path only; m_max={m_max} needs a small "
@@ -913,7 +918,8 @@ class MegaMoeOp:
             self.total_segments = world * epr + world
             opt = -(-self.max_tok // self.comb_blocks) * topk <= 2 * WAVE
             ldf = self._comb_ldf = int(opt)  # the combine's loads-first token loop
-            e_comb = not self._b16 and topk >= 4  # fp8 rows: the loads-first combine sums a token once its rows landed
+            # fp8 rows: the loads-first combine sums a token once its rows landed (it reads them past L1 only)
+            e_comb = not self._b16 and topk >= 4 and _cco.window_uncached()
             cq = "none" if self._b16 else "fp8_blockwise_1x32"  # the return rows: bf16 or fp8 1x32
             self._combine = build_combine(
                 layout=lay, rank=rank, hidden=hidden, topk=topk, quant=cq,
@@ -1360,11 +1366,11 @@ class MegaMoeOp:
         if self._sh_big and tokens and self._sh_off is None and big:
             sh_off = self._sh_dense_first(out_view, x, tokens, shared_dense, st, w)
         if hint > self.max_tok:
-            self._sh_off = sh_off
+            self._sh_off, self._loose = sh_off, max_tokens is None
             try:
                 self._call_passes(x, topk_weights, topk_ids, w, out_view, st, hint)
             finally:
-                self._sh_off = None
+                self._sh_off, self._loose = None, False
             return self._add_dense(out_view, x, add, st)
         if self._small is not None and small_selected(self._small_top, self.m_max, max_tokens):
             # shared-expert op: a rank whose rows run routed-only (dense_rows) adds shared_dense
@@ -1373,7 +1379,7 @@ class MegaMoeOp:
             return self._add_dense(out_view, x, shared_dense if ro else add, st)
         if self.shared_inter and not self._sh_big:
             raise ValueError("shared_inter: the shared expert runs on the small path only (max_tokens > m_max?)")
-        key = self._key(tokens, max_tokens)
+        key = self._key(tokens, None if self._loose else max_tokens)
         self.prep.no_plan = key[2]  # read by the GEMM1 build / arguments below
         b = self._build(key, x, topk_ids, topk_weights, w)
         _, args1 = self._gemm1_args(x, topk_ids, topk_weights, w, b.g1_kwargs)
@@ -1483,8 +1489,7 @@ class MegaMoeOp:
                 s = max(tokens, lo)
                 for mt in sorted({e for e in bps | {tokens + 1} if s < e <= top} | ({s} if s <= top else set())):
                     first.setdefault(self._key(tokens, mt), (tokens, mt))
-                if self.m_max <= self.max_tok:
-                    first.setdefault(self._key(tokens), (tokens, None))
+                first.setdefault(self._key(tokens), (tokens, None))
             return list(first.values())
         for tokens in range(1, top + 1):
             first.setdefault(self._key(tokens), (tokens, None))

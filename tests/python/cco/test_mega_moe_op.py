@@ -333,36 +333,33 @@ def test_small_path_v4_flash_fp8_rows(world, rows):
 
 
 @pytest.mark.parametrize(
-    "world,net",
+    "world,net,rows",
     [
-        pytest.param(8, "m3", marks=_gpus(8)),
-        pytest.param(8, "k3", marks=_gpus(8)),
-        pytest.param(4, "m3", marks=_gpus(4)),
-        pytest.param(4, "v4flash", marks=_gpus(4)),
+        pytest.param(8, "m3", "bf16", marks=_gpus(8)),
+        pytest.param(8, "k3", "bf16", marks=_gpus(8)),
+        pytest.param(4, "m3", "bf16", marks=_gpus(4)),
+        pytest.param(4, "m3", "fp8", marks=_gpus(4)),
+        pytest.param(4, "v4flash", "bf16", marks=_gpus(4)),
     ],
 )
-def test_small_and_big_calls_on_one_instance(world, net):
+def test_small_and_big_calls_on_one_instance(world, net, rows):
     """m_max 4096 with ``small=512``: small and big calls back to back on one instance, the
     path picked by ``max_tokens=``, a late rank, then one graph holding a small and a big call,
     captured after ``warmup()`` with no earlier call, into ``out`` buffers allocated inside the
     capture; plus what a call and the constructor refuse. M3 on 8 ranks and on 4 (EP4); Kimi K3 on 8; V4.1 Flash
-    on 4 (96 experts a rank on both paths)."""
-    recs = _run_cases("--case", "mixed", "--net", net, world=world)
+    on 4 (96 experts a rank on both paths). M3 with FP8 rows on 4: its calls above 288 tokens take the big path
+    (``_SMALL_TO``)."""
+    recs = _run_cases(
+        "--case", "mixed", "--net", net, "--comb-rows", rows, world=world
+    )
     assert all(c == 512 for c in _small_ran(recs)), recs["path"]
     for key in ("mixed", "mixed_graph"):
         bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
         assert not bad, (key, bad)
     paths = [c[2] for c in recs["mixed"][0]["checks"]]
-    assert paths == [
-        "small",
-        "big",
-        "small",
-        "big",
-        "small",
-        "small",
-        "small",
-        "small",
-    ], paths
+    last = "big" if rows == "fp8" else "small"  # 320 and 512 tokens
+    want = ["small", "big", "small", "big", "small", "small", last, last]
+    assert paths == want, paths
     for key in ("hint_rejects", "small_reject"):
         for r in recs[key]:
             assert all(v.startswith("rejected: ValueError") for v in r.values()), r
