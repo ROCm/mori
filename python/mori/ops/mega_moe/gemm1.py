@@ -69,6 +69,8 @@ from ._vendor.tensor_shim import (
 from .dispatch import (
     BAR_GROUP,
     BAR_STRIDE,
+    LIST_EXP,
+    LIST_KIND,
     PHASES_VER,
     SCH_HEAD,
     SCH_LDONE,
@@ -146,7 +148,7 @@ HX_F = 9
 #: padding), 2 mid (``mid_rows``), 3 fold (``fold_rows``: it runs the next m-tile's rows too)
 HA_SH = 10
 #: in the kernel name and closure of a ``hoist_prologue`` build: bump when ``tile_hoist`` changes
-HOIST_VER = 13
+HOIST_VER = 14
 #: trace (phase-stamp builds with lever 2): past the per-workgroup stamps, per ready-queue
 #: position q < G1_RQ_MAX [G1_RQ0 + 2 q] = when the row tile was published, [+1] = the row tile; per workgroup b and
 #: tile i < G1_T_MAX [G1_T0 + G1_T_MAX b + i] = when tile i's K loop was done (after its vmcnt(0) + barrier)
@@ -253,7 +255,7 @@ def compile_gemm1_sdma(
     short_rows: int = 0, mid_rows: int = 0, fx_bits: int = 0, act: str = "silu", swiglu_alpha: float = 1.702,
     situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
     lay1: bool = False, khm: int = 0, epi_t0: int = 0, l2_g2bm: int = 256, early_wgs: int = 0,
-    early_frac: int = 0, fold_rows: int = 0, mrg: tuple = (),
+    early_frac: int = 0, fold_rows: int = 0, mrg: tuple = (), xcd_tile: bool = False,
 ):
     # fmt: on
     """Persistent GEMM1, one workgroup per CU, flat (m tile, n tile) work item per step.
@@ -319,6 +321,9 @@ def compile_gemm1_sdma(
     that XCD's L2 only. A claim is a ticket ``j * 8 + list``; it resolves when the list's tail passes
     j (the ready-queue semantics: only published m-tiles are listed). When the whole queue is
     published and the list is exhausted, thread 0 steals from another list.
+
+    ``xcd_tile`` (with ``xcd_order`` and the early scheduler): the work items of an expert's only m-tile all go to one
+    XCD's list (``scheduler_phase``'s ``by_tile``).
 
     ``xcd_steal`` (with ``xcd_order``): 1 = once the whole queue is published, the next lists in turn
     (y + 1, y + 2, ...: one round trip each), resolved after the next K loop, in front of that tile's
@@ -516,6 +521,8 @@ def compile_gemm1_sdma(
     # ``early_frac`` (sixteenths, 0 = off): the early workgroups run GEMM1 tiles until their XCD list's claims pass
     # this fraction of the work items, then go to GEMM2
     G1_FRAC = int(early_frac)
+    # the list entries hold the m-tile's expert and kind (the early scheduler's ``kinds``): no table loads per tile
+    LIST_META = bool(EPI_T0 and int(fx_bits) & 64 and not lay1)
     if G1_FRAC and not (G1_EARLY and 0 < G1_FRAC < 16 and EPI_T0):
         raise ValueError("early_frac: 1..15, with early_wgs and epi_t0")
     ER_KEY = int(epi_remat)
@@ -594,6 +601,7 @@ def compile_gemm1_sdma(
                       + (f"_ku{kunroll}" if kunroll != 1 else "")
                       + ("_xo1" if xcd_order else "")
                       + ("_xs2" if XS2 else "")
+                      + ("_xt" if xcd_tile else "")
                       + (f"_ew{G1_EARLY}" if G1_EARLY else "")
                       + (f"f{G1_FRAC}" if G1_FRAC else "")
                       + ("_fo1" if fin_off else "")
@@ -1031,6 +1039,7 @@ def compile_gemm1_sdma(
                             early=((fx.Int64(arg_lbar) + fx.Int64(LB_TOP), lb0 + fx.Int64(LB_NG), fx.Int64(arg_hist))
                                    if (FX_BITS & 64) and not LAY1_KEY else None),
                             lay1=bool(LAY1_KEY), mrg=bool(MRG),
+                            kinds=(SHORT, MID) if LIST_META else (), by_tile=bool(xcd_tile and FX_BITS & 64 and not LAY1_KEY),
                         )
                 ph(2)
             else:
@@ -1328,9 +1337,24 @@ def compile_gemm1_sdma(
                                     kind_ = f_.select(fx.Int32(3), kind_)
                                 wr(HA_SH, kind_)
 
+                        def publish_x(w):
+                            """thread 0 (LIST_META): the tile of list entry ``w`` (``total_work``: none) is the next tile:
+                            HA_* from the entry alone (an m-tile's first row and rowmap place are m-tile x rows)"""
+                            it_ = w & fx.Int32((1 << LIST_EXP) - 1)
+                            m_ = (it_ < total_work).select(it_ // fx.Int32(n_tiles), fx.Int32(0))
+                            wr(HA_T, it_)
+                            wr(HA_M, m_)
+                            wr(HA_TRB, m_ * fx.Int32(sort_block_m))
+                            wr(HA_TIB, m_ * fx.Int32(sort_block_m))
+                            wr(HA_EXP, (w >> fx.Int32(LIST_EXP)) & fx.Int32(127))
+                            if const_expr(SHORT):
+                                wr(HA_SH, (w >> fx.Int32(LIST_KIND)) & fx.Int32(3))
+
                         def take(t):
                             """thread 0: ticket ``t`` is the next tile (blocking)."""
-                            if const_expr(xcd_order):
+                            if const_expr(LIST_META):
+                                publish_x(xresolve(t))
+                            elif const_expr(xcd_order):
                                 w = xresolve(t)
                                 publish(w, (w < total_work).select(w // fx.Int32(n_tiles), fx.Int32(0)))
                             else:
@@ -1343,10 +1367,18 @@ def compile_gemm1_sdma(
 
                         def hook():
                             """In ``tile_main``, after the K loop's first loads: the next tile's table
-                            entries, if its ready-queue slot was read in the last epilogue."""
+                            entries, if its ready-queue slot was read in the last epilogue. Under the first tile:
+                            the second ticket (claimed at the start, a workgroup that finds its first tile ready
+                            would take two neighbours of the list before the others took one, and row tiles would
+                            complete a round later)."""
                             if tid == fx.Int32(0):
                                 if rd(HB_OK) != fx.Int32(0):
-                                    publish(rd(HB_T), rd(HB_M))
+                                    if const_expr(LIST_META):
+                                        publish_x(rd(HB_T))
+                                    else:
+                                        publish(rd(HB_T), rd(HB_M))
+                                elif rd(HB_T) < fx.Int32(0):
+                                    wr(HB_T, claim_t())
 
                         def l2_fold_rt(pm, pe):
                             """thread 0 (``fold_rows``): a pending tile's row tile, target and add, and its tail
@@ -1378,7 +1410,7 @@ def compile_gemm1_sdma(
                                 l2_fin(bt_)
 
                         # first tile: ticket, slot and front blocking, as the plain loop; the ticket after it
-                        # is claimed now and its slot read after the first K loop
+                        # is claimed under its K loop (``hook``) and its slot read after it
                         if tid == fx.Int32(0):
                             if const_expr(xcd_order):
                                 wr(HX_Q, bid & fx.Int32(7))
@@ -1391,10 +1423,10 @@ def compile_gemm1_sdma(
                                     wr(HB_T, total_work)
                                 else:
                                     take(claim_t())
-                                    wr(HB_T, claim_t())
+                                    wr(HB_T, fx.Int32(-1))
                             else:
                                 take(claim_t())
-                                wr(HB_T, claim_t())
+                                wr(HB_T, fx.Int32(-1))
                             wr(HB_M, fx.Int32(0))
                             wr(HB_OK, fx.Int32(0))
                         fx.barrier()
@@ -1653,7 +1685,8 @@ def compile_gemm1_sdma(
                                             rqv = xsteal(ct)
                                             ok = fx.Int32(1)
                                     wr(HB_T, (ok != fx.Int32(0)).select(rqv, ct))
-                                    wr(HB_M, (rqv < total_work).select(rqv // fx.Int32(n_tiles), fx.Int32(0)))
+                                    if const_expr(not LIST_META):
+                                        wr(HB_M, (rqv < total_work).select(rqv // fx.Int32(n_tiles), fx.Int32(0)))
                                 elif const_expr(xcd_order):
                                     # resolved: HB_T = the work item, HB_M = its m-tile; else the raw ticket
                                     wr(HB_T, (ok != fx.Int32(0)).select(rqv, ct))
