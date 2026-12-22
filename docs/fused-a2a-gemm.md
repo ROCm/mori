@@ -161,7 +161,7 @@ For this operator:
 
 | Requirement | Detail |
 |---|---|
-| GPU | gfx950 (MI355X). The GEMM is `gemm_ar`'s 8-wave fp8 FlyDSL kernel, or for bf16 the 8-wave bf16 one `gemm_ag` uses, both written for gfx950 only, and every measurement is on MI355X. The operator does not check the architecture. |
+| GPU | gfx950 (MI355X). The GEMM is `gemm_ar`'s 8-wave fp8 FlyDSL kernel, or for bf16 the 8-wave bf16 one `gemm_ag` uses or (`waves=4`) a 4-wave bf16 one on the same tile, all written for gfx950 only, and every measurement is on MI355X. The operator does not check the architecture. |
 | FlyDSL | `pip install 'amd_mori[flydsl]'` ([Install MORI](installation.md#optional-flydsl-integration)). `import mori.ops.a2a_gemm` works without it, for `A2aGemmConfig` and the constants. `A2aGemmOp`, the default picks (`default_chunks`, `default_wait`, `BF16_CHUNKS`, `BF16_WAIT`, `bf16_bands`) and the kernel builders import FlyDSL. |
 | SDMA | MORI built with `BUILD_CCO_SDMA=ON` (the default), and `MORI_ENABLE_SDMA=1` set before the communicator is created. The operator asks for one SDMA queue per peer, and its constructor raises if the communicator has none. `self_test()` checks that bytes actually move. |
 | Ranks | P from 2 to 8, all in one node (one LSA domain). |
@@ -170,7 +170,7 @@ For this operator:
 ## 4. Constructor
 
 ```python
-A2aGemmOp(comm, *, n, k, m_max, mode="fused", chunks=None, wait=None, acquire="inv", quant="ptpc")
+A2aGemmOp(comm, *, n, k, m_max, mode="fused", chunks=None, wait=None, acquire=None, quant="ptpc", waves=8)
 ```
 
 | Name | Type | Default | Description |
@@ -182,8 +182,9 @@ A2aGemmOp(comm, *, n, k, m_max, mode="fused", chunks=None, wait=None, acquire="i
 | `mode` | `str` | `"fused"` | `"fused"`: the GEMM posts the bands and each tile waits only for what it reads. `"split"`: push, barrier, GEMM, barrier over the same window; the baseline and a fallback. |
 | `chunks` | `int` or `None` | `None` | Bands per peer per call, 1 to 16. `None` picks a count per M: `default_chunks` in fp8, `BF16_CHUNKS` (4) in bf16. A number is an upper bound: at each M the operator uses the largest divisor of `M/256` that does not exceed it in fp8, and in bf16 the largest count that leaves no band empty (`bf16_bands`). In `"split"` it sets the number of puts per peer. |
 | `wait` | `str` or `None` | `None` | How a tile waits in `"fused"`: `"segment"` (each wave, before its first load of a remote segment) or `"tile"` (once per tile, for every source, before the tile starts). `None` picks per M with `default_wait` in fp8, and `"tile"` (`BF16_WAIT`) in bf16. No effect in `"split"`. |
-| `acquire` | `str` | `"inv"` | What a tile does after a band has landed, in `"fused"`. `"inv"`: an acquire fence that invalidates the caches. `"none"`: nothing, which is correct only while cco windows are uncached, the default (not with `CCO_UNCACHED_WINDOW=0`). The README's fp8 tables use `"none"`, its bf16 tables `"inv"`. |
+| `acquire` | `str` or `None` | `None` | What a tile does after a band has landed, in `"fused"`. `"inv"`: an acquire fence that invalidates the caches. `"none"`: nothing, which is correct only on an uncached window. `None` takes `"none"` when the operator's window is uncached, cco's default, and `"inv"` when it is cached (`CCO_UNCACHED_WINDOW=0`, or a HIP runtime before 7.14), where `"fused"` refuses `"none"`. `"split"` has no band waits and takes either. The README's fp8 tables use `"none"`, its 8-wave bf16 table `"inv"`. |
 | `quant` | `str` | `"ptpc"` | The GEMM's operands: `"ptpc"` (`float8_e4m3fn` with per-token and per-channel scales) or `"bf16"` (`bfloat16`, no scales). |
+| `waves` | `int` | `8` | The GEMM's waves per block. `4`, with `quant="bf16"` only: a 4-wave mainloop on the same 256x256 tile, walk and bands, which returns the same bytes faster ([section 8](#8-choosing-settings)). Its fused mode waits per tile only: there `wait` must be `None` or `"tile"`, and `"split"` takes either. B's offsets are 32-bit: `n * k` must be below 2^31. |
 
 The constructor is collective: call it on every rank with the same arguments.
 It checks its arguments before allocating, then allocates and zeroes the
@@ -314,8 +315,10 @@ fails releases the window before it raises.
 | `op.m_max` | `m_max` rounded up to a multiple of 256 (fp8) or 128 (bf16) |
 | `op.window_bytes` | The window's size, `window_bytes_for(P, k=k, m_max=m_max, quant=quant, chunks=chunks)` |
 | `op.quant`, `op.elem_bytes` | `"ptpc"` (1 byte) or `"bf16"` (2 bytes) |
+| `op.waves` | The GEMM's waves per block, 8 or 4 |
 | `op.rank`, `op.world_size` | This rank and P, from the communicator |
-| `op.n`, `op.k`, `op.mode`, `op.chunks`, `op.wait`, `op.acquire` | The constructor's arguments; `chunks` and `wait` stay `None` when defaulted |
+| `op.n`, `op.k`, `op.mode`, `op.chunks`, `op.wait` | The constructor's arguments; `chunks` and `wait` stay `None` when defaulted |
+| `op.acquire` | `"none"` or `"inv"`: the constructor's, or what `None` took |
 
 ## 7. Shapes and limits
 
@@ -330,7 +333,10 @@ fails releases the window before it raises.
 | `m_max` | at least 1 | `ValueError`: m_max must be >= 1 |
 | Window span | `2 * m_max * K` below 2 GiB | `ValueError`: send+recv span ... bytes; the A buffer descriptor takes 32-bit offsets |
 | Per-rank VMM | holds the window | `RuntimeError`: ccoMemAlloc failed, with "slot exhausted ... Increase perRankVmmSize" in the log |
-| `mode`, `wait`, `acquire` | the values in [section 4](#4-constructor) | `ValueError`: ... is not one of ... |
+| `mode`, `wait`, `acquire`, `waves` | the values in [section 4](#4-constructor) | `ValueError`: ... is not one of ... |
+| `acquire="none"` with `mode="fused"` | an uncached window (`"split"` takes it on either) | `ValueError`: acquire='none' needs an uncached window, and cco's is cached (CCO_UNCACHED_WINDOW=0, or a HIP runtime before 7.14): pass acquire='inv' or leave it None |
+| `waves=4` | `quant="bf16"`; with `mode="fused"`, `wait` `None` or `"tile"` | `ValueError`: waves=4 is the bf16 GEMM's; quant=... runs 8 waves, or waves=4's fused mode waits per tile only |
+| `waves=4`, B's size | `n * k` below 2^31 | `ValueError`: waves=4 addresses B with 32-bit offsets: n*k=... elements must be below 2^31 |
 | `chunks` | `None` or 1 to 16 | `ValueError`: chunks must be in [1, 16] |
 | `a` shape | 2-D `[P*M, K/P]` | `ValueError`: a must be [world*M, K/P] |
 | M per call | multiple of 256 (fp8) or 128 (bf16), at most `m_max` | `ValueError`: M must be a multiple of 256 (128); use padded_m(), or M exceeds the window's m_max |
@@ -368,18 +374,23 @@ When to override:
   3, 5, 6 and 7 use the P = 4 rule. Sweep `--chunks` and `--wait` with the
   benchmark ([section 11](#11-testing-and-benchmarking)) and pin the winners
   with `chunks=` and `wait=`.
-- **`acquire="none"`** drops a cache invalidate after each wait. Every
-  measurement here used it. It is correct while cco windows are uncached, the
-  default; keep `"inv"` if `CCO_UNCACHED_WINDOW=0` is set.
+- **`acquire`** follows the window by default: no cache invalidate after
+  each wait on cco's default uncached window, where none is needed, as in
+  every measurement here; an invalidate on a cached one
+  (`CCO_UNCACHED_WINDOW=0`). Pass `"inv"` to keep it on either.
 - **`mode="split"`** is the baseline and a fallback. It pushes in
   `chunks_for(M)` bands; the README's `split-sdma` column pushes one.
+- **`waves=4`** (bf16 only) runs the GEMM on four waves and returns the same
+  bytes. At MiniMax-H3's o-projection (P = 8, N 5376, K 7168, M 4736 to
+  13696 per rank) it took 3.8-4.9% off the GEMM and 1.9-3.1% off the fused
+  call at four bands (README, "BF16 on four waves"). 8 stays the default.
 
 The operator reads no environment variables itself. These affect it:
 
 | Variable | Effect |
 |---|---|
 | `MORI_ENABLE_SDMA` | Must be `1` when the communicator is created; without it there are no SDMA queues and the constructor raises |
-| `CCO_UNCACHED_WINDOW` | Unset (default): cco windows are uncached. `0`: cached memory, where `acquire="none"` is not safe |
+| `CCO_UNCACHED_WINDOW` | Unset (default): cco windows are uncached. `0`: cached memory, where `acquire` defaults to `"inv"` and the fused mode refuses `"none"` |
 | `MORI_SOCKET_IFNAME` | Network interface for the communicator's unique-id rendezvous; the tests and benchmarks use `lo` |
 
 ## 9. Performance
@@ -527,12 +538,13 @@ pytest -q tests/python/cco/test_a2a_gemm.py tests/python/cco/test_a2a_gemm_op.py
 
 - `test_a2a_gemm.py` checks the window layout on the CPU. On 2 to 8 GPUs it
   runs the benchmark over every mode, 1 and 2 bands, both waits and both
-  `acquire` values with 8 back-to-back calls, then signal counters that wrap
+  `acquire` values with 8 back-to-back calls, checks that every bf16 mode, on
+  8 and on 4 waves, lands the same bytes, then signal counters that wrap
   past 2^32 and band counts that change between calls.
 - `test_a2a_gemm_op.py` needs 8 GPUs: `self_test()`, `"fused"` and `"split"`
-  over several M on one instance (with `send_buffer` and graph replays),
-  back-to-back calls with one rank 20 ms late, and the constructor's refusals,
-  with SDMA on and off.
+  over several M on one instance (with `send_buffer` and graph replays), in
+  fp8 and in bf16 on 8 and 4 waves, back-to-back calls with one rank 20 ms
+  late, and the constructor's refusals, with SDMA on and off.
 
 Allow about 10 s between back-to-back 8-rank runs so the SDMA queues are
 released; `test_a2a_gemm_op.py` retries once when it hits this.
@@ -555,7 +567,9 @@ HIP_VISIBLE_DEVICES=0,1,2,3 MORI_SOCKET_IFNAME=lo MORI_ENABLE_SDMA=1 \
 | `--modes` | all four | Any of `gemm-only`, `split-rccl`, `split-sdma`, `fused-sdma` |
 | `-m`, `-n`, `-k` | `2048`, `6144`, `6144` | Tokens per rank after the exchange (several allowed), N and K |
 | `--chunks`, `--wait` | `1 2 4`, `segment` | Band counts and waits for `fused-sdma`; a count is skipped unless M is a multiple of `256 * count`. `--wait none` (with `--no-post`) is a diagnostic and is not validated. |
-| `--acquire` | `inv` | `inv` or `none` |
+| `--acquire` | the operator's | `inv` or `none`; by default `none` on an uncached window, else `inv` |
+| `--dtype`, `--block-m`, `--block-n` | `fp8`, `256`, `256` | The GEMM's operands (`bf16`: `bfloat16`, no scales) and its tile: 128 or 256 rows, and in bf16 128 or 256 columns (fp8 tiles N by 256) |
+| `--waves` | `8` | With `--dtype bf16`, the GEMM's waves per block, a case each: `--waves 8 4` times both in the same rounds. 4 is `waves=4`'s GEMM: 256x256 only, and it skips `--wait segment` |
 | `--rounds` | `1` | Rounds over every case, alternating forward and reverse order |
 | `--warmup`, `--iters`, `--min-seconds` | `20`, `100`, `3.0` | Warm-up launches; the least number of launch gaps and seconds timed |
 | `--back-to-back` | `0` | Adds that many calls with no host sync, one rank held before each, and validates every one |
@@ -579,7 +593,7 @@ command.
 | `ValueError: a must be [world*M, ...]` | `a` is `[M, K]`, or has the wrong width | Pass every token, with this rank's `K/P` columns |
 | `ValueError: a_scale must have M elements, got P*M` | The whole `[P*M]` scale was passed | Pass `scale[rank*M:(rank+1)*M]` |
 | A call never returns | A rank skipped a call, used another M, or was built with another `mode`, or (fused) a sender splits its slab into fewer `chunks` than its receiver, so a band or a barrier never arrives | Same arguments and the same calls on every rank |
-| Wrong results, no error | A per-shard A scale; the same scale slice on every rank; (fused) a sender with more `chunks` than its receiver, whose band waits then pass before the rows have landed; an fp8 weight not through `preshuffle_b`, or a weight not identical on every rank; `acquire="none"` with `CCO_UNCACHED_WINDOW=0`; `c` read after the next call at that M; `send_buffer` written from a stream not ordered after the previous call | See [5. Calling the operator](#5-calling-the-operator) |
+| Wrong results, no error | A per-shard A scale; the same scale slice on every rank; (fused) a sender with more `chunks` than its receiver, whose band waits then pass before the rows have landed; an fp8 weight not through `preshuffle_b`, or a weight not identical on every rank; `c` read after the next call at that M; `send_buffer` written from a stream not ordered after the previous call | See [5. Calling the operator](#5-calling-the-operator) |
 | The first call at a new M is slow | It compiles that M's kernels | Warm every M before timing or capturing |
 
 ## Further reading

@@ -93,8 +93,11 @@ the third on the 70B shape.
 `acquire="none"` drops the invalidate as well and is what the tables use. It is
 correct because cco allocates windows uncached by default
 (`CCO_UNCACHED_WINDOW`): A's loads from the window never hit a cached line, so
-there is no stale one to invalidate, and they cannot pass the spin's loads. With
-`CCO_UNCACHED_WINDOW=0` use the default, `acquire="inv"`.
+there is no stale one to invalidate, and they cannot pass the spin's loads.
+`A2aGemmOp` takes it on such a window unless told otherwise; on a cached one
+(`CCO_UNCACHED_WINDOW=0`) it takes `acquire="inv"`, and its fused mode refuses
+`"none"` (split mode has no band waits). It decides before it allocates, so
+every rank refuses alike.
 
 ## Measured
 
@@ -303,11 +306,73 @@ bf16 GEMM is 12–36% slower than hipBLASLt here, most at `m_local` 3968, where
 16 x 21 = 336 tiles fill 1.3 waves of 256 CUs. The best fused cell is 70–112 us
 over `gemm-only`.
 
-`wait="segment"` loses here. On another node of the same kind, at 256x256 with
-`acquire=inv`, it took 1.13–1.44x `tile`'s time. With four bands that was 433 /
-758 / 1118 us against 369 / 598 / 774 us; with eight it was 409 / 709 / 1045
-against 361 / 606 / 828 us. At 128x256 tiles the ratio was 1.35–1.57x. Hence
-`BF16_WAIT = "tile"`.
+`wait="segment"` loses here, and most of what it loses is its acquire. On
+another node of the same kind, at 256x256 with `acquire=inv`, it took
+1.13–1.44x `tile`'s time. With four bands that was 433 / 758 / 1118 us against
+369 / 598 / 774 us; with eight it was 409 / 709 / 1045 against 361 / 606 /
+828 us. At 128x256 tiles the ratio was 1.35–1.57x. Under `segment` each of a
+tile's eight waves invalidates before each remote segment, 56 times a tile at
+P=8, against `tile`'s once. With `acquire="none"` (MiniMax-H3's real rows,
+4736 / 9216 / 13696 tokens per rank; FlyDSL 0.5.5, 2026-12-18, three
+interleaved rounds) `segment` took 19–29% less and was still 0.9 / 0.9 / 3.2%
+slower than `tile` with four bands, and within 0.4% of it with eight. Hence
+`BF16_WAIT = "tile"`. Dropping `tile`'s single acquire per tile saved
+0.0–0.4% in the same runs.
+
+### BF16 on four waves
+
+`A2aGemmOp(quant="bf16", waves=4)`, and the bench's `--waves 4`, run the bf16
+GEMM of `kernels_bf16_4w.compile_bf16_a2a_gemm_4w`: the 4-wave mainloop of
+`GemmA2AOp(waves=4)` (`gemm_ar/_gemm_a16w16_4wave.py`, whose docstring has the
+design), four waves of 128x128 on the 256x256 tile, inside this kernel's
+poster, walk, gate and drain. A tile walks K this kernel's way, its own
+segment first and then the other sources rank-rotated, so every C element's
+MFMAs run in the 8-wave kernel's order and the two return the same bytes
+(`test_a2a_gemm.py` checks it in every mode, at 2, 3 and 14 K tiles per
+source). Where K tile `k` lies, which source's segment and which step of it,
+is the `soffset` of the tile's copies: a constant in the unrolled tiles, and
+in the loop over pairs of tiles a token the loop carries and steps with adds
+and selects between its MFMAs (below). Its fused path waits per tile only; a
+gate before each remote segment would sit inside that loop, and `segment` does
+not pay here anyway (above). 8 stays the default.
+
+Measured at MiniMax-H3's o-projection (N 5376, K 7168, P=8) at its real rows,
+on one node of 8x MI355X (bare metal; torch 2.11.0+rocm10.0.0, FlyDSL 0.5.5;
+2026-12-18): the timing above, `--wait tile --acquire none`, 8 and 4 waves in
+the same three interleaved rounds, medians (spread at most 1.2%). Every case
+validated against an fp32 reference (relL2 1.66e-3), and every case on
+either wave count landed the 8-wave gemm-only's bytes on all 8 ranks. Times
+in us:
+
+| m_local | mode | 8 waves | 4 waves | Δ |
+|---:|---|---:|---:|---:|
+| 4736 | gemm-only | 310.6 | 295.5 | -4.9% |
+| | split-sdma | 460.3 | 447.0 | -2.9% |
+| | fused c4 | 404.0 | 394.5 | **-2.4%** |
+| 9216 | gemm-only | 511.6 | 488.1 | -4.6% |
+| | split-sdma | 810.4 | 789.7 | -2.6% |
+| | fused c4 | 706.6 | 693.5 | **-1.9%** |
+| | fused c8 | 698.6 | 687.8 | -1.5% |
+| 13696 | gemm-only | 818.3 | 787.1 | -3.8% |
+| | split-sdma | 1235.7 | 1202.2 | -2.7% |
+| | fused c4 | 946.1 | 916.4 | **-3.1%** |
+| | fused c8 | 975.8 | 964.0 | -1.2% |
+
+Each round gave each cell the sign above. At four bands, the op's default, the
+fused call keeps 9.5 us of the GEMM's 15 at 4736, 13 of 23.5 at 9216 and 30 of
+31 at 13696. The GEMM gains about what the same mainloop gains in `gemm_a2a`
+(3.8-5.8% at N 21504, K 5376; its README, "BF16 on four waves"), once the
+loop stopped computing each copy's offset from `k`: a division by the tiles
+in a segment and the source's wrap, up to 30 scalar instructions a tile,
+most of them after its barrier and before its first MFMA, where with one wave
+per SIMD nothing else issues. That had halved the gain (1.7-2.3%; at shapes both ops
+take, M 9216, K 7168, N 6144 and 21504, the 8-wave GEMMs timed within 0.5% of
+each other and this one's 4-wave GEMM 0.9-1.4% slower than `gemm_a2a`'s).
+The loop now carries the offsets and steps them with adds and selects
+between the MFMAs of its first tile's P1 (`kernels_bf16_4w._SegmentWalk`, the
+4-wave `Mainloop`'s walk). Against the old loop, in one process each over
+four paired rounds, the GEMM went from -2.9/-2.1% to -4.5/-4.4% at 4736/9216
+and the fused call at four bands from -1.5/-1.2% to -2.3/-1.9%.
 
 ## Using it
 
@@ -338,8 +403,8 @@ GEMM, barrier over the same window. `C` belongs to the op and the next call
 with the same `M` overwrites it; `send` may be refilled as soon as a call is
 on the stream, since the closing barrier holds every rank until every GEMM
 has finished reading. The op captures into a CUDA graph and replays like a
-fresh call. `acquire` defaults to `"inv"`; the tables use `"none"`, which
-relies on cco's default uncached window.
+fresh call. `acquire` defaults to `"none"` on cco's default uncached window,
+as in the tables, and to `"inv"` on a cached one.
 
 Through the op (defaults, `acquire="none"`, graph replay, input written into
 `send_buffer`), the 70B shape at P=8 measured 136.6 / 262.0 / 430.9 us fused
@@ -362,6 +427,13 @@ MORI_SOCKET_IFNAME=lo MORI_ENABLE_SDMA=1 torchrun --standalone --nproc_per_node=
   benchmark/cco/flydsl/a2a_gemm/bench_a2a_gemm.py --dtype bf16 --block-m 256 \
   --block-n 256 -m 3968 7808 11520 -n 5376 -k 7168 --chunks 1 2 4 8 --wait tile \
   --acquire inv --rounds 2 --warmup 10 --iters 50 --min-seconds 1.5 --out h3.jsonl
+
+# bf16 on 8 and 4 waves, in the same rounds (the four-wave table)
+MORI_SOCKET_IFNAME=lo MORI_ENABLE_SDMA=1 torchrun --standalone --nproc_per_node=8 \
+  benchmark/cco/flydsl/a2a_gemm/bench_a2a_gemm.py --dtype bf16 --waves 8 4 \
+  -m 4736 9216 13696 -n 5376 -k 7168 --modes gemm-only split-sdma fused-sdma \
+  --chunks 4 8 --wait tile --acquire none --rounds 3 --warmup 10 --iters 50 \
+  --min-seconds 1 --print-hash --out h3-4w.jsonl
 
 MORI_ENABLE_SDMA=1 pytest -q tests/python/cco/test_a2a_gemm.py \
   tests/python/cco/test_a2a_gemm_op.py

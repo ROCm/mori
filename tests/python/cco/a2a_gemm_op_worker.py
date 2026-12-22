@@ -173,6 +173,21 @@ def case_reject(comm, n, k):
         except (ValueError, RuntimeError) as e:
             return f"rejected: {type(e).__name__}"
 
+    def computes(**kw):
+        """Built, and a call at ``m_max`` returns the reference."""
+        kw = {"n": n, "k": k, "m_max": 256, **kw}
+        m = kw["m_max"]
+        quant = kw.get("quant", "ptpc")
+        x = _Inputs(comm.rank, comm.nranks, kw["n"], kw["k"], quant)
+        try:
+            with A2aGemmOp(comm, **kw) as op:
+                c = op(x.a(m, 30), x.b_pre, *x.scales(m, 30))
+                torch.cuda.synchronize()
+                rel = x.rel(c, m, 30)
+        except (ValueError, RuntimeError) as e:
+            return f"rejected: {type(e).__name__}"
+        return "computes" if rel < TOL else f"wrong: rel {rel:.3g}"
+
     return {
         "ok_args": verdict(),
         "k_not_whole_steps": verdict(k=k + 64),
@@ -183,6 +198,41 @@ def case_reject(comm, n, k):
         "bf16_ok": verdict(quant="bf16", k=k + 64 * 8, m_max=384),
         "bf16_k_not_whole_steps": verdict(quant="bf16", k=k + 32 * 8),
         "bad_quant": verdict(quant="fp16"),
+        # waves=4 is the bf16 GEMM's, its fused mode waits per tile only, and 4
+        # and 8 are the only counts.
+        "bf16_waves4": verdict(quant="bf16", k=k + 64 * 8, m_max=384, waves=4),
+        "ptpc_waves4": verdict(waves=4),
+        "bf16_waves6": verdict(quant="bf16", waves=6),
+        "bf16_waves4_segment": verdict(quant="bf16", waves=4, wait="segment"),
+        # Split mode has no band waits, so on 4 waves too it takes either wait.
+        "bf16_waves4_split_segment": computes(
+            quant="bf16", waves=4, mode="split", wait="segment"
+        ),
+        # Its B offsets are 32-bit: a B of 2^31 elements is refused before
+        # anything is allocated (K in whole 64-wide steps per source at P<=8).
+        "bf16_waves4_big_b": verdict(
+            quant="bf16", waves=4, k=-(-(1 << 31) // (n * 512)) * 512
+        ),
+    }
+
+
+def case_acquire(comm, n, k):
+    """What ``acquire`` each op took, and whether the window was uncached: no
+    call, so it runs on a cached window too."""
+
+    def built(**kw):
+        try:
+            with A2aGemmOp(comm, n=n, k=k, m_max=256, **kw) as op:
+                return {"acquire": op.acquire, "uncached": op.mem.uncached}
+        except ValueError as e:
+            return {"rejected": f"ValueError: {e}"}
+
+    return {
+        "default": built(),
+        "none": built(acquire="none"),
+        "none_split": built(acquire="none", mode="split"),
+        "inv": built(acquire="inv"),
+        "bf16_4w": built(quant="bf16", waves=4),
     }
 
 
@@ -190,11 +240,12 @@ def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument(
         "--case",
-        choices=("correct", "skew", "self_test", "reject", "all"),
+        choices=("correct", "skew", "self_test", "reject", "acquire", "all"),
         required=True,
     )
     p.add_argument("--mode", default="fused")
     p.add_argument("--quant", default="ptpc", choices=("ptpc", "bf16"))
+    p.add_argument("--waves", type=int, default=8, choices=(8, 4))
     p.add_argument("-n", type=int, default=2048)
     p.add_argument("--k-shard", type=int, default=512)
     p.add_argument("--delay-ms", type=float, default=20.0)
@@ -203,31 +254,42 @@ def main() -> int:
     rank, world, uid = _setup()
     k = world * args.k_shard
     m_max = max(M_PLAN)
-    # "all": every case but reject, an op each, keyed case/mode. reject stays a
-    # launch of its own: it needs the communicator's first dev-comm.
+    # "all": every case but reject and acquire, an op each, keyed case/mode,
+    # with /bf16 for quant="bf16" and /4w for its 4-wave GEMM. reject stays a
+    # launch of its own, as it needs the communicator's first dev-comm, and so
+    # does acquire, which also runs on a cached window (CCO_UNCACHED_WINDOW=0).
     if args.case == "all":
-        runs = [("self_test", "fused", "ptpc"), ("self_test", "fused", "bf16")] + [
-            (case, mode, quant)
+        runs = [("self_test", "fused", "ptpc", 8), ("self_test", "fused", "bf16", 8)]
+        runs += [
+            (case, mode, quant, waves)
             for case in ("correct", "skew")
             for mode in ("fused", "split")
-            for quant in ("ptpc", "bf16")
+            for quant, waves in (("ptpc", 8), ("bf16", 8), ("bf16", 4))
         ]
     else:
-        runs = [(args.case, args.mode, args.quant)]
+        runs = [(args.case, args.mode, args.quant, args.waves)]
     wb = max(
         A2aGemmOp.window_bytes_for(world, k=k, m_max=m_max, quant=quant)
-        for _, _, quant in runs
+        for _, _, quant, _ in runs
     )
     vmm = (len(runs) + 1) * wb + (256 << 20)
     results = []
     with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
-        for case, mode, quant in runs:
+        for case, mode, quant, waves in runs:
             if case == "reject":
                 res = case_reject(comm, args.n, k)
+            elif case == "acquire":
+                res = case_acquire(comm, args.n, k)
             else:
                 x = _Inputs(rank, world, args.n, k, quant)
                 with A2aGemmOp(
-                    comm, n=args.n, k=k, m_max=m_max, mode=mode, quant=quant
+                    comm,
+                    n=args.n,
+                    k=k,
+                    m_max=m_max,
+                    mode=mode,
+                    quant=quant,
+                    waves=waves,
                 ) as op:
                     if case == "self_test":
                         op.self_test()
@@ -244,6 +306,7 @@ def main() -> int:
                 key = "self_test" + ("/bf16" if quant == "bf16" else "")
             else:
                 key = f"{case}/{mode}" + ("/bf16" if quant == "bf16" else "")
+                key += "/4w" if waves == 4 else ""
             results.append((key, res))
     for key, res in results:
         gathered = [None] * world
