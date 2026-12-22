@@ -337,7 +337,15 @@ class Arena:
 
 @comm_ops.traced
 def tree_barrier(
-    bar_addr, nblocks, tid, bid, *, release=True, acquire=True, release_pred=None, wait=True
+    bar_addr,
+    nblocks,
+    tid,
+    bid,
+    *,
+    release=True,
+    acquire=True,
+    release_pred=None,
+    wait=True,
 ):
     """All blocks of a resident grid rendezvous with two levels of small atomics.
 
@@ -2100,7 +2108,8 @@ def layout_phase(
                 ok = c < fx.Int32(EP)
                 cc = ok.select(c, fx.Int32(0))
                 d_c = ok.select(
-                    lld(fx.Int32(L_BASE) + cc).shrui(fx.Int32(MRG_SH)) * fx.Int32(MRG_W),
+                    lld(fx.Int32(L_BASE) + cc).shrui(fx.Int32(MRG_SH))
+                    * fx.Int32(MRG_W),
                     fx.Int32(0),
                 )
                 db = (run_d + d_c <= fx.Int32(MRG_SEND)).select(run_d, fx.Int32(-1))
@@ -2453,15 +2462,20 @@ def scheduler_phase(
         if const_expr(kinds):
             tail = rows - (tiles - fx.Int32(1)) * fx.Int32(sbm)
             k_last = (tail <= fx.Int32(kinds[0])).select(
-                fx.Int32(1), (tail <= fx.Int32(kinds[1])).select(fx.Int32(2), fx.Int32(0))
+                fx.Int32(1),
+                (tail <= fx.Int32(kinds[1])).select(fx.Int32(2), fx.Int32(0)),
             )
             k_prev = ((t == end - fx.Int32(2)) & (flag != fx.Int32(0))).select(
                 fx.Int32(3), fx.Int32(0)
             )
-            w = w + (t == end - fx.Int32(1)).select(k_last, k_prev) * fx.Int32(1 << KIND_SHIFT)
+            w = w + (t == end - fx.Int32(1)).select(k_last, k_prev) * fx.Int32(
+                1 << KIND_SHIFT
+            )
         if const_expr(by_tile):
             # one m-tile with work items: a folded tail has none
-            alone = (tiles == fx.Int32(1)) | ((tiles == fx.Int32(2)) & (flag != fx.Int32(0)))
+            alone = (tiles == fx.Int32(1)) | (
+                (tiles == fx.Int32(2)) & (flag != fx.Int32(0))
+            )
             w = w + alone.select(fx.Int32(ONLY), fx.Int32(0))
         return w
 
@@ -2544,7 +2558,10 @@ def scheduler_phase(
                 )
                 f_c = folded(t_c, tiles_c)
                 for t in range(incl_c - tiles_c, incl_c, fx.Int32(1)):
-                    lst(fx.Int32(t), tile_word(ec, fx.Int32(t), incl_c, f_c, t_c, tiles_c))
+                    lst(
+                        fx.Int32(t),
+                        tile_word(ec, fx.Int32(t), incl_c, f_c, t_c, tiles_c),
+                    )
         else:
             t_e = fx.Int32(0)
             if const_expr(NEED_EARLY):
@@ -2602,7 +2619,9 @@ def scheduler_phase(
             )
             f_e = folded(t_e, tiles_e)
             for t in range(incl_e - tiles_e, incl_e, fx.Int32(1)):
-                lst(fx.Int32(t), tile_word(lane, fx.Int32(t), incl_e, f_e, t_e, tiles_e))
+                lst(
+                    fx.Int32(t), tile_word(lane, fx.Int32(t), incl_e, f_e, t_e, tiles_e)
+                )
         if const_expr(full_wait):
             # this call's chunk totals: the sources published them with their flags (the layout adds them to
             # ``expected`` with a plain store, not visible here yet)
@@ -2743,15 +2762,21 @@ def scheduler_phase(
                             r_y = (fx.Int32(y_) - e * fx.Int32(xcd_n)) & fx.Int32(7)
                             c_y = add * ((fx.Int32(xcd_n + 7) - r_y) // fx.Int32(8))
                             if const_expr(by_tile):
-                                all_n = (t % fx.Int32(8) == fx.Int32(y_)).select(add * fx.Int32(xcd_n), fx.Int32(0))
-                                c_y = ((w & fx.Int32(ONLY)) != fx.Int32(0)).select(all_n, c_y)
+                                all_n = (t % fx.Int32(8) == fx.Int32(y_)).select(
+                                    add * fx.Int32(xcd_n), fx.Int32(0)
+                                )
+                                c_y = ((w & fx.Int32(ONLY)) != fx.Int32(0)).select(
+                                    all_n, c_y
+                                )
                             in_y = _row_scan_i32(c_y)
                             b_y = lld(fx.Int32(W_X + y_))
                             at.append(b_y + in_y - c_y)
                             all_y = fx.Int32(
                                 rocdl.readfirstlane(
                                     T.i32,
-                                    fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(63 * 4), in_y)),
+                                    fx.Int32(
+                                        rocdl.ds_bpermute(T.i32, fx.Int32(63 * 4), in_y)
+                                    ),
                                 )
                             )
                             if lane == fx.Int32(0):
@@ -2769,13 +2794,18 @@ def scheduler_phase(
                                 xy = list_of(t, w, e, n_)
                                 xp = fx.Int32(n_ // 8)
                                 if const_expr(by_tile):
-                                    xp = ((w & fx.Int32(ONLY)) != fx.Int32(0)).select(fx.Int32(n_), xp)
+                                    xp = ((w & fx.Int32(ONLY)) != fx.Int32(0)).select(
+                                        fx.Int32(n_), xp
+                                    )
                                 for y_ in range_constexpr(8):
-                                    xp = xp + (xy == fx.Int32(y_)).select(at[y_], fx.Int32(0))
+                                    xp = xp + (xy == fx.Int32(y_)).select(
+                                        at[y_], fx.Int32(0)
+                                    )
                                 comm_ops.store_i32_global_system_monotonic(
                                     sched
                                     + fx.Int64(xcd_base + SCH_XLISTS) * fx.Int64(4)
-                                    + fx.Int64(xy * fx.Int32(xcd_cap) + xp) * fx.Int64(4),
+                                    + fx.Int64(xy * fx.Int32(xcd_cap) + xp)
+                                    * fx.Int64(4),
                                     entry(t, w, n_),
                                 )
                 if cnt > fx.Int32(0):

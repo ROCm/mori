@@ -295,8 +295,17 @@ _XCD_TILE_TO: dict[tuple, int] = {
 }
 #: the combine of the blocks that own a token, for calls with fewer tokens than combine blocks
 _COMB_ACT = 2
-#: fp8 rows, early combine: rows of a return run between two progress words
+#: early combine: rows of a return run between two progress words
 _RET_PROG = 32
+#: bf16 rows: the early combine on these layouts
+_E_B16 = {
+    (8, 48, 5120, 2304, 6),  # V4.1 Flash EP8
+    (8, 48, 7168, 3072, 6),  # V4 Pro EP8
+    (8, 16, 6144, 3072, 4),  # MiniMax M3 EP8
+    (4, 96, 5120, 2304, 6),  # V4.1 Flash EP4
+    (4, 96, 7168, 3072, 6),  # V4 Pro EP4
+    (4, 32, 6144, 3072, 4),  # MiniMax M3 EP4
+}
 #: fp8 rows: the loads-first combine in calls of up to these many tokens where the instance's own combine is not one
 _LDF_CALL = {
     (4, 96, 5120, 2304, 6): 8192,  # V4.1 Flash EP4
@@ -944,8 +953,9 @@ class MegaMoeOp:
             self.total_segments = world * epr + world
             opt = -(-self.max_tok // self.comb_blocks) * topk <= 2 * WAVE
             ldf = self._comb_ldf = int(opt)  # the combine's loads-first token loop
-            # fp8 rows: the loads-first combine sums a token once its rows landed (no acquire: uncached windows only)
-            e_comb = not self._b16 and topk >= 4 and _cco.window_uncached()
+            # the loads-first combine sums a token once its rows landed (no acquire: uncached windows; bf16: _E_B16)
+            e_b16 = (world, epr, hidden, inter, topk) in _E_B16
+            e_comb = topk >= 4 and _cco.window_uncached() and (not self._b16 or e_b16)
             cq = "none" if self._b16 else "fp8_blockwise_1x32"  # the return rows: bf16 or fp8 1x32
             self._comb_lds = {}  # the early combines' LDS struct by launcher
             self._combine = self._comb_of(

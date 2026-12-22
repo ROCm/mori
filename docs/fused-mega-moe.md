@@ -82,8 +82,9 @@ The layer rounds in three places, as aiter's `MegaMoEV2` with `quant="a8w4"`:
   MX fp8 with `comb_rows="fp8"`. On DeepSeek V4 and MiniMax M3, a token's rows
   from the experts of one other rank (up to three) return as one row, their
   f32 sum rounded once more: with BF16 rows in big-path calls from 513 to 896
-  tokens a rank on (by layout), with fp8 rows on 4 ranks from a rank whose
-  link carries more than an even share.
+  tokens a rank on (by layout), with fp8 rows, on 4 ranks and on V4.1 Flash and
+  MiniMax M3 at 8, from a rank whose busiest link carries well more than an
+  even share.
 
 On the big path, `act="silu"` computes `silu(g)` as `g * v_rcp_f32(1 + exp2(-g log2 e))`
 (1 ulp) instead of an IEEE division, so some fp8 roundings differ from aiter's.
@@ -112,12 +113,13 @@ workgroup 0 as the comm workgroup.
    buffer, and workgroup 0 puts them back to the token owners as soon as
    their tiles have stored, in SDMA packets of one size posted back to back.
 5. After one grid barrier, the combine sums each token's rows. With FP8 rows,
-   on most calls, it sums the tokens whose rows have landed while the rest of
-   the return lands: behind every 32 rows of a run the sender puts a 4-byte
-   copy of how many have landed (all but each queue's last 8 packets) into the
-   receiver's progress word. The sums stop once every completion packet is in.
-   Each queue's completion packet follows 8 repeats of the queue's last packet,
-   so it covers every row of the queue.
+   and BF16 rows on every layout but Kimi K3, on most calls, it sums the tokens
+   whose rows have landed while the rest of the return lands: behind every 32
+   rows of a run the sender puts a 4-byte copy of how many have landed (all but
+   each queue's last 8 packets) into the receiver's progress word. The sums
+   stop once every completion packet is in. Each queue's completion packet
+   follows 8 repeats of the queue's last packet, so it covers every row of the
+   queue.
 
 Small path: one launch of the vendored small-input kernel does the quant, the
 dispatch (CU stores into the peers' windows), GEMM1, GEMM2 and the combine,

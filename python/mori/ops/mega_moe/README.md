@@ -339,25 +339,28 @@ word (no signal atomic per chunk). The packets of the first 512 rows are
 written while the workers quantise, so those rows leave as soon as they are in
 memory. (3) Each receiver builds its expert-major tables from the counts the
 senders published, with no host round trip. (4) GEMM1 runs M tiles in the
-order their rows landed and publishes each GEMM2 row tile. (5) A workgroup with no GEMM1 tile left takes GEMM2 items, each
-waiting only for its own row tile; workgroup 0 puts the weighted rows back to
-the token owners as soon as their tiles have stored, in SDMA packets that all
-have one size (4 FP8 or 2 BF16 rows), posted back to back with no signal
-between them (rows past the send buffer are stored by the CUs). With the shared expert on the big
-path, a workgroup with no GEMM2 item left takes the shared expert's tiles from
-per-XCD queues, its XCD's first. (6) After one grid barrier, the combine sums
-each token's rows (plus the shared row). With FP8 rows, on most calls, it
-does not wait for the whole return: behind every 32 rows of a run the sender
-also puts, on each queue it uses, a 4-byte copy of how many of the run's rows
-have landed (all but each queue's last 8 packets, with the call number's low
-bits on top) into the receiver's progress word, and each wave sums the tokens
-whose rows are all below their senders' words while the rest is still
-landing, until every completion packet is in. Each queue's completion packet
-follows 8 repeats of the queue's last packet, so once it is in, every row of
-that queue has landed and the tokens left are summed then; only a workgroup
-with a row the CUs stored (past the send buffer) or an inv entry not yet in
-waits for the senders' flags. BF16 rows wait for the flags and the same
-completion packets.
+order their rows landed and publishes each GEMM2 row tile. (5) A workgroup
+with no GEMM1 tile left takes GEMM2 items, each waiting only for its own row
+tile; workgroup 0 puts the weighted rows back to the token owners as soon as
+their tiles have stored, in SDMA packets that all have one size (4 FP8 or 2
+BF16 rows), posted back to back with no signal between them (rows past the
+send buffer are stored by the CUs). With the shared expert on the big path, a
+workgroup with no GEMM2 item left takes the shared expert's tiles from per-XCD
+queues, its XCD's first. (6) After one grid barrier, the combine sums each
+token's rows (plus the shared row). With FP8 rows, and BF16 rows on every
+layout but Kimi K3, on most calls, it does not wait for the whole return:
+behind every 32 rows of a run the sender also puts, on each queue it uses, a
+4-byte copy of how many of the run's rows have landed (all but each queue's
+last 8 packets, with the call number's low bits on top) into the receiver's
+progress word, and each wave sums the tokens whose rows are all below their
+senders' words while the rest is still landing, until every completion packet
+is in. Each queue's completion packet follows 8 repeats of the queue's last
+packet, so once it is in, every row of that queue has landed and the tokens
+left are summed then; only a workgroup with a row the CUs stored (past the
+send buffer) or an inv entry not yet in waits for the senders' flags. A row
+merged into its token's final row never lands: the rank that merged it writes
+`INV_MERGED` into the token's slot at the owner. Kimi K3's BF16 rows wait for
+the flags and the completion packets.
 
 Tile sizes, GEMM2 items, the layout and the combine are chosen per call from
 this rank's token count and `max_tokens`; each choice is a separate build, and
@@ -400,41 +403,41 @@ Why these choices (measured on MI355X):
   less).
 - From T 4096 the return keeps each link busy from its first put to its last
   landing: the bytes of the return, not their order, set its tail.
-- Routed-only calls of up to about 1000 tokens (2048 on V4.1 Flash EP8 with
-  FP8 rows; `_G2_TAIL` in `op.py`) end GEMM2 differently: its last three rounds
-  of items claim the next one at their epilogue, and the last round runs its
-  full row tiles first. With the shared expert, its tiles fill that tail
-  instead, and the change made the call 0.5-3.3% slower, so a shared-expert op
-  runs GEMM2 without it.
+- Routed-only calls of up to 1024 to 1280 tokens with FP8 rows (2048 on V4.1
+  Flash EP8) and 512 to 895 with BF16 rows (`_G2_TAIL` in `op.py`) end GEMM2
+  differently: its last three rounds of items claim the next one at their
+  epilogue, and the last round runs its full row tiles first. With the shared
+  expert, its tiles fill that tail instead, and the change made the call
+  0.5-3.3% slower, so a shared-expert op runs GEMM2 without it.
 - Merged rows ([Numerics](#numerics)) send fewer bytes. A GEMM2 item first
   stores every row to its place. An item that holds final rows then waits for
   the items that hold the rows merged into them (one completion bit for each
   sort tile and column block), stores the sums over the final rows, and only
   then counts toward its return chunk. An item takes its next ticket only
   after that wait, so no claimed ticket waits behind it.
-- With FP8 rows a GEMM2 item with merged rows takes about 5 us longer (of 37
-  us), which the shorter return does not win back while all ranks pass alike
-  many tokens. So a rank merges only if its busiest link carries much: the rows
-  it returns to one other rank, behind its own dispatch to it, are at least 28
-  (V4.1 Flash), 36 (V4 Pro) or 30 (MiniMax M3) 64ths of the rows it passes on 4
-  ranks (even calls: 25, 25 and 27), and 18 (V4.1 Flash) and 22 (MiniMax M3) on 8
-  (even calls: 16), or, on V4.1 Flash EP4, it passes as many rows as in an even
-  call of 11500 tokens. The links of a rank that skewed routing makes hot carry
-  equal shares, so it does not merge by this rule.
+- With FP8 rows a GEMM2 item with merged rows takes 5 to 7 us longer (of 33 to
+  47 us), which the shorter return does not win back while all ranks pass alike
+  many tokens. So a rank merges only if its busiest link carries much: the
+  rows it returns to one other rank, behind its own dispatch to it, are at
+  least 28 (V4.1 Flash), 36 (V4 Pro) or 30 (MiniMax M3) 64ths of the rows it
+  passes on 4 ranks (even calls: 25, 25 and 27), and 18 (V4.1 Flash) and 22
+  (MiniMax M3) on 8 (even calls: 16), or, on V4.1 Flash EP4, it passes as many
+  rows as in an even call of 11500 tokens. The links of a rank that skewed
+  routing makes hot carry equal shares, so it does not merge by this rule.
 - A token's rows come from up to 6 ranks, and almost every token has one in
   some rank's last return packets, so a token rarely gets its rows sooner; the
   gain is the sums done while the rest lands. With FP8 rows the calls took
   0.2-2.5% less at T 1024-8192 on V4.1 Flash, 0-1.5% on V4 Pro and 0-1.9% on
-  MiniMax M3, and about the same at T 513.
+  MiniMax M3, and about the same at T 513. With BF16 rows they took 1.6-3.1%
+  less at T 513-8192 on V4.1 Flash EP8, 0.4-2.6% at T 1024-8192 on V4 Pro and
+  MiniMax M3 EP8, and 1.1-3.2% at T 1024-8192 on V4.1 Flash and MiniMax M3 EP4.
 - A copy that has landed says nothing certain about the last writes of the
   copies just ahead of it on its queue. So a progress word counts only the
   rows 8 packets a queue ahead of it and carries the call number's low two
   bits (a late word of the call before is not taken for this call's), and a
   run ends with 8 repeats of each queue's last packet before its completion
   packet, so that a completion packet covers every row of its queue too: the
-  FP8 sums finish at the completion packets, without the flags (V4.1 Flash
-  EP8: FP8 calls 0.3-0.7% less at T 1024-4096, BF16 calls 2.6-4.0 us more at
-  T 513-4096).
+  early sums finish at the completion packets, without the flags.
 
 Small path: a third window. Each rank runs the kernel of its own `T`'s nearest
 token bucket (1, 4, 8, ..., 256, and 512 at capacity 512, plus a few
@@ -447,9 +450,9 @@ per-layout buckets); a rank with `T = 0` runs bucket 1. The settings of each
   `RuntimeError`); at most 256 CUs.
 - The constructor raises `ValueError` for an argument outside the ranges in
   [Constructor](#constructor), an unsupported explicit `small=` or
-  `shared_inter=`, and ranks that disagree. It raises `RuntimeError` for a communicator with no
-  SDMA queues (build mori with `BUILD_CCO_SDMA=ON` and set
-  `MORI_ENABLE_SDMA=1`) or a small-path window that does not fit the VMM.
+  `shared_inter=`, and ranks that disagree. It raises `RuntimeError` for a
+  communicator with no SDMA queues (build mori with `BUILD_CCO_SDMA=ON` and
+  set `MORI_ENABLE_SDMA=1`) or a small-path window that does not fit the VMM.
 - A call raises `ValueError` for a wrong dtype, shape, device or contiguity,
   `T > m_max`, `max_tokens` outside `[T, m_max]`, a bad `out=` or no weights;
   `TypeError` for weights that are not a `MegaMoeWeights`; `RuntimeError` on a
@@ -475,8 +478,9 @@ pytest tests/python/cco/test_mega_moe_shared.py         # 8 and 4 GPUs; needs Tr
 ```
 
 - `test_mega_moe_op.py`: against a torch reference that emulates the
-  rounding points. Token counts up to 8192, graphs captured after `warmup()`,
-  late ranks and uneven counts, hot routes, `-1` ids, empty ranks, the
+  rounding points. Token counts up to 8192, graphs captured after `warmup()`
+  (which must build every kernel a call can choose), late ranks and uneven
+  counts, hot routes, `-1` and repeated ids, empty ranks, merged rows, the
   CU-store fallback, two layers with `out=`, calls past one pass, 2 / 4 / 8
   ranks, all activations and both `comb_rows`, the small path (MiniMax M3,
   DeepSeek V4.1 Flash; EP8 and EP4; Kimi K3), small and big calls on one
@@ -495,16 +499,18 @@ pytest tests/python/cco/test_mega_moe_shared.py         # 8 and 4 GPUs; needs Tr
   a row's largest value against ATOM's.
 - `mm_soak.py` (needs aiter and Triton) drives a routed and a shared-expert
   MiniMax M3 instance as a serving framework does, with graphs, eager calls,
-  prefill and late ranks: `torchrun --standalone --nproc_per_node 8 tests/python/cco/mm_soak.py`.
+  prefill and late ranks:
+  `torchrun --standalone --nproc_per_node 8 tests/python/cco/mm_soak.py`.
 
 Benchmark: `mega_moe_bench.py`, under torchrun on one node. `--arms
 "name:kw=value,...;name2:..."` gives one `MegaMoeOp` instance per arm, with
 constructor keywords; `--check` checks every arm against the reference;
 `--chain N` times N back-to-back layer calls in one graph, each layer with its
 own weights; `--hint` passes `max_tokens`; `--aiter` adds aiter's `MegaMoEV2`
-as an arm (aiter `408a2ebfd1` or later, which needs FlyDSL 0.6.0). `--net` picks the shape (`m3`, `flash` for DeepSeek V4.1 Flash,
-`v4_pro`, `k3`, and a few corner shapes); `--routing` is `uniform`, `zipf` or `hot`. A run prints one `RESULT {json}`
-per (arm, token count) and a final table.
+as an arm (aiter `408a2ebfd1` or later, which needs FlyDSL 0.6.0). `--net`
+picks the shape (`m3`, `flash` for DeepSeek V4.1 Flash, `v4_pro`, `k3`, and a
+few corner shapes); `--routing` is `uniform`, `zipf` or `hot`. A run prints
+one `RESULT {json}` per (arm, token count) and a final table.
 
 ```bash
 # decode, small path: MiniMax M3 EP8

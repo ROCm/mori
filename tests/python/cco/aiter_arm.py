@@ -32,6 +32,7 @@ expert inside aiter's kernels where it takes it) or 0 (routed + its dense launch
 from __future__ import annotations
 
 import contextlib
+import inspect
 import os
 
 import torch
@@ -142,7 +143,9 @@ def make_aiter_layer(
     if act == "swigluoai" and abs(float(net.get("swiglu_alpha", 1.702)) - 1.702) > 1e-6:
         raise ValueError("aiter's swigluoai has alpha 1.702 baked in")
     if route != "auto":
-        raise ValueError(f"unknown aiter route {route!r}: MegaMoEV2 picks its kernel itself (auto)")
+        raise ValueError(
+            f"unknown aiter route {route!r}: MegaMoEV2 picks its kernel itself (auto)"
+        )
     w1k, w1s, w2k, w2s = _shuffle(w1, w1_scale, w2, w2_scale)
     kw = dict(
         rank=rank,
@@ -347,7 +350,9 @@ class SharedIn:
             down=down,
             down_scale=k_dn_scale,
         )
-        # aiter main's input has no dense run (a call past the kernels' limits raises): the arm keeps it
+        if "dense" in inspect.signature(SharedExpertInput.__init__).parameters:
+            return SharedExpertInput(**kw, dense=dense)  # before aiter 408a2ebfd1
+        # no dense run there (a call past the kernels' limits raises): the arm keeps it
         s = SharedExpertInput(**kw)
         s.dense = dense
         return s
@@ -481,9 +486,7 @@ class AiterSharedLayer:
 
     def _fwd(self, x, w, ids, mt, s, env):
         with _shared_in_env(env):
-            return self.moe.forward(
-                x, w, ids, max_tokens=mt, shared_in=s
-            )
+            return self.moe.forward(x, w, ids, max_tokens=mt, shared_in=s)
 
     def _shared(self, x):
         return self.shared(x, pre=self.pre, act=self.act)

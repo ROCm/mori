@@ -128,7 +128,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 27
+G2_VER = 28
 #: ``tail``: an item claims its next ticket in its epilogue from this many rounds of tickets before the last one
 G2_LATE_ROUNDS = 3
 #: trace stamps per workgroup (int64) and items stamped per workgroup; item k's epilogue steps at
@@ -1128,7 +1128,9 @@ def compile_gemm2_8wave_sdma(
     # ``mrg_pro``: a call that merges nothing claims its tickets at the prologue, as a build without mrg
     MG_PRO = int(bool(MRG8 and l2_state and mrg_pro))
     assert not MRG8 or 2 * layout.row_bytes >= 2 * N + 255
-    assert not MRG8 or chunk_tiles * (N // BLOCK_N) < CDONE_STRIDE * 4  # E_lkt: slot offset + bit
+    assert (
+        not MRG8 or chunk_tiles * (N // BLOCK_N) < CDONE_STRIDE * 4
+    )  # E_lkt: slot offset + bit
     PF_REC = 0
     PF_PE = experts * npes * PF_REC_W
     PF_MISC = PF_PE + npes * PF_PE_W
@@ -1301,7 +1303,9 @@ def compile_gemm2_8wave_sdma(
             E_lkt: fx.Array[
                 fx.Float8E4M3FN, MRG_J * BLOCK_M * 4, 16
             ]  # mrg8: byte offset of that row's completion slot + its bit without the column block
-            E_dst: fx.Array[fx.Float8E4M3FN, BLOCK_M * 4, 16]  # mrg8: byte offset of a final row's returned place
+            E_dst: fx.Array[
+                fx.Float8E4M3FN, BLOCK_M * 4, 16
+            ]  # mrg8: byte offset of a final row's returned place
             E_sto: fx.Array[
                 fx.Float8E4M3FN, BLOCK_M * 4, 16
             ]  # mrg8: a deferred row's staging byte offset in S; -2: a final row; -1: neither
@@ -2523,6 +2527,19 @@ def compile_gemm2_8wave_sdma(
                 if g_lane:
                     _spin_ge_from(done_a, done_v, consumed)
             lds_barrier()
+            if const_expr(MRG_J and not MRG8 and PW):
+                # mrg: a staged deferred row returns in its final row: its owner's slot = INV_MERGED (after the S guard)
+                m_def = in_tile & (packed < fx.Int32(0)) & (orow >= fx.Int32(0))
+                if (block_n == fx.Int32(0)) & m_def:
+                    t_m = packed & fx.Int32(0x00FFFFFF)
+                    k_m = packed.shrui(fx.Int32(24)) & fx.Int32(KMASK)
+                    slot_m = (t_m & fx.Int32(max_tok - 1)) * fx.Int32(topk) + k_m
+                    own_m = t_m >> fx.Int32(log2_max_tok)
+                    inv_m = cco.Window(win).lsa_ptr(own_m, layout.off_inv)
+                    comm_ops.store_i32_global_system_monotonic(
+                        fx.Int64(inv_m) + fx.Int64(slot_m) * fx.Int64(4),
+                        fx.Int32(INV_MERGED),
+                    )
             epi_stamp(1)
             nxt_c = None
             if const_expr(MRG8):
@@ -2724,7 +2741,9 @@ def compile_gemm2_8wave_sdma(
                         _st_lds_i32(
                             lds_addr(lds.E_lkt),
                             at,
-                            l_tl[j] // fx.Int32(chunk_tiles) * fx.Int32(CDONE_STRIDE * 4)
+                            l_tl[j]
+                            // fx.Int32(chunk_tiles)
+                            * fx.Int32(CDONE_STRIDE * 4)
                             + l_tl[j] % fx.Int32(chunk_tiles) * n_blocks,
                         )
                     if fin:
@@ -3336,9 +3355,7 @@ def compile_gemm2_8wave_sdma(
                 sl = nd.select(
                     fx.Int32(lds_typed_ptr(lds_addr(lds.E_lkt), T.i32)[at]), fx.Int32(0)
                 )
-                a_j = fx.Int64(cdone) + fx.Int64(
-                    sl & fx.Int32(-(CDONE_STRIDE * 4))
-                )
+                a_j = fx.Int64(cdone) + fx.Int64(sl & fx.Int32(-(CDONE_STRIDE * 4)))
                 need.append(nd)
                 adr.append(a_j)
                 bit.append((sl & fx.Int32(CDONE_STRIDE * 4 - 1)) + block_n)
@@ -3392,7 +3409,8 @@ def compile_gemm2_8wave_sdma(
 
         def mrg8_sum(block_n, send, mem, rows):
             """mrg8: each of those final rows: f32(own bf16 copy, LDS) + f32(member 0) + ..., in expert order, then its
-            row block's fp8 1x32 values and scales to its returned place (stored here only)."""
+            row block's fp8 1x32 values and scales to its returned place (stored here only).
+            """
             tid = opaque_i32(fx.thread_idx.x)
             dst_p = lds_typed_ptr(lds_addr(lds.E_dst), T.i32)
             own_lds = lds_addr(lds.A_lds_cur_0)
@@ -3652,9 +3670,9 @@ def compile_gemm2_8wave_sdma(
                             tid * fx.Int32(npes) + fx.Int32(q)
                         ) * fx.Int32(PF_REC_W)
                         n_d = pf_ld(i_d + fx.Int32(2)).shrui(fx.Int32(MRG_SH))
-                        over_d = over_d + (pf_ld(i_d + fx.Int32(3)) < fx.Int32(0)).select(
-                            n_d, fx.Int32(0)
-                        )
+                        over_d = over_d + (
+                            pf_ld(i_d + fx.Int32(3)) < fx.Int32(0)
+                        ).select(n_d, fx.Int32(0))
                     if over_d > fx.Int32(0):
                         comm_ops.atomic_add_agent(fx.Int64(idx_send), over_d)
             if wave < fx.Int32(npes):
@@ -3912,7 +3930,11 @@ def compile_gemm2_8wave_sdma(
                                     one_mark = fx.Int32(PROG_ONE if NW == 1 else 0)
                                     if const_expr(RDUAL):
                                         # one queue in use: its word alone, marked
-                                        go = go & ((one_q == fx.Int32(0)) | ~is_word | (wq == fx.Int32(0)))
+                                        go = go & (
+                                            (one_q == fx.Int32(0))
+                                            | ~is_word
+                                            | (wq == fx.Int32(0))
+                                        )
                                         one_mark = one_q * fx.Int32(PROG_ONE)
                                     if go & is_word:
                                         # rows short of each queue's last RET_PROG_LAG packets, tagged with the call
@@ -4108,7 +4130,8 @@ def compile_gemm2_8wave_sdma(
                 late_mg = fx.Int32(1)
                 if const_expr(MG_PRO):
                     late_mg = (
-                        fx.Int32(comm_ops.load_i32_lds(l2w + fx.Int64(8))) != fx.Int32(0)
+                        fx.Int32(comm_ops.load_i32_lds(l2w + fx.Int64(8)))
+                        != fx.Int32(0)
                     ).select(fx.Int32(1), fx.Int32(0))
                 kk_ = fx.Int32(0)
                 while t_ < n_items:

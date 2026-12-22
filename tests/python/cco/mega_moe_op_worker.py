@@ -123,14 +123,13 @@ ROW_TOL = 0.08
 #: Per-row error of a small-path call against the BF16-row reference.
 #: Against a mixed reference a row also gets twice its own FP8 rounding (``check(..., bf16_ref=)``).
 SMALL_ROW_TOL = 0.02
-#: relL2 limit of a small-path call against its reference (the bench's ``L2_TOL``).
+#: relL2 limit of a small-path call, and of a big-path call with FP8 rows, against its reference (the bench's
+#: ``L2_TOL``).
 L2_TOL = 0.02
 #: A big-path call with BF16 rows against the BF16-row reference: per-row error (``ROW_TOL`` on
 #: ``MAX_TOKENS_NET``, whose top-1 rows over 256 activations are noisier) and relL2.
 B16_ROW_TOL = 0.03
 B16_L2_TOL = 0.01
-#: relL2 limit of a big-path call with FP8 rows against the FP8-row reference
-FP8_L2_TOL = 0.02
 #: Spans both GEMM1 tile heights (64 rows up to 1024 tokens, 128 above), one token,
 #: a count that is not a multiple of anything, and a return to a count seen before.
 M_PLAN = (1024, 1, 4096, 777, 128, 1024)
@@ -369,8 +368,8 @@ class Model:
 def check(out, ref, tol=ROW_TOL, bf16_ref=None, l2=None):
     """(ok, rows over their tolerance, worst row rel. error, relL2, worst row error / its tolerance) of this
     rank's output. A reference row of zeros (a token of only ``-1`` ids) must come back as zeros. ``l2``: a
-    limit on relL2 against ``ref`` too (``L2_TOL`` on the small path, as the bench; ``B16_L2_TOL`` on the big path
-    with BF16 rows).
+    limit on relL2 against ``ref`` too (``L2_TOL`` on the small path and with FP8 rows, as the bench; ``B16_L2_TOL``
+    on the big path with BF16 rows).
 
     ``bf16_ref`` (collective): ``ref`` is a call's mixed reference (``fp8_from=``) and ``bf16_ref`` the same
     call with BF16 rows. Row ``i``'s tolerance is ``tol + 2 * q_i``, ``q_i = |ref_i - bf16_ref_i| / |ref_i|``
@@ -464,7 +463,7 @@ def _verify(op, model, out, tokens, salt, kind="uniform", max_tokens=None):
                 ref = model.reference(tokens, salt, kind)
             else:
                 ref = model.merged_reference(out, tokens, salt, kind, op._mg[0])
-            return check(out, ref, ROW_TOL, l2=FP8_L2_TOL)
+            return check(out, ref, ROW_TOL, l2=L2_TOL)
         top = all(NET[k] == v for k, v in MAX_TOKENS_NET.items())
         tol = ROW_TOL if top else B16_ROW_TOL
         return check(

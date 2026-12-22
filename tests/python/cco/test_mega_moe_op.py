@@ -225,8 +225,8 @@ def test_merged_rows_of_uneven_calls_and_repeated_ids():
 def test_swigluoai_activation():
     """MiniMax M3's ``act="swigluoai"`` (alpha 1.702, limit 7) through every case."""
     recs = _run_cases("--case", "all", "--act", "swigluoai")
-    for key in ("correct", "skew", "routes", "layers", "p2p"):
-        bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
+    for key in ("correct", "skew", "spread", "routes", "layers", "p2p", "warmup"):
+        bad = [(i, r) for i, r in enumerate(recs[key]) if not r["ok"]]
         assert not bad, (key, bad)
 
 
@@ -281,8 +281,8 @@ def test_the_largest_token_count():
 @_gpus(2)
 def test_two_ranks():
     recs = _run_cases("--case", "all", world=2)
-    for key in ("correct", "skew", "routes", "layers", "p2p", "warmup"):
-        bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
+    for key in ("correct", "skew", "spread", "routes", "layers", "p2p", "warmup"):
+        bad = [(i, r) for i, r in enumerate(recs[key]) if not r["ok"]]
         assert not bad, (key, bad)
 
 
