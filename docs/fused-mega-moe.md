@@ -116,6 +116,8 @@ workgroup 0 as the comm workgroup.
    the return lands: behind every 32 rows of a run the sender puts a 4-byte
    copy of how many have landed (all but each queue's last 8 packets) into the
    receiver's progress word. The sums stop once every completion packet is in.
+   Each queue's completion packet follows 8 repeats of the queue's last packet,
+   so it covers every row of the queue.
 
 Small path: one launch of the vendored small-input kernel does the quant, the
 dispatch (CU stores into the peers' windows), GEMM1, GEMM2 and the combine,
@@ -125,7 +127,7 @@ has more detail and the measurements.
 
 ## 3. Requirements
 
-- gfx950 (MI355X), FlyDSL, and SDMA, as for every
+- gfx950 (MI355X), FlyDSL (tested with 0.5.5 and 0.6.0), and SDMA, as for every
   [fused operator](MORI-CCO-FUSED-OPS-GUIDE.md#what-every-operator-has-in-common).
   The constructor refuses a communicator with no SDMA queues.
 - 2 to 8 ranks in one node (one LSA domain).

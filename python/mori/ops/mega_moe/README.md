@@ -352,8 +352,12 @@ also puts, on each queue it uses, a 4-byte copy of how many of the run's rows
 have landed (all but each queue's last 8 packets, with the call number's low
 bits on top) into the receiver's progress word, and each wave sums the tokens
 whose rows are all below their senders' words while the rest is still
-landing, until every completion packet is in. Only the tokens left wait for
-the senders' flags.
+landing, until every completion packet is in. Each queue's completion packet
+follows 8 repeats of the queue's last packet, so once it is in, every row of
+that queue has landed and the tokens left are summed then; only a workgroup
+with a row the CUs stored (past the send buffer) or an inv entry not yet in
+waits for the senders' flags. BF16 rows wait for the flags and the same
+completion packets.
 
 Tile sizes, GEMM2 items, the layout and the combine are chosen per call from
 this rank's token count and `max_tokens`; each choice is a separate build, and
@@ -425,9 +429,12 @@ Why these choices (measured on MI355X):
 - A copy that has landed says nothing certain about the last writes of the
   copies just ahead of it on its queue. So a progress word counts only the
   rows 8 packets a queue ahead of it and carries the call number's low two
-  bits (a late word of the call before is not taken for this call's). The
-  sums stop at the completion packets and leave the rows no word covers to
-  the reduce after the flags.
+  bits (a late word of the call before is not taken for this call's), and a
+  run ends with 8 repeats of each queue's last packet before its completion
+  packet, so that a completion packet covers every row of its queue too: the
+  FP8 sums finish at the completion packets, without the flags (V4.1 Flash
+  EP8: FP8 calls 0.3-0.7% less at T 1024-4096, BF16 calls 2.6-4.0 us more at
+  T 513-4096).
 
 Small path: a third window. Each rank runs the kernel of its own `T`'s nearest
 token bucket (1, 4, 8, ..., 256, and 512 at capacity 512, plus a few
@@ -495,7 +502,7 @@ Benchmark: `mega_moe_bench.py`, under torchrun on one node. `--arms
 constructor keywords; `--check` checks every arm against the reference;
 `--chain N` times N back-to-back layer calls in one graph, each layer with its
 own weights; `--hint` passes `max_tokens`; `--aiter` adds aiter's `MegaMoEV2`
-as an arm. `--net` picks the shape (`m3`, `flash` for DeepSeek V4.1 Flash,
+as an arm (aiter `408a2ebfd1` or later, which needs FlyDSL 0.6.0). `--net` picks the shape (`m3`, `flash` for DeepSeek V4.1 Flash,
 `v4_pro`, `k3`, and a few corner shapes); `--routing` is `uniform`, `zipf` or `hot`. A run prints one `RESULT {json}`
 per (arm, token count) and a final table.
 

@@ -39,18 +39,19 @@ and only the byte offsets differ::
 ``inv[slot]`` is the landing row of the row for token slot ``slot`` (``origin_lid*topk + k``), with
 the sending rank above it (``INV_SRC_SHIFT``), or -1. The SENDER writes it -- GEMM2's comm waves
 (direct stores into the peer's window) -- so no index travels with the data and the receiver builds
-no table. ``sig`` is scratch for the 4-byte put that carries the completion signal.
+no table. ``sig`` is unused scratch.
 
 Progress words: behind every so many rows of its run (a multiple of ``RET_PROG_ROWS``), a sender puts
 a 4-byte copy of the landing row its rows have reached, short of each queue's last ``RET_PROG_LAG``
 packets, into ``prog[q * npes + sender]`` on each queue ``q`` it uses, each from its own source cell,
 with the call number's low two bits on top. A sender on one queue marks its words ``PROG_ONE``: that
 word alone bounds its rows. Otherwise a row has landed when its landing row is below both of its
-sender's words. Once a queue's completion packet is in, the early combine stops waiting for it and
-leaves the rows no word covers to the reduce after the flags. Block 0 of the combine zeroes the words
-once it has seen every completion packet of the call.
+sender's words. A queue's completion packet follows ``RET_PROG_LAG`` repeats of the queue's last packet,
+so once it is in, every row of that queue has landed. Block 0 of the combine zeroes the words once it
+has seen every completion packet of the call.
 
-``flags[src]`` says "src's data for call n has landed". ``done[dst]`` says "dst has finished
+``flags[src]`` says "src has posted call n and stored every inv entry of it"; the rows have landed when
+src's completion packets are in. ``done[dst]`` says "dst has finished
 reading call n": a sender waits for it before overwriting that peer's ``R`` and ``inv`` with call
 n+1, which keeps a fast rank from running into a slow one. ``counter`` is the call number; only
 the combine advances it, after every reader of it has run.
@@ -110,7 +111,8 @@ RET_QUEUES = 2
 RET_PKT_ROWS = 4
 #: the fewest rows of a run between two progress words (the word source cells are sized for it)
 RET_PROG_ROWS = 32
-#: packets a queue a progress word trails: part of a copy can land after copies posted behind it
+#: packets of its queue a progress word trails, and a completion packet (repeats of the last one): part of a
+#: copy can land after copies posted behind it
 RET_PROG_LAG = 8
 #: a progress word of a sender on one queue (its queue-0 word bounds all its rows)
 PROG_ONE = 1 << 29
@@ -238,8 +240,8 @@ def sdma_wait_consumed(w, peer, phase, *, layout, rank):
 
 
 def publish_flag(w, peer, phase, *, layout, rank):
-    """``flags[rank]`` on ``peer`` = call number (``remote`` mode: the data itself is
-    covered by the SDMA signal)."""
+    """``flags[rank]`` on ``peer`` = call number, after every inv entry (``remote`` mode: the rows are
+    covered by each queue's completion packet, not by the flag)."""
     comm_ops.store_i32_global_system_release(
         fx.Int64(w.lsa_ptr(peer, layout.off_flags)) + fx.Int64(rank * 4), phase
     )
@@ -642,7 +644,9 @@ def build_combine(
                         # a word of this call: the call number's low two bits on top
                         okw = (c.shrui(fx.Int32(30)) & fx.Int32(3)) == (phase & fx.Int32(3))
                         c = okw.select(c & fx.Int32((1 << 30) - 1), fx.Int32(0))
-                        c = ((e - phase) >= fx.Int32(0)).select(c | fx.Int32(DONE), c)
+                        # a completion packet follows RET_PROG_LAG repeats of its queue's last packet: all landed
+                        c = ((e - phase) >= fx.Int32(0)).select(
+                            fx.Int32(DONE | INV_ROW_MASK) | (c & fx.Int32(PROG_ONE)), c)
                         mbp[lane] = c
                 else:
                     if in_c:
@@ -701,7 +705,7 @@ def build_combine(
             # A. the peers' data has landed
             if (tid < fx.Int32(npes)) & active:
                 if tid != fx.Int32(rank):
-                    # The flag is the call number (and, under "quiet", data-readiness too).
+                    # The flag is the call number and follows every inv entry; the completion packets cover the rows.
                     comm_ops.spin_until_ge_i32_system(
                         flags_base + fx.Int64(tid) * fx.Int64(4), phase, acquire=not ACQP
                     )

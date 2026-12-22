@@ -128,7 +128,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 26
+G2_VER = 27
 #: ``tail``: an item claims its next ticket in its epilogue from this many rounds of tickets before the last one
 G2_LATE_ROUNDS = 3
 #: trace stamps per workgroup (int64) and items stamped per workgroup; item k's epilogue steps at
@@ -3851,16 +3851,29 @@ def compile_gemm2_8wave_sdma(
                             full = (hi - sent) // kp
                             part = last & (hi - sent > full * kp)
                             pn = part.select(fx.Int32(1), fx.Int32(0))
-                            # items: full packets (NW words behind every PW rows), the partial one, completion packets
+                            # the run's packets before this pass: packet k goes on queue k % NQ
+                            n0 = sent // kp
+                            # items: full packets (NW words behind every PW rows), the partial one; the last pass then
+                            # repeats each used queue's last packet RET_PROG_LAG times before the completion packets
                             n_reg = full
                             if const_expr(PW):
-                                n0 = sent // kp
                                 n_reg = full + fx.Int32(NW) * (
                                     (n0 + full) // pm - n0 // pm
                                 )
+                            ntot = n0 + full + pn
+                            nq_u = (ntot < fx.Int32(NQ)).select(ntot, fx.Int32(NQ))
+                            if const_expr(RDUAL):
+                                one_u = (ntot > fx.Int32(0)).select(
+                                    fx.Int32(1), fx.Int32(0)
+                                )
+                                nq_u = (one_q != fx.Int32(0)).select(one_u, nq_u)
+                            n_rep = last.select(
+                                nq_u * fx.Int32(RET_PROG_LAG), fx.Int32(0)
+                            )
                             n_t = (
                                 n_reg
                                 + pn
+                                + n_rep
                                 + last.select(fx.Int32(RET_QUEUES), fx.Int32(0))
                             )
                             for g in range(fx.Int32(0), n_t, fx.Int32(64)):
@@ -3911,9 +3924,21 @@ def compile_gemm2_8wave_sdma(
                                             + one_mark
                                             + ((phase & fx.Int32(3)) << fx.Int32(30)),
                                         )
-                                cell = i - n_reg - pn  # from 0: completion packets
+                                # from 0: the repeats, then the completion packets
+                                r_i = i - n_reg - pn
+                                is_rep = last & (r_i >= fx.Int32(0)) & (r_i < n_rep)
+                                cell = r_i - n_rep
                                 is_end = (cell >= fx.Int32(0)) & last
                                 lo = (j < full).select(sent + j * kp, hi - kp)
+                                # a repeat of queue q_r's last packet k_r
+                                two_r = nq_u > fx.Int32(1)
+                                q_r = two_r.select(r_i & fx.Int32(1), fx.Int32(0))
+                                k_r = ntot - fx.Int32(1)
+                                k_r = k_r - (
+                                    two_r & (q_r != (k_r & fx.Int32(1)))
+                                ).select(fx.Int32(1), fx.Int32(0))
+                                lo_r = (k_r < n0 + full).select(k_r * kp, hi - kp)
+                                lo = is_rep.select(lo_r, lo)
                                 c0 = is_end.select(cell, fx.Int32(0)) * fx.Int32(npes)
                                 dst = is_end.select(
                                     fx.Int64(lay.off_end)
@@ -3929,9 +3954,9 @@ def compile_gemm2_8wave_sdma(
                                     r_src + fx.Int64(lo) * fx.Int64(lay.row_bytes),
                                 )
                                 nb_i = nb_p
-                                qj = j
+                                qj = n0 + j
                                 if const_expr(RDUAL):
-                                    qj = (one_q != fx.Int32(0)).select(fx.Int32(0), j)
+                                    qj = (one_q != fx.Int32(0)).select(fx.Int32(0), qj)
                                 if const_expr(PW):
                                     dst = is_word.select(
                                         fx.Int64(lay.off_prog)
@@ -3942,6 +3967,7 @@ def compile_gemm2_8wave_sdma(
                                     src = is_word.select(wsrc, src)
                                     nb_i = is_word.select(fx.Int64(4), nb_p)
                                     qj = is_word.select(wq, qj)
+                                qj = is_rep.select(q_r, qj)
                                 qx = is_end.select(cell, qj) % fx.Int32(NQ)
                                 for q in range_constexpr(NQ):
                                     if go & (qx == fx.Int32(q)):
