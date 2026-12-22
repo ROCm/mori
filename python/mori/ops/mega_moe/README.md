@@ -300,11 +300,17 @@ word (no signal atomic per chunk); the first 512 rows leave before GEMM1.
 row tile. (5) A workgroup with no GEMM1 tile left takes GEMM2 items, each
 waiting only for its own row tile; workgroup 0 puts the weighted rows back to
 the token owners as soon as their tiles have stored, in SDMA packets that all
-have one size (4 FP8 or 2 BF16 rows), posted back to back with no signal or
-other packet between them (rows past the send buffer are stored by the CUs). With the shared expert on the big
+have one size (4 FP8 or 2 BF16 rows), posted back to back with no signal
+between them (rows past the send buffer are stored by the CUs). With the shared expert on the big
 path, a workgroup with no GEMM2 item left takes the shared expert's tiles from
 per-XCD queues, its XCD's first. (6) After one grid barrier, the combine sums
-each token's rows (plus the shared row).
+each token's rows (plus the shared row). With FP8 rows, on most calls, it
+does not wait for the whole return: behind every 32 rows of a run the sender
+also puts, on each queue it uses, a 4-byte copy of how many of the run's rows
+have landed (all but each queue's last packet) into the receiver's progress
+word, and each wave sums the tokens whose rows are all below their senders'
+words while the rest is still landing. Only the tokens left wait for the
+senders' flags.
 
 Tile sizes, GEMM2 items, the layout and the combine are chosen per call from
 this rank's token count (on some layouts also `max_tokens`); each choice is a
@@ -314,12 +320,12 @@ owns two windows (dispatch, return), each with its own device communicator.
 Why these choices (measured on MI355X):
 
 - A signal atomic behind an SDMA copy costs the copy engine about 6 us; a 4-byte
-  copy costs nothing at 16 rows or more a chunk, and the copies of one queue
-  land in order on gfx950. So dispatch chunks end with a ready word, and the
-  first ones are small so that GEMM1 starts early.
+  copy costs nothing at 16 rows or more a chunk. So dispatch chunks end with a
+  ready word, and the first ones are small so that GEMM1 starts early.
 - Return packets have one size. A copy engine can stop for good after a doorbell
   that puts a small copy before a large one (one queue in millions of
-  doorbells); packets of one size, about 20 KB, ran without a stop. They also
+  doorbells); packets of one size, about 20 KB, ran without a stop, also with
+  a 4-byte copy behind every 8 of them (1.27 G doorbells). They also
   leave earlier than large chunks, so less of the return is left when GEMM2
   ends. A run's remainder goes as a full packet that ends at its last row.
 - Large calls on 4 ranks send the return over both SDMA engines of a link,
@@ -336,8 +342,15 @@ Why these choices (measured on MI355X):
   T 513-1024; BF16 rows: V4.1 Flash EP8 T 1024), so a shared-expert op runs
   GEMM2 without it.
 - A token's rows come from up to 6 ranks, and almost every token has one in
-  some rank's last return chunk, so the combine waits for all rows instead of
-  per token.
+  some rank's last return packets, so a token rarely gets its rows sooner;
+  the gain is the sums done while the rest lands. With FP8 rows the calls
+  took 0.3-2.5% less at T 1024-8192 on all six layouts, up to 1.4% less at
+  T 513.
+- Part of an SDMA copy can land after a 4-byte copy posted behind it on the
+  same queue (about once in 37 k calls of V4.1 Flash EP8 at T 2048: 256 bytes
+  or 4 KB of the copy just ahead). So a progress word vouches only for the
+  rows with a full packet behind them, as the completion packets do for the
+  whole run.
 
 Small path: a third window. Each rank runs the kernel of its own `T`'s nearest
 token bucket (1, 4, 8, ..., 256, and 512 at capacity 512, plus a few

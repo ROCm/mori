@@ -107,9 +107,12 @@ from .lever2 import off_head as l2_off_head
 from .stage2 import (
     CDONE_STRIDE,
     INV_P2P,
+    INV_SRC_SHIFT,
     OUT_ROW_P2P,
+    PROG_ONE,
     PUSH_U,
     RET_PKT_ROWS,
+    RET_PROG_ROWS,
     RET_QUEUES,
     publish_flag,
     sdma_wait_consumed,
@@ -122,7 +125,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 17
+G2_VER = 18
 #: ``tail``: an item claims its next ticket in its epilogue from this many rounds of tickets before the last one
 G2_LATE_ROUNDS = 3
 #: trace stamps per workgroup (int64) and items stamped per workgroup; item k's epilogue steps at
@@ -959,6 +962,7 @@ def compile_gemm2_8wave_sdma(
     grid_ctas: int,
     ret_pkt_rows: int = RET_PKT_ROWS,
     ret_dual: bool = False,
+    ret_prog_rows: int = 0,
     comb_bytes: int,
     waves_per_eu: int = 2,
     plan_free: bool = False,
@@ -994,7 +998,8 @@ def compile_gemm2_8wave_sdma(
 
     ``layout``: the ``mega_moe_gemm2_with_sdma.ArenaLayout`` of the cco window; ``chunk_tiles``: sort
     tiles per completion counter (a chunk); ``ret_pkt_rows``: rows of every return packet; ``ret_dual``: packets
-    alternate over the peer link's two SDMA engines instead of using the even one; ``grid_ctas``: one per CU,
+    alternate over the peer link's two SDMA engines instead of using the even one; ``ret_prog_rows``: rows of a run
+    between two progress words (0: none); ``grid_ctas``: one per CU,
     workgroup 0 being the comm workgroup; ``comb_bytes``: size of a rank's ``comb_inp`` (rows past the end of ``S``).
 
     ``plan_free``: no plan kernel runs before this one. Every workgroup builds the section table
@@ -1037,6 +1042,9 @@ def compile_gemm2_8wave_sdma(
     assert plan_free, "the comm workgroup needs plan_free"
     RP, RDUAL = int(ret_pkt_rows), int(bool(ret_dual))
     assert 1 <= RP <= RET_PKT_ROWS
+    # progress words: one per queue the return uses (NW), behind every PW rows of a run
+    PW, NW, WCELLS = int(ret_prog_rows), 1 + RDUAL, layout.wsrc_cells
+    assert PW == 0 or (PW % RP == 0 and PW >= RET_PROG_ROWS)
     PF_REC = 0
     PF_PE = experts * npes * PF_REC_W
     PF_MISC = PF_PE + npes * PF_PE_W
@@ -1152,7 +1160,7 @@ def compile_gemm2_8wave_sdma(
         f"{'' if (BLOCK_M, BLOCK_N) == (256, 256) else f'_sh{BLOCK_M}x{BLOCK_N}v{G2_SHAPE_VER}'}"
         f"{f'_elr{G2_EPI_LR}' if G2_EPI_LR else ''}{f'_hk{G2_HK}' if G2_HK else ''}{'_tl' if G2_TAIL else ''}"
         f"{'_cb16' if B16 else ''}{'' if WA or B16 else '_nwa'}"
-        f"_rp{RP}{'d' if RDUAL else ''}"
+        f"_rp{RP}{'d' if RDUAL else ''}_pw{PW}"
     )
 
     @fx.struct
@@ -2919,18 +2927,27 @@ def compile_gemm2_8wave_sdma(
                     # Do not overwrite the peer's landing rows or inv before it has read the last call's.
                     if is_lane0:
                         sdma_wait_consumed(w, p, phase, layout=lay, rank=rank)
-                    # Return: every copy on a queue has one size (RP rows; one row for a run shorter than that), and
-                    # nothing but copies goes on it. A pass posts the rows of the finished chunks that follow the
-                    # rows posted so far, as one same-queue group per queue; the run's remainder goes as a packet that
-                    # ends at its last row. The last group ends with a packet of the same size that carries the call
-                    # number, one per completion cell. Between passes the peer's inv entries go out; it reads them
-                    # after my flag, which follows every one of them.
+                    # Return: every row copy on a queue has one size (RP rows; one row for a run shorter than that),
+                    # and nothing but copies goes on it: rows, 4-byte progress words, completion packets. A pass posts
+                    # the rows of the finished chunks that follow the rows posted so far, as one same-queue group per
+                    # queue; the run's remainder goes as a packet that ends at its last row. Behind every PW rows, one
+                    # progress word a queue, sent only where every queue has a full-size copy before and after it in
+                    # the same group. The last group ends with a packet of the row size that carries
+                    # the call number, one per completion cell. Between passes the peer's inv entries go out; it reads
+                    # them after my flag, which follows every one of them.
                     inv_p = fx.Int64(w.lsa_ptr(p, lay.off_inv))
                     land0 = fx.Int32(send_rows) + land_p
+                    # inv entries name their source
+                    land_t = land0 + fx.Int32(rank << INV_SRC_SHIFT)
                     CELL = lay.end_cell
                     NQ = 1 + RDUAL
                     kp = (cnt_p >= fx.Int32(RP)).select(fx.Int32(RP), fx.Int32(1))
                     nb_p = fx.Int64(kp) * fx.Int64(lay.row_bytes)
+                    if const_expr(PW):
+                        # packets between words
+                        pm = (kp == fx.Int32(RP)).select(
+                            fx.Int32(PW // RP), fx.Int32(PW)
+                        )
                     e_src = fx.Int64(lay.off_end + RET_QUEUES * npes * CELL) + fx.Int64(
                         p
                     ) * fx.Int64(CELL)
@@ -2995,14 +3012,65 @@ def compile_gemm2_8wave_sdma(
                             )
                             full = (hi - sent) // kp
                             part = last & (hi - sent > full * kp)
-                            n_d = full + part.select(fx.Int32(1), fx.Int32(0))
-                            n_t = n_d + last.select(fx.Int32(RET_QUEUES), fx.Int32(0))
+                            pn = part.select(fx.Int32(1), fx.Int32(0))
+                            # items: full packets (NW words behind every PW rows), the partial one, completion packets
+                            n_reg = full
+                            if const_expr(PW):
+                                n0 = sent // kp
+                                n_reg = full + fx.Int32(NW) * (
+                                    (n0 + full) // pm - n0 // pm
+                                )
+                            n_t = (
+                                n_reg
+                                + pn
+                                + last.select(fx.Int32(RET_QUEUES), fx.Int32(0))
+                            )
                             for g in range(fx.Int32(0), n_t, fx.Int32(64)):
                                 i = fx.Int32(g) + lane
-                                lo = sent + i * kp
-                                lo = (lo + kp > hi).select(hi - kp, lo)
-                                cell = i - n_d  # from 0: completion packets
-                                is_end = cell >= fx.Int32(0)
+                                in_reg = i < n_reg
+                                j = in_reg.select(i, full)  # packet of the pass
+                                go = i < n_t
+                                if const_expr(PW):
+                                    pos = i + n0 % pm
+                                    uu = pos // (pm + fx.Int32(NW))
+                                    m = pos - uu * (pm + fx.Int32(NW))
+                                    is_word = in_reg & (m >= pm)
+                                    j = in_reg.select(uu * pm + m - n0 % pm, full)
+                                    wq = m - pm
+                                    wb = n0 // pm + uu + fx.Int32(1)
+                                    # words go out only between full-size copies of every queue in one doorbell
+                                    s_w = i - wq
+                                    g_end = fx.Int32(g) + fx.Int32(64)
+                                    a_w = s_w + fx.Int32(NW + NQ)
+                                    ok_w = (s_w >= fx.Int32(g) + fx.Int32(NQ)) & (
+                                        ((a_w <= n_reg) & (a_w <= g_end))
+                                        | (last & (n_t <= g_end))
+                                    )
+                                    go = go & (
+                                        is_word.select(
+                                            ok_w.select(fx.Int32(1), fx.Int32(0)),
+                                            fx.Int32(1),
+                                        )
+                                        == fx.Int32(1)
+                                    )
+                                    wsrc = fx.Int64(lay.off_wsrc) + fx.Int64(
+                                        (p * fx.Int32(NW) + wq) * fx.Int32(WCELLS)
+                                        + wb
+                                        - fx.Int32(1)
+                                    ) * fx.Int64(4)
+                                    if go & is_word:
+                                        # rows up to each queue's last packet: a 4-byte copy can land before the copy
+                                        # just ahead of it
+                                        comm_ops.store_i32_global_system_monotonic(
+                                            fx.Int64(w.lsa_ptr(rank, 0)) + wsrc,
+                                            land0
+                                            + wb * fx.Int32(PW)
+                                            - fx.Int32(RP * NQ)
+                                            + fx.Int32(PROG_ONE if NW == 1 else 0),
+                                        )
+                                cell = i - n_reg - pn  # from 0: completion packets
+                                is_end = (cell >= fx.Int32(0)) & last
+                                lo = (j < full).select(sent + j * kp, hi - kp)
                                 c0 = is_end.select(cell, fx.Int32(0)) * fx.Int32(npes)
                                 dst = is_end.select(
                                     fx.Int64(lay.off_end)
@@ -3017,16 +3085,28 @@ def compile_gemm2_8wave_sdma(
                                     - nb_p,
                                     r_src + fx.Int64(lo) * fx.Int64(lay.row_bytes),
                                 )
-                                qx = is_end.select(cell, i) % fx.Int32(NQ)
+                                nb_i = nb_p
+                                qj = j
+                                if const_expr(PW):
+                                    dst = is_word.select(
+                                        fx.Int64(lay.off_prog)
+                                        + fx.Int64(wq * fx.Int32(npes) + fx.Int32(rank))
+                                        * fx.Int64(4),
+                                        dst,
+                                    )
+                                    src = is_word.select(wsrc, src)
+                                    nb_i = is_word.select(fx.Int64(4), nb_p)
+                                    qj = is_word.select(wq, j)
+                                qx = is_end.select(cell, qj) % fx.Int32(NQ)
                                 for q in range_constexpr(NQ):
-                                    if (i < n_t) & (qx == fx.Int32(q)):
+                                    if go & (qx == fx.Int32(q)):
                                         sdma.put(
                                             p,
                                             win,
                                             dst,
                                             win,
                                             src,
-                                            nb_p,
+                                            nb_i,
                                             q,
                                             coop=cco.CoopScope.THREAD,
                                             local_signal=False,
@@ -3044,11 +3124,11 @@ def compile_gemm2_8wave_sdma(
                             if pushed < cnt_p:
                                 pe = pushed + fx.Int32(64 * PUSH_U)
                                 pe = (pe < cnt_p).select(pe, cnt_p)
-                                pf_push(p, pushed, pe, pv, st_p, inv_p, land0, sbase_p)
+                                pf_push(p, pushed, pe, pv, st_p, inv_p, land_t, sbase_p)
                                 pushed = pe
                             else:
                                 rocdl.s_sleep(1)
-                    pf_push(p, pushed, cnt_p, pv, st_p, inv_p, land0, sbase_p)
+                    pf_push(p, pushed, cnt_p, pv, st_p, inv_p, land_t, sbase_p)
                     rocdl.s_waitcnt(vmcnt=0)
                     if is_lane0:
                         publish_flag(w, p, phase, layout=lay, rank=rank)
@@ -3062,7 +3142,7 @@ def compile_gemm2_8wave_sdma(
                         pv,
                         st_p,
                         fx.Int64(send_base) + fx.Int64(rel_inv),
-                        sbase_p,
+                        sbase_p + fx.Int32(rank << INV_SRC_SHIFT),
                         sbase_p,
                     )
                     if const_expr(LAND_ADDR):

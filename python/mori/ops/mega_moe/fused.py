@@ -160,14 +160,17 @@ def _phase(kfn, view, **kwargs):
         fx.SharedAllocator = real
 
 
-def _phase_remap(kfn, vtid, vbid, **kwargs):
-    """Trace a phase body written for a smaller block, with ``fx.thread_idx.x`` / ``fx.block_idx.x`` remapped."""
-    real_t, real_b = fx.thread_idx, fx.block_idx
+def _phase_remap(kfn, vtid, vbid, view=None, **kwargs):
+    """Trace a phase body written for a smaller block, with ``fx.thread_idx.x`` / ``fx.block_idx.x`` remapped (and
+    ``view`` as its LDS, if given)."""
+    real_t, real_b, real_a = fx.thread_idx, fx.block_idx, fx.SharedAllocator
     fx.thread_idx, fx.block_idx = _Idx(vtid), _Idx(vbid)
+    if view is not None:
+        fx.SharedAllocator, _PhaseLds.view = _PhaseLds, view
     try:
         kfn._func(**kwargs)
     finally:
-        fx.thread_idx, fx.block_idx = real_t, real_b
+        fx.thread_idx, fx.block_idx, fx.SharedAllocator = real_t, real_b, real_a
 
 
 def kernel_of(launch):
@@ -208,13 +211,15 @@ def compile_fused(
     end_stamp=False,
     fx_tag="",
     shared=None,
+    comb_lds=None,
 ):
     """``g1`` / ``g2``: ``gemm1.BUILT[...]`` / ``gemm2.BUILT[...]`` of the lever-2 phase builds;
     ``combine``: the combine's kernel function (``kernel_of(MegaMoeOp._combine)``); ``l2`` = dict(state=,
     words=): the lever-2 state (``lever2``), zeroed after handoff B. ``land`` = dict(off_flags=, off_counter=,
     end_word=, npes=, rank=) of the combine's window layout: the trace build's landing stamps.
     ``shared``: ``shared_big.make_shared_phase``'s phase (the shared expert, after the GEMM2 phase, into the call's
-    output; ``sh_w1`` .. ``sh_s2``: the call's shared weights, 0 without), or None.
+    output; ``sh_w1`` .. ``sh_s2``: the call's shared weights, 0 without), or None. ``comb_lds``: the combine's LDS
+    struct (``stage2.COMB_LDS``), or None.
     """
     assert 512 % comb_block == 0
     COMB_KEY = 1 + int(bool(skip_handoff_b))
@@ -283,6 +288,9 @@ def compile_fused(
     FusedLds.__annotations__ = {"s1": g1["storage"], "s2": G2Main}
     if SH_ON:
         FusedLds.__annotations__["sh"] = shared.storage
+    CB_ON = int(comb_lds is not None)
+    if CB_ON:
+        FusedLds.__annotations__["cb"] = comb_lds
     FusedLds = fx.union(FusedLds)
 
     # fmt: off
@@ -315,6 +323,7 @@ def compile_fused(
         _ = FX_TAG
         _ = G2_NAME
         _ = L2_WORDS
+        _ = CB_ON
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         alloc_ = fx.SharedAllocator()
@@ -432,8 +441,10 @@ def compile_fused(
                     slot = (ivb + (j_ // fx.Int32(LAND_TOPK)) * nbk) * fx.Int32(LAND_TOPK) + j_ % fx.Int32(LAND_TOPK)
                     _st_i32(fx.Int64(INV_SNAP), slot, global_typed_ptr(inv_g, T.i32)[slot])
         if const_expr(not S1_ONLY):
-            _phase_remap(combine, vtid, vbid, win=tv("c_win"), arg_inv=tv("c_inv"), arg_out=tv("c_out"),
-                         arg_comb_inp=tv("c_comb_inp"), arg_fin=tv("c_fin"), arg_dev_comm=tv("c_dev_comm"),
+            # the combine's LDS: a union member, dead phases' LDS after handoff B
+            _phase_remap(combine, vtid, vbid, view=lu_.cb if CB_ON else None, win=tv("c_win"),
+                         arg_inv=tv("c_inv"), arg_out=tv("c_out"), arg_comb_inp=tv("c_comb_inp"),
+                         arg_fin=tv("c_fin"), arg_dev_comm=tv("c_dev_comm"),
                          i32_nblocks=fx.Int32(tv("c_nblocks")), i32_tokens=fx.Int32(tv("c_tokens")))
         if const_expr(LAND_ON or END_ON):
             fx.barrier()

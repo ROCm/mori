@@ -63,7 +63,15 @@ from .small import (
     small_window_bytes,
     small_window_cap,
 )
-from .stage2 import CDONE_STRIDE, MIN_SBM, WAVE, ArenaLayout, _align, build_combine
+from .stage2 import (
+    CDONE_STRIDE,
+    COMB_LDS,
+    MIN_SBM,
+    WAVE,
+    ArenaLayout,
+    _align,
+    build_combine,
+)
 from .weights import MegaMoeWeights
 
 #: GEMM1 tile loop changes of example 13's ``--tile-opt``, per sort block (rows per M tile)
@@ -154,6 +162,8 @@ _FOLD_CALL: dict[tuple, tuple] = {
 }
 #: the combine of the blocks that own a token, for calls with fewer tokens than combine blocks
 _COMB_ACT = 2
+#: fp8 rows, early combine: rows of a return run between two progress words
+_RET_PROG = 32
 #: fp8 rows: the loads-first combine in calls of up to these many tokens where the instance's own combine is not one
 _LDF_CALL = {
     (4, 96, 5120, 2304, 6): 8192,  # V4.1 Flash EP4
@@ -774,11 +784,13 @@ class MegaMoeOp:
             self.total_segments = world * epr + world
             opt = -(-self.max_tok // self.comb_blocks) * topk <= 2 * WAVE
             ldf = self._comb_ldf = int(opt)  # the combine's loads-first token loop
+            e_comb = not self._b16 and topk >= 4  # fp8 rows: the loads-first combine sums a token once its rows landed
             cq = "none" if self._b16 else "fp8_blockwise_1x32"  # the return rows: bf16 or fp8 1x32
             self._combine = build_combine(
                 layout=lay, rank=rank, hidden=hidden, topk=topk, quant=cq,
                 signal_mode="remote", p2p_fallback=True, opt=opt, fin_group=fin_group,
                 acq_pair=bool(self._fx & 32), ld_first=ldf, shared_out=self._sh_big,
+                early=e_comb and bool(ldf),
             )
             # a second combine for the calls with fewer tokens than combine blocks (the only ones where some block
             # owns no token), with its own counters (it zeroes them; the plain one counts modulo)
@@ -794,7 +806,7 @@ class MegaMoeOp:
                 self._combine_ldf = build_combine(
                     layout=lay, rank=rank, hidden=hidden, topk=topk, quant=cq,
                     signal_mode="remote", p2p_fallback=True, opt=True, fin_group=fin_group,
-                    acq_pair=bool(self._fx & 32), ld_first=1, shared_out=self._sh_big,
+                    acq_pair=bool(self._fx & 32), ld_first=1, shared_out=self._sh_big, early=e_comb,
                 )
             # GEMM2 in GEMM1's tail: per-row-tile ready counters, zeroed by every call.
             # GEMM2's row tiles are over the rows this rank RECEIVES (a token with several experts here is
@@ -1041,10 +1053,13 @@ class MegaMoeOp:
         if lay1:
             kw["lay1"] = True
         info1, _ = self._gemm1_args(x, ids, wts, w, kw)
+        comb = self._combine_act if cact else (self._combine_ldf if ldc else self._combine)
+        cb = COMB_LDS.get(id(comb))  # the early combine's LDS: it alone reads the progress words
         g2k = _gemm2.compile_gemm2_8wave_sdma(
             K=self.inter, N=self.hidden, experts=self.epr, topk=self.topk, npes=self.world_size,
             max_tok=self.max_tok, recv_cap=self.world_size * self.max_tok, SBM=sbm, rank=self.rank,
             layout=self.layout, chunk_tiles=_RET_CHUNK, ret_pkt_rows=_RET_PKT[int(self._b16)],
+            ret_prog_rows=_RET_PROG if cb else 0,
             ret_dual=dual, grid_ctas=self.num_cu,
             comb_bytes=self.comb_bytes, plan_free=True, total_segments=self.total_segments,
             pad_skip=pad_skip, a_skip=True, l2_state=self.l2_state.data_ptr(),
@@ -1054,7 +1069,6 @@ class MegaMoeOp:
             **(dict(b16_rows=True) if self._b16 else {}),
         )
         info2 = _gemm2.BUILT[id(g2k)]
-        comb = self._combine_act if cact else (self._combine_ldf if ldc else self._combine)
         launch = _fused.compile_fused(
             info1, info2, _fused.kernel_of(comb), num_cu=self.num_cu,
             l2=dict(state=self.l2_state.data_ptr(), words=self.l2_state.numel()), rank=self.rank,
@@ -1068,8 +1082,9 @@ class MegaMoeOp:
             + (f"_ew{early}" if early else "") + (f"f{efrac}" if efrac else "") + ("_rcp" if self.act == "silu" else "")
             + ("_situ" + "_".join(str(round(b * 1000)) for b in self.situ_betas) if self.situ_betas else "")
             + ("_cb16" if self._b16 else "")
-            + ("_r2" if dual else "") + ("_cl" if ldc else "") + self._disp_tag,
-            shared=self._shp,
+            + ("_r2" if dual else "") + ("_cl" if ldc else "") + self._disp_tag
+            + (f"_ce{_RET_PROG}" if cb else ""),
+            shared=self._shp, comb_lds=cb,
         )
         b = self._builds[key] = _Build(launch, kw)
         return b
