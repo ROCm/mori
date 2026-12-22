@@ -699,13 +699,16 @@ EXTRA_KWARGS = (
     "pair_plan",
     "prod_early",
     "g1_rev",
-    "w1_touch",
     "pg_touch",
     "sh_wcm",
     "g_deal",
     "g1_hand",
     "front_split",
     "w2s_touch",
+    "arrive",
+    "g1_cache_follow",
+    "w_reuse",
+    "tile16",
 )
 #: aiter kernel kwargs that some of aiter's rows leave at the kernel's default (0), which OVERRIDES may set
 DEFAULT_KWARGS = ("en_order",)
@@ -722,11 +725,12 @@ RANK_LOCAL_KWARGS = ("comb_flag_first",)
 #: - buckets 1-128: the producers send their rows before the entry state's loads, each wave quantizing a share of the
 #:   row (prod_early 7); buckets 256 / 512: each wave a token (prod_early 3);
 #: - bucket 128 streams W1 (b_nt);
-#: - producer CTAs (num_dispatch_cu): 384 in buckets 64 / 128, 64 in buckets 32 / 256, 32 in bucket 512;
+#: - producer CTAs (num_dispatch_cu): 384 in bucket 128, 96 in bucket 64, 64 in buckets 8 / 32 / 256, 32 in bucket 512;
 #: - buckets 256 / 512 and cap 512's 128: two W2 steps in flight (g2_pf 2);
 #: - buckets 256 / 512: 128-row GEMM1 pairs past one round of units, not on a rank that reads W1 cached (pair_plan);
-#: - cap 512 buckets 64 / 128: g1_hand 48, an XCD slice's GEMM1 units dealt statically at 1-2 units a CU (g1_hand 16)
-#:   with each unit claimed exactly once whatever the CTA -> XCD dispatch.
+#: - cap 512 bucket 128: g1_hand 48, an XCD slice's GEMM1 units dealt statically at 1-2 units a CU (g1_hand 16)
+#:   with each unit claimed exactly once whatever the CTA -> XCD dispatch;
+#: - the arrive dispatch and what is tuned with it: ARRIVE_ROWS.
 OVERRIDES = {
     256: {
         1: dict(
@@ -752,6 +756,7 @@ OVERRIDES = {
             prod_ptr=True,
         ),
         8: dict(
+            num_dispatch_cu=64,
             prod_early=7,
             plan_fast=3,
             prod_lean=True,
@@ -777,7 +782,7 @@ OVERRIDES = {
             prod_ptr=True,
         ),
         64: dict(
-            num_dispatch_cu=384,
+            num_dispatch_cu=96,
             prod_early=7,
             plan_fast=3,
             prod_lean=True,
@@ -831,6 +836,7 @@ OVERRIDES = {
             prod_ptr=True,
         ),
         8: dict(
+            num_dispatch_cu=64,
             prod_early=7,
             plan_fast=3,
             prod_lean=True,
@@ -856,8 +862,7 @@ OVERRIDES = {
             prod_ptr=True,
         ),
         64: dict(
-            num_dispatch_cu=384,
-            g1_hand=48,
+            num_dispatch_cu=96,
             prod_early=7,
             plan_fast=3,
             prod_lean=True,
@@ -1565,20 +1570,13 @@ KERNEL_KWARGS_EP4 = {
 #: - buckets 64-256 (32 one-expert m-tiles a rank, 1.5 rounds of GEMM1 units): the producers claim GEMM1 last, g1_rev
 #:   handing them a slice's first m-tiles; buckets 64 / 128 keep every CTA in GEMM1 until its slice is claimed
 #:   (g2_early off), with two W2 steps in flight (g2_pf);
-#: - buckets 64 / 128 load the first 6 K steps of each CTA's first GEMM1 unit into L2 while the plan waits, bucket
-#:   256 the first 3 (w1_touch); not bucket 512, where an expert has two m-tiles and the guessed unit is wrong;
-#: - bucket 128 deals the m-tiles to the XCD slices by row count (g_deal) and sends the token rows in two K halves
-#:   (front_split=20: chunks 0-3 of 6 with the scales, counts and slots and a phase-1 source flag, then chunks 4-5
-#:   without a producer barrier); the plan and GEMM1 start on the first part, each GEMM1 unit checks the final flags
-#:   before K step 32;
-#: - bucket 512: 128 producer CTAs, each wave a token (prod_early 3).
+#: - bucket 128 deals the m-tiles to the XCD slices by row count (g_deal);
+#: - bucket 512: 224 producer CTAs (its extra bucket 384: 128), each wave a token (prod_early 3).
 _EP4_ROWS = {
-    64: dict(g1_rev=64, g2_pf=2, w1_touch=6),
-    128: dict(
-        g1_rev=64, g2_early=(0, 0), g2_pf=2, w1_touch=6, g_deal=1, front_split=20
-    ),
-    256: dict(g1_rev=64, w1_touch=3),
-    512: dict(num_dispatch_cu=128, prod_early=3),
+    64: dict(g1_rev=64, g2_pf=2),
+    128: dict(g1_rev=64, g2_early=(0, 0), g2_pf=2, g_deal=1),
+    256: dict(g1_rev=64),
+    512: dict(num_dispatch_cu=224, prod_early=3),
 }
 #: EP8's overrides EP4 does not take: every bucket's producer CTAs and g1_hand, and cap 512 bucket 256's prod_early
 _EP8_ONLY = ("num_dispatch_cu", "g1_hand")
@@ -4908,15 +4906,53 @@ COH_DSV4 = (
     LAYOUT_V41F4,
     LAYOUT_V4P4,
 )
-#: mori w2s_touch=3 (cap 512): GEMM2 reads the W2 scales through L2, so every CTA loads its XCD's share of them while
-#: the plan waits; not in bucket 512, where an expert has two m-tiles and the guess misses
-W2S_BUCKETS = {LAYOUT: (64, 256), LAYOUT_EP4: (16, 32, 64, 128, 256)}
-for _rows, _bs in (
-    (OVERRIDES[512], W2S_BUCKETS[LAYOUT]),
-    (OVERRIDES_EP4[512], W2S_BUCKETS[LAYOUT_EP4]),
+#: MiniMax M3's arrive dispatch and the rows tuned with it, {layout: {bucket: kwargs}} (both capacities). Every bucket's
+#: producers send the count headers and arrival words (arrive bit 1); from bucket 8 up the plan reads the headers and a
+#: GEMM1 unit, its first weight loads out, waits for its own rows, not for every source (bit 2). With it:
+#: - g1_cache_follow: GEMM1's output through the cache, its weight scales under the weights' policy;
+#: - w_reuse: an expert of several m-tiles reads its weights through the cache, any other streams them;
+#: - tile16: 16-row bodies for m-tiles of at most 16 rows of 32 (EP8 bucket 32 on 32-row m-tiles for them);
+#: - g2_bn 128: GEMM2 units of 128 columns (fused[0]), whose last round leaves fewer CTAs idle;
+#: - EP8 bucket 64: units in (expert, n) order (en_order 7);
+#: - EP4 buckets 8-64: three W2 steps in flight (g2_pf); buckets 256 / 384: no GEMM1 pairs (pair_plan 0); buckets
+#:   384 / 512: every CTA loads its XCD's share of the W2 scales while the plan waits (w2s_touch 3).
+ARRIVE_ROWS = {
+    LAYOUT: {
+        1: dict(arrive=1),
+        4: dict(arrive=1),
+        8: dict(arrive=3, g1_cache_follow=True),
+        16: dict(arrive=3, g1_cache_follow=True, tile16=True),
+        32: dict(arrive=3, g1_cache_follow=True, tile16=True, sort_block_m=32),
+        64: dict(arrive=3, g1_cache_follow=True, w_reuse=True, en_order=7),
+        128: dict(arrive=3, g1_cache_follow=True, g2_bn=128),
+        256: dict(arrive=3, g1_cache_follow=True, w_reuse=True, g2_bn=128),
+        512: dict(arrive=3, g1_cache_follow=True, w_reuse=True),
+    },
+    LAYOUT_EP4: {
+        1: dict(arrive=1),
+        4: dict(arrive=1),
+        8: dict(arrive=3, g2_pf=3, tile16=True),
+        16: dict(arrive=3, g2_pf=3, tile16=True),
+        32: dict(arrive=3, g2_pf=3, tile16=True),
+        64: dict(arrive=3, g2_pf=3, g2_bn=128),
+        128: dict(arrive=3),
+        256: dict(arrive=3, g2_bn=128, pair_plan=0),
+        # (an extra bucket on bucket 512's row, EXTRA_BUCKETS)
+        384: dict(pair_plan=0, g1_cache_follow=False, num_dispatch_cu=128),
+        512: dict(arrive=3, g1_cache_follow=True, w_reuse=True, g2_bn=128, w2s_touch=3),
+    },
+}
+for _lay, _tab, _ovr in (
+    (LAYOUT, KERNEL_KWARGS, OVERRIDES),
+    (LAYOUT_EP4, KERNEL_KWARGS_EP4, OVERRIDES_EP4),
 ):
-    for _b in _bs:
-        _rows[_b] = {**_rows[_b], "w2s_touch": 3}
+    for _cap, _rows in _ovr.items():
+        for _b, _kw in ARRIVE_ROWS[_lay].items():
+            if _b <= _cap:
+                _kw = dict(_kw)
+                if "g2_bn" in _kw:
+                    _kw["fused"] = (_kw.pop("g2_bn"), *_tab[_cap][_b]["fused"][1:])
+                _rows[_b] = {**_rows.get(_b, {}), **_kw}
 #: Kimi K3 EP8 (mori: aiter has no small-input rows for it): one row for every bucket, with BF16 rows on every rank
 LAYOUT_K3 = (8, 112, 3584, 3072, 16)
 PROTOCOL_K3 = {256: (True, True, 4, False), 512: (True, True, 4, False)}
@@ -5085,7 +5121,12 @@ def protocol(kw: dict) -> tuple:
         kw["local_counts"],
     )
     local = RANK_LOCAL_KWARGS if kw["tok_counters"] else ()
-    return head + tuple(0 if k in local else int(kw.get(k, 0)) for k in PROTOCOL_KWARGS)
+    # arrive bit 1: every producer writes the headers and arrival words (bit 2, reading them, is rank-local)
+    return (
+        head
+        + tuple(0 if k in local else int(kw.get(k, 0)) for k in PROTOCOL_KWARGS)
+        + (int(kw.get("arrive", 0)) & 1,)
+    )
 
 
 def coh0_kwargs(kw: dict) -> dict:
@@ -5306,17 +5347,29 @@ SH_FORMAT = {
 #: shared-expert mode, buckets below 128 rows: at most this many producer CTAs, so the GEMM1 units find CTAs
 #: without a producer
 SH_DISPATCH_CU, SH_DISPATCH_CU_BELOW = 224, 128
-#: shared-expert mode takes these keys of a bucket back to aiter's row: EP4 bucket 64's g1_rev / g2_pf (_EP4_ROWS)
-#: rest on the producers claiming GEMM1 last, which the shared units change; w1_touch and EP4 bucket 256's g1_rev;
-#: g_deal, front_split and w2s_touch, which the kernel refuses next to the shared units
+#: the arrive dispatch's keys (ARRIVE_ROWS), routed only
+_SH_ARRIVE_KEYS = (
+    "arrive",
+    "g1_cache_follow",
+    "w_reuse",
+    "tile16",
+    "en_order",
+    "sort_block_m",
+    "fused",
+    "w2s_touch",
+)
+#: shared-expert mode takes these keys of a bucket back to aiter's row: the arrive dispatch's; EP4 bucket 64's g1_rev
+#: / g2_pf (_EP4_ROWS), which rest on the producers claiming GEMM1 last, as the shared units change, and bucket 256's
+#: g1_rev; g_deal, front_split and w2s_touch, which the kernel refuses next to the shared units
 SH_AITER_KEYS = {
     # g1_hand: routed-only (the kernel refuses it next to the shared units)
-    LAYOUT: {0: ("g1_hand", "w2s_touch")},
+    LAYOUT: {0: ("g1_hand", *_SH_ARRIVE_KEYS)},
     LAYOUT_EP4: {
-        0: ("w2s_touch",),
-        64: ("g1_rev", "g2_pf", "w1_touch"),
-        128: ("w1_touch", "g_deal", "front_split"),
-        256: ("w1_touch", "g1_rev"),
+        0: _SH_ARRIVE_KEYS,
+        **{b: ("g2_pf",) for b in (8, 16, 32)},
+        64: ("g1_rev", "g2_pf"),
+        128: ("g_deal",),
+        256: ("g1_rev",),
     },
     # DeepSeek V4: mori's w2s_touch and front_split, which the kernel refuses next to the shared units
     **dict.fromkeys(
@@ -5328,6 +5381,24 @@ SH_AITER_KEYS = {
 #: mode changes them for its units only), so a dense-rule rank runs the routed row's kernel, with its plan records
 #: past the shared sync words (``sh_rec``) under ``plan_fast & 1``
 SH_ROUTED_KEYS = ("tok_done", "pg_touch", "w2s_touch", "num_dispatch_cu", "prod_early")
+#: and these values of them, {layout: {cap: {bucket: kwargs}}}: M3's routed rows are tuned for the arrive dispatch, which
+#: the shared mode's runtime does not run
+SH_ROUTED_ROWS = {
+    LAYOUT: {
+        256: {8: dict(num_dispatch_cu=128), 64: dict(num_dispatch_cu=384)},
+        512: {
+            8: dict(num_dispatch_cu=128),
+            64: dict(num_dispatch_cu=384, w2s_touch=3),
+            256: dict(w2s_touch=3),
+        },
+    },
+    LAYOUT_EP4: {
+        512: {
+            **{b: dict(w2s_touch=3) for b in (16, 32, 64, 128, 256)},
+            512: dict(num_dispatch_cu=128, w2s_touch=None),
+        },
+    },
+}
 #: shared-expert mode adds these compile kwargs to a bucket's row (M3). A call has 48 shared GEMM1 units per 64 rows;
 #: the 2 x (255 - producers) CTAs on producer-free CUs take them when they fit.
 #: - pg_touch=16: in the plan wait the first 48 claimers of each XCD (pg_touch bits 12-17 set fewer; 0 = 48) load one
@@ -5340,6 +5411,7 @@ SH_ROUTED_KEYS = ("tok_done", "pg_touch", "w2s_touch", "num_dispatch_cu", "prod_
 #: - prod_early 0 in bucket 512 (EP8 and EP4), not the routed rows' 3.
 SH_KWARGS = {
     LAYOUT: {
+        8: {"num_dispatch_cu": 128},
         16: {"num_dispatch_cu": 120},
         32: {"pg_touch": 16, "num_dispatch_cu": 128},
         **{
@@ -5353,7 +5425,7 @@ SH_KWARGS = {
         32: {"pg_touch": 16, "sh_wcm": 515},
         64: {"pg_touch": 16, "num_dispatch_cu": 192},
         128: {"pg_touch": 17, "num_dispatch_cu": 176, "prod_early": 3},
-        256: {"pg_touch": 16, "num_dispatch_cu": 64},
+        256: {"pg_touch": 16, "num_dispatch_cu": 64, "pair_plan": 497},
         512: {"num_dispatch_cu": 32, "prod_early": 0},
     },
 }

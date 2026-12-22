@@ -86,6 +86,8 @@ def test_layout_sizes(cap, layout):
         tok_done=4 * 2 * cap,
         xdb=8 * W,
     )
+    if layout in S.ARRIVE_LAYOUTS:
+        need.update(headers=4 * 2 * W * E, arrived=4 * 2 * E * slots)
     names = list(need)
     offs = [lay[n] for n in names] + [lay["total"]]
     assert offs == sorted(offs) and offs[0] == 0
@@ -100,10 +102,10 @@ def test_layout_sizes(cap, layout):
         meta,
     )
     assert S.small_window_bytes(cap, world=W, epr=E, topk=K, hidden=H) == lay["total"]
-    # M3 ~37 / ~74 MiB at EP8 (aiter's comb_inp size), ~19 / ~37 at EP4; DSv4 by layout
+    # M3 ~37 / ~74 MiB at EP8 (aiter's comb_inp size), ~19 / ~38 at EP4; DSv4 by layout
     want = {
-        M3_LAYOUTS[0]: (36.9, 73.8),
-        EP4: (18.7, 37.4),
+        M3_LAYOUTS[0]: (37.1, 74.3),
+        EP4: (18.9, 37.9),
         V4P8: (43.9, 87.9),
         V41F8: (31.8, 63.6),
         V41F4: (21.7, 43.3),
@@ -595,7 +597,27 @@ def test_overrides(cap, layout):
             }
         return
     assert kw_of(128)["b_nt"] == 3
-    assert kw_of(256)["pair_plan"] == 497 and kw_of(cap)["pair_plan"] == 497
+    # the arrive dispatch: every producer sends the headers and arrival words, buckets 8 up read them
+    assert all(
+        kw_of(b)["arrive"] == (1 if b <= 4 else 3) for b in C.buckets(cap, layout)
+    )
+    pairs = {b for b in C.buckets(cap, layout) if kw_of(b).get("pair_plan")}
+    assert (
+        pairs
+        == {
+            (M3_LAYOUTS[0], 256): {256},
+            (M3_LAYOUTS[0], 512): {256, 416, 512},
+            (EP4, 256): set(),
+            (EP4, 512): {512},
+        }[(layout, cap)]
+    )
+    # 128-column GEMM2 units
+    assert {b for b in C.buckets(cap, layout) if kw_of(b)["fused"][0] == 128} == {
+        (M3_LAYOUTS[0], 256): {128, 256},
+        (M3_LAYOUTS[0], 512): {128, 176, 256},
+        (EP4, 256): {64, 256},
+        (EP4, 512): {64, 256, 384, 512},
+    }[(layout, cap)]
     for b in (1, 4):
         assert (kw_of(b)["g2_pf"], kw_of(b)["g1_sk"], kw_of(b)["g1_sk_alt"]) == (
             3,
@@ -605,9 +627,15 @@ def test_overrides(cap, layout):
     # two W2 steps in flight in bucket 128: EP8 cap 512 and EP4
     assert kw_of(128).get("g2_pf") == (2 if (layout == EP4 or cap == 512) else None)
     if layout == EP4:
-        # the producers take each XCD slice's first m-tiles (g1_rev); bucket 128 = bucket 64 + g_deal + front_split
+        # the producers take each XCD slice's first m-tiles (g1_rev); bucket 128 = bucket 64 + g_deal, two W2 steps and
+        # 256 columns
         assert all(kw_of(b)["g1_rev"] == 64 for b in (64, 128, 256))
-        assert kw_of(128) == {**kw_of(64), "g_deal": 1, "front_split": 20}
+        assert kw_of(128) == {
+            **kw_of(64),
+            "g_deal": 1,
+            "g2_pf": 2,
+            "fused": (256, *kw_of(64)["fused"][1:]),
+        }
     else:
         assert not any(kw_of(b).get("g1_rev") for b in C.buckets(cap, layout))
         assert not any(kw_of(b).get("front_split") for b in C.buckets(cap, layout))
@@ -619,8 +647,8 @@ def test_overrides(cap, layout):
             assert kw == {**kw_of(src), **own}
         # aiter's kwargs in aiter's order, then mori's
         assert list(kw)[: len(row)] == list(row)
-        assert set(kw) - set(row) <= set(C.EXTRA_KWARGS)
-        assert {k for k in kw if k not in row or kw[k] != row[k]} == set(
+        assert set(kw) - set(row) <= {*C.EXTRA_KWARGS, *C.DEFAULT_KWARGS}
+        assert {k for k in kw if k not in row or kw[k] != row[k]} <= set(
             ovr[cap].get(src, {})
         ) | set(own)
     # EP4: aiter's producer CTAs (not EP8's extra ones)
@@ -820,6 +848,9 @@ def test_shared_rows(cap, layout):
         proto.add(C.protocol(kw))
     assert len(proto) == 1, proto
     assert set(C.SH_ROUTED_KEYS) >= {"tok_done", "pg_touch", "w2s_touch"}
+    own = C.SH_ROUTED_ROWS.get(layout, {}).get(cap, {})
+    assert set(own) <= set(C.buckets(cap, layout, shared=True))
+    assert {k for row in own.values() for k in row} <= set(C.SH_ROUTED_KEYS)
 
 
 def test_dsv4_shared_cap_rows():

@@ -49,6 +49,8 @@ LAYOUTS = (
 )
 #: each layout's activation, the one auto turns the path on for (mirrors config.LAYOUT_ACT)
 LAYOUT_ACT = dict(zip(LAYOUTS, ("swigluoai",) * 2 + ("silu",) * 4 + ("situv2",)))
+#: the layouts whose window has the arrive dispatch's count headers and arrival words (config's ``arrive``)
+ARRIVE_LAYOUTS = LAYOUTS[:2]
 #: token capacities per rank (aiter's DEFAULT_SMALL_M_MTPRS)
 CAPS = (256, 512)
 _ALIGN = 256
@@ -132,6 +134,11 @@ def small_window_layout(world: int, epr: int, topk: int, hidden: int, cap: int) 
         ("tok_done", 4 * 2 * cap),  # per-token GEMM2 counts, two halves
         ("xdb", 8 * world),  # combine flags
     )
+    if (world, epr, hidden, topk) in {(a, b, c, e) for a, b, c, _, e in ARRIVE_LAYOUTS}:
+        sizes += (
+            ("headers", 4 * 2 * world * epr),  # every source's count an expert
+            ("arrived", 4 * 2 * epr * slots),  # an arrival word a slot
+        )
     lay, off = {}, 0
     for name, n in sizes:
         lay[name] = off
@@ -140,14 +147,23 @@ def small_window_layout(world: int, epr: int, topk: int, hidden: int, cap: int) 
     return lay
 
 
-#: the regions peers write, in prod_ptr's order
-_PEER_REGIONS = ("rows", "scales", "wts", "srcmap", "running", "count_done")
+#: the regions peers write, in prod_ptr's order (the last two on ARRIVE_LAYOUTS)
+_PEER_REGIONS = (
+    "rows",
+    "scales",
+    "wts",
+    "srcmap",
+    "running",
+    "count_done",
+    "headers",
+    "arrived",
+)
 
 
 def peer_offsets(world: int, epr: int, topk: int, hidden: int, cap: int) -> tuple:
     """The kernel's ``prod_ptr`` value: byte offsets of the regions peers write (the kernel adds a peer's base)."""
     lay = small_window_layout(world, epr, topk, hidden, cap)
-    return tuple(lay[r] for r in _PEER_REGIONS)
+    return tuple(lay[r] for r in _PEER_REGIONS if r in lay)
 
 
 def compile_kwargs(kw: dict) -> dict:
@@ -447,7 +463,11 @@ class SmallPath:
             }
             if self.shared:
                 # the routed row's rank-local keys, for the bucket's routed-only variant
-                self._ro_kw[b] = {k: ov.get(k, kw.get(k)) for k in cfg.SH_ROUTED_KEYS}
+                ro = {
+                    **kw,
+                    **cfg.SH_ROUTED_ROWS.get(layout, {}).get(self.cap, {}).get(b, {}),
+                }
+                self._ro_kw[b] = {k: ov.get(k, ro.get(k)) for k in cfg.SH_ROUTED_KEYS}
                 _drop(sh_drop)
                 kw.update(
                     cfg.shared_kwargs(
