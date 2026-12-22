@@ -356,7 +356,8 @@ pytest tests/python/cco/test_mega_moe_shared.py         # needs Triton and aiter
 emulates the three rounding points, on both paths: token counts, graphs, late
 ranks and uneven counts, hot routes, `-1` ids, empty ranks, the CU-store
 fallback, several layers, calls past one pass, all activations, both
-`comb_rows`, and what the constructor refuses. `test_mega_moe_shared.py`
+`comb_rows`, MiniMax M3's shared expert against a torch-only dense shared
+expert, and what the constructor refuses. `test_mega_moe_shared.py`
 checks `shared_inter=` on the six layouts bit for bit against the routed-only
 op plus the dense shared expert, on both paths, and MiniMax M3's MXFP4 shared
 expert at EP8 and EP4 (bit for bit where AITER's FP4 GEMMs accumulate K

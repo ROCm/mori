@@ -26,7 +26,8 @@ inputs, back-to-back calls with a late rank and a different token count per rank
 ``max_tokens``, every route on one rank's experts, ``-1`` ids, a rank with no tokens, merged return rows, the P2P
 fallback, two layers through one instance with ``out=``, the SDMA self-test, and what the constructor
 refuses. MiniMax M3's small path (``small=``, ``max_tokens=``), alone and mixed with the big
-one on an instance; skipped where the path is off. DeepSeek V4.1 Flash with its 384 experts: 96 a rank
+one on an instance, and its shared expert in the op (``shared_inter=``) on both paths; skipped where the path is
+off. DeepSeek V4.1 Flash with its 384 experts: 96 a rank
 on 4 ranks through every big-path case, and its small path at EP4 and EP8. Kimi K3's routed experts (112 a
 rank, top-16, ``act="situv2"``) on both paths.
 """
@@ -408,6 +409,32 @@ def test_small_and_big_calls_on_one_instance(world, net, rows, top):
     for key in ("hint_rejects", "small_reject"):
         for r in recs[key]:
             assert all(v.startswith("rejected: ValueError") for v in r.values()), r
+
+
+@pytest.mark.parametrize(
+    "world",
+    [
+        pytest.param(8, marks=_gpus(8)),
+        pytest.param(4, marks=[_gpus(4), pytest.mark.ci_full]),
+    ],
+)
+def test_shared_expert_against_a_torch_reference(world):
+    """MiniMax M3 with the shared expert in the op (``shared_inter=``, MXFP8 1x32 weights made in torch) on an m_max
+    4096 instance with ``small=512``: calls on the small and the big path, uneven ones with an empty rank, each without
+    and with ``shared_dense=`` (in one call some ranks run it and the routed-only kernel, the others the fused one),
+    and one graph of a small and a big call, against the routed reference plus a torch-only shared expert. Needs
+    neither aiter nor Triton (with aiter the GEMM1 K split follows its table); lazy builds, no ``warmup()``.
+    """
+    recs = _run_cases("--case", "shared", "--net", "m3", world=world)
+    assert all(c == 512 for c in _small_ran(recs)), recs["path"]
+    bad = [(i, r["checks"]) for i, r in enumerate(recs["shared"]) if not r["ok"]]
+    assert not bad, bad
+    eager = [[c for c in r["checks"] if isinstance(c[0], int)] for r in recs["shared"]]
+    paths = ["small"] * 6 + ["big"] * 3 + ["small", "big"]
+    assert [c[2] for c in eager[0]] == 2 * paths, eager[0]
+    # the uneven small call with shared_dense: ranks of both kinds
+    hows = {r[2 * len(paths) - 2][4] for r in eager}
+    assert {"dense", "fused"} <= hows, hows
 
 
 @requires_world

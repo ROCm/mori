@@ -486,8 +486,10 @@ pytest tests/python/cco/test_mega_moe_shared.py         # 8 and 4 GPUs; needs Tr
   CU-store fallback, two layers with `out=`, calls past one pass, 2 / 4 / 8
   ranks, all activations and both `comb_rows`, the small path (MiniMax M3,
   DeepSeek V4.1 Flash; EP8 and EP4; Kimi K3), small and big calls on one
-  instance, Kimi K3's 896 experts with ranks at very different token counts,
-  and what the constructor refuses.
+  instance, MiniMax M3's shared expert (`shared_inter=`) on both paths with
+  and without `shared_dense` against a torch-only dense shared expert (no
+  aiter or Triton), Kimi K3's 896 experts with ranks at very different token
+  counts, and what the constructor refuses.
 - `test_mega_moe_shared.py`: `shared_inter=` on all six layouts, bit for bit
   against the routed-only op plus ATOM's dense shared expert
   (`routed.add_(shared)`), eager and in graphs, with uneven, empty and late
