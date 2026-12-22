@@ -43,6 +43,7 @@
 #include "umbp/common/device_copy.h"
 #include "umbp/common/parallel_for.h"
 #include "umbp/common/range_utils.h"
+#include "umbp/common/scope_exit.h"
 #include "umbp/common/ssd_perf.h"
 #include "umbp/local/tiers/segment/segment_format.h"
 
@@ -57,18 +58,6 @@ namespace {
 // evicting part of it.  Eight keeps a pass between the default watermarks
 // (0.9 -> 0.7) to a couple of segments' worth of keys.
 constexpr uint64_t kMinSegmentsPerTier = 8;
-
-template <typename Fn>
-class ScopeExit {
- public:
-  explicit ScopeExit(Fn fn) : fn_(std::move(fn)) {}
-  ~ScopeExit() { fn_(); }
-  ScopeExit(const ScopeExit&) = delete;
-  ScopeExit& operator=(const ScopeExit&) = delete;
-
- private:
-  Fn fn_;
-};
 
 }  // namespace
 
@@ -1423,11 +1412,11 @@ bool SSDTier::CommitRecord(const std::string& /*key*/, const RecordReservation& 
   }
   // A writer that filled the value from memory it could checksum passes that
   // CRC.  Storing it lets reads check the record.
-  const uint16_t flags = segment::kFlagCommitted | (r.crc32 ? 0 : segment::kFlagNoCrc);
+  const uint16_t flags = segment::kFlagCommitted | (r.expected_checksum ? 0 : segment::kFlagNoCrc);
   char* header = pending.prefix.record.data();
   std::memcpy(header + offsetof(segment::RecordHeader, flags), &flags, sizeof(flags));
-  if (r.crc32) {
-    const uint32_t crc = *r.crc32;
+  if (r.expected_checksum) {
+    const uint32_t crc = *r.expected_checksum;
     std::memcpy(header + offsetof(segment::RecordHeader, crc32), &crc, sizeof(crc));
   }
   IoStatus status = WritePrepared(pending.fd, pending.prefix, ShouldSyncOnWrite());
@@ -1435,7 +1424,7 @@ bool SSDTier::CommitRecord(const std::string& /*key*/, const RecordReservation& 
   std::vector<segment::Meta> doomed;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    EndReservationLocked(pending.prefix.reservation, ok, ok ? r.crc32 : std::nullopt);
+    EndReservationLocked(pending.prefix.reservation, ok, ok ? r.expected_checksum : std::nullopt);
     UnpinLocked(pending.pinned, &doomed);
   }
   DisposeSegments(&doomed);
@@ -1462,7 +1451,7 @@ void SSDTier::EndReservationLocked(const segment::WriteReservation& r, bool comm
   if (!committed) {
     index_.RollbackWrite(r);
   } else if (crc) {
-    index_.SetCrc(r.key, r.meta.generation, *crc);
+    index_.SetVerifiedCrc(r.key, r.meta.generation, *crc);
   }
   if (!replaced) return;
   // A write replaced the reservation before this end.  That write saved the

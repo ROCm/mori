@@ -533,7 +533,7 @@ std::vector<CommitResult> SsdBackend::BatchCommit(const std::vector<CommitReques
   for (size_t i : todo) {
     if (slots[i].record) {
       RecordReservation record = *slots[i].record;
-      record.crc32 = entries[i].crc32;
+      record.expected_checksum = entries[i].expected_checksum;
       if (ssd_->CommitReserved(entries[i].key, record)) written.push_back(i);
       continue;
     }

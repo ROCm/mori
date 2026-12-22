@@ -28,6 +28,7 @@
 
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/parallel_for.h"
+#include "umbp/common/scope_exit.h"
 #include "umbp/common/ssd_perf.h"
 
 namespace mori::umbp {
@@ -199,14 +200,19 @@ bool ShardedSsdTier::Write(const std::string& key, const void* data, size_t size
     BeginWriteLocked(key);
   }
 
-  const bool ok = shards_[shard]->Write(key, data, size);
-  std::unique_lock<std::shared_mutex> lock(map_mu_);
-  EndWriteLocked(key);
-  if (ok) {
-    RemapLocked(key, shard, size);
-  } else {
-    ForgetLocked(key, shard);
-  }
+  // Also when the shard throws, the write ends here.  Else the key stays in
+  // flight, and ForgetLocked keeps it mapped after the shard drops it.
+  bool ok = false;
+  ScopeExit end_write([&] {
+    std::unique_lock<std::shared_mutex> lock(map_mu_);
+    EndWriteLocked(key);
+    if (ok) {
+      RemapLocked(key, shard, size);
+    } else {
+      ForgetLocked(key, shard);
+    }
+  });
+  ok = shards_[shard]->Write(key, data, size);
   return ok;
 }
 
@@ -393,14 +399,19 @@ std::optional<RecordReservation> ShardedSsdTier::ReserveRecord(const std::string
     }
     BeginWriteLocked(key);
   }
+  // As in Write: the reserve ends here also when the shard throws.
+  bool reserved = false;
+  ScopeExit end_write([&] {
+    std::unique_lock<std::shared_mutex> lock(map_mu_);
+    EndWriteLocked(key);
+    if (reserved) {
+      RemapLocked(key, shard, size);
+    } else {
+      ForgetLocked(key, shard);
+    }
+  });
   auto r = shards_[shard]->ReserveRecord(key, size);
-  std::unique_lock<std::shared_mutex> lock(map_mu_);
-  EndWriteLocked(key);
-  if (r) {
-    RemapLocked(key, shard, size);
-  } else {
-    ForgetLocked(key, shard);
-  }
+  reserved = r.has_value();
   return r;
 }
 
@@ -478,42 +489,48 @@ std::vector<bool> ShardedSsdTier::BatchWrite(const std::vector<std::string>& key
     }
   }
 
-  const std::vector<int> busy = BusyShards(buckets);
-  const auto t_fanout = ssdperf::Now();
-  std::vector<double> shard_ms(shards_.size(), 0.0);
-
-  FanOutBatches(buckets, busy, io_threads_, results, shard_ms,
-                [&](int s, const std::vector<size_t>& idx) {
-                  return shards_[s]->BatchWrite(Gather(keys, idx), Gather(data_ptrs, idx),
-                                                Gather(sizes, idx));
-                });
-
-  if (ssdperf::Enabled()) {
-    const double total_ms = ssdperf::MsSince(t_fanout);
-    uint64_t bytes = 0;
-    for (size_t z : sizes) bytes += z;
-    double slowest = 0.0;
-    for (double m : shard_ms) slowest = std::max(slowest, m);
-    MORI_UMBP_INFO(
-        "[SsdPerf/shard] PUT drives={} io_threads={} busy={} keys={} bytes={} total_ms={:.3f} "
-        "GB_s={:.2f} slowest_drive_ms={:.3f} overlap={:.2f}x | {}",
-        shards_.size(), io_threads_, busy.size(), keys.size(), bytes, total_ms,
-        ssdperf::GbPerSec(bytes, total_ms), slowest,
-        total_ms > 0.0 ? std::accumulate(shard_ms.begin(), shard_ms.end(), 0.0) / total_ms : 0.0,
-        FormatShardFanout(busy, buckets, sizes, shard_ms, shards_.size()));
-  }
-
-  // Roll back the map/hint for keys whose write failed and that the shard does
-  // not hold, so a retry is free to pick a different drive.
-  std::unique_lock<std::shared_mutex> lock(map_mu_);
-  for (int s : busy) {
-    for (size_t i : buckets[s]) {
-      EndWriteLocked(keys[i]);
-      if (results[i]) {
-        RemapLocked(keys[i], s, sizes[i]);
-      } else {
-        ForgetLocked(keys[i], s);
+  {
+    // Roll back the map/hint for keys whose write failed and that the shard
+    // does not hold, so a retry is free to pick a different drive.  This also
+    // runs when a shard throws, so that no key stays in flight.  It runs at the
+    // end of this block, because the return below moves `results`.
+    ScopeExit end_writes([&] {
+      std::unique_lock<std::shared_mutex> lock(map_mu_);
+      for (size_t s = 0; s < buckets.size(); ++s) {
+        for (size_t i : buckets[s]) {
+          EndWriteLocked(keys[i]);
+          if (results[i]) {
+            RemapLocked(keys[i], static_cast<int>(s), sizes[i]);
+          } else {
+            ForgetLocked(keys[i], static_cast<int>(s));
+          }
+        }
       }
+    });
+
+    const std::vector<int> busy = BusyShards(buckets);
+    const auto t_fanout = ssdperf::Now();
+    std::vector<double> shard_ms(shards_.size(), 0.0);
+
+    FanOutBatches(buckets, busy, io_threads_, results, shard_ms,
+                  [&](int s, const std::vector<size_t>& idx) {
+                    return shards_[s]->BatchWrite(Gather(keys, idx), Gather(data_ptrs, idx),
+                                                  Gather(sizes, idx));
+                  });
+
+    if (ssdperf::Enabled()) {
+      const double total_ms = ssdperf::MsSince(t_fanout);
+      uint64_t bytes = 0;
+      for (size_t z : sizes) bytes += z;
+      double slowest = 0.0;
+      for (double m : shard_ms) slowest = std::max(slowest, m);
+      MORI_UMBP_INFO(
+          "[SsdPerf/shard] PUT drives={} io_threads={} busy={} keys={} bytes={} total_ms={:.3f} "
+          "GB_s={:.2f} slowest_drive_ms={:.3f} overlap={:.2f}x | {}",
+          shards_.size(), io_threads_, busy.size(), keys.size(), bytes, total_ms,
+          ssdperf::GbPerSec(bytes, total_ms), slowest,
+          total_ms > 0.0 ? std::accumulate(shard_ms.begin(), shard_ms.end(), 0.0) / total_ms : 0.0,
+          FormatShardFanout(busy, buckets, sizes, shard_ms, shards_.size()));
     }
   }
   return results;

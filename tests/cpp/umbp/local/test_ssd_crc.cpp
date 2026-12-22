@@ -157,7 +157,7 @@ TEST_F(SsdCrcTest, AnInPlaceRecordWithItsCrcIsChecked) {
   ASSERT_TRUE(r.has_value());
   ASSERT_EQ(pwrite(r->location.fd, v.data(), v.size(), r->location.value_offset),
             static_cast<ssize_t>(v.size()));
-  r->crc32 = segment::ComputeRecordCrc32(Key(7), v.data(), v.size());
+  r->expected_checksum = segment::ComputeRecordCrc32(Key(7), v.data(), v.size());
   ASSERT_TRUE(tier->CommitRecord(Key(7), *r));
   EXPECT_TRUE(ReadsBack(*tier, 7));
   FlipValueByte(*tier, 7);
@@ -177,7 +177,7 @@ TEST_F(SsdCrcTest, ASecondReservationOfAKeyIsRefused) {
   EXPECT_FALSE(second.has_value());
   ASSERT_EQ(pwrite(first->location.fd, v.data(), v.size(), first->location.value_offset),
             static_cast<ssize_t>(v.size()));
-  first->crc32 = segment::ComputeRecordCrc32(Key(7), v.data(), v.size());
+  first->expected_checksum = segment::ComputeRecordCrc32(Key(7), v.data(), v.size());
   ASSERT_TRUE(tier->CommitRecord(Key(7), *first));
   EXPECT_TRUE(ReadsBack(*tier, 7)) << "the read did not get the committed value";
   if (second) tier->AbortRecord(Key(7), *second);
@@ -430,7 +430,7 @@ TEST_F(SsdCrcTest, AFailedWriteOverACommittedReservationKeepsItsCrc) {
   SSDTier tier(dir_.string(), 8 * kMiB, Config(dir_), std::move(io));
   EndAReservationDuringAFailedWrite(tier, writes, *gated, [&](RecordReservation& r) {
     const auto v = ValueFor(7);
-    r.crc32 = segment::ComputeRecordCrc32(Key(7), v.data(), v.size());
+    r.expected_checksum = segment::ComputeRecordCrc32(Key(7), v.data(), v.size());
     EXPECT_TRUE(tier.CommitRecord(Key(7), r));
   });
   EXPECT_TRUE(ReadsBack(tier, 7));
@@ -452,7 +452,8 @@ TEST_F(SsdCrcTest, AFailedWriteOverAnAbortedReservationLeavesNoKey) {
 }
 
 // One drive of a sharded tier.  A write stops at `writes` before it reaches
-// the drive.  With fail_held_write, the write that stopped then fails.
+// the drive.  With fail_held_write, the write that stopped then fails.  With
+// throw_writes, a write or a reserve throws before it reaches the drive.
 // Exists() stops at `exists` after it looked at the drive.  It does not
 // override DropsCorruptKeys(), so it tells that it keeps corrupt keys.
 class GatedShard : public TierBackend {
@@ -463,8 +464,13 @@ class GatedShard : public TierBackend {
         writes_(writes),
         exists_(exists) {}
   bool Write(const std::string& key, const void* data, size_t size) override {
+    if (throw_writes) throw std::runtime_error("injected drive exception");
     if (writes_->Pass() && fail_held_write) return false;
     return inner_->Write(key, data, size);
+  }
+  std::optional<RecordReservation> ReserveRecord(const std::string& key, size_t size) override {
+    if (throw_writes) throw std::runtime_error("injected drive exception");
+    return TierBackend::ReserveRecord(key, size);
   }
   bool Exists(const std::string& key) const override {
     const bool held = inner_->Exists(key);
@@ -482,6 +488,7 @@ class GatedShard : public TierBackend {
   }
 
   bool fail_held_write = false;
+  bool throw_writes = false;
 
  private:
   std::unique_ptr<TierBackend> inner_;
@@ -627,6 +634,34 @@ TEST_F(ShardedRaceTest, AWriteThatLandsAfterAnEvictMapsItsKey) {
   EXPECT_TRUE(tier->Exists(Key(5))) << "the write landed, but the key is not mapped";
   EXPECT_EQ(DrivesThatHold(5), 1);
   EXPECT_TRUE(ReadsBack(*tier, 5));
+}
+
+// A drive throws in a write of key 5.  The tier ends the write all the same.
+// So it unmaps key 5, which the drive does not hold.  Later, when the drive
+// drops key 5, a failed read unmaps it too: no write of key 5 stays in flight.
+TEST_F(ShardedRaceTest, AWriteThatThrowsEndsItsWrite) {
+  auto tier = TwoDrives();
+  gated0_->throw_writes = true;
+  EXPECT_THROW(Write(*tier, 5), std::runtime_error);
+  EXPECT_FALSE(tier->Exists(Key(5))) << "the key stayed mapped after the drive threw";
+
+  gated0_->throw_writes = false;
+  ASSERT_TRUE(Write(*tier, 5));
+  ASSERT_EQ(tier->ShardOf(Key(5)), 0);
+  ASSERT_TRUE(drive0_->Evict(Key(5)));  // the drive drops key 5
+  EXPECT_FALSE(ReadsBack(*tier, 5));
+  EXPECT_FALSE(tier->Exists(Key(5))) << "a write of the key stayed in flight";
+}
+
+// As above, for a reserve and for a batch write that throw.
+TEST_F(ShardedRaceTest, AReserveOrABatchWriteThatThrowsEndsItsWrite) {
+  auto tier = TwoDrives();
+  gated0_->throw_writes = true;
+  EXPECT_THROW(tier->ReserveRecord(Key(5), kValue), std::runtime_error);
+  EXPECT_FALSE(tier->Exists(Key(5))) << "ReserveRecord kept the key mapped";
+  const auto v = ValueFor(6);
+  EXPECT_THROW(tier->BatchWrite({Key(6)}, {v.data()}, {v.size()}), std::runtime_error);
+  EXPECT_FALSE(tier->Exists(Key(6))) << "BatchWrite kept the key mapped";
 }
 
 // A sharded tier tells that it drops corrupt keys only if every drive does.

@@ -86,7 +86,7 @@ class Index {
   bool EraseKey(const std::string& key);
   // Records the CRC of an in-place record at commit, while `key` still names
   // the record of `generation`.
-  void SetCrc(const std::string& key, uint64_t generation, uint32_t crc32);
+  void SetVerifiedCrc(const std::string& key, uint64_t generation, uint32_t crc32);
 
   void ResetMetadata();
   void ResetAll();
