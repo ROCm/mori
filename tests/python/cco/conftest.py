@@ -49,8 +49,10 @@ _KFD_NODES = Path("/sys/class/kfd/kfd/topology/nodes")
 # over memory a later case has taken since. The op workers run every case in
 # one launch, so a late case can read runs of old data (test_gemm_a2a_op.py's
 # slow-reader case did, on one MI355X CI runner). Writing the L2 back before
-# each release is the issue's workaround; the ranks a test launches inherit it
-# from here, as bench_runs.py's launches already did. 0 opts out.
+# each release is the issue's workaround. Under pytest the ranks a test launches
+# inherit it from here, as bench_runs.py's launches already did; a worker run by
+# hand (torchrun on a *_worker.py) does not load this file, so set
+# MORI_FLUSH_L2_ON_UNCACHED_FREE=1 there. 0 opts out.
 os.environ.setdefault("MORI_FLUSH_L2_ON_UNCACHED_FREE", "1")
 
 
