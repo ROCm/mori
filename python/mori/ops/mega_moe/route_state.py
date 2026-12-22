@@ -805,3 +805,98 @@ def fast_eplb_step(
         exe, fx.Int64(state.data_ptr()), fx.Int64(phys_cnt.data_ptr()), fx.Stream(st.cuda_stream)
     )
     return state
+
+
+@functools.cache
+def compile_fast_eplb_route_kernel(num_slots: int = ROUTE_LUT_SLOTS):
+    """Compile a standalone FlyDSL kernel mapping logical ``topk_ids`` -> physical ``expert_ids``
+    via the 16-slot LUT inside ``route_state`` (bit-for-bit identical to ``hash_route_slot``).
+
+    Grid: ``((num_tokens * topk + 255) // 256, 1, 1)``, Block: ``(256, 1, 1)``.
+    100% CUDA Graph safe, zero CPU sync.
+    """
+    import flydsl.compiler as flyc
+    import flydsl.expr as _fx
+
+    from ._vendor.tensor_shim import ptr_buf_tensor
+
+    PB = 256
+    SLOT_MASK = int(num_slots) - 1
+
+    @flyc.kernel(name=f"fast_eplb_route_s{int(num_slots)}_v1", known_block_size=[PB, 1, 1])
+    def _route_lut(
+        arg_in_ids: _fx.Int64,
+        arg_out_ids: _fx.Int64,
+        arg_state: _fx.Int64,
+        n_total: _fx.Int32,
+        topk: _fx.Int32,
+        rank: _fx.Int32,
+    ):
+        idx = _fx.block_idx.x * _fx.Int32(PB) + _fx.thread_idx.x
+        if idx < n_total:
+            in_t = ptr_buf_tensor(arg_in_ids, _fx.Int32)
+            out_t = ptr_buf_tensor(arg_out_ids, _fx.Int32)
+            st = ptr_buf_tensor(arg_state, _fx.Int32)
+            lid = in_t[idx]
+            if lid < _fx.Int32(0):
+                out_t[idx] = lid
+            else:
+                tok = idx // topk
+                h = (tok + rank * _fx.Int32(5)) * _fx.Int32(1664525) + _fx.Int32(1013904223)
+                slot = (h >> _fx.Int32(16)) & _fx.Int32(SLOT_MASK)
+                lut_off = st[_fx.Int32(2)]
+                out_t[idx] = st[lut_off + lid * _fx.Int32(int(num_slots)) + slot]
+
+    @flyc.jit
+    def launch(
+        arg_in_ids: _fx.Int64,
+        arg_out_ids: _fx.Int64,
+        arg_state: _fx.Int64,
+        n_total: _fx.Int32,
+        topk: _fx.Int32,
+        rank: _fx.Int32,
+        grid_x: _fx.Int32,
+        stream: _fx.Stream,
+    ):
+        _route_lut(arg_in_ids, arg_out_ids, arg_state, n_total, topk, rank).launch(
+            grid=(grid_x, 1, 1), block=(PB, 1, 1), stream=stream
+        )
+
+    return launch
+
+
+def fast_eplb_route(
+    logical_ids: torch.Tensor,
+    state: torch.Tensor,
+    *,
+    rank: int = 0,
+    out: torch.Tensor | None = None,
+    stream: torch.cuda.Stream | None = None,
+) -> torch.Tensor:
+    """Map ``logical_ids[tokens, topk]`` (int32) -> physical expert IDs using ``state`` LUT."""
+    if logical_ids.ndim != 2 or logical_ids.dtype != torch.int32 or not logical_ids.is_contiguous():
+        raise ValueError("logical_ids must be contiguous 2D int32[tokens, topk]")
+    import flydsl.expr as _fx
+
+    from ._vendor.tensor_shim import _run_compiled
+
+    tokens, topk = int(logical_ids.shape[0]), int(logical_ids.shape[1])
+    n_total = tokens * topk
+    res = torch.empty_like(logical_ids) if out is None else out
+    if n_total == 0:
+        return res
+    exe = compile_fast_eplb_route_kernel(ROUTE_LUT_SLOTS)
+    grid_x = (n_total + 255) // 256
+    st = torch.cuda.current_stream(logical_ids.device) if stream is None else stream
+    _run_compiled(
+        exe,
+        _fx.Int64(logical_ids.data_ptr()),
+        _fx.Int64(res.data_ptr()),
+        _fx.Int64(state.data_ptr()),
+        _fx.Int32(n_total),
+        _fx.Int32(topk),
+        _fx.Int32(int(rank)),
+        _fx.Int32(grid_x),
+        _fx.Stream(st.cuda_stream),
+    )
+    return res
