@@ -155,10 +155,12 @@ _RET_DUAL_FROM: dict[tuple, int] = {
 }
 #: merged return rows: a token's rows to one other rank leave it as fewer rows (its final row adds the J rows below it) in
 #: calls whose ``max_tokens`` (else ``m_max``) is at least ``from`` tokens a rank, by (bf16 rows, ranks, experts a rank,
-#: hidden, inter, topk): (from,), or (from, share, all) with fp8 rows: there the merge costs GEMM2 time that even calls
+#: hidden, inter, topk): (from,), or (from, share, all[, pro]) with fp8 rows: there the merge costs GEMM2 time that even calls
 #: do not win back, so each rank decides per call on the device: it merges if its busiest link carries share / 64 of the
-#: rows it passes (``dispatch.layout_phase``; even calls: 25 with topk 6, 27 with topk 4), or if it passes as many rows
-#: as in an even call of ``all`` tokens a rank (0: not by that)
+#: rows it passes (``dispatch.layout_phase``; even calls: 25 with topk 6 and 27 with topk 4 on 4 ranks, 16 on 8), or if it
+#: passes as many rows as in an even call of ``all`` tokens a rank (0: not by that). ``from`` is above the calls of GEMM2's
+#: ``tail`` (``_G2_TAIL``), which a merging build does not have. ``pro``: a rank that merges nothing in a call claims GEMM2's
+#: tickets at the prologue, as without merging (even calls 0.3% faster; elsewhere the epilogue's claims are as fast)
 _RET_MERGE_FROM: dict[tuple, tuple] = {
     (True, 4, 96, 5120, 2304, 6): (513,),  # V4.1 Flash EP4
     (True, 4, 96, 7168, 3072, 6): (513,),  # V4 Pro EP4
@@ -169,6 +171,8 @@ _RET_MERGE_FROM: dict[tuple, tuple] = {
     (False, 4, 96, 5120, 2304, 6): (1025, 28, 11500),  # V4.1 Flash EP4
     (False, 4, 96, 7168, 3072, 6): (1025, 36, 0),  # V4 Pro EP4
     (False, 4, 32, 6144, 3072, 4): (1025, 30, 0),  # MiniMax M3 EP4
+    (False, 8, 48, 5120, 2304, 6): (2049, 18, 0),  # V4.1 Flash EP8
+    (False, 8, 16, 6144, 3072, 4): (1152, 22, 0, 1),  # MiniMax M3 EP8
 }
 #: merged return rows: deferred rows a final row takes at most (J)
 _RET_MERGE_J = 2
@@ -753,7 +757,7 @@ class MegaMoeOp:
         self._g2_tail = _G2_TAIL.get((self._b16, world, epr, hidden, inter, topk), (1, 0))
         self._lay1_max = _LAY1_MAX
         self._ret_dual_from = _RET_DUAL_FROM.get((self._b16, world, epr, hidden, inter, topk), 1 << 30)
-        # merged return rows: (J, from[, share, all]) or None, read by every call
+        # merged return rows: (J, from[, share, all[, pro]]) or None, read by every call
         mf = _RET_MERGE_FROM.get((self._b16, world, epr, hidden, inter, topk))
         self._mg = None if mf is None or not _cco.window_uncached() else (_RET_MERGE_J, *mf)
         if self._mg is not None and not (1 <= self._mg[0] <= MRG_J_MAX and self._mg[1] > max(self._lay1_max, _CHUNK_ROWS, _SOLO_MAX)):
@@ -1262,7 +1266,7 @@ class MegaMoeOp:
             kw["xcd_tile"] = True
         if mg:
             # a deferred row leaves as bf16: with fp8 rows it takes two places of S
-            share, t_all = self._mg[2:] or (0, 0)
+            share, t_all, _ = (*self._mg[2:], 0, 0, 0)[:3]
             kw["mrg"] = (mg, self.layout.send_rows, self.prep.pf_defb, self.prep.pf_link, 1 if self._b16 else 2,
                          share, t_all * self.topk, round(64 * (1 - (1 - 1 / self.world_size) ** self.topk)))
         info1, _ = self._gemm1_args(x, ids, wts, w, kw)
@@ -1280,7 +1284,7 @@ class MegaMoeOp:
             **({} if g2 == _G2_DEFAULT else dict(block_m=g2bm, block_n=g2bn, epi_lr=g2lr, half_k=g2hk)),
             **(dict(tail=True) if tail else {}),
             **(dict(b16_rows=True) if self._b16 else {}),
-            **(dict(mrg=(mg, self.prep.pf_defb, self.prep.pf_link)) if mg else {}),
+            **(dict(mrg=(mg, self.prep.pf_defb, self.prep.pf_link), mrg_pro=bool(self._mg[4:] and self._mg[4])) if mg else {}),
         )
         info2 = _gemm2.BUILT[id(g2k)]
         launch = _fused.compile_fused(

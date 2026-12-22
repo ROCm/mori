@@ -268,7 +268,7 @@ LDS_LIMIT_BYTES = 160 * 1024
 #: write back the whole L2).
 SEND_CM = 1 | 16
 #: ``mrg`` with fp8 rows: in the kernel name (bump when its helpers change), and its pass B's loads a lane and round
-MRG8_VER, MRG8_LOADS = 5, 24
+MRG8_VER, MRG8_LOADS = 6, 24
 #: ``mrg``: two bf16 -0.0 in an i32 (0x80008000), the identity of an f32 add
 _NEG0_BF16X2 = -0x7FFF8000
 
@@ -1025,6 +1025,7 @@ def compile_gemm2_8wave_sdma(
     b16_rows: bool = False,
     w2_a: bool = True,
     mrg: tuple = (),
+    mrg_pro: bool = False,
 ):
     """Build the launcher of the 8-wave GEMM2 + SDMA comm kernel.
 
@@ -1076,7 +1077,8 @@ def compile_gemm2_8wave_sdma(
     + ...); rows without one and rows of a rank that drops the marks (``dispatch.layout_phase``) take the plain fp8
     epilogue. A deferred row leaves as bf16 only, in two places of S (from their first 256-byte line on); a final
     row's own bf16 copy stays in LDS (the main loop's buffers, free in the epilogue), so it is stored once, by pass B.
-    A deferred row's inv entry is ``INV_MERGED``: the early combine does not wait for it.
+    A deferred row's inv entry is ``INV_MERGED``: the early combine does not wait for it. ``mrg_pro`` (fp8 rows): a rank
+    that merges nothing in a call claims its tickets at the prologue in that call.
     """
     BLOCK_M, BLOCK_N = int(block_m), int(block_n)  # shadow the module defaults
     assert (
@@ -1123,6 +1125,8 @@ def compile_gemm2_8wave_sdma(
     # fp8 rows: a grouped row's bf16 copy is staged in two places of S, from a 256-byte line on
     MRG8 = int(bool(MRG_J and not B16))
     MRG_W = 2 if MRG8 else 1
+    # ``mrg_pro``: a call that merges nothing claims its tickets at the prologue, as a build without mrg
+    MG_PRO = int(bool(MRG8 and l2_state and mrg_pro))
     assert not MRG8 or 2 * layout.row_bytes >= 2 * N + 255
     assert not MRG8 or chunk_tiles * (N // BLOCK_N) < CDONE_STRIDE * 4  # E_lkt: slot offset + bit
     PF_REC = 0
@@ -1253,7 +1257,7 @@ def compile_gemm2_8wave_sdma(
         f"{'' if (BLOCK_M, BLOCK_N) == (256, 256) else f'_sh{BLOCK_M}x{BLOCK_N}v{G2_SHAPE_VER}'}"
         f"{f'_elr{G2_EPI_LR}' if G2_EPI_LR else ''}{f'_hk{G2_HK}' if G2_HK else ''}{'_tl' if G2_TAIL else ''}"
         f"{'_cb16' if B16 else ''}{'' if WA or B16 else '_nwa'}"
-        f"_rp{RP}{'d' if RDUAL else ''}_pw{PW}{f'_mg{MRG_J}' if MRG_J else ''}{f'f{MRG8_VER}g{MRG_G}' if MRG8 else ''}"
+        f"_rp{RP}{'d' if RDUAL else ''}_pw{PW}{f'_mg{MRG_J}' if MRG_J else ''}{f'f{MRG8_VER}g{MRG_G}' if MRG8 else ''}{'p' if MG_PRO else ''}"
     )
 
     @fx.struct
@@ -1282,7 +1286,7 @@ def compile_gemm2_8wave_sdma(
         if l2_state:
             E_l2: fx.Array[
                 fx.Float8E4M3FN, 16, 16
-            ]  # lever 2: the next ticket, the row tile
+            ]  # lever 2: the next ticket, the row tile, mrg8: the deferred rows of the call
         if MRG_J:
             E_lnk: fx.Array[
                 fx.Float8E4M3FN, MRG_J * BLOCK_M * 4, 16
@@ -2527,7 +2531,9 @@ def compile_gemm2_8wave_sdma(
                 n_grp = fx.Int32(0)
                 for w in range_constexpr(BLOCK_M // 64):
                     n_grp = n_grp + fx.Int32(fcnt[fx.Int32(w)])
-                late_m = (n_grp > fx.Int32(0)).select(fx.Int32(2), fx.Int32(1))
+                late_m = (n_grp > fx.Int32(0)).select(
+                    fx.Int32(2), fx.Int32(1) if claim is None else claim[1]
+                )
                 if const_expr(claim is not None):
                     nxt_c = next_ticket(late_m, 1)
             elif const_expr(MRG_J):
@@ -4022,7 +4028,25 @@ def compile_gemm2_8wave_sdma(
                 (hk_flags2 if WIDE else hk_flags)(values, tab_lds, lane)
             if const_expr(plan_free):
                 (pf_write2 if WIDE else pf_write)(ld)
+            if const_expr(MG_PRO):
+                mg_w = fx.Int64(fx.ptrtoint(lds.E_l2.ptr)) + fx.Int64(8)
+                if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+                    comm_ops.store_i32_lds(mg_w, fx.Int32(0))
             lds_barrier()
+            if const_expr(MG_PRO):
+                # the call's deferred rows (0: this rank merges nothing)
+                tid_m = fx.Int32(fx.thread_idx.x)
+                for q_m in range_constexpr(-(-experts * npes // 512)):
+                    at_m = tid_m + fx.Int32(512 * q_m)
+                    if at_m < fx.Int32(experts * npes):
+                        comm_ops.atomic_add_lds(
+                            mg_w,
+                            (
+                                pf_ld(fx.Int32(PF_REC + 2) + at_m * fx.Int32(PF_REC_W))
+                                >> fx.Int32(MRG_SH)
+                            )
+                            & fx.Int32((1 << (32 - MRG_SH)) - 1),
+                        )
             if const_expr(G2_TAIL):
                 tail_map(tab_lds, n_tiles, lane)
             if const_expr(plan_free):
@@ -4055,6 +4079,11 @@ def compile_gemm2_8wave_sdma(
                     )
                 fx.barrier()
                 t_ = fx.Int32(comm_ops.load_i32_lds(l2w))
+                late_mg = fx.Int32(1)
+                if const_expr(MG_PRO):
+                    late_mg = (
+                        fx.Int32(comm_ops.load_i32_lds(l2w + fx.Int64(8))) != fx.Int32(0)
+                    ).select(fx.Int32(1), fx.Int32(0))
                 kk_ = fx.Int32(0)
                 while t_ < n_items:
                     fx.barrier()
@@ -4138,7 +4167,7 @@ def compile_gemm2_8wave_sdma(
                             t_ % n_blocks,
                             tab_lds,
                             tk=l2w,
-                            late=fx.Int32(1) if MRG_J else None,
+                            late=late_mg if MRG_J else None,
                         )
                     else:
                         process_tile(
@@ -4146,7 +4175,7 @@ def compile_gemm2_8wave_sdma(
                             t_ % n_blocks,
                             tab_lds,
                             tk=l2w,
-                            late=fx.Int32(1) if MRG_J else None,
+                            late=late_mg if MRG_J else None,
                         )
                     if const_expr(TRACE_ADDR):
                         if (fx.Int32(fx.thread_idx.x) == fx.Int32(0)) & (

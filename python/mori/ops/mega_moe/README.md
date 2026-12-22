@@ -313,11 +313,12 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
   its rows of the next lower experts on that rank (up to two, in expert
   order), which do not return. A token with a repeated expert id merges
   nothing.
-- Merged rows with `comb_rows="fp8"`, on 4 ranks with `max_tokens` of 1025 to
-  16384 (a pass's): such a row
-  returns as `fp8(f32(bf16(row)) + f32(bf16(row_0)) + f32(bf16(row_1)))`, 1x32
-  MX fp8 rounded once from the sum. Each rank decides on the GPU, call by
-  call, whether it merges ([How it works](#how-it-works)); a rank that does not
+- Merged rows with `comb_rows="fp8"`, with `max_tokens` (a pass's) of up to
+  16384 and at least 1025 on 4 ranks, and 2049 (V4.1 Flash) and 1152 (MiniMax
+  M3) on 8: such a row returns as
+  `fp8(f32(bf16(row)) + f32(bf16(row_0)) + f32(bf16(row_1)))`, 1x32 MX fp8
+  rounded once from the sum. Each rank decides on the GPU, call by call,
+  whether it merges ([How it works](#how-it-works)); a rank that does not
   returns every row by itself.
 - `comb_rows="fp8"`: big-path rows return as 1x32 MX fp8, half the bytes (at
   EP4 a pass holds twice the tokens). On the small path MiniMax M3 and Kimi
@@ -411,9 +412,11 @@ Why these choices (measured on MI355X):
   us), which the shorter return does not win back while all ranks pass alike
   many tokens. So a rank merges only if its busiest link carries much: the rows
   it returns to one other rank, behind its own dispatch to it, are at least 28
-  (V4.1 Flash), 36 (V4 Pro) or 30 (MiniMax M3) 64ths of the rows it passes (even
-  calls: 25, 25 and 27), or, on V4.1 Flash, it passes as many rows as in an even
-  call of 11500 tokens.
+  (V4.1 Flash), 36 (V4 Pro) or 30 (MiniMax M3) 64ths of the rows it passes on 4
+  ranks (even calls: 25, 25 and 27), and 18 (V4.1 Flash) and 22 (MiniMax M3) on 8
+  (even calls: 16), or, on V4.1 Flash EP4, it passes as many rows as in an even
+  call of 11500 tokens. The links of a rank that skewed routing makes hot carry
+  equal shares, so it does not merge by this rule.
 - A token's rows come from up to 6 ranks, and almost every token has one in
   some rank's last return packets, so a token rarely gets its rows sooner; the
   gain is the sums done while the rest lands. With FP8 rows the calls took
