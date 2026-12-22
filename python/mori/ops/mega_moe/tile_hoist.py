@@ -575,12 +575,13 @@ class FoldTail:
     """``tile_main``'s ``TAIL``: 16 rows past the tile's (its last m-repeat), the next m-tile's rows 0-15. A k-step 0
     and the scale words are staged (``fold_issue`` / ``fold_store``), the next k-steps go by LDS DMA from ``vo``,
     this lane's source byte (row (tid % 256) // 16, physical chunk tid % 16). Scale word of (k-step k, lane) at
-    FOLD_S + ((4 k + lane // 16) * 16 + lane % 16) * 4: byte 0 K half 0, byte 2 K half 1."""
+    FOLD_S + (64 k + lane) * 4: byte 0 K half 0, byte 2 K half 1."""
 
     def __init__(self, a_gather, pool, vo):
         self.g = a_gather
         self.pool = pool
         self.vo = vo
+        self.lane = opaque_lane() % fx.Int32(64)
 
     def dma(self, koff, par, scopes):
         """k-step at byte ``koff`` -> parity ``par``: one 16-byte ``buffer_load ... lds`` a lane, the DMA scope"""
@@ -602,8 +603,7 @@ class FoldTail:
 
     def sa(self, k):
         """the scale word of k-step ``k``"""
-        lane = fx.Int32(fx.thread_idx.x) % fx.Int32(64)
-        rec = (fx.Int32(k) * fx.Int32(4) + lane // fx.Int32(16)) * fx.Int32(16) + lane % fx.Int32(16)
+        rec = fx.Int32(k) * fx.Int32(64) + self.lane
         return fx.Int32(comm_ops.load_i32_lds(
             _pool_addr(self.pool) + fx.Int64(fx.Int32(FOLD_S) + rec * fx.Int32(4))))
 
@@ -611,7 +611,7 @@ class FoldTail:
 def fold_raws(a_gather, a_scale, tib, fold):
     """the rowmap words of this lane's tail rows (A chunk row, scale row) of the tile at ``tib`` if ``fold`` (its
     first rows otherwise: in range, unused)"""
-    tx = fx.Int32(fx.thread_idx.x)
+    tx = opaque_lane()
     gpr = a_scale._n_scale // 16
     base = tib + fold.select(fx.Int32(a_gather._sort_block_m), fx.Int32(0))
     rs = tx // fx.Int32(gpr)
@@ -625,7 +625,7 @@ def fold_raws(a_gather, a_scale, tib, fold):
 def fold_issue(a_gather, a_scale, raws):
     """the tail rows' A k-step 0 (16 bytes a lane) and scales (16 bytes a lane below 16 x groups a row), global ->
     registers, and this lane's DMA source byte"""
-    tx = fx.Int32(fx.thread_idx.x)
+    tx = opaque_lane()
     row = (tx % fx.Int32(256)) // fx.Int32(16)
     logical = (tx % fx.Int32(16)) ^ (row & fx.Int32(15))
     src = raws[0] & fx.Int32(0xFFFFFF)
@@ -644,16 +644,18 @@ def fold_issue(a_gather, a_scale, raws):
 
 
 @flyc.jit
-def _fold_sc_store(at, active, w):
+def _fold_sc_store(rec0, active, words):
+    """``words[i]`` into scale record ``rec0`` + 16 i (LDS byte address ``rec0``) of the active lanes"""
     if active:
-        comm_ops.store_i32_lds(at, w)
+        for i in range_constexpr(len(words)):
+            comm_ops.store_i32_lds(rec0 + fx.Int64(64 * i), words[i])
 
 
 def fold_store(a_gather, a_scale, pool, issued):
     """``fold_issue``'s registers to LDS (after the epilogue's closing barrier: the pool past the A double buffer
     is free): A k-step 0 as parity 0, the scale words, this lane's DMA source byte"""
     vo, va, vs = issued
-    tx = fx.Int32(fx.thread_idx.x)
+    tx = opaque_lane()
     a_gather.store(pool, [(fx.Int32(FOLD_A) + tx * fx.Int32(16), va)], 0)
     gpr = a_scale._n_scale // 16
     q = tx % fx.Int32(gpr)
@@ -665,17 +667,20 @@ def fold_store(a_gather, a_scale, pool, issued):
     def byte(x, j):
         return (x >> fx.Int32(8 * j)) & fx.Int32(0xFF)
 
-    for s in range_constexpr(2):
-        for j in range_constexpr(4):
-            w = byte(fx.Int32(v[2 * s]), j) | (byte(fx.Int32(v[2 * s + 1]), j) << fx.Int32(16))
-            rec = ((q * fx.Int32(2) + fx.Int32(s)) * fx.Int32(4) + fx.Int32(j)) * fx.Int32(16) + row
-            _fold_sc_store(base + fx.Int64(fx.Int32(FOLD_S) + rec * fx.Int32(4)), active, w)
+    words = [
+        byte(fx.Int32(v[2 * s]), j) | (byte(fx.Int32(v[2 * s + 1]), j) << fx.Int32(16))
+        for s in range(2)
+        for j in range(4)
+    ]
+    # word (s, j) is record ((2 q + s) * 4 + j) * 16 + row
+    rec0 = q * fx.Int32(128) + row
+    _fold_sc_store(base + fx.Int64(fx.Int32(FOLD_S) + rec0 * fx.Int32(4)), active, words)
     comm_ops.store_i32_lds(base + fx.Int64(fx.Int32(FOLD_R) + tx * fx.Int32(4)), vo)
 
 
 def fold_vo(pool):
     """this lane's DMA source byte (``fold_store``: the lane's own word, no barrier)"""
-    tx = fx.Int32(fx.thread_idx.x)
+    tx = opaque_lane()
     return fx.Int32(comm_ops.load_i32_lds(_pool_addr(pool) + fx.Int64(fx.Int32(FOLD_R) + tx * fx.Int32(4))))
 # fmt: on
 

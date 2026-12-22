@@ -83,7 +83,7 @@ PREP_SLOTS = 10
 #: Bump when ``layout_phase`` / ``prepare_phase`` (or anything else a kernel calls through a
 #: module-level helper) changes: FlyDSL's cache key sees the kernel's own source and closure
 #: scalars, not the source of the helpers it calls, so this goes into the kernel names.
-PHASES_VER = 19
+PHASES_VER = 20
 
 
 def _row_scan_i32(value):
@@ -2104,6 +2104,7 @@ def scheduler_phase(
     fast=False,
     early=None,
     lay1=False,
+    fold=0,
 ):
     """The tile scheduler: ONE wave (``lane`` 0..63) of the comm workgroup. The GEMM workers do
     not look at the ready words at all: they take tickets and read the READY QUEUE this wave
@@ -2127,6 +2128,8 @@ def scheduler_phase(
     expert e also appends its work items t * N + n to XCD list (e * N + n) mod 8 (an LDS count per
     list), so slice (e, n) always runs on one XCD. Per round: entries, then the 8 list tails, then
     the ready-queue tail (a worker that sees the whole queue published knows the lists are final).
+    ``fold`` (rows, with ``early``): an expert's last m-tile of at most ``fold`` rows after another m-tile of its own
+    runs inside that one's tiles (GEMM1's ``fold_rows``): it is queued as ready, its work items go to no list.
     ``fast`` (when its table fits the LDS, ``sched_lds_words(need_words=...)``): the same tiles in the same order,
     sooner: ``need`` is read once into LDS (after ``ldone`` it does not change), a slice's prefix count is a wave
     scan, and the tail is published after every slice that added tiles, not once per round (the first tiles do
@@ -2134,7 +2137,9 @@ def scheduler_phase(
     """
     npes, epr = arena.npes, arena.experts_per_rank
     OFF_NEED = arena.off_need
-    PUB = 1 << 30
+    PUB, FOLDED = 1 << 30, 1 << 20
+    if fold and (early is None or not xcd_n):
+        raise ValueError("fold: with early and the XCD lists (xcd_n)")
     W_CNT = max_tiles + 1
     W_F = max_tiles + 2
     W_X = max_tiles + 2 + SCHED_WAVE_LANES
@@ -2152,6 +2157,25 @@ def scheduler_phase(
 
     def lst(i, v):
         comm_ops.store_i32_lds(lw(i), v)
+
+    def folded(rows, tiles):
+        """``FOLDED`` if the last of an expert's ``tiles`` m-tiles (``rows`` rows in all) is a folded tail."""
+        if const_expr(not fold):
+            return fx.Int32(0)
+        tail = rows - (tiles - fx.Int32(1)) * fx.Int32(sbm)
+        return ((tiles > fx.Int32(1)) & (tail <= fx.Int32(fold))).select(
+            fx.Int32(FOLDED), fx.Int32(0)
+        )
+
+    def tile_word(e, t, end, flag):
+        """m-tile ``t``'s table word: its expert, + ``flag`` on the expert's last m-tile (``end`` - 1)."""
+        if const_expr(not fold):
+            return e
+        return e + (t == end - fx.Int32(1)).select(flag, fx.Int32(0))
+
+    def listed(w):
+        """Whether the m-tile of table word ``w`` puts work items into the XCD lists."""
+        return (w & fx.Int32(FOLDED)) == fx.Int32(0) if fold else True
 
     def stamp(buf, slot):
         """``trace``: the 100 MHz clock into ``buf[trace_base + slot]``, by lane 0 only (after the
@@ -2200,8 +2224,9 @@ def scheduler_phase(
                         fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(63 * 4), incl_c)),
                     )
                 )
+                f_c = folded(t_c, tiles_c)
                 for t in range(incl_c - tiles_c, incl_c, fx.Int32(1)):
-                    lst(fx.Int32(t), ec)
+                    lst(fx.Int32(t), tile_word(ec, fx.Int32(t), incl_c, f_c))
         else:
             t_e = fx.Int32(0)
             if const_expr(NEED_EARLY):
@@ -2255,8 +2280,9 @@ def scheduler_phase(
                     T.i32, fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(63 * 4), incl_e))
                 )
             )
+            f_e = folded(t_e, tiles_e)
             for t in range(incl_e - tiles_e, incl_e, fx.Int32(1)):
-                lst(fx.Int32(t), lane)
+                lst(fx.Int32(t), tile_word(lane, fx.Int32(t), incl_e, f_e))
         if const_expr(full_wait):
             # this call's chunk totals: the sources published them with their flags (the layout adds them to
             # ``expected`` with a plain store, not visible here yet)
@@ -2393,7 +2419,7 @@ def scheduler_phase(
                         t,
                     )
                     lst(t, w + fx.Int32(PUB))
-                    if const_expr(xcd_n):
+                    if const_expr(xcd_n) and listed(w):
                         for n_ in range_constexpr(xcd_n):
                             xy = (e * fx.Int32(xcd_n) + fx.Int32(n_)) % fx.Int32(8)
                             xp = fx.Int32(
@@ -2445,7 +2471,7 @@ def scheduler_phase(
                             t,
                         )
                         lst(t, w + fx.Int32(PUB))
-                        if const_expr(xcd_n):
+                        if const_expr(xcd_n) and listed(w):
                             for n_ in range_constexpr(xcd_n):
                                 xy = (e * fx.Int32(xcd_n) + fx.Int32(n_)) % fx.Int32(8)
                                 xp = fx.Int32(
