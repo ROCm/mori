@@ -158,7 +158,6 @@ class StandaloneGemDmabufTest : public ::testing::Test {
     GemFree(probe, 2 * kMiB, 0);
   }
 
-  // Put from [src, +n) and Get into [dst, +n) of registered device memory.
   static void RoundTrip(IUMBPClient& client, const std::string& key, void* src, void* dst, size_t n,
                         uint32_t seed) {
     Fill(src, 0, n, seed);
@@ -265,8 +264,6 @@ TEST_F(StandaloneGemDmabufTest, GemBufferOnTheSecondGpu) {
   ASSERT_EQ(hipSetDevice(0), hipSuccess);
 }
 
-// The I/O the SGLang direct linker does: page objects assembled from, and read back into,
-// per-layer fragments of a GEM pool, on every GPU.
 TEST_F(StandaloneGemDmabufTest, RangedIoOfTheDirectLinkerOnEveryGpu) {
   constexpr size_t kSize = 32 * kMiB;
   for (int device = 0; device < std::min(gpus_, 2); ++device) {

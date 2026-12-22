@@ -20,24 +20,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// BatchRouteGet columnar wire-format round-trip.
-//
-// The BatchRouteGetResponse was reshaped from a repeated array-of-structs
-// (one BatchRouteGetEntry per key, repeating node_id/peer_address strings) to
-// a columnar form: a deduplicated `nodes` table plus parallel packed `node_ref`
-// / `tier` / `size` arrays, where node_ref == 0 means "not found" (folding away
-// the old `found` bool).
-//
-// This test stands up a mock UMBPMaster service whose BatchRouteGet emits a
-// response using the SAME node-table-dedup algorithm as the real
-// master_server.cpp producer, then asserts that the real
-// MasterClient::BatchRouteGet consumer decodes it correctly.  It therefore
-// locks both halves of the contract: that distinct nodes are sent once and
-// referenced by a 1-based index, that repeated references to one node resolve
-// transparently, that node_ref == 0 maps to a "not found" optional, and that
-// the per-key tier/size columns stay aligned with the request keys.
-//
-// gRPC only, no RDMA — runs unconditionally (not under the "integration" label).
+// Use a mock response with one-based node references and zero for misses to test MasterClient
+// decoding without RDMA.
 
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/server_builder.h>
@@ -161,8 +145,6 @@ class BatchRouteGetColumnarTest : public ::testing::Test {
   std::unique_ptr<MasterClient> client_;
 };
 
-// Two distinct nodes, one node referenced by two keys (dedup), and one
-// not-found key — the headline case for the columnar reshape.
 TEST_F(BatchRouteGetColumnarTest, DedupDistinctNodesAndNotFound) {
   service_->SetRoute("kA1", {"node-a", "10.0.0.1:47071", ::umbp::TIER_DRAM, 100});
   service_->SetRoute("kB", {"node-b", "10.0.0.2:47072", ::umbp::TIER_HBM, 200});
@@ -206,7 +188,6 @@ TEST_F(BatchRouteGetColumnarTest, DedupDistinctNodesAndNotFound) {
   EXPECT_EQ(service_->LastNodeTableSize(), 2);
 }
 
-// Every key unresolved: all slots present (parallel to keys) and all empty.
 TEST_F(BatchRouteGetColumnarTest, AllNotFound) {
   const std::vector<std::string> keys = {"x", "y", "z"};
   std::vector<std::optional<RouteGetResult>> out;
@@ -218,7 +199,6 @@ TEST_F(BatchRouteGetColumnarTest, AllNotFound) {
   EXPECT_EQ(service_->LastNodeTableSize(), 0);  // empty node table when nothing resolves
 }
 
-// Empty request -> empty result, no error.
 TEST_F(BatchRouteGetColumnarTest, EmptyKeys) {
   std::vector<std::optional<RouteGetResult>> out;
   auto status = client_->BatchRouteGet({}, {}, &out);

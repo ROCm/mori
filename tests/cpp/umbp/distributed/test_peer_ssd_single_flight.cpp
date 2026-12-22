@@ -20,13 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Single-flight read coalescing in PeerSsdManager.
-//
-// Motivation: with MLA + TP every attention-TP rank GETs a byte-identical key,
-// so one logical page was being read from the drive tp_size times over.  A
-// production TP8 trace measured 85.6% of reads redundant, and per-key device
-// latency rising ~linearly with same-key fan-out (3.3ms solo -> 27.7ms at 6
-// concurrent).  These tests pin the behaviour that removes it.
+// Concurrent ranks reading the same extent should share a single device read.
 
 #include <gtest/gtest.h>
 

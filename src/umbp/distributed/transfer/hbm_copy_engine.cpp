@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -39,9 +40,12 @@
 #include <utility>
 #include <vector>
 
+#include "mori/utils/hip_drain.hpp"
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/device_copy.h"
 #include "umbp/common/device_gather.h"
 #include "umbp/common/hsa_batch_copy.h"
+#include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/transfer/plan_builder.h"
 #include "umbp/distributed/transfer/restore_scheduler.h"
 
@@ -74,11 +78,6 @@ inline hipMemcpyKind KindFor(const TransferRef& src, const TransferRef& dst) {
 //  LaunchDeviceGather.  Above roughly 128 KiB per fragment the copy engine wins
 //  again, because one large hipMemcpyAsync already amortizes its own
 //  submission.
-//
-//  This is what makes ranged I/O worth having on a GPU caller: reading one
-//  layer out of page-granular objects is exactly "dozens of small strided
-//  fragments", and it is why device_gather moved out of the DRAM tier into
-//  common/ (upstream 93f2998a).
 // ---------------------------------------------------------------------------
 
 // Staging each prewarmed stream starts with.  A long prefix read across every
@@ -96,20 +95,10 @@ constexpr size_t kVectorBytes = 16;
 // ---------------------------------------------------------------------------
 //  Debug mode  (UMBP_HBM_COPY_DEBUG=1)
 //
-//  Turns this engine into an instrument.  For every batch it reports which of
-//  the two paths carried it, why the other one declined, the exact segment
-//  geometry needed to rebuild the case in a unit test, and the bandwidth
-//  ACTUALLY achieved.
+// Debug logging covers plans that reach the gather and hipMemcpy paths.
 //
-//  On measurement honesty: the per-fragment costs quoted in device_gather.h
-//  (~0.57 us, "flat across fragment sizes from 8 KiB to 221 KiB") are host-side
-//  submission costs, not data-movement costs -- a figure that is flat across a
-//  27x size range cannot be a bandwidth.  So dividing bytes by it overstates
-//  throughput badly.  What is timed here instead is launch-to-completion, and
-//  both paths are already synchronous at this point -- the gather bucket does
-//  its own hipStreamSynchronize, and the fallback loop uses blocking hipMemcpy
-//  -- so enabling debug adds clock reads and logging but imposes NO extra
-//  synchronization and does not itself change which path runs.
+// Time launch through completion using the existing synchronization. Submission cost alone
+// overstates bandwidth.
 //
 //  Knobs (all read once, on first use):
 //    UMBP_HBM_COPY_DEBUG=1            enable
@@ -267,8 +256,6 @@ DebugStats& Stats() {
   return *stats;
 }
 
-// Everything a unit test needs to rebuild this exact copy: the direction, the
-// device, the two base pointers (for alignment), and the segment geometry.
 void LogPlanGeometry(const char* path, size_t plan_index, const TransferPlan& plan, int device_id) {
   const size_t limit = DebugMaxSegments();
   if (limit == 0) return;
@@ -421,10 +408,6 @@ inline int DeviceFor(const TransferPlan& plan) {
   return -1;
 }
 
-// Every plan this engine produces is executed before Submit returns, so the
-// handle only has to replay the outcome.  (Same shape as LocalCopyEngine's;
-// kept file-local in both because it is an implementation detail of "this
-// engine completes inline", not a shared contract.)
 class SettledHandle final : public TransferHandle {
  public:
   explicit SettledHandle(std::vector<TransferFailure> failures) : failures_(std::move(failures)) {}
@@ -593,10 +576,6 @@ std::vector<TransferPlan> TakeHsaPlans(
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
-//  TransferEngine
-// ---------------------------------------------------------------------------
-
 bool HbmCopyEngine::CanHandle(const TransferRef& src, const TransferRef& dst) const {
   if (!src.HasHostPtr() || !dst.HasHostPtr()) return false;
   // At least one GPU endpoint.  The both-CPU case is LocalCopyEngine's and is
@@ -681,6 +660,96 @@ void* HbmCopyEngine::HostRegionDeviceAddress(const void* ptr, size_t size, int d
 
 uint64_t HbmCopyEngine::GatherStreamsCreated() { return GatherStreamPool::Instance().Created(); }
 
+std::optional<bool> HbmCopyEngine::CopyPagedRanges(const MediumBackend& backend,
+                                                   std::vector<size_t>& candidates,
+                                                   const std::vector<ResolvedEntry>& resolved,
+                                                   const std::vector<std::vector<void*>>& dsts,
+                                                   const std::vector<std::vector<size_t>>& sizes,
+                                                   const std::vector<std::vector<size_t>>& offsets,
+                                                   int device, double* copy_seconds) {
+  // TODO(Badr): Allow striped restores to use the PagedGather kernel!!
+  if (GatherDisabled().load(std::memory_order_relaxed) || !DeviceGatherEnabled() ||
+      StripedRestoreEnabled() || device < 0)
+    return std::nullopt;
+  const size_t page_size = backend.PageSize();
+  // PoolClient already validated these resolved objects and holds their pages.
+  // Build kernel metadata here, translating each page directly to a GPU address.
+  std::vector<size_t> object_page_offsets;
+  std::vector<DeviceGatherRange> ranges;
+  std::vector<const void*> page_addresses;
+  size_t page_count = 0, range_count = 0;
+  for (size_t i : candidates) {
+    const auto extent = ReadExtent(sizes[i], offsets[i]);
+    if (extent.length != 0)
+      page_count += (extent.offset + extent.length - 1) / page_size - extent.offset / page_size + 1;
+    range_count += sizes[i].size();
+  }
+  object_page_offsets.reserve(candidates.size());
+  ranges.reserve(range_count);
+  page_addresses.reserve(page_count);
+  size_t copied_count = 0;
+  for (size_t i : candidates) {
+    const size_t object_index = object_page_offsets.size();
+    const size_t first_page = page_addresses.size();
+    const auto& pages = resolved[i].pages;
+    const auto extent = ReadExtent(sizes[i], offsets[i]);
+    const size_t page_begin = extent.offset / page_size;
+    const size_t page_end =
+        extent.length != 0 ? (extent.offset + extent.length - 1) / page_size + 1 : page_begin;
+    for (size_t p = page_begin; p < page_end; ++p) {
+      const auto& page = pages[p];
+      const auto buffer = backend.BufferRef(page.buffer_index);
+      const auto* source = static_cast<const char*>(buffer.host_ptr) + page.page_index * page_size;
+      const void* address = HostRegionDeviceAddress(source, page_size, device);
+      if (!address || reinterpret_cast<uintptr_t>(address) % 16 != 0) break;
+      page_addresses.push_back(address);
+    }
+    if (page_addresses.size() - first_page != page_end - page_begin) {
+      page_addresses.resize(first_page);
+      continue;
+    }
+    candidates[copied_count++] = i;
+    object_page_offsets.push_back(first_page);
+    for (size_t j = 0; j < sizes[i].size(); ++j) {
+      if (sizes[i][j] != 0)
+        ranges.push_back(
+            {dsts[i][j], object_index, offsets[i][j] - page_begin * page_size, sizes[i][j]});
+    }
+  }
+  candidates.resize(copied_count);
+  if (ranges.empty()) return std::nullopt;
+  ScopedHipDevice device_guard(device);
+  if (!device_guard.IsValid()) return std::nullopt;
+  const auto started =
+      copy_seconds ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  hipStream_t stream = GatherStreamPool::Instance().Acquire(device);
+  if (!stream) {
+    if (copy_seconds) *copy_seconds += Seconds(started, std::chrono::steady_clock::now());
+    return std::nullopt;
+  }
+  const bool launched = LaunchDevicePagedGather(
+      object_page_offsets.data(), object_page_offsets.size(), page_size, page_addresses.data(),
+      page_addresses.size(), ranges.data(), ranges.size(), device, stream);
+  const auto status = hipStreamSynchronize(stream);
+  if (copy_seconds) *copy_seconds += Seconds(started, std::chrono::steady_clock::now());
+  if (status == hipSuccess) {
+    GatherStreamPool::Instance().Release(device, stream);
+  } else {
+    // Match the existing gather path: a failed stream is not reused, and
+    // subsequent restores take the fallback rather than retrying the kernel.
+    (void)hipGetLastError();
+    GatherStreamPool::Instance().Discard(device);
+    GatherDisabled().store(true, std::memory_order_relaxed);
+  }
+  if (!launched || status != hipSuccess) {
+    MORI_UMBP_ERROR("[PagedGather] launch_ok={} sync={}", launched, hipGetErrorString(status));
+    return false;
+  }
+  MORI_UMBP_DEBUG("[PagedGather] objects={} pages={} ranges={}", object_page_offsets.size(),
+                  page_addresses.size(), ranges.size());
+  return true;
+}
+
 void HbmCopyEngine::Prewarm(size_t gather_streams_per_device) {
   if (gather_streams_per_device == 0) return;
   int devices = 0;
@@ -736,23 +805,6 @@ void HbmCopyEngine::Prewarm(size_t gather_streams_per_device) {
   MORI_UMBP_INFO("[HbmCopyEngine] prewarmed {} gather streams on {} devices", warmed, devices);
 }
 
-// Run the gather kernel over every eligible segment in the batch, and report
-// which plans it completed.
-//
-// Bucketing is per DEVICE, not per plan, and that is the whole point.  A plan
-// is one (src base, dst base) pair, so a caller reading three ranges into three
-// separate GPU allocations produces three single-segment plans — nothing to
-// gather within any of them, while together they are exactly the scattered
-// small-fragment batch the kernel wins on.  Direction does not partition the
-// buckets either: once the host side is registered both endpoints are
-// dereferenceable from the device, so one kernel can carry H2D and D2H
-// fragments at once.  D2D joins the same bucket with nothing to register: both
-// of its endpoints are device addresses already, and between two GPUs peer
-// access lets the destination's kernel read the source's.
-//
-// Never reports a plan it did not fully complete.  Anything declined or failed
-// is left for the hipMemcpy loop, which reaches the same result whether or not
-// some fragments already landed.
 const char* HbmCopyEngine::GatherSkipName(GatherSkip reason) {
   switch (reason) {
     case GatherSkip::kTaken:
@@ -942,12 +994,15 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
     // perturb what is being measured.
     const auto started = std::chrono::steady_clock::now();
     if (!LaunchDeviceGather(bucket.fragments.data(), bucket.fragments.size(), device_id, stream)) {
+      // Descriptor upload may already be queued even when kernel launch fails.
+      WaitForHipStreamDrain(stream, device_id, "HBM gather launch");
       GatherStreamPool::Instance().Release(device_id, stream);
       note_bucket(GatherSkip::kLaunchFailed);
       continue;
     }
     const hipError_t sync = hipStreamSynchronize(stream);
     if (sync != hipSuccess) {
+      WaitForHipStreamDrain(stream, device_id, "HBM gather completion");
       // Latch off: a kernel that cannot complete here will not start working
       // later, and every caller still has the fallback.  The stream is dropped
       // rather than returned to the pool.

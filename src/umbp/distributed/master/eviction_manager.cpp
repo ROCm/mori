@@ -121,13 +121,7 @@ void EvictionManager::EvictionLoop() {
                    [this] { return !running_.load(std::memory_order_relaxed); });
     }
     if (!running_.load(std::memory_order_relaxed)) break;
-    // A metadata-store hiccup (e.g. RESP transport error) must not kill the
-    // eviction thread; log and retry on the next tick.
-    try {
-      RunOnce();
-    } catch (const std::exception& e) {
-      MORI_UMBP_ERROR("[EvictionManager] metadata-store error: {}", e.what());
-    }
+    RunOnce();
   }
 }
 
@@ -147,12 +141,6 @@ void EvictionManager::RunOnce() {
   for (const auto& client : clients) {
     if (PeerDriven(client.node_id)) continue;
     for (const auto& [tier, cap] : client.tier_capacities) {
-      // No tier is special-cased here any more (backend-agnostic refactor
-      // Phase 4).  The old `if (tier == SSD) continue` existed because EvictKey
-      // only ever reached the peer's DRAM allocator, so an SSD overload would
-      // have evicted the DRAM copy of the key instead; since Phase 3 EvictKey
-      // fans out to every backend by key, so an overloaded medium evicts from
-      // the medium that is actually overloaded.
       if (cap.total_bytes == 0) continue;
       uint64_t used = cap.total_bytes - cap.available_bytes;
       double usage = static_cast<double>(used) / static_cast<double>(cap.total_bytes);
@@ -180,10 +168,9 @@ void EvictionManager::RunOnce() {
                  bytes_to_free.size(), budget_total);
 
   // Ask the store for eviction-eligible candidates in the overloaded buckets.
-  // The store is policy-neutral: it returns rows ordered by the hint (LRU here,
-  // so an indexed backend can push the ordering down) but makes no eviction
-  // decision and never sees the byte budget; the strategy trims to it, so
-  // there is no row cap.
+  // The store is policy-neutral: it returns rows ordered by the hint (LRU
+  // here) but makes no eviction decision and never sees the byte budget; the
+  // strategy trims to it, so there is no row cap.
   std::vector<NodeTierKey> buckets;
   buckets.reserve(bytes_to_free.size());
   for (const auto& [ntk, _bytes] : bytes_to_free) buckets.push_back(ntk);
@@ -196,10 +183,7 @@ void EvictionManager::RunOnce() {
     return;
   }
 
-  // Flatten the candidates and translate the per-(node, tier) byte budget into
-  // the strategy's shape, then let the strategy pick victims (default LRU),
-  // grouped by node so each peer gets a single EvictKey.  Victims keep their
-  // tier, so the peer frees the copy that is over budget.
+  // Preserve each victim's tier so eviction frees the copy charged to the budget.
   std::vector<EvictionCandidate> candidates;
   for (auto& [bucket, rows] : candidates_by_bucket) {
     for (auto& c : rows) candidates.push_back(std::move(c));
@@ -220,9 +204,6 @@ void EvictionManager::RunOnce() {
   MORI_UMBP_INFO("[EvictionManager] Selected {} victims across {} nodes", selected,
                  per_node_victims.size());
 
-  // Look up peer addresses once per dispatch round.  ClientRegistry
-  // owns the (node_id -> peer_address) mapping; we can't ship an
-  // EvictKey to a node that has dropped out.
   std::unordered_map<std::string, std::string> node_to_peer;
   for (const auto& client : clients) node_to_peer[client.node_id] = client.peer_address;
 
@@ -238,13 +219,7 @@ void EvictionManager::RunOnce() {
                       node_id, victims.size());
       continue;
     }
-    // Chunked to the shared gRPC message limit.  An eviction round frees a
-    // FRACTION of the tier, so the victim list grows with the deployment while
-    // the limit does not: at 512 GiB a round selected 155,157 keys, which is
-    // 18.7 MB of `repeated string` and was refused whole on all 81 rounds --
-    // protobuf has no partial delivery, so being over the limit freed nothing
-    // rather than freeing most of it, and the tier could not un-fill itself.
-    //
+    // Split large victim lists because gRPC rejects an oversized message in full.
     // Splitting is safe in a way that most batch APIs are not: peer Evict is
     // idempotent, master state is unchanged here (REMOVE events on the peer's
     // next heartbeat are what shrink the index), and a chunk that fails is

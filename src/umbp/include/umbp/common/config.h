@@ -232,8 +232,6 @@ struct UMBPSsdConfig {
       if (error_message) *error_message = "ssd.segment_size_bytes must be a multiple of 4096";
       return false;
     }
-    // Watermarks must satisfy 0 < low < high <= 1.  Fail fast on a misconfigured
-    // value rather than silently clamping (a clamp would hide the config error).
     if (!(high_watermark > 0.0 && high_watermark <= 1.0 && low_watermark > 0.0 &&
           low_watermark < high_watermark)) {
       if (error_message)
@@ -311,6 +309,25 @@ struct UMBPIoEngineConfig {
     const char* value = std::getenv("UMBP_FABRIC_HOST_DEVICE");
     return value && *value ? std::atoi(value) : 0;
   }();
+  // More than one GPU to serve host endpoints (UMBP_FABRIC_HOST_DEVICES, a
+  // comma-separated list of ordinals such as 0,1,2,3). A copy then runs on the
+  // listed GPU the other end's device ordinal maps to, so the copies for the
+  // GPUs of another tray are spread over this tray's instead of all landing
+  // on one. Empty (the default): fabric_host_device alone.
+  std::vector<int> fabric_host_devices = [] {
+    std::vector<int> devices;
+    const char* value = std::getenv("UMBP_FABRIC_HOST_DEVICES");
+    if (value == nullptr) return devices;
+    for (const char* at = value; *at != '\0';) {
+      char* end = nullptr;
+      const long device = std::strtol(at, &end, 10);
+      if (end == at) break;
+      if (device >= 0) devices.push_back(static_cast<int>(device));
+      at = *end == ',' ? end + 1 : end;
+      if (*end != ',' && *end != '\0') break;
+    }
+    return devices;
+  }();
 };
 
 // Admission policy for re-caching remotely-fetched blocks locally.
@@ -320,11 +337,7 @@ enum class CacheRemoteAdmission : int {
   ALWAYS = 2,  // always attempt re-cache (skip size gate)
 };
 
-// Pure admission predicate for the remote-fetch re-cache gate: decides whether a
-// block of `size` bytes is eligible for local re-caching under the given policy,
-// independent of runtime state (DRAM-capacity enforcement is left to the
-// allocator). Extracted so the gate is unit-testable without a live PoolClient;
-// used by PoolClient::MaybeReCacheAfterRemote.
+// The allocator checks available capacity separately.
 inline bool ShouldAdmitReCache(bool cache_remote_fetches, CacheRemoteAdmission policy,
                                size_t admission_max_block_bytes, size_t size) {
   if (!cache_remote_fetches) return false;
@@ -411,19 +424,7 @@ struct UMBPHbmConfig {
   uint64_t capacity_bytes = 0;  // single-buffer pool size
 };
 
-// The one storage medium a legacy distributed node serves.
-//
-// UMBP's routing plane does not tier: every advertised medium is an equally
-// valid put target (see medium_backend.h and Phase 4 of the backend-agnostic
-// refactor), so a node registering two backends MIRRORS across them rather
-// than promoting/demoting between them — which is not what "DRAM + SSD" reads
-// like, and costs capacity for nothing. Without backend_policy_path, a node
-// picks exactly one medium and the cluster gets its heterogeneity from having
-// different nodes pick differently. A JSON backend policy explicitly opts
-// into peer-local heterogeneous tiering.
-//
-// The medium each key lands on is therefore a property of the node master
-// routed it to, not of a per-node tier order.
+// The legacy selector serves one medium unless a backend policy configures peer-local tiering.
 enum class UMBPMedium {
   DRAM,  // host memory (default; the pre-selector behaviour)
   HBM,   // device memory on UMBPHbmConfig::device
@@ -449,10 +450,8 @@ struct UMBPDistributedConfig {
   // ranged put run concurrently instead of serializing on one lock. Each must
   // hold at least one whole object.
   //
-  // Zero keeps ranged remote I/O disabled without allocating or registering
-  // additional host memory; callers that need it must opt in explicitly. An
-  // existing distributed deployment that never issues ranged I/O therefore
-  // stops paying for an arena it does not use.
+  // Zero skips arena allocation while still allowing directly transferable registered ranges on
+  // strict fabric.
   size_t ranged_scratch_size = 0;
 
   // Back both ranged scratch arenas with hugetlbfs pages.  Each arena is one
@@ -513,14 +512,6 @@ struct UMBPDistributedConfig {
   uint32_t remote_single_flight_wait_ms = 30000;
 
   // Ask this node's own media before asking the master.
-  //
-  // A read is a two-part question: "who holds this key" (master) and "give me
-  // the bytes" (whoever holds it).  When this node holds the key itself, the
-  // first part is answered by its own backends, and the routing RPC only
-  // confirms what a local resolve already knew.  A single-node deployment —
-  // one peer, master on localhost — never gets a different answer, so every
-  // routing round trip on that path is pure latency.
-  //
   // With this on, BatchGet and BatchExists resolve locally first and contact
   // the master ONLY for the keys this node missed; a fully-local batch issues
   // no RPC at all.  A local hit is conclusive (the backends own the bytes), so
@@ -542,7 +533,7 @@ struct UMBPDistributedConfig {
   // being waited for.
   bool local_first = true;
 
-  // Admission gate for re-caching. Only consulted when cache_remote_fetches is true.
+  // Applies to enabled whole-object re-caching and background pulls after partial reads.
   CacheRemoteAdmission cache_remote_admission = CacheRemoteAdmission::SIZE;
 
   // Maximum block size (bytes) eligible for local re-cache under SIZE policy.
@@ -660,9 +651,8 @@ struct UMBPConfig {
   UMBPCopyPipelineConfig copy_pipeline;
   UMBPRole role = UMBPRole::Standalone;
 
-  // Optional distributed mode. When set, DistributedClient wraps PoolClient
-  // that connects to the Master and sends periodic heartbeats.
-  // nullopt (default) = local-only mode with no network dependencies.
+  // A distributed configuration selects the in-process client and only a configured master enables
+  // heartbeats.
   std::optional<UMBPDistributedConfig> distributed;
 
   // Optional same-host standalone-process mode.  Mutually exclusive with

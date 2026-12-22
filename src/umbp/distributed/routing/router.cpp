@@ -35,9 +35,6 @@ Router::Router(IMasterMetadataStore& store, std::unique_ptr<RouteGetStrategy> ge
   // RandomRouteGetStrategy (or any other) via config_.get_strategy.
   get_strategy_ =
       get_strategy ? std::move(get_strategy) : std::make_unique<LocalPreferringRouteGetStrategy>();
-  // Default to most-available / no-affinity: the single built-in put strategy.
-  // Callers can still inject any RoutePutStrategy (e.g. an env-configured
-  // ConfigurableRoutePutStrategy from master startup) via config_.put_strategy.
   put_strategy_ = put_strategy ? std::move(put_strategy)
                                : std::make_unique<ConfigurableRoutePutStrategy>(
                                      ConfigurableRoutePutStrategy::SelectAlgo::kMostAvailable,
@@ -54,9 +51,6 @@ std::optional<RouteGetResolution> Router::RouteGet(
 std::optional<RoutePutResult> Router::RoutePut(
     const std::string& key, const std::string& node_id, uint64_t block_size,
     const std::unordered_set<std::string>& exclude_nodes) {
-  // Delegate to the batch path (size=1) so master-side dedup (BatchExistsBlock)
-  // and projected-capacity logic have a single home; a returned kAlreadyExists
-  // now flows back through RoutePutResponse.outcome.
   auto results = BatchRoutePut({key}, node_id, {block_size}, exclude_nodes);
   return std::move(results.front());
 }
@@ -86,9 +80,6 @@ std::vector<std::optional<RouteGetResolution>> Router::BatchRouteGet(
   // the duration of one BatchRouteGet.
   auto node_to_peer = store_.GetAlivePeerView();
 
-  // Unlike the old GlobalBlockIndex::BatchLookupForRouteGet (which read the
-  // clock internally), BatchLookupBlockForRouteGet takes an explicit `now`
-  // the router supplies — the timestamp now crosses the store boundary.
   auto all_locs = store_.BatchLookupBlockForRouteGet(
       keys, exclude_nodes, std::chrono::system_clock::now(), lease_duration_);
   // One virtual dispatch for the whole batch; empty (unrouted) entries are

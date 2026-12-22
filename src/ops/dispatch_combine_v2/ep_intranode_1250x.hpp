@@ -3190,6 +3190,13 @@ __device__ __forceinline__ void EpCrossDeviceBarrier1250x(EpArgs args, bool need
 
   if (needGridRendezvous) __syncthreads();
   const unsigned long long phase = args.xdbFlag[blockIdx.x];
+  auto bumpEpochs = [&]() {
+    if (thdId == 0) args.xdbFlag[blockIdx.x] = phase + 1;
+    if (blockIdx.x == 0) {
+      for (int b = (int)gridDim.x + thdId; b < EpXdbFlagSlots; b += (int)blockDim.x)
+        args.xdbFlag[b] = phase + 1;
+    }
+  };
 
   if (needGridRendezvous) {
     unsigned _gridArvl = 0;
@@ -3217,11 +3224,6 @@ __device__ __forceinline__ void EpCrossDeviceBarrier1250x(EpArgs args, bool need
     __hip_atomic_store(EpPeer<unsigned long long>(win, globalThdId, args.offXdb) + args.rank, phase,
                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
   }
-  if (thdId == 0) args.xdbFlag[blockIdx.x] = phase + 1;
-  if (blockIdx.x == 0) {
-    for (int b = (int)gridDim.x + thdId; b < EpXdbFlagSlots; b += (int)blockDim.x)
-      args.xdbFlag[b] = phase + 1;
-  }
 
   if constexpr (npes <= 8) {
     if (!needGridRendezvous) {
@@ -3231,6 +3233,7 @@ __device__ __forceinline__ void EpCrossDeviceBarrier1250x(EpArgs args, bool need
           __builtin_amdgcn_s_sleep(MORI_COMB_BARSLEEP);
       }
       __syncthreads();
+      bumpEpochs();
       return;
     }
   }
@@ -3256,6 +3259,7 @@ __device__ __forceinline__ void EpCrossDeviceBarrier1250x(EpArgs args, bool need
     __syncthreads();
   }
   __syncthreads();
+  bumpEpochs();
 }
 
 template <EpCfg kCfg>
@@ -3296,13 +3300,13 @@ __device__ __forceinline__ void EpFp4CrossDeviceBarrier1250x(EpArgs args, bool n
     } else if (globalThdId < npes) {
       signalPeer(globalThdId, false);
     }
-    bumpEpochs();
     if (thdId < npes) {
       unsigned long long* slot = EpLocal<unsigned long long>(win, args.offXdb) + thdId;
       while (__hip_atomic_load(slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < phase)
         __builtin_amdgcn_s_sleep(MORI_COMB_BARSLEEP);
     }
     __syncthreads();
+    bumpEpochs();
   } else {
     if (needGridRendezvous) {
       unsigned _gridArvl = 0;
@@ -3318,7 +3322,6 @@ __device__ __forceinline__ void EpFp4CrossDeviceBarrier1250x(EpArgs args, bool n
       __syncthreads();
     }
     if (globalThdId < npes) signalPeer(globalThdId, needGridRendezvous);
-    bumpEpochs();
 
     unsigned int* fanLines = reinterpret_cast<unsigned int*>(args.combineBarrierFan);
     const unsigned int fanEpoch = static_cast<unsigned int>(phase);
@@ -3341,6 +3344,7 @@ __device__ __forceinline__ void EpFp4CrossDeviceBarrier1250x(EpArgs args, bool n
       __syncthreads();
     }
     __syncthreads();
+    bumpEpochs();
   }
 }
 
@@ -6190,9 +6194,13 @@ __device__ void EpCombine1250xBody(EpArgs args) {
     EpCrossDeviceBarrier1250x<kCfg>(args, staged);
   else
     EpFp4CrossDeviceBarrier1250x<kCfg>(args, staged);
-  if (args.numTokens == 0) return;
   if constexpr (!UseP2PRead) {
+    if (args.numTokens == 0) return;
     EpFp4CombineReduce<kCfg, T>(args, rFirst);
+    return;
+  }
+  if (args.numTokens == 0) {
+    if constexpr (kCfg.combineExitBarrier) EpCrossDeviceBarrier1250x<kCfg>(args, true);
     return;
   }
 
@@ -6803,6 +6811,7 @@ __device__ void EpCombine1250xBody(EpArgs args) {
         }
       }
     }
+  if constexpr (kCfg.combineExitBarrier) EpCrossDeviceBarrier1250x<kCfg>(args, true);
 }
 
 }  // namespace v2

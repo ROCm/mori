@@ -28,11 +28,11 @@ MORI has no `AGENTS.md`. Its contracts are written next to the code they govern 
 
 ## Your Task
 
-Review the PR above thoroughly using the checklist below. Be specific: cite file paths and line numbers from the diff. Describe each finding clearly and explain why it matters. Do NOT assign severity labels (no BLOCKER/WARNING/NIT) — let the human reviewer judge importance.
+Review the PR above thoroughly using the checklist below. Be specific: cite file paths and line numbers from the diff. Describe each finding clearly and explain why it matters. Do NOT assign severity labels (no BLOCKER/WARNING/NIT) — let the human reviewer judge importance. The one exception is a mechanism finding (kind 4 below), which states the level its checklist defines.
 
 **CRITICAL SCOPE RULE**: Only flag issues that exist in the PR diff itself — lines added or modified by this PR. Do NOT flag pre-existing code that the PR did not touch, even if that code is in the same files. If a pre-existing problem is worth noting, mention it briefly in a separate "Pre-existing issues (out of scope)" section at the end, never as a BLOCKER or WARNING against this PR.
 
-**PRACTICALITY RULE**: Every finding is one of three kinds, and each kind has its own bar. Every fix adds code that someone has to read and maintain, so a finding has to be worth more than the code it asks for.
+**PRACTICALITY RULE**: Every finding is one of four kinds, and each kind has its own bar. Every fix adds code that someone has to read and maintain, so a finding has to be worth more than the code it asks for.
 
 **1. Behavioral findings** — bugs, hangs, wrong results, missing handling, performance regressions, and compatibility breaks. This covers sections 1–10. Report such a problem only if it can happen with the code as it stands after this PR — through an existing caller, a supported configuration, or inputs that real workloads produce — and only if the problem outweighs the size and complexity of its fix.
 
@@ -46,6 +46,11 @@ Review the PR above thoroughly using the checklist below. Be specific: cite file
 
 - **Report a missing test when the main behavior the PR adds or changes is not tested at all, or is tested only by a file no CI job runs.** Examples: a new kernel variant with no test, a bug fix with no regression test, or a test file added but not wired into a workflow. One test that pins down the change is enough.
 - **Ask for a corner-case test only when the PR adds code specifically to handle that corner case.** Do not ask for tests of inputs the code cannot receive, for every combination of NICs / dtypes / EP sizes, or for more tests of behavior that is already covered.
+
+**4. Mechanism findings** (UMBP only). When the PR touches `src/umbp/`, `tests/cpp/umbp/`, `tests/python/umbp/`, `python/mori/umbp*` or `src/pybind/*umbp*`, read `.claude/skills/review-mori-pr/UMBP_MECHANISM.md` and review the change against it. It looks for a wheel that already exists, a special case where a mechanism exists, and a fact written down a second time.
+
+- **Its bar is evidence, not reachability.** A finding names the existing helper or mechanism to use, with path and symbol, or the path and line of the other copy. Do the search the checklist describes for each thing the PR adds before you report or dismiss it.
+- **It does not lift the rule against future-proofing.** Ask for a mechanism only when it exists today, or when the PR itself adds the second or third near-copy.
 
 **Fewer, real findings beat many plausible ones.** An empty Findings list is a valid outcome for a sound PR. Do not move dropped findings into another section. Items in "Pre-existing issues (out of scope)" must pass the behavioral bar too, and pre-existing convention violations are not listed at all.
 
@@ -122,7 +127,8 @@ The checklist below lists what to look at, not what to demand. An item becomes a
 - Eviction frees real bytes (the SSD log is append-only; capacity counts bytes on disk, including dead records) and never drops the only copy of a key because its demotion failed transiently.
 - The SSD record format (`src/umbp/include/umbp/local/tiers/segment/segment_format.h`: `kRecordMagic`, `kRecordVersion`, `kRecordAlign`, a 32-byte `RecordHeader`) is persisted on disk; a layout change bumps `kRecordVersion`.
 - SGLang constructs `UMBPConfig` directly rather than through `FromEnvironment()`, so a config field it needs must also be exposed in `src/pybind/pybind_umbp.cpp` (see the `single_flight_reads` comment in `src/umbp/include/umbp/common/config.h`).
-- Metric names stay generic (`MORI_UMBP_METRIC_BACKEND_*` / `MORI_UMBP_METRIC_MEDIUM_*` in `component_metrics.h`); the medium goes in a label.
+- Metric names stay generic (`MORI_UMBP_METRIC_BACKEND_*` / `MORI_UMBP_METRIC_TRANSFER_*` in `component_metrics.h`); the medium or engine goes in a label.
+- Reuse, special cases and repeated facts: see kind 4 of the practicality rule and `UMBP_MECHANISM.md`.
 
 ### 8. Python Bindings, Packaging, and Build
 - A new shared library needs `install(TARGETS ...)` in `CMakeLists.txt`, an entry in the `setup.py` copy list, and an entry in `mori_package_data`. Non-`.py` package files (tuning JSON, `.bc`, YAML) need `package_data` entries.
