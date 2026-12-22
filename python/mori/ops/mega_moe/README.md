@@ -307,6 +307,11 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
   its rows of the next lower experts on that rank (up to two, in expert
   order), which do not return. A token with a repeated expert id merges
   nothing.
+- Merged rows with `comb_rows="fp8"`, on 4 ranks from 1025 tokens: such a row
+  returns as `fp8(f32(bf16(row)) + f32(bf16(row_0)) + f32(bf16(row_1)))`, 1x32
+  MX fp8 rounded once from the sum. Each rank decides on the GPU, call by
+  call, whether it merges ([How it works](#how-it-works)); a rank that does not
+  returns every row by itself.
 - `comb_rows="fp8"`: big-path rows return as 1x32 MX fp8, half the bytes (at
   EP4 a pass holds twice the tokens). On the small path MiniMax M3 and Kimi
   K3 still return bf16 rows; on DeepSeek V4 a rank whose experts get many
@@ -396,6 +401,13 @@ Why these choices (measured on MI355X):
   sort tile and column block), stores the sums over the final rows, and only
   then counts toward its return chunk. An item takes its next ticket only
   after that wait, so no claimed ticket waits behind it.
+- With FP8 rows a GEMM2 item with merged rows takes about 5 us longer (of 37
+  us), which the shorter return does not win back while all ranks pass alike
+  many tokens. So a rank merges only if its busiest link carries much: the rows
+  it returns to one other rank, behind its own dispatch to it, are at least 28
+  (V4.1 Flash), 36 (V4 Pro) or 30 (MiniMax M3) 64ths of the rows it passes (even
+  calls: 25, 25 and 27), or, on V4.1 Flash, it passes as many rows as in an even
+  call of 11500 tokens.
 - A token's rows come from up to 6 ranks, and almost every token has one in
   some rank's last return packets, so a token rarely gets its rows sooner; the
   gain is the sums done while the rest lands. With FP8 rows the calls took

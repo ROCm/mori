@@ -126,6 +126,9 @@ OUT_ROW_P2P = -2
 
 #: ``inv`` of a slot whose row is in this rank's ``comb_inp`` (the P2P fallback).
 INV_P2P = -2
+#: ``inv`` of a slot whose row was added to another row of its token (merged fp8 return rows): nothing lands for it, so
+#: the early combine does not wait for the slot
+INV_MERGED = -3
 
 
 BLOCK = 256
@@ -355,7 +358,7 @@ def build_combine(
         w: fx.Array[fx.Int32, WAVE, 16]
 
     # fmt: off
-    @flyc.kernel(name=f"mega_combine_p{npes}_s{layout.send_rows}r{layout.recv_rows}_h{hidden}_k{topk}_{quant}_{signal_mode}v2"
+    @flyc.kernel(name=f"mega_combine_p{npes}_s{layout.send_rows}r{layout.recv_rows}_h{hidden}_k{topk}_{quant}_{signal_mode}v3"
                  f"_f{int(p2p_fallback)}_r{rank}{'_p6s' if P6S else ''}{f'_fg{FING}' if FING else ''}{'_ap' if ACQP else ''}"
                  f"{f'_act{ACT}' if ACT else ''}{f'_ldf{LDF}' if LDF else ''}{'_sh' if SH_OUT else ''}"
                  f"{'_early' if EARLY else ''}_pw",
@@ -613,12 +616,13 @@ def build_combine(
                 mbp[fx.Int32(NCELL)] = t0 - fx.Int32(POLL)
 
             def slot_ok(x, j, fr_):
-                """Slot j's row is in: S (local), or below its source's progress (lane s of ``fr_``); no slot past
-                the block's counts as in."""
+                """Slot j's row is in: S (local), or below its source's progress (lane s of ``fr_``), or merged into
+                another slot's; no slot past the block's counts as in."""
                 xs = (x >= fx.Int32(0)).select(x, fx.Int32(0))
                 row = xs & fx.Int32(INV_ROW_MASK)
                 frs = fx.Int32(rocdl.ds_bpermute(T.i32, xs.shrui(fx.Int32(INV_SRC_SHIFT)) * fx.Int32(4), fr_))
-                return (j >= nslot) | ((x >= fx.Int32(0)) & ((row < fx.Int32(SR)) | (row < frs)))
+                return (j >= nslot) | (x == fx.Int32(INV_MERGED)) | (
+                    (x >= fx.Int32(0)) & ((row < fx.Int32(SR)) | (row < frs)))
 
             pv0 = fx.Int32(-1)
             pv1 = fx.Int32(-1)

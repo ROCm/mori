@@ -1712,20 +1712,24 @@ def make_prepare_phase(
     return prepare_phase, cfg
 
 
+#: merged return rows by share: the link's idle time before a call's first return rows, in 1/64 of the rank's rows
+MRG_IDLE = 8
+
+
 def layout_lds_words(arena, mrg=False):
     """LDS words ``layout_phase`` needs (the same count for the standalone kernel and for the
     fused GEMM1, which lends it the front of its LDS pool)."""
     npes, epr = arena.npes, arena.experts_per_rank
     # per source n | prefix (npes + 1) | per (expert, source) cell: count, slot, base, source prefix |
     # per expert: section base, routes | total rows | max tiles | ``mrg``: per cell deferred base, its S base,
-    # the rank's S base of the cell
+    # the rank's S base of the cell | rows per source
     return (
         npes
         + (npes + 1)
         + 4 * epr * npes
         + 2 * epr
         + 2
-        + (3 * epr * npes if mrg else 0)
+        + (3 * epr * npes + npes if mrg else 0)
     )
 
 
@@ -1772,6 +1776,7 @@ def layout_phase(
     fx_bits=0,
     lay1=0,
     mrg=(),
+    tokens=0,
 ):
     """The receiver's layout, as code any resident kernel can run: ``nb`` blocks (this one is
     ``lbid``) of ``tpb`` threads, with ``L`` the LDS address of ``layout_lds_words`` words.
@@ -1808,7 +1813,11 @@ def layout_phase(
     ``signal_done``: after the final rendezvous thread 0 bumps ``ldone`` (the tile scheduler
     spins on it reaching ``nb``, then knows every table is written and released).
 
-    ``mrg`` = (J, send rows, ``pf_words``' deferred word, its link word; not with ``lay1``): merged return rows. A
+    ``mrg`` = (J, send rows, ``pf_words``' deferred word, its link word, the S places a deferred row takes, a share in
+    1/64, rows, 1/64 rows a token dispatches to one rank; not with ``lay1``): merged return rows. With a share > 0 this
+    rank merges only where its busiest link carries at least that share of its rows (the most rows it returns to one
+    other rank, behind its own dispatch to it or the time until the first rows are ready, MRG_IDLE / 64 of its rows),
+    or from that many rows on (0: no such bound); else it drops the marks and every row goes alone. A
     route whose srcmap word has bit 31 set (mark 8 + j) is a deferred row. A cell holds its returned rows first, its
     deferred rows behind them; its counters hold both (returned | deferred << 16). The deferred rows of all cells sit
     in S behind every returned row, cells in (expert, source) order; a cell is staged only if it fits whole
@@ -1832,8 +1841,11 @@ def layout_phase(
     L_TOT = L_T + epr
     L_MET = L_TOT + 1
     # ``mrg``: per cell this block's deferred sorted base, its deferred S base (-1: not staged), the rank's S base
-    MRG_J, MRG_SEND, PF_DEFB, PF_LINK = tuple(mrg) or (0, 0, 0, 0)
+    MRG_J, MRG_SEND, PF_DEFB, PF_LINK, MRG_W, MRG_SHARE, MRG_ROWS, MRG_DISP = (
+        tuple(mrg) or (0, 0, 0, 0, 1, 0, 0, 0)
+    )
     L_DB, L_DS, L_DEF = L_MET + 1, L_MET + 1 + EP, L_MET + 1 + 2 * EP
+    L_RT = L_DEF + EP
     gtid = lbid * fx.Int32(tpb) + tid
 
     def lw(i):
@@ -1918,6 +1930,9 @@ def layout_phase(
         c = fx.Int32(c)
         lst(fx.Int32(L_H) + c, fx.Int32(0))
         lst(fx.Int32(L_SLOT) + c, fx.Int32(0))
+    if const_expr(MRG_SHARE):
+        if tid < fx.Int32(npes):
+            lst(fx.Int32(L_RT) + tid, fx.Int32(0))
     fx.barrier()
     total = lld(L_PREF + npes)
 
@@ -1984,6 +1999,41 @@ def layout_phase(
             else:
                 lst(fx.Int32(L_BASE) + c, hist[c])
         fx.barrier()
+    merge = fx.Int32(1)
+    if const_expr(MRG_SHARE):
+        # mrg: every block takes the same decision from the call's counts; without merging the counts are unpacked
+        for c in range(tid, fx.Int32(EP), fx.Int32(tpb)):
+            c = fx.Int32(c)
+            v = lld(fx.Int32(L_BASE) + c)
+            comm_ops.atomic_add_lds(
+                lw(fx.Int32(L_RT) + c % fx.Int32(npes)),
+                (v & fx.Int32(0xFFFF)) + v.shrui(fx.Int32(16)),
+            )
+        fx.barrier()
+        most, rows = fx.Int32(0), fx.Int32(0)
+        for s_ in range_constexpr(npes):
+            r_s = lld(L_RT + s_)
+            rows = rows + r_s
+            most = ((fx.Int32(s_) != fx.Int32(rank)) & (r_s > most)).select(r_s, most)
+        before = fx.Int32(tokens) * fx.Int32(MRG_DISP)
+        idle = rows * fx.Int32(MRG_IDLE)
+        before = (before > idle).select(before, idle)
+        merge = (
+            (most * fx.Int32(64) + before >= rows * fx.Int32(MRG_SHARE))
+            | (rows >= fx.Int32(MRG_ROWS or 1 << 30))
+        ).select(fx.Int32(1), fx.Int32(0))
+        for c in range(tid, fx.Int32(EP), fx.Int32(tpb)):
+            c = fx.Int32(c)
+            for at in range_constexpr(2):
+                i_c = fx.Int32((L_BASE, L_H)[at]) + c
+                v = lld(i_c)
+                lst(
+                    i_c,
+                    (merge != fx.Int32(0)).select(
+                        v, (v & fx.Int32(0xFFFF)) + v.shrui(fx.Int32(16))
+                    ),
+                )
+        fx.barrier()
     if tid < fx.Int32(epr):
         run_s = fx.Int32(0)
         for s_ in range_constexpr(npes):
@@ -2032,7 +2082,7 @@ def layout_phase(
                     fx.Int32(0),
                 )
                 n_r = n_r + (v & fx.Int32(0xFFFF))
-                n_d = n_d + v.shrui(fx.Int32(16))
+                n_d = n_d + v.shrui(fx.Int32(16)) * fx.Int32(MRG_W)
             inc_r = _row_scan_i32(n_r)
             inc_d = _row_scan_i32(n_d)
             r_tot = fx.Int32(
@@ -2046,7 +2096,8 @@ def layout_phase(
                 ok = c < fx.Int32(EP)
                 cc = ok.select(c, fx.Int32(0))
                 d_c = ok.select(
-                    lld(fx.Int32(L_BASE) + cc).shrui(fx.Int32(16)), fx.Int32(0)
+                    lld(fx.Int32(L_BASE) + cc).shrui(fx.Int32(16)) * fx.Int32(MRG_W),
+                    fx.Int32(0),
                 )
                 db = (run_d + d_c <= fx.Int32(MRG_SEND)).select(run_d, fx.Int32(-1))
                 if ok:
@@ -2083,7 +2134,10 @@ def layout_phase(
                 start + (lld(fx.Int32(L_BASE) + c) & fx.Int32(0xFFFF)) + t_d,
             )
             db = lld(fx.Int32(L_DEF) + c)
-            lst(fx.Int32(L_DS) + c, (db >= fx.Int32(0)).select(db + t_d, fx.Int32(-1)))
+            lst(
+                fx.Int32(L_DS) + c,
+                (db >= fx.Int32(0)).select(db + t_d * fx.Int32(MRG_W), fx.Int32(-1)),
+            )
             lst(fx.Int32(L_BASE) + c, start + (taken & fx.Int32(0xFFFF)))
         else:
             lst(
@@ -2106,6 +2160,8 @@ def layout_phase(
             cell = e * fx.Int32(npes) + src
             if const_expr(MRG_J):
                 w3 = stage[w0 + fx.Int32(3)]
+                if const_expr(MRG_SHARE):
+                    w3 = (merge != fx.Int32(0)).select(w3, w3 & fx.Int32(0x0FFFFFFF))
                 dfr = w3 < fx.Int32(0)
                 slot = fx.Int32(
                     comm_ops.atomic_add_lds(
@@ -2132,7 +2188,9 @@ def layout_phase(
                         link,
                         link_base,
                         li,
-                        (ds >= fx.Int32(0)).select(ds + s_d, fx.Int32(-1)),
+                        (ds >= fx.Int32(0)).select(
+                            ds + s_d * fx.Int32(MRG_W), fx.Int32(-1)
+                        ),
                     )
                     wst(link, link_base, li + fx.Int32(1), r // fx.Int32(sbm))
             else:

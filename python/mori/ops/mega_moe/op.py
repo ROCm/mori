@@ -152,16 +152,22 @@ _RET_DUAL_FROM: dict[tuple, int] = {
     (True, 4, 96, 5120, 2304, 6): 4096,  # V4.1 Flash EP4
     (True, 4, 32, 6144, 3072, 4): 4096,  # MiniMax M3 EP4
 }
-#: merged return rows (bf16 rows): a token's rows to one other rank leave it as fewer rows (its final row adds the J
-#: rows below it) in calls whose ``max_tokens`` (else ``m_max``) is at least these many tokens a rank, by (bf16 rows,
-#: ranks, experts a rank, hidden, inter, topk); such a call uses the build of max(T, the threshold) tokens
-_RET_MERGE_FROM: dict[tuple, int] = {
-    (True, 4, 96, 5120, 2304, 6): 513,  # V4.1 Flash EP4
-    (True, 4, 96, 7168, 3072, 6): 513,  # V4 Pro EP4
-    (True, 4, 32, 6144, 3072, 4): 513,  # MiniMax M3 EP4
-    (True, 8, 48, 5120, 2304, 6): 896,  # V4.1 Flash EP8
-    (True, 8, 48, 7168, 3072, 6): 704,  # V4 Pro EP8
-    (True, 8, 16, 6144, 3072, 4): 640,  # MiniMax M3 EP8
+#: merged return rows: a token's rows to one other rank leave it as fewer rows (its final row adds the J rows below it) in
+#: calls whose ``max_tokens`` (else ``m_max``) is at least ``from`` tokens a rank, by (bf16 rows, ranks, experts a rank,
+#: hidden, inter, topk): (from,), or (from, share, all) with fp8 rows: there the merge costs GEMM2 time that even calls
+#: do not win back, so each rank decides per call on the device: it merges if its busiest link carries share / 64 of the
+#: rows it passes (``dispatch.layout_phase``; even calls: 25 with topk 6, 27 with topk 4), or if it passes as many rows
+#: as in an even call of ``all`` tokens a rank (0: not by that)
+_RET_MERGE_FROM: dict[tuple, tuple] = {
+    (True, 4, 96, 5120, 2304, 6): (513,),  # V4.1 Flash EP4
+    (True, 4, 96, 7168, 3072, 6): (513,),  # V4 Pro EP4
+    (True, 4, 32, 6144, 3072, 4): (513,),  # MiniMax M3 EP4
+    (True, 8, 48, 5120, 2304, 6): (896,),  # V4.1 Flash EP8
+    (True, 8, 48, 7168, 3072, 6): (704,),  # V4 Pro EP8
+    (True, 8, 16, 6144, 3072, 4): (640,),  # MiniMax M3 EP8
+    (False, 4, 96, 5120, 2304, 6): (1025, 28, 11500),  # V4.1 Flash EP4
+    (False, 4, 96, 7168, 3072, 6): (1025, 36, 0),  # V4 Pro EP4
+    (False, 4, 32, 6144, 3072, 4): (1025, 30, 0),  # MiniMax M3 EP4
 }
 #: merged return rows: deferred rows a final row takes at most (J)
 _RET_MERGE_J = 2
@@ -733,9 +739,9 @@ class MegaMoeOp:
         self._g2_tail = _G2_TAIL.get((self._b16, world, epr, hidden, inter, topk), (1, 0))
         self._lay1_max = _LAY1_MAX
         self._ret_dual_from = _RET_DUAL_FROM.get((self._b16, world, epr, hidden, inter, topk), 1 << 30)
-        # merged return rows: (J, from tokens) or None, read by every call
+        # merged return rows: (J, from[, share, all]) or None, read by every call
         mf = _RET_MERGE_FROM.get((self._b16, world, epr, hidden, inter, topk))
-        self._mg = None if mf is None else (_RET_MERGE_J, mf)
+        self._mg = None if mf is None else (_RET_MERGE_J, *mf)
         self._g2_lay1 = True  # whether a call with the rule's 128 x 512 items may build its layout in one workgroup
         self._g2_spans = ((0, 1 << 30),)  # the token ranges of the calls with self._g2's items
         # GEMM1 tiles published at once (128-row and 64-row builds), GEMM1 fold tiles: in calls of these tokens
@@ -1114,11 +1120,12 @@ class MegaMoeOp:
         )
 
     def _merge_for(self, mt: int | None) -> int:
-        """Per call: J if the call merges its return rows, else 0. By ``max_tokens`` (else ``m_max``), so every rank
-        decides alike; a rank that does not merge returns a merging sender's rows each by itself."""
-        if self._mg is None or not self._b16:
+        """Per call: J if the call merges its return rows (with a share in ``_mg``: each rank that has reason to, by its
+        own rows), else 0. By ``max_tokens`` (else ``m_max``), so every rank decides alike; a rank that does not merge
+        returns a merging sender's rows each by itself."""
+        if self._mg is None:
             return 0
-        j, thr = self._mg
+        j, thr = self._mg[:2]
         if not 1 <= j <= MRG_J_MAX or thr <= max(self._lay1_max, _CHUNK_ROWS, _SOLO_MAX):
             raise ValueError(f"_mg={self._mg}: J in 1..{MRG_J_MAX}, from more than "
                              f"{max(self._lay1_max, _CHUNK_ROWS, _SOLO_MAX)} tokens")
@@ -1234,7 +1241,10 @@ class MegaMoeOp:
         if xt:
             kw["xcd_tile"] = True
         if mg:
-            kw["mrg"] = (mg, self.layout.send_rows, self.prep.pf_defb, self.prep.pf_link)
+            # a deferred row leaves as bf16: with fp8 rows it takes two places of S
+            share, t_all = self._mg[2:] or (0, 0)
+            kw["mrg"] = (mg, self.layout.send_rows, self.prep.pf_defb, self.prep.pf_link, 1 if self._b16 else 2,
+                         share, t_all * self.topk, round(64 * (1 - (1 - 1 / self.world_size) ** self.topk)))
         info1, _ = self._gemm1_args(x, ids, wts, w, kw)
         comb = self._combine_act if cact else (self._combine_ldf if ldc else self._combine)
         cb = COMB_LDS.get(id(comb))  # the early combine's LDS: it alone reads the progress words
@@ -1267,6 +1277,7 @@ class MegaMoeOp:
             + ("_situ" + "_".join(str(round(b * 1000)) for b in self.situ_betas) if self.situ_betas else "")
             + ("_cb16" if self._b16 else "")
             + ("_r2" if dual else "") + ("_cl" if ldc else "") + (f"_mg{mg}s{self.layout.send_rows}" if mg else "")
+            + (f"q{share}a{t_all}" if mg and share else "")
             + self._disp_tag + (f"_ce{_RET_PROG}" if cb else ""),
             shared=self._phase(fp4), comb_lds=cb,
         )
@@ -1481,7 +1492,7 @@ class MegaMoeOp:
         first: dict[tuple, tuple[int, int | None]] = {}
         top = min(self.m_max, self.max_tok)
         # merged return rows key on max_tokens too: calls below the threshold do not merge
-        mg = self._mg[1] if self._mg is not None and self._b16 else None
+        mg = self._mg[1] if self._mg is not None else None
         if self._g1_mt:  # early workgroups key on max_tokens: one call per piece between breakpoints
             bps = {a for a, *_ in self._g1_spans} | {b + 1 for _, b, *_ in self._g1_spans} | {self._g1_early_min}
             bps |= {mg} if mg else set()

@@ -68,8 +68,6 @@ Persistent: one workgroup per CU; workgroup 0 is the comm workgroup, the others
 walk the (tile, N-block) work items.
 """
 
-import math
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir as _ir
@@ -108,6 +106,7 @@ from .lever2 import off_done as l2_off_done
 from .lever2 import off_head as l2_off_head
 from .stage2 import (
     CDONE_STRIDE,
+    INV_MERGED,
     INV_P2P,
     INV_SRC_SHIFT,
     OUT_ROW_P2P,
@@ -128,7 +127,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 23
+G2_VER = 24
 #: ``tail``: an item claims its next ticket in its epilogue from this many rounds of tickets before the last one
 G2_LATE_ROUNDS = 3
 #: trace stamps per workgroup (int64) and items stamped per workgroup; item k's epilogue steps at
@@ -200,6 +199,19 @@ def _spin_bit2(addr_i64, bit):
     return cur
 
 
+@flyc.jit
+def _spin_bit2_from(addr_i64, cur0, bit):
+    """``_spin_bit2`` from a first reading ``cur0`` already loaded."""
+    a = fx.Int64(addr_i64)
+    cur = fx.Int64(cur0)
+    while ((cur >> fx.Int64(bit)) & fx.Int64(1)) == fx.Int64(0):
+        rocdl.s_sleep(1)
+        cur = fx.Int64(comm_ops.load_i64_global_agent(a)) | fx.Int64(
+            comm_ops.load_i64_global_agent(a + fx.Int64(8))
+        )
+    return cur
+
+
 def _st_i32(addr_i64, idx, v):
     """``((int32*)addr_i64)[idx] = v``. Stores go through these helpers: a subscript store whose target
     names a kernel closure variable inside control flow makes FlyDSL's AST rewriter treat that name as
@@ -220,6 +232,11 @@ def _box_set(box, v):
 
 def _st_lds_i32(base_i32, idx, v):
     lds_typed_ptr(base_i32, T.i32)[idx] = fx.Int32(v)
+
+
+def _st_lds_v4(base_i32, byte_off, v):
+    """Four i32 to LDS at ``byte_off`` (16-byte aligned) from ``base_i32``."""
+    fx.ptr_store(v, lds_typed_ptr(base_i32, T.i32, align=16, byte_offset=byte_off))
 
 
 def opaque_i64(v):
@@ -249,6 +266,8 @@ LDS_LIMIT_BYTES = 160 * 1024
 #: release the copy engine needs (a system-scope release per item would instead
 #: write back the whole L2).
 SEND_CM = 1 | 16
+#: ``mrg`` with fp8 rows: in the kernel name (bump when its helpers change), and its pass B's loads a lane and round
+MRG8_VER, MRG8_LOADS = 5, 24
 #: ``mrg``: two bf16 -0.0 in an i32 (0x80008000), the identity of an f32 add
 _NEG0_BF16X2 = -0x7FFF8000
 
@@ -1041,7 +1060,7 @@ def compile_gemm2_8wave_sdma(
     ``w2_a`` (fp8 rows): the MFMAs take W2 as their A operand and the epilogue quantises row-major
     (``epi_quant_wa``; ``epi_lr`` applies only without it). The same bytes.
 
-    ``mrg`` = (J, ``dispatch.pf_words``' deferred word, its link word; ``b16_rows``, not ``tail``): merged return
+    ``mrg`` = (J, ``dispatch.pf_words``' deferred word, its link word; not ``tail``): merged return
     rows. The srcmap word's bits 28-31 hold the token owner's mark: n in 1..J = the final row of n deferred rows,
     8 + j = deferred row j. A layout cell holds its returned rows first (``pf`` counts: returned | deferred << 16), so
     the runs, packets and inv pushes count returned rows only. A deferred row goes to its S place behind the returned
@@ -1052,6 +1071,11 @@ def compile_gemm2_8wave_sdma(
     (an earlier ticket, whose pass A waits for nothing) and stores bf16(f32(final) + f32(deferred 0) + ...) over the
     final's place, then POST; an item without sets POST alone. No atomics per row. Every item claims its next ticket
     after any wait (at the epilogue, as ``tail``'s late items), so no claimed ticket waits behind a waiting item.
+    With fp8 rows (``w2_a``; ``mrg8_*``) a returned row with members is fp8_1x32(f32(bf16(own)) + f32(bf16(member 0))
+    + ...); rows without one and rows of a rank that drops the marks (``dispatch.layout_phase``) take the plain fp8
+    epilogue. A deferred row leaves as bf16 only, in two places of S (from their first 256-byte line on); a final
+    row's own bf16 copy stays in LDS (the main loop's buffers, free in the epilogue), so it is stored once, by pass B.
+    A deferred row's inv entry is ``INV_MERGED``: the early combine does not wait for it.
     """
     BLOCK_M, BLOCK_N = int(block_m), int(block_n)  # shadow the module defaults
     assert (
@@ -1074,22 +1098,16 @@ def compile_gemm2_8wave_sdma(
         assert TS == TE + npes, f"bigcnt rows hold {TS} segments, expected {TE + npes}"
     assert plan_free, "the comm workgroup needs plan_free"
     RP, RDUAL = int(ret_pkt_rows), int(bool(ret_dual))
-    # rows a rank keeps for its own tokens over the rows it returns to an equally loaded peer (uniform routing; merged rows:
-    # k experts of a token on a rank return max(1, k - J) rows), x 16 x 1.25
-    MJ = int(mrg[0]) if mrg else 0
-    ret_k = sum(
-        math.comb(topk, k) * (npes - 1) ** (topk - k) / npes**topk * (max(1, k - MJ) if MJ else k)
-        for k in range(1, topk + 1)
-    )
-    ONE_Q16 = round(16 * 1.25 * (topk / npes) / ret_k)
+    # own_n / cnt_q > 1.25 (both count a rank's rows of a token, topk / npes under uniform routing), x 16
+    ONE_Q16 = 20
     assert 1 <= RP <= RET_PKT_ROWS
     # progress words: one per queue the return uses (NW), behind every PW rows of a run
     PW, NW, WCELLS = int(ret_prog_rows), 1 + RDUAL, layout.wsrc_cells
     assert PW == 0 or (PW % RP == 0 and PW >= RET_PROG_ROWS)
     assert PW == 0 or layout.send_rows >= RP * NW * RET_PROG_LAG  # no word below 0
     MRG_J, PF_DEFB, PF_LINK = tuple(int(v) for v in mrg) or (0, 0, 0)
-    if MRG_J and not (B16 and not tail and 1 <= MRG_J <= 7 and topk <= 16):
-        raise ValueError("mrg: J in 1..7, with b16_rows, not tail")
+    if MRG_J and not ((B16 or WA) and not tail and 1 <= MRG_J <= 7 and topk <= 16):
+        raise ValueError("mrg: J in 1..7, with b16_rows or w2_a, not tail")
     if MRG_J and chunk_tiles * (N // BLOCK_N) > 63:
         raise ValueError(
             "mrg: a chunk's completion bits (chunk_tiles * N // block_n) must fit 63"
@@ -1100,7 +1118,12 @@ def compile_gemm2_8wave_sdma(
     # mrg pass B: lanes a row (16 B each), rows a step, steps a round (a round's loads all in flight, ~96 VGPRs)
     MRG_L = BLOCK_N // 8
     MRG_R = 512 // MRG_L
-    MRG_G = max(1, 24 // (MRG_J + 1)) if MRG_J else 0
+    MRG_G = max(1, (24 if B16 else MRG8_LOADS) // (MRG_J + 1)) if MRG_J else 0
+    # fp8 rows: a grouped row's bf16 copy is staged in two places of S, from a 256-byte line on
+    MRG8 = int(bool(MRG_J and not B16))
+    MRG_W = 2 if MRG8 else 1
+    assert not MRG8 or 2 * layout.row_bytes >= 2 * N + 255
+    assert not MRG8 or chunk_tiles * (N // BLOCK_N) < CDONE_STRIDE * 4  # E_lkt: slot offset + bit
     PF_REC = 0
     PF_PE = experts * npes * PF_REC_W
     PF_MISC = PF_PE + npes * PF_PE_W
@@ -1205,8 +1228,15 @@ def compile_gemm2_8wave_sdma(
         + 3 * 256 * 4
         + TAB_ROWS * TW * 4
         + ((MRG_J + 1) * BLOCK_M * 4 + 16 if MRG_J else 0)
+        + ((MRG_J + 2) * BLOCK_M * 4 if MRG8 else 0)
     )
     assert 4 * (a_lds_size + b_lds_size) + epi_bytes + pf_bytes <= LDS_LIMIT_BYTES
+    # mrg8: the final rows' own bf16 copies (one a tile row) over the main loop's buffers and the stage, a half's
+    # behind its copy-out; the first half's stay below the quant's scratch (B_lds_next_1)
+    assert not MRG8 or (
+        4 * (a_lds_size + b_lds_size) + E_STAGE >= BLOCK_M * 2 * BLOCK_N
+        and EPI_RH * 2 * BLOCK_N <= 4 * a_lds_size + 3 * b_lds_size
+    )
     if plan_free:
         # WG 0 keeps one start-of-expert array per wave in a main-loop buffer it never uses.
         assert 8 * TW * 4 <= a_lds_size
@@ -1222,7 +1252,7 @@ def compile_gemm2_8wave_sdma(
         f"{'' if (BLOCK_M, BLOCK_N) == (256, 256) else f'_sh{BLOCK_M}x{BLOCK_N}v{G2_SHAPE_VER}'}"
         f"{f'_elr{G2_EPI_LR}' if G2_EPI_LR else ''}{f'_hk{G2_HK}' if G2_HK else ''}{'_tl' if G2_TAIL else ''}"
         f"{'_cb16' if B16 else ''}{'' if WA or B16 else '_nwa'}"
-        f"_rp{RP}{'d' if RDUAL else ''}_pw{PW}{f'_mg{MRG_J}' if MRG_J else ''}"
+        f"_rp{RP}{'d' if RDUAL else ''}_pw{PW}{f'_mg{MRG_J}' if MRG_J else ''}{f'f{MRG8_VER}g{MRG_G}' if MRG8 else ''}"
     )
 
     @fx.struct
@@ -1255,11 +1285,20 @@ def compile_gemm2_8wave_sdma(
         if MRG_J:
             E_lnk: fx.Array[
                 fx.Float8E4M3FN, MRG_J * BLOCK_M * 4, 16
-            ]  # mrg: per tile row the S row of its deferred row j (-1: none), at [j * BLOCK_M + row]
+            ]  # mrg: per tile row the S row of its deferred row j (-1: none), at [j * BLOCK_M + row]; mrg8: its
+            # staging byte offset in S (send_nbytes: none)
             E_fin: fx.Array[
                 fx.Float8E4M3FN, BLOCK_M * 4, 16
             ]  # mrg: the item's final rows (with a member), the count in E_fcnt
             E_fcnt: fx.Array[fx.Float8E4M3FN, 16, 16]  # mrg: final rows per row wave
+        if MRG8:
+            E_lkt: fx.Array[
+                fx.Float8E4M3FN, MRG_J * BLOCK_M * 4, 16
+            ]  # mrg8: byte offset of that row's completion slot + its bit without the column block
+            E_dst: fx.Array[fx.Float8E4M3FN, BLOCK_M * 4, 16]  # mrg8: byte offset of a final row's returned place
+            E_sto: fx.Array[
+                fx.Float8E4M3FN, BLOCK_M * 4, 16
+            ]  # mrg8: a deferred row's staging byte offset in S; -2: a final row; -1: neither
 
     @flyc.kernel(name=kname, known_block_size=[512, 1, 1])
     def kernel(
@@ -1611,7 +1650,9 @@ def compile_gemm2_8wave_sdma(
             if const_expr(MRG_J):
                 db = fx.Int32(rec[3])
                 orow = (inside & (off >= n_ret)).select(
-                    (db >= fx.Int32(0)).select(db + off - n_ret, fx.Int32(OUT_ROW_P2P)),
+                    (db >= fx.Int32(0)).select(
+                        db + (off - n_ret) * fx.Int32(MRG_W), fx.Int32(OUT_ROW_P2P)
+                    ),
                     orow,
                 )
             bad = valid.select(inside.select(fx.Int32(0), fx.Int32(1)), fx.Int32(0))
@@ -2415,7 +2456,30 @@ def compile_gemm2_8wave_sdma(
                 )
                 packed = fx.Int32(global_typed_ptr(stids, T.i32)[sm_idx])
                 weight = fx.Float32(global_typed_ptr(sweights, T.f32)[sm_idx])
-            if const_expr(MRG_J):
+            if const_expr(MRG8):
+                # mrg8: a deferred row (mark 8 + j) that is staged leaves as a bf16 copy only; a final row (mark
+                # 1..J) stays a plain row until its members are known. E_fcnt: the wave's grouped rows
+                mk = packed.shrui(fx.Int32(28))
+                dfr = in_tile & (mk >= fx.Int32(8)) & (orow >= fx.Int32(0))
+                pfin = in_tile & (mk >= fx.Int32(1)) & (mk <= fx.Int32(7))
+                bal = fx.Int64(rocdl.ballot(T.i64, dfr | pfin))
+                if tid < fx.Int32(BLOCK_M):
+                    _st_lds_i32(lds_addr(lds.E_dst), row, orow * fx.Int32(row_bytes))
+                    _st_lds_i32(
+                        lds_addr(lds.E_sto),
+                        row,
+                        dfr.select(
+                            (orow * fx.Int32(row_bytes) + fx.Int32(255))
+                            & fx.Int32(-256),
+                            pfin.select(fx.Int32(-2), fx.Int32(-1)),
+                        ),
+                    )
+                    if lane_id == fx.Int32(0):
+                        _st_lds_i32(
+                            lds_addr(lds.E_fcnt), wave_id, fx.Int32(fx.math.ctpop(bal))
+                        )
+                orow = dfr.select(fx.Int32(-1), orow)
+            elif const_expr(MRG_J):
                 # mrg: a final row's members (link entries: S row or -1), and the wave's count of final rows
                 mk = packed.shrui(fx.Int32(28))
                 n_m = (in_tile & (mk >= fx.Int32(1)) & (mk <= fx.Int32(7))).select(
@@ -2445,7 +2509,7 @@ def compile_gemm2_8wave_sdma(
                 lds_typed_ptr(orow_lds, T.i32)[row] = orow
                 lds_typed_ptr(src_lds, T.i32)[row] = packed
                 lds_typed_ptr(wts_lds, T.f32)[row] = weight
-                if const_expr(MRG_J):
+                if const_expr(MRG_J and not MRG8):
                     for j in range_constexpr(MRG_J):
                         _st_lds_i32(
                             lds_addr(lds.E_lnk), fx.Int32(j * BLOCK_M) + row, m_row[j]
@@ -2456,7 +2520,16 @@ def compile_gemm2_8wave_sdma(
             lds_barrier()
             epi_stamp(1)
             nxt_c = None
-            if const_expr(MRG_J):
+            if const_expr(MRG8):
+                # mrg8: an item with grouped rows claims its next ticket after its wait (``late_m`` 2), else here
+                fcnt = lds_typed_ptr(lds_addr(lds.E_fcnt), T.i32)
+                n_grp = fx.Int32(0)
+                for w in range_constexpr(BLOCK_M // 64):
+                    n_grp = n_grp + fx.Int32(fcnt[fx.Int32(w)])
+                late_m = (n_grp > fx.Int32(0)).select(fx.Int32(2), fx.Int32(1))
+                if const_expr(claim is not None):
+                    nxt_c = next_ticket(late_m, 1)
+            elif const_expr(MRG_J):
                 # mrg: the item's final rows (with a member) listed in E_fin, F of them; an item with
                 # some claims its next ticket after pass B's wait (``late_m`` 2), else here
                 fcnt = lds_typed_ptr(lds_addr(lds.E_fcnt), T.i32)
@@ -2475,9 +2548,9 @@ def compile_gemm2_8wave_sdma(
                 # ``tail``: a late item's next ticket, in flight under the quant and the stores (publish drains it)
                 nxt_c = next_ticket(claim[1], 1)
 
+            # (wave-uniform already; a readfirstlane here copies it to VGPRs outside the item loop, which spill)
             send = create_buffer_resource_from_addr(
-                fx.Int64(rocdl.readfirstlane(T.i64, fx.Int64(send_base).ir_value())),
-                num_records_bytes=send_nbytes,
+                fx.Int64(send_base), num_records_bytes=send_nbytes
             )
             orow_p = lds_typed_ptr(orow_lds, T.i32)
             # copy-out: EPI_RPS rows a store, EPI_ROW_LANES lanes x 16 B a row; the row's first lane stores its e8m0
@@ -2488,6 +2561,13 @@ def compile_gemm2_8wave_sdma(
             def epi_half(h_m):
                 if const_expr(h_m > 0):
                     lds_barrier()
+                epi_quant(h_m)
+                lds_barrier()
+                epi_stamp(2 + 2 * h_m)
+                epi_copy(h_m)
+                epi_stamp(3 + 2 * h_m)
+
+            def epi_quant(h_m):
                 frags = half1 if h_m else half0
                 if const_expr(WA):
                     epi_quant_wa(
@@ -2527,8 +2607,8 @@ def compile_gemm2_8wave_sdma(
                         stg=STG,
                         **(dict(lr=True) if const_expr(G2_EPI_LR) else {}),
                     )
-                lds_barrier()
-                epi_stamp(2 + 2 * h_m)
+
+            def epi_copy(h_m):
                 # Each wave copies EPI_WAVE_ROWS rows of the half, EPI_RPS a store (lanes EPI_ROW_LANES q ..: row q)
                 for it in range_constexpr(EPI_STORES):
                     r = (
@@ -2568,7 +2648,161 @@ def compile_gemm2_8wave_sdma(
                         block_n,
                         send,
                     )
-                epi_stamp(3 + 2 * h_m)
+
+            def pack8(h_m, to_s, to_lds):
+                mrg8_pack(
+                    half1 if h_m else half0,
+                    h_m,
+                    wave_m,
+                    wave_n,
+                    lane_id,
+                    block_n,
+                    mfma_idx,
+                    send,
+                    to_s,
+                    to_lds,
+                )
+
+            def merged8():
+                """mrg8: the epilogue of an item with grouped rows; every latency lies under other work. The deferred
+                rows' bf16 copies first (the final rows' links load meanwhile), quant 0, then MEMBER (it waits for
+                no other item) and the first look at the members' bits, copy-out 0, the wait for the members, their
+                loads, half 1, then the final rows (``mrg8_sum``) and POST."""
+                lk0 = (packed & fx.Int32(0x00FFFFFF)) * fx.Int32(MRG_J)
+                lnk = global_typed_ptr(fx.Int64(out_row) + fx.Int64(PF_LINK * 4), T.i32)
+                n_m = pfin.select(mk, fx.Int32(0))
+                l_row, l_tl = [], []
+                for j in range_constexpr(MRG_J):
+                    li = (fx.Int32(j) < n_m).select(
+                        lk0 + fx.Int32(j), fx.Int32(0)
+                    ) * fx.Int32(2)
+                    l_row.append(fx.Int32(lnk[li]))
+                    l_tl.append(fx.Int32(lnk[li + fx.Int32(1)]))
+                # the first half's own copies: over the main loop's buffers, below the quant's scratch
+                pack8(0, True, True)
+                if const_expr(not half0_only):
+                    pack8(1, True, False)
+                has = [
+                    (fx.Int32(j) < n_m) & (l_row[j] >= fx.Int32(0))
+                    for j in range_constexpr(MRG_J)
+                ]
+                fin = has[0]
+                for j in range_constexpr(1, MRG_J):
+                    fin = fin | has[j]
+                bal = fx.Int64(rocdl.ballot(T.i64, fin))
+                f_pos = fx.Int32(
+                    fx.math.ctpop(
+                        bal & ((fx.Int64(1) << fx.Int64(lane_id)) - fx.Int64(1))
+                    )
+                )
+                if tid < fx.Int32(BLOCK_M):
+                    if lane_id == fx.Int32(0):
+                        _st_lds_i32(
+                            lds_addr(lds.E_fcnt), wave_id, fx.Int32(fx.math.ctpop(bal))
+                        )
+                    for j in range_constexpr(MRG_J):
+                        at = fx.Int32(j * BLOCK_M) + row
+                        _st_lds_i32(
+                            lds_addr(lds.E_lnk),
+                            at,
+                            has[j].select(
+                                (l_row[j] * fx.Int32(row_bytes) + fx.Int32(255))
+                                & fx.Int32(-256),
+                                fx.Int32(send_nbytes),
+                            ),
+                        )
+                        _st_lds_i32(
+                            lds_addr(lds.E_lkt),
+                            at,
+                            l_tl[j] // fx.Int32(chunk_tiles) * fx.Int32(CDONE_STRIDE * 4)
+                            + l_tl[j] % fx.Int32(chunk_tiles) * n_blocks,
+                        )
+                    if fin:
+                        _st_lds_i32(orow_lds, row, fx.Int32(-1))
+                lds_barrier()
+                f_base = fx.Int32(0)
+                n_fin = fx.Int32(0)
+                for w in range_constexpr(BLOCK_M // 64):
+                    c_w = fx.Int32(fcnt[fx.Int32(w)])
+                    f_base = f_base + (fx.Int32(w) < wave_id).select(c_w, fx.Int32(0))
+                    n_fin = n_fin + c_w
+                if fin:
+                    _st_lds_i32(lds_addr(lds.E_fin), f_base + f_pos, row)
+                epi_quant(0)
+                rocdl.s_waitcnt(vmcnt=0)
+                fx.barrier()
+                epi_stamp(2)
+                mrg_bits(row_base, n_valid, block_n, fx.Int32(0))
+                if const_expr(ret_prog_rows):
+                    # the early combine waits for every slot of a token: tell it that no row comes for a deferred one
+                    # (retired before the item's POST, so before the call's last return packet). No method call on a
+                    # closure name inside the dynamic if: FlyDSL would carry it as state
+                    t_d = packed & fx.Int32(0x00FFFFFF)
+                    slot_d = (t_d & fx.Int32(max_tok - 1)) * fx.Int32(topk) + (
+                        packed.shrui(fx.Int32(24)) & fx.Int32(KMASK)
+                    )
+                    if dfr & (block_n == fx.Int32(0)):
+                        comm_ops.store_i32_global_system_monotonic(
+                            fx.Int64(
+                                cco.Window(win).lsa_ptr(
+                                    t_d >> fx.Int32(log2_max_tok), layout.off_inv
+                                )
+                            )
+                            + fx.Int64(slot_d) * fx.Int64(4),
+                            fx.Int32(INV_MERGED),
+                        )
+                need, adr, bit, cur = mrg8_look(n_fin, block_n)
+                epi_copy(0)
+                for j in range_constexpr(MRG_J):
+                    if need[j]:
+                        _spin_bit2_from(adr[j], cur[j], bit[j])
+                lds_barrier()
+                epi_stamp(3)
+                nxt_b = None
+                if const_expr(claim is not None):
+                    nxt_b = next_ticket(late_m, 2)
+                mem, m_rows = mrg8_loads(fx.Int32(0), n_fin, block_n, send)
+                if const_expr(not half0_only):
+                    epi_quant(1)
+                    lds_barrier()
+                    epi_stamp(4)
+                    epi_copy(1)
+                    lds_barrier()  # the stage is read: the second half's own copies go over it
+                    pack8(1, False, True)
+                    epi_stamp(5)
+                lds_barrier()
+                if n_fin > fx.Int32(0):
+                    mrg8_sum(block_n, send, mem, m_rows)
+                    q0 = fx.Int32(MRG_G * MRG_R)
+                    while q0 < n_fin:
+                        mem_q, rows_q = mrg8_loads(q0, n_fin, block_n, send)
+                        mrg8_sum(block_n, send, mem_q, rows_q)
+                        q0 = q0 + fx.Int32(MRG_G * MRG_R)
+                rocdl.s_waitcnt(vmcnt=0)
+                if const_expr(claim is not None):
+                    ticket_to_lds(claim[0], nxt_b, late_m, 2)
+                fx.barrier()
+                epi_stamp(6)
+                mrg_bits(row_base, n_valid, block_n, fx.Int32(1))
+                epi_stamp(7)
+                trace_rows(row_base, n_valid)
+
+            def halves():
+                epi_half(0)
+                if const_expr(
+                    half0_only
+                ):  # ``half_k``: the item has no valid row in its second half
+                    epi_stamp(4)
+                    epi_stamp(5)
+                elif const_expr(PAD_SKIP):
+                    # ``pad_skip``: a tile with no valid row in its second half (n_valid <= 128) skips that half
+                    if n_valid > fx.Int32(LDS_BLOCK_M):
+                        epi_half(1)
+                    else:
+                        epi_stamp(4)
+                        epi_stamp(5)
+                else:
+                    epi_half(1)
 
             def b16_half(h_m):
                 frags = half1 if h_m else half0
@@ -2604,28 +2838,85 @@ def compile_gemm2_8wave_sdma(
                         epi_stamp(5)
                 else:
                     b16_half(1)
-            else:
-                epi_half(0)
-                if const_expr(
-                    half0_only
-                ):  # ``half_k``: the item has no valid row in its second half
-                    epi_stamp(4)
-                    epi_stamp(5)
-                elif const_expr(PAD_SKIP):
-                    # ``pad_skip``: a tile with no valid row in its second half (n_valid <= 128) skips that half
-                    if n_valid > fx.Int32(LDS_BLOCK_M):
-                        epi_half(1)
-                    else:
-                        epi_stamp(4)
-                        epi_stamp(5)
+            elif const_expr(MRG8):
+                if n_grp > fx.Int32(0):
+                    merged8()
                 else:
-                    epi_half(1)
-            if const_expr(MRG_J):
+                    halves()
+                    mrg_publish(
+                        row_base, n_valid, block_n, None, late_m, claim, nxt_c, send
+                    )
+            else:
+                halves()
+            if const_expr(MRG8):
+                pass
+            elif const_expr(MRG_J):
                 mrg_publish(
                     row_base, n_valid, block_n, n_fin, late_m, claim, nxt_c, send
                 )
             else:
                 publish(row_base, n_valid, claim, nxt_c)
+
+        def mrg8_pack(
+            frags,
+            h_m,
+            wave_m,
+            wave_n,
+            lane_id,
+            block_n,
+            mfma_idx,
+            send,
+            to_s,
+            to_lds,
+        ):
+            """mrg8: a half's grouped rows as bf16(f32(acc) * f32(weight)), 16 B a lane and column pair: a deferred row
+            to its staging place in S (``to_s``), a final row to LDS (``to_lds``: row r at r * 2 BLOCK_N of the main
+            loop's buffers). Unit u = (N-half, wave, column pair, lane // 16) of a row block: columns 16 j + 4 (u % 4)
+            + 0..3, j = 0, 1, of its 32-column group u // 4."""
+            wt_p = lds_typed_ptr(lds_addr(lds.E_wts), T.f32)
+            sto_p = lds_typed_ptr(lds_addr(lds.E_sto), T.i32)
+            own_lds = lds_addr(lds.A_lds_cur_0)
+            u_l = wave_n * fx.Int32(2 * N_TILES_B) + lane_id // fx.Int32(16)
+            r_l = wave_m * fx.Int32(N_TILES_A * 16) + lane_id % fx.Int32(16)
+            ws, sts = [], []
+            for ti in range_constexpr(N_TILES_A):
+                row = fx.Int32(h_m * EPI_RH + ti * 16) + r_l
+                ws.append(fx.Float32(wt_p[row]))
+                sts.append(fx.Int32(sto_p[row]))
+            for ti in range_constexpr(N_TILES_A):
+                row = fx.Int32(h_m * EPI_RH + ti * 16) + r_l
+                w, st = ws[ti], sts[ti]
+                pk = []
+                for h_n in range_constexpr(2):
+                    for jp in range_constexpr(N_TILES_B // 2):
+                        v0 = Vec(frags[h_n][mfma_idx(ti, 2 * jp)])
+                        v1 = Vec(frags[h_n][mfma_idx(ti, 2 * jp + 1)])
+                        v8 = Vec.from_elements(
+                            [v[r] * w for v in (v0, v1) for r in range_constexpr(4)],
+                            fx.Float32,
+                        )
+                        pk.append(
+                            (
+                                h_n * (BLOCK_N // 16) + jp * 4,
+                                v8.to(fx.BFloat16).bitcast(fx.Int32),
+                            )
+                        )
+                if const_expr(to_s):
+                    if st >= fx.Int32(0):
+                        s_b = st + block_n * fx.Int32(2 * BLOCK_N) + u_l * fx.Int32(16)
+                        for k in range_constexpr(len(pk)):
+                            buffer_store(
+                                pk[k][1],
+                                send,
+                                s_b + fx.Int32(pk[k][0] * 16),
+                                cache_modifier=SEND_CM,
+                                offset_is_bytes=True,
+                            )
+                if const_expr(to_lds):
+                    if st == fx.Int32(-2):
+                        l_b = row * fx.Int32(2 * BLOCK_N) + u_l * fx.Int32(16)
+                        for k in range_constexpr(len(pk)):
+                            _st_lds_v4(own_lds, l_b + fx.Int32(pk[k][0] * 16), pk[k][1])
 
         def b16_stage(
             frags, h_m, wave_m, wave_n, lane_id, mfma_idx, wts_lds, stage_lds
@@ -2892,21 +3183,24 @@ def compile_gemm2_8wave_sdma(
                         )
 
         def mrg_publish(row_base, n_valid, block_n, n_fin, late_m, claim, nxt_c, send):
-            """mrg: pass A's rows retired: MEMBER bits (POST at once without final rows); then pass B for the
-            final rows (``mrg_pass_b``) and the POST bits."""
+            """mrg: pass A's rows retired: MEMBER bits (POST at once without final rows; ``n_fin`` None: known at build
+            time); then pass B for the final rows (``mrg_pass_b``) and the POST bits."""
             rocdl.s_waitcnt(vmcnt=0)
             if const_expr(claim is not None):
                 ticket_to_lds(claim[0], nxt_c, late_m, 1)
             fx.barrier()
             epi_stamp(6)
-            mrg_bits(row_base, n_valid, block_n, fx.Int32(2) - late_m)
-            if n_fin > fx.Int32(0):
-                nxt_b = mrg_pass_b(n_fin, block_n, send, late_m, claim)
-                rocdl.s_waitcnt(vmcnt=0)
-                if const_expr(claim is not None):
-                    ticket_to_lds(claim[0], nxt_b, late_m, 2)
-                fx.barrier()
+            if const_expr(n_fin is None):
                 mrg_bits(row_base, n_valid, block_n, fx.Int32(1))
+            else:
+                mrg_bits(row_base, n_valid, block_n, fx.Int32(2) - late_m)
+                if n_fin > fx.Int32(0):
+                    nxt_b = mrg_pass_b(n_fin, block_n, send, late_m, claim)
+                    rocdl.s_waitcnt(vmcnt=0)
+                    if const_expr(claim is not None):
+                        ticket_to_lds(claim[0], nxt_b, late_m, 2)
+                    fx.barrier()
+                    mrg_bits(row_base, n_valid, block_n, fx.Int32(1))
             epi_stamp(7)
             trace_rows(row_base, n_valid)
 
@@ -3012,6 +3306,157 @@ def compile_gemm2_8wave_sdma(
                     )
                 q0 = q0 + fx.Int32(MRG_G * MRG_R)
             return nxt_b
+
+        def mrg8_look(n_fin, block_n):
+            """mrg8: thread q < F's members of final row fin[q]: (needed, slot address, bit, a first reading of the
+            slot's MEMBER | POST bits) of each."""
+            tid = opaque_i32(fx.thread_idx.x)
+            ok = tid < n_fin
+            row = fx.Int32(
+                lds_typed_ptr(lds_addr(lds.E_fin), T.i32)[ok.select(tid, fx.Int32(0))]
+            )
+            row = ok.select(row, fx.Int32(0))
+            need, adr, bit, cur = [], [], [], []
+            for j in range_constexpr(MRG_J):
+                at = fx.Int32(j * BLOCK_M) + row
+                nd = ok & (
+                    fx.Int32(lds_typed_ptr(lds_addr(lds.E_lnk), T.i32)[at])
+                    != fx.Int32(send_nbytes)
+                )
+                sl = nd.select(
+                    fx.Int32(lds_typed_ptr(lds_addr(lds.E_lkt), T.i32)[at]), fx.Int32(0)
+                )
+                a_j = fx.Int64(cdone) + fx.Int64(
+                    sl & fx.Int32(-(CDONE_STRIDE * 4))
+                )
+                need.append(nd)
+                adr.append(a_j)
+                bit.append((sl & fx.Int32(CDONE_STRIDE * 4 - 1)) + block_n)
+                cur.append(
+                    fx.Int64(comm_ops.load_i64_global_agent(a_j))
+                    | fx.Int64(comm_ops.load_i64_global_agent(a_j + fx.Int64(8)))
+                )
+            return need, adr, bit, cur
+
+        def mrg8_loads(q0, n_fin, block_n, send):
+            """mrg8: the members of final rows q0 .. q0 + MRG_G MRG_R - 1 from their staging places, 16 B a lane (a wave
+            takes one final row a step, its unit u in lane u); a missing member reads 0. Returns them and each step's
+            tile row (-1: no final row)."""
+            # opaque: a lane-derived address hoisted out of the item loop spills, and a scratch reload waits for every
+            # store in flight (vmcnt)
+            tid = opaque_i32(fx.thread_idx.x)
+            fin_p = lds_typed_ptr(lds_addr(lds.E_fin), T.i32)
+            lnk_p = lds_typed_ptr(lds_addr(lds.E_lnk), T.i32)
+            sub = tid // fx.Int32(MRG_L)
+            col_b = block_n * fx.Int32(2 * BLOCK_N) + (
+                tid % fx.Int32(MRG_L)
+            ) * fx.Int32(16)
+            oks, rows, srs, mem = [], [], [], []
+            for s in range_constexpr(MRG_G):
+                q = q0 + fx.Int32(s * MRG_R) + sub
+                oks.append(q < n_fin)
+                rows.append(fx.Int32(fin_p[oks[s].select(q, fx.Int32(0))]))
+            for s in range_constexpr(MRG_G):
+                rows[s] = oks[s].select(rows[s], fx.Int32(-1))
+                at = oks[s].select(rows[s], fx.Int32(0))
+                for j in range_constexpr(MRG_J):
+                    srs.append(fx.Int32(lnk_p[fx.Int32(j * BLOCK_M) + at]))
+            for s in range_constexpr(MRG_G):
+                for j in range_constexpr(MRG_J):
+                    m_off = oks[s].select(
+                        srs[s * MRG_J + j] + col_b, fx.Int32(send_nbytes)
+                    )
+                    # SEND_CM (past L1 and L2): no acquire follows the member's spin, keep it uncached
+                    mem.append(
+                        Vec(
+                            buffer_load(
+                                send,
+                                m_off.shrui(fx.Int32(2)),
+                                vec_width=4,
+                                dtype=T.i32,
+                                cache_modifier=SEND_CM,
+                            )
+                        )
+                    )
+            return mem, rows
+
+        def mrg8_sum(block_n, send, mem, rows):
+            """mrg8: each of those final rows: f32(own bf16 copy, LDS) + f32(member 0) + ..., in expert order, then its
+            row block's fp8 1x32 values and scales to its returned place (stored here only)."""
+            tid = opaque_i32(fx.thread_idx.x)
+            dst_p = lds_typed_ptr(lds_addr(lds.E_dst), T.i32)
+            own_lds = lds_addr(lds.A_lds_cur_0)
+            c = tid % fx.Int32(MRG_L)
+            col8 = block_n * fx.Int32(BLOCK_N) + c * fx.Int32(8)
+            sc_b = fx.Int32(N) + block_n * fx.Int32(EPI_SC) + c // fx.Int32(4)
+            lead = (c % fx.Int32(4)) == fx.Int32(0)
+            hi = (c % fx.Int32(4)) >= fx.Int32(2)
+            pk_ty = T.vec(2, T.i16)
+            own, bases = [], []
+            for s in range_constexpr(MRG_G):
+                at = (rows[s] >= fx.Int32(0)).select(rows[s], fx.Int32(0))
+                bases.append(fx.Int32(dst_p[at]))
+                own.append(
+                    Vec(
+                        lds_vec_load(
+                            own_lds,
+                            at * fx.Int32(2 * BLOCK_N) + c * fx.Int32(16),
+                            Vec.make_type(4, fx.Int32),
+                            fx.Int32,
+                            align=16,
+                        )
+                    )
+                )
+            for s in range_constexpr(MRG_G):
+                if rows[s] >= fx.Int32(0):
+                    base = bases[s]
+                    acc = own[s].bitcast(fx.BFloat16).to(fx.Float32)
+                    for j in range_constexpr(MRG_J):
+                        acc = acc + mem[s * MRG_J + j].bitcast(fx.BFloat16).to(
+                            fx.Float32
+                        )
+                    am = fabs_f32(acc[0])
+                    for r in range_constexpr(1, 8):
+                        am = am.maximumf(fabs_f32(acc[r]))
+                    am = _dpp_max(_dpp_max(am, 0xB1), 0x4E)  # the group's four lanes
+                    e8m0 = e8m0_of(am)
+                    block_scale = (e8m0 << 23).bitcast(fx.Float32)
+                    dw = []
+                    for h in range_constexpr(2):
+                        p0 = rocdl.cvt_scalef32_pk_fp8_f32(
+                            pk_ty,
+                            _llvm.mlir_undef(pk_ty),
+                            acc[4 * h].ir_value(),
+                            acc[4 * h + 1].ir_value(),
+                            block_scale.ir_value(),
+                            0,
+                        )
+                        p1 = rocdl.cvt_scalef32_pk_fp8_f32(
+                            pk_ty,
+                            p0,
+                            acc[4 * h + 2].ir_value(),
+                            acc[4 * h + 3].ir_value(),
+                            block_scale.ir_value(),
+                            1,
+                        )
+                        dw.append(fx.Vector(p1).bitcast(fx.Int32)[0])
+                    # lane u % 4 has dwords u % 4 and 4 + u % 4 of the group's eight; it stores 2 (u % 4) and the next
+                    a0 = hi.select(_dpp_mov(dw[1], 0x88), _dpp_mov(dw[0], 0x88))
+                    a1 = hi.select(_dpp_mov(dw[1], 0xDD), _dpp_mov(dw[0], 0xDD))
+                    buffer_store(
+                        Vec.from_elements([a0, a1], fx.Int32),
+                        send,
+                        base + col8,
+                        cache_modifier=SEND_CM,
+                        offset_is_bytes=True,
+                    )
+                    buffer_store(
+                        e8m0.to(fx.Int8),
+                        send,
+                        lead.select(base + sc_b, fx.Int32(send_nbytes)),
+                        cache_modifier=SEND_CM,
+                        offset_is_bytes=True,
+                    )
 
         def trace_rows(row_base, n_valid):
             if const_expr(
@@ -3261,7 +3706,36 @@ def compile_gemm2_8wave_sdma(
                         # a rank that passes more tokens than p: its dispatch to p (queue 0) holds the call up, so its
                         # rows for p queue behind it instead of sharing the link from queue 1
                         own_n = pf_peer_vals(fx.Int32(rank))[4]
-                        one_q = (own_n * fx.Int32(16) > cnt_p * fx.Int32(ONE_Q16)).select(fx.Int32(1), fx.Int32(0))
+                        cnt_q = cnt_p
+                        if const_expr(MRG_J):
+                            # the rows merged into others count too (whether a rank merges is known at run time only)
+                            dfr_l = fx.Int32(0)
+                            for c_ in range_constexpr(2 if WIDE else 1):
+                                e_ = lane + fx.Int32(64 * c_)
+                                ok_ = e_ < fx.Int32(experts)
+                                v_ = pf_ld(
+                                    fx.Int32(PF_REC + 2)
+                                    + (ok_.select(e_, fx.Int32(0)) * fx.Int32(npes) + p)
+                                    * fx.Int32(PF_REC_W)
+                                )
+                                dfr_l = dfr_l + ok_.select(
+                                    v_.shrui(fx.Int32(16)), fx.Int32(0)
+                                )
+                            cnt_q = cnt_p + fx.Int32(
+                                rocdl.readfirstlane(
+                                    T.i32,
+                                    fx.Int32(
+                                        rocdl.ds_bpermute(
+                                            T.i32,
+                                            fx.Int32(63 * 4),
+                                            _wave_inclusive_scan_i32(dfr_l, lane),
+                                        )
+                                    ),
+                                )
+                            )
+                        one_q = (
+                            own_n * fx.Int32(16) > cnt_q * fx.Int32(ONE_Q16)
+                        ).select(fx.Int32(1), fx.Int32(0))
                     kp = (cnt_p >= fx.Int32(RP)).select(fx.Int32(RP), fx.Int32(1))
                     nb_p = fx.Int64(kp) * fx.Int64(lay.row_bytes)
                     if const_expr(PW):
