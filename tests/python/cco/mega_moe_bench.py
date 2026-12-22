@@ -38,7 +38,8 @@ every T (eager + a graph replay with fresh inputs), plus one uneven call (one ra
 A ``MegaMoeOp`` call on the small path, and an aiter arm's call on its small-input route, is checked against
 ``bf16y`` (BF16 expert rows, per-row 2 %), or in a call where a rank sends FP8 rows (the kernel's rule;
 ``fp8_ranks`` in the record) also ``mixy`` (those ranks' rows MX fp8, the others BF16; per row 2 % plus twice the
-row's own FP8 rounding, and no farther than bf16y: ``check``), a big-path call against ``fp8y`` (8 %; with BF16
+row's own FP8 rounding, and no farther than bf16y: ``check``), a big-path call against ``fp8y`` (8 %; where the op
+merges FP8 rows, with the merged rows the output has; with BF16
 rows, ``comb_rows="bf16"``: ``bf16y`` at 2 %), aiter's other routes against ``fp8y`` / ``y32``; every check also
 needs relL2 <= 2 %, and the closest reference passed decides. ``--rounds 0`` skips timing.
 
@@ -65,6 +66,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from mega_moe_op_worker import merge_marks, with_merges
 from mori.cco import Communicator, UniqueId
 from mori.ops.mega_moe import MegaMoeOp, preshuffle_weights
 
@@ -398,13 +400,15 @@ class Model:
             return obj(x)
         return obj(x, pre=pre, act="fused").dense()
 
-    def reference(self, x, ids, wts, act, limit, alpha, fp8_from=None):
+    def reference(self, x, ids, wts, act, limit, alpha, fp8_from=None, most=0):
         """This rank's output for its own (x, ids, wts) (fp32): {"fp8y": the big path's three MX fp8 rounding
         points (input, activation, each weighted expert row), "y32": the same without the expert-row
         rounding (a combine that carries bf16 / fp32 rows, e.g. aiter's), "bf16y": the expert rows
         rounded to bf16 (aiter's and the small path's BF16 rows)}; with ``fp8_from`` ({sender rank: its
         bf16_head_tokens}) also "mixy": a small-path call's own mix, the rows those ranks' experts send to
-        tokens from their head on rounded to MX fp8, every other row to bf16."""
+        tokens from their head on rounded to MX fp8, every other row to bf16. With ``most`` (the rows a merged fp8 row
+        takes at most) also "moves" ``[world, T, hidden]``: what each rank's merges change of fp8y.
+        """
         inter = self.net["inter"]
         T = x.shape[0]
         out = torch.zeros((T, self.net["hidden"]), device="cuda")
@@ -416,6 +420,11 @@ class Model:
             refs["mixy"] = outm
         if T == 0:
             return refs
+        if most:
+            alone, above = merge_marks(ids, self.epr, self.rank)
+            joins = ~alone & (above <= most)
+            total = torch.zeros((self.world, *out.shape), device="cuda")
+            each = torch.zeros_like(total)
         xq = mx_fp8(x.float())
         for e in torch.unique(ids[ids >= 0]).tolist():
             t, k = (ids == e).nonzero(as_tuple=True)
@@ -431,6 +440,10 @@ class Model:
                 )
             )
             y = (a @ self.w2d[e].float().T) * wts[t, k, None]
+            if most:
+                j, d = joins[t, k], e // self.epr
+                total[d].index_add_(0, t[j], y[j].bfloat16().float())
+                each[d].index_add_(0, t[j], mx_fp8(y[j]))
             out.index_add_(0, t, mx_fp8(y))
             out32.index_add_(0, t, y)
             outb.index_add_(0, t, y.bfloat16().float())
@@ -440,6 +453,11 @@ class Model:
                 if head is not None:
                     ym = torch.where((t >= head)[:, None], mx_fp8(y), ym)
                 outm.index_add_(0, t, ym)
+        if most:
+            # a token with one row of a rank has nothing to merge there
+            d = torch.arange(self.world, device="cuda")[:, None, None]
+            n = (joins & (ids // self.epr == d)).sum(-1, keepdim=True)
+            refs["moves"] = torch.where(n > 1, mx_fp8(total) - each, 0.0)
         return refs
 
 
@@ -710,8 +728,26 @@ def check_refs(arm, fp8_ranks=None) -> dict:
     return {"bf16y": SMALL_ROW_TOL, **({"mixy": SMALL_ROW_TOL} if fp8_ranks else {})}
 
 
+def fp8_merges(arm) -> int:
+    """The rows a merged fp8 row of the arm's big path takes at most; 0: it merges none."""
+    mg = getattr(arm.op, "_mg", None) if arm.kind == "mega" else None
+    return mg[0] if mg and arm.op.comb_rows == "fp8" else 0
+
+
+def add_shared(refs, sr) -> dict:
+    """``refs`` plus the shared expert's bf16 rows ``sr``: bf16(f32(bf16(routed)) + f32(shared)), the framework's add."""
+    return {
+        k: v if k == "moves" else (v.bfloat16().float() + sr).bfloat16().float()
+        for k, v in refs.items()
+    }
+
+
 def check_all(out, refs, tols) -> dict:
-    """{reference: check()} for each reference of ``tols``; mixy is checked with bf16y as its base (collective)."""
+    """{reference: check()} for each reference of ``tols``; mixy is checked with bf16y as its base (collective), fp8y
+    with the merged rows ``out`` has (``moves``)."""
+    refs = dict(refs)
+    if "fp8y" in tols and "moves" in refs:
+        refs["fp8y"] = with_merges(out, refs["fp8y"], refs["moves"])
     return {
         n: check(out, refs[n], t, refs["bf16y"] if n == "mixy" else None)
         for n, t in tols.items()
@@ -1522,14 +1558,10 @@ def main():
                     )
                 fp8r = small_fp8_ranks(arm, mt, ids, T)
                 small = fp8r is not None
-                refs = model.reference(x, ids, w, act, lim, alpha, fp8r)
+                most = 0 if small else fp8_merges(arm)
+                refs = model.reference(x, ids, w, act, lim, alpha, fp8r, most)
                 if arm.shared and T > 0:
-                    # out = bf16(f32(bf16(routed)) + f32(shared_bf16)), the framework's routed + shared add
-                    sr = model.shared_ref(x)
-                    refs = {
-                        k: (v.bfloat16().float() + sr).bfloat16().float()
-                        for k, v in refs.items()
-                    }
+                    refs = add_shared(refs, model.shared_ref(x))
                 if args.diag and T > 0:
                     ((px, pw, pids),) = make_inputs(
                         net, T, args.routing, rank, salt + (1 if graph else 0)
@@ -1644,13 +1676,10 @@ def main():
                     fp8r = small_fp8_ranks(arm, mt, ids, ts[rank])
                     tols = check_refs(arm, fp8r)
                     names = list(tols)
-                    refs = model.reference(x, ids, w, act, lim, alpha, fp8r)
+                    most = 0 if fp8r is not None else fp8_merges(arm)
+                    refs = model.reference(x, ids, w, act, lim, alpha, fp8r, most)
                     if arm.shared and x.shape[0] > 0:
-                        sr = model.shared_ref(x)
-                        refs = {
-                            k: (v.bfloat16().float() + sr).bfloat16().float()
-                            for k, v in refs.items()
-                        }
+                        refs = add_shared(refs, model.shared_ref(x))
                     rs = check_all(out, refs, tols)
                     gat = [None] * world
                     dist.all_gather_object(

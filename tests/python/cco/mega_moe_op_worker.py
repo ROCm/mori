@@ -37,10 +37,13 @@ or stale expert row moves its token by about ``1 / sqrt(topk)``.
 call against the BF16-row reference. ``--case fp8rows`` sends such calls on purpose and checks them against the
 mix only (``--seed``: other weights and inputs).
 Where the small path is off (an unsupported node) they print a skip.
-``--net k3`` (Kimi K3's routed experts, 112 a rank on 8 ranks) with ``--case edges``: more experts than a
-workgroup's threads and the combine at its slot limit.
+``--net k3`` (Kimi K3's routed experts, 112 a rank on 8 ranks) with ``--case all`` and BF16 rows also runs the
+combine at its slot limit (``case_edges``) and calls of two passes. ``--case keys``: whether ``warmup()`` makes every
+build a call can choose, on every layout with schedule tables, without a launch.
 An op with BF16 combine rows (``comb_rows="bf16"``, the default) is checked against the BF16-row reference on
-the big path too, at ``B16_ROW_TOL`` a row (``ROW_TOL`` on ``MAX_TOKENS_NET``) and relL2 ``B16_L2_TOL``.
+the big path too, at ``B16_ROW_TOL`` a row (``ROW_TOL`` on ``MAX_TOKENS_NET``) and relL2 ``B16_L2_TOL``. Merged BF16 rows
+move an output by less than that: ``case_merged`` checks their rule bit for bit. Merged FP8 rows move it by about the
+row's own rounding, so the FP8-row reference takes them in where the output has them (``with_merges``).
 
 Prints one ``RESULT_JSON`` line per case from rank 0 with every rank's verdict.
 """
@@ -58,6 +61,7 @@ import torch.nn.functional as F
 
 from mori.cco import Communicator, UniqueId
 from mori.ops.mega_moe import MegaMoeOp, MegaMoeWeights, preshuffle_weights
+from mori.ops.mega_moe import op as op_mod
 from mori.tensor_utils import from_gpu_ptr
 
 #: DeepSeek V4.1 Flash's MoE layer, with fewer experts to keep the reference small.
@@ -73,6 +77,8 @@ NET = dict(
 #: DeepSeek V4.1 Flash's MoE layer with its 384 experts (``--net v4flash``): 96 experts a rank on 4 ranks (the
 #: big path's two-chunk tables, the small path's EP4 layout), 48 on 8 ranks (the small path's EP8 layout).
 NET_V4FLASH = dict(NET, experts=384)
+#: DeepSeek V4 Pro (``--net v4pro``)
+NET_V4PRO = dict(NET, hidden=7168, inter=3072, experts=384)
 #: MiniMax M3 at EP8 (``--net m3``): the small path's shape.
 NET_M3 = dict(
     hidden=6144,
@@ -93,7 +99,8 @@ NET_K3 = dict(
     act="situv2",
     situ_betas=(4.0, 25.0),
 )
-
+#: ``--net``
+NETS = dict(flash=dict(NET), v4flash=NET_V4FLASH, v4pro=NET_V4PRO, m3=NET_M3, k3=NET_K3)
 
 #: ``--comb-rows``: the ops' ``comb_rows=`` (empty: the op's default)
 COMB_ROWS = {}
@@ -122,6 +129,8 @@ L2_TOL = 0.02
 #: ``MAX_TOKENS_NET``, whose top-1 rows over 256 activations are noisier) and relL2.
 B16_ROW_TOL = 0.03
 B16_L2_TOL = 0.01
+#: relL2 limit of a big-path call with FP8 rows against the FP8-row reference
+FP8_L2_TOL = 0.02
 #: Spans both GEMM1 tile heights (64 rows up to 1024 tokens, 128 above), one token,
 #: a count that is not a multiple of anything, and a return to a count seen before.
 M_PLAN = (1024, 1, 4096, 777, 128, 1024)
@@ -139,10 +148,16 @@ UNEVEN = (256, 1, 0, 17, 3, 0, 128, 5)
 #: an uneven big-path call whose ranks fall on both sides of the per-call build thresholds (GEMM1 tile height,
 #: single-workgroup layout, GEMM2 item, streamed weights): rank r runs SPREAD[r]
 SPREAD = (2048, 700, 300, 0, 4096, 17, 1024, 129)
-#: ``--case edges``: at most 64 tokens (the one-block prepare) on every rank but one, which has EDGE_BIG
-EDGE_SOLO, EDGE_BIG = (64, 17, 1, 0, 33, 64, 5, 48), 1024
-#: ``--case edges``: the largest pass and just below it (at top-16: 128 inv slots a combine block, and fewer)
+#: ``case_edges``: calls without the plan (at most 256 tokens) on every rank but one, which has EDGE_BIG
+EDGE_SMALL, EDGE_BIG = (64, 17, 1, 0, 256, 64, 5, 48), 1024
+#: ``case_edges``: the largest pass and just below it (at top-16: 128 inv slots a combine block, and fewer)
 EDGE_FULL = (4096, 4095, 4096, 0, 3585, 4096, 512, 4033)
+#: ``--case keys``: the layouts with schedule tables, by ranks, and the instances ``(m_max, small)``: without and with
+#: the small path, 16384 above one pass on some layouts
+KEY_NETS = {8: ("v4flash", "v4pro", "m3", "k3"), 4: ("v4flash", "v4pro", "m3")}
+KEY_INSTANCES = ((16384, None), (16384, 512), (8192, 512), (2048, None))
+#: ``case_merged`` with fp8 rows: every rank merges in this call, none in an even one
+MERGED_FP8 = (8192, 4096, 2048, 0)
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
@@ -186,6 +201,28 @@ def mx_fp8(x: torch.Tensor) -> torch.Tensor:
     return ((g / s).to(torch.float8_e4m3fn).float() * s).reshape(shape)
 
 
+def merge_marks(ids, epr, own):
+    """``[T, K]`` of a merging call (README, Numerics): the slots that go alone (no expert, one of the token's rank
+    ``own``, a token with a repeated id), and how many of the token's experts on the slot's rank have a higher id.
+    """
+    d = torch.where(ids >= 0, ids // epr, -1)
+    a, b = ids[:, :, None], ids[:, None, :]
+    above = ((d[:, :, None] == d[:, None, :]) & (b > a)).sum(-1)
+    repeated = (((a == b) & (a >= 0)).sum(-1) > 1).any(1, keepdim=True)
+    return (ids < 0) | (d == own) | repeated, above
+
+
+def with_merges(out, ref, moves):
+    """``ref`` (each expert row rounded by itself) with the merged rows ``out`` has: ``moves[d]`` is what rank ``d``'s
+    merges change of it. A rank decides on the device whether it merges, so per token and rank the closer one counts.
+    """
+    err, res = out.float() - ref, ref
+    for m in moves:
+        merged = 2 * (err * m).sum(1) > m.square().sum(1)
+        res = res + torch.where(merged[:, None], m, 0.0)
+    return res
+
+
 # --- operands and reference ------------------------------------------------------------
 
 
@@ -204,7 +241,7 @@ class Model:
         self.rank, self.world, self.epr = rank, world, E // world
         g = torch.Generator(device="cuda").manual_seed(seed + 1000 + rank)
         q1, s1, q2, s2 = [], [], [], []
-        self.w1, self.w2 = [], []
+        self.w1, self.w2, self.refs = [], [], {}
         for _ in range(self.epr):
             w1 = torch.randn((2 * inter, H), device="cuda", generator=g) * H**-0.25
             w2 = torch.randn((H, inter), device="cuda", generator=g) * inter**-0.25
@@ -220,7 +257,8 @@ class Model:
     def inputs(self, src, tokens, salt, kind="uniform"):
         """Rank ``src``'s ``(x, topk_ids, topk_weights)`` for ``salt``; any rank can rebuild them.
         ``kind``: ``uniform``; ``hot``: every route on rank 0's experts; ``minus1``: 30 % of the
-        slots and every 7th token's whole row are ``-1`` (no expert); ``zipf``: zipf(1.0) over the
+        slots and every 7th token's whole row are ``-1`` (no expert); ``repeat``: every third token's
+        last slot has its first one's expert again; ``zipf``: zipf(1.0) over the
         experts (topk distinct), the hot order a fixed shuffle rotated by ``salt``."""
         H, E, K = NET["hidden"], NET["experts"], NET["topk"]
         g = torch.Generator(device="cuda").manual_seed(7919 * salt + src)
@@ -240,6 +278,8 @@ class Model:
             drop = torch.rand((tokens, K), device="cuda", generator=g) < 0.3
             drop[::7] = True
             ids = torch.where(drop, torch.full_like(ids, -1), ids)
+        elif kind == "repeat":
+            ids[::3, -1] = ids[::3, 0]
         return x, ids, w.softmax(-1)
 
     def reference(self, tokens, salt, kind="uniform", rows="fp8", fp8_from=None):
@@ -248,39 +288,82 @@ class Model:
         small path's BF16 rows); with ``fp8_from`` ({rank: its bf16_head_tokens}) the rows of those ranks'
         experts to tokens from the head on are MX fp8 (a small-path call with FP8 rows).
         """
+        return self._reference(tokens, salt, kind, rows, fp8_from)[0]
+
+    def merged_reference(self, out, tokens, salt, kind, most):
+        """The ``fp8`` reference with the merged rows ``out`` has (:func:`with_merges`): a final row and the ``most`` at
+        most below it leave as ``fp8`` of the sum of their bf16 rows."""
+        return with_merges(out, *self._reference(tokens, salt, kind, "fp8", None, most))
+
+    def _reference(self, tokens, salt, kind, rows, fp8_from, most=0):
+        """The reference and, with ``most``, ``[world, T, hidden]``: what each rank's merges change of it."""
+        key = (tuple(tokens), salt, kind, rows, repr(fp8_from), most)
+        if key not in self.refs:
+            self.refs[key] = self._compute(tokens, salt, kind, rows, fp8_from, most)
+        return self.refs[key]
+
+    def _compute(self, tokens, salt, kind, rows, fp8_from, most):
         inter, lim = NET["inter"], NET["swiglu_limit"]
-        tmax = max(max(tokens), 1)
-        out = torch.zeros((self.world, tmax, NET["hidden"]), device="cuda")
-        for src in range(self.world):
-            x, ids, wts = self.inputs(src, tokens[src], salt, kind)
-            xq = mx_fp8(x.float())
-            for le in range(self.epr):
-                t, k = (ids == self.rank * self.epr + le).nonzero(as_tuple=True)
-                if t.numel() == 0:
-                    continue
-                h = xq[t] @ self.w1[le].float().T
-                gate, up = h[:, :inter], h[:, inter:]
-                if lim:
-                    gate, up = gate.clamp(max=lim), up.clamp(-lim, lim)
-                if NET["act"] == "situv2":
-                    b, lb = NET["situ_betas"]
-                    act = b * torch.tanh(gate / b) * torch.sigmoid(gate)
-                    act = mx_fp8(act * lb * torch.tanh(up / lb))
-                elif NET["act"] == "swigluoai":
-                    act = mx_fp8(
-                        gate * torch.sigmoid(NET["swiglu_alpha"] * gate) * (up + 1.0)
-                    )
-                else:
-                    act = mx_fp8(F.silu(gate) * up)
-                y = (act @ self.w2[le].float().T) * wts[t, k, None]
-                if rows == "fp8":
-                    y = mx_fp8(y)
-                elif fp8_from and self.rank in fp8_from:
-                    y = torch.where((t >= fp8_from[self.rank])[:, None], mx_fp8(y), y)
-                out[src].index_add_(0, t, y)
+        first = [sum(tokens[:r]) for r in range(self.world + 1)]
+        ins = [self.inputs(src, t, salt, kind) for src, t in enumerate(tokens)]
+        xq = torch.cat([mx_fp8(x.float()) for x, _, _ in ins])
+        ids, wts = (torch.cat([i[j] for i in ins]) for j in (1, 2))
+        head = (fp8_from or {}).get(self.rank)
+        if head is not None:  # the rows whose expert row is MX fp8
+            in_fp8 = torch.cat([torch.arange(t, device="cuda") >= head for t in tokens])
+        # my experts' routes, by expert
+        t, k = ((ids >= 0) & (ids // self.epr == self.rank)).nonzero(as_tuple=True)
+        le = ids[t, k].long() - self.rank * self.epr
+        order, sizes = le.argsort(stable=True), le.bincount(minlength=self.epr).tolist()
+        out = torch.zeros((first[-1], NET["hidden"]), device="cuda")
+        if most:
+            src = [torch.full((n, 1), r, device="cuda") for r, n in enumerate(tokens)]
+            alone, above = merge_marks(ids, self.epr, torch.cat(src))
+            joins = ~alone & (above <= most)
+            total, each = torch.zeros_like(out), torch.zeros_like(out)
+        for w1, w2, t, k in zip(
+            self.w1, self.w2, t[order].split(sizes), k[order].split(sizes)
+        ):
+            if t.numel() == 0:
+                continue
+            h = xq[t] @ w1.float().T
+            gate, up = h[:, :inter], h[:, inter:]
+            if lim:
+                gate, up = gate.clamp(max=lim), up.clamp(-lim, lim)
+            if NET["act"] == "situv2":
+                b, lb = NET["situ_betas"]
+                act = b * torch.tanh(gate / b) * torch.sigmoid(gate)
+                act = mx_fp8(act * lb * torch.tanh(up / lb))
+            elif NET["act"] == "swigluoai":
+                act = mx_fp8(
+                    gate * torch.sigmoid(NET["swiglu_alpha"] * gate) * (up + 1.0)
+                )
+            else:
+                act = mx_fp8(F.silu(gate) * up)
+            y = (act @ w2.float().T) * wts[t, k, None]
+            if most:
+                j = joins[t, k]
+                total.index_add_(0, t[j], y[j].bfloat16().float())
+                each.index_add_(0, t[j], mx_fp8(y[j]))
+            if rows == "fp8":
+                y = mx_fp8(y)
+            elif head is not None:
+                y = torch.where(in_fp8[t][:, None], mx_fp8(y), y)
+            out.index_add_(0, t, y)
+        mine, n = slice(first[self.rank], first[self.rank + 1]), tokens[self.rank]
         host = out.cpu()
-        dist.all_reduce(host)
-        return host[self.rank, : tokens[self.rank]].cuda()
+        if host.numel():
+            dist.all_reduce(host)
+        moves = None
+        if most:
+            # a token with one row here has nothing to merge
+            here = (joins & (ids // self.epr == self.rank)).sum(1, keepdim=True)
+            send = torch.where(here > 1, mx_fp8(total) - each, 0.0).cpu()
+            moves = torch.empty((self.world * n, send.shape[1]))
+            if send.numel():
+                dist.all_to_all_single(moves, send, [n] * self.world, list(tokens))
+            moves = moves.view(self.world, n, send.shape[1]).cuda()
+        return host[mine].cuda(), moves
 
 
 def check(out, ref, tol=ROW_TOL, bf16_ref=None, l2=None):
@@ -377,7 +460,11 @@ def _verify(op, model, out, tokens, salt, kind="uniform", max_tokens=None):
     b16 = getattr(op, "comb_rows", "fp8") == "bf16"
     if not _is_small(op, max_tokens):
         if not b16:
-            return check(out, model.reference(tokens, salt, kind, rows="fp8"), ROW_TOL)
+            if op._mg is None:
+                ref = model.reference(tokens, salt, kind)
+            else:
+                ref = model.merged_reference(out, tokens, salt, kind, op._mg[0])
+            return check(out, ref, ROW_TOL, l2=FP8_L2_TOL)
         top = all(NET[k] == v for k, v in MAX_TOKENS_NET.items())
         tol = ROW_TOL if top else B16_ROW_TOL
         return check(
@@ -439,24 +526,35 @@ def case_correct(op, model, world, plan=M_PLAN, graph_ts=(1000,)):
     return {"ok": ok, "checks": checks}
 
 
+def _hints(tokens):
+    """The ``max_tokens`` a call is made with, in turn: none, and the largest count if the ranks' differ."""
+    return (None,) if len(set(tokens)) == 1 else (None, max(tokens))
+
+
 def case_skew(op, model, world, tokens=None):
     """Back-to-back calls with no host sync between them, a different token count on
-    every rank, and a different rank late by ~10 ms on each call."""
+    every rank, each input without and with ``max_tokens``, and a different rank late by ~10 ms on each call.
+    """
     tokens = tokens or [max(1, 2048 - 211 * r) for r in range(world)]
-    calls = 4
-    ins = [
-        model.inputs(model.rank, tokens[model.rank], salt=200 + j) for j in range(calls)
-    ]
+    ins = [model.inputs(model.rank, tokens[model.rank], salt=200 + j) for j in range(4)]
+    plan = [(j, mt) for j in range(len(ins)) for mt in _hints(tokens)]
     torch.cuda.synchronize()
     dist.barrier()
     outs = []
-    for j, (x, ids, wts) in enumerate(ins):
-        if j % world == model.rank:
+    for i, (j, mt) in enumerate(plan):
+        x, ids, wts = ins[j]
+        if i % world == model.rank:
             torch.cuda._sleep(20_000_000)
-        outs.append(op(x, wts, ids).clone())
+        outs.append(op(x, wts, ids, max_tokens=mt).clone())
     torch.cuda.synchronize()
-    res = [_verify(op, model, o, tokens, 200 + j) for j, o in enumerate(outs)]
-    return {"ok": all(r[0] for r in res), "checks": [r[1:] for r in res]}
+    res = [
+        _verify(op, model, o, tokens, 200 + j, max_tokens=mt)
+        for o, (j, mt) in zip(outs, plan)
+    ]
+    return {
+        "ok": all(r[0] for r in res),
+        "checks": [[mt, *r[1:]] for r, (_, mt) in zip(res, plan)],
+    }
 
 
 def case_uneven(op, model, world, calls=3):
@@ -489,15 +587,16 @@ def _all_ok(ok) -> bool:
 
 def case_edges(op, model, world):
     """``need``: one rank at ``EDGE_BIG`` tokens (it starts an expert once ``need`` chunks of each source have
-    landed), the others at ``EDGE_SOLO`` (one workgroup writes ``need``, a thread an expert). The words, zeroed
-    before the call, must hold the source's whole run for every expert. ``stale``: the same call after one of
-    ``m_max`` tokens on every rank, whose larger words would keep a rank with a stale one waiting for good, so only
-    if ``need`` passed. ``full``: back-to-back calls at ``EDGE_FULL``."""
+    landed), the others at ``EDGE_SMALL``, where a rank sorts nothing: its last workgroup writes every expert the
+    chunks of the whole run, 64 experts a round. The words, zeroed before the call, must hold that. ``stale``: the
+    same call after one of ``m_max`` tokens on every rank, whose larger words would keep a rank with a stale one
+    waiting for good, so only if ``need`` passed. ``full``: back-to-back calls at ``EDGE_FULL``.
+    """
     a, rank, checks, ok = op.prep.arena, model.rank, [], True
     shape = (a.npes, a.experts_per_rank)
     words = from_gpu_ptr(op.prep.mem.ptr + a.off_need, shape, torch.int32)
     for salt, big in ((900, world // 2), (901, world - 1)):
-        ts = [EDGE_SOLO[r % len(EDGE_SOLO)] for r in range(world)]
+        ts = [EDGE_SMALL[r % len(EDGE_SMALL)] for r in range(world)]
         ts[big] = EDGE_BIG
         x, ids, wts = model.inputs(rank, ts[rank], salt)
         words.zero_()
@@ -530,20 +629,21 @@ def case_edges(op, model, world):
 
 def case_routes(op, model, world, routes=None):
     """Every route on rank 0's experts (rank 0 receives every row: P2P fallback rows), ``-1`` ids,
-    and the last rank with no tokens (``routes``: (kind, tokens per rank) pairs)."""
+    and the last rank with no tokens, also with ``max_tokens`` (``routes``: (kind, tokens per rank) pairs).
+    """
     routes = routes or (
         ("hot", [2048] * world),
         ("minus1", [1024] * world),
         ("uniform", [1024] * (world - 1) + [0]),
     )
     checks, ok = [], True
-    for kind, tokens in routes:
-        salt = 300 + len(checks)
-        x, ids, wts = model.inputs(model.rank, tokens[model.rank], salt, kind)
-        out = op(x, wts, ids).clone()
-        r = _verify(op, model, out, tokens, salt, kind)
-        checks.append([kind, tokens[model.rank], *r[1:]])
-        ok &= r[0]
+    for i, (kind, tokens) in enumerate(routes):
+        x, ids, wts = model.inputs(model.rank, tokens[model.rank], 300 + i, kind)
+        for mt in _hints(tokens):
+            out = op(x, wts, ids, max_tokens=mt).clone()
+            r = _verify(op, model, out, tokens, 300 + i, kind, max_tokens=mt)
+            checks.append([kind, tokens[model.rank], mt, *r[1:]])
+            ok &= r[0]
     return {"ok": ok, "checks": checks}
 
 
@@ -581,57 +681,50 @@ def case_fp8_rows(op, model, world, seed=0):
     return {"ok": ok, "checks": checks}
 
 
-def case_layers(comm, model, model_b, world, m_max, m=1024, canary=0):
-    """One instance with no bound weights serving two layers (``expert_weights=`` per call), the
+def case_layers(op, model, model_b, world, m=1024, canary=0):
+    """An instance with no bound weights serving two layers (``expert_weights=`` per call), the
     second into a caller-owned ``out=``, then layer A again. ``canary`` > 0: ``out=`` is the
     head of a NaN buffer ``canary`` rows longer, whose tail must stay NaN."""
     checks, ok = [], True
-    with MegaMoeOp(
-        comm, experts=NET["experts"], topk=NET["topk"], hidden=NET["hidden"], inter=NET["inter"],
-        m_max=m_max, swiglu_limit=NET["swiglu_limit"], **_op_kw(),
-    ) as op:  # fmt: skip
-        if canary:
-            full = torch.full(
-                (m + canary, NET["hidden"]),
-                float("nan"),
-                dtype=torch.bfloat16,
-                device="cuda",
-            )
-            buf = full[:m]
-        else:
-            buf = torch.empty((m, NET["hidden"]), dtype=torch.bfloat16, device="cuda")
-        for name, mdl, use_out in (
-            ("A", model, False),
-            ("B", model_b, True),
-            ("A2", model, False),
-        ):
-            x, ids, wts = mdl.inputs(mdl.rank, m, salt=400)
-            out = op(
-                x, wts, ids, expert_weights=mdl.packed, out=buf if use_out else None
-            ).clone()
-            r = _verify(op, mdl, out, [m] * world, 400)
-            checks.append([name, *r[1:]])
-            ok &= r[0]
-        ok &= (
-            op(x, wts, ids, expert_weights=model.packed, out=buf).data_ptr()
-            == buf.data_ptr()
+    if canary:
+        full = torch.full(
+            (m + canary, NET["hidden"]),
+            float("nan"),
+            dtype=torch.bfloat16,
+            device="cuda",
         )
-        torch.cuda.synchronize()
-        if canary:
-            tail = bool(torch.isnan(full[m:]).all())
-            checks.append(["canary", tail])
-            ok &= tail
-        comm.barrier()
+        buf = full[:m]
+    else:
+        buf = torch.empty((m, NET["hidden"]), dtype=torch.bfloat16, device="cuda")
+    for name, mdl, use_out in (
+        ("A", model, False),
+        ("B", model_b, True),
+        ("A2", model, False),
+    ):
+        x, ids, wts = mdl.inputs(mdl.rank, m, salt=400)
+        out = op(
+            x, wts, ids, expert_weights=mdl.packed, out=buf if use_out else None
+        ).clone()
+        r = _verify(op, mdl, out, [m] * world, 400)
+        checks.append([name, *r[1:]])
+        ok &= r[0]
+    ok &= (
+        op(x, wts, ids, expert_weights=model.packed, out=buf).data_ptr()
+        == buf.data_ptr()
+    )
+    torch.cuda.synchronize()
+    if canary:
+        tail = bool(torch.isnan(full[m:]).all())
+        checks.append(["canary", tail])
+        ok &= tail
+    op.comm.barrier()
     return {"ok": ok, "checks": checks}
 
 
 def case_p2p(comm, model, world, m_max):
     """A return send buffer too small for every row (``send_slack=0.25``): the rows past it take
     the P2P fallback (CU stores into the token owner's ``comb_inp``)."""
-    with MegaMoeOp(
-        comm, experts=NET["experts"], topk=NET["topk"], hidden=NET["hidden"], inter=NET["inter"],
-        m_max=m_max, expert_weights=model.packed, swiglu_limit=NET["swiglu_limit"], send_slack=0.25, **_op_kw(),
-    ) as op:  # fmt: skip
+    with _make(comm, m_max, expert_weights=model.packed, send_slack=0.25) as op:
         m = m_max
         x, ids, wts = model.inputs(model.rank, m, salt=500)
         out = op(x, wts, ids).clone()
@@ -652,7 +745,7 @@ def case_big(op, model, world):
     checks, ok = [], True
     for i, m in enumerate((8192, 5000)):
         x, ids, wts = model.inputs(model.rank, m, salt=600 + i)
-        out = op(x, wts, ids).clone()
+        out = op(x, wts, ids, expert_weights=model.packed).clone()
         r = _verify(op, model, out, [m] * world, salt=600 + i)
         checks.append([m, *r[1:]])
         ok &= r[0]
@@ -695,6 +788,159 @@ def case_passes(op, model, world):
     checks.append(["graph", m, *r[1:]])
     ok &= r[0]
     return {"ok": ok, "checks": checks}
+
+
+def _make(comm, m_max, **kw):
+    """An op of the ``--net`` with ``kw`` on top."""
+    return MegaMoeOp(
+        comm, experts=NET["experts"], topk=NET["topk"], hidden=NET["hidden"], inter=NET["inter"],
+        m_max=m_max, swiglu_limit=NET["swiglu_limit"], **{**_op_kw(), **kw},
+    )  # fmt: skip
+
+
+def _merge(rows, ids, epr, rank, most):
+    """The output of a merging call from its bf16 rows ``[T, K, H]``: per token and other rank the highest expert's row
+    is ``bf16`` of the f32 sum with the rows of the next lower ones (at most ``most``, from the lowest), and the
+    rows left are summed in f32 in slot order."""
+    alone, above = merge_marks(ids, epr, rank)
+    d, t = ids // epr, torch.arange(len(ids), device=ids.device)
+    out = torch.zeros_like(rows[:, 0], dtype=torch.float32)
+    for k in range(ids.shape[1]):
+        r, top = rows[:, k].float(), ~alone[:, k] & (above[:, k] == 0)
+        for j in range(most, 0, -1):
+            m = top[:, None] & (d == d[:, k : k + 1]) & (above == j)
+            r = torch.where(
+                m.any(1)[:, None], r + rows[t, m.int().argmax(1)].float(), r
+            )
+        r = torch.where(top[:, None], r.bfloat16().float(), r)
+        left = alone[:, k] | (above[:, k] == 0) | (above[:, k] > most)
+        out = torch.where(((ids[:, k] >= 0) & left)[:, None], out + r, out)
+    return out.bfloat16()
+
+
+def case_merged(comm, model, world, rows):
+    """Merged return rows with a repeated expert id in every third token, which merges nothing. An uneven call that
+    merges, against the reference. ``bf16`` rows: one input at a ``max_tokens`` below the threshold and at
+    ``m_max``, each bit for bit :func:`_merge` of the call's rows, which calls with one slot's ids give. ``fp8`` rows:
+    the first tokens of the uneven call (every rank merges) against the same tokens in an even one (none does): the
+    outputs of the tokens that merge differ, and no others."""
+    b16, rank, K = rows == "bf16", model.rank, NET["topk"]
+    ts = list(SPREAD[:world]) if b16 else list(MERGED_FP8)
+    res = {}
+    with _make(comm, max(4096, *ts), expert_weights=model.packed, comb_rows=rows) as op:
+        if op._mg is None:  # merging needs uncached windows
+            off = {"ok": True, "checks": "this op merges no rows"}
+            return {"merged": off, "merge_rule": off}
+
+        def call(x, ids, wts, mt):
+            return op(x, wts, ids, max_tokens=mt).clone()
+
+        def bits(y):
+            return y.view(torch.int16)
+
+        most, start = op._mg[:2]
+        x, ids, wts = model.inputs(rank, ts[rank], 1400, "repeat")
+        out = call(x, ids, wts, max(ts))
+        r = _verify(op, model, out, ts, 1400, "repeat", max_tokens=max(ts))
+        res["merged"] = {"ok": r[0], "checks": [ts[rank], *r[1:]]}
+        if b16:
+            m = start - 1
+            x, ids, wts = model.inputs(rank, m, 1401, "repeat")
+            none, slot = torch.full_like(ids, -1), torch.arange(K, device="cuda")
+            y = [call(x, torch.where(slot == k, ids, none), wts, m) for k in range(K)]
+            y = torch.stack(y, 1)
+            got = [call(x, ids, wts, mt) for mt in (m, op.m_max)]
+            want = [_merge(y, ids, model.epr, rank, j) for j in (0, most)]
+            bad = [int((bits(g) != bits(w)).any(1).sum()) for g, w in zip(got, want)]
+            moved = int((bits(want[0]) != bits(want[1])).any(1).sum())
+            res["merge_rule"] = {
+                "ok": not any(bad) and moved > 0,
+                "checks": [m, bad, moved],
+            }
+        else:
+            n = min(t for t in ts if t)
+            if ts[rank]:
+                x, ids, wts = x[:n], ids[:n], wts[:n]
+            else:
+                x, ids, wts = model.inputs(rank, n, 1401, "repeat")
+            even = call(x, ids, wts, n)
+            alone, above = merge_marks(ids, model.epr, rank)
+            merges = (~alone & (above > 0)).any(1)
+            moved = (bits(even) != bits(out[:n])).any(1) if ts[rank] else merges
+            bad = [int((moved & ~merges).sum()), int((merges & ~moved).sum())]
+            res["merge_rule"] = {
+                "ok": not any(bad),
+                "checks": [n, bad, int(merges.sum())],
+            }
+        torch.cuda.synchronize()
+        comm.barrier()
+    return res
+
+
+def _warm_keys(op):
+    """The big path's keys of the calls ``op.warmup()`` makes; nothing is compiled or launched."""
+    keys, run = set(), op_mod._run_compiled
+    op._build = lambda key, *_: keys.add(key) or op_mod._Build(None, None)
+    op._gemm1_args = lambda *_: (None, [])
+    if op._small is not None:
+        op._small._launcher = op._small._run = lambda *_: None
+    op_mod._run_compiled = lambda *_: None
+    try:
+        op.warmup()
+    finally:
+        op_mod._run_compiled = run
+    return keys
+
+
+def _call_keys(op):
+    """``{key: (T, max_tokens)}`` of big-path calls of at most one pass: every T without ``max_tokens``, and with it T
+    and ``max_tokens`` around every change of the build and on a grid."""
+    lo = 1 if op._small is None else op._small_top + 1
+    top, load = min(op.m_max, op.max_tok), op._load16
+    bare, even = zip(*((op._key(t), op._key(t, t)) for t in range(top + 1)))
+    edges = [
+        t for t in range(1, top + 1) if (bare[t], even[t]) != (bare[t - 1], even[t - 1])
+    ]
+    keys = {}
+    for t, k in enumerate(bare):
+        keys.setdefault(k, (t, None))
+    hints = {lo, top - 1, top, *range(lo, top, 61)}
+    hints |= {m + d for e in edges for m in (e, e * 16 // load) for d in (-1, 0, 1, 2)}
+    for m in sorted(m for m in hints if lo <= m <= top):
+        ts = {0, 1, m - 1, m, *range(0, m, m // 20 + 1)}
+        ts |= {t + d for t in (m * load // 16, *edges) for d in (-1, 0, 1)}
+        for t in ts:
+            if 0 <= t <= m:
+                keys.setdefault(op._key(t, m), (t, m))
+    return keys
+
+
+def case_keys(comm, world):
+    """Per layout with schedule tables, row type and :data:`KEY_INSTANCES`: the big-path calls (:func:`_call_keys`)
+    whose build ``warmup()`` does not make."""
+    out = {}
+    for name in KEY_NETS[world]:
+        NET.update(NETS[name])
+        H, inter, epr = NET["hidden"], NET["inter"], NET["experts"] // world
+        n = epr * H * inter
+        w = MegaMoeWeights(
+            *(torch.empty(b, dtype=torch.uint8, device="cuda") for b in (n, n // 16, n // 2, n // 32))
+        )  # fmt: skip
+        for rows in ("bf16", "fp8"):
+            for m_max, small in KEY_INSTANCES:
+                with _make(
+                    comm, m_max, small=small, comb_rows=rows, expert_weights=w
+                ) as op:
+                    warm = _warm_keys(op)
+                    calls = _call_keys(op) if comm.rank == 0 else {}
+                    miss = [c for k, c in calls.items() if k not in warm]
+                    out[f"{name}/{rows}/{m_max}/{small}"] = [
+                        len(warm),
+                        len(calls),
+                        miss[:8],
+                    ]
+        del w
+    return {"ok": not any(v[2] for v in out.values()), "checks": out}
 
 
 def _outcome(fn):
@@ -884,13 +1130,16 @@ def case_mixed(op, model, world):
     return {"ok": ok, "checks": checks}
 
 
-def case_mixed_graph(op, model, world):
+def case_mixed_graph(op, model, world, warm):
     """One CUDA graph of [small (1-3 tokens a rank, hinted), big (1024)], captured with no
-    earlier call, each into its own ``out=`` allocated inside the capture, replayed twice with
-    fresh inputs."""
+    earlier call (without ``warm``: after one of each), each into its own ``out=`` allocated inside the capture,
+    replayed twice with fresh inputs."""
     st, bt = [1 + r % 3 for r in range(world)], [1024] * world
     ins = [(t, hint, salt, *model.inputs(model.rank, t[model.rank], salt))
            for t, hint, salt in ((st, max(st), 1100), (bt, None, 1110))]  # fmt: skip
+    if not warm:
+        for _, hint, _, x, ids, wts in ins:
+            op(x, wts, ids, max_tokens=hint)
     torch.cuda.synchronize()
     dist.barrier()
     g = torch.cuda.CUDAGraph()
@@ -955,21 +1204,22 @@ def main():
             "all",
             "big",
             "max_tokens",
-            "edges",
             "reject",
             "small",
             "fp8rows",
             "mixed",
             "passes",
+            "merged",
+            "keys",
         ),
         required=True,
     )
     p.add_argument(
         "--net",
-        choices=("flash", "m3", "v4flash", "k3"),
+        choices=tuple(NETS),
         default="flash",
         help="flash: V4-Flash with 64 experts; m3: MiniMax M3 (the small path's shape); v4flash: V4.1-Flash with "
-        "384 experts; k3: Kimi K3's routed experts",
+        "384 experts; v4pro: V4 Pro; k3: Kimi K3's routed experts",
     )
     p.add_argument(
         "--act",
@@ -989,21 +1239,23 @@ def main():
         default=None,
         help="the ops' comb_rows= (default: the op's)",
     )
+    p.add_argument(
+        "--no-warmup",
+        action="store_true",
+        help="mixed: no warmup() (it compiles many times the builds the calls use)",
+    )
     args = p.parse_args()
     if args.comb_rows:
         COMB_ROWS["comb_rows"] = args.comb_rows
-    if args.net == "m3":
-        NET.update(NET_M3)
-    elif args.net == "v4flash":
-        NET.update(NET_V4FLASH)
-    elif args.net == "k3":
-        NET.update(NET_K3)
+    NET.update(NETS[args.net])
     if args.act == "swigluoai":
         NET.update(act="swigluoai", swiglu_alpha=1.702, swiglu_limit=7.0)
     elif args.act == "silu":
         NET.update(act="silu")
     rank, world, uid = _setup()
     small = args.case in ("small", "fp8rows", "mixed")
+    # K3 with bf16 rows: case all's launch also runs case_edges, and case_big on an instance of two passes
+    k3 = args.case == "all" and args.net == "k3" and args.comb_rows != "fp8"
     results = []
     if small:
         # several ops in one process: MORI_FLUSH_L2_ON_UNCACHED_FREE (docs/fused-mega-moe.md)
@@ -1020,134 +1272,152 @@ def main():
         NET.update(MAX_TOKENS_NET)
     # mixed: an explicit cap (auto is off above m_max 512); small: auto
     skw = dict(small=MIXED_CAP) if args.case == "mixed" else {}
-    vmm = MegaMoeOp.vmm_bytes_for(
-        world,
-        experts=NET["experts"],
-        topk=NET["topk"],
-        hidden=NET["hidden"],
-        m_max=m_max,
-        **skw,
-        **COMB_ROWS,
-    )
+
+    def vmm_for(m, **kw):
+        return MegaMoeOp.vmm_bytes_for(
+            world,
+            experts=NET["experts"],
+            topk=NET["topk"],
+            hidden=NET["hidden"],
+            m_max=m,
+            **{**skw, **COMB_ROWS, **kw},
+        )
+
+    vmm = vmm_for(m_max)
     if args.case == "all":
         # its later ops: a new one's device communicator can split the hole of a closed one's largest window
-        vmm *= 2
-    with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
-        if args.case == "reject":
-            results.append(("reject", case_reject(comm, world)))
-        else:
-            model = Model(rank, world, seed=args.seed)
-            try:
-                op = MegaMoeOp(
-                    comm, experts=NET["experts"], topk=NET["topk"], hidden=NET["hidden"],
-                    inter=NET["inter"], m_max=m_max, expert_weights=model.packed, swiglu_limit=NET["swiglu_limit"],
-                    **_op_kw(), **skw,
-                )  # fmt: skip
-            except ValueError as e:
-                if not skw:
-                    raise
-                results.append(
-                    ("path", {"ok": True, "skip": f"small={MIXED_CAP} refused: {e}"})
-                )
-                return _report(results, rank, world)
-            with op:
-                cap = _small_cap(op)
-                if small and not cap:
-                    why = "the small path is off (unsupported shape / node)"
-                    results.append(("path", {"ok": True, "skip": why}))
-                    small = False
-                elif small:
-                    results.append(("path", {"ok": True, "cap": cap}))
-                if args.case == "big":
-                    # warmup() runs every build with nothing routed
-                    op.warmup()
-                    results.append(("big", case_big(op, model, world)))
-                elif args.case == "small" and small:
-                    op.warmup()
-                    # v4flash: sizes whose ranks all keep BF16 rows (no expert gets 256 rows)
-                    big = 16 if args.net == "v4flash" else 256
-                    routes = (
-                        ("hot", [big] * world),
-                        ("minus1", [128] * world),
-                        ("uniform", [128] * (world - 1) + [0]),
-                        ("zipf", [16] * world),
-                        (
-                            "zipf",
-                            [256 // world if args.net == "v4flash" else 256] * world,
+        later = [vmm_for(2 * m_max)] if k3 else []
+        later += [vmm_for(max(MERGED_FP8), comb_rows="fp8")] if world == 4 else []
+        vmm = 2 * max([vmm, *later])
+    elif args.case == "keys":
+        for name in KEY_NETS[world]:
+            NET.update(NETS[name])
+            for m, cap in KEY_INSTANCES:
+                vmm = max(
+                    [
+                        vmm,
+                        *(
+                            2 * vmm_for(m, small=cap, comb_rows=r)
+                            for r in ("bf16", "fp8")
                         ),
-                    )
-                    tok = [max(0, 256 - 37 * r) for r in range(world)]
-                    gts = (1, 256, [UNEVEN[r % len(UNEVEN)] for r in range(world)])
-                    results.append(
-                        ("correct", case_correct(op, model, world, SMALL_PLAN, gts))
-                    )
-                    results.append(("uneven", case_uneven(op, model, world)))
-                    results.append(("skew", case_skew(op, model, world, tok)))
-                    results.append(("routes", case_routes(op, model, world, routes)))
-                    results.append(("stress", case_stress(op, model, world)))
-                elif args.case == "fp8rows" and small and cap:
+                    ]
+                )
+    with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
+        if args.case in ("reject", "keys"):
+            case = case_reject if args.case == "reject" else case_keys
+            results.append((args.case, case(comm, world)))
+            return _report(results, rank, world)
+        model = Model(rank, world, seed=args.seed)
+        if args.case == "merged":
+            rows = args.comb_rows or "bf16"
+            results.extend(case_merged(comm, model, world, rows).items())
+            return _report(results, rank, world)
+        try:
+            op = _make(comm, m_max, expert_weights=model.packed, **skw)
+        except ValueError as e:
+            if not skw:
+                raise
+            results.append(
+                ("path", {"ok": True, "skip": f"small={MIXED_CAP} refused: {e}"})
+            )
+            return _report(results, rank, world)
+        with op:
+            cap = _small_cap(op)
+            if small and not cap:
+                why = "the small path is off (unsupported shape / node)"
+                results.append(("path", {"ok": True, "skip": why}))
+                small = False
+            elif small:
+                results.append(("path", {"ok": True, "cap": cap}))
+            if args.case == "big":
+                # warmup() runs every build with nothing routed
+                op.warmup()
+                results.append(("big", case_big(op, model, world)))
+            elif args.case == "small" and small:
+                op.warmup()
+                # v4flash: sizes whose ranks all keep BF16 rows (no expert gets 256 rows)
+                big = 16 if args.net == "v4flash" else 256
+                routes = (
+                    ("hot", [big] * world),
+                    ("minus1", [128] * world),
+                    ("uniform", [128] * (world - 1) + [0]),
+                    ("zipf", [16] * world),
+                    (
+                        "zipf",
+                        [256 // world if args.net == "v4flash" else 256] * world,
+                    ),
+                )
+                tok = [max(0, 256 - 37 * r) for r in range(world)]
+                gts = (1, 256, [UNEVEN[r % len(UNEVEN)] for r in range(world)])
+                results.append(
+                    ("correct", case_correct(op, model, world, SMALL_PLAN, gts))
+                )
+                results.append(("uneven", case_uneven(op, model, world)))
+                results.append(("skew", case_skew(op, model, world, tok)))
+                results.append(("routes", case_routes(op, model, world, routes)))
+                results.append(("stress", case_stress(op, model, world)))
+            elif args.case == "fp8rows" and small and cap:
+                op.warmup()
+                results.append(("fp8rows", case_fp8_rows(op, model, world, args.seed)))
+            elif args.case == "mixed" and small:
+                warm = not args.no_warmup
+                if warm:
                     op.warmup()
-                    results.append(
-                        ("fp8rows", case_fp8_rows(op, model, world, args.seed))
-                    )
-                elif args.case == "mixed" and small:
-                    op.warmup()
-                    results.append(("mixed", case_mixed(op, model, world)))
-                    results.append(("mixed_graph", case_mixed_graph(op, model, world)))
-                    results.append(("hint_rejects", case_hint_rejects(op, model)))
-                elif args.case == "max_tokens":
-                    results.append(("max_tokens", case_max_tokens(op, model, world)))
-                elif args.case == "edges":
-                    results.extend(case_edges(op, model, world).items())
-                elif args.case == "passes":
-                    results.append(("passes", case_passes(op, model, world)))
-                elif args.case == "all":
-                    op.self_test()
-                    results.append(("self_test", {"ok": True}))
-                    op.warmup()
-                    built = sorted(op._builds)
-                    results.append(("correct", case_correct(op, model, world)))
-                    results.append(("skew", case_skew(op, model, world)))
-                    spread = list(SPREAD[:world])
-                    results.append(("spread", case_skew(op, model, world, spread)))
-                    st = op.stats()
-                    results.append(
-                        (
-                            "overflow_rows",
-                            {"ok": st["misplaced_rows"] == 0, "rows": st["p2p_rows"]},
-                        )
-                    )
-                    results.append(("routes", case_routes(op, model, world)))
-                    # every call after warmup() used a variant it compiled
-                    results.append(
-                        (
-                            "warmup",
-                            {"ok": sorted(op._builds) == built, "builds": len(built)},
-                        )
-                    )
-                torch.cuda.synchronize()
-                comm.barrier()
-            # one instance at a time on a communicator sized for one
-            if args.case == "all":
+                results.append(("mixed", case_mixed(op, model, world)))
+                results.append(
+                    ("mixed_graph", case_mixed_graph(op, model, world, warm))
+                )
+                results.append(("hint_rejects", case_hint_rejects(op, model)))
+            elif args.case == "max_tokens":
+                results.append(("max_tokens", case_max_tokens(op, model, world)))
+            elif args.case == "passes":
+                results.append(("passes", case_passes(op, model, world)))
+            elif args.case == "all":
+                op.self_test()
+                results.append(("self_test", {"ok": True}))
+                op.warmup()
+                built = sorted(op._builds)
+                results.append(("correct", case_correct(op, model, world)))
+                results.append(("skew", case_skew(op, model, world)))
+                spread = list(SPREAD[:world])
+                results.append(("spread", case_skew(op, model, world, spread)))
+                st = op.stats()
                 results.append(
                     (
-                        "layers",
-                        case_layers(
-                            comm, model, Model(rank, world, seed=1), world, m_max
-                        ),
+                        "overflow_rows",
+                        {"ok": st["misplaced_rows"] == 0, "rows": st["p2p_rows"]},
                     )
                 )
-                results.append(("p2p", case_p2p(comm, model, world, m_max)))
-            elif args.case == "small" and small:
+                results.append(("routes", case_routes(op, model, world)))
+                if k3:
+                    results.extend(case_edges(op, model, world).items())
+                # every call after warmup() used a variant it compiled
+                results.append(
+                    (
+                        "warmup",
+                        {"ok": sorted(op._builds) == built, "builds": len(built)},
+                    )
+                )
+            torch.cuda.synchronize()
+            comm.barrier()
+        # one instance at a time on a communicator sized for one
+        if args.case == "all":
+            with _make(comm, 2 * m_max if k3 else m_max) as op:
+                mb = Model(rank, world, seed=1)
+                results.append(("layers", case_layers(op, model, mb, world)))
+                if k3:
+                    results.append(("big", case_big(op, model, world)))
+            results.append(("p2p", case_p2p(comm, model, world, m_max)))
+            if args.net == "v4flash" and world == 4:
+                results.extend(case_merged(comm, model, world, "fp8").items())
+        elif args.case == "small" and small:
+            with _make(comm, m_max) as op:
                 mb = Model(rank, world, seed=1)
                 results.append(
-                    (
-                        "layers",
-                        case_layers(comm, model, mb, world, m_max, m=128, canary=16),
-                    )
+                    ("layers", case_layers(op, model, mb, world, m=128, canary=16))
                 )
-            elif args.case == "mixed" and small:
-                results.append(("small_reject", case_small_reject(comm)))
+        elif args.case == "mixed" and small:
+            results.append(("small_reject", case_small_reject(comm)))
     return _report(results, rank, world)
 
 

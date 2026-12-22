@@ -22,9 +22,9 @@
 """``MegaMoeOp`` on 8 ranks (and 4 and 2), against a torch reference (``mega_moe_op_worker.py``):
 several token counts on one instance (up to 8192), ``warmup()``, a graph
 captured at a new token count into an ``out`` allocated in the capture and replayed with fresh
-inputs, back-to-back calls with a late rank and a different token count per rank, every
-route on one rank's experts, ``-1`` ids, a rank with no tokens, the P2P fallback, two
-layers through one instance with ``out=``, the SDMA self-test, and what the constructor
+inputs, back-to-back calls with a late rank and a different token count per rank, without and with
+``max_tokens``, every route on one rank's experts, ``-1`` ids, a rank with no tokens, merged return rows, the P2P
+fallback, two layers through one instance with ``out=``, the SDMA self-test, and what the constructor
 refuses. MiniMax M3's small path (``small=``, ``max_tokens=``), alone and mixed with the big
 one on an instance; skipped where the path is off. DeepSeek V4.1 Flash with its 384 experts: 96 a rank
 on 4 ranks through every big-path case, and its small path at EP4 and EP8. Kimi K3's routed experts (112 a
@@ -70,6 +70,12 @@ def cases():
     return _run_cases("--case", "all")
 
 
+@pytest.fixture(scope="module")
+def k3_cases():
+    """Kimi K3 with BF16 rows: every case, ``case_edges`` and calls of two passes, from one 8-rank launch."""
+    return _run_cases("--case", "all", "--net", "k3")
+
+
 @requires_world
 def test_self_test_sees_every_peer(cases):
     assert all(r["ok"] for r in cases["self_test"])
@@ -86,6 +92,7 @@ def test_token_counts_and_graph_replay_match_the_reference(cases):
 
 @requires_world
 def test_back_to_back_with_a_late_rank_and_uneven_tokens(cases):
+    """Each input without and with ``max_tokens`` (the largest count), which picks other builds."""
     bad = [(i, r["checks"]) for i, r in enumerate(cases["skew"]) if not r["ok"]]
     assert not bad, bad
 
@@ -93,7 +100,8 @@ def test_back_to_back_with_a_late_rank_and_uneven_tokens(cases):
 @requires_world
 def test_uneven_tokens_across_the_build_thresholds(cases):
     """Back-to-back calls in which the ranks run 0 to 4096 tokens, so that they take different builds in one
-    call (GEMM1 tile height, single-workgroup or grid layout, GEMM2 item, streamed weights).
+    call (GEMM1 tile height, single-workgroup or grid layout, GEMM2 item, streamed weights); each input without and
+    with ``max_tokens``, where a rank with few tokens takes the build of 3/4 of the largest count.
     """
     bad = [(i, r["checks"]) for i, r in enumerate(cases["spread"]) if not r["ok"]]
     assert not bad, bad
@@ -101,8 +109,19 @@ def test_uneven_tokens_across_the_build_thresholds(cases):
 
 @requires_world
 def test_warmup_compiles_every_variant(cases):
-    """No call after ``warmup()`` compiled a new kernel variant."""
+    """No call after ``warmup()`` compiled a new kernel variant, uneven ones with ``max_tokens`` included."""
     assert all(r["ok"] for r in cases["warmup"]), cases["warmup"]
+
+
+@pytest.mark.parametrize(
+    "world", [pytest.param(8, marks=_gpus(8)), pytest.param(4, marks=_gpus(4))]
+)
+def test_warmup_makes_every_build_a_call_can_choose(world):
+    """Every layout with schedule tables, both ``comb_rows``, an instance above one pass and a small one: the build of
+    every big-path call of at most one pass (T from 0 to ``max_tokens``, and without ``max_tokens``) is one that
+    ``warmup()`` makes. No launches (``case_keys``)."""
+    rec = _run_cases("--case", "keys", world=world)["keys"][0]
+    assert rec["ok"], {k: v for k, v in rec["checks"].items() if v[2]}
 
 
 @requires_world
@@ -114,7 +133,8 @@ def test_no_row_overflows_the_send_buffer(cases):
 @requires_world
 def test_hot_rank_minus1_ids_and_an_empty_rank(cases):
     """Every route on rank 0's experts (it receives every row), 30 % ``-1`` slots plus whole
-    ``-1`` tokens, and the last rank calling with T = 0."""
+    ``-1`` tokens, and the last rank calling with T = 0 (without and with ``max_tokens``).
+    """
     bad = [(i, r["checks"]) for i, r in enumerate(cases["routes"]) if not r["ok"]]
     assert not bad, bad
 
@@ -169,6 +189,8 @@ def test_96_experts_per_rank():
     """V4.1 Flash on 4 ranks (384 experts, 96 a rank: two experts a lane in the per-expert wave tables)
     through ``test_two_ranks``'s cases: ``warmup()``, 1 to 4096 tokens and a graph, a late rank with uneven
     counts, every route on one rank, ``-1`` ids, an empty rank, the P2P fallback and two layers with ``out=``.
+    Then merged FP8 rows, which the ranks choose on the device: an uneven call has them and an even one does not,
+    in the tokens the rule names and no others (``case_merged``).
     """
     recs = _run_cases("--case", "all", "--net", "v4flash", world=4)
     for key in (
@@ -180,10 +202,23 @@ def test_96_experts_per_rank():
         "p2p",
         "warmup",
         "overflow_rows",
+        "merged",
+        "merge_rule",
     ):
         bad = [(i, r) for i, r in enumerate(recs[key]) if not r["ok"]]
         assert not bad, (key, bad)
     assert sum(r["rows"] for r in recs["p2p"]) > 0, recs["p2p"]
+
+
+@requires_world
+def test_merged_rows_of_uneven_calls_and_repeated_ids():
+    """V4 Pro on 8 ranks with merged BF16 rows and a repeated expert id in every third token: an uneven call against
+    the reference, and an even one bit for bit by the README's rule, by which those tokens merge nothing (the
+    reference's tolerance is wider than what a merge of BF16 rows changes)."""
+    recs = _run_cases("--case", "merged", "--net", "v4pro")
+    for key in ("merged", "merge_rule"):
+        bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
+        assert not bad, (key, bad)
 
 
 @requires_world
@@ -196,11 +231,11 @@ def test_swigluoai_activation():
 
 
 @requires_world
-def test_kimi_k3():
+def test_kimi_k3(k3_cases):
     """Kimi K3's routed experts on 8 ranks (896 experts, 112 a rank, top-16, hidden 3584, ``act="situv2"``)
     through every case, both ``comb_rows``."""
-    for rows in ("bf16", "fp8"):
-        recs = _run_cases("--case", "all", "--net", "k3", "--comb-rows", rows)
+    fp8 = _run_cases("--case", "all", "--net", "k3", "--comb-rows", "fp8")
+    for rows, recs in (("bf16", k3_cases), ("fp8", fp8)):
         for key in (
             "correct",
             "skew",
@@ -217,22 +252,20 @@ def test_kimi_k3():
 
 
 @requires_world
-def test_kimi_k3_calls_of_two_passes():
-    """One pass holds 4096 K3 tokens: 8192 and 5000 tokens per rank run as two."""
-    recs = _run_cases("--case", "big", "--net", "k3")
-    bad = [(i, r["checks"]) for i, r in enumerate(recs["big"]) if not r["ok"]]
+def test_kimi_k3_calls_of_two_passes(k3_cases):
+    """One pass holds 4096 K3 tokens: on an ``m_max`` 8192 instance 8192 and 5000 tokens per rank run as two."""
+    bad = [(i, r["checks"]) for i, r in enumerate(k3_cases["big"]) if not r["ok"]]
     assert not bad, bad
 
 
 @requires_world
-def test_more_experts_than_threads_and_a_full_combine():
-    """K3's 896 experts exceed a workgroup's 512 threads: the one-workgroup prepare (at most 64 tokens) must
-    still write every expert's ``need`` for a rank with a larger call. And the combine at its limit of 128 inv
+def test_more_experts_than_threads_and_a_full_combine(k3_cases):
+    """K3's 896 experts exceed a workgroup's 512 threads: ranks with at most 256 tokens, which sort nothing, must
+    write every expert's ``need`` for a rank with a larger call. And the combine at its limit of 128 inv
     slots a block (4096 tokens, top-16), even and uneven (``case_edges``)."""
-    recs = _run_cases("--case", "edges", "--net", "k3")
     for key in ("need", "stale", "full"):
-        assert key in recs, recs
-        bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
+        assert key in k3_cases, sorted(k3_cases)
+        bad = [(i, r["checks"]) for i, r in enumerate(k3_cases[key]) if not r["ok"]]
         assert not bad, (key, bad)
 
 
@@ -278,14 +311,14 @@ def test_small_path_m3():
 @requires_world
 def test_small_path_kimi_k3():
     """Kimi K3 (896 experts, top-16, a token row of three and a half 1024-value chunks) on an m_max 256 instance (the
-    small path, automatic) through ``test_small_path_m3``'s cases, both ``comb_rows`` (BF16 rows either way).
+    small path, automatic) through ``test_small_path_m3``'s cases. With ``comb_rows="fp8"`` it runs the same kernels
+    (``test_small_and_big_calls_on_one_instance``).
     """
-    for rows in ("bf16", "fp8"):
-        recs = _run_cases("--case", "small", "--net", "k3", "--comb-rows", rows)
-        assert all(c == 256 for c in _small_ran(recs)), recs["path"]
-        for key in ("correct", "uneven", "skew", "routes", "layers", "stress"):
-            bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
-            assert not bad, (rows, key, bad)
+    recs = _run_cases("--case", "small", "--net", "k3")
+    assert all(c == 256 for c in _small_ran(recs)), recs["path"]
+    for key in ("correct", "uneven", "skew", "routes", "layers", "stress"):
+        bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
+        assert not bad, (key, bad)
 
 
 @_gpus(4)
@@ -333,33 +366,34 @@ def test_small_path_v4_flash_fp8_rows(world, rows):
 
 
 @pytest.mark.parametrize(
-    "world,net,rows",
+    "world,net,rows,top",
     [
-        pytest.param(8, "m3", "bf16", marks=_gpus(8)),
-        pytest.param(8, "k3", "bf16", marks=_gpus(8)),
-        pytest.param(4, "m3", "bf16", marks=_gpus(4)),
-        pytest.param(4, "m3", "fp8", marks=_gpus(4)),
-        pytest.param(4, "v4flash", "bf16", marks=_gpus(4)),
+        pytest.param(8, "m3", "bf16", 512, marks=_gpus(8)),
+        pytest.param(8, "k3", "fp8", 448, marks=_gpus(8)),
+        pytest.param(4, "m3", "bf16", 512, marks=_gpus(4)),
+        pytest.param(4, "m3", "fp8", 288, marks=_gpus(4)),
+        pytest.param(4, "v4flash", "bf16", 512, marks=_gpus(4)),
     ],
 )
-def test_small_and_big_calls_on_one_instance(world, net, rows):
+def test_small_and_big_calls_on_one_instance(world, net, rows, top):
     """m_max 4096 with ``small=512``: small and big calls back to back on one instance, the
     path picked by ``max_tokens=``, a late rank, then one graph holding a small and a big call,
     captured after ``warmup()`` with no earlier call, into ``out`` buffers allocated inside the
     capture; plus what a call and the constructor refuse. M3 on 8 ranks and on 4 (EP4); Kimi K3 on 8; V4.1 Flash
-    on 4 (96 experts a rank on both paths). M3 with FP8 rows on 4: its calls above 288 tokens take the big path
-    (``_SMALL_TO``)."""
+    on 4 (96 experts a rank on both paths). ``top``: calls of more tokens take the big path (``_SMALL_TO``). K3 without
+    ``warmup()``, which ``test_kimi_k3`` and ``test_small_path_kimi_k3`` run.
+    """
+    warm = ["--no-warmup"] if net == "k3" else []
     recs = _run_cases(
-        "--case", "mixed", "--net", net, "--comb-rows", rows, world=world
+        "--case", "mixed", "--net", net, "--comb-rows", rows, *warm, world=world
     )
     assert all(c == 512 for c in _small_ran(recs)), recs["path"]
     for key in ("mixed", "mixed_graph"):
         bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
         assert not bad, (key, bad)
     paths = [c[2] for c in recs["mixed"][0]["checks"]]
-    last = "big" if rows == "fp8" else "small"  # 320 and 512 tokens
-    want = ["small", "big", "small", "big", "small", "small", last, last]
-    assert paths == want, paths
+    last = ["small" if t <= top else "big" for t in (320, 512)]
+    assert paths == ["small", "big", "small", "big", "small", "small", *last], paths
     for key in ("hint_rejects", "small_reject"):
         for r in recs[key]:
             assert all(v.startswith("rejected: ValueError") for v in r.values()), r
