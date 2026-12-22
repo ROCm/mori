@@ -5458,8 +5458,10 @@ def _fill_extra() -> None:
 _fill_extra()
 
 #: a rank's token counts (inclusive ranges) at which it runs the routed-only variant + the framework's dense shared
-#: expert when the call passes one (MegaMoeOp ``shared_dense``)
+#: expert when the call passes one (MegaMoeOp ``shared_dense``; MXFP8 shared weights: an MXFP4 one always fuses)
 SH_DENSE_TOKENS = {
+    LAYOUT: ((1, 2),),
+    LAYOUT_EP4: ((1, 2),),
     LAYOUT_V41F8: ((1, 1),),
     LAYOUT_V4P8: ((1, 1),),
     LAYOUT_V41F4: ((1, 2),),

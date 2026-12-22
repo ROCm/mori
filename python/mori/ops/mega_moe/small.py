@@ -688,13 +688,14 @@ class SmallPath:
         return 1 if fp4 else self._dense_ksplit(tokens) or 1
 
     def dense_rows(self, tokens: int, fp4: bool = False) -> bool:
-        """Shared-expert mode: whether a rank with ``tokens`` rows runs the routed-only variant and the dense shared
-        expert (given one): its rows take dense kernels the tiles do not reproduce (bit for bit; MXFP8), or
-        ``tokens`` is in the layout's SH_DENSE_TOKENS."""
-        if not (self.shared and tokens):
+        """Shared-expert mode, MXFP8 shared weights (an MXFP4 one, ``fp4``, always fuses): whether a rank with
+        ``tokens`` rows runs the routed-only variant and the dense shared expert (given one): its rows take dense
+        kernels the tiles do not reproduce (bit for bit), or ``tokens`` is in the layout's
+        SH_DENSE_TOKENS."""
+        if not (self.shared and tokens) or fp4:
             return False
         t = int(tokens)
-        return (not fp4 and self._dense_ksplit(t) == 0) or any(
+        return self._dense_ksplit(t) == 0 or any(
             lo <= t <= hi for lo, hi in self._sh_dense
         )
 

@@ -841,9 +841,9 @@ def test_dsv4_shared_cap_rows():
                     assert C._row(cap, b, lay)["grid_mult"] == 2, (lay, b)
                 if kw.get("v41_shared_tile", (0,))[0] == 128:
                     assert kw["v41_sh_ring"] == C._SH_RING_128, (lay, b)
-    # the routed + dense token ranges: DSv4 only, inside every capacity
+    # the routed + dense token ranges: shared-expert layouts, inside every capacity
     for lay, ranges in C.SH_DENSE_TOKENS.items():
-        assert lay in DSV4
+        assert lay in DSV4 or lay in (C.LAYOUT, C.LAYOUT_EP4)
         for lo, hi in ranges:
             assert 1 <= lo <= hi <= min(C.caps(lay)), (lay, lo, hi)
 
