@@ -83,7 +83,9 @@ PREP_SLOTS = 10
 #: Bump when ``layout_phase`` / ``prepare_phase`` (or anything else a kernel calls through a
 #: module-level helper) changes: FlyDSL's cache key sees the kernel's own source and closure
 #: scalars, not the source of the helpers it calls, so this goes into the kernel names.
-PHASES_VER = 20
+PHASES_VER = 21
+#: merged return rows: deferred rows a token's final row takes at most (the link table's rows a token)
+MRG_J_MAX = 3
 
 
 def _row_scan_i32(value):
@@ -667,6 +669,7 @@ def make_prepare_phase(
     hoist=False,
     lists=False,
     lds_limit=None,
+    mrg_j=0,
 ):
     """The prepare as code a resident kernel can run: returns ``(prepare_phase, cfg)``.
     The fused GEMM1 (``gemm1``, ``fuse_prepare``) calls it at its front.
@@ -750,6 +753,9 @@ def make_prepare_phase(
     arrived by then, since they all need comm at that barrier -- and comm waits for
     ``q0 + quant_blocks``.
 
+    ``mrg_j`` (merged return rows, J > 0; with the plan and not ``solo``): each staged route's srcmap word carries
+    its mark in bits 28-31 (``route_mark``), so the receiver only follows the marks.
+
     Counters ``hist`` and ``cursor`` start at zero and are left at zero; the barrier counters
     ``bar`` are never reset.
     """
@@ -757,6 +763,11 @@ def make_prepare_phase(
 
     npes, cap, hidden, topk = arena.npes, arena.cap, arena.hidden, arena.topk
     arena.check()
+    MRG_J = int(mrg_j)
+    if MRG_J and (no_plan or solo or not 1 <= MRG_J <= 7 or topk > 16):
+        raise ValueError(
+            "mrg_j: 1..7, with the plan (no no_plan / solo) and topk <= 16"
+        )
     # FlyDSL's cache key holds a closure's scalars only, not ``arena``: its repr has to be one,
     # or a kernel compiled for another arena (chunk_rows, early_chunks, ...) is reused.
     ARENA_KEY = repr(arena)
@@ -931,6 +942,29 @@ def make_prepare_phase(
                     hit = (g >= fx.Int32(0)) & (d == fx.Int32(dd)) & (local < f[dd])
                     f[dd] = hit.select(local, f[dd])
             return f
+
+        def route_mark(t, g):
+            """``mrg_j``: bits 28-31 of the srcmap word of token ``t``'s route to expert ``g``: 0 alone, n in 1..J the
+            final row of n deferred rows, 8 + j deferred row j. Over a token's routes to one other rank, by expert: the
+            highest is final, the J just below it are deferred (j from 0 in expert order), the rest go alone. A token
+            with a repeated expert id merges nothing (a member always sits in a lower expert's section)."""
+            gs = [ids[t * fx.Int32(topk) + fx.Int32(a)] for a in range_constexpr(topk)]
+            dst = g // fx.Int32(epr)
+            lower = fx.Int32(0)
+            higher = fx.Int32(0)
+            dup = fx.Int32(0)
+            for a in range_constexpr(topk):
+                same = (gs[a] >= fx.Int32(0)) & (gs[a] // fx.Int32(epr) == dst)
+                lower = lower + (same & (gs[a] < g)).select(fx.Int32(1), fx.Int32(0))
+                higher = higher + (same & (gs[a] > g)).select(fx.Int32(1), fx.Int32(0))
+                for b in range_constexpr(a + 1, topk):
+                    dup = dup | ((gs[a] >= fx.Int32(0)) & (gs[a] == gs[b])).select(fx.Int32(1), fx.Int32(0))
+            n = lower + higher
+            n = (n < fx.Int32(MRG_J)).select(n, fx.Int32(MRG_J))
+            ok = (dst != fx.Int32(rank)) & (dup == fx.Int32(0))
+            fin = ok & (higher == fx.Int32(0)) & (lower > fx.Int32(0))
+            dfr = ok & (higher > fx.Int32(0)) & (higher <= fx.Int32(MRG_J))
+            return fin.select(n << fx.Int32(28), dfr.select((fx.Int32(8) + n - higher) << fx.Int32(28), fx.Int32(0)))
 
         def solo_plan():
             """bit 256: block 0 (512 threads, ``tokens <= PB``) places, stages and publishes alone. Thread t
@@ -1347,14 +1381,15 @@ def make_prepare_phase(
                         fx.Int32(rank * arena.stage_routes) + pos
                     ) * fx.Int64(16)
                     weight_bits = fx.Vector.from_elements([weights[i]], fx.Float32).bitcast(fx.Int32)[0]
+                    word = (fx.Int32(rank * cap) + token) | (k << fx.Int32(24))
+                    if const_expr(MRG_J):
+                        word = word | route_mark(token, g)
                     comm_ops.store_i32_global_system_monotonic(at, e_local)
                     comm_ops.store_i32_global_system_monotonic(
                         at + fx.Int64(4), landing + rowpos[token * fx.Int32(npes) + dst]
                     )
                     comm_ops.store_i32_global_system_monotonic(at + fx.Int64(8), weight_bits)
-                    comm_ops.store_i32_global_system_monotonic(
-                        at + fx.Int64(12), (fx.Int32(rank * cap) + token) | (k << fx.Int32(24))
-                    )
+                    comm_ops.store_i32_global_system_monotonic(at + fx.Int64(12), word)
             if const_expr(LISTS):
                 # bit 2048: the entries go to this block's LDS list, destination-major; then per destination one
                 # contiguous run of its staging area, one 16-byte write-through store per entry (a wave covers up
@@ -1373,14 +1408,16 @@ def make_prepare_phase(
                             fx.Int32(rank * cap), fx.Int32(arena.n_rows + rank * cap)
                         )
                         weight_bits = fx.Vector.from_elements([weights[i]], fx.Float32).bitcast(fx.Int32)[0]
+                        word = (fx.Int32(rank * cap) + token) | (k << fx.Int32(24))
+                        if const_expr(MRG_J):
+                            word = word | route_mark(token, g)
                         at_l = lds_hist + fx.Int64(LS_ENT) + fx.Int64(
                             fx.Int32(comm_ops.load_i32_lds(lds_hist + fx.Int64(LS_OFF) + fx.Int64(dst) * fx.Int64(4)))
                             + slot) * fx.Int64(16)
                         comm_ops.store_i32_lds(at_l, e_local)
                         comm_ops.store_i32_lds(at_l + fx.Int64(4), landing + rowpos[token * fx.Int32(npes) + dst])
                         comm_ops.store_i32_lds(at_l + fx.Int64(8), weight_bits)
-                        comm_ops.store_i32_lds(
-                            at_l + fx.Int64(12), (fx.Int32(rank * cap) + token) | (k << fx.Int32(24)))
+                        comm_ops.store_i32_lds(at_l + fx.Int64(12), word)
                 fx.barrier()
                 # the window's base and stride are read before the first store (a load after a remote store
                 # waits for it)
@@ -1644,13 +1681,31 @@ def make_prepare_phase(
     return prepare_phase, cfg
 
 
-def layout_lds_words(arena):
+def layout_lds_words(arena, mrg=False):
     """LDS words ``layout_phase`` needs (the same count for the standalone kernel and for the
     fused GEMM1, which lends it the front of its LDS pool)."""
     npes, epr = arena.npes, arena.experts_per_rank
     # per source n | prefix (npes + 1) | per (expert, source) cell: count, slot, base, source prefix |
-    # per expert: section base, routes | total rows | max tiles
-    return npes + (npes + 1) + 4 * epr * npes + 2 * epr + 2
+    # per expert: section base, routes | total rows | max tiles | ``mrg``: per cell deferred base, its S base,
+    # the rank's S base of the cell
+    return (
+        npes
+        + (npes + 1)
+        + 4 * epr * npes
+        + 2 * epr
+        + 2
+        + (3 * epr * npes if mrg else 0)
+    )
+
+
+def pf_words(epr, npes, max_tok, mrg_j_max):
+    """(words of GEMM2's ``pf`` table, word of its deferred S bases, word of its link table): ``[s][e]`` counts,
+    ``land_off[p]``, ``[s][e]`` deferred S bases, then ``link[(s * max_tok + t) * J + j]`` = (S row, sort tile) of
+    a token's deferred row j (``mrg_j_max`` rows a token at most), 8-byte aligned."""
+    EP = epr * npes
+    defb = EP + npes
+    link = (defb + EP + 1) // 2 * 2
+    return link + npes * max_tok * mrg_j_max * 2, defb, link
 
 
 @comm_ops.traced
@@ -1685,6 +1740,7 @@ def layout_phase(
     ph=None,
     fx_bits=0,
     lay1=0,
+    mrg=(),
 ):
     """The receiver's layout, as code any resident kernel can run: ``nb`` blocks (this one is
     ``lbid``) of ``tpb`` threads, with ``L`` the LDS address of ``layout_lds_words`` words.
@@ -1720,6 +1776,12 @@ def layout_phase(
 
     ``signal_done``: after the final rendezvous thread 0 bumps ``ldone`` (the tile scheduler
     spins on it reaching ``nb``, then knows every table is written and released).
+
+    ``mrg`` = (J, send rows, ``pf_words``' deferred word, its link word; not with ``lay1``): merged return rows. A
+    route whose srcmap word has bit 31 set (mark 8 + j) is a deferred row. A cell holds its returned rows first, its
+    deferred rows behind them; its counters hold both (returned | deferred << 16). The deferred rows of all cells sit
+    in S behind every returned row, cells in (expert, source) order; a cell is staged only if it fits whole
+    (``pf`` deferred base -1 otherwise: its rows go alone). Each deferred row writes its link entry.
     """
     # (``cap == max_tok`` is checked by the callers: a plain Python ``if`` in here would be
     # rewritten as a traced branch)
@@ -1738,6 +1800,9 @@ def layout_phase(
     L_EB, L_T = L_H + 4 * EP, L_H + 4 * EP + epr
     L_TOT = L_T + epr
     L_MET = L_TOT + 1
+    # ``mrg``: per cell this block's deferred sorted base, its deferred S base (-1: not staged), the rank's S base
+    MRG_J, MRG_SEND, PF_DEFB, PF_LINK = tuple(mrg) or (0, 0, 0, 0)
+    L_DB, L_DS, L_DEF = L_MET + 1, L_MET + 1 + EP, L_MET + 1 + 2 * EP
     gtid = lbid * fx.Int32(tpb) + tid
 
     def lw(i):
@@ -1838,15 +1903,20 @@ def layout_phase(
     for i in range(gtid, total, fx.Int32(nthreads)):
         w0, src = route_of(fx.Int32(i))
         e = stage[w0]
-        comm_ops.atomic_add_lds(
-            lw(fx.Int32(L_H) + e * fx.Int32(npes) + src), fx.Int32(1)
-        )
+        inc = fx.Int32(1)
+        if const_expr(MRG_J):
+            # a deferred row (srcmap bit 31) counts in the cell's high half
+            inc = (stage[w0 + fx.Int32(3)] < fx.Int32(0)).select(
+                fx.Int32(1 << 16), fx.Int32(1)
+            )
+        comm_ops.atomic_add_lds(lw(fx.Int32(L_H) + e * fx.Int32(npes) + src), inc)
     fx.barrier()
     if const_expr(not SOLO):
         for c in range(tid, fx.Int32(EP), fx.Int32(tpb)):
             c = fx.Int32(c)
             v = lld(fx.Int32(L_H) + c)
-            if v > fx.Int32(0):
+            # mrg: a packed count may have bit 31 set
+            if (v != fx.Int32(0)) if MRG_J else (v > fx.Int32(0)):
                 comm_ops.atomic_add_agent(
                     fx.Int64(arg_hist) + fx.Int64(c) * fx.Int64(4), v
                 )
@@ -1892,6 +1962,8 @@ def layout_phase(
             lst(fx.Int32(L_SB) + tid * fx.Int32(npes) + fx.Int32(s_), run_s)
             if lbid == fx.Int32(0):
                 wst(pf, pf_base, fx.Int32(s_ * epr) + tid, c_es)
+            if const_expr(MRG_J):
+                c_es = (c_es & fx.Int32(0xFFFF)) + c_es.shrui(fx.Int32(16))
             run_s = run_s + c_es
         lst(fx.Int32(L_T) + tid, run_s)
     if (lbid == fx.Int32(0)) & (tid < fx.Int32(npes)):
@@ -1914,6 +1986,50 @@ def layout_phase(
             run = run + tiles * fx.Int32(sbm)
         lst(L_TOT, run)
         lst(L_MET, met)
+    if const_expr(MRG_J):
+        # wave 1: the S place of each cell's first deferred row, behind every returned row, cells in (expert,
+        # source) order; -1 when the cell does not fit whole (block 0 also hands them to GEMM2 in ``pf``)
+        if (tid >= fx.Int32(64)) & (tid < fx.Int32(128)):
+            ln = tid - fx.Int32(64)
+            CPL = (EP + 63) // 64
+            n_r = fx.Int32(0)
+            n_d = fx.Int32(0)
+            for q in range_constexpr(CPL):
+                c = ln * fx.Int32(CPL) + fx.Int32(q)
+                v = (c < fx.Int32(EP)).select(
+                    lld(fx.Int32(L_BASE) + (c < fx.Int32(EP)).select(c, fx.Int32(0))),
+                    fx.Int32(0),
+                )
+                n_r = n_r + (v & fx.Int32(0xFFFF))
+                n_d = n_d + v.shrui(fx.Int32(16))
+            inc_r = _row_scan_i32(n_r)
+            inc_d = _row_scan_i32(n_d)
+            r_tot = fx.Int32(
+                rocdl.readfirstlane(
+                    T.i32, fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(63 * 4), inc_r))
+                )
+            )
+            run_d = r_tot + inc_d - n_d
+            for q in range_constexpr(CPL):
+                c = ln * fx.Int32(CPL) + fx.Int32(q)
+                ok = c < fx.Int32(EP)
+                cc = ok.select(c, fx.Int32(0))
+                d_c = ok.select(
+                    lld(fx.Int32(L_BASE) + cc).shrui(fx.Int32(16)), fx.Int32(0)
+                )
+                db = (run_d + d_c <= fx.Int32(MRG_SEND)).select(run_d, fx.Int32(-1))
+                if ok:
+                    lst(fx.Int32(L_DEF) + cc, db)
+                    if lbid == fx.Int32(0):
+                        wst(
+                            pf,
+                            pf_base,
+                            fx.Int32(PF_DEFB)
+                            + (cc % fx.Int32(npes)) * fx.Int32(epr)
+                            + cc // fx.Int32(npes),
+                            db,
+                        )
+                run_d = run_d + d_c
     fx.barrier()
     #    this block's share of every (e, s) cell: base = section(e) + source prefix + one atomic
     for c in range(tid, fx.Int32(EP), fx.Int32(tpb)):
@@ -1921,19 +2037,35 @@ def layout_phase(
         v = lld(fx.Int32(L_H) + c)
         taken = fx.Int32(0)
         if const_expr(not SOLO):
-            if v > fx.Int32(0):
+            if (v != fx.Int32(0)) if MRG_J else (v > fx.Int32(0)):
                 taken = fx.Int32(
                     comm_ops.atomic_add_agent(
                         cursor_addr + fx.Int64(c) * fx.Int64(4), v
                     )
                 )
-        lst(
-            fx.Int32(L_BASE) + c,
-            lld(fx.Int32(L_EB) + c // fx.Int32(npes)) + lld(fx.Int32(L_SB) + c) + taken,
-        )
+        if const_expr(MRG_J):
+            # returned rows from the cell's start, deferred rows behind all of the cell's returned rows
+            start = lld(fx.Int32(L_EB) + c // fx.Int32(npes)) + lld(fx.Int32(L_SB) + c)
+            t_d = taken.shrui(fx.Int32(16))
+            lst(
+                fx.Int32(L_DB) + c,
+                start + (lld(fx.Int32(L_BASE) + c) & fx.Int32(0xFFFF)) + t_d,
+            )
+            db = lld(fx.Int32(L_DEF) + c)
+            lst(fx.Int32(L_DS) + c, (db >= fx.Int32(0)).select(db + t_d, fx.Int32(-1)))
+            lst(fx.Int32(L_BASE) + c, start + (taken & fx.Int32(0xFFFF)))
+        else:
+            lst(
+                fx.Int32(L_BASE) + c,
+                lld(fx.Int32(L_EB) + c // fx.Int32(npes))
+                + lld(fx.Int32(L_SB) + c)
+                + taken,
+            )
     fx.barrier()
 
     rowmap_base = win + fx.Int64(OFF_ROWMAP)
+    link_base = pf_base + fx.Int64(PF_LINK * 4)
+    link = ptr_buf_tensor(link_base, fx.Int32) if MRG_J else None
 
     def place_routes():
         # 4. place every route
@@ -1941,13 +2073,45 @@ def layout_phase(
             w0, src = route_of(fx.Int32(i))
             e = stage[w0]
             cell = e * fx.Int32(npes) + src
-            slot = fx.Int32(
-                comm_ops.atomic_add_lds(lw(fx.Int32(L_SLOT) + cell), fx.Int32(1))
-            )
-            r = lld(fx.Int32(L_BASE) + cell) + slot
-            wst(rowmap, rowmap_base, r, stage[w0 + fx.Int32(1)])
-            wst(wts, arg_wts, r, stage[w0 + fx.Int32(2)])
-            wst(srcmap, arg_srcmap, r, stage[w0 + fx.Int32(3)])
+            if const_expr(MRG_J):
+                w3 = stage[w0 + fx.Int32(3)]
+                dfr = w3 < fx.Int32(0)
+                slot = fx.Int32(
+                    comm_ops.atomic_add_lds(
+                        lw(fx.Int32(L_SLOT) + cell),
+                        dfr.select(fx.Int32(1 << 16), fx.Int32(1)),
+                    )
+                )
+                s_d = slot.shrui(fx.Int32(16))
+                r = dfr.select(
+                    lld(fx.Int32(L_DB) + cell) + s_d,
+                    lld(fx.Int32(L_BASE) + cell) + (slot & fx.Int32(0xFFFF)),
+                )
+                wst(rowmap, rowmap_base, r, stage[w0 + fx.Int32(1)])
+                wst(wts, arg_wts, r, stage[w0 + fx.Int32(2)])
+                wst(srcmap, arg_srcmap, r, w3)
+                if dfr:
+                    # link[(token) * J + j] = (S row or -1, sort tile)
+                    ds = lld(fx.Int32(L_DS) + cell)
+                    li = (
+                        (w3 & fx.Int32(0x00FFFFFF)) * fx.Int32(MRG_J)
+                        + (w3.shrui(fx.Int32(28)) & fx.Int32(7))
+                    ) * fx.Int32(2)
+                    wst(
+                        link,
+                        link_base,
+                        li,
+                        (ds >= fx.Int32(0)).select(ds + s_d, fx.Int32(-1)),
+                    )
+                    wst(link, link_base, li + fx.Int32(1), r // fx.Int32(sbm))
+            else:
+                slot = fx.Int32(
+                    comm_ops.atomic_add_lds(lw(fx.Int32(L_SLOT) + cell), fx.Int32(1))
+                )
+                r = lld(fx.Int32(L_BASE) + cell) + slot
+                wst(rowmap, rowmap_base, r, stage[w0 + fx.Int32(1)])
+                wst(wts, arg_wts, r, stage[w0 + fx.Int32(2)])
+                wst(srcmap, arg_srcmap, r, stage[w0 + fx.Int32(3)])
 
     # 5. padding rows and the tile tables, one expert per block in turn
     eids = ptr_buf_tensor(arg_eids, fx.Int32)
@@ -2112,6 +2276,7 @@ def scheduler_phase(
     early=None,
     lay1=False,
     fold=0,
+    mrg=False,
 ):
     """The tile scheduler: ONE wave (``lane`` 0..63) of the comm workgroup. The GEMM workers do
     not look at the ready words at all: they take tickets and read the READY QUEUE this wave
@@ -2196,6 +2361,12 @@ def scheduler_phase(
             if lane == fx.Int32(0):
                 buf[trace_base + fx.Int32(SCH_TR_NT)] = fx.Int64(v)
 
+    MRG = int(bool(mrg))
+
+    def cell_rows(v):
+        """A layout cell's rows from its count (``mrg``: returned | deferred << 16)."""
+        return (v & fx.Int32(0xFFFF)) + v.shrui(fx.Int32(16)) if MRG else v
+
     sched = fx.Int64(arg_sched)
     exp_v = None
     if const_expr(early is not None):
@@ -2215,12 +2386,14 @@ def scheduler_phase(
                 t_c = fx.Int32(0)
                 if ec < fx.Int32(epr):
                     for s_ in range_constexpr(npes):
-                        t_c = t_c + fx.Int32(
-                            comm_ops.atomic_add_agent(
-                                fx.Int64(e_hist)
-                                + fx.Int64(ec * fx.Int32(npes) + fx.Int32(s_))
-                                * fx.Int64(4),
-                                fx.Int32(0),
+                        t_c = t_c + cell_rows(
+                            fx.Int32(
+                                comm_ops.atomic_add_agent(
+                                    fx.Int64(e_hist)
+                                    + fx.Int64(ec * fx.Int32(npes) + fx.Int32(s_))
+                                    * fx.Int64(4),
+                                    fx.Int32(0),
+                                )
                             )
                         )
                 tiles_c = (t_c + fx.Int32(sbm - 1)) // fx.Int32(sbm)
@@ -2262,8 +2435,8 @@ def scheduler_phase(
                 comm_ops.wait_lds_wave()
                 if lane < fx.Int32(epr):
                     for s_ in range_constexpr(npes):
-                        t_e = t_e + lld(
-                            fx.Int32(W_NEED) + lane * fx.Int32(npes) + fx.Int32(s_)
+                        t_e = t_e + cell_rows(
+                            lld(fx.Int32(W_NEED) + lane * fx.Int32(npes) + fx.Int32(s_))
                         )
                 comm_ops.wait_lds_wave()
                 for k in range_constexpr(NK):
@@ -2272,12 +2445,14 @@ def scheduler_phase(
             else:
                 if lane < fx.Int32(epr):
                     for s_ in range_constexpr(npes):
-                        t_e = t_e + fx.Int32(
-                            comm_ops.atomic_add_agent(
-                                fx.Int64(e_hist)
-                                + fx.Int64(lane * fx.Int32(npes) + fx.Int32(s_))
-                                * fx.Int64(4),
-                                fx.Int32(0),
+                        t_e = t_e + cell_rows(
+                            fx.Int32(
+                                comm_ops.atomic_add_agent(
+                                    fx.Int64(e_hist)
+                                    + fx.Int64(lane * fx.Int32(npes) + fx.Int32(s_))
+                                    * fx.Int64(4),
+                                    fx.Int32(0),
+                                )
                             )
                         )
             tiles_e = (t_e + fx.Int32(sbm - 1)) // fx.Int32(sbm)
@@ -2625,10 +2800,13 @@ class Stage1SdmaPrepare:
         n_dg = (self.quant_blocks + BAR_GROUP - 1) // BAR_GROUP
         self.done = torch.zeros((n_dg + 1) * BAR_STRIDE, **i32)
         # Per (expert, source) cells of the layout (left at zero by every call); GEMM2's
-        # plan-free inputs live behind them (``pf``): the [source][expert] counts, then
-        # land_off[p].
+        # plan-free inputs live behind them (``pf``, ``pf_words``): the [source][expert] counts,
+        # land_off[p], the deferred S bases and the link table of merged return rows.
         EP = self.epr * self.npes
-        self.lhist = torch.zeros(3 * EP + self.npes, **i32)
+        pfw, self.pf_defb, self.pf_link = pf_words(
+            self.epr, self.npes, max_tok, MRG_J_MAX
+        )
+        self.lhist = torch.zeros(2 * EP + pfw, **i32)
         self.lcursor = torch.zeros(EP, **i32)
         self.pf = self.lhist[2 * EP :]
         # The ready-first tile scheduler's words (``SCH_*``), with the 8 per-XCD lists behind

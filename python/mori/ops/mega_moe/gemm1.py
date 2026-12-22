@@ -253,7 +253,7 @@ def compile_gemm1_sdma(
     short_rows: int = 0, mid_rows: int = 0, fx_bits: int = 0, act: str = "silu", swiglu_alpha: float = 1.702,
     situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
     lay1: bool = False, khm: int = 0, epi_t0: int = 0, l2_g2bm: int = 256, early_wgs: int = 0,
-    early_frac: int = 0, fold_rows: int = 0,
+    early_frac: int = 0, fold_rows: int = 0, mrg: tuple = (),
 ):
     # fmt: on
     """Persistent GEMM1, one workgroup per CU, flat (m tile, n tile) work item per step.
@@ -458,8 +458,13 @@ def compile_gemm1_sdma(
         raise ValueError("kunroll: 1, or 2 with kpipe 1")
     # the tile split (``do_tile_split``) only covers this config; aiter turns it off at small batches
     split_ok = bool(pipe_weights and async_a_copy and mfma_amajor)
+    # ``mrg`` = (J, send rows, pf deferred word, pf link word): merged return rows (``dispatch.layout_phase``)
+    MRG = tuple(int(v) for v in mrg)
+    if MRG and not (len(MRG) == 4 and fuse_prepare and gate_arena is not None and not no_plan and not lay1
+                    and not fx_bits & 256):
+        raise ValueError("mrg: (J, send rows, pf words), with the fused prepare and its plan, not lay1 / solo")
     if gate_arena:
-        if lds_pool_bytes < layout_lds_words(gate_arena) * 4:
+        if lds_pool_bytes < layout_lds_words(gate_arena, bool(MRG)) * 4:
             raise ValueError("the LDS pool is too small to lend the layout its words")
     prepare_phase = None
     if fuse_prepare:
@@ -470,6 +475,7 @@ def compile_gemm1_sdma(
             trace=prep_trace, split=prep_split, unroll=prep_unroll, prep_block=total_threads,
             fused=True, no_plan=no_plan, solo=bool(fx_bits & 256), pub1=bool(fx_bits & 512),
             hoist=bool(fx_bits & 1024), lists=bool(fx_bits & 2048), lds_limit=lds_pool_bytes,
+            mrg_j=MRG[0] if MRG else 0,
         )
         if pcfg.nblocks != num_cu or pcfg.PB != total_threads:
             raise ValueError("the prepare's grid must be the GEMM1's grid")
@@ -607,7 +613,8 @@ def compile_gemm1_sdma(
                       + (f"_w1c{int(b_cache_modifier)}" if b_cache_modifier else "")
                       + (f"_oai{round(ALPHA * 1000)}" if ACT == "swigluoai" else "")
                       + (f"_situ{round(BETA * 1000)}_{round(LBETA * 1000)}" if ACT == "situv2" else "")
-                      + ("_rcp" if ACT == "silu" else ""),
+                                            + ("_rcp" if ACT == "silu" else "")
+                      + (f"_mg{MRG[0]}s{MRG[1]}" if MRG else ""),
                  known_block_size=[total_threads, 1, 1])
     def kernel(
         out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_w: fx.Tensor, tile_row_base: fx.Tensor,
@@ -1023,7 +1030,7 @@ def compile_gemm1_sdma(
                             fast=FAST_SCHED, fold=FOLD,
                             early=((fx.Int64(arg_lbar) + fx.Int64(LB_TOP), lb0 + fx.Int64(LB_NG), fx.Int64(arg_hist))
                                    if (FX_BITS & 64) and not LAY1_KEY else None),
-                            lay1=bool(LAY1_KEY),
+                            lay1=bool(LAY1_KEY), mrg=bool(MRG),
                         )
                 ph(2)
             else:
@@ -1066,7 +1073,7 @@ def compile_gemm1_sdma(
                         arg_met=arg_met, arg_ete=arg_ete, final_release=True,
                         signal_done=ready_first,
                         arg_ldone=fx.Int64(arg_sched) + fx.Int64(SCH_LDONE * 4),
-                        device_arm=device_arm, ph=ph, fx_bits=FX_BITS,
+                        device_arm=device_arm, ph=ph, fx_bits=FX_BITS, mrg=MRG,
                     )
                 stamp(trace_buf, fx.Int32(1))
                 ph(1)

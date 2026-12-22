@@ -53,7 +53,13 @@ from . import lever2 as _lever2
 from . import shared_big as _shb
 from ._vendor.small import config as _scfg
 from ._vendor.tensor_shim import _run_compiled
-from .dispatch import Arena, Stage1SdmaPrepare, prepare_lds_bytes, sched_lds_words
+from .dispatch import (
+    MRG_J_MAX,
+    Arena,
+    Stage1SdmaPrepare,
+    prepare_lds_bytes,
+    sched_lds_words,
+)
 from .small import (
     SmallPath,
     exchange_words,
@@ -122,9 +128,21 @@ _RET_PKT = (4, 2)
 _RET_DUAL_FROM: dict[tuple, int] = {
     (False, 4, 96, 5120, 2304, 6): 8192,  # V4.1 Flash EP4
     (True, 4, 96, 5120, 2304, 6): 4096,  # V4.1 Flash EP4
-    (True, 4, 96, 7168, 3072, 6): 4096,  # V4 Pro EP4
-    (True, 4, 32, 6144, 3072, 4): 1024,  # MiniMax M3 EP4
+    (True, 4, 32, 6144, 3072, 4): 4096,  # MiniMax M3 EP4
 }
+#: merged return rows (bf16 rows): a token's rows to one other rank leave it as fewer rows (its final row adds the J
+#: rows below it) in calls whose ``max_tokens`` (else ``m_max``) is at least these many tokens a rank, by (bf16 rows,
+#: ranks, experts a rank, hidden, inter, topk); such a call uses the build of max(T, the threshold) tokens
+_RET_MERGE_FROM: dict[tuple, int] = {
+    (True, 4, 96, 5120, 2304, 6): 1024,  # V4.1 Flash EP4
+    (True, 4, 96, 7168, 3072, 6): 1024,  # V4 Pro EP4
+    (True, 4, 32, 6144, 3072, 4): 1024,  # MiniMax M3 EP4
+    (True, 8, 48, 5120, 2304, 6): 1024,  # V4.1 Flash EP8
+    (True, 8, 48, 7168, 3072, 6): 1024,  # V4 Pro EP8
+    (True, 8, 16, 6144, 3072, 4): 1024,  # MiniMax M3 EP8
+}
+#: merged return rows: deferred rows a final row takes at most (J)
+_RET_MERGE_J = 2
 #: the compact receive capacity's padding unit (aiter's ``capacity_tile_m``)
 _UNIT = 128
 #: GEMM1's columns per tile (``_G1_TN``: narrower in the smallest calls)
@@ -260,9 +278,10 @@ _G2_WIDE_MIN_INTER = 3072
 #: rule bit 1: from 65 experts a rank no single-workgroup layout; below inter 3072, 128 x 512 GEMM2 items (+ half
 #: items) and the grid layout for the calls in _RULE_G2_SPANS. Bit 2: W1 / W2 streamed (_NT) while an expert's rows
 #: average at most 3/4 of a GEMM1 M tile
-#: bit 1's 128 x 512 calls by (bf16 rows, > 64 experts a rank): token ranges a rank (inclusive)
+#: bit 1's 128 x 512 calls by (bf16 rows, > 64 experts a rank): token ranges a rank (inclusive); with bf16 rows above
+#: 1024 every call merges its return rows (_RET_MERGE_FROM), faster with these items
 _RULE_G2_SPANS = {
-    (True, True): ((513, 1024), (2048, 2559)),
+    (True, True): ((513, 1 << 15),),
     (False, True): ((513, 1024), (2048, 4096)),
     (True, False): ((1024, 8192),),
     (False, False): ((513, 8192),),
@@ -634,6 +653,9 @@ class MegaMoeOp:
         self._g2_tail = _G2_TAIL.get((self._b16, world, epr, hidden, inter, topk), (1, 0))
         self._lay1_max = _LAY1_MAX
         self._ret_dual_from = _RET_DUAL_FROM.get((self._b16, world, epr, hidden, inter, topk), 1 << 30)
+        # merged return rows: (J, from tokens) or None, read by every call
+        mf = _RET_MERGE_FROM.get((self._b16, world, epr, hidden, inter, topk))
+        self._mg = None if mf is None else (_RET_MERGE_J, mf)
         self._g2_lay1 = True  # whether a call with the rule's 128 x 512 items may build its layout in one workgroup
         self._g2_spans = ((0, 1 << 30),)  # the token ranges of the calls with self._g2's items
         # GEMM1 tiles published at once (128-row and 64-row builds), GEMM1 fold tiles: in calls of these tokens
@@ -1001,11 +1023,30 @@ class MegaMoeOp:
             None, prep=prep, fuse=fuse, collect=True, **kw,
         )
 
+    def _merge_for(self, mt: int | None) -> int:
+        """Per call: J if the call merges its return rows, else 0. By ``max_tokens`` (else ``m_max``), so every rank
+        decides alike; a rank that does not merge returns a merging sender's rows each by itself."""
+        if self._mg is None or not self._b16:
+            return 0
+        j, thr = self._mg
+        if not 1 <= j <= MRG_J_MAX or thr <= max(self._lay1_max, _CHUNK_ROWS, _SOLO_MAX):
+            raise ValueError(f"_mg={self._mg}: J in 1..{MRG_J_MAX}, from more than "
+                             f"{max(self._lay1_max, _CHUNK_ROWS, _SOLO_MAX)} tokens")
+        return j if (self.m_max if mt is None else mt) >= thr else 0
+
     def _key(self, tokens: int, mt: int | None = None) -> tuple:
         """The build a big-path call of ``tokens`` (``mt``: ``max_tokens`` as passed) uses: (rows per GEMM1 M tile,
         ``pad_skip``, ``no_plan``, ``eager``, ``solo``, ``lay1``, ``cact``, the g1small choices, the
         GEMM2 item, the early workgroups, the sixteenths of GEMM1 they run first, the return over both engines, the
-        loads-first combine, GEMM1 tiles published at once with ``epi_t0``, GEMM1 fold tiles, GEMM2's ``tail``)."""
+        loads-first combine, GEMM1 tiles published at once with ``epi_t0``, GEMM1 fold tiles, GEMM2's ``tail``,
+        merged return rows' J). A merging call takes the build of max(``tokens``, the threshold), without ``tail``."""
+        mg = self._merge_for(mt)
+        if mg:
+            return self._key_of(max(tokens, self._mg[1]), mt)[:15] + (False, mg)
+        return self._key_of(tokens, mt) + (0,)
+
+    def _key_of(self, tokens: int, mt: int | None) -> tuple:
+        """``_key`` without merging."""
         solo = bool(self._fx & 256) and tokens <= _SOLO_MAX
         eager = bool(self._fx & 128) and tokens <= _CHUNK_ROWS
         te = max(tokens, mt or 0) if self._g1_mt else tokens
@@ -1053,12 +1094,12 @@ class MegaMoeOp:
         )
 
     def _build(self, key: tuple, x, ids, wts, w) -> _Build:
-        sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, tail = key
+        sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, tail, mg = key
         g2bm, g2bn, g2lr, g2hk = g2
         if g2 != _G2_DEFAULT and (g2bm == sbm or g2hk):
             # a row tile of one sort tile has no padding half to skip; with half_k the half item skips it
             pad_skip = False
-        key = (sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, tail)
+        key = (sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, tail, mg)
         b = self._builds.get(key)
         if b is not None:
             return b
@@ -1082,6 +1123,8 @@ class MegaMoeOp:
             kw["fold_rows"] = 16
         if lay1:
             kw["lay1"] = True
+        if mg:
+            kw["mrg"] = (mg, self.layout.send_rows, self.prep.pf_defb, self.prep.pf_link)
         info1, _ = self._gemm1_args(x, ids, wts, w, kw)
         comb = self._combine_act if cact else (self._combine_ldf if ldc else self._combine)
         cb = COMB_LDS.get(id(comb))  # the early combine's LDS: it alone reads the progress words
@@ -1097,6 +1140,7 @@ class MegaMoeOp:
             **({} if g2 == _G2_DEFAULT else dict(block_m=g2bm, block_n=g2bn, epi_lr=g2lr, half_k=g2hk)),
             **(dict(tail=True) if tail else {}),
             **(dict(b16_rows=True) if self._b16 else {}),
+            **(dict(mrg=(mg, self.prep.pf_defb, self.prep.pf_link)) if mg else {}),
         )
         info2 = _gemm2.BUILT[id(g2k)]
         launch = _fused.compile_fused(
@@ -1112,8 +1156,8 @@ class MegaMoeOp:
             + (f"_ew{early}" if early else "") + (f"f{efrac}" if efrac else "") + ("_rcp" if self.act == "silu" else "")
             + ("_situ" + "_".join(str(round(b * 1000)) for b in self.situ_betas) if self.situ_betas else "")
             + ("_cb16" if self._b16 else "")
-            + ("_r2" if dual else "") + ("_cl" if ldc else "") + self._disp_tag
-            + (f"_ce{_RET_PROG}" if cb else ""),
+            + ("_r2" if dual else "") + ("_cl" if ldc else "") + (f"_mg{mg}s{self.layout.send_rows}" if mg else "")
+            + self._disp_tag + (f"_ce{_RET_PROG}" if cb else ""),
             shared=self._shp, comb_lds=cb,
         )
         b = self._builds[key] = _Build(launch, kw)
@@ -1325,8 +1369,11 @@ class MegaMoeOp:
         can reach."""
         first: dict[tuple, tuple[int, int | None]] = {}
         top = min(self.m_max, self.max_tok)
+        # merged return rows key on max_tokens too: calls below the threshold do not merge
+        mg = self._mg[1] if self._mg is not None and self._b16 else None
         if self._g1_mt:  # early workgroups key on max_tokens: one call per piece between breakpoints
             bps = {a for a, *_ in self._g1_spans} | {b + 1 for _, b, *_ in self._g1_spans} | {self._g1_early_min}
+            bps |= {mg} if mg else set()
             for tokens in range(1, top + 1):
                 s = max(tokens, lo)
                 for mt in sorted({e for e in bps | {tokens + 1} if s < e <= top} | ({s} if s <= top else set())):
@@ -1336,6 +1383,8 @@ class MegaMoeOp:
             return list(first.values())
         for tokens in range(1, top + 1):
             first.setdefault(self._key(tokens), (tokens, None))
+            if mg and max(tokens, lo) < mg:
+                first.setdefault(self._key(tokens, max(tokens, lo)), (tokens, max(tokens, lo)))
         return list(first.values())
 
     def stats(self, reset: bool = True) -> dict[str, int]:

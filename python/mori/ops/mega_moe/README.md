@@ -280,6 +280,13 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
   the big path too.
 - `comb_rows="bf16"` (default): each row returns as
   `bf16(f32(row) * f32(weight))`, as aiter's `combine_wire="bf16"`.
+- Merged rows: with BF16 rows on DeepSeek V4.1 Flash, V4 Pro and MiniMax M3
+  (8 and 4 ranks), in calls whose `max_tokens` (else `m_max`) is 1024 or more,
+  the row of a token's highest expert on another rank returns as
+  `bf16(f32(row) + f32(row_0) + f32(row_1))`, where `row_0` and `row_1` are
+  its rows of the next lower experts on that rank (up to two, in expert
+  order), which do not return. A token with a repeated expert id merges
+  nothing.
 - `comb_rows="fp8"`: big-path rows return as 1x32 MX fp8, half the bytes (at
   EP4 a pass holds twice the tokens). On the small path MiniMax M3 still
   returns bf16 rows; on DeepSeek V4 a rank whose experts get many routed rows
@@ -329,9 +336,10 @@ Why these choices (measured on MI355X):
   leave earlier than large chunks, so less of the return is left when GEMM2
   ends. A run's remainder goes as a full packet that ends at its last row.
 - Large calls on 4 ranks send the return over both SDMA engines of a link,
-  which carry about 3% more than one: BF16 rows (twice the bytes) from T 4096,
-  on MiniMax M3 from T 1024; FP8 rows on V4.1 Flash from T 8192. On 8 ranks the
-  same traffic slows GEMM2 down by more than it saves.
+  which carry about 3% more than one: BF16 rows (twice the bytes) on V4.1
+  Flash and MiniMax M3 from T 4096, FP8 rows on V4.1 Flash from T 8192. On 8
+  ranks, and on V4 Pro EP4 with merged rows, the same traffic slows GEMM2 down
+  by as much as it saves or more.
 - From T 4096 the return keeps each link busy from its first put to its last
   landing: the bytes of the return, not their order, set its tail.
 - Some routed-only calls end GEMM2 differently: its last three rounds of
@@ -341,6 +349,12 @@ Why these choices (measured on MI355X):
   T 513-2048, V4 Pro EP8 T 768-1024, MiniMax M3 EP8 T 1024 and EP4
   T 513-1024; BF16 rows: V4.1 Flash EP8 T 1024), so a shared-expert op runs
   GEMM2 without it.
+- Merged rows ([Numerics](#numerics)) send fewer bytes. A GEMM2 item first
+  stores every row to its place. An item that holds final rows then waits for
+  the items that hold the rows merged into them (one completion bit for each
+  sort tile and column block), stores the sums over the final rows, and only
+  then counts toward its return chunk. An item takes its next ticket only
+  after that wait, so no claimed ticket waits behind it.
 - A token's rows come from up to 6 ranks, and almost every token has one in
   some rank's last return packets, so a token rarely gets its rows sooner;
   the gain is the sums done while the rest lands. With FP8 rows the calls
