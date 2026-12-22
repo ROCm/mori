@@ -35,18 +35,26 @@ aiter's license notice and its source.
 | DeepSeek V4.1 Flash | 4 | 384 (96) | 5120, 2304, 6 | `silu`, limit 10 | yes | yes (FP8, 32x32 block scales), prefill too | 8192 (32768 with `comb_rows="fp8"`) |
 | DeepSeek V4 Pro | 8 | 384 (48) | 7168, 3072, 6 | `silu`, limit 10 | yes | yes (FP8, 128x128 block scales), prefill too | 8192 |
 | DeepSeek V4 Pro | 4 | 384 (96) | 7168, 3072, 6 | `silu`, limit 10 | yes | yes (FP8, 128x128 block scales), prefill too | 8192 (16384 with `comb_rows="fp8"`) |
+| Kimi K3 (routed experts) | 8 | 896 (112) | 3584 (latent), 3072, 16 | `situv2`, betas 4 and 25 | big path | no | 4096 |
 
-- Prefill: every layout above computes the shared expert in the big-path
-  launch too (`shared_inter=`).
+- Prefill: every layout above but Kimi K3 computes the shared expert in the
+  big-path launch too (`shared_inter=`).
 - The fused shared expert takes FP8 weights. A MiniMax M3 checkpoint whose
   shared expert is MXFP4 passes it as `shared_dense=`.
 - A call larger than one pass runs as several passes inside the call, up to
-  `m_max` 32768.
+  `m_max` 32768. Kimi K3 calls of 8192 and 16384 tokens a rank are 2 and 4
+  passes: GEMM1's output for the worst-case routing stays under 2 GiB.
+- Kimi K3: the op computes the routed experts of its latent MoE. Pass `x`
+  after `routed_expert_down_proj` (hidden 3584) and apply the norm and the
+  up-projection to the result. Its shared expert takes the full hidden states
+  and is added after the up-projection, so run it outside the op:
+  `shared_inter=` raises `ValueError`, and `shared_dense=` would add it too
+  early. EP8 only: at EP4 a rank would own 224 experts (`ValueError`).
 - **Other shapes** (another model, or EPLB / redundant experts that change the
   experts per rank): every call takes the big path, decode included. The small
   path stays off with the default `small=None`; an explicit `small=256` /
   `512`, or any `shared_inter=`, raises `ValueError` in the constructor. The
-  activation must be `silu` or `swigluoai`.
+  activation must be `silu`, `swigluoai` or `situv2`.
 
 ## Usage
 
@@ -112,8 +120,9 @@ arguments on every rank (ranks that differ in `small`, `comb_rows`,
 | `hidden`, `inter` | | multiples of 256; a rank's W1 (`experts/world * inter * hidden` bytes) under 2 GiB |
 | `m_max` | | the most tokens one rank passes in one call: a power of two, at most 32768 |
 | `expert_weights` | `None` | weights bound to the instance; `None`: every call passes `expert_weights=` |
-| `act` | `"silu"` | `"silu"`: `silu(g) * u`; `"swigluoai"`: `g * sigmoid(alpha * g) * (u + 1)` (needs `swiglu_limit`) |
+| `act` | `"silu"` | `"silu"`: `silu(g) * u`; `"swigluoai"`: `g * sigmoid(alpha * g) * (u + 1)` (needs `swiglu_limit`); `"situv2"`: `b * tanh(g / b) * sigmoid(g) * lb * tanh(u / lb)` (needs both betas, no `swiglu_limit`) |
 | `swiglu_alpha` | 1.702 | `alpha` of `"swigluoai"` |
+| `situ_beta`, `situ_linear_beta` | `None` | `b` and `lb` of `"situv2"`: the model config's `activation_situ_beta` and `activation_situ_linear_beta` |
 | `swiglu_limit` | `None` | `L > 0`: `g = min(gate, L)`, `u = clamp(up, -L, L)` before the activation; `None`: no clamp. Compiled into the kernels |
 | `send_slack` | 4.0 | big path: the return send buffer holds this many times `m_max * topk` rows; rows past it take a slower CU-store path |
 | `small` | `None` | small-path capacity per rank. `None`: 256 if `m_max <= 256`, 512 if `m_max <= 512`, on a supported instance; else off. `0`: off. `256` / `512`: on at any `m_max`, `ValueError` if unsupported |
@@ -267,7 +276,8 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
   rows in f32 in top-k slot order and writes bf16.
 - Big path, `act="silu"`: GEMM1's SiLU is `g * v_rcp_f32(1 + exp2(-g log2 e))`
   (1 ulp) in place of the IEEE division, so some fp8 roundings differ from
-  aiter's. The small path keeps aiter's activation.
+  aiter's. The small path keeps aiter's activation, and `situv2` is aiter's on
+  the big path too.
 - `comb_rows="bf16"` (default): each row returns as
   `bf16(f32(row) * f32(weight))`, as aiter's `combine_wire="bf16"`.
 - `comb_rows="fp8"`: big-path rows return as 1x32 MX fp8, half the bytes (at
@@ -372,9 +382,10 @@ pytest tests/python/cco/test_mega_moe_shared.py         # 8 and 4 GPUs; needs Tr
   rounding points. Token counts up to 8192, graphs captured after `warmup()`,
   late ranks and uneven counts, hot routes, `-1` ids, empty ranks, the
   CU-store fallback, two layers with `out=`, calls past one pass, 2 / 4 / 8
-  ranks, both activations and both `comb_rows`, the small path (MiniMax M3,
-  DeepSeek V4.1 Flash; EP8 and EP4), small and big calls on one instance, and
-  what the constructor refuses.
+  ranks, all activations and both `comb_rows`, the small path (MiniMax M3,
+  DeepSeek V4.1 Flash; EP8 and EP4), small and big calls on one instance, Kimi
+  K3's 896 experts with ranks at very different token counts, and what the
+  constructor refuses.
 - `test_mega_moe_shared.py`: `shared_inter=` on all six layouts, bit for bit
   against the routed-only op plus ATOM's dense shared expert
   (`routed.add_(shared)`), eager and in graphs, with uneven, empty and late
@@ -391,7 +402,7 @@ constructor keywords; `--check` checks every arm against the reference;
 `--chain N` times N back-to-back layer calls in one graph, each layer with its
 own weights; `--hint` passes `max_tokens`; `--aiter` adds aiter's `MegaMoEV2`
 as an arm. `--net` picks the shape (`m3`, `flash` for DeepSeek V4.1 Flash,
-`v4_pro`, and a few corner shapes); `--routing` is `uniform`, `zipf` or `hot`. A run prints one `RESULT {json}`
+`v4_pro`, `k3`, and a few corner shapes); `--routing` is `uniform`, `zipf` or `hot`. A run prints one `RESULT {json}`
 per (arm, token count) and a final table.
 
 ```bash
@@ -478,6 +489,40 @@ rows and has SiLU only:
 | DeepSeek V4 Pro EP4 | 925 / 1282 | 2061 / 3871 | 8050 / 14198 |
 | MiniMax M3 EP8 | 392 / 486 | 1020 / 1603 | 3546 / 5952 |
 | MiniMax M3 EP4 | 511 / 693 | 1266 / 2174 | 4858 / 8076 |
+
+Kimi K3 EP8 (routed experts) runs decode and prefill on the big path, up to
+T 512 on an instance of `m_max` 512 and above on one of 16384 (which takes 5 to
+7 % longer from T 4 to 256, about 10 % at T 1, and no longer from T 384).
+aiter's staged route is its only one for this model at this commit. BF16 rows
+on both sides, aiter built for 256 and 512 tokens up to T 512 and for 1024 to
+16384 above:
+
+| T | 1 | 4 | 16 | 64 | 128 | 256 | 384 | 512 |
+|---|---|---|---|---|---|---|---|---|
+| mori us | 164 | 258 | 395 | 431 | 440 | 460 | 519 | 566 |
+| aiter us | 236 | 373 | 514 | 601 | 633 | 744 | 823 | 1025 |
+| mori / aiter | 0.69 | 0.69 | 0.77 | 0.72 | 0.69 | 0.62 | 0.63 | 0.55 |
+
+| T | 513 | 768 | 1024 | 2048 | 4096 | 8192 | 16384 |
+|---|---|---|---|---|---|---|---|
+| mori us | 572 | 673 | 849 | 1333 | 2283 | 4562 | 9131 |
+| aiter us | 1028 | 1159 | 1464 | 2436 | 4063 | 7710 | 14422 |
+| mori / aiter | 0.56 | 0.58 | 0.58 | 0.55 | 0.56 | 0.59 | 0.63 |
+
+FP8 rows on both sides, aiter built for 1024 tokens up to T 512 (its staged
+route sends FP8 rows from there) and as above past it:
+
+| T | 1 | 4 | 16 | 64 | 128 | 256 | 384 | 512 |
+|---|---|---|---|---|---|---|---|---|
+| mori us | 173 | 266 | 401 | 438 | 447 | 463 | 504 | 536 |
+| aiter us | 247 | 381 | 530 | 608 | 659 | 774 | 882 | 1070 |
+| mori / aiter | 0.70 | 0.70 | 0.76 | 0.72 | 0.68 | 0.60 | 0.57 | 0.50 |
+
+| T | 513 | 768 | 1024 | 2048 | 4096 | 8192 | 16384 |
+|---|---|---|---|---|---|---|---|
+| mori us | 539 | 593 | 798 | 1259 | 2146 | 4284 | 8585 |
+| aiter us | 1103 | 1226 | 1525 | 2513 | 4232 | 7989 | 15012 |
+| mori / aiter | 0.49 | 0.48 | 0.52 | 0.50 | 0.51 | 0.54 | 0.57 |
 
 Prefill with the fused shared expert (BF16 rows; `shared_inter` 2304 on
 DeepSeek V4.1 Flash, 3072 on DeepSeek V4 Pro and MiniMax M3), warm: the fused

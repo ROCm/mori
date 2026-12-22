@@ -53,7 +53,7 @@ from . import lever2 as _lever2
 from . import shared_big as _shb
 from ._vendor.small import config as _scfg
 from ._vendor.tensor_shim import _run_compiled
-from .dispatch import Arena, Stage1SdmaPrepare, sched_lds_words
+from .dispatch import Arena, Stage1SdmaPrepare, prepare_lds_bytes, sched_lds_words
 from .small import (
     SmallPath,
     exchange_words,
@@ -92,6 +92,7 @@ _G1_EARLY_SPANS: dict[tuple, tuple] = {
     (True, 4, 96, 7168, 3072, 6): ((1152, 2047, 128, 8),),
     (True, 8, 48, 5120, 2304, 6): (),  # V4.1 Flash EP8: _G1_EARLY_B16_EP8 by max_tokens
     (True, 8, 48, 7168, 3072, 6): (),  # V4 Pro EP8
+    (True, 8, 112, 3584, 3072, 16): ((768, 4096, 144, 11),),  # Kimi K3 EP8
 }
 #: layouts whose spans serve only the call's largest rank: a lighter rank above the value takes the rule by max_tokens
 _G1_SPAN_TOP = {
@@ -148,6 +149,8 @@ _FOLD_CALL: dict[tuple, tuple] = {
     ),  # V4 Pro EP8
     (True, 8, 48, 7168, 3072, 6): ((929, 1280), (1889, 2303), (2945, 3264)),
     (True, 8, 16, 6144, 3072, 4): ((961, 1072),),  # MiniMax M3 EP8
+    (True, 8, 112, 3584, 3072, 16): ((896, 1024),),  # Kimi K3 EP8
+    (False, 8, 112, 3584, 3072, 16): ((896, 1024),),
 }
 #: the combine of the blocks that own a token, for calls with fewer tokens than combine blocks
 _COMB_ACT = 2
@@ -165,6 +168,7 @@ _SBM128_FROM = {
     (4, 96, 7168, 3072, 6): (1024, 1024),  # V4 Pro EP4
     (4, 96, 5120, 2304, 6): (1024, 768),  # V4.1 Flash EP4
     (4, 32, 6144, 3072, 4): (1024, 513),  # M3 EP4
+    (8, 112, 3584, 3072, 16): (352, 352),  # Kimi K3 EP8
 }
 #: calls of at most this many tokens on a rank build the layout in one workgroup (above it every worker does)
 _LAY1_MAX = 512
@@ -238,6 +242,7 @@ _RULE_DEFAULT: dict[tuple, int] = {
         ((4, 96, 7168, 3072, 6), 3),  # V4 Pro EP4
         ((8, 48, 5120, 2304, 6), 3),  # V4.1 Flash EP8
         ((8, 48, 7168, 3072, 6), 2),  # V4 Pro EP8 (bit 1 changes nothing there)
+        ((8, 112, 3584, 3072, 16), 3),  # Kimi K3 EP8
     )
 }
 
@@ -504,8 +509,8 @@ class MegaMoeOp:
     def __init__(self, comm, *, experts: int, topk: int, hidden: int, inter: int, m_max: int,
                  expert_weights: MegaMoeWeights | None = None, swiglu_limit: float | None = None,
                  send_slack: float = 4.0, _head_rows: int | tuple | None = None, act: str = "silu",
-                 swiglu_alpha: float = 1.702, small: int | None = None, shared_inter: int | None = None,
-                 comb_rows: str | None = None):
+                 swiglu_alpha: float = 1.702, situ_beta: float | None = None, situ_linear_beta: float | None = None,
+                 small: int | None = None, shared_inter: int | None = None, comb_rows: str | None = None):
         # fmt: on
         """``m_max``: the most tokens a rank passes in one call, a power of two up to 32768 (the
         windows are sized for it; token indices are packed with ``log2(m_max)`` bits). Past what one pass of
@@ -520,7 +525,9 @@ class MegaMoeOp:
         window). ``_head_rows`` (tuning, not API): rows of the first dispatch puts of each run (int or tuple).
         ``act``: GEMM1's gated activation, ``"silu"`` (``silu(gate) * up``) or ``"swigluoai"``
         (``gate * sigmoid(swiglu_alpha * gate) * (up + 1)``, MiniMax M3; needs a ``swiglu_limit``), with the
-        gate clamped above and up to +-``swiglu_limit``.
+        gate clamped above and up to +-``swiglu_limit``, or ``"situv2"`` (``situ_beta * tanh(gate / situ_beta) *
+        sigmoid(gate) * situ_linear_beta * tanh(up / situ_linear_beta)``; Kimi K3: 4 and 25, its config's
+        ``activation_situ_beta`` / ``activation_situ_linear_beta``; needs both, takes no ``swiglu_limit``).
         ``small``: the small path's token capacity per rank. ``None`` (auto): 256 / 512 when ``m_max`` <=
         256 / 512 on a supported instance (gfx950 with 256 CUs, (world, experts per rank, hidden, inter,
         topk) in ``small.LAYOUTS``, uncached cco windows, the layout's ``act``: ``"swigluoai"`` for MiniMax M3,
@@ -581,7 +588,7 @@ class MegaMoeOp:
             raise ValueError(f"experts={experts} must divide evenly over {world} ranks")
         epr = experts // world
         if epr > 128:
-            raise ValueError(f"at most 128 experts per rank, got {epr}")
+            raise ValueError(f"at most 128 experts per rank, got {epr} ({experts} on {world} ranks)")
         # the B loaders' byte offsets are signed 32-bit
         if epr * inter * hidden >= 1 << 31:
             raise ValueError(f"{epr} experts per rank: their W1 ({epr * inter * hidden} B) is 2 GiB or more")
@@ -622,12 +629,26 @@ class MegaMoeOp:
         if self._g1_tn and ((2 * inter) % self._g1_tn or (2 * inter) // self._g1_tn > 32):
             self._g1_tn = 0
         self.swiglu_limit = None if swiglu_limit is None else float(swiglu_limit)
-        if act not in ("silu", "swigluoai"):
-            raise ValueError(f"act must be 'silu' or 'swigluoai', got {act!r}")
+        if act not in ("silu", "swigluoai", "situv2"):
+            raise ValueError(f"act must be 'silu', 'swigluoai' or 'situv2', got {act!r}")
         if act == "swigluoai" and self.swiglu_limit is None:
             raise ValueError("swigluoai requires a swiglu_limit")
+        betas = (situ_beta, situ_linear_beta)
+        if act == "situv2" and (self.swiglu_limit is not None or not all(b is not None and b > 0 for b in betas)):
+            raise ValueError(
+                f"situv2 needs situ_beta > 0 and situ_linear_beta > 0 and takes no swiglu_limit, got {betas} and "
+                f"{swiglu_limit}"
+            )
+        if act != "situv2" and betas != (None, None):
+            raise ValueError(f"situ_beta / situ_linear_beta are for act='situv2', got act={act!r}")
         self.act, self.swiglu_alpha = act, float(swiglu_alpha)
+        self.situ_betas = tuple(float(b) for b in betas) if act == "situv2" else None
         self.shared_inter = int(shared_inter or 0)
+        if self.shared_inter and act == "situv2":
+            raise ValueError(
+                f"shared_inter={shared_inter}: Kimi K3's shared expert takes the full hidden states and is added after the "
+                "routed sum's norm and up-projection; compute it and add it outside the op"
+            )
         if self.shared_inter and (world, epr, hidden, inter, topk) not in _scfg.SH_FORMAT:
             raise ValueError(
                 f"shared_inter={shared_inter}: the fused shared expert supports (world, experts per rank, hidden, "
@@ -669,6 +690,9 @@ class MegaMoeOp:
         # 128-row tiles from this many tokens (64 below), from 0 when the capacity has too many 64-row tiles
         sbm_from = _SBM128_FROM.get((world, epr, hidden, inter, topk), (1025, 1025))[int(self._b16)]
         self._sbm_from = sbm_from if _sbm64_small(arena, hidden) else 0
+        # the narrow tile only where its LDS pool holds the prepare (896 experts: not at 64 rows)
+        if self._g1_tn and prepare_lds_bytes(experts)[1] > _gemm1.pool_bytes(self._sort_block_m(1), self._g1_tn):
+            self._g1_tn = 0
         # the small path's capacity (0 = off) and its cache-scope level (1 = window stores written through)
         arch = torch.cuda.get_device_properties(self.device).gcnArchName.split(":")[0]
         self._small_cap = small_cap_rule(
@@ -903,6 +927,8 @@ class MegaMoeOp:
         )
         if self.act != "silu":
             kw.update(act=self.act, swiglu_alpha=self.swiglu_alpha)
+        if self.situ_betas:
+            kw.update(zip(("situ_beta", "situ_linear_beta"), self.situ_betas))
         kw.update(_TILE_OPT)
         kw.update(_TILE_OPT_SBM[sbm])
         if sbm == 128:
@@ -1040,6 +1066,7 @@ class MegaMoeOp:
             + (f"_ldf{self._comb_ldf}" if self._comb_ldf else "")
             + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}{'t' if tail else ''}")
             + (f"_ew{early}" if early else "") + (f"f{efrac}" if efrac else "") + ("_rcp" if self.act == "silu" else "")
+            + ("_situ" + "_".join(str(round(b * 1000)) for b in self.situ_betas) if self.situ_betas else "")
             + ("_cb16" if self._b16 else "")
             + ("_r2" if dual else "") + ("_cl" if ldc else "") + self._disp_tag,
             shared=self._shp,

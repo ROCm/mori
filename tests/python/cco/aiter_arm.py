@@ -236,7 +236,7 @@ def make_aiter_layer(
         int(net["hidden"]),
         int(net["inter"]),
     )
-    act, limit = net.get("act", "silu"), float(net.get("swiglu_limit", 0.0))
+    act, limit = net.get("act", "silu"), float(net.get("swiglu_limit") or 0.0)
     if act == "swigluoai" and abs(float(net.get("swiglu_alpha", 1.702)) - 1.702) > 1e-6:
         raise ValueError("aiter's swigluoai has alpha 1.702 baked in")
     if route == "large" or (route in ("fused_silu", "large_silu") and act != "silu"):
@@ -261,6 +261,11 @@ def make_aiter_layer(
         act=act,
         combine_wire=combine_wire,
         device=device.index,
+        **(
+            dict(zip(("situ_beta", "situ_linear_beta"), net["situ_betas"]))
+            if act == "situv2"
+            else {}
+        ),
     )
     from aiter.jit.utils.chip_info import get_gfx_runtime
 

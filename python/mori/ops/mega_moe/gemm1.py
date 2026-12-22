@@ -251,6 +251,7 @@ def compile_gemm1_sdma(
     xcd_steal: int = 1, fin_off: bool = False, sa_pack: bool = False, a_dbuf: int = 0,
     epi_remat: int = 0, epi_lean: int = 0, device_arm: bool = False, ph_addr: int = 0, l2_state: int = 0, l2_bmx: int = 0,
     short_rows: int = 0, mid_rows: int = 0, fx_bits: int = 0, act: str = "silu", swiglu_alpha: float = 1.702,
+    situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
     lay1: bool = False, khm: int = 0, epi_t0: int = 0, l2_g2bm: int = 256, early_wgs: int = 0,
     early_frac: int = 0, fold_rows: int = 0,
 ):
@@ -513,11 +514,13 @@ def compile_gemm1_sdma(
         raise ValueError("early_frac: 1..15, with early_wgs and epi_t0")
     ER_KEY = int(epi_remat)
     EL_KEY = int(bool(epi_lean))
-    # the GEMM1 epilogue's activation (closure scalars, so in the JIT key): "silu" or "swigluoai"
-    if act not in ("silu", "swigluoai") or (act == "swigluoai" and swiglu_limit <= 0):
-        raise ValueError(f"act={act!r}: 'silu' or 'swigluoai' (with swiglu_limit > 0)")
+    # the GEMM1 epilogue's activation (closure scalars, so in the JIT key): "silu", "swigluoai" or "situv2"
+    if act not in ("silu", "swigluoai", "situv2") or (act == "swigluoai" and swiglu_limit <= 0) or (
+            act == "situv2" and (swiglu_limit > 0 or not (situ_beta > 0 and situ_linear_beta > 0))):
+        raise ValueError(f"act={act!r}: 'silu', 'swigluoai' (swiglu_limit > 0) or 'situv2' (no limit, betas > 0)")
     ACT = str(act)
     ALPHA = float(swiglu_alpha) if act == "swigluoai" else 0.0
+    BETA, LBETA = (float(situ_beta), float(situ_linear_beta)) if act == "situv2" else (1.0, 1.0)
     XB = sched_xcd_base(gate_arena) if xcd_order else 0    # words of ``sched``
     # ``device_arm``: ``Stage1SdmaPrepare.arm`` inside the kernel (the fused prepare's start + the layout), so a
     # stage1 call needs no host-side routing counts and no arm kernels
@@ -603,6 +606,7 @@ def compile_gemm1_sdma(
                       + ("_ly2" if LAY1_KEY else "")
                       + (f"_w1c{int(b_cache_modifier)}" if b_cache_modifier else "")
                       + (f"_oai{round(ALPHA * 1000)}" if ACT == "swigluoai" else "")
+                      + (f"_situ{round(BETA * 1000)}_{round(LBETA * 1000)}" if ACT == "situv2" else "")
                       + ("_rcp" if ACT == "silu" else ""),
                  known_block_size=[total_threads, 1, 1])
     def kernel(
@@ -682,14 +686,14 @@ def compile_gemm1_sdma(
             out_rsrc=None, out_scale_rsrc=os_rsrc, sorted_rsrc=trb_rsrc, tokens=0, inter_dim=inter_dim,
             m_repeat=m_repeat, num_acc_n=num_acc_n, sort_block_m=sort_block_m, tile_n=tile_n,
             num_waves=num_waves, lds_out=c_tile, swiglu_limit=swiglu_limit, always_valid=True,
-            out_tensor=out, evec=8, act=ACT, swiglu_alpha=ALPHA,
+            out_tensor=out, evec=8, act=ACT, swiglu_alpha=ALPHA, situ_beta=BETA, situ_linear_beta=LBETA,
         )
         # ``fold_rows``: the tail rows' epilogue (one m-repeat, the C rows at the pool's start)
         epi_t = SiluQuantEpilogue(
             out_rsrc=None, out_scale_rsrc=os_rsrc, sorted_rsrc=trb_rsrc, tokens=0, inter_dim=inter_dim,
             m_repeat=1, num_acc_n=num_acc_n, sort_block_m=sort_block_m, tile_n=tile_n,
             num_waves=num_waves, lds_out=c_tile, swiglu_limit=swiglu_limit, always_valid=True,
-            out_tensor=out, evec=8, act=ACT, swiglu_alpha=ALPHA,
+            out_tensor=out, evec=8, act=ACT, swiglu_alpha=ALPHA, situ_beta=BETA, situ_linear_beta=LBETA,
         ) if FOLD else None
 
         tid = fx.thread_idx.x

@@ -69,7 +69,8 @@ For each token `t` of this rank:
 `W1[e]` is `[2*I, H]` with rows `[gate | up]`. `W2[e]` is `[H, I]`. With
 `swiglu_limit = L > 0` the inputs are clamped first, `g = min(gate, L)` and
 `u = clamp(up, -L, L)`. `act="silu"` gives `silu(g) * u`;
-`act="swigluoai"` gives `g * sigmoid(alpha * g) * (u + 1)`.
+`act="swigluoai"` gives `g * sigmoid(alpha * g) * (u + 1)`; `act="situv2"`
+gives `b * tanh(g / b) * sigmoid(g) * lb * tanh(u / lb)`, unclamped.
 
 The layer rounds in three places, as aiter's `MegaMoEV2` with `quant="a8w4"`:
 
@@ -132,7 +133,8 @@ has more detail and the measurements.
 ```python
 MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max,
           expert_weights=None, swiglu_limit=None, send_slack=4.0,
-          act="silu", swiglu_alpha=1.702, small=None, shared_inter=None,
+          act="silu", swiglu_alpha=1.702, situ_beta=None,
+          situ_linear_beta=None, small=None, shared_inter=None,
           comb_rows=None)
 ```
 
@@ -142,7 +144,8 @@ MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max,
 | `hidden`, `inter` | `H` and `I`, multiples of 256 |
 | `m_max` | the largest token count per rank and call, a power of two up to 32768; above one pass (section 7) a call runs as several passes |
 | `expert_weights` | this rank's experts as a `MegaMoeWeights`; `None`: every call passes `expert_weights=` |
-| `act`, `swiglu_alpha` | `"silu"` or `"swigluoai"` (section 1; needs a `swiglu_limit`); `swiglu_alpha` is used by `"swigluoai"` |
+| `act`, `swiglu_alpha` | `"silu"`, `"swigluoai"` (needs a `swiglu_limit`) or `"situv2"` (section 1); `swiglu_alpha` is used by `"swigluoai"` |
+| `situ_beta`, `situ_linear_beta` | `b` and `lb` of `"situv2"`, which needs both and takes no `swiglu_limit`: the model config's `activation_situ_beta` and `activation_situ_linear_beta` |
 | `swiglu_limit` | `None`: no clamp; `L > 0`: the clamp in section 1. Compiled into the kernels, so it belongs to the instance |
 | `send_slack` | big path: the return send buffer holds this many times `m_max * topk` rows; rows past it take a slower CU-store path |
 | `small` | the small path's capacity per rank. `None`: 256 / 512 when `m_max` <= 256 / 512 on a supported layout with its activation and a `swiglu_limit`, else off; `0`: off; `256` / `512`: on at any `m_max`, `ValueError` when unsupported |
@@ -252,8 +255,13 @@ shape runs on the big path only:
 | DeepSeek V4.1 Flash | 4 | 384, 6, 5120, 2304 | `"silu"`, 10.0 | yes | yes, 32x32 blocks, prefill too | 8192 / 32768 |
 | DeepSeek V4 Pro | 8 | 384, 6, 7168, 3072 | `"silu"`, 10.0 | yes | yes, 128x128 blocks, prefill too | 8192 / 8192 |
 | DeepSeek V4 Pro | 4 | 384, 6, 7168, 3072 | `"silu"`, 10.0 | yes | yes, 128x128 blocks, prefill too | 8192 / 16384 |
+| Kimi K3, routed experts | 8 | 896, 16, 3584, 3072 | `"situv2"` (betas 4 and 25), `None` | no | no | 4096 / 4096 |
 
-- Prefill: every layout computes the shared expert on the big path too.
+- Prefill: the six layouts compute the shared expert on the big path too.
+- Kimi K3: pass `x` after `routed_expert_down_proj` and apply the norm and the
+  up-projection to the result. The shared expert takes the full hidden states
+  and is added after the up-projection, so it stays in the model. EP8 only: at
+  EP4 a rank would own 224 experts (`ValueError`).
 - A call above one pass runs as `n = ceil(max_tokens / pass)` passes of
   `ceil(max_tokens / n)` rows (`m_max` without `max_tokens`).
 - Other shapes, including EPLB or redundant experts that change the experts
@@ -329,7 +337,7 @@ pytest tests/python/cco/test_mega_moe_shared.py         # needs Triton and aiter
 `test_mega_moe_op.py` runs 8, 4 and 2 ranks against a torch reference that
 emulates the three rounding points, on both paths: token counts, graphs, late
 ranks and uneven counts, hot routes, `-1` ids, empty ranks, the CU-store
-fallback, several layers, calls past one pass, both activations, both
+fallback, several layers, calls past one pass, all activations, both
 `comb_rows`, and what the constructor refuses. `test_mega_moe_shared.py`
 checks `shared_inter=` on the six layouts bit for bit against the routed-only
 op plus the dense shared expert, on both paths. The README lists the cases

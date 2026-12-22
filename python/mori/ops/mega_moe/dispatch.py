@@ -438,6 +438,16 @@ QLS_PAY = 64 * GROUP  # 2048 B
 QLS_STRIDE = QLS_PAY + 64 * 4  # + 256 B of scale dwords = 2304 B per wave
 
 
+def prepare_lds_bytes(experts, prep_block=PREP_BLOCK):
+    """(start of the quant's staging, LDS bytes) of the prepare for ``experts`` global experts, without ``lists``."""
+    # per-block counts | per-expert bases | per-block cursors | ``cum`` | stage_routes' last-block flag, own word (at
+    # epr 1, 3*npes words IS cum[0])
+    qls = _align16(4 * experts * 4 + 4)
+    # the quant store swizzle: one round of 64 groups per WAVE (2048 payload + 256 scale bytes), reused round after
+    # round (a round is swizzled, read back into registers and stored to every destination before the next one)
+    return qls, qls + prep_block // 64 * QLS_STRIDE
+
+
 def _stage_round_lds(lds_pay, lds_sc, lane, e8m0, words):
     """First half of the quant store swizzle: lane ``L`` writes the 32 quantised bytes
     of ITS group at ``lds_pay + L * 32`` and its e8m0 scale (zero-extended to a dword) at
@@ -778,6 +788,10 @@ def make_prepare_phase(
     # (each load or returning atomic issued after a remote store waits for it)
     HOIST = int(hoist)
     E = npes * epr
+    if NOPLAN and not (SOLO or PUB1 or HOIST) and E > PB:
+        raise ValueError(
+            f"no_plan without fx_bits bit 512 or 1024: at most {PB} experts, got {E}"
+        )
     NW = quant_blocks  # the blocks that own tokens (every worker)
     nblocks = quant_blocks + 1
     n_bar_groups = (nblocks + BAR_GROUP - 1) // BAR_GROUP
@@ -785,16 +799,7 @@ def make_prepare_phase(
     # grid barrier follows the placement)
     bar2_off = (n_bar_groups + 1) * BAR_STRIDE * 4
     bar3_off = 2 * bar2_off
-    # per-block counts | per-expert bases | per-block cursors | ``cum``
-    lds_bytes = (
-        4 * E * 4 + 4
-    )  # + stage_routes' last-block flag, own word (at epr 1, 3*npes words IS cum[0])
-    # the quant store swizzle: one round of 64 groups per WAVE (2048 payload + 256 scale bytes),
-    # reused round after round. Sizing it from the groups a wave owns in one go (RPS * 64 * 32 B)
-    # would cost RPS times as much for nothing: a round is swizzled, read back into registers,
-    # and stored to every destination before the next round reuses the LDS.
-    LDS_QLS = _align16(lds_bytes)
-    lds_bytes = LDS_QLS + PW * QLS_STRIDE
+    LDS_QLS, lds_bytes = prepare_lds_bytes(E, PB)
     if lds_bytes > 64 * 1024:
         raise ValueError(
             f"quant store swizzle: {PW} waves x {QLS_STRIDE} B of staging plus {LDS_QLS} B of "
@@ -983,14 +988,16 @@ def make_prepare_phase(
             else:
                 fx.barrier()
             # need (a receiver running the plan build waits for my whole run) and the counts, then the flags
-            if tid < fx.Int32(E):
-                dn = tid // fx.Int32(epr)
-                n_dn = fx.Int32(comm_ops.load_i32_lds(l_rows + fx.Int64(dn) * fx.Int64(4)))
-                comm_ops.store_i32_global_system_monotonic(
-                    peer_addr(w, wb, ws, HOIST, dn, arena.off_need)
-                    + fx.Int64(fx.Int32(rank * epr) + tid - dn * fx.Int32(epr)) * fx.Int64(4),
-                    chunks_for_rows(n_dn, arena),
-                )
+            for j in range_constexpr((E + PB - 1) // PB):  # a thread an expert, PB experts a pass
+                ge = tid if j == 0 else tid + fx.Int32(j * PB)
+                if ge < fx.Int32(E):
+                    dn = ge // fx.Int32(epr)
+                    n_dn = fx.Int32(comm_ops.load_i32_lds(l_rows + fx.Int64(dn) * fx.Int64(4)))
+                    comm_ops.store_i32_global_system_monotonic(
+                        peer_addr(w, wb, ws, HOIST, dn, arena.off_need)
+                        + fx.Int64(fx.Int32(rank * epr) + ge - dn * fx.Int32(epr)) * fx.Int64(4),
+                        chunks_for_rows(n_dn, arena),
+                    )
             if tid < fx.Int32(npes):
                 d = tid
                 routes_d = fx.Int32(comm_ops.load_i32_lds(l_routes + fx.Int64(d) * fx.Int64(4)))

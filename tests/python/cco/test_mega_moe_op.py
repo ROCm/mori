@@ -27,7 +27,8 @@ route on one rank's experts, ``-1`` ids, a rank with no tokens, the P2P fallback
 layers through one instance with ``out=``, the SDMA self-test, and what the constructor
 refuses. MiniMax M3's small path (``small=``, ``max_tokens=``), alone and mixed with the big
 one on an instance; skipped where the path is off. DeepSeek V4.1 Flash with its 384 experts: 96 a rank
-on 4 ranks through every big-path case, and its small path at EP4 and EP8.
+on 4 ranks through every big-path case, and its small path at EP4 and EP8. Kimi K3's routed experts (112 a
+rank, top-16, ``act="situv2"``) on the big path.
 """
 
 from __future__ import annotations
@@ -194,6 +195,47 @@ def test_swigluoai_activation():
         assert not bad, (key, bad)
 
 
+@requires_world
+def test_kimi_k3():
+    """Kimi K3's routed experts on 8 ranks (896 experts, 112 a rank, top-16, hidden 3584, ``act="situv2"``)
+    through every case, both ``comb_rows``."""
+    for rows in ("bf16", "fp8"):
+        recs = _run_cases("--case", "all", "--net", "k3", "--comb-rows", rows)
+        for key in (
+            "correct",
+            "skew",
+            "spread",
+            "routes",
+            "layers",
+            "p2p",
+            "warmup",
+            "overflow_rows",
+        ):
+            bad = [(i, r) for i, r in enumerate(recs[key]) if not r["ok"]]
+            assert not bad, (rows, key, bad)
+        assert sum(r["rows"] for r in recs["p2p"]) > 0, recs["p2p"]
+
+
+@requires_world
+def test_kimi_k3_calls_of_two_passes():
+    """One pass holds 4096 K3 tokens: 8192 and 5000 tokens per rank run as two."""
+    recs = _run_cases("--case", "big", "--net", "k3")
+    bad = [(i, r["checks"]) for i, r in enumerate(recs["big"]) if not r["ok"]]
+    assert not bad, bad
+
+
+@requires_world
+def test_more_experts_than_threads_and_a_full_combine():
+    """K3's 896 experts exceed a workgroup's 512 threads: the one-workgroup prepare (at most 64 tokens) must
+    still write every expert's ``need`` for a rank with a larger call. And the combine at its limit of 128 inv
+    slots a block (4096 tokens, top-16), even and uneven (``case_edges``)."""
+    recs = _run_cases("--case", "edges", "--net", "k3")
+    for key in ("need", "stale", "full"):
+        assert key in recs, recs
+        bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
+        assert not bad, (key, bad)
+
+
 @_gpus(4)
 def test_the_largest_token_count():
     """``T == m_max == 1 << 15`` on 4 ranks (hidden 2048, inter 256, 16 experts, top-1): the
@@ -333,6 +375,12 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
             "m_max_not_pow2",
             "m_max_too_large",
             "swiglu_limit_zero",
+            "situ_no_betas",
+            "situ_with_limit",
+            "situ_betas_for_silu",
+            "k3_ep4",
+            "k3_small",
+            "k3_shared",
             "from_aiter_bad_shape",
             "experts_over_128_per_rank",
             "w1_2gib",
@@ -345,6 +393,8 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
         assert r["weights_not_preshuffled_type"].startswith("rejected: TypeError"), r
         assert r["from_aiter_ok"] == "accepted", r
         assert r["experts_128_per_rank"] == "accepted", r
+        assert r["k3"] == "accepted", r
+        assert "outside the op" in r["k3_shared"], r
         assert r["small_coh_wide_fp8"] == "accepted", r
         for key in ("small_wrong_act", "small_shared_v4_pro"):
             assert r[key].startswith("rejected: ValueError"), (key, r)

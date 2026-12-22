@@ -37,6 +37,8 @@ or stale expert row moves its token by about ``1 / sqrt(topk)``.
 call against the BF16-row reference. ``--case fp8rows`` sends such calls on purpose and checks them against the
 mix only (``--seed``: other weights and inputs).
 Where the small path is off (an unsupported node) they print a skip.
+``--net k3`` (Kimi K3's routed experts, 112 a rank on 8 ranks) with ``--case edges``: more experts than a
+workgroup's threads and the combine at its slot limit.
 An op with BF16 combine rows (``comb_rows="bf16"``, the default) is checked against the BF16-row reference on
 the big path too, at ``B16_ROW_TOL`` a row (``ROW_TOL`` on ``MAX_TOKENS_NET``) and relL2 ``B16_L2_TOL``.
 
@@ -56,6 +58,7 @@ import torch.nn.functional as F
 
 from mori.cco import Communicator, UniqueId
 from mori.ops.mega_moe import MegaMoeOp, MegaMoeWeights, preshuffle_weights
+from mori.tensor_utils import from_gpu_ptr
 
 #: DeepSeek V4.1 Flash's MoE layer, with fewer experts to keep the reference small.
 NET = dict(
@@ -80,6 +83,16 @@ NET_M3 = dict(
     act="swigluoai",
     swiglu_alpha=1.702,
 )
+#: Kimi K3's routed experts at EP8 (``--net k3``): the latent hidden, 112 experts a rank, no clamp
+NET_K3 = dict(
+    hidden=3584,
+    inter=3072,
+    experts=896,
+    topk=16,
+    swiglu_limit=None,
+    act="situv2",
+    situ_betas=(4.0, 25.0),
+)
 
 
 #: ``--comb-rows``: the ops' ``comb_rows=`` (empty: the op's default)
@@ -87,13 +100,14 @@ COMB_ROWS = {}
 
 
 def _op_kw():
-    """``act=`` / ``swiglu_alpha=`` for the op (none for silu) and
+    """``act=`` and its ``swiglu_alpha=`` / betas for the op (none for silu) and
     ``comb_rows=`` (``--comb-rows``)."""
-    act = (
-        {}
-        if NET["act"] == "silu"
-        else dict(act=NET["act"], swiglu_alpha=NET["swiglu_alpha"])
-    )
+    act = {}
+    if NET["act"] == "swigluoai":
+        act = dict(act=NET["act"], swiglu_alpha=NET["swiglu_alpha"])
+    elif NET["act"] == "situv2":
+        b, lb = NET["situ_betas"]
+        act = dict(act=NET["act"], situ_beta=b, situ_linear_beta=lb)
     return {**act, **COMB_ROWS}
 
 
@@ -125,6 +139,10 @@ UNEVEN = (256, 1, 0, 17, 3, 0, 128, 5)
 #: an uneven big-path call whose ranks fall on both sides of the per-call build thresholds (GEMM1 tile height,
 #: single-workgroup layout, GEMM2 item, streamed weights): rank r runs SPREAD[r]
 SPREAD = (2048, 700, 300, 0, 4096, 17, 1024, 129)
+#: ``--case edges``: at most 64 tokens (the one-block prepare) on every rank but one, which has EDGE_BIG
+EDGE_SOLO, EDGE_BIG = (64, 17, 1, 0, 33, 64, 5, 48), 1024
+#: ``--case edges``: the largest pass and just below it (at top-16: 128 inv slots a combine block, and fewer)
+EDGE_FULL = (4096, 4095, 4096, 0, 3585, 4096, 512, 4033)
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
@@ -242,9 +260,13 @@ class Model:
                     continue
                 h = xq[t] @ self.w1[le].float().T
                 gate, up = h[:, :inter], h[:, inter:]
-                if lim > 0:
+                if lim:
                     gate, up = gate.clamp(max=lim), up.clamp(-lim, lim)
-                if NET["act"] == "swigluoai":
+                if NET["act"] == "situv2":
+                    b, lb = NET["situ_betas"]
+                    act = b * torch.tanh(gate / b) * torch.sigmoid(gate)
+                    act = mx_fp8(act * lb * torch.tanh(up / lb))
+                elif NET["act"] == "swigluoai":
                     act = mx_fp8(
                         gate * torch.sigmoid(NET["swiglu_alpha"] * gate) * (up + 1.0)
                     )
@@ -456,6 +478,54 @@ def case_uneven(op, model, world, calls=3):
         "ok": all(r[0] for r in res),
         "checks": [[t[model.rank], *r[1:]] for r, t in zip(res, toks)],
     }
+
+
+def _all_ok(ok) -> bool:
+    """Whether every rank's ``ok`` holds (collective)."""
+    oks = [None] * dist.get_world_size()
+    dist.all_gather_object(oks, bool(ok))
+    return all(oks)
+
+
+def case_edges(op, model, world):
+    """``need``: one rank at ``EDGE_BIG`` tokens (it starts an expert once ``need`` chunks of each source have
+    landed), the others at ``EDGE_SOLO`` (one workgroup writes ``need``, a thread an expert). The words, zeroed
+    before the call, must hold the source's whole run for every expert. ``stale``: the same call after one of
+    ``m_max`` tokens on every rank, whose larger words would keep a rank with a stale one waiting for good, so only
+    if ``need`` passed. ``full``: back-to-back calls at ``EDGE_FULL``."""
+    a, rank, checks, ok = op.prep.arena, model.rank, [], True
+    shape = (a.npes, a.experts_per_rank)
+    words = from_gpu_ptr(op.prep.mem.ptr + a.off_need, shape, torch.int32)
+    for salt, big in ((900, world // 2), (901, world - 1)):
+        ts = [EDGE_SOLO[r % len(EDGE_SOLO)] for r in range(world)]
+        ts[big] = EDGE_BIG
+        x, ids, wts = model.inputs(rank, ts[rank], salt)
+        words.zero_()
+        torch.cuda.synchronize()
+        dist.barrier()
+        out = op(x, wts, ids).clone()
+        torch.cuda.synchronize()
+        dist.barrier()
+        wrong = {}  # {source: experts whose word is not its run's chunks}
+        for s in range(world):
+            sid = model.inputs(s, ts[s], salt)[1]
+            rows = int(((sid >= 0) & (sid // model.epr == rank)).any(1).sum())
+            n = int((words[s] != a.host_chunks(rows)).sum())
+            if n and s != big:
+                wrong[s] = n
+        r = _verify(op, model, out, ts, salt)
+        checks.append([big, ts[rank], wrong, *r[1:]])
+        ok &= r[0] and not wrong
+    res = {"need": {"ok": ok, "checks": checks}}
+    if not _all_ok(ok):
+        return res
+    x, ids, wts = model.inputs(rank, op.max_tok, 910)
+    op(x, wts, ids)
+    x, ids, wts = model.inputs(rank, ts[rank], 911)
+    r = _verify(op, model, op(x, wts, ids).clone(), ts, 911)
+    res["stale"] = {"ok": r[0], "checks": [ts[rank], *r[1:]]}
+    res["full"] = case_skew(op, model, world, list(EDGE_FULL[:world]))
+    return res
 
 
 def case_routes(op, model, world, routes=None):
@@ -685,6 +755,9 @@ def case_reject(comm, world):
         "m_max_not_pow2": dict(m_max=100),
         "m_max_too_large": dict(m_max=1 << 16),
         "swiglu_limit_zero": dict(swiglu_limit=0.0),
+        "situ_no_betas": dict(act="situv2"),
+        "situ_with_limit": dict(act="situv2", situ_beta=4.0, situ_linear_beta=25.0, swiglu_limit=10.0),
+        "situ_betas_for_silu": dict(situ_beta=4.0, situ_linear_beta=25.0),
     }.items():  # fmt: skip
         out[name] = _outcome(lambda: MegaMoeOp(comm, **{**base, **kw}).close())
     if world == 8:
@@ -705,6 +778,16 @@ def case_reject(comm, world):
         out["small_wrong_act"] = _outcome(lambda: MegaMoeOp(comm, **flash).close())
         psh = dict(pro, m_max=512, small=512, shared_inter=3072, **oai)
         out["small_shared_v4_pro"] = _outcome(lambda: MegaMoeOp(comm, **psh).close())
+        # Kimi K3: routed experts at EP8 on the big path; not 224 experts a rank (EP4), nor its shared expert
+        k3 = {k: NET_K3[k] for k in ("experts", "topk", "hidden", "inter", "act")}
+        k3.update(m_max=256, situ_beta=4.0, situ_linear_beta=25.0)
+        for name, kw in {
+            "k3": {},
+            "k3_ep4": dict(experts=224 * world),
+            "k3_small": dict(small=256),
+            "k3_shared": dict(shared_inter=3072),
+        }.items():
+            out[name] = _outcome(lambda: MegaMoeOp(comm, **{**k3, **kw}).close())
     # ranks that disagree must raise on every rank, whatever the setting sizes
     r0 = comm.rank == 0
     for name, kw in {
@@ -868,6 +951,7 @@ def main():
             "all",
             "big",
             "max_tokens",
+            "edges",
             "reject",
             "small",
             "fp8rows",
@@ -878,10 +962,10 @@ def main():
     )
     p.add_argument(
         "--net",
-        choices=("flash", "m3", "v4flash"),
+        choices=("flash", "m3", "v4flash", "k3"),
         default="flash",
         help="flash: V4-Flash with 64 experts; m3: MiniMax M3 (the small path's shape); v4flash: V4.1-Flash with "
-        "384 experts",
+        "384 experts; k3: Kimi K3's routed experts",
     )
     p.add_argument(
         "--act",
@@ -908,6 +992,8 @@ def main():
         NET.update(NET_M3)
     elif args.net == "v4flash":
         NET.update(NET_V4FLASH)
+    elif args.net == "k3":
+        NET.update(NET_K3)
     if args.act == "swigluoai":
         NET.update(act="swigluoai", swiglu_alpha=1.702, swiglu_limit=7.0)
     elif args.act == "silu":
@@ -939,6 +1025,9 @@ def main():
         **skw,
         **COMB_ROWS,
     )
+    if args.case == "all":
+        # its later ops: a new one's device communicator can split the hole of a closed one's largest window
+        vmm *= 2
     with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
         if args.case == "reject":
             results.append(("reject", case_reject(comm, world)))
@@ -1004,6 +1093,8 @@ def main():
                     results.append(("hint_rejects", case_hint_rejects(op, model)))
                 elif args.case == "max_tokens":
                     results.append(("max_tokens", case_max_tokens(op, model, world)))
+                elif args.case == "edges":
+                    results.extend(case_edges(op, model, world).items())
                 elif args.case == "passes":
                     results.append(("passes", case_passes(op, model, world)))
                 elif args.case == "all":

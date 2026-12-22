@@ -103,6 +103,17 @@ NETS = {
         swiglu_alpha=1.702,
         swiglu_limit=10.0,
     ),
+    # Kimi K3: the routed experts of its latent MoE (hidden 3584), 112 a rank at EP8; no clamp
+    "k3": dict(
+        experts=896,
+        topk=16,
+        hidden=3584,
+        inter=3072,
+        act="situv2",
+        swiglu_alpha=1.702,
+        situ_betas=(4.0, 25.0),
+        swiglu_limit=None,
+    ),
     # V4 Pro with EPLB at EP8: 384 + 64 redundant experts (56 a rank)
     "v4_pro_eplb": dict(
         experts=448,
@@ -186,10 +197,14 @@ def mx_fp8_w(w: torch.Tensor):
     return q.view(R, K), (e + 127).to(torch.uint8).view(R, K // 32), deq
 
 
-def act_ref(gate, up, act, limit, alpha):
+def act_ref(gate, up, act, limit, alpha, betas=None):
     """fp32 activation of the reference (before the MX fp8 rounding of its output)."""
+    if act == "situv2":
+        # aiter MegaMoEV2 act="situv2": beta * tanh(gate / beta) * sigmoid(gate) * lbeta * tanh(up / lbeta)
+        b, lb = betas
+        return b * torch.tanh(gate / b) * torch.sigmoid(gate) * lb * torch.tanh(up / lb)
     if act == "silu":
-        if limit > 0:
+        if limit:
             gate, up = gate.clamp(max=limit), up.clamp(-limit, limit)
         return F.silu(gate) * up
     if act == "swigluoai":
@@ -346,7 +361,16 @@ class Model:
         for e in torch.unique(ids[ids >= 0]).tolist():
             t, k = (ids == e).nonzero(as_tuple=True)
             h = xq[t] @ self.w1d[e].float().T
-            a = mx_fp8(act_ref(h[:, :inter], h[:, inter:], act, limit, alpha))
+            a = mx_fp8(
+                act_ref(
+                    h[:, :inter],
+                    h[:, inter:],
+                    act,
+                    limit,
+                    alpha,
+                    self.net.get("situ_betas"),
+                )
+            )
             y = (a @ self.w2d[e].float().T) * wts[t, k, None]
             out.index_add_(0, t, mx_fp8(y))
             out32.index_add_(0, t, y)
@@ -413,7 +437,16 @@ def run_diag(diag, model, net, rank, world, act, lim, alpha):
             cs = []
             for k, e in enumerate(ids[t].tolist()):
                 h = xq @ model.w1d[e].float().T
-                a = mx_fp8(act_ref(h[:, :inter], h[:, inter:], act, lim, alpha))
+                a = mx_fp8(
+                    act_ref(
+                        h[:, :inter],
+                        h[:, inter:],
+                        act,
+                        lim,
+                        alpha,
+                        net.get("situ_betas"),
+                    )
+                )
                 cs.append(mx_fp8((a @ model.w2d[e].float().T) * w[t, k])[0])
             for i in odd:
                 d = rows[i] - maj
@@ -1119,6 +1152,8 @@ def main():
     )
     if op_has_act:
         op_kw.update(act=act, swiglu_alpha=net["swiglu_alpha"])
+    if act == "situv2":
+        op_kw.update(zip(("situ_beta", "situ_linear_beta"), net["situ_betas"]))
     results, checks = [], []
     n_copies = (args.chain_copies or args.chain) if args.chain > 1 else 1
     if model.sh_obj is not None:
