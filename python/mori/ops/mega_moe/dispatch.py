@@ -83,7 +83,7 @@ PREP_SLOTS = 10
 #: Bump when ``layout_phase`` / ``prepare_phase`` (or anything else a kernel calls through a
 #: module-level helper) changes: FlyDSL's cache key sees the kernel's own source and closure
 #: scalars, not the source of the helpers it calls, so this goes into the kernel names.
-PHASES_VER = 15
+PHASES_VER = 18
 
 
 def lds_only_barrier():
@@ -1053,24 +1053,29 @@ def make_prepare_phase(
             # no expert sections: a block's rows of run ``d`` start where its reservation says
             for g in range(tid, fx.Int32(E), fx.Int32(PB)):
                 comm_ops.store_i32_lds(lds_base + fx.Int64(g) * fx.Int64(4), fx.Int32(0))
-        # (no_plan: no thread takes this branch; ``cum`` / ``cnt`` / ``lds_cum`` are not built)
-        if tid < fx.Int32(0 if NOPLAN else npes):
+        # (no_plan: no wave takes this branch; ``cum`` / ``cnt`` / ``lds_cum`` are not built)
+        # wave ``d`` scans destination ``d``'s experts, a lane each: one load a lane, not a chain of ``epr``
+        if wave < fx.Int32(0 if NOPLAN else npes):
             run = fx.Int32(0)
-            for e in range_constexpr(epr):
-                h = hist[tid * fx.Int32(epr) + fx.Int32(e)]
-                at_b = lds_base + fx.Int64(tid * fx.Int32(epr) + fx.Int32(e)) * fx.Int64(4)
-                if const_expr(LISTS):
-                    comm_ops.store_i32_lds(at_b, run + fx.Int32(comm_ops.load_i32_lds(at_b)))
-                else:
-                    comm_ops.store_i32_lds(at_b, run)
-                run = run + h
-                comm_ops.store_i32_lds(
-                    lds_cum + fx.Int64(tid * fx.Int32(epr) + fx.Int32(e)) * fx.Int64(4), run
-                )
-                if bid == fx.Int32(0):
-                    cum[tid * fx.Int32(epr) + fx.Int32(e)] = run
-            if bid == fx.Int32(0):
-                cnt[tid] = run
+            for c_ in range_constexpr((epr + 63) // 64):
+                e = lane + fx.Int32(64 * c_)
+                g = wave * fx.Int32(epr) + e
+                h = fx.Int32(0)
+                if e < fx.Int32(epr):
+                    h = hist[g]
+                incl = _wave_inclusive_scan_i32(h, lane) + run
+                if e < fx.Int32(epr):
+                    at_b = lds_base + fx.Int64(g) * fx.Int64(4)
+                    if const_expr(LISTS):
+                        comm_ops.store_i32_lds(at_b, incl - h + fx.Int32(comm_ops.load_i32_lds(at_b)))
+                    else:
+                        comm_ops.store_i32_lds(at_b, incl - h)
+                    comm_ops.store_i32_lds(lds_cum + fx.Int64(g) * fx.Int64(4), incl)
+                    if bid == fx.Int32(0):
+                        cum[g] = incl
+                run = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(63 * 4), incl))))
+            if (bid == fx.Int32(0)) & (lane == fx.Int32(0)):
+                cnt[wave] = run
         fx.barrier()
         # This block's tokens for ``g`` take the rows ``base[g] + (what earlier blocks took) ...``:
         # one atomic per (block, g) reserves them, instead of one per token (bit 2048 with a plan: taken above).
@@ -1844,20 +1849,28 @@ def layout_phase(
     #    reads (``pf`` behind ``hist``: [s][e] counts, then the land_off words the owners published)
     pf_base = fx.Int64(arg_hist) + fx.Int64(2 * EP * 4)
     pf = ptr_buf_tensor(pf_base, fx.Int32)
+    if const_expr(not SOLO):
+        # the counts once a block, on consecutive words, into ``L_BASE`` (free until the shares below)
+        for c in range(tid, fx.Int32(EP), fx.Int32(tpb)):
+            c = fx.Int32(c)
+            if const_expr(fx_bits & 4096):
+                lst(
+                    fx.Int32(L_BASE) + c,
+                    fx.Int32(
+                        comm_ops.load_i32_global_system(
+                            fx.Int64(arg_hist) + fx.Int64(c) * fx.Int64(4)
+                        )
+                    ),
+                )
+            else:
+                lst(fx.Int32(L_BASE) + c, hist[c])
+        fx.barrier()
     if tid < fx.Int32(epr):
         run_s = fx.Int32(0)
         for s_ in range_constexpr(npes):
-            if const_expr(SOLO):
-                c_es = lld(fx.Int32(L_H) + tid * fx.Int32(npes) + fx.Int32(s_))
-            elif const_expr(fx_bits & 4096):
-                c_es = fx.Int32(
-                    comm_ops.load_i32_global_system(
-                        fx.Int64(arg_hist)
-                        + fx.Int64(tid * fx.Int32(npes) + fx.Int32(s_)) * fx.Int64(4)
-                    )
-                )
-            else:
-                c_es = hist[tid * fx.Int32(npes) + fx.Int32(s_)]
+            c_es = lld(
+                fx.Int32(L_H if SOLO else L_BASE) + tid * fx.Int32(npes) + fx.Int32(s_)
+            )
             lst(fx.Int32(L_SB) + tid * fx.Int32(npes) + fx.Int32(s_), run_s)
             if lbid == fx.Int32(0):
                 wst(pf, pf_base, fx.Int32(s_ * epr) + tid, c_es)
@@ -2115,6 +2128,10 @@ def scheduler_phase(
     W_F = max_tiles + 2
     W_X = max_tiles + 2 + SCHED_WAVE_LANES
     W_NEED = W_X + 8  # ``fast``: need[s * epr + e]
+    # bit 64, ``fast``, epr <= 64: the counts are read with the need table
+    NEED_EARLY = early is not None and fast and not full_wait and epr <= 64
+    HW = npes * epr
+    NK = (HW + 63) // 64
 
     def lw(i):
         return L + fx.Int64(i) * fx.Int64(4)
@@ -2176,16 +2193,50 @@ def scheduler_phase(
                     lst(fx.Int32(t), ec)
         else:
             t_e = fx.Int32(0)
-            if lane < fx.Int32(epr):
-                for s_ in range_constexpr(npes):
-                    t_e = t_e + fx.Int32(
-                        comm_ops.atomic_add_agent(
-                            fx.Int64(e_hist)
-                            + fx.Int64(lane * fx.Int32(npes) + fx.Int32(s_))
-                            * fx.Int64(4),
-                            fx.Int32(0),
+            if const_expr(NEED_EARLY):
+                # counts and need in one round of consecutive loads; the counts pass through the need words of LDS
+                hv, nv = [], []
+                for k in range_constexpr(NK):
+                    i_ = lane + fx.Int32(64 * k)
+                    i_ = (i_ < fx.Int32(HW)).select(i_, fx.Int32(0))
+                    hv.append(
+                        fx.Int32(
+                            comm_ops.load_i32_global_system(
+                                fx.Int64(e_hist) + fx.Int64(i_) * fx.Int64(4)
+                            )
                         )
                     )
+                    nv.append(
+                        fx.Int32(
+                            comm_ops.load_i32_global_system(
+                                win + fx.Int64(OFF_NEED) + fx.Int64(i_) * fx.Int64(4)
+                            )
+                        )
+                    )
+                for k in range_constexpr(NK):
+                    if lane + fx.Int32(64 * k) < fx.Int32(HW):
+                        lst(fx.Int32(W_NEED + 64 * k) + lane, hv[k])
+                comm_ops.wait_lds_wave()
+                if lane < fx.Int32(epr):
+                    for s_ in range_constexpr(npes):
+                        t_e = t_e + lld(
+                            fx.Int32(W_NEED) + lane * fx.Int32(npes) + fx.Int32(s_)
+                        )
+                comm_ops.wait_lds_wave()
+                for k in range_constexpr(NK):
+                    if lane + fx.Int32(64 * k) < fx.Int32(HW):
+                        lst(fx.Int32(W_NEED + 64 * k) + lane, nv[k])
+            else:
+                if lane < fx.Int32(epr):
+                    for s_ in range_constexpr(npes):
+                        t_e = t_e + fx.Int32(
+                            comm_ops.atomic_add_agent(
+                                fx.Int64(e_hist)
+                                + fx.Int64(lane * fx.Int32(npes) + fx.Int32(s_))
+                                * fx.Int64(4),
+                                fx.Int32(0),
+                            )
+                        )
             tiles_e = (t_e + fx.Int32(sbm - 1)) // fx.Int32(sbm)
             incl_e = _wave_inclusive_scan_i32(tiles_e, lane)
             total_q = fx.Int32(
@@ -2230,7 +2281,7 @@ def scheduler_phase(
     if const_expr(xcd_n):
         if lane < fx.Int32(8):
             lst(fx.Int32(W_X) + lane, fx.Int32(0))
-    if const_expr(fast and not full_wait):
+    if const_expr(fast and not full_wait and not NEED_EARLY):
         for i_ in range(lane, fx.Int32(npes * epr), fx.Int32(SCHED_WAVE_LANES)):
             i_ = fx.Int32(i_)
             lst(
