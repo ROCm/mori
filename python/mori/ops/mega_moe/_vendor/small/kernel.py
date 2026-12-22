@@ -1672,7 +1672,7 @@ def compile_mega_moe_stage1(
     if ARRIVE:
         assert int(arrive) in (1, 3) and PROD_PTR and len(prod_ptr) == 8 and experts_per_rank <= 64
         assert not front_split and int(fuse_mtpr) * int(fuse_topk) < 1 << _HDR_COUNT_BITS
-        assert not ARR or not (n_major or g1_pair or g2_steal or int(g1_sk) > 1 or tok_done), "arrive bit 2: plain units"
+        assert not ARR or not (g1_pair or int(g1_sk) > 1 or tok_done), "arrive bit 2: whole units of one m-tile or a pair"
         HDR_OFF, ARR_OFF = int(prod_ptr[6]), int(prod_ptr[7])
         peer_off["arr"] = ARR_OFF
     # mori prod_early: bit 1: the producer CTAs send their tokens before the entry state's loads (epoch,
@@ -1875,13 +1875,13 @@ def compile_mega_moe_stage1(
         ring_pf1, ring_nb1 = G1_PF, max(ring_nb1, G1_PF + 2)
     if G2_PF:
         ring_pf2, ring_nb2 = G2_PF, max(ring_nb2, G2_PF + 2)
-    # aiter's routed bodies of BF16 combine rows (Gemm1Knobs): rank-local, no address, product or K order changes.
+    # aiter's routed bodies (Gemm1Knobs): rank-local, no address, product or K order changes.
     # w_reuse: the full-height GEMM1 / GEMM2 bodies read their weights through the cache iff the m-tile's expert has
     # another m-tile (its weight tile is read again), else streamed, instead of by the plan's cached_w.
-    # tile16: an m-tile of at most 16 rows of 32 runs the 32-row bodies' ring with one active row tile.
+    # tile16 (BF16 rows): an m-tile of at most 16 rows of 32 runs the 32-row bodies' ring with one active row tile.
     BF16_BODY = bf16_rows_always and not a_fp4 and not tok_done and not g1_pair
     W_REUSE, TILE16 = bool(w_reuse), bool(tile16)
-    assert not W_REUSE or (BF16_BODY and int(b_nt) != 0), "w_reuse: BF16 rows, a streaming b_nt"
+    assert not W_REUSE or (int(b_nt) != 0 and not (a_fp4 or tok_done or g1_pair)), "w_reuse: a streaming b_nt"
     assert not TILE16 or (BF16_BODY and sort_block_m == 32 and not g2_epi_lean and not g1_sk
         and 16 % (NUM_WAVES * (64 // (g2_bn // 8))) == 0), "tile16: 32-row m-tiles, wide BF16 rows"
     # mori: g1_sk = S in (2, 4): an XCD slice's GEMM1 units past its CTAs run as S K-pieces each when the

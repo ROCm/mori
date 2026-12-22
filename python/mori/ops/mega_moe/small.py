@@ -50,7 +50,7 @@ LAYOUTS = (
 #: each layout's activation, the one auto turns the path on for (mirrors config.LAYOUT_ACT)
 LAYOUT_ACT = dict(zip(LAYOUTS, ("swigluoai",) * 2 + ("silu",) * 4 + ("situv2",)))
 #: the layouts whose window has the arrive dispatch's count headers and arrival words (config's ``arrive``)
-ARRIVE_LAYOUTS = LAYOUTS[:2]
+ARRIVE_LAYOUTS = LAYOUTS[:4]
 #: token capacities per rank (aiter's DEFAULT_SMALL_M_MTPRS)
 CAPS = (256, 512)
 _ALIGN = 256

@@ -106,8 +106,8 @@ def test_layout_sizes(cap, layout):
     want = {
         M3_LAYOUTS[0]: (37.1, 74.3),
         EP4: (18.9, 37.9),
-        V4P8: (43.9, 87.9),
-        V41F8: (31.8, 63.6),
+        V4P8: (44.7, 89.4),
+        V41F8: (32.6, 65.1),
         V41F4: (21.7, 43.3),
         V4P4: (29.7, 59.4),
         K3: (38.7, 77.5),
@@ -556,6 +556,7 @@ def test_overrides(cap, layout):
         same_math = {
             *C.EXTRA_KWARGS,
             *C.DEFAULT_KWARGS,
+            "fused",
             "num_dispatch_cu",
             "local_counts",
             "prod_cnt_first",
