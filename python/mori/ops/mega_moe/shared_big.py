@@ -22,6 +22,8 @@
 """The shared expert of a big-path call (``MegaMoeOp(shared_inter=...)``), a phase of the one-launch kernel
 (``fused``): MXFP8 weights with row-major 1x32 scales (DeepSeek V4's block scales expanded to them); swigluoai
 (MiniMax M3) or the clamped SiLU-mul (DeepSeek V4), x and the activation quantized in groups of 32 (V4 Pro: 128).
+MiniMax M3's MXFP4 checkpoint (``fp4``): E2M1 weights, x and activation (AITER's per_1x32 FP4 quant), the same tiles
+with a 128-byte K step as two 128-K MFMAs an accumulator.
 
 Workgroups 1.. take items by ticket after their GEMM2 phase, before handoff B: first the x quant items (one queue),
 then the GEMM1 items from 8 queues, one per XCD (workgroup ``bid`` runs on XCD ``bid % 8``), its own first and the
@@ -81,6 +83,7 @@ from ._vendor.small.shared_expert import (
     _quant_words,
     _set_fp32_denormals,
     _silu_mul_bf16,
+    _store_quant,
     _swiglu_oai_bf16,
     make_shared_xquant,
 )
@@ -89,12 +92,11 @@ from .gemm2 import opaque_i32
 from .lever2 import WT_CM
 
 #: in the kernel name (``fused``): bump when this module or a helper it calls changes
-SH_VER = 10
+SH_VER = 11
 #: rows of a GEMM item, of an x-quant item; activation columns of a GEMM1 item, hidden columns of a GEMM2 item
 SH_BM, SH_QR, SH_N1, SH_N2 = 128, 32, 128, 256
-#: rows of an A half, 16-row MFMA tiles of a wave in it; steady K steps per rolled iteration (LDS and scale slots
-#: back in place)
-_HALF, _NTA, _PER = SH_BM // 2, SH_BM // 64, 2 * Mxfp8ScaleLds.CHUNK
+#: rows of an A half, 16-row MFMA tiles of a wave in it
+_HALF, _NTA = SH_BM // 2, SH_BM // 64
 #: state (int32): [quant ticket, GEMM1 queues' tickets, GEMM2 queues' tickets | pad][quant items done per row
 #: block][GEMM1 items done per row block]
 _W0, _NX = 32, 8
@@ -215,6 +217,62 @@ class _ScaleLds(Mxfp8ScaleLds):
                 )
 
 
+def _half_frag(v, h):
+    """Words ``4 h .. 4 h + 3`` of an S2R fragment as an MFMA operand."""
+    frag = fx.make_rmem_tensor(4, fx.Int32)
+    w = Vec(v)
+    frag.store(Vec.from_elements([w[4 * h + i] for i in range_constexpr(4)], fx.Int32))
+    return frag
+
+
+class _Mfma4(Mfma16x16x128):
+    """``Mfma16x16x128`` on E2M1 operands: a lane's 32 bytes of a 128-byte K step (256 values) are two 128-K MFMAs,
+    its first four words K [0, 128) of the step; every accumulator takes the first half before the second (K
+    ascending). ``scale_a`` / ``scale_b``: per tile a (first half's, second half's) pair.
+    """
+
+    def __init__(self, n_tiles_a, n_tiles_b):
+        super().__init__(n_tiles_a, n_tiles_b)
+        self.atom = fx.make_mma_atom(
+            fx.rocdl.cdna4.MFMA_Scale(
+                16, 16, 128, fx.Float4E2M1FN, fx.Float4E2M1FN, opsel_a=0, opsel_b=0
+            )
+        )
+
+    def call(self, a, b, c, *, set_prio=True, scale_a=None, scale_b=None):
+        cf = [self._make_accum_frag(v) for v in c]
+        if const_expr(set_prio):
+            rocdl.s_setprio(1)
+        for h in range_constexpr(2):
+            af = [_half_frag(v, h) for v in a]
+            bf = [_half_frag(v, h) for v in b]
+            for i in range_constexpr(self.n_tiles_a):
+                for j in range_constexpr(self.n_tiles_b):
+                    f = cf[self.idx(i, j)]
+                    fx.gemm(
+                        self.atom,
+                        f,
+                        af[i],
+                        bf[j],
+                        f,
+                        scale_a=scale_a[i][h],
+                        scale_b=scale_b[j][h],
+                    )
+        if const_expr(set_prio):
+            rocdl.s_setprio(0)
+            rocdl.s_barrier()
+        return [f.load().ir_value() for f in cf]
+
+
+def _scales(msk, ks, fp4):
+    """K step ``ks``'s scale operands (sa0, sa1, sb0, sb1); FP4: per tile a pair, the step's two 128-K halves."""
+    if not fp4:
+        return msk.step(None, None, ks, _HALF, 128)
+    lo = msk.step(None, None, 2 * ks, _HALF, 128)
+    hi = msk.step(None, None, 2 * ks + 1, _HALF, 128)
+    return tuple(list(zip(a, b)) for a, b in zip(lo, hi))
+
+
 def _lane():
     tid = opaque_i32(fx.thread_idx.x)
     wave = tid // fx.Int32(64)
@@ -228,19 +286,23 @@ def _to_lds(wl, v):
 
 
 @comm_ops.traced
-def _tile(lds, a_div, b_div, msk, a0, a1, b0, b1, K, wl, nxt):
+def _tile(lds, a_div, b_div, msk, a0, a1, b0, b1, K, wl, nxt, fp4=False):
     """One SH_BM x 256 tile, K ascending from zero: gemm_ar's 8-wave mxfp8_raw pipeline (B (16, 16)-preshuffled),
-    its steady steps rolled ``_PER`` at a time. ``a0`` / ``a1`` / ``b0`` / ``b1``: byte offsets of the A and B halves'
-    first rows; ``nxt`` (thread 0's next ticket) goes to LDS ``wl`` after the prologue's first wait. Returns (c00, c01,
-    c10, c11), every wave past its last LDS read."""
+    its steady steps rolled two scale chunks at a time. ``K``: bytes of a row; ``a0`` / ``a1`` / ``b0`` / ``b1``: byte
+    offsets of the A and B halves' first rows; ``fp4``: E2M1 operands, a 128-byte step two MFMAs an accumulator (a
+    staged scale chunk two steps). ``nxt`` (thread 0's next ticket) goes to LDS ``wl`` after the prologue's first
+    wait. Returns (c00, c01, c10, c11), every wave past its last LDS read."""
     F8 = fx.Float8E4M3FN.ir_type
     BK, BKS, NA, NB = 128, 2048, _HALF // 64, 2
     KI = K // BK
-    NCH = -(-KI // Mxfp8ScaleLds.CHUNK)
-    NIT = (KI - 2) // _PER
+    # K steps a staged scale chunk; steady steps a rolled iteration (LDS and scale slots back in place)
+    SPC = Mxfp8ScaleLds.CHUNK // (2 if fp4 else 1)
+    PER = 2 * SPC
+    NCH = -(-KI // SPC)
+    NIT = (KI - 2) // PER
     assert NIT >= 1
     _, lane_id, wave_id, wave_m, wave_n = _lane()
-    mfma = Mfma16x16x128(_NTA, 2)
+    mfma = _Mfma4(_NTA, 2) if fp4 else Mfma16x16x128(_NTA, 2)
     NACC = _NTA * 2
     a_g2s = G2SLoader(
         a_div,
@@ -262,10 +324,10 @@ def _tile(lds, a_div, b_div, msk, a0, a1, b0, b1, K, wl, nxt):
     b_s2r.lane_id = lane_id
 
     def kstep(k, kk, accs, bufs, dma):
-        # one steady step: ``k`` for the loads, ``kk`` (k mod _PER, or k) for the scale slot; ``dma``: (chunk, slot)
+        # one steady step: ``k`` for the loads, ``kk`` (k mod PER, or k) for the scale slot; ``dma``: (chunk, slot)
         c00, c01, c10, c11 = accs
         a_cur0, a_cur1, a_next0, a_next1, b_cur0, b_cur1, b_next0, b_next1 = bufs
-        sa0, sa1, sb0, sb1 = msk.step(None, None, kk, _HALF, 128)
+        sa0, sa1, sb0, sb1 = _scales(msk, kk, fp4)
         b0f = b_s2r.load(b_cur0, preshuffled=True)
         a0f = a_s2r.load(a_cur0)
         a_g2s.load(a_next1, a1 + (k + 1) * BK)
@@ -324,7 +386,7 @@ def _tile(lds, a_div, b_div, msk, a0, a1, b0, b1, K, wl, nxt):
     init = [mfma.zero_value for _ in range_constexpr(4 * NACC)]
     # an opaque trip count keeps the loop rolled
     for it, state in range(0, _u32(opaque_i32(fx.Int32(NIT))), 1, init=init):
-        k0 = fx.Int32(it) * fx.Int32(_PER)
+        k0 = fx.Int32(it) * fx.Int32(PER)
         cs = [Vec(v) for v in state]
         accs = (
             cs[0:NACC],
@@ -333,28 +395,26 @@ def _tile(lds, a_div, b_div, msk, a0, a1, b0, b1, K, wl, nxt):
             cs[3 * NACC :],
         )
         lb = bufs
-        for j in range_constexpr(_PER):
+        for j in range_constexpr(PER):
             dma = None
-            if const_expr(j % Mxfp8ScaleLds.CHUNK == 0):
+            if const_expr(j % SPC == 0):
                 dma = (
-                    fx.Int32(it) * fx.Int32(2) + fx.Int32(j // Mxfp8ScaleLds.CHUNK + 1),
-                    (j // 4 + 1) % 2,
+                    fx.Int32(it) * fx.Int32(2) + fx.Int32(j // SPC + 1),
+                    (j // SPC + 1) % 2,
                 )
             accs, lb = kstep(k0 + fx.Int32(j), j, accs, lb, dma)
         state = yield list(accs[0]) + list(accs[1]) + list(accs[2]) + list(accs[3])
     cs = [Vec(v) for v in state]
     accs = (cs[0:NACC], cs[NACC : 2 * NACC], cs[2 * NACC : 3 * NACC], cs[3 * NACC :])
-    for k in range_constexpr(NIT * _PER, KI - 2):
+    for k in range_constexpr(NIT * PER, KI - 2):
         dma = None
-        if const_expr(
-            k % Mxfp8ScaleLds.CHUNK == 0 and k // Mxfp8ScaleLds.CHUNK + 1 < NCH
-        ):
-            dma = (k // Mxfp8ScaleLds.CHUNK + 1, (k // Mxfp8ScaleLds.CHUNK + 1) % 2)
+        if const_expr(k % SPC == 0 and k // SPC + 1 < NCH):
+            dma = (k // SPC + 1, (k // SPC + 1) % 2)
         accs, bufs = kstep(k, k, accs, bufs, dma)
     c00, c01, c10, c11 = accs
     a_cur0, a_cur1, a_next0, a_next1, b_cur0, b_cur1, b_next0, b_next1 = bufs
 
-    sa0, sa1, sb0, sb1 = msk.step(None, None, KI - 2, _HALF, 128)
+    sa0, sa1, sb0, sb1 = _scales(msk, KI - 2, fp4)
     b0f = b_s2r.load(b_cur0, preshuffled=True)
     a0f = a_s2r.load(a_cur0)
     wait_barrier(0)
@@ -374,7 +434,7 @@ def _tile(lds, a_div, b_div, msk, a0, a1, b0, b1, K, wl, nxt):
     b_cur0, b_next0 = b_next0, b_cur0
     b_cur1, b_next1 = b_next1, b_cur1
 
-    sa0, sa1, sb0, sb1 = msk.step(None, None, KI - 1, _HALF, 128)
+    sa0, sa1, sb0, sb1 = _scales(msk, KI - 1, fp4)
     a0f = a_s2r.load(a_cur0)
     wait_barrier(0)
     c00 = mfma.call(a0f, b0f, c00, scale_a=sa0, scale_b=sb0)
@@ -410,11 +470,13 @@ def make_shared_phase(
     swiglu_beta=1.0,
     act="swigluoai",
     qgroup=32,
+    fp4=False,
 ):
     """The phase for one instance: ``state`` (``sh_state_words`` int32, zero between calls), ``ctx`` (``CTX_W``
     int64 a workgroup), ``xq`` / ``xs`` / ``aq`` / ``a_s`` (``sh_rows`` rows of x's and the activation's MXFP8 and
     their row-major E8M0 scales): device addresses. ``act``: "swigluoai" or "silu" (clamped at ``swiglu_limit``);
-    ``qgroup``: the x / activation quant group (32, or 128 in four equal 1x32 scale bytes). Returns ``storage`` (the
+    ``qgroup``: the x / activation quant group (32, or 128 in four equal 1x32 scale bytes); ``fp4``: MXFP4 weights,
+    x and activation (AITER's per_1x32 FP4 quant, group 32). Returns ``storage`` (the
     phase's LDS struct), ``entry(bid, x, tokens)`` (thread 0, at the kernel's entry), ``stash(bid, out, w)``
     (thread 0, after the stage1 phase; ``w``: the call's w1, w1_scale, w2, w2_scale), ``run(lds, bid)`` (a workgroup
     >= 1, after its GEMM2 phase) and ``words`` (the state to zero after handoff B)."""
@@ -424,11 +486,14 @@ def make_shared_phase(
     assert (
         act in ("swigluoai", "silu") and qgroup in QUANT_GROUPS and SH_N1 % qgroup == 0
     )
-    SILU, QG = act == "silu", int(qgroup)
+    SILU, QG, FP4 = act == "silu", int(qgroup), bool(fp4)
+    assert not FP4 or QG == 32
     NC1, NC2 = NI // SH_N1, H // SH_N2
+    # bytes of an x row, of an activation row
+    HB, IB = (H // 2, NI // 2) if FP4 else (H, NI)
     STATE, CTX, XQ, XS, AQ, AS = (int(v) for v in (state, ctx, xq, xs, aq, a_s))
     LIM, ALPHA, BETA = float(swiglu_limit), float(swiglu_alpha), float(swiglu_beta)
-    xrow = make_shared_xquant(model_dim=H, out_cm=WT_CM, group=QG)
+    xrow = make_shared_xquant(model_dim=H, out_cm=WT_CM, group=QG, fp4=FP4)
     A_LDS = 128 * 128
     BMX = sh_blocks(max_tok)
 
@@ -529,7 +594,7 @@ def make_shared_phase(
             if row < ntok:
                 xrow(
                     x=x + fx.Int64(row) * fx.Int64(H * 2),
-                    xq=fx.Int64(XQ) + fx.Int64(row) * fx.Int64(H),
+                    xq=fx.Int64(XQ) + fx.Int64(row) * fx.Int64(HB),
                     xs=fx.Int64(XS) + fx.Int64(row) * fx.Int64(H // 32),
                     lane=lane,
                 )
@@ -590,7 +655,10 @@ def make_shared_phase(
                         )
         fx.barrier()
         aq_t = ptr_buf_tensor(
-            fx.Int64(AQ), fx.Int32, unit_elems=2, num_records_bytes=ntok * fx.Int32(NI)
+            fx.Int64(AQ),
+            fx.Int32,
+            unit_elems=1 if FP4 else 2,
+            num_records_bytes=ntok * fx.Int32(IB),
         )
         as_t = ptr_buf_tensor(
             fx.Int64(AS), fx.Int8, num_records_bytes=ntok * fx.Int32(NI // 32)
@@ -621,11 +689,14 @@ def make_shared_phase(
                 half[2 * k] | (half[2 * k + 1] << fx.Int32(16))
                 for k in range_constexpr(4)
             ]
-            code = _group_code(words, QG)
-            quant = _quant_words(words, code)
+            code = _group_code(words, QG, FP4)
             grow = row0 + r
-            buf_copy_store(aq_t, (grow * fx.Int32(NI) + gcol) // fx.Int32(8), Vec.from_elements(quant, fx.Int32),
-                           fx.Int32, unit_elems=2, cache_modifier=WT_CM)  # fmt: skip
+            _store_quant(
+                aq_t,
+                (grow * fx.Int32(NI) + gcol) // fx.Int32(8),
+                _quant_words(words, code, FP4),
+                WT_CM,
+            )
             sidx = grow * fx.Int32(NI // 32) + gcol // fx.Int32(32)
             buf_copy_store(as_t, writer.select(sidx, fx.Int32(0x7FFFFFF0)), fx.Int8(code), fx.Int8,
                            cache_modifier=WT_CM)  # fmt: skip
@@ -648,9 +719,9 @@ def make_shared_phase(
             wave_m * fx.Int32(_NTA * 16), wave_n * fx.Int32(32), lds.S_lds,
         )  # fmt: skip
         accs = _tile(
-            lds, _f8_buf(fx.Int64(XQ), ntok * fx.Int32(H)), _f8_buf(w1, fx.Int32(2 * NI * H)), msk,
-            row0 * fx.Int32(H), (row0 + fx.Int32(_HALF)) * fx.Int32(H), c * fx.Int32(SH_N1 * H),
-            (fx.Int32(NI) + c * fx.Int32(SH_N1)) * fx.Int32(H), H, wl, nxt,
+            lds, _f8_buf(fx.Int64(XQ), ntok * fx.Int32(HB)), _f8_buf(w1, fx.Int32(2 * NI * HB)), msk,
+            row0 * fx.Int32(HB), (row0 + fx.Int32(_HALF)) * fx.Int32(HB), c * fx.Int32(SH_N1 * HB),
+            (fx.Int32(NI) + c * fx.Int32(SH_N1)) * fx.Int32(HB), HB, wl, nxt, FP4,
         )  # fmt: skip
         _g1_epilogue(lds, accs, row0, c, ntok)
         _publish(fx.Int32(_W0) + fx.Int32(BMX) + r)
@@ -699,9 +770,9 @@ def make_shared_phase(
             wave_m * fx.Int32(_NTA * 16), wave_n * fx.Int32(32), lds.S_lds,
         )  # fmt: skip
         accs = _tile(
-            lds, _f8_buf(fx.Int64(AQ), ntok * fx.Int32(NI)), _f8_buf(w2, fx.Int32(H * NI)), msk,
-            row0 * fx.Int32(NI), (row0 + fx.Int32(_HALF)) * fx.Int32(NI), n * fx.Int32(SH_N2 * NI),
-            (n * fx.Int32(SH_N2) + fx.Int32(128)) * fx.Int32(NI), NI, wl, nxt,
+            lds, _f8_buf(fx.Int64(AQ), ntok * fx.Int32(IB)), _f8_buf(w2, fx.Int32(H * IB)), msk,
+            row0 * fx.Int32(IB), (row0 + fx.Int32(_HALF)) * fx.Int32(IB), n * fx.Int32(SH_N2 * IB),
+            (n * fx.Int32(SH_N2) + fx.Int32(128)) * fx.Int32(IB), IB, wl, nxt, FP4,
         )  # fmt: skip
         _g2_epilogue(accs, _ctx(bid, 2), row0, n, ntok)
 
@@ -772,8 +843,25 @@ def make_shared_phase(
         run=run,
         words=sh_state_words(max_tok),
         state=STATE,
-        ver=SH_VER,
+        ver=f"{SH_VER}{'f4' if FP4 else ''}",
         key=repr(
-            (SH_VER, H, NI, BMX, LIM, ALPHA, BETA, SILU, QG, STATE, CTX, XQ, XS, AQ, AS)
+            (
+                SH_VER,
+                H,
+                NI,
+                BMX,
+                LIM,
+                ALPHA,
+                BETA,
+                SILU,
+                QG,
+                FP4,
+                STATE,
+                CTX,
+                XQ,
+                XS,
+                AQ,
+                AS,
+            )
         ),
     )

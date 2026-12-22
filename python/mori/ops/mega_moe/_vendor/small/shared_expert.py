@@ -74,6 +74,7 @@ from .gemm_ring import (
     _dma_view,
     _lane_ids,
     _load_w,
+    _mfma,
     _Ring,
     _rounds,
     load_all,
@@ -104,6 +105,7 @@ _EXP2_DENORM_FROM = (
 )  # exp2 below this argument: scaled by 2^64 and back (llvm.exp2 with denormals)
 _AMAX_FLOOR = 1e-10
 _INV_448 = 0x3B124925  # 1 / 448
+_INV_6 = 0x3E2AAAAB  # 1 / 6
 _DPP_SWAP_1 = 0xB1  # quad_perm [1, 0, 3, 2]
 _DPP_SWAP_2 = 0x4E  # quad_perm [2, 3, 0, 1]
 _DPP_ROW_HALF_MIRROR = 0x141  # lane i of 8 <- lane 7 - i
@@ -419,9 +421,10 @@ def _silu_mul_bf16(gate_words, up_words, limit):
     return out
 
 
-def _group_code(act_words, group=32):
+def _group_code(act_words, group=32, fp4=False):
     """The E8M0 exponent of the 32-value group a lane quad holds (eight BF16 values a lane); ``group`` 128: of the
-    128-value group a 16-lane row holds."""
+    128-value group a 16-lane row holds. ``fp4``: AITER's per_1x32 FP4 rule, ceil_pow2(amax * (1 / 6)), at most 255.
+    """
     amax = fx.Float32(_AMAX_FLOOR)
     for w in range_constexpr(4):
         amax = fx.maxnumf(amax, ((act_words[w] & 0x7FFF) << 16).bitcast(fx.Float32))
@@ -434,13 +437,28 @@ def _group_code(act_words, group=32):
             rocdl_ops.update_dpp(T.i32, _raw(bits), _raw(bits), ctrl, 0xF, 0xF, False)
         )
         amax = fx.maxnumf(amax, peer.bitcast(fx.Float32))
+    if fp4:
+        bits = (amax * _f32(_INV_6)).bitcast(fx.Int32)
+        return fx.min((bits + 0x7FFFFF).shrui(fx.Int32(23)), 255)
     bits = (amax * _f32(_INV_448)).bitcast(fx.Int32)
     return fx.min(fx.max((bits + 0x7FFFFF).shrui(fx.Int32(23)), 1), 254)
 
 
-def _quant_words(act_words, code):
-    """A lane's eight E4M3 bytes (two i32) at the group exponent ``code``."""
+def _quant_words(act_words, code, fp4=False):
+    """A lane's eight E4M3 bytes (two i32) at the group exponent ``code``; ``fp4``: its eight E2M1 values (one i32,
+    the lower K index in the low nibble)."""
     scale = (fx.Int32(code) << 23).bitcast(fx.Float32)
+    if fp4:
+        word = fx.Int32(0)
+        for sel in range_constexpr(4):
+            src = Vec.from_elements([act_words[sel]], fx.Int32).bitcast(fx.BFloat16)
+            # Raw scaled convert: two BF16 -> E2M1 into byte ``sel``.
+            word = fx.Int32(
+                rocdl_ops.cvt_scalef32_pk_fp4_bf16(
+                    T.i32, _raw(word), _raw(src), _raw(scale), sel
+                )
+            )
+        return [word]
     pair_ty = T.vec(2, T.i16)
     words = []
     for h in range_constexpr(2):
@@ -457,26 +475,37 @@ def _quant_words(act_words, code):
     return words
 
 
-def make_shared_xquant(*, model_dim, out_cm=0, group=32):
+def _store_quant(buf, idx, quant, cm):
+    """A lane's ``_quant_words`` as one store unit (``idx`` in units of its size)."""
+    n = len(quant)
+    val = Vec.from_elements(quant, fx.Int32) if n > 1 else quant[0]
+    buf_copy_store(buf, idx, val, fx.Int32, unit_elems=n, cache_modifier=cm)
+
+
+def make_shared_xquant(*, model_dim, out_cm=0, group=32, fp4=False):
     """``row(x, xq, xs, lane)``: one wave quantizes one BF16 row to MXFP8 (E4M3 bytes at ``xq``, its row of
     row-major 1x32 E8M0 scales at ``xs``; i64 addresses of the row): lane quad i holds a 32-value group of each
     512-value chunk, eight values a lane (``_group_code`` / ``_quant_words``, the activation quant's arithmetic).
     ``group`` 128: one code a 16-lane row (per_group_quant_hip's group), written to its four 1x32 scale bytes.
+    ``fp4``: MXFP4 (two E2M1 values a byte), AITER's per_1x32 FP4 quant.
     """
-    assert model_dim % 512 == 0 and group in QUANT_GROUPS
+    assert model_dim % 512 == 0 and group in QUANT_GROUPS and not (fp4 and group != 32)
     chunks = model_dim // 512
+    qw = 1 if fp4 else 2
 
     def row(*, x, xq, xs, lane):
         xin = ptr_buf_tensor(x, fx.Int32, unit_elems=4, num_records_bytes=model_dim * 2)
-        qout = ptr_buf_tensor(xq, fx.Int32, unit_elems=2, num_records_bytes=model_dim)
+        qout = ptr_buf_tensor(
+            xq, fx.Int32, unit_elems=qw, num_records_bytes=model_dim * qw // 2
+        )
         sout = ptr_buf_tensor(xs, fx.Int8, num_records_bytes=model_dim // 32)
         words = [_load_w(xin, fx.Int32(c * 64) + lane, 0, 0) for c in range(chunks)]
         for c in range_constexpr(chunks):
             wv = [words[c][i] for i in range(4)]
-            code = _group_code(wv, group)
-            quant = _quant_words(wv, code)
-            buf_copy_store(qout, fx.Int32(c * 64) + lane, Vec.from_elements(quant, fx.Int32), fx.Int32,
-                unit_elems=2, cache_modifier=out_cm)  # fmt: skip
+            code = _group_code(wv, group, fp4)
+            _store_quant(
+                qout, fx.Int32(c * 64) + lane, _quant_words(wv, code, fp4), out_cm
+            )
             writer = (lane & fx.Int32(3)) == fx.Int32(0)
             gidx = fx.Int32(c * 16) + (lane >> fx.Int32(2))
             buf_copy_store(sout, writer.select(gidx, fx.Int32(model_dim // 32)), fx.Int8(code), fx.Int8,
@@ -488,11 +517,10 @@ def make_shared_xquant(*, model_dim, out_cm=0, group=32):
 # --- The tiles. ---
 
 
-def _f8_atom():
+def _f8_atom(fp4=False):
+    t = fx.Float4E2M1FN if fp4 else fx.Float8E4M3FN
     return fx.make_mma_atom(
-        fx.rocdl.cdna4.MFMA_Scale(
-            16, 16, 128, fx.Float8E4M3FN, fx.Float8E4M3FN, opsel_a=0, opsel_b=0
-        )
+        fx.rocdl.cdna4.MFMA_Scale(16, 16, 128, t, t, opsel_a=0, opsel_b=0)
     )
 
 
@@ -507,11 +535,12 @@ def _mfma8(atom, acc, w, a, sw, sa):
     return cf.load()
 
 
-def _w_loader(*, wbuf, swbuf, blocks, scale_units, w_cm, k0):
+def _w_loader(*, wbuf, swbuf, blocks, scale_units, w_cm, k0, fp4=False):
     """The per-step FP8 weight loads of one wave: ``blocks`` 16-row blocks (two 16-byte loads each: K halves 0 and 1
     of the step, the (16, 16) preshuffle) and, per block, the lane's byte of row-major 1x32 scales (row
     ``16 blk + l16``, K group ``4 step + q16``: ``scale_units`` its byte at step 0). ``load_w(k)`` returns its loads
-    as thunks and a ``finish`` returning (weights, scale operands)."""
+    as thunks and a ``finish`` returning (weights, scale operands). ``fp4``: E2M1, one 16-byte load a block.
+    """
 
     def load_w(k):
         kg = k0 + k
@@ -521,6 +550,9 @@ def _w_loader(*, wbuf, swbuf, blocks, scale_units, w_cm, k0):
         for i, unit in enumerate(blocks):
 
             def piece(i=i, unit=unit):
+                if fp4:
+                    wbox[i] = _load_w(wbuf, unit, kg * 256, w_cm)
+                    return
                 lo = _load_w(wbuf, unit, (2 * kg) * 256, w_cm)
                 hi = _load_w(wbuf, unit, (2 * kg + 1) * 256, w_cm)
                 wbox[i] = Vec.from_elements(
@@ -555,14 +587,15 @@ def _lds_u8(lds_base, off):
 
 def make_shared_gemm1(
     *, model_dim, inter_dim, ksplit, swiglu_limit, swiglu_alpha, swiglu_beta=1.0, bm=SHARED_ROWS, g1_cols=_G1_COLS,
-    w_cm=0, out_cm=0, nw=_NW, pf=_PF1, nbuf=_NB1, act="swigluoai", qgroup=32,
+    w_cm=0, out_cm=0, nw=_NW, pf=_PF1, nbuf=_NB1, act="swigluoai", qgroup=32, fp4=False,
 ):  # fmt: skip
     """GEMM1 + activation + MXFP8 of one unit (``bm`` rows x ``g1_cols`` activation columns, ``nw`` waves), traced by
     ``tile``. ``act``: "swigluoai", or "silu" (AITER's clamped SiLU-mul); ``qgroup``: the activation quant's group
-    (128: one E8M0 code a 128-column group, written to its four 1x32 scale bytes).
+    (128: one E8M0 code a 128-column group, written to its four 1x32 scale bytes). ``fp4``: MXFP4 x, weights and
+    activation (one ring slot a 16-row block and step).
 
     Writes the m-tile's activation in the order ``make_shared_gemm2`` copies it: per 16-row block and 128-K step
-    two 1 KiB slots (``q``), and one scale dword per row and step (``qs``).
+    two 1 KiB slots (``q``; MXFP4: one), and one scale dword per row and step (``qs``).
     """
     assert (
         ksplit in KSPLITS and swiglu_limit > 0 and model_dim % (_STEP_K * ksplit) == 0
@@ -571,13 +604,14 @@ def make_shared_gemm1(
     assert qgroup == 32 or g1_cols == qgroup, "a unit holds whole quant groups"
     assert bm in SHARED_TILE_ROWS and nw in (4, 8) and g1_cols in (16 * nw, 32 * nw)
     assert bm * g1_cols <= 64 * 32 * nw, "accumulators of a wave"
+    assert not fp4 or (qgroup == 32 and ksplit == 1)
     nj = g1_cols // 16 // nw
     kt = model_dim // _STEP_K
     kh = kt // ksplit
     kt2 = inter_dim // _STEP_K
-    ring = _Ring(
-        kt=kh, mr=bm // 16, a_bytes=_STEP_K, n_mma=2 * nj, nw=nw, pf=pf, nbuf=nbuf
-    )
+    # bytes of an x / weight row, of a row's 128-K step
+    xb, ab = (model_dim // 2, _STEP_K // 2) if fp4 else (model_dim, _STEP_K)
+    ring = _Ring(kt=kh, mr=bm // 16, a_bytes=ab, n_mma=2 * nj, nw=nw, pf=pf, nbuf=nbuf)
     sc_row = model_dim // 32
     sc_chunks = sc_row // 16
     sc_rounds = _rounds(bm * sc_row, nw)
@@ -589,11 +623,11 @@ def make_shared_gemm1(
         """``x`` / ``xs``: the call's MXFP8 rows and their row-major scales (``rows`` of them); ``w`` / ``sw``: the
         ``[gate | up]`` weight and its row-major 1x32 scales; ``q`` / ``qs``: the activation buffers.
         """
-        atom = _f8_atom()
+        atom = _f8_atom(fp4)
         unit_zero = (m_tile < fx.Int32(0)).select(m_tile, fx.Int32(0))
         lane, l16, q16, wave = _lane_ids(unit_zero)
         row0 = m_tile * fx.Int32(bm)
-        x_bytes = rows * fx.Int32(model_dim)
+        x_bytes = rows * fx.Int32(xb)
         xs_bytes = rows * fx.Int32(sc_row)
         x_view = _dma_view(x, x_bytes)
         xs_view = _dma_view(xs, xs_bytes)
@@ -606,15 +640,21 @@ def make_shared_gemm1(
         for j in range(nj):
             for gu in range(2):
                 blk = cb + fx.Int32(j + gu * (inter_dim // 16))
-                blocks.append(blk * fx.Int32(model_dim) + q16 * 16 + l16)
+                blocks.append(blk * fx.Int32(xb) + q16 * 16 + l16)
                 scale_units.append(
                     (blk * fx.Int32(16) + l16) * fx.Int32(4 * w_dwords) + q16
                 )
 
         a_src = []
         for d in ring.slot_ids(wave, nw):
-            r = (d >> fx.Int32(1)) * 16 + l16
-            off = (row0 + r) * fx.Int32(model_dim) + (d & fx.Int32(1)) * 64 + q16 * 16
+            if fp4:
+                r = d * 16 + l16
+                off = (row0 + r) * fx.Int32(xb) + q16 * 16
+            else:
+                r = (d >> fx.Int32(1)) * 16 + l16
+                off = (
+                    (row0 + r) * fx.Int32(model_dim) + (d & fx.Int32(1)) * 64 + q16 * 16
+                )
             a_src.append((d, (row0 + r < rows).select(off, x_bytes)))
         sc_src = []
         for qr in range(sc_rounds):
@@ -640,6 +680,7 @@ def make_shared_gemm1(
                 scale_units=scale_units,
                 w_cm=w_cm,
                 k0=k0,
+                fp4=fp4,
             )
             w_ring = [load_all(load_w(k)) for k in range(pf)]
 
@@ -648,7 +689,7 @@ def make_shared_gemm1(
                     return
                 for d, src in a_src:
                     _dma(ring.atom, x_view, src, lds_i8, fx.Int32((t % nbuf) * ring.pitch) + d * _SLOT,
-                        (k0 + t) * _STEP_K)  # fmt: skip
+                        (k0 + t) * ab)  # fmt: skip
                 if t == 0 and k0 == 0:
                     for c, src in sc_src:
                         _dma(
@@ -681,7 +722,7 @@ def make_shared_gemm1(
 
             def mma(k, mi, c, acc, wk, a, sa):
                 wv, sv = wk
-                return _mfma8(atom, acc, wv[c], a, sv[c], sa[mi])
+                return (_mfma if fp4 else _mfma8)(atom, acc, wv[c], a, sv[c], sa[mi])
 
             return ring.run(
                 issue=issue,
@@ -774,11 +815,12 @@ def make_shared_gemm1(
         lanes_per_row = act_cols // 8
         rows_per_pass = nw * 64 // lanes_per_row
         col0 = (tx % fx.Int32(lanes_per_row)) * fx.Int32(8)
+        q_bytes = bm * inter_dim // (2 if fp4 else 1)
         q_tile = ptr_buf_tensor(
-            buf_base_i64(q) + fx.Int64(m_tile) * fx.Int64(bm * inter_dim),
+            buf_base_i64(q) + fx.Int64(m_tile) * fx.Int64(q_bytes),
             fx.Int32,
-            unit_elems=2,
-            num_records_bytes=bm * inter_dim,
+            unit_elems=1 if fp4 else 2,
+            num_records_bytes=q_bytes,
         )
         qs_tile = ptr_buf_tensor(
             buf_base_i64(qs) + fx.Int64(m_tile) * fx.Int64(bm * inter_dim // 32),
@@ -802,17 +844,24 @@ def make_shared_gemm1(
                 .bitcast(fx.Int32)[0]
                 for i in range_constexpr(4)
             ]
-            code = _group_code(words, qgroup)
-            quant = _quant_words(words, code)
+            code = _group_code(words, qgroup, fp4)
+            quant = _quant_words(words, code, fp4)
             rb = r >> fx.Int32(4)
             rl = r & fx.Int32(15)
-            off = (
-                ((rb * fx.Int32(kt2) + gk) * 2 + half) * _SLOT
-                + (kb * 16 + rl) * 16
-                + (gcol & fx.Int32(15))
-            )
-            buf_copy_store(q_tile, off >> fx.Int32(3), Vec.from_elements(quant, fx.Int32), fx.Int32, unit_elems=2,
-                cache_modifier=out_cm)  # fmt: skip
+            if fp4:
+                # one slot a block and step: the 32-column lane block, its 16 bytes
+                off = (
+                    (rb * fx.Int32(kt2) + gk) * _SLOT
+                    + (((gcol >> fx.Int32(5)) & fx.Int32(3)) * 16 + rl) * 16
+                    + ((gcol & fx.Int32(31)) >> fx.Int32(1))
+                )
+            else:
+                off = (
+                    ((rb * fx.Int32(kt2) + gk) * 2 + half) * _SLOT
+                    + (kb * 16 + rl) * 16
+                    + (gcol & fx.Int32(15))
+                )
+            _store_quant(q_tile, off >> fx.Int32(2 if fp4 else 3), quant, out_cm)
             s_off = (
                 (rb * fx.Int32(kt2) + gk) * 64
                 + rl * 4
@@ -839,26 +888,30 @@ def make_shared_gemm2(
     nw=_NW,
     pf=_PF2,
     nbuf=_NB2,
+    fp4=False,
 ):
     """GEMM2 of one unit (``bm`` rows x ``g2_cols`` hidden columns, ``nw`` waves) from GEMM1's activation, traced by
-    ``tile``; BF16 rows to ``out`` (row stride ``model_dim``)."""
+    ``tile``; BF16 rows to ``out`` (row stride ``model_dim``). ``fp4``: MXFP4 activation and weights.
+    """
     kt = inter_dim // _STEP_K
     ni = g2_cols // 16 // nw
     assert nw in (4, 8) and g2_cols in (32 * nw, 64 * nw)
     assert bm * g2_cols <= 64 * 64 * nw, "accumulators of a wave"
     assert bm in SHARED_TILE_ROWS
-    ring = _Ring(kt=kt, mr=bm // 16, a_bytes=_STEP_K, n_mma=ni, nw=nw, pf=pf, nbuf=nbuf)
+    # bytes of an activation / weight row, of a row's 128-K step
+    ib, ab = (inter_dim // 2, _STEP_K // 2) if fp4 else (inter_dim, _STEP_K)
+    ring = _Ring(kt=kt, mr=bm // 16, a_bytes=ab, n_mma=ni, nw=nw, pf=pf, nbuf=nbuf)
     sc_bytes = bm * inter_dim // 32
     sc_rounds = _rounds(sc_bytes, nw)
     sc_base = nbuf * ring.pitch
 
     def tile(*, lds_base, lds_i8, q, qs, w, sw, out, m_tile, n_tile, rows, out_cm=0):
-        atom = _f8_atom()
+        atom = _f8_atom(fp4)
         unit_zero = (m_tile < fx.Int32(0)).select(m_tile, fx.Int32(0))
         lane, l16, q16, wave = _lane_ids(unit_zero)
         a_view = _dma_view(
-            buf_base_i64(q) + fx.Int64(m_tile) * fx.Int64(bm * inter_dim),
-            bm * inter_dim,
+            buf_base_i64(q) + fx.Int64(m_tile) * fx.Int64(bm * ib),
+            bm * ib,
         )
         s_view = _dma_view(
             buf_base_i64(qs) + fx.Int64(m_tile) * fx.Int64(sc_bytes), sc_bytes
@@ -867,8 +920,7 @@ def make_shared_gemm2(
         swbuf = ptr_buf_tensor(sw, fx.Int8)
         blk0 = n_tile * fx.Int32(g2_cols // 16) + wave * fx.Int32(ni)
         blocks = [
-            (blk0 + fx.Int32(c)) * fx.Int32(inter_dim) + q16 * 16 + l16
-            for c in range(ni)
+            (blk0 + fx.Int32(c)) * fx.Int32(ib) + q16 * 16 + l16 for c in range(ni)
         ]
         scale_units = [
             ((blk0 + fx.Int32(c)) * fx.Int32(16) + l16) * fx.Int32(4 * kt) + q16
@@ -881,17 +933,23 @@ def make_shared_gemm2(
             scale_units=scale_units,
             w_cm=w_cm,
             k0=0,
+            fp4=fp4,
         )
         w_ring = [load_all(load_w(k)) for k in range(pf)]
-        a_src = [
-            (
-                d,
-                (d >> fx.Int32(1)) * (kt * 2 * _SLOT)
-                + (d & fx.Int32(1)) * _SLOT
-                + lane * 16,
-            )
-            for d in ring.slot_ids(wave, nw)
-        ]
+        # a slot's source: its 16-row block's run of steps, two slots a step (MXFP4: one)
+        sps = ab // 64
+        if fp4:
+            a_src = [(d, d * (kt * _SLOT) + lane * 16) for d in ring.slot_ids(wave, nw)]
+        else:
+            a_src = [
+                (
+                    d,
+                    (d >> fx.Int32(1)) * (kt * 2 * _SLOT)
+                    + (d & fx.Int32(1)) * _SLOT
+                    + lane * 16,
+                )
+                for d in ring.slot_ids(wave, nw)
+            ]
 
         def issue(t):
             if t >= kt:
@@ -903,7 +961,7 @@ def make_shared_gemm2(
                     src,
                     lds_i8,
                     fx.Int32((t % nbuf) * ring.pitch) + d * _SLOT,
-                    t * 2 * _SLOT,
+                    t * sps * _SLOT,
                 )
             if t == 0:
                 for qr in range(sc_rounds):
@@ -937,7 +995,7 @@ def make_shared_gemm2(
 
         def mma(k, mi, c, acc, wk, a, sa):
             wv, sv = wk
-            return _mfma8(atom, acc, wv[c], a, sv[c], sa[mi])
+            return (_mfma if fp4 else _mfma8)(atom, acc, wv[c], a, sv[c], sa[mi])
 
         acc = ring.run(
             issue=issue,

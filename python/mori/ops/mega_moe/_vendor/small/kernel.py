@@ -1420,7 +1420,7 @@ def compile_mega_moe_stage1(
     g2_early: tuple = (0, 0), head_uniform: bool = False, g2_epi_lean: int = 0, direct_done: int = 0,
     tok_done: bool = False, tok_counters: bool = False, bf16_head_tokens: int = 0, stream_w: bool = False,
     a_dtype: str = "fp8", act: str = "silu", v41_shared: int = 0, v41_shared_tile: tuple = (32, 128, 256), v41_sh_free: int = 2,
-    v41_sh_ring: tuple = (), sh_qgroup: int = 32,
+    v41_sh_ring: tuple = (), sh_qgroup: int = 32, sh_fp4: bool = False,
     n_major: int = 0, comb_fp8_flat: bool = False,
     local_counts: bool = False, g1_pair: bool = False, g2_wide_fp8: bool = False,
     n_major_halves: bool = False, comb_hot_reducers: int = 0, sh_prod_xcd: bool = False, g2_steal: bool = False,
@@ -1577,6 +1577,12 @@ def compile_mega_moe_stage1(
         assert swiglu_limit > 0 and not tok_done and NUM_WAVES == 4, "v41_shared: clamped act, no tok_done"
         assert act in ("swigluoai", "silu") and sh_qgroup in (32, 128), "v41_shared: act / quant group"
         assert shared_in_layout(fuse_npes, experts_per_rank, model_dim, inter_dim), "v41_shared: tile layout"
+    # mori sh_fp4 (v41_shared 1, name _f4): MiniMax M3's MXFP4 shared weights (x and activation MXFP4 too)
+    SH_FP4 = bool(sh_fp4)
+    assert not SH_FP4 or (v41_shared == 1 and sh_qgroup == 32), "sh_fp4: K split 1, group 32"
+    # bytes of an x row in the shared buffer; values a shared weight byte
+    sh_xrow = model_dim // 2 if SH_FP4 else model_dim
+    sh_wv = 2 if SH_FP4 else 1
     # g1_pair 2: the pair unit only in the kernel with the shared expert.
     g1_pair = bool(v41_shared) if g1_pair == 2 else bool(g1_pair)
     sh_bm, sh_g1_cols, sh_g2_cols = (int(v) for v in v41_shared_tile)
@@ -1843,7 +1849,7 @@ def compile_mega_moe_stage1(
         f"{'_px' if sh_prod_xcd else ''}{'_xf' if v41_shared and sh_xq_fix else ''}{'_ff' if comb_flag_first else ''}{'_gs' if g2_spread else ''}"
         f"{'_pc' if PROD_CNT_FIRST else ''}{f'_et{epi_tight}' if epi_tight else ''}"
         f"{f'_v41sh{v41_shared}m{sh_bm}n{sh_g1_cols}x{sh_g2_cols}' if v41_shared else ''}"
-        f"{f'_q{sh_qgroup}' if v41_shared and sh_qgroup != 32 else ''}"
+        f"{f'_q{sh_qgroup}' if v41_shared and sh_qgroup != 32 else ''}{'_f4' if SH_FP4 else ''}"
         f"{f'f{v41_sh_free}' if v41_shared and v41_sh_free != _SH_FREE_ROUNDS else ''}"
         f"{'r' + ''.join(str(int(v)) for v in v41_sh_ring) if v41_shared and v41_sh_ring else ''}"
         f"_a{str(float(swiglu_alpha)).replace('.', 'p')}_c{coh}{'_w2o' if w2_args else ''}{({0: '_ww0', 1: '', 2: '_wt16'}[wide_mode]) if coh else ''}"
@@ -2283,9 +2289,9 @@ def compile_mega_moe_stage1(
                 # first PG_CTAS claimers.
                 regions = []
                 if const_expr(PG_TOUCH & 1):
-                    regions += [(sh_args[4], model_dim * inter_dim), (sh_args[5], model_dim * inter_dim // 32)]
+                    regions += [(sh_args[4], model_dim * inter_dim // sh_wv), (sh_args[5], model_dim * inter_dim // 32)]
                 if const_expr(PG_TOUCH & 2):
-                    regions += [(sh_args[2], 2 * inter_dim * model_dim),
+                    regions += [(sh_args[2], 2 * inter_dim * model_dim // sh_wv),
                         (sh_args[3], 2 * inter_dim * model_dim // 32)]
                 if const_expr(PG_TOUCH & 4):
                     w2_addr = (_disp_ptr(DispatchSlot.G2_BQ), _disp_ptr(DispatchSlot.G2_BSCALE)) if const_expr(
@@ -2308,7 +2314,7 @@ def compile_mega_moe_stage1(
                     # Lines of the shared gate_up (and scales): XCD x touches its eighth, one dword a 128 B line.
                     xcd = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
                     if claim < fx.Int32(PG_LCTAS):
-                        for base, nbytes in ((sh_args[2], 2 * inter_dim * model_dim),
+                        for base, nbytes in ((sh_args[2], 2 * inter_dim * model_dim // sh_wv),
                                 (sh_args[3], 2 * inter_dim * model_dim // 32)):
                             n8 = ceildiv(ceildiv(nbytes, 128), 8)
                             buf = ptr_buf_tensor(fx.Int64(comm_ops.wave_uniform_i64(base)), fx.Int32)
@@ -2418,13 +2424,14 @@ def compile_mega_moe_stage1(
                 swiglu_limit=swiglu_limit, swiglu_alpha=swiglu_alpha, bm=sh_bm, g1_cols=sh_g1_cols,
                 out_cm=_SC0_SC1_CACHE, **({"pf": sh_ring[0], "nbuf": sh_ring[1]} if sh_ring else {}),
                 **({"w_cm": SH_WCM1} if SH_WCM1 else {}),
-                **({"act": act} if act != "swigluoai" else {}), **({"qgroup": sh_qgroup} if sh_qgroup != 32 else {}))
+                **({"act": act} if act != "swigluoai" else {}), **({"qgroup": sh_qgroup} if sh_qgroup != 32 else {}),
+                **({"fp4": True} if SH_FP4 else {}))
             sh_g2 = make_shared_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sh_bm, g2_cols=sh_g2_cols,
                 **({"pf": sh_ring[2], "nbuf": sh_ring[3]} if sh_ring else {}),
-                **({"w_cm": SH_WCM2} if SH_WCM2 else {}))
+                **({"w_cm": SH_WCM2} if SH_WCM2 else {}), **({"fp4": True} if SH_FP4 else {}))
             # mori: x's MXFP8 rows for GEMM1, quantized here (4 rows a claim, a wave a row), past L2.
             sh_xq_row = make_shared_xquant(model_dim=model_dim, out_cm=_SC0_SC1_CACHE,
-                **({"group": sh_qgroup} if sh_qgroup != 32 else {}))
+                **({"group": sh_qgroup} if sh_qgroup != 32 else {}), **({"fp4": True} if SH_FP4 else {}))
             lds_f32 = fx.recast_iter(fx.Float32, lds.pool.ptr)
             sh_tiles = (i32_cur_tok + fx.Int32(sh_bm - 1)) // fx.Int32(sh_bm)
             sh_g1_units = sh_tiles * fx.Int32(sh_n1)
@@ -2451,7 +2458,7 @@ def compile_mega_moe_stage1(
                             sh_xq_row(
                                 x=fx.Int64(addr_in_tok) + fx.Int64(xq_row) * fx.Int64(model_dim * 2),
                                 xq=fx.Int64(comm_ops.wave_uniform_i64(sh_args[0])) + fx.Int64(xq_row)
-                                * fx.Int64(model_dim),
+                                * fx.Int64(sh_xrow),
                                 xs=fx.Int64(comm_ops.wave_uniform_i64(sh_args[1])) + fx.Int64(xq_row)
                                 * fx.Int64(model_dim // 32),
                                 lane=tid & fx.Int32(63))
@@ -2482,7 +2489,7 @@ def compile_mega_moe_stage1(
                             sh_xq_row(
                                 x=fx.Int64(addr_in_tok) + fx.Int64(xq_row) * fx.Int64(model_dim * 2),
                                 xq=fx.Int64(comm_ops.wave_uniform_i64(sh_args[0])) + fx.Int64(xq_row)
-                                * fx.Int64(model_dim),
+                                * fx.Int64(sh_xrow),
                                 xs=fx.Int64(comm_ops.wave_uniform_i64(sh_args[1])) + fx.Int64(xq_row)
                                 * fx.Int64(model_dim // 32),
                                 lane=tid & fx.Int32(63))

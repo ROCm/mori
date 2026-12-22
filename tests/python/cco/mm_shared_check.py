@@ -59,6 +59,11 @@ from mori.ops.mega_moe import MegaMoeOp, preshuffle_shared_weights  # noqa: E402
 
 #: the shared expert's format per net (mega_moe_bench --shared-fmt)
 _FMT = {"m3": "1x32", "flash": "v41", "v4_pro": "pro"}
+#: MXFP4 (--fp4): T where AITER 0832c584ee's two dense FP4 GEMMs are non-persistent kernels (K ascending, one
+#: accumulator: the fused tiles' order); elsewhere at most this fraction of BF16 values may differ, each by at most
+#: this share of its row's largest |value|
+_FP4_EXACT = ((1, 640), (1000, 1024))
+_FP4_FRAC, _FP4_REL = 1e-3, 2.0**-5
 #: decode token counts per rank, the GEMM1 K-split rows and the bucket edges (M3: split 2 at 33-64, 177-192; V4.1
 #: Flash: split 2 at 33-64, split 4 at 193-240 / 449-480; V4 Pro: split 2 at 33-96, 129-160, 177-256)
 _TOKENS = {
@@ -99,15 +104,48 @@ def ulps(a, b):
     return int((ia - ib).abs().max().item()) if a.numel() else 0
 
 
-def compare(out, exp):
-    """(mismatching elements, rows with one, max ulps, relL2)."""
+def compare(out, exp, mode="exact", plain=None):
+    """(mismatching elements, rows with one, max ulps, relL2, mode, elements, worst |out - exp| / its row's max |exp|,
+    elements off ``plain``, ok). ``mode`` "exact": ok iff bit for bit; "tol" (or "skip": an exact case whose dense
+    path is not the plain chain): iff within _FP4_FRAC / _FP4_REL and bit for bit with ``plain`` (the same chain on
+    the K-ascending GEMM kernel)."""
     if out.numel() == 0:
-        return 0, 0, 0, 0.0
+        return 0, 0, 0, 0.0, mode, 0, 0.0, 0, True
     ne = out.view(torch.int16) != exp.view(torch.int16)
-    rel = float(
-        (out.float() - exp.float()).norm() / exp.float().norm().clamp_min(1e-30)
+    d = (out.float() - exp.float()).abs()
+    rel = float(d.norm() / exp.float().norm().clamp_min(1e-30))
+    worst = float((d / exp.float().abs().amax(-1, keepdim=True).clamp_min(1e-30)).max())
+    n = int(ne.sum())
+    npl = (
+        int((out.view(torch.int16) != plain.view(torch.int16)).sum())
+        if plain is not None
+        else 0
     )
-    return int(ne.sum()), int(ne.any(-1).sum()), ulps(out, exp), rel
+    ok = (
+        n == 0
+        if mode == "exact"
+        else n <= _FP4_FRAC * out.numel() and worst <= _FP4_REL and npl == 0
+    )
+    return (
+        n,
+        int(ne.any(-1).sum()),
+        ulps(out, exp),
+        rel,
+        mode,
+        out.numel(),
+        worst,
+        npl,
+        ok,
+    )
+
+
+def merge(a, c):
+    """Two calls' ``compare`` results as one (ok: both; mode: the set of modes)."""
+    if a is None:
+        return c
+    modes = "+".join(sorted(set(a[4].split("+")) | set(c[4].split("+"))))
+    return (a[0] + c[0], a[1] + c[1], max(a[2], c[2]), max(a[3], c[3]), modes, a[5] + c[5], max(a[6], c[6]),
+            a[7] + c[7], a[8] and c[8])  # fmt: skip
 
 
 def main():
@@ -140,6 +178,11 @@ def main():
     p.add_argument(
         "--cases", default="eager,uneven,late,graph,skew,fallback,rule,routed"
     )
+    p.add_argument(
+        "--fp4",
+        action="store_true",
+        help="m3: the MXFP4 checkpoint (ATOM's dense FP4 chain; exact at _FP4_EXACT, else within _FP4_FRAC / _FP4_REL)",
+    )
     args = p.parse_args()
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
     dist.init_process_group(backend="cpu:gloo")
@@ -148,7 +191,10 @@ def main():
     dist.broadcast_object_list(payload, src=0)
     uid = UniqueId.from_bytes(payload[0])
     inter = mb.NETS[args.net]["inter"]
-    net = dict(mb.NETS[args.net], shared_inter=inter, shared_fmt=_FMT[args.net])
+    fmt = "mxfp4" if args.fp4 else _FMT[args.net]
+    net = dict(mb.NETS[args.net], shared_inter=inter, shared_fmt=fmt)
+    if args.fp4:
+        net["x_exp"] = (-8, 0)  # rows whose GEMM sums round by K order
     model = mb.Model(net, rank, world, seed=0)
     sh = model.shared
     if model.sh_obj is None:
@@ -178,7 +224,73 @@ def main():
     skw = op_kwargs(args.kw)
     hint = min(args.m_max, 512)
 
-    def dense(x):
+    atom4 = None
+    if args.fp4:
+        atom4 = ar.atom_fp4_weights(
+            sh["ws1"], sh["ws1_scale"], sh["ws2"], sh["ws2_scale"]
+        )
+
+    def kind(x):
+        """A call's check on this rank's rows ``x``: "exact"; MXFP4: "tol" outside _FP4_EXACT, "skip" in it where the
+        dense path is not the plain K-ascending chain (another AITER)."""
+        T = x.shape[0]
+        if not args.fp4 or not T:
+            return "exact"
+        if not any(a <= T <= b for a, b in _FP4_EXACT):
+            return "tol"
+        try:
+            same = torch.equal(dense(x), dense(x, ar.F4_PLAIN))
+        except Exception:  # noqa: BLE001  (an AITER without that kernel)
+            same = False
+        return "exact" if same else "skip"
+
+    def ref(r, x):
+        """(expected out, check mode, the same on the K-ascending GEMM kernel or None): the routed sum ``r`` plus the
+        dense shared expert of ``x``."""
+        if not x.shape[0]:
+            return r, "exact", None
+        mode = kind(x)
+        plain = (
+            None
+            if mode == "exact"
+            else (r.float() + dense(x, ar.F4_PLAIN).float()).bfloat16()
+        )
+        if mode == "tol":
+            order_diag(x)
+        return (r.float() + dense(x).float()).bfloat16(), mode, plain
+
+    def order_diag(x):
+        """Rank 0, MXFP4: where AITER's pick and the K-ascending kernel differ on these rows: each GEMM on the same
+        input (values off, max ulps), the activation's E2M1 codes (bytes off, rows), the chain (values off, rows).
+        """
+        if rank or atom4 is None:
+            return
+        from aiter import QuantType, dtypes
+        from aiter.ops.quant import get_hip_quant
+
+        w1, w1s, w2, w2s = atom4
+        lim, al = net["swiglu_limit"], net["swiglu_alpha"]
+        g1 = [ar.mxfp4_linear(x, w1, w1s, k) for k in ("", ar.F4_PLAIN)]
+        a = [ar.swiglu_oai_split(g, al, 1.0, lim) for g in g1]
+        q = [get_hip_quant(QuantType.per_1x32)(t, quant_dtype=dtypes.fp4x2, shuffle=False)[0].view(torch.uint8)
+             for t in a]  # fmt: skip
+        g2 = [ar.mxfp4_linear(a[1], w2, w2s, k) for k in ("", ar.F4_PLAIN)]
+        y = [dense(x, k) for k in ("", ar.F4_PLAIN)]
+
+        def off(u, v):
+            ne = u.view(torch.int16) != v.view(torch.int16)
+            return f"{int(ne.sum())}/{ulps(u, v)}u/{int(ne.any(-1).sum())}r"
+
+        qd = q[0] != q[1]
+        log(
+            rank,
+            f"FP4DIAG T={x.shape[0]} gemm1={off(g1[0], g1[1])} act_codes={int(qd.sum())}/"
+            f"{int(qd.any(-1).sum())}r gemm2={off(g2[0], g2[1])} chain={off(y[0], y[1])} (values/max ulps/rows)",
+        )
+
+    def dense(x, kernel=""):
+        if atom4 is not None:
+            return ar.shared_expert_fp4(x, *atom4, kernel=kernel)
         if model.sh_obj is not None:
             return model.dense_shared(x)
         return ar.shared_expert(
@@ -216,9 +328,11 @@ def main():
             f"ops built + warm in {time.time() - t0:.1f}s; S small cap {op_s._small_cap}",
         )
         tokens = [int(v) for v in (args.tokens or _TOKENS[args.net]).split(",")]
-        log(rank, f"SPLITS {split_ranges(op_s, hint)}")
+        log(rank, f"SPLITS {split_ranges(op_s, hint, args.fp4)}")
         if args.part == "check":
-            run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint)
+            run_check(
+                args, rank, world, net, model, op_r, op_s, dense, tokens, hint, ref
+            )
         else:
             run_ab(args, rank, world, net, op_r, op_s, model, dense, tokens, hint, op_t)
         torch.cuda.synchronize()
@@ -240,14 +354,14 @@ def _ranges(vals):
     return " ".join(out)
 
 
-def split_ranges(op, hint):
+def split_ranges(op, hint, fp4=False):
     """The shared GEMM1 K split per T 1..hint as ranges ("1-32:1 33-64:2 ..."; 0: routed-only + dense)."""
     sp = op._small
     if sp is None:
         return "no small path"
     out, start, cur = [], 1, None
     for t in range(1, hint + 2):
-        v = (0 if sp.dense_rows(t) else sp.ksplit(t)) if t <= hint else None
+        v = (0 if sp.dense_rows(t, fp4) else sp.ksplit(t, fp4)) if t <= hint else None
         if v != cur:
             if cur is not None:
                 out.append(f"{start}-{t - 1}:{cur}")
@@ -255,7 +369,7 @@ def split_ranges(op, hint):
     return " ".join(out)
 
 
-def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
+def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint, ref):
     bad = 0
 
     def report(label, T, res):
@@ -263,13 +377,22 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
         gat = [None] * world
         dist.all_gather_object(gat, (T, res))
         worst = max(gat, key=lambda g: (g[1][0], g[1][3]))
-        ok = all(g[1][0] == 0 for g in gat)
+        ok = all(g[1][8] for g in gat)
         bad += not ok
         tot = sum(g[1][0] for g in gat)
+        modes = sorted({m for g in gat for m in g[1][4].split("+")})
+        tol = ""
+        if modes != ["exact"]:
+            n = sum(g[1][5] for g in gat)
+            tol = (f" modes={'+'.join(modes)} frac={tot / max(n, 1):.2e} worst_rel={max(g[1][6] for g in gat):.2e}"
+                   f" plain_mismatches={sum(g[1][7] for g in gat)}"
+                   + (" SKIP_EXACT (AITER's dense FP4 GEMMs at these T are not the plain chain)" if "skip" in modes
+                      else ""))  # fmt: skip
+        verdict = "DIFF" if not ok else ("EXACT" if tot == 0 else "TOL")
         log(
             rank,
-            f"CHECK {label} T={T}: {'EXACT' if ok else 'DIFF'} mismatches(all ranks)={tot} "
-            f"worst rank T={worst[0]} rows={worst[1][1]} max_ulps={worst[1][2]} relL2={worst[1][3]:.2e}",
+            f"CHECK {label} T={T}: {verdict} mismatches(all ranks)={tot} "
+            f"worst rank T={worst[0]} rows={worst[1][1]} max_ulps={worst[1][2]} relL2={worst[1][3]:.2e}{tol}",
         )
 
     cases = set(args.cases.split(","))
@@ -278,9 +401,9 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
         ((x, wts, ids),) = mb.make_inputs(net, T, "uniform", rank, 100 + i)
         r = op_r(x, wts, ids, max_tokens=hint).clone()
         s = op_s(x, wts, ids, max_tokens=hint).clone()
-        exp = (r.float() + dense(x).float()).bfloat16() if T else r
+        exp = ref(r, x)
         torch.cuda.synchronize()
-        report("eager", T, compare(s, exp))
+        report("eager", T, compare(s, *exp))
     # 2. per-rank T (some ranks T = 0)
     for j, base in enumerate((0, 37, 200) if "uneven" in cases else ()):
         T = [
@@ -290,18 +413,18 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
         ((x, wts, ids),) = mb.make_inputs(net, T, "uniform", rank, 300 + j)
         r = op_r(x, wts, ids, max_tokens=hint).clone()
         s = op_s(x, wts, ids, max_tokens=hint).clone()
-        exp = (r.float() + dense(x).float()).bfloat16() if T else r
+        exp = ref(r, x)
         torch.cuda.synchronize()
-        report(f"uneven{j}", T, compare(s, exp))
+        report(f"uneven{j}", T, compare(s, *exp))
     # 2b. per-rank T on different GEMM1 K splits (and the idle rank)
     for j, pat in enumerate(_SPLIT_PATS.get(args.net, ()) if "uneven" in cases else ()):
         T = pat[(rank + j) % len(pat)]
         ((x, wts, ids),) = mb.make_inputs(net, T, "uniform", rank, 350 + j)
         r = op_r(x, wts, ids, max_tokens=hint).clone()
         s = op_s(x, wts, ids, max_tokens=hint).clone()
-        exp = (r.float() + dense(x).float()).bfloat16() if T else r
+        exp = ref(r, x)
         torch.cuda.synchronize()
-        report(f"splits{j}", T, compare(s, exp))
+        report(f"splits{j}", T, compare(s, *exp))
     # 3. a late rank
     for T in (16, 128) if "late" in cases else ():
         ((x, wts, ids),) = mb.make_inputs(net, T, "uniform", rank, 400 + T)
@@ -311,9 +434,9 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
         if rank == world - 1:
             time.sleep(0.2)
         s = op_s(x, wts, ids, max_tokens=hint).clone()
-        exp = (r.float() + dense(x).float()).bfloat16()
+        exp = ref(r, x)
         torch.cuda.synchronize()
-        report("late_rank", T, compare(s, exp))
+        report("late_rank", T, compare(s, *exp))
     # 4. graph: back-to-back replays, fresh inputs copied in before each replay, no host sync between replays
     for T in (8, 96, 192, 256) if "graph" in cases else ():
         sets = mb.make_inputs(net, T, "uniform", rank, 500 + T, n=4)
@@ -330,14 +453,14 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
             g.replay()
             outs.append(out.clone())
         torch.cuda.synchronize()
-        res = [0, 0, 0, 0.0]
+        res = None
         for (x, wts, ids), s in zip(sets, outs):
             r = op_r(x, wts, ids, max_tokens=hint).clone()
-            exp = (r.float() + dense(x).float()).bfloat16()
-            c = compare(s, exp)
-            res = [res[0] + c[0], res[1] + c[1], max(res[2], c[2]), max(res[3], c[3])]
+            exp = ref(r, x)
+            c = compare(s, *exp)
+            res = merge(res, c)
         torch.cuda.synchronize()
-        report("graph4", T, tuple(res))
+        report("graph4", T, res)
         del g
     # 4b. back-to-back calls, per-rank T rotated per call, rank (call % world) late, no host sync in between
     if "skew" in cases:
@@ -357,21 +480,21 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
                 torch.cuda._sleep(40_000_000)
             outs.append(op_s(x, wts, ids, max_tokens=hint).clone())
         torch.cuda.synchronize()
-        res = [0, 0, 0, 0.0]
+        res = None
         for (x, wts, ids), s in zip(ins, outs):
             r = op_r(x, wts, ids, max_tokens=hint).clone()
-            exp = (r.float() + dense(x).float()).bfloat16() if x.shape[0] else r
-            c = compare(s, exp)
-            res = [res[0] + c[0], res[1] + c[1], max(res[2], c[2]), max(res[3], c[3])]
+            exp = ref(r, x)
+            c = compare(s, *exp)
+            res = merge(res, c)
         torch.cuda.synchronize()
-        report(f"skew{len(tss)}", tss[0][rank], tuple(res))
+        report(f"skew{len(tss)}", tss[0][rank], res)
     # 4c. the routed-only variant + shared_dense on odd ranks (the fallback of rows the tiles do not reproduce)
     if "fallback" in cases:
         sp = op_s._small
         real = sp.dense_rows
         try:
             for mode in ("all", "odd"):
-                sp.dense_rows = lambda t, m=mode: bool(t) and (
+                sp.dense_rows = lambda t, fp4=False, m=mode: bool(t) and (
                     m == "all" or rank % 2 == 1
                 )
                 for j, T in enumerate((5, 64, 200)):
@@ -379,9 +502,9 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
                     ((x, wts, ids),) = mb.make_inputs(net, Tr, "uniform", rank, 900 + j)
                     r = op_r(x, wts, ids, max_tokens=hint).clone()
                     s = op_s(x, wts, ids, max_tokens=hint, shared_dense=dense).clone()
-                    exp = (r.float() + dense(x).float()).bfloat16()
+                    exp = ref(r, x)
                     torch.cuda.synchronize()
-                    report(f"fallback_{mode}{j}", Tr, compare(s, exp))
+                    report(f"fallback_{mode}{j}", Tr, compare(s, *exp))
         finally:
             sp.dense_rows = real
     # 4d. shared_dense on every call: the layout's dense token counts (SH_DENSE_TOKENS) run routed + dense, others fuse
@@ -391,18 +514,20 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
             ((x, wts, ids),) = mb.make_inputs(net, Tr, "uniform", rank, 950 + j)
             r = op_r(x, wts, ids, max_tokens=hint).clone()
             s = op_s(x, wts, ids, max_tokens=hint, shared_dense=dense).clone()
-            exp = (r.float() + dense(x).float()).bfloat16()
+            exp = ref(r, x)
             torch.cuda.synchronize()
-            report(f"rule{int(op_s._small.dense_rows(Tr))}", Tr, compare(s, exp))
+            report(
+                f"rule{int(op_s._small.dense_rows(Tr, args.fp4))}", Tr, compare(s, *exp)
+            )
     # 4e. a routed op with shared_dense: its routed sum plus shared_dense(x), as a caller adding it
     for j, T in enumerate((0, 1, 7, 64, 200) if "routed" in cases else ()):
         Tr = T + rank if T else 0
         ((x, wts, ids),) = mb.make_inputs(net, Tr, "uniform", rank, 980 + j)
         r = op_r(x, wts, ids, max_tokens=hint).clone()
         s = op_r(x, wts, ids, max_tokens=hint, shared_dense=dense).clone()
-        exp = (r.float() + dense(x).float()).bfloat16() if Tr else r
+        exp = ref(r, x)
         torch.cuda.synchronize()
-        report(f"routed{j}", Tr, compare(s, exp))
+        report(f"routed{j}", Tr, compare(s, *exp))
     # 4f. the big path (op_s._sh_big, m_max above the small capacity): every call at max_tokens = m_max
     if "big" in cases:
         mm = op_s.m_max
@@ -412,18 +537,18 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
             )
             r = op_r(x, wts, ids).clone()
             s = op_s(x, wts, ids).clone()
-            exp = (r.float() + dense(x).float()).bfloat16()
+            exp = ref(r, x)
             torch.cuda.synchronize()
-            report("big_eager", x.shape[0], compare(s, exp))
+            report("big_eager", x.shape[0], compare(s, *exp))
         pat = [0, 513, mm, 77, 1024, 2048, mm // 2 + 3, 1]
         for j in range(2):
             T = min(pat[(rank + j) % len(pat)], mm)
             ((x, wts, ids),) = mb.make_inputs(net, T, "uniform", rank, 1100 + j)
             r = op_r(x, wts, ids).clone()
             s = op_s(x, wts, ids).clone()
-            exp = (r.float() + dense(x).float()).bfloat16() if T else r
+            exp = ref(r, x)
             torch.cuda.synchronize()
-            report(f"big_uneven{j}", T, compare(s, exp))
+            report(f"big_uneven{j}", T, compare(s, *exp))
         T = min(1024, mm)
         sets = mb.make_inputs(net, T, "uniform", rank, 1200, n=4)
         xb, wb, ib = (t.clone() for t in sets[0])
@@ -439,13 +564,13 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
             g.replay()
             outs.append(out.clone())
         torch.cuda.synchronize()
-        res = [0, 0, 0, 0.0]
+        res = None
         for (x, wts, ids), s in zip(sets, outs):
             r = op_r(x, wts, ids).clone()
-            c = compare(s, (r.float() + dense(x).float()).bfloat16())
-            res = [res[0] + c[0], res[1] + c[1], max(res[2], c[2]), max(res[3], c[3])]
+            c = compare(s, *ref(r, x))
+            res = merge(res, c)
         torch.cuda.synchronize()
-        report("big_graph4", T, tuple(res))
+        report("big_graph4", T, res)
         del g
         tss = [[pat[(r + j) % len(pat)] for r in range(world)] for j in range(world)]
         ins = [
@@ -460,19 +585,24 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
                 torch.cuda._sleep(40_000_000)
             outs.append(op_s(x, wts, ids).clone())
         torch.cuda.synchronize()
-        res = [0, 0, 0, 0.0]
+        res = None
         for (x, wts, ids), s in zip(ins, outs):
             r = op_r(x, wts, ids).clone()
-            exp = (r.float() + dense(x).float()).bfloat16() if x.shape[0] else r
-            c = compare(s, exp)
-            res = [res[0] + c[0], res[1] + c[1], max(res[2], c[2]), max(res[3], c[3])]
+            exp = ref(r, x)
+            c = compare(s, *exp)
+            res = merge(res, c)
         torch.cuda.synchronize()
-        report(f"big_skew{len(tss)}", tss[0][rank], tuple(res))
-        # rows the dense GEMM1 runs split-K: shared_dense goes to the output first, the combine adds routed
+        report(f"big_skew{len(tss)}", tss[0][rank], res)
+        # rows the dense GEMM1 runs split-K: shared_dense goes to the output first, the combine adds routed (MXFP4:
+        # no such rows)
         from mori.ops.mega_moe._vendor.small.shared_expert import shared_split
 
         sp = [
-            shared_split(t, net["hidden"], net["shared_inter"], op_s._sh_key)
+            (
+                1
+                if args.fp4
+                else shared_split(t, net["hidden"], net["shared_inter"], op_s._sh_key)
+            )
             for t in range(1, mm + 1)
         ]
         runs = [t for t in range(1, mm + 1) if sp[t - 1] not in (None, 1)]
@@ -484,9 +614,9 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
             ((x, wts, ids),) = mb.make_inputs(net, T, "uniform", rank, 1400 + j)
             r = op_r(x, wts, ids).clone()
             s = op_s(x, wts, ids, shared_dense=dense).clone()
-            exp = (r.float() + dense(x).float()).bfloat16()
+            exp = ref(r, x)
             torch.cuda.synchronize()
-            report(f"big_dense_first_ks{sp[T - 1]}", T, compare(s, exp))
+            report(f"big_dense_first_ks{sp[T - 1]}", T, compare(s, *exp))
     # 5. what the API refuses (before any window is allocated)
     if "reject" in cases:
 

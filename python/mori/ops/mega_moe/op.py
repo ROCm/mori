@@ -264,6 +264,11 @@ def _comb_rows_arg(comb_rows) -> str:
     return comb_rows
 
 
+def _sh_fp4(w) -> bool:
+    """Whether weights ``w`` carry an MXFP4 shared expert."""
+    return w.shared is not None and getattr(w.shared, "fmt", "mxfp8") == "mxfp4"
+
+
 def _pad_skip_for(tokens: int) -> bool:
     """Whether GEMM2 skips the MFMAs of a tile's padding rows (``pad_skip``): it slows a full tile, so
     only up to 2048 tokens per rank, where many 256-row tiles are mostly padding.
@@ -861,7 +866,8 @@ class MegaMoeOp:
             self.l2_state = torch.zeros(_lever2.l2_words(self.l2_bmx), **i32)
             self.hbar = torch.zeros(_fused.hbar_words(self.num_cu), **i32)
             self.stamps = torch.zeros(self.num_cu * _fused.STAMP_W, dtype=torch.int64, device=self.device)
-            self._shp = None
+            # the big path's shared phase by weight format (True: MXFP4), built on first use
+            self._shp, self._shp_kw = {}, None
             if self._sh_big:
                 # the big path's shared expert: x's and the activation's MXFP8 rows, counters, per-WG call scalars
                 rows, u8 = _shb.sh_rows(self.max_tok), dict(dtype=torch.uint8, device=self.device)
@@ -871,7 +877,7 @@ class MegaMoeOp:
                 self.sh_as = torch.empty(rows * inter // 32, **u8)
                 self.sh_state = torch.zeros(_shb.sh_state_words(self.max_tok), **i32)
                 self.sh_ctx = torch.zeros(self.num_cu * _shb.CTX_W, dtype=torch.int64, device=self.device)
-                self._shp = _shb.make_shared_phase(
+                self._shp_kw = dict(
                     hidden=hidden, inter=inter, swiglu_limit=self.swiglu_limit, swiglu_alpha=self.swiglu_alpha,
                     max_tok=self.max_tok, state=self.sh_state.data_ptr(), ctx=self.sh_ctx.data_ptr(),
                     xq=self.sh_xq.data_ptr(), xs=self.sh_xs.data_ptr(), aq=self.sh_aq.data_ptr(),
@@ -1093,13 +1099,23 @@ class MegaMoeOp:
             and -(-tokens // self.comb_blocks) * self.topk <= 2 * WAVE
         )
 
+    def _phase(self, fp4: bool):
+        """The big path's shared phase for MXFP8 / MXFP4 (``fp4``) weights, or None without one."""
+        if not self._sh_big:
+            return None
+        if fp4 not in self._shp:
+            self._shp[fp4] = _shb.make_shared_phase(**self._shp_kw, fp4=fp4)
+        return self._shp[fp4]
+
     def _build(self, key: tuple, x, ids, wts, w) -> _Build:
         sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, tail, mg = key
         g2bm, g2bn, g2lr, g2hk = g2
         if g2 != _G2_DEFAULT and (g2bm == sbm or g2hk):
             # a row tile of one sort tile has no padding half to skip; with half_k the half item skips it
             pad_skip = False
-        key = (sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, tail, mg)
+        # the shared weights' format: its own phase
+        fp4 = self._sh_big and _sh_fp4(w)
+        key = (sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, tail, mg, fp4)
         b = self._builds.get(key)
         if b is not None:
             return b
@@ -1158,7 +1174,7 @@ class MegaMoeOp:
             + ("_cb16" if self._b16 else "")
             + ("_r2" if dual else "") + ("_cl" if ldc else "") + (f"_mg{mg}s{self.layout.send_rows}" if mg else "")
             + self._disp_tag + (f"_ce{_RET_PROG}" if cb else ""),
-            shared=self._shp, comb_lds=cb,
+            shared=self._phase(fp4), comb_lds=cb,
         )
         b = self._builds[key] = _Build(launch, kw)
         return b
@@ -1254,7 +1270,7 @@ class MegaMoeOp:
         sh_off = bool(self._sh_off)
         big = not (self._small is not None and small_selected(self._small_cap, self.m_max, max_tokens))
         if self._sh_big and tokens and self._sh_off is None and big:
-            sh_off = self._sh_dense_first(out_view, x, tokens, shared_dense, st)
+            sh_off = self._sh_dense_first(out_view, x, tokens, shared_dense, st, w)
         if hint > self.max_tok:
             self._sh_off = sh_off
             try:
@@ -1264,7 +1280,7 @@ class MegaMoeOp:
             return self._add_dense(out_view, x, add, st)
         if self._small is not None and small_selected(self._small_cap, self.m_max, max_tokens):
             # shared-expert op: a rank whose rows run routed-only (dense_rows) adds shared_dense
-            ro = shared_dense is not None and self._small.dense_rows(tokens)
+            ro = shared_dense is not None and self._small.dense_rows(tokens, _sh_fp4(w))
             self._small(x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st, routed_only=ro)
             return self._add_dense(out_view, x, shared_dense if ro else add, st)
         if self.shared_inter and not self._sh_big:
@@ -1287,13 +1303,14 @@ class MegaMoeOp:
         )
         return self._add_dense(out_view, x, add, st)
 
-    def _sh_dense_first(self, out_view, x, tokens, shared_dense, st) -> bool:
+    def _sh_dense_first(self, out_view, x, tokens, shared_dense, st, w) -> bool:
         """Big path, shared expert: whether ``shared_dense(x)`` goes to ``out_view`` before the launch (the dense
         kernels for ``tokens`` rows are split-K or another order: their bits are not the tiles'); without it, warns
         once and fuses."""
         from ._vendor.small.shared_expert import shared_split
 
-        ks = shared_split(tokens, self.hidden, self.shared_inter, self._sh_key)
+        # MXFP4: K ascending at every T (not the persistent dense kernel's order), never dense-first
+        ks = 1 if _sh_fp4(w) else shared_split(tokens, self.hidden, self.shared_inter, self._sh_key)
         if ks in (None, 1):
             return False
         if shared_dense is None:
@@ -1348,8 +1365,8 @@ class MegaMoeOp:
         dense_calls: list[tuple[int, int]] = []
         if self._small is not None:
             hint = min(self._small_cap, self.m_max)
-            calls += [(t, hint) for t in self._small.warm_tokens(hint)]
-            dense_calls += [(t, hint) for t in self._small.warm_tokens(hint, routed_only=True)]
+            calls += [(t, hint) for t in self._small.warm_tokens(hint, fp4=_sh_fp4(w))]
+            dense_calls += [(t, hint) for t in self._small.warm_tokens(hint, routed_only=True, fp4=_sh_fp4(w))]
         if self._small is None or self.m_max > self._small_cap:
             calls += self._big_warm_calls(1 if self._small is None else self._small_cap + 1)
         for tokens, hint in calls:
@@ -1432,9 +1449,15 @@ class MegaMoeOp:
                     "(preshuffle_weights(..., shared=preshuffle_shared_weights(...)))"
                 )
             sw = weights.shared
+            fmt = getattr(sw, "fmt", "mxfp8")
+            if fmt not in ("mxfp8", "mxfp4") or (fmt == "mxfp4" and self._sh_key != "1x32"):
+                raise ValueError(f"shared: weights {fmt!r}; this layout's shared expert takes mxfp8"
+                                 + (" or mxfp4" if self._sh_key == "1x32" else ""))
+            # values a byte
+            vb = 2 if fmt == "mxfp4" else 1
             n, h = 2 * self.shared_inter, self.hidden
-            for name, t, shape in (("w1", sw.w1, (n, h)), ("w1_scale", sw.w1_scale, (n, h // 32)),
-                                   ("w2", sw.w2, (h, n // 2)), ("w2_scale", sw.w2_scale, (h, n // 64))):
+            for name, t, shape in (("w1", sw.w1, (n, h // vb)), ("w1_scale", sw.w1_scale, (n, h // 32)),
+                                   ("w2", sw.w2, (h, n // 2 // vb)), ("w2_scale", sw.w2_scale, (h, n // 64))):
                 if tuple(t.shape) != shape or t.element_size() != 1 or t.device != self.device:
                     raise ValueError(f"shared.{name} must be a one-byte {shape} on {self.device}, got "
                                      f"{tuple(t.shape)} {t.dtype} on {t.device}")
@@ -1443,7 +1466,7 @@ class MegaMoeOp:
                 raise ValueError(f"shared: this layout's dense shared expert takes {_SH_GRID[want]} weight scales, "
                                  f"got {_SH_GRID.get(sw.scale_block, sw.scale_block)} (pass the checkpoint's scales "
                                  "to preshuffle_shared_weights / from_preshuffled)")
-            shared = type(sw)(*(t.contiguous().view(torch.uint8) for t in sw[:4]), sw.scale_block)
+            shared = type(sw)(*(t.contiguous().view(torch.uint8) for t in sw[:4]), sw.scale_block, fmt)
         return MegaMoeWeights(*(t.contiguous().view(torch.uint8) for t in weights[:4]), shared)
 
     def _check_inputs(self, x, ids, wts) -> int:

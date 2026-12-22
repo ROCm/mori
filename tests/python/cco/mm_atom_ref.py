@@ -26,7 +26,9 @@
 
 The Triton kernels are copied from ATOM 5a35ba5b0 (atom/model_ops/blockscale_kernels/quantization.py
 ``fp8_groups`` / ``quantize_fp8_kernel``, atom/model_ops/swiglu_oai.py ``_swiglu_oai_kernel``); the GEMMs are
-the AITER call ATOM's ``native_quant_linear`` makes for a (16, 16)-preshuffled MXFP8 1x32 weight.
+the AITER call ATOM's ``native_quant_linear`` makes for a (16, 16)-preshuffled MXFP8 1x32 weight. MXFP4 weights
+(``shared_expert_fp4``): ATOM's default gfx950 ``gemm_a4w4_quant`` branch, AITER's per_1x32 FP4 quant and
+``gemm_a4w4``.
 """
 
 import torch
@@ -157,6 +159,60 @@ def shared_expert(x, w1, w1_s, w2, w2_s, *, alpha=1.702, beta=1.0, limit=7.0):
     act = swiglu_oai_split(gate_up, alpha, beta, limit)
     aq, as_ = quantize_fp8(act)
     return mxfp8_linear(aq, as_, w2, w2_s)
+
+
+#: a non-persistent F4GEMM kernel: K ascending in one accumulator (the plain chain ``shared_expert_fp4`` can force)
+F4_PLAIN = "_ZN5aiter41f4gemm_bf16_per1x32Fp4_BpreShuffle_32x128E"
+
+
+def mxfp4_linear(x, w, w_s, kernel=""):
+    """ATOM's gemm_a4w4_quant on gfx950 (its AITER branch) for a (16, 16)-preshuffled MXFP4 weight with
+    ``e8m0_shuffle``d 1x32 scales: AITER's per_1x32 FP4 quant of x (scales shuffled), ``gemm_a4w4`` with the 32-row
+    padded BF16 buffer ATOM passes. ``kernel``: that F4GEMM asm kernel in place of AITER's pick.
+    """
+    from aiter import QuantType, dtypes, gemm_a4w4, gemm_a4w4_asm
+    from aiter.ops.quant import get_hip_quant
+
+    xq, xs = get_hip_quant(QuantType.per_1x32)(
+        x, quant_dtype=dtypes.fp4x2, scale=None, shuffle=True
+    )
+    m = x.shape[0]
+    y = torch.empty(
+        ((m + 31) // 32 * 32, w.shape[0]), dtype=torch.bfloat16, device=x.device
+    )
+    if kernel:
+        gemm_a4w4_asm(xq, w, xs, w_s, y, kernel, None, 1.0, 0.0, True, 0)
+        return y[:m]
+    return gemm_a4w4(xq, w, xs, w_s, y)[:m]
+
+
+def shared_expert_fp4(
+    x, w1, w1_s, w2, w2_s, *, alpha=1.702, beta=1.0, limit=7.0, kernel=""
+):
+    """MiniMaxM3MLP.forward with MXFP4 weights (ATOM's default gfx950 path): BF16 [T, H] -> BF16 [T, H].
+    w1 / w2: ``shuffle_weight(w, (16, 16))`` of the packed E2M1 weights; w1_s / w2_s: ``e8m0_shuffle`` of their
+    1x32 scales. ``kernel``: both GEMMs on that F4GEMM kernel (``F4_PLAIN``: the plain K-ascending chain).
+    """
+    gate_up = mxfp4_linear(x, w1, w1_s, kernel)
+    act = swiglu_oai_split(gate_up, alpha, beta, limit)
+    return mxfp4_linear(act, w2, w2_s, kernel)
+
+
+def atom_fp4_weights(w1, w1_s, w2, w2_s):
+    """Row-major packed E2M1 weights and 1x32 scales as ATOM loads them for ``shared_expert_fp4``."""
+    from aiter import dtypes
+    from aiter.ops.shuffle import shuffle_weight
+    from aiter.utility import fp4_utils
+
+    w = [
+        shuffle_weight(t.contiguous().view(dtypes.fp4x2), layout=(16, 16))
+        for t in (w1, w2)
+    ]
+    s = [
+        fp4_utils.e8m0_shuffle(t.contiguous().view(dtypes.fp8_e8m0))
+        for t in (w1_s, w2_s)
+    ]
+    return w[0], s[0], w[1], s[1]
 
 
 def moe_out(routed, shared):

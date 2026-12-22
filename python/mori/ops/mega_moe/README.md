@@ -29,8 +29,8 @@ aiter's license notice and its source.
 
 | Model | EP | `experts` (a rank) | `hidden`, `inter`, `topk` | Activation | Decode (small path) | Fused shared expert | Prefill (big path): tokens a rank per pass |
 |---|---|---|---|---|---|---|---|
-| MiniMax M3 | 8 | 128 (16) | 6144, 3072, 4 | `swigluoai`, alpha 1.702, limit 7 | yes | yes (MXFP8, 1x32 scales), prefill too | 16384 |
-| MiniMax M3 | 4 | 128 (32) | 6144, 3072, 4 | `swigluoai`, alpha 1.702, limit 7 | yes | yes (MXFP8, 1x32 scales), prefill too | 16384 (32768 with `comb_rows="fp8"`) |
+| MiniMax M3 | 8 | 128 (16) | 6144, 3072, 4 | `swigluoai`, alpha 1.702, limit 7 | yes | yes (MXFP8 or MXFP4, 1x32 scales), prefill too | 16384 |
+| MiniMax M3 | 4 | 128 (32) | 6144, 3072, 4 | `swigluoai`, alpha 1.702, limit 7 | yes | yes (MXFP8 or MXFP4, 1x32 scales), prefill too | 16384 (32768 with `comb_rows="fp8"`) |
 | DeepSeek V4.1 Flash | 8 | 384 (48) | 5120, 2304, 6 | `silu`, limit 10 | yes | yes (FP8, 32x32 block scales), prefill too | 8192 (16384 with `comb_rows="fp8"`) |
 | DeepSeek V4.1 Flash | 4 | 384 (96) | 5120, 2304, 6 | `silu`, limit 10 | yes | yes (FP8, 32x32 block scales), prefill too | 8192 (32768 with `comb_rows="fp8"`) |
 | DeepSeek V4 Pro | 8 | 384 (48) | 7168, 3072, 6 | `silu`, limit 10 | yes | yes (FP8, 128x128 block scales), prefill too | 8192 |
@@ -39,8 +39,8 @@ aiter's license notice and its source.
 
 - Prefill: every layout above but Kimi K3 computes the shared expert in the
   big-path launch too (`shared_inter=`).
-- The fused shared expert takes FP8 weights. A MiniMax M3 checkpoint whose
-  shared expert is MXFP4 passes it as `shared_dense=`.
+- The fused shared expert takes FP8 weights, and MiniMax M3's MXFP4
+  checkpoint.
 - A call larger than one pass runs as several passes inside the call, up to
   `m_max` 32768. Kimi K3 calls of 8192 and 16384 tokens a rank are 2 and 4
   passes: GEMM1's output for the worst-case routing stays under 2 GiB.
@@ -101,9 +101,12 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
 - Shared expert (for `shared_inter=`): `preshuffle_shared_weights(ws1,
   ws1_scale, ws2, ws2_scale)` takes the checkpoint's E4M3 weights,
   `ws1 [2*inter, hidden]` (rows `[gate | up]`) and `ws2 [hidden, inter]`, with
-  e8m0 scales as 1x32 groups or as 32x32 / 128x128 blocks, and returns a
-  `MegaMoeSharedWeights`. `MegaMoeSharedWeights.from_preshuffled(...)` wraps
-  weights already in aiter's (16, 16) preshuffle. Attach it with
+  e8m0 scales as 1x32 groups or as 32x32 / 128x128 blocks, or MiniMax M3's
+  MXFP4 weights (two E2M1 values a byte, `ws1 [2*inter, hidden/2]` and
+  `ws2 [hidden, inter/2]`, 1x32 scales; told apart by dtype or shape), and
+  returns a `MegaMoeSharedWeights`.
+  `MegaMoeSharedWeights.from_preshuffled(...)` wraps weights already in
+  aiter's (16, 16) preshuffle. Attach it with
   `preshuffle_weights(..., shared=sw)` or `layers[i]._replace(shared=sw)`. A
   routed-only op ignores it, so one `MegaMoeWeights` can serve both kinds of
   instance. The op checks that the scale grid is the layout's (table above).
@@ -189,16 +192,16 @@ a `swiglu_limit`. An explicit `small=` accepts the layout's activation or
   `bf16(f32(routed) + f32(shared))`, routed and shared each rounded to bf16
   first: the framework's `routed.add_(shared)`. It needs a `swiglu_limit > 0`
   and `shared_inter == inter`.
-- Both paths compute it, so one instance serves prefill and decode. On the
-  big path, after its GEMM2 items each workgroup takes the shared expert's
-  tiles: x to MXFP8 (V4 Pro: 128-value groups), GEMM1 with the activation and
-  its quant, and GEMM2 into the output; the combine adds the routed sum to
-  those rows. Its GEMMs accumulate K in one pass, the dense GEMMs' order at
-  every row count except where aiter's tuned GEMM1 splits K (with the tuned
-  tables tested: MiniMax M3 T 33-64 and 177-192; V4.1 Flash 33-64, 193-240
-  and 449-480; V4 Pro 33-96, 129-160 and 177-256): such a rank writes
-  `shared_dense(x)` to the output first and runs without its shared rows;
-  without `shared_dense` it fuses in one pass and warns once.
+- Both paths compute it, so one instance serves prefill and decode. On the big
+  path, after its GEMM2 items each workgroup takes the shared expert's tiles:
+  x to MXFP8 (V4 Pro: 128-value groups; MXFP4 weights: to E2M1), GEMM1 with
+  the activation and its quant, and GEMM2 into the output; the combine adds
+  the routed sum to those rows. Its GEMMs accumulate K in one pass, the dense
+  GEMMs' order at every row count except where aiter's tuned GEMM1 splits K
+  (with the tuned tables tested: MiniMax M3 T 33-64 and 177-192; V4.1 Flash
+  33-64, 193-240 and 449-480; V4 Pro 33-96, 129-160 and 177-256): such a rank
+  writes `shared_dense(x)` to the output first and runs without its shared
+  rows; without `shared_dense` it fuses in one pass and warns once.
 - The shared GEMM1 uses the K split of aiter's tuned dense MXFP8 GEMM for the
   rank's row count when aiter is importable, so the result matches the dense
   shared expert bit for bit; without aiter it uses split 1. A rank whose row
@@ -207,6 +210,17 @@ a `swiglu_limit`. An explicit `small=` accepts the layout's activation or
   routed-only kernel and adds `shared_dense(x)`. Without `shared_dense` such
   a rank fuses; where the tiles do not reproduce the dense kernels it fuses at
   split 1 and warns once.
+- MiniMax M3's MXFP4 checkpoint: x and the activation go to E2M1 with
+  AITER's per_1x32 quant, as in ATOM's dense path on gfx950, and both GEMMs
+  accumulate K ascending at every row count, so every call fuses (no
+  `shared_dense` rows). That is ATOM's dense FP4 chain bit for bit where
+  AITER's two FP4 GEMMs accumulate K in that order (aiter `0832c584ee`: up to
+  640 and 1000 to 1024 tokens a rank, so all of decode). Elsewhere AITER's
+  FP4 gate_up GEMM adds K in an order the fused tiles do not reproduce; where
+  a gate or up value then rounds to another activation E2M1 code (13 of 50M
+  codes at T 16384), that row's output differs. In the checks 4e-6 to 6e-5 of
+  the output values differ from ATOM's, each by at most 0.75% of its row's
+  largest value.
 - DeepSeek V4 Pro EP8, one instance with the shared expert for prefill and
   decode:
 
@@ -418,7 +432,12 @@ pytest tests/python/cco/test_mega_moe_shared.py         # 8 and 4 GPUs; needs Tr
   (`routed.add_(shared)`), eager and in graphs, with uneven, empty and late
   ranks and the routed-only fallback; the big path (`m_max` 4096, the six
   layouts) from 1 token to `m_max`, with `shared_dense` at the split-K row
-  counts.
+  counts. MiniMax M3's MXFP4 shared expert on both paths at EP8 and EP4, its
+  weights and inputs scaled by a power of two per 32 values (sums whose K
+  order changes their rounding): bit for bit where AITER's FP4 GEMMs
+  accumulate K ascending; elsewhere bit for bit with the same chain on
+  AITER's K-ascending FP4 kernel, and within 1e-3 of the values and 2^-5 of
+  a row's largest value against ATOM's.
 - `mm_soak.py` (needs aiter and Triton) drives a routed and a shared-expert
   MiniMax M3 instance as a serving framework does, with graphs, eager calls,
   prefill and late ranks: `torchrun --standalone --nproc_per_node 8 tests/python/cco/mm_soak.py`.
@@ -590,6 +609,43 @@ In us, fused / routed + dense / aiter + dense:
 | MiniMax M3 EP8 | 415 / 478 / 579 | 1227 / 1296 / 1859 | 4496 / 4521 / 6889 |
 | MiniMax M3 EP4 | 515 / 598 / 780 | 1280 / 1554 / 2436 | 4898 / 5815 / 9059 |
 
+MiniMax M3 with its MXFP4 shared expert (BF16 rows; the dense shared expert
+is ATOM's on gfx950: AITER's per_1x32 FP4 quant and `gemm_a4w4`), warm, decode
+(small path, `m_max` 512) up to T 512 and prefill (big path, `m_max` 16384)
+from T 513: the fused op's time over the routed-only op plus that dense shared
+expert (the higher of the two build orders), and over aiter's fastest route
+plus the same dense shared expert (aiter-first order; decode `small_m31`, at
+EP4 also `auto`; prefill the staged route with `combine_wire="bf16"`, built
+for 16384):
+
+| T | EP8: over routed + dense | EP8: over aiter + dense | EP4: over routed + dense | EP4: over aiter + dense |
+|---|---|---|---|---|
+| 1 | 0.85 | 0.78 | 0.84 | 0.78 |
+| 8 | 0.80 | 0.77 | 0.84 | 0.82 |
+| 16 | 0.84 | 0.81 | 0.86 | 0.84 |
+| 32 | 0.83 | 0.80 | 0.88 | 0.85 |
+| 64 | 0.84 | 0.80 | 0.89 | 0.86 |
+| 96 | 0.85 | 0.78 | 0.92 | 0.83 |
+| 128 | 0.85 | 0.78 | 0.92 | 0.83 |
+| 192 | 0.85 | 0.81 | 0.89 | 0.84 |
+| 256 | 0.89 | 0.75 | 0.88 | 0.84 |
+| 384 | 0.92 | 0.80 | 0.88 | 0.84 |
+| 512 | 0.92 | 0.87 | 0.90 | 0.80 |
+| 513 | 0.86 | 0.79 | 0.88 | 0.69 |
+| 768 | 0.86 | 0.73 | 0.88 | 0.66 |
+| 1024 | 0.83 | 0.69 | 0.86 | 0.66 |
+| 2048 | 0.87 | 0.65 | 0.89 | 0.56 |
+| 4096 | 0.94 | 0.65 | 0.87 | 0.53 |
+| 8192 | 0.99 | 0.64 | 0.89 | 0.55 |
+| 16384 | 1.01 | 0.64 | 0.89 | 0.56 |
+
+In us, fused / routed + dense / aiter + dense:
+
+| Layout | T 1 | T 64 | T 512 | T 1024 | T 4096 | T 16384 |
+|---|---|---|---|---|---|---|
+| MiniMax M3 EP8 | 69 / 81 / 88 | 117 / 139 / 147 | 291 / 316 / 338 | 394 / 476 / 570 | 1158 / 1236 / 1793 | 4238 / 4205 / 6575 |
+| MiniMax M3 EP4 | 67 / 80 / 86 | 185 / 207 / 214 | 339 / 378 / 425 | 518 / 600 / 781 | 1277 / 1466 / 2388 | 4899 / 5502 / 8756 |
+
 ## Files
 
 | File | |
@@ -603,5 +659,6 @@ In us, fused / routed + dense / aiter + dense:
 | `lever2.py` | GEMM2 row-tile readiness inside GEMM1's tail |
 | `gemm2.py` | GEMM2 with the SDMA return puts |
 | `stage2.py` | the return window layout and the combine |
+| `shared_big.py` | the big path's shared expert phase (MXFP8 and MXFP4 tiles) |
 | `_vendor/` | aiter helpers of the big path (buffer ops, GEMM1 tile, activation and quant) |
 | `_vendor/small/` | aiter's small-input kernel (`kernel.py`), the fused shared expert (`shared_expert.py`), per-layout settings (`config.py`) |

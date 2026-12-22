@@ -129,7 +129,10 @@ has more detail and the measurements.
   uncached VMM, 7.14 or later, unless `CCO_UNCACHED_WINDOW=0`).
 - The op does not need aiter. With `shared_inter=`, when aiter is importable,
   the shared expert follows the K split of aiter's tuned dense GEMM, so its
-  result matches the dense shared expert bit for bit.
+  result matches the dense shared expert bit for bit. MiniMax M3's MXFP4
+  shared expert accumulates K ascending at every row count: bit for bit where
+  AITER's FP4 GEMMs do the same (aiter `0832c584ee`: up to 640 and 1000 to
+  1024 tokens a rank), and up to 6e-5 of the values off elsewhere.
 - The op has no environment switches.
 
 ## 4. Constructor
@@ -169,7 +172,9 @@ checks the shapes. The op accepts weights only in this type.
 
 `preshuffle_shared_weights(ws1, ws1_scale, ws2, ws2_scale)` takes the shared
 expert's E4M3 weights `ws1 [2*I, H]` and `ws2 [H, I]` with e8m0 scales (1x32
-groups, or 32x32 / 128x128 blocks) and returns a `MegaMoeSharedWeights`;
+groups, or 32x32 / 128x128 blocks), or MiniMax M3's MXFP4 weights
+`ws1 [2*I, H/2]` and `ws2 [H, I/2]` (packed E2M1, 1x32 scales), and returns a
+`MegaMoeSharedWeights`;
 attach it as `preshuffle_weights(..., shared=)`. A routed-only op ignores it.
 
 Ids are physical expert slots: rank `r` owns experts `[r*E/P, (r+1)*E/P)`, and
@@ -253,8 +258,8 @@ shape runs on the big path only:
 
 | Model | EP | `experts`, `topk`, `hidden`, `inter` | `act`, `swiglu_limit` | Small path | Fused shared expert | Tokens a rank per pass, bf16 / fp8 rows |
 |---|---|---|---|---|---|---|
-| MiniMax M3 | 8 | 128, 4, 6144, 3072 | `"swigluoai"` (alpha 1.702), 7.0 | yes | yes, 1x32 scales, prefill too | 16384 / 16384 |
-| MiniMax M3 | 4 | 128, 4, 6144, 3072 | `"swigluoai"` (alpha 1.702), 7.0 | yes | yes, 1x32 scales, prefill too | 16384 / 32768 |
+| MiniMax M3 | 8 | 128, 4, 6144, 3072 | `"swigluoai"` (alpha 1.702), 7.0 | yes | yes, MXFP8 or MXFP4 with 1x32 scales, prefill too | 16384 / 16384 |
+| MiniMax M3 | 4 | 128, 4, 6144, 3072 | `"swigluoai"` (alpha 1.702), 7.0 | yes | yes, MXFP8 or MXFP4 with 1x32 scales, prefill too | 16384 / 32768 |
 | DeepSeek V4.1 Flash | 8 | 384, 6, 5120, 2304 | `"silu"`, 10.0 | yes | yes, 32x32 blocks, prefill too | 8192 / 16384 |
 | DeepSeek V4.1 Flash | 4 | 384, 6, 5120, 2304 | `"silu"`, 10.0 | yes | yes, 32x32 blocks, prefill too | 8192 / 32768 |
 | DeepSeek V4 Pro | 8 | 384, 6, 7168, 3072 | `"silu"`, 10.0 | yes | yes, 128x128 blocks, prefill too | 8192 / 8192 |
@@ -344,7 +349,9 @@ ranks and uneven counts, hot routes, `-1` ids, empty ranks, the CU-store
 fallback, several layers, calls past one pass, all activations, both
 `comb_rows`, and what the constructor refuses. `test_mega_moe_shared.py`
 checks `shared_inter=` on the six layouts bit for bit against the routed-only
-op plus the dense shared expert, on both paths. The README lists the cases
+op plus the dense shared expert, on both paths, and MiniMax M3's MXFP4 shared
+expert at EP8 and EP4 (bit for bit where AITER's FP4 GEMMs accumulate K
+ascending, elsewhere within a tolerance). The README lists the cases
 and describes the benchmark, `tests/python/cco/mega_moe_bench.py`.
 
 ## Further reading

@@ -29,6 +29,11 @@ fresh inputs, back-to-back calls with a late rank, the routed-only fallback with
 ``shared_dense`` (its routed sum plus it), and the arguments the constructor and a call refuse. The big path of every
 layout (m_max 4096): eager calls up to m_max, per-rank token counts with empty ranks, graph replays, a late rank and
 the split-K row counts with ``shared_dense``.
+
+MiniMax M3's MXFP4 checkpoint (``--fp4``, inputs with a power of two per 1x32 group) against ATOM's dense FP4 chain:
+bit for bit at the token counts where AITER's two dense FP4 GEMMs accumulate K in ascending order (checked first
+against the K-ascending kernel, else skipped); elsewhere bit for bit with that chain on the K-ascending kernel and,
+against ATOM's, a small share of BF16 values off, each by a small share of its row's largest value.
 """
 
 from __future__ import annotations
@@ -53,6 +58,7 @@ def _check(
     net="m3",
     cases="eager,uneven,late,graph,skew,fallback,rule,routed,reject",
     m_max=512,
+    fp4=False,
 ):
     pytest.importorskip("aiter")
     out = kfd_settle.torchrun(
@@ -65,6 +71,7 @@ def _check(
         cases,
         "--m-max",
         str(m_max),
+        *(["--fp4"] if fp4 else []),
         world=world,
         timeout=1800,
         cwd=REPO_ROOT,
@@ -76,6 +83,9 @@ def _check(
     assert not bad and done[-1] == "CHECK_DONE bad_cases=0", "\n".join(bad or lines)
     if "eager" in cases.split(","):
         assert len([ln for ln in lines if ln.startswith("CHECK eager")]) >= 14, lines
+    skipped = [ln for ln in lines if "SKIP_EXACT" in ln]
+    if skipped:
+        pytest.skip("exact cases not checked: " + "; ".join(skipped))
     return lines
 
 
@@ -118,4 +128,30 @@ def test_shared_big_path_ep8_matches_the_dense_shared_expert(net):
 def test_shared_big_path_ep4_matches_the_dense_shared_expert(net):
     """MiniMax M3, DeepSeek V4.1 Flash and V4 Pro big path at EP4."""
     lines = _check(4, net, cases="big", m_max=4096)
+    assert len([ln for ln in lines if ln.startswith("CHECK big_eager")]) >= 6, lines
+
+
+@_gpus(8)
+def test_mxfp4_shared_mode_ep8_matches_the_dense_shared_expert():
+    """MiniMax M3's MXFP4 shared expert on the small path at EP8: every decode T bit for bit."""
+    _check(8, fp4=True)
+
+
+@_gpus(4)
+def test_mxfp4_shared_mode_ep4_matches_the_dense_shared_expert():
+    """The MXFP4 shared expert on the small path at EP4."""
+    _check(4, fp4=True)
+
+
+@_gpus(8)
+def test_mxfp4_shared_big_path_ep8_matches_the_dense_shared_expert():
+    """The big path at EP8 (m_max 4096): bit for bit at T <= 640 and 1000 - 1024, else within the tolerance."""
+    lines = _check(8, cases="big", m_max=4096, fp4=True)
+    assert len([ln for ln in lines if ln.startswith("CHECK big_eager")]) >= 6, lines
+
+
+@_gpus(4)
+def test_mxfp4_shared_big_path_ep4_matches_the_dense_shared_expert():
+    """The MXFP4 shared expert on the big path at EP4."""
+    lines = _check(4, cases="big", m_max=4096, fp4=True)
     assert len([ln for ln in lines if ln.startswith("CHECK big_eager")]) >= 6, lines

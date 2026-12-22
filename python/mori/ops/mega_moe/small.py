@@ -311,7 +311,8 @@ class SmallPath:
     ``w.shared``) and adds it to the routed sum (``_vendor/small/shared_expert.py``); its GEMM1 K split follows the
     dense GEMM's for the call's rows (one kernel per bucket and split). A rank whose rows' dense kernels the tiles do
     not reproduce, or whose token count is in config SH_DENSE_TOKENS, can launch the
-    routed-only variant of its bucket (``dense_rows``, ``routed_only``) and add the dense shared expert.
+    routed-only variant of its bucket (``dense_rows``, ``routed_only``) and add the dense shared expert. MXFP4 shared
+    weights (``fp4``): split 1 at every token count (K ascending), their own kernels (``sh_fp4``).
     """
 
     def __init__(
@@ -622,8 +623,8 @@ class SmallPath:
     def kwargs(self, bucket: int) -> dict:
         return dict(self._kw[bucket])
 
-    def _launcher(self, bucket: int, ksplit: int = 0):
-        key = (bucket, ksplit)
+    def _launcher(self, bucket: int, ksplit: int = 0, fp4: bool = False):
+        key = (bucket, ksplit, fp4)
         f = self._launchers.get(key)
         if f is None:
             from ._vendor.small import config as cfg
@@ -657,6 +658,8 @@ class SmallPath:
                     )
                 )
                 kw = cfg.fit_shared(kw)
+                if fp4:
+                    kw["sh_fp4"] = True
             f = self._launchers[key] = self.kmod.compile_mega_moe_stage1(
                 **compile_kwargs(kw)
             )
@@ -673,26 +676,28 @@ class SmallPath:
             max(int(tokens), 1), self.op.hidden, self.op.shared_inter, key
         )
 
-    def ksplit(self, tokens: int) -> int:
+    def ksplit(self, tokens: int, fp4: bool = False) -> int:
         """Shared-expert mode: the call's GEMM1 K split (that of the dense gate_up GEMM for its rows, by the layout's
-        SH_FORMAT key; 1 where none is known); 0 without the shared expert.
+        SH_FORMAT key; 1 where none is known; MXFP4 ``fp4``: 1); 0 without the shared expert.
         """
         if not self.shared:
             return 0
-        return self._dense_ksplit(tokens) or 1
+        return 1 if fp4 else self._dense_ksplit(tokens) or 1
 
-    def dense_rows(self, tokens: int) -> bool:
+    def dense_rows(self, tokens: int, fp4: bool = False) -> bool:
         """Shared-expert mode: whether a rank with ``tokens`` rows runs the routed-only variant and the dense shared
-        expert (given one): its rows take dense kernels the tiles do not reproduce (bit for bit), or ``tokens`` is
-        in the layout's SH_DENSE_TOKENS."""
+        expert (given one): its rows take dense kernels the tiles do not reproduce (bit for bit; MXFP8), or
+        ``tokens`` is in the layout's SH_DENSE_TOKENS."""
         if not (self.shared and tokens):
             return False
         t = int(tokens)
-        return self._dense_ksplit(t) == 0 or any(
+        return (not fp4 and self._dense_ksplit(t) == 0) or any(
             lo <= t <= hi for lo, hi in self._sh_dense
         )
 
-    def warm_tokens(self, hint: int, routed_only: bool = False) -> list:
+    def warm_tokens(
+        self, hint: int, routed_only: bool = False, fp4: bool = False
+    ) -> list:
         """One token count per kernel variant a call of at most ``hint`` tokens can launch (bucket, K split);
         ``routed_only``: per routed-only variant the ``dense_rows`` calls launch.
         """
@@ -700,8 +705,8 @@ class SmallPath:
         for t in range(1, hint + 1):
             b = self.bucket(t)
             if not routed_only:
-                first.setdefault((b, self.ksplit(t)), t)
-            elif self.dense_rows(t):
+                first.setdefault((b, self.ksplit(t, fp4)), t)
+            elif self.dense_rows(t, fp4):
                 first.setdefault(b, t)
         return sorted(first.values())
 
@@ -746,15 +751,16 @@ class SmallPath:
 
         if tokens == 0:
             x, topk_weights, topk_ids = self._idle
-        ks = 0 if routed_only else self.ksplit(tokens)
-        if ks and not self._warned and self._dense_ksplit(tokens) == 0:
+        fp4 = self.shared and getattr(w.shared, "fmt", "mxfp8") == "mxfp4"
+        ks = 0 if routed_only else self.ksplit(tokens, fp4)
+        if ks and not fp4 and not self._warned and self._dense_ksplit(tokens) == 0:
             self._warned = True
             warnings.warn(
                 f"shared expert: AITER's dense kernels for {int(tokens)} rows are not ones the fused tiles reproduce; "
                 "this call fuses at K split 1, not bit for bit the dense path (pass shared_dense= to run it)",
                 stacklevel=3,
             )
-        launch = self._launcher(self.bucket(tokens), ks)
+        launch = self._launcher(self.bucket(tokens), ks, bool(ks) and fp4)
         tab = self.table(out_ptr, w)
         st = torch.cuda.current_stream(self.device) if stream is None else stream
         args = [

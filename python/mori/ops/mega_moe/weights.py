@@ -33,6 +33,8 @@ from typing import NamedTuple
 import torch
 
 _N_LANE, _K_PACK = 16, 16  # shuffle_weight's ``layout``
+#: the shared expert's weight formats (MegaMoeSharedWeights.fmt)
+SHARED_FORMATS = ("mxfp8", "mxfp4")
 
 
 def _shuffle_weight(w: torch.Tensor, gate_up: bool) -> torch.Tensor:
@@ -96,6 +98,9 @@ class MegaMoeSharedWeights(NamedTuple):
     ``w2_scale`` ``[hidden, shared_inter // 32]``. Build it with :func:`preshuffle_shared_weights`, or wrap
     tensors already in that layout with :meth:`from_preshuffled`. ``scale_block``: the scale grid the weights came
     with (1: 1x32, 32: 32x32 blocks, 128: 128x128 blocks), checked against the layout's dense format by the op.
+    ``fmt``: "mxfp8", or "mxfp4" (MiniMax M3's MXFP4 checkpoint: two E2M1 values a byte, the lower K index in the low
+    nibble, ``w1`` ``[2 * shared_inter, hidden // 2]``, ``w2`` ``[hidden, shared_inter // 2]``, the same 1x32 scales
+    and preshuffle), found from the dtype or the shapes.
     """
 
     w1: torch.Tensor
@@ -103,6 +108,7 @@ class MegaMoeSharedWeights(NamedTuple):
     w2: torch.Tensor
     w2_scale: torch.Tensor
     scale_block: int = 1
+    fmt: str = "mxfp8"
 
     @classmethod
     def from_preshuffled(cls, w1, w1_scale, w2, w2_scale) -> "MegaMoeSharedWeights":
@@ -128,37 +134,55 @@ def _block_scales(s: torch.Tensor, rows: int, cols: int) -> tuple[torch.Tensor, 
     return s, 1
 
 
+def _is_fp4(w1, w1_scale) -> bool:
+    """MXFP4 shared weights: an E2M1 dtype, or two values a byte against the 1x32 scales."""
+    if w1.dtype == getattr(torch, "float4_e2m1fn_x2", None):
+        return True
+    return (
+        w1.dim() == 2
+        and w1_scale.dim() == 2
+        and 2 * w1.shape[1] == 32 * w1_scale.shape[1]
+    )
+
+
 def _shared_checked(w1, w1_scale, w2, w2_scale) -> MegaMoeSharedWeights:
     """The four tensors as contiguous ``uint8`` views, shapes checked (see :class:`MegaMoeSharedWeights`); block
     scales expanded to 1x32 rows."""
+    fp4 = _is_fp4(w1, w1_scale)
     t = [x.contiguous().view(torch.uint8) for x in (w1, w1_scale, w2, w2_scale)]
     if any(x.dim() != 2 for x in t):
         raise ValueError("shared expert weights and scales must be 2-D")
-    t[1], b1 = _block_scales(t[1], *t[0].shape)
-    t[3], b2 = _block_scales(t[3], *t[2].shape)
+    b1 = b2 = 1
+    if not fp4:
+        t[1], b1 = _block_scales(t[1], *t[0].shape)
+        t[3], b2 = _block_scales(t[3], *t[2].shape)
     if b1 != b2:
         raise ValueError(
             f"shared expert: w1_scale and w2_scale have different grids ({b1} / {b2})"
         )
-    n1, hidden = t[0].shape
+    # values a byte; inter, hidden multiples of 32 values and of 32 bytes (the preshuffle's tile)
+    vb = 2 if fp4 else 1
+    n1, hidden = t[0].shape[0], t[0].shape[1] * vb
     inter = n1 // 2
     want = (
-        (2 * inter, hidden),
+        (2 * inter, hidden // vb),
         (2 * inter, hidden // 32),
-        (hidden, inter),
+        (hidden, inter // vb),
         (hidden, inter // 32),
     )
     if (
         n1 % 32
-        or hidden % 32
-        or inter % 32
+        or hidden % (32 * vb)
+        or inter % (32 * vb)
         or any(tuple(x.shape) != w for x, w in zip(t, want))
     ):
+        el = " // 2" if fp4 else ""
         raise ValueError(
-            f"shared expert: w1 [2 * inter, hidden], w1_scale [2 * inter, hidden // 32], w2 [hidden, inter], "
-            f"w2_scale [hidden, inter // 32] (inter, hidden multiples of 32), got {[tuple(x.shape) for x in t]}"
+            f"shared expert ({SHARED_FORMATS[fp4]}): w1 [2 * inter, hidden{el}], w1_scale [2 * inter, hidden // 32], "
+            f"w2 [hidden, inter{el}], w2_scale [hidden, inter // 32] (inter, hidden multiples of {32 * vb}), got "
+            f"{[tuple(x.shape) for x in t]}"
         )
-    return MegaMoeSharedWeights(*t, scale_block=b1)
+    return MegaMoeSharedWeights(*t, scale_block=b1, fmt=SHARED_FORMATS[fp4])
 
 
 def preshuffle_shared_weights(ws1, ws1_scale, ws2, ws2_scale) -> MegaMoeSharedWeights:
@@ -168,12 +192,12 @@ def preshuffle_shared_weights(ws1, ws1_scale, ws2, ws2_scale) -> MegaMoeSharedWe
     ``[gate | up]``; ``ws1_scale`` ``[2 * shared_inter, hidden // 32]`` E8M0 (``torch.float8_e8m0fnu`` or
     ``uint8``), one per 32 values along K; ``ws2`` ``[hidden, shared_inter]`` and ``ws2_scale``
     ``[hidden, shared_inter // 32]``: the same. Block scales (DeepSeek V4: 32x32 ``[rows // 32, cols // 32]``,
-    128x128 ``[rows // 128, cols // 128]``) are expanded to those. About 58 MB a layer at MiniMax M3's shape. Run it
-    once, at load time."""
+    128x128 ``[rows // 128, cols // 128]``) are expanded to those. MXFP4 (MiniMax M3's other checkpoint): ``ws1``
+    ``[2 * shared_inter, hidden // 2]`` and ``ws2`` ``[hidden, shared_inter // 2]`` (``torch.float4_e2m1fn_x2`` or
+    ``uint8``, two values a byte, the lower K index in the low nibble), the same 1x32 scales. About 58 MB a layer at
+    MiniMax M3's shape (MXFP4: 29 MB). Run it once, at load time."""
     c = _shared_checked(ws1, ws1_scale, ws2, ws2_scale)
-    return MegaMoeSharedWeights(
-        _shuffle_fp8(c.w1), c.w1_scale, _shuffle_fp8(c.w2), c.w2_scale, c.scale_block
-    )
+    return c._replace(w1=_shuffle_fp8(c.w1), w2=_shuffle_fp8(c.w2))
 
 
 class MegaMoeWeights(NamedTuple):

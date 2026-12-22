@@ -178,6 +178,24 @@ def mx_fp4(w: torch.Tensor):
     return packed, (e + 127).to(torch.uint8).view(R, K // 32), deq
 
 
+def mx_fp4_act(x: torch.Tensor) -> torch.Tensor:
+    """AITER's per_1x32 FP4 quant of ``x``, dequantised (fp32): E8M0 = ceil_pow2(f32(max(amax, 1e-10) * f32(1 / 6))),
+    values RNE to E2M1 (a tie to the even code)."""
+    shape = x.shape
+    g = x.float().reshape(-1, shape[-1] // 32, 32)
+    amax = g.abs().amax(-1, keepdim=True).clamp_min(1e-10)
+    t = (amax * torch.tensor(1.0 / 6.0, dtype=torch.float32)).view(torch.int32).long()
+    s = torch.exp2((((t + 0x7FFFFF) >> 23).clamp(max=255) - 127).float())
+    v = (g.double() / s.double()).abs()
+    vals = torch.tensor(_E2M1, dtype=torch.float64, device=x.device)
+    mid = (vals[1:] + vals[:-1]) / 2
+    i = torch.bucketize(v, mid)
+    i = torch.where(
+        (i < 7) & (v == mid[i.clamp(max=6)]) & (i % 2 == 1), i + 1, i
+    ).clamp(max=7)
+    return (vals[i] * torch.sign(g.double()) * s.double()).float().reshape(shape)
+
+
 def mx_fp8(x: torch.Tensor, group: int = 32) -> torch.Tensor:
     shape = x.shape
     g = x.reshape(-1, shape[-1] // group, group)
@@ -258,7 +276,7 @@ class Model:
         self.shared = None
         self.sh_obj = None
         fmt = net.get("shared_fmt", "1x32")
-        if net.get("shared_inter") and fmt != "1x32":
+        if net.get("shared_inter") and fmt in ("v41", "pro"):
             # DeepSeek V4: aiter_arm's shared expert (V4.1 Flash 32x32 / V4 Pro 128x128 block-scaled E4M3, seed 5), the
             # same weights for mori's fused op, its dense chain and aiter's arms
             import aiter_arm
@@ -291,6 +309,38 @@ class Model:
                 torch.cat(s2),
                 shared=MegaMoeSharedWeights.from_preshuffled(*self.sh_obj.sets[0]),
             )
+        elif net.get("shared_inter") and fmt == "mxfp4":
+            # MiniMax M3's MXFP4 checkpoint: E2M1 weights with E8M0 1x32 scales, a power of two in 2^-6 .. 2^6 per
+            # 32-group (sums whose K order rounds differently)
+            si = int(net["shared_inter"])
+            g = torch.Generator(device="cuda").manual_seed(seed + 77)
+
+            def wide(n, k):
+                e = torch.randint(
+                    -6, 7, (n, k // 32), device="cuda", generator=g
+                ).float()
+                w = torch.randn((n, k), device="cuda", generator=g) * k**-0.5 / 8
+                return w * torch.exp2(e).repeat_interleave(32, 1)
+
+            a1, b1, c1 = mx_fp4(wide(2 * si, H))
+            a2, b2, c2 = mx_fp4(wide(H, si))
+            self.shared = dict(
+                ws1=a1,
+                ws1_scale=b1,
+                ws2=a2,
+                ws2_scale=b2,
+                d1=c1,
+                d2=c2,
+                inter=si,
+                fmt="mxfp4",
+            )
+            self.packed_shared = preshuffle_weights(
+                torch.stack(q1),
+                torch.cat(s1),
+                torch.stack(q2),
+                torch.cat(s2),
+                shared=_PSW(a1, b1, a2, b2),
+            )
         elif net.get("shared_inter"):
             # one shared expert (same on every rank), MXFP8 E4M3 weights with E8M0 1x32 scales (the checkpoint's)
             si = int(net["shared_inter"])
@@ -318,6 +368,15 @@ class Model:
         """
         sh = self.shared
         si = sh["inter"]
+        if sh.get("fmt") == "mxfp4":
+            # MXFP4 weights: AITER's per_1x32 FP4 quant of x and the activation
+            h = (mx_fp4_act(x) @ sh["d1"].T).bfloat16().float()
+            a = (
+                act_ref(h[:, :si], h[:, si:], "swigluoai", 7.0, 1.702)
+                .bfloat16()
+                .float()
+            )
+            return (mx_fp4_act(a) @ sh["d2"].T).bfloat16().float()
         if sh.get("fmt", "1x32") != "1x32":
             # DeepSeek V4: x / act quant at the format's group, clamped SiLU-mul (limit 10)
             g, lim = sh["group"], self.net["swiglu_limit"]
@@ -473,7 +532,18 @@ def make_inputs(net, T, routing, rank, salt, n=1):
     sets = []
     for i in range(n):
         g = torch.Generator(device="cuda").manual_seed(7919 * (salt + i) + rank)
-        x = torch.randn((T, H), device="cuda", generator=g).to(torch.bfloat16)
+        x = torch.randn((T, H), device="cuda", generator=g)
+        if net.get("x_exp"):
+            # a power of two per 1x32 group in 2^lo .. 2^hi (f32 sums whose K order rounds differently)
+            e = torch.randint(
+                net["x_exp"][0],
+                net["x_exp"][1] + 1,
+                (T, H // 32),
+                device="cuda",
+                generator=g,
+            )
+            x = x * torch.exp2(e.float()).repeat_interleave(32, 1)
+        x = x.to(torch.bfloat16)
         if routing == "hot":
             # every route on rank 0's experts (rank 0 receives every row: its receive capacity's worst case)
             ids = torch.rand(
@@ -841,6 +911,13 @@ def m3_dense(model, mode=1, copies=1):
     from mm_atom_ref import quantize_fp8
 
     sh = model.shared
+    if sh.get("fmt") == "mxfp4":
+        # ATOM's MXFP4 path (mm_atom_ref.shared_expert_fp4), whatever ``mode``
+        from mm_atom_ref import atom_fp4_weights, shared_expert_fp4
+
+        w4 = atom_fp4_weights(sh["ws1"], sh["ws1_scale"], sh["ws2"], sh["ws2_scale"])
+        sets4 = [w4] + [tuple(t.clone() for t in w4) for _ in range(copies - 1)]
+        return lambda x, layer=0: shared_expert_fp4(x, *sets4[layer % len(sets4)])
     e8 = getattr(torch, "float8_e8m0fnu", torch.uint8)
     w1 = shuffle_weight(sh["ws1"], layout=(16, 16))
     w2 = shuffle_weight(sh["ws2"], layout=(16, 16))
@@ -1039,9 +1116,10 @@ def main():
     )
     p.add_argument(
         "--shared-fmt",
-        choices=("1x32", "v41", "pro"),
+        choices=("1x32", "mxfp4", "v41", "pro"),
         default="1x32",
-        help="with --shared: the shared expert's format; v41 / pro: DeepSeek V4.1 Flash (32x32) / V4 Pro (128x128) "
+        help="with --shared: the shared expert's format (mxfp4: MiniMax M3's MXFP4 checkpoint, ATOM's dense FP4 chain); "
+        "v41 / pro: DeepSeek V4.1 Flash (32x32) / V4 Pro (128x128) "
         "block-scaled weights from aiter_arm (aiter's shared arms use the same), op arms dense=3 / dense=4 add ATOM's "
         "dense chain; an op arm with sd=1 passes it (1x32: dense=2's) as the op's shared_dense (checked as "
         "routed + shared)",
@@ -1210,7 +1288,10 @@ def main():
                     )
                     pre = bool(model.shared) and model.shared.get("fmt") == "v41"
                     sd_fn = None
-                    if sd and (model.shared or {}).get("fmt", "1x32") == "1x32":
+                    if sd and (model.shared or {}).get("fmt", "1x32") in (
+                        "1x32",
+                        "mxfp4",
+                    ):
                         # M3: ATOM's dense shared expert (dense=2's)
                         sd_fn = m3_dense(model, 2, n_copies)
                     elif sd:
@@ -1339,7 +1420,7 @@ def main():
                 if args.aiter_dense:
                     # the same aiter instance + the dense shared expert (an arm of its own; DeepSeek V4: ATOM's
                     # Expert, as the op arms' sd=1)
-                    v4 = (model.shared or {}).get("fmt", "1x32") != "1x32"
+                    v4 = (model.shared or {}).get("fmt", "1x32") in ("v41", "pro")
                     pre_a = v4 and model.shared["fmt"] == "v41"
                     if v4:
                         fd = dsv4_dense_fn(model, fa, pre=pre_a)
