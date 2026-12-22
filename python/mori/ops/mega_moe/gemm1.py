@@ -23,7 +23,8 @@
 """MegaMoEV2 GEMM1 whose A rows come from the cco window ``[S | R]`` through ``rowmap``.
 
 Same compute as aiter's ``compile_gemm1`` (``do_tile``, the epilogue, the B loaders are
-aiter's own, so the output is bit for bit the same); only where A comes from differs.
+aiter's own), except the SiLU (``_vendor.gemm_util._silu4``: ``v_rcp_f32``, 1 ulp from aiter's
+IEEE division); otherwise only where A comes from differs.
 aiter's dispatch copies every routed row into an expert-major ``rx``. Here the rows are
 where ``prepare`` and the peers' puts left them, once per (token, rank), and a tile finds
 its rows through ``rowmap`` (``sdma_dispatch.Arena``)::
@@ -113,6 +114,15 @@ TRACE_SLOTS = (
 )
 TRACE_ITEMS = (TRACE_STRIDE - 8) // TRACE_SLOTS
 RF_TILE, RF_NEXT = 0, 1  # ``ready_first``: words of the ``rf`` LDS array
+
+
+def pool_bytes(sort_block_m, tile_n, tile_k=256):
+    """Bytes of a workgroup's LDS pool: the A k-step double buffer or the C tile, whichever is larger.
+    The comm workgroup (0) runs no tile; with ``ready_first`` its pool holds the scheduler's tile table.
+    """
+    return max(2 * sort_block_m * tile_k, sort_block_m * (tile_n // 2) * 4)
+
+
 #: ``hoist_prologue``: words of ``rf``. HA_*: the NEXT tile (ticket, m-tile, its table entries),
 #: written by thread 0, read by all after a barrier. HB_*: the ticket after it, its m-tile and
 #: whether its ready-queue slot was read (thread 0 only).
@@ -359,7 +369,7 @@ def compile_gemm1_sdma(
     total_threads = num_waves * 64
     a_lds_size = sort_block_m * a_k_step_bytes
     a_lds_i32 = a_lds_size // 4
-    lds_pool_bytes = max(2 * a_lds_size, sort_block_m * (tile_n // 2) * 4)
+    lds_pool_bytes = pool_bytes(sort_block_m, tile_n, tile_k)
     n_scale_bytes = sort_block_m * (model_dim // 32)
     if source_rows * row_bytes >= 1 << 32:
         raise ValueError("the window exceeds the 32-bit buffer-resource range")
@@ -370,16 +380,16 @@ def compile_gemm1_sdma(
     if ready_first:
         sched_words = sched_lds_words((gate_arena.max_routes + sort_block_m - 1) // sort_block_m,
                                       xcd_order)
-        if sched_words * 4 > n_scale_bytes:
+        if sched_words * 4 > lds_pool_bytes:
             raise ValueError(
                 f"ready_first: the scheduler's per-tile table ({sched_words} words) does not fit "
-                f"the A-scale LDS ({n_scale_bytes // 4} words) at sort_block_m={sort_block_m}")
+                f"the comm workgroup's LDS pool ({lds_pool_bytes // 4} words) at sort_block_m={sort_block_m}")
         if gate_npes > 8 or gate_epr >= 65536:
             raise ValueError("ready_first: npes <= 8 and fewer than 65536 experts per rank")
     # the scheduler's fast path, when its need table fits behind the tile table
     FAST_SCHED = bool(ready_first) and sched_lds_words(
         (gate_arena.max_routes + sort_block_m - 1) // sort_block_m, xcd_order,
-        need_words=gate_npes * gate_epr) * 4 <= n_scale_bytes
+        need_words=gate_npes * gate_epr) * 4 <= lds_pool_bytes
     n_rounds = sort_block_m * (a_k_step_bytes // 16) // total_threads   # A k-step copy rounds
     if hoist_prologue:
         if not ready_first:
@@ -816,6 +826,10 @@ def compile_gemm1_sdma(
 
         if const_expr(gate_npes):
             if bid == fx.Int32(0):
+                if const_expr(ready_first):
+                    # the scheduler's tile table takes this block's LDS pool, which the prepare lent
+                    # (plan, cum, hist): every wave of the block is out of the prepare first
+                    fx.barrier()
                 if const_expr(fuse_prepare):
                     # every worker has quantised its rows (they are in memory): the rest of the
                     # chunks can go. The workers do not wait for this.
@@ -844,13 +858,14 @@ def compile_gemm1_sdma(
                 if const_expr(ready_first):
                     # wave ``rank`` of the comm workgroup is the tile scheduler: it serves no peer, so it
                     # posts no rest chunks above and starts as soon as the layout is done (F11: wave 0 posted
-                    # peer 0's chunks first, ~26 us at 8192). Its tile table lives in the ``A_scale`` LDS of
-                    # this block: only ``do_tile`` uses that, and workgroup 0 runs no tile.
+                    # peer 0's chunks first, ~26 us at 8192). Its tile table lives in the LDS pool of
+                    # this block: ``do_tile`` uses that (workgroup 0 runs no tile) and the prepare,
+                    # which every wave of the block has left (the barrier above).
                     if (tid >= fx.Int32(64 * gate_rank)) & (tid < fx.Int32(64 * gate_rank + 64)):
                         scheduler_phase(
                             rank=gate_rank, arena=gate_arena, sbm=sort_block_m, nb=num_cu - 1,
                             max_tiles=(gate_arena.max_routes + sort_block_m - 1) // sort_block_m,
-                            lane=tid - fx.Int32(64 * gate_rank), L=fx.Int64(fx.ptrtoint(lds.A_scale.ptr)),
+                            lane=tid - fx.Int32(64 * gate_rank), L=pool_addr,
                             win=fx.Int64(arg_win),
                             sdma=cco.DevComm(arg_dev_comm).sdma(), arg_sched=arg_sched,
                             nv_rsrc=nv_rsrc, expert_of=sched.expert_of, sig_base=sig_base,

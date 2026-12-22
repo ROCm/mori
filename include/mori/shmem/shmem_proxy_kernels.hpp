@@ -102,21 +102,12 @@ inline __device__ void ShmemPutMemNbiThreadKernel<application::TransportType::PR
     uintptr_t srcAddr;
     uintptr_t raddr;
     size_t transfer_size;
-    if (gs->useVMMHeap) {
-      srcAddr = reinterpret_cast<uintptr_t>(source->localPtr) + sourceOffset + currentOffset;
-      size_t src_chunk_size;
-      VmmQueryLocalKey(srcAddr, remaining, lkey, src_chunk_size);
-      uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dest->localPtr) + destOffset + currentOffset;
-      size_t dst_chunk_size;
-      VmmQueryRemoteAddr(dstAddr, pe, remaining, raddr, rkey, dst_chunk_size);
-      transfer_size = src_chunk_size < dst_chunk_size ? src_chunk_size : dst_chunk_size;
-    } else {
-      lkey = source->lkey;
-      srcAddr = reinterpret_cast<uintptr_t>(source->localPtr) + sourceOffset + currentOffset;
-      raddr = dest->peerPtrs[pe] + destOffset + currentOffset;
-      rkey = dest->peerRkeys[pe];
-      transfer_size = remaining;
-    }
+    size_t src_chunk_size, dst_chunk_size;
+    ObjQueryLocalKey(source, sourceOffset + currentOffset, remaining, srcAddr, lkey,
+                     src_chunk_size);
+    ObjQueryRemoteAddr(dest, destOffset + currentOffset, pe, remaining, raddr, rkey,
+                       dst_chunk_size);
+    transfer_size = src_chunk_size < dst_chunk_size ? src_chunk_size : dst_chunk_size;
     core::ProxyPostWrite(ring, epIndex, srcAddr, lkey, raddr, rkey, transfer_size);
     remaining -= transfer_size;
     currentOffset += transfer_size;
@@ -157,13 +148,8 @@ inline __device__ void ShmemPutSizeImmNbiThreadKernel<application::TransportType
   volatile core::ProxyRing* ring = ProxyRingForEp(gs, epIndex);
   uintptr_t raddr;
   uint32_t rkey;
-  if (gs->useVMMHeap) {
-    uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dest->localPtr) + destOffset;
-    VmmLookupRemote(dstAddr, pe, raddr, rkey);
-  } else {
-    raddr = dest->peerPtrs[pe] + destOffset;
-    rkey = dest->peerRkeys[pe];
-  }
+  size_t unusedSize;
+  ObjQueryRemoteAddr(dest, destOffset, pe, bytes, raddr, rkey, unusedSize);
   core::ProxyPostWriteInline(ring, epIndex, val, 0, raddr, rkey, bytes);
 }
 
@@ -281,13 +267,8 @@ inline __device__ void ShmemAtomicSizeNonFetchThreadKernel<application::Transpor
   volatile core::ProxyRing* ring = ProxyRingForEp(gs, epIndex);
   uintptr_t raddr;
   uint32_t rkey;
-  if (gs->useVMMHeap) {
-    uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dest->localPtr) + destOffset;
-    VmmLookupRemote(dstAddr, pe, raddr, rkey);
-  } else {
-    raddr = dest->peerPtrs[pe] + destOffset;
-    rkey = dest->peerRkeys[pe];
-  }
+  size_t unusedSize;
+  ObjQueryRemoteAddr(dest, destOffset, pe, bytes, raddr, rkey, unusedSize);
   core::IbufHandle& ibuf = gs->rdmaEndpoints[epIndex].atomicIbuf;
   uint64_t atomicVal = 0;
   memcpy(&atomicVal, val, bytes <= 8 ? bytes : 8);
@@ -318,13 +299,8 @@ inline __device__ void ShmemAtomicSizeNonFetchWarpKernel<application::TransportT
     volatile core::ProxyRing* ring = ProxyRingForEp(gs, epIndex);                                \
     uintptr_t raddr;                                                                             \
     uint32_t rkey;                                                                               \
-    if (gs->useVMMHeap) {                                                                        \
-      uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dest->localPtr) + destOffset;              \
-      VmmLookupRemote(dstAddr, pe, raddr, rkey);                                                 \
-    } else {                                                                                     \
-      raddr = dest->peerPtrs[pe] + destOffset;                                                   \
-      rkey = dest->peerRkeys[pe];                                                                \
-    }                                                                                            \
+    size_t unusedSize;                                                                           \
+    ObjQueryRemoteAddr(dest, destOffset, pe, bytes, raddr, rkey, unusedSize);                    \
     core::IbufHandle& ibuf = gs->rdmaEndpoints[epIndex].atomicIbuf;                              \
     uint64_t atomicVal = 0;                                                                      \
     memcpy(&atomicVal, val, bytes <= 8 ? bytes : 8);                                             \

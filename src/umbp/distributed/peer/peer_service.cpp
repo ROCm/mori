@@ -28,6 +28,8 @@
 #include <limits>
 #include <msgpack.hpp>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -53,22 +55,9 @@ std::chrono::seconds GrpcShutdownDeadline() {
   return v;
 }
 
-// ---------------------------------------------------------------------------
-//  Slot-id backend tagging
-//
-//  Commit / Abort carry only a slot_id — the proto has no tier field on them,
-//  and umbp_peer.proto documents the id as "opaque; echoed back by Commit /
-//  Abort".  Every backend numbers its own slots from 1 independently, so a bare
-//  id is ambiguous the moment a second medium is live.
-//
-//  So the peer service tags the backend instance id into the high byte on the
-//  way out and strips it on the way back in.  TierType is not sufficient: a
-//  topology may contain ssd_a and ssd_b.  The tag is peer-local — PoolClient's
-//  local fast path talks to a backend directly and never sees a tagged id.
-//
-//  next_slot_id_ is a per-backend counter starting at 1, so the low 56 bits
-//  cannot reach the tag in any realistic process lifetime.
-// ---------------------------------------------------------------------------
+// Backends number slots independently. RPCs carry the backend ID in bits 56-63 and the local
+// slot ID in the low 56 bits so commit and abort reach the right backend. The local fast path
+// uses untagged slot IDs.
 constexpr int kSlotBackendShift = 56;
 constexpr uint64_t kSlotLocalMask = (1ULL << kSlotBackendShift) - 1;
 
@@ -116,21 +105,39 @@ bool DecodeFabricRanges(const WireRanges& wire, const FabricDirectPeer& peer,
   try {
     mori::io::EngineDesc engine;
     msgpack::unpack(peer.engine_desc.data(), peer.engine_desc.size()).get().convert(engine);
+    // A key's ranges name a handful of allocations between them (an L1 block is
+    // hundreds of ranges over a few pool parts): each distinct descriptor is
+    // unpacked and checked once, not once per range.
+    struct Known {
+      mori::io::MemoryDesc mem;
+      bool valid = false;
+    };
+    std::unordered_map<std::string_view, Known> known;
+    out->reserve(out->size() + static_cast<size_t>(wire.size()));
     for (const auto& entry : wire) {
+      const std::string_view packed(entry.desc());
+      auto found = known.find(packed);
+      if (found == known.end()) {
+        Known fresh;
+        msgpack::unpack(packed.data(), packed.size()).get().convert(fresh.mem);
+        fresh.valid = fresh.mem.engineKey == engine.key &&
+                      fresh.mem.loc == mori::io::MemoryLocationType::GPU &&
+                      !std::all_of(fresh.mem.fabricHandle.begin(), fresh.mem.fabricHandle.end(),
+                                   [](char byte) { return byte == 0; });
+        found = known.emplace(packed, std::move(fresh)).first;
+      }
+      if (!found->second.valid) return false;
       FabricDirectRange range;
       range.object_offset = entry.object_offset();
       range.size = entry.length();
       range.remote_offset = entry.offset();
       auto& ref = range.remote;
-      msgpack::unpack(entry.desc().data(), entry.desc().size()).get().convert(ref.mem);
+      ref.mem = found->second.mem;
       ref.loc = ref.mem.loc;
       ref.size = ref.mem.size;
       ref.device = ref.mem.deviceId;
-      if (ref.mem.engineKey != engine.key || ref.loc != mori::io::MemoryLocationType::GPU ||
-          range.size == 0 || range.remote_offset > ref.size ||
-          range.size > ref.size - range.remote_offset ||
-          std::all_of(ref.mem.fabricHandle.begin(), ref.mem.fabricHandle.end(),
-                      [](char byte) { return byte == 0; }))
+      if (range.size == 0 || range.remote_offset > ref.size ||
+          range.size > ref.size - range.remote_offset)
         return false;
       out->push_back(std::move(range));
     }
@@ -163,22 +170,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     if (!engine_desc_bytes_.empty()) {
       response->set_engine_desc(std::string(engine_desc_bytes_.begin(), engine_desc_bytes_.end()));
     }
-    // Ship EVERY backend's buffer descs so first-contact writers can hydrate
-    // without a follow-up Allocate / Resolve.
-    //
-    // This used to publish one medium and log an error about the rest, because
-    // the wire carried a flat buffer_index space with no way to say which
-    // backend an index belonged to.  That was not merely incomplete: the reader
-    // caches descriptors by index and asks the peer to omit them once it
-    // believes it has them (BatchResolveKeysRequest.omit_descs), so an
-    // unadvertised medium's pages were resolved against the advertised
-    // medium's memory — a hit, with bytes from the wrong pool.  Every backend
-    // publishes exactly one buffer today, so index 0 collided on every
-    // mixed-media node and the corruption was deterministic.
-    //
-    // BufferMemoryDesc.backend_id closes it.  buffer_index stays backend-local
-    // and no backend changed; the id is stamped here, at the boundary that
-    // knows it.
+    // Publish all (backend_id, buffer_index) pairs so later reads can omit descriptors.
     for (auto* backend : Media()) {
       const uint32_t backend_id = registry_->BackendId(backend);
       for (const auto& d : backend->AllBufferDescs()) {
@@ -193,10 +185,6 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     if (registry_ != nullptr) response->set_page_size(registry_->PageSize());
     return grpc::Status::OK;
   }
-
-  // ============================================================
-  //  DRAM/HBM allocator + key map (master-as-advisor design)
-  // ============================================================
 
   // The single-key RPCs below are served by one-element batches
   // — there is no separate single-key path on MediumBackend to keep in sync.
@@ -219,6 +207,8 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     entry.remote_writer = true;
     entry.writer_requires_fabric = request->require_fabric();
     entry.writer_offers_pull = request->offer_owner_pull();
+    entry.rule_pool = request->rule_pool();
+    entry.rule_tag = request->rule_tag();
     auto pool_result = pool_->BatchAllocate({entry}).front();
     auto* backend = Backend(pool_result.backend_id);
     const auto& result = pool_result.allocation;
@@ -341,6 +331,8 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
       entry.remote_writer = true;
       entry.writer_requires_fabric = request->entries(i).require_fabric();
       entry.writer_offers_pull = request->entries(i).offer_owner_pull();
+      entry.rule_pool = request->entries(i).rule_pool();
+      entry.rule_tag = request->entries(i).rule_tag();
       entries.push_back(std::move(entry));
     }
     auto results = pool_->BatchAllocate(entries);
@@ -396,8 +388,17 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     }
 
     uint64_t total_committed = 0;
-    auto results = pool_->BatchCommit(entries, any_pull ? &writer : nullptr);
+    std::vector<PoolCommitResult> results;
+    try {
+      results = pool_->BatchCommit(entries, any_pull ? &writer : nullptr);
+    } catch (...) {
+      return grpc::Status(grpc::StatusCode::INTERNAL, "peer commit completion unknown");
+    }
+    // A normal negative reply lets the writer reuse its source. Keep it pinned
+    // whenever the owner also retained its destination for an unsettled copy.
     for (size_t i = 0; i < results.size() && i < static_cast<size_t>(n); ++i) {
+      if (results[i].completion_unknown)
+        return grpc::Status(grpc::StatusCode::INTERNAL, "owner pull completion unknown");
       response->set_success(static_cast<int>(i), results[i].commit.success);
       if (results[i].commit.success) total_committed += results[i].commit.bytes_committed;
     }
@@ -468,8 +469,21 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     std::vector<BufferMemoryDescBytes> batch_descs;
     std::vector<std::vector<bool>> desc_seen(BackendRegistry::kMaxBackends);
     uint64_t total_bytes = 0;
-    auto resolved = pool_ == nullptr ? std::vector<PoolResolvedEntry>{}
-                                     : pool_->BatchResolve(keys, /*include_descs=*/!omit_descs);
+    // What the reader says its ranges of each key add up to, for the key's
+    // class counters.  The extents name no window: the whole object is
+    // resolved, as for a reader that says nothing.
+    std::vector<ObjectExtent> taken;
+    if (static_cast<size_t>(request->ranged_bytes_size()) == keys.size()) {
+      taken.resize(keys.size());
+      for (size_t i = 0; i < keys.size(); ++i) {
+        taken[i].ranged_bytes = request->ranged_bytes(static_cast<int>(i));
+      }
+    }
+    auto resolved = pool_ == nullptr
+                        ? std::vector<PoolResolvedEntry>{}
+                        : pool_->BatchResolve(keys, /*include_descs=*/!omit_descs,
+                                              /*allow_file_refs=*/false, ResolveReader::kRemote,
+                                              taken.empty() ? nullptr : &taken);
     for (size_t i = 0; i < resolved.size() && i < entries.size(); ++i) {
       auto& result = resolved[i];
       auto& r = result.resolved;
@@ -612,14 +626,7 @@ bool PeerServiceServer::Start(uint16_t port) {
 
   grpc::ServerBuilder builder;
   ApplyGrpcLimits(&builder);
-  // gRPC turns SO_REUSEPORT ON by default for TCP servers on Linux, which means
-  // a SECOND server binding this same port SUCCEEDS and the kernel then splits
-  // incoming connections between the two.  For a peer service that is never
-  // right: a client dialing this address would be answered, some fraction of
-  // the time, by a different process's peer service with different backends
-  // registered — a wrong answer rather than a connection error.  It also made
-  // the "port may be in use" check below dead code, since BuildAndStart could
-  // not fail that way.  Exactly one peer service owns a port.
+  // Disable gRPC port sharing so requests cannot reach another peer's backends on the same port.
   builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
 
   // gRPC's default sync poller pool is small, and every peer RPC that stages

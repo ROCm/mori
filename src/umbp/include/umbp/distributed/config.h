@@ -138,12 +138,6 @@ struct MasterServerConfig {
   // EvictionConfig::FromEnvironment().  listen_address is NOT read from env
   // here; callers (e.g. bin/master_main.cpp) apply argv overrides after
   // this call so the CLI remains the source of truth.
-  //
-  // Definition is out-of-line in master_server.cpp because this struct owns
-  // unique_ptrs to forward-declared strategy types (RouteGetStrategy,
-  // RoutePutStrategy, MasterEvictStrategy); an inline body would force
-  // ~MasterServerConfig to be instantiated in every TU that includes this
-  // header, where those types are incomplete.
   static MasterServerConfig FromEnvironment();
 
   // Special members are user-declared and defined out-of-line in
@@ -158,13 +152,8 @@ struct MasterServerConfig {
   MasterServerConfig& operator=(MasterServerConfig&&) noexcept;
 };
 
-// Ownership config for this node's DRAM/HBM backend pool(s) — sizes only.
-// PageBackend::Init(TransferEngine*) self-allocates one HostMemAllocator
-// buffer per entry in `buffer_sizes` and registers it with the transfer
-// engine; PoolClientConfig never sees a buffer pointer (backend-agnostic
-// refactor Phase 2b).
-// `buffer_sizes` usually holds exactly one entry (one pool); more than one
-// exercises PageBitmapAllocator's cross-buffer scatter/gather strategy.
+// PageBackend owns and registers the allocations sized here, with multiple buffers allowing pages
+// to cross allocations.
 struct DramOwnershipConfig {
   std::vector<uint64_t> buffer_sizes;
   bool use_hugepages = false;
@@ -182,8 +171,7 @@ struct DramOwnershipConfig {
 // each medium brings its own PageMemorySource rather than sharing one options
 // struct with per-medium fields nobody else reads.
 //
-// No `enabled` flag: PoolClientConfig::medium selects the one live medium, and
-// these knobs are read only when it names HBM.
+// For the legacy configuration, medium selects HBM.
 struct HbmOwnershipConfig {
   // GPU ordinal the pool is allocated on.  Fixed at Init, not inherited from
   // whichever thread allocates first (see HbmPageMemorySource).
@@ -255,15 +243,8 @@ struct PoolClientConfig {
   // owns the backing mappings and frees them only after PoolClient::Shutdown has
   // deregistered the regions. Direct PoolClient tests may provide their own.
   //
-  // Separate arenas for remote ranged GET and remote ranged PUT, each under its
-  // own mutex in PoolClient, so a remote get and a remote put run concurrently
-  // instead of serializing on one lock (the load/offload overlap sglang's direct
-  // linker wants). A direction has one arena that every caller shares, or one
-  // per NUMA node: a remote ranged call then stages through the arena on its
-  // caller buffer's node, and the first one serves a caller whose node is
-  // unknown. Each must hold at least one whole object. None keeps ranged remote
-  // I/O disabled with no host memory registered; SupportsRangedIO() requires
-  // both directions to have one.
+  // Use separate GET and PUT arenas. Prefer the caller's NUMA node and fall back to the first
+  // arena.
   struct RangedScratchArena {
     void* buffer = nullptr;
     size_t size = 0;
@@ -360,18 +341,8 @@ struct PoolClientConfig {
   uint32_t workload_trace_client_id = 0;
   uint64_t workload_trace_seed = 0;
 
-  // Where this node's metrics go, for a node that has no master to send them
-  // to.  Caller-owned and must outlive the PoolClient; null means metrics are
-  // measured and discarded, which is what every masterless deployment did
-  // before this seam existed.  IGNORED when master_config.master_address is
-  // set: with a master, MasterClient is the sink and shipping the same series
-  // to both would double-count it on any Prometheus scraping the pair.
-  //
-  // PoolClient does not create one of these itself.  A sink binds a TCP port,
-  // and PoolClient is also constructed in-process inside every sglang rank —
-  // eight of them per node — so making it implicit would turn one config flag
-  // into eight racing binds.  The standalone server, which is one process per
-  // node, opts in explicitly.
+  // A caller-owned sink must outlive PoolClient and is ignored with a master to avoid double
+  // counting or competing binds.
   MetricSink* metric_sink = nullptr;
 };
 
@@ -394,8 +365,7 @@ inline PoolClientConfig ToPoolClientConfig(const UMBPDistributedConfig& dc,
   pc.master_config = dc.master_config;
   pc.io_engine = dc.io_engine;
   pc.staging_buffer_size = dc.staging_buffer_size;
-  // The ranged scratch buffers/sizes are set by DistributedClient after it
-  // allocates and registers the two arenas (see DistributedClient ctor).
+  // DistributedClient attaches the arenas before Init and registers them afterwards.
   pc.ssd_staging_buffer_slots = dc.ssd_staging_buffer_slots;
   pc.ssd_staging_use_hugepages = dc.ssd_staging_use_hugepages;
   pc.ssd_staging_hugepage_size = dc.ssd_staging_hugepage_size;
@@ -419,10 +389,6 @@ inline PoolClientConfig ToPoolClientConfig(const UMBPDistributedConfig& dc,
   pc.metric_sink = dc.metric_sink;
   pc.dram = std::move(dram);
   pc.ssd = std::move(ssd);
-  // Unlike dram/ssd, UMBPHbmConfig carries no ownership knobs that live
-  // outside UMBPDistributedConfig (no hugepages/NUMA/prefault dimension for
-  // hipMalloc'd memory), so it can be lowered directly here instead of via a
-  // caller-supplied parameter.
   pc.hbm.device = dc.hbm.device;
   if (dc.hbm.capacity_bytes > 0) pc.hbm.buffer_sizes = {dc.hbm.capacity_bytes};
   pc.local_evict_high_watermark = dram_high_watermark;

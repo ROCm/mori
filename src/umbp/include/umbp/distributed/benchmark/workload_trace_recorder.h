@@ -19,7 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
 
@@ -60,11 +59,7 @@ class WorkloadTraceRecorder {
   WorkloadTraceRecorder(const WorkloadTraceRecorder&) = delete;
   WorkloadTraceRecorder& operator=(const WorkloadTraceRecorder&) = delete;
 
-  // Records every attempted operation, keys verbatim. A trace that keeps only
-  // the operations that succeeded, or that rewrites keys to make each write
-  // unique, is no longer the workload that ran: the reuse and overwrite
-  // patterns that decide what a tier policy does are exactly what those
-  // transformations remove.
+  // Record every attempt with the original keys to preserve failures, overwrites and reuse.
   void RecordBatchPut(const std::vector<std::string>& keys, const std::vector<size_t>& sizes,
                       const std::vector<WorkloadTraceOutcome>& outcomes) {
     RecordBatch(::umbp::benchmark::WorkloadEvent::PUT, keys, sizes, outcomes);

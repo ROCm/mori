@@ -52,12 +52,8 @@ bool SameEndpoints(const TransferPlan& plan, const TransferRef& src, const Trans
 //  Handles
 // ---------------------------------------------------------------------------
 
-// A handle over posted-but-not-waited mori-io work.
-//
-// Lifetime contract, inherited verbatim from the pre-refactor
-// RemoteDram{Get,Put}InFlight: the RDMA backend keeps a RAW TransferStatus*
-// into `statuses`, so each PostSet is heap-owned and its status vector is built
-// once at final size and never resized or moved.
+// The backend retains raw status pointers. Keep each PostSet on the heap and its status vector at
+// a fixed address and size until completion.
 class MoriIoEngine::RdmaHandle final : public TransferHandle {
  public:
   // One BatchRead or one BatchWrite.  mori-io's batch calls are direction-typed
@@ -179,15 +175,25 @@ bool MoriIoEngine::Init() {
   }
   if (fabric_enabled_ && transport_.fabric_host_endpoints) {
     host_view_device_ = transport_.fabric_host_device;
+    host_view_devices_ = transport_.fabric_host_devices;
+    if (host_view_devices_.empty()) host_view_devices_.push_back(host_view_device_);
+    host_view_device_ = host_view_devices_.front();
     host_views_api_.find = [this](uintptr_t address) { return HostViewFor(address); };
+    host_views_api_.find_for = [this](uintptr_t address, int peer_device) {
+      return HostViewFor(address, peer_device);
+    };
     host_views_api_.required = strict;
   }
   if (strict) {
     // No RDMA backend and so no loopback or bounce pool.
     local_loopback_ = false;
     bounce_size_ = 0;
+    std::string devices;
+    for (int device : host_view_devices_)
+      devices += (devices.empty() ? "" : ",") + std::to_string(device);
     MORI_UMBP_INFO("[MoriIoEngine] initialized key={} mode=fabric_strict host_view_device={}",
-                   local_engine_key_, host_view_device_);
+                   local_engine_key_,
+                   devices.empty() ? std::to_string(host_view_device_) : devices);
     return true;
   }
 
@@ -247,6 +253,7 @@ void MoriIoEngine::Shutdown() {
     host_piece_lookup_ = nullptr;
   }
   host_view_device_ = -1;
+  host_view_devices_.clear();
   fabric_enabled_ = false;
   rdma_enabled_ = false;
   if (io_engine_ != nullptr && bounce_buffer_ != nullptr) {
@@ -261,6 +268,14 @@ void MoriIoEngine::Shutdown() {
 // ---------------------------------------------------------------------------
 //  Registration
 // ---------------------------------------------------------------------------
+
+TransferRef MoriIoEngine::RegisterFabricMemory(void* base, size_t size, int device,
+                                               const mori::io::MemoryDesc& exported) {
+  if (!io_engine_ || transport_.mode != UMBPTransferMode::kFabricStrict) return {};
+  auto ref = TransferRef::HostBytes(base, size, mori::io::MemoryLocationType::GPU, device);
+  ref.mem = io_engine_->RegisterFabricMemory(base, size, device, exported);
+  return ref;
+}
 
 TransferRef MoriIoEngine::RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
                                          int device) {
@@ -343,31 +358,50 @@ void MoriIoEngine::DropHostViews(const void* base, size_t bytes) {
   }
 }
 
-std::shared_ptr<const HostFabricView> MoriIoEngine::HostViewFor(uintptr_t address) const {
+std::shared_ptr<const HostFabricView> MoriIoEngine::HostViewFor(uintptr_t address,
+                                                                int peer_device) const {
   if (io_engine_ == nullptr || host_view_device_ < 0) return nullptr;
-  std::lock_guard<std::mutex> lock(host_views_mutex_);
-  auto after = host_views_.upper_bound(address);
-  if (after != host_views_.begin()) {
-    const auto& held = std::prev(after)->second;
-    if (address - held->host_base < held->bytes) return held;
+  // The GPU that copies for this peer device. With one configured it is that
+  // one for every peer; with several, the peer's ordinal picks among them, so
+  // what another tray's GPUs read and write is spread over this tray's.
+  int device = host_view_device_;
+  if (peer_device >= 0 && host_view_devices_.size() > 1) {
+    device = host_view_devices_[static_cast<size_t>(peer_device) % host_view_devices_.size()];
   }
+  std::lock_guard<std::mutex> lock(host_views_mutex_);
+  const auto held_on = [&](int on) -> std::shared_ptr<const HostFabricView> {
+    auto after = host_views_.upper_bound({on, address});
+    if (after == host_views_.begin()) return nullptr;
+    const auto& entry = *std::prev(after);
+    if (entry.first.first != on || address - entry.second->host_base >= entry.second->bytes)
+      return nullptr;
+    return entry.second;
+  };
+  if (auto held = held_on(device)) return held;
   if (!host_piece_lookup_) return nullptr;
   HostDevicePiece piece;
-  if (!host_piece_lookup_(reinterpret_cast<const void*>(address), host_view_device_, &piece) ||
+  if (!host_piece_lookup_(reinterpret_cast<const void*>(address), device, &piece) ||
       piece.device_base == nullptr || piece.bytes == 0) {
-    return nullptr;
+    // Not addressable by the GPU picked for this peer: the first one serves.
+    if (device == host_view_device_) return nullptr;
+    device = host_view_device_;
+    if (auto held = held_on(device)) return held;
+    if (!host_piece_lookup_(reinterpret_cast<const void*>(address), device, &piece) ||
+        piece.device_base == nullptr || piece.bytes == 0) {
+      return nullptr;
+    }
   }
   auto view = std::make_shared<HostFabricView>();
   view->host_base = reinterpret_cast<uintptr_t>(piece.host_base);
   view->bytes = piece.bytes;
   view->ref = TransferRef::HostBytes(piece.device_base, piece.bytes,
-                                     mori::io::MemoryLocationType::GPU, host_view_device_);
+                                     mori::io::MemoryLocationType::GPU, device);
   try {
     // Registered as GPU memory: the fabric backend records the device's vPOD
     // and finds nothing to export, which is right -- this is a local operand.
     // RDMA registration is lazy, and the fabric is chosen first for every
     // pair this view is planned into, so no NIC region is ever made for it.
-    view->ref.mem = io_engine_->RegisterMemory(piece.device_base, piece.bytes, host_view_device_,
+    view->ref.mem = io_engine_->RegisterMemory(piece.device_base, piece.bytes, device,
                                                mori::io::MemoryLocationType::GPU);
   } catch (const std::exception& e) {
     MORI_UMBP_WARN("[MoriIoEngine] host view registration failed for {} MiB at {}: {}",
@@ -375,7 +409,7 @@ std::shared_ptr<const HostFabricView> MoriIoEngine::HostViewFor(uintptr_t addres
     return nullptr;
   }
   if (!view->ref.HasMemoryDesc()) return nullptr;
-  host_views_[view->host_base] = view;
+  host_views_[{device, view->host_base}] = view;
   return view;
 }
 
@@ -458,12 +492,8 @@ void MoriIoEngine::CacheRemoteBuffers(const std::string& node_id,
     }
 
     if (shelf[d.buffer_index].HasMemoryDesc()) {
-      // Already hydrated.  First-write-wins is only safe while a descriptor is
-      // immutable for a given address — a CHANGED descriptor means two buffers
-      // are claiming one address, which does not fail loudly on its own: the
-      // reader would keep planning RDMA against valid-looking memory and return
-      // the wrong bytes as a hit.  That is exactly how the pre-backend_id
-      // collision stayed invisible, so say so and keep the incumbent.
+      // A conflicting descriptor can silently redirect RDMA to the wrong buffer. Keep the first
+      // mapping until the peer is forgotten.
       const auto& held = shelf[d.buffer_index].mem;
       if (!(held == mem)) {
         MORI_UMBP_ERROR(
@@ -507,17 +537,12 @@ std::vector<TransferRef> MoriIoEngine::RemoteBufferSnapshot(const std::string& n
 
 namespace {
 
-// A ref names memory this engine could reach over the wire.
 bool IsRemoteMemory(const TransferRef& ref, const std::string& local_key) {
   return ref.HasMemoryDesc() && ref.mem.engineKey != local_key;
 }
 
-// Which endpoints the wire sees as remote.  Normally the ones whose descriptor
-// names another engine.  With local loopback, a registered local host buffer
-// paired with a registered local GPU buffer (the pair HbmCopyEngine normally
-// owns) is carried by the NIC too, the engine being its own remote: the HOST
-// side plays the remote, so the GPU initiates -- host -> GPU is a pull, GPU ->
-// host a push.
+// For local loopback the host buffer acts as the remote endpoint so the GPU initiates the
+// transfer.
 struct WireRoles {
   bool src_remote;
   bool dst_remote;
@@ -536,15 +561,7 @@ WireRoles ClassifyEndpoints(const TransferRef& src, const TransferRef& dst,
   return roles;
 }
 
-// Whether the local endpoint can be staged through the host bounce pool.
-//
-// Addressability is not enough: staging is a std::memcpy in and out of a
-// host-allocated region, so a GPU endpoint cannot take this path at all.  An
-// unregistered GPU buffer is therefore rejected by Plan and surfaces as a
-// per-key failure, rather than faulting inside the memcpy.  This is the single
-// place the decision is made, which is why it belongs here and not at each of
-// PoolClient's call sites — the transfer layer is the only layer that knows
-// whether staging is involved.
+// The bounce path uses std::memcpy, so an unregistered GPU pointer cannot be staged.
 bool IsBounceable(const TransferRef& local) {
   return local.HasHostPtr() && local.loc == mori::io::MemoryLocationType::CPU;
 }
@@ -630,7 +647,7 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
       std::vector<TransferItem> parts;
       bool carried = true;
       for (uint64_t done = 0; carried && done < item.size;) {
-        const auto view = HostView(first + done);
+        const auto view = HostView(first + done, remote.device);
         if (view == nullptr || !FabricReaches(view->ref.mem, remote.mem)) {
           carried = false;
           break;
@@ -668,10 +685,12 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
  private:
   // The view holding `address`. Consecutive items usually share a piece, so
   // the last one answers without asking the engine.
-  std::shared_ptr<const HostFabricView> HostView(uintptr_t address) {
-    if (last_view_ == nullptr || address < last_view_->host_base ||
-        address - last_view_->host_base >= last_view_->bytes) {
-      last_view_ = host_views_->find(address);
+  std::shared_ptr<const HostFabricView> HostView(uintptr_t address, int peer_device) {
+    if (last_view_ == nullptr || peer_device != last_peer_device_ ||
+        address < last_view_->host_base || address - last_view_->host_base >= last_view_->bytes) {
+      last_view_ = host_views_->find_for ? host_views_->find_for(address, peer_device)
+                                         : host_views_->find(address);
+      last_peer_device_ = peer_device;
     }
     return last_view_;
   }
@@ -763,6 +782,7 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
   const bool fabric_strict_;
   const HostFabricViews* const host_views_;
   std::shared_ptr<const HostFabricView> last_view_;
+  int last_peer_device_ = -1;
   const bool local_loopback_;
   TransferPlanSet out_;
   std::unordered_map<PairKey, std::vector<size_t>, PairKeyHash> pair_to_plans_;
@@ -801,7 +821,6 @@ std::unique_ptr<TransferPlanBuilder> MakeRdmaPlanBuilder(const std::string& loca
 // ---------------------------------------------------------------------------
 
 bool MoriIoEngine::PostPlans(const std::vector<TransferPlan>& plans, RdmaHandle* handle) {
-  // One PostSet per direction: mori-io's batch calls are direction-typed.
   RdmaHandle::PostSet* pull = nullptr;
   RdmaHandle::PostSet* push = nullptr;
   auto set_for = [&](TransferDirection dir) -> RdmaHandle::PostSet* {

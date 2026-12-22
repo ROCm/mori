@@ -30,13 +30,7 @@
 
 namespace mori::umbp {
 
-// Wraps the per-engine handles a single Submit fanned out into.
-//
-// Also the transfer layer's measurement point.  Each sub-handle is tagged with
-// the engine that produced it and the shape of what it carries, so Wait can
-// charge bytes, failures and in-flight time to that engine — the composite is
-// the only object that knows the mapping, and Wait is the only moment the
-// outcome is known.
+// Keep each engine with its handle so Wait can attribute failures and elapsed time.
 class CompositeTransferEngine::FanOutHandle final : public TransferHandle {
  public:
   // One sub-handle plus what it costs.  `bytes` and `plans` are known at submit
@@ -87,9 +81,7 @@ class CompositeTransferEngine::FanOutHandle final : public TransferHandle {
       // direction, so the fill order below is exact in practice; when one
       // engine posted both a push and a pull in the same submit, the failure
       // total is right and its split across the two directions can be off.
-      // Wait does not say which plan failed, and adding a plan id to
-      // TransferFailure to sharpen a metric would be paying in the interface
-      // for something no caller needs.
+      // Wait reports failures without identifying the failed plan.
       uint64_t failed = static_cast<uint64_t>(mine.size());
       for (auto& c : entry.charges) {
         const uint64_t attributed = failed >= c.plans ? c.plans : failed;
@@ -119,8 +111,6 @@ class CompositeTransferEngine::FanOutHandle final : public TransferHandle {
 void CompositeTransferEngine::AddEngine(std::unique_ptr<TransferEngine> engine) {
   if (engine == nullptr) return;
   engines_.push_back(std::move(engine));
-  // Grown in lockstep so an engine's index is its counters' index.  This is the
-  // whole registration cost of instrumenting a new transport.
   counters_.push_back(std::make_unique<EngineCounters>());
 }
 
@@ -131,6 +121,15 @@ void CompositeTransferEngine::RecordSettled(size_t engine_index, TransferDirecti
   if (bytes > 0) c.bytes.fetch_add(bytes, std::memory_order_relaxed);
   if (nanos > 0) c.nanos.fetch_add(nanos, std::memory_order_relaxed);
   if (failed_plans > 0) c.failed_plans.fetch_add(failed_plans, std::memory_order_relaxed);
+}
+
+TransferRef CompositeTransferEngine::RegisterFabricMemory(void* base, size_t size, int device,
+                                                          const mori::io::MemoryDesc& exported) {
+  for (auto& engine : engines_) {
+    auto ref = engine->RegisterFabricMemory(base, size, device, exported);
+    if (ref.HasMemoryDesc()) return ref;
+  }
+  return {};
 }
 
 TransferRef CompositeTransferEngine::RegisterMemory(void* base, size_t size,
@@ -148,15 +147,11 @@ TransferRef CompositeTransferEngine::RegisterMemory(void* base, size_t size,
       if (!merged.HasMemoryDesc()) {
         merged.mem = part.mem;
       } else {
-        // TransferRef currently carries ONE mori::io::MemoryDesc, so a second
-        // engine's registration has nowhere to go — and Deregister would never
-        // release it.  Unreachable with today's engine set (only MoriIoEngine
-        // registers); it becomes real with a second registering transport, at
-        // which point TransferRef needs a handle per transport the way
-        // mori::io::MemoryDesc already keeps ipcHandle beside fabricHandle.
+        // TransferRef holds one descriptor. Release any extra registration now because the caller
+        // cannot release it later.
         MORI_UMBP_WARN(
             "[CompositeTransferEngine] '{}' also registered {} bytes but TransferRef holds only "
-            "one descriptor; that registration will leak",
+            "one descriptor. Releasing the extra registration",
             engine->Name(), size);
         engine->Deregister(part);
       }
@@ -166,10 +161,7 @@ TransferRef CompositeTransferEngine::RegisterMemory(void* base, size_t size,
 }
 
 TransferRef CompositeTransferEngine::RegisterFile(int fd, uint64_t offset, uint64_t size) {
-  // Unlike RegisterMemory, a file range fans out to exactly one taker: only a
-  // file-capable engine (GdsEngine) claims it, and it owns the fd registration
-  // outright.  First match wins; an invalid ref means no file engine is
-  // configured and the caller must fall back to a memory path.
+  // The first successful engine owns the registration.
   for (auto& engine : engines_) {
     TransferRef part = engine->RegisterFile(fd, offset, size);
     if (part.IsFile()) return part;

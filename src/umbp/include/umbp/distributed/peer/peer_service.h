@@ -38,10 +38,6 @@ class PeerServiceServer {
   // `pool` is non-owning (PoolClient outlives this server). Handlers delegate
   // logical placement and backend dispatch to it; no concrete backend type is
   // named here.
-  //
-  // SSD read staging (PrepareSsdRead/ReleaseSsdLease) was removed in the
-  // backend-agnostic refactor Phase 0 — SSD is unwired from the distributed
-  // data plane.
   PeerServiceServer(PeerPool& pool, std::vector<uint8_t> engine_desc_bytes = {},
                     MetricSink* metric_sink = nullptr);
   // Source-compatible adapter for embedders that have not created a Pool yet.

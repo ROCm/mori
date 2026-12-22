@@ -23,6 +23,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include "mori/collective/collective_pub.hpp"
 #include "mori/collective/core/wall_time.hpp"
 #include "oneshot_sdma_kernel.hpp"
 
@@ -46,7 +47,7 @@ double Allgather_sdma(T* input, T* output, size_t total_count, hipStream_t strea
   if (flags == nullptr) {
     return -1;
   }
-  memset(flags, 0, flagsSize);
+  ZeroDevice(flags, flagsSize);
   application::SymmMemObjPtr flagsObj = shmem::ShmemQueryMemObjPtr(flags);
 
   assert(inPutBuffObj.IsValid());

@@ -39,6 +39,12 @@ inline __device__ bool IsSdmaPeer(int destPe) {
   return GetGlobalGpuStatesPtr()->transportTypes[destPe] == application::TransportType::SDMA;
 }
 
+// Peers reached through a NIC get no P2P pointer, as from the host ShmemPtrP2p.
+inline __device__ bool IsNicPeer(int destPe) {
+  application::TransportType t = GetGlobalGpuStatesPtr()->transportTypes[destPe];
+  return t == application::TransportType::RDMA || t == application::TransportType::PROXY;
+}
+
 #ifdef MORI_PROXY_ENABLED
 #define _PROXY_ELSE(func, ...)                                   \
   else if (transportType == application::TransportType::PROXY) { \
@@ -156,17 +162,16 @@ inline __device__ uint64_t ShmemPtrP2p(const uint64_t destPtr, const int myPe, i
   uintptr_t localAddrInt = static_cast<uintptr_t>(destPtr);
 
   if (localAddrInt < globalGpuStates->heapBaseAddr ||
-      localAddrInt >= globalGpuStates->heapEndAddr) {
+      localAddrInt >= globalGpuStates->heapEndAddr || IsNicPeer(destPe)) {
     return 0;
   }
 
   size_t offset = localAddrInt - globalGpuStates->heapBaseAddr;
 
   application::SymmMemObj* heapObj = globalGpuStates->heapObj;
-  // Use p2pPeerPtrs directly - returns 0 for non-P2P peers
-  uint64_t raddr = heapObj->p2pPeerPtrs[destPe] + offset;
-
-  return raddr;
+  // p2pPeerPtrs is 0 for peers without a P2P mapping
+  uint64_t base = heapObj->p2pPeerPtrs[destPe];
+  return base == 0 ? 0 : base + offset;
 }
 
 // Overload that gets myPe from globalGpuStates
@@ -182,12 +187,11 @@ inline __device__ uint64_t ShmemPtrP2p(const application::SymmMemObjPtr& memObjP
   if (myPe == destPe) {
     return reinterpret_cast<uintptr_t>(memObjPtr->localPtr) + offset;
   }
+  if (IsNicPeer(destPe)) return 0;
 
-  // Use p2pPeerPtrs directly - returns 0 for non-P2P peers
-  // operator-> automatically returns gpu pointer in device code
-  uint64_t raddr = memObjPtr->p2pPeerPtrs[destPe] + offset;
-
-  return raddr;
+  // p2pPeerPtrs is 0 for peers without a P2P mapping
+  uint64_t base = memObjPtr->p2pPeerPtrs[destPe];
+  return base == 0 ? 0 : base + offset;
 }
 
 // Overload that takes SymmMemObjPtr with offset and gets myPe from globalGpuStates

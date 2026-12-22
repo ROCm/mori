@@ -83,7 +83,7 @@ class IOEngine {
   void CreateBackend(BackendType, const BackendConfig&);
   void RemoveBackend(BackendType);
 
-  EngineDesc GetEngineDesc() const { return desc; }
+  EngineDesc GetEngineDesc() const;
 
   // Registering a key already registered for another process (another incarnation, see
   // EngineDesc::incarnation) deregisters that one first, as DeregisterRemoteEngine does: a
@@ -95,7 +95,12 @@ class IOEngine {
   void RegisterRemoteEngine(const EngineDesc&);
   void DeregisterRemoteEngine(const EngineDesc&);
 
+  // Every backend gets the memory, ones created later included. Peers reach memory registered
+  // before a backend over RDMA only: XGMI, FABRIC and OFI put their handle in the returned desc.
   MemoryDesc RegisterMemory(void* data, size_t size, int device, MemoryLocationType loc);
+  // Adopt the owner's FABRIC token for an already imported local VA. The caller
+  // keeps that mapping and its owner alive through DeregisterMemory + drain.
+  MemoryDesc RegisterFabricMemory(void* data, size_t size, int device, const MemoryDesc& exported);
   void DeregisterMemory(const MemoryDesc& desc);
 
   TransferUniqueId AllocateTransferUniqueId();
@@ -182,6 +187,8 @@ class IOEngine {
   };
 
   Backend* SelectBackend(const MemoryDesc& local, const MemoryDesc& remote);
+  // CreateBackend with backendsMu_ held exclusive.
+  void CreateBackendLocked(BackendType type, const BackendConfig& beConfig);
   void CreateSimBackend(BackendType requested, const BackendConfig& beConfig);
   bool SupportsXgmiBackendByP2P() const;
   void EnsureXgmiBackendCreatedIfSupported();
@@ -213,13 +220,16 @@ class IOEngine {
  private:
   std::atomic<uint32_t> nextTransferUid{0};
   std::atomic<uint32_t> nextMemUid{0};
-  std::unordered_map<MemoryUniqueId, MemoryDesc> memPool;
   std::unordered_map<BackendType, std::unique_ptr<Backend>> backends;
-  // Exclusive where `backends` changes, shared by RegisterRemoteEngine and
-  // DeregisterRemoteEngine, which run without the GIL and can take seconds. The transfer,
-  // session, memory and fence calls read `backends` without it, as they did before it
-  // existed: a backend must not be created or removed while they run.
-  std::shared_mutex backendsMu_;
+  // Exclusive where `backends`, a kernel module or `desc` changes; shared by every other
+  // engine call, transfers and Pop* polls included. Session calls skip it: a session must
+  // not outlive its backend. Readers are preferred (glibc), so a steady stream of
+  // overlapping connection builds can hold off CreateBackend and the module loads.
+  mutable std::shared_mutex backendsMu_;
+  // The memory registered, so a backend created later gets it too. Changed under a shared
+  // backendsMu_ and memsMu_, read by CreateBackend under an exclusive backendsMu_.
+  std::mutex memsMu_;
+  std::unordered_map<MemoryUniqueId, MemoryDesc> mems_;
   // The engines registered, to tell a key registered again for another process.
   std::mutex remoteEnginesMu_;
   std::unordered_map<EngineKey, EngineDesc> remoteEngines_;

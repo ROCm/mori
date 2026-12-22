@@ -27,25 +27,36 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "umbp/common/fd_limit.h"
+#include "umbp/distributed/peer/backend/instrumented_backend.h"
+#include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/peer/backend/ssd_backend.h"
+#include "umbp/distributed/peer/ssd/peer_ssd_manager.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/pool/tier_transition.h"
 #include "umbp/distributed/transfer/composite_transfer_engine.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp/distributed/transfer/posix_engine.h"
+#include "umbp/local/tiers/segment/segment_format.h"
+#include "umbp/local/tiers/tier_backend.h"
+#include "umbp/storage/spdk/offset_allocator.hpp"
 #ifdef UMBP_ENABLE_GDS
 #include <hip/hip_runtime.h>
 
@@ -106,11 +117,13 @@ class SsdBackendTest : public ::testing::Test {
   // about exhaustion set it small.
   SsdBackend* Start(uint32_t staging_pages = 8,
                     std::chrono::milliseconds read_lease_ttl = std::chrono::milliseconds{500},
-                    uint64_t ssd_capacity = 64ULL * 1024 * 1024) {
+                    uint64_t ssd_capacity = 64ULL * 1024 * 1024,
+                    std::chrono::milliseconds pending_ttl = std::chrono::milliseconds{30000}) {
     SsdBackend::Config cfg;
     cfg.page_size = kPageSize;
     cfg.staging_pages = staging_pages;
     cfg.read_lease_ttl = read_lease_ttl;
+    cfg.pending_ttl = pending_ttl;
     cfg.ssd.enabled = true;
     cfg.ssd.ssd.enabled = true;
     cfg.ssd.ssd.storage_dir = dir_.string();
@@ -123,8 +136,6 @@ class SsdBackendTest : public ::testing::Test {
     return backend_.get();
   }
 
-  // The full Put path a real writer takes: reserve a page, move bytes into it
-  // through the transfer layer, commit.
   bool Put(SsdBackend* backend, const std::string& key, const std::vector<char>& payload) {
     auto allocated = backend->BatchAllocate({AllocateRequest{key, payload.size()}});
     if (allocated.size() != 1 || allocated[0].outcome != AllocateOutcome::kSuccessAllocated) {
@@ -145,7 +156,6 @@ class SsdBackendTest : public ::testing::Test {
     return committed.size() == 1 && committed[0].success;
   }
 
-  // The full Get path: resolve (which stages off the SSD), then move bytes out.
   bool Get(SsdBackend* backend, const std::string& key, std::vector<char>* out) {
     auto resolved = backend->BatchResolve({key}, /*include_descs=*/false);
     if (resolved.size() != 1 || !resolved[0].found) return false;
@@ -168,6 +178,8 @@ class SsdBackendTest : public ::testing::Test {
     std::iota(v.begin(), v.end(), seed);
     return v;
   }
+
+  void CheckCharges(SsdBackend* backend, bool blocks);
 
   uint64_t PagesInUse() {
     return Samples(*backend_, MORI_UMBP_METRIC_BACKEND_MEDIUM_STATE)["staging_pages_in_use"];
@@ -274,10 +286,6 @@ TEST_F(SsdBackendTest, ExecutorDemotesAndPromotesWithoutStaging) {
   ssd->Shutdown();
 }
 
-// ---------------------------------------------------------------------------
-//  The design invariant
-// ---------------------------------------------------------------------------
-
 // What the staged path publishes is ordinary registered HOST memory, so a
 // remote peer reads and writes it with no SSD awareness.
 TEST_F(SsdBackendTest, PublishesPlainHostMemorySoNoNewEngineIsNeeded) {
@@ -293,7 +301,6 @@ TEST_F(SsdBackendTest, PublishesPlainHostMemorySoNoNewEngineIsNeeded) {
   EXPECT_TRUE(ref.HasHostPtr());
   EXPECT_EQ(ref.loc, mori::io::MemoryLocationType::CPU);
 
-  // Which means the plain host engine claims its pairs, with nothing new added.
   LocalCopyEngine local;
   EXPECT_TRUE(local.CanHandle(ref, ref));
 }
@@ -447,13 +454,88 @@ TEST_F(SsdBackendTest, CommitReturnsTheStagingPageToTheArena) {
   EXPECT_EQ(backend->OwnedKeyCount(), 10u);
 }
 
+TEST_F(SsdBackendTest, HeldWriteOutlivesOrdinaryTtlAndCommitsEveryPage) {
+  using namespace std::chrono_literals;
+  auto* backend = Start(3, 500ms, 64ULL << 20, 1ms);
+  const auto payload = Payload(kPageSize + 1, 'a');
+  AllocateRequest held{"gpu", payload.size()};
+  held.hold_until_commit = true;
+  held.allow_file_ref = true;  // A held GPU write must still get addressable staging.
+  const auto slots = backend->BatchAllocate({held, {"ordinary", 32}});
+  ASSERT_EQ(slots[0].outcome, AllocateOutcome::kSuccessAllocated);
+  ASSERT_EQ(slots[0].pages.size(), 2u);
+  EXPECT_EQ(slots[0].pending_ttl_ms, 0u);
+  ASSERT_EQ(slots[1].outcome, AllocateOutcome::kSuccessAllocated);
+  EXPECT_EQ(slots[1].pending_ttl_ms, 1u);
+  std::this_thread::sleep_for(3ms);
+  backend->RunReaperOnceForTest();
+  EXPECT_EQ(PagesInUse(), 2u);
+  EXPECT_FALSE(backend->BeginOwnerPull(slots[1].slot_id));
+  const auto page = slots[0].pages.front();
+  const auto buffer = backend->BufferRef(page.buffer_index);
+  ASSERT_TRUE(buffer.HasHostPtr());
+  std::memcpy(static_cast<char*>(buffer.host_ptr) + page.page_index * kPageSize, payload.data(),
+              payload.size());
+  const auto results =
+      backend->BatchCommit({{slots[0].slot_id, "gpu"}, {slots[1].slot_id, "ordinary"}});
+  EXPECT_TRUE(results[0].success);
+  EXPECT_EQ(results[0].bytes_committed, payload.size());
+  EXPECT_FALSE(results[1].success);
+  EXPECT_EQ(PagesInUse(), 0u);
+  std::vector<char> read;
+  ASSERT_TRUE(Get(backend, "gpu", &read));
+  EXPECT_EQ(read, payload);
+}
+
+TEST_F(SsdBackendTest, OwnerPullOnlyReleasesOnConfirmedCompletion) {
+  auto* backend = Start(1);
+  AllocateRequest request{"pull", 128};
+  const auto allocation = backend->BatchAllocate({request}).front();
+  ASSERT_EQ(allocation.outcome, AllocateOutcome::kSuccessAllocated);
+  EXPECT_GT(allocation.pending_ttl_ms, 0u);
+  const auto id = allocation.slot_id;
+  ASSERT_TRUE(backend->BeginOwnerPull(id));
+  EXPECT_FALSE(backend->BeginOwnerPull(id));
+  EXPECT_FALSE(backend->BatchAbort({id}).front());
+  EXPECT_FALSE(backend->BatchCommit({{id, "pull"}}).front().success);
+  EXPECT_EQ(PagesInUse(), 1u);
+  EXPECT_FALSE(backend->FinishOwnerPull(id, "pull", false).success);
+  EXPECT_EQ(PagesInUse(), 0u);
+  EXPECT_FALSE(backend->FinishOwnerPull(id, "pull", true).success);
+  EXPECT_FALSE(backend->Contains("pull"));
+  EXPECT_TRUE(backend->DrainPendingEvents().empty());
+}
+
+TEST_F(SsdBackendTest, ClearInvalidatesHeldWritesWithoutRecyclingTheirSpans) {
+  auto* backend = Start(2);
+  const auto slots = backend->BatchAllocate({{"direct", 64, -1, false, true}, {"pull", 64}});
+  ASSERT_EQ(slots[0].outcome, AllocateOutcome::kSuccessAllocated);
+  ASSERT_EQ(slots[1].outcome, AllocateOutcome::kSuccessAllocated);
+  ASSERT_TRUE(backend->BeginOwnerPull(slots[1].slot_id));
+  backend->ClearLocal();
+  backend->ClearFullSyncAcked();
+  backend->RunReaperOnceForTest();
+  EXPECT_EQ(PagesInUse(), 2u);
+  EXPECT_EQ(backend->BatchAllocate({{"new", 64}}).front().outcome, AllocateOutcome::kFailedNoSpace);
+  EXPECT_FALSE(backend->BeginOwnerPull(slots[0].slot_id));
+  EXPECT_FALSE(backend->BatchCommit({{slots[0].slot_id, "direct"}}).front().success);
+  EXPECT_EQ(PagesInUse(), 1u);
+  backend->Shutdown();
+  EXPECT_EQ(registrar_.deregistrations, 0);
+  EXPECT_FALSE(backend->FinishOwnerPull(slots[1].slot_id, "pull", true).success);
+  EXPECT_EQ(PagesInUse(), 0u);
+  EXPECT_EQ(backend->OwnedKeyCount(), 0u);
+  EXPECT_TRUE(backend->DrainPendingEvents().empty());
+  backend->Shutdown();
+  EXPECT_EQ(registrar_.deregistrations, 1);
+}
+
 TEST_F(SsdBackendTest, AbortReturnsTheStagingPage) {
   SsdBackend* backend = Start(/*staging_pages=*/1);
 
   auto first = backend->BatchAllocate({AllocateRequest{"key-a", 1024}});
   ASSERT_EQ(first[0].outcome, AllocateOutcome::kSuccessAllocated);
 
-  // The only page is taken, so a second reservation must report exhaustion.
   auto blocked = backend->BatchAllocate({AllocateRequest{"key-b", 1024}});
   EXPECT_EQ(blocked[0].outcome, AllocateOutcome::kFailedNoSpace);
 
@@ -463,9 +545,6 @@ TEST_F(SsdBackendTest, AbortReturnsTheStagingPage) {
   EXPECT_EQ(after[0].outcome, AllocateOutcome::kSuccessAllocated);
 }
 
-// A full arena fails puts with NO_SPACE, and nothing else on the peer reports
-// it: this counter (plus a sampled WARN) is the trace, and the reader-side
-// staging_slot_full_reject does not move.
 TEST_F(SsdBackendTest, APutRefusedForAFullArenaIsCounted) {
   SsdBackend* backend = Start(/*staging_pages=*/1);
   auto held = backend->BatchAllocate({AllocateRequest{"key-a", 1024}});
@@ -554,7 +633,6 @@ TEST_F(SsdBackendTest, ReaperReclaimsStagingPagesFromExpiredReadLeases) {
   auto resolved = backend->BatchResolve({"key-a"}, false);
   ASSERT_TRUE(resolved[0].found);
 
-  // The single page is now leased, so a write cannot get one.
   EXPECT_EQ(backend->BatchAllocate({AllocateRequest{"key-b", 512}})[0].outcome,
             AllocateOutcome::kFailedNoSpace);
 
@@ -651,8 +729,6 @@ TEST_F(SsdBackendTest, ALocalBatchOverHalfTheArenaIsStagedInParts) {
   EXPECT_TRUE(backend->BatchResolve({"large-b"}, false, false, ResolveReader::kLocal)[0].found);
 }
 
-// Local staging lives exactly as long as its holds, whatever the lease clock
-// and the reaper say.
 TEST_F(SsdBackendTest, LocalStagingLivesAsLongAsItsHolds) {
   SsdBackend* backend = Start(/*staging_pages=*/1, /*read_lease_ttl=*/std::chrono::milliseconds{1});
   ASSERT_TRUE(Put(backend, "key-a", Payload(1024, 1)));
@@ -735,10 +811,7 @@ TEST_F(SsdBackendTest, StillHoldsTracksTheStagingLeaseNotTheDrive) {
   EXPECT_EQ(backend->BatchStillHolds({"key-a"}, {again[0].generation}), std::vector<bool>{false});
 }
 
-// The other half of #749: a staging span stayed claimed for the whole read
-// lease however fast the read was.  A remote reader that reports back
-// (ValidateReads with release) ends its lease there and then.  The leases here
-// are a minute long, so only the report can free the one staging page.
+// A completion report makes the staging span reusable before lease expiry.
 TEST_F(SsdBackendTest, ARemoteReaderThatReportsBackFreesItsStagingAtOnce) {
   SsdBackend* backend = Start(/*staging_pages=*/1, /*read_lease_ttl=*/std::chrono::seconds{60});
   ASSERT_TRUE(Put(backend, "key-a", Payload(1024, 1)));
@@ -928,7 +1001,6 @@ TEST_F(SsdBackendTest, PoolLookupRenewsTheKeysEvictionOrder) {
   EXPECT_EQ(offers[0].key, "b");
 }
 
-// With UMBP_LOOKUP_LEASE_MS=0 a lookup leaves SSD's order alone too.
 TEST_F(SsdBackendTest, PoolLookupLeavesTheOrderAloneWithTheLeaseOff) {
   SsdBackend* ssd = Start();
   ASSERT_TRUE(Put(ssd, "a", Payload(1024, 1)));
@@ -1047,7 +1119,6 @@ TEST(SsdBackendGds, ResolvePublishesFileRefAndReadsIntoDeviceMemory) {
   SsdBackend backend(std::move(cfg));
   ASSERT_TRUE(backend.Init(&composite));
 
-  // Put: allocate a staging page, move the payload in, commit (spills to SSD).
   std::vector<char> payload(8192);
   std::iota(payload.begin(), payload.end(), 3);
   auto alloc = backend.BatchAllocate({AllocateRequest{"k/gds", payload.size()}});
@@ -1077,7 +1148,6 @@ TEST(SsdBackendGds, ResolvePublishesFileRefAndReadsIntoDeviceMemory) {
   }
   EXPECT_EQ(resolved[0].size, payload.size());
 
-  // Read the file range straight into device memory through GdsEngine.
   void* dbuf = nullptr;
   ASSERT_EQ(hipSuccess, hipMalloc(&dbuf, payload.size()));
   ASSERT_EQ(hipSuccess, hipMemset(dbuf, 0, payload.size()));
@@ -1146,7 +1216,6 @@ class SsdBackendExtentTest : public SsdBackendTest {
   }
 };
 
-// A window of a 1 MiB object, widened to 4 KiB, is all that comes off the drive.
 TEST_F(SsdBackendExtentTest, LocalExtentResolveReadsOnlyTheWindow) {
   Start(/*staging_pages=*/32, std::chrono::seconds{60});
   const auto object = Aperiodic(kObject);
@@ -1170,7 +1239,6 @@ TEST_F(SsdBackendExtentTest, LocalExtentResolveReadsOnlyTheWindow) {
   EXPECT_EQ(PagesInUse(), 0u) << "an extent stage goes back with its last hold";
 }
 
-// A dropped extent hold frees its span at the next resolve, not at the next reaper sweep.
 TEST_F(SsdBackendExtentTest, ADroppedHoldFreesItsSpanWithoutTheReaper) {
   Start(/*staging_pages=*/32, std::chrono::seconds{60});
   ASSERT_TRUE(Put(backend_.get(), "a", Aperiodic(kObject)));
@@ -1319,6 +1387,248 @@ TEST_F(SsdBackendExtentTest, KillSwitchRestoresWholeObjectStaging) {
   ASSERT_TRUE(got[0].found);
   EXPECT_EQ(got[0].covered_size, 0u);
   EXPECT_EQ(DeviceReadBytes() - before, kObject);
+}
+
+// A tier move writes the object into the SSD's file ahead of its commit.  The commit's
+// duration, which the metrics decorator's latency buckets hold, has to carry that write.
+TEST_F(SsdBackendTest, ACommitAfterAnInPlaceWriteCarriesTheWriteTime) {
+  constexpr uint64_t kObject = 8ull << 20;
+  Start(/*staging_pages=*/static_cast<uint32_t>(2 * kObject / kPageSize),
+        std::chrono::milliseconds{500}, /*ssd_capacity=*/64 * kObject);
+  auto ssd_owned = MakeInstrumentedBackend(std::move(backend_));
+  MediumBackend* ssd = ssd_owned.get();
+  PageBackend::OwnershipConfig ownership;
+  ownership.buffer_sizes = {2 * kObject};
+  auto dram_owned = MakePageBackend(TierType::DRAM, kPageSize, ownership, std::chrono::seconds{30},
+                                    std::chrono::seconds{30});
+  ASSERT_TRUE(dram_owned->Init(&engine_));
+  MediumBackend* dram = dram_owned.get();
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("dram", std::move(dram_owned)));
+  ASSERT_TRUE(registry.Register("ssd", std::move(ssd_owned)));
+
+  const auto payload = Payload(kObject, 5);
+  const auto slot = dram->BatchAllocate({AllocateRequest{"k", payload.size()}})[0];
+  ASSERT_EQ(slot.outcome, AllocateOutcome::kSuccessAllocated);
+  std::vector<TransferItem> items;
+  for (size_t page = 0; page < slot.pages.size(); ++page) {
+    TransferItem item;
+    item.tag = page;
+    item.size = std::min<uint64_t>(kPageSize, payload.size() - page * kPageSize);
+    item.src =
+        TransferRef::HostBytes(const_cast<char*>(payload.data()) + page * kPageSize, item.size);
+    item.dst = dram->BufferRef(slot.pages[page].buffer_index);
+    item.dst_offset = static_cast<uint64_t>(slot.pages[page].page_index) * kPageSize;
+    items.push_back(item);
+  }
+  ASSERT_TRUE(engine_.Transfer(items, nullptr));
+  ASSERT_TRUE(dram->BatchCommit({CommitRequest{slot.slot_id, "k"}})[0].success);
+
+  TierTransitionExecutor executor(&registry, &engine_);
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(executor
+                  .Execute("k", registry.BackendId(dram), {registry.BackendId(ssd)},
+                           /*remove_source=*/true)
+                  .success);
+  const auto wall_nanos = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
+          .count());
+
+  EXPECT_EQ(Samples(*ssd, MORI_UMBP_METRIC_BACKEND_MEDIUM_EVENTS_TOTAL)["write_in_place"], 1u);
+  uint64_t commit_nanos = 0;
+  for (const auto& m : ssd->SampleMetrics()) {
+    if (std::string(m.name) != MORI_UMBP_METRIC_BACKEND_OP_SECONDS_TOTAL) continue;
+    for (const auto& label : m.labels) {
+      if (label.first == "op" && label.second == "commit") commit_nanos = m.value;
+    }
+  }
+  EXPECT_GE(commit_nanos, wall_nanos / 2)
+      << "the commit of a " << kObject << "-byte object took " << commit_nanos << " ns of a "
+      << wall_nanos << " ns move";
+  ssd->Shutdown();
+}
+
+// Exercise the SPDK tier's accounting without a device. Only allocations matter here.
+class BlockChargingTier final : public TierBackend {
+ public:
+  static constexpr size_t kCapacity = 16 * 8192;
+  BlockChargingTier() : TierBackend(StorageTier::LOCAL_SSD) {}
+
+  uint64_t ChargedBytes(const std::string&, size_t size) const override {
+    return BlockChargedBytes(size, 4096);
+  }
+  bool Write(const std::string& key, const void*, size_t size) override {
+    std::lock_guard lock(mu_);
+    auto allocation = allocator_->allocate(ChargedBytes(key, size));
+    return allocation && held_.emplace(key, std::move(*allocation)).second;
+  }
+  bool ReadIntoPtr(const std::string&, uintptr_t, size_t) override { return false; }
+  bool Exists(const std::string& key) const override {
+    std::lock_guard lock(mu_);
+    return held_.count(key) != 0;
+  }
+  bool Evict(const std::string& key) override {
+    std::lock_guard lock(mu_);
+    return held_.erase(key) != 0;
+  }
+  std::pair<size_t, size_t> Capacity() const override {
+    return {allocator_->get_metrics().allocated_size_, kCapacity};
+  }
+  void Clear() override {
+    std::lock_guard lock(mu_);
+    held_.clear();
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::shared_ptr<::umbp::offset_allocator::OffsetAllocator> allocator_ =
+      ::umbp::offset_allocator::OffsetAllocator::createAligned(0, kCapacity, 4096);
+  std::unordered_map<std::string, ::umbp::offset_allocator::OffsetAllocationHandle> held_;
+};
+
+class BlockSsd final : public SsdBackend {
+ public:
+  using SsdBackend::SsdBackend;
+  bool ranked_only = false;
+  std::vector<EvictionOffer> EvictionCandidates(size_t count) override {
+    if (ranked_only) return {};
+    return SsdBackend::EvictionCandidates(count);
+  }
+};
+
+std::unique_ptr<BlockSsd> MakeBlockSsd() {
+  SsdBackend::Config cfg;
+  cfg.page_size = kPageSize;
+  cfg.staging_pages = 8;
+  cfg.ssd.enabled = true;
+  auto manager = std::make_unique<PeerSsdManager>(std::make_unique<BlockChargingTier>());
+  return std::make_unique<BlockSsd>(std::move(cfg), std::move(manager), nullptr);
+}
+
+uint64_t UsedBytesOf(const MediumBackend& backend) {
+  const auto cap = backend.Capacity();
+  return cap.total_bytes - cap.available_bytes;
+}
+
+void SsdBackendTest::CheckCharges(SsdBackend* backend, bool blocks) {
+  for (size_t size : {1u, 4096u, 4097u, 60000u}) {
+    SCOPED_TRACE(size);
+    const std::string key = "v" + std::to_string(size);
+    const auto before = UsedBytesOf(*backend);
+    ASSERT_TRUE(Put(backend, key, Payload(size, 'a')));
+    const auto took = UsedBytesOf(*backend) - before;
+    const auto record = segment::RecordBytes(key.size(), size);
+    EXPECT_EQ(took, blocks ? BlockChargedBytes(size, 4096) : record);
+    if (blocks) EXPECT_NE(took, record);
+    EXPECT_EQ(backend->ChargedBytes(key, size), took);
+    const auto holding = backend->GetHolding(key);
+    EXPECT_TRUE(holding.held);
+    EXPECT_EQ(holding.charged_bytes, took);
+  }
+  const auto absent = backend->GetHolding("absent");
+  EXPECT_FALSE(absent.held);
+  EXPECT_EQ(absent.charged_bytes, 0u);
+}
+
+TEST_F(SsdBackendTest, SaysAKeyTakesARecordOfTheFile) { CheckCharges(Start(), /*blocks=*/false); }
+
+TEST_F(SsdBackendTest, SaysAKeyTakesWhatATierOfWholeBlocksCharges) {
+  backend_ = MakeBlockSsd();
+  ASSERT_TRUE(backend_->Init(&registrar_));
+  CheckCharges(backend_.get(), /*blocks=*/true);
+}
+
+// Each 4,097-byte value costs two blocks. A missing size costs one staging page,
+// the whole 64 KiB reclaim budget. Disable local fallback when testing a ranking.
+TEST_F(SsdBackendTest, OffersAKeyForWhatTheTierCharges) {
+  enum Order { Local, Ranked, Deferred, Withheld, Unsized };
+  const struct {
+    Order order;
+    size_t freed;
+    size_t ranked;
+    uint64_t reported_bytes = 4097;
+  } cases[] = {{Local, 8, 0},
+               {Ranked, 8, 8},
+               {Deferred, 8, 8, 4096},  // stale ranking says one block, the key now costs two
+               {Withheld, 0, 0},
+               {Unsized, 1, 1, 0}};
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.order);
+    auto owned = MakeBlockSsd();
+    auto* ssd = owned.get();
+    ASSERT_TRUE(ssd->Init(&registrar_));
+    BackendRegistry registry;
+    ASSERT_TRUE(registry.Register("ssd", std::move(owned)));
+    std::vector<EvictionOffer> named;
+    for (int i = 0; i < 16; ++i) {
+      const std::string key = "b" + std::to_string(i);
+      ASSERT_TRUE(Put(ssd, key, Payload(4097, 's')));
+      named.push_back({key, test.reported_bytes});
+    }
+    ASSERT_EQ(UsedBytesOf(*ssd), BlockChargingTier::kCapacity);
+    const auto offers = ssd->EvictionCandidates(16);
+    ASSERT_EQ(offers.size(), 16u);
+    for (const auto& offer : offers) EXPECT_EQ(offer.bytes, 8192u);
+
+    std::promise<void> release;
+    auto ready = release.get_future().share();
+    std::atomic<bool> answered{false};
+    PeerPool pool(&registry, MakeSingleBackendPolicy());
+    if (test.order != Local) {
+      ssd->ranked_only = true;
+      pool.SetEvictionCandidateSource(
+          [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+            if (test.order == Withheld) return std::nullopt;
+            // Keep a second worker pass from consuming another unsized answer.
+            if (test.order == Unsized && answered.exchange(true)) return std::nullopt;
+            if (test.order == Deferred &&
+                ready.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+              ADD_FAILURE() << "Timed out waiting to release the ranking";
+              return std::nullopt;
+            }
+            return named;
+          },
+          /*in_process=*/test.order != Deferred);
+    }
+    ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(ssd), 0.9, 0.5));
+    pool.RunLocalEvictionOnceForTest();
+    if (test.order == Deferred) {
+      EXPECT_EQ(ssd->OwnedKeyCount(), 16u);
+      release.set_value();
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+      while (ssd->OwnedKeyCount() == 16 && std::chrono::steady_clock::now() < deadline) {
+        pool.RunLocalEvictionOnceForTest();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      // Passes are serialized. Wait for any worker pass to publish its counters.
+      pool.RunLocalEvictionOnceForTest();
+    }
+    EXPECT_EQ(ssd->OwnedKeyCount(), 16 - test.freed);
+    EXPECT_EQ(UsedBytesOf(*ssd), (16 - test.freed) * 8192);
+    EXPECT_EQ(pool.LocalEvictionStats().keys, test.freed);
+    EXPECT_EQ(pool.LocalEvictionStats().master_keys, test.ranked);
+  }
+}
+
+TEST(SsdBackendCharge, TheBlockChargeIsWhatTheOffsetAllocatorCounts) {
+  for (uint32_t block : {512u, 4096u}) {
+    auto allocator = ::umbp::offset_allocator::OffsetAllocator::createAligned(0, 1ULL << 30, block);
+    ASSERT_NE(allocator, nullptr);
+    std::vector<::umbp::offset_allocator::OffsetAllocationHandle> held;
+    for (uint64_t size : {1u, 511u, 512u, 513u, 4095u, 4096u, 4097u, 120000u, (2u << 20) + 1}) {
+      SCOPED_TRACE(size);
+      const uint64_t charge = BlockChargedBytes(size, block);
+      EXPECT_EQ(charge % block, 0u);
+      EXPECT_GE(charge, size);
+      EXPECT_LT(charge, size + block);
+      const uint64_t before = allocator->get_metrics().allocated_size_;
+      auto handle = allocator->allocate(charge);
+      ASSERT_TRUE(handle.has_value());
+      EXPECT_EQ(allocator->get_metrics().allocated_size_ - before, charge);
+      held.push_back(std::move(*handle));
+    }
+  }
+  EXPECT_EQ(BlockChargedBytes(4096, 0), 4096u);
 }
 
 }  // namespace

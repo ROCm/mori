@@ -513,6 +513,10 @@ jobs:
             timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/concurrent_put_signal_thread
             timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/atomic_nonfetch_thread
             timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/atomic_fetch_thread
+            # Every PE against every PE on the static and the VMM heap, over P2P and SDMA.
+            timeout 180 mpirun --allow-run-as-root -np 8 ./build/examples/symm_heap_stress
+            MORI_SHMEM_MODE=vmm_heap timeout 180 mpirun --allow-run-as-root -np 8 ./build/examples/symm_heap_stress
+            MORI_SHMEM_MODE=vmm_heap MORI_ENABLE_SDMA=1 timeout 180 mpirun --allow-run-as-root -np 8 ./build/examples/symm_heap_stress
           "
 
       - name: MORI-CPP shmem (IBGDA)
@@ -527,6 +531,8 @@ jobs:
             MORI_DISABLE_P2P=ON timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/concurrent_put_signal_thread
             MORI_DISABLE_P2P=ON timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/atomic_nonfetch_thread
             MORI_DISABLE_P2P=ON timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/atomic_fetch_thread
+            MORI_DISABLE_P2P=ON timeout 180 mpirun --allow-run-as-root -np 8 ./build/examples/symm_heap_stress
+            MORI_DISABLE_P2P=ON MORI_SHMEM_MODE=vmm_heap timeout 180 mpirun --allow-run-as-root -np 8 ./build/examples/symm_heap_stress
           "
 
       - name: MORI-CCL/shmem
