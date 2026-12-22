@@ -15,9 +15,10 @@ including in prefill-decode disaggregated serving.
   their batch forms.
 - **The master**, `umbp_master <address> [metrics_port]`, tracks which node
   holds which block, routes puts to nodes, and answers external-KV queries. It
-  keeps that metadata in memory, or in Redis when MORI is built with
-  `USE_REDIS_BACKEND=ON` and the master runs with `UMBP_METADATA_BACKEND=redis`
-  (see the [Redis metadata store design](https://github.com/ROCm/mori/blob/main/src/umbp/doc/design-redis-metadata-store.md)).
+  keeps that metadata in memory, so a restarted master starts empty. Block
+  locations and client records come back with the peers' next heartbeats;
+  external-KV registrations and hit counts are lost until the application
+  reports those blocks again.
 - **Peers** are each node's storage backends (DRAM, HBM, SSD) and the transfer
   engines that move data to and from them: MORI-IO for RDMA between nodes, local
   and HBM copy engines within a node, and POSIX or GDS for SSD.
@@ -43,6 +44,8 @@ including in prefill-decode disaggregated serving.
   [tier-management benchmark](UMBP-TIER-MANAGEMENT-BENCHMARK.md) page.
 - SSD tiers, including multi-drive ones: [Pure-SSD mode](umbp-pure-ssd-mode.md).
 - DRAM on multi-socket hosts: [NUMA placement](umbp-numa-tier-placement.md).
+- Managing groups of keys differently (what to store, what to evict first, what
+  to demote): [Pool rules](umbp-pool-rules.md).
 
 ## Building
 
@@ -77,5 +80,3 @@ unless those are already set.
 - [Tier-management benchmark](UMBP-TIER-MANAGEMENT-BENCHMARK.md):
   `umbp_tier_bench` on synthetic or recorded workloads.
 - [Simulation](umbp-simulation.md) and [Calibration](umbp-calibration.md).
-- [Single-node smoke test](MORI-UMBP-SINGLE-NODE-GUIDE.md): the developer
-  runbook for an end-to-end SGLang check on one node.

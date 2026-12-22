@@ -524,9 +524,6 @@ size_t AutoFlushEventThreshold() {
 
 void MasterClient::SetBackendRegistry(BackendRegistry* registry) {
   registry_ = registry;
-  // Every medium's outbox feeds the same single-bundle heartbeat, so each one
-  // gets the same auto-flush hook — a backend added to the registry starts
-  // flushing without any change here.
   const size_t threshold = AutoFlushEventThreshold();
   for (auto* backend : Backends()) {
     backend->SetAutoFlushHook(threshold, [this] { FlushHeartbeat(); });
@@ -1113,10 +1110,6 @@ void MasterClient::FlushMetricsOnce() {
                    status.error_message());
   }
 }
-
-// ---------------------------------------------------------------------------
-//  External KV block events
-// ---------------------------------------------------------------------------
 
 grpc::Status MasterClient::ReportExternalKvBlocks(const std::string& node_id,
                                                   const std::vector<std::string>& hashes,

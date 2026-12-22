@@ -33,22 +33,13 @@
 
 namespace mori::umbp {
 
-// Fan one logical SSD tier across N drives (one sub-backend per mount point), so
-// a batch is written to and read from every drive at once for their AGGREGATE
-// bandwidth.
-//
-// Not SPDK RAID0: that stripes at the block layer and needs the whole set behind
-// SPDK, uniform drives, and a device-wide rebuild to change membership.  This
-// sits one level up - works over ordinary mounts, tolerates differently-sized
-// drives, and keeps each key whole on one drive so a single-key read costs one
-// drive's IO instead of a strip-split.  The two compose; a shard may be a RAID0.
-//
+// Each key stays whole on one mounted shard, which may itself be a RAID volume. Batches can use
+// multiple drives in parallel.
 // Placement is balanced, not hashed: each write goes to the shard with the most
 // free space, degenerating to round-robin for uniform values on uniform drives.
 // key_shard_ records the choice, so a re-put lands back on the same drive.
 //
-// Concurrency: key_shard_ is guarded by a shared_mutex; sub-backends are called
-// WITHOUT it held, so shard IO runs fully in parallel.
+// Release the placement mutex before payload I/O. It protects the map and capacity refresh.
 class ShardedSsdTier : public TierBackend {
  public:
   // @p shards must be non-empty; every element non-null.  @p io_threads caps
@@ -73,6 +64,8 @@ class ShardedSsdTier : public TierBackend {
   bool Exists(const std::string& key) const override;
   bool Evict(const std::string& key) override;
   std::pair<size_t, size_t> Capacity() const override;
+  // What the shard that holds the key charges: a record (SSDTier).
+  uint64_t ChargedBytes(const std::string& key, size_t size) const override;
   void Clear() override;
   std::vector<char> Read(const std::string& key) override;
   TierCapabilities Capabilities() const override;
@@ -98,9 +91,7 @@ class ShardedSsdTier : public TierBackend {
   void AbortRecord(const std::string& key, const RecordReservation& r) override;
   bool Flush() override;
 
-  // Parallel across shards: keys are bucketed by their (assigned or resolved)
-  // shard and each bucket is handed to its own worker.  This is the whole point
-  // of the class — N drives move bytes concurrently.
+  // Group keys by shard and process busy shards up to the worker limit.
   std::vector<bool> BatchWrite(const std::vector<std::string>& keys,
                                const std::vector<const void*>& data_ptrs,
                                const std::vector<size_t>& sizes) override;
@@ -127,7 +118,7 @@ class ShardedSsdTier : public TierBackend {
 
   // Shard for a new key of @p size: the one with the most projected free space
   // that can still fit it, or -1 when none can.  Caller holds map_mu_ exclusively
-  // and passes the projected reservation through free_hint_ (see ReserveLocked).
+  // and passes the projected reservation through used_hint_ (see ReserveLocked).
   // @p key_len sizes the record for the offset_allocator fallback.
   int PickShardLocked(size_t size, size_t key_len) const;
   // Adds or removes a write of @p record bytes to unwritten_bytes_.  Caller

@@ -394,6 +394,9 @@ _DISPATCH_TABLE: dict = {
         (8, 7168, 6, None): {
             None: ((None, 32, 16),),
         },
+        (16, 7168, 8, None): {
+            None: ((None, 64, 16),),
+        },
     },
 }
 
@@ -407,6 +410,7 @@ _DISPATCH_TABLE: dict = {
 _COMBINE_TABLE: dict = {
     "gfx1250/96cu": {
         (8, 7168, 6, None): ((None, 32, 8),),
+        (16, 7168, 8, None): ((None, 64, 8),),
     },
     "gfx1250": {
         # topk 9 = 8 routed + 1 shared.
@@ -562,6 +566,7 @@ _BF16_PUSH_TABLE: dict = {
     },
     "gfx1250/96cu": {
         (8, 7168, 6, None): ((128, 32, 8), (None, 32, 16)),
+        (16, 7168, 8, None): ((None, 64, 16),),
     },
 }
 
@@ -626,6 +631,9 @@ _LL128_TABLE: dict = {
         "gfx1250/96cu": {
             (8, 7168, 6, None): {
                 "bf16": dict(max_tok=63, dispatch=(32, 16), combine=(32, 16)),
+            },
+            (16, 7168, 8, None): {
+                "bf16": dict(max_tok=63, dispatch=(64, 8), combine=(64, 16)),
             },
         },
     },
@@ -799,6 +807,7 @@ def bf16_push(world_size, hidden_dim, topk, experts_per_rank=None):
 _CARD_TABLE: dict = {
     "gfx1250/96cu": {
         (8, 7168, 6, None): dict(pull_blocks=8, pull_launch_max=256),
+        (16, 7168, 8, None): dict(pull_blocks=8, pull_launch_max=256),
     },
 }
 
@@ -895,11 +904,23 @@ def resolve_schedule(
     selection never depend on the declared token capacity; that includes the
     combine load-first choice, which comes from each bucket's rule
     (combine_load_first). AsyncLL is one entry: it compiles a single geometry,
-    and its specs derive every pass's grid themselves.
+    and its specs derive every pass's grid themselves. So is v2_sdma, as family
+    "v2_sdma".
     """
     if getattr(cfg, "async_ll", False):
         spec = KernelConfig("asyncll", cfg.dispatch_block_num, cfg.warp_num_per_block)
         return (ScheduleEntry(None, spec, spec),)
+    if getattr(cfg, "v2_sdma", False):
+        # One geometry; the pair receive buckets its grid by token count itself.
+        return (
+            ScheduleEntry(
+                None,
+                KernelConfig("v2_sdma", cfg.dispatch_block_num, cfg.warp_num_per_block),
+                KernelConfig(
+                    "v2_sdma", cfg.combine_block_num, cfg.combine_warp_num_per_block
+                ),
+            ),
+        )
     if not cfg.is_internode:
         rows = cfg.schedule or (
             (

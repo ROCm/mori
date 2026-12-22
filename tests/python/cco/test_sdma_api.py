@@ -377,6 +377,93 @@ def _worker_put_quiet_queue(rank, world_size, uid_path, coop_name, results_path)
         f.write(err or "")
 
 
+#: Kicks in _worker_kick_queue: enough that the kicking block is still at it
+#: while the other one reserves, writes and rings its puts.
+KICKS = 4096
+
+
+def _worker_kick_queue(rank, world_size, uid_path, coop_name, results_path):
+    """kick_queue on a queue that another block is posting to: every put lands.
+
+    Block 0 puts the payload one u32 at a time, each put ringing the doorbell,
+    then drains with quiet_queue; block 1 kicks the same (peer, queue) KICKS
+    times meanwhile. A kick may ring only while no reservation is pending, so
+    none of the puts may be lost, run twice or overtaken."""
+    err = None
+    try:
+        mods = _worker_imports()
+        flyc, fx, Int64, cco = mods["flyc"], mods["fx"], mods["Int64"], mods["cco"]
+        sync, fill, zero, read = mods["sync"], mods["fill"], mods["zero"], mods["read"]
+        u32 = mods["ctypes"].c_uint32
+        CCODevCommRequirements = mods["CCODevCommRequirements"]
+        GDA_CONNECTION_NONE = mods["GDA_CONNECTION_NONE"]
+
+        comm = _init_comm(rank, world_size, uid_path)
+        send_off = 0
+        recv_off = NBYTES
+        win_bytes = recv_off + world_size * NBYTES
+
+        mem = comm.alloc_mem(win_bytes)
+        win = comm.register_window(mem.ptr, mem.size)
+        zero(win.local_ptr, win_bytes)
+        fill(win.local_ptr + send_off, [rank * 1000 + i for i in range(NUM_ELEMS)], u32)
+
+        reqs = CCODevCommRequirements()
+        reqs.gda_connection_type = GDA_CONNECTION_NONE
+        reqs.gda_signal_count = 0
+        reqs.gda_counter_count = 0
+        reqs.sdma_queue_count = 1
+        dc = comm.create_dev_comm(reqs)
+
+        my_rank = rank
+        peer = 1 - rank
+
+        @flyc.kernel(known_block_size=[THREADS, 1, 1])
+        def kick_kernel(dev_comm: Int64, w: Int64):
+            sdma = cco.DevComm(dev_comm).sdma()
+            if fx.thread_idx.x == 0:
+                if fx.block_idx.x == 0:
+                    for i in range(NUM_ELEMS):
+                        sdma.put(
+                            peer,
+                            w,
+                            fx.Int64(recv_off + my_rank * NBYTES) + fx.Int64(i) * 4,
+                            w,
+                            fx.Int64(send_off) + fx.Int64(i) * 4,
+                            4,
+                            0,
+                            coop=cco.CoopScope.THREAD,
+                        )
+                    sdma.quiet_queue(peer, 0)
+                if fx.block_idx.x == 1:
+                    for _ in range(KICKS):
+                        sdma.kick_queue(peer, 0)
+
+        @flyc.jit
+        def run(dev_comm: Int64, w: Int64, stream=fx.Stream(None)):
+            kick_kernel(dev_comm, w).launch(
+                grid=(2, 1, 1), block=[THREADS, 1, 1], stream=stream
+            )
+
+        comm.barrier()
+        run(dc.ptr, win.handle)
+        sync()
+        comm.barrier()
+
+        got = read(win.local_ptr + recv_off + peer * NBYTES, NUM_ELEMS, u32)
+        for i in range(NUM_ELEMS):
+            exp = peer * 1000 + i
+            if got[i] != exp:
+                raise AssertionError(
+                    f"rank {my_rank} recv[{peer}][{i}]={got[i]} expected {exp}"
+                )
+        comm.destroy()
+    except Exception:
+        err = traceback.format_exc()
+    with open(results_path % rank, "w") as f:
+        f.write(err or "")
+
+
 def _worker_signals(rank, world_size, uid_path, coop_name, results_path):
     """put / put_ptr / get_ptr with local and remote signals, consumed by
     wait_signal: window put with both, put_ptr remote only, get_ptr local only."""
@@ -2065,6 +2152,11 @@ def test_sdma_queue_count_zero_builds_none(world_size):
 def test_sdma_quiet_queue():
     """Single-queue completion (quiet_queue) drains a thread-coop put correctly."""
     _run(_worker_put_quiet_queue, world_size=2, coop_name="THREAD")
+
+
+def test_sdma_kick_queue_beside_puts():
+    """kick_queue is safe while another block posts to the same queue."""
+    _run(_worker_kick_queue, world_size=2, coop_name="THREAD")
 
 
 @pytest.mark.parametrize("world_size", [2, 4, 8])

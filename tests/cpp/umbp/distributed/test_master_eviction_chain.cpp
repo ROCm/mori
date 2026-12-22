@@ -19,21 +19,9 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
-//
-// The master decides what to evict and the peer executes it, and until now the
-// two halves were only tested apart: test_master_evict_strategy covers victim
-// selection given candidates, and test_peer_pool covers PeerPool::Evict given
-// keys. Nothing joined them, so a break anywhere between "this tier is over its
-// watermark" and "the key moved to the tier below" was invisible.
-//
-// That gap is not hypothetical. offload_trigger=on_evict and promote_mode=move
-// both do their work inside PeerPool::Evict, whose only production caller is the
-// EvictKey handler the master drives. Measuring them under umbp_tier_bench --
-// which starts no EvictionManager -- reports zero offloads and no reclamation,
-// which reads exactly like the features being unimplemented.
+
+// Exercise master victim selection and PeerPool::Evict together. Dropping a key
+// frees as many bytes as demoting it, so check where each victim ends up.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -77,10 +65,7 @@ void RegisterPageBackend(BackendRegistry* registry, TransferEngine* engine, cons
   ASSERT_TRUE(registry->Register(name, std::move(backend)));
 }
 
-// hot offloads to cold on evict, which is the trigger whose only driver is the
-// master. Cold is a distinct medium so the two tiers land in different master
-// buckets; a two-DRAM-tier policy would collapse into one, since the master
-// tracks capacity per TierType and knows nothing of logical tiers.
+// Use distinct media so the master tracks hot and cold capacity separately.
 std::vector<LogicalTierConfig> HotColdOnEvict() {
   LogicalTierConfig hot;
   hot.name = "hot";
@@ -124,13 +109,12 @@ class PoolDispatcher final : public EvictKeyDispatcher {
       requests[i].key = victims[i].key;
       requests[i].tier = victims[i].tier;
     }
-    auto results = pool_->Evict(requests, PoolEvictMode::kReclaim);
+    pool_->Evict(requests, PoolEvictMode::kReclaim);
     std::lock_guard<std::mutex> lock(mutex_);
     ++rounds_;
-    for (size_t i = 0; i < victims.size(); ++i) {
-      dispatched_.push_back(victims[i].key);
-      victims_.push_back(victims[i]);
-      if (i < results.size()) freed_bytes_ += results[i].bytes_freed;
+    for (const auto& victim : victims) {
+      dispatched_.push_back(victim.key);
+      victims_.push_back(victim);
     }
     node_ids_.push_back(node_id);
   }
@@ -147,10 +131,6 @@ class PoolDispatcher final : public EvictKeyDispatcher {
     std::lock_guard<std::mutex> lock(mutex_);
     return rounds_;
   }
-  uint64_t FreedBytes() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return freed_bytes_;
-  }
   std::vector<std::string> NodeIds() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return node_ids_;
@@ -163,7 +143,6 @@ class PoolDispatcher final : public EvictKeyDispatcher {
   std::vector<EvictionVictim> victims_;
   std::vector<std::string> node_ids_;
   size_t rounds_ = 0;
-  uint64_t freed_bytes_ = 0;
 };
 
 void RegisterNode(InMemoryMasterMetadataStore* store, Clock::time_point now) {
@@ -227,11 +206,6 @@ bool WaitFor(const std::function<bool()>& done, std::chrono::milliseconds budget
   return done();
 }
 
-// The whole chain: a tier over its high watermark, through victim selection and
-// the dispatch the master performs, into the pool that owns the bytes. on_evict
-// has to demote here -- dropping the key instead would free the same bytes and
-// look identical to the master, which is why the assertion is on where the key
-// ended up and not on how much was freed.
 TEST(MasterEvictionChain, OverWatermarkTierDemotesIntoTheColdTier) {
   LocalCopyEngine engine;
   BackendRegistry registry;
@@ -283,9 +257,7 @@ TEST(MasterEvictionChain, OverWatermarkTierDemotesIntoTheColdTier) {
   EXPECT_EQ(registry.Get("hot")->OwnedKeyCount() + evicted.size(), keys.size());
 }
 
-// A tier under its watermark must produce no eviction at all. Without this the
-// test above would still pass if RunOnce evicted unconditionally, which is the
-// same observation -- keys moving to cold -- for an entirely different reason.
+// This negative control catches eviction that runs unconditionally below the watermark.
 TEST(MasterEvictionChain, TierBelowWatermarkIsLeftAlone) {
   LocalCopyEngine engine;
   BackendRegistry registry;
@@ -317,16 +289,8 @@ TEST(MasterEvictionChain, TierBelowWatermarkIsLeftAlone) {
   }
 }
 
-// promote_mode=move deletes the cold copy once a key is promoted, but the
-// delete races the read lease the triggering read still holds, so it defers: the
-// source parks in draining_sources_ and the promotion reports success. Nothing
-// requeues it, and the one place that drains it is PeerPool::Evict -- so whether
-// `move` ever reclaims anything at all depends entirely on this chain, and a
-// benchmark with no eviction driver reports move and copy as byte-identical.
-//
-// This pins the reclamation down: a master round that names the key frees the
-// parked source and leaves the promoted copy alone. Losing the target instead
-// would be silent data loss, which is the one way move can be worse than copy.
+// The triggering read's lease defers deletion of the cold copy after a move.
+// Once the lease expires, eviction must reclaim only that parked source.
 TEST(MasterEvictionChain, MasterRoundReclaimsTheParkedSourceOfAMovePromotion) {
   // Short enough that the lease which defers the source delete has expired by
   // the time the master's round arrives a second later.

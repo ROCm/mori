@@ -112,6 +112,8 @@ class SSDTier : public TierBackend {
   // the largest free range.  A freed allocation that waits for the end of a
   // read lease is not free yet.  Segment layout: the free bytes.
   uint64_t LargestPlaceableBytes() const override;
+  // A record: the prefix (header and key) and the padded value.
+  uint64_t ChargedBytes(const std::string& key, size_t size) const override;
   void Clear() override;
   std::vector<char> Read(const std::string& key) override;
   TierCapabilities Capabilities() const override;

@@ -32,23 +32,8 @@
 
 namespace mori::umbp::standalone {
 
-// The L1 pools' backing store, over the UMBP store behind `client`.
-//
-// The L1 pool manager manages HBM; this hands what it evicts to the store
-// that manages everything below, and adds nothing of its own: no memory, no
-// index, no copy. A slot is one stored object, its fragments -- every region
-// of every part, on as many GPUs as the pool has parts -- the object's
-// ranges, so a write is `BatchPutRanges`, a load `BatchGetRanges` and a
-// lookup `BatchExists`. Where the object is placed (this node's medium, or a
-// peer the master routes it to), by which transfer engine its bytes move and
-// when it is evicted are the store's decisions, made as for any other put.
-//
-// One object a slot, not one a part: a slot is only useful whole, so it is
-// routed, placed, found and evicted as one key (a part of it left behind on
-// another node, or evicted alone, would be dead weight), and the master
-// indexes one key rather than one per GPU. The store's planner groups the
-// ranges by source allocation in either shape, so the copies are the same.
-//
+// Store all fragments of a slot as ranges of one object so placement, eviction and lookup preserve
+// the whole slot across GPUs.
 // The pools' memory is registered with the store when a pool attaches it,
 // `kLocalCopyOnly`: recorded, so that a range is planned against its
 // allocation and the store knows which GPU it is on, but neither pinned nor
@@ -58,6 +43,8 @@ namespace mori::umbp::standalone {
 // the master routes to another node is therefore staged: gathered into the
 // store's registered scratch arena, then sent from there.
 //
+// RegisterFabricMemory adopts the owner descriptor for imported FABRIC arenas.
+//
 // `location` is where the pools' memory is: GPU in the server, CPU for a test
 // that runs the pools over host memory.
 //
@@ -65,7 +52,8 @@ namespace mori::umbp::standalone {
 // fail and store nothing. No locking is added: the caller serializes against
 // the client's lifecycle the way it does for its other data-path calls.
 std::shared_ptr<l1::BackingStore> MakeL1BackingStore(
-    IUMBPClient* client, mori::io::MemoryLocationType location = mori::io::MemoryLocationType::GPU);
+    IUMBPClient* client, mori::io::MemoryLocationType location = mori::io::MemoryLocationType::GPU,
+    MemoryRegistration registration = MemoryRegistration::kLocalCopyOnly);
 
 // The key a slot's content is stored under. Store keys are text; the pools'
 // are opaque bytes, so one that is not printable is written in hex.

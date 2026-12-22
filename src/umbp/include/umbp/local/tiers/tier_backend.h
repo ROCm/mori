@@ -35,6 +35,13 @@
 
 namespace mori::umbp {
 
+// What a value of `size` bytes takes of a device that is allocated in whole blocks of
+// `block` bytes, a power of two (the SPDK tiers): the value rounded up to blocks.  The key
+// takes none of the device there.  A block of 0 is not a block: the value's own bytes.
+constexpr uint64_t BlockChargedBytes(uint64_t size, uint32_t block) {
+  return block == 0 ? size : (size + block - 1) & ~(static_cast<uint64_t>(block) - 1);
+}
+
 struct TierCapabilities {
   bool zero_copy_read = false;
   bool batch_write = false;
@@ -94,25 +101,18 @@ struct RecordReservation {
   uint64_t token = 0;  // tier-private
 };
 
-// Abstract base class for storage tier backends (SSD, SPDK, ...).
-// All tiers share a common interface for write/read/evict; tier-specific
-// extensions (e.g. SSDTier::direct_io_active) live in the concrete subclass.
 class TierBackend {
  public:
   virtual ~TierBackend() = default;
 
-  // Non-copyable
   TierBackend(const TierBackend&) = delete;
   TierBackend& operator=(const TierBackend&) = delete;
-
-  // --- Core interface (pure virtual) ---
 
   // Write data. Returns false if no space available.
   // Eviction semantics are tier-defined: some tiers may auto-evict,
   // others return false and let the upper layer decide.
   virtual bool Write(const std::string& key, const void* data, size_t size) = 0;
 
-  // Copy data for |key| into the buffer at |dst_ptr|.
   virtual bool ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size) = 0;
 
   virtual bool Exists(const std::string& key) const = 0;
@@ -121,9 +121,13 @@ class TierBackend {
   // Returns (used_bytes, total_bytes).
   virtual std::pair<size_t, size_t> Capacity() const = 0;
 
-  virtual void Clear() = 0;
+  // What a value of |size| bytes written under |key| adds to Capacity()'s used bytes.
+  // Default: the value's own bytes.  A tier that charges something else says what (a record
+  // of a segment file: prefix and padded value; whole blocks of a device), so that whoever
+  // counts a key's bytes on the tier counts what the tier does.
+  virtual uint64_t ChargedBytes(const std::string& /*key*/, size_t size) const { return size; }
 
-  // --- Extended interface (with default implementations) ---
+  virtual void Clear() = 0;
 
   // Write from a raw pointer. Default casts to const void* and calls Write().
   virtual bool WriteFromPtr(const std::string& key, uintptr_t src_ptr, size_t size);
@@ -132,7 +136,6 @@ class TierBackend {
   // Default returns empty vector. Override in subclasses that track per-key sizes.
   virtual std::vector<char> Read(const std::string& key);
 
-  // Optional capability-based extensions.
   virtual TierCapabilities Capabilities() const;
   virtual bool WriteBatch(const std::vector<std::string>& keys,
                           const std::vector<const void*>& data_ptrs,
@@ -220,7 +223,6 @@ class TierBackend {
   }
   virtual void AbortRecord(const std::string& /*key*/, const RecordReservation& /*r*/) {}
 
-  // Which StorageTier does this backend represent?
   StorageTier tier_id() const { return tier_id_; }
 
  protected:

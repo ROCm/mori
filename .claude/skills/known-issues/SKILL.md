@@ -1,36 +1,21 @@
 ---
 name: known-issues
 description: >-
-  Known environment issues that make MORI slow, hang or behave oddly without being MORI
-  bugs — currently: (1) HIP VMM peer memory pinned into host memory instead of peer VRAM
-  when the kernel lacks CONFIG_DMABUF_MOVE_NOTIFY AND the loaded amdgpu build checks that
-  option (most DKMS builds do), which hits mori-cco (EPv2) but not mori-shmem (EPv1) and
-  shows up as a ~9x slowdown or as EPv2 hanging / never finishing startup. Use when EPv2 /
-  dispatch_combine_v2 / cco is much slower than expected, or hangs on one box but not on
-  another, when EPv2 is far slower than EPv1 on the same box, when a2a bandwidth does not
-  scale with the number of peers, or when the user asks whether a perf problem is a MORI
-  bug or an environment/toolchain problem. Also: (2) on ROCm 7.0-7.2.x a clr
-  hipMemSetAccess sub-buffer bug makes mori-cco 2-node ccoDevCommCreate fail with
-  "hipMemSetAccess ... invalid argument"; (3) on ROCm 7.2.x clr routes uncached VMM
-  allocations to the coarse-grained pool, making cco combine ~10-15us slower; (4) amdgpu
-  miscounts VRAM registered with a NIC (MoRI-IO, UMBP, Mooncake): later allocations, kernel
-  loads or new streams fail with OOM, HIP error 209 or a segfault in HIPStream::stream()
-  although VRAM is free, or hipMemGetInfo exceeds the card. It behaves differently on
-  amdgpu-dkms 30.x and 31.10-31.60. The fix is upstream and in an internal amdgpu-dkms
-  build; no public amdgpu-dkms release has it, but the upstream patch applies to DKMS.
-  (5) AMD Pollara (AINIC) 1.117.5 firmware after a-45 can mishandle retransmitted
-  RDMA READs, so MORI-IO / UMBP transfers fail with flush errors and no root cause, or
-  report success with data missing or landing late. Use when MORI-IO or UMBP reads fail
-  or return wrong data on AINIC. (6) On gfx942/gfx950 the L2 is not cleaned when uncached
-  memory (cco windows, the shmem heap) is freed, so a later kernel-module load writes stale
-  256 B runs over the next allocation, e.g. test_asyncll back_to_back "recv hidden mismatch
-  in N rows from rank X"; workaround MORI_FLUSH_L2_ON_UNCACHED_FREE=1. (7) On gfx942/gfx950
-  with an amdgpu driver that lacks drm/amdkfd ee1379e6d7da, a GPU kernel cannot start a copy
-  on the first four queues of an odd SDMA engine (the doorbell write rings the previous
-  engine), so a second SDMA queue per peer is slower or stalls; MORI uses the odd engines
-  only where a kernel can ring them. Use when an SDMA put, an SDMA allgather or AsyncLL with
-  2 or more queues per peer is slow or stalls on one driver and not on another, or when
-  asked about MORI_SDMA_ALIGN_DEVICE_DOORBELL.
+  Known environment issues (kernel, amdgpu, NIC firmware, HIP runtime) that make MORI slow,
+  hang, fail or lose memory without a MORI bug. Read before debugging MORI when a problem
+  shows on one machine, driver or ROCm version and not another, or when asked whether a
+  problem is MORI's or the environment's. Covers: (1) EPv2/cco ~9x slow or hanging while EPv1
+  is fine, a2a not scaling with peers (VMM peer memory pinned in host memory: kernel without
+  CONFIG_DMABUF_MOVE_NOTIFY plus an amdgpu that checks it); (2) ROCm 7.0-7.2.x cco 2-node
+  "hipMemSetAccess ... invalid argument"; (3) ROCm 7.2.x cco combine ~10-15 us slow; (4) OOM,
+  HIP error 209 or a HIPStream segfault with VRAM free, or hipMemGetInfo above the card, after
+  VRAM is registered with a NIC (MoRI-IO, UMBP, Mooncake); (5) MORI-IO/UMBP RDMA READ errors
+  or wrong data on AINIC 1.117.5 firmware after a-45; (6) "recv hidden mismatch" or stale 256
+  B runs after uncached memory is freed (MORI_FLUSH_L2_ON_UNCACHED_FREE); (7) SDMA with 2+
+  queues per peer slow or stalling (MORI_SDMA_ALIGN_DEVICE_DOORBELL); (8) ROCm 7.14 shmem VMM
+  heap losing memory, or hipMemSetAccess invalid argument on an import; (9) ROCm 10 shmem VMM
+  heap import failing with hipError 1 at the open-file limit; (10) free memory low right after
+  a VMM release (ROCm 7.2.x, kernel 5.15).
 ---
 
 # MORI Known Issues
@@ -753,3 +738,120 @@ release first carries it is not confirmed. It only hits queues that a GPU kernel
 which is run-to-run noise. Not yet measured on a driver with the fix.
 
 **Fix:** the driver: `ee1379e6d7da`.
+
+---
+
+## Issue 8 — ROCm 7.14: a VMM fd closed early leaks the memory or fails the import
+
+**Affects:** HIP VMM memory shared between processes as POSIX fds
+(`hipMemExportToShareableHandle` / `hipMemImportFromShareableHandle`), as the mori-shmem VMM
+heap (`MORI_SHMEM_MODE=vmm_heap`) does, on the ROCm 7.14 HIP runtime. Seen on MI300X (gfx942)
+and MI355X (gfx950). ROCm 7.2.4, 10.0 and 10.4 do not have it. The 7.14 runtime still needs
+the fd after the call that took it:
+
+- **Exporter:** an fd closed before `hipMemRelease` leaks the allocation. No call fails; the
+  memory stays allocated until the process exits.
+- **Importer:** an fd closed before `hipMemSetAccess` makes `hipMemSetAccess` fail with
+  `invalid argument`, although `hipMemImportFromShareableHandle` and `hipMemMap` succeeded.
+
+**Symptoms:**
+
+- Code that closes the exported fd first loses free device memory with every release, until
+  `hipMemCreate` fails with out of memory. With that order, `test_api.py` in VMM mode lost
+  704 MiB per init/finalize and hit out of memory after about 3000 chunks.
+- `hipMemSetAccess` on an imported allocation fails with `invalid argument` on 7.14 only.
+
+**Detection:** `vmm_release_probe.cpp` in this skill directory (below) prints
+`leak: exported fd closed before hipMemRelease: ... <-- LEAK` and
+`import: received fd closed before hipMemSetAccess: invalid argument <-- FAILS`.
+
+**What MORI does:** the VMM heap closes an exported fd only after `hipMemRelease`, and a
+received fd only after `hipMemSetAccess` (`symmetric_memory.cpp`). Any code that shares VMM
+memory by fd should keep that order; it works on every ROCm version.
+
+---
+
+## Issue 9 — ROCm 10: the runtime keeps an fd per imported VMM allocation
+
+**Affects:** processes that import many VMM allocations by fd on ROCm 10 (seen on 10.0 and
+10.4; 7.2.4 and 7.14 keep none). `hipMemImportFromShareableHandle` keeps an fd of its own for
+each imported allocation until `hipMemRelease`, so closing the received fd does not lower the
+count. In the mori-shmem VMM heap every PE then holds one fd per chunk of its own and one per
+mapped chunk of each P2P peer: at 8 PEs, a full 16 GiB heap in 64 MiB chunks is 2048 fds per
+PE, against a soft limit that is often 1024 in a container.
+
+**Symptoms:**
+
+- At the open-file limit, `hipMemImportFromShareableHandle` fails with `invalid argument`
+  (`hipError: 1`); the real error, `EMFILE`, is not reported.
+- In mori: `Failed to import shareable handle from PE N, chunk M, hipError: 1` on every rank
+  for the same peer chunks. Small allocations work; a large one fails partway through (a
+  15 GiB allocation on a 32 GiB heap failed on the last peer's chunks).
+
+**Detection:** compare `ls /proc/<pid>/fd | wc -l` with the soft limit (`ulimit -n`).
+`vmm_release_probe` prints `fds: peer holds 1.00 fds per imported chunk ... <-- KEPT`.
+
+**What MORI does:**
+
+- At VMM heap init it raises the soft `RLIMIT_NOFILE` to the number of chunks in its whole
+  VA reservation (its own heap and the P2P peers') plus 1024, up to the hard limit, and warns
+  when the hard limit is lower.
+- It closes each received fd as soon as that chunk is mapped, so an import never costs two.
+- Before mapping an allocation, every PE checks that the peer fds it is about to receive fit
+  under its limit; if one PE's do not, the allocation fails on every PE with
+  `cannot receive N peer fds under the open file limit; raise ulimit -n`.
+
+**Workaround:** raise the hard limit (`docker run --ulimit nofile=65536:65536`, or the
+systemd / `limits.conf` setting), or use larger chunks (`MORI_SHMEM_VMM_CHUNK_SIZE`).
+
+---
+
+## Issue 10 — Released VMM memory shows up as free late
+
+**Affects:** anything that reads free device memory (`hipMemGetInfo`,
+`torch.cuda.mem_get_info`) right after releasing VMM memory, such as a test that checks that
+finalize returned everything. Two cases; neither is a leak.
+
+- **ROCm 7.2.x:** memory released with `hipMemRelease` returns only once every process that
+  mapped it has freed the VA reservation it was mapped in (`hipMemAddressFree`). Until then
+  both `hipMemGetInfo` and the card's `mem_info_vram_used` count it; an allocation mapped at
+  the same addresses reuses it, so usage does not grow. Seen with 7.2.4 on MI355X; 7.14, 10.0
+  and 10.4 return it at once. The mori-shmem VMM heap keeps its VA (peers' ranges included)
+  until `shmem_finalize`, so memory freed with `shmem_free` stays counted as used until then.
+- **Kernel 5.15:** a released chunk can return up to about 20 ms later. On MI300X with ROCm
+  7.14 and amdgpu DKMS 6.16.13, in 20 VMM heap init/finalize cycles at 8 ranks, a rank found
+  64-512 MiB still missing right after finalize 11 times, all of it back at the next check
+  20 ms later. The same DKMS on kernel 6.8 returned everything at once.
+
+**Detection:** `vmm_release_probe` prints `free: ... <-- HELD` for the first case. It does
+not show the second: on the same kernel 5.15 machine its two processes saw no delay in 20
+rounds. Poll free memory after the release in the workload itself, e.g. an 8-rank
+init/finalize loop.
+
+**What MORI does:** nothing at run time. Tests that compare free memory before and after
+(`_settled_free_memory` in `tests/python/shmem/test_api.py`) poll until it stops rising, for
+at most 2 s.
+
+---
+
+## `vmm_release_probe`: Issues 8-10 on one machine
+
+It needs two GPUs and takes a few seconds; on ROCm 7.2.x about 4 s more, because it waits
+out a 2 s timeout before it frees each VA reservation (in the first round only). An owner
+process exports VMM chunks as fds and a peer process imports and maps them, as the mori-shmem
+VMM heap does.
+
+```bash
+hipcc -O2 vmm_release_probe.cpp -o vmm_release_probe
+./vmm_release_probe              # owner GPU 0, peer GPU 1, 16 chunks of 64 MiB, 5 rounds
+./vmm_release_probe 6 7 16 64 20 # other GPUs, 20 rounds
+```
+
+A line marked `<--` is one of the issues above. Results with an MI355X (MI300X with ROCm 7.14,
+on kernels 5.15 and 6.8, gives the same as the 7.14 row):
+
+| HIP runtime | `import` (Issue 8) | `fds` (Issue 9) | `leak` (Issue 8) | `free` (Issue 10) |
+|---|---|---|---|---|
+| ROCm 7.2.4 | works | 0 | none | HELD |
+| ROCm 7.14 | **FAILS** | 0 | **LEAK** | at once |
+| ROCm 10.0, 10.4 | works | **1 per chunk** | none | at once |

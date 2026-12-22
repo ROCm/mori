@@ -88,6 +88,18 @@ void ccoSdmaReportNoQueues(bool asked, int requestedChannels, const char* why) {
 }
 
 #if BUILD_CCO_SDMA
+// Whether each LSA peer's queues q and q ^ 1 (q even) sit on different engines; the self slot
+// (loopback) is not checked. `engines` is lsaSize x n, like the slots.
+bool ccoSdmaPairsSplit(const ccoComm* comm, int n, const std::vector<uint32_t>& engines) {
+  if (n < 2 || n % 2 != 0) return false;
+  for (int lsa = 0; lsa < comm->lsaSize; lsa++) {
+    if (lsa == comm->lsaRank) continue;
+    for (int q = 0; q < n; q += 2)
+      if (engines[lsa * n + q] == engines[lsa * n + q + 1]) return false;
+  }
+  return true;
+}
+
 // This rank's queue slots [lsaSize * n], indexed by lsaRank; returns n, or 0 and sets `why`.
 //
 // SDMA reaches the LSA team: a copy engine addresses the same flat VA as the CUs. Queues are keyed
@@ -97,8 +109,10 @@ void ccoSdmaReportNoQueues(bool asked, int requestedChannels, const char* why) {
 //   a queue of its own until the pool is full.
 // - Other GPUs: a peer on this host takes the queues of this GPU's KFD link to it. A peer on
 //   another host has no KFD node here and takes this GPU's own (loopback) queues.
+// `paired` is ccoSdmaPairsSplit of the slots.
 int ccoSdmaCollectSlots(ccoComm* comm, int requestedChannels,
-                        std::vector<ccoSdmaQueueDeviceHandle*>& slots, std::string& why) {
+                        std::vector<ccoSdmaQueueDeviceHandle*>& slots, bool& paired,
+                        std::string& why) {
   if (!comm->ctx->IsSdmaEnabled()) {
     why = "MORI_ENABLE_SDMA is not enabled";
     return 0;
@@ -118,14 +132,18 @@ int ccoSdmaCollectSlots(ccoComm* comm, int requestedChannels,
       why = "no SDMA engine of this GPU has a free queue slot";
       return 0;
     }
+    std::vector<uint32_t> engines;
     for (int i = 0; i < want; i++) {
       auto* queue = anvil::anvil.getPoolQueue(srcNode, i % pool);
       slots.push_back(reinterpret_cast<ccoSdmaQueueDeviceHandle*>(queue->deviceHandle()));
+      engines.push_back(queue->engineId());
     }
+    paired = ccoSdmaPairsSplit(comm, n, engines);
     return n;
   }
   comm->ctx->EnsureSdmaTransport(requestedChannels);
   const int numQueue = comm->ctx->SdmaChannels();
+  std::vector<uint32_t> engines;
   for (int lsa = 0; lsa < comm->lsaSize; lsa++) {
     const int pe = comm->myNodeStart + lsa;
     const int dstNode =
@@ -140,8 +158,10 @@ int ccoSdmaCollectSlots(ccoComm* comm, int requestedChannels,
       }
       // anvil's SdmaQueueDeviceHandle is layout-compatible with ccoSdmaQueueDeviceHandle.
       slots.push_back(reinterpret_cast<ccoSdmaQueueDeviceHandle*>(queue->deviceHandle()));
+      engines.push_back(queue->engineId());
     }
   }
+  paired = ccoSdmaPairsSplit(comm, numQueue, engines);
   return numQueue;
 }
 #endif  // BUILD_CCO_SDMA
@@ -167,9 +187,10 @@ void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
   std::vector<ccoSdmaQueueDeviceHandle*> slots;
   std::string why;
   int built = 0;
+  bool paired = false;
   if (asked > 0) {
 #if BUILD_CCO_SDMA
-    built = ccoSdmaCollectSlots(comm, asked, slots, why);
+    built = ccoSdmaCollectSlots(comm, asked, slots, paired, why);
 #else
     why = "this mori was built BUILD_CCO_SDMA=OFF";
 #endif
@@ -179,8 +200,8 @@ void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
   // end with the same count: the signal pool sizes the symmetric resource window, and a missing
   // slot faults the first put to its peer. Any disagreement leaves every rank with none.
   struct Count {
-    int asked, built;
-  } mine{asked, built};
+    int asked, built, paired;
+  } mine{asked, built, paired ? 1 : 0};
   std::vector<Count> all(comm->worldSize);
   comm->bootNet->Allgather(&mine, all.data(), sizeof(Count));
   for (int r = 0; r < comm->worldSize && why.empty(); r++) {
@@ -203,6 +224,11 @@ void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
   HIP_RUNTIME_CHECK(hipMalloc(&comm->sdmaDevHandles, bytes));
   HIP_RUNTIME_CHECK(hipMemcpy(comm->sdmaDevHandles, slots.data(), bytes, hipMemcpyHostToDevice));
   comm->sdmaNumQueue = built;
+  // Kernels pick a peer's queue by it on both ends, so it holds only if every rank is paired.
+  comm->sdmaPairedEngines = true;
+  for (const Count& c : all) comm->sdmaPairedEngines = comm->sdmaPairedEngines && c.paired;
+  MORI_SHMEM_INFO("SDMA queues q and q ^ 1 on different engines: {} (this rank {})",
+                  comm->sdmaPairedEngines ? "every rank" : "not on every rank", paired);
 }
 }  // namespace
 
@@ -226,6 +252,12 @@ static_assert(static_cast<int>(CCO_PROVIDER_IBVERBS) ==
 static_assert(sizeof(ccoFabricHandle_t) == sizeof(hipMemFabricHandle_compat_t),
               "ccoFabricHandle_t / hipMemFabricHandle_compat_t size mismatch");
 
+#if BUILD_CCO_SDMA
+// cco's device code wraps its ring indices on the ring anvil allocates.
+static_assert(CCO_SDMA_QUEUE_SIZE == anvil::SDMA_QUEUE_SIZE,
+              "CCO_SDMA_QUEUE_SIZE drifted from anvil::SDMA_QUEUE_SIZE");
+#endif
+
 // Out-of-line dtor for the unique_ptr<HeapVAManager> member: ccoComm is defined
 // in cco.hpp with HeapVAManager only forward-declared, so its destruction must
 // be emitted here where HeapVAManager (va_manager.hpp) is complete.
@@ -240,41 +272,42 @@ static std::unordered_map<const void*, std::vector<application::RdmaEndpoint>> g
 static constexpr size_t kMrPadThreshold = 2ULL << 30;
 static constexpr size_t kMrPadAlign = 2ULL << 20;
 
-// Symmetric-window VMM allocation type. Default = uncached (fine-grained),
-// matching mori-shmem's hipDeviceMallocUncached heap: P2P remote reads/writes
-// stay coherent over the fabric without coarse-grained L2 coherence handling.
-// HIP runtimes before 7.14 still place it in the cached pool (ccoWindowUncached).
-// Opt out with CCO_UNCACHED_WINDOW=0 (reverts to coarse-grained pinned memory).
-// MUST be used for BOTH the granularity query and the actual hipMemCreate so
-// the granularity matches the allocation.
-static hipMemAllocationType CcoWindowAllocType() {
-  static const bool cached = [] {
-    const char* e = getenv("CCO_UNCACHED_WINDOW");
-    return e && atoi(e) == 0;
-  }();
-  if (cached) return hipMemAllocationTypePinned;
+static hipMemAllocationType CcoUncachedWindowAllocType() {
   // hipMemAllocationTypeUncached was added on 2025-09-11 (HIP_VERSION > 70051831).
   // Guard the symbol so CCO still builds on older ROCm (e.g. 7.0.0); mirror the
   // shmem path in symmetric_memory.cpp: use the raw value 0x40000000 on the
   // 70051831 build where the symbol may be missing (excluding the buggy
   // 7c9236b16 build), and fall back to Pinned on anything older.
+  static const auto type = [] {
 #if HIP_VERSION > 70051831
-  return hipMemAllocationTypeUncached;
+    return hipMemAllocationTypeUncached;
 #elif HIP_VERSION == 70051831
-  if (strcmp(HIP_VERSION_GITHASH, "7c9236b16") != 0) {
-    return static_cast<hipMemAllocationType>(0x40000000);  // hipMemAllocationTypeUncached
-  }
-  MORI_SHMEM_WARN(
-      "CCO uncached window requested but ROCm build {} has a known "
-      "hipMemAllocationTypeUncached issue; falling back to Pinned memory",
-      HIP_VERSION_GITHASH);
-  return hipMemAllocationTypePinned;
+    if (strcmp(HIP_VERSION_GITHASH, "7c9236b16") != 0) {
+      return static_cast<hipMemAllocationType>(0x40000000);  // hipMemAllocationTypeUncached
+    }
+    MORI_SHMEM_WARN(
+        "CCO uncached window requested but ROCm build {} has a known "
+        "hipMemAllocationTypeUncached issue; falling back to Pinned memory",
+        HIP_VERSION_GITHASH);
+    return hipMemAllocationTypePinned;
 #else
-  MORI_SHMEM_WARN(
-      "CCO uncached window requested but ROCm version does not support "
-      "hipMemAllocationTypeUncached; falling back to Pinned memory");
-  return hipMemAllocationTypePinned;
+    MORI_SHMEM_WARN(
+        "CCO uncached window requested but ROCm version does not support "
+        "hipMemAllocationTypeUncached; falling back to Pinned memory");
+    return hipMemAllocationTypePinned;
 #endif
+  }();
+  return type;
+}
+
+// Symmetric-window VMM defaults to uncached (fine-grained) so remote P2P
+// accesses stay coherent. CCO_UNCACHED_WINDOW=0 selects coarse-grained pinned memory.
+static hipMemAllocationType CcoWindowAllocType() {
+  static const auto type = [] {
+    const char* e = getenv("CCO_UNCACHED_WINDOW");
+    return e && atoi(e) == 0 ? hipMemAllocationTypePinned : CcoUncachedWindowAllocType();
+  }();
+  return type;
 }
 
 // Local slot base = the VA where this rank's slice of the flat VA starts.
@@ -919,9 +952,23 @@ int ccoWindowUncached() {
                                                                                               : 0;
 }
 
-int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
-  if (outPtr == nullptr) {
-    MORI_SHMEM_ERROR("ccoMemAlloc: outPtr is NULL");
+static bool CcoIsUnsupportedAllocType(hipError_t err) {
+  return err == hipErrorInvalidValue || err == hipErrorNotSupported;
+}
+
+static void CcoWarnUncachedFallback(hipError_t err) {
+  static const bool warned = [&] {
+    MORI_SHMEM_WARN("CCO_MEM_UNCACHED rejected by HIP runtime ({}); falling back to Pinned memory",
+                    hipGetErrorString(err));
+    return true;
+  }();
+  (void)warned;
+}
+
+static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
+                               hipMemAllocationType allocType, bool* outUnsupported = nullptr) {
+  if (comm == nullptr || outPtr == nullptr) {
+    MORI_SHMEM_ERROR("ccoMemAlloc: comm or outPtr is NULL");
     return -1;
   }
   if (size == 0) {
@@ -929,10 +976,61 @@ int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
     return 0;
   }
 
+  hipMemAllocationProp allocProp = {};
+  allocProp.type = allocType;
+  allocProp.requestedHandleType = static_cast<hipMemAllocationHandleType>(comm->handleType);
+  allocProp.location.type = hipMemLocationTypeDevice;
+  allocProp.location.id = comm->hipDev;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  // gpuDirectRDMACapable VMM can fail hipMemSetAccess under concurrent multi-process
+  // allocation on some archs/drivers (observed: gfx942 multi-rank -> invalid argument).
+  // Allow disabling via CCO_GDR_CAPABLE=0 to fall back to a plain device allocation.
+  {
+    const char* _gdr = getenv("CCO_GDR_CAPABLE");
+    allocProp.allocFlags.gpuDirectRDMACapable = (_gdr && atoi(_gdr) == 0) ? 0 : 1;
+  }
+#endif
+
+  // Reuse CommCreate's query for the default type; check overrides with their own properties.
+  size_t granularity = comm->vmmGranularity;
+  if (allocType != CcoWindowAllocType()) {
+    vmmProcessLock vmmLock;
+    hipError_t err = hipMemGetAllocationGranularity(&granularity, &allocProp,
+                                                    hipMemAllocationGranularityRecommended);
+    if (err != hipSuccess || granularity == 0) {
+      if (outUnsupported && CcoIsUnsupportedAllocType(err)) {
+        (void)hipGetLastError();
+        CcoWarnUncachedFallback(err);
+        *outUnsupported = true;
+        return -1;
+      }
+      MORI_SHMEM_ERROR("ccoMemAlloc: could not query allocation granularity: {}",
+                       hipGetErrorString(err));
+      return -1;
+    }
+    // The flat VA is only guaranteed aligned to vmmGranularity. Do not align
+    // the slot to a larger boundary: the offset could then differ across ranks.
+    if (granularity > comm->vmmGranularity) {
+      size_t minimum = 0;
+      err =
+          hipMemGetAllocationGranularity(&minimum, &allocProp, hipMemAllocationGranularityMinimum);
+      if (err != hipSuccess || minimum == 0) {
+        MORI_SHMEM_ERROR("ccoMemAlloc: could not query minimum granularity: {}",
+                         hipGetErrorString(err));
+        return -1;
+      }
+      if (comm->vmmGranularity % minimum != 0) {
+        MORI_SHMEM_ERROR(
+            "ccoMemAlloc: minimum granularity {} incompatible with flat VA alignment {}", minimum,
+            comm->vmmGranularity);
+        return -1;
+      }
+    }
+  }
+
   // ionic MRs over a >2 GiB VMM allocation that is not a 2 MiB multiple fail with ENOMEM.
-  // Only the physical size is padded; the slot keeps vmmGranularity alignment, which is what
-  // keeps slotOffset identical across ranks (flatBase is only reserved at that alignment).
-  size_t alignedSize = AlignUp(size, comm->vmmGranularity);
+  // Only the physical size is padded; the slot keeps vmmGranularity alignment.
+  size_t alignedSize = AlignUp(size, std::max(granularity, comm->vmmGranularity));
   if (size > kMrPadThreshold) alignedSize = AlignUp(alignedSize, kMrPadAlign);
 
   // Reserve a slot via first-fit in the per-rank HeapVAManager. The returned
@@ -958,20 +1056,6 @@ int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
   auto rollbackSlot = [&]() { (void)comm->vaManager->Free(slotAddr); };
 
   const bool useFabric = (comm->handleType == static_cast<int>(hipMemHandleTypeFabricCompat));
-  hipMemAllocationProp allocProp = {};
-  allocProp.type = CcoWindowAllocType();
-  allocProp.requestedHandleType = static_cast<hipMemAllocationHandleType>(comm->handleType);
-  allocProp.location.type = hipMemLocationTypeDevice;
-  allocProp.location.id = comm->hipDev;
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-  // gpuDirectRDMACapable VMM can fail hipMemSetAccess under concurrent multi-process
-  // allocation on some archs/drivers (observed: gfx942 multi-rank -> invalid argument).
-  // Allow disabling via CCO_GDR_CAPABLE=0 to fall back to a plain device allocation.
-  {
-    const char* _gdr = getenv("CCO_GDR_CAPABLE");
-    allocProp.allocFlags.gpuDirectRDMACapable = (_gdr && atoi(_gdr) == 0) ? 0 : 1;
-  }
-#endif
 
   hipMemGenericAllocationHandle_t physHandle = 0;
   hipError_t err = hipSuccess;
@@ -980,8 +1064,14 @@ int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
     vmmProcessLock vmmLock;
     err = hipMemCreate(&physHandle, alignedSize, &allocProp, 0);
     if (err != hipSuccess) {
-      MORI_SHMEM_ERROR("ccoMemAlloc: hipMemCreate failed: {} ({})", static_cast<int>(err),
-                       hipGetErrorString(err));
+      if (outUnsupported && CcoIsUnsupportedAllocType(err)) {
+        (void)hipGetLastError();
+        CcoWarnUncachedFallback(err);
+        *outUnsupported = true;
+      } else {
+        MORI_SHMEM_ERROR("ccoMemAlloc: hipMemCreate failed: {} ({})", static_cast<int>(err),
+                         hipGetErrorString(err));
+      }
       rollbackSlot();
       return -1;
     }
@@ -1028,6 +1118,8 @@ int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
   meta.isFabric = useFabric;
   meta.slotOffset = slotOffset;
   meta.size = alignedSize;
+  meta.uncached =
+      ((allocType != hipMemAllocationTypePinned) && CcoRuntimeHonoursUncachedVmm()) ? 1 : 0;
 
   if (useFabric) {
     err = hipMemExportToShareableHandle(&meta.fabricHandle, physHandle,
@@ -1055,6 +1147,46 @@ int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
 
   *outPtr = localVa;
   MORI_SHMEM_TRACE("ccoMemAlloc: done, localPtr={}", localVa);
+  return 0;
+}
+
+int ccoMemAllocEx(ccoComm* comm, size_t size, ccoMemType type, void** outPtr) {
+  hipMemAllocationType allocType;
+  switch (type) {
+    case CCO_MEM_DEFAULT:
+      allocType = CcoWindowAllocType();
+      break;
+    case CCO_MEM_CACHED:
+      allocType = hipMemAllocationTypePinned;
+      break;
+    case CCO_MEM_UNCACHED:
+      allocType = CcoUncachedWindowAllocType();
+      break;
+    default:
+      MORI_SHMEM_ERROR("ccoMemAllocEx: invalid ccoMemType {}", static_cast<int>(type));
+      return -1;
+  }
+  bool unsupported = false;
+  bool* fallbackFlag = (type == CCO_MEM_UNCACHED && allocType != hipMemAllocationTypePinned)
+                           ? &unsupported
+                           : nullptr;
+  int rc = ccoMemAllocWithType(comm, size, outPtr, allocType, fallbackFlag);
+  if (rc != 0 && unsupported) {
+    rc = ccoMemAllocWithType(comm, size, outPtr, hipMemAllocationTypePinned);
+  }
+  return rc;
+}
+
+int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
+  return ccoMemAllocEx(comm, size, CCO_MEM_DEFAULT, outPtr);
+}
+
+int ccoMemIsUncached(ccoComm* comm, const void* ptr, bool* uncached) {
+  if (comm == nullptr || ptr == nullptr || uncached == nullptr) return -1;
+  std::lock_guard<std::mutex> lock(comm->allocMutex);
+  auto it = comm->allocTable.find(const_cast<void*>(ptr));
+  if (it == comm->allocTable.end() || it->second.uncached < 0) return -1;
+  *uncached = (it->second.uncached != 0);
   return 0;
 }
 
@@ -1181,6 +1313,15 @@ int ccoMemImport(ccoComm* comm, void* externalPtr, size_t size, void** outPtr) {
   meta.slotOffset = slotOffset;
   meta.size = alignedSize;
   meta.dataOffset = dataOffset;
+  hipMemAllocationProp importProp = {};
+  if (hipMemGetAllocationPropertiesFromHandle(&importProp, physHandle) == hipSuccess) {
+    constexpr int kUncachedType = 0x40000000;
+    meta.uncached =
+        (static_cast<int>(importProp.type) == kUncachedType && CcoRuntimeHonoursUncachedVmm()) ? 1
+                                                                                               : 0;
+  } else {
+    (void)hipGetLastError();
+  }
   if (useFabric) {
     err = hipMemExportToShareableHandle(&meta.fabricHandle, physHandle,
                                         hipMemHandleTypeFabricCompat, 0);
@@ -1344,26 +1485,25 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
   MORI_SHMEM_TRACE("ccoWindowRegister: rank={} ptr={} size={} slotOffset={} fabric={}", rank, ptr,
                    size, slotOffset, useFabric);
 
-  // Peer addresses are winBase-relative, so every rank must import at the same data offset.
-  uint64_t dataOffset = meta.dataOffset;
-  std::vector<uint64_t> allDataOffsets(worldSize, 0);
-  comm->bootNet->Allgather(&dataOffset, allDataOffsets.data(), sizeof(uint64_t));
-  for (int pe = 0; pe < worldSize; pe++) {
-    if (allDataOffsets[pe] != dataOffset) {
-      MORI_SHMEM_ERROR(
-          "ccoWindowRegister: rank {} data offset {} differs from rank {} offset {}; imported "
-          "buffers must start at the same offset in their allocations on every rank",
-          rank, dataOffset, pe, allDataOffsets[pe]);
-      return -1;
-    }
-  }
+  size_t dataOffset = meta.dataOffset;
+  struct WindowMetaCheck {
+    uint64_t dataOffset;
+    uint64_t slotOffset;
+    uint64_t alignedSize;
+    uint64_t size;
+    int32_t uncached;
+    int32_t isFabric;
+  };
+  static_assert(sizeof(WindowMetaCheck) == 40, "WindowMetaCheck layout");
+  WindowMetaCheck mine{dataOffset,
+                       slotOffset,
+                       alignedSize,
+                       size,
+                       static_cast<int32_t>(meta.uncached),
+                       static_cast<int32_t>(useFabric ? 1 : 0)};
+  std::vector<WindowMetaCheck> allMeta(worldSize);
+  comm->bootNet->Allgather(&mine, allMeta.data(), sizeof(WindowMetaCheck));
 
-  // P2P imported handles — collected during the exchange loop below,
-  // ownership later transferred to ccoWindowHost so Deregister can release.
-  std::vector<hipMemGenericAllocationHandle_t> p2pImportedHandles;
-
-  // P2P: exchange handles with same-node peers and map their slots into
-  // the LSA flat VA.
   std::vector<int> p2pPeers;
   for (int pe = 0; pe < worldSize; pe++) {
     if (CcoCanLsaMapPeer(comm, pe)) {
@@ -1371,6 +1511,46 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
     }
   }
 
+  // Compare against rank 0 so every rank rejects the same mismatch before mapping peers.
+  // CommCreate enforces uniform LSA team sizes, so the fabric check is also symmetric.
+  const auto& expected = allMeta[0];
+  for (int pe = 1; pe < worldSize; pe++) {
+    const auto& peer = allMeta[pe];
+    if (peer.dataOffset != expected.dataOffset) {
+      MORI_SHMEM_ERROR("ccoWindowRegister: rank {} dataOffset {} differs from rank 0 ({})", pe,
+                       peer.dataOffset, expected.dataOffset);
+      return -1;
+    }
+    if (peer.slotOffset != expected.slotOffset) {
+      MORI_SHMEM_ERROR("ccoWindowRegister: rank {} slotOffset {} differs from rank 0 ({})", pe,
+                       peer.slotOffset, expected.slotOffset);
+      return -1;
+    }
+    if (peer.alignedSize != expected.alignedSize) {
+      MORI_SHMEM_ERROR("ccoWindowRegister: rank {} alignedSize {} differs from rank 0 ({})", pe,
+                       peer.alignedSize, expected.alignedSize);
+      return -1;
+    }
+    if (peer.size != expected.size) {
+      MORI_SHMEM_ERROR("ccoWindowRegister: rank {} size {} differs from rank 0 ({})", pe, peer.size,
+                       expected.size);
+      return -1;
+    }
+    if (peer.uncached != expected.uncached) {
+      MORI_SHMEM_ERROR("ccoWindowRegister: rank {} uncached {} differs from rank 0 ({})", pe,
+                       peer.uncached, expected.uncached);
+      return -1;
+    }
+    if (!p2pPeers.empty() && peer.isFabric != expected.isFabric) {
+      MORI_SHMEM_ERROR("ccoWindowRegister: rank {} isFabric {} differs from rank 0 ({})", pe,
+                       peer.isFabric, expected.isFabric);
+      return -1;
+    }
+  }
+
+  // P2P: exchange handles with LSA peers and map their slots into the flat VA.
+  // Ownership of the imported handles is later transferred to ccoWindowHost.
+  std::vector<hipMemGenericAllocationHandle_t> p2pImportedHandles;
   if (!p2pPeers.empty()) {
     // Common peer-mapping helpers shared by both fabric and FD paths.
     hipMemAccessDesc accessDesc = {};
@@ -2348,6 +2528,7 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
                                 sizeof(uint64_t*) * comm->lsaSize, hipMemcpyHostToDevice));
 
     sdma.deviceHandles = comm->sdmaDevHandles;
+    sdma.sdmaPairedEngines = comm->sdmaPairedEngines ? 1 : 0;
     MORI_SHMEM_TRACE("ccoDevCommCreate: SDMA pool signalBuf={} peerSignalPtrs={} numQueue={}",
                      (void*)sdma.signalBuf, (void*)sdma.peerSignalPtrs, sdma.sdmaNumQueue);
   }
