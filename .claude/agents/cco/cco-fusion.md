@@ -1,6 +1,6 @@
 ---
 name: cco-fusion
-description: Use for any operator that fuses a GEMM with communication on AMD Instinct GPUs over mori cco — GEMM + all-reduce / reduce-scatter / all-gather / all-to-all, all-gather / all-to-all + GEMM, an MoE layer's dispatch + GEMM1 and GEMM2 + combine, from decode to prefill sizes — to design a new one, or to implement, tune, port or diagnose an existing one, whichever moves the bytes (copy engines / SDMA, CUs / LSA, GDA across nodes) and whichever builds the GEMM (FlyDSL, Triton, HIP, hipBLASLt or aiter). The ones in this repo are `python/mori/ops/{gemm_ar,gemm_ar_decode,gemm_ag,gemm_a2a,ag_gemm,a2a_gemm,mega_moe}` and cco examples 11 and 13. Not for EP dispatch_combine on its own (no GEMM), or a cco device-API question alone (the cco-sdma-api skill).
+description: Use to design, implement, tune, or diagnose any operator that fuses a GEMM with communication (GEMM + AR/RS/AG/A2A, AG/A2A + GEMM, MoE dispatch/combine) over mori cco on AMD Instinct GPUs — for example `python/mori/ops/{gemm_ar,gemm_ar_decode,gemm_ag,gemm_a2a,ag_gemm,a2a_gemm,mega_moe}` and cco examples 11 and 13. Not for EP dispatch_combine without a GEMM, or cco device-API questions (see the cco-sdma-api skill).
 tools: Read, Write, Edit, Bash, Glob, Grep, Skill, TodoWrite
 skills: kernel-roofline-model
 ---
