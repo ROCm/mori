@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP over a UALink fabric &mdash; MORI development (1b419614c) documentation</title>
+  <title>UMBP over a UALink fabric &mdash; MORI development (dd24276a7) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=1a4fbb13"></script>
+      <script src="_static/documentation_options.js?v=fafb8101"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -254,8 +254,11 @@ ranges must tile the object.</p>
 exportable HBM, the reader sends them in <code class="docutils literal notranslate"><span class="pre">BatchPushKeys</span></code> and the owner’s GPU
 copies its tier straight into them.</p>
 <p>In both cases the caller’s memory must stay untouched until the RPC replies;
-neither call has a deadline. On the owner, an abort or a repeated commit of
-a slot waits for the copy in flight before answering.</p>
+neither call has a deadline. The owner copies for several callers side by
+side: a commit pulls all of its slots in one transfer, and the commits and
+pushes of other callers do not wait for it. An abort or a repeated commit of
+a slot still waits for the copy in flight before answering, and while an
+abort is waiting no new copy starts.</p>
 <p><strong>Ranged I/O.</strong> In <code class="docutils literal notranslate"><span class="pre">fabric_strict</span></code> a ranged read or write routed to another
 node goes straight between the caller’s registered ranges and the owner, with
 no scratch arena. In <code class="docutils literal notranslate"><span class="pre">auto</span></code> ranged calls keep the arena, whose remote leg
