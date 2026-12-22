@@ -66,8 +66,11 @@ exportable HBM, the reader sends them in `BatchPushKeys` and the owner's GPU
 copies its tier straight into them.
 
 In both cases the caller's memory must stay untouched until the RPC replies;
-neither call has a deadline. On the owner, an abort or a repeated commit of
-a slot waits for the copy in flight before answering.
+neither call has a deadline. The owner copies for several callers side by
+side: a commit pulls all of its slots in one transfer, and the commits and
+pushes of other callers do not wait for it. An abort or a repeated commit of
+a slot still waits for the copy in flight before answering, and while an
+abort is waiting no new copy starts.
 
 **Ranged I/O.** In `fabric_strict` a ranged read or write routed to another
 node goes straight between the caller's registered ranges and the owner, with
