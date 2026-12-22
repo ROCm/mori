@@ -122,7 +122,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 16
+G2_VER = 17
 #: ``tail``: an item claims its next ticket in its epilogue from this many rounds of tickets before the last one
 G2_LATE_ROUNDS = 3
 #: trace stamps per workgroup (int64) and items stamped per workgroup; item k's epilogue steps at
@@ -1116,8 +1116,8 @@ def compile_gemm2_8wave_sdma(
     if G2_HK == 3 and not plan_free:
         raise ValueError("half_k=3: plan-free builds only")
     G2_TAIL = int(bool(tail))
-    if G2_TAIL and (G2_HK != 3 or not L2_STATE or L2_NOWAIT or experts > 64):
-        raise ValueError("tail: half_k=3 lever-2 builds of at most 64 experts")
+    if G2_TAIL and (G2_HK != 3 or not L2_STATE or L2_NOWAIT):
+        raise ValueError("tail: half_k=3 lever-2 builds only")
     # ``tail``: the row tiles of one round of tickets (the LDS table's sixth row) and the late-claim tickets
     TQ = -(-(grid_ctas - 1) // (N // BLOCK_N))
     assert not G2_TAIL or TQ <= 64
@@ -2168,12 +2168,12 @@ def compile_gemm2_8wave_sdma(
             for _ in range_constexpr(experts.bit_length()):
                 act = lo < hi
                 mid = (lo + hi) >> fx.Int32(1)
-                c = fx.Int32(p[fx.Int32(3 * 64) + act.select(mid, fx.Int32(0))])
+                c = fx.Int32(p[fx.Int32(3 * TW) + act.select(mid, fx.Int32(0))])
                 lo = (act & (c <= j)).select(mid + fx.Int32(1), lo)
                 hi = (act & (c > j)).select(mid, hi)
             e = (lo < fx.Int32(experts)).select(lo, fx.Int32(experts - 1))
             seg_e, tiles_e, cum_e, flag_e = [
-                fx.Int32(p[fx.Int32(r * 64) + e]) for r in (1, 2, 3, 4)
+                fx.Int32(p[fx.Int32(r * TW) + e]) for r in (1, 2, 3, 4)
             ]
             left = seg_e - (tiles_e - fx.Int32(1)) * fx.Int32(BLOCK_M)
             half = (
@@ -2190,7 +2190,7 @@ def compile_gemm2_8wave_sdma(
             )
             below = inc - hv
             if lane_id < qn:
-                p[fx.Int32(5 * 64) + half.select(qn - nh + below, lane_id - below)] = j
+                p[fx.Int32(5 * TW) + half.select(qn - nh + below, lane_id - below)] = j
 
         def run_item(block_m, block_n, tab_lds, tk=None, late=None):
             """``half_k``: a row tile with no valid (HK=3: no real) row in its second LDS half takes the half item,
@@ -3152,7 +3152,7 @@ def compile_gemm2_8wave_sdma(
                                 rt_ = in_q.select(
                                     fx.Int32(
                                         lds_typed_ptr(tab_lds, T.i32)[
-                                            fx.Int32(5 * 64)
+                                            fx.Int32(5 * TW)
                                             + in_q.select(q_, fx.Int32(0))
                                         ]
                                     ),
