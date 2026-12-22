@@ -288,6 +288,10 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
       out->set_peer_held_evictions(stats.peer_held_evictions);
       out->set_peer_holds_calls(stats.peer_holds_calls);
       out->set_peer_holds_keys(stats.peer_holds_keys);
+      out->set_master_asked_keys(stats.master_asked_keys);
+      out->set_left_to_peer_slots(stats.left_to_peer_slots);
+      out->set_left_to_peer_evictions(stats.left_to_peer_evictions);
+      out->set_taken_back_slots(stats.taken_back_slots);
     }
     return grpc::Status::OK;
   }
@@ -783,6 +787,10 @@ Status L1Client::Stats(std::vector<PoolStats>* out) {
     stats.peer_held_evictions = in.peer_held_evictions();
     stats.peer_holds_calls = in.peer_holds_calls();
     stats.peer_holds_keys = in.peer_holds_keys();
+    stats.master_asked_keys = in.master_asked_keys();
+    stats.left_to_peer_slots = in.left_to_peer_slots();
+    stats.left_to_peer_evictions = in.left_to_peer_evictions();
+    stats.taken_back_slots = in.taken_back_slots();
     out->push_back(std::move(stats));
   }
   return Status{};

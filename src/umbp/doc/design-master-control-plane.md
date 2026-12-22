@@ -179,6 +179,7 @@ include/umbp/
 │   │   ├── client_registry.h
 │   │   ├── global_block_index.h
 │   │   ├── external_kv_block_index.h
+│   │   ├── l1_directory.h             # what the L1 pools of every server hold
 │   │   ├── eviction_manager.h
 │   │   └── master_metrics.h           # MORI_UMBP_METRIC_* name/help strings
 │   ├── transfer/                      # the one byte-moving path; a sibling of
@@ -373,6 +374,16 @@ tier.** They are two separate mechanisms:
 A hash/key may appear in both, but the serving paths are disjoint.
 `RouteGet` only ever resolves `GlobalBlockIndex` locations.
 
+### 4.3a L1Directory  (`l1_directory.h`)
+
+What the L1 pools of every `umbp_standalone_server` hold in HBM: key space
+and key → the servers that hold the block, fed by one ordered stream per
+server (`L1Sync`) and asked by `L1Locate`. It decides which server writes a
+block that several hold, and passes on to those servers the keys the block
+index loses for good (`SetBlocksGoneObserver`). Unlike the two indexes above
+it is not a projection of anything the master routes by: see
+[`design-l1-master.md`](design-l1-master.md).
+
 ### 4.4 Router  (`include/umbp/distributed/routing/router.h`)
 
 Stateless façade over the two index objects + `ClientRegistry`.
@@ -496,6 +507,7 @@ Master-facing service. Sources of truth are the proto file and the
 | `BatchRoutePut` | Check residency with `BatchExistsBlock`. Existing keys return `ROUTE_PUT_OUTCOME_ALREADY_EXISTS` without selecting a target, so callers can skip the upload. |
 | `BatchLookup(BatchLookupRequest)` | Probe key residency with `BatchExistsBlock`. Leaves leases, eviction order and per-node RouteGet counters unchanged. |
 | `ReportExternalKvBlocks`/`RevokeExternalKvBlocks`/`MatchExternalKv` | External (unmanaged) cache index. |
+| `L1Sync` / `L1Locate` | The L1 directory: a server's ordered account of the keys its L1 pools gain and lose, with the master's answers and notices; and which servers hold a key (`design-l1-master.md`). |
 | `ReportMetrics(ReportMetricsRequest)` | Client-side counters/gauges/histograms forwarded to master's Prometheus exposition. |
 
 Existence checks go through `BatchLookup` (or `MatchExternalKv` for L1/L2

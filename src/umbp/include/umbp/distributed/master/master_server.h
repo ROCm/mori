@@ -36,6 +36,7 @@
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/eviction_manager.h"
 #include "umbp/distributed/master/in_memory_master_metadata_store.h"
+#include "umbp/distributed/master/l1_directory.h"
 #include "umbp/distributed/master/master_metadata_store.h"
 #include "umbp/distributed/routing/route_get_strategy.h"
 #include "umbp/distributed/routing/route_put_strategy.h"
@@ -72,6 +73,9 @@ class MasterServer {
   // service_ so it outlives the references they hold.
   std::unique_ptr<IMasterMetadataStore> store_;
   Router router_;
+  // What the L1 pools of every standalone server hold (doc/design-l1-master.md).
+  // Before service_, which serves it.
+  L1Directory l1_directory_;
 
   std::unique_ptr<mori::metrics::MetricsServer> metrics_server_;
   std::unique_ptr<grpc::Server> server_;

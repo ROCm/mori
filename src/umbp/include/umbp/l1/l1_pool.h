@@ -390,6 +390,76 @@ class PeerApi {
   }
 };
 
+// The L1 master (doc/design-l1-master.md): the master's directory of what
+// every server's pools hold. A server writes the last copy of a key it holds
+// unless the master has left the key to another server that holds it.
+//
+// What the pools tell the master and what it answers goes through
+// `PoolManager::TakeMasterEvents` and `ApplyMasterReply`, which the master's
+// client calls from one thread, one batch at a time: the pools make no call
+// for it. The one call they do make is on the path of a fetch.
+class MasterApi {
+ public:
+  virtual ~MasterApi() = default;
+  // Which of the peers, in the order given to `ConfigurePeers`, hold each key
+  // of `space`: bit p of (*holders)[i] says peer p holds keys[i]. A hint: the
+  // peer is still probed. Bit p of `*unknown` says the master does not answer
+  // for peer p (it has no session there, or is still being told what that
+  // server holds): such a peer is probed as without the master. False: the
+  // master could not be asked, and every peer is probed.
+  virtual bool Locate(const std::string& space, const std::vector<std::string>& keys,
+                      std::vector<uint32_t>* holders, uint32_t* unknown) = 0;
+};
+
+// What happened in the pools since the last batch, in order
+// (`PoolManager::TakeMasterEvents`).
+struct MasterEvents {
+  enum class Kind : uint8_t {
+    kHold,  // a key gained its first holder among this server's pools
+    kDrop,  // it lost its last
+    kAsk,   // may its last copy here go unwritten?
+  };
+  // Keys of one key space to which the same thing happened.
+  struct Run {
+    Kind kind = Kind::kHold;
+    std::string space;
+    std::vector<std::string> keys;
+    // kAsk: which question each key is, for the manager that asked: an
+    // answer is only for the copy it was asked about. Not sent.
+    std::vector<uint32_t> asks;
+  };
+  // Nothing said before this batch stands: it opens a new session with the
+  // master, and what the pools hold follows in this batch and the next ones.
+  bool restart = false;
+  // Whether a key can be left to this server: it writes its own last copies
+  // at their eviction and its pools can be read by the other servers.
+  bool takes_keys = false;
+  // Everything the pools held when the session started has been said, in
+  // this batch at the latest.
+  bool complete = false;
+  // The pools hold blocks of a group they cannot name to the master.
+  bool unnamed = false;
+  // Which session of this manager the batch belongs to: what the master
+  // answers to a batch of an earlier one is not applied.
+  uint64_t session = 0;
+  std::vector<Run> runs;
+  // More is waiting: the next batch is worth taking at once.
+  bool more = false;
+};
+
+// The master's answer to a batch (`PoolManager::ApplyMasterReply`).
+struct MasterReply {
+  struct Keys {
+    std::string space;
+    std::vector<std::string> keys;
+  };
+  std::vector<bool> granted;  // one per kAsk key of the batch, in its order
+  // Keys left to another server that are this one's again. Applied after
+  // `granted`: a key granted and taken back in one answer is taken back.
+  std::vector<Keys> taken_back;
+  std::vector<Keys> store_dropped;  // keys held here whose store copy is gone
+};
+
 struct PoolStats {
   std::string pool_id;
   std::string group;
@@ -446,6 +516,16 @@ struct PoolStats {
   uint64_t peer_held_evictions = 0;
   uint64_t peer_holds_calls = 0;
   uint64_t peer_holds_keys = 0;
+  // The L1 master (`PoolManager::SetMaster`; all 0 without it). Last copies of
+  // this pool the master was asked about; of those, the ones it left to
+  // another server (not written ahead); evictions of a last copy that went
+  // without a write because it was left -- not in `lost_slots`; and keys the
+  // master gave back to this server (the other server's copy went), which are
+  // written here as any last copy is.
+  uint64_t master_asked_keys = 0;
+  uint64_t left_to_peer_slots = 0;
+  uint64_t left_to_peer_evictions = 0;
+  uint64_t taken_back_slots = 0;
 };
 
 // What the always-on stall diagnostics have seen (`PoolManager::Diagnostics`).
@@ -622,6 +702,34 @@ class PoolManager {
                         const std::vector<uint64_t>& unit_bytes, const std::string& layout = "",
                         uint64_t generation = 0);
 
+  // The L1 master (doc/design-l1-master.md). Set once, before any pool is
+  // attached, on a server whose store the master places. From then on the
+  // pools queue what they gain and lose for it, the writer ahead asks it
+  // about a last copy before writing it, and a fetch asks it which peers to
+  // probe when there are several. Until a batch has been answered the pools
+  // behave as without it: every last copy is written here.
+  void SetMaster(std::shared_ptr<MasterApi> master);
+  // The next batch for the master, of at most `max_keys` keys. The first one
+  // after `SetMaster`, after `MasterLost`, and after anything that makes what
+  // was said before useless (a `Clear`, a pool that can no longer be written
+  // from) opens a new session: every grant is forgotten, what was queued for
+  // the old session is dropped, and what the pools hold is sent again, a
+  // slice per batch.
+  MasterEvents TakeMasterEvents(size_t max_keys = 16384);
+  // The master's answer to `sent`. Grants and keys taken back are applied
+  // only within the session `sent` was taken in, and a grant only to the copy
+  // that was asked about. The answer to the batch that completed a session's
+  // account of what the pools hold also makes every `stored` mark forgotten:
+  // what the store dropped on another node while the master did not know
+  // this server held the block was not heard of, so it is offered again (the
+  // store answers "already there" for what it still has).
+  void ApplyMasterReply(const MasterEvents& sent, const MasterReply& reply);
+  // The master does not answer, or does not know this server's session:
+  // every grant is forgotten at once and every last copy is written here,
+  // until a batch opens a new session. A grant is not believed either once
+  // the master has not been heard from for two seconds, whoever notices.
+  void MasterLost();
+
  private:
   enum class SlotState : uint8_t { kVacant, kCached, kHeld, kFilling };
 
@@ -664,6 +772,16 @@ class PoolManager {
     // One of those drops was reported as carried out: the key is gone,
     // whatever a report still to come says it saw before that.
     bool drop_gone = false;
+    // The L1 master: who writes this key when its last copy here goes
+    // (`Duty`), and the session of the master that was said in. Read through
+    // `DutyLocked`: in any other session the key has not been asked about.
+    // While the master is being asked, `ask` is which question it is: the
+    // answer to another one (of a copy of this key since evicted) is not this
+    // copy's. For a key taken back at a store drop here, when that was, and
+    // then when the master told of the drop (`MasterMillisLocked`).
+    uint8_t duty = 0;
+    uint32_t duty_session = 0;
+    uint32_t ask = 0;
 
    private:
     static constexpr size_t kInline = 3;
@@ -817,6 +935,10 @@ class PoolManager {
     uint64_t peer_held_evictions = 0;
     uint64_t peer_holds_calls = 0;
     uint64_t peer_holds_keys = 0;
+    uint64_t master_asked_keys = 0;
+    uint64_t left_to_peer_slots = 0;
+    uint64_t left_to_peer_evictions = 0;
+    uint64_t taken_back_slots = 0;
     // `ReleaseToStore` leaves a pool whose walk reached its end alone until then.
     std::chrono::steady_clock::time_point release_not_before{};
     // Where `ReleaseToStore` has got to in this pool's cached slots, from the
@@ -884,6 +1006,12 @@ class PoolManager {
     // still held.
     uint64_t store_dropped_keys = 0;
     uint64_t store_dropped_held_keys = 0;
+    // The L1 master: how this group's pools are cut (`Pool::space_prefix`),
+    // which with the generation names its keys to the master as to the
+    // store. A group whose pools are cut in more than one way has no one
+    // name for a key, and is left out of the master's directory.
+    std::string space_prefix;
+    bool mixed_cut = false;
   };
 
   struct CopyStep {
@@ -1018,6 +1146,93 @@ class PoolManager {
   // one that no longer holds the key asked for, or can no longer be written.
   void AskPeersLocked(std::unique_lock<std::mutex>& lock, Pool* pool,
                       std::vector<StoreSlot>* slots);
+  // ---- The L1 master (doc/design-l1-master.md) ----
+  // Who writes a key when its last copy here goes.
+  enum class Duty : uint8_t {
+    kUnasked,  // this server; the master has not been asked
+    kAsking,   // this server, until the master answers
+    kMine,     // this server: the master said so, or took the key back
+    kDropped,  // this server: a store copy went here, of which the master is still to tell
+    kTold,     // this server: the master has told of that drop; asked again in a moment
+    kLeft,     // another server that holds the key: nothing is written here
+  };
+  enum class MasterState : uint8_t {
+    kOff,      // no master: nothing below does anything
+    kDown,     // no session: nothing is queued, asked or believed
+    kSyncing,  // a session, still sending what the pools hold: nothing asked yet
+    kReady,
+  };
+  struct MasterEvent {
+    MasterEvents::Kind kind;
+    const Group* group;
+    std::string key;
+    uint32_t ask = 0;  // kAsk: `Holders::ask` of the copy asked about
+  };
+  Duty DutyLocked(const Holders& holders) const {
+    if (master_state_ < MasterState::kSyncing) return Duty::kUnasked;
+    const Duty duty = static_cast<Duty>(holders.duty);
+    // A store copy that went here did so in whatever session: the wait for
+    // the master to tell of it outlives one. Asked in a new session before
+    // that, the master would again leave the key to a server whose mark is
+    // as stale as the copy.
+    if (duty == Duty::kDropped || duty == Duty::kTold) return duty;
+    return holders.duty_session == static_cast<uint32_t>(master_session_) ? duty : Duty::kUnasked;
+  }
+  // While a new session is still saying what the pools hold, every holder a
+  // key gains is said, not only its first on this server: the new copy may
+  // sit in a slot the account has passed, and the copy the account would
+  // have found may go before it gets there. The master takes a HOLD it
+  // already has as said.
+  bool MasterSaysEveryHolderLocked() const { return master_state_ == MasterState::kSyncing; }
+  void SetDutyLocked(Holders* holders, Duty duty) const {
+    holders->duty = static_cast<uint8_t>(duty);
+    holders->duty_session = static_cast<uint32_t>(master_session_);
+  }
+  // Whether a group's keys are named to the master.
+  static bool MasterNamesLocked(const Group* group) {
+    return group != nullptr && !group->mixed_cut && !group->space_prefix.empty();
+  }
+  static std::string MasterSpaceLocked(const Group& group) {
+    return group.space_prefix + "/" + std::to_string(group.generation);
+  }
+  // Whether the writer ahead asks the master before it writes a last copy of
+  // `pool`.
+  bool MasterAsksLocked(const Pool* pool) const;
+  // Whether a key can be left to this server: it writes its own last copies
+  // at their eviction, and its pools can be read by the other servers.
+  bool MasterTakesKeysLocked() const;
+  // Whether `holders`' key is another server's to write: the master left it
+  // to one, and was heard from recently enough to have said so if that
+  // server's copy had gone.
+  bool LeftLocked(const Holders& holders) const;
+  // The master took a key back: it is this server's to write. Returns
+  // whether a slot the writer ahead was passing over is its to write now.
+  bool TakeBackLocked(Holders* holders);
+  // A store copy another server may count on is going, on this node or at
+  // this server's request (load and remove): the key is this server's until
+  // the master, which hears of the drop later, has told every server that
+  // holds the block. Its notice reaches this server too, and a moment after
+  // it the key is asked about again.
+  void DroppedHereLocked(Holders* holders);
+  // The manager's clock in milliseconds, for the two waits of a key taken
+  // back at a store drop (kept in `Holders::ask`, which a question uses
+  // otherwise). Wraps; only differences are used.
+  uint32_t MasterMillisLocked() const {
+    return static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now_().time_since_epoch()).count());
+  }
+  // `StoreDropped`, for a drop by this node's own store (`here`) or one on
+  // another node that the master told of.
+  void StoreDroppedAt(bool here, const std::string& space, const std::vector<std::string>& keys,
+                      const std::vector<bool>& gone);
+  // A key of `pool`'s group gained its first holder, or lost its last.
+  void MasterNoteLocked(MasterEvents::Kind kind, const Pool* pool, const std::string& key);
+  // Nothing the master was told or said stands any more.
+  void MasterLostLocked();
+  // A pool of `group` was bound or went: how the group's pools are cut, and
+  // with it the name of its keys at the master, may have changed.
+  void NameGroupLocked(Group* group);
+
   // The periodic line of a pool's store counters.
   void LogStoreLocked(const Pool* pool) const;
   void StopStoreWorker();
@@ -1176,6 +1391,24 @@ class PoolManager {
   // Holds calls answered "nothing held" because the asker is in another store
   // generation of the group, for a log line now and then.
   uint64_t holds_other_generation_ = 0;
+  // The L1 master. `master_session_` counts this manager's sessions with it
+  // and steps whenever the grants of the current one stop standing, which is
+  // what makes every key's `duty` unasked again at once.
+  std::shared_ptr<MasterApi> master_;
+  MasterState master_state_ = MasterState::kOff;
+  uint64_t master_session_ = 0;
+  bool master_takes_keys_ = false;  // what the current session told the master
+  // The current session has not yet had the answer to its last slice of what
+  // the pools hold: the `stored` marks are forgotten when it comes.
+  bool master_forget_pending_ = false;
+  // When the master last answered a batch of the current session.
+  Clock::time_point master_heard_at_{};
+  std::deque<MasterEvent> master_outbox_;
+  uint32_t master_asks_ = 0;  // questions put so far: the next one's number
+  // Where the current session has got to in sending what the pools hold: the
+  // pool being walked (by serial) and the next slot of it.
+  uint64_t master_walk_serial_ = 0;
+  uint32_t master_walk_slot_ = 0;
   std::unordered_map<std::string, ReadGrant> read_grants_;
   std::function<Clock::time_point()> now_;
   uint64_t read_epoch_ = 1;

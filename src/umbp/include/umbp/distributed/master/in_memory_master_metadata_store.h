@@ -67,6 +67,12 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   InMemoryMasterMetadataStore(const InMemoryMasterMetadataStore&) = delete;
   InMemoryMasterMetadataStore& operator=(const InMemoryMasterMetadataStore&) = delete;
 
+  void SetBlocksGoneObserver(BlocksGoneObserver observer,
+                             std::function<bool()> listening = {}) override {
+    blocks_gone_ = std::move(observer);
+    blocks_gone_listening_ = std::move(listening);
+  }
+
   // --- Cross-store writes ---
   bool RegisterClient(const ClientRegistration& registration,
                       std::chrono::system_clock::time_point now,
@@ -194,12 +200,15 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   // Static members so they can name the private Shard / BlockEntry types. ---
   // Apply one ADD/REMOVE to a shard; returns 1 iff a location was mutated (a
   // duplicate ADD is an idempotent no-op that does NOT count).
+  // With `gone`, a key that lost its last location is appended to it.
   static size_t ApplyAddOrRemoveLocked(Shard& shard, const std::string& node_id, const KvEvent& ev,
-                                       std::chrono::system_clock::time_point now);
+                                       std::chrono::system_clock::time_point now,
+                                       std::vector<std::string>* gone = nullptr);
   // Drop every location owned by node_id in one shard, driven by the shard-local
   // reverse index (O(node's keys in this shard), not a full scan).
   static void RemoveNodeLocationsLocked(Shard& shard, const std::string& node_id,
-                                        const std::unordered_set<std::string>& retained = {});
+                                        const std::unordered_set<std::string>& retained = {},
+                                        std::vector<std::string>* gone = nullptr);
 
   // --- Meta-domain locked helpers (caller MUST hold meta_mutex_'s unique lock
   // for the mutators, shared for IsClientAliveLocked) ---
@@ -221,6 +230,16 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   // Block domain: key-hashed shards, each independently locked.
   const size_t num_shards_;
   std::vector<std::unique_ptr<Shard>> shards_;
+
+  // Told the keys whose last location went, after the shard locks are
+  // released. Set before the store is used; null: nobody asked.
+  BlocksGoneObserver blocks_gone_;
+  std::function<bool()> blocks_gone_listening_;
+  // Whether the keys that lose their last location in this change are to be
+  // gathered for the observer.
+  bool NotesBlocksGone() const {
+    return blocks_gone_ && (!blocks_gone_listening_ || blocks_gone_listening_());
+  }
 };
 
 }  // namespace mori::umbp

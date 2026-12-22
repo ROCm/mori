@@ -316,6 +316,10 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           d["peer_held_evictions"] = stats.peer_held_evictions;
           d["peer_holds_calls"] = stats.peer_holds_calls;
           d["peer_holds_keys"] = stats.peer_holds_keys;
+          d["master_asked_keys"] = stats.master_asked_keys;
+          d["left_to_peer_slots"] = stats.left_to_peer_slots;
+          d["left_to_peer_evictions"] = stats.left_to_peer_evictions;
+          d["taken_back_slots"] = stats.taken_back_slots;
           out.append(std::move(d));
         }
         return out;

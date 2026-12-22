@@ -1,0 +1,280 @@
+// Copyright © Advanced Micro Devices, Inc. All rights reserved.
+//
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace mori::umbp {
+
+// The master's directory of the L1 pools (doc/design-l1-master.md): for every
+// key some server's pools hold, the servers that hold it, and which of them
+// were left it to another.
+//
+// The one thing it decides is who writes a block. A server writes the last
+// copy of a key it holds unless this directory left the key to another
+// server: an ASK is granted when a server the asker reads from holds the key,
+// was not left it itself, takes keys (it writes its last copies and its
+// pools can be read) and has heard everything it was told about the key. For
+// as long as anybody holds a key, at least one holder that was not left it
+// remains: when the last such holder goes, one the key was left to is made
+// responsible again and told so. A server that was told something about a
+// key -- that it took it back, that the store dropped the block -- does not
+// count for anybody else until it has heard: it may still act on what it
+// believed before.
+//
+// Everything a server says arrives through `Sync`, one call of a server at a
+// time, in the order things happened there. Thread-safe; nothing is kept
+// across a restart.
+class L1Directory {
+ public:
+  using Clock = std::chrono::steady_clock;
+  // Servers the directory has room for at one time. A server keeps its place
+  // while its session lives; the place of one that is gone is given to the
+  // next new one once every place has been taken.
+  static constexpr uint32_t kMaxNodes = 4096;
+
+  struct Options {
+    // A server that has not called for this long is gone: its holdings are
+    // dropped and what was left to others on its account is taken back.
+    std::chrono::milliseconds session_ttl{5000};
+    std::function<Clock::time_point()> now = [] { return Clock::now(); };
+  };
+
+  enum class RunKind : uint8_t { kHold, kDrop, kAsk, kTakenBack, kStoreDropped };
+  // Keys of one key space of the pools to which the same thing happened.
+  struct Run {
+    RunKind kind = RunKind::kHold;
+    std::string space;
+    std::vector<std::string> keys;
+  };
+
+  struct SyncRequest {
+    std::string node_id;
+    // A session starts with seq 1 and from nothing; every later call carries
+    // the next seq, and the same seq again is answered with the same reply.
+    uint64_t session = 0;
+    uint64_t seq = 0;
+    // Where other servers reach this one's L1 service, and the servers it
+    // reads from, as it names them (their `l1_address`).
+    std::string l1_address;
+    std::vector<std::string> peers;
+    // Whether a key can be left to this server: it writes its own last copies
+    // at their eviction and its pools can be read by other servers.
+    bool takes_keys = false;
+    // Everything the server held when the session started has been said.
+    bool complete = false;
+    // It holds blocks of a group it cannot name: `Locate` does not answer for it.
+    bool unnamed = false;
+    std::vector<Run> runs;  // kHold, kDrop and kAsk, in order
+  };
+  struct SyncReply {
+    bool restart = false;       // unknown session or a missed call: start a new session
+    std::vector<bool> granted;  // one per kAsk key, in request order
+    // kTakenBack and kStoreDropped. A key both asked about in the request and
+    // taken back here was granted and then taken back: it is the server's.
+    std::vector<Run> runs;
+    bool more = false;  // more is waiting for this server than one reply carries
+  };
+
+  explicit L1Directory(Options options);
+  L1Directory() : L1Directory(Options{}) {}
+  ~L1Directory();
+
+  L1Directory(const L1Directory&) = delete;
+  L1Directory& operator=(const L1Directory&) = delete;
+
+  SyncReply Sync(const SyncRequest& request);
+
+  // Where a fetch of `node_id` may find `keys`. `servers` are the ones the
+  // directory can answer for: alive, done saying what they held, and with no
+  // key of this group in another key space; bit i of holders[k] says
+  // servers[i] holds keys[k]. A server not listed is not known not to hold a
+  // key: the asker probes it as without the directory. A hint: a holder may
+  // have gone since, and a key published within a server's last call
+  // interval is not known yet.
+  struct Located {
+    std::vector<std::string> servers;  // L1 addresses
+    std::vector<uint32_t> holders;
+  };
+  Located Locate(const std::string& node_id, const std::string& space,
+                 const std::vector<std::string>& keys);
+
+  // Whether a server has a session: nothing below does anything without one.
+  bool Active() const { return active_sessions_.load(std::memory_order_relaxed) != 0; }
+  // The same, for whoever feeds `StoreDropped`, asked before every change of
+  // the block index. A server that went silent is otherwise only noticed
+  // when another one calls: with none left to call, this is where its
+  // session ends, and with the last session the listening.
+  bool Listening() {
+    ExpireStale();
+    return Active();
+  }
+  // No node stores `store_keys` any more (as the pools name a block to the
+  // store; other keys are passed over): every server that holds one of them
+  // in L1 is told.
+  void StoreDropped(const std::vector<std::string>& store_keys);
+
+  struct Stats {
+    size_t sessions = 0;  // alive
+    size_t entries = 0;
+    uint64_t asked = 0;
+    uint64_t granted = 0;
+    uint64_t taken_back = 0;
+    uint64_t store_dropped = 0;  // notices queued
+  };
+  Stats GetStats() const;
+
+ private:
+  static constexpr size_t kShards = 64;
+  static constexpr uint16_t kNoNode = UINT16_MAX;
+
+  struct Holder {
+    uint16_t node = 0;
+    bool left = false;  // the key was left to another server: this one need not write it
+    // Notices about the key that this server has not heard yet (it took the
+    // key back, the store dropped the block): it may be the one responsible,
+    // but nobody else is left the key on its account until it has. A count,
+    // since two can be on their way at once; one that would overflow stays.
+    uint8_t unheard = 0;
+  };
+  // The servers that hold one key: nearly always one or two.
+  class Holders {
+   public:
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0; }
+    Holder& operator[](size_t i) { return more_ ? (*more_)[i] : inline_[i]; }
+    void push_back(Holder holder);
+    void erase(size_t i);
+    // The element for `node`, or size().
+    size_t find(uint16_t node);
+
+   private:
+    static constexpr size_t kInline = 2;
+    Holder inline_[kInline];
+    uint16_t size_ = 0;
+    std::unique_ptr<std::vector<Holder>> more_;  // every element, once there are more
+  };
+  struct Shard {
+    std::mutex mutex;
+    std::unordered_map<std::string, Holders> entries;  // by space id and key
+  };
+  struct Notice {
+    uint32_t space = 0;
+    std::string key;
+  };
+  struct Session {
+    Session(std::string id, uint16_t at) : node_id(std::move(id)), index(at) {}
+    // Whose slot this is. Changed only when the slot of a server that is
+    // gone is given to another, with `table_mutex_` and `call_mutex` held.
+    std::string node_id;
+    const uint16_t index;
+    // One call of a node at a time; guards the fields down to `alive`.
+    std::mutex call_mutex;
+    uint64_t session = 0;
+    uint64_t seq = 0;
+    SyncReply last_reply;
+    size_t holdings = 0;  // entries this node stands in
+    // The nodes it reads from, as far as they are known. Set by its own call
+    // and read by it freely; by others (`Locate`, a take-back) under `mutex`.
+    std::vector<uint16_t> peers;
+    std::vector<Notice> to_confirm;  // told in the last reply: heard with the next call
+    bool warned_peers = false;       // said once that a peer it lists is unknown
+    std::atomic<bool> alive{false};
+    std::atomic<bool> takes_keys{false};
+    std::atomic<bool> complete{false};
+    // It has called since it said `complete`, so it has the reply to that
+    // call: a server forgets the `stored` marks from before the session when
+    // it gets it. Until then it would not write a block it wrongly believes
+    // stored, and nobody is left a key on its account.
+    std::atomic<bool> settled{false};
+    std::atomic<bool> unnamed{false};
+    std::atomic<int64_t> last_call_ns{0};
+    // What other nodes' calls leave for this one, and what they read of it.
+    std::mutex mutex;
+    std::string l1_address;
+    std::vector<std::string> peer_addresses;
+    std::vector<uint32_t> spaces;  // the key spaces it holds keys of
+    std::deque<Notice> taken_back;
+    std::deque<Notice> store_dropped;
+  };
+
+  static std::string EntryKey(uint32_t space, const std::string& key);
+  Shard& ShardOf(const std::string& entry_key);
+  // The id of `space`; with `create`, a new one for a space not seen before.
+  bool SpaceId(const std::string& space, bool create, uint32_t* id);
+  Session* SessionOf(const std::string& node_id, bool create);
+  // Whether a key can be left to another server on `holder`'s account.
+  bool Counts(const Holder& holder) const;
+  bool Alive(uint16_t node) const;
+  void Notify(uint16_t node, bool taken_back, uint32_t space, const std::string& key);
+  // `holders` lost one: if none that is responsible is left, one the key was
+  // left to is made responsible again.
+  // One more notice about the key is on its way to `holder`'s server.
+  static void Unheard(Holder* holder) {
+    if (holder->unheard != UINT8_MAX) ++holder->unheard;
+  }
+  void KeepWriterLocked(Holders* holders, uint32_t space, const std::string& key);
+  void Hold(Session* session, uint32_t space, const std::string& key);
+  void Drop(Session* session, uint32_t space, const std::string& key);
+  bool Ask(Session* session, uint32_t space, const std::string& key);
+  // The server has heard `notices`.
+  void Confirm(Session* session, const std::vector<Notice>& notices);
+  // Take `session`'s node out of every entry. With its call lock held.
+  void DropNode(Session* session);
+  void EndSession(Session* session);
+  void ExpireStale();
+  void TakeNotices(Session* session, SyncReply* reply);
+  bool SplitStoreKey(const std::string& store_key, uint32_t* space, std::string* key);
+
+  const Options options_;
+  std::mutex table_mutex_;  // node ids, L1 addresses and the making of sessions
+  std::unordered_map<std::string, uint16_t> node_index_;
+  std::unordered_map<std::string, uint16_t> address_index_;
+  // Never moved or freed before the directory is: read without a lock below
+  // `session_count_`.
+  std::unique_ptr<Session> sessions_[kMaxNodes];
+  std::atomic<uint32_t> session_count_{0};
+  std::atomic<uint32_t> active_sessions_{0};
+  mutable std::shared_mutex spaces_mutex_;
+  std::vector<std::string> space_names_;
+  std::unordered_map<std::string, uint32_t> space_ids_;
+  Shard shards_[kShards];
+  std::mutex expire_mutex_;
+  Clock::time_point last_expiry_{};
+  std::atomic<uint64_t> asked_{0};
+  std::atomic<uint64_t> granted_{0};
+  std::atomic<uint64_t> taken_back_{0};
+  std::atomic<uint64_t> store_dropped_{0};
+};
+
+}  // namespace mori::umbp

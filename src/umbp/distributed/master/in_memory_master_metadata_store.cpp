@@ -95,7 +95,7 @@ InMemoryMasterMetadataStore::InMemoryMasterMetadataStore() : num_shards_(IndexSh
 
 size_t InMemoryMasterMetadataStore::ApplyAddOrRemoveLocked(
     Shard& shard, const std::string& node_id, const KvEvent& ev,
-    std::chrono::system_clock::time_point now) {
+    std::chrono::system_clock::time_point now, std::vector<std::string>* gone) {
   if (ev.kind == KvEvent::Kind::ADD) {
     auto& entry = shard.entries.try_emplace(ev.key, now).first->second;
     auto [loc, inserted] = FindOrInsertLocation(entry.locations, node_id, ev.tier, ev.logical_tier);
@@ -131,12 +131,16 @@ size_t InMemoryMasterMetadataStore::ApplyAddOrRemoveLocked(
       if (rev_it->second.empty()) shard.node_to_keys.erase(rev_it);
     }
   }
-  if (locs.empty()) shard.entries.erase(it);
+  if (locs.empty()) {
+    if (gone != nullptr) gone->push_back(ev.key);
+    shard.entries.erase(it);
+  }
   return 1;
 }
 
 void InMemoryMasterMetadataStore::RemoveNodeLocationsLocked(
-    Shard& shard, const std::string& node_id, const std::unordered_set<std::string>& retained) {
+    Shard& shard, const std::string& node_id, const std::unordered_set<std::string>& retained,
+    std::vector<std::string>* gone) {
   auto rev_it = shard.node_to_keys.find(node_id);
   if (rev_it == shard.node_to_keys.end()) return;
   auto keys = std::move(rev_it->second);
@@ -148,7 +152,10 @@ void InMemoryMasterMetadataStore::RemoveNodeLocationsLocked(
     locs.erase(std::remove_if(locs.begin(), locs.end(),
                               [&](const Location& l) { return l.node_id == node_id; }),
                locs.end());
-    if (locs.empty() && !retained.count(key)) shard.entries.erase(eit);
+    if (locs.empty() && !retained.count(key)) {
+      if (gone != nullptr) gone->push_back(key);
+      shard.entries.erase(eit);
+    }
   }
 }
 
@@ -169,6 +176,8 @@ size_t InMemoryMasterMetadataStore::ApplyEventsToShards(const std::string& node_
   std::sort(shard_order.begin(), shard_order.end());
 
   size_t mutated = 0;
+  std::vector<std::string> gone;
+  std::vector<std::string>* const note_gone = NotesBlocksGone() ? &gone : nullptr;
   for (size_t run_begin = 0; run_begin < shard_order.size();) {
     const size_t si = shard_order[run_begin].first;
     auto& sh = shard_at(si);
@@ -176,10 +185,12 @@ size_t InMemoryMasterMetadataStore::ApplyEventsToShards(const std::string& node_
     size_t run_end = run_begin;
     for (; run_end < shard_order.size() && shard_order[run_end].first == si; ++run_end) {
       const KvEvent& ev = events[shard_order[run_end].second];
-      mutated += ApplyAddOrRemoveLocked(sh, node_id, ev, now);
+      mutated += ApplyAddOrRemoveLocked(sh, node_id, ev, now, note_gone);
     }
     run_begin = run_end;
   }
+  // Every shard lock is released: the observer may take locks of its own.
+  if (!gone.empty()) blocks_gone_(std::move(gone));
   return mutated;
 }
 
@@ -198,6 +209,8 @@ void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
   // NOT a global snapshot: full_sync is atomic within each shard (a single key
   // never tears), but a concurrent reader may observe some shards replaced and
   // others not — see the atomicity contract in master_metadata_store.h.
+  std::vector<std::string> gone;
+  std::vector<std::string>* const note_gone = NotesBlocksGone() ? &gone : nullptr;
   for (size_t si = 0; si < num_shards_; ++si) {
     std::unordered_set<std::string> next_keys;
     for (const KvEvent* ev : adds_by_shard[si]) next_keys.insert(ev->key);
@@ -205,7 +218,7 @@ void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
     auto& sh = shard_at(si);
     std::unique_lock lock(sh.mutex);
     // Keep leases and recency even when this node owns the only copy of a retained key.
-    RemoveNodeLocationsLocked(sh, node_id, next_keys);
+    RemoveNodeLocationsLocked(sh, node_id, next_keys, note_gone);
     for (const KvEvent* ev : adds_by_shard[si]) {
       auto& entry = sh.entries.try_emplace(ev->key, now).first->second;
       FindOrInsertLocation(entry.locations, node_id, ev->tier, ev->logical_tier).first->size =
@@ -213,16 +226,20 @@ void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
     }
     if (!next_keys.empty()) sh.node_to_keys.emplace(node_id, std::move(next_keys));
   }
+  if (!gone.empty()) blocks_gone_(std::move(gone));
 }
 
 void InMemoryMasterMetadataStore::RemoveBlocksByNodeInShards(const std::string& node_id) {
   // O(N_node_in_shard) per shard via the reverse index (not a full scan).
   // UnregisterClient/ExpireStaleClients hit this per dead node.
+  std::vector<std::string> gone;
+  std::vector<std::string>* const note_gone = NotesBlocksGone() ? &gone : nullptr;
   for (size_t si = 0; si < num_shards_; ++si) {
     auto& sh = shard_at(si);
     std::unique_lock lock(sh.mutex);
-    RemoveNodeLocationsLocked(sh, node_id);
+    RemoveNodeLocationsLocked(sh, node_id, {}, note_gone);
   }
+  if (!gone.empty()) blocks_gone_(std::move(gone));
 }
 
 // =====================================================================
