@@ -104,21 +104,15 @@ _EARLY_ROWS = 512
 _HEAD_ROWS = (32,) * 16
 #: fixed-cost bit 256: the largest call whose prepare runs in the comm block alone (one token a thread)
 _SOLO_MAX = 64
-#: sort tiles per stage2 return put
-_CHUNK_TILES = 16
-#: with fp8 rows by (ranks, experts a rank, hidden, inter, topk): (sort tiles a completion unit, up to tokens[,
-#: (head, group, tail)]): the first ``head`` and last ``tail`` units of a peer's run go one a put, the rest ``group``
-#: units a put (small first and last puts: the first starts sooner, the last lands sooner after GEMM2)
-_CHUNK_TILES_FP8 = {
-    (4, 96, 5120, 2304, 6): (4, 2048),  # V4.1 Flash EP4
-    (4, 96, 7168, 3072, 6): (4, 2048),  # V4 Pro EP4
-    (8, 48, 5120, 2304, 6): (8, 4096),  # V4.1 Flash EP8
-    (8, 48, 7168, 3072, 6): (4, 1024, (1, 4, 4)),  # V4 Pro EP8
+#: return: sort tiles a completion counter covers; rows of every packet (fp8, bf16 rows: about 20 KB, where a copy
+#: engine reaches the link's rate)
+_RET_CHUNK = 2
+_RET_PKT = (4, 2)
+#: calls of at least these many tokens a rank send the return over both SDMA engines of a peer link, by (bf16 rows, ranks,
+#: experts a rank, hidden, inter, topk); elsewhere the even one alone (on 8 ranks a second engine slows GEMM2 down)
+_RET_DUAL_FROM: dict[tuple, int] = {
+    (False, 4, 96, 5120, 2304, 6): 8192,  # V4.1 Flash EP4
 }
-#: one return put a completion unit
-_CHUNK_GRP = (0, 1, 0)
-#: with bf16 rows (twice the bytes a tile)
-_CHUNK_TILES_B16 = 4
 #: the compact receive capacity's padding unit (aiter's ``capacity_tile_m``)
 _UNIT = 128
 #: GEMM1's columns per tile (``_G1_TN``: narrower in the smallest calls)
@@ -205,12 +199,6 @@ def _pad_skip_for(tokens: int) -> bool:
     only up to 2048 tokens per rank, where many 256-row tiles are mostly padding.
     """
     return tokens <= 2048
-
-
-def _inv_pipe_for(tokens: int) -> bool:
-    """Whether GEMM2's comm waves push the peers' inv entries between the return puts (above 4096
-    tokens per rank, where the return transfer bounds the call)."""
-    return tokens > 4096
 
 
 #: GEMM2's default item: (block_m, block_n, epi_lr, half_k)
@@ -477,9 +465,10 @@ class MegaMoeOp:
     nothing recovers the communicator: treat an exception from a call as fatal for the
     communicator. There is no peer-wait timeout.
 
-    SDMA queues: the op creates two device communicators that ask for one SDMA queue per peer.
-    A communicator's queue count is fixed by the first device communicator that asks for queues,
-    so an op that needs more queues on the same communicator must be created first.
+    SDMA queues: the op creates two device communicators that ask for two SDMA queues per peer, one on each
+    engine of the peer's link. Large calls on some layouts (``_RET_DUAL_FROM``) return rows over both; with one
+    queue, or both on one engine (a driver that needs ``MORI_SDMA_ALIGN_DEVICE_DOORBELL=1``), they use one. A
+    communicator's queue count is fixed by the first device communicator that asks for queues.
     """
 
     # fmt: off
@@ -556,7 +545,6 @@ class MegaMoeOp:
         self._g1_early, self._g1_early_min = -e_k, e_min
         self._comb_ldf = 0  # set where the combine is built
         self._g2 = _g2_default(inter)
-        self._g2_ct = _CHUNK_TILES_B16 if self._b16 else _CHUNK_TILES  # sort tiles per return put
 
         world, rank = comm.nranks, comm.rank
         if not 2 <= world <= 8:
@@ -575,7 +563,7 @@ class MegaMoeOp:
         self._g1_top = _G1_SPAN_TOP.get(lk)
         self._rule = _RULE_DEFAULT.get((self._b16, world, epr, hidden, inter, topk), 0)
         self._lay1_max = _LAY1_MAX
-        self._ct8 = (0, 0) if self._b16 else _CHUNK_TILES_FP8.get((world, epr, hidden, inter, topk), (0, 0))
+        self._ret_dual_from = _RET_DUAL_FROM.get((self._b16, world, epr, hidden, inter, topk), 1 << 30)
         self._g2_lay1 = True  # whether a call with the rule's 128 x 512 items may build its layout in one workgroup
         self._g2_spans = ((0, 1 << 30),)  # the token ranges of the calls with self._g2's items
         # fp8 rows: GEMM1 tiles published at once (with epi_t0) in calls of these tokens
@@ -691,8 +679,11 @@ class MegaMoeOp:
             reqs.gda_connection_type = GDA_CONNECTION_NONE
             reqs.gda_signal_count = 0
             reqs.gda_counter_count = 0
-            reqs.sdma_queue_count = 1
+            reqs.sdma_queue_count = 2
             self.dev_comm = comm.create_dev_comm(reqs)
+            # a second queue helps only on the link's other engine
+            if self.dev_comm.sdma_num_queue < 2 or not self.dev_comm.sdma_paired_engines:
+                self._ret_dual_from = 1 << 30
             for dc in (self.prep.dev_comm, self.dev_comm):
                 if dc.sdma_num_queue < 1:
                     raise RuntimeError(
@@ -919,20 +910,20 @@ class MegaMoeOp:
 
     def _key(self, tokens: int, mt: int | None = None) -> tuple:
         """The build a big-path call of ``tokens`` (``mt``: ``max_tokens`` as passed) uses: (rows per GEMM1 M tile,
-        ``inv_pipe``, ``pad_skip``, ``no_plan``, ``eager``, ``solo``, ``lay1``, ``cact``, the g1small choices, the
-        GEMM2 item, the early workgroups, the sixteenths of GEMM1 they run first, the sort tiles a return put, the
+        ``pad_skip``, ``no_plan``, ``eager``, ``solo``, ``lay1``, ``cact``, the g1small choices, the
+        GEMM2 item, the early workgroups, the sixteenths of GEMM1 they run first, the return over both engines, the
         loads-first combine, GEMM1 tiles published at once with ``epi_t0``, GEMM1 fold tiles)."""
         solo = bool(self._fx & 256) and tokens <= _SOLO_MAX
         eager = bool(self._fx & 128) and tokens <= _CHUNK_ROWS
         te = max(tokens, mt or 0) if self._g1_mt else tokens
         early, efrac = self._early_for(tokens, te, self._sort_block_m(tokens) == 128 and not eager)
         return (
-            self._sort_block_m(tokens), _inv_pipe_for(tokens), _pad_skip_for(tokens),
+            self._sort_block_m(tokens), _pad_skip_for(tokens),
             self._no_plan_for(tokens) or solo, eager, solo,
             0 < self._lay1_max and tokens <= self._lay1_max  # per call, by this rank's T
             and (self._g2_lay1 or self._g2_for(tokens) == _G2_DEFAULT),
             self._comb_act_for(tokens), self._small_for(tokens), self._g2_for(tokens),
-            early, efrac, self._ct_for(tokens), self._ldf_for(tokens),
+            early, efrac, tokens >= self._ret_dual_from, self._ldf_for(tokens),
             not eager and self._pub[0] <= tokens <= self._pub[1],
             not eager and self._sort_block_m(tokens) == 128 and not self._small_for(tokens)[2]
             and self._fold[0] <= tokens <= self._fold[1],
@@ -952,12 +943,6 @@ class MegaMoeOp:
                 break
         return (self._g1_early if te >= self._g1_early_min else 0), 0
 
-    def _ct_for(self, tokens: int) -> tuple:
-        """(sort tiles a completion unit, (head, group, tail) units a put) for a call of ``tokens`` (fp8 rows:
-        ``_CHUNK_TILES_FP8``)."""
-        ct, top, *grp = self._ct8
-        return (ct, tuple(grp[0]) if grp else _CHUNK_GRP) if ct and tokens <= top else (self._g2_ct, _CHUNK_GRP)
-
     def _ldf_for(self, tokens: int) -> bool:
         """Per call: ``_LDF_CALL``'s combine up to its tokens, where every block's inv slots fit its registers."""
         return (
@@ -968,12 +953,12 @@ class MegaMoeOp:
         )
 
     def _build(self, key: tuple, x, ids, wts, w) -> _Build:
-        sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, ct, ldc, pub, fold = key
+        sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold = key
         g2bm, g2bn, g2lr, g2hk = g2
         if g2 != _G2_DEFAULT and (g2bm == sbm or g2hk):
             # a row tile of one sort tile has no padding half to skip; with half_k the half item skips it
             pad_skip = False
-        key = (sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, ct, ldc, pub, fold)
+        key = (sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold)
         b = self._builds.get(key)
         if b is not None:
             return b
@@ -1001,9 +986,10 @@ class MegaMoeOp:
         g2k = _gemm2.compile_gemm2_8wave_sdma(
             K=self.inter, N=self.hidden, experts=self.epr, topk=self.topk, npes=self.world_size,
             max_tok=self.max_tok, recv_cap=self.world_size * self.max_tok, SBM=sbm, rank=self.rank,
-            layout=self.layout, chunk_tiles=ct[0], chunk_grp=ct[1], grid_ctas=self.num_cu,
+            layout=self.layout, chunk_tiles=_RET_CHUNK, ret_pkt_rows=_RET_PKT[int(self._b16)],
+            ret_dual=dual, grid_ctas=self.num_cu,
             comb_bytes=self.comb_bytes, plan_free=True, total_segments=self.total_segments,
-            inv_pipe=inv_pipe, pad_skip=pad_skip, a_skip=True, l2_state=self.l2_state.data_ptr(),
+            pad_skip=pad_skip, a_skip=True, l2_state=self.l2_state.data_ptr(),
             l2_bmx=self.l2_bmx, w2_cm=small[1],
             **({} if g2 == _G2_DEFAULT else dict(block_m=g2bm, block_n=g2bn, epi_lr=g2lr, half_k=g2hk)),
             **(dict(b16_rows=True) if self._b16 else {}),
@@ -1022,8 +1008,7 @@ class MegaMoeOp:
             + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}")
             + (f"_ew{early}" if early else "") + (f"f{efrac}" if efrac else "") + ("_rcp" if self.act == "silu" else "")
             + ("_cb16" if self._b16 else "")
-            + (f"_ct{ct[0]}" if ct[0] != _CHUNK_TILES else "")
-            + ("" if ct[1] == _CHUNK_GRP else "_cg" + "x".join(map(str, ct[1]))) + ("_cl" if ldc else "") + self._disp_tag,
+            + ("_r2" if dual else "") + ("_cl" if ldc else "") + self._disp_tag,
             shared=self._shp,
         )
         b = self._builds[key] = _Build(launch, kw)
@@ -1136,13 +1121,13 @@ class MegaMoeOp:
         if self.shared_inter and not self._sh_big:
             raise ValueError("shared_inter: the shared expert runs on the small path only (max_tokens > m_max?)")
         key = self._key(tokens, max_tokens)
-        self.prep.no_plan = key[3]  # read by the GEMM1 build / arguments below
+        self.prep.no_plan = key[2]  # read by the GEMM1 build / arguments below
         b = self._build(key, x, topk_ids, topk_weights, w)
         _, args1 = self._gemm1_args(x, topk_ids, topk_weights, w, b.g1_kwargs)
         out_ptr = self.out.data_ptr() if out is None else out.data_ptr()
         args2 = [
             self.tables.out.view(torch.uint8).view(-1), w.w2.view(-1), self.tables.out_scale,
-            w.w2_scale.view(-1), fx.Int64(self.p2p_comb.data_ptr()), fx.Int64(self._tabs[key[7]].data_ptr()),
+            w.w2_scale.view(-1), fx.Int64(self.p2p_comb.data_ptr()), fx.Int64(self._tabs[key[6]].data_ptr()),
         ]
         # the shared expert's weights (0: a routed-only op, or this rank's rows hold shared_dense)
         sw = w.shared if self._sh_big and not sh_off else None

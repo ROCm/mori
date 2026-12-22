@@ -2508,7 +2508,7 @@ class Stage1SdmaPrepare:
         reqs.gda_connection_type = GDA_CONNECTION_NONE
         reqs.gda_signal_count = 0
         reqs.gda_counter_count = 0
-        reqs.sdma_queue_count = 1
+        reqs.sdma_queue_count = 2  # the return's (op._RET_DUAL_FROM); this communicator's first request fixes it
         self.dev_comm = comm.create_dev_comm(reqs)
 
         i32 = dict(dtype=torch.int32, device=dev)

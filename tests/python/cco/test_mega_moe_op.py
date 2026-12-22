@@ -20,7 +20,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 """``MegaMoeOp`` on 8 ranks (and 4 and 2), against a torch reference (``mega_moe_op_worker.py``):
-several token counts on one instance (up to 8192, ``inv_pipe``), ``warmup()``, a graph
+several token counts on one instance (up to 8192), ``warmup()``, a graph
 captured at a new token count into an ``out`` allocated in the capture and replayed with fresh
 inputs, back-to-back calls with a late rank and a different token count per rank, every
 route on one rank's experts, ``-1`` ids, a rank with no tokens, the P2P fallback, two
@@ -155,9 +155,9 @@ def test_fp8_combine_rows():
 
 
 @requires_world
-def test_large_calls_with_inv_pipe():
-    """``m_max=8192``: ``warmup()`` (every build, ``inv_pipe`` included, with nothing routed), then
-    8192 and 5000 tokens per rank (the ``inv_pipe`` build)."""
+def test_large_calls():
+    """``m_max=8192``: ``warmup()`` (every build, with nothing routed), then
+    8192 and 5000 tokens per rank."""
     recs = _run_cases("--case", "big")
     bad = [(i, r["checks"]) for i, r in enumerate(recs["big"]) if not r["ok"]]
     assert not bad, bad

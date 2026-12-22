@@ -578,7 +578,7 @@ def case_p2p(comm, model, world, m_max):
 
 
 def case_big(op, model, world):
-    """Above 4096 tokens per rank (``inv_pipe``) and a count that is not a power of two."""
+    """Above 4096 tokens per rank and a count that is not a power of two."""
     checks, ok = [], True
     for i, m in enumerate((8192, 5000)):
         x, ids, wts = model.inputs(model.rank, m, salt=600 + i)
@@ -949,7 +949,7 @@ def main():
                 elif small:
                     results.append(("path", {"ok": True, "cap": cap}))
                 if args.case == "big":
-                    # warmup() includes the inv_pipe build, with nothing routed
+                    # warmup() runs every build with nothing routed
                     op.warmup()
                     results.append(("big", case_big(op, model, world)))
                 elif args.case == "small" and small:

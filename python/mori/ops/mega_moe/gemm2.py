@@ -97,7 +97,6 @@ from ._vendor.mxfp4_gemm_common import (
     lds_typed_ptr,
     lds_vec_load,
 )
-from ._vendor.tensor_shim import ptr_buf_tensor
 from ._vendor.dispatch import (
     _wave_inclusive_scan_i32,
     _wave_reduce_max_i32,
@@ -110,9 +109,9 @@ from .stage2 import (
     INV_P2P,
     OUT_ROW_P2P,
     PUSH_U,
+    RET_PKT_ROWS,
+    RET_QUEUES,
     publish_flag,
-    sdma_put_run,
-    sdma_signal_peer,
     sdma_wait_consumed,
 )
 
@@ -123,7 +122,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 13
+G2_VER = 14
 #: trace stamps per workgroup (int64) and items stamped per workgroup; item k's epilogue steps at
 #: [G2_TR_EPI + 8 k + j] (j: entry, row descriptors + S guard, quant 0, stores 0, quant 1, stores 1,
 #: vmcnt(0) + barrier, atomics)
@@ -956,19 +955,18 @@ def compile_gemm2_8wave_sdma(
     layout,
     chunk_tiles: int,
     grid_ctas: int,
-    chunk_grp: tuple = (0, 1, 0),
+    ret_pkt_rows: int = RET_PKT_ROWS,
+    ret_dual: bool = False,
     comb_bytes: int,
     waves_per_eu: int = 2,
     plan_free: bool = False,
     total_segments: int = 0,
-    inv_pipe: bool = False,
     trace_addr: int = 0,
     l2_state: int = 0,
     l2_bmx: int = 0,
     l2_nowait: bool = False,
     land_addr: int = 0,
     hold_us: int = 0,
-    hold_comm_us: int = 0,
     hold_last: bool = False,
     pad_skip: bool = False,
     a_skip: bool = False,
@@ -990,8 +988,8 @@ def compile_gemm2_8wave_sdma(
     padding entry of the sorted source map (plan-free builds, any sort grid). Bit-identical output.
 
     ``layout``: the ``mega_moe_gemm2_with_sdma.ArenaLayout`` of the cco window; ``chunk_tiles``: sort
-    tiles per completion counter (a unit); ``chunk_grp`` = (head, group, tail): the first ``head`` and the last
-    ``tail`` units of a call ship one each, the units between ``group`` to a put; ``grid_ctas``: one per CU,
+    tiles per completion counter (a chunk); ``ret_pkt_rows``: rows of every return packet; ``ret_dual``: packets
+    alternate over the peer link's two SDMA engines instead of using the even one; ``grid_ctas``: one per CU,
     workgroup 0 being the comm workgroup; ``comb_bytes``: size of a rank's ``comb_inp`` (rows past the end of ``S``).
 
     ``plan_free``: no plan kernel runs before this one. Every workgroup builds the section table
@@ -1001,11 +999,6 @@ def compile_gemm2_8wave_sdma(
     count and the cdone reset. The plan's outputs are not read, so their argument slots carry
     the plan-free inputs: ``out_row`` = bigcnt, ``tile_base`` = fanout_pair_config, ``cursor`` =
     stage1 epoch parity, ``idx_send`` = int32 counters [overflow rows, layout mismatches].
-
-    ``inv_pipe`` (plan-free only): when a peer's comm wave pushes its inv entries. ``False``: all of
-    them before the first put. ``True``: chunk c+1's entries after chunk c's put, chunk 0's before
-    the first chunk is ready. Either way every entry is complete before the signal-carrying put (and
-    before the flag), and none is written before the peer has consumed the last call.
 
     ``a_skip``: a lane whose A row of the tile is padding (past the tile's valid rows) loads from
     past the end of A's buffer, which reads no memory, so an expert's last 256-row tile fetches its
@@ -1036,8 +1029,9 @@ def compile_gemm2_8wave_sdma(
         assert npes >= 2, "plan_free needs a peer"
         assert experts <= 128, "the section table holds two experts per lane"
         assert TS == TE + npes, f"bigcnt rows hold {TS} segments, expected {TE + npes}"
-    inv_pipe = bool(inv_pipe)
-    assert plan_free or not inv_pipe, "inv_pipe needs plan_free"
+    assert plan_free, "the comm workgroup needs plan_free"
+    RP, RDUAL = int(ret_pkt_rows), int(bool(ret_dual))
+    assert 1 <= RP <= RET_PKT_ROWS
     PF_REC = 0
     PF_PE = experts * npes * PF_REC_W
     PF_MISC = PF_PE + npes * PF_PE_W
@@ -1118,11 +1112,8 @@ def compile_gemm2_8wave_sdma(
         raise ValueError("half_k=3: plan-free builds only")
     # trace builds: the comm WG's chunk records (block 0's stamps, ``G2_TR_CHUNK``) and, with ``land_addr``, the
     # landing time of every R row this rank receives (one int64 per row, polled by the comm WG's spare wave).
-    # ``hold_us`` / ``hold_comm_us`` (delay-injection control): WG 1's second item, or every comm wave's last put,
-    # held that long.
-    LAND_ADDR, HOLD_US, HOLD_COMM_US = int(land_addr), int(hold_us), int(hold_comm_us)
-    CGRP = tuple(int(x) for x in chunk_grp)
-    assert len(CGRP) == 3 and CGRP[0] >= 0 and CGRP[1] >= 1 and CGRP[2] >= 0
+    # ``hold_us`` (delay-injection control): WG 1's second item held that long.
+    LAND_ADDR, HOLD_US = int(land_addr), int(hold_us)
     # the landing poller samples one row per LAND_NB (its last), LAND_K blocks per lane (a 64-bit seen mask)
     LAND_NB = G2_LAND_NB
     LAND_K = min(63, max(1, -(-int(layout.recv_rows) // (LAND_NB * 64))))
@@ -1140,15 +1131,15 @@ def compile_gemm2_8wave_sdma(
     kname = (
         f"mega_moe_gemm2_n{N}_k{K}_e{experts}_t{topk}_p{npes}_m{max_tok}_s{SBM}"
         f"_s{layout.send_rows}r{layout.recv_rows}_ct{chunk_tiles}_g{grid_ctas}_v{G2_VER}_r{rank}"
-        f"{'_pf' if plan_free else ''}{'_ip' if inv_pipe else ''}"
+        f"{'_pf' if plan_free else ''}"
         f"{'_tr' if trace_addr else ''}{'_l2' if l2_state else ''}{'nw' if l2_nowait else ''}"
-        f"{'_la' if land_addr else ''}{f'_h{hold_us}' if hold_us else ''}{f'_hc{hold_comm_us}' if hold_comm_us else ''}"
+        f"{'_la' if land_addr else ''}{f'_h{hold_us}' if hold_us else ''}"
         f"{'_hl' if HOLD_LAST else ''}{'_ps' if PAD_SKIP else ''}{'_as' if A_SKIP else ''}"
         f"{f'_w2c{W2_CM}' if W2_CM else ''}"
         f"{'' if (BLOCK_M, BLOCK_N) == (256, 256) else f'_sh{BLOCK_M}x{BLOCK_N}v{G2_SHAPE_VER}'}"
         f"{f'_elr{G2_EPI_LR}' if G2_EPI_LR else ''}{f'_hk{G2_HK}' if G2_HK else ''}"
         f"{'_cb16' if B16 else ''}{'' if WA or B16 else '_nwa'}"
-        f"{'' if CGRP == (0, 1, 0) else '_cg' + 'x'.join(map(str, CGRP))}"
+        f"_rp{RP}{'d' if RDUAL else ''}"
     )
 
     @fx.struct
@@ -2644,121 +2635,6 @@ def compile_gemm2_8wave_sdma(
                         fx.Int64(n_valid),
                     )
 
-        def comm_role():
-            """One wave per peer: fill the peer's ``inv`` for the rows I send it, put
-            each finished chunk of my run for it, then signal it."""
-            lane = fx.thread_idx.x % fx.Int32(64)
-            peer = fx.Int32(rocdl.readfirstlane(T.i32, fx.thread_idx.x // fx.Int32(64)))
-            is_lane0 = lane == fx.Int32(0)
-            queue = fx.Int32(0)  # one SDMA channel per peer
-            lay = layout
-            if (peer < fx.Int32(npes)) & (peer != fx.Int32(rank)):
-                w = cco.Window(win)
-                sdma = cco.DevComm(dev_comm).sdma()
-                rsrc_counter = create_buffer_resource_from_addr(
-                    fx.Int64(w.lsa_ptr(rank, lay.off_counter))
-                )
-                # Read-only here: the combine advances it after the call.
-                phase = fx.Int32(
-                    buffer_load(rsrc_counter, 0, vec_width=1, dtype=T.i32)
-                ) + fx.Int32(1)
-                tile_base_buf = ptr_buf_tensor(tile_base, fx.Int32)
-                idx_buf = ptr_buf_tensor(idx_send, fx.Int32)
-                # Do not overwrite the peer's landing rows or inv before it has read the last call's.
-                if is_lane0:
-                    sdma_wait_consumed(w, peer, phase, layout=lay, rank=rank)
-                # inv entries go out while the GEMM computes its first chunk; they must be
-                # visible before any put or signal of mine, hence the vmcnt wait.
-                # The plan's exact offsets: rows in my run for peer, the run's base in S,
-                # and where it lands in peer's R.
-                cursor_buf = ptr_buf_tensor(cursor, fx.Int32)
-                cnt = cursor_buf[peer]
-                run0 = fx.Int32(
-                    rocdl.readfirstlane(T.i32, cursor_buf[fx.Int32(npes) + peer])
-                )
-                land_run0 = fx.Int32(
-                    rocdl.readfirstlane(T.i32, cursor_buf[fx.Int32(2 * npes) + peer])
-                )
-                inv_peer = fx.Int64(w.lsa_ptr(peer, lay.off_inv))
-                land0 = fx.Int32(lay.send_rows) + land_run0
-                for base in range(fx.Int32(0), cnt, fx.Int32(64 * PUSH_U)):
-                    ok, js, slots = [], [], []
-                    for u in range_constexpr(PUSH_U):
-                        j = base + fx.Int32(u * 64) + lane
-                        in_run = j < cnt
-                        ok.append(in_run)
-                        js.append(j)
-                        slots.append(idx_buf[run0 + in_run.select(j, fx.Int32(0))])
-                    for u in range_constexpr(PUSH_U):
-                        if ok[u]:
-                            comm_ops.store_i32_global_system_monotonic(
-                                inv_peer + fx.Int64(slots[u]) * fx.Int64(4),
-                                land0 + js[u],
-                            )
-                rocdl.s_waitcnt(vmcnt=0)
-
-                total_tiles = (
-                    global_typed_ptr(num_valid, T.i32)[0] + fx.Int32(SBM - 1)
-                ) // fx.Int32(SBM)
-                n_chunks = (total_tiles + fx.Int32(chunk_tiles - 1)) // fx.Int32(
-                    chunk_tiles
-                )
-                last = n_chunks - fx.Int32(1)
-                for c in range(fx.Int32(0), n_chunks, fx.Int32(1)):
-                    ci = fx.Int32(c)
-                    t0 = ci * fx.Int32(chunk_tiles)
-                    t1 = t0 + fx.Int32(chunk_tiles)
-                    t1 = (t1 < total_tiles).select(t1, total_tiles)
-                    # Every (sort tile, N-block) of this chunk has stored.
-                    if is_lane0:
-                        comm_ops.spin_until_ge_i32_agent(
-                            fx.Int64(cdone) + fx.Int64(ci) * fx.Int64(CDONE_STRIDE * 4),
-                            (t1 - t0) * n_blocks,
-                        )
-                    comm_ops.fence_agent_acquire()
-                    lo = tile_base_buf[t0 * fx.Int32(npes) + peer]
-                    hi = tile_base_buf[t1 * fx.Int32(npes) + peer]
-                    if (hi > lo) & is_lane0:
-                        # The last chunk's put carries the completion signal.
-                        if ci == last:
-                            sdma_put_run(
-                                sdma,
-                                win,
-                                peer,
-                                queue,
-                                layout=lay,
-                                send_base=run0,
-                                land_off=land_run0,
-                                lo=lo,
-                                hi=hi,
-                                cco=cco,
-                                remote_signal=True,
-                            )
-                        else:
-                            sdma_put_run(
-                                sdma,
-                                win,
-                                peer,
-                                queue,
-                                layout=lay,
-                                send_base=run0,
-                                land_off=land_run0,
-                                lo=lo,
-                                hi=hi,
-                                cco=cco,
-                            )
-                if is_lane0:
-                    t_last = last * fx.Int32(chunk_tiles)
-                    t_last = (t_last > fx.Int32(0)).select(t_last, fx.Int32(0))
-                    lo_l = tile_base_buf[t_last * fx.Int32(npes) + peer]
-                    hi_l = tile_base_buf[total_tiles * fx.Int32(npes) + peer]
-                    # A peer whose last chunk was empty (or with no chunks) still needs the signal.
-                    if (n_chunks <= fx.Int32(0)) | (hi_l <= lo_l):
-                        sdma_signal_peer(
-                            sdma, win, peer, queue, layout=lay, rank=rank, cco=cco
-                        )
-                    publish_flag(w, peer, phase, layout=lay, rank=rank)
-
         def pf_land_off(p, lane, par):
             """Rows the ranks below me other than ``p`` send ``p`` (where my run lands in its R),
             as the plan's offsets: lane = expert, dst-major loads, one wave sum."""
@@ -2890,7 +2766,6 @@ def compile_gemm2_8wave_sdma(
             lane = tid % fx.Int32(64)
             wave = fx.Int32(rocdl.readfirstlane(T.i32, tid // fx.Int32(64)))
             is_lane0 = lane == fx.Int32(0)
-            queue = fx.Int32(0)  # one SDMA channel per peer
             lay = layout
             tab_lds = lds_addr(lds.E_tab)
             ld = (pf_issue2 if WIDE else pf_issue)()
@@ -2904,36 +2779,8 @@ def compile_gemm2_8wave_sdma(
             total_tiles = (
                 global_typed_ptr(num_valid, T.i32)[0] + fx.Int32(SBM - 1)
             ) // fx.Int32(SBM)
-            # completion counters: one per unit of ``chunk_tiles`` sort tiles
+            # completion counters: one per chunk of ``chunk_tiles`` sort tiles
             n_units = (total_tiles + fx.Int32(chunk_tiles - 1)) // fx.Int32(chunk_tiles)
-            # puts: ``head`` single units, then groups of ``grp`` units, then ``tail`` single units
-            CH, CG, CTL = CGRP
-            h_u = (n_units < fx.Int32(CH)).select(n_units, fx.Int32(CH))
-            t_u = ((n_units - h_u) < fx.Int32(CTL)).select(n_units - h_u, fx.Int32(CTL))
-            m_u = n_units - h_u - t_u
-            n_mid = (m_u + fx.Int32(CG - 1)) // fx.Int32(CG)
-            n_chunks = n_units if const_expr(CGRP == (0, 1, 0)) else h_u + n_mid + t_u
-
-            def unit_bounds(c):
-                k = c - h_u
-                j = c - h_u - n_mid
-                u0 = (c < h_u).select(
-                    c, (k < n_mid).select(h_u + k * fx.Int32(CG), h_u + m_u + j)
-                )
-                u1m = h_u + (k + fx.Int32(1)) * fx.Int32(CG)
-                u1m = (u1m < h_u + m_u).select(u1m, h_u + m_u)
-                u1 = ((c >= h_u) & (k < n_mid)).select(u1m, u0 + fx.Int32(1))
-                return u0, u1
-
-            def tile_bounds(c):
-                if const_expr(CGRP == (0, 1, 0)):
-                    u0, u1 = c, c + fx.Int32(1)
-                else:
-                    u0, u1 = unit_bounds(c)
-                t1 = u1 * fx.Int32(chunk_tiles)
-                return u0 * fx.Int32(chunk_tiles), (t1 < total_tiles).select(
-                    t1, total_tiles
-                )
 
             # Rows past the end of S go through the P2P fallback; count them as the plan did.
             if tid == fx.Int32(0):
@@ -2998,141 +2845,138 @@ def compile_gemm2_8wave_sdma(
                     # Do not overwrite the peer's landing rows or inv before it has read the last call's.
                     if is_lane0:
                         sdma_wait_consumed(w, p, phase, layout=lay, rank=rank)
-                    if const_expr(not inv_pipe):
-                        # inv entries go out while the GEMM computes its first chunk; they must be
-                        # visible before any put or signal of mine, hence the vmcnt wait.
-                        pf_push(
-                            p,
-                            fx.Int32(0),
-                            cnt_p,
-                            pv,
-                            st_p,
-                            fx.Int64(w.lsa_ptr(p, lay.off_inv)),
-                            fx.Int32(send_rows) + land_p,
-                            sbase_p,
+                    # Return: every copy on a queue has one size (RP rows; one row for a run shorter than that), and
+                    # nothing but copies goes on it. A pass posts the rows of the finished chunks that follow the
+                    # rows posted so far, as one same-queue group per queue; the run's remainder goes as a packet that
+                    # ends at its last row. The last group ends with a packet of the same size that carries the call
+                    # number, one per completion cell. Between passes the peer's inv entries go out; it reads them
+                    # after my flag, which follows every one of them.
+                    inv_p = fx.Int64(w.lsa_ptr(p, lay.off_inv))
+                    land0 = fx.Int32(send_rows) + land_p
+                    CELL = lay.end_cell
+                    NQ = 1 + RDUAL
+                    kp = (cnt_p >= fx.Int32(RP)).select(fx.Int32(RP), fx.Int32(1))
+                    nb_p = fx.Int64(kp) * fx.Int64(lay.row_bytes)
+                    e_src = fx.Int64(lay.off_end + RET_QUEUES * npes * CELL) + fx.Int64(
+                        p
+                    ) * fx.Int64(CELL)
+                    if lane < fx.Int32(RET_QUEUES):
+                        comm_ops.store_i32_global_system_release(
+                            fx.Int64(w.lsa_ptr(rank, 0))
+                            + e_src
+                            + fx.Int64(lane) * fx.Int64(npes * CELL)
+                            + fx.Int64(CELL - 4),
+                            phase,
                         )
-                        rocdl.s_waitcnt(vmcnt=0)
-                    else:
-                        # The entries go out between the puts instead. The peer reads them only
-                        # after my flag and my signal, and every entry is complete before both:
-                        # the vmcnt wait before the signal-carrying put (the put also waits
-                        # before its doorbell) and the flag's release.
-                        inv_p = fx.Int64(w.lsa_ptr(p, lay.off_inv))
-                        land0 = fx.Int32(send_rows) + land_p
-                        # Chunk 0's entries while the GEMM computes chunk 0.
-                        _, t1_0 = tile_bounds(fx.Int32(0))
-                        pf_push(
-                            p,
-                            fx.Int32(0),
-                            pf_tile_base(t1_0, p, total_tiles, pv),
-                            pv,
-                            st_p,
-                            inv_p,
-                            land0,
-                            sbase_p,
-                        )
-                    last = n_chunks - fx.Int32(1)
-                    for c in range(fx.Int32(0), n_chunks, fx.Int32(1)):
-                        ci = fx.Int32(c)
-                        t0, t1 = tile_bounds(ci)
-                        # The chunk's bounds come from LDS: ready before its spin ends.
-                        lo = pf_tile_base(t0, p, total_tiles, pv)
-                        hi = pf_tile_base(t1, p, total_tiles, pv)
-                        # Every (sort tile, N-block) of this chunk has stored.
-                        if is_lane0:
-                            if const_expr(CGRP == (0, 1, 0)):
-                                comm_ops.spin_until_ge_i32_agent(
+                    r_dst = fx.Int64(lay.off_r) + fx.Int64(land_p) * fx.Int64(
+                        lay.row_bytes
+                    )
+                    r_src = fx.Int64(lay.off_s) + fx.Int64(sbase_p) * fx.Int64(
+                        lay.row_bytes
+                    )
+                    pushed = fx.Int32(0)
+                    nxt = fx.Int32(0)  # chunks and rows posted so far
+                    sent = fx.Int32(0)
+                    ended = fx.Int32(0)
+                    while ended == fx.Int32(0):
+                        u = nxt + lane
+                        has = u < n_units
+                        ui = has.select(u, fx.Int32(0))
+                        t1 = (ui + fx.Int32(1)) * fx.Int32(chunk_tiles)
+                        t1 = (t1 < total_tiles).select(t1, total_tiles)
+                        got = fx.Int32(0)
+                        if (
+                            has
+                        ):  # a lane without a chunk leaves the counters GEMM2 adds to alone
+                            got = fx.Int32(
+                                comm_ops.load_i32_global_agent(
                                     fx.Int64(cdone)
-                                    + fx.Int64(ci) * fx.Int64(CDONE_STRIDE * 4),
-                                    (t1 - t0) * n_blocks,
+                                    + fx.Int64(ui) * fx.Int64(CDONE_STRIDE * 4)
                                 )
-                            else:
-                                u0, u1 = unit_bounds(ci)
-                                for u in range(u0, u1, fx.Int32(1)):
-                                    u = fx.Int32(u)
-                                    ue = (u + fx.Int32(1)) * fx.Int32(chunk_tiles)
-                                    ue = (ue < total_tiles).select(ue, total_tiles)
-                                    comm_ops.spin_until_ge_i32_agent(
-                                        fx.Int64(cdone)
-                                        + fx.Int64(u) * fx.Int64(CDONE_STRIDE * 4),
-                                        (ue - u * fx.Int32(chunk_tiles)) * n_blocks,
-                                    )
+                            )
+                        open_ = has & (
+                            got < (t1 - ui * fx.Int32(chunk_tiles)) * n_blocks
+                        )
+                        # finished chunks before the first unfinished one
+                        nr = fx.Int32(64) - fx.Int32(
+                            rocdl.readfirstlane(
+                                T.i32,
+                                _wave_reduce_max_i32(
+                                    open_.select(fx.Int32(64) - lane, fx.Int32(0)), lane
+                                ),
+                            )
+                        )
+                        rest = n_units - nxt
+                        nr = (nr < rest).select(nr, rest)
+                        last = nr == rest
+                        if (nr > fx.Int32(0)) | last:
+                            comm_ops.fence_agent_acquire()
+                            nxt = nxt + nr
+                            te = nxt * fx.Int32(chunk_tiles)
+                            te = (te < total_tiles).select(te, total_tiles)
+                            hi = fx.Int32(
+                                rocdl.readfirstlane(
+                                    T.i32, pf_tile_base(te, p, total_tiles, pv)
+                                )
+                            )
+                            full = (hi - sent) // kp
+                            part = last & (hi - sent > full * kp)
+                            n_d = full + part.select(fx.Int32(1), fx.Int32(0))
+                            n_t = n_d + last.select(fx.Int32(RET_QUEUES), fx.Int32(0))
+                            for g in range(fx.Int32(0), n_t, fx.Int32(64)):
+                                i = fx.Int32(g) + lane
+                                lo = sent + i * kp
+                                lo = (lo + kp > hi).select(hi - kp, lo)
+                                cell = i - n_d  # from 0: completion packets
+                                is_end = cell >= fx.Int32(0)
+                                c0 = is_end.select(cell, fx.Int32(0)) * fx.Int32(npes)
+                                dst = is_end.select(
+                                    fx.Int64(lay.off_end)
+                                    + fx.Int64(c0 + fx.Int32(rank + 1)) * fx.Int64(CELL)
+                                    - nb_p,
+                                    r_dst + fx.Int64(lo) * fx.Int64(lay.row_bytes),
+                                )
+                                src = is_end.select(
+                                    e_src
+                                    + fx.Int64(c0) * fx.Int64(CELL)
+                                    + fx.Int64(CELL)
+                                    - nb_p,
+                                    r_src + fx.Int64(lo) * fx.Int64(lay.row_bytes),
+                                )
+                                qx = is_end.select(cell, i) % fx.Int32(NQ)
+                                for q in range_constexpr(NQ):
+                                    if (i < n_t) & (qx == fx.Int32(q)):
+                                        sdma.put(
+                                            p,
+                                            win,
+                                            dst,
+                                            win,
+                                            src,
+                                            nb_p,
+                                            q,
+                                            coop=cco.CoopScope.THREAD,
+                                            local_signal=False,
+                                            remote_signal=False,
+                                            same_queue=True,
+                                        )
                             if const_expr(
                                 TRACE_ADDR
-                            ):  # trace: the chunk is complete (every item published)
-                                chunk_rec(p, ci, 0, ci)
-                                chunk_rec(p, ci, 1, memrealtime())
-                                chunk_rec(p, ci, 3, lo)
-                                chunk_rec(p, ci, 4, hi)
-                                chunk_rec(p, ci, 5, land_p)
-                        comm_ops.fence_agent_acquire()
-                        if const_expr(HOLD_COMM_US):
-                            if ci == last:
-                                hold(HOLD_COMM_US)
-                        if const_expr(inv_pipe):
-                            is_last = ci == last
-                            if is_last:
-                                # Every inv entry of this call is complete.
-                                rocdl.s_waitcnt(vmcnt=0)
-                        if (hi > lo) & is_lane0:
-                            # The last chunk's put carries the completion signal.
-                            if ci == last:
-                                sdma_put_run(
-                                    sdma,
-                                    win,
-                                    p,
-                                    queue,
-                                    layout=lay,
-                                    send_base=sbase_p,
-                                    land_off=land_p,
-                                    lo=lo,
-                                    hi=hi,
-                                    cco=cco,
-                                    remote_signal=True,
-                                )
+                            ):  # trace: a pass's puts are issued
+                                if is_lane0:
+                                    chunk_rec(p, nxt, 2, memrealtime())
+                            sent = last.select(hi, sent + full * kp)
+                            ended = last.select(fx.Int32(1), fx.Int32(0))
+                        else:
+                            if pushed < cnt_p:
+                                pe = pushed + fx.Int32(64 * PUSH_U)
+                                pe = (pe < cnt_p).select(pe, cnt_p)
+                                pf_push(p, pushed, pe, pv, st_p, inv_p, land0, sbase_p)
+                                pushed = pe
                             else:
-                                sdma_put_run(
-                                    sdma,
-                                    win,
-                                    p,
-                                    queue,
-                                    layout=lay,
-                                    send_base=sbase_p,
-                                    land_off=land_p,
-                                    lo=lo,
-                                    hi=hi,
-                                    cco=cco,
-                                )
-                        if const_expr(TRACE_ADDR):  # trace: the put is issued
-                            if is_lane0:
-                                chunk_rec(p, ci, 2, memrealtime())
-                        if const_expr(inv_pipe):
-                            # The next chunk's entries while the copy engine moves this one
-                            # (none after the last chunk).
-                            _, t2 = tile_bounds(ci + fx.Int32(1))
-                            pf_push(
-                                p,
-                                hi,
-                                pf_tile_base(t2, p, total_tiles, pv),
-                                pv,
-                                st_p,
-                                inv_p,
-                                land0,
-                                sbase_p,
-                            )
-                    if const_expr(inv_pipe):
-                        # Before the signal-only put below (no chunk put carried the signal).
-                        rocdl.s_waitcnt(vmcnt=0)
+                                rocdl.s_sleep(1)
+                    pf_push(p, pushed, cnt_p, pv, st_p, inv_p, land0, sbase_p)
+                    rocdl.s_waitcnt(vmcnt=0)
                     if is_lane0:
-                        t_last, _ = tile_bounds(last)
-                        t_last = (t_last > fx.Int32(0)).select(t_last, fx.Int32(0))
-                        lo_l = pf_tile_base(t_last, p, total_tiles, pv)
-                        hi_l = pf_tile_base(total_tiles, p, total_tiles, pv)
-                        # A peer whose last chunk was empty (or with no chunks) still needs the signal.
-                        if (n_chunks <= fx.Int32(0)) | (hi_l <= lo_l):
-                            sdma_signal_peer(
-                                sdma, win, p, queue, layout=lay, rank=rank, cco=cco
-                            )
                         publish_flag(w, p, phase, layout=lay, rank=rank)
                 else:
                     # My own run stays in S; the combine finds its rows through inv (what the
@@ -3321,10 +3165,7 @@ def compile_gemm2_8wave_sdma(
             ):  # trace: the comm workgroup's role entry / end, at block 0's slots
                 if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
                     _st_i64(fx.Int64(TRACE_ADDR), fx.Int32(0), memrealtime())
-            if const_expr(plan_free):
-                comm_role_pf()
-            else:
-                comm_role()
+            comm_role_pf()
             if const_expr(TRACE_ADDR):
                 if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
                     _st_i64(fx.Int64(TRACE_ADDR), fx.Int32(G2_TR_W - 1), memrealtime())

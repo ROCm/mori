@@ -96,6 +96,9 @@ CDONE_STRIDE = 32
 
 #: Rows per lane per loop trip when a comm wave pushes inv entries to a peer.
 PUSH_U = 8
+#: the return's queues a peer (0 the link's even SDMA engine, 1 its odd one) and the most rows a return packet holds
+RET_QUEUES = 2
+RET_PKT_ROWS = 4
 
 
 #: ``out_row`` of a valid row past the end of ``S``, under the P2P fallback:
@@ -149,12 +152,8 @@ class ArenaLayout:
         return self.off_r + self.recv_rows * self.row_bytes
 
     @property
-    def off_sig(self):
-        return self.off_inv + _align(self.slot_cap * 4)
-
-    @property
     def off_flags(self):
-        return self.off_sig + _align(self.npes * 4)
+        return self.off_inv + _align(self.slot_cap * 4)
 
     @property
     def off_done(self):
@@ -166,7 +165,22 @@ class ArenaLayout:
 
     @property
     def total_bytes(self):
+        return self.off_end + 2 * RET_QUEUES * self.npes * self.end_cell
+
+    @property
+    def off_end(self):
+        """The completion packets of the return: a landing cell per (queue, source), then my copy per (queue, peer). The
+        call number is a cell's last dword, so a packet of any size up to ``RET_PKT_ROWS`` rows ends on it.
+        """
         return self.off_counter + _ALIGN
+
+    @property
+    def end_cell(self):
+        return _align(RET_PKT_ROWS * self.row_bytes)
+
+    def end_word(self):
+        """(offset, stride) of the call numbers, by ``queue * npes + source``."""
+        return self.off_end + self.end_cell - 4, self.end_cell
 
     def check(self):
         # The reduce addresses S and R through one 32-bit buffer-resource offset.
@@ -180,67 +194,6 @@ def sdma_wait_consumed(w, peer, phase, *, layout, rank):
         fx.Int64(w.lsa_ptr(rank, layout.off_done)) + fx.Int64(peer) * fx.Int64(4),
         phase - fx.Int32(1),
         acquire=True,
-    )
-
-
-def sdma_put_run(
-    sdma,
-    win,
-    peer,
-    queue,
-    *,
-    layout,
-    send_base,
-    land_off,
-    lo,
-    hi,
-    cco,
-    remote_signal=False,
-):
-    """Ship rows ``[lo, hi)`` of my run for ``peer`` (``S`` row ``send_base`` on) to
-    ``peer``'s ``R`` row ``land_off`` on.
-
-    No local signal (``local_signal=False``): nothing here waits on one -- completion
-    is the peer's remote signal or ``quiet_queue`` -- so the put skips the trailing
-    ATOMIC into our own signal pool, one packet less per put.
-    ``remote_signal`` hangs the completion signal on this put instead (a run's last put;
-    :func:`sdma_signal_peer` signals a peer whose last chunk was empty).
-
-    One put for the whole run. Puts are asynchronous -- each reserves a slot,
-    writes the copy descriptor and rings the doorbell -- but a queue is a ring
-    its engine drains in order, so splitting a run across channels only buys
-    parallelism if those channels sit on different engines. KFD recommends a
-    single SDMA engine per peer link on this topology (one bit per link in
-    ``recommended_sdma_engine_id_mask``), so they do not.
-    """
-    rb = layout.row_bytes
-    sdma.put(
-        peer,
-        win,
-        fx.Int64(layout.off_r) + (fx.Int64(land_off) + fx.Int64(lo)) * fx.Int64(rb),
-        win,
-        fx.Int64(layout.off_s) + (fx.Int64(send_base) + fx.Int64(lo)) * fx.Int64(rb),
-        fx.Int64(hi - lo) * fx.Int64(rb),
-        queue,
-        coop=cco.CoopScope.THREAD,
-        local_signal=False,
-        remote_signal=remote_signal,
-    )
-
-
-def sdma_signal_peer(sdma, win, peer, queue, *, layout, rank, cco):
-    """A 4-byte put that only carries the completion signal (``remote`` mode, for a
-    peer whose last chunk was empty)."""
-    sdma.put(
-        peer,
-        win,
-        fx.Int64(layout.off_sig + rank * 4),
-        win,
-        fx.Int64(layout.off_sig + peer * 4),
-        fx.Int64(4),
-        queue,
-        coop=cco.CoopScope.THREAD,
-        remote_signal=True,
     )
 
 
@@ -332,9 +285,10 @@ def build_combine(
     chunks = (units + BLOCK - 1) // BLOCK
     row_bytes = layout.row_bytes
     SH_OUT = int(bool(shared_out))
+    END0, END_STRIDE = layout.end_word()
 
     # fmt: off
-    @flyc.kernel(name=f"mega_combine_p{npes}_s{layout.send_rows}r{layout.recv_rows}_h{hidden}_k{topk}_{quant}_{signal_mode}"
+    @flyc.kernel(name=f"mega_combine_p{npes}_s{layout.send_rows}r{layout.recv_rows}_h{hidden}_k{topk}_{quant}_{signal_mode}v2"
                  f"_f{int(p2p_fallback)}_r{rank}{'_p6s' if P6S else ''}{f'_fg{FING}' if FING else ''}{'_ap' if ACQP else ''}"
                  f"{f'_act{ACT}' if ACT else ''}{f'_ldf{LDF}' if LDF else ''}{'_sh' if SH_OUT else ''}",
                  known_block_size=[BLOCK, 1, 1])
@@ -369,14 +323,11 @@ def build_combine(
                     flags_base + fx.Int64(tid) * fx.Int64(4), phase, acquire=not ACQP
                 )
                 if const_expr(signal_mode == "remote"):
-                    # The sender did not drain its queue; its copy engine bumps
-                    # this counter once per call when the last put lands. One
-                    # signal per (src, queue) per call, so the running total is
-                    # the call number.
-                    # (the slot's low 32 bits against the i32 call number, wrap-safe)
-                    comm_ops.spin_until_signal_i32(
-                        fx.Int64(cco.DevComm(arg_dev_comm).sdma().signal_slot(tid, 0)), phase
-                    )
+                    # each queue's last packet carries the call number; the copies of a queue land in order
+                    for q_ in range_constexpr(RET_QUEUES):
+                        comm_ops.spin_until_ge_i32_system(
+                            fx.Int64(w.lsa_ptr(rank, END0))
+                            + fx.Int64(fx.Int32(tid) + fx.Int32(q_ * npes)) * fx.Int64(END_STRIDE), phase)
                     if const_expr(not ACQP):
                         comm_ops.fence_system_acquire()
         fx.barrier()

@@ -29,7 +29,7 @@ One grid (one 512-thread workgroup per CU; workgroup 0 is the comm workgroup in 
   2. the GEMM2 phase: the body of ``gemm2``'s kernel (plan-free on the layout's counts), entered by each
      workgroup as soon as its GEMM1 tiles are done: items are taken by ticket, row tiles in row order, each
      after its row tile is published (no grid barrier between the phases). Workgroup 0 pushes the inv entries and
-     puts the finished chunks back with remote signals;
+     puts the finished rows back in packets of one size;
   3. handoff B: one grid barrier (release + acquire: GEMM2's own rows and inv entries were written by other
      workgroups), then the lever-2 state is zeroed for the next call;
   4. the combine phase: example 11's combine body, its 512 blocks of 256 threads as two virtual blocks per
@@ -59,7 +59,7 @@ the combine, its wait for the peers' data is done first and stamped, and the com
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr
+from flydsl.expr import const_expr, range_constexpr
 from ._vendor.kernels_common import set_slp_vectorize_once_used
 from ._vendor.mxfp4_gemm_common import global_typed_ptr
 from ._vendor.tensor_shim import ptr_buf_tensor
@@ -68,6 +68,7 @@ from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 
 from .dispatch import BAR_GROUP, BAR_STRIDE, memrealtime, tree_barrier
+from .stage2 import RET_QUEUES
 
 #: the int64 table GEMM2 and the combine read their scalars from (``g2_tab``), in this order
 G2_TAB = (
@@ -211,7 +212,7 @@ def compile_fused(
     """``g1`` / ``g2``: ``gemm1.BUILT[...]`` / ``gemm2.BUILT[...]`` of the lever-2 phase builds;
     ``combine``: the combine's kernel function (``kernel_of(MegaMoeOp._combine)``); ``l2`` = dict(state=,
     words=): the lever-2 state (``lever2``), zeroed after handoff B. ``land`` = dict(off_flags=, off_counter=,
-    npes=, rank=) of the combine's window layout (remote signals): the trace build's landing stamps.
+    end_word=, npes=, rank=) of the combine's window layout: the trace build's landing stamps.
     ``shared``: ``shared_big.make_shared_phase``'s phase (the shared expert, after the GEMM2 phase, into the call's
     output; ``sh_w1`` .. ``sh_s2``: the call's shared weights, 0 without), or None.
     """
@@ -226,6 +227,7 @@ def compile_fused(
     assert not (S1_ONLY and land), "stage1_only has no landing / combine stamps"
     # scalars (in the JIT key), not a tuple
     LAND_ON = int(land is not None)
+    LAND_END = tuple(int(v) for v in land["end_word"]) if land else (0, 0)
     LAND_FLAGS, LAND_CNT, LAND_NPES, LAND_RANK = (
         (
             int(land["off_flags"]),
@@ -396,7 +398,7 @@ def compile_fused(
         vtid = fx.Int32(tid) % fx.Int32(comb_block)
         vbid = fx.Int32(bid) * fx.Int32(512 // comb_block) + fx.Int32(tid) // fx.Int32(comb_block)
         if const_expr(LAND_ON):
-            # trace: the combine's first wait (the peers' flags and remote signals of this call), done here
+            # trace: the combine's first wait (the peers' flags and completion packets of this call), done here
             # without its acquire and stamped; the combine's own wait then passes at once
             import mori.cco.device.flydsl as cco
             from ._vendor import comm_ops
@@ -407,7 +409,10 @@ def compile_fused(
                 ph_ = ph_ + fx.Int32(1)
                 comm_ops.spin_until_ge_i32_system(
                     fx.Int64(w_.lsa_ptr(LAND_RANK, LAND_FLAGS)) + fx.Int64(tid) * fx.Int64(4), ph_)
-                comm_ops.spin_until_signal_i32(fx.Int64(cco.DevComm(tv("c_dev_comm")).sdma().signal_slot(tid, 0)), ph_)
+                for q_ in range_constexpr(RET_QUEUES):
+                    comm_ops.spin_until_ge_i32_system(
+                        fx.Int64(w_.lsa_ptr(LAND_RANK, LAND_END[0]))
+                        + fx.Int64(fx.Int32(tid) + fx.Int32(q_ * LAND_NPES)) * fx.Int64(LAND_END[1]), ph_)
             fx.barrier()
             t_l = memrealtime()
             if tid == fx.Int32(0):

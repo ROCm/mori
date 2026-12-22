@@ -291,13 +291,14 @@ rank once, whatever the number of its experts there. (2) Workgroup 0 puts each
 destination's run with SDMA, one wave per destination posting all its chunks
 at once: 16 chunks of 32 rows, then 256-row chunks, each followed on the same
 queue by a 4-byte copy of the running chunk count into the receiver's ready
-word (no signal atomic per chunk); the first 512 rows leave before GEMM1. (3) Each receiver builds its expert-major
-tables from the counts the senders published, with no host round trip.
+word (no signal atomic per chunk); the first 512 rows leave before GEMM1.
+(3) Each receiver builds its expert-major tables from the counts the senders published, with no host round trip.
 (4) GEMM1 runs M tiles in the order their rows landed and publishes each GEMM2
 row tile. (5) A workgroup with no GEMM1 tile left takes GEMM2 items, each
 waiting only for its own row tile; workgroup 0 puts the weighted rows back to
-the token owners, a chunk of sort tiles once all its items have stored (rows
-past the send buffer are stored by the CUs). With the shared expert on the big
+the token owners as soon as their tiles have stored, in SDMA packets that all
+have one size (4 FP8 or 2 BF16 rows), posted back to back with no signal or
+other packet between them (rows past the send buffer are stored by the CUs). With the shared expert on the big
 path, a workgroup with no GEMM2 item left takes the shared expert's tiles from
 per-XCD queues, its XCD's first. (6) After one grid barrier, the combine sums
 each token's rows (plus the shared row).
@@ -313,9 +314,14 @@ Why these choices (measured on MI355X):
   copy costs nothing at 16 rows or more a chunk, and the copies of one queue
   land in order on gfx950. So dispatch chunks end with a ready word, and the
   first ones are small so that GEMM1 starts early.
-- GEMM2's last items finish together, so the last return chunks queue on the
-  link after GEMM2 ends. Small first and last return chunks (DeepSeek V4 Pro
-  EP8, FP8 rows, up to T 1024) start the return earlier.
+- Return packets have one size. A copy engine can stop for good after a doorbell
+  that puts a small copy before a large one (one queue in millions of
+  doorbells); packets of one size, about 20 KB, ran without a stop. They also
+  leave earlier than large chunks, so less of the return is left when GEMM2
+  ends. A run's remainder goes as a full packet that ends at its last row.
+- Large calls on 4 ranks send the return over both SDMA engines of a link,
+  which carry about 3% more than one. On 8 ranks the same traffic slows GEMM2
+  down by more than it saves.
 - From T 4096 the return keeps each link busy from its first put to its last
   landing: the bytes of the return, not their order, set its tail.
 - A token's rows come from up to 6 ranks, and almost every token has one in
