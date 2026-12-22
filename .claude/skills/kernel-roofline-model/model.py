@@ -831,7 +831,7 @@ def jsonl(path):
     )
 
 
-def score(pred_path, result_paths):
+def score(pred_path, result_paths, expected_ids=None):
     preds = {p["id"]: p for p in jsonl(pred_path)}
     unk = {
         u["id"]: u
@@ -888,6 +888,14 @@ def score(pred_path, result_paths):
                     **({"open": open_} if open_ else {}),
                 )
             )
+    expected = set(preds if expected_ids is None else expected_ids)
+    missing = expected - {r["id"] for r in out}
+    out.extend(
+        dict(
+            id=prediction_id, verdict="MISSING", why="no result for expected prediction"
+        )
+        for prediction_id in sorted(missing)
+    )
     return out
 
 
@@ -902,10 +910,23 @@ def direction_hits(ledger_dir):
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["score"]:
-    rows = score(sys.argv[2], sys.argv[3:])
+    import argparse
+
+    parser = argparse.ArgumentParser(prog=f"{sys.argv[0]} score")
+    parser.add_argument("predictions")
+    parser.add_argument("results", nargs="+")
+    parser.add_argument(
+        "--expect", action="append", help="expected prediction ID (repeat per round)"
+    )
+    args = parser.parse_args(sys.argv[2:])
+    rows = score(args.predictions, args.results, args.expect)
     for r in rows:
         print(json.dumps(r))
-    h = direction_hits(os.path.dirname(sys.argv[2]) or ".")
+    h = direction_hits(os.path.dirname(args.predictions) or ".")
     if h:
         print(f"directions: {h[0]} of {h[1]} held")
-    sys.exit(1 if any(r["verdict"] == "FALSIFIED" for r in rows) else 0)
+    sys.exit(
+        1
+        if any(r["verdict"] in {"FALSIFIED", "MISSING", "UNSCORED"} for r in rows)
+        else 0
+    )

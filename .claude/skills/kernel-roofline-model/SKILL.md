@@ -94,8 +94,10 @@ The model decides where to look; the agent changes code and measures. Neither do
   candidate or probe to run (a probe removes one cost alone, to price it).
 - Agent: builds or probes with its own checks (ISA, correctness, interleaved rounds, clean machine), and returns
   `results.json`, plus `counts.json` per arm when a code region changed.
-- Model, after: `python3 model.py score <ledger>/predictions.jsonl <ledger>/results/round<N>.json`; a miss becomes an
-  unknown, a new term only with a named mechanism and its own measurement; the next direction follows.
+- Model, after: `python3 model.py score <ledger>/predictions.jsonl <ledger>/results/round<N>.json --expect <id>`.
+  Repeat `--expect` for each ID registered for the round; omit it only when scoring the whole ledger. The scorer exits
+  nonzero for an incomplete round (`MISSING` or `UNSCORED`) or a falsified prediction. A falsified prediction becomes an
+  unknown; add a model term only with a named mechanism and its own measurement.
 - Rounds repeat (before -> agent -> after) until the Stop rule above. All state is in the ledger and the agent's
   own records, so a fresh agent resumes from them; the agent that holds this skill plays the model's part too, and
   registers each round's predictions before its first run.

@@ -193,14 +193,18 @@ def main(argv=None):
         "--json", action="store_true", help="also print the summary as JSON"
     )
     a = ap.parse_args(argv)
+    if a.rounds < 1:
+        ap.error("--rounds must be positive")
     arms = parse_arms(a.arm)
     sel = parse_selects(a.select, arms)
     names = list(arms)
     a.out.mkdir(parents=True, exist_ok=True)
+    if any(a.out.iterdir()):
+        ap.error(f"output directory is not empty: {a.out}; choose a new --out")
     per = {
         n: {} for n in names
     }  # arm -> round -> {point: value}, or None when the run failed
-    with open(a.out / "runs.jsonl", "a") as jl:
+    with open(a.out / "runs.jsonl", "x") as jl:
         for r in range(1, a.rounds + 1):
             k = (r - 1) % len(names)
             for n in names[k:] + names[:k]:
@@ -292,7 +296,9 @@ def main(argv=None):
     (a.out / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
     if a.json:
         print(json.dumps(summary, indent=1))
-    failed = any(vs is None for rs in per.values() for vs in rs.values())
+    failed = any(
+        vs is None or len(vs) != len(pts) for rs in per.values() for vs in rs.values()
+    )
     return 1 if failed else 0
 
 

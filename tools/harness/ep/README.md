@@ -55,10 +55,12 @@ routes to them by scope and mode, and a person can read one directly:
 - **Every run** gets its own `PYTHONPATH` and `MORI_JIT_CACHE_DIR`.
   `MORI_JIT_EXTRA_FLAGS` may list flags separated by commas.
 - **Output and exit.** The last line is a summary: `T=.. D=.. C=..`,
-  `pass= fail= [rel_l2<=]`, the STRESS line, pytest's line, or
-  `NO RESULT: <each node's last log line>`. It exits 0 only when clean.
+  `pass= fail= [rel_l2<=]`, a STRESS or pytest line, `LAUNCH FAILED` with per-node
+  exit codes, or `NO RESULT` with log tails. A run exits 0 only when all nodes and
+  the checks pass. `soak` reports all cases and exits nonzero if any fail or have no result.
   DIAG fingerprints print as `# n<r> ...`.
-- **Timeouts.** A SIGTERM from `ab.py`'s timeout clears the ranks on every node.
+- **Timeouts.** A SIGTERM from `ab.py` clears only the active launch's ranks on its nodes.
+- **Re-scoring.** `summary` requires a completed A/B output directory with no duplicate arm/round records.
 
 ## Examples
 

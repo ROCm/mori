@@ -103,8 +103,9 @@ $H/ab.py --rounds 3 --out runs/ep1 --key max_tokens --metric dispatch_lat_us+com
   `mori/cco/device/_build_flags.py`, not the `BUILD_CCO_SDMA` variable, which changes only
   the device JIT. Run it in the job's environment; `--no-sdma` skips the SDMA checks for
   EP v1 and RDMA-only work.
-- **Records**: every run is a line in `OUT/runs.jsonl` with its values, reason and log;
-  each log is `OUT/r<round>-<arm>.log`.
+- **Records**: use a new or empty `--out` for each campaign. Every run is a line in `OUT/runs.jsonl`
+  with its values, reason and log; each log is `OUT/r<round>-<arm>.log`. A reported point missing from
+  any other arm or round makes the campaign incomplete and exits nonzero.
 
 ## The ISA and bound tools
 

@@ -307,6 +307,7 @@ with tempfile.TemporaryDirectory() as d:
             dict(id="P3", quantity="us", band=[1, 3], depends_on=[]),
             dict(id="P4", quantity="us", band=[1, 3]),
             dict(id="P5", quantity="us", band=[1, 3], depends_on=[]),
+            dict(id="P6", quantity="us", band=[1, 3], depends_on=[]),
         ],
     )
     write(
@@ -337,6 +338,7 @@ with tempfile.TemporaryDirectory() as d:
         P3="FALSIFIED",
         P4="MATCHED",
         P5="UNSCORED",
+        P6="MISSING",
         R1="UNSCORED",
     )
     check(

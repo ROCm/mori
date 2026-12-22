@@ -79,6 +79,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -98,7 +99,6 @@ SYNC_PATHS = [
     "pyproject.toml",
 ]
 SUBMODULES = ["3rdparty/spdlog", "3rdparty/msgpack-c"]
-REAP = "[b]ench_ep.py|[t]est_op.py|[t]est_dispatch_combine_v2_|[e]p.py pin"
 VARS = {
     "EP_SSH_OPTS": "-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o LogLevel=ERROR",
     "EP_CONTAINER": "",
@@ -212,6 +212,7 @@ class Machines:
 
 
 M = None
+ACTIVE_RUN = None
 
 
 @contextlib.contextmanager
@@ -409,7 +410,19 @@ def kfd_count():
 
 
 def reap():
-    M.all(f"pkill -9 -u $(id -u) -f '{REAP}'; true", timeout=60)
+    global ACTIVE_RUN
+    if ACTIVE_RUN is None:
+        return
+    nodes, token = ACTIVE_RUN
+    ACTIVE_RUN = None
+    marker = shlex.quote(f"EP_HARNESS_RUN={token}")
+    cmd = (
+        'for pid in $(pgrep -u "$(id -u)"); do '
+        f'grep -zFxq -- {marker} "/proc/$pid/environ" 2>/dev/null && '
+        'kill -KILL "$pid" 2>/dev/null; done; true'
+    )
+    with cf.ThreadPoolExecutor(len(nodes)) as ex:
+        list(ex.map(lambda node: M.sh(node, cmd, timeout=15), nodes))
 
 
 def launch_cmd(r, tree, script, args, prof_dir, port):
@@ -431,7 +444,9 @@ def launch_cmd(r, tree, script, args, prof_dir, port):
 
 
 def one_launch(tree, env, kind, args, tag, tmo, prof):
-    """Launch on every node; return the per-node log paths."""
+    """Launch on every node; return log paths and failed node exit codes."""
+    global ACTIVE_RUN
+    token = uuid.uuid4().hex
     d = f"{M.root}/{tree}"
     shape = M.v["EP_SHAPE"]
     if kind == "pytest":
@@ -456,14 +471,18 @@ def one_launch(tree, env, kind, args, tag, tmo, prof):
             f"mkdir -p {M.logs} && cd {d} && export PYTHONPATH={d}/python:{d} "
             f"MORI_JIT_CACHE_DIR={M.root}/jit_{tree} PYTHONUNBUFFERED=1 {M.v['EP_BASE_ENV']} {env}; "
             '[ -n "${MORI_JIT_EXTRA_FLAGS:-}" ] && export MORI_JIT_EXTRA_FLAGS="${MORI_JIT_EXTRA_FLAGS//,/ }"; '
-            f"timeout -k 20 {tmo} {run} > {M.logs}/{tag}_n{r}.log 2>&1"
+            f"EP_HARNESS_RUN={token} timeout -k 20 {tmo} {run} > {M.logs}/{tag}_n{r}.log 2>&1"
         )
         return M.sh(r, cmd, timeout=tmo + 120)
 
-    with cf.ThreadPoolExecutor(len(nodes)) as ex:
-        list(ex.map(go, nodes))
-    reap()
-    return [f"{M.logs}/{tag}_n{r}.log" for r in nodes]
+    ACTIVE_RUN = nodes, token
+    try:
+        with cf.ThreadPoolExecutor(len(nodes)) as ex:
+            results = list(ex.map(go, nodes))
+    finally:
+        reap()
+    failed = [f"n{r}={rc}" for r, (rc, _, _) in zip(nodes, results) if rc]
+    return [f"{M.logs}/{tag}_n{r}.log" for r in nodes], failed
 
 
 def grab(r, log, pattern, last=True):
@@ -640,10 +659,18 @@ def run(
         k0 = kfd_count()
         nb = nic_snap() if nic else None
         for t_tag, t_args, t in launches:
-            logs = one_launch(tree, env, kind, t_args, t_tag, tmo, prof)
+            logs, failed = one_launch(tree, env, kind, t_args, t_tag, tmo, prof)
             lines, tail = grab(0, logs[0], pat)
             s, ok = judge(kind, lines, tail)
-            if kind == "bench" and M.n == 1:
+            if failed:
+                detail = s or tail
+                s = (
+                    "LAUNCH FAILED: "
+                    + ", ".join(failed)
+                    + (f"; {detail}" if detail else "")
+                )
+                ok = False
+            elif kind == "bench" and M.n == 1:
                 rows = []
                 for ln in lines:
                     if '"rows"' in ln and ln.lstrip().startswith("{"):
@@ -714,7 +741,7 @@ def run(
                     + " | ".join(f"n{r}: {x}" for r, x in enumerate(tails)),
                     False,
                 )
-            if prof:
+            if prof and not failed:
                 _, out, _ = M.sh(
                     0,
                     f"python3 {M.harness}/ep.py rpsum {M.root}/rp/{t_tag}",
@@ -906,6 +933,8 @@ def cmd_gate(a):
 def cmd_soak(a):
     if M.n == 1:
         die("soak runs the internode stress mode; on one box repeat gate cases instead")
+    if a.rounds < 1 or a.loops < 1:
+        die("soak rounds and loops must be positive")
     M.local.mkdir(parents=True, exist_ok=True)
     log = M.local / f"soak_{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}.log"
     counts = {c: [0, 0, 0] for c in a.cases}
@@ -933,7 +962,7 @@ def cmd_soak(a):
                     f"--kernel-type {kt} --max-tokens {t} {' '.join(extra)}",
                     tmo=a.timeout,
                 )
-            k = 0 if "STRESS OK" in s else 1 if "STRESS FAILED" in s else 2
+            k = 0 if ok else 1 if "STRESS FAILED" in s else 2
             counts[c][k] += 1
             diag = " ".join(
                 ln for ln in buf.getvalue().splitlines() if ln.startswith("# n")
@@ -945,6 +974,9 @@ def cmd_soak(a):
     for c, (o, b, n) in counts.items():
         print(f"{c}: ok={o} failed={b} no_result={n}")
     print(f"# log: {log}")
+    sys.exit(
+        1 if any(failed or missing for _, failed, missing in counts.values()) else 0
+    )
 
 
 # ---------------------------------------------------------------- summary
@@ -956,11 +988,16 @@ def cmd_summary(a):
     spec.loader.exec_module(ab)
     per = {}
     order = []
-    for ln in (Path(a.out) / "runs.jsonl").read_text().splitlines():
+    out = Path(a.out)
+    if not (out / "summary.json").is_file():
+        die(f"no completed A/B summary in {out}")
+    for ln in (out / "runs.jsonl").read_text().splitlines():
         rec = json.loads(ln)
         if rec["arm"] not in per:
             per[rec["arm"]] = {}
             order.append(rec["arm"])
+        if rec["round"] in per[rec["arm"]]:
+            die(f"duplicate round {rec['round']} for arm {rec['arm']} in {out}")
         per[rec["arm"]][rec["round"]] = rec["values"] if rec["ok"] else None
     base = order[0]
     pts = sorted(
