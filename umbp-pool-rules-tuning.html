@@ -1,0 +1,596 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="./">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tuning pool rules: mori.umbp_tuning &mdash; MORI development (df68c5d2f) documentation</title>
+      <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="_static/jquery.js?v=5d32c60e"></script>
+      <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="_static/documentation_options.js?v=478f3f62"></script>
+      <script src="_static/doctools.js?v=9bcbadda"></script>
+      <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="UMBP → SGLang KV Indexer" href="umbp-kv-indexer-export.html" />
+    <link rel="prev" title="Pool rules: per-pool management policy" href="umbp-pool-rules.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search"  style="background: #C00000" >
+
+          
+          
+          <a href="index.html" class="icon icon-home">
+            MORI
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="installation.html">Install MORI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="quickstart.html">Quickstart</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-EP</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-EP-GUIDE.html">User guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="ep_backends.html">Choosing an API and backend</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-EP-BENCHMARK.html">Benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="EPv2_PERF.html">V1 vs V2 inter-node performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="rdma_bandwidth_utilization.html">RDMA bandwidth in the kernels</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-FUSED</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-CCO-FUSED-OPS-GUIDE.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-ar.html">GEMM + all-reduce</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-rs.html">GEMM + reduce-scatter</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-a2a.html">GEMM + all-to-all</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-ag.html">GEMM + all-gather</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-ag-gemm.html">All-gather + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-a2a-gemm.html">All-to-all + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-mega-moe.html">Dispatch + MoE + combine</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-hooks.html">Attaching your own GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-tests-and-benchmarks.html">Tests and benchmarks</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-SHMEM</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-SHMEM-GUIDE.html">SHMEM guide</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-CCO</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-CCO-GUIDE.html">CCO guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cco-device-api.html">Device API for FlyDSL and Triton</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cco-examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cco-benchmarks.html">Benchmarks</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-IO</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-IO-GUIDE.html">IO guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-IO-BENCHMARK.html">Benchmark</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-UMBP</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="umbp-overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-configuration.html">Configuration and environment variables</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-pure-ssd-mode.html">Pure-SSD mode and multi-drive tiers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-numa-tier-placement.html">NUMA placement for a DRAM tier</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-ualink-fabric.html">UALink fabric</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/native-l1-cross-tray.html">Native L1 cross-tray sharing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/multipart-fabric-dram.html">Multipart FABRIC DRAM pools</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/l1-writeback-reservations.html">L1 writeback reservations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-pool-rules.html">Pool rules: per-pool management policy</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Tuning pool rules</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#use">Use</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#what-is-in-it">What is in it</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#what-a-knob-says">What a knob says</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#missing-counters-and-watermarks">Missing counters and watermarks</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#a-table-from-a-profile-autotune">A table from a profile: <code class="docutils literal notranslate"><span class="pre">autotune</span></code></a></li>
+<li class="toctree-l2"><a class="reference internal" href="#choose-pool-rules-under-an-ssd-write-budget">Choose pool rules under an SSD write budget</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#from-counters-to-a-score">From counters to a score</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#request-a-recommendation">Request a recommendation</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="#one-settings-document-mori-umbp-settings">One settings document: <code class="docutils literal notranslate"><span class="pre">mori</span> <span class="pre">umbp</span> <span class="pre">settings</span></code></a></li>
+<li class="toctree-l2"><a class="reference internal" href="#limits-it-brings">Limits it brings</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#tests">Tests</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-kv-indexer-export.html">KV indexer export</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-monitoring.html">Monitoring</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-PD-BENCHMARK.html">PD disaggregation benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="UMBP-TIER-MANAGEMENT-BENCHMARK.html">Tier-management benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-simulation.html">Simulation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-calibration.html">Calibration</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Tools</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="PROFILER.html">MORI-VIZ kernel profiler</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="api/communication.html">Communication APIs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api/profiler.html">Profiler API</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api/umbp.html">UMBP master client</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Developer Guides</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI_JIT_ARCHITECTURE.html">JIT compilation framework</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI_JIT_V2_DESIGN.html">JIT v2 (in Chinese)</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu"  style="background: #C00000" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="index.html">MORI</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Tuning pool rules: <code class="docutils literal notranslate"><span class="pre">mori.umbp_tuning</span></code></li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="_sources/umbp-pool-rules-tuning.md.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <!-- Rendered from src/umbp/doc/pool-rules-tuning.md. Edit that file, not this one. -->
+<section id="tuning-pool-rules-mori-umbp-tuning">
+<h1>Tuning pool rules: <code class="docutils literal notranslate"><span class="pre">mori.umbp_tuning</span></code><a class="headerlink" href="#tuning-pool-rules-mori-umbp-tuning" title="Link to this heading"></a></h1>
+<p>UMBP stores one rule table per pool. This package uses recent cache activity to recommend
+which data to admit, what to evict first, how long to retain idle keys and what to move to SSD.
+The caller decides whether to apply a recommendation.</p>
+<p>The CLI, Python API and HTTP service use one pipeline.</p>
+<p><img alt="Standalone tuning returns one recommendation. An external tuner can replay alternatives before applying one or keeping the current rules." src="_images/umbp-tuning-flow.png" /></p>
+<p>It is pure Python and imports without the native module, so it works where the controller runs,
+which need not be where the store runs. It talks to no store itself: the controller uses its own
+client, or the <code class="docutils literal notranslate"><span class="pre">mori</span> <span class="pre">umbp</span></code> command.</p>
+<section id="use">
+<h2>Use<a class="headerlink" href="#use" title="Link to this heading"></a></h2>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">mori.umbp_tuning</span><span class="w"> </span><span class="kn">import</span> <span class="n">catalog</span><span class="p">,</span> <span class="n">state</span>
+
+<span class="n">st</span> <span class="o">=</span> <span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">client</span><span class="o">.</span><span class="n">get_pool_rules_state</span><span class="p">())</span>
+<span class="n">cat</span> <span class="o">=</span> <span class="n">catalog</span><span class="o">.</span><span class="n">catalog</span><span class="p">(</span><span class="n">state</span><span class="o">.</span><span class="n">facts</span><span class="p">(</span><span class="n">st</span><span class="p">))</span>            <span class="c1"># one store's catalogue</span>
+
+<span class="k">for</span> <span class="n">knob</span> <span class="ow">in</span> <span class="n">cat</span><span class="o">.</span><span class="n">knobs</span><span class="p">:</span>
+    <span class="nb">print</span><span class="p">(</span><span class="n">knob</span><span class="o">.</span><span class="n">name</span><span class="p">,</span> <span class="n">knob</span><span class="o">.</span><span class="n">kind</span><span class="p">,</span> <span class="n">knob</span><span class="o">.</span><span class="n">baseline</span><span class="p">,</span> <span class="n">knob</span><span class="o">.</span><span class="n">lo</span><span class="p">,</span> <span class="n">knob</span><span class="o">.</span><span class="n">hi</span><span class="p">,</span> <span class="n">knob</span><span class="o">.</span><span class="n">choices</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>The package no longer provides <code class="docutils literal notranslate"><span class="pre">Catalog.hints()</span></code> or the
+<code class="docutils literal notranslate"><span class="pre">mori.umbp_tuning.proposals</span></code> module. To migrate, record a profile with
+<code class="docutils literal notranslate"><span class="pre">mori</span> <span class="pre">umbp</span> <span class="pre">profile</span></code> and pass its raw samples to <code class="docutils literal notranslate"><span class="pre">optimize.tune()</span></code>. The optimizer
+needs the original snapshots to validate the rules and counters.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">mori.umbp_tuning</span><span class="w"> </span><span class="kn">import</span> <span class="n">autotune</span><span class="p">,</span> <span class="n">optimize</span>
+
+<span class="n">result</span> <span class="o">=</span> <span class="n">optimize</span><span class="o">.</span><span class="n">tune</span><span class="p">(</span><span class="n">autotune</span><span class="o">.</span><span class="n">load</span><span class="p">(</span><span class="s2">"base.jsonl"</span><span class="p">))</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="p">[</span><span class="s2">"values"</span><span class="p">])</span>  <span class="c1"># recommended changes, empty if no write is advised</span>
+<span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">result</span><span class="p">[</span><span class="s2">"items"</span><span class="p">]:</span>
+    <span class="nb">print</span><span class="p">(</span><span class="n">item</span><span class="p">[</span><span class="s2">"values"</span><span class="p">],</span> <span class="n">item</span><span class="p">[</span><span class="s2">"score"</span><span class="p">])</span>  <span class="c1"># complete alternatives for replay</span>
+</pre></div>
+</div>
+<p>The caller decides whether to apply <code class="docutils literal notranslate"><span class="pre">result[&quot;tables&quot;]</span></code>. Pass <code class="docutils literal notranslate"><span class="pre">protect</span></code> to
+exclude classes and <code class="docutils literal notranslate"><span class="pre">controls</span></code> to select which rule fields the optimizer
+may change. The old density and loss thresholds have no equivalent.
+For tier read counts and rule defaults, read the class counters and pool
+tables directly. <code class="docutils literal notranslate"><span class="pre">state.facts()</span></code> no longer returns <code class="docutils literal notranslate"><span class="pre">umbp.counts_reads_by_tier</span></code>
+or <code class="docutils literal notranslate"><span class="pre">umbp.rule_defaults</span></code>.</p>
+<p><code class="docutils literal notranslate"><span class="pre">writes.table_write</span></code> rejects a pool with conflicting rule tables in a joined snapshot.
+It raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> for a value of another pool than the one named, and for a
+name that is no rule field of a class. A shape’s parameter (<code class="docutils literal notranslate"><span class="pre">umbp.&lt;pool&gt;.shape.&lt;axis&gt;</span></code>) is such a
+name: expand it into the weights it sets first (<code class="docutils literal notranslate"><span class="pre">Shape.expand</span></code>).</p>
+<p>From a shell, where <code class="docutils literal notranslate"><span class="pre">mori.umbp</span></code> imports, the <code class="docutils literal notranslate"><span class="pre">mori</span></code> command reads and writes a store that lives in
+a <code class="docutils literal notranslate"><span class="pre">umbp_standalone_server</span></code> (one store a call). The address is <code class="docutils literal notranslate"><span class="pre">--address</span></code> or the environment’s
+<code class="docutils literal notranslate"><span class="pre">UMBP_STANDALONE_ADDRESS</span></code>; with neither it stops with a message (a client made without an address
+would be a new, empty store of the command’s own process). A server that does not answer is
+waited for 30 s, or <code class="docutils literal notranslate"><span class="pre">--wait-s</span></code>, and then reported:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>mori<span class="w"> </span>umbp<span class="w"> </span>state<span class="w"> </span>--address<span class="w"> </span>unix:/tmp/umbp.sock
+<span class="nb">echo</span><span class="w"> </span><span class="s1">'{"pool": "state", "table": {"rules": {"2": {"retain_s": 128}}}}'</span><span class="w"> </span><span class="p">|</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>mori<span class="w"> </span>umbp<span class="w"> </span>apply<span class="w"> </span>--address<span class="w"> </span>unix:/tmp/umbp.sock
+mori<span class="w"> </span>umbp<span class="w"> </span>objects<span class="w"> </span>--address<span class="w"> </span>unix:/tmp/umbp.sock<span class="w"> </span>&gt;<span class="w"> </span>objects.bin
+</pre></div>
+</div>
+</section>
+<section id="what-is-in-it">
+<h2>What is in it<a class="headerlink" href="#what-is-in-it" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Module</p></th>
+<th class="head"><p>What it gives</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">rules</span></code></p></td>
+<td><p>What a rule is, once: <code class="docutils literal notranslate"><span class="pre">FIELDS</span></code>, one record a rule field (default, kind, range or steps, whether it acts through a lower tier, whether a chain class has it, its text); <code class="docutils literal notranslate"><span class="pre">structural()</span></code>: why a set of values cannot be written</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">state</span></code></p></td>
+<td><p>Read tiers, pools, classes, current rules and counters from the state JSON. Use <code class="docutils literal notranslate"><span class="pre">facts()</span></code> to describe the store to the catalogue.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">catalog</span></code></p></td>
+<td><p>Inspect metrics, rule and watermark knobs, weight shapes, limits and validation with <code class="docutils literal notranslate"><span class="pre">catalog(facts)</span></code>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">writes</span></code></p></td>
+<td><p>The whole table to send for a few changed values; the watermark pairs to set, one step at a time</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">autotune</span></code></p></td>
+<td><p>Record and compare profiles. <code class="docutils literal notranslate"><span class="pre">tune()</span></code> forwards to <code class="docutils literal notranslate"><span class="pre">optimize.tune()</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">optimize</span></code></p></td>
+<td><p>Use <code class="docutils literal notranslate"><span class="pre">tune()</span></code> to maximize estimated cache reads within an optional SSD write budget</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">settings</span></code></p></td>
+<td><p>The rules and watermarks as one settings document over HTTP: <code class="docutils literal notranslate"><span class="pre">Store.get()</span></code>, <code class="docutils literal notranslate"><span class="pre">Store.post()</span></code>, <code class="docutils literal notranslate"><span class="pre">serve()</span></code></p></td>
+</tr>
+</tbody>
+</table>
+<p>A new rule field is one more entry of <code class="docutils literal notranslate"><span class="pre">rules.FIELDS</span></code> (and, in <code class="docutils literal notranslate"><span class="pre">catalog</span></code>, how a change of it
+behaves); a new <code class="docutils literal notranslate"><span class="pre">mori</span> <span class="pre">umbp</span></code> command is one more entry of <code class="docutils literal notranslate"><span class="pre">umbp_entry.COMMANDS</span></code>.</p>
+<p>Names are the same everywhere: a rule field is <code class="docutils literal notranslate"><span class="pre">umbp.&lt;pool&gt;.&lt;tag&gt;.&lt;field&gt;</span></code>, a watermark is
+<code class="docutils literal notranslate"><span class="pre">umbp.watermarks.&lt;tier&gt;.&lt;high|low&gt;</span></code>, a metric of a class is <code class="docutils literal notranslate"><span class="pre">umbp.&lt;pool&gt;.&lt;tag&gt;.&lt;what&gt;_per_s</span></code>.</p>
+</section>
+<section id="what-a-knob-says">
+<h2>What a knob says<a class="headerlink" href="#what-a-knob-says" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Field</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kind</span></code>, <code class="docutils literal notranslate"><span class="pre">baseline</span></code>, <code class="docutils literal notranslate"><span class="pre">lo</span></code>, <code class="docutils literal notranslate"><span class="pre">hi</span></code>, <code class="docutils literal notranslate"><span class="pre">log</span></code>, <code class="docutils literal notranslate"><span class="pre">choices</span></code></p></td>
+<td><p>type, default and range</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">active(v,</span> <span class="pre">p)</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;&quot;</span></code> when changing it changes behaviour now, else the reason (for example: the top tier is not evicting)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">effect(a,</span> <span class="pre">b,</span> <span class="pre">v)</span></code></p></td>
+<td><p>the share of the bytes put that a change from <code class="docutils literal notranslate"><span class="pre">a</span></code> to <code class="docutils literal notranslate"><span class="pre">b</span></code> touches</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">settle_s(v)</span></code>, <code class="docutils literal notranslate"><span class="pre">revert_s(v)</span></code></p></td>
+<td><p>how long until the change shows, and until it is undone again</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">confirm</span></code></p></td>
+<td><p>metrics that must move when it changes</p></td>
+</tr>
+</tbody>
+</table>
+<p><code class="docutils literal notranslate"><span class="pre">v</span></code> is the values of one window by metric name, <code class="docutils literal notranslate"><span class="pre">p</span></code> the values in force.</p>
+<p>Every knob’s <code class="docutils literal notranslate"><span class="pre">active</span></code> first asks how much of the cache hits the store supplies, and reports “the
+UMBP hit share is unknown” unless <code class="docutils literal notranslate"><span class="pre">v</span></code> has it. That value is not one of <code class="docutils literal notranslate"><span class="pre">cat.metrics</span></code>: the engines
+know it, the store does not. Put it into <code class="docutils literal notranslate"><span class="pre">v</span></code> under <code class="docutils literal notranslate"><span class="pre">umbp_hit_share</span></code> (or the name given to
+<code class="docutils literal notranslate"><span class="pre">catalog(facts,</span> <span class="pre">hit_share=...)</span></code>), as a share from 0 to 1; knobs act from <code class="docutils literal notranslate"><span class="pre">umbp.acts_from</span></code> (0.05)
+on. A deployment whose rules matter whatever that share sets the fact <code class="docutils literal notranslate"><span class="pre">umbp.acts_from</span></code> to 0.</p>
+<p>Setting <code class="docutils literal notranslate"><span class="pre">admit=False</span></code> declines new puts for that class. Existing keys stay
+in the store, and other keys can still be retagged into the class. Its
+eviction and demotion rules still apply to those keys. The optimizer
+requires evidence that a class has been present for at least one mean
+residency time before recommending a restriction. Standalone profiles count from
+the first observed positive declaration. The settings sampler carries that time
+across rolling windows and rule changes on the same boot while counters stay
+continuous, restarting the rate window on each rule change.</p>
+</section>
+<section id="missing-counters-and-watermarks">
+<h2>Missing counters and watermarks<a class="headerlink" href="#missing-counters-and-watermarks" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Missing from the state</p></th>
+<th class="head"><p>What changes</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">lost_by_idle</span></code></p></td>
+<td><p>The optimizer credits no recovered reads for a class without a reinsertion histogram.</p></td>
+</tr>
+<tr class="row-odd"><td><p>reads by tier</p></td>
+<td><p>The <code class="docutils literal notranslate"><span class="pre">promote</span></code> knob reports an unknown read tier when the caller supplies no per-tier rates.</p></td>
+</tr>
+<tr class="row-even"><td><p>refused puts and bytes</p></td>
+<td><p>a class’s share of the bytes put (a knob’s <code class="docutils literal notranslate"><span class="pre">effect</span></code>) counts stored and declined bytes only; the refused share of a class and the limit on it (<code class="docutils literal notranslate"><span class="pre">umbp_no_refused</span></code>) are not declared</p></td>
+</tr>
+<tr class="row-odd"><td><p>watermarks</p></td>
+<td><p>the state shows a tier only once a key is on it, and <code class="docutils literal notranslate"><span class="pre">weight</span></code> reports “the eviction watermark of tier X is unknown”. Give both to <code class="docutils literal notranslate"><span class="pre">state.facts()</span></code>: <code class="docutils literal notranslate"><span class="pre">tiers=(&quot;DRAM&quot;,</span> <span class="pre">&quot;SSD&quot;)</span></code> and <code class="docutils literal notranslate"><span class="pre">start={&quot;umbp.watermarks.DRAM.high&quot;:</span> <span class="pre">0.95,</span> <span class="pre">&quot;umbp.watermarks.DRAM.low&quot;:</span> <span class="pre">0.9,</span> <span class="pre">...}</span></code> from the policy file</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="a-table-from-a-profile-autotune">
+<h2>A table from a profile: <code class="docutils literal notranslate"><span class="pre">autotune</span></code><a class="headerlink" href="#a-table-from-a-profile-autotune" title="Link to this heading"></a></h2>
+<p>For a store that nobody tunes while it runs: record what it does under the table it has, work
+out a better one from the record, write it, record again, compare.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>mori<span class="w"> </span>umbp<span class="w"> </span>profile<span class="w"> </span>--out<span class="w"> </span>base.jsonl<span class="w"> </span>--for<span class="w"> </span><span class="m">3600</span><span class="w"> </span>--every<span class="w"> </span><span class="m">30</span><span class="w"> </span>--metrics-url<span class="w"> </span>http://127.0.0.1:9109/metrics
+mori<span class="w"> </span>umbp<span class="w"> </span>tune<span class="w"> </span>--profile<span class="w"> </span>base.jsonl<span class="w"> </span>--protect<span class="w"> </span>umbp.state.1<span class="w"> </span>&gt;<span class="w"> </span>table.jsonl<span class="w">      </span><span class="c1"># why, in sentences, on stderr</span>
+<span class="k">while</span><span class="w"> </span><span class="nb">read</span><span class="w"> </span>-r<span class="w"> </span>op<span class="p">;</span><span class="w"> </span><span class="k">do</span><span class="w"> </span><span class="nb">echo</span><span class="w"> </span><span class="s2">"</span><span class="nv">$op</span><span class="s2">"</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>mori<span class="w"> </span>umbp<span class="w"> </span>apply<span class="w"> </span>&gt;<span class="w"> </span>/dev/null<span class="p">;</span><span class="w"> </span><span class="k">done</span><span class="w"> </span>&lt;<span class="w"> </span>table.jsonl
+mori<span class="w"> </span>umbp<span class="w"> </span>profile<span class="w"> </span>--out<span class="w"> </span>tuned.jsonl<span class="w"> </span>--for<span class="w"> </span><span class="m">3600</span><span class="w"> </span>--every<span class="w"> </span><span class="m">30</span><span class="w"> </span>--metrics-url<span class="w"> </span>http://127.0.0.1:9109/metrics
+python3<span class="w"> </span>-c<span class="w"> </span><span class="s2">"from mori.umbp_tuning import autotune as a; print(a.compare(a.load('base.jsonl'), a.load('tuned.jsonl')))"</span>
+</pre></div>
+</div>
+<p>Each line records a rule snapshot and, with <code class="docutils literal notranslate"><span class="pre">--metrics-url</span></code>, a metrics page.
+Use <code class="docutils literal notranslate"><span class="pre">--protect</span></code> for classes that other keys depend on. Profile again after
+each change. A standalone call prints no write when the current policy wins
+or the evidence cannot establish a feasible policy. The reason goes to stderr.</p>
+<p>The CLI takes the same accounting facts as Python through <code class="docutils literal notranslate"><span class="pre">--facts</span></code>, for example
+<code class="docutils literal notranslate"><span class="pre">--facts</span> <span class="pre">'{&quot;umbp.ssd_write_budget_tb_per_day&quot;:8,&quot;umbp.ssd_write_spent_bytes&quot;:0}'</span></code>
+for a profile starting at the beginning of the day. The old <code class="docutils literal notranslate"><span class="pre">--demand</span></code> and
+price-of-space calculation have been retired.</p>
+</section>
+<section id="choose-pool-rules-under-an-ssd-write-budget">
+<h2>Choose pool rules under an SSD write budget<a class="headerlink" href="#choose-pool-rules-under-an-ssd-write-budget" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">optimize.tune()</span></code> recommends a set of pool rules for one store. It scores
+each policy by <strong>retained + recovered cache reads in MB/s</strong>. If you set a
+daily SSD write budget, only policies whose upper write estimate fits the
+budget can win. Omit the budget to rank by reads alone.</p>
+<p>Use one profile per store and SSD budget. The optimizer models one or two tiers.
+It withholds recommendations for three tiers because the counters cannot separate
+intermediate moves. A file SSD manages its own eviction order, so the optimizer
+skips weight changes on SSD-only stores. For pools listed in <code class="docutils literal notranslate"><span class="pre">--chain</span></code>, a missing
+prefix can make later keys unusable. The optimizer requires admission and demotion
+to be enabled for those classes and keeps their rules fixed.</p>
+<p>The example below varies only demotion. The workflow diagram above also allows
+retention changes, so the two examples have different winning policies.</p>
+<p><img alt="Four demotion policies under an 8 TB daily write budget. Stopping A's demotions retains 11.1 MB/s and recovers an estimated 3.5 MB/s, the highest total within budget." src="_images/umbp-unified-optimizer.png" /></p>
+<section id="from-counters-to-a-score">
+<h3>From counters to a score<a class="headerlink" href="#from-counters-to-a-score" title="Link to this heading"></a></h3>
+<ol class="arabic simple">
+<li><p><strong>Build policies.</strong> Keep chain, protected and young classes fixed. Preserve
+a route to the lower tier in each pool. For an eligible class try eviction
+weights, a shorter retention time, stopping demotion (alone or with a
+weight), or refusing new admissions. Combine changes across classes.
+In a multi-tier store a weight alone gets no predicted read gain or SSD
+savings. Replay can measure its impact. Varying only demotion for
+<code class="docutils literal notranslate"><span class="pre">state.20</span></code> and <code class="docutils literal notranslate"><span class="pre">state.30</span></code> gives four policies.</p></li>
+<li><p><strong>Estimate retained reads.</strong> Start with the change in <code class="docutils literal notranslate"><span class="pre">read_bytes</span></code> divided
+by the profile duration. Subtract the reads the rule would lose. Stopping
+A’s demotions removes 4 MB/s of SSD hits from 15.1 MB/s, leaving 11.1 MB/s.
+The model uses <code class="docutils literal notranslate"><span class="pre">read_bytes_by_tier</span></code> for this cut and <code class="docutils literal notranslate"><span class="pre">reuse_by_idle</span></code> to
+estimate the effect of shorter retention. For older profiles without byte
+counters it flags an estimate based on access counts and mean key size.</p></li>
+<li><p><strong>Estimate recovered reads.</strong> Under eviction pressure, freeing space can
+let other keys stay longer. Estimate each tier’s mean stay as bytes held
+divided by incoming bytes per second. In this 1,000-second example, DRAM
+and SSD hold 9.5 and 30 GB at 100 MB/s each. Total stay is 95 + 300 = 395 s.
+A holds 9 GB on SSD. Stopping its demotions extends the modeled stay to
+<code class="docutils literal notranslate"><span class="pre">95</span> <span class="pre">+</span> <span class="pre">300</span> <span class="pre">/</span> <span class="pre">(1</span> <span class="pre">-</span> <span class="pre">9/30)</span></code>, about 524 s.</p></li>
+<li><p><strong>Check the write budget.</strong> The upper projection includes writes already
+made and the remaining time at the measured rate, subtracting only savings
+supported by the move counters. Shorter retention and admission cuts
+cannot guarantee savings on existing or retagged keys. For A, <code class="docutils literal notranslate"><span class="pre">100</span> <span class="pre">GB</span> <span class="pre">+</span> <span class="pre">(100</span> <span class="pre">-</span> <span class="pre">30)</span> <span class="pre">MB/s</span> <span class="pre">×</span> <span class="pre">85,400</span> <span class="pre">s</span></code>
+gives 6.078 TB. An unknown projection or one that spans the budget cannot
+pass. The budget filters candidates and contributes no points to the score.</p></li>
+</ol>
+<p><code class="docutils literal notranslate"><span class="pre">lost_by_idle</span></code> counts dropped keys that the store later admits again. It
+groups them by time from last use to reinsertion. The model uses chain
+classes and credits buckets newly reached by the longer stay. It assumes
+reinsertions in a bucket crossing the old stay occurred after that stay.
+For a new stay inside a bucket, it estimates the fraction reached on a
+logarithmic time scale. For a class with reinsertions and zero reads, it uses the
+mean live key size when available and labels the estimate. Without evidence of
+pressure it credits no recovery.</p>
+<p>Here 350 reinsertions land in the (256, 512] s bucket. With A off the new
+stay reaches the bucket’s upper edge, so the estimate is
+<code class="docutils literal notranslate"><span class="pre">350</span> <span class="pre">×</span> <span class="pre">10</span> <span class="pre">MB</span> <span class="pre">/</span> <span class="pre">1,000</span> <span class="pre">s</span> <span class="pre">=</span> <span class="pre">3.5</span> <span class="pre">MB/s</span></code>. With B off the new stay reaches only
+428.33 s. The model credits <code class="docutils literal notranslate"><span class="pre">ln(428.33/395)</span> <span class="pre">/</span> <span class="pre">ln(512/395)</span> <span class="pre">≈</span> <span class="pre">31%</span></code>, or 1.09 MB/s.
+These values predict bytes served from cache. Actual hits, serving speed and
+physical SSD writes can differ.</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Demotion disabled</p></th>
+<th class="head text-right"><p>Retained MB/s</p></th>
+<th class="head text-right"><p>Recovered MB/s</p></th>
+<th class="head text-right"><p>Score MB/s</p></th>
+<th class="head text-right"><p>Upper TB/day</p></th>
+<th class="head"><p>At 8 TB/day</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Neither</p></td>
+<td class="text-right"><p>15.10</p></td>
+<td class="text-right"><p>0.00</p></td>
+<td class="text-right"><p>15.10</p></td>
+<td class="text-right"><p>8.640</p></td>
+<td><p>Over budget</p></td>
+</tr>
+<tr class="row-odd"><td><p>B</p></td>
+<td class="text-right"><p>13.10</p></td>
+<td class="text-right"><p>1.09</p></td>
+<td class="text-right"><p>14.19</p></td>
+<td class="text-right"><p>7.786</p></td>
+<td><p>Pass</p></td>
+</tr>
+<tr class="row-even"><td><p><strong>A</strong></p></td>
+<td class="text-right"><p><strong>11.10</strong></p></td>
+<td class="text-right"><p><strong>3.50</strong></p></td>
+<td class="text-right"><p><strong>14.60</strong></p></td>
+<td class="text-right"><p><strong>6.078</strong></p></td>
+<td><p><strong>Winner</strong></p></td>
+</tr>
+<tr class="row-odd"><td><p>Both</p></td>
+<td class="text-right"><p>9.10</p></td>
+<td class="text-right"><p>3.50</p></td>
+<td class="text-right"><p>12.60</p></td>
+<td class="text-right"><p>5.224</p></td>
+<td><p>Pass</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="request-a-recommendation">
+<h3>Request a recommendation<a class="headerlink" href="#request-a-recommendation" title="Link to this heading"></a></h3>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">mori.umbp_tuning</span><span class="w"> </span><span class="kn">import</span> <span class="n">optimize</span>
+
+<span class="c1"># This profile starts at the beginning of the accounting day.</span>
+<span class="n">result</span> <span class="o">=</span> <span class="n">optimize</span><span class="o">.</span><span class="n">tune</span><span class="p">(</span>
+    <span class="n">samples</span><span class="p">,</span> <span class="n">protect</span><span class="o">=</span><span class="p">(</span><span class="s2">"umbp.state.1"</span><span class="p">,),</span> <span class="n">controls</span><span class="o">=</span><span class="p">(</span><span class="s2">"demote"</span><span class="p">,),</span>
+    <span class="n">facts</span><span class="o">=</span><span class="p">{</span>
+        <span class="s2">"umbp.ssd_write_budget_tb_per_day"</span><span class="p">:</span> <span class="mf">8.0</span><span class="p">,</span>
+        <span class="s2">"umbp.ssd_write_spent_bytes"</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>
+    <span class="p">},</span>
+<span class="p">)</span>
+<span class="n">decision</span> <span class="o">=</span> <span class="n">result</span><span class="p">[</span><span class="s2">"why"</span><span class="p">][</span><span class="s2">"decision"</span><span class="p">]</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">decision</span><span class="p">[</span><span class="s2">"outcome"</span><span class="p">],</span> <span class="n">result</span><span class="p">[</span><span class="s2">"values"</span><span class="p">],</span> <span class="n">decision</span><span class="p">[</span><span class="s2">"score"</span><span class="p">])</span>
+</pre></div>
+</div>
+<p>The example returns <code class="docutils literal notranslate"><span class="pre">{&quot;umbp.state.20.demote&quot;:</span> <span class="pre">False}</span></code>. For a mid-day window,
+provide the actual prior spend and <code class="docutils literal notranslate"><span class="pre">umbp.ssd_write_left_s</span></code> at its end.
+If other writers share the SSD, include both their bytes written through
+the last sample (<code class="docutils literal notranslate"><span class="pre">umbp.ssd_write_other_spent_bytes</span></code>) and their estimated
+rate for the rest of the day (<code class="docutils literal notranslate"><span class="pre">umbp.ssd_write_other_bytes_per_s</span></code>).</p>
+<p>Use at least two samples with increasing timestamps, unchanged pool rules
+and no store restart. Incomplete evidence can prevent a recommendation.
+The budget filters predictions. It cannot enforce a physical write cap.
+Other keys can occupy the freed space, and a demotion can duplicate a key
+already on SSD. Measure device writes again after applying a policy.</p>
+<p>By default the optimizer checks all combinations through 20,000 policies,
+then uses a bounded beam search for larger spaces. Ties favor the current
+policy, then fewer and milder changes. Check <code class="docutils literal notranslate"><span class="pre">decision[&quot;search&quot;]</span></code> for coverage
+and <code class="docutils literal notranslate"><span class="pre">decision[&quot;outcome&quot;]</span></code> to distinguish keeping the current policy from
+having insufficient evidence or finding no feasible change. The caller
+decides whether to apply the recommendation.</p>
+</section>
+</section>
+<section id="one-settings-document-mori-umbp-settings">
+<h2>One settings document: <code class="docutils literal notranslate"><span class="pre">mori</span> <span class="pre">umbp</span> <span class="pre">settings</span></code><a class="headerlink" href="#one-settings-document-mori-umbp-settings" title="Link to this heading"></a></h2>
+<p>A tool that tunes several components the same way needs none of the names above if each
+component tells its settings in one shape. <code class="docutils literal notranslate"><span class="pre">mori</span> <span class="pre">umbp</span> <span class="pre">settings</span></code> serves a store’s rules and
+watermarks that way (<code class="docutils literal notranslate"><span class="pre">mori.umbp_tuning.settings</span></code>), over HTTP:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p></p></th>
+<th class="head"><p></p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">GET</span> <span class="pre">/settings</span></code></p></td>
+<td><p>every setting with its type, its range or its steps, <code class="docutils literal notranslate"><span class="pre">current_value</span></code> and <code class="docutils literal notranslate"><span class="pre">initial_value</span></code>; <code class="docutils literal notranslate"><span class="pre">revision</span></code> and <code class="docutils literal notranslate"><span class="pre">boot_id</span></code>; <code class="docutils literal notranslate"><span class="pre">advice</span></code>; the last <code class="docutils literal notranslate"><span class="pre">operations</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">POST</span> <span class="pre">/settings</span></code></p></td>
+<td><p>Submit <code class="docutils literal notranslate"><span class="pre">values</span></code> with optional <code class="docutils literal notranslate"><span class="pre">if_revision</span></code>, <code class="docutils literal notranslate"><span class="pre">if_boot_id</span></code> and <code class="docutils literal notranslate"><span class="pre">operation_id</span></code>. Responses include <code class="docutils literal notranslate"><span class="pre">200</span></code> confirmed, <code class="docutils literal notranslate"><span class="pre">400</span></code> invalid, <code class="docutils literal notranslate"><span class="pre">409</span></code> conflict, <code class="docutils literal notranslate"><span class="pre">401</span></code> / <code class="docutils literal notranslate"><span class="pre">403</span></code> access denied, <code class="docutils literal notranslate"><span class="pre">415</span></code> wrong content type and <code class="docutils literal notranslate"><span class="pre">500</span></code> unconfirmed.</p></td>
+</tr>
+</tbody>
+</table>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">UMBP_ADMIN_KEY</span><span class="o">=</span>...<span class="w"> </span>mori<span class="w"> </span>umbp<span class="w"> </span>settings<span class="w"> </span>--address<span class="w"> </span>unix:/tmp/umbp.sock<span class="w"> </span>--port<span class="w"> </span><span class="m">9400</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--admin-key-env<span class="w"> </span>UMBP_ADMIN_KEY<span class="w"> </span>--metrics-url<span class="w"> </span>http://127.0.0.1:9092/metrics<span class="w"> </span>--tiers<span class="w"> </span>DRAM,SSD
+curl<span class="w"> </span>-s<span class="w"> </span>http://127.0.0.1:9400/settings<span class="w"> </span><span class="p">|</span><span class="w"> </span>python3<span class="w"> </span>-m<span class="w"> </span>json.tool
+</pre></div>
+</div>
+<ul class="simple">
+<li><p>A name is the library’s without <code class="docutils literal notranslate"><span class="pre">umbp.</span></code>: <code class="docutils literal notranslate"><span class="pre">state.32.admit</span></code>, <code class="docutils literal notranslate"><span class="pre">watermarks.DRAM.high</span></code>. The
+document’s <code class="docutils literal notranslate"><span class="pre">component</span></code> is <code class="docutils literal notranslate"><span class="pre">umbp</span></code>, so a reader that names a setting <code class="docutils literal notranslate"><span class="pre">&lt;component&gt;.&lt;name&gt;</span></code> has
+the library’s names again.</p></li>
+<li><p>Types, ranges and texts are <code class="docutils literal notranslate"><span class="pre">catalog()</span></code>’s knobs; <code class="docutils literal notranslate"><span class="pre">retain_s</span></code> is told as its steps. A chain
+pool’s <code class="docutils literal notranslate"><span class="pre">admit</span></code> and <code class="docutils literal notranslate"><span class="pre">demote</span></code> are listed as fixed. A class is a setting once the store has seen
+a key of it, so the document grows while the store runs.</p></li>
+<li><p>A watermark’s range is what one write may set now: the pair stays in order, and a drop is
+one <code class="docutils literal notranslate"><span class="pre">MARK_STEP</span></code> or as far as the value the store started with.</p></li>
+<li><p>Nothing is kept but the last 16 operations; every request reads the store. <code class="docutils literal notranslate"><span class="pre">initial_value</span></code>
+is the store’s <code class="docutils literal notranslate"><span class="pre">table_at_start</span></code> and <code class="docutils literal notranslate"><span class="pre">at_start</span></code>, <code class="docutils literal notranslate"><span class="pre">revision</span></code> the sum of the versions the store
+counts, <code class="docutils literal notranslate"><span class="pre">boot_id</span></code> its <code class="docutils literal notranslate"><span class="pre">started_unix_s</span></code>. A change by another path (<code class="docutils literal notranslate"><span class="pre">mori</span> <span class="pre">umbp</span> <span class="pre">apply</span></code>, an
+engine) is in the next read, and a write held to an older <code class="docutils literal notranslate"><span class="pre">revision</span></code> is refused.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">advice</span></code> contains up to <code class="docutils literal notranslate"><span class="pre">--top-k</span></code> complete alternatives (default 5) from
+<code class="docutils literal notranslate"><span class="pre">optimize.tune(...)[&quot;items&quot;]</span></code>. The shortlist takes the best change for
+each distinct combination of actions, then fills spare slots with other
+classes and numeric variants. It lists the chosen alternatives in score order.
+Multi-tier eviction weights have equal read estimates. For replay, try the
+largest weight whose estimated top-tier lifetime still covers the last
+observed reuse bucket. For example, with 95 seconds of turnover and reuse
+through 16 seconds, weight 4 leaves about 24 seconds and weight 8 leaves 12.
+The standalone result includes the option to keep the current table. Replay
+can still consider a lower-ranked change. GET never applies a policy.
+A new boot or revision requires fresh samples.</p></li>
+<li><p>Set <code class="docutils literal notranslate"><span class="pre">--window</span></code> longer than <code class="docutils literal notranslate"><span class="pre">--every</span></code> to allow for sampling overhead. Advice
+requires at least two samples in the window and expires if sampling stops.</p></li>
+<li><p>For a rolling budget, pass <code class="docutils literal notranslate"><span class="pre">Store(...,</span> <span class="pre">facts=callback)</span></code> where <code class="docutils literal notranslate"><span class="pre">callback(samples)</span></code>
+returns the accounting facts for that window. The CLI settings server
+has no source of daily spend and defaults to ranking reads alone.</p></li>
+<li><p>With TRIM, use <code class="docutils literal notranslate"><span class="pre">umbp_settings</span></code> with <code class="docutils literal notranslate"><span class="pre">own_advice:</span> <span class="pre">false</span></code>, enable planner hints
+and verify which proposals were replayed. Check the whole policy and current
+budget before applying it. Splitting a policy can invalidate its estimate.
+Use <code class="docutils literal notranslate"><span class="pre">if_boot_id</span></code> and <code class="docutils literal notranslate"><span class="pre">if_revision</span></code>, then read back the settings.</p></li>
+<li><p>A write needs <code class="docutils literal notranslate"><span class="pre">Authorization:</span> <span class="pre">Bearer</span> <span class="pre">&lt;key&gt;</span></code>, the key in the environment variable
+<code class="docutils literal notranslate"><span class="pre">--admin-key-env</span></code> names. <code class="docutils literal notranslate"><span class="pre">--open-writes</span></code> checks none: for an address only a gateway that
+checks can reach. Reads are open.</p></li>
+</ul>
+<p>The service validates all values before writing. Each pool table or watermark pair
+is updated atomically. A request spanning several updates uses best-effort rollback.
+Even a successful rollback can advance the revision or leave keys evicted.
+After a <code class="docutils literal notranslate"><span class="pre">500</span></code>, read the settings again before retrying. Use one writer per store
+because another client can change the rules between the revision check and the write.</p>
+</section>
+<section id="limits-it-brings">
+<h2>Limits it brings<a class="headerlink" href="#limits-it-brings" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">umbp_no_refused.&lt;pool&gt;.&lt;tag&gt;</span></code>: the share of a class’s puts that are refused for lack of room
+stays under a tolerance, counted only while the class may demote.</p></li>
+<li><p>The catalog’s <code class="docutils literal notranslate"><span class="pre">ssd_write_budget</span></code> compares measured SSD bytes per second with
+<code class="docutils literal notranslate"><span class="pre">umbp.ssd_write_budget_tb_per_day</span> <span class="pre">×</span> <span class="pre">10¹²</span> <span class="pre">/</span> <span class="pre">86400</span></code>. The optimizer separately
+projects total bytes for the day using prior spend and time remaining.</p></li>
+</ul>
+</section>
+<section id="tests">
+<h2>Tests<a class="headerlink" href="#tests" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">tests/python/umbp/test_umbp_optimize.py</span></code> checks the worked example and
+compares decisions against exhaustive search on small inputs.</p>
+<p><code class="docutils literal notranslate"><span class="pre">tests/python/umbp/test_umbp_tuning.py</span></code> (the package), <code class="docutils literal notranslate"><span class="pre">tests/python/umbp/test_umbp_autotune.py</span></code>
+(<code class="docutils literal notranslate"><span class="pre">autotune</span></code>), <code class="docutils literal notranslate"><span class="pre">tests/python/umbp/test_umbp_settings.py</span></code> (the settings document, over a stand-in
+for the store) and <code class="docutils literal notranslate"><span class="pre">tests/python/umbp/test_umbp_entry.py</span></code> (the <code class="docutils literal notranslate"><span class="pre">mori</span> <span class="pre">umbp</span></code> command) need no
+store and no native module.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="umbp-pool-rules.html" class="btn btn-neutral float-left" title="Pool rules: per-pool management policy" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="umbp-kv-indexer-export.html" class="btn btn-neutral float-right" title="UMBP → SGLang KV Indexer" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2026, AMD.
+      <span class="lastupdated">Last updated on 2026-12-22.
+      </span></p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>
