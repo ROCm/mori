@@ -257,6 +257,53 @@ TEST_F(L1PeerRpcTest, ReleaseTimeoutDoesNotUnpinAndConfirmedRetryIsIdempotent) {
   CheckReadTimeout(ControlledPeer::Block::kReleaseRequest);
 }
 
+// A store that takes what it is given: the server over it writes its own
+// last copies, which is what Holds asks.
+class TakingStore final : public BackingStore {
+ public:
+  bool AddMemory(void*, uint64_t, int, std::string*, const ExternalMemory* = nullptr) override {
+    return true;
+  }
+  void RemoveMemory(void*) override {}
+  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+    return std::vector<bool>(blocks.size(), true);
+  }
+  std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
+    return std::vector<bool>(blocks.size(), false);
+  }
+  std::vector<bool> Contains(const std::string&, const std::vector<std::string>& keys) override {
+    return std::vector<bool>(keys.size(), false);
+  }
+};
+
+TEST_F(L1PeerRpcTest, HoldsAnswersPerKeyAndAnOwnerFromBeforeTheCallHoldsNothing) {
+  auto writer = std::make_shared<PoolManager>(std::make_shared<RpcMemory>());
+  writer->SetBackingStore(std::make_shared<TakingStore>(), BackingStoreOptions{});
+  Attach(*writer, "source");
+  ASSERT_EQ(writer->Allocate("source", 1).slots, (std::vector<uint32_t>{0}));
+  ASSERT_TRUE(writer->Apply("source", {{OpKind::kPublish, 0, "a"}}).ok);
+  auto service = MakeL1PoolService(writer);
+  PeerServer current(*service);
+  const auto answer = current.peer->Holds("g", {"missing", "a"}, {16});
+  ASSERT_TRUE(answer.status.ok) << answer.status.error;
+  EXPECT_EQ(answer.held, (std::vector<bool>{false, true}));
+  EXPECT_FALSE(current.peer->Holds("g", {"a"}, {17}).status.ok);  // another shape, as PeerProbe
+  // The asker's store generation travels with the question.
+  EXPECT_EQ(current.peer->Holds("g", {"a"}, {16}, "", 7).held, (std::vector<bool>{false}));
+  // A server with no store under its pools writes nothing: it holds nothing.
+  auto bare = MakeL1PoolService(std::shared_ptr<PoolManager>(owner.get(), [](PoolManager*) {}));
+  PeerServer unbacked(*bare);
+  EXPECT_EQ(unbacked.peer->Holds("g", {"a"}, {16}).held, (std::vector<bool>{false}));
+  // ControlledPeer implements the service as it was before PeerHolds: the
+  // call comes back UNIMPLEMENTED, and nothing counts as held.
+  ControlledPeer old(owner.get());
+  PeerServer old_server(old);
+  const auto none = old_server.peer->Holds("g", {"a"}, {16});
+  EXPECT_FALSE(none.status.ok);
+  EXPECT_TRUE(none.held.empty());
+  EXPECT_TRUE(old_server.peer->Probe("g", {"a"}, {16}).status.ok);  // the peer itself is fine
+}
+
 class L1PeerWireTest : public ::testing::TestWithParam<std::tuple<uint32_t, uint32_t, uint32_t>> {};
 
 TEST_P(L1PeerWireTest, DictionaryRoundTripPreservesRegionsAndOneReplayableGrant) {
@@ -398,6 +445,36 @@ TEST(L1ClientPolicyTest, IPCPreservesRestartDetachAndFabricKeepsItsFence) {
   L1Client unknown(server.address);
   ASSERT_TRUE(unknown.Open("pool").status.ok);
   EXPECT_TRUE(unknown.Fetch("pool", {"a"}).completion_unknown);
+}
+
+// A service that answers BindLayout with a given named_layout_version: 0 is
+// what one from before named layouts leaves there.
+class LayoutReplyService final : public ControlledPeer {
+ public:
+  std::atomic<uint32_t> named_layout_version{0};
+  grpc::Status BindLayout(grpc::ServerContext*, const pb::BindLayoutRequest*,
+                          pb::StatusResponse* out) override {
+    out->set_ok(true);
+    out->set_named_layout_version(named_layout_version);
+    return grpc::Status::OK;
+  }
+};
+
+TEST(L1ClientPolicyTest, NamedLayoutNeedsAServiceThatSaysItBindsByName) {
+  LayoutReplyService service;
+  PeerServer server(service);
+  L1Client client(server.address);
+  const Layout named{1, {{0, 16, "target/K/0"}}};
+  const Layout positional{1, {{0, 16}}};
+  // An old service ignores the identities and binds by position: refused for
+  // a named layout, fine for a positional one.
+  EXPECT_FALSE(client.BindLayout("pool", named).ok);
+  EXPECT_TRUE(client.BindLayout("pool", positional).ok);
+  // The field is a flag: any value but 0 says the service bound by name.
+  for (uint32_t version : {1u, 2u, 7u}) {
+    service.named_layout_version = version;
+    EXPECT_TRUE(client.BindLayout("pool", named).ok) << version;
+  }
 }
 
 TEST(L1ClientPolicyTest, CommitOptionalDeadlineBoundsAnUnresponsiveControlRPC) {

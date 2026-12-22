@@ -43,7 +43,8 @@ tenants because a descriptor holder controls its own mappings.
 
 GPU ordinals and visibility must match between each worker and its service.
 Install matching MORI Python and native packages on all workers and services
-(`NATIVE_L1_FABRIC_VERSION=3`, named-layout API v1). Attach preserves main's
+(`mori.umbp_l1.require_native_l1_support` tells whether the extension serves
+FABRIC; `NATIVE_L1_FABRIC_VERSION` is deprecated and not to be compared). Attach preserves main's
 `part` / `num_parts` fields 7 / 8 and `external_kind` field 9; Python Attach
 and Commit preserve main's positional part arguments. Pass `external_kind`
 and `timeout_ms` by keyword. Rebuild both clients and services together for

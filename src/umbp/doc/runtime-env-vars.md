@@ -170,8 +170,8 @@ win. Set them before constructing the config — they are read once, there.
 | `UMBP_SPDK_PROXY_DATA_PER_CHANNEL_MB` (alias `UMBP_SPDK_PROXY_DATA_MB`) | `32` | MB of SHM data region per channel. |
 | `UMBP_SPDK_PROXY_BIN` | (auto) | Path to the `spdk_proxy` binary. The Python `mori.umbp` package auto-fills this from the packaged binary. |
 | `UMBP_SPDK_PROXY_AUTO_START` | `1` | Auto-spawn the proxy daemon if not already running. |
-| `UMBP_SPDK_PROXY_ALLOW_BORROW` | `0` | Allow tenants to borrow capacity from the shared pool. |
-| `UMBP_SPDK_PROXY_RESERVED_SHARED_BYTES` | `0` | Reserved shared bytes that cannot be borrowed. |
+| `UMBP_SPDK_PROXY_ALLOW_BORROW` | `0` | Accepted for compatibility. The proxy warns on nonzero values and enforces tenant quotas without borrowing. |
+| `UMBP_SPDK_PROXY_RESERVED_SHARED_BYTES` | `0` | Bytes excluded from the capacity available to tenants. |
 
 ---
 
@@ -234,14 +234,41 @@ dropped, not written.
 | Env var | Default | Description |
 |---|---|---|
 | `UMBP_L1_DRAM_STORE` | `0` | `1`: put the store under the L1 pools. Needs the server's store on the DRAM medium. With a master, also needs the ranged scratch arenas (`UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES`, a shard at least one slot large): a slot the master routes to another node is assembled there before it is sent, and one read from another node is staged there or in this node's DRAM. |
-| `UMBP_L1_DRAM_WRITE` | `ahead` | `publish`: write-through. Every published block is offered to the store as soon as its owner's writes have landed, the newest first, whether or not it is cold, held or a last copy; the first holder whose copy has landed writes it, once. For a store other ranks and nodes read what a rank has just computed from, and one that must already hold a block when an eviction that does not wait takes it. `UMBP_L1_DRAM_AHEAD` and the write at eviction stay as the fallback for a block the store refused. |
+| `UMBP_L1_DRAM_WRITE` | `ahead` | `adaptive` starts with publish writes and retains loaded copies until the first store pressure signal. It then follows the configured ahead and eviction rules and honors load removal. See the transition details below. `publish`: write-through. Every published block is offered to the store as soon as its owner's writes have landed, the newest first, whether or not it is cold, held or a last copy; the first holder whose copy has landed writes it, once. For a store other ranks and nodes read what a rank has just computed from, and one that must already hold a block when an eviction that does not wait takes it. `UMBP_L1_DRAM_AHEAD` and the write at eviction stay as the fallback for a block the store refused. |
 | `UMBP_L1_DRAM_AHEAD` | `0` | Fraction of each pool's slots (`0`..`1`) whose content -- the cached last copies an eviction takes next -- a background thread keeps already written, so the eviction does not wait for the write. |
+| `UMBP_L1_PEER_LAST_COPY` | `0` | `1`: a last copy here that a peer server (`UMBP_L1_PEERS`) also holds in its pools is not written by this server. The writer ahead asks the peers which of the last copies it is about to write they hold (`PeerHolds`, one call per peer for each window of keys, the window being the one a peer read uses; no read reference taken), leaves those alone and remembers the answer with the slot; an eviction asks nobody and drops, without a write, a slot whose answer is younger than `UMBP_L1_PEER_LAST_COPY_TTL_MS`. Everything else is written as before. The peer is then the only one that can write such a block, and answers that it holds a key only when it will: its pools have the store under them, it writes at eviction (`UMBP_L1_DRAM_STORE=1` and `UMBP_L1_DRAM_WRITE_AT_EVICTION=1` there), this switch is off there, it has not given the key to the store already, and it is in the same key space of the store as the asker. A `Clear` of a pool on either server moves that server's group to a key space of its own, so from then on nothing of that group is left to the peer until the server that cleared has restarted (both, if both did): a server that cleared stops asking and says so in its log, and a peer that cleared logs a warning when it is asked. **Set it on one side only, with a peer that writes its own last copies, and with both servers on one store** (the same master): with any other peer nothing is left to it and every last copy is written here as without the switch, and a server without a master switches it off. A key the store gives up on this server's request (`UMBP_L1_DRAM_LOAD_REMOVE=1`), that this node's store drops on its own, or that a `Clear` moved to another key space loses the answer it had and is asked about again; a copy the master placed on another node is dropped there, which this server is not told, as for a key it wrote itself. A peer that crashes, whose engine reopens, detaches or clears the pool holding the block, whose owner skips the queued save of the block at a reservation fence (`drop_queued`, counted in the peer's `dropped_queued_slots`), or whose eviction write fails, still loses a block left to it, and no counter on this side says so. Needs `UMBP_L1_DRAM_AHEAD` > 0 here (only slots the writer ahead reaches are asked about: with `0` nothing changes) and `UMBP_L1_PEER_SOURCE=1` on both sides. A peer that does not know the call, does not answer, or refuses it (another layout of the group) counts as holding nothing, for every pool of this server, and is asked again 30 s later. While a peer does not answer, the pool being asked about is busy for up to the call's deadline (2 s per peer): an `Open`, `Clear`, `Detach`, re-bind or replacing `Attach` of it that does not get through within its own 2 s wait fails and has to be tried again, as during a peer read, and the server's one writer thread writes nothing meanwhile. Not applied to write-through (`UMBP_L1_DRAM_WRITE=publish`). Per-pool stats, also at the end of the `backing store pool=` log line while the switch is on: `peer_held_ahead_slots` (slots left unwritten ahead on a peer's answer), `peer_held_evictions` (last copies dropped at eviction on such an answer; not in `lost_slots`), `peer_holds_calls` and `peer_holds_keys`. |
+| `UMBP_L1_PEER_LAST_COPY_TTL_MS` | `10000` | How long an eviction believes a peer's answer that it holds a key. The writer ahead asks again once an answer is half that old. An eviction that finds an older answer, or none, writes the block as without the switch. |
 | `UMBP_L1_DRAM_WRITE_AT_EVICTION` | `1` | `0`: an eviction never waits for the store; a last copy the store was not given beforehand is lost and counted (`lost_slots`). |
 | `UMBP_L1_STORE_EVICT_HELD` | `1` | The store evicts on its own, at its watermarks, and tells the pools what it drops: a key dropped while a pool still holds it is written again before its last L1 copy goes (or counted in `lost_slots`), never believed stored. With `1`, a store that has to evict (no master, or `UMBP_EVICTION_MODE=local`) is also named the keys the pools still hold, the most recently used first, and drops those before its own coldest: the pools' memory then adds to the store's instead of holding a second copy of the same blocks. Naming a key changes nothing: it counts as stored until the store reports its drop. Never named: the coldest slots of a pool (twice `UMBP_L1_DRAM_AHEAD` of it), which are what L1 evicts next. `0`: the store's own order only; the reports stay. Per-pool stats: `store_released_slots` (keys named, dropped or not), `store_dropped_held_slots` (dropped while a pool held them: nothing lost), `store_dropped_keys` (every key the store dropped, a count of the group; minus the held ones over all pools, the keys really gone). |
 | `UMBP_L1_DRAM_LOAD_REMOVE` | `0` | `1`: load and remove. Once a pool has loaded a block from the store, the store gives its copy up, so the block is in L1 or in the store, not in both, and it re-enters the store with the age of its last use when its last L1 copy is evicted. Needs `UMBP_L1_DRAM_WRITE_AT_EVICTION=1`; ignored (with a warning) without it. A copy a reader still leases is asked for twice more, 2.5 s apart, and kept if still leased. |
 | `UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS` | `3000` | How long after the load the store is asked to give its copy up. |
 | `UMBP_L1_DRAM_THREADS` | `4` | Store calls one burst of evictions, or one load, is split over. |
 | `UMBP_L1_KEEP_COPIES` | `1` | Copies of a key eviction keeps in L1: a pool gives up a copy that this many other pools hold a newer copy of before it gives up its coldest slot. `0`: least recently released. |
+
+### Adaptive L1 writeback
+
+Set `UMBP_L1_DRAM_WRITE=adaptive` on the L1 service. Initially, offer each
+published block to the background writer and keep a copy in the store after
+loading. The first request for space through held-key reporting (positive
+byte and key limits), or the first nonempty eviction notice for a known
+store space, changes the policy for all pools backed by this store.
+
+From that point, new publications use `UMBP_L1_DRAM_AHEAD` and
+`UMBP_L1_DRAM_WRITE_AT_EVICTION`. If `UMBP_L1_DRAM_LOAD_REMOVE=1`, future
+loads use the configured removal delay. Previously loaded copies remain
+eligible for ordinary store eviction. Outstanding copies and queued publish
+hints can still drain. Hints identify slots, so a reused slot can contribute
+an extra write after the switch.
+
+The switch stays in effect until the backing store is cleared or replaced.
+A pool clear or a temporary fall in utilization does not reset the policy.
+Without a pressure signal, the service stays in its initial mode.
+
+Keep a write path for after the switch: `UMBP_L1_DRAM_AHEAD` above 0,
+`UMBP_L1_DRAM_WRITE_AT_EVICTION=1` (the default), or both. With
+`UMBP_L1_DRAM_AHEAD=0` and `UMBP_L1_DRAM_WRITE_AT_EVICTION=0` nothing is
+written once the store has asked for space, and every last copy evicted from
+L1 after that is lost. The service warns about this combination at startup.
 
 The L1 stats (`Stats` RPC, `L1Client.stats()`) say what the store was given:
 `written_back_slots` (at eviction), `written_ahead_slots` (before it,
