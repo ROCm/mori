@@ -128,7 +128,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 28
+G2_VER = 29
 #: ``tail``: an item claims its next ticket in its epilogue from this many rounds of tickets before the last one
 G2_LATE_ROUNDS = 3
 #: trace stamps per workgroup (int64) and items stamped per workgroup; item k's epilogue steps at
@@ -3885,9 +3885,11 @@ def compile_gemm2_8wave_sdma(
                                     fx.Int32(1), fx.Int32(0)
                                 )
                                 nq_u = (one_q != fx.Int32(0)).select(one_u, nq_u)
-                            n_rep = last.select(
-                                nq_u * fx.Int32(RET_PROG_LAG), fx.Int32(0)
+                            # (as many bytes in a run of fewer than RP rows, whose packets hold one)
+                            n_rep = nq_u * (kp == fx.Int32(RP)).select(
+                                fx.Int32(RET_PROG_LAG), fx.Int32(RP * RET_PROG_LAG)
                             )
+                            n_rep = last.select(n_rep, fx.Int32(0))
                             n_t = (
                                 n_reg
                                 + pn

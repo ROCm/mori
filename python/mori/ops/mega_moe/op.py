@@ -490,7 +490,7 @@ def _stage1_tables(world_size, max_tok, topk, epr, inter, device) -> _Stage1Tabl
 def _stage2_layout(
     world_size, max_tok, topk, hidden, send_slack, b16=False
 ) -> tuple[ArenaLayout, int]:
-    """The return window ``[ S | R | inv | sig | flags | done | counter ]`` and the byte offset of
+    """The return window ``[ S | R | inv | flags | done | counter ... ]`` and the byte offset of
     ``comb_inp`` behind it (the rows past the end of ``S``). ``b16``: bf16 rows."""
     row_bytes = _row_bytes(hidden, b16)
     slot_cap = max_tok * topk

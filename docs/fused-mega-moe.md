@@ -113,8 +113,8 @@ workgroup 0 as the comm workgroup.
    buffer, and workgroup 0 puts them back to the token owners as soon as
    their tiles have stored, in SDMA packets of one size posted back to back.
 5. After one grid barrier, the combine sums each token's rows. With FP8 rows,
-   and BF16 rows on every layout but Kimi K3, on most calls, it sums the tokens
-   whose rows have landed while the rest of the return lands: behind every 32
+   and BF16 rows on the DeepSeek V4 and MiniMax M3 layouts, on most calls, it
+   sums the tokens whose rows have landed while the rest of the return lands: behind every 32
    rows of a run the sender puts a 4-byte copy of how many have landed (all but
    each queue's last 8 packets) into the receiver's progress word. The sums
    stop once every completion packet is in. Each queue's completion packet

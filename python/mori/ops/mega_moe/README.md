@@ -270,7 +270,7 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
   (`window_bytes_for(...)`: two, three with the small path) plus its two device
   communicators and the VMM rounding. Pass the constructor's `small`,
   `comb_rows`, `send_slack` and `inter` (without `inter` it is an upper bound:
-  3001 MiB instead of 1632 for Kimi K3 at `m_max` 16384), and add the needs of
+  3513 MiB instead of 2144 for Kimi K3 with FP8 rows at `m_max` 16384), and add the needs of
   every other operator on the communicator. An op closed and built again on the
   same communicator can need the size twice. The fused shared expert's buffers
   are ordinary device memory, outside the windows; on the big path they hold
@@ -347,9 +347,9 @@ BF16 rows), posted back to back with no signal between them (rows past the
 send buffer are stored by the CUs). With the shared expert on the big path, a
 workgroup with no GEMM2 item left takes the shared expert's tiles from per-XCD
 queues, its XCD's first. (6) After one grid barrier, the combine sums each
-token's rows (plus the shared row). With FP8 rows, and BF16 rows on every
-layout but Kimi K3, on most calls, it does not wait for the whole return:
-behind every 32 rows of a run the sender also puts, on each queue it uses, a
+token's rows (plus the shared row). With FP8 rows, and BF16 rows on the
+DeepSeek V4 and MiniMax M3 layouts, on most calls, it does not wait for the
+whole return: behind every 32 rows of a run the sender also puts, on each queue it uses, a
 4-byte copy of how many of the run's rows have landed (all but each queue's
 last 8 packets, with the call number's low bits on top) into the receiver's
 progress word, and each wave sums the tokens whose rows are all below their
@@ -357,10 +357,11 @@ senders' words while the rest is still landing, until every completion packet
 is in. Each queue's completion packet follows 8 repeats of the queue's last
 packet, so once it is in, every row of that queue has landed and the tokens
 left are summed then; only a workgroup with a row the CUs stored (past the
-send buffer) or an inv entry not yet in waits for the senders' flags. A row
-merged into its token's final row never lands: the rank that merged it writes
-`INV_MERGED` into the token's slot at the owner. Kimi K3's BF16 rows wait for
-the flags and the completion packets.
+send buffer), a `-1` id or an inv entry not yet in waits for the senders'
+flags. A row merged into its token's final row never lands: the rank that
+merged it writes `INV_MERGED` into the token's slot at the owner. The other
+calls (with BF16 rows, all of Kimi K3 and of other shapes) wait for the flags
+and the completion packets.
 
 Tile sizes, GEMM2 items, the layout and the combine are chosen per call from
 this rank's token count and `max_tokens`; each choice is a separate build, and
@@ -389,7 +390,8 @@ Why these choices (measured on MI355X):
   call: with the rule above, calls with uneven token counts and FP8 rows take
   13-27% less time.
 - Return packets have one size, about 20 KB, where a copy engine reaches the
-  link's rate; no doorbell puts a small copy before a large one. They leave
+  link's rate; a progress word goes only between two of them, never first or
+  last in a doorbell. They leave
   earlier than large chunks, so less of the return is left when GEMM2 ends. A
   run's remainder goes as a full packet that ends at its last row.
 - Large calls on 4 ranks send the return over both SDMA engines of a link,
@@ -403,9 +405,9 @@ Why these choices (measured on MI355X):
   less).
 - From T 4096 the return keeps each link busy from its first put to its last
   landing: the bytes of the return, not their order, set its tail.
-- Routed-only calls of up to 1024 to 1280 tokens with FP8 rows (2048 on V4.1
-  Flash EP8) and 512 to 639 with BF16 rows (`_G2_TAIL` in `op.py`) end GEMM2
-  differently: its last three rounds of items claim the next one at their
+- Routed-only calls of up to 768 to 1280 tokens with FP8 rows (2048 on V4.1
+  Flash EP8) and 256 to 639 with BF16 rows (`_G2_TAIL` in `op.py`; not on
+  DeepSeek V4 EP4) end GEMM2 differently: its last three rounds of items claim the next one at their
   epilogue, and the last round runs its full row tiles first. With the shared
   expert, its tiles fill that tail instead, and the change made the call
   0.5-3.3% slower, so a shared-expert op runs GEMM2 without it.

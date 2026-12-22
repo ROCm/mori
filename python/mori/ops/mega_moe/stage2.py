@@ -34,20 +34,21 @@ computing.
 Everything lives in ONE cco window, so ``put`` names the same window for source and destination
 and only the byte offsets differ::
 
-    [ S | R | inv | sig | flags | done | counter | end cells | prog | word sources ]
+    [ S | R | inv | flags | done | counter | end cells | prog | word sources ]
 
 ``inv[slot]`` is the landing row of the row for token slot ``slot`` (``origin_lid*topk + k``), with
 the sending rank above it (``INV_SRC_SHIFT``), or -1. The SENDER writes it -- GEMM2's comm waves
 (direct stores into the peer's window) -- so no index travels with the data and the receiver builds
-no table. ``sig`` is unused scratch.
+no table.
 
 Progress words: behind every so many rows of its run (a multiple of ``RET_PROG_ROWS``), a sender puts
 a 4-byte copy of the landing row its rows have reached, short of each queue's last ``RET_PROG_LAG``
 packets, into ``prog[q * npes + sender]`` on each queue ``q`` it uses, each from its own source cell,
 with the call number's low two bits on top. A sender on one queue marks its words ``PROG_ONE``: that
 word alone bounds its rows. Otherwise a row has landed when its landing row is below both of its
-sender's words. A queue's completion packet follows ``RET_PROG_LAG`` repeats of the queue's last packet,
-so once it is in, every row of that queue has landed. Block 0 of the combine zeroes the words once it
+sender's words. A queue's completion packet follows ``RET_PROG_LAG`` repeats of the queue's last packet
+(four or two times as many where a run is so short that its packets hold one row), so once it is in,
+every row of that queue has landed. Block 0 of the combine zeroes the words once it
 has seen every completion packet of the call.
 
 ``flags[src]`` says "src has posted call n and stored every inv entry of it"; the rows have landed when
@@ -128,7 +129,7 @@ OUT_ROW_P2P = -2
 
 #: ``inv`` of a slot whose row is in this rank's ``comb_inp`` (the P2P fallback).
 INV_P2P = -2
-#: ``inv`` of a slot whose row was added to another row of its token (merged fp8 return rows): nothing lands for it, so
+#: ``inv`` of a slot whose row was added to another row of its token (merged return rows): nothing lands for it, so
 #: the early combine does not wait for the slot
 INV_MERGED = -3
 
@@ -298,7 +299,7 @@ def build_combine(
     ``early`` (with ``opt`` and ``ld_first``, inside the fused kernel, two blocks a workgroup: after handoff B every
     S row is in): before A, each wave sums the block's tokens whose rows have all landed (the senders' progress words
     and completion packets), as they land, until every completion packet is in; A (the flags only), the acquire and B
-    then run only in a workgroup with a token left (P2P rows, inv entries not in yet). Same sums.
+    then run only in a workgroup with a token left (P2P rows, ``-1`` ids, inv entries not in yet). Same sums.
     Every variant's block 0 zeroes the progress words once every completion packet is in.
     """
     import mori.cco.device.flydsl as cco
