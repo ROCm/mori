@@ -159,8 +159,9 @@ a `swiglu_limit`. An explicit `small=` accepts the layout's activation or
 - `max_tokens=`: the largest `T` any rank passes in this call, the same value
   on every rank (`T <= max_tokens <= m_max`; a rank passing a different value
   hangs the call). `None` stands for `m_max`. It picks the path (small iff the
-  instance has one and `max_tokens` fits its capacity), the number of passes
-  and, on some layouts, the big-path build.
+  instance has one, `max_tokens` fits its capacity and the big path is not the
+  faster one there), the number of passes and, with this rank's `T`, the
+  big-path build.
 - `shared_dense=`: the layer's dense shared expert as the framework runs it,
   a callable `x -> bf16 [T, hidden]`, called on `stream` (not at `T = 0`).
   Pass it on every rank or on none. On a routed-only op the output is the
@@ -177,8 +178,10 @@ a `swiglu_limit`. An explicit `small=` accepts the layout's activation or
   small path automatically, and every call takes it.
 - An instance that serves prefill and decode: pass `small=512` (or 256) and
   `max_tokens` on every call; calls with `max_tokens <= 512` take the small
-  path. Without `max_tokens` every call takes the path of `m_max` (the big
-  path, as several passes when `m_max` is above one pass).
+  path. On a routed-only op some layouts switch earlier, where the big path is
+  faster (`_SMALL_TO` in `op.py`: from 305 to 481 tokens). Without
+  `max_tokens` every call takes the path of `m_max` (the big path, as several
+  passes when `m_max` is above one pass).
 - With DP attention, `max_tokens` is the maximum of the per-rank token counts
   the framework already gathers; in a CUDA graph, the graph's padded batch
   size. With TP attention every rank holds the same tokens: give each rank a
@@ -294,9 +297,10 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
   the big path too.
 - `comb_rows="bf16"` (default): each row returns as
   `bf16(f32(row) * f32(weight))`, as aiter's `combine_wire="bf16"`.
-- Merged rows: with BF16 rows on DeepSeek V4.1 Flash, V4 Pro and MiniMax M3
-  (8 and 4 ranks), in calls whose `max_tokens` (else `m_max`) is 1024 or more,
-  the row of a token's highest expert on another rank returns as
+- Merged rows: with BF16 rows on DeepSeek V4.1 Flash, V4 Pro and MiniMax M3,
+  in calls whose `max_tokens` (else `m_max`) is at least 513 on 4 ranks, and
+  896, 704 and 640 on 8 ranks, the row of a token's highest expert on another
+  rank returns as
   `bf16(f32(row) + f32(row_0) + f32(row_1))`, where `row_0` and `row_1` are
   its rows of the next lower experts on that rank (up to two, in expert
   order), which do not return. A token with a repeated expert id merges
@@ -311,14 +315,16 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
 Big path: one grid, one 512-thread workgroup per CU; workgroup 0 is the comm
 workgroup. (1) Every workgroup counts its tokens per destination rank and
 quantises them into a send buffer grouped by destination; a token goes to a
-rank once, whatever the number of its experts there. (2) Workgroup 0 puts each
+rank once, whatever the number of its experts there. Then it tells the
+receivers which token goes to which expert. (2) Workgroup 0 puts each
 destination's run with SDMA, one wave per destination posting all its chunks
 at once: 16 chunks of 32 rows, then 256-row chunks, each followed on the same
 queue by a 4-byte copy of the running chunk count into the receiver's ready
-word (no signal atomic per chunk); the first 512 rows leave before GEMM1.
-(3) Each receiver builds its expert-major tables from the counts the senders published, with no host round trip.
-(4) GEMM1 runs M tiles in the order their rows landed and publishes each GEMM2
-row tile. (5) A workgroup with no GEMM1 tile left takes GEMM2 items, each
+word (no signal atomic per chunk). The packets of the first 512 rows are
+written while the workers quantise, so those rows leave as soon as they are in
+memory. (3) Each receiver builds its expert-major tables from the counts the
+senders published, with no host round trip. (4) GEMM1 runs M tiles in the
+order their rows landed and publishes each GEMM2 row tile. (5) A workgroup with no GEMM1 tile left takes GEMM2 items, each
 waiting only for its own row tile; workgroup 0 puts the weighted rows back to
 the token owners as soon as their tiles have stored, in SDMA packets that all
 have one size (4 FP8 or 2 BF16 rows), posted back to back with no signal
@@ -334,15 +340,30 @@ words while the rest is still landing. Only the tokens left wait for the
 senders' flags.
 
 Tile sizes, GEMM2 items, the layout and the combine are chosen per call from
-this rank's token count (on some layouts also `max_tokens`); each choice is a
-separate build, and ranks may run different builds in one call. The big path
-owns two windows (dispatch, return), each with its own device communicator.
+this rank's token count and `max_tokens`; each choice is a separate build, and
+ranks may run different builds in one call. A rank with fewer than 3/4 of
+`max_tokens` takes the build of that many tokens: its experts get rows from
+every rank, whatever it sends itself. The big path owns two windows (dispatch,
+return), each with its own device communicator.
 
 Why these choices (measured on MI355X):
 
 - A signal atomic behind an SDMA copy costs the copy engine about 6 us; a 4-byte
   copy costs nothing at 16 rows or more a chunk. So dispatch chunks end with a
   ready word, and the first ones are small so that GEMM1 starts early.
+- An expert's rows fill whole 128-row GEMM1 tiles and one partly filled tail.
+  A tail runs only 32, 64 or 96 rows of MFMAs, and where many experts have at
+  most 16 rows too many, those rows run inside the tile before them (V4.1
+  Flash EP8 at T 1024: 0.98 of the time, V4 Pro EP8 0.97).
+- A workgroup claims its second GEMM1 tile under its first one, and the work
+  lists hold one row tile's items after the other: else all row tiles complete
+  at about the same time and GEMM2 starts late. With quantisation before the
+  route lists and the first packets written ahead, this took 1.3-2.5% off the
+  calls of 513 to 2048 tokens on all six layouts. There a call with every row
+  already in place is no faster: HBM (the weights) sets the pace.
+- A light rank that ran the build of its own few tokens held back the whole
+  call: with the rule above, calls with uneven token counts and FP8 rows take
+  13-27% less time.
 - Return packets have one size. A copy engine can stop for good after a doorbell
   that puts a small copy before a large one (one queue in millions of
   doorbells); packets of one size, about 20 KB, ran without a stop, also with
@@ -356,13 +377,12 @@ Why these choices (measured on MI355X):
   by as much as it saves or more.
 - From T 4096 the return keeps each link busy from its first put to its last
   landing: the bytes of the return, not their order, set its tail.
-- Some routed-only calls end GEMM2 differently: its last three rounds of
-  items claim the next one at their epilogue, and the last round runs its full
-  row tiles first. With the shared expert, its tiles fill that tail instead,
-  and the change made the call 0.5-3.3% slower (FP8 rows: V4.1 Flash EP8
-  T 513-2048, V4 Pro EP8 T 768-1024, MiniMax M3 EP8 T 1024 and EP4
-  T 513-1024; BF16 rows: V4.1 Flash EP8 T 1024), so a shared-expert op runs
-  GEMM2 without it.
+- Routed-only calls of up to about 1000 tokens (2048 on V4.1 Flash EP8 with
+  FP8 rows; `_G2_TAIL` in `op.py`) end GEMM2 differently: its last three rounds
+  of items claim the next one at their epilogue, and the last round runs its
+  full row tiles first. With the shared expert, its tiles fill that tail
+  instead, and the change made the call 0.5-3.3% slower, so a shared-expert op
+  runs GEMM2 without it.
 - Merged rows ([Numerics](#numerics)) send fewer bytes. A GEMM2 item first
   stores every row to its place. An item that holds final rows then waits for
   the items that hold the rows merged into them (one completion bit for each

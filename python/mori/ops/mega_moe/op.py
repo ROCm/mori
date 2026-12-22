@@ -85,7 +85,7 @@ _TILE_OPT = dict(
     hoist_prologue=True, kpipe=1, a_dbuf=1, xcd_order=True, xcd_steal=2, fin_off=True
 )
 #: at 128 rows an expert's tail tile runs 32 or 64 rows of MFMAs when the rest is padding (aiter's short and
-#: mid tails)
+#: mid tails; 64 or 96 rows in ``_KIND96_CALL``'s calls)
 _TILE_OPT_SBM = {
     128: dict(sa_pack=True, epi_remat=1, short_rows=32, mid_rows=64),
     64: dict(kunroll=2),
@@ -202,6 +202,14 @@ _PUB64_TO: dict[tuple, int] = {
         ((4, 32, 6144, 3072, 4), 416),  # MiniMax M3 EP4
     )
 }
+#: GEMM1's tail tiles run 64 or 96 rows (elsewhere 32 or 64) in calls of these tokens (inclusive), by the same key: where
+#: many experts get 65 to 96 rows past a multiple of 128
+_KIND96_CALL: dict[tuple, tuple] = {
+    (False, 8, 48, 7168, 3072, 6): (513, 800),  # V4 Pro EP8
+    (True, 8, 16, 6144, 3072, 4): (257, 352),  # MiniMax M3 EP8
+    (False, 4, 32, 6144, 3072, 4): (577, 800),  # MiniMax M3 EP4
+    (True, 4, 32, 6144, 3072, 4): (513, 720),
+}
 #: GEMM1 fold tiles (an expert's last m-tile of at most 16 rows runs in the m-tile before it) in calls of these tokens
 #: (inclusive ranges), by the same key: where many experts get a few rows more than a multiple of 128
 _FOLD_CALL: dict[tuple, tuple] = {
@@ -244,14 +252,14 @@ _FOLD_CALL: dict[tuple, tuple] = {
     (True, 8, 112, 3584, 3072, 16): ((896, 1024),),  # Kimi K3 EP8
     (False, 8, 112, 3584, 3072, 16): ((896, 1024),),
 }
-#: a GEMM1 m-tile's work items on one XCD (its rows are read once there) in calls of up to these many tokens, where an
-#: expert has about one m-tile, by (ranks, experts a rank, hidden, inter, topk); above, a weight slice's items
+#: the work items of an expert's only GEMM1 m-tile on one XCD (its rows are read once there) in calls of up to these many
+#: tokens, by (ranks, experts a rank, hidden, inter, topk); else, and for experts of more m-tiles, a weight slice's items
 _XCD_TILE_TO: dict[tuple, int] = {
     (8, 48, 5120, 2304, 6): 896,  # V4.1 Flash EP8
     (8, 48, 7168, 3072, 6): 896,  # V4 Pro EP8
     (4, 96, 5120, 2304, 6): 2304,  # V4.1 Flash EP4
     (4, 96, 7168, 3072, 6): 2048,  # V4 Pro EP4
-    (4, 32, 6144, 3072, 4): 1280,  # MiniMax M3 EP4
+    (4, 32, 6144, 3072, 4): 896,  # MiniMax M3 EP4
 }
 #: the combine of the blocks that own a token, for calls with fewer tokens than combine blocks
 _COMB_ACT = 2
@@ -722,6 +730,7 @@ class MegaMoeOp:
         # GEMM1 tiles published at once (128-row and 64-row builds), GEMM1 fold tiles: in calls of these tokens
         self._pub, self._pub64, self._fold = _PUB_CALL.get(lk, ()), _PUB64_TO.get(lk, 0), _FOLD_CALL.get(lk, ())
         self._xt_to = _XCD_TILE_TO.get(lk[1:], 0)
+        self._kind96 = _KIND96_CALL.get(lk, (1, 0))  # GEMM1's tail tiles of 64 / 96 rows
         if self._rule & 1:
             if epr > 64:
                 self._lay1_max = 0
@@ -1104,8 +1113,8 @@ class MegaMoeOp:
         ``pad_skip``, ``no_plan``, ``eager``, ``solo``, ``lay1``, ``cact``, the g1small choices, the
         GEMM2 item, the early workgroups, the sixteenths of GEMM1 they run first, the return over both engines, the
         loads-first combine, GEMM1 tiles published at once with ``epi_t0``, GEMM1 fold tiles, an m-tile's work items on
-        one XCD, GEMM2's ``tail``,
-        merged return rows' J). A rank with less than 3/4 of the call's largest token count takes the build of that
+        one XCD, GEMM1 tail tiles of 64 / 96 rows, GEMM2's ``tail``, merged return rows' J).
+        A rank with less than 3/4 of the call's largest token count takes the build of that
         many: its experts get rows from every rank. A merging call takes the build of at least the threshold's tokens,
         without ``tail``."""
         mg = self._merge_for(mt)
@@ -1131,6 +1140,7 @@ class MegaMoeOp:
             not eager and self._sort_block_m(tokens) == 128 and not self._small_for(tokens)[2]
             and any(a <= tokens <= b for a, b in self._fold),
             not eager and tokens <= self._xt_to,
+            self._sort_block_m(tokens) == 128 and self._kind96[0] <= tokens <= self._kind96[1],
             self._g2_for(tokens)[3] == 3 and self._g2_tail[0] <= tokens <= self._g2_tail[1],
         )
 
@@ -1172,14 +1182,14 @@ class MegaMoeOp:
         return self._shp[fp4]
 
     def _build(self, key: tuple, x, ids, wts, w) -> _Build:
-        sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, tail, mg = key
+        sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, k96, tail, mg = key
         g2bm, g2bn, g2lr, g2hk = g2
         if g2 != _G2_DEFAULT and (g2bm == sbm or g2hk):
             # a row tile of one sort tile has no padding half to skip; with half_k the half item skips it
             pad_skip = False
         # the shared weights' format: its own phase
         fp4 = self._sh_big and _sh_fp4(w)
-        key = (sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, tail, mg, fp4)
+        key = (sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, k96, tail, mg, fp4)
         b = self._builds.get(key)
         if b is not None:
             return b
@@ -1201,6 +1211,8 @@ class MegaMoeOp:
             kw["fx_bits"] = kw.get("fx_bits", 0) | 128
         if fold:
             kw["fold_rows"] = 16
+        if k96:
+            kw.update(short_rows=64, mid_rows=96)
         if lay1:
             kw["lay1"] = True
         if xt:
@@ -1232,7 +1244,7 @@ class MegaMoeOp:
             + (f"_ca{_COMB_ACT}" if cact else "") + ("_ly2" if lay1 else "")
             + (f"_ws{small[0]}{small[1]}n{small[2]}" if any(small) else "") + (f"s{small[3]}" if small[3] else "")
             + (f"_khm{kw['khm']}" if kw.get("khm") else "") + ("_et0" if kw.get("epi_t0") else "") + ("_el" if kw.get("epi_lean") else "")
-            + ("_dma" if kw.get("kpipe") == 2 else "") + ("_fd16" if fold else "") + ("_xt" if xt else "")
+            + ("_dma" if kw.get("kpipe") == 2 else "") + ("_fd16" if fold else "") + ("_xt" if xt else "") + ("_k96" if k96 else "")
             + (f"_ldf{self._comb_ldf}" if self._comb_ldf else "")
             + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}{'t' if tail else ''}")
             + (f"_ew{early}" if early else "") + (f"f{efrac}" if efrac else "") + ("_rcp" if self.act == "silu" else "")
