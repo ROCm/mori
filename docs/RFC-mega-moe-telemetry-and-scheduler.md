@@ -249,6 +249,24 @@ sched_in = metrics.to_scheduler_input()
 | **+16.7%（等价 `384+64`）** | 中等突发（R1 `33.0%`） | `902.1 / 893.6 µs` | **`776.5 / 759.2 µs`** | **`+15.04%`** | **`+13.93%`** | `[22.1, 33.0, 21.7, 23.2]` → **`[26.7, 25.8, 23.0, 24.4]`** |
 | **+16.7%（等价 `384+64`）** | 重度突发（R1 `42.2%`） | `1072.0 / 1061.5 µs` | **`895.8 / 880.7 µs`** | **`+17.03%`** | **`+16.43%`** | `[19.1, 42.2, 18.8, 20.0]` → **`[24.4, 32.8, 20.8, 22.0]`** |
 
+### 6.2 SGLang 端到端 Serving 实测（`DeepSeek-V4-Flash`，6×MI355X）`[实测]`
+- **接入方式**（完整补丁见 `docs/sglang-megamoe-route-state.patch`）：
+  - `SGLANG_MORI_MEGAMOE=1` 将 SGLang `--moe-a2a-backend megamoe` 切换到 `mori.ops.mega_moe.MegaMoeOp`（含零拷贝原位 `preshuffle_weights`、`-1` padding sentinel、全层 CUDA Graph 捕获）。
+  - `SGLANG_MORI_MEGAMOE_ROUTE_STATE=1` 在 `topk` 中透传原始逻辑专家 ID（`ep_dispatch_algorithm="passthrough"`），从全局未折叠的 `ExpertLocationMetadata.physical_to_logical_map` 构建每层 `route_state`（并在慢环 EPLB 重排时原位刷新 `update_route_state_placement`），消除 SGLang 本地副本折叠与 `dynamic` 每层 4 个 PyTorch 重映射 kernel 开销。
+- **测试条件**：`DeepSeek-V4-Flash`（43 层，256 逻辑专家，MXFP4 权重，`K=6`），6×MI355X（EP6 + 32 冗余物理专家，总计 288 物理专家、`epr=48`），`--disable-radix-cache`，`chunked_prefill_size=2048/卡`，真实 EPLB 热点布局，全部预热后稳态测量：
+
+| 真实长文本负载（~2K tokens/req） | `static (rs=0)` | `dynamic (rs=0)` | **快环 (`rs=1`)** | vs `static` | vs `dynamic` |
+|---|---:|---:|---:|---:|---:|
+| **Python 源码 Mega-Prefill** `c=12`（Input tok/s / Med TTFT） | 93,304 / 267.9 ms | 88,607 / 275.0 ms | **98,632 / 252.6 ms** | **+5.7% / -5.7%** | **+11.3% / -8.2%** |
+| **Python 源码 Mega-Prefill** `c=36`（Mean / Med TTFT） | 631.3 / 556.9 ms | 685.8 / 612.1 ms | **600.5 / 516.0 ms** | **-4.9% / -7.3%** | **-12.4% / -15.7%** |
+| **突发切文档 Mega-Prefill** `c=36`（Input tok/s / Med TTFT） | 92,275 / 569.3 ms | 81,009 / 569.6 ms | **98,470 / 529.4 ms** | **+6.7% / -7.0%** | **+21.6% / -7.1%** |
+| **2K 代码+文档混合推理** `64out, c=96`（Out tok/s / Med ITL） | 1,853 / 20.12 ms | 1,387 / 20.85 ms | **1,945 / 19.27 ms** | **+4.9% / -4.2%** | **+40.2% / -7.6%** |
+| **OpenAI GSM8K 2K Mega-Prefill** `c=12`（Input tok/s / Med TTFT） | 41,943 / 535.9 ms | 58,783 / 314.8 ms | **62,942 / 283.7 ms** | **+50.1% / -47.1%** | **+7.1% / -9.9%** |
+| **OpenAI GSM8K 2K Mega-Prefill** `c=36`（Input tok/s / Med TTFT） | 70,726 / 584.9 ms | 85,590 / 579.8 ms | **91,658 / 552.0 ms** | **+29.6% / -5.6%** | **+7.1% / -4.8%** |
+| **OpenAI GSM8K 2K→128 推理** `c=96`（Out tok/s / P99 TTFT） | 2,827 / 1890.3 ms | 2,780 / 1873.7 ms | **2,982 / 1660.5 ms** | **+5.5% / -12.2%** | **+7.2% / -11.4%** |
+
+- **内核快环实测特征**：2K 代码/文档下 43 层真实 EMA 偏斜中位数 `15.2x`（24/43 层触发 LUT 动态倾斜）；2K OpenAI GSM8K 下偏斜中位数 `21.1x`（最高 `33.9x`），**40/43 层**触发非均匀 LUT 注水分流。
+
 ### 量化收益预期（5% 物理降频 / 真实线上不均）
 - **纯物理 5% 降频（1–2 张慢卡）**：仅配 EPLB 整层预计 **`+1.2%–1.6%`**；叠加无跳变 DP 减载整层预计 **`+2.5%–3.8%`**。
 - **真实 AgentX 长短 Prefill 混排 / 专家热点 / 重度降频（>10%）**：DP + EPLB 联合闭环整层预计 **`+5%–25%`**。

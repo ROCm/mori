@@ -1,0 +1,309 @@
+diff --git a/python/sglang/srt/eplb/expert_location.py b/python/sglang/srt/eplb/expert_location.py
+index 44ba6c5e23..7f5479c03f 100644
+--- a/python/sglang/srt/eplb/expert_location.py
++++ b/python/sglang/srt/eplb/expert_location.py
+@@ -360,6 +360,8 @@ class ExpertLocationMetadata:
+                 to_physical_map.copy_(self.logical_to_all_physical_map)
+                 logical_count.copy_(self.logical_to_all_physical_map_num_valid)
+ 
++        self._mori_rs_version = getattr(self, '_mori_rs_version', 0) + 1
++
+     # -------------------------------- usage ------------------------------------
+ 
+     def mega_gate_maps(self, algorithm: str) -> tuple[torch.Tensor, torch.Tensor]:
+diff --git a/python/sglang/srt/eplb/expert_location_dispatch.py b/python/sglang/srt/eplb/expert_location_dispatch.py
+index 6e07c71e5a..ea50f856f0 100644
+--- a/python/sglang/srt/eplb/expert_location_dispatch.py
++++ b/python/sglang/srt/eplb/expert_location_dispatch.py
+@@ -103,7 +103,7 @@ def topk_ids_logical_to_physical(
+     info: Optional[ExpertLocationDispatchInfo],
+     log2phy_prob: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
+-    if info is None:
++    if info is None or info.ep_dispatch_algorithm == "passthrough":
+         return topk_ids
+ 
+     if info.ep_dispatch_algorithm == "static":
+diff --git a/python/sglang/srt/layers/moe/mega_moe_flydsl.py b/python/sglang/srt/layers/moe/mega_moe_flydsl.py
+index ab81f4cb0c..11674f515f 100644
+--- a/python/sglang/srt/layers/moe/mega_moe_flydsl.py
++++ b/python/sglang/srt/layers/moe/mega_moe_flydsl.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ 
+ import functools
+ import logging
++import os
+ from contextlib import nullcontext
+ from types import SimpleNamespace
+ from typing import TYPE_CHECKING
+@@ -32,6 +33,20 @@ logger = logging.getLogger(__name__)
+ 
+ _MORI_SHMEM_READY = False
+ _MEGA_MOE_INSTANCE: dict = {}
++_MORI_CCO_COMM = None
++
++
++def _use_mori_megamoe() -> bool:
++    return os.environ.get("SGLANG_MORI_MEGAMOE", "0") == "1"
++
++
++def _use_mori_route_state() -> bool:
++    return os.environ.get("SGLANG_MORI_MEGAMOE_ROUTE_STATE", "0") == "1"
++
++
++def _use_mori_telemetry() -> bool:
++    return os.environ.get("SGLANG_MORI_MEGAMOE_TELEMETRY", "0") == "1"
++
+ _is_gfx1250 = is_gfx1250_supported()
+ 
+ 
+@@ -167,6 +182,34 @@ def build_mega_moe_experts_weights(layer) -> None:
+         layer._mega_moe_weights_built = True
+         return
+ 
++    if _use_mori_megamoe():
++        from mori.ops.mega_moe import preshuffle_weights
++
++        def _scale_p(name):
++            sc = getattr(layer, name, None)
++            if sc is None:
++                sc = getattr(layer, name + "_inv", None)
++            if sc is None:
++                raise AttributeError(f"Mori MegaMoE weight scale {name} is missing")
++            return sc
++
++        w13_scale = _scale_p("w13_weight_scale")
++        w2_scale = _scale_p("w2_weight_scale")
++        packed = preshuffle_weights(
++            layer.w13_weight.data,
++            w13_scale.data,
++            layer.w2_weight.data,
++            w2_scale.data,
++        )
++        layer._mori_mega_weights = packed
++        experts = packed.w1.shape[0]
++        layer.w13_weight.data = packed.w1.view(experts, -1)
++        w13_scale.data = packed.w1_scale.view(experts, -1)
++        layer.w2_weight.data = packed.w2.view(experts, -1)
++        w2_scale.data = packed.w2_scale.view(experts, -1)
++        layer._mega_moe_weights_built = True
++        return
++
+     backend = _import_aiter_megamoe()
+ 
+     def scale_param(name):
+@@ -205,6 +248,68 @@ def build_mega_moe_experts_weights(layer) -> None:
+     layer._mega_moe_weights_built = True
+ 
+ 
++def _get_or_build_mori_mega_moe(
++    layer,
++    *,
++    model_dim: int,
++    inter_dim: int,
++    experts: int,
++    topk: int,
++    swiglu_limit: float,
++    mtpr: int,
++):
++    global _MORI_CCO_COMM
++    from mori.ops.mega_moe import MegaMoeOp
++    from sglang.srt.layers.moe.token_dispatcher.moriep import _init_cco_communicator
++
++    rank, world = _ep_rank_world()
++    use_rs = _use_mori_route_state()
++    use_tel = _use_mori_telemetry()
++    shape_key = ("mori", rank, world, model_dim, inter_dim, experts, topk, swiglu_limit, use_tel)
++    mega = _MEGA_MOE_INSTANCE.get((*shape_key, mtpr))
++    if mega is not None:
++        return mega
++
++    caps = _capacities()
++    if _MORI_CCO_COMM is None:
++        total_vmm = sum(
++            MegaMoeOp.vmm_bytes_for(world, experts=experts, topk=topk, hidden=model_dim, m_max=c)
++            for c in caps
++        ) + (256 << 20)
++        vmm_gb = max(1, -(-total_vmm // (1 << 30)))
++        _MORI_CCO_COMM = _init_cco_communicator(
++            group=get_parallel().moe_ep_group,
++            instance_id=7,
++            per_rank_vmm_gb=vmm_gb,
++        )
++
++    for capacity in caps:
++        key = (*shape_key, capacity)
++        if key in _MEGA_MOE_INSTANCE:
++            continue
++        op = MegaMoeOp(
++            _MORI_CCO_COMM,
++            experts=experts,
++            topk=topk,
++            hidden=model_dim,
++            inter=inter_dim,
++            m_max=capacity,
++            swiglu_limit=(swiglu_limit if swiglu_limit > 0 else None),
++            telemetry=use_tel,
++        )
++        op.warmup(expert_weights=layer._mori_mega_weights)
++        if use_rs:
++            op.warmup(expert_weights=layer._mori_mega_weights, use_route_state=True)
++        _MEGA_MOE_INSTANCE[key] = op
++        logger.info(
++            "Mori MegaMoeOp: built & warmed capacity m_max=%d (telemetry=%s, route_state=%s)",
++            capacity,
++            use_tel,
++            use_rs,
++        )
++    return _MEGA_MOE_INSTANCE[(*shape_key, mtpr)]
++
++
+ def _get_or_build_mega_moe(
+     layer,
+     *,
+@@ -394,6 +499,73 @@ def _should_overlap_shared_and_routed(
+     )
+ 
+ 
++
++
++def _build_global_l2p_from_meta(meta, layer_id: int, e_log: int, max_rep: int, device):
++    p2l = meta.physical_to_logical_map[layer_id].detach().cpu().tolist()
++    buckets = [[] for _ in range(e_log)]
++    for pid, lid in enumerate(p2l):
++        if 0 <= lid < e_log:
++            buckets[lid].append(pid)
++    l2p = torch.full((e_log, max_rep), -1, dtype=torch.int32)
++    rcnt = torch.zeros((e_log,), dtype=torch.int32)
++    for lid, pids in enumerate(buckets):
++        n = min(len(pids), max_rep)
++        rcnt[lid] = max(n, 1)
++        for j in range(n):
++            l2p[lid, j] = pids[j]
++        if n == 0:
++            l2p[lid, 0] = lid
++    return l2p.to(device=device), rcnt.to(device=device)
++
++
++def _get_or_sync_mori_route_state(layer, dispatch_info, mega, layer_id: int):
++    from mori.ops.mega_moe import make_route_state, update_route_state_placement
++    from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
++
++    rs = getattr(layer, "_mori_route_state", None)
++    meta = get_global_expert_location_metadata()
++    ver = getattr(meta, "_mori_rs_version", 0) if meta is not None else 0
++    if rs is None:
++        l2p_full = dispatch_info.partial_logical_to_all_physical_map
++        e_log = int(l2p_full.shape[0])
++        max_rep = 16
++        if meta is not None and hasattr(meta, "physical_to_logical_map"):
++            l2p, rcnt = _build_global_l2p_from_meta(meta, layer_id, e_log, max_rep, l2p_full.device)
++        else:
++            max_rep = min(16, int(l2p_full.shape[1]))
++            l2p = l2p_full[:, :max_rep].contiguous()
++            rcnt = dispatch_info.partial_logical_to_all_physical_map_num_valid
++        rs = make_route_state(l2p, rcnt, world_size=mega.world_size)
++        layer._mori_route_state = rs
++        layer._mori_rs_version = ver
++        layer._mori_rs_max_rep = max_rep
++        layer._mori_rs_e_log = e_log
++        return rs
++    if (not get_is_capture_mode()) and getattr(layer, "_mori_rs_version", -1) != ver:
++        if meta is not None and hasattr(meta, "physical_to_logical_map"):
++            l2p, rcnt = _build_global_l2p_from_meta(
++                meta, layer_id, layer._mori_rs_e_log, layer._mori_rs_max_rep, rs.device
++            )
++        else:
++            l2p = dispatch_info.partial_logical_to_all_physical_map[:, : layer._mori_rs_max_rep].contiguous()
++            rcnt = dispatch_info.partial_logical_to_all_physical_map_num_valid
++        update_route_state_placement(rs, l2p, rcnt, reset_ema=False)
++        layer._mori_rs_version = ver
++    return rs
++
++
++def _passthrough_dispatch_info(layer, dispatch_info):
++    cached = getattr(layer, "_mori_passthrough_di", None)
++    if cached is not None and cached.partial_logical_to_all_physical_map is dispatch_info.partial_logical_to_all_physical_map:
++        return cached
++    from dataclasses import replace
++
++    cached = replace(dispatch_info, ep_dispatch_algorithm="passthrough")
++    layer._mori_passthrough_di = cached
++    return cached
++
++
+ def _run_mega_routed(
+     moe: DeepseekV2MoE,
+     hidden_states: torch.Tensor,
+@@ -404,9 +576,19 @@ def _run_mega_routed(
+     hidden_size = moe.config.hidden_size
+     topk = moe.config.num_experts_per_tok + moe.num_fused_shared_experts
+     experts = moe.experts.num_experts
++    num_token_non_padded, dispatch_info = moe.topk.routing_inputs()
++    use_mori_rs = (
++        _use_mori_megamoe()
++        and _use_mori_route_state()
++        and dispatch_info is not None
++    )
+     if num_tokens:
+         router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
+         topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
++        if use_mori_rs:
++            topk_kwargs["expert_location_dispatch_info"] = _passthrough_dispatch_info(
++                moe.experts, dispatch_info
++            )
+         topk_output = moe.topk(
+             hidden_states,
+             router_logits,
+@@ -415,13 +597,13 @@ def _run_mega_routed(
+         x_in = hidden_states
+         topk_ids = topk_output.topk_ids.to(torch.int32)
+         topk_weights = topk_output.topk_weights.to(torch.float32)
+-        num_token_non_padded, _ = moe.topk.routing_inputs()
+         # gfx1250 dispatch sends each id to its owner rank and has no sentinel.
++        # Mori MegaMoeOp uses -1 as its no-expert sentinel; aiter MegaMoEV2 uses experts.
+         if not _is_gfx1250 and num_token_non_padded is not None:
+             _fill_padded_rows(
+                 topk_ids,
+                 num_token_non_padded,
+-                experts,
++                -1 if _use_mori_megamoe() else experts,
+             )
+     else:
+         rank_sync = envs.SGLANG_AITER_MEGA_RANK_SYNC.get()
+@@ -447,7 +629,7 @@ def _run_mega_routed(
+         else:
+             topk_ids = torch.full(
+                 (1, topk),
+-                experts,
++                -1 if _use_mori_megamoe() else experts,
+                 device=hidden_states.device,
+                 dtype=torch.int32,
+             )
+@@ -483,6 +665,26 @@ def _run_mega_routed(
+                 x_in.shape[0], ep_world, ep_world * selected_mtpr
+             ),
+         )[:num_tokens]
++    elif _use_mori_megamoe():
++        mega = _get_or_build_mori_mega_moe(
++            moe.experts,
++            model_dim=hidden_size,
++            inter_dim=moe.config.moe_intermediate_size,
++            experts=experts,
++            topk=topk,
++            swiglu_limit=swiglu_limit,
++            mtpr=selected_mtpr,
++        )
++        out_buf = torch.empty((x_in.shape[0], hidden_size), dtype=x_in.dtype, device=x_in.device)
++        rs = _get_or_sync_mori_route_state(moe.experts, dispatch_info, mega, moe.topk.layer_id) if use_mori_rs else None
++        output = mega(
++            x_in,
++            topk_weights,
++            topk_ids,
++            expert_weights=moe.experts._mori_mega_weights,
++            out=out_buf,
++            route_state=rs,
++        )[:num_tokens]
+     else:
+         mega = _get_or_build_mega_moe(
+             moe.experts,
