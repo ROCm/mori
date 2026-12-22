@@ -320,8 +320,9 @@ Why these choices (measured on MI355X):
   leave earlier than large chunks, so less of the return is left when GEMM2
   ends. A run's remainder goes as a full packet that ends at its last row.
 - Large calls on 4 ranks send the return over both SDMA engines of a link,
-  which carry about 3% more than one. On 8 ranks the same traffic slows GEMM2
-  down by more than it saves.
+  which carry about 3% more than one: BF16 rows (twice the bytes) from T 4096,
+  on MiniMax M3 from T 1024; FP8 rows on V4.1 Flash from T 8192. On 8 ranks the
+  same traffic slows GEMM2 down by more than it saves.
 - From T 4096 the return keeps each link busy from its first put to its last
   landing: the bytes of the return, not their order, set its tail.
 - A token's rows come from up to 6 ranks, and almost every token has one in

@@ -112,6 +112,9 @@ _RET_PKT = (4, 2)
 #: experts a rank, hidden, inter, topk); elsewhere the even one alone (on 8 ranks a second engine slows GEMM2 down)
 _RET_DUAL_FROM: dict[tuple, int] = {
     (False, 4, 96, 5120, 2304, 6): 8192,  # V4.1 Flash EP4
+    (True, 4, 96, 5120, 2304, 6): 4096,  # V4.1 Flash EP4
+    (True, 4, 96, 7168, 3072, 6): 4096,  # V4 Pro EP4
+    (True, 4, 32, 6144, 3072, 4): 1024,  # MiniMax M3 EP4
 }
 #: the compact receive capacity's padding unit (aiter's ``capacity_tile_m``)
 _UNIT = 128
