@@ -127,24 +127,75 @@ def update_route_state_placement(
 
 
 # ---------------------------------------------------------------------------
-# FlyDSL fast-loop EPLB kernels (standalone + MegaMoeOp xGMI symmetric-memory)
+# FlyDSL fast-loop EPLB device functions (inlineable into any EP @flyc.kernel)
 # ---------------------------------------------------------------------------
 
 _FAST_EPLB_CACHE: dict[tuple[int, int, int, int, int], object] = {}
 _TRACED_SOLVE = None
+_TRACED_UPDATE = None
 fx = None
 comm_ops = None
+ptr_buf_tensor = None
+const_expr = None
+
+
+def _ensure_flydsl_globals():
+    global fx, comm_ops, ptr_buf_tensor, const_expr
+    if fx is None:
+        import flydsl.expr as _fx
+        from flydsl._mlir.extras import types as _t  # noqa: F401
+        from flydsl.compiler.kernel_function import const_expr as _ce
+
+        from ._vendor import comm_ops as _comm_ops
+        from ._vendor.tensor_shim import ptr_buf_tensor as _pbt
+
+        fx = _fx
+        comm_ops = _comm_ops
+        ptr_buf_tensor = _pbt
+        const_expr = _ce
 
 
 def _get_traced_solve():
-    global _TRACED_SOLVE, fx, comm_ops
+    global _TRACED_SOLVE
     if _TRACED_SOLVE is None:
-        import flydsl.expr as _fx
-        from ._vendor import comm_ops as _comm_ops
-        fx = _fx
-        comm_ops = _comm_ops
+        _ensure_flydsl_globals()
         _TRACED_SOLVE = comm_ops.traced(_emit_fast_eplb_solve)
     return _TRACED_SOLVE
+
+
+def fast_eplb_lds_ints(npes: int, epr: int, e_log: int, max_rep: int) -> int:
+    """Number of ``int32`` LDS words required by :func:`fast_eplb_update_device`.
+
+    Layout from ``lds_base``:
+      ``[0 .. npes)`` rank_load | ``[npes]`` step_sum | ``[npes + 1]`` ema_sum |
+      ``[npes + 2 .. +npes*epr)`` phys_cnt | ``ema[e_log]`` | ``rcnt[e_log]`` |
+      ``log2phy[e_log * max_rep]`` | ``k0[e_log]``.
+    """
+    return int(npes) + 2 + int(npes) * int(epr) + int(e_log) * (3 + int(max_rep))
+
+
+def fast_eplb_resolve_id(
+    state_buf,
+    lid,
+    tok,
+    *,
+    rank: int,
+    num_slots: int = ROUTE_LUT_SLOTS,
+):
+    """FlyDSL device function: map logical expert ``lid`` + token index ``tok`` -> physical expert ID.
+
+    Callable inline inside any FlyDSL EP kernel's dispatch/prepare loop (zero extra kernel launch,
+    bit-exact with :func:`hash_route_slot`). ``state_buf`` is ``ptr_buf_tensor(arg_state, fx.Int32)``.
+    """
+    _ensure_flydsl_globals()
+    slot_mask = int(num_slots) - 1
+    r_off = fx.Int32(rank * 5) if isinstance(rank, int) else rank * fx.Int32(5)
+    h = (tok + r_off) * fx.Int32(1664525) + fx.Int32(1013904223)
+    slot = (h >> fx.Int32(16)) & fx.Int32(slot_mask)
+    lut_off = state_buf[fx.Int32(2)]
+    safe_lid = (lid >= fx.Int32(0)).select(lid, fx.Int32(0))
+    pid = state_buf[lut_off + safe_lid * fx.Int32(int(num_slots)) + slot]
+    return (lid >= fx.Int32(0)).select(pid, lid)
 
 
 def _emit_fast_eplb_solve(
@@ -542,76 +593,58 @@ def _emit_fast_eplb_solve(
     return step_sum
 
 
-@functools.cache
-def compile_route_state_update(
+
+def _emit_fast_eplb_update_device(
+    *,
+    tid,
+    lds_base,
+    arg_state,
     npes: int,
     epr: int,
-    phys_cnt_stride: int,
+    arg_phys_cnt=None,
+    arg_p2p_phys=None,
+    arg_expected=None,
+    phys_cnt_stride: int = 0,
     num_slots: int = ROUTE_LUT_SLOTS,
     sbm: int = 64,
+    pb: int = 256,
     update_mask: int = 7,
 ):
-    """Compile the MegaMoeOp 1-CTA global-view FlyDSL fast-loop update kernel.
-
-    Reads exact global physical-expert counts from all peers' 4-slot symmetric xGMI
-    ring buffers (``off_phys_cnt``) with zero NCCL ``all_reduce`` and zero extra barriers.
-    Fast-exits on non-update steps (``(step_cnt & update_mask) != 0``).
-    """
-    import flydsl.compiler as flyc
-    import flydsl.expr as fx
-
-    from ._vendor import comm_ops
-    from ._vendor.tensor_shim import ptr_buf_tensor
-
-    PB = 256
+    """Traced FlyDSL device body for :func:`fast_eplb_update_device`."""
+    TOTAL_PHY = int(npes * epr)
     RLUT_SLOTS = int(num_slots)
     PHYS_STRIDE = int(phys_cnt_stride)
-    TOTAL_PHY = int(npes * epr)
-    SBM = int(sbm)
     UMASK = int(update_mask)
-    MAX_LDS_INTS = 8192
 
-    @fx.struct
-    class RouteUpdateLds:
-        mem: fx.Array[fx.Int32, MAX_LDS_INTS, 16]
+    buf = ptr_buf_tensor(arg_state, fx.Int32)
+    rs_e_log = buf[fx.Int32(0)]
+    rs_max_rep = buf[fx.Int32(1)]
+    rs_lut_off = buf[fx.Int32(2)]
+    rs_l2p_off = buf[fx.Int32(3)]
+    rs_rcnt_off = buf[fx.Int32(4)]
+    rs_ema_off = buf[fx.Int32(5)]
 
-    @flyc.kernel(
-        name=f"mega_moe_route_update_g_w{npes}_e{epr}_ps{PHYS_STRIDE}_s{RLUT_SLOTS}_m{SBM}_u{UMASK}_v7",
-        known_block_size=[PB, 1, 1],
-    )
-    def _route_update(arg_state: fx.Int64, arg_p2p_phys: fx.Int64, arg_expected: fx.Int64):
-        tid = fx.thread_idx.x
-        lds_ = fx.SharedAllocator().allocate(RouteUpdateLds).peek()
-        lds_base = fx.Int64(fx.ptrtoint(lds_.mem.ptr))
+    o_phys = fx.Int32(npes + 2)
+    o_ema = o_phys + fx.Int32(TOTAL_PHY)
+    o_rc = o_ema + rs_e_log
+    o_l2p = o_rc + rs_e_log
+    o_k0 = o_l2p + rs_e_log * rs_max_rep
 
-        buf = ptr_buf_tensor(arg_state, fx.Int32)
-        rs_e_log = buf[fx.Int32(0)]
-        rs_max_rep = buf[fx.Int32(1)]
-        rs_lut_off = buf[fx.Int32(2)]
-        rs_l2p_off = buf[fx.Int32(3)]
-        rs_rcnt_off = buf[fx.Int32(4)]
-        rs_ema_off = buf[fx.Int32(5)]
+    step_cnt = buf[fx.Int32(7)]
+    do_update = (step_cnt & fx.Int32(UMASK)) == fx.Int32(0)
+    if not do_update:
+        if tid == fx.Int32(0):
+            buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
+    if do_update:
+        if tid < fx.Int32(npes + 2):
+            comm_ops.store_i32_lds(lds_base + fx.Int64(tid) * fx.Int64(4), fx.Int32(0))
 
-        o_phys = fx.Int32(npes + 2)
-        o_ema = o_phys + fx.Int32(TOTAL_PHY)
-        o_rc = o_ema + rs_e_log
-        o_l2p = o_rc + rs_e_log
-        o_k0 = o_l2p + rs_e_log * rs_max_rep
-
-        step_cnt = buf[fx.Int32(7)]
-        do_update = (step_cnt & fx.Int32(UMASK)) == fx.Int32(0)
-        if not do_update:
-            if tid == fx.Int32(0):
-                buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
-        if do_update:
-            if tid < fx.Int32(npes + 2):
-                comm_ops.store_i32_lds(lds_base + fx.Int64(tid) * fx.Int64(4), fx.Int32(0))
-
+        if const_expr(arg_p2p_phys is not None):
             exp_t = ptr_buf_tensor(arg_expected, fx.Int32)
             call_slot = (exp_t[fx.Int32(npes)] // fx.Int32(epr)) & fx.Int32(3)
             slot_byte_off = fx.Int64(call_slot * fx.Int32(PHYS_STRIDE))
             p2p = ptr_buf_tensor(arg_p2p_phys, fx.Int64)
-            for p in range(tid, fx.Int32(TOTAL_PHY), fx.Int32(PB)):
+            for p in range(tid, fx.Int32(TOTAL_PHY), fx.Int32(pb)):
                 p = fx.Int32(p)
                 peer = p // fx.Int32(epr)
                 loc = p - peer * fx.Int32(epr)
@@ -622,39 +655,138 @@ def compile_route_state_update(
                     )
                 )
                 comm_ops.store_i32_lds(lds_base + fx.Int64(o_phys + p) * fx.Int64(4), c_p)
-            fx.barrier()
+        elif const_expr(arg_phys_cnt is not None):
+            phys_t = ptr_buf_tensor(arg_phys_cnt, fx.Int32)
+            for p in range(tid, fx.Int32(TOTAL_PHY), fx.Int32(pb)):
+                p = fx.Int32(p)
+                comm_ops.store_i32_lds(lds_base + fx.Int64(o_phys + p) * fx.Int64(4), phys_t[p])
+        fx.barrier()
 
-            step_sum = _get_traced_solve()(
-                tid=tid,
-                lds_base=lds_base,
-                buf=buf,
-                rs_e_log=rs_e_log,
-                rs_max_rep=rs_max_rep,
-                rs_lut_off=rs_lut_off,
-                rs_l2p_off=rs_l2p_off,
-                rs_rcnt_off=rs_rcnt_off,
-                rs_ema_off=rs_ema_off,
-                o_phys=o_phys,
-                o_ema=o_ema,
-                o_rc=o_rc,
-                o_l2p=o_l2p,
-                o_k0=o_k0,
-                npes=npes,
-                epr=epr,
-                num_slots=RLUT_SLOTS,
-                sbm=SBM,
-                pb=PB,
-            )
-            if tid == fx.Int32(0):
-                if step_sum > fx.Int32(0):
-                    buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
+        step_sum = _get_traced_solve()(
+            tid=tid,
+            lds_base=lds_base,
+            buf=buf,
+            rs_e_log=rs_e_log,
+            rs_max_rep=rs_max_rep,
+            rs_lut_off=rs_lut_off,
+            rs_l2p_off=rs_l2p_off,
+            rs_rcnt_off=rs_rcnt_off,
+            rs_ema_off=rs_ema_off,
+            o_phys=o_phys,
+            o_ema=o_ema,
+            o_rc=o_rc,
+            o_l2p=o_l2p,
+            o_k0=o_k0,
+            npes=npes,
+            epr=epr,
+            num_slots=RLUT_SLOTS,
+            sbm=sbm,
+            pb=pb,
+        )
+        if tid == fx.Int32(0):
+            if step_sum > fx.Int32(0):
+                buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
+
+
+def fast_eplb_update_device(
+    *,
+    tid,
+    lds_base,
+    arg_state,
+    npes: int,
+    epr: int,
+    arg_phys_cnt=None,
+    arg_p2p_phys=None,
+    arg_expected=None,
+    phys_cnt_stride: int = 0,
+    num_slots: int = ROUTE_LUT_SLOTS,
+    sbm: int = 64,
+    pb: int = 256,
+    update_mask: int = 7,
+):
+    """FlyDSL device function: inline fast-loop EPLB solver callable inside any EP ``@flyc.kernel``.
+
+    Execute inside a single workgroup (e.g. ``if bid == 0:``) after global physical expert counts
+    are visible, reusing the caller's LDS pool at ``lds_base`` (size: :func:`fast_eplb_lds_ints`).
+
+    Supports 3 input modes (selected at trace time via ``const_expr``):
+      1. ``arg_phys_cnt``: contiguous ``int32[npes * epr]`` global counts buffer in global memory.
+      2. ``arg_p2p_phys`` + ``arg_expected`` + ``phys_cnt_stride``: 4-slot xGMI symmetric ring buffers.
+      3. Both ``None``: caller pre-populated ``lds[npes + 2 .. npes + 2 + npes * epr)`` directly in LDS.
+    """
+    global _TRACED_UPDATE
+    if _TRACED_UPDATE is None:
+        _ensure_flydsl_globals()
+        _TRACED_UPDATE = comm_ops.traced(_emit_fast_eplb_update_device)
+    _TRACED_UPDATE(
+        tid=tid,
+        lds_base=lds_base,
+        arg_state=arg_state,
+        npes=npes,
+        epr=epr,
+        arg_phys_cnt=arg_phys_cnt,
+        arg_p2p_phys=arg_p2p_phys,
+        arg_expected=arg_expected,
+        phys_cnt_stride=phys_cnt_stride,
+        num_slots=num_slots,
+        sbm=sbm,
+        pb=pb,
+        update_mask=update_mask,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Thin standalone @flyc.kernel shells (built directly on the device functions)
+# ---------------------------------------------------------------------------
+
+
+@functools.cache
+def compile_route_state_update(
+    npes: int,
+    epr: int,
+    phys_cnt_stride: int,
+    num_slots: int = ROUTE_LUT_SLOTS,
+    sbm: int = 64,
+    update_mask: int = 7,
+):
+    """Thin 1-CTA ``@flyc.kernel`` wrapper around :func:`fast_eplb_update_device` for ``MegaMoeOp``."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as _fx
+
+    PB = 256
+    MAX_LDS_INTS = 8192
+
+    @_fx.struct
+    class RouteUpdateLds:
+        mem: _fx.Array[_fx.Int32, MAX_LDS_INTS, 16]
+
+    @flyc.kernel(
+        name=f"mega_moe_route_update_g_w{npes}_e{epr}_ps{int(phys_cnt_stride)}_s{int(num_slots)}_m{int(sbm)}_u{int(update_mask)}_v7",
+        known_block_size=[PB, 1, 1],
+    )
+    def _route_update(arg_state: _fx.Int64, arg_p2p_phys: _fx.Int64, arg_expected: _fx.Int64):
+        lds_ = _fx.SharedAllocator().allocate(RouteUpdateLds).peek()
+        fast_eplb_update_device(
+            tid=_fx.thread_idx.x,
+            lds_base=_fx.Int64(_fx.ptrtoint(lds_.mem.ptr)),
+            arg_state=arg_state,
+            npes=npes,
+            epr=epr,
+            arg_p2p_phys=arg_p2p_phys,
+            arg_expected=arg_expected,
+            phys_cnt_stride=phys_cnt_stride,
+            num_slots=num_slots,
+            sbm=sbm,
+            pb=PB,
+            update_mask=update_mask,
+        )
 
     @flyc.jit
     def launch(
-        arg_state: fx.Int64,
-        arg_p2p_phys: fx.Int64,
-        arg_expected: fx.Int64,
-        stream: fx.Stream,
+        arg_state: _fx.Int64,
+        arg_p2p_phys: _fx.Int64,
+        arg_expected: _fx.Int64,
+        stream: _fx.Stream,
     ):
         _route_update(arg_state, arg_p2p_phys, arg_expected).launch(
             grid=(1, 1, 1), block=(PB, 1, 1), stream=stream
@@ -671,97 +803,38 @@ def compile_fast_eplb_kernel(
     sbm: int = 64,
     update_mask: int = 0,
 ):
-    """Compile a standalone 1-CTA FlyDSL fast-loop EPLB kernel.
-
-    Takes a flat ``route_state`` tensor and any contiguous GPU ``int32[npes * epr]``
-    ``phys_cnt`` tensor of global physical-expert token counts, updates EMA and the
-    16-slot routing LUT in-place with Decode tile-affinity consolidation (``<= sbm``)
-    and 2-round coupled coordinate-descent water-filling.
-    """
+    """Thin 1-CTA ``@flyc.kernel`` wrapper around :func:`fast_eplb_update_device` for standalone callers."""
     import flydsl.compiler as flyc
-    import flydsl.expr as fx
-
-    from ._vendor import comm_ops
-    from ._vendor.tensor_shim import ptr_buf_tensor
+    import flydsl.expr as _fx
 
     PB = 256
-    RLUT_SLOTS = int(num_slots)
-    TOTAL_PHY = int(npes * epr)
-    SBM = int(sbm)
-    UMASK = int(update_mask)
     MAX_LDS_INTS = 8192
 
-    @fx.struct
+    @_fx.struct
     class FastEplbLds:
-        mem: fx.Array[fx.Int32, MAX_LDS_INTS, 16]
+        mem: _fx.Array[_fx.Int32, MAX_LDS_INTS, 16]
 
     @flyc.kernel(
-        name=f"fast_eplb_solve_w{npes}_e{epr}_s{RLUT_SLOTS}_m{SBM}_u{UMASK}_v7",
+        name=f"fast_eplb_solve_w{npes}_e{epr}_s{int(num_slots)}_m{int(sbm)}_u{int(update_mask)}_v7",
         known_block_size=[PB, 1, 1],
     )
-    def _fast_eplb(arg_state: fx.Int64, arg_phys_cnt: fx.Int64):
-        tid = fx.thread_idx.x
-        lds_ = fx.SharedAllocator().allocate(FastEplbLds).peek()
-        lds_base = fx.Int64(fx.ptrtoint(lds_.mem.ptr))
-
-        buf = ptr_buf_tensor(arg_state, fx.Int32)
-        rs_e_log = buf[fx.Int32(0)]
-        rs_max_rep = buf[fx.Int32(1)]
-        rs_lut_off = buf[fx.Int32(2)]
-        rs_l2p_off = buf[fx.Int32(3)]
-        rs_rcnt_off = buf[fx.Int32(4)]
-        rs_ema_off = buf[fx.Int32(5)]
-
-        o_phys = fx.Int32(npes + 2)
-        o_ema = o_phys + fx.Int32(TOTAL_PHY)
-        o_rc = o_ema + rs_e_log
-        o_l2p = o_rc + rs_e_log
-        o_k0 = o_l2p + rs_e_log * rs_max_rep
-
-        step_cnt = buf[fx.Int32(7)]
-        do_update = (step_cnt & fx.Int32(UMASK)) == fx.Int32(0)
-        if not do_update:
-            if tid == fx.Int32(0):
-                buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
-        if do_update:
-            if tid < fx.Int32(npes + 2):
-                comm_ops.store_i32_lds(lds_base + fx.Int64(tid) * fx.Int64(4), fx.Int32(0))
-
-            phys_t = ptr_buf_tensor(arg_phys_cnt, fx.Int32)
-            for p in range(tid, fx.Int32(TOTAL_PHY), fx.Int32(PB)):
-                p = fx.Int32(p)
-                comm_ops.store_i32_lds(
-                    lds_base + fx.Int64(o_phys + p) * fx.Int64(4), phys_t[p]
-                )
-            fx.barrier()
-
-            step_sum = _get_traced_solve()(
-                tid=tid,
-                lds_base=lds_base,
-                buf=buf,
-                rs_e_log=rs_e_log,
-                rs_max_rep=rs_max_rep,
-                rs_lut_off=rs_lut_off,
-                rs_l2p_off=rs_l2p_off,
-                rs_rcnt_off=rs_rcnt_off,
-                rs_ema_off=rs_ema_off,
-                o_phys=o_phys,
-                o_ema=o_ema,
-                o_rc=o_rc,
-                o_l2p=o_l2p,
-                o_k0=o_k0,
-                npes=npes,
-                epr=epr,
-                num_slots=RLUT_SLOTS,
-                sbm=SBM,
-                pb=PB,
-            )
-            if tid == fx.Int32(0):
-                if step_sum > fx.Int32(0):
-                    buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
+    def _fast_eplb(arg_state: _fx.Int64, arg_phys_cnt: _fx.Int64):
+        lds_ = _fx.SharedAllocator().allocate(FastEplbLds).peek()
+        fast_eplb_update_device(
+            tid=_fx.thread_idx.x,
+            lds_base=_fx.Int64(_fx.ptrtoint(lds_.mem.ptr)),
+            arg_state=arg_state,
+            npes=npes,
+            epr=epr,
+            arg_phys_cnt=arg_phys_cnt,
+            num_slots=num_slots,
+            sbm=sbm,
+            pb=PB,
+            update_mask=update_mask,
+        )
 
     @flyc.jit
-    def launch(arg_state: fx.Int64, arg_phys_cnt: fx.Int64, stream: fx.Stream):
+    def launch(arg_state: _fx.Int64, arg_phys_cnt: _fx.Int64, stream: _fx.Stream):
         _fast_eplb(arg_state, arg_phys_cnt).launch(
             grid=(1, 1, 1), block=(PB, 1, 1), stream=stream
         )
@@ -779,16 +852,12 @@ def fast_eplb_step(
     update_every: int = 1,
     stream: torch.cuda.Stream | None = None,
 ) -> torch.Tensor:
-    """Launch the compiled standalone FlyDSL fast-loop EPLB kernel on ``state`` in-place.
-
-    ``update_every`` must be a power of two (``1`` updates every call; ``8`` updates every 8 calls).
-    Returns ``state`` (100% CUDA Graph safe, zero CPU sync).
-    """
+    """Launch :func:`compile_fast_eplb_kernel` on ``state`` in-place (zero CPU sync, CUDA Graph safe)."""
     if update_every <= 0 or (update_every & (update_every - 1)):
         raise ValueError(f"update_every must be a power of two, got {update_every}")
     if phys_cnt.dtype != torch.int32 or not phys_cnt.is_contiguous() or phys_cnt.numel() != npes * epr:
         raise ValueError(f"phys_cnt must be contiguous int32[{npes * epr}]")
-    import flydsl.expr as fx
+    import flydsl.expr as _fx
 
     from ._vendor.tensor_shim import _run_compiled
 
@@ -802,26 +871,20 @@ def fast_eplb_step(
         _FAST_EPLB_CACHE[key] = exe
     st = torch.cuda.current_stream(state.device) if stream is None else stream
     _run_compiled(
-        exe, fx.Int64(state.data_ptr()), fx.Int64(phys_cnt.data_ptr()), fx.Stream(st.cuda_stream)
+        exe, _fx.Int64(state.data_ptr()), _fx.Int64(phys_cnt.data_ptr()), _fx.Stream(st.cuda_stream)
     )
     return state
 
 
 @functools.cache
 def compile_fast_eplb_route_kernel(num_slots: int = ROUTE_LUT_SLOTS):
-    """Compile a standalone FlyDSL kernel mapping logical ``topk_ids`` -> physical ``expert_ids``
-    via the 16-slot LUT inside ``route_state`` (bit-for-bit identical to ``hash_route_slot``).
-
-    Grid: ``((num_tokens * topk + 255) // 256, 1, 1)``, Block: ``(256, 1, 1)``.
-    100% CUDA Graph safe, zero CPU sync.
-    """
+    """Thin ``@flyc.kernel`` wrapper around :func:`fast_eplb_resolve_id` for standalone LUT routing."""
     import flydsl.compiler as flyc
     import flydsl.expr as _fx
 
-    from ._vendor.tensor_shim import ptr_buf_tensor
+    from ._vendor.tensor_shim import ptr_buf_tensor as _pbt
 
     PB = 256
-    SLOT_MASK = int(num_slots) - 1
 
     @flyc.kernel(name=f"fast_eplb_route_s{int(num_slots)}_v1", known_block_size=[PB, 1, 1])
     def _route_lut(
@@ -834,18 +897,11 @@ def compile_fast_eplb_route_kernel(num_slots: int = ROUTE_LUT_SLOTS):
     ):
         idx = _fx.block_idx.x * _fx.Int32(PB) + _fx.thread_idx.x
         if idx < n_total:
-            in_t = ptr_buf_tensor(arg_in_ids, _fx.Int32)
-            out_t = ptr_buf_tensor(arg_out_ids, _fx.Int32)
-            st = ptr_buf_tensor(arg_state, _fx.Int32)
-            lid = in_t[idx]
-            if lid < _fx.Int32(0):
-                out_t[idx] = lid
-            else:
-                tok = idx // topk
-                h = (tok + rank * _fx.Int32(5)) * _fx.Int32(1664525) + _fx.Int32(1013904223)
-                slot = (h >> _fx.Int32(16)) & _fx.Int32(SLOT_MASK)
-                lut_off = st[_fx.Int32(2)]
-                out_t[idx] = st[lut_off + lid * _fx.Int32(int(num_slots)) + slot]
+            in_t = _pbt(arg_in_ids, _fx.Int32)
+            out_t = _pbt(arg_out_ids, _fx.Int32)
+            st = _pbt(arg_state, _fx.Int32)
+            tok = idx // topk
+            out_t[idx] = fast_eplb_resolve_id(st, in_t[idx], tok, rank=rank, num_slots=num_slots)
 
     @flyc.jit
     def launch(
