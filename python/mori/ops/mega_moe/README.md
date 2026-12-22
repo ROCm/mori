@@ -208,6 +208,10 @@ layout's activation or `"silu"`.
   33-64, 193-240 and 449-480; V4 Pro 33-96, 129-160 and 177-256): such a rank
   writes `shared_dense(x)` to the output first and runs without its shared
   rows; without `shared_dense` it fuses in one pass and warns once.
+  On 8 ranks a rank given `shared_dense` also writes it first from its
+  layout's `_SH_DENSE_FROM` tokens (`op.py`: V4.1 Flash 6144, V4 Pro and
+  MiniMax M3 8192; MXFP8 or MXFP4 shared weights), where the dense GEMMs are
+  faster than the fused tiles.
 - The shared GEMM1 uses the K split of aiter's tuned dense MXFP8 GEMM for the
   rank's row count when aiter is importable, so the result matches the dense
   shared expert bit for bit; without aiter it uses split 1. A rank whose row

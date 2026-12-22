@@ -228,7 +228,8 @@ The result is bf16 `[T, H]`.
   routed-only op adds it to the output on every path. A shared-expert op uses
   it on the ranks whose token count runs the routed-only kernel (section 8),
   and on the big path on the ranks whose token count aiter's dense GEMM1 runs
-  split-K (it goes to the output before the launch).
+  split-K or, on 8 ranks, is at least the layout's `_SH_DENSE_FROM` (it goes
+  to the output before the launch).
 - `topk_ids == -1` is no expert: the slot adds nothing, and a token of only
   `-1` gets zeros. Ids `>= experts` are undefined. There is no
   `routed_scaling_factor`: fold it into `topk_weights`.

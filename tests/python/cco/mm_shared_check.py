@@ -617,6 +617,22 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint, re
             exp = ref(r, x)
             torch.cuda.synchronize()
             report(f"big_dense_first_ks{sp[T - 1]}", T, compare(s, *exp))
+    # 4g. big path from the layout's _SH_DENSE_FROM T: shared_dense goes to the output first, on the fused call's build
+    T = op_s._sh_dense_from
+    if "dense_from" in cases and 0 < T <= op_s.m_max:
+        ((x, wts, ids),) = mb.make_inputs(net, T, "uniform", rank, 1500)
+        r = op_r(x, wts, ids).clone()
+        op_s(x, wts, ids)
+        nb = len(op_s._builds)
+        s = op_s(x, wts, ids, shared_dense=dense).clone()
+        exp = ref(r, x)
+        torch.cuda.synchronize()
+        res = compare(s, exp[0])
+        report(
+            f"big_dense_from_builds{len(op_s._builds) - nb}",
+            T,
+            res[:8] + (res[8] and len(op_s._builds) == nb,),
+        )
     # 5. what the API refuses (before any window is allocated)
     if "reject" in cases:
 

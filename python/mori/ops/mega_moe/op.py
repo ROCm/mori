@@ -334,6 +334,12 @@ _G1_TN, _G1_SH = (256, 2), (32, 2)
 _VMM_EXTRA = 512 << 20
 #: shared expert weight-scale grids (MegaMoeSharedWeights.scale_block) by the dense format's key (config SH_FORMAT)
 _SH_GRID = {1: "1x32", 32: "32x32", 128: "128x128"}
+#: big path, shared expert: from this T a rank a call given shared_dense writes it first (the dense GEMMs beat the tiles)
+_SH_DENSE_FROM = {
+    (8, 48, 5120, 2304, 6): 6144,  # V4.1 Flash EP8
+    (8, 48, 7168, 3072, 6): 8192,  # V4 Pro EP8
+    (8, 16, 6144, 3072, 4): 8192,  # M3 EP8 (MXFP8 and MXFP4)
+}
 #: the layouts with a fused shared expert (config SH_FORMAT), for the error message
 _SH_LAYOUT_NAMES = ", ".join(
     f"{name} {lay}"
@@ -836,6 +842,7 @@ class MegaMoeOp:
         self._sh_block, self._sh_key, self._sh_group = 1, "1x32", 32
         # the shared expert on the big path too, with the layout's activation
         self._sh_big, self._sh_off, self._sh_warned = False, None, False
+        self._sh_dense_from = _SH_DENSE_FROM.get((world, epr, hidden, inter, topk), 0)
         # inside the passes of a call without max_tokens: the passes' own bound says nothing about the ranks' tokens
         self._loose = False
         if self.shared_inter:
@@ -1377,9 +1384,10 @@ class MegaMoeOp:
           tiles do not reproduce, or whose ``T`` is in config SH_DENSE_TOKENS, runs the
           routed-only kernel and adds ``shared_dense(x)`` (bit for bit the dense path); without it that rank fuses
           (at K split 1 where the rows are not reproduced, with a warning).
-        - Shared-expert op, big path: a rank whose ``T`` rows take a split-K dense GEMM1 writes ``shared_dense(x)``
+        - Shared-expert op, big path: a rank whose ``T`` rows take a split-K dense GEMM1, or whose ``T`` is at least
+          its layout's ``_SH_DENSE_FROM`` (8 ranks, where the dense GEMMs are faster), writes ``shared_dense(x)``
           to the output first and launches without its shared rows (the combine adds the routed sum to them);
-          without it that rank fuses at K split 1, with a warning."""
+          without it that rank fuses (split-K rows at K split 1, with a warning)."""
         if self.prep is None:
             raise RuntimeError("this MegaMoeOp has been closed")
         if torch.cuda.current_device() != self.device.index:
@@ -1445,13 +1453,13 @@ class MegaMoeOp:
 
     def _sh_dense_first(self, out_view, x, tokens, shared_dense, st, w) -> bool:
         """Big path, shared expert: whether ``shared_dense(x)`` goes to ``out_view`` before the launch (the dense
-        kernels for ``tokens`` rows are split-K or another order: their bits are not the tiles'); without it, warns
-        once and fuses."""
+        kernels for ``tokens`` rows are split-K or another order: their bits are not the tiles'; or ``tokens`` is
+        from ``_sh_dense_from``: they are faster); without it, warns once (split-K rows) and fuses."""
         from ._vendor.small.shared_expert import shared_split
 
-        # MXFP4: K ascending at every T (not the persistent dense kernel's order), never dense-first
+        # MXFP4: K ascending at every T (not the persistent dense kernel's order)
         ks = 1 if _sh_fp4(w) else shared_split(tokens, self.hidden, self.shared_inter, self._sh_key)
-        if ks in (None, 1):
+        if ks in (None, 1) and not (shared_dense is not None and 0 < self._sh_dense_from <= tokens):
             return False
         if shared_dense is None:
             if not self._sh_warned:
