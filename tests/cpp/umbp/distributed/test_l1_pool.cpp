@@ -1346,7 +1346,7 @@ class FakeStore final : public BackingStore {
   std::atomic<int> copy_calls{0};        // WriteCopy calls
   bool refuse_copies = false;            // WriteCopy takes nothing (no room on this node)
   bool unknown_copy = false;
-  bool renew_on_read = false;            // a read moves the object last in `Order`
+  bool renew_on_read = false;  // a read moves the object last in `Order`
   // Keys a Write answers "already there" for though the store does not hold
   // them: the word of a master's index that has not heard of a drop.
   void Phantoms(std::set<std::string> keys) {
