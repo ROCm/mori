@@ -705,6 +705,23 @@ def case_reject(comm, world):
         out["small_wrong_act"] = _outcome(lambda: MegaMoeOp(comm, **flash).close())
         psh = dict(pro, m_max=512, small=512, shared_inter=3072, **oai)
         out["small_shared_v4_pro"] = _outcome(lambda: MegaMoeOp(comm, **psh).close())
+    # ranks that disagree must raise on every rank, whatever the setting sizes
+    r0 = comm.rank == 0
+    for name, kw in {
+        "ranks_differ_comb_rows": dict(comb_rows="fp8" if r0 else "bf16"),
+        "ranks_differ_m_max": dict(m_max=256 if r0 else 1024),
+    }.items():
+        out[name] = _outcome(
+            lambda: MegaMoeOp(comm, **{**base, "expert_weights": None, **kw}).close()
+        )
+    # hidden a multiple of 256 but not of 512: 256 x 256 GEMM2 items, not the 128 x 512 ones
+    odd = {**base, "expert_weights": None, "hidden": H - 256, "inter": 3072}
+
+    def odd_items():
+        with MegaMoeOp(comm, **odd) as op:
+            assert op._g2 == (), op._g2
+
+    out["g2_item_hidden_256"] = _outcome(odd_items)
     aiter_w = MegaMoeWeights.from_aiter(*shaped)
     out["from_aiter_ok"] = _outcome(
         lambda: MegaMoeOp(comm, **{**base, "expert_weights": aiter_w}).close()

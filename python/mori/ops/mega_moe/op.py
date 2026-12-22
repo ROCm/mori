@@ -239,10 +239,14 @@ _G2_TAIL: dict[tuple, tuple] = {
 }
 
 
-def _g2_default(inter: int) -> tuple:
-    """``()`` (256 x 256 items) below ``_G2_WIDE_MIN_INTER``, else (block_m, block_n, epi_lr, half_k, tmin, tmax) of the
+def _g2_default(inter: int, hidden: int) -> tuple:
+    """``()`` (256 x 256 items) below ``_G2_WIDE_MIN_INTER`` or where ``hidden`` is not a multiple of 512, else (block_m, block_n, epi_lr, half_k, tmin, tmax) of the
     128 x 512 items with one-pass row scales and half items, in every call."""
-    return (128, 512, 1, 3, 0, 1 << 30) if inter >= _G2_WIDE_MIN_INTER else ()
+    return (
+        (128, 512, 1, 3, 0, 1 << 30)
+        if inter >= _G2_WIDE_MIN_INTER and hidden % 512 == 0
+        else ()
+    )
 
 
 class _Stage1Tables(NamedTuple):
@@ -555,7 +559,7 @@ class MegaMoeOp:
         )
         self._g1_early, self._g1_early_min = -e_k, e_min
         self._comb_ldf = 0  # set where the combine is built
-        self._g2 = _g2_default(inter)
+        self._g2 = _g2_default(inter, hidden)
 
         world, rank = comm.nranks, comm.rank
         if not 2 <= world <= 8:
@@ -668,6 +672,15 @@ class MegaMoeOp:
             )
 
         try:
+            # the return's device communicator, its signals apart from the dispatch's
+            reqs = CCODevCommRequirements()
+            reqs.gda_connection_type = GDA_CONNECTION_NONE
+            reqs.gda_signal_count = 0
+            reqs.gda_counter_count = 0
+            reqs.sdma_queue_count = 2
+            self.dev_comm = comm.create_dev_comm(reqs)
+            # ranks that differ in small / comb_rows / m_max / shared_inter raise here, before anything these size
+            self._agree()
             # Stage1: dispatch window, counters and the receiver's tables.
             self.prep = Stage1SdmaPrepare(
                 comm, experts=experts, topk=topk, hidden=hidden, max_tok=self.max_tok,
@@ -687,12 +700,6 @@ class MegaMoeOp:
             self.mem = comm.alloc_mem(self.off_comb + self.comb_bytes)
             self.win = comm.register_window(self.mem.ptr, self.mem.size)
             from_gpu_ptr(self.mem.ptr, (self.mem.size,), torch.uint8).zero_()
-            reqs = CCODevCommRequirements()
-            reqs.gda_connection_type = GDA_CONNECTION_NONE
-            reqs.gda_signal_count = 0
-            reqs.gda_counter_count = 0
-            reqs.sdma_queue_count = 2
-            self.dev_comm = comm.create_dev_comm(reqs)
             # a second queue helps only on the link's other engine
             if self.dev_comm.sdma_num_queue < 2 or not self.dev_comm.sdma_paired_engines:
                 self._ret_dual_from = 1 << 30
@@ -774,10 +781,6 @@ class MegaMoeOp:
                     xq=self.sh_xq.data_ptr(), xs=self.sh_xs.data_ptr(), aq=self.sh_aq.data_ptr(),
                     a_s=self.sh_as.data_ptr(), act=act, qgroup=self._sh_group,
                 )
-            # every rank must pass the same small / comb_rows / shared_inter: checked through comb_inp's first words
-            # (restored: the FP8 combine's P2P branch loads row 0 for the slots it masks, times 0) so a mismatch
-            # raises on every rank instead of hanging
-            self._agree()
             # the small path: its own window; GEMM1's output reuses self.tables.out
             if self._small_cap:
                 try:
@@ -798,20 +801,22 @@ class MegaMoeOp:
             raise
         self._closed = False
 
-    def _peer_words(self, words: list) -> list:
-        """Every rank's i32 ``words`` (:func:`.small.exchange_words` through comb_inp's first words)."""
-        return exchange_words(self.comm, self.dev_comm, self.mem.ptr + self.off_comb, words)
-
     def _agree(self) -> None:
-        """Every rank's small capacity, return rows, pass size and shared-expert mode, through :meth:`_peer_words`;
-        raises on every rank, naming the ones that differ."""
+        """Every rank's small capacity, return rows, pass size and shared-expert mode, exchanged in a window of one
+        size on every rank; raises on every rank, naming the ones that differ."""
         pairs = (
             ("small=", self._small_cap),
             ("comb_rows=", int(self._b16)),
             ("the pass size (m_max)", self.max_tok),
             ("shared_inter=", int(bool(self.shared_inter))),
         )
-        got = self._peer_words([w for _, w in pairs])
+        mem = self.comm.alloc_mem(256)
+        win = self.comm.register_window(mem.ptr, mem.size)
+        try:
+            got = exchange_words(self.comm, self.dev_comm, mem.ptr, [w for _, w in pairs])
+        finally:
+            win.close()
+            mem.close()
         bad = [i for i, (name, _) in enumerate(pairs) if len({g[i] for g in got}) != 1]
         if bad:
             diff = "; ".join(f"{pairs[i][0]}: {[g[i] for g in got]}" for i in bad)

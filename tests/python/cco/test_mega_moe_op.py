@@ -337,8 +337,11 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
             "experts_over_128_per_rank",
             "w1_2gib",
             "w1_2gib_98",
+            "ranks_differ_comb_rows",
+            "ranks_differ_m_max",
         ):
             assert r[key].startswith("rejected: ValueError"), r
+        assert r["g2_item_hidden_256"] == "accepted", r
         assert r["weights_not_preshuffled_type"].startswith("rejected: TypeError"), r
         assert r["from_aiter_ok"] == "accepted", r
         assert r["experts_128_per_rank"] == "accepted", r
