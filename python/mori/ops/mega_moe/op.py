@@ -130,15 +130,30 @@ _UNIT = 128
 #: GEMM1's columns per tile (``_G1_TN``: narrower in the smallest calls)
 _TILE_N = 512
 _FP8_ROW_GROUP = 32
-#: GEMM1 tiles published at once (fixed-cost bit 128, with ``epi_t0``) in calls of these tokens (inclusive ranges), by
-#: (bf16 rows, ranks, experts a rank, hidden, inter, topk)
+#: 128-row GEMM1 tiles published at once (fixed-cost bit 128, with ``epi_t0``) in calls of these tokens (inclusive
+#: ranges), by (bf16 rows, ranks, experts a rank, hidden, inter, topk)
 _PUB_CALL: dict[tuple, tuple] = {
     (False, 8, 48, 5120, 2304, 6): ((257, 1184),),  # V4.1 Flash EP8
     (True, 8, 48, 5120, 2304, 6): ((513, 1184), (4096, 1 << 15)),
     (True, 8, 48, 7168, 3072, 6): ((4096, 1 << 15),),  # V4 Pro EP8
     (False, 8, 16, 6144, 3072, 4): ((465, 1408),),  # MiniMax M3 EP8
     (True, 8, 16, 6144, 3072, 4): ((465, 1072), (4096, 1 << 15)),
-    (False, 4, 96, 5120, 2304, 6): ((1025, 4096),),  # V4.1 Flash EP4
+    (False, 4, 96, 5120, 2304, 6): ((1025, 8192),),  # V4.1 Flash EP4
+    (True, 4, 96, 5120, 2304, 6): ((2048, 2239),),
+    (False, 4, 96, 7168, 3072, 6): ((1793, 1 << 15),),  # V4 Pro EP4
+    (True, 4, 96, 7168, 3072, 6): ((1121, 1663), (2048, 3200)),
+    (False, 4, 32, 6144, 3072, 4): ((257, 1120), (2048, 1 << 15)),  # MiniMax M3 EP4
+    (True, 4, 32, 6144, 3072, 4): ((257, 512), (2048, 2623)),
+}
+#: the same with 64-row GEMM1 tiles (small capacities): in calls of ``_CHUNK_ROWS`` + 1 to these many tokens
+_PUB64_TO: dict[tuple, int] = {
+    (b16, *shape): top
+    for b16 in (True, False)
+    for shape, top in (
+        ((8, 48, 7168, 3072, 6), 384),  # V4 Pro EP8
+        ((8, 16, 6144, 3072, 4), 480),  # MiniMax M3 EP8
+        ((4, 32, 6144, 3072, 4), 416),  # MiniMax M3 EP4
+    )
 }
 #: GEMM1 fold tiles (an expert's last m-tile of at most 16 rows runs in the m-tile before it) in calls of these tokens
 #: (inclusive ranges), by the same key: where many experts get a few rows more than a multiple of 128
@@ -157,6 +172,15 @@ _FOLD_CALL: dict[tuple, tuple] = {
     ),  # V4 Pro EP8
     (True, 8, 48, 7168, 3072, 6): ((929, 1280), (1889, 2303), (2945, 3264)),
     (True, 8, 16, 6144, 3072, 4): ((961, 1072),),  # MiniMax M3 EP8
+    (False, 4, 96, 5120, 2304, 6): ((2081, 2624), (3905, 4672)),  # V4.1 Flash EP4
+    (False, 4, 96, 7168, 3072, 6): (
+        (1793, 2624),
+        (3713, 4672),
+        (5889, 6656),
+    ),  # V4 Pro EP4
+    (True, 4, 96, 7168, 3072, 6): ((2048, 2624),),
+    (False, 4, 32, 6144, 3072, 4): ((977, 1296),),  # MiniMax M3 EP4
+    (True, 4, 32, 6144, 3072, 4): ((977, 1296),),
     (True, 8, 112, 3584, 3072, 16): ((896, 1024),),  # Kimi K3 EP8
     (False, 8, 112, 3584, 3072, 16): ((896, 1024),),
 }
@@ -612,8 +636,8 @@ class MegaMoeOp:
         self._ret_dual_from = _RET_DUAL_FROM.get((self._b16, world, epr, hidden, inter, topk), 1 << 30)
         self._g2_lay1 = True  # whether a call with the rule's 128 x 512 items may build its layout in one workgroup
         self._g2_spans = ((0, 1 << 30),)  # the token ranges of the calls with self._g2's items
-        # GEMM1 tiles published at once (with epi_t0), GEMM1 fold tiles: in calls of these tokens
-        self._pub, self._fold = _PUB_CALL.get(lk, ()), _FOLD_CALL.get(lk, ())
+        # GEMM1 tiles published at once (128-row and 64-row builds), GEMM1 fold tiles: in calls of these tokens
+        self._pub, self._pub64, self._fold = _PUB_CALL.get(lk, ()), _PUB64_TO.get(lk, 0), _FOLD_CALL.get(lk, ())
         if self._rule & 1:
             if epr > 64:
                 self._lay1_max = 0
@@ -993,11 +1017,17 @@ class MegaMoeOp:
             and (self._g2_lay1 or self._g2_for(tokens) == _G2_DEFAULT),
             self._comb_act_for(tokens), self._small_for(tokens), self._g2_for(tokens),
             early, efrac, tokens >= self._ret_dual_from, self._ldf_for(tokens),
-            not eager and any(a <= tokens <= b for a, b in self._pub),
+            not eager and self._pub_for(tokens),
             not eager and self._sort_block_m(tokens) == 128 and not self._small_for(tokens)[2]
             and any(a <= tokens <= b for a, b in self._fold),
             self._g2_for(tokens)[3] == 3 and self._g2_tail[0] <= tokens <= self._g2_tail[1],
         )
+
+    def _pub_for(self, tokens: int) -> bool:
+        """Per call (not an eager one): GEMM1 tiles published at once, by ``_PUB_CALL``, 64-row ones by ``_PUB64_TO``."""
+        if self._sort_block_m(tokens) == 64:
+            return tokens <= self._pub64
+        return any(a <= tokens <= b for a, b in self._pub)
 
     def _early_for(self, tokens: int, te: int, frac_ok: bool) -> tuple:
         """(early workgroups, sixteenths of GEMM1 they run first) of a call of ``tokens`` whose early key is ``te``.
