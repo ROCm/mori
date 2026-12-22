@@ -64,6 +64,13 @@ class SSDTier : public TierBackend {
   bool Write(const std::string& key, const void* data, size_t size) override;
   bool WriteBatch(const std::vector<std::string>& keys, const std::vector<const void*>& data_ptrs,
                   const std::vector<size_t>& sizes) override;
+  // Whole-value reads (BatchReadIntoPtr below calls ReadBatchIntoPtr).  A
+  // destination must be host memory in any mode.  With direct I/O, an aligned
+  // destination also receives every whole 4 KiB block of the value straight
+  // from the disk, whatever the value's length (see DirectIoAlignedPrefix), so
+  // it must be memory O_DIRECT can read into.  In any mode, a key that reads
+  // false may have left part of its value, or bytes that failed the CRC check,
+  // in its destination.
   bool ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size) override;
   std::vector<bool> ReadBatchIntoPtr(const std::vector<std::string>& keys,
                                      const std::vector<uintptr_t>& dst_ptrs,

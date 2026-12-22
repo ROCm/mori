@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -43,11 +44,16 @@
 #include "umbp/common/aligned_buffer.h"
 #include "umbp/local/tiers/segment/segment_format.h"
 #include "umbp/local/tiers/ssd_tier.h"
+#include "umbp/storage/io/storage_io_driver.h"
 
 namespace fs = std::filesystem;
 using mori::umbp::AlignedBuffer;
+using mori::umbp::IoCapabilities;
+using mori::umbp::IoReadOp;
+using mori::umbp::IoStatus;
 using mori::umbp::IsDirectIoCompatible;
 using mori::umbp::SSDTier;
+using mori::umbp::StorageIoDriver;
 using mori::umbp::UMBPIoBackend;
 using mori::umbp::UMBPSsdConfig;
 using namespace mori::umbp::segment;
@@ -565,6 +571,55 @@ void test_capacity_charges_padded_bytes() {
   std::cout << "OK\n";
 }
 
+// A driver that brings only ReadAt gets ReadBatch from the base class.  That
+// must fill a tail through ReadAt too (no syscall of its own), and stop at the
+// first read that fails.
+void test_default_read_batch_reads_tail() {
+  std::cout << "test_default_read_batch_reads_tail... ";
+  struct ReadAtOnly final : StorageIoDriver {
+    int calls = 0;
+    int fail_call = -1;  // this ReadAt call (from 0) fails
+    IoStatus WriteAt(int, const void*, size_t, uint64_t) override { return IoStatus::Ok(); }
+    IoStatus ReadAt(int fd, void* data, size_t size, uint64_t offset) override {
+      if (calls++ == fail_call) return IoStatus::IoError("injected", EIO);
+      const ssize_t n = ::pread(fd, data, size, static_cast<off_t>(offset));
+      return n == static_cast<ssize_t>(size) ? IoStatus::Ok() : IoStatus::IoError("pread", EIO);
+    }
+    IoStatus Sync(int) override { return IoStatus::Ok(); }
+    IoCapabilities Capabilities() const override { return {}; }
+  };
+
+  const std::string dir = MakeDir("default_read_batch");
+  const std::string path = dir + "/file";
+  std::vector<char> file(3 * 4096);
+  for (size_t i = 0; i < file.size(); ++i) file[i] = static_cast<char>(i * 7 + i / 4096 * 101 + 3);
+  const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0);
+  CHECK(::pwrite(fd, file.data(), file.size(), 0) == static_cast<ssize_t>(file.size()));
+
+  std::vector<char> head(4096), tail(4096), plain(100);
+  const std::vector<IoReadOp> ops = {{fd, head.data(), head.size(), 4096, tail.data(), tail.size()},
+                                     {fd, plain.data(), plain.size(), 50}};
+  ReadAtOnly driver;
+  g_preadv_calls = 0;
+  CHECK(driver.ReadBatch(ops).ok());
+  CHECK(driver.calls == 3);
+  CHECK(g_preadv_calls == 0);
+  CHECK(std::equal(head.begin(), head.end(), file.begin() + 4096));
+  CHECK(std::equal(tail.begin(), tail.end(), file.begin() + 8192));
+  CHECK(std::equal(plain.begin(), plain.end(), file.begin() + 50));
+
+  for (int fail : {0, 1}) {
+    ReadAtOnly failing;
+    failing.fail_call = fail;
+    CHECK(!failing.ReadBatch(ops).ok());
+    CHECK(failing.calls == fail + 1);
+  }
+  ::close(fd);
+  fs::remove_all(dir);
+  std::cout << "OK\n";
+}
+
 int main() {
   test_layout_is_aligned();
   test_aligned_buffer();
@@ -575,6 +630,7 @@ int main() {
   test_unaligned_length_reads(/*direct_io=*/true, UMBPIoBackend::IoUring);
   test_unaligned_read_fails_on_short_tail(UMBPIoBackend::Posix);
   test_unaligned_read_fails_on_short_tail(UMBPIoBackend::IoUring);
+  test_default_read_batch_reads_tail();
   test_locate_record();
   test_crc_disabled_round_trip();
   test_tier_threads_are_result_invariant();
