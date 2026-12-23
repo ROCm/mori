@@ -449,6 +449,29 @@ def test_advice_with_a_write_budget_requires_known_spend(monkeypatch):
     assert store.get()["advice"] == []
 
 
+@pytest.mark.parametrize("prefix", ["", "umbp."])
+def test_a_pool_named_umbp_is_protected_by_either_name(monkeypatch, prefix):
+    from test_umbp_optimize import profile
+
+    samples = profile()
+    for sample in samples:
+        pools = sample["state"]["pools"]
+        pools["umbp"] = pools.pop("state")
+    monkeypatch.setattr(settings.time, "time", lambda: samples[-1]["t"])
+    fake = FakeStore()
+    fake.st = samples[-1]["state"]
+    store = settings.Store(fake, protect=(prefix + "umbp.1", prefix + "umbp.20"))
+    store.samples.extend(samples)
+    assert store.protect == ("umbp.umbp.1", "umbp.umbp.20")
+    doc = store.get()
+    told = sorted(n for n, e in doc["settings"].items() if "caution" in e)
+    assert told == sorted(f"umbp.{t}.{f}" for t in ("1", "20") for f in rules.FIELD)
+    # Left free, class 1 is changed first and class 20 next.
+    assert doc["advice"]
+    for item in doc["advice"]:
+        assert {n.rsplit(".", 1)[0] for n in item["values"]} == {"umbp.30"}
+
+
 @pytest.mark.parametrize("change", ["policy", "boot", "counter"])
 def test_class_lifetime_and_rate_window(monkeypatch, change):
     from test_umbp_optimize import B, profile

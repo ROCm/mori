@@ -49,7 +49,8 @@ says once: `<pool>.<tag>.<weight|retain_s|admit|demote|promote>` and
 library's names again. The types, ranges and texts are catalog()'s knobs. A class is a setting
 once the store has seen a key of it, so the document grows as the store runs. `scale` is "log"
 where a step is a ratio (a weight). `caution` is on the settings of a class this process was
-told to protect: a write of one is taken, a tool that searches by itself leaves it.
+told to protect: a tool that searches by itself leaves the class unchanged. It does not change
+whether a setting is writable.
 
 Nothing but the last operations is kept here. Every request reads the store, so a change made
 by another path (`mori umbp apply`, an engine) is in the next document: `current_value` and
@@ -84,8 +85,8 @@ OPERATIONS = 16  # the writes remembered by their operation_id
 MARK_GAP = 0.01  # a pair's low stays this far under its high
 CAUTION = (  # of a protected class's settings
     "protected (--protect): a key of another class may not be usable without a key of "
-    "this one, which its counts do not show; a write is taken, an automatic search "
-    "should leave it"
+    "this one, which its counts do not show. Automatic search should leave this class "
+    "unchanged. This hint does not change whether a setting is writable"
 )
 BODY_MAX = 1 << 20  # bytes of a request body that are read
 _TYPE = {"float": "number", "bool": "boolean", "cat": "string", "ladder": "integer"}
@@ -234,9 +235,8 @@ class Store:
                 "settings require 0 < every_s < window_s and a finite window"
             )
         self.client, self.chain, self.tiers = client, tuple(chain), tiers
-        # (a class by the document's name, without the prefix, is the library's again)
-        protect = (p if p.startswith(PREFIX) else PREFIX + p for p in protect)
-        self.protect, self.page, self.policy = tuple(protect), page, policy
+        protect = tuple(map(writes.class_name, protect))
+        self.protect, self.page, self.policy = protect, page, policy
         self.component, self.every_s = component, every_s
         self.top_k = top_k
         self.facts = {} if facts is None else facts

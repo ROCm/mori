@@ -161,10 +161,11 @@ def test_the_command_line_tunes_a_profile_without_a_store(tmp_path, capsys):
     assert [op["pool"] for op in ops] == ["state"]
     assert "1" in ops[0]["table"]["rules"]
     assert "Cache reads" in out.err
-    # A protected class keeps its rule.
-    umbp_entry.main(["tune", "--profile", str(path), "--protect", "umbp.state.1"])
-    ops = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert set(ops[0]["table"]["rules"]) == {"20", "30"}
+    # A protected class keeps its rule, by the library's name or the document's.
+    for name in ("umbp.state.1", "state.1"):
+        umbp_entry.main(["tune", "--profile", str(path), "--protect", name])
+        ops = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert set(ops[0]["table"]["rules"]) == {"20", "30"}
 
 
 def test_cli_checks_ssd_accounting_before_exporting_a_table(tmp_path, capsys):
