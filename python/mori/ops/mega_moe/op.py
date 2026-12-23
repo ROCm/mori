@@ -377,7 +377,7 @@ class MegaMoeOp:
             reqs.sdma_queue_count = 1
             self.dev_comm = comm.create_dev_comm(reqs)
             for dc in (self.prep.dev_comm, self.dev_comm):
-                if dc.sdma_num_queue < 1:
+                if getattr(dc, "sdma_num_queue", 1) < 1:
                     raise RuntimeError(
                         "MegaMoeOp needs an SDMA queue per peer but the communicator has none: "
                         "build mori with BUILD_CCO_SDMA=ON and set MORI_ENABLE_SDMA=1"
@@ -557,6 +557,7 @@ class MegaMoeOp:
     def __call__(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, *,
                  expert_weights: MegaMoeWeights | None = None, out: torch.Tensor | None = None,
                  route_state: torch.Tensor | None = None,
+                 route_mode: str = "prefill",
                  stream: torch.cuda.Stream | None = None) -> torch.Tensor:
         """``x`` bf16 ``[T, hidden]``, ``topk_weights`` fp32 ``[T, topk]`` and ``topk_ids`` int32
         ``[T, topk]`` (global expert ids; ``-1`` = no expert: the slot adds nothing, a token of only
