@@ -21,6 +21,7 @@
 
 ## News
 
+- **[2026/11]** 🔥 MoRI UMBP runs the agentic KV cache on NVMe alongside vLLM on AMD Instinct™ MI355X, staying within 1% of a DRAM-backed pool on Kimi-K3 AgentX traces at a lower cost ([blog](https://vllm.ai/blog/2026-11-23-skip-the-dram-tier)).
 - **[2026/10]** 🔥 MoRI UMBP Empowers AMD Instinct™ MI355X GPU to Demonstrate Token-per-Dollar TCO Leadership on the Public AgentX Leaderboard ([blog](https://www.amd.com/en/developer/resources/technical-articles/2026/mori-umbp-empowers-amd-instinct-gpus.html)).
 - **[2026/07]** 🔥 MORI powers Kimi's agentic AI serving solution with UMBP, co-designed by AMD and Moonshot AI for AMD Instinct™ GPUs ([blog](https://www.amd.com/en/developer/resources/technical-articles/2026/rebuilding-agentic-ai-for-amd-gpu.html)).
 - **[2026/05]** 🔥 MORI powers SGLang on AMD Instinct™ MI355X achieves competitive TCO for large-scale DeepSeek disaggregated inference ([blog](https://www.lmsys.org/blog/2026-05-28-mori/)).
@@ -71,7 +72,7 @@ It is built from [`docs/`](https://github.com/ROCm/mori/tree/main/docs) on every
 | MORI-FUSED | GEMMs fused with the all-reduce, reduce-scatter, all-to-all or all-gather next to them, built on MORI-CCO | [Guide](https://rocm.github.io/mori/MORI-CCO-FUSED-OPS-GUIDE.html) |
 | MORI-CCO | Next-generation collective communication object: communicator, symmetric-memory windows, LSA / GDA / SDMA device APIs | [CCO Guide](https://rocm.github.io/mori/MORI-CCO-GUIDE.html) |
 | MORI-IO | P2P communication concepts, engine/backend/session design | [IO Guide](https://rocm.github.io/mori/MORI-IO-GUIDE.html) · [Benchmark](https://rocm.github.io/mori/MORI-IO-BENCHMARK.html) |
-| MORI-UMBP | Unified memory & bandwidth pool: tiered storage, distributed KV access, transfer simulation | [Single-Node Smoke Test](https://rocm.github.io/mori/MORI-UMBP-SINGLE-NODE-GUIDE.html) · [Simulation](https://rocm.github.io/mori/umbp-simulation.html) · [Calibration](https://rocm.github.io/mori/umbp-calibration.html) · [PD Benchmark](https://rocm.github.io/mori/MORI-UMBP-PD-BENCHMARK.html) · [Tier-Management Benchmark](https://rocm.github.io/mori/UMBP-TIER-MANAGEMENT-BENCHMARK.html) |
+| MORI-UMBP | Unified memory & bandwidth pool: tiered storage, distributed KV access, transfer simulation | [Simulation](https://rocm.github.io/mori/umbp-simulation.html) · [Calibration](https://rocm.github.io/mori/umbp-calibration.html) · [PD Benchmark](https://rocm.github.io/mori/MORI-UMBP-PD-BENCHMARK.html) · [Tier-Management Benchmark](https://rocm.github.io/mori/UMBP-TIER-MANAGEMENT-BENCHMARK.html) |
 | MORI-VIZ | Warp-level kernel profiler with Perfetto integration | [Profiler](https://rocm.github.io/mori/PROFILER.html) |
 
 ## Benchmarks
@@ -433,3 +434,13 @@ pre-commit run --all-files
 ```
 
 Pre-commit automatically checks code formatting, linting, license headers, and other quality checks on commit. To skip checks when necessary: `git commit --no-verify`
+
+### Code Review
+
+Every pull request is reviewed by Claude first and by a maintainer second. Please settle Claude's findings before you ask a maintainer to look.
+
+1. **Claude reviews the PR.** For a PR from a branch of this repository, the review starts by itself when the PR is opened or marked ready for review. Draft PRs are not reviewed. For a PR from a fork, a maintainer starts the review with a `/claude-review` comment after a first look.
+2. **Read what it posts.** Findings arrive as inline comments on the lines concerned. They come from two passes, one that knows MORI's contracts and a general code review; a finding the general pass could not confirm says so. Each finding starts with its level: **important** should be fixed before merging, because the change adds the problem or makes it worse; **nit** is worth fixing, but not blocking; **pre-existing** is a real bug that the PR did not introduce. One comment at the top of the PR summarizes the change, lists the risks and where to look first, and suggests how much human review the PR needs; the PR gets the matching `review-effort-low`, `-medium` or `-high` label.
+3. **Resolve every finding.** Either push a fix, or reply in the thread to say why the finding does not apply, and then resolve the thread. Claude reads the code without building or running it and can be wrong, so a reasoned reply is a fine answer.
+4. **Ask for a re-review after you push.** A push alone does not start one. Comment `/claude-review` on the PR (this needs write access; from a fork, ask a maintainer). The re-review closes the threads you fixed and reports only what is new.
+5. **Request a maintainer's review** once no finding is left open. Claude's review is advisory: a maintainer still approves the PR.

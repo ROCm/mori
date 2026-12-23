@@ -67,8 +67,8 @@ fp32 and rounds once to bf16.
 
 | | Shape | dtype |
 |---|---|---|
-| A (`a_fp8`) | `[M, K]`, the whole padded sequence: `M = op.padded_m(rows)`, the same on every rank | `float8_e4m3fn`; bf16 with `quant="bf16"` |
-| B (`b_preshuffled`) | `[N, K]` | `float8_e4m3fn` through `preshuffle_b`; with `quant="bf16"` the row-major bf16 weight |
+| A (`a`) | `[M, K]`, the whole padded sequence: `M = op.padded_m(rows)`, the same on every rank | `float8_e4m3fn`; bf16 with `quant="bf16"` |
+| B (`b`) | `[N, K]` | `float8_e4m3fn` through `preshuffle_b`; with `quant="bf16"` the row-major bf16 weight |
 | Scales | per `quant`, as for the [all-reduce](fused-gemm-ar.md#5-calling-the-operator) | fp32, int32, uint8, or none |
 | Result | `[M/P, N]` row-major: rows `r*M/P` onward | bf16 |
 
@@ -168,7 +168,7 @@ non-positive size, or a world size the window cannot take.
 ## 5. Calling the operator
 
 ```python
-band = op(a_fp8, b_preshuffled, a_scale=None, b_scale=None)
+band = op(a, b, a_scale=None, b_scale=None)
 ```
 
 The operands are exactly the all-reduce's, including the scale layouts for each
@@ -178,8 +178,8 @@ weight, with no scales.
 
 | Argument | Shape | dtype | Notes |
 |---|---|---|---|
-| `a_fp8` | `[M, K]` | `float8_e4m3fn` (bf16 with `quant="bf16"`) | The whole padded sequence: M a multiple of `P * block_m`, the same on every rank, at most `op.m_max`. |
-| `b_preshuffled` | `[N, K]` | `float8_e4m3fn` (bf16 with `quant="bf16"`) | `preshuffle_b(w)`; for `"bf16"` not shuffled. |
+| `a` | `[M, K]` | `float8_e4m3fn` (bf16 with `quant="bf16"`) | The whole padded sequence: M a multiple of `P * block_m`, the same on every rank, at most `op.m_max`. |
+| `b` | `[N, K]` | `float8_e4m3fn` (bf16 with `quant="bf16"`) | `preshuffle_b(w)`; for `"bf16"` not shuffled. |
 | `a_scale` | per `quant` | fp32, int32 or uint8 | `None` for `"bf16"`. |
 | `b_scale` | per `quant` | fp32, int32 or uint8 | `None` for `"bf16"`. |
 

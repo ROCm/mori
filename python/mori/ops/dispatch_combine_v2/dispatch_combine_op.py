@@ -92,6 +92,17 @@ def _default_backend() -> str:
     return "hip" if _gfx125x() else "flydsl"
 
 
+def _backend_for(cfg) -> str:
+    """The backend a config names, else hip for v2_sdma, else
+    MORI_V2_KERNEL_BACKEND, else the default."""
+    return (
+        getattr(cfg, "kernel_backend", None)
+        or ("hip" if getattr(cfg, "v2_sdma", False) else None)
+        or os.environ.get("MORI_V2_KERNEL_BACKEND")
+        or _default_backend()
+    )
+
+
 # The LDS a gfx125x dispatch block can give its token-row slabs: ep_cfg.hpp's
 # Ep1250xLdsBytes less EpDispatch1250xStaticLdsBytes.
 _DISPATCH_SLAB_LDS_1250 = 327680 - 4096
@@ -323,7 +334,32 @@ class EpDispatchCombineConfig:
     #
     # "segmented" is refused on a config that does not support it; "auto" picks
     # it exactly when supported, and cfg.async_ll_recv_layout reads the outcome.
+    #
+    # On gfx950 a "compact" op without a quant_type runs compact reserve
+    # (MORI_ASYNCLL_COMPACT_RESERVE, on by default there): it keeps the compact
+    # contract -- the dense prefix [0, total_recv), each row's origin in the
+    # reverse map -- but each source reserves its rows' range in the receiver's
+    # views and the copy engines place them there, so nothing is copied on receive.
+    # Sources then appear in arrival order, not rank order (each one's rows stay
+    # contiguous, in its slot order), and since peers write the views, they hold
+    # until this rank's combine_send: consume or clone them before it. A combine
+    # input inside them (an expert run in place) is copied to combine_in_view()
+    # first.
     async_ll_recv_layout: str = "compact"
+    # The v2_sdma kernel family (hip backend): every byte between ranks moves by
+    # SDMA into the v2 intranode recv views. An op-level switch like async_ll, as
+    # it owns a device communicator with SDMA queues. Needs one gfx942/gfx950 node,
+    # MORI_ENABLE_SDMA=1 (process-wide), a gather combine, no quant_type or StdMoE;
+    # the block/warp fields stay unset except combine_warp_num_per_block (the pair
+    # receive's width). Every rank must pass the same max_num_inp_token_across_ranks:
+    # it picks the round's kernels. See docs/api/communication.rst.
+    v2_sdma: bool = False
+    # v2_sdma: this op's own SDMA queues per peer, e.g. for two ops on one stream.
+    v2_sdma_own_queue: bool = False
+    # v2_sdma: SDMA queues per peer to ask cco for, 1..8. None =
+    # MORI_SDMA_NUM_CHANNELS, else 2 (4 with v2_sdma_own_queue). The first device
+    # communicator on a communicator that asks fixes the count for all of them.
+    v2_sdma_queue_count: int | None = None
     low_latency: bool | None = None
 
     @property
@@ -439,6 +475,48 @@ class EpDispatchCombineConfig:
         if self.combine_mode not in ("gather", "scatter"):
             raise ValueError(
                 f"combine_mode must be gather|scatter, got {self.combine_mode!r}"
+            )
+        for name in ("v2_sdma", "v2_sdma_own_queue"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(
+                    f"{name} must be True or False, got {getattr(self, name)!r}"
+                )
+        if self.v2_sdma:
+            bad = []
+            if self.is_internode:
+                bad.append("one node (gpu_per_node == world_size)")
+            if self.async_ll:
+                bad.append("async_ll=False (it is its own kernel family)")
+            if self.async_ll_own_sdma_queue:
+                bad.append(
+                    "async_ll_own_sdma_queue=False (v2_sdma_own_queue gives it its "
+                    "own queues)"
+                )
+            if self.async_ll_transport != "sdma":
+                bad.append("async_ll_transport left at its default (AsyncLL only)")
+            if self.kernel_backend not in (None, "hip"):
+                bad.append("kernel_backend='hip' or unset")
+            if self.quant_type != "none":
+                bad.append("quant_type='none'")
+            if self.combine_mode != "gather":
+                bad.append("combine_mode='gather'")
+            if self.enable_std_moe:
+                bad.append("enable_std_moe=False")
+            if self.low_latency:
+                bad.append("low_latency unset or False (it has no low-latency kernels)")
+            if bad:
+                raise ValueError("v2_sdma needs " + ", ".join(bad))
+        elif self.v2_sdma_own_queue or self.v2_sdma_queue_count is not None:
+            raise ValueError(
+                "v2_sdma_own_queue and v2_sdma_queue_count need v2_sdma=True"
+            )
+        if self.v2_sdma_queue_count is not None and (
+            type(self.v2_sdma_queue_count) is not int
+            or not 1 <= self.v2_sdma_queue_count <= 8
+        ):
+            raise ValueError(
+                "v2_sdma_queue_count must be an integer in [1, 8], got "
+                f"{self.v2_sdma_queue_count!r}"
             )
         # A quantised combine scatters: each destination writes its own partial
         # back. That is intranode-only, and it is what kept quant off the
@@ -561,6 +639,31 @@ class EpDispatchCombineConfig:
             if self.combine_rdma_block_num is None:
                 self.combine_rdma_block_num = 64
             return
+        if self.v2_sdma:
+            # Fixed per kernel (ep_v2sdma_spec.cpp); a pin equal to it is accepted so
+            # dataclasses.replace() on a built config works.
+            fixed = {
+                "dispatch_block_num": self.world_size,
+                "combine_block_num": self.world_size,
+                "warp_num_per_block": 4,
+            }
+            bad = [
+                f"{name}={getattr(self, name)} (it runs {value})"
+                for name, value in fixed.items()
+                if getattr(self, name) not in (None, value)
+            ]
+            if self.schedule is not None:
+                bad.append("schedule (it has one geometry)")
+            if bad:
+                raise ValueError(
+                    "v2_sdma fixes its launch geometry; leave these unset: "
+                    + ", ".join(bad)
+                )
+            for name, value in fixed.items():
+                setattr(self, name, value)
+            if self.combine_warp_num_per_block is None:
+                self.combine_warp_num_per_block = 16
+            return
         # The gfx125x dispatch stages a token row a warp in LDS, so the warps a block
         # holds depend on the row (_dispatch_warp_cap) -- MakeEpCfg bounds its own
         # default the same way. The tables cannot do this themselves: they are keyed
@@ -569,11 +672,7 @@ class EpDispatchCombineConfig:
         # default; one the caller pinned is left alone.
         warp_cap = _dispatch_warp_cap(self.token_nbytes) if _gfx125x() else None
         if not pinned:
-            backend = (
-                self.kernel_backend
-                or os.environ.get("MORI_V2_KERNEL_BACKEND")
-                or _default_backend()
-            )
+            backend = _backend_for(self)
             if backend == "hip":
                 from .hip_tuning_configs import default_profile, lookup, tuning_profile
 
@@ -833,6 +932,9 @@ class KernelSet:
     # True  -> combine's kernel stages the caller's tokens into out_tok itself.
     # False -> the op must copy them in on the host first (one extra torch kernel).
     stages_in_kernel: bool = False
+    # True -> each dispatch pairs with the next combine (their signal words are per
+    # round), so the call order is checked as for async_ll and snapshot=True refused.
+    paired_rounds: bool = False
 
     # Advertised feature names, for callers that want to probe before asking.
     capabilities: frozenset[str] = frozenset()
@@ -978,6 +1080,7 @@ class EpDispatchCombineOp:
     # recv without a send raises rather than hitting a missing attribute.
     _async_pending_dispatch_tokens = None
     _async_pending_dispatch_input = None
+    _async_pending_dispatch_scales = None
     _async_pending_dispatch_map = None
     _async_pending_combine = None
 
@@ -1017,12 +1120,7 @@ class EpDispatchCombineOp:
     def __new__(cls, cfg=None, comm=None, *a, **kw):
         # Only the base dispatches; instantiating a subclass directly is honoured.
         if cls is EpDispatchCombineOp:
-            name = (
-                getattr(cfg, "kernel_backend", None)
-                or os.environ.get("MORI_V2_KERNEL_BACKEND")
-                or _default_backend()
-            )
-            cls = EpDispatchCombineOp._resolve_backend(name)
+            cls = EpDispatchCombineOp._resolve_backend(_backend_for(cfg))
         return super().__new__(cls)
 
     @classmethod
@@ -1036,6 +1134,27 @@ class EpDispatchCombineOp:
             except (ImportError, ValueError):
                 pass
         return out
+
+    @classmethod
+    def per_rank_vmm(cls, cfg, n_ops=1, arch=None) -> int:
+        """Bytes of ``Communicator.init(per_rank_vmm=...)`` that ``n_ops`` ops built
+        from ``cfg`` need on one communicator (cco rounds it up to 4 GiB).
+
+        Resolved the way the op's constructor resolves it: the backend, the
+        "auto" receive layout and the environment switches that size the arena.
+        ``arch`` defaults to the current device's.
+        """
+        backend = cls
+        if cls is EpDispatchCombineOp:
+            backend = cls._resolve_backend(_backend_for(cfg))
+        return backend._per_rank_vmm(cfg, n_ops, arch)
+
+    @classmethod
+    def _per_rank_vmm(cls, cfg, n_ops, arch) -> int:
+        raise NotImplementedError(
+            f"the {cls.backend_name} backend does not size its arena from the "
+            "config alone; size per_rank_vmm from a built op's arena instead"
+        )
 
     # -- hooks a subclass must supply --------------------------------------
     #
@@ -1092,13 +1211,41 @@ class EpDispatchCombineOp:
             f"{cls.backend_name} backend serves {', '.join(formats) or 'none'})",
         )
 
-    def _set_segment_stride(self, stride, num_tokens):
-        """Record this round's segment stride (None or 0 = compact). Only the
-        hip backend's AsyncLL has the segmented layout."""
+    def _set_segment_stride(self, stride, num_tokens, peak=None):
+        """Record this round's segment stride (None or 0 = compact) and the
+        max_num_inp_token_across_ranks it was given (`peak`, None if not). Only
+        the hip backend's AsyncLL has the segmented layout."""
         if stride:
             raise NotImplementedError(
                 f"the {self.backend_name} backend has no segmented dispatch"
             )
+
+    def _peak_picks_paths_only(self):
+        """Whether max_num_inp_token_across_ranks only picks code paths here, so a
+        value below this rank's token count is safe (v2_sdma)."""
+        return False
+
+    def _check_replay_handle(self, routing):
+        """Refuse, before the launch, a handle this op cannot replay; only on what
+        every rank shares, as a rank that alone raises leaves its peers waiting."""
+
+    def _tag_routing_handle(self, handle):
+        """Mark a handle dispatch(return_routing=True) returns, for
+        _check_replay_handle."""
+
+    # A refusal only this rank sees: the launch still runs so no peer waits, then
+    # the call raises with the op state moved on as for a good call.
+    _error_after_launch = None
+
+    def _raise_after_launch(self):
+        msg, self._error_after_launch = self._error_after_launch, None
+        if msg:
+            raise ValueError(msg)
+
+    def hint_mismatches(self):
+        """v2_sdma: rounds in which a source's round hint differed from this
+        rank's (see the hip backend). 0 on every other op."""
+        return 0
 
     # The segmented layout's introspection (see async_ll_recv_layout). Backends
     # without it report nothing.
@@ -1123,10 +1270,15 @@ class EpDispatchCombineOp:
 
     # -- shared: capability gate -------------------------------------------
 
+    def _gate_subject(self) -> str:
+        """What refuses a config in _gate's message: the backend, or a kernel
+        family whose limits are its own."""
+        return f"{self.backend_name} backend"
+
     def _gate(self, kernels: KernelSet) -> None:
         if kernels.unsupported:
             raise ValueError(
-                f"{self.backend_name} backend cannot serve this config:\n  "
+                f"{self._gate_subject()} cannot serve this config:\n  "
                 + "\n  ".join(kernels.unsupported)
             )
 
@@ -1407,10 +1559,12 @@ class EpDispatchCombineOp:
         passes to this call. It picks LL128 on a gfx125x op whose capacity is
         above the LL128 limit, and the family under internode "auto"; without
         it those ops run their regular kernels (with low_latency=True the
-        gfx125x one raises). Pass the same value on every rank: only
-        n <= value <= capacity is checked, and ranks that pass different
-        values, or pass it on some ranks only, can pick different kernels and
-        hang. The returned handle keeps it for combine.
+        gfx125x one raises). With v2_sdma it also picks the round's copy queues
+        and combine (from max_num_inp_token_per_rank, with a warning, when not
+        given), and may be below this rank's n. Pass the same value on every rank:
+        only n <= value <= capacity is checked (value <= capacity on v2_sdma), and
+        ranks that pass different values, or pass it on some ranks only, can pick
+        different kernels and hang. The returned handle keeps it for combine.
 
         out_scales is [max_recv, scale_dim_i32] on both backends but is not always
         CONTIGUOUS -- a backend may lay the rows down wider and return a strided
@@ -1482,11 +1636,12 @@ class EpDispatchCombineOp:
         # dispatch B, then combine A -- is also exactly what AsyncLL's call-order
         # check refuses, because its signal slots pair each dispatch with the
         # combine that follows it.
-        if snapshot and self.cfg.async_ll:
+        if snapshot and (self.cfg.async_ll or self._kernels.paired_rounds):
             raise ValueError(
-                "snapshot=True does not apply to async_ll: AsyncLL pairs every "
-                "dispatch with the next combine (its recv counts and slot map are "
-                "per round), so a routing handle is only ever used by that combine"
+                "snapshot=True does not apply to async_ll or v2_sdma: they pair "
+                "every dispatch with the next combine (their "
+                "recv counts and slot map are per round), so a routing handle is "
+                "only ever used by that combine"
             )
         if self.cfg.enable_std_moe and weights is None:
             raise ValueError(
@@ -1511,13 +1666,18 @@ class EpDispatchCombineOp:
                     f"routing replay needs the handle's {ct} tokens, got {n}"
                 )
         peak = max_num_inp_token_across_ranks
-        if peak is not None and not n <= peak <= cap:
+        # When the peak only picks code paths, check just peak <= cap (n differs by
+        # rank, and a rank that alone raises leaves its peers waiting).
+        low = 0 if self._peak_picks_paths_only() else n
+        if peak is not None and not low <= peak <= cap:
             raise ValueError(
                 f"max_num_inp_token_across_ranks={peak} must be at least this "
                 f"rank's {n} tokens and at most max_num_inp_token_per_rank={cap}"
             )
         if peak is None:
             self._check_no_peak(snapshot)
+        if routing is not None:
+            self._check_replay_handle(routing)
         disp_spec, _ = self._pick(n, snapshot, peak)
 
         recv_views = None
@@ -1541,7 +1701,7 @@ class EpDispatchCombineOp:
                 dest_map = self.token_dest_map
 
         # Last check before the launch, so a refused stride leaves no state behind.
-        self._set_segment_stride(segment_stride, n)
+        self._set_segment_stride(segment_stride, n, peak)
         kern(
             input=input,
             indices=indices,
@@ -1559,6 +1719,9 @@ class EpDispatchCombineOp:
         if kernels is not self._kernels.dispatch:
             self._async_pending_dispatch_tokens = n
             self._async_pending_dispatch_input = input
+            # With direct sources the copy engines read the scale rows in place too,
+            # until dispatch_recv drains them: keep the caller's tensor from being reused.
+            self._async_pending_dispatch_scales = scales
             self._async_pending_dispatch_map = dest_map
 
         count = self.total_recv.clone() if snapshot else self.total_recv
@@ -1588,6 +1751,7 @@ class EpDispatchCombineOp:
             recv_maps=recv_maps,
             max_num_inp_token_across_ranks=peak,
         )
+        self._tag_routing_handle(handle)
         return base + (handle,)
 
     def combine(self, input, weights=None, indices=None, *, routing):
@@ -1604,9 +1768,11 @@ class EpDispatchCombineOp:
         Returns (out [ct,hidden], out_weights [ct,topk] or None)."""
         self._asyncll_check_weight_fold(weights)
         with self._asyncll_call("combine"):
-            return self._combine_impl(
+            out = self._combine_impl(
                 input, weights, indices, routing=routing, kernels=self._kernels.combine
             )
+        self._raise_after_launch()
+        return out
 
     def _combine_impl(self, input, weights, indices, *, routing, kernels):
         """The body of combine(), parameterised by which kernel table runs. See
@@ -1679,8 +1845,8 @@ class EpDispatchCombineOp:
     # The send half returns the same tuple dispatch() does, but the output buffers
     # are NOT populated until the matching recv call has run. Reading them in the
     # seam reads stale data: the previous round's on a compact round, and on a
-    # segmented round (async_ll_recv_layout) bytes the engines are still writing,
-    # since those views are the landing region itself.
+    # segmented round (async_ll_recv_layout) or with MORI_ASYNCLL_COMPACT_RESERVE
+    # bytes the engines are still writing, since those views are where they land.
 
     # The AsyncLL protocol's call order, as a state machine. What each call is
     # allowed to see, and what it leaves behind:
@@ -1748,15 +1914,20 @@ class EpDispatchCombineOp:
         launch that never happened, and the caller's next, correct call was
         refused as out of order. So the check is up front and the advance is on
         the way out: an exception from the body leaves the state where it was.
-        No-op off the AsyncLL family.
+        No-op unless async_ll or the backend pairs rounds (KernelSet.paired_rounds).
         """
-        if not getattr(self.cfg, "async_ll", False):
+        kernels = getattr(self, "_kernels", None)
+        paired = getattr(kernels, "paired_rounds", False)
+        if not (getattr(self.cfg, "async_ll", False) or paired):
             yield
             return
+        if call not in ("dispatch", "combine") and getattr(kernels, call, None) is None:
+            self._async_half(call)  # raises: this op has no split calls
         want, nxt = self._ASYNCLL_ORDER[call]
         if self._asyncll_state != want:
+            family = "AsyncLL" if self.cfg.async_ll else "this op"
             raise RuntimeError(
-                f"{call}() is not valid here: AsyncLL is {self._asyncll_state!r} "
+                f"{call}() is not valid here: {family} is {self._asyncll_state!r} "
                 f"and this call needs {want!r}. The order is dispatch_send -> "
                 "dispatch_recv -> combine_send -> combine_recv (dispatch() and "
                 "combine() take both steps of their half). An unpaired call "
@@ -1770,6 +1941,11 @@ class EpDispatchCombineOp:
     def _async_half(self, which):
         table = getattr(self._kernels, which)
         if table is None:
+            if getattr(self.cfg, "v2_sdma", False):
+                raise NotImplementedError(
+                    f"{which}() is refused with v2_sdma: each phase is one launch "
+                    "there; call dispatch() and combine()"
+                )
             raise NotImplementedError(
                 f"the {self.backend_name} backend has no {which}: it runs send and "
                 "recv in one launch. Build the op with async_ll=True (hip backend) "
@@ -1791,7 +1967,10 @@ class EpDispatchCombineOp:
         """Enqueue the send half of a dispatch and return immediately.
 
         Same arguments and same return as :meth:`dispatch`. The returned views are
-        only valid after :meth:`dispatch_recv`.
+        only valid after :meth:`dispatch_recv`. With direct sources (MORI_ASYNCLL_DIRECT;
+        on by default on gfx950 without a quant_type, in either layout) the copy
+        engines read ``input`` and ``scales`` until then, so do not write either in
+        between.
         """
         with self._asyncll_call("dispatch_send"):
             return self._dispatch_impl(
@@ -1822,10 +2001,14 @@ class EpDispatchCombineOp:
             # caller's input alive until the next round. combine_recv already drops
             # its whole tuple the same way.
             self._async_pending_dispatch_input = None
+            self._async_pending_dispatch_scales = None
             self._async_pending_dispatch_map = None
 
     def combine_send(self, input, weights=None, indices=None, *, routing):
-        """Enqueue the send half of a combine and return immediately."""
+        """Enqueue the send half of a combine and return immediately.
+
+        With direct sources the copy engines read ``input`` until
+        :meth:`combine_recv`, so do not write it in between."""
         self._asyncll_check_weight_fold(weights)
         with self._asyncll_call("combine_send"):
             return self._combine_impl(

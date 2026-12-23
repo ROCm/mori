@@ -20,25 +20,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// ONE MEDIUM PER NODE.
-//
-// PoolClient::Init used to register DRAM unconditionally and then add HBM/SSD
-// beside it, which made "--tier ssd" mean "DRAM *and* SSD".  That is not a tier
-// stack: the routing plane treats every advertised tier as an equally valid put
-// target (Phase 4 deleted the hardcoded tier orders), so the second medium
-// mirrors the first rather than sitting behind it.  UMBPDistributedConfig::
-// medium now selects exactly one.
-//
-// Covered here:
-//   1. The lowering  — UMBPMedium -> PoolClientConfig::medium, and the SSD
-//      opt-in coming from the selector rather than UMBPConfig::ssd.enabled.
-//   2. Validation    — the selected medium's sizing is checked, the others'
-//                      are not.
-//   3. The registry  — a live PoolClient holds exactly one backend, and an
-//      SSD node has NO DRAM tier to fall back to.
-//   4. The wire      — a cross-node BatchPut lands on a peer whose only medium
-//      is SSD.  PartitionBatchPutTargets used to drop any route that was not
-//      DRAM/HBM, so this is the case that silently failed.
+// Without a backend policy the medium selector chooses one backend, so an SSD-only peer must
+// accept writes without DRAM.
 
 #include <gtest/gtest.h>
 #include <netinet/in.h>
@@ -273,10 +256,6 @@ TEST_F(MediumSelectionTest, SsdOnlyNodeRoundTripsLocally) {
   EXPECT_EQ(std::memcmp(payload.data(), readback.data(), payload.size()), 0);
 }
 
-// The regression that motivated the tier filter's removal: master routes the
-// batch to the only node with capacity, whose only medium is SSD.  The old
-// DRAM/HBM allowlist in PartitionBatchPutTargets dropped exactly these items,
-// so every key came back false with nothing on the wire.
 TEST_F(MediumSelectionTest, CrossNodeBatchPutLandsOnSsdPeer) {
   // One page of DRAM ~= no capacity, so the batch must route to the peer.
   auto* caller = Start(DramConfig("node-caller", kPageSize));

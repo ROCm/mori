@@ -63,7 +63,10 @@ only ever showed up on ``--quant ptpc``.
 
 The staging stores are made by every block, and the copy engine reads them, so
 on the fused path every block must publish its own before its chunk can be
-elected: ``wait_barrier(0)`` then a system fence from one wave (see the tail).
+elected. By default the stores are write-through (``sc0|sc1``) and the tail's
+``wait_barrier(0)`` is the whole publication: it waits for them to reach memory,
+where the copy engine reads. ``peer_uncached=False`` stores them cached, and then
+``fence`` has to write them back (``compile_fused_gemm_a2a``).
 
 The LSA transports (C stored straight into the peers, or a copy kernel doing
 so after the GEMM) were measured and removed: they lose to the copy engines on
@@ -86,10 +89,8 @@ import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
 
 from mori.cco.device.flydsl.buffer import create_buffer_resource_from_addr
-from mori.cco.device.flydsl.signals import signal_ptr
+from mori.cco.device.fusion import MAX_PLAN_CHUNKS, PRODUCER_FENCES
 from ..gemm_ar._compat import (
-    atomic_add_u32,
-    atomic_store_u32,
     wave_uniform_i64,
 )
 from ..gemm_ar._gemm_a8w8_8wave import (
@@ -112,13 +113,11 @@ from ..gemm_ar._gemm_a8w8_8wave import (
 # here are the two the a2a path builds on; if either changes shape, this file
 # fails at import rather than at runtime.
 from ..gemm_ar.kernels_fused import (
-    _acquire_peer_lock,
     _BlockScaleK,
     _Mxfp8ScaleK,
     _PermlaneStoreC,
     _SwappedMfma,
 )
-from ._credit import call_epoch, post_credit, wait_credit
 from .timeline import chunk_slot, stamp
 from .layout import (  # noqa: F401
     DEFAULT_BLOCK_M,
@@ -128,25 +127,6 @@ from .layout import (  # noqa: F401
 )
 
 BLOCK_K = 128
-
-
-def _uneven_chunk(block_m, starts, sizes):
-    """``(chunk, row tiles in it, its first row tile)`` for row tile ``block_m``.
-
-    ``starts`` and ``sizes`` are Python constants, so this unrolls into one
-    compare and three selects per chunk boundary -- a handful of SALU ops, once
-    per block, against a plan that has at most a few chunks. Kept outside the
-    kernel body so FlyDSL's rewriter does not turn the loop into an scf.for.
-    """
-    chunk = fx.Int32(0)
-    rows = fx.Int32(sizes[0])
-    start = fx.Int32(0)
-    for i in range(1, len(starts)):
-        past = block_m >= fx.Int32(starts[i])
-        chunk = arith.select(past, fx.Int32(i), chunk)
-        rows = arith.select(past, fx.Int32(sizes[i]), rows)
-        start = arith.select(past, fx.Int32(starts[i]), start)
-    return chunk, rows, start
 
 
 class _A2aPeerStoreC(_PermlaneStoreC):
@@ -160,11 +140,23 @@ class _A2aPeerStoreC(_PermlaneStoreC):
     ``elem_base`` is 0, unlike ``gemm_ar``'s peer store: there the peer
     descriptor covers the whole ``[M, N]`` and the base rebases onto the
     destination's row slice, whereas here the descriptor *is* the slab.
+
+    ``peer_uncached`` stores with ``sc0|sc1`` (write-through) instead of the
+    class's cached policy: the fused path's publication (``compile_fused_gemm_a2a``).
     """
 
-    def __init__(self, *args, dest_col_base=None, b_scale=None, n=None, **kwargs):
+    def __init__(
+        self,
+        *args,
+        dest_col_base=None,
+        b_scale=None,
+        n=None,
+        peer_uncached=False,
+        **kwargs,
+    ):
         super().__init__(*args, elem_base=fx.Int32(0), **kwargs)
         self._dest_col_base = dest_col_base
+        self._peer_uncached = peer_uncached
         # See the module docstring: the inherited descriptor was sized from
         # c_cols, which is shard_n here, and B's per-channel scale is indexed by
         # the global column. Rebuild it at the full width. Only ptpc reads it.
@@ -270,12 +262,39 @@ def compile_fused_gemm_a2a(
     emit_put: bool = True,
     stamp_off: int = 0,
     war_credit: bool = True,
+    ctr_order: str = "monotonic",
+    sched_off: int = 0,
+    fence: str = "none",
+    peer_uncached: bool = True,
 ):
     """The GEMM with its C staged per destination and pushed by the copy engines.
 
     ``fuse=True`` posts each chunk's put from the epilogue once its last tile is
     stored; ``fuse=False`` is the same staging GEMM without the puts, which the
     split path follows with the scatter kernel.
+
+    ``ctr_order`` is the memory ordering of the chunk counter's increment (fused
+    path; see the epilogue). ``acq_rel`` was the ordering before ``monotonic``
+    and is kept for comparison.
+
+    ``peer_uncached`` and ``fence`` are the fused path's publication: how the
+    staged C reaches the copy engine before a chunk's put. The default stores C
+    with ``sc0|sc1`` (write-through) and fences nothing, as hipBLASLt's fused
+    GemmA2A does: the tail's ``s_waitcnt vmcnt(0)`` has then already waited for
+    the stores to reach memory, where the copy engine reads them.
+    ``peer_uncached=False, fence="leader"`` is the publication before it: cached
+    stores and thread 0's system fence on every tile, which on gfx950 writes
+    back and invalidates the XCD's L2 (``buffer_wbl2`` + ``buffer_inv``) each
+    time; ``fence`` takes ``cco_fusion_gemm_a2a_tile_done``'s other values
+    (``PRODUCER_FENCES``) too. Cached stores with ``fence="none"`` are correct
+    only on an uncached window (``AllocatedMemory.uncached``), and the
+    ``copy`` staging store cannot be write-through. ``fuse=False`` ignores both:
+    its scatter kernel publishes the staged C itself.
+
+    ``sched_off`` is the byte offset in this rank's window of a host-built tile
+    schedule (``layout.boundary_schedule``): block ``b`` computes the tile in
+    slot ``b``, coded ``block_m * n_blocks + block_n``. 0 keeps the kernel's own
+    order (``rotated``, ``n_stripe``, ``xcd_swizzle``).
 
     ``war_credit`` (fused SDMA path) posts this rank's credit to every peer at
     kernel entry and has each put wait for its destination's credit, so a push
@@ -290,12 +309,12 @@ def compile_fused_gemm_a2a(
     because the shared ``StoreC`` builds a descriptor from it -- and a cross-rank
     barrier still has to follow the launch before ``recv`` may be read.
 
-    ``emit_put=False`` runs the whole epilogue -- the release fence, the
-    completion counter, the submit lock -- and simply does not post. The result
-    is wrong by construction and it exists only to price the bookkeeping
-    separately from the transfer, which matters because at M=16384 this path is
-    26% *slower* than its own split baseline and a transfer that is genuinely
-    overlapped cannot do that.
+    ``emit_put=False`` runs the whole epilogue -- the publication (with
+    ``fence``, if any), the completion counter, the submit lock -- and simply
+    does not post. The result is wrong by construction and it exists only to
+    price the bookkeeping separately from the transfer, which matters because at
+    M=16384 this path is 26% *slower* than its own split baseline and a transfer
+    that is genuinely overlapped cannot do that.
 
     ``rotated`` walks the destinations round-robin, offset by ``rank``, instead
     of finishing destination 0's columns before starting 1's. Linear order makes
@@ -314,11 +333,33 @@ def compile_fused_gemm_a2a(
         raise ValueError(f"staging_store must be buffer or copy, got {staging_store!r}")
     if quant not in ("ptpc", "blockscale", "mxfp8"):
         raise ValueError(f"quant must be ptpc, blockscale or mxfp8, got {quant!r}")
+    if ctr_order not in ("monotonic", "acq_rel"):
+        raise ValueError(f"ctr_order must be monotonic or acq_rel, got {ctr_order!r}")
+    if fence not in PRODUCER_FENCES:
+        raise ValueError(
+            f"fence must be one of {tuple(PRODUCER_FENCES)}, got {fence!r}"
+        )
+    if fuse and peer_uncached and staging_store == "copy":
+        raise ValueError(
+            "staging_store='copy' stores through the C tensor, which cannot be "
+            "write-through: pass peer_uncached=False and a fence"
+        )
     if (BLOCK_M, BLOCK_N) != (cfg.block_m, cfg.block_n):
         raise ValueError(
             f"tile ({BLOCK_M}, {BLOCK_N}) disagrees with the config's "
             f"({cfg.block_m}, {cfg.block_n}); the destination map is derived from "
             f"the config's, so the two must be the same"
+        )
+    if BLOCK_N != DEFAULT_BLOCK_N:
+        raise ValueError(
+            f"the fp8 GEMM's BLOCK_N is {DEFAULT_BLOCK_N}, got {BLOCK_N}: its "
+            f"epilogue's permlane transpose is written for that width"
+        )
+    if cfg.ragged_n or cfg.partial_m:
+        raise ValueError(
+            f"the fp8 GEMM takes whole tiles: shard_n={cfg.shard_n} and m={cfg.m} "
+            f"must be multiples of {BLOCK_N} and {BLOCK_M} (a ragged shard or a "
+            f"partial row tile is the bf16 GEMM's, kernels_fused_bf16.py)"
         )
     assert K % BLOCK_K == 0
     if K < 2 * BLOCK_K:
@@ -366,18 +407,26 @@ def compile_fused_gemm_a2a(
             f"past it"
         )
     # A chunk is a run of row tiles, so it stays contiguous inside the slab.
-    m_tiles_per_chunk = cfg.m_tiles // chunks
-    tiles_per_chunk = m_tiles_per_chunk * n_blocks_per_peer
-    chunk_bytes = m_tiles_per_chunk * BLOCK_M * shard_n * 2
-    # An uneven plan replaces the three constants above with per-chunk values,
-    # looked up from block_m in the epilogue. An even plan keeps the constants,
-    # so `--chunks N` compiles to exactly the kernel it did before.
+    # The chunk plan, even or uneven, goes to the tail hook as it is: the hook
+    # looks a tile's chunk up from block_m (one compare and select per
+    # boundary once its arguments fold).
     chunk_sizes = cfg.chunk_tiles
     uneven = len(set(chunk_sizes)) > 1
-    chunk_starts = cfg.chunk_starts if uneven else ()
     row_tile_bytes = BLOCK_M * shard_n * 2
     stamp_grid = cfg.m_tiles * cfg.n_blocks
     stamp_chunk0 = chunk_slot(stamp_grid)
+    # The fused path's protocol is the cco device bitcode's: the rotated walk
+    # (cco_fusion_gemm_a2a_tile_m / _n) or the host-built order (_sched_code), the
+    # credit (_credit_begin), and the tail over the chunk plan, even or uneven,
+    # with either counter ordering and the timeline's stamps
+    # (_gemm_a2a_tile_done). The tail is keyed by the tile, so an unrotated walk
+    # is this file's own. A plan holds MAX_PLAN_CHUNKS chunks, as the counter
+    # region does.
+    if fuse and len(cfg.chunk_tiles) > MAX_PLAN_CHUNKS:
+        raise ValueError(
+            f"a fused chunk plan has at most {MAX_PLAN_CHUNKS} chunks, got "
+            f"{len(cfg.chunk_tiles)}"
+        )
     if rotated and n_blocks_per_peer % n_stripe:
         raise ValueError(
             f"n_stripe={n_stripe} must divide the {n_blocks_per_peer} N tiles in a "
@@ -396,6 +445,10 @@ def compile_fused_gemm_a2a(
     a_lds_size = LDS_BLOCK_M * BLOCK_K
     b_lds_size = LDS_BLOCK_N * BLOCK_K
 
+    # The fused path's publication in the name: write-through (U) or cached (C)
+    # staged C, then the fence's initial.
+    write_through = bool(fuse and peer_uncached)
+    publication = f"_{'U' if write_through else 'C'}{fence[0]}" if fuse else ""
     _kname = (
         f"mori_a2a_{'sdma' if fuse else 'stage'}_8w_"
         f"{BLOCK_M}x{BLOCK_N}x{BLOCK_K}_k{K}_"
@@ -405,7 +458,10 @@ def compile_fused_gemm_a2a(
         f"c{chunks}{'p' + '_'.join(map(str, chunk_sizes)) if uneven else ''}"
         f"q{sdma_queues}{'S' if self_to_recv else 'A'}"
         f"{'p' if emit_put else 'x'}"
-        f"{'_ts' if stamp_off else ''}{'' if credit or not fuse else '_nc'}_r{rank}"
+        f"{'_ts' if stamp_off else ''}{'' if credit or not fuse else '_nc'}"
+        f"{'_ar' if fuse and ctr_order == 'acq_rel' else ''}"
+        f"{publication}"
+        f"{f'_sc{sched_off}' if sched_off else ''}_r{rank}"
     )
 
     @fx.struct
@@ -454,7 +510,34 @@ def compile_fused_gemm_a2a(
         wave_m = wave_id // 4
         wave_n = wave_id % 4
 
-        if const_expr(rotated):
+        if const_expr(bool(sched_off)):
+            # The host-built order through the hook: slot b of the table.
+            code = fx.Int32(
+                raw_cco.cco_fusion_sched_code(
+                    win=win, rank=rank, sched_off=sched_off, linear=fx.block_idx.x
+                )
+            )
+            block_m, block_n = split_row_major_2d(code, n_blocks)
+        elif const_expr(fuse and rotated):
+            block_m = fx.Int32(
+                raw_cco.cco_fusion_gemm_a2a_tile_m(
+                    linear=fx.block_idx.x,
+                    nbp=n_blocks_per_peer,
+                    ws=ws,
+                    rank=rank,
+                    stripe=n_stripe,
+                )
+            )
+            block_n = fx.Int32(
+                raw_cco.cco_fusion_gemm_a2a_tile_n(
+                    linear=fx.block_idx.x,
+                    nbp=n_blocks_per_peer,
+                    ws=ws,
+                    rank=rank,
+                    stripe=n_stripe,
+                )
+            )
+        elif const_expr(rotated):
             # Destination-rotated tile order. Linear order finishes destination
             # 0's whole column block, then 1's, so the last destination's link
             # only starts at the end of the GEMM and nothing overlaps. Walking
@@ -513,15 +596,9 @@ def compile_fused_gemm_a2a(
             if fx.thread_idx.x == 0:
                 stamp(stamp_base, fx.block_idx.x)
         if const_expr(credit):
-            # Block 0's first world_size lanes, before any GEMM work: block 0
-            # is in the first wave, so a peer waiting on this never waits on a
-            # block that has not been scheduled.
-            if fx.block_idx.x == 0:
-                tid = fx.thread_idx.x
-                if tid < fx.Int32(ws) and tid != fx.Int32(rank):
-                    post_credit(
-                        w_pre, rank, tid, credit_off, call_epoch(w_pre, rank, flag_off)
-                    )
+            raw_cco.cco_fusion_credit_begin(
+                win=win, rank=rank, ws=ws, credit_off=credit_off, flag_off=flag_off
+            )
 
         a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id)
         b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id)
@@ -609,6 +686,7 @@ def compile_fused_gemm_a2a(
                 dest_col_base=dest_blk * fx.Int32(shard_n),
                 b_scale=B_scale,
                 n=N,
+                peer_uncached=write_through,
             )
 
         # Bound unconditionally: the kernel body is re-parsed by FlyDSL's AST
@@ -864,123 +942,42 @@ def compile_fused_gemm_a2a(
         )
         # ---- end pinned copy ----
 
-        # Retire this block's stores into the staging slab, agree block-wide
-        # that they are retired, then publish them -- but only when this
-        # kernel is the thing that publishes.
-        #
-        # The fence is a *whole-L2* writeback issued by every lane of every
-        # block, so block k redundantly writes back every tile blocks
-        # 1..k-1 already wrote. At 1152 blocks that is quadratic and it is
-        # the single most expensive line in this epilogue: gating it on
-        # `fuse` is what took the unfused staging GEMM from 458 to ~320us,
-        # level with the plain one.
-        #
-        # With `fuse=False` nothing is published here at all -- the separate
-        # scatter kernel issues the puts and does its own ordering -- so the
-        # fence has no one to release to. With `fuse=True` it is not
-        # optional: gemm_ar measured dropping it as still validating on 2
-        # ranks while taking relL2 from 2.35e-3 to 3.76e-3 on 8, i.e. the
-        # copy engine reads some tiles stale.
-        wait_barrier(0)
         if const_expr(fuse):
-            # One wave per block, not every lane. Every lane costs a whole-L2
-            # writeback each, and at M=16384 there are 9216 blocks: the
-            # epilogue's bookkeeping measured 2358us against a 2798us GEMM,
-            # with the PUT itself worth 0.8us of that. Same mistake as the
-            # unfused path's unconditional fence.
-            #
-            # Legal because the half-wave barrier pair is closed above, so
-            # wait_barrier(0)
-            # really does mean every wave's stores have retired into this
-            # CU's L2 and one wave writing it back covers all eight.
-            raw_cco.cco_system_fence(fx.Int32(1))
-
-        # Both bases are rank-local and constant-offset, so they are the same
-        # for every thread. Taking them here rather than inside the `if` also
-        # keeps the window out of the branch's captured state, which has to
-        # be single MLIR values -- see CachedWindow.
-        ctr_base = fx.Int64(w_pre.lsa_ptr(rank, counter_off))
-        lock_base = fx.Int64(w_pre.lsa_ptr(rank, lock_off))
-        sdma = cco.DevComm(dev_comm).sdma()
-        if fx.thread_idx.x == 0 and const_expr(fuse):
-            if const_expr(stamp_off):
-                stamp(stamp_base, fx.block_idx.x + fx.Int32(stamp_grid))
-            # dest is the *column* block's owner and chunk is a run of row
-            # tiles, which is the transpose of gemm_ar's (dest from rows,
-            # chunk from... rows as well). Chunking along M is what keeps a
-            # chunk contiguous inside [dst][M][shard_n].
-            dest = block_n // fx.Int32(n_blocks_per_peer)
-            if const_expr(uneven):
-                chunk, c_rows, c_start = _uneven_chunk(
-                    block_m, chunk_starts, chunk_sizes
-                )
-                c_tiles = c_rows * fx.Int32(n_blocks_per_peer)
-                c_off = fx.Int64(c_start) * fx.Int64(row_tile_bytes)
-                c_bytes = fx.Int64(c_rows) * fx.Int64(row_tile_bytes)
-            else:
-                chunk = block_m // fx.Int32(m_tiles_per_chunk)
-                c_tiles = fx.Int32(tiles_per_chunk)
-                c_off = fx.Int64(chunk) * fx.Int64(chunk_bytes)
-                c_bytes = fx.Int64(chunk_bytes)
-            slot = dest * fx.Int32(chunks) + chunk
-            ctr = signal_ptr(ctr_base + fx.Int64(slot) * fx.Int64(4))
-            # acq_rel, matching gemm_ar's default rather than
-            # _compat's "monotonic": the election has to order
-            # against the stores the fence above published.
-            seq = fx.Int32(atomic_add_u32(ctr, 1, ordering="acq_rel")) + fx.Int32(1)
-            # The c_tiles-th arrival is the chunk's last tile this call. It
-            # puts the counter back to zero for the next call -- every one of
-            # this call's increments has already landed, and the next call's
-            # cannot start before this kernel ends -- so a graph replay still
-            # behaves like a fresh launch. A counter left to run on and
-            # tested modulo c_tiles elects the wrong tile once it crosses
-            # 2^31 (signed) or 2^32 (unless c_tiles is a power of two).
-            if seq == c_tiles:
-                atomic_add_u32(ctr, fx.Int32(0) - c_tiles)
-                if const_expr(fuse and emit_put) and dest != fx.Int32(rank):
-                    off = c_off
-                    lock = signal_ptr(lock_base + fx.Int64(dest) * fx.Int64(4))
-                    ts_slot = fx.Int32(stamp_chunk0) + (
-                        dest * fx.Int32(chunks) + chunk
-                    ) * fx.Int32(3)
-                    if const_expr(stamp_off):
-                        stamp(stamp_base, ts_slot)
-                    if const_expr(credit):
-                        # Before the lock, so a wait never holds it.
-                        wait_credit(
-                            w_pre,
-                            rank,
-                            dest,
-                            credit_off,
-                            call_epoch(w_pre, rank, flag_off),
-                        )
-                    if const_expr(chunks > 1):
-                        # Two chunks of one destination can be elected at
-                        # nearly the same moment and would then post to the
-                        # same queue concurrently.
-                        _acquire_peer_lock(lock)
-                    if const_expr(stamp_off):
-                        stamp(stamp_base, ts_slot + fx.Int32(1))
-                    sdma.put(
-                        dest,
-                        win,
-                        fx.Int64(my_recv_slot) + off,
-                        win,
-                        fx.Int64(staging_off)
-                        + fx.Int64(dest) * fx.Int64(cap_slab_bytes)
-                        + off,
-                        c_bytes,
-                        dest % fx.Int32(sdma_queues),
-                        coop=cco.CoopScope.THREAD,
-                        signal=False,
-                    )
-                    if const_expr(stamp_off):
-                        stamp(stamp_base, ts_slot + fx.Int32(2))
-                    if const_expr(chunks > 1):
-                        atomic_store_u32(lock, 0)
-        # gcnasm closes its ChunkFused epilogue with a barrier here; its
-        # README lists removing it as a rejected experiment that deadlocked.
-        fgpu.barrier()
+            # The tail from the bitcode: block-cooperative, after the C stores.
+            raw_cco.cco_fusion_gemm_a2a_tile_done(
+                dc=dev_comm,
+                win=win,
+                block_m=block_m,
+                block_n=block_n,
+                rank=rank,
+                nbp=n_blocks_per_peer,
+                chunks=chunks,
+                plan=cfg.chunk_tiles,
+                row_tile_bytes=row_tile_bytes,
+                recv_off=my_recv_slot,
+                staging_off=staging_off,
+                cap_slab_bytes=cap_slab_bytes,
+                counter_off=counter_off,
+                lock_off=lock_off,
+                credit_off=credit_off,
+                flag_off=flag_off,
+                queues=sdma_queues,
+                credit=1 if credit else 0,
+                emit_put=1 if emit_put else 0,
+                ctr_acq_rel=1 if ctr_order == "acq_rel" else 0,
+                stamp_off=stamp_off,
+                stamp_grid=stamp_grid,
+                stamp_chunk0=stamp_chunk0,
+                fence=PRODUCER_FENCES[fence],
+            )
+        else:
+            # The staging GEMM: retire this block's stores and agree block-wide
+            # that they are retired; the scatter kernel publishes them. (The
+            # fused tail above retires, fences and posts in the hook.)
+            wait_barrier(0)
+            # gcnasm closes its ChunkFused epilogue with a barrier here; its
+            # README lists removing it as a rejected experiment that deadlocked.
+            fgpu.barrier()
 
     @flyc.jit
     def launch(

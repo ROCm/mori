@@ -185,6 +185,33 @@ inline __device__ void VmmLookupRemote(uintptr_t addr, int pe, uintptr_t& out_ra
   out_rkey = heapObj->vmmRkeyInfo[chunkIdx * heapObj->worldSize + pe].key;
 }
 
+// Keys for a region of a SymmMemObj. VMM heap objects carry the heap's per-chunk key tables and
+// are looked up per chunk; static heap and registered objects have one key for the whole region.
+inline __device__ void ObjQueryLocalKey(const application::SymmMemObjPtr& obj, size_t offset,
+                                        size_t maxSize, uintptr_t& outAddr, uint32_t& outLkey,
+                                        size_t& outSize) {
+  outAddr = reinterpret_cast<uintptr_t>(obj->localPtr) + offset;
+  if (obj->vmmLkeyInfo == nullptr) {
+    outLkey = obj->lkey;
+    outSize = maxSize;
+  } else {
+    VmmQueryLocalKey(outAddr, maxSize, outLkey, outSize);
+  }
+}
+
+inline __device__ void ObjQueryRemoteAddr(const application::SymmMemObjPtr& obj, size_t offset,
+                                          int pe, size_t maxSize, uintptr_t& outRaddr,
+                                          uint32_t& outRkey, size_t& outSize) {
+  if (obj->vmmRkeyInfo == nullptr) {
+    outRaddr = obj->peerPtrs[pe] + offset;
+    outRkey = obj->peerRkeys[pe];
+    outSize = maxSize;
+  } else {
+    VmmQueryRemoteAddr(reinterpret_cast<uintptr_t>(obj->localPtr) + offset, pe, maxSize, outRaddr,
+                       outRkey, outSize);
+  }
+}
+
 /* ---------------------------------------------------------------------------------------------- */
 /*                                         Synchronization                                        */
 /* ---------------------------------------------------------------------------------------------- */
@@ -565,7 +592,6 @@ inline __device__ void ShmemPutMemNbiThreadKernelImpl(const application::SymmMem
   core::CompletionQueueHandle* cq = &ep[epIndex].cqHandle;
   uint32_t qpn = ep[epIndex].qpn;
 
-  bool needsChunking = globalGpuStates->useVMMHeap;
   size_t currentOffset = 0;
   size_t remaining = bytes;
 
@@ -595,29 +621,12 @@ inline __device__ void ShmemPutMemNbiThreadKernelImpl(const application::SymmMem
     uintptr_t srcAddr, raddr;
     size_t transfer_size;
 
-    if (!needsChunking) {
-      // Isolation or Static Heap - direct access
-      // Keys are uniform, transfer entire remaining bytes in one shot
-      lkey = source->lkey;
-      srcAddr = reinterpret_cast<uintptr_t>(source->localPtr) + sourceOffset + currentOffset;
-      raddr = dest->peerPtrs[pe] + destOffset + currentOffset;
-      rkey = dest->peerRkeys[pe];
-      transfer_size = remaining;
-    } else {
-      // Slow path: VMM Heap - query keys for current chunk
-      srcAddr = reinterpret_cast<uintptr_t>(source->localPtr) + sourceOffset + currentOffset;
-      size_t src_chunk_size;
-      VmmQueryLocalKey(srcAddr, remaining, lkey, src_chunk_size);
-
-      uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dest->localPtr) + destOffset + currentOffset;
-      size_t dst_chunk_size;
-      VmmQueryRemoteAddr(dstAddr, pe, remaining, raddr, rkey, dst_chunk_size);
-
-      transfer_size = src_chunk_size < dst_chunk_size ? src_chunk_size : dst_chunk_size;
-      // MORI_PRINTF("blockId %d, threadId %d VMM Heap: single transfer,srcAddr: %p, dstAddr: %p,
-      // lkey: %x, raddr: %lx, rkey: %x, transfer_size: %zu\n", blockIdx.x, threadIdx.x, srcAddr,
-      // dstAddr, lkey, raddr, rkey, transfer_size);
-    }
+    size_t src_chunk_size, dst_chunk_size;
+    ObjQueryLocalKey(source, sourceOffset + currentOffset, remaining, srcAddr, lkey,
+                     src_chunk_size);
+    ObjQueryRemoteAddr(dest, destOffset + currentOffset, pe, remaining, raddr, rkey,
+                       dst_chunk_size);
+    transfer_size = src_chunk_size < dst_chunk_size ? src_chunk_size : dst_chunk_size;
     MORI_PRINTF("blockIdx.x=%d, threadIdx.x=%d, remaining=%zu, transfer_size=%zu\n", blockIdx.x,
                 threadIdx.x, remaining, transfer_size);
     // Post RDMA write (unified code for both fast and slow paths)
@@ -788,17 +797,11 @@ inline __device__ void ShmemPutSizeImmNbiThreadKernelImpl(const application::Sym
   GpuStates* globalGpuStates = GetGlobalGpuStatesPtr();
 
   // Get correct rkey for VMM heap or use direct rkey for Isolation/Static Heap
+  // Data is at most 16 bytes and does not cross a chunk boundary.
   uintptr_t raddr;
   uint32_t rkey;
-  if (globalGpuStates->useVMMHeap) {
-    // VMM Heap: data is small (≤16 bytes), won't cross chunk boundary
-    uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dest->localPtr) + destOffset;
-    VmmLookupRemote(dstAddr, pe, raddr, rkey);
-  } else {
-    // Isolation or Static Heap: direct access
-    raddr = dest->peerPtrs[pe] + destOffset;
-    rkey = dest->peerRkeys[pe];
-  }
+  size_t unusedSize;
+  ObjQueryRemoteAddr(dest, destOffset, pe, bytes, raddr, rkey, unusedSize);
   ShmemRdmaEndpoint* ep = globalGpuStates->rdmaEndpoints;
   int epIndex = pe * globalGpuStates->numQpPerPe + (qpId % globalGpuStates->numQpPerPe);
   core::WorkQueueHandle* wq = &ep[epIndex].wqHandle;
@@ -941,7 +944,6 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelImpl(
   core::CompletionQueueHandle* cq = &ep[epIndex].cqHandle;
   uint32_t qpn = ep[epIndex].qpn;
 
-  bool needsChunking = globalGpuStates->useVMMHeap;
   size_t currentOffset = 0;
   size_t remaining = bytes;
 
@@ -971,27 +973,11 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelImpl(
     uintptr_t laddr, raddr;
     size_t transfer_size;
 
-    if (!needsChunking) {
-      // Fast path: Isolation or Static Heap
-      lkey = source->lkey;
-      laddr = reinterpret_cast<uintptr_t>(source->localPtr) + sourceOffset + currentOffset;
-      raddr = dest->peerPtrs[pe] + destOffset + currentOffset;
-      rkey = dest->peerRkeys[pe];
-      transfer_size = remaining;
-    } else {
-      // Slow path: VMM Heap - query keys for current chunk
-      uintptr_t srcAddr =
-          reinterpret_cast<uintptr_t>(source->localPtr) + sourceOffset + currentOffset;
-      size_t src_chunk_size;
-      VmmQueryLocalKey(srcAddr, remaining, lkey, src_chunk_size);
-      laddr = srcAddr;
-
-      uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dest->localPtr) + destOffset + currentOffset;
-      size_t dst_chunk_size;
-      VmmQueryRemoteAddr(dstAddr, pe, remaining, raddr, rkey, dst_chunk_size);
-
-      transfer_size = src_chunk_size < dst_chunk_size ? src_chunk_size : dst_chunk_size;
-    }
+    size_t src_chunk_size, dst_chunk_size;
+    ObjQueryLocalKey(source, sourceOffset + currentOffset, remaining, laddr, lkey, src_chunk_size);
+    ObjQueryRemoteAddr(dest, destOffset + currentOffset, pe, remaining, raddr, rkey,
+                       dst_chunk_size);
+    transfer_size = src_chunk_size < dst_chunk_size ? src_chunk_size : dst_chunk_size;
 
     // Each thread checks if this is its last chunk
     bool my_is_last_chunk = (transfer_size == remaining);
@@ -1088,13 +1074,9 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelImpl(
       // assert(signalDestOffset + sizeof(signalValue) <= signalDest->size);
       uintptr_t signalRaddr;
       uint32_t signalRkey;
-      if (!needsChunking) {
-        signalRaddr = signalDest->peerPtrs[pe] + signalDestOffset;
-        signalRkey = signalDest->peerRkeys[pe];
-      } else {
-        uintptr_t signalAddr = reinterpret_cast<uintptr_t>(signalDest->localPtr) + signalDestOffset;
-        VmmLookupRemote(signalAddr, pe, signalRaddr, signalRkey);
-      }
+      size_t unusedSize;
+      ObjQueryRemoteAddr(signalDest, signalDestOffset, pe, sizeof(signalValue), signalRaddr,
+                         signalRkey, unusedSize);
       if (signalOp == core::atomicType::AMO_SET || signalOp == core::atomicType::AMO_SIGNAL_SET) {
         // TODO: not support masked atomic yet, use write inline for now
         bool should_signal = onlyOneSignal ? is_leader : true;
@@ -1294,17 +1276,11 @@ inline __device__ void ShmemAtomicSizeNonFetchThreadKernelImpl(
   core::IbufHandle* ibuf = &ep[epIndex].atomicIbuf;
 
   // Get correct rkey for VMM heap or use direct rkey for Isolation/Static Heap
+  // Atomic operands are at most 8 bytes and do not cross a chunk boundary.
   uintptr_t raddr;
   uint32_t rkey;
-  if (globalGpuStates->useVMMHeap) {
-    // VMM Heap: atomic data is small (≤8 bytes), won't cross chunk boundary
-    uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dest->localPtr) + destOffset;
-    VmmLookupRemote(dstAddr, pe, raddr, rkey);
-  } else {
-    // Isolation or Static Heap: direct access
-    raddr = dest->peerPtrs[pe] + destOffset;
-    rkey = dest->peerRkeys[pe];
-  }
+  size_t unusedSize;
+  ObjQueryRemoteAddr(dest, destOffset, pe, bytes, raddr, rkey, unusedSize);
 
   uintptr_t laddr = ibuf->addr;
   uintptr_t lkey = ibuf->lkey;
@@ -1485,17 +1461,11 @@ inline __device__ T ShmemAtomicTypeFetchThreadKernelImpl(const application::Symm
   uintptr_t lkey = ibuf->lkey;
 
   // Get correct rkey for VMM heap or use direct rkey for Isolation/Static Heap
+  // Atomic operands are at most 8 bytes and do not cross a chunk boundary.
   uintptr_t raddr;
   uint32_t rkey;
-  if (globalGpuStates->useVMMHeap) {
-    // VMM Heap: atomic data is small (≤8 bytes), won't cross chunk boundary
-    uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dest->localPtr) + destOffset;
-    VmmLookupRemote(dstAddr, pe, raddr, rkey);
-  } else {
-    // Isolation or Static Heap: direct access
-    raddr = dest->peerPtrs[pe] + destOffset;
-    rkey = dest->peerRkeys[pe];
-  }
+  size_t unusedSize;
+  ObjQueryRemoteAddr(dest, destOffset, pe, bytes, raddr, rkey, unusedSize);
 
   uint32_t warp_sq_counter = 0;
   uint32_t warp_msntbl_counter = 0, warp_psn_counter = 0;
@@ -2687,7 +2657,6 @@ inline __device__ void ShmemGetMemNbiThreadKernelImpl(const application::SymmMem
   core::CompletionQueueHandle* cq = &ep[epIndex].cqHandle;
   uint32_t qpn = ep[epIndex].qpn;
 
-  bool needsChunking = globalGpuStates->useVMMHeap;
   size_t currentOffset = 0;
   size_t remaining = bytes;
 
@@ -2712,24 +2681,11 @@ inline __device__ void ShmemGetMemNbiThreadKernelImpl(const application::SymmMem
     uintptr_t destAddr, raddr;
     size_t transfer_size;
 
-    if (!needsChunking) {
-      lkey = dest->lkey;
-      destAddr = reinterpret_cast<uintptr_t>(dest->localPtr) + destOffset + currentOffset;
-      raddr = source->peerPtrs[pe] + sourceOffset + currentOffset;
-      rkey = source->peerRkeys[pe];
-      transfer_size = remaining;
-    } else {
-      destAddr = reinterpret_cast<uintptr_t>(dest->localPtr) + destOffset + currentOffset;
-      size_t dst_chunk_size;
-      VmmQueryLocalKey(destAddr, remaining, lkey, dst_chunk_size);
-
-      uintptr_t srcAddr =
-          reinterpret_cast<uintptr_t>(source->localPtr) + sourceOffset + currentOffset;
-      size_t src_chunk_size;
-      VmmQueryRemoteAddr(srcAddr, pe, remaining, raddr, rkey, src_chunk_size);
-
-      transfer_size = dst_chunk_size < src_chunk_size ? dst_chunk_size : src_chunk_size;
-    }
+    size_t dst_chunk_size, src_chunk_size;
+    ObjQueryLocalKey(dest, destOffset + currentOffset, remaining, destAddr, lkey, dst_chunk_size);
+    ObjQueryRemoteAddr(source, sourceOffset + currentOffset, pe, remaining, raddr, rkey,
+                       src_chunk_size);
+    transfer_size = dst_chunk_size < src_chunk_size ? dst_chunk_size : src_chunk_size;
 
     uint32_t warp_sq_counter{0};
     uint32_t warp_msntbl_counter{0}, warp_psn_counter{0};

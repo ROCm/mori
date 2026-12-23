@@ -75,7 +75,7 @@ All2allSdma<T>::All2allSdma(int myPe, int npes, size_t input_buffer_size, size_t
     throw std::runtime_error("Failed to allocate flags memory");
   }
   flags_.reset(static_cast<uint64_t*>(flags));
-  memset(flags_.get(), 0, flagsSize);
+  ZeroDevice(flags_.get(), flagsSize);
   flagsObj_ = shmem::ShmemQueryMemObjPtr(flags_.get());
   if (!flagsObj_.IsValid()) {
     throw std::runtime_error("Failed to get valid flags memory object");
@@ -424,7 +424,7 @@ template <typename T>
 void All2allSdma<T>::resetFlags() {
   if (flags_) {
     size_t flagsSize = npes_ * sizeof(uint64_t);
-    memset(flags_.get(), 0, flagsSize);
+    ZeroDevice(flags_.get(), flagsSize);
   }
 }
 

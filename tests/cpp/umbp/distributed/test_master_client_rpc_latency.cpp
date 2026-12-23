@@ -232,14 +232,8 @@ class MasterClientRpcLatencyTest : public ::testing::Test {
     ASSERT_TRUE(status.ok()) << status.error_message();
   }
 
-  // Test-only hook: shrink MasterClient's series-cardinality cap so the
-  // CapEnforcedAndDropCounterIncrements test exercises the cold drop branch
-  // deterministically.  This fixture is `friend class` of MasterClient (see
-  // master_client.h), so this method has access to the private field.
-  // TEST_F bodies live in a generated class derived from this fixture; that
-  // derived class is NOT itself a friend, so it must go through this helper.
-  // Holds metrics_mutex_ during the write so it pairs cleanly with the
-  // production readers (Observe + MetricsLoop) under TSan.
+  // Only the fixture is a friend of MasterClient, so generated test subclasses must set the cap
+  // here under metrics_mutex_.
   void SetSeriesCap(std::size_t cap) {
     std::lock_guard<std::mutex> lk(client_->metrics_mutex_);
     client_->pending_histogram_series_cap_ = cap;
@@ -267,10 +261,7 @@ class MasterClientRpcLatencyTest : public ::testing::Test {
   std::unique_ptr<MasterClient> client_;
 };
 
-// N successful RouteGets must produce a single histogram_aggregate sample
-// labelled rpc=RouteGet,status=ok with count() >= N (client-side aggregation
-// collapses per-observation samples into one per series), and ReportMetrics
-// itself must never appear (self-feedback would re-bias the metric).
+// Exclude ReportMetrics from its own latency stream to avoid feedback.
 TEST_F(MasterClientRpcLatencyTest, RouteGetHistogramObservedAndReportMetricsExcluded) {
   StartClientAndRegister();
   service_->Clear();
@@ -378,11 +369,7 @@ TEST_F(MasterClientRpcLatencyTest, UnregisteredClientDoesNotBufferSamples) {
   unreg_client.reset();
 }
 
-// N=200 successful RouteGets produce a single histogram_aggregate sample per
-// (rpc, status) series with count() == N, sum() > 0, and cumulative-monotone
-// bucket_counts.  Verifies the wire encoding and the master-side merge
-// invariants (cumulative + bucket_counts.back() <= count for the +Inf
-// overflow).
+// Check cumulative buckets per sample and the total count across all flushes.
 TEST_F(MasterClientRpcLatencyTest, AggregatedFlushCountSumAndCumulativeBuckets) {
   StartClientAndRegister();
   service_->Clear();
@@ -463,13 +450,6 @@ TEST_F(MasterClientRpcLatencyTest, AggregatedFlushPlusInfOverflow) {
   EXPECT_TRUE(found) << "test_inf_overflow histogram_aggregate not seen";
 }
 
-// Directly exercises the series-cardinality cap branch: shrink the cap via
-// the friend hook, fire cap+1 distinct-label Observes, and assert exactly
-// `cap` series make it onto the wire plus a metrics_dropped_total bump.
-// This is the cold path that fires only on label-cardinality leaks in
-// production, so we must verify the erase + ++dropped logic directly rather
-// than relying on it never firing.
-//
 // Determinism note: the heartbeat thread fires its own Observe per tick and
 // would consume cap slots, leaving an unpredictable number of test slots.
 // We stop both the heartbeat AND the metrics-flush thread before the
@@ -526,16 +506,8 @@ TEST_F(MasterClientRpcLatencyTest, CapEnforcedAndDropCounterIncrements) {
       << "5th distinct series must bump metrics_dropped_total counter";
 }
 
-// BatchLookup is the side-effect-free probe path that PoolClient::Exists /
-// BatchExists routes through.  Two things must hold on the wire:
-//   1) BatchLookup is the RPC actually issued (NOT BatchRouteGet — that
-//      was the bug the new RPC was added to fix; BatchRouteGet has
-//      RecordAccess / GrantLease side-effects on master).
-//   2) The per-key found bits round-trip in order so the caller's
-//      parallel-to-keys output is correct.
-// The side-effect-free contract of the underlying GlobalBlockIndex::
-// BatchLookupExists is already covered by
-// test_global_block_index.cpp::BatchLookupExistsHasNoMetricsSideEffects.
+// Dispatch probes through BatchLookup because BatchRouteGet would grant leases and refresh
+// recency.
 TEST_F(MasterClientRpcLatencyTest, BatchLookupRoutedSeparatelyAndParsesResponse) {
   StartClientAndRegister();
 

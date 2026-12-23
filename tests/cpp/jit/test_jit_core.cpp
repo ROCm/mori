@@ -36,6 +36,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -47,6 +48,7 @@
 #include "mori/ops/dispatch_combine_v2/ep_asyncll_spec.hpp"
 #include "mori/ops/dispatch_combine_v2/ep_cfg.hpp"
 #include "mori/ops/dispatch_combine_v2/ep_spec.hpp"
+#include "mori/ops/dispatch_combine_v2/ep_v2sdma_spec.hpp"
 
 namespace fs = std::filesystem;
 using namespace mori::jit::v2;
@@ -697,13 +699,13 @@ TEST(AsyncLLMode, FusedReceiveGridIsCappedAtHalfTheDeviceByDefault) {
   // Only the fused mode resolves a ceiling, and only its receive copies use it.
   for (int mode : {0, 1}) {
     const auto cfg = AsyncLLCfgForMode(mode);
-    EXPECT_EQ(cfg.asyncLlFusedRecvCtas, 0);
+    EXPECT_EQ(cfg.asyncLlFusedRecvBlocks, 0);
     for (const auto kind : kinds) {
       EXPECT_EQ(EpAsyncLLGeometry(cfg, kind).gridX, static_cast<unsigned>(cfg.mpCount));
     }
   }
   const auto fused = AsyncLLCfgForMode(2);
-  EXPECT_EQ(fused.asyncLlFusedRecvCtas, fused.mpCount / 2);
+  EXPECT_EQ(fused.asyncLlFusedRecvBlocks, fused.mpCount / 2);
   for (const auto kind : kinds) {
     EXPECT_EQ(EpAsyncLLGeometry(fused, kind).gridX, static_cast<unsigned>(fused.mpCount / 2));
   }
@@ -715,24 +717,81 @@ TEST(AsyncLLMode, FusedReceiveGridIsCappedAtHalfTheDeviceByDefault) {
   request.worldSize = 4;
   request.gpuPerNode = 4;
   request.asyncLlMode = 2;
-  for (const auto& [ctas, grid] : std::vector<std::pair<int, int>>{{10, 8}, {1, 4}, {1000, 64}}) {
-    request.asyncLlFusedRecvCtas = ctas;
+  for (const auto& [blocks, grid] : std::vector<std::pair<int, int>>{{10, 8}, {1, 4}, {1000, 64}}) {
+    request.asyncLlFusedRecvBlocks = blocks;
     const auto cfg = MakeEpInterNodeCfg("gfx1250", request, EpInterNodeKernel::Dispatch,
                                         EpInterNodeFamily::AsyncLL);
-    EXPECT_EQ(cfg.asyncLlFusedRecvCtas, ctas);
+    EXPECT_EQ(cfg.asyncLlFusedRecvBlocks, blocks);
     EXPECT_EQ(EpAsyncLLGeometry(cfg, EpAsyncLLKernel::DispatchRecvCopy).gridX,
               static_cast<unsigned>(grid));
   }
 
-  request.asyncLlFusedRecvCtas = -1;
+  request.asyncLlFusedRecvBlocks = -1;
   EXPECT_THROW(MakeEpInterNodeCfg("gfx1250", request, EpInterNodeKernel::Dispatch,
                                   EpInterNodeFamily::AsyncLL),
                std::runtime_error);
   request.asyncLlMode = 1;
-  request.asyncLlFusedRecvCtas = 16;
+  request.asyncLlFusedRecvBlocks = 16;
   EXPECT_THROW(MakeEpInterNodeCfg("gfx1250", request, EpInterNodeKernel::Dispatch,
                                   EpInterNodeFamily::AsyncLL),
                std::runtime_error);
+}
+
+TEST(AsyncLLMode, SegmentedDispatchReceiveGridCoversTwoRowsPerThread) {
+  EpInterNodeRequest request;
+  request.worldSize = 8;
+  request.gpuPerNode = 8;
+  request.mpCount = 256;
+  request.warpPerBlock = 16;
+  const auto make = [&](const char* arch) {
+    return MakeEpInterNodeCfg(arch, request, EpInterNodeKernel::Dispatch,
+                              EpInterNodeFamily::AsyncLL);
+  };
+  for (const auto& [tokens, grid] :
+       std::vector<std::pair<int, unsigned>>{{128, 8}, {4096, 16}, {16384, 64}, {65536, 256}}) {
+    request.maxNumInpTokenPerRank = tokens;
+    const auto cfg = make("gfx950");
+    const auto finalize = EpAsyncLLGeometry(cfg, EpAsyncLLKernel::DispatchRecvFinalizeSeg);
+    ASSERT_EQ(finalize.blockX, 1024u);
+    EXPECT_EQ(finalize.gridX, grid) << tokens;
+    // The receive that copies tokens keeps the device.
+    EXPECT_EQ(EpAsyncLLGeometry(cfg, EpAsyncLLKernel::CombineRecvCopySeg).gridX, 256u);
+  }
+  // The largest round follows the receive bound: 16384 total rows over 8 ranks.
+  request.maxNumInpTokenPerRank = 16384;
+  request.maxTotalRecvTokens = 16384;
+  EXPECT_EQ(EpAsyncLLGeometry(make("gfx950"), EpAsyncLLKernel::DispatchRecvFinalizeSeg).gridX, 8u);
+  request.maxTotalRecvTokens = 0;
+  // A receive ceiling still applies on top.
+  request.asyncLlRecvBlocks = 16;
+  EXPECT_EQ(EpAsyncLLGeometry(make("gfx950"), EpAsyncLLKernel::DispatchRecvFinalizeSeg).gridX, 16u);
+  // gfx1250 (wave32) runs the untrimmed body and keeps the whole device.
+  request.asyncLlRecvBlocks = 0;
+  request.maxNumInpTokenPerRank = 128;
+  EXPECT_EQ(EpAsyncLLGeometry(make("gfx1250"), EpAsyncLLKernel::DispatchRecvFinalizeSeg).gridX,
+            256u);
+}
+
+TEST(AsyncLLMode, DirectSendTransferSplitsPeersByTheSendCeiling) {
+  EpInterNodeRequest request;
+  request.worldSize = 8;
+  request.gpuPerNode = 8;
+  request.mpCount = 256;
+  request.asyncLlMode = 1;
+  request.asyncLlDirect = true;
+  const auto grid = [&](bool fuseMeta, int sendBlocks) {
+    request.asyncLlFuseMeta = fuseMeta;
+    request.asyncLlSendBlocks = sendBlocks;
+    return EpAsyncLLGeometry(MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                                                EpInterNodeFamily::AsyncLL),
+                             EpAsyncLLKernel::DispatchSendTransferSeg)
+        .gridX;
+  };
+  EXPECT_EQ(grid(true, 0), 8u);  // no ceiling: one block per peer
+  EXPECT_EQ(grid(true, 8), 8u);
+  EXPECT_EQ(grid(true, 32), 32u);  // four per peer
+  EXPECT_EQ(grid(true, 36), 32u);  // rounded down to the world size
+  EXPECT_EQ(grid(false, 32), 8u);  // only the fused-metadata transfer shares its peers
 }
 
 TEST(AsyncLLMode, ReceiveEntryAndDefinesUseThePlanMode) {
@@ -808,6 +867,79 @@ TEST(AsyncLLMode, ExistingPlanIsUnaffectedByEnvironmentChanges) {
   }
 }
 
+TEST(AsyncLLMode, FuseMetaNeedsDirectAndForksEntryAndSource) {
+  EpInterNodeRequest request;
+  request.worldSize = 4;
+  request.gpuPerNode = 4;
+  request.asyncLlMode = 1;
+  request.asyncLlFuseMeta = true;
+  EXPECT_THROW(MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                                  EpInterNodeFamily::AsyncLL),
+               std::runtime_error);
+  request.asyncLlDirect = true;
+  const auto fuse = MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                                       EpInterNodeFamily::AsyncLL);
+  request.asyncLlFuseMeta = false;
+  const auto plain = MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                                        EpInterNodeFamily::AsyncLL);
+  EXPECT_TRUE(fuse.asyncLlFuseMeta);
+  EXPECT_NE(Describe(fuse).find("asyncLlFuseMeta=true\n"), std::string::npos);
+  EXPECT_NE(EpInterNodeRequestSchema().find("asyncLlFuseMeta:b=0"), std::string::npos);
+  for (const auto kind :
+       {EpAsyncLLKernel::DispatchSlotAssign, EpAsyncLLKernel::DispatchSendTransferSeg}) {
+    EXPECT_NE(EpAsyncLLEntryName(fuse, kind).find("fusemeta_"), std::string::npos);
+    EXPECT_EQ(EpAsyncLLEntryName(plain, kind).find("fusemeta_"), std::string::npos);
+    EXPECT_NE(EpAsyncLLRenderSource(fuse, kind).find("#define MORI_ASYNCLL_FUSE_META 1\n"),
+              std::string::npos);
+    EXPECT_NE(EpAsyncLLRenderSource(plain, kind).find("#define MORI_ASYNCLL_FUSE_META 0\n"),
+              std::string::npos);
+  }
+  // A hand-built cfg goes through the same check in the render funnel.
+  auto hand = fuse;
+  hand.asyncLlDirect = false;
+  EXPECT_THROW(EpAsyncLLRenderSource(hand, EpAsyncLLKernel::DispatchSlotAssign),
+               std::runtime_error);
+}
+
+TEST(AsyncLLMode, CompactReserveNeedsFuseMetaAndForksEntrySourceAndGrid) {
+  EpInterNodeRequest request;
+  request.worldSize = 8;
+  request.gpuPerNode = 8;
+  request.asyncLlMode = 1;
+  request.asyncLlDirect = true;
+  request.asyncLlCompactReserve = true;
+  EXPECT_THROW(MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                                  EpInterNodeFamily::AsyncLL),
+               std::runtime_error);
+  request.asyncLlFuseMeta = true;
+  const auto reserve = MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                                          EpInterNodeFamily::AsyncLL);
+  request.asyncLlCompactReserve = false;
+  const auto plain = MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                                        EpInterNodeFamily::AsyncLL);
+  EXPECT_TRUE(reserve.asyncLlCompactReserve);
+  EXPECT_NE(Describe(reserve).find("asyncLlCompactReserve=true\n"), std::string::npos);
+  EXPECT_NE(EpInterNodeRequestSchema().find("asyncLlCompactReserve:b=0"), std::string::npos);
+  for (const auto kind :
+       {EpAsyncLLKernel::DispatchSlotAssign, EpAsyncLLKernel::DispatchSendTransferSeg,
+        EpAsyncLLKernel::DispatchRecvFinalizeSeg, EpAsyncLLKernel::CombineSendTransfer,
+        EpAsyncLLKernel::CombineRecvCopy}) {
+    EXPECT_NE(EpAsyncLLEntryName(reserve, kind).find("reserve_"), std::string::npos);
+    EXPECT_EQ(EpAsyncLLEntryName(plain, kind).find("reserve_"), std::string::npos);
+    EXPECT_NE(EpAsyncLLRenderSource(reserve, kind).find("#define MORI_ASYNCLL_COMPACT_RESERVE 1\n"),
+              std::string::npos);
+    EXPECT_NE(EpAsyncLLRenderSource(plain, kind).find("#define MORI_ASYNCLL_COMPACT_RESERVE 0\n"),
+              std::string::npos);
+  }
+  // The receive is one block's epilogue; the segmented finalize keeps its row grid.
+  EXPECT_EQ(EpAsyncLLGeometry(reserve, EpAsyncLLKernel::DispatchRecvFinalizeSeg).gridX, 1u);
+  EXPECT_GT(EpAsyncLLGeometry(plain, EpAsyncLLKernel::DispatchRecvFinalizeSeg).gridX, 1u);
+  auto hand = reserve;
+  hand.asyncLlFuseMeta = false;
+  EXPECT_THROW(EpAsyncLLRenderSource(hand, EpAsyncLLKernel::DispatchSlotAssign),
+               std::runtime_error);
+}
+
 #if MORI_JIT_HAS_FIELD_COUNT
 TEST(AsyncLLMode, HostCfgAndRequestFieldCountsMatchTheirVisitors) {
   const EpInterNodeCfg cfg;
@@ -821,6 +953,144 @@ TEST(AsyncLLMode, HostCfgAndRequestFieldCountsMatchTheirVisitors) {
   EXPECT_EQ(FieldCount<EpInterNodeRequest>(), requestFields);
 }
 #endif
+
+// --------------------------------------------------------------------------
+// v2_sdma: the internode Request and Cfg, its own kernels.
+// --------------------------------------------------------------------------
+
+namespace {
+EpInterNodeCfg V2SdmaCfg(int blockNum, int warpPerBlock = 0) {
+  EpInterNodeRequest request;
+  request.worldSize = 8;
+  request.gpuPerNode = 8;
+  request.mpCount = 256;
+  request.blockNum = blockNum;
+  request.warpPerBlock = warpPerBlock;
+  return MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                            EpInterNodeFamily::V2Sdma);
+}
+}  // namespace
+
+TEST(V2SdmaSpec, DispatchAndSendAreOneBlockPerPeer) {
+  const auto cfg = V2SdmaCfg(4);  // blockNum never reaches them
+  for (const auto kind :
+       {EpV2SdmaKernel::Dispatch, EpV2SdmaKernel::DispatchSmall, EpV2SdmaKernel::DispatchDual}) {
+    const auto dispatch = EpV2SdmaGeometry(cfg, kind);
+    EXPECT_EQ(dispatch.gridX, 8u);
+    EXPECT_EQ(dispatch.blockX, 256u);
+  }
+  for (const auto kind : {EpV2SdmaKernel::CombineSend, EpV2SdmaKernel::CombineSendFold}) {
+    const auto send = EpV2SdmaGeometry(cfg, kind);
+    EXPECT_EQ(send.gridX, 8u);
+    EXPECT_EQ(send.blockX, 64u);
+    EXPECT_EQ(send.sharedBytes, 0u);
+  }
+}
+
+TEST(V2SdmaSpec, ReceiveAndStreamGridsAreBlockNumAlignedToTheWorld) {
+  for (const auto& [blocks, grid] : std::vector<std::pair<int, unsigned>>{
+           {16, 16u}, {20, 16u}, {64, 64u}, {4, 8u}, {512, 256u}}) {
+    const auto cfg = V2SdmaCfg(blocks, 16);
+    const auto recv = EpV2SdmaGeometry(cfg, EpV2SdmaKernel::CombineRecv);
+    EXPECT_EQ(recv.gridX, grid) << blocks;
+    EXPECT_EQ(recv.blockX, 1024u);
+    EXPECT_EQ(recv.sharedBytes, 0u);
+    EXPECT_EQ(EpV2SdmaGeometry(cfg, EpV2SdmaKernel::CombineRecvFold).gridX, grid);
+    const auto stream = EpV2SdmaGeometry(cfg, EpV2SdmaKernel::CombineStream);
+    EXPECT_EQ(stream.gridX, grid) << blocks;
+    EXPECT_EQ(stream.blockX, 1024u);
+    EXPECT_EQ(EpV2SdmaGeometry(cfg, EpV2SdmaKernel::CombineStreamFold).gridX, grid);
+  }
+  // The receive width follows warpPerBlock; the stream is always 16 waves.
+  const auto narrow = V2SdmaCfg(32, 4);
+  EXPECT_EQ(EpV2SdmaGeometry(narrow, EpV2SdmaKernel::CombineRecv).blockX, 256u);
+  EXPECT_EQ(EpV2SdmaGeometry(narrow, EpV2SdmaKernel::CombineStream).blockX, 1024u);
+}
+
+TEST(V2SdmaSpec, EntryNamesBodiesAndTheFoldDefine) {
+  const auto cfg = V2SdmaCfg(16, 16);
+  const std::string oneQueue = "#define MORI_V2SDMA_DUAL 0\n#define MORI_V2SDMA_FIELDQ 0\n";
+  const std::string twoQueues =
+      "#define MORI_V2SDMA_DUAL_MIN 0\n#define MORI_V2SDMA_FIELDQ_MIN 0\n";
+  for (const auto& [kind, tag, body, fold] :
+       std::vector<std::tuple<EpV2SdmaKernel, std::string, std::string, bool>>{
+           {EpV2SdmaKernel::Dispatch, "dispatch", "EpV2SdmaDispatch_body", false},
+           {EpV2SdmaKernel::DispatchSmall, "dispatch_small", "EpV2SdmaDispatch_body", false},
+           {EpV2SdmaKernel::DispatchDual, "dispatch_dual", "EpV2SdmaDispatch_body", false},
+           {EpV2SdmaKernel::CombineSend, "combine_send", "EpV2SdmaCombineSend_body", false},
+           {EpV2SdmaKernel::CombineSendFold, "combine_send_fold", "EpV2SdmaCombineSend_body", true},
+           {EpV2SdmaKernel::CombineRecv, "combine_recv", "EpV2SdmaCombineRecv_body", false},
+           {EpV2SdmaKernel::CombineRecvFold, "combine_recv_fold", "EpV2SdmaCombineRecv_body", true},
+           {EpV2SdmaKernel::CombineStream, "combine_stream", "EpV2SdmaCombineStream_body", false},
+           {EpV2SdmaKernel::CombineStreamFold, "combine_stream_fold", "EpV2SdmaCombineStream_body",
+            true}}) {
+    const std::string entry = EpV2SdmaEntryName(cfg, kind);
+    EXPECT_EQ(entry, "mori_ep_v2sdma_" + tag + "_bf16");
+    const std::string source = EpV2SdmaRenderSource(cfg, kind);
+    EXPECT_NE(source.find("#define MORI_V2SDMA_FOLD " + std::string(fold ? "1" : "0") + "\n"),
+              std::string::npos)
+        << tag;
+    EXPECT_NE(source.find("src/ops/dispatch_combine_v2/ep_v2sdma_kernel.hpp"), std::string::npos);
+    EXPECT_EQ(source.find("ep_asyncll_kernel.hpp"), std::string::npos);
+    EXPECT_NE(source.find("MORI_EP_INTERNODE_CCO_ENTRY(" + entry + ", " + body + ")"),
+              std::string::npos)
+        << tag;
+    // Only the small dispatch is built with the one-post path.
+    EXPECT_EQ(source.find("#define MORI_V2SDMA_SMALL 1\n") != std::string::npos,
+              kind == EpV2SdmaKernel::DispatchSmall)
+        << tag;
+    // The dispatch's queue count is fixed per plan, ahead of the kernel header; combines set none.
+    const bool dual = kind == EpV2SdmaKernel::DispatchDual;
+    const bool one = kind == EpV2SdmaKernel::Dispatch || kind == EpV2SdmaKernel::DispatchSmall;
+    const size_t include = source.find("#include");
+    EXPECT_EQ(source.find(oneQueue) < include, one) << tag;
+    EXPECT_EQ(source.find(twoQueues) < include, dual) << tag;
+    EXPECT_EQ(source.find("CDUAL"), std::string::npos) << tag;
+  }
+  // The plain and the two-queue dispatch's defines, up to the config.
+  for (const auto& [kind, golden] : std::vector<std::pair<EpV2SdmaKernel, std::string>>{
+           {EpV2SdmaKernel::Dispatch, oneQueue}, {EpV2SdmaKernel::DispatchDual, twoQueues}}) {
+    const std::string source = EpV2SdmaRenderSource(cfg, kind);
+    EXPECT_EQ(source.substr(0, source.find("constexpr")),
+              "// mori jit — generated, do not edit.\n#define MORI_V2SDMA_FOLD 0\n" + golden +
+                  "#include \"src/ops/dispatch_combine_v2/ep_v2sdma_kernel.hpp\"\n");
+  }
+  // Geometry is not rendered: two receive grids share one module.
+  EXPECT_EQ(EpV2SdmaRenderSource(V2SdmaCfg(16, 16), EpV2SdmaKernel::CombineRecv),
+            EpV2SdmaRenderSource(V2SdmaCfg(64, 16), EpV2SdmaKernel::CombineRecv));
+}
+
+TEST(V2SdmaSpec, OneNodeOnlyAndNoAsyncLLMode) {
+  EpInterNodeRequest request;
+  request.worldSize = 16;
+  request.gpuPerNode = 8;
+  EXPECT_THROW(
+      MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch, EpInterNodeFamily::V2Sdma),
+      std::runtime_error);
+  request.worldSize = 8;
+  request.noRdmaAtomics = true;
+  EXPECT_THROW(
+      MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch, EpInterNodeFamily::V2Sdma),
+      std::runtime_error);
+  // A receive grid at or below rdmaBlockNum is fine: there is no RDMA leg.
+  EXPECT_NO_THROW(V2SdmaCfg(8, 16));
+  auto cfg = V2SdmaCfg(16, 16);
+  cfg.asyncLlMode = 2;
+  EXPECT_THROW(EpV2SdmaRenderSource(cfg, EpV2SdmaKernel::Dispatch), std::runtime_error);
+  cfg = V2SdmaCfg(16, 16);
+  cfg.kernelCfg.gpuPerNode = 4;
+  EXPECT_THROW(EpV2SdmaRenderSource(cfg, EpV2SdmaKernel::Dispatch), std::runtime_error);
+}
+
+TEST(V2SdmaSpec, PlansAreRegistered) {
+  for (const char* name :
+       {"ep_v2sdma_dispatch", "ep_v2sdma_dispatch_small", "ep_v2sdma_dispatch_dual",
+        "ep_v2sdma_combine_send", "ep_v2sdma_combine_send_fold", "ep_v2sdma_combine_recv",
+        "ep_v2sdma_combine_recv_fold", "ep_v2sdma_combine_stream",
+        "ep_v2sdma_combine_stream_fold"}) {
+    EXPECT_NE(mori::jit::v2::FindPlan(name), nullptr) << name;
+  }
+}
 
 // --------------------------------------------------------------------------
 // describe: a plan's info for a request, without compiling it.

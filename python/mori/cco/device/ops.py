@@ -43,11 +43,20 @@ class CoopScope:
 
 
 class SignalOp:
-    """Remote action attached to a GDA operation."""
+    """Remote action attached to a GDA operation.
+
+    ``INC`` / ``ADD`` add to signal slot ``signal_id`` of the peer's DevComm,
+    which the peer reads with wait_signal / read_signal. ``WINDOW_ADD`` (C++
+    ``ccoGda_WindowSignalAdd``) adds ``signal_val`` to the 8 bytes at
+    ``signal_off`` (8-byte aligned) in the peer's copy of the caller's window
+    ``signal_win``; the peer polls that memory itself, wait_signal /
+    read_signal do not see it.
+    """
 
     NONE = 0
     INC = 1
     ADD = 2
+    WINDOW_ADD = 3
 
 
 class ThreadMode:
@@ -56,7 +65,7 @@ class ThreadMode:
     ``INDEPENDENT`` makes each participating thread issue its own transfer.
     ``AGGREGATE`` gives the warp's lanes one reservation and one doorbell (each
     lane still posts its own WQE; a signal fires once, with the last active
-    lane's signal_id / signal_val) and is valid only with ``CoopScope.THREAD``;
+    lane's signal arguments) and is valid only with ``CoopScope.THREAD``;
     every lane in the warp must enter the operation, with the same peer and ctx.
     """
 
@@ -85,16 +94,18 @@ class GdaDoorbell:
     IMMEDIATE = 0
     # A post writes its WQEs and a ready mark but does not ring; the next ring
     # that reaches it (an IMMEDIATE post or signal after it, flush, flush_peer,
-    # flush_async, a full SQ) releases it. Mixes freely with IMMEDIATE on a QP.
+    # flush_async, counter, a full SQ) releases it. Mixes freely with IMMEDIATE
+    # on a QP.
     DEFERRED = 1
-    # A post writes its WQEs only; only a CALLER_ORDERED flush releases it.
-    # Contract, unchecked: every post on the QP has returned when that flush
-    # starts (e.g. posters bump a counter after the post returns, the flusher
-    # waits for it); while any is pending, only CALLER_ORDERED handles post to or
-    # flush the QP, so give such traffic its own contexts; fewer than the SQ
-    # depth in WQEs (one per posting lane, plus one per signal) between two
-    # flushes. flush() rings every peer's QP on the context, so the contract then
-    # covers all of them. No signal(): put with a signal_op instead.
+    # A post writes its WQEs only; only a CALLER_ORDERED flush or counter
+    # releases it. Contract, unchecked: every post on the QP has returned when
+    # that flush starts (e.g. posters bump a counter after the post returns, the
+    # flusher waits for it); while any is pending, only CALLER_ORDERED handles
+    # post to or flush the QP, so give such traffic its own contexts; fewer than
+    # the SQ depth in WQEs (one per posting lane, plus one per signal) between
+    # two flushes. flush() and counter() ring every peer's QP on the context, so
+    # the contract then covers all of them. No signal(): put with a signal_op
+    # instead.
     CALLER_ORDERED = 2
 
 
@@ -122,19 +133,28 @@ def gda_doorbell_tag(doorbell, *, flush=False):
 
 class GdaFlags:
     """The trailing ``flags`` word of the GDA wrappers that take a peer (put,
-    put_value, get, signal, flush_peer, flush_async). Pass a compile-time
-    constant: the wrapper is inlined and its dispatch on ``flags`` then folds
-    to one instantiation. Any other bit traps."""
+    put_value, get, signal, flush_peer, flush_async, world_peer). Pass a
+    compile-time constant: the wrapper is inlined and its dispatch on ``flags``
+    then folds to one instantiation. Any other bit traps."""
 
     # peer is numbered in Team.GDA rather than Team.WORLD.
     TEAM_GDA = 1 << 8
+    # put_value only: how many low bytes of the value to write, 1 to 8; 0 is 8.
+    VALUE_BYTES_SHIFT = 12
 
 
-def gda_flags(*, team=Team.WORLD):
-    """:class:`GdaFlags` for one GDA op; the argument is C++'s template one."""
+def gda_flags(*, team=Team.WORLD, value_bytes=8):
+    """:class:`GdaFlags` for one GDA op; the arguments are C++'s template ones.
+    ``value_bytes`` is put_value's width (C++ ``putValue<T>``)."""
     if team not in (Team.WORLD, Team.GDA):
         raise ValueError("cco: GDA team must be Team.WORLD or Team.GDA")
-    return GdaFlags.TEAM_GDA if team == Team.GDA else 0
+    # A bool is an int: True would read as 1 byte.
+    if isinstance(value_bytes, bool) or value_bytes not in range(1, 9):
+        raise ValueError(
+            f"cco: put_value value_bytes must be 1 to 8, not {value_bytes!r}"
+        )
+    flags = GdaFlags.TEAM_GDA if team == Team.GDA else 0
+    return flags | (value_bytes % 8) << GdaFlags.VALUE_BYTES_SHIFT
 
 
 class SdmaOptFlags:
@@ -208,6 +228,7 @@ SIGNAL_TAG = {
     SignalOp.NONE: "none",
     SignalOp.INC: "inc",
     SignalOp.ADD: "add",
+    SignalOp.WINDOW_ADD: "wadd",
 }
 COOP_TAG = {
     CoopScope.THREAD: "thread",
@@ -242,6 +263,8 @@ def _add(
     pure: bool = False,
     family: str,
     tag: str | None = None,
+    params: list[str] | None = None,
+    defaults: dict | None = None,
 ) -> None:
     CCO_DEVICE_FUNCTIONS[name] = {
         "symbol": symbol,
@@ -251,6 +274,11 @@ def _add(
         "family": family,
         "tag": tag,
     }
+    if params is not None:
+        # Keyword-called functions (the fusion hooks): their parameter names,
+        # in args' order, and the defaults of those a caller may leave out.
+        CCO_DEVICE_FUNCTIONS[name]["params"] = params
+        CCO_DEVICE_FUNCTIONS[name]["defaults"] = defaults or {}
 
 
 # Axis-free LSA and DevComm queries.
@@ -280,6 +308,174 @@ _add(
     _I32,
     family="sync",
 )
+# Compute-communication fusion hooks (SDMA builds only): each fused GEMM +
+# collective op's protocol, which a GEMM in any kernel language attaches to.
+# *_tile_m / *_tile_n are tile walks (pure); the tails, posters and gates are
+# block-cooperative (every thread calls them, the tails after the C stores, the
+# gates before the first A load), except the wave-level a2a_gemm_wait_band. A
+# payload is up to two segments of seven uint64 each (SEGMENT_FIELDS below;
+# mori.cco.device.fusion.Segment). See src/cco/device/cco_fusion_hooks.hpp for
+# each contract.
+#
+# The bindings take a hook's arguments as keywords, so each hook's signature
+# below names its parameters: the C++ names in snake_case, in the C++ order
+# (tests/python/cco/test_fusion_hooks.py checks both against the source). A
+# parameter has a default only where leaving it out turns a feature off: the
+# second segment, the first one's 2D shape, gemm_ar's pipe and compact layout,
+# gemm_a2a's timeline. A parameter added later gets the default that keeps the
+# old behaviour, so existing calls stay valid. A change to a signature, or to
+# what an argument means, bumps FUSION_ABI_VERSION and CCO_FUSION_ABI_VERSION
+# in the C++; the bindings refuse a bitcode of another version.
+FUSION_ABI_VERSION = 2
+
+#: A segment's seven uint64, in the hooks' order: the fields of
+#: CCO_FUSION_SEG_PARAMS, which the tests read from the C++
+#: (mori.cco.device.fusion_abi.parse_hooks). Segment and the bindings take the
+#: order from here.
+SEGMENT_FIELDS = ("src", "src_peer", "dst", "chunk", "width", "height", "pitch")
+
+_FUSION_TYPES = {"i32": _I32, "u64": _U64}
+
+
+def _seg(n):
+    """CCO_FUSION_SEG_PARAMS(n): segment n's seven uint64."""
+    return " ".join(f"s{n}_{f}:u64" for f in SEGMENT_FIELDS)
+
+
+# Segment 0 is a plain run unless the caller gives it a shape (Segment's
+# defaults); segment 1 is absent (width 0) unless the caller passes one.
+_SEG_DEFAULTS = {
+    "s0_src_peer": 0,
+    "s0_chunk": 0,
+    "s0_height": 1,
+    "s0_pitch": 0,
+    **{f"s1_{f}": 1 if f == "height" else 0 for f in SEGMENT_FIELDS},
+}
+
+for _name, _sig, _pure, _defaults in (
+    # GEMM + all-reduce / reduce-scatter (gemm_ar).
+    (
+        "gemm_ar_tile_m",
+        "linear:i32 n_blocks:i32 ws:i32 rank:i32 m_tiles_per_peer:i32",
+        True,
+        {},
+    ),
+    ("gemm_ar_tile_n", "linear:i32 n_blocks:i32", True, {}),
+    (
+        "gemm_ar_tile_done",
+        "dc:u64 win:u64 block_m:i32 rank:i32 m:i32 slice_rows:i32 block_rows:i32"
+        " n_blocks:i32 m_tiles_per_chunk:i32 chunks:i32 counter_off:u64"
+        " lock_off:u64 queues:i32 emit_put:i32 ctr_order:i32"
+        " pipe_group_chunks:i32 posted_off:u64 compact_skip:u64 "
+        + _seg(0)
+        + " "
+        + _seg(1),
+        False,
+        {
+            "pipe_group_chunks": 0,
+            "posted_off": 0,
+            "compact_skip": 0,
+            **_SEG_DEFAULTS,
+        },
+    ),
+    # GEMM + all-gather (gemm_ag); credit_begin is gemm_a2a's too.
+    ("rowmajor_tile_m", "linear:i32 n_blocks:i32", True, {}),
+    ("rowmajor_tile_n", "linear:i32 n_blocks:i32", True, {}),
+    (
+        "credit_begin",
+        "win:u64 rank:i32 ws:i32 credit_off:u64 flag_off:u64",
+        False,
+        {},
+    ),
+    (
+        "gemm_ag_tile_done",
+        "dc:u64 win:u64 block_m:i32 rank:i32 ws:i32 m_tiles_per_chunk:i32"
+        " tiles_per_chunk:i32 chunk_bytes:u64 recv_off:u64 counter_off:u64"
+        " credit_off:u64 queues:i32 epoch:i32 credit:i32 emit_put:i32 fence:i32"
+        " serial:i32 chunks:i32 lock_off:u64",
+        False,
+        {},
+    ),
+    # GEMM + all-to-all (gemm_a2a): the rotated walk or a host-built order, and
+    # the tail over a chunk plan (four words of u16 sizes; chunk_plan_args).
+    ("gemm_a2a_tile_m", "linear:i32 nbp:i32 ws:i32 rank:i32 stripe:i32", True, {}),
+    ("gemm_a2a_tile_n", "linear:i32 nbp:i32 ws:i32 rank:i32 stripe:i32", True, {}),
+    ("sched_code", "win:u64 rank:i32 sched_off:u64 linear:i32", False, {}),
+    (
+        "gemm_a2a_tile_done",
+        "dc:u64 win:u64 block_m:i32 block_n:i32 rank:i32 nbp:i32 chunks:i32"
+        " plan0:u64 plan1:u64 plan2:u64 plan3:u64 row_tile_bytes:u64"
+        " recv_off:u64 staging_off:u64 cap_slab_bytes:u64 counter_off:u64"
+        " lock_off:u64 credit_off:u64 flag_off:u64 queues:i32 credit:i32"
+        " emit_put:i32 ctr_acq_rel:i32 stamp_off:u64 stamp_grid:i32"
+        " stamp_chunk0:i32 fence:i32",
+        False,
+        # fence: PRODUCER_FENCES; 1 (thread 0's system fence) is the tail
+        # before the parameter existed.
+        {"stamp_off": 0, "stamp_grid": 0, "stamp_chunk0": 0, "fence": 1},
+    ),
+    # All-gather + GEMM (ag_gemm).
+    ("ag_gemm_epoch", "win:u64 rank:i32 epoch_off:u64", False, {}),
+    (
+        "ag_gemm_post",
+        "dc:u64 win:u64 rank:i32 ws:i32 epoch:i32 chunks:i32 flag_off:u64"
+        " max_chunks:i32 queues:i32 " + _seg(0) + " " + _seg(1),
+        False,
+        dict(_SEG_DEFAULTS),
+    ),
+    (
+        "ag_gemm_tile_m",
+        "t:i32 local_tiles:i32 nb:i32 mtpc:i32 ws:i32 rank:i32 mt_local:i32",
+        True,
+        {},
+    ),
+    ("ag_gemm_tile_n", "t:i32 local_tiles:i32 nb:i32", True, {}),
+    (
+        "ag_gemm_wait_tile",
+        "win:u64 rank:i32 epoch:i32 block_m:i32 mt_local:i32 mtpc:i32"
+        " flag_off:u64 max_chunks:i32",
+        False,
+        {},
+    ),
+    # All-to-all + GEMM (a2a_gemm).
+    (
+        "a2a_gemm_post",
+        "dc:u64 win:u64 rank:i32 ws:i32 chunks:i32 queues:i32 "
+        + _seg(0)
+        + " "
+        + _seg(1),
+        False,
+        dict(_SEG_DEFAULTS),
+    ),
+    ("a2a_gemm_tile_m", "t:i32 tiles:i32 nb:i32", True, {}),
+    ("a2a_gemm_tile_n", "t:i32 tiles:i32 nb:i32", True, {}),
+    (
+        "a2a_gemm_wait_band",
+        "dc:u64 win:u64 rank:i32 src:i32 chunk:i32 qid:i32 sig_base_off:u64"
+        " acquire:i32",
+        False,
+        {},
+    ),
+    (
+        "a2a_gemm_wait_tile",
+        "dc:u64 win:u64 rank:i32 ws:i32 chunk:i32 qid:i32 sig_base_off:u64"
+        " acquire:i32",
+        False,
+        {},
+    ),
+    ("a2a_gemm_drain", "dc:u64 rank:i32 ws:i32 queues:i32", False, {}),
+):
+    _params = [p.split(":") for p in _sig.split()]
+    _add(
+        f"fusion_{_name}",
+        f"cco_fusion_{_name}",
+        [_FUSION_TYPES[t] for _, t in _params],
+        _I32,
+        pure=_pure,
+        family="sdma_fusion",
+        params=[n for n, _ in _params],
+        defaults=_defaults,
+    )
 for _field in ("rank", "world_size", "lsa_rank", "lsa_size"):
     _add(
         f"devcomm_{_field}",
@@ -368,6 +564,14 @@ _add(
     _I32,
     family="sdma_quiet_queue",
 )
+# ccoSdmaKickQueue on one (peer, queueId): ring its last doorbell again, no wait.
+_add(
+    "sdma_kick_queue",
+    "cco_sdma_kick_queue",
+    [_U64, _I32, _I32],
+    _I32,
+    family="sdma_kick_queue",
+)
 # ccoSdma::putPtr / getPtr; the last argument is SdmaFlags.
 for _op in ("put", "get"):
     for _tag in COOP_TAGS:
@@ -377,6 +581,19 @@ for _op in ("put", "get"):
             [_U64, _I32, _U64, _U64, _U64, _I32, _I32],
             _I32,
             family=f"sdma_{_op}_ptr",
+            tag=_tag,
+        )
+# ccoSdma::put2dPtr / get2dPtr: (devComm, peer, dst, dstPitch, src, srcPitch,
+# widthBytes, height, qid, flags). flags is SdmaFlags without SIGNAL_PER_COPY
+# and SAME_QUEUE.
+for _op in ("put", "get"):
+    for _tag in COOP_TAGS:
+        _add(
+            f"sdma_{_op}2d_ptr_{_tag}",
+            f"cco_sdma_{_op}2d_ptr__{_tag}",
+            [_U64, _I32, _U64, _I32, _U64, _I32, _I32, _I32, _I32, _I32],
+            _I32,
+            family=f"sdma_{_op}2d_ptr",
             tag=_tag,
         )
 _add(
@@ -448,22 +665,18 @@ _add(
 )
 
 # GDA data path. Every op that takes a peer ends in a GdaFlags word.
-# (devComm, ctx, peer, dstWin, dstOff, srcWin, srcOff, nbytes, sigId, sigVal, flags)
-_gda_put_args = [
-    _U64,
-    _I32,
-    _I32,
-    _U64,
-    _U64,
-    _U64,
-    _U64,
-    _U64,
-    _I32,
-    _U64,
-    _I32,
-]
-# (devComm, ctx, peer, dstWin, dstOff, value, sigId, sigVal, flags)
-_gda_put_value_args = [_U64, _I32, _I32, _U64, _U64, _U64, _I32, _U64, _I32]
+# The signal arguments of put / put_value / signal, by signal tag: (sigId,
+# sigVal), or for wadd (sigWin, sigOff, sigVal).
+GDA_SIGNAL_ARGS = {
+    "none": [_I32, _U64],
+    "inc": [_I32, _U64],
+    "add": [_I32, _U64],
+    "wadd": [_U64, _U64, _U64],
+}
+# (devComm, ctx, peer, dstWin, dstOff, srcWin, srcOff, nbytes, <signal>, flags)
+_gda_put_head = [_U64, _I32, _I32, _U64, _U64, _U64, _U64, _U64]
+# (devComm, ctx, peer, dstWin, dstOff, value, <signal>, flags)
+_gda_put_value_head = [_U64, _I32, _I32, _U64, _U64, _U64]
 # (devComm, ctx, peer, remoteWin, remoteOff, localWin, localOff, nbytes, flags)
 _gda_get_args = [_U64, _I32, _I32, _U64, _U64, _U64, _U64, _U64, _I32]
 
@@ -476,7 +689,7 @@ for _db in GDA_DOORBELL_TAGS:
             _add(
                 f"gda_put_{_tc}_{_sig}{_db[1:]}",
                 f"cco_gda_put__{_tag}",
-                _gda_put_args,
+                _gda_put_head + GDA_SIGNAL_ARGS[_sig] + [_I32],
                 _I32,
                 family="gda_put",
                 tag=_tag,
@@ -484,7 +697,7 @@ for _db in GDA_DOORBELL_TAGS:
             _add(
                 f"gda_put_value_{_tc}_{_sig}{_db[1:]}",
                 f"cco_gda_put_value__{_tag}",
-                _gda_put_value_args,
+                _gda_put_value_head + GDA_SIGNAL_ARGS[_sig] + [_I32],
                 _I32,
                 family="gda_put_value",
                 tag=_tag,
@@ -499,12 +712,13 @@ for _db in GDA_DOORBELL_TAGS:
         )
 
 for _coop in COOP_TAGS:
-    for _sig in ("inc", "add"):
+    # (devComm, ctx, peer, <signal>, flags); a signal has no "none".
+    for _sig in GDA_SIGNAL_TAGS[1:]:
         _tag = f"{_coop}__{_sig}"
         _add(
             f"gda_signal_{_coop}_{_sig}",
             f"cco_gda_signal__{_tag}",
-            [_U64, _I32, _I32, _I32, _U64, _I32],
+            [_U64, _I32, _I32] + GDA_SIGNAL_ARGS[_sig] + [_I32],
             _I32,
             family="gda_signal",
             tag=_tag,
@@ -533,6 +747,53 @@ _add(
     family="gda_reset_signal",
 )
 
+# GDA counters: local slots, bumped by gda_counter once the context has drained.
+# (devComm, ctx, counterId, bits) -> value
+_add(
+    "gda_read_counter",
+    "cco_gda_read_counter",
+    [_U64, _I32, _I32, _I32],
+    _U64,
+    family="gda_read_counter",
+)
+_add(
+    "gda_reset_counter",
+    "cco_gda_reset_counter",
+    [_U64, _I32, _I32],
+    _I32,
+    family="gda_reset_counter",
+)
+for _coop in COOP_TAGS:
+    # (devComm, ctx, counterId, least, bits)
+    _add(
+        f"gda_wait_counter_{_coop}",
+        f"cco_gda_wait_counter__{_coop}",
+        [_U64, _I32, _I32, _U64, _I32],
+        _I32,
+        family="gda_wait_counter",
+        tag=_coop,
+    )
+
+# The DevComm's GDA team: my index, its size, and a peer of it as a world rank.
+for _field in ("rank", "n_ranks"):
+    _add(
+        f"gda_{_field}",
+        f"cco_gda_{_field}",
+        [_U64],
+        _I32,
+        pure=True,
+        family="gda_team",
+    )
+# (devComm, peer, flags) -> world rank
+_add(
+    "gda_world_peer",
+    "cco_gda_world_peer",
+    [_U64, _I32, _I32],
+    _I32,
+    pure=True,
+    family="gda_team",
+)
+
 for _db in GDA_FLUSH_DOORBELL_TAGS:
     for _coop in ("warp", "block"):
         _add(
@@ -549,6 +810,15 @@ for _db in GDA_FLUSH_DOORBELL_TAGS:
             [_U64, _I32, _I32, _I32],
             _I32,
             family="gda_flush_peer",
+            tag=f"{_coop}{_db}",
+        )
+        # (devComm, ctx, counterId)
+        _add(
+            f"gda_counter_{_coop}{_db[1:]}",
+            f"cco_gda_counter__{_coop}{_db}",
+            [_U64, _I32, _I32],
+            _I32,
+            family="gda_counter",
             tag=f"{_coop}{_db}",
         )
     # (devComm, ctx, peer, flags) -> request, for gda_wait_<coop>
@@ -580,6 +850,8 @@ CCO_DEVICE_FUNCTIONS_BY_SYMBOL = {
 __all__ = [
     "CCO_DEVICE_FUNCTIONS",
     "CCO_DEVICE_FUNCTIONS_BY_SYMBOL",
+    "FUSION_ABI_VERSION",
+    "SEGMENT_FIELDS",
     "CoopScope",
     "SignalOp",
     "ThreadMode",
@@ -600,6 +872,7 @@ __all__ = [
     "DATA_PATH_TAG",
     "GDA_DATA_TAGS",
     "GDA_SIGNAL_TAGS",
+    "GDA_SIGNAL_ARGS",
     "COOP_TAGS",
     "GDA_DOORBELL_TAGS",
     "GDA_FLUSH_DOORBELL_TAGS",
