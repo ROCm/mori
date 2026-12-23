@@ -149,6 +149,9 @@ TierTransitionResult TierTransitionExecutor::Execute(
         result.retryable = true;
         continue;
       }
+      // A staged commit computes its CRC too, so the time below covers this one.
+      std::optional<uint32_t> crc;
+      if (allocation.file_ref.IsFile() && allocation.wants_crc) crc = HostSourceCrc(key, transfers);
       // Written into the target's file: that was its device write, the commit only seals it.
       const uint64_t in_place_nanos =
           allocation.file_ref.IsFile()
@@ -158,9 +161,7 @@ TierTransitionResult TierTransitionExecutor::Execute(
               : 0;
       result.bytes_read += resolved.size;
       CommitRequest commit{allocation.slot_id, key, in_place_nanos};
-      if (allocation.file_ref.IsFile() && allocation.wants_crc) {
-        commit.expected_checksum = HostSourceCrc(key, transfers);
-      }
+      commit.expected_checksum = crc;
       auto committed = target->BatchCommit({commit});
       if (committed.empty() || !committed.front().success) {
         target->BatchAbort({allocation.slot_id});
