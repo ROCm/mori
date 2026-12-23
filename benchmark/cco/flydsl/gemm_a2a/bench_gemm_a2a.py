@@ -632,6 +632,8 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             ctr_order=args.ctr_order,
             config=P.triton_cfg,
             order=args.triton_order,
+            fence=args.fence,
+            peer_uncached=args.peer_uncached,
         )
     elif needs_staging:
         # The same kernel for every staging mode, differing only in whether the
@@ -921,17 +923,10 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             "chunk_plan": list(cfg.chunk_tiles) if needs_sdma else [],
             "chunk_rule": args.chunk_rule,
             "ctr_order": args.ctr_order,
-            # The fused tail's publication; the Triton kernel keeps the hook's
-            # default (cached stores, thread 0's system fence).
-            "fence": (
-                None
-                if args.mode != "fused-sdma"
-                else "leader" if args.gemm_impl == "triton" else args.fence
-            ),
+            # The fused tail's publication.
+            "fence": args.fence if args.mode == "fused-sdma" else None,
             "peer_uncached": (
-                None
-                if args.mode != "fused-sdma"
-                else args.gemm_impl != "triton" and args.peer_uncached
+                args.peer_uncached if args.mode == "fused-sdma" else None
             ),
             "schedule": "boundary" if P.sched_codes is not None else "rotated",
             "us": max(g["us"] for g in gathered),
@@ -1078,7 +1073,7 @@ def build_parser() -> argparse.ArgumentParser:
         "(cco_fusion_gemm_a2a_tile_done's fence). Default: none with write-through, "
         "leader with cached stores, the publication before write-through. Cached "
         "stores with none are correct only on an uncached window, which GemmA2AOp "
-        "checks and the bench does not. The Triton kernel ignores it",
+        "checks and the bench does not",
     )
     p.add_argument(
         "--peer-uncached",

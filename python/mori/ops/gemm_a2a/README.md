@@ -493,8 +493,9 @@ The earlier publication stays selectable: `peer_uncached=False,
 fence="leader"`. `fence` takes the other `PRODUCER_FENCES` values too. Cached
 stores with `fence="none"` are refused when the op's window is cached
 (`CCO_UNCACHED_WINDOW=0`); write-through needs nothing from the window. The
-Triton GEMM (`--gemm-impl triton`) keeps cached stores and the hook's default
-fence.
+Triton GEMM (`--gemm-impl triton`, `compile_triton_gemm_a2a`) takes the same
+two options with the same defaults: its fused C store is Triton's `.wt` store,
+`sc0 sc1` on gfx950.
 
 **Measured.** `sweep_inproc.py --arms publish` runs four arms at the op's tile,
 chunk rule and schedule:

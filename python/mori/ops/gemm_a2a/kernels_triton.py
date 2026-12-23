@@ -48,7 +48,9 @@ copied unchanged except the lines marked ``[cco]``:
    slot for its own columns -- the op's ``[dst][M][shard_n]`` map;
 3. the epilogue tail: ``cco.fusion_gemm_a2a_tile_done`` after the kernel's store: the
    count on ``(dest, chunk)`` over the chunk plan, then the chunk's put to
-   ``dest`` behind ``dest``'s credit and submit lock.
+   ``dest`` behind ``dest``'s credit and submit lock. Fused, the store is
+   write-through and the tail fences nothing by default, as the FlyDSL
+   kernel's (``peer_uncached``, ``fence``).
 
 ``FUSE=False`` with ``STAGED`` is the split path's GEMM; ``FUSE=False`` without
 it compiles the kernel as shipped (GEMM only). B is the plain ``[N, K]`` weight
@@ -61,7 +63,7 @@ kernel's tuned one for the shape (``gemm_a2a_config``); the window's row tile
 import triton
 import triton.language as tl
 
-from mori.cco.device.fusion import MAX_PLAN_CHUNKS, chunk_plan_args
+from mori.cco.device.fusion import MAX_PLAN_CHUNKS, PRODUCER_FENCES, chunk_plan_args
 from mori.ir.triton import cco
 from mori.ops.gemm_ar.kernels_triton_bf16 import (
     _check_stream,
@@ -147,6 +149,8 @@ def _gemm_a8w8_kernel(
     QUEUES: tl.constexpr,
     EMIT_PUT: tl.constexpr,
     CTR_ACQ_REL: tl.constexpr,
+    C_CACHE: tl.constexpr,
+    FENCE: tl.constexpr,
 ):
     """
     Note: this is Triton jited function and not meant to be called directly. Call gemm_a8w8 instead.
@@ -297,7 +301,9 @@ def _gemm_a8w8_kernel(
                 + pid_k.to(tl.int64) * stride_ck
             )
         c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
-        tl.store(c_ptrs, c, mask=c_mask)
+        # [cco] C_CACHE ".wt" when fused: write-through (sc0|sc1), so the
+        # tail's vmcnt wait is the publication
+        tl.store(c_ptrs, c, mask=c_mask, cache_modifier=C_CACHE)
         if FUSE:
             # [cco] hook 2: the epilogue tail. Block-cooperative -- every
             # thread calls it, after its stores of this tile: the count on
@@ -327,6 +333,7 @@ def _gemm_a8w8_kernel(
                 credit=CREDIT,
                 emit_put=EMIT_PUT,
                 ctr_acq_rel=CTR_ACQ_REL,
+                fence=FENCE,
             )
 
 
@@ -407,6 +414,8 @@ def _gemm_a8w8_blockscale_kernel(
     QUEUES: tl.constexpr,
     EMIT_PUT: tl.constexpr,
     CTR_ACQ_REL: tl.constexpr,
+    C_CACHE: tl.constexpr,
+    FENCE: tl.constexpr,
 ):
     """
     Note: this is Triton jited function and not meant to be called directly. Call gemm_a8w8_blockscale function
@@ -566,7 +575,9 @@ def _gemm_a8w8_blockscale_kernel(
                 + pid_k.to(tl.int64) * stride_ck
             )
         c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
-        tl.store(c_ptrs, c, mask=c_mask)
+        # [cco] C_CACHE ".wt" when fused: write-through (sc0|sc1), so the
+        # tail's vmcnt wait is the publication
+        tl.store(c_ptrs, c, mask=c_mask, cache_modifier=C_CACHE)
         if FUSE:
             # [cco] hook 2: the epilogue tail. Block-cooperative -- every
             # thread calls it, after its stores of this tile: the count on
@@ -596,6 +607,7 @@ def _gemm_a8w8_blockscale_kernel(
                 credit=CREDIT,
                 emit_put=EMIT_PUT,
                 ctr_acq_rel=CTR_ACQ_REL,
+                fence=FENCE,
             )
 
 
@@ -711,6 +723,8 @@ def _gemm_afp8wfp8_kernel(
     QUEUES: tl.constexpr,
     EMIT_PUT: tl.constexpr,
     CTR_ACQ_REL: tl.constexpr,
+    C_CACHE: tl.constexpr,
+    FENCE: tl.constexpr,
     B_SCALE_N_GROUP: tl.constexpr = 128,
     B_SCALE_K_GROUP: tl.constexpr = 128,
     N_FIRST: tl.constexpr = False,
@@ -953,7 +967,9 @@ def _gemm_afp8wfp8_kernel(
                 FUSED_SPLITS,
             )
         else:
-            tl.store(c_ptrs, c, mask=c_mask)
+            # [cco] C_CACHE ".wt" when fused: write-through (sc0|sc1), so the
+            # tail's vmcnt wait is the publication
+            tl.store(c_ptrs, c, mask=c_mask, cache_modifier=C_CACHE)
         if FUSE:
             # [cco] hook 2: the epilogue tail. Block-cooperative -- every
             # thread calls it, after its stores of this tile: the count on
@@ -983,6 +999,7 @@ def _gemm_afp8wfp8_kernel(
                 credit=CREDIT,
                 emit_put=EMIT_PUT,
                 ctr_acq_rel=CTR_ACQ_REL,
+                fence=FENCE,
             )
 
 
@@ -1007,6 +1024,8 @@ def compile_triton_gemm_a2a(
     ctr_order: str = "monotonic",
     config: dict | None = None,
     order: str = "hook",
+    fence: str = "none",
+    peer_uncached: bool = True,
 ):
     """The Triton fp8 GEMM for ``quant``, with (``fuse=True``) or without the hooked
     all-to-all tail; staged into the window when ``cfg.staged``.
@@ -1022,6 +1041,16 @@ def compile_triton_gemm_a2a(
     (``cfg.block_m``, whole ``BLOCK_SIZE_M`` tiles of the config). ``self_to_recv``, ``n_stripe``,
     ``war_credit``, ``ctr_order`` are the FlyDSL kernel's
     (``compile_fused_gemm_a2a``).
+
+    ``peer_uncached`` and ``fence`` are the fused path's publication, with the
+    FlyDSL kernel's defaults: C stored write-through (``cache_modifier=".wt"``,
+    ``sc0|sc1`` on gfx950) and no fence, the tail's ``s_waitcnt vmcnt(0)``
+    having waited for the stores to reach memory, where the copy engine reads
+    them. ``peer_uncached=False, fence="leader"`` is the publication before it:
+    cached stores and thread 0's system fence on every tile. ``fence`` takes
+    ``cco_fusion_gemm_a2a_tile_done``'s other values (``PRODUCER_FENCES``) too;
+    cached stores with ``fence="none"`` are correct only on an uncached window.
+    ``fuse=False`` ignores both.
     """
     import torch
 
@@ -1031,6 +1060,10 @@ def compile_triton_gemm_a2a(
         raise ValueError(f"order={order!r} is not 'hook' or 'own'")
     if ctr_order not in ("monotonic", "acq_rel"):
         raise ValueError(f"ctr_order must be monotonic or acq_rel, got {ctr_order!r}")
+    if fence not in PRODUCER_FENCES:
+        raise ValueError(
+            f"fence must be one of {tuple(PRODUCER_FENCES)}, got {fence!r}"
+        )
     if fuse and not cfg.staged:
         raise ValueError(
             "the fused path pushes from staging: build cfg with staged=True"
@@ -1088,6 +1121,8 @@ def compile_triton_gemm_a2a(
         QUEUES=sdma_queues,
         EMIT_PUT=1 if emit_put else 0,
         CTR_ACQ_REL=1 if ctr_order == "acq_rel" else 0,
+        C_CACHE=".wt" if fuse and peer_uncached else "",
+        FENCE=PRODUCER_FENCES[fence] if fuse else 0,
     )
     extern_libs = cco.get_extern_libs() if fuse else None
     num_xcds = _num_xcds()

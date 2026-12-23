@@ -35,7 +35,9 @@ rank's output hash (``--print-hash``). The GEMM decides the arithmetic, so the
 tile order and the transport must not change a bit:
 
 * A producer (gemm_ar, gemm_ag, gemm_a2a) runs split and fused; the fused
-  output has to be the split one's on every rank.
+  output has to be the split one's on every rank. gemm_a2a's fused run goes
+  twice, with each publication of the staged C: write-through with no fence
+  (the default) and cached with the leader fence.
 * A consumer (ag_gemm, a2a_gemm) runs gemm-only, split and fused, and every
   output has to be gemm-only's. Then ``--back-to-back`` calls, a different rank
   held before each, have to validate, and the negative control, ``--no-gate``
@@ -224,6 +226,10 @@ PRODUCERS = {
 }
 
 
+#: A producer's fused runs past the first: gemm_a2a's cached publication.
+MORE_FUSED = {"gemm_a2a": ["--no-peer-uncached"]}
+
+
 def _producer(op, *formats, full=False):
     marks = [pytest.mark.ci_full] if full else []
     return pytest.param(op, formats, id="-".join([op, *formats]), marks=marks)
@@ -244,17 +250,26 @@ def test_a_fused_producer_lands_its_split_runs_bytes(op, formats):
     """Split and fused validate, each format at its shape, and the fused output
     is the split one's on every rank, byte for byte."""
     bench, fused_args, shapes = PRODUCERS[op]
+    more = MORE_FUSED.get(op, [])
     runs = []
     for fmt in formats:
         shape = [*TRITON, *shapes[fmt].split()]
         runs.append([*shape, "--mode", "split-sdma"])
-        runs.append([*shape, "--mode", "fused-sdma", *fused_args.split()])
+        for extra in ["", *more]:
+            fused = [*shape, "--mode", "fused-sdma", *fused_args.split()]
+            runs.append([*fused, *extra.split()])
     records = _launch(bench, runs)
-    for fmt, split, fused in zip(formats, records[0::2], records[1::2]):
+    per = 2 + len(more)
+    for i, fmt in enumerate(formats):
+        split, *fused = records[i * per : (i + 1) * per]
         _validated(split)
-        _validated(fused)
         assert sorted(split["outhash"]) == list(range(WORLD)), (fmt, split)
-        assert fused["outhash"] == split["outhash"], (fmt, split, fused)
+        for record in fused:
+            _validated(record)
+            assert record["outhash"] == split["outhash"], (fmt, split, record)
+        if op == "gemm_a2a":
+            publication = [(r["peer_uncached"], r["fence"]) for r in fused]
+            assert publication == [(True, "none"), (False, "leader")], publication
 
 
 #: ag_gemm's runs: 512 rows a rank, so the GEMM's M is 4096.
