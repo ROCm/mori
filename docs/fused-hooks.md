@@ -16,7 +16,7 @@ on the hooks. The modules are under `mori.ops.<operator>`:
 | gemm_ag | `kernels_fused` (ptpc, blockscale, mxfp8), `_gemm_a16w16_8wave` (BF16) | `kernels_triton` (ptpc, blockscale, mxfp8, BF16) |
 | gemm_a2a | `kernels_fused` (ptpc, blockscale, mxfp8), `kernels_fused_bf16` and `kernels_fused_bf16_4w` (BF16, 8 and 4 waves) | `kernels_triton` (ptpc, blockscale, mxfp8) |
 | ag_gemm | `kernels` (ptpc) | `kernels_triton` (ptpc) |
-| a2a_gemm | `kernels` (ptpc) | `kernels_triton` (ptpc) |
+| a2a_gemm | `kernels` (ptpc), `kernels_bf16` and `kernels_bf16_4w` (BF16, 8 and 4 waves) | `kernels_triton` (ptpc) |
 
 A Triton kernel takes the formats its FlyDSL counterpart takes, the same
 window and the same launch signature, so the two multiply the same operands
