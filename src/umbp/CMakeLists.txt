@@ -1,3 +1,7 @@
+# Keep frame pointers in UMBP. The abseil that Ubuntu's gRPC links walks them
+# when a mutex is taken, and reads past the stack through frames without them.
+add_compile_options(-fno-omit-frame-pointer)
+
 # ---------------------------------------------------------------------------
 # SPDK auto-detection: try pkg-config, enable if found. Search order: 1.
 # SPDK_PKG_CONFIG_PATH (user override) 2. System pkg-config paths (e.g.
@@ -8,15 +12,6 @@ set(SPDK_PKG_CONFIG_PATH
     ""
     CACHE STRING "Custom pkg-config path for SPDK")
 option(USE_SPDK "Enable SPDK support (auto-detected by default)" ON)
-
-# Test/bench-only build switch.  Covers (1) observability counter increments
-# inside distributed PoolClient and (2) virtual test seams (e.g.
-# IssueBatchWrite) used by failure-injection unit tests.  OFF in release —
-# counters compile away to (void)0; seams stay non-virtual for inlining.
-# Toggling this option changes class layout (vtable presence): test/release
-# object files MUST NOT be mixed-linked.
-option(MORI_UMBP_TESTING
-       "Enable PoolClient counters + virtual test seams for tests/bench" OFF)
 
 set(HAVE_SPDK FALSE)
 if(USE_SPDK)
@@ -107,7 +102,8 @@ set(UMBP_CORE_SRCS
     local/tiers/ssd_tier.cpp
     local/tiers/sharded_ssd_tier.cpp
     local/tiers/ssd_backend_factory.cpp
-    storage/spdk/offset_allocator.cpp)
+    local/tiers/offset/offset_allocator.cpp
+    local/tiers/offset/offset_record_allocator.cpp)
 
 # SPDK Proxy client (shared memory IPC, no SPDK dependency — Linux only)
 if(UNIX)
@@ -473,9 +469,6 @@ if(NOT EXISTS "${_PROTOBUF_COMPAT_DIR}/google")
 endif()
 target_include_directories(umbp_common BEFORE PUBLIC "${_PROTOBUF_COMPAT_DIR}")
 
-# umbp_core provides the SSD tier backend (SSDTier/TierBackend) that
-# PeerSsdManager builds on.  This is the one new link dependency the SSD-tier
-# redesign introduces (umbp_core does not depend on umbp_common, so no cycle).
 target_link_libraries(
   umbp_common PUBLIC mori_logging mori_io mori_metrics umbp_core
                      ${_PROTOBUF_LIBS} ${_GRPCPP_LIB})
@@ -495,6 +488,8 @@ target_include_directories(
 target_include_directories(umbp_l1 BEFORE PUBLIC "${_PROTOBUF_COMPAT_DIR}")
 target_link_libraries(umbp_l1 PUBLIC mori_logging hip::host mori_fabric_helpers ${_PROTOBUF_LIBS}
                                      ${_GRPCPP_LIB})
+target_include_directories(umbp_l1 PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/msgpack-c/include)
+target_compile_definitions(umbp_l1 PRIVATE MSGPACK_NO_BOOST)
 target_compile_features(umbp_l1 PUBLIC cxx_std_17)
 target_link_libraries(umbp_common PUBLIC umbp_l1)
 
@@ -568,20 +563,13 @@ else()
   message(STATUS "[UMBP] hipfile not found — GDS transfer engine disabled")
 endif()
 
-if(MORI_UMBP_TESTING)
-  target_compile_definitions(umbp_common PUBLIC MORI_UMBP_TESTING)
-endif()
-
 # NOTE: umbp_core no longer depends on umbp_common.  It holds the storage tiers
 # (SSD/SPDK/segment) and the host allocator, none of which need gRPC/Protobuf;
 # umbp_common's PeerSsdManager builds on them.  Targets that need the clients
 # should link umbp_common directly.
 target_link_libraries(umbp_core PUBLIC mori_logging)
 
-# Factory: every client it can return (DistributedClient, StandaloneProcessClient)
-# lives in umbp_common, so it belongs there too.  Which one a config selects --
-# including the embedded deployment it synthesizes when a config names none --
-# is decided at runtime in WithEmbeddedDefaults/CreateUMBPClient.
+# Both client implementations live in umbp_common.
 target_sources(umbp_common
                PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/umbp_client_factory.cpp)
 
@@ -665,7 +653,3 @@ target_link_libraries(umbp_standalone_server PRIVATE umbp_common ${_PROTOBUF_LIB
 set_target_properties(umbp_standalone_server PROPERTIES BUILD_RPATH "$ORIGIN;${ROCM_PATH}/lib"
                                                         INSTALL_RPATH "$ORIGIN;${ROCM_PATH}/lib"
                                                         BUILD_WITH_INSTALL_RPATH TRUE)
-
-# UMBP unit tests live under tests/cpp/umbp (built when BUILD_TESTS=ON); they
-# were previously duplicated here under src/umbp/tests with a second GoogleTest
-# fetch.

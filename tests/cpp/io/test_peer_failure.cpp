@@ -359,6 +359,34 @@ void CaseReleaseQpClearsItsFailure() {
 }
 
 // Events are drained oldest-first so the first cause is seen before its fallout.
+// A failure of a dropped peer's QP that is reported after the drop, e.g. a completion the
+// poller read late, is as stale as the dropped ones and must not reach the application,
+// which would take it for a failure of the connection it built since.
+void CaseDroppedPeerQueuesNoLateFailure() {
+  PeerFailureTracker tracker;
+  tracker.RegisterQp(Qp(10), "decode-0", kPort1, kCqA);
+  tracker.RegisterQp(Qp(11), "decode-0", kPort1, kCqA);
+  tracker.RegisterQp(Qp(20), "decode-1", kPort1, kCqB);
+  tracker.Report(PeerUnreachable(10, "decode-0"));
+  Require(tracker.DropPending("decode-0") == 1, "the queued failure of the peer must be dropped");
+
+  tracker.Report(PeerUnreachable(11, "decode-0"));
+  PeerFailureEvent event;
+  Require(!tracker.Pop(&event), "a late failure of a dropped peer's QP must not be queued");
+
+  tracker.Report(PeerUnreachable(20, "decode-1"));
+  Require(tracker.Pop(&event) && event.remoteEngineKey == "decode-1",
+          "another peer's failure must still be queued");
+
+  // The QP is destroyed and its number goes to a QP of the peer's new connection.
+  tracker.ReleaseQp(Qp(11));
+  tracker.RegisterQp(Qp(11), "decode-0", kPort1, kCqA);
+  Require(tracker.IsQpAlive(Qp(11)), "a new QP with a released number must start alive");
+  tracker.Report(PeerUnreachable(11, "decode-0"));
+  Require(tracker.Pop(&event) && event.remoteEngineKey == "decode-0" && event.qpNum == 11,
+          "a failure of the new connection must be queued");
+}
+
 void CaseFifoOrder() {
   PeerFailureTracker tracker;
   tracker.RegisterQp(Qp(10), "decode-0", kPort1, kCqA);
@@ -461,6 +489,7 @@ int main() {
       {"LateRegistrationCannotAttribute", CaseLateRegistrationCannotAttribute},
       {"ForgetQpKeepsFailure", CaseForgetQpKeepsFailure},
       {"ReleaseQpClearsItsFailure", CaseReleaseQpClearsItsFailure},
+      {"DroppedPeerQueuesNoLateFailure", CaseDroppedPeerQueuesNoLateFailure},
       {"FifoOrder", CaseFifoOrder},
       {"BoundedQueueDropsNewest", CaseBoundedQueueDropsNewest},
       {"PopNullptrIsSafe", CasePopNullptrIsSafe},

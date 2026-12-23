@@ -56,14 +56,14 @@ own tile the push time -- a local tile, which nothing waits on.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm as _llvm_d
 from flydsl._mlir.dialects import scf
-from flydsl.expr import arith, const_expr, range_constexpr, rocdl
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr import gpu as fgpu
 from flydsl.expr.typing import Int64
 
 import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
+from mori.cco.device.fusion import Segment
 
 from ..gemm_ar._compat import (
     i32_type,
@@ -194,6 +194,10 @@ def compile_ag_gemm(
     blockscale and mxfp8 lay the A scale out K-block major, where a row band is
     strided, and need a different push.
 
+    The fused path's protocol -- the epoch, the poster, the tile walk and the
+    gate -- is the cco device bitcode's (``cco_fusion_agg_*``), written once for
+    every kernel language; this file keeps the GEMM and the split path's phases.
+
     Returns ``launch(A, B_T, C, A_scale, B_scale, dev_comm, win, stream=...)``.
     ``A`` and ``A_scale`` are the window's ``recv`` and ``recv_scale`` regions,
     ``[world*m_local, K]`` fp8 and ``[world*m_local]`` fp32; ``B_T`` is this
@@ -235,6 +239,21 @@ def compile_ag_gemm(
     mtpc = cfg.m_tiles_per_chunk
     local_tiles = mt_local * nb
     grid = (M // BLOCK_M) * nb
+    # The poster's payload, as segments the hook does not interpret: a band's
+    # rows, then its ptpc scales (one fp32 per row, so one run per band too).
+    # A blockscale / mxfp8 A scale, K-block major, would be a 2D segment.
+    post_seg0 = Segment(
+        src=cfg.recv_slot_off(rank),
+        dst=cfg.recv_slot_off(rank),
+        chunk=cfg.chunk_bytes,
+        width=cfg.chunk_bytes,
+    )
+    post_seg1 = Segment(
+        src=cfg.scale_slot_off(rank),
+        dst=cfg.scale_slot_off(rank),
+        chunk=cfg.chunk_scale_bytes,
+        width=cfg.chunk_scale_bytes,
+    )
 
     _kname = (
         f"mori_ag_gemm_{'fused' if fuse else 'plain'}_8w_{BLOCK_M}x{BLOCK_N}x{BLOCK_K}"
@@ -265,68 +284,52 @@ def compile_ag_gemm(
         F8_IR_t = fx.Float8E4M3FN.ir_type
         tid = fx.thread_idx.x
         t = fx.block_idx.x
-        w_pre = cco.CachedWindow(win)
-        wbase, wstride = w_pre.base, w_pre.stride
-
         if const_expr(fuse):
-            ep, _ = _epoch_now(wbase, wstride, rank, cfg)
-            # Built outside the branches: a runtime `if` captures its free
-            # values, and those have to be single MLIR values (gemm_ar does
-            # the same with its window bases).
-            sdma = cco.DevComm(dev_comm).sdma()
-
-            # ---- the poster: block 0, one lane per peer ----
-            if t == fx.Int32(0):
-                if tid < ws:
-                    if tid != rank:
-                        # The caller wrote this rank's rows with an ordinary
-                        # kernel; make them visible to the copy engine reading
-                        # memory before the first put of them.
-                        raw_cco.cco_system_fence(fx.Int32(0))
-                        _post_rows(
-                            sdma,
-                            wbase,
-                            wstride,
-                            win,
-                            rank,
-                            cfg,
-                            tid,
-                            ep,
-                            tid % fx.Int32(sdma_queues),
-                        )
-
-            # ---- tile order: own rows, then (chunk, source, row tile, column tile) ----
-            is_local = t < fx.Int32(local_tiles)
-            lm, lbn = split_row_major_2d(t, nb)
-            r = arith.select(is_local, fx.Int32(0), t - fx.Int32(local_tiles))
-            rest, rbn = split_row_major_2d(r, nb)
-            rest, mm = split_row_major_2d(rest, mtpc)
-            chunk, j = split_row_major_2d(rest, ws - 1)
-            src = (fx.Int32(rank + 1) + j) % fx.Int32(ws)
-            block_m = arith.select(
-                is_local,
-                fx.Int32(rank * mt_local) + lm,
-                src * fx.Int32(mt_local) + chunk * fx.Int32(mtpc) + mm,
+            # The protocol from the bitcode. Block-cooperative calls: epoch,
+            # poster (block 0), tile walk, then the gate before any A load.
+            ep = fx.Int32(
+                raw_cco.cco_fusion_ag_gemm_epoch(
+                    win=win, rank=rank, epoch_off=cfg.epoch_off
+                )
             )
-            block_n = arith.select(is_local, lbn, rbn)
-
-            # ---- a remote tile waits for its band before touching A ----
-            # Taken out here so the branch captures one Int64, not the window.
-            my_flags = _lsa(wbase, wstride, rank, cfg.flag_off)
-            flag_addr = my_flags + fx.Int64(
-                src * fx.Int32(MAX_CHUNKS) + chunk
-            ) * fx.Int64(4)
-            if t >= fx.Int32(local_tiles):
-                if tid == fx.Int32(0):
-                    _spin_reach(signal_ptr(flag_addr), ep)
-                    # Acquire: the rows were written by a peer's copy engine,
-                    # and this CU may still hold the previous call's lines.
-                    # Acquire only, as in a2a_gemm: cco_system_fence's release
-                    # half writes back L2, dirty with this kernel's own C
-                    # stores, which a reader of copy-engine data has no use
-                    # for -- 1.5-4.3% of a call at P=4/P=8 on the KDA shape.
-                    _llvm_d.fence(_llvm_d.AtomicOrdering.acquire)
-            fgpu.barrier()
+            raw_cco.cco_fusion_ag_gemm_post(
+                dc=dev_comm,
+                win=win,
+                rank=rank,
+                ws=ws,
+                epoch=ep,
+                chunks=cfg.chunks,
+                flag_off=cfg.flag_off,
+                max_chunks=MAX_CHUNKS,
+                queues=sdma_queues,
+                seg0=post_seg0,
+                seg1=post_seg1,
+            )
+            t32 = fx.Int32(t)
+            block_m = fx.Int32(
+                raw_cco.cco_fusion_ag_gemm_tile_m(
+                    t=t32,
+                    local_tiles=local_tiles,
+                    nb=nb,
+                    mtpc=mtpc,
+                    ws=ws,
+                    rank=rank,
+                    mt_local=mt_local,
+                )
+            )
+            block_n = fx.Int32(
+                raw_cco.cco_fusion_ag_gemm_tile_n(t=t32, local_tiles=local_tiles, nb=nb)
+            )
+            raw_cco.cco_fusion_ag_gemm_wait_tile(
+                win=win,
+                rank=rank,
+                epoch=ep,
+                block_m=block_m,
+                mt_local=mt_local,
+                mtpc=mtpc,
+                flag_off=cfg.flag_off,
+                max_chunks=MAX_CHUNKS,
+            )
         else:
             block_m, block_n = split_row_major_2d(t, nb)
 

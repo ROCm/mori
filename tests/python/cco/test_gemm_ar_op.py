@@ -135,10 +135,12 @@ def test_control_region_does_not_move_between_m_values():
 
 
 def test_each_shape_slot_gets_its_own_counters():
-    """Counters are never reset and the election modulus depends on M.
+    """One disjoint counter set per shape, while everything after them stays put.
 
-    Two shapes sharing a set elect on the residue the other left, so the sets
-    have to be disjoint -- while everything after them stays put.
+    The sets were needed while the counters ran on and elected modulo the
+    chunk's tiles, which depend on M: two shapes sharing a set elected on the
+    residue the other left. The counters now return to zero after every call,
+    and the layout keeps the sets apart all the same.
     """
     cfgs = [
         ArConfig(
@@ -424,6 +426,9 @@ def _run_worker(world_size: int, case: str, *extra: str, timeout: int = 900):
 
 requires_two_gpus = pytest.mark.skipif(
     torch.cuda.device_count() < 2, reason="needs 2 GPUs"
+)
+requires_four_gpus = pytest.mark.skipif(
+    torch.cuda.device_count() < 4, reason="needs 4 GPUs"
 )
 requires_gpu = pytest.mark.skipif(torch.cuda.device_count() < 1, reason="needs a GPU")
 
@@ -838,3 +843,31 @@ def test_bf16_all_reduce_lands_at_the_bf16_floor(worker_results):
         assert r[key] < FP8_FLOOR, (key, r)
     assert 5e-3 < r["fp8_gather"] < 4e-2, r
     assert r["refuses_fp8_a"] and r["refuses_with_scale"] and r["refuses_wrong_n"], r
+
+
+@pytest.mark.gpu_group
+@requires_four_gpus
+def test_counters_cross_the_2_32_and_2_31_wraps():
+    """The counters that run on from call to call, started just below 2^32 and
+    then 2^31 on four ranks, with a few hundred calls across each wrap.
+
+    Those are the push kernels' flag and barrier rows and the pipe's consumed
+    totals beside the copy engine's signals, all waited on as a signed
+    difference. The tile counters, the posted counts, the pipe's tickets and the
+    locks go back to zero after every call instead, and must be at zero after
+    every pass. One op runs the pipe at 8 chunks in 2 groups and at 3 chunks in
+    3, a step of 3 per call that does not divide 2^32, beside the default
+    sequence at one chunk, eagerly and by graph replay, with A's sign flipped
+    before every call: a wait that passes early reads the previous call's data,
+    and the output differs from the fresh op's. Then the start row alone is set
+    2^31 + 100 behind, as only default-sequence calls would ever write it if
+    pipe_drain did not: one pipelined call must bring it up to its flag. A last
+    pass kicks the queues on every poll of the pipe's waits while the scatter
+    and the gather post to them.
+    """
+    r = _run_worker(4, "counter_wrap")
+    # The pipe ran where it was meant to; a plan that fell back to the default
+    # sequence would leave the consumed totals untested.
+    assert r["groups"] == {"8192": 2, "3072": 3, "1024": 0}, r
+    assert r["rel_l2"] < FP8_FLOOR, r
+    assert r["fails"] == [], r["fails"]

@@ -23,8 +23,7 @@
 
 catalog(facts) describes one store: the metrics to read (and where each comes from), one knob per
 rule field of every class and per watermark, shapes that move a whole table with two numbers, the
-limits the store brings with it, a check that a set of values can be written, and the rule
-proposals of proposals.py bound to this store.
+limits the store brings with it and a check that a set of values can be written.
 
 Nothing here talks to a store or to a controller. A controller maps these records onto its own
 types; `facts` come from state.facts() plus what only the deployment knows.
@@ -37,7 +36,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Sequence
 
-from . import proposals as _proposals
 from .rules import FIELD, IDLE_BUCKETS, MARK_MAX, MARK_STEP, RETAIN, W_MAX, W_MIN
 from .state import Facts
 
@@ -70,7 +68,7 @@ def series(name: str, **labels) -> str:
 @dataclass(frozen=True)
 class Metric:
     name: str
-    role: str  # "z": moved by the knobs, "d": given from outside (a capacity, a fault)
+    role: str  # "z": moved by the knobs, "d": given from outside (a capacity)
     how: str  # two reads -> one window value: rate | last | ratio | fn
     source: str  # STATE, PAGE, or "" for a derived metric
     raw: str = ""  # the series inside the source
@@ -140,7 +138,6 @@ class Catalog:
     # whose counts moved over a span while some paired count on the other source rose. One
     # pair alone says nothing (the write bytes are of every class, and a class may get no put).
     same: tuple
-    hints: Callable  # (v, seconds, p) -> rule proposals (proposals.py)
 
 
 def catalog(
@@ -155,18 +152,12 @@ def catalog(
     umbp.watermarks       tier -> (high, low) before anybody tuned           (state.facts;
                           the policy file's, by state.facts(start=), on a store whose state
                           lists none: without it the top tier's eviction cannot be told)
-    umbp.fault            the store reports SSD IO faults                    (state.facts)
     umbp.counts_refusals  the state counts refused puts                      (state.facts)
-    umbp.counts_reads_by_tier  the state counts reads by the tier they came from (state.facts)
-    umbp.rule_defaults    pool -> its table's default rule                   (state.facts)
     umbp.acts_from        the hit share under which no knob acts (ACTS_FROM)
     umbp.refused          fields of REFUSED this deployment sets
     umbp.ssd_write_budget_tb_per_day
-    umbp.dense_protect    classes proposals.dense() never ranks
-    umbp.dense_no_admit   proposals.dense() never proposes "not stored"
-    umbp.dense_s          the shortest window proposals.dense() ranks on
     """
-    store = Facts.of(facts)  # what the proposals are handed too, whole
+    store = Facts.of(facts)
     pools, chain, tiers, top = store.pools, store.chain, store.tiers, store.top
     trigger, marks = store.trigger, store.marks
     fates = ("admitted", "declined", "refused")  # a put is one of the three
@@ -243,29 +234,6 @@ def catalog(
             raw=series("mori_umbp_backend_medium_bytes_total", event="device_write"),
         )
     ]
-    # the SSD's IO is failing (the run-time parameter fault.ssd, where the store has it): given
-    # from outside, as a tier's capacity is; what acts through the lower tier does not act then
-    if store.fault:
-        metrics.append(
-            m("umbp.ssd_fault", "d", "last", STATE, "fault.ssd", detect="step")
-        )
-        metrics += [
-            m(
-                f"umbp.SSD.{op}_failed_per_s",
-                "z",
-                "rate",
-                PAGE,
-                unit="1/s",
-                raw=series(
-                    "mori_umbp_backend_ops_total", tier="SSD", op=op, status="failed"
-                ),
-            )
-            for op in ("commit", "resolve")
-        ]
-
-    def down(v) -> str:
-        return "the SSD's IO is failing" if v.get("umbp.ssd_fault") else ""
-
     knobs = []
     for tier in tiers:
         cap, used, wr = (
@@ -435,7 +403,7 @@ def catalog(
             if tiers[1:] and all(x is None for x in reads):
                 return "which tier the class is read from is unknown"
             if sum(x or 0.0 for x in reads) > 0:
-                return down(v) or ""
+                return ""
             return "the class is not read from a lower tier"
 
         ks = [
@@ -449,7 +417,7 @@ def catalog(
             ),
             k(
                 "retain_s",
-                lambda v, p: lower or down(v) or stay(v),
+                lambda v, p: lower or stay(v),
                 flip,
                 ("demoted_bytes_per_s",),
                 whole,
@@ -468,7 +436,7 @@ def catalog(
             ks += [
                 k(
                     "demote",
-                    lambda v, p: lower or down(v),
+                    lambda v, p: lower,
                     flip,
                     ("demoted_bytes_per_s", "refused_per_s"),
                     whole,
@@ -497,16 +465,6 @@ def catalog(
                 else float("inf")
             )
 
-        def active(v, p):
-            if hit(v):
-                return hit(v)
-            # a tier that demotes by its policy watermark is not adjustable through this pair
-            return (
-                ""
-                if trigger.get(tier) == "on_evict"
-                else f"tier {tier} demotes by its policy watermark"
-            )
-
         return Knob(
             name=f"umbp.watermarks.{tier}.{which}",
             group="umbp.watermarks",
@@ -515,14 +473,15 @@ def catalog(
             lo=(0.05, 0.01)[i],
             hi=(MARK_MAX, MARK_MAX - 0.01)[i],
             confirm=(f"umbp.{tier}.used_bytes",),
-            active=active,
+            active=lambda v, p: hit(v),
             effect=effect,
             settle_s=at_once,
             revert_s=turn(
                 tier
             ),  # what a lower one evicted comes back as the load refills the tier
-            doc=f"local eviction of {tier} starts at the high watermark and stops at the low one (shares of its capacity); "
-            "lowering evicts at once and cannot be undone, raising takes effect as the tier fills",
+            doc=f"local eviction and watermark-triggered offload of {tier} start at the high "
+            "watermark and stop at the low one (shares of capacity). Lowering can evict at "
+            "once. Raising takes effect as the tier fills.",
         )
 
     # the last tier's pair is not a knob: lowering it loses data for good
@@ -536,23 +495,24 @@ def catalog(
     def shape(pool: str, tags: Sequence[str]) -> Shape:
         """weight of a class <- its weight x 2^(band x its distance band + level x its grid level):
         two numbers move a whole table. They are increments on the table in force, so 0 and 0
-        leave it as it is. The tag rule built in is tag = group x 100 + band x 10 + level.
+        leave it as it is. Weights outside the search range stay unchanged.
+        The tag rule built in is tag = group x 100 + band x 10 + level.
         """
         g, axes = f"umbp.{pool}", ("band", "level")
         coord = {t: (int(t) % 100 // 10, int(t) % 10) for t in tags}
 
         def expand(s, cur):
-            def power(t):
-                return sum(
+            def adjusted(t):
+                weight = cur[f"{g}.{t}.weight"]
+                if not W_MIN <= weight <= W_MAX:
+                    return weight
+                power = sum(
                     s.get(f"{g}.shape.{n}", 0.0) * x for n, x in zip(axes, coord[t])
                 )
+                return min(W_MAX, max(W_MIN, weight * 2.0**power))
 
             return {
-                f"{g}.{t}.weight": min(
-                    W_MAX, max(W_MIN, cur[f"{g}.{t}.weight"] * 2.0 ** power(t))
-                )
-                for t in tags
-                if f"{g}.{t}.weight" in cur
+                f"{g}.{t}.weight": adjusted(t) for t in tags if f"{g}.{t}.weight" in cur
             }
 
         def effect(axis: int):
@@ -595,9 +555,6 @@ def catalog(
         for p, tags in pools.items()
         if tags and all(t.isdigit() for t in tags)
     )
-
-    def hints(v, seconds, p) -> list:
-        return _proposals.proposals(v, seconds, p, store)
 
     # a refused put of a class that may demote means there was no room for it; past the tolerance
     tol = {**REFUSED, **(facts.get("umbp.refused") or {})}
@@ -644,5 +601,4 @@ def catalog(
         limits=tuple(limits),
         validate=store.structural,
         same=same,
-        hints=hints,
     )

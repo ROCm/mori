@@ -25,6 +25,7 @@ makes a store of its own."""
 
 import io
 import json
+import subprocess
 import sys
 import types
 
@@ -88,10 +89,6 @@ def test_state_and_apply_go_through_the_client(monkeypatch, capsys):
         umbp_entry.main(
             ["apply", *args], io.StringIO('{"tier": "DRAM", "high": 0.5, "low": 0.8}')
         )
-    with pytest.raises(SystemExit, match="no run-time parameters"):
-        umbp_entry.main(
-            ["apply", *args], io.StringIO('{"param": "evict.batch_keys", "value": 128}')
-        )
     del Client.set_eviction_watermarks
     with pytest.raises(SystemExit, match="cannot be set at run time"):
         umbp_entry.main(
@@ -99,6 +96,52 @@ def test_state_and_apply_go_through_the_client(monkeypatch, capsys):
         )
     with pytest.raises(SystemExit, match="lists no objects"):
         umbp_entry.main(["objects", *args])
+
+
+def test_native_logs_stay_out_of_json_and_object_bytes():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+from mori import umbp_entry as cli
+
+class Client:
+    def __init__(self, *args):
+        os.write(1, b"connected\\n")
+    def get_pool_rules_state(self):
+        return '{"pools": {}}'
+    def list_pool_objects(self, **kwargs):
+        return dict(records=b"x"*32, done=True, restarted=False,
+                    slices=1, max_hold_ns=1, pools=["kv"], now_unix_s=1)
+
+cli.client = Client
+cli.main(["state"])
+cli.main(["objects"])
+""",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    state, header, body = result.stdout.split(b"\n", 2)
+    assert json.loads(state) == {"pools": {}}
+    assert json.loads(header)["objects"] == 1 and body == b"x" * 32
+    assert result.stderr.count(b"connected") == 2
+
+
+def test_settings_auth_options_are_exclusive():
+    with pytest.raises(SystemExit) as exc:
+        umbp_entry.main(["settings", "--admin-key-env", "KEY", "--open-writes"])
+    assert exc.value.code == 2
+
+
+def test_tuning_lists_trim_whitespace():
+    assert umbp_entry._lists(" kv, state, ") == ("kv", "state")
+    assert umbp_entry._lists("umbp.state.1, umbp.state.20") == (
+        "umbp.state.1",
+        "umbp.state.20",
+    )
 
 
 def test_it_reaches_a_server_or_stops(monkeypatch):
@@ -189,7 +232,7 @@ def test_apply_says_what_a_write_looks_like(monkeypatch):
         "{not json",
         '{"tier": "DRAM", "high": 0.9}',  # no low
         '{"pool": "kv"}',  # no table
-        '{"param": "evict.batch_keys"}',  # no value
+        '{"param": "evict.batch_keys", "value": 128}',  # unsupported
         "[1, 2]",
         "null",
     ):
@@ -204,17 +247,13 @@ def test_a_write_that_is_no_rule_write_succeeds_on_a_store_without_rule_state(
     calls = []
     client = types.SimpleNamespace(
         set_eviction_watermarks=lambda *a: calls.append(("marks", *a)),
-        set_runtime_param=lambda *a: calls.append(("param", *a)),
         get_pool_rules_state=lambda: "",
     )
     args = _fake(monkeypatch, client)
     umbp_entry.main(
         ["apply", *args], io.StringIO('{"tier": "DRAM", "high": 0.9, "low": 0.8}')
     )
-    umbp_entry.main(
-        ["apply", *args], io.StringIO('{"param": "evict.batch_keys", "value": 128}')
-    )
-    assert calls == [("marks", "DRAM", 0.9, 0.8), ("param", "evict.batch_keys", 128)]
+    assert calls == [("marks", "DRAM", 0.9, 0.8)]
     assert capsys.readouterr().out == ""
     with pytest.raises(SystemExit, match="no pool rules"):  # state itself still says so
         umbp_entry.main(["state", *args])

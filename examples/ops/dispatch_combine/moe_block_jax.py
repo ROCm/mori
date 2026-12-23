@@ -43,6 +43,31 @@ The data flow on every rank is:
      copy of all expert weights. A real model would instead shard the experts
      across ranks and keep only its own block -- dispatch/combine is exactly
      what moves the tokens to where their experts live.
+  7. We also check the *gradients* (wrt the input tokens, the routing weights
+     and this rank's expert weights) against the same reference, so the block
+     can be used for training and not just inference. Because expert weights are
+     replicated, the gradient of the global loss wrt expert ``e``'s weights is
+     the sum, over all ranks, of each rank's local reference gradient -- which
+     is exactly what accumulates on ``e``'s owner in the EP path -- so the check
+     all-reduces the reference expert-weight grads before comparing.
+
+For the backward pass, ``dispatch`` and ``combine`` are communication adjoints
+(``VJP(dispatch) == combine`` and vice versa), so a backward dispatch of the
+output cotangents yields the received-token cotangents. The catch: the dispatch
+kernel assigns recv slots with atomic counters, so the slot order is *not*
+reproducible across calls -- a naive backward dispatch would land each cotangent
+in a different slot than the forward used and corrupt the weight gradients. The
+forward therefore captures its routing as *data* (``return_routing=True`` -> the
+dest-slot map, the recv-slot source map, and the recv count), and the backward
+replays it (``routing=``/``src_map=``/``total_recv=``) to reproduce the exact
+slots. Passing the routing back as data also makes the backward depend on a
+forward output, so XLA runs the forward first.
+
+The v1 IntraNode kernel's per-handle buffers are meant for one
+dispatch->combine pair at a time. Stream-ordered MORI SHMEM barriers separate
+the forward and backward pairs across all ranks, allowing both to safely reuse
+one handle. JAX differentiates the per-expert SwiGLU and ``num_recv`` masking
+in between via ``jax.vjp``.
 
 MORI bakes the rank into the FFI config as a static attribute, so it needs one
 GPU per process and ``jax.distributed`` + ``mori.jax.shmem_init_attr``. This
@@ -60,6 +85,7 @@ import multiprocessing
 import os
 import socket
 import traceback
+from functools import partial
 
 os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "16G")
 # Keep the example deterministic and avoid autotune / command-buffer noise.
@@ -83,9 +109,15 @@ def run_moe_block(
     num_experts_per_token,
     num_tokens,
     total_gpus,
+    kernel_type="IntraNode",
+    gpu_per_node=None,
 ):
     """Build a MoE layer, run it through both a local reference and the MORI EP
-    dispatch/combine path, and check that the two agree within bf16 tolerance."""
+    dispatch/combine path, and check that the two agree within bf16 tolerance.
+
+    ``kernel_type`` selects the EP kernel by name (``"IntraNode"`` or
+    ``"InterNodeV1"``). For ``"InterNodeV1"`` pass ``gpu_per_node < world_size``
+    to force the single-host multi-node (RDMA) path."""
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -100,8 +132,14 @@ def run_moe_block(
 
     # -- 1. MORI op config -------------------------------------------------
     # Inference flavor: no quantization and no per-token scales
-    # (scale_dim=0, quant_type=None_), intra-node kernels.
-    config = mori.cpp.EpDispatchCombineConfig(
+    # (scale_dim=0, quant_type=None_). IntraNode uses one logical node;
+    # InterNodeV1 needs gpu_per_node < world_size (multi-node RDMA path) and a
+    # larger launch geometry (mirrors the AUTO table in docs/MORI-EP-GUIDE.md).
+    kt = getattr(mori.cpp.EpDispatchCombineKernelType, kernel_type)
+    is_inter = kernel_type == "InterNodeV1"
+    gpu_per_node = gpu_per_node or total_gpus
+    block_num, rdma_block_num = (96, 64) if is_inter else (80, 16)
+    config_kwargs = dict(
         rank=rank,
         world_size=world_size,
         hidden_dim=hidden_dim,
@@ -112,14 +150,15 @@ def run_moe_block(
         num_experts_per_rank=num_experts_per_rank,
         num_experts_per_token=num_experts_per_token,
         warp_num_per_block=8,
-        block_num=80,
+        block_num=block_num,
         use_external_inp_buf=True,
-        kernel_type=mori.cpp.EpDispatchCombineKernelType.IntraNode,
-        gpu_per_node=total_gpus,
-        rdma_block_num=16,
+        kernel_type=kt,
+        gpu_per_node=gpu_per_node,
+        rdma_block_num=rdma_block_num,
         num_qp_per_pe=1,
         quant_type=mori.cpp.EpDispatchCombineQuantType.None_,
     )
+    config = mori.cpp.EpDispatchCombineConfig(**config_kwargs)
     op = mori.jax.EpDispatchCombineOp(config)
 
     # Upper bound on tokens this rank can receive after dispatch. Dispatch
@@ -162,7 +201,9 @@ def run_moe_block(
     topk_w = jax.nn.softmax(topk_vals, axis=-1).astype(jnp.float32)
 
     # -- Shared per-expert MLP (SwiGLU) ------------------------------------
-    def expert_fn(e, h):
+    # Expert weights are passed in explicitly (not closed over) so that
+    # ``jax.grad`` can differentiate the block with respect to them.
+    def expert_fn(e, h, w_gate, w_up, w_down):
         """Apply global expert ``e``'s SwiGLU MLP to rows ``h`` [N, hidden]."""
         g = h @ w_gate[e]
         u = h @ w_up[e]
@@ -171,41 +212,159 @@ def run_moe_block(
 
     # -- Reference MoE (fully local; every expert available on every rank) --
     @jax.jit
-    def reference_moe(x, topk_idx, topk_w):
+    def reference_moe(x, topk_idx, topk_w, w_gate, w_up, w_down):
         out = jnp.zeros((num_tokens, hidden_dim), jnp.float32)
         for e in range(total_experts):
             sel = topk_idx == e  # [T, topk]
             w_e = jnp.sum(topk_w * sel, axis=-1)  # [T]
-            out = out + w_e[:, None] * expert_fn(e, x).astype(jnp.float32)
+            out = out + w_e[:, None] * expert_fn(e, x, w_gate, w_up, w_down).astype(
+                jnp.float32
+            )
         return out
 
-    # -- 3-5. MORI EP path: dispatch -> local experts -> combine -----------
-    @jax.jit
-    def mori_moe(x, topk_idx, topk_w):
-        # 3. Scatter each token to the rank(s) owning its selected experts.
-        #    disp_out  [max_recv, hidden]  received tokens (padded)
-        #    disp_idx  [max_recv, topk]    their selected global expert ids
-        #    num_recv  scalar              real received-token count
-        #    disp_w    [max_recv, topk]    their routing weights
-        disp_out, disp_idx, num_recv, disp_w, _ = op.dispatch(x, topk_w, None, topk_idx)
+    # -- The local (per-rank) expert stage --------------------------------
+    # Runs only THIS rank's experts over the received tokens, weighting each by
+    # the routing weight of the expert that selected it, and zeroing the padded
+    # rows beyond ``num_recv``. This is ordinary JAX, so ``jax.vjp`` differentiates
+    # it; ``disp_idx`` / ``num_recv`` are integer routing and carry no gradient.
+    def _expert_stage(disp_out, disp_w, disp_idx, num_recv, w_gate, w_up, w_down):
         valid = (jnp.arange(max_recv) < num_recv)[:, None]  # [max_recv, 1]
-
-        # 4. Run only THIS rank's experts over the received tokens, weighting
-        #    each token by the routing weight of the expert that selected it.
         y = jnp.zeros((max_recv, hidden_dim), jnp.float32)
         for le in range(num_experts_per_rank):
             e = rank * num_experts_per_rank + le  # local -> global expert id
             sel = disp_idx == e  # [max_recv, topk]
             w_e = jnp.sum(disp_w * sel, axis=-1)  # [max_recv]
-            y = y + w_e[:, None] * expert_fn(e, disp_out).astype(jnp.float32)
-        y = (y * valid).astype(dtype)  # zero out the padded rows
+            y = y + w_e[:, None] * expert_fn(e, disp_out, w_gate, w_up, w_down).astype(
+                jnp.float32
+            )
+        return (y * valid).astype(dtype)  # zero out the padded rows
 
-        # 5. Sum partial results back to the source-token order.
-        combine_out, _ = op.combine(y, None, disp_idx)
+    # -- Differentiable EP MoE (dispatch -> experts -> combine) -----------
+    # ``dispatch`` and ``combine`` are the only non-JAX pieces and are communication
+    # adjoints (VJP(dispatch) == combine, VJP(combine) == dispatch). We wrap the block
+    # in one ``custom_vjp`` supplying those adjoints by hand, with ``jax.vjp``
+    # differentiating the local expert stage in between. The backward replays the
+    # forward routing so recv slots stay aligned -- see the module docstring for why.
+    # ``indices`` is integer routing (no gradient); it is closed over.
+
+    @jax.custom_vjp
+    def mori_moe_ep(x, topk_w, w_gate, w_up, w_down):
+        entry = op.barrier(x)
+        disp_out, disp_idx, num_recv, disp_w, _ = op.dispatch(
+            x,
+            topk_w,
+            None,
+            topk_idx,
+            has_side_effect=True,
+            dependency=entry,
+        )
+        y = _expert_stage(disp_out, disp_w, disp_idx, num_recv, w_gate, w_up, w_down)
+        out, _ = op.combine(y, None, topk_idx, has_side_effect=True)
+        return out
+
+    def _mori_moe_ep_fwd(x, topk_w, w_gate, w_up, w_down):
+        # Forward dispatch -> experts -> combine on ``op``, capturing the dispatch
+        # routing (dest map + src map + recv count) for the backward to replay.
+        entry = op.barrier(x)
+        disp_out, disp_idx, num_recv, disp_w, _, routing = op.dispatch(
+            x,
+            topk_w,
+            None,
+            topk_idx,
+            has_side_effect=True,
+            return_routing=True,
+            dependency=entry,
+        )
+        # routing is (dest, src) for IntraNode, (dest, src, inter_dest, inter_send)
+        # for InterNodeV1. The trailing inter-node maps (if any) are replayed as-is.
+        dest_map, src_map, *inter_maps = routing
+
+        # Linearize the expert stage wrt its differentiable inputs (disp_idx/num_recv
+        # are integer routing constants).
+        def experts(do, dw, wg, wu, wd):
+            return _expert_stage(do, dw, disp_idx, num_recv, wg, wu, wd)
+
+        y, experts_vjp = jax.vjp(experts, disp_out, disp_w, w_gate, w_up, w_down)
+        out, _ = op.combine(y, None, topk_idx, has_side_effect=True)
+        backward_ready = op.barrier(out)
+        return out, (
+            experts_vjp,
+            dest_map,
+            src_map,
+            num_recv,
+            backward_ready,
+            tuple(inter_maps),
+        )
+
+    def _mori_moe_ep_bwd(res, g_out):
+        experts_vjp, dest_map, src_map, num_recv, backward_ready, inter_maps = res
+        # For InterNodeV1 the two inter-node routing maps are replayed alongside the
+        # dest/src maps; IntraNode leaves these kwargs absent.
+        inter_kwargs = {}
+        if inter_maps:
+            inter_kwargs = dict(
+                inter_node_dest_map=inter_maps[0],
+                inter_node_send_map=inter_maps[1],
+            )
+        # The InterNodeV1 dispatch kernel dereferences the weights buffer
+        # unconditionally (unlike IntraNode, which guards it), so hand it a dummy
+        # zeros buffer; the resulting weight grad is discarded below.
+        bwd_weights = jnp.zeros(topk_idx.shape, dtype=jnp.float32) if is_inter else None
+        # Reuse the forward handle after every rank has completed forward combine.
+        # VJP(combine) == dispatch, replaying the forward dest-slot map.
+        g_y, _gi, _gn, _gw, _gs = op.dispatch(
+            g_out,
+            bwd_weights,
+            None,
+            topk_idx,
+            has_side_effect=True,
+            routing=dest_map,
+            total_recv=num_recv,
+            dependency=backward_ready,
+            **inter_kwargs,
+        )
+        g_disp_out, g_disp_w, g_w_gate, g_w_up, g_w_down = experts_vjp(g_y)
+        # VJP(dispatch) == combine (hidden -> g_x, weight -> g_topk_w), in routing mode.
+        g_x, g_topk_w = op.combine(
+            g_disp_out,
+            g_disp_w,
+            topk_idx,
+            has_side_effect=True,
+            routing=dest_map,
+            total_recv=num_recv,
+            src_map=src_map,
+            **inter_kwargs,
+        )
+        return (g_x, g_topk_w, g_w_gate, g_w_up, g_w_down)
+
+    mori_moe_ep.defvjp(_mori_moe_ep_fwd, _mori_moe_ep_bwd)
+
+    # -- 3-5. Forward-only variant that also returns num_recv (for reporting) --
+    def _mori_moe_impl(x, topk_idx, topk_w, w_gate, w_up, w_down):
+        entry = op.barrier(x)
+        disp_out, disp_idx, num_recv, disp_w, _ = op.dispatch(
+            x,
+            topk_w,
+            None,
+            topk_idx,
+            has_side_effect=True,
+            dependency=entry,
+        )
+        y = _expert_stage(disp_out, disp_w, disp_idx, num_recv, w_gate, w_up, w_down)
+        combine_out, _ = op.combine(y, None, topk_idx, has_side_effect=True)
         return combine_out, num_recv
 
-    ref = np.asarray(reference_moe(x, topk_idx, topk_w))
-    mori_out, num_recv = mori_moe(x, topk_idx, topk_w)
+    @jax.jit
+    def mori_moe(x, topk_idx, topk_w, w_gate, w_up, w_down):
+        # Differentiable entry point (single array output) used by the gradient
+        # check below. ``topk_idx`` is accepted for a uniform signature with the
+        # reference but is the same integer routing closed over by ``mori_moe_ep``.
+        return mori_moe_ep(x, topk_w, w_gate, w_up, w_down)
+
+    ref = np.asarray(reference_moe(x, topk_idx, topk_w, w_gate, w_up, w_down))
+    mori_out, num_recv = jax.jit(_mori_moe_impl)(
+        x, topk_idx, topk_w, w_gate, w_up, w_down
+    )
     mori_out = np.asarray(mori_out).astype(np.float32)[:num_tokens]
 
     print(
@@ -218,7 +377,14 @@ def run_moe_block(
     # -- 6. Parity check ---------------------------------------------------
     diff = np.abs(mori_out - ref)
     tol = 2e-2 + 2e-2 * np.abs(ref)
-    n_bad = int(np.sum(diff > tol))
+    n_bad = int(
+        np.sum(
+            ~np.isfinite(mori_out)
+            | ~np.isfinite(ref)
+            | ~np.isfinite(diff)
+            | (diff > tol)
+        )
+    )
     max_abs = float(diff.max())
     print(
         f"rank {rank}: max_abs_diff={max_abs:.4e} mismatched_elems={n_bad}"
@@ -230,6 +396,106 @@ def run_moe_block(
         f"(max_abs_diff={max_abs:.4e}, {n_bad} mismatched elements)"
     )
     print(f"rank {rank}: MoE output matches reference OK", flush=True)
+
+    # -- 7. Gradient parity check (backward pass) --------------------------
+    # Contract the output against a fixed random cotangent to get a scalar
+    # loss; its gradients are a plain VJP of the whole block. We differentiate
+    # wrt the input tokens, the routing weights and the expert weights, and
+    # compare the MORI EP gradients against the fully-local reference.
+    cot = jax.random.normal(
+        jax.random.PRNGKey(99 + rank), (num_tokens, hidden_dim), jnp.float32
+    )
+
+    def _loss(moe_fn, x, topk_w, w_gate, w_up, w_down):
+        out = moe_fn(x, topk_idx, topk_w, w_gate, w_up, w_down).astype(jnp.float32)
+        return jnp.sum(out * cot)
+
+    # argnums: 0=x, 1=topk_w, 2=w_gate, 3=w_up, 4=w_down (topk_idx is integer).
+    grad_argnums = (0, 1, 2, 3, 4)
+    ref_grads = jax.jit(jax.grad(partial(_loss, reference_moe), argnums=grad_argnums))(
+        x, topk_w, w_gate, w_up, w_down
+    )
+    mori_grad_fn = jax.jit(jax.grad(partial(_loss, mori_moe), argnums=grad_argnums))
+    mori_grads = mori_grad_fn(x, topk_w, w_gate, w_up, w_down)
+    # A second invocation catches stale receive counts and missing pair boundaries.
+    mori_grads_repeat = mori_grad_fn(x, topk_w, w_gate, w_up, w_down)
+
+    # ``x`` and ``topk_w`` are this rank's own tensors and this rank's loss only
+    # depends on this rank's output tokens, so their gradients match the local
+    # reference in full -- check them here, with no cross-rank communication.
+    # bf16 backward accumulates more rounding error than the forward, so the
+    # gradient check uses a looser absolute floor than the forward parity check.
+    grad_failures = []
+    for name, ref_g, mori_g, repeat_g in (
+        ("grad_x", ref_grads[0], mori_grads[0], mori_grads_repeat[0]),
+        ("grad_topk_w", ref_grads[1], mori_grads[1], mori_grads_repeat[1]),
+    ):
+        ref_g = np.asarray(ref_g).astype(np.float32)
+        mori_g = np.asarray(mori_g).astype(np.float32)
+        repeat_g = np.asarray(repeat_g).astype(np.float32)
+        g_diff = np.abs(mori_g - ref_g)
+        g_tol = 2e-1 + 3e-2 * np.abs(ref_g)
+        repeat_diff = np.abs(repeat_g - mori_g)
+        g_bad = int(
+            np.sum(
+                ~np.isfinite(ref_g)
+                | ~np.isfinite(mori_g)
+                | ~np.isfinite(repeat_g)
+                | ~np.isfinite(g_diff)
+                | (g_diff > g_tol)
+                | (repeat_diff > g_tol)
+            )
+        )
+        g_max = float(g_diff.max()) if g_diff.size else 0.0
+        print(
+            f"rank {rank}: {name:<12} max_abs_diff={g_max:.4e} "
+            f"mismatched_elems={g_bad} / {ref_g.size}",
+            flush=True,
+        )
+        if g_bad != 0:
+            grad_failures.append((name, g_max, g_bad))
+
+    assert (
+        not grad_failures
+    ), f"rank {rank}: MORI EP MoE gradients differ from reference: " + ", ".join(
+        f"{n} (max_abs_diff={m:.4e}, {b} bad)" for n, m, b in grad_failures
+    )
+
+    # Expert weights are REPLICATED, so expert e's global grad is the sum over ranks
+    # of each rank's local grad -- exactly what accumulates on e's owner in the EP path.
+    # Instead of a GPU all-reduce, we contract each expert-weight grad with a FIXED
+    # shared random vector (a random projection: tiny to move, and a faithful proxy
+    # since tensors are equal iff they agree under it). The driver sums these across
+    # ranks on the host (see ``main``) and compares the owner-rank slice there.
+    pk = jax.random.PRNGKey(12345)  # identical on every rank
+    r_inter = jax.random.normal(pk, (inter_dim,), jnp.float32)
+    r_hidden = jax.random.normal(jax.random.fold_in(pk, 1), (hidden_dim,), jnp.float32)
+
+    def _proj(grads):
+        # w_gate/w_up grads are [E, H, I]; w_down grad is [E, I, H].
+        return (
+            np.asarray(grads[2] @ r_inter),  # [E, H]
+            np.asarray(grads[3] @ r_inter),  # [E, H]
+            np.asarray(grads[4] @ r_hidden),  # [E, I]
+        )
+
+    lo = rank * num_experts_per_rank
+    hi = lo + num_experts_per_rank
+    ref_proj = _proj(ref_grads)
+    mori_proj = tuple(p[lo:hi] for p in _proj(mori_grads))
+
+    print(
+        f"rank {rank}: grad_x / grad_topk_w match reference OK "
+        f"(expert-weight grads checked on the driver)",
+        flush=True,
+    )
+    return {
+        "rank": rank,
+        "lo": lo,
+        "hi": hi,
+        "ref_proj": ref_proj,
+        "mori_proj": mori_proj,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -260,10 +526,10 @@ def _worker(rank, world_size, coordinator_port, total_gpus, moe_kwargs, result_q
         import mori
 
         mori.jax.shmem_init_attr(rank, world_size)
-        run_moe_block(rank, world_size, total_gpus=total_gpus, **moe_kwargs)
-        result_queue.put((rank, None))
+        payload = run_moe_block(rank, world_size, total_gpus=total_gpus, **moe_kwargs)
+        result_queue.put((rank, None, payload))
     except Exception:  # pylint: disable=broad-exception-caught
-        result_queue.put((rank, traceback.format_exc()))
+        result_queue.put((rank, traceback.format_exc(), None))
     finally:
         try:
             import mori
@@ -274,6 +540,8 @@ def _worker(rank, world_size, coordinator_port, total_gpus, moe_kwargs, result_q
 
 
 def main():
+    import numpy as np
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--world_size",
@@ -293,6 +561,19 @@ def main():
     parser.add_argument("--num_experts_per_token", type=int, default=4)
     parser.add_argument("--num_tokens", type=int, default=256)
     parser.add_argument(
+        "--kernel_type",
+        choices=["IntraNode", "InterNodeV1"],
+        default=os.environ.get("MORI_KERNEL_TYPE", "IntraNode"),
+        help="EP kernel. InterNodeV1 forces the single-host multi-node RDMA path.",
+    )
+    parser.add_argument(
+        "--gpu_per_node",
+        type=int,
+        default=int(os.environ.get("MORI_GPU_PER_NODE", "0")) or None,
+        help="GPUs per logical node; < world_size exercises the inter-node path "
+        "(defaults to total_gpus, i.e. one node).",
+    )
+    parser.add_argument(
         "--timeout", type=int, default=int(os.environ.get("MORI_TEST_TIMEOUT", "300"))
     )
     args = parser.parse_args()
@@ -303,6 +584,8 @@ def main():
         num_experts_per_rank=args.num_experts_per_rank,
         num_experts_per_token=args.num_experts_per_token,
         num_tokens=args.num_tokens,
+        kernel_type=args.kernel_type,
+        gpu_per_node=args.gpu_per_node,
     )
 
     ctx = multiprocessing.get_context("spawn")
@@ -326,10 +609,13 @@ def main():
         p.start()
 
     failures = []
+    payloads = []
     for _ in range(args.world_size):
-        rank, tb = result_queue.get(timeout=args.timeout)
+        rank, tb, payload = result_queue.get(timeout=args.timeout)
         if tb is not None:
             failures.append((rank, tb))
+        else:
+            payloads.append(payload)
     for p in procs:
         p.join(timeout=60)
         if p.is_alive():
@@ -341,7 +627,38 @@ def main():
         raise SystemExit(
             f"{len(failures)} rank(s) failed: " + ", ".join(str(r) for r, _ in failures)
         )
-    print("All ranks: MORI EP MoE block matches reference OK", flush=True)
+
+    # Cross-rank check of the expert-weight gradients (random projections). The
+    # global grad for expert e is the sum over ranks of each rank's local grad;
+    # MORI accumulates exactly that sum on e's owner. Sum the projections here
+    # and compare each owner's slice against its locally-computed MORI grad.
+    names = ("grad_w_gate", "grad_w_up", "grad_w_down")
+    global_ref = [sum(pl["ref_proj"][k] for pl in payloads) for k in range(3)]
+    wgrad_failures = []
+    for pl in sorted(payloads, key=lambda p: p["rank"]):
+        lo, hi = pl["lo"], pl["hi"]
+        for k, name in enumerate(names):
+            ref_s = np.asarray(global_ref[k][lo:hi], np.float32)
+            mori_s = np.asarray(pl["mori_proj"][k], np.float32)
+            rel = float(np.linalg.norm(mori_s - ref_s) / (np.linalg.norm(ref_s) + 1e-6))
+            ok = rel < 5e-2
+            print(
+                f"rank {pl['rank']}: {name:<12} rel_l2_err={rel:.4e} "
+                f"{'OK' if ok else 'FAIL'}",
+                flush=True,
+            )
+            if not ok:
+                wgrad_failures.append((pl["rank"], name, rel))
+
+    if wgrad_failures:
+        raise SystemExit(
+            "expert-weight gradient mismatch: "
+            + ", ".join(f"rank {r} {n} (rel={e:.3e})" for r, n, e in wgrad_failures)
+        )
+    print(
+        "All ranks: MORI EP MoE block forward + backward match reference OK",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

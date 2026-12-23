@@ -30,10 +30,7 @@
 namespace mori::umbp {
 
 // Non-temporal AVX2 block copy where it pays, plain memcpy otherwise.
-//
-// Exposed (rather than kept file-local to the engine) because the async
-// re-cache path also copies a whole KV block off the Get critical path and
-// wants the same cache-bypass behavior.  Honors UMBP_DRAM_NT_COPY=0.
+// UMBP_DRAM_NT_COPY=0 disables non-temporal copies.
 void HostCopyBlock(void* dst, const void* src, size_t size);
 
 // Shared by real and simulated copies; respects the existing environment knobs.
@@ -44,36 +41,12 @@ int LocalCopyThreads(size_t total_bytes, size_t copy_count);
 // so LocalCopyEngine::Submit should run them on the calling thread instead of
 // fanning them out.
 //
-// Fanning out is a latency trade: it spends other cores to finish one caller's
-// copy sooner.  That is the right trade for a thread someone is blocked on and
-// the wrong one for a background worker, which has no waiter and whose helpers
-// land on whoever does.  Measured: with the asynchronous locality install
-// fanning out too, a remote layer-wise restore at 8 ranks saw TTFL go from
-// 7,470 to 12,154 us while its own throughput barely moved -- and the whole
-// regression vanished under --no-prefetch, which is what identified the
-// installer as the thief.
-//
+// Background fan-out competes with foreground restores for helper threads.
 // Thread-local and sticky, so a worker sets it once at start-up rather than
 // around each call.
 void MarkThreadBackgroundCopies();
 
-// The both-endpoints-are-local implementation of TransferEngine.
-//
-// This is what makes the local fast path stop being a special case (Phase 6 of
-// the refactor).  Before this phase PoolClient held a raw base pointer per DRAM
-// buffer and memcpy'd through it directly, which is why the local path was
-// host-DRAM-only, why PoolClient had to name a concrete backend type to get
-// those pointers, and why a second live medium would have needed a tier branch
-// in the copy loop.  Now a local access is just a transfer whose endpoints are
-// both local, and the planner picks this engine for it.
-//
-// The fold-in is only correct if it is also free: the local fast path exists
-// because a memcpy beats an engine round trip, and whether that still holds
-// is a measurement, not an argument.  It is free here because nothing round trips —
-// Submit performs the copies synchronously on the calling thread and returns an
-// already-settled handle, so the cost over the old loop is one small plan
-// vector per key, against a multi-MiB copy.  The cross-key parallelism
-// (UMBP_DRAM_{READ,WRITE}_THREADS) stays where it was, above this engine.
+// CPU-to-CPU transfers complete synchronously and may use helper threads for large batches.
 class LocalCopyEngine final : public TransferEngine {
  public:
   const char* Name() const override { return "LocalCopyEngine"; }

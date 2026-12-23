@@ -349,9 +349,6 @@ std::vector<MetricSample> InstrumentedBackend::SampleMetrics() const {
                                at_most});
   }
 
-  // The medium's own view, appended unchanged.  The publisher stamps tier= and
-  // backend= on both halves, so a medium counter and a decorator counter are
-  // indistinguishable to a dashboard — which is the point.
   for (MetricSample& s : inner_->SampleMetrics()) out.push_back(std::move(s));
   return out;
 }

@@ -24,8 +24,8 @@
 `mori umbp state | apply` speak UMBP's words: a pool's table, a tier's pair. A tool that tunes
 several components the same way needs no word of any of them if each tells its settings in one
 shape: every setting under a flat name with its type and the values it takes, the value in force
-and the value at start; a write of several that is taken whole or not at all and can be held to
-what the writer read; and what the component itself would try next. This is that shape for one
+and the value at start, a write of several that can be held to what the writer read,
+and what the component itself would try next. This is that shape for one
 store (`mori umbp settings`):
 
     GET  /settings
@@ -36,11 +36,12 @@ store (`mori umbp settings`):
     POST /settings   Content-Type: application/json
         {"values": {name: value}, "if_revision": N, "if_boot_id": "...", "operation_id": "..."}
         200  the document after the write: every value is in force
-        400  {"error": "invalid"}   nothing changed: no such setting, not one of its values, fixed
+        400  {"error": "invalid"}   settings unchanged or restored. Versions may have advanced.
         409  {"error": "conflict"}  nothing changed: the revision or the start is another, or the
                                     operation_id was used for other values
         401, 403                    nothing changed: no management credential, or none is set up
-        415, 500                    nothing changed: not JSON; the store did not take the write
+        415                         expected JSON
+        500  {"error": "failed"}    outcome unconfirmed. Read the settings before retrying.
 
 The names are the tuning library's without their `umbp.`, which the document's `component`
 says once: `<pool>.<tag>.<weight|retain_s|admit|demote|promote>` and
@@ -57,8 +58,8 @@ the store counts, `boot_id` its start. A write is checked whole before the store
 between that check and the call another writer of the store's own socket can still get in: the
 store replaces a table without comparing versions.
 
-`advice` is autotune.tune() over the samples this process takes of the store (`sample`), one
-item a class, the class that holds most first. It is a suggestion: nothing is written for it.
+`advice` lists alternative policies from optimize.tune() in rank order. Each item contains
+all changes to apply together. Reading the document never changes the store.
 """
 
 from __future__ import annotations
@@ -73,7 +74,8 @@ from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Mapping, Sequence
 
-from . import autotune, catalog, state, writes
+from . import autotune, catalog, optimize, state, writes
+from ._optimizer_profile import _carry, append_sample, generation, in_force
 from .rules import CHAIN_FIXED, FIELD, MARK_STEP
 
 API = "settings/1"
@@ -114,9 +116,10 @@ def entries(
     The settings of a class in `protect` carry a caution.
     """
     facts = state.facts(st, chain=chain, tiers=tiers)
-    values = state.read(st, chain)[0]
+    # Include chain fields set by the operator, even though this API cannot change them.
+    values = state.read(st)[0]
     began = state.at_start(st)
-    start = state.read(began, chain)[0] if began else {}
+    start = state.read(began)[0] if began else {}
     pairs, lower = state.marks(st), len(facts["umbp.tiers"]) > 1
     out = {}
     for k in catalog.catalog(facts).knobs:
@@ -155,13 +158,18 @@ def entries(
         for tag in facts["umbp.pools"][pool]:
             warn = {"caution": CAUTION} if f"{PREFIX}{pool}.{tag}" in protect else {}
             for field in CHAIN_FIXED:
-                out[f"{pool}.{tag}.{field}"] = {
+                name = f"{pool}.{tag}.{field}"
+                if PREFIX + name not in values:
+                    continue
+                out[name] = {
                     "type": _TYPE[FIELD[field].kind],
-                    "current_value": FIELD[field].default,
+                    "current_value": values[PREFIX + name],
                     "writable": False,
                     **warn,
                     "description": "fixed: a gap in a prefix chain loses what follows it",
                 }
+                if PREFIX + name in start:
+                    out[name]["initial_value"] = start[PREFIX + name]
     return out
 
 
@@ -202,6 +210,9 @@ class Store:
              by the document's (`<pool>.<tag>`); their settings carry a caution
     page     () -> the store's metrics page as text, for the advice; None without one
     window_s, every_s   the advice is read from the samples of the last window_s, one every every_s
+    top_k    maximum number of complete alternative policies
+    facts    optimizer facts or a function of the current samples. For a daily SSD budget,
+             report bytes spent before the window and seconds left at its end.
     """
 
     def __init__(
@@ -215,17 +226,28 @@ class Store:
         every_s: float = 30.0,
         policy: str = API,
         component: str = "umbp",
+        top_k: int = 5,
+        facts: Mapping | Callable[[Sequence[Mapping]], Mapping] | None = None,
     ):
+        if not 0 < every_s < window_s < math.inf:
+            raise ValueError(
+                "settings require 0 < every_s < window_s and a finite window"
+            )
         self.client, self.chain, self.tiers = client, tuple(chain), tiers
         # (a class by the document's name, without the prefix, is the library's again)
         protect = (p if p.startswith(PREFIX) else PREFIX + p for p in protect)
         self.protect, self.page, self.policy = tuple(protect), page, policy
         self.component, self.every_s = component, every_s
+        self.top_k = top_k
+        self.facts = {} if facts is None else facts
+        self._ranking = None
         self.lock = (
             threading.Lock()
         )  # one request at a time: a write reads, checks, writes
         self.io = threading.Lock()  # one call into the store at a time
         self.operations: OrderedDict = OrderedDict()
+        self._boot = None
+        self.window_s = window_s
         self.samples: deque = deque(maxlen=max(2, int(window_s / every_s) + 1))
 
     def _state(self) -> dict:
@@ -234,6 +256,14 @@ class Store:
         if not text:
             raise RuntimeError("this store has no pool rules")
         return json.loads(text)
+
+    def _current(self) -> dict:
+        """GET and POST hold self.lock. An operation ID belongs to one store boot."""
+        st = self._state()
+        if self._boot != st.get("started_unix_s"):
+            self.operations.clear()
+            self._boot = st.get("started_unix_s")
+        return st
 
     # ------------------------------------------------------------------------------ advice
     def sample(self) -> None:
@@ -247,64 +277,72 @@ class Store:
         ):  # noqa: BLE001 - the store or its page did not answer this once
             return
         with self.lock:
-            if self.samples and self.samples[-1]["state"].get(
-                "started_unix_s"
-            ) != st.get("started_unix_s"):
-                self.samples.clear()  # the store restarted: its counters began again
-            self.samples.append({"t": time.time(), "state": st, "page": page})
+            self._ranking = None
+            append_sample(self.samples, {"t": time.time(), "state": st, "page": page})
 
     def keep_sampling(self, stop: threading.Event | None = None) -> None:
         while not (stop and stop.is_set()):
             self.sample()
             time.sleep(self.every_s)
 
-    def _advice(self, found: Mapping) -> list:
-        """What autotune.tune() reads in the samples, one item a class. An item whose values are
-        all in force, or that names a value the document does not take, is not listed.
-        """
+    def _advice(self, st: dict, found: Mapping) -> list:
+        """Rank once per sample window and set of facts. A policy is indivisible."""
+        # A failed scrape leaves a gap. Expire old rates even if the deque is not full.
+        cutoff = time.time() - self.window_s
+        while len(self.samples) > 1 and self.samples[0]["t"] < cutoff:
+            oldest = self.samples.popleft()
+            self.samples[0] = _carry((oldest, self.samples[0]))
+            self._ranking = None
+        if len(self.samples) < 2 or generation(self.samples[-1]["state"]) != generation(
+            st
+        ):
+            return []
+        samples = list(self.samples)
         try:
-            got = autotune.tune(
-                list(self.samples),
-                chain=self.chain,
-                tiers=self.tiers,
-                protect=self.protect,
-                policy=self.policy,
-            )
-        except (
-            Exception
-        ) as e:  # noqa: BLE001 - advice is optional: the settings are told without it
+            facts = dict(self.facts(samples) if callable(self.facts) else self.facts)
+            if self._ranking is None or self._ranking[0] != facts:
+                got = optimize.tune(
+                    samples,
+                    chain=self.chain,
+                    tiers=self.tiers,
+                    protect=self.protect,
+                    policy=self.policy,
+                    facts=facts,
+                    top_k=self.top_k,
+                )
+                self._ranking = facts, got["items"]
+            items = []
+            for item in self._ranking[1]:
+                changes = item["values"]
+                if any(
+                    not writes.rule_name(name) or name.rsplit(".", 1)[0] in self.protect
+                    for name in changes
+                ):
+                    continue
+                values = {n.removeprefix(PREFIX): v for n, v in changes.items()}
+                if any(
+                    n not in found
+                    or found[n].get("writable") is False
+                    or found[n].get("applicable") is False
+                    or refusal(found[n], v)
+                    for n, v in values.items()
+                ) or all(found[n]["current_value"] == v for n, v in values.items()):
+                    continue
+                why = {
+                    "text": " ".join(item["text"]),
+                    "window_s": round(samples[-1]["t"] - samples[0]["t"], 1),
+                    "classes": [c.removeprefix(PREFIX) for c in item["classes"]],
+                    "score_mb_per_s": item["score"],
+                    "projected_bytes": item["projected_bytes"],
+                }
+                items.append({"values": values, "why": why})
+            return items
+        except Exception as e:  # noqa: BLE001 - optional advice must not hide settings
             print(
                 f"mori umbp settings: no advice ({type(e).__name__}: {e})",
                 file=sys.stderr,
             )
             return []
-        by_class: dict = {}
-        for name, v in got["values"].items():
-            by_class.setdefault(name.rsplit(".", 1)[0], {})[name[len(PREFIX) :]] = v
-        items = []
-        for c, values in by_class.items():
-            known = all(
-                n in found
-                and found[n].get("writable") is not False
-                and not refusal(found[n], v)
-                for n, v in values.items()
-            )
-            if not known or all(
-                found[n]["current_value"] == v for n, v in values.items()
-            ):
-                continue
-            counts = got["why"].get("classes", {}).get(c, {})
-            why = {
-                "text": next((t for t in got["text"] if t.startswith(c + " ")), ""),
-                "window_s": round(got["why"].get("window_s", 0.0), 1),
-                **{
-                    k: round(counts[k], 4)
-                    for k in ("held_gb", "held_share", "given_gb")
-                    if isinstance(counts.get(k), (int, float))
-                },
-            }
-            items.append({"values": values, "why": why})
-        return sorted(items, key=lambda a: -a["why"].get("held_share", 0.0))
 
     # ---------------------------------------------------------------------------- document
     def _document(self, st: dict) -> dict:
@@ -315,13 +353,13 @@ class Store:
             "boot_id": str(st.get("started_unix_s")),
             "revision": state.revision(st),
             "settings": found,
-            "advice": self._advice(found),
+            "advice": self._advice(st, found),
             "operations": dict(self.operations),
         }
 
     def get(self) -> dict:
         with self.lock:
-            return self._document(self._state())
+            return self._document(self._current())
 
     def post(self, body) -> tuple:
         """(status, reply) of one write: the module's head lists them."""
@@ -344,18 +382,18 @@ class Store:
             return 400, _error("invalid", "if_revision is an integer")
         with self.lock:
             try:
-                st = self._state()
+                st = self._current()
+                boot, now = self._boot, state.revision(st)
+                if body.get("if_boot_id") not in (None, str(boot)):
+                    return 409, _error(
+                        "conflict", "the store has restarted since that boot_id"
+                    )
                 if op in self.operations:  # the same write again: carried out once
                     if self.operations[op]["values"] != values:
                         return 409, _error(
                             "conflict", f"operation_id {op!r} was used for other values"
                         )
                     return 200, {**self._document(st), "operation_id": op}
-                boot, now = str(st.get("started_unix_s")), state.revision(st)
-                if body.get("if_boot_id") not in (None, boot):
-                    return 409, _error(
-                        "conflict", "the store has restarted since that boot_id"
-                    )
                 if held is not None and held != now:
                     return 409, _error("conflict", f"the revision is {now}, not {held}")
                 found = entries(st, self.chain, self.tiers)
@@ -374,27 +412,39 @@ class Store:
                     bad += [f"{n}: {why}"] if why else []
                 if bad:
                     return 400, _error("invalid", "; ".join(bad))
+                requested = {PREFIX + n: v for n, v in values.items()}
                 try:
-                    self._write(st, {PREFIX + n: v for n, v in values.items()})
-                except ValueError as e:  # the store's own refusal, or the pair's
+                    self._write(st, requested)
+                except ValueError as e:
+                    # The native client also raises ValueError for a lost RPC response.
+                    after = self._current()
+                    if self._boot != boot or in_force(after) != in_force(st):
+                        raise RuntimeError("could not confirm rollback") from e
                     return 400, _error("invalid", str(e))
+                after = self._current()
+                actual = state.read(after)[0]
+                if self._boot != boot or any(
+                    actual.get(n) != v for n, v in requested.items()
+                ):
+                    raise RuntimeError("could not confirm settings after write")
                 if op is not None:
                     self.operations[op] = {"state": "succeeded", "values": dict(values)}
                     while len(self.operations) > OPERATIONS:
                         self.operations.popitem(last=False)
-                reply = self._document(self._state())
+                reply = self._document(after)
             except (
                 Exception
             ) as e:  # noqa: BLE001 - what went wrong inside is not the caller's
                 print(f"mori umbp settings: {type(e).__name__}: {e}", file=sys.stderr)
-                return 500, _error("failed", "the store did not take the request")
+                return 500, _error(
+                    "failed", "write unconfirmed, read current settings before retrying"
+                )
             return 200, {**reply, **({"operation_id": op} if op is not None else {})}
 
     def _write(self, st: dict, values: Mapping) -> None:
-        """All of `values` (by the library's names) or none. What can be checked is checked
-        before the store is called: a pool's table is taken whole by the store, a tier's pair
-        too, and what was written is put back if a later call is refused all the same.
-        ValueError: a refusal."""
+        """Validate all values before writing. Each pool table and tier pair is atomic.
+        On failure, try to restore every completed write, even if another restore fails.
+        """
         tables = {
             pool: writes.table_write(st, pool, vals, self.policy, self.chain)
             for pool, vals in writes.by_pool(values).items()
@@ -425,8 +475,14 @@ class Store:
                         )
                     )
             except Exception:
+                failed = None
                 for call, args in reversed(done):
-                    call(*args)
+                    try:
+                        call(*args)
+                    except Exception as e:
+                        failed = e
+                if failed is not None:
+                    raise RuntimeError("settings rollback failed") from failed
                 raise
 
 
@@ -442,6 +498,8 @@ def serve(
     it, 403 when none is set up. `open_writes`: no check here, for an address that only a
     gateway which checks reaches. Reads are open; no reply or log line holds a credential.
     """
+    if admin_key and open_writes:
+        raise ValueError("admin_key and open_writes are mutually exclusive")
 
     class Handler(BaseHTTPRequestHandler):
         def _reply(self, status: int, body: dict) -> None:

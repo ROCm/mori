@@ -121,6 +121,7 @@ def test_every_rule_field_and_watermark_is_a_setting_with_its_start():
     assert s["kv.10.admit"] == {
         "type": "boolean",
         "current_value": True,
+        "initial_value": True,
         "writable": False,
         "description": s["kv.10.admit"]["description"],
     }
@@ -130,6 +131,19 @@ def test_every_rule_field_and_watermark_is_a_setting_with_its_start():
     assert all(
         "initial_value" in e for e in s.values() if e.get("writable") is not False
     )
+
+
+def test_fixed_chain_fields_show_operator_rules():
+    fake = FakeStore()
+    fake.set_pool_rules(
+        "kv",
+        json.dumps({"default": {"admit": False}, "rules": {"10": {"demote": False}}}),
+    )
+    s = settings.Store(fake).get()["settings"]
+    for name in ("kv.10.admit", "kv.10.demote"):
+        assert s[name]["current_value"] is False and s[name]["initial_value"] is True
+        assert s[name]["writable"] is False
+    assert s["kv.20.demote"]["current_value"] is True
 
 
 def test_a_change_by_another_path_is_in_force_and_the_start_stands():
@@ -204,6 +218,36 @@ def test_a_write_is_taken_whole_or_not_at_all():
     code, reply = store.post({"values": {"kv.10.weight": 8, "state.1.weight": 4}})
     assert code == 400 and "refused" in reply["detail"]
     assert {n: e["current_value"] for n, e in store.get()["settings"].items()} == before
+
+
+def test_rollback_failure_is_unconfirmed_and_other_tables_are_restored():
+    class Client(FakeStore):
+        def set_eviction_watermarks(self, *args):
+            self.refuse = "state"  # also refuse the first rollback
+            raise ValueError("pair refused")
+
+    store = settings.Store(Client())
+    values = {"kv.10.weight": 8, "state.1.weight": 4, "watermarks.DRAM.high": 0.97}
+    status, reply = store.post({"values": values})
+    assert status == 500 and "unconfirmed" in reply["detail"]
+    s = store.get()["settings"]
+    assert s["state.1.weight"]["current_value"] == 4
+    assert s["kv.10.weight"]["current_value"] == 1
+
+
+@pytest.mark.parametrize("lost_reply", [True, False])
+def test_write_confirmation_checks_the_store(lost_reply):
+    class Client(FakeStore):
+        def set_pool_rules(self, pool, text):
+            if lost_reply:
+                super().set_pool_rules(pool, text)
+                raise ValueError("lost response")
+            # Acknowledged, but the readback still has the old value.
+
+    store = settings.Store(Client())
+    status, reply = store.post({"values": {"state.1.weight": 2}, "operation_id": "op"})
+    assert status == 500 and "unconfirmed" in reply["detail"]
+    assert store.get()["operations"] == {}
 
 
 def test_a_pair_keeps_its_order_and_drops_by_a_step():
@@ -284,6 +328,26 @@ def test_the_same_operation_is_carried_out_once():
     assert len(kept) == settings.OPERATIONS and "ctl.1@1" not in kept
 
 
+def test_an_operation_id_is_scoped_to_one_boot():
+    fake = FakeStore()
+    store = settings.Store(fake)
+    body = {
+        "operation_id": "retry",
+        "if_boot_id": "7",
+        "if_revision": 1,
+        "values": {"state.1.weight": 2},
+    }
+    assert store.post(body)[0] == 200
+    assert store.post(body)[0] == 200  # same boot, original revision
+    fake.st = FakeStore().st
+    fake.st["started_unix_s"] = 8
+    assert store.post(body)[0] == 409  # stale even before the next GET
+    assert store.get()["operations"] == {}
+    code, doc = store.post({**body, "if_boot_id": "8"})
+    assert code == 200 and doc["settings"]["state.1.weight"]["current_value"] == 2
+    assert store.post(body)[0] == 409  # same ID is now in use on boot 8
+
+
 def test_a_store_of_one_tier_says_what_has_no_effect():
     s = settings.Store(FakeStore(tiers=("DRAM",))).get()["settings"]
     assert s["state.1.demote"]["applicable"] is False and s["state.1.demote"]["reason"]
@@ -300,61 +364,167 @@ def test_a_store_that_does_not_tell_its_start_tells_no_initial_value():
     assert s["state.1.weight"]["current_value"] == 1
 
 
-def test_advice_is_what_the_tuner_reads_in_the_samples(monkeypatch):
+def test_advice_keeps_whole_policies_in_optimizer_order(monkeypatch):
     fake = FakeStore()
-    store = settings.Store(fake)
-    assert store.get()["advice"] == []  # no sample yet
-    told = {
-        "values": {
-            "umbp.state.32.admit": False,  # a change
-            "umbp.state.1.weight": 1,  # in force already
-            "umbp.state.7.admit": False,  # of a class the document does not have
-        },
-        "why": {
-            "window_s": 115.04,
-            "classes": {
-                "umbp.state.32": {
-                    "held_gb": 0.42581,
-                    "held_share": 0.4361,
-                    "given_gb": 0.0,
+    store = settings.Store(fake, protect=("umbp.kv.10",), component="cache")
+    assert store.get()["advice"] == []
+    first = {"umbp.state.32.admit": False, "umbp.state.1.weight": 2}
+    second = {"umbp.state.1.demote": False}
+    policies = [
+        first,
+        {**first, "umbp.state.7.weight": 2},  # unknown
+        {**first, "umbp.kv.10.weight": 2},  # protected
+        {**first, "umbp.kv.20.admit": False},  # fixed
+        {**first, "umbp.state.32.weight": -1},  # out of range
+        {**first, "oops.state.32.weight": 2},  # wrong namespace
+        {"umbp.state.1.weight": 1},  # no change
+        second,
+    ]
+    calls = []
+
+    def tune(samples, **options):
+        calls.append(options)
+        return {
+            "values": {},  # Keeping the current policy won. Alternatives still matter.
+            "items": [
+                {
+                    "values": v,
+                    "text": [f"policy {i}"],
+                    "classes": [n.rsplit(".", 1)[0] for n in v],
+                    "score": 10 - i,
+                    "projected_bytes": None,
                 }
-            },
-        },
-        "text": ["umbp.state.32 held 0.4 GB and gave back 0.0 GB"],
-    }
-    seen = {}
+                for i, v in enumerate(policies)
+            ],
+        }
 
-    def tune(samples, **kw):
-        seen.update(kw, n=len(samples))
-        return told
-
-    monkeypatch.setattr(settings.autotune, "tune", tune)
+    monkeypatch.setattr(settings.optimize, "tune", tune)
     store.sample()
     store.sample()
     advice = store.get()["advice"]
-    assert advice == [
-        {
-            "values": {"state.32.admit": False},
-            "why": {
-                "text": "umbp.state.32 held 0.4 GB and gave back 0.0 GB",
-                "window_s": 115.0,
-                "held_gb": 0.4258,
-                "held_share": 0.4361,
-                "given_gb": 0.0,
-            },
-        }
+    assert [item["values"] for item in advice] == [
+        {"state.32.admit": False, "state.1.weight": 2},
+        {"state.1.demote": False},
     ]
-    assert seen["n"] == 2 and seen["chain"] == ("kv",)
-    # taken, it is in force and is advised no longer
+    assert advice[0]["why"]["classes"] == ["state.32", "state.1"]
+    assert advice[0]["why"]["text"] == "policy 0"
+    assert store.get()["advice"] == advice
+    assert len(calls) == 1 and calls[0]["top_k"] == 5
+    assert calls[0]["protect"] == ("umbp.kv.10",)
+    store.sample()
+    store.get()
+    assert len(calls) == 2
     assert store.post({"values": advice[0]["values"]})[0] == 200
-    assert store.get()["advice"] == []
-    # a tuner that fails leaves the settings readable
-    monkeypatch.setattr(settings.autotune, "tune", lambda *a, **k: 1 / 0)
+    assert store.get()["advice"] == []  # the profile predates this write
+    store.sample()
+    assert len(store.samples) == 1
+    store.sample()
+    monkeypatch.setattr(settings.optimize, "tune", lambda *a, **k: 1 / 0)
     assert store.get()["advice"] == [] and store.get()["settings"]
-    # the store's counters began again: the samples of the run before are dropped
     fake.st["started_unix_s"] = 8
     store.sample()
     assert len(store.samples) == 1
+
+
+def test_advice_with_a_write_budget_requires_known_spend(monkeypatch):
+    from test_umbp_optimize import BUDGET, LEFT, PROTECTED, SPENT, TB, profile
+
+    samples = profile()
+    monkeypatch.setattr(settings.time, "time", lambda: samples[-1]["t"])
+    fake = FakeStore()
+    fake.st = samples[-1]["state"]
+    facts = {BUDGET: 5.5, LEFT: 85400}
+    store = settings.Store(fake, protect=PROTECTED, top_k=2, facts=lambda window: facts)
+    store.samples.extend(samples)
+    assert store.get()["advice"] == []
+    facts[SPENT] = 0
+    advice = store.get()["advice"]
+    assert len(advice) == 2
+    assert advice[0]["why"]["score_mb_per_s"] >= advice[1]["why"]["score_mb_per_s"]
+    for item in advice:
+        # Both classes must change for the projected daily writes to fit.
+        assert {n.rsplit(".", 1)[0] for n in item["values"]} == {"state.20", "state.30"}
+        assert item["why"]["projected_bytes"] <= facts[BUDGET] * TB
+    facts[SPENT] = 6 * TB
+    assert store.get()["advice"] == []
+
+
+@pytest.mark.parametrize("change", ["policy", "boot", "counter"])
+def test_class_lifetime_and_rate_window(monkeypatch, change):
+    from test_umbp_optimize import B, profile
+
+    fake = FakeStore()
+    store = settings.Store(fake, window_s=200, every_s=100)
+    monkeypatch.setattr(settings.time, "time", lambda: fake.st["now_unix_s"])
+    for sample in profile(times=(0, 100, 200, 300, 400, 500)):
+        fake.st = sample["state"]
+        if sample["t"] >= 400:
+            pool = fake.st["pools"]["state"]
+            if change == "boot":
+                fake.st["started_unix_s"] += 1
+            else:
+                pool["table"].update(version=1, rules={"20": {"weight": 2}})
+                if change == "counter":
+                    pool["classes"]["30"]["declared"] -= 1000
+        store.sample()
+        if sample["t"] == 300:
+            window = list(store.samples)
+            row = settings.optimize.snapshot(window)["classes"][B]
+            assert window[-1]["t"] - window[0]["t"] == 200 < row["stay"]
+            assert row["age"] == 300 and row["fixed"] is None
+    window = list(store.samples)
+    assert len(window) == 2 and window[-1]["t"] - window[0]["t"] == 100
+    row = settings.optimize.snapshot(window)["classes"][B]
+    if change == "policy":
+        assert row["age"] == 500 and row["fixed"] is None
+    else:
+        assert row["age"] == 100 and row["fixed"] == settings.optimize.YOUNG
+
+
+def test_retagged_keys_can_still_spill_when_admission_is_off(monkeypatch):
+    from test_umbp_optimize import BUDGET, PROTECTED, SPENT, TB, profile
+
+    samples = profile(a=0)
+    monkeypatch.setattr(settings.time, "time", lambda: samples[-1]["t"])
+    for s in samples:
+        pool = s["state"]["pools"]["state"]
+        pool["table"]["rules"] = {"20": {"admit": False}}
+        row = pool["classes"]["20"]
+        row["admitted"] = row["admitted_bytes"] = 0
+    fake = FakeStore()
+    fake.st = samples[-1]["state"]
+    store = settings.Store(fake, protect=PROTECTED, facts={BUDGET: 6.5, SPENT: 0})
+    store.samples.extend(samples)
+    items = store.get()["advice"]
+    assert items[0]["values"] == {"state.20.demote": False}
+    assert {"state.20.demote": False, "state.20.weight": 16} in [
+        i["values"] for i in items
+    ]
+    assert all(i["why"]["projected_bytes"] <= 6.5 * TB for i in items)
+
+
+def test_settings_window_must_fit_two_samples():
+    with pytest.raises(ValueError, match="every_s"):
+        settings.Store(None, window_s=30, every_s=30)
+
+
+def test_cached_advice_expires_when_sampling_stops(monkeypatch):
+    from test_umbp_optimize import profile
+
+    samples = profile(full=True)
+    fake = FakeStore()
+    fake.st = samples[-1]["state"]
+    store = settings.Store(fake, window_s=1200)
+    store.samples.extend(samples)
+    monkeypatch.setattr(settings.time, "time", lambda: samples[-1]["t"])
+    assert store.get()["advice"]
+    monkeypatch.setattr(settings.time, "time", lambda: samples[-1]["t"] + 1201)
+    assert store.get()["advice"] == []
+
+
+def test_auth_modes_are_mutually_exclusive():
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        settings.serve(settings.Store(FakeStore()), admin_key="key", open_writes=True)
 
 
 def _call(url, body=None, key="", kind="application/json"):

@@ -202,6 +202,20 @@ static bool RunOffset(mori::cco::ccoComm* comm, int dev, int rank, int nranks, s
     return false;
   }
 
+  // Imported alias reports its cacheability (Pinned -> false); raw external ptr is rejected.
+  bool isUncached = true;
+  if (ccoMemIsUncached(comm, sendAlias, &isUncached) != 0 || isUncached) {
+    fprintf(stderr, "[rank %d] offset 0x%zx: ccoMemIsUncached(alias) failed or returned true\n",
+            rank, offset);
+    ok = false;
+  }
+  bool rawUncached = true;
+  if (ccoMemIsUncached(comm, sendData, &rawUncached) >= 0 || !rawUncached) {
+    fprintf(stderr, "[rank %d] offset 0x%zx: ccoMemIsUncached(raw external) did not fail\n", rank,
+            offset);
+    ok = false;
+  }
+
   // 1. local alias
   std::vector<float> got(COUNT * nranks);
   HIP_CHECK(hipMemcpy(got.data(), sendAlias, bufBytes, hipMemcpyDeviceToHost));
@@ -324,6 +338,12 @@ static bool RunOffset(mori::cco::ccoComm* comm, int dev, int rank, int nranks, s
   ccoWindowDeregister(comm, sendWin);
   ccoMemFree(comm, recvAlias);
   ccoMemFree(comm, sendAlias);
+  bool afterFreeUncached = false;
+  if (ccoMemIsUncached(comm, sendAlias, &afterFreeUncached) >= 0 || afterFreeUncached) {
+    fprintf(stderr, "[rank %d] offset 0x%zx: ccoMemIsUncached(freed alias) did not fail\n", rank,
+            offset);
+    ok = false;
+  }
   ExtFree(&recvExt);
   ExtFree(&sendExt);
   printf("[rank %d] offset 0x%zx: %s\n", rank, offset, ok ? "ok" : "FAILED");

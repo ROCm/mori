@@ -332,6 +332,18 @@ which a put, a read, a move or a drop already holds when it tells the rules.
   order. The same holds for candidates
   named by a caller's local eviction hooks (`SetLocalEvictionHooks`): they
   are evicted first, in the caller's order.
+- **Watermark-triggered offload ignores weights.** A tier that offloads by
+  watermark (`offload_trigger: watermark`) moves its least recently used keys
+  down first, whatever their weights; only local eviction orders keys by idle
+  time × weight. `demote: false` and `retain_s` still keep a key from being
+  moved.
+- **The weighted order is taken over a bounded window.** A pass looks at the
+  medium's coldest keys, 64 at first, and widens the window while the weights
+  let none of them go: each may score below a key the medium did not offer.
+  It stops widening for that at 4,096 keys. From there a key in the window
+  waits for none outside it, so a key with a weight under 1 can leave before
+  a younger key of a higher weight that the window did not reach. Classes
+  with a weight above 1 are still taken from their own orders, however deep.
 - **Paged media only for weights.** Weights apply on DRAM and HBM. The file
   SSD tier frees whole segments in its own order and ignores them; `admit`,
   `demote`, `retain_s` and `promote` apply everywhere.

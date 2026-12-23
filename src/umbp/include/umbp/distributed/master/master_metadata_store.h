@@ -33,23 +33,8 @@
 // External-KV registrations and hit counts do not: they are lost until the
 // application reports those blocks again (ReportExternalKvBlocks).
 //
-// =====================================================================
-// Why one interface and not three (BlockLocations / ClientRecords /
-// ExternalKv):
-// =====================================================================
-//   - Every cross-store write touches 2 or 3 of those stores:
-//       * UnregisterClient -> registry + block index + external_kv
-//       * ExpireStaleClients -> registry + block index + external_kv
-//       * Heartbeat -> registry seq-CAS + block index events
-//       * RegisterExternalKvIfAlive -> registry alive-check + external_kv
-//       * RegisterClient re-registration -> registry read TTL + write
-//   - Splitting them would need a cross-store transaction abstraction.
-//     One interface lets the implementation choose its own atomicity
-//     primitive instead.
-//   - Hot-path reads stay easy to identify because they are grouped in
-//     the read section below; the implementation still keeps separate
-//     sub-maps internally.
-//
+// One interface lets the store coordinate client, block and external KV updates across lock
+// domains.
 // =====================================================================
 // What does NOT live behind this interface:
 // =====================================================================
@@ -60,9 +45,6 @@
 //     here, via ExpireStaleClients, which is idempotent.
 //   - Hit-index GC loop scheduling (timer + cv). Only the per-pass
 //     action is here, via GarbageCollectHits.
-//
-// lease_expiry / last_accessed_at / access_count and the per-hash hit
-// counts DO live in the store -- see hazards #4 and #7.
 //
 // =====================================================================
 // Critical design decisions / hazards:
@@ -88,16 +70,11 @@
 //      Consumers must filter on status when counting (use
 //      AliveClientCount).
 //
-//   4. lease_expiry, last_accessed_at, access_count are IN the store.
-//      RouteGet goes through LookupBlockForRouteGet, which reads the
-//      locations, sets lease_expiry, and bumps last_accessed_at /
-//      access_count in one atomic step, so an eviction pass can never
-//      see a key as unleased between the lookup and the lease.
-//      BatchLookupBlockForRouteGet does the same for a batch.
+//   4. RouteGet must update the lease and recency while looking up the
+//      locations. A separate lease request would leave an eviction window.
 //
-//   5. BatchLookupBlockForRouteGet exists so the router resolves a
-//      whole batch in one call instead of issuing N lookups in a hot
-//      loop.
+//   5. BatchLookupBlockForRouteGet fetches locations for every key in a
+//      BatchRouteGet request in one store call.
 //
 //   6. Sync vs async. Methods are synchronous; concurrency comes from
 //      the gRPC handler threads.
@@ -114,10 +91,6 @@
 //      The master gap-checks against its own last_applied_seq. The peer
 //      wire still carries last_acked_seq for the peer's own
 //      ack-on-progress logic; master_server does not forward it here.
-//
-// NodeTierKey, NodeMatch, ClientRegistration, HeartbeatResult, and
-// EvictionCandidate are defined in umbp/distributed/types.h -- they are
-// part of this store's contract.
 
 #pragma once
 
@@ -135,20 +108,10 @@
 
 namespace mori::umbp {
 
-// =====================================================================
-// IMasterMetadataStore -- the single state interface for the master.
-// =====================================================================
-//
 // All methods are thread-safe. The master's gRPC handler thread pool
 // calls into a single shared instance from many threads concurrently --
 // the implementation provides its own synchronization. Callers do not
 // add external locking around these calls.
-//
-// Every write method below is atomic in isolation. The methods that span
-// what used to be multiple stores (UnregisterClient, ApplyHeartbeat,
-// ExpireStaleClients, RegisterExternalKvIfAlive, and the hit-counting branch
-// of MatchExternalKv) are why the four stores were merged behind one
-// interface.
 //
 // InMemoryMasterMetadataStore is atomic within each lock domain, NOT globally
 // atomic across them. Two domains: meta_mutex_ (client records + external-kv +
@@ -170,37 +133,14 @@ namespace mori::umbp {
 // heals). (A same-node heartbeat reorder is unreachable: the client
 // serializes its heartbeats via hb_send_mutex_ and the RPC returns only after
 // apply.)
-//
-// The store test (test_in_memory_master_metadata_store.cpp) races a
-// reader against an in-flight full_sync/heartbeat and asserts RouteGet sees
-// old-or-new locations (never torn) and never resolves a peer for an
-// unregistered node.
 class IMasterMetadataStore {
  public:
   virtual ~IMasterMetadataStore() = default;
 
-  // ===================================================================
-  // Cross-store write operations — each call is atomic.
-  // ===================================================================
+  // Cross-store writes
 
-  // CAS-style registration. Inserts a fresh ALIVE record.
-  //   - Returns true on new registration.
-  //   - Returns true and replaces the record if an EXPIRED record for
-  //     the same node_id exists.
-  //   - Returns true and replaces the record if an ALIVE record exists
-  //     whose last_heartbeat is older than `stale_after` — handles the
-  //     "reaper hasn't run yet but the record is TTL-stale" case that
-  //     today's RegisterClient permits (see hazard #2 in header
-  //     preamble).
-  //   - Returns false if an ALIVE non-stale record already exists.
-  // `now` is supplied by the caller so tests can inject time; it is a
-  // system_clock time, see hazard #7 in header preamble. The store sets
-  // last_heartbeat and registered_at to `now`, status to ALIVE, and
-  // last_applied_seq to 0 — the caller does not (and cannot) populate
-  // those fields.
-  // In production, callers derive `stale_after` from
-  // ClientRegistryConfig::ExpiryDuration() (heartbeat_ttl ×
-  // max_missed_heartbeats); tests inject their own value.
+  // Atomically reject a live registration within stale_after of its last heartbeat or install a
+  // fresh ALIVE record. Set both timestamps to now and reset the sequence to zero on success.
   virtual bool RegisterClient(const ClientRegistration& registration,
                               std::chrono::system_clock::time_point now,
                               std::chrono::system_clock::duration stale_after) = 0;
@@ -210,7 +150,7 @@ class IMasterMetadataStore {
   // Idempotent on missing clients.
   virtual void UnregisterClient(const std::string& node_id) = 0;
 
-  // Heartbeat ingestion. Atomically:
+  // Update client metadata under the metadata lock, then apply events under the shard locks.
   //   1. Looks up the client record; returns UNKNOWN if absent, or if
   //      EXPIRED and !is_full_sync (no other state touched). The reaper
   //      already dropped an EXPIRED node's block locations, so a keepalive
@@ -230,9 +170,8 @@ class IMasterMetadataStore {
   //   4. Applies events to block locations:
   //        * is_full_sync=true → replace every location for node_id
   //          with the ADDs in events; REMOVE entries ignored.
-  //        * is_full_sync=false → ADD with existing (node,tier)
-  //          overwrites size; REMOVE for unknown (key,node,tier) is
-  //          a silent no-op.
+  //        * For a delta, duplicate ADDs keep the original size for each (key, node, tier,
+  //          logical_tier). Ignore REMOVE for missing locations.
   // Returns APPLIED with acked_seq = seq on success.
   //
   // The `events` vector is bounded only by what the peer chooses to
@@ -245,13 +184,8 @@ class IMasterMetadataStore {
       const std::map<TierType, TierCapacity>& caps, const std::vector<KvEvent>& events,
       bool is_full_sync, const std::map<std::string, LogicalTierCapacity>& logical_caps = {}) = 0;
 
-  // Reaper pass. Atomically:
-  //   - Flips status ALIVE → EXPIRED for every record with
-  //     last_heartbeat < cutoff. EXPIRED records are KEPT in the store,
-  //     not erased — see hazard #3 in header preamble.
-  //   - Drops every block location belonging to those clients.
-  //   - Drops every external-kv entry belonging to those clients.
-  // Returns the affected node_ids for logging.
+  // Mark stale ALIVE clients EXPIRED and remove their external KV entries under the metadata lock.
+  // Then clear their block locations per shard and return the affected node IDs.
   virtual std::vector<std::string> ExpireStaleClients(
       std::chrono::system_clock::time_point cutoff) = 0;
 
@@ -287,11 +221,7 @@ class IMasterMetadataStore {
   virtual void UnregisterExternalKvByNode(const std::string& node_id) = 0;
 
   // Drop every per-hash hit-count entry whose last_seen < cutoff.
-  // Returns the number of entries dropped. Replaces
-  // ExternalKvHitIndex::GarbageCollect; the cutoff is a system_clock
-  // time_point (not a uint64_t ns) because last_seen now crosses the
-  // store boundary — hazard #7. Called by the master's hit-index GC
-  // loop on each tick with cutoff = system_clock::now() - max_age.
+  // Return the number of entries dropped.
   virtual std::size_t GarbageCollectHits(std::chrono::system_clock::time_point cutoff) = 0;
 
   // ===================================================================
@@ -300,23 +230,12 @@ class IMasterMetadataStore {
 
   // --- Block locations ---
 
-  // Plain location lookup. Returns every location for `key` without
-  // granting a lease or recording an access. Pure read — no side
-  // effects on lease_expiry, last_accessed_at, or access_count.
+  // LookupBlock leaves leases and eviction order unchanged.
   virtual std::vector<Location> LookupBlock(const std::string& key) const = 0;
 
   // RouteGet primitive. Atomically reads every location for `key`,
-  // filters out locations whose node_id is in `exclude_nodes`,
-  // and — only if at least one location survives the filter — sets
-  // lease_expiry to now + lease_duration and bumps last_accessed_at
-  // to now / access_count by 1. Returns the filtered locations, or
-  // empty if the key has no locations or all were excluded.
-  // Filtering inside the store (not post-hoc in the caller) is
-  // required so that fully-excluded keys do not receive a lease or
-  // an access bump — granting those would perturb LRU ordering and
-  // extend eviction protection for keys the caller explicitly chose
-  // to skip. Splitting this into separate Lookup / GrantLease /
-  // RecordAccess methods would not be atomic — see hazard #4.
+  // filters out `exclude_nodes` and, for a nonempty result, grants a lease
+  // and records one access (hazard #4).
   virtual std::vector<Location> LookupBlockForRouteGet(
       const std::string& key, const std::unordered_set<std::string>& exclude_nodes,
       std::chrono::system_clock::time_point now,
@@ -333,9 +252,8 @@ class IMasterMetadataStore {
       std::chrono::system_clock::time_point now,
       std::chrono::system_clock::duration lease_duration) = 0;
 
-  // Records an access (last_accessed_at = now, access_count + 1) for every key
-  // that still exists: reads a peer served locally (heartbeat local_reads),
-  // which RouteGet never sees.  No lease.
+  // Heartbeats report local reads that bypass RouteGet. Refresh recency for
+  // these keys without granting a lease.
   virtual void RecordLocalReads(const std::vector<std::string>& keys,
                                 std::chrono::system_clock::time_point now) = 0;
 
@@ -345,31 +263,14 @@ class IMasterMetadataStore {
   // ordering.
   virtual std::vector<bool> BatchExistsBlock(const std::vector<std::string>& keys) const = 0;
 
-  // Policy-neutral eviction-candidate enumeration. For each (node, tier)
-  // in `buckets`, returns the eviction-eligible rows (lease_expiry <= now
-  // filtered out), in the order requested by `order`, capped at
-  // `max_per_bucket` rows per bucket (0 means no cap). Result map is keyed
-  // by the same NodeTierKeys as the input; absent buckets had no eligible
-  // candidates.
+  // Skip keys with active leases (lease_expiry > now). Order each nonempty bucket as requested and
+  // return at most max_per_bucket rows per bucket (0 means unlimited).
   //
-  // This call does NOT make the eviction decision: it neither sees the
-  // byte budget nor trims to it. The caller (EvictionManager) hands the
-  // returned candidates to a MasterEvictStrategy, which owns victim
-  // selection. `order` and `max_per_bucket` are purely a performance
-  // affordance — they let the store return only the cheapest rows
-  // instead of every candidate; the eviction policy lives in the
-  // strategy, not here.
-  //
+  // The strategy applies the byte budget after enumeration.
   // No EraseBlock on this interface — peers ship REMOVEs on their
   // next heartbeat after EvictKey executes, so the only mutation
   // channels for block locations are ApplyHeartbeat /
   // UnregisterClient / ExpireStaleClients.
-  //
-  // How `order` is honored is an implementation detail: the in-memory
-  // store does a full entries_ scan + partial_sort per tick (an
-  // eviction tick is seconds, not a hot path). The contract is only
-  // "return eligible candidates in the requested order, capped," not
-  // the index mechanism.
   virtual std::map<NodeTierKey, std::vector<EvictionCandidate>> EnumerateEvictionCandidates(
       const std::vector<NodeTierKey>& buckets, EvictionOrder order, size_t max_per_bucket,
       std::chrono::system_clock::time_point now) const = 0;

@@ -27,7 +27,8 @@ The cco device bitcode (libmori_cco_device.bc): locate it, or build it.
 
 The bitcode holds the ``extern "C"`` cco GDA/LSA/SDMA device wrappers
 (``cco_gda_put`` / ``cco_lsa_ptr`` / ``cco_devcomm_rank`` / ...) built from
-``src/cco/device/cco_device_wrapper.cpp``.
+``src/cco/device/cco_device_wrapper.cpp``, and the fusion hooks (``cco_fusion_*``,
+``cco_fusion_hooks.hpp``) it includes.
 
 One bitcode per GPU arch serves every NIC and both code object versions. What
 used to be a build flag is a parameter left in the IR: two external constants
@@ -64,6 +65,11 @@ The NIC parameter module is the one this machine's host side will use, or
 
 This file imports nothing of mori but mori.jit, so a checkout can load it by path
 before the extension is built (setup.py and tools/build_cco_bitcode.sh do).
+
+:func:`build_hooks_bitcode` compiles a modified copy of the fusion hooks
+(``src/cco/device/cco_fusion_hooks.hpp``) into a bitcode of its own, with every
+hook's name prefixed, for kernels that link it next to this one
+(``mori.cco.device.fusion.compile_hooks``).
 """
 
 import argparse
@@ -179,11 +185,14 @@ def _compile_flags(arch: str) -> "list[str]":
 
 
 def _key_sources(mori_root: Path) -> "list[Path]":
-    """The mori sources the wrapper may include. The build checks this is all of them."""
+    """The mori sources the wrapper may include. The build checks this is all of them.
+
+    The wrapper's whole directory: the wrapper, the fusion hooks and the header they
+    share (cco_device_common.hpp)."""
     include = mori_root / "include" / "mori"
     top_level = sorted(p for p in include.glob("*.h*") if p.is_file())
     return [
-        mori_root / _WRAPPER,
+        (mori_root / _WRAPPER).parent,
         include / "cco",
         include / "core",
         include / "utils" / "spin_diag.hpp",
@@ -220,14 +229,26 @@ def _build_key(mori_root: Path, arch: str) -> str:
     return h.hexdigest()[:12]
 
 
-def _check_key_covers(mori_root: Path, include_trace: str) -> None:
+def _check_key_covers(
+    mori_root: Path,
+    include_trace: str,
+    *,
+    source: "Path | None" = None,
+    hashed=(),
+) -> None:
     """Fail if the compile read a mori file that the build key does not hash.
 
     *include_trace* is the compiler's -H output. Without this a new #include
     outside _key_sources would leave stale bitcode in place after an edit.
+
+    For a fusion hooks *source* (build_hooks_bitcode), what its key hashes
+    besides _key_files() is *hashed*, and the files under the source's directory,
+    at any depth, are checked as well.
     """
     own = [(mori_root / d).resolve() for d in ("include", "src", "3rdparty")]
-    hashed = {f.resolve() for f in _key_files(mori_root)}
+    if source is not None:
+        own.append(source.parent.resolve())
+    covered = {f.resolve() for f in (*_key_files(mori_root), *hashed)}
     for line in include_trace.splitlines():
         match = re.match(r"^\.+ (\S.*)$", line)
         if match is None:
@@ -235,11 +256,19 @@ def _check_key_covers(mori_root: Path, include_trace: str) -> None:
         path = Path(match.group(1)).resolve()
         if not any(tree in path.parents for tree in own):
             continue  # a system or HIP header
-        if path not in hashed:
+        if path in covered:
+            continue
+        if source is None:
             raise RuntimeError(
                 f"{path} is included by {_WRAPPER} but is not in the bitcode's build "
                 "key: add it to _key_sources() or _KEY_SUFFIXES"
             )
+        raise RuntimeError(
+            f"{path} is included by {source} but is not in its bitcode's key, so an "
+            "edit to it would leave a stale bitcode in place. The key hashes the "
+            "source, the headers beside it and the installed sources: include only "
+            "those, and keep the source in a directory of its own"
+        )
 
 
 def build_dir(root: Path, arch: str, mori_root: Path) -> Path:
@@ -535,6 +564,137 @@ def find_cco_bitcode(cov: "int | None" = None, *, arch: "str | None" = None) -> 
 def get_bitcode_path(cov: "int | None" = None) -> str:
     """Alias for :func:`find_cco_bitcode`."""
     return find_cco_bitcode(cov)
+
+
+def fusion_hooks_source() -> Path:
+    """The installed fusion hooks' source, the one in libmori_cco_device.bc."""
+    from mori.jit.config import get_mori_source_root
+
+    mori_root = get_mori_source_root()
+    if mori_root is None:
+        raise FileNotFoundError("no mori source tree or _jit-sources to read")
+    return (mori_root / _WRAPPER).parent / "cco_fusion_hooks.hpp"
+
+
+def _check_hooks_ir(ir_text: str, source: Path, prefix: str, symbols) -> None:
+    """Fail unless the hooks build defines every renamed symbol and nothing else
+    with external linkage."""
+    defined = set(re.findall(r'^define\b[^@\n]*@"?([\w.$]+)"?\(', ir_text, re.M))
+    missing = [s for s in symbols if prefix + s not in defined]
+    if missing:
+        raise RuntimeError(f"{source}: the build defines no {', '.join(missing)}")
+    external = re.findall(
+        r"^define\s+(?!(?:[\w]+\s+)*(?:internal|private|linkonce_odr|linkonce|"
+        r'weak_odr|weak|available_externally)\b)[^@\n]*@"?([\w.$]+)"?\(',
+        ir_text,
+        re.M,
+    )
+    stray = sorted(n for n in external if not n.startswith(prefix))
+    if stray:
+        raise RuntimeError(
+            f"{source} defines {', '.join(stray)} with external linkage. Only "
+            "the cco_fusion_* hooks are renamed, so the name would collide "
+            "with the device bitcode's: make it static or put it in an "
+            "anonymous namespace."
+        )
+
+
+def build_hooks_bitcode(
+    source,
+    *,
+    prefix: str,
+    symbols,
+    cov: "int | None" = None,
+    arch: "str | None" = None,
+    text: "str | None" = None,
+) -> str:
+    """Compile a fusion hooks source alone, every name in ``symbols`` prefixed.
+
+    ``source`` is a copy of ``cco_fusion_hooks.hpp``, changed or not, and *text*
+    its content (default: the file's, read now): ``compile_hooks`` passes what it
+    read, so a later edit to the file does not change what it builds. The text
+    is compiled for *arch* (default: this machine's GPU) with the flags of the
+    device bitcode, and its ``#include "cco_device_common.hpp"`` finds a header
+    beside the source first, then the installed one. ``symbols`` (the hooks and
+    the ABI marker) are renamed by the preprocessor, ``-D<name>=<prefix><name>``,
+    so the source needs no change. Any other function it defines with external
+    linkage would collide with the device bitcode's, so the build refuses one.
+
+    Like the device bitcode, one build serves both code object versions (*cov* is
+    accepted for older callers and ignored). It reads no NIC parameter: a hook
+    that called a GDA wrapper would fail to link. Cached in the JIT cache by the
+    text, the headers beside the source and the installed sources; the build
+    refuses to include any other file under the source's directory or mori's
+    sources, which the cache would not see change. Raises on a compile error,
+    with the compiler's output.
+    """
+    from mori.jit.config import detect_gpu_arch, get_mori_source_root
+    from mori.jit.core import FileBaton, _atomic_output
+
+    source = Path(source).resolve()
+    if text is None:
+        text = source.read_text()
+    if not prefix.isidentifier():
+        raise ValueError(f"the prefix {prefix!r} is not an identifier")
+    mori_root = get_mori_source_root()
+    if mori_root is None or not (mori_root / _WRAPPER).is_file():
+        raise FileNotFoundError(f"mori sources not found (need {_WRAPPER})")
+    if arch is None:
+        arch = detect_gpu_arch(os.environ.get("ROCM_PATH", "/opt/rocm"))
+    siblings = sorted(
+        p for p in source.parent.iterdir() if p.suffix in (".hpp", ".h") and p != source
+    )
+    symbols = sorted(set(symbols))
+    flags = [*_compile_flags(arch), *(f"-D{s}={prefix}{s}" for s in symbols)]
+    h = hashlib.sha256()
+    h.update(source.name.encode() + b"\0" + text.encode())
+    for f in (*siblings, *_key_files(mori_root)):
+        h.update(f.name.encode() + b"\0" + f.read_bytes())
+    h.update(Path(__file__).read_bytes())
+    h.update("|".join(flags).encode())
+    out_dir = _jit_root() / arch / f"hooks-{prefix}{h.hexdigest()[:12]}"
+    bc_path = out_dir / "hooks.bc"
+    if bc_path.is_file():
+        return str(bc_path)
+    hipcc, opt = _toolchain()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with FileBaton(out_dir / ".hooks.bc.flock"):
+        if bc_path.is_file():
+            return str(bc_path)  # another process built it while this one waited
+        with tempfile.TemporaryDirectory(prefix="mori_cco_hooks_") as tmp:
+            tu, raw_bc, raw_ll, out_ll = (
+                Path(tmp) / n for n in ("tu.cpp", "raw.bc", "raw.ll", "out.ll")
+            )
+            # The text, in a directory of its own, is what compiles; -iquote
+            # keeps the source's own directory first for its quoted includes,
+            # and the installed device directory supplies the headers it does
+            # not have.
+            snapshot = Path(tmp) / "source" / source.name
+            snapshot.parent.mkdir()
+            snapshot.write_text(text)
+            tu.write_text(f'#include "{snapshot}"\n')
+            cmd = [hipcc, *flags, "-H", "-iquote", str(source.parent)]
+            for d in (
+                mori_root,
+                mori_root / "include",
+                mori_root / "src",
+                (mori_root / _WRAPPER).parent,
+            ):
+                cmd += ["-I", str(d)]
+            trace = _run([*cmd, str(tu), "-o", str(raw_bc)])
+            # The key hashes the text (the snapshot), the headers beside the
+            # source and the installed sources; anything else it includes from
+            # the source's directory or mori's would go stale unseen.
+            _check_key_covers(
+                mori_root, trace, source=source, hashed=(snapshot, source, *siblings)
+            )
+            _run([opt, "-S", str(raw_bc), "-o", str(raw_ll)])
+            ir_text = _strip_fixed_parameters(raw_ll.read_text())
+            _check_hooks_ir(ir_text, source, prefix, symbols)
+            out_ll.write_text(ir_text)
+            with _atomic_output(bc_path) as tmp_bc:
+                _run([opt, str(out_ll), "-o", str(tmp_bc)])
+    return str(bc_path)
 
 
 def main(argv: "list[str] | None" = None) -> int:

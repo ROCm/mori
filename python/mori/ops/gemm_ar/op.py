@@ -157,8 +157,8 @@ def padded_m(m: int, world_size: int, block_m: int = DEFAULT_BLOCK_M) -> int:
 def counter_chunks(m_pad: int, world_size: int, block_m: int = DEFAULT_BLOCK_M) -> int:
     """The largest chunk count that divides the row bands per destination.
 
-    Chunks must divide evenly or the completion counter's modulo test never
-    fires and the push is never issued. At small M there are fewer bands than
+    Chunks must divide evenly or the completion counter's test never fires
+    and the push is never issued. At small M there are fewer bands than
     ``MAX_CHUNKS``, so take the largest divisor rather than failing: a fixed 8
     has nothing to divide at ``m_pad = 4096`` (4 bands).
 
@@ -350,6 +350,37 @@ def _option_constraint(
     return None
 
 
+def _pipe_constraint(
+    pipe_groups: int,
+    world_size: int,
+    quant: str,
+    scatter_dtype: str,
+    gather_dtype: str,
+) -> str | None:
+    """Why the op cannot run ``pipe_groups``, or None (always None when it is 0)."""
+    if not pipe_groups:
+        return None
+    if not isinstance(pipe_groups, int) or not 2 <= pipe_groups <= 4:
+        # One group is not a pipe: its reduce waits for the whole scatter, as the
+        # default schedule's does, while it still pays for the pipe's in-order
+        # posts and remote signals.
+        return (
+            f"pipe_groups must be 0 (off) or 2-4, got {pipe_groups!r} "
+            "(one group pipelines nothing)"
+        )
+    if quant == BF16_QUANT:
+        return (
+            "pipe_groups needs an fp8 quantisation: the BF16 GEMM has no pipe epilogue"
+        )
+    if scatter_dtype != "bf16" or gather_dtype != "bf16":
+        return "pipe_groups is for BF16 on both wire legs"
+    if world_size > 4:
+        # Its counters live in the gather's band counters: 4 group tickets and one
+        # posted-chunk count per destination.
+        return f"pipe_groups is for world_size <= 4, got {world_size}"
+    return None
+
+
 def _gemm_constraints(
     n: int, k: int, block_n: int, quant: str = "blockscale"
 ) -> str | None:
@@ -437,6 +468,7 @@ def supports(
     quant: str = "blockscale",
     scatter_dtype: str = "bf16",
     schedule: str = "default",
+    pipe_groups: int = 0,
 ) -> bool:
     """Whether this shape is *expressible*, which is not whether it is faster.
 
@@ -464,6 +496,8 @@ def supports(
     ):
         return False
     if m <= 0 or _gemm_constraints(n, k, block_n, quant) is not None:
+        return False
+    if _pipe_constraint(pipe_groups, world_size, quant, scatter_dtype, gather_dtype):
         return False
     try:
         planner = _Schedule(
@@ -648,6 +682,16 @@ class GemmAllReduceOp:
 
     The window cannot grow once allocated, so size ``m_max`` for the largest M
     the deployment will see, not for the first one it does.
+
+    ``pipe_groups`` (off by default; 2-4, BF16 on both wire legs, world_size <= 4)
+    pipelines the reduce and the gather behind the scatter. The GEMM posts every
+    destination's chunks in order and signals each of ``pipe_groups`` groups; one
+    kernel then reduces each group as it lands and posts its gather on the scatter's
+    own queue, with no drain kernel and no barrier between the legs. An M whose plan
+    cannot pipeline (relaxed rows, chunk bands that do not divide, or a chunk count
+    with no divisor from 2 to ``pipe_groups``, such as 3, 5 or 7 chunks at 2 groups)
+    keeps the default schedule. Measured on DeepSeek-V4.1-Flash ``wo_b`` at TP4: see
+    the README's "Pipelined reduce and gather".
     """
 
     #: Which of ``build_sdma_phases``' sequences this op runs: the split one is
@@ -674,6 +718,7 @@ class GemmAllReduceOp:
         max_shapes: int | None = None,
         scatter_dtype: str = "bf16",
         schedule: str = "default",
+        pipe_groups: int = 0,
     ):
         # Cleanup state before anything can raise. The rollback below calls
         # close(), which clears these; initialising them after the try block
@@ -700,6 +745,11 @@ class GemmAllReduceOp:
                 f"m_max and sdma_queues must both be >= 1; got m_max={m_max} "
                 f"sdma_queues={sdma_queues}"
             )
+        why = _pipe_constraint(
+            pipe_groups, comm.nranks, quant, scatter_dtype, gather_dtype
+        )
+        if why is not None:
+            raise ValueError(why)
         if comm.nranks < 1:
             raise ValueError("world_size must be positive")
         self._schedule = _Schedule(
@@ -743,10 +793,12 @@ class GemmAllReduceOp:
         #: dequantise, and it does not read the landed fp8 back out of HBM.
         #: Measured 957us against SDMA's 1019 on the fused layer.
         self.gather_transport = gather_transport
+        #: Groups of scatter chunks the pipelined reduce and gather work in; 0 = off.
+        self.pipe_groups = pipe_groups
         self.max_shapes = max_shapes
         self.m_max = padded_m(m_max, self.world_size, block_m)
-        #: Which counter set each M uses, assigned in first-seen order. The sets
-        #: are disjoint, so two M values never elect on each other's residue.
+        #: Which counter set each M uses, assigned in first-seen order
+        #: (ArConfig.counter_shape_slots).
         self._shape_slot: dict[_RowPlan, int] = {}
 
         self.window_bytes = self._make_cfg(self.m_max).window_bytes
@@ -792,6 +844,7 @@ class GemmAllReduceOp:
         quant: str = "blockscale",
         scatter_dtype: str = "bf16",
         schedule: str = "default",
+        pipe_groups: int = 0,
     ) -> int:
         """Window bytes, using the same scheduling/capacity rules as the op.
 
@@ -802,6 +855,12 @@ class GemmAllReduceOp:
             raise ValueError(f"unknown quant={quant!r}")
         if schedule != "default" and k is None:
             raise ValueError("k is required for a non-default schedule")
+        # pipe_groups uses counters the window already has: checked, not sized.
+        why = _pipe_constraint(
+            pipe_groups, world_size, quant, scatter_dtype, gather_dtype
+        )
+        if why is not None:
+            raise ValueError(why)
         block_m = _default_block_m(quant) if block_m is None else block_m
         why = _tile_constraints(block_m, DEFAULT_BLOCK_N) or _quant_tile_constraint(
             quant, block_m
@@ -935,8 +994,14 @@ class GemmAllReduceOp:
                 swap_ab=True,
                 permlane=True,
                 lane_transpose=True,
+                pipe_groups=self._pipe_groups_for(cfg, row_plan),
             )
-        parts = build_sdma_phases(cfg, self.rank, queues=self.sdma_queues)
+        parts = build_sdma_phases(
+            cfg,
+            self.rank,
+            queues=self.sdma_queues,
+            pipe_groups=self._pipe_groups_for(cfg, row_plan),
+        )
         # fused_order rather than a literal list: the fp8 wire inserts a
         # quantise and a dequantise around the gather, and a hardcoded
         # drain/reduce/gather would skip them and reduce into zeros.
@@ -956,6 +1021,24 @@ class GemmAllReduceOp:
         )
         self._cache[row_plan] = hit
         return hit
+
+    def _pipe_groups_for(self, cfg: ArConfig, row_plan: _RowPlan) -> int:
+        """The signal groups this M's plan runs: the largest g <= ``pipe_groups``
+        that divides its chunks, or 0 where the plan cannot pipeline (relaxed rows,
+        chunk bands that do not divide, the BF16 GEMM, or a g of 1), which keeps the
+        default schedule."""
+        if not self.pipe_groups or self.quant == BF16_QUANT or row_plan.relaxed_rows:
+            return 0
+        bands = row_plan.m_pad // self.world_size // self.block_m
+        if row_plan.chunk_bands and bands % row_plan.chunk_bands:
+            return 0
+        chunks = cfg.counter_chunks
+        groups = max(
+            g for g in range(1, min(self.pipe_groups, chunks) + 1) if chunks % g == 0
+        )
+        # One group pipelines nothing (an odd chunk count at 2 groups; 1, 5 or 7
+        # chunks at any): such an M keeps the default schedule, and its drain.
+        return groups if groups > 1 else 0
 
     def _output_view(self, cfg: ArConfig, m: int) -> torch.Tensor:
         """What :meth:`__call__` returns: the whole all-reduced ``[m, n]``."""
@@ -1115,8 +1198,8 @@ class GemmAllReduceOp:
 
     def __call__(
         self,
-        a_fp8: torch.Tensor,
-        b_preshuffled: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
         a_scale: torch.Tensor | None = None,
         b_scale: torch.Tensor | None = None,
         *,
@@ -1124,8 +1207,8 @@ class GemmAllReduceOp:
     ) -> torch.Tensor:
         """One fused GEMM + all-reduce; returns a view of the window's output.
 
-        ``a_fp8`` is ``[M, K]`` with ``M`` a multiple of ``world_size *
-        block_m`` (see :meth:`padded_m`), ``b_preshuffled`` is ``[N, K]``
+        ``a`` is ``[M, K]`` with ``M`` a multiple of ``world_size *
+        block_m`` (see :meth:`padded_m`), ``b`` is ``[N, K]``
         through :func:`preshuffle_b`.
 
         The scales follow ``quant``:
@@ -1151,7 +1234,7 @@ class GemmAllReduceOp:
             flat.
 
         ``bf16``
-            ``a_fp8`` is BF16 ``[M, K]`` and ``b_preshuffled`` the BF16 weight
+            ``a`` is BF16 ``[M, K]`` and ``b`` the BF16 weight
             as the checkpoint stores it, ``[N, K]`` row major -- *not* through
             :func:`preshuffle_b`. No scales; pass None.
 
@@ -1164,11 +1247,11 @@ class GemmAllReduceOp:
         window, the kernel cache and the padding buffer are all shared, and the
         phases run on the current stream.
         """
-        m = a_fp8.shape[0]
+        m = a.shape[0]
         self._row_plan(m, logical_m)
-        self._check_operands(a_fp8, b_preshuffled, a_scale, b_scale, m)
+        self._check_operands(a, b, a_scale, b_scale, m)
         if self.quant == BF16_QUANT:
-            return self._call_bf16(a_fp8, b_preshuffled, m, logical_m)
+            return self._call_bf16(a, b, m, logical_m)
         if self.quant == "mxfp8_raw":
             a_scale = _flatten_mxfp8_raw_scale(
                 "a_scale", a_scale, m, self.k // MXFP8_BLOCK
@@ -1183,8 +1266,8 @@ class GemmAllReduceOp:
         plan = self._compiled(m, logical_m)
         stream = fx.Stream(torch.cuda.current_stream())
         plan.gemm(
-            a_fp8.contiguous().view(torch.int8).view(-1),
-            b_preshuffled.contiguous().view(torch.int8).view(-1),
+            a.contiguous().view(torch.int8).view(-1),
+            b.contiguous().view(torch.int8).view(-1),
             plan.input.view(-1),
             a_scale,
             b_scale.reshape(-1),
@@ -1221,10 +1304,10 @@ class GemmAllReduceOp:
             phase(self.dev_comm.ptr, self.win.handle, stream=stream)
         return plan.output
 
-    def _check_operands(self, a_fp8, b_preshuffled, a_scale, b_scale, m: int) -> None:
+    def _check_operands(self, a, b, a_scale, b_scale, m: int) -> None:
         """Reject what the launch boundary would otherwise reinterpret as bytes.
 
-        ``a_fp8``/``b_preshuffled`` go in as ``int8``, so a bf16 tensor of the
+        ``a``/``b`` go in as ``int8``, so a bf16 tensor of the
         right shape reaches the kernel and comes back finite and wrong. These
         are all metadata checks -- no device work, nothing that shows in a
         profile.
@@ -1235,8 +1318,8 @@ class GemmAllReduceOp:
             # Reinterpreted as int16 at the launch, so anything but bf16 of the
             # right shape would run and return finite nonsense.
             for name, t, shape in (
-                ("a", a_fp8, (m, self.k)),
-                ("b", b_preshuffled, (self.n, self.k)),
+                ("a", a, (m, self.k)),
+                ("b", b, (self.n, self.k)),
             ):
                 if t.dim() != 2 or tuple(t.shape) != shape:
                     raise ValueError(f"{name} must be {shape}, got {tuple(t.shape)}")
@@ -1251,8 +1334,8 @@ class GemmAllReduceOp:
             return
         kb = self.k // SCALE_BLOCK_K
         for name, t, shape in (
-            ("a_fp8", a_fp8, (m, self.k)),
-            ("b_preshuffled", b_preshuffled, (self.n, self.k)),
+            ("a", a, (m, self.k)),
+            ("b", b, (self.n, self.k)),
         ):
             if t.dim() != 2 or tuple(t.shape) != shape:
                 raise ValueError(f"{name} must be {shape}, got {tuple(t.shape)}")
@@ -1385,8 +1468,8 @@ class GemmReduceScatterOp(GemmAllReduceOp):
 
     def __call__(
         self,
-        a_fp8: torch.Tensor,
-        b_preshuffled: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
         a_scale: torch.Tensor | None = None,
         b_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -1402,7 +1485,7 @@ class GemmReduceScatterOp(GemmAllReduceOp):
         padding decides where the bands split -- a caller whose own split is over
         the unpadded token count has to pad to this granule before it shards.
         """
-        return super().__call__(a_fp8, b_preshuffled, a_scale, b_scale)
+        return super().__call__(a, b, a_scale, b_scale)
 
     def _row_plan(self, m: int, logical_m: int | None = None) -> _RowPlan:
         # The inherited message points at ``logical_m``, which this op's

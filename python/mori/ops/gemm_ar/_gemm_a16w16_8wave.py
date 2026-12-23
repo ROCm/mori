@@ -421,7 +421,11 @@ class AgStoreC:
                 C, max_size=False, num_records_bytes=c_nbytes
             )
             self.c_div = fx.logical_divide(gC, fx.make_layout(1, 1))
-            if out_dtype == "bf16":
+            if out_dtype == "bf16" and n_tiles_b == 1:
+                # One N tile: a lane's four bf16 are 8 bytes (_store_bf16).
+                self.out_atom = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), fx.BFloat16)
+                self.reg_out = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.BFloat16)
+            elif out_dtype == "bf16":
                 self.out_atom = fx.make_copy_atom(
                     fx.rocdl.BufferCopy128b(), fx.BFloat16
                 )
@@ -479,13 +483,30 @@ class AgStoreC:
         rows between the two N-tiles so a lane ends up with 16 bytes covering 8
         columns, and lane group ``g`` lands on columns ``(g%2)*16 + (g//2)*8``.
         The four groups together cover 32 columns contiguously.
+
+        With one N tile (``BLOCK_N == 128``) there is nothing to pair with: a
+        lane stores its four columns, at ``4 * (l / 16)`` of the tile as the fp32
+        store has them, as one 8-byte access.
         """
-        assert self.n_tiles_b == 2, (
-            "the permlane mapping pairs exactly two N-tiles (BLOCK_N == 256); "
-            f"got n_tiles_b={self.n_tiles_b}"
+        assert self.n_tiles_b in (1, 2), (
+            "the bf16 store takes one N tile (BLOCK_N == 128) or pairs two "
+            f"(BLOCK_N == 256); got n_tiles_b={self.n_tiles_b}"
         )
         lane = self.lane_id
         grp = lane // 16
+        if const_expr(self.n_tiles_b == 1):
+            for ti in range_constexpr(self.n_tiles_a):
+                row = base_row + ti * 16 + lane % 16
+                vec_f32 = Vec(c_frag[self.c_idx_fn(ti, 0)])
+                out4 = Vec.from_elements(
+                    [vec_f32[k].to(fx.BFloat16) for k in range_constexpr(4)],
+                    fx.BFloat16,
+                )
+                col = base_col + grp * 4
+                oob = fx.Int32(self.c_rows * self.c_cols)
+                idx = arith.select(col + 3 < self.c_cols, row * self.c_cols + col, oob)
+                self._emit(out4, idx)
+            return
         for ti in range_constexpr(self.n_tiles_a):
             row = base_row + ti * 16 + lane % 16
             dwords = []
@@ -505,7 +526,7 @@ class AgStoreC:
             self._emit(out8, idx)
 
 
-def tile_constants(BLOCK_M, BLOCK_N, out_dtype="bf16"):
+def tile_constants(BLOCK_M, BLOCK_N, out_dtype="bf16", *, narrow_bf16_store=False):
     """The derived tile geometry, shared by every caller of this GEMM.
 
     Every formula here is unchanged from ``_gemm_a8w8_8wave.py`` including
@@ -525,6 +546,11 @@ def tile_constants(BLOCK_M, BLOCK_N, out_dtype="bf16"):
     pairing two N-tiles through ``permlane16_swap``, so it needs
     ``n_tiles_b == 2``. An fp32 lane already holds 16 bytes of one tile and
     stores each independently, so it does not care.
+
+    ``narrow_bf16_store=True`` lifts that for a bf16 C: ``AgStoreC`` then
+    stores a lane's one tile as an 8-byte access. ``gemm_a2a`` asks for it,
+    since a destination's column shard need not be a whole number of 256-wide
+    tiles; ``gemm_ag`` and ``gemm_ar`` keep the 16-byte store.
     """
     if BLOCK_M not in (128, 256):
         raise ValueError(
@@ -534,11 +560,12 @@ def tile_constants(BLOCK_M, BLOCK_N, out_dtype="bf16"):
         )
     if BLOCK_N not in (128, 256):
         raise ValueError(f"BLOCK_N must be 128 or 256, got {BLOCK_N}")
-    if BLOCK_N == 128 and out_dtype != "fp32":
+    if BLOCK_N == 128 and out_dtype != "fp32" and not narrow_bf16_store:
         raise ValueError(
             f"BLOCK_N=128 needs out_dtype='fp32', got {out_dtype!r}: the bf16 "
             f"store pairs two N tiles with permlane16_swap to reach a 16-byte "
-            f"access, and there is only one N tile at this width"
+            f"access, and there is only one N tile at this width "
+            f"(narrow_bf16_store=True takes 8-byte stores instead)"
         )
     n_tiles_a = BLOCK_M // 64
     n_tiles_b = BLOCK_N // 128

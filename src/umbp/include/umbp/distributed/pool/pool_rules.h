@@ -233,25 +233,34 @@ class PoolRules {
   void ListObjects(uint64_t cursor, uint64_t epoch, size_t max_objects, int64_t slice_ns,
                    PoolObjectPage* page) const;
 
-  // Reorders one medium's eviction offers (coldest first, each with idle_ms)
-  // by idle time x weight, adding keys of fast-ageing classes that sit deeper
-  // than the offered window.  `complete` says the offers are everything the
-  // medium has.  Offers without idle times are returned unchanged.  The keys
-  // added are the fast-ageing classes' highest scores whatever class they are
-  // of, as many in all as were offered (64 at the least) and on until they
-  // hold `need_bytes`, what the pass still has to free: one fetch gives the
-  // pass its budget, however many small keys that takes.  An offer that scores
-  // below a fast-ageing key left for the next fetch is not returned, unless
-  // the offers are complete.  A key that is leaving (OnLeaving) is neither
-  // added nor returned: its bytes are counted already (LeavingBytes), and a
-  // pass that met it again on every fetch would spend its time on the keys it
-  // has already sent away.  The pass that asked uses all that comes back, in
-  // this order.  The lock is held while the offers are scored and the classes'
-  // orders are read, and released before they are sorted.
+  // Last use number examined per class during one pass. Consume a full fetch
+  // before requesting another, since the cursor advances as keys are offered.
+  using WeighCursor = std::map<std::pair<size_t, uint32_t>, uint64_t>;
+  // Rank offers by idle_ms * weight. Leave untimed offers unchanged.
+  // A complete window includes every eligible key. A partial window can also
+  // draw from class orders, deferring offers below the next class score.
+  // Skip queued demotions already covered by LeavingBytes. The optional
+  // can_leave check filters leased keys from the class orders. medium_keys
+  // lets the cutoff account for a medium containing only classed keys.
+  // Add up to 4,096 class candidates per call. Resume for any remaining
+  // need_bytes. The lock is released between batches and before sorting.
+  // What a caller waiting for the lock waits for is the call, so the pass
+  // (PeerPool::ReclaimBackend) widens a window on the weights' account to one
+  // hold's worth and no further.  capped: the window is that wide; its keys
+  // wait for none the medium did not offer, and all else is as for a partial
+  // window.
+  static constexpr size_t kWeighedKeysPerHold = 4096;
   void ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers,
-                    uint64_t need_bytes = 0);
+                    uint64_t need_bytes = 0, uint64_t medium_keys = UINT64_MAX,
+                    const std::function<bool(const std::string&)>* can_leave = nullptr,
+                    WeighCursor* resume = nullptr, bool capped = false);
   // The bytes on `backend_id` of the keys that are leaving it.  Takes the lock.
   uint64_t LeavingBytes(uint32_t backend_id) const;
+  // Whether `key` is one of them (so its bytes are in LeavingBytes).  Takes the lock.
+  bool IsLeaving(const std::string& key) const;
+  // Track queued demotions of unclassified keys by name under the pool lock.
+  void OnPlainLeaving(const std::string& key, uint32_t backend_id, uint64_t bytes);
+  void OnPlainLeft(const std::string& key);
 
   // True once any pool was named, by a table or by a put; lets the hot path
   // skip work that only classes need.  No lock.
@@ -275,7 +284,7 @@ class PoolRules {
   // object of that name is replaced; without a class it is only forgotten.
   void OnStored(PoolPlacedKey* key, ClassId cls, uint32_t backend_id, TierType tier,
                 uint64_t bytes);
-  // `bytes`: what a read takes back (ResolvedReadBytes), value bytes not pages.
+  // Count payload bytes in the requested ranges, excluding gaps.
   // `served`: the medium this read was answered from; UNKNOWN = where the record says the key is.
   void OnAccess(PoolPlacedKey* key, bool read, uint64_t bytes = 0,
                 TierType served = TierType::UNKNOWN);
@@ -286,8 +295,8 @@ class PoolRules {
   void OnMoved(PoolPlacedKey* key, uint32_t backend_id, TierType tier, TierType from,
                bool promotion, uint64_t bytes, bool for_read = true);
   // The pool now reads the key from another of its copies, on `backend_id`.
-  // Not a move: nothing is counted but where the key is.
-  void OnRepointed(PoolPlacedKey* key, uint32_t backend_id, TierType tier);
+  // Update the capacity charge without counting a move. Zero keeps the old charge.
+  void OnRepointed(PoolPlacedKey* key, uint32_t backend_id, TierType tier, uint64_t bytes = 0);
   // The key is stored no more: its record is counted as dropped and removed.
   // The pool takes the node out of its table afterwards.
   void OnDropped(PoolPlacedKey* key);
@@ -322,6 +331,10 @@ class PoolRules {
   uint64_t KeysWeighedForTest() const;
   // The offers of the medium's windows that ApplyWeights has looked up so far.
   uint64_t OffersWeighedForTest() const;
+  // The most keys one hold of the lock looked up or collected in ApplyWeights.
+  uint64_t MostWeighedInAHoldForTest() const;
+  // Every record ApplyWeights has looked at so far: offers, pools, classes, keys.
+  uint64_t VisitsForTest() const;
 
  private:
   struct ClassStats {
@@ -353,6 +366,9 @@ class PoolRules {
     // amortized O(1).  No order is kept empty.  An order holds no copy of a
     // key: it points at the key's node in the pool's table.
     std::map<uint32_t, PoolKeyOrder> orders;
+    // Queued demotions move here so eviction skips them in bulk. Keep the use
+    // number to restore the order if a key stays on the original medium.
+    std::map<uint32_t, PoolKeyOrder> leaving;
   };
   struct Pool {
     std::string name;
@@ -363,12 +379,10 @@ class PoolRules {
 
   uint32_t PoolIndexLocked(const std::string& pool);
   Class& ClassOfLocked(const PoolRuleRecord& record);
-  // A stored key of `cls` leaves the class's order on the medium it is on.
-  void UnlinkLocked(Class* cls, PoolPlacedKey* key);
-  // The same, and its entry joins `target` where its number puts it.  The
-  // caller gives the record its new class, or the pool the node its new
-  // medium, afterwards.
-  void RelinkLocked(Class* cls, PoolPlacedKey* key, PoolKeyOrder* target);
+  // Move the key to its new order, or remove it if target is null.
+  // Charge queued bytes on entering a leaving order and release them on exit.
+  void RelinkLocked(Class* cls, PoolPlacedKey* key, PoolKeyOrder* target, bool leaving);
+  void ReleaseLeavingBytesLocked(uint32_t backend_id, uint64_t bytes);
   // The key's record follows it to `backend_id`: the order it is in and the
   // class's live counts.  `bytes` other than 0 replaces what the record has.
   void RelocateLocked(PoolPlacedKey* key, uint32_t backend_id, TierType tier, uint64_t bytes);
@@ -410,12 +424,14 @@ class PoolRules {
   // The number of the last store or access (PoolKeyOrder).  64 bits: a billion uses
   // a second would take 584 years to wrap it.
   uint64_t uses_ = 0;
-  uint64_t keys_weighed_ = 0;    // KeysWeighedForTest
-  uint64_t offers_weighed_ = 0;  // OffersWeighedForTest
+  uint64_t keys_weighed_ = 0;            // KeysWeighedForTest
+  uint64_t offers_weighed_ = 0;          // OffersWeighedForTest
+  uint64_t most_weighed_in_a_hold_ = 0;  // MostWeighedInAHoldForTest
+  uint64_t visits_ = 0;                  // VisitsForTest
   // Backend id -> the bytes of its keys that are leaving it (OnLeaving).
   std::map<uint32_t, uint64_t> leaving_bytes_;
-  // The record's key is leaving no more, whatever ended it.
-  void LeftLocked(PoolRuleRecord* record, uint32_t backend_id);
+  // The keys of no class that are leaving: key -> (the medium, the bytes counted).
+  std::unordered_map<std::string, std::pair<uint32_t, uint64_t>> plain_leaving_;
 };
 
 }  // namespace mori::umbp

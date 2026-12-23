@@ -35,6 +35,10 @@
 #include "umbp/common/config.h"
 #include "umbp/distributed/types.h"
 
+namespace mori::io {
+struct MemoryDesc;
+}
+
 namespace mori::umbp {
 
 enum class UMBPDeploymentMode : int {
@@ -60,14 +64,7 @@ enum class UMBPDeploymentMode : int {
 ///   - StandaloneProcessClient: gRPC forwarding to a standalone server, which
 ///     runs a DistributedClient of its own (with or without a master).
 ///
-/// There is deliberately no third, local-only implementation.  "Local" is a
-/// property of a deployment -- no master address -- not a separate client, so
-/// embedded and distributed, standalone-process and in-process, are the same
-/// code path with different configuration.
-///
-/// Use CreateUMBPClient() to obtain the appropriate implementation based on
-/// UMBPConfig. All methods are zero-copy and pointer-based, designed for
-/// sglang's HostKVCache page buffer model.
+/// Use CreateUMBPClient to select the implementation for a UMBPConfig.
 class IUMBPClient {
  public:
   virtual ~IUMBPClient() = default;
@@ -98,10 +95,7 @@ class IUMBPClient {
                                      const std::vector<uintptr_t>& srcs,
                                      const std::vector<size_t>& sizes) = 0;
 
-  /// Depth-aware batch put.  depths[i] is the radix-tree chain depth for
-  /// keys[i].  Standalone uses depth for local eviction priority; Distributed
-  /// forwards it to the Master for global eviction decisions.
-  /// Empty depths vector or depth == -1 falls back to plain LRU.
+  /// Depth hints are accepted for compatibility. They currently have no effect on eviction.
   virtual std::vector<bool> BatchPutWithDepth(const std::vector<std::string>& keys,
                                               const std::vector<uintptr_t>& srcs,
                                               const std::vector<size_t>& sizes,
@@ -126,9 +120,8 @@ class IUMBPClient {
                                            const std::vector<std::vector<size_t>>& sizes,
                                            const std::vector<std::vector<size_t>>& dst_offsets) = 0;
 
-  /// A lookup, for keys the caller means to read: whether each exists anywhere
-  /// in the pool.  This node leases the keys it holds for UMBP_LOOKUP_LEASE_MS
-  /// so the read that follows still finds them (see runtime-env-vars.md).
+  /// Reports whether each key exists anywhere in the pool. Outside master eviction mode,
+  /// local-first probes can lease local DRAM and HBM hits for UMBP_LOOKUP_LEASE_MS.
   virtual std::vector<bool> BatchExists(const std::vector<std::string>& keys) const = 0;
 
   /// The same answer as BatchExists, but changes nothing: no lease, no
@@ -167,6 +160,16 @@ class IUMBPClient {
   /// kept and left to eviction.  Returns the keys that had a copy freed, for
   /// monitoring: 0 where unsupported, or from an older server.
   virtual size_t BatchRemove(const std::vector<std::string>& /*keys*/) { return 0; }
+
+  /// Give up objects whose content the caller holds a copy of elsewhere (the
+  /// L1 pools, for a block they have just loaded): free every copy on this
+  /// node, and, with a master, the copy on the node that holds it.  Unlike
+  /// BatchRemove this works with a master: the freeing node reports the
+  /// removal on its next heartbeat.  Best effort: a copy under a read lease,
+  /// pinned or in flight is kept.  result[i]: keys[i] had a copy freed.
+  virtual std::vector<bool> BatchDiscard(const std::vector<std::string>& keys) {
+    return std::vector<bool>(keys.size(), false);
+  }
 
   /// Install (or, with empty functions, remove) the hooks above on this
   /// node's store.  False where there is no store in this process to hook: a
@@ -299,7 +302,7 @@ class IUMBPClient {
 
   // ---- Introspection ----
 
-  /// Returns true when the client operates in distributed (master-led) mode.
+  /// Identifies DistributedClient, including embedded deployments without a master.
   virtual bool IsDistributed() const = 0;
 
   /// Returns the concrete deployment mode behind this client.
@@ -318,13 +321,8 @@ class IUMBPClient {
 
   // ---- Optional zero-copy hooks ----
   //
-  // Register a host buffer for zero-copy RDMA transfers.  Standalone
-  // mode needs no registration (CPU-local memcpy), so the default
-  // implementation is a no-op returning true.  DistributedClient
-  // overrides to pin + export the buffer through IOEngine.  Implementers
-  // that *do* require registration MUST override; callers may treat a
-  // `true` return as "registered or not-needed", and `false` as a hard
-  // failure that must be surfaced.
+  // Override when registration is required, including standalone IPC, and surface any false result
+  // to the caller.
   /// `loc`/`device` describe the CALLER's allocation (CPU or a GPU ordinal),
   /// not any storage medium — a GPU-resident src/dst (e.g. sglang HiCache
   /// device-resident KV pages) must be registered as such so the transfer
@@ -337,6 +335,9 @@ class IUMBPClient {
       mori::io::MemoryLocationType /*loc*/ = mori::io::MemoryLocationType::CPU, int /*device*/ = -1,
       MemoryRegistration /*mode*/ = MemoryRegistration::kPinned) {
     return true;
+  }
+  virtual bool RegisterFabricMemory(uintptr_t, size_t, int, const mori::io::MemoryDesc&) {
+    return false;
   }
   virtual void DeregisterMemory(uintptr_t /*ptr*/) {}
 
@@ -397,25 +398,8 @@ class IUMBPClient {
 /// Fill in an embedded (in-process, no master, no networking) distributed
 /// block for a config that names no deployment, and return the result.
 ///
-/// This is what makes "no configuration" mean "a private store in this
-/// process" now that there is no separate local client: the medium comes from
-/// the top-level dram/ssd blocks, identity is synthesized, and everything that
-/// needs a peer -- master address, IO engine host, peer service port -- is left
-/// empty so no socket is opened and no thread is started for a cluster this
-/// process is not part of.
-///
-/// Being embedded (in this process) and having a master are independent: a
-/// `distributed` block does NOT mean "not embedded", it means "I have opinions
-/// about some fields". Such a config keeps every value it sets and only has its
-/// blanks filled -- identity, and `dram_page_size` when it is 0 -- so a caller
-/// wanting one field need not hand-build the whole struct. The one value that
-/// is adjusted rather than merely filled is that page size, and only for a pool
-/// no peer shares (`peer_service_port == 0`): a page larger than the pool
-/// yields zero pages and makes every put fail with NO_SPACE silently, so an
-/// impossible size is shrunk to fit and warned about whether it was defaulted
-/// or asked for. The full set of embedded choices above is applied only
-/// when no `distributed` block was given at all, since only then is there no
-/// choice of the caller's to overwrite.
+/// For a masterless pool, supply identity defaults and disable heartbeats. Fit the page size only
+/// for private pools without a backend policy or shared page sizes.
 ///
 /// Two configs are returned unchanged: one naming `standalone_process` (a
 /// different client entirely -- the pool lives in the server process) and one

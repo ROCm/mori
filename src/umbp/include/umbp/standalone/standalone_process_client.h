@@ -19,9 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
 #pragma once
 
 #include <atomic>
@@ -39,6 +36,10 @@
 #include "umbp_standalone.grpc.pb.h"
 
 namespace mori::umbp::standalone {
+
+// Sets the environment of the server process that the client starts.  The
+// child calls it after fork().  It is public only for tests.
+void ExportServerEnv(const UMBPConfig& config, const std::string& address);
 
 class StandaloneProcessClient : public IUMBPClient {
  public:
@@ -140,12 +141,9 @@ class StandaloneProcessClient : public IUMBPClient {
   // Steady-clock time (ns) before which the server is not asked; INT64_MAX
   // once it has answered.
   std::atomic<int64_t> pool_rules_probe_at_{0};
-  // Resolves `ptr` against the registered host regions. On success writes the
-  // region-relative `offset` and the matched region's worker VA `region_base`.
+  // Return the worker base and offset within a registered host, GPU or virtual region.
   bool OffsetFor(uintptr_t ptr, size_t size, uint64_t* offset, uint64_t* region_base) const;
-  // The batch paths translate one pointer per RANGE -- a 1023-key ranged get
-  // carries roughly 5k of them -- so they take registration_mu_ once for the
-  // whole request and call this instead of a lock round trip per range.
+  // Batch callers hold registration_mu_ once for all ranges.
   bool OffsetForLocked(uintptr_t ptr, size_t size, uint64_t* offset, uint64_t* region_base) const;
   // Not const: a successful Ping is where the server's backend mode and ranged
   // capability become known, and they are cached on the client.
@@ -192,15 +190,7 @@ class StandaloneProcessClient : public IUMBPClient {
   std::string client_id_;
   std::vector<RegisteredRegion> regions_;
 
-  // The key lists this client has already sent, and the handles the server
-  // gave back for them.
-  //
-  // A layer-wise restore asks about one key set once per layer group, so the
-  // keys are the only part of a ranged get that does not change between those
-  // calls -- and at a thousand-odd ~128-byte keys they are the expensive part
-  // to serialize. Naming a remembered list instead costs a comparison against
-  // what was sent last time.
-  //
+  // Reuse key lists across layer groups to avoid serializing them repeatedly.
   // Matching is by full equality of the key vector, not by hash, so nothing
   // here can select the wrong list: the fingerprint travels only so the server
   // can make the same check on its side. A handle the server has dropped comes
@@ -212,27 +202,14 @@ class StandaloneProcessClient : public IUMBPClient {
     uint64_t fingerprint = 0;
   };
 
-  // A restore does NOT have one key set in flight per pool, which is what this
-  // held eight slots for. A layer-wise reader splits a pool's keys to fit a
-  // per-call range budget and walks the pieces in order, once per layer group,
-  // so the sets arrive as a fixed-order cycle. That is the one access pattern
-  // LRU cannot serve at all: below the cycle length the entry it evicts is
-  // always the next one wanted, so the hit rate is 0 rather than degraded.
-  // Measured on the wire bench at 512-key chunks: 100% at eight sets, 0% at
-  // nine, with 495 of 504 mints re-minting a set that had just been used.
-  //
-  // Replacement is therefore random. No access order can drive it into that
-  // failure, and past capacity it decays as capacity/cycle instead of falling
-  // off a cliff -- which matters because the cycle length belongs to the
-  // caller's chunking, and is not something this side gets to know.
-  //
+  // Use random eviction because LRU misses every access when layer groups cycle through more key
+  // sets than fit.
   // Capacity is a guess at that chunking, so UMBP_KEY_HANDLE_SLOTS overrides
   // it. Each slot holds one key set: for the thousand-odd 128-byte keys a
   // layer group asks about, roughly 160 KiB.
   static size_t KeyHandleSlots();
 
-  // Returns 0 when this set has not been sent before, and fills *fingerprint
-  // either way.
+  // Always fill fingerprint and return zero when no cached handle is usable.
   uint64_t LookupKeyHandle(const std::vector<std::string>& keys, uint64_t* fingerprint);
   void RememberKeyHandle(const std::vector<std::string>& keys, uint64_t handle,
                          uint64_t fingerprint);

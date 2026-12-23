@@ -31,6 +31,7 @@ from triton.compiler.errors import CompilationError
 
 from mori.cco.device.bitcode import find_cco_bitcode
 from mori.cco.device.ops import (
+    FUSION_ABI_VERSION,
     CCO_DEVICE_FUNCTIONS,
     CCO_DEVICE_FUNCTIONS_BY_SYMBOL,
     GDA_DOORBELL_TAG,
@@ -238,7 +239,7 @@ def test_gda_doorbell_symbols_are_registered_per_mode():
 
 
 def test_all_cco_device_symbols_are_exported_to_triton():
-    assert len(CCO_DEVICE_FUNCTIONS) == 216
+    assert len(CCO_DEVICE_FUNCTIONS) == 239
     assert set(CCO_DEVICE_FUNCTIONS).issubset(cco.__all__)
     for name in CCO_DEVICE_FUNCTIONS:
         assert callable(getattr(cco, name))
@@ -272,6 +273,7 @@ def test_triton_facades_match_flydsl_handle_names():
         "commit",
         "quiet",
         "quiet_queue",
+        "kick_queue",
         "put_ptr",
         "get_ptr",
         "wait_signal",
@@ -326,10 +328,15 @@ def test_cov5_bitcode_contains_every_enabled_wrapper_symbol():
     expected = {meta["symbol"] for meta in CCO_DEVICE_FUNCTIONS.values()}
     assert expected <= defined
     # And the other way: a wrapper nobody registered is unreachable from
-    # FlyDSL and Triton, so it must not ship silently.
+    # FlyDSL and Triton, so it must not ship silently. The fusion hooks' ABI
+    # marker is the exception: the bindings read its name, nothing calls it.
+    # The bitcode is always built with SDMA, so it always has the hooks.
+    marker = {f"cco_fusion_abi_v{FUSION_ABI_VERSION}"}
+    assert marker <= defined
     unregistered = {symbol for symbol in defined if symbol.startswith("cco_")} - {
         meta["symbol"] for meta in CCO_DEVICE_FUNCTIONS.values()
     }
+    unregistered -= marker
     assert unregistered == set(), f"not in CCO_DEVICE_FUNCTIONS: {sorted(unregistered)}"
 
 

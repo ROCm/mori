@@ -19,9 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
 #include "umbp/standalone/standalone_process_client.h"
 
 #include <fcntl.h>
@@ -43,6 +40,7 @@
 
 #include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/utils/mori_log.hpp"
+#include "server_env.h"
 #include "umbp/common/device_copy.h"
 #include "umbp/common/grpc_limits.h"
 #include "umbp/common/range_utils.h"
@@ -162,67 +160,6 @@ std::string FindStandaloneServerBinary() {
   return (env && env[0] != '\0') ? env : "umbp_standalone_server";
 }
 
-void SetEnv(const char* name, const std::string& value) {
-  if (!value.empty()) setenv(name, value.c_str(), 1);
-}
-
-void SetEnv(const char* name, size_t value) { setenv(name, std::to_string(value).c_str(), 1); }
-
-void SetEnv(const char* name, int value) { setenv(name, std::to_string(value).c_str(), 1); }
-
-void SetEnv(const char* name, bool value) { setenv(name, value ? "1" : "0", 1); }
-
-void SetEnv(const char* name, double value) { setenv(name, std::to_string(value).c_str(), 1); }
-
-void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
-  SetEnv("UMBP_STANDALONE_ADDRESS", address);
-  SetEnv("UMBP_SIM_ENABLE", config.sim.enabled);
-  setenv("UMBP_SIM_PROFILE", config.sim.profile_path.c_str(), 1);
-  const std::string server_trace =
-      config.sim.trace_path.empty() ? "" : config.sim.trace_path + ".server";
-  setenv("UMBP_SIM_TRACE", server_trace.c_str(), 1);
-  SetEnv("UMBP_DRAM_CAPACITY", config.dram.capacity_bytes);
-  SetEnv("UMBP_DRAM_USE_HUGEPAGES", config.dram.use_hugepages);
-  SetEnv("UMBP_DRAM_HUGEPAGE_SIZE", config.dram.hugepage_size);
-  SetEnv("UMBP_DRAM_MAX_MR_BYTES", config.dram.max_mr_bytes);
-  SetEnv("UMBP_DRAM_NUMA_NODE", FormatNumaNodes(config.dram.numa_nodes));
-  SetEnv("UMBP_DRAM_NUMA_STRICT", config.dram.numa_strict);
-  SetEnv("UMBP_DRAM_PREFAULT_THREADS", config.dram.prefault_threads);
-  SetEnv("UMBP_DRAM_PREFAULT", config.dram.prefault);
-  SetEnv("UMBP_DRAM_HIGH_WM", config.dram.high_watermark);
-  SetEnv("UMBP_DRAM_LOW_WM", config.dram.low_watermark);
-  SetEnv("UMBP_SSD_ENABLED", config.ssd.enabled);
-  SetEnv("UMBP_SSD_DIR", config.ssd.storage_dir);
-  SetEnv("UMBP_SSD_CAPACITY", config.ssd.capacity_bytes);
-  SetEnv("UMBP_SSD_BACKEND", config.ssd.ssd_backend);
-  SetEnv("UMBP_SSD_HIGH_WM", config.ssd.high_watermark);
-  SetEnv("UMBP_SSD_LOW_WM", config.ssd.low_watermark);
-  SetEnv("UMBP_SPDK_BDEV", config.ssd.spdk_bdev_name);
-  SetEnv("UMBP_SPDK_REACTOR_MASK", config.ssd.spdk_reactor_mask);
-  SetEnv("UMBP_SPDK_MEM_MB", config.ssd.spdk_mem_size_mb);
-  SetEnv("UMBP_SPDK_NVME_PCI", config.ssd.spdk_nvme_pci_addr);
-  SetEnv("UMBP_SPDK_NVME_CTRL", config.ssd.spdk_nvme_ctrl_name);
-  SetEnv("UMBP_SPDK_IO_WORKERS", config.ssd.spdk_io_workers);
-  SetEnv("UMBP_SPDK_PROXY_SHM", config.ssd.spdk_proxy_shm_name);
-  SetEnv("UMBP_SPDK_PROXY_BIN", config.ssd.spdk_proxy_bin);
-  SetEnv("UMBP_SPDK_PROXY_TENANT_ID", static_cast<int>(config.ssd.spdk_proxy_tenant_id));
-  SetEnv("UMBP_SPDK_PROXY_TENANT_QUOTA_BYTES", config.ssd.spdk_proxy_tenant_quota_bytes);
-  SetEnv("UMBP_SPDK_PROXY_MAX_CHANNELS", static_cast<int>(config.ssd.spdk_proxy_max_channels));
-  SetEnv("UMBP_SPDK_PROXY_DATA_PER_CHANNEL_MB", config.ssd.spdk_proxy_data_per_channel_mb);
-  SetEnv("UMBP_SPDK_PROXY_TIMEOUT_MS", config.ssd.spdk_proxy_startup_timeout_ms);
-  SetEnv("UMBP_SPDK_PROXY_AUTO_START", config.ssd.spdk_proxy_auto_start);
-  SetEnv("UMBP_SPDK_PROXY_IDLE_EXIT_TIMEOUT_MS", config.ssd.spdk_proxy_idle_exit_timeout_ms);
-  SetEnv("UMBP_SPDK_PROXY_ALLOW_BORROW", config.ssd.spdk_proxy_allow_borrow);
-  SetEnv("UMBP_SPDK_PROXY_RESERVED_SHARED_BYTES", config.ssd.spdk_proxy_reserved_shared_bytes);
-
-  if (!config.backend_policy_path.empty()) {
-    SetEnv("UMBP_BACKEND_POLICY", config.backend_policy_path);
-  }
-  if (config.page_size.has_value()) {
-    SetEnv("UMBP_DISTRIBUTED_DRAM_PAGE_SIZE", *config.page_size);
-  }
-}
-
 class ScopedBootstrapLock {
  public:
   ScopedBootstrapLock() {
@@ -248,6 +185,10 @@ class ScopedBootstrapLock {
 };
 
 }  // namespace
+
+void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
+  detail::ExportServerEnv(config, address);
+}
 
 class StandaloneProcessClient::MemoryExporter {
  public:
@@ -665,12 +606,7 @@ uint64_t StandaloneProcessClient::LookupKeyHandle(const std::vector<std::string>
     *fingerprint = 0;
     return 0;
   }
-  // Same signal when this client keeps no handles at all. Without it the switch
-  // is only half a switch: RememberKeyHandle drops the handle, but the server
-  // has already been told to keep the key set alive for a client that will
-  // never ask for it -- a table of them, at the server's whole capacity. It
-  // also skips fingerprinting every key on a call that has no use for the
-  // answer.
+  // When the client cache is off, suppress server caching too by sending a zero fingerprint.
   if (KeyHandleSlots() == 0) {
     *fingerprint = 0;
     return 0;
@@ -678,9 +614,7 @@ uint64_t StandaloneProcessClient::LookupKeyHandle(const std::vector<std::string>
   {
     std::lock_guard<std::mutex> lock(key_handle_mu_);
     for (size_t i = 0; i < key_handles_.size(); ++i) {
-      // Size, then the two ends, then the whole thing. The cheap checks reject
-      // a different set outright; the full compare runs only for the set that
-      // is about to be a hit, and is what makes the match exact.
+      // Size and endpoints are cheap filters. Compare every key before accepting a hit.
       const KeyHandle& entry = key_handles_[i];
       if (entry.keys.size() != keys.size()) continue;
       if (entry.keys.front() != keys.front() || entry.keys.back() != keys.back()) continue;
@@ -695,9 +629,6 @@ uint64_t StandaloneProcessClient::LookupKeyHandle(const std::vector<std::string>
 
 size_t StandaloneProcessClient::KeyHandleSlots() {
   static const size_t slots = [] {
-    // Enough for a layer group's worth of chunks several times over. The cost
-    // of being too small is a resend, the cost of being too large is memory,
-    // and only one of those is recoverable at runtime.
     size_t configured = 128;
     if (const char* raw = std::getenv("UMBP_KEY_HANDLE_SLOTS")) {
       char* end = nullptr;
@@ -719,9 +650,6 @@ void StandaloneProcessClient::RememberKeyHandle(const std::vector<std::string>& 
     key_handles_.push_back(KeyHandle{keys, handle, fingerprint});
     return;
   }
-  // Full: draw the victim rather than dropping the oldest. See the header --
-  // the sets arrive as a fixed-order cycle, and evicting by age under a cycle
-  // means evicting exactly the set about to be asked for.
   key_handles_[key_handle_rng_() % key_handles_.size()] = KeyHandle{keys, handle, fingerprint};
 }
 
@@ -768,9 +696,7 @@ std::vector<bool> StandaloneProcessClient::BatchGetRanges(
     }
   }
 
-  // At most twice: once naming a handle, and if the server no longer holds it,
-  // once carrying the keys. A handle is only ever offered after the server
-  // handed it out, so the retry is the rare path.
+  // Retry an unknown handle once with the complete key list.
   for (int attempt = 0; attempt < 2; ++attempt) {
     if (handle != 0) {
       req.set_key_handle(handle);

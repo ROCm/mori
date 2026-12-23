@@ -113,11 +113,6 @@ RULE = {f.name: f.default for f in FIELDS}
 # The fields a class of a chain pool has fixed at their defaults.
 CHAIN_FIXED = tuple(sorted(f.name for f in FIELDS if not f.chain))
 
-# Names of the parameters and facts a caller may give with a table (see catalog.catalog).
-HINTS_LOSING = "hints.losing"
-HINTS_DENSITY = "hints.density"
-HINTS_DENSE_ONLY = "hints.dense_only"
-
 
 def structural(
     p: Mapping[str, object],

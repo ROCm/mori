@@ -25,8 +25,11 @@ Memory pointers are fake and never dereferenced; control flow, timing and
 notifications are real.
 """
 import os
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -581,6 +584,163 @@ def test_shipped_catalog(sim_env, tmp_path):
     sim_env.setenv("MORI_IO_SIM_NIC", "pollara400")
     assert io_sim_profile(BackendType.XGMI)["bw_gbps"] == 61.4
     assert io_sim_profile(BackendType.RDMA)["bw_gbps"] == 47.4
+
+
+# SimMsgType in src/io/sim/backend_impl.cpp; a frame is the type, a big-endian length, msgpack.
+SIM_ASK_MEMORY, SIM_ASK_MEMORY_REPLY = 1, 2
+# MORI_IO_CP_TIMEOUT_MS's default: a control-plane read gives up after it.
+CP_TIMEOUT_S = 5.0
+
+
+def recv_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("peer closed")
+        buf += chunk
+    return buf
+
+
+def test_create_session_lets_other_threads_run():
+    # The peer's control plane is a Python thread here: the session is only made if
+    # create_session lets it run while waiting for the reply.
+    a, b = make_engine("gil_a"), make_engine("gil_b")
+    b_desc = b.get_engine_desc()
+    remote = gpu_mem(b, MiB)
+    b.remove_backend(BackendType.RDMA)
+    listener = socket.create_server((b_desc.host, b_desc.port))
+    listener.settimeout(2 * CP_TIMEOUT_S)
+    a.register_remote_engine(b_desc)
+    served = threading.Event()
+
+    def serve():
+        conn, _ = listener.accept()
+        with conn:
+            _, n = struct.unpack("!BI", recv_exact(conn, 5))
+            recv_exact(conn, n)
+            # SimAskMemoryReply{id, found, size}
+            body = (
+                b"\x93\xce"
+                + struct.pack("!I", remote.id)
+                + b"\xc3\xcf"
+                + struct.pack("!Q", remote.size)
+            )
+            conn.sendall(struct.pack("!BI", SIM_ASK_MEMORY_REPLY, len(body)) + body)
+            served.set()
+
+    server = threading.Thread(target=serve, daemon=True)
+    server.start()
+    try:
+        sess = a.create_session(gpu_mem(a, MiB), remote)
+    finally:
+        server.join(timeout=CP_TIMEOUT_S)
+        listener.close()
+    assert served.is_set()
+    assert sess is not None and sess.alive()
+
+
+# Engine calls that wait for another thread's backend change.
+WAITING_CALLS = {
+    "get_engine_desc": lambda a, c: a.get_engine_desc(),
+    "create_backend": lambda a, c: a.create_backend(BackendType.XGMI),
+    "remove_backend": lambda a, c: a.remove_backend(BackendType.XGMI),
+    "register_memory": lambda a, c: gpu_mem(a, MiB),
+    "deregister_memory": lambda a, c: a.deregister_memory(c["local"]),
+    "create_session": lambda a, c: a.create_session(c["local"], c["remote"]),
+    "register_remote_engine": lambda a, c: a.register_remote_engine(c["peer"]),
+    "fence_remote_engine": lambda a, c: a.fence_remote_engine(c["peer"].key),
+    "load_module": lambda a, c: a._engine.LoadScatterGatherModule("/nonexistent"),
+    # These read the backends, so they must not run while one is destroyed.
+    "write": lambda a, c: a.write(c["local"], 0, c["remote"], 0, MiB, 0),
+    "pop_peer_failure": lambda a, c: a.pop_peer_failure(),
+    "pop_inbound_transfer_status": lambda a, c: a.pop_inbound_transfer_status(
+        c["peer"].key, 0
+    ),
+}
+
+
+HANG_UP_AFTER_S = 0.2
+
+
+def _call_during_backend_removal(call):
+    # A peer stalled mid-frame holds a's control-plane thread, and with it the removal of
+    # a's RDMA backend that joins that thread, until a Python thread hangs up.
+    a, b = make_engine("gil_a"), make_engine("gil_b")
+    peer = b.get_engine_desc()
+    a.register_remote_engine(peer)
+    ctx = {"peer": peer, "local": gpu_mem(a, MiB), "remote": gpu_mem(b, MiB)}
+    stalled = socket.create_connection(("127.0.0.1", a.get_engine_desc().port))
+    stalled.sendall(struct.pack("!BI", SIM_ASK_MEMORY, 16))
+    time.sleep(0.2)
+    removed, errors, hung_up = [], [], []
+
+    def remove():
+        try:
+            a.remove_backend(BackendType.RDMA)
+            removed.append(time.perf_counter())
+        except Exception as e:
+            errors.append(e)
+
+    def hang_up():
+        time.sleep(HANG_UP_AFTER_S)
+        hung_up.append(time.perf_counter())
+        stalled.close()
+
+    remover = threading.Thread(target=remove)
+    t_remove = time.perf_counter()
+    remover.start()
+    time.sleep(0.1)
+    hanger = threading.Thread(target=hang_up, daemon=True)
+    hanger.start()
+    t0 = time.perf_counter()
+    # Kept until the backend is gone: a write that ran first left its status to the sim timer.
+    result = WAITING_CALLS[call](a, ctx)
+    done = time.perf_counter()
+    remover.join()
+    hanger.join()
+    del result
+    if errors:
+        raise errors[0]
+    return t0, done, hung_up[0], removed[0] - t_remove
+
+
+@pytest.mark.parametrize("call", list(WAITING_CALLS))
+def test_calls_waiting_on_a_backend_change_let_other_threads_run(call):
+    # `call` waits for the removal, so it returns early only if it lets the hang-up run.
+    for _ in range(3):
+        t0, done, hung_up, remove_s = _call_during_backend_removal(call)
+        # Back well before the hang-up was due: the removal had not started, nothing waited.
+        if done - t0 >= HANG_UP_AFTER_S / 2:
+            break
+    else:
+        pytest.fail(f"{call} never waited for the backend removal")
+    assert hung_up < done, "no other thread ran while the call waited"
+    assert remove_s < CP_TIMEOUT_S / 2, "remove_backend held the GIL"
+    assert done - t0 < CP_TIMEOUT_S / 2
+
+
+def test_concurrent_registration_and_sessions():
+    a, b = make_engine("gil_a"), make_engine("gil_b")
+    connect(a, b)
+    remote = gpu_mem(b, MiB)
+    errors = []
+
+    def work():
+        try:
+            for _ in range(50):
+                local = gpu_mem(a, MiB)
+                assert a.create_session(local, remote) is not None
+                a.deregister_memory(local)
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
 
 
 if __name__ == "__main__" and "--target" in sys.argv:

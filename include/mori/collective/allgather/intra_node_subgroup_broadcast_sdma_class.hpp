@@ -44,6 +44,7 @@ class IntraNodeSubGroupBroadcastSdma {
  private:
   int myPe_;
   int npes_;
+  uint64_t session_ = shmem::ShmemSessionId();  // frees only in this session
 
   // Broadcast runs over the arithmetic sub-group {peBase_ + i*peStride_ : i<groupSize_};
   // this PE is at groupPos_, root (source) is groupPos_==0.
@@ -117,8 +118,9 @@ class IntraNodeSubGroupBroadcastSdma {
 
   ~IntraNodeSubGroupBroadcastSdma() {
     // See IntraNodeSubGroupAllgatherSdma: Python GC may run after
-    // shmem_finalize(), where every ShmemFree hits a finalized heap.
-    if (!shmem::ShmemIsInitialized()) return;
+    // shmem_finalize(), where every ShmemFree hits a finalized heap, or in a later
+    // session that may have reused the addresses.
+    if (!shmem::ShmemSessionLive(session_)) return;
     if (out_) shmem::ShmemFree(out_);
     if (flags_) shmem::ShmemFree(flags_);
   }

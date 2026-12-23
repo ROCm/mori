@@ -34,7 +34,6 @@ and mori only; ``mori.umbp`` (the native module) is imported when a command runs
           {"pool": P, "table": {...}}                  replaces the pool's table
           {"tier": "DRAM", "high": 0.9, "low": 0.8}    sets a watermark pair on every backend of the
                                                        medium; "tier": "backend:<name>" sets one
-          {"param": "evict.batch_keys", "value": 128}  sets one run-time parameter
     mori umbp objects [--address ...]
         the stored objects of the pool-rules classes: one line of JSON (format, pools by index,
         now_unix_s, objects, and what the listing cost), then 32 bytes an object, little-endian:
@@ -44,20 +43,20 @@ and mori only; ``mori.umbp`` (the native module) is imported when a command runs
         records a profile of the store: its state, and its metrics page where --metrics-url
         names it (the server's UMBP_STANDALONE_METRICS_PORT), one JSON line a sample
     mori umbp tune --profile FILE [--pages FILE] [--chain kv] [--protect umbp.state.1] [--tiers DRAM,SSD]
-        the rule table a profile speaks for (mori.umbp_tuning.autotune): its writes on stdout, one
+        [--facts JSON]  Use the optimizer with optional SSD accounting facts. Writes on stdout, one
         `apply` object a line, and why on stderr. It reaches no store. --pages: a log of metrics
         pages beside a log of states alone. --protect: classes that keep their rule (the ones a
         key of another class cannot be used without).
     mori umbp settings [--host 127.0.0.1] [--port 9400] [--admin-key-env NAME | --open-writes]
                        [--metrics-url URL] [--window 3600] [--every 30] [--chain kv] [--tiers ...]
-                       [--protect ...] [--address ...]
+                       [--protect ...] [--top-k 5] [--address ...]
         serves the store's rules and watermarks as one settings document at /settings
-        (mori.umbp_tuning.settings): GET reads it, POST writes several values whole or not at
-        all. It runs until stopped. A write needs the credential the environment variable NAME
+        (mori.umbp_tuning.settings). GET reads it. POST validates changes together and attempts
+        rollback on failure. A write needs the credential the environment variable NAME
         holds; --open-writes checks none (an address that only a gateway reaches). Its advice
         is read from the samples of the last --window seconds, one every --every.
 
-Watermarks, run-time parameters and the object listing need a store that has them; without, the
+Watermarks and the object listing need a store that has them. Otherwise the
 command says so and exits non-zero. A change the store rejects leaves what was in force.
 ``python -m mori.umbp_entry ...`` is the same command. A command's options follow its name.
 
@@ -72,6 +71,7 @@ import json
 import os
 import sys
 import time
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass
 from typing import Callable
 
@@ -109,7 +109,7 @@ def client(address=None, wait_s=None):
 
 def _lists(text: str) -> tuple:
     """A comma-separated option as its items."""
-    return tuple(x for x in (text or "").split(",") if x)
+    return tuple(x for x in map(str.strip, (text or "").split(",")) if x)
 
 
 def _tuning(p) -> None:
@@ -138,7 +138,7 @@ def _page_reader(url: str):
 def _print_state(c, wrote: str = "") -> None:
     text = c.get_pool_rules_state()
     if not text:
-        if wrote in ("param", "marks"):
+        if wrote == "marks":
             return  # the write was made; this store has no rule state to show after it
         sys.exit("this store has no pool rules")
     print(text)
@@ -156,11 +156,6 @@ WRITES = {
         lambda op: (op["pool"], json.dumps(op["table"])),
         "this store has no pool rules",
     ),
-    "param": (
-        "set_runtime_param",
-        lambda op: (op["param"], op["value"]),
-        "this store has no run-time parameters",
-    ),
     "marks": (
         "set_eviction_watermarks",
         lambda op: (op["tier"], op["high"], op["low"]),
@@ -172,14 +167,13 @@ WRITES = {
 def apply(c, a, stdin=None) -> None:
     try:
         op = json.load(stdin or sys.stdin)
-        wrote = "table" if "pool" in op else "param" if "param" in op else "marks"
+        wrote = "table" if "pool" in op else "marks"
         call, arguments, lacking = WRITES[wrote]
         args = arguments(op)
     except (ValueError, KeyError, TypeError) as e:
         sys.exit(
             f"apply: stdin is not one write ({type(e).__name__}: {e}); it is one of "
-            '{"pool": P, "table": {...}}, {"tier": T, "high": H, "low": L}, '
-            '{"param": NAME, "value": V}'
+            '{"pool": P, "table": {...}} or {"tier": T, "high": H, "low": L}'
         )
     if not hasattr(c, call):
         sys.exit(lacking)
@@ -227,10 +221,7 @@ def _tune_options(p) -> None:
     p.add_argument("--profile", help="a profile file")
     p.add_argument("--pages", help="a log of metrics pages beside a log of states")
     p.add_argument(
-        "--demand",
-        type=float,
-        default=0.9,
-        help="the share of the keys asked for again the store should last for",
+        "--facts", type=json.loads, help="SSD accounting facts as a JSON object"
     )
     _tuning(p)
 
@@ -244,7 +235,7 @@ def tune(a) -> None:
         autotune.load(a.profile, a.pages),
         chain=_lists(a.chain),
         tiers=_lists(a.tiers) or None,
-        demand=a.demand,
+        facts=a.facts,
         protect=_lists(a.protect),
     )
     for line in got["text"]:
@@ -258,10 +249,14 @@ def _settings_options(p) -> None:
     p.add_argument("--host", default="127.0.0.1", help="where it listens")
     p.add_argument("--port", type=int, default=9400, help="its port")
     p.add_argument(
+        "--top-k", type=int, default=5, help="maximum whole policies to offer"
+    )
+    auth = p.add_mutually_exclusive_group()
+    auth.add_argument(
         "--admin-key-env",
         help="the environment variable that holds the management credential",
     )
-    p.add_argument(
+    auth.add_argument(
         "--open-writes",
         action="store_true",
         help="a write needs no credential (only behind a gateway that checks)",
@@ -298,6 +293,7 @@ def settings(c, a, stdin=None) -> None:
         tiers=_lists(a.tiers) or None,
         protect=_lists(a.protect),
         page=_page_reader(a.metrics_url) if a.metrics_url else None,
+        top_k=a.top_k,
         window_s=a.window,
         every_s=a.every,
     )
@@ -352,6 +348,22 @@ COMMANDS = {
 }
 
 
+@contextmanager
+def _result_stream():
+    """Keep native logs off the CLI's JSON and binary output."""
+    if sys.stdout is not sys.__stdout__:  # the caller already redirected Python output
+        yield
+        return
+    sys.stdout.flush()
+    with os.fdopen(os.dup(1), "w", encoding="utf-8") as out:
+        os.dup2(2, 1)  # before importing the native client
+        try:
+            with redirect_stdout(out):
+                yield
+        finally:
+            os.dup2(out.fileno(), 1)
+
+
 def main(argv=None, stdin=None) -> None:
     ap = argparse.ArgumentParser(
         prog="mori umbp",
@@ -373,9 +385,16 @@ def main(argv=None, stdin=None) -> None:
             )
         command.options(p)
     a = ap.parse_args(argv)
+    if a.cmd == "settings" and not 0 < a.every < a.window < float("inf"):
+        ap.error("settings require 0 < --every < --window and a finite window")
     command = COMMANDS[a.cmd]
     if not command.store:
         return command.run(a)
+    with _result_stream():
+        return _run_store(command, a, stdin)
+
+
+def _run_store(command, a, stdin):
     try:
         c = client(a.address, a.wait_s)
     except ValueError as e:
