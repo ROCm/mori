@@ -272,6 +272,55 @@ def test_a_fused_producer_lands_its_split_runs_bytes(op, formats):
             assert publication == [(True, "none"), (False, "leader")], publication
 
 
+def test_the_triton_gemm_a2a_checks_its_write_through_stores():
+    """With no fence the C stores alone publish C: a compiled kernel whose buffer
+    stores (its C stores; the tail's are global and flat) lack sc0 sc1 is
+    refused."""
+    pytest.importorskip("triton")
+    from types import SimpleNamespace
+
+    from mori.ops.gemm_a2a.kernels_triton import _check_write_through
+
+    c_wt = "buffer_store_dwordx2 v[14:15], v22, s[12:15], 0 offen sc0 sc1"
+    c_cached = "buffer_store_dwordx2 v[14:15], v22, s[12:15], 0 offen"
+    tail = "global_store_dwordx2 v[24:25], v[0:1], off sc1"
+
+    def kernel(*stores):
+        return SimpleNamespace(asm={"amdgcn": "".join(f"\t{s}\n" for s in stores)})
+
+    _check_write_through(kernel(c_wt, tail, c_wt))
+    for stores in ((c_wt, c_cached, tail), (tail,)):
+        with pytest.raises(RuntimeError, match="write-through"):
+            _check_write_through(kernel(*stores))
+
+
+def test_the_triton_gemm_a2a_publication_defaults(monkeypatch):
+    """Fused, write-through and no fence where Triton compiles ".wt" to sc0 sc1,
+    else cached stores and the leader fence; cached stores default to the leader
+    fence wherever they are asked for."""
+    pytest.importorskip("triton")
+    from mori.ops.gemm_a2a import kernels_triton
+    from mori.ops.gemm_a2a.layout import a2a_config
+
+    cfg = a2a_config(
+        world_size=8, m=1024, n=8192, block_m=128, block_n=256, staged=True,
+        counter_chunks=1,
+    )  # fmt: skip
+    config = dict(BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, BLOCK_SIZE_K=128)
+
+    def publication(**kw):
+        return kernels_triton.compile_triton_gemm_a2a(
+            cfg, 0, K=1024, quant="ptpc", config=config, **kw
+        ).publication
+
+    for wt, want in ((True, (True, "none")), (False, (False, "leader"))):
+        monkeypatch.setattr(kernels_triton, "write_through_default", lambda wt=wt: wt)
+        assert publication() == want
+        assert publication(peer_uncached=False) == (False, "leader")
+        assert publication(peer_uncached=True, fence="all") == (True, "all")
+        assert publication(fuse=False) is None
+
+
 #: ag_gemm's runs: 512 rows a rank, so the GEMM's M is 4096.
 AG_GEMM = [*TRITON, *"-m 512 -N 1024 -k 1024".split()]
 

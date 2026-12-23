@@ -374,8 +374,14 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     bf16 = args.quant == "bf16"
     # The publication's defaults are GemmA2AOp's, write-through and no fence,
     # except that the copy staging store cannot be write-through, and cached
-    # stores take the leader fence unless --fence names another.
-    if args.peer_uncached is None:
+    # stores take the leader fence unless --fence names another. The Triton GEMM
+    # stores C itself (no --staging-store): write-through where Triton compiles
+    # ".wt" to it (kernels_triton.write_through_default).
+    if args.peer_uncached is None and use_triton:
+        from mori.ops.gemm_a2a.kernels_triton import write_through_default
+
+        args.peer_uncached = write_through_default()
+    elif args.peer_uncached is None:
         args.peer_uncached = args.staging_store != "copy"
     if args.fence is None:
         args.fence = "none" if args.peer_uncached else "leader"

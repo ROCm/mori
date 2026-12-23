@@ -49,8 +49,9 @@ copied unchanged except the lines marked ``[cco]``:
 3. the epilogue tail: ``cco.fusion_gemm_a2a_tile_done`` after the kernel's store: the
    count on ``(dest, chunk)`` over the chunk plan, then the chunk's put to
    ``dest`` behind ``dest``'s credit and submit lock. Fused, the store is
-   write-through and the tail fences nothing by default, as the FlyDSL
-   kernel's (``peer_uncached``, ``fence``).
+   write-through and the tail fences nothing by default on gfx942 and gfx950
+   (``WRITE_THROUGH_ARCHS``), as the FlyDSL kernel's (``peer_uncached``,
+   ``fence``).
 
 ``FUSE=False`` with ``STAGED`` is the split path's GEMM; ``FUSE=False`` without
 it compiles the kernel as shipped (GEMM only). B is the plain ``[N, K]`` weight
@@ -59,6 +60,8 @@ kernel's tuned one for the shape (``gemm_a2a_config``); the window's row tile
 (which the chunk plan counts in) is whole ``BLOCK_SIZE_M`` tiles of it, and its
 ``BLOCK_SIZE_N`` has to divide ``shard_n``.
 """
+
+import re
 
 import triton
 import triton.language as tl
@@ -749,6 +752,10 @@ def _gemm_afp8wfp8_kernel(
     written to c_ptr + pid_k * stride_ck; a downstream reduce kernel sums them.
     With FUSED_SPLITS > 1, the last CTA combines FP32 partials in this launch.
     """
+    if FUSE:
+        # [cco] the tail publishes the tile's own C store; FUSED_SPLITS > 1 stores
+        # C in _sum_splits_on_xcd instead.
+        tl.static_assert(FUSED_SPLITS == 1, "the fused tail needs FUSED_SPLITS == 1")
 
     tl.assume(stride_am > 0)
     tl.assume(stride_ak > 0)
@@ -1009,6 +1016,39 @@ def gemm_a2a_config(quant: str, M: int, N: int, K: int) -> dict:
     return fp8_config(quant, M, N, K)
 
 
+#: Where Triton compiles ``cache_modifier=".wt"`` stores to ``sc0 sc1``, which
+#: write through to memory, so the fused GEMM's C stores alone publish C to the
+#: copy engine: there ``peer_uncached`` defaults to True and ``fence`` to
+#: ``"none"``. Checked in the fused kernels' AMDGCN, and by the first launch
+#: (``_check_write_through``).
+WRITE_THROUGH_ARCHS = ("gfx942", "gfx950")
+
+
+def write_through_default() -> bool:
+    """``peer_uncached``'s default: whether the current device is one of
+    ``WRITE_THROUGH_ARCHS`` (False with no GPU, where nothing launches)."""
+    try:
+        target = triton.runtime.driver.active.get_current_target()
+    except RuntimeError:  # no GPU driver, or no GPU
+        return False
+    arch = str(target.arch).split(":")[0]
+    return target.backend == "hip" and arch in WRITE_THROUGH_ARCHS
+
+
+def _check_write_through(kernel) -> None:
+    """Raise unless every C store of the compiled fused ``kernel`` -- its buffer
+    stores; the tail's are global and flat stores -- carries ``sc0 sc1``: with no
+    fence they alone publish C."""
+    stores = re.findall(r"^\s*buffer_store\S*[^\n]*", kernel.asm["amdgcn"], re.M)
+    if not stores or not all(
+        re.search(r"\bsc0\b", s) and re.search(r"\bsc1\b", s) for s in stores
+    ):
+        raise RuntimeError(
+            "Triton did not compile the C stores write-through (sc0 sc1) for this "
+            "device: compile with peer_uncached=False"
+        )
+
+
 def compile_triton_gemm_a2a(
     cfg,
     rank: int,
@@ -1024,8 +1064,8 @@ def compile_triton_gemm_a2a(
     ctr_order: str = "monotonic",
     config: dict | None = None,
     order: str = "hook",
-    fence: str = "none",
-    peer_uncached: bool = True,
+    fence: str | None = None,
+    peer_uncached: bool | None = None,
 ):
     """The Triton fp8 GEMM for ``quant``, with (``fuse=True``) or without the hooked
     all-to-all tail; staged into the window when ``cfg.staged``.
@@ -1042,15 +1082,18 @@ def compile_triton_gemm_a2a(
     ``war_credit``, ``ctr_order`` are the FlyDSL kernel's
     (``compile_fused_gemm_a2a``).
 
-    ``peer_uncached`` and ``fence`` are the fused path's publication, with the
-    FlyDSL kernel's defaults: C stored write-through (``cache_modifier=".wt"``,
-    ``sc0|sc1`` on gfx950) and no fence, the tail's ``s_waitcnt vmcnt(0)``
-    having waited for the stores to reach memory, where the copy engine reads
-    them. ``peer_uncached=False, fence="leader"`` is the publication before it:
-    cached stores and thread 0's system fence on every tile. ``fence`` takes
-    ``cco_fusion_gemm_a2a_tile_done``'s other values (``PRODUCER_FENCES``) too;
-    cached stores with ``fence="none"`` are correct only on an uncached window.
-    ``fuse=False`` ignores both.
+    ``peer_uncached`` and ``fence`` are the fused path's publication. On the
+    ``WRITE_THROUGH_ARCHS`` (gfx942, gfx950) the defaults are the FlyDSL
+    kernel's: C stored write-through (``cache_modifier=".wt"``, ``sc0 sc1``
+    there) and no fence, the tail's ``s_waitcnt vmcnt(0)`` having waited for the
+    stores to reach memory, where the copy engine reads them. The first launch
+    checks the compiled C stores (``RuntimeError`` if they are not). Elsewhere,
+    and with ``peer_uncached=False``, ``fence`` defaults to ``"leader"``: cached
+    stores and thread 0's system fence on every tile, the publication before.
+    ``fence`` takes ``cco_fusion_gemm_a2a_tile_done``'s other values
+    (``PRODUCER_FENCES``) too; cached stores with ``fence="none"`` are correct
+    only on an uncached window. ``fuse=False`` ignores both.
+    ``launch.publication`` is ``(peer_uncached, fence)`` fused, else None.
     """
     import torch
 
@@ -1060,6 +1103,10 @@ def compile_triton_gemm_a2a(
         raise ValueError(f"order={order!r} is not 'hook' or 'own'")
     if ctr_order not in ("monotonic", "acq_rel"):
         raise ValueError(f"ctr_order must be monotonic or acq_rel, got {ctr_order!r}")
+    if peer_uncached is None:
+        peer_uncached = fuse and write_through_default()
+    if fence is None:
+        fence = "none" if peer_uncached else "leader"
     if fence not in PRODUCER_FENCES:
         raise ValueError(
             f"fence must be one of {tuple(PRODUCER_FENCES)}, got {fence!r}"
@@ -1138,6 +1185,15 @@ def compile_triton_gemm_a2a(
         if k in config
     }
     kw = {} if extern_libs is None else {"extern_libs": extern_libs}
+    checked = []
+
+    def _run(kernel, *args, **kwargs):
+        # Write-through with no fence rests on the compiled C stores: once,
+        # compile without launching and check them first.
+        if hook["C_CACHE"] and not checked:
+            _check_write_through(kernel.warmup(*args, grid=grid, **kwargs))
+            checked.append(True)
+        kernel[grid](*args, **kwargs)
 
     def launch(A, B_T, C, A_scale, B_scale, c_m, c_n, dev_comm, win, stream=None):
         # Triton launches on torch's current stream, so the caller's has to be
@@ -1153,16 +1209,16 @@ def compile_triton_gemm_a2a(
             y = y.view(M, N)
         scm, scn = (N, 1) if cfg.staged else (y.stride(0), y.stride(1))
         if quant == "ptpc":
-            _gemm_a8w8_kernel[grid](
-                x, w.T, A_scale, B_scale, None, y, M, N, K,
+            _run(
+                _gemm_a8w8_kernel, x, w.T, A_scale, B_scale, None, y, M, N, K,
                 x.stride(0), x.stride(1), w.stride(1), w.stride(0),
                 0, scm, scn, int(dev_comm), int(win), False,
                 **kernel_config, NUM_XCDS=num_xcds, **hook, **kw,
             )  # fmt: skip
         elif quant == "blockscale":
             ws_t = B_scale.T
-            _gemm_a8w8_blockscale_kernel[grid](
-                x, w.T, y, A_scale, ws_t, M, N, K,
+            _run(
+                _gemm_a8w8_blockscale_kernel, x, w.T, y, A_scale, ws_t, M, N, K,
                 x.stride(0), x.stride(1), w.stride(1), w.stride(0),
                 0, scm, scn,
                 A_scale.stride(0), A_scale.stride(1), ws_t.stride(0), ws_t.stride(1),
@@ -1174,8 +1230,8 @@ def compile_triton_gemm_a2a(
         else:
             sa = A_scale.view(torch.uint8)
             sb = B_scale.view(torch.uint8)
-            _gemm_afp8wfp8_kernel[grid](
-                x, w.T, y, sa, sb, M, N, K,
+            _run(
+                _gemm_afp8wfp8_kernel, x, w.T, y, sa, sb, M, N, K,
                 x.stride(0), x.stride(1), w.stride(1), w.stride(0),
                 0, scm, scn,
                 sa.stride(0), sa.stride(1), sb.stride(0), sb.stride(1),
@@ -1190,6 +1246,7 @@ def compile_triton_gemm_a2a(
             )  # fmt: skip
 
     launch.config = config
+    launch.publication = (peer_uncached, fence) if fuse else None
     return launch
 
 

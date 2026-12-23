@@ -494,8 +494,10 @@ fence="leader"`. `fence` takes the other `PRODUCER_FENCES` values too. Cached
 stores with `fence="none"` are refused when the op's window is cached
 (`CCO_UNCACHED_WINDOW=0`); write-through needs nothing from the window. The
 Triton GEMM (`--gemm-impl triton`, `compile_triton_gemm_a2a`) takes the same
-two options with the same defaults: its fused C store is Triton's `.wt` store,
-`sc0 sc1` on gfx950.
+two options, with the same defaults on gfx942 and gfx950: its fused C store is
+Triton's `.wt` store, `sc0 sc1` there, and its first launch checks that in the
+compiled kernel. On other GPUs it defaults to cached stores and the leader
+fence.
 
 **Measured.** `sweep_inproc.py --arms publish` runs four arms at the op's tile,
 chunk rule and schedule:
