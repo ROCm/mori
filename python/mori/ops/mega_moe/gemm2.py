@@ -529,7 +529,9 @@ def epi_quant_half(
                 for j in (0, 1):
                     for r in range_constexpr(4):
                         if const_expr(j or r):
-                            a = a.maximumf(fabs_f32(fv[j][r]))
+                            a = fx.Float32(
+                                fxa.maxnumf(a, fabs_f32(fv[j][r]), fastmath=nnan)
+                            )
                 am.append(a)
         # reduce-scatter over the row's 4 lanes: 4 -> 2 -> 1 groups per lane
         keep = [hi32.select(am[k + 2], am[k]) for k in (0, 1)]
