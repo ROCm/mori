@@ -68,6 +68,7 @@ from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 
 from .dispatch import BAR_GROUP, BAR_STRIDE, memrealtime, tree_barrier
+from .gemm2 import G2_VER  # in the kernel name: the GEMM2 body is part of this kernel
 
 #: the int64 table GEMM2 and the combine read their scalars from (``g2_tab``), in this order
 G2_TAB = (
@@ -267,7 +268,7 @@ def compile_fused(
     FusedLds = fx.union(FusedLds)
 
     # fmt: off
-    @flyc.kernel(name=f"mega_moe_fused_c{num_cu}" + ("_nohandoffb" if skip_handoff_b else "") + ("_land" if land else "")
+    @flyc.kernel(name=f"mega_moe_fused_c{num_cu}_g2v{G2_VER}" + ("_nohandoffb" if skip_handoff_b else "") + ("_land" if land else "")
                       + ("_s1only" if S1_ONLY else "")
                       + ("" if rank is None else f"_r{rank}"),  # one dump per rank
                  known_block_size=[512, 1, 1])

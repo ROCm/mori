@@ -29,7 +29,9 @@ of ``K``. Every rank passes its shard and the same ``B [N, K]`` and gets back
 ``quant`` picks the GEMM, as on ``GemmA2AOp``: ``ptpc``, fp8 with per-token x
 per-channel scales (``kernels.py``), or ``bf16``, plain bf16 operands and no scales
 (``kernels_bf16.py``), which also takes an ``M`` that is not whole 256-row
-tiles, in 128-row granules (MiniMax-H3's 3968 tokens per rank).
+tiles, in 128-row granules (MiniMax-H3's 3968 tokens per rank). ``waves=4``
+runs bf16 on the 4-wave GEMM (``kernels_bf16_4w.py``), which returns the same
+bytes faster at MiniMax-H3's o-projection (README, "BF16 on four waves").
 
 Two modes, both over the copy engines:
 
@@ -59,17 +61,21 @@ import flydsl.expr as fx
 import torch
 
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
+from mori.cco import cco as _cco
 from mori.cco.device.flydsl.launch import PinnedLaunch
 from mori.tensor_utils import from_gpu_ptr
 
 from ..gemm_ar.op import FP8_DTYPES
 from .kernels import ACQUIRE_MODES, WAIT_MODES, build_phases, compile_a2a_gemm
 from .kernels_bf16 import compile_bf16_a2a_gemm
+from .kernels_bf16_4w import compile_bf16_a2a_gemm_4w
 from .layout import BF16_BYTES, FP8_BYTES, GRANULE_M, MAX_CHUNKS, A2aGemmConfig
 
 MODES = ("fused", "split")
 #: The GEMM's operands: per-token x per-channel scaled fp8, or plain bf16.
 QUANTS = ("ptpc", "bf16")
+#: The GEMM's waves per block: 8, or for bf16 4 (``kernels_bf16_4w``).
+WAVES = (8, 4)
 #: The tile the op compiles. ``BLOCK_M=128`` is expressible and slower (README).
 BLOCK_M = 256
 BLOCK_N = 256
@@ -77,10 +83,10 @@ BLOCK_N = 256
 #: o-projection (P=8, 3968 / 7808 / 11520 tokens per rank): 4 is the best count
 #: or within 2.2% of it at all three (README, "BF16").
 BF16_CHUNKS = 4
-#: bf16's band wait when ``wait`` is not given: at the op's 256x256 tile,
-#: ``segment`` took 1.13-1.44x ``tile``'s time under ``acquire="inv"`` (P=8,
-#: MiniMax-H3's o-projection at 3968 / 7808 / 11520 tokens per rank, 4 and 8
-#: bands), and 1.35-1.57x at 128x256 tiles.
+#: bf16's band wait when ``wait`` is not given. At MiniMax-H3's o-projection
+#: (P=8, 256x256) ``segment`` took 1.13-1.44x ``tile``'s time under
+#: ``acquire="inv"``, which invalidates per wave and segment, and under
+#: ``"none"`` it was still 0.9-3.2% slower with 4 bands, level with 8 (README).
 BF16_WAIT = "tile"
 
 
@@ -184,24 +190,50 @@ class A2aGemmOp:
         mode: str = "fused",
         chunks: int | None = None,
         wait: str | None = None,
-        acquire: str = "inv",
+        acquire: str | None = None,
         quant: str = "ptpc",
+        waves: int = 8,
     ):
         """``chunks`` / ``wait`` override the per-M defaults (``default_chunks``
         and ``default_wait`` for ptpc, ``BF16_CHUNKS`` and ``BF16_WAIT`` for
-        bf16). ``acquire="none"`` is what the README's fp8 tables use; it relies
-        on cco's default uncached window, so the default is ``inv``."""
+        bf16).
+
+        ``acquire`` is what a tile does once a band has landed, before it reads
+        it. ``None`` follows the op's window: ``"none"`` on an uncached one,
+        cco's default, where A's loads never hit a cached line, so there is
+        none to invalidate; ``"inv"``, a cache invalidate, on a cached one
+        (``CCO_UNCACHED_WINDOW=0``, or a HIP runtime before 7.14), where the
+        fused mode refuses ``"none"``. Split mode reads A after the exchange
+        has finished, with no band waits, so it takes either. ``op.acquire``
+        is the one it took.
+
+        ``waves=4`` takes the bf16 GEMM's 4-wave mainloop (``kernels_bf16_4w``):
+        the same tile, walk, bands and bytes as the 8-wave one. Its fused mode
+        waits per tile only, so it refuses ``wait="segment"`` (split mode has
+        no band waits and takes either), and its B offsets are 32-bit, so
+        ``n * k`` must stay below 2^31. fp8 runs 8 waves only."""
         self._closed = True  # a failed constructor leaves close() a no-op
         self.mem = self.win = self.dev_comm = None
         self._cache: dict[int, _Plan] = {}
 
         if quant not in QUANTS:
             raise ValueError(f"quant={quant!r} is not one of {QUANTS}")
+        if waves not in WAVES:
+            raise ValueError(f"waves={waves!r} is not one of {WAVES}")
+        if waves != 8 and quant != "bf16":
+            raise ValueError(
+                f"waves={waves} is the bf16 GEMM's; quant={quant!r} runs 8 waves"
+            )
         if mode not in MODES:
             raise ValueError(f"mode={mode!r} is not one of {MODES}")
         if wait is not None and wait not in WAIT_MODES:
             raise ValueError(f"wait={wait!r} is not one of {WAIT_MODES}")
-        if acquire not in ACQUIRE_MODES:
+        if waves == 4 and mode == "fused" and wait not in (None, "tile"):
+            raise ValueError(
+                f"waves=4's fused mode waits per tile only; wait={wait!r} is the "
+                f"8-wave GEMM's"
+            )
+        if acquire is not None and acquire not in ACQUIRE_MODES:
             raise ValueError(f"acquire={acquire!r} is not one of {ACQUIRE_MODES}")
         if chunks is not None and not 1 <= chunks <= MAX_CHUNKS:
             raise ValueError(f"chunks must be in [1, {MAX_CHUNKS}], got {chunks}")
@@ -209,12 +241,35 @@ class A2aGemmOp:
             raise ValueError(f"m_max must be >= 1, got {m_max}")
         if n % BLOCK_N:
             raise ValueError(f"n={n} must be a multiple of {BLOCK_N}")
+        # The 4-wave GEMM's B offsets and buffer size are 32-bit. Its compile
+        # refuses such a B too, but only at the first call, after the window is
+        # allocated. A's are bounded by the config's own check (operand_bytes
+        # below 2 GiB).
+        if waves == 4 and n * k >= 1 << 31:
+            raise ValueError(
+                f"waves=4 addresses B with 32-bit offsets: n*k={n * k} elements "
+                f"must be below 2^31"
+            )
+        # Without the invalidate a tile's loads of a landed band are safe only
+        # while no line of the window can be cached. Decided before any
+        # collective call (alloc_mem is one) from window_uncached(), the type
+        # of cco's default window, which every rank's alloc_mem takes: every
+        # rank refuses alike, rather than one raising while its peers wait.
+        uncached = _cco.window_uncached()
+        if acquire is None:
+            acquire = "none" if uncached else "inv"
+        elif acquire == "none" and mode == "fused" and not uncached:
+            raise ValueError(
+                "acquire='none' needs an uncached window, and cco's is cached "
+                "(CCO_UNCACHED_WINDOW=0, or a HIP runtime before 7.14): pass "
+                "acquire='inv' or leave it None"
+            )
         self.comm = comm
         self.rank = comm.rank
         self.world_size = comm.nranks
         self.n, self.k = n, k
         self.mode, self.chunks, self.wait, self.acquire = mode, chunks, wait, acquire
-        self.quant = quant
+        self.quant, self.waves = quant, waves
         self.elem_bytes = BF16_BYTES if quant == "bf16" else FP8_BYTES
         self.m_max = self.padded_m(m_max)
         # Validates world_size and K (a whole number of K steps per source, and
@@ -337,7 +392,9 @@ class A2aGemmOp:
             wait=self.wait_for(m),
             acquire=self.acquire,
         )
-        if self.quant == "bf16":
+        if self.quant == "bf16" and self.waves == 4:
+            gemm = compile_bf16_a2a_gemm_4w(cfg, self.rank, **common)
+        elif self.quant == "bf16":
             gemm = compile_bf16_a2a_gemm(cfg, self.rank, **common)
         else:
             gemm = compile_a2a_gemm(cfg, self.rank, **common)
@@ -548,6 +605,7 @@ __all__ = [
     "BF16_WAIT",
     "QUANTS",
     "MODES",
+    "WAVES",
     "A2aGemmOp",
     "bf16_bands",
     "default_chunks",

@@ -32,7 +32,6 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import time
 
@@ -40,7 +39,7 @@ import pytest
 
 from mori.ops.gemm_a2a import layout
 
-from . import kfd_settle
+from . import isa_4w, kfd_settle
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BENCH = REPO_ROOT / "benchmark" / "cco" / "flydsl" / "gemm_a2a" / "bench_gemm_a2a.py"
@@ -582,9 +581,8 @@ def test_order_chunk_plan_under_the_boundary_schedule():
 # the 4-wave GEMM's ISA (no GPU: compiled for gfx950, never launched)
 # --------------------------------------------------------------------------
 
-#: Compiles the 4-wave kernel (argv: fused | local, M, N, K) with the GPUs
-#: hidden. FlyDSL 0.5 returns before the launch under COMPILE_ONLY; 0.4 dumps
-#: the ISA, then fails to load the module.
+#: isa_4w.compile_isa's worker for gemm_a2a's 4-wave kernel (argv: fused |
+#: local, M, N, K).
 _ISA_WORKER = r"""
 import sys
 
@@ -608,58 +606,13 @@ except Exception as e:
 """
 
 
-def _isa_instructions(text):
-    """A final_isa.s's instructions: no directives, labels or comments."""
-    out = []
-    for line in text.splitlines():
-        s = line.split(";")[0].strip()
-        if s and not s.startswith(".") and not s.endswith(":"):
-            out.append(s)
-    return out
-
-
 @pytest.mark.parametrize("mode", ["fused", "local"])
 def test_bf16_4w_reads_its_accumulators_only_after_the_finish(tmp_path, mode):
-    """The 4-wave mainloop's MFMAs are inline asm on AGPR accumulators the loop
-    carries, and LLVM inserts no wait states after an MFMA it cannot see. So a
-    copy of an accumulator at the loop's entry, back-edge or exit would read
-    it before the MFMA wrote it: a wrong C with no error. Today's toolchains
-    coalesce every accumulator PHI: no AGPR is copied, and the store's
-    v_accvgpr_reads follow the last MFMA, after _finish's s_nops. A FlyDSL or
-    LLVM that does otherwise fails here. K=1024 takes the loop (16 K tiles:
-    tile 0, six pairs, three more)."""
+    """isa_4w's check on gemm_a2a's 4-wave kernel. K=1024 takes the loop (16
+    K tiles: tile 0, six pairs, three more)."""
     pytest.importorskip("flydsl")
-    dump = tmp_path / "dump"
-    env = dict(
-        os.environ,
-        CUDA_VISIBLE_DEVICES="",
-        HIP_VISIBLE_DEVICES="",
-        FLYDSL_GPU_ARCH="gfx950",
-        FLYDSL_COMPILE_COMPILE_ONLY="1",
-        FLYDSL_DEBUG_DUMP_ASM="1",
-        FLYDSL_DUMP_DIR=str(dump),
-        FLYDSL_RUNTIME_ENABLE_CACHE="0",
-        FLYDSL_RUNTIME_CACHE_DIR=str(tmp_path / "cache"),
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", _ISA_WORKER, mode, "640", "4096", "1024"],
-        env=env,
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=900,
-    )
-    files = list(dump.rglob("*_final_isa.s"))
-    assert len(files) == 1, proc.stdout[-3000:] + proc.stderr[-3000:]
-    ins = _isa_instructions(files[0].read_text())
-    mfma = [i for i, s in enumerate(ins) if s.startswith("v_mfma")]
-    reads = [i for i, s in enumerate(ins) if s.startswith("v_accvgpr_read")]
-    assert mfma and reads, (len(mfma), len(reads))
-    copies = [s for s in ins if s.startswith(("v_accvgpr_write", "v_accvgpr_mov"))]
-    assert not copies, copies[:8]
-    assert reads[0] > mfma[-1], "an accumulator is read before the last MFMA"
-    pad = ins[mfma[-1] + 1 : reads[0]]
-    assert pad.count("s_nop 7") >= 3, pad
+    ins = isa_4w.compile_isa(tmp_path, _ISA_WORKER, mode, 640, 4096, 1024)
+    isa_4w.check_accumulators(ins)
 
 
 # --------------------------------------------------------------------------

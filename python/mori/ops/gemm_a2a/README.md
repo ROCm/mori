@@ -716,7 +716,8 @@ shapes, around the 8-wave kernel's walk, staging map, store and tail. Every C
 element's MFMAs run in the 8-wave kernel's order, so the two return the same
 bytes (`test_gemm_a2a.py` checks it plain and fused, and on each of the
 mainloop's K paths), and the operator keeps its chunks and schedules. 8 stays
-the default.
+the default. The mainloop is `gemm_ar/_gemm_a16w16_4wave.py`, whose docstring
+has the design below.
 
 Measured at MiniMax-H3's `N = 21504` and `K = 5376`, P=8, on one node of 8x
 MI355X (bare metal; torch 2.11.0+rocm10.0.0, FlyDSL 0.5.5; 2026-12-18), with
