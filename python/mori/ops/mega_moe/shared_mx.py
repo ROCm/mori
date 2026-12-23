@@ -25,11 +25,11 @@
 MiniMax M3's MXFP4 checkpoint (``fp4``): E2M1 weights, x and activation (AITER's per_1x32 FP4 quant), the same tiles
 with a 128-byte K step as two 128-K MFMAs an accumulator.
 
-Workgroups 1.. take items by ticket after their GEMM2 phase, before handoff B: first the x quant items (one queue),
-then the GEMM1 items from 8 queues, one per XCD (workgroup ``bid`` runs on XCD ``bid % 8``), its own first and the
-others in turn after it (gemm1's ``xcd_order``), then the GEMM2 items from 8 such queues: GEMM1 queue ``x`` holds the
-column tiles ``c % 8 == x``, GEMM2 queue ``x`` the tiles ``n % 8 == x``, row block major, so an XCD's L2 keeps its
-slices of W1 / W2 and the row blocks its items share. Items:
+Workgroups 1.. take items by ticket after their GEMM2 phase, before the grid barrier: first the x quant items (one
+queue), then the GEMM1 items from 8 queues, one per XCD (workgroup ``bid`` runs on XCD ``bid % 8``), its own first and
+the others in turn after it (as GEMM1's lists, ``scheduler``), then the GEMM2 items from 8 such queues: GEMM1 queue ``x``
+holds the column tiles ``c % 8 == x``, GEMM2 queue ``x`` the tiles ``n % 8 == x``, row block major, so an XCD's L2 keeps
+its slices of W1 / W2 and the row blocks its items share. Items:
 
   x quant  32 rows an item, a wave a row (``make_shared_xquant``), written through.
   GEMM1    SH_BM rows x 128 activation columns c: x times W1's gate rows ``128 c ..`` and up rows
@@ -42,16 +42,16 @@ counter (thread 0 adds after every wave's stores retired; thread 0 of the waitin
 loads; the lines are first read after it is complete, so no acquire). Every wait ends: quant items wait for nothing and
 are taken first, GEMM1 items wait only for them, and a workgroup takes GEMM2 items only once it found every GEMM1
 queue empty. While its queue has more than _PFQ / _PFX tickets left, an item takes the next one under its first loads;
-near the end the workgroup takes one after the item, so the last items go to idle workgroups. The combine (after
-handoff B) adds the routed sum to them: ``bf16(f32(routed) + f32(shared))``.
+near the end the workgroup takes one after the item, so the last items go to idle workgroups. The combine (behind
+the grid barrier) adds the routed sum to them: ``bf16(f32(routed) + f32(shared))``.
 
 The GEMMs accumulate K ascending from zero in the 16x16x128 scaled MFMA (gemm_ar's 8-wave mxfp8 tile, its scales
-staged through LDS), the activation and its quant are the small path's (``_swiglu_oai_bf16`` / ``_silu_mul_bf16``
-with FP32 denormals flushed, ``_group_code``, ``_quant_words``): the framework's dense path (x quant -> MXFP8 GEMM ->
+staged through LDS), the activation and its quant are the small path's (``swiglu_oai_bf16`` / ``silu_mul_bf16``
+with FP32 denormals flushed, ``group_code``, ``quant_words``): the framework's dense path (x quant -> MXFP8 GEMM ->
 activation and quant -> MXFP8 GEMM) where its GEMMs are unsplit.
 
 Per workgroup the kernel stores the call's x and token count at its entry (``entry``) and its output and shared
-weights where the stage1 phase ends (``stash``, next to the GEMM2 table's loads), so the phase reads them back without
+weights where the GEMM1 phase ends (``stash``, next to the GEMM2 table's loads), so the phase reads them back without
 keeping kernel arguments live through GEMM1 and GEMM2. A rank launched with W1 = 0 has no rows in the phase: its output
 holds the dense shared expert already (the op's ``shared_dense`` rows) and the combine adds to it.
 """
@@ -59,6 +59,7 @@ holds the dense shared expert already (the op's ``shared_dense`` rows) and the c
 from types import SimpleNamespace
 
 import flydsl.expr as fx
+import torch
 from flydsl._mlir.dialects.fly_rocdl import TargetAddressSpace
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
@@ -74,32 +75,32 @@ from ..gemm_ar._gemm_a8w8_8wave import (
 )
 from ..gemm_ar._mxfp8_scale_lds import Mxfp8ScaleLds
 from ._vendor import comm_ops
-from ._vendor.mxfp4_gemm_common import global_typed_ptr, lds_typed_ptr, lds_vec_load
-from ._vendor.small.shared_expert import (
-    _FP32_DENORM_KEPT,
-    QUANT_GROUPS,
-    _group_code,
-    _pinned,
-    _quant_words,
-    _set_fp32_denormals,
-    _silu_mul_bf16,
-    _store_quant,
-    _swiglu_oai_bf16,
-    make_shared_xquant,
-)
+from ._vendor.mxfp4_gemm_common import lds_typed_ptr, lds_vec_load
 from ._vendor.tensor_shim import buf_copy_store, ptr_buf_tensor
-from .gemm2 import opaque_i32
-from .lever2 import WT_CM
+from .device import WRITE_THROUGH, lane_ids, opaque_uniform, uniform_i32
+from .layouts import MINIMAX_M3_EP8, SHARED_MX, V4_PRO_EP8, V41_FLASH_EP8, Layout
+from .shared_phase import XCDS, columns_of, lds_word, phase_ops
+from .shared_small import (
+    FP32_DENORM_KEPT,
+    QUANT_GROUPS,
+    group_code,
+    make_shared_xquant,
+    pinned,
+    quant_words,
+    set_fp32_denormals,
+    shared_split,
+    silu_mul_bf16,
+    store_quant,
+    swiglu_oai_bf16,
+)
 
-#: in the kernel name (``fused``): bump when this module or a helper it calls changes
-SH_VER = 11
 #: rows of a GEMM item, of an x-quant item; activation columns of a GEMM1 item, hidden columns of a GEMM2 item
 SH_BM, SH_QR, SH_N1, SH_N2 = 128, 32, 128, 256
 #: rows of an A half, 16-row MFMA tiles of a wave in it
 _HALF, _NTA = SH_BM // 2, SH_BM // 64
 #: state (int32): [quant ticket, GEMM1 queues' tickets, GEMM2 queues' tickets | pad][quant items done per row
 #: block][GEMM1 items done per row block]
-_W0, _NX = 32, 8
+_W0 = 32
 #: an item prefetches its queue's next ticket while more than this many are left (the quant queue: every workgroup
 #: takes from it; an XCD queue: about twice its XCD's workgroups)
 _PFQ, _PFX = 256, 64
@@ -133,17 +134,6 @@ def _f8_buf(addr, nbytes):
         fx.Tensor(fx.make_view(fx.recast_iter(ty, it), fx.get_layout(t))),
         fx.make_layout(1, 1),
     )
-
-
-def _u32(v):
-    return fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v)))
-
-
-def _u64(v):
-    v = fx.Int64(v)
-    lo = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v & fx.Int64(0xFFFFFFFF))))
-    hi = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v >> fx.Int64(32))))
-    return (fx.Int64(hi) << fx.Int64(32)) | (fx.Int64(lo) & fx.Int64(0xFFFFFFFF))
 
 
 class _ScaleLds(Mxfp8ScaleLds):
@@ -273,12 +263,6 @@ def _scales(msk, ks, fp4):
     return tuple(list(zip(a, b)) for a, b in zip(lo, hi))
 
 
-def _lane():
-    tid = opaque_i32(fx.thread_idx.x)
-    wave = tid // fx.Int32(64)
-    return tid, tid % fx.Int32(64), wave, wave // fx.Int32(4), wave % fx.Int32(4)
-
-
 @comm_ops.traced
 def _to_lds(wl, v):
     if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
@@ -301,7 +285,7 @@ def _tile(lds, a_div, b_div, msk, a0, a1, b0, b1, K, wl, nxt, fp4=False):
     NCH = -(-KI // SPC)
     NIT = (KI - 2) // PER
     assert NIT >= 1
-    _, lane_id, wave_id, wave_m, wave_n = _lane()
+    _, lane_id, wave_id, wave_m, wave_n = lane_ids()
     mfma = _Mfma4(_NTA, 2) if fp4 else Mfma16x16x128(_NTA, 2)
     NACC = _NTA * 2
     a_g2s = G2SLoader(
@@ -385,7 +369,7 @@ def _tile(lds, a_div, b_div, msk, a0, a1, b0, b1, K, wl, nxt, fp4=False):
 
     init = [mfma.zero_value for _ in range_constexpr(4 * NACC)]
     # an opaque trip count keeps the loop rolled
-    for it, state in range(0, _u32(opaque_i32(fx.Int32(NIT))), 1, init=init):
+    for it, state in range(0, opaque_uniform(fx.Int32(NIT)), 1, init=init):
         k0 = fx.Int32(it) * fx.Int32(PER)
         cs = [Vec(v) for v in state]
         accs = (
@@ -467,7 +451,6 @@ def make_shared_phase(
     xs,
     aq,
     a_s,
-    swiglu_beta=1.0,
     act="swigluoai",
     qgroup=32,
     fp4=False,
@@ -476,13 +459,13 @@ def make_shared_phase(
     int64 a workgroup), ``xq`` / ``xs`` / ``aq`` / ``a_s`` (``sh_rows`` rows of x's and the activation's MXFP8 and
     their row-major E8M0 scales): device addresses. ``act``: "swigluoai" or "silu" (clamped at ``swiglu_limit``);
     ``qgroup``: the x / activation quant group (32, or 128 in four equal 1x32 scale bytes); ``fp4``: MXFP4 weights,
-    x and activation (AITER's per_1x32 FP4 quant, group 32). Returns ``storage`` (the
-    phase's LDS struct), ``entry(bid, x, tokens)`` (thread 0, at the kernel's entry), ``stash(bid, out, w)``
-    (thread 0, after the stage1 phase; ``w``: the call's w1, w1_scale, w2, w2_scale), ``run(lds, bid)`` (a workgroup
-    >= 1, after its GEMM2 phase) and ``words`` (the state to zero after handoff B)."""
+    x and activation (AITER's per_1x32 FP4 quant, group 32). Returns the phase as
+    ``fused.compile_fused`` takes it."""
     H, NI = int(hidden), int(inter)
     assert H % 512 == 0 and H % SH_N2 == 0 and NI % SH_N1 == 0 and SH_BM % SH_QR == 0
-    assert NI // SH_N1 >= _NX and H // SH_N2 >= _NX  # every XCD queue has column tiles
+    assert (
+        NI // SH_N1 >= XCDS and H // SH_N2 >= XCDS
+    )  # every XCD queue has column tiles
     assert (
         act in ("swigluoai", "silu") and qgroup in QUANT_GROUPS and SH_N1 % qgroup == 0
     )
@@ -492,8 +475,8 @@ def make_shared_phase(
     # bytes of an x row, of an activation row
     HB, IB = (H // 2, NI // 2) if FP4 else (H, NI)
     STATE, CTX, XQ, XS, AQ, AS = (int(v) for v in (state, ctx, xq, xs, aq, a_s))
-    LIM, ALPHA, BETA = float(swiglu_limit), float(swiglu_alpha), float(swiglu_beta)
-    xrow = make_shared_xquant(model_dim=H, out_cm=WT_CM, group=QG, fp4=FP4)
+    LIM, ALPHA = float(swiglu_limit), float(swiglu_alpha)
+    xrow = make_shared_xquant(model_dim=H, out_cm=WRITE_THROUGH, group=QG, fp4=FP4)
     A_LDS = 128 * 128
     BMX = sh_blocks(max_tok)
 
@@ -511,67 +494,27 @@ def make_shared_phase(
         B_lds_next_1: fx.Array[fx.Float8E4M3FN, A_LDS, 16]
         W_lds: fx.Array[fx.Int32, 4, 16]
 
-    def _st64(idx, v):
-        global_typed_ptr(fx.Int64(CTX), T.i64, align=8)[idx] = fx.Int64(v)
+    ph = phase_ops(state, ctx, CTX_W)
 
-    def _stash(bid, k0, vals):
-        b8 = fx.Int32(bid) * fx.Int32(CTX_W)
-        for k, v in enumerate(vals):
-            _st64(b8 + fx.Int32(k0 + k), fx.Int64(v))
-
-    def entry(bid, x, tokens):
-        _stash(bid, 0, (fx.Int64(x), fx.Int64(fx.Int32(tokens))))
+    def entry(bid, call):
+        ph.put(bid, 0, call.x)
+        ph.put(bid, 1, fx.Int64(fx.Int32(call.tokens)))
 
     @comm_ops.traced
-    def stash(bid, out, w):
-        _stash(bid, 2, (fx.Int64(out), *w))
+    def stash(bid, call):
+        # (``call.out`` has the token count above bit 48)
+        w = call.w
+        for k, v in enumerate((fx.Int64(call.out) & fx.Int64((1 << 48) - 1), *w)):
+            ph.put(bid, 2 + k, v)
         # no shared weights (0): this rank's rows skip the phase
         if fx.Int64(w[0]) == fx.Int64(0):
-            _st64(fx.Int32(bid) * fx.Int32(CTX_W) + fx.Int32(1), fx.Int64(0))
-
-    def _ctx(bid, k):
-        return _u64(
-            global_typed_ptr(fx.Int64(CTX), T.i64, align=8)[
-                fx.Int32(bid) * fx.Int32(CTX_W) + fx.Int32(k)
-            ]
-        )
+            ph.put(bid, 1, 0)
 
     def _tokens(bid):
-        return fx.Int32(_ctx(bid, 1))
+        return fx.Int32(ph.get(bid, 1))
 
     def _w(bid, k):
-        return _ctx(bid, 3 + k)
-
-    def _cnt(word):
-        return fx.Int64(STATE) + fx.Int64(word) * fx.Int64(4)
-
-    @comm_ops.traced
-    def _publish(word):
-        # every wave's stores (written through) retired, then one add
-        rocdl.s_waitcnt(vmcnt=0)
-        fx.barrier()
-        if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
-            comm_ops.atomic_add_agent(_cnt(word), fx.Int32(1))
-
-    @comm_ops.traced
-    def _wait(word, need):
-        if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
-            comm_ops.spin_until_ge_i32_system(_cnt(word), need)
-        fx.barrier()
-
-    @comm_ops.traced
-    def _next(word):
-        # thread 0 takes the queue's next ticket (opaque address: no atomic optimizer)
-        nxt_ = fx.Int32(0)
-        if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
-            nxt_ = fx.Int32(
-                comm_ops.atomic_add_agent(
-                    fx.Int64(STATE)
-                    + fx.Int64(opaque_i32(fx.Int32(word) * fx.Int32(4))),
-                    fx.Int32(1),
-                )
-            )
-        return nxt_
+        return ph.get(bid, 3 + k)
 
     @comm_ops.traced
     def _prefetch(word, pf):
@@ -579,16 +522,17 @@ def make_shared_phase(
         # workgroup takes one after the item, so the last tickets go to idle workgroups)
         nxt_ = fx.Int32(0)
         if pf:
-            nxt_ = _next(word)
+            if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+                nxt_ = ph.ticket(word)
         return nxt_
 
     @comm_ops.traced
     def _xq_item(bid, q, wl, pf):
         nxt = _prefetch(0, pf)
         ntok = _tokens(bid)
-        x = _ctx(bid, 0)
-        _, lane, wave, _, _ = _lane()
-        wave = _u32(wave)
+        x = ph.get(bid, 0)
+        _, lane, wave, _, _ = lane_ids()
+        wave = uniform_i32(wave)
         for j in range_constexpr(SH_QR // 8):
             row = q * fx.Int32(SH_QR) + fx.Int32(j * 8) + wave
             if row < ntok:
@@ -598,7 +542,7 @@ def make_shared_phase(
                     xs=fx.Int64(XS) + fx.Int64(row) * fx.Int64(H // 32),
                     lane=lane,
                 )
-        _publish(fx.Int32(_W0) + q // fx.Int32(SH_BM // SH_QR))
+        ph.publish(fx.Int32(_W0) + q // fx.Int32(SH_BM // SH_QR))
         # after the publish's barrier: every wave has read this item's ticket
         _to_lds(wl, nxt)
 
@@ -607,7 +551,7 @@ def make_shared_phase(
         then a row pass: a lane 8 columns, a lane quad a 32-column group (a 16-lane row: 128) -> MXFP8, written
         through.
         """
-        tid, lane, _, wave_m, wave_n = _lane()
+        tid, lane, _, wave_m, wave_n = lane_ids()
         c00, c01, c10, c11 = accs
         mf = Mfma16x16x128(_NTA, 2)
         base = fx.Int32(fx.ptrtoint(lds.A_lds_cur_0.ptr))
@@ -619,13 +563,13 @@ def make_shared_phase(
                 for ti in range_constexpr(_NTA):
                     for tj in range_constexpr(2):
                         rnd[(h, ti, tj)] = tuple(
-                            _pinned(
+                            pinned(
                                 Vec(v[mf.idx(ti, tj)]).to(fx.BFloat16).bitcast(fx.Int32)
                             )
                             for v in (g, u)
                         )
-            _set_fp32_denormals(0)
-            rnd = {k: (_pinned(a), _pinned(b)) for k, (a, b) in rnd.items()}
+            set_fp32_denormals(0)
+            rnd = {k: (pinned(a), pinned(b)) for k, (a, b) in rnd.items()}
         for h, (g, u) in enumerate(((c00, c01), (c10, c11))):
             for ti in range_constexpr(_NTA):
                 r0 = (
@@ -639,12 +583,12 @@ def make_shared_phase(
                     )
                     if const_expr(SILU):
                         gw, uw = rnd[(h, ti, tj)]
-                        aw = _silu_mul_bf16([gw[0], gw[1]], [uw[0], uw[1]], LIM)
+                        aw = silu_mul_bf16([gw[0], gw[1]], [uw[0], uw[1]], LIM)
                     else:
                         gw = Vec(g[mf.idx(ti, tj)]).to(fx.BFloat16).bitcast(fx.Int32)
                         uw = Vec(u[mf.idx(ti, tj)]).to(fx.BFloat16).bitcast(fx.Int32)
-                        aw = _swiglu_oai_bf16(
-                            [gw[0], gw[1]], [uw[0], uw[1]], LIM, ALPHA, BETA
+                        aw = swiglu_oai_bf16(
+                            [gw[0], gw[1]], [uw[0], uw[1]], LIM, ALPHA, 1.0
                         )
                     for p in range_constexpr(2):
                         off = (
@@ -689,19 +633,19 @@ def make_shared_phase(
                 half[2 * k] | (half[2 * k + 1] << fx.Int32(16))
                 for k in range_constexpr(4)
             ]
-            code = _group_code(words, QG, FP4)
+            code = group_code(words, QG, FP4)
             grow = row0 + r
-            _store_quant(
+            store_quant(
                 aq_t,
                 (grow * fx.Int32(NI) + gcol) // fx.Int32(8),
-                _quant_words(words, code, FP4),
-                WT_CM,
+                quant_words(words, code, FP4),
+                WRITE_THROUGH,
             )
             sidx = grow * fx.Int32(NI // 32) + gcol // fx.Int32(32)
             buf_copy_store(as_t, writer.select(sidx, fx.Int32(0x7FFFFFF0)), fx.Int8(code), fx.Int8,
-                           cache_modifier=WT_CM)  # fmt: skip
+                           cache_modifier=WRITE_THROUGH)  # fmt: skip
         if const_expr(SILU):
-            _set_fp32_denormals(_FP32_DENORM_KEPT)
+            set_fp32_denormals(FP32_DENORM_KEPT)
 
     @comm_ops.traced
     def _g1_item(lds, bid, r, c, wl, word, pf):
@@ -709,10 +653,10 @@ def make_shared_phase(
         row0 = r * fx.Int32(SH_BM)
         left = ntok - row0
         nr = (left < fx.Int32(SH_BM)).select(left, fx.Int32(SH_BM))
-        _wait(fx.Int32(_W0) + r, (nr + fx.Int32(SH_QR - 1)) // fx.Int32(SH_QR))
+        ph.wait(fx.Int32(_W0) + r, (nr + fx.Int32(SH_QR - 1)) // fx.Int32(SH_QR))
         nxt = _prefetch(word, pf)
         w1, s1 = _w(bid, 0), _w(bid, 1)
-        _, lane, wave_id, wave_m, wave_n = _lane()
+        _, lane, wave_id, wave_m, wave_n = lane_ids()
         msk = _ScaleLds(
             fx.Int64(XS), ntok * fx.Int32(H // 32), s1, fx.Int32(2 * NI * (H // 32)), H, row0,
             (c * fx.Int32(SH_N1), fx.Int32(NI) + c * fx.Int32(SH_N1)), lane, wave_id,
@@ -724,10 +668,10 @@ def make_shared_phase(
             (fx.Int32(NI) + c * fx.Int32(SH_N1)) * fx.Int32(HB), HB, wl, nxt, FP4,
         )  # fmt: skip
         _g1_epilogue(lds, accs, row0, c, ntok)
-        _publish(fx.Int32(_W0) + fx.Int32(BMX) + r)
+        ph.publish(fx.Int32(_W0) + fx.Int32(BMX) + r)
 
     def _g2_epilogue(accs, out, row0, n, ntok):
-        _, lane, _, wave_m, wave_n = _lane()
+        _, lane, _, wave_m, wave_n = lane_ids()
         mf = Mfma16x16x128(_NTA, 2)
         out_t = ptr_buf_tensor(
             out, fx.BFloat16, num_records_bytes=ntok * fx.Int32(H * 2)
@@ -760,10 +704,10 @@ def make_shared_phase(
     def _g2_item(lds, bid, r, n, wl, word, pf):
         ntok = _tokens(bid)
         row0 = r * fx.Int32(SH_BM)
-        _wait(fx.Int32(_W0) + fx.Int32(BMX) + r, fx.Int32(NC1))
+        ph.wait(fx.Int32(_W0) + fx.Int32(BMX) + r, fx.Int32(NC1))
         nxt = _prefetch(word, pf)
         w2, s2 = _w(bid, 2), _w(bid, 3)
-        _, lane, wave_id, wave_m, wave_n = _lane()
+        _, lane, wave_id, wave_m, wave_n = lane_ids()
         msk = _ScaleLds(
             fx.Int64(AS), ntok * fx.Int32(NI // 32), s2, fx.Int32(H * (NI // 32)), NI, row0,
             (n * fx.Int32(SH_N2), n * fx.Int32(SH_N2) + fx.Int32(128)), lane, wave_id,
@@ -774,18 +718,7 @@ def make_shared_phase(
             row0 * fx.Int32(IB), (row0 + fx.Int32(_HALF)) * fx.Int32(IB), n * fx.Int32(SH_N2 * IB),
             (n * fx.Int32(SH_N2) + fx.Int32(128)) * fx.Int32(IB), IB, wl, nxt, FP4,
         )  # fmt: skip
-        _g2_epilogue(accs, _ctx(bid, 2), row0, n, ntok)
-
-    def _tick(wl):
-        return _u32(fx.ptr_load(lds_typed_ptr(wl, T.i32), result_type=T.i32))
-
-    @comm_ops.traced
-    def _take(wl, word):
-        # the barrier first: every wave has read the last ticket
-        fx.barrier()
-        _to_lds(wl, _next(word))
-        fx.barrier()
-        return _tick(wl)
+        _g2_epilogue(accs, ph.get(bid, 2), row0, n, ntok)
 
     @comm_ops.traced
     def run(lds, bid):
@@ -795,74 +728,148 @@ def make_shared_phase(
         wl = fx.Int32(fx.ptrtoint(lds.W_lds.ptr))
         # an item prefetches its queue's next ticket while more than _PFQ / _PFX are left, else the workgroup takes
         # one after it
-        t_ = _take(wl, 0)
+        t_ = ph.take(wl, 0)
         while t_ < nq:
             pf = nq - t_ > fx.Int32(_PFQ)
             _xq_item(bid, t_, wl, pf)
             fx.barrier()
             if pf:
-                t_ = _tick(wl)
+                t_ = lds_word(wl)
             else:
-                t_ = _take(wl, 0)
-        xcd = fx.Int32(bid) % fx.Int32(_NX)
+                t_ = ph.take(wl, 0)
+        xcd = fx.Int32(bid) % fx.Int32(XCDS)
         # GEMM1 queues, then GEMM2 queues: no GEMM2 item is taken while a GEMM1 item is untaken
-        for k in range(0, _NX, 1):
-            x = (xcd + fx.Int32(k)) % fx.Int32(_NX)
-            # this queue's column tiles: x, x + 8, ..
-            k1 = (fx.Int32(NC1 + _NX - 1) - x) // fx.Int32(_NX)
+        for k in range(0, XCDS, 1):
+            x = (xcd + fx.Int32(k)) % fx.Int32(XCDS)
+            k1 = columns_of(NC1, x)
             word = fx.Int32(1) + x
-            u_ = _take(wl, word)
+            u_ = ph.take(wl, word)
             while u_ < nrb * k1:
                 pf = nrb * k1 - u_ > fx.Int32(_PFX)
                 r = u_ // k1
-                _g1_item(lds, bid, r, x + (u_ - r * k1) * fx.Int32(_NX), wl, word, pf)
+                _g1_item(lds, bid, r, x + (u_ - r * k1) * fx.Int32(XCDS), wl, word, pf)
                 fx.barrier()
                 if pf:
-                    u_ = _tick(wl)
+                    u_ = lds_word(wl)
                 else:
-                    u_ = _take(wl, word)
-        for k in range(0, _NX, 1):
-            x = (xcd + fx.Int32(k)) % fx.Int32(_NX)
-            k2 = (fx.Int32(NC2 + _NX - 1) - x) // fx.Int32(_NX)
-            word = fx.Int32(1 + _NX) + x
-            v_ = _take(wl, word)
+                    u_ = ph.take(wl, word)
+        for k in range(0, XCDS, 1):
+            x = (xcd + fx.Int32(k)) % fx.Int32(XCDS)
+            k2 = columns_of(NC2, x)
+            word = fx.Int32(1 + XCDS) + x
+            v_ = ph.take(wl, word)
             while v_ < nrb * k2:
                 pf = nrb * k2 - v_ > fx.Int32(_PFX)
                 r = v_ // k2
-                _g2_item(lds, bid, r, x + (v_ - r * k2) * fx.Int32(_NX), wl, word, pf)
+                _g2_item(lds, bid, r, x + (v_ - r * k2) * fx.Int32(XCDS), wl, word, pf)
                 fx.barrier()
                 if pf:
-                    v_ = _tick(wl)
+                    v_ = lds_word(wl)
                 else:
-                    v_ = _take(wl, word)
+                    v_ = ph.take(wl, word)
 
     return SimpleNamespace(
         storage=ShStorage,
         entry=entry,
         stash=stash,
+        front=None,
+        middle=None,
         run=run,
-        plane=False,
         words=sh_state_words(max_tok),
         state=STATE,
-        ver=f"{SH_VER}{'f4' if FP4 else ''}",
-        key=repr(
-            (
-                SH_VER,
-                H,
-                NI,
-                BMX,
-                LIM,
-                ALPHA,
-                BETA,
-                SILU,
-                QG,
-                FP4,
-                STATE,
-                CTX,
-                XQ,
-                XS,
-                AQ,
-                AS,
-            )
-        ),
     )
+
+
+# --- the op's side ------------------------------------------------------------------------------------------------
+
+#: calls of at least these many tokens a rank take ``shared_dense`` where given: the dense GEMMs beat the tiles
+DENSE_FROM = {MINIMAX_M3_EP8: 8192, V4_PRO_EP8: 8192, V41_FLASH_EP8: 6144}
+
+
+class SharedMx:
+    """The big path's MX shared expert of one op: its buffers and its phases."""
+
+    def __init__(
+        self, shape: Layout, *, act, swiglu_limit, swiglu_alpha, max_tok, num_cu, device
+    ):
+        self.shape = shape
+        self.grid, group = SHARED_MX[shape]
+        rows, u8 = sh_rows(max_tok), dict(dtype=torch.uint8, device=device)
+        # MXFP8 rows and scales of x and of the activation, the phase's counters, per-workgroup call scalars
+        self.xq = torch.empty(rows * shape.hidden, **u8)
+        self.xs = torch.empty(rows * shape.hidden // 32, **u8)
+        self.aq = torch.empty(rows * shape.inter, **u8)
+        self.a_s = torch.empty(rows * shape.inter // 32, **u8)
+        self.state = torch.zeros(
+            sh_state_words(max_tok), dtype=torch.int32, device=device
+        )
+        self.ctx = torch.zeros(num_cu * CTX_W, dtype=torch.int64, device=device)
+        self._kw = dict(
+            hidden=shape.hidden,
+            inter=shape.inter,
+            swiglu_limit=swiglu_limit,
+            swiglu_alpha=swiglu_alpha,
+            max_tok=max_tok,
+            act=act,
+            qgroup=group,
+            **{
+                k: getattr(self, k).data_ptr()
+                for k in ("state", "ctx", "xq", "xs", "aq", "a_s")
+            },
+        )
+        self._phases = {}
+
+    def checked(self, sw):
+        """``sw`` (``MegaMoeSharedWeights``) checked against the layout and viewed as bytes."""
+        if sw is None:
+            raise ValueError(
+                "this MegaMoeOp computes the shared expert (shared_inter): expert_weights needs shared= "
+                "(preshuffle_weights(..., shared=preshuffle_shared_weights(...)))"
+            )
+        grid, device = self.grid, self.xq.device
+        if sw.fmt not in ("mxfp8", "mxfp4") or (sw.fmt == "mxfp4" and grid != "1x32"):
+            raise ValueError(
+                f"shared: weights {sw.fmt!r}; this layout's shared expert takes mxfp8"
+                + (" or mxfp4" if grid == "1x32" else "")
+            )
+        vb = 2 if sw.fmt == "mxfp4" else 1  # values a byte
+        h, i = self.shape.hidden, self.shape.inter
+        for name, t, want in (
+            ("w1", sw.w1, (2 * i, h // vb)),
+            ("w1_scale", sw.w1_scale, (2 * i, h // 32)),
+            ("w2", sw.w2, (h, i // vb)),
+            ("w2_scale", sw.w2_scale, (h, i // 32)),
+        ):
+            if tuple(t.shape) != want or t.element_size() != 1 or t.device != device:
+                raise ValueError(
+                    f"shared.{name} must be a one-byte {want} on {device}, got {tuple(t.shape)} {t.dtype} on {t.device}"
+                )
+        got = {1: "1x32", 32: "32x32", 128: "128x128"}.get(
+            sw.scale_block, sw.scale_block
+        )
+        if got != grid:
+            raise ValueError(
+                f"shared: this layout's dense shared expert takes {grid} weight scales, got {got} (pass the checkpoint's "
+                "scales to preshuffle_shared_weights / from_preshuffled)"
+            )
+        return sw._replace(
+            **{f: getattr(sw, f).contiguous().view(torch.uint8) for f in sw._fields[:4]}
+        )
+
+    def phase(self, fp4: bool):
+        """The kernel's phase for MXFP8 or MXFP4 weights."""
+        if fp4 not in self._phases:
+            self._phases[fp4] = make_shared_phase(**self._kw, fp4=fp4)
+        return self._phases[fp4]
+
+    def same_bits(self, tokens: int, fp4: bool) -> bool:
+        """Whether the phase gives ``tokens`` rows the dense path's bits: its GEMM1 does not split K (MXFP4: never)."""
+        if fp4:
+            return True
+        shape = self.shape
+        return shared_split(tokens, shape.hidden, shape.inter, self.grid) in (None, 1)
+
+    def dense_rows(self, tokens: int, fp4: bool) -> bool:
+        """Whether a rank with ``tokens`` rows runs the dense shared expert where given: for its bits, or it is faster."""
+        faster = tokens >= DENSE_FROM.get(self.shape, tokens + 1)
+        return tokens > 0 and (faster or not self.same_bits(tokens, fp4))

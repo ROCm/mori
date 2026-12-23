@@ -26,40 +26,27 @@
 #
 #     SPDX-License-Identifier: Apache-2.0
 #     Copyright (c) 2025 FlyDSL Project Contributors
+#
+# From aiter 66f3ad1ee5 aiter/ops/flydsl/kernels/mega_moe/mega_moe_fused_gemm.py (only load_at and store_at, on an address).
 
-"""Vendored from aiter ``aiter/ops/flydsl/kernels/mega_moe/dispatch.py`` at bc55ab2cc: only the definitions the
-MegaMoE operator uses, unchanged. mori does not depend on aiter, so they are
-copied rather than imported."""
+"""Typed loads and stores at a raw device address, at any element offset."""
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr.typing import T
-from . import comm_ops as comm_ops
+
+from .tensor_shim import _fx_value_elem, buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 
-@flyc.jit
-def _wave_inclusive_scan_i32(value, lane):
-    value_raw = value.ir_value()
-    zero_raw = fx.Int32(0).ir_value()
-    for shift, dpp in ((1, 0x111), (2, 0x112), (4, 0x114), (8, 0x118)):
-        remote = fx.rocdl.update_dpp(T.i32, zero_raw, value_raw, dpp, 0xF, 0xF, True)
-        value = (lane >= fx.Int32(shift)).select(value + fx.Int32(remote), value)
-        value_raw = value.ir_value()
-    source16 = (lane & fx.Int32(0x30)) - fx.Int32(1)
-    remote16 = fx.rocdl.ds_bpermute(T.i32, source16 * fx.Int32(4), value)
-    value = (lane >= fx.Int32(16)).select(value + fx.Int32(remote16), value)
-    source32 = (lane & fx.Int32(0x30)) - fx.Int32(17)
-    remote32 = fx.rocdl.ds_bpermute(T.i32, source32 * fx.Int32(4), value)
-    return (lane >= fx.Int32(32)).select(value + fx.Int32(remote32), value)
+def _view(addr, elem, width):
+    # unit_stride=1: a wide access may start at any element offset.
+    return ptr_buf_tensor(addr, elem, unit_elems=width, unit_stride=1)
 
 
-@flyc.jit
-def _wave_reduce_max_i32(value, lane):
-    for distance in (1, 2, 4, 8, 16, 32):
-        peer = fx.Int32(
-            fx.rocdl.ds_bpermute(
-                T.i32, (lane ^ fx.Int32(distance)) * fx.Int32(4), value
-            )
-        )
-        value = (peer > value).select(peer, value)
-    return value
+def load_at(addr, index, elem=fx.Int32, width=1, cache_modifier=0):
+    """Load ``width`` x ``elem`` at element ``index``."""
+    return buf_copy_load(_view(addr, elem, width), index, elem, width, cache_modifier)
+
+
+def store_at(value, addr, index, cache_modifier=0):
+    """Store ``value`` (scalar or vector) at element ``index``."""
+    elem, width = _fx_value_elem(value)
+    buf_copy_store(_view(addr, elem, width), index, value, elem, width, cache_modifier)

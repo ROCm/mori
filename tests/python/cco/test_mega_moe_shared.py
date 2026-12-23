@@ -19,21 +19,12 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""MegaMoeOp(shared_inter=) on the small path (MiniMax M3, DeepSeek V4.1 Flash, V4 Pro): routed + shared expert in
-one launch, bit for bit against the routed-only op plus ATOM's dense shared expert (M3: ``mm_atom_ref``; DeepSeek V4:
-ATOM's Expert on block-scaled weights), with ``routed.add_(shared)``.
-
-Every case runs ``mm_shared_check.py --part check`` (one torchrun): eager calls at the decode token counts and every
-GEMM1 K split, per-rank token counts with empty ranks and mixed splits, a late rank, back-to-back graph replays with
-fresh inputs, back-to-back calls with a late rank, the routed-only fallback with ``shared_dense``, a routed op with
-``shared_dense`` (its routed sum plus it), and the arguments the constructor and a call refuse. The big path of every
-layout (m_max 4096): eager calls up to m_max, per-rank token counts with empty ranks, graph replays, a late rank and
-the split-K row counts with ``shared_dense``.
-
-MiniMax M3's MXFP4 checkpoint (``--fp4``, inputs with a power of two per 1x32 group) against ATOM's dense FP4 chain:
-bit for bit at the token counts where AITER's two dense FP4 GEMMs accumulate K in ascending order (checked first
-against the K-ascending kernel, else skipped); elsewhere bit for bit with that chain on the K-ascending kernel and,
-against ATOM's, a small share of BF16 values off, each by a small share of its row's largest value.
+"""``MegaMoeOp(shared_inter=)`` (MiniMax M3, DeepSeek V4.1 Flash, V4 Pro) against the routed-only op plus ATOM's dense
+shared expert, bit for bit (``mega_moe_shared_worker.py``, one launch a test): the small path at the worker's decode
+T (``_TOKENS``, 14 to 19 a net: the K-split rows and the bucket edges), uneven and empty ranks, a late rank, graph
+replays, back-to-back calls, the routed-only fallback with ``shared_dense``, a routed op with ``shared_dense``, and
+what the constructor refuses; the big path (m_max 4096) up to m_max, with ``shared_dense`` at the split-K row counts.
+MiniMax M3's MXFP4 checkpoint against ATOM's dense FP4 chain. Needs aiter and Triton.
 """
 
 from __future__ import annotations
@@ -49,7 +40,7 @@ pytest.importorskip("flydsl")
 pytest.importorskip("triton")
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
-WORKER = pathlib.Path(__file__).with_name("mm_shared_check.py")
+WORKER = pathlib.Path(__file__).with_name("mega_moe_shared_worker.py")
 _gpus = kfd_settle.need_gpus
 
 
@@ -63,8 +54,6 @@ def _check(
     pytest.importorskip("aiter")
     out = kfd_settle.torchrun(
         WORKER,
-        "--part",
-        "check",
         "--net",
         net,
         "--cases",
@@ -73,7 +62,7 @@ def _check(
         str(m_max),
         *(["--fp4"] if fp4 else []),
         world=world,
-        timeout=1800,
+        timeout=600,
         cwd=REPO_ROOT,
     )
     lines = [ln for ln in out.splitlines() if ln.startswith("CHECK")]
@@ -133,7 +122,7 @@ def test_shared_big_path_ep4_matches_the_dense_shared_expert(net):
 
 @_gpus(8)
 def test_mxfp4_shared_mode_ep8_matches_the_dense_shared_expert():
-    """MiniMax M3's MXFP4 shared expert on the small path at EP8: every decode T bit for bit."""
+    """MiniMax M3's MXFP4 shared expert on the small path at EP8: the worker's decode T bit for bit."""
     _check(8, fp4=True)
 
 

@@ -20,8 +20,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 #
-# The MegaMoE layer (EP dispatch, GEMM1 + SiLU, GEMM2, combine) in one persistent kernel over cco
-# SDMA, gfx950. See README.md. `weights` is plain torch and stays eagerly importable; the op needs
+# The MegaMoE layer (EP dispatch, GEMM1 + activation, GEMM2, combine) in one kernel launch over cco,
+# gfx950. See README.md. `weights` is plain torch and stays eagerly importable; the op needs
 # FlyDSL and resolves on first access, as in mori.ops.gemm_ar.
 import importlib
 

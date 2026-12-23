@@ -33,8 +33,6 @@ from typing import NamedTuple
 import torch
 
 _N_LANE, _K_PACK = 16, 16  # shuffle_weight's ``layout``
-#: the shared expert's weight formats (MegaMoeSharedWeights.fmt)
-SHARED_FORMATS = ("mxfp8", "mxfp4", "bf16")
 
 
 def _shuffle_weight(w: torch.Tensor, gate_up: bool) -> torch.Tensor:
@@ -52,21 +50,14 @@ def _shuffle_weight(w: torch.Tensor, gate_up: bool) -> torch.Tensor:
 
 
 def _shuffle_scale(s: torch.Tensor, experts: int, gate_up: bool) -> torch.Tensor:
-    """``[E * N, K // 32]`` e8m0 -> the scale order of the a16w4 MFMA (two 4-scale dwords per tile-K
-    group; K // 32 is padded to a multiple of 8 with 1.0)."""
+    """``[E * N, K // 32]`` e8m0 -> the scale order of the a16w4 MFMA: two 4-scale dwords per tile and 256 K."""
     rows, k = s.shape
     if k % 8:
-        pad = torch.full(
-            (rows, (k + 7) // 8 * 8), 0x7F, dtype=torch.uint8, device=s.device
-        )
-        pad[:, :k] = s
-        s, k = pad, pad.shape[1]
+        raise ValueError(f"weights: K must be a multiple of 256, got {32 * k}")
     n = rows // experts
     k_pack, n_pack, n_lane = 2, 2, 16
     k_lane = 64 // n_lane
     k1, n1 = k // k_pack // k_lane, n // n_lane // n_pack
-    if 32 * k * k_pack * k_lane < 256:
-        raise ValueError("K must be at least 256")
     if gate_up:
         x = s.view(experts, n_pack, n1, n_lane, k1, k_pack, k_lane).permute(
             0, 2, 4, 6, 3, 5, 1
@@ -179,11 +170,11 @@ def _shared_checked(w1, w1_scale, w2, w2_scale) -> MegaMoeSharedWeights:
     ):
         el = " // 2" if fp4 else ""
         raise ValueError(
-            f"shared expert ({SHARED_FORMATS[fp4]}): w1 [2 * inter, hidden{el}], w1_scale [2 * inter, hidden // 32], "
+            f"shared expert ({'mxfp4' if fp4 else 'mxfp8'}): w1 [2 * inter, hidden{el}], w1_scale [2 * inter, hidden // 32], "
             f"w2 [hidden, inter{el}], w2_scale [hidden, inter // 32] (inter, hidden multiples of {32 * vb}), got "
             f"{[tuple(x.shape) for x in t]}"
         )
-    return MegaMoeSharedWeights(*t, scale_block=b1, fmt=SHARED_FORMATS[fp4])
+    return MegaMoeSharedWeights(*t, scale_block=b1, fmt="mxfp4" if fp4 else "mxfp8")
 
 
 def _shared_bf16(w1, w2) -> MegaMoeSharedWeights:
@@ -213,7 +204,7 @@ def preshuffle_shared_weights(ws1, ws1_scale, ws2, ws2_scale) -> MegaMoeSharedWe
     128x128 ``[rows // 128, cols // 128]``) are expanded to those. MXFP4 (MiniMax M3's other checkpoint): ``ws1``
     ``[2 * shared_inter, hidden // 2]`` and ``ws2`` ``[hidden, shared_inter // 2]`` (``torch.float4_e2m1fn_x2`` or
     ``uint8``, two values a byte, the lower K index in the low nibble), the same 1x32 scales. About 58 MB a layer at
-    MiniMax M3's shape (MXFP4: 29 MB). Run it once, at load time.
+    MiniMax M3's shape (MXFP4: 30 MB). Run it once, at load time.
 
     BF16 (Kimi K3): ``ws1`` and ``ws2`` ``torch.bfloat16``, both scales None; wrapped in place, no copy.
     """
@@ -243,7 +234,7 @@ class MegaMoeWeights(NamedTuple):
     def from_aiter(cls, w1, w1_scale, w2, w2_scale, *, shared=None) -> "MegaMoeWeights":
         """Wrap weights already shuffled for aiter's MegaMoE, without shuffling them again: aiter's
         ``shuffle_weight_a16w4`` / ``shuffle_scale_a16w4`` (the ``is_guinterleave`` path) as of aiter
-        ``bc55ab2cc``, the commit ``_vendor`` copies. Checks the shapes: ``w1`` ``[E, 2 * inter, hidden // 2]``
+        ``bc55ab2cc``. Checks the shapes: ``w1`` ``[E, 2 * inter, hidden // 2]``
         and ``w2`` ``[E, hidden, inter // 2]``, one byte per element (two fp4 values), and scales of
         ``E * 2 * inter * hidden // 32`` and ``E * hidden * inter // 32`` bytes."""
         if (
@@ -293,6 +284,7 @@ def preshuffle_weights(w1, w1_scale, w2, w2_scale, *, shared=None) -> MegaMoeWei
     E = w1.shape[0]
     s1 = w1_scale.contiguous().view(torch.uint8).reshape(-1, w1_scale.shape[-1])
     s2 = w2_scale.contiguous().view(torch.uint8).reshape(-1, w2_scale.shape[-1])
+    MegaMoeWeights.from_aiter(w1, s1, w2, s2)  # the shapes, before the order is lost
     return MegaMoeWeights(
         _shuffle_weight(w1, gate_up=True),
         _shuffle_scale(s1, E, gate_up=True),

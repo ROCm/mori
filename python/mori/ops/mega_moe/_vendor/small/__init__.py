@@ -19,12 +19,9 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""aiter's small-input MegaMoE kernel (66f3ad1ee5 mega_moe_small_m.py, with parts of b5d9d1bac9's), vendored for
-MegaMoeOp's small path.
+"""aiter's small-input MegaMoE kernel (66f3ad1ee5 mega_moe_small_m.py, with parts of b5d9d1bac9's), cut to the
+settings of ``mori.ops.mega_moe.small_config`` and extended (``kernel``'s head says by what).
 
-Self-contained: nothing here imports from the parent ``_vendor`` (the big path's JIT keys stay as they are).
-``kernel.compile_mega_moe_stage1`` is aiter's compile function plus mori's compile kwargs: ``swiglu_alpha``,
-``coh``, ``w2_args``, the settings in config.EXTRA_KWARGS, and the test-only ``stamps`` / ``skew_rows`` / ``g1_pf`` /
-``prod_spread``;
-config.py (host side) holds the per-bucket kwargs.
+``kernel``: the kernel and its launcher; ``producer``, ``combine``, ``scatter``: its dispatch, combine and row return;
+``gemm_ring``: the GEMM1 / GEMM2 units; ``table``: the dispatch table's words and the rank-local buffers.
 """

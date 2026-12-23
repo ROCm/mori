@@ -19,135 +19,25 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""The small-call path of ``MegaMoeOp``: aiter's small-input kernel (quant, dispatch, GEMM1, GEMM2 and
-combine in one launch, ``_vendor/small``) on its own cco window.
+"""The small-call path of ``MegaMoeOp``: one launch of the small-input kernel (``_vendor/small``: quant, dispatch,
+GEMM1, GEMM2 and combine) on a cco window of its own.
 
-Every call is one launch with no host work: each rank picks its own token bucket, the
-launch protocol (epoch / parity words, double-buffered counters) is the same in every bucket. The window holds
-what peers write: token rows and scales, the routes' srcmap and weights, the expert counters, the source flags, the
-combine input, the per-token GEMM2 counts and the combine flags. GEMM1's output reuses the op's
-``tables.out``. The layout functions here import nothing heavy (the CPU test loads this file alone).
+A call needs no host work: each rank picks its own token bucket (``small_config``), and the launch protocol (epoch and
+parity words, double-buffered counters) is the same in every bucket. The window holds what peers write: token rows and
+scales, the routes' srcmap and weights, the expert counters, the source flags, the combine input, the per-token GEMM2
+counts and the combine flags. GEMM1's output is the op's ``tables.out``.
+
+torch, FlyDSL and the kernel are imported where they are used: the sizing functions work without them.
 """
 
 from __future__ import annotations
 
-import inspect
-import warnings
+from . import small_config as cfg
+from .layouts import ACT, NAMES, SHARED_MX, Layout
+from .tuning import small_top
 
-#: (world, experts per rank, hidden, inter, topk) of MiniMax M3 at EP8
-LAYOUT = (8, 16, 6144, 3072, 4)
-#: the layouts the small path supports (config.TABLES): MiniMax M3, DeepSeek V4 Pro and DeepSeek V4.1 Flash at EP8
-#: and EP4, Kimi K3 at EP8 (routed experts only)
-LAYOUTS = (
-    LAYOUT,
-    (4, 32, 6144, 3072, 4),
-    (8, 48, 7168, 3072, 6),
-    (8, 48, 5120, 2304, 6),
-    (4, 96, 5120, 2304, 6),
-    (4, 96, 7168, 3072, 6),
-    (8, 112, 3584, 3072, 16),
-)
-#: each layout's activation, the one auto turns the path on for (mirrors config.LAYOUT_ACT)
-LAYOUT_ACT = dict(zip(LAYOUTS, ("swigluoai",) * 2 + ("silu",) * 4 + ("situv2",)))
-#: the layouts whose window has the arrive dispatch's count headers and arrival words (config's ``arrive``)
-ARRIVE_LAYOUTS = LAYOUTS[:4]
-#: token capacities per rank (aiter's DEFAULT_SMALL_M_MTPRS)
-CAPS = (256, 512)
 _ALIGN = 256
-# pg_touch bits that read the shared expert's weights (the kernel takes them in shared mode only)
-_PG_SHARED_BITS = 19
-#: aiter's DispatchSlot (mega_moe_small_m.py:97-144); checked against the kernel module's
-_SLOT = dict(
-    P2P_TOKEN=0,
-    P2P_SCALE=1,
-    P2P_WEIGHT=2,
-    P2P_SRCMAP=3,
-    P2P_RUNNING=4,
-    P2P_COUNT_DONE=5,
-    RUNNING=9,
-    COUNT_DONE=10,
-    LAUNCH_EPOCH=12,
-    WORK_HEAD=13,
-    GROUP_DONE=14,
-    G2_AQ=16,
-    G2_ASCALE=17,
-    G2_BQ=18,
-    G2_BSCALE=19,
-    G2_STIDS=21,
-    G2_SWEIGHTS=22,
-    G2_P2P_COMB_INP=24,
-    G2_CNT=25,
-    G2_READY=26,
-    FC_CNT=28,
-    FC_XDB=29,
-    FC_P2P_XDB=30,
-    FC_INP=31,
-    FC_OUT=32,
-    FC_TRECV=33,
-    PLAN_NV=34,
-    FC_XDB_OFF=35,
-    TOKEN_ROWS=36,
-    TOKEN_SCALES=37,
-    TOK_DONE_OFF=38,
-    SH_SYNC=39,
-    SH_ACT=40,
-    SH_ACT_SCALE=41,
-    SEND_CNT=42,
-)
-_TABLE_SIZE = 43
-#: LAUNCH_EPOCH word that holds the last launch's epoch (aiter's entry_slot)
-_ENTRY_SLOT = 10
-#: peer tables, one [world] i64 row each: (slot, window region)
-_P2P = (
-    ("P2P_TOKEN", "rows"),
-    ("P2P_SCALE", "scales"),
-    ("P2P_WEIGHT", "wts"),
-    ("P2P_SRCMAP", "srcmap"),
-    ("P2P_RUNNING", "running"),
-    ("P2P_COUNT_DONE", "count_done"),
-    ("G2_P2P_COMB_INP", "comb_inp"),
-    ("FC_P2P_XDB", "xdb"),
-)
-
-
-# --- layout and selection (pure) ---------------------------------------------------------------
-
-
-def small_window_layout(world: int, epr: int, topk: int, hidden: int, cap: int) -> dict:
-    """Byte offsets of the small window's regions (256 B aligned, the same on every rank), plus ``total``,
-    ``slots`` (fixed slots per expert, ``world * cap``), ``nvm`` and ``meta_rows`` (srcmap / wts words).
-    """
-    slots = -(-(world * cap) // 64) * 64
-    nvm = epr * slots + 256
-    meta = nvm + epr * slots  # two parity halves epr * slots apart (aiter SM:2454)
-    sizes = (
-        ("rows", world * cap * hidden),  # fp8 token rows, row src * cap + token
-        ("scales", world * cap * (hidden // 32)),  # their e8m0 scales
-        ("srcmap", 4 * meta),
-        ("wts", 4 * meta),
-        ("running", 4 * 2 * epr * world),  # expert counters, room for local_counts
-        ("count_done", 4 * 2 * world),  # source flags
-        (
-            "comb_inp",
-            max(world * cap, cap * topk) * 2 * hidden,
-        ),  # aiter's combine_input_numel
-        ("tok_done", 4 * 2 * cap),  # per-token GEMM2 counts, two halves
-        ("xdb", 8 * world),  # combine flags
-    )
-    if (world, epr, hidden, topk) in {(a, b, c, e) for a, b, c, _, e in ARRIVE_LAYOUTS}:
-        sizes += (
-            ("headers", 4 * 2 * world * epr),  # every source's count an expert
-            ("arrived", 4 * 2 * epr * slots),  # an arrival word a slot
-        )
-    lay, off = {}, 0
-    for name, n in sizes:
-        lay[name] = off
-        off += -(-n // _ALIGN) * _ALIGN
-    lay.update(total=off, slots=slots, nvm=nvm, meta_rows=meta)
-    return lay
-
-
-#: the regions peers write, in prod_ptr's order (the last two on ARRIVE_LAYOUTS)
+# the window's regions that the producers of other ranks write
 _PEER_REGIONS = (
     "rows",
     "scales",
@@ -160,633 +50,344 @@ _PEER_REGIONS = (
 )
 
 
-def peer_offsets(world: int, epr: int, topk: int, hidden: int, cap: int) -> tuple:
-    """The kernel's ``prod_ptr`` value: byte offsets of the regions peers write (the kernel adds a peer's base)."""
-    lay = small_window_layout(world, epr, topk, hidden, cap)
-    return tuple(lay[r] for r in _PEER_REGIONS if r in lay)
+# --- sizing and selection ----------------------------------------------------------------------
 
 
-def compile_kwargs(kw: dict) -> dict:
-    """A bucket's kwargs as the kernel takes them: ``prod_ptr`` True -> :func:`peer_offsets`."""
-    kw = dict(kw)
-    if kw.get("prod_ptr") and not isinstance(kw["prod_ptr"], tuple):
-        kw["prod_ptr"] = peer_offsets(
-            kw["fuse_npes"],
-            kw["experts_per_rank"],
-            kw["fuse_topk"],
-            kw["model_dim"],
-            kw["fuse_mtpr"],
-        )
-    return kw
-
-
-def peer_ptrs(dc, at: int, world: int) -> list:
-    """Address ``at`` of this rank's window memory at every rank, by rank (``dc``: a device communicator of the
-    window's communicator; its per-rank stride)."""
-    return [at + (p - dc.lsa_rank) * dc.per_rank_size for p in range(world)]
-
-
-def exchange_words(comm, dc, at: int, words) -> list:
-    """Every rank's i32 ``words`` (a tuple a rank, by rank) through the words at window address ``at``, restored
-    after; collective, needs no SDMA queue."""
-    import torch
-    from mori.tensor_utils import from_gpu_ptr
-
-    n = len(words)
-    mine = from_gpu_ptr(at, (n,), torch.int32)
-    keep = mine.clone()
-    mine.copy_(torch.tensor(list(words), dtype=torch.int32, device=mine.device))
-    torch.cuda.synchronize()
-    comm.barrier()
-    got = [
-        tuple(from_gpu_ptr(a, (n,), torch.int32).tolist())
-        for a in peer_ptrs(dc, at, comm.nranks)
+def small_window_layout(layout: Layout, cap: int) -> dict:
+    """Byte offsets of the small window's regions (256 B aligned, the same on every rank), plus ``total`` and ``nvm``
+    (GEMM1 rows)."""
+    world, epr, hidden, _, topk = layout
+    slots = world * cap  # an expert
+    nvm = epr * slots + 256
+    meta = nvm + epr * slots  # two launch-parity halves, epr * slots apart
+    sizes = [
+        ("rows", world * cap * hidden),  # fp8 token rows, row src * cap + token
+        ("scales", world * cap * (hidden // 32)),  # their e8m0 scales
+        ("srcmap", 4 * meta),
+        ("wts", 4 * meta),
+        ("running", 4 * 2 * epr * world),  # expert counters
+        ("count_done", 4 * 2 * world),  # source flags
+        ("comb_inp", cap * topk * 2 * hidden),  # row token * topk + slot
+        ("tok_done", 4 * 2 * cap),  # per-token GEMM2 counts, two halves
+        ("xdb", 8 * world),  # combine flags
     ]
-    comm.barrier()
-    mine.copy_(keep)
-    torch.cuda.synchronize()
-    comm.barrier()
-    return got
+    if epr <= cfg.ARRIVE_MAX_EPR:
+        sizes += [
+            ("headers", 4 * 2 * world * epr),  # every source's count an expert
+            ("arrived", 4 * 2 * epr * slots),  # an arrival word a slot
+        ]
+    lay, off = {}, 0
+    for name, n in sizes:
+        lay[name] = off
+        off += -(-n // _ALIGN) * _ALIGN
+    return dict(lay, total=off, nvm=nvm)
 
 
-def small_window_bytes(
-    cap: int, world: int = 8, epr: int = 16, topk: int = 4, hidden: int = 6144
-) -> int:
+def small_window_bytes(layout: Layout, cap: int) -> int:
     """Bytes of the small window at capacity ``cap`` (0: none)."""
-    return small_window_layout(world, epr, topk, hidden, cap)["total"] if cap else 0
+    return small_window_layout(layout, cap)["total"] if cap else 0
 
 
-def small_supported(*, world, epr, hidden, inter, topk, arch, num_cu, uncached) -> bool:
-    """Whether the small path can run: gfx950 with 256 CUs (the kernel splits work over 8 XCDs), a shape of
-    :data:`LAYOUTS`, and uncached cco windows (peer stores bypass the writer's L2)."""
-    return (
-        arch == "gfx950"
-        and num_cu == 256
-        and (world, epr, hidden, inter, topk) in LAYOUTS
-        and bool(uncached)
-    )
-
-
-def _auto_cap(m_max: int) -> int:
-    """``small=None``'s capacity on a supported layout: the smallest of :data:`CAPS` that holds ``m_max``, else 0."""
-    return next((c for c in CAPS if m_max <= c), 0)
+def _auto_cap(layout: Layout, m_max: int, b16: bool, shared: bool) -> int:
+    """The smallest capacity that holds the calls the small path takes."""
+    top = small_top(layout, b16, shared, m_max)
+    return next(c for c in cfg.CAPACITIES if top <= c)
 
 
 def small_cap_rule(
-    small,
+    small: int | None,
+    layout: Layout,
     *,
-    m_max,
-    world,
-    epr,
-    hidden,
-    inter,
-    topk,
-    act,
-    swiglu_limit,
-    arch,
-    num_cu,
-    uncached,
+    m_max: int,
+    b16: bool,
+    shared: bool,
+    act: str,
+    swiglu_limit: float,
+    arch: str,
+    num_cu: int,
+    uncached: bool,
 ) -> int:
-    """The constructor's capacity: ``None`` (auto) = 256 / 512 for ``m_max`` <= 256 / 512 on a supported
-    instance with its layout's activation (:data:`LAYOUT_ACT`) and, but for ``"situv2"``, a ``swiglu_limit``, else 0;
-    ``0`` = off; ``256`` / ``512`` = explicit (ValueError when unsupported, or with an activation other than the
-    layout's and the kernel's own ``"silu"``).
+    """The constructor's capacity (0: no small path). ``None``: what the layout's calls need (:func:`tuning.small_top`;
+    ``b16``: bf16 return rows, ``shared``: with a shared expert) where the path is supported (gfx950 with 256 CUs, a
+    layout of ``layouts.ACT``, uncached cco windows) with the layout's activation and, but for ``"situv2"``, a
+    ``swiglu_limit``. A capacity: that, ``ValueError`` when unsupported or with an activation other than the layout's
+    and ``"silu"``.
     """
-    ok = small_supported(
-        world=world,
-        epr=epr,
-        hidden=hidden,
-        inter=inter,
-        topk=topk,
-        arch=arch,
-        num_cu=num_cu,
-        uncached=uncached,
-    )
+    ok = arch == "gfx950" and num_cu == 256 and layout in ACT and bool(uncached)
     if small is None:
-        act_ok = act == LAYOUT_ACT.get((world, epr, hidden, inter, topk))
-        if not (ok and act_ok and (swiglu_limit > 0 or act == "situv2")):
-            return 0
-        return _auto_cap(m_max)
+        act_ok = act == ACT.get(layout) and (swiglu_limit > 0 or act == "situv2")
+        return _auto_cap(layout, m_max, b16, shared) if ok and act_ok else 0
     small = int(small)
     if small == 0:
         return 0
-    if small not in CAPS:
-        raise ValueError(f"small must be None, 0, 256 or 512, got {small}")
+    if small not in cfg.CAPACITIES:
+        raise ValueError(f"small must be None, 0, 256, 512 or 1024, got {small}")
     if not ok:
         raise ValueError(
-            f"small={small} needs gfx950 with 256 CUs, (world, experts per rank, hidden, inter, topk) in "
-            f"{LAYOUTS} and uncached cco windows; got {arch}, {num_cu} CUs, "
-            f"{(world, epr, hidden, inter, topk)}, uncached={bool(uncached)}: pass small=0"
+            f"small={small} needs gfx950 with 256 CUs, uncached cco windows and one of {', '.join(NAMES.values())}; "
+            f"got {arch}, {num_cu} CUs, uncached={bool(uncached)}, {layout}: pass small=0"
         )
-    want = LAYOUT_ACT[(world, epr, hidden, inter, topk)]
-    if act not in (want, "silu"):
+    if small > cfg.most_tokens(layout, shared):
         raise ValueError(
-            f"small={small}: the small path runs {(world, epr, hidden, inter, topk)} with act={want!r}, "
-            f"got act={act!r}: pass small=0"
+            f"small={small}: with {NAMES[layout]}'s shared expert the small path holds at most "
+            f"{cfg.most_tokens(layout, shared)} tokens"
+        )
+    if act not in (ACT[layout], "silu"):
+        raise ValueError(
+            f"small={small}: the small path runs {NAMES[layout]} with act={ACT[layout]!r}, got act={act!r}: pass small=0"
         )
     return small
 
 
-def small_window_cap(small, *, m_max, world, epr, hidden, topk) -> int:
-    """``window_bytes_for``'s capacity: a superset of :func:`small_cap_rule` (it knows no inter, act or
-    hardware, so auto counts every :data:`LAYOUTS` shape with ``m_max`` <= 512)."""
-    if small is None:
-        if (world, epr, hidden, topk) not in {
-            (w, e, h, k) for w, e, h, _, k in LAYOUTS
-        }:
-            return 0
-        return _auto_cap(m_max)
-    small = int(small)
-    return small if small in CAPS else 0
+def small_window_cap(
+    small: int | None, layout: Layout, m_max: int, b16: bool, shared: bool
+) -> int:
+    """The capacity to size the VMM for, at least :func:`small_cap_rule`'s (activation and hardware are not known
+    here, nor perhaps ``layout.inter``)."""
+    if small is not None:
+        return int(small) if int(small) in cfg.CAPACITIES else 0
+    known = (a for a in ACT if a._replace(inter=0) == layout._replace(inter=0))
+    return max((_auto_cap(a, m_max, b16, shared) for a in known), default=0)
 
 
-def small_selected(cap: int, m_max: int, max_tokens) -> bool:
-    """A call takes the small path iff the instance has one and the EP-wide hint (``m_max`` without one)
-    fits it: every input is the same on every rank."""
-    return cap > 0 and (m_max if max_tokens is None else max_tokens) <= cap
-
-
-def _params(f) -> set:
-    try:
-        return set(inspect.signature(f).parameters)
-    except (TypeError, ValueError):
-        return set()
+def peer_ptrs(dc, at: int, world: int) -> list:
+    """Address ``at`` of this rank's window memory at every rank, by rank (``dc``: a device communicator of the
+    window's communicator)."""
+    return [at + (p - dc.lsa_rank) * dc.per_rank_size for p in range(world)]
 
 
 # --- the runtime -----------------------------------------------------------------------------
 
 
 class SmallPath:
-    """One small-input runtime of an op: the window, the rank-local protocol words, the dispatch tables and
-    the per-bucket launchers (aiter's SmallMRuntime on a cco window).
+    """The small path of an op: the window, the rank-local protocol words, the dispatch table and a launcher per
+    bucket.
 
-    ``cap``: token capacity per rank (256 / 512). ``coh``: cache-scope level of the kernel (0 = aiter as is).
-    ``kmod``: the kernel module (``_vendor.small.kernel`` by default, or aiter's ``mega_moe_small_m``).
-    ``knobs``: compile-kwarg overrides, ``{0: every bucket, bucket: that bucket}``.
+    ``cap``: tokens a rank (one of ``small_config.CAPACITIES``).
 
-    Shared-expert mode (``op.shared_inter``): every launch also computes the rank's shared expert (MXFP8 weights in
-    ``w.shared``) and adds it to the routed sum (``_vendor/small/shared_expert.py``); its GEMM1 K split follows the
-    dense GEMM's for the call's rows (one kernel per bucket and split). A rank whose rows' dense kernels the tiles do
-    not reproduce, or whose token count is in config SH_DENSE_TOKENS, can launch the
-    routed-only variant of its bucket (``dense_rows``, ``routed_only``) and add the dense shared expert. MXFP4 shared
-    weights (``fp4``): split 1 at every token count (K ascending), their own kernels (``sh_fp4``).
+    Shared expert (``op.shared_inter``): the launch also computes the rank's shared expert (MXFP8 or MXFP4 weights
+    in ``w.shared``) and adds it to the routed sum. With MXFP8 weights its GEMM1 K split follows the dense GEMM's
+    for the call's rows, so the bits are the dense path's. A rank whose rows' dense kernels the tiles do not
+    reproduce, or whose token count is in ``small_config.DENSE_TOKENS``, can run the routed kernel (``dense_rows``,
+    ``routed_only``) and add the dense shared expert itself.
     """
 
-    def __init__(
-        self,
-        op,
-        cap: int,
-        coh: int = 0,
-        kmod=None,
-        knobs: dict | None = None,
-    ):
-        import torch
-
-        from mori.tensor_utils import from_gpu_ptr
-
-        from ._vendor.small import config as cfg
-
-        own = kmod is None
-        if own:
-            from ._vendor.small import kernel as kmod
-        self.shared = bool(getattr(op, "shared_inter", 0))
-        if self.shared and not own:
-            raise ValueError("shared-expert mode: the vendored small kernel only")
-        self._warned = False
+    def __init__(self, op, cap: int):
+        self.op, self.cap, self.rank, self.device = op, int(cap), op.rank, op.device
+        self.shape = op.shape
+        self.shared = bool(op.shared_inter)
         self.mem = self.win = None
-        self._tabs: dict[tuple, torch.Tensor] = {}
-        W, E, K, H, NI = op.world_size, op.epr, op.topk, op.hidden, op.inter
-        layout = (W, E, H, NI, K)
-        if layout not in cfg.LAYOUTS:
-            raise ValueError(
-                f"the small path needs (world, epr, hidden, inter, topk) in {cfg.LAYOUTS}"
-            )
-        if cap not in cfg.caps(layout):
-            raise ValueError(f"cap must be one of {cfg.caps(layout)}, got {cap}")
-        if op.num_cu != 256:
-            raise ValueError(f"the small kernel needs 256 CUs, got {op.num_cu}")
-        slot = getattr(kmod, "DispatchSlot", None)
-        if slot is not None and (
-            any(
-                k not in slot.__members__ or int(slot[k]) != v for k, v in _SLOT.items()
-            )
-            or getattr(kmod, "DISPATCH_TABLE_SIZE", _TABLE_SIZE) != _TABLE_SIZE
-        ):
-            raise RuntimeError(
-                "the kernel module's DispatchSlot differs from small.py's"
-            )
-        # mori's table words (prod_ptr peer bases, g1_sk scratch, test stamps): none shared, none of aiter's slots
-        self._peer_slots = tuple(getattr(kmod, "PEER_BASE_SLOTS", ()))
-        mine = [*self._peer_slots] + [
-            getattr(kmod, n) for n in ("G1_SK_SLOT", "STAMP_SLOT") if hasattr(kmod, n)
-        ]
-        used = {int(s) for s in slot} if slot is not None else set(_SLOT.values())
-        if len(set(mine)) != len(mine) or used & set(mine):
-            raise RuntimeError(f"the kernel module's extra table words overlap: {mine}")
-        self.op, self.cap, self.coh, self.kmod = op, int(cap), int(coh), kmod
-        self.rank, self.device = op.rank, op.device
-        self._run = getattr(kmod, "_run_compiled", None)
-        if self._run is None:
-            from ._vendor.tensor_shim import _run_compiled as run
-
-            self._run = run
-
-        # compile kwargs per bucket; alpha / coh / W2-as-args only where the kernel takes them
-        params = _params(kmod.compile_mega_moe_stage1)
-        extra = {}
-        if "swiglu_alpha" in params:
-            extra["swiglu_alpha"] = float(op.swiglu_alpha)
-        elif op.act != "silu" and abs(float(op.swiglu_alpha) - 1.702) > 1e-6:
-            raise ValueError("this small kernel has swiglu_alpha 1.702 baked in")
-        if "coh" in params:
-            extra["coh"] = self.coh
-        elif self.coh:
-            raise ValueError(f"coh={self.coh}: this small kernel has no coh levels")
-        if getattr(op, "situ_betas", None):
-            extra["situ_betas"] = op.situ_betas
-        self._w2_args = "w2_args" in params
-        if self._w2_args:
-            extra["w2_args"] = True  # W2, W2-scale and output pointers after i32_rank
-        knobs = knobs or {}
-        # the front rows under the knobs, for a kernel module that takes them
-        front = cfg.front_rows(layout, self.shared)
-        if any(k not in params for r in front.values() for k in r):
-            front = {}
-        self._cfg_layout = layout  # (world, epr, hidden, inter, topk); self.layout is the window layout
-        self._sh_dense = cfg.SH_DENSE_TOKENS.get(layout, ())
-        self.buckets = cfg.buckets(self.cap, layout, shared=self.shared)
-        self._nearest = cfg.nearest_token_bucket
-        self._kw = {}
-        sh_drop = set()
-        if self.shared:
-            sh_keys = cfg.SH_AITER_KEYS.get(tuple(layout), {})
-            sh_drop = {(b, k) for b, keys in sh_keys.items() for k in keys}
-        self._ro_kw = {}
-        for b in self.buckets:
-            kw = cfg.kernel_kwargs(
-                self.cap,
-                b,
-                swiglu_limit=op.swiglu_limit or 0.0,
-                act=op.act,
-                num_cu=op.num_cu,
-                layout=layout,
-            )
-            row = cfg.TABLES[layout][1][self.cap][
-                cfg._extra(self.cap, layout).get(b, b)
-            ]
-
-            def _drop(keys):
-                for k in {k for bb, k in keys if bb in (0, b) and k in kw}:
-                    if k in row:
-                        kw[k] = row[k]
-                    else:
-                        kw.pop(k)
-
-            if not self.coh:
-                # the lean fences need written-through window stores (coh >= 1)
-                kw.update(cfg.coh0_kwargs(kw))
-            # mori's knobs: the vendored kernel takes every one; another module (aiter's) its own only
-            missing = [
-                k for k in cfg.EXTRA_KWARGS if k in kw and params and k not in params
-            ]
-            if missing and own:
-                raise RuntimeError(
-                    f"the vendored small kernel lacks config's kwargs {missing}"
-                )
-            for k in missing:
-                kw.pop(k)
-            ov = {
-                **front.get(0, {}),
-                **front.get(b, {}),
-                **knobs.get(0, {}),
-                **knobs.get(b, {}),
-            }
-            if self.shared:
-                # the routed row's rank-local keys, for the bucket's routed-only variant
-                ro = {
-                    **kw,
-                    **cfg.SH_ROUTED_ROWS.get(layout, {}).get(self.cap, {}).get(b, {}),
-                }
-                self._ro_kw[b] = {k: ov.get(k, ro.get(k)) for k in cfg.SH_ROUTED_KEYS}
-                _drop(sh_drop)
-                kw.update(
-                    cfg.shared_kwargs(
-                        b,
-                        num_dispatch_cu=kw["num_dispatch_cu"],
-                        layout=layout,
-                        cap=self.cap,
-                    )
-                )
-                sh_kw = cfg.SH_KWARGS.get(tuple(layout), {}).get(b, {})
-                kw.update({k: v for k, v in sh_kw.items() if own or k in params})
-            kw.update(ov)
-            # a knob set for the routed instance does not reach a shared one's refused keys
-            _drop({(bb, k) for bb, k in sh_drop if k in cfg.SH_REFUSED_KEYS})
-            kw.update(extra)
-            if getattr(op, "comb_rows", "fp8") == "bf16":
-                # comb_rows="bf16": no rank returns fp8 rows
-                kw["bf16_rows_always"] = True
-            cfg.check_kwargs(self.cap, b, kw, layout, shared=self.shared)
-            self._kw[b] = kw
-        proto = {cfg.protocol(kw) for kw in self._kw.values()}
-        if len(proto) != 1:
-            raise ValueError(
-                f"knobs: the buckets disagree on the launch protocol: {proto}"
-            )
-        self.local_counts = bool(next(iter(proto))[3])
         self._launchers: dict = {}
-        # the second output's units (op.shared_hidden): {bucket: ((tokens up to, SideSpec, side_take), ..)}
+        self._buckets = cfg.buckets(self.cap)
+        self.layout = small_window_layout(self.shape, self.cap)
+        # what the op adds to a bucket's settings
+        self._op_kw = dict(
+            act=op.act,
+            swiglu_limit=float(op.swiglu_limit or 0.0),
+            swiglu_alpha=float(op.swiglu_alpha),
+            situ_betas=op.situ_betas or (),
+            bf16_rows=op.comb_rows == "bf16" or self.shape not in cfg.FP8_ROWS,
+            peer_off=tuple(
+                (r, self.layout[r]) for r in _PEER_REGIONS if r in self.layout
+            ),
+        )
+        # the second output's units (op.shared_hidden) by bucket
         self._side = {}
-        if getattr(op, "shared_hidden", 0) and own:
-            from .shared_bf16 import RingTile, SideSpec
-
-            rows = cfg.SIDE_ROWS.get(tuple(layout), {})
-            for b in self.buckets:
-                self._side[b] = []
-                for top, *tiles, take in (
-                    knobs.get(b, {}).get("side", rows.get(b)) or ()
-                ):
-                    tiles = (RingTile(*t) if t else None for t in tiles)
-                    spec = SideSpec(int(op.shared_hidden), int(op._sh2.inter), *tiles)
-                    # units by index: the workgroups that send no token
-                    grid, prod = (
-                        self._kw[b][k] for k in ("grid_mult", "num_dispatch_cu")
-                    )
-                    free = grid * self._kw[b]["num_cu"] - 1 - min(top, prod)
-                    units = [spec.units(a, top) for a in (True, False) if spec.tile(a)]
-                    assert take or max(units) <= free
-                    op._sh2.fit(top, spec.g1, spec.g2)
-                    self._side[b].append((top, spec, take))
-                self._kw[b].pop("side", None)
-
-        lay = self.layout = small_window_layout(W, E, K, H, self.cap)
-        nvm = lay["nvm"]
-        # GEMM1's output is dense by m-tile: at most W * T_max * K + E * 64 rows, in the op's tables.out
-        rows = W * min(self.cap, op.max_tok) * K + E * 64
-        if op.tables.nvm < rows:
-            raise RuntimeError(
-                f"tables.out holds {op.tables.nvm} rows, the small path needs {rows}"
-            )
-        blocks = -(-nvm // 64)
-        assert -(-(W * self.cap * K) // 32) + E <= blocks
-        dev = self.device
-        i32 = dict(dtype=torch.int32, device=dev)
-        comm, dc = op.comm, op.dev_comm
+        if op.shared_hidden:
+            self._side = {b: self._side_specs(b) for b in self._buckets}
         try:
-            self.mem = comm.alloc_mem(lay["total"])
-            self.win = comm.register_window(self.mem.ptr, self.mem.size)
-            base = self.mem.ptr
-            from_gpu_ptr(base, (self.mem.size,), torch.uint8).zero_()
-
-            def u8(name, n):
-                return from_gpu_ptr(base + lay[name], (n,), torch.uint8)
-
-            # kernel args: token rows / scales of every source (TOKEN_ROWS = TOKEN_SCALES = 0)
-            self.rows = (
-                u8("rows", W * self.cap * H)
-                .view(torch.float8_e4m3fn)
-                .view(W * self.cap, H)
-            )
-            self.scales = (
-                u8("scales", W * self.cap * H // 32)
-                .view(torch.int32)
-                .view(W * self.cap, H // 128)
-            )
-            # views for host-side checks
-            meta = lay["meta_rows"]
-            self.srcmap = u8("srcmap", 4 * meta).view(torch.int32)
-            self.wts = u8("wts", 4 * meta).view(torch.float32)
-            self.running = u8("running", 4 * 2 * E * W).view(torch.int32)
-            # rank-local protocol words (aiter SM:2390-2435)
-            self.launch_epoch = torch.zeros(11, **i32)
-            # (8 x 16 words a XCD; then the g1_hand position masks, 8 x 16 words)
-            self.work_head = torch.zeros(2 * 8 * 16, **i32)
-            self.group_done = torch.zeros(1, **i32)
-            self.g2_cnt = torch.zeros(blocks, **i32)
-            self.g2_ready = torch.zeros(blocks, **i32)
-            self.plan_nv = torch.zeros(1, dtype=torch.int64, device=dev)
-            self.send_cnt = torch.zeros(W * E + 1, **i32)
-            # plan_fast's per-XCD plan records (table word SH_SYNC); shared mode: the shared sync words, then them
-            self.plan_rec = torch.zeros(
-                max(
-                    getattr(
-                        kmod, "SH_SYNC_BYTES" if self.shared else "PLAN_REC_BYTES", 0
-                    )
-                    // 4,
-                    1,
-                ),
-                **i32,
-            )
-            self.sh_bufs = ()
-            if self.shared:
-                # x's MXFP8 rows and scales (the kernel quantizes them), the activation and its scales (m-tile
-                # padded); rank-local, outside the window
-                pad = -(-self.cap // 128) * 128
-                NS = op.shared_inter
-                self.sh_bufs = tuple(
-                    torch.zeros(n, dtype=torch.uint8, device=dev)
-                    for n in (
-                        self.cap * H,
-                        self.cap * H // 32,
-                        pad * NS,
-                        pad * NS // 32,
-                    )
-                )
-            self.parity = torch.zeros(1, **i32)
-            self.expected = torch.zeros(2, **i32)
-            self.fc_cnt = torch.zeros(1, **i32)
-            self.trecv = torch.zeros(1, **i32)
-            # T = 0 launches this 1-row stand-in with invalid ids (the kernel reads row 0 first)
-            self._idle = (
-                torch.zeros((1, H), dtype=torch.bfloat16, device=dev),
-                torch.zeros((1, K), dtype=torch.float32, device=dev),
-                torch.full((1, K), op.experts, **i32),
-            )
-            # peer offsets by the window's per-rank stride (as op.p2p_comb)
-            peer = peer_ptrs(dc, 0, W)
-            self.p2p = torch.tensor(
-                [[base + lay[r] + d for d in peer] for _, r in _P2P],
-                dtype=torch.int64,
-                device=dev,
-            )
-            t = [0] * max([_TABLE_SIZE] + [s + 1 for s in self._peer_slots])
-            if self.shared:
-                t[_SLOT["SH_ACT"]] = self.sh_bufs[2].data_ptr()
-                t[_SLOT["SH_ACT_SCALE"]] = self.sh_bufs[3].data_ptr()
-            for i, (s, _) in enumerate(_P2P):
-                t[_SLOT[s]] = self.p2p[i].data_ptr()
-            # prod_ptr: the peers' window bases
-            for p, s in enumerate(self._peer_slots[:W]):
-                t[s] = base + peer[p]
-            for s, v in (
-                ("RUNNING", base + lay["running"]),
-                ("COUNT_DONE", base + lay["count_done"]),
-                ("LAUNCH_EPOCH", self.launch_epoch),
-                ("WORK_HEAD", self.work_head),
-                ("GROUP_DONE", self.group_done),
-                ("G2_CNT", self.g2_cnt),
-                ("G2_READY", self.g2_ready),
-                ("PLAN_NV", self.plan_nv),
-                ("SEND_CNT", self.send_cnt),
-                ("SH_SYNC", self.plan_rec),
-                ("G2_AQ", op.tables.out),
-                ("G2_ASCALE", op.tables.out_scale),
-                ("G2_STIDS", base + lay["srcmap"]),
-                ("G2_SWEIGHTS", base + lay["wts"]),
-                ("FC_CNT", self.fc_cnt),
-                ("FC_XDB", base + lay["xdb"]),
-                ("FC_INP", base + lay["comb_inp"]),
-                ("FC_TRECV", self.trecv),
-                ("FC_XDB_OFF", self.rank * 8),
-                ("TOKEN_ROWS", 0),
-                ("TOKEN_SCALES", 0),
-                ("TOK_DONE_OFF", lay["tok_done"] - lay["comb_inp"]),
-            ):
-                t[_SLOT[s]] = v if isinstance(v, int) else v.data_ptr()
-            # mori g1_sk: the K-split scratch of the largest split factor, at its unused table word
-            sk = max(int(kw.get("g1_sk", 0) or 0) for kw in self._kw.values())
-            self.g1_sk_buf = None
-            if sk > 1:
-                self.g1_sk_buf = torch.zeros(
-                    kmod.g1_sk_scratch_bytes(sk), dtype=torch.uint8, device=dev
-                )
-                t[kmod.G1_SK_SLOT] = self.g1_sk_buf.data_ptr()
-            self._template = t
-            torch.cuda.synchronize()
-            comm.barrier()
+            self._allocate()
         except Exception:
             self.close()
             raise
 
+    def _side_specs(self, bucket: int) -> list:
+        from .shared_bf16 import RingTile, SideSpec
+
+        op, out = self.op, []
+        kw = cfg.kernel_kwargs(self.shape, self.cap, bucket)
+        for top, g1, g2, take in cfg.K3_SHARED[bucket]:
+            tiles = (RingTile(*t) if t else None for t in (g1, g2))
+            spec = SideSpec(int(op.shared_hidden), int(op._second.inter), *tiles)
+            # units by index run on the workgroups that send no token
+            free = kw["grid_mult"] * op.num_cu - 1 - min(top, kw["producers"])
+            units = [spec.units(a, top) for a in (True, False) if spec.tile(a)]
+            assert take or max(units) <= free
+            op._second.fit(top, spec.g1, spec.g2)
+            out.append((top, spec, take))
+        return out
+
+    def _allocate(self) -> None:
+        import torch
+
+        from mori.tensor_utils import from_gpu_ptr
+
+        from ._vendor.small import table as K
+
+        op, cap, dev = self.op, self.cap, self.device
+        world, epr, hidden, inter, topk = self.shape
+        lay = self.layout
+        tiles = -(-lay["nvm"] // 64)
+        self.mem = op.comm.alloc_mem(lay["total"])
+        self.win = op.comm.register_window(self.mem.ptr, self.mem.size)
+        base = self.mem.ptr
+        from_gpu_ptr(base, (self.mem.size,), torch.uint8).zero_()
+
+        # every source's token rows and scales
+        n = world * cap
+        self.rows = (
+            from_gpu_ptr(base + lay["rows"], (n * hidden,), torch.uint8)
+            .view(torch.float8_e4m3fn)
+            .view(n, hidden)
+        )
+        self.scales = (
+            from_gpu_ptr(base + lay["scales"], (n * hidden // 32,), torch.uint8)
+            .view(torch.int32)
+            .view(n, hidden // 128)
+        )
+
+        # rank-local protocol words
+        def i32(n):
+            return torch.zeros(n, dtype=torch.int32, device=dev)
+
+        self.parity, self.expected = i32(1), i32(2)
+        local = dict(
+            LAUNCH_EPOCH=i32(K.EPOCH_WORD + 1),
+            WORK_HEAD=i32(2 * 8 * 16),  # 16 words an XCD: claims, then position masks
+            GROUP_DONE=i32(1),
+            G2_CNT=i32(tiles),
+            G2_READY=i32(tiles),
+            SH_SYNC=i32((K.SH_SYNC_BYTES if self.shared else K.PLAN_REC_BYTES) // 4),
+            FC_CNT=i32(1),
+        )
+        if self.shared:
+            # x's quantized rows and scales, the activation and its scales (padded to whole m-tiles)
+            pad = -(-cap // 128) * 128
+            self.sh_x, self.sh_xs, act, act_scale = (
+                torch.zeros(n, dtype=torch.uint8, device=dev)
+                for n in (
+                    cap * hidden,
+                    cap * hidden // 32,
+                    pad * inter,
+                    pad * inter // 32,
+                )
+            )
+            local.update(SH_ACT=act, SH_ACT_SCALE=act_scale)
+        split = max(
+            cfg.kernel_kwargs(self.shape, cap, b, ksplit=sh)["split_k"]
+            for sh in range(1 + self.shared)
+            for b in self._buckets
+        )
+        if split:
+            local["G1_SK"] = torch.zeros(
+                K.g1_sk_scratch_bytes(split), dtype=torch.uint8, device=dev
+            )
+        # T = 0 launches this row with invalid ids (the kernel reads row 0 first)
+        self._idle = (
+            torch.zeros((1, hidden), dtype=torch.bfloat16, device=dev),
+            torch.zeros((1, topk), dtype=torch.float32, device=dev),
+            torch.full((1, topk), op.experts, dtype=torch.int32, device=dev),
+        )
+        # every rank's combine input and flags
+        peers = peer_ptrs(op.dev_comm, base, world)
+        for slot, region in (("G2_P2P_COMB_INP", "comb_inp"), ("FC_P2P_XDB", "xdb")):
+            local[slot] = torch.tensor(
+                [p + lay[region] for p in peers], dtype=torch.int64, device=dev
+            )
+        self._local = local  # the table holds their addresses
+        words = dict(
+            RUNNING=base + lay["running"],
+            COUNT_DONE=base + lay["count_done"],
+            G2_AQ=op.tables.out.data_ptr(),
+            G2_ASCALE=op.tables.out_scale.data_ptr(),
+            G2_STIDS=base + lay["srcmap"],
+            G2_SWEIGHTS=base + lay["wts"],
+            FC_XDB=base + lay["xdb"],
+            FC_INP=base + lay["comb_inp"],
+            FC_XDB_OFF=self.rank * 8,
+            TOK_DONE_OFF=lay["tok_done"] - lay["comb_inp"],
+            **{slot: t.data_ptr() for slot, t in local.items()},
+        )
+        table = [0] * K.TABLE_WORDS
+        for slot, v in words.items():
+            table[K.DispatchSlot[slot]] = v
+        for p, v in zip(K.PEER_BASE_SLOTS, peers):
+            table[p] = v
+        self.table = torch.tensor(table, dtype=torch.int64, device=dev)
+        torch.cuda.synchronize()
+        op.comm.barrier()
+
     # --- per call ------------------------------------------------------------------------------
 
     def bucket(self, tokens: int) -> int:
-        """This rank's token bucket for a call of ``tokens`` (an idle rank takes bucket 1's kernel)."""
-        return self._nearest(max(int(tokens), 1), self.buckets)
+        """The token bucket of a call of ``tokens`` on this rank (0 tokens: 1's)."""
+        return cfg.nearest_bucket(max(int(tokens), 1), self._buckets)
 
-    def kwargs(self, bucket: int) -> dict:
-        return dict(self._kw[bucket])
+    def kwargs(self, bucket: int, ksplit: int = 0, fp4: bool = False) -> dict:
+        """The settings of a bucket's kernel; ``ksplit`` 0: the routed one."""
+        kw = cfg.kernel_kwargs(self.shape, self.cap, bucket, ksplit=ksplit, fp4=fp4)
+        return dict(kw, **self._op_kw)
 
     def side_row(self, tokens: int) -> tuple | None:
-        """(tokens up to, SideSpec, side_take) of a launch for ``tokens`` rows that computes the second output's GEMMs, or its
-        GEMM2, too; None: they are launches of their own."""
-        rows = self._side.get(self.bucket(tokens), ())
-        return next((r for r in rows if tokens <= r[0]), None)
+        """The second output's part in a launch for ``tokens`` rows: (tokens up to, SideSpec, its ``side_take``); a
+        SideSpec without a GEMM1 needs that in a launch of its own before. None: the op has no second output.
+        """
+        if not self._side:
+            return None
+        return next(r for r in self._side[self.bucket(tokens)] if tokens <= r[0])
 
-    def _launcher(
-        self, bucket: int, ksplit: int = 0, fp4: bool = False, side: tuple | None = None
-    ):
+    def _launcher(self, bucket: int, ksplit: int = 0, fp4: bool = False, side=None):
         key = (bucket, ksplit, fp4, side)
-        f = self._launchers.get(key)
-        if f is None:
-            from ._vendor.small import config as cfg
+        if key not in self._launchers:
+            from ._vendor.small.kernel import compile_small_kernel
 
-            kw = dict(self._kw[bucket])
+            kw = self.kwargs(bucket, ksplit, fp4)
             if self.shared and not ksplit:
-                # the routed-only variant of a shared bucket: the runtime's protocol, the routed row's rank-local
-                # keys, none of the shared units' keys; plan records past the shared sync words
-                for k in cfg.SH_ONLY_KWARGS:
-                    kw.pop(k, None)
-                for k, v in self._ro_kw[bucket].items():
-                    if v is None:
-                        kw.pop(k, None)
-                    else:
-                        kw[k] = v
-                pg = int(kw.pop("pg_touch", 0)) & ~_PG_SHARED_BITS
-                if pg:
-                    kw["pg_touch"] = pg
-                if int(kw.get("plan_fast", 0)) & 1:
-                    kw["sh_rec"] = True
-                cfg.check_kwargs(self.cap, bucket, kw, self._cfg_layout, shared=True)
-            if ksplit:
-                kw["v41_shared"] = ksplit
-                kw.update(
-                    cfg.shared_kwargs(
-                        bucket,
-                        ksplit,
-                        num_dispatch_cu=kw["num_dispatch_cu"],
-                        layout=self._cfg_layout,
-                        cap=self.cap,
-                    )
-                )
-                if fp4:
-                    kw["sh_fp4"] = True
-                elif ksplit == 1:
-                    tall = cfg.SH_TALL_ROWS.get(tuple(self._cfg_layout), {})
-                    kw.update(tall.get(bucket, {}))
+                kw["sh_rec"] = True
             if side:
-                kw["side"], kw["side_take"] = side[1:]
-            f = self._launchers[key] = self.kmod.compile_mega_moe_stage1(
-                **compile_kwargs(kw)
-            )
-        return f
+                kw.update(side=side[1], side_take=side[2])
+            self._launchers[key] = compile_small_kernel(**kw)
+        return self._launchers[key]
 
     def _dense_ksplit(self, tokens: int) -> int | None:
-        """The K split that gives ``tokens`` rows the dense shared expert's bits (``shared_split``: 0 none, None no
-        AITER)."""
-        from ._vendor.small import config as cfg
-        from ._vendor.small.shared_expert import shared_split
+        """The K split that gives ``tokens`` rows the dense shared expert's bits (0: none does; None: no AITER)."""
+        from .shared_small import shared_split
 
-        key = cfg.SH_FORMAT.get(tuple(self._cfg_layout), ("1x32", 32))[0]
+        _, _, hidden, inter, _ = self.shape
         return shared_split(
-            max(int(tokens), 1), self.op.hidden, self.op.shared_inter, key
+            max(int(tokens), 1), hidden, inter, SHARED_MX[self.shape][0]
         )
 
     def ksplit(self, tokens: int, fp4: bool = False) -> int:
-        """Shared-expert mode: the call's GEMM1 K split (that of the dense gate_up GEMM for its rows, by the layout's
-        SH_FORMAT key; 1 where none is known; MXFP4 ``fp4``: 1); 0 without the shared expert.
-        """
+        """The shared expert's GEMM1 K split for ``tokens`` rows (0: no shared expert)."""
         if not self.shared:
             return 0
         return 1 if fp4 else self._dense_ksplit(tokens) or 1
 
+    def same_bits(self, tokens: int, fp4: bool = False) -> bool:
+        """Whether the fused shared expert gives ``tokens`` rows the dense path's bits (without AITER: unknown, true)."""
+        return fp4 or self._dense_ksplit(tokens) != 0
+
     def dense_rows(self, tokens: int, fp4: bool = False) -> bool:
-        """Shared-expert mode, MXFP8 shared weights (an MXFP4 one, ``fp4``, always fuses): whether a rank with
-        ``tokens`` rows runs the routed-only variant and the dense shared expert (given one): its rows take dense
-        kernels the tiles do not reproduce (bit for bit), or ``tokens`` is in the layout's
-        SH_DENSE_TOKENS."""
+        """Whether a rank with ``tokens`` rows runs the routed kernel and adds the dense shared expert where given: for
+        its bits, or it is faster (``DENSE_TOKENS``; MXFP4 weights: never)."""
         if not (self.shared and tokens) or fp4:
             return False
-        t = int(tokens)
-        return self._dense_ksplit(t) == 0 or any(
-            lo <= t <= hi for lo, hi in self._sh_dense
-        )
+        return tokens <= cfg.DENSE_TOKENS[self.shape] or not self.same_bits(tokens)
 
     def warm_tokens(
         self, hint: int, routed_only: bool = False, fp4: bool = False
     ) -> list:
-        """One token count per kernel variant a call of at most ``hint`` tokens can launch (bucket, K split, second output);
-        ``routed_only``: per routed-only variant the ``dense_rows`` calls launch.
-        """
+        """One token count per kernel that a call of at most ``hint`` tokens can launch; ``routed_only``: that a
+        ``dense_rows`` call can."""
         first = {}
         for t in range(1, hint + 1):
-            b = self.bucket(t)
             if not routed_only:
-                first.setdefault((b, self.ksplit(t, fp4), self.side_row(t)), t)
+                key = self.bucket(t), self.ksplit(t, fp4), self.side_row(t)
+                first.setdefault(key, t)
             elif self.dense_rows(t, fp4):
-                first.setdefault(b, t)
+                first.setdefault(self.bucket(t), t)
         return sorted(first.values())
-
-    def table(self, out_ptr: int, w):
-        """The dispatch table: one for every call when W2 and the output are launch arguments, else one per output
-        buffer and W2, built on first, eager use."""
-        import torch
-
-        key = () if self._w2_args else (out_ptr, w.w2.data_ptr(), w.w2_scale.data_ptr())
-        tab = self._tabs.get(key)
-        if tab is None:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "MegaMoeOp small path: with this kernel a new out= needs one eager call before graph capture"
-                )
-            t = list(self._template)
-            if not self._w2_args:
-                t[_SLOT["FC_OUT"]] = out_ptr
-                t[_SLOT["G2_BQ"]], t[_SLOT["G2_BSCALE"]] = key[1], key[2]
-            tab = self._tabs[key] = torch.tensor(
-                t, dtype=torch.int64, device=self.device
-            )
-        return tab
 
     def __call__(
         self,
@@ -796,76 +397,56 @@ class SmallPath:
         tokens: int,
         w,
         out_ptr: int,
-        stream=None,
+        stream,
+        *,
         routed_only: bool = False,
         side=None,
     ) -> None:
-        """One launch: this rank's ``tokens`` rows of ``x`` / ``topk_ids`` / ``topk_weights`` (checked by the
-        op), weights ``w`` (MegaMoeWeights), the combined bf16 rows to ``out_ptr`` ([tokens, hidden]).
-        ``routed_only``: shared-expert mode, this rank's routed sum only (its bucket's routed-only variant). ``side``: the
-        second output's (x, W1, activation rows, W2, output) tensors, computed by this launch (:meth:`side_row`).
-        """
+        """One launch: this rank's ``tokens`` rows of ``x`` / ``topk_ids`` / ``topk_weights`` (checked by the op),
+        weights ``w`` (MegaMoeWeights), the bf16 rows to ``out_ptr`` ([tokens, hidden]). ``routed_only``: without
+        the shared expert of a shared-expert op. ``side``: the second output's (x, W1, activation rows, W2, output,
+        partial sums) tensors, computed by this launch (:meth:`side_row`)."""
         import flydsl.expr as fx
-        import torch
+
+        from ._vendor.tensor_shim import _run_compiled
 
         if tokens == 0:
             x, topk_weights, topk_ids = self._idle
-        fp4 = self.shared and getattr(w.shared, "fmt", "mxfp8") == "mxfp4"
+        fp4 = self.shared and w.shared.fmt == "mxfp4"
         ks = 0 if routed_only else self.ksplit(tokens, fp4)
-        if ks and not fp4 and not self._warned and self._dense_ksplit(tokens) == 0:
-            self._warned = True
-            warnings.warn(
-                f"shared expert: AITER's dense kernels for {int(tokens)} rows are not ones the fused tiles reproduce; "
-                "this call fuses at K split 1, not bit for bit the dense path (pass shared_dense= to run it)",
-                stacklevel=3,
-            )
         launch = self._launcher(
             self.bucket(tokens),
             ks,
             bool(ks) and fp4,
             None if side is None else self.side_row(tokens),
         )
-        tab = self.table(out_ptr, w)
-        st = torch.cuda.current_stream(self.device) if stream is None else stream
-        args = [
-            self.op.tables.out,
+        tables = self.op.tables
+        ptrs = (x, topk_ids, topk_weights, self.parity, self.expected)
+        more = ()
+        if ks:
+            more = (self.sh_x, self.sh_xs, *w.shared[:4])
+        elif side is not None:
+            more = side
+        i64 = [fx.Int64(t.data_ptr()) for t in (*more, w.w2, w.w2_scale)]
+        _run_compiled(
+            launch,
+            tables.out,
             self.rows,
             w.w1,
             self.scales,
             w.w1_scale,
-            self.op.tables.out_scale,
-            fx.Int64(tab.data_ptr()),
+            tables.out_scale,
+            fx.Int64(self.table.data_ptr()),
             fx.Int32(tokens),
-            fx.Int64(x.data_ptr()),
-            fx.Int64(topk_ids.data_ptr()),
-            fx.Int64(topk_weights.data_ptr()),
-            fx.Int64(self.parity.data_ptr()),
-            fx.Int64(self.expected.data_ptr()),
+            *(fx.Int64(t.data_ptr()) for t in ptrs),
             fx.Int32(self.rank),
-        ]
-        if ks:
-            sw = w.shared
-            args += [
-                fx.Int64(t.data_ptr())
-                for t in (*self.sh_bufs[:2], sw.w1, sw.w1_scale, sw.w2, sw.w2_scale)
-            ]
-        if side is not None:
-            args += [fx.Int64(t.data_ptr()) for t in side]
-        if self._w2_args:
-            args += [
-                fx.Int64(w.w2.data_ptr()),
-                fx.Int64(w.w2_scale.data_ptr()),
-                fx.Int64(out_ptr),
-            ]
-        self._run(launch, *args, fx.Stream(st.cuda_stream))
-
-    def meta_half(self) -> int:
-        """srcmap / wts / counter half of the last launch (its epoch's parity). Syncs."""
-        return int(self.launch_epoch[_ENTRY_SLOT].item()) & 1
+            *i64,
+            fx.Int64(out_ptr),
+            fx.Stream(stream.cuda_stream),
+        )
 
     def close(self) -> None:
         """Release the window. Idempotent; synchronise first if a call may still be in flight."""
-        self._tabs.clear()
         self._launchers.clear()
         for h in (self.win, self.mem):
             if h is not None:
@@ -874,14 +455,9 @@ class SmallPath:
 
 
 __all__ = [
-    "LAYOUT",
-    "LAYOUTS",
-    "LAYOUT_ACT",
     "SmallPath",
-    "exchange_words",
     "peer_ptrs",
     "small_cap_rule",
-    "small_selected",
     "small_window_bytes",
     "small_window_cap",
     "small_window_layout",

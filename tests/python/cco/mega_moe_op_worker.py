@@ -19,38 +19,18 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Ranks for ``test_mega_moe_op.py``: exercises ``MegaMoeOp`` against a torch reference.
+"""Ranks for ``test_mega_moe_op.py``: ``MegaMoeOp`` against a torch reference, one ``--case`` a launch.
 
-The weights are random bf16 quantised to MX fp4 here. The reference dequantises the
-same weights and runs the layer in fp32, with the kernel's three MX fp8 quantisation
-points emulated (the input, the SwiGLU output, each expert's weighted output, which
-the combine carries). Every rank rebuilds every rank's inputs from their seeds,
-computes what its own experts add to every token, and one all-reduce gives each rank
-its tokens' sums. A row is wrong if its relative error is above ``ROW_TOL``: a lost
-or stale expert row moves its token by about ``1 / sqrt(topk)``.
+The expert weights are random, quantised to MX fp4. The reference runs the layer in fp32 on the dequantised weights
+with the kernel's MX fp8 rounding points (the input, the activation, each weighted expert row); every rank computes
+what its own experts add to every token, and an all-reduce gives each rank its tokens' sums. A row is wrong above
+``ROW_TOL``: a lost or stale expert row moves its token by about ``1 / sqrt(topk)``. The small path's BF16 rows are
+checked against the reference with BF16 rows (and, where a rank sends FP8 rows, against that call's own mix); BF16 rows
+on the big path at ``B16_ROW_TOL``; merged FP8 rows against the reference with the merges the output has
+(:func:`with_merges`).
 
-``--case small`` / ``--case mixed`` (``--net m3`` / ``v4flash``) test the small path (``MegaMoeOp(small=)``,
-``op(..., max_tokens=)``): a call on it is checked against the reference with BF16 expert rows
-(``rows="bf16"``) at ``SMALL_ROW_TOL`` a row and relL2 ``L2_TOL``; in a call where some rank sends FP8 rows
-(the kernel's rule, ``_fp8_senders``; only with ``comb_rows="fp8"``) also against that call's own mix
-(``fp8_from=``, ``check(..., bf16_ref=)``), the closer one passing decides, so these cases also accept such a
-call against the BF16-row reference. ``--case fp8rows`` sends such calls on purpose and checks them against the
-mix only (``--seed``: other weights and inputs).
-Where the small path is off (an unsupported node) they print a skip.
-``--case shared`` (``--net m3`` / ``v4flash`` / ``v4pro``; ``--shared-fmt mxfp4``): the shared expert in the op
-(``shared_inter=``; MXFP8 1x32, 32x32 or 128x128 block scales, or MXFP4 weights) on both paths, without and with
-``shared_dense=``, against the routed reference plus a torch-only shared expert (``SharedExpert``) at the same
-tolerances, and calls of only ``-1`` ids against the shared expert alone; it needs neither aiter nor Triton (with
-aiter importable the GEMM1 K split follows aiter's table).
-``--net k3`` (Kimi K3's routed experts, 112 a rank on 8 ranks) with ``--case all`` and BF16 rows also runs the
-combine at its slot limit (``case_edges``) and calls of two passes. ``--case keys``: whether ``warmup()`` makes every
-build a call can choose, on every layout with schedule tables, without a launch.
-An op with BF16 combine rows (``comb_rows="bf16"``, the default) is checked against the BF16-row reference on
-the big path too, at ``B16_ROW_TOL`` a row (``ROW_TOL`` on ``MAX_TOKENS_NET``) and relL2 ``B16_L2_TOL``. Merged BF16 rows
-move an output by less than that: ``case_merged`` checks their rule bit for bit. Merged FP8 rows move it by about the
-row's own rounding, so the FP8-row reference takes them in where the output has them (``with_merges``).
-
-Prints one ``RESULT_JSON`` line per case from rank 0 with every rank's verdict.
+Also the home of what the benchmark and the shared-expert worker share: :data:`NETS`, :func:`op_args`, the MX
+quantisers and :func:`act_ref`. Prints one ``RESULT_JSON`` line a case from rank 0 with every rank's verdict.
 """
 
 from __future__ import annotations
@@ -71,108 +51,114 @@ from mori.ops.mega_moe import (
     preshuffle_shared_weights,
     preshuffle_weights,
 )
-from mori.ops.mega_moe import dispatch as dispatch_mod
-from mori.ops.mega_moe import op as op_mod
+from mori.ops.mega_moe import scheduler
+from mori.ops.mega_moe import layouts
+from mori.ops.mega_moe import tuning as tuning_mod
 from mori.tensor_utils import from_gpu_ptr
 
-#: DeepSeek V4.1 Flash's MoE layer, with fewer experts to keep the reference small.
-NET = dict(
-    hidden=5120,
-    inter=2304,
-    experts=64,
-    topk=6,
-    swiglu_limit=10.0,
-    act="silu",
-    swiglu_alpha=1.702,
-)
-#: DeepSeek V4.1 Flash's MoE layer with its 384 experts (``--net v4flash``): 96 experts a rank on 4 ranks (the
-#: big path's two-chunk tables, the small path's EP4 layout), 48 on 8 ranks (the small path's EP8 layout).
-NET_V4FLASH = dict(NET, experts=384)
-#: DeepSeek V4 Pro (``--net v4pro``)
-NET_V4PRO = dict(NET, hidden=7168, inter=3072, experts=384)
-#: MiniMax M3 at EP8 (``--net m3``): the small path's shape.
-NET_M3 = dict(
-    hidden=6144,
-    inter=3072,
-    experts=128,
-    topk=4,
-    swiglu_limit=7.0,
-    act="swigluoai",
-    swiglu_alpha=1.702,
-)
-#: Kimi K3's routed experts at EP8 (``--net k3``): the latent hidden, 112 experts a rank, no clamp
-NET_K3 = dict(
-    hidden=3584,
-    inter=3072,
-    experts=896,
-    topk=16,
-    swiglu_limit=None,
-    act="situv2",
-    situ_betas=(4.0, 25.0),
-)
-#: ``--net``
-NETS = dict(flash=dict(NET), v4flash=NET_V4FLASH, v4pro=NET_V4PRO, m3=NET_M3, k3=NET_K3)
 
+def _net(lay, **kw):
+    """A layer of ``layouts``: its shape, activation and shared expert's size, with ``kw`` on top."""
+    act = layouts.ACT[lay]
+    net = dict(
+        experts=lay.world * lay.epr,
+        topk=lay.topk,
+        hidden=lay.hidden,
+        inter=lay.inter,
+        act=act,
+    )
+    net.update(
+        dict(
+            swigluoai=dict(swiglu_alpha=1.702, swiglu_limit=7.0),
+            silu=dict(swiglu_alpha=1.702, swiglu_limit=10.0),
+            situv2=dict(situ_betas=(4.0, 25.0), swiglu_limit=None),
+        )[act]
+    )
+    if lay in layouts.SHARED_BF16:
+        net.update(zip(("shared_hidden", "shared_inter"), layouts.SHARED_BF16[lay]))
+    else:
+        net["shared_inter"] = lay.inter
+    return {**net, **kw}
+
+
+#: The MoE layers, by name. ``shared_inter``: the shared expert's intermediate size (Kimi K3's is on the full hidden
+#: states, ``shared_hidden``: a second output).
+NETS = {
+    "m3": _net(layouts.MINIMAX_M3_EP8),
+    "flash": _net(layouts.V41_FLASH_EP8),
+    "v4_pro": _net(layouts.V4_PRO_EP8),
+    "k3": _net(layouts.KIMI_K3_EP8),
+    # DeepSeek V4.1 Flash with 64 experts: a small reference
+    "flash64": _net(layouts.V41_FLASH_EP8, experts=64),
+}
+#: the layer of this launch (``--net``)
+NET = dict(NETS["flash64"])
 #: ``--comb-rows``: the ops' ``comb_rows=`` (empty: the op's default)
 COMB_ROWS = {}
 
 
-def _op_kw():
-    """``act=`` and its ``swiglu_alpha=`` / betas for the op (none for silu) and
-    ``comb_rows=`` (``--comb-rows``)."""
-    act = {}
-    if NET["act"] == "swigluoai":
-        act = dict(act=NET["act"], swiglu_alpha=NET["swiglu_alpha"])
-    elif NET["act"] == "situv2":
-        b, lb = NET["situ_betas"]
-        act = dict(act=NET["act"], situ_beta=b, situ_linear_beta=lb)
-    return {**act, **COMB_ROWS}
+def op_args(net):
+    """``MegaMoeOp`` keywords of a layer: its shape and activation."""
+    kw = dict(experts=net["experts"], topk=net["topk"], hidden=net["hidden"], inter=net["inter"],
+              swiglu_limit=net["swiglu_limit"], act=net["act"])  # fmt: skip
+    if net["act"] == "swigluoai":
+        kw["swiglu_alpha"] = net["swiglu_alpha"]
+    elif net["act"] == "situv2":
+        kw["situ_beta"], kw["situ_linear_beta"] = net["situ_betas"]
+    return kw
 
 
 #: Per-row relative error against the emulated reference; fp8 noise is ~1e-2.
 ROW_TOL = 0.08
-#: Per-row error of a small-path call against the BF16-row reference.
-#: Against a mixed reference a row also gets twice its own FP8 rounding (``check(..., bf16_ref=)``).
+#: Per-row error of a small-path call against the BF16-row reference (against a mixed reference a row also gets twice
+#: its own FP8 rounding: ``check(..., bf16_ref=)``).
 SMALL_ROW_TOL = 0.02
-#: relL2 limit of a small-path call, and of a big-path call with FP8 rows, against its reference (the bench's
-#: ``L2_TOL``).
+#: relL2 limit of a small-path call, and of a big-path call with FP8 rows, against its reference.
 L2_TOL = 0.02
-#: A big-path call with BF16 rows against the BF16-row reference: per-row error (``ROW_TOL`` on
-#: ``MAX_TOKENS_NET``, whose top-1 rows over 256 activations are noisier) and relL2.
+#: A big-path call with BF16 rows against the BF16-row reference: per-row error (``ROW_TOL`` on ``MAX_TOKENS_NET``,
+#: whose top-1 rows over 256 activations are noisier) and relL2.
 B16_ROW_TOL = 0.03
 B16_L2_TOL = 0.01
-#: Spans both GEMM1 tile heights (64 rows up to 1024 tokens, 128 above), one token,
-#: a count that is not a multiple of anything, and a return to a count seen before.
+#: Spans both GEMM1 tile heights (64 rows up to 1024 tokens, 128 above), one token, a count that is not a multiple of
+#: anything, and a return to a count seen before.
 M_PLAN = (1024, 1, 4096, 777, 128, 1024)
 #: ``--case max_tokens``: a shape whose GEMM1 tile table fits at the largest ``m_max`` (1 << 15) on 4 ranks
 MAX_TOKENS_NET = dict(hidden=2048, inter=256, experts=16, topk=1)
+#: ``--case stale``: 128 experts a rank with 0 to 3 rows each, one 64-row m-tile in a 256-row GEMM2 row tile; its tokens
+#: and calls a layer
+STALE_NET = dict(hidden=7168, inter=256, topk=1)
+STALE_T, STALE_CALLS = 65, 50
 #: ``--case small`` (m_max 256): every token bucket of the small path, 0 and the capacity.
 SMALL_M_MAX = 256
 SMALL_PLAN = (0, 1, 2, 3, 5, 8, 16, 24, 64, 128, 200, 256)
-#: ``--case mixed``: one instance with both paths (small up to 512 tokens by the hint).
-MIXED_M_MAX, MIXED_CAP = 4096, 512
-#: --case shared (on a MIXED_M_MAX instance): counts on the small path (hinted), on the big path, and one uneven
-#: call a path with an empty rank (each rank its entry)
-SH_SMALL = (1, 2, 17, 64, 200, 512)
-SH_BIG = (513, 1500, 4096)
-SH_UNEVEN = ((200, 1, 0, 17, 2, 512, 64, 3), (1500, 2, 0, 513, 4096, 1, 64, 700))
-#: --case shared: the shared expert's weight format by net (``--shared-fmt mxfp4``: MiniMax M3's other checkpoint) and,
-#: by format, (weight scale block, x / activation quant group, E2M1)
-SH_NET_FMT = dict(m3="mxfp8", v4flash="v41", v4pro="pro")
+#: ``--case mixed``: one instance with both paths (small up to the layout's crossover by the hint).
+MIXED_M_MAX = 4096
+#: an uneven call with ranks on both sides of 512 tokens
+BORDER = (700, 300, 0, 513, 17, 640, 512, 1)
+#: ``--case shared`` (on a MIXED_M_MAX instance, hinted): counts on both paths, and uneven calls with an empty rank (each
+#: rank its entry)
+SH_EVEN = (1, 2, 17, 64, 200, 512, 513, 700, 1500, 4096)
+SH_UNEVEN = (
+    (200, 1, 0, 17, 2, 512, 64, 3),
+    BORDER,
+    (1500, 2, 0, 513, 4096, 1, 64, 700),
+)
+#: ``--case shared``: the shared expert's weight format by net (``--shared-fmt mxfp4``: MiniMax M3's other checkpoint)
+#: and, by format, (weight scale block, x / activation quant group, E2M1)
+SH_NET_FMT = dict(m3="mxfp8", flash="v41", v4_pro="pro")
 SH_FMTS = dict(
     mxfp8=(1, 32, False),
     v41=(32, 32, False),
     pro=(128, 128, False),
     mxfp4=(1, 32, True),
 )
-#: --case shared: calls of only ``-1`` ids (the output is the shared expert alone) on both paths, at the big path's
+#: ``--case shared``: calls of only ``-1`` ids (the output is the shared expert alone) on both paths, at the big path's
 #: BF16-row limits against :class:`SharedExpert`; their x has the first 32 values of every 128 times 2^SH_WIDE (W1 is 0
 #: there), so the other 96 sink into E4M3's subnormals where the quant group is 128 and not where it is 32
 SH_ONLY = (1, 64, 512, 513, 1500)
 SH_WIDE = 16
-#: ``--case shared2`` (K3's shared expert, a second output): its (hidden, inter); the calls of a decode instance (m_max
-#: 512) and, with ``--m-max`` above it, those of the big path, 6000 tokens and the last uneven call as two passes
-SHARED2 = (7168, 6144)
+#: ``--case shared2`` (Kimi K3's shared expert, a second output): the calls of a decode instance (m_max 512) and, with
+#: ``--m-max`` above it, those of the big path, 6000 tokens and the last uneven call as two passes
 SH2_SMALL = (1, 17, 64, 150, 180, 300, 512)
 SH2_BIG = (513, 1500, 4096, 6000)
 SH2_UNEVEN = (
@@ -183,7 +169,7 @@ SH2_UNEVEN = (
 #: relL2 and per-row limits of its rows, and of ranks with fewer than 16 (one BF16 rounding of a saturated activation
 #: value the other way moves a row by 5e-4)
 SH2_TOL, SH2_FEW = (1e-3, 4e-3), 16
-#: ``--case passes`` (M3, m_max 32768): tokens per rank past one pass (16384 on 8 ranks)
+#: ``--case passes`` (MiniMax M3, m_max 32768): tokens per rank past one pass (16384 on 8 ranks)
 PASSES_T = 17000
 #: the uneven small call of the plan (one rank at the capacity, two at 0)
 UNEVEN = (256, 1, 0, 17, 3, 0, 128, 5)
@@ -195,16 +181,21 @@ SPREAD = (2048, 700, 300, 0, 4096, 17, 1024, 129)
 EDGE_SMALL, EDGE_BIG = (64, 17, 1, 0, 256, 64, 5, 48), 320
 #: ``case_edges``: the largest pass and just below it (at top-16: 128 inv slots a combine block, and fewer)
 EDGE_FULL = (4096, 4095, 4096, 0, 3585, 4096, 512, 4033)
-#: ``--case keys``: the layouts with schedule tables, by ranks, and the instances ``(m_max, small)``: without and with
-#: the small path, 16384 above one pass on some layouts
-KEY_NETS = {8: ("v4flash", "v4pro", "m3", "k3"), 4: ("v4flash", "v4pro", "m3")}
-KEY_INSTANCES = ((16384, None), (16384, 512), (8192, 512), (2048, None))
+#: Kimi K3's shared expert, a second output
+K3_SH2 = {k: NETS["k3"][k] for k in ("shared_hidden", "shared_inter")}
 #: ``case_merged`` with fp8 rows: every rank merges in this call, none in an even one
 MERGED_FP8 = (8192, 4096, 2048, 0)
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
-def _setup():
+def _use(name):
+    """Makes ``NETS[name]`` the launch's layer."""
+    NET.clear()
+    NET.update(NETS[name])
+
+
+def setup():
+    """(rank, world, cco unique id): the device, the gloo group and rank 0's id broadcast (every MegaMoE script)."""
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
     if not dist.is_initialized():
         dist.init_process_group(backend="cpu:gloo")
@@ -214,7 +205,7 @@ def _setup():
     return rank, world, UniqueId.from_bytes(payload[0])
 
 
-# --- MX formats ------------------------------------------------------------------------
+# --- MX formats and the activation ------------------------------------------------------
 
 
 def mx_fp4(w: torch.Tensor):
@@ -235,62 +226,71 @@ def mx_fp4(w: torch.Tensor):
     return packed, (e + 127).to(torch.uint8).view(R, K // 32), deq
 
 
-def mx_fp8(x: torch.Tensor) -> torch.Tensor:
-    """fp32 ``[..., K]`` through 1x32 MX fp8 (e4m3, e8m0 scale = 2^ceil(log2(amax / 448)))."""
+def mx_fp8(x: torch.Tensor, group: int = 32) -> torch.Tensor:
+    """fp32 ``[..., K]`` through E4M3 in groups of ``group`` with scale 2^ceil(log2(amax / 448)), dequantised."""
     shape = x.shape
-    g = x.reshape(-1, shape[-1] // 32, 32)
+    g = x.reshape(-1, shape[-1] // group, group)
     amax = g.abs().amax(-1, keepdim=True).clamp_min(2.0**-100)
     s = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
     return ((g / s).to(torch.float8_e4m3fn).float() * s).reshape(shape)
 
 
-def mx_fp8_w(w: torch.Tensor):
-    """``[R, K]`` -> (E4M3 ``[R, K]``, E8M0 ``[R, K // 32]`` as uint8, dequantised fp32): :func:`mx_fp8`'s rounding."""
-    R, K = w.shape
-    g = w.float().view(R, K // 32, 32)
-    e = torch.ceil(
-        torch.log2(g.abs().amax(-1, keepdim=True).clamp_min(2.0**-100) / 448.0)
-    )
-    q = (g / torch.exp2(e)).to(torch.float8_e4m3fn)
-    deq = (q.float() * torch.exp2(e)).view(R, K)
-    return q.view(R, K), (e + 127).to(torch.uint8).view(R, K // 32), deq
-
-
-def fp8_blocks(w: torch.Tensor, b: int):
-    """``[R, K]`` -> (E4M3 ``[R, K]``, E8M0 ``[R // b, K // b]`` as uint8, dequantised fp32): one scale a ``b x b``
-    block (DeepSeek V4's checkpoints), 2^ceil(log2(amax / 448))."""
-    R, K = w.shape
-    g = w.float().view(R // b, b, K // b, b)
-    amax = g.abs().amax((1, 3), keepdim=True).clamp_min(2.0**-100)
-    e = torch.ceil(torch.log2(amax / 448.0))
-    q = (g / torch.exp2(e)).to(torch.float8_e4m3fn)
-    deq = (q.float() * torch.exp2(e)).view(R, K)
-    return q.view(R, K), (e + 127).to(torch.uint8).view(R // b, K // b), deq
-
-
-def sh_quant(x: torch.Tensor, group: int, fp4: bool) -> torch.Tensor:
-    """fp32 ``[..., K]`` through the shared expert's x / activation quant, dequantised: E4M3 in groups of ``group``
-    (2^ceil(log2(amax / 448)), as :func:`mx_fp8`), or AITER's per_1x32 FP4 quant (``fp4``: 2^ceil(log2(amax / 6)),
-    E2M1 to nearest, ties to even)."""
-    if not fp4 and group == 32:
-        return mx_fp8(x)
+def mx_fp4_act(x: torch.Tensor) -> torch.Tensor:
+    """fp32 ``[..., K]`` through AITER's per_1x32 FP4 quant (2^ceil(log2(amax / 6)), E2M1 to nearest, ties to even),
+    dequantised."""
     shape = x.shape
-    g = x.reshape(-1, shape[-1] // group, group)
-    amax = g.abs().amax(-1, keepdim=True).clamp_min(2.0**-100)
-    if not fp4:
-        s = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
-        return ((g / s).to(torch.float8_e4m3fn).float() * s).reshape(shape)
-    s = torch.exp2(torch.ceil(torch.log2(amax * (1.0 / 6.0))))
+    g = x.reshape(-1, shape[-1] // 32, 32)
+    s = torch.exp2(
+        torch.ceil(
+            torch.log2(
+                g.abs().amax(-1, keepdim=True).clamp_min(2.0**-100) * (1.0 / 6.0)
+            )
+        )
+    )
     v = g / s
     a = v.abs().clamp(max=6.0)
     step = torch.where(a < 2, 0.5, torch.where(a < 4, 1.0, 2.0))
     return (torch.round(a / step) * step * torch.sign(v) * s).reshape(shape)
 
 
+def fp8_blocks(w: torch.Tensor, b: int):
+    """``[R, K]`` -> (E4M3 ``[R, K]``, E8M0 ``[R // b, K // b]`` as uint8, dequantised fp32): one scale a ``b x b``
+    block (``b`` 1: a 1x32 group a scale, MXFP8), 2^ceil(log2(amax / 448))."""
+    R, K = w.shape
+    g = (
+        w.float().view(R, K // 32, 32)
+        if b == 1
+        else w.float().view(R // b, b, K // b, b)
+    )
+    amax = g.abs().amax(-1 if b == 1 else (1, 3), keepdim=True).clamp_min(2.0**-100)
+    e = torch.ceil(torch.log2(amax / 448.0))
+    q = (g / torch.exp2(e)).to(torch.float8_e4m3fn)
+    deq = (q.float() * torch.exp2(e)).view(R, K)
+    scales = (e + 127).to(torch.uint8)
+    return (
+        q.view(R, K),
+        scales.view(R, K // 32) if b == 1 else scales.view(R // b, K // b),
+        deq,
+    )
+
+
+def act_ref(gate, up, net):
+    """fp32 activation of ``net`` (before its MX fp8 rounding)."""
+    lim = net["swiglu_limit"]
+    if lim:
+        gate, up = gate.clamp(max=lim), up.clamp(-lim, lim)
+    if net["act"] == "situv2":
+        b, lb = net["situ_betas"]
+        return b * torch.tanh(gate / b) * torch.sigmoid(gate) * lb * torch.tanh(up / lb)
+    if net["act"] == "swigluoai":
+        return gate * torch.sigmoid(net["swiglu_alpha"] * gate) * (up + 1.0)
+    return F.silu(gate) * up
+
+
 def merge_marks(ids, epr, own):
-    """``[T, K]`` of a merging call (README, Numerics): the slots that go alone (no expert, one of the token's rank
-    ``own``, a token with a repeated id), and how many of the token's experts on the slot's rank have a higher id.
-    """
+    """``[T, K]`` of a merging call (README, "Merged return rows"): the slots that go alone (no expert, one of the
+    token's rank ``own``, a token with a repeated id), and how many of the token's experts on the slot's rank have a
+    higher id."""
     d = torch.where(ids >= 0, ids // epr, -1)
     a, b = ids[:, :, None], ids[:, None, :]
     above = ((d[:, :, None] == d[:, None, :]) & (b > a)).sum(-1)
@@ -358,8 +358,9 @@ class Model:
             scores = torch.randn(
                 (tokens, self.epr if kind == "hot" else E), device="cuda", generator=g
             )
-        w, ids = torch.topk(scores, K, dim=-1)
-        ids = ids.to(torch.int32)
+        # a stable order: every rank rebuilds the others' inputs, and topk orders equal scores differently from run to run
+        w, ids = scores.sort(dim=-1, descending=True, stable=True)
+        w, ids = w[:, :K], ids[:, :K].to(torch.int32).contiguous()
         if kind == "minus1":
             drop = torch.rand((tokens, K), device="cuda", generator=g) < 0.3
             drop[::7] = True
@@ -389,7 +390,7 @@ class Model:
         return self.refs[key]
 
     def _compute(self, tokens, salt, kind, rows, fp8_from, most):
-        inter, lim = NET["inter"], NET["swiglu_limit"]
+        inter = NET["inter"]
         first = [sum(tokens[:r]) for r in range(self.world + 1)]
         ins = [self.inputs(src, t, salt, kind) for src, t in enumerate(tokens)]
         xq = torch.cat([mx_fp8(x.float()) for x, _, _ in ins])
@@ -413,19 +414,7 @@ class Model:
             if t.numel() == 0:
                 continue
             h = xq[t] @ w1.float().T
-            gate, up = h[:, :inter], h[:, inter:]
-            if lim:
-                gate, up = gate.clamp(max=lim), up.clamp(-lim, lim)
-            if NET["act"] == "situv2":
-                b, lb = NET["situ_betas"]
-                act = b * torch.tanh(gate / b) * torch.sigmoid(gate)
-                act = mx_fp8(act * lb * torch.tanh(up / lb))
-            elif NET["act"] == "swigluoai":
-                act = mx_fp8(
-                    gate * torch.sigmoid(NET["swiglu_alpha"] * gate) * (up + 1.0)
-                )
-            else:
-                act = mx_fp8(F.silu(gate) * up)
+            act = mx_fp8(act_ref(h[:, :inter], h[:, inter:], NET))
             y = (act @ w2.float().T) * wts[t, k, None]
             if most:
                 j = joins[t, k]
@@ -458,38 +447,33 @@ class SharedExpert:
     framework's dense path in torch."""
 
     def __init__(self, seed=0, fmt="mxfp8"):
-        H, si = NET["hidden"], NET["inter"]
+        H, si = NET["hidden"], NET["shared_inter"]
         self.block, self.group, self.fp4 = SH_FMTS[fmt]
         g = torch.Generator(device="cuda").manual_seed(seed + 77)
         w1 = torch.randn((2 * si, H), device="cuda", generator=g) * H**-0.25
         w2 = torch.randn((H, si), device="cuda", generator=g) * si**-0.25
         # the columns SH_ONLY's wide x values meet
         w1.view(2 * si, H // 128, 128)[:, :, :32] = 0.0
-        if self.fp4:
-            (q1, s1, self.d1), (q2, s2, self.d2) = mx_fp4(w1), mx_fp4(w2)
-        elif self.block > 1:
-            (q1, s1, self.d1), (q2, s2, self.d2) = (
-                fp8_blocks(w, self.block) for w in (w1, w2)
-            )
-        else:
-            (q1, s1, self.d1), (q2, s2, self.d2) = mx_fp8_w(w1), mx_fp8_w(w2)
+        quant = mx_fp4 if self.fp4 else lambda w: fp8_blocks(w, self.block)
+        (q1, s1, self.d1), (q2, s2, self.d2) = quant(w1), quant(w2)
         self.packed = preshuffle_shared_weights(q1, s1, q2, s2)
+
+    def _quant(self, x):
+        return mx_fp4_act(x) if self.fp4 else mx_fp8(x, self.group)
 
     def __call__(self, x):
         """bf16 ``[T, hidden]``: ``x`` through the format's quant, GEMM1 in fp32 -> bf16 gate / up, the activation
         (swigluoai, or AITER's clamped SiLU-mul with the clamped gate in BF16) -> bf16 -> the quant, GEMM2 in fp32 ->
         bf16."""
-        si, lim = NET["inter"], NET["swiglu_limit"]
-        h = (sh_quant(x.float(), self.group, self.fp4) @ self.d1.T).bfloat16().float()
+        si, lim = NET["shared_inter"], NET["swiglu_limit"]
+        h = (self._quant(x.float()) @ self.d1.T).bfloat16().float()
         gate, up = h[:, :si].clamp(max=lim), h[:, si:].clamp(-lim, lim)
         if NET["act"] == "swigluoai":
             a = gate * torch.sigmoid(NET["swiglu_alpha"] * gate) * (up + 1.0)
         else:
             gate = gate.bfloat16().float()
             a = gate * torch.sigmoid(gate) * up
-        return (
-            sh_quant(a.bfloat16().float(), self.group, self.fp4) @ self.d2.T
-        ).bfloat16()
+        return (self._quant(a.bfloat16().float()) @ self.d2.T).bfloat16()
 
 
 class SharedExpert2:
@@ -497,7 +481,7 @@ class SharedExpert2:
     (``packed`` for the op); a call is the framework's dense path in torch."""
 
     def __init__(self, seed=0):
-        H, si = SHARED2
+        H, si = NET["shared_hidden"], NET["shared_inter"]
         g = torch.Generator(device="cuda").manual_seed(seed + 77)
         w1 = torch.randn((2 * si, H), device="cuda", generator=g) * 0.024
         w2 = torch.randn((H, si), device="cuda", generator=g) * 0.024
@@ -508,21 +492,16 @@ class SharedExpert2:
 
     def inputs(self, src, tokens, salt):
         g = torch.Generator(device="cuda").manual_seed(104729 * salt + src)
-        return torch.randn((tokens, SHARED2[0]), device="cuda", generator=g).bfloat16()
+        return torch.randn(
+            (tokens, NET["shared_hidden"]), device="cuda", generator=g
+        ).bfloat16()
 
     def __call__(self, x):
         """fp32 values of the bf16 rows: GEMM1 in fp32 -> bf16 gate / up, situv2 -> bf16, GEMM2 in fp32 -> bf16."""
-        b, lb = NET["situ_betas"]
         out = []
         for part in x.split(512):
             gate, up = (part.float() @ self.d1.T).bfloat16().float().chunk(2, 1)
-            a = (
-                b
-                * torch.tanh(gate / b)
-                * torch.sigmoid(gate)
-                * lb
-                * torch.tanh(up / lb)
-            )
+            a = act_ref(gate, up, NET)
             out.append((a.bfloat16().float() @ self.d2.T).bfloat16().float())
         return torch.cat(out) if out else torch.zeros_like(x).float()
 
@@ -584,6 +563,23 @@ def check(out, ref, tol=ROW_TOL, bf16_ref=None, l2=None):
 # --- the small path ----------------------------------------------------------------------
 
 
+def _no_small_path():
+    """Why this node has no small path (None: it has one): it needs gfx950 with 256 CUs and uncached cco windows
+    (``small_cap_rule``). On such a node any refusal or an automatic path that stays off is a failure.
+    """
+    from mori.cco import cco
+
+    p = torch.cuda.get_device_properties(torch.cuda.current_device())
+    arch, cus, unc = (
+        p.gcnArchName.split(":")[0],
+        p.multi_processor_count,
+        cco.window_uncached(),
+    )
+    if arch == "gfx950" and cus == 256 and unc:
+        return None
+    return f"no small path on {arch} with {cus} CUs, uncached cco windows {bool(unc)}"
+
+
 def _small_cap(op) -> int:
     """The instance's small-path capacity (``MegaMoeOp._small_cap``; 0 = off)."""
     return int(op._small_cap)
@@ -595,30 +591,38 @@ def _is_small(op, max_tokens=None) -> bool:
     return top > 0 and (op.m_max if max_tokens is None else max_tokens) <= top
 
 
-def _fp8_senders(op, model, tokens, salt, kind="uniform"):
-    """{rank: its bf16_head_tokens} of the ranks whose GEMM2 sends FP8 rows in this small-path call, by the
-    kernel's plan rule: a bucket (by the rank's tokens) without tok_done / bf16_rows_always, and at least
-    512 * (topk + 1) rows routed to the rank or 256 to one of its experts."""
-    sp = op._small
-    kern = getattr(sp, "kmod", None)
-    if kern is None or not hasattr(kern, "_HOT_EXPERT_MIN_ROWS"):
-        from mori.ops.mega_moe._vendor.small import kernel as kern
-    E, epr = NET["experts"], op.epr
-    cnt = torch.zeros(E, dtype=torch.long)
-    for src, n in enumerate(tokens):
-        ids = model.inputs(src, n, salt, kind)[1]
-        cnt += torch.bincount(ids[ids >= 0].long().flatten().cpu(), minlength=E)
+def fp8_senders(op, counts, tokens):
+    """{rank: its bf16_head_tokens} of the ranks whose GEMM2 sends FP8 rows in a small-path call of ``tokens`` rows a
+    rank (``counts``: the rows routed to each expert), by the kernel's plan rule: the kernel the rank launches
+    (``SmallPath.__call__``'s choice) has no tok_done / bf16_rows, and at least 512 * (topk + 1) rows are routed to
+    the rank or 256 to one of its experts."""
+    from mori.ops.mega_moe._vendor.small import kernel, scatter
+
+    sp, w = op._small, op._weights
+    fp4 = bool(sp.shared) and w is not None and w.shared.fmt == "mxfp4"
     out = {}
     for r, n in enumerate(tokens):
-        kw = sp.kwargs(sp.bucket(n))
-        if kw.get("tok_done") or kw.get("bf16_rows_always"):
+        ks = sp.ksplit(n, fp4)
+        kw = sp.kwargs(sp.bucket(n), ks, bool(ks) and fp4)
+        if kw["tok_done"] or kw["bf16_rows"]:
             continue
-        c = cnt[r * epr : (r + 1) * epr]
-        if int(c.max()) >= kern._HOT_EXPERT_MIN_ROWS or int(
+        c = counts[r * op.epr : (r + 1) * op.epr]
+        if int(c.max()) >= kernel.HOT_EXPERT_MIN_ROWS or int(
             c.sum()
-        ) >= kern._fp8_rows_min_rows(NET["topk"]):
-            out[r] = int(kw.get("bf16_head_tokens", 0))
+        ) >= kernel.fp8_rows_min_rows(op.topk):
+            out[r] = scatter.BF16_HEAD_TOKENS
     return out
+
+
+def _fp8_senders(op, model, tokens, salt, kind="uniform"):
+    """:func:`fp8_senders` of a call whose inputs ``model.inputs`` makes."""
+    cnt = torch.zeros(NET["experts"], dtype=torch.long)
+    for src, n in enumerate(tokens):
+        ids = model.inputs(src, n, salt, kind)[1]
+        cnt += torch.bincount(
+            ids[ids >= 0].long().flatten().cpu(), minlength=NET["experts"]
+        )
+    return fp8_senders(op, cnt, tokens)
 
 
 def _verify(op, model, out, tokens, salt, kind="uniform", max_tokens=None, shared=None):
@@ -626,13 +630,15 @@ def _verify(op, model, out, tokens, salt, kind="uniform", max_tokens=None, share
     FP8 rows: the closer of the BF16-row and the call's own mixed reference that passes). ``shared``: this rank's
     shared-expert rows, added to every reference (:func:`_with_shared`; not with merged FP8 rows).
     """
-    b16 = getattr(op, "comb_rows", "fp8") == "bf16"
+    b16 = op.comb_rows == "bf16"
     if not _is_small(op, max_tokens):
         if not b16:
-            if op._mg is None:
-                ref = model.reference(tokens, salt, kind)
+            if op._choose.merges(max_tokens):
+                ref = model.merged_reference(
+                    out, tokens, salt, kind, tuning_mod.MERGE_ROWS
+                )
             else:
-                ref = model.merged_reference(out, tokens, salt, kind, op._mg[0])
+                ref = model.reference(tokens, salt, kind)
             return check(out, _with_shared(ref, shared), ROW_TOL, l2=L2_TOL)
         top = all(NET[k] == v for k, v in MAX_TOKENS_NET.items())
         tol = ROW_TOL if top else B16_ROW_TOL
@@ -655,8 +661,8 @@ def _verify(op, model, out, tokens, salt, kind="uniform", max_tokens=None, share
 def case_correct(op, model, world, plan=M_PLAN, graph_ts=(1000,)):
     """``plan`` on one instance, then a graph per ``graph_ts`` entry (a count, or one per
     rank), each replayed twice with fresh inputs (the graphs' replays interleaved). Each graph is
-    captured at counts never called before, into an ``out`` allocated inside the capture: after
-    ``warmup()`` that needs no earlier call."""
+    captured into an ``out`` allocated inside the capture, at counts ``plan`` may have called before.
+    """
     checks, ok = [], True
     for i, m in enumerate(plan):
         x, ids, wts = model.inputs(model.rank, m, salt=i)
@@ -760,9 +766,9 @@ def case_edges(op, model, world):
     same call after one of ``m_max`` tokens on every rank, whose larger words would keep a rank with a stale one
     waiting for good, so only if ``need`` passed. ``full``: back-to-back calls at ``EDGE_FULL``.
     """
-    a, rank, checks, ok = op.prep.arena, model.rank, [], True
+    a, rank, checks, ok = op.state.arena, model.rank, [], True
     shape = (a.npes, a.experts_per_rank)
-    words = from_gpu_ptr(op.prep.mem.ptr + a.off_need, shape, torch.int32)
+    words = from_gpu_ptr(op.state.mem.ptr + a.off_need, shape, torch.int32)
     for salt, big in ((900, world // 2), (901, world - 1)):
         ts = [EDGE_SMALL[r % len(EDGE_SMALL)] for r in range(world)]
         ts[big] = EDGE_BIG
@@ -777,7 +783,7 @@ def case_edges(op, model, world):
         for s in range(world):
             sid = model.inputs(s, ts[s], salt)[1]
             rows = int(((sid >= 0) & (sid // model.epr == rank)).any(1).sum())
-            n = int((words[s] != a.host_chunks(rows)).sum())
+            n = int((words[s] != a.run_chunks(rows)).sum())
             if n and s != big:
                 wrong[s] = n
         r = _verify(op, model, out, ts, salt)
@@ -816,16 +822,45 @@ def case_routes(op, model, world, routes=None):
     return {"ok": ok, "checks": checks}
 
 
-def case_fp8_rows(op, model, world, seed=0):
+def case_nan(op, model, world, tokens):
+    """NaN inputs in rank 0's first tokens, whose rows are the first of every rank's return send buffer (each has one
+    expert a rank, the rank's first, which no other token of rank 0 has): the other tokens, with ``-1`` ids among them
+    and, in a merging call, merged rows, come out bit for bit as without the NaNs. ``tokens``: per rank.
+    """
+    rank, K = model.rank, NET["topk"]
+    x, ids, wts = model.inputs(rank, tokens[rank], 1500, "minus1")
+    bad = -(-world // K)
+    if rank == 0:
+        ids = torch.where(ids % model.epr == 0, -1, ids)
+        first = torch.full((bad * K,), -1, dtype=torch.int32, device="cuda")
+        first[:world] = torch.arange(world, device="cuda") * model.epr
+        ids[:bad] = first.view(bad, K)
+    outs = []
+    for value in (1.0, float("nan")):
+        y = x.clone()
+        if rank == 0:
+            y[:bad] = value
+        outs.append(op(y, wts, ids, max_tokens=max(tokens)).clone())
+    clean, out = (o.view(torch.int16) for o in outs)
+    n = bad if rank == 0 else 0
+    moved = int((clean[n:] != out[n:]).any(1).sum())
+    ok = moved == 0 and bool(torch.isfinite(outs[1][n:]).all())
+    if n:
+        ok &= bool(torch.isnan(outs[1][:n]).any(1).all())
+    empty = int((ids[n:] < 0).any(1).sum())
+    return {"ok": ok, "checks": [tokens[rank], moved, empty]}
+
+
+def case_fp8_rows(op, model, world):
     """Small calls in which some rank sends FP8 rows (a zipf expert of >= 256 rows, every route on rank 0, and
     uneven zipf with ranks at 0-3 tokens), each checked against its own mixed reference only (``check(...,
     bf16_ref=)``, ``L2_TOL``); the BF16-row reference's relL2 is recorded next to it. A call without an FP8
     sender fails. The uneven counts are rotated so that the rank of the zipf's hottest expert has 256 tokens:
     that expert is in ~65 % of the tokens, about 590 / 330 rows of the call's 912 / 515 (EP8 / EP4), so its
-    rank sends FP8 rows at any ``seed`` (which moves the salts). With BF16 combine rows (``comb_rows="bf16"``)
+    rank sends FP8 rows. With BF16 combine rows (``comb_rows="bf16"``)
     no rank sends FP8 rows: the same calls against the BF16-row reference."""
     ep8 = world == 8
-    fp8 = getattr(op, "comb_rows", "fp8") == "fp8"
+    fp8 = op.comb_rows == "fp8"
     unev = (256, 64, 0, 3, 200, 256, 5, 128) if ep8 else (256, 3, 0, 256)
     routes = (
         ("zipf", [64 if ep8 else 256] * world),
@@ -834,7 +869,7 @@ def case_fp8_rows(op, model, world, seed=0):
     )
     checks, ok = [], True
     for kind, tokens in routes:
-        salt = 1300 + 10 * seed + len(checks)
+        salt = 1300 + len(checks)
         if tokens is None:
             hot = int(_zipf_order(salt).argmin()) // model.epr
             tokens = [unev[(r - hot) % world] for r in range(world)]
@@ -890,6 +925,38 @@ def case_layers(op, model, model_b, world, m=1024, canary=0):
     return {"ok": ok, "checks": checks}
 
 
+def case_stale(op, model, model_b, world):
+    """Two layers in turn, back to back, on experts that do not fill a GEMM2 row tile: each call gives, bit for bit, the rows
+    of the layer's second call in a row, which match the reference. (What an item reads of a neighbour's rows before
+    GEMM1 has written them stays in its L2, and is the other layer's.)"""
+    layers = [
+        (m, m.inputs(m.rank, STALE_T, salt))
+        for m, salt in ((model, 500), (model_b, 501))
+    ]
+
+    def call(j):
+        m, (x, ids, wts) = layers[j]
+        return op(x, wts, ids, expert_weights=m.packed, max_tokens=STALE_T)
+
+    right, checks, ok = [], [], True
+    for j, (m, _) in enumerate(layers):
+        call(j)
+        right.append(call(j).clone())
+        r = _verify(op, m, right[j], [STALE_T] * world, 500 + j, max_tokens=STALE_T)
+        checks.append(list(r[1:]))
+        ok &= r[0]
+        op.comm.barrier()
+    wrong = torch.zeros(2, dtype=torch.int64, device="cuda")
+    for _ in range(STALE_CALLS):
+        for j in (0, 1):
+            differs = call(j).view(torch.int16) != right[j].view(torch.int16)
+            wrong[j] += differs.any(1).sum()
+    torch.cuda.synchronize()
+    op.comm.barrier()
+    wrong = wrong.tolist()
+    return {"ok": ok and not any(wrong), "wrong_rows": wrong, "checks": checks}
+
+
 def _not_in_slot_order(op, model, m, salt):
     """Tokens whose output is not the f32 sum of their rows in slot order. Slots 0 and 2 name one expert with weights 1 and
     -1 and the others are tiny, so another order gives other bits; a call with one slot's ids alone gives its row.
@@ -922,7 +989,7 @@ def case_p2p(comm, model, world, m_max):
         torch.cuda.synchronize()
         comm.barrier()
     return {
-        "ok": r[0] and wrong == 0,
+        "ok": r[0] and wrong == 0 and st["misplaced_rows"] == 0,
         "checks": [m, wrong, *r[1:]],
         "rows": st["p2p_rows"],
         "misplaced": st["misplaced_rows"],
@@ -942,24 +1009,35 @@ def case_big(op, model, world):
 
 
 def case_passes(op, model, world):
-    """Past one pass (``op.max_tok``; M3 on 8 ranks: 16384) a call runs as several, split by
+    """Past one pass (``op.max_tok``; MiniMax M3 on 8 ranks: 16384) a call runs as several, split by
     ``max_tokens`` (else ``m_max``): every rank at ``PASSES_T``, uneven counts (0 and 1
-    included), a call without ``max_tokens`` (its second pass empty), then a graph of a two-pass
+    included), a call without ``max_tokens`` (its second pass empty), one full pass with every route on rank 0 (its
+    bf16 send buffer, past 2 GiB, fills and overflows), then a graph of a two-pass
     call replayed with fresh inputs. ``out`` starts as NaN, so a pass that writes no row fails.
     """
     m, hidden = PASSES_T, NET["hidden"]
     checks, ok = [["pass", op.max_tok]], op.max_tok < m
     uneven = [m, 0, m // 2, 1, 16385, 777, 12000, 16384][:world]
-    for i, (ts, hint) in enumerate(
-        (([m] * world, m), (uneven, m), ([1000] * world, None))
+    full = [op.max_tok] * world
+    for i, (ts, hint, kind) in enumerate(
+        (
+            ([m] * world, m, "uniform"),
+            (uneven, m, "uniform"),
+            ([1000] * world, None, "uniform"),
+            (full, op.max_tok, "hot"),
+        )
     ):
         t = ts[model.rank]
-        x, ids, wts = model.inputs(model.rank, t, salt=800 + i)
+        x, ids, wts = model.inputs(model.rank, t, 800 + i, kind)
         out = torch.full((t, hidden), float("nan"), dtype=torch.bfloat16, device="cuda")
         op(x, wts, ids, out=out, **({} if hint is None else dict(max_tokens=hint)))
-        r = _verify(op, model, out, ts, salt=800 + i, max_tokens=hint)
+        r = _verify(op, model, out, ts, 800 + i, kind, max_tokens=hint)
         checks.append([t, hint, *r[1:]])
         ok &= r[0]
+    past = op.stats()["p2p_rows"]
+    ok &= op.layout.send_rows * op.layout.row_bytes > 1 << 31
+    ok &= past > 0 or model.rank > 0
+    checks.append(["past", past])
     x, ids, wts = model.inputs(model.rank, m, salt=810)
     torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph()
@@ -980,11 +1058,10 @@ def case_passes(op, model, world):
 
 
 def _make(comm, m_max, **kw):
-    """An op of the ``--net`` with ``kw`` on top."""
+    """An op of the ``--net`` with ``kw`` on top, without a small path unless they give one."""
     return MegaMoeOp(
-        comm, experts=NET["experts"], topk=NET["topk"], hidden=NET["hidden"], inter=NET["inter"],
-        m_max=m_max, swiglu_limit=NET["swiglu_limit"], **{**_op_kw(), **kw},
-    )  # fmt: skip
+        comm, m_max=m_max, **{**op_args(NET), **COMB_ROWS, "small": 0, **kw}
+    )
 
 
 def _merge(rows, ids, epr, rank, most):
@@ -1017,9 +1094,15 @@ def case_merged(comm, model, world, rows):
     ts = list(SPREAD[:world]) if b16 else list(MERGED_FP8)
     res = {}
     with _make(comm, max(4096, *ts), expert_weights=model.packed, comb_rows=rows) as op:
-        if op._mg is None:  # merging needs uncached windows
-            off = {"ok": True, "checks": "this op merges no rows"}
-            return {"merged": off, "merge_rule": off}
+        if op._choose.merge is None:
+            # merging needs uncached windows: without them a skip, with them a failure (the layout's record lost it)
+            from mori.cco import cco
+
+            if cco.window_uncached():
+                off = {"ok": False, "checks": "this op merges no rows"}
+            else:
+                off = {"ok": True, "skip": "merging needs uncached cco windows"}
+            return {"merged": off, "merge_rule": off, "merged_nan": off}
 
         def call(x, ids, wts, mt):
             return op(x, wts, ids, max_tokens=mt).clone()
@@ -1027,7 +1110,7 @@ def case_merged(comm, model, world, rows):
         def bits(y):
             return y.view(torch.int16)
 
-        most, start = op._mg[:2]
+        most, start = tuning_mod.MERGE_ROWS, op._choose.merge.lo
         x, ids, wts = model.inputs(rank, ts[rank], 1400, "repeat")
         out = call(x, ids, wts, max(ts))
         r = _verify(op, model, out, ts, 1400, "repeat", max_tokens=max(ts))
@@ -1061,6 +1144,7 @@ def case_merged(comm, model, world, rows):
                 "ok": not any(bad),
                 "checks": [n, bad, int(merges.sum())],
             }
+        res["merged_nan"] = case_nan(op, model, world, ts)
         torch.cuda.synchronize()
         comm.barrier()
     return res
@@ -1075,101 +1159,37 @@ def case_spread(comm, model, world, rows):
     uneven, steps = list(SPREAD[:world]), [4096 >> (r % 4) for r in range(world)]
     for kw in ({}, {"send_slack": 0.25}):
         with _make(comm, 4096, expert_weights=model.packed, comb_rows=rows, **kw) as op:
-            start = op._spread_from
+            start = tuning_mod.SPREAD_FROM
+            over = 0
             for salt, ts, at in (
                 (1500, [4096] * world, start),
                 (1501, uneven, start),
-                (1502, steps, 4096),
+                (1502, steps, (4096, 4096)),
             ):
                 x, ids, wts = model.inputs(rank, ts[rank], salt, "zipf")
-                op._spread_from = at
+                tuning_mod.SPREAD_FROM = at
                 out = op(x, wts, ids, max_tokens=4096).clone()
-                key = op._key(ts[rank], 4096)
-                op._spread_from = 1 << 30
+                spreads = op._choose.of(ts[rank], 4096).spread
+                tuning_mod.SPREAD_FROM = (1 << 30, 1 << 30)
                 plain = op(x, wts, ids, max_tokens=4096).clone()
-                spreads = key != op._key(ts[rank], 4096)
-                op._spread_from = start
+                tuning_mod.SPREAD_FROM = start
                 r = _verify(op, model, out, ts, salt, "zipf", max_tokens=4096)
                 same = torch.equal(out.view(torch.int16), plain.view(torch.int16))
                 mine = [model.inputs(s, ts[s], salt, "zipf")[1] for s in range(world)]
                 mine = torch.cat([i[(i >= 0) & (i // epr == rank)] % epr for i in mine])
                 tiles = -(-torch.bincount(mine, minlength=epr) // 128)
-                hot = tiles >= dispatch_mod.HOT_TILES
+                hot = tiles >= scheduler.HOT_TILES
                 hot &= tiles * epr >= 3 * tiles.sum()
                 n = [int(spreads), int(hot.sum()), op.stats()["p2p_rows"]]
                 n = torch.tensor(n)
                 dist.all_reduce(n)
                 n_spread, n_hot, past = n.tolist()
                 checks.append([ts[rank], same, n_spread, n_hot, past, *r[1:]])
-                ok &= r[0] and same and n_hot > 0 and (past > 0 or not kw)
-                ok &= n_spread == (ts.count(4096) if at == 4096 else world)
+                ok &= r[0] and same and n_hot > 0
+                over += past
+                ok &= n_spread == (world if at == start else ts.count(4096))
+            ok &= over > 0 or not kw
     return {"ok": ok, "checks": checks}
-
-
-def _warm_keys(op):
-    """The big path's keys of the calls ``op.warmup()`` makes; nothing is compiled or launched."""
-    keys, run = set(), op_mod._run_compiled
-    op._build = lambda key, *_: keys.add(key) or op_mod._Build(None, None)
-    op._gemm1_args = lambda *_: (None, [])
-    if op._small is not None:
-        op._small._launcher = op._small._run = lambda *_: None
-    op_mod._run_compiled = lambda *_: None
-    try:
-        op.warmup()
-    finally:
-        op_mod._run_compiled = run
-    return keys
-
-
-def _call_keys(op):
-    """``{key: (T, max_tokens)}`` of big-path calls of at most one pass: every T without ``max_tokens``, and with it T
-    and ``max_tokens`` around every change of the build and on a grid."""
-    lo = 1 if op._small is None else op._small_top + 1
-    top, load = min(op.m_max, op.max_tok), op._load16
-    bare, even = zip(*((op._key(t), op._key(t, t)) for t in range(top + 1)))
-    edges = [
-        t for t in range(1, top + 1) if (bare[t], even[t]) != (bare[t - 1], even[t - 1])
-    ]
-    keys = {}
-    for t, k in enumerate(bare):
-        keys.setdefault(k, (t, None))
-    hints = {lo, top - 1, top, *range(lo, top, 61)}
-    hints |= {m + d for e in edges for m in (e, e * 16 // load) for d in (-1, 0, 1, 2)}
-    for m in sorted(m for m in hints if lo <= m <= top):
-        ts = {0, 1, m - 1, m, *range(0, m, m // 20 + 1)}
-        ts |= {t + d for t in (m * load // 16, *edges) for d in (-1, 0, 1)}
-        for t in ts:
-            if 0 <= t <= m:
-                keys.setdefault(op._key(t, m), (t, m))
-    return keys
-
-
-def case_keys(comm, world):
-    """Per layout with schedule tables, row type and :data:`KEY_INSTANCES`: the big-path calls (:func:`_call_keys`)
-    whose build ``warmup()`` does not make."""
-    out = {}
-    for name in KEY_NETS[world]:
-        NET.update(NETS[name])
-        H, inter, epr = NET["hidden"], NET["inter"], NET["experts"] // world
-        n = epr * H * inter
-        w = MegaMoeWeights(
-            *(torch.empty(b, dtype=torch.uint8, device="cuda") for b in (n, n // 16, n // 2, n // 32))
-        )  # fmt: skip
-        for rows in ("bf16", "fp8"):
-            for m_max, small in KEY_INSTANCES:
-                with _make(
-                    comm, m_max, small=small, comb_rows=rows, expert_weights=w
-                ) as op:
-                    warm = _warm_keys(op)
-                    calls = _call_keys(op) if comm.rank == 0 else {}
-                    miss = [c for k, c in calls.items() if k not in warm]
-                    out[f"{name}/{rows}/{m_max}/{small}"] = [
-                        len(warm),
-                        len(calls),
-                        miss[:8],
-                    ]
-        del w
-    return {"ok": not any(v[2] for v in out.values()), "checks": out}
 
 
 def _outcome(fn):
@@ -1220,12 +1240,19 @@ def case_reject(comm, world):
         "experts_128_per_rank": dict(experts=128 * world, expert_weights=None),
         "experts_over_128_per_rank": dict(experts=129 * world, expert_weights=None),
         # W1 of 2 GiB at 64 experts a rank, and V4 Pro's at 98
-        "w1_2gib": dict(experts=64 * world, hidden=8192, inter=4096, expert_weights=None),
+        "w1_2gib": dict(experts=128 * world, hidden=4096, inter=4096, expert_weights=None),
         "w1_2gib_98": dict(experts=98 * world, hidden=7168, inter=3072, expert_weights=None),
-        "shared_hidden_other_shape": dict(shared_hidden=SHARED2[0], shared_inter=SHARED2[1]),
-        "hidden_not_256": dict(hidden=H - 128),
-        "experts_not_divisible": dict(experts=E - 1),
+        # without weights: the shape's own check refuses, not the weights' sizes
+        "shared_hidden_other_shape": dict(K3_SH2, expert_weights=None),
+        "hidden_not_512": dict(hidden=H - 256, expert_weights=None),
+        "hidden_too_large": dict(hidden=7680),
+        "inter_too_large": dict(inter=8448),
+        "experts_not_divisible": dict(experts=E - 1, expert_weights=None),
         "topk_zero": dict(topk=0),
+        "experts_zero": dict(experts=0),
+        "hidden_negative": dict(hidden=-H),
+        "send_slack_zero": dict(send_slack=0.0),
+        "send_slack_tiny": dict(send_slack=1e-4),
         "weights_wrong_size": dict(expert_weights=weights._replace(w2=weights.w2[1:])),
         "weights_not_preshuffled_type": dict(expert_weights=tuple(weights)),
         "m_max_not_pow2": dict(m_max=100),
@@ -1237,7 +1264,7 @@ def case_reject(comm, world):
     }.items():  # fmt: skip
         out[name] = _outcome(lambda: MegaMoeOp(comm, **{**base, **kw}).close())
     if world == 8:
-        # V4 Pro EP8 sends wide FP8 rows on the small path, written through at cache scope 1
+        # V4 Pro EP8 sends wide FP8 rows on the small path (fp8_wide)
         pro = dict(
             experts=384,
             topk=6,
@@ -1247,7 +1274,7 @@ def case_reject(comm, world):
             small=256,
             comb_rows="fp8",
         )
-        out["small_coh_wide_fp8"] = _outcome(lambda: MegaMoeOp(comm, **pro).close())
+        out["small_wide_fp8"] = _outcome(lambda: MegaMoeOp(comm, **pro).close())
         # an explicit small path with an activation its layout's tables are not for (also with the shared expert)
         oai = dict(act="swigluoai", swiglu_limit=7.0)
         flash = dict(pro, hidden=5120, inter=2304, **oai)
@@ -1256,9 +1283,8 @@ def case_reject(comm, world):
         out["small_shared_v4_pro"] = _outcome(lambda: MegaMoeOp(comm, **psh).close())
         # Kimi K3: routed experts at EP8, both paths; not 224 experts a rank (EP4), nor its shared expert, nor another
         # activation on the small path
-        k3 = {k: NET_K3[k] for k in ("experts", "topk", "hidden", "inter", "act")}
+        k3 = {k: NETS["k3"][k] for k in ("experts", "topk", "hidden", "inter", "act")}
         k3.update(m_max=256, situ_beta=4.0, situ_linear_beta=25.0)
-        k3_sh2 = dict(zip(("shared_hidden", "shared_inter"), SHARED2))
         for name, kw in {
             "k3": {},
             "k3_ep4": dict(experts=224 * world),
@@ -1268,13 +1294,14 @@ def case_reject(comm, world):
             ),
             # the shared expert is on the full hidden states: a second output, both sizes given
             "k3_shared": dict(shared_inter=3072),
-            "k3_shared_inter_alone": dict(shared_inter=SHARED2[1]),
-            "k3_shared_hidden_alone": dict(shared_hidden=SHARED2[0]),
+            "k3_shared_inter_alone": dict(shared_inter=K3_SH2["shared_inter"]),
+            "k3_shared_hidden_alone": dict(shared_hidden=K3_SH2["shared_hidden"]),
             "k3_shared_hidden_latent": dict(shared_hidden=3584, shared_inter=3072),
             "k3_shared_hidden_swigluoai": dict(
-                k3_sh2, situ_beta=None, situ_linear_beta=None, **oai
+                K3_SH2, situ_beta=None, situ_linear_beta=None, **oai
             ),
-            "k3_shared_hidden": k3_sh2,
+            "k3_shared_hidden_other_betas": dict(K3_SH2, situ_beta=2.0),
+            "k3_shared_hidden": K3_SH2,
         }.items():
             out[name] = _outcome(lambda: MegaMoeOp(comm, **{**k3, **kw}).close())
     # ranks that disagree must raise on every rank, whatever the setting sizes
@@ -1282,9 +1309,10 @@ def case_reject(comm, world):
     for name, kw in {
         "ranks_differ_comb_rows": dict(comb_rows="fp8" if r0 else "bf16"),
         "ranks_differ_m_max": dict(m_max=256 if r0 else 1024),
+        "ranks_differ_send_slack": dict(send_slack=4.0 if r0 else 2.0),
         **(
             {
-                "ranks_differ_shared_hidden": {**k3, **(k3_sh2 if r0 else {})},
+                "ranks_differ_shared_hidden": {**k3, **(K3_SH2 if r0 else {})},
                 # both run passes of 4096 tokens
                 "ranks_differ_m_max_same_pass": dict(k3, m_max=4096 if r0 else 8192),
             }
@@ -1295,14 +1323,6 @@ def case_reject(comm, world):
         out[name] = _outcome(
             lambda: MegaMoeOp(comm, **{**base, "expert_weights": None, **kw}).close()
         )
-    # hidden a multiple of 256 but not of 512: 256 x 256 GEMM2 items, not the 128 x 512 ones
-    odd = {**base, "expert_weights": None, "hidden": H - 256, "inter": 3072}
-
-    def odd_items():
-        with MegaMoeOp(comm, **odd) as op:
-            assert op._g2 == (), op._g2
-
-    out["g2_item_hidden_256"] = _outcome(odd_items)
     aiter_w = MegaMoeWeights.from_aiter(*shaped)
     out["from_aiter_ok"] = _outcome(
         lambda: MegaMoeOp(comm, **{**base, "expert_weights": aiter_w}).close()
@@ -1349,11 +1369,14 @@ def case_mixed(op, model, world):
         ([16] * world, True),
         ([1024] * world, False),
         ([r % 2 for r in range(world)], True),
-        ([777] * world, True),  # a hint above the cap: big
+        ([777] * world, True),  # a hint above every crossover: big
         ([0] * world, True),
         ([UNEVEN[r % len(UNEVEN)] for r in range(world)], True),
         ([320] * world, True),  # bucket 256, paired GEMM1 tiles
         ([512] * world, True),  # bucket 512, paired GEMM1 tiles
+        ([513] * world, True),
+        ([700] * world, True),
+        (list(BORDER[:world]), True),
     )
     ins = [
         model.inputs(model.rank, t[model.rank], salt=1000 + j)
@@ -1419,39 +1442,29 @@ def case_mixed_graph(op, model, world, warm):
 
 
 def _sh_how(op, tokens, small, dense_given, fp4=False):
-    """What a rank's ``tokens`` rows ran: ``dense`` (``shared_dense``; the op's rule: ``dense_rows`` on the small path,
-    a dense GEMM1 K split other than 1 on the big one; MXFP4 weights always fuse), ``fused``, or ``-`` (no rows).
-    """
-    from mori.ops.mega_moe._vendor.small.shared_expert import shared_split
-
+    """What a rank's ``tokens`` rows ran: ``dense`` (``shared_dense``, by the op's rule), ``fused``, or ``-`` (no rows)."""
     if not tokens:
         return "-"
-    if small:
-        dense = op._small.dense_rows(tokens, fp4)
-    else:
-        ks = 1 if fp4 else shared_split(tokens, op.hidden, op.shared_inter, op._sh_key)
-        dense = ks not in (None, 1)
-    return "dense" if dense_given and dense else "fused"
+    part = op._small if small else op._mx
+    return "dense" if dense_given and part.dense_rows(tokens, fp4) else "fused"
 
 
 def case_shared(op, model, world, sh):
-    """Shared-expert mode: ``SH_SMALL`` (hinted: the small path), ``SH_BIG`` and the ``SH_UNEVEN`` calls, each without
-    and with ``shared_dense=sh`` (a rank whose rows take dense kernels runs routed-only plus ``sh``, the others fuse,
+    """Shared-expert mode: the ``SH_EVEN`` and ``SH_UNEVEN`` calls, each without and with ``shared_dense=sh`` (a rank whose rows take dense kernels runs routed-only plus ``sh``, the others fuse,
     within one call), back to back with no host sync, a rank late by ~10 ms where the path changes; then one graph of
     a small and a big call with ``shared_dense=``, each into an ``out=`` allocated inside the capture, replayed twice
     with fresh inputs. A check's ``dense`` / ``fused``: what this rank's rows ran (``-``: none).
     """
     rank = model.rank
-    counts = [[t] * world for t in SH_SMALL + SH_BIG] + [
-        list(u[:world]) for u in SH_UNEVEN
-    ]
+    counts = [[t] * world for t in SH_EVEN] + [list(u[:world]) for u in SH_UNEVEN]
     plan = [(t, sd) for sd in (False, True) for t in counts]
     ins = [model.inputs(rank, t[rank], 1300 + j) for j, (t, _) in enumerate(plan)]
     torch.cuda.synchronize()
     dist.barrier()
-    outs, turns = [], (len(SH_SMALL), len(counts) - 2, len(counts))
+    path = [_is_small(op, max(t)) for t, _ in plan]
+    outs, turns = [], [j for j in range(1, len(plan)) if path[j] != path[j - 1]]
     for j, ((x, ids, wts), (t, sd)) in enumerate(zip(ins, plan)):
-        if j in turns and j % world == rank:
+        if j in turns and turns.index(j) % world == rank:
             torch.cuda._sleep(20_000_000)
         dense = sh if sd else None
         outs.append(op(x, wts, ids, max_tokens=max(t), shared_dense=dense).clone())
@@ -1508,14 +1521,14 @@ def case_shared(op, model, world, sh):
         path = "small" if _is_small(op, t) else "big"
         checks.append([f"only/{path}", t, *r[1:]])
         ok &= r[0]
-    return {"ok": ok, "checks": checks, "aiter_table": _sh_table(op)}
+    return {"ok": ok, "checks": checks}
 
 
-def _built2(op):
-    """The kernels an op with ``shared_hidden`` has built."""
-    small = getattr(op._small, "_launchers", {})
-    own = getattr(getattr(op, "_sh2", None), "_built", {})
-    return sorted(map(repr, (*op._builds, *small, *own)))
+def _built(op):
+    """The kernels an op has built: the big path's, the small path's and its second output's."""
+    small = op._small._launchers if op._small else {}
+    own = op._second._built if op._second else {}
+    return sorted(map(repr, (*op._kernels, *small, *own)))
 
 
 def case_shared2(comm, op, model, world, warm):
@@ -1526,7 +1539,7 @@ def case_shared2(comm, op, model, world, warm):
     buffer or in a caller's ``shared_out=`` whose rows past T stay as they were. Then a graph of a small, an uneven and
     (big) a two-pass call, replayed with new inputs. ``warm``: ``warmup()`` first; no call may build a kernel after it.
     """
-    rank, H2 = model.rank, SHARED2[0]
+    rank, H2 = model.rank, NET["shared_hidden"]
     sets = [SharedExpert2(seed) for seed in (0, 1)]
     big = op.m_max > _small_cap(op)
     evens = SH2_SMALL + (SH2_BIG if big else ())
@@ -1535,7 +1548,7 @@ def case_shared2(comm, op, model, world, warm):
     ]
     if warm:
         op.warmup()
-    built = _built2(op)
+    built = _built(op)
     checks, ok = [], True
 
     def weights(j):
@@ -1633,10 +1646,11 @@ def case_shared2(comm, op, model, world, warm):
         torch.cuda.synchronize()
         done.append([(o.clone(), o2.clone()) for *_, o, o2 in calls])
     del g
-    new = [b for b in _built2(op) if b not in built] if warm else []
+    new = [b for b in _built(op) if b not in built] if warm else []
     refuse = _shared2_refusals(op, model, weights(0))
     # the routed-only op on the same inputs
     with _make(comm, op.m_max, small=_small_cap(op), expert_weights=model.packed) as ro:
+        ro._small_top = op._small_top  # the same path at every count
         for j, ((x, ids, wts, x2), t, (y, z)) in enumerate(zip(ins, counts, outs)):
             judge("call", t, y, z, ro(x, wts, ids, max_tokens=max(t)), x2, j)
             if max(t) <= 256:
@@ -1667,13 +1681,14 @@ def _shared2_refusals(op, model, w):
     """What a call of an op with ``shared_hidden`` refuses, on every rank before any launch."""
     n = 16
     x, ids, wts = model.inputs(model.rank, n, 1700)
-    x2 = torch.zeros((n, SHARED2[0]), dtype=torch.bfloat16, device="cuda")
+    H2 = NET["shared_hidden"]
+    x2 = torch.zeros((n, H2), dtype=torch.bfloat16, device="cuda")
     bad = {
         "no_shared_x": {},
         "shared_x_fp32": dict(shared_x=x2.float()),
         "shared_x_rows": dict(shared_x=x2[1:]),
         "shared_x_hidden": dict(shared_x=x2[:, : NET["hidden"]].contiguous()),
-        "shared_x_strided": dict(shared_x=x2.repeat(1, 2)[:, : SHARED2[0]]),
+        "shared_x_strided": dict(shared_x=x2.repeat(1, 2)[:, :H2]),
         "shared_x_cpu": dict(shared_x=x2.cpu()),
         "shared_out_fp32": dict(shared_x=x2, shared_out=x2.float()),
         "shared_out_rows": dict(shared_x=x2, shared_out=x2[1:]),
@@ -1685,13 +1700,6 @@ def _shared2_refusals(op, model, w):
         )
         for k, kw in bad.items()
     }
-
-
-def _sh_table(op) -> bool:
-    """Whether the dense GEMM1 K split follows aiter's table (aiter importable); without it the split is 1."""
-    from mori.ops.mega_moe._vendor.small.shared_expert import shared_split
-
-    return shared_split(1, op.hidden, op.shared_inter, op._sh_key) is not None
 
 
 def case_hint_rejects(op, model):
@@ -1707,15 +1715,12 @@ def case_hint_rejects(op, model):
 
 def case_small_reject(comm):
     """What the constructor refuses with ``small=``: a cap on a shape without a small-path layout (64 experts),
-    and a cap that is not 256 / 512."""
-    flash = dict(experts=64, topk=6, hidden=5120, inter=2304, swiglu_limit=10.0)
-    m3 = dict(experts=NET["experts"], topk=NET["topk"], hidden=NET["hidden"], inter=NET["inter"],
-              swiglu_limit=NET["swiglu_limit"], **_op_kw())  # fmt: skip
+    and a cap that is none of the capacities."""
     return {
         name: _outcome(lambda kw=kw: MegaMoeOp(comm, m_max=128, **kw).close())
         for name, kw in (
-            ("small_on_flash", dict(small=256, **flash)),
-            ("small_not_a_cap", dict(small=128, **m3)),
+            ("small_on_flash", dict(small=256, **op_args(NETS["flash64"]))),
+            ("small_not_a_cap", dict(small=128, **op_args(NET))),
         )
     }
 
@@ -1728,6 +1733,7 @@ def main():
             "all",
             "big",
             "max_tokens",
+            "stale",
             "reject",
             "small",
             "fp8rows",
@@ -1735,30 +1741,17 @@ def main():
             "passes",
             "merged",
             "spread",
-            "keys",
             "shared",
             "shared2",
         ),
         required=True,
     )
-    p.add_argument(
-        "--net",
-        choices=tuple(NETS),
-        default="flash",
-        help="flash: V4-Flash with 64 experts; m3: MiniMax M3 (the small path's shape); v4flash: V4.1-Flash with "
-        "384 experts; v4pro: V4 Pro; k3: Kimi K3's routed experts",
-    )
+    p.add_argument("--net", choices=tuple(NETS), default="flash64")
     p.add_argument(
         "--act",
-        choices=("silu", "swigluoai"),
+        choices=("swigluoai",),
         default=None,
-        help="override the net's; swigluoai: MiniMax M3's activation (alpha 1.702, limit 7.0)",
-    )
-    p.add_argument(
-        "--seed",
-        type=int,
-        default=0,
-        help="the expert weights' seed (fp8rows: also the salts)",
+        help="instead of the net's: MiniMax M3's activation (alpha 1.702, limit 7.0)",
     )
     p.add_argument(
         "--comb-rows",
@@ -1775,7 +1768,7 @@ def main():
         "--m-max",
         type=int,
         default=512,
-        help="shared2: 512 (the small path) or 8192 (both paths, a small cap of 512)",
+        help="shared2: 512 (the small path) or 8192 (both paths)",
     )
     p.add_argument(
         "--shared-fmt",
@@ -1788,24 +1781,23 @@ def main():
         p.error("--case shared checks BF16 rows (merged FP8 rows move the routed sum)")
     if args.comb_rows:
         COMB_ROWS["comb_rows"] = args.comb_rows
-    NET.update(NETS[args.net])
+    _use(args.net)
     if args.case == "shared2" and args.net != "k3":
         p.error("--case shared2 is Kimi K3's shared expert (--net k3)")
-    if args.act == "swigluoai":
-        NET.update(act="swigluoai", swiglu_alpha=1.702, swiglu_limit=7.0)
-    elif args.act == "silu":
-        NET.update(act="silu")
-    rank, world, uid = _setup()
+    if args.act:
+        NET.update({k: NETS["m3"][k] for k in ("act", "swiglu_alpha", "swiglu_limit")})
+    rank, world, uid = setup()
     small = args.case in ("small", "fp8rows", "mixed", "shared", "shared2")
     # K3 with bf16 rows: case all's launch also runs case_edges, and case_big on an instance of two passes
     k3 = args.case == "all" and args.net == "k3" and args.comb_rows != "fp8"
     results = []
-    if small:
-        # several ops in one process: MORI_FLUSH_L2_ON_UNCACHED_FREE (docs/fused-mega-moe.md)
-        os.environ.setdefault("MORI_FLUSH_L2_ON_UNCACHED_FREE", "1")
+    # several ops in one process (cases all, merged, spread, reject, small): MORI_FLUSH_L2_ON_UNCACHED_FREE
+    # (docs/fused-mega-moe.md)
+    os.environ.setdefault("MORI_FLUSH_L2_ON_UNCACHED_FREE", "1")
     m_max = {
         "big": 8192,
         "max_tokens": 1 << 15,
+        "stale": 1024,
         "passes": 1 << 15,
         "small": SMALL_M_MAX,
         "fp8rows": SMALL_M_MAX,
@@ -1815,19 +1807,28 @@ def main():
     }.get(args.case, max(M_PLAN))
     if args.case == "max_tokens":
         NET.update(MAX_TOKENS_NET)
-    # mixed: an explicit cap (auto is off above m_max 512); small: auto
-    skw = dict(small=MIXED_CAP) if args.case in ("mixed", "shared", "shared2") else {}
+    if args.case == "stale":
+        NET.update(STALE_NET, experts=128 * world)
+    skw = dict(small=None if small else 0)
     if args.case == "shared":
-        skw["shared_inter"] = NET["inter"]
+        skw["shared_inter"] = NET["shared_inter"]
+    elif args.case == "shared2":
+        skw.update(K3_SH2)
 
     def vmm_for(m, **kw):
+        size = {
+            k: v
+            for k, v in {**skw, **COMB_ROWS, **kw}.items()
+            if k in ("small", "comb_rows", "shared_inter", "shared_hidden")
+        }
         return MegaMoeOp.vmm_bytes_for(
             world,
             experts=NET["experts"],
             topk=NET["topk"],
             hidden=NET["hidden"],
+            inter=NET["inter"],
             m_max=m,
-            **{**skw, **COMB_ROWS, **kw},
+            **size,
         )
 
     vmm = vmm_for(m_max)
@@ -1838,25 +1839,11 @@ def main():
         later = [vmm_for(2 * m_max)] if k3 else []
         later += [vmm_for(max(MERGED_FP8), comb_rows="fp8")] if world == 4 else []
         vmm = 2 * max([vmm, *later])
-    elif args.case == "keys":
-        for name in KEY_NETS[world]:
-            NET.update(NETS[name])
-            for m, cap in KEY_INSTANCES:
-                vmm = max(
-                    [
-                        vmm,
-                        *(
-                            2 * vmm_for(m, small=cap, comb_rows=r)
-                            for r in ("bf16", "fp8")
-                        ),
-                    ]
-                )
     with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
-        if args.case in ("reject", "keys"):
-            case = case_reject if args.case == "reject" else case_keys
-            results.append((args.case, case(comm, world)))
+        if args.case == "reject":
+            results.append(("reject", case_reject(comm, world)))
             return _report(results, rank, world)
-        model = Model(rank, world, seed=args.seed)
+        model = Model(rank, world)
         if args.case == "merged":
             rows = args.comb_rows or "bf16"
             results.extend(case_merged(comm, model, world, rows).items())
@@ -1866,42 +1853,41 @@ def main():
             results.append(("spread", case_spread(comm, model, world, rows)))
             return _report(results, rank, world)
         fmt = args.shared_fmt or SH_NET_FMT.get(args.net)
-        sh = SharedExpert(args.seed, fmt) if args.case == "shared" else None
+        sh = SharedExpert(fmt=fmt) if args.case == "shared" else None
         w = model.packed if sh is None else model.packed._replace(shared=sh.packed)
         if args.case == "shared2":
             w = model.packed._replace(shared=SharedExpert2().packed)
-            skw.update(zip(("shared_hidden", "shared_inter"), SHARED2))
-        try:
-            op = _make(comm, m_max, expert_weights=w, **skw)
-        except ValueError as e:
-            if not skw:
-                raise
-            results.append(
-                ("path", {"ok": True, "skip": f"small={MIXED_CAP} refused: {e}"})
-            )
+        why = _no_small_path() if small else None
+        if why:
+            results.append(("path", {"ok": True, "skip": why}))
             return _report(results, rank, world)
+        op = _make(comm, m_max, expert_weights=w, **skw)
         if args.case == "shared2":
-            results.append(("path", {"ok": True, "cap": _small_cap(op)}))
+            results.append(
+                ("path", {"ok": True, "cap": _small_cap(op), "top": op._small_top})
+            )
             with op:
                 res = case_shared2(comm, op, model, world, not args.no_warmup)
             results.extend(res.items())
             return _report(results, rank, world)
         with op:
             cap = _small_cap(op)
-            if small and not cap:
-                why = "the small path is off (unsupported shape / node)"
-                results.append(("path", {"ok": True, "skip": why}))
-                small = False
-            elif small:
-                results.append(("path", {"ok": True, "cap": cap}))
+            if small:
+                # off on a node that has it: a failure (the tests also check the capacity)
+                results.append(
+                    ("path", {"ok": bool(cap), "cap": cap, "top": op._small_top})
+                )
+                small = bool(cap)
             if args.case == "big":
                 # warmup() runs every build with nothing routed
                 op.warmup()
                 results.append(("big", case_big(op, model, world)))
             elif args.case == "small" and small:
                 op.warmup()
-                # v4flash: sizes whose ranks all keep BF16 rows (no expert gets 256 rows)
-                big = 16 if args.net == "v4flash" else 256
+                built = _built(op)
+                # DeepSeek: sizes whose ranks all keep BF16 rows (no expert gets 256 rows)
+                ds = args.net in ("flash", "v4_pro")
+                big = 16 if ds else 256
                 routes = (
                     ("hot", [big] * world),
                     ("minus1", [128] * world),
@@ -1909,7 +1895,7 @@ def main():
                     ("zipf", [16] * world),
                     (
                         "zipf",
-                        [256 // world if args.net == "v4flash" else 256] * world,
+                        [256 // world if ds else 256] * world,
                     ),
                 )
                 tok = [max(0, 256 - 37 * r) for r in range(world)]
@@ -1921,9 +1907,13 @@ def main():
                 results.append(("skew", case_skew(op, model, world, tok)))
                 results.append(("routes", case_routes(op, model, world, routes)))
                 results.append(("stress", case_stress(op, model, world)))
+                # every call after warmup() used a kernel it built
+                results.append(
+                    ("warmup", {"ok": _built(op) == built, "builds": len(built)})
+                )
             elif args.case == "fp8rows" and small and cap:
                 op.warmup()
-                results.append(("fp8rows", case_fp8_rows(op, model, world, args.seed)))
+                results.append(("fp8rows", case_fp8_rows(op, model, world)))
             elif args.case == "mixed" and small:
                 warm = not args.no_warmup
                 if warm:
@@ -1937,13 +1927,16 @@ def main():
                 results.append(("shared", case_shared(op, model, world, sh)))
             elif args.case == "max_tokens":
                 results.append(("max_tokens", case_max_tokens(op, model, world)))
+            elif args.case == "stale":
+                mb = Model(rank, world, seed=1)
+                results.append(("stale", case_stale(op, model, mb, world)))
             elif args.case == "passes":
                 results.append(("passes", case_passes(op, model, world)))
             elif args.case == "all":
                 op.self_test()
                 results.append(("self_test", {"ok": True}))
                 op.warmup()
-                built = sorted(op._builds)
+                built = _built(op)
                 results.append(("correct", case_correct(op, model, world)))
                 results.append(("skew", case_skew(op, model, world)))
                 spread = list(SPREAD[:world])
@@ -1956,13 +1949,14 @@ def main():
                     )
                 )
                 results.append(("routes", case_routes(op, model, world)))
+                results.append(("nan", case_nan(op, model, world, [1100] * world)))
                 if k3:
                     results.extend(case_edges(op, model, world).items())
                 # every call after warmup() used a variant it compiled
                 results.append(
                     (
                         "warmup",
-                        {"ok": sorted(op._builds) == built, "builds": len(built)},
+                        {"ok": _built(op) == built, "builds": len(built)},
                     )
                 )
             torch.cuda.synchronize()
@@ -1975,10 +1969,10 @@ def main():
                 if k3:
                     results.append(("big", case_big(op, model, world)))
             results.append(("p2p", case_p2p(comm, model, world, m_max)))
-            if args.net == "v4flash" and world == 4:
+            if args.net == "flash" and world == 4:
                 results.extend(case_merged(comm, model, world, "fp8").items())
         elif args.case == "small" and small:
-            with _make(comm, m_max) as op:
+            with _make(comm, m_max, **skw) as op:
                 mb = Model(rank, world, seed=1)
                 results.append(
                     ("layers", case_layers(op, model, mb, world, m=128, canary=16))
