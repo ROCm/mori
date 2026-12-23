@@ -810,6 +810,28 @@ TEST(TieredPlacementPolicy, AdvertisesLowestMinObjectSizePerTier) {
   EXPECT_EQ(ssd_only.graph->CapacitySnapshot().begin()->second.min_object_bytes, 64u << 10);
 }
 
+TEST(TieredPlacementPolicy, RecordsWhetherThePolicySetTheBand) {
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("ssd", std::make_unique<MockBackend>(TierType::SSD)));
+  LogicalTierConfig unset{{{"ssd", 1}}};
+  LogicalTierConfig set = unset;
+  set.low_watermark = 0.5;
+  auto plain = LogicalTierGraph::Compile({unset}, registry);
+  auto banded = LogicalTierGraph::Compile({set}, registry);
+  ASSERT_TRUE(plain.ok() && banded.ok());
+  // No band: the default band for offload, and PoolClient leaves an SSD
+  // member on its own band.
+  const auto& a = plain.graph->NodeAt(0);
+  EXPECT_FALSE(a.watermarks_set);
+  EXPECT_DOUBLE_EQ(a.high_watermark, 0.9);
+  EXPECT_DOUBLE_EQ(a.low_watermark, 0.7);
+  // One value set: the tier's band, with the default for the other value.
+  const auto& b = banded.graph->NodeAt(0);
+  EXPECT_TRUE(b.watermarks_set);
+  EXPECT_DOUBLE_EQ(b.high_watermark, 0.9);
+  EXPECT_DOUBLE_EQ(b.low_watermark, 0.5);
+}
+
 TEST(TieredPlacementPolicy, RejectsTierGraphWithoutTransferEngine) {
   BackendRegistry registry;
   ASSERT_TRUE(registry.Register("only", std::make_unique<MockBackend>(TierType::DRAM)));
@@ -2109,6 +2131,60 @@ TEST(PeerPoolLocalEviction, NeverDeletesWhatAWatermarkOffloadWouldMove) {
     EXPECT_TRUE(registry.Get("hot")->Contains(key) || registry.Get("cold")->Contains(key))
         << key << " was deleted although the cold tier had room for it";
   }
+}
+
+// A medium far under its high watermark that reports a contiguous need, as
+// an offset_allocator SSD does after a refused write.  An eviction clears the
+// need, as it does in SSDTier.
+class ContiguousNeedBackend final : public MockBackend {
+ public:
+  ContiguousNeedBackend() : MockBackend(TierType::DRAM) {}
+  TierCapacity Capacity() const override {
+    TierCapacity cap;
+    cap.total_bytes = 1000;
+    cap.available_bytes = 900;  // 10% used
+    cap.contiguous_need_bytes = need.load();
+    return cap;
+  }
+  std::vector<EvictionOffer> EvictionCandidates(size_t /*max_count*/) override {
+    std::vector<EvictionOffer> offers;
+    for (const char* key : {"k0", "k1", "k2", "k3"}) {
+      if (Contains(key)) offers.push_back({key, 300});
+    }
+    return offers;
+  }
+  std::vector<EvictResult> Evict(const std::vector<std::string>& keys) override {
+    need = 0;
+    return MockBackend::Evict(keys);
+  }
+  std::atomic<uint64_t> need{0};
+};
+
+TEST(PeerPoolLocalEviction, AContiguousNeedGetsOnePassUnderTheHighWatermark) {
+  BackendRegistry registry;
+  auto owned = std::make_unique<ContiguousNeedBackend>();
+  auto* backend = owned.get();
+  ASSERT_TRUE(registry.Register("dram", std::move(owned)));
+  PeerPool pool(&registry, MakeSingleBackendPolicy());
+  for (int i = 0; i < 4; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(backend), 0.9, 0.5));
+
+  // No need, 10% used: no pass.
+  for (int pass = 0; pass < 3; ++pass) pool.RunLocalEvictionOnceForTest();
+  EXPECT_EQ(pool.LocalEvictionStats().rounds, 0u);
+  EXPECT_EQ(backend->OwnedKeyCount(), 4u);
+
+  // A need: one pass, one batch.  The batch covers the band from full to the
+  // low watermark (500 B): two keys of 300 B.  The need is then clear, so
+  // later passes do nothing.
+  backend->need = 64;
+  for (int pass = 0; pass < 3; ++pass) pool.RunLocalEvictionOnceForTest();
+  EXPECT_EQ(pool.LocalEvictionStats().rounds, 1u);
+  EXPECT_EQ(pool.LocalEvictionStats().keys, 2u);
+  EXPECT_FALSE(backend->Contains("k0"));
+  EXPECT_FALSE(backend->Contains("k1"));
+  EXPECT_TRUE(backend->Contains("k2"));
+  EXPECT_TRUE(backend->Contains("k3"));
 }
 
 TEST(PeerPoolLocalEviction, RejectsBadConfigAndLeavesAnUnorderedMediumAlone) {
@@ -5591,10 +5667,23 @@ TEST(PeerPoolSsdCharge, AReadThatFindsTheKeyOnTheSsdCountsItThere) {
   }
 }
 
-// Reads of the tier do not queue behind each other on the owner: two readers'
-// batches are copied side by side. A write that this node's GPU pulls in, and
-// so an abort, still waits for every copy in flight.
-TEST(PeerPoolFabricDirect, OwnerPushesRunSideBySideAndAPullWaitsForThem) {
+// Lets held copies go, once: when the test says so, or when the test leaves.
+// Declare it after the futures of std::async it guards: a future joins its
+// thread when destroyed, and a failed ASSERT would otherwise leave the test
+// hanging on copies nobody releases instead of failed.
+struct LetGo {
+  std::promise<void>& gate;
+  bool done = false;
+  void operator()() {
+    if (!std::exchange(done, true)) gate.set_value();
+  }
+  ~LetGo() { (*this)(); }
+};
+
+// The copies an owner's GPU makes for other nodes do not queue behind each
+// other: two readers' batches and a write that GPU pulls in are copied side by
+// side. An abort still waits for every copy in flight.
+TEST(PeerPoolFabricDirect, OwnerCopiesRunSideBySideAndAnAbortWaitsForThem) {
   FabricDirectNode node(/*tier_pages=*/8);
   for (const std::string key : {"a", "b"}) {
     auto request = PutRequest(key, "dram");
@@ -5615,17 +5704,21 @@ TEST(PeerPoolFabricDirect, OwnerPushesRunSideBySideAndAPullWaitsForThem) {
   }
   const auto written = node.pool->BatchAllocate({node.Write("w", 64)}).front();
   ASSERT_TRUE(written.owner_pull);
+  const auto dropped = node.pool->BatchAllocate({node.Write("x", 64)}).front();
+  ASSERT_TRUE(dropped.owner_pull);
   std::fill(node.remote_bytes_.begin(), node.remote_bytes_.end(), char{0x5A});
 
   std::atomic<int> inside{0};
-  std::promise<void> both_inside, release;
+  std::promise<void> two_inside, three_inside, release;
   auto released = release.get_future().share();
-  // Holds the two pushes, and only them: the pull's copy is the third one in,
-  // and runs straight through here if nothing has held the pull back.
+  // Holds the three copies, the two pushes and the pull, and only them. An
+  // abort makes no copy and never comes through here: what holds it back can
+  // only be the lock.
   node.engine.before_copy = [&] {
     const int entered = ++inside;
-    if (entered == 2) both_inside.set_value();
-    if (entered <= 2) released.wait();
+    if (entered == 2) two_inside.set_value();
+    if (entered == 3) three_inside.set_value();
+    if (entered <= 3) released.wait();
   };
   // `-> bool`: front() of a temporary vector<bool> is a proxy into it.
   auto first = std::async(std::launch::async, [&]() -> bool {
@@ -5634,22 +5727,15 @@ TEST(PeerPoolFabricDirect, OwnerPushesRunSideBySideAndAPullWaitsForThem) {
   auto second = std::async(std::launch::async, [&]() -> bool {
     return node.pool->PushToReader({"b"}, {{node.Range(0, 64, 64)}}, node.other).front();
   });
-  std::future<bool> pulling;
-  // However the test ends, the pushes are let go before the futures above are
-  // destroyed: a future from std::async joins its thread there, and a failed
-  // ASSERT would otherwise leave the test hanging instead of failed.
-  struct LetGo {
-    std::promise<void>& gate;
-    bool done = false;
-    void operator()() {
-      if (!std::exchange(done, true)) gate.set_value();
-    }
-    ~LetGo() { (*this)(); }
-  } let_go{release};
+  std::future<bool> pulling, aborting;
+  // The one place that lets the copies go, however the test ends.
+  LetGo let_go{release};
+  const auto arrived = [](std::promise<void>& all) {
+    return all.get_future().wait_for(std::chrono::seconds(20)) == std::future_status::ready;
+  };
   // Both copies are in flight at once: the second did not wait for the first.
-  ASSERT_EQ(both_inside.get_future().wait_for(std::chrono::seconds(20)), std::future_status::ready);
-  // A pull writes this node's pages and reads the writer's memory: it waits,
-  // and its copy has not begun.
+  ASSERT_TRUE(arrived(two_inside));
+  // A pull only writes the pages of the slot its commit claimed: it joins them.
   pulling = std::async(std::launch::async, [&]() -> bool {
     return node.pool
         ->BatchCommit({FabricDirectNode::Commit(written, "w", {node.Range(0, 64, 128)})},
@@ -5657,24 +5743,35 @@ TEST(PeerPoolFabricDirect, OwnerPushesRunSideBySideAndAPullWaitsForThem) {
         .front()
         .commit.success;
   });
-  EXPECT_EQ(pulling.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
-  EXPECT_EQ(inside.load(), 2) << "the pull copied while the pushes were still in flight";
+  ASSERT_TRUE(arrived(three_inside));
+  // An abort answers "these pages are free again": it waits for all three.
+  aborting = std::async(std::launch::async, [&]() -> bool {
+    return node.pool->BatchAbort({{dropped.backend_id, dropped.allocation.slot_id}}).front();
+  });
+  EXPECT_EQ(aborting.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
   let_go();
   EXPECT_TRUE(first.get());
   EXPECT_TRUE(second.get());
   EXPECT_TRUE(pulling.get());
+  EXPECT_TRUE(aborting.get());
   for (size_t i = 0; i < 64; ++i) {
     ASSERT_EQ(node.remote_bytes_[i], static_cast<char>(1 + i)) << i;
     ASSERT_EQ(node.remote_bytes_[64 + i], static_cast<char>(101 + i)) << i;
   }
+  EXPECT_EQ(node.Stored("w"), std::vector<char>(64, char{0x5A}));
+  EXPECT_FALSE(node.registry.Get("dram")->Contains("x"));
   EXPECT_EQ(node.pool->GetFabricDirectStats().pushed_reads, 2u);
+  EXPECT_EQ(node.pool->GetFabricDirectStats().pulled_writes, 1u);
   EXPECT_EQ(node.engine.copies, 3);
 }
 
-TEST(PeerPoolFabricDirect, QueuedPullsAndAbortsBlockNewPushes) {
+// Copies keep overlapping under steady traffic, and an abort does not wait for
+// a gap between them: once one is waiting, a new copy, a push or a pull, waits
+// until that abort has run.
+TEST(PeerPoolFabricDirect, AWaitingAbortHoldsBackNewCopies) {
   using namespace std::chrono_literals;
-  for (bool aborting : {false, true}) {
-    SCOPED_TRACE(aborting ? "abort" : "owner pull");
+  for (const bool pulls : {false, true}) {
+    SCOPED_TRACE(pulls ? "a new pull" : "a new push");
     FabricDirectNode node(8);
     for (const std::string key : {"a", "b"}) {
       auto req = PutRequest(key, "dram");
@@ -5689,148 +5786,208 @@ TEST(PeerPoolFabricDirect, QueuedPullsAndAbortsBlockNewPushes) {
     }
     const auto written = node.pool->BatchAllocate({node.Write("w", 64)}).front();
     ASSERT_TRUE(written.owner_pull);
+    const auto dropped = node.pool->BatchAllocate({node.Write("x", 64)}).front();
+    ASSERT_TRUE(dropped.owner_pull);
     std::promise<void> first_inside, release;
     auto released = release.get_future().share();
     std::atomic<int> calls{0};
+    // Holds the first copy, and only it: what holds a later one back can only
+    // be the lock.
     node.engine.before_copy = [&] {
       if (calls.fetch_add(1) == 0) {
         first_inside.set_value();
         released.wait();
       }
     };
-    std::future<bool> first, writer, newcomer;
-    struct LetGo {
-      std::promise<void>& gate;
-      bool done = false;
-      void Run() {
-        if (!std::exchange(done, true)) gate.set_value();
-      }
-      ~LetGo() { Run(); }
-    } let_go{release};
+    std::future<bool> first, aborting, newcomer;
+    LetGo let_go{release};
     first = std::async(std::launch::async, [&]() -> bool {
       return node.pool->PushToReader({"a"}, {{node.Range(0, 64, 0)}}, node.other).front();
     });
     ASSERT_EQ(first_inside.get_future().wait_for(5s), std::future_status::ready);
-    writer = std::async(std::launch::async, [&]() -> bool {
-      if (aborting)
-        return node.pool->BatchAbort({{written.backend_id, written.allocation.slot_id}}).front();
-      return node.pool
-          ->BatchCommit({FabricDirectNode::Commit(written, "w", {node.Range(0, 64, 128)})},
-                        &node.other)
-          .front()
-          .commit.success;
+    aborting = std::async(std::launch::async, [&]() -> bool {
+      return node.pool->BatchAbort({{dropped.backend_id, dropped.allocation.slot_id}}).front();
     });
     ASSERT_TRUE(WaitUntil([&] { return node.pool->FabricWriteQueuedForTest(); }));
     newcomer = std::async(std::launch::async, [&]() -> bool {
+      if (pulls)
+        return node.pool
+            ->BatchCommit({FabricDirectNode::Commit(written, "w", {node.Range(0, 64, 128)})},
+                          &node.other)
+            .front()
+            .commit.success;
       return node.pool->PushToReader({"b"}, {{node.Range(0, 64, 64)}}, node.other).front();
     });
     EXPECT_EQ(newcomer.wait_for(100ms), std::future_status::timeout)
-        << "a new push bypassed the queued exclusive operation";
-    EXPECT_EQ(writer.wait_for(0ms), std::future_status::timeout);
-    let_go.Run();
+        << "a new copy went ahead of the waiting abort";
+    EXPECT_EQ(calls.load(), 1) << "a new copy started while the abort was waiting";
+    EXPECT_EQ(aborting.wait_for(0ms), std::future_status::timeout);
+    let_go();
     EXPECT_TRUE(first.get());
-    EXPECT_TRUE(writer.get());
+    EXPECT_TRUE(aborting.get());
     EXPECT_TRUE(newcomer.get());
+    EXPECT_EQ(calls.load(), 2);
+    EXPECT_FALSE(node.registry.Get("dram")->Contains("x"));
   }
 }
 
-// The other way round: pulls that keep arriving do not keep a push out. The
-// push here comes to wait behind a pull, and whenever a pull is done the next
-// one is already waiting for the lock; the push gets its turn all the same.
-TEST(PeerPoolFabricDirect, PullsThatKeepArrivingDoNotKeepAPushOut) {
-  using namespace std::chrono_literals;
-  constexpr size_t kPulls = 64;
-  FabricDirectNode node(/*tier_pages=*/kPulls + 8);
-  {
-    auto request = PutRequest("a", "dram");
-    request.size = 64;
-    const auto slot = node.pool->BatchAllocate({request}).front();
-    ASSERT_EQ(slot.allocation.outcome, AllocateOutcome::kSuccessAllocated);
-    ASSERT_TRUE(
-        node.pool->BatchCommit({PoolCommitRequest{{slot.backend_id, slot.allocation.slot_id}, "a"}})
-            .front()
-            .commit.success);
-  }
-  std::mutex mutex;
-  std::condition_variable changed;
-  size_t begun = 0;     // pulls whose copy has begun: one at a time, each holds the lock
-  size_t let_go = 0;    // how many of them may finish
-  bool pushed = false;  // the push's copy has begun
-  std::thread::id pusher;
-  // Holds every pull in its copy until the test lets it go; the push runs
-  // straight through, and is noted.
+// Writes do not queue behind each other on the owner either: the commits of
+// two writers are pulled in side by side. A repeated commit waits for the copy
+// of its own slot, and answers only once that has finished.
+TEST(PeerPoolFabricDirect, OwnerPullsRunSideBySideAndARepeatedCommitWaitsForItsSlot) {
+  FabricDirectNode node(/*tier_pages=*/8);
+  const auto a = node.pool->BatchAllocate({node.Write("a", 64)}).front();
+  const auto b = node.pool->BatchAllocate({node.Write("b", 64)}).front();
+  ASSERT_TRUE(a.owner_pull);
+  ASSERT_TRUE(b.owner_pull);
+  const auto commit_a = FabricDirectNode::Commit(a, "a", {node.Range(0, 64, 64)});
+  const auto commit_b = FabricDirectNode::Commit(b, "b", {node.Range(0, 64, 128)});
+  std::atomic<int> inside{0};
+  std::promise<void> both_inside, release;
+  auto released = release.get_future().share();
+  // Holds the two pulls, and only them: a repeated commit that copied again
+  // would be the third one in, and run straight through here.
   node.engine.before_copy = [&] {
-    std::unique_lock<std::mutex> lock(mutex);
-    if (std::this_thread::get_id() == pusher) {
-      pushed = true;
-      changed.notify_all();
-      return;
-    }
-    const size_t mine = ++begun;
-    changed.notify_all();
-    changed.wait(lock, [&] { return let_go >= mine; });
+    const int entered = ++inside;
+    if (entered == 2) both_inside.set_value();
+    if (entered <= 2) released.wait();
   };
-  const auto happens = [&](const std::function<bool()>& what) {
-    std::unique_lock<std::mutex> lock(mutex);
-    return changed.wait_for(lock, 5s, what);
-  };
-  const auto pulling = [&](size_t i) {
-    const std::string key = "w" + std::to_string(i);
-    const auto slot = node.pool->BatchAllocate({node.Write(key, 64)}).front();
-    EXPECT_TRUE(slot.owner_pull);
-    return std::async(std::launch::async, [&node, slot, key]() -> bool {
-      return node.pool
-          ->BatchCommit({FabricDirectNode::Commit(slot, key, {node.Range(0, 64, 64)})}, &node.other)
-          .front()
-          .commit.success;
+  const auto committing = [&](const PoolCommitRequest& commit) {
+    return std::async(std::launch::async, [&node, &commit]() -> bool {
+      return node.pool->BatchCommit({commit}, &node.other).front().commit.success;
     });
   };
-  // No ASSERT from here to the line that lets the pulls go: a future from
-  // std::async joins its thread when destroyed, and a held pull never ends.
-  std::vector<std::future<bool>> pulls;
-  // One pull is copying, a second waits for the lock, and then the push arrives.
-  pulls.push_back(pulling(0));
-  bool in_step = happens([&] { return begun == 1; });
-  pulls.push_back(pulling(1));
-  in_step = in_step && WaitUntil([&] { return node.pool->FabricWriteQueuedForTest(); });
-  auto pushing = std::async(std::launch::async, [&]() -> bool {
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      pusher = std::this_thread::get_id();
+  auto first = committing(commit_a);
+  auto second = committing(commit_b);
+  std::future<bool> repeating;
+  LetGo let_go{release};
+  // Both copies are in flight at once: the second did not wait for the first.
+  ASSERT_EQ(both_inside.get_future().wait_for(std::chrono::seconds(20)), std::future_status::ready)
+      << "the second pull waited for the first";
+  // The writer of "a" asks again while this node's GPU is still reading its
+  // memory: it waits for that copy, and makes none of its own.
+  repeating = committing(commit_a);
+  EXPECT_EQ(repeating.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  EXPECT_EQ(inside.load(), 2) << "the repeated commit copied while the first was in flight";
+  let_go();
+  EXPECT_TRUE(first.get());
+  EXPECT_TRUE(second.get());
+  EXPECT_FALSE(repeating.get());
+  const auto& remote = node.remote_bytes_;
+  EXPECT_EQ(node.Stored("a"), std::vector<char>(remote.begin() + 64, remote.begin() + 128));
+  EXPECT_EQ(node.Stored("b"), std::vector<char>(remote.begin() + 128, remote.begin() + 192));
+  // The repeated commit copied nothing.
+  EXPECT_EQ(node.engine.copies, 2);
+  EXPECT_EQ(node.pool->GetFabricDirectStats().pulled_writes, 2u);
+}
+
+// A repeated commit waits for the copy of its slot while it shares the lock.
+// The commit making that copy shares it already, so an abort that comes to
+// wait behind the two holds neither back: both answer, and then the abort runs.
+TEST(PeerPoolFabricDirect, ARepeatedCommitWaitingForItsSlotLetsAWaitingAbortThrough) {
+  using namespace std::chrono_literals;
+  FabricDirectNode node(/*tier_pages=*/8);
+  const auto a = node.pool->BatchAllocate({node.Write("a", 64)}).front();
+  const auto b = node.pool->BatchAllocate({node.Write("b", 64)}).front();
+  const auto dropped = node.pool->BatchAllocate({node.Write("x", 64)}).front();
+  ASSERT_TRUE(a.owner_pull);
+  ASSERT_TRUE(b.owner_pull);
+  ASSERT_TRUE(dropped.owner_pull);
+  const auto commit_a = FabricDirectNode::Commit(a, "a", {node.Range(0, 64, 64)});
+  const auto commit_b = FabricDirectNode::Commit(b, "b", {node.Range(0, 64, 128)});
+  std::promise<void> first_inside, release;
+  auto released = release.get_future().share();
+  std::atomic<int> copies{0};
+  // Holds the first copy, and only it.
+  node.engine.before_copy = [&] {
+    if (copies.fetch_add(1) == 0) {
+      first_inside.set_value();
+      released.wait();
     }
-    return node.pool->PushToReader({"a"}, {{node.Range(0, 64, 0)}}, node.other).front();
+  };
+  const auto committing = [&](const PoolCommitRequest& commit) {
+    return std::async(std::launch::async, [&node, &commit]() -> bool {
+      return node.pool->BatchCommit({commit}, &node.other).front().commit.success;
+    });
+  };
+  auto first = committing(commit_a);
+  std::future<bool> repeating, aborting, newcomer;
+  LetGo let_go{release};
+  ASSERT_EQ(first_inside.get_future().wait_for(20s), std::future_status::ready);
+  // The writer of "a" asks again: its commit shares the lock, and waits there
+  // for the copy of its slot.
+  repeating = committing(commit_a);
+  // Time for it to get there. Should the abort be first after all, the
+  // repeated commit waits behind it instead, and the rest holds as well.
+  std::this_thread::sleep_for(20ms);
+  aborting = std::async(std::launch::async, [&]() -> bool {
+    return node.pool->BatchAbort({{dropped.backend_id, dropped.allocation.slot_id}}).front();
   });
-  bool got_in = false;
-  while (in_step && !got_in && pulls.size() < kPulls) {
-    // The pull that is copying is done; the one that waited takes the lock,
-    // unless the push does.
-    const size_t next = pulls.size();
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      let_go = begun;
-    }
-    changed.notify_all();
-    in_step = happens([&] { return pushed || begun == next; });
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      got_in = pushed;
-    }
-    if (!in_step || got_in) break;
-    // Another pull arrives and waits, before the one that is copying is done.
-    pulls.push_back(pulling(next));
-    in_step = WaitUntil([&] { return node.pool->FabricWriteQueuedForTest(); });
-    std::this_thread::sleep_for(5ms);
-  }
-  const size_t arrived = pulls.size();
-  {
-    std::lock_guard<std::mutex> lock(mutex);
-    let_go = kPulls;
-  }
-  changed.notify_all();
-  EXPECT_TRUE(in_step);
-  EXPECT_TRUE(got_in) << "the push was still waiting when " << arrived << " pulls had arrived";
-  EXPECT_TRUE(pushing.get());
-  for (auto& pull : pulls) EXPECT_TRUE(pull.get());
+  ASSERT_TRUE(WaitUntil([&] { return node.pool->FabricWriteQueuedForTest(); }));
+  // A pull that arrives now waits behind the abort.
+  newcomer = committing(commit_b);
+  EXPECT_EQ(newcomer.wait_for(100ms), std::future_status::timeout);
+  EXPECT_EQ(repeating.wait_for(0ms), std::future_status::timeout);
+  EXPECT_EQ(aborting.wait_for(0ms), std::future_status::timeout);
+  EXPECT_EQ(copies.load(), 1);
+  let_go();
+  EXPECT_TRUE(first.get());
+  EXPECT_FALSE(repeating.get());
+  EXPECT_TRUE(aborting.get());
+  EXPECT_TRUE(newcomer.get());
+  const auto& remote = node.remote_bytes_;
+  EXPECT_EQ(node.Stored("a"), std::vector<char>(remote.begin() + 64, remote.begin() + 128));
+  EXPECT_EQ(node.Stored("b"), std::vector<char>(remote.begin() + 128, remote.begin() + 192));
+  EXPECT_FALSE(node.registry.Get("dram")->Contains("x"));
+  // The repeated commit copied nothing.
+  EXPECT_EQ(copies.load(), 2);
+}
+
+// The slots of one commit travel in one transfer, each under its own tag: a
+// slot whose ranges are refused posts nothing and fails alone, and a transfer
+// that fails publishes none of the slots it carried.
+TEST(PeerPoolFabricDirect, OwnerPullCopiesTheSlotsOfACommitInOneTransfer) {
+  FabricDirectNode node(/*tier_pages=*/8);
+  const auto allocations = node.pool->BatchAllocate(
+      {node.Write("a", 64), node.Write("short", 64), node.Write("c", 100)});
+  ASSERT_EQ(allocations.size(), 3u);
+  for (const auto& allocation : allocations) ASSERT_TRUE(allocation.owner_pull);
+  const auto results = node.pool->BatchCommit(
+      {FabricDirectNode::Commit(allocations[0], "a", {node.Range(0, 64, 0)}),
+       FabricDirectNode::Commit(allocations[1], "short", {node.Range(0, 63, 64)}),
+       FabricDirectNode::Commit(allocations[2], "c",
+                                {node.Range(60, 40, 188), node.Range(0, 60, 128)})},
+      &node.other);
+  ASSERT_EQ(results.size(), 3u);
+  EXPECT_TRUE(results[0].commit.success);
+  EXPECT_FALSE(results[1].commit.success);
+  EXPECT_TRUE(results[2].commit.success);
+  EXPECT_EQ(node.engine.copies, 1);
+  const auto& remote = node.remote_bytes_;
+  EXPECT_EQ(node.Stored("a"), std::vector<char>(remote.begin(), remote.begin() + 64));
+  EXPECT_EQ(node.Stored("c"), std::vector<char>(remote.begin() + 128, remote.begin() + 228));
+  EXPECT_FALSE(node.registry.Get("dram")->Contains("short"));
+  EXPECT_EQ(node.registry.Get("dram")->Capacity().available_bytes,
+            node.total_bytes - 3 * FabricDirectNode::kPage);
+  EXPECT_EQ(node.pool->GetFabricDirectStats().pulled_writes, 2u);
+  EXPECT_EQ(node.pool->GetFabricDirectStats().pulled_bytes, 164u);
+  EXPECT_EQ(node.pool->GetFabricDirectStats().failures, 1u);
+
+  node.engine.fail = true;
+  const auto more = node.pool->BatchAllocate({node.Write("d", 64), node.Write("e", 64)});
+  ASSERT_EQ(more.size(), 2u);
+  for (const auto& allocation : more) ASSERT_TRUE(allocation.owner_pull);
+  const auto failed =
+      node.pool->BatchCommit({FabricDirectNode::Commit(more[0], "d", {node.Range(0, 64, 0)}),
+                              FabricDirectNode::Commit(more[1], "e", {node.Range(0, 64, 64)})},
+                             &node.other);
+  ASSERT_EQ(failed.size(), 2u);
+  for (const auto& result : failed) EXPECT_FALSE(result.commit.success);
+  EXPECT_FALSE(node.registry.Get("dram")->Contains("d"));
+  EXPECT_FALSE(node.registry.Get("dram")->Contains("e"));
+  EXPECT_EQ(node.registry.Get("dram")->Capacity().available_bytes,
+            node.total_bytes - 3 * FabricDirectNode::kPage);
+  EXPECT_EQ(node.pool->GetFabricDirectStats().failures, 3u);
 }
 
 }  // namespace

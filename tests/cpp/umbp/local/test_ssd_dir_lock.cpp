@@ -143,6 +143,31 @@ TEST_F(SsdDirLockTest, ASecondTierOnTheSameDirectoryIsRefused) {
   EXPECT_NO_THROW(MakeTier()) << "the lock outlived its tier";
 }
 
+// Each layout removes the files of the other layout at startup.  The lock comes
+// first, so a tier of the other layout cannot remove the files of a live tier.
+TEST_F(SsdDirLockTest, ATierOfTheOtherLayoutKeepsTheFilesOfALiveTier) {
+  SSDTier::SetDirLockWaitForTest(std::chrono::milliseconds(50));
+  struct Restore {
+    ~Restore() { SSDTier::SetDirLockWaitForTest(std::chrono::seconds(10)); }
+  } restore;
+  auto offset = Config(8 * kMiB);
+  offset.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
+  const auto data_file = dir_ / "offset_allocator.dat";
+
+  auto tier = MakeTier();
+  ASSERT_TRUE(Write(*tier, 1));
+  EXPECT_THROW(SSDTier(dir_.string(), 8 * kMiB, offset), std::runtime_error);
+  EXPECT_EQ(SegmentFiles(dir_), 1u);
+  EXPECT_FALSE(fs::exists(data_file));
+  tier.reset();
+
+  tier = std::make_unique<SSDTier>(dir_.string(), 8 * kMiB, offset);
+  ASSERT_TRUE(Write(*tier, 2));
+  EXPECT_THROW(MakeTier(), std::runtime_error);
+  EXPECT_TRUE(fs::exists(data_file));
+  EXPECT_TRUE(ReadsBack(*tier, 2));
+}
+
 // A restart right after a stop: the new tier waits for the old one to close.
 TEST_F(SsdDirLockTest, ANewTierWaitsForTheOldOneToClose) {
   auto old_tier = MakeTier();

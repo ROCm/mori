@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -71,6 +72,11 @@ struct TierSpaceStats {
   uint64_t files_deleted = 0;  // emptied segment files deleted
   uint64_t bytes_deleted = 0;  // disk those files held
   uint64_t no_room = 0;        // new segments refused: the filesystem was full
+  // offset_allocator layout only (ssd.layout_mode=OffsetAllocator).  0 otherwise.
+  uint64_t allocated_bytes = 0;      // allocations held, freed-but-leased ones included
+  uint64_t largest_free_bytes = 0;   // largest record that would still fit (max over drives)
+  uint64_t padding_bytes = 0;        // allocated past live records' bytes: granularity rounding
+  uint64_t node_limit_refusals = 0;  // writes refused: allocator node limit, not bytes
 };
 
 // Physical location of a value inside a segment file, for a zero-copy reader
@@ -83,6 +89,10 @@ struct RecordLocation {
   uint64_t readable_size = 0;  // 4 KiB-aligned padded length safe to read
   uint64_t value_size = 0;     // logical value length (<= readable_size)
   bool direct_io = false;      // fd is O_DIRECT — a hipFile fastpath precondition
+  // The bytes at this location stay this record's while any copy of `hold`
+  // lives.  Keep it until the zero-copy read returns.  Empty when the tier
+  // never rewrites the bytes in place.
+  std::shared_ptr<const void> hold;
 };
 
 // Room for one value that a file engine writes in place at `location`.
@@ -163,6 +173,19 @@ class TierBackend {
 
   // Default: a tier that deletes no files reports nothing.
   virtual TierSpaceStats SpaceStats() const { return {}; }
+
+  // Bytes of the last write that this tier refused for want of one free range
+  // that large.  The value stays until a free range that large exists or an
+  // eviction runs.  0 means no need.  Default: 0.
+  virtual uint64_t ContiguousNeedBytes() const { return 0; }
+
+  // The largest record that this tier can place now.  The router sends no
+  // larger record to this tier.  Default: the free bytes, for a tier that can
+  // place a record in any free bytes.
+  virtual uint64_t LargestPlaceableBytes() const {
+    const auto [used, total] = Capacity();
+    return total > used ? static_cast<uint64_t>(total - used) : 0;
+  }
 
   // Batch write: write multiple keys in one call.
   // Default loops over Write(). Override for deep-queue NVMe pipeline.
