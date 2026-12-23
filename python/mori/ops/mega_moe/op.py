@@ -303,7 +303,7 @@ class MegaMoeOp:
         self.prep = None
         self.mem = self.win = self.dev_comm = None
         self._builds: dict[tuple, _Build] = {}
-        self._route_update = None
+        self._route_update = {}
 
         world, rank = comm.nranks, comm.rank
         if not 2 <= world <= 8:
@@ -610,15 +610,22 @@ class MegaMoeOp:
             fx.Stream(st.cuda_stream),
         )
         if route_state is not None:
-            if self._route_update is None:
-                self._route_update = _dispatch.compile_route_state_update(
+            rmode = ("decode" if tokens <= 128 else "prefill") if route_mode == "auto" else route_mode
+            sbm_cur = self._sort_block_m(tokens)
+            rk = (rmode, sbm_cur)
+            ru = self._route_update.get(rk)
+            if ru is None:
+                ru = _dispatch.compile_route_state_update(
                     npes=self.world_size,
                     epr=self.epr,
                     phys_cnt_stride=self.prep.arena.phys_cnt_stride,
                     num_slots=ROUTE_LUT_SLOTS,
+                    mode=rmode,
+                    sbm=sbm_cur,
                 )
+                self._route_update[rk] = ru
             _run_compiled(
-                self._route_update,
+                ru,
                 fx.Int64(route_state.data_ptr()),
                 fx.Int64(self.p2p_phys_cnt.data_ptr()),
                 fx.Int64(self.prep.expected.data_ptr()),
