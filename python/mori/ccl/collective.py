@@ -832,12 +832,18 @@ class All2allSdma:
         wide = not ll and (fused or scatter_lines or scatter_tiles)
         # As lines, in the kernel of the lines: the reduce-scatter and the all-reduce in
         # one transfer of the sizes above, and the all-reduce in two transfers below
-        # _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES a rank, when the lines fit. Any other of
-        # these calls is a reduce in tiles, which has a kernel of its own.
+        # _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES a rank, when the lines fit. An all-reduce whose
+        # last elements, fewer than one of 4 bytes a rank, went to a call of their own
+        # (_AllreduceTdm) counts with them. Any other of these calls is a reduce in tiles,
+        # which has a kernel of its own.
         lines = (
             wide
             and (
-                scatter_lines or (fused and nbytes < _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES)
+                scatter_lines
+                or (
+                    fused
+                    and nbytes + 4 * self.npes <= _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
+                )
             )
             and self._tdm_lines_fit(count)
         )
