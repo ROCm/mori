@@ -75,6 +75,31 @@ inline bool RebaseRangeOntoWindow(uint64_t window_offset, uint64_t window_size,
   return true;
 }
 
+// RebaseRangeOntoWindow for a window whose hole [hole_offset, +hole_size) was
+// removed from the staged bytes.  False for a range touching the hole.
+inline bool RebaseRangeOntoStagedWindow(uint64_t window_offset, uint64_t window_size,
+                                        uint64_t hole_offset, uint64_t hole_size,
+                                        size_t* object_offset, size_t range_size) {
+  if (hole_size == 0) {
+    return RebaseRangeOntoWindow(window_offset, window_size, object_offset, range_size);
+  }
+  if (!HoleStrictlyInside(window_offset, window_size, hole_offset, hole_size)) return false;
+  size_t offset = *object_offset;
+  if (!RebaseRangeOntoWindow(window_offset, window_size, &offset, range_size)) return false;
+  const uint64_t hole_begin = hole_offset - window_offset;
+  const uint64_t hole_end = hole_begin + hole_size;
+  if (range_size == 0) return false;
+  if (offset + range_size <= hole_begin) {
+    *object_offset = offset;
+    return true;
+  }
+  if (offset >= hole_end) {
+    *object_offset = static_cast<size_t>(offset - hole_size);
+    return true;
+  }
+  return false;
+}
+
 // Walk [object_offset, object_offset + range_size) across `pages`, calling
 // `emit` once per page the range touches.
 //

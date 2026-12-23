@@ -560,7 +560,8 @@ SsdReadOutcome PeerSsdManager::PrepareRead(const std::string& key, void* staging
 
 std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
     const std::vector<std::string>& keys, const std::vector<void*>& dsts,
-    const std::vector<size_t>& caps, const std::vector<ObjectExtent>* extents) {
+    const std::vector<size_t>& caps, const std::vector<ObjectExtent>* extents,
+    const std::vector<uint8_t>* continues_previous) {
   std::vector<SsdReadOutcome> out(keys.size(), SsdReadOutcome{SsdReadStatus::kNotFound, 0});
   if (keys.empty()) return out;
   if (!backend_) {
@@ -568,7 +569,8 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
     return out;
   }
   if (dsts.size() != keys.size() || caps.size() != keys.size() ||
-      (extents != nullptr && extents->size() != keys.size())) {
+      (extents != nullptr && extents->size() != keys.size()) ||
+      (continues_previous != nullptr && continues_previous->size() != keys.size())) {
     MORI_UMBP_ERROR("[PeerSsdManager] PrepareReadBatch: mismatched input lengths ({} / {} / {})",
                     keys.size(), dsts.size(), caps.size());
     for (auto& o : out) o = SsdReadOutcome{SsdReadStatus::kError, 0};
@@ -599,9 +601,13 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
   todo.reserve(keys.size());
   // dup = requests that found an identical read already in flight;
   // merged = those actually served without touching the drive;
-  // max_concurrent = largest same-key fan-out seen this batch.
+  // max_concurrent = most in-flight references to one key that a reader found
+  // this batch (a split reader holds two, one per window).
   size_t dup = 0, merged = 0;
   int max_concurrent = 0;
+  size_t first_window = SIZE_MAX;  // the last first window that took an in-flight reference
+  bool first_merged = false;       // whether it joined a leader
+  size_t second_windows = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -630,11 +636,23 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
       auto& slot = inflight_reads_[keys[i]];
       if (!slot) slot = std::make_unique<InflightRead>();
       const int prior = slot->refs++;
-      if (prior > 0) {
+      // A split's second window is the same reader as its first: dup, merged
+      // and lead count readers, so it is accounted with that first window.
+      const bool second_window = continues_previous != nullptr && (*continues_previous)[i] != 0 &&
+                                 i > 0 && first_window == i - 1 && keys[i] == keys[i - 1];
+      if (second_window) {
+        ++second_windows;
+      } else {
+        first_window = i;
+      }
+      if (!second_window && prior > 0) {
         ++dup;
         if (prior > max_concurrent) max_concurrent = prior;
       }
       episodes[i] = single_flight_ ? slot->Joinable(wants[i].offset, wants[i].length) : nullptr;
+      // A split reader is merged only if neither window touches the drive.
+      if (second_window && first_merged && !episodes[i]) --merged;
+      if (!second_window) first_merged = episodes[i] != nullptr;
       if (episodes[i]) {
         // A leader mid-read covers our bytes: hand it our buffer and wait on it.
         my_targets[i] = std::make_shared<FollowerTarget>();
@@ -643,7 +661,7 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
         my_targets[i]->length = wants[i].length;
         episodes[i]->followers.push_back(my_targets[i]);
         waits.push_back(i);
-        ++merged;
+        if (!second_window) ++merged;
       } else {
         // Lead even beside another extent's leader, so the next reader of these
         // bytes has one to join.
@@ -658,7 +676,8 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
   resolve_ms = ssdperf::MsSince(t_begin);
   metrics_.read_dup.fetch_add(dup, std::memory_order_relaxed);
   metrics_.read_merged.fetch_add(merged, std::memory_order_relaxed);
-  metrics_.read_lead.fetch_add(todo.size() + waits.size() - dup, std::memory_order_relaxed);
+  metrics_.read_lead.fetch_add(todo.size() + waits.size() - second_windows - dup,
+                               std::memory_order_relaxed);
   const size_t not_owned = keys.size() - todo.size() - waits.size();
   if (todo.empty() && waits.empty()) {
     if (ssdperf::Enabled()) {

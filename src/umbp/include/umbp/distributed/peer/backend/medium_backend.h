@@ -173,6 +173,11 @@ struct ResolvedEntry {
   // `size` stays the object's.  In-process only; not carried on the wire.
   uint64_t covered_offset = 0;
   uint64_t covered_size = 0;
+  // Nonzero covered_hole_size: object bytes [covered_hole_offset, +covered_hole_size)
+  // were not staged, and `pages` tile the window with the hole removed.  Map
+  // ranges with RebaseRangeOntoStagedWindow.
+  uint64_t covered_hole_offset = 0;
+  uint64_t covered_hole_size = 0;
 
   // Names this copy of the bytes: a medium gives every copy a fresh value, so
   // once these bytes are freed no later copy, of this key or another, carries
@@ -206,6 +211,16 @@ inline uint64_t ResolvedReadBytes(const ResolvedEntry& entry, const ObjectExtent
     return extent->offset < entry.size ? std::min(extent->length, entry.size - extent->offset) : 0;
   }
   return entry.covered_size != 0 ? entry.covered_size : entry.size;
+}
+
+// Bytes a reader's ranges take from a found entry: ResolvedReadBytes, capped at
+// the ranges' total when the extent carries one (ObjectExtent::ranged_bytes: a
+// local extent whose ranges leave gaps, or a remote reader's extent, which names
+// no window), so a read of an object's two ends is not charged the bytes between.
+inline uint64_t RangedReadBytes(const ResolvedEntry& entry, const ObjectExtent* extent) {
+  const uint64_t span = ResolvedReadBytes(entry, extent);
+  return extent != nullptr && extent->ranged_bytes != 0 ? std::min(span, extent->ranged_bytes)
+                                                        : span;
 }
 
 struct EvictResult {
@@ -403,7 +418,8 @@ class MediumBackend : public MetricSource {
   // a default argument on a virtual binds statically, so they must not drift.
   //
   // `extents` (parallel to `keys`, or null): what each in-process reader will
-  // touch.  A medium may then publish only that window (covered_offset/size).
+  // touch.  A medium may then publish only that window (covered_offset/size),
+  // less a hole it skipped (covered_hole_offset/size).
   virtual std::vector<ResolvedEntry> BatchResolve(
       const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
       ResolveReader reader = ResolveReader::kRemote,

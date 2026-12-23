@@ -503,7 +503,8 @@ class PoolClient {
   // receives the candidates a staged medium left for a later call while
   // serving others; without it, or when nothing was served, they are misses.
   // `extents` (parallel to `keys`, or null) lets a staging medium publish only
-  // what each reader touches (ResolvedEntry::covered_offset / covered_size).
+  // what each reader touches (ResolvedEntry::covered_offset / covered_size, less
+  // covered_hole_offset / covered_hole_size).
   void ResolveLocalBatch(const std::vector<std::string>& keys,
                          const std::vector<size_t>& candidates,
                          std::vector<MediumBackend*>* holders,

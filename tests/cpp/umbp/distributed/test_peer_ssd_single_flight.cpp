@@ -439,6 +439,168 @@ TEST(PeerSsdSingleFlight, WholeReadDoesNotFollowAnExtentLeader) {
   EXPECT_EQ(std::string(whole.begin(), whole.end()), kObject);
 }
 
+// SsdBackend's split extent: one batch carrying the key twice, head and tail.
+SsdReadOutcome ReadHeadAndTail(PeerSsdManager& mgr, const std::string& key, size_t head,
+                               size_t tail_offset, std::vector<char>* buf,
+                               std::vector<SsdReadOutcome>* both) {
+  const size_t tail = kObject.size() - tail_offset;
+  buf->assign(head + tail, 0);
+  const std::vector<ObjectExtent> extents = {{0, head}, {tail_offset, tail}};
+  const std::vector<uint8_t> continues = {0, 1};
+  *both = mgr.PrepareReadBatch({key, key}, {buf->data(), buf->data() + head}, {head, tail},
+                               &extents, &continues);
+  return (*both)[0];
+}
+
+TEST(PeerSsdSingleFlight, AGapReaderDoesNotFollowEitherWindowOfASplitRead) {
+  auto h = MakeHarness();
+  ASSERT_TRUE(Put(*h.mgr, "K", kObject));
+  std::vector<char> packed, gap(16);
+  std::vector<SsdReadOutcome> both;
+  SsdReadOutcome out_gap;
+  RaceTwoReads(
+      h, [&] { ReadHeadAndTail(*h.mgr, "K", 8, kObject.size() - 8, &packed, &both); },
+      [&] { out_gap = ReadExtent(*h.mgr, "K", 24, &gap); }, /*second_follows=*/false);
+
+  EXPECT_EQ(h.mgr->ReadMerged(), 0u) << "the gap reader was served by a read that skipped it";
+  ASSERT_EQ(both.size(), 2u);
+  EXPECT_EQ(both[0].status, SsdReadStatus::kOk);
+  EXPECT_EQ(both[1].status, SsdReadStatus::kOk);
+  EXPECT_EQ(std::string(packed.begin(), packed.end()),
+            kObject.substr(0, 8) + kObject.substr(kObject.size() - 8));
+  ASSERT_EQ(out_gap.status, SsdReadStatus::kOk);
+  EXPECT_EQ(std::string(gap.begin(), gap.end()), kObject.substr(24, 16));
+}
+
+// A reader inside the tail window follows it and takes its slice.
+TEST(PeerSsdSingleFlight, AReaderInsideTheTailWindowFollowsItAndTakesItsSlice) {
+  auto h = MakeHarness();
+  ASSERT_TRUE(Put(*h.mgr, "K", kObject));
+  std::vector<char> packed, inside(4);
+  std::vector<SsdReadOutcome> both;
+  SsdReadOutcome out_inside;
+  const size_t tail_offset = kObject.size() - 16;
+  // The split's own second window is not a dup, so the first dup is the follower.
+  h.backend->BlockReads();
+  std::thread a([&] { ReadHeadAndTail(*h.mgr, "K", 8, tail_offset, &packed, &both); });
+  h.backend->WaitReadsStarted(1);
+  std::thread b([&] { out_inside = ReadExtent(*h.mgr, "K", tail_offset + 6, &inside); });
+  WaitForDups(*h.mgr, 1);
+  h.backend->UnblockReads();
+  a.join();
+  b.join();
+
+  EXPECT_EQ(h.mgr->ReadMerged(), 1u);
+  EXPECT_EQ(h.mgr->ReadDup(), 1u) << "only the follower is a concurrent reader";
+  ASSERT_EQ(out_inside.status, SsdReadStatus::kOk);
+  EXPECT_EQ(std::string(inside.begin(), inside.end()), kObject.substr(tail_offset + 6, 4));
+  EXPECT_EQ(std::string(packed.begin(), packed.end()),
+            kObject.substr(0, 8) + kObject.substr(tail_offset));
+}
+
+// A split read on its own is one reader: its second window is not a dup.
+TEST(PeerSsdSingleFlight, ASplitReadAloneCountsNoDup) {
+  auto h = MakeHarness();
+  ASSERT_TRUE(Put(*h.mgr, "K", kObject));
+  std::vector<char> packed;
+  std::vector<SsdReadOutcome> both;
+  ReadHeadAndTail(*h.mgr, "K", 8, kObject.size() - 8, &packed, &both);
+  ASSERT_EQ(both.size(), 2u);
+  EXPECT_EQ(both[0].status, SsdReadStatus::kOk);
+  EXPECT_EQ(both[1].status, SsdReadStatus::kOk);
+  EXPECT_EQ(h.mgr->ReadDup(), 0u);
+  EXPECT_EQ(h.mgr->ReadMerged(), 0u);
+  EXPECT_EQ(h.mgr->ReadLead(), 1u);
+}
+
+// Two split reads of one key: the second follows both windows and is one dup,
+// one merge -- not one per window.
+TEST(PeerSsdSingleFlight, ASplitFollowerCountsOnceAsDupAndMerged) {
+  auto h = MakeHarness();
+  ASSERT_TRUE(Put(*h.mgr, "K", kObject));
+  std::vector<char> lead, follow;
+  std::vector<SsdReadOutcome> lead_out, follow_out;
+  const size_t tail_offset = kObject.size() - 8;
+  RaceTwoReads(
+      h, [&] { ReadHeadAndTail(*h.mgr, "K", 8, tail_offset, &lead, &lead_out); },
+      [&] { ReadHeadAndTail(*h.mgr, "K", 8, tail_offset, &follow, &follow_out); },
+      /*second_follows=*/true);
+
+  EXPECT_EQ(h.backend->reads_started(), 2) << "only the leader's two windows touch the drive";
+  EXPECT_EQ(h.mgr->ReadDup(), 1u);
+  EXPECT_EQ(h.mgr->ReadMerged(), 1u);
+  EXPECT_EQ(h.mgr->ReadLead(), 1u);
+  ASSERT_EQ(follow_out.size(), 2u);
+  EXPECT_EQ(follow_out[0].status, SsdReadStatus::kOk);
+  EXPECT_EQ(follow_out[1].status, SsdReadStatus::kOk);
+  EXPECT_EQ(std::string(follow.begin(), follow.end()),
+            kObject.substr(0, 8) + kObject.substr(tail_offset));
+}
+
+// A split reader whose second window reads the drive itself is a dup, not merged.
+TEST(PeerSsdSingleFlight, ASplitFollowerWithOneWindowOnTheDriveIsNotMerged) {
+  auto h = MakeHarness();
+  ASSERT_TRUE(Put(*h.mgr, "K", kObject));
+  std::vector<char> lead, follow;
+  std::vector<SsdReadOutcome> lead_out, follow_out;
+  RaceTwoReads(
+      h, [&] { ReadHeadAndTail(*h.mgr, "K", 8, kObject.size() - 8, &lead, &lead_out); },
+      [&] { ReadHeadAndTail(*h.mgr, "K", 8, kObject.size() - 16, &follow, &follow_out); },
+      /*second_follows=*/false);
+
+  EXPECT_EQ(h.mgr->ReadDup(), 1u);
+  EXPECT_EQ(h.mgr->ReadMerged(), 0u) << "its tail window came off the drive";
+  ASSERT_EQ(follow_out.size(), 2u);
+  EXPECT_EQ(follow_out[0].status, SsdReadStatus::kOk);
+  EXPECT_EQ(follow_out[1].status, SsdReadStatus::kOk);
+  EXPECT_EQ(std::string(follow.begin(), follow.end()),
+            kObject.substr(0, 8) + kObject.substr(kObject.size() - 16));
+}
+
+// Unmarked, the same key twice in one batch is two readers, as before splits.
+TEST(PeerSsdSingleFlight, TheSameKeyTwiceWithoutAMarkIsTwoReaders) {
+  auto h = MakeHarness();
+  ASSERT_TRUE(Put(*h.mgr, "K", kObject));
+  std::vector<char> buf(16);
+  const std::vector<ObjectExtent> extents = {{0, 8}, {24, 8}};
+  const auto outs =
+      h.mgr->PrepareReadBatch({"K", "K"}, {buf.data(), buf.data() + 8}, {8, 8}, &extents);
+  ASSERT_EQ(outs.size(), 2u);
+  EXPECT_EQ(outs[0].status, SsdReadStatus::kOk);
+  EXPECT_EQ(outs[1].status, SsdReadStatus::kOk);
+  EXPECT_EQ(h.mgr->ReadLead(), 1u);
+  EXPECT_EQ(h.mgr->ReadDup(), 1u);
+  EXPECT_EQ(h.mgr->ReadMerged(), 0u);
+}
+
+// A mark continues only the entry right after a first window, so a split
+// followed by another window of the key is two readers, and nothing wraps.
+TEST(PeerSsdSingleFlight, AMarkOnlyContinuesTheEntryAfterAFirstWindow) {
+  auto h = MakeHarness();
+  ASSERT_TRUE(Put(*h.mgr, "K", kObject));
+  std::vector<char> lead(8), buf(24);
+  std::vector<SsdReadOutcome> outs;
+  RaceTwoReads(
+      h, [&] { ReadExtent(*h.mgr, "K", 0, &lead); },
+      [&] {
+        const std::vector<ObjectExtent> extents = {{0, 8}, {kObject.size() - 8, 8}, {24, 8}};
+        const std::vector<uint8_t> continues = {0, 1, 1};
+        outs =
+            h.mgr->PrepareReadBatch({"K", "K", "K"}, {buf.data(), buf.data() + 8, buf.data() + 16},
+                                    {8, 8, 8}, &extents, &continues);
+      },
+      /*second_follows=*/false);
+
+  // The split joins the leader with its head but reads its tail: a dup, not merged.
+  EXPECT_EQ(h.mgr->ReadDup(), 2u);
+  EXPECT_EQ(h.mgr->ReadMerged(), 0u);
+  EXPECT_EQ(h.mgr->ReadLead(), 1u);
+  ASSERT_EQ(outs.size(), 3u);
+  for (const auto& out : outs) EXPECT_EQ(out.status, SsdReadStatus::kOk);
+  EXPECT_EQ(std::string(buf.begin(), buf.end()),
+            kObject.substr(0, 8) + kObject.substr(kObject.size() - 8) + kObject.substr(24, 8));
+}
+
 TEST(PeerSsdSingleFlight, ExtentPastTheObjectIsAnError) {
   auto h = MakeHarness();
   ASSERT_TRUE(Put(*h.mgr, "K", kObject));

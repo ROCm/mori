@@ -33,10 +33,12 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "scoped_env.h"
 #include "umbp/common/config.h"
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/master_server.h"
@@ -47,6 +49,8 @@
 
 namespace mori::umbp {
 namespace {
+
+using test::ScopedEnv;
 
 namespace fs = std::filesystem;
 
@@ -379,6 +383,191 @@ TEST_F(SsdRangedIoTest, LocalRangedGetOfLargeObjectsFollowsTheirExtents) {
   std::vector<char> whole(kLarge, 0);
   ASSERT_EQ(node->BatchGet({keys[0]}, {Addr(whole.data())}, {kLarge}), std::vector<bool>({true}));
   EXPECT_EQ(whole, objects[0]);
+}
+
+// ---------------------------------------------------------------------------
+//  4c. Local: head + tail ranges (SGLang's packed draft layout)
+// ---------------------------------------------------------------------------
+//
+// These assert only what the caller sees, so they also pass on the one-window path.
+
+// One range of a key: object offset, length (in caller order, not offset order).
+struct Slice {
+  size_t offset;
+  size_t size;
+};
+
+class PackedRangesTest : public SsdRangedIoTest {
+ protected:
+  static constexpr size_t kObject = 24 * kPageSize;  // fits the arena whole, so both paths can run
+  static constexpr size_t kGuard = 16;
+  static constexpr char kSentinel = 0x5A;
+
+  void SetUp() override {
+    SsdRangedIoTest::SetUp();
+    // Small objects need a 4 KiB floor to split (read at backend Init).
+    min_gap_.emplace("UMBP_SSD_EXTENT_SPLIT_MIN_GAP", "4096");
+  }
+  void TearDown() override {
+    min_gap_.reset();
+    SsdRangedIoTest::TearDown();
+  }
+  std::optional<ScopedEnv> min_gap_;
+
+  IUMBPClient* StartNode(const std::string& id, int staging_slots) {
+    auto config = SsdConfig(id);
+    config.distributed->ssd_staging_buffer_slots = staging_slots;
+    return Start(std::move(config));
+  }
+
+  std::vector<std::vector<char>> PutObjects(IUMBPClient* node, const std::string& prefix,
+                                            size_t count, std::vector<std::string>* keys) {
+    std::vector<std::vector<char>> objects;
+    for (size_t k = 0; k < count; ++k) {
+      keys->push_back(prefix + std::to_string(k));
+      objects.push_back(Aperiodic(kObject, static_cast<unsigned>(100 + k)));
+      EXPECT_EQ(node->BatchPut({keys->back()}, {Addr(objects.back().data())}, {kObject}),
+                std::vector<bool>({true}));
+    }
+    for (const auto& key : *keys) EXPECT_TRUE(WaitForExists(node, key));
+    return objects;
+  }
+
+  // Reads `slices` of every key into guarded buffers; checks bytes and guards.
+  void ReadAndCheck(IUMBPClient* node, const std::vector<std::string>& keys,
+                    const std::vector<std::vector<char>>& objects, const std::vector<Slice>& slices,
+                    const std::string& what) {
+    std::vector<std::vector<char>> bufs;
+    std::vector<std::vector<uintptr_t>> dsts(keys.size());
+    std::vector<std::vector<size_t>> sizes(keys.size());
+    std::vector<std::vector<size_t>> offsets(keys.size());
+    bufs.reserve(keys.size() * slices.size());
+    for (size_t k = 0; k < keys.size(); ++k) {
+      for (const auto& s : slices) {
+        bufs.emplace_back(kGuard + s.size + kGuard, kSentinel);
+        dsts[k].push_back(Addr(bufs.back().data() + kGuard));
+        sizes[k].push_back(s.size);
+        offsets[k].push_back(s.offset);
+      }
+    }
+    const auto got = node->BatchGetRanges(keys, dsts, sizes, offsets);
+    ASSERT_EQ(got, std::vector<bool>(keys.size(), true)) << what;
+    for (size_t k = 0; k < keys.size(); ++k) {
+      for (size_t r = 0; r < slices.size(); ++r) {
+        const auto& buf = bufs[k * slices.size() + r];
+        const auto& s = slices[r];
+        EXPECT_EQ(std::memcmp(buf.data() + kGuard, objects[k].data() + s.offset, s.size), 0)
+            << what << " key " << k << " range " << r;
+        for (size_t i = 0; i < kGuard; ++i) {
+          ASSERT_EQ(buf[i], kSentinel) << what << " leading guard, key " << k << " range " << r;
+          ASSERT_EQ(buf[kGuard + s.size + i], kSentinel)
+              << what << " trailing guard, key " << k << " range " << r;
+        }
+      }
+    }
+  }
+};
+
+// Group 0 with its draft, a contiguous group, a no-draft control, odd slices.
+TEST_F(PackedRangesTest, HeadAndTailGroupsReturnExactlyTheirBytes) {
+  auto* node = StartNode("ssd-packed", /*staging_slots=*/64);
+  ASSERT_NE(node, nullptr);
+  ASSERT_TRUE(node->SupportsRangedIO());
+  std::vector<std::string> keys;
+  const auto objects = PutObjects(node, "packed-", 6, &keys);
+
+  const std::vector<Slice> group0 = {
+      {kObject - 5000, 5000},  // draft tail, listed first
+      {0, 3000},               // layer 0
+      {3000, 1000},            // adjacent to it
+      {7001, 1234},            // unaligned, still in the head
+      {kObject - 9000, 2000},  // a second tail slice
+  };
+  ReadAndCheck(node, keys, objects, group0, "group0");
+  ReadAndCheck(node, keys, objects, {{40000, 5000}, {45000, 7000}, {52000, 3000}}, "contiguous");
+  ReadAndCheck(node, keys, objects, {{0, 3000}, {7001, 1234}}, "no-draft");
+  ReadAndCheck(node, keys, objects, {{kObject - 1, 1}, {0, 1}}, "one byte at each end");
+  // A gap just over the 4 KiB floor once aligned, and one just under it.
+  ReadAndCheck(node, keys, objects, {{0, 4096}, {12288, 100}}, "aligned gap of two records");
+  ReadAndCheck(node, keys, objects, {{0, 4097}, {12287, 100}}, "gap under one record");
+
+  // The whole object afterwards is the whole object, not a leftover stage.
+  std::vector<char> whole(kObject, 0);
+  ASSERT_EQ(node->BatchGet({keys[0]}, {Addr(whole.data())}, {kObject}), std::vector<bool>({true}));
+  EXPECT_EQ(whole, objects[0]);
+}
+
+// More split keys than the staging arena holds at once are served in parts.
+TEST_F(PackedRangesTest, HeadAndTailBatchLargerThanTheArenaIsServedInFull) {
+  auto* node = StartNode("ssd-packed-small-arena", /*staging_slots=*/32);
+  ASSERT_NE(node, nullptr);
+  std::vector<std::string> keys;
+  const auto objects = PutObjects(node, "packed-small-", 20, &keys);
+  for (int pass = 0; pass < 3; ++pass) {
+    ReadAndCheck(node, keys, objects, {{kObject - 3000, 3000}, {0, 2000}},
+                 "pass " + std::to_string(pass));
+  }
+}
+
+// Identical, head-only and gap-only readers at once.
+TEST_F(PackedRangesTest, ConcurrentIdenticalSubsetAndGapReadersEachGetTheirBytes) {
+  auto* node = StartNode("ssd-packed-concurrent", /*staging_slots=*/64);
+  ASSERT_NE(node, nullptr);
+  std::vector<std::string> keys;
+  const auto objects = PutObjects(node, "packed-conc-", 4, &keys);
+
+  const std::vector<std::vector<Slice>> shapes = {
+      {{kObject - 8192, 8192}, {0, 8192}},  // identical x4
+      {{kObject - 8192, 8192}, {0, 8192}},
+      {{kObject - 8192, 8192}, {0, 8192}},
+      {{kObject - 8192, 8192}, {0, 8192}},
+      {{0, 8192}},                // head only
+      {{8192, kObject - 16384}},  // exactly the gap
+      {{20000, 100}},             // inside the gap
+  };
+  for (int round = 0; round < 5; ++round) {
+    std::vector<std::thread> readers;
+    for (size_t t = 0; t < shapes.size(); ++t) {
+      readers.emplace_back([&, t] {
+        ReadAndCheck(node, keys, objects, shapes[t],
+                     "round " + std::to_string(round) + " reader " + std::to_string(t));
+      });
+    }
+    for (auto& reader : readers) reader.join();
+  }
+}
+
+// Overlapping, duplicate and zero-length ranges are still refused, writing nothing.
+TEST_F(PackedRangesTest, RefusedShapesStayRefusedAndWriteNothing) {
+  auto* node = StartNode("ssd-packed-refused", /*staging_slots=*/64);
+  ASSERT_NE(node, nullptr);
+  std::vector<std::string> keys;
+  const auto objects = PutObjects(node, "packed-refused-", 1, &keys);
+
+  const std::vector<std::vector<Slice>> refused = {
+      {{0, 4096}, {2048, 4096}, {kObject - 100, 100}},  // overlapping head
+      {{0, 4096}, {kObject - 100, 100}, {0, 4096}},     // duplicate
+      {{0, 4096}, {50000, 0}, {kObject - 100, 100}},    // zero-length in the gap
+      {{0, 4096}, {kObject - 100, 101}},                // runs off the end
+  };
+  for (size_t c = 0; c < refused.size(); ++c) {
+    std::vector<std::vector<char>> bufs;
+    std::vector<uintptr_t> dsts;
+    std::vector<size_t> sizes, offsets;
+    for (const auto& s : refused[c]) {
+      bufs.emplace_back(s.size + 1, kSentinel);
+      dsts.push_back(Addr(bufs.back().data()));
+      sizes.push_back(s.size);
+      offsets.push_back(s.offset);
+    }
+    EXPECT_EQ(node->BatchGetRanges(keys, {dsts}, {sizes}, {offsets}), std::vector<bool>({false}))
+        << "case " << c;
+    for (const auto& buf : bufs) {
+      for (char ch : buf) ASSERT_EQ(ch, kSentinel) << "case " << c << " wrote a refused range";
+    }
+  }
+  // And a good request on the same key still works afterwards.
+  ReadAndCheck(node, keys, objects, {{kObject - 100, 100}, {0, 4096}}, "after refusals");
 }
 
 // The caller has a page of DRAM and therefore no capacity, so master routes
