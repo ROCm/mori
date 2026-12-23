@@ -189,9 +189,9 @@ _TDM_WIDE_LINE_ELEMS = 30
 # tiles from there on, the sums going straight into the outputs the ranks registered.
 _TDM_WIDE_FUSE_MIN_BYTES = 4 * 1024 * 1024
 # Must equal MORI_CCL_TDM_A2A_SYNC_WORDS: a slot per block, the go word, the
-# two masks of the registered-output handshake, the counter of its push and the
-# ranks whose scratch is reached.
-_TDM_A2A_SYNC_WORDS = _TDM_A2A_MAX_BLOCKS + 5
+# two masks of the registered-output handshake, the counter of its push, the ranks
+# whose scratch is reached and the counters of the eight parts of the last tiles.
+_TDM_A2A_SYNC_WORDS = _TDM_A2A_MAX_BLOCKS + 13
 # With copy_output_to_user, calls of at least this many bytes a rank
 # (count * npes * 4) push every tile first, exchange one word a block and then
 # copy (CclTdmA2aCopyAfterPush in the kernel header); smaller ones raise a word
@@ -295,7 +295,7 @@ def _resolve_all2all_blocks() -> int:
 # Blocks of a large call into an output that is not registered that only copy what
 # the peers pushed, while the other blocks push (CclTdmA2aCopyWhilePush); 0 pushes
 # everything first and copies afterwards. MORI_CCL_ALL2ALL_COPY_BLOCKS overrides it,
-# for comparison runs; MORI_CCL_ALL2ALL_TEST_COPY_PROBE sets the probes of that path.
+# for comparison runs.
 _TDM_A2A_COPY_BLOCKS = 0
 # Without an override, a call of at least _TDM_A2A_COPY_WHILE_PUSH_MIN_BYTES a rank has 12
 # such blocks, and 14 from twice that on. Measured on 4 ranks, 64 blocks: all-to-all
@@ -536,9 +536,6 @@ class All2allSdma:
             self._tdm_ll_max = _TDM_A2A_LL128_MAX_BYTES if _ll_max is None else _ll_max
             self._tdm_blocks = _resolve_all2all_blocks()
             self._tdm_copy_blocks = _resolve_all2all_copy_blocks(self._tdm_blocks)
-            self._tdm_copy_probe = (
-                int(os.environ.get("MORI_CCL_ALL2ALL_TEST_COPY_PROBE", "0") or 0) & 3
-            )
             # Bytes a rank from which a call into an output that is not registered leaves
             # its copies to the copy engine; 0 never. Needs the engine's queues.
             self._tdm_engine_share = min(
@@ -934,7 +931,7 @@ class All2allSdma:
         # Bits 40-46: the blocks that only copy, in a large call into an output that
         # is not registered, on a handle that has registered nothing and whose scratch
         # every rank reaches; the kernel checks the same. Its words are the ones in
-        # the scratch. Bits 52-53: the probes of that path.
+        # the scratch.
         # Bit 54: the copies go to the copy engine and one block alone does not push. Only
         # on a handle built with the engine's queues (MORI_ENABLE_SDMA) and from
         # _tdm_engine_copy_min bytes a rank on.
@@ -969,7 +966,6 @@ class All2allSdma:
         while_push = while_push and copy_blocks > 0
         if while_push:
             word |= copy_blocks << 40
-            word |= self._tdm_copy_probe << 52
             if engine:
                 word |= 1 << 54
                 # Bits 48-51: the eighths of what the first peer pushes that the engine

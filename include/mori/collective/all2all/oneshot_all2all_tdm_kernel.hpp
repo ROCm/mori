@@ -106,7 +106,11 @@ namespace collective {
 // The ranks whose registered scratch this rank writes, one bit a rank, under the call number
 // like the two masks; block 0 leaves it for the other blocks before the go word.
 #define MORI_CCL_TDM_A2A_SYNC_SCRATCH (MORI_CCL_TDM_A2A_MAX_BLOCKS + 4)
-#define MORI_CCL_TDM_A2A_SYNC_WORDS (MORI_CCL_TDM_A2A_MAX_BLOCKS + 5)
+// How many tiles of each part of the last ones have gone out (CclTdmA2aCopyWhilePush), a word a
+// part.
+#define MORI_CCL_TDM_A2A_SYNC_TAIL (MORI_CCL_TDM_A2A_MAX_BLOCKS + 5)
+#define MORI_CCL_TDM_A2A_TAIL_PARTS 8
+#define MORI_CCL_TDM_A2A_SYNC_WORDS (MORI_CCL_TDM_A2A_SYNC_TAIL + MORI_CCL_TDM_A2A_TAIL_PARTS)
 
 // The SDMA kernel's arguments plus what the host class does not own. MUST AGREE WITH _launch_tdm
 // in python/mori/ccl/collective.py, which copies the 72 bytes prepare_sync fills and writes the
@@ -1349,15 +1353,13 @@ __device__ __forceinline__ void CclTdmA2aCopyEngine(
 // Nothing waits for a peer to start. A rank ends call g only once it has copied all the peers
 // pushed of call g, and a peer pushes call g only after its own call g - 1 has ended, so nobody
 // pushes into a half a peer still copies from.
-// probe (tests only): bit 0 the copy blocks do not copy what landed, bit 1 the push blocks do
-// not push; the output is wrong with either.
 __device__ __forceinline__ void CclTdmA2aCopyWhilePush(
     int myPe, int npes, const uint32_t* src4, uint32_t* res4,
     const application::SymmMemObjPtr& landMemObj, uint32_t chunk4, uint64_t call, uint32_t half,
     uint32_t wordsElems, uint32_t wordStride, uint32_t wordGap, uint32_t grid, uint32_t blk,
     int warpId, uint32_t warps, uint32_t* ldsTile, int laneId, int waveSize, uint32_t copyBlocks,
-    uint32_t srcStride, uint32_t probe, uint64_t* cursor, const application::SymmMemObjPtr& queues,
-    bool engine, uint32_t share, unsigned* segDone, uint64_t* tailNext, uint64_t* tailDone) {
+    uint32_t srcStride, uint64_t* cursor, const application::SymmMemObjPtr& queues, bool engine,
+    uint32_t share, unsigned* segDone, uint64_t* tailNext, uint64_t* tailDone) {
   const uint32_t np = static_cast<uint32_t>(npes);
   const uint32_t me = static_cast<uint32_t>(myPe);
   const uint32_t peers = np - 1;
@@ -1366,12 +1368,17 @@ __device__ __forceinline__ void CclTdmA2aCopyWhilePush(
   const uint32_t pushWarps = pushBlocks * warps;
   // The last eighth of the tiles is not dealt beforehand: a pushing warp that is through with
   // its own takes those one at a time from a counter of the GPU, so the pushing blocks end
-  // together instead of waiting for the slowest of them. One word a rank, the one behind the
-  // pushing blocks', says that all of them have landed.
+  // together instead of waiting for the slowest of them. They count as up to eight parts, each with
+  // a counter in tailDone and a word of its own, behind those of the pushing blocks, that says it
+  // has landed: the copies then keep up with the push to its end.
   const uint32_t tailTiles = tiles / 8;
   const uint32_t headTiles = tiles - tailTiles;
   const uint32_t tailItems = tailTiles * peers;
   const uint32_t headItems = headTiles * peers;
+  const uint32_t parts =
+      copyBlocks < MORI_CCL_TDM_A2A_TAIL_PARTS ? copyBlocks : MORI_CCL_TDM_A2A_TAIL_PARTS;
+  // Item idx of the last ones is of part idx * parts / tailItems; the first item of a part.
+  auto partFirst = [&](uint32_t part) { return (part * tailItems + parts - 1) / parts; };
   // A segment holds at least two tiles for every pushing warp.
   uint32_t segTiles = (headTiles + kCclTdmA2aSegments - 1) / kCclTdmA2aSegments;
   const uint32_t least = (2 * pushWarps + peers - 1) / peers;
@@ -1389,8 +1396,11 @@ __device__ __forceinline__ void CclTdmA2aCopyWhilePush(
     }
     if (threadIdx.x < kCclTdmA2aSegments) segDone[threadIdx.x] = 0;
     if (blk == 0 && threadIdx.x == 0) {
-      __scoped_atomic_store_n(tailNext, call << 32, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-      __scoped_atomic_store_n(tailDone, call << 32, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+      for (uint32_t part = 0; part < parts; ++part) {
+        __scoped_atomic_store_n(tailDone + part, call << 32, __ATOMIC_RELAXED,
+                                __MEMORY_SCOPE_DEVICE);
+      }
+      __scoped_atomic_store_n(tailNext, call << 32, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     }
     __syncthreads();
     uint32_t i = static_cast<uint32_t>(warpId) * pushBlocks + blk;
@@ -1398,7 +1408,6 @@ __device__ __forceinline__ void CclTdmA2aCopyWhilePush(
       const uint32_t endTile = (s + 1) * segTiles < headTiles ? (s + 1) * segTiles : headTiles;
       const uint32_t endItem = endTile * peers;
       for (; i < endItem; i += pushWarps) {
-        if ((probe & 2U) != 0) continue;
         const uint32_t destPe = (me + 1 + i % peers) % np;
         const uint32_t off = i / peers * MORI_CCL_TDM_A2A_TILE_ELEMS;
         const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
@@ -1421,10 +1430,8 @@ __device__ __forceinline__ void CclTdmA2aCopyWhilePush(
                                 __MEMORY_SCOPE_SYSTEM);
       }
     }
-    if (laneId == 0) {
+    if (laneId == 0)
       CclTdmA2aWaitLocal(tailNext, call << 32, myPe, "the counter of the last tiles");
-      CclTdmA2aWaitLocal(tailDone, call << 32, myPe, "the counter of the last tiles");
-    }
     while (true) {
       unsigned t32 = 0;
       if (laneId == 0) {
@@ -1433,7 +1440,6 @@ __device__ __forceinline__ void CclTdmA2aCopyWhilePush(
       }
       const uint32_t idx = __shfl(t32, 0);
       if (idx >= tailItems) break;
-      if ((probe & 2U) != 0) continue;
       const uint32_t it = headItems + idx;
       const uint32_t destPe = (me + 1 + it % peers) % np;
       const uint32_t off = it / peers * MORI_CCL_TDM_A2A_TILE_ELEMS;
@@ -1446,16 +1452,17 @@ __device__ __forceinline__ void CclTdmA2aCopyWhilePush(
                             laneId, waveSize)) {
         __threadfence_system();
       }
-    }
-    unsigned e32 = 0;
-    if (laneId == 0) {
-      e32 = static_cast<unsigned>(__scoped_atomic_fetch_add(tailDone, 1ULL, __ATOMIC_RELAXED,
-                                                            __MEMORY_SCOPE_DEVICE)) +
-            1u;
-    }
-    if (__shfl(e32, 0) == pushWarps && peerLane) {
-      __scoped_atomic_store_n(peerWord + (pushBlocks - blk) * wordGap, (call << 6) | 1ULL,
-                              __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+      const uint32_t part = idx * parts / tailItems;
+      unsigned d32 = 0;
+      if (laneId == 0) {
+        d32 = static_cast<unsigned>(__scoped_atomic_fetch_add(
+                  tailDone + part, 1ULL, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE)) +
+              1u;
+      }
+      if (__shfl(d32, 0) == partFirst(part + 1) - partFirst(part) && peerLane) {
+        __scoped_atomic_store_n(peerWord + (pushBlocks - blk + part) * wordGap, (call << 6) | 1ULL,
+                                __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+      }
     }
   } else {
     // The first copy block opens the counter of this call before anyone takes from it.
@@ -1485,8 +1492,6 @@ __device__ __forceinline__ void CclTdmA2aCopyWhilePush(
       }
     }
   }
-  if ((probe & 1U) != 0) return;
-
   const uint32_t* const from = reinterpret_cast<const uint32_t*>(landMemObj->localPtr) + half;
   const uint64_t* const words = reinterpret_cast<const uint64_t*>(
       reinterpret_cast<const uint32_t*>(landMemObj->localPtr) + wordsElems);
@@ -1504,7 +1509,7 @@ __device__ __forceinline__ void CclTdmA2aCopyWhilePush(
     const uint32_t q1 = q0 + kCclTdmA2aClaim < all ? q0 + kCclTdmA2aClaim : all;
     for (uint32_t q = q0; q < q1; ++q) {
       if (q >= pairs) {
-        // One of the last tiles: whoever pushed it, the rank's word says when it has landed.
+        // One of the last tiles: whoever pushed it, the word of its part says when it has landed.
         const uint32_t it = headItems + (q - pairs);
         const uint32_t srcPe = (me + np - 1 - it % peers) % np;
         const uint32_t off = it / peers * MORI_CCL_TDM_A2A_TILE_ELEMS;
@@ -1512,8 +1517,9 @@ __device__ __forceinline__ void CclTdmA2aCopyWhilePush(
                                ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
                                : chunk4 - off;
         if (laneId == 0) {
-          CclTdmA2aWaitPeer(words + (srcPe * wordStride + pushBlocks) * wordGap, (call << 6) | 1ULL,
-                            myPe, static_cast<int>(srcPe));
+          const uint32_t part = (q - pairs) * parts / tailItems;
+          CclTdmA2aWaitPeer(words + (srcPe * wordStride + pushBlocks + part) * wordGap,
+                            (call << 6) | 1ULL, myPe, static_cast<int>(srcPe));
         }
         CclTdmA2aTakeTile(res4 + srcPe * chunk4, from + srcPe * chunk4, off, n, chunk4, ldsTile,
                           laneId, waveSize, true);
@@ -3036,7 +3042,7 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
                            tileStride >= grid;
     // Bits 40-46 of outputReg: the blocks that only copy, on a handle without registered outputs
     // whose scratch every rank reaches (bit 59); collective.py then passes the words of the
-    // scratch. Bits 52-53: the probes of CclTdmA2aCopyWhilePush.
+    // scratch.
     const uint32_t whileBlocks = static_cast<uint32_t>((outputReg >> 40) & 0x7FULL);
     if (afterPush && whileBlocks != 0 && whileBlocks < grid && (outputReg & 2ULL) == 0 &&
         ((outputReg >> 59) & 1ULL) != 0) {
@@ -3045,10 +3051,9 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
           static_cast<uint32_t>(call & 1ULL) * halfElems, wordsElems, tileStride,
           detail::kCclTdmA2aWordGap, static_cast<uint32_t>(grid), blk, warpId,
           static_cast<uint32_t>(warpsPerBlock), ldsTile, laneId, waveSize, whileBlocks, srcStride,
-          static_cast<uint32_t>((outputReg >> 52) & 3ULL), sync + MORI_CCL_TDM_A2A_SYNC_CURSOR,
-          outputTransitMemObj, ((outputReg >> 54) & 1ULL) != 0,
+          sync + MORI_CCL_TDM_A2A_SYNC_CURSOR, outputTransitMemObj, ((outputReg >> 54) & 1ULL) != 0,
           static_cast<uint32_t>((outputReg >> 48) & 15ULL), s_segDone,
-          sync + MORI_CCL_TDM_A2A_SYNC_GO, sync + MORI_CCL_TDM_A2A_SYNC_MASKS);
+          sync + MORI_CCL_TDM_A2A_SYNC_GO, sync + MORI_CCL_TDM_A2A_SYNC_TAIL);
     } else if (afterPush) {
       // Ranks whose registered output this rank writes straight into, and ranks that write
       // straight into this rank's, one bit a rank. Both stay 0 on a handle without registrations.
