@@ -13,8 +13,7 @@ outputs. A call runs on one of two paths:
 - the **small path** (decode, up to 256 or 512 tokens a rank), aiter's
   MegaMoE small-input kernel with per-layout settings, for MiniMax M3,
   DeepSeek V4.1 Flash and DeepSeek V4 Pro at EP8 and EP4 and Kimi K3 at EP8.
-  Except on Kimi K3 it can also compute the layer's shared expert in the same
-  launch, and so can the big path.
+  Both paths can also compute the layer's shared expert in the same launch.
 
 Unlike the GEMM + collective operators, this one quantises its own activations
 (a8w4: MX fp8 activations, MX fp4 weights). It takes a token count per call
@@ -151,7 +150,7 @@ MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max,
           expert_weights=None, swiglu_limit=None, send_slack=4.0,
           act="silu", swiglu_alpha=1.702, situ_beta=None,
           situ_linear_beta=None, small=None, shared_inter=None,
-          comb_rows=None)
+          comb_rows=None, shared_hidden=None)
 ```
 
 | Argument | Meaning |
@@ -165,7 +164,8 @@ MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max,
 | `swiglu_limit` | `None`: no clamp; `L > 0`: the clamp in section 1. Compiled into the kernels, so it belongs to the instance |
 | `send_slack` | big path: the return send buffer holds this many times `m_max * topk` rows; rows past it take a slower CU-store path |
 | `small` | the small path's capacity per rank. `None`: 256 / 512 when `m_max` <= 256 / 512 on a supported layout with its activation and a `swiglu_limit` (`"situv2"`: none), else off; `0`: off; `256` / `512`: on at any `m_max`, `ValueError` when unsupported |
-| `shared_inter` | `None`: routed experts only. `inter` (with `swiglu_limit > 0`): every call also computes the shared expert, on the six layouts of section 7 only; otherwise `ValueError` |
+| `shared_inter` | `None`: routed experts only. `inter` (with `swiglu_limit > 0`): every call also computes the shared expert, on the layouts of section 7 only; otherwise `ValueError`. Kimi K3: 6144, with `shared_hidden=7168` and no `swiglu_limit` |
+| `shared_hidden` | Kimi K3: the shared expert's hidden size. Its rows are a second output (section 5) |
 | `comb_rows` | the expert rows on the way back: `"bf16"` (`None`, the default) or `"fp8"` |
 
 Every rank passes the same arguments; ranks that differ in `small`,
@@ -185,6 +185,8 @@ groups, or 32x32 / 128x128 blocks), or MiniMax M3's MXFP4 weights
 `ws1 [2*I, H/2]` and `ws2 [H, I/2]` (packed E2M1, 1x32 scales), and returns a
 `MegaMoeSharedWeights`;
 attach it as `preshuffle_weights(..., shared=)`. A routed-only op ignores it.
+Kimi K3's BF16 weights have no scales: `preshuffle_shared_weights(ws1, None,
+ws2, None)`.
 
 Ids are physical expert slots: rank `r` owns experts `[r*E/P, (r+1)*E/P)`, and
 its `MegaMoeWeights` hold exactly those, in order. With EPLB or redundant
@@ -206,10 +208,10 @@ communicator before this one.
 ## 5. Calling the operator
 
 `op(x, topk_weights, topk_ids, *, expert_weights=None, out=None, stream=None,
-max_tokens=None, shared_dense=None)`: `x` is bf16 `[T, H]`, `topk_weights` is
-fp32 `[T, topk]` and `topk_ids` is int32 `[T, topk]` (global expert ids),
-`0 <= T <= m_max`, all contiguous and on the op's device, which must be the
-current device. This is the argument order of aiter's `MegaMoEV2.forward`.
+max_tokens=None, shared_dense=None, shared_x=None, shared_out=None)`: `x` is
+bf16 `[T, H]`, `topk_weights` is fp32 `[T, topk]` and `topk_ids` is int32
+`[T, topk]` (global expert ids), `0 <= T <= m_max`, all contiguous and on the
+op's device, which must be the current device. This is the argument order of aiter's `MegaMoEV2.forward`.
 The result is bf16 `[T, H]`.
 
 - `expert_weights`: this call's layer, instead of the bound one. One instance
@@ -230,6 +232,10 @@ The result is bf16 `[T, H]`.
   and on the big path on the ranks whose token count aiter's dense GEMM1 runs
   split-K or, on 8 ranks, is at least the layout's `_SH_DENSE_FROM` (it goes
   to the output before the launch).
+- `shared_x`, `shared_out`: only for an op with `shared_hidden=`. The shared
+  expert's input, bf16 `[T, shared_hidden]`, required on every call, and
+  optionally a buffer of the same shape for its rows. The call returns
+  `(routed, shared)`.
 - `topk_ids == -1` is no expert: the slot adds nothing, and a token of only
   `-1` gets zeros. Ids `>= experts` are undefined. There is no
   `routed_scaling_factor`: fold it into `topk_weights`.
@@ -263,8 +269,8 @@ The result is bf16 `[T, H]`.
 
 ## 7. Shapes and limits
 
-The small path serves these layouts, the fused shared expert all of them but
-Kimi K3; every other shape runs on the big path only:
+The small path and the fused shared expert serve these layouts; every other
+shape runs on the big path only:
 
 | Model | EP | `experts`, `topk`, `hidden`, `inter` | `act`, `swiglu_limit` | Small path | Fused shared expert | Tokens a rank per pass, bf16 / fp8 rows |
 |---|---|---|---|---|---|---|
@@ -274,13 +280,17 @@ Kimi K3; every other shape runs on the big path only:
 | DeepSeek V4.1 Flash | 4 | 384, 6, 5120, 2304 | `"silu"`, 10.0 | yes | yes, 32x32 blocks, prefill too | 8192 / 32768 |
 | DeepSeek V4 Pro | 8 | 384, 6, 7168, 3072 | `"silu"`, 10.0 | yes | yes, 128x128 blocks, prefill too | 8192 / 8192 |
 | DeepSeek V4 Pro | 4 | 384, 6, 7168, 3072 | `"silu"`, 10.0 | yes | yes, 128x128 blocks, prefill too | 8192 / 16384 |
-| Kimi K3, routed experts | 8 | 896, 16, 3584, 3072 | `"situv2"` (betas 4 and 25), `None` | yes | no | 4096 / 4096 |
+| Kimi K3, routed experts | 8 | 896, 16, 3584, 3072 | `"situv2"` (betas 4 and 25), `None` | yes | yes, BF16, a second output | 4096 / 4096 |
 
-- Prefill: the six layouts compute the shared expert on the big path too.
+- Prefill: every layout computes the shared expert on the big path too.
 - Kimi K3: pass `x` after `routed_expert_down_proj` and apply the norm and the
   up-projection to the result. The shared expert takes the full hidden states
-  and is added after the up-projection, so it stays in the model. EP8 only: at
-  EP4 a rank would own 224 experts (`ValueError`).
+  and is added after the up-projection, so it is a second output: an op with
+  `shared_inter=6144, shared_hidden=7168` takes `shared_x=` (bf16
+  `[T, 7168]`) and returns `(routed, shared)`. The launch computes it at the
+  token counts where that is faster (1-8, 12-16, 24-32, 48-64 and 384-3072 a
+  rank); elsewhere the op runs it as two launches before the routed one. EP8
+  only: at EP4 a rank would own 224 experts (`ValueError`).
 - A call above one pass runs as `n = ceil(max_tokens / pass)` passes of
   `ceil(max_tokens / n)` rows (`m_max` without `max_tokens`).
 - Other shapes, including EPLB or redundant experts that change the experts
@@ -357,8 +367,8 @@ pytest tests/python/cco/test_mega_moe_shared.py         # needs Triton and aiter
 emulates the three rounding points, on both paths: token counts, graphs, late
 ranks and uneven counts, hot routes, `-1` ids, empty ranks, the CU-store
 fallback, several layers, calls past one pass, all activations, both
-`comb_rows`, MiniMax M3's shared expert against a torch-only dense shared
-expert, and what the constructor refuses. `test_mega_moe_shared.py`
+`comb_rows`, MiniMax M3's and Kimi K3's shared experts against a torch-only
+dense shared expert, and what the constructor refuses. `test_mega_moe_shared.py`
 checks `shared_inter=` on the six layouts bit for bit against the routed-only
 op plus the dense shared expert, on both paths, and MiniMax M3's MXFP4 shared
 expert at EP8 and EP4 (bit for bit where AITER's FP4 GEMMs accumulate K
