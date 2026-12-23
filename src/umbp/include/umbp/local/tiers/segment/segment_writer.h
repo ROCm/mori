@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -65,8 +66,9 @@ class Writer {
   // Phase 1b (caller holds mu_): reserve index/segment space for an already-built
   // record and stamp the header field that depends on the reservation.  Cheap:
   // no checksum, no payload copy.  Returns false if capacity is exhausted.
+  // `at`: see Index::PrepareWrite.
   bool Reserve(const std::string& key, size_t size, Meta* segment_meta, Index& index,
-               PreparedRecord* out) const;
+               PreparedRecord* out, std::optional<uint64_t> at = std::nullopt) const;
 
   // Build + Reserve in one call, for callers already holding mu_.  Prefer the
   // split form on any path where the lock is contended.

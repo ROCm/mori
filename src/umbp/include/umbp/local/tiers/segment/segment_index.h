@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -79,8 +80,11 @@ class Index {
 
   // Reserves aligned space for one record.  `crc_valid` false records that the
   // writer skipped checksumming, so readers know not to verify `crc32`.
+  // `at` places the record at an offset the caller already allocated (the
+  // offset_allocator layout): no append, and admission is the caller's allocator's.
   bool PrepareWrite(const std::string& key, size_t size, size_t key_len, uint32_t crc32, Meta* seg,
-                    WriteReservation* out, bool crc_valid = true);
+                    WriteReservation* out, bool crc_valid = true,
+                    std::optional<uint64_t> at = std::nullopt);
   void RollbackWrite(const WriteReservation& reservation);
   void RecordRecoveredEntry(const std::string& key, const KeyMeta& meta);
   bool EraseKey(const std::string& key);

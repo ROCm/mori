@@ -1465,18 +1465,20 @@ TEST(CompositeTransferEngine, RoutesALocalPairBySizeWhenAnEngineSetsAFloor) {
 
   std::vector<TransferItem> items{
       MakeItem(host, 0, gpu, 0, 4096, 0),
-      MakeItem(host, 65536, gpu, 65536, 65536, 1),
-      MakeItem(host, 8192, gpu, 8192, 4096, 2),
+      MakeItem(host, 65536, gpu, 65536, kFloor, 1),
+      MakeItem(host, 8192, gpu, 8192, kFloor - 1, 2),
   };
   const TransferPlanSet planned = composite.Plan(items);
   EXPECT_TRUE(planned.rejected_tags.empty());
+  ExpectPlanContract(items, planned);
   size_t on_hbm = 0, on_nic = 0;
   for (const auto& plan : planned.plans) {
+    ASSERT_TRUE(plan.engine == hbm || plan.engine == nic);
     (plan.engine == hbm ? on_hbm : on_nic) += plan.tags.size();
     if (plan.engine == nic) EXPECT_EQ(std::vector<size_t>({1}), plan.tags);
   }
-  EXPECT_EQ(2u, on_hbm);  // the two 4 KiB items
-  EXPECT_EQ(1u, on_nic);  // the 64 KiB item
+  EXPECT_EQ(2u, on_hbm);
+  EXPECT_EQ(1u, on_nic);
 }
 
 // Two floors that do not meet: the copy engine yields from 4 KiB up, the NIC

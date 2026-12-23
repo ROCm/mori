@@ -459,6 +459,18 @@ bool ValidPeerShape(const std::vector<std::string>& keys, const std::vector<uint
                      [](const std::string& k) { return !k.empty() && k.size() <= 1024; });
 }
 
+// Keep the single-device spelling and list multipart devices in part order.
+// Commas separate pools in the owner's log.
+template <typename Parts>
+std::string PeerDevices(const Parts& parts) {
+  std::string devices;
+  for (const auto& part : parts) {
+    if (!devices.empty()) devices += '+';
+    devices += std::to_string(part.device);
+  }
+  return devices;
+}
+
 }  // namespace
 
 // A store call or a copy between pools, from its start to its return.
@@ -4031,7 +4043,7 @@ PeerReadResult PoolManager::AcquireRead(const PeerReadRequest& request) {
   PeerReadResult result;
   result.incarnation = incarnation_;
   result.layout = request.layout;
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
   const uint64_t epoch = ReadEpochLocked();
   if (request.expected_incarnation != incarnation_ || request.operation_id.empty() ||
       request.operation_id.size() > 256 || OperationEpoch(request.operation_id) != epoch ||
@@ -4070,11 +4082,20 @@ PeerReadResult PoolManager::AcquireRead(const PeerReadRequest& request) {
   // Lookup and pin occur under the same mutex; Probe was only a hint. Pool
   // replacement/rebinding waits on busy, so this grant needs no cached locator.
   std::unordered_map<std::string, uint32_t> handles;
+  // Slots granted from each local pool, for the log line below.
+  std::vector<std::pair<const Pool*, uint32_t>> served;
   result.regions.reserve(request.keys.size() * request.unit_bytes.size());
   for (const std::string& key : request.keys) {
     const Holder* source = PeerSourceLocked(request.group, key, request.layout);
     if (source == nullptr) break;
     const Pool& p = *source->pool;
+    auto from = std::find_if(served.begin(), served.end(),
+                             [&](const auto& entry) { return entry.first == &p; });
+    if (from == served.end()) {
+      served.emplace_back(&p, 1);
+    } else {
+      ++from->second;
+    }
     for (const auto& [part_index, region_index] : p.region_order) {
       const Part& part = p.parts[part_index];
       const Region& r = part.layout.regions[region_index];
@@ -4091,6 +4112,19 @@ PeerReadResult PoolManager::AcquireRead(const PeerReadRequest& request) {
   }
   grant.result = result;
   read_grants_.emplace(request.operation_id, std::move(grant));
+  if (served.empty()) return result;
+  // The reader's "[L1Peer] fabric completed" line carries the same operation id
+  // and the GPUs the bytes landed on.
+  std::string sources;
+  uint64_t bytes = 0;
+  for (const auto& [pool, slots] : served) {
+    if (!sources.empty()) sources += ',';
+    sources += pool->id + "@dev" + PeerDevices(pool->parts) + ':' + std::to_string(slots);
+  }
+  for (const PeerReadRegion& region : result.regions) bytes += region.bytes;
+  lock.unlock();
+  MORI_UMBP_INFO("[L1Peer] serving operation={} slots={} bytes={} sources={}", request.operation_id,
+                 result.available, bytes, sources);
   return result;
 }
 
@@ -4170,6 +4204,11 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
     finish();
     return result;
   }
+  const auto micros_since = [](std::chrono::steady_clock::time_point started) {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - started)
+                                     .count());
+  };
   // Bound each read, not the whole fetch. Finish and release one window before
   // acquiring the next, stopping at the first incomplete or failed window.
   while (leading < keys.size()) {
@@ -4177,6 +4216,7 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
         std::min({kPeerKeys, kPeerRegionBudget / units.size(), keys.size() - leading});
     std::vector<std::string> suffix(keys.begin() + leading, keys.begin() + leading + count);
     if (!ValidPeerShape(suffix, units)) break;
+    const auto probe_started = std::chrono::steady_clock::now();
     // Use one peer per window. Resolve and pin again for each window, preserving
     // owner-local timestamp semantics across different hosts.
     std::shared_ptr<PeerApi> chosen;
@@ -4201,6 +4241,7 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
         }
       }
     }
+    const uint64_t probe_micros = hinted ? 0 : micros_since(probe_started);
     hint = {};
     lock.lock();
     // Peer discovery gave up the lock; another fetch may have quarantined
@@ -4251,7 +4292,9 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
     }
     suffix.resize(reserved);
     PeerReadRequest request{operation, best.incarnation, group, suffix, units, pool->peer_layout};
+    const auto acquire_started = std::chrono::steady_clock::now();
     PeerReadResult read = chosen->AcquireRead(request);
+    const uint64_t acquire_micros = micros_since(acquire_started);
     std::vector<std::pair<int, void*>> mappings;
     std::vector<std::vector<MemoryApi::Fragment>> fragments(pool->parts.size());
     std::string error;
@@ -4363,8 +4406,10 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
     }
     // Even a lost Acquire reply can have pinned an owner slot. No submission or
     // confirmed drain makes a release safe; owner tombstones fence delayed RPCs.
+    const auto release_started = std::chrono::steady_clock::now();
     PeerReleaseResult release =
         owner_changed ? PeerReleaseResult{} : ReleaseDrained(*chosen, operation, best.incarnation);
+    const uint64_t release_micros = micros_since(release_started);
     FinishRelease(operation, release);
     if (!release.status.ok) {
       MORI_UMBP_WARN(
@@ -4382,8 +4427,13 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       pool->fetched_in_slots += read.available;
       pool->fetched_in_bytes += bytes;
       pool->copy_micros += micros;
-      MORI_UMBP_INFO("[L1Peer] fabric completed pool={} owner={} operation={} slots={} bytes={}",
-                     pool_id, best.incarnation, operation, read.available, bytes);
+      // The owner logs "[L1Peer] serving" with the same operation id, naming the
+      // pools and GPUs the bytes came from; this line names where they landed.
+      MORI_UMBP_INFO(
+          "[L1Peer] fabric completed pool={} owner={} operation={} slots={} bytes={} dst_dev={} "
+          "source_handles={} probe_us={} acquire_us={} copy_us={} release_us={}",
+          pool_id, best.incarnation, operation, read.available, bytes, PeerDevices(pool->parts),
+          read.handles.size(), probe_micros, acquire_micros, micros, release_micros);
     }
     lock.unlock();
     if (retry_probe && release.status.ok)
