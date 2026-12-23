@@ -24,12 +24,12 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "storage_io_driver_impl.h"
+#include "umbp/storage/io/vectored_io.h"
 
 namespace mori::umbp {
 
@@ -68,8 +68,13 @@ class PosixStorageIoDriver final : public StorageIoDriver {
   // A value with a tail is one preadv, so it costs one system call like any other.
   IoStatus ReadBatch(const std::vector<IoReadOp>& ops) override {
     for (const auto& op : ops) {
-      IoStatus status =
-          op.tail_size > 0 ? ReadWithTail(op) : ReadAt(op.fd, op.data, op.size, op.offset);
+      IoStatus status;
+      if (op.tail_size > 0) {
+        iovec iov[2] = {{op.data, op.size}, {op.tail, op.tail_size}};
+        status = PreadvFull(op.fd, iov, 2, op.offset);
+      } else {
+        status = ReadAt(op.fd, op.data, op.size, op.offset);
+      }
       if (!status.ok()) return status;
     }
     return IoStatus::Ok();
@@ -84,28 +89,6 @@ class PosixStorageIoDriver final : public StorageIoDriver {
     IoCapabilities caps;
     caps.thread_safe = true;
     return caps;
-  }
-
- private:
-  // Fills op.data, then op.tail, with one preadv (more only if it comes back short).
-  static IoStatus ReadWithTail(const IoReadOp& op) {
-    struct iovec iov[2] = {{op.data, op.size}, {op.tail, op.tail_size}};
-    const size_t total = op.size + op.tail_size;
-    size_t done = 0;
-    while (done < total) {
-      ssize_t n = preadv(op.fd, iov, 2, static_cast<off_t>(op.offset + done));
-      if (n < 0) return ErrnoIoStatus("preadv failed");
-      if (n == 0) return IoStatus::ShortRead("preadv returned EOF");
-      done += static_cast<size_t>(n);
-      size_t left = static_cast<size_t>(n);
-      for (auto& v : iov) {
-        const size_t used = std::min(left, v.iov_len);
-        v.iov_base = static_cast<char*>(v.iov_base) + used;
-        v.iov_len -= used;
-        left -= used;
-      }
-    }
-    return IoStatus::Ok();
   }
 };
 

@@ -402,7 +402,9 @@ void test_read_batch_tail(UMBPIoBackend backend) {
   assert(fd >= 0);
   const size_t kib = 1 << 10, mib = 1 << 20;
   std::vector<char> file(4 * mib);
-  for (size_t i = 0; i < file.size(); ++i) file[i] = static_cast<char>((i * 131) ^ (i >> 12));
+  // The MiB index is mixed in, so a read a whole io_uring request off differs.
+  for (size_t i = 0; i < file.size(); ++i)
+    file[i] = static_cast<char>((i * 131) ^ (i >> 12) ^ ((i >> 20) * 37));
   assert(driver->WriteAt(fd, file.data(), file.size(), 0).ok());
 
   // {size, tail_size}: both in one request; the tail ends a request; the tail is

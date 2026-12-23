@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -45,13 +46,17 @@
 #include "umbp/local/tiers/segment/segment_format.h"
 #include "umbp/local/tiers/ssd_tier.h"
 #include "umbp/storage/io/storage_io_driver.h"
+#include "umbp/storage/io/vectored_io.h"
 
 namespace fs = std::filesystem;
 using mori::umbp::AlignedBuffer;
 using mori::umbp::IoCapabilities;
 using mori::umbp::IoReadOp;
 using mori::umbp::IoStatus;
+using mori::umbp::IoStatusCode;
 using mori::umbp::IsDirectIoCompatible;
+using mori::umbp::PreadvFull;
+using mori::umbp::PwritevFull;
 using mori::umbp::SSDTier;
 using mori::umbp::StorageIoDriver;
 using mori::umbp::UMBPIoBackend;
@@ -66,13 +71,19 @@ using namespace mori::umbp::segment;
     }                                                                                   \
   } while (0)
 
-// The posix driver's preadv goes through here, so a test can count the reads and
-// make them come back short.
+// The posix driver's preadv goes through here, so a test can count the reads,
+// make them come back short, or make them fail with EINTR first.
 static int g_preadv_calls = 0;
 static size_t g_preadv_cap = SIZE_MAX;  // most bytes one call returns
+static int g_preadv_eintr = 0;          // the next this many calls fail with EINTR
 
 extern "C" ssize_t preadv(int fd, const struct iovec* iov, int count, off_t offset) {
   ++g_preadv_calls;
+  if (g_preadv_eintr > 0) {
+    --g_preadv_eintr;
+    errno = EINTR;
+    return -1;
+  }
   std::vector<iovec> capped(iov, iov + count);
   size_t room = g_preadv_cap;
   for (auto& v : capped) {
@@ -256,9 +267,10 @@ void test_unaligned_length_reads(bool direct_io, UMBPIoBackend backend) {
   for (size_t i = 0; i < lengths.size(); ++i) {
     keys.push_back("k/odd/" + std::to_string(i));
     std::vector<char> v(lengths[i]);
-    // The block index is mixed in, so bytes read from the wrong block differ.
+    // The block and MiB indexes are mixed in, so bytes read from the wrong block,
+    // or a whole io_uring request off, differ.
     for (size_t b = 0; b < v.size(); ++b)
-      v[b] = static_cast<char>((b * 131 + (b / B) * 89 + i * 7 + 1) & 0xff);
+      v[b] = static_cast<char>((b * 131 + (b / B) * 89 + (b >> 20) * 37 + i * 7 + 1) & 0xff);
     values.push_back(std::move(v));
   }
   {
@@ -620,6 +632,72 @@ void test_default_read_batch_reads_tail() {
   std::cout << "OK\n";
 }
 
+// PreadvFull and PwritevFull move every byte through more than IOV_MAX entries,
+// some empty, across EINTR and short returns, and report EOF and OS errors.
+void test_vectored_full() {
+  std::cout << "test_vectored_full... ";
+  const std::string dir = MakeDir("vectored_full");
+  const int fd = ::open((dir + "/file").c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0);
+  // IOV_MAX + 476 pieces of 0 to 12 bytes, one buffer each.
+  const size_t pieces = IOV_MAX + 476;
+  std::vector<std::vector<char>> out(pieces), in(pieces);
+  size_t total = 0;
+  for (size_t k = 0; k < pieces; ++k) {
+    out[k].resize(k % 13);
+    in[k].assign(k % 13, 0);
+    for (size_t j = 0; j < out[k].size(); ++j) out[k][j] = static_cast<char>(k * 31 + j * 7 + 1);
+    total += out[k].size();
+  }
+  std::vector<iovec> w, r;
+  for (size_t k = 0; k < pieces; ++k) {
+    w.push_back({out[k].data(), out[k].size()});
+    r.push_back({in[k].data(), in[k].size()});
+  }
+  CHECK(PwritevFull(fd, w.data(), w.size(), 100).ok());
+
+  g_preadv_calls = 0;
+  g_preadv_cap = 1000;
+  g_preadv_eintr = 2;
+  const IoStatus read = PreadvFull(fd, r.data(), r.size(), 100);
+  g_preadv_cap = SIZE_MAX;
+  CHECK(read.ok());
+  CHECK(g_preadv_eintr == 0);
+  CHECK(g_preadv_calls == 2 + static_cast<int>((total + 999) / 1000));
+  for (size_t k = 0; k < pieces; ++k) CHECK(in[k] == out[k]);
+
+  // Uncapped, the read is cut once at IOV_MAX entries.
+  for (size_t k = 0; k < pieces; ++k) {
+    std::fill(in[k].begin(), in[k].end(), 0);
+    r[k] = {in[k].data(), in[k].size()};
+  }
+  g_preadv_calls = 0;
+  CHECK(PreadvFull(fd, r.data(), r.size(), 100).ok());
+  CHECK(g_preadv_calls == 2);
+  for (size_t k = 0; k < pieces; ++k) CHECK(in[k] == out[k]);
+
+  // Empty entries only: nothing to move, no call.
+  std::vector<iovec> empty = {{in[0].data(), 0}, {in[13].data(), 0}};
+  g_preadv_calls = 0;
+  CHECK(PreadvFull(fd, empty.data(), empty.size(), 0).ok());
+  CHECK(g_preadv_calls == 0);
+
+  // Past the end of the file: what is there, then EOF.
+  std::vector<char> big(64);
+  iovec past = {big.data(), big.size()};
+  const IoStatus eof = PreadvFull(fd, &past, 1, 100 + total - 10);
+  CHECK(eof.code() == IoStatusCode::ShortRead);
+  CHECK(past.iov_len == big.size() - 10);
+
+  iovec bad = {big.data(), big.size()};
+  const IoStatus err = PreadvFull(-1, &bad, 1, 0);
+  CHECK(err.code() == IoStatusCode::IoError);
+  CHECK(err.os_errno() == EBADF);
+  ::close(fd);
+  fs::remove_all(dir);
+  std::cout << "OK\n";
+}
+
 int main() {
   test_layout_is_aligned();
   test_aligned_buffer();
@@ -631,6 +709,7 @@ int main() {
   test_unaligned_read_fails_on_short_tail(UMBPIoBackend::Posix);
   test_unaligned_read_fails_on_short_tail(UMBPIoBackend::IoUring);
   test_default_read_batch_reads_tail();
+  test_vectored_full();
   test_locate_record();
   test_crc_disabled_round_trip();
   test_tier_threads_are_result_invariant();
