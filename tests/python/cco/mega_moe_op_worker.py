@@ -37,9 +37,11 @@ or stale expert row moves its token by about ``1 / sqrt(topk)``.
 call against the BF16-row reference. ``--case fp8rows`` sends such calls on purpose and checks them against the
 mix only (``--seed``: other weights and inputs).
 Where the small path is off (an unsupported node) they print a skip.
-``--case shared`` (``--net m3``): the shared expert in the op (``shared_inter=``) on both paths, without and with
+``--case shared`` (``--net m3`` / ``v4flash`` / ``v4pro``; ``--shared-fmt mxfp4``): the shared expert in the op
+(``shared_inter=``; MXFP8 1x32, 32x32 or 128x128 block scales, or MXFP4 weights) on both paths, without and with
 ``shared_dense=``, against the routed reference plus a torch-only shared expert (``SharedExpert``) at the same
-tolerances; it needs neither aiter nor Triton (with aiter importable the GEMM1 K split follows aiter's table).
+tolerances, and calls of only ``-1`` ids against the shared expert alone; it needs neither aiter nor Triton (with
+aiter importable the GEMM1 K split follows aiter's table).
 ``--net k3`` (Kimi K3's routed experts, 112 a rank on 8 ranks) with ``--case all`` and BF16 rows also runs the
 combine at its slot limit (``case_edges``) and calls of two passes. ``--case keys``: whether ``warmup()`` makes every
 build a call can choose, on every layout with schedule tables, without a launch.
@@ -153,6 +155,20 @@ MIXED_M_MAX, MIXED_CAP = 4096, 512
 SH_SMALL = (1, 2, 17, 64, 200, 512)
 SH_BIG = (513, 1500, 4096)
 SH_UNEVEN = ((200, 1, 0, 17, 2, 512, 64, 3), (1500, 2, 0, 513, 4096, 1, 64, 700))
+#: --case shared: the shared expert's weight format by net (``--shared-fmt mxfp4``: MiniMax M3's other checkpoint) and,
+#: by format, (weight scale block, x / activation quant group, E2M1)
+SH_NET_FMT = dict(m3="mxfp8", v4flash="v41", v4pro="pro")
+SH_FMTS = dict(
+    mxfp8=(1, 32, False),
+    v41=(32, 32, False),
+    pro=(128, 128, False),
+    mxfp4=(1, 32, True),
+)
+#: --case shared: calls of only ``-1`` ids (the output is the shared expert alone) on both paths, at the big path's
+#: BF16-row limits against :class:`SharedExpert`; their x has the first 32 values of every 128 times 2^SH_WIDE (W1 is 0
+#: there), so the other 96 sink into E4M3's subnormals where the quant group is 128 and not where it is 32
+SH_ONLY = (1, 64, 512, 513, 1500)
+SH_WIDE = 16
 #: ``--case shared2`` (K3's shared expert, a second output): its (hidden, inter); the calls of a decode instance (m_max
 #: 512) and, with ``--m-max`` above it, those of the big path, 6000 tokens and the last uneven call as two passes
 SHARED2 = (7168, 6144)
@@ -237,6 +253,37 @@ def mx_fp8_w(w: torch.Tensor):
     q = (g / torch.exp2(e)).to(torch.float8_e4m3fn)
     deq = (q.float() * torch.exp2(e)).view(R, K)
     return q.view(R, K), (e + 127).to(torch.uint8).view(R, K // 32), deq
+
+
+def fp8_blocks(w: torch.Tensor, b: int):
+    """``[R, K]`` -> (E4M3 ``[R, K]``, E8M0 ``[R // b, K // b]`` as uint8, dequantised fp32): one scale a ``b x b``
+    block (DeepSeek V4's checkpoints), 2^ceil(log2(amax / 448))."""
+    R, K = w.shape
+    g = w.float().view(R // b, b, K // b, b)
+    amax = g.abs().amax((1, 3), keepdim=True).clamp_min(2.0**-100)
+    e = torch.ceil(torch.log2(amax / 448.0))
+    q = (g / torch.exp2(e)).to(torch.float8_e4m3fn)
+    deq = (q.float() * torch.exp2(e)).view(R, K)
+    return q.view(R, K), (e + 127).to(torch.uint8).view(R // b, K // b), deq
+
+
+def sh_quant(x: torch.Tensor, group: int, fp4: bool) -> torch.Tensor:
+    """fp32 ``[..., K]`` through the shared expert's x / activation quant, dequantised: E4M3 in groups of ``group``
+    (2^ceil(log2(amax / 448)), as :func:`mx_fp8`), or AITER's per_1x32 FP4 quant (``fp4``: 2^ceil(log2(amax / 6)),
+    E2M1 to nearest, ties to even)."""
+    if not fp4 and group == 32:
+        return mx_fp8(x)
+    shape = x.shape
+    g = x.reshape(-1, shape[-1] // group, group)
+    amax = g.abs().amax(-1, keepdim=True).clamp_min(2.0**-100)
+    if not fp4:
+        s = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
+        return ((g / s).to(torch.float8_e4m3fn).float() * s).reshape(shape)
+    s = torch.exp2(torch.ceil(torch.log2(amax * (1.0 / 6.0))))
+    v = g / s
+    a = v.abs().clamp(max=6.0)
+    step = torch.where(a < 2, 0.5, torch.where(a < 4, 1.0, 2.0))
+    return (torch.round(a / step) * step * torch.sign(v) * s).reshape(shape)
 
 
 def merge_marks(ids, epr, own):
@@ -405,25 +452,43 @@ class Model:
 
 
 class SharedExpert:
-    """The layer's shared expert (``--case shared``), the same on every rank: random fp32 weights through MXFP8 1x32
-    (``packed`` for the op); a call is the framework's dense path in torch."""
+    """The layer's shared expert (``--case shared``), the same on every rank: random fp32 weights in ``fmt``
+    (:data:`SH_FMTS`: MXFP8 1x32, FP8 with 32x32 or 128x128 block scales, MXFP4; ``packed`` for the op); a call is the
+    framework's dense path in torch."""
 
-    def __init__(self, seed=0):
+    def __init__(self, seed=0, fmt="mxfp8"):
         H, si = NET["hidden"], NET["inter"]
+        self.block, self.group, self.fp4 = SH_FMTS[fmt]
         g = torch.Generator(device="cuda").manual_seed(seed + 77)
         w1 = torch.randn((2 * si, H), device="cuda", generator=g) * H**-0.25
         w2 = torch.randn((H, si), device="cuda", generator=g) * si**-0.25
-        (q1, s1, self.d1), (q2, s2, self.d2) = mx_fp8_w(w1), mx_fp8_w(w2)
+        # the columns SH_ONLY's wide x values meet
+        w1.view(2 * si, H // 128, 128)[:, :, :32] = 0.0
+        if self.fp4:
+            (q1, s1, self.d1), (q2, s2, self.d2) = mx_fp4(w1), mx_fp4(w2)
+        elif self.block > 1:
+            (q1, s1, self.d1), (q2, s2, self.d2) = (
+                fp8_blocks(w, self.block) for w in (w1, w2)
+            )
+        else:
+            (q1, s1, self.d1), (q2, s2, self.d2) = mx_fp8_w(w1), mx_fp8_w(w2)
         self.packed = preshuffle_shared_weights(q1, s1, q2, s2)
 
     def __call__(self, x):
-        """bf16 ``[T, hidden]``: MXFP8 1x32 ``x``, GEMM1 in fp32 -> bf16 gate / up, swigluoai -> bf16 -> MXFP8 1x32,
-        GEMM2 in fp32 -> bf16."""
+        """bf16 ``[T, hidden]``: ``x`` through the format's quant, GEMM1 in fp32 -> bf16 gate / up, the activation
+        (swigluoai, or AITER's clamped SiLU-mul with the clamped gate in BF16) -> bf16 -> the quant, GEMM2 in fp32 ->
+        bf16."""
         si, lim = NET["inter"], NET["swiglu_limit"]
-        h = (mx_fp8(x.float()) @ self.d1.T).bfloat16().float()
+        h = (sh_quant(x.float(), self.group, self.fp4) @ self.d1.T).bfloat16().float()
         gate, up = h[:, :si].clamp(max=lim), h[:, si:].clamp(-lim, lim)
-        a = gate * torch.sigmoid(NET["swiglu_alpha"] * gate) * (up + 1.0)
-        return (mx_fp8(a.bfloat16().float()) @ self.d2.T).bfloat16()
+        if NET["act"] == "swigluoai":
+            a = gate * torch.sigmoid(NET["swiglu_alpha"] * gate) * (up + 1.0)
+        else:
+            gate = gate.bfloat16().float()
+            a = gate * torch.sigmoid(gate) * up
+        return (
+            sh_quant(a.bfloat16().float(), self.group, self.fp4) @ self.d2.T
+        ).bfloat16()
 
 
 class SharedExpert2:
@@ -1292,18 +1357,18 @@ def case_mixed_graph(op, model, world, warm):
     return {"ok": ok, "checks": checks}
 
 
-def _sh_how(op, tokens, small, dense_given):
+def _sh_how(op, tokens, small, dense_given, fp4=False):
     """What a rank's ``tokens`` rows ran: ``dense`` (``shared_dense``; the op's rule: ``dense_rows`` on the small path,
-    a dense GEMM1 K split other than 1 on the big one), ``fused``, or ``-`` (no rows).
+    a dense GEMM1 K split other than 1 on the big one; MXFP4 weights always fuse), ``fused``, or ``-`` (no rows).
     """
     from mori.ops.mega_moe._vendor.small.shared_expert import shared_split
 
     if not tokens:
         return "-"
     if small:
-        dense = op._small.dense_rows(tokens)
+        dense = op._small.dense_rows(tokens, fp4)
     else:
-        ks = shared_split(tokens, op.hidden, op.shared_inter, op._sh_key)
+        ks = 1 if fp4 else shared_split(tokens, op.hidden, op.shared_inter, op._sh_key)
         dense = ks not in (None, 1)
     return "dense" if dense_given and dense else "fused"
 
@@ -1334,7 +1399,7 @@ def case_shared(op, model, world, sh):
     for j, (o, (x, _, _), (t, sd)) in enumerate(zip(outs, ins, plan)):
         small = _is_small(op, max(t))
         r = _verify(op, model, o, t, 1300 + j, max_tokens=max(t), shared=sh(x))
-        how = _sh_how(op, t[rank], small, sd)
+        how = _sh_how(op, t[rank], small, sd, sh.fp4)
         checks.append([t[rank], max(t), "small" if small else "big", sd, how, *r[1:]])
         ok &= r[0]
     # the graph: counts the calls above built, run once more before the capture
@@ -1367,10 +1432,21 @@ def case_shared(op, model, world, sh):
             small = _is_small(op, max(t))
             r = _verify(op, model, out, t, salt + step, max_tokens=max(t), shared=sh(x))
             path = "small" if small else "big"
-            how = _sh_how(op, t[rank], small, True)
+            how = _sh_how(op, t[rank], small, True, sh.fp4)
             checks.append([f"graph/{path}/{salt + step}", t[rank], how, *r[1:]])
             ok &= r[0]
     del g
+    # only -1 ids: the output is the shared expert's rows alone, at the big path's BF16-row limits
+    for j, t in enumerate(SH_ONLY):
+        x, ids, wts = model.inputs(rank, t, 1500 + j)
+        x.view(t, -1, 128)[:, :, :32] *= 2.0**SH_WIDE
+        ids.fill_(-1)
+        o = op(x, wts, ids, max_tokens=t)
+        torch.cuda.synchronize()
+        r = check(o, sh(x).float(), B16_ROW_TOL, l2=B16_L2_TOL)
+        path = "small" if _is_small(op, t) else "big"
+        checks.append([f"only/{path}", t, *r[1:]])
+        ok &= r[0]
     return {"ok": ok, "checks": checks, "aiter_table": _sh_table(op)}
 
 
@@ -1639,6 +1715,12 @@ def main():
         default=512,
         help="shared2: 512 (the small path) or 8192 (both paths, a small cap of 512)",
     )
+    p.add_argument(
+        "--shared-fmt",
+        choices=("mxfp4",),
+        default=None,
+        help="shared: MiniMax M3's MXFP4 shared weights (default: the net's, SH_NET_FMT)",
+    )
     args = p.parse_args()
     if args.case == "shared" and args.comb_rows == "fp8":
         p.error("--case shared checks BF16 rows (merged FP8 rows move the routed sum)")
@@ -1717,7 +1799,8 @@ def main():
             rows = args.comb_rows or "bf16"
             results.extend(case_merged(comm, model, world, rows).items())
             return _report(results, rank, world)
-        sh = SharedExpert(args.seed) if args.case == "shared" else None
+        fmt = args.shared_fmt or SH_NET_FMT.get(args.net)
+        sh = SharedExpert(args.seed, fmt) if args.case == "shared" else None
         w = model.packed if sh is None else model.packed._replace(shared=sh.packed)
         if args.case == "shared2":
             w = model.packed._replace(shared=SharedExpert2().packed)
