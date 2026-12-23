@@ -24,7 +24,7 @@ Before reviewing, fetch the PR context by running these commands:
 - `gh pr diff $ARGUMENTS` — full diff
 - `gh pr view $ARGUMENTS --comments 2>/dev/null || echo "(no comments yet)"` — existing review comments
 
-MORI has no `AGENTS.md`. Its contracts are written next to the code they govern — comments such as "Append-only", "Keep in sync with", and "must", and `static_assert`s on sizes and field counts — so read the code around every changed hunk, not only the hunk. If the PR touches an area that has a skill in `.claude/skills/`, read that skill too: `cco-sdma-api` (the `ccoSdma` device API) and `known-issues` (environment problems that look like MORI bugs; do not attribute those to the PR).
+Read the code around each changed hunk, including nearby contract comments and `static_assert` checks. Consult the matching skill in `.claude/skills/` when one covers the change. For example, use `cco-sdma-api` for the `ccoSdma` device API and the tests in section 7 for UMBP changes. Check `known-issues` before attributing an environment problem to the PR.
 
 ## Your Task
 
@@ -119,15 +119,23 @@ The checklist below lists what to look at, not what to demand. An item becomes a
 
 ### 7. UMBP
 
-- Use the [storage](../../../tests/cpp/umbp/distributed/test_ssd_backend.cpp)
-  and [transfer](../../../tests/cpp/umbp/distributed/test_transfer_engine.cpp)
-  tests to identify missing failure paths. Trace leases through concurrent
-  migration and eviction. Can a retry lose the last copy or leave space occupied?
-- Check [configuration handoff](../../../tests/cpp/umbp/test_standalone_server_env.cpp)
-  for changes that affect other media or deployment modes. Check whether
-  operators can distinguish backend and engine instances in metrics.
+- Check [storage](../../../tests/cpp/umbp/distributed/test_ssd_backend.cpp)
+  failure paths. Staging pressure returns `kBusy` for a present key. Reserve
+  `kMissing` for absent keys. Address buffers by `(backend_id, buffer_index)`.
+- Trace leases through migration and eviction. Keep backend I/O outside
+  `operation_mutex_` and staging locks. Can a retry lose the last copy or
+  leave space occupied?
+- When [transfer engines](../../../tests/cpp/umbp/distributed/test_transfer_engine.cpp)
+  overlap, check registration order, size thresholds and fallback in the composite plan.
+- Both `UMBPConfig()` and `FromEnvironment()` load environment settings. Check
+  Python overrides in `src/pybind/pybind_umbp.cpp` and trace the
+  [configuration handoff](../../../tests/cpp/umbp/test_standalone_server_env.cpp)
+  through `ExportServerEnv` and the server's parser.
+- Bundle heartbeat events from all backends under one monotonic sequence
+  number. Keep metric names generic and distinguish instances with labels.
 - Check mixed-version proto defaults, field numbers, reserved fields and
-  capability negotiation. Test persisted SSD changes against old records.
+  capability negotiation. Bump `kRecordVersion` for SSD record layout changes
+  and test against old records.
 
 ### 8. Python Bindings, Packaging, and Build
 - A new shared library needs `install(TARGETS ...)` in `CMakeLists.txt`, an entry in the `setup.py` copy list, and an entry in `mori_package_data`. Non-`.py` package files (tuning JSON, `.bc`, YAML) need `package_data` entries.
@@ -152,8 +160,9 @@ Downstream projects are existing callers, so a break here is reachable even if n
 - Environment variable names (`MORI_*`, `MORI_IO_*`, `MORI_EP_*`, `UMBP_*`) are documented, and users and CI set them. A rename keeps accepting the old name; a changed default is a behavior change the PR description should state.
 
 ### 11. Testing and CI Coverage
-- A new test must run somewhere. `tests/python/io/` and `tests/python/umbp/` are collected as directories (`ci.yml`); every other Python test file is named explicitly in a step of `ci.yml`, `ci_cco.yml`, or `nightly.yml`, so a new file elsewhere runs nowhere until a step names it.
-- C++ tests: `tests/cpp/CMakeLists.txt` registers each executable explicitly, and CI builds and runs named targets. `tests/cpp/cco` globs `test_*.cpp`, but the SDMA tests CI executes are a hard-coded list in `ci_cco.yml`. The `umbp-unit-test` job runs all tests registered with `add_test` under `tests/cpp/umbp/`. JIT v2 tests must match `^jit_` (`ci_cco.yml`).
+- Verify that CI collects each new test. The [UMBP job](../../../.github/workflows/ci.yml) runs pytest on `tests/python/umbp/` and CTest from `build/tests/cpp/umbp/`. Check `add_test` registration under `tests/cpp/umbp/` regardless of the test name.
+- For other Python tests, check the directory or file selected in `ci.yml`, `ci_cco.yml` or `nightly.yml`. The IO job collects `tests/python/io/` as a directory.
+- For other C++ tests, check the build targets in `tests/cpp/CMakeLists.txt` and the commands CI runs. `tests/cpp/cco` globs `test_*.cpp`, but `ci_cco.yml` names the SDMA tests explicitly and selects JIT v2 tests with `^jit_`.
 - Hardware coverage: per-PR CI runs MI355X with AINIC (ionic, gfx950) and MI300X with ConnectX-7 (mlx5, gfx942). There is no bnxt runner, internode tests run only in the two-node jobs, and EP v2, FlyDSL, and CCO tests run per PR only in `ci_cco.yml`. When the main change sits on a path no CI job exercises, one finding asking how it was validated is appropriate.
 - Corner cases that deserve a test when the PR adds code for them: serial wraparound, block counts that are not a multiple of the chunk count, EP sizes spanning nodes, `BUILD_CCO_SDMA=OFF`, more than two HIP graph replays, and decoding a message from an older peer.
 
