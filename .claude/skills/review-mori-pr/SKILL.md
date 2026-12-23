@@ -24,7 +24,7 @@ Before reviewing, fetch the PR context by running these commands:
 - `gh pr diff $ARGUMENTS` — full diff
 - `gh pr view $ARGUMENTS --comments 2>/dev/null || echo "(no comments yet)"` — existing review comments
 
-Read the code around each changed hunk, including nearby contract comments and `static_assert` checks. Consult the matching skill in `.claude/skills/` when one covers the change. For example, use `cco-sdma-api` for the `ccoSdma` device API and the relevant guide in section 7 for UMBP extensions. Check `known-issues` before attributing an environment problem to the PR.
+Read the code around each changed hunk, including nearby contract comments and `static_assert` checks. Consult the matching skill in `.claude/skills/` when one covers the change. For example, use `cco-sdma-api` for the `ccoSdma` device API and the tests in section 7 for UMBP changes. Check `known-issues` before attributing an environment problem to the PR.
 
 ## Your Task
 
@@ -118,17 +118,24 @@ The checklist below lists what to look at, not what to demand. An item becomes a
 - VMM windows (`src/cco/cco_init.cpp`): the granularity query and `hipMemCreate` use the same allocation type; `hipMemAllocationTypeUncached` stays behind its `HIP_VERSION` guard; a failed probe clears the sticky `hipGetLastError()`; ranks are LSA-major contiguous with a uniform `lsaSize` (a fatal contract). Known ROCm 7.0–7.2.x VMM problems are described in `.claude/skills/known-issues/SKILL.md`.
 
 ### 7. UMBP
-- Protos in `src/umbp/distributed/proto/` stay mixed-version compatible: never renumber or reuse a field number (respect `reserved`), new fields and enum values default to the old behavior, and new behavior is gated on the `supports_*` capability flags in `RegisterClientResponse` (`umbp.proto`).
-- For storage changes, use [umbp-add-backend](../umbp-add-backend/SKILL.md). For transfer changes, use [umbp-add-transfer-engine](../umbp-add-transfer-engine/SKILL.md). When engines overlap, check registration order, size thresholds and fallback in the composite plan.
-- Heartbeat events from all backends go into one bundle under one monotonic sequence number, never one per medium, and `SnapshotOwnedKeysForFullSync()` drains the outbox in the same critical section (`src/umbp/include/umbp/distributed/peer/backend/medium_backend.h`).
-- A staged medium that cannot serve a key right now returns `ResolveOutcome::kBusy`, not `kMissing`: the client excludes a node that answered missing even though it holds the key.
-- Buffers are addressed by `(backend_id, buffer_index)`. Every backend numbers its buffers from 0, so an index alone reads the wrong memory on a node with several media.
-- Locking (`src/umbp/include/umbp/distributed/pool/peer_pool.h`): backend batch commit and resolve run with `operation_mutex_` released, protected by `migrating_keys_` / `draining_sources_`. No backend I/O runs under `operation_mutex_` or a staging-arena lock, and staging spans a reader still holds are not returned to the arena.
-- Eviction frees real bytes (the SSD log is append-only; capacity counts bytes on disk, including dead records) and never drops the only copy of a key because its demotion failed transiently.
-- The SSD record format (`src/umbp/include/umbp/local/tiers/segment/segment_format.h`: `kRecordMagic`, `kRecordVersion`, `kRecordAlign`, a 32-byte `RecordHeader`) is persisted on disk; a layout change bumps `kRecordVersion`.
-- `UMBPConfig()` and `FromEnvironment()` both load environment settings. For Python overrides, check the bindings in `src/pybind/pybind_umbp.cpp`. For auto-started servers, trace the value through `ExportServerEnv` and the server's configuration parser.
-- Metric names stay generic (`MORI_UMBP_METRIC_BACKEND_*` / `MORI_UMBP_METRIC_TRANSFER_*` in `component_metrics.h`); the medium or engine goes in a label.
-- Reuse, special cases and repeated facts: see kind 4 of the practicality rule and `UMBP_MECHANISM.md`.
+
+- Check [storage](../../../tests/cpp/umbp/distributed/test_ssd_backend.cpp)
+  failure paths. Staging pressure returns `kBusy` for a present key. Reserve
+  `kMissing` for absent keys. Address buffers by `(backend_id, buffer_index)`.
+- Trace leases through migration and eviction. Keep backend I/O outside
+  `operation_mutex_` and staging locks. Can a retry lose the last copy or
+  leave space occupied?
+- When [transfer engines](../../../tests/cpp/umbp/distributed/test_transfer_engine.cpp)
+  overlap, check registration order, size thresholds and fallback in the composite plan.
+- Both `UMBPConfig()` and `FromEnvironment()` load environment settings. Check
+  Python overrides in `src/pybind/pybind_umbp.cpp` and trace the
+  [configuration handoff](../../../tests/cpp/umbp/test_standalone_server_env.cpp)
+  through `ExportServerEnv` and the server's parser.
+- Bundle heartbeat events from all backends under one monotonic sequence
+  number. Keep metric names generic and distinguish instances with labels.
+- Check mixed-version proto defaults, field numbers, reserved fields and
+  capability negotiation. Bump `kRecordVersion` for SSD record layout changes
+  and test against old records.
 
 ### 8. Python Bindings, Packaging, and Build
 - A new shared library needs `install(TARGETS ...)` in `CMakeLists.txt`, an entry in the `setup.py` copy list, and an entry in `mori_package_data`. Non-`.py` package files (tuning JSON, `.bc`, YAML) need `package_data` entries.
