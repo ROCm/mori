@@ -102,9 +102,13 @@ workgroup 0 as the comm workgroup.
    a rank once, whatever the number of its experts there.
 2. Workgroup 0 puts each destination's run with SDMA, one wave per
    destination posting all its chunks at once: 16 chunks of 32 rows, then
-   256-row chunks. Each chunk is followed on the same queue by a 4-byte copy
-   of the running chunk count into the receiver's ready word, which the
-   receiver reads instead of a signal. The first 512 rows leave before GEMM1.
+   256-row chunks. On the same queue, a 4-byte copy of the running chunk count
+   into the receiver's ready word, which the receiver reads instead of a
+   signal, vouches for each chunk once 160 KB of the queue's copies are behind
+   the chunk (part of a copy can land after copies posted behind it): inside a
+   later chunk's copies, or behind a 160 KB pad copy at the run's end (the
+   run's last word). Exactly one 4-byte copy sits between two copies, never two
+   in a row. The first 512 rows leave before GEMM1.
 3. Each receiver lays out the landed rows expert-major from the counts the
    senders published. GEMM1 takes M tiles in the order their rows landed.
 4. When a workgroup has no GEMM1 tiles left, it starts GEMM2 items. An item

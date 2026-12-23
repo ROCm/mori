@@ -83,7 +83,10 @@ PREP_SLOTS = 10
 #: Bump when ``layout_phase`` / ``prepare_phase`` (or anything else a kernel calls through a
 #: module-level helper) changes: FlyDSL's cache key sees the kernel's own source and closure
 #: scalars, not the source of the helpers it calls, so this goes into the kernel names.
-PHASES_VER = 23
+PHASES_VER = 24
+#: a ready word vouches only for bytes with at least this many bytes of its queue's copies behind them: part of a copy can
+#: land after copies posted behind it (README, Numerics)
+READY_MARGIN = 160 << 10
 #: merged return rows: deferred rows a token's final row takes at most (the link table's rows a token)
 MRG_J_MAX = 3
 #: merged return rows: a layout cell's count holds its returned rows in the low bits, its deferred rows from this bit on: up
@@ -298,7 +301,7 @@ class Arena:
     @property
     def off_landed(self):
         """``landed[s]``: source ``s``'s running total of chunks landed here, its ready word (its copy engine
-        writes it behind each chunk)."""
+        writes it ``READY_MARGIN`` bytes of copies behind the chunk, ``put_chunks``)."""
         return self.off_nchunks + _align128(self.npes * 4)
 
     @property
@@ -312,8 +315,30 @@ class Arena:
         return self.off_sent + _align128(self.npes * 4)
 
     @property
-    def total_bytes(self):
+    def off_vbase(self):
+        """``vbase[d]``: the ready word's value before this call's first chunk for ``d`` (the word a copy is followed by
+        while no chunk word is due yet)."""
         return self.off_vals + _align128(self.npes * self.max_chunks * 4)
+
+    @property
+    def off_pad(self):
+        """``pad``: ``READY_MARGIN`` bytes every source's copy behind its run writes before the run's last ready
+        words; never read."""
+        return self.off_vbase + _align128(self.npes * 4)
+
+    @property
+    def total_bytes(self):
+        return self.off_pad + READY_MARGIN
+
+    @property
+    def margin_rows(self):
+        """Rows a ready word's margin takes: the fewest whole rows of ``READY_MARGIN`` bytes or more."""
+        return -(-READY_MARGIN // self.row_bytes)
+
+    @property
+    def margin_cuts(self):
+        """Earlier chunks whose ready word can go inside one chunk: the margin spans this many chunks at most."""
+        return -(-self.margin_rows // min(self.heads + (self.chunk_rows,)))
 
     def check(self):
         # The quant kernel addresses S through one 32-bit buffer-resource offset.
@@ -602,32 +627,107 @@ def peer_addr(w, wb, ws, hoist, p, off):
 
 @comm_ops.traced
 def put_chunks(sdma, win, peer, c0, c1, n, lane, *, rank, arena, cco, ring=True):
-    """Wave: put chunks ``[c0, c1)`` of my run for ``peer`` (``n`` rows in all) into the same place of
-    its ``R``, each followed by its ready word: a 4 B copy of ``vals[peer][c]`` into the peer's
-    ``landed[rank]``. Lane ``2i`` posts a chunk and lane ``2i + 1`` its word, 32 chunks to a
-    ``same_queue`` group. A copy does not make the engine drain as a signal does. Nor does it wait for every
-    write of the chunk ahead of it (README, the return's progress words): GEMM1 reads a tile's rows a few us after
-    their word, once the scheduler has published it. ``ring`` False: the packets only, ``commit`` rings the doorbell.
+    """Wave: put chunks ``[c0, c1)`` of my run for ``peer`` (``n`` rows in all) into the same place of its ``R``, and
+    the ready words due among them. Chunk ``k``'s ready word (a 4 B copy of ``vals[peer][k]`` into the peer's
+    ``landed[rank]``) vouches only for rows with ``READY_MARGIN`` bytes of the queue's copies behind them (part of a
+    copy can land after copies posted behind it): it goes right behind the first ``margin_rows`` rows past chunk ``k``,
+    so the chunk that holds that row is put as two copies with the word between them (behind the whole chunk where
+    fewer than ``margin_rows`` of its rows would follow the word); where the run ends sooner, behind a ``READY_MARGIN``
+    copy into the peer's ``pad`` that follows the run, as the run's last word (a running total, it covers every chunk;
+    earlier words due there are left out). Exactly one 4 B copy goes between two copies and none follows another (behind
+    a pad, two words in a row let the receiver read rows the second one counted before they had landed): a chunk whose
+    last piece is a copy ends with a copy of the latest word posted (``vbase[peer]`` while none is), which also ends
+    every doorbell with a 4 B copy. A chunk is ``L = 2 margin_cuts + 2`` lanes (its pieces, the words that go inside it, that
+    copy), ``G`` chunks a ``same_queue`` group; behind the run's last chunk, the pad and the last word. Words a later
+    call of this function puts (the rest behind the early chunks) go inside its chunks. ``ring`` False: the packets
+    only, ``commit`` rings the doorbell.
     """
     rb, cap = arena.row_bytes, arena.cap
-    for g in range(c0, c1, fx.Int32(32)):
+    H, KC = arena.margin_rows, arena.margin_cuts
+    L = 2 * KC + 2
+    G = (64 - 2) // L
+    n_ch = chunks_for_rows(n, arena)
+
+    def word_at(k):
+        """(the row behind which chunk ``k``'s word is due, the word's source offset) for ``k >= 0``."""
+        hi_k = chunk_rows_of(k, n, arena)[1]
+        return hi_k + fx.Int32(H), fx.Int64(arena.off_vals) + (
+            fx.Int64(peer) * fx.Int64(arena.max_chunks) + fx.Int64(k)
+        ) * fx.Int64(4)
+
+    for g in range(c0, c1, fx.Int32(G)):
         g = fx.Int32(g)
-        c = g + lane // fx.Int32(2)
-        if c < c1:
-            lo, hi = chunk_rows_of(c, n, arena)
-            word = lane % fx.Int32(2) == fx.Int32(1)
-            dst = word.select(
-                fx.Int64(arena.off_landed + rank * 4),
-                fx.Int64(arena.off_r + rank * cap * rb) + fx.Int64(lo) * fx.Int64(rb),
-            )
-            src = word.select(
-                fx.Int64(arena.off_vals)
-                + (fx.Int64(peer) * fx.Int64(arena.max_chunks) + fx.Int64(c))
-                * fx.Int64(4),
+        g_end = (g + fx.Int32(G) < c1).select(g + fx.Int32(G), c1)
+        c = g + lane // fx.Int32(L)
+        sl = lane % fx.Int32(L)
+        cc = (c < g_end).select(c, g)
+        lo, hi = chunk_rows_of(cc, n, arena)
+        # the pieces' bounds and the words that go inside chunk cc, earlier chunks first
+        b = lo
+        p_lo, p_hi, w_src = lo, hi, fx.Int64(0)
+        act = (lane < fx.Int32(G * L)) & (c < g_end)
+        oks, es = [], []
+        for j in range_constexpr(KC):
+            k = cc - fx.Int32(KC - j)
+            q, ws = word_at((k >= fx.Int32(0)).select(k, fx.Int32(0)))
+            ok = (k >= fx.Int32(0)) & (q > lo) & (q <= hi)
+            # a cut that would leave fewer than ``H`` rows of the chunk behind it goes to the chunk's end
+            q = (hi - q < fx.Int32(H)).select(hi, q)
+            e = ok.select((q > b).select(q, b), b)
+            oks.append(ok)
+            es.append(e)
+            # piece j (lane 2 j) ends at the cut; word j (lane 2 j + 1) behind it
+            mine_p = sl == fx.Int32(2 * j)
+            p_lo = mine_p.select(b, p_lo)
+            p_hi = mine_p.select(e, p_hi)
+            w_src = (sl == fx.Int32(2 * j + 1)).select(ws, w_src)
+            b = e
+        for j in range_constexpr(KC):
+            # one 4 B copy at a place: a word whose next cut is at the same row is left to that one (a running total)
+            keep = oks[j]
+            if const_expr(j + 1 < KC):
+                keep = keep & ~(oks[j + 1] & (es[j + 1] == es[j]))
+            act = act & ((sl != fx.Int32(2 * j + 1)) | keep)
+        last_p = sl == fx.Int32(2 * KC)
+        p_lo = last_p.select(b, p_lo)
+        # the chunk's last lane: the latest word posted by its end (vbase while none is)
+        d_src = fx.Int64(arena.off_vbase) + fx.Int64(peer) * fx.Int64(4)
+        for j in range_constexpr(KC + 1):
+            k = cc - fx.Int32(KC + 1 - j)
+            q, ws = word_at((k >= fx.Int32(0)).select(k, fx.Int32(0)))
+            d_src = ((k >= fx.Int32(0)) & (q <= hi)).select(ws, d_src)
+        is_dup = sl == fx.Int32(2 * KC + 1)
+        w_src = is_dup.select(d_src, w_src)
+        is_word = (sl % fx.Int32(2)) == fx.Int32(1)
+        # the closing copy only where the chunk's last piece is a copy (else its last word ends it)
+        act = act & (is_dup.select(b < hi, is_word | (p_hi > p_lo)))
+        # behind the run's last chunk: the pad, then its last word (a running total: it covers every chunk)
+        t = lane - fx.Int32(G * L)
+        tail = (g_end == n_ch) & (lane >= fx.Int32(G * L))
+        is_pad = tail & (t == fx.Int32(0))
+        _, wst = word_at(n_ch - fx.Int32(1))
+        t_word = tail & (t == fx.Int32(1))
+        word = (act & is_word) | t_word
+        dst = word.select(
+            fx.Int64(arena.off_landed + rank * 4),
+            is_pad.select(
+                fx.Int64(arena.off_pad),
+                fx.Int64(arena.off_r + rank * cap * rb) + fx.Int64(p_lo) * fx.Int64(rb),
+            ),
+        )
+        src = word.select(
+            t_word.select(wst, w_src),
+            is_pad.select(
+                fx.Int64(arena.off_s),
                 fx.Int64(arena.off_s)
-                + (fx.Int64(peer) * fx.Int64(cap) + fx.Int64(lo)) * fx.Int64(rb),
-            )
-            nby = word.select(fx.Int64(4), fx.Int64(hi - lo) * fx.Int64(rb))
+                + (fx.Int64(peer) * fx.Int64(cap) + fx.Int64(p_lo)) * fx.Int64(rb),
+            ),
+        )
+        nby = word.select(
+            fx.Int64(4),
+            is_pad.select(fx.Int64(READY_MARGIN), fx.Int64(p_hi - p_lo) * fx.Int64(rb)),
+        )
+        if act | t_word | is_pad:
             sdma.put(
                 peer,
                 win,
@@ -1661,6 +1761,8 @@ def make_prepare_phase(
                         base + c + fx.Int32(1))
                 if lane == fx.Int32(0):
                     comm_ops.store_i32_global_system_monotonic(sent_a, base + n_chunks)
+                    comm_ops.store_i32_global_system_monotonic(
+                        my_ + fx.Int64(arena.off_vbase) + fx.Int64(peer) * fx.Int64(4), base)
                 rocdl.s_waitcnt(vmcnt=0)
                 put_chunks(cco.DevComm(arg_dev_comm).sdma(), arg_win, peer, fx.Int32(0), early, n, lane,
                            rank=rank, arena=arena, cco=cco, ring=ring)

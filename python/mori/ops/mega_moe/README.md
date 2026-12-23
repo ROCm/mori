@@ -357,35 +357,41 @@ quantises them into a send buffer grouped by destination; a token goes to a
 rank once, whatever the number of its experts there. Then it tells the
 receivers which token goes to which expert. (2) Workgroup 0 puts each
 destination's run with SDMA, one wave per destination posting all its chunks
-at once: 16 chunks of 32 rows, then 256-row chunks, each followed on the same
-queue by a 4-byte copy of the running chunk count into the receiver's ready
-word (no signal atomic per chunk). The packets of the first 512 rows are
-written while the workers quantise, so those rows leave as soon as they are in
-memory. (3) Each receiver builds its expert-major tables from the counts the
-senders published, with no host round trip. (4) GEMM1 runs M tiles in the
-order their rows landed and publishes each GEMM2 row tile. (5) A workgroup
-with no GEMM1 tile left takes GEMM2 items, each waiting only for its own row
-tile; workgroup 0 puts the weighted rows back to the token owners as soon as
-their tiles have stored, in SDMA packets that all have one size (4 FP8 or 2
-BF16 rows), posted back to back with no signal between them (rows past the
-send buffer are stored by the CUs). With the shared expert on the big path, a
-workgroup with no GEMM2 item left takes the shared expert's tiles from per-XCD
-queues, its XCD's first. (6) After one grid barrier, the combine sums each
-token's rows (plus the shared row). With FP8 rows, and BF16 rows on the
-DeepSeek V4 and MiniMax M3 layouts, on most calls, it does not wait for the
-whole return: behind every 32 rows of a run the sender also puts, on each queue it uses, a
-4-byte copy of how many of the run's rows have landed (all but each queue's
-last 8 packets, with the call number's low bits on top) into the receiver's
-progress word, and each wave sums the tokens whose rows are all below their
-senders' words while the rest is still landing, until every completion packet
-is in. Each queue's completion packet follows 8 repeats of the queue's last
-packet, so once it is in, every row of that queue has landed and the tokens
-left are summed then; only a workgroup with a row the CUs stored (past the
-send buffer), a `-1` id or an inv entry not yet in waits for the senders'
-flags. A row merged into its token's final row never lands: the rank that
-merged it writes `INV_MERGED` into the token's slot at the owner. The other
-calls (with BF16 rows, all of Kimi K3 and of other shapes) wait for the flags
-and the completion packets.
+at once: 16 chunks of 32 rows, then 256-row chunks, and on the same queue a
+4-byte copy of the running chunk count into the receiver's ready word for each
+chunk (no signal atomic per chunk). A chunk's word goes behind at least 160 KB
+of the queue's copies past the chunk: right behind the first rows of the next
+copies that make 160 KB (the chunk that holds them is put as two copies with
+the word between them), or behind a 160 KB copy into a pad that follows the
+run where the run ends sooner, as the run's last word (a running count, it
+covers every chunk). Exactly one 4-byte copy sits between two copies, and none
+follows another: a chunk whose last piece is a copy ends with a copy of the
+latest word. The packets of the first 512 rows are written while the workers
+quantise, so those rows leave as soon as they are in memory. (3) Each receiver
+builds its expert-major tables from the counts the senders published, with no
+host round trip. (4) GEMM1 runs M tiles in the order their rows landed and
+publishes each GEMM2 row tile. (5) A workgroup with no GEMM1 tile left takes
+GEMM2 items, each waiting only for its own row tile; workgroup 0 puts the
+weighted rows back to the token owners as soon as their tiles have stored, in
+SDMA packets that all have one size (4 FP8 or 2 BF16 rows), posted back to
+back with no signal between them (rows past the send buffer are stored by the
+CUs). With the shared expert on the big path, a workgroup with no GEMM2 item
+left takes the shared expert's tiles from per-XCD queues, its XCD's first. (6)
+After one grid barrier, the combine sums each token's rows (plus the shared
+row). With FP8 rows, and BF16 rows on the DeepSeek V4 and MiniMax M3 layouts,
+on most calls, it does not wait for the whole return: behind every 32 rows of
+a run the sender also puts, on each queue it uses, a 4-byte copy of how many
+of the run's rows have landed (all but each queue's last 8 packets, with the
+call number's low bits on top) into the receiver's progress word, and each
+wave sums the tokens whose rows are all below their senders' words while the
+rest is still landing, until every completion packet is in. Each queue's
+completion packet follows 8 repeats of the queue's last packet, so once it is
+in, every row of that queue has landed and the tokens left are summed then;
+only a workgroup with a row the CUs stored (past the send buffer), a `-1` id
+or an inv entry not yet in waits for the senders' flags. A row merged into its
+token's final row never lands: the rank that merged it writes `INV_MERGED`
+into the token's slot at the owner. The other calls (with BF16 rows, all of
+Kimi K3 and of other shapes) wait for the flags and the completion packets.
 
 Tile sizes, GEMM2 items, the layout and the combine are chosen per call from
 this rank's token count and `max_tokens`; each choice is a separate build, and
@@ -397,9 +403,15 @@ return), each with its own device communicator.
 Why these choices (measured on MI355X):
 
 - A signal atomic behind an SDMA copy costs the copy engine about 6 us; a 4-byte
-  copy costs nothing at 16 rows or more a chunk. So dispatch chunks end with a
-  ready word, and the first ones are small so that GEMM1 starts early. GEMM1
-  reads a tile's rows a few us after their word.
+  copy costs nothing at 16 rows or more a chunk. So dispatch chunks have a
+  ready word, and the first ones are small so that GEMM1 starts early.
+- A copy that has landed says nothing certain about the last writes of the
+  copies just ahead of it on its queue. So a dispatch ready word counts only
+  the chunks with 160 KB of the queue's copies behind them (the return's
+  margin: 8 packets of about 20 KB): a word goes inside the copies of a later
+  chunk, or behind a pad at the run's end. Two 4-byte copies are never in a
+  row: with a pad followed by two words, the receiver read rows the second word
+  counted before they had landed.
 - An expert's rows fill whole 128-row GEMM1 tiles and one partly filled tail.
   A tail runs only 32, 64 or 96 rows of MFMAs, and where many experts have at
   most 16 rows too many, those rows run inside the tile before them (V4.1
