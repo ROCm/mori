@@ -33,9 +33,12 @@ from .eplb_straggler import (
     StragglerMetrics,
 )
 from .route_state import (
+    LPLB_ALGO_DECODE,
+    LPLB_ALGO_OFF,
+    LPLB_ALGO_PREFILL,
     ROUTE_LUT_SLOTS,
     ROUTE_STATE_HDR,
-    hash_route_slot,
+    LplbPolicy,
     compile_fast_eplb_kernel,
     compile_fast_eplb_route_kernel,
     compile_route_state_update,
@@ -45,9 +48,13 @@ from .route_state import (
     fast_eplb_resolve_id,
     fast_eplb_route,
     fast_eplb_step,
+    fast_eplb_update_device,
+    get_lplb_policy,
+    hash_route_slot,
     make_route_state,
     route_state_ema,
     route_state_lut,
+    set_lplb_policy,
     update_route_state_placement,
 )
 from .telemetry import (
@@ -71,6 +78,10 @@ __all__ = [
     "CallTelemetry",
     "DetectorConfig",
     "GpuStragglerRecorder",
+    "LPLB_ALGO_DECODE",
+    "LPLB_ALGO_OFF",
+    "LPLB_ALGO_PREFILL",
+    "LplbPolicy",
     "ROUTE_LUT_SLOTS",
     "ROUTE_STATE_HDR",
     "SchedulerStragglerInput",
@@ -93,11 +104,14 @@ __all__ = [
     "fast_eplb_resolve_id",
     "fast_eplb_route",
     "fast_eplb_step",
+    "fast_eplb_update_device",
+    "get_lplb_policy",
     "hash_route_slot",
     "make_route_state",
     "preshuffle_weights",
     "route_state_ema",
     "route_state_lut",
+    "set_lplb_policy",
     "update_route_state_placement",
 ]
 

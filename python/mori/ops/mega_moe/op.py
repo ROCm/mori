@@ -52,7 +52,13 @@ from . import lever2 as _lever2
 from ._vendor.tensor_shim import _run_compiled
 from .dispatch import Arena, Stage1SdmaPrepare, sched_lds_words
 from .stage2 import CDONE_STRIDE, MIN_SBM, WAVE, ArenaLayout, _align, build_combine
-from .route_state import ROUTE_LUT_SLOTS, ROUTE_STATE_HDR, make_route_state as _make_route_state
+from .route_state import (
+    ROUTE_LUT_SLOTS,
+    ROUTE_STATE_HDR,
+    LplbPolicy,
+    make_route_state as _make_route_state,
+    set_lplb_policy as _set_lplb_policy,
+)
 from .telemetry import (
     DEFAULT_TEL_RING,
     AsyncTelemetryReporter,
@@ -548,16 +554,27 @@ class MegaMoeOp:
 
     # --- the call -----------------------------------------------------------------------------
 
-    def make_route_state(self, log2phy: torch.Tensor, replica_count: torch.Tensor) -> torch.Tensor:
-        """Create a static per-layer ``route_state`` buffer for in-kernel multi-step hotspot balancing."""
+    def make_route_state(
+        self,
+        log2phy: torch.Tensor,
+        replica_count: torch.Tensor,
+        *,
+        policy: LplbPolicy | None = None,
+        **policy_kwargs,
+    ) -> torch.Tensor:
+        """Create a static per-layer ``route_state`` buffer with embedded runtime LPLB policy."""
         return _make_route_state(
-            log2phy.to(self.device), replica_count.to(self.device), world_size=self.world_size
+            log2phy.to(self.device),
+            replica_count.to(self.device),
+            world_size=self.world_size,
+            policy=policy,
+            **policy_kwargs,
         )
 
     def __call__(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, *,
                  expert_weights: MegaMoeWeights | None = None, out: torch.Tensor | None = None,
                  route_state: torch.Tensor | None = None,
-                 route_mode: str = "prefill",
+                 route_mode: str | None = None,
                  stream: torch.cuda.Stream | None = None) -> torch.Tensor:
         """``x`` bf16 ``[T, hidden]``, ``topk_weights`` fp32 ``[T, topk]`` and ``topk_ids`` int32
         ``[T, topk]`` (global expert ids; ``-1`` = no expert: the slot adds nothing, a token of only
@@ -611,20 +628,19 @@ class MegaMoeOp:
             fx.Stream(st.cuda_stream),
         )
         if route_state is not None:
-            rmode = ("decode" if tokens <= 128 else "prefill") if route_mode == "auto" else route_mode
-            sbm_cur = self._sort_block_m(tokens)
-            rk = (rmode, sbm_cur)
-            ru = self._route_update.get(rk)
+            if route_mode is not None:
+                rmode = ("decode" if tokens <= 128 else "prefill") if route_mode == "auto" else route_mode
+                _set_lplb_policy(route_state, algo=rmode, sbm=self._sort_block_m(tokens))
+            ru = self._route_update.get("runtime")
             if ru is None:
                 ru = _dispatch.compile_route_state_update(
                     npes=self.world_size,
                     epr=self.epr,
                     phys_cnt_stride=self.prep.arena.phys_cnt_stride,
                     num_slots=ROUTE_LUT_SLOTS,
-                    mode=rmode,
-                    sbm=sbm_cur,
+                    mode="runtime",
                 )
-                self._route_update[rk] = ru
+                self._route_update["runtime"] = ru
             _run_compiled(
                 ru,
                 fx.Int64(route_state.data_ptr()),

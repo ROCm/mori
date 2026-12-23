@@ -729,7 +729,7 @@ def test_decode_strategy_consolidation_regime_reset_and_cold_spread():
     EMA reset, active-expert equalization, and cold-expert anti-collision spreading."""
     from mori.ops.mega_moe.route_state import fast_eplb_lds_ints
 
-    assert fast_eplb_lds_ints(npes=8, epr=48, e_log=256, max_rep=4) == 8 + 3 + 384 + 256 * 11
+    assert fast_eplb_lds_ints(npes=8, epr=48, e_log=256, max_rep=4, max_multi=32) == 8 + 3 + 384 + 256 * 3 + 32 * (4 + 2 * 4)
 
     # Simulate exact Decode solver logic matching _emit_fast_eplb_solve:
     # 4 ranks, 128 logical experts, 64 single-rep + 64 2-rep across (0,2) and (1,3), sbm=64.
@@ -783,3 +783,52 @@ def test_decode_strategy_consolidation_regime_reset_and_cold_spread():
     r1_cold = sum(1 for e in range(32, 48) if k0[e] == 16)
     r3_cold = sum(1 for e in range(32, 48) if k0[e] == 0)
     assert r1_cold == 8 and r3_cold == 8
+
+
+def test_lplb_policy_roundtrip_and_validation():
+    """Verify LplbPolicy runtime header encoding, hot-update via set_lplb_policy,
+    and preservation across update_route_state_placement."""
+    import pytest
+
+    from mori.ops.mega_moe.route_state import (
+        ROUTE_STATE_HDR,
+        LplbPolicy,
+        get_lplb_policy,
+        make_route_state,
+        set_lplb_policy,
+        update_route_state_placement,
+    )
+
+    e_log, max_rep = 16, 4
+    l2p = torch.full((e_log, max_rep), -1, dtype=torch.int32)
+    rc = torch.ones(e_log, dtype=torch.int32)
+    for e in range(e_log):
+        l2p[e, 0] = e
+    l2p[0, 1], l2p[0, 2], rc[0] = 16, 17, 3
+
+    st = make_route_state(
+        l2p, rc, world_size=4,
+        policy=LplbPolicy(algo="decode", update_every=8, cd_rounds=2, ema_shift=1, sbm=128, regime_reset=False),
+    )
+    assert int(st[2].item()) == ROUTE_STATE_HDR == 16
+    assert get_lplb_policy(st) == LplbPolicy(
+        algo="decode", update_every=8, cd_rounds=2, ema_shift=1, sbm=128, regime_reset=False
+    )
+
+    # Partial hot-update keeps untouched fields intact.
+    set_lplb_policy(st, algo="prefill", update_every=1, reset_step_cnt=True)
+    assert get_lplb_policy(st) == LplbPolicy(
+        algo="prefill", update_every=1, cd_rounds=2, ema_shift=1, sbm=128, regime_reset=False
+    )
+    assert int(st[7].item()) == 0
+
+    # Full policy replacement + placement refresh preserves policy.
+    new_pol = LplbPolicy(algo="off", update_every=4, cd_rounds=0, ema_shift=0, sbm=64, regime_reset=True)
+    set_lplb_policy(st, new_pol)
+    update_route_state_placement(st, l2p, rc)
+    assert get_lplb_policy(st) == new_pol
+
+    with pytest.raises(ValueError):
+        set_lplb_policy(st, update_every=3)
+    with pytest.raises(ValueError):
+        set_lplb_policy(st, algo="unknown")
