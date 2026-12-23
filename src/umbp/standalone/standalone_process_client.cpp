@@ -186,6 +186,10 @@ class ScopedBootstrapLock {
 
 }  // namespace
 
+void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
+  detail::ExportServerEnv(config, address);
+}
+
 class StandaloneProcessClient::MemoryExporter {
  public:
   virtual ~MemoryExporter() = default;
@@ -341,7 +345,7 @@ void StandaloneProcessClient::MaybeAutoStart() {
   }
   if (pid == 0) {
     setsid();
-    detail::ExportServerEnv(config_, address_);
+    ExportServerEnv(config_, address_);
     execlp(bin.c_str(), "umbp_standalone_server", address_.c_str(), static_cast<char*>(nullptr));
     fprintf(stderr, "[UMBP ERROR] execlp('%s') failed: %s\n", bin.c_str(), std::strerror(errno));
     _exit(127);

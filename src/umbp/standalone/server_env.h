@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cstdlib>
+#include <optional>
 #include <string>
 
 #include "umbp/common/config.h"
@@ -42,6 +43,15 @@ inline void SetEnv(const char* name, bool value) { setenv(name, value ? "1" : "0
 
 inline void SetEnv(const char* name, double value) {
   setenv(name, std::to_string(value).c_str(), 1);
+}
+
+// Clear inherited overrides so the server uses the selected layout's defaults.
+inline void SetEnv(const char* name, const std::optional<double>& value) {
+  if (value) {
+    SetEnv(name, *value);
+  } else {
+    unsetenv(name);
+  }
 }
 
 inline void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
@@ -74,6 +84,10 @@ inline void ExportServerEnv(const UMBPConfig& config, const std::string& address
   setenv("UMBP_SSD_DURABILITY",
          config.ssd.durability.mode == UMBPDurabilityMode::Relaxed ? "relaxed" : "strict", 1);
   SetEnv("UMBP_SSD_BACKEND", config.ssd.ssd_backend);
+  setenv("UMBP_SSD_LAYOUT",
+         config.ssd.layout_mode == UMBPSsdLayoutMode::OffsetAllocator ? "offset_allocator"
+                                                                      : "segmented_log",
+         1);
   SetEnv("UMBP_SSD_HIGH_WM", config.ssd.high_watermark);
   SetEnv("UMBP_SSD_LOW_WM", config.ssd.low_watermark);
   SetEnv("UMBP_SPDK_BDEV", config.ssd.spdk_bdev_name);

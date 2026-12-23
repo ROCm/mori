@@ -2200,13 +2200,20 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   if (capacity.total_bytes == 0) return 0;
   const double total = static_cast<double>(capacity.total_bytes);
   const uint64_t used = UsedBytes(capacity);
-  if (static_cast<double>(used) < watermarks.high * total) return 0;
   const auto low_bytes = static_cast<uint64_t>(watermarks.low * total);
-  if (used <= low_bytes) return 0;
+  // A backend that needs a free range for a refused write gets one pass, also
+  // under its watermarks (see TierCapacity::contiguous_need_bytes).
+  const bool need = capacity.contiguous_need_bytes != 0;
+  if (!need && (static_cast<double>(used) < watermarks.high * total || used <= low_bytes)) {
+    return 0;
+  }
 
   // Stop once offers cover the starting overage (usage can lag deletes) or
-  // usage reaches the low watermark.  Queued demotions count as covered.
-  const uint64_t budget = used - low_bytes;
+  // usage reaches the low watermark.  Queued demotions count as covered.  A
+  // pass for a need gets the band from full to the low watermark.  It stops
+  // when the need clears and usage is at the low watermark.
+  const uint64_t budget =
+      need ? capacity.total_bytes - std::min(low_bytes, capacity.total_bytes) : used - low_bytes;
   const TierType tier = backend->Tier();
   // Under weighted rules the keys whose demotion is queued are not offered
   // again (PoolRules::ApplyWeights): their bytes are covered from the start.
@@ -2238,12 +2245,19 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
     std::lock_guard<std::mutex> lock(local_evict_mutex_);
     return stop_local_evict_;
   };
-  const auto drained = [&] { return UsedBytes(backend->Capacity()) <= low_bytes; };
+  const auto drained = [&] {
+    const TierCapacity now = backend->Capacity();
+    return UsedBytes(now) <= low_bytes && now.contiguous_need_bytes == 0;
+  };
   // Read leaving bytes first. A move that finishes between samples can make
   // this batch conservative.
   const auto room_now = [&]() -> uint64_t {
     const uint64_t spoken_for = low_bytes + rules_.LeavingBytes(backend_id);
-    const uint64_t in_use = UsedBytes(backend->Capacity());
+    const TierCapacity now = backend->Capacity();
+    // Usage can be under the low watermark while a refused write needs a free
+    // range.  Then only the budget limits the batch.
+    if (now.contiguous_need_bytes != 0) return budget;
+    const uint64_t in_use = UsedBytes(now);
     return in_use > spoken_for ? in_use - spoken_for : 0;
   };
   bool nothing_left = false;  // the medium has nothing more for this pass to take

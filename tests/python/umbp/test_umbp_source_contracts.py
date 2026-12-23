@@ -30,7 +30,7 @@ def test_file_ssd_settings_reach_the_child():
     config = (ROOT / "src/umbp/include/umbp/common/config.h").read_text()
     exporter = (ROOT / "src/umbp/standalone/server_env.h").read_text()
     keys = r'"(UMBP_SSD_[A-Z0-9_]+)"'
-    loaded = set(re.findall(r"getenv_\w+\(\s*" + keys, config))
+    loaded = set(re.findall(r"(?:getenv_\w+|std::getenv)\(\s*" + keys, config))
     exported = set(re.findall(r"(?:setenv|SetEnv)\(\s*" + keys, exporter))
     assert loaded
     assert loaded == exported

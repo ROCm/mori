@@ -46,6 +46,7 @@ void RoundTrip(const UMBPConfig& parent, const char* durability) {
   Check(actual.storage_dir == expected.storage_dir, "storage_dir");
   Check(actual.capacity_bytes == expected.capacity_bytes, "capacity_bytes");
   Check(actual.ssd_backend == expected.ssd_backend, "ssd_backend");
+  Check(actual.layout_mode == expected.layout_mode, "layout_mode");
   Check(actual.high_watermark == expected.high_watermark, "high_watermark");
   Check(actual.low_watermark == expected.low_watermark, "low_watermark");
   Check(actual.segment_size_bytes == expected.segment_size_bytes, "segment_size_bytes");
@@ -72,6 +73,7 @@ int main() {
   ssd.storage_dir = "/ssd/a,/ssd/b";
   ssd.capacity_bytes = 128ULL << 30;
   ssd.segment_size_bytes = 8ULL << 30;
+  ssd.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
   ssd.high_watermark = 0.85;
   ssd.low_watermark = 0.65;
   ssd.shard_io_threads = 3;
