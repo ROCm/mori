@@ -540,9 +540,16 @@ pytest tests/python/cco/test_mega_moe_shared.py         # 8 and 4 GPUs; needs Tr
   accumulate K ascending; elsewhere bit for bit with the same chain on
   AITER's K-ascending FP4 kernel, and within 1e-3 of the values and 2^-5 of
   a row's largest value against ATOM's.
-- `mm_soak.py` (needs aiter and Triton) drives a routed and a shared-expert
-  MiniMax M3 instance as a serving framework does, with graphs, eager calls,
-  prefill and late ranks:
+- `mm_soak.py` (needs aiter and Triton) drives MiniMax M3 as a serving
+  framework does: by default one instance (`m_max` 16384, `small=512`,
+  `shared_inter=3072`) with `max_tokens=` and `shared_dense=` on every call,
+  in decode graphs, eager uneven calls and prefill (T 513-16384, eager and as
+  graphs between decode graphs), with empty and late ranks; every output
+  equals the routed-only instance plus the dense shared expert bit for bit
+  where both take the same path (`--comb-rows fp8`: the routed-only instance
+  takes the big path from `_SMALL_TO`'s limit, so its FP8 rows are checked
+  against the BF16 ones within the reference's tolerance up to 512 tokens;
+  `--modes` A, B: the routed-only and the fused decode instance alone):
   `torchrun --standalone --nproc_per_node 8 tests/python/cco/mm_soak.py`.
 
 Benchmark: `mega_moe_bench.py`, under torchrun on one node. `--arms
