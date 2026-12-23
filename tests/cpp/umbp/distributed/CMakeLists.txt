@@ -84,8 +84,6 @@ add_test(NAME umbp_master_client_rpc_latency
 
 # Client lookup phases through native DRAM and the existing local/RPC metrics publishers.
 umbp_add_grpc_binary(test_client_lookup_metrics test_client_lookup_metrics.cpp gtest_main)
-target_include_directories(
-  test_client_lookup_metrics PRIVATE ${PROJECT_SOURCE_DIR}/src/umbp/distributed)
 add_test(NAME umbp_client_lookup_metrics COMMAND test_client_lookup_metrics)
 
 # BatchRouteGet columnar response wire-format round-trip (node-table dedup,

@@ -43,6 +43,7 @@
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/master_client.h"
 #include "umbp/distributed/metrics/activity_summary.h"
+#include "umbp/distributed/metrics/client_lookup_metrics.h"
 #include "umbp/distributed/metrics/component_metrics.h"
 #include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/pool_platform.h"
@@ -315,11 +316,8 @@ class PoolClient {
   // labels as the master emits, so the same panels read either deployment.
   void PublishNodeStateGauges();
 
-  // Creates at zero every counter the data path writes directly (the
-  // per-traffic byte counters, ranged install failures), once, before any
-  // traffic.  Those are written on the event itself, so without this a series
-  // would be born holding its first event and rate()/increase() would never
-  // see it.
+  // Seed lookup and directly written event series before traffic on each Init,
+  // so rate()/increase() can include the first observation.
   void SeedEventCounters();
 
   // Holds the delta baselines for every component published above, keyed by
@@ -327,11 +325,14 @@ class PoolClient {
   // themselves live in the components.
   MetricPublisher metric_publisher_;
 
+  // Retained with the publisher's baselines across Shutdown/Init. Init seeds
+  // the destination at zero without re-publishing this object's past calls.
+  detail::LookupCounters lookup_stats_[2][2];  // exists/contains, total/local
+
   std::unique_ptr<MasterClient> master_client_;
 
-  // Owned internal lookup-metrics adapter, borrowing master_client_ or the
-  // caller's config_.metric_sink as its destination. Null without a destination.
-  // Destroyed after the publishing threads and before master_client_.
+  // Non-owning: master_client_ when present, otherwise config_.metric_sink.
+  // Cleared after the publishing threads stop and before master_client_ dies.
   MetricSink* metric_sink_ = nullptr;
 
   // Drives PublishComponentMetrics() when there is no MasterClient whose

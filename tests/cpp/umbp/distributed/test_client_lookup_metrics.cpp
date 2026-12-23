@@ -34,8 +34,8 @@
 #include <tuple>
 #include <vector>
 
-#include "metrics/client_lookup_metrics.h"
 #include "umbp.grpc.pb.h"
+#include "umbp/distributed/metrics/client_lookup_metrics.h"
 #include "umbp/distributed/pool_client.h"
 
 namespace mori::umbp {
@@ -69,12 +69,34 @@ class RecordingSink : public MetricSink {
     auto it = counters_.find({name, op, phase});
     return it == counters_.end() ? -1 : it->second;
   }
-  bool WaitCalls(const char* op, double count) {
+  bool WaitCalls(const char* op, double expected_total, double expected_local) {
     std::unique_lock<std::mutex> lock(mu_);
     return cv_.wait_for(lock, std::chrono::seconds(5), [&] {
-      auto it = counters_.find({MORI_UMBP_METRIC_CLIENT_LOOKUP_CALLS_TOTAL, op, "total"});
-      return it != counters_.end() && it->second >= count;
+      const auto total = counters_.find({MORI_UMBP_METRIC_CLIENT_LOOKUP_CALLS_TOTAL, op, "total"});
+      const auto local = counters_.find({MORI_UMBP_METRIC_CLIENT_LOOKUP_CALLS_TOTAL, op, "local"});
+      return total != counters_.end() && local != counters_.end() &&
+             total->second >= expected_total && local->second >= expected_local;
     });
+  }
+  bool WaitForZeroLookupMetrics() {
+    std::unique_lock<std::mutex> lock(mu_);
+    return cv_.wait_for(lock, std::chrono::seconds(5), [&] {
+      for (const char* name : {MORI_UMBP_METRIC_CLIENT_LOOKUP_CALLS_TOTAL,
+                               MORI_UMBP_METRIC_CLIENT_LOOKUP_SECONDS_TOTAL}) {
+        for (const char* op : {"exists", "contains"}) {
+          for (const char* phase : {"total", "local"}) {
+            const auto it = counters_.find({name, op, phase});
+            if (it == counters_.end() || it->second != 0) return false;
+          }
+        }
+      }
+      return true;
+    });
+  }
+  void Clear() {
+    std::lock_guard<std::mutex> lock(mu_);
+    counters_.clear();
+    writes_ = 0;
   }
   size_t Writes() const { return writes_; }  // Called after the publishing thread is joined.
 
@@ -124,31 +146,45 @@ void Seed(PoolClient& client) {
 
 TEST(ClientLookupCounters, FirstPublishDeltasSecondsAndFreshLifecycle) {
   RecordingSink sink;
+  const MetricPublisher::Sink destination{
+      [&sink](const char* name, const char* help, const MetricLabels& labels, double delta) {
+        sink.AddCounter(name, help, labels, delta);
+      },
+      {}};
   {
-    detail::ClientLookupMetrics metrics(sink);
-    metrics.Publish();
+    detail::LookupCounters counters[2][2];
+    MetricPublisher publisher;
+    const auto publish = [&] {
+      publisher.Publish("lookup", {}, detail::SampleLookupMetrics(counters), destination);
+    };
+    publish();
     ExpectCounts(sink, 0, 0, 0, 0);
     EXPECT_EQ(sink.Writes(), 8u);
-    auto& counters = metrics.For(true, false);
-    counters.calls.fetch_add(3);
-    counters.nanos.fetch_add(1250000000);
-    metrics.Publish();
+    for (const char* op : {"exists", "contains"}) {
+      for (const char* phase : {"total", "local"}) {
+        EXPECT_DOUBLE_EQ(sink.Value(MORI_UMBP_METRIC_CLIENT_LOOKUP_SECONDS_TOTAL, op, phase), 0);
+      }
+    }
+    counters[0][0].calls.fetch_add(3);
+    counters[0][0].nanos.fetch_add(1250000000);
+    publish();
     ExpectCounts(sink, 3, 0, 0, 0);
     EXPECT_DOUBLE_EQ(sink.Value(MORI_UMBP_METRIC_CLIENT_LOOKUP_SECONDS_TOTAL, "exists", "total"),
                      1.25);
     const auto writes = sink.Writes();
-    metrics.Publish();
+    publish();
     EXPECT_EQ(sink.Writes(), writes);
-    counters.calls.fetch_add(2);
-    counters.nanos.fetch_add(250000000);
-    metrics.Publish();
+    counters[0][0].calls.fetch_add(2);
+    counters[0][0].nanos.fetch_add(250000000);
+    publish();
     ExpectCounts(sink, 5, 0, 0, 0);
     EXPECT_DOUBLE_EQ(sink.Value(MORI_UMBP_METRIC_CLIENT_LOOKUP_SECONDS_TOTAL, "exists", "total"),
                      1.5);
   }
-  detail::ClientLookupMetrics fresh(sink);
-  fresh.For(true, false).calls.fetch_add(1);
-  fresh.Publish();
+  detail::LookupCounters fresh[2][2];
+  MetricPublisher publisher;
+  fresh[0][0].calls.fetch_add(1);
+  publisher.Publish("lookup", {}, detail::SampleLookupMetrics(fresh), destination);
   ExpectCounts(sink, 6, 0, 0, 0);
 }
 
@@ -187,6 +223,50 @@ TEST(ClientLookupMetrics, MasterlessResultsLabelsEmptyDuplicatesAndWrapper) {
   EXPECT_EQ(client.BatchContains({"miss"}), std::vector<bool>({false}));
   client.Shutdown();
   ExpectCounts(sink, 5, 5, 2, 2);
+}
+
+TEST(ClientLookupMetrics, ReinitSeedsFreshSinkAndPreservesBorrowedOwnership) {
+  class BorrowedSink : public RecordingSink {
+   public:
+    explicit BorrowedSink(bool& destroyed) : destroyed_(destroyed) {}
+    ~BorrowedSink() override { destroyed_ = true; }
+
+   private:
+    bool& destroyed_;
+  };
+  bool destroyed = false;
+  auto sink = std::make_unique<BorrowedSink>(destroyed);
+  {
+    PoolClient client(Config(sink.get()));
+    ASSERT_TRUE(client.Init());
+    EXPECT_FALSE(client.Exists("miss"));
+    EXPECT_FALSE(client.Exists("miss"));
+    client.Shutdown();
+    EXPECT_FALSE(destroyed);
+    if (destroyed) {
+      sink.release();  // Avoid deleting it twice if PoolClient incorrectly took ownership.
+      return;
+    }
+    ExpectCounts(*sink, 2, 2, 0, 0);
+
+    // Model a fresh metrics destination while reusing this PoolClient and its baselines.
+    sink->Clear();
+    ASSERT_TRUE(client.Init());
+    for (const char* name : {MORI_UMBP_METRIC_CLIENT_LOOKUP_CALLS_TOTAL,
+                             MORI_UMBP_METRIC_CLIENT_LOOKUP_SECONDS_TOTAL}) {
+      for (const char* op : {"exists", "contains"}) {
+        for (const char* phase : {"total", "local"}) {
+          EXPECT_DOUBLE_EQ(sink->Value(name, op, phase), 0);
+        }
+      }
+    }
+    EXPECT_FALSE(client.Exists("miss"));
+    client.Shutdown();
+    ExpectCounts(*sink, 1, 1, 0, 0);
+  }
+  EXPECT_FALSE(destroyed);
+  sink.reset();
+  EXPECT_TRUE(destroyed);
 }
 
 TEST(ClientLookupMetrics, MasterlessRouteFirstHasNoLocalSample) {
@@ -246,9 +326,9 @@ TEST(ClientLookupMetrics, PeriodicPublishingShipsOnlyNewCalls) {
   PoolClient client(Config(&sink));
   ASSERT_TRUE(client.Init());
   EXPECT_FALSE(client.Exists("miss"));
-  ASSERT_TRUE(sink.WaitCalls("exists", 1));
+  ASSERT_TRUE(sink.WaitCalls("exists", 1, 1));
   EXPECT_EQ(client.BatchContains({"miss"}), std::vector<bool>({false}));
-  ASSERT_TRUE(sink.WaitCalls("contains", 1));  // A later tick must not re-ship the exists call.
+  ASSERT_TRUE(sink.WaitCalls("contains", 1, 1));  // A later tick must not re-ship the exists call.
   ExpectCounts(sink, 1, 1, 1, 1);
   client.Shutdown();
   ExpectCounts(sink, 1, 1, 1, 1);
@@ -343,6 +423,40 @@ class LookupMaster : public ::umbp::UMBPMaster::Service {
  private:
   std::atomic<uint64_t> work_{0};
 };
+
+TEST(ClientLookupMetrics, MasterBackedReinitSeedsFreshDestinationWithoutHistory) {
+  LookupMaster service;
+  grpc::ServerBuilder builder;
+  int port = 0;
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+  builder.RegisterService(&service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  auto cfg = Config();
+  cfg.master_config.master_address = "127.0.0.1:" + std::to_string(port);
+  PoolClient client(cfg);
+  ASSERT_TRUE(client.Init());
+  EXPECT_FALSE(client.Exists("miss"));
+  EXPECT_FALSE(client.Exists("miss"));
+  client.Shutdown();
+  ExpectCounts(service.sink, 2, 2, 0, 0);
+
+  service.sink.Clear();
+  ASSERT_TRUE(client.Init());
+  ASSERT_TRUE(service.sink.WaitForZeroLookupMetrics());
+  for (const char* name :
+       {MORI_UMBP_METRIC_CLIENT_LOOKUP_CALLS_TOTAL, MORI_UMBP_METRIC_CLIENT_LOOKUP_SECONDS_TOTAL}) {
+    for (const char* op : {"exists", "contains"}) {
+      for (const char* phase : {"total", "local"}) {
+        EXPECT_DOUBLE_EQ(service.sink.Value(name, op, phase), 0);
+      }
+    }
+  }
+  EXPECT_FALSE(client.Exists("miss"));
+  client.Shutdown();
+  ExpectCounts(service.sink, 1, 1, 0, 0);
+  server->Shutdown();
+}
 
 class ClientLookupRpcTest : public ::testing::TestWithParam<std::tuple<bool, bool, int>> {};
 TEST_P(ClientLookupRpcTest, LocalAndRpcPhasesPreservePartialResults) {

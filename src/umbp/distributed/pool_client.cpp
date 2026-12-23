@@ -44,7 +44,6 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "metrics/client_lookup_metrics.h"
 #include "mori/application/utils/cpu_affinity.hpp"
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_copy.h"
@@ -1100,12 +1099,10 @@ bool PoolClient::Init() {
   // supplied a local Prometheus sink (the standalone server does).  Deliberately
   // not both: the same series arriving at a master AND at a locally scraped
   // endpoint would be double-counted by any Prometheus that scrapes the pair.
-  MetricSink* destination =
-      master_client_ ? static_cast<MetricSink*>(master_client_.get()) : config_.metric_sink;
-  if (destination != nullptr) {
-    metric_sink_ = new detail::ClientLookupMetrics(*destination);
-    // Seed all bounded lookup series before traffic and before either publishing thread starts.
-    static_cast<detail::ClientLookupMetrics*>(metric_sink_)->Publish();
+  if (master_client_) {
+    metric_sink_ = master_client_.get();
+  } else {
+    metric_sink_ = config_.metric_sink;
   }
   SeedEventCounters();
 
@@ -1305,9 +1302,7 @@ void PoolClient::Shutdown() {
   peer_directory_ = nullptr;
   transfer_engine_.reset();
 
-  // Both publishing threads and the peer service have stopped. The adapter
-  // borrows its destination, so destroy it before the MasterClient it may use.
-  delete metric_sink_;
+  // Drop the borrowed sink before the MasterClient it may point at is destroyed.
   metric_sink_ = nullptr;
   master_client_.reset();
 }
@@ -5772,10 +5767,10 @@ std::vector<bool> PoolClient::BatchContains(const std::vector<std::string>& keys
 std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys, bool lease) {
   if (!initialized_ || keys.empty()) return std::vector<bool>(keys.size(), false);
 
-  auto* metrics = static_cast<detail::ClientLookupMetrics*>(metric_sink_);
+  auto& counters = lookup_stats_[lease ? 0 : 1];
   // One logical batch, including classification, optional RPC and result merging.
   // Exists delegates here through BatchExists and must not add another timer.
-  detail::ScopedLookupTimer total_timer(metrics ? &metrics->For(lease, false) : nullptr);
+  detail::ScopedLookupTimer total_timer(metric_sink_ ? &counters[0] : nullptr);
 
   // Local-first: this node's own backends answer conclusively for the keys they
   // hold, so a batch that is entirely local needs no master round trip at all.
@@ -5792,7 +5787,7 @@ std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys,
     if (default_pool_ != nullptr) {
       const auto local = [&] {
         // Only the pool call: do not charge result merging or RPC work to local.
-        detail::ScopedLookupTimer local_timer(metrics ? &metrics->For(lease, true) : nullptr);
+        detail::ScopedLookupTimer local_timer(metric_sink_ ? &counters[1] : nullptr);
         return lease && LookupsLease() ? default_pool_->Lookup(keys)
                                        : default_pool_->BatchContains(keys);
       }();
@@ -6129,8 +6124,6 @@ bool PoolClient::EnsurePeerServiceConnection(PeerConnection& peer) {
 void PoolClient::PublishComponentMetrics() {
   if (metric_sink_ == nullptr) return;
 
-  static_cast<detail::ClientLookupMetrics*>(metric_sink_)->Publish();
-
   MetricPublisher::Sink sink{
       [this](const char* name, const char* help, const MetricLabels& labels, double delta) {
         CountMetric(name, help, labels, delta);
@@ -6138,6 +6131,8 @@ void PoolClient::PublishComponentMetrics() {
       [this](const char* name, const char* help, const MetricLabels& labels, double value) {
         metric_sink_->SetGauge(name, help, labels, value);
       }};
+
+  metric_publisher_.Publish("lookup", {}, detail::SampleLookupMetrics(lookup_stats_), sink);
 
   // Storage backends.  tier= and backend= come from the component's own
   // identity, so this loop never names a medium and a fourth one needs no edit
@@ -6308,6 +6303,12 @@ void PoolClient::PublishNodeStateGauges() {
 
 void PoolClient::SeedEventCounters() {
   if (metric_sink_ == nullptr) return;
+  // Seed every destination, including a newly created MasterClient on re-Init.
+  // Keep cumulative lookup counters and their existing delta baselines together;
+  // publishing their old values here would count the previous lifecycle twice.
+  for (const auto& sample : detail::SampleLookupMetrics(lookup_stats_)) {
+    CountMetric(sample.name, sample.help, sample.labels, 0.0);
+  }
   for (const char* traffic : {"local", "remote"}) {
     const MetricSink::Labels labels = {{"traffic", traffic}};
     CountMetric(MORI_UMBP_METRIC_CLIENT_OUTBOUND_PUT_BYTES_TOTAL,
