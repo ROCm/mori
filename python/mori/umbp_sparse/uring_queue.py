@@ -40,6 +40,149 @@ def _library(path):
     return lib
 
 
+def async_enabled():
+    mode = os.environ.get("MORI_UMBP_SSD_PREFETCH", "1")
+    if mode not in ("0", "1"):
+        raise ValueError("MORI_UMBP_SSD_PREFETCH must be 0 or 1")
+    return mode == "1"
+
+
+def _private_file(directory, size):
+    file = tempfile.TemporaryFile(dir=directory, buffering=0)
+    try:
+        fd = file.fileno()
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_DIRECT)
+        if not (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_DIRECT):
+            raise OSError("direct I/O unavailable")
+        os.posix_fallocate(fd, 0, size)
+        return file
+    except BaseException:
+        file.close()
+        raise
+
+
+def _prefetch_library(path):
+    lib = C.CDLL(path)
+    ptr, num = C.c_void_p, C.c_int
+    lib.mori_prefetch_abi.restype = num
+    if lib.mori_prefetch_abi() != 1:
+        raise RuntimeError("incompatible MoRI prefetch library")
+    lib.mori_prefetch_create.argtypes = [num] * 5 + [ptr] * 2
+    lib.mori_prefetch_create.restype = ptr
+    for method, args in (
+        (lib.mori_prefetch_prepare, [ptr, ptr, num, ptr]),
+        (lib.mori_prefetch_post, [ptr, ptr, num, num, ptr, ptr, ptr, ptr]),
+        (lib.mori_prefetch_join, [ptr, ptr, num, num, ptr]),
+        (lib.mori_prefetch_routed, [ptr]),
+    ):
+        method.argtypes = args
+        method.restype = num
+    lib.mori_prefetch_destroy.argtypes = [ptr]
+    lib.mori_prefetch_destroy.restype = None
+    return lib
+
+
+class _Flight:
+    """One descriptor, one pinned stage and disjoint device indices per flight."""
+
+    def __init__(self, device, limit, index):
+        self.index, self.device = index, device
+        self.counts = torch.zeros(2, dtype=torch.int32, device=device)
+        self.planned = torch.empty(limit // 4, device=device, dtype=torch.int32)
+        self.reads, self.writes, self.dest = torch.empty(
+            (3, limit), device=device, dtype=torch.int32
+        ).unbind()
+        raw = torch.empty(4096 * limit + 4095, dtype=torch.uint8, pin_memory=True)
+        self.data = raw.narrow(0, -raw.data_ptr() % 4096, 4096 * limit)
+        self.addr = device_pointer(self.data)
+        self.grid = (min(512, limit),)
+
+    def _launch(self, method, *args):
+        stream = torch.cuda.current_stream(self.device).cuda_stream
+        if not self.ctx or method(self.ctx, stream, self.index, *args):
+            raise OSError("SSD prefetch kernel launch failed")
+
+    def submit(self, row, source, error):
+        # Check ownership before overwriting pinned bytes, even after a timeout.
+        self._launch(self.lib.mori_prefetch_prepare, error.data_ptr())
+        _move[self.grid](
+            self.writes,
+            self.counts[1:],
+            self.addr,
+            source,
+            source.stride(0) // 4,
+            error,
+            True,
+        )
+        self._launch(
+            self.lib.mori_prefetch_post,
+            row,
+            self.counts.data_ptr(),
+            self.reads.data_ptr(),
+            self.writes.data_ptr(),
+            error.data_ptr(),
+        )
+
+    def acquire(self, row, out, error):
+        self._launch(self.lib.mori_prefetch_join, row, error.data_ptr())
+        _move[self.grid](self.dest, self.counts, self.addr, out, 0, error, False)
+
+
+class PrefetchQueue:
+    """One private worker file, two graph flights and eight rolling QD64 rings."""
+
+    def __init__(self, device, pages, rank, layers, limit):
+        directory = os.environ.get("MORI_UMBP_SSD_DIR", "")
+        path = os.environ.get("MORI_UMBP_URING_LIBRARY", "")
+        if not os.path.isabs(directory) or not os.path.isabs(path):
+            raise ValueError(
+                "set absolute MORI_UMBP_SSD_DIR and MORI_UMBP_URING_LIBRARY"
+            )
+        policy = os.environ.get("MORI_UMBP_URING_ROUTE", "auto")
+        routes = {"auto": 0, "raid0": 1, "round_robin": 2}
+        if policy not in routes:
+            raise ValueError("unknown io_uring routing policy")
+        self.device = device
+        self.lib = _prefetch_library(path)
+        self.flights = [_Flight(device, limit, i) for i in range(2)]
+        self.file = _private_file(directory, pages * len(layers) * 16384)
+        self.ctx = None
+        try:
+            self.ctx = self.lib.mori_prefetch_create(
+                self.file.fileno(),
+                4 * pages,
+                len(layers),
+                limit,
+                routes[policy],
+                *(flight.data.data_ptr() for flight in self.flights),
+            )
+            if not self.ctx:
+                raise OSError("cannot provision 8 io_uring rings, staging or routing")
+            self.routed = bool(self.lib.mori_prefetch_routed(self.ctx))
+            for flight in self.flights:
+                flight.lib, flight.ctx = self.lib, self.ctx
+            import logging
+
+            logging.getLogger(__name__).info(
+                "SSD rank %d uses two flights, 8 x QD64, routing=%s",
+                rank,
+                "raid0" if self.routed else "round_robin",
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.ctx:
+            torch.cuda.synchronize(self.device)
+            self.lib.mori_prefetch_destroy(self.ctx)
+            self.ctx = None
+            for flight in self.flights:
+                flight.ctx = None
+        self.file.close()
+
+
 class FileQueue:
     def __init__(self, device, pages, rank, layers, limit):
         from mori.jit.hip_driver import _get_hip_lib
@@ -64,14 +207,9 @@ class FileQueue:
         raw = torch.empty(4096 * limit + 4095, dtype=torch.uint8, pin_memory=True)
         self.data = raw.narrow(0, -raw.data_ptr() % 4096, 4096 * limit)
         self.addr = device_pointer(self.data)
-        self.file = tempfile.TemporaryFile(dir=directory, buffering=0)
+        self.file = _private_file(directory, pages * len(layers) * 16384)
         try:
             fd = self.file.fileno()
-            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-            fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_DIRECT)
-            if not (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_DIRECT):
-                raise OSError("direct I/O unavailable")
-            os.posix_fallocate(fd, 0, pages * len(layers) * 16384)
             self.ctx = self.lib.mori_uring_create(
                 fd,
                 pages * 4,

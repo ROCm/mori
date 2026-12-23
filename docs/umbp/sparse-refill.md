@@ -38,29 +38,63 @@ layer 48. Other layers retain their default DRAM constructors.
   tiles. Commit only after validated completion. Discard the entire step on
   a device fault. Never reset versions in place across worker lifetimes.
 * Pair `issue(out, pairs, count, fault, versions)` with `finish(ticket)`.
-  Keep buffers alive through graph destruction. SSD layers share one ordered
-  stream and scratch per worker and driver. The caller's stream joins before
-  its existing ready marker. This preserves EP ordering. DRAM never creates
-  this stream. Drain and destroy graphs before closing the arena.
+  Keep buffers alive through graph destruction. On the prefetch path,
+  reserve the capture stream in the worker guard. Fork after exact IDs and
+  call `WorkerHistory.after_ep(next_index, main)` after the preceding EP,
+  before the next front projection. Retire each ticket once, before tail
+  copies and attention. The RC6-B S20 adapter installs those hooks. Standalone
+  ordered callers can defer the join to `finish`. Never overlap graph replays.
+  Drain and destroy graphs before closing the arena.
 
 ## Linux io_uring
 
-Build the host node with the target system's liburing development files.
-Set both paths in the decode worker before startup.
+Rebuild the shared library for the target ROCm GPU with HIP and liburing
+development headers. The original host-only library lacks the prefetch ABI.
+Set both paths in each decode worker before startup.
 
 ```sh
-c++ -O3 -std=c++17 -fPIC -shared examples/umbp/uring_refill.cpp -luring -o libmori_uring.so
+c++ -O3 -std=c++17 -fPIC -c examples/umbp/uring_refill.cpp -o uring_refill.o
+hipcc -O3 -std=c++17 -fPIC -shared -pthread examples/umbp/uring_prefetch.hip \
+  uring_refill.o -luring -o libmori_uring.so
 export MORI_UMBP_URING_LIBRARY="$PWD/libmori_uring.so"
 export MORI_UMBP_SSD_DIR=/path/to/private/ssd-directory
 export MORI_UMBP_BACKEND=ssd MORI_UMBP_SSD_BACKEND=io_uring
+export MORI_UMBP_SSD_PREFETCH=1 MORI_UMBP_URING_ROUTE=auto
 ```
 
-The worker preallocates one private temporary file per rank on the selected
-filesystem. Reserve `layers × source_pages × 16384` bytes per rank plus pinned
-staging for at most `max_requests × 16384` bytes and metadata. The host
-node submits batches of at most 64 blocks, checks every CQE and synchronizes
-write completion before reads. This is a correctness path. The eight-lane
-benchmark and its timings do not apply to this queue.
+The default `MORI_UMBP_SSD_PREFETCH=1` enables two outstanding history
+tickets. Each has independent staging and a generation-tagged notification.
+The Indexer stream records the original done event without waiting for SSD.
+A history stream publishes the plan to the CPU. After the previous EP, the
+GPU checks completion and scatters into HBM. The consumer waits for only
+its own ready event. The EP guard, mutable tail and hot-slot policy stay in
+the worker. DRAM and MFlashKV do not use this pipeline.
+
+Each rank has one private preallocated O_DIRECT file, one dispatcher and
+seven peer threads. The dispatcher processes one published plan at a time
+across eight rings. Each ring has depth 64 and refills when at least 16
+entries are free. The dispatcher checks all write completions before
+starting reads. A plan snapshots page generations and rechecks them before
+sealing. Invalid descriptors and I/O faults poison the pool. Discard the
+output and restart the worker after a fault or timeout.
+Allow `layers × source_pages × 16384` file bytes, two pinned buffers of
+`max_requests × 16384` bytes each, descriptor and routing metadata, and
+2 MiB of registered io_uring buffers per rank. Provision CPU time and
+locked memory accordingly.
+
+* `auto` uses FIEMAP and the eight-member md RAID0 geometry if the full
+  private file maps to the first full-width zone. Otherwise it selects
+  round-robin assignment. Check the startup log for the selected policy.
+* `raid0` requires this mapping and fails startup if it cannot be verified.
+  `round_robin` skips discovery. Both issue only private-file I/O. Assigning
+  a ring per member does not rebalance file extents or guarantee equal load.
+* Set `MORI_UMBP_SSD_PREFETCH=0` for the original synchronous single-ring
+  host-node control. This switches scheduling and queue count together.
+
+The immutable 16-layer benchmark does not measure the cost of live
+publication. Validate with the same trace, a DRAM repeat, per-rank physical
+read/write checks and separate clock instrumentation before comparing
+timings.
 
 ## MFlashKV
 

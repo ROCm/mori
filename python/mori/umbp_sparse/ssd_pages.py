@@ -34,6 +34,7 @@ def _plan(
     slots,
     limit,
     MASKED: tl.constexpr,
+    planned=None,
 ):
     i = tl.program_id(0)
     n = tl.load(size)
@@ -64,6 +65,8 @@ def _plan(
     if (generation <= 0) | (old > generation) | ((tl.load(flags + p) & 1) != 0):
         tl.atomic_or(fault, 8)
         return
+    if planned is not None:
+        tl.store(planned + i, generation)
     # The planner deduplicates physical pages. Publish the full sealed page
     # once per generation, even if today's selection only needs a single tile.
     if generation != old:
@@ -78,15 +81,21 @@ def _plan(
 
 
 @triton.jit
-def _commit(pairs, size, versions, sealed, first, fault):
+def _commit(pairs, size, versions, sealed, first, fault, planned=None):
     i = tl.program_id(0)
     if (i < tl.load(size)) & (tl.load(fault) == 0):
         page = tl.load(pairs + 2 * i)
-        tl.store(sealed + page - first, tl.load(versions + page))
+        generation = tl.load(versions + page)
+        if planned is not None:
+            # A recycled page cannot adopt bytes from an earlier transfer.
+            if tl.load(planned + i) != generation:
+                tl.atomic_or(fault, 8)
+                return
+        tl.store(sealed + page - first, generation)
 
 
 class WorkerStorage:
-    """Bounded scratch shared by layers on one ordered SSD stream, never by DRAM."""
+    """Rank-private SSD storage with bounded scratch and explicit retirement."""
 
     def __init__(self, name, rank, layers, limit):
         if (
@@ -102,19 +111,27 @@ class WorkerStorage:
         self.name, self.rank, self.layers, self.limit = name, rank, layers, limit
         self.bound = set()
         self.retiring = False
-        self.queue = None
+        self.queue = self.pipeline = self.dest = self.stream = None
 
     def _open(self, source):
         self.device, self.pages = source.device, len(source)
         span = 4 * self.pages * len(self.layers)
         if span >= 2**31:
             raise ValueError("SSD range exceeds signed tile addressing")
-        self.stream = torch.cuda.Stream(device=self.device)
-        self.dest = torch.empty(4 * self.limit, device=self.device, dtype=torch.int32)
         args = self.device, self.pages, self.rank, self.layers, 4 * self.limit
         if self.name == "io_uring":
-            from .uring_queue import FileQueue
+            from .uring_queue import FileQueue, async_enabled
 
+            if async_enabled():
+                from .history_pipe import HistoryPipeline
+                from .uring_queue import PrefetchQueue
+
+                self.pipeline = HistoryPipeline(torch.cuda, self.device)
+                self.queue = PrefetchQueue(*args)
+                return
+        self.stream = torch.cuda.Stream(device=self.device)
+        self.dest = torch.empty(4 * self.limit, device=self.device, dtype=torch.int32)
+        if self.name == "io_uring":
             self.queue = FileQueue(*args)
         elif self.name == "mflashkv":
             from .direct_queue import DirectQueue
@@ -149,7 +166,7 @@ class WorkerStorage:
         self.retiring = True
         if len(self.bound) == 1:
             self.queue.close()
-            self.queue = self.dest = self.stream = None
+            self.queue = self.dest = self.stream = self.pipeline = None
         self.bound.remove(layer)
 
 
@@ -218,47 +235,81 @@ class SSDPages(MappedPages):
         ):
             raise ValueError("invalid SSD plan or missing page lifetime information")
         self.flags = self.mask4 = None
-        q = w.queue
+
+        def plan(q, dest, planned=None):
+            _invalidate[(triton.cdiv(pages, 256),)](flags, self.sealed, first, pages)
+            q.counts.zero_()
+            _plan[(len(pairs),)](
+                pairs,
+                size,
+                pairs if masks is None else masks,
+                flags,
+                versions,
+                self.sealed,
+                q.counts,
+                q.reads,
+                q.writes,
+                dest,
+                error,
+                first,
+                pages,
+                len(out),
+                len(pairs),
+                masks is not None,
+                planned,
+            )
+
+        def commit(planned=None):
+            _commit[(len(pairs),)](
+                pairs, size, versions, self.sealed, first, error, planned
+            )
+
+        def publish(slot):
+            flight = w.queue.flights[slot]
+            plan(flight, flight.dest, flight.planned)
+            flight.submit(self.row, self.source, error)
+
+            def resolve():
+                flight.acquire(self.row, out, error)
+                commit(flight.planned)
+
+            return resolve
+
         with torch.cuda.device(w.device):
+            if w.pipeline is not None:
+                self.pending = w.pipeline.post(self.row, publish)
+                return self.pending
             producer = torch.cuda.current_stream(w.device)
             distinct = w.stream.cuda_stream != producer.cuda_stream
             if distinct:
                 w.stream.wait_stream(producer)
             with torch.cuda.stream(w.stream):
-                _invalidate[(triton.cdiv(pages, 256),)](
-                    flags, self.sealed, first, pages
-                )
-                q.counts.zero_()
-                _plan[(len(pairs),)](
-                    pairs,
-                    size,
-                    pairs if masks is None else masks,
-                    flags,
-                    versions,
-                    self.sealed,
-                    q.counts,
-                    q.reads,
-                    q.writes,
-                    w.dest,
-                    error,
-                    first,
-                    pages,
-                    len(out),
-                    len(pairs),
-                    masks is not None,
-                )
-                q.transfer(self.row * pages * 4, self.source, w.dest, out, error)
-                _commit[(len(pairs),)](pairs, size, versions, self.sealed, first, error)
-            # Keep the original producer completion point and EP entry protection.
+                plan(w.queue, w.dest)
+                w.queue.transfer(self.row * pages * 4, self.source, w.dest, out, error)
+                commit()
             if distinct:
                 producer.wait_stream(w.stream)
         self.pending = object()
         return self.pending
 
+    def finish(self, ticket):
+        if ticket is None or ticket is not self.pending:
+            raise RuntimeError("foreign or stale ticket")
+        if self.worker.pipeline is not None:
+            with torch.cuda.device(self.worker.device):
+                self.worker.pipeline.before_consume(self.row, ticket)
+        super().finish(ticket)
+
     def close(self):
         if self.source is not None:
             if self.pending is not None:
-                raise RuntimeError("finish before releasing pages")
+                pipeline = self.worker.pipeline
+                if pipeline is None or not pipeline.failed:
+                    raise RuntimeError("finish before releasing pages")
+                # An aborted capture cannot join a partially recorded ticket.
+                # The arena is already drained. Never publish its generation.
+                pipeline.pending.pop(self.row, None)
+                self.pending = None
             self.worker.release(self.row)
             super().close()
             self.bindings = self.sealed = self.flags = self.mask4 = None
