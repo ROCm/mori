@@ -35,6 +35,8 @@ gate and up of an output value are in one workgroup) over all of K. Tiles by row
 - :class:`RingTile`: the rows stream through an LDS ring of ``st`` stages of ``kc`` values each. ``mw`` x ``nw`` waves
   share a ring and a barrier a stage, each with its part of the tile; ``kw`` such groups split K, their fp32 partials
   summed through LDS. With one wave a group there is no barrier in the K loop (few rows: the weights are the cost).
+  ``ks`` workgroups of one XCD split K before that: their fp32 partials meet in a scratch buffer, each adds and stores
+  its share of the tile. Fewer rows loaded a workgroup where the tiles do not fill the CUs.
 - :class:`QuadTile`: ``gemm_ar``'s 8-wave BF16 tile, its steady K steps rolled two at a time.
 
 One workgroup loads 45 - 55 GB/s whatever its tile: few rows want many narrow tiles, many rows large square ones, and
@@ -66,19 +68,27 @@ from ._vendor import comm_ops
 from ._vendor.act import situ_mul
 from ._vendor.kernels_common import set_slp_vectorize_once_used
 from ._vendor.mxfp4_gemm_common import global_typed_ptr, lds_typed_ptr, lds_vec_load
-from ._vendor.tensor_shim import _run_compiled, buf_copy_store, ptr_buf_tensor
+from ._vendor.tensor_shim import (
+    _run_compiled,
+    buf_copy_load,
+    buf_copy_store,
+    ptr_buf_tensor,
+)
 from .gemm2 import opaque_i32
 from .lever2 import WT_CM
 
 #: in the kernel names: bump when this module or a helper it calls changes
-VER = 12
+VER = 14
 #: situv2's (beta, linear beta)
 SITU = (4.0, 25.0)
 XCDS, CUS = 8, 256
+#: bytes of the split tiles' counts ahead of their fp32 sums
+PART_HEAD = 4096
 
 
 class RingTile(NamedTuple):
-    """bm rows x bn weight rows; kc K values a stage, st stages; mw x nw waves a ring, kw rings that split K."""
+    """bm rows x bn weight rows; kc K values a stage, st stages; mw x nw waves a ring, kw rings that split K; ``ks``
+    workgroups that split K before that."""
 
     bm: int
     bn: int
@@ -87,6 +97,7 @@ class RingTile(NamedTuple):
     mw: int
     nw: int
     kw: int
+    ks: int = 1
 
 
 class QuadTile(NamedTuple):
@@ -101,7 +112,8 @@ G1_TILES = (
     (32, RingTile(32, 64, 128, 3, 2, 2, 1)),
     (64, RingTile(64, 64, 64, 4, 2, 2, 1)),
     (128, RingTile(64, 96, 128, 3, 4, 1, 1)),
-    (256, RingTile(128, 96, 64, 5, 4, 1, 1)),
+    (256, RingTile(128, 192, 64, 4, 2, 2, 1, 2)),
+    (384, RingTile(192, 192, 64, 3, 4, 2, 1, 2)),
     (1536, RingTile(128, 192, 64, 4, 2, 2, 1)),
     (1 << 30, QuadTile(256, 256)),
 )
@@ -116,6 +128,20 @@ G2_TILES = (
     (1024, QuadTile(128, 128)),
     (1 << 30, QuadTile(256, 256)),
 )
+
+
+def _tag(t) -> str:
+    """A tile in the kernel names (``ks`` 1 left out)."""
+    return "x".join(map(str, t[:7] if len(t) == 8 and t[7] == 1 else t))
+
+
+def part_bytes(top: int, N: int, act: bool, t) -> int:
+    """Bytes of a split tile's scratch for ``top`` rows: a count a tile, then its parts' fp32 sums."""
+    if getattr(t, "ks", 1) == 1:
+        return 0
+    units = units_of(top, N, act, t)
+    assert units // t.ks * 4 <= PART_HEAD
+    return PART_HEAD + units * t.bm * t.bn * 4
 
 
 def tile_of(tiles, rows: int):
@@ -140,9 +166,15 @@ def _act4(g, u):
     return Vec.from_elements([_situ(g[i], u[i]) for i in range(4)], fx.Float32)
 
 
-def _unit(bid, nu):
+def _unit(bid, nu, ks=1):
     """(row block, column unit) of workgroup ``bid``: row blocks in order; an XCD (``bid % 8``) keeps one run of column
-    units over all of them, so its L2 holds the weights the row blocks share."""
+    units over all of them, so its L2 holds the weights the row blocks share. ``ks`` > 1: (.., .., K part), a tile's parts
+    in a row on one XCD."""
+    if ks > 1:
+        x, j, per = bid % fx.Int32(XCDS), bid // fx.Int32(XCDS), nu // XCDS
+        m = j // fx.Int32(per * ks)
+        r = j - m * fx.Int32(per * ks)
+        return m, x * fx.Int32(per) + r // fx.Int32(ks), r % fx.Int32(ks)
     if nu % XCDS:
         return bid // fx.Int32(nu), bid % fx.Int32(nu)
     x, j, per = bid % fx.Int32(XCDS), bid // fx.Int32(XCDS), nu // XCDS
@@ -159,20 +191,23 @@ def ring_bytes(t: RingTile) -> int:
     return max(t.st * (t.bm + t.bn) * t.kc * 2, part)
 
 
-def _ring_unit(*, K, N, act, tile: RingTile, out_cm=0):
-    """``run(lds, lds_i8, a, b, c, rows, m, n)``: tile (m, n) in a workgroup of ``mw nw kw`` waves. ``out_cm``: the
-    output stores' cache modifier."""
-    BM, BN, KC, ST, MW, NW, KW = tile
+def _ring_unit(*, K, N, act, tile: RingTile, out_cm=0, part_cm=0):
+    """``run(lds, lds_i8, a, b, c, rows, m, n)``: tile (m, n) in a workgroup of ``mw nw kw`` waves; with ``ks`` its K part
+    ``k`` and the scratch ``part`` too. ``out_cm``, ``part_cm``: the cache modifiers of the output's
+    and the parts' stores (a tile's parts run on one XCD)."""
+    BM, BN, KC, ST, MW, NW, KW, KSP = tile
     NO = BN // 2 if act else BN
     G = MW * NW  # waves sharing a ring
     CPR = KC // 8  # 16-byte chunks of a staged row
     RPI, RG = 64 // CPR, 16 // CPR  # rows of a DMA instruction, rows sharing a swizzle
     IA, IB = BM // RPI, BN // RPI  # DMA instructions of a stage
-    assert KC in (32, 64, 128) and K % (KW * KC) == 0 and N % NO == 0 and NO % 8 == 0
+    NU, K1 = N // NO, K // KSP
+    assert KC in (32, 64, 128) and K1 % (KW * KC) == 0 and N % NO == 0 and NO % 8 == 0
+    assert KSP in (1, 2, 4) and (KSP == 1 or (KW == 1 and NU % XCDS == 0))
     assert BM % RPI == 0 and NO % RPI == 0 and (BM == 8 or BM % (16 * MW) == 0)
     assert BN % (16 * NW) == 0 and IA % G == 0 and IB % G == 0
     assert G == 1 or (NO % (16 * NW) == 0 and ST > 1)
-    KS, STEPS = K // KW, KC // 32
+    KS, STEPS = K1 // KW, KC // 32
     CH = KS // KC
     ST = min(ST, CH)
     TM, TN = -(-BM // 16) // MW, BN // 16 // NW  # MFMA tiles of a wave
@@ -192,7 +227,7 @@ def _ring_unit(*, K, N, act, tile: RingTile, out_cm=0):
             state = yield loop(fx.Int32(it), vals(state))
         return vals(state)
 
-    def run(lds, lds_i8, a, b, c, rows, m, n):
+    def run(lds, lds_i8, a, b, c, rows, m, n, k=0, part=None):
         dma = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), 128)
         tid = opaque_i32(fx.thread_idx.x)
         lane, wave = tid % fx.Int32(64), _u32(tid // fx.Int32(64))
@@ -214,6 +249,8 @@ def _ring_unit(*, K, N, act, tile: RingTile, out_cm=0):
             )
         )
         rbase, kbase = wk * fx.Int32(WB), wk * fx.Int32(KS * 2)
+        if KSP > 1:
+            kbase = kbase + k * fx.Int32(K1 * 2)
         voff = {}
 
         def issue(j, st):
@@ -323,7 +360,100 @@ def _ring_unit(*, K, N, act, tile: RingTile, out_cm=0):
             num_records_bytes=rows * fx.Int32(N * 2),
         )
         store = _store_ring if KW == 1 else _reduce_ring
-        store(cbuf, acc, lds, tid, lane, wm, wn, wk, row0, n * fx.Int32(NO))
+        args = lds, tid, lane, wm, wn, wk, row0, n * fx.Int32(NO)
+        if KSP == 1:
+            store(cbuf, acc, *args)
+        else:
+            _split(cbuf, acc, args, part, m * fx.Int32(NU) + n, k, wave)
+
+    @comm_ops.traced
+    def _split(cbuf, acc, args, part, tile_i, k, wave):
+        # each part adds up its own share of the tile, every KSP-th output tile (gate with up) from its k-th: the other
+        # shares' fp32 sums go to the scratch, a lane's four at 16 bytes; once every part has stored, a share is this
+        # part's sums, then the next parts' in turn (one order whoever is late)
+        NT = TN // 2 if act else TN
+        pairs = [
+            [t * TN + u] + ([t * TN + NT + u] if act else [])
+            for t in range_constexpr(TM)
+            for u in range_constexpr(NT)
+        ]
+        lds, tid, lane = args[:3]
+        na, one = len(acc), BM * BN // 4
+        cnt = fx.Int64(part) + fx.Int64(tile_i) * fx.Int64(4)
+        base = fx.Int64(part) + fx.Int64(PART_HEAD)
+        sums = ptr_buf_tensor(
+            base + fx.Int64(tile_i) * fx.Int64(16 * one * KSP),
+            fx.Float32,
+            unit_elems=4,
+            num_records_bytes=16 * one * KSP,
+        )
+
+        def at(i):
+            return (wave * fx.Int32(na) + fx.Int32(i)) * fx.Int32(64) + lane
+
+        for p in range_constexpr(len(pairs)):
+            mine = k == fx.Int32(p % KSP)
+            for i in pairs[p]:
+                ix = mine.select(
+                    fx.Int32(one * KSP), k * fx.Int32(one) + at(i)
+                )  # its own: past the end
+                buf_copy_store(
+                    sums, ix, acc[i], fx.Float32, unit_elems=4, cache_modifier=part_cm
+                )
+        rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
+        fx.barrier()
+        if tid == fx.Int32(0):
+            # a call adds 4 to a tile's count, whatever its parts
+            old = fx.Int32(comm_ops.atomic_add_agent(cnt, fx.Int32(4 // KSP)))
+            comm_ops.spin_until_ge_i32_agent(
+                cnt, (old & fx.Int32(-4)) + fx.Int32(4), sleep=False
+            )
+        fx.barrier()
+        asm = "buffer_inv sc0\ns_waitcnt vmcnt(0)"
+        llvm.inline_asm(None, [], asm, "~{memory}", has_side_effects=True)
+        ns = -(-len(pairs) // KSP)
+        got = []
+        for q in range_constexpr(ns):
+            for c in range_constexpr(len(pairs[0])):
+                # the share's q-th output tile: pair q KSP + k (past the last: loads and stores nothing)
+                own, ai = None, None
+                for z in range_constexpr(KSP):
+                    p = q * KSP + z
+                    if p < len(pairs):
+                        a_, i_ = acc[pairs[p][c]], at(pairs[p][c])
+                        hit = k == fx.Int32(z)
+                        own = a_ if own is None else Vec(hit.select(a_, own))
+                        ai = i_ if ai is None else hit.select(i_, ai)
+                past = fx.Int32(q * KSP) + k >= fx.Int32(len(pairs))
+                more = []
+                for z in range_constexpr(1, KSP):
+                    o = (k + fx.Int32(z)) & fx.Int32(KSP - 1)
+                    ix = past.select(fx.Int32(one * KSP), o * fx.Int32(one) + ai)
+                    more.append(Vec(buf_copy_load(sums, ix, fx.Float32, unit_elems=4)))
+                got.append((own, more))
+        out = []
+        for own, more in got:
+            v = own
+            for m in more:
+                v = v + m
+            out.append(v)
+        _store_share(cbuf, out, len(pairs), k, *args)
+
+    def _store_share(cbuf, acc, np_, k, lds, tid, lane, wm, wn, wk, row0, n0):
+        # _store_ring for the output tiles k, k + KSP, ..
+        NT, w = (TN // 2, 2) if act else (TN, 1)
+        ln, lg = lane % fx.Int32(16), lane // fx.Int32(16)
+        for q in range(len(acc) // w):
+            p = fx.Int32(q * KSP) + k
+            t, u = p // fx.Int32(NT), p % fx.Int32(NT)
+            v = _act4(acc[q * w], acc[q * w + 1]) if act else acc[q]
+            row = (wm * fx.Int32(TM) + t) * fx.Int32(16) + ln
+            col = ((wn * fx.Int32(NT) + u) * fx.Int32(4) + lg) * fx.Int32(4)
+            idx = ((row0 + row) * fx.Int32(N) + n0 + col) // fx.Int32(4)
+            idx = (p < fx.Int32(np_)).select(idx, fx.Int32(1 << 27))
+            buf_copy_store(
+                cbuf, idx, v.to(fx.BFloat16), fx.BFloat16, unit_elems=4, **cm
+            )
 
     def _store_ring(cbuf, acc, lds, tid, lane, wm, wn, wk, row0, n0):
         # every wave its own columns, four a lane
@@ -402,7 +532,7 @@ def _wait_stage(younger: int):
 
 
 def _build_ring(name, *, K, N, act, tile: RingTile):
-    THREADS = tile.mw * tile.nw * tile.kw * 64
+    THREADS, KSP = tile.mw * tile.nw * tile.kw * 64, tile.ks
     NU = N // (tile.bn // 2 if act else tile.bn)
     LDS = ring_bytes(tile) * tile.kw
     unit = _ring_unit(K=K, N=N, act=act, tile=tile)
@@ -413,12 +543,19 @@ def _build_ring(name, *, K, N, act, tile: RingTile):
         buf: fx.Array[fx.Int8, LDS, 1024]
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
-    def k(a: fx.Int64, b: fx.Int64, c: fx.Int64, rows: fx.Int32, u0: fx.Int32):
+    def k(
+        a: fx.Int64,
+        b: fx.Int64,
+        c: fx.Int64,
+        part: fx.Int64,
+        rows: fx.Int32,
+        u0: fx.Int32,
+    ):
         _ = KEY
         lds = fx.SharedAllocator().allocate(Lds).peek()
-        m, n = _unit(_u32(fx.block_idx.x) + u0, NU)
+        mnk = _unit(_u32(fx.block_idx.x) + u0, NU, KSP)
         base = fx.Int32(fx.ptrtoint(lds.buf.ptr))
-        unit(base, lds.buf.ptr, a, b, c, rows, m, n)
+        unit(base, lds.buf.ptr, a, b, c, rows, *mnk, part=part)
 
     return _launcher(k, THREADS)
 
@@ -440,12 +577,13 @@ def _launcher(k, THREADS):
         a: fx.Int64,
         b: fx.Int64,
         c: fx.Int64,
+        part: fx.Int64,
         rows: fx.Int32,
         u0: fx.Int32,
         units: fx.Int32,
         stream: fx.Stream,
     ):
-        k(a, b, c, rows, u0, value_attrs=_attrs(THREADS)).launch(
+        k(a, b, c, part, rows, u0, value_attrs=_attrs(THREADS)).launch(
             grid=(units, 1, 1), block=(THREADS, 1, 1), stream=stream
         )
 
@@ -647,7 +785,14 @@ def _build_quad(name, *, K, N, act, tile: QuadTile):
         B_next_1: fx.Array[fx.BFloat16, B_LDS, 16]
 
     @flyc.kernel(name=name, known_block_size=[512, 1, 1])
-    def k(a: fx.Int64, b: fx.Int64, c: fx.Int64, rows: fx.Int32, u0: fx.Int32):
+    def k(
+        a: fx.Int64,
+        b: fx.Int64,
+        c: fx.Int64,
+        part: fx.Int64,
+        rows: fx.Int32,
+        u0: fx.Int32,
+    ):
         _ = KEY
         lds = fx.SharedAllocator().allocate(Lds).peek()
         m, n = _unit(_u32(fx.block_idx.x) + u0, NU)
@@ -676,45 +821,47 @@ class SideSpec(NamedTuple):
 
     hidden: int
     inter: int
-    g1: RingTile
+    g1: RingTile | None  # None: a launch before the routed one
     g2: RingTile
 
     @property
     def tag(self) -> str:
-        return f"bf{VER}_" + "_".join("x".join(map(str, t)) for t in (self.g1, self.g2))
+        return f"bf{VER}_" + "_".join(_tag(t) if t else "o" for t in (self.g1, self.g2))
 
     @property
     def lds_bytes(self) -> int:
-        return max(ring_bytes(t) * t.kw for t in (self.g1, self.g2))
+        return max(ring_bytes(t) * t.kw for t in (self.g1, self.g2) if t)
 
     def tile(self, act: bool) -> RingTile:
         return self.g1 if act else self.g2
 
-    def columns(self, act: bool) -> int:
-        """Units of a row block."""
-        return units_of(1, self.inter if act else self.hidden, act, self.tile(act))
+    def units(self, act: bool, rows: int) -> int:
+        return units_of(rows, self.inter if act else self.hidden, act, self.tile(act))
 
     def count(self, act: bool, rows):
         """Units of ``rows`` (i32) rows."""
         bm = self.tile(act).bm
-        return (rows + fx.Int32(bm - 1)) // fx.Int32(bm) * fx.Int32(self.columns(act))
+        n = (rows + fx.Int32(bm - 1)) // fx.Int32(bm)
+        return n * fx.Int32(self.units(act, 1))
 
     def runner(self, act: bool, out_cm=0):
         """``run(lds, lds_i8, a, b, c, rows, u)``: unit ``u``."""
         t = self.tile(act)
         assert t.mw * t.nw * t.kw == 4, "a workgroup of 4 waves"
         K, N = (self.hidden, self.inter) if act else (self.inter, self.hidden)
-        unit = _ring_unit(K=K, N=N, act=act, tile=t, out_cm=out_cm)
+        unit = _ring_unit(K=K, N=N, act=act, tile=t, out_cm=out_cm, part_cm=WT_CM)
 
-        def run(lds, lds_i8, a, b, c, rows, u):
-            unit(lds, lds_i8, a, b, c, rows, *_unit(_u32(u), self.columns(act)))
+        def run(lds, lds_i8, a, b, c, rows, u, part=None):
+            mnk = _unit(_u32(u), self.units(act, 1) // t.ks, t.ks)
+            unit(lds, lds_i8, a, b, c, rows, *mnk, part=part)
 
         return run
 
 
 def units_of(rows: int, N: int, act: bool, tile) -> int:
     """Workgroups of a GEMM of ``rows`` rows and ``N`` output columns."""
-    return -(-rows // tile.bm) * (N // (tile.bn // 2 if act else tile.bn))
+    ks = tile.ks if isinstance(tile, RingTile) else 1
+    return -(-rows // tile.bm) * (N // (tile.bn // 2 if act else tile.bn)) * ks
 
 
 def build_gemm(
@@ -730,7 +877,7 @@ def build_gemm(
     ring = isinstance(tile, RingTile)
     name = (
         f"mega_moe_bf16_{'g1' if act else 'g2'}_{'r' if ring else 'q'}"
-        f"{'x'.join(map(str, tile))}_k{K}_n{N}_v{VER}"
+        f"{_tag(tile)}_k{K}_n{N}_v{VER}"
     )
     build = _build_ring if ring else _build_quad
     return build(name, K=K, N=N, act=act, tile=tile)
@@ -1105,6 +1252,22 @@ class SharedBf16:
         self.y, self._y = None, ((int(m_max), self.hidden), bf)
         self.g1_tiles, self.g2_tiles = G1_TILES, G2_TILES
         self._built = {}
+        # the split tiles' scratch; between launches its counts are multiples of 4
+        self.part = torch.zeros(8, dtype=torch.uint8, device=device)
+        n = int(rows or m_max)
+        for top, t in G1_TILES:
+            self.fit(min(top, n), t, None)
+        for top, t in G2_TILES:
+            self.fit(min(top, n), None, t)
+
+    def fit(self, rows: int, g1, g2) -> None:
+        """Room in the scratch for tiles ``g1``, ``g2`` of a pass of ``rows`` rows (before the first launch)."""
+        size = max(
+            part_bytes(rows, n, act, t)
+            for act, n, t in ((True, self.inter, g1), (False, self.hidden, g2))
+        )
+        if size > self.part.numel():
+            self.part = torch.zeros(size, dtype=torch.uint8, device=self.part.device)
 
     def output(self, tokens: int) -> torch.Tensor:
         """The instance's own output rows, made on first use."""
@@ -1144,6 +1307,7 @@ class SharedBf16:
             fx.Int64(src.data_ptr()),
             fx.Int64(w.data_ptr()),
             fx.Int64(dst.data_ptr()),
+            fx.Int64(self.part.data_ptr()),
             fx.Int32(r.t),
             fx.Int32(a),
             fx.Int32(b - a),

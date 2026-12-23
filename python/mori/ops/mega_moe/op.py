@@ -343,10 +343,10 @@ _SH_DENSE_FROM = {
 }
 #: shared experts on the full hidden states: (shared_hidden, shared_inter) by (ranks, experts a rank, hidden, inter, topk)
 _SH2: dict[tuple, tuple] = {(8, 112, 3584, 3072, 16): (7168, 6144)}  # Kimi K3 EP8
-#: ``shared_hidden``, big path: a pass whose max_tokens is in these ranges computes the shared expert in its own kernel
-#: (``shared_bf16.make_phase``); another runs both shared GEMMs in one launch of their own before it (the phase on every
+#: ``shared_hidden``, big path: a pass of up to this many tokens a rank (its max_tokens) computes the shared expert in its
+#: own kernel (``shared_bf16.make_phase``); a larger one runs both shared GEMMs in one launch of their own before it (the phase on every
 #: workgroup, GEMM2 units behind their row block's GEMM1) with this tile pair; and the kernel phase's tile by max_tokens
-_SH2_FUSE = ((0, 3072), (3456, 3840))
+_SH2_FUSE_TO = 3072
 _SH2_ONE_TILES = ((256, 256), (256, 256))
 _SH2_TILES = ((512, ((256, 256), (128, 128))), (1 << 30, ((256, 256), (256, 256))))
 #: the phase's front budget by the pass's max_tokens: GEMM1 units an XCD that the first workers to reach their first
@@ -897,7 +897,7 @@ class MegaMoeOp:
                 hidden=self.shared_hidden, inter=int(shared_inter), rows=self.max_tok, m_max=m_max, device=self.device
             )
             # the big path's phase in the op's kernel: its counters (zero between calls), per-workgroup call words
-            self._sh2_fuse, self._sh2_front, self._sh2_middle, self._ph2 = _SH2_FUSE, _SH2_FRONT, _SH2_MIDDLE, {}
+            self._sh2_fuse_to, self._sh2_front, self._sh2_middle, self._ph2 = _SH2_FUSE_TO, _SH2_FRONT, _SH2_MIDDLE, {}
             self.sh2_state = torch.zeros(_bf16.phase_words(self.max_tok, 128), dtype=torch.int32, device=self.device)
             self.sh2_ctx = torch.zeros(self.num_cu * _bf16.PH_CTX_W, dtype=torch.int64, device=self.device)
         self._weights = None if expert_weights is None else self._bind(expert_weights)
@@ -1288,7 +1288,7 @@ class MegaMoeOp:
     def _ph2_tile(self, hint: int):
         """``shared_hidden``, big path: the phase's tile for a pass of ``hint`` tokens a rank, or None (launches of their
         own)."""
-        if self._sh2 is None or not any(a <= hint <= b for a, b in self._sh2_fuse):
+        if self._sh2 is None or hint > self._sh2_fuse_to:
             return None
         return next(t for top, t in _SH2_TILES if hint <= top), 1
 
@@ -1505,18 +1505,19 @@ class MegaMoeOp:
             finally:
                 self._sh_off, self._loose = None, False
             return self._result(self._add_dense(out_view, x, add, st), s2)
-        # shared_hidden: the small path's launch computes the rows where it hides them, the big path's kernel in
-        # _sh2_fuse; else one launch (big path) or two (small path) of their own first
+        # shared_hidden: the small path's launch computes the rows, or their GEMM2, the big path's kernel up to
+        # _sh2_fuse_to; what is left runs first: one launch on the big path, GEMM1 or both GEMMs on the small one
         ph2 = self._ph2_tile(hint) if s2 is not None and big else None
         side = None
-        if s2 is not None and not big and self._small.has_side(tokens):
-            side = s2[0], w.shared.w1, self._sh2.q, w.shared.w2, s2[1]
-        if s2 is not None and ph2 is None and side is None:
+        if s2 is not None and ph2 is None:
+            row = None if big else self._small.side_row(tokens)
+            if row is not None:
+                side = s2[0], w.shared.w1, self._sh2.q, w.shared.w2, s2[1], self._sh2.part
             with torch.cuda.stream(st):
                 if big:
                     self._sh2_one(*s2, w, tokens)
-                else:
-                    self._sh2.rows(*s2, w.shared, tokens).run(32)
+                elif row is None or row[1].g1 is None:
+                    self._sh2.rows(*s2, w.shared, tokens).run(16 if row else 32)
         if not big:
             # shared-expert op: a rank whose rows run routed-only (dense_rows) adds shared_dense
             ro = shared_dense is not None and self._small.dense_rows(tokens, _sh_fp4(w))
@@ -1676,7 +1677,7 @@ class MegaMoeOp:
             bps = {a for a, *_ in self._g1_spans} | {b + 1 for _, b, *_ in self._g1_spans} | {self._g1_early_min}
             bps |= {mg, MRG_TOK_MAX + 1} if mg else set()
             if self._sh2 is not None:  # the phase's tile and fuse limits
-                bps |= {t + 1 for t, _ in _SH2_TILES if t < top} | {v for a, b in self._sh2_fuse for v in (a, b + 1)}
+                bps |= {t + 1 for t, _ in _SH2_TILES if t < top} | {self._sh2_fuse_to + 1}
             for tokens in range(1, top + 1):
                 s = max(tokens, lo)
                 for mt in sorted({e for e in bps | {tokens + 1} if s < e <= top} | ({s} if s <= top else set())):

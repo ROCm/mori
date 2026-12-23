@@ -1636,7 +1636,7 @@ def compile_mega_moe_stage1(
     prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w2s_touch: int = 0, pg_touch: int = 0, sh_wcm: int = 0,
     g_deal: int = 0, g1_hand: int = 0, front_split: int = 0, sh_rec: bool = False, sh_xq_fix: bool = False,
     situ_betas: tuple = (), w_reuse: bool = False, tile16: bool = False, arrive: int = 0,
-    sh_shard: bool = False, side=None, side_take: tuple = (1, 0),
+    sh_shard: bool = False, side=None, side_take: tuple | None = (1, 0),
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch != "gfx950":
@@ -1808,9 +1808,12 @@ def compile_mega_moe_stage1(
     # units of the workgroups. side_take: the GEMM1 units a workgroup without a producer's role takes before its plan wait;
     # 1: a workgroup out of routed GEMM1 units takes what is left of them (0: at the end). GEMM2's units, behind GEMM1's
     # count, once it is through with the combine. Rank-local words (SIDE_WORDS of SH_SYNC), cleared by the last one out.
-    SIDE, side_take = side is not None, tuple(int(v) for v in side_take)
-    assert len(side_take) == 2
-    assert not SIDE or not (v41_shared or PLAN_FAST & 1 or front_split or sh_rec), "side: routed kernels of their own plans"
+    # side_take None: no claims, the last workgroups take a unit of GEMM1 each before the plan wait, by their index, then
+    # past its count one of GEMM2; without GEMM1 (a launch before this one) GEMM2's at once.
+    SIDE, SIDE_FRONT = (side is not None and (side_take is None) == front for front in (False, True))
+    side_take = tuple(int(v) for v in side_take or ())
+    assert len(side_take) == (2 if SIDE else 0) or side is None
+    assert side is None or not (v41_shared or PLAN_FAST & 1 or front_split or sh_rec), "side: routed kernels of their own plans"
     # sh_shard (aiter's; v41_shared, rank-local): the shared GEMM1 claims go through 8 heads (CTA b takes units b & 7,
     # + 8, + 16, ...), not one.
     SH_SHARD = bool(sh_shard)
@@ -1982,7 +1985,7 @@ def compile_mega_moe_stage1(
     if v41_shared:
         lds_pool_bytes = max(lds_pool_bytes, shared_lds_bytes(model_dim=model_dim, inter_dim=inter_dim,
             bm=sh_bm, g1_cols=sh_g1_cols, ring=sh_ring))
-    if SIDE:
+    if side is not None:
         lds_pool_bytes = max(lds_pool_bytes, side.lds_bytes)
     # The combine reducers spin until every CTA has taken its ticket, so no CTA may still be waiting for a
     # slot: the whole grid must be co-resident (2 CTAs per CU: <= 256 VGPRs and half the 160 KiB LDS, the
@@ -2094,7 +2097,7 @@ def compile_mega_moe_stage1(
         f"{f'_g1r{G1_REV}' if G1_REV else ''}{f'_w2s{W2S}' if W2S else ''}"
         f"{f'_pgt{PG_TOUCH}' if PG_TOUCH else ''}{f'_swc{int(sh_wcm)}' if sh_wcm else ''}{f'_gd{G_DEAL}' if G_DEAL else ''}"
         f"{f'_gh{G1_HAND}' if G1_HAND else ''}"
-        f"{f'_fs{FRONT_SPLIT}' if FRONT_SPLIT else ''}{'_shr' if SH_REC else ''}{f'_side{side.tag}f' + 'x'.join(map(str, side_take)) if SIDE else ''}"
+        f"{f'_fs{FRONT_SPLIT}' if FRONT_SPLIT else ''}{'_shr' if SH_REC else ''}{f'_side{side.tag}f' + ('x'.join(map(str, side_take)) or 'i') if side is not None else ''}"
         f"{'_wr' if W_REUSE else ''}{'_t16' if TILE16 else ''}{f'_arr{int(arrive)}' if ARRIVE else ''}"
     )
 
@@ -2885,6 +2888,35 @@ def compile_mega_moe_stage1(
                 if ~producer:
                     _sd_gemm1(side_take[0])
             _stamp(ST["sh1e"])
+
+        if const_expr(SIDE_FRONT):
+            # side_take None: unit u of n is workgroup launch_grid_x - n + u's.
+            sd_lds, sd_i8 = fx.Int32(fx.ptrtoint(lds.pool.ptr)), lds.pool.ptr
+            sd_done, sd_out = (_sgpr_ptr(DispatchSlot.SH_SYNC) + fx.Int64(i * 4) for i in (SIDE_DONE1, SIDE_OUT))
+            sd_n2 = side.count(False, i32_cur_tok)
+            sd_u2 = cta - (fx.Int32(launch_grid_x) - sd_n2)
+            if const_expr(side.g1 is not None):
+                sd_n1 = side.count(True, i32_cur_tok)
+                sd_u1 = cta - (fx.Int32(launch_grid_x) - sd_n1)
+                if sd_u1 >= fx.Int32(0):
+                    side.runner(True, _SC0_SC1_CACHE)(sd_lds, sd_i8, *side_args[:3], i32_cur_tok, sd_u1, side_args[5])
+                    rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                    fx.barrier()
+                    if tid == fx.Int32(0):
+                        comm_ops.atomic_add_agent(sd_done, fx.Int32(1))
+                if (sd_u2 >= fx.Int32(0)) & (tid == fx.Int32(0)):
+                    # GEMM1 stored past L2: only this CU's L1 can be stale. The last one here clears the words.
+                    comm_ops.wait_i32_until_equals(sd_done, sd_n1)
+                    comm_ops.invalidate_l1()
+                    if fx.Int32(comm_ops.atomic_add_agent(sd_out, fx.Int32(1))) == sd_n2 - fx.Int32(1):
+                        for word in (sd_done, sd_out):
+                            buf_copy_store(ptr_buf_tensor(word, fx.Int32), fx.Int32(0), fx.Int32(0),
+                                cache_modifier=_SC0_SC1_CACHE)
+                fx.barrier()
+            if sd_u2 >= fx.Int32(0):
+                side.runner(False)(sd_lds, sd_i8, *side_args[2:5], i32_cur_tok, sd_u2, side_args[5])
+                rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                fx.barrier()
 
         def _local_plan(first_claim):
             # Wave 0: wait for every source as the plan CTA does, then build this CTA's plan table in LDS. The
@@ -3944,7 +3976,7 @@ def compile_mega_moe_stage1(
 
         return launch_sh
 
-    if SIDE:
+    if side is not None:
         assert w2_args, "side: W2 and the output as launch arguments"
 
         @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
@@ -3953,11 +3985,11 @@ def compile_mega_moe_stage1(
             out_scale: fx.Tensor, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
             addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_parity: fx.Int64, addr_expected: fx.Int64,
             i32_rank: fx.Int32, side_x: fx.Int64, side_w1: fx.Int64, side_q: fx.Int64, side_w2: fx.Int64,
-            side_out: fx.Int64, addr_w2: fx.Int64, addr_w2_scale: fx.Int64, addr_out: fx.Int64,
+            side_out: fx.Int64, side_part: fx.Int64, addr_w2: fx.Int64, addr_w2_scale: fx.Int64, addr_out: fx.Int64,
         ):
             stage1_body(out, x, w, scale_x, scale_w, out_scale, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx,
                 addr_in_wts, addr_parity, addr_expected, i32_rank, None, (addr_w2, addr_w2_scale, addr_out),
-                (side_x, side_w1, side_q, side_w2, side_out))
+                (side_x, side_w1, side_q, side_w2, side_out, side_part))
 
         @flyc.jit
         def launch_side(
@@ -3965,11 +3997,11 @@ def compile_mega_moe_stage1(
             out_scale: fx.Tensor, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
             addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_parity: fx.Int64, addr_expected: fx.Int64,
             i32_rank: fx.Int32, side_x: fx.Int64, side_w1: fx.Int64, side_q: fx.Int64, side_w2: fx.Int64,
-            side_out: fx.Int64, addr_w2: fx.Int64, addr_w2_scale: fx.Int64, addr_out: fx.Int64, stream: fx.Stream,
+            side_out: fx.Int64, side_part: fx.Int64, addr_w2: fx.Int64, addr_w2_scale: fx.Int64, addr_out: fx.Int64, stream: fx.Stream,
         ):
             kernel_side(
                 out, x, w, scale_x, scale_w, out_scale, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx,
-                addr_in_wts, addr_parity, addr_expected, i32_rank, side_x, side_w1, side_q, side_w2, side_out, addr_w2,
+                addr_in_wts, addr_parity, addr_expected, i32_rank, side_x, side_w1, side_q, side_w2, side_out, side_part, addr_w2,
                 addr_w2_scale, addr_out, value_attrs=value_attrs,
             ).launch(grid=(launch_grid_x, 1, 1), block=(TOTAL_THREADS, 1, 1), stream=stream)
 

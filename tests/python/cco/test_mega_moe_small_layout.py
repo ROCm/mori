@@ -395,12 +395,25 @@ def test_k3_rows(cap):
         # plan_fast bit 1 holds at most 64 experts a rank
         assert not kw["plan_fast"] & 1
     assert len({C.protocol(kw) for kw in rows.values()}) == 1
-    # the shared expert's units: workgroups of 4 waves whose rings fit two workgroups a CU
-    for b, (*tiles, (front, middle)) in C.SIDE_ROWS[K3].items():
-        assert b in C.buckets(512, K3) and front >= 0 and middle in (0, 1)
-        for bm, bn, kc, st, mw, nw, kw in tiles:
-            assert mw * nw * kw == 4 and st * (bm + bn) * kc * 2 * kw <= 72 << 10
-            assert 7168 % (kw * kc) == 0 and 6144 % (kw * kc) == 0
+    # the shared expert's units: every count has a row; workgroups of 4 waves whose rings fit two workgroups a CU; units by
+    # index (take None) within the workgroups that send no token
+    side = C.SIDE_ROWS[K3]
+    assert set(side) == set(C.buckets(512, K3))
+    for b, up in zip(sorted(side), (1, 5, 11, 23, 47, 95, 191, 383, 512)):
+        assert [r[0] for r in side[b]] == sorted(r[0] for r in side[b])
+        assert side[b][-1][0] >= up
+        for top, g1, g2, take in side[b]:
+            assert take is None or (g1 and take[0] >= 0 and take[1] in (0, 1))
+            for t, K, cols in ((g1, 7168, 2 * 6144), (g2, 6144, 7168)):
+                if t is None:
+                    continue
+                bm, bn, kc, st, mw, nw, kw, ks = (*t, 1)[:8]
+                assert mw * nw * kw == 4 and st * (bm + bn) * kc * 2 * kw <= 72 << 10
+                assert K % (ks * kw * kc) == 0 and cols % bn == 0
+                units = -(-top // bm) * (cols // bn) * ks
+                assert take or units <= 511 - min(
+                    top, C.TABLES[K3][1][512][b]["num_dispatch_cu"]
+                )
 
 
 @pytest.mark.parametrize("layout", LAYOUTS[:-1])

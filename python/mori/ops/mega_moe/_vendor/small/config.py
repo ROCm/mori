@@ -5060,20 +5060,38 @@ KERNEL_KWARGS_K3 = {
     }
     for cap in PROTOCOL_K3
 }
-#: Kimi K3's BF16 shared expert inside the launch (the kernel's ``side``), {layout: {bucket: (GEMM1 tile, GEMM2 tile,
-#: side_take)}}: shared_bf16.RingTile fields, tiles of at most half a CU's LDS. Without an entry it runs as launches of its
-#: own: faster in buckets 128 and 256, where no tile is both short enough for the launch's idle ends and cheap in loads.
+#: Kimi K3's BF16 shared expert inside the launch (the kernel's ``side``), {layout: {bucket: ((tokens up to, GEMM1 tile,
+#: GEMM2 tile, side_take), ..)}}: shared_bf16.RingTile fields, tiles of at most half a CU's LDS. GEMM1 None: a launch of its
+#: own before. side_take None, the units by workgroup index: faster from 33 tokens on, where a unit is longer than the
+#: launch's idle ends.
+_SIDE_16 = (16, 64, 64, 3, 1, 2, 2), (16, 16, 128, 2, 1, 1, 4), (0, 1)
+_SIDE_32 = (32, 64, 128, 3, 2, 2, 1), (32, 32, 128, 4, 2, 2, 1), (0, 1)
+_T64, _T128 = (64, 128, 64, 3, 2, 2, 1), (128, 128, 64, 2, 2, 2, 1)
+_T160 = (160, 128, 64, 2, 2, 2, 1)
 SIDE_ROWS = {
     LAYOUT_K3: {
         **{
-            b: ((8, 32, 64, 3, 1, 1, 4), (8, 32, 64, 3, 1, 1, 4), (2, 0))
+            b: ((8, (8, 32, 64, 3, 1, 1, 4), (8, 32, 64, 3, 1, 1, 4), (2, 0)),)
             for b in (1, 4)
         },
-        8: ((8, 16, 128, 3, 1, 1, 4), (8, 16, 128, 3, 1, 1, 4), (0, 1)),
-        16: ((16, 64, 64, 3, 1, 2, 2), (16, 16, 128, 2, 1, 1, 4), (0, 1)),
-        32: ((32, 64, 128, 3, 2, 2, 1), (32, 32, 128, 4, 2, 2, 1), (0, 1)),
-        64: ((64, 64, 64, 4, 2, 2, 1), (64, 32, 128, 3, 2, 2, 1), (2, 0)),
-        512: ((128, 128, 64, 2, 2, 2, 1), (128, 128, 64, 2, 2, 2, 1), (3, 0)),
+        8: (
+            (8, (8, 16, 128, 3, 1, 1, 4), (8, 16, 128, 3, 1, 1, 4), (0, 1)),
+            (16, *_SIDE_16),
+        ),
+        16: ((16, *_SIDE_16), (32, *_SIDE_32)),
+        32: ((32, *_SIDE_32), (64, _T64, _T64, None)),
+        64: ((128, _T64, _T64, None),),
+        128: (
+            (128, _T64, _T64, None),
+            (160, (*_T160, 2), (*_T160, 2), None),
+            (192, _T64, _T128, None),
+        ),
+        256: (
+            (256, None, _T128, None),
+            (320, _T160, _T128, None),
+            (384, None, _T128, None),
+        ),
+        512: ((512, None, _T128, None),),
     },
 }
 #: {layout: (PROTOCOL, KERNEL_KWARGS, OVERRIDES)}

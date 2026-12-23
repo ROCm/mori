@@ -495,18 +495,28 @@ class SmallPath:
             )
         self.local_counts = bool(next(iter(proto))[3])
         self._launchers: dict = {}
-        # the second output's units (op.shared_hidden): {bucket: (SideSpec, side_take)}
+        # the second output's units (op.shared_hidden): {bucket: ((tokens up to, SideSpec, side_take), ..)}
         self._side = {}
         if getattr(op, "shared_hidden", 0) and own:
             from .shared_bf16 import RingTile, SideSpec
 
             rows = cfg.SIDE_ROWS.get(tuple(layout), {})
             for b in self.buckets:
-                row = knobs.get(b, {}).get("side", rows.get(b))
-                if row:
-                    g1, g2 = (RingTile(*t) for t in row[:2])
-                    dims = int(op.shared_hidden), int(op._sh2.inter)
-                    self._side[b] = SideSpec(*dims, g1, g2), tuple(row[2])
+                self._side[b] = []
+                for top, *tiles, take in (
+                    knobs.get(b, {}).get("side", rows.get(b)) or ()
+                ):
+                    tiles = (RingTile(*t) if t else None for t in tiles)
+                    spec = SideSpec(int(op.shared_hidden), int(op._sh2.inter), *tiles)
+                    # units by index: the workgroups that send no token
+                    grid, prod = (
+                        self._kw[b][k] for k in ("grid_mult", "num_dispatch_cu")
+                    )
+                    free = grid * self._kw[b]["num_cu"] - 1 - min(top, prod)
+                    units = [spec.units(a, top) for a in (True, False) if spec.tile(a)]
+                    assert take or max(units) <= free
+                    op._sh2.fit(top, spec.g1, spec.g2)
+                    self._side[b].append((top, spec, take))
                 self._kw[b].pop("side", None)
 
         lay = self.layout = small_window_layout(W, E, K, H, self.cap)
@@ -657,15 +667,14 @@ class SmallPath:
     def kwargs(self, bucket: int) -> dict:
         return dict(self._kw[bucket])
 
-    def has_side(self, tokens: int) -> bool:
-        """Whether a rank's launch for ``tokens`` rows computes the second output too: not where they are past the
-        bucket's size and its tile's (a second block of rows: launches of its own are faster).
-        """
-        b = self.bucket(tokens)
-        return b in self._side and tokens <= max(b, self._side[b][0].g1.bm)
+    def side_row(self, tokens: int) -> tuple | None:
+        """(tokens up to, SideSpec, side_take) of a launch for ``tokens`` rows that computes the second output's GEMMs, or its
+        GEMM2, too; None: they are launches of their own."""
+        rows = self._side.get(self.bucket(tokens), ())
+        return next((r for r in rows if tokens <= r[0]), None)
 
     def _launcher(
-        self, bucket: int, ksplit: int = 0, fp4: bool = False, side: bool = False
+        self, bucket: int, ksplit: int = 0, fp4: bool = False, side: tuple | None = None
     ):
         key = (bucket, ksplit, fp4, side)
         f = self._launchers.get(key)
@@ -706,7 +715,7 @@ class SmallPath:
                     tall = cfg.SH_TALL_ROWS.get(tuple(self._cfg_layout), {})
                     kw.update(tall.get(bucket, {}))
             if side:
-                kw["side"], kw["side_take"] = self._side[bucket]
+                kw["side"], kw["side_take"] = side[1:]
             f = self._launchers[key] = self.kmod.compile_mega_moe_stage1(
                 **compile_kwargs(kw)
             )
@@ -753,7 +762,7 @@ class SmallPath:
         for t in range(1, hint + 1):
             b = self.bucket(t)
             if not routed_only:
-                first.setdefault((b, self.ksplit(t, fp4), self.has_side(t)), t)
+                first.setdefault((b, self.ksplit(t, fp4), self.side_row(t)), t)
             elif self.dense_rows(t, fp4):
                 first.setdefault(b, t)
         return sorted(first.values())
@@ -794,7 +803,7 @@ class SmallPath:
         """One launch: this rank's ``tokens`` rows of ``x`` / ``topk_ids`` / ``topk_weights`` (checked by the
         op), weights ``w`` (MegaMoeWeights), the combined bf16 rows to ``out_ptr`` ([tokens, hidden]).
         ``routed_only``: shared-expert mode, this rank's routed sum only (its bucket's routed-only variant). ``side``: the
-        second output's (x, W1, activation rows, W2, output) tensors, computed by this launch (:meth:`has_side`).
+        second output's (x, W1, activation rows, W2, output) tensors, computed by this launch (:meth:`side_row`).
         """
         import flydsl.expr as fx
         import torch
@@ -811,7 +820,10 @@ class SmallPath:
                 stacklevel=3,
             )
         launch = self._launcher(
-            self.bucket(tokens), ks, bool(ks) and fp4, side is not None
+            self.bucket(tokens),
+            ks,
+            bool(ks) and fp4,
+            None if side is None else self.side_row(tokens),
         )
         tab = self.table(out_ptr, w)
         st = torch.cuda.current_stream(self.device) if stream is None else stream

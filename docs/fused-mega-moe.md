@@ -296,10 +296,9 @@ shape runs on the big path only:
   up-projection to the result. The shared expert takes the full hidden states
   and is added after the up-projection, so it is a second output: an op with
   `shared_inter=6144, shared_hidden=7168` takes `shared_x=` (bf16
-  `[T, 7168]`) and returns `(routed, shared)`. The launch computes it at the
-  token counts where that is faster (1-8, 12-16, 24-32, 48-64 and 384-3072 a
-  rank, and passes of 3456-3840); elsewhere the op runs it before the routed
-  launch, as one launch on the big path and two on the small one. EP8
+  `[T, 7168]`) and returns `(routed, shared)`. The launch computes it up to 3072
+  tokens a rank (its first GEMM is a launch of its own at 193-256 and 321-512);
+  above that the op runs it as one launch before the routed one. EP8
   only: at EP4 a rank would own 224 experts (`ValueError`).
 - A call above one pass runs as `n = ceil(max_tokens / pass)` passes of
   `ceil(max_tokens / n)` rows (`m_max` without `max_tokens`).

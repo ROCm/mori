@@ -172,7 +172,7 @@ SH_WIDE = 16
 #: ``--case shared2`` (K3's shared expert, a second output): its (hidden, inter); the calls of a decode instance (m_max
 #: 512) and, with ``--m-max`` above it, those of the big path, 6000 tokens and the last uneven call as two passes
 SHARED2 = (7168, 6144)
-SH2_SMALL = (1, 17, 64, 200, 256, 512)
+SH2_SMALL = (1, 17, 64, 150, 180, 300, 512)
 SH2_BIG = (513, 1500, 4096, 6000)
 SH2_UNEVEN = (
     (200, 1, 0, 17, 2, 512, 64, 3),
