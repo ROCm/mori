@@ -43,6 +43,7 @@ every size a whole number of rounds of the GPU's 256 CUs.
 Rows past T read as zero and are not stored (buffer bounds), so one build of a tile serves every T.
 """
 
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import flydsl.compiler as flyc
@@ -64,9 +65,10 @@ from ..gemm_ar.kernels_fused import _permlane16_swap, _SwappedMfma
 from ._vendor import comm_ops
 from ._vendor.act import situ_mul
 from ._vendor.kernels_common import set_slp_vectorize_once_used
-from ._vendor.mxfp4_gemm_common import lds_typed_ptr, lds_vec_load
+from ._vendor.mxfp4_gemm_common import global_typed_ptr, lds_typed_ptr, lds_vec_load
 from ._vendor.tensor_shim import _run_compiled, buf_copy_store, ptr_buf_tensor
 from .gemm2 import opaque_i32
+from .lever2 import WT_CM
 
 #: in the kernel names: bump when this module or a helper it calls changes
 VER = 12
@@ -570,7 +572,7 @@ def _quad(lds, a_div, b_div, a0, a1, b0, b1, K, BM, BN):
     return c00, c01, c10, c11
 
 
-def _quad_store(accs, c, rows, row0, col0, N, BM, BN, act):
+def _quad_store(accs, c, rows, row0, col0, N, BM, BN, act, cm=0):
     """The quadrants as BF16 rows of ``c``: a lane's four columns, or (``BN`` 256) the four of each of its two N tiles as
     one 16-byte store (``_permlane16_swap``)."""
     NTA, NTB = BM // 64, BN // 128
@@ -619,6 +621,7 @@ def _quad_store(accs, c, rows, row0, col0, N, BM, BN, act):
                 out,
                 fx.BFloat16,
                 unit_elems=UNIT,
+                cache_modifier=cm,
             )
 
 
@@ -688,6 +691,285 @@ def build_gemm(
     )
     build = _build_ring if ring else _build_quad
     return build(name, K=K, N=N, act=act, tile=tile)
+
+
+# --- the phase inside the op's kernel -----------------------------------------------------------------------------
+
+#: state (int32): [GEMM1 XCD queues' tickets, GEMM2 XCD queues' tickets | pad][GEMM1 units done per row block]
+PH_W0 = 32
+#: ctx (int64) per workgroup: x, rows, out, w1, w2, front budget, middle on, the middle's deferred GEMM2 ticket + 1
+PH_CTX_W = 8
+#: state words: the GEMM1 queues' tickets, the GEMM2 queues', the front units taken an XCD
+_FQ = 2 * XCDS
+
+
+def phase_words(max_tok: int, bm: int) -> int:
+    return PH_W0 + -(-int(max_tok) // bm)
+
+
+def _u64(v):
+    v = fx.Int64(v)
+    lo = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v & fx.Int64(0xFFFFFFFF))))
+    hi = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v >> fx.Int64(32))))
+    return (fx.Int64(hi) << fx.Int64(32)) | (fx.Int64(lo) & fx.Int64(0xFFFFFFFF))
+
+
+def make_phase(
+    *,
+    hidden: int,
+    inter: int,
+    max_tok: int,
+    state: int,
+    ctx: int,
+    q: int,
+    tile: QuadTile,
+    front: int = 0,
+    tile2=None,
+):
+    """The shared expert as a phase of the op's big-path kernel (``fused``, ``plane``): workgroups 1.. take its units
+    by ticket after their GEMM2 phase, before handoff B. GEMM1 units (a ``tile`` of rows x activation columns, the
+    activation in the epilogue, written through to ``q``) from 8 queues, one per XCD (column units ``c % 8``), then
+    GEMM2 units into the call's shared output from 8 such queues, each behind its row block's GEMM1 count (thread 0
+    adds after the stores retired; the waiting unit spins with system-scope loads). ``state``: ``phase_words`` int32,
+    zero between calls (the kernel zeroes it after handoff B); ``ctx``: ``PH_CTX_W`` int64 a workgroup; ``q``: bf16
+    activation rows of a pass. ``tile2``: GEMM2's tile (None: ``tile``), its rows a divisor of GEMM1's. ``front``
+    (a build with the GEMM1 phase's hook, ``front(lds, bid)``): the first workers of each XCD to reach their first
+    routed tile, up to the call's front budget, first take one GEMM1 unit of their XCD's queue, so the shared GEMM1
+    starts with the call. Returns the fused kernel's phase: ``storage``, ``enter``, ``run``,
+    ``front`` (or None), ``words``, ``state``, ``ver``, ``key``, ``plane``."""
+    H, NI = int(hidden), int(inter)
+    BM, BN = tile
+    BM2, BN2 = tile if tile2 is None else tile2
+    NO1 = BN // 2
+    NC1, NC2 = NI // NO1, H // BN2
+    assert (
+        NC1 >= XCDS
+        and NC2 >= XCDS
+        and H % (2 * BLOCK_K) == 0
+        and NI % (2 * BLOCK_K) == 0
+        and BM % BM2 == 0
+    )
+    STATE, CTX, Q, FRONT = int(state), int(ctx), int(q), int(front)
+    # one struct for both tiles: a smaller tile uses the start of each buffer
+    A_LDS, B_LDS = max(BM, BM2) // 2 * BLOCK_K, max(BN, BN2) // 2 * BLOCK_K
+
+    @fx.struct
+    class PhaseLds:
+        A_cur_0: fx.Array[fx.BFloat16, A_LDS, 16]
+        A_cur_1: fx.Array[fx.BFloat16, A_LDS, 16]
+        A_next_0: fx.Array[fx.BFloat16, A_LDS, 16]
+        A_next_1: fx.Array[fx.BFloat16, A_LDS, 16]
+        B_cur_0: fx.Array[fx.BFloat16, B_LDS, 16]
+        B_cur_1: fx.Array[fx.BFloat16, B_LDS, 16]
+        B_next_0: fx.Array[fx.BFloat16, B_LDS, 16]
+        B_next_1: fx.Array[fx.BFloat16, B_LDS, 16]
+        W_lds: fx.Array[fx.Int32, 4, 16]
+
+    def _st64(idx, v):
+        global_typed_ptr(fx.Int64(CTX), T.i64, align=8)[idx] = fx.Int64(v)
+
+    @comm_ops.traced
+    def enter(bid, x_rows, out, w1, s1, w2, s2):
+        """thread 0, at the kernel's entry: ``x_rows`` = x | rows << 48, ``out`` = bf16 rows | front budget << 48 (front
+        units an XCD) | middle << 56; no ``w1``: no rows."""
+        _ = (s1, s2)
+        b8 = fx.Int32(bid) * fx.Int32(PH_CTX_W)
+        rows = (fx.Int64(x_rows) >> fx.Int64(48)) & fx.Int64(0xFFFF)
+        m48 = fx.Int64((1 << 48) - 1)
+        vals = (fx.Int64(x_rows) & m48, rows, fx.Int64(out) & m48, w1, w2, (fx.Int64(out) >> fx.Int64(48)) & fx.Int64(0xFF),
+                (fx.Int64(out) >> fx.Int64(56)) & fx.Int64(1), fx.Int64(0))  # fmt: skip
+        for k, v in enumerate(vals):
+            _st64(b8 + fx.Int32(k), fx.Int64(v))
+        if fx.Int64(w1) == fx.Int64(0):
+            _st64(b8 + fx.Int32(1), fx.Int64(0))
+
+    def _ctx(bid, k):
+        return _u64(
+            global_typed_ptr(fx.Int64(CTX), T.i64, align=8)[
+                fx.Int32(bid) * fx.Int32(PH_CTX_W) + fx.Int32(k)
+            ]
+        )
+
+    def _cnt(word):
+        return fx.Int64(STATE) + fx.Int64(word) * fx.Int64(4)
+
+    @comm_ops.traced
+    def _publish(word):
+        # every wave's stores (written through) retired, then one add
+        rocdl.s_waitcnt(vmcnt=0)
+        fx.barrier()
+        if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+            comm_ops.atomic_add_agent(_cnt(word), fx.Int32(1))
+
+    @comm_ops.traced
+    def _wait(word, need):
+        if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+            comm_ops.spin_until_ge_i32_system(_cnt(word), need)
+        fx.barrier()
+
+    @comm_ops.traced
+    def _take(wl, word):
+        # the barrier first: every wave has read the last ticket; thread 0 takes the queue's next one
+        fx.barrier()
+        if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+            t_ = comm_ops.atomic_add_agent(
+                fx.Int64(STATE) + fx.Int64(opaque_i32(fx.Int32(word) * fx.Int32(4))),
+                fx.Int32(1),
+            )
+            fx.ptr_store(fx.Int32(t_), lds_typed_ptr(wl, T.i32))
+        fx.barrier()
+        return _u32(fx.ptr_load(lds_typed_ptr(wl, T.i32), result_type=T.i32))
+
+    @comm_ops.traced
+    def _g1(lds, bid, rows, r, c):
+        x, w1 = _ctx(bid, 0), _ctx(bid, 3)
+        row0, col0 = r * fx.Int32(BM), c * fx.Int32(NO1)
+        accs = _quad(
+            lds, _bf16_buf(x, rows * fx.Int32(H * 2)), _bf16_buf(w1), row0 * fx.Int32(H),
+            (row0 + fx.Int32(BM // 2)) * fx.Int32(H), col0 * fx.Int32(H), (fx.Int32(NI) + col0) * fx.Int32(H), H, BM, BN,
+        )  # fmt: skip
+        _quad_store(accs, fx.Int64(Q), rows, row0, col0, NI, BM, BN, True, cm=WT_CM)
+        _publish(fx.Int32(PH_W0) + r)
+
+    @comm_ops.traced
+    def _g2(lds, bid, rows, r, n):
+        # GEMM2 row block r (BM2 rows) inside GEMM1 row block r // (BM / BM2)
+        _wait(fx.Int32(PH_W0) + r // fx.Int32(BM // BM2), fx.Int32(NC1))
+        out, w2 = _ctx(bid, 2), _ctx(bid, 4)
+        row0, col0 = r * fx.Int32(BM2), n * fx.Int32(BN2)
+        accs = _quad(
+            lds, _bf16_buf(fx.Int64(Q), rows * fx.Int32(NI * 2)), _bf16_buf(w2), row0 * fx.Int32(NI),
+            (row0 + fx.Int32(BM2 // 2)) * fx.Int32(NI), col0 * fx.Int32(NI), (col0 + fx.Int32(BN2 // 2)) * fx.Int32(NI),
+            NI, BM2, BN2,
+        )  # fmt: skip
+        _quad_store(accs, out, rows, row0, col0, H, BM2, BN2, False)
+
+    @comm_ops.traced
+    def run(lds, bid):
+        """A workgroup >= 1, after its GEMM2 phase: GEMM1 units until every GEMM1 queue is empty, then GEMM2 units."""
+        rows = fx.Int32(_ctx(bid, 1))
+        nrb = (rows + fx.Int32(BM - 1)) // fx.Int32(BM)
+        nrb2 = (rows + fx.Int32(BM2 - 1)) // fx.Int32(BM2)
+        wl = fx.Int32(fx.ptrtoint(lds.W_lds.ptr))
+        xcd = fx.Int32(bid) % fx.Int32(XCDS)
+        for k in range(0, XCDS, 1):
+            x = (xcd + fx.Int32(k)) % fx.Int32(XCDS)
+            k1 = (fx.Int32(NC1 + XCDS - 1) - x) // fx.Int32(XCDS)
+            u_ = _take(wl, x)
+            while u_ < nrb * k1:
+                r = u_ // k1
+                _g1(lds, bid, rows, r, x + (u_ - r * k1) * fx.Int32(XCDS))
+                u_ = _take(wl, x)
+        # the middle's ticket whose row block was not complete (every GEMM1 ticket is taken now: its wait ends)
+        pend = fx.Int32(_ctx(bid, 7)) - fx.Int32(1)
+        if pend >= fx.Int32(0):
+            k2 = (fx.Int32(NC2 + XCDS - 1) - xcd) // fx.Int32(XCDS)
+            r = pend // k2
+            _g2(lds, bid, rows, r, xcd + (pend - r * k2) * fx.Int32(XCDS))
+        for k in range(0, XCDS, 1):
+            x = (xcd + fx.Int32(k)) % fx.Int32(XCDS)
+            k2 = (fx.Int32(NC2 + XCDS - 1) - x) // fx.Int32(XCDS)
+            v_ = _take(wl, fx.Int32(XCDS) + x)
+            while v_ < nrb2 * k2:
+                r = v_ // k2
+                _g2(lds, bid, rows, r, x + (v_ - r * k2) * fx.Int32(XCDS))
+                v_ = _take(wl, fx.Int32(XCDS) + x)
+
+    @comm_ops.traced
+    def front_unit(lds, bid):
+        """A worker before its first routed tile: one GEMM1 unit of its XCD's queue if it is one of the XCD's first
+        ``front`` workers and the queue has one."""
+        # the entry's words are this workgroup's own stores: retired before they are read back
+        rocdl.s_waitcnt(vmcnt=0)
+        fx.barrier()
+        rows = fx.Int32(_ctx(bid, 1))
+        budget = fx.Int32(_ctx(bid, 5))
+        nrb = (rows + fx.Int32(BM - 1)) // fx.Int32(BM)
+        x = fx.Int32(bid) % fx.Int32(XCDS)
+        k1 = (fx.Int32(NC1 + XCDS - 1) - x) // fx.Int32(XCDS)
+        if (nrb > fx.Int32(0)) & (budget > fx.Int32(0)):
+            wl = fx.Int32(fx.ptrtoint(lds.W_lds.ptr))
+            # thread 0: a front place of this XCD, then (if one was left) a ticket of its GEMM1 queue
+            fx.barrier()
+            if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+                c_ = comm_ops.atomic_add_agent(_cnt(fx.Int32(_FQ) + x), fx.Int32(1))
+                t_ = fx.Int32(1 << 30)
+                if fx.Int32(c_) < budget:
+                    t_ = fx.Int32(comm_ops.atomic_add_agent(_cnt(x), fx.Int32(1)))
+                fx.ptr_store(fx.Int32(t_), lds_typed_ptr(wl, T.i32))
+            fx.barrier()
+            u_ = _u32(fx.ptr_load(lds_typed_ptr(wl, T.i32), result_type=T.i32))
+            if u_ < nrb * k1:
+                r = u_ // k1
+                _g1(lds, bid, rows, r, x + (u_ - r * k1) * fx.Int32(XCDS))
+            fx.barrier()
+
+    @comm_ops.traced
+    def middle_unit(lds, bid):
+        """A worker between its GEMM1 and GEMM2 phases (the call's middle flag): one GEMM2 unit of its XCD's queue if
+        the queue's next one looks complete (one look at its row block's count); a ticket whose row block turns out
+        not complete goes to the tail."""
+        rows = fx.Int32(_ctx(bid, 1))
+        on = fx.Int32(_ctx(bid, 6))
+        nrb2 = (rows + fx.Int32(BM2 - 1)) // fx.Int32(BM2)
+        x = fx.Int32(bid) % fx.Int32(XCDS)
+        k2 = (fx.Int32(NC2 + XCDS - 1) - x) // fx.Int32(XCDS)
+        if (on != fx.Int32(0)) & (nrb2 > fx.Int32(0)):
+            wl = fx.Int32(fx.ptrtoint(lds.W_lds.ptr))
+            fx.barrier()
+            if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+                t_ = fx.Int32(1 << 30)
+                h_ = fx.Int32(comm_ops.load_i32_global_system(_cnt(fx.Int32(XCDS) + x)))
+                if h_ < nrb2 * k2:
+                    c_ = fx.Int32(
+                        comm_ops.load_i32_global_system(
+                            _cnt(fx.Int32(PH_W0) + (h_ // k2) // fx.Int32(BM // BM2))
+                        )
+                    )
+                    if c_ >= fx.Int32(NC1):
+                        t_ = fx.Int32(
+                            comm_ops.atomic_add_agent(
+                                _cnt(fx.Int32(XCDS) + x), fx.Int32(1)
+                            )
+                        )
+                        if t_ < nrb2 * k2:
+                            c2_ = fx.Int32(
+                                comm_ops.load_i32_global_system(
+                                    _cnt(
+                                        fx.Int32(PH_W0)
+                                        + (t_ // k2) // fx.Int32(BM // BM2)
+                                    )
+                                )
+                            )
+                            if c2_ < fx.Int32(NC1):
+                                # not complete: the tail runs it, after this workgroup's GEMM1 queues are empty
+                                _st64(
+                                    fx.Int32(bid) * fx.Int32(PH_CTX_W) + fx.Int32(7),
+                                    fx.Int64(t_ + fx.Int32(1)),
+                                )
+                                t_ = fx.Int32(1 << 30)
+                fx.ptr_store(fx.Int32(t_), lds_typed_ptr(wl, T.i32))
+            fx.barrier()
+            v_ = _u32(fx.ptr_load(lds_typed_ptr(wl, T.i32), result_type=T.i32))
+            if v_ < nrb2 * k2:
+                r = v_ // k2
+                _g2(lds, bid, rows, r, x + (v_ - r * k2) * fx.Int32(XCDS))
+            fx.barrier()
+
+    return SimpleNamespace(
+        storage=PhaseLds,
+        enter=enter,
+        run=run,
+        middle=middle_unit,
+        front=front_unit if FRONT else None,
+        words=phase_words(max_tok, BM),
+        state=STATE,
+        plane=True,
+        ver=f"b{VER}q{BM}x{BN}"
+        + ("" if (BM2, BN2) == (BM, BN) else f"q{BM2}x{BN2}")
+        + (f"f{FRONT}" if FRONT else ""),
+        key=repr((VER, H, NI, BM, BN, BM2, BN2, int(max_tok), STATE, CTX, Q, FRONT)),
+    )
 
 
 # --- the op's side ------------------------------------------------------------------------------------------------
@@ -789,12 +1071,15 @@ class SharedBf16:
 
 
 __all__ = [
+    "PH_CTX_W",
     "QuadTile",
     "RingTile",
     "Rows",
     "SharedBf16",
     "build_gemm",
     "check",
+    "make_phase",
+    "phase_words",
     "tile_of",
     "units_of",
 ]

@@ -841,6 +841,7 @@ def make_shared_phase(
         entry=entry,
         stash=stash,
         run=run,
+        plane=False,
         words=sh_state_words(max_tok),
         state=STATE,
         ver=f"{SH_VER}{'f4' if FP4 else ''}",

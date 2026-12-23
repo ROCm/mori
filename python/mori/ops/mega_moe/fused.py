@@ -218,7 +218,8 @@ def compile_fused(
     words=): the lever-2 state (``lever2``), zeroed after handoff B. ``land`` = dict(off_flags=, off_counter=,
     end_word=, npes=, rank=) of the combine's window layout: the trace build's landing stamps.
     ``shared``: ``shared_big.make_shared_phase``'s phase (the shared expert, after the GEMM2 phase, into the call's
-    output; ``sh_w1`` .. ``sh_s2``: the call's shared weights, 0 without), or None. ``comb_lds``: the combine's LDS
+    output, or a ``plane`` one's rows ``sh_x`` -> ``sh_out``; ``sh_w1`` .. ``sh_s2``: the call's shared weights, 0
+    without), or None. ``comb_lds``: the combine's LDS
     struct (``stage2.COMB_LDS``), or None.
     """
     assert 512 % comb_block == 0
@@ -254,6 +255,8 @@ def compile_fused(
     SH_ON = int(shared is not None)
     # the shared phase's addresses and shape, in the JIT key
     SH_KEY = str(shared.key) if SH_ON else ""
+    # the phase's rows, x and output are the caller's (sh_x | rows << 48, sh_out), not the call's
+    SH_PLANE = bool(SH_ON and shared.plane)
     SH_STATE, SH_WORDS = (int(shared.state), int(shared.words)) if SH_ON else (0, 0)
     # the GEMM2 body is part of this kernel: its build (name, with the version of its helpers) in the name and key
     G2_NAME, G2V = str(g2["name"]), int(g2["ver"])
@@ -313,7 +316,7 @@ def compile_fused(
         p_trace: fx.Int64, p_done: fx.Int64, p_qdone: fx.Int64, p_tokens: fx.Int32,
         g2_A: fx.Tensor, g2_B_T: fx.Tensor, g2_A_scale: fx.Tensor, g2_B_scale: fx.Tensor, g2_p2p: fx.Int64,
         g2_tab: fx.Int64, arg_hbar: fx.Int64, g2_out: fx.Int64, sh_w1: fx.Int64, sh_s1: fx.Int64,
-        sh_w2: fx.Int64, sh_s2: fx.Int64,
+        sh_w2: fx.Int64, sh_s2: fx.Int64, sh_x: fx.Int64, sh_out: fx.Int64,
     ):
     # fmt: on
         _ = COMB_KEY
@@ -333,7 +336,15 @@ def compile_fused(
         if const_expr(SH_ON):
             # the shared phase's per-call scalars, read back after GEMM2 (no argument live through the phases)
             if tid == fx.Int32(0):
-                shared.entry(bid, p_x, p_tokens)
+                if const_expr(SH_PLANE):
+                    shared.enter(bid, sh_x, sh_out, sh_w1, sh_s1, sh_w2, sh_s2)
+                else:
+                    shared.entry(bid, p_x, p_tokens)
+        if const_expr(SH_ON and getattr(shared, "front", None) is not None):
+            # the shared phase's front units: a worker between its layout and its first GEMM1 tile
+            from . import gemm1 as _g1m
+
+            _g1m.FRONT_HOOK[0] = lambda b_: shared.front(lu_.sh.peek(), b_)
         _phase(k1, s1v, out=out, x=x, w=w, scale_w=scale_w, tile_row_base=tile_row_base,
                tile_input_base=tile_input_base, expert_ids=expert_ids, num_valid_ids=num_valid_ids,
                out_scale=out_scale, rowmap=rowmap, nvm=nvm, arg_dev_comm=arg_dev_comm, arg_win=arg_win,
@@ -365,11 +376,15 @@ def compile_fused(
             tab[fx.Int32(G2_TAB.index("c_out"))] = fx.Int64(g2_out) & fx.Int64((1 << 48) - 1)
             # masked: tokens == 1 << 15 sets bit 63, and >> is an arithmetic shift
             tab[fx.Int32(G2_TAB.index("c_tokens"))] = (fx.Int64(g2_out) >> fx.Int64(48)) & fx.Int64(0xFFFF)
-        if const_expr(SH_ON):
+        if const_expr(SH_ON and not SH_PLANE):
             # here, where g2_out is loaded anyway: the shared weights are dead before GEMM2
             if tid == fx.Int32(0):
                 shared.stash(bid, fx.Int64(g2_out) & fx.Int64((1 << 48) - 1), (sh_w1, sh_s1, sh_w2, sh_s2))
 
+        if const_expr(SH_ON and getattr(shared, "middle", None) is not None):
+            # the shared phase's middle units: a worker between its GEMM1 and GEMM2 phases (LDS: neither's)
+            if bid != fx.Int32(0):
+                shared.middle(lu_.sh.peek(), bid)
         if const_expr(not S1_ONLY):
             _phase(k2, s2v, A=g2_A, B_T=g2_B_T, A_scale=g2_A_scale, B_scale=g2_B_scale, p2p=g2_p2p,
                    c_m=fx.Int32(tv("c_m")), tile_end=tv("tile_end"), stids=tv("stids"), sweights=tv("sweights"),
@@ -468,7 +483,7 @@ def compile_fused(
         p_trace: fx.Int64, p_done: fx.Int64, p_qdone: fx.Int64, p_tokens: fx.Int32,
         g2_A: fx.Tensor, g2_B_T: fx.Tensor, g2_A_scale: fx.Tensor, g2_B_scale: fx.Tensor, g2_p2p: fx.Int64,
         g2_tab: fx.Int64, arg_hbar: fx.Int64, g2_out: fx.Int64, sh_w1: fx.Int64, sh_s1: fx.Int64,
-        sh_w2: fx.Int64, sh_s2: fx.Int64, stream: fx.Stream,
+        sh_w2: fx.Int64, sh_s2: fx.Int64, sh_x: fx.Int64, sh_out: fx.Int64, stream: fx.Stream,
     ):
     # fmt: on
         fused(out, x, w, scale_w, tile_row_base, tile_input_base, expert_ids, num_valid_ids, out_scale, rowmap,
@@ -476,7 +491,7 @@ def compile_fused(
               arg_hist, arg_cursor, arg_lbar, arg_srcmap, arg_wts, arg_eids, arg_trb, arg_tib, arg_nv, arg_met,
               arg_ete, arg_sched, p_ids, p_x, p_row_tok, p_rowpos, p_cum, p_hist, p_cursor, p_bar, p_wts,
               p_trace, p_done, p_qdone, p_tokens, g2_A, g2_B_T, g2_A_scale, g2_B_scale, g2_p2p, g2_tab,
-              arg_hbar, g2_out, sh_w1, sh_s1, sh_w2, sh_s2,
+              arg_hbar, g2_out, sh_w1, sh_s1, sh_w2, sh_s2, sh_x, sh_out,
               value_attrs={"rocdl.waves_per_eu": WPE, "rocdl.flat_work_group_size": "512,512"},
               ).launch(grid=(num_cu, 1, 1), block=(512, 1, 1), stream=stream)
 

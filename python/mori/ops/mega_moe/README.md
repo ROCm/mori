@@ -36,10 +36,11 @@ aiter's license notice and its source.
 | DeepSeek V4.1 Flash | 4 | 384 (96) | 5120, 2304, 6 | `silu`, limit 10 | yes | yes (FP8, 32x32 block scales), prefill too | 8192 (32768 with `comb_rows="fp8"`) |
 | DeepSeek V4 Pro | 8 | 384 (48) | 7168, 3072, 6 | `silu`, limit 10 | yes | yes (FP8, 128x128 block scales), prefill too | 8192 |
 | DeepSeek V4 Pro | 4 | 384 (96) | 7168, 3072, 6 | `silu`, limit 10 | yes | yes (FP8, 128x128 block scales), prefill too | 8192 (16384 with `comb_rows="fp8"`) |
-| Kimi K3 (routed experts) | 8 | 896 (112) | 3584 (latent), 3072, 16 | `situv2`, betas 4 and 25 | yes | no | 4096 |
+| Kimi K3 (routed experts) | 8 | 896 (112) | 3584 (latent), 3072, 16 | `situv2`, betas 4 and 25 | yes | a second output (BF16), in the big-path launch up to 3072 tokens a pass | 4096 |
 
-- Prefill: every layout above but Kimi K3 computes the shared expert in the
-  big-path launch too (`shared_inter=`).
+- Prefill: every layout above computes the shared expert in the big-path
+  launch too (`shared_inter=`; Kimi K3 as a second output, passes of up to
+  3072 tokens a rank).
 - The fused shared expert takes FP8 weights, and MiniMax M3's MXFP4
   checkpoint.
 - A call larger than one pass runs as several passes inside the call, up to
@@ -48,9 +49,14 @@ aiter's license notice and its source.
 - Kimi K3: the op computes the routed experts of its latent MoE. Pass `x`
   after `routed_expert_down_proj` (hidden 3584) and apply the norm and the
   up-projection to the result. Its shared expert takes the full hidden states
-  and is added after the up-projection, so run it outside the op:
-  `shared_inter=` raises `ValueError`, and `shared_dense=` would add it too
-  early. EP8 only: at EP4 a rank would own 224 experts (`ValueError`).
+  and is added after the up-projection: with `shared_inter=6144,
+  shared_hidden=7168` (BF16 weights as in the checkpoint) a call takes
+  `shared_x=` and returns `(routed, shared)`. On the big path a pass of up to
+  3072 tokens a rank computes it in the op's kernel (workgroups take its GEMM1
+  units before their first routed tile and its GEMM2 units between and after
+  their routed GEMM phases); a larger pass and the small path run it as two
+  launches before the routed one. `shared_dense=` would add it too early. EP8
+  only: at EP4 a rank would own 224 experts (`ValueError`).
 - **Other shapes** (another model, or EPLB / redundant experts that change the
   experts per rank): every call takes the big path, decode included. The small
   path stays off with the default `small=None`; an explicit `small=256` /

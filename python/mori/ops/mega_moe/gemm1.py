@@ -127,6 +127,11 @@ TRACE_ITEMS = (TRACE_STRIDE - 8) // TRACE_SLOTS
 RF_TILE, RF_NEXT = 0, 1  # ``ready_first``: words of the ``rf`` LDS array
 
 
+#: ``front_hook``: the function a worker calls between its layout and its first tile, ``f(bid)``; the op's kernel sets
+#: it while it traces this phase (``fused``)
+FRONT_HOOK = [None]
+
+
 def pool_bytes(sort_block_m, tile_n, tile_k=256):
     """Bytes of a workgroup's LDS pool: the A k-step double buffer or the C tile, whichever is larger.
     The comm workgroup (0) runs no tile; with ``ready_first`` its pool holds the scheduler's tile table.
@@ -255,7 +260,7 @@ def compile_gemm1_sdma(
     short_rows: int = 0, mid_rows: int = 0, fx_bits: int = 0, act: str = "silu", swiglu_alpha: float = 1.702,
     situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
     lay1: bool = False, khm: int = 0, epi_t0: int = 0, l2_g2bm: int = 256, early_wgs: int = 0,
-    early_frac: int = 0, fold_rows: int = 0, mrg: tuple = (), xcd_tile: bool = False,
+    early_frac: int = 0, fold_rows: int = 0, mrg: tuple = (), xcd_tile: bool = False, front_hook: int = 0,
 ):
     # fmt: on
     """Persistent GEMM1, one workgroup per CU, flat (m tile, n tile) work item per step.
@@ -556,6 +561,8 @@ def compile_gemm1_sdma(
     # [8 * bid + 0] body entry, [+1] layout done (workers), [+2] tile loop / comm role end, [+3] tiles run,
     # [+4] prepare done, [+5] first tile ready (hoisted loop), [+6] layout: routes seen, [+7] layout: counted
     PH_ADDR = int(ph_addr)
+    # a worker calls FRONT_HOOK[0](bid) between its layout and its first tile (the op's kernel sets it while tracing)
+    FRONT = int(front_hook)
     # lever 2 (``lever2``; only inside the one-launch kernel): the epilogue's stores written through, and each
     # tile published (one tile late) on its GEMM2 row tile's counter at ``l2_state``; the tile that completes a row
     # tile sets its ``done`` word and appends it to the ready queue (only the trace records use it)
@@ -614,6 +621,7 @@ def compile_gemm1_sdma(
                       + ("_el" if epi_lean else "")
                       + ("_da1" if device_arm else "")
                       + ("_ph" if ph_addr else "")
+                      + ("_fh" if FRONT else "")
                       + ("_l2" if l2_state else "")
                       + (f"_g2bm{L2_G2BM}" if L2_G2BM != 256 else "")
                       + (f"_sh{SHORT}" if SHORT else "") + (f"m{MID}" if MID else "") + (f"f{FOLD}" if FOLD else "")
@@ -1087,6 +1095,9 @@ def compile_gemm1_sdma(
                     )
                 stamp(trace_buf, fx.Int32(1))
                 ph(1)
+                if const_expr(FRONT):
+                    # nothing of this workgroup is in LDS here: the layout is done, lever 2's table not yet written
+                    FRONT_HOOK[0](bid)
                 if const_expr(L2_STATE):
                     # lever 2: the row-tile table of this call's layout (acquired above), no tile pending yet
                     l2t_addr = fx.Int64(fx.ptrtoint(lds.l2t.ptr))
