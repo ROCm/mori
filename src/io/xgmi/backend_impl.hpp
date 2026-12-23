@@ -123,13 +123,17 @@ class XgmiBackend : public Backend {
     // Bound retained storage to 192 KiB on each side per active stream.
     static constexpr size_t kMaxSegments = 8192;
     ~ScatterGatherBuffer();
-    bool TryAcquire();
+    // Allocates on first use. False if there is no device buffer to use.
+    bool Init();
+    // The pinned area, or nullptr while its previous upload is still pending.
+    size_t* AcquireHost();
 
     std::mutex mu;
     size_t* host{nullptr};
     size_t* device{nullptr};
     hipEvent_t uploaded{nullptr};
-    bool disabled{false};
+    bool initialized{false};
+    bool hostUsable{false};
   };
   ScatterGatherBuffer& GetScatterGatherBuffer(hipStream_t stream);
 

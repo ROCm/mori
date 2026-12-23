@@ -369,22 +369,26 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
     size_t numSegs = segments.size();
     size_t metaBytes = numSegs * sizeof(size_t) * 3;
 
-    // Keep the upload and its kernel together on this stream. Other streams
-    // can submit independently. A busy or oversized batch uses temporary storage.
+    // Keep the upload and its kernel together on this stream, so that stream order
+    // protects the device buffer. Other streams can submit independently. Only an
+    // oversized batch, or a stream without a buffer, allocates device memory.
     XgmiBackend::ScatterGatherBuffer* buffer = nullptr;
     std::unique_lock<std::mutex> submit;
     if (numSegs <= XgmiBackend::ScatterGatherBuffer::kMaxSegments) {
       auto& slot = backend->GetScatterGatherBuffer(stream);
       submit = std::unique_lock<std::mutex>(slot.mu);
-      if (slot.TryAcquire()) {
+      if (slot.Init()) {
         buffer = &slot;
       } else {
         submit.unlock();
       }
     }
 
-    std::vector<size_t> hostMeta(buffer ? 0 : numSegs * 3);
-    size_t* hSrcOff = buffer ? buffer->host : hostMeta.data();
+    // While the previous upload still reads the pinned area, upload from pageable
+    // memory instead: hipMemcpyAsync has read it when it returns.
+    size_t* pinned = buffer ? buffer->AcquireHost() : nullptr;
+    std::vector<size_t> hostMeta(pinned ? 0 : numSegs * 3);
+    size_t* hSrcOff = pinned ? pinned : hostMeta.data();
     size_t* hDstOff = hSrcOff + numSegs;
     size_t* hSizes = hDstOff + numSegs;
     for (size_t i = 0; i < numSegs; ++i) {
@@ -405,10 +409,10 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
         if (!buffer) (void)hipFree(dMeta);
         MORI_IO_WARN("XGMI: scatter/gather metadata upload failed, falling back to hipMemcpy");
         useKernel = false;
-      } else if (buffer && hipEventRecord(buffer->uploaded, stream) != hipSuccess) {
-        // The upload was submitted but we cannot tell when the host buffer is reusable.
-        buffer->disabled = true;
-        MORI_IO_WARN("XGMI: cannot track metadata upload, disabling reuse on this stream");
+      } else if (pinned && hipEventRecord(buffer->uploaded, stream) != hipSuccess) {
+        // The upload was submitted but we cannot tell when the pinned area is reusable.
+        buffer->hostUsable = false;
+        MORI_IO_WARN("XGMI: cannot track metadata upload, no longer using pinned staging");
       }
     }
 
@@ -570,35 +574,41 @@ XgmiBackend::ScatterGatherBuffer::~ScatterGatherBuffer() {
   if (host) (void)hipHostFree(host);
 }
 
-bool XgmiBackend::ScatterGatherBuffer::TryAcquire() {
-  if (disabled) return false;
-  if (uploaded) {
-    // Stream order protects the device copy. Only the host staging area
-    // needs a check, and only until its previous H2D copy has finished.
-    hipError_t err = hipEventQuery(uploaded);
-    if (err == hipSuccess) return true;
-    if (err == hipErrorNotReady) {
-      (void)hipGetLastError();
-    } else {
-      disabled = true;
-      MORI_IO_WARN("XGMI: metadata upload query failed: {}", hipGetErrorString(err));
-    }
-    return false;
-  }
+bool XgmiBackend::ScatterGatherBuffer::Init() {
+  if (initialized) return device != nullptr;
+  initialized = true;
 
   constexpr size_t bytes = kMaxSegments * 3 * sizeof(size_t);
-  if (hipEventCreateWithFlags(&uploaded, hipEventDisableTiming) == hipSuccess) {
-    if (hipHostMalloc(reinterpret_cast<void**>(&host), bytes, hipHostMallocDefault) == hipSuccess) {
-      if (hipMalloc(&device, bytes) == hipSuccess) return true;
-      (void)hipHostFree(host);
-    }
-    (void)hipEventDestroy(uploaded);
+  if (hipMalloc(&device, bytes) != hipSuccess) {
+    device = nullptr;
+    MORI_IO_WARN("XGMI: cannot cache scatter/gather metadata, using temporary storage");
+    return false;
   }
-  host = device = nullptr;
-  uploaded = nullptr;
-  disabled = true;
-  MORI_IO_WARN("XGMI: cannot cache scatter/gather metadata, using temporary storage");
-  return false;
+  if (hipEventCreateWithFlags(&uploaded, hipEventDisableTiming) != hipSuccess) {
+    uploaded = nullptr;
+  } else if (hipHostMalloc(reinterpret_cast<void**>(&host), bytes, hipHostMallocDefault) !=
+             hipSuccess) {
+    host = nullptr;
+  }
+  hostUsable = host != nullptr;
+  if (!hostUsable) {
+    MORI_IO_WARN("XGMI: no pinned staging for scatter/gather metadata, using pageable memory");
+  }
+  return true;
+}
+
+size_t* XgmiBackend::ScatterGatherBuffer::AcquireHost() {
+  if (!hostUsable) return nullptr;
+  // Success as well when nothing was uploaded yet.
+  hipError_t err = hipEventQuery(uploaded);
+  if (err == hipSuccess) return host;
+  if (err == hipErrorNotReady) {
+    (void)hipGetLastError();
+  } else {
+    hostUsable = false;
+    MORI_IO_WARN("XGMI: metadata upload query failed: {}", hipGetErrorString(err));
+  }
+  return nullptr;
 }
 
 XgmiBackend::ScatterGatherBuffer& XgmiBackend::GetScatterGatherBuffer(hipStream_t stream) {
