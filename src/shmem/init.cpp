@@ -33,6 +33,7 @@
 #include <iostream>
 #include <memory>
 #include <random>
+#include <vector>
 
 #include "hip/hip_runtime_api.h"
 #include "mori/application/application.hpp"
@@ -291,6 +292,18 @@ static bool TryInitializeVMMHeap(ShmemStates* states, application::HeapType heap
     return false;
   }
 
+  // The host proxy posts a transfer with one key per object; VMM chunks each have their own.
+  application::Context* context = states->rdmaStates->commContext;
+  if (context->IsProxyEnabled()) {
+    for (int pe = 0; pe < states->bootStates->worldSize; ++pe) {
+      if (context->GetTransportType(pe) == application::TransportType::RDMA) {
+        MORI_SHMEM_WARN(
+            "VMM heap is not supported with MORI_ENABLE_HOST_PROXY; using the static heap");
+        return false;
+      }
+    }
+  }
+
   // Parse VMM configuration from environment variables
   const char* chunkSizeEnv = std::getenv("MORI_SHMEM_VMM_CHUNK_SIZE");
   const char* vmmHeapSizeEnv = std::getenv("MORI_SHMEM_HEAP_SIZE");
@@ -316,6 +329,7 @@ static bool TryInitializeVMMHeap(ShmemStates* states, application::HeapType heap
     // Store VMM heap metadata
     states->memoryStates->useVMMHeap = true;
     states->memoryStates->vmmHeapInitialized = true;
+    vmmHeapSize = states->memoryStates->symmMemMgr->GetVMMHeapSize();
     states->memoryStates->vmmHeapVirtualSize = vmmHeapSize;
     states->memoryStates->vmmHeapChunkSize = states->memoryStates->symmMemMgr->GetVMMChunkSize();
     states->memoryStates->vmmHeapObj = states->memoryStates->symmMemMgr->GetVMMHeapObj();
@@ -349,8 +363,9 @@ void MemoryStatesInit(ShmemStates* states) {
   states->memoryStates = new MemoryStates();
   states->memoryStates->symmMemMgr =
       new application::SymmMemManager(*states->bootStates->bootNet, *context);
-  states->memoryStates->mrMgr =
-      new application::RdmaMemoryRegionManager(*context->GetRdmaDeviceContext());
+  // No RDMA device, no memory regions: P2P and SDMA address peers without them.
+  if (application::RdmaDeviceContext* rdma = context->GetRdmaDeviceContext())
+    states->memoryStates->mrMgr = new application::RdmaMemoryRegionManager(*rdma);
 
   // Handle Isolation mode (no heap allocation needed)
   if (states->mode == ShmemMode::Isolation) {
@@ -507,7 +522,7 @@ static void ConfigureHeapInfoForGpu(ShmemStates* states) {
 }
 
 // Allocate internal synchronization memory for device barriers
-static void AllocateInternalSync(ShmemStates* states) {
+static bool AllocateInternalSync(ShmemStates* states) {
   GpuStates* gpuStates = &states->gpuStates;
   constexpr size_t MORI_INTERNAL_SYNC_SIZE = 128 * sizeof(uint64_t);
   constexpr size_t ALIGNMENT = 256;
@@ -555,13 +570,13 @@ static void AllocateInternalSync(ShmemStates* states) {
       break;
   }
 
-  if (syncPtr != nullptr) {
-    gpuStates->internalSyncPtr = reinterpret_cast<uint64_t*>(syncPtr);
-    HIP_RUNTIME_CHECK(hipMemset(gpuStates->internalSyncPtr, 0, MORI_INTERNAL_SYNC_SIZE));
-    MORI_SHMEM_TRACE("Internal sync pointer allocated at 0x{:x} (mode={})",
-                     reinterpret_cast<uintptr_t>(gpuStates->internalSyncPtr),
-                     static_cast<int>(states->mode));
-  }
+  if (syncPtr == nullptr) return false;
+  gpuStates->internalSyncPtr = reinterpret_cast<uint64_t*>(syncPtr);
+  HIP_RUNTIME_CHECK(hipMemset(gpuStates->internalSyncPtr, 0, MORI_INTERNAL_SYNC_SIZE));
+  MORI_SHMEM_TRACE("Internal sync pointer allocated at 0x{:x} (mode={})",
+                   reinterpret_cast<uintptr_t>(gpuStates->internalSyncPtr),
+                   static_cast<int>(states->mode));
+  return true;
 }
 
 static void FinalizeInternalSync(const ShmemStates* states) {
@@ -593,7 +608,8 @@ static void FinalizeInternalSync(const ShmemStates* states) {
 
 // CopyGpuStatesToDevice is in runtime.cpp
 
-void GpuStateInit(ShmemStates* states) {
+// Returns false on every PE when any PE could not set up its GPU states.
+static bool GpuStateInit(ShmemStates* states) {
   // Initialize basic GPU states (in-place, no heap alloc)
   states->gpuStates = {};
   states->gpuStates.rank = states->bootStates->rank;
@@ -666,10 +682,21 @@ void GpuStateInit(ShmemStates* states) {
   ConfigureHeapInfoForGpu(states);
 
   // Allocate internal synchronization memory for device barriers
-  AllocateInternalSync(states);
+  int ok = AllocateInternalSync(states) ? 1 : 0;
+  int worldSize = states->bootStates->worldSize;
+  std::vector<int> allOk(worldSize);
+  states->bootStates->bootNet->Allgather(&ok, allOk.data(), sizeof(int));
+  for (int pe = 0; pe < worldSize; ++pe) {
+    if (allOk[pe] == 0) {
+      MORI_SHMEM_ERROR("Rank {}: internal sync buffer allocation failed on PE {}",
+                       states->bootStates->rank, pe);
+      return false;
+    }
+  }
 
   // Copy complete state to device
   CopyGpuStatesToDevice(states);
+  return true;
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -730,6 +757,8 @@ static void InitializeBootStates(ShmemStates* states, application::BootstrapNetw
 /*                                      Main Initialization                                      */
 /* ---------------------------------------------------------------------------------------------- */
 
+static void TeardownStates(ShmemStates* states);
+
 int ShmemInit(application::BootstrapNetwork* bootNet) {
   ShmemStates* states = ShmemStatesSingleton::GetInstance();
 
@@ -754,7 +783,12 @@ int ShmemInit(application::BootstrapNetwork* bootNet) {
   InitializeBootStates(states, bootNet);
   RdmaStatesInit(states);
   MemoryStatesInit(states);
-  GpuStateInit(states);
+  if (!GpuStateInit(states)) {
+    // Every PE unwinds; objects still live are released locally with the heap.
+    TeardownStates(states);
+    MORI_SHMEM_ERROR("Shmem initialization failed");
+    return -1;
+  }
 
   // Start per-NIC proxy threads if proxy mode is enabled
   if (states->rdmaStates->commContext->IsProxyEnabled() && states->gpuStates.numProxyRings > 0) {
@@ -902,6 +936,18 @@ static void FinalizeAllStates(ShmemStates* states) {
   MORI_SHMEM_TRACE("All states finalized");
 }
 
+// Everything after the internal sync buffer, also used to unwind a failed init.
+static void TeardownStates(ShmemStates* states) {
+  FinalizeGpuStates(states);
+
+  // The static heap and the GPU-side RDMA rings freed below are uncached memory.
+  int device = -1;
+  HIP_RUNTIME_CHECK(hipGetDevice(&device));
+  application::FlushL2BeforeFree(device);
+  FinalizeHeap(states);
+  FinalizeAllStates(states);
+}
+
 /* ---------------------------------------------------------------------------------------------- */
 /*                                      Main Finalization                                        */
 /* ---------------------------------------------------------------------------------------------- */
@@ -917,14 +963,8 @@ int ShmemFinalize() {
   // states->gpuStates (incl. internalSyncPtr), which would make
   // FinalizeInternalSync early-return and leak the sync memory.
   FinalizeInternalSync(states);
-  FinalizeGpuStates(states);
-
-  // The static heap and the GPU-side RDMA rings freed below are uncached memory.
-  int device = -1;
-  HIP_RUNTIME_CHECK(hipGetDevice(&device));
-  application::FlushL2BeforeFree(device);
-  FinalizeHeap(states);
-  FinalizeAllStates(states);
+  TeardownStates(states);
+  UnloadShmemModule(states);
 
   // Reset to New so the slot can be reused (e.g. SPMT test suites that run
   // multiple init/finalize cycles in the same process on the same GPU).

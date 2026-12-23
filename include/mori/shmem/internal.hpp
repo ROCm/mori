@@ -209,6 +209,7 @@ struct ShmemStates {
 // Internal functions shared between init.cpp and runtime.cpp
 void CopyGpuStatesToDevice(ShmemStates* states);
 void FinalizeRuntime(ShmemStates* states);
+void UnloadShmemModule(ShmemStates* states);
 
 class ShmemStatesSingleton {
  public:
