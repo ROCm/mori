@@ -231,6 +231,26 @@ def test_the_table_config_elsewhere(case, monkeypatch):
     assert "llvm_fn_attrs" not in config, config
 
 
+def test_the_gfx950_query_raises_rather_than_falls_back(monkeypatch):
+    """A device query that fails raises: a rank that fell back to the table alone
+    would cut the rows into other bands than its peers. With no GPU, 0."""
+    pytest.importorskip("triton")
+    torch = pytest.importorskip("torch")
+    fp8 = _fp8()
+
+    def broken(device):
+        raise RuntimeError("device query failed")
+
+    monkeypatch.setattr(fp8, "_triton_takes_llvm_fn_attrs", lambda: True)
+    monkeypatch.setattr(fp8, "_gfx950_device_cus", broken)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    with pytest.raises(RuntimeError, match="device query failed"):
+        fp8._gfx950_cus()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert fp8._gfx950_cus() == 0
+
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BENCHES = REPO_ROOT / "benchmark" / "cco" / "flydsl"
 DRIVER = Path(__file__).with_name("bench_runs.py")
@@ -446,31 +466,47 @@ def test_a2a_gemm_lands_gemm_onlys_bytes_and_needs_its_gate():
     assert not no_gate["validated"], no_gate
 
 
-def _takes_the_gfx950_tile():
-    """Whether this machine's GPUs and Triton take the gfx950 ptpc tile, asked of
-    a child process: this one makes no GPU context before its launches."""
+def _gfx950_probe():
+    """This machine's device arch, whether its Triton takes ``llvm_fn_attrs``, and
+    ``_gfx950_cus()``, asked of a child process: this one makes no GPU context
+    before its launches. A probe that fails or hangs fails the test."""
     pytest.importorskip("triton")
     probe = (
-        "from mori.ops.gemm_ar.kernels_triton_fp8 import _gfx950_cus; "
-        "print('GFX950', _gfx950_cus() > 0)"
+        "import torch; from mori.ops.gemm_ar import kernels_triton_fp8 as k; "
+        "p = torch.cuda.get_device_properties(0) if torch.cuda.is_available() else None; "
+        "arch = getattr(p, 'gcnArchName', '-').split(':')[0]; "
+        "print('GFX950', arch, k._triton_takes_llvm_fn_attrs(), k._gfx950_cus())"
     )
-    result = subprocess.run(
-        [sys.executable, "-c", probe],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    return "GFX950 True" in result.stdout
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("the gfx950 probe did not finish in 300 s")
+    found = [
+        ln.split() for ln in result.stdout.splitlines() if ln.startswith("GFX950 ")
+    ]
+    if result.returncode or not found:
+        pytest.fail(
+            f"the gfx950 probe failed (exit {result.returncode}):\n"
+            f"{result.stderr[-3000:]}"
+        )
+    _, arch, attrs, cus = found[-1]
+    return arch, attrs == "True", int(cus)
 
 
 #: Each op's runs at a shape that takes the gfx950 ptpc tile, and how many
 #: records they print: the producers split and fused, the consumers gemm-only,
-#: split and fused.
+#: split and fused. gemm_ar asks for 2 chunks: a peer's 512 rows are 2 bands of
+#: the tile, which the bench's default 8 chunks would not fit.
 GFX950_RUNS = {
     "gemm_ar": (
         "gemm_ar/bench_gemm_ar.py",
-        "--quant ptpc -m 4096 -n 4096 -k 2048",
+        "--quant ptpc -m 4096 -n 4096 -k 2048 --chunks 2",
         ["--mode split-sdma", "--mode fused-sdma"],
         2,
     ),
@@ -500,8 +536,12 @@ def test_an_op_on_the_gfx950_tile_lands_the_same_bytes(op):
     """At a shape in its range, every run of the op takes the gfx950 ptpc tile and
     validates, and every output is the first run's: a producer's fused output
     the split one's, a consumer's every output gemm-only's."""
-    if not _takes_the_gfx950_tile():
-        pytest.skip("needs gfx950 and a Triton that takes llvm_fn_attrs")
+    arch, attrs, cus = _gfx950_probe()
+    if arch != "gfx950":
+        pytest.skip(f"needs gfx950, this device is {arch}")
+    if not attrs:
+        pytest.skip("needs a Triton whose HIP backend takes llvm_fn_attrs")
+    assert cus > 0, "gfx950 with llvm_fn_attrs, but _gfx950_cus() is 0"
     bench, shape, runs, count = GFX950_RUNS[op]
     records = _launch(
         bench, [[*TRITON, *shape.split(), *r.split()] for r in runs], records=count

@@ -122,6 +122,9 @@ from mori.tensor_utils import from_gpu_ptr
 from mori.cco.device.flydsl.launch import PinnedLaunch
 
 VMM_SLACK = 512 * 1024 * 1024
+#: Pushes per destination when --chunks is not given (why 8: in main(), above
+#: where the count is computed).
+DEFAULT_CHUNKS = 8
 MODES = (
     "gemm-only",
     "split-sdma",
@@ -379,11 +382,28 @@ def run(args) -> int:
         # tile where it fits); the chunk count below is in units of its
         # BLOCK_SIZE_M, so take that before computing it.
         if triton_fp8:
-            from mori.ops.gemm_ar.kernels_triton_fp8 import gemm_ar_fp8_config
-
-            triton_cfg = gemm_ar_fp8_config(
-                args.quant, args.m, args.n, args.k, world_size=world_size
+            from mori.ops.gemm_ar.kernels_triton_fp8 import (
+                fp8_config,
+                gemm_ar_fp8_config,
             )
+
+            # gfx950's tile has 256-row bands, half as many as the tables'
+            # 128-row ones. It is taken only where it runs the requested chunks
+            # as they are, in every mode, so split and fused run one tile:
+            # halving them to fit would be another experiment, and could leave
+            # --pipe-groups not dividing them. --chunk-bands counts the tables'
+            # bands.
+            if args.chunk_bands:
+                triton_cfg = fp8_config(args.quant, args.m, args.n, args.k)
+            else:
+                triton_cfg = gemm_ar_fp8_config(
+                    args.quant,
+                    args.m,
+                    args.n,
+                    args.k,
+                    world_size=world_size,
+                    counter_chunks=args.chunks or DEFAULT_CHUNKS,
+                )
         else:
             from mori.ops.gemm_ar.kernels_triton_bf16 import bf16_config
 
@@ -425,7 +445,6 @@ def run(args) -> int:
     # settled and never reproduced in 100+ runs after; the submit lock is a
     # plain test-and-set spin, so treat a hang as possible and use `timeout`
     # when sweeping.
-    DEFAULT_CHUNKS = 8
     chunks = args.chunks if args.chunks else DEFAULT_CHUNKS
     if args.chunk_bands:
         bands = (args.m // world_size + args.block_m - 1) // args.block_m

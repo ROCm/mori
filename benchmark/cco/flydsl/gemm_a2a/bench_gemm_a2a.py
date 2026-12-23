@@ -365,6 +365,15 @@ def _validate_recv(recv, a, b, sa, sb, args, rank, world_size) -> tuple[float, b
     return worst, worst < args.tolerance
 
 
+def _chunking_holds(args, block_m: int) -> bool:
+    """Whether --chunk-plan sums to, or --chunks divides, the row tiles of
+    ``block_m`` rows: the chunking runs as requested."""
+    m_tiles = -(-args.m // block_m)
+    if args.chunk_plan:
+        return sum(int(t) for t in args.chunk_plan.split(",")) == m_tiles
+    return m_tiles % args.chunks == 0
+
+
 def _plan_case(args, world_size: int, rank: int, local_rank: int):
     """Everything one case needs before any window exists."""
     # All three want the [dst][M][shard_n] slab; only two of them push it
@@ -401,8 +410,15 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
             args.n,
             args.k,
             world_size=world_size,
-            n_stripe=args.n_stripe,
+            n_stripe=args.n_stripe if args.triton_order == "hook" else 1,
         )
+        # gfx950's tile is 256 rows, so the window's row tiles are half as many
+        # as at the tables' 128: it is taken only where --chunk-plan or --chunks
+        # holds for its row tiles as it is, in every mode.
+        if triton_cfg.get("config_source") == "gfx950" and not _chunking_holds(
+            args, math.lcm(triton_cfg["BLOCK_SIZE_M"], 128)
+        ):
+            triton_cfg = gemm_a2a_config(args.quant, args.m, args.n, args.k)
         # The window's row tile: whole Triton tiles and whole 128-row granules;
         # the chunk plan counts in it and the GEMM scales it to its own tile.
         args.block_m = math.lcm(triton_cfg["BLOCK_SIZE_M"], 128)

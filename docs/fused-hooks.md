@@ -27,7 +27,9 @@ gfx950 the ptpc GEMMs of gemm_ar, gemm_a2a, a2a_gemm and ag_gemm run a
 256x256x128 tile instead where the op's layout takes it, its tiles fill their
 waves on the GPU's CUs to 80 % or more and K is 1024 or more
 (`GFX950_PTPC_CONFIG`, with the LLVM function attributes
-`amdgpu-agpr-alloc=0,amdgpu-sched-strategy=iterative-ilp`).
+`amdgpu-agpr-alloc=0,amdgpu-sched-strategy=iterative-ilp`). Its row tile is
+256 rows, so the gemm_ar and gemm_a2a benchmarks take it only where the
+requested chunks still fit its row tiles as they are.
 
 The mainloop never changes. Only the tile a block computes, where it stores C,
 and what it calls after the stores (a producer) or before its first load of A

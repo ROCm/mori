@@ -963,24 +963,38 @@ GFX950_PTPC_MIN_WAVE_FILL = 0.8
 GFX950_PTPC_MIN_K = 1024
 
 
-@functools.lru_cache(maxsize=None)
-def _gfx950_cus() -> int:
-    """The current device's CU count if it is gfx950 and Triton's HIP backend
-    takes ``llvm_fn_attrs``, else 0: without the attributes the tile spills, so it
-    is not used."""
+def _triton_takes_llvm_fn_attrs() -> bool:
+    """Whether Triton's HIP backend takes ``llvm_fn_attrs``: without the
+    attributes the tile spills, so it is not used."""
     try:
         from triton.backends.amd.compiler import HIPOptions
+    except ImportError:  # a Triton without the AMD backend
+        return False
+    return "llvm_fn_attrs" in HIPOptions.__dataclass_fields__
 
-        if "llvm_fn_attrs" not in HIPOptions.__dataclass_fields__:
-            return 0
-        active = triton.runtime.driver.active
-        target = active.get_current_target()
-        if target.backend != "hip" or str(target.arch).split(":")[0] != "gfx950":
-            return 0
-        props = active.utils.get_device_properties(active.get_current_device())
-        return int(props["multiprocessor_count"])
-    except Exception:  # no HIP driver (a host without GPUs) or no AMD backend
+
+def _gfx950_cus() -> int:
+    """The current device's CU count if it is gfx950 and Triton takes
+    ``llvm_fn_attrs``, else 0 (also on a host without a GPU). The ranks of a fused
+    op have to run the same tile. Every rank of a node gets the same answer here,
+    so a device query that fails raises: it never turns into a 0 on one rank."""
+    if not _triton_takes_llvm_fn_attrs():
         return 0
+    import torch
+
+    if not torch.cuda.is_available():
+        return 0
+    return _gfx950_device_cus(torch.cuda.current_device())
+
+
+@functools.lru_cache(maxsize=None)
+def _gfx950_device_cus(device: int) -> int:
+    """``_gfx950_cus`` of ``device``, the current device: queried once per device."""
+    active = triton.runtime.driver.active
+    target = active.get_current_target()
+    if target.backend != "hip" or str(target.arch).split(":")[0] != "gfx950":
+        return 0
+    return int(active.utils.get_device_properties(device)["multiprocessor_count"])
 
 
 def _gfx950_ptpc_config(M: int, N: int, K: int, fits) -> dict | None:
@@ -1146,8 +1160,9 @@ def compile_triton_gemm_scatter_fp8(
             N,
             K,
             world_size=ws,
-            counter_chunks=cfg.counter_chunks if fuse else 1,
-            chunk_bands=chunk_bands if fuse else 0,
+            # fused or not, so a split and a fused compile of one cfg run one tile
+            counter_chunks=cfg.counter_chunks,
+            chunk_bands=chunk_bands,
         )
     config = dict(config)
     BM, BN, BK = (config[k] for k in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"))

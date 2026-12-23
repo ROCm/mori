@@ -999,7 +999,8 @@ def gemm_a2a_config(
     """The tuned launch configuration for ``quant``'s GEMM of ``[M, K] x [N, K]^T``
     (``fp8_config``). Given ``world_size``, on gfx950 it is mori's ptpc tile where
     that tile is whole in a destination's ``N // world_size`` shard, ``n_stripe``
-    divides the shard's N tiles and the tile is whole in ``M`` and ``K``."""
+    (the hook walk's; 1 for the kernel's own order) divides the shard's N tiles
+    and the tile is whole in ``M`` and ``K``."""
 
     def fits(bm, bn, bk):
         if world_size is None or N % world_size:
@@ -1056,7 +1057,9 @@ def compile_triton_gemm_a2a(
     ws, M, N = cfg.world_size, cfg.m, cfg.n
     shard_n = cfg.shard_n
     if config is None:
-        config = gemm_a2a_config(quant, M, N, K, world_size=ws, n_stripe=n_stripe)
+        config = gemm_a2a_config(
+            quant, M, N, K, world_size=ws, n_stripe=n_stripe if order == "hook" else 1
+        )
         if cfg.staged and cfg.block_m % config["BLOCK_SIZE_M"]:
             config = gemm_a2a_config(quant, M, N, K)
     config = dict(config)
