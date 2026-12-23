@@ -481,7 +481,7 @@ class SmallPath:
                 kw.update({k: v for k, v in sh_kw.items() if own or k in params})
             kw.update(ov)
             # a knob set for the routed instance does not reach a shared one's refused keys
-            _drop(sh_drop)
+            _drop({(bb, k) for bb, k in sh_drop if k in cfg.SH_REFUSED_KEYS})
             if self.shared:
                 kw = cfg.fit_shared(kw)
             kw.update(extra)

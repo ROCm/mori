@@ -709,6 +709,8 @@ EXTRA_KWARGS = (
     "g1_cache_follow",
     "w_reuse",
     "tile16",
+    "sh_shard",
+    "sh_xq_fix",
 )
 #: aiter kernel kwargs that some of aiter's rows leave at the kernel's default (0), which OVERRIDES may set
 DEFAULT_KWARGS = ("en_order",)
@@ -5089,20 +5091,19 @@ SH_AITER_ROWS = {
 #: mori's token buckets past aiter's, {layout: {cap: {bucket: source}}}: the bucket runs its source's row, OVERRIDES
 #: included (its own entry on top):
 #: - M3 EP8 cap 512's 176: T 152-215 on bucket 128's build;
-#: - M3 EP4's 192: T 160-223 on bucket 128's build (front_split), routed only (SH_SKIP_EXTRA);
+#: - M3 EP4's 192: T 160-223 on bucket 128's build, routed only (SH_SKIP_EXTRA);
 #: - the upper part of a bucket's range on the next bucket's build: M3 EP8 416 (T 336-463) and M3 EP4 384
 #:   (T 320-447) on bucket 512's; V4 Pro EP8 splits bucket 256's range past T 256 in four: 258 / 340 on its build
-#:   with g2_pf 1 (FRONT_ROWS), 366 on its build, 370 on bucket 512's. Routed only.
+#:   with g2_pf 1 (FRONT_ROWS), 366 on its build, 370 on bucket 512's. Routed only but M3 EP4's 384.
 EXTRA_BUCKETS = {
     LAYOUT: {512: {176: 128, 416: 512}},
     LAYOUT_EP4: {256: {192: 128}, 512: {192: 128, 384: 512}},
     LAYOUT_V4P8: {512: {258: 256, 340: 256, 366: 256, 370: 512}},
 }
-#: extra buckets the shared-expert mode does not take: EP4's 192 is for bucket 128's front_split, which shared drops
-#: (M3 EP8 416, M3 EP4 384, V4 Pro EP8 258 / 340 / 366 / 370: routed only)
+#: extra buckets the shared-expert mode does not take
 SH_SKIP_EXTRA = {
     LAYOUT: (416,),
-    LAYOUT_EP4: (192, 384),
+    LAYOUT_EP4: (192,),
     LAYOUT_V4P8: (258, 340, 366, 370),
 }
 #: extra buckets of the shared-expert mode only (as EXTRA_BUCKETS): on bucket 512's build M3 EP8 and V4 Pro EP4 385
@@ -5378,7 +5379,9 @@ SH_FORMAT = {
 #: shared-expert mode, buckets below 128 rows: at most this many producer CTAs, so the GEMM1 units find CTAs
 #: without a producer
 SH_DISPATCH_CU, SH_DISPATCH_CU_BELOW = 224, 128
-#: the arrive dispatch's keys (ARRIVE_ROWS), routed only
+#: keys the kernel refuses next to the shared units
+SH_REFUSED_KEYS = ("g1_hand", "g_deal", "front_split", "w2s_touch")
+#: the keys ARRIVE_ROWS sets for the routed kernels; the shared mode has its own values (SH_KWARGS)
 _SH_ARRIVE_KEYS = (
     "arrive",
     "g1_cache_follow",
@@ -5389,9 +5392,9 @@ _SH_ARRIVE_KEYS = (
     "fused",
     "w2s_touch",
 )
-#: shared-expert mode takes these keys of a bucket back to aiter's row: the arrive dispatch's; EP4 bucket 64's g1_rev
-#: / g2_pf (_EP4_ROWS), which rest on the producers claiming GEMM1 last, as the shared units change, and bucket 256's
-#: g1_rev; g_deal, front_split and w2s_touch, which the kernel refuses next to the shared units
+#: shared-expert mode takes these keys of a bucket back to aiter's row: ARRIVE_ROWS' keys; EP4 bucket 64's g1_rev /
+#: g2_pf (_EP4_ROWS), which rest on the producers claiming GEMM1 last, as the shared units change, and bucket 256's
+#: g1_rev; SH_REFUSED_KEYS
 SH_AITER_KEYS = {
     # g1_hand: routed-only (the kernel refuses it next to the shared units)
     LAYOUT: {0: ("g1_hand", *_SH_ARRIVE_KEYS)},
@@ -5423,8 +5426,8 @@ SH_AITER_KEYS = {
 #: mode changes them for its units only), so a dense-rule rank runs the routed row's kernel, with its plan records
 #: past the shared sync words (``sh_rec``) under ``plan_fast & 1``
 SH_ROUTED_KEYS = ("tok_done", "pg_touch", "w2s_touch", "num_dispatch_cu", "prod_early")
-#: and these values of them, {layout: {cap: {bucket: kwargs}}}: the routed rows are tuned for the arrive dispatch, which
-#: the shared mode's runtime does not run
+#: and these values of them, {layout: {cap: {bucket: kwargs}}}, where the routed row's own rest on its other
+#: ARRIVE_ROWS keys
 SH_ROUTED_ROWS = {
     **{
         lay: {
@@ -5449,7 +5452,7 @@ SH_ROUTED_ROWS = {
     },
 }
 SH_ROUTED_ROWS[LAYOUT_V41F8][256][256] = dict(w2s_touch=3)
-#: shared-expert mode adds these compile kwargs to a bucket's row (M3). A call has 48 shared GEMM1 units per 64 rows;
+#: shared-expert mode adds these compile kwargs to a bucket's row. An M3 call has 48 shared GEMM1 units per 64 rows;
 #: the 2 x (255 - producers) CTAs on producer-free CUs take them when they fit.
 #: - pg_touch=16: in the plan wait the first 48 claimers of each XCD (pg_touch bits 12-17 set fewer; 0 = 48) load one
 #:   dword of every 128 B line of the XCD's eighth of the shared gate_up and its scales; 17 also touches one dword a
@@ -5459,24 +5462,111 @@ SH_ROUTED_ROWS[LAYOUT_V41F8][256][256] = dict(w2s_touch=3)
 #: - producer CTAs (num_dispatch_cu; replaces SH_DISPATCH_CU's cap), sized so the shared units fit the producer-free
 #:   CTAs;
 #: - prod_early 0 in bucket 512 (EP8 and EP4), not the routed rows' 3.
+#: - arrive 3: the routed GEMM1 units wait for their own rows (ARRIVE_ROWS); 1 where that does not pay: the producers'
+#:   part, which every bucket of a runtime needs;
+#: - sh_shard, sh_xq_fix: the shared GEMM1 claims through 8 heads, x's rows by the free CTA's index;
+#: - M3 EP4's bucket 384: bucket 256's row with 128-column GEMM2 units.
+_SH_ARRIVE = {"arrive": 3, "sh_shard": True, "sh_xq_fix": True}
+_SH_GCF = {**_SH_ARRIVE, "g1_cache_follow": True}
+_SH_EP4_256 = {
+    **_SH_GCF,
+    "w_reuse": True,
+    "pair_plan": 0,
+    "pg_touch": 16,
+    "num_dispatch_cu": 64,
+}
 SH_KWARGS = {
     LAYOUT: {
-        8: {"num_dispatch_cu": 128},
-        16: {"num_dispatch_cu": 120},
-        32: {"pg_touch": 16, "num_dispatch_cu": 128},
-        **{
-            b: {"pg_touch": 16 | lc << 12, "num_dispatch_cu": 128, "prod_early": 3}
-            for b, lc in ((64, 0), (128, 32), (176, 24), (256, 36))
+        1: {"arrive": 1},
+        4: {"arrive": 1},
+        8: {**_SH_GCF, "tile16": True, "num_dispatch_cu": 128},
+        16: {**_SH_GCF, "tile16": True, "num_dispatch_cu": 120},
+        32: {
+            **_SH_GCF,
+            "tile16": True,
+            "sort_block_m": 32,
+            "pg_touch": 16,
+            "num_dispatch_cu": 128,
         },
-        512: {"num_dispatch_cu": 32, "prod_early": 0},
+        **{
+            b: {
+                **_SH_GCF,
+                "pg_touch": 16 | lc << 12,
+                "num_dispatch_cu": 128,
+                "prod_early": 3,
+            }
+            for b, lc in ((64, 0), (128, 32), (176, 24))
+        },
+        256: {
+            **_SH_GCF,
+            "w_reuse": True,
+            "pg_touch": 16 | 36 << 12,
+            "num_dispatch_cu": 128,
+            "prod_early": 3,
+        },
+        512: {
+            **_SH_GCF,
+            "w_reuse": True,
+            "num_dispatch_cu": 32,
+            "prod_early": 0,
+        },
     },
     LAYOUT_EP4: {
-        16: {"pg_touch": 16, "num_dispatch_cu": 160, "sh_wcm": 515},
-        32: {"pg_touch": 16, "sh_wcm": 515},
-        64: {"pg_touch": 16, "num_dispatch_cu": 192},
-        128: {"pg_touch": 17, "num_dispatch_cu": 176, "prod_early": 3},
-        256: {"pg_touch": 16, "num_dispatch_cu": 64, "pair_plan": 497},
-        512: {"num_dispatch_cu": 32, "prod_early": 0},
+        1: {"arrive": 1},
+        4: {"arrive": 1},
+        8: _SH_ARRIVE,
+        16: {**_SH_ARRIVE, "pg_touch": 16, "num_dispatch_cu": 160, "sh_wcm": 515},
+        32: {**_SH_ARRIVE, "pg_touch": 16, "sh_wcm": 515},
+        64: {**_SH_ARRIVE, "pg_touch": 16, "num_dispatch_cu": 192},
+        128: {
+            **_SH_ARRIVE,
+            "pg_touch": 17,
+            "num_dispatch_cu": 176,
+            "prod_early": 3,
+        },
+        256: _SH_EP4_256,
+        384: {**_SH_EP4_256, "fused": (128, 256, 2048, 256)},
+        512: {
+            **_SH_GCF,
+            "arrive": 1,
+            "w_reuse": True,
+            "num_dispatch_cu": 32,
+            "prod_early": 0,
+        },
+    },
+    # DeepSeek V4 EP8 (their other shared rows: SH_CAP_KWARGS); V4.1 Flash runs buckets 8 / 16 one CTA a CU: no sh_shard
+    LAYOUT_V41F8: {
+        1: {"arrive": 1},
+        4: {"arrive": 1},
+        8: {"arrive": 3, "g1_cache_follow": True},
+        16: {"arrive": 3, "g1_cache_follow": True},
+        **{
+            b: {"arrive": 3, "g1_cache_follow": True, "sh_shard": True}
+            for b in (32, 64, 128, 256)
+        },
+        512: {
+            "arrive": 3,
+            "g1_cache_follow": True,
+            "w_reuse": True,
+            "sh_shard": True,
+        },
+    },
+    LAYOUT_V4P8: {
+        1: {"arrive": 1},
+        4: {"arrive": 1},
+        **{
+            b: {"arrive": 3, "g1_cache_follow": True, "sh_shard": True}
+            for b in (8, 16, 32, 64, 128)
+        },
+        **{
+            b: {
+                "arrive": 3,
+                "g1_cache_follow": True,
+                "w_reuse": True,
+                "sh_shard": True,
+            }
+            for b in (256, 512)
+        },
     },
 }
 
@@ -5497,6 +5587,7 @@ for _lay, _sh in SH_KWARGS.items():
 SH_FREE = {LAYOUT_V41F8: 2, LAYOUT_V41F4: 2, LAYOUT_V4P8: 2, LAYOUT_V4P4: 2}
 #: shared-variant kwargs the routed-only variant of a shared bucket drops
 SH_ONLY_KWARGS = (
+    "sh_shard",
     "v41_shared_tile",
     "v41_sh_ring",
     "v41_sh_free",

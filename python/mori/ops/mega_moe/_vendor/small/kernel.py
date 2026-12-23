@@ -1632,6 +1632,7 @@ def compile_mega_moe_stage1(
     prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w2s_touch: int = 0, pg_touch: int = 0, sh_wcm: int = 0,
     g_deal: int = 0, g1_hand: int = 0, front_split: int = 0, sh_rec: bool = False, sh_xq_fix: bool = False,
     situ_betas: tuple = (), w_reuse: bool = False, tile16: bool = False, arrive: int = 0,
+    sh_shard: bool = False,
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch != "gfx950":
@@ -1799,6 +1800,11 @@ def compile_mega_moe_stage1(
     sh_prod_xcds = int(num_dispatch_cu) // (num_cu // 8) if SH_PROD_XCD else 0
     assert not SH_PROD_XCD or (v41_shared and grid_mult == 2 and num_cu % 8 == 0 and 0 < sh_prod_xcds < 8
         and sh_prod_xcds * (num_cu // 8) == int(num_dispatch_cu))
+    # sh_shard (aiter's; v41_shared, rank-local): the shared GEMM1 claims go through 8 heads (CTA b takes units b & 7,
+    # + 8, + 16, ...), not one.
+    SH_SHARD = bool(sh_shard)
+    assert not SH_SHARD or (v41_shared and not SH_PROD_XCD and not (g1_pair_first and g1_pair) and grid_mult == 2
+        and 2 * (launch_grid_x // 2 - 1 - dispatch_blocks) >= 16), "sh_shard: producer-free CTAs of every shard"
     # mori sh_xq_fix (v41_shared): x's rows by the free CTA's index, no claims.
     SH_XQ_FIX = bool(v41_shared) and bool(sh_xq_fix)
     assert not SH_XQ_FIX or (not SH_PROD_XCD and launch_grid_x // 2 > dispatch_blocks + 1)
@@ -2058,7 +2064,7 @@ def compile_mega_moe_stage1(
         f"{f'_nm{n_major}' if n_major else ''}{'_cff' if comb_fp8_flat else ''}{'_lc' if local_counts else ''}{'_gp' if g1_pair else ''}{'_gpf' if g1_pair_first else ''}{f'_sw{sh_slice_w}' if sh_slice_w else ''}{'_gcf' if g1_cache_follow else ''}{'_wf8' if g2_wide_fp8 else ''}{'_nh' if n_major_halves else ''}"
         f"{f'_hr{comb_hot_reducers}' if comb_hot_reducers else ''}{'_gs' if g2_steal else ''}"
         f"{'_afp4' if a_fp4 else ''}"
-        f"{'_px' if sh_prod_xcd else ''}{'_xf' if v41_shared and sh_xq_fix else ''}{'_ff' if comb_flag_first else ''}{'_gs' if g2_spread else ''}"
+        f"{'_px' if sh_prod_xcd else ''}{'_xf' if v41_shared and sh_xq_fix else ''}{'_ssh' if SH_SHARD else ''}{'_ff' if comb_flag_first else ''}{'_gs' if g2_spread else ''}"
         f"{'_pc' if PROD_CNT_FIRST else ''}{f'_et{epi_tight}' if epi_tight else ''}"
         f"{f'_v41sh{v41_shared}m{sh_bm}n{sh_g1_cols}x{sh_g2_cols}' if v41_shared else ''}"
         f"{f'_q{sh_qgroup}' if v41_shared and sh_qgroup != 32 else ''}{'_f4' if SH_FP4 else ''}"
@@ -2275,7 +2281,7 @@ def compile_mega_moe_stage1(
             if tx < fx.Int32(8):
                 # The XCD's work counter and its counts of its own GEMM1 units in the m-tiles cut at its slice ends.
                 work_head_t = ptr_buf_tensor(_disp_ptr(DispatchSlot.WORK_HEAD), fx.Int32)
-                for word in range_constexpr(5 if G1_PAIR_FIRST else 4 if G2_EARLY_K > 0 or G1_HAND else 3):
+                for word in range_constexpr(5 if G1_PAIR_FIRST or SH_SHARD else 4 if G2_EARLY_K > 0 or G1_HAND else 3):
                     buf_copy_store(work_head_t, tx * fx.Int32(16) + fx.Int32(word), fx.Int32(0),
                         cache_modifier=_SC0_SC1_CACHE)
                 if const_expr(GH_SAFE):
@@ -2647,8 +2653,14 @@ def compile_mega_moe_stage1(
 
             def _sh_claim(head):
                 if tid == fx.Int32(0):
-                    sh_claim = fx.Int32(comm_ops.atomic_add_agent(
-                        _sgpr_ptr(DispatchSlot.SH_SYNC) + fx.Int64(head * 4), fx.Int32(1)))
+                    if const_expr(SH_SHARD and head == _SH_HEAD):
+                        # sh_shard: ticket t of shard s (word 4 of an XCD's work line) is unit 8 t + s.
+                        sh_group = cta & fx.Int32(7)
+                        sh_claim = fx.Int32(comm_ops.atomic_add_agent(a_work_head + fx.Int64(sh_group) * fx.Int64(64)
+                            + fx.Int64(16), fx.Int32(1))) * fx.Int32(8) + sh_group
+                    else:
+                        sh_claim = fx.Int32(comm_ops.atomic_add_agent(
+                            _sgpr_ptr(DispatchSlot.SH_SYNC) + fx.Int64(head * 4), fx.Int32(1)))
                     fx.ptr_store(Vec.from_elements([sh_claim], fx.Int32), sh_word)
                 fx.barrier()
                 return fx.Int32(rocdl.readfirstlane(T.i32, Vec(sh_word_view.load())[0]))
