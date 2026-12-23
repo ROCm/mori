@@ -128,7 +128,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 29
+G2_VER = 30
 #: ``tail``: an item claims its next ticket in its epilogue from this many rounds of tickets before the last one
 G2_LATE_ROUNDS = 3
 #: trace stamps per workgroup (int64) and items stamped per workgroup; item k's epilogue steps at
@@ -631,6 +631,13 @@ def e8m0_of(amax):
 _DPP_MAX16 = (0xB1, 0x4E, 0x141, 0x140)
 
 
+def _maxnum(a, b):
+    """The larger of two absolute values; a NaN is dropped, so it does not enter its group's scale."""
+    return fx.Float32(
+        fxa.maxnumf(a, b, fastmath=_ir.Attribute.parse("#arith.fastmath<nnan>"))
+    )
+
+
 def _dpp_max(a, ctrl):
     """max(a, a of the lane DPP ``ctrl`` picks in the 16-lane row). Full row / bank masks, bound_ctrl and an
     undef ``old`` (every source lane is inside the row, so neither matters), which is what lets LLVM's DPP combiner
@@ -747,7 +754,7 @@ def epi_quant_half(
                     t0, t1 = fw[h_n][2 * jp], fw[h_n][2 * jp + 1]
                     qm = []
                     for i in range_constexpr(4):
-                        am = fabs_f32(t0[i]).maximumf(fabs_f32(t1[i]))
+                        am = _maxnum(fabs_f32(t0[i]), fabs_f32(t1[i]))
                         am = _dpp_max(
                             _dpp_max(am, 0xB1), 0x4E
                         )  # the quad's max of row i
@@ -813,7 +820,7 @@ def epi_quant_half(
                 for jp in range_constexpr(npair):
                     v0 = fw[h_n][2 * jp][i]
                     v1 = fw[h_n][2 * jp + 1][i]
-                    amax = fabs_f32(v0).maximumf(fabs_f32(v1))
+                    amax = _maxnum(fabs_f32(v0), fabs_f32(v1))
                     for ctrl in _DPP_MAX16:  # the max over the 16 lanes of the group
                         amax = _dpp_max(amax, ctrl)
                     e8m0 = e8m0_of(amax)
@@ -920,7 +927,7 @@ def epi_quant_wa(
                             a = (
                                 fabs_f32(v[r])
                                 if a is None
-                                else a.maximumf(fabs_f32(v[r]))
+                                else _maxnum(a, fabs_f32(v[r]))
                             )
                     am.append(a * aw)
             # reduce-scatter over the row's 4 lanes: 4 -> 2 -> 1 groups per lane
@@ -3450,7 +3457,7 @@ def compile_gemm2_8wave_sdma(
                         )
                     am = fabs_f32(acc[0])
                     for r in range_constexpr(1, 8):
-                        am = am.maximumf(fabs_f32(acc[r]))
+                        am = _maxnum(am, fabs_f32(acc[r]))
                     am = _dpp_max(_dpp_max(am, 0xB1), 0x4E)  # the group's four lanes
                     e8m0 = e8m0_of(am)
                     block_scale = (e8m0 << 23).bitcast(fx.Float32)

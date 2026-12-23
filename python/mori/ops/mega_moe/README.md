@@ -334,6 +334,9 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
   EP4 a pass holds twice the tokens). On the small path MiniMax M3 and Kimi
   K3 still return bf16 rows; on DeepSeek V4 a rank whose experts get many
   routed rows in a call sends fp8 rows, by the rule of aiter's small route.
+- NaN in a big-path FP8 row: only that value is NaN. The other 31 values of its
+  scale group are quantised as if it were not there; aiter writes a NaN scale
+  for the whole group.
 
 ## How it works
 
