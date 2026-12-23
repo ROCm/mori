@@ -276,11 +276,14 @@ bool LinkManager::InitLoop(std::string* error) {
 
 void LinkManager::SetIdentity(const RasProcessId& self) {
   self_ = self;
-  {
-    std::lock_guard<std::mutex> lock(labelsMu_);
-    self_.labels = labels_;
-  }
   MarkDirty();
+}
+
+RasProcessId LinkManager::Identity() const {
+  RasProcessId id = self_;
+  std::lock_guard<std::mutex> lock(labelsMu_);
+  id.labels = labels_;
+  return id;
 }
 
 // ------------------------------------------------------------------------------------------
@@ -327,11 +330,7 @@ void LinkManager::RunOnce(int maxWaitMs) {
         opts_.events->Drain([&](RasEvent& ev) { HandleEvent(ev, now); }, kEventsPerIteration);
     moreEvents_ = handled == kEventsPerIteration;
   }
-  if (labelsChanged_.exchange(false, std::memory_order_acq_rel)) {
-    std::lock_guard<std::mutex> lock(labelsMu_);
-    self_.labels = labels_;
-    MarkDirty();
-  }
+  if (labelsChanged_.exchange(false, std::memory_order_acq_rel)) MarkDirty();
   now = MonoNowNs();
   RunTimers(now);
   SweepBroken(now);
@@ -634,7 +633,12 @@ void LinkManager::SendHello(Conn* c, proto::HelloRole role, proto::HelloStatus s
     h.token = l->endpoint.token;
     h.expectedPeer = l->peer;
   }
-  h.identity = self_;
+  if (proto::Accepts(status)) {
+    h.identity = Identity();
+  } else {
+    // The peer may be a stranger. The UUID alone tells it that an endpoint was reused.
+    h.identity.uuid = opts_.uuid;
+  }
   Send(c, h);
 }
 
@@ -863,7 +867,7 @@ bool LinkManager::OnHelloReply(Conn* c, const proto::RasHeader& h, const proto::
              now, false);
     return false;
   }
-  if (rep.status != proto::HelloStatus::kOk && rep.status != proto::HelloStatus::kDegraded) {
+  if (!proto::Accepts(rep.status)) {
     LinkDown(it, ErrorForRejection(rep.status),
              std::string("the peer refused the HELLO: ") + StatusName(rep.status), now, false);
     return false;
@@ -1205,7 +1209,7 @@ LinkInfo LinkManager::Describe(const Link& l, uint64_t now) const {
 
 void LinkManager::Publish(uint64_t nowNs) {
   auto snap = std::make_shared<RuntimeSnapshot>();
-  snap->self = self_;
+  snap->self = Identity();
   snap->listenPort = port_;
   snap->degraded = Degraded();
   for (const auto& entry : links_) snap->links.push_back(Describe(entry.second, nowNs));

@@ -34,9 +34,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <sstream>
+#include <tuple>
 
 #include "mori/application/transport/rdma/gid_rank.hpp"
 #include "mori/utils/env_utils.hpp"
@@ -148,12 +150,22 @@ bool ReadGid(const std::string& portDir, int index, uint8_t gid[16]) {
   return inet_pton(AF_INET6, Attr(portDir + "/gids/" + std::to_string(index)).c_str(), gid) == 1;
 }
 
+// fe80::/10, or 169.254.0.0/16 mapped into IPv6. Every link has that subnet, so it names no
+// rail. MORI-IO ranks a 169.254 address like any other IPv4 one, so gid_rank.hpp's own check
+// covers IPv6 alone.
+bool IsLinkLocal(const uint8_t* gid) {
+  if (application::IsIpv4MappedGid(gid)) return gid[12] == 169 && gid[13] == 254;
+  return application::IsLinkLocalGid(gid);
+}
+
 // The GID MORI-IO's traffic uses on this port, picked as AutoSelectGidIndex picks it: the
-// MORI_IB_GID_INDEX entry if that is set, else the best by ScoreGid, else entry 0. Fills the
-// address and netdev from it, and the rail unless the address is link-local or InfiniBand's.
+// MORI_IB_GID_INDEX entry if that is set, else the best by ScoreGid, else entry 0. MORI-IO
+// addresses InfiniBand by LID and reads that setting only for RoCE, so an InfiniBand port is
+// named by its best GID. Fills the address and netdev from the GID, and the rail unless the
+// address is link-local or InfiniBand's.
 void SelectGid(const std::string& portDir, bool infiniband, const TopologySources& src,
                NicAttachment* nic) {
-  int chosen = src.gidIndex;
+  int chosen = infiniband ? -1 : src.gidIndex;
   if (chosen < 0) {
     std::vector<int> indices;
     for (const std::string& name : ListDir(portDir + "/gids")) {
@@ -185,7 +197,7 @@ void SelectGid(const std::string& portDir, bool infiniband, const TopologySource
   if (!infiniband) nic->netdev = Attr(portDir + "/gid_attrs/ndevs/" + std::to_string(chosen));
   bool ipv4 = application::IsIpv4MappedGid(g);
   nic->address = ipv4 ? FormatAddress(AF_INET, g + 12) : FormatAddress(AF_INET6, g);
-  if (infiniband || application::IsLinkLocalGid(g) || !src.prefixLength) return;
+  if (infiniband || IsLinkLocal(g) || !src.prefixLength) return;
   int prefix = src.prefixLength(nic->netdev, nic->address);
   nic->rail = ipv4 ? Subnet(AF_INET, g + 12, prefix) : Subnet(AF_INET6, g, prefix);
 }
@@ -224,6 +236,20 @@ int LivePrefixLength(const std::string& netdev, const std::string& address) {
   freeifaddrs(list);
   return result;
 }
+
+// One LLDP neighbor of an interface: its name, then its port's names, the most useful first.
+struct LldpNeighbor {
+  static constexpr const char* kKeys[] = {".chassis.name", ".port.ifname", ".port.local",
+                                          ".port.descr", ".port.mac"};
+  std::string values[std::size(kKeys)];
+
+  // (switch, port), each empty if the neighbor didn't send it.
+  std::pair<std::string, std::string> Attachment() const {
+    auto port = std::find_if(std::begin(values) + 1, std::end(values),
+                             [](const std::string& v) { return !v.empty(); });
+    return {values[0], port != std::end(values) ? *port : ""};
+  }
+};
 
 // Requests are at most 16 bytes, which getrandom returns in full once the kernel's pool is
 // seeded. It fails only where the syscall is missing or filtered out.
@@ -308,16 +334,9 @@ std::vector<NicAttachment> ReadNicInventory(const TopologySources& src) {
 }
 
 void ApplyTopologyFile(const std::string& content, Topology* topo) {
-  static const std::pair<const char*, int> kPortKeys[] = {
-      {".port.ifname", 4}, {".port.local", 3}, {".port.descr", 2}, {".port.mac", 1}};
-  static const char kChassisName[] = ".chassis.name";
-  auto endsWith = [](const std::string& s, const std::string& suffix) {
-    return s.size() > suffix.size() &&
-           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
-  };
   bool usedFile = false;
   bool usedLldp = false;
-  std::map<std::string, std::pair<int, std::string>> bestPort;  // netdev -> (priority, port)
+  std::map<std::string, std::vector<LldpNeighbor>> neighbors;  // by netdev
 
   std::stringstream lines(content);
   std::string line;
@@ -344,33 +363,37 @@ void ApplyTopologyFile(const std::string& content, Topology* topo) {
         }
       }
     } else if (key.rfind("lldp.", 0) == 0) {
-      // An interface name may itself contain dots (VLANs), so match the suffix.
-      std::string rest = key.substr(5);
-      if (endsWith(rest, kChassisName)) {
-        std::string ifname = rest.substr(0, rest.size() - (sizeof(kChassisName) - 1));
-        for (NicAttachment& nic : topo->nics) {
-          if (!nic.netdev.empty() && nic.netdev == ifname) {
-            nic.switchName = value;
-            usedLldp = true;
-          }
-        }
+      // The neighbors of the interface that `key` names before `suffix`, or nullptr. The name may
+      // itself contain dots (VLANs), so only the suffix says where it ends.
+      auto neighborsBefore = [&](const std::string& suffix) -> std::vector<LldpNeighbor>* {
+        size_t end = key.size() - std::min(key.size(), suffix.size());
+        if (end <= 5 || key.compare(end, suffix.size(), suffix) != 0) return nullptr;
+        return &neighbors[key.substr(5, end - 5)];
+      };
+      // lldpcli starts each neighbor with `via`. Lines written by hand may leave it out, so a
+      // key that the current neighbor already has starts the next one too.
+      if (auto* seen = neighborsBefore(".via")) {
+        seen->emplace_back();
         continue;
       }
-      for (const auto& [suffix, priority] : kPortKeys) {
-        if (!endsWith(rest, suffix)) continue;
-        std::string ifname = rest.substr(0, rest.size() - std::strlen(suffix));
-        auto& best = bestPort[ifname];
-        if (priority > best.first) best = {priority, value};
+      for (size_t i = 0; i < std::size(LldpNeighbor::kKeys); ++i) {
+        auto* seen = neighborsBefore(LldpNeighbor::kKeys[i]);
+        if (seen == nullptr) continue;
+        if (seen->empty() || !seen->back().values[i].empty()) seen->emplace_back();
+        seen->back().values[i] = value;
         break;
       }
     }
   }
   for (NicAttachment& nic : topo->nics) {
-    auto it = nic.netdev.empty() ? bestPort.end() : bestPort.find(nic.netdev);
-    if (it != bestPort.end()) {
-      nic.switchPort = it->second.second;
-      usedLldp = true;
-    }
+    auto it = nic.netdev.empty() ? neighbors.end() : neighbors.find(nic.netdev);
+    if (it == neighbors.end()) continue;
+    std::set<std::pair<std::string, std::string>> attachments;
+    for (const LldpNeighbor& n : it->second) attachments.insert(n.Attachment());
+    // Neighbors that differ leave it unknown which one the cable leads to, so report neither.
+    if (attachments.size() != 1) continue;
+    std::tie(nic.switchName, nic.switchPort) = *attachments.begin();
+    if (!nic.switchName.empty() || !nic.switchPort.empty()) usedLldp = true;
   }
   if (usedFile) AddSource(topo, "file");
   if (usedLldp) AddSource(topo, "lldp");
@@ -394,24 +417,38 @@ void ApplySlurmTopology(const std::string& addr, const std::string& pattern, Top
 }
 
 Topology CollectTopology(const TopologySources& src, std::string* problem) {
-  Topology topo;
-  topo.nics = ReadNicInventory(src);
-  if (!topo.nics.empty()) AddSource(&topo, "sysfs");
+  std::string content;
   if (!src.topologyFile.empty()) {
     std::ifstream in(src.topologyFile);
-    std::string content(kMaxTopologyFileBytes + 1, '\0');
+    content.resize(kMaxTopologyFileBytes + 1);
     in.read(&content[0], static_cast<std::streamsize>(content.size()));
     content.resize(static_cast<size_t>(in.gcount()));
     if (!in && !in.eof()) {
       *problem = "MORI_RAS_TOPOLOGY_FILE=" + src.topologyFile + " can't be read";
+      content.clear();
     } else if (content.size() > kMaxTopologyFileBytes) {
       *problem = "MORI_RAS_TOPOLOGY_FILE=" + src.topologyFile + " is over 64 KiB";
-    } else {
-      ApplyTopologyFile(content, &topo);
+      content.clear();
     }
   }
-  ApplySlurmTopology(src.slurmTopologyAddr, src.slurmTopologyPattern, &topo);
-  return topo;
+  Topology nicsOnly;
+  nicsOnly.nics = ReadNicInventory(src);
+  if (!nicsOnly.nics.empty()) AddSource(&nicsOnly, "sysfs");
+  auto withFile = [&](const std::string& file) {
+    Topology topo = nicsOnly;
+    ApplyTopologyFile(file, &topo);
+    ApplySlurmTopology(src.slurmTopologyAddr, src.slurmTopologyPattern, &topo);
+    return topo;
+  };
+  Topology topo = withFile(content);
+  size_t size = proto::EncodedSize(topo);
+  if (size <= proto::kMaxTopologyBytes) return topo;
+  // Only the file can take it this far. Checked here and not in SetLabels, so whether labels
+  // are accepted doesn't depend on the host they are set on.
+  *problem = "MORI_RAS_TOPOLOGY_FILE=" + src.topologyFile + " makes the topology " +
+             std::to_string(size) + " bytes, and a HELLO has room for " +
+             std::to_string(proto::kMaxTopologyBytes);
+  return withFile("");
 }
 
 RuntimeUuid NewRuntimeUuid() {

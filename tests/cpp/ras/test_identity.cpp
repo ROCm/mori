@@ -23,8 +23,10 @@
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <array>
 #include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -86,6 +88,7 @@ TopologySources FixtureSources(const FixtureTree& t) {
   s.prefixLength = [](const std::string& netdev, const std::string& address) {
     if (netdev == "enp9s0" && address == "10.3.0.7") return 24;
     if (netdev == "enp10s0" && address == "fd00:4::7") return 64;
+    if (netdev == "enp15s0" && address == "169.254.10.9") return 16;
     return -1;
   };
   return s;
@@ -242,6 +245,9 @@ TEST(RasIdentity, ReportsTheGidMoriIoUses) {
   t.Port("ionic_5", 1, "Ethernet",
          {{150, "0000:0000:0000:0000:0000:ffff:0a05:0007", "RoCE v2", "enp14s0"},
           {50, "fd00:0005:0000:0000:0000:0000:0000:0007", "RoCE v2", "enp14s0"}});
+  // An IPv4 link-local address ranks as IPv4, but every such link shares 169.254.0.0/16.
+  t.Port("ionic_6", 1, "Ethernet",
+         {{0, "0000:0000:0000:0000:0000:ffff:a9fe:0a09", "RoCE v2", "enp15s0"}});
   // InfiniBand prefers a GID with a global subnet prefix over the default fe80 one.
   t.Port("mlx5_1", 1, "InfiniBand",
          {{0, "fe80:0000:0000:0000:0002:c903:00ab:cdf0", "", ""},
@@ -256,6 +262,9 @@ TEST(RasIdentity, ReportsTheGidMoriIoUses) {
   EXPECT_EQ(FindNic(nics, "ionic_3")->netdev, "enp12s0");
   EXPECT_EQ(FindNic(nics, "ionic_4")->address, "");
   EXPECT_EQ(FindNic(nics, "ionic_5")->address, "fd00:5::7");
+  EXPECT_EQ(FindNic(nics, "ionic_6")->address, "169.254.10.9");
+  EXPECT_EQ(FindNic(nics, "ionic_6")->netdev, "enp15s0");
+  EXPECT_EQ(FindNic(nics, "ionic_6")->rail, "");
   EXPECT_EQ(FindNic(nics, "mlx5_1")->address, "fec0::7:2:c903:ab:cdf0");
   EXPECT_EQ(FindNic(nics, "mlx5_1")->rail, "");
 
@@ -269,6 +278,14 @@ TEST(RasIdentity, ReportsTheGidMoriIoUses) {
   EXPECT_EQ(FindNic(nics, "ionic_1")->address, "fd00:4::7");
   // An index the port doesn't have leaves MORI-IO with no GID there, and RAS with no address.
   EXPECT_EQ(FindNic(nics, "ionic_3")->address, "");
+
+  // It is for RoCE only. MORI-IO addresses InfiniBand by LID, so those ports keep their own GID,
+  // even one that doesn't have the entry.
+  s.gidIndex = 3;
+  nics = ReadNicInventory(s);
+  EXPECT_EQ(FindNic(nics, "ionic_0")->address, "10.3.0.7");
+  EXPECT_EQ(FindNic(nics, "mlx5_0")->address, "fe80::2:c903:ab:cdef");
+  EXPECT_EQ(FindNic(nics, "mlx5_1")->address, "fec0::7:2:c903:ab:cdf0");
 }
 
 TEST(RasIdentity, AppliesTheTopologyFile) {
@@ -303,6 +320,45 @@ TEST(RasIdentity, AppliesTheTopologyFile) {
   EXPECT_EQ(topo.nics[1].switchPort, "00:11:22:33:44:55");
   EXPECT_EQ(topo.nics[2].rail, "ib-plane-0");
   EXPECT_EQ(topo.source, "file,lldp");
+}
+
+// lldpcli prints a record per neighbor, each starting with `via`, and one interface can have
+// several neighbors. A switch from one and a port from another is a cable that doesn't exist.
+TEST(RasIdentity, TakesTheSwitchAndPortFromOneLldpNeighbor) {
+  auto attachment = [](const std::string& lldp) {
+    Topology topo;
+    topo.nics = {{"ionic_0", 1, "eth0", "10.3.0.7", "10.3.0.0/24", "", ""}};
+    ApplyTopologyFile(lldp, &topo);
+    return topo.nics[0].switchName + "|" + topo.nics[0].switchPort + "|" + topo.source;
+  };
+  auto neighbor = [](int rid, const std::string& name, const std::string& port) {
+    std::string r = "lldp.eth0.via=LLDP\nlldp.eth0.rid=" + std::to_string(rid) + "\n";
+    r += "lldp.eth0.age=0 day, 00:00:20\nlldp.eth0.chassis.mac=00:11:22:33:44:55\n";
+    if (!name.empty()) r += "lldp.eth0.chassis.name=" + name + "\n";
+    return r + port;
+  };
+  const std::string one =
+      neighbor(1, "SW1", "lldp.eth0.port.mac=00:11:22:33:44:01\nlldp.eth0.port.descr=Ethernet1\n");
+  const std::string two = neighbor(2, "SW2", "lldp.eth0.port.ifname=Ethernet2\n");
+
+  EXPECT_EQ(attachment(one), "SW1|Ethernet1|lldp");  // the best port name in the record
+  EXPECT_EQ(attachment(two), "SW2|Ethernet2|lldp");
+  // Two neighbors: which one the cable leads to is unknown, in either order.
+  EXPECT_EQ(attachment(one + two), "||");
+  EXPECT_EQ(attachment(two + one), "||");
+  // The same neighbor twice, as when a prolog appends the output again.
+  EXPECT_EQ(attachment(one + one), "SW1|Ethernet1|lldp");
+  // A neighbor that sends no name must not lend its port to the one that does.
+  EXPECT_EQ(attachment(neighbor(3, "", "lldp.eth0.port.ifname=swp9\n") + one), "||");
+  // Lines written by hand may leave `via` out: a key that repeats starts the next neighbor.
+  const std::string byHand = "lldp.eth0.chassis.name=SW1\nlldp.eth0.port.ifname=Ethernet1\n";
+  EXPECT_EQ(attachment(byHand), "SW1|Ethernet1|lldp");
+  EXPECT_EQ(attachment(byHand + "lldp.eth0.chassis.name=SW2\n"
+                                "lldp.eth0.port.ifname=Ethernet2\n"),
+            "||");
+  // Another interface's neighbors change nothing here.
+  EXPECT_EQ(attachment(one + "lldp.eth0.100.via=LLDP\nlldp.eth0.100.chassis.name=SW3\n"),
+            "SW1|Ethernet1|lldp");
 }
 
 TEST(RasIdentity, TakesTheLeafFromSlurmUnlessTheFileNamesOne) {
@@ -365,6 +421,78 @@ TEST(RasIdentity, CollectsEveryTopologySource) {
   problem.clear();
   EXPECT_EQ(CollectTopology(s, &problem).rack, "r3");
   EXPECT_EQ(problem, "");
+}
+
+// Labels that SetLabels accepts must always fit in a HELLO, so a topology file may use only the
+// room the largest labels leave. Grows the file across that limit, a byte at a time at the end.
+TEST(RasIdentity, AnyTopologyLeavesRoomForAnyLabelsInAHello) {
+  FixtureTree t;
+  std::vector<std::string> netdevs;
+  for (size_t i = 0; i < proto::kMaxNics; ++i) {
+    // As long as the kernel allows, with an address that has no zeros to elide.
+    std::string device = "ionic_" + std::to_string(i) + "_", netdev = "eth" + std::to_string(i);
+    device.resize(63, 'd');
+    netdev.resize(15, 'e');
+    t.Port(device, 1, "Ethernet",
+           {{0, "fd00:1111:2222:3333:4444:5555:6666:7777", "RoCE v2", netdev}});
+    netdevs.push_back(netdev);
+  }
+  // Every other field as large as a HELLO can carry it.
+  const std::string longest(proto::kMaxIdentityString, 's');
+  proto::Hello hello;
+  hello.token.assign(proto::kMaxTokenBytes, 't');
+  hello.expectedPeer = RuntimeUuid{~0ull, ~0ull};
+  hello.identity = CollectIdentity(longest, longest, longest, INT32_MAX, hello.expectedPeer);
+  hello.identity.bootId = longest;
+  for (size_t i = 0; i < proto::kMaxLabels; ++i) {
+    std::string key = std::to_string(i) + "_";
+    key.resize(proto::kMaxLabelKey, 'k');
+    hello.identity.labels[key].assign(proto::kMaxLabelValue, 'v');
+  }
+  ASSERT_TRUE(ValidLabels(hello.identity.labels));
+
+  TopologySources s;
+  s.sysRoot = t.Root() + "/sys";
+  s.topologyFile = t.Root() + "/topology";
+  size_t largest = 0;
+  // Sends a HELLO whose topology file has rail, switch, and port names of `width` bytes and a
+  // rack of `rack`. True if the file was used and the HELLO decodes to what was sent. A file
+  // that is skipped must say so, and leave a HELLO that decodes too.
+  auto usedAndSent = [&](size_t width, size_t rack) {
+    const std::string name(width, 'n');
+    std::string file = "rack=" + std::string(rack, 'r') + "\n";
+    for (const std::string& dev : netdevs) {
+      file += "rail." + dev + "=" + name + "\n";
+      file += "lldp." + dev + ".chassis.name=" + name + "\n";
+      file += "lldp." + dev + ".port.ifname=" + name + "\n";
+    }
+    t.Write("topology", file);
+    std::string problem;
+    hello.identity.topology = CollectTopology(s, &problem);
+    EXPECT_EQ(hello.identity.topology.nics.size(), proto::kMaxNics);
+    bool used = hello.identity.topology.rack.size() == rack;
+    EXPECT_EQ(used, problem.empty()) << problem;
+
+    std::vector<uint8_t> frame = proto::EncodeFrame(proto::LinkHeader(1, 1, 1), hello);
+    size_t payload = frame.size() - proto::kHeaderSize;
+    proto::Frame decoded;
+    proto::DecodeStatus status = proto::DecodeFrame(frame.data(), frame.size(), {1, 1}, &decoded);
+    EXPECT_EQ(status, proto::DecodeStatus::kOk)
+        << proto::ToString(status) << ": a " << file.size() << "-byte topology file and a "
+        << payload << "-byte payload";
+    if (status != proto::DecodeStatus::kOk) return false;
+    EXPECT_TRUE(std::get<proto::Hello>(decoded.message) == hello);
+    largest = std::max(largest, payload);
+    return used;
+  };
+  size_t width = 200;
+  ASSERT_TRUE(usedAndSent(width, 1));
+  while (width < proto::kMaxIdentityString && usedAndSent(width + 1, 1)) ++width;
+  // A byte more of width is 192 bytes of topology, so a longer rack finds the exact limit.
+  size_t rack = 1;
+  while (rack < proto::kMaxIdentityString && usedAndSent(width, rack + 1)) ++rack;
+  EXPECT_LT(rack, proto::kMaxIdentityString) << "no file was too large";
+  EXPECT_GT(largest, proto::kMaxPayload - 1024) << "the limit wastes room";
 }
 
 TEST(RasIdentity, RuntimeUuidsAreRandomVersion4) {

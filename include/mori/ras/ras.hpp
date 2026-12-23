@@ -102,7 +102,8 @@ class RasRuntime {
   bool Enqueue(RasEvent ev);
   // The RAS thread's latest published view, at most about 50 ms old.
   RuntimeSnapshot Snapshot() const;
-  // Process labels for later HELLOs. False, and nothing changes, if peers would reject them.
+  // Process labels for every HELLO sent after this returns; a link that is already up keeps the
+  // ones it opened with. False, and nothing changes, if peers would reject them.
   bool SetLabels(const Labels& labels);
 };
 

@@ -28,8 +28,10 @@
 // - NICs from /sys/class/infiniband: every RDMA port on the host, filtered by
 //   MORI_RDMA_DEVICES the way MORI's RDMA context filters it, with the address and netdev of
 //   the GID MORI-IO's traffic uses: the one MORI_IB_GID_INDEX names, else the one
-//   AutoSelectGidIndex ranks best (application/transport/rdma/gid_rank.hpp). The rail is the
-//   address's subnet, from the netdev's prefix length; a link-local address names none.
+//   AutoSelectGidIndex ranks best (application/transport/rdma/gid_rank.hpp). InfiniBand
+//   traffic goes by LID, so those ports ignore MORI_IB_GID_INDEX and report the best GID. The
+//   rail is the address's subnet, from the netdev's prefix length; a link-local address, IPv4
+//   or IPv6, names none.
 // - Rack, leaf switch, rail names, and LLDP neighbors from the file MORI_RAS_TOPOLOGY_FILE
 //   names, written by site tooling. It holds key=value lines:
 //       rack=<name>
@@ -38,8 +40,10 @@
 //       lldp.<netdev>.chassis.name=<switch>
 //       lldp.<netdev>.port.{ifname,local,descr,mac}=<port>
 //   The lldp keys are exactly what `lldpcli -f keyvalue show neighbors` prints, so a prolog
-//   can append its output. RAS doesn't query lldpd itself: its socket is usually limited to
-//   the _lldpd group, and spawning lldpcli from a library thread isn't safe.
+//   can append its output. A switch and port always come from the same neighbor, and an
+//   interface whose neighbors differ reports neither. RAS doesn't query lldpd itself: its
+//   socket is usually limited to the _lldpd group, and spawning lldpcli from a library thread
+//   isn't safe.
 // - The leaf switch from Slurm's SLURM_TOPOLOGY_ADDR and SLURM_TOPOLOGY_ADDR_PATTERN, when the
 //   topology file doesn't name one.
 
@@ -75,7 +79,7 @@ struct TopologySources {
   std::string sysRoot{"/sys"};
   std::string topologyFile;          // MORI_RAS_TOPOLOGY_FILE
   std::string rdmaDevices;           // MORI_RDMA_DEVICES
-  int gidIndex{-1};                  // MORI_IB_GID_INDEX; -1 picks the best, as MORI-IO does
+  int gidIndex{-1};                  // MORI_IB_GID_INDEX, for RoCE; -1 picks the best
   std::string slurmTopologyAddr;     // SLURM_TOPOLOGY_ADDR
   std::string slurmTopologyPattern;  // SLURM_TOPOLOGY_ADDR_PATTERN
   // Prefix length of `address` on `netdev`, or -1 if it isn't configured there.
@@ -88,8 +92,9 @@ std::vector<NicAttachment> ReadNicInventory(const TopologySources& src);
 void ApplyTopologyFile(const std::string& content, Topology* topo);
 // The leaf switch from Slurm's topology address, unless `topo` already names one.
 void ApplySlurmTopology(const std::string& addr, const std::string& pattern, Topology* topo);
-// The NICs, then the topology file, then Slurm. A topology file that is named but can't be
-// used is skipped, and `problem` says why.
+// The NICs, then the topology file, then Slurm: at most proto::kMaxTopologyBytes, so a HELLO
+// has room for any labels. A topology file that is named but can't be used, or that would take
+// more, is skipped, and `problem` says why.
 Topology CollectTopology(const TopologySources& src, std::string* problem);
 
 // A random version-4 UUID, whose variant bits keep `lo` nonzero, so it can be a header
