@@ -54,8 +54,8 @@ lane holds 8 values of a row's group and the row's 4 lanes are 16 apart: tiles g
 pairs, and the pair's 4 groups of a row are reduced over those 4 lanes by
 reduce-scatter (lane ^ 32, then lane ^ 16), so each lane computes one group's e8m0;
 the 4 block scales come back through a per-wave LDS scratch. 4 fp8 bytes go into
-the LDS stage per ds_write_b32 (rows padded to 264 B, bank-conflict free), then two
-rows per store (lanes 0-31 / 32-63) are written through (sc0|sc1) to ``S``; a row
+the LDS stage per ds_write_b32 (rows padded to 272 B, bank-conflict free), then four
+rows per store (16 lanes x 16 B per row) are written through (sc0|sc1) to ``S``; a row
 the plan marked ``OUT_ROW_P2P`` goes to the origin rank's ``comb_inp[slot]``
 instead. Each finished work item counts once per sort tile toward its chunk's
 completion counter.
@@ -119,7 +119,7 @@ __all__ = ["compile_gemm2_8wave_sdma"]
 BUILT = {}
 #: in the kernel name: bump when a module-level helper the kernel calls changes (``epi_quant_half``, ``e8m0_of``):
 #: FlyDSL's cache key sees the kernel's own source and closure scalars, not the helpers' (as dispatch.PHASES_VER)
-G2_VER = 11
+G2_VER = 12
 #: F4 stamps per workgroup (int64) and items stamped per workgroup; F5: item k's epilogue steps at
 #: [G2_TR_EPI + 8 k + j] (j: entry, row descriptors + S guard, quant 0, stores 0, quant 1, stores 1,
 #: vmcnt(0) + barrier, atomics)
@@ -487,7 +487,7 @@ def epi_quant_half(
     row's 4 lanes are 16 apart. Tiles go in pairs: the pair's 4 groups of a row (g = 2 tt + h_n) are reduced
     over the row's 4 lanes by reduce-scatter (lane ^ 32 keeps by bit 5, lane ^ 16 by bit 4), so lane
     q = lane // 16 owns group g = q and computes its e8m0 once; the 4 block scales come back through ``sw_lds``
-    (16 rows x 4 floats per wave). Stage rows are ``stg`` (264) bytes apart, so the 16 rows of one
+    (16 rows x 4 floats per wave). Stage rows are ``stg`` (272) bytes apart, so the 16 rows of one
     ds_write_b32 fall in different banks. Same max, e8m0 and bytes as the 16-lane DPP form.
     """
     assert n_tiles_a % 2 == 0, "the quant pairs row tiles"
@@ -1512,7 +1512,8 @@ def compile_gemm2_8wave_sdma(
         def s_pair(
             o, it, h_m, wave_id, half, payload, scales, row_lead, col, block_n, send
         ):
-            """The store pair (rows r, r+1 of the wave's 16, lanes 0-31 / 32-63) into S at its plan places;
+            """The store of 4 rows (``half`` is the row index 0..3; lanes 16 half .. 16 half + 15 carry row ``half``,
+            16 B per lane) into S at its plan places;
             rows past the end of S straight to the origin rank (F6's epilogue stores).
             """
             orow_p = lds_typed_ptr(lds_addr(lds.E_orow), T.i32)
