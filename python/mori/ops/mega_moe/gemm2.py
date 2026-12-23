@@ -1033,6 +1033,7 @@ def compile_gemm2_8wave_sdma(
     w2_a: bool = True,
     mrg: tuple = (),
     mrg_pro: bool = False,
+    claim: bool = False,
 ):
     """Build the launcher of the 8-wave GEMM2 + SDMA comm kernel.
 
@@ -1044,6 +1045,8 @@ def compile_gemm2_8wave_sdma(
     padding entry of the sorted source map (plan-free builds, any sort grid). Bit-identical output.
     ``tail`` (``half_k`` 3, lever 2): the last ``G2_LATE_ROUNDS`` rounds of tickets claim the next one at the
     epilogue instead of the prologue, and the last round's row tiles run full ones first, half items last.
+    ``claim`` (lever 2): a workgroup takes its next ticket in ``publish``, ahead of the wait for its item's stores,
+    instead of at the item's start (tickets in finishing order). Bit-identical output.
 
     ``layout``: the ``mega_moe_gemm2_with_sdma.ArenaLayout`` of the cco window; ``chunk_tiles``: sort
     tiles per completion counter (a chunk); ``ret_pkt_rows``: rows of every return packet; ``ret_dual``: packets
@@ -1206,6 +1209,7 @@ def compile_gemm2_8wave_sdma(
     # row tile t // n_blocks, waited for on its ``done`` word (set by GEMM1 when the row tile is published), so items
     # complete chunk by chunk. ``l2_nowait`` (must-fail control): no wait, row tiles last-first
     L2_STATE, L2_BMX, L2_NOWAIT = int(l2_state), int(l2_bmx), int(bool(l2_nowait))
+    CLAIM = int(bool(claim) and bool(L2_STATE))
     # (with hold_us) hold the call's last ticket instead of WG 1's second item
     HOLD_LAST = int(bool(hold_last))
     PAD_SKIP = int(bool(pad_skip))
@@ -1269,7 +1273,7 @@ def compile_gemm2_8wave_sdma(
         f"{'_hl' if HOLD_LAST else ''}{'_ps' if PAD_SKIP else ''}{'_as' if A_SKIP else ''}"
         f"{f'_w2c{W2_CM}' if W2_CM else ''}"
         f"{'' if (BLOCK_M, BLOCK_N) == (256, 256) else f'_sh{BLOCK_M}x{BLOCK_N}v{G2_SHAPE_VER}'}"
-        f"{f'_elr{G2_EPI_LR}' if G2_EPI_LR else ''}{f'_hk{G2_HK}' if G2_HK else ''}{'_tl' if G2_TAIL else ''}"
+        f"{f'_elr{G2_EPI_LR}' if G2_EPI_LR else ''}{f'_hk{G2_HK}' if G2_HK else ''}{'_tl' if G2_TAIL else ''}{'_cl' if CLAIM else ''}"
         f"{'_cb16' if B16 else ''}{'' if WA or B16 else '_nwa'}"
         f"_rp{RP}{'d' if RDUAL else ''}_pw{PW}{f'_mg{MRG_J}' if MRG_J else ''}{f'f{MRG8_VER}g{MRG_G}' if MRG8 else ''}{'p' if MG_PRO else ''}"
     )
@@ -3183,6 +3187,9 @@ def compile_gemm2_8wave_sdma(
         def publish(row_base, n_valid, claim=None, nxt_c=None):
             """Every wave's rows have retired (written through); count each sort tile
             of the item once toward its chunk."""
+            if const_expr(CLAIM):
+                # the next ticket, its round trip under the stores' drain (read from LDS after the item)
+                ticket_to_lds(fx.Int64(fx.ptrtoint(lds.E_l2.ptr)), next_ticket())
             rocdl.s_waitcnt(vmcnt=0)
             if const_expr(claim is not None):
                 ticket_to_lds(claim[0], nxt_c, claim[1], 1)
@@ -4229,7 +4236,7 @@ def compile_gemm2_8wave_sdma(
                             bm_,
                             t_ % n_blocks,
                             tab_lds,
-                            tk=l2w,
+                            tk=None if CLAIM else l2w,
                             late=late_mg if MRG_J else None,
                         )
                     else:
@@ -4237,7 +4244,7 @@ def compile_gemm2_8wave_sdma(
                             bm_,
                             t_ % n_blocks,
                             tab_lds,
-                            tk=l2w,
+                            tk=None if CLAIM else l2w,
                             late=late_mg if MRG_J else None,
                         )
                     if const_expr(TRACE_ADDR):

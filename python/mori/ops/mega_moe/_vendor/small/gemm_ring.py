@@ -293,13 +293,15 @@ def make_ring_gemm1(
     mori ``w_gap``: _Ring.run's; ``a_ahead`` (None: FP4 or at most 4 row tiles): _Ring.run's.
     mori ``gate_step`` (front_split): the tile's ``gate`` is (pre, check); before a wave issues the activation loads
     of this K step it runs ``check(v)``, ``v`` the value of ``pre()``, which it ran GATE_AHEAD steps earlier (0: none).
+    A tuple of steps: a gate at each, ``check(v, i)``.
     ``act_rows`` (for m-tiles of at most that many rows): the unit of ``bm`` rows with its ring, DMA, weight loads and
     K order, but only the first ``act_rows`` rows' MFMAs, activation, quantization and stores.
     ``map_cm``: the cache modifier of the srcmap loads, which then follow ``tile``'s ``pre_rows`` (None: plain loads).
     """
-    assert gate_step == 0 or (
-        k_split == 1 and nbuf + GATE_AHEAD <= gate_step < model_dim // _STEP_K
-    )
+    gate_steps = gate_step if isinstance(gate_step, tuple) else ()
+    gate_step = 0 if gate_steps else gate_step
+    for step in gate_steps or ((gate_step,) if gate_step else ()):
+        assert k_split == 1 and nbuf + GATE_AHEAD <= step < model_dim // _STEP_K
     tile_rows = tile_rows or bm
     n_wave = tile_n // nw
     ni = n_wave // 32
@@ -535,6 +537,11 @@ def make_ring_gemm1(
                 gate_v.append(gate[0]())
             if gate_step and t == gate_step:
                 gate[1](gate_v.pop())
+            for i, step in enumerate(gate_steps):
+                if t == step - GATE_AHEAD:
+                    gate_v.append(gate[0]())
+                if t == step:
+                    gate[1](gate_v.pop(0), i)
             for d, src in a_src:
                 _dma(
                     ring.atom,

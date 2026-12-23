@@ -136,6 +136,11 @@ _G1_EARLY_SPANS: dict[tuple, tuple] = {
         (512, 1023, 144, 13),
         (1024, 4096, 144, 11),
     ),  # Kimi K3 EP8
+    # EP16 node layers: V4 Pro, k3, V4.1 Flash, MiniMax M3
+    (True, 8, 24, 7168, 3072, 6): ((2048, 4096, 96, 8), (4097, 1 << 30, 128, 8)),
+    (True, 8, 56, 3584, 3072, 16): ((2048, 4096, 96, 8), (4097, 1 << 30, 128, 8)),
+    (True, 8, 24, 5120, 2304, 6): ((3072, 1 << 30, 128, 8),),
+    (True, 8, 8, 6144, 3072, 4): ((4096, 1 << 30, 128, 8),),
 }
 #: rows of each run, at most, that quant pass 1 covers and the prepare puts itself (whole chunks)
 _EARLY_ROWS = 512
@@ -211,6 +216,9 @@ _PUB_CALL: dict[tuple, tuple] = {
     (True, 4, 96, 7168, 3072, 6): ((832, 1 << 15),),  # V4 Pro EP4
     (False, 4, 32, 6144, 3072, 4): ((257, 1 << 15),),  # MiniMax M3 EP4
     (True, 4, 32, 6144, 3072, 4): ((257, 512), (928, 1 << 15)),  # MiniMax M3 EP4
+    (True, 8, 24, 5120, 2304, 6): ((1024, 1791),),  # V4.1 Flash EP16 node layer
+    (True, 8, 8, 6144, 3072, 4): ((1025, 2303),),  # MiniMax M3 EP16 node layer
+    (True, 8, 24, 7168, 3072, 6): ((1025, 1791),),  # V4 Pro EP16 node layer
 }
 #: the same with 64-row GEMM1 tiles (small capacities): in calls of ``_CHUNK_ROWS`` + 1 to these many tokens
 _PUB64_TO: dict[tuple, int] = {
@@ -353,6 +361,12 @@ _SH2_TILES = ((512, ((256, 256), (128, 128))), (1 << 30, ((256, 256), (256, 256)
 _SH2_FRONT = ((1024, 32), (1 << 30, 24))
 #: the phase's middle (a GEMM2 unit between a worker's GEMM1 and GEMM2 phases) by the pass's max_tokens
 _SH2_MIDDLE = ((512, 0), (1024, 1), (1 << 30, 0))
+#: shared expert formats, as config SH_FORMAT, of the 2-node op's node layouts (``_sh_plane``)
+_SH_NODE_FORMAT = {
+    (8, 24, 5120, 2304, 6): ("32x32", 32),  # V4.1 Flash
+    (8, 24, 7168, 3072, 6): ("128x128", 128),  # V4 Pro
+    (8, 8, 6144, 3072, 4): ("1x32", 32),  # MiniMax M3
+}
 #: the layouts with a fused shared expert (config SH_FORMAT), for the error message
 _SH_LAYOUT_NAMES = ", ".join(
     f"{name} {lay}"
@@ -367,6 +381,14 @@ _SH_LAYOUT_NAMES = ", ".join(
 )
 #: the fixed per-call cost bits every build takes: all of the constructor's list but 256 and 512
 _FX = 7423
+#: token ranges of the calls whose GEMM2 claims its next ticket in ``publish`` by (ranks, experts a rank, hidden,
+#: inter, topk)
+_G2_CLAIM_BY: dict[tuple, tuple] = {
+    (8, 24, 7168, 3072, 6): ((513, 3072),),  # V4 Pro EP16 node layer
+    (8, 24, 5120, 2304, 6): ((384, 3072),),  # V4.1 Flash EP16 node layer
+    (8, 8, 6144, 3072, 4): ((1024, 3072),),  # MiniMax M3 EP16 node layer
+    (8, 56, 3584, 3072, 16): ((1024, 3072),),  # k3 EP16 node layer
+}
 
 
 def _small_arg(small) -> int | None:
@@ -424,6 +446,7 @@ _RULE_DEFAULT: dict[tuple, int] = {
         ((4, 32, 6144, 3072, 4), 2),  # MiniMax M3 EP4
         ((8, 48, 7168, 3072, 6), 2),  # V4 Pro EP8 (bit 1 changes nothing there)
         ((8, 112, 3584, 3072, 16), 3),  # Kimi K3 EP8
+        ((8, 24, 5120, 2304, 6), 1),  # V4.1 Flash EP16 node layer
     )
 }
 
@@ -698,7 +721,7 @@ class MegaMoeOp:
                  send_slack: float = 4.0, _head_rows: int | tuple | None = None, act: str = "silu",
                  swiglu_alpha: float = 1.702, situ_beta: float | None = None, situ_linear_beta: float | None = None,
                  small: int | None = None, shared_inter: int | None = None, comb_rows: str | None = None,
-                 shared_hidden: int | None = None):
+                 shared_hidden: int | None = None, _sh_plane: bool = False):
         # fmt: on
         """``m_max``: the most tokens a rank passes in one call, a power of two up to 32768 (the
         windows are sized for it; token indices are packed with ``log2(m_max)`` bits). Past what one pass of
@@ -795,6 +818,7 @@ class MegaMoeOp:
         self._mg = None if mf is None or not _cco.window_uncached() else (_RET_MERGE_J, *mf)
         if self._mg is not None and not (1 <= self._mg[0] <= MRG_J_MAX and self._mg[1] > max(self._lay1_max, _CHUNK_ROWS, _SOLO_MAX)):
             raise ValueError(f"_RET_MERGE_FROM: {mf} with J {_RET_MERGE_J}")
+        self._claim = _G2_CLAIM_BY.get((world, epr, hidden, inter, topk), ())
         self._g2_lay1 = True  # whether a call with the rule's 128 x 512 items may build its layout in one workgroup
         self._g2_spans = ((0, 1 << 30),)  # the token ranges of the calls with self._g2's items
         # GEMM1 tiles published at once (128-row and 64-row builds), GEMM1 fold tiles: in calls of these tokens
@@ -857,7 +881,11 @@ class MegaMoeOp:
                 f"shared_inter={shared_inter}: Kimi K3's shared expert takes the full hidden states and is added after the "
                 "routed sum's norm and up-projection: pass shared_hidden=7168 too, for a second output"
             )
-        if self.shared_inter and (world, epr, hidden, inter, topk) not in _scfg.SH_FORMAT:
+        # the 2-node op's node layer: a call computes the shared expert of rows of the caller's choice (``_shared``)
+        # into a buffer of the caller, and the routed sum alone goes to ``out``
+        self._sh_plane = bool(_sh_plane and self.shared_inter)
+        sh_fmt = _SH_NODE_FORMAT if self._sh_plane else _scfg.SH_FORMAT
+        if self.shared_inter and (world, epr, hidden, inter, topk) not in sh_fmt:
             raise ValueError(
                 f"shared_inter={shared_inter}: the fused shared expert supports (world, experts per rank, hidden, "
                 f"inter, topk) {_SH_LAYOUT_NAMES} only, got {(world, epr, hidden, inter, topk)}"
@@ -875,9 +903,9 @@ class MegaMoeOp:
         self._loose = False
         if self.shared_inter:
             # the weight-scale grid and x / activation quant group of the layout's dense shared expert
-            self._sh_key, self._sh_group = _scfg.SH_FORMAT[(world, epr, hidden, inter, topk)]
+            self._sh_key, self._sh_group = sh_fmt[(world, epr, hidden, inter, topk)]
             self._sh_block = {v: k for k, v in _SH_GRID.items()}[self._sh_key]
-            self._sh_big = _scfg.LAYOUT_ACT.get((world, epr, hidden, inter, topk)) == act
+            self._sh_big = self._sh_plane or _scfg.LAYOUT_ACT.get((world, epr, hidden, inter, topk)) == act
             if self._sh_big:
                 # the shared tiles fill GEMM2's tail: its late claims only cost there
                 self._g2_tail = (1, 0)
@@ -1005,7 +1033,7 @@ class MegaMoeOp:
             self._combine = self._comb_of(
                 layout=lay, rank=rank, hidden=hidden, topk=topk, quant=cq,
                 signal_mode="remote", p2p_fallback=True, opt=opt, fin_group=fin_group,
-                acq_pair=bool(self._fx & 32), ld_first=ldf, shared_out=self._sh_big,
+                acq_pair=bool(self._fx & 32), ld_first=ldf, shared_out=self._sh_big and not self._sh_plane,
                 early=e_comb and bool(ldf),
             )
             # a second combine for the calls with fewer tokens than combine blocks (the only ones where some block
@@ -1013,7 +1041,7 @@ class MegaMoeOp:
             self._combine_act = self._comb_of(
                 layout=lay, rank=rank, hidden=hidden, topk=topk, quant=cq,
                 signal_mode="remote", p2p_fallback=True, opt=opt, fin_group=fin_group,
-                acq_pair=bool(self._fx & 32), act_only=_COMB_ACT, shared_out=self._sh_big,
+                acq_pair=bool(self._fx & 32), act_only=_COMB_ACT, shared_out=self._sh_big and not self._sh_plane,
             )
             self.combine_fin_act = torch.zeros_like(self.combine_fin)
             self._combine_ldf = None  # _LDF_CALL's combine (the plain one's counters)
@@ -1022,7 +1050,7 @@ class MegaMoeOp:
                 self._combine_ldf = self._comb_of(
                     layout=lay, rank=rank, hidden=hidden, topk=topk, quant=cq,
                     signal_mode="remote", p2p_fallback=True, opt=True, fin_group=fin_group,
-                    acq_pair=bool(self._fx & 32), ld_first=1, shared_out=self._sh_big, early=e_comb,
+                    acq_pair=bool(self._fx & 32), ld_first=1, shared_out=self._sh_big and not self._sh_plane, early=e_comb,
                 )
             # GEMM2 in GEMM1's tail: per-row-tile ready counters, zeroed by every call.
             # GEMM2's row tiles are over the rows this rank RECEIVES (a token with several experts here is
@@ -1032,7 +1060,7 @@ class MegaMoeOp:
             self.hbar = torch.zeros(_fused.hbar_words(self.num_cu), **i32)
             self.stamps = torch.zeros(self.num_cu * _fused.STAMP_W, dtype=torch.int64, device=self.device)
             # the big path's shared phase by weight format (True: MXFP4), built on first use
-            self._shp, self._shp_kw = {}, None
+            self._shp, self._shp_kw, self._shl = {}, None, {}
             if self._sh_big:
                 # the big path's shared expert: x's and the activation's MXFP8 rows, counters, per-WG call scalars
                 rows, u8 = _shb.sh_rows(self.max_tok), dict(dtype=torch.uint8, device=self.device)
@@ -1046,7 +1074,7 @@ class MegaMoeOp:
                     hidden=hidden, inter=inter, swiglu_limit=self.swiglu_limit, swiglu_alpha=self.swiglu_alpha,
                     max_tok=self.max_tok, state=self.sh_state.data_ptr(), ctx=self.sh_ctx.data_ptr(),
                     xq=self.sh_xq.data_ptr(), xs=self.sh_xs.data_ptr(), aq=self.sh_aq.data_ptr(),
-                    a_s=self.sh_as.data_ptr(), act=act, qgroup=self._sh_group,
+                    a_s=self.sh_as.data_ptr(), act=act, qgroup=self._sh_group, plane=self._sh_plane,
                 )
             # the small path: its own window; GEMM1's output reuses self.tables.out
             if self._small_cap:
@@ -1216,14 +1244,15 @@ class MegaMoeOp:
         ``pad_skip``, ``no_plan``, ``eager``, ``solo``, ``lay1``, ``cact``, the g1small choices, the
         GEMM2 item, the early workgroups, the sixteenths of GEMM1 they run first, the return over both engines, the
         loads-first combine, GEMM1 tiles published at once with ``epi_t0``, GEMM1 fold tiles, an m-tile's work items on
-        one XCD, the rows GEMM1's tail tiles run, GEMM2's ``tail``, merged return rows' J).
+        one XCD, the rows GEMM1's tail tiles run, GEMM2's ``tail``, GEMM2's
+        ticket claim in ``publish``, merged return rows' J).
         A rank with less than 3/4 of the call's largest token count takes the build of that
         many: its experts get rows from every rank. A merging call takes the build of at least the threshold's tokens,
-        without ``tail``."""
+        without ``tail`` and the claim."""
         mg = self._merge_for(mt)
         load = tokens if mt is None else max(tokens, mt * self._load16 // 16)
         if mg:
-            return self._key_of(max(load, self._mg[1]), mt)[:-1] + (False, mg)
+            return self._key_of(max(load, self._mg[1]), mt)[:-2] + (False, False, mg)
         return self._key_of(load, mt) + (0,)
 
     def _key_of(self, tokens: int, mt: int | None) -> tuple:
@@ -1244,7 +1273,8 @@ class MegaMoeOp:
             and any(a <= tokens <= b for a, b in self._fold),
             not eager and tokens <= self._xt_to,
             next((s[2:] for s in self._tails if s[0] <= tokens <= s[1] and self._sort_block_m(tokens) == 128), ()),
-            self._g2_for(tokens)[3] == 3 and self._g2_tail[0] <= tokens <= self._g2_tail[1],
+            tail := self._g2_for(tokens)[3] == 3 and self._g2_tail[0] <= tokens <= self._g2_tail[1],
+            not tail and any(a <= tokens <= b for a, b in self._claim),
         )
 
     def _pub_for(self, tokens: int) -> bool:
@@ -1302,15 +1332,17 @@ class MegaMoeOp:
             )
         return self._ph2[ph2]
 
-    def _build(self, key: tuple, x, ids, wts, w, ph2=None) -> _Build:
-        sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, tails, tail, mg = key
+    def _build(self, key: tuple, x, ids, wts, w, ph2=None, sh: bool = True) -> _Build:
+        """The build of ``key``; ``ph2``: with the shared_hidden phase; ``sh``: with the other shared phase, on an op that has one."""
+        sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, tails, tail, claim, mg = key
         g2bm, g2bn, g2lr, g2hk = g2
         if g2 != _G2_DEFAULT and (g2bm == sbm or g2hk):
             # a row tile of one sort tile has no padding half to skip; with half_k the half item skips it
             pad_skip = False
         # the shared weights' format: its own phase
-        fp4 = self._sh_big and _sh_fp4(w)
-        key = (sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, tails, tail, mg, fp4, ph2)
+        sh = sh and self._sh_big
+        fp4 = sh and _sh_fp4(w)
+        key = (sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, tails, tail, claim, mg, fp4, sh, ph2)
         b = self._builds.get(key)
         if b is not None:
             return b
@@ -1358,7 +1390,7 @@ class MegaMoeOp:
             pad_skip=pad_skip, a_skip=True, l2_state=self.l2_state.data_ptr(),
             l2_bmx=self.l2_bmx, w2_cm=small[1],
             **({} if g2 == _G2_DEFAULT else dict(block_m=g2bm, block_n=g2bn, epi_lr=g2lr, half_k=g2hk)),
-            **(dict(tail=True) if tail else {}),
+            **(dict(tail=True) if tail else {}), **(dict(claim=True) if claim else {}),
             **(dict(b16_rows=True) if self._b16 else {}),
             **(dict(mrg=(mg, self.prep.pf_defb, self.prep.pf_link), mrg_pro=bool(self._mg[4:] and self._mg[4])) if mg else {}),
         )
@@ -1378,8 +1410,8 @@ class MegaMoeOp:
             + ("_cb16" if self._b16 else "")
             + ("_r2" if dual else "") + ("_cl" if ldc else "") + (f"_mg{mg}s{self.layout.send_rows}" if mg else "")
             + (f"q{share}a{t_all}" if mg and share else "")
-            + self._disp_tag + (f"_ce{_RET_PROG}" if cb else ""),
-            shared=self._phase(fp4) if ph2 is None else self._phase2(ph2), comb_lds=cb,
+            + ("_gc" if claim else "") + self._disp_tag + (f"_ce{_RET_PROG}" if cb else ""),
+            shared=self._phase2(ph2) if ph2 is not None else self._phase(fp4) if sh else None, comb_lds=cb,
         )
         b = self._builds[key] = _Build(launch, kw)
         return b
@@ -1409,8 +1441,8 @@ class MegaMoeOp:
     def __call__(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, *,
                  expert_weights: MegaMoeWeights | None = None, out: torch.Tensor | None = None,
                  stream: torch.cuda.Stream | None = None, max_tokens: int | None = None,
-                 shared_dense=None, shared_x: torch.Tensor | None = None,
-                 shared_out: torch.Tensor | None = None) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+                 shared_dense=None, shared_x: torch.Tensor | None = None, shared_out: torch.Tensor | None = None,
+                 _shared=None) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """One layer call. Collective: every rank calls, in the same order, with the same layer.
 
         ``x`` bf16 ``[T, hidden]``, ``topk_weights`` fp32 ``[T, topk]`` and ``topk_ids`` int32
@@ -1481,7 +1513,7 @@ class MegaMoeOp:
         # a pass of a call: the call decided (True: its rows hold shared_dense already)
         sh_off = bool(self._sh_off)
         big = not (self._small is not None and small_selected(self._small_top, self.m_max, max_tokens))
-        if self._sh_big and tokens and self._sh_off is None and big:
+        if self._sh_big and not self._sh_plane and tokens and self._sh_off is None and big:
             sh_off = self._sh_dense_first(out_view, x, tokens, shared_dense, st, w)
         if hint > self.max_tok:
             self._sh_off, self._loose = sh_off, max_tokens is None
@@ -1508,7 +1540,10 @@ class MegaMoeOp:
             raise ValueError("shared_inter: the shared expert runs on the small path only (max_tokens > m_max?)")
         key = self._key(tokens, None if self._loose else max_tokens)
         self.prep.no_plan = key[2]  # read by the GEMM1 build / arguments below
-        b = self._build(key, x, topk_ids, topk_weights, w, ph2)
+        # _sh_plane: ``_shared`` = (x, out) of the rows whose shared expert this call computes, or None
+        # (0 rows too: every rank of a call then runs the same build)
+        own = _shared if self._sh_plane else None
+        b = self._build(key, x, topk_ids, topk_weights, w, ph2, own is not None or not self._sh_plane)
         _, args1 = self._gemm1_args(x, topk_ids, topk_weights, w, b.g1_kwargs)
         out_ptr = self.out.data_ptr() if out is None else out.data_ptr()
         args2 = [
@@ -1516,10 +1551,10 @@ class MegaMoeOp:
             w.w2_scale.view(-1), fx.Int64(self.p2p_comb.data_ptr()), fx.Int64(self._tabs[key[6]].data_ptr()),
         ]
         # the shared expert's weights (0: a routed-only op, or this rank's rows hold shared_dense)
-        sw = w.shared if self._sh_big and not sh_off else None
+        sw = w.shared if self._sh_big and not sh_off and (own is not None or not self._sh_plane) else None
         shw = [fx.Int64(t.data_ptr() if sw is not None else 0) for t in (sw[:4] if sw is not None else range(4))]
-        # the plane phase's rows (shared_hidden): x | rows << 48, out; BF16 weights (no scales)
-        plane = (0, 0)
+        # the plane phase's rows (shared_hidden, or the 2-node op's): x | rows << 48, out; BF16 weights (no scales)
+        plane = self._plane_args(*own) if own is not None else (0, 0)
         if ph2 is not None:
             shw = [fx.Int64(w.shared.w1.data_ptr()), fx.Int64(0), fx.Int64(w.shared.w2.data_ptr()), fx.Int64(0)]
             fb = next(b for top, b in self._sh2_front if hint <= top)
@@ -1551,6 +1586,26 @@ class MegaMoeOp:
                 raise ValueError(f"{name} must be a contiguous bf16 [{tokens}, {self.shared_hidden}] on {self.device}, got "
                                  f"{t.dtype} {tuple(t.shape)} on {t.device}")
         return sx, so
+
+    def _plane_args(self, x, out) -> tuple:
+        """(x | rows << 48, out) of rows ``x`` bf16 [n, hidden] -> ``out`` bf16 [n, hidden]."""
+        n = int(x.shape[0])
+        if n > self.max_tok or out.shape != x.shape or out.dtype != torch.bfloat16 or x.dtype != torch.bfloat16:
+            raise ValueError(f"_shared: up to {self.max_tok} bf16 rows, got {tuple(x.shape)} -> {tuple(out.shape)}")
+        return x.data_ptr() | n << 48, out.data_ptr()
+
+    def run_shared(self, x, out, w, stream=None) -> None:
+        """``_sh_plane``: the shared expert of rows ``x`` -> ``out`` in a launch of its own (no rank waits for another)."""
+        st = torch.cuda.current_stream(self.device) if stream is None else stream
+        fp4 = _sh_fp4(w)
+        if fp4 not in self._shl:
+            self._shl[fp4] = _shb.build_shared_launch(self._phase(fp4), self.num_cu)
+        for a in range(0, int(x.shape[0]), self.max_tok):
+            args = self._plane_args(x[a : a + self.max_tok], out[a : a + self.max_tok])
+            _run_compiled(self._shl[fp4], *(fx.Int64(v) for v in args),
+                          *(fx.Int64(t.data_ptr()) for t in w.shared[:4]), fx.Stream(st.cuda_stream))
+            with torch.cuda.stream(st):
+                self.sh_state.zero_()  # every user of the phase starts from zeros
 
     def _sh_dense_first(self, out_view, x, tokens, shared_dense, st, w) -> bool:
         """Big path, shared expert: whether ``shared_dense(x)`` goes to ``out_view`` before the launch (the dense

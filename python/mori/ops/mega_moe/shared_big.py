@@ -58,6 +58,7 @@ holds the dense shared expert already (the op's ``shared_dense`` rows) and the c
 
 from types import SimpleNamespace
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects.fly_rocdl import TargetAddressSpace
 from flydsl.expr import const_expr, range_constexpr, rocdl
@@ -74,6 +75,7 @@ from ..gemm_ar._gemm_a8w8_8wave import (
 )
 from ..gemm_ar._mxfp8_scale_lds import Mxfp8ScaleLds
 from ._vendor import comm_ops
+from ._vendor.kernels_common import set_slp_vectorize_once_used
 from ._vendor.mxfp4_gemm_common import global_typed_ptr, lds_typed_ptr, lds_vec_load
 from ._vendor.small.shared_expert import (
     _FP32_DENORM_KEPT,
@@ -92,7 +94,7 @@ from .gemm2 import opaque_i32
 from .lever2 import WT_CM
 
 #: in the kernel name (``fused``): bump when this module or a helper it calls changes
-SH_VER = 11
+SH_VER = 12
 #: rows of a GEMM item, of an x-quant item; activation columns of a GEMM1 item, hidden columns of a GEMM2 item
 SH_BM, SH_QR, SH_N1, SH_N2 = 128, 32, 128, 256
 #: rows of an A half, 16-row MFMA tiles of a wave in it
@@ -471,12 +473,14 @@ def make_shared_phase(
     act="swigluoai",
     qgroup=32,
     fp4=False,
+    plane=False,
 ):
     """The phase for one instance: ``state`` (``sh_state_words`` int32, zero between calls), ``ctx`` (``CTX_W``
     int64 a workgroup), ``xq`` / ``xs`` / ``aq`` / ``a_s`` (``sh_rows`` rows of x's and the activation's MXFP8 and
     their row-major E8M0 scales): device addresses. ``act``: "swigluoai" or "silu" (clamped at ``swiglu_limit``);
     ``qgroup``: the x / activation quant group (32, or 128 in four equal 1x32 scale bytes); ``fp4``: MXFP4 weights,
-    x and activation (AITER's per_1x32 FP4 quant, group 32). Returns ``storage`` (the
+    x and activation (AITER's per_1x32 FP4 quant, group 32). ``plane``: rows, x and output of the caller's choice
+    (``enter`` at the kernel's entry), nothing in the call's output. Returns ``storage`` (the
     phase's LDS struct), ``entry(bid, x, tokens)`` (thread 0, at the kernel's entry), ``stash(bid, out, w)``
     (thread 0, after the stage1 phase; ``w``: the call's w1, w1_scale, w2, w2_scale), ``run(lds, bid)`` (a workgroup
     >= 1, after its GEMM2 phase) and ``words`` (the state to zero after handoff B)."""
@@ -528,6 +532,15 @@ def make_shared_phase(
         # no shared weights (0): this rank's rows skip the phase
         if fx.Int64(w[0]) == fx.Int64(0):
             _st64(fx.Int32(bid) * fx.Int32(CTX_W) + fx.Int32(1), fx.Int64(0))
+
+    def enter(bid, x_rows, out, w1, s1, w2, s2):
+        """``plane``: every word of the phase (thread 0): ``x_rows`` = x | rows << 48, ``out`` bf16 rows."""
+        rows = (fx.Int64(x_rows) >> fx.Int64(48)) & fx.Int64(0xFFFF)
+        _stash(
+            bid,
+            0,
+            (fx.Int64(x_rows) & fx.Int64((1 << 48) - 1), rows, out, w1, s1, w2, s2),
+        )
 
     def _ctx(bid, k):
         return _u64(
@@ -840,11 +853,12 @@ def make_shared_phase(
         storage=ShStorage,
         entry=entry,
         stash=stash,
+        enter=enter,
+        plane=bool(plane),
         run=run,
-        plane=False,
         words=sh_state_words(max_tok),
         state=STATE,
-        ver=f"{SH_VER}{'f4' if FP4 else ''}",
+        ver=f"{SH_VER}{'f4' if FP4 else ''}{'p' if plane else ''}",
         key=repr(
             (
                 SH_VER,
@@ -857,6 +871,7 @@ def make_shared_phase(
                 SILU,
                 QG,
                 FP4,
+                bool(plane),
                 STATE,
                 CTX,
                 XQ,
@@ -866,3 +881,54 @@ def make_shared_phase(
             )
         ),
     )
+
+
+def build_shared_launch(phase, num_cu):
+    """The ``plane`` phase as a launch of its own: ``launch(x | rows << 48, out, w1, s1, w2, s2, stream)``. The state
+    must be zero at its start; the caller zeroes it after the launch."""
+    KEY = str(phase.key)
+
+    @flyc.kernel(
+        name=f"mega_moe_shared_c{num_cu}_sh{phase.ver}", known_block_size=[512, 1, 1]
+    )
+    def k(
+        x_rows: fx.Int64,
+        out: fx.Int64,
+        w1: fx.Int64,
+        s1: fx.Int64,
+        w2: fx.Int64,
+        s2: fx.Int64,
+    ):
+        _ = KEY
+        tid, bid = fx.thread_idx.x, fx.block_idx.x
+        lds = fx.SharedAllocator().allocate(phase.storage).peek()
+        if tid == fx.Int32(0):
+            phase.enter(bid, x_rows, out, w1, s1, w2, s2)
+            rocdl.s_waitcnt(vmcnt=0)
+        fx.barrier()
+        phase.run(lds, bid)
+
+    @flyc.jit
+    def launch(
+        x_rows: fx.Int64,
+        out: fx.Int64,
+        w1: fx.Int64,
+        s1: fx.Int64,
+        w2: fx.Int64,
+        s2: fx.Int64,
+        stream: fx.Stream,
+    ):
+        k(
+            x_rows,
+            out,
+            w1,
+            s1,
+            w2,
+            s2,
+            value_attrs={
+                "rocdl.waves_per_eu": 2,
+                "rocdl.flat_work_group_size": "512,512",
+            },
+        ).launch(grid=(num_cu, 1, 1), block=(512, 1, 1), stream=stream)
+
+    return set_slp_vectorize_once_used(launch, False)
