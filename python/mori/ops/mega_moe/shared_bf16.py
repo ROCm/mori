@@ -159,8 +159,9 @@ def ring_bytes(t: RingTile) -> int:
     return max(t.st * (t.bm + t.bn) * t.kc * 2, part)
 
 
-def _ring_unit(*, K, N, act, tile: RingTile):
-    """``run(lds, lds_i8, a, b, c, rows, m, n)``: tile (m, n) in a workgroup of ``mw nw kw`` waves."""
+def _ring_unit(*, K, N, act, tile: RingTile, out_cm=0):
+    """``run(lds, lds_i8, a, b, c, rows, m, n)``: tile (m, n) in a workgroup of ``mw nw kw`` waves. ``out_cm``: the
+    output stores' cache modifier."""
     BM, BN, KC, ST, MW, NW, KW = tile
     NO = BN // 2 if act else BN
     G = MW * NW  # waves sharing a ring
@@ -176,6 +177,7 @@ def _ring_unit(*, K, N, act, tile: RingTile):
     ST = min(ST, CH)
     TM, TN = -(-BM // 16) // MW, BN // 16 // NW  # MFMA tiles of a wave
     STAGE, WB = (BM + BN) * KC * 2, ring_bytes(tile)
+    cm = {"cache_modifier": out_cm} if out_cm else {}
     assert WB * KW <= 160 << 10, "a CU's LDS"
 
     def vals(state):  # one accumulator: the loop's state is a value
@@ -338,7 +340,7 @@ def _ring_unit(*, K, N, act, tile: RingTile):
                 )
                 idx = ((row0 + row) * fx.Int32(N) + n0 + col) // fx.Int32(4)
                 out = v.to(fx.BFloat16)
-                buf_copy_store(cbuf, idx, out, fx.BFloat16, unit_elems=4)
+                buf_copy_store(cbuf, idx, out, fx.BFloat16, unit_elems=4, **cm)
 
     def _reduce_ring(cbuf, acc, lds, tid, lane, wm, wn, wk, row0, n0):
         # the kw partials through LDS: tile (t, u) of the workgroup's at 1024 (t TN' + u), a lane 16 bytes
@@ -388,7 +390,7 @@ def _ring_unit(*, K, N, act, tile: RingTile):
             # past the call's rows: dropped by the bounds
             idx = ok.select(idx, fx.Int32(1 << 26))
             out = Vec.from_elements(v, fx.BFloat16)
-            buf_copy_store(cbuf, idx, out, fx.BFloat16, unit_elems=8)
+            buf_copy_store(cbuf, idx, out, fx.BFloat16, unit_elems=8, **cm)
 
     return run
 
@@ -667,6 +669,47 @@ def _build_quad(name, *, K, N, act, tile: QuadTile):
         _quad_store(accs, c, rows, row0, col0, N, BM, BN, act)
 
     return _launcher(k, 512)
+
+
+class SideSpec(NamedTuple):
+    """The shared expert as units inside the routed launch's workgroups of 4 waves (the small-path kernel's ``side``)."""
+
+    hidden: int
+    inter: int
+    g1: RingTile
+    g2: RingTile
+
+    @property
+    def tag(self) -> str:
+        return f"bf{VER}_" + "_".join("x".join(map(str, t)) for t in (self.g1, self.g2))
+
+    @property
+    def lds_bytes(self) -> int:
+        return max(ring_bytes(t) * t.kw for t in (self.g1, self.g2))
+
+    def tile(self, act: bool) -> RingTile:
+        return self.g1 if act else self.g2
+
+    def columns(self, act: bool) -> int:
+        """Units of a row block."""
+        return units_of(1, self.inter if act else self.hidden, act, self.tile(act))
+
+    def count(self, act: bool, rows):
+        """Units of ``rows`` (i32) rows."""
+        bm = self.tile(act).bm
+        return (rows + fx.Int32(bm - 1)) // fx.Int32(bm) * fx.Int32(self.columns(act))
+
+    def runner(self, act: bool, out_cm=0):
+        """``run(lds, lds_i8, a, b, c, rows, u)``: unit ``u``."""
+        t = self.tile(act)
+        assert t.mw * t.nw * t.kw == 4, "a workgroup of 4 waves"
+        K, N = (self.hidden, self.inter) if act else (self.inter, self.hidden)
+        unit = _ring_unit(K=K, N=N, act=act, tile=t, out_cm=out_cm)
+
+        def run(lds, lds_i8, a, b, c, rows, u):
+            unit(lds, lds_i8, a, b, c, rows, *_unit(_u32(u), self.columns(act)))
+
+        return run
 
 
 def units_of(rows: int, N: int, act: bool, tile) -> int:
@@ -1075,6 +1118,7 @@ __all__ = [
     "QuadTile",
     "RingTile",
     "Rows",
+    "SideSpec",
     "SharedBf16",
     "build_gemm",
     "check",

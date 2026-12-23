@@ -1489,15 +1489,19 @@ class MegaMoeOp:
             finally:
                 self._sh_off, self._loose = None, False
             return self._result(self._add_dense(out_view, x, add, st), s2)
-        # shared_hidden: the big path's kernel computes the rows up to _sh2_fuse_to, else launches of their own first
+        # shared_hidden: the small path's launch computes the rows where it hides them, the big path's kernel up to
+        # _sh2_fuse_to; else launches of their own first
         ph2 = self._ph2_tile(hint) if s2 is not None and big else None
-        if s2 is not None and ph2 is None:
+        side = None
+        if s2 is not None and not big and self._small.has_side(tokens):
+            side = s2[0], w.shared.w1, self._sh2.q, w.shared.w2, s2[1]
+        if s2 is not None and ph2 is None and side is None:
             with torch.cuda.stream(st):
                 self._sh2.rows(*s2, w.shared, tokens).run(32)
-        if self._small is not None and small_selected(self._small_top, self.m_max, max_tokens):
+        if not big:
             # shared-expert op: a rank whose rows run routed-only (dense_rows) adds shared_dense
             ro = shared_dense is not None and self._small.dense_rows(tokens, _sh_fp4(w))
-            self._small(x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st, routed_only=ro)
+            self._small(x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st, routed_only=ro, side=side)
             return self._result(self._add_dense(out_view, x, shared_dense if ro else add, st), s2)
         if self.shared_inter and not self._sh_big:
             raise ValueError("shared_inter: the shared expert runs on the small path only (max_tokens > m_max?)")

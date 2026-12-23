@@ -5060,6 +5060,22 @@ KERNEL_KWARGS_K3 = {
     }
     for cap in PROTOCOL_K3
 }
+#: Kimi K3's BF16 shared expert inside the launch (the kernel's ``side``), {layout: {bucket: (GEMM1 tile, GEMM2 tile,
+#: side_take)}}: shared_bf16.RingTile fields, tiles of at most half a CU's LDS. Without an entry it runs as launches of its
+#: own: faster in buckets 128 and 256, where no tile is both short enough for the launch's idle ends and cheap in loads.
+SIDE_ROWS = {
+    LAYOUT_K3: {
+        **{
+            b: ((8, 32, 64, 3, 1, 1, 4), (8, 32, 64, 3, 1, 1, 4), (2, 0))
+            for b in (1, 4)
+        },
+        8: ((8, 16, 128, 3, 1, 1, 4), (8, 16, 128, 3, 1, 1, 4), (0, 1)),
+        16: ((16, 64, 64, 3, 1, 2, 2), (16, 16, 128, 2, 1, 1, 4), (0, 1)),
+        32: ((32, 64, 128, 3, 2, 2, 1), (32, 32, 128, 4, 2, 2, 1), (0, 1)),
+        64: ((64, 64, 64, 4, 2, 2, 1), (64, 32, 128, 3, 2, 2, 1), (2, 0)),
+        512: ((128, 128, 64, 2, 2, 2, 1), (128, 128, 64, 2, 2, 2, 1), (3, 0)),
+    },
+}
 #: {layout: (PROTOCOL, KERNEL_KWARGS, OVERRIDES)}
 TABLES = {
     LAYOUT: (PROTOCOL, KERNEL_KWARGS, OVERRIDES),

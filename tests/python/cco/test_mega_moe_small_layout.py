@@ -395,6 +395,12 @@ def test_k3_rows(cap):
         # plan_fast bit 1 holds at most 64 experts a rank
         assert not kw["plan_fast"] & 1
     assert len({C.protocol(kw) for kw in rows.values()}) == 1
+    # the shared expert's units: workgroups of 4 waves whose rings fit two workgroups a CU
+    for b, (*tiles, (front, middle)) in C.SIDE_ROWS[K3].items():
+        assert b in C.buckets(512, K3) and front >= 0 and middle in (0, 1)
+        for bm, bn, kc, st, mw, nw, kw in tiles:
+            assert mw * nw * kw == 4 and st * (bm + bn) * kc * 2 * kw <= 72 << 10
+            assert 7168 % (kw * kc) == 0 and 6144 % (kw * kc) == 0
 
 
 @pytest.mark.parametrize("layout", LAYOUTS[:-1])

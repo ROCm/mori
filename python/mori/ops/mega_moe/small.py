@@ -497,6 +497,19 @@ class SmallPath:
             )
         self.local_counts = bool(next(iter(proto))[3])
         self._launchers: dict = {}
+        # the second output's units (op.shared_hidden): {bucket: (SideSpec, side_take)}
+        self._side = {}
+        if getattr(op, "shared_hidden", 0) and own:
+            from .shared_bf16 import RingTile, SideSpec
+
+            rows = cfg.SIDE_ROWS.get(tuple(layout), {})
+            for b in self.buckets:
+                row = knobs.get(b, {}).get("side", rows.get(b))
+                if row:
+                    g1, g2 = (RingTile(*t) for t in row[:2])
+                    dims = int(op.shared_hidden), int(op._sh2.inter)
+                    self._side[b] = SideSpec(*dims, g1, g2), tuple(row[2])
+                self._kw[b].pop("side", None)
 
         lay = self.layout = small_window_layout(W, E, K, H, self.cap)
         nvm = lay["nvm"]
@@ -646,8 +659,17 @@ class SmallPath:
     def kwargs(self, bucket: int) -> dict:
         return dict(self._kw[bucket])
 
-    def _launcher(self, bucket: int, ksplit: int = 0, fp4: bool = False):
-        key = (bucket, ksplit, fp4)
+    def has_side(self, tokens: int) -> bool:
+        """Whether a rank's launch for ``tokens`` rows computes the second output too: not where they are past the
+        bucket's size and its tile's (a second block of rows: launches of its own are faster).
+        """
+        b = self.bucket(tokens)
+        return b in self._side and tokens <= max(b, self._side[b][0].g1.bm)
+
+    def _launcher(
+        self, bucket: int, ksplit: int = 0, fp4: bool = False, side: bool = False
+    ):
+        key = (bucket, ksplit, fp4, side)
         f = self._launchers.get(key)
         if f is None:
             from ._vendor.small import config as cfg
@@ -683,6 +705,8 @@ class SmallPath:
                 kw = cfg.fit_shared(kw)
                 if fp4:
                     kw["sh_fp4"] = True
+            if side:
+                kw["side"], kw["side_take"] = self._side[bucket]
             f = self._launchers[key] = self.kmod.compile_mega_moe_stage1(
                 **compile_kwargs(kw)
             )
@@ -722,14 +746,14 @@ class SmallPath:
     def warm_tokens(
         self, hint: int, routed_only: bool = False, fp4: bool = False
     ) -> list:
-        """One token count per kernel variant a call of at most ``hint`` tokens can launch (bucket, K split);
+        """One token count per kernel variant a call of at most ``hint`` tokens can launch (bucket, K split, second output);
         ``routed_only``: per routed-only variant the ``dense_rows`` calls launch.
         """
         first = {}
         for t in range(1, hint + 1):
             b = self.bucket(t)
             if not routed_only:
-                first.setdefault((b, self.ksplit(t, fp4)), t)
+                first.setdefault((b, self.ksplit(t, fp4), self.has_side(t)), t)
             elif self.dense_rows(t, fp4):
                 first.setdefault(b, t)
         return sorted(first.values())
@@ -765,10 +789,12 @@ class SmallPath:
         out_ptr: int,
         stream=None,
         routed_only: bool = False,
+        side=None,
     ) -> None:
         """One launch: this rank's ``tokens`` rows of ``x`` / ``topk_ids`` / ``topk_weights`` (checked by the
         op), weights ``w`` (MegaMoeWeights), the combined bf16 rows to ``out_ptr`` ([tokens, hidden]).
-        ``routed_only``: shared-expert mode, this rank's routed sum only (its bucket's routed-only variant).
+        ``routed_only``: shared-expert mode, this rank's routed sum only (its bucket's routed-only variant). ``side``: the
+        second output's (x, W1, activation rows, W2, output) tensors, computed by this launch (:meth:`has_side`).
         """
         import flydsl.expr as fx
         import torch
@@ -784,7 +810,9 @@ class SmallPath:
                 "this call fuses at K split 1, not bit for bit the dense path (pass shared_dense= to run it)",
                 stacklevel=3,
             )
-        launch = self._launcher(self.bucket(tokens), ks, bool(ks) and fp4)
+        launch = self._launcher(
+            self.bucket(tokens), ks, bool(ks) and fp4, side is not None
+        )
         tab = self.table(out_ptr, w)
         st = torch.cuda.current_stream(self.device) if stream is None else stream
         args = [
@@ -809,6 +837,8 @@ class SmallPath:
                 fx.Int64(t.data_ptr())
                 for t in (*self.sh_bufs[:2], sw.w1, sw.w1_scale, sw.w2, sw.w2_scale)
             ]
+        if side is not None:
+            args += [fx.Int64(t.data_ptr()) for t in side]
         if self._w2_args:
             args += [
                 fx.Int64(w.w2.data_ptr()),
