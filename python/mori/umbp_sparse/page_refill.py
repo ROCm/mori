@@ -199,13 +199,26 @@ class MappedPages:
         self.source = None
 
 
-def open_refill(source, *, backend, rank, layer, max_requests, options=None):
-    """Worker startup only. max_requests counts 16 KiB destination pages."""
+def open_refill(
+    source, *, backend, rank, layer, max_requests, options=None, ssd_backend=None
+):
+    """Open a standalone layer. Multi-layer workers should use refill_factories."""
     opts = dict(options or {})
     if type(max_requests) is not int or max_requests < 1:
         raise ValueError("invalid request capacity")
     if "max_requests" in opts:
         raise ValueError("pass max_requests once, outside options")
-    if backend == "dram":
+    if backend == "dram" and ssd_backend is None:
         return MappedPages(source, max_requests=max_requests, **opts)
-    raise ValueError("this transport supports mapped DRAM only")
+    from .refill_config import select_backend
+
+    if "ssd_backend" in opts:
+        if ssd_backend is not None:
+            raise ValueError("specify the SSD driver only once")
+        ssd_backend = opts.pop("ssd_backend")
+    kind = select_backend(backend, ssd_backend)
+    if opts:
+        raise ValueError("SSD resources are configured per worker")
+    from .ssd_pages import WorkerStorage
+
+    return WorkerStorage(kind, rank, [layer], max_requests).bind(layer, source)

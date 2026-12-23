@@ -22,6 +22,8 @@
 # SPDX-License-Identifier: MIT
 """Optional ROCm graph checks for the mapped DRAM transport."""
 
+import os
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -124,3 +126,68 @@ def test_source_device_and_ticket_lifetime():
     pages.close()
     with pytest.raises(ValueError):
         pages.issue(out, pairs, count, error, None)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MORI_UMBP_URING_LIBRARY"),
+    reason="requires the io_uring host node and a private direct-I/O directory",
+)
+def test_uring_graph_mask_generation_and_mutable_tail():
+    """Check sealed 16 KiB publications and selected 4 KiB reads on replay."""
+    from mori.umbp_sparse.page_refill import open_refill
+
+    device = "cuda"
+    source = torch.full((8, 2, 64, 256), 7, device=device, dtype=torch.uint8)[:, 1]
+    out = torch.zeros(3, 64, 256, device=device, dtype=torch.uint8)
+    op = open_refill(source, backend="ssd", rank=0, layer=3, max_requests=1)
+    op.bind_span(2, 10)
+    versions = torch.ones(10, device=device, dtype=torch.int32)
+    flags = torch.zeros_like(versions)
+    # Logical page 3 maps to local page 1.
+    pairs = torch.tensor([[3, 1]], device=device, dtype=torch.int32)
+    size = torch.ones(1, device=device, dtype=torch.int32)
+    masks = torch.full_like(size, 5)
+    fault = torch.zeros_like(size)
+
+    def enqueue():
+        op.observe_tail(flags)
+        op.bind_mask4(masks)
+        ticket = op.issue(out, pairs, size, fault, versions)
+        op.finish(ticket)
+
+    graph = None
+    try:
+        warm = torch.cuda.Stream()
+        warm.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warm):
+            enqueue()
+        torch.cuda.synchronize()
+        assert fault.item() == 0 and op.sealed[1].item() == 1
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=warm):
+            enqueue()
+        # Deliberately poison the landing view to prove the sealed read uses SSD.
+        source.fill_(9)
+        out.zero_()
+        graph.replay()
+        assert fault.item() == 0
+        assert out[1, ::16, 0].tolist() == [7, 0, 7, 0]
+        versions[3].add_(1)
+        masks.fill_(10)
+        graph.replay()
+        assert fault.item() == 0
+        assert out[1, ::16, 0].tolist() == [7, 9, 7, 9]
+        flags[3].fill_(1)
+        size.zero_()
+        graph.replay()
+        assert fault.item() == 0 and op.sealed[1].item() == 0
+        source.fill_(11)
+        flags.zero_()
+        size.fill_(1)
+        graph.replay()
+        assert fault.item() == 0
+        assert out[1, ::16, 0].tolist() == [7, 11, 7, 11]
+    finally:
+        torch.cuda.synchronize()
+        del graph
+        op.close()
