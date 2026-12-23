@@ -21,6 +21,7 @@
 # SOFTWARE.
 
 import ctypes
+import glob
 import os
 import time
 
@@ -309,6 +310,31 @@ _TDM_A2A_ENGINE_COPY_MIN_BYTES = 1 << 30
 # pushes. Measured on 4 ranks at 256 MiB to 1 GiB a rank (2026-12-09).
 _TDM_A2A_ENGINE_COPY_BLOCKS = 11
 _TDM_A2A_ENGINE_SHARE = 2
+# A GPU sends as fast as the lanes of its scale-up link that are on, and a rack may run with a
+# part of them: 12, 24 and all 72 lanes gave 4 ranks 260, 520 and 1500 GB/s a GPU, while the
+# driver's bandwidth attribute said the same (2026-12-23). Such a link is full with a few of the
+# blocks. With 24 lanes, 4 ranks and 1 GiB a rank an all-to-all into registered outputs takes
+# 1722 us with every block pushing and 1543 us with 32 blocks, and an all-gather into outputs
+# that are not registered 1627 us with 14 blocks that copy and 1560 us with 40. So with at most
+# half of the lanes on, on any rank, this many of 64 blocks push nothing in a call of at least
+# _TDM_A2A_LANES_OFF_MIN_BYTES a rank; they copy what there is to copy.
+_TDM_A2A_LANES_OFF_COPY_BLOCKS = 40
+_TDM_A2A_LANES_OFF_MIN_BYTES = 256 << 20
+
+
+def _tdm_lanes_off() -> bool:
+    """Whether a GPU of this host has at most half of the lanes of its scale-up link
+    on. False when the driver does not say."""
+    for path in glob.glob("/sys/bus/pci/devices/*/ualink/station_lane_en_bitmap"):
+        try:
+            with open(path) as f:
+                bitmap = f.read().strip()
+            on = bin(int(bitmap, 16)).count("1")
+        except (OSError, ValueError):
+            continue
+        if 0 < on <= 2 * len(bitmap):
+            return True
+    return False
 
 
 def _resolve_all2all_copy_blocks(blocks: int) -> int:
@@ -325,6 +351,14 @@ def _resolve_all2all_copy_blocks(blocks: int) -> int:
             f"got {raw!r}"
         )
     return value
+
+
+def _tdm_reach(count: int, npes: int) -> int:
+    """Bytes a rank of a call of ``count`` 4-byte elements a chunk, for comparing with a
+    size from which calls go another way: with what the ranks do not divide, so that a
+    call of 64 MiB on 3 ranks, a few bytes less, goes the way of 64 MiB. The kernel
+    counts the same (CclTdmA2aReach)."""
+    return (count + 1) * npes * 4 - 1
 
 
 def _tdm_ll128_blocks(nbytes: int, npes: int, most: int, pairwise: bool = False) -> int:
@@ -707,6 +741,19 @@ class All2allSdma:
                 if self._tdm_scratch_ok and ll_in_scratch:
                     self._tdm_ll_scratch = True
                     self._tdm_ll_elems = ll_scratch_at // 4
+            # Blocks that push nothing in a large call, the same on every rank: the peers
+            # count on it. MORI_CCL_ALL2ALL_BLOCKS and _COPY_BLOCKS leave it out.
+            self._tdm_lanes_off_blocks = 0
+            if (
+                not self._reduce
+                and 2 * self._tdm_half_bytes >= _TDM_A2A_LANES_OFF_MIN_BYTES
+                and not self._tdm_all_ranks(not _tdm_lanes_off())
+                and not os.environ.get("MORI_CCL_ALL2ALL_BLOCKS", "").strip()
+                and not self._tdm_copy_blocks
+            ):
+                self._tdm_lanes_off_blocks = (
+                    self._tdm_blocks * _TDM_A2A_LANES_OFF_COPY_BLOCKS // 64
+                )
             if own_result:
                 self._tdm_result = torch.empty(
                     result_bytes // 4, dtype=torch.int32, device=self._tdm_sync.device
@@ -759,8 +806,8 @@ class All2allSdma:
 
     def fuses(self, count: int) -> bool:
         """Whether a call of such a handle is large enough to gain by it."""
-        nbytes = count * self.npes * 4
-        return self.fuse_ready() and nbytes >= _TDM_WIDE_FUSE_MIN_BYTES
+        reach = _tdm_reach(count, self.npes)
+        return self.fuse_ready() and reach >= _TDM_WIDE_FUSE_MIN_BYTES
 
     def _tdm_lines_fit(self, count: int) -> bool:
         """Whether a reduce of ``count`` elements a chunk can go as lines: the areas
@@ -807,6 +854,7 @@ class All2allSdma:
             self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 56
         ).value = (reg[1] if reg else 0)
         nbytes = count * self.npes * 4
+        reach = _tdm_reach(count, self.npes)
         fused = not ll and self.fuses(count)
         scatter_lines = (
             not ll
@@ -825,25 +873,19 @@ class All2allSdma:
             and self._scatter
             and not self._fused
             and self._tdm_scratch_ok
-            and nbytes >= _TDM_WIDE_SCATTER_TILES_MIN_BYTES
+            and reach >= _TDM_WIDE_SCATTER_TILES_MIN_BYTES
             and -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
             >= self._tdm_blocks
         )
         wide = not ll and (fused or scatter_lines or scatter_tiles)
         # As lines, in the kernel of the lines: the reduce-scatter and the all-reduce in
         # one transfer of the sizes above, and the all-reduce in two transfers below
-        # _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES a rank, when the lines fit. An all-reduce whose
-        # last elements, fewer than one of 4 bytes a rank, went to a call of their own
-        # (_AllreduceTdm) counts with them. Any other of these calls is a reduce in tiles,
-        # which has a kernel of its own.
+        # _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES a rank, when the lines fit. Any other of
+        # these calls is a reduce in tiles, which has a kernel of its own.
         lines = (
             wide
             and (
-                scatter_lines
-                or (
-                    fused
-                    and nbytes + 4 * self.npes <= _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
-                )
+                scatter_lines or (fused and reach < _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES)
             )
             and self._tdm_lines_fit(count)
         )
@@ -902,20 +944,27 @@ class All2allSdma:
             and not ll
             and self._tdm_scratch_ok
             and not self._tdm_reg_count
-            and nbytes >= _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
+            and reach >= _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
             and -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
             >= self._tdm_blocks
         )
         engine = (
             while_push
             and self._tdm_engine_copy_min
-            and nbytes >= self._tdm_engine_copy_min
+            and reach >= self._tdm_engine_copy_min
+        )
+        lanes_off = (
+            self._tdm_lanes_off_blocks > 0
+            and not ll
+            and reach >= _TDM_A2A_LANES_OFF_MIN_BYTES
         )
         copy_blocks = self._tdm_copy_blocks
         if not copy_blocks and engine:
             copy_blocks = _TDM_A2A_ENGINE_COPY_BLOCKS
-        elif not copy_blocks and nbytes >= _TDM_A2A_COPY_WHILE_PUSH_MIN_BYTES:
-            copy_blocks = 14 if nbytes >= 2 * _TDM_A2A_COPY_WHILE_PUSH_MIN_BYTES else 12
+        elif lanes_off:
+            copy_blocks = self._tdm_lanes_off_blocks
+        elif not copy_blocks and reach >= _TDM_A2A_COPY_WHILE_PUSH_MIN_BYTES:
+            copy_blocks = 14 if reach >= 2 * _TDM_A2A_COPY_WHILE_PUSH_MIN_BYTES else 12
         copy_blocks = min(copy_blocks, self._tdm_blocks - 1)
         while_push = while_push and copy_blocks > 0
         if while_push:
@@ -926,6 +975,10 @@ class All2allSdma:
                 # Bits 48-51: the eighths of what the first peer pushes that the engine
                 # copies on top of the chunk this rank keeps.
                 word |= self._tdm_engine_share << 48
+        elif lanes_off and self._tdm_reg_count:
+            # Bit 47: into registered outputs, bits 40-46 are the blocks that push nothing.
+            word |= self._tdm_lanes_off_blocks << 40
+            word |= 1 << 47
         if self._scatter:
             word |= 1 << 57
         if self._gather:

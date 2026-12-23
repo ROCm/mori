@@ -28,6 +28,7 @@ refused. Both ways of delivering the result are checked: into the caller's
 output (copy_output_to_user=True), into an output every rank registered
 (register_output_buffer, or by the handle itself with
 MORI_CCL_ALL2ALL_AUTO_REGISTER=1), and left in the output transit buffer.
+Two handles run as on a scale-up link with a part of its lanes off.
 
 Every call sends data that depends on the call number, so a chunk left in a
 transit buffer by an earlier call cannot pass for the current one. The sizes
@@ -100,7 +101,7 @@ def _worker(rank, world_size, port, bench, rounds, iters, warmup):
     torch._C._distributed_c10d._register_process_group("default", dist.group.WORLD)
     shmem.shmem_torch_process_group_init("default")
 
-    from mori.ccl import All2allSdma, AllgatherSdma
+    from mori.ccl import All2allSdma, AllgatherSdma, collective
     from mori.ccl.collective import (
         _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES,
         _TDM_A2A_LL128_MAX_BYTES,
@@ -128,7 +129,7 @@ def _worker(rank, world_size, port, bench, rounds, iters, warmup):
     ll_edge = _TDM_A2A_LL128_MAX_BYTES // (4 * npes)
     # Into output, the smallest call that pushes everything before it copies, the largest that
     # copies while it pushes, and one of the former with a tail of rows and of lanes.
-    ap_edge = -(-_TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES // (4 * npes))
+    ap_edge = _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES // (4 * npes)
     check_counts = list(_CHECK_COUNTS) + [
         ll_edge,
         ll_edge + 1,
@@ -189,7 +190,27 @@ def _worker(rank, world_size, port, bench, rounds, iters, warmup):
             copy_output_to_user=True,
         )
         del os.environ[env]
-    # Registers by itself every output a large call is given.
+    # As on a rack that runs with a part of the lanes of its scale-up link: some blocks of a large
+    # call push nothing. The checks run with the size from which they do lowered to one they reach.
+    lanes_off = collective._tdm_lanes_off
+    lanes_off_min = collective._TDM_A2A_LANES_OFF_MIN_BYTES
+    collective._TDM_A2A_LANES_OFF_MIN_BYTES = _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
+    collective._tdm_lanes_off = lambda: True
+    for mode in ("lanes off", "registered, lanes off"):
+        handles[mode] = Handle(
+            my_pe,
+            npes,
+            input_buffer_size=nbytes,
+            output_buffer_size=2 * nbytes,
+            copy_output_to_user=True,
+        )
+        # No name for the handle here: it must go before shmem is finalized below.
+        assert (
+            handles[mode]._a2a if gather else handles[mode]
+        )._tdm_lanes_off_blocks > 0
+    collective._tdm_lanes_off = lanes_off
+    # Registers by itself every output a large call is given. The last handle: what it registered
+    # stays so.
     os.environ["MORI_CCL_ALL2ALL_AUTO_REGISTER"] = "1"
     handles["auto"] = Handle(
         my_pe,
@@ -253,6 +274,7 @@ def _worker(rank, world_size, port, bench, rounds, iters, warmup):
             for _ in range(1 if once else _CHECK_CALLS):
                 check(mode, count)
         check(mode, 8 * 4096, use_async=True)
+    collective._TDM_A2A_LANES_OFF_MIN_BYTES = lanes_off_min
 
     if bench:
         start = torch.cuda.Event(enable_timing=True)
@@ -353,11 +375,11 @@ def _run(world_size, bench=False, rounds=5, iters=100, warmup=2):
     os.environ["MORI_ENABLE_SDMA"] = "0"
     os.environ["HSA_ENABLE_SDMA"] = "0"
     os.environ.pop("MORI_CCL_ALL2ALL_BACKEND", None)
-    # Seven handles, each with an input buffer and up to two halves of output transit buffer of
+    # Nine handles, each with an input buffer and up to two halves of output transit buffer of
     # the largest size, plus their words and LL128 areas.
     largest = max(_BENCH_BYTES_PER_GPU) if bench else 2 * _CHECK_ONCE_BYTES + (1 << 20)
     os.environ.setdefault(
-        "MORI_SHMEM_HEAP_SIZE", str(max(4 << 30, 21 * largest + (1 << 30)))
+        "MORI_SHMEM_HEAP_SIZE", str(max(4 << 30, 27 * largest + (1 << 30)))
     )
     torch.multiprocessing.spawn(
         _worker,

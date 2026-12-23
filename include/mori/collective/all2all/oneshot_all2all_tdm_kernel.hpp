@@ -161,6 +161,14 @@ static_assert(sizeof(CclTdmAll2allArgs) == 160, "collective.py packs 160 bytes")
 
 namespace detail {
 
+// Bytes a rank of a call of chunk4 four-byte elements a chunk, for comparing with a size from which
+// calls go another way: with what the ranks do not divide, so that a call of 64 MiB on 3 ranks, a
+// few bytes less, goes the way of 64 MiB. MUST AGREE WITH _tdm_reach in
+// python/mori/ccl/collective.py.
+__device__ __forceinline__ uint64_t CclTdmA2aReach(uint32_t chunk4, uint32_t np) {
+  return (static_cast<uint64_t>(chunk4) + 1) * 4 * np - 1;
+}
+
 // Counts and offsets of 4-byte elements are 32-bit in the kernels below. The target has no
 // 64-bit division: one is a few hundred instructions, a tenth of a microsecond, and a warp
 // takes dozens to find its tiles. collective.py keeps every buffer a kernel indexes below 2^32
@@ -1093,7 +1101,7 @@ __device__ __forceinline__ void CclTdmA2aCopyAfterPush(
     uint64_t recvDirect, const application::SymmMemObjPtr& outputTransitMemObj, uint32_t chunk4,
     uint64_t call, uint32_t peerOff, uint32_t wordsElems, uint32_t wordStride, uint32_t wordGap,
     uint32_t grid, uint32_t blk, int warpId, uint32_t totalWarps, uint32_t* ldsTile, int laneId,
-    int waveSize, uint32_t copyBlocks, uint64_t* cursor, uint32_t srcStride) {
+    int waveSize, uint32_t copyBlocks, uint64_t* cursor, uint32_t srcStride, bool held) {
   const uint32_t np = static_cast<uint32_t>(npes);
   const uint32_t me = static_cast<uint32_t>(myPe);
   const uint32_t peers = np - 1;
@@ -1107,8 +1115,10 @@ __device__ __forceinline__ void CclTdmA2aCopyAfterPush(
   // slower instead, so the zero-copy call passes 0.
   // An all-gather out of this rank's own chunk of the output keeps that chunk where it is:
   // nothing to copy, and every block pushes.
+  // `held`: a link with part of its lanes off is full with the other blocks, and more tiles on
+  // their way can only slow it down, so the copy blocks push nothing at all.
   const bool keptInPlace = res4 + me * chunk4 == src4 + me * srcStride;
-  const uint32_t cb = copyBlocks < grid && !keptInPlace ? copyBlocks : 0;
+  const uint32_t cb = copyBlocks < grid && (held || !keptInPlace) ? copyBlocks : 0;
   const uint32_t pushBlocks = grid - cb;
   const uint32_t warps = totalWarps / grid;
   const uint32_t pushFirst = static_cast<uint32_t>(warpId) * pushBlocks + blk;
@@ -1123,7 +1133,7 @@ __device__ __forceinline__ void CclTdmA2aCopyAfterPush(
   // warp writes, which is why only a share of the push is taken that way.
   const uint32_t tailItems = (copyBlocks != 0 && cursor != nullptr) ? items / 8 : 0;
   const uint32_t headItems = items - tailItems;
-  if (blk >= pushBlocks) {
+  if (blk >= pushBlocks && !keptInPlace) {
     for (uint32_t t = ownFirst; t < tiles; t += ownStride) {
       const uint32_t off = t * MORI_CCL_TDM_A2A_TILE_ELEMS;
       const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
@@ -1152,7 +1162,7 @@ __device__ __forceinline__ void CclTdmA2aCopyAfterPush(
                       laneId, waveSize);
   }
 
-  while (tailItems != 0) {
+  while (tailItems != 0 && (!held || blk < pushBlocks)) {
     unsigned q32 = 0;
     if (laneId == 0) {
       q32 = static_cast<unsigned>(
@@ -1861,7 +1871,8 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
       (region + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) / MORI_CCL_TDM_A2A_TILE_ELEMS;
   // Large calls raise one word a block once its tiles are out, the word after the tile word of
   // (rank, block), instead of one a tile.
-  const bool blockWords = tileStride >= grid && chunk4 * 4 * np >= kCclTdmArBlockWordsMinBytes;
+  const bool blockWords =
+      tileStride >= grid && CclTdmA2aReach(chunk4, np) >= kCclTdmArBlockWordsMinBytes;
 
   // The tiles the warps of this block sum: those the same block of every peer pushes here.
   // With a word a block the push deals a tile for every peer, item t * (np - 1) + k being tile t
@@ -3019,10 +3030,10 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
     const uint32_t tileStride =
         (halfElems / static_cast<uint32_t>(npes) + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) /
         MORI_CCL_TDM_A2A_TILE_ELEMS;
-    const bool afterPush =
-        npes >= 2 &&
-        chunk4 * 4 * static_cast<uint32_t>(npes) >= detail::kCclTdmA2aCopyAfterPushMinBytes &&
-        tileStride >= grid;
+    const bool afterPush = npes >= 2 &&
+                           detail::CclTdmA2aReach(chunk4, static_cast<uint32_t>(npes)) >=
+                               detail::kCclTdmA2aCopyAfterPushMinBytes &&
+                           tileStride >= grid;
     // Bits 40-46 of outputReg: the blocks that only copy, on a handle without registered outputs
     // whose scratch every rank reaches (bit 59); collective.py then passes the words of the
     // scratch. Bits 52-53: the probes of CclTdmA2aCopyWhilePush.
@@ -3064,15 +3075,19 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
       // other blocks push npes - 1 times as much, so the two end together with a number of
       // copy blocks that falls as the peers grow: of 64 blocks, 14 for 2 ranks, 7 for 3, 5 for 4.
       const uint32_t peerRanks = npes > 1 ? static_cast<uint32_t>(npes) - 1 : 1;
-      const uint32_t copyBlocks = (sendDirect & recvDirect & allPeers) == allPeers
-                                      ? (5 * grid + 24 * peerRanks - 1) / (24 * peerRanks)
-                                      : 0;
+      const bool allDirect = (sendDirect & recvDirect & allPeers) == allPeers;
+      // Bit 47 of outputReg: bits 40-46 are the blocks that push nothing, of a call on a link with
+      // part of its lanes off (_TDM_A2A_LANES_OFF_COPY_BLOCKS in collective.py).
+      const bool held = allDirect && ((outputReg >> 47) & 1ULL) != 0 && whileBlocks < grid;
+      const uint32_t copyBlocks =
+          held ? whileBlocks : (allDirect ? (5 * grid + 24 * peerRanks - 1) / (24 * peerRanks) : 0);
       const uint32_t half = static_cast<uint32_t>(call & 1ULL) * halfElems;
-      detail::CclTdmA2aCopyAfterPush(
-          myPe, npes, reinterpret_cast<const uint32_t*>(input), out4, localTransit + half,
-          localTransit, outputMemObj, sendDirect, recvDirect, outputTransitMemObj, chunk4, call,
-          half, wordsElems, tileStride, detail::kCclTdmA2aWordGap, grid, blk, warpId, totalWarps,
-          ldsTile, laneId, waveSize, copyBlocks, sync + MORI_CCL_TDM_A2A_SYNC_CURSOR, srcStride);
+      detail::CclTdmA2aCopyAfterPush(myPe, npes, reinterpret_cast<const uint32_t*>(input), out4,
+                                     localTransit + half, localTransit, outputMemObj, sendDirect,
+                                     recvDirect, outputTransitMemObj, chunk4, call, half,
+                                     wordsElems, tileStride, detail::kCclTdmA2aWordGap, grid, blk,
+                                     warpId, totalWarps, ldsTile, laneId, waveSize, copyBlocks,
+                                     sync + MORI_CCL_TDM_A2A_SYNC_CURSOR, srcStride, held);
     } else {
       // Bit 59: the handle has a scratch every rank reaches, and what the peers send lands
       // there instead of in the output transit buffer, which is uncached memory.
@@ -3082,7 +3097,8 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
       // its size.
       const uint32_t lineRegion = (chunk4 + detail::kCclLineTileData - 1) /
                                   detail::kCclLineTileData * MORI_CCL_TDM_A2A_TILE_ELEMS;
-      if (chunk4 * 4 * static_cast<uint32_t>(npes) < detail::kCclTdmA2aLinesMaxBytes &&
+      if (detail::CclTdmA2aReach(chunk4, static_cast<uint32_t>(npes)) <
+              detail::kCclTdmA2aLinesMaxBytes &&
           lineRegion * static_cast<uint32_t>(npes) <= halfElems) {
         detail::CclTdmA2aLinesOverlapped(myPe, npes, reinterpret_cast<const uint32_t*>(input), out4,
                                          reinterpret_cast<uint32_t*>(landsIn->localPtr), landsIn,
@@ -3126,12 +3142,12 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
 
   // Large calls: push, one word per (peer, block), and nothing to copy. The words are the same
   // ones the loop below raises, word (rank, block) at u64 rank * grid + block.
-  if (npes >= 2 &&
-      chunk4 * 4 * static_cast<uint32_t>(npes) >= detail::kCclTdmA2aPushFirstMinBytes) {
+  if (npes >= 2 && detail::CclTdmA2aReach(chunk4, static_cast<uint32_t>(npes)) >=
+                       detail::kCclTdmA2aPushFirstMinBytes) {
     detail::CclTdmA2aCopyAfterPush(
         myPe, npes, reinterpret_cast<const uint32_t*>(input), localTransit, nullptr, localTransit,
         outputTransitMemObj, 0, 0, outputTransitMemObj, chunk4, call, 0, wordsElems, grid, 1, grid,
-        blk, warpId, totalWarps, ldsTile, laneId, waveSize, 0, nullptr, srcStride);
+        blk, warpId, totalWarps, ldsTile, laneId, waveSize, 0, nullptr, srcStride, false);
     if (threadIdx.x == 0) {
       __scoped_atomic_store_n(sync + blk, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
     }
