@@ -227,5 +227,96 @@ TEST(RangeMapTest, RangeOutsideTheWindowIsRejectedAndLeftUntouched) {
   }
 }
 
+// [0, 4p) + [12p, 16p) staged as 8 pages: ranges after the hole slide down by it.
+TEST(RangeMapTest, StagedWindowSlidesRangesAfterTheHoleDown) {
+  constexpr uint64_t kLo = 0, kSize = 16 * kPage, kHole = 4 * kPage, kHoleSize = 8 * kPage;
+  size_t head = 100;
+  ASSERT_TRUE(RebaseRangeOntoStagedWindow(kLo, kSize, kHole, kHoleSize, &head, 4 * kPage - 100));
+  EXPECT_EQ(head, 100u) << "ends exactly where the hole begins";
+  size_t tail = 12 * kPage;
+  ASSERT_TRUE(RebaseRangeOntoStagedWindow(kLo, kSize, kHole, kHoleSize, &tail, 4 * kPage));
+  EXPECT_EQ(tail, 4 * kPage) << "starts exactly where the hole ends";
+  size_t last = 16 * kPage - 1;
+  ASSERT_TRUE(RebaseRangeOntoStagedWindow(kLo, kSize, kHole, kHoleSize, &last, 1));
+  EXPECT_EQ(last, 8 * kPage - 1);
+
+  bool ok = false;
+  const auto frags = Collect(PageRun(8, /*first_page=*/3), kPage, 8 * kPage, tail, kPage, &ok);
+  ASSERT_TRUE(ok);
+  ASSERT_EQ(frags.size(), 1u);
+  EXPECT_EQ(frags[0], (Fragment{4, 7 * kPage, kPage, 0}));
+}
+
+// Both the window offset and the hole apply.
+TEST(RangeMapTest, StagedWindowAtAnOffsetRebasesBothWays) {
+  constexpr uint64_t kLo = 2 * kPage, kSize = 10 * kPage, kHole = 5 * kPage, kHoleSize = 4 * kPage;
+  size_t before = 3 * kPage + 7;
+  ASSERT_TRUE(RebaseRangeOntoStagedWindow(kLo, kSize, kHole, kHoleSize, &before, 10));
+  EXPECT_EQ(before, kPage + 7);
+  size_t after = 9 * kPage + 7;
+  ASSERT_TRUE(RebaseRangeOntoStagedWindow(kLo, kSize, kHole, kHoleSize, &after, 10));
+  EXPECT_EQ(after, 3 * kPage + 7);  // 9p+7 - 2p - 4p
+}
+
+// A range touching the hole by one byte, or spanning it, is refused unchanged.
+TEST(RangeMapTest, StagedWindowRefusesAnyRangeTouchingTheHole) {
+  constexpr uint64_t kLo = 0, kSize = 16 * kPage, kHole = 4 * kPage, kHoleSize = 8 * kPage;
+  const std::vector<std::pair<size_t, size_t>> ranges = {
+      {4 * kPage - 1, 2},   // last head byte + first hole byte
+      {12 * kPage - 1, 2},  // last hole byte + first tail byte
+      {6 * kPage, 100},     // wholly inside
+      {kPage, 14 * kPage},  // spans it
+      {16 * kPage - 1, 2},  // runs off the window
+  };
+  for (const auto& [offset, length] : ranges) {
+    size_t moved = offset;
+    EXPECT_FALSE(RebaseRangeOntoStagedWindow(kLo, kSize, kHole, kHoleSize, &moved, length))
+        << offset << "+" << length;
+    EXPECT_EQ(moved, offset);
+  }
+}
+
+// ReadExtent: the covering extent plus its widest gap, whatever the range order.
+TEST(RangeMapTest, ReadExtentReportsTheWidestGapAsTheHole) {
+  // SGLang's packed group 0: the draft tail listed first, layer 0 at the front.
+  ObjectExtent e = ReadExtent({5000, 3000, 1000}, {95000, 0, 3000});
+  EXPECT_EQ(e.offset, 0u);
+  EXPECT_EQ(e.length, 100000u);
+  EXPECT_EQ(e.hole_offset, 4000u);
+  EXPECT_EQ(e.hole_length, 91000u);
+  EXPECT_EQ(e.ranged_bytes, 9000u);  // the ranges leave gaps: their bytes
+
+  // Three gaps: the middle one is widest.  Overlap and zero-length ranges add none.
+  e = ReadExtent({10, 10, 10, 10, 0, 5}, {0, 20, 100, 115, 60, 102});
+  EXPECT_EQ(e.offset, 0u);
+  EXPECT_EQ(e.length, 125u);
+  EXPECT_EQ(e.hole_offset, 30u);
+  EXPECT_EQ(e.hole_length, 70u);
+  EXPECT_TRUE(HoleStrictlyInside(e.offset, e.length, e.hole_offset, e.hole_length));
+
+  // Contiguous or overlapping ranges: no hole.
+  e = ReadExtent({100, 100, 50}, {0, 100, 150});
+  EXPECT_EQ(e.length, 200u);
+  EXPECT_EQ(e.hole_length, 0u);
+  EXPECT_EQ(e.ranged_bytes, 0u);  // no gaps: all of it
+  EXPECT_FALSE(HoleStrictlyInside(e.offset, e.length, e.hole_offset, e.hole_length));
+
+  // Nothing to read, or a range that overflows: an empty extent.
+  EXPECT_EQ(ReadExtent({0, 0}, {10, 20}).length, 0u);
+  EXPECT_EQ(ReadExtent({2}, {SIZE_MAX}).length, 0u);
+}
+
+// A hole at the window's edge or as large as it is malformed: refuse everything.
+TEST(RangeMapTest, StagedWindowWithAMalformedHoleRefusesEverything) {
+  size_t offset = 8 * kPage;
+  EXPECT_FALSE(RebaseRangeOntoStagedWindow(0, 16 * kPage, 0, 4 * kPage, &offset, 10));
+  EXPECT_FALSE(RebaseRangeOntoStagedWindow(0, 16 * kPage, 12 * kPage, 4 * kPage, &offset, 10));
+  EXPECT_FALSE(RebaseRangeOntoStagedWindow(0, 16 * kPage, kPage, 16 * kPage, &offset, 10));
+  EXPECT_EQ(offset, 8 * kPage);
+  // hole_size 0 is the plain window.
+  ASSERT_TRUE(RebaseRangeOntoStagedWindow(4 * kPage, 8 * kPage, 0, 0, &offset, 10));
+  EXPECT_EQ(offset, 4 * kPage);
+}
+
 }  // namespace
 }  // namespace mori::umbp

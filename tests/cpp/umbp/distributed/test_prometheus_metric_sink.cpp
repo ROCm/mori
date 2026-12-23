@@ -33,11 +33,14 @@
 #include <string>
 
 #include "mori/metrics/prometheus_metrics_server.hpp"
+#include "scoped_env.h"
 #include "umbp/distributed/metrics/prometheus_metric_sink.h"
 #include "umbp/standalone/standalone_server.h"
 
 namespace mori::umbp {
 namespace {
+
+using test::ScopedEnv;
 
 // Bind an ephemeral port, note it, and let it go: gives the test a port that
 // is free right now without hard-coding one that a parallel ctest job may hold.
@@ -76,33 +79,6 @@ std::string Scrape(int port) {
   ::close(fd);
   return out;
 }
-
-// RAII for an env var, so a failing assertion cannot leak it into the next test.
-class ScopedEnv {
- public:
-  ScopedEnv(const char* name, const char* value) : name_(name) {
-    const char* prev = std::getenv(name);
-    had_prev_ = prev != nullptr;
-    if (had_prev_) prev_ = prev;
-    if (value == nullptr) {
-      ::unsetenv(name);
-    } else {
-      ::setenv(name, value, 1);
-    }
-  }
-  ~ScopedEnv() {
-    if (had_prev_) {
-      ::setenv(name_, prev_.c_str(), 1);
-    } else {
-      ::unsetenv(name_);
-    }
-  }
-
- private:
-  const char* name_;
-  bool had_prev_ = false;
-  std::string prev_;
-};
 
 // --------------------------------------------------------------------------
 //  PrometheusMetricSink

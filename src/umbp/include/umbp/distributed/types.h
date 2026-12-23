@@ -31,6 +31,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace mori::umbp {
@@ -65,24 +66,57 @@ struct ObjectExtent {
   uint64_t offset = 0;
   uint64_t length = 0;
   // The bytes of the ranges inside it, where they leave gaps (fewer than `length`); 0: all
-  // of it.  What the read takes back; a medium makes the whole extent readable.
+  // of it.  What the read takes back; a medium makes the extent readable, less a hole it skips.
   uint64_t ranged_bytes = 0;
+  // hole_length != 0: bytes [hole_offset, +hole_length), strictly inside the
+  // extent, that the reader does not touch.  A medium may skip them.
+  uint64_t hole_offset = 0;
+  uint64_t hole_length = 0;
 };
 
-// [first byte, last byte) of nonempty ranges; an empty extent means no ranges.
+// Whether [hole_offset, +hole_length) is nonempty and lies strictly inside
+// [offset, +length), leaving bytes on both sides: the only hole a medium may skip
+// and a reader may map ranges around.
+inline bool HoleStrictlyInside(uint64_t offset, uint64_t length, uint64_t hole_offset,
+                               uint64_t hole_length) {
+  return hole_length != 0 && hole_offset > offset && hole_length < length &&
+         hole_offset - offset < length - hole_length;
+}
+
+// [first byte, last byte) of a key's nonempty ranges, plus the widest gap
+// between them as its hole (SGLang's packed draft layer sits at the far end of
+// the object from layer 0, so their covering window is the whole object).  An
+// empty extent means no ranges, or ranges that overflow: let the medium decide.
 inline ObjectExtent ReadExtent(const std::vector<size_t>& sizes,
                                const std::vector<size_t>& offsets) {
-  uint64_t lo = std::numeric_limits<uint64_t>::max();
-  uint64_t hi = 0;
+  thread_local std::vector<std::pair<uint64_t, uint64_t>> spans;  // [begin, end)
+  spans.clear();
+  bool sorted = true;
   uint64_t bytes = 0;
   for (size_t r = 0; r < sizes.size() && r < offsets.size(); ++r) {
     if (sizes[r] == 0) continue;
-    lo = std::min<uint64_t>(lo, offsets[r]);
-    hi = std::max<uint64_t>(hi, static_cast<uint64_t>(offsets[r]) + sizes[r]);
+    const uint64_t begin = offsets[r];
+    if (sizes[r] > std::numeric_limits<uint64_t>::max() - begin) return ObjectExtent{};
+    if (!spans.empty() && begin < spans.back().first) sorted = false;
+    spans.emplace_back(begin, begin + sizes[r]);
     bytes += sizes[r];
   }
-  if (hi <= lo) return ObjectExtent{};
-  return ObjectExtent{lo, hi - lo, bytes < hi - lo ? bytes : 0};
+  if (spans.empty()) return ObjectExtent{};
+  if (!sorted) std::sort(spans.begin(), spans.end());
+
+  ObjectExtent extent;
+  uint64_t covered_end = spans.front().second;
+  for (size_t i = 1; i < spans.size(); ++i) {
+    if (spans[i].first > covered_end && spans[i].first - covered_end > extent.hole_length) {
+      extent.hole_offset = covered_end;
+      extent.hole_length = spans[i].first - covered_end;
+    }
+    covered_end = std::max(covered_end, spans[i].second);
+  }
+  extent.offset = spans.front().first;
+  extent.length = covered_end - extent.offset;
+  extent.ranged_bytes = bytes < extent.length ? bytes : 0;
+  return extent;
 }
 
 struct TierCapacity {

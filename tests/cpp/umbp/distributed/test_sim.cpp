@@ -39,6 +39,7 @@
 #include <thread>
 #include <tuple>
 
+#include "scoped_env.h"
 #include "umbp/common/device_gather.h"
 #include "umbp/common/host_registration.h"
 #include "umbp/distributed/master/master_server.h"
@@ -55,28 +56,12 @@
 
 namespace mori::umbp {
 namespace {
+
+using test::ScopedEnv;
 using MemLoc = mori::io::MemoryLocationType;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr size_t kPage = 4096;
-
-class ScopedEnv {
- public:
-  ScopedEnv(const char* key, const char* value) : key_(key) {
-    if (const char* old = std::getenv(key)) old_ = old;
-    setenv(key, value, 1);
-  }
-  ~ScopedEnv() {
-    if (old_)
-      setenv(key_, old_->c_str(), 1);
-    else
-      unsetenv(key_);
-  }
-
- private:
-  const char* key_;
-  std::optional<std::string> old_;
-};
 
 class SimTest : public ::testing::Test {
  protected:
