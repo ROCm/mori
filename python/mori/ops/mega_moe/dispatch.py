@@ -83,7 +83,7 @@ PREP_SLOTS = 10
 #: Bump when ``layout_phase`` / ``prepare_phase`` (or anything else a kernel calls through a
 #: module-level helper) changes: FlyDSL's cache key sees the kernel's own source and closure
 #: scalars, not the source of the helpers it calls, so this goes into the kernel names.
-PHASES_VER = 28
+PHASES_VER = 29
 #: a ready word vouches only for bytes with at least this many bytes of its queue's copies behind them: part of a copy can
 #: land after copies posted behind it (README, Numerics)
 READY_MARGIN = 160 << 10

@@ -890,20 +890,40 @@ def case_layers(op, model, model_b, world, m=1024, canary=0):
     return {"ok": ok, "checks": checks}
 
 
+def _not_in_slot_order(op, model, m, salt):
+    """Tokens whose output is not the f32 sum of their rows in slot order. Slots 0 and 2 name one expert with weights 1 and
+    -1 and the others are tiny, so another order gives other bits; a call with one slot's ids alone gives its row.
+    """
+    x, ids, wts = model.inputs(model.rank, m, salt)
+    ids[:, 2] = ids[:, 0]
+    wts = torch.full_like(wts, 2.0**-30)
+    wts[:, 0], wts[:, 2] = 1.0, -1.0
+    total = torch.zeros(x.shape, dtype=torch.float32, device="cuda")
+    for k in range(ids.shape[1]):
+        one = torch.full_like(ids, -1)
+        one[:, k] = ids[:, k]
+        total += op(x, wts, one).float()
+    out = op(x, wts, ids)
+    differs = out.view(torch.int16) != total.bfloat16().view(torch.int16)
+    return int(differs.any(1).sum())
+
+
 def case_p2p(comm, model, world, m_max):
     """A return send buffer too small for every row (``send_slack=0.25``): the rows past it take
-    the P2P fallback (CU stores into the token owner's ``comb_inp``)."""
+    the P2P fallback (CU stores into the token owner's ``comb_inp``) and are summed in their slots.
+    """
     with _make(comm, m_max, expert_weights=model.packed, send_slack=0.25) as op:
         m = m_max
         x, ids, wts = model.inputs(model.rank, m, salt=500)
         out = op(x, wts, ids).clone()
         r = _verify(op, model, out, [m] * world, salt=500)
+        wrong = _not_in_slot_order(op, model, m, salt=501)
         st = op.stats()
         torch.cuda.synchronize()
         comm.barrier()
     return {
-        "ok": r[0],
-        "checks": [m, *r[1:]],
+        "ok": r[0] and wrong == 0,
+        "checks": [m, wrong, *r[1:]],
         "rows": st["p2p_rows"],
         "misplaced": st["misplaced_rows"],
     }

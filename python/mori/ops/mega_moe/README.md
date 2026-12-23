@@ -320,8 +320,7 @@ y = op(x, topk_weights, topk_ids, expert_weights=w[i], max_tokens=max_t, shared_
 - Rounding points, as in aiter's `MegaMoEV2` with `quant="a8w4"`: the input
   token to 1x32 MX fp8 before dispatch, the activation output to 1x32 MX fp8,
   and each weighted expert row before the return. The combine sums a token's
-  rows in f32 in top-k slot order and writes bf16 (with FP8 rows, those the CUs
-  stored past the send buffer come after the token's other rows).
+  rows in f32 in top-k slot order and writes bf16.
 - Big path, `act="silu"`: GEMM1's SiLU is `g * v_rcp_f32(1 + exp2(-g log2 e))`
   (1 ulp) in place of the IEEE division, so some fp8 roundings differ from
   aiter's. The small path keeps aiter's activation, and `situv2` is aiter's on

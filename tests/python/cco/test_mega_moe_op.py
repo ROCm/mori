@@ -148,7 +148,7 @@ def test_one_instance_serves_two_layers_with_out(cases):
 
 @requires_world
 def test_rows_past_the_send_buffer_take_the_p2p_fallback(cases):
-    """``send_slack=0.25``: some rows must take the fallback, and the output stays right."""
+    """``send_slack=0.25``: some rows must take the fallback, and the output stays right, each row summed in its slot."""
     recs = cases["p2p"]
     assert sum(r["rows"] for r in recs) > 0, recs
     assert all(r["misplaced"] == 0 for r in recs), recs
