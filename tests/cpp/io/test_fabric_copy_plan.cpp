@@ -232,6 +232,17 @@ int main() {
       CHECK(EnvAsks(name));
     }
     unsetenv(name);
+    // The SDMA mode is only something to say on gfx1250, outside mode 0.
+    CHECK(SdmaModeAdvice("0", "gfx1250").empty());
+    CHECK(SdmaModeAdvice("0", "gfx1251").empty());
+    CHECK(!SdmaModeAdvice("1", "gfx1250").empty());
+    CHECK(!SdmaModeAdvice(nullptr, "gfx1250").empty());
+    CHECK(SdmaModeAdvice(nullptr, "gfx1250").find("not set") != std::string::npos);
+    CHECK(!SdmaModeAdvice("1", "gfx1250:sramecc+:xnack-").empty());
+    CHECK(SdmaModeAdvice("1", "gfx942").empty());
+    CHECK(SdmaModeAdvice(nullptr, "gfx950").empty());
+    CHECK(SdmaModeAdvice("1", nullptr).empty());
+    CHECK(SdmaModeAdvice("1", "").empty());
     std::cout << "PASS: Fabric copy planner\n";
     return 0;
   } catch (const std::exception& e) {

@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <utility>
 
@@ -307,5 +308,14 @@ const std::string& SdmaCopy::error() const { return impl_->error; }
 bool SdmaCopyUsable() { return !Latched().load(std::memory_order_relaxed); }
 
 #endif  // HSA_AMD_MEMORY_COPY_OP_VERSION
+
+std::string SdmaModeAdviceFor(int device) {
+  hipDeviceProp_t props;
+  if (hipGetDeviceProperties(&props, device) != hipSuccess) {
+    (void)hipGetLastError();
+    return {};
+  }
+  return SdmaModeAdvice(std::getenv("HSA_SDMA_LINEAR_B2B"), props.gcnArchName);
+}
 
 }  // namespace mori::io::fabric

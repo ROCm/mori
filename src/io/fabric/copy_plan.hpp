@@ -68,4 +68,13 @@ std::vector<SdmaOp> PlanSdmaOps(const std::vector<CopySegment>& segments,
 
 // Whether the environment asks for `name`: set, and not "", "0", "off" or "false".
 bool EnvAsks(const char* name);
+
+// What to tell a process that sends fabric copies to the SDMA engines of a GPU
+// of `arch` (HIP's gcnArchName) about its HSA_SDMA_LINEAR_B2B, `mode` (nullptr
+// when unset); empty when the mode suits the GPU. On gfx1250 a copy of
+// thousands of small segments keeps the copy kernel's rate in mode 0 and
+// reaches about 40 % of it in mode 1 or with the variable unset. ROCr reads the
+// variable once, at the process's first HIP call, so only the process's start
+// can set it.
+std::string SdmaModeAdvice(const char* mode, const char* arch);
 }  // namespace mori::io::fabric

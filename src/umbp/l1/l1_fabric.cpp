@@ -473,11 +473,17 @@ class FabricMemoryApi final : public MemoryApi {
       if (copy.module) (void)hipModuleUnload(copy.module);
       return nullptr;
     }
+    if (sdma_ && !mode_advised_) {
+      mode_advised_ = true;
+      const std::string advice = fabric::SdmaModeAdviceFor(device);
+      if (!advice.empty()) MORI_UMBP_WARN("[L1Fabric] UMBP_L1_FABRIC_COPY_SDMA: {}", advice);
+    }
     return &devices_.emplace(device, copy).first->second;
   }
 
   const std::string kernel_path_;
   const bool sdma_ = fabric::EnvAsks("UMBP_L1_FABRIC_COPY_SDMA");
+  bool mode_advised_ = false;
   std::mutex mutex_;
   bool unknown_ = false;
   std::map<void*, std::unique_ptr<Mapping>> mappings_;

@@ -496,6 +496,14 @@ FabricBackend::FabricBackend(EngineKey k, const IOEngineConfig& /*engConfig*/,
         "copy kernel when those do not start one");
   }
   Initialize();
+  if (fabricCopySdma_) {
+    for (int device = 0; device < numDevices; ++device) {
+      const std::string advice = fabric::SdmaModeAdviceFor(device);
+      if (advice.empty()) continue;
+      MORI_IO_WARN("FABRIC: MORI_IO_FABRIC_COPY_SDMA: {}", advice);
+      break;
+    }
+  }
 
   std::stringstream ss;
   ss << config;

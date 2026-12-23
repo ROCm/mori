@@ -78,4 +78,8 @@ class SdmaCopy {
 // the next, and the callers still have the kernel.
 bool SdmaCopyUsable();
 
+// SdmaModeAdvice for this process's HSA_SDMA_LINEAR_B2B and HIP device
+// `device`; empty when there is nothing to say or the device cannot be asked.
+std::string SdmaModeAdviceFor(int device);
+
 }  // namespace mori::io::fabric

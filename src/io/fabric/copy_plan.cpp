@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -163,5 +164,13 @@ bool EnvAsks(const char* name) {
   if (value == nullptr) return false;
   const std::string text(value);
   return !text.empty() && text != "0" && text != "off" && text != "false";
+}
+
+std::string SdmaModeAdvice(const char* mode, const char* arch) {
+  if (arch == nullptr || std::strncmp(arch, "gfx125", 6) != 0) return {};
+  if (mode != nullptr && std::strcmp(mode, "0") == 0) return {};
+  return std::string("HSA_SDMA_LINEAR_B2B is ") + (mode != nullptr ? mode : "not set") +
+         " on gfx1250: an SDMA copy of many small segments reaches about 40 % of the copy "
+         "kernel's rate. Start the process with HSA_SDMA_LINEAR_B2B=0";
 }
 }  // namespace mori::io::fabric
