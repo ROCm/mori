@@ -729,7 +729,7 @@ def test_decode_strategy_consolidation_regime_reset_and_cold_spread():
     EMA reset, active-expert equalization, and cold-expert anti-collision spreading."""
     from mori.ops.mega_moe.route_state import fast_eplb_lds_ints
 
-    assert fast_eplb_lds_ints(npes=8, epr=48, e_log=256, max_rep=4) == 8 + 3 + 384 + 256 * 7
+    assert fast_eplb_lds_ints(npes=8, epr=48, e_log=256, max_rep=4) == 8 + 36 + 384 + 256 * 11
 
     # Simulate exact Decode solver logic matching _emit_fast_eplb_solve:
     # 4 ranks, 128 logical experts, 64 single-rep + 64 2-rep across (0,2) and (1,3), sbm=64.

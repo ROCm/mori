@@ -141,6 +141,7 @@ ptr_buf_tensor = None
 const_expr = None
 
 
+
 def _ensure_flydsl_globals():
     global fx, comm_ops, ptr_buf_tensor, const_expr
     if fx is None:
@@ -156,16 +157,21 @@ def _ensure_flydsl_globals():
         const_expr = _ce
 
 
+_COMPACT_BINS = 32  # 32-way deterministic parallel compaction of multi-replica experts
+
+
 def fast_eplb_lds_ints(npes: int, epr: int, e_log: int, max_rep: int) -> int:
     """Number of ``int32`` LDS words required by :func:`fast_eplb_prefill_update_device`
     and :func:`fast_eplb_decode_update_device`.
 
     Layout from ``lds_base``:
       ``[0 .. npes)`` rank_load | ``[npes]`` step_sum | ``[npes + 1]`` ema_sum |
-      ``[npes + 2]`` old_ema_sum | ``[npes + 3 .. +npes*epr)`` phys_cnt |
-      ``ema[e_log]`` | ``rcnt[e_log]`` | ``log2phy[e_log * max_rep]`` | ``k0[e_log]``.
+      ``[npes + 2]`` old_ema_sum | ``[npes + 3]`` n_multi | ``[npes + 4 .. +32)`` compact_bins |
+      ``[npes + 36 .. +npes*epr)`` phys_cnt | ``ema[e_log]`` | ``rcnt[e_log]`` |
+      ``log2phy[e_log * max_rep]`` | ``k0[e_log]`` | ``multi[e_log]`` |
+      ``pack[e_log]`` | ``o1[e_log]`` | ``aux[e_log]``.
     """
-    return int(npes) + 3 + int(npes) * int(epr) + int(e_log) * (3 + int(max_rep))
+    return int(npes) + 4 + _COMPACT_BINS + int(npes) * int(epr) + int(e_log) * (7 + int(max_rep))
 
 
 def fast_eplb_resolve_id(
@@ -192,7 +198,7 @@ def fast_eplb_resolve_id(
     return (lid >= fx.Int32(0)).select(pid, lid)
 
 
-# --- Prefill device solver (compute-bound: continuous water-fill + 2-round CD) ---
+# --- Prefill device solver (compact multi-rep + packed owners + zero-div k0) ---
 
 
 def _emit_prefill_solve(
@@ -206,22 +212,29 @@ def _emit_prefill_solve(
     rs_l2p_off,
     rs_rcnt_off,
     rs_ema_off,
+    o_bins,
     o_phys,
     o_ema,
     o_rc,
     o_l2p,
     o_k0,
+    o_multi,
+    o_o0,
+    o_o1,
+    o_aux,
     npes: int,
     epr: int,
     num_slots: int,
     pb: int,
 ):
-    """Prefill (compute-bound) FlyDSL solver: exact global logical demand -> EMA ->
-    two-tier continuous water-fill + 2-round coupled coordinate descent in LDS."""
+    """Prefill (compute-bound) FlyDSL solver:
+    - Parallel exact LUT-invariant logical demand reconstruction + EMA + single-replica baseline.
+    - Deterministic 32-way parallel compaction of ONLY multi-replica experts (e.g. 32 vs 384).
+    - Packed owner pair ``o0 | (o1 << 16)`` (``-1`` sentinel for ``rc > 2``) & precomputed ``chunk``.
+    - 5-step branchless division-free exact ``k0`` search + 2-round coupled CD."""
     TOTAL_PHY = int(npes * epr)
     RLUT_SLOTS = int(num_slots)
 
-    # 1. Reconstruct exact, LUT-invariant global logical demand per expert.
     for e in range(tid, rs_e_log, fx.Int32(pb)):
         e = fx.Int32(e)
         rc = buf[rs_rcnt_off + e]
@@ -236,12 +249,12 @@ def _emit_prefill_solve(
         if cnt_e > fx.Int32(0):
             comm_ops.atomic_add_lds(lds_base + fx.Int64(npes) * fx.Int64(4), cnt_e)
         comm_ops.store_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4), cnt_e)
+        comm_ops.store_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4), rc)
     fx.barrier()
 
     step_sum = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(npes) * fx.Int64(4)))
 
     if step_sum > fx.Int32(0):
-        # 2. Parallel EMA update, single-replica baseline load, and LDS preload.
         for e in range(tid, rs_e_log, fx.Int32(pb)):
             e = fx.Int32(e)
             acc_e = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4)))
@@ -254,51 +267,101 @@ def _emit_prefill_solve(
             buf[rs_ema_off + e] = new_ema
             comm_ops.store_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4), new_ema)
             comm_ops.atomic_add_lds(lds_base + fx.Int64(npes + 1) * fx.Int64(4), new_ema)
-            rc = buf[rs_rcnt_off + e]
-            comm_ops.store_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4), rc)
+            rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
+            b_l2p = rs_l2p_off + e * rs_max_rep
             if rc == fx.Int32(1):
-                pid = buf[rs_l2p_off + e * rs_max_rep]
+                pid = buf[b_l2p]
                 if pid >= fx.Int32(0):
                     own = pid // fx.Int32(epr)
                     comm_ops.atomic_add_lds(lds_base + fx.Int64(own) * fx.Int64(4), new_ema)
-        total_l2p = rs_e_log * rs_max_rep
-        for idx in range(tid, total_l2p, fx.Int32(pb)):
-            comm_ops.store_i32_lds(
-                lds_base + fx.Int64(o_l2p + idx) * fx.Int64(4), buf[rs_l2p_off + idx]
-            )
+            else:
+                chunk = (new_ema + fx.Int32(RLUT_SLOTS - 1)) // fx.Int32(RLUT_SLOTS)
+                chunk = (chunk > fx.Int32(0)).select(chunk, fx.Int32(1))
+                comm_ops.store_i32_lds(lds_base + fx.Int64(o_aux + e) * fx.Int64(4), chunk)
+                if rc == fx.Int32(2):
+                    p0 = buf[b_l2p]
+                    p1 = buf[b_l2p + fx.Int32(1)]
+                    pack = (p0 // fx.Int32(epr)) | ((p1 // fx.Int32(epr)) << fx.Int32(16))
+                    comm_ops.store_i32_lds(lds_base + fx.Int64(o_o0 + e) * fx.Int64(4), pack)
+                    comm_ops.store_i32_lds(lds_base + fx.Int64(o_l2p + e * rs_max_rep) * fx.Int64(4), p0)
+                    comm_ops.store_i32_lds(lds_base + fx.Int64(o_l2p + e * rs_max_rep + fx.Int32(1)) * fx.Int64(4), p1)
+                else:
+                    comm_ops.store_i32_lds(lds_base + fx.Int64(o_o0 + e) * fx.Int64(4), fx.Int32(-1))
+                    for r in range(fx.Int32(0), rc, fx.Int32(1)):
+                        comm_ops.store_i32_lds(
+                            lds_base + fx.Int64(o_l2p + e * rs_max_rep + r) * fx.Int64(4),
+                            buf[b_l2p + r],
+                        )
         fx.barrier()
 
-        # 3. Hot-first greedy water-fill + 2-round coupled coordinate descent in LDS.
+        bin_sz = (rs_e_log + fx.Int32(_COMPACT_BINS - 1)) // fx.Int32(_COMPACT_BINS)
+        if tid < fx.Int32(_COMPACT_BINS):
+            e_lo = tid * bin_sz
+            e_hi = e_lo + bin_sz
+            e_hi = (e_hi < rs_e_log).select(e_hi, rs_e_log)
+            c_m = fx.Int32(0)
+            for e in range(e_lo, e_hi, fx.Int32(1)):
+                rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
+                c_m = c_m + (rc > fx.Int32(1)).select(fx.Int32(1), fx.Int32(0))
+            comm_ops.store_i32_lds(lds_base + fx.Int64(o_bins + tid) * fx.Int64(4), c_m)
+        fx.barrier()
+        if tid == fx.Int32(0):
+            run = fx.Int32(0)
+            for b in range(fx.Int32(0), fx.Int32(_COMPACT_BINS), fx.Int32(1)):
+                v = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_bins + b) * fx.Int64(4)))
+                comm_ops.store_i32_lds(lds_base + fx.Int64(o_bins + b) * fx.Int64(4), run)
+                run = run + v
+            comm_ops.store_i32_lds(lds_base + fx.Int64(npes + 3) * fx.Int64(4), run)
+        fx.barrier()
+        if tid < fx.Int32(_COMPACT_BINS):
+            e_lo = tid * bin_sz
+            e_hi = e_lo + bin_sz
+            e_hi = (e_hi < rs_e_log).select(e_hi, rs_e_log)
+            pos = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_bins + tid) * fx.Int64(4)))
+            for e in range(e_lo, e_hi, fx.Int32(1)):
+                rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
+                if rc > fx.Int32(1):
+                    comm_ops.store_i32_lds(lds_base + fx.Int64(o_multi + pos) * fx.Int64(4), e)
+                    pos = pos + fx.Int32(1)
+        fx.barrier()
+
+        n_multi = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(npes + 3) * fx.Int64(4)))
+
         if tid == fx.Int32(0):
             ema_sum = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(npes + 1) * fx.Int64(4)))
             mean_ema = ema_sum // rs_e_log
+
             for tier in range(fx.Int32(0), fx.Int32(2), fx.Int32(1)):
-                for e in range(fx.Int32(0), rs_e_log, fx.Int32(1)):
-                    rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
+                for m in range(fx.Int32(0), n_multi, fx.Int32(1)):
+                    e = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_multi + m) * fx.Int64(4)))
                     em = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4)))
                     in_tier = ((tier == fx.Int32(0)) & (em >= mean_ema)) | (
                         (tier != fx.Int32(0)) & (em < mean_ema)
                     )
-                    if (rc > fx.Int32(1)) & in_tier:
-                        chunk = (em + fx.Int32(RLUT_SLOTS - 1)) // fx.Int32(RLUT_SLOTS)
-                        chunk = (chunk > fx.Int32(0)).select(chunk, fx.Int32(1))
-                        base_l2p = o_l2p + e * rs_max_rep
-                        base_lut = rs_lut_off + e * fx.Int32(RLUT_SLOTS)
-                        if rc == fx.Int32(2):
-                            p0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p) * fx.Int64(4)))
-                            p1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p + fx.Int32(1)) * fx.Int64(4)))
-                            o0 = p0 // fx.Int32(epr)
-                            o1 = p1 // fx.Int32(epr)
+                    if in_tier:
+                        pack = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_o0 + e) * fx.Int64(4)))
+                        chunk = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_aux + e) * fx.Int64(4)))
+                        if pack >= fx.Int32(0):
+                            o0 = pack & fx.Int32(0xFFFF)
+                            o1 = pack >> fx.Int32(16)
                             l0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4)))
                             l1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4)))
-                            num = l1 - l0 + fx.Int32(RLUT_SLOTS) * chunk + chunk
-                            k0 = num // (fx.Int32(2) * chunk)
-                            k0 = (k0 < fx.Int32(0)).select(fx.Int32(0), k0)
+                            rhs = l1 - l0 + fx.Int32(RLUT_SLOTS + 1) * chunk
+                            c2 = chunk << fx.Int32(1)
+                            k0 = fx.Int32(0)
+                            k0 = (rhs >= (k0 + fx.Int32(16)) * c2).select(k0 + fx.Int32(16), k0)
+                            k0 = (rhs >= (k0 + fx.Int32(8)) * c2).select(k0 + fx.Int32(8), k0)
+                            k0 = (rhs >= (k0 + fx.Int32(4)) * c2).select(k0 + fx.Int32(4), k0)
+                            k0 = (rhs >= (k0 + fx.Int32(2)) * c2).select(k0 + fx.Int32(2), k0)
+                            k0 = (rhs >= (k0 + fx.Int32(1)) * c2).select(k0 + fx.Int32(1), k0)
                             k0 = (k0 > fx.Int32(RLUT_SLOTS)).select(fx.Int32(RLUT_SLOTS), k0)
-                            comm_ops.store_i32_lds(lds_base + fx.Int64(o_k0 + e) * fx.Int64(4), k0)
+                            comm_ops.store_i32_lds(lds_base + fx.Int64(o_k0 + m) * fx.Int64(4), k0)
                             comm_ops.store_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4), l0 + k0 * chunk)
                             comm_ops.store_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4), l1 + (fx.Int32(RLUT_SLOTS) - k0) * chunk)
                         else:
+                            rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
+                            base_l2p = o_l2p + e * rs_max_rep
+                            base_lut = rs_lut_off + e * fx.Int32(RLUT_SLOTS)
                             for s in range(fx.Int32(0), fx.Int32(RLUT_SLOTS), fx.Int32(1)):
                                 best_pid = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p) * fx.Int64(4)))
                                 best_own = best_pid // fx.Int32(epr)
@@ -315,67 +378,69 @@ def _emit_prefill_solve(
                                 comm_ops.store_i32_lds(lds_base + fx.Int64(best_own) * fx.Int64(4), best_ld + chunk)
 
             for _cd in range(fx.Int32(0), fx.Int32(2), fx.Int32(1)):
-                for e in range(fx.Int32(0), rs_e_log, fx.Int32(1)):
-                    rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
-                    if rc > fx.Int32(1):
-                        em = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4)))
-                        chunk = (em + fx.Int32(RLUT_SLOTS - 1)) // fx.Int32(RLUT_SLOTS)
-                        chunk = (chunk > fx.Int32(0)).select(chunk, fx.Int32(1))
+                for m in range(fx.Int32(0), n_multi, fx.Int32(1)):
+                    e = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_multi + m) * fx.Int64(4)))
+                    pack = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_o0 + e) * fx.Int64(4)))
+                    chunk = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_aux + e) * fx.Int64(4)))
+                    if pack >= fx.Int32(0):
+                        o0 = pack & fx.Int32(0xFFFF)
+                        o1 = pack >> fx.Int32(16)
+                        old_k0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_k0 + m) * fx.Int64(4)))
+                        l0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4))) - old_k0 * chunk
+                        l1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4))) - (fx.Int32(RLUT_SLOTS) - old_k0) * chunk
+                        rhs = l1 - l0 + fx.Int32(RLUT_SLOTS + 1) * chunk
+                        c2 = chunk << fx.Int32(1)
+                        k0 = fx.Int32(0)
+                        k0 = (rhs >= (k0 + fx.Int32(16)) * c2).select(k0 + fx.Int32(16), k0)
+                        k0 = (rhs >= (k0 + fx.Int32(8)) * c2).select(k0 + fx.Int32(8), k0)
+                        k0 = (rhs >= (k0 + fx.Int32(4)) * c2).select(k0 + fx.Int32(4), k0)
+                        k0 = (rhs >= (k0 + fx.Int32(2)) * c2).select(k0 + fx.Int32(2), k0)
+                        k0 = (rhs >= (k0 + fx.Int32(1)) * c2).select(k0 + fx.Int32(1), k0)
+                        k0 = (k0 > fx.Int32(RLUT_SLOTS)).select(fx.Int32(RLUT_SLOTS), k0)
+                        comm_ops.store_i32_lds(lds_base + fx.Int64(o_k0 + m) * fx.Int64(4), k0)
+                        comm_ops.store_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4), l0 + k0 * chunk)
+                        comm_ops.store_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4), l1 + (fx.Int32(RLUT_SLOTS) - k0) * chunk)
+                    else:
+                        rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
                         base_l2p = o_l2p + e * rs_max_rep
                         base_lut = rs_lut_off + e * fx.Int32(RLUT_SLOTS)
-                        if rc == fx.Int32(2):
-                            p0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p) * fx.Int64(4)))
-                            p1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p + fx.Int32(1)) * fx.Int64(4)))
-                            o0 = p0 // fx.Int32(epr)
-                            o1 = p1 // fx.Int32(epr)
-                            old_k0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_k0 + e) * fx.Int64(4)))
-                            l0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4))) - old_k0 * chunk
-                            l1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4))) - (fx.Int32(RLUT_SLOTS) - old_k0) * chunk
-                            num = l1 - l0 + fx.Int32(RLUT_SLOTS) * chunk + chunk
-                            k0 = num // (fx.Int32(2) * chunk)
-                            k0 = (k0 < fx.Int32(0)).select(fx.Int32(0), k0)
-                            k0 = (k0 > fx.Int32(RLUT_SLOTS)).select(fx.Int32(RLUT_SLOTS), k0)
-                            comm_ops.store_i32_lds(lds_base + fx.Int64(o_k0 + e) * fx.Int64(4), k0)
-                            comm_ops.store_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4), l0 + k0 * chunk)
-                            comm_ops.store_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4), l1 + (fx.Int32(RLUT_SLOTS) - k0) * chunk)
-                        else:
-                            for s in range(fx.Int32(0), fx.Int32(RLUT_SLOTS), fx.Int32(1)):
-                                old_own = buf[base_lut + s] // fx.Int32(epr)
-                                old_ld = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(old_own) * fx.Int64(4)))
-                                comm_ops.store_i32_lds(lds_base + fx.Int64(old_own) * fx.Int64(4), old_ld - chunk)
-                            for s in range(fx.Int32(0), fx.Int32(RLUT_SLOTS), fx.Int32(1)):
-                                best_pid = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p) * fx.Int64(4)))
-                                best_own = best_pid // fx.Int32(epr)
-                                best_ld = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(best_own) * fx.Int64(4)))
-                                for r in range(fx.Int32(1), rc, fx.Int32(1)):
-                                    pid_r = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p + r) * fx.Int64(4)))
-                                    own_r = pid_r // fx.Int32(epr)
-                                    ld_r = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(own_r) * fx.Int64(4)))
-                                    better = (pid_r >= fx.Int32(0)) & (ld_r < best_ld)
-                                    best_pid = better.select(pid_r, best_pid)
-                                    best_own = better.select(own_r, best_own)
-                                    best_ld = better.select(ld_r, best_ld)
-                                buf[base_lut + s] = best_pid
-                                comm_ops.store_i32_lds(lds_base + fx.Int64(best_own) * fx.Int64(4), best_ld + chunk)
+                        for s in range(fx.Int32(0), fx.Int32(RLUT_SLOTS), fx.Int32(1)):
+                            old_own = buf[base_lut + s] // fx.Int32(epr)
+                            old_ld = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(old_own) * fx.Int64(4)))
+                            comm_ops.store_i32_lds(lds_base + fx.Int64(old_own) * fx.Int64(4), old_ld - chunk)
+                        for s in range(fx.Int32(0), fx.Int32(RLUT_SLOTS), fx.Int32(1)):
+                            best_pid = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p) * fx.Int64(4)))
+                            best_own = best_pid // fx.Int32(epr)
+                            best_ld = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(best_own) * fx.Int64(4)))
+                            for r in range(fx.Int32(1), rc, fx.Int32(1)):
+                                pid_r = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p + r) * fx.Int64(4)))
+                                own_r = pid_r // fx.Int32(epr)
+                                ld_r = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(own_r) * fx.Int64(4)))
+                                better = (pid_r >= fx.Int32(0)) & (ld_r < best_ld)
+                                best_pid = better.select(pid_r, best_pid)
+                                best_own = better.select(own_r, best_own)
+                                best_ld = better.select(ld_r, best_ld)
+                            buf[base_lut + s] = best_pid
+                            comm_ops.store_i32_lds(lds_base + fx.Int64(best_own) * fx.Int64(4), best_ld + chunk)
         fx.barrier()
 
-        # 4. Parallel coalesced LUT flush for all 2-replica experts.
-        total_lut = rs_e_log * fx.Int32(RLUT_SLOTS)
-        for idx in range(tid, total_lut, fx.Int32(pb)):
-            e = idx >> fx.Int32(4)
+        total_mlut = n_multi * fx.Int32(RLUT_SLOTS)
+        for idx in range(tid, total_mlut, fx.Int32(pb)):
+            m = idx >> fx.Int32(4)
             s = idx & fx.Int32(RLUT_SLOTS - 1)
-            rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
-            if rc == fx.Int32(2):
-                k0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_k0 + e) * fx.Int64(4)))
+            e = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_multi + m) * fx.Int64(4)))
+            pack = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_o0 + e) * fx.Int64(4)))
+            if pack >= fx.Int32(0):
+                k0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_k0 + m) * fx.Int64(4)))
                 b_l2p = o_l2p + e * rs_max_rep
                 p0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(b_l2p) * fx.Int64(4)))
                 p1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(b_l2p + fx.Int32(1)) * fx.Int64(4)))
-                buf[rs_lut_off + idx] = (s < k0).select(p0, p1)
+                buf[rs_lut_off + e * fx.Int32(RLUT_SLOTS) + s] = (s < k0).select(p0, p1)
 
     return step_sum
 
 
-# --- Decode device solver (weight-load bound: strict active-expert consolidation) ---
+# --- Decode device solver (compact multi-rep + packed owners + zero-div) ---
 
 
 def _emit_decode_solve(
@@ -389,30 +454,28 @@ def _emit_decode_solve(
     rs_l2p_off,
     rs_rcnt_off,
     rs_ema_off,
+    o_bins,
     o_phys,
     o_ema,
     o_rc,
     o_l2p,
     o_k0,
+    o_multi,
+    o_o0,
+    o_o1,
+    o_aux,
     npes: int,
     epr: int,
     num_slots: int,
     sbm: int,
     pb: int,
 ):
-    """Decode (weight-load-bound) FlyDSL solver:
-    - Instant EMA reset on >4x batch regime shift (e.g. Prefill -> Decode).
-    - Active physical expert cost = 1 weight load (``SBM_Q4``) + token tie-breaker (``+ em``).
-    - Strict no-split consolidation (``k0 in {0, 16}`` / single lightest rank) so redundant
-      replicas never duplicate MXFP4 weight HBM reads; 2 rounds of coordinate descent equalize
-      active physical experts per rank.
-    - Cold experts (``em == 0``) take virtual weight ``1`` so they stay unsplit and spread
-      evenly across ranks instead of colliding on rank 0 when woken up."""
+    """Decode (weight-load-bound) FlyDSL solver with 32-way deterministic multi-rep compaction
+    and packed owner precomputation (zero divisions in serial loop)."""
     TOTAL_PHY = int(npes * epr)
     RLUT_SLOTS = int(num_slots)
     SBM_Q4 = int(sbm) * 16
 
-    # 1. Reconstruct exact, LUT-invariant global logical demand + old_ema_sum.
     for e in range(tid, rs_e_log, fx.Int32(pb)):
         e = fx.Int32(e)
         rc = buf[rs_rcnt_off + e]
@@ -430,6 +493,7 @@ def _emit_decode_solve(
         if old_e > fx.Int32(0):
             comm_ops.atomic_add_lds(lds_base + fx.Int64(npes + 2) * fx.Int64(4), old_e)
         comm_ops.store_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4), cnt_e)
+        comm_ops.store_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4), rc)
     fx.barrier()
 
     step_sum = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(npes) * fx.Int64(4)))
@@ -441,7 +505,6 @@ def _emit_decode_solve(
             cur_sum_q4 * fx.Int32(4) < old_ema_sum
         ) | (cur_sum_q4 > old_ema_sum * fx.Int32(4))
 
-        # 2. Parallel EMA update, weight-load single-replica baseline, and LDS preload.
         for e in range(tid, rs_e_log, fx.Int32(pb)):
             e = fx.Int32(e)
             acc_e = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4)))
@@ -453,49 +516,92 @@ def _emit_decode_solve(
             )
             buf[rs_ema_off + e] = new_ema
             comm_ops.store_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4), new_ema)
-            comm_ops.atomic_add_lds(lds_base + fx.Int64(npes + 1) * fx.Int64(4), new_ema)
-            rc = buf[rs_rcnt_off + e]
-            comm_ops.store_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4), rc)
-            if (rc == fx.Int32(1)) & (new_ema > fx.Int32(0)):
-                pid = buf[rs_l2p_off + e * rs_max_rep]
-                if pid >= fx.Int32(0):
-                    own = pid // fx.Int32(epr)
-                    t_cost = fx.Int32(SBM_Q4) + new_ema
-                    comm_ops.atomic_add_lds(lds_base + fx.Int64(own) * fx.Int64(4), t_cost)
-        total_l2p = rs_e_log * rs_max_rep
-        for idx in range(tid, total_l2p, fx.Int32(pb)):
-            comm_ops.store_i32_lds(
-                lds_base + fx.Int64(o_l2p + idx) * fx.Int64(4), buf[rs_l2p_off + idx]
-            )
+            rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
+            b_l2p = rs_l2p_off + e * rs_max_rep
+            if rc == fx.Int32(1):
+                if new_ema > fx.Int32(0):
+                    pid = buf[b_l2p]
+                    if pid >= fx.Int32(0):
+                        own = pid // fx.Int32(epr)
+                        comm_ops.atomic_add_lds(
+                            lds_base + fx.Int64(own) * fx.Int64(4), fx.Int32(SBM_Q4) + new_ema
+                        )
+            else:
+                cost1 = (new_ema > fx.Int32(0)).select(fx.Int32(SBM_Q4) + new_ema, fx.Int32(1))
+                comm_ops.store_i32_lds(lds_base + fx.Int64(o_aux + e) * fx.Int64(4), cost1)
+                if rc == fx.Int32(2):
+                    p0 = buf[b_l2p]
+                    p1 = buf[b_l2p + fx.Int32(1)]
+                    pack = (p0 // fx.Int32(epr)) | ((p1 // fx.Int32(epr)) << fx.Int32(16))
+                    comm_ops.store_i32_lds(lds_base + fx.Int64(o_o0 + e) * fx.Int64(4), pack)
+                    comm_ops.store_i32_lds(lds_base + fx.Int64(o_l2p + e * rs_max_rep) * fx.Int64(4), p0)
+                    comm_ops.store_i32_lds(lds_base + fx.Int64(o_l2p + e * rs_max_rep + fx.Int32(1)) * fx.Int64(4), p1)
+                else:
+                    comm_ops.store_i32_lds(lds_base + fx.Int64(o_o0 + e) * fx.Int64(4), fx.Int32(-1))
+                    for r in range(fx.Int32(0), rc, fx.Int32(1)):
+                        comm_ops.store_i32_lds(
+                            lds_base + fx.Int64(o_l2p + e * rs_max_rep + r) * fx.Int64(4),
+                            buf[b_l2p + r],
+                        )
         fx.barrier()
 
-        # 3. Pure consolidation (active-first + 2-round coupled coordinate descent in LDS).
+        bin_sz = (rs_e_log + fx.Int32(_COMPACT_BINS - 1)) // fx.Int32(_COMPACT_BINS)
+        if tid < fx.Int32(_COMPACT_BINS):
+            e_lo = tid * bin_sz
+            e_hi = e_lo + bin_sz
+            e_hi = (e_hi < rs_e_log).select(e_hi, rs_e_log)
+            c_m = fx.Int32(0)
+            for e in range(e_lo, e_hi, fx.Int32(1)):
+                rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
+                c_m = c_m + (rc > fx.Int32(1)).select(fx.Int32(1), fx.Int32(0))
+            comm_ops.store_i32_lds(lds_base + fx.Int64(o_bins + tid) * fx.Int64(4), c_m)
+        fx.barrier()
         if tid == fx.Int32(0):
-            # Round 0: active experts first (tier 0: em > 0), then cold experts (tier 1: em == 0).
+            run = fx.Int32(0)
+            for b in range(fx.Int32(0), fx.Int32(_COMPACT_BINS), fx.Int32(1)):
+                v = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_bins + b) * fx.Int64(4)))
+                comm_ops.store_i32_lds(lds_base + fx.Int64(o_bins + b) * fx.Int64(4), run)
+                run = run + v
+            comm_ops.store_i32_lds(lds_base + fx.Int64(npes + 3) * fx.Int64(4), run)
+        fx.barrier()
+        if tid < fx.Int32(_COMPACT_BINS):
+            e_lo = tid * bin_sz
+            e_hi = e_lo + bin_sz
+            e_hi = (e_hi < rs_e_log).select(e_hi, rs_e_log)
+            pos = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_bins + tid) * fx.Int64(4)))
+            for e in range(e_lo, e_hi, fx.Int32(1)):
+                rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
+                if rc > fx.Int32(1):
+                    comm_ops.store_i32_lds(lds_base + fx.Int64(o_multi + pos) * fx.Int64(4), e)
+                    pos = pos + fx.Int32(1)
+        fx.barrier()
+
+        n_multi = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(npes + 3) * fx.Int64(4)))
+
+        if tid == fx.Int32(0):
             for tier in range(fx.Int32(0), fx.Int32(2), fx.Int32(1)):
-                for e in range(fx.Int32(0), rs_e_log, fx.Int32(1)):
-                    rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
-                    em = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4)))
-                    in_tier = ((tier == fx.Int32(0)) & (em > fx.Int32(0))) | (
-                        (tier != fx.Int32(0)) & (em == fx.Int32(0))
+                for m in range(fx.Int32(0), n_multi, fx.Int32(1)):
+                    e = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_multi + m) * fx.Int64(4)))
+                    cost1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_aux + e) * fx.Int64(4)))
+                    in_tier = ((tier == fx.Int32(0)) & (cost1 > fx.Int32(1))) | (
+                        (tier != fx.Int32(0)) & (cost1 == fx.Int32(1))
                     )
-                    if (rc > fx.Int32(1)) & in_tier:
-                        base_l2p = o_l2p + e * rs_max_rep
-                        base_lut = rs_lut_off + e * fx.Int32(RLUT_SLOTS)
-                        cost1 = (em > fx.Int32(0)).select(fx.Int32(SBM_Q4) + em, fx.Int32(1))
-                        if rc == fx.Int32(2):
-                            p0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p) * fx.Int64(4)))
-                            p1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p + fx.Int32(1)) * fx.Int64(4)))
-                            o0 = p0 // fx.Int32(epr)
-                            o1 = p1 // fx.Int32(epr)
+                    if in_tier:
+                        pack = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_o0 + e) * fx.Int64(4)))
+                        if pack >= fx.Int32(0):
+                            o0 = pack & fx.Int32(0xFFFF)
+                            o1 = pack >> fx.Int32(16)
                             l0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4)))
                             l1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4)))
                             pick0 = l0 <= l1
                             k0 = pick0.select(fx.Int32(RLUT_SLOTS), fx.Int32(0))
-                            comm_ops.store_i32_lds(lds_base + fx.Int64(o_k0 + e) * fx.Int64(4), k0)
+                            comm_ops.store_i32_lds(lds_base + fx.Int64(o_k0 + m) * fx.Int64(4), k0)
                             comm_ops.store_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4), l0 + pick0.select(cost1, fx.Int32(0)))
                             comm_ops.store_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4), l1 + pick0.select(fx.Int32(0), cost1))
                         else:
+                            rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
+                            base_l2p = o_l2p + e * rs_max_rep
+                            base_lut = rs_lut_off + e * fx.Int32(RLUT_SLOTS)
                             best_pid = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p) * fx.Int64(4)))
                             best_own = best_pid // fx.Int32(epr)
                             best_ld = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(best_own) * fx.Int64(4)))
@@ -511,61 +617,58 @@ def _emit_decode_solve(
                                 buf[base_lut + s] = best_pid
                             comm_ops.store_i32_lds(lds_base + fx.Int64(best_own) * fx.Int64(4), best_ld + cost1)
 
-            # Rounds 1-2: coupled coordinate descent over active-expert placement.
             for _cd in range(fx.Int32(0), fx.Int32(2), fx.Int32(1)):
-                for e in range(fx.Int32(0), rs_e_log, fx.Int32(1)):
-                    rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
-                    if rc > fx.Int32(1):
-                        em = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4)))
+                for m in range(fx.Int32(0), n_multi, fx.Int32(1)):
+                    e = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_multi + m) * fx.Int64(4)))
+                    pack = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_o0 + e) * fx.Int64(4)))
+                    cost1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_aux + e) * fx.Int64(4)))
+                    if pack >= fx.Int32(0):
+                        o0 = pack & fx.Int32(0xFFFF)
+                        o1 = pack >> fx.Int32(16)
+                        old_k0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_k0 + m) * fx.Int64(4)))
+                        was0 = old_k0 > fx.Int32(0)
+                        l0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4))) - was0.select(cost1, fx.Int32(0))
+                        l1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4))) - was0.select(fx.Int32(0), cost1)
+                        pick0 = l0 <= l1
+                        k0 = pick0.select(fx.Int32(RLUT_SLOTS), fx.Int32(0))
+                        comm_ops.store_i32_lds(lds_base + fx.Int64(o_k0 + m) * fx.Int64(4), k0)
+                        comm_ops.store_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4), l0 + pick0.select(cost1, fx.Int32(0)))
+                        comm_ops.store_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4), l1 + pick0.select(fx.Int32(0), cost1))
+                    else:
+                        rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
                         base_l2p = o_l2p + e * rs_max_rep
                         base_lut = rs_lut_off + e * fx.Int32(RLUT_SLOTS)
-                        cost1 = (em > fx.Int32(0)).select(fx.Int32(SBM_Q4) + em, fx.Int32(1))
-                        if rc == fx.Int32(2):
-                            p0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p) * fx.Int64(4)))
-                            p1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p + fx.Int32(1)) * fx.Int64(4)))
-                            o0 = p0 // fx.Int32(epr)
-                            o1 = p1 // fx.Int32(epr)
-                            old_k0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_k0 + e) * fx.Int64(4)))
-                            was0 = old_k0 > fx.Int32(0)
-                            l0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4))) - was0.select(cost1, fx.Int32(0))
-                            l1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4))) - was0.select(fx.Int32(0), cost1)
-                            pick0 = l0 <= l1
-                            k0 = pick0.select(fx.Int32(RLUT_SLOTS), fx.Int32(0))
-                            comm_ops.store_i32_lds(lds_base + fx.Int64(o_k0 + e) * fx.Int64(4), k0)
-                            comm_ops.store_i32_lds(lds_base + fx.Int64(o0) * fx.Int64(4), l0 + pick0.select(cost1, fx.Int32(0)))
-                            comm_ops.store_i32_lds(lds_base + fx.Int64(o1) * fx.Int64(4), l1 + pick0.select(fx.Int32(0), cost1))
-                        else:
-                            old_own = buf[base_lut] // fx.Int32(epr)
-                            old_ld = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(old_own) * fx.Int64(4)))
-                            comm_ops.store_i32_lds(lds_base + fx.Int64(old_own) * fx.Int64(4), old_ld - cost1)
-                            best_pid = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p) * fx.Int64(4)))
-                            best_own = best_pid // fx.Int32(epr)
-                            best_ld = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(best_own) * fx.Int64(4)))
-                            for r in range(fx.Int32(1), rc, fx.Int32(1)):
-                                pid_r = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p + r) * fx.Int64(4)))
-                                own_r = pid_r // fx.Int32(epr)
-                                ld_r = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(own_r) * fx.Int64(4)))
-                                better = (pid_r >= fx.Int32(0)) & (ld_r < best_ld)
-                                best_pid = better.select(pid_r, best_pid)
-                                best_own = better.select(own_r, best_own)
-                                best_ld = better.select(ld_r, best_ld)
-                            for s in range(fx.Int32(0), fx.Int32(RLUT_SLOTS), fx.Int32(1)):
-                                buf[base_lut + s] = best_pid
-                            comm_ops.store_i32_lds(lds_base + fx.Int64(best_own) * fx.Int64(4), best_ld + cost1)
+                        old_own = buf[base_lut] // fx.Int32(epr)
+                        old_ld = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(old_own) * fx.Int64(4)))
+                        comm_ops.store_i32_lds(lds_base + fx.Int64(old_own) * fx.Int64(4), old_ld - cost1)
+                        best_pid = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p) * fx.Int64(4)))
+                        best_own = best_pid // fx.Int32(epr)
+                        best_ld = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(best_own) * fx.Int64(4)))
+                        for r in range(fx.Int32(1), rc, fx.Int32(1)):
+                            pid_r = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(base_l2p + r) * fx.Int64(4)))
+                            own_r = pid_r // fx.Int32(epr)
+                            ld_r = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(own_r) * fx.Int64(4)))
+                            better = (pid_r >= fx.Int32(0)) & (ld_r < best_ld)
+                            best_pid = better.select(pid_r, best_pid)
+                            best_own = better.select(own_r, best_own)
+                            best_ld = better.select(ld_r, best_ld)
+                        for s in range(fx.Int32(0), fx.Int32(RLUT_SLOTS), fx.Int32(1)):
+                            buf[base_lut + s] = best_pid
+                        comm_ops.store_i32_lds(lds_base + fx.Int64(best_own) * fx.Int64(4), best_ld + cost1)
         fx.barrier()
 
-        # 4. Parallel coalesced LUT flush for all 2-replica experts.
-        total_lut = rs_e_log * fx.Int32(RLUT_SLOTS)
-        for idx in range(tid, total_lut, fx.Int32(pb)):
-            e = idx >> fx.Int32(4)
+        total_mlut = n_multi * fx.Int32(RLUT_SLOTS)
+        for idx in range(tid, total_mlut, fx.Int32(pb)):
+            m = idx >> fx.Int32(4)
             s = idx & fx.Int32(RLUT_SLOTS - 1)
-            rc = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_rc + e) * fx.Int64(4)))
-            if rc == fx.Int32(2):
-                k0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_k0 + e) * fx.Int64(4)))
+            e = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_multi + m) * fx.Int64(4)))
+            pack = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_o0 + e) * fx.Int64(4)))
+            if pack >= fx.Int32(0):
+                k0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(o_k0 + m) * fx.Int64(4)))
                 b_l2p = o_l2p + e * rs_max_rep
                 p0 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(b_l2p) * fx.Int64(4)))
                 p1 = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(b_l2p + fx.Int32(1)) * fx.Int64(4)))
-                buf[rs_lut_off + idx] = (s < k0).select(p0, p1)
+                buf[rs_lut_off + e * fx.Int32(RLUT_SLOTS) + s] = (s < k0).select(p0, p1)
 
     return step_sum
 
@@ -587,8 +690,6 @@ def _emit_device_entry(
     pb: int = 256,
     update_mask: int = 7,
 ):
-    """Shared traced prologue (step gate + phys_cnt load into LDS) dispatching at compile time
-    to either the Prefill solver or Decode solver."""
     TOTAL_PHY = int(npes * epr)
     PHYS_STRIDE = int(phys_cnt_stride)
     UMASK = int(update_mask)
@@ -601,11 +702,16 @@ def _emit_device_entry(
     rs_rcnt_off = buf[fx.Int32(4)]
     rs_ema_off = buf[fx.Int32(5)]
 
-    o_phys = fx.Int32(npes + 3)
+    o_bins = fx.Int32(npes + 4)
+    o_phys = o_bins + fx.Int32(_COMPACT_BINS)
     o_ema = o_phys + fx.Int32(TOTAL_PHY)
     o_rc = o_ema + rs_e_log
     o_l2p = o_rc + rs_e_log
     o_k0 = o_l2p + rs_e_log * rs_max_rep
+    o_multi = o_k0 + rs_e_log
+    o_o0 = o_multi + rs_e_log
+    o_o1 = o_o0 + rs_e_log
+    o_aux = o_o1 + rs_e_log
 
     step_cnt = buf[fx.Int32(7)]
     do_update = (step_cnt & fx.Int32(UMASK)) == fx.Int32(0)
@@ -613,7 +719,7 @@ def _emit_device_entry(
         if tid == fx.Int32(0):
             buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
     if do_update:
-        if tid < fx.Int32(npes + 3):
+        if tid < fx.Int32(npes + 4):
             comm_ops.store_i32_lds(lds_base + fx.Int64(tid) * fx.Int64(4), fx.Int32(0))
 
         if const_expr(arg_p2p_phys is not None):
@@ -641,56 +747,32 @@ def _emit_device_entry(
 
         if const_expr(is_decode):
             step_sum = _TRACED_DECODE_SOLVE(
-                tid=tid,
-                lds_base=lds_base,
-                buf=buf,
-                rs_e_log=rs_e_log,
-                rs_max_rep=rs_max_rep,
-                rs_lut_off=rs_lut_off,
-                rs_l2p_off=rs_l2p_off,
-                rs_rcnt_off=rs_rcnt_off,
-                rs_ema_off=rs_ema_off,
-                o_phys=o_phys,
-                o_ema=o_ema,
-                o_rc=o_rc,
-                o_l2p=o_l2p,
-                o_k0=o_k0,
-                npes=npes,
-                epr=epr,
-                num_slots=num_slots,
-                sbm=sbm,
-                pb=pb,
+                tid=tid, lds_base=lds_base, buf=buf,
+                rs_e_log=rs_e_log, rs_max_rep=rs_max_rep, rs_lut_off=rs_lut_off,
+                rs_l2p_off=rs_l2p_off, rs_rcnt_off=rs_rcnt_off, rs_ema_off=rs_ema_off,
+                o_bins=o_bins, o_phys=o_phys, o_ema=o_ema, o_rc=o_rc, o_l2p=o_l2p,
+                o_k0=o_k0, o_multi=o_multi, o_o0=o_o0, o_o1=o_o1, o_aux=o_aux,
+                npes=npes, epr=epr, num_slots=num_slots, sbm=sbm, pb=pb,
             )
         else:
             step_sum = _TRACED_PREFILL_SOLVE(
-                tid=tid,
-                lds_base=lds_base,
-                buf=buf,
-                rs_e_log=rs_e_log,
-                rs_max_rep=rs_max_rep,
-                rs_lut_off=rs_lut_off,
-                rs_l2p_off=rs_l2p_off,
-                rs_rcnt_off=rs_rcnt_off,
-                rs_ema_off=rs_ema_off,
-                o_phys=o_phys,
-                o_ema=o_ema,
-                o_rc=o_rc,
-                o_l2p=o_l2p,
-                o_k0=o_k0,
-                npes=npes,
-                epr=epr,
-                num_slots=num_slots,
-                pb=pb,
+                tid=tid, lds_base=lds_base, buf=buf,
+                rs_e_log=rs_e_log, rs_max_rep=rs_max_rep, rs_lut_off=rs_lut_off,
+                rs_l2p_off=rs_l2p_off, rs_rcnt_off=rs_rcnt_off, rs_ema_off=rs_ema_off,
+                o_bins=o_bins, o_phys=o_phys, o_ema=o_ema, o_rc=o_rc, o_l2p=o_l2p,
+                o_k0=o_k0, o_multi=o_multi, o_o0=o_o0, o_o1=o_o1, o_aux=o_aux,
+                npes=npes, epr=epr, num_slots=num_slots, pb=pb,
             )
-        if tid == fx.Int32(0):
-            if step_sum > fx.Int32(0):
-                buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
 
+        if tid == fx.Int32(0):
+            buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
+            if step_sum > fx.Int32(0):
+                buf[fx.Int32(6)] = buf[fx.Int32(6)] + fx.Int32(1)
 
 def _init_traced_devices():
     global _TRACED_PREFILL_SOLVE, _TRACED_DECODE_SOLVE, _TRACED_PREFILL_UPD, _TRACED_DECODE_UPD
-    if _TRACED_PREFILL_SOLVE is None:
-        _ensure_flydsl_globals()
+    _ensure_flydsl_globals()
+    if _TRACED_PREFILL_UPD is None:
         _TRACED_PREFILL_SOLVE = comm_ops.traced(_emit_prefill_solve)
         _TRACED_DECODE_SOLVE = comm_ops.traced(_emit_decode_solve)
         _TRACED_PREFILL_UPD = comm_ops.traced(_emit_device_entry)
@@ -715,7 +797,7 @@ def fast_eplb_prefill_update_device(
     """FlyDSL device function for **Prefill (compute-bound)** EP kernels.
 
     Inlineable into a single workgroup (e.g. ``if bid == 0:``) of any FlyDSL ``@flyc.kernel``.
-    Runs continuous global water-filling + 2-round coupled coordinate descent in LDS.
+    Uses 32-way deterministic compaction of multi-replica experts + 2-round coupled coordinate descent.
     """
     _init_traced_devices()
     _TRACED_PREFILL_UPD(
@@ -755,9 +837,9 @@ def fast_eplb_decode_update_device(
     """FlyDSL device function for **Decode (weight-load-bound)** EP kernels.
 
     Inlineable into a single workgroup (e.g. ``if bid == 0:``) of any FlyDSL ``@flyc.kernel``.
-    Consolidates every multi-replica expert onto a single lightest rank (zero duplicate weight
-    reads), equalizes active physical experts per rank via 2-round coordinate descent, resets
-    EMA instantly on Prefill->Decode shifts, and spreads cold experts evenly across ranks.
+    Uses 32-way deterministic compaction of multi-replica experts, strict no-split consolidation
+    (zero duplicate weight reads), 2-round coordinate descent, instant Prefill->Decode EMA reset,
+    and cold-expert anti-collision spreading.
     """
     _init_traced_devices()
     _TRACED_DECODE_UPD(
@@ -800,14 +882,14 @@ def compile_route_state_update(
     import flydsl.expr as _fx
 
     PB = 256
-    MAX_LDS_INTS = 8192
+    MAX_LDS_INTS = 12288
 
     @_fx.struct
     class RouteUpdateLds:
         mem: _fx.Array[_fx.Int32, MAX_LDS_INTS, 16]
 
     @flyc.kernel(
-        name=f"mega_moe_route_update_{mode}_w{npes}_e{epr}_ps{int(phys_cnt_stride)}_s{int(num_slots)}_m{int(sbm)}_u{int(update_mask)}_v8",
+        name=f"mega_moe_route_update_{mode}_w{npes}_e{epr}_ps{int(phys_cnt_stride)}_s{int(num_slots)}_m{int(sbm)}_u{int(update_mask)}_v10",
         known_block_size=[PB, 1, 1],
     )
     def _route_update(arg_state: _fx.Int64, arg_p2p_phys: _fx.Int64, arg_expected: _fx.Int64):
@@ -873,14 +955,14 @@ def compile_fast_eplb_kernel(
     import flydsl.expr as _fx
 
     PB = 256
-    MAX_LDS_INTS = 8192
+    MAX_LDS_INTS = 12288
 
     @_fx.struct
     class FastEplbLds:
         mem: _fx.Array[_fx.Int32, MAX_LDS_INTS, 16]
 
     @flyc.kernel(
-        name=f"fast_eplb_{mode}_w{npes}_e{epr}_s{int(num_slots)}_m{int(sbm)}_u{int(update_mask)}_v8",
+        name=f"fast_eplb_{mode}_w{npes}_e{epr}_s{int(num_slots)}_m{int(sbm)}_u{int(update_mask)}_v10",
         known_block_size=[PB, 1, 1],
     )
     def _fast_eplb(arg_state: _fx.Int64, arg_phys_cnt: _fx.Int64):
