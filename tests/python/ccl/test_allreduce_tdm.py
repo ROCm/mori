@@ -68,6 +68,7 @@ _CHECK_COUNTS = (
     1 << 22,
     (1 << 22) + 5004,
     1 << 24,  # 64 MiB: the smallest call that is not lines; single pieces
+    (1 << 24) + 5005,  # not a multiple of 2, 3 or 4 ranks
     1 << 25,  # 128 MiB: whole tiles
     (1 << 25) + 5004,
 )

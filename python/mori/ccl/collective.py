@@ -2061,9 +2061,11 @@ class _AllreduceTdm:
     the transfers and a sum between them as separate kernels on the caller's
     stream, with the result of the first transfer left in memory of the handle.
 
-    Nothing synchronizes with the host, so a graph can capture a call. A count
-    that does not split into npes chunks of whole 4-byte words goes through padded
-    copies in memory of the handle.
+    Nothing synchronizes with the host, so a graph can capture a call. A two-shot
+    count that does not split into npes chunks of whole 4-byte words is two calls:
+    the whole chunks, and a one-shot call of the few elements past them. A one-shot
+    count that is not whole 4-byte words goes through padded copies in memory of the
+    handle.
     """
 
     _ONESHOT_MAX_BYTES = 2 << 20
@@ -2237,6 +2239,17 @@ class _AllreduceTdm:
             if padded == count:
                 self._run(input_data, output_data, count, stream)
                 return True
+            if not one_shot:
+                # The elements past the last whole chunk of every rank, fewer than a
+                # chunk of 4-byte words a rank, are a one-shot call of their own.
+                whole = count // unit * unit
+                self._run(input_data, output_data, whole, stream)
+                return self(
+                    self._typed(input_data)[whole:count],
+                    self._typed(output_data)[whole:count],
+                    count - whole,
+                    stream,
+                )
             if self._pad_in is None or self._pad_in.numel() < padded:
                 dev = input_data.device
                 self._pad_in = torch.zeros(padded, dtype=self._sum_dtype, device=dev)
