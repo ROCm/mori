@@ -101,7 +101,7 @@ from ._vendor.dispatch import (
     _wave_inclusive_scan_i32,
     _wave_reduce_max_i32,
 )
-from .dispatch import MRG_LOW, MRG_SH, MRG_TOK_MAX, READY_MARGIN
+from .dispatch import MRG_LOW, MRG_SH, MRG_TOK_MAX, READY_MARGIN, hot_expert
 from .lever2 import l2_add, l2_poll
 from .lever2 import off_done as l2_off_done
 from .lever2 import off_head as l2_off_head
@@ -1033,6 +1033,7 @@ def compile_gemm2_8wave_sdma(
     w2_a: bool = True,
     mrg: tuple = (),
     mrg_pro: bool = False,
+    spread: tuple = (),
 ):
     """Build the launcher of the 8-wave GEMM2 + SDMA comm kernel.
 
@@ -1086,6 +1087,11 @@ def compile_gemm2_8wave_sdma(
     row's own bf16 copy stays in LDS (the main loop's buffers, free in the epilogue), so it is stored once, by pass B.
     A deferred row's inv entry is ``INV_MERGED``: the early combine does not wait for it. ``mrg_pro`` (fp8 rows): a rank
     that merges nothing in a call claims its tickets at the prologue in that call.
+
+    ``spread`` = (the address of the scheduler's places, ``dispatch.sched_at_base``; its queue tail's, or 0 without early
+    GEMM2 workgroups); row tiles of one m-tile: a rank with a hot expert (``dispatch.hot_expert``) takes its
+    row tiles by place, a hot expert's one of each source in turn, and a comm wave waits only for the chunks that hold its
+    peer's rows.
     """
     BLOCK_M, BLOCK_N = int(block_m), int(block_n)  # shadow the module defaults
     assert (
@@ -1226,6 +1232,9 @@ def compile_gemm2_8wave_sdma(
     G2_TAIL = int(bool(tail))
     if G2_TAIL and (G2_HK != 3 or not L2_STATE or L2_NOWAIT):
         raise ValueError("tail: half_k=3 lever-2 builds only")
+    SPREAD, SP_TAIL = tuple(int(v) for v in spread) or (0, 0)
+    if SPREAD and not (L2_STATE and BLOCK_M == SBM and not L2_NOWAIT):
+        raise ValueError("spread: lever-2 builds with a row tile of one m-tile")
     # ``tail``: the row tiles of one round of tickets (the LDS table's sixth row) and the late-claim tickets
     TQ = -(-(grid_ctas - 1) // (N // BLOCK_N))
     assert not G2_TAIL or TQ <= 64
@@ -1274,7 +1283,7 @@ def compile_gemm2_8wave_sdma(
         f"{f'_elr{G2_EPI_LR}' if G2_EPI_LR else ''}{f'_hk{G2_HK}' if G2_HK else ''}{'_tl' if G2_TAIL else ''}"
         f"{'_cb16' if B16 else ''}{'' if WA or B16 else '_nwa'}"
         f"_rp{RP}{'d' if RDUAL else ''}_pw{PW}{f'_mg{MRG_J}' if MRG_J else ''}{f'f{MRG8_VER}g{MRG_G}' if MRG8 else ''}{'p' if MG_PRO else ''}"
-        f"{'' if LAG == RET_PROG_LAG else f'_lg{LAG}'}"
+        f"{'' if LAG == RET_PROG_LAG else f'_lg{LAG}'}{f'_sd{1 + bool(SP_TAIL)}' if SPREAD else ''}"
     )
 
     @fx.struct
@@ -1694,12 +1703,9 @@ def compile_gemm2_8wave_sdma(
                 pf_ld(fx.Int32(PF_PE + 4) + p * fx.Int32(PF_PE_W)),
             )
 
-        def pf_tile_base(t, p, total_tiles, pv):
-            """tile_base[t][p] of the plan in closed form: rows for p in sort tiles < t, capped
-            by avail (per lane; ``t`` may differ per lane)."""
-            gcol_p, pfx_g_p, avail_p, _, nsend_p = pv
+        def pf_tile_expert(t):
+            """The expert whose segment holds tile ``t``: the last one starting at or before it."""
             tabp = lds_typed_ptr(lds_addr(lds.E_tab), T.i32)
-            # The expert whose segment holds tile t: the last one starting at or before it.
             lo = fx.Int32(0)
             for step in (64, 32, 16, 8, 4, 2, 1):
                 if const_expr(step < experts):
@@ -1707,7 +1713,14 @@ def compile_gemm2_8wave_sdma(
                     okc = cand < fx.Int32(experts)
                     v = fx.Int32(tabp[okc.select(cand, fx.Int32(0))])
                     lo = (okc & (v <= t)).select(cand, lo)
-            e = lo
+            return lo
+
+        def pf_tile_base(t, p, total_tiles, pv):
+            """tile_base[t][p] of the plan in closed form: rows for p in sort tiles < t, capped
+            by avail (per lane; ``t`` may differ per lane)."""
+            gcol_p, pfx_g_p, avail_p, _, nsend_p = pv
+            tabp = lds_typed_ptr(lds_addr(lds.E_tab), T.i32)
+            e = pf_tile_expert(t)
             rel = t * fx.Int32(SBM) - fx.Int32(tabp[e]) * fx.Int32(SBM)
             enabled, a, b, gpad = pf_misc()
             mem = enabled & ((e == a) | (e == b))
@@ -2347,7 +2360,7 @@ def compile_gemm2_8wave_sdma(
             )
             return row_base, e, valid, half
 
-        def tail_map(tab_lds, n_tiles, lane_id):
+        def tail_map(tab_lds, n_tiles, lane_id, sp_on):
             """``tail``: the table's sixth row = the last TQ row tiles (one round of tickets) in run order, full items'
             row tiles first, then the half items' (an expert's last row tile, ``tile_find_hk``'s rule); lane j: the
             row tile n_tiles - qn + j, its expert by a binary search of the cumulative tile counts.
@@ -2355,6 +2368,9 @@ def compile_gemm2_8wave_sdma(
             p = lds_typed_ptr(tab_lds, T.i32)
             qn = (n_tiles < fx.Int32(TQ)).select(n_tiles, fx.Int32(TQ))
             j = n_tiles - qn + lane_id
+            if const_expr(SPREAD):
+                if sp_on & (lane_id < qn):
+                    j = placed_tile(j)
             lo, hi = fx.Int32(0), fx.Int32(experts)
             for _ in range_constexpr(experts.bit_length()):
                 act = lo < hi
@@ -3642,6 +3658,20 @@ def compile_gemm2_8wave_sdma(
                     lane,
                 )
 
+        def any_hot(values, total, lane):
+            """``spread``: whether this rank has a hot expert in this call (wave-uniform; the scheduler's rule)."""
+            hot = (lane < fx.Int32(experts)) & hot_expert(values[2], total, experts)
+            return fx.Int64(rocdl.ballot(T.i64, hot)) != fx.Int64(0)
+
+        def placed_tile(q):
+            """``spread``: the row tile at place ``q``, in memory before the first tile is published."""
+            if const_expr(SP_TAIL):  # an early workgroup can come before it
+                n_q = fx.Int32(comm_ops.load_i32_global_system(fx.Int64(SP_TAIL)))
+                while n_q == fx.Int32(0):
+                    rocdl.s_sleep(1)
+                    n_q = fx.Int32(comm_ops.load_i32_global_system(fx.Int64(SP_TAIL)))
+            return fx.Int32(global_typed_ptr(fx.Int64(SPREAD), T.i32)[q])
+
         def comm_role_pf():
             """Plan-free comm workgroup: the plan's offsets, chunk bounds and inverse map in
             closed form from the section table; wave p < npes serves peer p (wave ``rank``
@@ -3666,6 +3696,61 @@ def compile_gemm2_8wave_sdma(
             ) // fx.Int32(SBM)
             # completion counters: one per chunk of ``chunk_tiles`` sort tiles
             n_units = (total_tiles + fx.Int32(chunk_tiles - 1)) // fx.Int32(chunk_tiles)
+            sp_on = any_hot(values, total_tiles, lane) if SPREAD else None
+
+            def chunk_open(ui, has):
+                """Whether chunk ``ui`` (``has``: it exists) has an item to come."""
+                t1 = (ui + fx.Int32(1)) * fx.Int32(chunk_tiles)
+                t1 = (t1 < total_tiles).select(t1, total_tiles)
+                n_i = (t1 - ui * fx.Int32(chunk_tiles)) * n_blocks
+                at_u = fx.Int64(cdone) + fx.Int64(ui) * fx.Int64(CDONE_STRIDE * 4)
+                if const_expr(MRG_J):
+                    # mrg: a POST bit per (sort tile, column block); a chunk is done when all of its are set
+                    got = fx.Int64(0)
+                    if has:
+                        got = fx.Int64(
+                            comm_ops.load_i64_global_agent(at_u + fx.Int64(8))
+                        )
+                    return has & (got != (fx.Int64(1) << fx.Int64(n_i)) - fx.Int64(1))
+                got = fx.Int32(0)
+                if (
+                    has
+                ):  # a lane without a chunk leaves the counters GEMM2 adds to alone
+                    got = fx.Int32(comm_ops.load_i32_global_agent(at_u))
+                return has & (got < n_i)
+
+            def holds_rows(u, p, pv):
+                """1 where chunk ``u`` holds any row of ``p``'s tokens, merged and CU-stored ones too: after my flag ``p``
+                reads what my CUs stored there, and its next call overwrites its rows here.
+                """
+                gcol_p, pfx_g_p = pv[0], pv[1]
+                tabp = lds_typed_ptr(lds_addr(lds.E_tab), T.i32)
+                enabled, a, b, gpad = pf_misc()
+                some = fx.Int32(0)
+                for i in range_constexpr(chunk_tiles):
+                    t = u * fx.Int32(chunk_tiles) + fx.Int32(i)
+                    ok = t < total_tiles
+                    t = ok.select(t, fx.Int32(0))
+                    e = pf_tile_expert(t)
+                    mem = enabled & ((e == a) | (e == b))
+                    rec = pf_vec4(
+                        fx.Int32(PF_REC) + (e * fx.Int32(npes) + p) * fx.Int32(PF_REC_W)
+                    )
+                    pfx_n, cnt_n = fx.Int32(rec[1]), fx.Int32(rec[2])
+                    if const_expr(MRG_J):
+                        cnt_n = (cnt_n & fx.Int32(MRG_LOW)) + cnt_n.shrui(
+                            fx.Int32(MRG_SH)
+                        )
+                    # the tile's places in the expert's section: ``pf_out_row``'s two parts
+                    r0 = (t - fx.Int32(tabp[e])) * fx.Int32(SBM)
+                    r1 = r0 + fx.Int32(SBM)
+                    in_g = (r0 < pfx_g_p + gcol_p) & (r1 > pfx_g_p)
+                    in_g = in_g & mem & (gcol_p > fx.Int32(0))
+                    pad = mem.select(gpad, fx.Int32(0))
+                    in_n = (r0 - pad < pfx_n + cnt_n) & (r1 - pad > pfx_n)
+                    in_n = in_n & (cnt_n > fx.Int32(0))
+                    some = (ok & (in_g | in_n)).select(fx.Int32(1), some)
+                return some
 
             # Rows past the end of S go through the P2P fallback; count them as the plan did.
             if tid == fx.Int32(0):
@@ -3821,44 +3906,18 @@ def compile_gemm2_8wave_sdma(
                     nxt = fx.Int32(0)  # chunks and rows posted so far
                     sent = fx.Int32(0)
                     ended = fx.Int32(0)
+                    # ``spread``: whether the lane's chunk holds rows of p
+                    mine = fx.Int32(1)
+                    if const_expr(SPREAD):
+                        if sp_on:
+                            mine = holds_rows(lane, p, pv)
                     while ended == fx.Int32(0):
                         u = nxt + lane
                         has = u < n_units
-                        ui = has.select(u, fx.Int32(0))
-                        t1 = (ui + fx.Int32(1)) * fx.Int32(chunk_tiles)
-                        t1 = (t1 < total_tiles).select(t1, total_tiles)
-                        if const_expr(MRG_J):
-                            # mrg: a POST bit per (sort tile, column block); a chunk is done when all of its are set
-                            got = fx.Int64(0)
-                            if has:
-                                got = fx.Int64(
-                                    comm_ops.load_i64_global_agent(
-                                        fx.Int64(cdone)
-                                        + fx.Int64(ui) * fx.Int64(CDONE_STRIDE * 4)
-                                        + fx.Int64(8)
-                                    )
-                                )
-                            all_m = (
-                                fx.Int64(1)
-                                << fx.Int64(
-                                    (t1 - ui * fx.Int32(chunk_tiles)) * n_blocks
-                                )
-                            ) - fx.Int64(1)
-                            open_ = has & (got != all_m)
-                        else:
-                            got = fx.Int32(0)
-                            if (
-                                has
-                            ):  # a lane without a chunk leaves the counters GEMM2 adds to alone
-                                got = fx.Int32(
-                                    comm_ops.load_i32_global_agent(
-                                        fx.Int64(cdone)
-                                        + fx.Int64(ui) * fx.Int64(CDONE_STRIDE * 4)
-                                    )
-                                )
-                            open_ = has & (
-                                got < (t1 - ui * fx.Int32(chunk_tiles)) * n_blocks
-                            )
+                        open_ = chunk_open(has.select(u, fx.Int32(0)), has)
+                        if const_expr(SPREAD):
+                            # a chunk without rows of p does not hold them up
+                            open_ = open_ & (mine != fx.Int32(0))
                         # finished chunks before the first unfinished one
                         nr = fx.Int32(64) - fx.Int32(
                             rocdl.readfirstlane(
@@ -3874,6 +3933,9 @@ def compile_gemm2_8wave_sdma(
                         if (nr > fx.Int32(0)) | last:
                             comm_ops.fence_agent_acquire()
                             nxt = nxt + nr
+                            if const_expr(SPREAD):
+                                if sp_on:
+                                    mine = holds_rows(nxt + lane, p, pv)
                             te = nxt * fx.Int32(chunk_tiles)
                             te = (te < total_tiles).select(te, total_tiles)
                             hi = fx.Int32(
@@ -4057,6 +4119,15 @@ def compile_gemm2_8wave_sdma(
                     )
                     if const_expr(LAND_ADDR):
                         land_poll(lane)
+                    if const_expr(SPREAD):
+                        # the other waves wait only for chunks with their rows: this one for every chunk
+                        for u in range(lane, n_units, fx.Int32(64)):
+                            to_come = fx.Int32(1)
+                            while to_come != fx.Int32(0):
+                                rocdl.s_sleep(1)
+                                to_come = chunk_open(
+                                    fx.Int32(u), lane >= fx.Int32(0)
+                                ).select(fx.Int32(1), fx.Int32(0))
             # Every comm wave has passed every chunk's spin, so every increment of this call
             # has landed: zero this call's counters for the next one (the plan zeroed them at
             # the start of each call; the kernel boundary orders these stores before them).
@@ -4112,8 +4183,9 @@ def compile_gemm2_8wave_sdma(
                             )
                             & fx.Int32((1 << (32 - MRG_SH)) - 1),
                         )
+            sp_on = any_hot(values, n_tiles, lane) if SPREAD else None
             if const_expr(G2_TAIL):
-                tail_map(tab_lds, n_tiles, lane)
+                tail_map(tab_lds, n_tiles, lane, sp_on)
             if const_expr(plan_free):
                 pf_prefix()
                 lds_barrier()
@@ -4183,7 +4255,11 @@ def compile_gemm2_8wave_sdma(
                                     t_ // n_blocks,
                                 )
                             else:
+                                in_q = fx.Int32(0) != fx.Int32(0)
                                 rt_ = t_ // n_blocks
+                            if const_expr(SPREAD):
+                                if sp_on & ~in_q:
+                                    rt_ = placed_tile(rt_)
                             v_ = l2_poll(L2_STATE, fx.Int32(l2_off_done(L2_BMX)) + rt_)
                             while v_ < fx.Int32(1):
                                 rocdl.s_sleep(1)

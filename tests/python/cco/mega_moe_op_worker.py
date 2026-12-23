@@ -71,6 +71,7 @@ from mori.ops.mega_moe import (
     preshuffle_shared_weights,
     preshuffle_weights,
 )
+from mori.ops.mega_moe import dispatch as dispatch_mod
 from mori.ops.mega_moe import op as op_mod
 from mori.tensor_utils import from_gpu_ptr
 
@@ -1045,6 +1046,46 @@ def case_merged(comm, model, world, rows):
     return res
 
 
+def case_spread(comm, model, world, rows):
+    """zipf routing: a rank with a hot expert runs its tiles from every source in turn. An even and an uneven call, and one
+    where only the ranks with the most tokens run the build that spreads: against the reference, and bit for bit the same
+    calls without it. Then the same with a return send buffer too small for every row.
+    """
+    rank, epr, checks, ok = model.rank, model.epr, [], True
+    uneven, steps = list(SPREAD[:world]), [4096 >> (r % 4) for r in range(world)]
+    for kw in ({}, {"send_slack": 0.25}):
+        with _make(comm, 4096, expert_weights=model.packed, comb_rows=rows, **kw) as op:
+            start = op._spread_from
+            for salt, ts, at in (
+                (1500, [4096] * world, start),
+                (1501, uneven, start),
+                (1502, steps, 4096),
+            ):
+                x, ids, wts = model.inputs(rank, ts[rank], salt, "zipf")
+                op._spread_from = at
+                out = op(x, wts, ids, max_tokens=4096).clone()
+                key = op._key(ts[rank], 4096)
+                op._spread_from = 1 << 30
+                plain = op(x, wts, ids, max_tokens=4096).clone()
+                spreads = key != op._key(ts[rank], 4096)
+                op._spread_from = start
+                r = _verify(op, model, out, ts, salt, "zipf", max_tokens=4096)
+                same = torch.equal(out.view(torch.int16), plain.view(torch.int16))
+                mine = [model.inputs(s, ts[s], salt, "zipf")[1] for s in range(world)]
+                mine = torch.cat([i[(i >= 0) & (i // epr == rank)] % epr for i in mine])
+                tiles = -(-torch.bincount(mine, minlength=epr) // 128)
+                hot = tiles >= dispatch_mod.HOT_TILES
+                hot &= tiles * epr >= 3 * tiles.sum()
+                n = [int(spreads), int(hot.sum()), op.stats()["p2p_rows"]]
+                n = torch.tensor(n)
+                dist.all_reduce(n)
+                n_spread, n_hot, past = n.tolist()
+                checks.append([ts[rank], same, n_spread, n_hot, past, *r[1:]])
+                ok &= r[0] and same and n_hot > 0 and (past > 0 or not kw)
+                ok &= n_spread == (ts.count(4096) if at == 4096 else world)
+    return {"ok": ok, "checks": checks}
+
+
 def _warm_keys(op):
     """The big path's keys of the calls ``op.warmup()`` makes; nothing is compiled or launched."""
     keys, run = set(), op_mod._run_compiled
@@ -1673,6 +1714,7 @@ def main():
             "mixed",
             "passes",
             "merged",
+            "spread",
             "keys",
             "shared",
             "shared2",
@@ -1798,6 +1840,10 @@ def main():
         if args.case == "merged":
             rows = args.comb_rows or "bf16"
             results.extend(case_merged(comm, model, world, rows).items())
+            return _report(results, rank, world)
+        if args.case == "spread":
+            rows = args.comb_rows or "bf16"
+            results.append(("spread", case_spread(comm, model, world, rows)))
             return _report(results, rank, world)
         fmt = args.shared_fmt or SH_NET_FMT.get(args.net)
         sh = SharedExpert(args.seed, fmt) if args.case == "shared" else None

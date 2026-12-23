@@ -109,8 +109,11 @@ workgroup 0 as the comm workgroup.
    later chunk's copies, or behind a 160 KB pad copy at the run's end (the
    run's last word). Exactly one 4-byte copy sits between two copies, never two
    in a row. The first 512 rows leave before GEMM1.
-3. Each receiver lays out the landed rows expert-major from the counts the
-   senders published. GEMM1 takes M tiles in the order their rows landed.
+3. Each receiver lays out the landed rows expert-major, an expert's rows by
+   source rank, from the counts the senders published. GEMM1 takes M tiles in
+   the order their rows landed. With skewed routing, a hot expert's tiles run
+   from every source in turn in both GEMMs, so its rows return over every link
+   at once.
 4. When a workgroup has no GEMM1 tiles left, it starts GEMM2 items. An item
    waits only for its own row tile. GEMM2 writes weighted rows to a send
    buffer, and workgroup 0 puts them back to the token owners as soon as

@@ -71,6 +71,7 @@ from .dispatch import (
     BAR_STRIDE,
     LIST_EXP,
     LIST_KIND,
+    NEED_CHUNKS,
     PHASES_VER,
     SCH_HEAD,
     SCH_LDONE,
@@ -261,6 +262,7 @@ def compile_gemm1_sdma(
     situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
     lay1: bool = False, khm: int = 0, epi_t0: int = 0, l2_g2bm: int = 256, early_wgs: int = 0,
     early_frac: int = 0, fold_rows: int = 0, mrg: tuple = (), xcd_tile: bool = False, front_hook: int = 0,
+    spread: int = 0,
 ):
     # fmt: on
     """Persistent GEMM1, one workgroup per CU, flat (m tile, n tile) work item per step.
@@ -329,6 +331,9 @@ def compile_gemm1_sdma(
 
     ``xcd_tile`` (with ``xcd_order`` and the early scheduler): the work items of an expert's only m-tile all go to one
     XCD's list (``scheduler_phase``'s ``by_tile``).
+
+    ``spread`` (with ``xcd_order`` and the early scheduler; 0 = off): the return's m-tiles a chunk; a hot expert's m-tiles
+    run one of each source in turn (``scheduler_phase``).
 
     ``xcd_steal`` (with ``xcd_order``): 1 = once the whole queue is published, the next lists in turn
     (y + 1, y + 2, ...: one round trip each), resolved after the next K loop, in front of that tile's
@@ -421,7 +426,7 @@ def compile_gemm1_sdma(
     # the scheduler's fast path, when its need table fits behind the tile table
     FAST_SCHED = bool(ready_first) and sched_lds_words(
         (gate_arena.max_routes + sort_block_m - 1) // sort_block_m, xcd_order,
-        need_words=gate_npes * gate_epr) * 4 <= lds_pool_bytes
+        need_words=gate_npes * gate_epr, spread=spread) * 4 <= lds_pool_bytes
     n_rounds = sort_block_m * (a_k_step_bytes // 16) // total_threads   # A k-step copy rounds
     if hoist_prologue:
         if not ready_first:
@@ -475,7 +480,7 @@ def compile_gemm1_sdma(
                     and not fx_bits & 256):
         raise ValueError("mrg: (J, send rows, pf words), with the fused prepare and its plan, not lay1 / solo")
     if gate_arena:
-        if lds_pool_bytes < layout_lds_words(gate_arena, bool(MRG)) * 4:
+        if lds_pool_bytes < layout_lds_words(gate_arena, bool(MRG), bool(spread)) * 4:
             raise ValueError("the LDS pool is too small to lend the layout its words")
     prepare_phase = None
     if fuse_prepare:
@@ -486,7 +491,7 @@ def compile_gemm1_sdma(
             trace=prep_trace, split=prep_split, unroll=prep_unroll, prep_block=total_threads,
             fused=True, no_plan=no_plan, solo=bool(fx_bits & 256), pub1=bool(fx_bits & 512),
             hoist=bool(fx_bits & 1024), lists=bool(fx_bits & 2048), lds_limit=lds_pool_bytes,
-            mrg_j=MRG[0] if MRG else 0,
+            mrg_j=MRG[0] if MRG else 0, in_order=bool(spread),
         )
         if pcfg.nblocks != num_cu or pcfg.PB != total_threads:
             raise ValueError("the prepare's grid must be the GEMM1's grid")
@@ -609,7 +614,7 @@ def compile_gemm1_sdma(
                       + (f"_ku{kunroll}" if kunroll != 1 else "")
                       + ("_xo1" if xcd_order else "")
                       + ("_xs2" if XS2 else "")
-                      + ("_xt" if xcd_tile else "")
+                      + ("_xt" if xcd_tile else "") + (f"_sd{int(spread)}" if spread else "")
                       + (f"_ew{G1_EARLY}" if G1_EARLY else "")
                       + (f"f{G1_FRAC}" if G1_FRAC else "")
                       + ("_fo1" if fin_off else "")
@@ -849,7 +854,7 @@ def compile_gemm1_sdma(
                                 fx.Int64(arg_win) + fx.Int64(gate_arena.off_need)
                                 + fx.Int64(tid * fx.Int32(gate_epr) + e_local) * fx.Int64(4),
                             )
-                        )
+                        ) & fx.Int32(NEED_CHUNKS)
                         comm_ops.spin_until_ge_i32_system(landed_addr(arg_win, tid, gate_arena), sig_base[tid] + need)
                 fx.barrier()
                 stamp(trace_buf, slot0 + fx.Int32(1))
@@ -1047,8 +1052,9 @@ def compile_gemm1_sdma(
                             fast=FAST_SCHED, fold=FOLD,
                             early=((fx.Int64(arg_lbar) + fx.Int64(LB_TOP), lb0 + fx.Int64(LB_NG), fx.Int64(arg_hist))
                                    if (FX_BITS & 64) and not LAY1_KEY else None),
-                            lay1=bool(LAY1_KEY), mrg=bool(MRG),
+                            lay1=bool(LAY1_KEY), mrg=MRG, tokens=p_tokens,
                             kinds=(SHORT, MID) if LIST_META else (), by_tile=bool(xcd_tile and FX_BITS & 64 and not LAY1_KEY),
+                            spread=int(spread),
                         )
                 ph(2)
             else:
@@ -1092,6 +1098,7 @@ def compile_gemm1_sdma(
                         signal_done=ready_first,
                         arg_ldone=fx.Int64(arg_sched) + fx.Int64(SCH_LDONE * 4),
                         device_arm=device_arm, ph=ph, fx_bits=FX_BITS, mrg=MRG, tokens=p_tokens,
+                        in_order=bool(spread),
                     )
                 stamp(trace_buf, fx.Int32(1))
                 ph(1)

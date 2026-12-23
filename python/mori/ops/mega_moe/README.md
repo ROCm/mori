@@ -371,30 +371,31 @@ follows another: a chunk whose last piece is a copy ends with a copy of the
 latest word. The packets of the first 512 rows are written while the workers
 quantise, so those rows leave as soon as they are in memory. (3) Each receiver
 builds its expert-major tables from the counts the senders published, with no
-host round trip. (4) GEMM1 runs M tiles in the order their rows landed and
-publishes each GEMM2 row tile. (5) A workgroup with no GEMM1 tile left takes
-GEMM2 items, each waiting only for its own row tile; workgroup 0 puts the
-weighted rows back to the token owners as soon as their tiles have stored, in
-SDMA packets that all have one size (4 FP8 or 2 BF16 rows), posted back to
-back with no signal between them (rows past the send buffer are stored by the
-CUs). With the shared expert on the big path, a workgroup with no GEMM2 item
-left takes the shared expert's tiles from per-XCD queues, its XCD's first. (6)
-After one grid barrier, the combine sums each token's rows (plus the shared
-row). With FP8 rows, and BF16 rows on the DeepSeek V4 and MiniMax M3 layouts,
-on most calls, it does not wait for the whole return: behind every 32 rows of
-a run the sender also puts, on each queue it uses, a 4-byte copy of how many
-of the run's rows have landed (all but the rows in each queue's last 160 KB of
-packets, with the call number's low bits on top) into the receiver's progress
-word, and each wave sums the tokens whose rows are all below their senders'
-words while the rest is still landing, until every completion packet is in.
-Each queue's completion packet follows repeats of the queue's last packet that
-make 160 KB or more, so once it is in, every row of that queue has landed and
-the tokens left are summed then;
-only a workgroup with a row the CUs stored (past the send buffer), a `-1` id
-or an inv entry not yet in waits for the senders' flags. A row merged into its
-token's final row never lands: the rank that merged it writes `INV_MERGED`
-into the token's slot at the owner. The other calls (with BF16 rows, all of
-Kimi K3 and of other shapes) wait for the flags and the completion packets.
+host round trip: an expert's rows are ordered by source rank, one source's
+mostly in the order they land. (4) GEMM1 runs M tiles in the order their rows
+landed and publishes each GEMM2 row tile. (5) A workgroup with no GEMM1 tile
+left takes GEMM2 items, each waiting only for its own row tile; workgroup 0
+puts the weighted rows back to the token owners as soon as their tiles have
+stored, in SDMA packets that all have one size (4 FP8 or 2 BF16 rows), posted
+back to back with no signal between them (rows past the send buffer are stored
+by the CUs). With the shared expert on the big path, a workgroup with no GEMM2
+item left takes the shared expert's tiles from per-XCD queues, its XCD's
+first. (6) After one grid barrier, the combine sums each token's rows (plus
+the shared row). With FP8 rows, and BF16 rows on the DeepSeek V4 and MiniMax
+M3 layouts, on most calls, it does not wait for the whole return: behind every
+32 rows of a run the sender also puts, on each queue it uses, a 4-byte copy of
+how many of the run's rows have landed (all but the rows in each queue's last
+160 KB of packets, with the call number's low bits on top) into the receiver's
+progress word, and each wave sums the tokens whose rows are all below their
+senders' words while the rest is still landing, until every completion packet
+is in. Each queue's completion packet follows repeats of the queue's last
+packet that make 160 KB or more, so once it is in, every row of that queue has
+landed and the tokens left are summed then; only a workgroup with a row the
+CUs stored (past the send buffer), a `-1` id or an inv entry not yet in waits
+for the senders' flags. A row merged into its token's final row never lands:
+the rank that merged it writes `INV_MERGED` into the token's slot at the
+owner. The other calls (with BF16 rows, all of Kimi K3 and of other shapes)
+wait for the flags and the completion packets.
 
 Tile sizes, GEMM2 items, the layout and the combine are chosen per call from
 this rank's token count and `max_tokens`; each choice is a separate build, and
@@ -427,6 +428,18 @@ Why these choices (measured on MI355X):
   route lists and the first packets written ahead, this took 1.3-2.5% off the
   calls of 513 to 2048 tokens on all six layouts. There a call with every row
   already in place is no faster: HBM (the weights) sets the pace.
+- With skewed routing one expert can hold 40% of its rank's rows. An expert's
+  rows are ordered by source rank, so its GEMM2 items would finish all rows
+  for rank 0, then all for rank 1: the return used one link at a time, and the
+  ranks started their next call up to 0.8 ms apart (T 16384). GEMM1 also
+  waited for all of the expert's rows. So from 1024 tokens on, on layouts of
+  at most 64 experts a rank, a hot expert (at least 8 tiles, and three times
+  an average one's) runs its tiles from every source in turn, a peer's rows
+  leave once the return chunks that hold them are done, and a tile of one
+  source starts when the dispatch chunks with its rows have landed. Each rank
+  decides this on the GPU. Mean of 24 zipf routings at T 4096-16384, FP8 rows,
+  8 ranks: +11% to +17% (V4.1 Flash), +7% to +9% (V4 Pro), +14% to +19%
+  (MiniMax M3).
 - A light rank that ran the build of its own few tokens held back the whole
   call: with the rule above, calls with uneven token counts and FP8 rows take
   13-27% less time.
@@ -673,7 +686,8 @@ Ranks with different token counts: on 8 ranks 700 / 600 / 520 / 640 / 700 /
 | Kimi K3 EP8 | +8% / +8% / +1% | +19% / +31% / +23% |
 
 Skewed routing (`--routing zipf`: the busiest rank gets about twice the rows
-of an average one):
+of an average one). V4.1 Flash, V4 Pro and MiniMax M3 on 8 ranks: means of 24
+routings.
 
 FP8 rows:
 

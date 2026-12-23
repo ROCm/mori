@@ -227,6 +227,19 @@ def test_merged_rows_of_uneven_calls_and_repeated_ids(net):
         assert not bad, (key, bad)
 
 
+@requires_world
+@pytest.mark.parametrize(
+    "rows", ["fp8", pytest.param("bf16", marks=pytest.mark.ci_full)]
+)
+def test_a_hot_expert_spreads_its_tiles_over_the_sources(rows):
+    """MiniMax M3 on 8 ranks with zipf routing, both ``comb_rows``: even and uneven calls, one that only some ranks spread,
+    and all of them with rows past the return send buffer: against the reference, and bit for bit the calls without the
+    spreading (``case_spread``)."""
+    recs = _run_cases("--case", "spread", "--net", "m3", "--comb-rows", rows)
+    bad = [(i, r["checks"]) for i, r in enumerate(recs["spread"]) if not r["ok"]]
+    assert not bad, bad
+
+
 @pytest.mark.ci_full
 @requires_world
 def test_swigluoai_activation():

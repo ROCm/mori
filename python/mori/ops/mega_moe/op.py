@@ -411,7 +411,7 @@ _RULE_G2_SPANS = {
     (True, True): ((0, 1 << 15),),
     (False, True): ((0, 1024), (2048, 4096)),
     (True, False): ((0, 8192),),
-    (False, False): ((0, 8192),),
+    (False, False): ((0, 1 << 15),),
 }
 #: the rule bits by (bf16 rows, ranks, experts a rank, hidden, inter, topk); 0 elsewhere
 _RULE_DEFAULT: dict[tuple, int] = {
@@ -427,6 +427,10 @@ _RULE_DEFAULT: dict[tuple, int] = {
         ((8, 112, 3584, 3072, 16), 3),  # Kimi K3 EP8
     )
 }
+
+
+#: calls of at least these many tokens spread a hot expert's tiles over the source ranks (at most 64 experts a rank, 128-row tiles)
+_SPREAD_FROM = 1024
 
 
 #: GEMM2's ``tail`` in calls of these tokens (inclusive) with 128 x 512 items, by (bf16 rows, ranks, experts a rank,
@@ -759,6 +763,7 @@ class MegaMoeOp:
         # LDS token lists and sorted 16-byte route staging (not with 256; off where the lists do not fit the GEMM1 LDS
         # pool), 4096 = the layout's flag poll and acquire by wave 0 (one barrier), no acquire at its count rendezvous
         self._fx = _FX
+        self._spread_from = _SPREAD_FROM
         self._nt, self._nt_t = _NT, _NT_TOKENS
         (self._g1_tn, self._g1_tn_t), (self._g1_sh, self._g1_sh_t) = _G1_TN, _G1_SH
         # the last K workgroups run no GEMM1 tile and start GEMM2 at once (lever 2 waits for each row tile), so the
@@ -1217,7 +1222,8 @@ class MegaMoeOp:
         ``pad_skip``, ``no_plan``, ``eager``, ``solo``, ``lay1``, ``cact``, the g1small choices, the
         GEMM2 item, the early workgroups, the sixteenths of GEMM1 they run first, the return over both engines, the
         loads-first combine, GEMM1 tiles published at once with ``epi_t0``, GEMM1 fold tiles, an m-tile's work items on
-        one XCD, the rows GEMM1's tail tiles run, GEMM2's ``tail``, merged return rows' J).
+        one XCD, the rows GEMM1's tail tiles run, a hot expert's tiles from every source in turn, GEMM2's ``tail``, merged
+        return rows' J).
         A rank with less than 3/4 of the call's largest token count takes the build of that
         many: its experts get rows from every rank. A merging call takes the build of at least the threshold's tokens,
         without ``tail``."""
@@ -1245,6 +1251,7 @@ class MegaMoeOp:
             and any(a <= tokens <= b for a, b in self._fold),
             not eager and tokens <= self._xt_to,
             next((s[2:] for s in self._tails if s[0] <= tokens <= s[1] and self._sort_block_m(tokens) == 128), ()),
+            tokens >= self._spread_from and self.epr <= 64 and self._sort_block_m(tokens) == self._g2_for(tokens)[0] == 128,
             self._g2_for(tokens)[3] == 3 and self._g2_tail[0] <= tokens <= self._g2_tail[1],
         )
 
@@ -1318,14 +1325,15 @@ class MegaMoeOp:
             self.sh2_state.zero_()
 
     def _build(self, key: tuple, x, ids, wts, w, ph2=None) -> _Build:
-        sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, tails, tail, mg = key
+        (sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, tails, spread,
+         tail, mg) = key
         g2bm, g2bn, g2lr, g2hk = g2
         if g2 != _G2_DEFAULT and (g2bm == sbm or g2hk):
             # a row tile of one sort tile has no padding half to skip; with half_k the half item skips it
             pad_skip = False
         # the shared weights' format: its own phase
         fp4 = self._sh_big and _sh_fp4(w)
-        key = (sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, tails, tail, mg, fp4, ph2)
+        key = (sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, tails, spread, tail, mg, fp4, ph2)
         b = self._builds.get(key)
         if b is not None:
             return b
@@ -1360,6 +1368,8 @@ class MegaMoeOp:
                          share, t_all * self.topk, round(64 * (1 - (1 - 1 / self.world_size) ** self.topk)))
         if ph2 is not None and ph2[1]:
             kw["front_hook"] = 1  # the phase's front units (shared_bf16.make_phase)
+        if spread:
+            kw["spread"] = _RET_CHUNK
         info1, _ = self._gemm1_args(x, ids, wts, w, kw)
         comb = self._combine_act if cact else (self._combine_ldf if ldc else self._combine)
         cb = self._comb_lds[id(comb)]  # the early combine's LDS: it alone reads the progress words
@@ -1376,6 +1386,7 @@ class MegaMoeOp:
             **(dict(tail=True) if tail else {}),
             **(dict(b16_rows=True) if self._b16 else {}),
             **(dict(mrg=(mg, self.prep.pf_defb, self.prep.pf_link), mrg_pro=bool(self._mg[4:] and self._mg[4])) if mg else {}),
+            **(dict(spread=self.prep.spread_at(bool(early))) if spread else {}),
         )
         info2 = _gemm2.BUILT[id(g2k)]
         launch = _fused.compile_fused(
@@ -1392,7 +1403,7 @@ class MegaMoeOp:
             + ("_situ" + "_".join(str(round(b * 1000)) for b in self.situ_betas) if self.situ_betas else "")
             + ("_cb16" if self._b16 else "")
             + ("_r2" if dual else "") + ("_cl" if ldc else "") + (f"_mg{mg}s{self.layout.send_rows}" if mg else "")
-            + (f"q{share}a{t_all}" if mg and share else "")
+            + (f"q{share}a{t_all}" if mg and share else "") + ("_sd" if spread else "")
             + self._disp_tag + (f"_ce{_RET_PROG}" if cb else ""),
             shared=self._phase(fp4) if ph2 is None else self._phase2(ph2), comb_lds=cb,
         )
