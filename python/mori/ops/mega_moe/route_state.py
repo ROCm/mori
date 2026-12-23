@@ -145,7 +145,7 @@ def _ensure_flydsl_globals():
     global fx, comm_ops, ptr_buf_tensor, const_expr
     if fx is None:
         import flydsl.expr as _fx
-        from flydsl.compiler.kernel_function import const_expr as _ce
+        from flydsl.expr import const_expr as _ce
 
         from ._vendor import comm_ops as _comm_ops
         from ._vendor.tensor_shim import ptr_buf_tensor as _pbt
