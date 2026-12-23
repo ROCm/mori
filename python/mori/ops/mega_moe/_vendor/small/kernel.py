@@ -1668,7 +1668,7 @@ def compile_mega_moe_stage1(
     if PROD_PTR:
         assert isinstance(prod_ptr, tuple) and len(prod_ptr) in (6, 8), (
             "prod_ptr: (rows, scales, wts, srcmap, running, done[, headers, arrival words])")
-        assert fuse_npes <= len(PEER_BASE_SLOTS) and tok_counters and not local_counts and not sh_prod_xcd
+        assert fuse_npes <= len(PEER_BASE_SLOTS) and tok_counters and not local_counts
         peer_off = dict(zip(("rx", "sc", "wts", "sm", "running", "source_done"), (int(v) for v in prod_ptr)))
     # arrive: see _HDR_COUNT_BITS. Bit 1: the producers write the count headers and arrival words (every bucket of a
     # runtime); bit 2 (rank-local): the plan reads the headers and a GEMM1 unit waits for its own rows.

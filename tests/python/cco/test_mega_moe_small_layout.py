@@ -836,22 +836,20 @@ def _shared_bucket(cap, b, layout):
     # shared_kwargs' rows without its tiles (shared_expert.py needs FlyDSL)
     kw.update(C.SH_CAP_KWARGS.get(layout, {}).get(cap, {}).get(b, {}), tok_done=False)
     kw.update(C.SH_KWARGS.get(layout, {}).get(b, {}))
-    return C.fit_shared(kw)
+    return kw
 
 
 @pytest.mark.parametrize("layout", LAYOUTS[:-1])
 @pytest.mark.parametrize("cap", [256, 512])
 def test_shared_rows(cap, layout):
-    # every shared bucket can take the shared units: none of the keys the kernel refuses next to them, no producers
-    # on whole XCDs with the peer-pointer protocol, one protocol; the routed rows' keys exist for the routed-only
-    # variant
+    # every shared bucket can take the shared units: none of the keys the kernel refuses next to them, one protocol;
+    # the routed rows' keys exist for the routed-only variant
     proto = set()
     for b in C.buckets(cap, layout, shared=True):
         kw = _shared_bucket(cap, b, layout)
         assert not any(
             kw.get(k) for k in ("front_split", "w2s_touch", "g1_hand", "g_deal")
         ), (b, kw)
-        assert not (kw.get("sh_prod_xcd") and kw.get("prod_ptr")), (b, kw)
         assert not kw["tok_done"], (b, kw)
         proto.add(C.protocol(kw))
     assert len(proto) == 1, proto
@@ -861,23 +859,34 @@ def test_shared_rows(cap, layout):
     assert {k for row in own.values() for k in row} <= set(C.SH_ROUTED_KEYS)
 
 
+@pytest.mark.parametrize("cap", [256, 512])
+def test_shared_tall_rows(cap):
+    # MXFP8 weights, unsplit K: the 128-row tile with its rings, the same protocol; producers on whole XCDs take no
+    # claims by shard or by the free CTA's index and send no rows early
+    for lay, rows in C.SH_TALL_ROWS.items():
+        assert set(rows) <= set(C.buckets(512, lay, shared=True))
+        for b in set(rows) & set(C.buckets(cap, lay, shared=True)):
+            row = _shared_bucket(cap, b, lay)
+            kw = {**row, **rows[b]}
+            assert kw["v41_shared_tile"][0] == 128
+            assert kw["v41_sh_ring"] == C._SH_RING_128 and kw["grid_mult"] == 2
+            assert C.protocol(kw) == C.protocol(row)
+            if kw.get("sh_prod_xcd"):
+                assert kw["num_dispatch_cu"] % 32 == 0, (b, kw)
+                assert not (kw["sh_shard"] or kw["sh_xq_fix"]), (b, kw)
+                assert not int(kw.get("prod_early", 0)) & 1, (b, kw)
+
+
 def test_dsv4_shared_cap_rows():
-    # per-capacity shared rows: producers on whole XCDs, 128-row tiles with aiter's rings, keys the routed-only
-    # variant drops; M3 keeps one turn of producer-free CTAs
+    # per-capacity shared rows: 128-row tiles with aiter's rings, keys the routed-only variant drops; M3 keeps one
+    # turn of producer-free CTAs
     assert all(C.SH_FREE.get(lay, 1) == 1 for lay in M3_LAYOUTS)
-    assert C.SH_CAP_KWARGS[V41F8][512][512]["sh_prod_xcd"]
-    # with mori's peer-pointer protocol (prod_ptr) the producers stay on every XCD
-    assert not _shared_bucket(512, 512, V41F8).get("sh_prod_xcd")
     for lay, by_cap in C.SH_CAP_KWARGS.items():
         for cap, rows in by_cap.items():
             for b, kw in rows.items():
                 assert set(kw) - {"num_dispatch_cu", "pg_touch"} <= set(
                     C.SH_ONLY_KWARGS
                 ), (lay, b)
-                if kw.get("sh_prod_xcd"):
-                    assert kw["num_dispatch_cu"] % 32 == 0, (lay, b)
-                    assert 0 < kw["num_dispatch_cu"] // 32 < 8, (lay, b)
-                    assert C._row(cap, b, lay)["grid_mult"] == 2, (lay, b)
                 if kw.get("v41_shared_tile", (0,))[0] == 128:
                     assert kw["v41_sh_ring"] == C._SH_RING_128, (lay, b)
     # the routed + dense token ranges: shared-expert layouts, inside every capacity
@@ -888,11 +897,12 @@ def test_dsv4_shared_cap_rows():
 
 
 def test_shared_extra_buckets():
-    # a shared-only extra bucket runs its source's shared build: row, shared rows, front rows
+    # a shared-only extra bucket runs its source's shared row (when GEMM2 starts is its own) and front rows
     for lay, by_cap in C.SH_EXTRA_BUCKETS.items():
         fr = C.front_rows(lay, True)
         for cap, extra in by_cap.items():
             for b, src in extra.items():
                 assert b not in C.buckets(cap, lay) and b in C.buckets(cap, lay, True)
-                assert _shared_bucket(cap, b, lay) == _shared_bucket(cap, src, lay)
+                row, own = _shared_bucket(cap, src, lay), _shared_bucket(cap, b, lay)
+                assert {**own, "g2_early": 0} == {**row, "g2_early": 0}
                 assert fr.get(b) == fr.get(src)

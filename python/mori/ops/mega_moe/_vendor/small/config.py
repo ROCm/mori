@@ -5441,7 +5441,14 @@ SH_AITER_KEYS = {
 #: the routed-only variant of a shared bucket takes these keys from the bucket's routed row (rank-local; the shared
 #: mode changes them for its units only), so a dense-rule rank runs the routed row's kernel, with its plan records
 #: past the shared sync words (``sh_rec``) under ``plan_fast & 1``
-SH_ROUTED_KEYS = ("tok_done", "pg_touch", "w2s_touch", "num_dispatch_cu", "prod_early")
+SH_ROUTED_KEYS = (
+    "tok_done",
+    "pg_touch",
+    "w2s_touch",
+    "num_dispatch_cu",
+    "prod_early",
+    "g2_early",
+)
 #: and these values of them, {layout: {cap: {bucket: kwargs}}}, where the routed row's own rest on its other
 #: ARRIVE_ROWS keys
 SH_ROUTED_ROWS = {
@@ -5468,7 +5475,7 @@ SH_ROUTED_ROWS = {
     },
 }
 SH_ROUTED_ROWS[LAYOUT_V41F8][256][256] = dict(w2s_touch=3)
-#: shared-expert mode adds these compile kwargs to a bucket's row. An M3 call has 48 shared GEMM1 units per 64 rows;
+#: shared-expert mode adds these compile kwargs to a bucket's row. An M3 call has 48 shared GEMM1 units a shared m-tile;
 #: the 2 x (255 - producers) CTAs on producer-free CUs take them when they fit.
 #: - pg_touch=16: in the plan wait the first 48 claimers of each XCD (pg_touch bits 12-17 set fewer; 0 = 48) load one
 #:   dword of every 128 B line of the XCD's eighth of the shared gate_up and its scales; 17 also touches one dword a
@@ -5481,7 +5488,8 @@ SH_ROUTED_ROWS[LAYOUT_V41F8][256][256] = dict(w2s_touch=3)
 #: - arrive 3: the routed GEMM1 units wait for their own rows (ARRIVE_ROWS); 1 where that does not pay: the producers'
 #:   part, which every bucket of a runtime needs;
 #: - sh_shard, sh_xq_fix: the shared GEMM1 claims through 8 heads, x's rows by the free CTA's index;
-#: - M3 EP4's bucket 384: bucket 256's row with 128-column GEMM2 units.
+#: - M3 EP4's bucket 384: bucket 256's row with 128-column GEMM2 units;
+#: - V4 Pro EP4's bucket 512: every second CTA of an XCD leaves GEMM1 for GEMM2 early, as aiter's.
 _SH_ARRIVE = {"arrive": 3, "sh_shard": True, "sh_xq_fix": True}
 _SH_GCF = {**_SH_ARRIVE, "g1_cache_follow": True}
 _SH_EP4_256 = {
@@ -5584,12 +5592,13 @@ SH_KWARGS = {
             for b in (256, 512)
         },
     },
+    LAYOUT_V4P4: {512: {"g2_early": (2, 8)}, 385: {"g2_early": (0, 0)}},
 }
 
 # every capacity's bucket rows stay valid in shared-expert mode (prod_early bit 4 needs a producer a token: EP8 cap
 # 256's bucket 128 serves T 96-191, cap 512's T 96-151)
 for _lay, _sh in SH_KWARGS.items():
-    _bs = {b for c in caps(_lay) for b in buckets(c, _lay)}
+    _bs = {b for c in caps(_lay) for s in (False, True) for b in buckets(c, _lay, s)}
     assert set(_sh) <= _bs, f"SH_KWARGS {_lay}: buckets {set(_sh) - _bs}"
     for _cap in caps(_lay):
         for _b in buckets(_cap, _lay):
@@ -5612,18 +5621,35 @@ SH_ONLY_KWARGS = (
     "sh_prod_xcd",
     "sh_xq_fix",
 )
-#: aiter's rings of a 128-row shared tile
-_SH_RING_128 = (1, 3, 2, 4)
+#: aiter's 128-row shared tile and its rings
+_SH_TILE_128, _SH_RING_128 = (128, 64, 128), (1, 3, 2, 4)
+_SH_TALL = {"v41_shared_tile": _SH_TILE_128, "v41_sh_ring": _SH_RING_128}
+#: M3's shared rows for MXFP8 weights and a shared GEMM1 of unsplit K, on top of SH_KWARGS: the 128-row tile reads the
+#: weights half as often as 64-row ones, worth it from about two tiles (not for MXFP4 weights, half the bytes). EP4's
+#: bucket 384 also puts the producers on three whole XCDs: the shared GEMM1 units have the other XCDs to themselves.
+SH_TALL_ROWS = {
+    LAYOUT: {256: _SH_TALL, 512: _SH_TALL},
+    LAYOUT_EP4: {
+        256: _SH_TALL,
+        384: {
+            **_SH_TALL,
+            "num_dispatch_cu": 96,
+            "sh_prod_xcd": True,
+            "sh_shard": False,
+            "sh_xq_fix": False,
+            "pg_touch": 0,
+        },
+        512: _SH_TALL,
+    },
+}
 
 
 def _aiter_shared(row: dict) -> dict:
-    """aiter's shared-mode keys (SH_AITER_ROWS) as compile kwargs."""
+    """aiter's shared-mode keys (SH_AITER_ROWS) as compile kwargs, the producers on every XCD."""
     kw = {"num_dispatch_cu": int(row["shared_dispatch_cu"])}
-    if row.get("shared_dispatch_xcd"):
-        kw["sh_prod_xcd"] = True
     if row.get("shared_tile"):
         kw["v41_shared_tile"] = tuple(row["shared_tile"])
-        if row["shared_tile"][0] == 128:
+        if kw["v41_shared_tile"] == _SH_TILE_128:
             kw["v41_sh_ring"] = _SH_RING_128
     return kw
 
@@ -5696,14 +5722,6 @@ SH_DENSE_TOKENS = {
     LAYOUT_V41F4: ((1, 2),),
     LAYOUT_V4P4: ((1, 1), (6, 8)),
 }
-
-
-def fit_shared(kw: dict) -> dict:
-    """A shared variant's kwargs fitted to its runtime's protocol: no ``sh_prod_xcd`` (producers on whole XCDs) where
-    the protocol takes ``prod_ptr``, which the kernel refuses with it."""
-    if kw.get("prod_ptr") and kw.get("sh_prod_xcd"):
-        kw = {k: v for k, v in kw.items() if k != "sh_prod_xcd"}
-    return kw
 
 
 def shared_kwargs(

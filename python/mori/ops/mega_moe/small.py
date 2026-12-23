@@ -482,8 +482,6 @@ class SmallPath:
             kw.update(ov)
             # a knob set for the routed instance does not reach a shared one's refused keys
             _drop({(bb, k) for bb, k in sh_drop if k in cfg.SH_REFUSED_KEYS})
-            if self.shared:
-                kw = cfg.fit_shared(kw)
             kw.update(extra)
             if getattr(op, "comb_rows", "fp8") == "bf16":
                 # comb_rows="bf16": no rank returns fp8 rows
@@ -702,9 +700,11 @@ class SmallPath:
                         cap=self.cap,
                     )
                 )
-                kw = cfg.fit_shared(kw)
                 if fp4:
                     kw["sh_fp4"] = True
+                elif ksplit == 1:
+                    tall = cfg.SH_TALL_ROWS.get(tuple(self._cfg_layout), {})
+                    kw.update(tall.get(bucket, {}))
             if side:
                 kw["side"], kw["side_take"] = self._side[bucket]
             f = self._launchers[key] = self.kmod.compile_mega_moe_stage1(
