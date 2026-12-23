@@ -298,7 +298,8 @@ shape runs on the big path only:
   `shared_inter=6144, shared_hidden=7168` takes `shared_x=` (bf16
   `[T, 7168]`) and returns `(routed, shared)`. The launch computes it at the
   token counts where that is faster (1-8, 12-16, 24-32, 48-64 and 384-3072 a
-  rank); elsewhere the op runs it as two launches before the routed one. EP8
+  rank, and passes of 3456-3840); elsewhere the op runs it before the routed
+  launch, as one launch on the big path and two on the small one. EP8
   only: at EP4 a rank would own 224 experts (`ValueError`).
 - A call above one pass runs as `n = ceil(max_tokens / pass)` passes of
   `ceil(max_tokens / n)` rows (`m_max` without `max_tokens`).

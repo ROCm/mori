@@ -35,7 +35,7 @@ aiter's license notice and its source.
 | DeepSeek V4.1 Flash | 4 | 384 (96) | 5120, 2304, 6 | `silu`, limit 10 | yes | yes (FP8, 32x32 block scales), prefill too | 8192 (32768 with `comb_rows="fp8"`) |
 | DeepSeek V4 Pro | 8 | 384 (48) | 7168, 3072, 6 | `silu`, limit 10 | yes | yes (FP8, 128x128 block scales), prefill too | 8192 |
 | DeepSeek V4 Pro | 4 | 384 (96) | 7168, 3072, 6 | `silu`, limit 10 | yes | yes (FP8, 128x128 block scales), prefill too | 8192 (16384 with `comb_rows="fp8"`) |
-| Kimi K3 (routed experts) | 8 | 896 (112) | 3584 (latent), 3072, 16 | `situv2`, betas 4 and 25 | yes | a second output (BF16), in the launch: small path (token counts below), big path up to 3072 tokens a pass | 4096 |
+| Kimi K3 (routed experts) | 8 | 896 (112) | 3584 (latent), 3072, 16 | `situv2`, betas 4 and 25 | yes | a second output (BF16), in the launch: small path (token counts below), big path up to 3072 and at 3456-3840 tokens a pass | 4096 |
 
 - Prefill: every layout above computes the shared expert in the big-path
   launch too (`shared_inter=`; Kimi K3 as a second output, passes of up to
@@ -51,13 +51,14 @@ aiter's license notice and its source.
   and is added after the up-projection: with `shared_inter=6144,
   shared_hidden=7168` (BF16 weights as in the checkpoint) a call takes
   `shared_x=` and returns `(routed, shared)`. On the big path a pass of up to
-  3072 tokens a rank computes it in the op's kernel (workgroups take its GEMM1
-  units before their first routed tile and its GEMM2 units between and after
-  their routed GEMM phases). On the small path the launch computes it too
-  (GEMM1 units before the plan wait or after the routed GEMM1, GEMM2 units
-  after the combine) for the token counts where that is faster: 1-8,
-  12-16, 24-32, 48-64 and from 384. The others and a larger pass run it as two
-  launches before the routed one. `shared_dense=` would add it too early. EP8
+  3072 or of 3456-3840 tokens a rank computes it in the op's kernel
+  (workgroups take its GEMM1 units before their first routed tile and its
+  GEMM2 units between and after their routed GEMM phases). On the small path
+  the launch computes it too (GEMM1 units before the plan wait or after the
+  routed GEMM1, GEMM2 units after the combine) for the token counts where
+  that is faster: 1-8, 12-16, 24-32, 48-64 and from 384. The others run it as two launches before
+  the routed one, another big-path pass as one (GEMM2 units behind their row
+  block's GEMM1). `shared_dense=` would add it too early. EP8
   only: at EP4 a rank would own 224 experts (`ValueError`).
 - **Other shapes** (another model, or EPLB / redundant experts that change the
   experts per rank): every call takes the big path, decode included. The small

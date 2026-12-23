@@ -343,10 +343,11 @@ _SH_DENSE_FROM = {
 }
 #: shared experts on the full hidden states: (shared_hidden, shared_inter) by (ranks, experts a rank, hidden, inter, topk)
 _SH2: dict[tuple, tuple] = {(8, 112, 3584, 3072, 16): (7168, 6144)}  # Kimi K3 EP8
-#: ``shared_hidden``, big path: a pass of up to this many tokens a rank (its max_tokens) computes the shared expert in its
-#: own kernel (``shared_bf16.make_phase``), a larger one in launches of their own before it; and the phase's tile by
-#: the pass's max_tokens
-_SH2_FUSE_TO = 3072
+#: ``shared_hidden``, big path: a pass whose max_tokens is in these ranges computes the shared expert in its own kernel
+#: (``shared_bf16.make_phase``); another runs both shared GEMMs in one launch of their own before it (the phase on every
+#: workgroup, GEMM2 units behind their row block's GEMM1) with this tile pair; and the kernel phase's tile by max_tokens
+_SH2_FUSE = ((0, 3072), (3456, 3840))
+_SH2_ONE_TILES = ((256, 256), (256, 256))
 _SH2_TILES = ((512, ((256, 256), (128, 128))), (1 << 30, ((256, 256), (256, 256))))
 #: the phase's front budget by the pass's max_tokens: GEMM1 units an XCD that the first workers to reach their first
 #: routed tile take before it
@@ -896,7 +897,7 @@ class MegaMoeOp:
                 hidden=self.shared_hidden, inter=int(shared_inter), rows=self.max_tok, m_max=m_max, device=self.device
             )
             # the big path's phase in the op's kernel: its counters (zero between calls), per-workgroup call words
-            self._sh2_fuse_to, self._sh2_front, self._sh2_middle, self._ph2 = _SH2_FUSE_TO, _SH2_FRONT, _SH2_MIDDLE, {}
+            self._sh2_fuse, self._sh2_front, self._sh2_middle, self._ph2 = _SH2_FUSE, _SH2_FRONT, _SH2_MIDDLE, {}
             self.sh2_state = torch.zeros(_bf16.phase_words(self.max_tok, 128), dtype=torch.int32, device=self.device)
             self.sh2_ctx = torch.zeros(self.num_cu * _bf16.PH_CTX_W, dtype=torch.int64, device=self.device)
         self._weights = None if expert_weights is None else self._bind(expert_weights)
@@ -1287,7 +1288,7 @@ class MegaMoeOp:
     def _ph2_tile(self, hint: int):
         """``shared_hidden``, big path: the phase's tile for a pass of ``hint`` tokens a rank, or None (launches of their
         own)."""
-        if self._sh2 is None or hint > self._sh2_fuse_to:
+        if self._sh2 is None or not any(a <= hint <= b for a, b in self._sh2_fuse):
             return None
         return next(t for top, t in _SH2_TILES if hint <= top), 1
 
@@ -1301,6 +1302,20 @@ class MegaMoeOp:
                 tile2=_bf16.QuadTile(*ph2[0][1]), front=ph2[1],
             )
         return self._ph2[ph2]
+
+    def _sh2_one(self, sx, so, w, tokens: int) -> None:
+        """``shared_hidden``: a pass's shared rows in one launch of their own on the current stream; the phase's counters
+        are zeroed after it (the op's kernel expects them zero)."""
+        ph2 = (_SH2_ONE_TILES, 0)
+        L = self._sh2._built.get(("one", ph2))
+        if L is None:
+            L = self._sh2._built["one", ph2] = _bf16.build_phase_launch(self._phase2(ph2), self.num_cu)
+        if tokens:
+            _run_compiled(
+                L, fx.Int64(sx.data_ptr() | tokens << 48), fx.Int64(so.data_ptr()), fx.Int64(w.shared.w1.data_ptr()),
+                fx.Int64(w.shared.w2.data_ptr()), fx.Stream(torch.cuda.current_stream().cuda_stream),
+            )
+            self.sh2_state.zero_()
 
     def _build(self, key: tuple, x, ids, wts, w, ph2=None) -> _Build:
         sbm, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early, efrac, dual, ldc, pub, fold, xt, tails, tail, mg = key
@@ -1490,15 +1505,18 @@ class MegaMoeOp:
             finally:
                 self._sh_off, self._loose = None, False
             return self._result(self._add_dense(out_view, x, add, st), s2)
-        # shared_hidden: the small path's launch computes the rows where it hides them, the big path's kernel up to
-        # _sh2_fuse_to; else launches of their own first
+        # shared_hidden: the small path's launch computes the rows where it hides them, the big path's kernel in
+        # _sh2_fuse; else one launch (big path) or two (small path) of their own first
         ph2 = self._ph2_tile(hint) if s2 is not None and big else None
         side = None
         if s2 is not None and not big and self._small.has_side(tokens):
             side = s2[0], w.shared.w1, self._sh2.q, w.shared.w2, s2[1]
         if s2 is not None and ph2 is None and side is None:
             with torch.cuda.stream(st):
-                self._sh2.rows(*s2, w.shared, tokens).run(32)
+                if big:
+                    self._sh2_one(*s2, w, tokens)
+                else:
+                    self._sh2.rows(*s2, w.shared, tokens).run(32)
         if not big:
             # shared-expert op: a rank whose rows run routed-only (dense_rows) adds shared_dense
             ro = shared_dense is not None and self._small.dense_rows(tokens, _sh_fp4(w))
@@ -1631,6 +1649,8 @@ class MegaMoeOp:
             self(x, wts, ids, expert_weights=w, max_tokens=h, shared_dense=torch.zeros_like)
         if self._sh2 is not None:
             self._sh2.warmup(self.max_tok, w.shared)
+            z = torch.zeros((1, self.shared_hidden), dtype=torch.bfloat16, device=self.device)
+            self._sh2_one(z, torch.empty_like(z), w, 1)  # the one-launch build (a zero row)
         torch.cuda.synchronize(self.device)
 
     def _zero2(self, tokens: int) -> dict:
@@ -1656,7 +1676,7 @@ class MegaMoeOp:
             bps = {a for a, *_ in self._g1_spans} | {b + 1 for _, b, *_ in self._g1_spans} | {self._g1_early_min}
             bps |= {mg, MRG_TOK_MAX + 1} if mg else set()
             if self._sh2 is not None:  # the phase's tile and fuse limits
-                bps |= {t + 1 for t, _ in _SH2_TILES if t < top} | {self._sh2_fuse_to + 1}
+                bps |= {t + 1 for t, _ in _SH2_TILES if t < top} | {v for a, b in self._sh2_fuse for v in (a, b + 1)}
             for tokens in range(1, top + 1):
                 s = max(tokens, lo)
                 for mt in sorted({e for e in bps | {tokens + 1} if s < e <= top} | ({s} if s <= top else set())):

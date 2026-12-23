@@ -1055,6 +1055,43 @@ class Rows:
         self.done = max(self.done, upto)
 
 
+def build_phase_launch(phase, num_cu: int):
+    """``phase`` (``make_phase``, no front) as a launch of its own on every workgroup: ``launch(x | rows << 48, out, w1,
+    w2, stream)``, GEMM1 then GEMM2 units by ticket. Its counters must be zero at the start; the caller zeroes them
+    after it."""
+    KEY = str(phase.key)
+
+    @flyc.kernel(
+        name=f"mega_moe_bf16_one_c{num_cu}_{phase.ver}", known_block_size=[512, 1, 1]
+    )
+    def k(x_rows: fx.Int64, out: fx.Int64, w1: fx.Int64, w2: fx.Int64):
+        _ = KEY
+        tid, bid = fx.thread_idx.x, fx.block_idx.x
+        lds = fx.SharedAllocator().allocate(phase.storage).peek()
+        if tid == fx.Int32(0):
+            phase.enter(bid, x_rows, out, w1, fx.Int64(0), w2, fx.Int64(0))
+            rocdl.s_waitcnt(vmcnt=0)
+        fx.barrier()
+        phase.run(lds, bid)
+
+    @flyc.jit
+    def launch(
+        x_rows: fx.Int64, out: fx.Int64, w1: fx.Int64, w2: fx.Int64, stream: fx.Stream
+    ):
+        k(
+            x_rows,
+            out,
+            w1,
+            w2,
+            value_attrs={
+                "rocdl.waves_per_eu": 1,
+                "rocdl.flat_work_group_size": "512,512",
+            },
+        ).launch(grid=(num_cu, 1, 1), block=(512, 1, 1), stream=stream)
+
+    return set_slp_vectorize_once_used(launch, False)
+
+
 class SharedBf16:
     """The shared expert's launches of one op and its buffers: the activation rows, the default output rows."""
 
@@ -1115,6 +1152,7 @@ class SharedBf16:
 
 
 __all__ = [
+    "build_phase_launch",
     "PH_CTX_W",
     "QuadTile",
     "RingTile",
