@@ -51,7 +51,8 @@ kernel as shipped: the split and GEMM-only control. B is the plain ``[N, K]``
 weight -- the kernel reads it as stored, not through ``preshuffle_b`` -- and the
 scales go in through their strides, so the layouts ``make_operands`` builds
 (blockscale's column-major A scale included) need no copy. The launch
-configuration is the kernel's tuned one for the shape (``fp8_config``).
+configuration is the kernel's tuned one for the shape (``fp8_config``), or on
+gfx950 mori's ptpc tile where it fits (``gemm_ar_fp8_config``).
 
 The tail takes the FlyDSL kernel's options: the chunk count and
 ``chunk_bands`` (a short last chunk), ``relaxed_rows`` (with ``order="own"``:
@@ -61,6 +62,7 @@ which compresses C in the GEMM's epilogue, and the compact receive layout.
 """
 
 import copy
+import functools
 
 import triton
 import triton.language as tl
@@ -939,7 +941,62 @@ _PINNED_AFP8WFP8 = {
 }  # fmt: skip
 
 
-def fp8_config(quant: str, M: int, N: int, K: int) -> dict:
+#: mori's ptpc tile on gfx950: 256x256x128 on 8 waves. With LLVM's default split
+#: of the 256 registers a lane has at 2 waves per SIMD (128 VGPRs, 128 AGPRs) it
+#: spills 121 VGPRs; with the accumulators in VGPRs (amdgpu-agpr-alloc=0) and the
+#: iterative ILP scheduler it spills none. The tables give 128x128 tiles here.
+GFX950_PTPC_CONFIG = dict(
+    BLOCK_SIZE_M=256, BLOCK_SIZE_N=256, BLOCK_SIZE_K=128, GROUP_SIZE_M=4,
+    num_warps=8, num_stages=2, waves_per_eu=2, matrix_instr_nonkdim=16,
+    cache_modifier=None, NUM_KSPLIT=1,
+    llvm_fn_attrs="amdgpu-agpr-alloc=0,amdgpu-sched-strategy=iterative-ilp",
+)  # fmt: skip
+
+#: Where it is used. A CU runs one block of the tile at a time (8 waves at
+#: waves_per_eu=2), so the tiles run in waves of the device's CU count, and a
+#: last wave that is mostly empty costs a whole one. Measured on gfx950, the GEMM
+#: alone over M 512-16384, N 2048-18432, K 1024-7168: wherever the tiles fill
+#: their waves to 80 % or more and K is 1024 or more, the tile was faster than the
+#: tables' (by 1-57 %, 14 % in the geometric mean); with emptier last waves it
+#: was up to 19 % slower.
+GFX950_PTPC_MIN_WAVE_FILL = 0.8
+GFX950_PTPC_MIN_K = 1024
+
+
+@functools.lru_cache(maxsize=None)
+def _gfx950_cus() -> int:
+    """The current device's CU count if it is gfx950 and Triton's HIP backend
+    takes ``llvm_fn_attrs``, else 0: without the attributes the tile spills, so it
+    is not used."""
+    try:
+        from triton.backends.amd.compiler import HIPOptions
+
+        if "llvm_fn_attrs" not in HIPOptions.__dataclass_fields__:
+            return 0
+        active = triton.runtime.driver.active
+        target = active.get_current_target()
+        if target.backend != "hip" or str(target.arch).split(":")[0] != "gfx950":
+            return 0
+        props = active.utils.get_device_properties(active.get_current_device())
+        return int(props["multiprocessor_count"])
+    except Exception:  # no HIP driver (a host without GPUs) or no AMD backend
+        return 0
+
+
+def _gfx950_ptpc_config(M: int, N: int, K: int, fits) -> dict | None:
+    """``GFX950_PTPC_CONFIG`` for a shape in its range whose layout takes its tile
+    (``fits(BM, BN, BK)``), on gfx950 with ``llvm_fn_attrs``; else None."""
+    bm, bn, bk = (GFX950_PTPC_CONFIG[f"BLOCK_SIZE_{d}"] for d in "MNK")
+    if K < GFX950_PTPC_MIN_K or not fits(bm, bn, bk):
+        return None
+    cus = _gfx950_cus()
+    tiles = triton.cdiv(M, bm) * triton.cdiv(N, bn)
+    if not cus or tiles < GFX950_PTPC_MIN_WAVE_FILL * cus * triton.cdiv(tiles, cus):
+        return None
+    return dict(GFX950_PTPC_CONFIG, SPLITK_BLOCK_SIZE=K, config_source="gfx950")
+
+
+def fp8_config(quant: str, M: int, N: int, K: int, *, fits=None) -> dict:
     """The tuned launch configuration for ``quant``'s fp8 GEMM of ``[M, K] x
     [N, K]^T``, looked up as the kernel's own entry point does in the installed
     aiter (``_get_config``, split-K normalized the way the entry point does).
@@ -950,9 +1007,19 @@ def fp8_config(quant: str, M: int, N: int, K: int) -> dict:
     An MX configuration that runs the packed-K kernel (small M) gives its
     unpacked fields here, and ``config_source`` says so: the packed kernel is
     not copied.
+
+    ``fits(BM, BN, BK)`` is a caller's say on another tile: whether its layout
+    takes one. With it, ptpc on gfx950 gets ``GFX950_PTPC_CONFIG``
+    (``config_source`` "gfx950") where its tiles fill their waves to
+    ``GFX950_PTPC_MIN_WAVE_FILL`` and K is ``GFX950_PTPC_MIN_K`` or more, when
+    ``fits`` accepts the tile and Triton takes ``llvm_fn_attrs``.
     """
     if quant not in QUANTS:
         raise ValueError(f"quant={quant!r} is not one of {QUANTS}")
+    if fits is not None and quant == "ptpc":
+        config = _gfx950_ptpc_config(M, N, K, fits)
+        if config is not None:
+            return config
     try:
         if quant == "ptpc":
             from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a8w8 import (
@@ -994,6 +1061,32 @@ def fp8_config(quant: str, M: int, N: int, K: int) -> dict:
         if config.pop("packed", None):
             source = "tuned, packed-K config (its unpacked fields)"
     return dict(config, config_source=source)
+
+
+def gemm_ar_fp8_config(
+    quant: str,
+    M: int,
+    N: int,
+    K: int,
+    *,
+    world_size: int,
+    counter_chunks: int = 1,
+    chunk_bands: int = 0,
+) -> dict:
+    """``fp8_config`` for the scatter GEMM at ``world_size`` ranks: on gfx950,
+    mori's ptpc tile where the hook's walk takes it -- N and K whole tiles, every
+    peer's ``M / world_size`` rows whole row tiles, and ``counter_chunks`` chunks
+    of those row bands as ``compile_triton_gemm_scatter_fp8`` counts them."""
+
+    def fits(bm, bn, bk):
+        if N % bn or K % bk or M % world_size or M // world_size % bm:
+            return False
+        bands = M // world_size // bm
+        if chunk_bands:
+            return counter_chunks == -(-bands // chunk_bands)
+        return bands % counter_chunks == 0
+
+    return fp8_config(quant, M, N, K, fits=fits)
 
 
 def compile_triton_gemm_scatter_fp8(
@@ -1046,7 +1139,17 @@ def compile_triton_gemm_scatter_fp8(
     if cfg.elem_bytes != 2:
         raise ValueError(f"the Triton GEMMs store BF16 C; elem_bytes={cfg.elem_bytes}")
     ws, M, N = cfg.world_size, cfg.m, cfg.n
-    config = dict(config) if config is not None else fp8_config(quant, M, N, K)
+    if config is None:
+        config = gemm_ar_fp8_config(
+            quant,
+            M,
+            N,
+            K,
+            world_size=ws,
+            counter_chunks=cfg.counter_chunks if fuse else 1,
+            chunk_bands=chunk_bands if fuse else 0,
+        )
+    config = dict(config)
     BM, BN, BK = (config[k] for k in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"))
     if config.get("NUM_KSPLIT", 1) != 1 or config.get("FUSED_SPLITK"):
         # Split-K needs a reduce after the GEMM, and the tail would count
@@ -1190,4 +1293,10 @@ def compile_triton_gemm_scatter_fp8(
     return launch
 
 
-__all__ = ["compile_triton_gemm_scatter_fp8", "fp8_config", "QUANTS"]
+__all__ = [
+    "compile_triton_gemm_scatter_fp8",
+    "fp8_config",
+    "gemm_ar_fp8_config",
+    "GFX950_PTPC_CONFIG",
+    "QUANTS",
+]

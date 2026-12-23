@@ -387,14 +387,22 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     triton_cfg = None
     n_tile = args.block_n
     if use_triton:
-        # The Triton GEMM (kernels_triton.py) runs its tuned tile for the shape:
-        # the window's row tile is its BLOCK_SIZE_M, which the chunk plan counts in;
-        # its BLOCK_SIZE_N only has to divide shard_n. No host-built order.
+        # The Triton GEMM (kernels_triton.py) runs its tuned tile for the shape (on
+        # gfx950, mori's ptpc tile where it fits): the window's row tile is its
+        # BLOCK_SIZE_M, which the chunk plan counts in; its BLOCK_SIZE_N only has
+        # to divide shard_n. No host-built order.
         from mori.ops.gemm_a2a.kernels_triton import gemm_a2a_config
 
         if args.schedule == "boundary":
             raise SystemExit("--schedule boundary is the FlyDSL kernel's")
-        triton_cfg = gemm_a2a_config(args.quant, args.m, args.n, args.k)
+        triton_cfg = gemm_a2a_config(
+            args.quant,
+            args.m,
+            args.n,
+            args.k,
+            world_size=world_size,
+            n_stripe=args.n_stripe,
+        )
         # The window's row tile: whole Triton tiles and whole 128-row granules;
         # the chunk plan counts in it and the GEMM scales it to its own tile.
         args.block_m = math.lcm(triton_cfg["BLOCK_SIZE_M"], 128)

@@ -53,9 +53,10 @@ copied unchanged except the lines marked ``[cco]``:
 ``FUSE=False`` with ``STAGED`` is the split path's GEMM; ``FUSE=False`` without
 it compiles the kernel as shipped (GEMM only). B is the plain ``[N, K]`` weight
 and the scales go in through their strides. The launch configuration is the
-kernel's tuned one for the shape (``gemm_a2a_config``); the window's row tile
-(which the chunk plan counts in) is whole ``BLOCK_SIZE_M`` tiles of it, and its
-``BLOCK_SIZE_N`` has to divide ``shard_n``.
+kernel's tuned one for the shape, or on gfx950 mori's ptpc tile where it fits
+(``gemm_a2a_config``); the window's row tile (which the chunk plan counts in) is
+whole ``BLOCK_SIZE_M`` tiles of it, and its ``BLOCK_SIZE_N`` has to divide
+``shard_n``.
 """
 
 import triton
@@ -986,10 +987,27 @@ def _gemm_afp8wfp8_kernel(
             )
 
 
-def gemm_a2a_config(quant: str, M: int, N: int, K: int) -> dict:
+def gemm_a2a_config(
+    quant: str,
+    M: int,
+    N: int,
+    K: int,
+    *,
+    world_size: int | None = None,
+    n_stripe: int = 1,
+) -> dict:
     """The tuned launch configuration for ``quant``'s GEMM of ``[M, K] x [N, K]^T``
-    (``fp8_config``)."""
-    return fp8_config(quant, M, N, K)
+    (``fp8_config``). Given ``world_size``, on gfx950 it is mori's ptpc tile where
+    that tile is whole in a destination's ``N // world_size`` shard, ``n_stripe``
+    divides the shard's N tiles and the tile is whole in ``M`` and ``K``."""
+
+    def fits(bm, bn, bk):
+        if world_size is None or N % world_size:
+            return False
+        shard_n = N // world_size
+        return not (shard_n % bn or shard_n // bn % n_stripe or M % bm or K % bk)
+
+    return fp8_config(quant, M, N, K, fits=fits)
 
 
 def compile_triton_gemm_a2a(
@@ -1037,7 +1055,11 @@ def compile_triton_gemm_a2a(
         )
     ws, M, N = cfg.world_size, cfg.m, cfg.n
     shard_n = cfg.shard_n
-    config = dict(config) if config is not None else gemm_a2a_config(quant, M, N, K)
+    if config is None:
+        config = gemm_a2a_config(quant, M, N, K, world_size=ws, n_stripe=n_stripe)
+        if cfg.staged and cfg.block_m % config["BLOCK_SIZE_M"]:
+            config = gemm_a2a_config(quant, M, N, K)
+    config = dict(config)
     BM, BN, BK = (config[k] for k in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"))
     if config.get("NUM_KSPLIT", 1) != 1 or config.get("FUSED_SPLITK"):
         raise ValueError(f"the config splits K ({config}); unsupported")

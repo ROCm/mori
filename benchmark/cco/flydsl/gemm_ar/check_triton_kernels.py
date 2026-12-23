@@ -28,8 +28,10 @@ Unfused they must *be* the originals: for each shape this runs the original
 entry point in the installed aiter (``gemm_a16w16``, ``gemm_a8w8``,
 ``gemm_a8w8_blockscale``, ``gemm_afp8wfp8``; Triton backend) and the copy with
 ``fuse=False`` on the same operands, and checks the outputs are bit-identical
-and the times equal (interleaved rounds, medians). An entry point the installed
-aiter lacks is reported, not failed. It also prints the diff of each copy
+and the times equal (interleaved rounds, medians). Each copy runs the entry
+point's own launch configuration (``fp8_config``'s table, not the gfx950 tile
+the fused ops take where it fits). An entry point the installed aiter lacks is
+reported, not failed. It also prints the diff of each copy
 against the installed source, so the report shows what was added.
 
     python3 benchmark/cco/flydsl/gemm_ar/check_triton_kernels.py [--out DIR]
@@ -125,6 +127,7 @@ def check_a8w8(M, N, K, rounds):
 
     from mori.ops.ag_gemm import AgGemmConfig
     from mori.ops.ag_gemm.kernels_triton import compile_triton_ag_gemm
+    from mori.ops.gemm_ar.kernels_triton_fp8 import fp8_config
 
     g = torch.Generator(device="cuda").manual_seed(7)
     x = (torch.randn(M, K, generator=g, device="cuda") / 8).to(torch.float8_e4m3fn)
@@ -134,7 +137,9 @@ def check_a8w8(M, N, K, rounds):
     y_lib = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
     y_ours = torch.empty_like(y_lib)
     cfg = AgGemmConfig(world_size=8, m_local=M // 8, k=K)
-    ours = compile_triton_ag_gemm(cfg, 0, N=N, fuse=False)
+    ours = compile_triton_ag_gemm(
+        cfg, 0, N=N, fuse=False, config=fp8_config("ptpc", M, N, K)
+    )
     x8, w8 = x.view(torch.int8).view(-1), w.view(torch.int8).view(-1)
 
     def lib():
@@ -250,12 +255,17 @@ def check_fp8_fork(op, quant, M, N, K, rounds):
     except ImportError as e:
         return dict(row, available=False, aiter_entry=quant, error=str(e))
     row["aiter_entry"] = name
+    from mori.ops.gemm_ar.kernels_triton_fp8 import fp8_config
+
+    table = fp8_config(quant, M, N, K)
     if op == "ar":
         from mori.ops.gemm_ar import ArConfig
         from mori.ops.gemm_ar.kernels_triton_fp8 import compile_triton_gemm_scatter_fp8
 
         cfg = ArConfig(world_size=8, m=M, n=N, recv_slots=0, counter_chunks=1)
-        ours = compile_triton_gemm_scatter_fp8(cfg, 0, K=K, quant=quant, fuse=False)
+        ours = compile_triton_gemm_scatter_fp8(
+            cfg, 0, K=K, quant=quant, fuse=False, config=table
+        )
     elif op == "ag":
         from mori.ops.gemm_ag.kernels_triton import compile_triton_gemm_ag
         from mori.ops.gemm_ag.layout import ag_config
@@ -267,7 +277,9 @@ def check_fp8_fork(op, quant, M, N, K, rounds):
         from mori.ops.gemm_a2a.layout import a2a_config
 
         cfg = a2a_config(world_size=8, m=M, n=N, staged=False)
-        ours = compile_triton_gemm_a2a(cfg, 0, K=K, quant=quant, fuse=False)
+        ours = compile_triton_gemm_a2a(
+            cfg, 0, K=K, quant=quant, fuse=False, config=table
+        )
     x, w, sx, sw = _fp8_operands(quant, M, N, K)
     y_lib = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
     y_ours = torch.empty_like(y_lib)
@@ -295,13 +307,16 @@ def check_a2ag(M, N, K, rounds):
     """a2a_gemm's consumer copy (unfused, unsegmented) against aiter's gemm_a8w8."""
     from mori.ops.a2a_gemm.kernels_triton import compile_triton_a2a_gemm
     from mori.ops.a2a_gemm.layout import A2aGemmConfig
+    from mori.ops.gemm_ar.kernels_triton_fp8 import fp8_config
 
     name, lib_call = _fp8_entry("ptpc")
     x, w, sx, sw = _fp8_operands("ptpc", M, N, K)
     y_lib = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
     y_ours = torch.empty_like(y_lib)
     cfg = A2aGemmConfig(8, M, K, 256, 1)
-    ours = compile_triton_a2a_gemm(cfg, 0, N=N, fuse=False, segmented=False)
+    ours = compile_triton_a2a_gemm(
+        cfg, 0, N=N, fuse=False, segmented=False, config=fp8_config("ptpc", M, N, K)
+    )
     x8, w8 = x.view(torch.int8).view(-1), w.view(torch.int8).view(-1)
 
     def lib():

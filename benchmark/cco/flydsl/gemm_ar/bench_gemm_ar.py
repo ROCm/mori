@@ -375,12 +375,15 @@ def run(args) -> int:
         )
     triton_cfg = None
     if use_triton:
-        # The Triton GEMM runs its tuned tile for the shape; the chunk count below
-        # is in units of its BLOCK_SIZE_M, so take that before computing it.
+        # The Triton GEMM runs its tuned tile for the shape (on gfx950, mori's ptpc
+        # tile where it fits); the chunk count below is in units of its
+        # BLOCK_SIZE_M, so take that before computing it.
         if triton_fp8:
-            from mori.ops.gemm_ar.kernels_triton_fp8 import fp8_config
+            from mori.ops.gemm_ar.kernels_triton_fp8 import gemm_ar_fp8_config
 
-            triton_cfg = fp8_config(args.quant, args.m, args.n, args.k)
+            triton_cfg = gemm_ar_fp8_config(
+                args.quant, args.m, args.n, args.k, world_size=world_size
+            )
         else:
             from mori.ops.gemm_ar.kernels_triton_bf16 import bf16_config
 
