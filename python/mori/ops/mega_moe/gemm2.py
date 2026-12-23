@@ -101,7 +101,7 @@ from ._vendor.dispatch import (
     _wave_inclusive_scan_i32,
     _wave_reduce_max_i32,
 )
-from .dispatch import MRG_LOW, MRG_SH, MRG_TOK_MAX
+from .dispatch import MRG_LOW, MRG_SH, MRG_TOK_MAX, READY_MARGIN
 from .lever2 import l2_add, l2_poll
 from .lever2 import off_done as l2_off_done
 from .lever2 import off_head as l2_off_head
@@ -1113,8 +1113,10 @@ def compile_gemm2_8wave_sdma(
     assert 1 <= RP <= RET_PKT_ROWS
     # progress words: one per queue the return uses (NW), behind every PW rows of a run
     PW, NW, WCELLS = int(ret_prog_rows), 1 + RDUAL, layout.wsrc_cells
+    # packets a progress word and the completion packets trail: READY_MARGIN bytes of the queue's copies at least
+    LAG = max(RET_PROG_LAG, -(-READY_MARGIN // (RP * layout.row_bytes)))
     assert PW == 0 or (PW % RP == 0 and PW >= RET_PROG_ROWS)
-    assert PW == 0 or layout.send_rows >= RP * NW * RET_PROG_LAG  # no word below 0
+    assert PW == 0 or layout.send_rows >= RP * NW * LAG  # no word below 0
     MRG_J, PF_DEFB, PF_LINK = tuple(int(v) for v in mrg) or (0, 0, 0)
     if MRG_J and not ((B16 or WA) and not tail and 1 <= MRG_J <= 7):
         raise ValueError("mrg: J in 1..7, with b16_rows or w2_a, not tail")
@@ -1272,6 +1274,7 @@ def compile_gemm2_8wave_sdma(
         f"{f'_elr{G2_EPI_LR}' if G2_EPI_LR else ''}{f'_hk{G2_HK}' if G2_HK else ''}{'_tl' if G2_TAIL else ''}"
         f"{'_cb16' if B16 else ''}{'' if WA or B16 else '_nwa'}"
         f"_rp{RP}{'d' if RDUAL else ''}_pw{PW}{f'_mg{MRG_J}' if MRG_J else ''}{f'f{MRG8_VER}g{MRG_G}' if MRG8 else ''}{'p' if MG_PRO else ''}"
+        f"{'' if LAG == RET_PROG_LAG else f'_lg{LAG}'}"
     )
 
     @fx.struct
@@ -3884,7 +3887,7 @@ def compile_gemm2_8wave_sdma(
                             # the run's packets before this pass: packet k goes on queue k % NQ
                             n0 = sent // kp
                             # items: full packets (NW words behind every PW rows), the partial one; the last pass then
-                            # repeats each used queue's last packet RET_PROG_LAG times before the completion packets
+                            # repeats each used queue's last packet LAG times before the completion packets
                             n_reg = full
                             if const_expr(PW):
                                 n_reg = full + fx.Int32(NW) * (
@@ -3899,7 +3902,7 @@ def compile_gemm2_8wave_sdma(
                                 nq_u = (one_q != fx.Int32(0)).select(one_u, nq_u)
                             # (as many bytes in a run of fewer than RP rows, whose packets hold one)
                             n_rep = nq_u * (kp == fx.Int32(RP)).select(
-                                fx.Int32(RET_PROG_LAG), fx.Int32(RP * RET_PROG_LAG)
+                                fx.Int32(LAG), fx.Int32(RP * LAG)
                             )
                             n_rep = last.select(n_rep, fx.Int32(0))
                             n_t = (
@@ -3951,12 +3954,12 @@ def compile_gemm2_8wave_sdma(
                                         )
                                         one_mark = one_q * fx.Int32(PROG_ONE)
                                     if go & is_word:
-                                        # rows short of each queue's last RET_PROG_LAG packets, tagged with the call
+                                        # rows short of each queue's last LAG packets, tagged with the call
                                         comm_ops.store_i32_global_system_monotonic(
                                             fx.Int64(w.lsa_ptr(rank, 0)) + wsrc,
                                             land0
                                             + wb * fx.Int32(PW)
-                                            - fx.Int32(RP * NQ * RET_PROG_LAG)
+                                            - fx.Int32(RP * NQ * LAG)
                                             + one_mark
                                             + ((phase & fx.Int32(3)) << fx.Int32(30)),
                                         )

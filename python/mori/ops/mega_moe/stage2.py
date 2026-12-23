@@ -42,13 +42,15 @@ the sending rank above it (``INV_SRC_SHIFT``), or -1. The SENDER writes it -- GE
 no table.
 
 Progress words: behind every so many rows of its run (a multiple of ``RET_PROG_ROWS``), a sender puts
-a 4-byte copy of the landing row its rows have reached, short of each queue's last ``RET_PROG_LAG``
-packets, into ``prog[q * npes + sender]`` on each queue ``q`` it uses, each from its own source cell,
+a 4-byte copy of the landing row its rows have reached, short of each queue's last lag packets,
+into ``prog[q * npes + sender]`` on each queue ``q`` it uses, each from its own source cell,
 with the call number's low two bits on top. A sender on one queue marks its words ``PROG_ONE``: that
 word alone bounds its rows. Otherwise a row has landed when its landing row is below both of its
-sender's words. A queue's completion packet follows ``RET_PROG_LAG`` repeats of the queue's last packet
-(four or two times as many where a run is so short that its packets hold one row), so once it is in,
-every row of that queue has landed. Block 0 of the combine zeroes the words once it
+sender's words. A queue's completion packet, a copy of a packet's size whose last 4 bytes carry the
+call number, follows lag repeats of the queue's last packet (four or two times as many where a run is
+so short that its packets hold one row), so once it is in, every row of that queue has landed. The
+lag is ``RET_PROG_LAG`` packets, more where those hold less than ``dispatch.READY_MARGIN`` bytes (Kimi
+K3: 12), as the dispatch's ready words. Block 0 of the combine zeroes the words once it
 has seen every completion packet of the call.
 
 ``flags[src]`` says "src has posted call n and stored every inv entry of it"; the rows have landed when
@@ -112,8 +114,8 @@ RET_QUEUES = 2
 RET_PKT_ROWS = 4
 #: the fewest rows of a run between two progress words (the word source cells are sized for it)
 RET_PROG_ROWS = 32
-#: packets of its queue a progress word trails, and a completion packet (repeats of the last one): part of a
-#: copy can land after copies posted behind it
+#: the fewest packets of its queue a progress word trails, and a completion packet (repeats of the last one): part
+#: of a copy can land after copies posted behind it (more packets where these hold less than READY_MARGIN bytes)
 RET_PROG_LAG = 8
 #: a progress word of a sender on one queue (its queue-0 word bounds all its rows)
 PROG_ONE = 1 << 29
@@ -645,7 +647,7 @@ def build_combine(
                         # a word of this call: the call number's low two bits on top
                         okw = (c.shrui(fx.Int32(30)) & fx.Int32(3)) == (phase & fx.Int32(3))
                         c = okw.select(c & fx.Int32((1 << 30) - 1), fx.Int32(0))
-                        # a completion packet follows RET_PROG_LAG repeats of its queue's last packet: all landed
+                        # a completion packet follows lag repeats of its queue's last packet: all landed
                         c = ((e - phase) >= fx.Int32(0)).select(
                             fx.Int32(DONE | INV_ROW_MASK) | (c & fx.Int32(PROG_ONE)), c)
                         mbp[lane] = c

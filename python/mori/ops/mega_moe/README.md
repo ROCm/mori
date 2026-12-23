@@ -381,12 +381,13 @@ After one grid barrier, the combine sums each token's rows (plus the shared
 row). With FP8 rows, and BF16 rows on the DeepSeek V4 and MiniMax M3 layouts,
 on most calls, it does not wait for the whole return: behind every 32 rows of
 a run the sender also puts, on each queue it uses, a 4-byte copy of how many
-of the run's rows have landed (all but each queue's last 8 packets, with the
-call number's low bits on top) into the receiver's progress word, and each
-wave sums the tokens whose rows are all below their senders' words while the
-rest is still landing, until every completion packet is in. Each queue's
-completion packet follows 8 repeats of the queue's last packet, so once it is
-in, every row of that queue has landed and the tokens left are summed then;
+of the run's rows have landed (all but the rows in each queue's last 160 KB of
+packets, with the call number's low bits on top) into the receiver's progress
+word, and each wave sums the tokens whose rows are all below their senders'
+words while the rest is still landing, until every completion packet is in.
+Each queue's completion packet follows repeats of the queue's last packet that
+make 160 KB or more, so once it is in, every row of that queue has landed and
+the tokens left are summed then;
 only a workgroup with a row the CUs stored (past the send buffer), a `-1` id
 or an inv entry not yet in waits for the senders' flags. A row merged into its
 token's final row never lands: the rank that merged it writes `INV_MERGED`
@@ -406,12 +407,14 @@ Why these choices (measured on MI355X):
   copy costs nothing at 16 rows or more a chunk. So dispatch chunks have a
   ready word, and the first ones are small so that GEMM1 starts early.
 - A copy that has landed says nothing certain about the last writes of the
-  copies just ahead of it on its queue. So a dispatch ready word counts only
-  the chunks with 160 KB of the queue's copies behind them (the return's
-  margin: 8 packets of about 20 KB): a word goes inside the copies of a later
-  chunk, or behind a pad at the run's end. Two 4-byte copies are never in a
-  row: with a pad followed by two words, the receiver read rows the second word
-  counted before they had landed.
+  copies just ahead of it on its queue. So dispatch and return follow one rule:
+  a ready word, a progress word or a completion packet vouches only for rows
+  with at least 160 KB of its queue's copies behind them. A dispatch ready
+  word goes inside the copies of a later chunk, or behind a 160 KB pad at the
+  run's end; the return's words and completion packets trail each queue's
+  last 8 packets (20-30 KB each), 12 on Kimi K3 (about 14.5 KB each). Two
+  4-byte copies are never in a row: with a pad followed by two words, the
+  receiver read rows the second word counted before they had landed.
 - An expert's rows fill whole 128-row GEMM1 tiles and one partly filled tail.
   A tail runs only 32, 64 or 96 rows of MFMAs, and where many experts have at
   most 16 rows too many, those rows run inside the tile before them (V4.1
@@ -469,13 +472,13 @@ Why these choices (measured on MI355X):
   MiniMax M3, and about the same at T 513. With BF16 rows they took 1.6-3.1%
   less at T 513-8192 on V4.1 Flash EP8, 1.4-3.2% at T 1024-8192 on V4 Pro and
   MiniMax M3 EP8, and 1.1-3.2% at T 1024-8192 on V4.1 Flash and MiniMax M3 EP4.
-- A copy that has landed says nothing certain about the last writes of the
-  copies just ahead of it on its queue. So a progress word counts only the
-  rows 8 packets a queue ahead of it and carries the call number's low two
-  bits (a late word of the call before is not taken for this call's), and a
-  run ends with 8 repeats of each queue's last packet before its completion
-  packet, so that a completion packet covers every row of its queue too: the
-  early sums finish at the completion packets, without the flags.
+- A progress word counts only the rows 160 KB of its queue ahead of it (the
+  rule above) and carries the call number's low two bits (a late word of the
+  call before is not taken for this call's), and a run ends with repeats of
+  each queue's last packet that make 160 KB before its completion packet, a
+  packet-size copy whose last 4 bytes carry the call number, so that a
+  completion packet covers every row of its queue too: the early sums finish
+  at the completion packets, without the flags.
 
 Small path: a third window. Each rank runs the kernel of its own `T`'s nearest
 token bucket (1, 4, 8, ..., 256, and 512 at capacity 512, plus a few

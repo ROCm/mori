@@ -119,10 +119,15 @@ workgroup 0 as the comm workgroup.
    and BF16 rows on the DeepSeek V4 and MiniMax M3 layouts, on most calls, it
    sums the tokens whose rows have landed while the rest of the return lands: behind every 32
    rows of a run the sender puts a 4-byte copy of how many have landed (all but
-   each queue's last 8 packets) into the receiver's progress word. The sums
-   stop once every completion packet is in. Each queue's completion packet
-   follows 8 repeats of the queue's last packet, so it covers every row of the
-   queue.
+   the rows in each queue's last 160 KB of packets) into the receiver's progress
+   word. The sums stop once every completion packet is in. Each queue's
+   completion packet, a packet-size copy that ends with the call number,
+   follows repeats of the queue's last packet that make 160 KB or more (8, or
+   12 on Kimi K3's smaller packets), so it covers every row of the queue.
+
+Dispatch and return follow one rule: a ready word, a progress word or a
+completion packet vouches only for rows with at least 160 KB of its queue's
+copies behind them, since part of a copy can land after copies posted behind it.
 
 Small path: one launch of the vendored small-input kernel does the quant, the
 dispatch (CU stores into the peers' windows), GEMM1, GEMM2 and the combine,
