@@ -50,6 +50,7 @@ from . import fused as _fused
 from . import gemm1 as _gemm1
 from . import gemm2 as _gemm2
 from . import lever2 as _lever2
+from . import shared_bf16 as _bf16
 from . import shared_big as _shb
 from ._vendor.small import config as _scfg
 from ._vendor.tensor_shim import _run_compiled
@@ -340,6 +341,8 @@ _SH_DENSE_FROM = {
     (8, 48, 7168, 3072, 6): 8192,  # V4 Pro EP8
     (8, 16, 6144, 3072, 4): 8192,  # M3 EP8 (MXFP8 and MXFP4)
 }
+#: shared experts on the full hidden states: (shared_hidden, shared_inter) by (ranks, experts a rank, hidden, inter, topk)
+_SH2: dict[tuple, tuple] = {(8, 112, 3584, 3072, 16): (7168, 6144)}  # Kimi K3 EP8
 #: the layouts with a fused shared expert (config SH_FORMAT), for the error message
 _SH_LAYOUT_NAMES = ", ".join(
     f"{name} {lay}"
@@ -684,7 +687,8 @@ class MegaMoeOp:
                  expert_weights: MegaMoeWeights | None = None, swiglu_limit: float | None = None,
                  send_slack: float = 4.0, _head_rows: int | tuple | None = None, act: str = "silu",
                  swiglu_alpha: float = 1.702, situ_beta: float | None = None, situ_linear_beta: float | None = None,
-                 small: int | None = None, shared_inter: int | None = None, comb_rows: str | None = None):
+                 small: int | None = None, shared_inter: int | None = None, comb_rows: str | None = None,
+                 shared_hidden: int | None = None):
         # fmt: on
         """``m_max``: the most tokens a rank passes in one call, a power of two up to 32768 (the
         windows are sized for it; token indices are packed with ``log2(m_max)`` bits). Past what one pass of
@@ -716,6 +720,9 @@ class MegaMoeOp:
         1x32 scales, swigluoai; DeepSeek V4.1 Flash: 32x32 blocks, V4 Pro: 128x128 blocks and group-128 quants, the
         clamped SiLU-mul). Needs ``swiglu_limit`` > 0; with the layout's activation the big path runs it too (its
         tiles after GEMM2, ``shared_big``), with another every call takes the small path; otherwise ``ValueError``.
+        ``shared_hidden`` (Kimi K3: 7168, with ``shared_inter=6144``): the shared expert reads and writes the full hidden
+        states, not the routed experts' latent ones. A call takes ``shared_x=`` and returns ``(routed, shared)``
+        (BF16 weights, :mod:`.shared_bf16`).
         ``comb_rows``: the format of the expert rows on their way back to the token's rank, ``"bf16"`` (default;
         each row ``bf16(f32(row) * f32(weight))``, summed in f32 in top-k slot order and rounded once: aiter's
         ``combine_wire="bf16"``; the small path sends bf16 rows on every rank) or ``"fp8"`` (1x32 MX fp8 with e8m0
@@ -823,11 +830,22 @@ class MegaMoeOp:
             raise ValueError(f"situ_beta / situ_linear_beta are for act='situv2', got act={act!r}")
         self.act, self.swiglu_alpha = act, float(swiglu_alpha)
         self.situ_betas = tuple(float(b) for b in betas) if act == "situv2" else None
-        self.shared_inter = int(shared_inter or 0)
+        self.shared_inter, self._sh2 = int(shared_inter or 0), None
+        # Kimi K3: a second output on the full hidden states (shared_bf16), not a term of the routed sum
+        self.shared_hidden = int(shared_hidden or 0)
+        if self.shared_hidden:
+            want = _SH2.get((world, epr, hidden, inter, topk))
+            if want != (self.shared_hidden, self.shared_inter) or act != "situv2":
+                raise ValueError(
+                    f"shared_hidden={shared_hidden}, shared_inter={shared_inter}: a shared expert on the full hidden "
+                    f"states is for {', '.join(f'{k} {v}' for k, v in _SH2.items())} (world, experts per rank, hidden, "
+                    f"inter, topk) (shared_hidden, shared_inter), got {(world, epr, hidden, inter, topk)}"
+                )
+            self.shared_inter = 0
         if self.shared_inter and act == "situv2":
             raise ValueError(
                 f"shared_inter={shared_inter}: Kimi K3's shared expert takes the full hidden states and is added after the "
-                "routed sum's norm and up-projection; compute it and add it outside the op"
+                "routed sum's norm and up-projection: pass shared_hidden=7168 too, for a second output"
             )
         if self.shared_inter and (world, epr, hidden, inter, topk) not in _scfg.SH_FORMAT:
             raise ValueError(
@@ -863,6 +881,10 @@ class MegaMoeOp:
             self._g1_early = -self._g1_early * self.num_cu // 256
         if self.num_cu > 256:
             raise ValueError(f"at most 256 CUs, got {self.num_cu}")
+        if self.shared_hidden:
+            self._sh2 = _bf16.SharedBf16(
+                hidden=self.shared_hidden, inter=int(shared_inter), rows=self.max_tok, m_max=m_max, device=self.device
+            )
         self._weights = None if expert_weights is None else self._bind(expert_weights)
         arena = _stage1_arena(world, self.max_tok, hidden, topk, epr, _head_rows)
         if not _sbm_fits(arena, 128):
@@ -1040,6 +1062,7 @@ class MegaMoeOp:
             ("comb_rows=", int(self._b16)),
             ("the pass size (m_max)", self.max_tok),
             ("shared_inter=", int(bool(self.shared_inter))),
+            ("shared_hidden=", self.shared_hidden),
         )
         mem = self.comm.alloc_mem(256)
         win = self.comm.register_window(mem.ptr, mem.size)
@@ -1351,7 +1374,8 @@ class MegaMoeOp:
     def __call__(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, *,
                  expert_weights: MegaMoeWeights | None = None, out: torch.Tensor | None = None,
                  stream: torch.cuda.Stream | None = None, max_tokens: int | None = None,
-                 shared_dense=None) -> torch.Tensor:
+                 shared_dense=None, shared_x: torch.Tensor | None = None,
+                 shared_out: torch.Tensor | None = None) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """One layer call. Collective: every rank calls, in the same order, with the same layer.
 
         ``x`` bf16 ``[T, hidden]``, ``topk_weights`` fp32 ``[T, topk]`` and ``topk_ids`` int32
@@ -1373,6 +1397,10 @@ class MegaMoeOp:
         (``T <= max_tokens <= m_max``; a rank passing another value hangs the call). ``None`` stands for
         ``m_max``. It picks the path: the small path iff the instance has one and ``max_tokens`` <= its
         capacity (or ``_SMALL_TO``'s limit); above one pass (``max_tok``), the number of passes.
+
+        ``shared_x`` (an op with ``shared_hidden``): the shared expert's input, bf16 ``[T, shared_hidden]``; the call
+        returns ``(routed, shared)``, ``shared`` bf16 ``[T, shared_hidden]`` in ``shared_out`` if given, else a view of
+        the op's buffer, overwritten by the next call.
 
         ``shared_dense``: the layer's dense shared expert as the framework runs it, a callable ``x`` -> bf16
         ``[T, hidden]``, called on ``stream`` (not at ``T = 0``); the op adds its rows to the output (as
@@ -1412,6 +1440,7 @@ class MegaMoeOp:
             out_view = out
         hint = self.m_max if max_tokens is None else max_tokens
         st = torch.cuda.current_stream(self.device) if stream is None else stream
+        s2 = self._shared2_args(shared_x, shared_out, tokens)
         # a routed op adds shared_dense on every path; a shared-expert op only where it runs routed-only
         add = None if self.shared_inter else shared_dense
         # a pass of a call: the call decided (True: its rows hold shared_dense already)
@@ -1422,15 +1451,18 @@ class MegaMoeOp:
         if hint > self.max_tok:
             self._sh_off, self._loose = sh_off, max_tokens is None
             try:
-                self._call_passes(x, topk_weights, topk_ids, w, out_view, st, hint)
+                self._call_passes(x, topk_weights, topk_ids, w, out_view, st, hint, s2)
             finally:
                 self._sh_off, self._loose = None, False
-            return self._add_dense(out_view, x, add, st)
+            return self._result(self._add_dense(out_view, x, add, st), s2)
+        if s2 is not None:
+            with torch.cuda.stream(st):
+                self._sh2.rows(*s2, w.shared, tokens).run(32)
         if self._small is not None and small_selected(self._small_top, self.m_max, max_tokens):
             # shared-expert op: a rank whose rows run routed-only (dense_rows) adds shared_dense
             ro = shared_dense is not None and self._small.dense_rows(tokens, _sh_fp4(w))
             self._small(x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st, routed_only=ro)
-            return self._add_dense(out_view, x, shared_dense if ro else add, st)
+            return self._result(self._add_dense(out_view, x, shared_dense if ro else add, st), s2)
         if self.shared_inter and not self._sh_big:
             raise ValueError("shared_inter: the shared expert runs on the small path only (max_tokens > m_max?)")
         key = self._key(tokens, None if self._loose else max_tokens)
@@ -1449,7 +1481,28 @@ class MegaMoeOp:
             b.fused, *args1, *args2, fx.Int64(self.hbar.data_ptr()), fx.Int64(out_ptr | tokens << 48), *shw,
             fx.Stream(st.cuda_stream),
         )
-        return self._add_dense(out_view, x, add, st)
+        return self._result(self._add_dense(out_view, x, add, st), s2)
+
+    @staticmethod
+    def _result(out, s2):
+        """The call's result: the routed rows, and the shared ones of an op with ``shared_hidden``."""
+        return out if s2 is None else (out, s2[1])
+
+    def _shared2_args(self, sx, so, tokens: int):
+        """``shared_hidden``: the call's shared rows ``(x, out)``, or None."""
+        if self._sh2 is None:
+            if sx is not None or so is not None:
+                raise ValueError("shared_x / shared_out: the op was built without shared_hidden=")
+            return None
+        if sx is None:
+            raise ValueError("an op built with shared_hidden= needs shared_x=")
+        so = self._sh2.output(tokens) if so is None else so
+        for name, t in (("shared_x", sx), ("shared_out", so)):
+            ok = t.dtype == torch.bfloat16 and t.is_contiguous() and t.device == self.device
+            if not ok or tuple(t.shape) != (tokens, self.shared_hidden):
+                raise ValueError(f"{name} must be a contiguous bf16 [{tokens}, {self.shared_hidden}] on {self.device}, got "
+                                 f"{t.dtype} {tuple(t.shape)} on {t.device}")
+        return sx, so
 
     def _sh_dense_first(self, out_view, x, tokens, shared_dense, st, w) -> bool:
         """Big path, shared expert: whether ``shared_dense(x)`` goes to ``out_view`` before the launch (the dense
@@ -1480,7 +1533,7 @@ class MegaMoeOp:
                 out_view.add_(shared_dense(x))
         return out_view
 
-    def _call_passes(self, x, wts, ids, w, out, stream, hint: int) -> torch.Tensor:
+    def _call_passes(self, x, wts, ids, w, out, stream, hint: int, s2=None) -> torch.Tensor:
         """A call of more tokens than one pass holds (``max_tok``): ``n = ceil(hint / max_tok)`` passes of
         ``ceil(hint / n)`` rows, ``hint`` = ``max_tokens`` (else ``m_max``), so every rank runs the same ``n``."""
         n = -(-hint // self.max_tok)
@@ -1490,6 +1543,7 @@ class MegaMoeOp:
             self(
                 x[a:b], wts[a:b], ids[a:b], expert_weights=w, out=out[a:b], stream=stream,
                 max_tokens=max(0, min(step, hint - i * step)),
+                **({} if s2 is None else dict(shared_x=s2[0][a:b], shared_out=s2[1][a:b])),
             )
         return out
 
@@ -1521,13 +1575,21 @@ class MegaMoeOp:
             x = torch.zeros((tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
             ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
             wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)
-            self(x, wts, ids, expert_weights=w, max_tokens=hint)
+            self(x, wts, ids, expert_weights=w, max_tokens=hint, **self._zero2(tokens))
         for tokens, h in dense_calls:  # the variants of calls with shared_dense
             x = torch.zeros((tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
             ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
             wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)
             self(x, wts, ids, expert_weights=w, max_tokens=h, shared_dense=torch.zeros_like)
+        if self._sh2 is not None:
+            self._sh2.warmup(self.max_tok, w.shared)
         torch.cuda.synchronize(self.device)
+
+    def _zero2(self, tokens: int) -> dict:
+        """``shared_x=`` of a warm-up call."""
+        if self._sh2 is None:
+            return {}
+        return dict(shared_x=torch.zeros((tokens, self.shared_hidden), dtype=torch.bfloat16, device=self.device))
 
     def _big_warm_calls(self, lo: int) -> list[tuple[int, int | None]]:
         """One ``(tokens, max_tokens)`` call for each big-path build a call whose ``max_tokens`` is at least ``lo``
@@ -1615,6 +1677,9 @@ class MegaMoeOp:
                                  f"got {_SH_GRID.get(sw.scale_block, sw.scale_block)} (pass the checkpoint's scales "
                                  "to preshuffle_shared_weights / from_preshuffled)")
             shared = type(sw)(*(t.contiguous().view(torch.uint8) for t in sw[:4]), sw.scale_block, fmt)
+        if self._sh2 is not None:
+            shared = weights.shared
+            _bf16.check(shared, self._sh2.hidden, self._sh2.inter, self.device)
         return MegaMoeWeights(*(t.contiguous().view(torch.uint8) for t in weights[:4]), shared)
 
     def _check_inputs(self, x, ids, wts) -> int:
