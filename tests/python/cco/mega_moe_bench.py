@@ -49,6 +49,9 @@ Small path: ``--arms "final:small=0;small:"`` (auto up to m_max 512), ``small=51
 ``small_set=512.g2_pf=1`` sets the small kernel's compile kwargs (``key=v+bucket.key=v``, test only);
 ``--hint`` passes ``max_tokens`` = the max T over ranks to every op arm (with m_max > cap, the hint is what
 selects the small path).
+Kimi K3's shared expert (``--net k3 --shared 6144``) is a second output on inputs of its own: ``sh:shared_inter=6144,
+shared_hidden=7168`` is the op with both outputs, ``sd:sd=1`` the routed-only op followed by ATOM's dense chain, and
+``--aiter-dense 2`` adds that chain to aiter's arms; every check compares both outputs.
 """
 
 from __future__ import annotations
@@ -115,6 +118,8 @@ NETS = {
         swiglu_alpha=1.702,
         situ_betas=(4.0, 25.0),
         swiglu_limit=None,
+        # its shared expert (--shared 6144) reads and writes the full hidden states: a second output, BF16 weights
+        shared_hidden=7168,
     ),
     # V4 Pro with EPLB at EP8: 384 + 64 redundant experts (56 a rank)
     "v4_pro_eplb": dict(
@@ -238,6 +243,28 @@ def act_ref(gate, up, act, limit, alpha, betas=None):
 # --- model ----------------------------------------------------------------------------------
 
 
+class SecondOutput:
+    """Kimi K3's shared expert reads the full hidden states and is an output of its own: ``x``, the input of the call to
+    come (bf16 ``[T, shared_hidden]``), and ``y``, the shared rows an arm's call left.
+    """
+
+    x = y = None
+
+    @staticmethod
+    def inputs(net, T, rank, salt, n=1):
+        """``n`` inputs, one for each of ``make_inputs``'s sets."""
+        return [
+            torch.randn(
+                (T, net["shared_hidden"]),
+                device="cuda",
+                generator=torch.Generator(device="cuda").manual_seed(
+                    15485863 * (salt + i) + rank
+                ),
+            ).bfloat16()
+            for i in range(n)
+        ]
+
+
 class Model:
     """Random experts (the worker's recipe: seed + 1000 + rank per rank's generator). Every rank
     regenerates every rank's experts when the reference is needed, so the reference is local.
@@ -277,6 +304,8 @@ class Model:
         )
         self.shared = None
         self.sh_obj = None
+        # Kimi K3's shared expert (shared_fmt "bf16"): its input and, after a call, its rows (``SecondOutput``)
+        self.two = None
         fmt = net.get("shared_fmt", "1x32")
         if net.get("shared_inter") and fmt in ("v41", "pro"):
             # DeepSeek V4: aiter_arm's shared expert (V4.1 Flash 32x32 / V4 Pro 128x128 block-scaled E4M3, seed 5), the
@@ -343,6 +372,16 @@ class Model:
                 torch.cat(s2),
                 shared=_PSW(a1, b1, a2, b2),
             )
+        elif net.get("shared_inter") and fmt == "bf16":
+            # Kimi K3: BF16 on the full hidden states, a second output (the checkpoint's own std)
+            si, sh = int(net["shared_inter"]), int(net["shared_hidden"])
+            g = torch.Generator(device="cuda").manual_seed(seed + 77)
+            r1 = torch.randn((2 * si, sh), device="cuda", generator=g) * 0.024
+            r2 = torch.randn((sh, si), device="cuda", generator=g) * 0.024
+            r1, r2 = r1.bfloat16(), r2.bfloat16()
+            self.shared = dict(d1=r1, d2=r2, inter=si, fmt="bf16")
+            self.two = SecondOutput()
+            self.packed_shared = self.packed._replace(shared=_PSW(r1, None, r2, None))
         elif net.get("shared_inter"):
             # one shared expert (same on every rank), MXFP8 E4M3 weights with E8M0 1x32 scales (the checkpoint's)
             si = int(net["shared_inter"])
@@ -370,6 +409,18 @@ class Model:
         """
         sh = self.shared
         si = sh["inter"]
+        if sh.get("fmt") == "bf16":
+            # KimiMLP: no quantisation; 512 rows at a time
+            out = []
+            for part in x.split(512):
+                h = (part.float() @ sh["d1"].float().T).bfloat16().float()
+                a = act_ref(
+                    h[:, :si], h[:, si:], "situv2", None, 0.0, self.net["situ_betas"]
+                )
+                out.append(
+                    (a.bfloat16().float() @ sh["d2"].float().T).bfloat16().float()
+                )
+            return torch.cat(out) if out else torch.zeros_like(x).float()
         if sh.get("fmt") == "mxfp4":
             # MXFP4 weights: AITER's per_1x32 FP4 quant of x and the activation
             h = (mx_fp4_act(x) @ sh["d1"].T).bfloat16().float()
@@ -631,6 +682,38 @@ def check(out, ref, tol=ROW_TOL, base=None):
     return ok, bad, round(float(err.max()), 4), round(rel, 5), frac
 
 
+def check_two(arm, model) -> dict:
+    """K3's shared rows of the last call against ``shared_ref`` (collective). The op's: relL2 1e-3 and 4e-3 a row (one BF16
+    rounding of a saturated activation value the other way moves a row by 5e-4), relL2 3e-3 up to 15 rows. aiter's dense
+    chain: 1e-2 and 2e-2 (it is off by up to 6e-3, most where a tuned GEMM splits K).
+    """
+    two = arm.two
+    own = getattr(arm.op, "shared_hidden", 0)
+    ok, bad, row, rel, _ = check(
+        two.y, model.shared_ref(two.x), tol=4e-3 if own else 2e-2
+    )
+    lim = (1e-3 if two.x.shape[0] >= 16 else 3e-3) if own else 1e-2
+    ok = ok and rel <= lim
+    gat = [None] * dist.get_world_size()
+    dist.all_gather_object(gat, (ok, bad, row, rel))
+    return dict(
+        ok=all(v[0] for v in gat),
+        bad_rows=sum(max(v[1], 0) for v in gat),
+        max_row_err=max(v[2] for v in gat),
+        relL2=max(v[3] for v in gat),
+    )
+
+
+def same_two(arm, ref) -> bool:
+    """Whether K3's shared rows repeat those of an earlier call: bit for bit from the op; aiter's GEMMs that split K add
+    their bf16 partial sums in any order, so its chain only to within ``check_two``'s limit.
+    """
+    if getattr(arm.op, "shared_hidden", 0) or not ref.numel():
+        return torch.equal(arm.two.y, ref)
+    y, ref = arm.two.y.float(), ref.float()
+    return bool((y - ref).norm() <= 1e-2 * ref.norm())
+
+
 def small_cap(op) -> int:
     """``MegaMoeOp._small_cap`` (0: off, or an op without the small path)."""
     return int(getattr(op, "_small_cap", 0) or 0)
@@ -666,7 +749,7 @@ def small_buckets(arm, mt, ts):
     rt = moe._small_m_runtimes[plan.small_m_mtprs.index(cap)]
     if not hasattr(rt, "launch_config"):
         return None  # an aiter without it: fp8y / y32 as its other routes
-    k1s = [rt.launch_config(t).fused_stage1 for t in ts]
+    k1s = [rt.launch_config(t).gemm1_knobs for t in ts]
     knobs = [
         dict(tok_done=k.tok_done, bf16_rows_always=k.bf16_rows_always, bf16_head_tokens=k.bf16_head_tokens)
         for k in k1s
@@ -834,6 +917,8 @@ class Arm:
             kind,
         )
         self.shared = shared
+        # Kimi K3's shared expert: a second output, not a term of the first (``SecondOutput``)
+        self.two = None
         self.prep = (
             None  # untimed per-replay input prep (an aiter shared arm's seam pair)
         )
@@ -858,11 +943,12 @@ class Arm:
         return self.fn(x, w, ids, mt, layer)
 
 
-def op_fn(op, hint, wsets=None, split=1, shared_dense=None):
+def op_fn(op, hint, wsets=None, split=1, shared_dense=None, two=None):
     """An op arm's call; ``max_tokens=`` only with ``--hint`` (and an op that takes it). ``wsets``: the chain's
     per-layer expert weights (layer l takes ``wsets[l % len]``, passed as ``expert_weights=``). ``split`` > 1:
     ``split`` calls on consecutive row slices (EP-wide hint ceil(mt / split)) into one output, as a caller without
-    the capacity would do. ``shared_dense(x, layer)``: passed as the op's ``shared_dense``.
+    the capacity would do. ``shared_dense(x, layer)``: passed as the op's ``shared_dense``. ``two`` (``SecondOutput``):
+    the op's second output, from ``two.x`` into ``two.y``.
     """
 
     def f(x, w, i, mt=None, layer=0):
@@ -871,6 +957,9 @@ def op_fn(op, hint, wsets=None, split=1, shared_dense=None):
             kw["expert_weights"] = wsets[layer % len(wsets)]
         if shared_dense is not None:
             kw["shared_dense"] = lambda xx: shared_dense(xx, layer)
+        if two is not None:
+            y, two.y = op(x, w, i, shared_x=two.x, **kw)
+            return y
         if split <= 1:
             return op(x, w, i, **kw)
         T = x.shape[0]
@@ -976,6 +1065,27 @@ def m3_dense(model, mode=1, copies=1):
         return gemm_a8w8_blockscale_bpreshuffle(aq, w2, as_.view(e8), s2)
 
     return z
+
+
+def k3_dense_fn(model, inner, wsets):
+    """Kimi K3: ``inner`` (a routed-only call), then the shared expert as ATOM's KimiMLP runs it (``mm_atom_ref``), on
+    one stream, with the op arms' weights (``wsets``: the chain's per-layer copies). No add: a second output.
+    """
+    from mm_atom_ref import shared_expert_bf16
+
+    b, lb = model.net["situ_betas"]
+
+    def fn(x, w, i, mt=None, layer=0):
+        y = inner(x, w, i, mt, layer)
+        sw = wsets[layer % len(wsets)].shared
+        model.two.y = model.two.x
+        if x.shape[0]:
+            model.two.y = shared_expert_bf16(
+                model.two.x, sw.w1, sw.w2, beta=b, linear_beta=lb
+            )
+        return y
+
+    return fn
 
 
 def dsv4_dense_fn(model, inner, pre=False):
@@ -1147,8 +1257,8 @@ def main():
         "--shared",
         type=int,
         default=0,
-        help="the net's shared expert intermediate size (3072 for M3); builds its weights and "
-        "checks every arm with dense=, sd=1 or shared_inter= against routed + shared",
+        help="the net's shared expert intermediate size (3072 for M3, 6144 for K3); builds its weights and "
+        "checks every arm with dense=, sd=1 or shared_inter= against routed + shared (K3: against each)",
     )
     p.add_argument(
         "--shared-fmt",
@@ -1189,6 +1299,8 @@ def main():
     if args.shared:
         net["shared_inter"] = args.shared
         net["shared_fmt"] = args.shared_fmt
+        if net.get("shared_hidden"):
+            net["shared_fmt"] = "bf16"
     op_has_act = "act" in inspect.signature(MegaMoeOp.__init__).parameters
     act = net["act"] if args.act == "auto" else args.act
     if act != "silu" and not op_has_act and parse_arms(args.arms):
@@ -1324,7 +1436,9 @@ def main():
                     )
                     pre = bool(model.shared) and model.shared.get("fmt") == "v41"
                     sd_fn = None
-                    if sd and (model.shared or {}).get("fmt", "1x32") in (
+                    if model.two is not None:
+                        pass  # K3: k3_dense_fn, below
+                    elif sd and (model.shared or {}).get("fmt", "1x32") in (
                         "1x32",
                         "mxfp4",
                     ):
@@ -1335,14 +1449,22 @@ def main():
                         def sd_fn(xx, layer):
                             return model.dense_shared(xx, layer, pre)
 
+                    two = model.two if dense or sd or fused_sh else None
+                    if two is not None:
+                        sd_fn = None
                     fn = op_fn(
                         op,
                         hint,
                         layer_weights(akw[_WKEY] if fused_sh else model.packed),
                         split,
                         sd_fn,
+                        two if fused_sh else None,
                     )
-                    if dense in (3, 4):
+                    if two is not None:
+                        if not fused_sh:
+                            sws = layer_weights(model.packed_shared)
+                            fn = k3_dense_fn(model, fn, sws or [model.packed_shared])
+                    elif dense in (3, 4):
                         fn = dsv4_dense_fn(model, fn, pre=dense == 3)
                     elif dense:
                         fn = dense_shared_fn(model, fn, dense, n_copies)
@@ -1353,13 +1475,19 @@ def main():
                             fn,
                             op,
                             mm_a,
-                            shared=bool(dense or sd) or fused_sh,
+                            shared=(bool(dense or sd) or fused_sh) and two is None,
                         )
                     )
+                    arms[-1].two = two
                     if dense == 3 or (sd and pre):
                         arms[-1].prep = model.sh_obj.prep
                     arms[-1].split = split
-                    if fused_sh and small_cap(op) and not getattr(op, "_sh_big", False):
+                    if (
+                        fused_sh
+                        and two is None
+                        and small_cap(op)
+                        and not getattr(op, "_sh_big", False)
+                    ):
                         arms[-1].t_max = min(mm_a, small_cap(op))
                     if small_cap(op):
                         log(rank, f"NOTE: {name}: small path cap {small_cap(op)}")
@@ -1458,7 +1586,10 @@ def main():
                     # Expert, as the op arms' sd=1)
                     v4 = (model.shared or {}).get("fmt", "1x32") in ("v41", "pro")
                     pre_a = v4 and model.shared["fmt"] == "v41"
-                    if v4:
+                    if model.two is not None:
+                        sws = layer_weights(model.packed_shared)
+                        fd = k3_dense_fn(model, fa, sws or [model.packed_shared])
+                    elif v4:
                         fd = dsv4_dense_fn(model, fa, pre=pre_a)
                     else:
                         fd = dense_shared_fn(model, fa, args.aiter_dense, n_copies)
@@ -1470,9 +1601,10 @@ def main():
                             None,
                             mm,
                             kind="aiter",
-                            shared=True,
+                            shared=model.two is None,
                         )
                     )
+                    arms[-1].two = model.two
                     arms[-1].layer = f
                     if pre_a:
                         arms[-1].prep = model.sh_obj.prep
@@ -1520,6 +1652,8 @@ def main():
             def run_check(arm, label, T, salt, graph=False, mt=None):
                 ((x, w, ids),) = make_inputs(net, T, args.routing, rank, salt)
                 mt = mt if hint else None
+                if arm.two:
+                    (arm.two.x,) = arm.two.inputs(net, T, rank, salt)
                 if graph and T > 0:
                     sx, sw, sids = x.clone(), w.clone(), ids.clone()
                     arm.call(sx, sw, sids, mt)
@@ -1532,6 +1666,9 @@ def main():
                         net, T, args.routing, rank, salt + 1
                     )
                     sx.copy_(nx), sw.copy_(nw), sids.copy_(nids)
+                    if arm.two:
+                        arm.two.x.copy_(arm.two.inputs(net, T, rank, salt + 1)[0])
+                        arm.two.y.fill_(float("nan"))
                     if arm.prep is not None:
                         arm.prep(sx)
                     y.fill_(float("nan"))
@@ -1634,6 +1771,10 @@ def main():
                     rec["path"] = "small"
                 if fp8r:
                     rec["fp8_ranks"] = sorted(fp8r)
+                if arm.two:
+                    r2 = check_two(arm, model)
+                    rec.update(ok=ok and r2["ok"], shared=r2)
+                    ok = rec["ok"]
                 checks.append(rec)
                 log(rank, "CHECK " + json.dumps(rec))
                 log(
@@ -1654,11 +1795,15 @@ def main():
                 ]
                 torch.cuda.synchronize()
                 dist.barrier()
-                outs = []
+                outs, twos = [], []
                 for j, ((x, w, ids), ts) in enumerate(zip(ins, tss)):
                     if j % world == rank:
                         torch.cuda._sleep(40_000_000)
+                    if arm.two:
+                        (arm.two.x,) = arm.two.inputs(net, ts[rank], rank, 9100 + j)
                     outs.append(arm.call(x, w, ids, max(ts) if hint else None).clone())
+                    if arm.two:
+                        twos.append((arm.two.x, arm.two.y.clone()))
                 torch.cuda.synchronize()
                 if args.dump:
                     # the call's hint in the name: arms capped at another t_max make other calls
@@ -1701,6 +1846,11 @@ def main():
                     )
                     if fp8r:
                         rec["fp8_ranks"] = sorted(fp8r)
+                    if arm.two:
+                        arm.two.x, arm.two.y = twos[j]
+                        r2 = check_two(arm, model)
+                        rec.update(ok=ok and r2["ok"], shared=r2)
+                        ok = rec["ok"]
                     checks.append(rec)
                     log(rank, "CHECK " + json.dumps(rec))
                     log(
@@ -1759,6 +1909,12 @@ def main():
                     net, t_rank, args.routing, rank, salt=20000 + 100 * ti, n=N_SETS
                 )
                 sx, sw, sids = (t.clone() for t in sets[0])
+                sets2 = None
+                if model.two is not None:
+                    sets2 = model.two.inputs(
+                        net, t_rank, rank, 20000 + 100 * ti, N_SETS
+                    )
+                    model.two.x = sets2[0].clone()
                 graphs = {}
                 mt = t_top if hint else None
                 n_chain = max(1, args.chain)
@@ -1774,6 +1930,7 @@ def main():
                         if n_chain > 1 and (n_chain - 1) % n_copies == layer
                         else None
                     )
+                    z_ref = arm.two.y.clone() if arm.two else None
                     torch.cuda.synchronize()
                     dist.barrier()
                     g = torch.cuda.CUDAGraph()
@@ -1789,6 +1946,8 @@ def main():
                             g.replay()
                             torch.cuda.synchronize()
                             same = bool(torch.equal(y, y_ref))
+                            if arm.two:
+                                same &= same_two(arm, z_ref)
                             dmax = (
                                 float((y.float() - y_ref.float()).abs().max())
                                 if y.numel()
@@ -1830,6 +1989,8 @@ def main():
                     for k in range(n):
                         s = sets[k % N_SETS]
                         sx.copy_(s[0]), sw.copy_(s[1]), sids.copy_(s[2])
+                        if sets2 is not None:
+                            model.two.x.copy_(sets2[k % N_SETS])
                         if arm.prep is not None:
                             arm.prep(sx)
                         if flush_buf is not None:

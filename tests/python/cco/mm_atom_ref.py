@@ -28,8 +28,11 @@ The Triton kernels are copied from ATOM 5a35ba5b0 (atom/model_ops/blockscale_ker
 ``fp8_groups`` / ``quantize_fp8_kernel``, atom/model_ops/swiglu_oai.py ``_swiglu_oai_kernel``); the GEMMs are
 the AITER call ATOM's ``native_quant_linear`` makes for a (16, 16)-preshuffled MXFP8 1x32 weight. MXFP4 weights
 (``shared_expert_fp4``): ATOM's default gfx950 ``gemm_a4w4_quant`` branch, AITER's per_1x32 FP4 quant and
-``gemm_a4w4``.
+``gemm_a4w4``. Kimi K3 (``shared_expert_bf16``): KimiMLP.forward with BF16 weights, AITER's tuned ``gemm_a16w16`` and
+``_situ_and_mul_kernel`` of atom/model_ops/kimi_k3/activations.py (ATOM 16d14fe5e).
 """
+
+import functools
 
 import torch
 import triton
@@ -213,6 +216,73 @@ def atom_fp4_weights(w1, w1_s, w2, w2_s):
         for t in (w1_s, w2_s)
     ]
     return w[0], s[0], w[1], s[1]
+
+
+@triton.jit
+def _situ_and_mul_kernel(
+    x_ptr,
+    y_ptr,
+    D,
+    stride_xm,
+    stride_ym,
+    beta,
+    inv_beta,
+    linear_beta,
+    inv_linear_beta,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = col < D
+    g = tl.load(x_ptr + row * stride_xm + col, mask=mask, other=0.0).to(tl.float32)
+    u = tl.load(x_ptr + row * stride_xm + D + col, mask=mask, other=0.0).to(tl.float32)
+    y = beta * (2.0 * tl.sigmoid(2.0 * g * inv_beta) - 1.0) * tl.sigmoid(g)
+    y = y * (linear_beta * (2.0 * tl.sigmoid(2.0 * u * inv_linear_beta) - 1.0))
+    tl.store(y_ptr + row * stride_ym + col, y.to(y_ptr.dtype.element_ty), mask=mask)
+
+
+def situ_and_mul(x, beta=4.0, linear_beta=25.0):
+    """[M, 2 D] (gate | up) -> [M, D] in ``x``'s dtype."""
+    m, d = x.shape[0], x.shape[1] // 2
+    y = torch.empty((m, d), dtype=x.dtype, device=x.device)
+    b, lb = float(beta), float(linear_beta)
+    _situ_and_mul_kernel[(m, triton.cdiv(d, 1024))](
+        x, y, d, x.stride(0), y.stride(0), b, 1.0 / b, lb, 1.0 / lb, BLOCK=1024
+    )
+    return y
+
+
+@functools.cache
+def _tuned_bf16(m, n, k):
+    """AITER's tuned kernel for ``m`` rows of an ``[n, k]`` BF16 GEMM: its row for ``m``, else (AITER would fall back to
+    torch) the one tuned for the next larger row count, or the last. Within 2 % of the fastest tuned kernel at 1 to 16384
+    rows of K3's two GEMMs.
+    """
+    from aiter import tuned_gemm as tg
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+
+    bf16 = "torch.bfloat16"
+    head = (get_gfx_runtime(), get_cu_num())
+    tail = (n, k, False, bf16, bf16, False, False)
+    cfg = tg.get_GEMM_A16W16_config_()
+    rows = {q[2]: v for q, v in cfg.items() if q[:2] == head and q[3:] == tail}
+    if not rows:
+        return "untuned"
+    at = min((t for t in rows if t >= m), default=max(rows))
+    cfg.setdefault((*head, m, *tail), rows[at])
+    return f"{at}: {rows[at]['kernelName']}"
+
+
+def bf16_linear(x, w):
+    from aiter.tuned_gemm import tgemm
+
+    _tuned_bf16(x.shape[0], *w.shape)
+    return tgemm.mm(x, w, None, otype=torch.bfloat16)
+
+
+def shared_expert_bf16(x, w1, w2, *, beta=4.0, linear_beta=25.0):
+    """KimiMLP.forward: bf16 ``x`` [T, hidden], ``w1`` [2 * inter, hidden] (gate | up), ``w2`` [hidden, inter]."""
+    return bf16_linear(situ_and_mul(bf16_linear(x, w1), beta, linear_beta), w2)
 
 
 def moe_out(routed, shared):

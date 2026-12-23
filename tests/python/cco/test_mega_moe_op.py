@@ -29,7 +29,7 @@ refuses. MiniMax M3's small path (``small=``, ``max_tokens=``), alone and mixed 
 one on an instance, and its shared expert in the op (``shared_inter=``) on both paths; skipped where the path is
 off. DeepSeek V4.1 Flash with its 384 experts: 96 a rank
 on 4 ranks through every big-path case, and its small path at EP4 and EP8. Kimi K3's routed experts (112 a
-rank, top-16, ``act="situv2"``) on both paths.
+rank, top-16, ``act="situv2"``) on both paths, and its shared expert as a second output.
 """
 
 from __future__ import annotations
@@ -288,6 +288,7 @@ def test_the_largest_token_count():
     assert not bad, bad
 
 
+@pytest.mark.ci_full
 @_gpus(2)
 def test_two_ranks():
     recs = _run_cases("--case", "all", world=2)
@@ -318,6 +319,7 @@ def test_small_path_m3():
         assert not bad, (key, bad)
 
 
+@pytest.mark.ci_full
 @requires_world
 def test_small_path_kimi_k3():
     """Kimi K3 (896 experts, top-16, a token row of three and a half 1024-value chunks) on an m_max 256 instance (the
@@ -442,6 +444,35 @@ def test_shared_expert_against_a_torch_reference(world):
 
 
 @requires_world
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(("--no-warmup",), id="decode"),
+        pytest.param(("--m-max", "8192"), id="both_paths", marks=pytest.mark.ci_full),
+        pytest.param(
+            ("--m-max", "8192", "--comb-rows", "fp8", "--no-warmup"),
+            id="fp8_rows",
+            marks=pytest.mark.ci_full,
+        ),
+    ],
+)
+def test_kimi_k3_shared_expert(args):
+    """Kimi K3's shared expert as the op's second output (``shared_hidden=7168, shared_inter=6144``, BF16 weights,
+    ``shared_x=``): 1 to 512 tokens on an m_max 512 instance, or 1 to 6000 (two passes) on an m_max 8192 one, uneven
+    calls with an empty rank, two layers' weights, into the op's buffer and a caller's ``shared_out=``, and a graph
+    replayed with new inputs. The routed rows are a routed-only op's bit for bit, up to 256 tokens also checked against
+    the torch reference, the shared ones a torch reference's within one BF16 rounding or so; after ``warmup()`` (``both_paths``) no call builds a kernel. And what a call
+    refuses."""
+    recs = _run_cases("--case", "shared2", "--net", "k3", *args)
+    assert all(c == 512 for c in _small_ran(recs)), recs["path"]
+    for key in ("shared2", "warmup"):
+        bad = [(i, r) for i, r in enumerate(recs[key]) if not r["ok"]]
+        assert not bad, (key, bad)
+    for r in recs["refusals"]:
+        assert all(v.startswith("rejected: ValueError") for v in r.values()), r
+
+
+@requires_world
 def test_calls_past_one_pass():
     """M3 at m_max 32768 on 8 ranks: one pass holds 16384 tokens, so larger calls run as two
     (``case_passes``)."""
@@ -468,6 +499,12 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
             "k3_ep4",
             "k3_small_wrong_act",
             "k3_shared",
+            "k3_shared_inter_alone",
+            "k3_shared_hidden_alone",
+            "k3_shared_hidden_latent",
+            "k3_shared_hidden_swigluoai",
+            "shared_hidden_other_shape",
+            "ranks_differ_shared_hidden",
             "from_aiter_bad_shape",
             "experts_over_128_per_rank",
             "w1_2gib",
@@ -480,8 +517,8 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
         assert r["weights_not_preshuffled_type"].startswith("rejected: TypeError"), r
         assert r["from_aiter_ok"] == "accepted", r
         assert r["experts_128_per_rank"] == "accepted", r
-        assert r["k3"] == r["k3_small"] == "accepted", r
-        assert "outside the op" in r["k3_shared"], r
+        assert r["k3"] == r["k3_small"] == r["k3_shared_hidden"] == "accepted", r
+        assert "shared_hidden=7168" in r["k3_shared"], r
         assert r["small_coh_wide_fp8"] == "accepted", r
         for key in ("small_wrong_act", "small_shared_v4_pro"):
             assert r[key].startswith("rejected: ValueError"), (key, r)
