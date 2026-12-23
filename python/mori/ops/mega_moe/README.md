@@ -438,7 +438,9 @@ Why these choices (measured on MI355X):
   source starts when the dispatch chunks with its rows have landed. Each rank
   decides this on the GPU. Mean of 24 zipf routings at T 4096-16384, FP8 rows,
   8 ranks: +11% to +17% (V4.1 Flash), +7% to +9% (V4 Pro), +14% to +19%
-  (MiniMax M3).
+  (MiniMax M3). With the fused shared expert, MiniMax M3 (8 ranks, FP8 rows)
+  gains 2% at T 2048 and 4096, where the shared tiles run in the same launch,
+  and 12% to 15% from 8192.
 - A light rank that ran the build of its own few tokens held back the whole
   call: with the rule above, calls with uneven token counts and FP8 rows take
   13-27% less time.
@@ -685,30 +687,30 @@ Ranks with different token counts: on 8 ranks 700 / 600 / 520 / 640 / 700 /
 | Kimi K3 EP8 | +8% / +8% / +1% | +19% / +31% / +23% |
 
 Skewed routing (`--routing zipf`: the busiest rank gets about twice the rows
-of an average one). V4.1 Flash, V4 Pro and MiniMax M3 on 8 ranks: means of 24
-routings.
+of an average one). V4.1 Flash, V4 Pro and MiniMax M3 on 8 ranks, and
+MiniMax M3 on 4: means of 24 routings.
 
 FP8 rows:
 
 | T | V4.1 Flash EP8 | V4.1 Flash EP4 | V4 Pro EP8 | V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 | Kimi K3 EP8 |
 |---|---|---|---|---|---|---|---|
-| 513 | -9% | +3% | +2% | +5% | +30% | +17% | +8% |
-| 1024 | -5% | +4% | +2% | +21% | +35% | +26% | +13% |
-| 2048 | +5% | +20% | +2% | +51% | +41% | +58% | +8% |
-| 4096 | 0% | 0% | +4% | +67% | +46% | +69% | +10% |
-| 8192 | +1% | +2% | -2% | +63% | +54% | +58% | +9% |
-| 16384 | -8% | +6% | -3% | +75% | +62% | +74% | +9% |
+| 513 | -10% | +3% | +4% | +5% | +28% | +17% | +8% |
+| 1024 | -3% | +4% | +8% | +21% | +38% | +28% | +13% |
+| 2048 | +13% | +20% | +8% | +51% | +55% | +63% | +8% |
+| 4096 | +11% | 0% | +7% | +67% | +73% | +75% | +10% |
+| 8192 | +16% | +2% | +8% | +63% | +82% | +82% | +9% |
+| 16384 | +13% | +6% | +8% | +75% | +92% | +94% | +9% |
 
 BF16 rows:
 
 | T | V4.1 Flash EP8 | V4.1 Flash EP4 | V4 Pro EP8 | V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 | Kimi K3 EP8 |
 |---|---|---|---|---|---|---|---|
-| 513 | -6% | +8% | 0% | +5% | +36% | +26% | +8% |
-| 1024 | +12% | +28% | +9% | +50% | +54% | +49% | +16% |
-| 2048 | +21% | +50% | +11% | +101% | +70% | +100% | +21% |
-| 4096 | +21% | +47% | +19% | +117% | +85% | +103% | +18% |
-| 8192 | +21% | +54% | 0% | +119% | +93% | +102% | +15% |
-| 16384 | +21% | +59% | +13% | +132% | +44% | +105% | - |
+| 513 | -3% | +8% | +3% | +5% | +33% | +23% | +8% |
+| 1024 | +6% | +28% | +9% | +50% | +51% | +52% | +16% |
+| 2048 | +22% | +50% | +12% | +101% | +80% | +95% | +21% |
+| 4096 | +26% | +47% | +17% | +117% | +104% | +113% | +18% |
+| 8192 | +28% | +54% | +13% | +119% | +116% | +126% | +15% |
+| 16384 | +30% | +59% | +13% | +132% | +69% | +128% | - |
 
 With the fused shared expert (`shared_inter` 2304 on DeepSeek V4.1 Flash,
 3072 on DeepSeek V4 Pro and MiniMax M3), BF16 rows, warm, decode (small path,
