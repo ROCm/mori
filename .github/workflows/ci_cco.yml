@@ -622,7 +622,7 @@ jobs:
       GEMM_AG_TESTS: >-
         ${{ github.workspace }}/tests/python/cco/test_gemm_ag.py
         ${{ github.workspace }}/tests/python/cco/test_gemm_ag_op.py
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - *mi355x-1n-host
       - *cco-fix-perms

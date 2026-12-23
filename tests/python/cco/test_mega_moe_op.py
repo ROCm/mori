@@ -505,6 +505,7 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
             "k3_shared_hidden_swigluoai",
             "shared_hidden_other_shape",
             "ranks_differ_shared_hidden",
+            "ranks_differ_m_max_same_pass",
             "from_aiter_bad_shape",
             "experts_over_128_per_rank",
             "w1_2gib",

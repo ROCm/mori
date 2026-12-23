@@ -1157,7 +1157,11 @@ def case_reject(comm, world):
         "ranks_differ_comb_rows": dict(comb_rows="fp8" if r0 else "bf16"),
         "ranks_differ_m_max": dict(m_max=256 if r0 else 1024),
         **(
-            {"ranks_differ_shared_hidden": {**k3, **(k3_sh2 if r0 else {})}}
+            {
+                "ranks_differ_shared_hidden": {**k3, **(k3_sh2 if r0 else {})},
+                # both run passes of 4096 tokens
+                "ranks_differ_m_max_same_pass": dict(k3, m_max=4096 if r0 else 8192),
+            }
             if world == 8
             else {}
         ),

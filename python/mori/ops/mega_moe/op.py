@@ -1069,12 +1069,13 @@ class MegaMoeOp:
         self._closed = False
 
     def _agree(self) -> None:
-        """Every rank's small capacity, return rows, pass size and shared-expert mode, exchanged in a window of one
+        """Every rank's small capacity, return rows, ``m_max`` and shared-expert mode, exchanged in a window of one
         size on every rank; raises on every rank, naming the ones that differ."""
         pairs = (
             ("small=", self._small_cap),
             ("comb_rows=", int(self._b16)),
-            ("the pass size (m_max)", self.max_tok),
+            ("m_max=", self.m_max),  # not only max_tok: a call without max_tokens takes its path and passes from it
+            ("the pass size", self.max_tok),
             ("shared_inter=", int(bool(self.shared_inter))),
             ("shared_hidden=", self.shared_hidden),
         )

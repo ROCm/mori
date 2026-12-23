@@ -1076,7 +1076,8 @@ class SharedBf16:
         return self.y[:tokens]
 
     def rows(self, x, out, w, n: int) -> Rows:
-        """Rows ``x`` of a pass of ``n`` rows a rank into ``out`` (None: this instance's buffer), weights ``w``."""
+        """Rows ``x`` into ``out`` (None: this instance's buffer), weights ``w``; ``n``: the row count that picks the
+        tiles (this rank's, or the pass's: every rank launches its own)."""
         return Rows(self, x, self.output(x.shape[0]) if out is None else out, w, n)
 
     def warmup(self, n_max: int, w) -> None:
@@ -1088,7 +1089,7 @@ class SharedBf16:
             self.rows(x, y, w, n).run(32)
 
     def launch(self, r: Rows, act: bool, a: int, b: int) -> None:
-        """Sixteenths ``[a, b)`` of GEMM1 (``act``) or GEMM2 of ``r`` (the builds follow the call's rows, not the rank's)."""
+        """Sixteenths ``[a, b)`` of GEMM1 (``act``) or GEMM2 of ``r`` (the tiles of ``r.n`` rows)."""
         K, N = (self.hidden, self.inter) if act else (self.inter, self.hidden)
         tile = tile_of(self.g1_tiles if act else self.g2_tiles, r.n)
         nu = units_of(r.t, N, act, tile)
