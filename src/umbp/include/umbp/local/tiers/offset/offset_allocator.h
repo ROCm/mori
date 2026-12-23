@@ -121,10 +121,15 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
                                                  uint32 init_capacity = 128 * 1024,
                                                  uint32 max_capacity = (1 << 20));
 
+  // exact_fit: an allocation holds exactly its size (in granularity units)
+  // instead of its size class.  The allocator also finds a free hole of a
+  // request's own size (see __Allocator::allocate).  No padding, at the cost of
+  // a list scan when the request's bin is mixed or the larger bins are empty.
   static std::shared_ptr<OffsetAllocator> createAligned(uint64_t base, size_t size,
                                                         size_t min_alignment,
                                                         uint32 init_capacity = 128 * 1024,
-                                                        uint32 max_capacity = (1 << 20));
+                                                        uint32 max_capacity = (1 << 20),
+                                                        bool exact_fit = false);
 
   OffsetAllocator(const OffsetAllocator&) = delete;
   OffsetAllocator& operator=(const OffsetAllocator&) = delete;
@@ -138,6 +143,29 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
 
   std::vector<std::optional<OffsetAllocationHandle>> batch_allocate(
       const std::vector<size_t>& sizes);
+
+  // Bytes an allocation of `size` takes: rounded up to the size class (bin)
+  // the allocator searches and splits by, at most 12.5% more.  With exact_fit,
+  // rounded only to the granularity.  0 if too large.  allocate() counts only
+  // `size` as allocated, so a caller that wants its allocated bytes to match
+  // what is held asks for this size.
+  [[nodiscard]]
+  size_t allocationSize(size_t size) const;
+
+  // Whether allocate(size) would succeed now.
+  [[nodiscard]]
+  bool canAllocate(size_t size) const;
+
+  // Every node is in use (one per allocation and one per free range, up to
+  // max_capacity): allocate() fails whatever the free bytes.
+  [[nodiscard]]
+  bool nodeLimitReached() const;
+
+  // Bytes of the largest free range, exact.  allocate(size) succeeds for each
+  // size up to this value.  0 when no free range or no node is left.
+  // storageReport() and get_metrics() give only a lower bound.
+  [[nodiscard]]
+  size_t largestFreeRange() const;
 
   [[nodiscard]]
   OffsetAllocStorageReport storageReport() const;
@@ -172,7 +200,7 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
 
 class __Allocator {
  public:
-  __Allocator(uint32 size, uint32 init_capacity, uint32 max_capacity);
+  __Allocator(uint32 size, uint32 init_capacity, uint32 max_capacity, bool exact_fit = false);
   __Allocator(__Allocator&& other);
   ~__Allocator() = default;
   void reset();
@@ -181,12 +209,19 @@ class __Allocator {
   void free(OffsetAllocation allocation);
 
   uint32 allocationSize(OffsetAllocation allocation) const;
+  bool canAllocate(uint32 size) const;
+  bool nodeLimitReached() const { return m_freeOffset == m_max_capacity; }
+  uint32 largestFreeRange() const;
+  bool exactFit() const { return m_exact_fit; }
   OffsetAllocStorageReport storageReport() const;
   OffsetAllocStorageReportFull storageReportFull() const;
 
  private:
   uint32 insertNodeIntoBin(uint32 size, uint32 dataOffset);
   void removeNodeFromBin(uint32 nodeIndex);
+  void unlinkFromBin(uint32 nodeIndex);
+  uint32 findFreeBin(uint32 minBinIndex) const;  // a non-empty bin >= minBinIndex, or NO_SPACE
+  uint32 findFitInBin(uint32 size, uint32 max_nodes) const;  // in size's own bin
 
   struct Node {
     static constexpr NodeIndex unused = 0xffffffff;
@@ -202,6 +237,7 @@ class __Allocator {
   uint32 m_size;
   uint32 m_current_capacity;
   uint32 m_max_capacity;
+  bool m_exact_fit = false;
   uint32 m_freeStorage;
 
   uint32 m_usedBinsTop;

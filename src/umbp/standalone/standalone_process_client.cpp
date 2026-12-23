@@ -34,6 +34,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -171,6 +172,18 @@ void SetEnv(const char* name, bool value) { setenv(name, value ? "1" : "0", 1); 
 
 void SetEnv(const char* name, double value) { setenv(name, std::to_string(value).c_str(), 1); }
 
+// An unset value removes the variable that the client inherited.  Thus the
+// server applies the same default as the client.
+void SetEnv(const char* name, const std::optional<double>& value) {
+  if (value) {
+    SetEnv(name, *value);
+  } else {
+    unsetenv(name);
+  }
+}
+
+}  // namespace
+
 void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
   SetEnv("UMBP_STANDALONE_ADDRESS", address);
   SetEnv("UMBP_SIM_ENABLE", config.sim.enabled);
@@ -192,6 +205,9 @@ void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
   SetEnv("UMBP_SSD_DIR", config.ssd.storage_dir);
   SetEnv("UMBP_SSD_CAPACITY", config.ssd.capacity_bytes);
   SetEnv("UMBP_SSD_BACKEND", config.ssd.ssd_backend);
+  SetEnv("UMBP_SSD_LAYOUT", std::string(config.ssd.layout_mode == UMBPSsdLayoutMode::OffsetAllocator
+                                            ? "offset_allocator"
+                                            : "segmented_log"));
   SetEnv("UMBP_SSD_HIGH_WM", config.ssd.high_watermark);
   SetEnv("UMBP_SSD_LOW_WM", config.ssd.low_watermark);
   SetEnv("UMBP_SPDK_BDEV", config.ssd.spdk_bdev_name);
@@ -219,6 +235,8 @@ void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
     SetEnv("UMBP_DISTRIBUTED_DRAM_PAGE_SIZE", *config.page_size);
   }
 }
+
+namespace {
 
 class ScopedBootstrapLock {
  public:
