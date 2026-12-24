@@ -36,7 +36,9 @@
 
 #include "mori/io/common.hpp"
 #include "mori/utils/hip_compat.hpp"
+#include "mori/utils/mori_log.hpp"
 #include "src/io/fabric/copy_plan.hpp"
+#include "src/io/fabric/sdma_copy.hpp"
 #include "src/io/fabric/vpod_topology.hpp"
 
 namespace mori::umbp::l1 {
@@ -220,6 +222,11 @@ class FabricMemoryApi final : public MemoryApi {
  public:
   explicit FabricMemoryApi(std::string kernel_path) : kernel_path_(std::move(kernel_path)) {
     if (kernel_path_.empty()) throw std::invalid_argument("native L1 FABRIC needs a kernel path");
+    if (sdma_) {
+      MORI_UMBP_INFO(
+          "[L1Fabric] UMBP_L1_FABRIC_COPY_SDMA: copies go to the destination GPU's SDMA "
+          "engines, and to the copy kernel when those do not take one");
+    }
   }
   ~FabricMemoryApi() override {
     // Unknown completion is not a free notification. Leave the HIP mappings,
@@ -370,6 +377,24 @@ class FabricMemoryApi final : public MemoryApi {
     // Match the MORI-IO multi-segment copy budget.
     auto plan = fabric::PlanCopy(std::move(segments), 1536, true, true);
     if (!plan.error.empty()) return Failed(plan.error);
+    // UMBP_L1_FABRIC_COPY_SDMA: the same merged segments on the destination
+    // GPU's SDMA engines, which leaves its compute units to the engine serving
+    // on it. A copy the engines did not take, or did not finish, is done again
+    // by the kernel below: by then none of it is in flight.
+    if (sdma_ && fabric::SdmaCopyUsable()) {
+      std::string sdma_error;
+      if (auto sdma = fabric::SdmaCopy::Submit(dst_device, plan.segments, &sdma_error)) {
+        switch (sdma->Wait()) {
+          case fabric::SdmaCopy::State::kDone:
+            return {true, true, {}};
+          case fabric::SdmaCopy::State::kUnknown:
+            return Unknown("FABRIC SDMA copy: " + sdma->error());
+          default:
+            sdma_error = sdma->error();
+        }
+      }
+      MORI_UMBP_WARN("[L1Fabric] SDMA copy not done ({}), using the copy kernel", sdma_error);
+    }
     bool submitted = false;
     for (auto& dispatch : plan.dispatches) {
       const hipError_t err = std::visit(
@@ -448,10 +473,17 @@ class FabricMemoryApi final : public MemoryApi {
       if (copy.module) (void)hipModuleUnload(copy.module);
       return nullptr;
     }
+    if (sdma_ && !mode_advised_) {
+      mode_advised_ = true;
+      const std::string advice = fabric::SdmaModeAdviceFor(device);
+      if (!advice.empty()) MORI_UMBP_WARN("[L1Fabric] UMBP_L1_FABRIC_COPY_SDMA: {}", advice);
+    }
     return &devices_.emplace(device, copy).first->second;
   }
 
   const std::string kernel_path_;
+  const bool sdma_ = fabric::EnvAsks("UMBP_L1_FABRIC_COPY_SDMA");
+  bool mode_advised_ = false;
   std::mutex mutex_;
   bool unknown_ = false;
   std::map<void*, std::unique_ptr<Mapping>> mappings_;

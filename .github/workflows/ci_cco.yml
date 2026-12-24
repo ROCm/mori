@@ -622,7 +622,8 @@ jobs:
       GEMM_AG_TESTS: >-
         ${{ github.workspace }}/tests/python/cco/test_gemm_ag.py
         ${{ github.workspace }}/tests/python/cco/test_gemm_ag_op.py
-    timeout-minutes: 60
+    # a full run: the MegaMoE step alone takes ~42 min (MORI_CI_FULL)
+    timeout-minutes: ${{ (github.event_name != 'pull_request' || inputs.full) && 150 || 90 }}
     steps:
       - *mi355x-1n-host
       - *cco-fix-perms
@@ -631,6 +632,23 @@ jobs:
       - *cco-start
       - *cco-build-mori
       - *cco-verify
+
+      - name: Check the gfx1250 fused operators' host rules (no gfx1250 needed)
+        run: |
+          # The five gfx1250 packages' window layouts, buckets, padding, shape rules and
+          # preshuffles are pure functions, so they run here. Their GPU cases need
+          # gfx1250, which no runner has, and skip. From /tmp, as the steps below, so
+          # the tests import the installed package.
+          $CT exec $CONTAINER bash -c "\
+            cd /tmp && \
+            timeout 300 python -m pytest -v -rs \
+              $GITHUB_WORKSPACE/tests/python/cco/test_gemm_ar_gfx1250.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_gemm_ar_decode_gfx1250.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_gemm_ar_auto_gfx1250.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_gemm_a2a_gfx1250.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_gemm_ag_gfx1250.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_a2a_gemm_gfx1250.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_ag_gemm_gfx1250.py"
 
       - name: Run CCO fused GEMM single-GPU kernel tests (a GPU per worker)
         run: |
@@ -751,14 +769,22 @@ jobs:
       # settles and retries around slow-to-return SDMA queues (anvil.cpp).
 
       - name: Run CCO MegaMoE op against a torch reference (8 ranks)
+        env:
+          # A launch has 600 s (kfd_settle.torchrun: then its ranks are closed and
+          # their output shown). Measured on MI355X with a cold FlyDSL cache: the
+          # longest launch ~260 s, a PR run ~13 min, a full run ~42 min.
+          MEGA_MOE_LIMIT: ${{ env.MORI_CI_FULL == '1' && '4200' || '1800' }}
         run: |
           # From /tmp for the packaging reason above. test_mega_moe_op.py runs the
-          # public MegaMoeOp on 8 ranks: several token counts on one instance,
-          # graph replay, back-to-back calls with a late rank and uneven token
-          # counts, and the constructor's refusals with SDMA on and off.
+          # public MegaMoeOp on 8, 4 and 2 ranks: several token counts on one
+          # instance, graph replay, back-to-back calls with a late rank and uneven
+          # token counts, the decode path, and the constructor's refusals with SDMA
+          # on and off; ci_full adds more models. test_mega_moe_small_layout.py
+          # checks the decode path's tables on the CPU.
           $CT exec -e MORI_ENABLE_SDMA=1 -e MORI_SOCKET_IFNAME=lo $CONTAINER bash -c "\
             cd /tmp && python -c 'import mori.ops.mega_moe as g; print(g.MegaMoeOp)' && \
-            timeout 1500 python -m pytest -v \
+            timeout $MEGA_MOE_LIMIT python -m pytest -v \
+              $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_small_layout.py \
               $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_op.py"
 
       - *cco-cleanup

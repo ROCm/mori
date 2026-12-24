@@ -27,7 +27,7 @@
 #     SPDX-License-Identifier: MIT
 #     Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Vendored from aiter ``aiter/ops/flydsl/kernels/tensor_shim.py`` at bc55ab2cc: only the definitions the
+"""Vendored from aiter ``aiter/ops/flydsl/kernels/tensor_shim.py`` at bc55ab2cc and, for the small-path kernel, 66f3ad1ee5: only the definitions the
 MegaMoE operator uses, unchanged. mori does not depend on aiter, so they are
 copied rather than imported."""
 
@@ -128,13 +128,7 @@ def ptr_buf_tensor(
 def buf_copy_atom(unit_bytes, elem=fx.Int32, cache_modifier=0):
     """Copy atom for a ``unit_bytes``-wide buffer access (0=cached, 2=nt).
 
-    ``cache_modifier`` is the instruction's raw aux/CPOL field, and its width is
-    architecture-dependent: two bits (sc0, nt) on CDNA3, but gfx1250 puts scope
-    bits above them and passes values like ``CPOL_DEV`` (0x10). It is therefore
-    NOT range-checked here -- a bound that fits one generation rejects a legal
-    value on another, which is what happened when this was briefly capped at 3
-    and five gfx1250 mxfp8 GEMM kernels stopped building. Callers that know
-    their own encoding bound it themselves; the M3 scorers do.
+    ``cache_modifier`` is the instruction's raw CPOL field; not range-checked.
     """
     if unit_bytes not in _BUF_COPY_ATOM:
         raise ValueError(
@@ -229,3 +223,34 @@ def _to_raw(v):
     if hasattr(v, "ir_value"):
         return _to_raw(v.ir_value())
     return ir.Value._CAPICreate(v._CAPIPtr)
+
+
+# GTensor takes MLIR scalar types (``T.f32``); the buffer views take fx classes.
+_FX_ELEM = {
+    "i8": fx.Int8,
+    "i16": fx.Int16,
+    "i32": fx.Int32,
+    "i64": fx.Int64,
+    "f16": fx.Float16,
+    "bf16": fx.BFloat16,
+    "f32": fx.Float32,
+}
+
+
+def _fx_elem(dtype):
+    """fx element class for an MLIR scalar type."""
+    key = str(dtype() if callable(dtype) else dtype)
+    try:
+        return _FX_ELEM[key]
+    except KeyError:
+        raise TypeError(f"no fx element class for MLIR type {key!r}") from None
+
+
+def _fx_value_elem(value):
+    """(fx element class, element count) of a scalar or vector SSA value."""
+    ty = extract_to_ir_values(value)[0].type
+    # Duck-typed vector check, as buffer_store did: this MLIR binding has no
+    # ir.VectorType.isinstance.
+    if hasattr(ty, "element_type"):
+        return _fx_elem(ty.element_type), ty.shape[0]
+    return _fx_elem(ty), 1
