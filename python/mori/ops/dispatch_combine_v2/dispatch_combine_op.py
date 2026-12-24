@@ -1804,6 +1804,7 @@ class EpDispatchCombineOp:
         return out
 
     def _check_pair(self, pair_size, pair_indices, peak, ct, weights):
+        """Checks a pair combine's arguments and returns the group's row count."""
         limit = self.pair_combine_rows(pair_size)
         topk = self.cfg.num_experts_per_token
         if limit == 0 or peak is None or peak > limit:

@@ -5757,6 +5757,8 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
       const unsigned long long me = fm & __ballot(rq == myPe);
       if (!me) continue;
       const int k = __popcll(fm & (me - 1ull));
+      // m is the sender's place in its pair group, which sets the landing row every
+      // member of the group writes the result to (lo).
       const int m = pairSize > 1 ? s % pairSize : 0;
       if (pairSize > 1 && t >= pairT) continue;
       const size_t lo = kLandOff + ((size_t)(m * pairT + t) * kRows + k) * kLlRowB;
@@ -5775,11 +5777,13 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
   unsigned char* const out = reinterpret_cast<unsigned char*>(args.outTokenBuf);
   // The group splits its N rows as divmod does: the first N % pairSize ranks take one more.
   const int pairN = N / pairSize, pairX = N - pairN * pairSize, pairF = pairX * (pairN + 1);
+  // Where row t of the group landed: its owner's slot of pairT rows, then its row in it.
   auto landTok = [&](const int t) {
     if (pairSize == 1) return t;
     if (t < pairF) return t / (pairN + 1) * pairT + t % (pairN + 1);
     return (pairX + (t - pairF) / pairN) * pairT + (t - pairF) % pairN;
   };
+  // A pair combine's map holds expert ids, so a rank is a division; a plain one holds slots.
   auto rankOf = [&](const int v) {
     if (pairSize == 1) return EpLlMapRank<kCfg>(v);
     return v >= 0 ? (int)((unsigned)v / (unsigned)kEpr) : -1;

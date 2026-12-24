@@ -3956,6 +3956,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             or cfg.world_size % pair_size
         ):
             return 0
+        # The landing rows are split evenly over the pair, so round down to a multiple.
         return geom["max_tok"] // pair_size * pair_size
 
     def _pull_or_push(self, pull, push):
