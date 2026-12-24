@@ -576,6 +576,20 @@ def test_constructor_refusals():
             MegaMoeInternodeOp(None, None, **kw)
 
 
+def test_closed_and_parts():
+    import pytest
+    from mori.ops.mega_moe import MegaMoeInternodeOp
+    from mori.ops.mega_moe.internode.prefill import Prefill
+
+    op = object.__new__(MegaMoeInternodeOp)
+    op._closed = True
+    for call in (op.stats, op.check, op.self_test):
+        with pytest.raises(RuntimeError, match="closed"):
+            call()
+    with pytest.raises(ValueError, match="parts"):  # before anything is launched
+        object.__new__(Prefill).scan([64] * 5, None)
+
+
 # --- the 16-rank run ----------------------------------------------------------------------------------------------
 
 

@@ -518,6 +518,8 @@ class Prefill(Rail):
 
     def scan(self, parts, ids) -> None:
         """A call's first launch: which rows of its parts, ``parts`` rows each, need the peer's node."""
+        if len(parts) >= PARTS:  # (the last one is the probe's)
+            raise ValueError(f"at most {PARTS - 1} leg parts a call, got {len(parts)}")
         c = max(-(-m // NQ) for m in parts)
         per = max(4, 1 << (-(-c // 64) - 1).bit_length())
         planes, none = (ids, self.pos, self.live), [0] * (4 - len(parts))

@@ -127,13 +127,15 @@ A new shape needs none of them: it runs on the big path with the defaults.
 ## Two nodes: `MegaMoeInternodeOp`
 
 `MegaMoeInternodeOp` runs the layer over 16 ranks on 2 nodes of 8 MI355X, one
-RDMA NIC a GPU, with the shared expert in the op. Rank `r` (node `r // 8`) owns
-experts `[r E / 16, (r + 1) E / 16)`. A call sends this rank's rows (1x32 MX
-fp8) to its rail peer, the same local rank on the other node, with GDA RDMA
-writes. The op opens rail connections only (no QP to any other rank), so it runs
-on rail-only fabrics. Each node runs its half of the experts on its own rows and
-the relayed ones; the peer node's bf16 sums of this rank's rows come back and
-are added: `y = bf16(f32(this node) + f32(peer node))`.
+ionic NIC (AMD Pollara) a GPU, with the shared expert in the op. Rank `r` (node
+`r // 8`) owns experts `[r E / 16, (r + 1) E / 16)`. A call sends this rank's
+rows (1x32 MX fp8) to its rail peer, the same local rank on the other node, with
+GDA RDMA writes. The op opens rail connections only (no QP to any other rank),
+so it runs on rail-only fabrics. Each node runs its half of the experts on its
+own rows and the relayed ones; the peer node's bf16 sums of this rank's rows
+come back and are added: `y = bf16(f32(this node) + f32(peer node))`. Regime D
+below writes the NIC's work requests itself, for ionic NICs only: on another NIC
+the constructor raises.
 
 | Network | `experts`, `hidden`, `inter`, `topk` | Activation | Shared expert | D | O |
 |---|---|---|---|---|---|

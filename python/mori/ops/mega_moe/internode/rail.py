@@ -205,6 +205,7 @@ def landed_bf16(base, u, w0, w1, w2, w3, late):
 
 # --- the ionic post -----------------------------------------------------------------------------------------------
 
+VENDOR = 0x1DD8  # ionic: AMD Pollara
 OP_WRITE = 0x21  # IONIC_V2_OP_RDMA_WRITE
 F_INL, F_SIG, F_COLOR = 4, 8, 16  # IONIC_V1_FLAG_*
 FD_W = 8  # int64 words of a context's descriptor
@@ -311,7 +312,8 @@ def post_desc(dc_ptr, win, peer, contexts, device):
     dc = rd(dc_ptr, 256)
     rank, world, lsa, lsar, _, conn = struct.unpack_from("<6i", dc, 0)
     eps, nqp = struct.unpack_from("<Qi", dc, 88)
-    assert conn == 3 and lsa > 0 and world % lsa == 0 and rank % lsa == lsar and nqp >= contexts, (rank, world, lsa, lsar, conn)
+    if conn != 3 or lsa <= 0 or world % lsa or rank % lsa != lsar or nqp < contexts:
+        raise RuntimeError(f"not a rail device communicator of {contexts} contexts: {(rank, world, lsa, lsar, conn, nqp)}")
     wp = peer * lsa + lsar
     rkeys, lkey, bias = struct.unpack_from("<QII", rd(win, 32), 16)
     keys = be(lkey) | (be(struct.unpack("<I", rd(rkeys + 4 * wp, 4))[0]) << 32)
@@ -321,10 +323,13 @@ def post_desc(dc_ptr, win, peer, contexts, device):
         ep = eps + 224 * qi
         e = rd(ep, 224)
         vendor = struct.unpack_from("<I", e, 0)[0]
+        if vendor != VENDOR:
+            raise RuntimeError(f"regime D writes the work requests of ionic NICs (AMD Pollara) only, got NIC vendor {vendor:#x}")
         wq, touch = struct.unpack_from("<II", e, 8)
         sq, dbr, num, dbv = (struct.unpack_from(f, e, 8 + o)[0] for f, o in (("<Q", 24), ("<Q", 56), ("<I", 76), ("<Q", 96)))
         cqn = struct.unpack_from("<I", e, 128 + 44)[0]  # 1: CCQE
-        assert vendor == 0x1DD8 and num >= 16 and num & (num - 1) == 0 and sq and dbr and wq == touch, (c, hex(vendor), num)
+        if num < 16 or num & (num - 1) or not sq or not dbr or wq != touch:
+            raise RuntimeError(f"context {c}: not a new ionic send queue: depth {num}, posted {wq}, rung {touch}")
         rows.append([ep + 8, sq, dbr, dbv, num | (qi << 32), keys, bias, (min(num, cqn) if cqn >= 64 else num) // 2])
     return torch.tensor([[v - (1 << 64) if v >> 63 else v for v in r] for r in rows], dtype=torch.int64, device=device)
 

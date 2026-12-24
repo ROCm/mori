@@ -179,7 +179,8 @@ class MegaMoeInternodeOp:
 
     Communicators: ``node_comm``, the node's 8-rank cco Communicator (one LSA team, uncached windows; rank = local rank);
     ``rail_comm``, the 16-rank one, rank ``node * 8 + local``. Size both with :meth:`vmm_bytes_for`, or build them with
-    :meth:`init_communicators`. The op asks for GDA rail connections only: QPs to the rail peer and to no other rank.
+    :meth:`init_communicators`. The op asks for GDA rail connections only: QPs to the rail peer and to no other rank. The
+    NICs must be ionic (AMD Pollara): regime D writes their work requests itself.
     """
 
     def __init__(self, node_comm, rail_comm, *, experts: int, topk: int, hidden: int, inter: int, m_max: int,
@@ -382,8 +383,7 @@ class MegaMoeInternodeOp:
         ``shared_x`` (an op built with ``shared_hidden``): the shared expert's input, bf16 ``[T, shared_hidden]``; the
         call returns ``(routed, shared)``, ``shared`` bf16 ``[T, shared_hidden]`` in ``shared_out`` if given, else a view
         of the op's buffer. The routed rows are those of the op without it."""
-        if self._closed:
-            raise RuntimeError("this MegaMoeInternodeOp has been closed")
+        self._check_open()
         if torch.cuda.current_device() != self.device.index:
             raise RuntimeError(f"the current device is cuda:{torch.cuda.current_device()}, the op is on {self.device}")
         t = self._check_inputs(x, topk_ids, topk_weights)
@@ -527,10 +527,15 @@ class MegaMoeInternodeOp:
             self._decode.add_layer(w)
         torch.cuda.synchronize(dev)
 
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("this MegaMoeInternodeOp has been closed")
+
     def stats(self, reset: bool = True) -> dict:
         """Calls per regime since the last reset, the node instances' ``m_max``, and what the landing checks counted since
-        construction, as [returned data, exchanged data] of D and of O / P: ``late_*``
-        came after their word and were waited for, ``lost_*`` never came (:meth:`check`). Waits for the device."""
+        construction, as [returned data, exchanged data] of D and of O / P: ``late_*`` came after their word and were
+        waited for, ``lost_*`` never came (:meth:`check`). Waits for the device."""
+        self._check_open()
         out = dict(calls=dict(self._calls), node_m_max=self.node_m_max)
         for name, rail in (("d", self._decode.rail), ("op", self._prefill)):
             v = rail.late.tolist() if rail is not None else [0, 0]
@@ -553,8 +558,7 @@ class MegaMoeInternodeOp:
     def self_test(self) -> None:
         """Check that each rail moves bytes to the rail peer and the node layer's copy engines move bytes between
         the node's GPUs; raise on a rank where they do not. Collective."""
-        if self._closed:
-            raise RuntimeError("this MegaMoeInternodeOp has been closed")
+        self._check_open()
         rails = ("D", self._decode.rail), ("O / P", self._prefill)
         bad = [name for name, rail in rails if rail is not None and not rail.probe()]
         for nd in self._nodes:

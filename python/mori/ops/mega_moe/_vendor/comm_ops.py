@@ -275,7 +275,9 @@ def store_i64_global(addr_i64, val):
 
 @flyc.jit
 def spin_until_ge_i64_system(addr_i64, val):
-    """Spin on a system-visible i64 word until it reaches ``val``; returns it. No acquire."""
+    """Spin on a system-visible i64 word until it reaches ``val``; returns it. The polls are monotonic (so is
+    ``load_i64_acquire``, for all its name): what the word announces must be loaded past the caches.
+    """
     cur = fx.Int64(load_i64_acquire(addr_i64))
     while cur < fx.Int64(val):
         fx.rocdl.s_sleep(1)
