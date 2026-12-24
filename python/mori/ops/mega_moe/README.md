@@ -69,6 +69,23 @@ Rules the code relies on:
   KB pad copy before the last word, and the return repeats the last packet. In
   the dispatch exactly one 4-byte copy goes between two copies; nowhere do two
   follow each other on a queue.
+
+  The margin is measured; it is not a documented guarantee of the copy engine.
+  On all links of 8 GPUs, with the other engine of each link busy, a kernel read
+  170 KB copies the moment their word landed: the last 4 KB, and a word in every
+  256 bytes of the rest.
+
+  | Copies behind the data | Trials | Stale reads |
+  |---|---|---|
+  | none | 82.7 M | 33,679, up to 10 us late |
+  | 40 KB | 92.6 M | 158 |
+  | 80 KB | 90.7 M | 0 |
+  | 160 KB | 87.5 M | 0 |
+  | 320 KB | 79.6 M | 0 |
+  | 640 KB | 65.2 M | 0 |
+
+  That was on MI355X (gfx950) with SDMA firmware 12, amdgpu 6.16.13 and ROCm
+  10.1. Another GPU, firmware or driver needs the measurement again.
 - **Written through, read once.** Rows and counters that another workgroup or
   rank reads are stored with `sc0 sc1`. The reader polls a counter with
   system-scope loads and touches the lines for the first time after it, so it

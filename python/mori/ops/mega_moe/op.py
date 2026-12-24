@@ -429,6 +429,7 @@ class MegaMoeOp:
         try:
             self._allocate(arena, send_slack)
             self._weights = expert_weights and self._bind(expert_weights)
+            torch.cuda.synchronize()  # a copy _bind made is there for a call on any stream
         except Exception:
             self.close()
             raise
@@ -760,7 +761,10 @@ class MegaMoeOp:
             raise RuntimeError(
                 f"the current device is cuda:{torch.cuda.current_device()}, this MegaMoeOp is on {self.device}"
             )
-        w = self._weights if expert_weights is None else self._bind(expert_weights)
+        w = self._weights
+        if expert_weights is not None:
+            with torch.cuda.stream(stream):  # _bind copies weights that are not contiguous (None: the current stream)
+                w = self._bind(expert_weights)
         if w is None:
             raise ValueError("no weights: pass expert_weights= here or bind them at construction")
         tokens = self._check_inputs(x, topk_ids, topk_weights)
@@ -904,7 +908,7 @@ class MegaMoeOp:
     # --- the call's checks ----------------------------------------------------------------------
 
     def _bind(self, weights) -> MegaMoeWeights:
-        """``weights`` checked and viewed as the kernel's bytes."""
+        """``weights`` checked and viewed as the kernel's bytes, copied on the current stream where not contiguous."""
         if not isinstance(weights, MegaMoeWeights):
             raise TypeError(
                 "expert_weights must be a MegaMoeWeights (preshuffle_weights, or MegaMoeWeights.from_aiter), "

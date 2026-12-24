@@ -39,6 +39,7 @@ import json
 import os
 import sys
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -943,6 +944,36 @@ def case_wide(comm, model, world):
             op.warmup()
             res[f"wide_{rows}"] = case_correct(op, model, world, WIDE_PLAN, (256,))
     return res
+
+
+def case_streams(comm, model, world):
+    """Weights that are not contiguous: the op's copy of them is in order with the launch, for a call on another stream than
+    the current one, which is held up, and for weights bound at construction."""
+    m, hold = 128, 200_000_000  # cycles, about 0.1 s
+    x, ids, wts = model.inputs(model.rank, m, 1800)
+    gaps = MegaMoeWeights(*(torch.stack((t, ~t), -1)[..., 0] for t in model.packed[:4]))
+    with _make(comm, 256, expert_weights=model.packed) as op:
+        right = op(x, wts, ids).clone()
+        out = torch.empty_like(right)
+        torch.cuda.synchronize()
+        dist.barrier()
+        torch.cuda._sleep(hold)
+        op(x, wts, ids, expert_weights=gaps, out=out, stream=torch.cuda.Stream())
+        torch.cuda.synchronize()
+        call = bool(torch.equal(out, right))
+        comm.barrier()
+    allocate = MegaMoeOp._allocate
+
+    def held_up(self, *a):
+        allocate(self, *a)
+        torch.cuda._sleep(hold)
+
+    with mock.patch.object(MegaMoeOp, "_allocate", held_up):
+        with _make(comm, 256, expert_weights=gaps):
+            bound = torch.cuda.current_stream().query()
+            torch.cuda.synchronize()
+            comm.barrier()
+    return {"ok": call and bound, "checks": [call, bound]}
 
 
 def case_stale(op, model, model_b, world):
@@ -2012,6 +2043,8 @@ def main():
                 if k3:
                     results.append(("big", case_big(op, model, world)))
             results.append(("p2p", case_p2p(comm, model, world, m_max)))
+            if args.net == "flash64":
+                results.append(("streams", case_streams(comm, model, world)))
             if args.net == "flash" and world == 4:
                 results.extend(case_merged(comm, model, world, "fp8").items())
         elif args.case == "small" and small:

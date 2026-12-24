@@ -154,6 +154,13 @@ def test_one_instance_serves_two_layers_with_out(cases):
 
 
 @requires_world
+def test_noncontiguous_weights_are_copied_before_they_are_read(cases):
+    """The op copies such weights itself: on the call's stream, or before the constructor returns."""
+    bad = [(i, r["checks"]) for i, r in enumerate(cases["streams"]) if not r["ok"]]
+    assert not bad, bad
+
+
+@requires_world
 def test_rows_past_the_send_buffer_take_the_p2p_fallback(cases):
     """``send_slack=0.25``: some rows must take the fallback, and the output stays right, each row summed in its slot."""
     recs = cases["p2p"]

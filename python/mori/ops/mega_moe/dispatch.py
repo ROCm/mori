@@ -63,7 +63,7 @@ from .device import (
 #: values an e8m0 scale covers; f32(1 / 448), fp8's largest value inverted
 GROUP, _INV_FP8_MAX = 32, 0x3B124925
 #: a ready word vouches only for bytes with at least this many bytes of its queue's copies behind them: part of a copy can
-#: land after copies posted behind it (README.md, "160 KB behind a word")
+#: land after copies posted behind it (measured, not specified: README.md, "160 KB behind a word")
 READY_MARGIN = 160 << 10
 #: a ``need`` word: chunks in the low bits, from NEED_ROWS on the run's rows through the expert's group (``in_order``; else 0)
 NEED_ROWS = 10
