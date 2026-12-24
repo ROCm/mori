@@ -19,7 +19,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Host only: how an XGMI SDMA transfer is cut and which engines it gets.
+// Host only: which engines an XGMI SDMA transfer gets.
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -36,14 +36,6 @@ using Engines = std::vector<uint32_t>;
 
 int main() {
   try {
-    CHECK(SplitSegments({}, 8).empty());
-    const auto pieces = SplitSegments({{100, 1000, 8}, {200, 2000, 17}, {300, 3000, 1}}, 8);
-    CHECK(pieces.size() == 5);
-    CHECK(pieces[0].src == 100 && pieces[0].dst == 1000 && pieces[0].size == 8);
-    CHECK(pieces[2].src == 208 && pieces[2].dst == 2008 && pieces[2].size == 8);
-    CHECK(pieces[3].src == 216 && pieces[3].dst == 2016 && pieces[3].size == 1);
-    CHECK(pieces[4].src == 300 && pieces[4].size == 1);
-
     // One engine per link, on even bits: the odd neighbour is free.
     CHECK((PickEngines(0x10, 0x4544, 16, 0) == Engines{0x10, 0x20}));
     // The neighbour is another peer's.

@@ -21,21 +21,9 @@
 // SOFTWARE.
 #include "src/io/xgmi/sdma_plan.hpp"
 
-#include <algorithm>
+#include <cstddef>
 
 namespace mori::io::xgmi {
-
-std::vector<CopySegment> SplitSegments(const std::vector<CopySegment>& segments,
-                                       uint64_t maxBytes) {
-  std::vector<CopySegment> pieces;
-  pieces.reserve(segments.size());
-  for (const CopySegment& segment : segments) {
-    for (uint64_t at = 0; at < segment.size; at += maxBytes) {
-      pieces.push_back({segment.src + at, segment.dst + at, std::min(maxBytes, segment.size - at)});
-    }
-  }
-  return pieces;
-}
 
 std::vector<uint32_t> PickEngines(uint32_t recommended, uint32_t others, uint32_t engineCount,
                                   uint32_t peerIndex) {

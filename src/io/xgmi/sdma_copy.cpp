@@ -204,22 +204,22 @@ std::shared_ptr<SdmaCopy> SdmaCopy::Submit(const SdmaRoute& route,
                                            const std::vector<CopySegment>& segments,
                                            std::string* error) {
   if (*error = SdmaUnavailableReason(); !error->empty()) return nullptr;
-  const std::vector<CopySegment> pieces = SplitSegments(segments, kSdmaMaxCopyBytes);
   std::shared_ptr<SdmaCopy> copy(new SdmaCopy());
   copy->startNs_ = NowNs();
-  copy->pending_.reserve(pieces.size());
-  for (size_t i = 0; i < pieces.size(); ++i) {
+  copy->pending_.reserve(segments.size());
+  for (size_t i = 0; i < segments.size(); ++i) {
     hsa_signal_t signal{};
     if (!Signals().Acquire(&signal)) {
       copy->error_ = "hsa_amd_signal_create failed";
       break;
     }
     hsa_signal_store_relaxed(signal, 1);
+    // Whole, not cut: one copy of 64 MiB is faster than eight on both engines.
     // ROCr copies on the source agent's engine: the local GPU's, also for a read.
     const hsa_status_t status = hsa_amd_memory_async_copy_on_engine(
-        reinterpret_cast<void*>(pieces[i].dst), hsa_agent_t{route.peerAgent},
-        reinterpret_cast<const void*>(pieces[i].src), hsa_agent_t{route.localAgent}, pieces[i].size,
-        0, nullptr, signal,
+        reinterpret_cast<void*>(segments[i].dst), hsa_agent_t{route.peerAgent},
+        reinterpret_cast<const void*>(segments[i].src), hsa_agent_t{route.localAgent},
+        segments[i].size, 0, nullptr, signal,
         static_cast<hsa_amd_sdma_engine_id_t>(route.engines[i % route.engines.size()]),
         /*force_copy_on_sdma=*/true);
     if (status != HSA_STATUS_SUCCESS) {

@@ -44,7 +44,7 @@ from mori.io import (
 pytestmark = pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
 
 GUARD = 4096
-# Under the size hipMemcpy copies with a kernel, around the largest single copy, and odd sizes.
+# Under and over the size up to which hipMemcpy copies with a kernel, and odd sizes.
 SIZES = [1, 7, 4096, 65537, (1 << 20) - 3, (8 << 20) + 5, 20 << 20]
 
 
