@@ -496,8 +496,8 @@ The master logs sessions as they start and end.
   forced on purpose. After every step, a block that a pool held or the store
   was given is in a pool or in the store, unless the store dropped it while
   no pool had it. Every fifth seed runs without the master.
-- Checked while writing this: each of 69 small changes that break one of
-  the above (33 in the pool manager, 26 in the directory, 4 in the client, 4
+- Checked while writing this: each of 72 small changes that break one of
+  the above (33 in the pool manager, 29 in the directory, 4 in the client, 4
   in the index, 2 in the wiring) makes at least one of these tests fail.
 
 ## 10. Known limits
