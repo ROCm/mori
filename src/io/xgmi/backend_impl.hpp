@@ -119,6 +119,24 @@ class XgmiBackend : public Backend {
   void LoadScatterGatherModule(const std::string& hsacoPath);
   hipFunction_t GetScatterGatherFunc(int deviceId);
 
+  struct ScatterGatherBuffer {
+    // Bound retained storage to 192 KiB on each side per active stream.
+    static constexpr size_t kMaxSegments = 8192;
+    ~ScatterGatherBuffer();
+    // Allocates on first use. False if there is no device buffer to use.
+    bool Init();
+    // The pinned area, or nullptr while its previous upload is still pending.
+    size_t* AcquireHost();
+
+    std::mutex mu;
+    size_t* host{nullptr};
+    size_t* device{nullptr};
+    hipEvent_t uploaded{nullptr};
+    bool initialized{false};
+    bool hostUsable{false};
+  };
+  ScatterGatherBuffer& GetScatterGatherBuffer(hipStream_t stream);
+
  private:
   void InitializeP2PAccess();
   std::optional<int> ResolveVisibleDeviceId(const MemoryDesc& desc) const;
@@ -226,11 +244,12 @@ class XgmiBackend : public Backend {
   std::atomic<bool> exportedMemory_{false};
   std::unordered_map<EngineKey, bool> peerOnThisNodeSeen_;  // guarded by remoteEnginesMu
   int myPid{0};
-  // Guards the three below: transfers load the kernel lazily, per device.
+  // Guards lazy module loading and the buffer map. Each buffer has its own submission lock.
   std::mutex scatterGatherMu_;
   std::string scatterGatherHsacoPath_;
   std::vector<hipModule_t> scatterGatherModules_;
   std::vector<hipFunction_t> scatterGatherFuncs_;
+  std::unordered_map<hipStream_t, ScatterGatherBuffer> scatterGatherBuffers_;
 };
 
 }  // namespace io

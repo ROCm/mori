@@ -21,6 +21,7 @@
 // SOFTWARE.
 // CPU-only: also runnable with c++ -std=c++17 -I. this.cpp copy_plan.cpp.
 #include <algorithm>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -182,6 +183,66 @@ int main() {
       invalid = true;
     }
     CHECK(invalid);
+
+    // SDMA ops: every byte of every segment once, in order, within the limits.
+    CHECK(PlanSdmaOps({}).empty());
+    auto ops = PlanSdmaOps({{1000, 5000, 10}, {2000, 7000, 25}, {3000, 9000, 4}}, 2, 10);
+    // 10 | 10 10 5 | 4 -> five entries, two per op.
+    CHECK(ops.size() == 3);
+    uint64_t expectSrc[] = {1000, 2000, 2010, 2020, 3000};
+    uint64_t expectDst[] = {5000, 7000, 7010, 7020, 9000};
+    size_t expectSize[] = {10, 10, 10, 5, 4};
+    size_t entry = 0;
+    for (const auto& op : ops) {
+      CHECK(!op.size.empty() && op.size.size() <= 2);
+      CHECK(op.src.size() == op.size.size() && op.dst.size() == op.size.size());
+      for (size_t i = 0; i < op.size.size(); ++i, ++entry) {
+        CHECK(entry < 5);
+        CHECK(reinterpret_cast<uintptr_t>(op.src[i]) == expectSrc[entry]);
+        CHECK(reinterpret_cast<uintptr_t>(op.dst[i]) == expectDst[entry]);
+        CHECK(op.size[i] == expectSize[entry]);
+      }
+    }
+    CHECK(entry == 5);
+    auto whole = PlanSdmaOps(merge.segments);
+    CHECK(whole.size() == 1 && whole[0].size.size() == merge.segments.size());
+    auto many = PlanSdmaOps(std::vector<CopySegment>(kSdmaEntriesPerOp + 1, {64, 128, 16}));
+    CHECK(many.size() == 2 && many[0].size.size() == kSdmaEntriesPerOp && many[1].size.size() == 1);
+    auto big = PlanSdmaOps({{0, 1ull << 40, kSdmaMaxEntryBytes + 1}});
+    CHECK(big.size() == 1 && big[0].size.size() == 2 && big[0].size[1] == 1);
+    CHECK(reinterpret_cast<uintptr_t>(big[0].dst[1]) == (1ull << 40) + kSdmaMaxEntryBytes);
+    invalid = false;
+    try {
+      (void)PlanSdmaOps({{0, 0, 1}}, 0);
+    } catch (const std::invalid_argument&) {
+      invalid = true;
+    }
+    CHECK(invalid);
+
+    // The switches are off unless set to something other than "", 0, off, false.
+    const char* name = "MORI_IO_FABRIC_COPY_SDMA_TEST";
+    unsetenv(name);
+    CHECK(!EnvAsks(name));
+    for (const char* off : {"", "0", "off", "false"}) {
+      setenv(name, off, 1);
+      CHECK(!EnvAsks(name));
+    }
+    for (const char* on : {"1", "on", "true"}) {
+      setenv(name, on, 1);
+      CHECK(EnvAsks(name));
+    }
+    unsetenv(name);
+    // The SDMA mode is only something to say on gfx1250, outside mode 0.
+    CHECK(SdmaModeAdvice("0", "gfx1250").empty());
+    CHECK(SdmaModeAdvice("0", "gfx1251").empty());
+    CHECK(!SdmaModeAdvice("1", "gfx1250").empty());
+    CHECK(!SdmaModeAdvice(nullptr, "gfx1250").empty());
+    CHECK(SdmaModeAdvice(nullptr, "gfx1250").find("not set") != std::string::npos);
+    CHECK(!SdmaModeAdvice("1", "gfx1250:sramecc+:xnack-").empty());
+    CHECK(SdmaModeAdvice("1", "gfx942").empty());
+    CHECK(SdmaModeAdvice(nullptr, "gfx950").empty());
+    CHECK(SdmaModeAdvice("1", nullptr).empty());
+    CHECK(SdmaModeAdvice("1", "").empty());
     std::cout << "PASS: Fabric copy planner\n";
     return 0;
   } catch (const std::exception& e) {

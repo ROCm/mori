@@ -11,7 +11,7 @@ pytest tests/python/cco/test_gemm_a2a.py tests/python/cco/test_gemm_a2a_op.py
 pytest tests/python/cco/test_gemm_ag.py tests/python/cco/test_gemm_ag_op.py
 pytest tests/python/cco/test_ag_gemm.py tests/python/cco/test_ag_gemm_op.py
 pytest tests/python/cco/test_a2a_gemm.py tests/python/cco/test_a2a_gemm_op.py
-pytest tests/python/cco/test_mega_moe_op.py
+pytest tests/python/cco/test_mega_moe_small_layout.py tests/python/cco/test_mega_moe_op.py
 ```
 
 The Triton GEMMs (`--gemm-impl triton`) run through the benchmarks, on 8 GPUs, in

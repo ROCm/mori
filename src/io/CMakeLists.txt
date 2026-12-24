@@ -15,12 +15,17 @@ set(MORI_IO_SOURCES
 
 # Native L1 reuses the FABRIC copy planner and topology checks without loading
 # the IO engine, RDMA or the distributed pool/tier stack.
-add_library(mori_fabric_helpers STATIC fabric/copy_plan.cpp fabric/vpod_topology.cpp)
-set_source_files_properties(fabric/copy_plan.cpp fabric/vpod_topology.cpp PROPERTIES LANGUAGE CXX)
+add_library(mori_fabric_helpers STATIC fabric/copy_plan.cpp fabric/sdma_copy.cpp
+                                       fabric/vpod_topology.cpp)
+set_source_files_properties(fabric/copy_plan.cpp fabric/sdma_copy.cpp fabric/vpod_topology.cpp
+                            PROPERTIES LANGUAGE CXX)
 set_target_properties(mori_fabric_helpers PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(mori_fabric_helpers PUBLIC ${CMAKE_SOURCE_DIR}/include
                                                      ${CMAKE_SOURCE_DIR})
-target_link_libraries(mori_fabric_helpers PUBLIC hip::host mori_logging)
+# sdma_copy.cpp drives ROCr's batch copy directly.
+find_package(hsa-runtime64 REQUIRED)
+target_link_libraries(mori_fabric_helpers PUBLIC hip::host mori_logging
+                                                 hsa-runtime64::hsa-runtime64)
 target_compile_features(mori_fabric_helpers PUBLIC cxx_std_17)
 
 # Explicit AOT target for the lightweight native L1 server, which does not load
