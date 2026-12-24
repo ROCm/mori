@@ -31,7 +31,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 
 #include "mori/io/logging.hpp"
@@ -155,6 +157,56 @@ void Latch(const std::string& why) {
   }
 }
 
+hsa_status_t PostCopy(const CopySegment& segment, const SdmaRoute& route, uint32_t engine,
+                      hsa_signal_t signal) {
+  // ROCr copies on an engine of the agent given as the source, whoever holds the memory.
+  return hsa_amd_memory_async_copy_on_engine(
+      reinterpret_cast<void*>(segment.dst), hsa_agent_t{route.other},
+      reinterpret_cast<const void*>(segment.src), hsa_agent_t{route.gpu}, segment.size, 0, nullptr,
+      signal, static_cast<hsa_amd_sdma_engine_id_t>(engine), /*force_copy_on_sdma=*/true);
+}
+
+// Makes the first copy on an engine and asks ROCr about it. An SDMA engine has a few hardware
+// queues for all processes; when none is free ROCr copies with a kernel and does not say so. It
+// lists an idle engine as free only if it runs on SDMA.
+bool RunsOnSdma(hsa_agent_t gpu, hsa_agent_t other, uint32_t engine) {
+  static uint64_t* const scratch = [] {
+    void* host = nullptr;
+    if (hipHostMalloc(&host, 2 * sizeof(uint64_t), hipHostMallocDefault) != hipSuccess) {
+      (void)hipGetLastError();
+      host = nullptr;
+    }
+    return static_cast<uint64_t*>(host);
+  }();
+  hsa_signal_t signal{};
+  if (scratch == nullptr || !Signals().Acquire(&signal)) return false;
+  hsa_signal_store_relaxed(signal, 1);
+  const CopySegment segment{reinterpret_cast<uintptr_t>(scratch),
+                            reinterpret_cast<uintptr_t>(scratch + 1), sizeof(uint64_t)};
+  SdmaRoute route;
+  route.gpu = gpu.handle;
+  route.other = other.handle;
+  if (PostCopy(segment, route, engine, signal) != HSA_STATUS_SUCCESS) {
+    Signals().Release(signal);
+    return false;
+  }
+  const int64_t until = NowNs() + 1000000000;  // also for copies of others on the engine
+  bool done = false;
+  while (NowNs() < until) {
+    if (!done && hsa_signal_load_scacquire(signal) < 1) {
+      done = true;
+      Signals().Release(signal);
+    }
+    uint32_t idle = 0;
+    if (done && hsa_amd_memory_copy_engine_status(other, gpu, &idle) == HSA_STATUS_SUCCESS &&
+        (idle & engine) != 0) {
+      return true;
+    }
+    std::this_thread::sleep_for(kSleep);
+  }
+  return false;
+}
+
 bool EnvIsZero(const char* name) {
   const char* value = std::getenv(name);
   return value != nullptr && std::string(value) == "0";
@@ -170,44 +222,114 @@ std::string SdmaUnavailableReason() {
   return {};
 }
 
-std::shared_ptr<const SdmaRoute> FindSdmaRoute(const std::string& localBusId,
-                                               const std::string& peerBusId, std::string* error) {
+namespace {
+
+std::shared_ptr<const SdmaRoute> BuildRoute(const std::string& gpu, const std::string& other,
+                                            bool spareOnly, std::string* error) {
   const auto& agents = Agents();
-  const auto local = agents.find(LowerCase(localBusId));
-  const auto peer = agents.find(LowerCase(peerBusId));
-  if (local == agents.end() || peer == agents.end()) {
-    *error = "no HSA agent for GPU " + (local == agents.end() ? localBusId : peerBusId);
+  const auto from = agents.find(gpu);
+  const auto to = agents.find(other);
+  if (from == agents.end() || to == agents.end()) {
+    *error = "no HSA agent for GPU " + (from == agents.end() ? gpu : other);
     return nullptr;
   }
-  if (local == peer) {
-    *error = "both ends are on GPU " + localBusId;
+  if (from == to) {
+    *error = "both ends are on GPU " + gpu;
     return nullptr;
   }
   uint32_t others = 0;
   for (const auto& [busId, agent] : agents) {
-    if (busId == local->first || busId == peer->first) continue;
-    others |= RecommendedEngines(local->second.handle, agent.handle);
+    if (busId == gpu || busId == other) continue;
+    others |= RecommendedEngines(from->second.handle, agent.handle);
   }
+  std::vector<uint32_t> engines =
+      PickEngines(RecommendedEngines(from->second.handle, to->second.handle), others,
+                  from->second.engineCount, to->second.index);
+  if (engines.empty()) {
+    *error = "ROCr recommends no SDMA engine from GPU " + gpu + " to " + other;
+    return nullptr;
+  }
+  if (spareOnly && engines.size() > 1) engines.erase(engines.begin());
   auto route = std::make_shared<SdmaRoute>();
-  route->localAgent = local->second.handle.handle;
-  route->peerAgent = peer->second.handle.handle;
-  route->engines = PickEngines(RecommendedEngines(local->second.handle, peer->second.handle),
-                               others, local->second.engineCount, peer->second.index);
+  route->gpu = from->second.handle.handle;
+  route->other = to->second.handle.handle;
+  for (uint32_t engine : engines) {
+    if (RunsOnSdma(from->second.handle, to->second.handle, engine))
+      route->engines.push_back(engine);
+  }
   if (route->engines.empty()) {
-    *error = "ROCr recommends no SDMA engine from GPU " + localBusId + " to " + peerBusId;
+    *error = "no free SDMA queue on GPU " + gpu + " for the link to " + other;
     return nullptr;
   }
   return route;
 }
 
-std::shared_ptr<SdmaCopy> SdmaCopy::Submit(const SdmaRoute& route,
-                                           const std::vector<CopySegment>& segments,
+}  // namespace
+
+std::shared_ptr<const SdmaRoute> FindSdmaRoute(const std::string& gpu, const std::string& other,
+                                               bool spareOnly, std::string* error) {
+  struct Entry {
+    std::shared_ptr<const SdmaRoute> route;
+    std::string error;
+  };
+  static std::mutex mu;
+  static auto* routes = new std::map<std::tuple<std::string, std::string, bool>, Entry>();
+  const auto key = std::make_tuple(LowerCase(gpu), LowerCase(other), spareOnly);
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = routes->find(key);
+  if (it == routes->end()) {
+    Entry entry;
+    entry.route = BuildRoute(std::get<0>(key), std::get<1>(key), spareOnly, &entry.error);
+    it = routes->emplace(key, std::move(entry)).first;
+  }
+  *error = it->second.error;
+  return it->second.route;
+}
+
+uint64_t GpuHandle(const std::string& busId) {
+  const auto it = Agents().find(LowerCase(busId));
+  return it == Agents().end() ? 0 : it->second.handle.handle;
+}
+
+std::vector<uint64_t> GpusMapping(const void* ptr, size_t size) {
+  std::vector<uint64_t> gpus;
+  const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + size;
+  for (uintptr_t at = reinterpret_cast<uintptr_t>(ptr); at < end;) {
+    hsa_amd_pointer_info_t info{};
+    info.size = sizeof(info);
+    uint32_t count = 0;
+    hsa_agent_t* agents = nullptr;
+    const bool known = hsa_amd_pointer_info(reinterpret_cast<void*>(at), &info, std::malloc, &count,
+                                            &agents) == HSA_STATUS_SUCCESS &&
+                       info.type != HSA_EXT_POINTER_TYPE_UNKNOWN && info.agentBaseAddress;
+    std::vector<uint64_t> here;
+    for (uint32_t i = 0; known && i < count; ++i) here.push_back(agents[i].handle);
+    std::free(agents);
+    if (at == reinterpret_cast<uintptr_t>(ptr)) {
+      gpus = std::move(here);
+    } else {
+      gpus.erase(std::remove_if(gpus.begin(), gpus.end(),
+                                [&](uint64_t gpu) {
+                                  return std::find(here.begin(), here.end(), gpu) == here.end();
+                                }),
+                 gpus.end());
+    }
+    if (gpus.empty()) break;
+    const uintptr_t next = reinterpret_cast<uintptr_t>(info.agentBaseAddress) + info.sizeInBytes;
+    if (next <= at) return {};
+    at = next;
+  }
+  return gpus;
+}
+
+std::shared_ptr<SdmaCopy> SdmaCopy::Submit(const std::vector<RoutedCopy>& copies,
                                            std::string* error) {
   if (*error = SdmaUnavailableReason(); !error->empty()) return nullptr;
   std::shared_ptr<SdmaCopy> copy(new SdmaCopy());
   copy->startNs_ = NowNs();
-  copy->pending_.reserve(segments.size());
-  for (size_t i = 0; i < segments.size(); ++i) {
+  copy->pending_.reserve(copies.size());
+  std::unordered_map<const SdmaRoute*, size_t> posted;  // the engines of a route take turns
+  for (const auto& [route, segment] : copies) {
     hsa_signal_t signal{};
     if (!Signals().Acquire(&signal)) {
       copy->error_ = "hsa_amd_signal_create failed";
@@ -215,13 +337,8 @@ std::shared_ptr<SdmaCopy> SdmaCopy::Submit(const SdmaRoute& route,
     }
     hsa_signal_store_relaxed(signal, 1);
     // Whole, not cut: one copy of 64 MiB is faster than eight on both engines.
-    // ROCr copies on the source agent's engine: the local GPU's, also for a read.
-    const hsa_status_t status = hsa_amd_memory_async_copy_on_engine(
-        reinterpret_cast<void*>(segments[i].dst), hsa_agent_t{route.peerAgent},
-        reinterpret_cast<const void*>(segments[i].src), hsa_agent_t{route.localAgent},
-        segments[i].size, 0, nullptr, signal,
-        static_cast<hsa_amd_sdma_engine_id_t>(route.engines[i % route.engines.size()]),
-        /*force_copy_on_sdma=*/true);
+    const uint32_t engine = route->engines[posted[route]++ % route->engines.size()];
+    const hsa_status_t status = PostCopy(segment, *route, engine, signal);
     if (status != HSA_STATUS_SUCCESS) {
       Signals().Release(signal);
       copy->error_ = "hsa_amd_memory_async_copy_on_engine status " + std::to_string(status);

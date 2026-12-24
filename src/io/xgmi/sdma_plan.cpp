@@ -21,7 +21,9 @@
 // SOFTWARE.
 #include "src/io/xgmi/sdma_plan.hpp"
 
-#include <cstddef>
+#include <algorithm>
+#include <map>
+#include <utility>
 
 namespace mori::io::xgmi {
 
@@ -41,6 +43,42 @@ std::vector<uint32_t> PickEngines(uint32_t recommended, uint32_t others, uint32_
   }
   const size_t first = (size_t{peerIndex} * 2) % bits.size();
   return {bits[first], bits[(first + 1) % bits.size()]};
+}
+
+std::vector<RelayShare> PlanRelays(const std::vector<uint64_t>& bytes,
+                                   const std::function<bool(size_t, size_t)>& usable) {
+  constexpr double kOtherLinks = 1.1;  // of the average link here
+  std::vector<uint64_t> load = bytes;
+  const size_t n = load.size();
+  if (n < 3) return {};
+  uint64_t total = 0;
+  for (uint64_t b : bytes) total += b;
+  const uint64_t assumed = static_cast<uint64_t>(kOtherLinks * total / n);
+  // Whole pages, so that segments are cut between them.
+  const uint64_t step =
+      std::max(kMinRelayBytes, *std::max_element(load.begin(), load.end()) / 64 & ~uint64_t{4095});
+
+  std::map<std::pair<size_t, size_t>, uint64_t> shares;  // (peer, relay)
+  for (;;) {
+    const size_t peer = std::max_element(load.begin(), load.end()) - load.begin();
+    // What the busier of the two links through `relay` carries.
+    auto cost = [&](size_t relay) {
+      const auto it = shares.find({peer, relay});
+      return std::max(load[relay], assumed + (it == shares.end() ? 0 : it->second));
+    };
+    size_t best = n;
+    for (size_t relay = 0; relay < n; ++relay) {
+      if (relay == peer || !usable(peer, relay)) continue;
+      if (best == n || cost(relay) < cost(best)) best = relay;
+    }
+    if (best == n || cost(best) + 2 * step > load[peer]) break;
+    load[peer] -= step;
+    load[best] += step;
+    shares[{peer, best}] += step;
+  }
+  std::vector<RelayShare> plan;
+  for (const auto& [key, share] : shares) plan.push_back({key.first, key.second, share});
+  return plan;
 }
 
 }  // namespace mori::io::xgmi

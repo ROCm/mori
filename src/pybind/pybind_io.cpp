@@ -135,8 +135,10 @@ void RegisterMoriIo(pybind11::module_& m) {
       .value("REQUIRE", mori::io::XgmiSdmaCopy::REQUIRE);
 
   py::class_<mori::io::XgmiBackendConfig, mori::io::BackendConfig>(m, "XgmiBackendConfig")
-      .def(py::init<int, int, mori::io::XgmiSdmaCopy>(), py::arg("num_streams") = 64,
-           py::arg("num_events") = 64, py::arg("sdma_copy") = mori::io::XgmiSdmaCopy::OFF)
+      .def(py::init<int, int, mori::io::XgmiSdmaCopy, bool>(), py::arg("num_streams") = 64,
+           py::arg("num_events") = 64, py::arg("sdma_copy") = mori::io::XgmiSdmaCopy::OFF,
+           py::arg("sdma_relay") = false)
+      .def_readwrite("sdma_relay", &mori::io::XgmiBackendConfig::sdmaRelay)
       .def_readwrite("sdma_copy", &mori::io::XgmiBackendConfig::sdmaCopy)
       .def_readwrite("num_streams", &mori::io::XgmiBackendConfig::numStreams)
       .def_readwrite("num_events", &mori::io::XgmiBackendConfig::numEvents);

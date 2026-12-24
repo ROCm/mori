@@ -31,21 +31,36 @@
 
 namespace mori::io::xgmi {
 
-// How a GPU's SDMA engines reach one peer. Agents are HSA agent handles.
+// Engines of one GPU for the link to another. The GPU has to map both ends of a copy it makes,
+// and neither end has to be its own. Agents are HSA agent handles.
 struct SdmaRoute {
-  uint64_t localAgent{0};
-  uint64_t peerAgent{0};
+  uint64_t gpu{0};    // whose engines
+  uint64_t other{0};  // the other end of the link
   std::vector<uint32_t> engines;
 };
 
-// The route between two GPUs given by PCI bus id ("0000:c1:00.0"), so a peer hidden from HIP by
-// HIP_VISIBLE_DEVICES has one too. Null with `*error` when there is none.
-std::shared_ptr<const SdmaRoute> FindSdmaRoute(const std::string& localBusId,
-                                               const std::string& peerBusId, std::string* error);
+// The route from GPU `gpu` to GPU `other`, given by PCI bus id ("0000:c1:00.0"), so a peer hidden
+// from HIP by HIP_VISIBLE_DEVICES has one too. Null with `*error` when there is none. Routes are
+// kept; the first call for a route starts its engines' queues. With `spareOnly`, for copies made
+// for other GPUs, the engine ROCr recommends is left to the GPU's own when there is another.
+std::shared_ptr<const SdmaRoute> FindSdmaRoute(const std::string& gpu, const std::string& other,
+                                               bool spareOnly, std::string* error);
 
-// One transfer on the SDMA engines of the local GPU, posted by the calling CPU thread: no kernel
-// is launched and no compute unit is used, whatever the segment size. Reads run on the local
-// GPU's engines too, so only that GPU has to map both ends.
+// The agent handle of the GPU with this PCI bus id; 0 when ROCr lists none.
+uint64_t GpuHandle(const std::string& busId);
+
+// The GPUs that map all of [ptr, ptr + size), as agent handles. The range can lie in several
+// allocations: PyTorch's expandable segments put a tensor together from separately mapped ones,
+// and other GPUs than the tensor's may map some of them only.
+std::vector<uint64_t> GpusMapping(const void* ptr, size_t size);
+
+struct RoutedCopy {
+  const SdmaRoute* route;
+  CopySegment segment;
+};
+
+// One transfer on SDMA engines, posted by the calling CPU thread: no kernel is launched and no
+// compute unit is used, whatever the segment size.
 //
 // The copy does not wait for work in any stream. HIP does not know about it either: a mapping
 // it uses must not be closed before Drain() (see SdmaInFlight).
@@ -61,8 +76,7 @@ class SdmaCopy {
   };
 
   // Null when nothing went out, with `*error` saying why.
-  static std::shared_ptr<SdmaCopy> Submit(const SdmaRoute& route,
-                                          const std::vector<CopySegment>& segments,
+  static std::shared_ptr<SdmaCopy> Submit(const std::vector<RoutedCopy>& copies,
                                           std::string* error);
   SdmaCopy(const SdmaCopy&) = delete;
   SdmaCopy& operator=(const SdmaCopy&) = delete;

@@ -81,6 +81,13 @@ std::optional<XgmiSdmaCopy> ParseSdmaCopy(const char* raw) {
   return std::nullopt;
 }
 
+std::optional<bool> ParseSwitch(const char* raw) {
+  const std::string value(raw);
+  if (value == "0" || value == "off") return false;
+  if (value == "1" || value == "on") return true;
+  return std::nullopt;
+}
+
 // How long closing a peer's mappings waits for SDMA copies that use them.
 constexpr double kSdmaDrainSeconds = 60;
 
@@ -251,9 +258,7 @@ XgmiBackendSession::XgmiBackendSession(const XgmiBackendConfig& config, void* lo
                                        void* remoteAddr, int localDevice, int remoteDevice,
                                        bool isIpcSession, XgmiBackend* backend,
                                        StreamPool* streamPool, EventPool* eventPool,
-                                       std::shared_ptr<XgmiPeerState> peer,
-                                       std::shared_ptr<const xgmi::SdmaRoute> sdmaRoute,
-                                       std::string sdmaRouteError)
+                                       std::shared_ptr<XgmiPeerState> peer, XgmiSdmaPaths sdma)
     : config(config),
       localAddr(localAddr),
       remoteAddr(remoteAddr),
@@ -264,8 +269,7 @@ XgmiBackendSession::XgmiBackendSession(const XgmiBackendConfig& config, void* lo
       streamPool(streamPool),
       eventPool(eventPool),
       peer(std::move(peer)),
-      sdmaRoute(std::move(sdmaRoute)),
-      sdmaRouteError(std::move(sdmaRouteError)) {}
+      sdma(std::move(sdma)) {}
 
 namespace {
 
@@ -281,26 +285,36 @@ std::shared_lock<std::shared_mutex> LockPeer(const std::shared_ptr<XgmiPeerState
 
 }  // namespace
 
+xgmi::CopySegment XgmiBackendSession::Addresses(const MergedSeg& segment, bool isRead) const {
+  const uint64_t local = reinterpret_cast<uintptr_t>(localAddr) + segment.localOff;
+  const uint64_t remote = reinterpret_cast<uintptr_t>(remoteAddr) + segment.remoteOff;
+  return {isRead ? remote : local, isRead ? local : remote, segment.sz};
+}
+
+bool XgmiBackendSession::IssueSdma(const std::vector<xgmi::RoutedCopy>& copies, size_t relayed,
+                                   TransferStatus* status, TransferUniqueId id, bool isRead,
+                                   std::string* error) {
+  auto copy = xgmi::SdmaCopy::Submit(copies, error);
+  if (!copy) return false;
+  if (peer) peer->sdmaInFlight.Add(copy);
+  status->SetCode(StatusCode::IN_PROGRESS);
+  ArmSdmaTransferCompletion(status, std::move(copy));
+  MORI_IO_TRACE("XGMI: Transfer issued on SDMA, id={}, copies={}, relayed={}, isRead={}", id,
+                copies.size(), relayed, isRead);
+  return true;
+}
+
 bool XgmiBackendSession::TrySdma(const std::vector<MergedSeg>& segments, TransferStatus* status,
                                  TransferUniqueId id, bool isRead) {
   if (config.sdmaCopy == XgmiSdmaCopy::OFF) return false;
-  std::string error = sdmaRouteError;
-  if (sdmaRoute) {
-    std::vector<xgmi::CopySegment> copies;
+  std::string error = sdma.error;
+  if (sdma.direct) {
+    std::vector<xgmi::RoutedCopy> copies;
     copies.reserve(segments.size());
     for (const MergedSeg& segment : segments) {
-      const uint64_t local = reinterpret_cast<uintptr_t>(localAddr) + segment.localOff;
-      const uint64_t remote = reinterpret_cast<uintptr_t>(remoteAddr) + segment.remoteOff;
-      copies.push_back({isRead ? remote : local, isRead ? local : remote, segment.sz});
+      copies.push_back({sdma.direct.get(), Addresses(segment, isRead)});
     }
-    if (auto copy = xgmi::SdmaCopy::Submit(*sdmaRoute, copies, &error)) {
-      if (peer) peer->sdmaInFlight.Add(copy);
-      status->SetCode(StatusCode::IN_PROGRESS);
-      ArmSdmaTransferCompletion(status, std::move(copy));
-      MORI_IO_TRACE("XGMI: Transfer issued on SDMA, id={}, segments={}, isRead={}", id,
-                    segments.size(), isRead);
-      return true;
-    }
+    if (IssueSdma(copies, 0, status, id, isRead, &error)) return true;
   }
   if (config.sdmaCopy == XgmiSdmaCopy::REQUIRE) {
     status->Update(StatusCode::ERR_GPU_OP, "XGMI: SDMA copy not started: " + error);
@@ -600,6 +614,11 @@ XgmiBackend::XgmiBackend(EngineKey k, const IOEngineConfig& engConfig,
   myNodeId = mori::ResolveNodeId(myHostname);
 
   env::Override("MORI_IO_XGMI_COPY_SDMA", config.sdmaCopy, ParseSdmaCopy);
+  env::Override("MORI_IO_XGMI_SDMA_RELAY", config.sdmaRelay, ParseSwitch);
+  if (config.sdmaRelay && config.sdmaCopy == XgmiSdmaCopy::OFF) {
+    MORI_IO_WARN("XGMI: relays need SDMA copies, which are off: no relays");
+    config.sdmaRelay = false;
+  }
 
   streamPool = std::make_unique<StreamPool>(config.numStreams);
   eventPool = std::make_unique<EventPool>(config.numEvents);
@@ -656,11 +675,180 @@ void XgmiBackend::WarnSdmaFallback(const std::string& reason) {
   MORI_IO_WARN("XGMI: SDMA copy not started ({}), using hipMemcpy", reason);
 }
 
-std::shared_ptr<const xgmi::SdmaRoute> XgmiBackend::SdmaRouteFor(const MemoryDesc& local,
-                                                                 const MemoryDesc& remote,
-                                                                 std::string* error) const {
-  if (config.sdmaCopy == XgmiSdmaCopy::OFF) return nullptr;
-  return xgmi::FindSdmaRoute(local.deviceBusId, remote.deviceBusId, error);
+XgmiSdmaPaths XgmiBackend::SdmaPathsFor(const MemoryDesc& local, void* localAddr,
+                                        const MemoryDesc& remote, void* remoteAddr) {
+  XgmiSdmaPaths paths;
+  if (config.sdmaCopy == XgmiSdmaCopy::OFF) return paths;
+  const std::string& here = local.deviceBusId;
+  const std::string& there = remote.deviceBusId;
+  auto direct = xgmi::FindSdmaRoute(here, there, /*spareOnly=*/false, &paths.error);
+  if (!direct) return paths;
+
+  // A GPU that copies from or to memory it does not map faults, which ends the process.
+  const std::vector<uint64_t> mapLocal = xgmi::GpusMapping(localAddr, local.size);
+  const std::vector<uint64_t> mapRemote = xgmi::GpusMapping(remoteAddr, remote.size);
+  auto mapsBoth = [&](uint64_t gpu) {
+    auto in = [&](const std::vector<uint64_t>& gpus) {
+      return std::find(gpus.begin(), gpus.end(), gpu) != gpus.end();
+    };
+    return in(mapLocal) && in(mapRemote);
+  };
+  if (!mapsBoth(direct->gpu)) {
+    paths.error = "GPU " + here + " does not map both ends";
+    return paths;
+  }
+  paths.direct = std::move(direct);
+  if (!config.sdmaRelay) return paths;
+
+  bool relay = false;
+  for (const auto& [busId, device] : localDeviceByBusId) {
+    if (busId == NormalizeBusId(here) || !mapsBoth(xgmi::GpuHandle(busId))) continue;
+    paths.helpers.push_back(device);
+    relay = relay || busId != NormalizeBusId(there);
+  }
+  if (!relay && FirstTime("no relays")) {
+    MORI_IO_WARN(
+        "XGMI: no other GPU maps both ends of a transfer (memory ids {} and {}), so it goes "
+        "without relays",
+        local.id, remote.id);
+  }
+  return paths;
+}
+
+void XgmiBackend::BatchReadWriteTogether(const std::vector<BatchTransfer>& transfers, bool isRead) {
+  struct Item {
+    const BatchTransfer* transfer;
+    std::shared_ptr<XgmiBackendSession> session;
+    std::vector<MergedSeg> segments;
+    std::vector<xgmi::RoutedCopy> copies;
+  };
+  std::vector<Item> items;
+  std::vector<const BatchTransfer*> alone;  // made one by one, after the others
+  std::vector<int> devices;                 // the GPUs at the other ends of this GPU's links
+  int localDevice = -1;
+  for (const BatchTransfer& t : transfers) {
+    auto session = GetOrCreateSessionCached(*t.local, *t.remote);
+    if (session == nullptr || !session->sdma.direct || session->sdma.helpers.empty() ||
+        (localDevice >= 0 && session->localDevice != localDevice)) {
+      alone.push_back(&t);
+      continue;
+    }
+    localDevice = session->localDevice;
+    auto segments = MergeSegments(*t.localOffsets, *t.remoteOffsets, *t.sizes);
+    if (segments.empty()) {
+      t.status->SetCode(StatusCode::SUCCESS);
+      continue;
+    }
+    items.push_back({&t, std::move(session), std::move(segments), {}});
+  }
+
+  {
+    // As in the session's own calls, for the peers of all items: a deregistration waits.
+    std::vector<XgmiPeerState*> peers;
+    for (const Item& item : items) {
+      if (item.session->peer) peers.push_back(item.session->peer.get());
+    }
+    std::sort(peers.begin(), peers.end());
+    peers.erase(std::unique(peers.begin(), peers.end()), peers.end());
+    std::vector<std::shared_lock<std::shared_mutex>> locks;
+    for (XgmiPeerState* peer : peers) locks.emplace_back(peer->mu);
+    items.erase(std::remove_if(items.begin(), items.end(),
+                               [&](const Item& item) {
+                                 const auto& peer = item.session->peer;
+                                 if (!peer || !peer->deregistered) return false;
+                                 item.transfer->status->Update(StatusCode::ERR_BAD_STATE,
+                                                               kDeregisteredText);
+                                 return true;
+                               }),
+                items.end());
+
+    for (int device = 0; device < numDevices; ++device) {
+      if (device != localDevice && IsP2PAccessible(localDevice, device)) devices.push_back(device);
+    }
+    auto indexOf = [&](int device) {
+      return static_cast<size_t>(std::find(devices.begin(), devices.end(), device) -
+                                 devices.begin());
+    };
+    std::vector<uint64_t> bytes(devices.size(), 0);
+    for (const Item& item : items) {
+      const size_t peer = indexOf(item.session->remoteDevice);
+      for (const MergedSeg& segment : item.segments) {
+        if (peer < bytes.size()) bytes[peer] += segment.sz;
+      }
+    }
+    auto helps = [](const Item& item, int device) {
+      const auto& helpers = item.session->sdma.helpers;
+      return std::find(helpers.begin(), helpers.end(), device) != helpers.end();
+    };
+    // From the relay to where the data goes. Looked up only when a plan needs it: a route takes a
+    // hardware queue of its engine, and there are few.
+    std::map<std::pair<size_t, size_t>, std::shared_ptr<const xgmi::SdmaRoute>> ways;
+    auto wayOf = [&](size_t peer, size_t relay) {
+      auto [it, isNew] = ways.try_emplace({peer, relay});
+      if (isNew && std::all_of(items.begin(), items.end(), [&](const Item& item) {
+            return item.session->remoteDevice != devices[peer] || helps(item, devices[relay]);
+          })) {
+        std::string unused;
+        it->second = xgmi::FindSdmaRoute(busIdOfDevice[devices[relay]],
+                                         busIdOfDevice[isRead ? localDevice : devices[peer]],
+                                         /*spareOnly=*/true, &unused);
+      }
+      return it->second.get();
+    };
+    const auto plan = xgmi::PlanRelays(
+        bytes, [&](size_t peer, size_t relay) { return wayOf(peer, relay) != nullptr; });
+
+    // Each share comes off what goes to its peer, from the largest segments: every copy costs a
+    // few microseconds besides its bytes.
+    std::vector<Item*> bySize;
+    for (Item& item : items) bySize.push_back(&item);
+    std::stable_sort(bySize.begin(), bySize.end(), [](const Item* a, const Item* b) {
+      return a->segments.back().sz > b->segments.back().sz;
+    });
+    for (const xgmi::RelayShare& share : plan) {
+      uint64_t left = share.bytes;
+      for (Item* item : bySize) {
+        XgmiBackendSession& session = *item->session;
+        if (session.remoteDevice != devices[share.peer]) continue;
+        while (!item->segments.empty() && left >= xgmi::kMinRelayBytes) {
+          MergedSeg& last = item->segments.back();
+          // A rest smaller than a share is not worth a copy of its own: take the segment whole.
+          const size_t take = last.sz < left + xgmi::kMinRelayBytes ? last.sz : left;
+          last.sz -= take;
+          const MergedSeg piece{last.localOff + last.sz, last.remoteOff + last.sz, take};
+          item->copies.push_back(
+              {wayOf(share.peer, share.relay), session.Addresses(piece, isRead)});
+          left -= std::min<uint64_t>(left, take);
+          if (last.sz == 0) item->segments.pop_back();
+        }
+      }
+    }
+    for (Item& item : items) {
+      XgmiBackendSession& session = *item.session;
+      std::shared_ptr<const xgmi::SdmaRoute> route = session.sdma.direct;
+      std::string error;
+      // Data crosses a link faster when the GPU that has it sends it.
+      if (isRead && helps(item, session.remoteDevice)) {
+        if (auto theirs =
+                xgmi::FindSdmaRoute(busIdOfDevice[session.remoteDevice], busIdOfDevice[localDevice],
+                                    /*spareOnly=*/false, &error)) {
+          route = std::move(theirs);
+        }
+      }
+      const size_t relayed = item.copies.size();
+      for (const MergedSeg& segment : item.segments) {
+        item.copies.push_back({route.get(), session.Addresses(segment, isRead)});
+      }
+      if (!session.IssueSdma(item.copies, relayed, item.transfer->status, item.transfer->id, isRead,
+                             &error)) {
+        alone.push_back(item.transfer);
+      }
+    }
+  }
+  for (const BatchTransfer* t : alone) {
+    BatchReadWrite(*t->local, *t->localOffsets, *t->remote, *t->remoteOffsets, *t->sizes, t->status,
+                   t->id, isRead);
+  }
 }
 
 XgmiBackend::ScatterGatherBuffer::~ScatterGatherBuffer() {
@@ -760,6 +948,7 @@ void XgmiBackend::InitializeP2PAccess() {
   }
 
   p2pMatrix.resize(numDevices, std::vector<bool>(numDevices, false));
+  busIdOfDevice.resize(numDevices);
   ScopedHipDeviceGuard deviceGuard;
 
   for (int i = 0; i < numDevices; ++i) {
@@ -773,6 +962,7 @@ void XgmiBackend::InitializeP2PAccess() {
     err = hipDeviceGetPCIBusId(busId, sizeof(busId), i);
     if (err == hipSuccess) {
       localDeviceByBusId[NormalizeBusId(std::string(busId))] = i;
+      busIdOfDevice[i] = NormalizeBusId(std::string(busId));
     } else {
       MORI_IO_WARN("XGMI: Failed to query PCI bus id for device {}: {}", i, hipGetErrorString(err));
     }
@@ -1324,8 +1514,6 @@ BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const Memory
   }
   int localDevice = local.deviceId;
   void* localAddr = GetRemappedAddress(local, localDevice);
-  std::string sdmaRouteError;
-  auto sdmaRoute = SdmaRouteFor(local, remote, &sdmaRouteError);
 
   auto visibleRemote = LookupVisibleDevice(remote.deviceBusId);
   if (visibleRemote.has_value()) {
@@ -1345,7 +1533,7 @@ BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const Memory
 
     return new XgmiBackendSession(config, localAddr, remoteAddr, localDevice, remoteDevice,
                                   ipcSession, this, streamPool.get(), eventPool.get(), peer,
-                                  sdmaRoute, sdmaRouteError);
+                                  SdmaPathsFor(local, localAddr, remote, remoteAddr));
   }
 
   // Hidden-device path: remote GPU is not visible, use IPC on localDevice
@@ -1359,7 +1547,8 @@ BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const Memory
   MORI_IO_INFO("XGMI: Created hidden-device IPC session (local id={}, remote id={}, device={})",
                local.id, remote.id, localDevice);
   return new XgmiBackendSession(config, localAddr, remoteAddr, localDevice, localDevice, true, this,
-                                streamPool.get(), eventPool.get(), peer, sdmaRoute, sdmaRouteError);
+                                streamPool.get(), eventPool.get(), peer,
+                                SdmaPathsFor(local, localAddr, remote, remoteAddr));
 }
 
 std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
@@ -1412,11 +1601,9 @@ std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
     return nullptr;
   }
 
-  std::string sdmaRouteError;
-  auto sdmaRoute = SdmaRouteFor(local, remote, &sdmaRouteError);
   auto sess = std::make_shared<XgmiBackendSession>(
       config, localAddr, remoteAddr, localDevice, remoteDevice, ipcSession, this, streamPool.get(),
-      eventPool.get(), peer, std::move(sdmaRoute), std::move(sdmaRouteError));
+      eventPool.get(), peer, SdmaPathsFor(local, localAddr, remote, remoteAddr));
   sessionCache[key] = CachedSession{sess, remote.ipcHandle};
 
   MORI_IO_TRACE("XGMI: Created session for local.id={}, remote.id={}", local.id, remote.id);

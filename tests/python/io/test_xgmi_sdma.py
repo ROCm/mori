@@ -23,6 +23,7 @@
 
 import ctypes
 import os
+import re
 import subprocess
 import sys
 
@@ -48,9 +49,11 @@ GUARD = 4096
 SIZES = [1, 7, 4096, 65537, (1 << 20) - 3, (8 << 20) + 5, 20 << 20]
 
 
-def make_engine(key, mode=XgmiSdmaCopy.REQUIRE):
+def make_engine(key, mode=XgmiSdmaCopy.REQUIRE, relay=False):
     engine = IOEngine(key=key, config=IOEngineConfig(host="", port=0))
-    engine.create_backend(BackendType.XGMI, XgmiBackendConfig(sdma_copy=mode))
+    engine.create_backend(
+        BackendType.XGMI, XgmiBackendConfig(sdma_copy=mode, sdma_relay=relay)
+    )
     return engine
 
 
@@ -125,6 +128,77 @@ def test_many_source_tensors_to_every_peer():
     for i, (_, dst, _) in enumerate(targets):
         want = torch.cat([src[i * row : (i + 1) * row].cpu() for src, _ in sources])
         assert torch.equal(dst.cpu(), want), f"peer {i + 1}"
+
+
+def run_skewed(op, may_refuse=False):
+    """One call between GPU 0 and every other GPU, most bytes with GPU 1."""
+    a = make_engine("skewed_a", relay=True)
+    rows = [12, 2, 4, 3, 5, 4, 6][: torch.cuda.device_count() - 1]
+    sizes = [(5 << 20) + 4099, 300 << 10]
+    checks, args = [], [[], [], [], [], [], []]
+    for peer, count in enumerate(rows, start=1):
+        b = make_engine(f"skewed_{peer}", relay=True)
+        a.register_remote_engine(b.get_engine_desc())
+        for size in sizes:
+            data = torch.randint(0, 256, (count, size), dtype=torch.uint8)
+            here, there = (
+                (data.to("cuda:0"), torch.zeros_like(data, device=f"cuda:{peer}"))
+                if op == "write"
+                else (torch.zeros_like(data, device="cuda:0"), data.to(f"cuda:{peer}"))
+            )
+            local, remote = a.register_torch_tensor(here), b.register_torch_tensor(
+                there
+            )
+            # Rows in another order on the other side, so that they stay separate segments.
+            mine = [i * size for i in range(count)]
+            theirs = [(count - 1 - i) * size for i in range(count)]
+            values = (local, mine, remote, theirs, [size] * count)
+            for column, value in zip(args, (*values, a.allocate_transfer_uid())):
+                column.append(value)
+            keep = (here, there, b)
+            checks.append((data, there if op == "write" else here, keep))
+    for dev in range(torch.cuda.device_count()):
+        torch.cuda.synchronize(dev)
+    for status, (data, dst, _) in zip(getattr(a, f"batch_{op}")(*args), checks):
+        status.Wait()
+        if may_refuse and "does not map both ends" in status.Message():
+            continue
+        assert status.Succeeded(), status.Message()
+        assert torch.equal(dst.cpu(), data.flip(0))
+
+
+needs_relay = pytest.mark.skipif(
+    torch.cuda.device_count() < 3, reason="requires 3 GPUs"
+)
+
+
+def in_a_process_of_its_own(what, **env):
+    done = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), what],
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    return done.stdout + done.stderr
+
+
+@needs_relay
+@pytest.mark.parametrize("op", ("write", "read"))
+def test_relays_take_load_off_the_busiest_link(op):
+    out = in_a_process_of_its_own(f"skewed_{op}", MORI_IO_LOG_LEVEL="trace")
+    assert "RESULT ok" in out, out[-4000:]
+    relayed = [int(n) for n in re.findall(r"issued on SDMA, .*relayed=(\d+)", out)]
+    assert relayed[0] > 0, "nothing of the most loaded transfer went through a relay"
+
+
+@needs_relay
+def test_memory_a_gpu_does_not_map_is_not_copied_by_it():
+    """Other GPUs may map none or a part of the memory of expandable segments. A GPU that copied
+    the rest would fault, which hangs the copy or ends the process."""
+    conf = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}
+    out = in_a_process_of_its_own("expandable", **conf)
+    assert "RESULT ok" in out, out[-4000:]
 
 
 def _slot_owner(conn, slot_bytes, rounds):
@@ -215,8 +289,9 @@ def _buffer_owner(conn, nbytes):
         conn.send(repr(e))
 
 
+@pytest.mark.parametrize("relay", (False, True), ids=("direct", "relays"))
 @pytest.mark.parametrize("keep_status", (True, False), ids=("kept", "dropped"))
-def test_deregistering_the_peer_waits_for_copies_in_flight(keep_status):
+def test_deregistering_the_peer_waits_for_copies_in_flight(keep_status, relay):
     """Closing the peer's mapping under a running copy would fault the GPU and end the process."""
     nbytes = 1 << 30
     ctx = mp.get_context("spawn")
@@ -228,14 +303,15 @@ def test_deregistering_the_peer_waits_for_copies_in_flight(keep_status):
         assert conn.poll(120), "the target process did not come up"
         got = conn.recv()
         assert isinstance(got, tuple), got
-        engine = make_engine("sdma_dereg_initiator")
+        engine = make_engine("sdma_dereg_initiator", relay=relay)
         desc = EngineDesc.unpack(got[0])
         engine.register_remote_engine(desc)
         src = torch.full((nbytes,), 9, dtype=torch.uint8, device="cuda:0")
         torch.cuda.synchronize(0)
         mem = engine.register_torch_tensor(src)
         uid = engine.allocate_transfer_uid()
-        status = engine.write(mem, 0, MemoryDesc.unpack(got[1]), 0, nbytes, uid)
+        args = [mem], [[0]], [MemoryDesc.unpack(got[1])], [[0]], [[nbytes]], [uid]
+        (status,) = engine.batch_write(*args)
         assert status.InProgress(), "too small to be in flight here"
         if not keep_status:
             del status
@@ -297,15 +373,17 @@ def _child_without_peer_sdma(mode):
 )
 def test_rocr_told_not_to_use_sdma(mode, want):
     """ROCr would then copy with a kernel without saying so."""
-    done = subprocess.run(
-        [sys.executable, os.path.abspath(__file__), mode],
-        env={**os.environ, "HSA_ENABLE_PEER_SDMA": "0"},
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    assert want in done.stdout, done.stdout + done.stderr
+    out = in_a_process_of_its_own(mode, HSA_ENABLE_PEER_SDMA="0")
+    assert want in out, out[-4000:]
 
 
 if __name__ == "__main__":
-    _child_without_peer_sdma(sys.argv[1])
+    what = sys.argv[1]
+    if what == "expandable":
+        run_skewed("write", may_refuse=True)
+        print("RESULT ok")
+    elif what.startswith("skewed_"):
+        run_skewed(what[len("skewed_") :])
+        print("RESULT ok")
+    else:
+        _child_without_peer_sdma(what)

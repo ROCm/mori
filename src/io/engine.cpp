@@ -89,6 +89,31 @@ inline void LogTransferFailure(const std::shared_ptr<internal::IoCallDiagnostics
   }
 }
 
+// The transfers of one batch call for backends that want theirs together.
+class PlannedBatches {
+ public:
+  PlannedBatches(const char* op, bool isRead) : op_(op), isRead_(isRead) {}
+  void Add(Backend* backend, const BatchTransfer& transfer) {
+    batches_[backend].push_back(transfer);
+  }
+  void Issue() {
+    for (auto& [backend, transfers] : batches_) {
+      backend->BatchReadWriteTogether(transfers, isRead_);
+      for (const BatchTransfer& t : transfers) {
+        if (t.status->Failed()) {
+          MORI_IO_ERROR("Engine batch {} error {} message {}", op_, t.status->CodeUint32(),
+                        t.status->Message());
+        }
+      }
+    }
+  }
+
+ private:
+  const char* op_;
+  bool isRead_;
+  std::unordered_map<Backend*, std::vector<BatchTransfer>> batches_;
+};
+
 std::string NoBackendReason(
     const std::unordered_map<BackendType, std::unique_ptr<Backend>>& backends,
     const MemoryDesc& local, const MemoryDesc& remote) {
@@ -813,16 +838,18 @@ std::optional<BackendType> IOEngine::QueryRouteCache(const RouteCacheKey& key) c
   return it->second;
 }
 
-#define SELECT_BACKEND_AND_RETURN_IF_NONE(local, remote, status, backend) \
-  backend = SelectBackend(local, remote);                                 \
-  if (backend == nullptr) {                                               \
-    const std::string reason = NoBackendReason(backends, local, remote);  \
-    if (status != nullptr) {                                              \
-      status->Update(StatusCode::ERR_BAD_STATE, reason);                  \
-    }                                                                     \
-    MORI_IO_ERROR("{}", reason);                                          \
-    return;                                                               \
+#define SELECT_BACKEND_OR(local, remote, status, backend, otherwise)     \
+  backend = SelectBackend(local, remote);                                \
+  if (backend == nullptr) {                                              \
+    const std::string reason = NoBackendReason(backends, local, remote); \
+    if (status != nullptr) {                                             \
+      status->Update(StatusCode::ERR_BAD_STATE, reason);                 \
+    }                                                                    \
+    MORI_IO_ERROR("{}", reason);                                         \
+    otherwise;                                                           \
   }
+#define SELECT_BACKEND_AND_RETURN_IF_NONE(local, remote, status, backend) \
+  SELECT_BACKEND_OR(local, remote, status, backend, return)
 
 void IOEngine::Read(const MemoryDesc& localDest, size_t localOffset, const MemoryDesc& remoteSrc,
                     size_t remoteOffset, size_t size, TransferStatus* status, TransferUniqueId id) {
@@ -869,11 +896,17 @@ void IOEngine::BatchRead(const MemDescVec& localDest, const BatchSizeVec& localO
   assert(batchSize == ids.size());
 
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  PlannedBatches planned("read", true);
   for (size_t i = 0; i < batchSize; i++) {
     std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
     internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine batch read");
     Backend* backend = nullptr;
-    SELECT_BACKEND_AND_RETURN_IF_NONE(localDest[i], remoteSrc[i], status[i], backend);
+    SELECT_BACKEND_OR(localDest[i], remoteSrc[i], status[i], backend, break);
+    if (backend->PlansBatches()) {
+      planned.Add(backend, {&localDest[i], &localOffsets[i], &remoteSrc[i], &remoteOffsets[i],
+                            &sizes[i], status[i], ids[i]});
+      continue;
+    }
     backend->BatchRead(localDest[i], localOffsets[i], remoteSrc[i], remoteOffsets[i], sizes[i],
                        status[i], ids[i]);
     if (status[i]->Failed()) {
@@ -881,6 +914,7 @@ void IOEngine::BatchRead(const MemDescVec& localDest, const BatchSizeVec& localO
                          status[i]->CodeUint32(), status[i]->Message());
     }
   }
+  planned.Issue();
 }
 
 void IOEngine::BatchWrite(const MemDescVec& localSrc, const BatchSizeVec& localOffsets,
@@ -899,11 +933,17 @@ void IOEngine::BatchWrite(const MemDescVec& localSrc, const BatchSizeVec& localO
   assert(batchSize == ids.size());
 
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  PlannedBatches planned("write", false);
   for (size_t i = 0; i < batchSize; i++) {
     std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
     internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine batch write");
     Backend* backend = nullptr;
-    SELECT_BACKEND_AND_RETURN_IF_NONE(localSrc[i], remoteDest[i], status[i], backend);
+    SELECT_BACKEND_OR(localSrc[i], remoteDest[i], status[i], backend, break);
+    if (backend->PlansBatches()) {
+      planned.Add(backend, {&localSrc[i], &localOffsets[i], &remoteDest[i], &remoteOffsets[i],
+                            &sizes[i], status[i], ids[i]});
+      continue;
+    }
     backend->BatchWrite(localSrc[i], localOffsets[i], remoteDest[i], remoteOffsets[i], sizes[i],
                         status[i], ids[i]);
     if (status[i]->Failed()) {
@@ -911,6 +951,7 @@ void IOEngine::BatchWrite(const MemDescVec& localSrc, const BatchSizeVec& localO
                          status[i]->CodeUint32(), status[i]->Message());
     }
   }
+  planned.Issue();
 }
 
 std::optional<IOEngineSession> IOEngine::CreateSession(const MemoryDesc& local,

@@ -116,20 +116,25 @@ enum class XgmiSdmaCopy : uint32_t {
 
 struct XgmiBackendConfig : public BackendConfig {
   XgmiBackendConfig() : BackendConfig(BackendType::XGMI) {}
-  XgmiBackendConfig(int numStreams_, int numEvents_, XgmiSdmaCopy sdmaCopy_ = XgmiSdmaCopy::OFF)
+  XgmiBackendConfig(int numStreams_, int numEvents_, XgmiSdmaCopy sdmaCopy_ = XgmiSdmaCopy::OFF,
+                    bool sdmaRelay_ = false)
       : BackendConfig(BackendType::XGMI),
         numStreams(numStreams_),
         numEvents(numEvents_),
-        sdmaCopy(sdmaCopy_) {}
+        sdmaCopy(sdmaCopy_),
+        sdmaRelay(sdmaRelay_) {}
 
   int numStreams{64};
   int numEvents{64};
   XgmiSdmaCopy sdmaCopy{XgmiSdmaCopy::OFF};
+  // With SDMA copies: an engine-level batch call sends part of what its busiest links carry through
+  // other GPUs' engines.
+  bool sdmaRelay{false};
 };
 
 inline std::ostream& operator<<(std::ostream& os, const XgmiBackendConfig& c) {
   return os << "numStreams[" << c.numStreams << "] numEvents[" << c.numEvents << "] sdmaCopy["
-            << static_cast<uint32_t>(c.sdmaCopy) << "]";
+            << static_cast<uint32_t>(c.sdmaCopy) << "] sdmaRelay[" << c.sdmaRelay << "]";
 }
 
 // Only creatable in simulation mode (MORI_IO_SIM_ENABLE=1); there is no hardware TCP backend.
@@ -183,6 +188,17 @@ class BackendSession {
   virtual bool Alive() const = 0;
 };
 
+// One transfer of an engine-level batch call. The caller owns what it points to.
+struct BatchTransfer {
+  const MemoryDesc* local;
+  const SizeVec* localOffsets;
+  const MemoryDesc* remote;
+  const SizeVec* remoteOffsets;
+  const SizeVec* sizes;
+  TransferStatus* status;
+  TransferUniqueId id;
+};
+
 /* ---------------------------------------------------------------------------------------------- */
 /*                                             Backend                                            */
 /* ---------------------------------------------------------------------------------------------- */
@@ -222,6 +238,16 @@ class Backend {
                         const MemoryDesc& remoteSrc, const SizeVec& remoteOffsets,
                         const SizeVec& sizes, TransferStatus* status, TransferUniqueId id) {
     BatchReadWrite(localDest, localOffsets, remoteSrc, remoteOffsets, sizes, status, id, true);
+  }
+
+  // Whether the backend wants the transfers of an engine-level batch call together, in
+  // BatchReadWriteTogether, instead of one by one.
+  virtual bool PlansBatches() const { return false; }
+  virtual void BatchReadWriteTogether(const std::vector<BatchTransfer>& transfers, bool isRead) {
+    for (const BatchTransfer& t : transfers) {
+      BatchReadWrite(*t.local, *t.localOffsets, *t.remote, *t.remoteOffsets, *t.sizes, t.status,
+                     t.id, isRead);
+    }
   }
 
   virtual BackendSession* CreateSession(const MemoryDesc& local, const MemoryDesc& remote) = 0;

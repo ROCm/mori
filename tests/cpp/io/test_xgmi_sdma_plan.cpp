@@ -19,7 +19,8 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Host only: which engines an XGMI SDMA transfer gets.
+// Host only: which engines an XGMI SDMA transfer gets, and what goes through relays.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -49,6 +50,36 @@ int main() {
     // None recommended, or none that exists.
     CHECK(PickEngines(0, 0x4, 16, 0).empty());
     CHECK(PickEngines(0x100, 0, 8, 0).empty());
+
+    // Relays. The load of each link of the GPU after a plan, and the bytes of the plan.
+    constexpr uint64_t kMiB = 1 << 20;
+    auto after = [](std::vector<uint64_t> bytes, const std::vector<RelayShare>& plan) {
+      for (const RelayShare& s : plan) {
+        CHECK(s.peer != s.relay && s.bytes >= kMinRelayBytes && s.bytes % 4096 == 0);
+        CHECK(bytes[s.peer] >= s.bytes);
+        bytes[s.peer] -= s.bytes;
+        bytes[s.relay] += s.bytes;
+      }
+      return *std::max_element(bytes.begin(), bytes.end());
+    };
+    auto any = [](size_t, size_t) { return true; };
+    CHECK(PlanRelays({}, any).empty());
+    CHECK(PlanRelays({900 * kMiB, 0}, any).empty());                      // no third GPU
+    CHECK(PlanRelays(std::vector<uint64_t>(7, 90 * kMiB), any).empty());  // already even
+    CHECK(PlanRelays({2 * kMiB, kMiB, 0, 0, 0, 0, 0}, any).size() <= 1);  // hardly worth a copy
+    const std::vector<uint64_t> skewed = {216 * kMiB, 54 * kMiB, 108 * kMiB, 90 * kMiB,
+                                          108 * kMiB, 72 * kMiB, 108 * kMiB};
+    CHECK(after(skewed, PlanRelays(skewed, any)) < 160 * kMiB);
+    CHECK(PlanRelays(skewed, [](size_t, size_t) { return false; }).empty());
+    for (const RelayShare& s :
+         PlanRelays(skewed, [](size_t, size_t relay) { return relay == 3; })) {
+      CHECK(s.peer == 0 && s.relay == 3);
+    }
+    // One peer only: every link takes a part. The relays' own links count as busy too, so the
+    // direct one keeps more than a seventh.
+    const std::vector<uint64_t> one = {700 * kMiB, 0, 0, 0, 0, 0, 0};
+    CHECK(PlanRelays(one, any).size() == 6);
+    CHECK(after(one, PlanRelays(one, any)) < 210 * kMiB);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAILED: %s\n", e.what());
     return EXIT_FAILURE;

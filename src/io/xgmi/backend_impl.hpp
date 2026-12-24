@@ -65,15 +65,21 @@ struct MergedSeg {
   size_t sz;
 };
 
+// Who can copy a session's transfers with SDMA.
+struct XgmiSdmaPaths {
+  std::shared_ptr<const xgmi::SdmaRoute> direct;  // the local GPU; null with SDMA copies off
+  std::string error;                              // why `direct` is null
+  // With relays on: the other GPUs (HIP devices) that map both ends, the remote one included.
+  std::vector<int> helpers;
+};
+
 class XgmiBackendSession : public BackendSession {
  public:
   XgmiBackendSession() = default;
   XgmiBackendSession(const XgmiBackendConfig& config, void* localAddr, void* remoteAddr,
                      int localDevice, int remoteDevice, bool isIpcSession, XgmiBackend* backend,
                      StreamPool* streamPool, EventPool* eventPool,
-                     std::shared_ptr<XgmiPeerState> peer = nullptr,
-                     std::shared_ptr<const xgmi::SdmaRoute> sdmaRoute = nullptr,
-                     std::string sdmaRouteError = {});
+                     std::shared_ptr<XgmiPeerState> peer = nullptr, XgmiSdmaPaths sdma = {});
   ~XgmiBackendSession() = default;
 
   void ReadWrite(size_t localOffset, size_t remoteOffset, size_t size, TransferStatus* status,
@@ -86,10 +92,17 @@ class XgmiBackendSession : public BackendSession {
   bool Alive() const override;
 
  private:
+  friend class XgmiBackend;  // BatchReadWriteTogether
+
   // Sends `segments` (offsets, merged) to the SDMA engines if the config asks for it. True when
   // `status` is settled or armed; false when the transfer is to be made another way.
   bool TrySdma(const std::vector<MergedSeg>& segments, TransferStatus* status, TransferUniqueId id,
                bool isRead);
+  xgmi::CopySegment Addresses(const MergedSeg& segment, bool isRead) const;
+  // Posts `copies`, the first `relayed` of them through relays, and arms `status`. False, with
+  // `*error`, when nothing was posted.
+  bool IssueSdma(const std::vector<xgmi::RoutedCopy>& copies, size_t relayed,
+                 TransferStatus* status, TransferUniqueId id, bool isRead, std::string* error);
 
   XgmiBackendConfig config{};
   void* localAddr{nullptr};
@@ -102,9 +115,7 @@ class XgmiBackendSession : public BackendSession {
   EventPool* eventPool{nullptr};
   // Null for a session within this engine, which is never deregistered.
   std::shared_ptr<XgmiPeerState> peer;
-  // With SDMA copies on: the engines to the peer, or why there are none.
-  std::shared_ptr<const xgmi::SdmaRoute> sdmaRoute;
-  std::string sdmaRouteError;
+  XgmiSdmaPaths sdma;
 };
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -127,6 +138,8 @@ class XgmiBackend : public Backend {
                       const MemoryDesc& remoteSrc, const SizeVec& remoteOffsets,
                       const SizeVec& sizes, TransferStatus* status, TransferUniqueId id,
                       bool isRead) override;
+  bool PlansBatches() const override { return config.sdmaRelay; }
+  void BatchReadWriteTogether(const std::vector<BatchTransfer>& transfers, bool isRead) override;
   BackendSession* CreateSession(const MemoryDesc& local, const MemoryDesc& remote) override;
   bool PopInboundTransferStatus(EngineKey remote, TransferUniqueId id,
                                 TransferStatus* status) override;
@@ -168,10 +181,8 @@ class XgmiBackend : public Backend {
   bool IsSameProcessEngine(const EngineKey& engineKey) const;
   bool IsSameNodeEngine(const EngineKey& engineKey) const;
   void* GetRemappedAddress(const MemoryDesc& desc, int localDeviceId);
-  // Null, with `*error` saying why, when there is no route or SDMA copies are off.
-  std::shared_ptr<const xgmi::SdmaRoute> SdmaRouteFor(const MemoryDesc& local,
-                                                      const MemoryDesc& remote,
-                                                      std::string* error) const;
+  XgmiSdmaPaths SdmaPathsFor(const MemoryDesc& local, void* localAddr, const MemoryDesc& remote,
+                             void* remoteAddr);
 
   struct SessionCacheKey {
     EngineKey remoteEngineKey;
@@ -215,6 +226,7 @@ class XgmiBackend : public Backend {
   int numDevices{0};
   std::vector<std::vector<bool>> p2pMatrix;
   std::unordered_map<std::string, int> localDeviceByBusId;
+  std::vector<std::string> busIdOfDevice;
   std::unordered_map<std::string, uint64_t> gpuTopoByBusId;  // normalized bus ID -> XGMI hive ID
   // normalized bus ID -> bus IDs of GPUs KFD allows P2P DMA to
   std::unordered_map<std::string, std::unordered_set<std::string>> gpuPeersByBusId;
