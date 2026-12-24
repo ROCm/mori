@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (d4cec83cb) documentation</title>
+  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (9f3704263) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=d0838803"></script>
+      <script src="_static/documentation_options.js?v=9d33420e"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -413,6 +413,16 @@ that has loaded <code class="docutils literal notranslate"><span class="pre">lib
 <td><p>empty</p></td>
 <td><p>GPU ordinals, comma-separated</p></td>
 <td><p>Several GPUs that serve host memory, for example <code class="docutils literal notranslate"><span class="pre">0,1,2,3</span></code>. A copy runs on the listed GPU that the other end’s device ordinal maps to (the ordinal modulo the length of the list), so the copies for another tray’s GPUs are spread over this tray’s instead of all running on one. A piece the chosen GPU cannot address is served by the first GPU listed. Empty: <code class="docutils literal notranslate"><span class="pre">UMBP_FABRIC_HOST_DEVICE</span></code> alone. When set, its first entry takes the place of <code class="docutils literal notranslate"><span class="pre">UMBP_FABRIC_HOST_DEVICE</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_FABRIC_COPY_SDMA</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p>bool</p></td>
+<td><p>Read by mori-io’s FABRIC backend, so by every copy <code class="docutils literal notranslate"><span class="pre">UMBP_TRANSFER_MODE</span></code> sends over the fabric (a DRAM tier’s owner pushes and pulls among them). <code class="docutils literal notranslate"><span class="pre">1</span></code>: the copy goes to the SDMA engines of the GPU that would launch the copy kernel (<code class="docutils literal notranslate"><span class="pre">hsa_amd_memory_async_batch_copy</span></code>), which uses none of its compute units. A copy the engines do not start is launched as a kernel; one they start and that ends in an error fails its transfer, once none of it is in flight; after either, or once a copy has been in flight for 30 s, the process keeps to the kernel. Experimental: whether the engines reach memory imported over the fabric depends on the GPU and its driver. The copy runs in the <code class="docutils literal notranslate"><span class="pre">HSA_SDMA_LINEAR_B2B</span></code> mode the process started with, and that mode decides its speed: on gfx1250 <code class="docutils literal notranslate"><span class="pre">0</span></code> keeps the copy kernel’s rate on batches of thousands of small segments, <code class="docutils literal notranslate"><span class="pre">1</span></code> or unset reaches about 40 % of it and is warned about at start-up. <code class="docutils literal notranslate"><span class="pre">0</span></code> is also the mode <code class="docutils literal notranslate"><span class="pre">UMBP_HBM_COPY_HSA</span></code> uses on gfx1250, and the standalone server sets the mode for its GPUs at its start when this switch or <code class="docutils literal notranslate"><span class="pre">UMBP_L1_FABRIC_COPY_SDMA</span></code> is on, unless the variable is already in the environment.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_FABRIC_COPY_SDMA</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p>bool</p></td>
+<td><p>The same for the L1 pools’ own fabric copies (<code class="docutils literal notranslate"><span class="pre">UMBP_L1_MEMORY_KIND=hip_fabric</span></code>), on the destination pool’s GPU. A copy the engines did not take or did not finish is done again by the copy kernel; one given up on after 30 s leaves the completion unknown, as a failed kernel drain does.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_PEER_MIN_POLLERS</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">8</span></code></p></td>
