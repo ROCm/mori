@@ -314,17 +314,18 @@ def _gemm_a8w8_kernel(
 
 
 def a2a_gemm_config(
-    M: int, N: int, K: int, *, k_shard: int | None = None, chunk_rows: int | None = None
+    M: int, N: int, K: int, *, k_shard: int | None = None, block_m: int | None = None
 ) -> dict:
     """``fp8_config``'s ptpc for the consumer GEMM of ``[M, K] x [N, K]^T``. Given
     ``k_shard``, on gfx950 it is mori's ptpc tile where that tile's K step is whole
-    in ``K`` and in a source's ``k_shard``, and its rows in a band's ``chunk_rows``
-    (``None``: no bands)."""
+    in ``K`` and in a source's ``k_shard``, and its rows whole in ``M`` and in the
+    layout's ``block_m``-row tiles (``None``: no layout rows). A band is whole
+    ``block_m`` tiles, so the chunk count never decides the tile."""
 
     def fits(bm, bn, bk):
-        if k_shard is None or K % bk or k_shard % bk:
+        if k_shard is None or K % bk or k_shard % bk or M % bm:
             return False
-        return chunk_rows is None or chunk_rows % bm == 0
+        return block_m is None or block_m % bm == 0
 
     return fp8_config("ptpc", M, N, K, fits=fits)
 
@@ -372,10 +373,9 @@ def compile_triton_a2a_gemm(
         raise ValueError("the fused path pushes from send and reads its own from there")
     ws, K, M = cfg.world_size, cfg.k, cfg.m_local
     if config is None:
-        # cfg's bands, fused or not: every mode of one cfg runs one tile
-        config = a2a_gemm_config(
-            M, N, K, k_shard=cfg.k_shard, chunk_rows=cfg.chunk_rows
-        )
+        # cfg's row tile, fused or not: every mode and chunk count of a shape
+        # and block_m runs one tile
+        config = a2a_gemm_config(M, N, K, k_shard=cfg.k_shard, block_m=cfg.block_m)
     config = dict(config)
     BM, BN, BK = (config[k] for k in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"))
     if config.get("NUM_KSPLIT", 1) != 1:

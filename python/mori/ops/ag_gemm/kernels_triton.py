@@ -348,6 +348,8 @@ def compile_triton_ag_gemm(
         raise ValueError(f"order={order!r} is not 'hook' or 'own'")
     ws, K, M = cfg.world_size, cfg.k, cfg.m
     if config is None:
+        # validate() makes m_local whole 256-row tiles per chunk, so a band is
+        # whole tiles of gfx950's 256-row tile at every chunk count
         config = ag_gemm_config(M, N, K, chunk_rows=cfg.chunk_rows)
     config = dict(config)
     kernel_config = {k: v for k, v in config.items() if k != "config_source"}

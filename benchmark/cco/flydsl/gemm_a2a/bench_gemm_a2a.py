@@ -365,13 +365,18 @@ def _validate_recv(recv, a, b, sa, sb, args, rank, world_size) -> tuple[float, b
     return worst, worst < args.tolerance
 
 
-def _chunking_holds(args, block_m: int) -> bool:
-    """Whether --chunk-plan sums to, or --chunks divides, the row tiles of
-    ``block_m`` rows: the chunking runs as requested."""
+def _chunking_holds(args, block_m: int, table_block_m: int) -> bool:
+    """Whether the window's row tiles of ``block_m`` rows run the chunking those
+    of ``table_block_m`` rows (the table's tile's) run: --chunk-plan sums to
+    them, or --chunks comes to the same count (counter_chunks rounds it down to
+    a divisor of the row tiles)."""
     m_tiles = -(-args.m // block_m)
     if args.chunk_plan:
         return sum(int(t) for t in args.chunk_plan.split(",")) == m_tiles
-    return m_tiles % args.chunks == 0
+    table_tiles = -(-args.m // table_block_m)
+    return counter_chunks(m_tiles, args.chunks) == counter_chunks(
+        table_tiles, args.chunks
+    )
 
 
 def _plan_case(args, world_size: int, rank: int, local_rank: int):
@@ -380,6 +385,8 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     # with the copy engine.
     num_cus = torch.cuda.get_device_properties(local_rank).multi_processor_count
     use_triton = args.gemm_impl == "triton"
+    if args.chunks < 1:
+        raise SystemExit(f"--chunks must be 1 or more, got {args.chunks}")
     bf16 = args.quant == "bf16"
     # The publication's defaults are GemmA2AOp's, write-through and no fence,
     # except that the copy staging store cannot be write-through, and cached
@@ -413,12 +420,25 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
             n_stripe=args.n_stripe if args.triton_order == "hook" else 1,
         )
         # gfx950's tile is 256 rows, so the window's row tiles are half as many
-        # as at the tables' 128: it is taken only where --chunk-plan or --chunks
-        # holds for its row tiles as it is, in every mode.
-        if triton_cfg.get("config_source") == "gfx950" and not _chunking_holds(
-            args, math.lcm(triton_cfg["BLOCK_SIZE_M"], 128)
-        ):
-            triton_cfg = gemm_a2a_config(args.quant, args.m, args.n, args.k)
+        # as at the table's 128: it is taken only where it runs the chunking
+        # the table's tile runs, in every mode.
+        if triton_cfg.get("config_source") == "gfx950":
+            table = gemm_a2a_config(args.quant, args.m, args.n, args.k)
+            if not _chunking_holds(
+                args,
+                math.lcm(triton_cfg["BLOCK_SIZE_M"], 128),
+                math.lcm(table["BLOCK_SIZE_M"], 128),
+            ):
+                triton_cfg = table
+                if rank == 0:
+                    asked = (
+                        "--chunk-plan" if args.chunk_plan else f"--chunks {args.chunks}"
+                    )
+                    print(
+                        f"note: the Triton GEMM keeps the table's tile: {asked} "
+                        f"would run another chunking on the gfx950 tile's row tiles",
+                        flush=True,
+                    )
         # The window's row tile: whole Triton tiles and whole 128-row granules;
         # the chunk plan counts in it and the GEMM scales it to its own tile.
         args.block_m = math.lcm(triton_cfg["BLOCK_SIZE_M"], 128)

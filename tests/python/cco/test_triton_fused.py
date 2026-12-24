@@ -117,7 +117,7 @@ def test_ag_gemm_config_is_fp8_configs_ptpc(monkeypatch):
 #: Each op's gfx950 ptpc config, at a shape in the tile's range that its layout
 #: takes: gemm_ar 4096 x 7168 x 2048 on 8 ranks (512 rows a peer), gemm_a2a
 #: 8192 x 18432 x 8192 (2304-wide shards), a2a_gemm 8192 x 8192 x 8192 (1024-wide
-#: K shards, 1024-row bands), ag_gemm 16384 x 6400 x 7168 (512-row bands).
+#: K shards, 256-row window tiles), ag_gemm 16384 x 6400 x 7168 (512-row bands).
 GFX950_CONFIGS = {
     "gemm_ar": lambda: _fp8().gemm_ar_fp8_config(
         "ptpc", 4096, 7168, 2048, world_size=8
@@ -126,7 +126,7 @@ GFX950_CONFIGS = {
         "ptpc", 8192, 18432, 8192, world_size=8
     ),
     "a2a_gemm": lambda: _a2a_gemm().a2a_gemm_config(
-        8192, 8192, 8192, k_shard=1024, chunk_rows=1024
+        8192, 8192, 8192, k_shard=1024, block_m=256
     ),
     "ag_gemm": lambda: _ag_gemm().ag_gemm_config(16384, 6400, 7168, chunk_rows=512),
 }
@@ -158,11 +158,12 @@ TABLE_CONFIGS = {
         "ptpc", 8192, 18432, 8192, world_size=8, n_stripe=2
     ),
     "k-shard": lambda: _a2a_gemm().a2a_gemm_config(
-        8192, 8192, 8192, k_shard=1088, chunk_rows=1024
+        8192, 8192, 8192, k_shard=1088, block_m=256
     ),
-    "band": lambda: _a2a_gemm().a2a_gemm_config(
-        8192, 8192, 8192, k_shard=1024, chunk_rows=640
+    "row-tile": lambda: _a2a_gemm().a2a_gemm_config(
+        8192, 8192, 8192, k_shard=1024, block_m=128
     ),
+    "rows": lambda: _a2a_gemm().a2a_gemm_config(8320, 8192, 8192, k_shard=1024),
     "a2a-no-layout": lambda: _gemm_a2a().gemm_a2a_config("ptpc", 8192, 18432, 8192),
     "a2ag-no-layout": lambda: _a2a_gemm().a2a_gemm_config(8192, 8192, 8192),
     "ag-no-layout": lambda: _ag_gemm().ag_gemm_config(16384, 6400, 7168),

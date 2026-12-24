@@ -1038,7 +1038,9 @@ def compile_triton_gemm_a2a(
     The kernel runs on torch's current stream; ``stream``, if given, has to be
     that one (``ValueError`` otherwise).
     The chunk plan is ``cfg.chunk_tiles``, counted in the window's row tiles
-    (``cfg.block_m``, whole ``BLOCK_SIZE_M`` tiles of the config). ``self_to_recv``, ``n_stripe``,
+    (``cfg.block_m``, whole ``BLOCK_SIZE_M`` tiles of the config). ``config=None``
+    is ``gemm_a2a_config``'s, with gfx950's tile only where ``cfg.block_m`` is
+    whole tiles of it, staged or not. ``self_to_recv``, ``n_stripe``,
     ``war_credit``, ``ctr_order`` are the FlyDSL kernel's
     (``compile_fused_gemm_a2a``).
     """
@@ -1060,7 +1062,8 @@ def compile_triton_gemm_a2a(
         config = gemm_a2a_config(
             quant, M, N, K, world_size=ws, n_stripe=n_stripe if order == "hook" else 1
         )
-        if cfg.staged and cfg.block_m % config["BLOCK_SIZE_M"]:
+        # cfg's row tile, staged or not: every mode of one cfg runs one tile
+        if cfg.block_m % config["BLOCK_SIZE_M"]:
             config = gemm_a2a_config(quant, M, N, K)
     config = dict(config)
     BM, BN, BK = (config[k] for k in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"))

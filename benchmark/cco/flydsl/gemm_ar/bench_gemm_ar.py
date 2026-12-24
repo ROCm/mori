@@ -122,9 +122,21 @@ from mori.tensor_utils import from_gpu_ptr
 from mori.cco.device.flydsl.launch import PinnedLaunch
 
 VMM_SLACK = 512 * 1024 * 1024
-#: Pushes per destination when --chunks is not given (why 8: in main(), above
+#: Pushes per destination when --chunks is not given (why 8: in run(), above
 #: where the count is computed).
 DEFAULT_CHUNKS = 8
+
+
+def _fused_chunks(requested: int, m: int, block_m: int, world_size: int) -> int:
+    """The chunk count a fused run takes: ``requested``, halved until it divides
+    a peer's row tiles of ``block_m`` rows, which at small M can be fewer than 8."""
+    m_tiles_per_peer = max(1, (m + block_m - 1) // block_m // world_size)
+    chunks = requested
+    while chunks > 1 and m_tiles_per_peer % chunks:
+        chunks //= 2
+    return chunks
+
+
 MODES = (
     "gemm-only",
     "split-sdma",
@@ -387,22 +399,43 @@ def run(args) -> int:
                 gemm_ar_fp8_config,
             )
 
-            # gfx950's tile has 256-row bands, half as many as the tables'
-            # 128-row ones. It is taken only where it runs the requested chunks
-            # as they are, in every mode, so split and fused run one tile:
-            # halving them to fit would be another experiment, and could leave
-            # --pipe-groups not dividing them. --chunk-bands counts the tables'
-            # bands.
-            if args.chunk_bands:
-                triton_cfg = fp8_config(args.quant, args.m, args.n, args.k)
-            else:
+            # gfx950's tile has 256-row bands, half as many as the table's
+            # 128-row ones. It is taken only where it runs the chunks the
+            # table's tile runs, in every mode, so split and fused run one tile:
+            # fewer would be another experiment, and could leave --pipe-groups
+            # not dividing them. --chunk-bands counts the table's bands.
+            table = fp8_config(args.quant, args.m, args.n, args.k)
+            triton_cfg = table
+            if not args.chunk_bands:
+                runs = _fused_chunks(
+                    args.chunks or DEFAULT_CHUNKS,
+                    args.m,
+                    table["BLOCK_SIZE_M"],
+                    world_size,
+                )
                 triton_cfg = gemm_ar_fp8_config(
                     args.quant,
                     args.m,
                     args.n,
                     args.k,
                     world_size=world_size,
-                    counter_chunks=args.chunks or DEFAULT_CHUNKS,
+                    counter_chunks=runs,
+                )
+            if (
+                rank == 0
+                and triton_cfg.get("config_source") != "gfx950"
+                and gemm_ar_fp8_config(
+                    args.quant, args.m, args.n, args.k, world_size=world_size
+                ).get("config_source")
+                == "gfx950"
+            ):
+                why = (
+                    "--chunk-bands counts the table's bands"
+                    if args.chunk_bands
+                    else f"{runs} chunks run on it, fewer on the gfx950 tile"
+                )
+                print(
+                    f"note: the Triton GEMM keeps the table's tile: {why}", flush=True
                 )
         else:
             from mori.ops.gemm_ar.kernels_triton_bf16 import bf16_config
@@ -452,11 +485,7 @@ def run(args) -> int:
     elif fused:
         # Fall back rather than fail: chunks has to divide the M-tiles per
         # destination, which at small M can be fewer than 8.
-        m_tiles_per_peer = max(
-            1, (args.m + args.block_m - 1) // args.block_m // world_size
-        )
-        while chunks > 1 and m_tiles_per_peer % chunks:
-            chunks //= 2
+        chunks = _fused_chunks(chunks, args.m, args.block_m, world_size)
     cfg = ArConfig(
         world_size=world_size,
         m=args.m,
