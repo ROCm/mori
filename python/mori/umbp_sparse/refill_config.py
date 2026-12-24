@@ -85,5 +85,10 @@ def prepare_planner(main, tail, workspaces):
         if type(transport) is not SSDPages:
             raise ValueError("unsupported compact transport")
         if bindings is None:
-            bindings = {pairs.data_ptr(): flags for pairs, flags in workspaces}
+            bindings = {}
+            for pairs, flags in workspaces:
+                ptr = pairs.data_ptr()
+                if not ptr or ptr in bindings or flags is None:
+                    raise ValueError("invalid or aliased planner workspace")
+                bindings[ptr] = flags
         transport.bind_workspaces(bindings)

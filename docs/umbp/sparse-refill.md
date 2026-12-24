@@ -39,12 +39,51 @@ layer 48. Other layers retain their default DRAM constructors.
   a device fault. Never reset versions in place across worker lifetimes.
 * Pair `issue(out, pairs, count, fault, versions)` with `finish(ticket)`.
   Keep buffers alive through graph destruction. On the prefetch path,
-  reserve the capture stream in the worker guard. Fork after exact IDs and
+  reserve the capture stream in the worker guard. Fork after exact IDs and a completed slot plan, then
   call `WorkerHistory.after_ep(next_index, main)` after the preceding EP,
   before the next front projection. Retire each ticket once, before tail
   copies and attention. The RC6-B S20 adapter installs those hooks. Standalone
   ordered callers can defer the join to `finish`. Never overlap graph replays.
   Drain and destroy graphs before closing the arena.
+
+## S20 private32 worker contract
+
+The 1218 RC6-B example reads one immutable
+`mori.umbp_sparse.worker_plan.WorkerPlan` before binding the worker.
+`plan.backends()` feeds the existing factory map. An empty map requests
+the native DRAM implementation. The service uses one policy across
+L2–67. The lower-level factory also accepts per-layer overrides.
+
+G32 needs a single Indexer producer for all slot plans. Do not wrap the
+whole planner in a history stream. The async provider forks in
+`SSDPages.issue` only after the arena's `plan_ready` notification.
+`finish` waits for the committed generation. The caller consumes the KV
+before releasing its workspace. DirectLink and serial io_uring keep
+their ordered single-flight path. Both snapshot generations at issue.
+
+At bind, verify the observed history owners, all DRAM tails, queue count,
+tile size and actual routing. Use `storage_charge` once per worker before
+submitting any requests. Shared tensor views are counted once. The async
+native library must export `mori_prefetch_storage` to report the engine,
+bounce arrays, request vectors, placement map, notification memory and
+sequence words. The estimate excludes allocator rounding, ring mappings,
+thread stacks, bridge internals and runtime caches. Check host RSS, locked
+memory and free HBM separately on the target.
+
+The S20 worker's full 160-row bucket reserves 20,480 page pairs. Double
+buffering the worst case needs at least 671,096,830 additional pinned bytes
+per rank before the native allocations. The service rejects insufficient
+`MORI_UMBP_HOST_WORKSPACE_BYTES`. This is an external allowance, independent
+of the 398 GiB landing arena and 2 GiB safety reserve. It cannot be inferred
+from SSD capacity. Neither SSD backend removes that landing arena.
+
+The live SSD adapter invokes `StepGate` at a shared model-runner exit
+before connector release. Every DP rank must take this exit, including
+dummy forwards. It checks the cohort once, then synchronously reduces
+device errors over the existing CPU group on every forward. A failure
+poisons the gate and must abort the request cohort. Include this cost
+in end-to-end measurements. DRAM installs no such gate. This adapter
+still needs real multi-rank full-graph and recovery testing.
 
 ## Linux io_uring
 

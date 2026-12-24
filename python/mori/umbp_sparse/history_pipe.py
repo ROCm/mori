@@ -2,7 +2,7 @@
 """Two-flight history scheduling for the 1218 worker (RC6-B v9 ordering).
 
 The caller serializes graph construction and does not overlap replays.
-Only the selected SSD layers run their planner on a history stream.
+G32 keeps all plans on the producer. Only post-plan transfers fork.
 """
 
 from contextlib import contextmanager
@@ -140,6 +140,8 @@ class WorkerHistory:
         return bool(self.routes)
 
     def wrap(self, issue):
+        """Legacy non-G32 callers only. G32 must enter through post()."""
+
         def prefetch(index, *args):
             route = self.routes.get(index)
             if route is None:

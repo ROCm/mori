@@ -282,6 +282,17 @@ extern "C" Engine* mori_prefetch_create(int fd, int span, int layers, int limit,
   }
 }
 extern "C" int mori_prefetch_routed(Engine* e) { return !e->pool.placement.empty(); }
+// Sample after construction, before any submission. The caller accounts for
+// Torch-owned staging. Includes inline bounce buffers and the placement vector.
+// Excludes allocator padding, thread stacks, and OS-managed ring mappings.
+extern "C" int mori_prefetch_storage(const Engine* e, uint64_t* host, uint64_t* device) {
+  if (!e || !host || !device) return -1;
+  *host = sizeof(Engine) + e->pool.placement.capacity() * sizeof(uint8_t);
+  *host += kSlots * (sizeof(Bell) + 2ULL * e->limit * sizeof(int));
+  for (const auto& lane : e->pool.lanes) *host += lane.jobs.capacity() * sizeof(Request);
+  *device = kSlots * sizeof(unsigned);
+  return 0;
+}
 extern "C" void mori_prefetch_destroy(Engine* e) { delete e; }
 
 extern "C" int mori_prefetch_prepare(Engine* e, hipStream_t stream, int i, int* fault) {

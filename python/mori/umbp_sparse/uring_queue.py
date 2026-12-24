@@ -48,7 +48,7 @@ def async_enabled():
 
 
 def _private_file(directory, size):
-    file = tempfile.TemporaryFile(dir=directory, buffering=0)
+    file = tempfile.TemporaryFile(dir=directory, buffering=0)  # noqa: SIM115 - queue owns file
     try:
         fd = file.fileno()
         flags = fcntl.fcntl(fd, fcntl.F_GETFL)
@@ -172,6 +172,25 @@ class PrefetchQueue:
         except BaseException:
             self.close()
             raise
+
+    def native_storage(self):
+        """Service admission only. Never infer queue storage from logical KV."""
+        report = getattr(self.lib, "mori_prefetch_storage", None)
+        if not self.ctx or report is None:
+            raise RuntimeError(
+                "rebuild the MoRI prefetch library for service accounting"
+            )
+        word = C.c_uint64
+        report.argtypes = [C.c_void_p, C.POINTER(word), C.POINTER(word)]
+        report.restype = C.c_int
+        host, device = word(), word()
+        if (
+            report(self.ctx, C.byref(host), C.byref(device))
+            or not host.value
+            or not device.value
+        ):
+            raise RuntimeError("missing SSD native allocation receipt")
+        return host.value, device.value
 
     def close(self):
         if self.ctx:

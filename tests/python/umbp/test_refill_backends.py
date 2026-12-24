@@ -102,15 +102,21 @@ def test_invalid_overrides_fail_before_open(api):
 def test_native_grant_validation(api):
     grant = importlib.import_module(api.__package__ + ".grants")
     direct = importlib.import_module(api.__package__ + ".direct_queue")
-    lane = dict(
-        target="test",
-        target_index=0,
-        queue_id=1,
-        first_block=32,
-        block_count=80,
-        layers=[46, 47],
-    )
-    doc = dict(schema=1, rank=2, device="cuda:0", writable=True, lanes={"0": lane})
+    lane = {
+        "target": "test",
+        "target_index": 0,
+        "queue_id": 1,
+        "first_block": 32,
+        "block_count": 80,
+        "layers": [46, 47],
+    }
+    doc = {
+        "schema": 1,
+        "rank": 2,
+        "device": "cuda:0",
+        "writable": True,
+        "lanes": {"0": lane},
+    }
 
     def check():
         return grant._validate(doc, 2, "cuda:0", {0: [46, 47]}, 10, direct.DirectGrant)
@@ -269,7 +275,7 @@ def test_standalone_dispatch_and_ambiguous_options(api, monkeypatch):
     storage = Mock()
     monkeypatch.setattr(ssd, "WorkerStorage", storage)
     source = object()
-    opts = dict(rank=0, layer=6, max_requests=32)
+    opts = {"rank": 0, "layer": 6, "max_requests": 32}
     pages.open_refill(source, backend="ssd", **opts)
     storage.assert_called_once_with("io_uring", 0, [6], 32)
     storage.return_value.bind.assert_called_once_with(6, source)
@@ -420,3 +426,250 @@ def test_plan_publish_mask_reuse_generation_and_fault(api):
         pairs.data[:] = [p, slot]
         fault.data[0] = 0
         assert run(bits) == [0, 0] and fault.data[0] == 8
+
+
+def load_plan(api, env):
+    cls = importlib.import_module(api.__package__ + ".worker_plan").WorkerPlan
+    return cls.read(
+        rank=1,
+        layers=range(2, 68),
+        max_pairs=160 * 128,
+        grid=32,
+        tile_kib=4,
+        pages=49343,
+        env=env,
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "flag", "expected"),
+    [
+        ("dram", "0", 0),
+        ("io_uring", "1", 671096830),
+        ("io_uring", "0", 336203795),
+        ("mflashkv", "0", 0),
+    ],
+)
+def test_s20_transport_receipt(api, name, flag, expected):
+    from types import SimpleNamespace
+
+    env = {}
+    if name != "dram":
+        env = {
+            "MORI_UMBP_BACKEND": "ssd",
+            "MORI_UMBP_SSD_BACKEND": name,
+            "MORI_UMBP_SSD_PREFETCH": flag,
+        }
+    plan = load_plan(api, env)
+    assert plan.name == name and plan.ordered_gate == (name != "dram")
+    assert plan.cost()["file_staging_min_B"] == expected
+    plan.require_workspace(expected)
+    if expected:
+        with pytest.raises(ValueError, match="workspace"):
+            plan.require_workspace(expected - 1)
+    assert list(plan.backends()) == ([] if name == "dram" else list(range(2, 68)))
+    pages = importlib.import_module(api.__package__ + ".page_refill").MappedPages
+    ssd = importlib.import_module(api.__package__ + ".ssd_pages").SSDPages
+    owner = SimpleNamespace(
+        bound=set(plan.layers),
+        layers=plan.layers,
+        limit=plan.max_pairs,
+        rank=1,
+        name=name,
+        closed=False,
+        queue=SimpleNamespace(flights=[1, 2] if plan.prefetch else []),
+        pipeline=True if plan.prefetch else None,
+    )
+
+    def make(cls, i):
+        op = object.__new__(cls)
+        op.source = range(plan.pages)
+        op.max_ctas, op.tile_kib = 32, 4
+        op.pending = None
+        if cls is ssd:
+            op.worker, op.row = owner, i
+        return op
+
+    main = [make(pages if name == "dram" else ssd, i) for i in range(66)]
+    tail = [make(pages, i) for i in range(66)]
+    owner.queue.routed = False
+    rec = plan.receipt(main, tail)
+    assert rec["tail"] == "dram" and rec["driver"] == name and rec["layers"] == 66
+    if name != "dram":
+        assert rec["ssd_extent_B"] == 49343 * 66 * 16384
+        with pytest.raises(RuntimeError, match="not honored"):
+            plan.receipt(tail, tail)
+        with pytest.raises(RuntimeError, match="owner"):
+            plan.receipt(main[::-1], tail)
+    main[0].pending = object()
+    with pytest.raises(RuntimeError, match="ticket"):
+        plan.receipt(main, tail)
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"MORI_UMBP_SSD_PREFETCH": "1"},
+        {"MORI_UMBP_BACKEND": "ssd", "MORI_UMBP_SSD_PREFETCH": "true"},
+        {"MORI_UMBP_BACKEND": "ssd", "MORI_UMBP_URING_ROUTE": "guess"},
+        {
+            "MORI_UMBP_BACKEND": "ssd",
+            "MORI_UMBP_SSD_BACKEND": "mflashkv",
+            "MORI_UMBP_SSD_PREFETCH": "1",
+        },
+    ],
+)
+def test_s20_policy_rejection(api, env):
+    with pytest.raises(ValueError):
+        load_plan(api, env)
+
+
+def test_charge_two_flights_aliased_scratch_and_native(api):
+    from types import SimpleNamespace as Obj
+
+    c = importlib.import_module(api.__package__ + ".completion")
+
+    def tensor(ptr, n, gpu=True):
+        st = Obj(data_ptr=lambda: ptr, nbytes=lambda: n)
+        return Obj(
+            untyped_storage=lambda: st, is_cuda=gpu, device="cuda" if gpu else "cpu"
+        )
+
+    flights = [
+        Obj(data=tensor(i, 23, False), dest=tensor(i, 42), reads=tensor(i, 42))
+        for i in (11, 12)
+    ]
+    q = Obj(flights=flights, native_storage=lambda: (33, 8))
+    owner = Obj(dest=None, planned=None, queue=q, closed=False)
+    ops = [Obj(worker=owner, sealed=tensor(i, 7)) for i in (13, 14)]
+    charge = c.storage_charge(ops, lambda x: hasattr(x, "untyped_storage"))
+    assert charge == {
+        "device_B": 106,
+        "host_B": 79,
+        "native_device_B": 8,
+        "native_host_B": 33,
+    }
+
+
+def test_gate_collective_failure_poison_and_capture(api, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace as Obj
+
+    c = importlib.import_module(api.__package__ + ".completion")
+    plan = load_plan(api, {"MORI_UMBP_BACKEND": "ssd"})
+    torch = sys.modules["torch"]
+    dist = ModuleType("torch.distributed")
+    monkeypatch.setitem(sys.modules, "torch.distributed", dist)
+    torch.distributed = dist
+    torch.int32 = "int32"
+    torch.cuda = Obj(is_current_stream_capturing=lambda: False)
+    calls = []
+    state = Obj(inference=True, remote=0)
+
+    @contextmanager
+    def mode(flag):
+        state.inference = flag
+        try:
+            yield
+        finally:
+            state.inference = True
+
+    torch.inference_mode = mode
+    dist.get_world_size = lambda group: 8
+
+    def gather(rows, spec, group):
+        assert not state.inference
+        rows[:] = [(rank, spec[1]) for rank in range(8)]
+        calls.append("gather")
+
+    dist.all_gather_object = gather
+    dist.ReduceOp = Obj(MAX=1)
+
+    def reduce(status, op, group):
+        assert not state.inference
+        status.value = max(status.value, state.remote)
+        calls.append("check")
+
+    dist.all_reduce = reduce
+    fault = Obj()
+
+    def copy(**kwargs):
+        assert not state.inference and kwargs == {
+            "device": "cpu",
+            "copy": True,
+            "non_blocking": False,
+        }
+        buf = Obj(value=0, dtype="int32", numel=lambda: 1, ne_=lambda x: None)
+        buf.item = lambda: buf.value
+        return buf
+
+    fault.detach = lambda: Obj(to=copy)
+    group = object()
+    gate = c.StepGate(plan, "g32", fault)
+    gate(group)
+    state.remote = 1
+    with pytest.raises(RuntimeError, match="discard"):
+        gate(group)
+    state.remote = 0
+    with pytest.raises(RuntimeError, match="failed"):
+        gate(group)
+    assert state.inference and calls == ["gather", "check", "check"]
+    torch.cuda.is_current_stream_capturing = lambda: True
+    with pytest.raises(RuntimeError, match="gate"):
+        c.StepGate(plan, "g32", fault)(group)
+    assert calls == ["gather", "check", "check"]
+
+
+def test_bad_alias_in_s20_hot_workspaces(api):
+    page = importlib.import_module(api.__package__ + ".ssd_pages").SSDPages
+    pairs = Mock()
+    pairs.data_ptr.return_value = 14
+    with pytest.raises(ValueError, match="aliased"):
+        api.prepare_planner([object.__new__(page)], [], [(pairs, 1), (pairs, 2)])
+
+
+def test_route_mismatch_and_rank_drift(api, monkeypatch):
+    c = importlib.import_module(api.__package__ + ".completion")
+    dist = ModuleType("torch.distributed")
+    monkeypatch.setitem(sys.modules, "torch.distributed", dist)
+    sys.modules["torch"].distributed = dist
+    dist.get_world_size = lambda group: 8
+
+    def gather(rows, spec, group):
+        rows[:] = [(rank, spec[1]) for rank in range(8)]
+        rows[-1] = (7, (*spec[1][:-1], "raid0"))
+
+    dist.all_gather_object = gather
+    plan = load_plan(api, {"MORI_UMBP_BACKEND": "ssd"})
+    with pytest.raises(RuntimeError, match="inconsistent"):
+        c.validate_workers(plan, "g32", object(), 8)
+
+
+def test_native_accounting_or_missing_symbol(api, monkeypatch):
+    import ctypes
+    from types import SimpleNamespace as Obj
+
+    monkeypatch.setitem(sys.modules, "fcntl", ModuleType("fcntl"))
+    q = importlib.import_module(api.__package__ + ".uring_queue").PrefetchQueue
+    ctx = Obj(lib=Obj(), ctx=123)
+    with pytest.raises(RuntimeError, match="rebuild"):
+        q.native_storage(ctx)
+
+    @ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+    )
+    def report(addr, host, device):
+        if addr != 123:
+            return -1
+        host[0] = 2**32 + 777
+        device[0] = 8
+        return 0
+
+    ctx.lib.mori_prefetch_storage = report
+    assert q.native_storage(ctx) == (2**32 + 777, 8)
+    ctx.ctx = 124
+    with pytest.raises(RuntimeError, match="receipt"):
+        q.native_storage(ctx)

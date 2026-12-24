@@ -86,7 +86,7 @@ def _commit(pairs, size, versions, sealed, first, fault, planned=None):
     if (i < tl.load(size)) & (tl.load(fault) == 0):
         page = tl.load(pairs + 2 * i)
         generation = tl.load(versions + page)
-        if planned is not None:
+        if planned is not None:  # noqa: SIM102 - Triton constexpr pointer guard
             # A recycled page cannot adopt bytes from an earlier transfer.
             if tl.load(planned + i) != generation:
                 tl.atomic_or(fault, 8)
@@ -111,7 +111,7 @@ class WorkerStorage:
         self.name, self.rank, self.layers, self.limit = name, rank, layers, limit
         self.bound = set()
         self.retiring = False
-        self.queue = self.pipeline = self.dest = self.stream = None
+        self.queue = self.pipeline = self.dest = self.planned = self.stream = None
 
     def _open(self, source):
         self.device, self.pages = source.device, len(source)
@@ -131,6 +131,7 @@ class WorkerStorage:
                 return
         self.stream = torch.cuda.Stream(device=self.device)
         self.dest = torch.empty(4 * self.limit, device=self.device, dtype=torch.int32)
+        self.planned = torch.empty(self.limit, device=self.device, dtype=torch.int32)
         if self.name == "io_uring":
             self.queue = FileQueue(*args)
         elif self.name == "mflashkv":
@@ -166,7 +167,7 @@ class WorkerStorage:
         self.retiring = True
         if len(self.bound) == 1:
             self.queue.close()
-            self.queue = self.dest = self.stream = self.pipeline = None
+            self.queue = self.dest = self.planned = self.stream = self.pipeline = None
         self.bound.remove(layer)
 
 
@@ -284,9 +285,9 @@ class SSDPages(MappedPages):
             if distinct:
                 w.stream.wait_stream(producer)
             with torch.cuda.stream(w.stream):
-                plan(w.queue, w.dest)
+                plan(w.queue, w.dest, w.planned)
                 w.queue.transfer(self.row * pages * 4, self.source, w.dest, out, error)
-                commit()
+                commit(w.planned)
             if distinct:
                 producer.wait_stream(w.stream)
         self.pending = object()
