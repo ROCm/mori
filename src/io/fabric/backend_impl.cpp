@@ -36,6 +36,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "mori/application/utils/check.hpp"
 #include "mori/io/logging.hpp"
 #include "mori/utils/hip_compat.hpp"
 #include "mori/utils/hip_drain.hpp"
@@ -230,6 +231,7 @@ std::unordered_map<void*, FabricAllocation> g_fabricAllocs;
 void* FabricMalloc(size_t size, int device) {
   if (size == 0) return nullptr;
 
+  application::ResetHipErrorOnExit hipErrorReset;
   ScopedHipDeviceGuard guard;
   if (hipSetDevice(device) != hipSuccess) {
     MORI_IO_WARN("FABRIC: FabricMalloc failed to set device {}", device);

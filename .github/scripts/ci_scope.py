@@ -104,7 +104,7 @@ CCO_USERS = {"cco", "epv2", "fused"}
 IO_USERS = {"io", "ccl", "ras", "umbp"}
 SHMEM_USERS = {"shmem", "ep", "kiwi", "ccl", "cco", "epv2", "io"}
 OPS_USERS = {"ep", "kiwi", "epv2", "fused"}
-FUSED_OPS = r"(gemm_ar|gemm_ag|gemm_a2a|ag_gemm|a2a_gemm)"
+FUSED_OPS = r"(gemm_ar|gemm_ag|gemm_a2a|ag_gemm|a2a_gemm|mega_moe)"
 
 # (area, groups, pattern): first match wins; a path that matches nothing is core and
 # runs every group. Rules stay at directory level: mori.ops imports subpackages by

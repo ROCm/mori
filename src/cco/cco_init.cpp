@@ -975,6 +975,7 @@ static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
     *outPtr = nullptr;
     return 0;
   }
+  application::ResetHipErrorOnExit hipErrorReset;
 
   hipMemAllocationProp allocProp = {};
   allocProp.type = allocType;
@@ -999,7 +1000,6 @@ static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
                                                     hipMemAllocationGranularityRecommended);
     if (err != hipSuccess || granularity == 0) {
       if (outUnsupported && CcoIsUnsupportedAllocType(err)) {
-        (void)hipGetLastError();
         CcoWarnUncachedFallback(err);
         *outUnsupported = true;
         return -1;
@@ -1065,7 +1065,6 @@ static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
     err = hipMemCreate(&physHandle, alignedSize, &allocProp, 0);
     if (err != hipSuccess) {
       if (outUnsupported && CcoIsUnsupportedAllocType(err)) {
-        (void)hipGetLastError();
         CcoWarnUncachedFallback(err);
         *outUnsupported = true;
       } else {
@@ -2176,6 +2175,7 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
     MORI_SHMEM_WARN("ccoDevCommCreate: reqs->version={} > runtime CCO_API_VERSION={}",
                     reqs->version, CCO_API_VERSION);
   }
+  application::ResetHipErrorOnExit hipErrorReset;
 
   // Comm SDMA queues first: the resource window below holds their signal pool.
   ccoSdmaSetupCommQueues(comm, reqs->sdmaQueueCount);
