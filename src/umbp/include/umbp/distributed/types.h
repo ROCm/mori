@@ -64,6 +64,9 @@ inline constexpr uint32_t kMaxBackendsPerPeer = 16;
 struct ObjectExtent {
   uint64_t offset = 0;
   uint64_t length = 0;
+  // The bytes of the ranges inside it, where they leave gaps (fewer than `length`); 0: all
+  // of it.  What the read takes back; a medium makes the whole extent readable.
+  uint64_t ranged_bytes = 0;
 };
 
 // [first byte, last byte) of nonempty ranges; an empty extent means no ranges.
@@ -71,13 +74,15 @@ inline ObjectExtent ReadExtent(const std::vector<size_t>& sizes,
                                const std::vector<size_t>& offsets) {
   uint64_t lo = std::numeric_limits<uint64_t>::max();
   uint64_t hi = 0;
+  uint64_t bytes = 0;
   for (size_t r = 0; r < sizes.size() && r < offsets.size(); ++r) {
     if (sizes[r] == 0) continue;
     lo = std::min<uint64_t>(lo, offsets[r]);
     hi = std::max<uint64_t>(hi, static_cast<uint64_t>(offsets[r]) + sizes[r]);
+    bytes += sizes[r];
   }
   if (hi <= lo) return ObjectExtent{};
-  return ObjectExtent{lo, hi - lo};
+  return ObjectExtent{lo, hi - lo, bytes < hi - lo ? bytes : 0};
 }
 
 struct TierCapacity {
@@ -86,6 +91,16 @@ struct TierCapacity {
   // Largest single value the tier can currently admit. Zero means
   // available_bytes for backward-compatible single-backend reports.
   uint64_t max_allocatable_bytes = 0;
+  // Hard limit for one value: the free bytes, the capacity and the staging buffer
+  // of one backend.  It does not count the largest free range.  So a value over
+  // max_allocatable_bytes but not over this limit can fit after the owner evicts.
+  // For a tier with more than one backend, it is the limit of the largest one.
+  // Zero means "not reported".
+  uint64_t object_limit_bytes = 0;
+  // The backend refused a write of this size and needs a free range this large.
+  // PeerPool runs one eviction pass for it, also under the high watermark.
+  // 0 means no need.  This value stays on the peer.  The master does not get it.
+  uint64_t contiguous_need_bytes = 0;
 };
 
 // Slots to reserve in a per-key index over a paged tier.  A key takes at least a
@@ -135,6 +150,46 @@ struct LocalEvictionMetrics {
   uint64_t master_keys = 0;   // of `keys`, those the candidate source ranked
 };
 
+// The eviction watermarks in force for one locally evicting backend, the pair
+// it started with, and how many times the pair has been replaced since
+// (SetEvictionWatermarks): 0 = as started.
+struct EvictionWatermarks {
+  std::string backend;
+  TierType tier = TierType::UNKNOWN;
+  double high = 0.0;
+  double low = 0.0;
+  double high_at_start = 0.0;
+  double low_at_start = 0.0;
+  uint64_t version = 0;
+};
+
+// One stored object of a pool-rules class, as ListPoolObjects gives it: 32 bytes,
+// little-endian, no key and no content.
+struct PoolObjectRecord {
+  uint64_t label;    // the name its caller gave it with its class (BatchSetKeyClass); 0 = none
+  uint64_t bytes;    // what it occupies
+  uint32_t tag;      // its class
+  uint32_t idle_ms;  // since its last use; saturates
+  uint32_t age_ms;   // since it was stored; saturates
+  uint16_t reads;    // since it was stored; saturates
+  uint8_t pool;      // index into PoolObjectPage::pools; 255 = a pool past the 255th, not named
+  uint8_t tier;      // TierType
+};
+static_assert(sizeof(PoolObjectRecord) == 32, "the listing's record is 32 bytes");
+
+// One step of a listing of the stored objects (IUMBPClient::ListPoolObjects).
+struct PoolObjectPage {
+  std::string records;             // PoolObjectRecord x n
+  uint64_t cursor = 0;             // where the next call goes on
+  uint64_t epoch = 0;              // the shape of the key table this listing walks
+  bool done = false;               // the walk reached the end
+  bool restarted = false;          // the table was rebuilt: `records` starts over from here
+  std::vector<std::string> pools;  // pool names, by PoolObjectRecord::pool: the first 255
+  double now_unix_s = 0;           // when the last slice was taken
+  uint64_t max_hold_ns = 0;        // the longest one slice held the rules lock
+  uint64_t slices = 0;             // lock holds this page took
+};
+
 struct ExternalKvHitCountEntry {
   std::string hash;
   uint64_t hit_count_total = 0;
@@ -156,9 +211,7 @@ struct Location {
   }
 };
 
-// Identifies one (node, tier) capacity bucket — the granularity at which
-// eviction budgets and overload are tracked.  Hoisted from
-// GlobalBlockIndex because it is part of the master metadata store contract.
+// Eviction and overload accounting use a separate capacity bucket for each node and tier.
 struct NodeTierKey {
   std::string node_id;
   TierType tier;
@@ -184,8 +237,6 @@ inline size_t CountDistinctHashes(
 // appear in MORE THAN ONE tier bucket when a node holds multiple physical
 // copies (e.g. HBM + DRAM mirror).  std::map iterates in sorted TierType
 // order, so the first non-empty bucket is the fastest available tier.
-// Hoisted from ExternalKvBlockIndex because it is part of the master
-// metadata store contract.
 struct NodeMatch {
   std::string node_id;
   std::map<TierType, std::vector<std::string>> hashes_by_tier;
@@ -199,16 +250,14 @@ enum class ClientStatus : int {
   EXPIRED = 2,
 };
 
+// Per-key inspection snapshot. The master stores recency and access count atomically.
 struct BlockMetrics {
   std::chrono::system_clock::time_point created_at;
   std::chrono::system_clock::time_point last_accessed_at;
   uint64_t access_count = 0;
 };
 
-// One eviction-eligible (key, location) row returned by the master metadata
-// store's candidate enumeration.  Hoisted from GlobalBlockIndex because it is
-// part of the IMasterMetadataStore contract (EnumerateEvictionCandidates
-// returns these; MasterEvictStrategy consumes them).
+// The metadata store enumerates eligible copies for MasterEvictStrategy.
 struct EvictionCandidate {
   std::string key;
   Location location;
@@ -226,14 +275,40 @@ struct EvictionVictim {
   }
 };
 
-// A key offered for local eviction, with the (page-rounded) bytes it frees.
+// A key offered for local eviction, with the bytes it frees as its medium charges them
+// (whole pages on a page medium; a record of a file or whole blocks of a device on an SSD).
 struct EvictionOffer {
   std::string key;
   uint64_t bytes = 0;
+  // Milliseconds since the key was last used, or -1 when the medium does not
+  // keep that (its order then stands as offered).
+  int64_t idle_ms = -1;
 
   bool operator==(const EvictionOffer& other) const {
     return key == other.key && bytes == other.bytes;
   }
+};
+
+/// The class of the keys in one put (doc/pool-rules.md): a pool, a name of the
+/// caller's choosing, and one opaque tag per key or a single tag for all of
+/// them.  UMBP interprets neither; it applies the pool's rule for the tag.  An
+/// empty pool gives the keys no class: they are stored and managed as they
+/// are without pool rules.
+struct KeyClasses {
+  std::string pool;
+  std::vector<uint32_t> tags;
+  // One 64-bit name per key, or none: kept with the key and given back by
+  // ListPoolObjects.  UMBP never reads it.  Labels that do not fit the batch
+  // (another count than its keys) are ignored whole, as BatchSetKeyClass
+  // ignores them.  Not carried by a put the master routes to another node.
+  std::vector<uint64_t> labels;
+
+  bool Any() const { return !pool.empty(); }
+  // Whether the tags fit a put of `keys` keys.
+  bool Fits(size_t keys) const { return pool.empty() || tags.size() == 1 || tags.size() == keys; }
+  uint32_t TagAt(size_t i) const { return tags.size() == 1 ? tags[0] : tags[i]; }
+  // Key `i`'s label in a put of `keys` keys; 0 when the labels do not fit it.
+  uint64_t LabelAt(size_t i, size_t keys) const { return labels.size() == keys ? labels[i] : 0; }
 };
 
 /// What a process that keeps a faster cache of its own above this node's store

@@ -48,25 +48,9 @@ std::string EmbeddedNodeId() {
          std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
 }
 
-// Fallback allocation granularity of the embedded DRAM pool, used only when the
-// caller expressed no preference.
-//
-// This matters more than it looks: the pool is paged, so a value smaller than
-// one page still consumes a whole one.  A caller storing KV pages sets the size
-// to the page's exact byte size (which is what the distributed deployments do)
-// and gets one page per key; a caller storing small values wants it small.  The
-// knob is UMBPDistributedConfig::dram_page_size, which WithEmbeddedDefaults
-// honours for an embedded pool too, so this is reached only by a caller who set
-// neither that field nor the environment override below.
+// A small default reduces wasted space for embedded values that occupy a whole page.
 uint64_t EmbeddedPageSize() {
-  // 64 KiB rather than the 2 MiB every other deployment uses.  Those are told
-  // the KV page's exact byte size and genuinely get one page per key; a caller
-  // who named no deployment has told us nothing, and paying 2 MiB for a value
-  // that may be a few hundred bytes silently evicts a pool that had ample room.
-  // Small enough that a 4 MiB pool holds 64 values instead of 8, large enough
-  // that a multi-megabyte value still spans few enough pages for the allocator
-  // to find a contiguous run.  Callers storing real KV pages should say so --
-  // set distributed.dram_page_size, which this function no longer overrides.
+  // Use 64 KiB pages to limit wasted space when the caller has supplied no object size.
   constexpr uint64_t kDefault = 64ULL * 1024;
   const char* raw = std::getenv("UMBP_EMBEDDED_DRAM_PAGE_SIZE");
   if (raw == nullptr || raw[0] == '\0') return kDefault;
@@ -80,14 +64,7 @@ uint64_t EmbeddedPageSize() {
   return static_cast<uint64_t>(parsed);
 }
 
-// Shrink the page to something the pool can actually hold.
-//
-// The pool is paged and the allocator hands out whole pages, so a page larger
-// than the pool means ZERO pages -- and then every put fails with NO_SPACE,
-// silently, because a failed put is a legal answer rather than an error.  The
-// deleted local backend allocated exact sizes and had no such cliff, so a
-// small pool that used to work would simply stop working.  Fit instead, and
-// say so.
+// Oversized pages can leave the pool empty and make every put fail with NO_SPACE.
 uint64_t FitPageSizeToPool(uint64_t requested, uint64_t capacity_bytes) {
   constexpr uint64_t kMinPages = 8;  // a pool that holds fewer is not a cache
   constexpr uint64_t kMinPageSize = 4096;
@@ -111,42 +88,18 @@ UMBPConfig WithEmbeddedDefaults(const UMBPConfig& config) {
   // the server process -- so there is nothing here to fill in for it.
   if (config.standalone_process.has_value()) return config;
 
-  // Whether the store is embedded (in this process) and whether it has a master
-  // are independent axes, and DistributedClient already treats them that way:
-  // it derives local_only_ from master_address being empty and has no notion of
-  // "embedded" at all.  So a caller who supplies distributed config is NOT
-  // opting out of in-process operation -- they are only opting out of having
-  // every field chosen for them.  Fill the blanks they left rather than
-  // refusing to help, which is what forced a caller who wanted to set one field
-  // (dram_page_size, say) to hand-build the whole struct.
-  //
-  // A master address is the one thing that does change the answer: that node is
-  // a cluster member whose settings are the deployment's, not ours, so leave it
-  // exactly as given.
   const bool synthesized = !config.distributed.has_value();
   UMBPConfig out = config;
   UMBPDistributedConfig dist = synthesized ? UMBPDistributedConfig{} : config.distributed.value();
   if (!dist.master_config.master_address.empty()) return config;
 
-  // Identity, which nothing but this function has any basis to choose.
   if (dist.master_config.node_id.empty()) dist.master_config.node_id = EmbeddedNodeId();
   // Non-empty because Validate() requires it.  Nothing reads it: it is only
   // ever used to build the peer address this client would advertise, and with
   // no master it advertises nothing.
   if (dist.master_config.node_address.empty()) dist.master_config.node_address = "127.0.0.1";
-  // Not a preference: with no master there is no MasterClient to beat to, so a
-  // heartbeat thread would be pure cost.  The struct default is true because
-  // the common case is a cluster member.
   dist.master_config.auto_heartbeat = false;
 
-  // distributed.dram_page_size uses 0 to mean unspecified. Default and
-  // explicit values are fitted to the pool: the cliff FitPageSizeToPool guards against --
-  // a page bigger than the pool means ZERO pages and every put failing with
-  // NO_SPACE, silently -- does not care who chose the number, and honouring a
-  // deliberate-but-impossible value literally would be a worse answer than
-  // fitting it and saying so.  Fitting is a no-op for anything that already
-  // leaves the pool at least kMinPages.
-  //
   // Only for a pool no peer shares, though: peers in one tier must agree on
   // page_size (see UMBPDistributedConfig::dram_page_size), and a value derived
   // from THIS node's capacity would disagree with a peer sized differently, so
@@ -162,27 +115,14 @@ UMBPConfig WithEmbeddedDefaults(const UMBPConfig& config) {
   }
 
   if (synthesized) {
-    // Only reachable when the caller named no deployment at all, so there is no
-    // choice of theirs to overwrite.  Everything that would need a peer is left
-    // empty, and each omission removes a whole subsystem rather than merely
-    // disabling it: no IO engine host means MoriIoEngine is never constructed;
-    // peer_service_port = 0 means no gRPC server is bound.  What remains is one
-    // medium plus the local copy engines.
+    // Leave network endpoints unset for a private store.
     dist.io_engine.host.clear();
     dist.peer_service_port = 0;
 
-    // ONE medium, and it is DRAM.  This is the deliberate alignment with the
-    // distributed client: UMBP's routing plane does not tier within a node, so
-    // a node serves exactly one medium (see UMBPMedium in common/config.h).
-    // DRAM rather than a rule derived from ssd.enabled, because that flag
-    // defaults to true and would silently make every unconfigured caller an SSD
-    // node.  Serving SSD is an explicit choice -- set distributed.medium.
+    // Default to DRAM because ssd.enabled defaults to true and cannot signal a choice of medium.
     dist.medium = UMBPMedium::DRAM;
     // An explicit backend policy takes precedence over this default medium.
 
-    // Nothing can be remote, so every remote-path resource is off: no ranged
-    // scratch arenas to allocate or register, and no re-cache of fetches that
-    // cannot happen.
     dist.ranged_scratch_size = 0;
     dist.cache_remote_fetches = false;
     dist.cache_remote_range_fetches = CacheRemoteRangeFetches::kNone;

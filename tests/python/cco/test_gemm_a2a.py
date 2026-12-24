@@ -39,7 +39,7 @@ import pytest
 
 from mori.ops.gemm_a2a import layout
 
-from . import kfd_settle
+from . import isa_4w, kfd_settle
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BENCH = REPO_ROOT / "benchmark" / "cco" / "flydsl" / "gemm_a2a" / "bench_gemm_a2a.py"
@@ -459,6 +459,19 @@ def test_the_tile_rule_takes_128_where_the_link_bounds_the_call(
     assert layout.default_block_m(8192, n, num_cus=256) == 256
 
 
+@pytest.mark.parametrize("m", (1024, 2048, 3968, 16384))
+def test_the_tile_rule_gives_bf16_256_rows_at_every_m(m):
+    # GemmA2AOp and bench_gemm_a2a.py both take it from here.
+    for world_size, k in ((8, 8192), (4, 6144)):
+        assert (
+            layout.default_block_m(
+                m, 18432, "bf16", num_cus=256, world_size=world_size, k=k
+            )
+            == layout.BF16_BLOCK_M
+            == 256
+        )
+
+
 @pytest.mark.parametrize(
     "m_tiles, n_blocks, world_size, k, want",
     [
@@ -562,6 +575,44 @@ def test_order_chunk_plan_under_the_boundary_schedule():
     plan = layout.order_chunk_plan(order, 32, 5, 8, 0, 256)
     assert plan == (6, 6, 7, 9, 4)
     assert layout.waves_chunk_plan(32, 40, 256)[-1] == 7
+
+
+# --------------------------------------------------------------------------
+# the 4-wave GEMM's ISA (no GPU: compiled for gfx950, never launched)
+# --------------------------------------------------------------------------
+
+#: isa_4w.compile_isa's worker for gemm_a2a's 4-wave kernel (argv: fused |
+#: local, M, N, K).
+_ISA_WORKER = r"""
+import sys
+
+import flydsl.expr as fx
+import torch
+
+from mori.ops.gemm_a2a.kernels_fused_bf16_4w import compile_bf16_gemm_a2a_4w
+from mori.ops.gemm_a2a.layout import a2a_config
+
+fuse = sys.argv[1] == "fused"
+m, n, k = map(int, sys.argv[2:5])
+cfg = a2a_config(world_size=8, m=m, n=n, block_m=256, block_n=256, staged=fuse)
+launch = compile_bf16_gemm_a2a_4w(cfg, 0, K=k, fuse=fuse)
+a = torch.empty(m * k, dtype=torch.int16)
+b = torch.empty(n * k, dtype=torch.int16)
+c = torch.empty(m * n, dtype=torch.bfloat16)
+try:
+    launch(a, b, c, m, n, 0, 0, stream=fx.Stream(None))
+except Exception as e:
+    print(f"no launch: {type(e).__name__}")
+"""
+
+
+@pytest.mark.parametrize("mode", ["fused", "local"])
+def test_bf16_4w_reads_its_accumulators_only_after_the_finish(tmp_path, mode):
+    """isa_4w's check on gemm_a2a's 4-wave kernel. K=1024 takes the loop (16
+    K tiles: tile 0, six pairs, three more)."""
+    pytest.importorskip("flydsl")
+    ins = isa_4w.compile_isa(tmp_path, _ISA_WORKER, mode, 640, 4096, 1024)
+    isa_4w.check_accumulators(ins)
 
 
 # --------------------------------------------------------------------------
@@ -669,17 +720,47 @@ def test_bf16_split_and_fused_land_the_same_bytes(m, n, block_m, block_n):
     (8-byte stores), or two 256-wide ones, the second shifted back over the
     first (a ragged shard); a 512-column one the 256-wide pair. 384 and 640
     rows at block_m=256 end in a partial row tile, whose chunks count and post
-    in 128-row granules."""
+    in 128-row granules. At 256x256 the 4-wave GEMM (kernels_fused_bf16_4w.py)
+    runs each element's MFMAs in the same order, so it lands the same bytes as
+    the 8-wave one, plain and fused."""
     by_mode = {}
-    for mode in ("gemm-only", "split-rccl", "split-sdma", "fused-sdma"):
-        extra = ["--quant", "bf16", "--print-hash"]
+    runs = [
+        (mode, 8) for mode in ("gemm-only", "split-rccl", "split-sdma", "fused-sdma")
+    ]
+    if (block_m, block_n) == (256, 256):
+        runs += [("gemm-only", 4), ("fused-sdma", 4)]
+    for mode, waves in runs:
+        extra = ["--quant", "bf16", "--print-hash", "--waves", str(waves)]
         extra += ["--block-m", str(block_m), "--block-n", str(block_n)]
         if mode == "fused-sdma":
             extra += ["--chunks", "2"]
         rec = _run_bench(8, mode, m, n, 1024, extra)
         assert rec["validated"] and rec["rel_l2"] < 3e-3, rec
-        assert rec["quant"] == "bf16", rec
-        by_mode[mode] = rec["outhash"]
+        assert rec["quant"] == "bf16" and rec["waves"] == waves, rec
+        by_mode[mode if waves == 8 else f"{mode}/4w"] = rec["outhash"]
     assert len(by_mode["split-rccl"]) == 8, by_mode
     assert by_mode["split-sdma"] == by_mode["split-rccl"], by_mode
     assert by_mode["fused-sdma"] == by_mode["split-rccl"], by_mode
+    if (block_m, block_n) == (256, 256):
+        assert by_mode["gemm-only/4w"] == by_mode["gemm-only"], by_mode
+        assert by_mode["fused-sdma/4w"] == by_mode["fused-sdma"], by_mode
+
+
+@requires_8_gpus
+@pytest.mark.parametrize("k", [128, 192, 256, 320])
+def test_bf16_4w_k_paths_land_the_8w_bytes(k):
+    """The 4-wave mainloop's K paths that K=1024 (16 K tiles: tile 0, a loop
+    of six pairs, three more) does not take: K=128 and 192 (2 and 3 tiles)
+    run unrolled whole, K=256 (4) has a zero-trip loop, and K=320 (5) a
+    two-tile tail. Fused at M=640, a partial row tile, the 4-wave GEMM lands
+    the 8-wave one's bytes on every rank."""
+    by_waves = {}
+    for waves in (8, 4):
+        extra = ["--quant", "bf16", "--print-hash", "--waves", str(waves)]
+        extra += ["--block-m", "256", "--block-n", "256", "--chunks", "2"]
+        rec = _run_bench(8, "fused-sdma", 640, 8 * 512, k, extra)
+        assert rec["validated"] and rec["rel_l2"] < 3e-3, rec
+        assert rec["waves"] == waves, rec
+        by_waves[waves] = rec["outhash"]
+    assert len(by_waves[8]) == 8, by_waves
+    assert by_waves[4] == by_waves[8], by_waves

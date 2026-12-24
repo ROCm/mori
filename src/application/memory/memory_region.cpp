@@ -29,7 +29,7 @@ RdmaMemoryRegionManager::RdmaMemoryRegionManager(RdmaDeviceContext& context) : c
 RdmaMemoryRegionManager::~RdmaMemoryRegionManager() {}
 
 application::RdmaMemoryRegion RdmaMemoryRegionManager::RegisterBuffer(void* ptr, size_t size) {
-  application::RdmaMemoryRegion mr = context.RegisterRdmaMemoryRegion(ptr, size);
+  application::RdmaMemoryRegion mr = context.RegisterRdmaMemoryRegionAuto(ptr, size);
   mrPool.insert({ptr, mr});
   return mr;
 }

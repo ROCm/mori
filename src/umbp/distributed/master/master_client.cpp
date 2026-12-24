@@ -121,6 +121,7 @@ void FillTierCapacities(::google::protobuf::RepeatedPtrField<::umbp::TierCapacit
     tc->set_total_capacity_bytes(cap.total_bytes);
     tc->set_available_capacity_bytes(cap.available_bytes);
     tc->set_max_allocatable_bytes(cap.max_allocatable_bytes);
+    tc->set_object_limit_bytes(cap.object_limit_bytes);
   }
 }
 
@@ -134,6 +135,7 @@ void FillLogicalTierCapacities(
     cap->set_total_capacity_bytes(logical.capacity.total_bytes);
     cap->set_available_capacity_bytes(logical.capacity.available_bytes);
     cap->set_max_allocatable_bytes(logical.capacity.max_allocatable_bytes);
+    cap->set_object_limit_bytes(logical.capacity.object_limit_bytes);
     cap->set_put_eligible(logical.put_eligible);
     cap->set_peak_member_utilization(logical.peak_member_utilization);
     cap->set_min_object_bytes(logical.min_object_bytes);
@@ -522,9 +524,6 @@ size_t AutoFlushEventThreshold() {
 
 void MasterClient::SetBackendRegistry(BackendRegistry* registry) {
   registry_ = registry;
-  // Every medium's outbox feeds the same single-bundle heartbeat, so each one
-  // gets the same auto-flush hook — a backend added to the registry starts
-  // flushing without any change here.
   const size_t threshold = AutoFlushEventThreshold();
   for (auto* backend : Backends()) {
     backend->SetAutoFlushHook(threshold, [this] { FlushHeartbeat(); });
@@ -653,6 +652,8 @@ std::map<TierType, TierCapacity> MasterClient::SnapshotAndCacheTierCapacities() 
           SaturatingAdd(it->second.available_bytes, backend_cap.available_bytes);
       it->second.max_allocatable_bytes =
           std::max(it->second.max_allocatable_bytes, backend_cap.max_allocatable_bytes);
+      it->second.object_limit_bytes =
+          std::max(it->second.object_limit_bytes, backend_cap.object_limit_bytes);
     }
     have_live = true;
   }
@@ -1109,10 +1110,6 @@ void MasterClient::FlushMetricsOnce() {
                    status.error_message());
   }
 }
-
-// ---------------------------------------------------------------------------
-//  External KV block events
-// ---------------------------------------------------------------------------
 
 grpc::Status MasterClient::ReportExternalKvBlocks(const std::string& node_id,
                                                   const std::vector<std::string>& hashes,

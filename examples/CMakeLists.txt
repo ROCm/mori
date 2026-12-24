@@ -76,6 +76,7 @@ add_shmem_example(concurrent_put_imm_thread SOURCES
                   shmem/concurrent_put_imm_thread.cpp)
 add_shmem_example(concurrent_put_signal_thread SOURCES
                   shmem/concurrent_put_signal_thread.cpp)
+add_shmem_example(symm_heap_stress SOURCES shmem/symm_heap_stress.cpp)
 add_shmem_example(atomic_nonfetch_thread SOURCES
                   shmem/atomic_nonfetch_thread.cpp)
 add_shmem_example(atomic_fetch_thread SOURCES shmem/atomic_fetch_thread.cpp)

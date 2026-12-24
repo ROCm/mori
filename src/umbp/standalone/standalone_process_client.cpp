@@ -19,9 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
 #include "umbp/standalone/standalone_process_client.h"
 
 #include <fcntl.h>
@@ -43,6 +40,7 @@
 
 #include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/utils/mori_log.hpp"
+#include "server_env.h"
 #include "umbp/common/device_copy.h"
 #include "umbp/common/grpc_limits.h"
 #include "umbp/common/range_utils.h"
@@ -162,67 +160,6 @@ std::string FindStandaloneServerBinary() {
   return (env && env[0] != '\0') ? env : "umbp_standalone_server";
 }
 
-void SetEnv(const char* name, const std::string& value) {
-  if (!value.empty()) setenv(name, value.c_str(), 1);
-}
-
-void SetEnv(const char* name, size_t value) { setenv(name, std::to_string(value).c_str(), 1); }
-
-void SetEnv(const char* name, int value) { setenv(name, std::to_string(value).c_str(), 1); }
-
-void SetEnv(const char* name, bool value) { setenv(name, value ? "1" : "0", 1); }
-
-void SetEnv(const char* name, double value) { setenv(name, std::to_string(value).c_str(), 1); }
-
-void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
-  SetEnv("UMBP_STANDALONE_ADDRESS", address);
-  SetEnv("UMBP_SIM_ENABLE", config.sim.enabled);
-  setenv("UMBP_SIM_PROFILE", config.sim.profile_path.c_str(), 1);
-  const std::string server_trace =
-      config.sim.trace_path.empty() ? "" : config.sim.trace_path + ".server";
-  setenv("UMBP_SIM_TRACE", server_trace.c_str(), 1);
-  SetEnv("UMBP_DRAM_CAPACITY", config.dram.capacity_bytes);
-  SetEnv("UMBP_DRAM_USE_HUGEPAGES", config.dram.use_hugepages);
-  SetEnv("UMBP_DRAM_HUGEPAGE_SIZE", config.dram.hugepage_size);
-  SetEnv("UMBP_DRAM_MAX_MR_BYTES", config.dram.max_mr_bytes);
-  SetEnv("UMBP_DRAM_NUMA_NODE", FormatNumaNodes(config.dram.numa_nodes));
-  SetEnv("UMBP_DRAM_NUMA_STRICT", config.dram.numa_strict);
-  SetEnv("UMBP_DRAM_PREFAULT_THREADS", config.dram.prefault_threads);
-  SetEnv("UMBP_DRAM_PREFAULT", config.dram.prefault);
-  SetEnv("UMBP_DRAM_HIGH_WM", config.dram.high_watermark);
-  SetEnv("UMBP_DRAM_LOW_WM", config.dram.low_watermark);
-  SetEnv("UMBP_SSD_ENABLED", config.ssd.enabled);
-  SetEnv("UMBP_SSD_DIR", config.ssd.storage_dir);
-  SetEnv("UMBP_SSD_CAPACITY", config.ssd.capacity_bytes);
-  SetEnv("UMBP_SSD_BACKEND", config.ssd.ssd_backend);
-  SetEnv("UMBP_SSD_HIGH_WM", config.ssd.high_watermark);
-  SetEnv("UMBP_SSD_LOW_WM", config.ssd.low_watermark);
-  SetEnv("UMBP_SPDK_BDEV", config.ssd.spdk_bdev_name);
-  SetEnv("UMBP_SPDK_REACTOR_MASK", config.ssd.spdk_reactor_mask);
-  SetEnv("UMBP_SPDK_MEM_MB", config.ssd.spdk_mem_size_mb);
-  SetEnv("UMBP_SPDK_NVME_PCI", config.ssd.spdk_nvme_pci_addr);
-  SetEnv("UMBP_SPDK_NVME_CTRL", config.ssd.spdk_nvme_ctrl_name);
-  SetEnv("UMBP_SPDK_IO_WORKERS", config.ssd.spdk_io_workers);
-  SetEnv("UMBP_SPDK_PROXY_SHM", config.ssd.spdk_proxy_shm_name);
-  SetEnv("UMBP_SPDK_PROXY_BIN", config.ssd.spdk_proxy_bin);
-  SetEnv("UMBP_SPDK_PROXY_TENANT_ID", static_cast<int>(config.ssd.spdk_proxy_tenant_id));
-  SetEnv("UMBP_SPDK_PROXY_TENANT_QUOTA_BYTES", config.ssd.spdk_proxy_tenant_quota_bytes);
-  SetEnv("UMBP_SPDK_PROXY_MAX_CHANNELS", static_cast<int>(config.ssd.spdk_proxy_max_channels));
-  SetEnv("UMBP_SPDK_PROXY_DATA_PER_CHANNEL_MB", config.ssd.spdk_proxy_data_per_channel_mb);
-  SetEnv("UMBP_SPDK_PROXY_TIMEOUT_MS", config.ssd.spdk_proxy_startup_timeout_ms);
-  SetEnv("UMBP_SPDK_PROXY_AUTO_START", config.ssd.spdk_proxy_auto_start);
-  SetEnv("UMBP_SPDK_PROXY_IDLE_EXIT_TIMEOUT_MS", config.ssd.spdk_proxy_idle_exit_timeout_ms);
-  SetEnv("UMBP_SPDK_PROXY_ALLOW_BORROW", config.ssd.spdk_proxy_allow_borrow);
-  SetEnv("UMBP_SPDK_PROXY_RESERVED_SHARED_BYTES", config.ssd.spdk_proxy_reserved_shared_bytes);
-
-  if (!config.backend_policy_path.empty()) {
-    SetEnv("UMBP_BACKEND_POLICY", config.backend_policy_path);
-  }
-  if (config.page_size.has_value()) {
-    SetEnv("UMBP_DISTRIBUTED_DRAM_PAGE_SIZE", *config.page_size);
-  }
-}
-
 class ScopedBootstrapLock {
  public:
   ScopedBootstrapLock() {
@@ -248,6 +185,10 @@ class ScopedBootstrapLock {
 };
 
 }  // namespace
+
+void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
+  detail::ExportServerEnv(config, address);
+}
 
 class StandaloneProcessClient::MemoryExporter {
  public:
@@ -433,13 +374,48 @@ bool StandaloneProcessClient::OffsetForLocked(uintptr_t ptr, size_t size, uint64
   return false;
 }
 
+void StandaloneProcessClient::EncodeClasses(const KeyClasses& classes, ::umbp::PutClasses* out) {
+  out->set_pool(classes.pool);
+  for (uint32_t tag : classes.tags) out->add_tags(tag);
+  for (uint64_t label : classes.labels) out->add_labels(label);
+  // This runs on the put path with op_mutex_ held, so a server that does not
+  // answer must not hold the puts (and Close) behind it: two seconds at most,
+  // by the one thread that took the turn, and the next turn ten seconds on.
+  constexpr int64_t kProbeDeadlineMs = 2000;
+  constexpr int64_t kProbeAgainNs = 10'000'000'000;
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  int64_t at = pool_rules_probe_at_.load(std::memory_order_relaxed);
+  if (now < at || !pool_rules_probe_at_.compare_exchange_strong(at, now + kProbeAgainNs)) return;
+  grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(kProbeDeadlineMs));
+  ::umbp::Empty req;
+  ::umbp::PoolRulesStateResponse resp;
+  const grpc::Status status = stub_->GetPoolRulesState(&ctx, req, &resp);
+  // Any other failure (the server not up yet, the deadline) settles nothing.
+  if (!status.ok() && status.error_code() != grpc::StatusCode::UNIMPLEMENTED) return;
+  pool_rules_probe_at_.store(std::numeric_limits<int64_t>::max(), std::memory_order_relaxed);
+  if (!status.ok()) {
+    MORI_UMBP_WARN(
+        "[StandaloneProcessClient] server {} predates pool rules; the classes puts carry are "
+        "ignored",
+        address_);
+  }
+}
+
 bool StandaloneProcessClient::Put(const std::string& key, uintptr_t src, size_t size) {
+  return Put(key, src, size, KeyClasses{});
+}
+
+bool StandaloneProcessClient::Put(const std::string& key, uintptr_t src, size_t size,
+                                  const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "put", 1, size);
   if (kv_metadata_provider_) {
-    const auto result = BatchPutImpl({key}, {src}, {size});
+    const auto result = BatchPutImpl({key}, {src}, {size}, classes);
     return call.Result(!result.empty() && result.front());
   }
-  if (closing_) return false;
+  if (closing_ || !classes.Fits(1)) return false;
   std::shared_lock lk(op_mutex_);
   if (closed_) return false;
   uint64_t offset = 0;
@@ -452,6 +428,7 @@ bool StandaloneProcessClient::Put(const std::string& key, uintptr_t src, size_t 
   req.set_shm_offset(offset);
   req.set_size(size);
   req.set_region_base(region_base);
+  if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   ::umbp::BoolResponse resp;
   grpc::Status status = stub_->Put(&ctx, req, &resp);
   return call.Result(status.ok() && resp.ok());
@@ -495,20 +472,29 @@ bool StandaloneProcessClient::Exists(const std::string& key) const {
 std::vector<bool> StandaloneProcessClient::BatchPut(const std::vector<std::string>& keys,
                                                     const std::vector<uintptr_t>& srcs,
                                                     const std::vector<size_t>& sizes) {
+  return BatchPut(keys, srcs, sizes, KeyClasses{});
+}
+
+std::vector<bool> StandaloneProcessClient::BatchPut(const std::vector<std::string>& keys,
+                                                    const std::vector<uintptr_t>& srcs,
+                                                    const std::vector<size_t>& sizes,
+                                                    const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put", keys.size(), sizes);
-  return call.Result(BatchPutImpl(keys, srcs, sizes));
+  return call.Result(BatchPutImpl(keys, srcs, sizes, classes));
 }
 
 std::vector<bool> StandaloneProcessClient::BatchPutImpl(const std::vector<std::string>& keys,
                                                         const std::vector<uintptr_t>& srcs,
-                                                        const std::vector<size_t>& sizes) {
+                                                        const std::vector<size_t>& sizes,
+                                                        const KeyClasses& classes) {
   if (closing_) return std::vector<bool>(keys.size(), false);
   ::umbp::BatchDataRequest req;
   if (kv_metadata_provider_)
     for (const auto& block : kv_metadata_provider_(keys)) EncodeKvBlock(block, req.add_kv_blocks());
   std::shared_lock lk(op_mutex_);
   if ((closed_ || closing_) && req.kv_blocks_size()) throw std::logic_error("client is closed");
-  if (closed_ || keys.size() != srcs.size() || keys.size() != sizes.size()) {
+  if (closed_ || keys.size() != srcs.size() || keys.size() != sizes.size() ||
+      !classes.Fits(keys.size())) {
     return std::vector<bool>(keys.size(), false);
   }
   req.set_client_id(ClientId());
@@ -523,6 +509,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutImpl(const std::vector<std::s
     req.add_region_bases(region_base);
     req.add_sizes(sizes[i]);
   }
+  if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   grpc::ClientContext ctx;
   ::umbp::BatchBoolResponse resp;
   grpc::Status status = stub_->BatchPut(&ctx, req, &resp);
@@ -537,6 +524,14 @@ std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<s
                                                              const std::vector<uintptr_t>& srcs,
                                                              const std::vector<size_t>& sizes,
                                                              const std::vector<int>& depths) {
+  return BatchPutWithDepth(keys, srcs, sizes, depths, KeyClasses{});
+}
+
+std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<std::string>& keys,
+                                                             const std::vector<uintptr_t>& srcs,
+                                                             const std::vector<size_t>& sizes,
+                                                             const std::vector<int>& depths,
+                                                             const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put_with_depth", keys.size(), sizes);
   if (closing_) return std::vector<bool>(keys.size(), false);
   ::umbp::BatchDataWithDepthRequest req;
@@ -544,7 +539,8 @@ std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<s
     for (const auto& block : kv_metadata_provider_(keys)) EncodeKvBlock(block, req.add_kv_blocks());
   std::shared_lock lk(op_mutex_);
   if ((closed_ || closing_) && req.kv_blocks_size()) throw std::logic_error("client is closed");
-  if (closed_ || keys.size() != srcs.size() || keys.size() != sizes.size()) {
+  if (closed_ || keys.size() != srcs.size() || keys.size() != sizes.size() ||
+      !classes.Fits(keys.size())) {
     return std::vector<bool>(keys.size(), false);
   }
   req.set_client_id(ClientId());
@@ -560,6 +556,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<s
     req.add_sizes(sizes[i]);
     req.add_depths(i < depths.size() ? depths[i] : -1);
   }
+  if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   grpc::ClientContext ctx;
   ::umbp::BatchBoolResponse resp;
   grpc::Status status = stub_->BatchPutWithDepth(&ctx, req, &resp);
@@ -609,12 +606,7 @@ uint64_t StandaloneProcessClient::LookupKeyHandle(const std::vector<std::string>
     *fingerprint = 0;
     return 0;
   }
-  // Same signal when this client keeps no handles at all. Without it the switch
-  // is only half a switch: RememberKeyHandle drops the handle, but the server
-  // has already been told to keep the key set alive for a client that will
-  // never ask for it -- a table of them, at the server's whole capacity. It
-  // also skips fingerprinting every key on a call that has no use for the
-  // answer.
+  // When the client cache is off, suppress server caching too by sending a zero fingerprint.
   if (KeyHandleSlots() == 0) {
     *fingerprint = 0;
     return 0;
@@ -622,9 +614,7 @@ uint64_t StandaloneProcessClient::LookupKeyHandle(const std::vector<std::string>
   {
     std::lock_guard<std::mutex> lock(key_handle_mu_);
     for (size_t i = 0; i < key_handles_.size(); ++i) {
-      // Size, then the two ends, then the whole thing. The cheap checks reject
-      // a different set outright; the full compare runs only for the set that
-      // is about to be a hit, and is what makes the match exact.
+      // Size and endpoints are cheap filters. Compare every key before accepting a hit.
       const KeyHandle& entry = key_handles_[i];
       if (entry.keys.size() != keys.size()) continue;
       if (entry.keys.front() != keys.front() || entry.keys.back() != keys.back()) continue;
@@ -639,9 +629,6 @@ uint64_t StandaloneProcessClient::LookupKeyHandle(const std::vector<std::string>
 
 size_t StandaloneProcessClient::KeyHandleSlots() {
   static const size_t slots = [] {
-    // Enough for a layer group's worth of chunks several times over. The cost
-    // of being too small is a resend, the cost of being too large is memory,
-    // and only one of those is recoverable at runtime.
     size_t configured = 128;
     if (const char* raw = std::getenv("UMBP_KEY_HANDLE_SLOTS")) {
       char* end = nullptr;
@@ -663,9 +650,6 @@ void StandaloneProcessClient::RememberKeyHandle(const std::vector<std::string>& 
     key_handles_.push_back(KeyHandle{keys, handle, fingerprint});
     return;
   }
-  // Full: draw the victim rather than dropping the oldest. See the header --
-  // the sets arrive as a fixed-order cycle, and evicting by age under a cycle
-  // means evicting exactly the set about to be asked for.
   key_handles_[key_handle_rng_() % key_handles_.size()] = KeyHandle{keys, handle, fingerprint};
 }
 
@@ -712,9 +696,7 @@ std::vector<bool> StandaloneProcessClient::BatchGetRanges(
     }
   }
 
-  // At most twice: once naming a handle, and if the server no longer holds it,
-  // once carrying the keys. A handle is only ever offered after the server
-  // handed it out, so the retry is the rare path.
+  // Retry an unknown handle once with the complete key list.
   for (int attempt = 0; attempt < 2; ++attempt) {
     if (handle != 0) {
       req.set_key_handle(handle);
@@ -745,6 +727,13 @@ std::vector<bool> StandaloneProcessClient::BatchPutRanges(
     const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
     const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
     const std::vector<std::vector<size_t>>& dst_offsets) {
+  return BatchPutRanges(keys, object_sizes, srcs, sizes, dst_offsets, KeyClasses{});
+}
+
+std::vector<bool> StandaloneProcessClient::BatchPutRanges(
+    const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
+    const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
+    const std::vector<std::vector<size_t>>& dst_offsets, const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put_ranges", keys.size(), sizes);
   std::vector<bool> failed(keys.size(), false);
   if (closing_) return failed;
@@ -753,12 +742,13 @@ std::vector<bool> StandaloneProcessClient::BatchPutRanges(
     for (const auto& block : kv_metadata_provider_(keys)) EncodeKvBlock(block, req.add_kv_blocks());
   std::shared_lock lk(op_mutex_);
   if ((closed_ || closing_) && req.kv_blocks_size()) throw std::logic_error("client is closed");
-  if (closed_ || object_sizes.size() != keys.size() ||
+  if (closed_ || object_sizes.size() != keys.size() || !classes.Fits(keys.size()) ||
       !RangeBatchShapeValid(keys.size(), srcs, sizes, dst_offsets)) {
     return failed;
   }
 
   req.set_client_id(ClientId());
+  if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   {
     std::lock_guard<std::mutex> registration_lock(registration_mu_);
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -883,6 +873,128 @@ size_t StandaloneProcessClient::BatchRemove(const std::vector<std::string>& keys
   // A server built before BatchRemove answers UNIMPLEMENTED: nothing removed.
   grpc::Status status = stub_->BatchRemove(&ctx, req, &resp);
   return status.ok() ? static_cast<size_t>(resp.count()) : 0;
+}
+
+size_t StandaloneProcessClient::BatchSetKeyClass(const std::string& pool,
+                                                 const std::vector<std::string>& keys,
+                                                 const std::vector<uint32_t>& tags,
+                                                 const std::vector<uint64_t>& labels) {
+  if (closing_ || keys.empty()) return 0;
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return 0;
+  grpc::ClientContext ctx;
+  ::umbp::KeyClassRequest req;
+  req.set_pool(pool);
+  for (const auto& key : keys) req.add_keys(key);
+  for (uint32_t tag : tags) req.add_tags(tag);
+  for (uint64_t label : labels) req.add_labels(label);
+  ::umbp::CountResponse resp;
+  // A server built before pool rules answers UNIMPLEMENTED: no key changes class.
+  const grpc::Status status = stub_->BatchSetKeyClass(&ctx, req, &resp);
+  if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
+    static std::once_flag warned;
+    std::call_once(warned, [this] {
+      MORI_UMBP_WARN(
+          "[StandaloneProcessClient] server {} predates pool rules; key classes are ignored",
+          address_);
+    });
+  }
+  return status.ok() ? static_cast<size_t>(resp.count()) : 0;
+}
+
+bool StandaloneProcessClient::SetPoolRules(const std::string& pool, const std::string& table_json,
+                                           std::string* error) {
+  const auto fail = [error](std::string reason) {
+    if (error != nullptr) *error = std::move(reason);
+    return false;
+  };
+  if (closing_) return fail("the client is closed");
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return fail("the client is closed");
+  grpc::ClientContext ctx;
+  ::umbp::PoolRulesRequest req;
+  req.set_pool(pool);
+  req.set_table_json(table_json);
+  ::umbp::BoolResponse resp;
+  const grpc::Status status = stub_->SetPoolRules(&ctx, req, &resp);
+  if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
+    return fail("the server predates pool rules");
+  }
+  if (!status.ok()) return fail(status.error_message());
+  if (!resp.ok()) return fail(resp.error());
+  return true;
+}
+
+std::string StandaloneProcessClient::GetPoolRulesState() {
+  if (closing_) return {};
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return {};
+  grpc::ClientContext ctx;
+  ::umbp::Empty req;
+  ::umbp::PoolRulesStateResponse resp;
+  return stub_->GetPoolRulesState(&ctx, req, &resp).ok() ? resp.json() : std::string();
+}
+
+bool StandaloneProcessClient::ListPoolObjects(uint64_t cursor, uint64_t epoch, uint32_t max_objects,
+                                              uint32_t slice_us, uint32_t gap_us,
+                                              PoolObjectPage* page) {
+  if (closing_ || page == nullptr) return false;
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return false;
+  grpc::ClientContext ctx;
+  ::umbp::PoolObjectsRequest req;
+  req.set_cursor(cursor);
+  req.set_epoch(epoch);
+  req.set_max_objects(max_objects);
+  req.set_slice_us(slice_us);
+  req.set_gap_us(gap_us);
+  ::umbp::PoolObjectsResponse resp;
+  const grpc::Status status = stub_->ListPoolObjects(&ctx, req, &resp);
+  if (!status.ok()) {
+    // UNIMPLEMENTED: an older server, or one without pool rules; the caller's "unsupported".
+    // Anything else (the server shutting down, the call failing) is said, so that it is
+    // not taken for a store that cannot list.
+    if (status.error_code() != grpc::StatusCode::UNIMPLEMENTED) {
+      MORI_UMBP_WARN("[StandaloneProcessClient] ListPoolObjects failed: {} ({})",
+                     status.error_message(), static_cast<int>(status.error_code()));
+    }
+    return false;
+  }
+  if (resp.restarted()) page->records.clear();
+  page->records.append(resp.records());
+  page->cursor = resp.cursor();
+  page->epoch = resp.epoch();
+  page->done = resp.done();
+  page->restarted = resp.restarted();
+  page->pools.assign(resp.pools().begin(), resp.pools().end());
+  page->now_unix_s = resp.now_unix_s();
+  page->max_hold_ns = std::max<uint64_t>(page->max_hold_ns, resp.max_hold_ns());
+  page->slices += resp.slices();
+  return true;
+}
+
+bool StandaloneProcessClient::SetEvictionWatermarks(const std::string& tier, double high_watermark,
+                                                    double low_watermark, std::string* error) {
+  const auto fail = [error](std::string reason) {
+    if (error != nullptr) *error = std::move(reason);
+    return false;
+  };
+  if (closing_) return fail("the client is closed");
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return fail("the client is closed");
+  grpc::ClientContext ctx;
+  ::umbp::EvictionWatermarksRequest req;
+  req.set_tier(tier);
+  req.set_high_watermark(high_watermark);
+  req.set_low_watermark(low_watermark);
+  ::umbp::BoolResponse resp;
+  const grpc::Status status = stub_->SetEvictionWatermarks(&ctx, req, &resp);
+  if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
+    return fail("the server predates run-time eviction watermarks");
+  }
+  if (!status.ok()) return fail(status.error_message());
+  if (!resp.ok()) return fail(resp.error());
+  return true;
 }
 
 bool StandaloneProcessClient::Clear() {

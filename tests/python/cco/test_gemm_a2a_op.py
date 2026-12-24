@@ -128,13 +128,19 @@ def test_op_lands_at_the_fp8_floor(mode, quant, cases):
     assert not bad, bad
 
 
+def _waves_key(waves: int) -> str:
+    return "/4w" if waves == 4 else ""
+
+
 @requires_world
+@pytest.mark.parametrize("waves", [8, 4])
 @pytest.mark.parametrize("mode", ["fused", "split"])
-def test_bf16_op_lands_with_a_ragged_shard_and_a_partial_tile(mode, cases):
-    """quant="bf16": a shard of 1.5 tiles (ragged) and an M of 3.5 row tiles
-    (partial), alternating with a whole-tile M, then graph replays at the
-    partial M; every received block, from every source, against fp32."""
-    ranks = cases[f"correct/{mode}/bf16"]
+def test_bf16_op_lands_with_a_ragged_shard_and_a_partial_tile(mode, waves, cases):
+    """quant="bf16", on the 8- and the 4-wave GEMM: a shard of 1.5 tiles
+    (ragged) and an M of 3.5 row tiles (partial), alternating with a whole-tile
+    M, then graph replays at the partial M; every received block, from every
+    source, against fp32."""
+    ranks = cases[f"correct/{mode}/bf16{_waves_key(waves)}"]
     bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
     assert not bad, bad
     for r in ranks:
@@ -147,11 +153,13 @@ def test_bf16_op_lands_with_a_ragged_shard_and_a_partial_tile(mode, cases):
 
 
 @requires_world
-def test_bf16_op_lands_in_several_chunks(cases):
+@pytest.mark.parametrize("waves", [8, 4])
+def test_bf16_op_lands_in_several_chunks(waves, cases):
     """quant="bf16" at MiniMax-H3's shard, 2688 columns (88 N tiles over 8
-    destinations): more than one wave at both M, so the wave rule cuts several
-    chunks, at the partial M too, where the last ends in the partial tile."""
-    ranks = cases["correct/fused/bf16/wide"]
+    destinations), on the 8- and the 4-wave GEMM: more than one wave at both M,
+    so the wave rule cuts several chunks, at the partial M too, where the last
+    ends in the partial tile."""
+    ranks = cases[f"correct/fused/bf16/wide{_waves_key(waves)}"]
     bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
     assert not bad, bad
     for r in ranks:
@@ -211,6 +219,20 @@ def test_the_boundary_schedule_lands(cases):
 
 
 @requires_world
+def test_the_4_wave_bf16_gemm_takes_the_boundary_schedule(cases):
+    """waves=4 with schedule="boundary" at MiniMax-H3's shard: the host-built
+    order applies at both M (2.75 and 1.4 waves of 256x256 tiles), so every
+    tile of the 4-wave GEMM was found through the table, and every block
+    still landed."""
+    ranks = cases["correct/fused/bf16/wide/boundary/4w"]
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+    assert all(all(r["scheduled"].values()) for r in ranks), [
+        r["scheduled"] for r in ranks
+    ]
+
+
+@requires_world
 def test_a_first_call_under_capture_keeps_the_kernels_own_order():
     """The first call at an M, captured into a CUDA graph: its host-built order
     would be copied from the host, which a capture cannot record. Under "auto"
@@ -224,6 +246,102 @@ def test_a_first_call_under_capture_keeps_the_kernels_own_order():
     for r in ranks:
         assert r["warned"] and not r["scheduled"], r
         assert r["boundary"].startswith("rejected: the first call with M="), r
+
+
+@requires_world
+@pytest.mark.parametrize(
+    "quant, waves",
+    [("ptpc", 8), ("bf16", 8), ("bf16", 4)],
+    ids=["ptpc", "bf16", "bf16-4w"],
+)
+def test_the_fenced_publication_still_lands(quant, waves, cases):
+    """peer_uncached=False, fence="leader": cached staging and thread 0's system
+    fence on every tile, the publication before write-through; it stays
+    selectable, so it stays tested, bf16 on both GEMMs."""
+    ranks = cases[f"correct/fused/{quant}/fenced{_waves_key(waves)}"]
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+
+
+@requires_world
+@pytest.mark.parametrize(
+    "quant, waves",
+    [("ptpc", 8), ("bf16", 8), ("bf16", 4)],
+    ids=["ptpc", "bf16", "bf16-4w"],
+)
+def test_write_through_lands_on_a_cached_window(quant, waves):
+    """CCO_UNCACHED_WINDOW=0 puts the window in L2-cached memory, where a cached
+    store stays in this XCD's L2 until it is written back. The default
+    publication stores the staged C write-through and fences nothing, so every
+    block must still land there."""
+    ranks = _run(
+        "--case",
+        "correct",
+        "--mode",
+        "fused",
+        "--quant",
+        quant,
+        "--waves",
+        str(waves),
+        env={"CCO_UNCACHED_WINDOW": "0"},
+    )
+    assert not any(r["window_uncached"] for r in ranks), ranks
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+
+
+@requires_world
+@pytest.mark.parametrize(
+    "quant, waves",
+    [("ptpc", 8), ("bf16", 8), ("bf16", 4)],
+    ids=["ptpc", "bf16", "bf16-4w"],
+)
+def test_write_through_holds_over_back_to_back_calls_on_a_cached_window(quant, waves):
+    """400 back-to-back calls at a production shape (MiniMax-H3's QKV in bf16,
+    Llama-3.1-70B's in ptpc), alternating two input sets, on a cached window:
+    every output must equal its set's first bit for bit. A tile counted before
+    its stores reached memory hands the copy engine the previous call's data.
+    The test above can miss that in ptpc; this one does not."""
+    ranks = _run(
+        "--case",
+        "stress",
+        "--quant",
+        quant,
+        "--waves",
+        str(waves),
+        env={"CCO_UNCACHED_WINDOW": "0"},
+    )
+    assert not any(r["window_uncached"] for r in ranks), ranks
+    bad = [
+        (i, r["bad_calls"], r["first_worst"])
+        for i, r in enumerate(ranks)
+        if not r["ok"]
+    ]
+    assert not bad, bad
+
+
+@requires_world
+def test_without_a_publication_the_stale_read_is_real():
+    """Negative control: cached staging with no fence, on a cached window, is the
+    hazard the stress above looks for, and should fail it. Whether a stale line
+    is still in L2 when the copy engine reads it depends on timing and on when
+    the cache writes lines back, not on the code, so a clean run skips: on that
+    machine the stress above proves nothing."""
+    ranks = _run(
+        "--case",
+        "stress",
+        "--quant",
+        "bf16",
+        "--publication",
+        "cached-none",
+        env={"CCO_UNCACHED_WINDOW": "0"},
+    )
+    assert not any(r["window_uncached"] for r in ranks), ranks
+    if all(r["ok"] for r in ranks):
+        pytest.skip(
+            f"no stale read in {ranks[0]['calls']} calls without a publication: "
+            "the write-through stress cannot catch one on this machine"
+        )
 
 
 @requires_world
@@ -247,7 +365,8 @@ def test_without_the_credit_the_race_is_real(mode, cases):
 @requires_world
 def test_constructor_refuses_what_would_return_wrong_bytes():
     """K below two K blocks, and more SDMA queues than the communicator has: both
-    used to construct fine and return relL2 ~1.0 on every rank."""
+    used to construct fine and return relL2 ~1.0 on every rank. waves=4 is
+    bf16's only, and takes A and B under 2^31 elements each."""
     for r in _run("--case", "reject"):
         assert r["queues_on_comm"] == 1, r
         assert r["k128"].startswith("rejected: ValueError"), r
@@ -256,6 +375,25 @@ def test_constructor_refuses_what_would_return_wrong_bytes():
         assert r["bf16_ragged"] == "accepted", r
         assert r["bf16_n_not_granules"].startswith("rejected: ValueError"), r
         assert r["bf16_k64"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves4"] == "accepted", r
+        assert r["ptpc_waves4"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves6"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves4_big_a"].startswith("rejected: ValueError"), r
+        assert r["bf16_waves4_big_b"].startswith("rejected: ValueError"), r
+        assert r["bad_fence"].startswith("rejected: ValueError"), r
+        assert r["fenced"] == "accepted", r
+        # Cached staging with no fence publishes only on an uncached window.
+        want = "accepted" if r["window_uncached"] else "rejected: ValueError"
+        assert r["none_cached"] == want, r
+
+
+@requires_world
+def test_constructor_refuses_unpublished_staging_on_a_cached_window():
+    """fence="none" with peer_uncached=False would leave the staged C in L2."""
+    for r in _run("--case", "reject", env={"CCO_UNCACHED_WINDOW": "0"}):
+        assert not r["window_uncached"], r
+        assert r["none_cached"] == "rejected: ValueError", r
+        assert r["fenced"] == "accepted", r
 
 
 @requires_world

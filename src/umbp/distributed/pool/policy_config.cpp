@@ -19,9 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
 
 #include "umbp/distributed/pool/policy_config.h"
 
@@ -490,9 +487,9 @@ std::string IndexLogicalTiers(const std::vector<LogicalTierConfig>& tiers,
       index->entry_flagged = true;
       index->entry_tier = i;
     }
-    if (!std::isfinite(tier.low_watermark) || !std::isfinite(tier.high_watermark) ||
-        !(tier.low_watermark > 0.0 && tier.low_watermark < tier.high_watermark &&
-          tier.high_watermark <= 1.0)) {
+    const double high = tier.high_watermark.value_or(kDefaultTierHighWatermark);
+    const double low = tier.low_watermark.value_or(kDefaultTierLowWatermark);
+    if (!std::isfinite(low) || !std::isfinite(high) || !(low > 0.0 && low < high && high <= 1.0)) {
       return context + ": watermarks must satisfy 0 < low_watermark < high_watermark <= 1";
     }
     if (tier.trigger != PoolOffloadTrigger::kOnEvict &&

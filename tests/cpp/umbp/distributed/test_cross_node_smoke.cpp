@@ -84,10 +84,7 @@ class CrossNodeSmoke : public ::testing::Test {
 
     std::string master_addr = "localhost:" + std::to_string(master_->GetBoundPort());
 
-    // Phase 2: use a tiny page_size so the existing 4KB block size yields
-    // exactly one page per Put without needing to size buffers up to the
-    // 2 MiB default.  Both nodes must agree on page_size since the
-    // Master records it per-node at registration time.
+    // Use a 4 KiB page on both nodes so one block fits exactly one page.
     PoolClientConfig cfg_a;
     cfg_a.master_config.node_id = "node-a";
     cfg_a.master_config.node_address = "127.0.0.1";
@@ -245,15 +242,45 @@ TEST_F(CrossNodeSmoke, RemotePutOfAKeyAnotherWriterHoldsCountsAsStored) {
   EXPECT_TRUE(stub->AbortSlot(&abort_ctx, abort_req, &abort_resp).ok());
 }
 
-// ===========================================================================
-// Phase 2 multi-page scatter-gather tests.  These exercise the
-// RemoteDramScatterWrite/Read code path across the PageBitmapAllocator
-// strategies:
-//   1) same-buffer continuous run        -> MultiPageSameBufferPutGet
-//   3) cross-buffer discrete pages       -> CrossBufferScatterPutGet
-// Each test stands up its own master + two clients so it can choose the
-// per-node buffer layout independently of the single-page fixture.
-// ===========================================================================
+TEST_F(CrossNodeSmoke, ARoutedPutCarriesItsClassToTheNodeThatStoresIt) {
+  const char* const table = R"({"rules": {"7": {"admit": false}}})";
+  std::string error;
+  ASSERT_TRUE(client_a_->SetPoolRules("state", table, &error)) << error;
+  ASSERT_TRUE(client_b_->SetPoolRules("state", table, &error)) << error;
+
+  auto* src1 = static_cast<char*>(caller_buf_);
+  auto* src2 = src1 + kBlockSize;
+  std::memset(src1, 0x71, kBlockSize);
+  std::memset(src2, 0x72, kBlockSize);
+  const std::vector<std::string> keys = {"declined", "kept"};
+  const KeyClasses classes{"state", {7, 1}};
+  EXPECT_EQ(client_a_->BatchPut(keys, {src1, src2}, {kBlockSize, kBlockSize}, &classes),
+            (std::vector<bool>{false, true}));
+  EXPECT_TRUE(WaitForExists(client_b_.get(), "kept"));
+  EXPECT_FALSE(client_b_->Exists("declined"));
+
+  // How many classes of the state document `text` have the counter `name` at 1.  The document's
+  // fields come in no fixed order, so the counter may be the last of its class: what follows
+  // the 1 is a comma or a brace, and not another digit.
+  const auto ones = [](const std::string& text, const std::string& name) {
+    const std::string what = "\"" + name + "\":1";
+    size_t found = 0;
+    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) {
+      const size_t next = at + what.size();
+      if (next >= text.size() || text[next] == ',' || text[next] == '}') ++found;
+    }
+    return found;
+  };
+  const std::string on_a = client_a_->GetPoolRulesState();
+  const std::string on_b = client_b_->GetPoolRulesState();
+  // Each put was decided once, by the node it was routed to, whichever that was.
+  EXPECT_EQ(ones(on_a + on_b, "declined"), 1u) << on_a << on_b;
+  EXPECT_EQ(ones(on_a + on_b, "admitted"), 1u) << on_a << on_b;
+  // node-a has one page, so at least one of the two went over the wire to node-b.
+  EXPECT_GE(ones(on_b, "declared"), 1u) << on_b;
+}
+
+// Each case chooses its own peer buffer layout to exercise contiguous or scattered pages.
 
 class CrossNodeMultiPage : public ::testing::Test {
  protected:
@@ -440,12 +467,7 @@ TEST_F(CrossNodeMultiPage, BatchGetZeroCopyFailureIsolation) {
   EXPECT_EQ(std::memcmp(dst.data() + 2 * kPageSize, srcs[2].data(), kPageSize), 0);
 }
 
-// ---------------------------------------------------------------------------
-// Partial-tail tests.  Master allocates ceil(size / page_size) pages even
-// when size is not page-aligned; the last page is partially filled.  These
-// tests guard against silently truncating valid bytes or pulling stale
-// tail bytes back into the caller's buffer.
-// ---------------------------------------------------------------------------
+// A partially filled last page must preserve valid bytes without returning any unused tail bytes.
 
 TEST_F(CrossNodeMultiPage, PartialTailSinglePage) {
   // size < page_size: single allocation, partial tail = size.  Covers the
@@ -547,17 +569,7 @@ TEST_F(CrossNodeMultiPage, PartialTailGetSizeMismatchRejected) {
   EXPECT_EQ(std::memcmp(src.data(), dst.data(), kPayload), 0);
 }
 
-// ===========================================================================
-// Overlap-path coverage (step-2 submit/wait split + schedule reorder).
-//   * MultiPeerZeroCopyByteExact: one BatchGet fans out to TWO source peers,
-//     so two remote-DRAM in-flights are posted before either is waited; guards
-//     against cross-talk between concurrent in-flights.
-//   * MixedLocalAndRemoteZeroCopyByteExact: one batch mixes LOCAL DRAM with
-//     REMOTE_ZC, exercising the S2 reorder (local memcpy inside the remote DRAM
-//     in-flight window).
-// Run the whole binary with UMBP_BATCHGET_OVERLAP=0 to confirm overlap-on and
-// overlap-off agree byte-for-byte.
-// ===========================================================================
+// Check for data corruption when reads from several peers overlap local copies.
 class CrossNodeOverlap : public ::testing::Test {
  protected:
   static constexpr size_t kPageSize = 4096;
@@ -754,13 +766,7 @@ TEST_F(CrossNodeOverlap, MixedLocalAndRemoteZeroCopyByteExact) {
   }
 }
 
-// ===========================================================================
-// BatchPut overlap-path coverage (submit/wait split, mirror of the Get tests).
-// Each Put is verified by reading the data back through a (validated) BatchGet:
-// multi-peer ZC (two write in-flights before either waits), mixed local+remote
-// ZC (run_local_put inside the in-flight window), staging multi-peer, and a
-// staging-overflow batch that must fail cleanly and abort its slots.
-// ===========================================================================
+// Read back each batch to check overlapping writes byte for byte.
 
 // Read every key back into a freshly-registered dst and byte-compare to `srcs`.
 void VerifyReadback(PoolClient* caller, const std::vector<std::string>& keys,
@@ -872,13 +878,7 @@ TEST_F(CrossNodeOverlap, PutStagingMultiPeerByteExact) {
 }
 
 TEST_F(CrossNodeOverlap, PutStagingLargerThanPoolIsChunkedNotFailed) {
-  // REPLACES PutStagingOverflowFailsBatchCleanly, whose expectation Phase 6
-  // deliberately inverted.  Before, a batch needing more staging than the buffer
-  // held was failed wholesale by BuildRemotePutTransfers, because the client
-  // reserved the whole batch's staging up front under one lock.  The bounce pool
-  // now belongs to the transfer engine, which chunks a staged group into
-  // pool-sized plans and runs each to completion inside Submit — so 4 pages
-  // through a 1-page pool is 4 sequential round trips, not an error.
+  // A one-page staging pool can transfer four pages in successive chunks.
   StartMaster();
   constexpr size_t kN = 4;
   PoolClient* caller = MakeClient("node-a", {kPageSize}, /*staging_buffer_size=*/kPageSize);

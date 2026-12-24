@@ -25,23 +25,8 @@
 #include <utility>
 #include <vector>
 
-// ---------------------------------------------------------------------------
-//  MetricSink — where a node's metrics go.
-//
-//  Everything UMBP measures on a peer used to have exactly one destination:
-//  MasterClient buffered it and shipped it to the master, which merged it into
-//  the master's own MetricsServer.  That made observability a property of
-//  cluster membership rather than of the process, so a node running WITHOUT a
-//  master — an embedded client, and every standalone server, which is the
-//  deployment sglang's direct external linker actually uses — measured
-//  everything and then dropped it on the floor, with no port to scrape and no
-//  flag that could change that.
-//
-//  This interface is the seam that separates the two.  A component reports
-//  into a MetricSink; whether that sink forwards over gRPC to a master
-//  (MasterClient) or serves the numbers locally in Prometheus text format
-//  (PrometheusMetricSink) is a deployment decision made once at wiring time.
-// ---------------------------------------------------------------------------
+// Deployment selects MasterClient for forwarded metrics or PrometheusMetricSink for local
+// scraping.
 
 namespace mori::umbp {
 

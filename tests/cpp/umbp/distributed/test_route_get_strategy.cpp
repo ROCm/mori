@@ -31,12 +31,11 @@
 namespace mori::umbp {
 namespace {
 
-Location MakeLoc(const std::string& node_id, const std::string& loc_id) {
-  (void)loc_id;  // location_id is no longer part of Location; kept for call-site readability
+Location MakeLoc(const std::string& node_id, TierType tier = TierType::HBM) {
   Location loc;
   loc.node_id = node_id;
   loc.size = 4096;
-  loc.tier = TierType::HBM;
+  loc.tier = tier;
   return loc;
 }
 
@@ -44,7 +43,7 @@ Location MakeLoc(const std::string& node_id, const std::string& loc_id) {
 
 TEST(RandomRouteGetStrategyTest, SingleReplicaReturnedDirectly) {
   RandomRouteGetStrategy strategy;
-  std::vector<Location> locations = {MakeLoc("node-a", "loc-1")};
+  std::vector<Location> locations = {MakeLoc("node-a")};
 
   auto selected = strategy.Select(locations, "requester");
   EXPECT_EQ(selected.node_id, "node-a");
@@ -54,9 +53,9 @@ TEST(RandomRouteGetStrategyTest, SingleReplicaReturnedDirectly) {
 TEST(RandomRouteGetStrategyTest, MultipleReplicasReturnValidOne) {
   RandomRouteGetStrategy strategy;
   std::vector<Location> locations = {
-      MakeLoc("node-a", "loc-1"),
-      MakeLoc("node-b", "loc-2"),
-      MakeLoc("node-c", "loc-3"),
+      MakeLoc("node-a"),
+      MakeLoc("node-b"),
+      MakeLoc("node-c"),
   };
 
   for (int i = 0; i < 100; ++i) {
@@ -75,9 +74,9 @@ TEST(RandomRouteGetStrategyTest, MultipleReplicasReturnValidOne) {
 TEST(RandomRouteGetStrategyTest, RoughlyUniformDistribution) {
   RandomRouteGetStrategy strategy;
   std::vector<Location> locations = {
-      MakeLoc("node-a", "loc-1"),
-      MakeLoc("node-b", "loc-2"),
-      MakeLoc("node-c", "loc-3"),
+      MakeLoc("node-a"),
+      MakeLoc("node-b"),
+      MakeLoc("node-c"),
   };
 
   constexpr int kIterations = 9000;
@@ -113,9 +112,9 @@ class LocalityAwareGetStrategy : public RouteGetStrategy {
 TEST(RouteGetBatchSelectTest, ReturnsOneResultPerKeyInOrder) {
   LocalPreferringRouteGetStrategy strategy;
   std::vector<std::vector<Location>> per_key = {
-      {MakeLoc("node-a", "loc-1")},
-      {MakeLoc("node-b", "loc-2")},
-      {MakeLoc("node-c", "loc-3")},
+      {MakeLoc("node-a")},
+      {MakeLoc("node-b")},
+      {MakeLoc("node-c")},
   };
 
   auto out = strategy.BatchSelect(per_key, "requester");
@@ -128,9 +127,9 @@ TEST(RouteGetBatchSelectTest, ReturnsOneResultPerKeyInOrder) {
 TEST(RouteGetBatchSelectTest, EmptyCandidateListLeftAsDefault) {
   RandomRouteGetStrategy strategy;
   std::vector<std::vector<Location>> per_key = {
-      {MakeLoc("node-a", "loc-1")},
+      {MakeLoc("node-a")},
       {},  // not routed
-      {MakeLoc("node-c", "loc-3")},
+      {MakeLoc("node-c")},
   };
 
   auto out = strategy.BatchSelect(per_key, "requester");
@@ -140,16 +139,10 @@ TEST(RouteGetBatchSelectTest, EmptyCandidateListLeftAsDefault) {
   EXPECT_EQ(out[2].node_id, "node-c");
 }
 
-// Was TierPriorityPicksFastestTierPerKey.  Phase 4 deleted the tier order, so
-// what BatchSelect applies per key is the locality rule: the requester's own
-// replica wins even though it sits on the "slower" medium.
 TEST(RouteGetBatchSelectTest, AppliesLocalPreferencePerKey) {
   LocalPreferringRouteGetStrategy strategy;
-  Location remote_hbm = MakeLoc("node-a", "loc-1");  // HBM by default in MakeLoc
-  Location local_ssd = MakeLoc("requester", "loc-2");
-  local_ssd.tier = TierType::SSD;
-
-  std::vector<std::vector<Location>> per_key = {{remote_hbm, local_ssd}};
+  std::vector<std::vector<Location>> per_key = {
+      {MakeLoc("node-a", TierType::HBM), MakeLoc("requester", TierType::SSD)}};
   auto out = strategy.BatchSelect(per_key, "requester");
   ASSERT_EQ(out.size(), 1u);
   EXPECT_EQ(out[0].node_id, "requester");
@@ -161,9 +154,9 @@ TEST(RouteGetBatchSelectTest, CustomStrategyUsesBaseDefaultLoop) {
   // work via the base-class default that loops Select().
   LocalityAwareGetStrategy strategy;
   std::vector<std::vector<Location>> per_key = {
-      {MakeLoc("node-a", "loc-1"), MakeLoc("node-b", "loc-2")},
+      {MakeLoc("node-a"), MakeLoc("node-b")},
       {},
-      {MakeLoc("node-a", "loc-3"), MakeLoc("node-c", "loc-4")},
+      {MakeLoc("node-a"), MakeLoc("node-c")},
   };
 
   auto out = strategy.BatchSelect(per_key, "node-c");
@@ -174,14 +167,6 @@ TEST(RouteGetBatchSelectTest, CustomStrategyUsesBaseDefaultLoop) {
 }
 
 // ---- LocalPreferringRouteGetStrategy tests ----
-
-Location MakeLoc(const std::string& node_id, TierType tier) {
-  Location loc;
-  loc.node_id = node_id;
-  loc.size = 4096;
-  loc.tier = tier;
-  return loc;
-}
 
 TEST(LocalPreferringRouteGetStrategyTest, LocalReplicaBeatsRemotePeersOnTheSameTier) {
   LocalPreferringRouteGetStrategy strategy;
@@ -196,8 +181,6 @@ TEST(LocalPreferringRouteGetStrategyTest, LocalReplicaBeatsRemotePeersOnTheSameT
   }
 }
 
-// With every medium equivalent, a non-local request can reach every replica
-// rather than being confined to a preferred tier.
 TEST(LocalPreferringRouteGetStrategyTest, NonLocalRequesterSpreadsAcrossEveryTier) {
   LocalPreferringRouteGetStrategy strategy;
   std::vector<Location> locations = {

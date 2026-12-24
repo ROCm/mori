@@ -143,7 +143,6 @@ static void test_batch_write_read() {
     assert(tier.Exists(keys[i]));
   }
 
-  // Batch read
   std::vector<std::vector<char>> read_bufs(N);
   std::vector<uintptr_t> read_ptrs(N);
   for (int i = 0; i < N; ++i) {
@@ -192,7 +191,6 @@ static void test_lru() {
   tier.Write("lru_b", data.data(), data.size());
   tier.Write("lru_c", data.data(), data.size());
 
-  // LRU tail should be "lru_a" (oldest)
   assert(tier.GetLRUKey() == "lru_a");
 
   auto candidates = tier.GetLRUCandidates(2);
@@ -237,7 +235,6 @@ static void test_large_batch() {
   printf("    wrote %d/%d items\n", write_ok, N);
   assert(write_ok > 0);
 
-  // Read back the successful ones
   std::vector<std::string> rkeys;
   std::vector<uintptr_t> rptrs;
   std::vector<size_t> rsizes;

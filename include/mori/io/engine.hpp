@@ -98,6 +98,9 @@ class IOEngine {
   // Every backend gets the memory, ones created later included. Peers reach memory registered
   // before a backend over RDMA only: XGMI, FABRIC and OFI put their handle in the returned desc.
   MemoryDesc RegisterMemory(void* data, size_t size, int device, MemoryLocationType loc);
+  // Adopt the owner's FABRIC token for an already imported local VA. The caller
+  // keeps that mapping and its owner alive through DeregisterMemory + drain.
+  MemoryDesc RegisterFabricMemory(void* data, size_t size, int device, const MemoryDesc& exported);
   void DeregisterMemory(const MemoryDesc& desc);
 
   TransferUniqueId AllocateTransferUniqueId();
