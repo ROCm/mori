@@ -42,6 +42,8 @@
 #include "mori/utils/host_utils.hpp"
 #include "src/io/fabric/copy_plan.hpp"
 #include "src/io/fabric/copy_test_hooks.hpp"
+#include "src/io/fabric/sdma_completion.hpp"
+#include "src/io/fabric/sdma_copy.hpp"
 
 namespace mori {
 namespace io {
@@ -187,6 +189,27 @@ void ArmTransferCompletion(TransferStatus* status, hipEvent_t event, hipStream_t
   completion->eventDevice = eventDevice;
   completion->eventPool = eventPool;
   completion->mapping = std::move(mapping);
+  status->SetWaitCallback([completion]() { completion->FinalizeBlocking(); });
+  status->SetProgressCallback([completion]() { completion->FinalizeNonBlocking(); });
+}
+
+// Completion of a transfer the SDMA engines carry: the status polls or waits
+// on the copy and settles exactly once, and never while a copy is in flight.
+// `mapping` is the imported remote allocation, held as the kernel's completion
+// holds it: the session that issued the transfer does not outlive this call.
+void ArmSdmaTransferCompletion(TransferStatus* status, std::unique_ptr<fabric::SdmaCopy> copy,
+                               std::shared_ptr<void> mapping) {
+  auto completion = std::make_shared<fabric::SdmaCompletion<fabric::SdmaCopy>>(
+      std::move(copy), std::move(mapping), [status](bool ok, const std::string& error) {
+        if (ok) {
+          status->SetCode(StatusCode::SUCCESS);
+        } else {
+          // The copy is waited for as long as it takes, so nothing is in flight;
+          // the destination is not complete. The next transfers use the copy
+          // kernel.
+          status->Update(StatusCode::ERR_GPU_OP, "FABRIC: SDMA copy failed: " + error);
+        }
+      });
   status->SetWaitCallback([completion]() { completion->FinalizeBlocking(); });
   status->SetProgressCallback([completion]() { completion->FinalizeNonBlocking(); });
 }
@@ -340,6 +363,22 @@ void FabricBackendSession::BatchReadWrite(const SizeVec& localOffsets, const Siz
     return;
   }
 
+  // MORI_IO_FABRIC_COPY_SDMA: the merged segments go to this GPU's SDMA engines
+  // instead of its compute units. One the engines did not start is launched as
+  // a kernel below; one they started and did not finish fails this transfer.
+  if (backend->FabricCopySdma() && fabric::copyTestHooks == nullptr && fabric::SdmaCopyUsable()) {
+    std::string sdmaError;
+    if (auto copy = fabric::SdmaCopy::Submit(localDevice, plan.segments, &sdmaError,
+                                             fabric::SdmaCopy::Stalled::kKeepWaiting)) {
+      status->SetCode(StatusCode::IN_PROGRESS);
+      ArmSdmaTransferCompletion(status, std::move(copy), remoteAddr);
+      MORI_IO_TRACE("FABRIC: Transfer issued on SDMA, id={}, segments={}, isRead={}", id,
+                    plan.segments.size(), isRead);
+      return;
+    }
+    MORI_IO_WARN("FABRIC: SDMA copy not started ({}), using the copy kernel", sdmaError);
+  }
+
   hipStream_t stream = streamPool->GetNextStream(localDevice);
   hipEvent_t event = eventPool->GetEvent(localDevice);
   if (stream == nullptr || event == nullptr) {
@@ -440,7 +479,8 @@ FabricBackend::FabricBackend(EngineKey k, const IOEngineConfig& /*engConfig*/,
     : myEngKey(k),
       config(beConfig),
       myPid(static_cast<int>(getpid())),
-      fabricCopyMaxBlocks_(ReadFabricCopyMaxBlocks()) {
+      fabricCopyMaxBlocks_(ReadFabricCopyMaxBlocks()),
+      fabricCopySdma_(fabric::EnvAsks("MORI_IO_FABRIC_COPY_SDMA")) {
   char hostname[HOST_NAME_MAX];
   gethostname(hostname, HOST_NAME_MAX);
   myHostname = std::string(hostname);
@@ -450,7 +490,20 @@ FabricBackend::FabricBackend(EngineKey k, const IOEngineConfig& /*engConfig*/,
   eventPool = std::make_unique<EventPool>(config.numEvents);
 
   MORI_IO_INFO("FABRIC: effective MORI_IO_FABRIC_COPY_MAX_BLOCKS={}", fabricCopyMaxBlocks_);
+  if (fabricCopySdma_) {
+    MORI_IO_INFO(
+        "FABRIC: MORI_IO_FABRIC_COPY_SDMA: copies go to the SDMA engines, and to the "
+        "copy kernel when those do not start one");
+  }
   Initialize();
+  if (fabricCopySdma_) {
+    for (int device = 0; device < numDevices; ++device) {
+      const std::string advice = fabric::SdmaModeAdviceFor(device);
+      if (advice.empty()) continue;
+      MORI_IO_WARN("FABRIC: MORI_IO_FABRIC_COPY_SDMA: {}", advice);
+      break;
+    }
+  }
 
   std::stringstream ss;
   ss << config;
