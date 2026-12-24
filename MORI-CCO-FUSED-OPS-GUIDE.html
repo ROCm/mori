@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-FUSED: Fused GEMM + Collective Operators &mdash; MORI development (ebebbc8ea) documentation</title>
+  <title>MORI-FUSED: Fused GEMM + Collective Operators &mdash; MORI development (88046ef66) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=1866c087"></script>
+      <script src="_static/documentation_options.js?v=d909d798"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -422,7 +422,7 @@ largest per-rank M the deployment will see:</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">(world,</span> <span class="pre">k=,</span> <span class="pre">m_max=,</span> <span class="pre">quant=,</span> <span class="pre">chunks=)</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MegaMoeOp</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">(world,</span> <span class="pre">experts=,</span> <span class="pre">topk=,</span> <span class="pre">hidden=,</span> <span class="pre">m_max=,</span> <span class="pre">send_slack=)</span></code>; <code class="docutils literal notranslate"><span class="pre">vmm_bytes_for(...)</span></code> gives the whole <code class="docutils literal notranslate"><span class="pre">per_rank_vmm</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">(world,</span> <span class="pre">experts=,</span> <span class="pre">topk=,</span> <span class="pre">hidden=,</span> <span class="pre">inter=,</span> <span class="pre">m_max=,</span> <span class="pre">comb_rows=,</span> <span class="pre">small=,</span> <span class="pre">send_slack=)</span></code>; <code class="docutils literal notranslate"><span class="pre">vmm_bytes_for(...)</span></code> gives the whole <code class="docutils literal notranslate"><span class="pre">per_rank_vmm</span></code></p></td>
 </tr>
 </tbody>
 </table>

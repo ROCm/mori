@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Dispatch + MoE + combine &mdash; MORI development (ebebbc8ea) documentation</title>
+  <title>Dispatch + MoE + combine &mdash; MORI development (88046ef66) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=1866c087"></script>
+      <script src="_static/documentation_options.js?v=d909d798"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -68,13 +68,14 @@
 <li class="toctree-l2"><a class="reference internal" href="#table-of-contents">Table of Contents</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#quick-reference">Quick Reference</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#what-it-computes">1. What it computes</a></li>
-<li class="toctree-l2"><a class="reference internal" href="#how-it-works">2. How it works</a></li>
-<li class="toctree-l2"><a class="reference internal" href="#requirements">3. Requirements</a></li>
-<li class="toctree-l2"><a class="reference internal" href="#constructor">4. Constructor</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#requirements">2. Requirements</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#constructor">3. Constructor</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#weights">4. Weights</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#calling-the-operator">5. Calling the operator</a></li>
-<li class="toctree-l2"><a class="reference internal" href="#other-methods">6. Other methods</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#shared-expert">6. Shared expert</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#shapes-and-limits">7. Shapes and limits</a></li>
-<li class="toctree-l2"><a class="reference internal" href="#testing">8. Testing</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#integrating-into-a-serving-framework">8. Integrating into a serving framework</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#testing">9. Testing</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#further-reading">Further reading</a></li>
 </ul>
 </li>
@@ -159,12 +160,19 @@
   <section id="dispatch-moe-combine">
 <h1>Dispatch + MoE + combine<a class="headerlink" href="#dispatch-moe-combine" title="Link to this heading"></a></h1>
 <p><code class="docutils literal notranslate"><span class="pre">MegaMoeOp</span></code> (<code class="docutils literal notranslate"><span class="pre">mori.ops.mega_moe</span></code>) runs an expert-parallel MoE layer in one
-persistent kernel launch: dispatch, GEMM1 + SwiGLU, GEMM2 and combine. Each
+kernel launch: dispatch, GEMM1 + gated activation, GEMM2 and combine. Each
 rank passes its tokens <code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">[T,</span> <span class="pre">H]</span></code> and their top-k routing, and gets back
 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">H]</span></code> in bf16: for each token, the top-k weighted sum of its experts’
-outputs. The SDMA copy engines move the tokens to the experts’ ranks and the
-expert rows back. GEMM1 starts on rows that have landed, GEMM2 on row tiles
-that GEMM1 has finished, and the return puts leave while GEMM2 still runs.</p>
+outputs. A call runs on one of two paths:</p>
+<ul class="simple">
+<li><p>the <strong>big path</strong> (prefill and large calls), where the SDMA copy engines move
+the tokens to the experts’ ranks and the expert rows back while the GEMMs
+run; any layer shape within the limits of section 3;</p></li>
+<li><p>the <strong>small path</strong> (decode, up to 1024 tokens a rank), aiter’s MegaMoE
+small-input kernel with per-layout settings, for MiniMax M3, DeepSeek V4.1
+Flash and DeepSeek V4 Pro at EP8 and EP4 and Kimi K3 at EP8.</p></li>
+</ul>
+<p>Both paths can also compute the layer’s shared expert in the same launch.</p>
 <p>Unlike the GEMM + collective operators, this one quantises its own activations
 (a8w4: MX fp8 activations, MX fp4 weights). It takes a token count per call
 that can differ per rank and needs no padding.</p>
@@ -173,13 +181,14 @@ that can differ per rank and needs no padding.</p>
 <ul class="simple">
 <li><p><a class="reference internal" href="#quick-reference">Quick Reference</a></p></li>
 <li><p><a class="reference internal" href="#what-it-computes">1. What it computes</a></p></li>
-<li><p><a class="reference internal" href="#how-it-works">2. How it works</a></p></li>
-<li><p><a class="reference internal" href="#requirements">3. Requirements</a></p></li>
-<li><p><a class="reference internal" href="#constructor">4. Constructor</a></p></li>
+<li><p><a class="reference internal" href="#requirements">2. Requirements</a></p></li>
+<li><p><a class="reference internal" href="#constructor">3. Constructor</a></p></li>
+<li><p><a class="reference internal" href="#weights">4. Weights</a></p></li>
 <li><p><a class="reference internal" href="#calling-the-operator">5. Calling the operator</a></p></li>
-<li><p><a class="reference internal" href="#other-methods">6. Other methods</a></p></li>
+<li><p><a class="reference internal" href="#shared-expert">6. Shared expert</a></p></li>
 <li><p><a class="reference internal" href="#shapes-and-limits">7. Shapes and limits</a></p></li>
-<li><p><a class="reference internal" href="#testing">8. Testing</a></p></li>
+<li><p><a class="reference internal" href="#integrating-into-a-serving-framework">8. Integrating into a serving framework</a></p></li>
+<li><p><a class="reference internal" href="#testing">9. Testing</a></p></li>
 <li><p><a class="reference internal" href="#further-reading">Further reading</a></p></li>
 </ul>
 </section>
@@ -190,15 +199,19 @@ that can differ per rank and needs no padding.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">mori.cco</span><span class="w"> </span><span class="kn">import</span> <span class="n">Communicator</span><span class="p">,</span> <span class="n">UniqueId</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">mori.ops.mega_moe</span><span class="w"> </span><span class="kn">import</span> <span class="n">MegaMoeOp</span><span class="p">,</span> <span class="n">preshuffle_weights</span>
 
-<span class="c1"># rank, world and uid (a mori.cco.UniqueId) as in the guide</span>
-<span class="n">vmm</span> <span class="o">=</span> <span class="n">MegaMoeOp</span><span class="o">.</span><span class="n">vmm_bytes_for</span><span class="p">(</span><span class="n">world</span><span class="p">,</span> <span class="n">experts</span><span class="o">=</span><span class="mi">384</span><span class="p">,</span> <span class="n">topk</span><span class="o">=</span><span class="mi">6</span><span class="p">,</span> <span class="n">hidden</span><span class="o">=</span><span class="mi">5120</span><span class="p">,</span> <span class="n">m_max</span><span class="o">=</span><span class="mi">2048</span><span class="p">)</span>
+<span class="c1"># rank, world and uid (a mori.cco.UniqueId) as in the guide; DeepSeek V4.1 Flash</span>
+<span class="n">size</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="n">experts</span><span class="o">=</span><span class="mi">384</span><span class="p">,</span> <span class="n">topk</span><span class="o">=</span><span class="mi">6</span><span class="p">,</span> <span class="n">hidden</span><span class="o">=</span><span class="mi">5120</span><span class="p">,</span> <span class="n">inter</span><span class="o">=</span><span class="mi">2304</span><span class="p">,</span> <span class="n">m_max</span><span class="o">=</span><span class="mi">8192</span><span class="p">)</span>
+<span class="n">vmm</span> <span class="o">=</span> <span class="n">MegaMoeOp</span><span class="o">.</span><span class="n">vmm_bytes_for</span><span class="p">(</span><span class="n">world</span><span class="p">,</span> <span class="o">**</span><span class="n">size</span><span class="p">)</span>          <span class="c1"># + what other cco operators need</span>
 <span class="k">with</span> <span class="n">Communicator</span><span class="o">.</span><span class="n">init</span><span class="p">(</span><span class="n">world</span><span class="p">,</span> <span class="n">rank</span><span class="p">,</span> <span class="n">uid</span><span class="p">,</span> <span class="n">per_rank_vmm</span><span class="o">=</span><span class="n">vmm</span><span class="p">)</span> <span class="k">as</span> <span class="n">comm</span><span class="p">:</span>
-    <span class="n">w</span> <span class="o">=</span> <span class="n">preshuffle_weights</span><span class="p">(</span><span class="n">w1_fp4</span><span class="p">,</span> <span class="n">w1_scale</span><span class="p">,</span> <span class="n">w2_fp4</span><span class="p">,</span> <span class="n">w2_scale</span><span class="p">)</span>  <span class="c1"># this rank's experts, MegaMoeWeights</span>
-    <span class="k">with</span> <span class="n">MegaMoeOp</span><span class="p">(</span><span class="n">comm</span><span class="p">,</span> <span class="n">experts</span><span class="o">=</span><span class="mi">384</span><span class="p">,</span> <span class="n">topk</span><span class="o">=</span><span class="mi">6</span><span class="p">,</span> <span class="n">hidden</span><span class="o">=</span><span class="mi">5120</span><span class="p">,</span> <span class="n">inter</span><span class="o">=</span><span class="mi">2304</span><span class="p">,</span> <span class="n">m_max</span><span class="o">=</span><span class="mi">2048</span><span class="p">,</span>
-                   <span class="n">swiglu_limit</span><span class="o">=</span><span class="mf">10.0</span><span class="p">)</span> <span class="k">as</span> <span class="n">op</span><span class="p">:</span>
-        <span class="n">op</span><span class="o">.</span><span class="n">self_test</span><span class="p">()</span>                       <span class="c1"># collective; raises if no bytes move</span>
-        <span class="n">op</span><span class="o">.</span><span class="n">warmup</span><span class="p">(</span><span class="n">expert_weights</span><span class="o">=</span><span class="n">w</span><span class="p">)</span>          <span class="c1"># collective; compiles every kernel variant</span>
-        <span class="n">out</span> <span class="o">=</span> <span class="n">op</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">topk_weights</span><span class="p">,</span> <span class="n">topk_ids</span><span class="p">,</span> <span class="n">expert_weights</span><span class="o">=</span><span class="n">w</span><span class="p">)</span>  <span class="c1"># [T, 5120] bf16, 0 &lt;= T &lt;= 2048</span>
+    <span class="n">layers</span> <span class="o">=</span> <span class="p">[</span><span class="n">preshuffle_weights</span><span class="p">(</span><span class="n">w1</span><span class="p">,</span> <span class="n">w1_scale</span><span class="p">,</span> <span class="n">w2</span><span class="p">,</span> <span class="n">w2_scale</span><span class="p">)</span>     <span class="c1"># this rank's experts, per layer</span>
+              <span class="k">for</span> <span class="n">w1</span><span class="p">,</span> <span class="n">w1_scale</span><span class="p">,</span> <span class="n">w2</span><span class="p">,</span> <span class="n">w2_scale</span> <span class="ow">in</span> <span class="n">moe_layers</span><span class="p">]</span>
+    <span class="k">with</span> <span class="n">MegaMoeOp</span><span class="p">(</span><span class="n">comm</span><span class="p">,</span> <span class="o">**</span><span class="n">size</span><span class="p">,</span> <span class="n">swiglu_limit</span><span class="o">=</span><span class="mf">10.0</span><span class="p">)</span> <span class="k">as</span> <span class="n">op</span><span class="p">:</span>
+        <span class="n">op</span><span class="o">.</span><span class="n">self_test</span><span class="p">()</span>                                <span class="c1"># collective; raises if no bytes move</span>
+        <span class="n">op</span><span class="o">.</span><span class="n">warmup</span><span class="p">(</span><span class="n">expert_weights</span><span class="o">=</span><span class="n">layers</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>           <span class="c1"># collective; compiles every kernel variant</span>
+
+        <span class="c1"># in the MoE layer, on every rank, for every layer, in the same order</span>
+        <span class="n">out</span> <span class="o">=</span> <span class="n">op</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">topk_weights</span> <span class="o">*</span> <span class="n">routed_scaling_factor</span><span class="p">,</span> <span class="n">topk_ids</span><span class="p">,</span>
+                 <span class="n">expert_weights</span><span class="o">=</span><span class="n">layers</span><span class="p">[</span><span class="n">i</span><span class="p">],</span> <span class="n">max_tokens</span><span class="o">=</span><span class="n">max_t</span><span class="p">)</span>    <span class="c1"># max_t: the largest T of any rank</span>
 </pre></div>
 </div>
 <table class="docutils align-default">
@@ -211,8 +224,11 @@ that can differ per rank and needs no padding.</p>
 <tr class="row-even"><td><p>the operator</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">from</span> <span class="pre">mori.ops.mega_moe</span> <span class="pre">import</span> <span class="pre">MegaMoeOp</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p>the weight layout</p></td>
+<tr class="row-odd"><td><p>the experts’ weights</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">from</span> <span class="pre">mori.ops.mega_moe</span> <span class="pre">import</span> <span class="pre">MegaMoeWeights,</span> <span class="pre">preshuffle_weights</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p>the shared expert’s weights</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">from</span> <span class="pre">mori.ops.mega_moe</span> <span class="pre">import</span> <span class="pre">MegaMoeSharedWeights,</span> <span class="pre">preshuffle_shared_weights</span></code></p></td>
 </tr>
 </tbody>
 </table>
@@ -220,57 +236,63 @@ that can differ per rank and needs no padding.</p>
 <section id="what-it-computes">
 <h2>1. What it computes<a class="headerlink" href="#what-it-computes" title="Link to this heading"></a></h2>
 <p>For each token <code class="docutils literal notranslate"><span class="pre">t</span></code> of this rank:</p>
-<div class="highlight-none notranslate"><div class="highlight"><pre><span></span>out[t] = sum_k  w[t, k] * W2[e] @ SwiGLU(W1[e] @ x[t]),   e = topk_ids[t, k]
+<div class="highlight-none notranslate"><div class="highlight"><pre><span></span>out[t] = sum_k  w[t, k] * W2[e] @ act(W1[e] @ x[t]),   e = topk_ids[t, k]
 </pre></div>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">W1[e]</span></code> is <code class="docutils literal notranslate"><span class="pre">[2*I,</span> <span class="pre">H]</span></code> with rows <code class="docutils literal notranslate"><span class="pre">[gate</span> <span class="pre">|</span> <span class="pre">up]</span></code>. <code class="docutils literal notranslate"><span class="pre">W2[e]</span></code> is <code class="docutils literal notranslate"><span class="pre">[H,</span> <span class="pre">I]</span></code>.
-<code class="docutils literal notranslate"><span class="pre">SwiGLU(g,</span> <span class="pre">u)</span> <span class="pre">=</span> <span class="pre">silu(g)</span> <span class="pre">*</span> <span class="pre">u</span></code>. With <code class="docutils literal notranslate"><span class="pre">swiglu_limit</span> <span class="pre">=</span> <span class="pre">L</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>, it is
-<code class="docutils literal notranslate"><span class="pre">silu(min(g,</span> <span class="pre">L))</span> <span class="pre">*</span> <span class="pre">clamp(u,</span> <span class="pre">-L,</span> <span class="pre">L)</span></code>, as in DeepSeek-V4.</p>
-<p>The layer rounds in three places, all 1x32 MX fp8 (e4m3, e8m0 scales):</p>
+<p><code class="docutils literal notranslate"><span class="pre">W1[e]</span></code> is <code class="docutils literal notranslate"><span class="pre">[2*I,</span> <span class="pre">H]</span></code> with rows <code class="docutils literal notranslate"><span class="pre">[gate</span> <span class="pre">|</span> <span class="pre">up]</span></code>, <code class="docutils literal notranslate"><span class="pre">W2[e]</span></code> is <code class="docutils literal notranslate"><span class="pre">[H,</span> <span class="pre">I]</span></code>. With
+<code class="docutils literal notranslate"><span class="pre">swiglu_limit</span> <span class="pre">=</span> <span class="pre">L</span></code> the inputs are clamped first, <code class="docutils literal notranslate"><span class="pre">g</span> <span class="pre">=</span> <span class="pre">min(gate,</span> <span class="pre">L)</span></code> and
+<code class="docutils literal notranslate"><span class="pre">u</span> <span class="pre">=</span> <span class="pre">clamp(up,</span> <span class="pre">-L,</span> <span class="pre">L)</span></code>.</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p><code class="docutils literal notranslate"><span class="pre">act</span></code></p></th>
+<th class="head"><p>Value</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">&quot;silu&quot;</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">silu(g)</span> <span class="pre">*</span> <span class="pre">u</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">&quot;swigluoai&quot;</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">g</span> <span class="pre">*</span> <span class="pre">sigmoid(swiglu_alpha</span> <span class="pre">*</span> <span class="pre">g)</span> <span class="pre">*</span> <span class="pre">(u</span> <span class="pre">+</span> <span class="pre">1)</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">&quot;situv2&quot;</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">b</span> <span class="pre">*</span> <span class="pre">tanh(g</span> <span class="pre">/</span> <span class="pre">b)</span> <span class="pre">*</span> <span class="pre">sigmoid(g)</span> <span class="pre">*</span> <span class="pre">lb</span> <span class="pre">*</span> <span class="pre">tanh(u</span> <span class="pre">/</span> <span class="pre">lb)</span></code>, unclamped, with <code class="docutils literal notranslate"><span class="pre">b</span> <span class="pre">=</span> <span class="pre">situ_beta</span></code>, <code class="docutils literal notranslate"><span class="pre">lb</span> <span class="pre">=</span> <span class="pre">situ_linear_beta</span></code></p></td>
+</tr>
+</tbody>
+</table>
+<p>The layer rounds in three places, as aiter’s <code class="docutils literal notranslate"><span class="pre">MegaMoEV2</span></code> with <code class="docutils literal notranslate"><span class="pre">quant=&quot;a8w4&quot;</span></code>:</p>
 <ul class="simple">
-<li><p>the input token, before dispatch;</p></li>
-<li><p>the SwiGLU output;</p></li>
-<li><p>each expert’s weighted output, before the return.</p></li>
+<li><p>the input token, to 1x32 MX fp8 (e4m3, e8m0 scales), before dispatch;</p></li>
+<li><p>the activation output, to 1x32 MX fp8;</p></li>
+<li><p>each expert’s weighted output, before it returns: bf16 by default, or 1x32
+MX fp8 with <code class="docutils literal notranslate"><span class="pre">comb_rows=&quot;fp8&quot;</span></code>. In large calls a token’s rows from the
+experts of one other rank (up to three) can return as one row, their f32 sum
+rounded once more.</p></li>
 </ul>
-<p>The combine sums in fp32 and writes bf16. The result is that of aiter’s
-<code class="docutils literal notranslate"><span class="pre">MegaMoEV2</span></code> with <code class="docutils literal notranslate"><span class="pre">quant=&quot;a8w4&quot;</span></code> and the fp8 return, except that GEMM1’s SiLU
-uses <code class="docutils literal notranslate"><span class="pre">v_rcp_f32</span></code> (1 ulp) in place of the IEEE division, so some fp8 roundings
-differ.</p>
-</section>
-<section id="how-it-works">
-<h2>2. How it works<a class="headerlink" href="#how-it-works" title="Link to this heading"></a></h2>
-<p>One grid runs every phase: one 512-thread workgroup per CU, with workgroup 0 as
-the comm workgroup.</p>
-<ol class="arabic simple">
-<li><p>Every workgroup counts and places its tokens per destination rank, then
-quantises them into a send buffer grouped by destination. A token goes to
-a rank once, whatever the number of its experts there.</p></li>
-<li><p>Workgroup 0 puts each destination’s run with SDMA, in 256-row chunks, each
-with a remote signal. The first chunks leave before GEMM1.</p></li>
-<li><p>Each receiver lays out the landed rows expert-major from the counts the
-senders published. GEMM1 takes M tiles in the order their rows landed.</p></li>
-<li><p>When a workgroup has no GEMM1 tiles left, it starts GEMM2 items. An item
-waits only for its own row tile. GEMM2 writes weighted, fp8-quantised rows
-to a send buffer, and workgroup 0 puts them back to the token owners.</p></li>
-<li><p>After one grid barrier, the combine sums each token’s rows.</p></li>
-</ol>
-<p>The <a class="reference external" href="https://github.com/ROCm/mori/blob/main/python/mori/ops/mega_moe/README.md">README</a>
-has more detail and the measurements.</p>
+<p>The combine sums each token’s rows in fp32, in top-k slot order, and writes
+bf16.</p>
 </section>
 <section id="requirements">
-<h2>3. Requirements<a class="headerlink" href="#requirements" title="Link to this heading"></a></h2>
+<h2>2. Requirements<a class="headerlink" href="#requirements" title="Link to this heading"></a></h2>
 <ul class="simple">
-<li><p>gfx950 (MI355X), FlyDSL, and SDMA, as for every
+<li><p>gfx950 (MI355X), FlyDSL 0.5 or later (tested with 0.5.5 and 0.6.0), and SDMA,
+as for every
 <a class="reference internal" href="MORI-CCO-FUSED-OPS-GUIDE.html#what-every-operator-has-in-common"><span class="std std-ref">fused operator</span></a>.
 The constructor refuses a communicator with no SDMA queues.</p></li>
 <li><p>2 to 8 ranks in one node (one LSA domain).</p></li>
-<li><p>The op does not need aiter.</p></li>
+<li><p>The small path also needs 256 CUs and uncached cco windows (the default on a
+HIP runtime that honours uncached VMM, 7.14 or later, unless
+<code class="docutils literal notranslate"><span class="pre">CCO_UNCACHED_WINDOW=0</span></code>).</p></li>
+<li><p>The op does not need aiter, and has no environment switches.</p></li>
 </ul>
 </section>
 <section id="constructor">
-<h2>4. Constructor<a class="headerlink" href="#constructor" title="Link to this heading"></a></h2>
+<h2>3. Constructor<a class="headerlink" href="#constructor" title="Link to this heading"></a></h2>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">MegaMoeOp</span><span class="p">(</span><span class="n">comm</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">experts</span><span class="p">,</span> <span class="n">topk</span><span class="p">,</span> <span class="n">hidden</span><span class="p">,</span> <span class="n">inter</span><span class="p">,</span> <span class="n">m_max</span><span class="p">,</span>
-          <span class="n">expert_weights</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">swiglu_limit</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">send_slack</span><span class="o">=</span><span class="mf">4.0</span><span class="p">)</span>
+          <span class="n">expert_weights</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">act</span><span class="o">=</span><span class="s2">"silu"</span><span class="p">,</span> <span class="n">swiglu_limit</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+          <span class="n">swiglu_alpha</span><span class="o">=</span><span class="mf">1.702</span><span class="p">,</span> <span class="n">situ_beta</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">situ_linear_beta</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+          <span class="n">comb_rows</span><span class="o">=</span><span class="s2">"bf16"</span><span class="p">,</span> <span class="n">shared_inter</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">shared_hidden</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+          <span class="n">small</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">send_slack</span><span class="o">=</span><span class="mf">4.0</span><span class="p">)</span>
 </pre></div>
 </div>
 <table class="docutils align-default">
@@ -281,142 +303,312 @@ The constructor refuses a communicator with no SDMA queues.</p></li>
 </thead>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">experts</span></code>, <code class="docutils literal notranslate"><span class="pre">topk</span></code></p></td>
-<td><p>global expert count (a multiple of the world size, at most 64 per rank) and top-k (1 to 16)</p></td>
+<td><p>expert count over all ranks (a multiple of the world size, at most 128 a rank) and top-k (1 to 16)</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">hidden</span></code>, <code class="docutils literal notranslate"><span class="pre">inter</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">H</span></code> and <code class="docutils literal notranslate"><span class="pre">I</span></code>, multiples of 256</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">H</span></code>, a multiple of 512 up to 7168 (8192 with <code class="docutils literal notranslate"><span class="pre">m_max</span></code> up to 1024), and <code class="docutils literal notranslate"><span class="pre">I</span></code>, a multiple of 256 up to 8192; a rank’s W1 of <code class="docutils literal notranslate"><span class="pre">experts</span> <span class="pre">/</span> <span class="pre">P</span> <span class="pre">*</span> <span class="pre">I</span> <span class="pre">*</span> <span class="pre">H</span></code> bytes under 2 GiB</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">m_max</span></code></p></td>
-<td><p>the largest token count per rank and call, a power of two up to 32768</p></td>
+<td><p>the largest token count per rank and call, a power of two up to 32768. The windows are sized for it</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">expert_weights</span></code></p></td>
-<td><p>this rank’s experts (global ids <code class="docutils literal notranslate"><span class="pre">rank*E/P</span> <span class="pre">...</span></code>) as a <code class="docutils literal notranslate"><span class="pre">MegaMoeWeights</span></code>; <code class="docutils literal notranslate"><span class="pre">None</span></code>: every call passes <code class="docutils literal notranslate"><span class="pre">expert_weights=</span></code></p></td>
+<td><p>this rank’s experts as a <code class="docutils literal notranslate"><span class="pre">MegaMoeWeights</span></code>; <code class="docutils literal notranslate"><span class="pre">None</span></code>: every call passes its layer’s</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">swiglu_limit</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">None</span></code>: plain SwiGLU; <code class="docutils literal notranslate"><span class="pre">L</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>: the clamped form above. Compiled into the kernels, so it belongs to the instance</p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">act</span></code>, <code class="docutils literal notranslate"><span class="pre">swiglu_limit</span></code>, <code class="docutils literal notranslate"><span class="pre">swiglu_alpha</span></code>, <code class="docutils literal notranslate"><span class="pre">situ_beta</span></code>, <code class="docutils literal notranslate"><span class="pre">situ_linear_beta</span></code></p></td>
+<td><p>the activation (section 1), compiled into the kernels. <code class="docutils literal notranslate"><span class="pre">&quot;swigluoai&quot;</span></code> needs a <code class="docutils literal notranslate"><span class="pre">swiglu_limit</span></code>; <code class="docutils literal notranslate"><span class="pre">&quot;situv2&quot;</span></code> needs both betas and takes no limit</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">send_slack</span></code></p></td>
-<td><p>the return send buffer holds this many times <code class="docutils literal notranslate"><span class="pre">m_max</span> <span class="pre">*</span> <span class="pre">topk</span></code> rows; rows past it take a slower CU-store path</p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">comb_rows</span></code></p></td>
+<td><p>the format of the expert rows on the way back: <code class="docutils literal notranslate"><span class="pre">&quot;bf16&quot;</span></code>, or <code class="docutils literal notranslate"><span class="pre">&quot;fp8&quot;</span></code>, half the bytes. On the small path only DeepSeek V4 sends fp8 rows, from a rank that receives many</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">shared_inter</span></code>, <code class="docutils literal notranslate"><span class="pre">shared_hidden</span></code></p></td>
+<td><p>compute the layer’s shared expert too (section 6)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">small</span></code></p></td>
+<td><p>the small path’s capacity, in tokens a rank; its window takes 19 to 151 MiB. <code class="docutils literal notranslate"><span class="pre">None</span></code>: what the layout’s calls need, for a layout of section 7 with its <code class="docutils literal notranslate"><span class="pre">act</span></code> and <code class="docutils literal notranslate"><span class="pre">swiglu_limit</span></code>; <code class="docutils literal notranslate"><span class="pre">0</span></code>: off; <code class="docutils literal notranslate"><span class="pre">256</span></code> / <code class="docutils literal notranslate"><span class="pre">512</span></code> / <code class="docutils literal notranslate"><span class="pre">1024</span></code>: that many, <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> where it is not supported</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">send_slack</span></code></p></td>
+<td><p>big path: the return send buffer holds this many times the rows of a pass, as far as 32-bit offsets allow (fp8 rows at the largest passes: 1.1 to 2 times on 4 ranks, 3.1 for V4.1 Flash on 8), and at least 512 KB. Rows past it take a slower path</p></td>
 </tr>
 </tbody>
 </table>
-<p><code class="docutils literal notranslate"><span class="pre">preshuffle_weights(w1,</span> <span class="pre">w1_scale,</span> <span class="pre">w2,</span> <span class="pre">w2_scale)</span></code> takes <code class="docutils literal notranslate"><span class="pre">w1</span> <span class="pre">[E/P,</span> <span class="pre">2*I,</span> <span class="pre">H/2]</span></code>
-and <code class="docutils literal notranslate"><span class="pre">w2</span> <span class="pre">[E/P,</span> <span class="pre">H,</span> <span class="pre">I/2]</span></code> in MX fp4 (two values per byte, lower K in the low
-nibble) and their e8m0 scales <code class="docutils literal notranslate"><span class="pre">[E/P</span> <span class="pre">*</span> <span class="pre">rows,</span> <span class="pre">K/32]</span></code>. It returns a
-<code class="docutils literal notranslate"><span class="pre">MegaMoeWeights</span></code> in the layout the GEMMs read, which is the same as aiter’s
-<code class="docutils literal notranslate"><span class="pre">shuffle_weight_a16w4</span></code> / <code class="docutils literal notranslate"><span class="pre">shuffle_scale_a16w4</span></code> at aiter <code class="docutils literal notranslate"><span class="pre">bc55ab2cc</span></code>. Wrap
-weights already shuffled for aiter with
-<code class="docutils literal notranslate"><span class="pre">MegaMoeWeights.from_aiter(w1,</span> <span class="pre">w1_scale,</span> <span class="pre">w2,</span> <span class="pre">w2_scale)</span></code>, which checks the
-shapes. The op accepts weights only in this type.</p>
+<p>Every rank passes the same arguments. Ranks that differ in <code class="docutils literal notranslate"><span class="pre">m_max</span></code>, <code class="docutils literal notranslate"><span class="pre">small</span></code>,
+<code class="docutils literal notranslate"><span class="pre">comb_rows</span></code>, <code class="docutils literal notranslate"><span class="pre">send_slack</span></code> or the shared expert get a <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> on every rank;
+a rank whose own arguments are refused raises alone, and the others wait.</p>
+<p><code class="docutils literal notranslate"><span class="pre">MegaMoeOp.vmm_bytes_for(world,</span> <span class="pre">*,</span> <span class="pre">experts,</span> <span class="pre">topk,</span> <span class="pre">hidden,</span> <span class="pre">m_max,</span> <span class="pre">inter=None,</span> <span class="pre">comb_rows=&quot;bf16&quot;,</span> <span class="pre">shared_inter=0,</span> <span class="pre">shared_hidden=0,</span> <span class="pre">small=None,</span> <span class="pre">send_slack=4.0)</span></code>
+is the <code class="docutils literal notranslate"><span class="pre">per_rank_vmm</span></code> one instance needs. Pass what the constructor gets
+(without <code class="docutils literal notranslate"><span class="pre">inter</span></code> it is an upper bound) and add the needs of every other operator
+on the communicator.</p>
+<p>The op creates two device communicators that ask for two SDMA queues per peer.
+A communicator’s queue count is fixed by the first device communicator that
+asks for queues, so create an operator that needs more queues before this one.</p>
+</section>
+<section id="weights">
+<h2>4. Weights<a class="headerlink" href="#weights" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">preshuffle_weights(w1,</span> <span class="pre">w1_scale,</span> <span class="pre">w2,</span> <span class="pre">w2_scale,</span> <span class="pre">*,</span> <span class="pre">shared=None)</span></code> takes one
+layer’s experts of this rank: <code class="docutils literal notranslate"><span class="pre">w1</span> <span class="pre">[E/P,</span> <span class="pre">2*I,</span> <span class="pre">H/2]</span></code> and <code class="docutils literal notranslate"><span class="pre">w2</span> <span class="pre">[E/P,</span> <span class="pre">H,</span> <span class="pre">I/2]</span></code> in MX
+fp4 (two values per byte, lower K in the low nibble) and their e8m0 scales, one
+per 32 values along K. It returns a <code class="docutils literal notranslate"><span class="pre">MegaMoeWeights</span></code>, the only type the op
+accepts. Run it once, at load time. <code class="docutils literal notranslate"><span class="pre">MegaMoeWeights.from_aiter(...)</span></code> wraps
+weights already shuffled for aiter’s MegaMoE.</p>
+<p><code class="docutils literal notranslate"><span class="pre">preshuffle_shared_weights(ws1,</span> <span class="pre">ws1_scale,</span> <span class="pre">ws2,</span> <span class="pre">ws2_scale)</span></code> takes the shared
+expert’s checkpoint weights and returns a <code class="docutils literal notranslate"><span class="pre">MegaMoeSharedWeights</span></code> for <code class="docutils literal notranslate"><span class="pre">shared=</span></code>:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Weights</p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">ws1</span></code>, <code class="docutils literal notranslate"><span class="pre">ws2</span></code></p></th>
+<th class="head"><p>Scales</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>MXFP8</p></td>
+<td><p>E4M3 <code class="docutils literal notranslate"><span class="pre">[2*I,</span> <span class="pre">H]</span></code>, <code class="docutils literal notranslate"><span class="pre">[H,</span> <span class="pre">I]</span></code></p></td>
+<td><p>e8m0, 1x32 groups or 32x32 / 128x128 blocks</p></td>
+</tr>
+<tr class="row-odd"><td><p>MXFP4</p></td>
+<td><p>E2M1 <code class="docutils literal notranslate"><span class="pre">[2*I,</span> <span class="pre">H/2]</span></code>, <code class="docutils literal notranslate"><span class="pre">[H,</span> <span class="pre">I/2]</span></code></p></td>
+<td><p>e8m0, 1x32 groups</p></td>
+</tr>
+<tr class="row-even"><td><p>BF16</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">[2*I,</span> <span class="pre">H]</span></code>, <code class="docutils literal notranslate"><span class="pre">[H,</span> <span class="pre">I]</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">None</span></code></p></td>
+</tr>
+</tbody>
+</table>
+<p><code class="docutils literal notranslate"><span class="pre">MegaMoeSharedWeights.from_preshuffled(...)</span></code> wraps MXFP8 / MXFP4 weights
+already in aiter’s (16, 16) preshuffle. A routed-only op ignores <code class="docutils literal notranslate"><span class="pre">shared</span></code>.</p>
 <p>Ids are physical expert slots: rank <code class="docutils literal notranslate"><span class="pre">r</span></code> owns experts <code class="docutils literal notranslate"><span class="pre">[r*E/P,</span> <span class="pre">(r+1)*E/P)</span></code>, and
 its <code class="docutils literal notranslate"><span class="pre">MegaMoeWeights</span></code> hold exactly those, in order. With EPLB or redundant
 experts, the caller maps logical ids to physical slots before the call, and
 <code class="docutils literal notranslate"><span class="pre">experts</span></code> is the physical count.</p>
-<p><code class="docutils literal notranslate"><span class="pre">MegaMoeOp.vmm_bytes_for(world,</span> <span class="pre">*,</span> <span class="pre">experts,</span> <span class="pre">topk,</span> <span class="pre">hidden,</span> <span class="pre">m_max)</span></code> gives the
-<code class="docutils literal notranslate"><span class="pre">per_rank_vmm</span></code> one instance needs: its two windows
-(<code class="docutils literal notranslate"><span class="pre">window_bytes_for(...)</span></code>) plus its two device communicators’ resources. Add
-the needs of every other operator on the communicator. Example: flash
-(<code class="docutils literal notranslate"><span class="pre">hidden=5120</span></code>, top-6) at <code class="docutils literal notranslate"><span class="pre">m_max=2048</span></code> on 8 ranks has 539 MiB of windows.</p>
-<p>The op creates two device communicators that ask for one SDMA queue per peer.
-A communicator’s queue count is fixed by the first device communicator that
-asks for queues, so create an operator that needs more queues on the same
-communicator before this one.</p>
 </section>
 <section id="calling-the-operator">
 <h2>5. Calling the operator<a class="headerlink" href="#calling-the-operator" title="Link to this heading"></a></h2>
-<p><code class="docutils literal notranslate"><span class="pre">op(x,</span> <span class="pre">topk_weights,</span> <span class="pre">topk_ids,</span> <span class="pre">*,</span> <span class="pre">expert_weights=None,</span> <span class="pre">out=None,</span> <span class="pre">stream=None)</span></code>: <code class="docutils literal notranslate"><span class="pre">x</span></code> is
-bf16 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">H]</span></code>, <code class="docutils literal notranslate"><span class="pre">topk_weights</span></code> is fp32 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">topk]</span></code> and <code class="docutils literal notranslate"><span class="pre">topk_ids</span></code> is int32
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">op</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">topk_weights</span><span class="p">,</span> <span class="n">topk_ids</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">expert_weights</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">max_tokens</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">out</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+   <span class="n">shared_dense</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">shared_x</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">shared_out</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">stream</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">x</span></code> is bf16 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">H]</span></code>, <code class="docutils literal notranslate"><span class="pre">topk_weights</span></code> fp32 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">topk]</span></code> and <code class="docutils literal notranslate"><span class="pre">topk_ids</span></code> int32
 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">topk]</span></code> (global expert ids), <code class="docutils literal notranslate"><span class="pre">0</span> <span class="pre">&lt;=</span> <span class="pre">T</span> <span class="pre">&lt;=</span> <span class="pre">m_max</span></code>, all contiguous and on the
-op’s device, which must be the current device. This is the argument order of
-aiter’s <code class="docutils literal notranslate"><span class="pre">MegaMoEV2.forward</span></code>. The result is bf16 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">H]</span></code>.</p>
+op’s device, which must be the current device. The result is bf16 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">H]</span></code>.</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">expert_weights</span></code>: this call’s layer, instead of the bound one. One instance
-can serve every MoE layer of a shape. Every rank passes the same layer’s
-weights in a given call; a mismatch is not detected and gives wrong output.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">out</span></code>: a caller-owned bf16 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">H]</span></code> to write. Without it the result aliases
-the operator’s buffer, and the next call overwrites it.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">expert_weights</span></code>: this call’s layer. One instance serves every MoE layer of a
+shape. Every rank passes the same layer; a mismatch is not detected and gives
+wrong output.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">max_tokens</span></code>: the largest <code class="docutils literal notranslate"><span class="pre">T</span></code> any rank passes in this call, the same on every
+rank (a rank passing another value hangs the call). It picks the path, the
+number of passes and the kernel. <code class="docutils literal notranslate"><span class="pre">None</span></code> stands for <code class="docutils literal notranslate"><span class="pre">m_max</span></code>: a decode call of
+an instance with a large <code class="docutils literal notranslate"><span class="pre">m_max</span></code> then runs on the big path. With <code class="docutils literal notranslate"><span class="pre">m_max</span></code> up to
+512 every call takes the small path; above, the big path takes over where it
+is faster, from 369 to 769 tokens by layout.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">out</span></code>: a caller-owned bf16 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">H]</span></code> to write, not <code class="docutils literal notranslate"><span class="pre">x</span></code>. Without it the result
+aliases the operator’s buffer, and the next call overwrites it.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">shared_dense</span></code>, <code class="docutils literal notranslate"><span class="pre">shared_x</span></code>, <code class="docutils literal notranslate"><span class="pre">shared_out</span></code>: section 6.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">stream</span></code>: where to issue; default: the current stream.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">topk_ids</span> <span class="pre">==</span> <span class="pre">-1</span></code> is no expert: the slot adds nothing, and a token of only
-<code class="docutils literal notranslate"><span class="pre">-1</span></code> gets zeros. Ids <code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">experts</span></code> are undefined. There is no
+<code class="docutils literal notranslate"><span class="pre">-1</span></code> gets zeros. Ids <code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">experts</span></code> are undefined. The other ids of a token are
+distinct, as a top-k’s are. Only the big path takes repeated ones: the small
+path has room for one row a token and expert. There is no
 <code class="docutils literal notranslate"><span class="pre">routed_scaling_factor</span></code>: fold it into <code class="docutils literal notranslate"><span class="pre">topk_weights</span></code>.</p></li>
+</ul>
+<p>Rules:</p>
+<ul class="simple">
 <li><p>Every rank calls the op the same number of times, in the same order. A rank
-with no tokens calls with <code class="docutils literal notranslate"><span class="pre">T</span> <span class="pre">=</span> <span class="pre">0</span></code>.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">T</span></code> may differ per rank and between calls. This differs from the other
-fused operators.</p></li>
+with no tokens calls with <code class="docutils literal notranslate"><span class="pre">T</span> <span class="pre">=</span> <span class="pre">0</span></code>. <code class="docutils literal notranslate"><span class="pre">T</span></code> may differ per rank and between calls.</p></li>
 <li><p>Calls must not overlap: not two calls of one instance, and not calls of two
 instances on different streams (each call is a persistent grid that waits
-for the peers’ grids).</p></li>
+for the peers’ grids). Two-batch overlap of two layers is not possible.</p></li>
 <li><p>A failure is fatal for the communicator. The kernel waits for its peers
 without a time limit: if one rank raises before its launch (a refused input,
-an OOM) or dies, the other ranks wait in the kernel for good, and nothing
-recovers the communicator. There is no peer-wait timeout yet.</p></li>
-<li><p>The first call in a token range compiles a kernel variant (about 10 s): up
-to 1024, 1025 to 2048, 2049 to 4096 and above 4096 tokens. Call <code class="docutils literal notranslate"><span class="pre">warmup()</span></code>
-at load time. After it, any token count and any <code class="docutils literal notranslate"><span class="pre">out</span></code> buffer can be
-captured in a CUDA graph with no earlier call.</p></li>
+an OOM) or dies, the other ranks wait in the kernel for good.</p></li>
 </ul>
-</section>
-<section id="other-methods">
-<h2>6. Other methods<a class="headerlink" href="#other-methods" title="Link to this heading"></a></h2>
+<p>Other methods:</p>
 <ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">warmup(*,</span> <span class="pre">expert_weights=None)</span></code>: a collective that compiles every kernel
+variant the instance can launch, with calls that route nothing. Call it at
+load time: after it, any token count and any <code class="docutils literal notranslate"><span class="pre">out</span></code> can be captured in a CUDA
+graph. An op that serves MXFP8 and MXFP4 shared weights warms up with each.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">self_test()</span></code>: a collective that puts 64 bytes to every peer with SDMA and
 raises if they do not arrive.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">warmup(*,</span> <span class="pre">expert_weights=None)</span></code>: a collective that compiles every kernel
-variant <code class="docutils literal notranslate"><span class="pre">m_max</span></code> can reach, with one call per variant that routes nothing
-(every id <code class="docutils literal notranslate"><span class="pre">-1</span></code>).</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">stats(reset=True)</span></code>: counters since the last reset, over every layer the
-instance served; waits for the device. <code class="docutils literal notranslate"><span class="pre">p2p_rows</span></code>: expert rows that went
-past the return send buffer and took the CU-store path (nothing is lost).
-<code class="docutils literal notranslate"><span class="pre">misplaced_rows</span></code>: 0 unless the layout has a bug.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">close()</span></code> and <code class="docutils literal notranslate"><span class="pre">with</span></code>: these release the windows. Synchronise first. The two
-device communicators belong to the communicator and are released with it;
-creating and closing instances on one communicator does not leak them.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">stats(reset=True)</span></code>: big-path counters since the last reset. <code class="docutils literal notranslate"><span class="pre">p2p_rows</span></code>:
+expert rows that went past the return send buffer (nothing is lost; a large
+count means <code class="docutils literal notranslate"><span class="pre">send_slack</span></code> is small for the routing). <code class="docutils literal notranslate"><span class="pre">misplaced_rows</span></code>: 0
+unless the op has a bug.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">close()</span></code> and <code class="docutils literal notranslate"><span class="pre">with</span></code>: release the windows. Synchronise first.</p></li>
 </ul>
+</section>
+<section id="shared-expert">
+<h2>6. Shared expert<a class="headerlink" href="#shared-expert" title="Link to this heading"></a></h2>
+<p><strong>In the launch.</strong> <code class="docutils literal notranslate"><span class="pre">shared_inter=inter</span></code> computes the shared expert with the
+routed experts and returns <code class="docutils literal notranslate"><span class="pre">bf16(f32(routed)</span> <span class="pre">+</span> <span class="pre">f32(shared))</span></code>, both rounded to
+bf16 first: the framework’s <code class="docutils literal notranslate"><span class="pre">routed.add_(shared)</span></code>. The weights come in
+<code class="docutils literal notranslate"><span class="pre">expert_weights.shared</span></code>. One instance serves prefill and decode:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">size</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="n">experts</span><span class="o">=</span><span class="mi">384</span><span class="p">,</span> <span class="n">topk</span><span class="o">=</span><span class="mi">6</span><span class="p">,</span> <span class="n">hidden</span><span class="o">=</span><span class="mi">7168</span><span class="p">,</span> <span class="n">inter</span><span class="o">=</span><span class="mi">3072</span><span class="p">,</span> <span class="n">m_max</span><span class="o">=</span><span class="mi">16384</span><span class="p">,</span> <span class="n">shared_inter</span><span class="o">=</span><span class="mi">3072</span><span class="p">)</span>    <span class="c1"># DeepSeek V4 Pro</span>
+<span class="n">op</span> <span class="o">=</span> <span class="n">MegaMoeOp</span><span class="p">(</span><span class="n">comm</span><span class="p">,</span> <span class="o">**</span><span class="n">size</span><span class="p">,</span> <span class="n">swiglu_limit</span><span class="o">=</span><span class="mf">10.0</span><span class="p">)</span>
+<span class="n">w</span> <span class="o">=</span> <span class="p">[</span><span class="n">preshuffle_weights</span><span class="p">(</span><span class="o">*</span><span class="n">routed</span><span class="p">[</span><span class="n">i</span><span class="p">],</span> <span class="n">shared</span><span class="o">=</span><span class="n">preshuffle_shared_weights</span><span class="p">(</span><span class="o">*</span><span class="n">shared</span><span class="p">[</span><span class="n">i</span><span class="p">]))</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_layers</span><span class="p">)]</span>
+<span class="n">y</span> <span class="o">=</span> <span class="n">op</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">topk_weights</span><span class="p">,</span> <span class="n">topk_ids</span><span class="p">,</span> <span class="n">expert_weights</span><span class="o">=</span><span class="n">w</span><span class="p">[</span><span class="n">i</span><span class="p">],</span> <span class="n">max_tokens</span><span class="o">=</span><span class="n">max_t</span><span class="p">,</span> <span class="n">shared_dense</span><span class="o">=</span><span class="n">shared_mlp</span><span class="p">[</span><span class="n">i</span><span class="p">])</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">shared_dense</span></code> is the layer’s dense shared expert as the framework runs it, a
+callable <code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">-&gt;</span> <span class="pre">bf16</span> <span class="pre">[T,</span> <span class="pre">H]</span></code> called on <code class="docutils literal notranslate"><span class="pre">stream</span></code> (inside a graph capture too, not
+at <code class="docutils literal notranslate"><span class="pre">T</span> <span class="pre">=</span> <span class="pre">0</span></code>). A rank uses it, instead of fusing its rows, at token counts where
+AITER’s tuned dense GEMMs accumulate K in an order the fused tiles do not
+reproduce, or where they are faster. Without it the rank fuses at every token
+count: the output is as accurate, but not bit for bit the dense path’s at those
+counts, and the op warns once.</p>
+<p>The fused result is bit for bit the dense path’s at every other token count. On
+the small path that needs aiter to be importable (the op then follows AITER’s K
+split). MiniMax M3’s MXFP4 shared expert accumulates K ascending at every token
+count, as AITER’s FP4 GEMMs do up to 640 tokens a rank; above that up to 6 in
+100000 values differ.</p>
+<p><strong>As a second output (Kimi K3).</strong> The shared expert takes the full hidden states
+and is added after the routed sum’s norm and up-projection. An op with
+<code class="docutils literal notranslate"><span class="pre">shared_inter=6144,</span> <span class="pre">shared_hidden=7168</span></code> and BF16 weights takes them as
+<code class="docutils literal notranslate"><span class="pre">shared_x=</span></code> (bf16 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">7168]</span></code>) and returns <code class="docutils literal notranslate"><span class="pre">(routed,</span> <span class="pre">shared)</span></code>, <code class="docutils literal notranslate"><span class="pre">shared</span></code> in
+<code class="docutils literal notranslate"><span class="pre">shared_out</span></code> if given, else in a buffer the next call overwrites. It takes no
+<code class="docutils literal notranslate"><span class="pre">shared_dense=</span></code>.</p>
+<p><strong>In the model.</strong> On a routed-only op, <code class="docutils literal notranslate"><span class="pre">shared_dense=</span></code> adds its rows after the
+call, or the model adds them itself. A shared expert on a side stream does not
+overlap the call: the grid fills every CU.</p>
 </section>
 <section id="shapes-and-limits">
 <h2>7. Shapes and limits<a class="headerlink" href="#shapes-and-limits" title="Link to this heading"></a></h2>
+<p>These layouts have the small path, the fused shared expert and a big path tuned
+for them. Every other shape runs on the big path only, decode included; there an
+explicit <code class="docutils literal notranslate"><span class="pre">small=</span></code> or <code class="docutils literal notranslate"><span class="pre">shared_inter=</span></code> raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>.</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Model</p></th>
+<th class="head"><p>EP</p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">experts</span></code>, <code class="docutils literal notranslate"><span class="pre">topk</span></code>, <code class="docutils literal notranslate"><span class="pre">hidden</span></code>, <code class="docutils literal notranslate"><span class="pre">inter</span></code></p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">act</span></code>, <code class="docutils literal notranslate"><span class="pre">swiglu_limit</span></code></p></th>
+<th class="head"><p>Shared expert’s weights</p></th>
+<th class="head"><p>Tokens a rank per pass, bf16 / fp8 rows</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>MiniMax M3</p></td>
+<td><p>8</p></td>
+<td><p>128, 4, 6144, 3072</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;swigluoai&quot;</span></code>, 7.0</p></td>
+<td><p>MXFP8 or MXFP4, 1x32 scales</p></td>
+<td><p>16384 / 16384</p></td>
+</tr>
+<tr class="row-odd"><td><p>MiniMax M3</p></td>
+<td><p>4</p></td>
+<td><p>128, 4, 6144, 3072</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;swigluoai&quot;</span></code>, 7.0</p></td>
+<td><p>MXFP8 or MXFP4, 1x32 scales</p></td>
+<td><p>16384 / 32768</p></td>
+</tr>
+<tr class="row-even"><td><p>DeepSeek V4.1 Flash</p></td>
+<td><p>8</p></td>
+<td><p>384, 6, 5120, 2304</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;silu&quot;</span></code>, 10.0</p></td>
+<td><p>MXFP8, 32x32 blocks</p></td>
+<td><p>8192 / 16384</p></td>
+</tr>
+<tr class="row-odd"><td><p>DeepSeek V4.1 Flash</p></td>
+<td><p>4</p></td>
+<td><p>384, 6, 5120, 2304</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;silu&quot;</span></code>, 10.0</p></td>
+<td><p>MXFP8, 32x32 blocks</p></td>
+<td><p>8192 / 32768</p></td>
+</tr>
+<tr class="row-even"><td><p>DeepSeek V4 Pro</p></td>
+<td><p>8</p></td>
+<td><p>384, 6, 7168, 3072</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;silu&quot;</span></code>, 10.0</p></td>
+<td><p>MXFP8, 128x128 blocks</p></td>
+<td><p>8192 / 8192</p></td>
+</tr>
+<tr class="row-odd"><td><p>DeepSeek V4 Pro</p></td>
+<td><p>4</p></td>
+<td><p>384, 6, 7168, 3072</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;silu&quot;</span></code>, 10.0</p></td>
+<td><p>MXFP8, 128x128 blocks</p></td>
+<td><p>8192 / 16384</p></td>
+</tr>
+<tr class="row-even"><td><p>Kimi K3, routed experts</p></td>
+<td><p>8</p></td>
+<td><p>896, 16, 3584, 3072</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;situv2&quot;</span></code> (betas 4 and 25)</p></td>
+<td><p>BF16, a second output</p></td>
+<td><p>4096 / 4096</p></td>
+</tr>
+</tbody>
+</table>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">m_max</span></code> is at most 32768. GEMM1’s tile scheduler keeps its table in the
-comm workgroup’s LDS pool, which fits it up to 32768 for flash and v4_pro
-(top-6, 8 ranks; tested to 16384). The constructor raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> where
-it does not fit.</p></li>
-<li><p>With a large <code class="docutils literal notranslate"><span class="pre">m_max</span></code>, small calls cost more. Some per-call work scales with
-the capacity, and when 64-row tiles of the capacity do not fit the table
-(top-6, 8 ranks: above 16384), small calls use 128-row tiles.</p></li>
-<li><p>The return is always fp8. aiter returns bf16 below a capacity of 1024
-tokens per rank, so its default output differs there by the fp8 rounding.</p></li>
-<li><p>The shared expert is not in the launch.</p></li>
+<li><p>A call above one pass runs as <code class="docutils literal notranslate"><span class="pre">n</span> <span class="pre">=</span> <span class="pre">ceil(max_tokens</span> <span class="pre">/</span> <span class="pre">pass)</span></code> passes of
+<code class="docutils literal notranslate"><span class="pre">ceil(max_tokens</span> <span class="pre">/</span> <span class="pre">n)</span></code> rows (<code class="docutils literal notranslate"><span class="pre">m_max</span></code> without <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code>).</p></li>
+<li><p>Kimi K3: pass <code class="docutils literal notranslate"><span class="pre">x</span></code> after <code class="docutils literal notranslate"><span class="pre">routed_expert_down_proj</span></code> and apply the norm and the
+up-projection to the result. EP8 only: at EP4 a rank would own 224 experts.</p></li>
 </ul>
 </section>
+<section id="integrating-into-a-serving-framework">
+<h2>8. Integrating into a serving framework<a class="headerlink" href="#integrating-into-a-serving-framework" title="Link to this heading"></a></h2>
+<p>The op replaces the routed half of a model’s MoE layer, and the shared expert
+with <code class="docutils literal notranslate"><span class="pre">shared_inter=</span></code>. The router and the routed scaling factor stay in the
+model.</p>
+<ul class="simple">
+<li><p><strong>Idle ranks.</strong> An idle DP rank still calls every MoE layer, with <code class="docutils literal notranslate"><span class="pre">T</span> <span class="pre">=</span> <span class="pre">0</span></code>: a
+rank that skips a layer hangs every rank.</p></li>
+<li><p><strong><code class="docutils literal notranslate"><span class="pre">m_max</span></code></strong> is the per-rank share of the largest prefill chunk, rounded up
+to a power of two. The same instance serves decode.</p></li>
+<li><p><strong><code class="docutils literal notranslate"><span class="pre">max_tokens</span></code></strong>, on every call: without it a decode call runs on the big
+path. With DP attention it is the maximum of the per-rank token counts the
+framework already gathers; in a CUDA graph, the graph’s padded batch size.</p></li>
+<li><p><strong>Rows.</strong> Each rank gets back the output of the rows it passes. With TP
+attention, pass each rank a disjoint share of the tokens and gather the
+outputs.</p></li>
+<li><p><strong>CUDA graphs.</strong> Capture after <code class="docutils literal notranslate"><span class="pre">warmup()</span></code>. A captured call keeps its token
+count and its path: pad each rank to the graph’s batch size and give the
+padded rows <code class="docutils literal notranslate"><span class="pre">topk_ids</span> <span class="pre">=</span> <span class="pre">-1</span></code> (they route nothing and come back as zeros).</p></li>
+<li><p><strong>Environment.</strong> <code class="docutils literal notranslate"><span class="pre">MORI_ENABLE_SDMA=1</span></code> is required. If the process closes an
+op or a communicator and keeps running (for example, a profiling instance
+created before the serving one), set <code class="docutils literal notranslate"><span class="pre">MORI_FLUSH_L2_ON_UNCACHED_FREE=1</span></code> (see
+the <a class="reference internal" href="MORI-CCO-GUIDE.html"><span class="std std-doc">CCO guide</span></a>).</p></li>
+</ul>
+<p><strong>Coming from aiter’s <code class="docutils literal notranslate"><span class="pre">MegaMoEV2</span></code>.</strong></p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>aiter <code class="docutils literal notranslate"><span class="pre">MegaMoEV2</span></code></p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">MegaMoeOp</span></code></p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>weights shuffled for aiter</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">MegaMoeWeights.from_aiter(w1,</span> <span class="pre">w1_scale,</span> <span class="pre">w2,</span> <span class="pre">w2_scale)</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">forward(x,</span> <span class="pre">wts,</span> <span class="pre">topk_ids,</span> <span class="pre">max_tokens=)</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">op(x,</span> <span class="pre">wts,</span> <span class="pre">topk_ids,</span> <span class="pre">max_tokens=)</span></code>, with the same meaning of <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">forward(shared_in=)</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">shared_inter=inter</span></code>, or <code class="docutils literal notranslate"><span class="pre">shared_dense=</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">combine_wire=&quot;bf16&quot;</span></code> / the fp8 return</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">comb_rows=&quot;bf16&quot;</span></code> (the default) / <code class="docutils literal notranslate"><span class="pre">comb_rows=&quot;fp8&quot;</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</section>
 <section id="testing">
-<h2>8. Testing<a class="headerlink" href="#testing" title="Link to this heading"></a></h2>
+<h2>9. Testing<a class="headerlink" href="#testing" title="Link to this heading"></a></h2>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">MORI_ENABLE_SDMA</span><span class="o">=</span><span class="m">1</span><span class="w"> </span><span class="nv">MORI_SOCKET_IFNAME</span><span class="o">=</span>lo
-pytest<span class="w"> </span>tests/python/cco/test_mega_moe_op.py
+pytest<span class="w"> </span>tests/python/cco/test_mega_moe_small_layout.py<span class="w">   </span><span class="c1"># CPU only</span>
+pytest<span class="w"> </span>tests/python/cco/test_mega_moe_op.py<span class="w">             </span><span class="c1"># 8, 4 and 2 GPUs</span>
 </pre></div>
 </div>
-<p>The test runs 8 ranks against a torch reference that emulates the three
-rounding points. It checks:</p>
-<ul class="simple">
-<li><p>several token counts on one instance, up to 8192 (<code class="docutils literal notranslate"><span class="pre">inv_pipe</span></code>);</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">warmup()</span></code>, then a graph captured at a token count never called before,
-into an <code class="docutils literal notranslate"><span class="pre">out</span></code> allocated inside the capture, replayed with fresh inputs;</p></li>
-<li><p>back-to-back calls with a late rank and a different token count per rank;</p></li>
-<li><p>every route on one rank’s experts (hot rank), <code class="docutils literal notranslate"><span class="pre">-1</span></code> ids, and a rank with no
-tokens;</p></li>
-<li><p>rows that take the P2P fallback (a small <code class="docutils literal notranslate"><span class="pre">send_slack</span></code>);</p></li>
-<li><p>two layers through one instance (<code class="docutils literal notranslate"><span class="pre">expert_weights=</span></code> per call) and <code class="docutils literal notranslate"><span class="pre">out=</span></code>;</p></li>
-<li><p>16384 tokens per rank at <code class="docutils literal notranslate"><span class="pre">m_max=16384</span></code>;</p></li>
-<li><p>2 ranks;</p></li>
-<li><p>the self-test;</p></li>
-<li><p>what the constructor refuses.</p></li>
-</ul>
+<p><code class="docutils literal notranslate"><span class="pre">test_mega_moe_op.py</span></code> checks both paths and the fused shared expert against a
+torch reference that emulates the rounding points.
+<code class="docutils literal notranslate"><span class="pre">tests/python/cco/mega_moe_bench.py</span></code> is the benchmark; the README has its
+commands and results.</p>
 </section>
 <section id="further-reading">
 <h2>Further reading<a class="headerlink" href="#further-reading" title="Link to this heading"></a></h2>
 <ul class="simple">
 <li><p><a class="reference internal" href="MORI-CCO-FUSED-OPS-GUIDE.html#what-every-operator-has-in-common"><span class="std std-ref">What every operator has in common</span></a></p></li>
 <li><p>The operator’s <a class="reference external" href="https://github.com/ROCm/mori/blob/main/python/mori/ops/mega_moe/README.md">README</a>:
-design, measurements, changes from the harness example, validation.</p></li>
+how it works, how a layout is tuned, performance.</p></li>
 <li><p><a class="reference internal" href="cco-device-api.html"><span class="std std-doc">CCO device API</span></a> for the SDMA puts and signals.</p></li>
 </ul>
 </section>

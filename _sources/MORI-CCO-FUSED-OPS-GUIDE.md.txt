@@ -158,7 +158,7 @@ with Communicator.init(world, rank, UniqueId.from_bytes(uid[0]), per_rank_vmm=vm
 | `GemmAgOp` | `(world, n=, m_max=, out_dtype=, max_chunks=)` |
 | `AgGemmOp` | `(world, k=, m_max=)` |
 | `A2aGemmOp` | `(world, k=, m_max=, quant=, chunks=)` |
-| `MegaMoeOp` | `(world, experts=, topk=, hidden=, m_max=, send_slack=)`; `vmm_bytes_for(...)` gives the whole `per_rank_vmm` |
+| `MegaMoeOp` | `(world, experts=, topk=, hidden=, inter=, m_max=, comb_rows=, small=, send_slack=)`; `vmm_bytes_for(...)` gives the whole `per_rank_vmm` |
 
 **Padding.** M has to be a multiple of a tile granule, and the same on every
 rank. `op.padded_m(m)` gives the padded count. `op.pad_rows(x, m_pad)`
