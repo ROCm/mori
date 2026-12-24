@@ -28,6 +28,8 @@ A call takes one of two paths, the same on every rank, by its `max_tokens`:
 
 Both compute the layer's shared expert in the same launch on request.
 
+Over two nodes of 8 ranks: [`MegaMoeInternodeOp`](#two-nodes-megamoeinternodeop).
+
 The package does not depend on aiter. The aiter code it uses is copied into
 `_vendor/`, `shared_small.py` and `gemm1_tile.py`, with aiter's license notice
 and the source commit.
@@ -121,6 +123,121 @@ items are 128 x 512).
   from, and each layout's differences.
 
 A new shape needs none of them: it runs on the big path with the defaults.
+
+## Two nodes: `MegaMoeInternodeOp`
+
+`MegaMoeInternodeOp` runs the layer over 16 ranks on 2 nodes of 8 MI355X, one
+RDMA NIC a GPU, with the shared expert in the op. Rank `r` (node `r // 8`) owns
+experts `[r E / 16, (r + 1) E / 16)`. A call sends this rank's rows (1x32 MX
+fp8) to its rail peer, the same local rank on the other node, with GDA RDMA
+writes. The op opens rail connections only (no QP to any other rank), so it runs
+on rail-only fabrics. Each node runs its half of the experts on its own rows and
+the relayed ones; the peer node's bf16 sums of this rank's rows come back and
+are added: `y = bf16(f32(this node) + f32(peer node))`.
+
+| Network | `experts`, `hidden`, `inter`, `topk` | Activation | Shared expert | D | O |
+|---|---|---|---|---|---|
+| DeepSeek V4.1 Flash | 384, 5120, 2304, 6 | `silu`, limit 10 | FP8, 32x32 scales | 1 - 1536 | |
+| DeepSeek V4 Pro | 384, 7168, 3072, 6 | `silu`, limit 10 | FP8, 128x128 scales | 1 - 1024 | |
+| MiniMax M3, M3.1 Flash | 128, 6144, 3072, 4 | `swigluoai`, alpha 1.702, limit 7 | FP8 or MXFP4, 1x32 scales | 1 - 1024 | |
+| Kimi K3 | 896, 3584, 3072, 16 | `situv2`, betas 4 and 25 | BF16, a second output | 1 - 512 | to 1536 (shared: 2048) |
+
+Regime P takes the rest, to `m_max` = 16384. Other shapes raise `ValueError`.
+
+**`max_tokens`** (the same on every rank) is the rows a rank a call runs: it
+picks the regime, and a rank with fewer tokens computes padding rows up to it.
+Pass the step's bucket on every call. Without it a call runs `m_max` rows
+whatever its token count.
+
+- **D**: aiter's small-input kernel with the relay in it
+  (`_vendor/small_node/`, its legs in `internode/decode.py`): the exchange, one
+  node launch that reads the peer's rows as they land and posts their sums back
+  as they finish, then the wait and the add. Up to 256 rows (not Kimi K3) the
+  rows land in two column parts: GEMM1 starts on the first and waits for the
+  second before it loads those columns.
+- **P**: `MegaMoeOp` calls on row segments (`pipe_plan` in `internode/op.py`).
+  The relayed rows come first, from 2304 rows on (MiniMax M3: 1792; Kimi K3:
+  never) in two parts, each returned as it finishes; the own rows run under the
+  return. Without a shared expert, from 4096 rows on, some own rows go first.
+- **O**: the exchange, one `MegaMoeOp` call over the own and the relayed rows,
+  the return, the add.
+
+The node layer of O and P runs on two `MegaMoeOp` instances on the node
+communicator: calls up to 4096 rows on one of `m_max` at most 4096, larger ones
+on one of the largest call's. Their settings are the `*_NODE` records of
+`tuning.py`.
+
+**Shared expert** (`shared_inter=inter`, weights in `MegaMoeWeights.shared`:
+`preshuffle_shared_weights` of the checkpoint's tensors). The call returns
+`routed.add_(shared)`, bit for bit: the shared expert's bf16 rows of this rank's
+own tokens go to a buffer of their own and are added last. The work goes where
+the GPU waits for the rail (`internode/shared.py`). In D it adds no launch:
+GEMM1 runs on the node kernel's idle CUs while the peer's rows are in flight (from
+257 rows on in the return leg), GEMM2 in the return leg. In P it is a launch of
+its own while the first exchange part is in flight.
+
+**Kimi K3's shared expert** reads the full hidden states (7168, not the routed
+experts' latent 3584) and is added after the norm and the up-projection of the
+routed sum, so it is a second output: an op built with `shared_inter=6144,
+shared_hidden=7168` takes `shared_x=` `[T, 7168]` and returns `(routed,
+shared)`. The weights are the checkpoint's BF16 tensors, read in place:
+`preshuffle_shared_weights(torch.cat([gate, up]), None, down, None)`.
+
+**Rail bytes** of O and P (`internode/prefill.py`). The return is packed to 12.25
+bits a value, lossless: per 32 values one exponent byte, and a sign | mantissa
+byte and a 4-bit exponent distance each. A group whose exponents spread over more
+than 14 binades (or with inf / nan) travels as raw bf16 next to the packed rows.
+Rows that need no expert of the peer node, padding rows included, travel in
+neither direction. The counts stay on the GPU, so one captured graph serves
+changing inputs.
+
+**Landing.** A leg's generation word can be seen before the bytes written ahead
+of it (PCIe relaxed ordering), so every landed plane checks itself: exchanged
+ids carry bits of the exchange's generation, rows, scales and weights start as
+all ones (no finite value has them) and are read again while they still do, and
+each reader puts the fill back. `op.stats()` counts the reads that waited
+(`late_d`, `late_op`). A reader gives up after 65536 polls (some 0.1 s) and goes on
+with the fill, so data the rail lost cannot hang the GPU; the call's output is
+then wrong, `lost_d` / `lost_op` count it and `op.check()` raises. Rows sent
+with inf or nan read as the fill too: they cost that wait and count as lost.
+
+**One call at a time.** Calls and graph replays of an instance share its
+windows, generation words and buffers, with `out=` too. Run them on one stream,
+or order the streams (`stream.wait_stream(previous)`), on every rank alike.
+
+```python
+from mori.ops.mega_moe import MegaMoeInternodeOp, preshuffle_shared_weights, preshuffle_weights
+
+shape = dict(experts=384, topk=6, hidden=5120, inter=2304, m_max=16384)   # DeepSeek V4.1 Flash
+node_comm, rail_comm = MegaMoeInternodeOp.init_communicators(**shape)      # under torch.distributed, 16 ranks
+op = MegaMoeInternodeOp(node_comm, rail_comm, **shape, swiglu_limit=10.0, shared_inter=2304)
+layers = [preshuffle_weights(*w, shared=preshuffle_shared_weights(*sw)) for w, sw in moe_layers]
+op.self_test()                                                             # collective
+op.warmup([1, 64, 256, 512, 4096], expert_weights=layers)                  # the max_tokens and layers of the loop
+# max_t: the step's bucket, the same on every rank and at least every rank's T; without it: m_max rows
+y = op(x, topk_weights, topk_ids, expert_weights=layers[i], max_tokens=max_t)
+op.check()                                                                 # now and then: raises if the rail lost data
+op.close()                                                                 # collective
+
+# Kimi K3
+op = MegaMoeInternodeOp(node_comm, rail_comm, experts=896, topk=16, hidden=3584, inter=3072, m_max=16384,
+                        act="situv2", situ_beta=4.0, situ_linear_beta=25.0,
+                        shared_inter=6144, shared_hidden=7168)
+routed, shared = op(latent, topk_weights, topk_ids, shared_x=h, expert_weights=layers[i], max_tokens=max_t)
+```
+
+`layers[i]`: this rank's `E / 16` experts. The first D call of a row count, and a
+layer's first one, prepare them (eager): `warmup()` with the counts and the
+layers of a serving loop does it, and compiles every kernel they can reach.
+Graphs of any of them can then be captured and replayed in any order, the same on
+every rank.
+
+Test, on both nodes (`--shared`: the shared expert's weight dtype):
+
+```bash
+torchrun --nnodes 2 --nproc-per-node 8 --node-rank <0|1> --master-addr <host> --master-port <port> \
+    tests/python/cco/test_mega_moe_internode.py --net flash --shared fp8
+```
 
 ## Numerics
 
@@ -272,4 +389,5 @@ BF16 rows:
 | `small.py` | the small path: its window, capacity rule and launches |
 | `shared_small.py`, `shared_mx.py`, `shared_bf16.py` | the shared expert: small path; big path in MXFP8 / MXFP4; Kimi K3's in BF16 |
 | `device.py` | device helpers of the big path: barriers, lane moves, the row tiles' ready counters |
-| `_vendor/` | aiter's small-input kernel (`small/`) and kernel helpers |
+| `internode/` | `MegaMoeInternodeOp` (`op.py`): the rail window, posts and landing checks (`rail.py`), regime D (`decode.py`), the legs of O and P (`prefill.py`), the shared expert (`shared.py`) |
+| `_vendor/` | aiter's small-input kernel (`small/`), the one of regime D (`small_node/`) and kernel helpers |

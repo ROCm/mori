@@ -780,11 +780,13 @@ jobs:
           # instance, graph replay, back-to-back calls with a late rank and uneven
           # token counts, the decode path, and the constructor's refusals with SDMA
           # on and off; ci_full adds more models. test_mega_moe_small_layout.py
-          # checks the decode path's tables on the CPU.
+          # checks the decode path's tables on the CPU, test_mega_moe_internode.py
+          # the 2-node op's plans and refusals (its other cases need both nodes).
           $CT exec -e MORI_ENABLE_SDMA=1 -e MORI_SOCKET_IFNAME=lo $CONTAINER bash -c "\
             cd /tmp && python -c 'import mori.ops.mega_moe as g; print(g.MegaMoeOp)' && \
             timeout $MEGA_MOE_LIMIT python -m pytest -v \
               $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_small_layout.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_internode.py \
               $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_op.py"
 
       - *cco-cleanup
