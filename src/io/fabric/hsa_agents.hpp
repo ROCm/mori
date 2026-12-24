@@ -43,9 +43,11 @@ struct HsaAgents {
   uint64_t timestamp_hz = 0;     // the unit of the runtime's signal waits
 };
 
-// Built on the first call and kept. That call asks HIP for its devices, so it
-// brings ROCr up when nothing has yet: whatever ROCr reads from the environment
-// at that moment (HSA_SDMA_LINEAR_B2B) has to be set before it.
+// Built on the first call and kept for the life of the process: like the
+// signal pool it is never destroyed, so a lookup during static teardown is
+// still valid. That first call asks HIP for its devices, so it brings ROCr up
+// when nothing has yet: whatever ROCr reads from the environment at that
+// moment (HSA_SDMA_LINEAR_B2B) has to be set before it.
 const HsaAgents& GetHsaAgents();
 
 // Completion signals, reused: creating one costs more than the copies it waits

@@ -104,8 +104,10 @@ HsaAgents BuildAgents() {
 }  // namespace
 
 const HsaAgents& GetHsaAgents() {
-  static const HsaAgents agents = BuildAgents();
-  return agents;
+  // Never destroyed, like the signal pool: a thread still copying during static
+  // teardown looks its devices up here before it takes a signal.
+  static const HsaAgents* agents = new HsaAgents(BuildAgents());
+  return *agents;
 }
 
 bool HsaSignalPool::Acquire(hsa_signal_t* signal) {
