@@ -257,8 +257,8 @@ config = XgmiBackendConfig(sdma_copy=XgmiSdmaCopy.REQUIRE, sdma_relay=True)
 - **One call for all peers.** Each call is planned alone, from the bytes it has for each peer, so put the transfers to
   every peer into it. Sessions and single `read` / `write` calls use the direct link.
 - **Who can relay.** A GPU that is visible to the calling process and maps both ends. Every GPU does for memory from
-  `hipMalloc` and PyTorch's default allocator. For `expandable_segments:True` it depends on the mappings, which are
-  checked. When none can, the transfer goes direct, with one warning.
+  `hipMalloc` and PyTorch's default allocator. With `expandable_segments:True` only the tensor's own GPU does, so such
+  a source is not relayed. When no GPU can relay, the transfer goes direct, with one warning.
 - **More traffic.** Relayed bytes cross two links. An expert migration over 8 GPUs moves about 7% more in total, over
   links of every GPU.
 - **Read or write.** Both are equally fast with relays, but reads take fewer hardware queues. An SDMA engine has 8 for
