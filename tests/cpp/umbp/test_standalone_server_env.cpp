@@ -58,6 +58,8 @@ void RoundTrip(const UMBPConfig& parent, const char* durability) {
   Check(actual.verify_crc == expected.verify_crc, "verify_crc");
   Check(actual.durability.mode == expected.durability.mode, "durability");
   Check(child.dram.capacity_bytes == parent.dram.capacity_bytes, "dram.capacity_bytes");
+  Check(child.dram.use_hip_host_malloc == parent.dram.use_hip_host_malloc,
+        "dram.use_hip_host_malloc");
   const char* mode = std::getenv("UMBP_SSD_DURABILITY");
   Check(mode && std::string(mode) == durability, "UMBP_SSD_DURABILITY");
   const char* exported = std::getenv("UMBP_STANDALONE_ADDRESS");
@@ -84,6 +86,7 @@ int main() {
   ssd.verify_crc = false;
   ssd.durability.mode = UMBPDurabilityMode::Relaxed;
   config.dram.capacity_bytes = 123456789;
+  config.dram.use_hip_host_malloc = true;
   RoundTrip(config, "relaxed");
 
   ssd = UMBPSsdConfig{};

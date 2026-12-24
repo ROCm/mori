@@ -30,6 +30,7 @@
 #include <string>
 
 #include "mori/utils/mori_log.hpp"
+#include "umbp/local/host_mem_allocator.h"
 
 namespace mori::umbp {
 namespace {
@@ -131,6 +132,8 @@ HostTierRegistration::HostTierRegistration(void* base, size_t bytes, HostRegistr
     return;
   }
 
+  allocated_mapped_ = HostMemAllocator::IsHipHostMalloc(base_, bytes_);
+
   // Cut at absolute multiples of the piece size, so the first and last pieces
   // may be short.
   const uintptr_t end = reinterpret_cast<uintptr_t>(base_) + bytes_;
@@ -161,7 +164,8 @@ HostTierRegistration::HostTierRegistration(void* base, size_t bytes, HostRegistr
 
 HostTierRegistration::~HostTierRegistration() {
   if (worker_.joinable()) worker_.join();
-  const size_t registered = registered_pieces_.load(std::memory_order_acquire);
+  const size_t registered =
+      allocated_mapped_ ? 0 : registered_pieces_.load(std::memory_order_acquire);
   for (size_t i = 0; i < registered; ++i) {
     if (hipHostUnregister(pieces_[i].base) != hipSuccess) (void)hipGetLastError();
   }
@@ -184,8 +188,12 @@ void HostTierRegistration::Register() {
     Piece& piece = pieces_[i];
     // hipHostRegisterPortable so every rank's device can reach the tier;
     // hipHostRegisterMapped so a kernel can dereference it directly.
+    // Memory the allocator took from hipHostMalloc is mapped for every device
+    // already: it only needs its aliases.
     const hipError_t status =
-        hipHostRegister(piece.base, piece.bytes, hipHostRegisterMapped | hipHostRegisterPortable);
+        allocated_mapped_ ? hipSuccess
+                          : hipHostRegister(piece.base, piece.bytes,
+                                            hipHostRegisterMapped | hipHostRegisterPortable);
     if (status != hipSuccess) {
       // What is registered stays usable; the rest keeps the pageable path.
       MORI_UMBP_WARN(

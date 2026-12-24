@@ -126,7 +126,8 @@ PageBackend::PageBackend(TierType tier, uint64_t page_size, OwnershipConfig owne
     : PageBackend(tier, page_size,
                   std::make_unique<HostPageMemorySource>(HostPageMemorySource::Options{
                       ownership.use_hugepages, ownership.hugepage_size, ownership.numa_nodes,
-                      ownership.prefault, ownership.numa_strict, ownership.prefault_threads}),
+                      ownership.prefault, ownership.numa_strict, ownership.prefault_threads,
+                      ownership.use_hip_host_malloc}),
                   ownership.buffer_sizes, pending_ttl, read_lease_ttl, reaper_interval,
                   ownership.max_mr_bytes, ownership.numa_nodes) {}
 
@@ -361,8 +362,9 @@ bool HostPageMemorySource::Allocate(const std::vector<uint64_t>& sizes, std::vec
   ParallelFor(sizes.size(), buffer_workers, [&](size_t i) {
     if (sizes[i] == 0) return;
     HostBufferOptions opts;
-    opts.backing =
-        opts_.use_hugepages ? HostBufferBacking::kAnonymousHugetlb : HostBufferBacking::kAnonymous;
+    opts.backing = opts_.use_hip_host_malloc ? HostBufferBacking::kHipHostMalloc
+                   : opts_.use_hugepages     ? HostBufferBacking::kAnonymousHugetlb
+                                             : HostBufferBacking::kAnonymous;
     opts.hugepage_size = opts_.hugepage_size;
     opts.numa_node = nodes.empty() ? -1 : nodes[i];
     opts.numa_bind_mode = preferred ? NumaBindMode::kPreferred : NumaBindMode::kBind;

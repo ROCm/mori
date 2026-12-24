@@ -85,7 +85,11 @@ struct UMBPDramConfig {
   // Host memory options.
   bool use_hugepages = false;
   size_t hugepage_size = 2ULL * 1024 * 1024;  // 2 MiB
-  std::vector<int> numa_nodes;                // Empty = no NUMA binding.
+  // Take the pool from hipHostMalloc: for a host whose hugepages cannot be
+  // reserved.  Needs HSA_USERPTR_FOR_PAGED_MEM=0 in the environment the process
+  // starts with; excludes use_hugepages and numa_nodes.
+  bool use_hip_host_malloc = false;
+  std::vector<int> numa_nodes;  // Empty = no NUMA binding.
   bool prefault = true;
   bool numa_strict = false;
   int prefault_threads = 0;  // 0 = automatic (up to 16), 1 = serial.
@@ -686,6 +690,14 @@ struct UMBPConfig {
   UMBPSimConfig sim;
 
   bool ValidateStorageConfig(std::string* error_message = nullptr) const {
+    if (dram.use_hip_host_malloc && (dram.use_hugepages || !dram.numa_nodes.empty())) {
+      if (error_message) {
+        *error_message =
+            "dram.use_hip_host_malloc cannot be combined with dram.use_hugepages or "
+            "dram.numa_nodes: the GPU driver chooses the pages and where they are";
+      }
+      return false;
+    }
     if (sim.enabled && sim.profile_path.empty() &&
         (!standalone_process.has_value() || standalone_process->auto_start)) {
       if (error_message) *error_message = "sim backend requires profile_path";
@@ -900,6 +912,8 @@ struct UMBPConfig {
     cfg.dram.use_hugepages =
         getenv_int("UMBP_DRAM_USE_HUGEPAGES", cfg.dram.use_hugepages ? 1 : 0) != 0;
     cfg.dram.hugepage_size = getenv_size("UMBP_DRAM_HUGEPAGE_SIZE", cfg.dram.hugepage_size);
+    cfg.dram.use_hip_host_malloc =
+        getenv_int("UMBP_DRAM_USE_HIP_HOST_MALLOC", cfg.dram.use_hip_host_malloc ? 1 : 0) != 0;
     cfg.dram.max_mr_bytes = getenv_size("UMBP_DRAM_MAX_MR_BYTES", cfg.dram.max_mr_bytes);
     // Blank counts as unset, like -1: launch scripts often export VAR=${X:-}.
     if (const char* nodes = std::getenv("UMBP_DRAM_NUMA_NODE");

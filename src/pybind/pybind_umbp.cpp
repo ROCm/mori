@@ -62,6 +62,7 @@ void RegisterMoriUmbp(py::module_& m) {
       .value("AnonymousHugetlb", HostBufferBacking::kAnonymousHugetlb)
       .value("AnonymousShm", HostBufferBacking::kAnonymousShm)
       .value("AnonymousShmHugetlb", HostBufferBacking::kAnonymousShmHugetlb)
+      .value("HipHostMalloc", HostBufferBacking::kHipHostMalloc)
       .export_values();
 
   py::class_<HostBufferHandle>(m, "UMBPHostBufferHandle")
@@ -165,6 +166,7 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("low_watermark", &UMBPDramConfig::low_watermark)
       .def_readwrite("use_hugepages", &UMBPDramConfig::use_hugepages)
       .def_readwrite("hugepage_size", &UMBPDramConfig::hugepage_size)
+      .def_readwrite("use_hip_host_malloc", &UMBPDramConfig::use_hip_host_malloc)
       .def_property(
           "numa_nodes", [](const UMBPDramConfig& cfg) { return cfg.numa_nodes; },
           [](UMBPDramConfig& cfg, std::vector<int> nodes) {
