@@ -19,20 +19,9 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-#
-# This file is vendored from aiter, where it carries the notice below. It is
-# reproduced here unchanged as the upstream attribution; the MIT grant above is
-# mori's, and does not restate or replace it.
-#
-#     SPDX-License-Identifier: MIT
-#     Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""aiter's small-input MegaMoE kernel (66f3ad1ee5 mega_moe_small_m.py, with parts of b5d9d1bac9's), cut to the
+settings of ``mori.ops.mega_moe.small_config`` and extended (``kernel``'s head says by what).
 
-"""Vendored from aiter ``aiter/ops/flydsl/kernels/mega_moe/quant.py`` at bc55ab2cc: only the definitions the
-MegaMoE operator uses, unchanged. mori does not depend on aiter, so they are
-copied rather than imported."""
-
-
-GROUP = 32
-
-
-_FP8_E4M3_INV_MAX_POS_BITS = 0x3B124925
+``kernel``: the kernel and its launcher; ``producer``, ``combine``: its dispatch, and the rows' return and combine;
+``gemm_ring``: the GEMM1 / GEMM2 units; ``table``: the dispatch table's words and the rank-local buffers.
+"""
