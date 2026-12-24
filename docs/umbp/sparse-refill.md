@@ -42,11 +42,11 @@ layer 48. Other layers retain their default DRAM constructors.
   reserve the capture stream in the worker guard. Fork after exact IDs and a completed slot plan, then
   call `WorkerHistory.after_ep(next_index, main)` after the preceding EP,
   before the next front projection. Retire each ticket once, before tail
-  copies and attention. The RC6-B S20 adapter installs those hooks. Standalone
+  copies and attention. The RC6-B development adapter installs those hooks. Standalone
   ordered callers can defer the join to `finish`. Never overlap graph replays.
   Drain and destroy graphs before closing the arena.
 
-## S20 private32 worker contract
+## S20 and S32 worker contract
 
 The 1218 RC6-B example reads one immutable
 `mori.umbp_sparse.worker_plan.WorkerPlan` before binding the worker.
@@ -70,9 +70,17 @@ sequence words. The estimate excludes allocator rounding, ring mappings,
 thread stacks, bridge internals and runtime caches. Check host RSS, locked
 memory and free HBM separately on the target.
 
-The S20 worker's full 160-row bucket reserves 20,480 page pairs. Double
-buffering the worst case needs at least 671,096,830 additional pinned bytes
-per rank before the native allocations. The service rejects insufficient
+The adapter passes the full Q8 bucket to `WorkerPlan.read`. Compute the
+minimum pinned bytes for two io_uring flights as
+`2 * (max_pairs * 4 * 4096 + 4095)` before native allocations.
+
+| Profile | Rows | Page pairs | Minimum pinned bytes per rank |
+| --- | ---: | ---: | ---: |
+| S20 / private32 | 160 | 20,480 | 671,096,830 |
+| S32 / private64 | 256 | 32,768 | 1,073,750,014 |
+
+The frozen DRAM profiles do not activate this optional overlay.
+The service rejects insufficient
 `MORI_UMBP_HOST_WORKSPACE_BYTES`. This is an external allowance, independent
 of the 398 GiB landing arena and 2 GiB safety reserve. It cannot be inferred
 from SSD capacity. Neither SSD backend removes that landing arena.
@@ -246,3 +254,31 @@ Use `abort` only after stopping replay and destroying graphs. The supplied
 synchronization operation must succeed before any tickets can be discarded.
 Normal close still refuses live tickets. These host-side checks do not
 certify DMA visibility or establish a timing bound.
+
+### Set32 device hot cache
+
+For one KV group on one rank, construct
+`mori.umbp_sparse.hot_cache.Set32Cache` with the number of physical pages
+including padding, layer count, per-layer slot count, device, parts and
+`Set32Policy(window=128)`. Use one part for a masked page and four for
+individually keyed tiles. Each layer has a directory, slot tags (key,
+generation and last access), an active-step clock and tile validity.
+Versions span all layers. Staging and hot copies add no logical capacity.
+
+The adapter provides the physical selection, a per-key winner, an OR of
+tail and tile masks across duplicate keys and a cleared destination array.
+Use the helpers in `include/mori/ops/sparse_kv/set32.hpp` on the planner
+stream. Advance once per nonempty layer step. Launch one 64-thread wave
+per block on a wave64 device. Selected sealed keys are protected. The
+oldest eligible way wins ties by way number. A stale directory entry
+alone never grants a hit. Require a matching tag, generation and age.
+The unique winner commits valid tiles and queues just the missing data.
+A spill has no reusable tag. Mutable aliases invalidate previous reuse.
+
+Keep the plan and refill ordered through the ring. Retire the old consumer
+before invalidating pages or reusing its storage. Invalidate with device
+int64 indices after a certified write, or bump all versions for unknown
+writes. Commit is a metadata operation. Only the provider completion
+edge permits reading newly valid tiles. Preserve these allocations until
+graph retirement. Recreate the drained group before signed 32-bit clock
+or generation exhaustion. Changing policy requires a new capture.

@@ -324,3 +324,71 @@ def test_explicit_ticket_joins_tail_and_cannot_cross_workers(api):
         pass
     with rt.consume("x", selection), other.acquire(foreign):
         pass
+
+
+@pytest.mark.parametrize("parts", [1, 4])
+def test_set32_group_versions_and_layer_state(api, monkeypatch, parts):
+    import sys
+
+    import numpy as np
+
+    hot = import_module(api.__package__ + ".hot_cache")
+
+    class Tensor(np.ndarray):
+        device = "mock"
+
+        def fill_(self, value):
+            self.fill(value)
+            return self
+
+        def index_add_(self, axis, ids, values):
+            assert axis == 0
+            np.add.at(self, ids, values)
+
+        def add_(self, value):
+            self += value
+
+    torch = SimpleNamespace(
+        int32=np.int32,
+        long=np.int64,
+        zeros=lambda shape, device, dtype: np.zeros(shape, dtype=dtype).view(Tensor),
+        ones_like=np.ones_like,
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    cache = hot.Set32Cache(
+        pages=11,
+        layers=2,
+        slots=32 * parts,
+        parts=parts,
+        policy=hot.Set32Policy(),
+        device="mock",
+    )
+    assert cache.tags.shape == (2, 3, 32 * parts)
+    assert cache.directory.shape == (2, 11 * parts)
+    assert cache.valid.shape == (2, 32 * parts)
+    cache.valid[0, 1] = 5
+    cache.step[0] = 83
+    cache.invalidate(np.array([1, 5], dtype=np.int64).view(Tensor))
+    assert cache.versions.tolist() == [1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1]
+    with pytest.raises(ValueError):
+        cache.invalidate(np.array([2], dtype=np.int32).view(Tensor))
+    assert cache.epoch.item() == 1
+    cache.invalidate(None, full=True)
+    assert cache.versions.tolist() == [2, 3, 2, 2, 2, 3, 2, 2, 2, 2, 2]
+    assert cache.step.tolist() == [83, 0] and cache.epoch.item() == 2
+    assert cache.valid[:, 1].tolist() == [5, 0]  # Invalidated by generation only.
+
+
+def test_set32_window_and_layout_contract(api):
+    hot = import_module(api.__package__ + ".hot_cache")
+    for invalid in [True, -1, 2**31, 0.1]:
+        with pytest.raises(ValueError):
+            hot.Set32Policy(invalid)
+    assert hot.Set32Policy().age_limit == 128
+    assert hot.Set32Policy(0).age_limit == 0
+    assert hot.Set32Policy(None).age_limit == 2**31 - 1
+    for name, value in (("pages", 1), ("layers", 0), ("slots", 33), ("parts", 2)):
+        config = {"pages": 11, "layers": 2, "slots": 32, "parts": 1}
+        config[name] = value
+        with pytest.raises(ValueError):
+            hot.Set32Cache(**config, policy=hot.Set32Policy(), device="mock")
