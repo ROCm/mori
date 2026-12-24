@@ -25,7 +25,7 @@
 // Architecture:
 //   spdk_proxy daemon (1 process) owns SPDK + NVMe device.
 //   N client sessions communicate through POSIX shared memory channels.
-//   Each channel is permanently bound to one tenant after ATTACH_SESSION.
+// The channel is bound to a tenant only for the attached session.
 //
 #pragma once
 
@@ -53,11 +53,7 @@ static constexpr uint32_t kTenantFlagActive = 1u << 0;
 static constexpr uint32_t kTenantFlagReaping = 1u << 1;
 
 static constexpr const char* kDefaultShmName = "/umbp_spdk_proxy";
-// Default stale threshold for the proxy heartbeat in the SHM header.
-// Runtime value is overridable via UMBP_SPDK_PROXY_HEARTBEAT_STALE_MS;
-// see the consumer TUs (spdk_proxy_shm.cpp, spdk_proxy_tier.cpp,
-// spdk_proxy_daemon.cpp) for the resolver. Kept here only as the numeric
-// default so this protocol header stays free of env/log dependencies.
+// SpdkProxyTier reads UMBP_SPDK_PROXY_HEARTBEAT_STALE_MS and falls back to this value.
 static constexpr uint64_t kDefaultHeartbeatStaleMs = 5000;
 
 inline uint64_t NowEpochMs() {

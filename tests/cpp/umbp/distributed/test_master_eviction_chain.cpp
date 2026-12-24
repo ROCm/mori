@@ -19,21 +19,9 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
-//
-// The master decides what to evict and the peer executes it, and until now the
-// two halves were only tested apart: test_master_evict_strategy covers victim
-// selection given candidates, and test_peer_pool covers PeerPool::Evict given
-// keys. Nothing joined them, so a break anywhere between "this tier is over its
-// watermark" and "the key moved to the tier below" was invisible.
-//
-// That gap is not hypothetical. offload_trigger=on_evict and promote_mode=move
-// both do their work inside PeerPool::Evict, whose only production caller is the
-// EvictKey handler the master drives. Measuring them under umbp_tier_bench --
-// which starts no EvictionManager -- reports zero offloads and no reclamation,
-// which reads exactly like the features being unimplemented.
+
+// Exercise master victim selection and PeerPool::Evict together. Dropping a key
+// frees as many bytes as demoting it, so check where each victim ends up.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -52,6 +40,9 @@
 #include "umbp/distributed/master/evict_strategy.h"
 #include "umbp/distributed/master/eviction_manager.h"
 #include "umbp/distributed/master/in_memory_master_metadata_store.h"
+#include "umbp/distributed/master/master_client.h"
+#include "umbp/distributed/master/master_server.h"
+#include "umbp/distributed/peer/backend/mock_backend.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
@@ -74,10 +65,7 @@ void RegisterPageBackend(BackendRegistry* registry, TransferEngine* engine, cons
   ASSERT_TRUE(registry->Register(name, std::move(backend)));
 }
 
-// hot offloads to cold on evict, which is the trigger whose only driver is the
-// master. Cold is a distinct medium so the two tiers land in different master
-// buckets; a two-DRAM-tier policy would collapse into one, since the master
-// tracks capacity per TierType and knows nothing of logical tiers.
+// Use distinct media so the master tracks hot and cold capacity separately.
 std::vector<LogicalTierConfig> HotColdOnEvict() {
   LogicalTierConfig hot;
   hot.name = "hot";
@@ -121,13 +109,12 @@ class PoolDispatcher final : public EvictKeyDispatcher {
       requests[i].key = victims[i].key;
       requests[i].tier = victims[i].tier;
     }
-    auto results = pool_->Evict(requests, PoolEvictMode::kReclaim);
+    pool_->Evict(requests, PoolEvictMode::kReclaim);
     std::lock_guard<std::mutex> lock(mutex_);
     ++rounds_;
-    for (size_t i = 0; i < victims.size(); ++i) {
-      dispatched_.push_back(victims[i].key);
-      victims_.push_back(victims[i]);
-      if (i < results.size()) freed_bytes_ += results[i].bytes_freed;
+    for (const auto& victim : victims) {
+      dispatched_.push_back(victim.key);
+      victims_.push_back(victim);
     }
     node_ids_.push_back(node_id);
   }
@@ -144,10 +131,6 @@ class PoolDispatcher final : public EvictKeyDispatcher {
     std::lock_guard<std::mutex> lock(mutex_);
     return rounds_;
   }
-  uint64_t FreedBytes() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return freed_bytes_;
-  }
   std::vector<std::string> NodeIds() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return node_ids_;
@@ -160,7 +143,6 @@ class PoolDispatcher final : public EvictKeyDispatcher {
   std::vector<EvictionVictim> victims_;
   std::vector<std::string> node_ids_;
   size_t rounds_ = 0;
-  uint64_t freed_bytes_ = 0;
 };
 
 void RegisterNode(InMemoryMasterMetadataStore* store, Clock::time_point now) {
@@ -224,11 +206,6 @@ bool WaitFor(const std::function<bool()>& done, std::chrono::milliseconds budget
   return done();
 }
 
-// The whole chain: a tier over its high watermark, through victim selection and
-// the dispatch the master performs, into the pool that owns the bytes. on_evict
-// has to demote here -- dropping the key instead would free the same bytes and
-// look identical to the master, which is why the assertion is on where the key
-// ended up and not on how much was freed.
 TEST(MasterEvictionChain, OverWatermarkTierDemotesIntoTheColdTier) {
   LocalCopyEngine engine;
   BackendRegistry registry;
@@ -280,9 +257,7 @@ TEST(MasterEvictionChain, OverWatermarkTierDemotesIntoTheColdTier) {
   EXPECT_EQ(registry.Get("hot")->OwnedKeyCount() + evicted.size(), keys.size());
 }
 
-// A tier under its watermark must produce no eviction at all. Without this the
-// test above would still pass if RunOnce evicted unconditionally, which is the
-// same observation -- keys moving to cold -- for an entirely different reason.
+// This negative control catches eviction that runs unconditionally below the watermark.
 TEST(MasterEvictionChain, TierBelowWatermarkIsLeftAlone) {
   LocalCopyEngine engine;
   BackendRegistry registry;
@@ -314,16 +289,8 @@ TEST(MasterEvictionChain, TierBelowWatermarkIsLeftAlone) {
   }
 }
 
-// promote_mode=move deletes the cold copy once a key is promoted, but the
-// delete races the read lease the triggering read still holds, so it defers: the
-// source parks in draining_sources_ and the promotion reports success. Nothing
-// requeues it, and the one place that drains it is PeerPool::Evict -- so whether
-// `move` ever reclaims anything at all depends entirely on this chain, and a
-// benchmark with no eviction driver reports move and copy as byte-identical.
-//
-// This pins the reclamation down: a master round that names the key frees the
-// parked source and leaves the promoted copy alone. Losing the target instead
-// would be silent data loss, which is the one way move can be worse than copy.
+// The triggering read's lease defers deletion of the cold copy after a move.
+// Once the lease expires, eviction must reclaim only that parked source.
 TEST(MasterEvictionChain, MasterRoundReclaimsTheParkedSourceOfAMovePromotion) {
   // Short enough that the lease which defers the source delete has expired by
   // the time the master's round arrives a second later.
@@ -621,6 +588,81 @@ TEST(MasterPeerDrivenEviction, RanksANodesKeysAndSkipsItInRounds) {
   manager.SetPeerDriven(kNodeId, false);
   manager.RunOnceForTest();
   EXPECT_FALSE(dispatcher.Calls().empty());
+}
+
+// A fragmented offset_allocator SSD: 10 GiB free, but no free range over 8 KiB.
+class FragmentedSsdBackend final : public MockBackend {
+ public:
+  FragmentedSsdBackend() : MockBackend(TierType::SSD) {}
+  TierCapacity Capacity() const override {
+    return TierCapacity{20ULL << 30, 10ULL << 30, 8ULL << 10, 10ULL << 30};
+  }
+};
+
+// The hard limit goes from the peer through the registration, the heartbeat and
+// the master's store to the router.  A value that no free range holds now gets a
+// route, so the owner can evict for it.  But a value goes into one backend, so
+// 15 GiB gets none, although the two backends have 20 GiB free together.
+TEST(MasterEvictionChain, RoutesForReclaimOnlyUpToTheLimitOfOneBackend) {
+  MasterServerConfig server_config;
+  server_config.listen_address = "127.0.0.1:0";
+  MasterServer server(std::move(server_config));
+  std::thread server_thread([&server] { server.Run(); });
+  struct StopServer {
+    MasterServer& server;
+    std::thread& thread;
+    ~StopServer() {
+      server.Shutdown();
+      thread.join();
+    }
+  } stop_server{server, server_thread};
+  ASSERT_TRUE(WaitFor([&] { return server.GetBoundPort() != 0; }, std::chrono::seconds(5)));
+
+  for (const bool logical_tiers : {false, true}) {
+    SCOPED_TRACE(logical_tiers ? "logical tiers" : "one capacity per medium");
+    BackendRegistry registry;
+    ASSERT_TRUE(registry.Register("ssd_a", std::make_unique<FragmentedSsdBackend>()));
+    ASSERT_TRUE(registry.Register("ssd_b", std::make_unique<FragmentedSsdBackend>()));
+    auto compiled =
+        LogicalTierGraph::Compile({LogicalTierConfig{{{"ssd_a", 1}, {"ssd_b", 1}}}}, registry);
+    ASSERT_TRUE(compiled.ok()) << compiled.error;
+    LocalCopyEngine engine;
+    PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+
+    UMBPMasterClientConfig config;
+    config.master_address = "127.0.0.1:" + std::to_string(server.GetBoundPort());
+    config.node_id = kNodeId;
+    config.node_address = "127.0.0.1:1";
+    config.auto_heartbeat = false;
+    MasterClient client(config);
+    client.SetBackendRegistry(&registry);
+    if (logical_tiers) client.SetPeerPool(&pool);
+    ASSERT_TRUE(client
+                    .RegisterSelf({{TierType::SSD, registry.Get("ssd_a")->Capacity()}},
+                                  "127.0.0.1:1", {},
+                                  logical_tiers ? pool.LogicalTierCapacities()
+                                                : std::map<std::string, LogicalTierCapacity>{})
+                    .ok());
+
+    const auto routed = [&](const std::vector<uint64_t>& sizes) {
+      std::vector<std::string> keys;
+      for (size_t i = 0; i < sizes.size(); ++i) keys.push_back("new-" + std::to_string(i));
+      std::vector<std::optional<RoutePutResult>> out;
+      EXPECT_TRUE(client.BatchRoutePut(keys, sizes, {}, &out).ok());
+      std::vector<bool> has_route;
+      for (const auto& route : out) has_route.push_back(route.has_value());
+      return has_route;
+    };
+    EXPECT_EQ(routed({12ULL << 10, 15ULL << 30}), (std::vector<bool>{true, false}))
+        << "after the registration";
+
+    client.SetAggregateBackendCapacities(true);
+    ASSERT_TRUE(client.ClearFullSync());  // a full-sync heartbeat
+    // Only the two backends together have free bytes for both 8 GiB values.
+    EXPECT_EQ(routed({15ULL << 30, 8ULL << 30, 8ULL << 30}), (std::vector<bool>{false, true, true}))
+        << "after the heartbeat";
+    EXPECT_TRUE(client.UnregisterSelf().ok());
+  }
 }
 
 }  // namespace

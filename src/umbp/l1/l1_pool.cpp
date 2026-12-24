@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <random>
 #include <shared_mutex>
@@ -40,6 +41,7 @@
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/env_time.h"
 #include "umbp/l1/l1_fabric.h"
 
 namespace mori::umbp::l1 {
@@ -294,7 +296,8 @@ bool SameLayout(const Layout& a, const Layout& b) {
   if (a.num_slots != b.num_slots || a.regions.size() != b.regions.size()) return false;
   for (size_t i = 0; i < a.regions.size(); ++i) {
     if (a.regions[i].offset != b.regions[i].offset ||
-        a.regions[i].unit_bytes != b.regions[i].unit_bytes) {
+        a.regions[i].unit_bytes != b.regions[i].unit_bytes ||
+        a.regions[i].identity != b.regions[i].identity) {
       return false;
     }
   }
@@ -391,6 +394,17 @@ constexpr size_t kFreshScan = 8192;
 constexpr size_t kFreshUnsettledRun = 64;
 // One line per this many keys the store said it dropped.
 constexpr uint64_t kStoreDropLogEvery = 65536;
+// Load and remove: keys per store call, tries per key, the wait between
+// tries, and one log line per this many keys given up.
+constexpr size_t kRemoveBatch = 1024;
+constexpr uint8_t kRemoveTries = 3;
+constexpr std::chrono::milliseconds kRemoveRetry{2500};
+constexpr uint64_t kRemoveLogEvery = 65536;
+// Reservations: one log line per this many victims reserved in a pool and per
+// this many waits on it, and one for any single wait at least this long.
+constexpr uint64_t kReservationLogEvery = 8192;
+constexpr uint64_t kReservationWaitLogEvery = 1024;
+constexpr int64_t kReservationSlowWaitMicros = 1000000;
 // How long the report of a stuck call tries for the pool manager's lock.
 constexpr int kLockProbes = 20;
 constexpr std::chrono::milliseconds kLockProbeGap{10};
@@ -411,12 +425,15 @@ std::string NewIncarnation() {
   return id;
 }
 constexpr size_t kPeerKeys = 128;
-constexpr size_t kPeerRegions = 64;
+constexpr size_t kPeerRegions = 4096;
+constexpr size_t kPeerRegionBudget = 8192;
 // Bound concurrent receipts, not the lifetime number of reads. Admission epochs
 // fence late Acquire calls before released tombstones are reclaimed.
 constexpr size_t kPeerReceipts = 65536;
 constexpr size_t kPendingReleases = 1024;
 constexpr auto kReadEpochDuration = std::chrono::seconds(60);
+// Peer last copy: how long a peer whose Holds call failed is not asked again.
+constexpr auto kPeerHoldsRetry = std::chrono::seconds(30);
 uint64_t OperationEpoch(const std::string& operation) {
   const size_t colon = operation.find(':');
   if (colon == std::string::npos || colon == 0 || colon + 1 == operation.size()) return 0;
@@ -436,9 +453,22 @@ PeerReleaseResult ReleaseDrained(PeerApi& peer, const std::string& operation,
 }
 bool ValidPeerShape(const std::vector<std::string>& keys, const std::vector<uint64_t>& units) {
   return keys.size() <= kPeerKeys && !units.empty() && units.size() <= kPeerRegions &&
+         keys.size() <= kPeerRegionBudget / units.size() &&
          std::all_of(units.begin(), units.end(), [](uint64_t n) { return n != 0; }) &&
          std::all_of(keys.begin(), keys.end(),
                      [](const std::string& k) { return !k.empty() && k.size() <= 1024; });
+}
+
+// Keep the single-device spelling and list multipart devices in part order.
+// Commas separate pools in the owner's log.
+template <typename Parts>
+std::string PeerDevices(const Parts& parts) {
+  std::string devices;
+  for (const auto& part : parts) {
+    if (!devices.empty()) devices += '+';
+    devices += std::to_string(part.device);
+  }
+  return devices;
 }
 
 }  // namespace
@@ -476,6 +506,7 @@ PoolManager::PoolManager(std::shared_ptr<MemoryApi> api, std::function<Clock::ti
       incarnation_(NewIncarnation()),
       now_(std::move(now)),
       epoch_expires_(now_() + kReadEpochDuration) {
+  next_reservation_ = std::hash<std::string>{}(incarnation_);
   // On by default: with ranks copying each other's prefixes, plain LRU evicts
   // a conversation's only up-to-date copy while older duplicates of it stay.
   SetEvictionPolicy(EnvCount("UMBP_L1_KEEP_COPIES", 1));
@@ -483,72 +514,6 @@ PoolManager::PoolManager(std::shared_ptr<MemoryApi> api, std::function<Clock::ti
   MORI_UMBP_INFO("[L1Pool] grants take settled slots first: {}", settled_first_ ? "on" : "off");
   SetPeerSource(EnvCount("UMBP_L1_PEER_SOURCE", 1) != 0);
   watchdog_ = std::thread(&PoolManager::Watchdog, this);
-}
-
-BackingStoreOptions BackingStoreOptionsFromEnv() {
-  BackingStoreOptions options;
-  options.ahead = EnvFraction("UMBP_L1_DRAM_AHEAD", 0.0);
-  options.write_at_eviction = EnvCount("UMBP_L1_DRAM_WRITE_AT_EVICTION", 1) != 0;
-  options.threads = std::max<uint32_t>(1, EnvCount("UMBP_L1_DRAM_THREADS", options.threads));
-  options.release_held = EnvCount("UMBP_L1_STORE_EVICT_HELD", 1) != 0;
-  const char* write = std::getenv("UMBP_L1_DRAM_WRITE");
-  if (write != nullptr && *write != '\0') {
-    const std::string policy(write);
-    if (policy == "publish") {
-      options.write_at_publish = true;
-    } else if (policy != "ahead") {
-      MORI_UMBP_WARN("[L1Pool] UMBP_L1_DRAM_WRITE={} is neither `ahead` nor `publish`: ahead",
-                     policy);
-    }
-  }
-  return options;
-}
-
-void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
-                                  const BackingStoreOptions& options) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  store_ = std::move(store);
-  store_on_ = store_ != nullptr;
-  store_options_ = options;
-  store_options_.threads = std::max<uint32_t>(1, options.threads);
-  if (!store_on_) return;
-  MORI_UMBP_INFO(
-      "[L1Pool] backing store: {}a key's last L1 copy is written {}{}, over {} store calls at "
-      "once",
-      store_options_.write_at_publish
-          ? "every block is written once its publish has landed (UMBP_L1_DRAM_WRITE=publish); "
-            "what that misses, "
-          : "",
-      store_options_.write_at_eviction ? "at its eviction" : "only ahead of its eviction",
-      store_options_.write_at_eviction && store_options_.ahead > 0 ? " and ahead of it" : "",
-      store_options_.threads);
-  MORI_UMBP_INFO(
-      "[L1Pool] backing store eviction: a key the store drops while a pool holds it is written "
-      "again before its last L1 copy goes; keys the pools hold are {} to a store that must evict "
-      "(UMBP_L1_STORE_EVICT_HELD={})",
-      store_options_.release_held ? "named first" : "not named",
-      store_options_.release_held ? 1 : 0);
-  if ((store_options_.ahead > 0 || store_options_.write_at_publish) && !store_worker_.joinable()) {
-    stopping_ = false;
-    store_worker_ = std::thread(&PoolManager::StoreWorker, this);
-  }
-}
-
-void PoolManager::StopStoreWorker() {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    stopping_ = true;
-  }
-  store_wake_.notify_all();
-  if (store_worker_.joinable()) store_worker_.join();
-}
-
-void PoolManager::StopBackingStore() {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    store_on_ = false;
-  }
-  StopStoreWorker();
 }
 
 uint64_t PoolManager::ReadEpochLocked() {
@@ -617,6 +582,143 @@ void PoolManager::RetryReleases() {
     FinishRelease(operation, result);
     lock.lock();
   }
+}
+
+BackingStoreOptions BackingStoreOptionsFromEnv() {
+  BackingStoreOptions options;
+  options.ahead = EnvFraction("UMBP_L1_DRAM_AHEAD", 0.0);
+  options.write_at_eviction = EnvCount("UMBP_L1_DRAM_WRITE_AT_EVICTION", 1) != 0;
+  options.threads = std::max<uint32_t>(1, EnvCount("UMBP_L1_DRAM_THREADS", options.threads));
+  options.release_held = EnvCount("UMBP_L1_STORE_EVICT_HELD", 1) != 0;
+  options.remove_on_load = EnvCount("UMBP_L1_DRAM_LOAD_REMOVE", 0) != 0;
+  options.remove_delay_ms = EnvCount("UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS", options.remove_delay_ms);
+  options.peer_last_copy = EnvCount("UMBP_L1_PEER_LAST_COPY", 0) != 0;
+  // Bounds what a peer that died costs: a value that does not parse is
+  // refused with a warning, not read as a very long time.
+  options.peer_last_copy_ttl_ms =
+      GetEnvUint32("UMBP_L1_PEER_LAST_COPY_TTL_MS", options.peer_last_copy_ttl_ms);
+  const char* write = std::getenv("UMBP_L1_DRAM_WRITE");
+  if (write != nullptr && *write != '\0') {
+    const std::string policy(write);
+    if (policy == "publish") {
+      options.write_at_publish = true;
+    } else if (policy == "adaptive") {
+      options.adaptive = true;
+    } else if (policy != "ahead") {
+      MORI_UMBP_WARN("[L1Pool] unknown UMBP_L1_DRAM_WRITE={}: using ahead", policy);
+    }
+  }
+  return options;
+}
+
+void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
+                                  const BackingStoreOptions& options) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  store_ = std::move(store);
+  store_on_ = store_ != nullptr;
+  store_options_ = options;
+  store_pressure_ = false;
+  store_options_.threads = std::max<uint32_t>(1, options.threads);
+  if (!store_on_) return;
+  stopping_ = false;
+  const char* initial_policy = "";
+  if (store_options_.adaptive) {
+    initial_policy =
+        "publish and retain loaded copies until pressure (UMBP_L1_DRAM_WRITE=adaptive); ";
+  } else if (store_options_.write_at_publish) {
+    initial_policy =
+        "every block is written once its publish has landed (UMBP_L1_DRAM_WRITE=publish); "
+        "what that misses, ";
+  }
+  MORI_UMBP_INFO(
+      "[L1Pool] backing store: {}a key's last L1 copy is written {}{}, over {} store calls at "
+      "once",
+      initial_policy,
+      store_options_.write_at_eviction ? "at its eviction" : "only ahead of its eviction",
+      store_options_.write_at_eviction && store_options_.ahead > 0 ? " and ahead of it" : "",
+      store_options_.threads);
+  MORI_UMBP_INFO(
+      "[L1Pool] backing store eviction: a key the store drops while a pool holds it is written "
+      "again before its last L1 copy goes; keys the pools hold are {} to a store that must evict "
+      "(UMBP_L1_STORE_EVICT_HELD={})",
+      store_options_.release_held ? "named first" : "not named",
+      store_options_.release_held ? 1 : 0);
+  if (store_options_.peer_last_copy && !store_options_.store_shared) {
+    MORI_UMBP_WARN(
+        "[L1Pool] peer last copy is switched off: this server's store is not one its peers "
+        "write to (no master), so a block left to a peer could not be read back from here");
+    store_options_.peer_last_copy = false;
+  }
+  if (store_options_.peer_last_copy) {
+    MORI_UMBP_INFO(
+        "[L1Pool] peer last copy: a last copy a peer said it holds less than {} ms ago is neither "
+        "written ahead nor written at its eviction (UMBP_L1_PEER_LAST_COPY=1); the peer has to "
+        "write it when its own copy goes",
+        store_options_.peer_last_copy_ttl_ms);
+    if (store_options_.ahead <= 0 || !PeerLastCopyLocked()) {
+      MORI_UMBP_WARN(
+          "[L1Pool] peer last copy changes nothing here: the peers are asked by the writer ahead "
+          "(UMBP_L1_DRAM_AHEAD={}), and only peers that are fetch sources (peers={}, "
+          "UMBP_L1_PEER_SOURCE={})",
+          store_options_.ahead, peers_.size(), peer_source_ ? 1 : 0);
+    }
+  }
+  if ((store_options_.ahead > 0 || WriteAtPublishLocked()) && !store_worker_.joinable()) {
+    stopping_ = false;
+    store_worker_ = std::thread(&PoolManager::StoreWorker, this);
+  }
+  if (store_options_.remove_on_load && !store_options_.write_at_eviction) {
+    MORI_UMBP_WARN(
+        "[L1Pool] load and remove is off: with UMBP_L1_DRAM_WRITE_AT_EVICTION=0 a block the store "
+        "gave up would not be written again");
+    store_options_.remove_on_load = false;
+  }
+  if (store_options_.adaptive && store_options_.ahead <= 0 && !store_options_.write_at_eviction) {
+    MORI_UMBP_WARN(
+        "[L1Pool] UMBP_L1_DRAM_WRITE=adaptive with UMBP_L1_DRAM_AHEAD=0 and "
+        "UMBP_L1_DRAM_WRITE_AT_EVICTION=0: once the store asks for space no block is written any "
+        "more, and a last L1 copy evicted after that is lost");
+  }
+  if (store_options_.remove_on_load) {
+    MORI_UMBP_INFO(
+        "[L1Pool] load and remove{}: the store gives up a block {} ms after a pool has loaded it "
+        "(UMBP_L1_DRAM_LOAD_REMOVE=1); the block is written again when its last L1 copy goes",
+        store_options_.adaptive ? " after pressure" : "", store_options_.remove_delay_ms);
+    if (!remove_worker_.joinable()) {
+      stopping_ = false;
+      remove_worker_ = std::thread(&PoolManager::RemoveWorker, this);
+    }
+  }
+}
+
+void PoolManager::StopStoreWorker() {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stopping_ = true;
+  }
+  store_wake_.notify_all();
+  remove_wake_.notify_all();
+  reservation_wake_.notify_all();
+  if (store_worker_.joinable()) store_worker_.join();
+  if (reservation_worker_.joinable()) reservation_worker_.join();
+  if (remove_worker_.joinable()) {
+    if (std::this_thread::get_id() == remove_worker_.get_id()) {
+      // Destroyed from inside the remover's own store call: it cannot join
+      // itself. It sees this once the call returns, and leaves.
+      remove_alive_->store(false);
+      remove_worker_.detach();
+    } else {
+      remove_worker_.join();
+    }
+  }
+}
+
+void PoolManager::StopBackingStore() {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    store_on_ = false;
+  }
+  StopStoreWorker();
 }
 
 void PoolManager::SetEvictionPolicy(uint32_t keep_copies) {
@@ -768,6 +870,8 @@ PoolManager::~PoolManager() {
   if (watchdog_.joinable()) watchdog_.join();
   {
     std::unique_lock<std::mutex> lock(releases_mutex_);
+    // Give confirmed-drained releases a bounded final retry opportunity. Unknown
+    // copies are never made ready and remain pinned on their owners.
     releases_changed_.wait_for(lock, std::chrono::seconds(2),
                                [&] { return pending_releases_.empty(); });
     stop_releases_ = true;
@@ -779,32 +883,40 @@ PoolManager::~PoolManager() {
         "[L1Peer] shutdown with {} unconfirmed reads; owners retain pins until coordinated drain",
         pending_releases_.size());
   }
-  bool retained = false;
   std::vector<Part> parts;
+  bool retained = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    retained = !retained_parts_.empty();
     for (auto& entry : pools_) {
       Pool& pool = *entry.second;
       if (pool.busy != 0 || pool.quarantined) {
         retained = true;
-        continue;  // Completion is unconfirmed: retain every part of this pool.
+        continue;
       }
       for (Part& part : pool.parts) parts.push_back(std::move(part));
     }
     pools_.clear();
   }
-  for (const Part& part : parts) {
-    try {
-      ReleasePart(part);
-    } catch (...) {
+  for (Part& part : parts) {
+    const Status status = ReleasePart(part);
+    if (!status.ok) {
       retained = true;
-      MORI_UMBP_WARN("[L1Pool] shutdown retaining memory after unmap failure");
+      MORI_UMBP_WARN("[L1Pool] shutdown retaining mapping: {}", status.error);
     }
   }
   if (retained) {
-    // Keep backend mappings alive until coordinated peer/process teardown.
     (void)new std::shared_ptr<MemoryApi>(api_);
+    (void)new std::shared_ptr<BackingStore>(store_);
   }
+}
+
+bool PoolManager::HasPendingCopies() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!retained_parts_.empty()) return true;
+  return std::any_of(pools_.begin(), pools_.end(), [](const auto& entry) {
+    return entry.second->busy != 0 || entry.second->quarantined;
+  });
 }
 
 // ----------------------------- backing store ------------------------------ //
@@ -823,7 +935,38 @@ bool PoolManager::LastCopyLocked(const Slot& slot) const {
   return slot.content != nullptr && (!peer_source_ || slot.content->second.size() <= 1);
 }
 
+bool PoolManager::PeerHeldLocked(const Slot& slot) const {
+  return store_options_.peer_last_copy && slot.peer_held &&
+         now_() - slot.peer_held_at <
+             std::chrono::milliseconds(store_options_.peer_last_copy_ttl_ms);
+}
+
+bool PoolManager::WithdrawPeerAnswerLocked(const Holders& holders, Clock::time_point at) {
+  bool had = false;
+  for (const Holder& holder : holders) {
+    Slot& slot = holder.pool->slots[holder.slot];
+    had = had || slot.peer_held;
+    slot.peer_held = false;
+    slot.peer_withdrawn_at = at;
+  }
+  return had;
+}
+
+bool PoolManager::WithdrawPeerAnswerLocked(const Holders& holders) {
+  return store_options_.peer_last_copy && WithdrawPeerAnswerLocked(holders, now_());
+}
+
+bool PoolManager::WithdrawPeerAnswersLocked(Group* group) {
+  if (!store_options_.peer_last_copy) return false;
+  bool had = false;
+  const auto at = now_();
+  for (const auto& entry : group->content) had = WithdrawPeerAnswerLocked(entry.second, at) || had;
+  return had;
+}
+
 bool PoolManager::NeedsWriteBackLocked(const Pool* pool, const Slot& slot) const {
+  // `Holds` promises a peer what this and the eviction in `TakeFreeLocked`
+  // write (`WritesLastCopyLocked`): keep the three in step.
   // A write in flight counts as done: the slot it reads is pinned, so this is
   // another holder's copy of a key about to be in the store.
   return BackedLocked(pool) && LastCopyLocked(slot) && !slot.content->second.stored &&
@@ -832,12 +975,12 @@ bool PoolManager::NeedsWriteBackLocked(const Pool* pool, const Slot& slot) const
 
 void PoolManager::AppendFragments(const Pool& pool, uint32_t slot,
                                   std::vector<BackingStore::Fragment>* out) {
-  for (const Part& part : pool.parts) {
-    for (const Region& region : part.layout.regions) {
-      out->push_back(BackingStore::Fragment{
-          static_cast<char*>(part.base) + region.offset + uint64_t{slot} * region.unit_bytes,
-          region.unit_bytes});
-    }
+  for (const auto& [p, r] : pool.region_order) {
+    const Part& part = pool.parts[p];
+    const Region& region = part.layout.regions[r];
+    out->push_back(BackingStore::Fragment{
+        static_cast<char*>(part.base) + region.offset + uint64_t{slot} * region.unit_bytes,
+        region.unit_bytes});
   }
 }
 
@@ -847,10 +990,18 @@ std::vector<bool> PoolManager::StoreBlocks(const StoreCall& call,
                                            std::vector<BackingStore::Block> blocks, bool write) {
   const size_t count = blocks.size();
   const auto one_call = [&](const std::vector<BackingStore::Block>& part) {
-    std::vector<bool> done =
-        write ? call.store->Write(call.space, part) : call.store->Read(call.space, part);
-    done.resize(part.size(), false);
-    return done;
+    try {
+      std::vector<bool> done =
+          write ? call.store->Write(call.space, part) : call.store->Read(call.space, part);
+      done.resize(part.size(), false);
+      return done;
+    } catch (const BackingStoreCompletionUnknown&) {
+      throw;
+    } catch (const std::exception& error) {
+      throw BackingStoreCompletionUnknown(error.what());
+    } catch (...) {
+      throw BackingStoreCompletionUnknown("store threw without a completion proof");
+    }
   };
   const size_t calls = std::min<size_t>(call.threads, std::max<size_t>(1, count / kStoreCallSlots));
   if (calls <= 1) return one_call(blocks);
@@ -862,12 +1013,20 @@ std::vector<bool> PoolManager::StoreBlocks(const StoreCall& call,
                     std::make_move_iterator(blocks.begin() + first[c + 1]));
   }
   std::vector<std::vector<bool>> done(calls);
+  std::vector<std::exception_ptr> errors(calls);
+  const auto run = [&](size_t c) {
+    try {
+      done[c] = one_call(parts[c]);
+    } catch (...) {
+      errors[c] = std::current_exception();
+    }
+  };
   std::vector<std::thread> workers;
-  for (size_t c = 1; c < calls; ++c) {
-    workers.emplace_back([&, c] { done[c] = one_call(parts[c]); });
-  }
-  done[0] = one_call(parts[0]);
+  for (size_t c = 1; c < calls; ++c) workers.emplace_back(run, c);
+  run(0);
   for (std::thread& worker : workers) worker.join();
+  for (const auto& error : errors)
+    if (error) std::rethrow_exception(error);
   std::vector<bool> all;
   all.reserve(count);
   for (const std::vector<bool>& part : done) all.insert(all.end(), part.begin(), part.end());
@@ -925,7 +1084,9 @@ std::vector<bool> PoolManager::WriteBack(Pool* pool, const std::vector<StoreSlot
     for (size_t i = 0; i < slots.size(); ++i) {
       const auto entry = content.find(slots[i].key);
       if (entry == content.end()) continue;
-      entry->second.writing = false;
+      // Only write-ahead sets writing. A new copy of an evicted key may
+      // already have an independent write-ahead in progress.
+      if (ahead) entry->second.writing = false;
       const bool kept = i >= dropped.size() || !dropped[i];
       if (stored[i] && current && kept) MarkStoredLocked(&entry->second);
     }
@@ -934,17 +1095,28 @@ std::vector<bool> PoolManager::WriteBack(Pool* pool, const std::vector<StoreSlot
     MORI_UMBP_WARN("[L1Pool] the backing store took {} of {} evicted slots of pool={}: {} lost",
                    written, slots.size(), pool->id, pool->lost_slots);
   }
-  if ((before + written) / kStoreLogEvery != before / kStoreLogEvery) {
-    MORI_UMBP_INFO(
-        "[L1Pool] backing store pool={} published={} offered={} written_at_eviction={} "
-        "written_ahead={} unstored={} loaded={} lost={} micros={} named_to_store={} "
-        "store_dropped_held={} store_dropped_keys={}",
-        pool->id, pool->published_slots, pool->offered_slots, pool->written_back_slots,
-        pool->written_ahead_slots, pool->unstored, pool->loaded_slots, pool->lost_slots,
-        pool->tier_micros, pool->store_released_slots, pool->store_dropped_held_slots,
-        pool->content_group == nullptr ? 0 : pool->content_group->store_dropped_keys);
-  }
+  if ((before + written) / kStoreLogEvery != before / kStoreLogEvery) LogStoreLocked(pool);
   return stored;
+}
+
+void PoolManager::LogStoreLocked(const Pool* pool) const {
+  // Peer last copy adds its counters at the end; without it the line is what
+  // it always was.
+  std::string peer;
+  if (store_options_.peer_last_copy) {
+    peer = " peer_held_ahead=" + std::to_string(pool->peer_held_ahead_slots) +
+           " peer_held_evictions=" + std::to_string(pool->peer_held_evictions) +
+           " peer_holds_calls=" + std::to_string(pool->peer_holds_calls) +
+           " peer_holds_keys=" + std::to_string(pool->peer_holds_keys);
+  }
+  MORI_UMBP_INFO(
+      "[L1Pool] backing store pool={} published={} offered={} written_at_eviction={} "
+      "written_ahead={} unstored={} loaded={} lost={} micros={} named_to_store={} "
+      "store_dropped_held={} store_dropped_keys={}{}",
+      pool->id, pool->published_slots, pool->offered_slots, pool->written_back_slots,
+      pool->written_ahead_slots, pool->unstored, pool->loaded_slots, pool->lost_slots,
+      pool->tier_micros, pool->store_released_slots, pool->store_dropped_held_slots,
+      pool->content_group == nullptr ? 0 : pool->content_group->store_dropped_keys, peer);
 }
 
 void PoolManager::HolderGainedLocked(Pool* pool, const Holders& holders) {
@@ -1069,6 +1241,17 @@ std::vector<std::string> PoolManager::StoreSpaces() const {
   return spaces;
 }
 
+void PoolManager::NoteStorePressureLocked() {
+  if (!store_on_ || !store_options_.adaptive || store_pressure_) return;
+  // Change only future offers and loads. The workers drain previously queued
+  // work normally, including any store calls that already hold pins.
+  store_pressure_ = true;
+  MORI_UMBP_INFO(
+      "[L1Pool] adaptive: store requested space, switching to ahead "
+      "(remove_on_load={})",
+      store_options_.remove_on_load);
+}
+
 void PoolManager::StoreWillDrop(const std::string& space, const std::vector<std::string>& keys) {
   std::lock_guard<std::mutex> lock(mutex_);
   // A write or a load of one of these keys in flight has an answer from
@@ -1076,6 +1259,9 @@ void PoolManager::StoreWillDrop(const std::string& space, const std::vector<std:
   for (const std::string& key : keys) NoteStoreDropLocked(space, &key);
   Group* group = GroupOfSpaceLocked(space);
   if (group == nullptr) return;
+  if (!keys.empty()) NoteStorePressureLocked();
+  const bool peer_last_copy = store_options_.peer_last_copy;
+  const auto at = peer_last_copy ? now_() : Clock::time_point{};
   for (const std::string& key : keys) {
     const auto entry = group->content.find(key);
     if (entry == group->content.end()) continue;
@@ -1085,6 +1271,10 @@ void PoolManager::StoreWillDrop(const std::string& space, const std::vector<std:
     // each has said what became of it.
     if (holders.dropping == 0) holders.drop_gone = false;
     if (holders.dropping != UINT8_MAX) ++holders.dropping;
+    // Peer last copy: a peer may have had its write of this key answered
+    // with the copy that is going. What it said before does not stand. The
+    // writer is woken by StoreDropped: until then the key is not offered.
+    if (peer_last_copy) WithdrawPeerAnswerLocked(holders, at);
   }
 }
 
@@ -1098,6 +1288,8 @@ void PoolManager::StoreDropped(const std::string& space, const std::vector<std::
     }
     Group* group = GroupOfSpaceLocked(space);
     if (group == nullptr) return;
+    const bool peer_last_copy = store_options_.peer_last_copy;
+    const auto at = peer_last_copy ? now_() : Clock::time_point{};
     const uint64_t before = group->store_dropped_keys;
     for (size_t i = 0; i < keys.size(); ++i) {
       const bool dropped = i >= gone.size() || gone[i];
@@ -1119,6 +1311,8 @@ void PoolManager::StoreDropped(const std::string& space, const std::vector<std::
       holders.drop_gone = holders.dropping != 0;
       ClearStoredLocked(&holders);
       unstored = true;
+      // Peer last copy: as in StoreWillDrop, for an answer given since.
+      if (peer_last_copy) WithdrawPeerAnswerLocked(holders, at);
       // Held in L1: nothing is lost with it. Counted once, for the pool whose
       // copy is the newest.
       if (!holders.empty()) {
@@ -1142,7 +1336,15 @@ void PoolManager::StoreCleared() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     NoteStoreDropLocked(std::string(), nullptr);
-    for (auto& entry : groups_) ForgetStoredLocked(&entry.second);
+    if (store_options_.adaptive) {
+      store_pressure_ = false;
+      pending_removes_.clear();
+    }
+    for (auto& entry : groups_) {
+      ForgetStoredLocked(&entry.second);
+      // Peer last copy: whatever a peer wrote for a key it held is gone too.
+      WithdrawPeerAnswersLocked(&entry.second);
+    }
   }
   MORI_UMBP_INFO("[L1Pool] the backing store was cleared: nothing the pools hold counts as stored");
   store_wake_.notify_one();
@@ -1265,13 +1467,7 @@ size_t PoolManager::ReleaseSliceLocked(Pool* pool, size_t want,
   return walked;
 }
 
-// Which of the store's keys it may drop for nothing: those a pool holds, the
-// most recently used first -- they stay in L1 the longest, so their copy in
-// the store is the one least likely to be asked for. Naming changes nothing:
-// a key counts as stored until the store reports that it drops it, and then
-// it is written again when its last L1 copy cools into the share the writer
-// ahead keeps written, as content never written is.
-//
+// Prefer recently used keys because their L1 copies are likely to survive longest.
 // The pools take turns, a slice each, with the lock given up after every
 // slice and left alone for several times as long as the slice took: every
 // call of every engine needs it. One call looks at no more than
@@ -1282,6 +1478,7 @@ std::vector<PoolManager::StoreKeys> PoolManager::ReleaseToStore(uint64_t bytes, 
   std::vector<StoreKeys> out;
   std::unique_lock<std::mutex> lock(mutex_);
   if (!store_on_ || !store_options_.release_held || bytes == 0 || max_keys == 0) return out;
+  NoteStorePressureLocked();
   uint64_t wanted_bytes = bytes;
   size_t wanted_keys = max_keys;
   struct Source {
@@ -1373,7 +1570,17 @@ int PoolManager::WritePinnedLocked(std::unique_lock<std::mutex>& lock, Pool* poo
   ++pool->busy;
   const StoreCall call = StoreCallLocked(pool);
   lock.unlock();
-  const std::vector<bool> stored = WriteBack(pool, slots, call, /*ahead=*/true);
+  std::vector<bool> stored;
+  try {
+    stored = WriteBack(pool, slots, call, /*ahead=*/true);
+  } catch (const BackingStoreCompletionUnknown& error) {
+    lock.lock();
+    pool->quarantined = true;
+    idle_.notify_all();
+    MORI_UMBP_ERROR("[L1Pool] writeback completion unknown pool={}: {}; retain source pins",
+                    pool->id, error.what());
+    return 0;
+  }
   lock.lock();
   for (const StoreSlot& slot : slots) --pool->slots[slot.slot].pins;
   --pool->busy;
@@ -1389,7 +1596,7 @@ int PoolManager::WritePinnedLocked(std::unique_lock<std::mutex>& lock, Pool* poo
 PoolManager::WriterRound PoolManager::WriteFresh() {
   WriterRound round;
   std::unique_lock<std::mutex> lock(mutex_);
-  if (!store_on_ || !store_options_.write_at_publish) return round;
+  if (!store_on_ || (!store_options_.write_at_publish && !store_options_.adaptive)) return round;
   const auto worth_writing = [](const Pool& pool, uint32_t slot) {
     if (slot >= pool.slots.size()) return false;
     const Slot& s = pool.slots[slot];
@@ -1441,18 +1648,8 @@ PoolManager::WriterRound PoolManager::WriteFresh() {
   return round;
 }
 
-// The slots an eviction takes next are a pool's coldest last copies: write the
-// content of up to `ahead` of its slots to the store before they are asked
-// for, so the Allocate that evicts them has nothing to write.
-//
-// A slice of one pool at a time. Nearly every slot the walk passes has been
-// written already, a pool has hundreds of thousands of them, and the walk is
-// made under the lock every call of every engine takes: a pool walked whole
-// for every batch holds that lock most of the time and finds a hundred slots
-// a pass (two pools of 400k slots: 17k slots a second, and a Commit waiting
-// 17 ms for the lock). So a walk gives the lock up after `kAheadSlice` slots,
-// comes back to where it was, and after a slice that found nothing stays
-// away for several times as long as the slice took.
+// Write the coldest last copies ahead of eviction. Resume after each bounded slice so scanning
+// already-written slots cannot monopolize the mutex needed by Commit. Back off after empty slices.
 PoolManager::WriterRound PoolManager::WriteAhead() {
   WriterRound round;
   std::unique_lock<std::mutex> lock(mutex_);
@@ -1462,6 +1659,12 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
     round.sweep_done = false;
     return round;
   }
+  // Peer last copy: a slot a peer was found to hold is passed over until that
+  // answer is half as old as an eviction would still believe, then asked
+  // about again, so the answer an eviction finds is rarely too old.
+  const bool ask_peers = PeerLastCopyLocked();
+  const auto peer_now = ask_peers ? now_() : Clock::time_point{};
+  const auto peer_fresh = std::chrono::milliseconds(store_options_.peer_last_copy_ttl_ms) / 2;
   for (Pool* pool : PoolsAfter(pools_, ahead_last_serial_)) {
     if (!pool->bound || !BackedLocked(pool)) continue;
     Pool::AheadPass& pass = pool->ahead;
@@ -1509,12 +1712,19 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
         break;
       }
       --pass.budget;
-      if (s.pins != 0 || !Readable(*pool, s) || !OfferableLocked(s.content->second)) continue;
+      if (s.pins != 0 || s.writers != 0 || !Readable(*pool, s) ||
+          !OfferableLocked(s.content->second))
+        continue;
+      if (ask_peers && s.peer_held && peer_now - s.peer_held_at < peer_fresh) continue;
       slots.push_back(StoreSlot{slot, s.content->first});
     }
     const auto walked_for = std::chrono::steady_clock::now() - started;
-    round.scan_micros = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(walked_for).count());
+    if (ask_peers && !slots.empty()) {
+      // What a peer holds is the peer's to write. The lock is given up for
+      // the calls: what comes back is what may still be written.
+      AskPeersLocked(lock, pool, &slots);
+      if (!store_on_ || !BackedLocked(pool)) return round;
+    }
     if (!slots.empty()) {
       round.written = WritePinnedLocked(lock, pool, slots);
     } else {
@@ -1525,6 +1735,252 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
   // Every pool has been walked to its end: the next call starts over.
   ++ahead_sweep_;
   return round;
+}
+
+// Peer last copy. The peers are asked without the lock and with nothing
+// pinned: only `busy` keeps the pool from being destroyed meanwhile. So a slot
+// may have been evicted, republished or taken by its owner by the time the
+// answers are in. Each answer is for the key it was asked for: it is kept only
+// by a slot that still holds that key, and a slot is written only if it still
+// passes what the walk checked before it was asked about.
+void PoolManager::AskPeersLocked(std::unique_lock<std::mutex>& lock, Pool* pool,
+                                 std::vector<StoreSlot>* slots) {
+  // Snapshot configuration under the same lock as ConfigurePeers.
+  const auto peers = peers_;
+  const std::string group = pool->group;
+  const std::string layout = pool->peer_layout;
+  const std::vector<uint64_t> units = Units(*pool);
+  // The key space this server reads the store in: a peer in another one
+  // writes where a fetch here does not look.
+  const Group* asked_group = pool->content_group;
+  const uint64_t generation = asked_group == nullptr ? 0 : asked_group->generation;
+  // A Clear gave this group a key space of its own (a time stamp no other
+  // server has): no peer can answer for it, so none is asked and every last
+  // copy is written here, until this server restarts.
+  if (generation != 0) return;
+  // An answer is as old as its question: stamped with the time before it.
+  const auto asked_at = now_();
+  peer_holds_retry_.resize(peers.size());
+  std::vector<bool> ask(peers.size(), false);
+  for (size_t p = 0; p < peers.size(); ++p) ask[p] = asked_at >= peer_holds_retry_[p];
+  const size_t window = units.empty() ? 0 : std::min(kPeerKeys, kPeerRegionBudget / units.size());
+  if (window == 0 || std::find(ask.begin(), ask.end(), true) == ask.end()) return;
+  ++pool->busy;  // Open, a re-bind and Detach wait for the calls
+  lock.unlock();
+  std::vector<bool> held(slots->size(), false);
+  std::vector<std::string> failed(peers.size());
+  uint64_t calls = 0;
+  uint64_t asked = 0;
+  for (size_t p = 0; p < peers.size(); ++p) {
+    if (!ask[p]) continue;
+    for (size_t first = 0; first < slots->size() && failed[p].empty(); first += window) {
+      // Only what no peer asked before this one holds.
+      std::vector<std::string> keys;
+      std::vector<size_t> index;
+      for (size_t i = first; i < std::min(first + window, slots->size()); ++i) {
+        if (held[i]) continue;
+        keys.push_back((*slots)[i].key);
+        index.push_back(i);
+      }
+      if (keys.empty() || !ValidPeerShape(keys, units)) continue;
+      PeerHoldsResult answer;
+      try {
+        answer = peers[p]->Holds(group, keys, units, layout, generation);
+      } catch (const std::exception& error) {
+        answer.status = Status::Error(error.what());
+      } catch (...) {
+        answer.status = Status::Error("Holds threw");
+      }
+      ++calls;
+      asked += keys.size();
+      // A peer that does not know the call, cannot be reached, or answers for
+      // another number of keys holds nothing as far as this server can tell.
+      if (answer.status.ok && answer.held.size() != keys.size())
+        answer.status = Status::Error("answer for another number of keys");
+      if (!answer.status.ok) {
+        failed[p] = answer.status.error.empty() ? "failed" : answer.status.error;
+        break;
+      }
+      for (size_t i = 0; i < index.size(); ++i) {
+        if (answer.held[i]) held[index[i]] = true;
+      }
+    }
+  }
+  lock.lock();
+  --pool->busy;
+  idle_.notify_all();
+  for (size_t p = 0; p < peers.size(); ++p) {
+    if (failed[p].empty()) continue;
+    if (p < peer_holds_retry_.size()) peer_holds_retry_[p] = now_() + kPeerHoldsRetry;
+    MORI_UMBP_WARN(
+        "[L1Pool] peer last copy: peer {} did not answer Holds ({}); it counts as holding "
+        "nothing, and is asked again in {} s",
+        p, failed[p], std::chrono::seconds(kPeerHoldsRetry).count());
+  }
+  pool->peer_holds_calls += calls;
+  pool->peer_holds_keys += asked;
+  // A Clear meanwhile: the answers were for a key space this group has left.
+  if (pool->content_group != asked_group ||
+      (asked_group != nullptr && asked_group->generation != generation)) {
+    std::fill(held.begin(), held.end(), false);
+  }
+  const uint64_t before = pool->peer_held_ahead_slots;
+  std::vector<StoreSlot> write;
+  for (size_t i = 0; i < slots->size(); ++i) {
+    StoreSlot& candidate = (*slots)[i];
+    if (candidate.slot >= pool->slots.size()) continue;
+    Slot& s = pool->slots[candidate.slot];
+    // Another key by now, or none: the answer was not about this content.
+    if (s.content == nullptr || s.content->first != candidate.key) continue;
+    // The store gave the key up, or the group changed key space, after the
+    // peer was asked (`WithdrawPeerAnswerLocked`): the answer may rest on a
+    // write the store answered with that copy. Neither believed nor written
+    // now; asked about again.
+    if (held[i] && s.peer_withdrawn_at >= asked_at) continue;
+    if (held[i]) {
+      if (!s.peer_held) ++pool->peer_held_ahead_slots;
+      s.peer_held = true;
+      s.peer_held_at = asked_at;
+      continue;
+    }
+    s.peer_held = false;
+    if (s.state != SlotState::kCached || !LastCopyLocked(s) || s.pins != 0 || s.writers != 0 ||
+        !Readable(*pool, s) || !OfferableLocked(s.content->second))
+      continue;
+    write.push_back(std::move(candidate));
+  }
+  slots->swap(write);
+  if (pool->peer_held_ahead_slots / kStoreLogEvery != before / kStoreLogEvery) LogStoreLocked(pool);
+}
+
+// Load and remove. A key a pool loaded from the store is given up there once
+// the store's lease on it is over, while a pool still holds it and counts it
+// as stored: the holder's slot is pinned across the call, so the copy the
+// store frees is never the last one. A freed key is no longer marked stored
+// and is written again before its last L1 copy goes, as content never written
+// is; a key the store keeps (a reader leases it, or it is on a node that does
+// not answer) stays marked stored, which is what it was before this.
+void PoolManager::RemoveWorker() {
+  const std::shared_ptr<std::atomic<bool>> alive = remove_alive_;
+  std::unique_lock<std::mutex> lock(mutex_);
+  while (!stopping_) {
+    if (pending_removes_.empty()) {
+      remove_wake_.wait_for(lock, std::chrono::seconds(1));
+      continue;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    // A store clear can release the queue while the wait drops the lock.
+    const auto ready = pending_removes_.front().ready;
+    if (ready > now) {
+      remove_wake_.wait_until(lock, ready);
+      continue;
+    }
+    if (!store_on_ || store_ == nullptr) {
+      pending_removes_.clear();
+      continue;
+    }
+    const std::string space = pending_removes_.front().space;
+    std::vector<PendingRemove> batch;
+    while (!pending_removes_.empty() && batch.size() < kRemoveBatch &&
+           pending_removes_.front().ready <= now && pending_removes_.front().space == space) {
+      batch.push_back(std::move(pending_removes_.front()));
+      pending_removes_.pop_front();
+    }
+    struct Pinned {
+      Pool* pool;
+      uint32_t slot;
+      uint8_t tries;
+    };
+    std::vector<std::string> keys;
+    std::vector<Pinned> pinned;
+    Group* group = GroupOfSpaceLocked(space);
+    for (PendingRemove& item : batch) {
+      if (group == nullptr) {
+        ++removes_skipped_;
+        continue;
+      }
+      const auto entry = group->content.find(item.key);
+      // No pool holds it: not published yet (an engine publishes what it
+      // loaded a moment later), or evicted already -- then the store's copy
+      // is the only one. Tried again, and left alone if still not held.
+      if (entry == group->content.end() || entry->second.empty()) {
+        if (item.tries + 1 < kRemoveTries) {
+          pending_removes_.push_back(PendingRemove{space, std::move(item.key), now + kRemoveRetry,
+                                                   static_cast<uint8_t>(item.tries + 1)});
+        } else {
+          ++removes_skipped_;
+        }
+        continue;
+      }
+      // Being written or dropped right now: left to that.
+      if (entry->second.writing || entry->second.dropping != 0) {
+        ++removes_skipped_;
+        continue;
+      }
+      const Holder& holder = entry->second[entry->second.size() - 1];
+      ++holder.pool->slots[holder.slot].pins;
+      ++holder.pool->busy;
+      pinned.push_back(Pinned{holder.pool, holder.slot, item.tries});
+      keys.push_back(std::move(item.key));
+    }
+    if (keys.empty()) continue;
+    const std::shared_ptr<BackingStore> store = store_;
+    lock.unlock();
+    std::vector<bool> removed;
+    try {
+      removed = store->Remove(space, keys);
+    } catch (const std::exception& error) {
+      MORI_UMBP_WARN("[L1Pool] load and remove: the store call failed: {}", error.what());
+    }
+    if (!alive->load()) {
+      lock.release();  // the manager, and this mutex, are gone
+      return;
+    }
+    lock.lock();
+    const uint64_t before = removes_done_;
+    bool unstored = false;
+    group = GroupOfSpaceLocked(space);
+    const auto retry_at = std::chrono::steady_clock::now() + kRemoveRetry;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      --pinned[i].pool->slots[pinned[i].slot].pins;
+      --pinned[i].pool->busy;
+      if (i < removed.size() && removed[i]) {
+        ++removes_done_;
+        NoteStoreDropLocked(space, &keys[i]);
+        if (group != nullptr) {
+          const auto entry = group->content.find(keys[i]);
+          if (entry != group->content.end() && entry->second.stored) {
+            ClearStoredLocked(&entry->second);
+            unstored = true;
+          }
+          // Peer last copy: a peer may have had its write of this key answered
+          // with the copy the store has just freed, and dropped its own. What
+          // it said before does not stand: the slots are asked about again.
+          // Only a slot that had an answer has the writer woken for it.
+          if (entry != group->content.end() && WithdrawPeerAnswerLocked(entry->second)) {
+            unstored = true;
+          }
+        }
+      } else if (RemoveOnLoadLocked() && pinned[i].tries + 1 < kRemoveTries) {
+        pending_removes_.push_back(PendingRemove{space, std::move(keys[i]), retry_at,
+                                                 static_cast<uint8_t>(pinned[i].tries + 1)});
+      } else {
+        ++removes_kept_;
+      }
+    }
+    idle_.notify_all();
+    if (unstored) store_wake_.notify_one();
+    if (removes_done_ / kRemoveLogEvery != before / kRemoveLogEvery) {
+      MORI_UMBP_INFO(
+          "[L1Pool] load and remove: the store gave up {} loaded keys, kept {}, {} were no longer "
+          "held or were in flight; {} waiting",
+          removes_done_, removes_kept_, removes_skipped_, pending_removes_.size());
+    }
+  }
+  MORI_UMBP_INFO(
+      "[L1Pool] load and remove, at stop: the store gave up {} loaded keys, kept {}, {} were no "
+      "longer held or were in flight; {} waiting",
+      removes_done_, removes_kept_, removes_skipped_, pending_removes_.size());
 }
 
 void PoolManager::StoreWorker() {
@@ -1691,26 +2147,39 @@ StallDiagnostics PoolManager::Diagnostics() const {
   return diagnostics_;
 }
 
-void PoolManager::ReleasePart(const Part& part) {
-  if (!part.attached) return;
-  if (part.registered) {
-    std::shared_ptr<BackingStore> store;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      store = store_;
+Status PoolManager::ReleasePart(Part& part) {
+  if (!part.attached) return {};
+  try {
+    if (part.registered) {
+      std::shared_ptr<BackingStore> store;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        store = store_;
+      }
+      if (store != nullptr) store->RemoveMemory(part.base);
+      part.registered = false;
     }
-    if (store != nullptr) store->RemoveMemory(part.base);
-  }
-  if (part.external) {
-    api_->Unimport(part.device, part.mapped);
-  } else {
-    api_->Free(part.device, part.base, part.bytes);
+    if (part.external) {
+      Status status = TryUnimport(*api_, part.device, part.mapped);
+      if (!status.ok) return status;
+    } else {
+      api_->Free(part.device, part.base, part.bytes);
+    }
+    // Stats reads attached under mutex_ while the other parts are unmapping.
+    std::lock_guard<std::mutex> lock(mutex_);
+    part.attached = false;
+    return {};
+  } catch (const std::exception& error) {
+    return Status::Error(error.what());
+  } catch (...) {
+    return Status::Error("part cleanup completion unknown");
   }
 }
 
 // Pools of one group declare the same slot sizes part by part (`BindLayout`),
 // so two of them differ in shape only by how many parts they have.
 bool PoolManager::SameShape(const Pool& src, const Pool& dst) {
+  if (!src.schema.empty() || !dst.schema.empty()) return src.schema == dst.schema;
   return src.parts.size() == dst.parts.size();
 }
 
@@ -1736,6 +2205,7 @@ void PoolManager::UnindexLocked(Pool* pool, uint32_t slot) {
     content.erase(content.find(s.content->first));
   }
   s.content = nullptr;
+  s.peer_held = false;
 }
 
 void PoolManager::ResetSlotsLocked(Pool* pool) {
@@ -1789,10 +2259,7 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
     pool->vacant.erase(it);
     return true;
   }
-  // A slot its owner released a moment ago is the last one to hand out: what
-  // is put there from outside -- a fetch into it -- has to wait for the
-  // owner's device, a forward or two, and holds up everything fetched with
-  // it. It is settled, and first in line, by the time of the next grants.
+  // Use unsettled vacancies last because fetching into one can delay the entire batch.
   const auto take_unsettled = [&]() {
     if (settled_only) return false;
     for (auto it = pool->unsettled.begin(); it != pool->unsettled.end(); ++it) {
@@ -1812,13 +2279,8 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
   const auto copies = [&](const Slot& s) -> size_t {
     return s.content == nullptr ? 0 : s.content->second.size();
   };
-  // The coldest slot that may be taken. With `keep_copies_` it is the coldest
-  // spare copy: a slot whose key `keep_copies_` pools or more hold a newer
-  // copy of (`IsSpareLocked`). The copies to keep met on the way are set
-  // aside in `kept`, in their age order, so each is looked at once and not on
-  // every eviction (a prefix is a run of hundreds of slots of the same age,
-  // all to keep or all spare). `kept` is evicted from only when `lru` holds
-  // nothing to take.
+  // Move protected slots to kept in age order to avoid rescanning long prefixes. Use them only
+  // after exhausting eligible LRU slots.
   bool found = false;
   uint32_t victim = 0;
   for (uint32_t it = pool->lru.head; it != kNoSlot;) {
@@ -1859,7 +2321,15 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
       // is content not written ahead when evictions do not wait for the store,
       // and content the store is dropping right now: it would answer that it
       // has the key, and then not have it.
-      if (store_options_.write_at_eviction && Readable(*pool, s) && !s.content->second.dropping) {
+      // Peer last copy comes first: content a peer lately said it holds is
+      // the peer's to write, and is neither written nor counted lost here.
+      // Nobody is asked now: only the answer the writer ahead left counts.
+      // The other way round, what this branch writes is what `Holds` promises
+      // a peer (`WritesLastCopyLocked`): a change here has to change that.
+      if (PeerHeldLocked(s)) {
+        if (++pool->peer_held_evictions % kStoreLogEvery == 0) LogStoreLocked(pool);
+      } else if (store_options_.write_at_eviction && Readable(*pool, s) &&
+                 !s.content->second.dropping) {
         victims->push_back(StoreSlot{victim, s.content->first});
       } else {
         ++pool->lost_slots;
@@ -1880,31 +2350,36 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
 
 bool PoolManager::HasPinnedFreeLocked(const Pool* pool) const {
   for (uint32_t slot : pool->vacant) {
-    if (pool->slots[slot].pins != 0) return true;
+    if (pool->slots[slot].pins != 0 || pool->slots[slot].writers != 0) return true;
   }
   for (const auto& entry : pool->unsettled) {
-    if (pool->slots[entry.second].pins != 0) return true;
+    if (pool->slots[entry.second].pins != 0 || pool->slots[entry.second].writers != 0) return true;
   }
   for (const SlotList* list : {&pool->lru, &pool->kept}) {
     for (uint32_t slot = list->head; slot != kNoSlot; slot = pool->slots[slot].next) {
-      if (pool->slots[slot].pins != 0) return true;
+      if (pool->slots[slot].pins != 0 || pool->slots[slot].writers != 0) return true;
     }
   }
   return false;
 }
 
 Status PoolManager::WaitIdleLocked(std::unique_lock<std::mutex>& lock, const std::string& pool_id,
-                                   const char* operation) {
+                                   const char* operation, bool detaching) {
   // A peer may disappear while holding a read grant. Never strand a control
   // RPC indefinitely and never interpret a timeout as permission to unmap.
   Pool* original = FindLocked(pool_id);
   const uint64_t serial = original != nullptr ? original->serial : 0;
+  const bool fabric = original != nullptr && api_->SupportsFabric();
+  // All parts detach the same pool. Only the first caller unmaps it.
+  const bool join_unmap = detaching && original != nullptr && original->parts.size() > 1;
   const auto idle = [&] {
     Pool* p = FindLocked(pool_id);
-    return p == nullptr || p->serial != serial || p->quarantined || p->busy == 0;
+    if (p == nullptr || p->serial != serial) return true;
+    if (join_unmap && p->unmapping) return false;
+    return p->quarantined || p->busy == 0;
   };
   bool ready = true;
-  if (original != nullptr && original->parts.front().external_kind == "hip_fabric")
+  if (fabric)
     ready = idle_.wait_for(lock, kPinnedWait, idle);
   else
     idle_.wait(lock, idle);  // Preserve the default IPC path's wait-for-idle contract.
@@ -1927,44 +2402,47 @@ Status PoolManager::WaitIdleLocked(std::unique_lock<std::mutex>& lock, const std
 
 Status PoolManager::DestroyLocked(std::unique_lock<std::mutex>& lock, Pool* pool) {
   const std::string pool_id = pool->id;
-  Status idle = WaitIdleLocked(lock, pool_id, "detach");
-  if (!idle.ok) return idle;
+  Status status = WaitIdleLocked(lock, pool_id, "detach", /*detaching=*/true);
+  if (!status.ok) return status;
   pool = FindLocked(pool_id);
   if (pool == nullptr) return {};
   for (uint32_t slot = 0; slot < pool->slots.size(); ++slot) UnindexLocked(pool, slot);
-  if (pool->parts.front().external_kind == "hip_fabric") {
-    // Keep this generation unavailable until unmapping confirms completion.
-    // Store removal and unmapping may block, so neither holds the manager lock.
-    pool->quarantined = true;
-    idle_.notify_all();
-    lock.unlock();
-    Status released;
-    try {
-      ReleasePart(pool->parts.front());
-    } catch (const std::exception& error) {
-      released = Status::Error(error.what());
-    } catch (...) {
-      released = Status::Error("unmap completion is unconfirmed");
-    }
-    lock.lock();
-    if (!released.ok) return Status::Error("detach: " + released.error + "; retain the allocation");
-    pools_.erase(pool_id);
-    idle_.notify_all();
-    return {};
-  }
-  const std::vector<Part> parts = std::move(pool->parts);
-  uint64_t bytes = 0;
-  for (const Part& part : parts) bytes += part.attached ? part.bytes : 0;
-  MORI_UMBP_INFO("[L1Pool] destroyed pool={} parts={} bytes={} evicted={} spare_copy={}", pool_id,
-                 parts.size(), bytes, pool->evicted, pool->evicted_spare);
-  pools_.erase(pool_id);
-  // The pool is gone from the table and nothing copies into or out of it: its
-  // memory is given up without the lock, which the store may make wait.
-  lock.unlock();
-  for (const Part& part : parts) ReleasePart(part);
-  lock.lock();
+  // Keep the pool and its allocation unavailable until every unmap is confirmed.
+  pool->quarantined = true;
+  pool->unmapping = true;
   idle_.notify_all();
+  lock.unlock();
+  uint64_t bytes = 0;
+  for (Part& part : pool->parts) {
+    bytes += part.bytes;
+    status = ReleasePart(part);
+    if (!status.ok) break;
+  }
+  lock.lock();
+  pool->unmapping = false;
+  idle_.notify_all();
+  if (!status.ok) return Status::Error("detach: " + status.error + "; retain allocation");
+  // Retire the layout, but preserve the group's backing-store generation.
+  if (auto it = groups_.find(pool->group); it != groups_.end()) {
+    Group& group = it->second;
+    group.slots -= pool->num_slots;
+    if (!group.slots) group.schema.clear();
+    for (const Part& part : pool->parts) {
+      if (part.Positional()) --group.positional_parts;
+    }
+    if (!group.positional_parts) group.unit_bytes.clear();
+  }
+  pools_.erase(pool_id);
+  MORI_UMBP_INFO("[L1Pool] destroyed pool={} bytes={}", pool_id, bytes);
   return {};
+}
+
+bool PoolManager::HasPendingAttachLocked(const std::string& pool_id) const {
+  const std::string part_prefix = pool_id + "#";
+  return attaching_.count(pool_id) != 0 ||
+         std::any_of(attaching_.begin(), attaching_.end(), [&](const std::string& key) {
+           return key.compare(0, part_prefix.size(), part_prefix) == 0;
+         });
 }
 
 AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& group, int device,
@@ -1975,10 +2453,6 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
   AttachResult result;
   result.incarnation = incarnation_;
   if (external.kind == "hip_fabric") {
-    if (spec.count != 1 || spec.index != 0) {
-      result.status = Status::Error("FABRIC L1 currently requires a single-part pool");
-      return result;
-    }
     std::string error;
     if (!api_->SupportsFabric() || !IsFabricHandle(external.handle) ||
         !ValidateFabricRange(external.handle, external.offset, bytes, &error)) {
@@ -2016,12 +2490,11 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
     Pool* existing = FindLocked(pool_id);
     if (existing == nullptr) break;
     if (existing->quarantined) {
-      result.status = Status::Error("pool is quarantined; unmap or copy completion is unconfirmed");
+      result.status = Status::Error("pool is quarantined; retain its allocation");
       return result;
     }
     if (existing->group == group && existing->parts.size() == spec.count) {
       const Part& have = existing->parts[spec.index];
-      // The pool's other parts came first and it is waiting for this one.
       if (!have.attached) break;
       if (have.device == device && have.bytes == bytes && have.external == adopt &&
           have.external_handle == external.handle && have.external_kind == external.kind &&
@@ -2034,6 +2507,10 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
     }
     // Another shape under this id: the pool goes, every part of it. Its owner
     // restarted, and the other parts' memory went with the old process too.
+    if (HasPendingAttachLocked(pool_id)) {
+      result.status = Status::Error("cannot replace pool " + pool_id + " during attachment");
+      return result;
+    }
     attaching_.insert(pool_id);
     result.status = DestroyLocked(lock, existing);
     attaching_.erase(pool_id);
@@ -2054,8 +2531,12 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
   // allocation rather than fragment by fragment.
   if (ok && store != nullptr) {
     std::string why;
-    part.registered = store->AddMemory(part.base, bytes, device, &why);
-    if (!part.registered) {
+    part.registered = store->AddMemory(part.base, bytes, device, &why, adopt ? &external : nullptr);
+    if (!part.registered && api_->SupportsFabric()) {
+      result.status = Status::Error(
+          "FABRIC backing-store registration failed (requires UMBP_TRANSFER_MODE=fabric_strict)");
+      if (!why.empty()) result.status.error += ": " + why;
+    } else if (!part.registered) {
       MORI_UMBP_WARN(
           "[L1Pool] the backing store did not take pool={} part={}: {}; the pool's evicted "
           "content is not kept",
@@ -2063,8 +2544,8 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
     }
   }
   lock.lock();
-  attaching_.erase(attach_key);
   if (!ok) {
+    attaching_.erase(attach_key);
     MORI_UMBP_ERROR("[L1Pool] attach pool={} part={} device={} bytes={} failed: {}", pool_id,
                     spec.index, device, bytes, error);
     result.status = Status::Error(error);
@@ -2077,16 +2558,32 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
   part.external_handle = external.handle;
   part.external_kind = external.kind;
   part.external_offset = offset;
-  // The pool's other parts attach on their own threads: by now one of them may
-  // have created the pool this part belongs to.
+  // Another part may have created the pool while this one was importing.
   Pool* pool = FindLocked(pool_id);
-  if (pool != nullptr && (pool->group != group || pool->parts.size() != spec.count ||
-                          pool->parts[spec.index].attached)) {
-    lock.unlock();
-    ReleasePart(part);
-    result.status = Status::Error("pool " + pool_id + " was replaced while part " +
+  const auto conflicts = [&] {
+    return pool && (pool->quarantined || pool->group != group || pool->parts.size() != spec.count ||
+                    pool->parts[spec.index].attached);
+  };
+  if (result.status.ok && conflicts()) {
+    result.status = Status::Error("pool " + pool_id + " changed while part " +
                                   std::to_string(spec.index) + " was attaching");
-    return result;
+  }
+  if (!result.status.ok) {
+    // Detach and replacement must also wait for cleanup of a rejected part.
+    lock.unlock();
+    const Status cleanup = ReleasePart(part);
+    lock.lock();
+    attaching_.erase(attach_key);
+    if (cleanup.ok) return result;
+    result.status.error += "; " + cleanup.error + "; retain allocation";
+    pool = FindLocked(pool_id);
+    // Only a matching sibling can quarantine the pool, in its own slot.
+    if (conflicts()) {
+      retained_parts_.push_back(std::move(part));
+      return result;
+    }
+  } else {
+    attaching_.erase(attach_key);
   }
   if (pool == nullptr) {
     auto created = std::make_unique<Pool>();
@@ -2097,11 +2594,15 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
     pool = created.get();
     pools_[pool_id] = std::move(created);
   }
-  result.memory = part.exported;
   pool->parts[spec.index] = std::move(part);
+  if (!result.status.ok) {
+    pool->quarantined = true;
+    return result;
+  }
   MORI_UMBP_INFO("[L1Pool] attached pool={} part={}/{} group={} device={} bytes={}{}", pool_id,
                  spec.index, spec.count, group, device, bytes,
                  adopt ? " (adopted from its owner)" : "");
+  result.memory = pool->parts[spec.index].exported;
   result.bytes = bytes;
   result.created = true;
   return result;
@@ -2147,11 +2648,10 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
                        region.offset + uint64_t{layout.num_slots} * region.unit_bytes);
   }
   std::sort(spans.begin(), spans.end());
-  for (size_t i = 1; i < spans.size(); ++i) {
-    if (spans[i].first < spans[i - 1].second) {
+  for (size_t i = 1; i < spans.size(); ++i)
+    if (spans[i].first < spans[i - 1].second)
       return Status::Error("layout regions overlap in pool " + pool_id);
-    }
-  }
+  if (part->bound && SameLayout(part->layout, layout)) return Status{};
   // One slot table for every part: slot i is the same slot on each of them.
   for (size_t i = 0; i < pool->parts.size(); ++i) {
     const Part& other = pool->parts[i];
@@ -2162,8 +2662,49 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
     }
   }
 
+  // Validate the proposed complete logical layout before changing any part or
+  // resetting slots. A failed final Bind must leave the prior layout intact.
+  const bool named = !layout.regions.front().identity.empty();
+  std::vector<std::pair<uint32_t, uint32_t>> order;
+  std::vector<std::pair<std::string, uint64_t>> schema;
+  bool complete = true;
+  std::unordered_set<std::string> identities;
+  for (uint32_t p = 0; p < pool->parts.size(); ++p) {
+    const Part& candidate = pool->parts[p];
+    if (p != part_index && (!candidate.attached || !candidate.bound)) {
+      complete = false;
+      continue;
+    }
+    const Layout& proposed = p == part_index ? layout : candidate.layout;
+    for (uint32_t r = 0; r < proposed.regions.size(); ++r) {
+      const Region& region = proposed.regions[r];
+      if (named != !region.identity.empty() || region.identity.size() > 1024)
+        return Status::Error("all regions must have bounded identities, or all be unnamed");
+      if (named && !identities.insert(region.identity).second)
+        return Status::Error("duplicate region identity in pool " + pool_id);
+      order.emplace_back(p, r);
+    }
+  }
+  if (named) {
+    const auto region_at = [&](const auto& ref) -> const Region& {
+      return (ref.first == part_index ? layout : pool->parts[ref.first].layout).regions[ref.second];
+    };
+    std::sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
+      return region_at(a).identity < region_at(b).identity;
+    });
+    for (const auto& ref : order) {
+      const Region& region = region_at(ref);
+      schema.emplace_back(region.identity, region.unit_bytes);
+    }
+  }
   Group& group = groups_[pool->group];
-  if (part_index < group.unit_bytes.size() && !group.unit_bytes[part_index].empty() &&
+  if (named) {
+    if (!group.unit_bytes.empty() || (complete && !group.schema.empty() && group.schema != schema))
+      return Status::Error("named slot schema differs from group " + pool->group);
+  } else if (!group.schema.empty()) {
+    return Status::Error("unnamed layout cannot join a named group");
+  }
+  if (!named && part_index < group.unit_bytes.size() && !group.unit_bytes[part_index].empty() &&
       group.unit_bytes[part_index] != units) {
     for (const auto& entry : pools_) {
       const Pool* other = entry.second.get();
@@ -2174,10 +2715,15 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
       }
     }
   }
-  if (pool->bound) ResetSlotsLocked(pool);
+  if (pool->bound) {
+    ResetSlotsLocked(pool);
+  }
   Group& current = groups_[pool->group];
-  if (current.unit_bytes.size() <= part_index) current.unit_bytes.resize(part_index + 1);
-  current.unit_bytes[part_index] = std::move(units);
+  if (!named) {
+    if (!part->Positional()) ++current.positional_parts;
+    if (current.unit_bytes.size() <= part_index) current.unit_bytes.resize(part_index + 1);
+    current.unit_bytes[part_index] = std::move(units);
+  }
   const bool was_bound = pool->bound;
   part->layout = layout;
   part->bound = true;
@@ -2187,6 +2733,9 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
                  pool->parts.size(), layout.num_slots, layout.regions.size(),
                  pool->bound ? "" : " (waiting for the other parts)");
   if (!pool->bound) return Status{};
+  pool->region_order = std::move(order);
+  pool->schema = std::move(schema);
+  if (named) current.schema = pool->schema;
   // Room for every slot's key now, so the index never rehashes -- a pause of
   // tens of milliseconds at this size -- while engines are being served.
   if (was_bound) current.slots -= pool->num_slots;
@@ -2194,16 +2743,41 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
   current.content.reserve(current.slots);
   pool->content_group = &current;
   pool->num_slots = layout.num_slots;
-  // Pools write and find each other's evicted content in the store only when
-  // their slots are cut the same way, part by part and region by region.
+  // Named layouts serialize one slot in canonical identity order. The same
+  // key therefore describes the same bytes on PP/DP, with no staging buffer.
   uint64_t shape = 14695981039346656037ULL;
-  for (const Part& p : pool->parts) {
-    shape = HashUnits(shape, p.layout.regions.size());
-    for (const Region& region : p.layout.regions) shape = HashUnits(shape, region.unit_bytes);
+  if (named) {
+    for (const auto& [identity, unit] : pool->schema) {
+      shape = HashUnits(shape, identity.size());
+      for (unsigned char c : identity) shape = HashUnits(shape, c);
+      shape = HashUnits(shape, unit);
+    }
+  } else {
+    for (const Part& p : pool->parts) {
+      shape = HashUnits(shape, p.layout.regions.size());
+      for (const Region& region : p.layout.regions) shape = HashUnits(shape, region.unit_bytes);
+    }
   }
   char shape_text[17];
   std::snprintf(shape_text, sizeof(shape_text), "%016llx", static_cast<unsigned long long>(shape));
-  pool->space_prefix = pool->group + "/" + std::to_string(pool->parts.size()) + "x" + shape_text;
+  pool->space_prefix = pool->group + "/" +
+                       (named ? "named-v1-" : std::to_string(pool->parts.size()) + "x") +
+                       shape_text;
+  pool->peer_layout.clear();
+  if (named) {
+    pool->peer_layout = "named-v1:";
+    for (const auto& [identity, unit] : pool->schema)
+      pool->peer_layout +=
+          std::to_string(identity.size()) + ":" + identity + ":" + std::to_string(unit) + ";";
+  } else if (pool->parts.size() > 1) {
+    pool->peer_layout = "parts-v1:";
+    for (const Part& p : pool->parts) {
+      pool->peer_layout += "[";
+      for (const Region& r : p.layout.regions)
+        pool->peer_layout += std::to_string(r.unit_bytes) + ",";
+      pool->peer_layout += "]";
+    }
+  }
   pool->backed = std::all_of(pool->parts.begin(), pool->parts.end(),
                              [](const Part& p) { return p.registered; });
   pool->slots.assign(layout.num_slots, Slot{});
@@ -2224,17 +2798,26 @@ OpenResult PoolManager::Open(const std::string& pool_id) {
   }
   ResetSlotsLocked(pool);
   result.num_slots = pool->num_slots;
-  result.memory_kind = pool->parts.front().external ? (pool->parts.front().external_kind.empty()
-                                                           ? "hip_ipc"
-                                                           : pool->parts.front().external_kind)
-                                                    : pool->parts.front().exported.kind;
   result.incarnation = incarnation_;
+  const Part& part = pool->parts[0];
+  result.memory_kind = part.external ? (part.external_kind.empty() ? "hip_ipc" : part.external_kind)
+                                     : part.exported.kind;
   MORI_UMBP_INFO("[L1Pool] opened pool={} slots={}", pool_id, result.num_slots);
   return result;
 }
 
 AllocateResult PoolManager::Allocate(const std::string& pool_id, uint32_t count,
                                      uint32_t min_count) {
+  return Grant(pool_id, count, min_count, false);
+}
+
+AllocateResult PoolManager::Reserve(const std::string& pool_id, uint32_t count,
+                                    uint32_t min_count) {
+  return Grant(pool_id, count, min_count, true);
+}
+
+AllocateResult PoolManager::Grant(const std::string& pool_id, uint32_t count, uint32_t min_count,
+                                  bool defer_writeback) {
   CallScope in_call(this, kAllocate);
   AllocateResult result;
   std::unique_lock<std::mutex> lock(mutex_);
@@ -2243,11 +2826,10 @@ AllocateResult PoolManager::Allocate(const std::string& pool_id, uint32_t count,
     result.status = Status::Error("pool " + pool_id + " is not attached and bound");
     return result;
   }
-  ++pool->busy;  // Retain partial grants/layout while waiting on pinned slots.
+  ++pool->busy;  // Retain partial grants and writeback victims across waits.
   const auto deadline = std::chrono::steady_clock::now() + kPinnedWait;
-  // Evicted slots whose content has to reach the backing store before the
-  // owner is given them: until this call returns they are held, and nobody
-  // writes them.
+  // A victim is unindexed and held immediately. Its old bytes must survive
+  // until the write completes, even if we return the slot ID early.
   std::vector<StoreSlot> victims;
   while (result.slots.size() < count) {
     uint32_t slot = 0;
@@ -2273,10 +2855,71 @@ AllocateResult PoolManager::Allocate(const std::string& pool_id, uint32_t count,
   }
   if (!victims.empty()) {
     const StoreCall call = StoreCallLocked(pool);
+    if (defer_writeback && !stopping_ && call.store != nullptr) {
+      if (!reservation_worker_.joinable()) {
+        try {
+          reservation_worker_ = std::thread(&PoolManager::ReservationWorker, this);
+        } catch (const std::exception& error) {
+          MORI_UMBP_WARN("[L1Pool] cannot start reservation worker, writing inline: {}",
+                         error.what());
+        }
+      }
+      if (reservation_worker_.joinable()) {
+        if (++next_reservation_ == 0) ++next_reservation_;
+        result.reservation = next_reservation_;
+        result.pending_slots.reserve(victims.size());
+        // One pin per pending ID bounds the queue by the total slot count.
+        // Retain the pool separately for each batch, including queued work.
+        for (size_t first = 0; first < victims.size(); first += kAheadBatch) {
+          const size_t end = std::min(first + kAheadBatch, victims.size());
+          auto batch = pending_writes_.insert(pending_writes_.end(),
+                                              PendingWrite{pool, call, {}, end - first});
+          batch->slots.reserve(end - first);
+          for (size_t i = first; i < end; ++i) {
+            Slot& slot = pool->slots[victims[i].slot];
+            ++slot.pins;
+            slot.writeback_pending = true;
+            slot.queued_batch = batch;
+            slot.queued_index = static_cast<uint32_t>(i - first);
+            slot.reservation = result.reservation;
+            result.pending_slots.push_back(victims[i].slot);
+            batch->slots.push_back(std::move(victims[i]));
+          }
+          ++pool->busy;
+        }
+        const uint64_t reserved_before = pool->reserved_victims;
+        pool->reserved_victims += victims.size();
+        --pool->busy;
+        // The pool's first reservation, then one line per kReservationLogEvery
+        // victims: a burst reserves on every grant.
+        const bool crossed =
+            pool->reserved_victims / kReservationLogEvery != reserved_before / kReservationLogEvery;
+        if (reserved_before == 0 || crossed) {
+          MORI_UMBP_INFO(
+              "[L1Pool] reserve pool={} reservation={} granted={} pending={} "
+              "reserved_total={} drained_total={}",
+              pool_id, result.reservation, result.slots.size(), victims.size(),
+              pool->reserved_victims, pool->drained_victims);
+        }
+        reservation_wake_.notify_one();
+        return result;
+      }
+    }
     ++pool->busy;  // Open, a re-bind and Detach wait for the copy
+    for (const auto& victim : victims) ++pool->slots[victim.slot].pins;
     lock.unlock();
-    WriteBack(pool, victims, call, /*ahead=*/false);
+    try {
+      WriteBack(pool, victims, call, /*ahead=*/false);
+    } catch (const BackingStoreCompletionUnknown& error) {
+      lock.lock();
+      pool->quarantined = true;
+      result.status = Status::Error(error.what());
+      result.slots.clear();
+      idle_.notify_all();
+      return result;
+    }
     lock.lock();
+    for (const auto& victim : victims) --pool->slots[victim.slot].pins;
     --pool->busy;
     idle_.notify_all();
   }
@@ -2288,6 +2931,129 @@ AllocateResult PoolManager::Allocate(const std::string& pool_id, uint32_t count,
   return result;
 }
 
+void PoolManager::DropQueuedLocked(Pool* pool, Slot& slot) {
+  // The old key was unindexed at reservation time. Invalidate the queue
+  // entry itself before releasing its pin. The same physical ID may be
+  // reserved again before this batch reaches the front of the queue.
+  auto batch = slot.queued_batch;
+  batch->slots[slot.queued_index].slot = kNoSlot;
+  slot.queued_index = kNoSlot;
+  slot.queued_batch = {};
+  if (--batch->remaining == 0) {
+    pending_writes_.erase(batch);
+    --pool->busy;
+  }
+  --slot.pins;
+  slot.writeback_pending = false;
+  ++pool->drained_victims;
+  ++pool->dropped_queued_slots;
+  ++pool->lost_slots;
+}
+
+void PoolManager::ReservationWorker() {
+  std::unique_lock<std::mutex> lock(mutex_);
+  for (;;) {
+    reservation_wake_.wait(lock, [&] { return stopping_ || !pending_writes_.empty(); });
+    if (pending_writes_.empty()) return;  // drain accepted work before shutdown
+    PendingWrite work = std::move(pending_writes_.front());
+    Pool* pool = work.pool;
+    // Claim the entire batch under the same lock as DropQueuedLocked.
+    // Never consult a cancelled source: its ID may already have a new owner.
+    if (work.remaining != work.slots.size()) {
+      work.slots.erase(std::remove_if(work.slots.begin(), work.slots.end(),
+                                      [](const StoreSlot& s) { return s.slot == kNoSlot; }),
+                       work.slots.end());
+    }
+    for (const StoreSlot& source : work.slots) {
+      Slot& slot = pool->slots[source.slot];
+      slot.queued_index = kNoSlot;
+      slot.queued_batch = {};
+    }
+    pending_writes_.pop_front();
+    if (pool->quarantined) continue;
+    lock.unlock();
+    try {
+      WriteBack(pool, work.slots, work.call, /*ahead=*/false);
+    } catch (...) {
+      // Unknown completion may leave DMA reading the old bytes indefinitely.
+      // Keep the pins and retained allocation even on teardown.
+      lock.lock();
+      pool->quarantined = true;
+      MORI_UMBP_ERROR("[L1Pool] reservation writeback failed, quarantining pool={}", pool->id);
+      idle_.notify_all();
+      continue;
+    }
+    lock.lock();
+    for (const StoreSlot& source : work.slots) {
+      Slot& slot = pool->slots[source.slot];
+      --slot.pins;
+      slot.writeback_pending = false;
+    }
+    pool->drained_victims += work.slots.size();
+    --pool->busy;
+    idle_.notify_all();
+  }
+}
+
+Status PoolManager::WaitWritable(const std::string& pool_id, uint64_t reservation,
+                                 const std::vector<uint32_t>& slots, bool drop_queued) {
+  if (reservation == 0 || slots.empty()) return Status::Error("empty reservation or slot list");
+  const auto started = std::chrono::steady_clock::now();
+  // End the server-side wait before the 90 s RPC deadline. A timeout
+  // does not release the reservation or cancel an outstanding DMA.
+  const auto deadline = started + std::chrono::seconds(85);
+  size_t dropped = 0;
+  bool waited_for_copy = false;
+  std::unique_lock<std::mutex> lock(mutex_);
+  for (;;) {
+    // A release, reset or detach may run between completion and wakeup.
+    Pool* pool = FindLocked(pool_id);
+    if (pool == nullptr || !pool->bound || pool->quarantined)
+      return Status::Error("reservation pool unavailable or quarantined: " + pool_id);
+    // Validate the whole request before cancelling even one write.
+    for (uint32_t id : slots) {
+      if (id >= pool->slots.size() || pool->slots[id].state != SlotState::kHeld ||
+          pool->slots[id].reservation != reservation)
+        return Status::Error("stale or invalid slot reservation: " + pool_id);
+    }
+    bool pending = false;
+    for (uint32_t id : slots) {
+      Slot& slot = pool->slots[id];
+      if (drop_queued && slot.queued_index != kNoSlot) {
+        DropQueuedLocked(pool, slot);
+        ++dropped;
+      }
+      pending |= slot.writeback_pending;
+    }
+    if (drop_queued) {
+      if (dropped) idle_.notify_all();  // also wake other waiters on this subset
+      waited_for_copy = pending;
+      drop_queued = false;  // any remaining reads are already owned by the worker
+    }
+    if (!pending) {
+      const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - started)
+                              .count();
+      ++pool->reservation_waits;
+      pool->reservation_wait_micros += micros;
+      // An owner waits before every chunk it computes: the totals in one line
+      // per kReservationWaitLogEvery waits, and any single slow wait.
+      if (micros >= kReservationSlowWaitMicros ||
+          pool->reservation_waits % kReservationWaitLogEvery == 1)
+        MORI_UMBP_INFO(
+            "[L1Pool] wait writable pool={} reservation={} slots={} micros={} "
+            "outstanding={} waits={} wait_micros_total={} dropped_queued={} "
+            "dropped_queued_total={} waited_for_copy={}",
+            pool_id, reservation, slots.size(), micros,
+            pool->reserved_victims - pool->drained_victims, pool->reservation_waits,
+            pool->reservation_wait_micros, dropped, pool->dropped_queued_slots, waited_for_copy);
+      return {};
+    }
+    if (idle_.wait_until(lock, deadline) == std::cv_status::timeout)
+      return Status::Error("reservation wait timed out with slots still held: " + pool_id);
+  }
+}
+
 Status PoolManager::Commit(const std::string& pool_id, uint64_t committed, uint32_t part) {
   CallScope in_call(this, kCommit);
   std::lock_guard<std::mutex> lock(mutex_);
@@ -2296,6 +3062,7 @@ Status PoolManager::Commit(const std::string& pool_id, uint64_t committed, uint3
   if (part >= pool->parts.size()) {
     return Status::Error("pool " + pool_id + " has no part " + std::to_string(part));
   }
+  if (pool->quarantined) return Status::Error("pool is quarantined");
   pool->parts[part].committed = std::max(pool->parts[part].committed, committed);
   // A slot is one slot on every part: it has landed when the slowest has.
   uint64_t slowest = pool->parts[0].committed;
@@ -2327,17 +3094,25 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
     return Status::Error("pool " + pool_id + " is not attached and bound");
   }
   const bool fabric = api_->SupportsFabric();
-  if (fabric) {
+  if (fabric || pool->reserved_victims != pool->drained_victims) {
     // Reject a whole batch before mutating it if it would reuse an in-flight
     // destination or change bytes pinned by another tray.
     for (const Op& op : ops) {
       if (op.slot >= pool->slots.size()) continue;
       const Slot& slot = pool->slots[op.slot];
+      if (slot.writeback_pending)
+        return Status::Error("apply during reservation writeback: " + pool_id);
+      if (!fabric) continue;
       // Hold of cached content is a read-only prefix claim. Reuse for different
       // content must go through Allocate, which excludes pinned slots.
       if (slot.writers != 0 || (slot.pins != 0 && op.kind == OpKind::kPublish &&
                                 (slot.content == nullptr || slot.content->first != op.key))) {
-        return Status::Error("apply would reuse a slot with an in-flight copy");
+        return Status::Error("apply would reuse a slot with an in-flight copy: pool=" + pool_id +
+                             " slot=" + std::to_string(op.slot) +
+                             " kind=" + std::to_string(static_cast<int>(op.kind)) +
+                             " pins=" + std::to_string(slot.pins) +
+                             " writers=" + std::to_string(slot.writers) +
+                             " indexed=" + std::to_string(slot.content != nullptr));
       }
     }
   }
@@ -2349,6 +3124,7 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
     };
     if (op.slot >= pool->slots.size()) return fail("slot out of range");
     Slot& s = pool->slots[op.slot];
+    if (s.writers != 0) return fail("slot has an in-flight writer");
     switch (op.kind) {
       case OpKind::kHold:
         if (s.state == SlotState::kHeld) break;
@@ -2366,6 +3142,7 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
         break;
       case OpKind::kRelease:
         if (s.state != SlotState::kHeld) return fail("release of a slot that is not held");
+        s.reservation = 0;
         --pool->held;
         s.released = stamp;
         if (s.content != nullptr) {
@@ -2393,6 +3170,7 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
           HolderLostLocked(pool, holders);
           holders.erase(previous);
           old.content = nullptr;
+          old.peer_held = false;
           old.released = stamp;
           if (old.state == SlotState::kCached) {
             UncacheLocked(pool, old_slot);
@@ -2400,6 +3178,7 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
           }
         }
         s.content = &entry;
+        s.peer_held = false;
         s.written = stamp;
         holders.push_back(Holder{pool, op.slot});
         HolderGainedLocked(pool, holders);
@@ -2407,7 +3186,7 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
         ++pool->published_slots;
         // Write-through: to the store as soon as it has landed, unless the
         // store was given this key already.
-        if (store_options_.write_at_publish && BackedLocked(pool) && !holders.stored) {
+        if (WriteAtPublishLocked() && BackedLocked(pool) && !holders.stored) {
           if (pool->fresh.size() >= pool->num_slots) pool->fresh.pop_front();
           pool->fresh.push_back(op.slot);
           queued = queued || Readable(*pool, s);
@@ -2423,7 +3202,7 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
 
 FetchResult PoolManager::FetchLocal(const std::string& pool_id,
                                     const std::vector<std::string>& keys,
-                                    const FetchOptions& options) {
+                                    const FetchOptions& options, bool allow_store) {
   FetchResult result;
   std::unique_lock<std::mutex> lock(mutex_);
   Pool* pool = FindLocked(pool_id);
@@ -2442,7 +3221,9 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   auto local_of = [&](const Holders* holders) -> uint32_t {
     if (holders == nullptr) return kNoSlot;
     const size_t mine = holders->find(pool);
-    return mine == holders->size() ? kNoSlot : (*holders)[mine].slot;
+    if (mine == holders->size()) return kNoSlot;
+    const uint32_t slot = (*holders)[mine].slot;
+    return pool->slots[slot].writers == 0 ? slot : kNoSlot;
   };
   // Another pool's settled copy, or null; always null when pools are not each
   // other's sources.
@@ -2513,7 +3294,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   auto held_by_store = [&](size_t i) { return i < in_store.size() && in_store[i] != 0; };
 
   if (options.probe_only) {
-    if (store_call.store != nullptr) {
+    if (allow_store && store_call.store != nullptr) {
       look_in_store(/*local_counts=*/true, /*probe=*/true);
       if (!after_lookup()) {
         result.status = Status::Error("pool " + pool_id + " was detached or quarantined");
@@ -2560,7 +3341,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
                                               .count());
   }
 
-  if (store_call.store != nullptr) {
+  if (allow_store && store_call.store != nullptr) {
     look_in_store(/*local_counts=*/!into, /*probe=*/false);
     if (!after_lookup()) {
       result.status = Status::Error("pool " + pool_id + " was detached or quarantined");
@@ -2592,9 +3373,15 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
     if (into) {
       const uint32_t dst = options.dst_slots[i];
       if (dst >= pool->slots.size() || pool->slots[dst].state != SlotState::kHeld ||
-          (fabric && pool->slots[dst].content != nullptr)) {
+          pool->slots[dst].writeback_pending || (fabric && pool->slots[dst].content != nullptr)) {
         result.status = Status::Error("fetch into pool " + pool_id + ": slot " +
                                       std::to_string(dst) + " is not a writable held slot");
+        break;
+      }
+      Slot& target = pool->slots[dst];
+      if (api_->SupportsFabric() &&
+          (target.writers != 0 || target.pins != 0 || target.content != nullptr)) {
+        result.status = Status::Error("fetch destination is indexed, pinned or being written");
         break;
       }
       const Holder* source = source_of(holders_of(key));
@@ -2606,7 +3393,6 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
         // Stop at the landed prefix; the caller still holds every destination.
         break;
       }
-      if (fabric) ++pool->slots[dst].writers;
       if (source != nullptr) {
         ++source->pool->slots[source->slot].pins;
         ++source->pool->busy;
@@ -2617,6 +3403,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
         steps.push_back(CopyStep{nullptr, 0, dst, i});
       }
       ++pool->busy;
+      ++pool->slots[dst].writers;
       result.slots.push_back(dst);
       continue;
     }
@@ -2652,13 +3439,26 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   if (copying) lock.unlock();
   const auto started = std::chrono::steady_clock::now();
   std::vector<bool> copied(steps.size(), false);
-  CopyOutcome outcome{true, true, {}};
-  // Part p of the source slots to part p of the destination slots.
+  bool failed = false;
+  std::string copy_error;
+  // Logical fields map to the destination parts, independently of the source partition.
   const size_t num_parts = pool->parts.size();
   std::vector<std::vector<MemoryApi::Fragment>> fragments(num_parts);
   // The slots this call evicted to make room go to the store before it fills
   // them.
-  if (!victims.empty()) WriteBack(pool, victims, store_call, /*ahead=*/false);
+  if (!victims.empty()) {
+    try {
+      WriteBack(pool, victims, store_call, /*ahead=*/false);
+    } catch (const BackingStoreCompletionUnknown& error) {
+      lock.lock();
+      pool->quarantined = true;
+      result.completion_unknown = true;
+      result.status = Status::Error(error.what());
+      result.slots.clear();
+      idle_.notify_all();
+      return result;
+    }
+  }
   uint64_t slot_bytes = 0;
   for (const Part& part : pool->parts) {
     for (const Region& region : part.layout.regions) slot_bytes += region.unit_bytes;
@@ -2667,8 +3467,11 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   std::vector<size_t> store_steps;
   std::vector<BackingStore::Block> store_blocks;
   uint64_t store_micros = 0;
-  std::vector<std::string> store_keys;  // of `store_steps`, for the flights
+  bool completion_unknown = false;
+  std::string store_error;
+  bool store_unknown = false;
   size_t store_dropped = 0;             // keys the store held at the lookup and not at the read
+  std::vector<std::string> store_keys;  // keys of in-flight store reads
   size_t run_start = 0;
   while (run_start < steps.size()) {
     const CopyStep& first = steps[run_start];
@@ -2688,19 +3491,19 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       ++run_end;
     }
     const uint64_t run_slots = run_end - run_start;
-    for (size_t p = 0; p < num_parts; ++p) {
-      const Part& dst_part = pool->parts[p];
-      const Part& src_part = first.src->parts[p];
-      for (size_t r = 0; r < dst_part.layout.regions.size(); ++r) {
-        const Region& dst_region = dst_part.layout.regions[r];
-        const Region& src_region = src_part.layout.regions[r];
-        const uint64_t unit = dst_region.unit_bytes;
-        void* dst =
-            static_cast<char*>(dst_part.base) + dst_region.offset + uint64_t{first.dst_slot} * unit;
-        const void* src = static_cast<const char*>(src_part.base) + src_region.offset +
-                          uint64_t{first.src_slot} * unit;
-        fragments[p].push_back(MemoryApi::Fragment{dst, src, run_slots * unit, src_part.device});
-      }
+    for (size_t i = 0; i < pool->region_order.size(); ++i) {
+      const auto [dp, dr] = pool->region_order[i];
+      const auto [sp, sr] = first.src->region_order[i];
+      const Part& dst_part = pool->parts[dp];
+      const Part& src_part = first.src->parts[sp];
+      const Region& dst_region = dst_part.layout.regions[dr];
+      const Region& src_region = src_part.layout.regions[sr];
+      const uint64_t unit = dst_region.unit_bytes;
+      void* dst =
+          static_cast<char*>(dst_part.base) + dst_region.offset + uint64_t{first.dst_slot} * unit;
+      const void* src = static_cast<const char*>(src_part.base) + src_region.offset +
+                        uint64_t{first.src_slot} * unit;
+      fragments[dp].push_back(MemoryApi::Fragment{dst, src, run_slots * unit, src_part.device});
     }
     run_start = run_end;
   }
@@ -2718,7 +3521,12 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       const auto read_started = std::chrono::steady_clock::now();
       Flight flight(this, "store read", pool_id, store_steps.size(),
                     store_steps.size() * slot_bytes);
-      read = StoreBlocks(store_call, std::move(store_blocks), /*write=*/false);
+      try {
+        read = StoreBlocks(store_call, std::move(store_blocks), /*write=*/false);
+      } catch (const BackingStoreCompletionUnknown& error) {
+        store_unknown = true;
+        store_error = error.what();
+      }
       store_micros = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                std::chrono::steady_clock::now() - read_started)
                                                .count());
@@ -2739,22 +3547,26 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       Flight flight(this, "copy between pools", pool_id, pool_steps, pool_steps * slot_bytes);
       std::vector<CopyOutcome> outcomes(num_parts, CopyOutcome{true, true, {}});
       const auto copy_part = [&](size_t p) {
-        const int device = pool->parts[p].device;
-        if (!fragments[p].empty()) outcomes[p] = TryCopyBatch(*api_, device, fragments[p]);
+        if (!fragments[p].empty())
+          outcomes[p] = TryCopyBatch(*api_, pool->parts[p].device, fragments[p]);
       };
       std::vector<std::thread> workers;
       for (size_t p = 1; p < num_parts; ++p) workers.emplace_back(copy_part, p);
       copy_part(0);
       for (std::thread& worker : workers) worker.join();
       for (size_t p = 0; p < num_parts; ++p) {
-        outcome.drained = outcome.drained && outcomes[p].drained;
+        completion_unknown = completion_unknown || !outcomes[p].drained;
         if (outcomes[p].ok) continue;
-        if (outcome.ok) outcome.error = "part " + std::to_string(p) + ": " + outcomes[p].error;
-        outcome.ok = false;
+        if (!failed) copy_error = "part " + std::to_string(p) + ": " + outcomes[p].error;
+        failed = true;
       }
     }
     if (reader.joinable()) reader.join();
-    for (size_t i = 0; i < steps.size(); ++i) copied[i] = steps[i].src != nullptr && outcome.ok;
+    if (store_unknown) {
+      completion_unknown = true;
+      copy_error = store_error;
+    }
+    for (size_t i = 0; i < steps.size(); ++i) copied[i] = steps[i].src != nullptr && !failed;
     for (size_t j = 0; j < store_steps.size(); ++j) {
       copied[store_steps[j]] = read[j];
       if (!read[j]) ++store_dropped;
@@ -2764,6 +3576,15 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
                                                  std::chrono::steady_clock::now() - started)
                                                  .count());
   if (copying) lock.lock();
+  if (completion_unknown) {
+    pool->quarantined = true;
+    result.completion_unknown = true;
+    result.status = Status::Error("copy completion unknown: " + copy_error);
+    result.slots.clear();
+    // Preserve every source pin, destination writer and busy reference.
+    idle_.notify_all();
+    return result;
+  }
 
   // Commit: a copied slot becomes cached content of this pool.
   const uint64_t store_generation_now = pool->content_group->generation;
@@ -2774,15 +3595,6 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
     for (size_t j = 0; j < store_steps.size() && j < dropped.size(); ++j) {
       store_key_dropped[store_steps[j]] = dropped[j] ? 1 : 0;
     }
-  }
-  if (!outcome.drained) {
-    pool->quarantined = true;
-    result.completion_unknown = true;
-    result.status = Status::Error("copy completion unknown: " + outcome.error);
-    result.slots.clear();
-    // Keep every source pin, destination writer and pool busy reference.
-    idle_.notify_all();
-    return result;
   }
 
   size_t valid_keys = result.slots.size();
@@ -2810,12 +3622,25 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
     const std::string& key = keys[step.key_index];
     const bool usable = copied[i] && step.key_index < valid_keys;
     if (into) {
-      if (fabric) --d.writers;
+      --d.writers;
       // The caller's slot, which it publishes itself: only the count moves.
       if (usable) {
         count_source();
         ++pool->fetched_in_slots;
         ++result.copied_slots;
+        // Load and remove: this is how an engine loads (it publishes the slot
+        // afterwards, as content never written). The store's copy, aged from
+        // this read, is given up once the lease is over and the slot is
+        // published; a write of the block then is a real one.
+        if (RemoveOnLoadLocked() && step.src == nullptr &&
+            store_generation_now == store_call.generation && store_key_dropped[i] == 0) {
+          pending_removes_.push_back(
+              PendingRemove{store_call.space, key,
+                            std::chrono::steady_clock::now() +
+                                std::chrono::milliseconds(store_options_.remove_delay_ms),
+                            0});
+          remove_wake_.notify_one();
+        }
       } else {
         valid_keys = std::min(valid_keys, step.key_index);
       }
@@ -2829,6 +3654,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
     }
     if (usable && existing == kNoSlot) {
       d.content = entry;
+      d.peer_held = false;
       // The copy has landed and the owner has never used this content.
       d.written = 0;
       d.released = 0;
@@ -2844,6 +3670,16 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       if (step.src == nullptr && store_generation_now == store_call.generation &&
           store_key_dropped[i] == 0) {
         MarkStoredLocked(&entry->second);
+        // Load and remove: ask the store to give this copy up once its read
+        // lease is over. Until it has, the mark above stands.
+        if (RemoveOnLoadLocked() && entry->second.stored) {
+          pending_removes_.push_back(
+              PendingRemove{store_call.space, key,
+                            std::chrono::steady_clock::now() +
+                                std::chrono::milliseconds(store_options_.remove_delay_ms),
+                            0});
+          remove_wake_.notify_one();
+        }
       }
       count_source();
       ++pool->fetched_in_slots;
@@ -2873,9 +3709,9 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
         pool_id, store_dropped, store_steps.size());
   }
 
-  if (!outcome.ok) {
+  if (failed) {
     MORI_UMBP_ERROR("[L1Pool] fetch into pool={} stopped after {} of {} keys: {}", pool_id,
-                    valid_keys, keys.size(), outcome.error);
+                    valid_keys, keys.size(), copy_error);
   } else if (result.copied_slots != 0) {
     std::string from;
     for (const auto& source : sources) {
@@ -2923,9 +3759,19 @@ Status PoolManager::Clear(const std::string& pool_id) {
                                   .count());
     group->generation = std::max(group->generation + 1, now);
     ForgetStoredLocked(group);
+    // Peer last copy: what the group's other pools were told a peer holds was
+    // said for the key space left behind, where the peer goes on writing.
+    if (WithdrawPeerAnswersLocked(group)) store_wake_.notify_one();
+    if (store_options_.peer_last_copy) {
+      MORI_UMBP_WARN(
+          "[L1Pool] peer last copy: a Clear of pool {} moved group {} to a key space of its own; "
+          "no peer shares it, so nothing of this group is left to a peer until this server "
+          "restarts",
+          pool_id, pool->group);
+    }
     // Write-through: what the group's other pools still hold is written
     // again, where the group now looks.
-    if (store_options_.write_at_publish) {
+    if (WriteAtPublishLocked()) {
       for (auto& entry : group->content) {
         for (const Holder& holder : entry.second) {
           if (BackedLocked(holder.pool)) holder.pool->ready.push_back(holder.slot);
@@ -2940,16 +3786,11 @@ Status PoolManager::Clear(const std::string& pool_id) {
 Status PoolManager::Detach(const std::string& pool_id) {
   CallScope in_call(this, kDetach);
   std::unique_lock<std::mutex> lock(mutex_);
-  const std::string part_prefix = pool_id + "#";
-  if (attaching_.count(pool_id) != 0 ||
-      std::any_of(attaching_.begin(), attaching_.end(), [&](const std::string& key) {
-        return key.compare(0, part_prefix.size(), part_prefix) == 0;
-      })) {
+  if (HasPendingAttachLocked(pool_id)) {
     return Status::Error("detach: pool attachment is in progress; retain the allocation");
   }
   Pool* pool = FindLocked(pool_id);
   if (pool == nullptr) return Status{};
-  if (pool->quarantined) return Status::Error("pool is quarantined; completion is unknown");
   return DestroyLocked(lock, pool);
 }
 
@@ -2978,6 +3819,7 @@ std::vector<PoolStats> PoolManager::Stats() const {
     stats.written_ahead_slots = pool.written_ahead_slots;
     stats.loaded_slots = pool.loaded_slots;
     stats.lost_slots = pool.lost_slots;
+    stats.dropped_queued_slots = pool.dropped_queued_slots;
     stats.tier_micros = pool.tier_micros;
     stats.published_slots = pool.published_slots;
     stats.offered_slots = pool.offered_slots;
@@ -2986,11 +3828,93 @@ std::vector<PoolStats> PoolManager::Stats() const {
     stats.store_dropped_held_slots = pool.store_dropped_held_slots;
     stats.store_dropped_keys =
         pool.content_group == nullptr ? 0 : pool.content_group->store_dropped_keys;
+    stats.peer_held_ahead_slots = pool.peer_held_ahead_slots;
+    stats.peer_held_evictions = pool.peer_held_evictions;
+    stats.peer_holds_calls = pool.peer_holds_calls;
+    stats.peer_holds_keys = pool.peer_holds_keys;
     out.push_back(std::move(stats));
   }
   std::sort(out.begin(), out.end(),
             [](const PoolStats& a, const PoolStats& b) { return a.pool_id < b.pool_id; });
   return out;
+}
+
+FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std::string>& keys,
+                               const FetchOptions& options) {
+  CallScope in_call(this, kFetch);
+  if (!options.probe_only && options.dst_slots.empty())
+    return FetchLocal(pool_id, keys, options, true);
+  Pool* retained = nullptr;
+  bool use_peers = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Pool* pool = FindLocked(pool_id);
+    if (pool == nullptr || !pool->bound || pool->quarantined) {
+      FetchResult bad;
+      bad.status = Status::Error("pool is unavailable or quarantined");
+      return bad;
+    }
+    if (!options.probe_only && pool->reserved_victims != pool->drained_victims) {
+      for (uint32_t dst : options.dst_slots) {
+        if (dst < pool->slots.size() && pool->slots[dst].writeback_pending) {
+          FetchResult bad;
+          bad.status = Status::Error("fetch during reservation writeback: " + pool_id);
+          return bad;
+        }
+      }
+    }
+    use_peers = peer_source_ && !peers_.empty();
+    if (api_->SupportsFabric()) {
+      retained = pool;
+      ++pool->busy;
+    }
+  }
+  const auto release = [this](Pool* pool) {
+    if (pool == nullptr) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    --pool->busy;
+    idle_.notify_all();
+  };
+  std::unique_ptr<Pool, decltype(release)> guard(retained, release);
+  if (!options.probe_only) {
+    std::unordered_set<uint32_t> unique;
+    if (options.dst_slots.size() < keys.size() ||
+        (api_->SupportsFabric() &&
+         std::any_of(options.dst_slots.begin(), options.dst_slots.begin() + keys.size(),
+                     [&](uint32_t slot) { return !unique.insert(slot).second; }))) {
+      FetchResult bad;
+      bad.status = Status::Error("missing or overlapping destination slots");
+      return bad;
+    }
+  }
+  if (!use_peers) return FetchLocal(pool_id, keys, options, true);
+  FetchResult result = FetchPeers(pool_id, keys, options);
+  if (!result.status.ok || result.completion_unknown) return result;
+  size_t leading = options.probe_only ? result.available : result.slots.size();
+  if (leading >= keys.size()) return result;
+  FetchOptions tail;
+  tail.probe_only = options.probe_only;
+  if (!tail.probe_only)
+    tail.dst_slots.assign(options.dst_slots.begin() + leading, options.dst_slots.end());
+  const std::vector<std::string> suffix(keys.begin() + leading, keys.end());
+  FetchResult stored = FetchLocal(pool_id, suffix, tail, true);
+  result.status = stored.status;
+  result.completion_unknown = stored.completion_unknown;
+  if (!stored.status.ok || stored.completion_unknown) {
+    // A later store lookup may observe that another call quarantined the pool.
+    // Do not return an earlier HBM prefix from an allocation that is unavailable.
+    result.slots.clear();
+    result.available = 0;
+    return result;
+  }
+  result.slots.insert(result.slots.end(), stored.slots.begin(), stored.slots.end());
+  result.available += stored.available;
+  result.evicted_keys.insert(result.evicted_keys.end(), stored.evicted_keys.begin(),
+                             stored.evicted_keys.end());
+  result.copied_slots += stored.copied_slots;
+  result.copied_bytes += stored.copied_bytes;
+  result.copy_micros += stored.copy_micros;
+  return result;
 }
 
 void PoolManager::ConfigurePeers(std::vector<std::shared_ptr<PeerApi>> peers) {
@@ -3006,53 +3930,124 @@ void PoolManager::ConfigurePeers(std::vector<std::shared_ptr<PeerApi>> peers) {
   peers_ = std::move(peers);
 }
 
+std::vector<uint64_t> PoolManager::Units(const Pool& pool) {
+  std::vector<uint64_t> units;
+  for (const auto& [p, r] : pool.region_order)
+    units.push_back(pool.parts[p].layout.regions[r].unit_bytes);
+  return units;
+}
+
+bool PoolManager::PeerShapeLocked(const std::string& group, const std::vector<uint64_t>& units,
+                                  const std::string& layout) const {
+  const auto it = groups_.find(group);
+  if (it == groups_.end() || it->second.slots == 0) return true;  // Clean miss.
+  for (const auto& [id, pool] : pools_)
+    if (pool->group == group && pool->bound && pool->peer_layout == layout && Units(*pool) == units)
+      return true;
+  return false;
+}
+
 const PoolManager::Holder* PoolManager::PeerSourceLocked(const std::string& group,
-                                                         const std::string& key) {
+                                                         const std::string& key,
+                                                         const std::string& layout) {
   auto g = groups_.find(group);
   if (g == groups_.end()) return nullptr;
   auto found = g->second.content.find(key);
   if (found == g->second.content.end()) return nullptr;
   for (const Holder& h : found->second) {
     const Pool& p = *h.pool;
-    if (peer_source_ && p.bound && p.parts.size() == 1 && !p.quarantined &&
-        p.parts.front().external_kind == "hip_fabric" && p.slots[h.slot].writers == 0 &&
-        Readable(p, p.slots[h.slot]))
+    if (peer_source_ && p.bound && !p.quarantined && p.peer_layout == layout &&
+        std::all_of(p.parts.begin(), p.parts.end(),
+                    [](const Part& part) { return part.external_kind == "hip_fabric"; }) &&
+        p.slots[h.slot].writers == 0 && Readable(p, p.slots[h.slot]))
       return &h;
   }
   return nullptr;
 }
 
 PeerProbeResult PoolManager::Probe(const std::string& group, const std::vector<std::string>& keys,
-                                   const std::vector<uint64_t>& unit_bytes) {
+                                   const std::vector<uint64_t>& unit_bytes,
+                                   const std::string& layout) {
   PeerProbeResult result;
+  result.layout = layout;
   result.incarnation = incarnation_;
   std::lock_guard<std::mutex> lock(mutex_);
   result.read_epoch = ReadEpochLocked();
-  if (!ValidPeerShape(keys, unit_bytes)) {
+  if (!ValidPeerShape(keys, unit_bytes) || layout.size() > (1 << 20)) {
     result.status = Status::Error("invalid or oversized native L1 peer request");
     return result;
   }
   auto g = groups_.find(group);
   if (g == groups_.end()) return result;
-  if ((g->second.unit_bytes.size() != 1 || g->second.unit_bytes.front() != unit_bytes)) {
+  if (!PeerShapeLocked(group, unit_bytes, layout)) {
     result.status = Status::Error("native L1 peer layout does not match group");
     return result;
   }
   for (const std::string& key : keys) {
-    if (PeerSourceLocked(group, key) == nullptr) break;
+    if (PeerSourceLocked(group, key, layout) == nullptr) break;
     ++result.available;
   }
+  return result;
+}
+
+bool PoolManager::WritesLastCopyLocked(const std::string& group, const std::string& key,
+                                       const std::string& layout) {
+  // What a fetch could read from here, as Probe counts it: a copy still
+  // being written, or in a pool that is no fetch source, is not held.
+  if (PeerSourceLocked(group, key, layout) == nullptr) return false;
+  const Holders& holders = groups_.find(group)->second.content.find(key)->second;
+  // In the store already, on its way there, or being dropped by it: nothing
+  // this server writes again when the copy goes. Another server's load and
+  // remove may have freed a stored key since, which this one is not told.
+  if (!OfferableLocked(holders)) return false;
+  // Whichever copy goes last has to have the store under it.
+  return std::all_of(holders.begin(), holders.end(),
+                     [this](const Holder& holder) { return BackedLocked(holder.pool); });
+}
+
+PeerHoldsResult PoolManager::Holds(const std::string& group, const std::vector<std::string>& keys,
+                                   const std::vector<uint64_t>& unit_bytes,
+                                   const std::string& layout, uint64_t generation) {
+  PeerHoldsResult result;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ValidPeerShape(keys, unit_bytes) || layout.size() > (1 << 20)) {
+    result.status = Status::Error("invalid or oversized native L1 peer request");
+    return result;
+  }
+  if (!PeerShapeLocked(group, unit_bytes, layout)) {
+    result.status = Status::Error("native L1 peer layout does not match group");
+    return result;
+  }
+  // The asker leaves what is held here to this server, so only a key this
+  // server will write itself counts: it writes last copies at their eviction,
+  // does not leave them to its peers in turn, and writes where the asker
+  // looks (after a Clear on either side the two use different key spaces).
+  const auto found = groups_.find(group);
+  const bool same_space = found != groups_.end() && found->second.generation == generation;
+  if (found != groups_.end() && !same_space && holds_other_generation_++ % 4096 == 0) {
+    MORI_UMBP_WARN(
+        "[L1Pool] peer last copy: a peer asks about group {} in store generation {}, which is "
+        "in generation {} here (a Clear on one of the two servers): nothing here is left to "
+        "this server until both are in one generation again ({} such calls)",
+        group, generation, found->second.generation, holds_other_generation_);
+  }
+  const bool writes = store_options_.store_shared && store_options_.write_at_eviction &&
+                      !store_options_.peer_last_copy && same_space;
+  result.held.reserve(keys.size());
+  for (const std::string& key : keys)
+    result.held.push_back(writes && WritesLastCopyLocked(group, key, layout));
   return result;
 }
 
 PeerReadResult PoolManager::AcquireRead(const PeerReadRequest& request) {
   PeerReadResult result;
   result.incarnation = incarnation_;
-  std::lock_guard<std::mutex> lock(mutex_);
+  result.layout = request.layout;
+  std::unique_lock<std::mutex> lock(mutex_);
   const uint64_t epoch = ReadEpochLocked();
   if (request.expected_incarnation != incarnation_ || request.operation_id.empty() ||
       request.operation_id.size() > 256 || OperationEpoch(request.operation_id) != epoch ||
-      !ValidPeerShape(request.keys, request.unit_bytes)) {
+      !ValidPeerShape(request.keys, request.unit_bytes) || request.layout.size() > (1 << 20)) {
     result.status =
         Status::Error("invalid native L1 read, expired admission epoch or stale owner incarnation");
     return result;
@@ -3065,7 +4060,7 @@ PeerReadResult PoolManager::AcquireRead(const PeerReadRequest& request) {
       return result;
     }
     if (grant.request.group != request.group || grant.request.keys != request.keys ||
-        grant.request.unit_bytes != request.unit_bytes) {
+        grant.request.unit_bytes != request.unit_bytes || grant.request.layout != request.layout) {
       result.status = Status::Error("native L1 operation id reused for a different request");
       return result;
     }
@@ -3079,26 +4074,35 @@ PeerReadResult PoolManager::AcquireRead(const PeerReadRequest& request) {
   ReadGrant grant;
   grant.request = request;
   auto group = groups_.find(request.group);
-  if (group != groups_.end() && (group->second.unit_bytes.size() != 1 ||
-                                 group->second.unit_bytes.front() != request.unit_bytes)) {
+  if (group != groups_.end() &&
+      !PeerShapeLocked(request.group, request.unit_bytes, request.layout)) {
     result.status = Status::Error("native L1 peer layout does not match group");
     return result;
   }
   // Lookup and pin occur under the same mutex; Probe was only a hint. Pool
   // replacement/rebinding waits on busy, so this grant needs no cached locator.
   std::unordered_map<std::string, uint32_t> handles;
+  // Slots granted from each local pool, for the log line below.
+  std::vector<std::pair<const Pool*, uint32_t>> served;
   result.regions.reserve(request.keys.size() * request.unit_bytes.size());
   for (const std::string& key : request.keys) {
-    const Holder* source = PeerSourceLocked(request.group, key);
+    const Holder* source = PeerSourceLocked(request.group, key, request.layout);
     if (source == nullptr) break;
     const Pool& p = *source->pool;
-    const auto [handle, added] =
-        handles.try_emplace(p.parts.front().external_handle, result.handles.size());
-    if (added) result.handles.push_back(p.parts.front().external_handle);
-    for (const Region& r : p.parts.front().layout.regions) {
+    auto from = std::find_if(served.begin(), served.end(),
+                             [&](const auto& entry) { return entry.first == &p; });
+    if (from == served.end()) {
+      served.emplace_back(&p, 1);
+    } else {
+      ++from->second;
+    }
+    for (const auto& [part_index, region_index] : p.region_order) {
+      const Part& part = p.parts[part_index];
+      const Region& r = part.layout.regions[region_index];
+      const auto [handle, added] = handles.try_emplace(part.external_handle, result.handles.size());
+      if (added) result.handles.push_back(part.external_handle);
       result.regions.push_back(PeerReadRegion{
-          handle->second,
-          p.parts.front().external_offset + r.offset + uint64_t{source->slot} * r.unit_bytes,
+          handle->second, part.external_offset + r.offset + uint64_t{source->slot} * r.unit_bytes,
           r.unit_bytes});
     }
     ++source->pool->slots[source->slot].pins;
@@ -3108,6 +4112,19 @@ PeerReadResult PoolManager::AcquireRead(const PeerReadRequest& request) {
   }
   grant.result = result;
   read_grants_.emplace(request.operation_id, std::move(grant));
+  if (served.empty()) return result;
+  // The reader's "[L1Peer] fabric completed" line carries the same operation id
+  // and the GPUs the bytes landed on.
+  std::string sources;
+  uint64_t bytes = 0;
+  for (const auto& [pool, slots] : served) {
+    if (!sources.empty()) sources += ',';
+    sources += pool->id + "@dev" + PeerDevices(pool->parts) + ':' + std::to_string(slots);
+  }
+  for (const PeerReadRegion& region : result.regions) bytes += region.bytes;
+  lock.unlock();
+  MORI_UMBP_INFO("[L1Peer] serving operation={} slots={} bytes={} sources={}", request.operation_id,
+                 result.available, bytes, sources);
   return result;
 }
 
@@ -3149,27 +4166,9 @@ Status PoolManager::ReleaseRead(const std::string& operation_id,
   return {};
 }
 
-FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std::string>& keys,
-                               const FetchOptions& options) {
-  CallScope in_call(this, kFetch);
-  // Validate shape before local work and reject overlapping FABRIC writes.
-  if (!options.probe_only && !options.dst_slots.empty()) {
-    if (options.dst_slots.size() < keys.size()) {
-      FetchResult bad;
-      bad.status = Status::Error("fewer destination slots than keys");
-      return bad;
-    }
-    if (api_->SupportsFabric()) {
-      std::unordered_set<uint32_t> unique;
-      for (size_t i = 0; i < keys.size(); ++i) {
-        if (!unique.insert(options.dst_slots[i]).second) {
-          FetchResult bad;
-          bad.status = Status::Error("overlapping native L1 destination slots");
-          return bad;
-        }
-      }
-    }
-  }
+FetchResult PoolManager::FetchPeers(const std::string& pool_id,
+                                    const std::vector<std::string>& keys,
+                                    const FetchOptions& options) {
   std::unique_lock<std::mutex> lock(mutex_);
   // Snapshot configuration under the same lock as ConfigurePeers.
   const auto peers = peers_;
@@ -3190,7 +4189,7 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
     return bad;
   }
   const std::string group = pool->group;
-  const std::vector<uint64_t> units = pool->content_group->unit_bytes.front();
+  const std::vector<uint64_t> units = Units(*pool);
   ++pool->busy;  // Protect destination allocation/layout across local work and RPC.
   lock.unlock();
   FetchResult result = FetchLocal(pool_id, keys, options);
@@ -3205,12 +4204,19 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
     finish();
     return result;
   }
+  const auto micros_since = [](std::chrono::steady_clock::time_point started) {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - started)
+                                     .count());
+  };
   // Bound each read, not the whole fetch. Finish and release one window before
   // acquiring the next, stopping at the first incomplete or failed window.
   while (leading < keys.size()) {
-    const size_t count = std::min(kPeerKeys, keys.size() - leading);
+    const size_t count =
+        std::min({kPeerKeys, kPeerRegionBudget / units.size(), keys.size() - leading});
     std::vector<std::string> suffix(keys.begin() + leading, keys.begin() + leading + count);
     if (!ValidPeerShape(suffix, units)) break;
+    const auto probe_started = std::chrono::steady_clock::now();
     // Use one peer per window. Resolve and pin again for each window, preserving
     // owner-local timestamp semantics across different hosts.
     std::shared_ptr<PeerApi> chosen;
@@ -3226,15 +4232,16 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
       best.available = count;
     } else {
       for (const auto& peer : peers) {
-        PeerProbeResult probe = peer->Probe(group, suffix, units);
-        if (probe.status.ok && !probe.incarnation.empty() && probe.available <= count &&
-            probe.available > best.available) {
+        PeerProbeResult probe = peer->Probe(group, suffix, units, pool->peer_layout);
+        if (probe.status.ok && probe.layout == pool->peer_layout && !probe.incarnation.empty() &&
+            probe.available <= count && probe.available > best.available) {
           chosen = peer;
           best = std::move(probe);
           if (best.available == count) break;
         }
       }
     }
+    const uint64_t probe_micros = hinted ? 0 : micros_since(probe_started);
     hint = {};
     lock.lock();
     // Peer discovery gave up the lock; another fetch may have quarantined
@@ -3284,13 +4291,16 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
       break;  // Never Acquire without room to retain its release obligation.
     }
     suffix.resize(reserved);
-    PeerReadRequest request{operation, best.incarnation, group, suffix, units};
+    PeerReadRequest request{operation, best.incarnation, group, suffix, units, pool->peer_layout};
+    const auto acquire_started = std::chrono::steady_clock::now();
     PeerReadResult read = chosen->AcquireRead(request);
-    std::vector<void*> mappings;
-    std::vector<MemoryApi::Fragment> fragments;
+    const uint64_t acquire_micros = micros_since(acquire_started);
+    std::vector<std::pair<int, void*>> mappings;
+    std::vector<std::vector<MemoryApi::Fragment>> fragments(pool->parts.size());
     std::string error;
-    bool valid = read.status.ok && read.incarnation == best.incarnation &&
-                 read.available <= reserved && read.regions.size() == read.available * units.size();
+    bool valid = read.status.ok && read.layout == pool->peer_layout &&
+                 read.incarnation == best.incarnation && read.available <= reserved &&
+                 read.regions.size() == read.available * units.size();
     // A responding new incarnation rejects before creating a grant. Transport
     // failures have no incarnation and still require the conservative release.
     const bool owner_changed = hinted && !read.status.ok && !read.incarnation.empty() &&
@@ -3304,19 +4314,23 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
         void* base = nullptr;
         uint64_t bytes = 0;
       };
-      std::vector<View> views(read.handles.size());
+      std::map<std::pair<int, uint32_t>, View> views;
       // Build runs per layout region before the backend checks and plans copies.
       // Every original range is still validated; never merge descriptor views.
       for (size_t r = 0; valid && r < units.size(); ++r) {
+        const auto [part_index, region_index] = pool->region_order[r];
+        const Part& part = pool->parts[part_index];
+        const Region& layout = part.layout.regions[region_index];
+        auto& batch = fragments[part_index];
         const PeerReadRegion* previous = nullptr;
         uint32_t previous_dst = 0;
         for (size_t k = 0; k < read.available; ++k) {
           const PeerReadRegion& region = read.regions[k * units.size() + r];
-          if (region.handle_index >= views.size() || region.bytes != units[r]) {
+          if (region.handle_index >= read.handles.size() || region.bytes != units[r]) {
             valid = false;
             break;
           }
-          View& view = views[region.handle_index];
+          View& view = views[{part.device, region.handle_index}];
           const std::string& handle = read.handles[region.handle_index];
           // Decode once per descriptor for range checks, not once per region.
           if (view.bytes == 0 && !GetFabricViewBytes(handle, &view.bytes, &error)) {
@@ -3330,24 +4344,21 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
           }
           if (view.base == nullptr) {
             void* mapped = nullptr;
-            if (!api_->Import(pool->parts.front().device, handle, 0, &view.base, &mapped, &error)) {
+            if (!api_->Import(part.device, handle, 0, &view.base, &mapped, &error)) {
               valid = false;
               break;
             }
-            mappings.push_back(mapped);
+            mappings.emplace_back(part.device, mapped);
           }
           const uint32_t dst = options.dst_slots[leading + k];
-          const Region& layout = pool->parts.front().layout.regions[r];
           if (previous && previous->handle_index == region.handle_index &&
               previous->offset + previous->bytes == region.offset &&
               uint64_t{previous_dst} + 1 == dst) {
-            fragments.back().bytes += region.bytes;
+            batch.back().bytes += region.bytes;
           } else {
-            fragments.push_back(
-                MemoryApi::Fragment{static_cast<char*>(pool->parts.front().base) + layout.offset +
-                                        uint64_t{dst} * layout.unit_bytes,
-                                    static_cast<const char*>(view.base) + region.offset,
-                                    region.bytes, pool->parts.front().device});
+            batch.push_back(MemoryApi::Fragment{
+                static_cast<char*>(part.base) + layout.offset + uint64_t{dst} * layout.unit_bytes,
+                static_cast<const char*>(view.base) + region.offset, region.bytes, part.device});
           }
           previous = &region;
           previous_dst = dst;
@@ -3360,14 +4371,24 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
     const bool retry_probe = hinted && (owner_changed || !valid || read.available < reserved);
     const auto started = std::chrono::steady_clock::now();
     CopyOutcome outcome{false, true, "remote read unavailable: " + error};
-    if (valid && !retry_probe) outcome = TryCopyBatch(*api_, pool->parts.front().device, fragments);
+    if (valid && !retry_probe) {
+      outcome = {true, true, {}};
+      for (size_t p = 0; p < fragments.size(); ++p) {
+        if (fragments[p].empty()) continue;
+        const auto part = TryCopyBatch(*api_, pool->parts[p].device, fragments[p]);
+        outcome.ok = outcome.ok && part.ok;
+        outcome.drained = outcome.drained && part.drained;
+        if (!part.ok) outcome.error += part.error + "; ";
+        if (!part.drained) break;
+      }
+    }
     const auto micros = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                   std::chrono::steady_clock::now() - started)
                                                   .count());
     Status unmapped;
     if (outcome.drained) {
-      for (void* mapped : mappings) {
-        unmapped = TryUnimport(*api_, pool->parts.front().device, mapped);
+      for (const auto& [device, mapped] : mappings) {
+        unmapped = TryUnimport(*api_, device, mapped);
         if (!unmapped.ok) break;
       }
     }
@@ -3385,8 +4406,10 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
     }
     // Even a lost Acquire reply can have pinned an owner slot. No submission or
     // confirmed drain makes a release safe; owner tombstones fence delayed RPCs.
+    const auto release_started = std::chrono::steady_clock::now();
     PeerReleaseResult release =
         owner_changed ? PeerReleaseResult{} : ReleaseDrained(*chosen, operation, best.incarnation);
+    const uint64_t release_micros = micros_since(release_started);
     FinishRelease(operation, release);
     if (!release.status.ok) {
       MORI_UMBP_WARN(
@@ -3404,8 +4427,13 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
       pool->fetched_in_slots += read.available;
       pool->fetched_in_bytes += bytes;
       pool->copy_micros += micros;
-      MORI_UMBP_INFO("[L1Peer] fabric completed pool={} owner={} operation={} slots={} bytes={}",
-                     pool_id, best.incarnation, operation, read.available, bytes);
+      // The owner logs "[L1Peer] serving" with the same operation id, naming the
+      // pools and GPUs the bytes came from; this line names where they landed.
+      MORI_UMBP_INFO(
+          "[L1Peer] fabric completed pool={} owner={} operation={} slots={} bytes={} dst_dev={} "
+          "source_handles={} probe_us={} acquire_us={} copy_us={} release_us={}",
+          pool_id, best.incarnation, operation, read.available, bytes, PeerDevices(pool->parts),
+          read.handles.size(), probe_micros, acquire_micros, micros, release_micros);
     }
     lock.unlock();
     if (retry_probe && release.status.ok)

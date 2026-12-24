@@ -113,7 +113,6 @@ TEST(RestoreScheduler, DeclinesWhenSchedulerCannotStart) {
   bool restored = true;
   EXPECT_NO_THROW(restored = TryStripedRestore({HostToDevicePlan()}, UnexpectedMapping, 4));
   EXPECT_FALSE(restored);
-  // A later restore is declined the same way.
   restored = true;
   EXPECT_NO_THROW(restored = TryStripedRestore({HostToDevicePlan()}, UnexpectedMapping, 4));
   EXPECT_FALSE(restored);

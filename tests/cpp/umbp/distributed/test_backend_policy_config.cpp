@@ -19,7 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #include <gtest/gtest.h>
@@ -158,8 +157,11 @@ TEST(BackendPolicyConfig, ParsesAndLowersShippedExample) {
   EXPECT_EQ(output.logical_tiers[1].members[1].backend_name, "ssd_a");
   EXPECT_EQ(output.logical_tiers[1].members[1].weight, 30u);
   EXPECT_EQ(output.logical_tiers[1].trigger, PoolOffloadTrigger::kWatermark);
-  EXPECT_DOUBLE_EQ(output.logical_tiers[1].high_watermark, 0.9);
-  EXPECT_DOUBLE_EQ(output.logical_tiers[1].low_watermark, 0.7);
+  EXPECT_EQ(output.logical_tiers[1].high_watermark, std::optional<double>(0.9));
+  EXPECT_EQ(output.logical_tiers[1].low_watermark, std::optional<double>(0.7));
+  // "cold" sets no band, so its SSD keeps the band of its layout.
+  EXPECT_FALSE(output.logical_tiers[2].high_watermark.has_value());
+  EXPECT_FALSE(output.logical_tiers[2].low_watermark.has_value());
 
   EXPECT_EQ(output.logical_tiers[2].promote_trigger, PoolPromoteTrigger::kOnRead);
   EXPECT_EQ(output.logical_tiers[2].promote_mode, PoolTransitionMode::kCopy);
@@ -211,9 +213,6 @@ TEST(BackendPolicyConfig, RejectsInvalidSchemaAndBackwardEdges) {
   EXPECT_NE(tiny_hbm.error.find("per-device capacity"), std::string::npos);
 }
 
-// The shipped example only exercises promote_mode "copy", so nothing pins the
-// other branch of the enum: a policy asking for move would have parsed to copy
-// and silently kept the source tier's copy alive.
 TEST(BackendPolicyConfig, LowersMovePromotionMode) {
   auto loaded = LoadBackendPolicyJson(R"json(
     {"backends":{
@@ -243,10 +242,7 @@ TEST(BackendPolicyConfig, LowersMovePromotionMode) {
   EXPECT_FALSE(bad.ok());
 }
 
-// promote_trigger is the extension point the promote policy is built on, so the
-// rules that keep one policy from having two spellings are worth pinning: a
-// threshold only where something reads it, never below 2, and never on the
-// entry tier, which has no upstream tier to promote into.
+// The entry tier has no upstream promotion target.
 TEST(BackendPolicyConfig, LowersPromoteTriggerAndRejectsIncoherentThresholds) {
   auto loaded = LoadBackendPolicyJson(R"json(
     {"backends":{

@@ -126,14 +126,7 @@ SEEDED_OPS = ("get", "exists", "get_ranges")
 WRITING_OPS = ("put", "put_ranges")
 
 
-# ---------------------------------------------------------------------------
-#  Gate
-#
-#  Pure: it takes parsed result payloads and returns findings.  Nothing here
-#  imports mori or touches a process, so it is unit-testable against recorded
-#  numbers -- see test_umbp_prim_gate.py, which feeds it both arms of the
-#  regression this floor was calibrated on.
-# ---------------------------------------------------------------------------
+# Keep gate evaluation independent of the benchmark process for replay tests.
 
 
 @dataclass
@@ -300,38 +293,8 @@ def report_findings(findings: list[Finding]) -> bool:
 # ---------------------------------------------------------------------------
 #  Media
 #
-#  What the SERVER stores in.  Three ways to say it, and which one applies is
-#  forced by what the server can actually be told:
-#
-#  * one DRAM backend    -- the implicit embedded deployment, no selector env.
-#    Kept as the default because it is the configuration the scaling floor was
-#    calibrated against; switching the default would silently re-baseline it.
-#  * one SSD backend     -- UMBP_DISTRIBUTED_MEDIUM=SSD plus the SSD dir and
-#    capacity.  Naming a medium makes the server build an explicit distributed
-#    config, which is also why the page size stops being optional there.
-#  * anything else       -- a backend-policy file.  HBM has NO capacity env
-#    var at all (Validate() demands hbm.capacity_bytes > 0 and nothing parses
-#    one), so GPU memory is reachable ONLY this way; and mixtures need
-#    per-backend weights, which only the policy expresses.
-#
-#  STATUS, 2026-09-03.  Only `--media dram` is verified end to end against a
-#  live server.  The rest is wired and unit-tested but does NOT yet work:
-#
-#    ssd   every put fails with "[SsdBackend] Resolve: staging arena busy;
-#          rolled back 0 reservations".  Rolled back ZERO means the very first
-#          AcquireStagingSpanLocked failed, and it failed with 256 free pages
-#          against a 16-key batch -- so this is not arena sizing, which is
-#          already computed from the widest call.  AcquireStagingSpanLocked
-#          returns empty for page_count == 0, so the likely cause is a
-#          per-key page count of zero; that is inside the backend, not here.
-#    combo the policy file now loads (its capacity needs a unit suffix, which
-#          cost a round), but the server then reports
-#          `medium=[DRAM pool=...]` with no SSD backend at all, so the policy
-#          is not visibly taking effect on the media.  Unresolved.
-#    hbm   untested.
-#
-#  Do not read a passing run at another --media as evidence until those are
-#  settled: `dram` is the only one that has produced a real measurement.
+# The scaling baseline uses implicit DRAM. See _media_env for SSD and mixed media.
+# Check SSD, HBM and mixed media against a live deployment before relying on those timings.
 # ---------------------------------------------------------------------------
 
 
@@ -619,8 +582,6 @@ class Deployment:
                 "UMBP_SSD_ENABLED": "1",
                 "UMBP_SSD_DIR": ssd.path,
                 "UMBP_SSD_CAPACITY": str(self.dram_bytes),
-                # Explicit distributed config: the page size stops being
-                # optional, and 0 is rejected outright.
                 "UMBP_DISTRIBUTED_DRAM_PAGE_SIZE": str(self.page_bytes),
                 **self._staging_env(),
             }
@@ -635,18 +596,8 @@ class Deployment:
         )
         return {
             "UMBP_BACKEND_POLICY": str(path),
-            # A medium must still be named and must still be one of the three
-            # words the server accepts -- it reads this with getenv() and an
-            # EMPTY string is a value, not an absence, so leaving it blank is
-            # rejected outright.  The policy supplies the real backends; this
-            # only has to validate.  It cannot be HBM: Validate() then demands
-            # hbm.capacity_bytes > 0 and no env var sets it.
+            # If supplied, the medium must be valid even when a policy selects the backends.
             "UMBP_DISTRIBUTED_MEDIUM": ("SSD" if kinds == {"ssd"} else "DRAM"),
-            # UMBP_BACKEND_POLICY is NOT one of the env vars that make the
-            # server build a distributed config, so on its own it is read and
-            # then thrown away with the rest of the deployment.  Naming the
-            # node is the selector with the least meaning of its own -- the
-            # media all come from the policy.
             "UMBP_NODE_ID": f"prim-ci-{self.arm}",
             "UMBP_SSD_ENABLED": "1" if "ssd" in kinds else "0",
             "UMBP_DRAM_CAPACITY": str(self.dram_bytes),
@@ -658,13 +609,7 @@ class Deployment:
         env = {
             # Not hugepages: CI has no reservation, and falling back is silent.
             "UMBP_DRAM_USE_HUGEPAGES": "0",
-            # Pin the paged medium's page size instead of taking the 2 MiB
-            # default, so pool_bytes() computes against the size the server
-            # actually allocates in.  Left implicit, a 64 KiB object pads out
-            # to a 2 MiB page and the pool runs 32x short.  The masterless arm
-            # reads this name, the master-backed one reads
-            # UMBP_DISTRIBUTED_DRAM_PAGE_SIZE below, and they must agree or
-            # the two arms are not measuring the same store.
+            # Match both server page sizes to pool_bytes() so padding costs are comparable.
             "UMBP_EMBEDDED_DRAM_PAGE_SIZE": str(self.page_bytes),
             # The readiness line below is INFO, and the default level is WARN,
             # so without this the wait can only ever time out.

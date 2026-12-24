@@ -20,16 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// BatchPut staging/registration coverage across three routing scenarios:
-//   1. Cross-node BatchPut with un-registered caller src → staging fallback
-//      still completes every key.
-//   2. Cross-node BatchPut with registered caller src → zero-copy path.
-//   3. Same-node BatchPut (local memcpy branch) with un-registered src.
-//
-// The legacy one-shot "src not registered" batch-level WARN (+ 60s throttle)
-// has been removed from PoolClient; these tests now assert that BatchPut
-// succeeds and that no such WARN is emitted on any path.  Assertions filter
-// spdlog output by the substring "BatchPut: src not registered for key=".
+// Host buffers can use staging without triggering a registration warning.
 
 #include <gtest/gtest.h>
 #include <hip/hip_runtime_api.h>
@@ -216,9 +207,6 @@ class BatchPutWarnTest : public ::testing::Test {
   std::unique_ptr<PoolClient> target_;
 };
 
-// Un-registered src on a remote-bound batch still completes (staging
-// fallback): every key succeeds and no batch-level WARN is emitted (the
-// previous one-shot "src not registered" WARN + 60s throttle was removed).
 TEST_F(BatchPutWarnTest, StagingFallbackSucceedsWithoutWarn) {
   UmbpLogCapture cap;
 
@@ -235,8 +223,50 @@ TEST_F(BatchPutWarnTest, StagingFallbackSucceedsWithoutWarn) {
   EXPECT_EQ(cap.CountSubstring(kBatchPutWarnSubstr), 0u);
 }
 
-// Registered caller src goes through the zero-copy branch — no batch
-// WARN should fire at any point.
+// BatchDiscard with a master: a local copy is freed at once, a copy on the
+// other node through its peer service, and a copy a lookup has just leased is
+// kept until the lease runs out.
+TEST_F(BatchPutWarnTest, BatchDiscardFreesLocalAndRemoteCopiesWithAMaster) {
+  std::vector<std::string> keys;
+  std::vector<const void*> srcs;
+  std::vector<size_t> sizes;
+
+  MakeBatch(caller_buf_, /*n=*/3, &keys, &srcs, &sizes, "disc-local-");
+  for (bool ok : target_->BatchPut(keys, srcs, sizes)) ASSERT_TRUE(ok);
+  std::vector<bool> gone = target_->BatchDiscard(keys);
+  ASSERT_EQ(gone.size(), 3u);
+  for (size_t i = 0; i < gone.size(); ++i) EXPECT_TRUE(gone[i]) << "local " << keys[i];
+
+  MakeBatch(caller_buf_, /*n=*/3, &keys, &srcs, &sizes, "disc-leased-");
+  for (bool ok : target_->BatchPut(keys, srcs, sizes)) ASSERT_TRUE(ok);
+  for (bool found : target_->BatchExists(keys)) EXPECT_TRUE(found);  // a lookup: leases them
+  gone = target_->BatchDiscard(keys);
+  for (size_t i = 0; i < gone.size(); ++i) EXPECT_FALSE(gone[i]) << "leased " << keys[i];
+  std::this_thread::sleep_for(std::chrono::milliseconds(5500));
+  gone = target_->BatchDiscard(keys);
+  for (size_t i = 0; i < gone.size(); ++i) EXPECT_TRUE(gone[i]) << "lease over " << keys[i];
+
+  MakeBatch(caller_buf_, /*n=*/3, &keys, &srcs, &sizes, "disc-remote-");
+  std::vector<bool> put = caller_->BatchPut(keys, srcs, sizes);  // the caller has no room: routed
+  bool all_put = true;
+  for (bool ok : put) all_put = all_put && ok;
+  if (!all_put) GTEST_SKIP() << "no transport to the other node here";
+  // The master hears of the new copies on the other node's next heartbeat,
+  // and the write leaves them leased for a moment: ask until they are gone.
+  std::vector<bool> freed(keys.size(), false);
+  for (int attempt = 0; attempt < 24; ++attempt) {
+    gone = caller_->BatchDiscard(keys);
+    bool all_freed = true;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (i < gone.size() && gone[i]) freed[i] = true;
+      all_freed = all_freed && freed[i];
+    }
+    if (all_freed) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  }
+  for (size_t i = 0; i < freed.size(); ++i) EXPECT_TRUE(freed[i]) << "remote " << keys[i];
+}
+
 TEST_F(BatchPutWarnTest, RegisteredSrcsNoWarn) {
   ASSERT_TRUE(caller_->RegisterMemory(registered_buf_, kCallerBuf));
 
@@ -264,10 +294,6 @@ TEST_F(BatchPutWarnTest, RegisteredSrcsNoWarn) {
 TEST_F(BatchPutWarnTest, AllLocalBatchNoWarn) {
   UmbpLogCapture cap;
 
-  // Un-registered ad-hoc slot (not in any PoolClient::RegisterMemory
-  // region) to confirm the WARN path is gated on the remote else branch
-  // and not on the registration check alone.  vector<char> owns the
-  // storage so an early gtest ASSERT does not leak it.
   std::vector<char> unreg(4 * kPerKey, 0);
   std::vector<std::string> keys;
   std::vector<const void*> srcs;
@@ -292,10 +318,7 @@ TEST_F(BatchPutWarnTest, AllLocalBatchNoWarn) {
          "un-registered srcs (the WARN lives in the remote else branch only).";
 }
 
-// Zero-size puts are rejected before local/peer execution: the empty entry
-// fails (false) while the surrounding non-zero keys still succeed.  Return
-// vector length is preserved.  Runs on target_ (self/local path) so the
-// assertion does not depend on remote RDMA.
+// Use target_ directly to keep this check independent of remote RDMA.
 TEST_F(BatchPutWarnTest, ZeroSizePutEntriesFailOthersSucceed) {
   std::vector<char> buf(3 * kPerKey, 0);
   std::memset(buf.data(), 0x21, kPerKey);
@@ -325,10 +348,7 @@ TEST_F(BatchPutWarnTest, KeyAlreadyBeingStoredIsNotAFailure) {
   EXPECT_TRUE(results[1]);
 }
 
-// Zero-size gets are rejected before local fallback or remote read: they fail
-// (false) while previously-seeded non-zero keys still resolve.  Return vector
-// length is preserved.  Local self put+get on target_ keeps the round trip
-// free of RDMA/registration.
+// Read locally on target_ to isolate zero-size handling from RDMA.
 TEST_F(BatchPutWarnTest, ZeroSizeGetEntriesFailOthersSucceed) {
   std::vector<char> src(2 * kPerKey, 0);
   std::memset(src.data(), 0x31, kPerKey);
@@ -353,14 +373,7 @@ TEST_F(BatchPutWarnTest, ZeroSizeGetEntriesFailOthersSucceed) {
   EXPECT_TRUE(gres[2]) << "key=" << gkeys[2];
 }
 
-// ---------------------------------------------------------------------------
-// Multi-page objects exercise run coalescing in LocalCopyEngine. Every other
-// test here uses exactly one page per key, so the merge path never runs there.
-//
-// A wrong run boundary or a miscomputed run length still returns true, so these
-// assert bytes rather than status. The fill pattern varies per byte so a
-// shifted, duplicated or truncated run is visible.
-// ---------------------------------------------------------------------------
+// Check a varying byte pattern because an incorrect coalesced run can still report success.
 
 namespace {
 void FillPattern(char* buf, size_t bytes, uint8_t seed) {
@@ -419,12 +432,6 @@ TEST_F(BatchPutWarnTest, MultiPageObjectWithPartialTailRoundTripsByteExact) {
   EXPECT_EQ(dst.back(), static_cast<char>(0x7E)) << "run overran the destination";
 }
 
-// ---------------------------------------------------------------------------
-// GPU user buffers. Neither branch had coverage for a device pointer driven
-// through PoolClient, which is the whole point of the port: an unregistered
-// device pointer used to be described as host bytes and memcpy'd.
-// ---------------------------------------------------------------------------
-
 namespace {
 
 // Device memory is not available on every machine that runs this suite (and is
@@ -462,11 +469,7 @@ class DeviceBuffer {
 
 }  // namespace
 
-// The self-target path with a device source and destination. This is the case
-// BuildLocalPageTransfers used to mislabel: the user ref was built with
-// TransferRef::HostBytes directly, so LocalCopyEngine claimed the pair and
-// memcpy'd from device memory. Multi-page so it also covers coalescing on the
-// GPU side.
+// The multi-page local copy must coalesce runs without treating a device pointer as host memory.
 TEST_F(BatchPutWarnTest, DeviceBufferRoundTripsByteExactOnLocalPath) {
   if (!DeviceMemoryAvailable()) GTEST_SKIP() << "no HIP device available";
 
@@ -498,21 +501,8 @@ TEST_F(BatchPutWarnTest, DeviceBufferRoundTripsByteExactOnLocalPath) {
       << "device round trip through the local path was not byte-exact";
 }
 
-// An UNREGISTERED device source on a remote-bound batch must be rejected, not
-// host-staged. Before the port the bounce predicate tested only HasHostPtr(),
-// so this std::memcpy'd out of hipMalloc'd memory — which faults rather than
-// corrupting, so the old behaviour would take the whole suite down here.
-//
-// The fixture pins caller_ to a single page precisely to force remote routing,
-// which is what StagingFallbackSucceedsWithoutWarn depends on: the same shape
-// with a HOST buffer succeeds for every key by staging. So the contrast is the
-// assertion — identical batch, device memory instead of host memory, and every
-// key must now fail.
-//
-// The log check is what makes the failure meaningful rather than incidental: it
-// pins the reason to MoriIoEngine finding no engine for the pair. UmbpLogCapture
-// forces the module to WARN, which is why the message is observable here and
-// not in a default-level run.
+// Host staging would dereference a device pointer. Check the warning to distinguish a rejected
+// transfer from an unrelated failure.
 TEST_F(BatchPutWarnTest, UnregisteredDeviceSourceIsRejectedNotHostStaged) {
   if (!DeviceMemoryAvailable()) GTEST_SKIP() << "no HIP device available";
 

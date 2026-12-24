@@ -29,7 +29,9 @@ the shape a QKV projection under Ulysses sequence parallelism needs.
 (``kernels_fused.py``), or ``bf16``, plain bf16 operands and no scales
 (``kernels_fused_bf16.py``, always 256x256 tiles). bf16 also takes a shard that
 is not whole 256-wide tiles (MiniMax-H3's 2688 columns) and an ``M`` that is not
-whole row tiles, in 128-row granules.
+whole row tiles, in 128-row granules. ``waves=4`` runs bf16 on the 4-wave GEMM
+(``kernels_fused_bf16_4w.py``), which returns the same bytes faster at
+MiniMax-H3's shapes (README, "BF16 on four waves").
 
 Two modes, both over the copy engines:
 
@@ -64,6 +66,7 @@ import flydsl.expr as fx
 import torch
 
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
+from mori.cco.device.fusion import PRODUCER_FENCES
 from mori.cco.device.flydsl.launch import PinnedLaunch
 from mori.cco.device.fusion import MAX_PLAN_CHUNKS
 from mori.tensor_utils import from_gpu_ptr
@@ -72,12 +75,13 @@ from ..gemm_ar._gemm_a16w16_8wave import BLOCK_K as BF16_BLOCK_K
 from ..gemm_ar.op import MIN_K, FP8_DTYPES, _flatten_mxfp8_a_scale
 from .kernels_fused import BLOCK_K, compile_fused_gemm_a2a
 from .kernels_fused_bf16 import compile_bf16_gemm_a2a
+from .kernels_fused_bf16_4w import compile_bf16_gemm_a2a_4w
 from .kernels_sdma import build_sdma_phases
 from .layout import (
     BLOCK_N_NARROW,
     COUNTER_CAPACITY,
     DEFAULT_BLOCK_N,
-    LARGE_BLOCK_M,
+    BF16_BLOCK_M,  # noqa: F401 -- the tile's home was here
     MXFP8_BLOCK,
     MXFP8_BLOCK_M,
     TILE_M_GRANULE,
@@ -94,9 +98,8 @@ from .layout import (
 #: mxfp8 scales, or plain ``bf16``. blockscale compiles but has not been
 #: measured on this operator.
 QUANTS = ("ptpc", "mxfp8", "bf16")
-#: The bf16 GEMM's tile, at every M: 256x256 runs at hipBLASLt's speed and the
-#: 128-wide tiles do not (README, "BF16").
-BF16_BLOCK_M = LARGE_BLOCK_M
+#: The GEMM's waves per block: 8, or for bf16 4 (``kernels_fused_bf16_4w``).
+WAVES = (8, 4)
 MODES = ("fused", "split")
 #: How the fused path chunks a destination's slab when ``chunks`` is not given:
 #: one chunk per GEMM wave, or ``default_chunks``' even split (the rule before
@@ -105,6 +108,8 @@ CHUNK_RULES = ("waves", "even")
 #: The election counter's memory ordering (kernels_fused). ``acq_rel`` is the
 #: ordering before ``monotonic`` became the default, kept for comparison.
 CTR_ORDERS = ("monotonic", "acq_rel")
+#: The fused tail's publication fences (cco_fusion_gemm_a2a_tile_done's fence).
+FENCES = tuple(PRODUCER_FENCES)
 #: The fused GEMM's tile order: ``layout.default_schedule``'s pick, the kernel's
 #: own (destination-rotated), or ``layout.boundary_schedule`` where it applies.
 SCHEDULES = ("auto", "rotated", "boundary")
@@ -143,6 +148,7 @@ class GemmA2AOp:
         k: int,
         m_max: int,
         quant: str = "ptpc",
+        waves: int = 8,
         mode: str = "fused",
         sdma_queues: int = 1,
         max_shapes: int = 8,
@@ -151,6 +157,8 @@ class GemmA2AOp:
         chunk_rule: str = "waves",
         ctr_order: str = "monotonic",
         schedule: str = "auto",
+        fence: str = "none",
+        peer_uncached: bool = True,
     ):
         """``chunks`` fixes the fused path's chunk count: even chunks, at most
         MAX_PLAN_CHUNKS (16, what a fused chunk plan holds), rounded down to a
@@ -167,6 +175,20 @@ class GemmA2AOp:
         capture cannot record: when that call is captured, ``"auto"`` keeps the
         kernel's own order for the M (with a warning), ``"boundary"`` raises.
 
+        ``waves=4`` takes the bf16 GEMM's 4-wave mainloop
+        (``kernels_fused_bf16_4w``): the same tile, walk, chunks and bytes as
+        the 8-wave one, faster at MiniMax-H3's shapes. fp8 runs 8 waves only.
+        Its offsets are 32-bit: A (``m_max`` rows, in whole row tiles) and B
+        under 2^31 elements each.
+
+        ``fence`` and ``peer_uncached`` are the fused path's publication: how
+        the staged C reaches the copy engine (``kernels_fused``). The default
+        stores it write-through (``sc0|sc1``) and fences nothing, as hipBLASLt's
+        fused GemmA2A does; ``peer_uncached=False, fence="leader"`` reproduces
+        the cached stores and the per-tile system fence before it. Cached stores
+        with ``fence="none"`` are refused unless the window the op allocates is
+        uncached.
+
         ``war_credit=False`` drops the recv-reuse credit. It exists only so
         the race test can show the credit is what keeps it from failing."""
         self._closed = True  # a failed constructor leaves close() a no-op
@@ -177,6 +199,12 @@ class GemmA2AOp:
 
         if quant not in QUANTS:
             raise ValueError(f"quant={quant!r} is not one of {QUANTS}")
+        if waves not in WAVES:
+            raise ValueError(f"waves={waves!r} is not one of {WAVES}")
+        if waves != 8 and quant != "bf16":
+            raise ValueError(
+                f"waves={waves} is the bf16 GEMM's; quant={quant!r} runs 8 waves"
+            )
         if mode not in MODES:
             raise ValueError(f"mode={mode!r} is not one of {MODES}")
         if m_max < 1 or sdma_queues < 1 or max_shapes < 1:
@@ -192,6 +220,8 @@ class GemmA2AOp:
             raise ValueError(f"ctr_order={ctr_order!r} is not one of {CTR_ORDERS}")
         if schedule not in SCHEDULES:
             raise ValueError(f"schedule={schedule!r} is not one of {SCHEDULES}")
+        if fence not in FENCES:
+            raise ValueError(f"fence={fence!r} is not one of {FENCES}")
         # The K step: 128 fp8 or 64 bf16 elements, 128 bytes either way.
         block_k, min_k = (
             (BF16_BLOCK_K, 2 * BF16_BLOCK_K) if quant == "bf16" else (BLOCK_K, MIN_K)
@@ -210,6 +240,7 @@ class GemmA2AOp:
         self.world_size = comm.nranks
         self.n, self.k = n, k
         self.quant, self.mode = quant, mode
+        self.waves = waves
         self.sdma_queues = sdma_queues
         self.max_shapes = max_shapes
         self.chunks = chunks
@@ -217,6 +248,7 @@ class GemmA2AOp:
         self.chunk_rule = chunk_rule
         self.ctr_order = ctr_order
         self.schedule = schedule
+        self.fence, self.peer_uncached = fence, peer_uncached
         self._orders: dict = {}
         #: M rounds up to this: the tile's M granule, 256 under mxfp8.
         self.m_granule = MXFP8_BLOCK_M if quant == "mxfp8" else TILE_M_GRANULE
@@ -245,6 +277,16 @@ class GemmA2AOp:
                 f"{self.world_size * DEFAULT_BLOCK_N}: each destination's shard is whole "
                 f"{DEFAULT_BLOCK_N}-wide tiles of the fp8 GEMM"
             )
+        # The 4-wave GEMM's row offsets and buffer sizes are 32-bit: A, up to
+        # its last row tile, and B each under 2^31 elements (4 GiB).
+        if waves == 4:
+            a_elems = -(-self.m_max // BF16_BLOCK_M) * BF16_BLOCK_M * k
+            if max(a_elems, n * k) >= 1 << 31:
+                raise ValueError(
+                    f"waves=4 addresses A and B with 32-bit offsets: A's {a_elems} "
+                    f"elements (m_max={self.m_max} in {BF16_BLOCK_M}-row tiles) and "
+                    f"B's {n * k} must each be below 2^31"
+                )
         self._nbp = _n_blocks_per_peer(n, self.world_size)
         self._sched_capacity = _sched_capacity(self.m_max, n, self.world_size)
         cap = self._cfg(self.m_max, slot=0)
@@ -252,6 +294,19 @@ class GemmA2AOp:
         self.window_bytes = cap.window_bytes
         try:
             self.mem = comm.alloc_mem(self.window_bytes)
+            # Cached stores with no fence publish only into uncached memory:
+            # ask this window, which is what the kernel stores to.
+            if (
+                mode == "fused"
+                and fence == "none"
+                and not peer_uncached
+                and not self.mem.uncached
+            ):
+                raise ValueError(
+                    "fence='none' with peer_uncached=False leaves the staged C in "
+                    "L2 on a cached cco window, where the copy engine cannot see "
+                    "it: store write-through (peer_uncached=True) or fence"
+                )
             self.win = comm.register_window(self.mem.ptr, self.mem.size)
             # Counters, flags and credits are read before they are first
             # written, so the window has to start zeroed.
@@ -333,8 +388,6 @@ class GemmA2AOp:
         return (m + g - 1) // g * g
 
     def block_m_for(self, m: int) -> int:
-        if self.quant == "bf16":
-            return BF16_BLOCK_M
         return default_block_m(
             m,
             self.n,
@@ -506,8 +559,12 @@ class GemmA2AOp:
             war_credit=self.war_credit,
             ctr_order=self.ctr_order,
             sched_off=cfg.sched_off if order is not None else 0,
+            fence=self.fence,
+            peer_uncached=self.peer_uncached,
         )
-        if self.quant == "bf16":
+        if self.quant == "bf16" and self.waves == 4:
+            gemm = compile_bf16_gemm_a2a_4w(cfg, self.rank, **common)
+        elif self.quant == "bf16":
             gemm = compile_bf16_gemm_a2a(cfg, self.rank, **common)
         else:
             gemm = compile_fused_gemm_a2a(cfg, self.rank, quant=self.quant, **common)

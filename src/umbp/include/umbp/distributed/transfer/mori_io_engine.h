@@ -29,6 +29,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "mori/io/engine.hpp"
@@ -60,6 +61,9 @@ struct HostFabricView {
 struct HostFabricViews {
   // The view holding `address`, or null when no GPU can address it.
   std::function<std::shared_ptr<const HostFabricView>(uintptr_t address)> find;
+  // The same, through the local GPU chosen for the other end's device ordinal
+  // (-1: unknown). Unset: `find` answers for every peer device.
+  std::function<std::shared_ptr<const HostFabricView>(uintptr_t address, int peer_device)> find_for;
   // With no other transport, a host endpoint the fabric cannot carry is rejected.
   bool required = false;
 };
@@ -79,20 +83,7 @@ std::unique_ptr<TransferPlanBuilder> MakeFabricPlanBuilder(const std::string& lo
 
 // The mori-io (RDMA and UALink fabric) implementation of TransferEngine, and
 // the only place in UMBP that names mori::io::IOEngine.
-//
-// Everything moved here from PoolClient in Phase 6 is something that had to
-// know about the wire:
-//   * the IOEngine itself, its RDMA backend config, and engine-desc packing
-//   * remote engine registration and the peer buffer-descriptor cache — a
-//     peer's MemoryDesc is a transfer-layer fact, not a routing fact
-//   * GroupTransfersByPair, now Plan(): collapsing a scatter into one transfer
-//     per (srcMR, dstMR) is an RDMA optimization, which is why Plan is virtual
-//   * the bounce buffer, because the transfer layer is the ONLY layer with a
-//     completion signal.  A staging pool inside a storage backend has to guess
-//     with a TTL, which is the deleted PrepareSsdRead lease under another name.
-//
-// Threading: RegisterMemory/Deregister, the remote caches and the bounce pool
-// each take their own lock; Plan() is pure and takes none.
+// Fabric planning can acquire host_views_mutex_ and lazily register and cache host views.
 class MoriIoEngine final : public TransferEngine, public PeerDirectory {
  public:
   // `bounce_bytes` sizes the single staging region used when a caller's buffer
@@ -128,11 +119,8 @@ class MoriIoEngine final : public TransferEngine, public PeerDirectory {
   bool LocalLoopback() const { return local_loopback_; }
   uint64_t LocalLoopbackMinBytes() const { return local_loopback_min_bytes_; }
 
-  // Create the IOEngine + RDMA backend and register the bounce buffer.
-  // Returns false if the engine could not be created; the object is then
-  // inert (Active() == false) rather than unusable — a node with no RDMA still
-  // registers memory (host_ptr only) and serves purely local transfers through
-  // a different engine.
+  // Init selects the configured transport. A fabric-only engine skips RDMA setup and the bounce
+  // pool.
   bool Init();
   void Shutdown();
 
@@ -144,13 +132,12 @@ class MoriIoEngine final : public TransferEngine, public PeerDirectory {
 
   TransferRef RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
                              int device) override;
+  TransferRef RegisterFabricMemory(void* base, size_t size, int device,
+                                   const mori::io::MemoryDesc& exported) override;
   void Deregister(const TransferRef& ref) override;
 
-  // True iff exactly one endpoint is a registered REMOTE memory and the other
-  // is local — either registered (zero copy) or, when a bounce buffer is
-  // configured, merely addressable (staged).  With SetLocalLoopback(true) it is
-  // also true for a registered local host buffer paired with a registered local
-  // GPU buffer.
+  // A remote transfer can use a local registration, a fabric host view or host staging. Local
+  // loopback also accepts registered host/GPU pairs.
   bool CanHandle(const TransferRef& src, const TransferRef& dst) const override;
   // As CanHandle, except a local loopback pair below the minimum item size is
   // declined (see SetLocalLoopback).  A remote pair is size-independent.
@@ -167,12 +154,6 @@ class MoriIoEngine final : public TransferEngine, public PeerDirectory {
   std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override;
 
   // ---- PeerDirectory ----
-  //
-  // mori-io's half of "learning how to reach a node": the peer's EngineDesc has
-  // to be registered with the local engine and its published MemoryDescs
-  // unpacked before any transfer can name them.  This state used to live in
-  // PoolClient::PeerConnection, which meant the client had to understand
-  // descriptors it never dereferenced.
 
   std::vector<uint8_t> PackedLocalEngineDesc() const override;
   bool EnsureRemoteEngine(const std::string& node_id,
@@ -211,10 +192,7 @@ class MoriIoEngine final : public TransferEngine, public PeerDirectory {
   struct RemoteNode {
     mori::io::EngineDesc engine_desc;
     bool engine_registered = false;
-    // One shelf per peer-side backend, each indexed by that backend's own
-    // buffer_index.  A single flat vector here was the client half of the
-    // mixed-media corruption: two backends both publish a buffer 0, and
-    // whichever descriptor arrived first answered for both.
+    // Index by backend first because each backend numbers buffers independently.
     std::array<std::vector<TransferRef>, kMaxBackendsPerPeer> buffers;
   };
 
@@ -225,7 +203,7 @@ class MoriIoEngine final : public TransferEngine, public PeerDirectory {
   // (kPull), release.  Returns false and fills `failure` on any error.
   bool RunBouncePlanInline(const TransferPlan& plan, TransferFailure* failure);
 
-  std::shared_ptr<const HostFabricView> HostViewFor(uintptr_t address) const;
+  std::shared_ptr<const HostFabricView> HostViewFor(uintptr_t address, int peer_device = -1) const;
 
   std::string local_engine_key_;
   bool local_loopback_ = false;  // set once, before Init() and before any transfer
@@ -236,13 +214,15 @@ class MoriIoEngine final : public TransferEngine, public PeerDirectory {
   bool fabric_enabled_ = false;
   bool rdma_enabled_ = false;
 
-  // Host views, keyed by the host base of the registered piece. Planning is
-  // still free of IO: a view is created on first use and then only read.
+  // Views are registered lazily and keyed by the host base of each piece.
   int host_view_device_ = -1;
+  // The GPUs that serve host endpoints; one entry (host_view_device_) unless
+  // UMBP_FABRIC_HOST_DEVICES lists more.
+  std::vector<int> host_view_devices_;
   HostFabricViews host_views_api_;
   mutable std::mutex host_views_mutex_;
   mutable HostPieceLookup host_piece_lookup_;
-  mutable std::map<uintptr_t, std::shared_ptr<const HostFabricView>> host_views_;
+  mutable std::map<std::pair<int, uintptr_t>, std::shared_ptr<const HostFabricView>> host_views_;
 
   mutable std::mutex remotes_mutex_;
   std::unordered_map<std::string, RemoteNode> remotes_;

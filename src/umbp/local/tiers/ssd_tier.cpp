@@ -34,6 +34,7 @@
 #include <cstring>
 #include <filesystem>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -101,9 +102,10 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
   writer_ = std::make_unique<segment::Writer>(*io_driver_, ssd_config_.verify_crc);
   fs::create_directories(dir_);
 
-  segment_size_ = ssd_config_.segment_size_bytes;
+  // The data file is one segment the size of the tier, never rolled.
+  segment_size_ = offset_allocator_layout() ? capacity_ : ssd_config_.segment_size_bytes;
   const uint64_t slice = (capacity_ / kMinSegmentsPerTier) & ~(segment::kRecordAlign - 1);
-  if (slice >= segment::kRecordAlign && slice < segment_size_) {
+  if (!offset_allocator_layout() && slice >= segment::kRecordAlign && slice < segment_size_) {
     MORI_UMBP_INFO(
         "[SSDTier] {}: segment size {}B capped to {}B (1/{} of capacity {}B) so eviction can "
         "free disk a segment at a time",
@@ -130,6 +132,28 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
         "(queue depth 1). Every read is now a synchronous device round trip, which will look "
         "far slower than it needs to — prefer ssd.io.backend=io_uring for direct I/O",
         dir_);
+  }
+
+  if (offset_allocator_layout()) {
+    std::lock_guard<std::mutex> lock(mu_);
+    OpenOffsetAllocatorFileLocked();
+    return;
+  }
+
+  // A data file left by the offset_allocator layout holds this drive's whole
+  // share, so new segments could find no room.  That layout discards the file
+  // contents at each start, so nothing in it is usable.  Remove it.
+  if (const std::string stale = dir_ + "/offset_allocator.dat"; fs::exists(stale)) {
+    std::error_code ec;
+    if (fs::remove(stale, ec)) {
+      MORI_UMBP_WARN("[SSDTier] {}: removed {}, the data file of the offset_allocator layout", dir_,
+                     stale);
+    } else {
+      MORI_UMBP_ERROR(
+          "[SSDTier] {}: cannot remove {}, the data file of the offset_allocator "
+          "layout: {}; it still holds disk",
+          dir_, stale, ec.message());
+    }
   }
 
   std::vector<segment::Meta> doomed;
@@ -274,7 +298,135 @@ bool SSDTier::OpenOrCreateSegmentLocked(uint64_t segment_id) {
   return true;
 }
 
+void SSDTier::OpenOffsetAllocatorFileLocked() {
+  const std::string path = dir_ + "/offset_allocator.dat";
+  // The layout keeps no index on disk.  So the tier can trust nothing from a
+  // previous run (an allocation may have been freed and half rewritten).  Start
+  // empty.
+  if (fs::exists(path)) {
+    MORI_UMBP_WARN(
+        "[SSDTier] {}: offset_allocator layout starts empty; discarding the contents of {}", dir_,
+        path);
+  }
+  // Segment files left by the segment layout hold disk that the data file needs,
+  // and this layout cannot read them.  Remove them, as the segment layout removes
+  // this layout's data file.
+  size_t old_segments = 0, removed = 0;
+  for (const auto& e : fs::directory_iterator(dir_)) {
+    const std::string name = e.path().filename().string();
+    if (name.rfind("segment_", 0) != 0 || name.size() <= 12 ||
+        name.compare(name.size() - 4, 4, ".log") != 0) {
+      continue;
+    }
+    std::error_code ec;
+    if (fs::remove(e.path(), ec)) {
+      ++removed;
+    } else {
+      ++old_segments;
+      MORI_UMBP_ERROR("[SSDTier] {}: cannot remove {}, a file of the segment layout: {}", dir_,
+                      e.path().string(), ec.message());
+    }
+  }
+  if (removed > 0) {
+    MORI_UMBP_WARN("[SSDTier] {}: removed {} segment files of the segment layout", dir_, removed);
+  }
+
+  const auto fail = [&](const char* what) {
+    const std::string msg = "[SSDTier] " + dir_ + ": cannot " + what + " " + path + " (" +
+                            std::to_string(capacity_) + "B): " + std::strerror(errno) +
+                            (old_segments > 0 ? "; " + std::to_string(old_segments) +
+                                                    " segment files of the segment layout in "
+                                                    "this directory still hold disk"
+                                              : "");
+    MORI_UMBP_ERROR("{}", msg);
+    throw std::runtime_error(msg);
+  };
+  const int fd = open(path.c_str(), O_RDWR | O_CREAT | SegmentOpenFlags(), 0644);
+  if (fd < 0) fail("open data file");
+  // Allocate every block now, so a write can never hit ENOSPC halfway through
+  // a record.  The truncate drops a tail left by a larger capacity.
+  if (fallocate(fd, 0, 0, static_cast<off_t>(capacity_)) != 0 ||
+      ftruncate(fd, static_cast<off_t>(capacity_)) != 0) {
+    const int err = errno;
+    close(fd);
+    unlink(path.c_str());  // its contents are discarded anyway, so return what it got
+    errno = err;
+    fail("preallocate data file");
+  }
+  InstallOffsetAllocatorFileLocked(fd, path);
+}
+
+void SSDTier::InstallOffsetAllocatorFileLocked(int fd, const std::string& path) {
+  segment::Meta seg;
+  seg.id = 0;
+  seg.path = path;
+  seg.fd = fd;
+  seg.write_offset = capacity_;
+  index_.InsertSegment(seg);
+  index_.AdvanceNextSegmentId(1);
+  index_.set_active_segment_id(0);
+
+  std::chrono::milliseconds grace{0};
+  {
+    std::lock_guard<std::mutex> lock(graveyard_mu_);
+    grace = retired_grace_;
+  }
+  records_ = std::make_unique<offset::RecordAllocator>(dir_, capacity_, grace);
+  MORI_UMBP_INFO(
+      "[SSDTier] {}: layout=offset_allocator file={} size={}B direct_io={} (starts empty)", dir_,
+      path, capacity_, direct_io_);
+}
+
+bool SSDTier::ReserveLocked(const std::string& key, size_t size, segment::Meta* seg,
+                            segment::PreparedRecord* pr) {
+  if (!offset_allocator_layout()) return writer_->Reserve(key, size, seg, index_, pr);
+  if (!records_) return false;
+  DrainHoldReleasesLocked();
+  auto allocation = records_->Allocate(segment::RecordBytes(key.size(), size));
+  if (!allocation) return false;
+  const uint64_t address = allocation->handle.address();
+  // The allocation frees itself if the index refuses the record.
+  if (!writer_->Reserve(key, size, seg, index_, pr, address)) return false;
+  records_->Adopt(pr->reservation.meta.value_offset, key, std::move(*allocation));
+  return true;
+}
+
+void SSDTier::PinLocked(uint64_t segment_id, uint64_t value_offset, std::vector<uint64_t>* pinned) {
+  if (offset_allocator_layout()) {
+    if (records_) records_->Pin(value_offset);
+    pinned->push_back(value_offset);
+    return;
+  }
+  index_.PinSegment(segment_id);
+  pinned->push_back(segment_id);
+}
+
+void SSDTier::FreeAllocationIfDeadLocked(uint64_t value_offset) {
+  if (records_) records_->FreeIfDead(value_offset, IsLiveLocked());
+}
+
+void SSDTier::DrainHoldReleasesLocked() const {
+  if (hold_releases_->count.load(std::memory_order_acquire) == 0) return;
+  std::vector<uint64_t> offsets;
+  {
+    std::lock_guard<std::mutex> lock(hold_releases_->mu);
+    offsets.swap(hold_releases_->offsets);
+    hold_releases_->count.store(0, std::memory_order_relaxed);
+  }
+  if (!records_) return;
+  const auto is_live = IsLiveLocked();
+  for (uint64_t value_offset : offsets) records_->Unpin(value_offset, is_live);
+}
+
+offset::RecordAllocator::IsLive SSDTier::IsLiveLocked() const {
+  return [this](const std::string& key, uint64_t value_offset) {
+    const auto* meta = index_.FindKey(key);
+    return meta != nullptr && meta->value_offset == value_offset;
+  };
+}
+
 bool SSDTier::EnsureActiveSegment(size_t need_bytes, std::vector<segment::Meta>* doomed) {
+  if (offset_allocator_layout()) return GetSegmentLocked(index_.active_segment_id()) != nullptr;
   auto* seg = GetSegmentLocked(index_.active_segment_id());
   if (!seg) {
     if (!HasRoomForNewSegment()) return false;
@@ -321,7 +473,7 @@ bool SSDTier::HasRoomForNewSegment() const {
 }
 
 void SSDTier::CollectReclaimableLocked(uint64_t segment_id, std::vector<segment::Meta>* doomed) {
-  if (doomed == nullptr) return;
+  if (offset_allocator_layout() || doomed == nullptr) return;
   if (segment_id == index_.active_segment_id()) {
     // Still being appended to, so it cannot go -- unless everything written to
     // it is already gone, in which case roll past it and let it go.
@@ -332,6 +484,12 @@ void SSDTier::CollectReclaimableLocked(uint64_t segment_id, std::vector<segment:
 }
 
 void SSDTier::UnpinLocked(const std::vector<uint64_t>& pinned, std::vector<segment::Meta>* doomed) {
+  if (offset_allocator_layout()) {
+    if (!records_) return;
+    const auto is_live = IsLiveLocked();
+    for (uint64_t value_offset : pinned) records_->Unpin(value_offset, is_live);
+    return;
+  }
   for (uint64_t id : pinned) index_.UnpinSegment(id);
   for (uint64_t id : pinned) CollectReclaimableLocked(id, doomed);
 }
@@ -405,9 +563,16 @@ void SSDTier::SweepGraveyard(bool all, bool run_hook) const {
 
 void SSDTier::SetRetiredFileHook(std::function<void(int fd)> on_close,
                                  std::chrono::milliseconds grace) {
-  std::lock_guard<std::mutex> lock(graveyard_mu_);
-  retired_hook_ = std::move(on_close);
-  retired_grace_ = grace.count() > 0 ? grace : std::chrono::milliseconds{0};
+  if (grace.count() < 0) grace = std::chrono::milliseconds{0};
+  {
+    std::lock_guard<std::mutex> lock(graveyard_mu_);
+    retired_hook_ = std::move(on_close);
+    retired_grace_ = grace;
+  }
+  // The offset_allocator layout frees an allocation after the same grace.
+  // The lock order is mu_, then graveyard_mu_, so mu_ is taken here, after.
+  std::lock_guard<std::mutex> lock(mu_);
+  if (records_) records_->SetGrace(grace);
 }
 
 bool SSDTier::ScanDiskLocked() {
@@ -435,11 +600,11 @@ bool SSDTier::Write(const std::string& key, const void* data, size_t size) {
     auto* seg = EnsureActiveSegment(record_size, &doomed)
                     ? GetSegmentLocked(index_.active_segment_id())
                     : nullptr;
-    if (seg && writer_->Reserve(key, size, seg, index_, &pr)) {
+    if (seg && ReserveLocked(key, size, seg, &pr)) {
       write_fd = seg->fd;
-      pinned.push_back(seg->id);
-      if (pr.reservation.had_previous) pinned.push_back(pr.reservation.previous_meta.segment_id);
-      for (uint64_t id : pinned) index_.PinSegment(id);
+      PinLocked(seg->id, pr.reservation.meta.value_offset, &pinned);
+      const auto& prev = pr.reservation.previous_meta;
+      if (pr.reservation.had_previous) PinLocked(prev.segment_id, prev.value_offset, &pinned);
     }
   }
   DisposeSegments(&doomed);
@@ -495,10 +660,7 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
   const auto t_begin = ssdperf::Now();
   double build_ms = 0.0, lock_ms = 0.0, reserve_ms = 0.0, io_ms = 0.0, sync_ms = 0.0;
 
-  // Phase 1a (NO lock): checksum + assemble every record.  This is the expensive
-  // half of the old Prepare() and it touches no shared state, so keeping it out
-  // of mu_ stops a write batch from blocking concurrent reads on this drive for
-  // the whole of its CRC + copy time.
+  // Build records outside mu_ so checksum and copy work cannot block readers.
   std::vector<segment::PreparedRecord> built(keys.size());
   ParallelFor(keys.size(), TierThreads(),
               [&](size_t i) { writer_->Build(keys[i], data_ptrs[i], sizes[i], &built[i]); });
@@ -526,15 +688,17 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
       prepared_index.reserve(keys.size());
       // A key that does not fit is left false and the rest still go.
       for (size_t i = 0; i < keys.size(); ++i) {
-        if (!writer_->Reserve(keys[i], sizes[i], seg, index_, &built[i])) continue;
-        if (built[i].reservation.had_previous) {
-          pinned.push_back(built[i].reservation.previous_meta.segment_id);
+        if (!ReserveLocked(keys[i], sizes[i], seg, &built[i])) continue;
+        const auto& res = built[i].reservation;
+        if (res.had_previous) {
+          PinLocked(res.previous_meta.segment_id, res.previous_meta.value_offset, &pinned);
         }
+        // Each record has its own allocation.  A segment is pinned once, below.
+        if (offset_allocator_layout()) PinLocked(seg->id, res.meta.value_offset, &pinned);
         prepared.push_back(std::move(built[i]));
         prepared_index.push_back(i);
       }
-      if (!prepared.empty()) pinned.push_back(seg->id);
-      for (uint64_t id : pinned) index_.PinSegment(id);
+      if (!prepared.empty() && !offset_allocator_layout()) PinLocked(seg->id, 0, &pinned);
     }
     reserve_ms = ssdperf::MsSince(t_locked);
   }
@@ -650,8 +814,7 @@ bool SSDTier::ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size
     value_offset = meta->value_offset;
     expected_crc = meta->crc32;
     crc_valid = meta->crc_valid;
-    index_.PinSegment(seg->id);
-    pinned.push_back(seg->id);
+    PinLocked(seg->id, meta->value_offset, &pinned);
     index_.TouchLRU(key);
   }
   ScopeExit release([&] { ReleasePins(pinned); });
@@ -705,8 +868,7 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
       auto* seg = GetSegmentLocked(meta->segment_id);
       if (!seg || seg->fd < 0) continue;
       index_.TouchLRU(keys[i]);
-      index_.PinSegment(seg->id);
-      pinned.push_back(seg->id);
+      PinLocked(seg->id, meta->value_offset, &pinned);
 
       ReadLookup lk;
       lk.orig_idx = i;
@@ -780,10 +942,7 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
 
   io_ms = ssdperf::MsSince(t_io);
 
-  // Phase 3 (no lock): copy out of any bounce buffers, then verify checksums.
-  // Both are pure CPU over disjoint indices, so they fan out across
-  // tier_io_threads — this is the phase that was single-threaded while the DRAM
-  // tier's equivalent memcpy ran on read_threads_ workers.
+  // Copy bounced data and verify checksums in parallel across disjoint indices outside the lock.
   const auto t_crc = ssdperf::Now();
   uint64_t verified_bytes = 0;
   for (size_t j = 0; j < lookups.size(); ++j) {
@@ -905,8 +1064,7 @@ std::vector<bool> SSDTier::ReadBatchRangesIntoPtr(
       auto* seg = GetSegmentLocked(meta->segment_id);
       if (!seg || seg->fd < 0) continue;
       index_.TouchLRU(keys[i]);
-      index_.PinSegment(seg->id);
-      pinned.push_back(seg->id);
+      PinLocked(seg->id, meta->value_offset, &pinned);
       located.push_back({i, seg->fd, meta->value_offset, meta->size});
     }
     plan_ms = ssdperf::MsSince(t_locked);
@@ -1116,10 +1274,18 @@ bool SSDTier::Evict(const std::string& key) {
     const auto* meta = index_.FindKey(key);
     if (!meta) return false;
     const uint64_t segment_id = meta->segment_id;
+    const uint64_t value_offset = meta->value_offset;
     index_.EraseKey(key);
-    // Nothing on disk changes for the key itself; its bytes come back with the
-    // whole segment, once this was the segment's last live record.
-    CollectReclaimableLocked(segment_id, &doomed);
+    if (offset_allocator_layout()) {
+      // This frees the allocation now, or when the last read or write on it ends.
+      FreeAllocationIfDeadLocked(value_offset);
+      // Eviction ran: a refused record got its pass.
+      if (records_) records_->NoteEviction();
+    } else {
+      // Nothing on disk changes for the key itself.  Its bytes return with
+      // the whole segment, once this was the segment's last live record.
+      CollectReclaimableLocked(segment_id, &doomed);
+    }
   }
   DisposeSegments(&doomed);
   return true;
@@ -1128,7 +1294,30 @@ bool SSDTier::Evict(const std::string& key) {
 std::pair<size_t, size_t> SSDTier::Capacity() const {
   SweepGraveyard(/*all=*/false);
   std::lock_guard<std::mutex> lock(mu_);
+  if (offset_allocator_layout()) {
+    if (!records_) return {0, capacity_};
+    DrainHoldReleasesLocked();
+    // Freed allocations that wait for the retired grace count as free (see
+    // offset::RecordAllocator::UsedBytes()).
+    return {records_->UsedBytes(), capacity_};
+  }
   return index_.Capacity();
+}
+
+uint64_t SSDTier::ContiguousNeedBytes() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return offset_allocator_layout() && records_ ? records_->ContiguousNeedBytes() : 0;
+}
+
+uint64_t SSDTier::LargestPlaceableBytes() const {
+  if (!offset_allocator_layout()) return TierBackend::LargestPlaceableBytes();
+  std::lock_guard<std::mutex> lock(mu_);
+  DrainHoldReleasesLocked();
+  return records_ ? records_->LargestFreeRange() : 0;
+}
+
+uint64_t SSDTier::ChargedBytes(const std::string& key, size_t size) const {
+  return segment::RecordBytes(key.size(), size);
 }
 
 TierSpaceStats SSDTier::SpaceStats() const {
@@ -1137,6 +1326,10 @@ TierSpaceStats SSDTier::SpaceStats() const {
     std::lock_guard<std::mutex> lock(mu_);
     out.live_bytes = index_.live_bytes();
     out.files = index_.Segments().size();
+    if (offset_allocator_layout() && records_) {
+      DrainHoldReleasesLocked();
+      records_->FillSpaceStats(&out);
+    }
   }
   out.files_deleted = segments_reclaimed_.load(std::memory_order_relaxed);
   out.bytes_deleted = bytes_reclaimed_.load(std::memory_order_relaxed);
@@ -1145,6 +1338,7 @@ TierSpaceStats SSDTier::SpaceStats() const {
 }
 
 std::vector<EvictionHint> SSDTier::EvictionOrder(size_t max_keys) {
+  if (offset_allocator_layout()) return {};
   std::vector<std::pair<std::string, uint64_t>> picks;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -1166,7 +1360,14 @@ void SSDTier::Touch(const std::vector<std::string>& keys) {
 void SSDTier::Clear() {
   {
     std::lock_guard<std::mutex> lock(mu_);
+    // The offset_allocator layout keeps its data file: a fresh allocator
+    // discards the contents, and reopening could fail and leave no tier.
+    std::optional<segment::Meta> data_file;
     for (auto& kv : index_.MutableSegments()) {
+      if (offset_allocator_layout()) {
+        data_file = kv.second;  // its only segment
+        continue;
+      }
       if (kv.second.fd >= 0) {
         close(kv.second.fd);
         kv.second.fd = -1;
@@ -1175,7 +1376,15 @@ void SSDTier::Clear() {
     }
     index_.ResetAll();
     pending_records_.clear();
-    OpenOrCreateSegmentLocked(0);
+    records_.reset();  // a new one comes with the data file
+    // A hold handed out before now pins the old allocator, so its release must
+    // not reach the new one.
+    hold_releases_ = std::make_shared<HoldReleases>();
+    if (offset_allocator_layout()) {
+      if (data_file) InstallOffsetAllocatorFileLocked(data_file->fd, data_file->path);
+    } else {
+      OpenOrCreateSegmentLocked(0);
+    }
   }
   // Callers quiesce I/O before a Clear and drop per-fd reader state themselves.
   SweepGraveyard(/*all=*/true, /*run_hook=*/false);
@@ -1199,8 +1408,7 @@ std::vector<char> SSDTier::Read(const std::string& key) {
     read_size = meta->size;
     expected_crc = meta->crc32;
     crc_valid = meta->crc_valid;
-    index_.PinSegment(seg->id);
-    pinned.push_back(seg->id);
+    PinLocked(seg->id, meta->value_offset, &pinned);
     index_.TouchLRU(key);
   }
   ScopeExit release([&] { ReleasePins(pinned); });
@@ -1220,7 +1428,8 @@ TierCapabilities SSDTier::Capabilities() const {
   caps.batch_write = true;
   caps.batch_read = true;
   caps.ranged_read = true;
-  caps.orders_eviction = true;
+  // Each key frees its own allocation, so the caller's per-key LRU is the right order.
+  caps.orders_eviction = !offset_allocator_layout();
   return caps;
 }
 
@@ -1234,11 +1443,15 @@ std::vector<std::string> SSDTier::GetLRUCandidates(size_t max_candidates) const 
   return index_.GetLRUCandidates(max_candidates);
 }
 
-// The fd handed out is not pinned: the zero-copy reader never says when it is
-// done.  A deleted segment's fd stays open for the retired-file grace instead
-// (SetRetiredFileHook), and the bytes under it are never rewritten meanwhile.
+// Segment layout: the fd handed out is not pinned.  A deleted segment's fd
+// stays open for the retired-file grace (SetRetiredFileHook), and the bytes
+// under it are never rewritten meanwhile.  offset_allocator layout: a freed
+// range can hold another key after the grace, and a late zero-copy read would
+// then return that key's bytes.  So pin the allocation until the reader
+// releases RecordLocation::hold.
 std::optional<RecordLocation> SSDTier::LocateRecord(const std::string& key) {
   std::lock_guard<std::mutex> lock(mu_);
+  DrainHoldReleasesLocked();
   const auto* meta = index_.FindKey(key);
   if (!meta) return std::nullopt;
   const auto* seg = GetSegmentLocked(meta->segment_id);
@@ -1253,6 +1466,23 @@ std::optional<RecordLocation> SSDTier::LocateRecord(const std::string& key) {
   loc.readable_size = segment::AlignUp(meta->size);
   loc.value_size = meta->size;
   loc.direct_io = direct_io_;
+  if (offset_allocator_layout() && records_) {
+    records_->Pin(meta->value_offset);
+    struct Release {
+      Release(std::shared_ptr<HoldReleases> sink, uint64_t offset)
+          : to(std::move(sink)), value_offset(offset) {}
+      Release(const Release&) = delete;
+      Release& operator=(const Release&) = delete;
+      std::shared_ptr<HoldReleases> to;
+      uint64_t value_offset;
+      ~Release() {
+        std::lock_guard<std::mutex> lock(to->mu);
+        to->offsets.push_back(value_offset);
+        to->count.fetch_add(1, std::memory_order_release);
+      }
+    };
+    loc.hold = std::make_shared<Release>(hold_releases_, meta->value_offset);
+  }
   return loc;
 }
 
@@ -1297,12 +1527,13 @@ std::optional<RecordReservation> SSDTier::ReserveRecord(const std::string& key, 
     const auto need = static_cast<size_t>(segment::RecordBytes(key.size(), size));
     auto* seg =
         EnsureActiveSegment(need, &doomed) ? GetSegmentLocked(index_.active_segment_id()) : nullptr;
-    if (seg && writer_->Reserve(key, size, seg, index_, &pending.prefix)) {
+    if (seg && ReserveLocked(key, size, seg, &pending.prefix)) {
       pending.fd = seg->fd;
-      pending.pinned.push_back(seg->id);
       const auto& res = pending.prefix.reservation;
-      if (res.had_previous) pending.pinned.push_back(res.previous_meta.segment_id);
-      for (uint64_t id : pending.pinned) index_.PinSegment(id);
+      PinLocked(seg->id, res.meta.value_offset, &pending.pinned);
+      if (res.had_previous) {
+        PinLocked(res.previous_meta.segment_id, res.previous_meta.value_offset, &pending.pinned);
+      }
     }
   }
   DisposeSegments(&doomed);

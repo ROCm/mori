@@ -663,6 +663,7 @@ XgmiBackend::~XgmiBackend() {
 }
 
 void XgmiBackend::LoadScatterGatherModule(const std::string& hsacoPath) {
+  std::lock_guard<std::mutex> lock(scatterGatherMu_);
   scatterGatherHsacoPath_ = hsacoPath;
   scatterGatherModules_.resize(numDevices, nullptr);
   scatterGatherFuncs_.resize(numDevices, nullptr);
@@ -670,6 +671,7 @@ void XgmiBackend::LoadScatterGatherModule(const std::string& hsacoPath) {
 }
 
 hipFunction_t XgmiBackend::GetScatterGatherFunc(int deviceId) {
+  std::lock_guard<std::mutex> lock(scatterGatherMu_);
   if (scatterGatherHsacoPath_.empty() || deviceId < 0 || deviceId >= numDevices) {
     return nullptr;
   }
@@ -1145,8 +1147,11 @@ void XgmiBackend::RegisterMemory(MemoryDesc& desc) {
 }
 
 void XgmiBackend::DeregisterMemory(const MemoryDesc& desc) {
-  std::unique_lock<std::shared_mutex> lock(ipcMutex);
-  localIpcHandles.erase(desc.id);
+  {
+    std::unique_lock<std::shared_mutex> lock(ipcMutex);
+    localIpcHandles.erase(desc.id);
+  }
+  // Not under ipcMutex: session creation takes sessionCacheMu, then ipcMutex.
   InvalidateSessionsForMemory(desc.id);
   MORI_IO_TRACE("XGMI: Deregistered memory id={}", desc.id);
 }
@@ -1161,20 +1166,26 @@ void* XgmiBackend::GetRemappedAddress(const MemoryDesc& desc, int localDeviceId)
   // remote address by adding the registered sub-region's offset within that
   // allocation (desc.ipcOffset, 0 for whole-allocation registrations).
   IpcCacheKey cacheKey{desc.engineKey, desc.id, localDeviceId};
+  // The mapped address, nullptr on a stale handle; nullopt when not mapped yet.
+  auto lookup = [&]() -> std::optional<void*> {
+    auto it = remoteIpcHandles.find(cacheKey);
+    if (it == remoteIpcHandles.end() || it->second.remappedAddr == nullptr) return std::nullopt;
+    if (std::memcmp(&it->second.handle, desc.ipcHandle.data(), kIpcHandleSize) != 0) {
+      MORI_IO_WARN(
+          "XGMI: memory id={} of engine {} has another IPC handle than the one mapped: the "
+          "engine was restarted without being deregistered",
+          desc.id, desc.engineKey);
+      return nullptr;
+    }
+    return static_cast<char*>(it->second.remappedAddr) + desc.ipcOffset;
+  };
   {
     std::shared_lock<std::shared_mutex> rlock(ipcMutex);
-    auto it = remoteIpcHandles.find(cacheKey);
-    if (it != remoteIpcHandles.end() && it->second.remappedAddr != nullptr) {
-      if (std::memcmp(&it->second.handle, desc.ipcHandle.data(), kIpcHandleSize) != 0) {
-        MORI_IO_WARN(
-            "XGMI: memory id={} of engine {} has another IPC handle than the one mapped: the "
-            "engine was restarted without being deregistered",
-            desc.id, desc.engineKey);
-        return nullptr;
-      }
-      return static_cast<char*>(it->second.remappedAddr) + desc.ipcOffset;
-    }
+    if (auto addr = lookup()) return *addr;
   }
+  // Held through the open: each open takes a reference, and DeregisterRemoteEngine drops one.
+  std::unique_lock<std::shared_mutex> wlock(ipcMutex);
+  if (auto addr = lookup()) return *addr;
 
   hipIpcMemHandle_t handle;
   static_assert(sizeof(handle) == kIpcHandleSize, "IPC handle size mismatch");
@@ -1206,7 +1217,6 @@ void* XgmiBackend::GetRemappedAddress(const MemoryDesc& desc, int localDeviceId)
     return nullptr;
   }
 
-  std::unique_lock<std::shared_mutex> wlock(ipcMutex);
   remoteIpcHandles[cacheKey] = {handle, remappedBase, desc.size};
   MORI_IO_TRACE("XGMI: Opened IPC handle for id={} on device {}, base={}, ipcOffset={}", desc.id,
                 localDeviceId, reinterpret_cast<uintptr_t>(remappedBase), desc.ipcOffset);

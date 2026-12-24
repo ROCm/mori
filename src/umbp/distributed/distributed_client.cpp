@@ -52,17 +52,8 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
   if (config.page_size.has_value()) dc.dram_page_size = *config.page_size;
   local_only_ = dc.master_config.master_address.empty();
 
-  // All three ownership blocks are lowered unconditionally; dc.medium selects
-  // the one PoolClient::Init actually builds a backend from (exactly one medium
-  // per node — see UMBPMedium in common/config.h).  Lowering all three keeps
-  // this function free of medium branching and lets one deployment template
-  // carry dram/hbm/ssd sizing while choosing between them with a single field.
-  //
-  // Ownership (ptr, hugepages, NUMA, prefault) moved into PoolClient's DRAM
-  // PageBackend — it self-allocates at Init() instead of DistributedClient
-  // calling HostMemAllocator and handing over a buffer pointer
-  // (backend-agnostic refactor Phase 2b).  Only the
-  // sizing/policy knobs cross this boundary now.
+  // Lower all three options so a legacy configuration can select one medium while backends own
+  // their allocations.
   DramOwnershipConfig dram_ownership;
   dram_ownership.numa_nodes = NormalizeNumaNodes(config.dram.numa_nodes);
   dram_ownership.buffer_sizes = SplitNumaCapacity(
@@ -74,23 +65,10 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
   dram_ownership.prefault_threads = config.dram.prefault_threads;
   dram_ownership.max_mr_bytes = config.dram.max_mr_bytes;
 
-  // SSD came back to the distributed data plane as a MediumBackend: Phase 0
-  // unwired the old PeerSsdManager special case, and PoolClient::Init builds an
-  // SsdBackend from PoolClientConfig::ssd the same way it builds DRAM and HBM.
-  //
-  // PeerSsdConfig::enabled is set by ToPoolClientConfig from dc.medium, NOT
-  // from config.ssd.enabled — that flag defaults to true and describes the
-  // LOCAL-mode tier, so keying the distributed medium off it would make every
-  // existing distributed deployment start advertising SSD capacity it had never
-  // opted into.
+  // Use dc.medium to opt into SSD because config.ssd.enabled defaults to true.
   PeerSsdConfig ssd_ownership;
   ssd_ownership.ssd = config.ssd;
 
-  // HBM is different again: dc.hbm carries everything PoolClient's HBM
-  // PageBackend needs (device/capacity), and ToPoolClientConfig lowers it
-  // directly from dc — no ownership struct crosses this boundary the way dram's
-  // hugepages/NUMA/prefault knobs do, because hipMalloc has none of those
-  // dimensions.
   // The ranged scratch arena. It is registered with the transfer engine below.
   // It is touched once per remote ranged operation, not held as a cache, but
   // where it lives matters: its NUMA node picks the NICs its RDMA leg uses, and
@@ -98,9 +76,8 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
   // NUMA layout for a client many GPUs share.  Its page size matters too: each
   // arena is one NIC memory region, and hugepages cut its translation entries.
   //
-  // Zero-sized is the default and means "this deployment does not do ranged
-  // I/O": no arena, no registration, and SupportsRangedIO() reports false, so
-  // a client that never issues ranged operations stops paying for the arena.
+  // Zero (the default) skips both arenas. Local operations and direct
+  // fabric ranges need neither.
   if (dc.ranged_scratch_size > 0) AllocateRangedScratch(dc);
 
   auto pc_config = ToPoolClientConfig(dc, std::move(dram_ownership), std::move(ssd_ownership),
@@ -148,9 +125,7 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
     tags_str += t;
   }
 
-  // Only the live medium's sizing is logged: the other two blocks were lowered
-  // but never allocated from, and printing them invites reading a config that
-  // is not in effect (the exact confusion the single selector removes).
+  // This summary describes the legacy selector and can differ from a policy's active backends.
   const auto mb = [](uint64_t bytes) { return std::to_string(bytes / (1024 * 1024)); };
   std::string medium_desc;
   switch (dc.medium) {
@@ -205,12 +180,20 @@ KvMetadataPin DistributedClient::RegisterKvBlock(const KvBlockMetadata& block) {
 }
 
 bool DistributedClient::Put(const std::string& key, uintptr_t src, size_t size) {
+  return Put(key, src, size, KeyClasses{});
+}
+
+bool DistributedClient::Put(const std::string& key, uintptr_t src, size_t size,
+                            const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "put", 1, size);
   if (closing_) return false;
   auto metadata = PrepareKvMetadata({key});
   std::shared_lock lk(op_mutex_);
   if (closed_) return false;
-  return call.Result(pool_client_->Put(key, reinterpret_cast<const void*>(src), size));
+  const auto* ptr = reinterpret_cast<const void*>(src);
+  if (!classes.Any()) return call.Result(pool_client_->Put(key, ptr, size));
+  const auto stored = pool_client_->BatchPut({key}, {ptr}, {size}, &classes);
+  return call.Result(!stored.empty() && stored.front());
 }
 
 bool DistributedClient::Get(const std::string& key, uintptr_t dst, size_t size) {
@@ -236,6 +219,13 @@ bool DistributedClient::Exists(const std::string& key) const {
 std::vector<bool> DistributedClient::BatchPut(const std::vector<std::string>& keys,
                                               const std::vector<uintptr_t>& srcs,
                                               const std::vector<size_t>& sizes) {
+  return BatchPut(keys, srcs, sizes, KeyClasses{});
+}
+
+std::vector<bool> DistributedClient::BatchPut(const std::vector<std::string>& keys,
+                                              const std::vector<uintptr_t>& srcs,
+                                              const std::vector<size_t>& sizes,
+                                              const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put", keys.size(), sizes);
   if (closing_) return std::vector<bool>(keys.size(), false);
   auto metadata = PrepareKvMetadata(keys);
@@ -246,17 +236,23 @@ std::vector<bool> DistributedClient::BatchPut(const std::vector<std::string>& ke
   for (size_t i = 0; i < srcs.size(); ++i) {
     src_ptrs[i] = reinterpret_cast<const void*>(srcs[i]);
   }
-  return call.Result(pool_client_->BatchPut(keys, src_ptrs, sizes));
+  return call.Result(pool_client_->BatchPut(keys, src_ptrs, sizes, &classes));
 }
 
 std::vector<bool> DistributedClient::BatchPutWithDepth(const std::vector<std::string>& keys,
                                                        const std::vector<uintptr_t>& srcs,
                                                        const std::vector<size_t>& sizes,
-                                                       const std::vector<int>& /*depths*/) {
+                                                       const std::vector<int>& depths) {
+  return BatchPutWithDepth(keys, srcs, sizes, depths, KeyClasses{});
+}
+
+std::vector<bool> DistributedClient::BatchPutWithDepth(const std::vector<std::string>& keys,
+                                                       const std::vector<uintptr_t>& srcs,
+                                                       const std::vector<size_t>& sizes,
+                                                       const std::vector<int>& /*depths*/,
+                                                       const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put_with_depth", keys.size(), sizes);
-  // Depth was a master-side hint for the prior allocator; in the
-  // master-as-advisor design master no longer tracks per-key depth.
-  // Forward to the depth-less BatchPut and silently drop the hint.
+  // Depth is accepted for compatibility.
   if (closing_) return std::vector<bool>(keys.size(), false);
   auto metadata = PrepareKvMetadata(keys);
   std::shared_lock lk(op_mutex_);
@@ -265,7 +261,7 @@ std::vector<bool> DistributedClient::BatchPutWithDepth(const std::vector<std::st
   for (size_t i = 0; i < srcs.size(); ++i) {
     src_ptrs[i] = reinterpret_cast<const void*>(srcs[i]);
   }
-  return call.Result(pool_client_->BatchPut(keys, src_ptrs, sizes));
+  return call.Result(pool_client_->BatchPut(keys, src_ptrs, sizes, &classes));
 }
 
 std::vector<bool> DistributedClient::BatchGet(const std::vector<std::string>& keys,
@@ -303,6 +299,13 @@ std::vector<bool> DistributedClient::BatchPutRanges(
     const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
     const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
     const std::vector<std::vector<size_t>>& dst_offsets) {
+  return BatchPutRanges(keys, object_sizes, srcs, sizes, dst_offsets, KeyClasses{});
+}
+
+std::vector<bool> DistributedClient::BatchPutRanges(
+    const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
+    const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
+    const std::vector<std::vector<size_t>>& dst_offsets, const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put_ranges", keys.size(), sizes);
   if (closing_) return std::vector<bool>(keys.size(), false);
   auto metadata = PrepareKvMetadata(keys);
@@ -314,7 +317,7 @@ std::vector<bool> DistributedClient::BatchPutRanges(
     for (uintptr_t ptr : srcs[i]) src_ptrs[i].push_back(reinterpret_cast<const void*>(ptr));
   }
   return call.Result(
-      pool_client_->BatchPutRanges(keys, object_sizes, src_ptrs, sizes, dst_offsets));
+      pool_client_->BatchPutRanges(keys, object_sizes, src_ptrs, sizes, dst_offsets, &classes));
 }
 
 std::vector<bool> DistributedClient::BatchExists(const std::vector<std::string>& keys) const {
@@ -323,9 +326,6 @@ std::vector<bool> DistributedClient::BatchExists(const std::vector<std::string>&
   std::shared_lock lk(op_mutex_);
   if (closed_) return std::vector<bool>(keys.size(), false);
 
-  // Single batched gRPC instead of N per-key Lookup RPCs (was the #5
-  // bottleneck — sglang probes with batch_size=128 used to emit 128
-  // roundtrips per BatchExists call).
   return call.Result(pool_client_->BatchExists(keys));
 }
 
@@ -349,10 +349,7 @@ size_t DistributedClient::BatchExistsConsecutive(const std::vector<std::string>&
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
 
-  // One batched gRPC, then scan the parallel result vector for the first
-  // missing key.  A wire failure or size mismatch surfaces as an all-false
-  // vector from BatchExists and we return 0 (same failure posture as
-  // the old loop-over-Exists path).
+  // A failed master lookup leaves the local hit prefix intact.
   auto found = pool_client_->BatchExists(keys);
   for (size_t i = 0; i < found.size(); ++i) {
     if (!found[i]) return call.Result(i);
@@ -365,6 +362,13 @@ size_t DistributedClient::BatchTouch(const std::vector<std::string>& keys) {
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
   return pool_client_->BatchTouch(keys);
+}
+
+std::vector<bool> DistributedClient::BatchDiscard(const std::vector<std::string>& keys) {
+  if (closing_ || keys.empty()) return std::vector<bool>(keys.size(), false);
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return std::vector<bool>(keys.size(), false);
+  return pool_client_->BatchDiscard(keys);
 }
 
 size_t DistributedClient::BatchRemove(const std::vector<std::string>& keys) {
@@ -381,6 +385,51 @@ bool DistributedClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
   return pool_client_->SetLocalEvictionHooks(std::move(hooks));
 }
 
+size_t DistributedClient::BatchSetKeyClass(const std::string& pool,
+                                           const std::vector<std::string>& keys,
+                                           const std::vector<uint32_t>& tags,
+                                           const std::vector<uint64_t>& labels) {
+  if (closing_ || keys.empty()) return 0;
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return 0;
+  return pool_client_->BatchSetKeyClass(pool, keys, tags, labels);
+}
+
+bool DistributedClient::ListPoolObjects(uint64_t cursor, uint64_t epoch, uint32_t max_objects,
+                                        uint32_t slice_us, uint32_t /*gap_us*/,
+                                        PoolObjectPage* page) {
+  // One slice a call: the caller's own loop is the gap between two of them.
+  std::shared_lock lk(op_mutex_);
+  if (closing_ || closed_ || page == nullptr) return false;
+  return pool_client_->ListPoolObjects(cursor, epoch, max_objects, slice_us, page);
+}
+
+bool DistributedClient::SetPoolRules(const std::string& pool, const std::string& table_json,
+                                     std::string* error) {
+  std::shared_lock lk(op_mutex_);
+  if (closing_ || closed_) {
+    if (error != nullptr) *error = "the client is closed";
+    return false;
+  }
+  return pool_client_->SetPoolRules(pool, table_json, error);
+}
+
+std::string DistributedClient::GetPoolRulesState() {
+  std::shared_lock lk(op_mutex_);
+  if (closing_ || closed_) return {};
+  return pool_client_->GetPoolRulesState();
+}
+
+bool DistributedClient::SetEvictionWatermarks(const std::string& tier, double high_watermark,
+                                              double low_watermark, std::string* error) {
+  std::shared_lock lk(op_mutex_);
+  if (closing_ || closed_) {
+    if (error != nullptr) *error = "the client is closed";
+    return false;
+  }
+  return pool_client_->SetEvictionWatermarks(tier, high_watermark, low_watermark, error);
+}
+
 // ---------------------------------------------------------------------------
 // RegisterMemory / DeregisterMemory
 // ---------------------------------------------------------------------------
@@ -393,6 +442,16 @@ bool DistributedClient::RegisterMemory(uintptr_t ptr, size_t size, mori::io::Mem
   if (closed_) return false;
   return call.Result(
       pool_client_->RegisterMemory(reinterpret_cast<void*>(ptr), size, loc, device, mode));
+}
+
+bool DistributedClient::RegisterFabricMemory(uintptr_t ptr, size_t size, int device,
+                                             const mori::io::MemoryDesc& exported) {
+  if (closing_) return false;
+  std::shared_lock lock(op_mutex_);
+  if (closed_) return false;
+  return pool_client_->RegisterMemory(reinterpret_cast<void*>(ptr), size,
+                                      mori::io::MemoryLocationType::GPU, device,
+                                      MemoryRegistration::kPinned, &exported);
 }
 
 void DistributedClient::DeregisterMemory(uintptr_t ptr) {
@@ -413,11 +472,7 @@ bool DistributedClient::Clear() {
   // converge with master, so callers in close paths should not see a
   // spurious failure.
   if (closing_) return call.Result(true);
-  // Exclusive lock: Clear races with every Put/Get/Batch* (which take
-  // shared_lock) and with Close (which takes unique_lock).  Holding it
-  // here keeps local in-flight public API calls out of the clear
-  // window — remote in-flight RDMA reads are not in scope (best
-  // effort; see distributed-clear-full-sync-plan-zh.md).
+  // Exclude local operations and Close during Clear. Remote reads remain best effort.
   std::unique_lock lk(op_mutex_);
   if (closed_ || !pool_client_) return call.Result(true);
   const bool ok = pool_client_->Clear();
@@ -554,31 +609,9 @@ void DistributedClient::FreeRangedScratch() {
 bool DistributedClient::IsDistributed() const { return true; }
 
 bool DistributedClient::SupportsRangedIO() const {
-  // The scratch arenas are the whole opt-in.  They are purely a remote-path
-  // resource -- remote gets are staged in them, remote puts assembled in them --
-  // and they default to zero, so a deployment that never issues ranged I/O
-  // allocates and registers nothing.
-  //
-  // Deliberately NOT gated on the medium.  SSD used to be excluded here on the
-  // reasoning that its bytes are not addressable by the transfer layer, but
-  // that is exactly what SsdBackend already solves for every other operation:
-  // it publishes a registered host staging arena and spills behind it, so a
-  // resolved SSD key reaches BuildLocalRangeTransfers as ordinary pages and the
-  // object-range -> page-range arithmetic never learns which medium it is
-  // walking (ssd_backend.h).  All four ranged paths therefore work on an SSD
-  // node: get and put, each local and remote.
-  //
-  // What the medium changes is the saving, not the correctness.  A local
-  // ranged get off SSD reads only its extent (design-ssd-ranged-io.md D1); a
-  // remote one still stages the whole object (D2).  Ranged put tiles its
-  // object, so the single whole-object write was always going to happen.
-  //
-  // The one exception is a node with no master.  Nothing can route a key off
-  // this node, so every ranged operation it will ever serve is the local path
-  // -- which reads and writes the medium's own pages directly and never
-  // touches an arena.  Requiring one there would make an embedded deployment
-  // either report ranged I/O as unsupported or allocate two arenas it cannot
-  // use.
+  // This capability covers arbitrary caller buffers. Strict fabric can
+  // also transfer registered ranges directly, but an unregistered range
+  // still needs scratch when its key routes to a peer.
   if (local_only_) return true;
   return !ranged_get_scratch_.empty() && !ranged_put_scratch_.empty();
 }

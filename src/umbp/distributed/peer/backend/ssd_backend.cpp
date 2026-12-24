@@ -69,8 +69,12 @@ SsdBackend::SsdBackend(Config cfg, std::unique_ptr<PeerSsdManager> manager,
 }
 
 SsdBackend::~SsdBackend() {
-  StopReaper();
   Shutdown();
+  if (initialized_) {
+    // A GPU may still hold the address. Do not let the source's destructor
+    // free its backing memory after Shutdown refused to deregister it.
+    (void)staging_source_.release();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -107,10 +111,7 @@ bool SsdBackend::Init(MemoryRegistrar* registrar) {
   // what the backend publishes, and publishing ordinary registered DRAM is the
   // entire reason SSD needs no transfer-layer change (see the header).
   staging_size_ = static_cast<uint64_t>(cfg_.staging_pages) * cfg_.page_size;
-  // Every byte this backend moves crosses the arena twice (device <-> arena,
-  // arena <-> wire), so hugepage backing matters here more than for an ordinary
-  // buffer.  HostMemAllocator falls back to 4 KiB pages on its own when no
-  // hugetlb pages are free, which is what we want: a node must still come up.
+  // Huge pages reduce overhead on staged transfers, with a fallback to 4 KiB pages.
   HostPageMemorySource::Options staging_opts;
   staging_opts.use_hugepages = cfg_.staging_use_hugepages;
   staging_opts.hugepage_size = cfg_.staging_hugepage_size;
@@ -169,6 +170,15 @@ bool SsdBackend::Init(MemoryRegistrar* registrar) {
 void SsdBackend::Shutdown() {
   if (!initialized_) return;
   StopReaper();
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (std::any_of(pending_.begin(), pending_.end(),
+                    [](const auto& entry) { return entry.second.Held(); })) {
+      MORI_UMBP_ERROR("[SsdBackend] retaining staging arena: GPU write completion is unconfirmed");
+      return;
+    }
+  }
 
   if (registrar_ != nullptr && buffer_ref_.Valid()) registrar_->Deregister(buffer_ref_);
   buffer_ref_ = TransferRef{};
@@ -290,7 +300,20 @@ TierCapacity SsdBackend::Capacity() const {
   cap.available_bytes = total > used ? static_cast<uint64_t>(total - used) : 0;
   const uint64_t staging_capacity =
       static_cast<uint64_t>(staging_page_used_.size()) * cfg_.page_size;
-  cap.max_allocatable_bytes = std::min({cap.available_bytes, cap.total_bytes, staging_capacity});
+  cap.object_limit_bytes = std::min({cap.available_bytes, cap.total_bytes, staging_capacity});
+  cap.max_allocatable_bytes = cap.object_limit_bytes;
+  // The tier tells the largest record it can place now (for offset_allocator,
+  // its largest free range).  Under GDS, a freed allocation waits for the end
+  // of the read lease.  Meanwhile it counts as free in `available_bytes`, so
+  // eviction does not evict again for it (SSDTier::Capacity()).  But the tier
+  // cannot place a record on it yet, so the tier does not count it here.  0
+  // means "not reported" to the router, so a tier with free bytes but no room
+  // for a record reports 1.
+  const uint64_t placeable = ssd_->LargestPlaceableBytes();
+  if (placeable < cap.max_allocatable_bytes) {
+    cap.max_allocatable_bytes = std::max<uint64_t>(1, placeable);
+  }
+  cap.contiguous_need_bytes = ssd_->ContiguousNeedBytes();
   return cap;
 }
 
@@ -323,8 +346,15 @@ void SsdBackend::ClearLocal() {
     std::lock_guard<std::mutex> lock(mutex_);
     // Invalidate outstanding slots so a late Commit fails rather than
     // resurrecting a key the cluster believes is gone.
-    for (auto& [slot_id, slot] : pending_) ReleaseStagingSpanLocked(slot.span);
-    pending_.clear();
+    for (auto it = pending_.begin(); it != pending_.end();) {
+      if (it->second.Held()) {
+        it->second.invalidated = true;
+        ++it;
+      } else {
+        ReleaseStagingSpanLocked(it->second.span);
+        it = pending_.erase(it);
+      }
+    }
     // A span a local reader still copies out of goes back with its last hold.
     for (auto& [key, lease] : read_leases_)
       extent_stages_.push_back(
@@ -413,7 +443,7 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
   std::vector<std::optional<RecordReservation>> records(entries.size());
   for (size_t i = 0; i < entries.size(); ++i) {
     const auto& req = entries[i];
-    if (req.allow_file_ref && fits(req.size) && !ssd_->Exists(req.key)) {
+    if (req.allow_file_ref && !req.hold_until_commit && fits(req.size) && !ssd_->Exists(req.key)) {
       records[i] = ssd_->Reserve(req.key, req.size);
     }
   }
@@ -472,8 +502,8 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
     }
 
     const uint64_t slot_id = next_slot_id_.fetch_add(1, std::memory_order_relaxed);
-    pending_.emplace(slot_id,
-                     PendingSlot{slot_id, req.key, span, req.size, now + cfg_.pending_ttl});
+    const auto deadline = out.SetPendingLease(req.hold_until_commit, cfg_.pending_ttl, now);
+    pending_.emplace(slot_id, PendingSlot{slot_id, req.key, span, req.size, deadline});
 
     out.outcome = AllocateOutcome::kSuccessAllocated;
     out.slot_id = slot_id;
@@ -483,7 +513,6 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
     }
     out.size = req.size;
     out.page_size = cfg_.page_size;
-    out.pending_ttl_ms = static_cast<uint64_t>(cfg_.pending_ttl.count());
     if (!buffer_desc_.empty()) {
       out.descs = {BufferMemoryDescBytes{kStagingBufferIndex, buffer_desc_}};
     }
@@ -494,6 +523,30 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
 }
 
 std::vector<CommitResult> SsdBackend::BatchCommit(const std::vector<CommitRequest>& entries) {
+  return CompleteSlots(entries, Completion::kCommit);
+}
+
+bool SsdBackend::BeginOwnerPull(uint64_t slot_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = pending_.find(slot_id);
+  if (it == pending_.end()) return false;
+  auto& slot = it->second;
+  if (slot.record || slot.owner_pull || slot.invalidated ||
+      slot.deadline <= std::chrono::steady_clock::now())
+    return false;
+  slot.deadline = std::chrono::steady_clock::time_point::max();
+  slot.owner_pull = true;
+  return true;
+}
+
+CommitResult SsdBackend::FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied) {
+  return CompleteSlots({{slot_id, key}},
+                       copied ? Completion::kPullSucceeded : Completion::kPullFailed)
+      .front();
+}
+
+std::vector<CommitResult> SsdBackend::CompleteSlots(const std::vector<CommitRequest>& entries,
+                                                    Completion completion) {
   std::vector<CommitResult> results(entries.size());
   if (entries.empty()) return results;
 
@@ -508,7 +561,16 @@ std::vector<CommitResult> SsdBackend::BatchCommit(const std::vector<CommitReques
     for (size_t i = 0; i < entries.size(); ++i) {
       auto it = pending_.find(entries[i].slot_id);
       if (it == pending_.end()) continue;  // results[i].success stays false
-      slots[i] = it->second;
+      // Only the copy owner can settle a claimed span. Take it out of the
+      // table under the same lock so no abort can recycle it during disk I/O.
+      const bool pull = completion != Completion::kCommit;
+      if (it->second.owner_pull != pull || it->second.key != entries[i].key) continue;
+      if (it->second.invalidated || completion == Completion::kPullFailed) {
+        ReleaseStagingSpanLocked(it->second.span);
+        pending_.erase(it);
+        continue;
+      }
+      slots[i] = std::move(it->second);
       pending_.erase(it);
       todo.push_back(i);
     }
@@ -581,9 +643,13 @@ std::vector<bool> SsdBackend::BatchAbort(const std::vector<uint64_t>& slot_ids) 
   std::vector<PendingSlot> reserved;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (uint64_t slot_id : slot_ids) {
-      auto it = pending_.find(slot_id);
+    for (size_t i = 0; i < slot_ids.size(); ++i) {
+      auto it = pending_.find(slot_ids[i]);
       if (it == pending_.end()) continue;  // idempotent: already reaped or unknown
+      if (it->second.owner_pull) {
+        results[i] = false;
+        continue;
+      }
       ReleaseStagingSpanLocked(it->second.span);
       if (it->second.record) reserved.push_back(std::move(it->second));
       pending_.erase(it);
@@ -674,6 +740,9 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
   // Before mutex_: one PeerSsdManager lock, not one per key under ours.  A key
   // evicted or rewritten meanwhile fails its read like any racing evict.
   const std::vector<uint64_t> sizes = ssd_->SizesOf(keys);
+  // Keys served from a staging copy.  They do not read the drive, so they do
+  // not refresh the SSD LRU there (PeerSsdManager::PrepareReadBatch).
+  std::vector<std::string> staged_hits;
 
   // Phase 1 (ONE lock): serve every key that is already staged, size every
   // unique remaining key, then reserve the spans.  A remote reader retries a
@@ -690,6 +759,7 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
           ++it->second.remote_readers;
         }
         publish(results[i], it->second);
+        staged_hits.push_back(keys[i]);
         continue;
       }
 
@@ -713,6 +783,11 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
           results[i].page_size = cfg_.page_size;
           results[i].file_ref =
               TransferRef::File(loc->fd, loc->value_offset, loc->readable_size, handle);
+          // The reader keeps the hold until its DMA returns, so the range
+          // cannot go to another key meanwhile (SSDTier::LocateRecord).
+          results[i].hold = loc->hold;
+          // A GDS read is a use of the key: refresh the LRU as for a staged hit.
+          staged_hits.push_back(keys[i]);
           continue;
         }
       }
@@ -772,7 +847,6 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
       reads.push_back(Read{{i}, std::move(schedule_key), window, page_count});
     }
 
-    // Marks every key of `from` onward with `outcome`.
     auto fail_from = [&](size_t from, ResolveOutcome outcome) {
       for (size_t j = from; j < reads.size(); ++j) {
         for (size_t index : reads[j].results) results[index].outcome = outcome;
@@ -824,6 +898,10 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
       }
     }
   }
+  // A read from staging or through GDS is a use of the key like a read from
+  // the drive.  Without this, a key that is read only that way gets old in the
+  // LRU and eviction can take it.  After mutex_: Touch takes the PeerSsdManager lock.
+  if (!staged_hits.empty()) ssd_->Touch(staged_hits);
   if (reads.empty() && joined.empty()) return results;
 
   // Phase 2 (no lock): ONE batched SSD read.  ShardedSsdTier turns this into
@@ -1043,9 +1121,7 @@ std::vector<EvictResult> SsdBackend::Evict(const std::vector<std::string>& keys)
     EvictResult r;
     r.key = key;
 
-    // A staged read holds the bytes live for its lease; PeerSsdManager::Evict
-    // would refuse anyway (inflight_reads_), but reporting 0 here keeps the
-    // master's retry behavior explicit rather than incidental.
+    // A staged lease can outlast device I/O, so defer eviction until the lease clears.
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (read_leases_.count(key) != 0 || migration_reads_.count(key) != 0) {
@@ -1069,6 +1145,19 @@ bool SsdBackend::OwnsEvictionOrder() const { return ssd_ != nullptr && ssd_->Ord
 
 size_t SsdBackend::Touch(const std::vector<std::string>& keys) {
   return ssd_ == nullptr ? 0 : ssd_->Touch(keys);
+}
+
+uint64_t SsdBackend::ChargedBytes(const std::string& key, uint64_t bytes) const {
+  return ssd_ == nullptr ? bytes : ssd_->ChargedBytes(key, bytes);
+}
+
+MediumBackend::Holding SsdBackend::GetHolding(const std::string& key) const {
+  Holding result = MediumBackend::GetHolding(key);
+  if (result.held) {
+    const uint64_t bytes = ssd_->SizeOf(key);
+    if (bytes != 0) result.charged_bytes = ChargedBytes(key, bytes);
+  }
+  return result;
 }
 
 std::vector<EvictionOffer> SsdBackend::EvictionCandidates(size_t max_count) {
@@ -1222,16 +1311,7 @@ std::unique_ptr<MediumBackend> MakeSsdBackend(SsdBackend::Config cfg) {
 }
 
 std::vector<MetricSample> SsdBackend::SampleMetrics() const {
-  // Everything a caller can see from OUTSIDE this class — resolve hits and
-  // misses, bytes handed out, eviction volume, per-call latency — is already
-  // measured by InstrumentedBackend against the MediumBackend interface, and is
-  // NOT repeated here.  What is left is exactly what the interface hides: what
-  // the drive itself did, and how full the staging arena is.
-  //
-  // These go out under the generic MORI_UMBP_METRIC_BACKEND_MEDIUM_* names with
-  // the specifics in an event= / state= label, which is what lets one dashboard
-  // panel render this medium beside every other one.  tier= and backend= are
-  // added by the publisher.
+  // Report drive and arena metrics here, leaving logical operations to InstrumentedBackend.
   std::vector<MetricSample> out;
   if (ssd_ == nullptr) return out;
 
@@ -1276,9 +1356,6 @@ std::vector<MetricSample> SsdBackend::SampleMetrics() const {
   // drive refused is counted here.
   event("eviction_backend_failed", ssd_->EvictionBackendFailures());
 
-  // Staging pressure.  slot_full_reject is the one to watch: it counts resolves
-  // that reported a miss for a key this node HOLDS, purely because the arena
-  // was full — indistinguishable from a real miss anywhere else.
   event("staging_slot_full_reject", slot_full_rejects_.load(std::memory_order_relaxed));
   // The put side of the same pressure: allocations refused for lack of a span.
   event("staging_put_full_reject", put_full_rejects_.load(std::memory_order_relaxed));
@@ -1310,6 +1387,12 @@ std::vector<MetricSample> SsdBackend::SampleMetrics() const {
   event("segment_no_room", space.no_room);
   state("live_bytes", space.live_bytes);
   state("segment_files", space.files);
+  // offset_allocator layout: per-key reclaim, so fragmentation is the thing to watch.
+  state("offset_allocator_allocated_bytes", space.allocated_bytes);
+  state("offset_allocator_largest_free_bytes", space.largest_free_bytes);
+  state("offset_allocator_contiguous_need_bytes", ssd_->ContiguousNeedBytes());
+  state("offset_allocator_padding_bytes", space.padding_bytes);
+  event("offset_allocator_node_limit_refusals", space.node_limit_refusals);
 
   state("staging_pages_in_use", staging_pages_in_use_.load(std::memory_order_relaxed));
   state("staging_pages_peak", staging_pages_peak_.load(std::memory_order_relaxed));

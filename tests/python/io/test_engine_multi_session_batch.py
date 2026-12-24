@@ -171,6 +171,9 @@ def test_multi_session_batch_read_write(
         target_tensors.append(tt)
         initiator_mems.append(initiator.register_torch_tensor(it))
         target_mems.append(target.register_torch_tensor(tt))
+    # Transfers do not wait for torch's streams, so finish the kernels that fill buffers.
+    torch.cuda.synchronize(device0)
+    torch.cuda.synchronize(device1)
 
     # Build per-session batch parameters.
     # Offsets inside a session: contiguous segments.

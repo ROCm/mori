@@ -780,6 +780,7 @@ class CMakeBuild(build_ext):
         build_ras = "ON" if _env_flag("BUILD_RAS", "OFF") else "OFF"
         build_netmon = "ON" if _env_flag("BUILD_NETMON", "ON") else "OFF"
         build_xgmi_netmon = "ON" if _env_flag("BUILD_XGMI_NETMON", "ON") else "OFF"
+        sysdeps_drm = "ON" if _env_flag("MORI_HSAKMT_SYSDEPS_DRM", "ON") else "OFF"
         build_umbp = "ON" if build_umbp_enabled else "OFF"
         build_umbp_spdk = "ON" if build_umbp_spdk_enabled else "OFF"
         build_xla_ffi_ops = os.environ.get("BUILD_XLA_FFI_OPS", "OFF")
@@ -852,6 +853,7 @@ class CMakeBuild(build_ext):
             f"-DBUILD_OPS_KIWI={'ON' if build_ops_kiwi_enabled else 'OFF'}",
             f"-DBUILD_CCO_SDMA={BUILD_CCO_SDMA}",
             f"-DMORI_MULTITHREAD_SUPPORT={multithread_support}",
+            f"-DMORI_HSAKMT_SYSDEPS_DRM={sysdeps_drm}",
             "-B",
             str(build_dir),
             "-S",

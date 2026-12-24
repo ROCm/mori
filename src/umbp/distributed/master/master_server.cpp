@@ -105,6 +105,7 @@ std::map<std::string, LogicalTierCapacity> LogicalCapsFromProto(
     cap.capacity.total_bytes = value.total_capacity_bytes();
     cap.capacity.available_bytes = value.available_capacity_bytes();
     cap.capacity.max_allocatable_bytes = value.max_allocatable_bytes();
+    cap.capacity.object_limit_bytes = value.object_limit_bytes();
     cap.put_eligible = value.put_eligible();
     cap.peak_member_utilization = value.peak_member_utilization();
     cap.min_object_bytes = value.min_object_bytes();
@@ -160,8 +161,6 @@ class MasterPeerStubPool : public EvictKeyDispatcher {
     MORI_UMBP_DEBUG("[Master] EvictKey to {}: {} entries acked", node_id, resp.evicted_size());
   }
 
-  // Called when ClientRegistry sees a node leave (Unregister or
-  // expiry) so we don't sit on a stale stub for a node that has gone.
   void DropStub(const std::string& node_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     entries_.erase(node_id);
@@ -223,9 +222,6 @@ MasterServerConfig::~MasterServerConfig() = default;
 MasterServerConfig::MasterServerConfig(MasterServerConfig&&) noexcept = default;
 MasterServerConfig& MasterServerConfig::operator=(MasterServerConfig&&) noexcept = default;
 
-// ---------------------------------------------------------------------------
-//  gRPC service implementation
-// ---------------------------------------------------------------------------
 class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Service {
  public:
   UMBPMasterServiceImpl(IMasterMetadataStore& store, Router& router,
@@ -243,6 +239,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
       c.total_bytes = tc.total_capacity_bytes();
       c.available_bytes = tc.available_capacity_bytes();
       c.max_allocatable_bytes = tc.max_allocatable_bytes();
+      c.object_limit_bytes = tc.object_limit_bytes();
       caps[static_cast<TierType>(tc.tier())] = c;
     }
 
@@ -260,9 +257,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     registration.engine_desc_bytes.assign(engine_desc_str.begin(), engine_desc_str.end());
     registration.tags.assign(request->tags().begin(), request->tags().end());
 
-    // stale_after mirrors ClientRegistry::ExpiryDuration() (heartbeat_ttl ×
-    // max_missed_heartbeats) so a TTL-stale ALIVE record the reaper hasn't yet
-    // flipped can still be re-registered (hazard #2).
+    // Use the reaper timeout so stale clients can register before the next sweep.
     const auto stale_after = config_.heartbeat_ttl * config_.max_missed_heartbeats;
     const bool registered =
         store_.RegisterClient(registration, std::chrono::system_clock::now(), stale_after);
@@ -306,6 +301,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
       c.total_bytes = tc.total_capacity_bytes();
       c.available_bytes = tc.available_capacity_bytes();
       c.max_allocatable_bytes = tc.max_allocatable_bytes();
+      c.object_limit_bytes = tc.object_limit_bytes();
       caps[static_cast<TierType>(tc.tier())] = c;
     }
     auto logical_caps = config_.advertise_logical_tiers
@@ -420,21 +416,21 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     }
 
     if (request_full_sync && metrics_ != nullptr) {
-      metrics_->addCounter("mori_umbp_heartbeat_seq_gap_total",
-                           "Heartbeats rejected due to seq gap (full sync requested)",
+      metrics_->addCounter(MORI_UMBP_METRIC_HEARTBEAT_SEQ_GAP_TOTAL,
+                           MORI_UMBP_METRIC_HEARTBEAT_SEQ_GAP_TOTAL_HELP,
                            {{"node", request->node_id()}});
     }
     size_t event_count = 0;
     for (const auto& bundle : bundles) event_count += bundle.events.size();
     if (metrics_ != nullptr && event_count > 0) {
-      metrics_->addCounter("mori_umbp_heartbeat_events_applied_total",
-                           "KvEvents applied to GlobalBlockIndex via heartbeat",
+      metrics_->addCounter(MORI_UMBP_METRIC_HEARTBEAT_EVENTS_APPLIED_TOTAL,
+                           MORI_UMBP_METRIC_HEARTBEAT_EVENTS_APPLIED_TOTAL_HELP,
                            {{"node", request->node_id()}}, static_cast<uint64_t>(event_count));
     }
     return grpc::Status::OK;
   }
 
-  // -------- Routing (read-only) --------
+  // Routing
 
   grpc::Status RoutePut(grpc::ServerContext* /*ctx*/, const ::umbp::RoutePutRequest* request,
                         ::umbp::RoutePutResponse* response) override {
@@ -716,10 +712,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
                                const ::umbp::MatchExternalKvRequest* request,
                                ::umbp::MatchExternalKvResponse* response) override {
     std::vector<std::string> hashes(request->hashes().begin(), request->hashes().end());
-    // The store fuses the match with the hit-count increment + last_seen stamp
-    // (when count_as_hit) into one lock acquisition; the handler no longer
-    // makes a separate IncrementHits call. `now` crosses the store boundary
-    // (system_clock) and feeds GarbageCollectHits.
+    // Counting a hit updates its count and last_seen in the same critical section as the match.
     auto matches =
         store_.MatchExternalKv(hashes, request->count_as_hit(), std::chrono::system_clock::now());
 
@@ -896,9 +889,6 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   EvictionManager* eviction_manager_ = nullptr;  // non-owning; set before Run()
 };
 
-// ---------------------------------------------------------------------------
-//  MasterServer
-// ---------------------------------------------------------------------------
 MasterServer::MasterServer(MasterServerConfig config)
     : config_(std::move(config)),
       store_(std::make_unique<InMemoryMasterMetadataStore>()),
@@ -1012,10 +1002,6 @@ void MasterServer::HitIndexGcLoop() {
   }
 }
 
-// ---------------------------------------------------------------------------
-//  Client-expiry reaper.  Lifted from ClientRegistry — only the schedule lives
-//  here; the per-tick action is one store_->ExpireStaleClients(cutoff) call.
-// ---------------------------------------------------------------------------
 void MasterServer::StartReaper() {
   bool expected = false;
   if (!reaper_running_.compare_exchange_strong(expected, true)) return;

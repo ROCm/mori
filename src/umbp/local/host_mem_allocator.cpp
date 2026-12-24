@@ -582,8 +582,6 @@ void HostMemAllocator::Free(HostBufferHandle& handle) {
         "HostMemAllocator: munmap failed ({}: {}); invalidating handle anyway "
         "to prevent a possible double-free of a reused VA range",
         err, std::strerror(err));
-    // Keeping a stale-but-valid handle would let the next Free() munmap an
-    // address the kernel may have already handed back to a later mmap().
   }
 
   if (fd_to_close >= 0) close(fd_to_close);

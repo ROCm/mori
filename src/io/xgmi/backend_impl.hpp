@@ -249,6 +249,8 @@ class XgmiBackend : public Backend {
   std::atomic<bool> exportedMemory_{false};
   std::unordered_map<EngineKey, bool> peerOnThisNodeSeen_;  // guarded by remoteEnginesMu
   int myPid{0};
+  // Guards the three below: transfers load the kernel lazily, per device.
+  std::mutex scatterGatherMu_;
   std::string scatterGatherHsacoPath_;
   std::vector<hipModule_t> scatterGatherModules_;
   std::vector<hipFunction_t> scatterGatherFuncs_;

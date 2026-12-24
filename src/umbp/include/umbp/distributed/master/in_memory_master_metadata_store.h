@@ -20,15 +20,6 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// In-process implementation of IMasterMetadataStore, and the only one.
-//
-// It folds the four former state holders (GlobalBlockIndex, ClientRegistry,
-// ExternalKvBlockIndex, ExternalKvHitIndex) into one class. The logic is a
-// near-verbatim lift of
-// those classes; what changes is the locking and that every timestamp crossing
-// the interface boundary is now caller-supplied system_clock — see the hazards
-// in master_metadata_store.h.
-//
 // Two lock domains (NOT one global mutex):
 //   - meta_mutex_ (shared_mutex) guards client records, external-kv locations,
 //     and per-hash hit counts (former ClientRegistry / ExternalKvBlockIndex /
@@ -43,9 +34,6 @@
 // run the meta section then the block section, meta first, WITHOUT nesting the
 // locks — atomic within each domain but NOT globally atomic. See the atomicity
 // contract in master_metadata_store.h.
-//
-// Per-hash hit counts live in process memory and are lost on restart, exactly
-// as the old ExternalKvHitIndex did.
 #pragma once
 
 #include <atomic>
@@ -135,18 +123,18 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   std::size_t GetExternalKvCount(const std::string& node_id) const override;
 
  private:
-  // One block's locations + LRU/lease metadata. Lifted from
-  // GlobalBlockIndex::BlockEntry, but the lease/access mutators now take a
-  // caller-supplied `now` (system_clock) instead of reading the clock
-  // internally — the value crosses the store boundary (hazard #7). The
-  // lease/access state stays in atomics so the RouteGet path can mutate it
-  // under the shared lock of the key's shard, exactly as today (§2a).
+  // Atomic lease and access updates let RouteGet hold only a shared shard lock.
   struct BlockEntry {
-    std::vector<Location> locations;
-    BlockMetrics metrics;
+    explicit BlockEntry(std::chrono::system_clock::time_point now)
+        : metrics{now}, last_accessed_rep(now.time_since_epoch().count()) {}
 
+    std::vector<Location> locations;
+    // Only creation time is immutable. Inspection reads recency and count from the atomics.
+    struct {
+      const std::chrono::system_clock::time_point created_at;
+    } metrics;
     std::atomic<int64_t> lease_expiry_rep{0};
-    std::atomic<int64_t> last_accessed_rep{0};
+    std::atomic<int64_t> last_accessed_rep;
     std::atomic<uint64_t> atomic_access_count{0};
 
     void GrantLease(std::chrono::system_clock::time_point now,
@@ -170,9 +158,7 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
     }
   };
 
-  // Per-hash cumulative hit counter (lifted from ExternalKvHitIndex, collapsed
-  // from 256 atomic shards to a single map under meta_mutex_). last_seen is
-  // system_clock now that it crosses the boundary and feeds GarbageCollectHits.
+  // Garbage collection compares last_seen with a system_clock cutoff.
   struct HitEntry {
     uint64_t count = 0;
     std::chrono::system_clock::time_point last_seen;
@@ -183,7 +169,6 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   // reverse-index membership are always co-located under the same lock.
   struct Shard {
     mutable std::shared_mutex mutex;
-    // Block locations (from GlobalBlockIndex).
     std::unordered_map<std::string, BlockEntry> entries;
     // Reverse index (shard-local) node_id -> this shard's keys the node owns,
     // so node-scoped removal skips a full scan.
@@ -213,7 +198,8 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
                                        std::chrono::system_clock::time_point now);
   // Drop every location owned by node_id in one shard, driven by the shard-local
   // reverse index (O(node's keys in this shard), not a full scan).
-  static void RemoveNodeLocationsLocked(Shard& shard, const std::string& node_id);
+  static void RemoveNodeLocationsLocked(Shard& shard, const std::string& node_id,
+                                        const std::unordered_set<std::string>& retained = {});
 
   // --- Meta-domain locked helpers (caller MUST hold meta_mutex_'s unique lock
   // for the mutators, shared for IsClientAliveLocked) ---
@@ -223,7 +209,6 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   // Meta domain: client records + external-kv locations + per-hash hit counts.
   mutable std::shared_mutex meta_mutex_;
 
-  // Client records (from ClientRegistry).
   std::unordered_map<std::string, ClientRecord> clients_;
 
   // External-KV locations (from ExternalKvBlockIndex): hash -> node -> tier-set.
@@ -231,7 +216,6 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   std::unordered_map<std::string, std::unordered_map<std::string, std::set<TierType>>>
       external_kv_entries_;
 
-  // Per-hash hit counts (from ExternalKvHitIndex).
   std::unordered_map<std::string, HitEntry> external_kv_hits_;
 
   // Block domain: key-hashed shards, each independently locked.

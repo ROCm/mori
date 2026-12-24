@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -33,6 +34,13 @@
 #include "umbp/local/storage_tier.h"
 
 namespace mori::umbp {
+
+// What a value of `size` bytes takes of a device that is allocated in whole blocks of
+// `block` bytes, a power of two (the SPDK tiers): the value rounded up to blocks.  The key
+// takes none of the device there.  A block of 0 is not a block: the value's own bytes.
+constexpr uint64_t BlockChargedBytes(uint64_t size, uint32_t block) {
+  return block == 0 ? size : (size + block - 1) & ~(static_cast<uint64_t>(block) - 1);
+}
 
 struct TierCapabilities {
   bool zero_copy_read = false;
@@ -64,6 +72,11 @@ struct TierSpaceStats {
   uint64_t files_deleted = 0;  // emptied segment files deleted
   uint64_t bytes_deleted = 0;  // disk those files held
   uint64_t no_room = 0;        // new segments refused: the filesystem was full
+  // offset_allocator layout only (ssd.layout_mode=OffsetAllocator).  0 otherwise.
+  uint64_t allocated_bytes = 0;      // allocations held, freed-but-leased ones included
+  uint64_t largest_free_bytes = 0;   // largest record that would still fit (max over drives)
+  uint64_t padding_bytes = 0;        // allocated past live records' bytes: granularity rounding
+  uint64_t node_limit_refusals = 0;  // writes refused: allocator node limit, not bytes
 };
 
 // Physical location of a value inside a segment file, for a zero-copy reader
@@ -76,6 +89,10 @@ struct RecordLocation {
   uint64_t readable_size = 0;  // 4 KiB-aligned padded length safe to read
   uint64_t value_size = 0;     // logical value length (<= readable_size)
   bool direct_io = false;      // fd is O_DIRECT — a hipFile fastpath precondition
+  // The bytes at this location stay this record's while any copy of `hold`
+  // lives.  Keep it until the zero-copy read returns.  Empty when the tier
+  // never rewrites the bytes in place.
+  std::shared_ptr<const void> hold;
 };
 
 // Room for one value that a file engine writes in place at `location`.
@@ -84,25 +101,18 @@ struct RecordReservation {
   uint64_t token = 0;  // tier-private
 };
 
-// Abstract base class for storage tier backends (SSD, SPDK, ...).
-// All tiers share a common interface for write/read/evict; tier-specific
-// extensions (e.g. SSDTier::direct_io_active) live in the concrete subclass.
 class TierBackend {
  public:
   virtual ~TierBackend() = default;
 
-  // Non-copyable
   TierBackend(const TierBackend&) = delete;
   TierBackend& operator=(const TierBackend&) = delete;
-
-  // --- Core interface (pure virtual) ---
 
   // Write data. Returns false if no space available.
   // Eviction semantics are tier-defined: some tiers may auto-evict,
   // others return false and let the upper layer decide.
   virtual bool Write(const std::string& key, const void* data, size_t size) = 0;
 
-  // Copy data for |key| into the buffer at |dst_ptr|.
   virtual bool ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size) = 0;
 
   virtual bool Exists(const std::string& key) const = 0;
@@ -111,9 +121,13 @@ class TierBackend {
   // Returns (used_bytes, total_bytes).
   virtual std::pair<size_t, size_t> Capacity() const = 0;
 
-  virtual void Clear() = 0;
+  // What a value of |size| bytes written under |key| adds to Capacity()'s used bytes.
+  // Default: the value's own bytes.  A tier that charges something else says what (a record
+  // of a segment file: prefix and padded value; whole blocks of a device), so that whoever
+  // counts a key's bytes on the tier counts what the tier does.
+  virtual uint64_t ChargedBytes(const std::string& /*key*/, size_t size) const { return size; }
 
-  // --- Extended interface (with default implementations) ---
+  virtual void Clear() = 0;
 
   // Write from a raw pointer. Default casts to const void* and calls Write().
   virtual bool WriteFromPtr(const std::string& key, uintptr_t src_ptr, size_t size);
@@ -122,7 +136,6 @@ class TierBackend {
   // Default returns empty vector. Override in subclasses that track per-key sizes.
   virtual std::vector<char> Read(const std::string& key);
 
-  // Optional capability-based extensions.
   virtual TierCapabilities Capabilities() const;
   virtual bool WriteBatch(const std::vector<std::string>& keys,
                           const std::vector<const void*>& data_ptrs,
@@ -161,6 +174,19 @@ class TierBackend {
   // Default: a tier that deletes no files reports nothing.
   virtual TierSpaceStats SpaceStats() const { return {}; }
 
+  // Bytes of the last write that this tier refused for want of one free range
+  // that large.  The value stays until a free range that large exists or an
+  // eviction runs.  0 means no need.  Default: 0.
+  virtual uint64_t ContiguousNeedBytes() const { return 0; }
+
+  // The largest record that this tier can place now.  The router sends no
+  // larger record to this tier.  Default: the free bytes, for a tier that can
+  // place a record in any free bytes.
+  virtual uint64_t LargestPlaceableBytes() const {
+    const auto [used, total] = Capacity();
+    return total > used ? static_cast<uint64_t>(total - used) : 0;
+  }
+
   // Batch write: write multiple keys in one call.
   // Default loops over Write(). Override for deep-queue NVMe pipeline.
   virtual std::vector<bool> BatchWrite(const std::vector<std::string>& keys,
@@ -197,7 +223,6 @@ class TierBackend {
   }
   virtual void AbortRecord(const std::string& /*key*/, const RecordReservation& /*r*/) {}
 
-  // Which StorageTier does this backend represent?
   StorageTier tier_id() const { return tier_id_; }
 
  protected:

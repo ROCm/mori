@@ -40,6 +40,7 @@
 #include <utility>
 #include <vector>
 
+#include "mori/utils/hip_drain.hpp"
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_copy.h"
 #include "umbp/common/device_gather.h"
@@ -77,11 +78,6 @@ inline hipMemcpyKind KindFor(const TransferRef& src, const TransferRef& dst) {
 //  LaunchDeviceGather.  Above roughly 128 KiB per fragment the copy engine wins
 //  again, because one large hipMemcpyAsync already amortizes its own
 //  submission.
-//
-//  This is what makes ranged I/O worth having on a GPU caller: reading one
-//  layer out of page-granular objects is exactly "dozens of small strided
-//  fragments", and it is why device_gather moved out of the DRAM tier into
-//  common/ (upstream 93f2998a).
 // ---------------------------------------------------------------------------
 
 // Staging each prewarmed stream starts with.  A long prefix read across every
@@ -99,20 +95,10 @@ constexpr size_t kVectorBytes = 16;
 // ---------------------------------------------------------------------------
 //  Debug mode  (UMBP_HBM_COPY_DEBUG=1)
 //
-//  Turns this engine into an instrument.  For every batch it reports which of
-//  the two paths carried it, why the other one declined, the exact segment
-//  geometry needed to rebuild the case in a unit test, and the bandwidth
-//  ACTUALLY achieved.
+// Debug logging covers plans that reach the gather and hipMemcpy paths.
 //
-//  On measurement honesty: the per-fragment costs quoted in device_gather.h
-//  (~0.57 us, "flat across fragment sizes from 8 KiB to 221 KiB") are host-side
-//  submission costs, not data-movement costs -- a figure that is flat across a
-//  27x size range cannot be a bandwidth.  So dividing bytes by it overstates
-//  throughput badly.  What is timed here instead is launch-to-completion, and
-//  both paths are already synchronous at this point -- the gather bucket does
-//  its own hipStreamSynchronize, and the fallback loop uses blocking hipMemcpy
-//  -- so enabling debug adds clock reads and logging but imposes NO extra
-//  synchronization and does not itself change which path runs.
+// Time launch through completion using the existing synchronization. Submission cost alone
+// overstates bandwidth.
 //
 //  Knobs (all read once, on first use):
 //    UMBP_HBM_COPY_DEBUG=1            enable
@@ -270,8 +256,6 @@ DebugStats& Stats() {
   return *stats;
 }
 
-// Everything a unit test needs to rebuild this exact copy: the direction, the
-// device, the two base pointers (for alignment), and the segment geometry.
 void LogPlanGeometry(const char* path, size_t plan_index, const TransferPlan& plan, int device_id) {
   const size_t limit = DebugMaxSegments();
   if (limit == 0) return;
@@ -424,10 +408,6 @@ inline int DeviceFor(const TransferPlan& plan) {
   return -1;
 }
 
-// Every plan this engine produces is executed before Submit returns, so the
-// handle only has to replay the outcome.  (Same shape as LocalCopyEngine's;
-// kept file-local in both because it is an implementation detail of "this
-// engine completes inline", not a shared contract.)
 class SettledHandle final : public TransferHandle {
  public:
   explicit SettledHandle(std::vector<TransferFailure> failures) : failures_(std::move(failures)) {}
@@ -475,7 +455,10 @@ void WarnNotTakenOnce(int src_device, int dst_device, const std::string& error) 
 // The plans taken go out per (source device, destination device), all the plans
 // of a pair as one batch, the way the gather pass makes one launch of all its
 // plans.  A Submit has one plan for each pool region it touches, and a wait for
-// the copy engine after each of them costs more than the kernel does.
+// the copy engine after each of them costs more than the kernel does.  Every
+// batch is posted before any is waited for: a Submit whose plans go to several
+// GPUs (a block spread over the GPUs of a pipeline, say) has their copy engines
+// work at the same time instead of one GPU after another.
 //
 // A batch the copy could not start comes back with the rest, to be copied the
 // old way.  One that may still be in flight fails every plan in it: their
@@ -547,17 +530,28 @@ std::vector<TransferPlan> TakeHsaPlans(
   // A plan is settled when its batch is done or failed; the others go on.
   std::vector<char> settled(plans.size(), 0);
   const bool debug = DebugEnabled();
+  std::vector<HsaCopyBatch> posted;
+  posted.reserve(batches.size());
+  for (auto& [devices, batch] : batches) {
+    HsaCopyBatch& one = posted.emplace_back();
+    one.src_device = devices.first;
+    one.dst_device = devices.second;
+    one.fragments = batch.fragments.data();
+    one.count = batch.fragments.size();
+  }
+  HsaBatchCopyMany(posted.data(), posted.size());
+  size_t index = 0;
   for (auto& [devices, batch] : batches) {
     const int src_device = devices.first;
     const int dst_device = devices.second;
-    const auto started = std::chrono::steady_clock::now();
-    std::string error;
-    switch (HsaBatchCopy(src_device, dst_device, batch.fragments.data(), batch.fragments.size(),
-                         &error)) {
+    const HsaCopyBatch& outcome = posted[index++];
+    const std::string& error = outcome.error;
+    switch (outcome.status) {
       case HsaCopyStatus::kDone:
         for (const size_t p : batch.plan_indices) settled[p] = 1;
         if (debug) {
-          const double seconds = Seconds(started, std::chrono::steady_clock::now());
+          // From the start of the call, so batches that ran side by side overlap in the sum.
+          const double seconds = outcome.seconds;
           const double bytes = static_cast<double>(batch.bytes);
           Stats().Record(CopyPath::kHsa, batch.fragments.size(), bytes, seconds);
           if (DebugSampleThisCall()) {
@@ -595,10 +589,6 @@ std::vector<TransferPlan> TakeHsaPlans(
 }
 
 }  // namespace
-
-// ---------------------------------------------------------------------------
-//  TransferEngine
-// ---------------------------------------------------------------------------
 
 bool HbmCopyEngine::CanHandle(const TransferRef& src, const TransferRef& dst) const {
   if (!src.HasHostPtr() || !dst.HasHostPtr()) return false;
@@ -829,23 +819,6 @@ void HbmCopyEngine::Prewarm(size_t gather_streams_per_device) {
   MORI_UMBP_INFO("[HbmCopyEngine] prewarmed {} gather streams on {} devices", warmed, devices);
 }
 
-// Run the gather kernel over every eligible segment in the batch, and report
-// which plans it completed.
-//
-// Bucketing is per DEVICE, not per plan, and that is the whole point.  A plan
-// is one (src base, dst base) pair, so a caller reading three ranges into three
-// separate GPU allocations produces three single-segment plans — nothing to
-// gather within any of them, while together they are exactly the scattered
-// small-fragment batch the kernel wins on.  Direction does not partition the
-// buckets either: once the host side is registered both endpoints are
-// dereferenceable from the device, so one kernel can carry H2D and D2H
-// fragments at once.  D2D joins the same bucket with nothing to register: both
-// of its endpoints are device addresses already, and between two GPUs peer
-// access lets the destination's kernel read the source's.
-//
-// Never reports a plan it did not fully complete.  Anything declined or failed
-// is left for the hipMemcpy loop, which reaches the same result whether or not
-// some fragments already landed.
 const char* HbmCopyEngine::GatherSkipName(GatherSkip reason) {
   switch (reason) {
     case GatherSkip::kTaken:
@@ -1035,12 +1008,15 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
     // perturb what is being measured.
     const auto started = std::chrono::steady_clock::now();
     if (!LaunchDeviceGather(bucket.fragments.data(), bucket.fragments.size(), device_id, stream)) {
+      // Descriptor upload may already be queued even when kernel launch fails.
+      WaitForHipStreamDrain(stream, device_id, "HBM gather launch");
       GatherStreamPool::Instance().Release(device_id, stream);
       note_bucket(GatherSkip::kLaunchFailed);
       continue;
     }
     const hipError_t sync = hipStreamSynchronize(stream);
     if (sync != hipSuccess) {
+      WaitForHipStreamDrain(stream, device_id, "HBM gather completion");
       // Latch off: a kernel that cannot complete here will not start working
       // later, and every caller still has the fallback.  The stream is dropped
       // rather than returned to the pool.
