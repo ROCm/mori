@@ -778,7 +778,7 @@ def make_prepare_phase(
                     + fx.Int32(1013904223)
                 ) >> fx.Int32(16)
                 slot = h & fx.Int32(RLUT_SLOTS - 1)
-                phys = lut_buf[fx.Int32(8) + safe_lid * fx.Int32(RLUT_SLOTS) + slot]
+                phys = lut_buf[fx.Int32(ROUTE_STATE_HDR) + safe_lid * fx.Int32(RLUT_SLOTS) + slot]
                 return (lid >= fx.Int32(0)).select(phys, lid)
             return lid
 
@@ -1294,7 +1294,7 @@ def make_prepare_phase(
     return prepare_phase, cfg
 
 
-from .route_state import compile_route_state_update  # noqa: E402,F401
+from .route_state import ROUTE_STATE_HDR, compile_route_state_update  # noqa: E402,F401
 
 LAYOUT_BLOCKS = 64
 
