@@ -124,15 +124,65 @@ TEST_F(L1DirectoryTest, AKeyIsLeftOnlyToAServerThatHoldsItWhileAnotherStaysRespo
   // "k": b holds it and writes. "only-a": nobody else. "unknown": a does not
   // hold it as far as the directory was told.
   EXPECT_EQ(a.Ask({"k", "only-a", "unknown"}), (std::vector<bool>{true, false, false}));
-  // b is the one responsible now: it is not left the key in turn.
-  EXPECT_EQ(b.Ask({"k"}), (std::vector<bool>{false}));
   // Asked again, the same answer; nothing was taken back meanwhile.
   EXPECT_EQ(a.Ask({"k"}), (std::vector<bool>{true}));
+  // b is the one responsible now: it is not left the key in turn.
+  EXPECT_EQ(b.Ask({"k"}), (std::vector<bool>{false}));
   const auto stats = directory.GetStats();
   EXPECT_EQ(stats.sessions, 2u);
   EXPECT_EQ(stats.entries, 2u);
   EXPECT_EQ(stats.granted, 1u);
   EXPECT_EQ(stats.taken_back, 0u);
+}
+
+TEST_F(L1DirectoryTest, AKeyIsLeftOnlyOnTheAccountOfACopyThatHasNotBeenWritten) {
+  Server a(&directory, "a"), b(&directory, "b"), c(&directory, "c");
+  a.Hold({"k"});
+  // Nobody else holds it: a's own, and a writes it at the next pass of its
+  // writer.
+  EXPECT_EQ(a.Ask({"k"}), (std::vector<bool>{false}));
+  // b comes to hold the key. a's copy is written by now, or about to be: b is
+  // not left the key, and its own offer is what the store answers. As a peer
+  // answers `PeerHolds`: only for a key it will still write itself.
+  b.Hold({"k"});
+  EXPECT_EQ(b.Ask({"k"}), (std::vector<bool>{false}));
+  EXPECT_EQ(directory.GetStats().granted, 0u);
+  // a's copy goes and a holds the key anew: a copy like any other that has
+  // not been written.
+  a.Drop({"k"});
+  a.Hold({"k"});
+  c.Hold({"k"});
+  EXPECT_EQ(c.Ask({"k"}), (std::vector<bool>{true}));
+  EXPECT_EQ(directory.GetStats().taken_back, 0u);
+}
+
+TEST_F(L1DirectoryTest, AServerLeftAKeyIsNotLeftItAgainOnceTheOtherWasToldToWriteIt) {
+  Server a(&directory, "a"), b(&directory, "b");
+  a.Hold({"k", "m"});
+  b.Hold({"k", "m"});
+  ASSERT_EQ(a.Ask({"k", "m"}), (std::vector<bool>{true, true}));
+  // b's writer comes to "k": b's own, since a was left it.
+  ASSERT_EQ(b.Ask({"k"}), (std::vector<bool>{false}));
+  // The store loses both blocks. Both servers hear, and a, which took the
+  // keys back on its node, asks again.
+  directory.StoreDropped(
+      {standalone::L1StoreKey(kSpace, "k"), standalone::L1StoreKey(kSpace, "m")});
+  a.Call();
+  a.Call();
+  b.Call();
+  b.Call();
+  // "k": b wrote its copy before the drop, and writes it again only when
+  // that copy goes. a puts the block back now. "m": b's copy was never
+  // written, so b writes it when it goes, as before the drop.
+  EXPECT_EQ(a.Ask({"k", "m"}), (std::vector<bool>{false, true}));
+  // b is told "k" is its own as before: both write it, and the store keeps
+  // one copy.
+  EXPECT_EQ(b.Ask({"k"}), (std::vector<bool>{false}));
+  // a is responsible for "k" again, not left it: when b's copy goes there is
+  // nothing to take back, and a is told nothing.
+  b.Drop({"k"});
+  EXPECT_TRUE(a.Call().runs.empty());
+  EXPECT_EQ(directory.GetStats().taken_back, 0u);
 }
 
 TEST_F(L1DirectoryTest, OfTwoServersAskingAboutEachOtherOneIsLeftTheKey) {
@@ -164,11 +214,11 @@ TEST_F(L1DirectoryTest, AKeyIsNotLeftOnTheAccountOfAServerTheAskerDoesNotReadFro
   // of a's reach until b wrote it.
   a.peers = {"c:1"};
   a.Call();
-  a.Hold({"k"});
-  b.Hold({"k"});
+  a.Hold({"k", "j"});
+  b.Hold({"k", "j"});
   EXPECT_EQ(a.Ask({"k"}), (std::vector<bool>{false}));
-  // b does read from a.
-  EXPECT_EQ(b.Ask({"k"}), (std::vector<bool>{true}));
+  // b does read from a: it is left a key a has not been told to write.
+  EXPECT_EQ(b.Ask({"k", "j"}), (std::vector<bool>{false, true}));
   // A server that starts later is found by the name its readers list.
   Server c(&directory, "c");
   c.Hold({"q"});
@@ -219,9 +269,10 @@ TEST_F(L1DirectoryTest, AServerLeftAKeyTakesItBackWhenNoServerItReadsFromStaysRe
   b.Drop({"k"});
   EXPECT_EQ(Of(a.Call(), Kind::kTakenBack), Keys{"k"});
   EXPECT_EQ(directory.GetStats().taken_back, 1u);
-  // c, which reads from a, can be left the key on a's account from here.
+  // a writes the key now. c reads from a, but is not left the key on the
+  // account of a copy that is written at a's next pass: it offers its own.
   a.Call();
-  EXPECT_EQ(c.Ask({"k"}), (std::vector<bool>{true}));
+  EXPECT_EQ(c.Ask({"k"}), (std::vector<bool>{false}));
 }
 
 TEST_F(L1DirectoryTest, AGrantTakesTheKeyBackForAServerThatCannotReadWhoIsLeftResponsible) {
@@ -296,8 +347,7 @@ TEST_F(L1DirectoryTest, WhenTheResponsibleServersCopyGoesAServerTheKeyWasLeftToG
   Server& other = back_a.empty() ? a : b;
   // Told once.
   EXPECT_TRUE(took.Call().runs.empty());
-  // The other one is still left the key; the one that took it back is not.
-  EXPECT_EQ(other.Ask({"k"}), (std::vector<bool>{true}));
+  // The one that took it back is not left it again by asking.
   EXPECT_EQ(took.Ask({"k"}), (std::vector<bool>{false}));
   // And when that one goes too, the last holder gets it.
   took.Drop({"k"});
@@ -308,8 +358,8 @@ TEST_F(L1DirectoryTest, WhenTheResponsibleServersCopyGoesAServerTheKeyWasLeftToG
   EXPECT_EQ(directory.GetStats().entries, 0u);
 }
 
-TEST_F(L1DirectoryTest, AServerThatTookAKeyBackCountsForNobodyUntilItHasHeard) {
-  Server a(&directory, "a"), b(&directory, "b"), c(&directory, "c");
+TEST_F(L1DirectoryTest, NobodyIsLeftAKeyOnTheAccountOfAServerThatTookItBack) {
+  Server a(&directory, "a"), b(&directory, "b"), c(&directory, "c"), d(&directory, "n0");
   a.Hold({"k"});
   b.Hold({"k"});
   ASSERT_EQ(a.Ask({"k"}), (std::vector<bool>{true}));
@@ -319,11 +369,13 @@ TEST_F(L1DirectoryTest, AServerThatTookAKeyBackCountsForNobodyUntilItHasHeard) {
   // would have nobody to write it if a's copy went before a heard.
   c.Hold({"k"});
   EXPECT_EQ(c.Ask({"k"}), (std::vector<bool>{false}));
-  // a's next call carries the notice; it has heard once it calls again.
+  // a's next call carries the notice; it has heard once it calls again, and
+  // writes the key at the next pass of its writer. Nobody is left the key on
+  // the account of that copy either.
   ASSERT_EQ(Of(a.Call(), Kind::kTakenBack), Keys{"k"});
-  EXPECT_EQ(c.Ask({"k"}), (std::vector<bool>{false}));
   a.Call();
-  EXPECT_EQ(c.Ask({"k"}), (std::vector<bool>{true}));
+  d.Hold({"k"});
+  EXPECT_EQ(d.Ask({"k"}), (std::vector<bool>{false}));
   // The server that took the key back is not left it again by asking.
   EXPECT_EQ(a.Ask({"k"}), (std::vector<bool>{false}));
 }
@@ -344,10 +396,10 @@ TEST_F(L1DirectoryTest, ADropByAServerTheKeyWasLeftToChangesNothingForTheOthers)
 
 TEST_F(L1DirectoryTest, AServerThatDoesNotTakeKeysCountsForNothing) {
   Server a(&directory, "a"), lazy(&directory, "lazy", /*takes_keys=*/false), c(&directory, "c");
-  a.Hold({"k"});
-  lazy.Hold({"k"});
+  a.Hold({"k", "j"});
+  lazy.Hold({"k", "j"});
   // The only other holder would not write the block: not left to it.
-  EXPECT_EQ(a.Ask({"k"}), (std::vector<bool>{false}));
+  EXPECT_EQ(a.Ask({"j"}), (std::vector<bool>{false}));
   // It may leave its own copy to one that does.
   EXPECT_EQ(lazy.Ask({"k"}), (std::vector<bool>{true}));
   // Taking back prefers a server that takes keys: c is left the key, then a
@@ -569,8 +621,9 @@ TEST_F(L1DirectoryTest, AServerLeftAKeyThatAsksAgainIsLeftItOnlyWhileTheOtherHas
   // "m": b has heard by now, and a is left it as before.
   EXPECT_EQ(a.Ask({"m"}), (std::vector<bool>{true}));
   EXPECT_EQ(directory.GetStats().granted, 2u);  // the same grant, not a third
-  // So b is left "k" on a's account, and not "m".
-  EXPECT_EQ(b.Ask({"k", "m"}), (std::vector<bool>{true, false}));
+  // a was told "k" is its own and writes it: b is not left it on the account
+  // of that copy. Nor "m", which a was left.
+  EXPECT_EQ(b.Ask({"k", "m"}), (std::vector<bool>{false, false}));
   EXPECT_EQ(a.Ask({"k"}), (std::vector<bool>{false}));
 }
 
@@ -579,17 +632,20 @@ TEST_F(L1DirectoryTest, TwoNoticesAboutOneKeyAreBothToBeHeard) {
   a.Hold({"k"});
   b.Hold({"k"});
   ASSERT_EQ(a.Ask({"k"}), (std::vector<bool>{true}));
-  // b's copy goes: a takes the key back. Then the store loses the block.
+  // b's copy goes: a takes the key back, and is told.
   b.Drop({"k"});
+  ASSERT_EQ(Of(a.Call(), Kind::kTakenBack), Keys{"k"});
+  // Then the store loses the block, and c comes to hold the key.
   directory.StoreDropped({standalone::L1StoreKey(kSpace, "k")});
   c.Hold({"k"});
-  EXPECT_EQ(c.Ask({"k"}), (std::vector<bool>{false}));
-  const auto told = a.Call();
-  EXPECT_EQ(Of(told, Kind::kTakenBack), Keys{"k"});
-  EXPECT_EQ(Of(told, Kind::kStoreDropped), Keys{"k"});
-  EXPECT_EQ(c.Ask({"k"}), (std::vector<bool>{false}));
-  a.Call();
-  EXPECT_EQ(c.Ask({"k"}), (std::vector<bool>{true}));
+  // a's next call says it has the first notice and brings it the second: of
+  // that one it has not heard, so it is not left the key by this call, though
+  // c holds a copy it would write.
+  const auto reply = a.Call({{Kind::kAsk, kSpace, {"k"}}});
+  EXPECT_EQ(reply.granted, (std::vector<bool>{false}));
+  EXPECT_EQ(Of(reply, Kind::kStoreDropped), Keys{"k"});
+  // By its next it has heard both.
+  EXPECT_EQ(a.Ask({"k"}), (std::vector<bool>{true}));
 }
 
 TEST_F(L1DirectoryTest, ThePlaceOfAServerThatIsGoneIsGivenToANewOneOnceAllAreTaken) {

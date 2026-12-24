@@ -163,7 +163,7 @@ bool L1Directory::Alive(uint16_t node) const {
 }
 
 bool L1Directory::Counts(const Holder& holder) const {
-  return !holder.left && !holder.unheard && Alive(holder.node) &&
+  return !holder.left && !holder.unheard && !holder.wrote && Alive(holder.node) &&
          sessions_[holder.node]->settled.load(std::memory_order_relaxed) &&
          sessions_[holder.node]->takes_keys.load(std::memory_order_relaxed);
 }
@@ -211,6 +211,7 @@ void L1Directory::KeepWriterLocked(Holders* holders, uint32_t space, const std::
       }
       if (kept) continue;
       holder.left = false;
+      holder.wrote = true;  // it writes the key now: no later asker is spared its own offer
       Told(&holder, Notify(holder.node, /*taken_back=*/true, space, key));
       taken_back_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -258,7 +259,8 @@ bool L1Directory::Ask(Session* session, uint32_t space, const std::string& key) 
   const size_t own = holders.find(session->index);
   if (own == holders.size()) return false;
   // Left to the asker only while a server it can read the block from stays
-  // responsible and has heard what it was told about the key. Decided under
+  // responsible, has heard what it was told about the key and holds a copy
+  // it has not written yet (`Counts`). Decided under
   // the entry's lock: of two servers asking about each other's copy, the
   // second finds the first already left. A server with a notice of its own to
   // hear is not left the key by asking.
@@ -280,9 +282,11 @@ bool L1Directory::Ask(Session* session, uint32_t space, const std::string& key) 
   }
   // The asker's to write. So also for one that had been left the key and
   // asks again (a store copy went on its node, and it took the key back): it
-  // is responsible again, and the next server to ask may be left the key on
-  // its account.
+  // is responsible again. It writes the key at the next pass of its writer,
+  // so the next server to ask is not left the key on its account: that
+  // server's offer finds the block in the store, or puts it back.
   holders[own].left = false;
+  holders[own].wrote = true;
   return false;
 }
 

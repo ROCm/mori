@@ -44,7 +44,13 @@ namespace mori::umbp {
 // copy of a key it holds unless this directory left the key to another
 // server: an ASK is granted when a server the asker reads from holds the key,
 // was not left it itself, takes keys (it writes its last copies and its
-// pools can be read) and has heard everything it was told about the key. For
+// pools can be read), has heard everything it was told about the key, and
+// holds a copy it has not written yet. A copy counts as written from the
+// moment its server is told the key is its own: it writes it at the next
+// pass of its writer, and from then on the asker's own offer is what the
+// store answers ("already there", or a write if the store has dropped the
+// block since). This is what a peer has answered `PeerHolds` since #1211:
+// only a key it will still write itself. For
 // as long as anybody holds a key, at least one holder that was not left it
 // remains: when the last such holder goes, one the key was left to is made
 // responsible again and told so. A server that was told something about a
@@ -166,6 +172,15 @@ class L1Directory {
     // nor one about a copy this server has since dropped does.
     bool unheard = false;
     uint32_t notice = 0;
+    // This server was told the key is its own to write (its ask was not
+    // granted, or it took the key back): its copy is written, or is at the
+    // next pass of its writer. Nobody is left the key on the account of such
+    // a copy: a server that asks later offers its own, as it does when a
+    // peer answers `PeerHolds` for a copy that is in the store already. For
+    // as long as this server holds the copy; a store drop does not undo it
+    // (the server that asks after one writes the block back at once, where
+    // this one would only when its own copy goes).
+    bool wrote = false;
   };
   // The servers that hold one key: nearly always one or two.
   class Holders {

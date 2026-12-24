@@ -1044,7 +1044,27 @@ TEST_F(L1MasterTest, LoadAndRemoveTakesAKeyBackUntilTheMasterHasToldOfTheRemoval
   EXPECT_EQ(Stats(p).lost_slots + Stats(d).lost_slots, 0u);
 }
 
-TEST_F(L1MasterTest, ABlockLoadedAndRemovedHereIsWrittenAgainByTheServerItIsLeftTo) {
+TEST_F(L1MasterTest, AKeyTheOtherServerHasWrittenIsOfferedHereToo) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  // d wrote "a" ahead: it asked, was told the key is its own, and the store
+  // has the block.
+  Cache(d, {"a"});
+  ASSERT_TRUE(Eventually([&] { return store->Has("a") && Stats(d).unstored_slots == 0; }));
+  const int offers = store->Offers("a");
+  // p comes to hold the key. It is not left it on the account of a copy that
+  // is written: its own offer is what the store answers, as when a peer says
+  // it holds nothing it will still write (`PeerHolds` since #1211).
+  Cache(p, {"a"});
+  ASSERT_TRUE(Eventually([&] { return Stats(p).unstored_slots == 0; }));
+  EXPECT_EQ(Stats(p).left_to_peer_slots, 0u);
+  EXPECT_EQ(store->Offers("a"), offers + 1);
+  EvictAll(p);
+  EXPECT_EQ(Stats(p).left_to_peer_evictions, 0u);
+  EXPECT_EQ(Stats(p).lost_slots + Stats(d).lost_slots, 0u);
+}
+
+TEST_F(L1MasterTest, ABlockLoadedAndRemovedHereIsPutBackHereWhenTheOtherServerHadWrittenIt) {
   ServerOptions loader;
   loader.remove_on_load = true;
   loader.remove_delay_ms = 400;
@@ -1053,29 +1073,47 @@ TEST_F(L1MasterTest, ABlockLoadedAndRemovedHereIsWrittenAgainByTheServerItIsLeft
   // d wrote "a" ahead: stored, as far as d knows.
   Cache(d, {"a"});
   ASSERT_TRUE(Eventually([&] { return store->Has("a") && Stats(d).unstored_slots == 0; }));
-  // p loads it from the store, and the store gives its copy up at p's
-  // request. d is not told by p: its mark is as stale as the copy that went.
+  // p loads it from the store. d's copy is written, so p is not left the key:
+  // it offers its own, which the store has.
   FetchOptions into;
   into.dst_slots = p.pools->Allocate("p", 1).slots;
   ASSERT_EQ(p.pools->Fetch("p", {"a"}, into).slots.size(), 1u);
   ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kPublish, into.dst_slots[0], "a"}}).ok);
   Release(p, into.dst_slots);
-  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1; }));
-  ASSERT_TRUE(Eventually([&] { return !store->Has("a") && Stats(p).taken_back_slots == 1; }));
-  // Now the block is in the two pools only, and d would not write it.
+  // Then the store gives its copy up at p's request. d is not told by p: its
+  // mark is as stale as the copy that went.
+  ASSERT_TRUE(Eventually([&] { return !store->Has("a") && Stats(p).unstored_slots == 1; }));
+  EXPECT_EQ(Stats(p).left_to_peer_slots, 0u);
+  // Now the block is in the two pools only, d would not write it, and p waits
+  // for the master to have told of the removal.
   EXPECT_TRUE(StaysUnwritten("a"));
   EXPECT_EQ(Stats(d).unstored_slots, 0u);
-  // The master tells both. d writes the block again, since it is d's to
-  // write; p, asking again, is left the key and never writes it.
-  const int offers = store->Offers("a");
+  // The master tells both. p hears first and asks again: d's copy is one d
+  // wrote, and d writes it again only when it goes, so the key is p's and p
+  // puts the block back at once.
+  const uint64_t asked = Stats(p).master_asked_keys;
   directory->StoreDropped({standalone::L1StoreKey(Space(p), "a")});
-  ASSERT_TRUE(Eventually([&] { return store->Has("a"); }));
+  // Only p's calls are handed over from here: d has not heard.
+  const auto pump_p = [&](const std::function<bool()>& done) {
+    for (int i = 0; i < 1000 && !done(); ++i) {
+      while (Pump(p)) {
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return done();
+  };
+  EXPECT_FALSE(pump_p([&] { return store->Has("a"); }));  // not before the time to ask again
   clock_ms += 250;
-  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 2; }));
+  ASSERT_TRUE(pump_p([&] { return store->Has("a"); }));
+  EXPECT_EQ(Stats(p).master_asked_keys, asked + 1);
+  EXPECT_EQ(Stats(d).unstored_slots, 0u);  // d has not heard yet, and did not write
+  EXPECT_EQ(Stats(p).left_to_peer_slots, 0u);
+  // d hears: its mark goes, and its own offer finds the block p put back.
+  ASSERT_TRUE(
+      Eventually([&] { return Stats(d).unstored_slots == 0 && Stats(p).unstored_slots == 0; }));
   EvictAll(p);
-  EXPECT_EQ(Stats(p).left_to_peer_evictions, 1u);
-  EXPECT_EQ(Stats(p).written_ahead_slots + Stats(p).written_back_slots, 0u);
-  EXPECT_EQ(store->Offers("a"), offers + 1);  // by d, once
+  EXPECT_EQ(Stats(p).left_to_peer_evictions, 0u);
+  EXPECT_TRUE(store->Has("a"));
   EXPECT_EQ(Stats(p).lost_slots + Stats(d).lost_slots, 0u);
 }
 

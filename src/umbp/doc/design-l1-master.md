@@ -149,9 +149,19 @@ granted, and only to the server that asked.
   store dropped the block: until then it may act on what it believed
   before), (d) has finished saying what its pools held when its session
   began and has had the answer to that (4.3: it is that answer which makes
-  it forget what it believed stored before), and (e) takes keys: it writes
+  it forget what it believed stored before), (e) takes keys: it writes
   its own last copies at their eviction and its pools can be read by other
-  servers. The asker itself must have no notice about the key still to hear.
+  servers, and (f) holds a copy it has not written: it has not itself been
+  told that the key is its own, by an ask that was denied or by a take-back.
+  A copy its server was told to write is in the store at the next pass of
+  that server's writer, and from then on the asker's own offer is what the
+  store answers: "already there", or a write if the store has dropped the
+  block since. This is the rule `PeerHolds` has had since the review of
+  #1211 (`WritesLastCopyLocked`: only a key the peer will still write
+  itself). The first version of this directory left a key to any holder,
+  written or not, and at the recipe's operating point it scored as
+  `PeerHolds` had before that review: about half a point of prefix hit rate
+  below it. The asker itself must have no notice about the key still to hear.
   Its holding is then marked *left*, and stays so only while such a holder
   remains among the servers it reads from (take back, below). Otherwise the
   master denies, and the next pass of the
@@ -167,8 +177,9 @@ granted, and only to the server that asked.
   the last such holder goes (its copy evicted, its pool reopened, its server
   gone, or the key left to it in turn on the account of a server the first
   cannot read) the server is made responsible again and told so
-  (`TAKEN_BACK`). Until it calls again, which says it has the notice, nobody
-  else is left the key on its account. The key is then its own like any
+  (`TAKEN_BACK`). Nobody else is left the key on its account from then on:
+  not before it has the notice, when it would not write, and not after,
+  when its copy is a written one (f). The key is then its own like any
   other: written ahead if it is in the writer's window, at its eviction
   otherwise; if the departing server did write the block, the store answers
   "already there" and nothing is copied. An answer that grants a key and
@@ -184,11 +195,15 @@ granted, and only to the server that asked.
 - **And asked again.** The master hears of that drop with the node's next
   heartbeat and tells every server that holds the block (4.4), this one
   included. 200 ms after its notice the server asks again; the master leaves
-  it the key if the other server has heard by then, and otherwise says
-  "write it yourself". This is what keeps a block that was loaded from the
-  store and freed there (load and remove), or evicted by the store while two
-  pools hold it, from being stored again by the first server whose copy
-  cools. If no notice comes within 10 s (another node still has the block,
+  it the key if the other server has heard by then and holds a copy it has
+  never written, and otherwise says "write it yourself". So a block that was
+  loaded from the store and freed there (load and remove), or evicted by the
+  store while two pools hold it, is left to the other server when that
+  server's copy has not been written yet, and is put back by this one when
+  it has: the other server wrote its copy before the drop and writes it
+  again only when that copy goes, which may be minutes later. That is where
+  a peer answering `PeerHolds` says "not held" as well (its mark still says
+  "stored"). If no notice comes within 10 s (another node still has the block,
   say) the writer ahead stops waiting and writes the key as this server's
   own; an eviction never waits.
 - **How long a grant is believed.** Two seconds after the master's last
@@ -363,7 +378,8 @@ part as any.
 | Withdrawals: `StoreCleared`, `Clear`, an answer older than a withdrawal | a new session |
 | Withdrawals: load and remove, `StoreWillDrop` / `StoreDropped` | kept, as a local take-back (one call each); asked again after the master's notice, where #1211 asked the peer again |
 | `generation` parameter, `Holds` refusing another generation | the generation is part of the key space |
-| "Set it on one side only", `store_shared`, `WritesLastCopyLocked` | the master grants a key to one server; a server that does not take keys counts for nothing |
+| "Set it on one side only", `store_shared` | the master grants a key to one server; a server that does not take keys counts for nothing |
+| `WritesLastCopyLocked`: a peer answers only for a copy it will still write | the master leaves a key only on the account of a copy whose server has not been told to write it (4.2 f) |
 | Only peers that are fetch sources are asked | the master counts only holders the asker reads from |
 | The writer thread blocked on a peer, the pool busy (2 s per peer) | no call on the writer thread |
 | #1194 `UMBP_L1_STORE_RECHECK*`, `BatchRefresh` for it | `STORE_DROPPED` notices |
@@ -406,7 +422,7 @@ New: `L1Sync` and `L1Locate` on `UMBPMaster`; `PoolStats` fields 54 to 57.
 | B crashes or hangs | B's session ends after 5 s and every grant made on its account is taken back. What A evicted in between, and before, is lost with B's HBM. |
 | B's eviction cannot write (store refuses, content not landed) | B counts it in `lost_slots` as today and queues `DROP`; A's grant is taken back. A server that does not write at eviction at all (`UMBP_L1_DRAM_WRITE_AT_EVICTION=0`) does not take keys to begin with. |
 | B skips a queued save (#1258 `drop_queued`) | As the line above (`dropped_queued_slots`). |
-| A's own load and remove (#1192) frees the store copy B relied on | A takes the key back at once. The node that held the copy reports the `REMOVE`; the master tells both `STORE_DROPPED`; B's mark is cleared; A asks again 200 ms later and is left the key if B has called since. |
+| A's own load and remove (#1192) frees the store copy B relied on | A takes the key back at once. The node that held the copy reports the `REMOVE`; the master tells both `STORE_DROPPED`; B's mark is cleared; A asks again 200 ms later. It is left the key if B has called since and B's copy was never written; if B had written its copy (the usual case: that is how the block came to be in the store), the key is A's and A puts the block back. |
 | A's own node's store evicts a copy B relied on | The same, also while A has no session with the master: its next session does not ask about the key before the master's notice. |
 | The store evicts a copy on a third node | The master tells every server that holds the key, after that node's heartbeat (4.4). Until then both marks stand: see 10. |
 | `Clear` moves a group to another generation | Another key space, so other entries: nothing is shared with a server in another generation, by construction. The clearing server starts a new session. |
@@ -447,9 +463,10 @@ The master logs sessions as they start and end.
 
 - `test_l1_directory`: the master's rule on its own: grant and deny, servers
   asking about each other at once, a holder the asker does not read from,
-  take back on drop / session end / silence, a holder not counted until it
-  has heard that it took a key back or that the store dropped the block, nor
-  while it is still saying what it held, a server left a key that asks
+  take back on drop / session end / silence, a holder not counted once it
+  was told the key is its own (by a denied ask or a take-back) until it
+  holds the key anew, nor until it has heard that the store dropped the
+  block, nor while it is still saying what it held, a server left a key that asks
   again or whose only readable holder goes, a server that does not take
   keys, more servers over time than there are places, the last server going
   silent, repeated and missed calls, store drops, the size of a reply,
@@ -462,7 +479,9 @@ The master logs sessions as they start and end.
   take-back in one answer; a grant not believed after 2 s of silence; a
   drop on this node and a load and remove (taken back, not asked about until
   the master has told of it, asked again after, written here if it never
-  does, and the block written again by the server it is left to); a new
+  does, the block written again by the server it is left to when that
+  server's copy was never written, and put back here when it was); a key
+  the other server has already written, offered here too; a new
   session; drops before and during it; a drop on another node; locate, a
   miss, a stale answer and a peer without a session.
 - `test_l1_master_rpc`: over gRPC against a `MasterServer`: the same rule,
