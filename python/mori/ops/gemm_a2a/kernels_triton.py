@@ -51,7 +51,7 @@ copied unchanged except the lines marked ``[cco]``:
    ``dest`` behind ``dest``'s credit and submit lock. Fused, the store is
    write-through and the tail fences nothing by default on gfx942 and gfx950
    (``WRITE_THROUGH_ARCHS``), as the FlyDSL kernel's (``peer_uncached``,
-   ``fence``).
+   ``fence``), where the compiled C stores are checked before they run.
 
 ``FUSE=False`` with ``STAGED`` is the split path's GEMM; ``FUSE=False`` without
 it compiles the kernel as shipped (GEMM only). B is the plain ``[N, K]`` weight
@@ -62,6 +62,7 @@ kernel's tuned one for the shape (``gemm_a2a_config``); the window's row tile
 """
 
 import re
+import warnings
 
 import triton
 import triton.language as tl
@@ -1019,8 +1020,8 @@ def gemm_a2a_config(quant: str, M: int, N: int, K: int) -> dict:
 #: Where Triton compiles ``cache_modifier=".wt"`` stores to ``sc0 sc1``, which
 #: write through to memory, so the fused GEMM's C stores alone publish C to the
 #: copy engine: there ``peer_uncached`` defaults to True and ``fence`` to
-#: ``"none"``. Checked in the fused kernels' AMDGCN, and by the first launch
-#: (``_check_write_through``).
+#: ``"none"``. Checked in the fused kernels' AMDGCN, and in every compiled
+#: kernel before it runs (``_stores_write_through``).
 WRITE_THROUGH_ARCHS = ("gfx942", "gfx950")
 
 
@@ -1035,18 +1036,15 @@ def write_through_default() -> bool:
     return target.backend == "hip" and arch in WRITE_THROUGH_ARCHS
 
 
-def _check_write_through(kernel) -> None:
-    """Raise unless every C store of the compiled fused ``kernel`` -- its buffer
-    stores; the tail's are global and flat stores -- carries ``sc0 sc1``: with no
-    fence they alone publish C."""
+def _stores_write_through(kernel) -> bool:
+    """Whether every C store of the compiled fused ``kernel`` carries ``sc0 sc1``:
+    with no fence they alone publish C. Its C stores are its buffer stores (the
+    tail's are global and flat stores); with none, as where Triton stores C
+    with global stores, False."""
     stores = re.findall(r"^\s*buffer_store\S*[^\n]*", kernel.asm["amdgcn"], re.M)
-    if not stores or not all(
+    return bool(stores) and all(
         re.search(r"\bsc0\b", s) and re.search(r"\bsc1\b", s) for s in stores
-    ):
-        raise RuntimeError(
-            "Triton did not compile the C stores write-through (sc0 sc1) for this "
-            "device: compile with peer_uncached=False"
-        )
+    )
 
 
 def compile_triton_gemm_a2a(
@@ -1086,14 +1084,18 @@ def compile_triton_gemm_a2a(
     ``WRITE_THROUGH_ARCHS`` (gfx942, gfx950) the defaults are the FlyDSL
     kernel's: C stored write-through (``cache_modifier=".wt"``, ``sc0 sc1``
     there) and no fence, the tail's ``s_waitcnt vmcnt(0)`` having waited for the
-    stores to reach memory, where the copy engine reads them. The first launch
-    checks the compiled C stores (``RuntimeError`` if they are not). Elsewhere,
-    and with ``peer_uncached=False``, ``fence`` defaults to ``"leader"``: cached
+    stores to reach memory, where the copy engine reads them. Elsewhere, and
+    with ``peer_uncached=False``, ``fence`` defaults to ``"leader"``: cached
     stores and thread 0's system fence on every tile, the publication before.
     ``fence`` takes ``cco_fusion_gemm_a2a_tile_done``'s other values
     (``PRODUCER_FENCES``) too; cached stores with ``fence="none"`` are correct
     only on an uncached window. ``fuse=False`` ignores both.
-    ``launch.publication`` is ``(peer_uncached, fence)`` fused, else None.
+
+    Write-through, every compiled kernel's C stores are checked before it first
+    runs. Where they are not write-through, the defaults (both None) fall back
+    to the publication before, with a warning; an explicit publication raises
+    ``RuntimeError``. ``launch.publication`` is the ``(peer_uncached, fence)``
+    the launches run, fused, else None.
     """
     import torch
 
@@ -1103,6 +1105,8 @@ def compile_triton_gemm_a2a(
         raise ValueError(f"order={order!r} is not 'hook' or 'own'")
     if ctr_order not in ("monotonic", "acq_rel"):
         raise ValueError(f"ctr_order must be monotonic or acq_rel, got {ctr_order!r}")
+    # The defaults fall back where the C stores do not compile write-through.
+    defaults = peer_uncached is None and fence is None
     if peer_uncached is None:
         peer_uncached = fuse and write_through_default()
     if fence is None:
@@ -1185,14 +1189,29 @@ def compile_triton_gemm_a2a(
         if k in config
     }
     kw = {} if extern_libs is None else {"extern_libs": extern_libs}
-    checked = []
+    checked = {}  # the compiled kernels whose C stores were checked, by id
 
     def _run(kernel, *args, **kwargs):
-        # Write-through with no fence rests on the compiled C stores: once,
-        # compile without launching and check them first.
-        if hook["C_CACHE"] and not checked:
-            _check_write_through(kernel.warmup(*args, grid=grid, **kwargs))
-            checked.append(True)
+        # Write-through with no fence rests on the compiled C stores: check each
+        # compiled kernel before it first runs. warmup compiles, or finds, the
+        # one this call runs, without launching it.
+        if hook["C_CACHE"]:
+            compiled = kernel.warmup(*args, grid=grid, **kwargs)
+            if id(compiled) not in checked:
+                if not _stores_write_through(compiled):
+                    msg = (
+                        "Triton did not compile the C stores write-through "
+                        "(sc0 sc1) for this device"
+                    )
+                    if not defaults:
+                        raise RuntimeError(f"{msg}: compile with peer_uncached=False")
+                    warnings.warn(f"{msg}: cached stores and the leader fence instead")
+                    cached = dict(C_CACHE="", FENCE=PRODUCER_FENCES["leader"])
+                    hook.update(cached)
+                    kwargs.update(cached)
+                    launch.publication = (False, "leader")
+                else:
+                    checked[id(compiled)] = compiled
         kernel[grid](*args, **kwargs)
 
     def launch(A, B_T, C, A_scale, B_scale, c_m, c_n, dev_comm, win, stream=None):

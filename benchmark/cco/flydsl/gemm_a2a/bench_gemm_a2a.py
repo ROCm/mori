@@ -375,16 +375,14 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     # The publication's defaults are GemmA2AOp's, write-through and no fence,
     # except that the copy staging store cannot be write-through, and cached
     # stores take the leader fence unless --fence names another. The Triton GEMM
-    # stores C itself (no --staging-store): write-through where Triton compiles
-    # ".wt" to it (kernels_triton.write_through_default).
-    if args.peer_uncached is None and use_triton:
-        from mori.ops.gemm_a2a.kernels_triton import write_through_default
-
-        args.peer_uncached = write_through_default()
-    elif args.peer_uncached is None:
-        args.peer_uncached = args.staging_store != "copy"
-    if args.fence is None:
-        args.fence = "none" if args.peer_uncached else "leader"
+    # stores C itself (no --staging-store) and resolves what is not given
+    # itself (compile_triton_gemm_a2a): write-through where its C stores
+    # compile to it, which it checks; the record takes what ran.
+    if not use_triton:
+        if args.peer_uncached is None:
+            args.peer_uncached = args.staging_store != "copy"
+        if args.fence is None:
+            args.fence = "none" if args.peer_uncached else "leader"
     if args.block_n == 0:
         # 256: the fp8 GEMM's only N tile, and the bf16 one's at a shard that is
         # not whole 256-wide tiles too (a ragged shard; --block-n 128 for the
@@ -911,6 +909,12 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
                 },
                 f,
             )
+    if args.mode != "fused-sdma":
+        publication = None
+    elif use_triton:
+        publication = gemm.publication  # as the launches ran it
+    else:
+        publication = (args.peer_uncached, args.fence)
     if rank == 0:
         result = {
             "mode": args.mode,
@@ -930,10 +934,8 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             "chunk_rule": args.chunk_rule,
             "ctr_order": args.ctr_order,
             # The fused tail's publication.
-            "fence": args.fence if args.mode == "fused-sdma" else None,
-            "peer_uncached": (
-                args.peer_uncached if args.mode == "fused-sdma" else None
-            ),
+            "fence": publication[1] if publication else None,
+            "peer_uncached": publication[0] if publication else None,
             "schedule": "boundary" if P.sched_codes is not None else "rotated",
             "us": max(g["us"] for g in gathered),
             "rel_l2": rel_l2,
@@ -968,6 +970,18 @@ def run(args) -> int:
     validated = True
     with Communicator.init(world_size, rank, uid, per_rank_vmm=vmm) as comm:
         mem = comm.alloc_mem(P.alloc_bytes)
+        # Cached stores with no fence publish only into uncached memory; as
+        # GemmA2AOp, ask the window the kernel stores to.
+        if (
+            args.mode == "fused-sdma"
+            and args.fence == "none"
+            and args.peer_uncached is False
+            and not mem.uncached
+        ):
+            raise SystemExit(
+                "--fence none with --no-peer-uncached leaves the staged C in L2 "
+                "on a cached window, where the copy engine cannot see it"
+            )
         win = comm.register_window(mem.ptr, mem.size)
         res = _run_case(comm, mem, win, args, P, rank, world_size)
         ok = [None] * world_size
@@ -1078,8 +1092,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="fused-sdma's publication fence after the staged C stores "
         "(cco_fusion_gemm_a2a_tile_done's fence). Default: none with write-through, "
         "leader with cached stores, the publication before write-through. Cached "
-        "stores with none are correct only on an uncached window, which GemmA2AOp "
-        "checks and the bench does not",
+        "stores with none are correct only on an uncached window: refused on a "
+        "cached one, as GemmA2AOp refuses them",
     )
     p.add_argument(
         "--peer-uncached",
@@ -1087,7 +1101,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="fused-sdma stores the staged C write-through (sc0|sc1), so no fence "
         "is needed; --no-peer-uncached stores it cached. Default: write-through, "
-        "except with --staging-store copy, which stores through C and cannot be",
+        "except with --staging-store copy, which stores through C and cannot be. "
+        "--gemm-impl triton: write-through on gfx942 and gfx950, where the "
+        "compiled C stores are checked and the defaults fall back to cached "
+        "stores and the leader fence if they are not write-through; cached "
+        "elsewhere",
     )
     p.add_argument("--sdma-queues", type=int, default=1)
     p.add_argument("--warmup", type=int, default=3)
