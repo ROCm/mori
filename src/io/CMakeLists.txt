@@ -13,8 +13,10 @@ set(MORI_IO_SOURCES
     fabric/backend_impl.cpp
     fabric/torch_allocator.cpp)
 
-# Native L1 reuses the FABRIC copy planner and topology checks without loading
-# the IO engine, RDMA or the distributed pool/tier stack.
+# What others use of the FABRIC backend without loading the IO engine or RDMA:
+# the native L1 pools take the copy planner, the topology checks and the SDMA
+# copy; umbp_core's batch copy inside a node takes the HSA agent table and the
+# signal pool it shares with the SDMA copy (fabric/hsa_agents.cpp).
 add_library(mori_fabric_helpers STATIC fabric/copy_plan.cpp fabric/hsa_agents.cpp
                                        fabric/sdma_copy.cpp fabric/vpod_topology.cpp)
 set_source_files_properties(fabric/copy_plan.cpp fabric/hsa_agents.cpp fabric/sdma_copy.cpp
