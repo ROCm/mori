@@ -125,7 +125,7 @@ seems to have no effect.
 |---|---|
 | `ssd_storage_dir` | Comma-separated, **one directory per physical drive**. More than one turns on multi-drive: keys are balanced across drives and batch I/O runs on all of them at once. |
 | `ssd_capacity_bytes` | The **total** across every drive, split evenly — not per drive. |
-| `ssd_staging_buffer_slots` | Size of the staging arena, in pages (`UMBP_DISTRIBUTED_SSD_STAGING_BUFFER_SLOTS`). `0`, the default, means 4 GiB worth, capped at the tier's capacity. With a backend policy file (`UMBP_BACKEND_POLICY`) an SSD backend's own `staging_slots` comes first, and this setting sizes the backends that name none. |
+| `ssd_staging_buffer_slots` | Size of the staging arena, in pages (`UMBP_DISTRIBUTED_SSD_STAGING_BUFFER_SLOTS`). `0`, the default, means 4 GiB worth, capped at the tier's capacity. With a backend policy file (`UMBP_BACKEND_POLICY`) an SSD backend's own `staging_slots` comes first, and this setting sizes each backend that names none: with several such SSD backends the node holds that many pages for every one of them. |
 | (writes) | Remote puts stage through the same arena; local ones do not. There is no separate write-staging region to size. |
 
 Only reads and remote writes stage. A read batch that does not fit waits for a

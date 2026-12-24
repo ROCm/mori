@@ -50,15 +50,6 @@ std::chrono::milliseconds EvictDemotionRetryBudget() {
 // Pause before a lone retry, so waiting out pressure does not spin the worker.
 constexpr std::chrono::milliseconds kEvictRetryIdlePause{20};
 
-// How long an owner push keeps asking for keys every one of which a medium
-// reports busy: the deadline of the other busy retries.  Read per use, on a
-// path taken only under pressure.
-std::chrono::milliseconds PushBusyRetryBudget() {
-  return std::min(GetEnvMilliseconds("UMBP_RESOLVE_BUSY_TIMEOUT_MS",
-                                     std::chrono::milliseconds(30000), /*min_allowed=*/1),
-                  std::chrono::milliseconds(300000));
-}
-
 // A lookup lease past this would only keep keys from eviction for nothing (and
 // overflow the deadline arithmetic for absurd values).
 constexpr std::chrono::milliseconds kMaxLookupLeaseTtl{std::chrono::minutes(10)};
@@ -1056,7 +1047,8 @@ bool PeerPool::AppendPullItems(uint32_t backend_id, const PullSlot& slot,
 
 std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
                                          const std::vector<std::vector<FabricDirectRange>>& ranges,
-                                         const FabricDirectPeer& reader) {
+                                         const FabricDirectPeer& reader,
+                                         const std::function<bool()>& cancelled) {
   std::vector<bool> out(keys.size(), false);
   if (!FabricDirectEnabled() || ranges.size() != keys.size() || !KnowsFabricPeer("push:", reader))
     return out;
@@ -1075,7 +1067,9 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
   std::iota(at.begin(), at.end(), size_t{0});
   std::vector<std::string> round_keys;  // rounds after the first
   std::vector<ObjectExtent> round_taken;
-  std::optional<std::chrono::steady_clock::time_point> deadline;
+  // What the rounds that moved nothing may wait in all, and have waited.
+  std::optional<std::chrono::milliseconds> budget;
+  std::chrono::milliseconds waited{0};
   std::chrono::milliseconds backoff{1};
   while (!at.empty()) {
     const bool whole = at.size() == keys.size();  // `at` keeps the order of `keys`
@@ -1156,26 +1150,29 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
       }
     }
     if (busy.empty()) break;
+    // A reader that gave up is not written to again; its busy keys stay false.
+    if (cancelled && cancelled()) break;
     if (busy.size() == at.size()) {
       // Nothing left the batch, so nothing of ours went back to the medium:
-      // other readers hold it.  Wait for them, as a local read does.
-      const auto now = std::chrono::steady_clock::now();
-      if (!deadline) deadline = now + PushBusyRetryBudget();
-      if (now >= *deadline) {
+      // other readers hold it.  Wait for them, as a local read does.  The
+      // waits of one call add up against one budget, so readers that let go
+      // of a little at a time cannot keep the call for longer than that.
+      if (!budget) budget = ResolveBusyRetryTimeout();
+      if (waited >= *budget) {
         // With the fabric alone the reader counts these keys as misses.
         MORI_UMBP_WARN(
             "[PeerPool] PushToReader: {} of {} keys for reader '{}' were still busy after {} ms "
-            "and were not pushed (UMBP_RESOLVE_BUSY_TIMEOUT_MS; an SSD staging arena that stays "
-            "full shows as staging_slot_full_reject)",
-            busy.size(), keys.size(), reader.node_id, PushBusyRetryBudget().count());
+            "of waiting and were not pushed (UMBP_RESOLVE_BUSY_TIMEOUT_MS; an SSD staging arena "
+            "that stays full shows as staging_slot_full_reject)",
+            busy.size(), keys.size(), reader.node_id, waited.count());
         break;
       }
-      std::this_thread::sleep_for(std::min(
-          backoff, std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now)));
+      const auto pause = std::min(backoff, *budget - waited);  // at least 1 ms
+      std::this_thread::sleep_for(pause);
+      waited += pause;
       backoff = std::min(backoff * 2, std::chrono::milliseconds{50});
       continue;
     }
-    deadline.reset();
     backoff = std::chrono::milliseconds{1};
     round_keys.clear();
     round_taken.clear();

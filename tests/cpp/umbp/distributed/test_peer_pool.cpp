@@ -2851,9 +2851,17 @@ TEST(PeerPoolFabricDirect, OwnerPushOfMoreThanTheStagingArenaGoesInRounds) {
   EXPECT_GT(node.engine.copies.load(), 1);
 }
 
+// UMBP_RESOLVE_BUSY_TIMEOUT_MS for one test: set before the pool and its
+// threads exist, put back after they are gone.
+struct ScopedBusyTimeout {
+  explicit ScopedBusyTimeout(const char* ms) { setenv("UMBP_RESOLVE_BUSY_TIMEOUT_MS", ms, 1); }
+  ~ScopedBusyTimeout() { unsetenv("UMBP_RESOLVE_BUSY_TIMEOUT_MS"); }
+};
+
 // While other readers hold the whole arena a push waits for them, up to
 // UMBP_RESOLVE_BUSY_TIMEOUT_MS, as a local read does.
 TEST(PeerPoolFabricDirect, OwnerPushWaitsForAStagingArenaOtherReadersHold) {
+  ScopedBusyTimeout timeout("200");
   SsdPushNode node;
   const auto hold = [&](size_t first) {
     auto held = node.pool->BatchResolve({SsdPushNode::Key(first), SsdPushNode::Key(first + 1)},
@@ -2864,14 +2872,12 @@ TEST(PeerPoolFabricDirect, OwnerPushWaitsForAStagingArenaOtherReadersHold) {
   auto first_half = hold(0);
   auto second_half = hold(2);  // the arena's four pages are now held
 
-  setenv("UMBP_RESOLVE_BUSY_TIMEOUT_MS", "50", 1);
   const auto begin = std::chrono::steady_clock::now();
   EXPECT_EQ(node.pool->PushToReader({SsdPushNode::Key(4)}, {node.Whole(4)}, node.other),
             (std::vector<bool>{false}));
-  EXPECT_GE(std::chrono::steady_clock::now() - begin, std::chrono::milliseconds(50));
+  EXPECT_GE(std::chrono::steady_clock::now() - begin, std::chrono::milliseconds(200));
   EXPECT_FALSE(node.Landed(4));
 
-  setenv("UMBP_RESOLVE_BUSY_TIMEOUT_MS", "30000", 1);
   std::thread release([&] {
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     first_half.clear();
@@ -2881,9 +2887,27 @@ TEST(PeerPoolFabricDirect, OwnerPushWaitsForAStagingArenaOtherReadersHold) {
                                     {node.Whole(4), node.Whole(5)}, node.other),
             (std::vector<bool>{true, true}));
   release.join();
-  unsetenv("UMBP_RESOLVE_BUSY_TIMEOUT_MS");
   EXPECT_TRUE(node.Landed(4));
   EXPECT_TRUE(node.Landed(5));
+}
+
+// A push whose reader has gone stops asking: it neither waits out the budget
+// nor writes the keys it had not reached.
+TEST(PeerPoolFabricDirect, OwnerPushStopsBetweenRoundsOnceTheReaderCancelled) {
+  ScopedBusyTimeout timeout("30000");
+  SsdPushNode node;
+  std::vector<std::string> keys;
+  std::vector<std::vector<FabricDirectRange>> ranges;
+  for (size_t k = 0; k < SsdPushNode::kKeys; ++k) {
+    keys.push_back(SsdPushNode::Key(k));
+    ranges.push_back(node.Whole(k));
+  }
+  // Six keys, two per round: cancelled after the first round.
+  const auto begin = std::chrono::steady_clock::now();
+  const auto pushed = node.pool->PushToReader(keys, ranges, node.other, [] { return true; });
+  EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(10));
+  EXPECT_EQ(pushed, (std::vector<bool>{true, true, false, false, false, false}));
+  for (size_t k = 0; k < SsdPushNode::kKeys; ++k) EXPECT_EQ(node.Landed(k), k < 2) << k;
 }
 
 TEST(PeerPoolLocalEviction, WatermarksCanBeReplacedWhileThePoolRuns) {
