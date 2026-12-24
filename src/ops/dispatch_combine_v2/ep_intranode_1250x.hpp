@@ -388,6 +388,9 @@ __device__ __forceinline__ __attribute__((address_space(1))) T* EpUniG(T* p) {
 constexpr unsigned long long kEpStageOff = 512;
 constexpr unsigned long long kEpCntOff = 256;
 constexpr int kEpStageRegionTok = 512;
+constexpr int kEpLlTdmParts = 4;
+constexpr int kEpLlTdmMinTok = 8;
+constexpr int kEpLlTdmCpol = 3 << 3;
 __device__ unsigned _llTmo;
 __device__ unsigned _llSeq[256];
 
@@ -531,7 +534,67 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
     const uint2 x = *reinterpret_cast<const uint2*>(p);
     return pad ? make_uint2(0u, 0u) : x;
   };
-  const int nW = N * kUnits;
+  constexpr bool kTdmSend =
+      kScB == 0 && (kCfg.ll128Dedup || (kCfg.maxTokPerRank > 64 && !EpCombinePush(kCfg)));
+  const bool tdmSend = kTdmSend && N > kEpLlTdmMinTok;
+  if constexpr (kTdmSend) {
+    constexpr int kTU = (kUnits - 1 + kEpLlTdmParts - 1) / kEpLlTdmParts;
+    constexpr int kTileB = kTU * kUnitB;
+    static_assert(kTileB * kCfg.warpPerBlock <= EpDispatch1250xLdsBytes(kCfg),
+                  "a warp's units fit its share of the block's LDS");
+    extern __shared__ char _tdmBatchSmem[];
+    char* const tile = _tdmBatchSmem + __builtin_amdgcn_readfirstlane(warpId) * kTileB;
+    auto line = [&](int t, int c) -> uint4 {
+      const int h = (c * kLinesU + lg) * kLinePay + lp * 16;
+      const uint2 a = kSendFlat ? half8(t, h) : half(t, h);
+      const uint2 b = lp == 7 ? make_uint2((unsigned)flag, (unsigned)(flag >> 32))
+                              : (kSendFlat ? half8(t, h + 8) : half(t, h + 8));
+      return make_uint4(a.x, a.y, b.x, b.y);
+    };
+    bool used = false;
+    for (int it = wv; tdmSend && it < N * (1 + kEpLlTdmParts); it += nWaves) {
+      const int t = it < N ? it : (it - N) / kEpLlTdmParts;
+      const size_t rowOff = kRowsOff + ((par * npes + myPe) * kT + t) * (size_t)kLlRowB;
+      if (it < N) {
+        const uint4 v0 = line(t, 0);
+#pragma unroll
+        for (int p = 0; p < npes; ++p)
+          EpUniG(reinterpret_cast<uint4*>(EpPeer<char>(wr, p, stOff) + rowOff))[laneId] = v0;
+        continue;
+      }
+      const int c0 = 1 + (it - N - t * kEpLlTdmParts) * kTU;
+      unsigned m = npes >= 32 ? ~0u : (1u << (npes & 31)) - 1u;
+      if (route) {
+        m = 0u;
+#pragma unroll
+        for (int k = 0; k < topk; ++k) {
+          const int e = args.tokenIndices[t * topk + k];
+          const unsigned q = (unsigned)e / (unsigned)kEpr;
+          m |= (e >= 0 && q < (unsigned)npes) ? (1u << q) : 0u;
+        }
+        if constexpr (kCfg.ll128Dedup) m &= ~EpLlDedupDrop(m, myPe, t);
+      }
+      uint4 w[kTU];
+#pragma unroll
+      for (int i = 0; i < kTU; ++i) {
+        w[i] = make_uint4(0u, 0u, 0u, 0u);
+        if (c0 + i < kUnits) w[i] = line(t, c0 + i);
+      }
+      if (used) __builtin_amdgcn_s_wait_tensorcnt(0);
+      used = true;
+#pragma unroll
+      for (int i = 0; i < kTU; ++i)
+        *reinterpret_cast<uint4*>(tile + i * kUnitB + laneId * 16) = w[i];
+      asm volatile("s_wait_dscnt 0x0" ::: "memory");
+      const gfx1250_TDM_GROUP1 g1 = TdmShape<int>(min(kTU, kUnits - c0) * kUnitB / 4);
+      for (unsigned mm = (unsigned)__builtin_amdgcn_readfirstlane((int)m); mm; mm &= mm - 1u)
+        TdmIssueStore<int, 0, 0, kEpLlTdmCpol>(
+            reinterpret_cast<int*>(EpPeer<char>(wr, __builtin_ctz(mm), stOff) + rowOff +
+                                   (size_t)c0 * kUnitB),
+            reinterpret_cast<int*>(tile), g1);
+    }
+  }
+  const int nW = tdmSend ? 0 : N * kUnits;
   const bool unitMajor = npes >= 32 && N > 4;
   const unsigned nRcp = unitMajor ? 0xFFFFFFFFu / (unsigned)N + 1u : 0u;
   for (int u0 = wv; u0 < nW; u0 += nWaves * kStB) {
@@ -736,13 +799,39 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
 #pragma unroll
           for (int i = 0; i < kRB; ++i) {
             if (c0 + i == 0 || c0 + i >= kUnits) continue;
-            *reinterpret_cast<uint4*>(fRow + (size_t)(c0 + i) * kUnitB) = v[i];
+            if constexpr (kTdmSend)
+              EpUniG(reinterpret_cast<uint4*>(
+                  fRow - laneId * 16))[(c0 + i) * (kUnitB / 16) + laneId] = v[i];
+            else
+              *reinterpret_cast<uint4*>(fRow + (size_t)(c0 + i) * kUnitB) = v[i];
           }
+        }
+      }
+      constexpr bool kFlatCopy =
+          kTdmSend && kLogB == kLines * kLinePay && kLines == kUnits * kLinesU;
+      if constexpr (kFlatCopy) {
+        using Half = __attribute__((address_space(1))) uint2;
+        constexpr int kUPay = kLinesU * kLinePay;
+        const auto og = EpUniG(dOut + (size_t)slot * kTokB + (kUPay - kMetaB));
+        const unsigned h0 = (unsigned)(lg * kLinePay + lp * 16);
+        const unsigned h1 = lp == 7 ? h0 : h0 + 8u;
+#pragma unroll
+        for (int i = 0; i < kRB; ++i) {
+          const int c = c0 + i;
+          if (c == 0 || c >= kUnits) continue;
+          *reinterpret_cast<Half*>(og + h0 + (c - 1) * kUPay) = make_uint2(v[i].x, v[i].y);
+        }
+#pragma unroll
+        for (int i = 0; i < kRB; ++i) {
+          const int c = c0 + i;
+          if (c == 0 || c >= kUnits) continue;
+          const uint2 x = lp == 7 ? make_uint2(v[i].x, v[i].y) : make_uint2(v[i].z, v[i].w);
+          *reinterpret_cast<Half*>(og + h1 + (c - 1) * kUPay) = x;
         }
       }
 #pragma unroll
       for (int i = 0; i < kRB; ++i) {
-        if (c0 + i >= kUnits) continue;
+        if (c0 + i >= kUnits || (kFlatCopy && c0 + i > 0)) continue;
         const int h = ((c0 + i) * kLinesU + lg) * kLinePay + lp * 16;
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
@@ -764,6 +853,7 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
       }
     }
   }
+  if constexpr (kTdmSend) __builtin_amdgcn_s_wait_tensorcnt(0);
   __syncthreads();
   if (thdId == 0)
     __hip_atomic_store(_llSeq + blockIdx.x, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -5709,7 +5799,64 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
   int* const rSrc = args.recvToSrc;
   int* const rIdx = args.recvIdx;
   constexpr int kPushB = 4;
-  const int nItems = nRecv * kParts;
+  constexpr bool kTdmSend = kCfg.maxTokPerRank > 64;
+  const bool tdmSend = kTdmSend && nRecv * 8 > nWaves;
+  if constexpr (kTdmSend) {
+    constexpr int kTU = (kUnits + kEpLlTdmParts - 1) / kEpLlTdmParts;
+    constexpr int kTileB = kTU * kUnitB;
+    static_assert((size_t)kTileB * kCfg.warpPerBlock <= (size_t)EpCombine1250xLdsBudget,
+                  "a warp's units fit its share of the block's LDS");
+    extern __shared__ char sharedMem[];
+    char* const tile = sharedMem + __builtin_amdgcn_readfirstlane(warpId) * kTileB;
+    bool used = false;
+    for (int it = wv; tdmSend && it < nRecv * kEpLlTdmParts; it += nWaves) {
+      const int j = it / kEpLlTdmParts, c0 = (it - j * kEpLlTdmParts) * kTU;
+      const int from = EpUniG(rSrc)[j];
+      int e = -1;
+      if (laneId < topk) e = EpUniG(rIdx)[(size_t)j * topk + laneId];
+      const unsigned char* const row = src + (size_t)j * kTokB;
+      uint4 w[kTU];
+#pragma unroll
+      for (int i = 0; i < kTU; ++i) {
+        const int c = c0 + i;
+        w[i] = make_uint4(0u, 0u, (unsigned)flag, (unsigned)(flag >> 32));
+        if (c >= kUnits) continue;
+        if (lp < 7) {
+          if (offOf(c) < kMainB) w[i] = *reinterpret_cast<const uint4*>(row + offOf(c));
+        } else if (tailOf(c) < kTokB) {
+          const uint2 x = *reinterpret_cast<const uint2*>(row + tailOf(c));
+          w[i].x = x.x;
+          w[i].y = x.y;
+        } else if constexpr (kCfg.useWeights) {
+          const int p = c * kLinesU + lg - kTailLines;
+          if (p >= 0 && p < kWtPairs) {
+            const float* const wt = EpLocal<float>(wr, args.offOutWts) + (size_t)j * topk + 2 * p;
+            w[i].x = __float_as_uint(wt[0]);
+            w[i].y = 2 * p + 1 < topk ? __float_as_uint(wt[1]) : 0u;
+          }
+        }
+      }
+      if (from < 0 || from >= npes * kCfg.maxTokPerRank) continue;
+      const int s = from / kCfg.maxTokPerRank, t = from - s * kCfg.maxTokPerRank;
+      const unsigned qr = (unsigned)e / (unsigned)kEpr;
+      const int rq = (e >= 0 && qr < (unsigned)npes) ? (int)qr : -1;
+      const unsigned long long fm = firsts(rq);
+      const unsigned long long me = fm & __ballot(rq == myPe);
+      if (!me) continue;
+      const int k = __popcll(fm & (me - 1ull));
+      if (used) __builtin_amdgcn_s_wait_tensorcnt(0);
+      used = true;
+#pragma unroll
+      for (int i = 0; i < kTU; ++i)
+        *reinterpret_cast<uint4*>(tile + i * kUnitB + laneId * 16) = w[i];
+      asm volatile("s_wait_dscnt 0x0" ::: "memory");
+      TdmIssueStore<int, 0, 0, kEpLlTdmCpol>(
+          reinterpret_cast<int*>(EpPeer<char>(wr, s, args.offOutTok) + kLandOff +
+                                 ((size_t)t * kRows + k) * kLlRowB + (size_t)c0 * kUnitB),
+          reinterpret_cast<int*>(tile), TdmShape<int>(min(kTU, kUnits - c0) * kUnitB / 4));
+    }
+  }
+  const int nItems = tdmSend ? 0 : nRecv * kParts;
   for (int it0 = wv; it0 < nItems; it0 += kPushB * nWaves) {
     int st[kPushB], e[kPushB], qb[kPushB];
     uint4 w[kPushB][kUPart];
@@ -5882,6 +6029,7 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
     }
   }
 
+  if constexpr (kTdmSend) __builtin_amdgcn_s_wait_tensorcnt(0);
   if (thdId == 0)
     __hip_atomic_store(_lcSeq + blockIdx.x, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }

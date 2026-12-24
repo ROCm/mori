@@ -27,7 +27,7 @@
 #     SPDX-License-Identifier: MIT (aiter's repository license; the file carries no notice)
 #     Copyright (C) Advanced Micro Devices, Inc.
 
-"""Vendored from aiter ``aiter/ops/flydsl/kernels/kernels_common.py`` at bc55ab2cc: only the definitions the
+"""Vendored from aiter ``aiter/ops/flydsl/kernels/kernels_common.py`` at bc55ab2cc and, for the small-path kernel, 66f3ad1ee5: only the definitions the
 MegaMoE operator uses, unchanged. mori does not depend on aiter, so they are
 copied rather than imported."""
 
@@ -62,3 +62,8 @@ def set_slp_vectorize_once_used(jit_fn, enabled):
         options = jit_fn.compile_hints.setdefault("llvm_options", {})
         options[_SLP_VECTORIZE_ONCE_USED] = bool(enabled)
     return jit_fn
+
+
+def ceildiv(numer, denom):
+    """Ceiling division preserving Python-int or DSL-scalar operand types."""
+    return (numer + denom - 1) // denom

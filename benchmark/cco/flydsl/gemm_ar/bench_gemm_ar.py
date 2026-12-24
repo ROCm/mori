@@ -118,6 +118,7 @@ from mori.ops.gemm_ar import (
     preshuffle_b,
 )
 from mori.ops.gemm_ar.kernels_fused_bf16 import compile_fused_gemm_scatter_bf16
+from mori.ops.gemm_ar.layout import gather_bands_for
 from mori.tensor_utils import from_gpu_ptr
 from mori.cco.device.flydsl.launch import PinnedLaunch
 
@@ -435,6 +436,9 @@ def run(args) -> int:
         )
         while chunks > 1 and m_tiles_per_peer % chunks:
             chunks //= 2
+    # 0 is the op's: the default, or with --pipe-groups enough for the pipe's
+    # counters, which outgrow it above 4 ranks (12 at 8).
+    gather_bands = args.gather_bands or gather_bands_for(args.pipe_groups, world_size)
     cfg = ArConfig(
         world_size=world_size,
         m=args.m,
@@ -443,7 +447,7 @@ def run(args) -> int:
         counter_chunks=chunks,
         gather_dtype=args.gather_dtype,
         gather_transport=args.gather_transport,
-        gather_bands=args.gather_bands,
+        gather_bands=gather_bands,
         scatter_dtype=args.scatter_dtype,
     )
     cfg.validate()
@@ -816,7 +820,7 @@ def run(args) -> int:
                 "fuse_reduce_push": args.fuse_reduce_push,
                 "publish": args.publish,
                 "pipe_groups": args.pipe_groups,
-                "gather_bands": args.gather_bands,
+                "gather_bands": gather_bands,
                 "sdma_queues": args.sdma_queues,
                 "atomic_order": args.atomic,
                 # "auto" resolves to the fused path's rotation
@@ -1008,7 +1012,14 @@ def build_parser() -> argparse.ArgumentParser:
         "and is worth 80us (355 vs 434)",
     )
     p.add_argument("--sdma-queues", type=int, default=8)
-    p.add_argument("--gather-bands", type=int, default=8)
+    p.add_argument(
+        "--gather-bands",
+        type=int,
+        default=0,
+        help="the reduce's publish bands for --fuse-reduce-push, which --pipe-groups "
+        "keeps its counters in; 0 = the op's (8, or with --pipe-groups 4 + world size "
+        "when that is more)",
+    )
     p.add_argument(
         "--publish", choices=("fence", "writethrough"), default="writethrough"
     )

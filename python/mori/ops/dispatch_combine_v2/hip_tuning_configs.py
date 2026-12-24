@@ -641,7 +641,7 @@ _LL128_TABLE: dict = {
                 "bf16": dict(max_tok=64, dispatch=(64, 8), combine=(64, 16)),
             },
             (16, 7168, 8, None): {
-                "bf16": dict(max_tok=63, dispatch=(64, 8), combine=(64, 16)),
+                "bf16": dict(max_tok=80, dispatch=(64, 16), combine=(64, 16)),
             },
         },
     },
