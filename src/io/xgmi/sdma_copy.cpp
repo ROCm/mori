@@ -207,17 +207,19 @@ bool RunsOnSdma(hsa_agent_t gpu, hsa_agent_t other, uint32_t engine) {
   return false;
 }
 
-bool EnvIsZero(const char* name) {
+bool EnvIs(const char* name, const char* wanted) {
   const char* value = std::getenv(name);
-  return value != nullptr && std::string(value) == "0";
+  return value != nullptr && std::string(value) == wanted;
 }
 
 }  // namespace
 
 std::string SdmaUnavailableReason() {
   for (const char* name : {"HSA_ENABLE_SDMA", "HSA_ENABLE_PEER_SDMA"}) {
-    if (EnvIsZero(name)) return std::string(name) + "=0 makes ROCr copy with kernels";
+    if (EnvIs(name, "0")) return std::string(name) + "=0 makes ROCr copy with kernels";
   }
+  // Not the one whose mappings and engines were looked up.
+  if (EnvIs("HSA_REV_COPY_DIR", "1")) return "HSA_REV_COPY_DIR=1 makes ROCr copy on the other GPU";
   if (Latched().load()) return "an earlier SDMA copy failed or stalled";
   return {};
 }
@@ -274,12 +276,16 @@ std::shared_ptr<const SdmaRoute> FindSdmaRoute(const std::string& gpu, const std
   };
   static std::mutex mu;
   static auto* routes = new std::map<std::tuple<std::string, std::string, bool>, Entry>();
+  // Before a new route tries its engines: that is a copy too.
+  if (*error = SdmaUnavailableReason(); !error->empty()) return nullptr;
   const auto key = std::make_tuple(LowerCase(gpu), LowerCase(other), spareOnly);
   std::lock_guard<std::mutex> lock(mu);
   auto it = routes->find(key);
   if (it == routes->end()) {
     Entry entry;
     entry.route = BuildRoute(std::get<0>(key), std::get<1>(key), spareOnly, &entry.error);
+    MORI_IO_TRACE("XGMI: New SDMA route {} -> {}, engines={}", gpu, other,
+                  entry.route ? entry.route->engines.size() : 0);
     it = routes->emplace(key, std::move(entry)).first;
   }
   *error = it->second.error;

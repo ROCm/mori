@@ -50,7 +50,7 @@ std::vector<RelayShare> PlanRelays(const std::vector<uint64_t>& bytes,
   constexpr double kOtherLinks = 1.1;  // of the average link here
   std::vector<uint64_t> load = bytes;
   const size_t n = load.size();
-  if (n < 3) return {};
+  if (n < 2) return {};
   uint64_t total = 0;
   for (uint64_t b : bytes) total += b;
   const uint64_t assumed = static_cast<uint64_t>(kOtherLinks * total / n);
@@ -66,15 +66,18 @@ std::vector<RelayShare> PlanRelays(const std::vector<uint64_t>& bytes,
       const auto it = shares.find({peer, relay});
       return std::max(load[relay], assumed + (it == shares.end() ? 0 : it->second));
     };
-    size_t best = n;
+    std::vector<size_t> relays;
     for (size_t relay = 0; relay < n; ++relay) {
-      if (relay == peer || !usable(peer, relay)) continue;
-      if (best == n || cost(relay) < cost(best)) best = relay;
+      if (relay != peer && cost(relay) + 2 * step <= load[peer]) relays.push_back(relay);
     }
-    if (best == n || cost(best) + 2 * step > load[peer]) break;
+    std::stable_sort(relays.begin(), relays.end(),
+                     [&](size_t a, size_t b) { return cost(a) < cost(b); });
+    const auto best = std::find_if(relays.begin(), relays.end(),
+                                   [&](size_t relay) { return usable(peer, relay); });
+    if (best == relays.end()) break;
     load[peer] -= step;
-    load[best] += step;
-    shares[{peer, best}] += step;
+    load[*best] += step;
+    shares[{peer, *best}] += step;
   }
   std::vector<RelayShare> plan;
   for (const auto& [key, share] : shares) plan.push_back({key.first, key.second, share});

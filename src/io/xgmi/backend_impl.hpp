@@ -153,6 +153,8 @@ class XgmiBackend : public Backend {
   hipFunction_t GetScatterGatherFunc(int deviceId);
   // Logs a reason for not using SDMA once.
   void WarnSdmaFallback(const std::string& reason);
+  // The copies with both ends in this engine, which is no peer and has no peer state.
+  xgmi::SdmaInFlight& OwnSdmaInFlight() { return ownSdmaInFlight_; }
 
   struct ScatterGatherBuffer {
     // Bound retained storage to 192 KiB on each side per active stream.
@@ -271,6 +273,7 @@ class XgmiBackend : public Backend {
 
   std::unordered_map<EngineKey, EngineDesc> remoteEngines;
   std::unordered_map<EngineKey, std::shared_ptr<XgmiPeerState>> peerStates_;  // remoteEnginesMu
+  xgmi::SdmaInFlight ownSdmaInFlight_;
   mutable std::mutex remoteEnginesMu;
   // Held through a deregistration and a registration: the key is not registered again, so
   // no new mapping of its memory is opened, while the old ones are being closed.

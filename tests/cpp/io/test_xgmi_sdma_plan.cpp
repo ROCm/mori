@@ -64,8 +64,13 @@ int main() {
     };
     auto any = [](size_t, size_t) { return true; };
     CHECK(PlanRelays({}, any).empty());
-    CHECK(PlanRelays({900 * kMiB, 0}, any).empty());                      // no third GPU
-    CHECK(PlanRelays(std::vector<uint64_t>(7, 90 * kMiB), any).empty());  // already even
+    CHECK(PlanRelays({900 * kMiB}, any).empty());                                  // no third GPU
+    CHECK(after({900 * kMiB, 0}, PlanRelays({900 * kMiB, 0}, any)) < 800 * kMiB);  // one relay
+    // Nothing to gain, so no relay is asked for: a small batch and an even one.
+    int asked = 0;
+    auto count = [&](size_t, size_t) { return ++asked > 0; };
+    CHECK(PlanRelays({64 << 10, 0, 0, 0, 0, 0, 0}, count).empty() && asked == 0);
+    CHECK(PlanRelays(std::vector<uint64_t>(7, 90 * kMiB), count).empty() && asked == 0);
     CHECK(PlanRelays({2 * kMiB, kMiB, 0, 0, 0, 0, 0}, any).size() <= 1);  // hardly worth a copy
     const std::vector<uint64_t> skewed = {216 * kMiB, 54 * kMiB, 108 * kMiB, 90 * kMiB,
                                           108 * kMiB, 72 * kMiB, 108 * kMiB};

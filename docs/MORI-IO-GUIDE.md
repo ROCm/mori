@@ -231,7 +231,8 @@ for status in statuses:
 - **`PREFER` or `REQUIRE`.** When SDMA cannot start a transfer, `PREFER` logs a warning once and uses `hipMemcpy`;
   `REQUIRE` fails the transfer. That happens when both ends are on one GPU, when ROCr recommends no engine for the
   pair, when its engines have no free hardware queue, when the local GPU does not map both ends, when
-  `HSA_ENABLE_SDMA=0` or `HSA_ENABLE_PEER_SDMA=0` is set, and after an SDMA copy failed or stalled.
+  `HSA_ENABLE_SDMA=0`, `HSA_ENABLE_PEER_SDMA=0` or `HSA_REV_COPY_DIR=1` is set, and after an SDMA copy failed or
+  stalled.
 - **Ordering.** A transfer does not wait for any stream. Finish the kernels that write the source before it starts,
   and start the kernels that read the destination after `Wait()` returns.
 - **Memory.** The source of a write needs no IPC handle, so any tensor of the local GPU can be registered for it. The

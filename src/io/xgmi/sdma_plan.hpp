@@ -61,9 +61,10 @@ inline constexpr uint64_t kMinRelayBytes = 1ull << 20;
 // them over two others, through a relay.
 //
 // `bytes[i]`: what the call moves over the link to GPU i, 0 for none. `usable(peer, relay)`:
-// whether `relay` can copy for `peer`. The link from the relay to the peer is another GPU's, whose
-// load is not known here. It is taken to carry a little more than this GPU's average link, which
-// holds when every GPU moves about as much, as in a migration.
+// whether `relay` can copy for `peer`; asked only when the move would help, best relay first,
+// since finding out can take a hardware queue. The link from the relay to the peer is another
+// GPU's, whose load is not known here. It is taken to carry a little more than this GPU's average
+// link, which holds when every GPU moves about as much, as in a migration.
 std::vector<RelayShare> PlanRelays(const std::vector<uint64_t>& bytes,
                                    const std::function<bool(size_t, size_t)>& usable);
 

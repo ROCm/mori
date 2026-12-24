@@ -26,6 +26,8 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 
 import pytest
 import torch
@@ -38,6 +40,7 @@ from mori.io import (
     IOEngineConfig,
     MemoryDesc,
     MemoryLocationType,
+    StatusCode,
     XgmiBackendConfig,
     XgmiSdmaCopy,
 )
@@ -130,11 +133,10 @@ def test_many_source_tensors_to_every_peer():
         assert torch.equal(dst.cpu(), want), f"peer {i + 1}"
 
 
-def run_skewed(op, may_refuse=False):
+def run_skewed(op, may_refuse=False, sizes=((5 << 20) + 4099, 300 << 10)):
     """One call between GPU 0 and every other GPU, most bytes with GPU 1."""
     a = make_engine("skewed_a", relay=True)
     rows = [12, 2, 4, 3, 5, 4, 6][: torch.cuda.device_count() - 1]
-    sizes = [(5 << 20) + 4099, 300 << 10]
     checks, args = [], [[], [], [], [], [], []]
     for peer, count in enumerate(rows, start=1):
         b = make_engine(f"skewed_{peer}", relay=True)
@@ -190,6 +192,14 @@ def test_relays_take_load_off_the_busiest_link(op):
     assert "RESULT ok" in out, out[-4000:]
     relayed = [int(n) for n in re.findall(r"issued on SDMA, .*relayed=(\d+)", out)]
     assert relayed[0] > 0, "nothing of the most loaded transfer went through a relay"
+
+
+@needs_relay
+def test_small_batches_open_no_relay():
+    """A relay takes a hardware queue, which others may need."""
+    out = in_a_process_of_its_own("small", MORI_IO_LOG_LEVEL="trace")
+    assert "RESULT ok" in out, out[-4000:]
+    assert out.count("New SDMA route") == torch.cuda.device_count() - 1, out[-4000:]
 
 
 @needs_relay
@@ -328,6 +338,65 @@ def test_deregistering_the_peer_waits_for_copies_in_flight(keep_status, relay):
             child.kill()
 
 
+@pytest.mark.parametrize("relay", (False, True), ids=("direct", "relays"))
+def test_closing_an_engine_waits_for_copies_within_it(relay):
+    engine = make_engine("sdma_own", relay=relay)
+    src = torch.full((1 << 30,), 9, dtype=torch.uint8, device="cuda:0")
+    dst = torch.zeros_like(src, device="cuda:1")
+    torch.cuda.synchronize(0)
+    torch.cuda.synchronize(1)
+    mems = engine.register_torch_tensor(src), engine.register_torch_tensor(dst)
+    uid = engine.allocate_transfer_uid()
+    (status,) = engine.batch_write(
+        [mems[0]], [[0]], [mems[1]], [[0]], [[src.numel()]], [uid]
+    )
+    assert status.InProgress(), "too small to be in flight here"
+    del status, engine
+    landed = bool((dst == 9).all())  # not in the assert: pytest would print the tensors
+    assert landed, "the engine went away before its copy finished"
+
+
+@needs_relay
+def test_batches_race_a_deregistration():
+    a, b = make_engine("sdma_race_a", relay=True), make_engine(
+        "sdma_race_b", relay=True
+    )
+    desc, size = b.get_engine_desc(), 4 << 20
+    src = torch.ones(size, dtype=torch.uint8, device="cuda:0")
+    dst = torch.zeros(size, dtype=torch.uint8, device="cuda:1")
+    mems = a.register_torch_tensor(src), b.register_torch_tensor(dst)
+    a.register_remote_engine(desc)
+    stop, wrong, done = threading.Event(), [], []
+
+    def write():
+        while not stop.is_set():
+            uid = a.allocate_transfer_uid()
+            (status,) = a.batch_write(
+                [mems[0]], [[0]], [mems[1]], [[0]], [[size]], [uid]
+            )
+            status.Wait()
+            if status.Succeeded():
+                done.append(uid)
+            elif status.Code() not in (
+                StatusCode.ERR_BAD_STATE,
+                StatusCode.ERR_NOT_FOUND,
+            ):
+                wrong.append(status.Message())
+
+    writers = [threading.Thread(target=write) for _ in range(4)]
+    for writer in writers:
+        writer.start()
+    for _ in range(300):
+        a.deregister_remote_engine(desc)
+        a.register_remote_engine(desc)
+        time.sleep(0.001)
+    stop.set()
+    for writer in writers:
+        writer.join(60)
+        assert not writer.is_alive()
+    assert done and not wrong, wrong[:3]
+
+
 @pytest.mark.parametrize("mode", ("PREFER", "REQUIRE"))
 def test_one_gpu_has_no_link_to_use(mode):
     engine = make_engine(f"sdma_same_{mode}", getattr(XgmiSdmaCopy, mode))
@@ -346,7 +415,7 @@ def test_one_gpu_has_no_link_to_use(mode):
         assert torch.equal(src.cpu(), dst.cpu())
 
 
-def _child_without_peer_sdma(mode):
+def _child_told_not_to_use_sdma(mode):
     a, b = make_pair("sdma_env", getattr(XgmiSdmaCopy, mode))
     src = torch.randint(0, 256, (2 << 20,), dtype=torch.uint8, device="cuda:0")
     dst = torch.zeros_like(src, device="cuda:1")
@@ -361,20 +430,16 @@ def _child_without_peer_sdma(mode):
         print("RESULT equal:", torch.equal(src.cpu(), dst.cpu()))
 
 
-@pytest.mark.parametrize(
-    "mode, want",
-    (
-        (
-            "REQUIRE",
-            "RESULT failed: XGMI: SDMA copy not started: HSA_ENABLE_PEER_SDMA=0",
-        ),
-        ("PREFER", "RESULT equal: True"),
-    ),
-)
-def test_rocr_told_not_to_use_sdma(mode, want):
-    """ROCr would then copy with a kernel without saying so."""
-    out = in_a_process_of_its_own(mode, HSA_ENABLE_PEER_SDMA="0")
-    assert want in out, out[-4000:]
+@pytest.mark.parametrize("mode", ("PREFER", "REQUIRE"))
+@pytest.mark.parametrize("env", ("HSA_ENABLE_PEER_SDMA=0", "HSA_REV_COPY_DIR=1"))
+def test_rocr_told_to_copy_another_way(env, mode):
+    """ROCr would then copy with a kernel, or on the other GPU, without saying so. Trying an
+    engine is a copy too."""
+    name, value = env.split("=")
+    out = in_a_process_of_its_own(mode, **{name: value, "MORI_IO_LOG_LEVEL": "trace"})
+    refused = f"RESULT failed: XGMI: SDMA copy not started: {env}"
+    assert (refused if mode == "REQUIRE" else "RESULT equal: True") in out, out[-4000:]
+    assert "New SDMA route" not in out, "an engine was tried"
 
 
 if __name__ == "__main__":
@@ -382,8 +447,11 @@ if __name__ == "__main__":
     if what == "expandable":
         run_skewed("write", may_refuse=True)
         print("RESULT ok")
+    elif what == "small":
+        run_skewed("write", sizes=[4 << 10])
+        print("RESULT ok")
     elif what.startswith("skewed_"):
         run_skewed(what[len("skewed_") :])
         print("RESULT ok")
     else:
-        _child_without_peer_sdma(what)
+        _child_told_not_to_use_sdma(what)

@@ -296,7 +296,7 @@ bool XgmiBackendSession::IssueSdma(const std::vector<xgmi::RoutedCopy>& copies, 
                                    std::string* error) {
   auto copy = xgmi::SdmaCopy::Submit(copies, error);
   if (!copy) return false;
-  if (peer) peer->sdmaInFlight.Add(copy);
+  (peer ? peer->sdmaInFlight : backend->OwnSdmaInFlight()).Add(copy);
   status->SetCode(StatusCode::IN_PROGRESS);
   ArmSdmaTransferCompletion(status, std::move(copy));
   MORI_IO_TRACE("XGMI: Transfer issued on SDMA, id={}, copies={}, relayed={}, isRead={}", id,
@@ -632,7 +632,7 @@ XgmiBackend::XgmiBackend(EngineKey k, const IOEngineConfig& engConfig,
 }
 
 XgmiBackend::~XgmiBackend() {
-  bool drained = true;
+  bool drained = ownSdmaInFlight_.Drain(kSdmaDrainSeconds);
   for (auto& [key, state] : peerStates_) {
     if (state && !state->sdmaInFlight.Drain(kSdmaDrainSeconds)) drained = false;
   }
@@ -744,14 +744,15 @@ void XgmiBackend::BatchReadWriteTogether(const std::vector<BatchTransfer>& trans
 
   {
     // As in the session's own calls, for the peers of all items: a deregistration waits.
-    std::vector<XgmiPeerState*> peers;
+    // Owned here, longer than the locks: a deregistered peer's session can be its last owner.
+    std::vector<std::shared_ptr<XgmiPeerState>> peers;
     for (const Item& item : items) {
-      if (item.session->peer) peers.push_back(item.session->peer.get());
+      if (item.session->peer) peers.push_back(item.session->peer);
     }
     std::sort(peers.begin(), peers.end());
     peers.erase(std::unique(peers.begin(), peers.end()), peers.end());
     std::vector<std::shared_lock<std::shared_mutex>> locks;
-    for (XgmiPeerState* peer : peers) locks.emplace_back(peer->mu);
+    for (const auto& peer : peers) locks.emplace_back(peer->mu);
     items.erase(std::remove_if(items.begin(), items.end(),
                                [&](const Item& item) {
                                  const auto& peer = item.session->peer;
