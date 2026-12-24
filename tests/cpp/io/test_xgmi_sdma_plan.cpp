@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 #include <stdexcept>
 
 #include "src/io/xgmi/sdma_plan.hpp"
@@ -54,9 +55,11 @@ int main() {
     // Relays. The load of each link of the GPU after a plan, and the bytes of the plan.
     constexpr uint64_t kMiB = 1 << 20;
     auto after = [](std::vector<uint64_t> bytes, const std::vector<RelayShare>& plan) {
+      std::vector<uint64_t> own = bytes;  // what goes to a peer can leave its link once
       for (const RelayShare& s : plan) {
         CHECK(s.peer != s.relay && s.bytes >= kMinRelayBytes && s.bytes % 4096 == 0);
-        CHECK(bytes[s.peer] >= s.bytes);
+        CHECK(own[s.peer] >= s.bytes);
+        own[s.peer] -= s.bytes;
         bytes[s.peer] -= s.bytes;
         bytes[s.relay] += s.bytes;
       }
@@ -85,6 +88,17 @@ int main() {
     const std::vector<uint64_t> one = {700 * kMiB, 0, 0, 0, 0, 0, 0};
     CHECK(PlanRelays(one, any).size() == 6);
     CHECK(after(one, PlanRelays(one, any)) < 210 * kMiB);
+    // Any loads, also with GPUs that cannot relay: a plan never makes the busiest link busier.
+    std::minstd_rand random(1);
+    for (int i = 0; i < 3000; ++i) {
+      std::vector<uint64_t> bytes(2 + random() % 7);
+      for (uint64_t& b : bytes) b = random() % 3 == 0 ? 0 : (random() % 700) * kMiB >> random() % 9;
+      const uint32_t mask = random();
+      const auto some = [&](size_t peer, size_t relay) {
+        return (mask >> (peer + relay) & 1) != 0;
+      };
+      CHECK(after(bytes, PlanRelays(bytes, some)) <= *std::max_element(bytes.begin(), bytes.end()));
+    }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAILED: %s\n", e.what());
     return EXIT_FAILURE;

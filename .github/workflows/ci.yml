@@ -131,17 +131,19 @@ jobs:
         run: $CT exec $CONTAINER pip install .
 
       # Host-only, no GPU: the SDMA doorbell rule anvil uses to pick odd engines, PCI
-      # topology / NIC BDF parsing, and cco's LSA-team grouping rule.
+      # topology / NIC BDF parsing, cco's LSA-team grouping rule, and the engines and relays
+      # of XGMI transfers on SDMA.
       - name: Host-only rule tests
         run: |
           $CT exec $CONTAINER bash -c "
             set -e
             cd $GITHUB_WORKSPACE
             cmake -B build_host -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF
-            cmake --build build_host -j --target test_sdma_doorbell test_topology_pci test_cco_lsa_grouping
+            cmake --build build_host -j --target test_sdma_doorbell test_topology_pci test_cco_lsa_grouping test_xgmi_sdma_plan
             timeout 60 ./build_host/tests/cpp/test_sdma_doorbell
             timeout 60 ./build_host/tests/cpp/test_topology_pci
             timeout 60 ./build_host/tests/cpp/test_cco_lsa_grouping
+            timeout 60 ./build_host/tests/cpp/test_xgmi_sdma_plan
           "
 
       # BUILD_CCO_SDMA is ON by default, so without this nothing builds the

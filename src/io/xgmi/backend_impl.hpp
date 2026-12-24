@@ -100,7 +100,7 @@ class XgmiBackendSession : public BackendSession {
                bool isRead);
   xgmi::CopySegment Addresses(const MergedSeg& segment, bool isRead) const;
   // Posts `copies`, the first `relayed` of them through relays, and arms `status`. False, with
-  // `*error`, when nothing was posted.
+  // `*error`, when nothing is in flight.
   bool IssueSdma(const std::vector<xgmi::RoutedCopy>& copies, size_t relayed,
                  TransferStatus* status, TransferUniqueId id, bool isRead, std::string* error);
 

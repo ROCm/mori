@@ -157,6 +157,10 @@ void Latch(const std::string& why) {
   }
 }
 
+void LatchStalled() {
+  Latch("is still in flight after " + std::to_string(static_cast<int>(kStallSeconds)) + " s");
+}
+
 hsa_status_t PostCopy(const CopySegment& segment, const SdmaRoute& route, uint32_t engine,
                       hsa_signal_t signal) {
   // ROCr copies on an engine of the agent given as the source, whoever holds the memory.
@@ -169,7 +173,7 @@ hsa_status_t PostCopy(const CopySegment& segment, const SdmaRoute& route, uint32
 // Makes the first copy on an engine and asks ROCr about it. An SDMA engine has a few hardware
 // queues for all processes; when none is free ROCr copies with a kernel and does not say so. It
 // lists an idle engine as free only if it runs on SDMA.
-bool RunsOnSdma(hsa_agent_t gpu, hsa_agent_t other, uint32_t engine) {
+bool TryEngine(hsa_agent_t gpu, hsa_agent_t other, uint32_t engine) {
   static uint64_t* const scratch = [] {
     void* host = nullptr;
     if (hipHostMalloc(&host, 2 * sizeof(uint64_t), hipHostMallocDefault) != hipSuccess) {
@@ -190,21 +194,34 @@ bool RunsOnSdma(hsa_agent_t gpu, hsa_agent_t other, uint32_t engine) {
     Signals().Release(signal);
     return false;
   }
-  const int64_t until = NowNs() + 1000000000;  // also for copies of others on the engine
-  bool done = false;
-  while (NowNs() < until) {
-    if (!done && hsa_signal_load_scacquire(signal) < 1) {
-      done = true;
-      Signals().Release(signal);
+  // HIP's own copies may be ahead of it on the engine.
+  const int64_t start = NowNs();
+  while (hsa_signal_load_scacquire(signal) >= 1) {
+    if ((NowNs() - start) * 1e-9 > kStallSeconds) {
+      LatchStalled();
+      return false;
     }
+    std::this_thread::sleep_for(kSleep);
+  }
+  Signals().Release(signal);
+  for (const int64_t until = NowNs() + 1000000000; NowNs() < until;) {
     uint32_t idle = 0;
-    if (done && hsa_amd_memory_copy_engine_status(other, gpu, &idle) == HSA_STATUS_SUCCESS &&
+    if (hsa_amd_memory_copy_engine_status(other, gpu, &idle) == HSA_STATUS_SUCCESS &&
         (idle & engine) != 0) {
       return true;
     }
     std::this_thread::sleep_for(kSleep);
   }
   return false;
+}
+
+// Asked once per engine, before the first copy of this library on it: those would keep it busy.
+// Callers hold the mutex of route building.
+bool RunsOnSdma(hsa_agent_t gpu, hsa_agent_t other, uint32_t engine) {
+  static auto* known = new std::map<std::pair<uint64_t, uint32_t>, bool>();
+  const auto [it, isNew] = known->try_emplace({gpu.handle, engine}, false);
+  if (isNew) it->second = TryEngine(gpu, other, engine);
+  return it->second;
 }
 
 bool EnvIs(const char* name, const char* wanted) {
@@ -274,22 +291,31 @@ std::shared_ptr<const SdmaRoute> FindSdmaRoute(const std::string& gpu, const std
     std::shared_ptr<const SdmaRoute> route;
     std::string error;
   };
-  static std::mutex mu;
+  static std::mutex mu;       // of `routes`
+  static std::mutex buildMu;  // held while engines are tried, so that `mu` is free for the others
   static auto* routes = new std::map<std::tuple<std::string, std::string, bool>, Entry>();
   // Before a new route tries its engines: that is a copy too.
   if (*error = SdmaUnavailableReason(); !error->empty()) return nullptr;
   const auto key = std::make_tuple(LowerCase(gpu), LowerCase(other), spareOnly);
-  std::lock_guard<std::mutex> lock(mu);
-  auto it = routes->find(key);
-  if (it == routes->end()) {
-    Entry entry;
-    entry.route = BuildRoute(std::get<0>(key), std::get<1>(key), spareOnly, &entry.error);
-    MORI_IO_TRACE("XGMI: New SDMA route {} -> {}, engines={}", gpu, other,
-                  entry.route ? entry.route->engines.size() : 0);
-    it = routes->emplace(key, std::move(entry)).first;
+  Entry entry;
+  auto known = [&] {
+    std::lock_guard<std::mutex> lock(mu);
+    const auto it = routes->find(key);
+    if (it != routes->end()) entry = it->second;
+    return it != routes->end();
+  };
+  if (!known()) {
+    std::lock_guard<std::mutex> build(buildMu);
+    if (!known()) {
+      entry.route = BuildRoute(std::get<0>(key), std::get<1>(key), spareOnly, &entry.error);
+      MORI_IO_TRACE("XGMI: New SDMA route {} -> {}, engines={}", gpu, other,
+                    entry.route ? entry.route->engines.size() : 0);
+      std::lock_guard<std::mutex> lock(mu);
+      routes->emplace(key, entry);
+    }
   }
-  *error = it->second.error;
-  return it->second.route;
+  *error = entry.error;
+  return entry.route;
 }
 
 uint64_t GpuHandle(const std::string& busId) {
@@ -354,11 +380,10 @@ std::shared_ptr<SdmaCopy> SdmaCopy::Submit(const std::vector<RoutedCopy>& copies
   }
   if (!copy->error_.empty()) {
     Latch("could not be started (" + copy->error_ + ")");
-    if (copy->pending_.empty()) {
-      *error = copy->error_;
-      return nullptr;
-    }
-    copy->incomplete_ = true;  // the copies that went out have to finish first
+    *error = copy->error_;
+    // The caller may copy it all another way, so what went out has to finish first.
+    if (copy->Drain(kStallSeconds)) return nullptr;
+    copy->incomplete_ = true;
   }
   return copy;
 }
@@ -373,7 +398,7 @@ SdmaCopy::State SdmaCopy::Poll() {
     if (value >= 1) {
       if (!stallReported_ && (NowNs() - startNs_) * 1e-9 > kStallSeconds) {
         stallReported_ = true;
-        Latch("is still in flight after " + std::to_string(static_cast<int>(kStallSeconds)) + " s");
+        LatchStalled();
       }
       return state_;
     }
@@ -414,11 +439,10 @@ std::string SdmaCopy::error() const {
 
 void SdmaInFlight::Add(std::shared_ptr<SdmaCopy> copy) {
   std::lock_guard<std::mutex> lock(mu_);
-  copies_.erase(std::remove_if(copies_.begin(), copies_.end(),
-                               [](const std::shared_ptr<SdmaCopy>& c) {
-                                 return c->Poll() != SdmaCopy::State::kPending;
-                               }),
-                copies_.end());
+  // The oldest only: looking at all of them each time adds up in a large batch.
+  while (!copies_.empty() && copies_.front()->Poll() != SdmaCopy::State::kPending) {
+    copies_.pop_front();
+  }
   copies_.push_back(std::move(copy));
 }
 

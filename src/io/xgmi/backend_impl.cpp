@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -35,6 +36,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <sstream>
@@ -632,9 +634,14 @@ XgmiBackend::XgmiBackend(EngineKey k, const IOEngineConfig& engConfig,
 }
 
 XgmiBackend::~XgmiBackend() {
-  bool drained = ownSdmaInFlight_.Drain(kSdmaDrainSeconds);
+  const auto start = std::chrono::steady_clock::now();
+  auto left = [&] {  // for all of them together
+    const std::chrono::duration<double> spent = std::chrono::steady_clock::now() - start;
+    return std::max(0.0, kSdmaDrainSeconds - spent.count());
+  };
+  bool drained = ownSdmaInFlight_.Drain(left());
   for (auto& [key, state] : peerStates_) {
-    if (state && !state->sdmaInFlight.Drain(kSdmaDrainSeconds)) drained = false;
+    if (state && !state->sdmaInFlight.Drain(left())) drained = false;
   }
   if (!drained) {
     MORI_IO_ERROR("XGMI: an SDMA copy is still in flight, leaving the IPC mappings open");
@@ -720,7 +727,8 @@ void XgmiBackend::BatchReadWriteTogether(const std::vector<BatchTransfer>& trans
     const BatchTransfer* transfer;
     std::shared_ptr<XgmiBackendSession> session;
     std::vector<MergedSeg> segments;
-    std::vector<xgmi::RoutedCopy> copies;
+    std::vector<xgmi::RoutedCopy> copies{};
+    size_t relayed{0};
   };
   std::vector<Item> items;
   std::vector<const BatchTransfer*> alone;  // made one by one, after the others
@@ -734,12 +742,8 @@ void XgmiBackend::BatchReadWriteTogether(const std::vector<BatchTransfer>& trans
       continue;
     }
     localDevice = session->localDevice;
-    auto segments = MergeSegments(*t.localOffsets, *t.remoteOffsets, *t.sizes);
-    if (segments.empty()) {
-      t.status->SetCode(StatusCode::SUCCESS);
-      continue;
-    }
-    items.push_back({&t, std::move(session), std::move(segments), {}});
+    items.push_back(
+        {&t, std::move(session), MergeSegments(*t.localOffsets, *t.remoteOffsets, *t.sizes)});
   }
 
   {
@@ -753,13 +757,18 @@ void XgmiBackend::BatchReadWriteTogether(const std::vector<BatchTransfer>& trans
     peers.erase(std::unique(peers.begin(), peers.end()), peers.end());
     std::vector<std::shared_lock<std::shared_mutex>> locks;
     for (const auto& peer : peers) locks.emplace_back(peer->mu);
+    // Those that are settled without a copy.
     items.erase(std::remove_if(items.begin(), items.end(),
                                [&](const Item& item) {
                                  const auto& peer = item.session->peer;
-                                 if (!peer || !peer->deregistered) return false;
-                                 item.transfer->status->Update(StatusCode::ERR_BAD_STATE,
-                                                               kDeregisteredText);
-                                 return true;
+                                 if (peer && peer->deregistered) {
+                                   item.transfer->status->Update(StatusCode::ERR_BAD_STATE,
+                                                                 kDeregisteredText);
+                                   return true;
+                                 }
+                                 if (item.segments.empty())
+                                   item.transfer->status->SetCode(StatusCode::SUCCESS);
+                                 return item.segments.empty();
                                }),
                 items.end());
 
@@ -801,26 +810,33 @@ void XgmiBackend::BatchReadWriteTogether(const std::vector<BatchTransfer>& trans
 
     // Each share comes off what goes to its peer, from the largest segments: every copy costs a
     // few microseconds besides its bytes.
-    std::vector<Item*> bySize;
-    for (Item& item : items) bySize.push_back(&item);
-    std::stable_sort(bySize.begin(), bySize.end(), [](const Item* a, const Item* b) {
-      return a->segments.back().sz > b->segments.back().sz;
-    });
+    std::map<size_t, std::vector<std::pair<MergedSeg*, Item*>>> bySize;  // by peer
+    auto smallerFirst = [](const auto& a, const auto& b) { return a.first->sz < b.first->sz; };
     for (const xgmi::RelayShare& share : plan) {
-      uint64_t left = share.bytes;
-      for (Item* item : bySize) {
-        XgmiBackendSession& session = *item->session;
-        if (session.remoteDevice != devices[share.peer]) continue;
-        while (!item->segments.empty() && left >= xgmi::kMinRelayBytes) {
-          MergedSeg& last = item->segments.back();
-          // A rest smaller than a share is not worth a copy of its own: take the segment whole.
-          const size_t take = last.sz < left + xgmi::kMinRelayBytes ? last.sz : left;
-          last.sz -= take;
-          const MergedSeg piece{last.localOff + last.sz, last.remoteOff + last.sz, take};
-          item->copies.push_back(
-              {wayOf(share.peer, share.relay), session.Addresses(piece, isRead)});
-          left -= std::min<uint64_t>(left, take);
-          if (last.sz == 0) item->segments.pop_back();
+      auto [it, isNew] = bySize.try_emplace(share.peer);
+      auto& pieces = it->second;
+      if (isNew) {
+        for (Item& item : items) {
+          if (item.session->remoteDevice != devices[share.peer]) continue;
+          for (MergedSeg& segment : item.segments) pieces.push_back({&segment, &item});
+        }
+        std::sort(pieces.begin(), pieces.end(), smallerFirst);
+      }
+      for (uint64_t left = share.bytes; left >= xgmi::kMinRelayBytes && !pieces.empty();) {
+        auto [last, item] = pieces.back();
+        // A rest smaller than a share is not worth a copy of its own: take the segment whole.
+        const size_t take = last->sz < left + xgmi::kMinRelayBytes ? last->sz : left;
+        last->sz -= take;
+        const MergedSeg piece{last->localOff + last->sz, last->remoteOff + last->sz, take};
+        item->copies.push_back(
+            {wayOf(share.peer, share.relay), item->session->Addresses(piece, isRead)});
+        ++item->relayed;
+        left -= std::min<uint64_t>(left, take);
+        const auto cut = pieces.end() - 1;
+        if (last->sz == 0) {
+          pieces.pop_back();
+        } else {
+          std::rotate(std::upper_bound(pieces.begin(), cut, *cut, smallerFirst), cut, pieces.end());
         }
       }
     }
@@ -836,12 +852,12 @@ void XgmiBackend::BatchReadWriteTogether(const std::vector<BatchTransfer>& trans
           route = std::move(theirs);
         }
       }
-      const size_t relayed = item.copies.size();
       for (const MergedSeg& segment : item.segments) {
-        item.copies.push_back({route.get(), session.Addresses(segment, isRead)});
+        if (segment.sz > 0)
+          item.copies.push_back({route.get(), session.Addresses(segment, isRead)});
       }
-      if (!session.IssueSdma(item.copies, relayed, item.transfer->status, item.transfer->id, isRead,
-                             &error)) {
+      if (!session.IssueSdma(item.copies, item.relayed, item.transfer->status, item.transfer->id,
+                             isRead, &error)) {
         alone.push_back(item.transfer);
       }
     }
@@ -1403,7 +1419,6 @@ void XgmiBackend::DeregisterMemory(const MemoryDesc& desc) {
     std::unique_lock<std::shared_mutex> lock(ipcMutex);
     localIpcHandles.erase(desc.id);
   }
-  // Not under ipcMutex: session creation takes sessionCacheMu, then ipcMutex.
   InvalidateSessionsForMemory(desc.id);
   MORI_IO_TRACE("XGMI: Deregistered memory id={}", desc.id);
 }
@@ -1558,19 +1573,23 @@ std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
 
   std::shared_ptr<XgmiPeerState> peer = PeerStateFor(remote.engineKey);
 
-  std::lock_guard<std::mutex> lock(sessionCacheMu);
-  auto it = sessionCache.find(key);
-  if (it != sessionCache.end()) {
-    if (it->second.remoteIpcHandle != remote.ipcHandle) {
-      MORI_IO_WARN(
-          "XGMI: memory id={} of engine {} has another IPC handle than its session's: the engine "
-          "was restarted without being deregistered",
-          remote.id, remote.engineKey);
-      return nullptr;
+  {
+    std::lock_guard<std::mutex> lock(sessionCacheMu);
+    auto it = sessionCache.find(key);
+    if (it != sessionCache.end()) {
+      if (it->second.remoteIpcHandle != remote.ipcHandle) {
+        MORI_IO_WARN(
+            "XGMI: memory id={} of engine {} has another IPC handle than its session's: the engine "
+            "was restarted without being deregistered",
+            remote.id, remote.engineKey);
+        return nullptr;
+      }
+      return it->second.session;
     }
-    return it->second.session;
   }
-  // As in CreateSession; a session of a deregistered engine is not cached.
+  // Made without the cache's lock, which every transfer takes: mapping memory and trying SDMA
+  // engines take long. As in CreateSession, and a session of a deregistered engine is not cached:
+  // the deregistration waits for this lock, then clears the cache.
   auto peerLock = LockPeer(peer);
   if (peer && peer->deregistered) return nullptr;
 
@@ -1605,10 +1624,10 @@ std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
   auto sess = std::make_shared<XgmiBackendSession>(
       config, localAddr, remoteAddr, localDevice, remoteDevice, ipcSession, this, streamPool.get(),
       eventPool.get(), peer, SdmaPathsFor(local, localAddr, remote, remoteAddr));
-  sessionCache[key] = CachedSession{sess, remote.ipcHandle};
-
   MORI_IO_TRACE("XGMI: Created session for local.id={}, remote.id={}", local.id, remote.id);
-  return sess;
+  std::lock_guard<std::mutex> lock(sessionCacheMu);
+  // Another thread may have been first.
+  return sessionCache.try_emplace(key, CachedSession{sess, remote.ipcHandle}).first->second.session;
 }
 
 void XgmiBackend::InvalidateSessionsForMemory(MemoryUniqueId id) {

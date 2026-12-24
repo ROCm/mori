@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -75,7 +76,8 @@ class SdmaCopy {
     kUnknown,  // never returned: a stalled copy stays kPending. For SdmaCompletion.
   };
 
-  // Null when nothing went out, with `*error` saying why.
+  // Null when nothing is in flight, with `*error` saying why: a part that went out before an error
+  // is waited for.
   static std::shared_ptr<SdmaCopy> Submit(const std::vector<RoutedCopy>& copies,
                                           std::string* error);
   SdmaCopy(const SdmaCopy&) = delete;
@@ -110,7 +112,7 @@ class SdmaInFlight {
 
  private:
   std::mutex mu_;
-  std::vector<std::shared_ptr<SdmaCopy>> copies_;
+  std::deque<std::shared_ptr<SdmaCopy>> copies_;  // oldest first
 };
 
 // Empty when the SDMA path can be used in this process. Otherwise why not: ROCr was told not to

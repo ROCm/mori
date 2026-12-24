@@ -54,7 +54,8 @@ struct RelayShare {
   uint64_t bytes;
 };
 
-// No share, and so no piece of a segment, is smaller than this.
+// No share, and so no piece cut off a segment, is smaller than this. A whole segment may be: it is
+// one copy on either way.
 inline constexpr uint64_t kMinRelayBytes = 1ull << 20;
 
 // Evens out the links of one GPU for one batch call: takes bytes off the busiest link and moves
