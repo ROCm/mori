@@ -110,6 +110,27 @@ bool HsaBatchCopyAnyShape();
 HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment* fragments,
                            size_t count, std::string* error);
 
+// One batch of HsaBatchCopyMany: the fragments between one pair of devices, and
+// what became of them.
+struct HsaCopyBatch {
+  int src_device = -1;
+  int dst_device = -1;
+  const HsaCopyFragment* fragments = nullptr;
+  size_t count = 0;
+  // Out: what HsaBatchCopy would have returned for this batch alone, the reason
+  // when it is not kDone, and the time from the call's start until the batch was
+  // seen to have landed.
+  HsaCopyStatus status = HsaCopyStatus::kNotTaken;
+  std::string error;
+  double seconds = 0;
+};
+
+// Several batches in one call.  Every batch is posted before any is waited for,
+// so batches that run on different GPUs' copy engines (host to GPU 0, 1, 2 and 3,
+// say) run at the same time instead of one after another.  Blocks until every
+// batch has landed or failed.  The batches must not overlap each other.
+void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count);
+
 // Batches completed so far; for tests.
 uint64_t HsaBatchCopyCount();
 
