@@ -10,6 +10,7 @@ MORI-IO is AMD's point-to-point communication library that leverages GDR (GPU Di
 - [Python API Quick Reference](#python-api-quick-reference)
 - [Example: Basic Read/Write](#example-basic-readwrite)
 - [Environment & Configuration](#environment--configuration)
+- [XGMI transfers on the SDMA engines](#xgmi-transfers-on-the-sdma-engines)
 - [Sharing NICs with MoRI EP](#sharing-nics-with-mori-ep)
 - [Known Issues](#known-issues)
 - [Simulation Mode](#simulation-mode)
@@ -72,7 +73,7 @@ from mori.io import (
 | `IOEngineSession` | Lightweight reusable session between two memory regions, lower per-transfer overhead |
 | `IOEngineConfig` | Engine configuration: `host` (str), `port` (int) |
 | `RdmaBackendConfig` | RDMA backend config: `qp_per_transfer`, `post_batch_size`, `num_worker_threads`, `poll_cq_mode`, `enable_notification`, `enable_transfer_chunking`, `chunk_bytes`, `max_chunks_per_transfer`, `num_nics_per_transfer` |
-| `XgmiBackendConfig` | XGMI backend config: `num_streams` (default 64), `num_events` (default 64) |
+| `XgmiBackendConfig` | XGMI backend config: `num_streams` (default 64), `num_events` (default 64), `sdma_copy` (default `XgmiSdmaCopy.OFF`, see [XGMI transfers on the SDMA engines](#xgmi-transfers-on-the-sdma-engines)) |
 
 **Enums:**
 
@@ -195,6 +196,7 @@ See `examples/io/example.py` for more complete examples including batch transfer
 | `RdmaBackendConfig.chunk_bytes` | Chunk size when chunking is on (default `65536` = 64 KB). Messages ≤ this are unchanged. Env: `MORI_IO_CHUNK_BYTES` |
 | `RdmaBackendConfig.max_chunks_per_transfer` | Cap on chunks per transfer to bound WR/SQ usage (default `64`). Env: `MORI_IO_MAX_CHUNKS` |
 | `RdmaBackendConfig.num_nics_per_transfer` | Stripe a transfer across this many NICs (default `1`). Adaptive by memory type: GPU memory stays single-NIC (PCIe-bound); host memory stripes across NUMA-local NICs. Env: `MORI_IO_NUM_NICS_PER_TRANSFER` |
+| `XgmiBackendConfig.sdma_copy` | Whether XGMI transfers run on the SDMA copy engines: `XgmiSdmaCopy.OFF` (default), `PREFER` or `REQUIRE`. Env: `MORI_IO_XGMI_COPY_SDMA` (`0`/`off`, `1`/`prefer`, `require`). See [XGMI transfers on the SDMA engines](#xgmi-transfers-on-the-sdma-engines) |
 | `MORI_IO_TC` / `MORI_IO_SL` | Traffic class (the IP TOS byte, DSCP × 4) and service level of the QPs on MORI's ibverbs path: MORI-IO's, and EP / shmem / CCO's when they run over it. Each falls back to `MORI_RDMA_TC` / `MORI_RDMA_SL` (EP's) when unset, so by default IO shares EP's class; with neither set, the device default class and SL `0`. Each side sends with its own QPs' values: set them in the processes on both sides. Invalid values are ignored without a warning. `MORI_IO_TC_DISABLE=1` leaves the traffic class to the device default. See [Sharing NICs with MoRI EP](#sharing-nics-with-mori-ep). |
 | `MORI_IO_QP_MAX_SEND_WR` | SQ depth of each IO QP in WRs (default `8192`, capped by the device; 32767 on ionic). A QP keeps at most this many WRs posted, and the transfers to one peer share its QPs: a post that finds the SQ full waits for completions, up to `MORI_IO_SQ_BACKOFF_TIMEOUT_US` (default 5 s), then fails the transfer. The post batch (`post_batch_size`) is clamped to it. It bounds the bytes in flight per peer: QPs per transfer × depth × WR size. |
 | RC retry budget | The RC QP retry attributes applied at RTS, bounded so an out-of-range value is ignored rather than failing QP setup. `MORI_IO_QP_TIMEOUT` (0–31, default `14`; local ACK timeout = `4.096us * 2^timeout`; `0` disables it and lets an unresponsive peer stall indefinitely), `MORI_IO_QP_RETRY_CNT` (0–7, default `7`), `MORI_IO_QP_RNR_RETRY` (0–7, default `7`; `7` = retry RNR NAKs forever), `MORI_IO_QP_MIN_RNR_TIMER` (0–31, default `12`; IB-spec RNR NAK backoff). Each also honors a transport-wide `MORI_RDMA_QP_*` fallback (e.g. `MORI_RDMA_QP_TIMEOUT`) that tunes the shmem/CCO QPs sharing this path. The `MORI_IO_QP_*` name wins whenever it is set, including when its value is out of range — an invalid IO-specific value falls back to the built-in default, never to the `MORI_RDMA_QP_*` value. |
@@ -208,6 +210,37 @@ See `examples/io/example.py` for more complete examples including batch transfer
 UMBP (the upper-layer cache pool) exposes a separate set of runtime-tunable
 env vars for distributed master / pool client / SPDK proxy timing. Those are
 out of scope for MORI-IO; see [`src/umbp/doc/runtime-env-vars.md`](https://github.com/ROCm/mori/blob/main/src/umbp/doc/runtime-env-vars.md).
+
+## XGMI transfers on the SDMA engines
+
+By default the XGMI backend copies with `hipMemcpyPeerAsync`, which runs a kernel for segments up to 1 MiB
+(`ROC_P2P_SDMA_SIZE`). With `sdma_copy` on, the calling CPU thread posts every segment to the local GPU's SDMA
+engines instead. No kernel is launched, so a transfer does not wait for compute units and takes none from the model.
+
+```python
+from mori.io import BackendType, XgmiBackendConfig, XgmiSdmaCopy
+
+engine.create_backend(BackendType.XGMI, XgmiBackendConfig(sdma_copy=XgmiSdmaCopy.REQUIRE))
+# One call for many source tensors and peers: one list entry per (source tensor, target buffer).
+statuses = engine.batch_write(src_mems, src_offsets, dst_mems, dst_offsets, sizes, uids)
+for status in statuses:
+    status.Wait()
+```
+
+- **`PREFER` or `REQUIRE`.** When SDMA cannot start a transfer, `PREFER` logs a warning once and uses `hipMemcpy`;
+  `REQUIRE` fails the transfer. That happens when both ends are on one GPU, when ROCr recommends no engine for the
+  pair, when `HSA_ENABLE_SDMA=0` or `HSA_ENABLE_PEER_SDMA=0` is set, and after an SDMA copy failed or stalled.
+- **Ordering.** A transfer does not wait for any stream. Finish the kernels that write the source before it starts,
+  and start the kernels that read the destination after `Wait()` returns.
+- **Memory.** The source of a write needs no IPC handle, so any tensor of the local GPU can be registered for it. The
+  destination of a peer in another process needs one: PyTorch memory has none with `expandable_segments:True`.
+  Keep both ends allocated until the transfer has finished; `hipFree` does not wait for it.
+- **Segment size.** Each segment costs about 7 us besides its bytes. On MI355X one link moves 57 GB/s in 8 MiB
+  segments, 45 GB/s in 1 MiB ones and 9 GB/s in 64 KiB ones, so this suits large segments such as expert weights.
+  Segments contiguous on both sides are merged.
+- **Link load.** Transfers to different peers run at once and fill their xGMI links, which the model's own transfers
+  use too. To leave room for them, split a large migration into rounds of one `batch_write` each and start the
+  rounds on a clock: a share of every peer's bytes per round, so that all links finish together.
 
 ## Sharing NICs with MoRI EP
 

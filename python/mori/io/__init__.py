@@ -46,6 +46,7 @@ from mori.cpp import (
     PollCqMode,
     RdmaBackendConfig,
     XgmiBackendConfig,
+    XgmiSdmaCopy,
     FabricBackendConfig,
     OfiBackendConfig,
     TcpBackendConfig,

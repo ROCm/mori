@@ -36,6 +36,7 @@
 #include "mori/io/common.hpp"
 #include "mori/io/engine.hpp"
 #include "src/io/xgmi/hip_resource_pool.hpp"
+#include "src/io/xgmi/sdma_copy.hpp"
 
 namespace mori {
 namespace io {
@@ -53,6 +54,15 @@ struct XgmiPeerState {
   // deregistration, which so waits them out.
   std::shared_mutex mu;
   bool deregistered{false};
+  // HIP does not know about these, so closing a mapping does not wait for them by itself.
+  xgmi::SdmaInFlight sdmaInFlight;
+};
+
+// A run of a batch, contiguous on both sides, as offsets.
+struct MergedSeg {
+  size_t localOff;
+  size_t remoteOff;
+  size_t sz;
 };
 
 class XgmiBackendSession : public BackendSession {
@@ -61,7 +71,9 @@ class XgmiBackendSession : public BackendSession {
   XgmiBackendSession(const XgmiBackendConfig& config, void* localAddr, void* remoteAddr,
                      int localDevice, int remoteDevice, bool isIpcSession, XgmiBackend* backend,
                      StreamPool* streamPool, EventPool* eventPool,
-                     std::shared_ptr<XgmiPeerState> peer = nullptr);
+                     std::shared_ptr<XgmiPeerState> peer = nullptr,
+                     std::shared_ptr<const xgmi::SdmaRoute> sdmaRoute = nullptr,
+                     std::string sdmaRouteError = {});
   ~XgmiBackendSession() = default;
 
   void ReadWrite(size_t localOffset, size_t remoteOffset, size_t size, TransferStatus* status,
@@ -74,6 +86,11 @@ class XgmiBackendSession : public BackendSession {
   bool Alive() const override;
 
  private:
+  // Sends `segments` (offsets, merged) to the SDMA engines if the config asks for it. True when
+  // `status` is settled or armed; false when the transfer is to be made another way.
+  bool TrySdma(const std::vector<MergedSeg>& segments, TransferStatus* status, TransferUniqueId id,
+               bool isRead);
+
   XgmiBackendConfig config{};
   void* localAddr{nullptr};
   void* remoteAddr{nullptr};
@@ -85,6 +102,9 @@ class XgmiBackendSession : public BackendSession {
   EventPool* eventPool{nullptr};
   // Null for a session within this engine, which is never deregistered.
   std::shared_ptr<XgmiPeerState> peer;
+  // With SDMA copies on: the engines to the peer, or why there are none.
+  std::shared_ptr<const xgmi::SdmaRoute> sdmaRoute;
+  std::string sdmaRouteError;
 };
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -118,6 +138,8 @@ class XgmiBackend : public Backend {
   bool IsP2PAccessible(int srcDevice, int dstDevice) const;
   void LoadScatterGatherModule(const std::string& hsacoPath);
   hipFunction_t GetScatterGatherFunc(int deviceId);
+  // Logs a reason for not using SDMA once.
+  void WarnSdmaFallback(const std::string& reason);
 
  private:
   void InitializeP2PAccess();
@@ -128,6 +150,10 @@ class XgmiBackend : public Backend {
   bool IsSameProcessEngine(const EngineKey& engineKey) const;
   bool IsSameNodeEngine(const EngineKey& engineKey) const;
   void* GetRemappedAddress(const MemoryDesc& desc, int localDeviceId);
+  // Null, with `*error` saying why, when there is no route or SDMA copies are off.
+  std::shared_ptr<const xgmi::SdmaRoute> SdmaRouteFor(const MemoryDesc& local,
+                                                      const MemoryDesc& remote,
+                                                      std::string* error) const;
 
   struct SessionCacheKey {
     EngineKey remoteEngineKey;
@@ -231,6 +257,9 @@ class XgmiBackend : public Backend {
   std::string scatterGatherHsacoPath_;
   std::vector<hipModule_t> scatterGatherModules_;
   std::vector<hipFunction_t> scatterGatherFuncs_;
+  std::mutex loggedReasonsMu_;
+  std::unordered_set<std::string> loggedReasons_;  // SDMA fallbacks and failed IPC exports
+  bool FirstTime(const std::string& reason);
 };
 
 }  // namespace io

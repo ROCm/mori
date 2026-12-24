@@ -141,6 +141,12 @@ target_include_directories(test_fabric_sdma_completion PRIVATE ${CMAKE_SOURCE_DI
 target_link_libraries(test_fabric_sdma_completion PRIVATE Threads::Threads)
 add_test(NAME fabric_sdma_completion COMMAND test_fabric_sdma_completion)
 
+# Pure host: the cutting and engine choice of XGMI transfers on the SDMA engines.
+add_executable(test_xgmi_sdma_plan io/test_xgmi_sdma_plan.cpp
+               ${CMAKE_SOURCE_DIR}/src/io/xgmi/sdma_plan.cpp)
+target_include_directories(test_xgmi_sdma_plan PRIVATE ${CMAKE_SOURCE_DIR})
+add_test(NAME xgmi_sdma_plan COMMAND test_xgmi_sdma_plan)
+
 if(BUILD_IO)
   add_executable(test_fabric_batch_copy io/test_fabric_batch_copy.cpp)
   target_link_libraries(test_fabric_batch_copy PRIVATE mori_io)

@@ -129,8 +129,15 @@ void RegisterMoriIo(pybind11::module_& m) {
       .def_readwrite("max_cqe_num", &mori::io::RdmaBackendConfig::maxCqeNum)
       .def_readwrite("max_msg_sge", &mori::io::RdmaBackendConfig::maxMsgSge);
 
+  py::enum_<mori::io::XgmiSdmaCopy>(m, "XgmiSdmaCopy")
+      .value("OFF", mori::io::XgmiSdmaCopy::OFF)
+      .value("PREFER", mori::io::XgmiSdmaCopy::PREFER)
+      .value("REQUIRE", mori::io::XgmiSdmaCopy::REQUIRE);
+
   py::class_<mori::io::XgmiBackendConfig, mori::io::BackendConfig>(m, "XgmiBackendConfig")
-      .def(py::init<int, int>(), py::arg("num_streams") = 64, py::arg("num_events") = 64)
+      .def(py::init<int, int, mori::io::XgmiSdmaCopy>(), py::arg("num_streams") = 64,
+           py::arg("num_events") = 64, py::arg("sdma_copy") = mori::io::XgmiSdmaCopy::OFF)
+      .def_readwrite("sdma_copy", &mori::io::XgmiBackendConfig::sdmaCopy)
       .def_readwrite("num_streams", &mori::io::XgmiBackendConfig::numStreams)
       .def_readwrite("num_events", &mori::io::XgmiBackendConfig::numEvents);
 
