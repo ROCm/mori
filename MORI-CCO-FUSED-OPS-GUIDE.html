@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-FUSED: Fused GEMM + Collective Operators &mdash; MORI development (30d76fae6) documentation</title>
+  <title>MORI-FUSED: Fused GEMM + Collective Operators &mdash; MORI development (d4cec83cb) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=41cee65c"></script>
+      <script src="_static/documentation_options.js?v=d0838803"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -229,10 +229,26 @@ call time, and N a multiple of 128 and K of 32 (<code class="docutils literal no
 shape is refused). Its
 <a class="reference external" href="https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_ar_decode/README.md">README</a>
 has the design and the measurements.</p>
-<p>This page covers what the seven have in common and the headline numbers. Each
-operator has its own page in this section, with how to call it and its
-measurements; its README, next to its code, has the full design, every
-measurement table and the negative results.</p>
+<p>This page covers what the seven gfx950 operators in the table have in common and
+the headline numbers. Each operator has its own page in this section, with how to
+call it and its measurements; its README, next to its code, has the full design,
+every measurement table and the negative results.</p>
+<p>On <strong>gfx1250</strong>, <code class="docutils literal notranslate"><span class="pre">mori.ops.gemm_ar_gfx1250</span></code> has the GEMM + all-reduce for mxfp8
+operands: <code class="docutils literal notranslate"><span class="pre">GemmAllReduceGfx1250Op</span></code> for prefill, <code class="docutils literal notranslate"><span class="pre">GemmAllReduceDecodeGfx1250Op</span></code> for
+decode-sized M, and <code class="docutils literal notranslate"><span class="pre">GemmAllReduceAutoGfx1250Op</span></code>, which routes each call by its M to
+one of the two. The prefill op does not use the copy engines: the GEMM’s epilogue
+stores each C tile straight into the window of the rank that reduces it, and one
+tail kernel reduces and all-gathers. How to call them and how they work are in the
+<a class="reference external" href="https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_ar_gfx1250/README.md">README</a>.
+The other gfx1250 operators take the same mxfp8 operands and run the same vendored
+GEMM, each with an epilogue or an A-side mode of its own:
+<a class="reference external" href="https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_a2a_gfx1250/README.md"><code class="docutils literal notranslate"><span class="pre">GemmA2AGfx1250Op</span></code></a>,
+<a class="reference external" href="https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_ag_gfx1250/README.md"><code class="docutils literal notranslate"><span class="pre">GemmAgGfx1250Op</span></code></a>,
+<a class="reference external" href="https://github.com/ROCm/mori/blob/main/python/mori/ops/a2a_gemm_gfx1250/README.md"><code class="docutils literal notranslate"><span class="pre">A2aGemmGfx1250Op</span></code></a>
+and
+<a class="reference external" href="https://github.com/ROCm/mori/blob/main/python/mori/ops/ag_gemm_gfx1250/README.md"><code class="docutils literal notranslate"><span class="pre">AgGemmGfx1250Op</span></code></a>,
+each linked to its README. This page’s numbers are gfx950’s; each gfx1250
+operator’s README has its own, against the unfused split.</p>
 <section id="table-of-contents">
 <h2>Table of Contents<a class="headerlink" href="#table-of-contents" title="Link to this heading"></a></h2>
 <ul class="simple">
@@ -460,7 +476,7 @@ column-major, flat, or <code class="docutils literal notranslate"><span class="p
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-12-23.
+      <span class="lastupdated">Last updated on 2026-12-24.
       </span></p>
   </div>
 
