@@ -53,12 +53,13 @@ from ..gemm_ar._gemm_a8w8_8wave import (
 from ._vendor import comm_ops
 from ._vendor.mxfp4_gemm_common import global_typed_ptr
 from ._vendor.waveops import _wave_reduce_max_i32
-from .combine import INV_SRC_SHIFT, PROG_ONE, RET_QUEUES, call_number
+from .combine import INV_SRC_SHIFT, PROG_ONE, call_number
 from .device import (
     lane_ids,
     off_done,
     off_head,
     opaque_i32,
+    put_end_signal,
     state_add,
     state_load,
     uniform_i32,
@@ -97,11 +98,10 @@ class Return(Part):
     unfinished one can go: the rows of p's run in it leave as SDMA copies of one packet size, and between passes the wave
     stores the inv entries of p's rows straight into p's window, then its flag. The wave of this rank stores its own entries.
 
-    Only copies go on a queue: rows, 4-byte progress words, completion packets (``combine``). A pass posts the rows of the
-    newly finished chunks as one same-queue group a queue. Packets alternate over the queues in use; what is left at the run's
-    end goes as a packet that ends at its last row. Behind every ``PROG_ROWS`` rows one progress word goes on each queue, only
-    between full-size copies of every queue in the same group. The last group repeats each queue's last packet ``LAG`` times
-    and ends with its completion packet, one per completion cell."""
+    A pass posts the rows of the newly finished chunks as one same-queue group a queue. Packets alternate over the queues in
+    use; what is left at the run's end goes as a packet that ends at its last row. Behind every ``PROG_ROWS`` rows one
+    progress word goes on each queue, only between full-size copies of every queue in the same group. An end signal on each
+    queue closes the run (``combine``)."""
 
     def __init__(self, cf, ka, tiles, cells):
         super().__init__(cf, ka)
@@ -158,7 +158,7 @@ class Return(Part):
                 )  # fmt: skip
                 rocdl.s_waitcnt(vmcnt=0)
                 if lane == fx.Int32(0):
-                    # the rows are covered by the completion packets, not by the flag
+                    # the rows are covered by the end signals, not by the flag
                     comm_ops.store_i32_global_system_release(
                         fx.Int64(w.lsa_ptr(p, cf.layout.off_flags))
                         + fx.Int64(cf.rank * 4),
@@ -241,7 +241,6 @@ class Return(Part):
         ``land0``, ``inv0``: as a landing row, as an inv entry."""
         cf, lay = self.cf, self.cf.layout
         RP, PW, NQ, NW = cf.PKT_ROWS, cf.PROG_ROWS, cf.NQ, cf.NW
-        CELL = lay.end_cell
         one_q = fx.Int32(0)
         if const_expr(cf.DUAL):
             # a rank that passes more tokens than p: its dispatch to p (queue 0) holds the call up, so its rows for p
@@ -260,17 +259,6 @@ class Return(Part):
         if const_expr(PW):
             # packets between words (a run of one-row packets is too short for a word)
             pm = fx.Int32(PW // RP)
-        end_src = fx.Int64(lay.off_end + RET_QUEUES * cf.npes * CELL) + fx.Int64(
-            p
-        ) * fx.Int64(CELL)
-        if lane < fx.Int32(RET_QUEUES):
-            comm_ops.store_i32_global_system_release(
-                fx.Int64(w.lsa_ptr(cf.rank, 0))
-                + end_src
-                + fx.Int64(lane) * fx.Int64(cf.npes * CELL)
-                + fx.Int64(CELL - 4),
-                call,
-            )
         r_dst = fx.Int64(lay.off_r) + fx.Int64(land) * fx.Int64(lay.row_bytes)
         r_src = fx.Int64(run[1]) * fx.Int64(lay.row_bytes)
         pushed = fx.Int32(0)
@@ -313,23 +301,11 @@ class Return(Part):
                 pn = part.select(fx.Int32(1), fx.Int32(0))
                 # the run's packets before this pass: packet k goes on queue k % NQ
                 n0 = sent // kp
-                # the pass's items: full packets with NW words behind every PW rows, the partial packet; in the last pass
-                # each used queue's last packet LAG times (as many bytes where packets hold one row), the completion packets
+                # the pass's items: full packets with NW words behind every PW rows, the partial packet
                 n_reg = full
                 if const_expr(PW):
                     n_reg = full + fx.Int32(NW) * ((n0 + full) // pm - n0 // pm)
-                n_pkt = n0 + full + pn
-                used_q = (n_pkt < fx.Int32(NQ)).select(n_pkt, fx.Int32(NQ))
-                if const_expr(cf.DUAL):
-                    one = (n_pkt > fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
-                    used_q = (one_q != fx.Int32(0)).select(one, used_q)
-                n_rep = used_q * (kp == fx.Int32(RP)).select(
-                    fx.Int32(cf.LAG), fx.Int32(RP * cf.LAG)
-                )
-                n_rep = last.select(n_rep, fx.Int32(0))
-                n_items = (
-                    n_reg + pn + n_rep + last.select(fx.Int32(RET_QUEUES), fx.Int32(0))
-                )
+                n_items = n_reg + pn
                 for g in range(fx.Int32(0), n_items, fx.Int32(64)):
                     i = fx.Int32(g) + lane
                     in_reg = i < n_reg
@@ -347,9 +323,10 @@ class Return(Part):
                         s_w = i - wq
                         g_end = fx.Int32(g) + fx.Int32(64)
                         a_w = s_w + fx.Int32(NW + NQ)
-                        ok_w = (s_w >= fx.Int32(g) + fx.Int32(NQ)) & (
-                            ((a_w <= n_reg) & (a_w <= g_end))
-                            | (last & (n_items <= g_end))
+                        ok_w = (
+                            (s_w >= fx.Int32(g) + fx.Int32(NQ))
+                            & (a_w <= n_reg)
+                            & (a_w <= g_end)
                         )
                         go = go & (
                             is_word.select(
@@ -379,35 +356,9 @@ class Return(Part):
                                 + one_mark
                                 + ((call & fx.Int32(3)) << fx.Int32(30)),
                             )
-                    # from 0: the repeats, then the completion packets
-                    r_i = i - n_reg - pn
-                    is_rep = last & (r_i >= fx.Int32(0)) & (r_i < n_rep)
-                    cell = r_i - n_rep
-                    is_end = (cell >= fx.Int32(0)) & last
                     lo = (j < full).select(sent + j * kp, hi - kp)
-                    # a repeat of queue q_r's last packet k_r
-                    two_r = used_q > fx.Int32(1)
-                    q_r = two_r.select(r_i & fx.Int32(1), fx.Int32(0))
-                    k_r = n_pkt - fx.Int32(1)
-                    k_r = k_r - (two_r & (q_r != (k_r & fx.Int32(1)))).select(
-                        fx.Int32(1), fx.Int32(0)
-                    )
-                    lo_r = (k_r < n0 + full).select(k_r * kp, hi - kp)
-                    lo = is_rep.select(lo_r, lo)
-                    c0 = is_end.select(cell, fx.Int32(0)) * fx.Int32(cf.npes)
-                    dst = is_end.select(
-                        fx.Int64(lay.off_end)
-                        + fx.Int64(c0 + fx.Int32(cf.rank + 1)) * fx.Int64(CELL)
-                        - pkt_b,
-                        r_dst + fx.Int64(lo) * fx.Int64(lay.row_bytes),
-                    )
-                    src = is_end.select(
-                        end_src
-                        + fx.Int64(c0) * fx.Int64(CELL)
-                        + fx.Int64(CELL)
-                        - pkt_b,
-                        r_src + fx.Int64(lo) * fx.Int64(lay.row_bytes),
-                    )
+                    dst = r_dst + fx.Int64(lo) * fx.Int64(lay.row_bytes)
+                    src = r_src + fx.Int64(lo) * fx.Int64(lay.row_bytes)
                     nb = pkt_b
                     qj = n0 + j
                     if const_expr(cf.DUAL):
@@ -422,8 +373,7 @@ class Return(Part):
                         src = is_word.select(w_src, src)
                         nb = is_word.select(fx.Int64(4), pkt_b)
                         qj = is_word.select(wq, qj)
-                    qj = is_rep.select(q_r, qj)
-                    qx = is_end.select(cell, qj) % fx.Int32(NQ)
+                    qx = qj % fx.Int32(NQ)
                     for q in range_constexpr(NQ):
                         if go & (qx == fx.Int32(q)):
                             self._put(sdma, p, dst, src, nb, q)
@@ -437,6 +387,8 @@ class Return(Part):
                     pushed = pe
                 else:
                     rocdl.s_sleep(1)
+        for q in range_constexpr(cf.QUEUES):
+            put_end_signal(sdma, self.ka.win, p, lay.off_pad, q, lane)
         self._push_inv(p, pushed, n, first, inv, inv0)
 
     def _put(self, sdma, p, dst, src, nb, q):

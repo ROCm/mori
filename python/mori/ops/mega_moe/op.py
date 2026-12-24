@@ -543,8 +543,8 @@ class MegaMoeOp:
         self.mem = comm.alloc_mem(self.off_comb + lay.slot_cap * lay.row_bytes)
         self.win = comm.register_window(self.mem.ptr, self.mem.size)
         from_gpu_ptr(self.mem.ptr, (self.mem.size,), torch.uint8).zero_()
-        # a second queue helps only on the link's other engine
-        self._two_engines = self.dev_comm.sdma_num_queue >= 2 and self.dev_comm.sdma_paired_engines
+        # the return's queues a peer: a second one helps only on the link's other engine
+        self._ret_queues = 2 if self.dev_comm.sdma_num_queue >= 2 and self.dev_comm.sdma_paired_engines else 1
         i32 = dict(dtype=torch.int32, device=self.device)
         # -1: no row for this slot; the combine puts it back after reading
         self.inv = from_gpu_ptr(self.mem.ptr + lay.off_inv, (lay.slot_cap,), torch.int32)
@@ -656,6 +656,7 @@ class MegaMoeOp:
                 layout=self.layout, rank=self.rank, hidden=self.hidden, topk=self.topk, blocks=self.comb_blocks, b16=self._b16,
                 active_only=active_only, slots_once=slots_once,
                 early=self._early_combine and slots_once and not active_only, shared_out=bool(self.shared_inter),
+                queues=self._ret_queues,
             )  # fmt: skip
         return self._combines[key]
 
@@ -688,7 +689,7 @@ class MegaMoeOp:
             out_rows=align(self.tables.nvm, 256), layout=self.layout, b16=self._b16,
             row_tiles=row_tiles, chunk_tiles=_RET_CHUNK, pkt_rows=_RET_PKT[int(self._b16)],
             prog_rows=_RET_PROG if combine.storage else 0,  # the early combine alone reads the progress words
-            dual=b.both_engines and self._two_engines, merge=rule,
+            dual=b.both_engines and self._ret_queues == 2, queues=self._ret_queues, merge=rule,
             prologue_claims=self._choose.merge is not None and self._choose.merge.prologue_claims,
             places=self.state.places_at(bool(b.early[0])) if b.spread else (0, 0),
         ))  # fmt: skip

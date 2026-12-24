@@ -41,7 +41,7 @@ from flydsl.expr.typing import Vector as Vec
 from ._vendor import comm_ops
 from ._vendor.mxfp4_gemm_common import global_typed_ptr, lds_typed_ptr, lds_vec_load
 from ._vendor.waveops import _wave_inclusive_scan_i32, _wave_reduce_max_i32
-from .combine import RET_PKT_ROWS, RET_PROG_ROWS
+from .combine import RET_PROG_ROWS
 from .device import lane_value, uniform_i32
 from .dispatch import READY_MARGIN
 from .receive import (
@@ -64,7 +64,7 @@ DIRECT = -2
 TOK_MASK, K_SHIFT, K_MASK, MARK_SHIFT = 0x00FFFFFF, 24, 0xF, 28
 #: ``late_claims``: the items of this many last rounds of tickets claim their next one in the epilogue
 LATE_ROUNDS = 3
-#: the fewest packets of its queue that a progress word trails and a completion packet follows
+#: the fewest packets of its queue that a progress word trails
 PROG_LAG = 8
 #: the LDS tables of a tile's rows, globals of their own (``fused``): a row's place in ``S``, its srcmap word, its weight
 ROW_TABLES = ("E_place", "E_src", "E_wts")
@@ -87,7 +87,7 @@ class Config:
     (``combine.ReturnLayout``); ``b16``: bf16 return rows, else fp8 1x32; ``row_tiles``: (address, row tiles at most) of the
     row tiles' state (``device``); ``chunk_tiles``: m-tiles a completion counter. ``pkt_rows``: rows of a return
     packet; ``prog_rows``: rows of a run between two progress words, 0: none; ``dual``: packets alternate over both SDMA
-    engines of a peer's link.
+    engines of a peer's link; ``queues``: the return's queues a peer.
 
     ``merge``: the layout's ``MergeRule`` or None; ``prologue_claims`` (fp8 rows): a rank that defers nothing in a call claims
     its tickets in the prologue. ``places`` (``b.spread``): the addresses of the scheduler's places and, with workgroups that
@@ -95,7 +95,7 @@ class Config:
     """
 
     def __init__(self, shape: Layout, b: Build, *, rank, num_cu, max_tok, out_rows, layout, b16, row_tiles, chunk_tiles,
-                 pkt_rows, prog_rows, dual, merge, prologue_claims, places):  # fmt: skip
+                 pkt_rows, prog_rows, dual, queues, merge, prologue_claims, places):  # fmt: skip
         self.npes, self.experts, self.N, self.K, self.topk = shape
         self.rank, self.layout = rank, layout
         self.max_tok, self.recv_cap, self.out_rows = (
@@ -123,7 +123,7 @@ class Config:
         self.TAB_W = 64 * self.HALVES
         self._k_loop()
         self._epilogue()
-        self._return(pkt_rows, prog_rows, dual)
+        self._return(pkt_rows, prog_rows, dual, queues)
         self._merge(merge, prologue_claims)
         # a hot expert's row tiles go in the scheduler's order
         self.SPREAD = b.spread
@@ -167,12 +167,14 @@ class Config:
         # the quant's block-scale scratch: 256 bytes a wave and group pair, in B_lds_next_1
         assert self.B16 or 8 * 256 * (self.N_TILES_B // 2) <= self.B_LDS
 
-    def _return(self, pkt_rows, prog_rows, dual):
-        # rows of a return packet; of a run between two progress words (0: none); queues, words of a step
+    def _return(self, pkt_rows, prog_rows, dual, queues):
+        # rows of a return packet; of a run between two progress words (0: none); queues, words of a step; queues with an
+        # end signal: those any rank's kernel may use
         self.PKT_ROWS, self.PROG_ROWS, self.DUAL = pkt_rows, prog_rows, int(dual)
         self.NQ = self.NW = 1 + self.DUAL
+        self.QUEUES = queues
         self.LAG = max(PROG_LAG, -(-READY_MARGIN // (pkt_rows * self.row_bytes)))
-        assert 1 <= pkt_rows <= RET_PKT_ROWS
+        assert dual < queues
         if prog_rows:
             assert prog_rows % pkt_rows == 0 and prog_rows >= RET_PROG_ROWS
             # no word below 0

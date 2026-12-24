@@ -43,7 +43,7 @@ One 512-thread workgroup per CU; workgroup 0 is the comm workgroup.
 2. **Dispatch.** Workgroup 0 puts each destination's run with SDMA, one wave
    per destination: 16 chunks of 32 rows, so that GEMM1 starts early, then
    256-row chunks. Between the copies go 4-byte copies of the running chunk
-   count into the receiver's ready word; no signals.
+   count into the receiver's ready word, and behind each run an SDMA signal.
 3. **Layout.** Each receiver builds its expert-major tables from the counts the
    senders published: an expert's rows by source rank.
 4. **GEMM1.** A scheduler wave lists tiles as their rows land, in 8 lists, one
@@ -53,7 +53,7 @@ One 512-thread workgroup per CU; workgroup 0 is the comm workgroup.
    each waiting for its own row tile only; in some calls a part of the
    workgroups changes over earlier. Workgroup 0 puts the weighted rows back as
    soon as their tiles are stored, in packets of one size (2 BF16 or 4 FP8
-   rows). Rows past the send buffer are stored by the CUs.
+   rows), and an SDMA signal closes each run. Rows past the send buffer are stored by the CUs.
 6. **Shared expert**, if the launch has one: tiles from per-XCD ticket queues.
 7. **Combine.** After one grid barrier it sums each token's rows. In most calls
    of 512 tokens or more it does not wait for the whole return: progress words
@@ -62,13 +62,15 @@ One 512-thread workgroup per CU; workgroup 0 is the comm workgroup.
 
 Rules the code relies on:
 
-- **160 KB behind a word.** Part of an SDMA copy can land after copies posted
-  behind it on the same queue. So a ready word, a progress word or a
-  completion packet vouches only for rows with at least 160 KB of its queue's
-  copies behind them (`READY_MARGIN`). At a run's end the dispatch puts a 160
-  KB pad copy before the last word, and the return repeats the last packet. In
-  the dispatch exactly one 4-byte copy goes between two copies; nowhere do two
-  follow each other on a queue.
+- **A signal behind a run, 160 KB behind a word.** Part of an SDMA copy can land
+  after copies posted behind it on the same queue. So a run ends with a signal
+  (`remote_signal`): an atomic on the peer's `signal_slot`, which the engine
+  writes only once every packet before it has landed. Inside a run a signal
+  would stop the engine each time, so there the ready words and progress words
+  are 4-byte copies, and vouch only for rows with at least 160 KB of their
+  queue's copies behind them (`READY_MARGIN`). In the dispatch exactly one
+  4-byte copy goes between two copies; nowhere do two follow each other on a
+  queue, other than the copy that carries a signal.
 
   The margin is measured; it is not a documented guarantee of the copy engine.
   On all links of 8 GPUs, with the other engine of each link busy, a kernel read
@@ -83,6 +85,7 @@ Rules the code relies on:
   | 160 KB | 87.5 M | 0 |
   | 320 KB | 79.6 M | 0 |
   | 640 KB | 65.2 M | 0 |
+  | none, a signal in place of the word | 237 M | 0 |
 
   That was on MI355X (gfx950) with SDMA firmware 12, amdgpu 6.16.13 and ROCm
   10.1. Another GPU, firmware or driver needs the measurement again.

@@ -176,9 +176,9 @@ def compile_fused(g1, g2, combine, *, num_cu, rank, row_tiles, shared=None):
                 global_typed_ptr(fx.Int64(shared.state), T.i32)[li] = fx.Int32(0)
         vtid = fx.Int32(tid) % fx.Int32(COMB_BLOCK)
         vbid = fx.Int32(bid) * fx.Int32(512 // COMB_BLOCK) + fx.Int32(tid) // fx.Int32(COMB_BLOCK)
-        combine.phase(lds=None if combine.storage is None else lds.cb.peek(), tid=vtid, bid=vbid, win=tv("win"),
-                      arg_inv=tv("c_inv"), arg_out=tv("c_out"), arg_comb_inp=tv("c_comb_inp"), arg_fin=tv("c_fin"),
-                      i32_tokens=fx.Int32(tv("c_tokens")))
+        combine.phase(lds=None if combine.storage is None else lds.cb.peek(), tid=vtid, bid=vbid, dev_comm=tv("dev_comm"),
+                      win=tv("win"), arg_inv=tv("c_inv"), arg_out=tv("c_out"), arg_comb_inp=tv("c_comb_inp"),
+                      arg_fin=tv("c_fin"), i32_tokens=fx.Int32(tv("c_tokens")))
 
     @flyc.jit
     def launch(

@@ -32,10 +32,11 @@ The routes are counted per cell (local expert, source), in every block's LDS and
 of a cell with one atomic on ``cursor`` and places its routes there. The order inside a cell is the atomics' (not
 defined), or with ``in_order`` the order the rows land in.
 
-**The scheduler.** One wave of the comm workgroup builds the table of the call's m-tiles from the layout's counts, watches the sources' ready words, and appends the work
-items of every m-tile whose rows have landed to 8 lists, one per XCD: column tile ``n`` of expert ``e`` goes to list
-``(e * n_tiles + n) % 8``, so a slice of W1 is read by one XCD. Entries are in memory before the tail that covers them. The
-workers claim places of a list with atomics on its head and wait for its tail (``gemm1``).
+**The scheduler.** One wave of the comm workgroup builds the table of the call's m-tiles from the layout's counts, watches
+the sources' ready words and end signals, and appends the work items of every m-tile whose rows have landed to 8 lists, one
+per XCD: column tile ``n`` of expert ``e`` goes to list ``(e * n_tiles + n) % 8``, so a slice of W1 is read by one XCD.
+Entries are in memory before the tail that covers them. The workers claim places of a list with atomics on its head and wait
+for its tail (``gemm1``).
 
 ``sched`` (int32 words): two counters on lines of their own, the lists' heads and tails, the lists, then the places
 (``spread``).
@@ -59,6 +60,7 @@ from .device import (
     row_scan_i32,
     tree_barrier,
     uniform_i32,
+    uniform_i64,
 )
 from .dispatch import NEED_CHUNKS, NEED_ROWS, chunks_for_rows, landed_addr
 
@@ -579,14 +581,15 @@ def sched_words(arena) -> int:
 
 
 @comm_ops.traced
-def scheduler_phase(*, arena, rank, tile_m, n_tiles, max_tiles, workers, lane, lds, win, sched, sig_base, counted, hist,
+def scheduler_phase(*, arena, rank, sdma, tile_m, n_tiles, max_tiles, workers, lane, lds, win, sched, sig_base, counted, hist,
                     m_tiles, expert_of, tokens, short_runs, one_wg, entry_kinds, fold_rows, one_xcd, spread, merge):  # fmt: skip
     """The scheduler, as code of one wave (``lane``).
 
     ``lds``: address of ``lds_words`` words; ``win``: of this rank's window; ``sched``: of its words; ``sig_base``: the
-    sources' chunk totals before this call. It starts where the layout has counted the routes in ``hist``: ``counted`` =
-    (address, value) of that rendezvous' counter; with ``one_wg`` (the one-workgroup layout) at the layout's first step, from
-    its tables (``m_tiles()``, ``expert_of(m)``).
+    sources' chunk totals before this call, then the call's number; ``sdma``: the dispatch's, whose signal slots count the
+    runs that are in. It starts where the layout has counted the routes in ``hist``: ``counted`` = (address, value) of that
+    rendezvous' counter; with ``one_wg`` (the one-workgroup layout) at the layout's first step, from its tables
+    (``m_tiles()``, ``expert_of(m)``).
 
     ``short_runs``: a source's run has no order: an m-tile waits for all of its chunks, else for those that hold its
     expert's rows (``need``). ``entry_kinds``: (short, mid) rows: entries hold the m-tile's expert and kind. ``fold_rows``: an
@@ -831,9 +834,12 @@ def scheduler_phase(*, arena, rank, tile_m, n_tiles, max_tiles, workers, lane, l
         total, any_hot = build_table()
     # by source: its chunk total before this call, and its run's chunks where an m-tile waits for all of them
     before, run_chunks = [None] * npes, [None] * npes
+    # by source: the count of its end signals
+    ends, call = [None] * npes, sig_base[fx.Int32(npes)]
     for s in range_constexpr(npes):
         if const_expr(s != rank):
             before[s] = sig_base[fx.Int32(s)]
+            ends[s] = uniform_i64(sdma.signal_slot(fx.Int32(s), 0))
             if const_expr(short_runs):
                 at = win + fx.Int64(arena.off_nchunks) + fx.Int64(s * 4)
                 run_chunks[s] = load(at)
@@ -909,11 +915,14 @@ def scheduler_phase(*, arena, rank, tile_m, n_tiles, max_tiles, workers, lane, l
     slices = (total + fx.Int32(_LANES - 1)) // fx.Int32(_LANES)
     queued = fx.Int32(0)
     while queued < total:
-        # this call's chunks of each source that have landed
+        # this call's chunks of each source that have landed; behind its end signal: every one
         landed = [None] * npes
         for s in range_constexpr(npes):
             if const_expr(s != rank):
-                landed[s] = load(landed_addr(win, s, arena)) - before[s]
+                n = load(landed_addr(win, s, arena)) - before[s]
+                n = (n > fx.Int32(0)).select(n, fx.Int32(0))
+                ended = (load(ends[s]) - call) >= fx.Int32(0)
+                landed[s] = ended.select(fx.Int32(1 << 30), n)
         pos, limit = queued, total
         if const_expr(spread):
             if any_hot != fx.Int32(0):

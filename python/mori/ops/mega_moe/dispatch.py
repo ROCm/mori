@@ -29,7 +29,7 @@ with ``e``'s group, and GEMM1 can start on the first experts while later chunks 
 
 :func:`prepare_phase` is the sender: it places the tokens, stages the routes on their destinations, quantises the rows and
 puts each run's first chunks; the comm workgroup puts the rest (:func:`post_rest_chunks`). A ready word, a 4-byte copy into
-``landed[source]``, says how many chunks have landed.
+``landed[source]``, says how many chunks have landed; an SDMA signal behind the run says that all have.
 """
 
 from dataclasses import dataclass
@@ -55,6 +55,7 @@ from .device import (
     align,
     bar_groups,
     lane_value,
+    put_end_signal,
     row_scan_i32,
     tree_barrier,
     uniform_i64,
@@ -62,8 +63,8 @@ from .device import (
 
 #: values an e8m0 scale covers; f32(1 / 448), fp8's largest value inverted
 GROUP, _INV_FP8_MAX = 32, 0x3B124925
-#: a ready word vouches only for bytes with at least this many bytes of its queue's copies behind them: part of a copy can
-#: land after copies posted behind it (measured, not specified: README.md, "160 KB behind a word")
+#: a word put by a copy vouches only for bytes with at least this many bytes of its queue's copies behind them: part of a
+#: copy can land after copies posted behind it (measured, not specified: README.md, "160 KB behind a word")
 READY_MARGIN = 160 << 10
 #: a ``need`` word: chunks in the low bits, from NEED_ROWS on the run's rows through the expert's group (``in_order``; else 0)
 NEED_ROWS = 10
@@ -191,12 +192,12 @@ class Arena:
 
     @property
     def off_pad(self):
-        """``pad``: every source's copy behind its run, before its last ready word; never read."""
+        """``pad``: a line for the copy that carries an end signal; never read."""
         return self.off_vbase + align(self.npes * 4, 128)
 
     @property
     def total_bytes(self):
-        return self.off_pad + READY_MARGIN
+        return self.off_pad + 128
 
     @property
     def margin_rows(self):
@@ -253,25 +254,24 @@ def landed_addr(win, s, arena):
 
 @comm_ops.traced
 def put_chunks(sdma, win, peer, c0, c1, n, lane, *, rank, arena, ring=True):
-    """One wave: copies chunks ``[c0, c1)`` of my run for ``peer`` (``n`` rows in all) and the ready words due among them.
-    ``ring`` False: writes the packets only, ``commit`` rings the doorbell.
+    """One wave: copies chunks ``[c0, c1)`` of my run for ``peer`` (``n`` rows in all) and the ready words due among them; with
+    the run's last chunk also its end signal, one a call, even for an empty run. ``ring`` False: writes the packets only,
+    ``commit`` rings the doorbell.
 
     Chunk ``k``'s ready word (4 bytes of ``vals`` into the peer's ``landed[rank]``) goes behind the first ``margin_rows`` rows
     past the chunk: the chunk with that row is put as two copies, the word between them. At most ``margin_cuts`` words go
-    inside a chunk; the words due past the run's end give way to the last one, behind a copy of ``READY_MARGIN`` bytes into
-    the peer's ``pad`` (a running total: it covers every chunk). Between two copies there is exactly one 4-byte copy, and none
-    follows another: a chunk that ends in a copy is followed by the latest word again (``vbase`` before the first one), so
-    every doorbell ends with one too.
+    inside a chunk; the end signal stands for the words due past the run's end. Between two copies there is exactly one
+    4-byte copy, and none follows another: a chunk that ends in a copy is followed by the latest word again (``vbase`` before
+    the first one), so every doorbell ends with one too.
 
-    A chunk takes ``L`` lanes (piece, word, piece, .., the closing word), ``G`` chunks a group of one queue; the pad and the
-    last word come behind the run's last chunk.
+    A chunk takes ``L`` lanes (piece, word, piece, .., the closing word), ``G`` chunks a group of one queue.
     """
     import mori.cco.device.flydsl as cco
 
     rb, cap = arena.row_bytes, arena.cap
     H, KC = arena.margin_rows, arena.margin_cuts
     L = 2 * KC + 2
-    G = (64 - 2) // L
+    G = 64 // L
     n_ch = chunks_for_rows(n, arena)
 
     def word_at(k):
@@ -326,31 +326,16 @@ def put_chunks(sdma, win, peer, c0, c1, n, lane, *, rank, arena, ring=True):
         w_src = is_dup.select(d_src, w_src)
         is_word = (sl % fx.Int32(2)) == fx.Int32(1)
         act = act & (is_dup.select(b < hi, is_word | (p_hi > p_lo)))
-        t = lane - fx.Int32(G * L)
-        tail = (g_end == n_ch) & (lane >= fx.Int32(G * L))
-        is_pad = tail & (t == fx.Int32(0))
-        _, wst = word_at(n_ch - fx.Int32(1))
-        t_word = tail & (t == fx.Int32(1))
-        word = (act & is_word) | t_word
+        word = act & is_word
         dst = word.select(
             fx.Int64(arena.off_landed + rank * 4),
-            is_pad.select(
-                fx.Int64(arena.off_pad),
-                fx.Int64(arena.off_r + rank * cap * rb) + fx.Int64(p_lo) * fx.Int64(rb),
-            ),
+            fx.Int64(arena.off_r + rank * cap * rb) + fx.Int64(p_lo) * fx.Int64(rb),
         )
         src = word.select(
-            t_word.select(wst, w_src),
-            is_pad.select(
-                fx.Int64(0),
-                (fx.Int64(peer) * fx.Int64(cap) + fx.Int64(p_lo)) * fx.Int64(rb),
-            ),
+            w_src, (fx.Int64(peer) * fx.Int64(cap) + fx.Int64(p_lo)) * fx.Int64(rb)
         )
-        nby = word.select(
-            fx.Int64(4),
-            is_pad.select(fx.Int64(READY_MARGIN), fx.Int64(p_hi - p_lo) * fx.Int64(rb)),
-        )
-        if act | t_word | is_pad:
+        nby = word.select(fx.Int64(4), fx.Int64(p_hi - p_lo) * fx.Int64(rb))
+        if act:
             sdma.put(
                 peer,
                 win,
@@ -365,6 +350,8 @@ def put_chunks(sdma, win, peer, c0, c1, n, lane, *, rank, arena, ring=True):
                 same_queue=True,
                 aggregate=not ring,
             )
+    if (c1 == n_ch) & ((c0 < c1) | (n_ch + c0 == fx.Int32(0))):
+        put_end_signal(sdma, win, peer, arena.off_pad, 0, lane, ring=ring)
 
 
 @comm_ops.traced
@@ -553,13 +540,17 @@ def prepare_phase(*, arena, rank, workers, short_runs, merge_rows, in_order, tid
     def store(addr, v):
         comm_ops.store_i32_global_system_monotonic(addr, v)
 
-    # block 0 arms the call's counters: ``sig_base`` = the chunk totals so far, the flags' targets, the scheduler's words
+    # block 0 arms the call's counters: ``sig_base`` = the chunk totals so far, then the call's number; the flags' targets; the
+    # scheduler's words
     if bid == fx.Int32(0):
         expected = ptr_buf_tensor(at.expected, fx.Int32)
         if tid < fx.Int32(npes):
             store(word(at.sig_base, tid), fx.Int32(expected[tid]))
             i = fx.Int32(npes) + tid
             store(word(at.expected, i), fx.Int32(expected[i]) + fx.Int32(epr))
+        if tid == fx.Int32(npes):
+            calls = word(at.sig_base, tid)
+            store(calls, fx.Int32(comm_ops.load_i32_global_system(calls)) + fx.Int32(1))
         for i in range_constexpr(len(at.zero)):
             first, n = at.zero[i]
             if tid < fx.Int32(n):
@@ -1001,10 +992,9 @@ def prepare_phase(*, arena, rank, workers, short_runs, merge_rows, in_order, tid
                 & (wave != fx.Int32(rank))
                 & (lane == fx.Int32(0))
             ):
-                if cnt[wave] > fx.Int32(0):
-                    cco.DevComm(at.dev_comm).sdma().commit(
-                        wave, 0, coop=cco.CoopScope.THREAD
-                    )
+                cco.DevComm(at.dev_comm).sdma().commit(
+                    wave, 0, coop=cco.CoopScope.THREAD
+                )
         # every block is done with them
         for g in range(tid, fx.Int32(experts), fx.Int32(THREADS)):
             hist[g] = fx.Int32(0)

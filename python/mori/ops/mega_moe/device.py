@@ -191,6 +191,29 @@ def lane_ids():
     return tid, tid % fx.Int32(64), wave, wave // fx.Int32(4), wave % fx.Int32(4)
 
 
+@comm_ops.traced
+def put_end_signal(sdma, win, peer, pad, q, lane, *, ring=True):
+    """Lane 0: an ATOMIC behind every packet on queue ``q`` to ``peer``; once they have all landed it adds 1 to the peer's
+    ``signal_slot(my rank, q)``. It rides on a 4-byte copy into the window's ``pad``, which nobody reads. ``ring`` False:
+    ``commit`` rings the doorbell."""
+    import mori.cco.device.flydsl as cco
+
+    if lane == fx.Int32(0):
+        sdma.put(
+            peer,
+            win,
+            fx.Int64(pad),
+            win,
+            fx.Int64(pad),
+            fx.Int64(4),
+            q,
+            coop=cco.CoopScope.THREAD,
+            local_signal=False,
+            remote_signal=True,
+            aggregate=not ring,
+        )
+
+
 def memrealtime():
     """The 100 MHz clock. (Inline asm: two reads of the intrinsic are merged.)"""
     return fx.Int64(

@@ -29,7 +29,7 @@ Within a rank's run rows are in expert order, so a prefix of every run is finish
 the run leaves in packets while GEMM2 computes (``gemm2.Return``). One cco window holds all of it, at the same offsets on
 every rank (:class:`ReturnLayout`)::
 
-    [ S | R | inv | flags | done | counter | end cells | prog | word sources ]
+    [ S | R | inv | flags | done | counter | pad | prog | word sources ]
 
 - **Landing rows.** A row's landing row counts from the start of ``S``: ``S`` is ``[0, send_rows)``, ``R``, the peers'
   rows, ``[send_rows, send_rows + recv_rows)``. A rank's own run never travels: it is read from ``S``. ``R`` holds what one
@@ -44,9 +44,11 @@ every rank (:class:`ReturnLayout`)::
 - **Progress words.** Behind every so many rows of a run its sender puts the landing row reached, short of each queue's last
   lag packets, into ``prog[q * npes + sender]`` for each queue ``q`` it uses, the call number's low two bits on top. A
   sender on one queue marks its words ``PROG_ONE``; otherwise a row has landed when its landing row is below both words.
-- **Completion packets.** A queue's last packet has a row packet's size and ends with the call number. It follows lag
-  repeats of the queue's last row packet, so once it is in, every row of that queue has landed: part of a copy can land
-  after copies posted behind it, and the lag keeps ``dispatch.READY_MARGIN`` bytes between them.
+  The lag keeps ``dispatch.READY_MARGIN`` bytes behind the rows a word covers: part of a copy can land after copies posted
+  behind it.
+- **End signals.** Behind a run's rows its sender posts an SDMA signal on each queue: an atomic that adds 1 to
+  ``signal_slot(sender, q)`` of the return's device communicator, one a call, once every packet before it has landed. So
+  when every queue's slot has reached the call number, every row of the run is in.
 """
 
 from dataclasses import dataclass
@@ -74,9 +76,8 @@ from .device import (
     uniform_i64,
 )
 
-#: the return's queues a peer (0 the link's even SDMA engine, 1 its odd one) and the most rows a return packet holds
+#: the return's queues a peer at most: 0 the link's even SDMA engine, 1 its odd one
 RET_QUEUES = 2
-RET_PKT_ROWS = 4
 #: the fewest rows of a run between two progress words (the word source cells are sized for it)
 RET_PROG_ROWS = 32
 #: a progress word of a sender on one queue: that word alone bounds its rows
@@ -128,25 +129,15 @@ class ReturnLayout:
         return self.off_done + align(self.npes * 4, _LINE)
 
     @property
-    def off_end(self):
-        """The completion packets: a landing cell per (queue, source), then my copy per (queue, peer). The call number is
-        a cell's last dword, so a packet of any size up to ``RET_PKT_ROWS`` rows ends on it.
-        """
+    def off_pad(self):
+        """A line for the copies that carry the end signals; never read."""
         return self.off_counter + _LINE
-
-    @property
-    def end_cell(self):
-        return align(RET_PKT_ROWS * self.row_bytes, _LINE)
-
-    def end_word(self):
-        """(offset, stride) of the call numbers, by ``queue * npes + source``."""
-        return self.off_end + self.end_cell - 4, self.end_cell
 
     @property
     def off_prog(self):
         """``prog[q * npes + src]``: the landing row up to which ``src``'s run has landed, as of the last progress
         word on queue ``q``; 0 until the call's first word."""
-        return self.off_end + 2 * RET_QUEUES * self.npes * self.end_cell
+        return self.off_pad + _LINE
 
     @property
     def off_wsrc(self):
@@ -311,12 +302,12 @@ def call_number(w, rank, layout: ReturnLayout):
 
 
 def build_combine(*, layout: ReturnLayout, rank: int, hidden: int, topk: int, blocks: int, b16: bool,
-                  active_only: bool, slots_once: bool, early: bool, shared_out: bool):  # fmt: skip
+                  active_only: bool, slots_once: bool, early: bool, shared_out: bool, queues: int):  # fmt: skip
     """The combine as a phase of the big-path kernel (``fused``: ``blocks`` blocks of 256 threads, two a workgroup, after
     every workgroup's GEMM2 rows are in ``S``). Returns ``phase``, traced code to call with the kernel's
     arguments, a peeked ``storage`` as ``lds`` and the block as ``tid`` / ``bid``, and ``storage`` (its LDS struct, or None).
 
-    A. wait for every peer's flag and completion packets of this call, one acquire a workgroup;
+    A. wait for every peer's flag and end signals of this call (``queues`` a peer), one acquire a workgroup;
     B. ``out[t] = sum_k row[inv[t * topk + k]]`` in f32 in slot order, rounded once to bf16, one token a block in turn;
     C. the last block to finish advances ``counter`` and publishes ``done`` to every peer.
 
@@ -331,10 +322,10 @@ def build_combine(*, layout: ReturnLayout, rank: int, hidden: int, topk: int, bl
     count; the counters go back to zero, because the number of active blocks varies by call.
 
     ``early`` (``slots_once``, topk >= 4, uncached windows): before A, each wave sums the block's tokens whose rows have all
-    landed, as they land, by the senders' progress words, until every completion packet is in; A (the flags only) and B then
+    landed, as they land, by the senders' progress words, until every end signal is in; A (the flags only) and B then
     run only in a workgroup with a token left (rows in ``comb_inp``, ``-1`` ids, inv entries not in yet).
 
-    Block 0 zeroes the progress words once every completion packet is in."""
+    Block 0 zeroes the progress words once every end signal is in."""
     import mori.cco.device.flydsl as cco
 
     npes = layout.npes
@@ -342,9 +333,8 @@ def build_combine(*, layout: ReturnLayout, rank: int, hidden: int, topk: int, bl
         2 * hidden if b16 else hidden + hidden // 32
     )
     assert not early or (slots_once and not active_only and 2 * WAVE // topk <= 32)
-    end0, end_stride = layout.end_word()
-    # the progress cells, one per (queue, source); bit 31 of a cell: its queue's completion packet is in
-    cells = RET_QUEUES * npes
+    # the progress cells, one per (queue, source); bit 31 of a cell: its queue's end signal is in
+    cells = queues * npes
     all_landed = -(1 << 31) | INV_ROW_MASK
     # LDS words: the cells, the poll time, a vote a wave
     polled_at, votes = cells, cells + 1
@@ -357,7 +347,17 @@ def build_combine(*, layout: ReturnLayout, rank: int, hidden: int, topk: int, bl
 
     @comm_ops.traced
     def phase(
-        *, lds, tid, bid, win, arg_inv, arg_out, arg_comb_inp, arg_fin, i32_tokens
+        *,
+        lds,
+        tid,
+        bid,
+        dev_comm,
+        win,
+        arg_inv,
+        arg_out,
+        arg_comb_inp,
+        arg_fin,
+        i32_tokens,
     ):
         tid, bid, tokens = fx.Int32(tid), fx.Int32(bid), fx.Int32(i32_tokens)
         lane, wave = tid % fx.Int32(WAVE), tid // fx.Int32(WAVE)
@@ -365,7 +365,7 @@ def build_combine(*, layout: ReturnLayout, rank: int, hidden: int, topk: int, bl
         call = call_number(w, rank, layout)
         # this rank's window
         mine = fx.Int64(w.lsa_ptr(rank, 0))
-        ends, progress = mine + fx.Int64(end0), mine + fx.Int64(layout.off_prog)
+        progress = mine + fx.Int64(layout.off_prog)
         rows = _Rows(mine, arg_out, arg_comb_inp, hidden=hidden, topk=topk, row_bytes=layout.row_bytes, b16=b16,
                      shared_out=shared_out, loads_first=slots_once and not active_only)  # fmt: skip
         # blocks [0, n_active) own a token (tokens are strided over the blocks)
@@ -380,8 +380,12 @@ def build_combine(*, layout: ReturnLayout, rank: int, hidden: int, topk: int, bl
             """``cond``, in the blocks that wait and count."""
             return cond & (bid < n_active) if active_only else cond
 
+        def end_signal(source, q):
+            """Address of the count of ``source``'s end signals on queue ``q``."""
+            return fx.Int64(cco.DevComm(dev_comm).sdma().signal_slot(source, q))
+
         def zero_progress():
-            """Block 0, once every completion packet, so every progress word, is in: for the next call."""
+            """Block 0, once every end signal, so every progress word, is in: for the next call."""
             if (bid == fx.Int32(0)) & (tid < fx.Int32(cells)):
                 comm_ops.store_i32_global_system_monotonic(
                     progress + fx.Int64(tid) * fx.Int64(4), fx.Int32(0)
@@ -420,7 +424,8 @@ def build_combine(*, layout: ReturnLayout, rank: int, hidden: int, topk: int, bl
             box = lds_typed_ptr(fx.Int32(fx.ptrtoint(lds.words.ptr)), T.i32)
             is_cell = lane < fx.Int32(cells)
             word_at = progress + fx.Int64(lane) * fx.Int64(4)
-            end_at = ends + fx.Int64(lane) * fx.Int64(end_stride)
+            cell = is_cell.select(lane, fx.Int32(0))
+            end_at = end_signal(cell % fx.Int32(npes), cell // fx.Int32(npes))
 
             def clock():
                 return fx.Int32(memrealtime() & fx.Int64(0xFFFFFFFF))
@@ -472,7 +477,7 @@ def build_combine(*, layout: ReturnLayout, rank: int, hidden: int, topk: int, bl
                 reached = c & fx.Int32(INV_ROW_MASK)
                 both = (c & fx.Int32(PROG_ONE)) == fx.Int32(0)
                 still_open = c >= fx.Int32(0)
-                for q in range_constexpr(1, RET_QUEUES):
+                for q in range_constexpr(1, queues):
                     at = (lane + fx.Int32(q * npes)) * fx.Int32(4)
                     c_q = fx.Int32(rocdl.ds_bpermute(T.i32, at, c))
                     row = c_q & fx.Int32(INV_ROW_MASK)
@@ -529,17 +534,14 @@ def build_combine(*, layout: ReturnLayout, rank: int, hidden: int, topk: int, bl
             """A and B. ``early``: but for the block's tokens ``summed``."""
             if active(tid < fx.Int32(npes)):
                 if tid != fx.Int32(rank):
-                    # the flag follows every inv entry; the completion packets cover the rows
+                    # the flag follows every inv entry; the end signals cover the rows
                     flags = mine + fx.Int64(layout.off_flags)
                     comm_ops.spin_until_ge_i32_system(
                         flags + fx.Int64(tid) * fx.Int64(4), call
                     )
                     if const_expr(not early):
-                        for q in range_constexpr(RET_QUEUES):
-                            at = fx.Int64(tid + fx.Int32(q * npes)) * fx.Int64(
-                                end_stride
-                            )
-                            comm_ops.spin_until_ge_i32_system(ends + at, call)
+                        for q in range_constexpr(queues):
+                            comm_ops.spin_until_ge_i32_system(end_signal(tid, q), call)
             fx.barrier()
             if const_expr(not early):
                 zero_progress()

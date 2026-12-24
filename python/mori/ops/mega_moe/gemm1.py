@@ -213,7 +213,7 @@ def build(arena: Arena, b: Build, *, rank, inter, num_cu, act: GatedAct, row_til
             # the wave that serves no peer is the scheduler
             if (tid >= fx.Int32(64 * rank)) & (tid < fx.Int32(64 * rank + 64)):
                 scheduler_phase(
-                    arena=arena, rank=rank, tile_m=tile_m, n_tiles=n_tiles, max_tiles=max_tiles, workers=workers,
+                    arena=arena, rank=rank, sdma=sdma, tile_m=tile_m, n_tiles=n_tiles, max_tiles=max_tiles, workers=workers,
                     lane=tid - fx.Int32(64 * rank), lds=pool_addr, win=fx.Int64(arg_win), sched=fx.Int64(arg_sched),
                     sig_base=ptr_buf_tensor(arg_sig_base, fx.Int32), hist=fx.Int64(arg_hist),
                     counted=(fx.Int64(arg_lbar) + fx.Int64(counted_at), counted + fx.Int64(bar_groups(workers))),
@@ -688,8 +688,8 @@ class State:
         # blocks that have staged their routes; workers that have quantised their rows
         self.done = words((bar_groups(workers) + 1) * BAR_STRIDE)
         self.qdone = words(BAR_STRIDE)
-        # chunk totals of every source and its flag's target; the chunk totals before the call
-        self.expected, self.sig_base = words(2 * npes), words(npes)
+        # chunk totals of every source and its flag's target; the chunk totals before the call, the calls so far
+        self.expected, self.sig_base = words(2 * npes), words(npes + 1)
         # the layout: the cells' counts, then what GEMM2 reads (``return_table_words``)
         n, self.deferred_at, self.link_at = return_table_words(
             epr, npes, arena.cap, MERGE_ROWS
