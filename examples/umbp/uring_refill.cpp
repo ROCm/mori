@@ -1,3 +1,24 @@
+// Copyright © Advanced Micro Devices, Inc. All rights reserved.
+//
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 // SPDX-License-Identifier: MIT
 // One HIP host node on a serial stream. All pointers live until graph teardown.
 #include <liburing.h>
@@ -57,8 +78,9 @@ struct Context {
 
   bool run() {
     const int reads = meta[0], writes = meta[1], first = meta[3];
-    if (meta[2] || reads < 0 || reads > limit || writes < 0 || writes > limit ||
-        first < 0 || first % span || first / span >= layers) return false;
+    if (meta[2] || reads < 0 || reads > limit || writes < 0 || writes > limit || first < 0 ||
+        first % span || first / span >= layers)
+      return false;
     const int* r = meta + 4;
     const int* w = r + limit;
     for (int i = 0; i < reads; ++i)
@@ -71,10 +93,11 @@ struct Context {
 };
 }  // namespace
 
-extern "C" void* mori_uring_create(int fd, int span, int layers, int limit,
-                                   int* meta, char* data, int* status) {
-  if (fd < 0 || span < 1 || layers < 1 || limit < 1 || !meta || !data ||
-      !status || reinterpret_cast<uintptr_t>(data) % kBlock) return nullptr;
+extern "C" void* mori_uring_create(int fd, int span, int layers, int limit, int* meta, char* data,
+                                   int* status) {
+  if (fd < 0 || span < 1 || layers < 1 || limit < 1 || !meta || !data || !status ||
+      reinterpret_cast<uintptr_t>(data) % kBlock)
+    return nullptr;
   auto* ctx = new (std::nothrow) Context{{}, fd, span, layers, limit, meta, data, status};
   if (!ctx || io_uring_queue_init(kDepth, &ctx->ring, 0) < 0) {
     delete ctx;
