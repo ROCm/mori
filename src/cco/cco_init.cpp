@@ -975,7 +975,7 @@ static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
     *outPtr = nullptr;
     return 0;
   }
-  application::ResetHipErrorOnFailure hipErrorReset;
+  application::ResetHipErrorOnExit hipErrorReset;
 
   hipMemAllocationProp allocProp = {};
   allocProp.type = allocType;
@@ -1146,7 +1146,6 @@ static int ccoMemAllocWithType(ccoComm* comm, size_t size, void** outPtr,
 
   *outPtr = localVa;
   MORI_SHMEM_TRACE("ccoMemAlloc: done, localPtr={}", localVa);
-  hipErrorReset.ok = true;
   return 0;
 }
 
@@ -2176,7 +2175,7 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
     MORI_SHMEM_WARN("ccoDevCommCreate: reqs->version={} > runtime CCO_API_VERSION={}",
                     reqs->version, CCO_API_VERSION);
   }
-  application::ResetHipErrorOnFailure hipErrorReset;
+  application::ResetHipErrorOnExit hipErrorReset;
 
   // Comm SDMA queues first: the resource window below holds their signal pool.
   ccoSdmaSetupCommQueues(comm, reqs->sdmaQueueCount);
@@ -2607,7 +2606,6 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
     }
   }
 
-  hipErrorReset.ok = true;
   return 0;
 }
 

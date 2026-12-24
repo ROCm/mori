@@ -77,12 +77,13 @@ namespace application {
     }                                                                      \
   } while (0)
 
-// Resets HIP's last error on scope exit unless ok is set, so a call that fails does not
-// leave its HIP error for the caller's next launch to report.
-struct ResetHipErrorOnFailure {
-  bool ok = false;
-  ~ResetHipErrorOnFailure() {
-    if (!ok) (void)hipGetLastError();
+// Resets HIP's last error on scope exit unless the caller had one pending on entry, so a
+// failed HIP call inside (a retried one included) is not left for the caller's next launch
+// to report, and an error the caller had stays the caller's.
+struct ResetHipErrorOnExit {
+  bool callerError = hipPeekAtLastError() != hipSuccess;
+  ~ResetHipErrorOnExit() {
+    if (!callerError) (void)hipGetLastError();
   }
 };
 

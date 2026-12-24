@@ -195,3 +195,28 @@ def test_failed_alloc_mem_leaves_no_hip_error():
             assert (x + 1).sum().item() == 2 * x.numel()
         finally:
             hip.hipGetLastError()  # a failure here must not fail the tests after it
+
+
+def test_failed_alloc_mem_keeps_the_callers_hip_error():
+    """An error the caller had pending is still pending after a failed alloc_mem."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 1:
+        pytest.skip("requires a GPU")
+
+    from mori.cco import Communicator
+    from mori.jit.hip_driver import _get_hip_lib
+
+    torch.cuda.set_device(0)
+    hip = _get_hip_lib()
+    uid = Communicator.get_unique_id()
+    with Communicator.init(1, 0, uid, per_rank_vmm=1 << 32) as comm:
+        hip.hipGetLastError()
+        try:
+            caller_error = hip.hipSetDevice(1 << 20)
+            assert caller_error != 0
+            # Larger than the 4 GiB slot: refused before any HIP call.
+            with pytest.raises(RuntimeError, match="ccoMemAlloc failed"):
+                comm.alloc_mem(2 << 32)
+            assert hip.hipPeekAtLastError() == caller_error
+        finally:
+            hip.hipGetLastError()
