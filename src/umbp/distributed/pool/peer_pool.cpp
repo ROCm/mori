@@ -50,6 +50,15 @@ std::chrono::milliseconds EvictDemotionRetryBudget() {
 // Pause before a lone retry, so waiting out pressure does not spin the worker.
 constexpr std::chrono::milliseconds kEvictRetryIdlePause{20};
 
+// How long an owner push keeps asking for keys every one of which a medium
+// reports busy: the deadline of the other busy retries.  Read per use, on a
+// path taken only under pressure.
+std::chrono::milliseconds PushBusyRetryBudget() {
+  return std::min(GetEnvMilliseconds("UMBP_RESOLVE_BUSY_TIMEOUT_MS",
+                                     std::chrono::milliseconds(30000), /*min_allowed=*/1),
+                  std::chrono::milliseconds(300000));
+}
+
 // A lookup lease past this would only keep keys from eviction for nothing (and
 // overflow the deadline arithmetic for absurd values).
 constexpr std::chrono::milliseconds kMaxLookupLeaseTtl{std::chrono::minutes(10)};
@@ -1058,72 +1067,124 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
   for (size_t i = 0; i < keys.size(); ++i) {
     for (const auto& range : ranges[i]) taken[i].ranged_bytes += range.size;
   }
-  // A local resolve: every hit carries a hold that keeps its pages where they
-  // are until this function drops it, which is after the copies finish.
-  auto resolved = BatchResolve(keys, /*include_descs=*/false, /*allow_file_refs=*/false,
-                               ResolveReader::kLocal, &taken);
-  {
-    std::lock_guard<std::mutex> gate(fabric_direct_gate_);
-  }  // behind a waiting abort
-  std::shared_lock<std::shared_mutex> direct_lock(fabric_direct_mutex_);
-  std::vector<TransferItem> items;
-  std::vector<char> failed(keys.size(), 1);
-  std::vector<uint64_t> bytes(keys.size(), 0);
-  for (size_t i = 0; i < keys.size() && i < resolved.size(); ++i) {
-    const auto& entry = resolved[i];
-    const auto& found = entry.resolved;
-    auto* backend = backends_->Get(entry.backend_id);
-    if (!found.found || backend == nullptr || found.pages.empty() || found.page_size == 0 ||
-        found.file_ref.IsFile() || ranges[i].empty())
-      continue;
-    // A staged medium may publish only a window of the object.
-    const uint64_t window_begin = found.covered_size == 0 ? 0 : found.covered_offset;
-    const uint64_t window_bytes = found.covered_size == 0 ? found.size : found.covered_size;
-    const size_t first_item = items.size();
-    bool ok = true;
-    for (const auto& range : ranges[i]) {
-      if (range.size == 0 || range.object_offset < window_begin ||
-          range.object_offset - window_begin > window_bytes ||
-          range.size > window_bytes - (range.object_offset - window_begin) ||
-          range.remote_offset > range.remote.size ||
-          range.size > range.remote.size - range.remote_offset) {
-        ok = false;
+  // A medium that stages its reads (SSD) hands a local reader what fits its
+  // arena and answers kBusy for the rest of the batch, to be asked for again
+  // once the staged part is copied and given back.  So the batch is pushed in
+  // rounds: `at` holds the keys of this round, by their index in `keys`.
+  std::vector<size_t> at(keys.size());
+  std::iota(at.begin(), at.end(), size_t{0});
+  std::vector<std::string> round_keys;  // rounds after the first
+  std::vector<ObjectExtent> round_taken;
+  std::optional<std::chrono::steady_clock::time_point> deadline;
+  std::chrono::milliseconds backoff{1};
+  while (!at.empty()) {
+    const bool whole = at.size() == keys.size();  // `at` keeps the order of `keys`
+    std::vector<size_t> busy;
+    {
+      // A local resolve: every hit carries a hold that keeps its pages where
+      // they are until this round drops it, which is after the copies finish.
+      auto resolved =
+          BatchResolve(whole ? keys : round_keys, /*include_descs=*/false,
+                       /*allow_file_refs=*/false, ResolveReader::kLocal,
+                       whole ? &taken : &round_taken);
+      {
+        std::lock_guard<std::mutex> gate(fabric_direct_gate_);
+      }  // behind a waiting abort
+      std::shared_lock<std::shared_mutex> direct_lock(fabric_direct_mutex_);
+      std::vector<TransferItem> items;
+      std::vector<char> failed(at.size(), 1);
+      std::vector<uint64_t> bytes(at.size(), 0);
+      for (size_t j = 0; j < at.size() && j < resolved.size(); ++j) {
+        const size_t i = at[j];
+        const auto& entry = resolved[j];
+        const auto& found = entry.resolved;
+        if (EffectiveResolveOutcome(found) == ResolveOutcome::kBusy) {
+          busy.push_back(i);
+          continue;
+        }
+        auto* backend = backends_->Get(entry.backend_id);
+        if (!found.found || backend == nullptr || found.pages.empty() || found.page_size == 0 ||
+            found.file_ref.IsFile() || ranges[i].empty())
+          continue;
+        // A staged medium may publish only a window of the object.
+        const uint64_t window_begin = found.covered_size == 0 ? 0 : found.covered_offset;
+        const uint64_t window_bytes = found.covered_size == 0 ? found.size : found.covered_size;
+        const size_t first_item = items.size();
+        bool ok = true;
+        for (const auto& range : ranges[i]) {
+          if (range.size == 0 || range.object_offset < window_begin ||
+              range.object_offset - window_begin > window_bytes ||
+              range.size > window_bytes - (range.object_offset - window_begin) ||
+              range.remote_offset > range.remote.size ||
+              range.size > range.remote.size - range.remote_offset) {
+            ok = false;
+            break;
+          }
+          ok = ForEachRangePageFragment(
+              found.pages, found.page_size, window_bytes, range.object_offset - window_begin,
+              range.size, [&](size_t page, uint64_t tier_offset, size_t fragment, size_t copied) {
+                TransferItem item;
+                item.tag = j;
+                item.src = LocalBytes(backend->BufferRef(found.pages[page].buffer_index));
+                item.src_offset = tier_offset;
+                item.dst = range.remote;
+                item.dst_offset = range.remote_offset + copied;
+                item.size = fragment;
+                if (!item.src.HasHostPtr() || tier_offset > item.src.size ||
+                    fragment > item.src.size - tier_offset)
+                  return false;
+                items.push_back(std::move(item));
+                return true;
+              });
+          if (!ok) break;
+          bytes[j] += range.size;
+        }
+        if (!ok) {
+          items.resize(first_item);
+          continue;
+        }
+        failed[j] = 0;
+      }
+      RunDirectCopies(transfer_engine_, items, &failed);
+      for (size_t j = 0; j < at.size(); ++j) {
+        out[at[j]] = failed[j] == 0;
+        if (out[at[j]]) {
+          pushed_reads_.fetch_add(1, std::memory_order_relaxed);
+          pushed_bytes_.fetch_add(bytes[j], std::memory_order_relaxed);
+        } else if (j < resolved.size() && resolved[j].resolved.found) {
+          fabric_direct_failures_.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
+    if (busy.empty()) break;
+    if (busy.size() == at.size()) {
+      // Nothing left the batch, so nothing of ours went back to the medium:
+      // other readers hold it.  Wait for them, as a local read does.
+      const auto now = std::chrono::steady_clock::now();
+      if (!deadline) deadline = now + PushBusyRetryBudget();
+      if (now >= *deadline) {
+        // With the fabric alone the reader counts these keys as misses.
+        MORI_UMBP_WARN(
+            "[PeerPool] PushToReader: {} of {} keys for reader '{}' were still busy after {} ms "
+            "and were not pushed (UMBP_RESOLVE_BUSY_TIMEOUT_MS; an SSD staging arena that stays "
+            "full shows as staging_slot_full_reject)",
+            busy.size(), keys.size(), reader.node_id, PushBusyRetryBudget().count());
         break;
       }
-      ok = ForEachRangePageFragment(
-          found.pages, found.page_size, window_bytes, range.object_offset - window_begin,
-          range.size, [&](size_t page, uint64_t tier_offset, size_t fragment, size_t copied) {
-            TransferItem item;
-            item.tag = i;
-            item.src = LocalBytes(backend->BufferRef(found.pages[page].buffer_index));
-            item.src_offset = tier_offset;
-            item.dst = range.remote;
-            item.dst_offset = range.remote_offset + copied;
-            item.size = fragment;
-            if (!item.src.HasHostPtr() || tier_offset > item.src.size ||
-                fragment > item.src.size - tier_offset)
-              return false;
-            items.push_back(std::move(item));
-            return true;
-          });
-      if (!ok) break;
-      bytes[i] += range.size;
-    }
-    if (!ok) {
-      items.resize(first_item);
+      std::this_thread::sleep_for(std::min(
+          backoff, std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now)));
+      backoff = std::min(backoff * 2, std::chrono::milliseconds{50});
       continue;
     }
-    failed[i] = 0;
-  }
-  RunDirectCopies(transfer_engine_, items, &failed);
-  for (size_t i = 0; i < keys.size(); ++i) {
-    out[i] = failed[i] == 0;
-    if (out[i]) {
-      pushed_reads_.fetch_add(1, std::memory_order_relaxed);
-      pushed_bytes_.fetch_add(bytes[i], std::memory_order_relaxed);
-    } else if (i < resolved.size() && resolved[i].resolved.found) {
-      fabric_direct_failures_.fetch_add(1, std::memory_order_relaxed);
+    deadline.reset();
+    backoff = std::chrono::milliseconds{1};
+    round_keys.clear();
+    round_taken.clear();
+    for (const size_t i : busy) {
+      round_keys.push_back(keys[i]);
+      round_taken.push_back(taken[i]);
     }
+    at = std::move(busy);
   }
   return out;
 }

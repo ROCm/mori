@@ -165,8 +165,11 @@ class PeerPool {
     return fabric_peers_ != nullptr && transfer_engine_ != nullptr;
   }
   // Copies the requested ranges of each key into the reader's HBM. One entry
-  // per key: false for a key that is missing, busy, not directly addressable,
-  // or whose copy failed. Returns only when every posted copy has finished.
+  // per key: false for a key that is missing, not directly addressable, or
+  // whose copy failed. A key its medium reports busy (an SSD read waiting for
+  // staging pages) is asked for again once the rest of the batch is copied,
+  // and is false only if it stays busy for UMBP_RESOLVE_BUSY_TIMEOUT_MS.
+  // Returns only when every posted copy has finished.
   std::vector<bool> PushToReader(const std::vector<std::string>& keys,
                                  const std::vector<std::vector<FabricDirectRange>>& ranges,
                                  const FabricDirectPeer& reader);

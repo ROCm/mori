@@ -2756,6 +2756,138 @@ TEST(PeerPoolFabricDirect, OwnerPushWritesAHostTierStraightIntoTheReadersHbm) {
             (std::vector<bool>{false}));
 }
 
+// A node whose only tier is an SSD with a four-page staging arena, holding six
+// one-page keys, and another tray's exportable HBM as its GPU sees it.
+struct SsdPushNode {
+  SsdPushNode() : path(::testing::TempDir() + "/umbp-peer-pool-push-XXXXXX") {
+    EXPECT_NE(::mkdtemp(path.data()), nullptr);
+    SsdBackend::Config cfg;
+    cfg.page_size = kHostPage;
+    cfg.staging_pages = kStagingPages;
+    cfg.ssd.enabled = true;
+    cfg.ssd.ssd.enabled = true;
+    cfg.ssd.ssd.storage_dir = path;
+    cfg.ssd.ssd.capacity_bytes = 64ULL << 20;
+    cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+    auto backend = MakeInstrumentedBackend(std::make_unique<SsdBackend>(std::move(cfg)));
+    EXPECT_TRUE(backend->Init(&engine));
+    EXPECT_TRUE(registry.Register("ssd", std::move(backend)));
+    pool = std::make_unique<PeerPool>(&registry, MakeSingleBackendPolicy(), &engine);
+    pool->EnableFabricDirect(&peers);
+    auto* ssd = registry.Get("ssd");
+    for (size_t k = 0; k < kKeys; ++k) {
+      auto request = PutRequest(Key(k), "ssd");
+      request.size = kValue;
+      request.tier = TierType::SSD;
+      const auto allocation = pool->BatchAllocate({request}).front();
+      EXPECT_EQ(allocation.allocation.outcome, AllocateOutcome::kSuccessAllocated) << k;
+      if (allocation.allocation.pages.size() != 1) {
+        ADD_FAILURE() << "key " << k << " was not handed one staging page";
+        continue;
+      }
+      const auto& page = allocation.allocation.pages.front();
+      std::memset(static_cast<char*>(ssd->BufferRef(page.buffer_index).host_ptr) +
+                      page.page_index * kHostPage,
+                  Byte(k), kValue);
+      EXPECT_TRUE(pool->BatchCommit({PoolCommitRequest{
+                                        {allocation.backend_id, allocation.allocation.slot_id},
+                                        Key(k)}})
+                      .front()
+                      .commit.success)
+          << k;
+    }
+    remote = engine.RegisterMemory(remote_bytes.data(), remote_bytes.size(),
+                                   mori::io::MemoryLocationType::GPU, 0);
+  }
+  ~SsdPushNode() {
+    pool.reset();
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+  static std::string Key(size_t k) { return "k" + std::to_string(k); }
+  static char Byte(size_t k) { return static_cast<char>('a' + k); }
+  // Key `k` whole, into its own slice of the reader's memory.
+  std::vector<FabricDirectRange> Whole(size_t k) const {
+    return {{0, kValue, remote, k * kValue}};
+  }
+  bool Landed(size_t k) const {
+    return std::all_of(remote_bytes.begin() + k * kValue, remote_bytes.begin() + (k + 1) * kValue,
+                       [k](char byte) { return byte == Byte(k); });
+  }
+  static constexpr uint32_t kStagingPages = 4;
+  static constexpr size_t kKeys = 6;
+  static constexpr uint64_t kValue = 64;
+  std::string path;
+  FabricShapedEngine engine;
+  BackendRegistry registry;
+  KnownPeers peers;
+  std::unique_ptr<PeerPool> pool;
+  std::vector<char> remote_bytes = std::vector<char>(kKeys * kValue, char{0x5A});
+  TransferRef remote;
+  const FabricDirectPeer other{"tray-b", "engine-desc"};
+};
+
+// The SSD stages at most half its arena for one local resolve and answers
+// kBusy for the rest. A push of more than that must come back for the busy
+// keys, not report them as not pushed (which a fabric-only reader counts as
+// misses).
+TEST(PeerPoolFabricDirect, OwnerPushOfMoreThanTheStagingArenaGoesInRounds) {
+  SsdPushNode node;
+  std::vector<std::string> keys;
+  std::vector<std::vector<FabricDirectRange>> ranges;
+  for (size_t k = 0; k < SsdPushNode::kKeys; ++k) {
+    keys.push_back(SsdPushNode::Key(k));
+    ranges.push_back(node.Whole(k));
+  }
+  // "gone" is in no tier: still a plain false, and it does not stop the rounds.
+  keys.insert(keys.begin() + 3, "gone");
+  ranges.insert(ranges.begin() + 3, {{0, 8, node.remote, 0}});
+
+  const auto pushed = node.pool->PushToReader(keys, ranges, node.other);
+  EXPECT_EQ(pushed, (std::vector<bool>{true, true, true, false, true, true, true}));
+  for (size_t k = 0; k < SsdPushNode::kKeys; ++k) EXPECT_TRUE(node.Landed(k)) << k;
+  const auto stats = node.pool->GetFabricDirectStats();
+  EXPECT_EQ(stats.pushed_reads, SsdPushNode::kKeys);
+  EXPECT_EQ(stats.pushed_bytes, SsdPushNode::kKeys * SsdPushNode::kValue);
+  // More than one copy: the arena cannot hold the batch at once.
+  EXPECT_GT(node.engine.copies.load(), 1);
+}
+
+// While other readers hold the whole arena a push waits for them, up to
+// UMBP_RESOLVE_BUSY_TIMEOUT_MS, as a local read does.
+TEST(PeerPoolFabricDirect, OwnerPushWaitsForAStagingArenaOtherReadersHold) {
+  SsdPushNode node;
+  const auto hold = [&](size_t first) {
+    auto held = node.pool->BatchResolve({SsdPushNode::Key(first), SsdPushNode::Key(first + 1)},
+                                        false, false, ResolveReader::kLocal);
+    EXPECT_TRUE(held[0].resolved.found && held[1].resolved.found) << first;
+    return held;
+  };
+  auto first_half = hold(0);
+  auto second_half = hold(2);  // the arena's four pages are now held
+
+  setenv("UMBP_RESOLVE_BUSY_TIMEOUT_MS", "50", 1);
+  const auto begin = std::chrono::steady_clock::now();
+  EXPECT_EQ(node.pool->PushToReader({SsdPushNode::Key(4)}, {node.Whole(4)}, node.other),
+            (std::vector<bool>{false}));
+  EXPECT_GE(std::chrono::steady_clock::now() - begin, std::chrono::milliseconds(50));
+  EXPECT_FALSE(node.Landed(4));
+
+  setenv("UMBP_RESOLVE_BUSY_TIMEOUT_MS", "30000", 1);
+  std::thread release([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    first_half.clear();
+    second_half.clear();
+  });
+  EXPECT_EQ(node.pool->PushToReader({SsdPushNode::Key(4), SsdPushNode::Key(5)},
+                                    {node.Whole(4), node.Whole(5)}, node.other),
+            (std::vector<bool>{true, true}));
+  release.join();
+  unsetenv("UMBP_RESOLVE_BUSY_TIMEOUT_MS");
+  EXPECT_TRUE(node.Landed(4));
+  EXPECT_TRUE(node.Landed(5));
+}
+
 TEST(PeerPoolLocalEviction, WatermarksCanBeReplacedWhileThePoolRuns) {
   LocalCopyEngine engine;
   BackendRegistry registry;
