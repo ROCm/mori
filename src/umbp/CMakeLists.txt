@@ -123,9 +123,10 @@ target_link_libraries(umbp_core PRIVATE pthread)
 # in a kernel, so the core library needs the HIP runtime. PUBLIC because no
 # tier header exposes HIP types but device_gather.hip is linked in.
 target_link_libraries(umbp_core PUBLIC hip::host)
-# hsa_batch_copy.cpp drives ROCr's batch copy directly.
+# hsa_batch_copy.cpp drives ROCr's batch copy directly, with the agent table,
+# the signal pool and the switch parsing it shares with the SDMA fabric copy.
 find_package(hsa-runtime64 REQUIRED)
-target_link_libraries(umbp_core PUBLIC hsa-runtime64::hsa-runtime64)
+target_link_libraries(umbp_core PUBLIC hsa-runtime64::hsa-runtime64 mori_fabric_helpers)
 if(UNIX)
   target_link_libraries(umbp_core PRIVATE rt)
 endif()
