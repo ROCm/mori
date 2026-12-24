@@ -105,16 +105,12 @@ def _with(steps: list, told: Sequence) -> list:
 
 
 def entries(
-    st: dict,
-    chain: Sequence[str] = ("kv",),
-    tiers: Sequence[str] | None = None,
-    protect: Sequence[str] = (),
+    st: dict, chain: Sequence[str] = ("kv",), tiers: Sequence[str] | None = None
 ) -> dict:
     """name -> its entry in the document, for every setting the state `st` speaks for.
     A watermark's range is what one write may set now: its pair stays in order and a drop is at
     most one MARK_STEP (it evicts at once), or as far as the value the store started with. A
     range also holds the value in force and the value at start, wherever another path put them.
-    The settings of a class in `protect` carry a caution.
     """
     facts = state.facts(st, chain=chain, tiers=tiers)
     # Include chain fields set by the operator, even though this API cannot change them.
@@ -151,13 +147,10 @@ def entries(
         field = FIELD.get(k.name.rsplit(".", 1)[1])  # None: a watermark
         if not lower and field and field.lower:
             e.update(applicable=False, reason="the store has no lower tier")
-        if k.name.rsplit(".", 1)[0] in protect:
-            e["caution"] = CAUTION
         e["description"] = k.doc
         out[k.name[len(PREFIX) :]] = e
     for pool in facts["umbp.chain_pools"]:  # fixed, and there to be read
         for tag in facts["umbp.pools"][pool]:
-            warn = {"caution": CAUTION} if f"{PREFIX}{pool}.{tag}" in protect else {}
             for field in CHAIN_FIXED:
                 name = f"{pool}.{tag}.{field}"
                 if PREFIX + name not in values:
@@ -166,7 +159,6 @@ def entries(
                     "type": _TYPE[FIELD[field].kind],
                     "current_value": values[PREFIX + name],
                     "writable": False,
-                    **warn,
                     "description": "fixed: a gap in a prefix chain loses what follows it",
                 }
                 if PREFIX + name in start:
@@ -346,7 +338,10 @@ class Store:
 
     # ---------------------------------------------------------------------------- document
     def _document(self, st: dict) -> dict:
-        found = entries(st, self.chain, self.tiers, self.protect)
+        found = entries(st, self.chain, self.tiers)
+        for name, e in found.items():
+            if PREFIX + name.rsplit(".", 1)[0] in self.protect:
+                e["caution"] = CAUTION
         return {
             "api": API,
             "component": self.component,

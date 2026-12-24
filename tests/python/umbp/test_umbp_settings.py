@@ -271,19 +271,16 @@ def test_a_pair_keeps_its_order_and_drops_by_a_step():
 
 
 def test_the_settings_of_a_protected_class_carry_a_caution_and_are_written_all_the_same():
-    store = settings.Store(FakeStore(), protect=("umbp.state.1",))
-    s = store.get()["settings"]
-    told = sorted(n for n, e in s.items() if "caution" in e)
-    assert told == [f"state.1.{f}" for f in sorted(rules.FIELD)]
-    assert all(isinstance(s[n]["caution"], str) and s[n]["caution"] for n in told)
+    # a class by the library's name or the document's is the same class
+    for name in ("umbp.state.1", "state.1"):
+        store = settings.Store(FakeStore(), protect=(name,))
+        s = store.get()["settings"]
+        told = {n for n, e in s.items() if e.get("caution") == settings.CAUTION}
+        assert store.protect == ("umbp.state.1",)
+        assert told == {f"state.1.{f}" for f in rules.FIELD}
     assert store.post({"values": {"state.1.weight": 2}})[0] == 200
     plain = settings.Store(FakeStore()).get()["settings"]
     assert not any("caution" in e for e in plain.values())
-    # a class by the document's name is the same class, to the caution and the advice
-    short = settings.Store(FakeStore(), protect=("state.1",))
-    assert short.protect == ("umbp.state.1",)
-    s = short.get()["settings"]
-    assert sorted(n for n, e in s.items() if "caution" in e) == told
     # a chain class's fixed admit and demote carry it as its other settings do
     chain = settings.Store(FakeStore(), protect=("kv.10",)).get()["settings"]
     assert all("caution" in e for n, e in chain.items() if n.startswith("kv.10."))
