@@ -158,10 +158,11 @@ granted, and only to the server that asked.
   store answers: "already there", or a write if the store has dropped the
   block since. This is the rule `PeerHolds` has had since the review of
   #1211 (`WritesLastCopyLocked`: only a key the peer will still write
-  itself). The first version of this directory left a key to any holder,
-  written or not, and at the recipe's operating point it scored as
-  `PeerHolds` had before that review: about half a point of prefix hit rate
-  below it. The asker itself must have no notice about the key still to hear.
+  itself). At the recipe's operating point the store builds with that rule
+  score about half a point of prefix hit rate above the builds from before
+  it; the first version of this directory left a key to any holder, written
+  or not, as those earlier builds did. The asker itself must have no notice
+  about the key still to hear.
   Its holding is then marked *left*, and stays so only while such a holder
   remains among the servers it reads from (take back, below). Otherwise the
   master denies, and the next pass of the
