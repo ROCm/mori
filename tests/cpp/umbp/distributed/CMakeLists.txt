@@ -385,6 +385,12 @@ add_test(NAME test_local_rdma_copy COMMAND test_local_rdma_copy)
 umbp_add_gtest_binary(test_component_metrics umbp_common)
 add_test(NAME test_component_metrics COMMAND test_component_metrics)
 
+# test_transition_delay_metrics — backend queue delay: the series it publishes
+# and the intervals PeerPool charges to the queue, lock and executor stages
+# (including the ones it must not charge).
+umbp_add_gtest_binary(test_transition_delay_metrics umbp_common)
+add_test(NAME test_transition_delay_metrics COMMAND test_transition_delay_metrics)
+
 # test_prometheus_metric_sink — the masterless end of the same seam: the sink
 # that serves a node's own metrics when there is no master to ship them to, and
 # the rule deciding whether the standalone server binds a port for it at all.
