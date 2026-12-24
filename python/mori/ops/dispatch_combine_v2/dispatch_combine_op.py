@@ -1754,7 +1754,22 @@ class EpDispatchCombineOp:
         self._tag_routing_handle(handle)
         return base + (handle,)
 
-    def combine(self, input, weights=None, indices=None, *, routing):
+    def pair_combine_rows(self, pair_size: int) -> int:
+        """The most rows a pair combine takes (see combine), or 0 if this op has none.
+        It then needs a dispatch whose max_num_inp_token_across_ranks is at most this.
+        """
+        return 0
+
+    def combine(
+        self,
+        input,
+        weights=None,
+        indices=None,
+        *,
+        routing,
+        pair_size=0,
+        pair_indices=None,
+    ):
         """mori-parity combine. input [<=max_recv,hidden] post-expert tokens.
         indices are accepted for API parity but unused; routing carries the mapping.
 
@@ -1765,21 +1780,79 @@ class EpDispatchCombineOp:
         payload on gfx1250, so inference passes None -- as v1 does, gating on the
         same null pointer.
 
-        Returns (out [ct,hidden], out_weights [ct,topk] or None)."""
+        `pair_size` > 1 is a pair combine: ranks [r - r % pair_size, +pair_size) hold the
+        same rows and each dispatched its slice of them, split in rank order as divmod
+        does. Every one of them gets all the rows back, so the group needs no gather after
+        combine. `pair_indices` [rows,topk] are the expert ids of the whole rows and must
+        be equal on the whole group; pair_size must be equal on every rank of the op.
+        See pair_combine_rows for when it runs.
+
+        Returns (out [ct,hidden], out_weights [ct,topk] or None); a pair combine returns
+        [rows,hidden] and no weights."""
         self._asyncll_check_weight_fold(weights)
         with self._asyncll_call("combine"):
             out = self._combine_impl(
-                input, weights, indices, routing=routing, kernels=self._kernels.combine
+                input,
+                weights,
+                indices,
+                routing=routing,
+                kernels=self._kernels.combine,
+                pair_size=pair_size,
+                pair_indices=pair_indices,
             )
         self._raise_after_launch()
         return out
 
-    def _combine_impl(self, input, weights, indices, *, routing, kernels):
+    def _check_pair(self, pair_size, pair_indices, peak, ct, weights):
+        limit = self.pair_combine_rows(pair_size)
+        topk = self.cfg.num_experts_per_token
+        if limit == 0 or peak is None or peak > limit:
+            raise ValueError(
+                f"a pair combine of {pair_size} ranks takes up to {limit} rows on this op, and "
+                f"its dispatch needs max_num_inp_token_across_ranks within that; got {peak}"
+            )
+        if weights is not None:
+            raise ValueError("a pair combine folds no weights")
+        if (
+            pair_indices is None
+            or pair_indices.dtype != torch.int32
+            or pair_indices.dim() != 2
+            or pair_indices.shape[1] != topk
+            or not pair_indices.is_contiguous()
+        ):
+            raise ValueError(
+                f"pair_indices must be contiguous int32 [rows, {topk}] expert ids"
+            )
+        rows = pair_indices.shape[0]
+        base, extra = divmod(rows, pair_size)
+        if rows > limit or ct != base + int(self.cfg.rank % pair_size < extra):
+            raise ValueError(
+                f"rank {self.cfg.rank} dispatched {ct} rows, not its slice of the group's "
+                f"{rows} (at most {limit})"
+            )
+        return rows
+
+    def _combine_impl(
+        self,
+        input,
+        weights,
+        indices,
+        *,
+        routing,
+        kernels,
+        pair_size=0,
+        pair_indices=None,
+    ):
         """The body of combine(), parameterised by which kernel table runs. See
         _dispatch_impl."""
         ct = routing.cur_rank_num_token
         snapshot = routing.total_recv_token_num is not self.total_recv
-        _, comb_spec = self._pick(ct, snapshot, self._routing_peak(routing, snapshot))
+        peak = self._routing_peak(routing, snapshot)
+        _, comb_spec = self._pick(ct, snapshot, peak)
+        dest_map = routing.disp_dest_tok_id_map
+        if pair_size > 1:
+            ct = self._check_pair(pair_size, pair_indices, peak, ct, weights)
+            dest_map = pair_indices
 
         if self.cfg.enable_std_moe:
             # convert_combine_input already wrote the combine input to out_tok; a
@@ -1798,9 +1871,11 @@ class EpDispatchCombineOp:
         want_weights = weights is not None
         maps = getattr(routing, "recv_maps", None)
         own = {} if maps is None else dict(recv_to_src=maps[0], recv_idx=maps[1])
+        if pair_size > 1:
+            own["pair_size"] = pair_size
         kernels[comb_spec](
             input=input,
-            dest_map=routing.disp_dest_tok_id_map,
+            dest_map=dest_map,
             total_recv=routing.total_recv_token_num,
             num_tokens=ct,
             want_weights=want_weights,

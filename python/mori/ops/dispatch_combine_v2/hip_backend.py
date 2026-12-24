@@ -3915,6 +3915,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             want_weights=False,
             recv_to_src=None,
             recv_idx=None,
+            pair_size=0,
         ):
             if want_weights and push:
                 raise NotImplementedError(
@@ -3939,9 +3940,23 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 recv_to_src=src_ptr if recv_to_src is None else recv_to_src.data_ptr(),
                 recv_idx=idx_ptr if recv_idx is None else recv_idx.data_ptr(),
                 num_tokens=num_tokens,
+                pair_size=pair_size,
             )
 
         return run
+
+    def pair_combine_rows(self, pair_size: int) -> int:
+        cfg = self.cfg
+        geom = self._ll128_split or self._ll128_geom
+        if (
+            geom is None
+            or "dispatch" not in geom
+            or cfg.quant_type != "none"
+            or pair_size < 2
+            or cfg.world_size % pair_size
+        ):
+            return 0
+        return geom["max_tok"] // pair_size * pair_size
 
     def _pull_or_push(self, pull, push):
         routes = tuple(
