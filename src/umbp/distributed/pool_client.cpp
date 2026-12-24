@@ -985,8 +985,9 @@ bool PoolClient::Init() {
 
   // Local watermark eviction, for every medium unless a master's rounds own
   // DRAM/HBM (eviction_mode kMaster; SSD always evicts locally).  A node that
-  // evicts for itself uses a tiered policy's per-tier watermarks when there
-  // is one; otherwise SSD's own pair, or the node pair for paged media.
+  // evicts for itself uses its tier's band from a tiered policy.  An SSD whose
+  // tier sets no band uses its own pair, which follows its layout.  Paged
+  // media outside a policy use the node pair.
   {
     static constexpr const char* kModes[] = {"local", "master_ranked", "master"};
     const std::string mode =
@@ -1003,12 +1004,17 @@ bool PoolClient::Init() {
     const bool ssd = backend_config.tier == TierType::SSD;
     if (!ssd && !self_evicting) continue;
     const uint32_t backend_id = registry_.BackendId(backend);
-    double high = ssd ? backend_config.ssd.ssd.high_watermark : config_.local_evict_high_watermark;
-    double low = ssd ? backend_config.ssd.ssd.low_watermark : config_.local_evict_low_watermark;
+    const auto [ssd_high, ssd_low] = backend_config.ssd.ssd.EffectiveWatermarks();
+    double high = ssd ? ssd_high : config_.local_evict_high_watermark;
+    double low = ssd ? ssd_low : config_.local_evict_low_watermark;
     if (self_evicting && tier_graph != nullptr) {
       if (const auto index = tier_graph->TierIndexForBackendId(backend_id)) {
-        high = tier_graph->NodeAt(*index).high_watermark;
-        low = tier_graph->NodeAt(*index).low_watermark;
+        // A tier without a band in the policy leaves an SSD on its own band.
+        const auto& node = tier_graph->NodeAt(*index);
+        if (!ssd || node.watermarks_set) {
+          high = node.high_watermark;
+          low = node.low_watermark;
+        }
       }
     }
     if (!default_pool_->EnableLocalEviction(backend_id, high, low) && ssd) {
@@ -1302,9 +1308,7 @@ void PoolClient::Shutdown() {
   peer_directory_ = nullptr;
   transfer_engine_.reset();
 
-  // Drop the sink before the object it may point at. In the master-backed
-  // deployment metric_sink_ aliases master_client_, so leaving it set here
-  // would leave a dangling pointer that any late CountMetric would follow.
+  // Drop the borrowed sink before the MasterClient it may point at is destroyed.
   metric_sink_ = nullptr;
   master_client_.reset();
 }
@@ -5769,6 +5773,11 @@ std::vector<bool> PoolClient::BatchContains(const std::vector<std::string>& keys
 std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys, bool lease) {
   if (!initialized_ || keys.empty()) return std::vector<bool>(keys.size(), false);
 
+  auto& counters = lookup_stats_[lease ? 0 : 1];
+  // One logical batch, including classification, optional RPC and result merging.
+  // Exists delegates here through BatchExists and must not add another timer.
+  detail::ScopedLookupTimer total_timer(metric_sink_ ? &counters[0] : nullptr);
+
   // Local-first: this node's own backends answer conclusively for the keys they
   // hold, so a batch that is entirely local needs no master round trip at all.
   // The misses are NOT conclusive -- a peer may hold them -- so they still go to
@@ -5782,8 +5791,12 @@ std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys,
     // and every byte of that is discarded one line below.  A lookup leases
     // what it finds (PeerPool::Lookup); BatchContains changes nothing.
     if (default_pool_ != nullptr) {
-      const auto local = lease && LookupsLease() ? default_pool_->Lookup(keys)
-                                                 : default_pool_->BatchContains(keys);
+      const auto local = [&] {
+        // Only the pool call: do not charge result merging or RPC work to local.
+        detail::ScopedLookupTimer local_timer(metric_sink_ ? &counters[1] : nullptr);
+        return lease && LookupsLease() ? default_pool_->Lookup(keys)
+                                       : default_pool_->BatchContains(keys);
+      }();
       for (size_t i = 0; i < keys.size() && i < local.size(); ++i) out[i] = local[i];
     }
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -6125,6 +6138,8 @@ void PoolClient::PublishComponentMetrics() {
         metric_sink_->SetGauge(name, help, labels, value);
       }};
 
+  metric_publisher_.Publish("lookup", {}, detail::SampleLookupMetrics(lookup_stats_), sink);
+
   // Storage backends.  tier= and backend= come from the component's own
   // identity, so this loop never names a medium and a fourth one needs no edit
   // here.  Both halves of a backend's metrics — the generic series
@@ -6294,6 +6309,12 @@ void PoolClient::PublishNodeStateGauges() {
 
 void PoolClient::SeedEventCounters() {
   if (metric_sink_ == nullptr) return;
+  // Seed every destination, including a newly created MasterClient on re-Init.
+  // Keep cumulative lookup counters and their existing delta baselines together;
+  // publishing their old values here would count the previous lifecycle twice.
+  for (const auto& sample : detail::SampleLookupMetrics(lookup_stats_)) {
+    CountMetric(sample.name, sample.help, sample.labels, 0.0);
+  }
   for (const char* traffic : {"local", "remote"}) {
     const MetricSink::Labels labels = {{"traffic", traffic}};
     CountMetric(MORI_UMBP_METRIC_CLIENT_OUTBOUND_PUT_BYTES_TOTAL,

@@ -82,6 +82,10 @@ umbp_add_grpc_binary(test_umbp_master_client_rpc_latency
 add_test(NAME umbp_master_client_rpc_latency
          COMMAND test_umbp_master_client_rpc_latency)
 
+# Client lookup phases through native DRAM and the existing local/RPC metrics publishers.
+umbp_add_grpc_binary(test_client_lookup_metrics test_client_lookup_metrics.cpp gtest_main)
+add_test(NAME umbp_client_lookup_metrics COMMAND test_client_lookup_metrics)
+
 # BatchRouteGet columnar response wire-format round-trip (node-table dedup,
 # 1-based node_ref, node_ref==0 -> not found, parallel tier/size columns). gRPC
 # mock master + real MasterClient; no RDMA.

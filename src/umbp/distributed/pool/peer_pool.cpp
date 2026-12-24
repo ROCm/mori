@@ -951,9 +951,11 @@ TransferRef LocalBytes(const TransferRef& buffer) {
   return TransferRef::HostBytes(buffer.host_ptr, buffer.size, buffer.loc, buffer.device);
 }
 
-// Plans, posts and waits. Tags that were rejected or failed are marked.
+// Plans, posts and waits. Tags that were rejected or failed are marked in
+// `failed`. `unsettled`, when given, also marks the tags of a failure that
+// does not tell whether the GPU finished the copy.
 void RunDirectCopies(TransferEngine* engine, const std::vector<TransferItem>& items,
-                     std::vector<char>* failed, bool* settled = nullptr) {
+                     std::vector<char>* failed, std::vector<char>* unsettled = nullptr) {
   if (items.empty()) return;
   auto planned = engine->Plan(items);
   for (size_t tag : planned.rejected_tags) (*failed)[tag] = 1;
@@ -977,11 +979,15 @@ void RunDirectCopies(TransferEngine* engine, const std::vector<TransferItem>& it
     // FABRIC reports both submission and synchronization failures with this
     // code. Conservatively retain owner-pull destinations when GPU completion
     // cannot be distinguished from a completed failure.
-    if (settled != nullptr &&
-        failure.code == static_cast<uint32_t>(mori::io::StatusCode::ERR_GPU_OP))
-      *settled = false;
-    for (size_t tag : failure.tags)
-      if (tag < failed->size()) (*failed)[tag] = 1;
+    const bool unknown = unsettled != nullptr &&
+                         failure.code == static_cast<uint32_t>(mori::io::StatusCode::ERR_GPU_OP);
+    // A failure that names no object leaves every one of them in doubt.
+    if (unknown && failure.tags.empty()) std::fill(unsettled->begin(), unsettled->end(), 1);
+    for (size_t tag : failure.tags) {
+      if (tag >= failed->size()) continue;
+      (*failed)[tag] = 1;
+      if (unknown) (*unsettled)[tag] = 1;
+    }
   }
 }
 
@@ -995,8 +1001,9 @@ bool PeerPool::KnowsFabricPeer(const char* role, const FabricDirectPeer& peer) c
          fabric_peers_->EnsureRemoteEngine(name, peer.engine_desc);
 }
 
-bool PeerPool::PullIntoSlot(uint32_t backend_id, const PullSlot& slot,
-                            const std::vector<FabricDirectRange>& wanted, bool* settled) {
+bool PeerPool::AppendPullItems(uint32_t backend_id, const PullSlot& slot,
+                               const std::vector<FabricDirectRange>& wanted, size_t tag,
+                               std::vector<TransferItem>* items) const {
   auto* backend = backends_ == nullptr ? nullptr : backends_->Get(backend_id);
   if (backend == nullptr) return false;
   // The ranges must account for every byte the commit will publish.
@@ -1011,13 +1018,13 @@ bool PeerPool::PullIntoSlot(uint32_t backend_id, const PullSlot& slot,
   }
   if (covered != slot.size) return false;
 
-  std::vector<TransferItem> items;
+  const size_t first_item = items->size();
   for (const auto& range : ranges) {
     const bool walked = ForEachRangePageFragment(
         slot.pages, slot.page_size, slot.size, range.object_offset, range.size,
         [&](size_t page, uint64_t tier_offset, size_t fragment, size_t copied) {
           TransferItem item;
-          item.tag = 0;
+          item.tag = tag;
           item.src = range.remote;
           item.src_offset = range.remote_offset + copied;
           item.dst = LocalBytes(backend->BufferRef(slot.pages[page].buffer_index));
@@ -1026,14 +1033,16 @@ bool PeerPool::PullIntoSlot(uint32_t backend_id, const PullSlot& slot,
           if (!item.dst.HasHostPtr() || tier_offset > item.dst.size ||
               fragment > item.dst.size - tier_offset)
             return false;
-          items.push_back(std::move(item));
+          items->push_back(std::move(item));
           return true;
         });
-    if (!walked) return false;
+    if (!walked) {
+      // Nothing of a refused object is posted.
+      items->resize(first_item);
+      return false;
+    }
   }
-  std::vector<char> failed(1, 0);
-  RunDirectCopies(transfer_engine_, items, &failed, settled);
-  return failed[0] == 0;
+  return true;
 }
 
 std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
@@ -1053,7 +1062,10 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
   // are until this function drops it, which is after the copies finish.
   auto resolved = BatchResolve(keys, /*include_descs=*/false, /*allow_file_refs=*/false,
                                ResolveReader::kLocal, &taken);
-  std::lock_guard<std::mutex> direct_lock(fabric_direct_mutex_);
+  {
+    std::lock_guard<std::mutex> gate(fabric_direct_gate_);
+  }  // behind a waiting abort
+  std::shared_lock<std::shared_mutex> direct_lock(fabric_direct_mutex_);
   std::vector<TransferItem> items;
   std::vector<char> failed(keys.size(), 1);
   std::vector<uint64_t> bytes(keys.size(), 0);
@@ -1121,13 +1133,52 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
   // Backend commits run without operation_mutex_; this keeps ClearLocal out meanwhile.
   std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
   // A commit that carries pull ranges has this node's GPU read the writer's
-  // memory. Taken before the slot is claimed, so a repeated commit of the same
-  // slot answers only once the first one's copy has finished.
+  // memory into the pages of the slots it claims. No other copy touches those
+  // pages, so such commits share the lock with each other and with the pushes;
+  // an abort takes it exclusively and waits for them all.
   const bool pulling = std::any_of(requests.begin(), requests.end(),
                                    [](const auto& request) { return !request.pull.empty(); });
-  std::unique_lock<std::mutex> direct_lock(fabric_direct_mutex_, std::defer_lock);
-  if (pulling) direct_lock.lock();
+  std::shared_lock<std::shared_mutex> direct_lock(fabric_direct_mutex_, std::defer_lock);
+  if (pulling) {
+    {
+      std::lock_guard<std::mutex> gate(fabric_direct_gate_);
+    }  // behind a waiting abort
+    direct_lock.lock();
+  }
   std::unique_lock<std::mutex> operation_lock(operation_mutex_);
+  // The slots this commit is filling, taken off pulling_slots_ when it leaves,
+  // by return or by exception. Declared after operation_lock, so it goes first:
+  // pulling_mutex_ is only ever taken inside operation_mutex_ or alone.
+  struct FillingSlots {
+    PeerPool* pool;
+    std::vector<std::pair<uint32_t, uint64_t>> slots;
+    ~FillingSlots() {
+      if (slots.empty()) return;
+      {
+        std::lock_guard<std::mutex> lock(pool->pulling_mutex_);
+        for (const auto& slot : slots) pool->pulling_slots_.erase(slot);
+      }
+      pool->pulling_done_.notify_all();
+    }
+  } filling{this, {}};
+  if (pulling) {
+    // A repeated commit of a slot another commit is still filling answers only
+    // once that copy has finished. Slots go onto pulling_slots_ under
+    // operation_mutex_, so this check and the claims below are one step.
+    const auto busy = [&] {
+      return std::any_of(requests.begin(), requests.end(), [&](const auto& request) {
+        return pulling_slots_.count({request.slot.backend_id, request.slot.local_slot_id}) != 0;
+      });
+    };
+    for (;;) {
+      std::unique_lock<std::mutex> pulling_lock(pulling_mutex_);
+      if (!busy()) break;
+      operation_lock.unlock();
+      pulling_done_.wait(pulling_lock, [&] { return !busy(); });
+      pulling_lock.unlock();
+      operation_lock.lock();
+    }
+  }
   std::vector<PoolCommitResult> out(requests.size());
   if (backends_ == nullptr) return out;
   // Owner-pull slots claimed below: request index -> the pages to fill.
@@ -1176,6 +1227,9 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
         continue;
       }
       to_pull.emplace(i, pending->second.pull);
+      filling.slots.push_back(slot_key);
+      std::lock_guard<std::mutex> pulling_lock(pulling_mutex_);
+      pulling_slots_.insert(slot_key);
     }
     accepted_slots.insert(slot_key);
     pending_slots_.erase(slot);
@@ -1191,15 +1245,29 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
   // leaves the backend hold intact: completion has not been confirmed.
   std::set<size_t> unfilled;
   if (!to_pull.empty()) {
+    // Every slot of the commit in one transfer, each under its own tag, as a
+    // push carries its keys: a transfer per slot keeps this node's GPU waiting
+    // between the copies of one commit.
     const bool writer_known = writer != nullptr && KnowsFabricPeer("pull:", *writer);
+    std::vector<size_t> order;  // tag -> request index
+    order.reserve(to_pull.size());
+    std::vector<char> failed(to_pull.size(), 0);
+    std::vector<char> unsettled(to_pull.size(), 0);
+    std::vector<TransferItem> items;
     for (const auto& [index, slot] : to_pull) {
-      bool settled = true;
-      const bool copied = writer_known && PullIntoSlot(requests[index].slot.backend_id, *slot,
-                                                       requests[index].pull, &settled);
-      out[index].completion_unknown = !settled;
-      if (copied && settled) {
+      const size_t tag = order.size();
+      order.push_back(index);
+      if (!writer_known || !AppendPullItems(requests[index].slot.backend_id, *slot,
+                                            requests[index].pull, tag, &items))
+        failed[tag] = 1;
+    }
+    RunDirectCopies(transfer_engine_, items, &failed, &unsettled);
+    for (size_t tag = 0; tag < order.size(); ++tag) {
+      const size_t index = order[tag];
+      out[index].completion_unknown = unsettled[tag] != 0;
+      if (failed[tag] == 0 && unsettled[tag] == 0) {
         pulled_writes_.fetch_add(1, std::memory_order_relaxed);
-        pulled_bytes_.fetch_add(slot->size, std::memory_order_relaxed);
+        pulled_bytes_.fetch_add(to_pull.at(index)->size, std::memory_order_relaxed);
         continue;
       }
       unfilled.insert(index);
@@ -1281,8 +1349,11 @@ std::vector<bool> PeerPool::BatchAbort(const std::vector<PoolSlotRef>& slots) {
   // An abort answers "these pages are free again". Wait out an owner-pull
   // copy first: it may be the one writing them, and the writer takes this
   // answer as leave to reuse the memory that copy is reading.
-  std::unique_lock<std::mutex> direct_lock(fabric_direct_mutex_, std::defer_lock);
-  if (FabricDirectEnabled()) direct_lock.lock();
+  std::unique_lock<std::shared_mutex> direct_lock(fabric_direct_mutex_, std::defer_lock);
+  if (FabricDirectEnabled()) {
+    std::lock_guard<std::mutex> gate(fabric_direct_gate_);
+    direct_lock.lock();
+  }
   std::lock_guard<std::mutex> operation_lock(operation_mutex_);
   std::vector<bool> out(slots.size(), true);
   if (backends_ == nullptr) return out;
@@ -2129,13 +2200,20 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   if (capacity.total_bytes == 0) return 0;
   const double total = static_cast<double>(capacity.total_bytes);
   const uint64_t used = UsedBytes(capacity);
-  if (static_cast<double>(used) < watermarks.high * total) return 0;
   const auto low_bytes = static_cast<uint64_t>(watermarks.low * total);
-  if (used <= low_bytes) return 0;
+  // A backend that needs a free range for a refused write gets one pass, also
+  // under its watermarks (see TierCapacity::contiguous_need_bytes).
+  const bool need = capacity.contiguous_need_bytes != 0;
+  if (!need && (static_cast<double>(used) < watermarks.high * total || used <= low_bytes)) {
+    return 0;
+  }
 
   // Stop once offers cover the starting overage (usage can lag deletes) or
-  // usage reaches the low watermark.  Queued demotions count as covered.
-  const uint64_t budget = used - low_bytes;
+  // usage reaches the low watermark.  Queued demotions count as covered.  A
+  // pass for a need gets the band from full to the low watermark.  It stops
+  // when the need clears and usage is at the low watermark.
+  const uint64_t budget =
+      need ? capacity.total_bytes - std::min(low_bytes, capacity.total_bytes) : used - low_bytes;
   const TierType tier = backend->Tier();
   // Under weighted rules the keys whose demotion is queued are not offered
   // again (PoolRules::ApplyWeights): their bytes are covered from the start.
@@ -2167,12 +2245,19 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
     std::lock_guard<std::mutex> lock(local_evict_mutex_);
     return stop_local_evict_;
   };
-  const auto drained = [&] { return UsedBytes(backend->Capacity()) <= low_bytes; };
+  const auto drained = [&] {
+    const TierCapacity now = backend->Capacity();
+    return UsedBytes(now) <= low_bytes && now.contiguous_need_bytes == 0;
+  };
   // Read leaving bytes first. A move that finishes between samples can make
   // this batch conservative.
   const auto room_now = [&]() -> uint64_t {
     const uint64_t spoken_for = low_bytes + rules_.LeavingBytes(backend_id);
-    const uint64_t in_use = UsedBytes(backend->Capacity());
+    const TierCapacity now = backend->Capacity();
+    // Usage can be under the low watermark while a refused write needs a free
+    // range.  Then only the budget limits the batch.
+    if (now.contiguous_need_bytes != 0) return budget;
+    const uint64_t in_use = UsedBytes(now);
     return in_use > spoken_for ? in_use - spoken_for : 0;
   };
   bool nothing_left = false;  // the medium has nothing more for this pass to take

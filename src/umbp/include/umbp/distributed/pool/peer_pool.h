@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -258,7 +259,9 @@ class PeerPool {
   std::map<std::string, uint64_t> TierReadHits() const;
 
   // Background watermark eviction for one backend: at `high` usage, Evict()
-  // its coldest keys down to `low`.  Puts only wake the worker.  False for an
+  // its coldest keys down to `low`.  A backend with a contiguous need
+  // (TierCapacity::contiguous_need_bytes) also gets a pass under `high`.
+  // Puts only wake the worker.  False for an
   // unknown backend or watermarks outside 0 < low < high <= 1.
   bool EnableLocalEviction(uint32_t backend_id, double high_watermark, double low_watermark);
   // Replace, while the pool runs, the watermarks of the locally evicting backends the call
@@ -292,6 +295,14 @@ class PeerPool {
   // UMBP_EVICT_DEMOTION_RETRY_MS override; set it before queueing work.
   void SetEvictDemotionRetryBudgetForTest(std::chrono::milliseconds budget) {
     evict_demotion_retry_budget_ = budget;
+  }
+  // Test seam: whether the gate of the fabric copy lock is held. An abort
+  // holds it while it waits for the lock, a copy for an instant on its way
+  // through.
+  bool FabricWriteQueuedForTest() {
+    if (!fabric_direct_gate_.try_lock()) return true;
+    fabric_direct_gate_.unlock();
+    return false;
   }
 
   // Victims for a backend over its watermark, coldest first, before the
@@ -340,19 +351,43 @@ class PeerPool {
     // The class the put carried, applied when the slot commits.
     PoolRules::ClassId cls;
   };
-  // Reads the writer's ranges into `slot`'s tier pages. Runs without
-  // operation_mutex_. False when anything was refused or failed; nothing of
-  // the object is then published.
-  bool PullIntoSlot(uint32_t backend_id, const PullSlot& slot,
-                    const std::vector<FabricDirectRange>& ranges, bool* settled);
+  // Adds to `items`, under `tag`, the copies that read the writer's ranges
+  // into `slot`'s tier pages. False, with nothing added, when the ranges do
+  // not account for the whole object or do not fit the pages; nothing of the
+  // object is then published.
+  bool AppendPullItems(uint32_t backend_id, const PullSlot& slot,
+                       const std::vector<FabricDirectRange>& ranges, size_t tag,
+                       std::vector<TransferItem>* items) const;
   // Makes the other node's mori-io engine known to this one, under a name of
   // its own so it never collides with that node's entry as a storage peer.
   bool KnowsFabricPeer(const char* role, const FabricDirectPeer& peer) const;
   PeerDirectory* fabric_peers_ = nullptr;
-  // One owner-side copy at a time, and an abort or a repeated commit waits
-  // for it: both would otherwise answer while this node's GPU is still
-  // reading the writer's memory or writing pages the abort is about to free.
-  std::mutex fabric_direct_mutex_;
+  // The copies this node's GPU makes for other nodes share this lock, so the
+  // batches of several readers and writers are copied side by side. A push (a
+  // read of this node's tier) only reads pages its resolve holds in place; an
+  // owner pull (a write into this node's tier) only writes the pages of slots
+  // its commit has claimed. An abort takes the lock exclusively and waits for
+  // every copy in flight: it would otherwise answer while this node's GPU is
+  // still reading the writer's memory or writing pages the abort frees.
+  // On glibc std::shared_mutex lets a new copy in while an abort is waiting,
+  // so by itself it would keep the abort out for as long as copies overlap.
+  // Hence the gate: an abort holds fabric_direct_gate_ while it waits for the
+  // lock and lets it go once it has the lock, and a copy passes through the
+  // gate before it takes the lock. The price: once an abort is waiting, a copy
+  // that never returns holds back every later copy, not only the abort. And a
+  // path that shares the lock must not wait for a copy that has yet to pass
+  // the gate: a waiting abort holds that copy back, and the two would wait for
+  // each other. (A repeated commit waits for its slot under the lock: the
+  // commit filling that slot shares the lock already.)
+  std::shared_mutex fabric_direct_mutex_;
+  std::mutex fabric_direct_gate_;
+  // The slots owner pulls are filling: added under operation_mutex_ when a
+  // commit claims them, removed when that commit returns. A repeated commit of
+  // one of them waits for that, so it answers only once the first one's copy
+  // has finished. pulling_mutex_ is taken inside operation_mutex_ or alone.
+  std::mutex pulling_mutex_;
+  std::condition_variable pulling_done_;
+  std::set<std::pair<uint32_t, uint64_t>> pulling_slots_;
   std::atomic<uint64_t> pulled_writes_{0};
   std::atomic<uint64_t> pulled_bytes_{0};
   std::atomic<uint64_t> pushed_reads_{0};
