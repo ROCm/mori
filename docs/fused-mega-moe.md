@@ -116,7 +116,7 @@ MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max,
 | Argument | Meaning |
 |---|---|
 | `experts`, `topk` | expert count over all ranks (a multiple of the world size, at most 128 a rank) and top-k (1 to 16) |
-| `hidden`, `inter` | `H`, a multiple of 512 up to 7168, and `I`, a multiple of 256 up to 8192; a rank's W1 of `experts / P * I * H` bytes under 2 GiB |
+| `hidden`, `inter` | `H`, a multiple of 512 up to 7168 (8192 with `m_max` up to 1024), and `I`, a multiple of 256 up to 8192; a rank's W1 of `experts / P * I * H` bytes under 2 GiB |
 | `m_max` | the largest token count per rank and call, a power of two up to 32768. The windows are sized for it |
 | `expert_weights` | this rank's experts as a `MegaMoeWeights`; `None`: every call passes its layer's |
 | `act`, `swiglu_limit`, `swiglu_alpha`, `situ_beta`, `situ_linear_beta` | the activation (section 1), compiled into the kernels. `"swigluoai"` needs a `swiglu_limit`; `"situv2"` needs both betas and takes no limit |

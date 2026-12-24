@@ -140,6 +140,10 @@ def _is_fp4(w1, w1_scale) -> bool:
 def _shared_checked(w1, w1_scale, w2, w2_scale) -> MegaMoeSharedWeights:
     """The four tensors as contiguous ``uint8`` views, shapes checked (see :class:`MegaMoeSharedWeights`); block
     scales expanded to 1x32 rows."""
+    if w1_scale is None or w2_scale is None:
+        raise ValueError(
+            "shared expert: MXFP8 / MXFP4 weights need both scales, only bf16 has none"
+        )
     fp4 = _is_fp4(w1, w1_scale)
     t = [x.contiguous().view(torch.uint8) for x in (w1, w1_scale, w2, w2_scale)]
     if any(x.dim() != 2 for x in t):

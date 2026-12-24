@@ -93,6 +93,8 @@ _RET_PKT = (4, 2)
 _RET_PROG = 32
 #: the receive capacity's padding unit an expert, in rows
 _UNIT = 128
+#: the widest ``hidden`` whose 128-row GEMM1 tiles fit the LDS
+_WIDEST_128 = 7168
 _FP8_ROW_GROUP = 32
 #: a pass is halved until the return send buffer has room for this many times its rows (fp8, bf16 rows)
 _SEND_LEAST = (1, 4)
@@ -209,6 +211,19 @@ def _pass_tok(shape: Layout, max_tok: int, b16: bool) -> int:
             break
         max_tok //= 2
     return max_tok
+
+
+def _check_links(dev_comm, world: int) -> None:
+    """Every rank is in this rank's address space, with an SDMA queue to each."""
+    if dev_comm.lsa_size != world:
+        raise RuntimeError(
+            f"MegaMoeOp needs every rank in one LSA domain (one node); lsa_size={dev_comm.lsa_size}, world_size={world}"
+        )
+    if dev_comm.sdma_num_queue < 1:
+        raise RuntimeError(
+            "MegaMoeOp needs an SDMA queue per peer but the communicator has none: "
+            "build mori with BUILD_CCO_SDMA=ON and set MORI_ENABLE_SDMA=1"
+        )
 
 
 def _power_of_two(m_max: int) -> int:
@@ -393,6 +408,11 @@ class MegaMoeOp:
             fits64=fits64, fits_narrow=fits_narrow, merge_to=MERGE_MAX_TOKENS, uncached=uncached,
             shared=bool(self.shared_inter),
         )  # fmt: skip
+        if hidden > _WIDEST_128 and m_max >= self._choose.tile128_from:
+            raise ValueError(
+                f"hidden={hidden}: above {_WIDEST_128} only on an instance whose calls all run 64-row GEMM1 tiles (m_max up "
+                f"to 1024), got m_max={m_max}"
+            )
         # the combine that sums a token once its rows landed (no acquire: uncached windows)
         early = self._choose.tuning.early_combine
         early = not self._b16 if early is None else early
@@ -431,9 +451,9 @@ class MegaMoeOp:
             raise ValueError(f"{epr} experts per rank: their W1 ({epr * inter * hidden} B) is 2 GiB or more")
         if not 1 <= topk <= 16:
             raise ValueError(f"topk must be in [1, 16], got {topk}")
-        # GEMM1 loads a row's scales in 16-byte units (512 values); its LDS and the XCD lists set the limits
-        if hidden % 512 or hidden > 7168:
-            raise ValueError(f"hidden must be a multiple of 512 up to 7168, got {hidden}")
+        # GEMM1 loads a row's scales in 16-byte units (512 values); the XCD lists hold inter's column tiles
+        if hidden % 512 or hidden > 8192:
+            raise ValueError(f"hidden must be a multiple of 512 up to 8192, got {hidden}")
         if inter % 256 or inter > 8192:
             raise ValueError(f"inter must be a multiple of 256 up to 8192, got {inter}")
         if _power_of_two(m_max) > 1 << 15:
@@ -507,10 +527,13 @@ class MegaMoeOp:
         reqs.sdma_queue_count = 2
         # the return's device communicator: its signals apart from the dispatch's
         self.dev_comm = comm.create_dev_comm(reqs)
+        _check_links(self.dev_comm, world)  # _agree reads the peers' memory
         # the return window, with comb_inp behind it
         self.layout, self.off_comb = _return_layout(shape, self.max_tok, send_slack, self._b16)
         self._agree()  # before anything the ranks' arguments size
-        self.state = _gemm1.State(comm, comm.create_dev_comm(reqs), arena, self.num_cu, self.device)
+        dispatch_comm = comm.create_dev_comm(reqs)
+        _check_links(dispatch_comm, world)
+        self.state = _gemm1.State(comm, dispatch_comm, arena, self.num_cu, self.device)
         a = arena
         self.window = from_gpu_ptr(self.state.mem.ptr, (2 * a.n_rows, a.row_bytes), torch.uint8)
         self.tables = _receive_tables(shape, self.max_tok, self.device)
@@ -521,17 +544,6 @@ class MegaMoeOp:
         from_gpu_ptr(self.mem.ptr, (self.mem.size,), torch.uint8).zero_()
         # a second queue helps only on the link's other engine
         self._two_engines = self.dev_comm.sdma_num_queue >= 2 and self.dev_comm.sdma_paired_engines
-        for dc in (self.state.dev_comm, self.dev_comm):
-            if dc.sdma_num_queue < 1:
-                raise RuntimeError(
-                    "MegaMoeOp needs an SDMA queue per peer but the communicator has none: "
-                    "build mori with BUILD_CCO_SDMA=ON and set MORI_ENABLE_SDMA=1"
-                )
-            if dc.lsa_size != world:
-                raise RuntimeError(
-                    f"MegaMoeOp needs every rank in one LSA domain (one node); "
-                    f"lsa_size={dc.lsa_size}, world_size={world}"
-                )
         i32 = dict(dtype=torch.int32, device=self.device)
         # -1: no row for this slot; the combine puts it back after reading
         self.inv = from_gpu_ptr(self.mem.ptr + lay.off_inv, (lay.slot_cap,), torch.int32)

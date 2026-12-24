@@ -38,6 +38,7 @@ import argparse
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
@@ -125,6 +126,9 @@ MAX_TOKENS_NET = dict(hidden=2048, inter=256, experts=16, topk=1)
 #: and calls a layer
 STALE_NET = dict(hidden=7168, inter=256, topk=1)
 STALE_T, STALE_CALLS = 65, 50
+#: ``--case wide``: rows wider than the LDS holds of a 128-row GEMM1 tile
+WIDE_NET = dict(hidden=8192, inter=2048, topk=2)
+WIDE_M_MAX, WIDE_PLAN = 1024, (17, 256, 1024)
 #: ``--case small`` (m_max 256): every token bucket of the small path, 0 and the capacity.
 SMALL_M_MAX = 256
 SMALL_PLAN = (0, 1, 2, 3, 5, 8, 16, 24, 64, 128, 200, 256)
@@ -930,6 +934,17 @@ def case_layers(op, model, model_b, world, m=1024, canary=0):
     return {"ok": ok, "checks": checks}
 
 
+def case_wide(comm, model, world):
+    """``WIDE_NET`` on the largest instance that runs 64-row GEMM1 tiles only, both ``comb_rows``."""
+    res = {}
+    for rows in ("bf16", "fp8"):
+        w = model.packed
+        with _make(comm, WIDE_M_MAX, expert_weights=w, comb_rows=rows) as op:
+            op.warmup()
+            res[f"wide_{rows}"] = case_correct(op, model, world, WIDE_PLAN, (256,))
+    return res
+
+
 def case_stale(op, model, model_b, world):
     """Two layers in turn, back to back, on experts that do not fill a GEMM2 row tile: each call gives, bit for bit, the rows
     of the layer's second call in a row, which match the reference. (What an item reads of a neighbour's rows before
@@ -1250,7 +1265,8 @@ def case_reject(comm, world):
         # without weights: the shape's own check refuses, not the weights' sizes
         "shared_hidden_other_shape": dict(K3_SH2, expert_weights=None),
         "hidden_not_512": dict(hidden=H - 256, expert_weights=None),
-        "hidden_too_large": dict(hidden=7680),
+        "hidden_too_large": dict(hidden=8704),
+        "hidden_7680_with_128_row_tiles": dict(hidden=7680, m_max=2048, expert_weights=None),
         "inter_too_large": dict(inter=8448),
         "experts_not_divisible": dict(experts=E - 1, expert_weights=None),
         "topk_zero": dict(topk=0),
@@ -1328,6 +1344,19 @@ def case_reject(comm, world):
         out[name] = _outcome(
             lambda: MegaMoeOp(comm, **{**base, "expert_weights": None, **kw}).close()
         )
+    # a communicator over two nodes: refused before anything reads a peer's memory
+    two_nodes = SimpleNamespace(
+        rank=comm.rank,
+        nranks=world,
+        create_dev_comm=lambda _: SimpleNamespace(
+            lsa_size=world // 2, sdma_num_queue=2
+        ),
+    )
+    out["two_nodes"] = _outcome(lambda: MegaMoeOp(two_nodes, **base))
+    fp8 = torch.zeros((64, 64), **u8)
+    out["shared_fp8_no_scales"] = _outcome(
+        lambda: preshuffle_shared_weights(fp8, None, fp8, None)
+    )
     aiter_w = MegaMoeWeights.from_aiter(*shaped)
     out["from_aiter_ok"] = _outcome(
         lambda: MegaMoeOp(comm, **{**base, "expert_weights": aiter_w}).close()
@@ -1739,6 +1768,7 @@ def main():
             "big",
             "max_tokens",
             "stale",
+            "wide",
             "reject",
             "small",
             "fp8rows",
@@ -1796,7 +1826,7 @@ def main():
     # K3 with bf16 rows: case all's launch also runs case_edges, and case_big on an instance of two passes
     k3 = args.case == "all" and args.net == "k3" and args.comb_rows != "fp8"
     results = []
-    # several ops in one process (cases all, merged, spread, reject, small): MORI_FLUSH_L2_ON_UNCACHED_FREE
+    # several ops in one process (cases all, merged, spread, reject, small, wide): MORI_FLUSH_L2_ON_UNCACHED_FREE
     # (docs/fused-mega-moe.md)
     os.environ.setdefault("MORI_FLUSH_L2_ON_UNCACHED_FREE", "1")
     m_max = {
@@ -1814,6 +1844,8 @@ def main():
         NET.update(MAX_TOKENS_NET)
     if args.case == "stale":
         NET.update(STALE_NET, experts=128 * world)
+    if args.case == "wide":
+        NET.update(WIDE_NET, experts=4 * world)
     skw = dict(small=None if small else 0)
     if args.case == "shared":
         skw["shared_inter"] = NET["shared_inter"]
@@ -1852,6 +1884,9 @@ def main():
         if args.case == "merged":
             rows = args.comb_rows or "bf16"
             results.extend(case_merged(comm, model, world, rows).items())
+            return _report(results, rank, world)
+        if args.case == "wide":
+            results.extend(case_wide(comm, model, world).items())
             return _report(results, rank, world)
         if args.case == "spread":
             rows = args.comb_rows or "bf16"

@@ -296,6 +296,14 @@ def test_the_largest_token_count():
 
 
 @requires_world
+def test_rows_of_8192_values():
+    """hidden 8192 (4 experts a rank, inter 2048, top-2), which an instance of up to 1024 tokens takes: both ``comb_rows``."""
+    recs = _run_cases("--case", "wide")
+    assert set(recs) == {"wide_bf16", "wide_fp8"}, sorted(recs)
+    _every_ok(recs)
+
+
+@requires_world
 def test_items_do_not_read_scales_that_are_not_written_yet():
     """Two layers in turn, 100 calls in all, with 0 to 3 rows an expert: a GEMM2 item covers 256 rows, its expert has 64 with
     the padding, and the scales of the next experts' rows may still be those of the call before.
@@ -501,6 +509,8 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
         for key in (
             "hidden_not_512",
             "hidden_too_large",
+            "hidden_7680_with_128_row_tiles",
+            "shared_fp8_no_scales",
             "inter_too_large",
             "experts_not_divisible",
             "topk_zero",
@@ -535,6 +545,7 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
         ):
             assert r[key].startswith("rejected: ValueError"), r
         assert r["weights_not_preshuffled_type"].startswith("rejected: TypeError"), r
+        assert r["two_nodes"].startswith("rejected: RuntimeError"), r
         assert r["from_aiter_ok"] == "accepted", r
         assert r["experts_128_per_rank"] == "accepted", r
         assert r["k3"] == r["k3_small"] == r["k3_shared_hidden"] == "accepted", r
