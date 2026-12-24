@@ -223,6 +223,10 @@ void HostTierRegistration::Register() {
     if (i == 0) {
       for (const char* alias : piece.aliases) gatherable += alias != nullptr;
     }
+    piece.same_alias_everywhere =
+        !piece.aliases.empty() && piece.aliases.front() != nullptr &&
+        std::all_of(piece.aliases.begin(), piece.aliases.end(),
+                    [&piece](const char* alias) { return alias == piece.aliases.front(); });
 
     registered_bytes_.fetch_add(piece.bytes, std::memory_order_relaxed);
     registered_pieces_.store(i + 1, std::memory_order_release);
@@ -269,7 +273,9 @@ bool HostTierRegistration::GatherableOn(int device_id) const {
   return aliases[static_cast<size_t>(device_id)] != nullptr;
 }
 
-void* HostTierRegistration::DeviceAddress(const void* host_ptr, size_t size, int device_id) const {
+void* HostTierRegistration::DeviceAddress(const void* host_ptr, size_t size, int device_id,
+                                          bool* same_everywhere) const {
+  if (same_everywhere != nullptr) *same_everywhere = false;
   const Piece* piece = FindPiece(host_ptr, size);
   if (piece == nullptr || device_id < 0 ||
       static_cast<size_t>(device_id) >= piece->aliases.size()) {
@@ -277,6 +283,7 @@ void* HostTierRegistration::DeviceAddress(const void* host_ptr, size_t size, int
   }
   char* const alias = piece->aliases[static_cast<size_t>(device_id)];
   if (alias == nullptr) return nullptr;
+  if (same_everywhere != nullptr) *same_everywhere = piece->same_alias_everywhere;
   return alias + (reinterpret_cast<uintptr_t>(host_ptr) - reinterpret_cast<uintptr_t>(piece->base));
 }
 

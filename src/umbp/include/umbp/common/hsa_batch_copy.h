@@ -65,7 +65,11 @@ enum class HsaCopyStatus {
 // Scatter-gather copies on the SDMA copy engine, through ROCr's batch copy
 // (hsa_amd_memory_async_batch_copy): no kernel, no compute units, and the
 // fragments of one batch go to the engine back to back instead of one runtime
-// submission each.  Host <-> GPU, or GPU -> GPU between two devices.
+// submission each.  Host <-> GPU, or GPU -> GPU between two devices.  Between two
+// GPUs, fragments of 1 MiB and more on average go one hsa_amd_memory_async_copy each
+// instead: a batch op runs every batch from one source GPU on one engine, whatever
+// the destination, while ROCr puts single copies on the source's engine for each
+// destination, so copies from one GPU to several others run side by side.
 //
 // Off unless UMBP_HBM_COPY_HSA is set, and it also needs the ROCr mode that
 // HsaSdmaLinearB2bValue() names in HSA_SDMA_LINEAR_B2B: back-to-back, 1, on gfx9;
@@ -191,14 +195,64 @@ std::vector<int> HsaBatchRelayCandidates(int src_device, int dst_device, size_t 
 // UMBP_L1_HSA_BATCH asks for the batch copy and it is available.
 std::vector<int> L1HsaBatchRelayCandidates(int src_device, int dst_device, size_t bytes);
 
+// Host -> GPU relays.  ROCr runs a host -> GPU batch on the engine of the first entry's
+// destination agent (hsa_ext_amd.cpp: "H2D: ... route through the first one"), and that
+// agent need not hold the destination either: a relay GPU's engine reads the host through
+// its own mapping and its own host link, and writes the destination over the fabric.
+// UMBP_HBM_COPY_HSA_RELAY_H2D names these relays in the format of UMBP_HBM_COPY_HSA_RELAY
+// ("all" is every GPU but the destination; "pull" adds nothing, the destination's engine
+// is the first path anyway), with UMBP_HBM_COPY_HSA_RELAY_H2D_MIN_BYTES (default 1 MiB).
+// Off by default, and independent of UMBP_HBM_COPY_HSA_RELAY.  Each relay needs peer
+// access to the destination both ways, and must reach the host memory at the address
+// the destination uses (HbmCopyEngine relays only fragments in registered pieces that
+// every device maps at one address).
+//
+// The configured relays for a host -> GPU batch of `bytes`: never `dst_device` and no GPU
+// twice.  Empty for a host destination, for a batch below the minimum, with these relays
+// off, or with the batch copy not enabled.
+std::vector<int> HsaBatchH2DRelayCandidates(int dst_device, size_t bytes);
+
+// Busy engines.  A share of a batch waits behind whatever its engine is copying already,
+// and the batch for its slowest share.  On MI355X, GPU 5 -> GPU 1 over six relays took
+// 46 us for 12 MB alone, and about 1,000 us while three of the relays copied 49 MB host ->
+// GPU batches of their own; over the three idle relays only, 72 us.  The token "idle" in
+// UMBP_HBM_COPY_HSA_RELAY or UMBP_HBM_COPY_HSA_RELAY_H2D leaves out of a batch with relays
+// every path whose engine this process is already copying with, the first one (the
+// source's, or the destination's for host -> GPU) included; when every path is busy the
+// first one stays.  "Busy" is a copy in flight in HsaBatchCopy or one a ScopedCopyEngineUse
+// covers; other processes' copies are not seen.
+bool HsaBatchRelaySkipsBusy();     // "idle" in UMBP_HBM_COPY_HSA_RELAY
+bool HsaBatchH2DRelaySkipsBusy();  // "idle" in UMBP_HBM_COPY_HSA_RELAY_H2D
+
+// Marks `device`'s copy engine busy while it lives, for a copy HsaBatchCopy does not make
+// (a hipMemcpy).  -1 and unknown devices are ignored.
+class ScopedCopyEngineUse {
+ public:
+  explicit ScopedCopyEngineUse(int device);
+  ~ScopedCopyEngineUse();
+  ScopedCopyEngineUse(const ScopedCopyEngineUse&) = delete;
+  ScopedCopyEngineUse& operator=(const ScopedCopyEngineUse&) = delete;
+
+ private:
+  int device_;
+};
+
+// Paths left out of batches because their engine was busy, so far; for tests.
+uint64_t HsaBatchBusySkipCount();
+
 // Blocks until every fragment has landed.  `src_device` / `dst_device` are HIP
 // device ordinals, or -1 for host memory.  Fragments must not overlap.
-// `relay_devices` (GPU -> GPU only): the fragments are shared out evenly, in
-// order, between the source's engine and these GPUs' engines.  `dst_device` may be
-// one of them; `src_device`, a host side and repeats are ignored.  See the note on
-// relays above for what each of them must be able to reach.
+// `relay_devices` (GPU -> GPU, and host -> GPU): the fragments are shared out in order,
+// with about the same number of bytes to each, between the engine ROCr picks for the
+// batch (the source's, or the destination's for host -> GPU) and these GPUs' engines; a
+// fragment that crosses from one engine's share to the next is cut there, and a batch
+// under 64 KiB per engine uses fewer engines.  For GPU -> GPU
+// `dst_device` may be one of them; `src_device`, `dst_device` for host -> GPU, a host
+// destination and repeats are ignored.  See the notes on relays above for what each of
+// them must be able to reach.  `skip_busy`: leave out the busy paths, as above.
 HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyList& fragments,
-                           std::string* error, const std::vector<int>& relay_devices = {});
+                           std::string* error, const std::vector<int>& relay_devices = {},
+                           bool skip_busy = false);
 
 // Batches that went through at least one relay, so far; for tests.
 uint64_t HsaBatchRelayCount();

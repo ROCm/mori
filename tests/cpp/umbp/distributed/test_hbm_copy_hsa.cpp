@@ -249,9 +249,10 @@ TEST(HsaBatchCopy, BetweenTwoGpusThroughRelays) {
   (void)hipFree(to);
 }
 
-// A batch with fewer fragments than paths uses as many paths as it has fragments, and
-// one fragment is not relayed at all.
-TEST(HsaBatchCopy, RelaysAreNotUsedBeyondTheFragments) {
+// Paths share a batch by bytes: a batch under 64 KiB per path stays on the source's engine
+// whatever its fragment count, and one large fragment is cut between the paths and still
+// lands byte for byte, its neighbours untouched.
+TEST(HsaBatchCopy, RelaysShareBytesNotFragments) {
   SKIP_UNLESS_READY(2)
   const std::vector<int> relays = HsaBatchRelayCandidates(0, 1, 1ULL << 30);
   if (relays.empty()) GTEST_SKIP() << "no relay for GPU 0 -> 1 (UMBP_HBM_COPY_HSA_RELAY)";
@@ -259,7 +260,8 @@ TEST(HsaBatchCopy, RelaysAreNotUsedBeyondTheFragments) {
   devices.insert(devices.end(), relays.begin(), relays.end());
   EnablePeers(devices);
 
-  const size_t span = kStride * 2;
+  // Odd sizes, so the cuts are not all on 4 KiB boundaries.
+  const size_t big = (5ULL << 20) + 333, guard = 4096, span = guard + big + guard;
   std::vector<char> pattern(span);
   FillPattern(pattern.data(), span, 6);
   void *from = nullptr, *to = nullptr;
@@ -268,22 +270,32 @@ TEST(HsaBatchCopy, RelaysAreNotUsedBeyondTheFragments) {
   ASSERT_EQ(hipMemcpy(from, pattern.data(), span, hipMemcpyHostToDevice), hipSuccess);
   ASSERT_EQ(hipSetDevice(1), hipSuccess);
   ASSERT_EQ(hipMalloc(&to, span), hipSuccess);
-  ASSERT_EQ(hipMemset(to, 0, span), hipSuccess);
   ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
 
   std::string error;
   std::vector<char> landed(span);
-  for (const size_t count : {2, 1}) {
+  auto run = [&](const HsaCopyList& fragments, bool expect_relayed, const char* what) {
+    ASSERT_EQ(hipSetDevice(1), hipSuccess);
     ASSERT_EQ(hipMemset(to, 0, span), hipSuccess);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     const uint64_t relayed = HsaBatchRelayCount();
-    const HsaCopyList fragments =
-        Fragments(static_cast<char*>(from), static_cast<char*>(to), static_cast<int>(count));
     ASSERT_EQ(HsaBatchCopy(0, 1, fragments, &error, relays), HsaCopyStatus::kDone) << error;
-    EXPECT_EQ(HsaBatchRelayCount(), relayed + (count > 1 ? 1 : 0)) << count << " fragments";
+    EXPECT_EQ(HsaBatchRelayCount(), relayed + (expect_relayed ? 1 : 0)) << what;
     ASSERT_EQ(hipMemcpy(landed.data(), to, span, hipMemcpyDeviceToHost), hipSuccess);
-    ExpectFragments(landed.data(), pattern.data(), 0, "few fragments through relays",
-                    static_cast<int>(count));
+  };
+
+  // Two fragments of 8448 B: under 64 KiB per path, so no relay.
+  run(Fragments(static_cast<char*>(from), static_cast<char*>(to), 2), false, "two small");
+  ExpectFragments(landed.data(), pattern.data(), 0, "two small fragments", 2);
+
+  // One fragment of 5 MiB + 333 B: cut over every path.
+  HsaCopyList one;
+  one.Add(static_cast<char*>(from) + guard, static_cast<char*>(to) + guard, big);
+  run(one, true, "one large");
+  EXPECT_EQ(std::memcmp(landed.data() + guard, pattern.data() + guard, big), 0);
+  for (size_t j = 0; j < guard; ++j) {
+    ASSERT_EQ(landed[j], 0) << "before the fragment, byte " << j;
+    ASSERT_EQ(landed[guard + big + j], 0) << "after the fragment, byte " << j;
   }
   (void)hipFree(from);
   (void)hipFree(to);
@@ -305,6 +317,149 @@ TEST(HsaBatchCopy, RelayCandidatesLeaveOutEndpointsHostAndSmallBatches) {
   EXPECT_TRUE(HsaBatchRelayCandidates(-1, 1, 1ULL << 30).empty());  // a host side
   EXPECT_TRUE(HsaBatchRelayCandidates(0, -1, 1ULL << 30).empty());
   EXPECT_TRUE(HsaBatchRelayCandidates(1, 1, 1ULL << 30).empty());  // one device
+}
+
+// Which GPUs may be host -> GPU relays: the configured ones, never the destination, no
+// GPU twice, and only for a batch of at least the minimum size to a GPU.
+TEST(HsaBatchCopy, H2DRelayCandidatesLeaveOutTheDestinationAndSmallBatches) {
+  SKIP_UNLESS_READY(2)
+  const std::vector<int> relays = HsaBatchH2DRelayCandidates(1, 1ULL << 30);
+  if (relays.empty()) GTEST_SKIP() << "no relay for host -> GPU 1 (UMBP_HBM_COPY_HSA_RELAY_H2D)";
+  for (size_t i = 0; i < relays.size(); ++i) {
+    EXPECT_NE(relays[i], 1);
+    for (size_t j = 0; j < i; ++j) EXPECT_NE(relays[i], relays[j]);
+  }
+  EXPECT_TRUE(HsaBatchH2DRelayCandidates(1, 4096).empty());  // under the minimum
+  EXPECT_TRUE(HsaBatchH2DRelayCandidates(-1, 1ULL << 30).empty());
+}
+
+// UMBP_HBM_COPY_HSA_RELAY_H2D (the test_hbm_copy_hsa_relay_h2d run sets it): a host ->
+// GPU batch shared out over the destination's engine and the relays' engines lands in
+// full, and the relays were used.  A relay's engine reads the host at the address the
+// destination uses, so this needs every GPU involved to map the buffer at one address.
+TEST(HsaBatchCopy, HostToGpuThroughRelays) {
+  SKIP_UNLESS_READY(2)
+  const size_t span = kStride * kFragments;
+  const std::vector<int> relays = HsaBatchH2DRelayCandidates(1, span);
+  if (relays.empty()) GTEST_SKIP() << "no relay for host -> GPU 1 (UMBP_HBM_COPY_HSA_RELAY_H2D)";
+  std::vector<int> devices = {1};
+  devices.insert(devices.end(), relays.begin(), relays.end());
+  EnablePeers(devices);
+
+  HostBuffer host(span);
+  ASSERT_NE(host.data(), nullptr);
+  ASSERT_TRUE(host.Register());
+  ASSERT_EQ(hipSetDevice(1), hipSuccess);
+  char* const host_gpu = host.GpuAddress();
+  ASSERT_NE(host_gpu, nullptr);
+  for (const int relay : relays) {
+    ASSERT_EQ(hipSetDevice(relay), hipSuccess);
+    if (host.GpuAddress() != host_gpu) {
+      GTEST_SKIP() << "GPU " << relay << " maps the host buffer at another address";
+    }
+  }
+  FillPattern(host.data(), span, 9);
+  const std::vector<char> original(host.data(), host.data() + span);
+
+  void* to = nullptr;
+  ASSERT_EQ(hipSetDevice(1), hipSuccess);
+  ASSERT_EQ(hipMalloc(&to, span), hipSuccess);
+  ASSERT_EQ(hipMemset(to, 0, span), hipSuccess);
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+
+  std::string error;
+  const uint64_t relayed = HsaBatchRelayCount();
+  auto fragments = Fragments(host_gpu, static_cast<char*>(to));
+  ASSERT_EQ(HsaBatchCopy(-1, 1, fragments, &error, relays), HsaCopyStatus::kDone) << error;
+  EXPECT_EQ(HsaBatchRelayCount(), relayed + 1);
+  std::vector<char> landed(span);
+  ASSERT_EQ(hipMemcpy(landed.data(), to, span, hipMemcpyDeviceToHost), hipSuccess);
+  ExpectFragments(landed.data(), original.data(), 0, "host to gpu through relays");
+  (void)hipFree(to);
+}
+
+// With skip_busy, the paths whose engine is in use are left out, the source's included,
+// and the batch lands over the others; with every path busy it goes over the source's
+// engine alone; without skip_busy a busy engine is used as before.
+TEST(HsaBatchCopy, BusyEnginesAreLeftOut) {
+  SKIP_UNLESS_READY(3)
+  const size_t span = kStride * kFragments;
+  EnablePeers({0, 1, 2});
+  std::vector<char> pattern(span);
+  FillPattern(pattern.data(), span, 11);
+  void *from = nullptr, *to = nullptr;
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  ASSERT_EQ(hipMalloc(&from, span), hipSuccess);
+  ASSERT_EQ(hipMemcpy(from, pattern.data(), span, hipMemcpyHostToDevice), hipSuccess);
+  ASSERT_EQ(hipSetDevice(1), hipSuccess);
+  ASSERT_EQ(hipMalloc(&to, span), hipSuccess);
+  auto fragments = Fragments(static_cast<char*>(from), static_cast<char*>(to));
+  const std::vector<int> relays = {1, 2};  // the destination's engine (pull) and GPU 2's
+  std::vector<char> landed(span);
+  auto copy = [&](bool skip_busy, uint64_t skipped, bool relayed, const char* what) {
+    ASSERT_EQ(hipMemset(to, 0, span), hipSuccess);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    const uint64_t skips = HsaBatchBusySkipCount();
+    const uint64_t relays_before = HsaBatchRelayCount();
+    std::string error;
+    ASSERT_EQ(HsaBatchCopy(0, 1, fragments, &error, relays, skip_busy), HsaCopyStatus::kDone)
+        << what << ": " << error;
+    EXPECT_EQ(HsaBatchBusySkipCount(), skips + skipped) << what;
+    EXPECT_EQ(HsaBatchRelayCount(), relays_before + (relayed ? 1 : 0)) << what;
+    ASSERT_EQ(hipMemcpy(landed.data(), to, span, hipMemcpyDeviceToHost), hipSuccess);
+    ExpectFragments(landed.data(), pattern.data(), 0, what);
+  };
+  {
+    const ScopedCopyEngineUse busy(0);
+    copy(true, 1, true, "the source's engine busy");
+  }
+  {
+    const ScopedCopyEngineUse busy0(0), busy1(1), busy2(2);
+    copy(true, 2, false, "every engine busy");
+  }
+  {
+    const ScopedCopyEngineUse busy(0);
+    copy(false, 0, true, "busy, without skip_busy");
+  }
+  copy(true, 0, true, "nothing busy");
+  (void)hipFree(from);
+  (void)hipFree(to);
+}
+
+// Host -> GPU with skip_busy: a busy destination engine is left out and the relay copies
+// the whole batch.
+TEST(HsaBatchCopy, HostToGpuLeavesOutABusyDestinationEngine) {
+  SKIP_UNLESS_READY(2)
+  const size_t span = kStride * kFragments;
+  EnablePeers({0, 1});
+  HostBuffer host(span);
+  ASSERT_NE(host.data(), nullptr);
+  ASSERT_TRUE(host.Register());
+  ASSERT_EQ(hipSetDevice(1), hipSuccess);
+  char* const host_gpu = host.GpuAddress();
+  ASSERT_NE(host_gpu, nullptr);
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  if (host.GpuAddress() != host_gpu) GTEST_SKIP() << "GPU 0 maps the host buffer elsewhere";
+  FillPattern(host.data(), span, 12);
+  const std::vector<char> original(host.data(), host.data() + span);
+  void* to = nullptr;
+  ASSERT_EQ(hipSetDevice(1), hipSuccess);
+  ASSERT_EQ(hipMalloc(&to, span), hipSuccess);
+  ASSERT_EQ(hipMemset(to, 0, span), hipSuccess);
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+
+  const uint64_t skips = HsaBatchBusySkipCount();
+  std::string error;
+  {
+    const ScopedCopyEngineUse busy(1);
+    auto fragments = Fragments(host_gpu, static_cast<char*>(to));
+    ASSERT_EQ(HsaBatchCopy(-1, 1, fragments, &error, {0}, true), HsaCopyStatus::kDone) << error;
+  }
+  EXPECT_EQ(HsaBatchBusySkipCount(), skips + 1);
+  std::vector<char> landed(span);
+  ASSERT_EQ(hipMemcpy(landed.data(), to, span, hipMemcpyDeviceToHost), hipSuccess);
+  ExpectFragments(landed.data(), original.data(), 0, "host to gpu over the relay alone");
+  (void)hipFree(to);
 }
 
 // The destination's own engine as the second path ("pull"), whatever the variable says:
@@ -592,6 +747,66 @@ TEST(HbmCopyEngineHsa, SubmitTakesRegisteredPlansThroughTheBatchCopy) {
   before = HsaBatchCopyCount();
   SubmitAll(engine, PlanFragments(engine, gpu_ref, host_ref, kFragments));
   EXPECT_EQ(HsaBatchCopyCount(), before + 1);
+  ExpectFragments(host.data(), original.data(), 0, "from the device");
+  (void)hipFree(device);
+}
+
+// With UMBP_HBM_COPY_HSA_RELAY_H2D (the test_hbm_copy_hsa_relay_h2d run), a host -> GPU
+// plan in a registered region goes over the relays when every GPU maps the region at
+// one address, and lands in full either way; GPU -> host is never relayed.
+TEST(HbmCopyEngineHsa, HostToGpuPlansGoOverH2DRelays) {
+  SKIP_UNLESS_READY(2)
+  const size_t span = kStride * kFragments;
+  if (HsaBatchH2DRelayCandidates(1, span / 2).empty()) {
+    GTEST_SKIP() << "no relay for host -> GPU 1 (UMBP_HBM_COPY_HSA_RELAY_H2D)";
+  }
+  HostBuffer host(span);
+  ASSERT_NE(host.data(), nullptr);
+  FillPattern(host.data(), span, 10);
+  const std::vector<char> original(host.data(), host.data() + span);
+
+  HbmCopyEngine engine;
+  engine.AddHostGatherRegion(host.data(), span);
+  int devices = 0;
+  ASSERT_EQ(hipGetDeviceCount(&devices), hipSuccess);
+  bool same_everywhere = true;
+  void* first = nullptr;
+  for (int device = 0; device < devices && same_everywhere; ++device) {
+    ASSERT_EQ(hipSetDevice(device), hipSuccess);
+    void* alias = nullptr;
+    same_everywhere = hipHostGetDevicePointer(&alias, host.data(), 0) == hipSuccess &&
+                      alias != nullptr && (first == nullptr || alias == first);
+    if (first == nullptr) first = alias;
+  }
+  (void)hipGetLastError();
+
+  void* device = nullptr;
+  ASSERT_EQ(hipSetDevice(1), hipSuccess);
+  ASSERT_EQ(hipMalloc(&device, span), hipSuccess);
+  ASSERT_EQ(hipMemset(device, 0, span), hipSuccess);
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // the copy waits for no stream
+  const auto host_ref = TransferRef::HostBytes(host.data(), span);
+  const auto gpu_ref = TransferRef::HostBytes(device, span, mori::io::MemoryLocationType::GPU, 1);
+
+  uint64_t before = HsaBatchCopyCount();
+  uint64_t relayed = HsaBatchRelayCount();
+  SubmitAll(engine, PlanFragments(engine, host_ref, gpu_ref, kFragments));
+  if (HsaBatchCopyCount() == before) {
+    (void)hipFree(device);
+    GTEST_SKIP() << "host region not registered on this device";
+  }
+  EXPECT_EQ(HsaBatchRelayCount(), relayed + (same_everywhere ? 1 : 0))
+      << "every GPU maps the host region at one address: " << same_everywhere;
+  std::vector<char> on_device(span);
+  ASSERT_EQ(hipMemcpy(on_device.data(), device, span, hipMemcpyDeviceToHost), hipSuccess);
+  ExpectFragments(on_device.data(), original.data(), 0, "to the device");
+
+  std::memset(host.data(), 0, span);
+  before = HsaBatchCopyCount();
+  relayed = HsaBatchRelayCount();
+  SubmitAll(engine, PlanFragments(engine, gpu_ref, host_ref, kFragments));
+  EXPECT_EQ(HsaBatchCopyCount(), before + 1);
+  EXPECT_EQ(HsaBatchRelayCount(), relayed) << "GPU -> host is not relayed";
   ExpectFragments(host.data(), original.data(), 0, "from the device");
   (void)hipFree(device);
 }

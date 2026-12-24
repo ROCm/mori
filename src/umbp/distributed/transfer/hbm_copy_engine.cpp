@@ -478,7 +478,8 @@ void WarnNotTakenOnce(int src_device, int dst_device, const std::string& error) 
 // old way.  One that may still be in flight fails every plan in it: their
 // destinations cannot be rewritten.
 std::vector<TransferPlan> TakeHsaPlans(
-    std::vector<TransferPlan> plans, const std::function<void*(const void*, size_t, int)>& map_host,
+    std::vector<TransferPlan> plans,
+    const std::function<void*(const void*, size_t, int, bool*)>& map_host,
     std::vector<TransferFailure>* failures) {
   // Keyed by (source device, destination device); -1 is the host.  Kept by the thread
   // between calls, so that the fragment lists are not grown from empty every time (with
@@ -488,12 +489,15 @@ std::vector<TransferPlan> TakeHsaPlans(
     HsaCopyList fragments;
     std::vector<size_t> plan_indices;
     size_t bytes = 0;
+    // Every host side is in a piece that every device maps at one address.
+    bool host_same_everywhere = true;
   };
   thread_local std::map<std::pair<int, int>, Batch> batches;
   for (auto& [devices, batch] : batches) {
     batch.fragments.Truncate(0);
     batch.plan_indices.clear();
     batch.bytes = 0;
+    batch.host_same_everywhere = true;
   }
   const bool any_shape = HsaBatchCopyAnyShape();
 
@@ -526,6 +530,7 @@ std::vector<TransferPlan> TakeHsaPlans(
     // fragments back out.
     Batch& batch = batches[std::make_pair(src_device, dst_device)];
     const size_t before = batch.fragments.size();
+    bool host_same_everywhere = true;
     if (kind == hipMemcpyDeviceToDevice) {
       for (size_t i = 0; i < plan.sizes.size(); ++i) {
         batch.fragments.Add(src + plan.src_offsets[i], dst + plan.dst_offsets[i], plan.sizes[i]);
@@ -535,10 +540,12 @@ std::vector<TransferPlan> TakeHsaPlans(
       const int device_id = DeviceFor(plan);
       for (size_t i = 0; eligible && i < plan.sizes.size(); ++i) {
         const void* host_side = host_is_src ? src + plan.src_offsets[i] : dst + plan.dst_offsets[i];
+        bool same = false;
         void* const gpu_side =
-            device_id >= 0 ? map_host(host_side, plan.sizes[i], device_id) : nullptr;
+            device_id >= 0 ? map_host(host_side, plan.sizes[i], device_id, &same) : nullptr;
         eligible = gpu_side != nullptr;
         if (!eligible) break;
+        host_same_everywhere = host_same_everywhere && same;
         if (host_is_src) {
           batch.fragments.Add(gpu_side, dst + plan.dst_offsets[i], plan.sizes[i]);
         } else {
@@ -552,6 +559,7 @@ std::vector<TransferPlan> TakeHsaPlans(
     }
     batch.plan_indices.push_back(p);
     batch.bytes += bytes;
+    batch.host_same_everywhere = batch.host_same_everywhere && host_same_everywhere;
   }
 
   // A plan is settled when its batch is done or failed; the others go on.
@@ -577,7 +585,21 @@ std::vector<TransferPlan> TakeHsaPlans(
         relays.push_back(relay);
       }
     }
-    switch (HsaBatchCopy(src_device, dst_device, batch.fragments, &error, relays)) {
+    // Host -> GPU the batch may be shared out over relay GPUs as well
+    // (UMBP_HBM_COPY_HSA_RELAY_H2D).  A relay's engine reads the host at the
+    // destination's address for it, so only when every host side is in a piece that
+    // every device maps at one address, and writes the destination, so only with peer
+    // access between the relay and the destination both ways.
+    if (src_device < 0 && batch.host_same_everywhere) {
+      for (const int relay : HsaBatchH2DRelayCandidates(dst_device, batch.bytes)) {
+        if (PeerAccessReady(relay, dst_device) && PeerAccessReady(dst_device, relay)) {
+          relays.push_back(relay);
+        }
+      }
+    }
+    // With "idle" in the relay variable, the paths on busy engines are left out.
+    const bool skip_busy = src_device < 0 ? HsaBatchH2DRelaySkipsBusy() : HsaBatchRelaySkipsBusy();
+    switch (HsaBatchCopy(src_device, dst_device, batch.fragments, &error, relays, skip_busy)) {
       case HsaCopyStatus::kDone:
         for (const size_t p : batch.plan_indices) settled[p] = 1;
         if (debug) {
@@ -697,11 +719,13 @@ bool HbmCopyEngine::HostRegionDevicePiece(const void* ptr, int device_id,
   return false;
 }
 
-void* HbmCopyEngine::HostRegionDeviceAddress(const void* ptr, size_t size, int device_id) const {
+void* HbmCopyEngine::HostRegionDeviceAddress(const void* ptr, size_t size, int device_id,
+                                             bool* same_everywhere) const {
+  if (same_everywhere != nullptr) *same_everywhere = false;
   std::lock_guard<std::mutex> lock(host_regions_mutex_);
   for (const auto& region : host_regions_) {
     if (region == nullptr) continue;
-    if (void* alias = region->DeviceAddress(ptr, size, device_id)) return alias;
+    if (void* alias = region->DeviceAddress(ptr, size, device_id, same_everywhere)) return alias;
   }
   return nullptr;
 }
@@ -1035,7 +1059,12 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
   }
 
   if (HsaBatchCopyEnabled()) {
-    plans = TakeHsaPlans(std::move(plans), map_host, &failures);
+    plans = TakeHsaPlans(
+        std::move(plans),
+        [this](const void* ptr, size_t bytes, int device, bool* same_everywhere) {
+          return HostRegionDeviceAddress(ptr, bytes, device, same_everywhere);
+        },
+        &failures);
     if (plans.empty()) {
       if (device_touched && entry_device >= 0) (void)hipSetDevice(entry_device);
       return std::make_unique<SettledHandle>(std::move(failures));
@@ -1090,6 +1119,8 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
     const auto started = std::chrono::steady_clock::now();
     hipError_t err = hipSuccess;
     const size_t piece = HostRegistrationChunkBytes();
+    // The device's copy engine is busy meanwhile: batches with "idle" relays keep off it.
+    const ScopedCopyEngineUse engine_use(want_device);
     for (size_t i = 0; i < plan.sizes.size();) {
       // Never across a host registration piece: the builder split there, and a
       // merged call fails with "invalid argument" (CoalescedRunEnd).

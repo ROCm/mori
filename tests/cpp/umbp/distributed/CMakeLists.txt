@@ -687,6 +687,17 @@ set_tests_properties(
   test_transfer_engine_hsa_pull
   PROPERTIES ENVIRONMENT
              "UMBP_HBM_COPY_HSA=1;HSA_SDMA_LINEAR_B2B=1;UMBP_HBM_COPY_HSA_RELAY=pull")
+# Host -> GPU relays (UMBP_HBM_COPY_HSA_RELAY_H2D): the host -> GPU relay cases run,
+# and the engine test again, so that every host -> GPU copy HbmCopyEngine takes
+# through the batch copy goes over relays.
+add_test(NAME test_hbm_copy_hsa_relay_h2d COMMAND test_hbm_copy_hsa)
+set_tests_properties(test_hbm_copy_hsa_relay_h2d PROPERTIES ENVIRONMENT
+                                                            "UMBP_HBM_COPY_HSA_RELAY_H2D=all")
+add_test(NAME test_transfer_engine_hsa_relay_h2d COMMAND test_transfer_engine)
+set_tests_properties(
+  test_transfer_engine_hsa_relay_h2d
+  PROPERTIES ENVIRONMENT
+             "UMBP_HBM_COPY_HSA=1;HSA_SDMA_LINEAR_B2B=1;UMBP_HBM_COPY_HSA_RELAY_H2D=all")
 
 # test_ssd_backend — SSD as a MediumBackend, staged through registered host
 # DRAM: Put spills to the tier, Get stages back under a read lease, and the

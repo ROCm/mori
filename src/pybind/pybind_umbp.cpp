@@ -19,15 +19,18 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include <hip/hip_runtime_api.h>
 #include <pybind11/functional.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
 #include <cstdint>
 #include <sstream>
+#include <stdexcept>
 
 #include "src/pybind/mori.hpp"
 #include "umbp/common/config.h"
+#include "umbp/common/hsa_batch_copy.h"
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/distributed_client.h"
 #include "umbp/distributed/master/master_client.h"
@@ -40,7 +43,101 @@ namespace py = pybind11;
 namespace mori {
 using namespace umbp;
 
+namespace {
+
+// Copies fragment i from src_ptrs[i] to dst_ptrs[i] (sizes[i] bytes) on SDMA engines and
+// blocks until all have landed.
+std::string HbmBatchCopyPy(int src_device, int dst_device, const std::vector<uint64_t>& src_ptrs,
+                           const std::vector<uint64_t>& dst_ptrs,
+                           const std::vector<uint64_t>& sizes, const std::vector<int>& relays,
+                           bool skip_busy) {
+  if (src_ptrs.size() != dst_ptrs.size() || src_ptrs.size() != sizes.size()) {
+    throw std::invalid_argument("src_ptrs, dst_ptrs and sizes must have the same length");
+  }
+  if (!HsaBatchCopyAvailable()) {
+    throw std::runtime_error(
+        "HSA batch copy is not available: ROCr has no batch copy, or HSA_SDMA_LINEAR_B2B="
+        "sdma_linear_b2b_value() was not in the environment before the first HIP call, "
+        "or an earlier batch failed");
+  }
+  HsaCopyList list;
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    list.Add(reinterpret_cast<const void*>(src_ptrs[i]), reinterpret_cast<void*>(dst_ptrs[i]),
+             sizes[i]);
+  }
+  std::string error;
+  HsaCopyStatus status;
+  {
+    py::gil_scoped_release release;
+    status = HsaBatchCopy(src_device, dst_device, list, &error, relays, skip_busy);
+  }
+  switch (status) {
+    case HsaCopyStatus::kDone:
+      return "done";
+    case HsaCopyStatus::kNotTaken:
+      return "not_taken";
+    case HsaCopyStatus::kFailed:
+      break;
+  }
+  throw std::runtime_error("HSA batch copy failed (a copy may still be in flight): " + error);
+}
+
+// Peer access both ways between every two of `devices`, which HsaBatchCopy needs for the
+// source, the destination and each relay.  Already enabled is not an error.
+void HbmEnablePeerAccess(const std::vector<int>& devices) {
+  int current = 0;
+  if (hipGetDevice(&current) != hipSuccess) throw std::runtime_error("hipGetDevice failed");
+  for (int a : devices) {
+    if (hipSetDevice(a) != hipSuccess) {
+      (void)hipSetDevice(current);
+      throw std::runtime_error("hipSetDevice(" + std::to_string(a) + ") failed");
+    }
+    for (int b : devices) {
+      if (a == b) continue;
+      const hipError_t e = hipDeviceEnablePeerAccess(b, 0);
+      if (e != hipSuccess && e != hipErrorPeerAccessAlreadyEnabled) {
+        (void)hipSetDevice(current);
+        throw std::runtime_error("hipDeviceEnablePeerAccess " + std::to_string(a) + " -> " +
+                                 std::to_string(b) + ": " + hipGetErrorString(e));
+      }
+      (void)hipGetLastError();
+    }
+  }
+  (void)hipSetDevice(current);
+}
+
+// UMBP's HBM copy on SDMA engines (HsaBatchCopy) between GPUs, with optional relay GPUs.
+// Not HbmCopyEngine itself: the caller names the relays, and every batch goes to SDMA.
+struct HbmCopyPy {};
+
+void RegisterUmbpHbmCopy(py::module_& m) {
+  py::class_<HbmCopyPy>(m, "UMBPHbmCopy",
+                        "UMBP HBM copy between GPUs on SDMA engines (HsaBatchCopy), with "
+                        "optional relay GPUs")
+      .def_static("sdma_linear_b2b_value", &HsaSdmaLinearB2bValue,
+                  "The HSA_SDMA_LINEAR_B2B value this host needs. Reads KFD topology only, "
+                  "so a launcher can call it before the first HIP call to set the variable.")
+      .def_static("available", &HsaBatchCopyAvailable,
+                  "Whether batch copies can run in this process (ROCr API, "
+                  "HSA_SDMA_LINEAR_B2B, HSA agents, no earlier failure)")
+      .def_static("batch_copy", &HbmBatchCopyPy, py::arg("src_device"), py::arg("dst_device"),
+                  py::arg("src_ptrs"), py::arg("dst_ptrs"), py::arg("sizes"),
+                  py::arg("relays") = std::vector<int>{}, py::arg("skip_busy") = false,
+                  "Copy fragments src_device -> dst_device (HIP ordinals) on SDMA engines and "
+                  "wait; with relays, each engine gets about the same number of bytes. Returns "
+                  "'done', or 'not_taken' when nothing was copied; raises on failure. Releases "
+                  "the GIL.")
+      .def_static("enable_peer_access", &HbmEnablePeerAccess, py::arg("devices"))
+      .def_static("copy_count", &HsaBatchCopyCount, "Batches completed so far")
+      .def_static("relay_count", &HsaBatchRelayCount,
+                  "Batches that went through at least one relay so far");
+}
+
+}  // namespace
+
 void RegisterMoriUmbp(py::module_& m) {
+  RegisterUmbpHbmCopy(m);
+
   py::enum_<HostBufferBacking>(m, "UMBPHostBufferBacking")
       .value("Anonymous", HostBufferBacking::kAnonymous)
       .value("AnonymousHugetlb", HostBufferBacking::kAnonymousHugetlb)

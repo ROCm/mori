@@ -86,6 +86,38 @@ const char* HsaSdmaLinearB2bValue() { return HostGpusAreGfx125() ? "0" : "1"; }
 // and of up to 8000 on gfx950.
 size_t HsaBatchCopyEntriesPerOp() { return 4096; }
 
+namespace {
+
+// Copies in flight per device's copy engine, in this process.
+constexpr int kTrackedDevices = 64;
+std::atomic<int>* EngineUses() {
+  static std::atomic<int>* uses = new std::atomic<int>[kTrackedDevices]();
+  return uses;
+}
+
+bool Tracked(int device) { return device >= 0 && device < kTrackedDevices; }
+
+void AddEngineUse(int device, int delta) {
+  if (Tracked(device)) EngineUses()[device].fetch_add(delta, std::memory_order_relaxed);
+}
+
+bool EngineBusy(int device) {
+  return Tracked(device) && EngineUses()[device].load(std::memory_order_relaxed) > 0;
+}
+
+std::atomic<uint64_t>& BusySkips() {
+  static std::atomic<uint64_t> skips{0};
+  return skips;
+}
+
+}  // namespace
+
+ScopedCopyEngineUse::ScopedCopyEngineUse(int device) : device_(device) { AddEngineUse(device_, 1); }
+
+ScopedCopyEngineUse::~ScopedCopyEngineUse() { AddEngineUse(device_, -1); }
+
+uint64_t HsaBatchBusySkipCount() { return BusySkips().load(std::memory_order_relaxed); }
+
 #ifndef HSA_AMD_MEMORY_COPY_OP_VERSION
 
 // The installed ROCr headers predate hsa_amd_memory_async_batch_copy.
@@ -96,8 +128,11 @@ bool HsaBatchCopyRequested() { return false; }
 bool HsaBatchCopyAnyShape() { return false; }
 std::vector<int> HsaBatchRelayCandidates(int, int, size_t) { return {}; }
 std::vector<int> L1HsaBatchRelayCandidates(int, int, size_t) { return {}; }
+std::vector<int> HsaBatchH2DRelayCandidates(int, size_t) { return {}; }
+bool HsaBatchRelaySkipsBusy() { return false; }
+bool HsaBatchH2DRelaySkipsBusy() { return false; }
 HsaCopyStatus HsaBatchCopy(int, int, const HsaCopyList&, std::string* error,
-                           const std::vector<int>&) {
+                           const std::vector<int>&, bool) {
   *error = "ROCr headers have no hsa_amd_memory_async_batch_copy";
   return HsaCopyStatus::kNotTaken;
 }
@@ -114,6 +149,12 @@ namespace {
 
 // A batch not finished by then is given up on.
 constexpr uint64_t kGiveUpSeconds = 30;
+// Dealing a batch out over several paths: the fewest bytes worth a path of its own, and the
+// boundary a fragment is cut at where it crosses from one path's run to the next.
+constexpr uint64_t kMinPathShareBytes = 64ULL << 10;
+constexpr size_t kCutAlignBytes = 4096;
+// Mean fragment size from which a GPU -> GPU path goes copy by copy (see SubmitPath).
+constexpr uint64_t kEachCopyMinFragmentBytes = 1ULL << 20;
 
 // HIP device ordinal -> HSA agent, and the host's agent.
 struct Agents {
@@ -267,6 +308,23 @@ struct PathOps {
 int WaitFor(hsa_signal_t signal, uint64_t timestamp_hz,
             std::chrono::steady_clock::time_point give_up) {
   const uint64_t slice = timestamp_hz / 10;  // wake up now and then to look at the clock
+  // UMBP_HSA_WAIT_SLEEP_US > 0: look at the signal, then sleep that long, instead of
+  // spinning.  A GPU-only signal has no interrupt to block on, so every waiting call takes
+  // a core; with more waiting calls than cores (an EPLB layer over relays: 8 ranks x 9+
+  // calls in a 64-CPU cpuset) the late calls are submitted late.  5 to 50 us give the same.
+  static const int sleep_us = [] {
+    const char* v = std::getenv("UMBP_HSA_WAIT_SLEEP_US");
+    return v == nullptr ? 0 : std::atoi(v);
+  }();
+  if (sleep_us > 0) {
+    for (;;) {
+      const auto ready = hsa_signal_load_scacquire(signal);
+      if (ready < 0) return -1;
+      if (ready < 1) return 0;
+      if (std::chrono::steady_clock::now() >= give_up) return 1;
+      std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+    }
+  }
   for (;;) {
     const auto ready = hsa_signal_load_scacquire(signal);
     if (ready < 0) return -1;
@@ -285,8 +343,128 @@ int WaitFor(hsa_signal_t signal, uint64_t timestamp_hz,
 // straight from `list`.  Sets path->used to the ops this call started on; one that did not
 // go out has `submitted` false.  Stops at the first op that does not go out and returns why;
 // "" when all went out.
+//
+// Large fragments between two different GPUs go one hsa_amd_memory_async_copy each instead:
+// ROCr puts such a copy on the source's engine for that destination, while a batch op runs
+// every batch from one source on one engine, whatever the destination (MI355X, GPU 0 -> 7
+// GPUs at once: 61 GB/s in batch ops, 360 GB/s copy by copy).  Each copy seems to cost the
+// engine 7-10 us besides its bytes (one pair, against a batch op: 4 fragments +27 us, 192
+// fragments +1.9 ms), so fragments that continue one another in both source and
+// destination (e.g. consecutive rows of one tensor) go as one copy.  The copies of the path
+// share one signal, set to their count; each copy takes 1 off it.
+//
+// The copies of a pair go round-robin over two engines where ROCr recommends a single one for
+// the pair (MI355X): that engine and the next, so that one runs while the other closes a copy
+// (one pair, 24 fragments of 4.5 MiB: 54.8 GB/s on one engine, 61.7 on two; GPU 0 -> 7 GPUs:
+// 381 -> 426 GB/s).  The next engine is left out when ROCr recommends it to another peer of the
+// source.  Elsewhere (gfx1250 recommends every engine) ROCr picks the engine as before.
+struct PairEngines {
+  hsa_amd_sdma_engine_id_t ids[2];
+  int count = 0;  // 0: hsa_amd_memory_async_copy picks
+};
+
+PairEngines EnginesFor(hsa_agent_t src_agent, hsa_agent_t dst_agent) {
+  static std::mutex mutex;
+  static std::vector<std::pair<std::pair<uint64_t, uint64_t>, PairEngines> > cache;
+  std::lock_guard<std::mutex> lock(mutex);
+  for (const auto& entry : cache) {
+    if (entry.first.first == src_agent.handle && entry.first.second == dst_agent.handle) {
+      return entry.second;
+    }
+  }
+  PairEngines engines;
+  uint32_t rec = 0;
+  if (hsa_amd_memory_get_preferred_copy_engine(dst_agent, src_agent, &rec) == HSA_STATUS_SUCCESS &&
+      rec != 0 && (rec & (rec - 1)) == 0) {
+    engines.ids[0] = static_cast<hsa_amd_sdma_engine_id_t>(rec);
+    engines.count = 1;
+    const uint32_t next = rec << 1;
+    bool taken = next > HSA_AMD_SDMA_ENGINE_15;
+    for (const hsa_agent_t peer : GetAgents().gpu) {
+      if (taken) break;
+      if (peer.handle == 0 || peer.handle == src_agent.handle) continue;
+      uint32_t peer_rec = 0;
+      if (hsa_amd_memory_get_preferred_copy_engine(peer, src_agent, &peer_rec) ==
+              HSA_STATUS_SUCCESS &&
+          (peer_rec & next) != 0) {
+        taken = true;
+      }
+    }
+    if (!taken) {
+      engines.ids[1] = static_cast<hsa_amd_sdma_engine_id_t>(next);
+      engines.count = 2;
+    }
+  }
+  cache.push_back({{src_agent.handle, dst_agent.handle}, engines});
+  return engines;
+}
+
+std::string SubmitEachCopy(const HsaCopyList& list, size_t first, size_t count,
+                           hsa_agent_t src_agent, hsa_agent_t dst_agent, PathOps* path) {
+  struct Piece {
+    const char* src;
+    char* dst;
+    size_t bytes;
+  };
+  thread_local std::vector<Piece> pieces;
+  pieces.clear();
+  for (size_t at = first; at < first + count; ++at) {
+    pieces.push_back({static_cast<const char*>(list.src()[at]), static_cast<char*>(list.dst()[at]),
+                      list.bytes()[at]});
+  }
+  // Fragments do not overlap, so a fragment's continuation in the source, if any, is the
+  // next one in source order.
+  std::sort(pieces.begin(), pieces.end(),
+            [](const Piece& a, const Piece& b) { return a.src < b.src; });
+  size_t copies = 0;
+  for (const Piece& p : pieces) {
+    Piece* last = copies > 0 ? &pieces[copies - 1] : nullptr;
+    if (last != nullptr && last->src + last->bytes == p.src && last->dst + last->bytes == p.dst) {
+      last->bytes += p.bytes;
+    } else {
+      pieces[copies++] = p;
+    }
+  }
+
+  if (path->ops.empty()) path->ops.emplace_back();
+  path->used = 1;
+  Op& op = path->ops[0];
+  op.submitted = false;
+  if (op.signal.handle == 0 && !Signals().Acquire(&op.signal)) {
+    return "hsa_amd_signal_create failed";
+  }
+  const PairEngines engines = EnginesFor(src_agent, dst_agent);
+  hsa_signal_store_relaxed(op.signal, static_cast<hsa_signal_value_t>(copies));
+  for (size_t i = 0; i < copies; ++i) {
+    const Piece& p = pieces[i];
+    const hsa_status_t status = engines.count == 0
+                                    ? hsa_amd_memory_async_copy(p.dst, dst_agent, p.src, src_agent,
+                                                                p.bytes, 0, nullptr, op.signal)
+                                    : hsa_amd_memory_async_copy_on_engine(
+                                          p.dst, dst_agent, p.src, src_agent, p.bytes, 0, nullptr,
+                                          op.signal, engines.ids[i % engines.count], false);
+    if (status != HSA_STATUS_SUCCESS) {
+      // The copies that went out still take 1 each; the rest never will.
+      hsa_signal_subtract_relaxed(op.signal, static_cast<hsa_signal_value_t>(copies - i));
+      op.submitted = i > 0;
+      return "hsa_amd_memory_async_copy status " + std::to_string(status);
+    }
+  }
+  op.submitted = true;
+  return {};
+}
+
 std::string SubmitPath(const HsaCopyList& list, size_t first, size_t count, hsa_agent_t src_agent,
                        hsa_agent_t dst_agent, PathOps* path) {
+  const Agents& agents = GetAgents();
+  if (count > 0 && src_agent.handle != dst_agent.handle && src_agent.handle != agents.cpu.handle &&
+      dst_agent.handle != agents.cpu.handle) {
+    uint64_t bytes = 0;
+    for (size_t at = first; at < first + count; ++at) bytes += list.bytes()[at];
+    if (bytes / count >= kEachCopyMinFragmentBytes) {
+      return SubmitEachCopy(list, first, count, src_agent, dst_agent, path);
+    }
+  }
   const size_t per_op = HsaBatchCopyEntriesPerOp();
   if (path->dst_agents.size() < per_op || path->dst_agents[0].handle != dst_agent.handle) {
     path->dst_agents.assign(per_op, dst_agent);
@@ -480,6 +658,7 @@ struct RelayConfig {
   bool on = false;
   bool all = false;
   bool pull = false;  // the destination's own engines as well
+  bool idle = false;  // leave out the paths whose engine is busy
   std::vector<int> devices;
   size_t min_bytes = 1ULL << 20;
 };
@@ -499,11 +678,14 @@ RelayConfig ParseRelayConfig(const char* name, const char* min_name) {
       config.all = true;
     } else if (token == "pull") {
       config.pull = true;
+    } else if (token == "idle") {
+      config.idle = true;
     } else if (!token.empty() && end != nullptr && *end == '\0' && device >= 0) {
       config.devices.push_back(static_cast<int>(device));
     } else {
-      MORI_UMBP_WARN("[HsaBatchCopy] {}: '{}' is not 'all', 'pull' or a device ordinal, ignored",
-                     name, token);
+      MORI_UMBP_WARN(
+          "[HsaBatchCopy] {}: '{}' is not 'all', 'pull', 'idle' or a device ordinal, ignored", name,
+          token);
     }
     if (comma == std::string::npos) break;
     start = comma + 1;
@@ -529,17 +711,27 @@ const RelayConfig& L1Relays() {
   return config;
 }
 
+const RelayConfig& H2DRelays() {
+  static const RelayConfig config =
+      ParseRelayConfig("UMBP_HBM_COPY_HSA_RELAY_H2D", "UMBP_HBM_COPY_HSA_RELAY_H2D_MIN_BYTES");
+  return config;
+}
+
+// `src_device` -1 (host -> GPU) only with `from_host`; "pull" adds nothing then.
 std::vector<int> RelayCandidates(const RelayConfig& config, bool enabled, int src_device,
-                                 int dst_device, size_t bytes) {
+                                 int dst_device, size_t bytes, bool from_host = false) {
   std::vector<int> candidates;
-  if (src_device < 0 || dst_device < 0 || src_device == dst_device) return candidates;
+  if ((from_host ? src_device != -1 : src_device < 0) || dst_device < 0 ||
+      src_device == dst_device) {
+    return candidates;
+  }
   if (!config.on || bytes < config.min_bytes || !enabled) return candidates;
   const Agents& agents = GetAgents();
   const auto has_agent = [&](int device) {
     return device >= 0 && static_cast<size_t>(device) < agents.gpu.size() &&
            agents.gpu[device].handle != 0;
   };
-  if (config.pull && has_agent(dst_device)) candidates.push_back(dst_device);
+  if (config.pull && !from_host && has_agent(dst_device)) candidates.push_back(dst_device);
   auto add = [&](int device) {
     if (has_agent(device) && device != src_device && device != dst_device &&
         std::find(candidates.begin(), candidates.end(), device) == candidates.end()) {
@@ -564,8 +756,18 @@ std::vector<int> L1HsaBatchRelayCandidates(int src_device, int dst_device, size_
                          src_device, dst_device, bytes);
 }
 
+std::vector<int> HsaBatchH2DRelayCandidates(int dst_device, size_t bytes) {
+  return RelayCandidates(H2DRelays(), HsaBatchCopyEnabled(), -1, dst_device, bytes,
+                         /*from_host=*/true);
+}
+
+bool HsaBatchRelaySkipsBusy() { return Relays().idle; }
+
+bool HsaBatchH2DRelaySkipsBusy() { return H2DRelays().idle; }
+
 HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyList& fragments,
-                           std::string* error, const std::vector<int>& relay_devices) {
+                           std::string* error, const std::vector<int>& relay_devices,
+                           bool skip_busy) {
   const size_t count = fragments.size();
   const Agents& agents = GetAgents();
   auto agent_of = [&agents](int device, hsa_agent_t* agent) {
@@ -585,13 +787,20 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyList& fr
     return HsaCopyStatus::kNotTaken;
   }
 
-  // The paths a batch goes over: the source's own engine, then one per relay
-  // (GPU -> GPU only; the destination's own engine at most once, never the source, and
-  // never a repeat).
-  thread_local std::vector<hsa_agent_t> path_agent;
-  path_agent.assign(1, src_agent);
-  if (src_device >= 0 && dst_device >= 0 && !relay_devices.empty()) {
-    std::vector<int> used{src_device};
+  // The paths a batch goes over, as the (src_agent, dst_agent) its ops name: the engine
+  // ROCr picks for the batch first, then one per relay.  GPU -> GPU: a relay is the
+  // source agent, as ROCr copies with the source's engine (the destination's own engine
+  // at most once, never the source).  Host -> GPU: a relay is the destination agent, as
+  // ROCr copies with the engine of the first entry's destination agent (never the
+  // destination itself, which is the first path).  Never a repeat.  `path_device` is the
+  // GPU whose engine copies each path.
+  thread_local std::vector<std::pair<hsa_agent_t, hsa_agent_t> > path_agents;
+  thread_local std::vector<int> path_device;
+  path_agents.assign(1, std::make_pair(src_agent, dst_agent));
+  path_device.assign(1, src_device >= 0 ? src_device : dst_device);
+  if (dst_device >= 0 && !relay_devices.empty()) {
+    const bool from_host = src_device < 0;
+    std::vector<int> used{from_host ? dst_device : src_device};
     for (const int relay : relay_devices) {
       hsa_agent_t agent{};
       if (relay < 0 || std::find(used.begin(), used.end(), relay) != used.end() ||
@@ -599,26 +808,97 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyList& fr
         continue;
       }
       used.push_back(relay);
-      path_agent.push_back(agent);
+      path_agents.push_back(from_host ? std::make_pair(src_agent, agent)
+                                      : std::make_pair(agent, dst_agent));
+      path_device.push_back(relay);
     }
   }
-  const size_t paths = std::max<size_t>(1, std::min(path_agent.size(), count));
+  // With `skip_busy`, the paths whose engine this process is copying with already are left
+  // out, the first one included: a share there would wait behind that copy, and the batch
+  // for its slowest share.  When every path is busy, the first one stays.
+  if (skip_busy && path_agents.size() > 1) {
+    size_t kept = 0;
+    for (size_t path = 0; path < path_agents.size(); ++path) {
+      if (EngineBusy(path_device[path])) continue;
+      path_agents[kept] = path_agents[path];
+      path_device[kept] = path_device[path];
+      ++kept;
+    }
+    const size_t skipped = kept == 0 ? path_agents.size() - 1 : path_agents.size() - kept;
+    path_agents.resize(std::max<size_t>(kept, 1));
+    path_device.resize(std::max<size_t>(kept, 1));
+    BusySkips().fetch_add(skipped, std::memory_order_relaxed);
+  }
+  // Fragments are dealt out in order, one run to a path, with about the same number of bytes
+  // in every run: a fragment that crosses the end of a run is cut there (at a 4 KiB boundary
+  // inside it when the piece allows), so a few large fragments still spread over every path.
+  // A run is never under kMinPathShareBytes, so a small batch uses fewer paths.
+  thread_local HsaCopyList dealt;
+  thread_local std::vector<size_t> run_begin;  // run r is dealt[run_begin[r], run_begin[r + 1])
+  const HsaCopyList* list = &fragments;
+  run_begin.assign(1, 0);
+  if (path_agents.size() > 1) {
+    uint64_t total = 0;
+    for (size_t i = 0; i < count; ++i) total += fragments.bytes()[i];
+    const uint64_t wanted = std::min<uint64_t>(path_agents.size(), total / kMinPathShareBytes);
+    if (wanted > 1) {
+      const uint64_t share = (total + wanted - 1) / wanted;
+      dealt.Truncate(0);
+      uint64_t pos = 0;  // bytes dealt so far
+      for (size_t i = 0; i < count; ++i) {
+        const char* src = static_cast<const char*>(fragments.src()[i]);
+        char* dst = static_cast<char*>(fragments.dst()[i]);
+        size_t left = fragments.bytes()[i];
+        while (left > 0) {
+          const uint64_t end = run_begin.size() * share;  // where the open run should end
+          if (run_begin.size() < wanted && pos + left > end) {
+            if (pos < end) {
+              size_t cut = static_cast<size_t>(end - pos);
+              if (cut >= kCutAlignBytes) cut &= ~(kCutAlignBytes - 1);
+              dealt.Add(src, dst, cut);
+              src += cut;
+              dst += cut;
+              left -= cut;
+              pos += cut;
+            }
+            run_begin.push_back(dealt.size());
+            continue;
+          }
+          dealt.Add(src, dst, left);
+          pos += left;
+          left = 0;
+        }
+      }
+      list = &dealt;
+    }
+  }
+  run_begin.push_back(list->size());
+  const size_t paths = run_begin.size() - 1;
+  // Every engine this batch copies with is busy until the batch has been waited for.
+  struct PathEngineUse {
+    const std::vector<int>& devices;
+    size_t count;
+    PathEngineUse(const std::vector<int>& d, size_t n) : devices(d), count(n) {
+      for (size_t i = 0; i < count; ++i) AddEngineUse(devices[i], 1);
+    }
+    ~PathEngineUse() {
+      for (size_t i = 0; i < count; ++i) AddEngineUse(devices[i], -1);
+    }
+  } in_use(path_device, paths);
 
-  // Fragments are dealt out in order, evenly, one run to a path.  Path 0 is submitted by
-  // this thread, every other path by a helper thread of this thread, all at once.  The
-  // helpers and this thread's ops are made on first use and live as long as this thread.
+  // Path 0 is submitted by this thread, every other path by a helper thread of this thread,
+  // all at once.  The helpers and this thread's ops are made on first use and live as long
+  // as this thread.
   const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(kGiveUpSeconds);
   thread_local PathOps own;
   thread_local std::vector<std::unique_ptr<SubmitHelper> > helpers;
   while (helpers.size() + 1 < paths) helpers.push_back(std::make_unique<SubmitHelper>());
-  const size_t own_count = count / paths + (count % paths > 0 ? 1 : 0);
-  size_t begin = own_count;
   for (size_t path = 1; path < paths; ++path) {
-    const size_t share = count / paths + (path < count % paths ? 1 : 0);
-    helpers[path - 1]->Post(&fragments, begin, share, path_agent[path], dst_agent);
-    begin += share;
+    helpers[path - 1]->Post(list, run_begin[path], run_begin[path + 1] - run_begin[path],
+                            path_agents[path].first, path_agents[path].second);
   }
-  std::string failure = SubmitPath(fragments, 0, own_count, path_agent[0], dst_agent, &own);
+  std::string failure =
+      SubmitPath(*list, 0, run_begin[1], path_agents[0].first, path_agents[0].second, &own);
   for (size_t path = 1; path < paths; ++path) {
     const std::string& theirs = helpers[path - 1]->Finish();
     if (failure.empty()) failure = theirs;
@@ -655,8 +935,15 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyList& fr
   }
   Completed().fetch_add(1, std::memory_order_relaxed);
   if (paths > 1) {
-    static std::once_flag logged;
-    std::call_once(logged, [&] {
+    static std::once_flag logged, logged_from_host;
+    std::call_once(src_device < 0 ? logged_from_host : logged, [&] {
+      if (src_device < 0) {
+        MORI_UMBP_INFO(
+            "[HsaBatchCopy] first host batch over relays: host -> GPU {} on {} copy engines "
+            "(the destination's and {} relay GPU(s))",
+            dst_device, paths, paths - 1);
+        return;
+      }
       MORI_UMBP_INFO(
           "[HsaBatchCopy] first batch over relays: GPU {} -> GPU {} on {} copy engines (the "
           "source's and {} relay GPU(s))",

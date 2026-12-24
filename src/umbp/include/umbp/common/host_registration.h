@@ -144,7 +144,10 @@ class HostTierRegistration {
   // The address `device_id` must use to reach [host_ptr, host_ptr + size), or
   // null when that range is not inside one registered piece or the device has
   // no alias, in which case the caller must stay on the copy-engine path.
-  void* DeviceAddress(const void* host_ptr, size_t size, int device_id) const;
+  // `same_everywhere`, when non-null, is set to whether every device maps the
+  // piece, at this same address (false whenever null is returned).
+  void* DeviceAddress(const void* host_ptr, size_t size, int device_id,
+                      bool* same_everywhere = nullptr) const;
 
   // The whole registered piece holding `host_ptr` as `device_id` sees it, or
   // false under the conditions DeviceAddress() returns null for. A transport
@@ -161,6 +164,8 @@ class HostTierRegistration {
     size_t bytes = 0;
     // Indexed by device ordinal; null where the device has no mapping.
     std::vector<char*> aliases;
+    // Every device has an alias, and it is the same one.
+    bool same_alias_everywhere = false;
   };
 
   void Register();

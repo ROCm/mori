@@ -124,6 +124,7 @@ from mori.cpp import (  # noqa: E402
     UMBPTierType,
     UMBPExternalKvMatch,
     UMBPExternalKvHitCountEntry,
+    UMBPHbmCopy,
 )
 
 __all__ = [
@@ -154,4 +155,5 @@ __all__ = [
     "UMBPTierType",
     "UMBPExternalKvMatch",
     "UMBPExternalKvHitCountEntry",
+    "UMBPHbmCopy",
 ]

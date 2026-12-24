@@ -211,7 +211,9 @@ class HbmCopyEngine final : public TransferEngine {
   // The address `device_id` must use to reach `ptr`, or null when no registered
   // region covers it or that device cannot gather from the one that does.
   // Kernels take this, never the host pointer -- see HostTierRegistration.
-  void* HostRegionDeviceAddress(const void* ptr, size_t size, int device_id) const;
+  // `same_everywhere` as for HostTierRegistration::DeviceAddress.
+  void* HostRegionDeviceAddress(const void* ptr, size_t size, int device_id,
+                                bool* same_everywhere = nullptr) const;
 
   bool yield_registered_host_gpu_pairs_ = false;  // set once, at composition
   uint64_t yield_min_item_bytes_ = 0;
