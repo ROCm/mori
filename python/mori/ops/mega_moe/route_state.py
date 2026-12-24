@@ -227,6 +227,7 @@ def set_lplb_policy(
         and ema_shift is not None
         and sbm is not None
         and regime_reset is not None
+        and not (state.is_cuda and torch.cuda.is_current_stream_capturing())
     ):
         algo_id = _validate_policy_fields(
             algo=algo, update_every=update_every, cd_rounds=cd_rounds, ema_shift=ema_shift, sbm=sbm
@@ -238,27 +239,27 @@ def set_lplb_policy(
         state[8:14].copy_(vals)
     else:
         if algo is not None:
-            state[8] = _parse_algo(algo)
+            state[8:9].fill_(_parse_algo(algo))
         if update_every is not None:
             if update_every <= 0 or (update_every & (update_every - 1)):
                 raise ValueError(f"update_every must be a power of two, got {update_every}")
-            state[9] = int(update_every) - 1
+            state[9:10].fill_(int(update_every) - 1)
         if cd_rounds is not None:
             if cd_rounds < 0:
                 raise ValueError(f"cd_rounds must be >= 0, got {cd_rounds}")
-            state[10] = int(cd_rounds)
+            state[10:11].fill_(int(cd_rounds))
         if ema_shift is not None:
             if ema_shift < 0 or ema_shift > 8:
                 raise ValueError(f"ema_shift must be in [0, 8], got {ema_shift}")
-            state[11] = int(ema_shift)
+            state[11:12].fill_(int(ema_shift))
         if sbm is not None:
             if sbm < 0:
                 raise ValueError(f"sbm must be >= 0, got {sbm}")
-            state[12] = int(sbm) * 16
+            state[12:13].fill_(int(sbm) * 16)
         if regime_reset is not None:
-            state[13] = 1 if regime_reset else 0
+            state[13:14].fill_(1 if regime_reset else 0)
     if reset_step_cnt:
-        state[7] = 0
+        state[7:8].zero_()
     return state
 
 
