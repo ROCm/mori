@@ -1240,6 +1240,9 @@ def _emit_device_entry(
 
     is_active = algo != fx.Int32(LPLB_ALGO_OFF)
     do_update = is_active & ((step_cnt & umask) == fx.Int32(0))
+    # Synchronize all 4 waves after reading buf[7] (step_cnt) so Wave 0 cannot
+    # increment buf[7] and exit before Waves 1..3 load step_cnt and diverge into do_update.
+    fx.barrier()
     if not do_update:
         if is_active & (tid == fx.Int32(0)):
             buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
