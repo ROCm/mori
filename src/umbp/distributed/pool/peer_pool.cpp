@@ -1083,10 +1083,9 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
     {
       // A local resolve: every hit carries a hold that keeps its pages where
       // they are until this round drops it, which is after the copies finish.
-      auto resolved =
-          BatchResolve(whole ? keys : round_keys, /*include_descs=*/false,
-                       /*allow_file_refs=*/false, ResolveReader::kLocal,
-                       whole ? &taken : &round_taken);
+      auto resolved = BatchResolve(whole ? keys : round_keys, /*include_descs=*/false,
+                                   /*allow_file_refs=*/false, ResolveReader::kLocal,
+                                   whole ? &taken : &round_taken);
       {
         std::lock_guard<std::mutex> gate(fabric_direct_gate_);
       }  // behind a waiting abort

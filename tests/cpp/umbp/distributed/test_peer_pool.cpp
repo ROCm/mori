@@ -2789,11 +2789,11 @@ struct SsdPushNode {
       std::memset(static_cast<char*>(ssd->BufferRef(page.buffer_index).host_ptr) +
                       page.page_index * kHostPage,
                   Byte(k), kValue);
-      EXPECT_TRUE(pool->BatchCommit({PoolCommitRequest{
-                                        {allocation.backend_id, allocation.allocation.slot_id},
-                                        Key(k)}})
-                      .front()
-                      .commit.success)
+      EXPECT_TRUE(
+          pool->BatchCommit({PoolCommitRequest{
+                                {allocation.backend_id, allocation.allocation.slot_id}, Key(k)}})
+              .front()
+              .commit.success)
           << k;
     }
     remote = engine.RegisterMemory(remote_bytes.data(), remote_bytes.size(),
@@ -2807,9 +2807,7 @@ struct SsdPushNode {
   static std::string Key(size_t k) { return "k" + std::to_string(k); }
   static char Byte(size_t k) { return static_cast<char>('a' + k); }
   // Key `k` whole, into its own slice of the reader's memory.
-  std::vector<FabricDirectRange> Whole(size_t k) const {
-    return {{0, kValue, remote, k * kValue}};
-  }
+  std::vector<FabricDirectRange> Whole(size_t k) const { return {{0, kValue, remote, k * kValue}}; }
   bool Landed(size_t k) const {
     return std::all_of(remote_bytes.begin() + k * kValue, remote_bytes.begin() + (k + 1) * kValue,
                        [k](char byte) { return byte == Byte(k); });

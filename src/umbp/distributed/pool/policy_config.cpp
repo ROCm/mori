@@ -634,9 +634,8 @@ bool ApplyBackendPolicy(const BackendPolicyConfig& policy, PoolClientConfig* con
           instance.ssd.ssd.ssd_backend = "file";
           // The policy's staging_slots, else the node's own setting
           // (UMBP_DISTRIBUTED_SSD_STAGING_BUFFER_SLOTS), else the preset.
-          instance.ssd_staging_buffer_slots = backend.staging_slots > 0
-                                                  ? backend.staging_slots
-                                                  : config->ssd_staging_buffer_slots;
+          instance.ssd_staging_buffer_slots =
+              backend.staging_slots > 0 ? backend.staging_slots : config->ssd_staging_buffer_slots;
         }
         concrete_names.push_back(instance.name);
         concrete_backends.push_back(std::move(instance));
