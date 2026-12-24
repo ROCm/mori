@@ -375,10 +375,11 @@ def test_the_triton_gemm_a2a_publication_defaults(monkeypatch):
 
 def test_the_triton_gemm_a2a_checks_each_kernel_before_it_runs(monkeypatch):
     """Write-through, each compiled kernel's C stores are checked before it first
-    runs. Where they are not write-through, a defaulted peer_uncached falls back
-    to cached stores with the given fence, or the leader fence, with a warning,
-    and the launch says so; peer_uncached=True, or fence="none", which needs
-    write-through, raises. On the CPU, with a stand-in for the jitted kernel."""
+    runs, once per set of operands. Where they are not write-through, a
+    defaulted peer_uncached falls back to cached stores with the given fence, or
+    the leader fence, with a warning, and the launch lists the publications that
+    ran; peer_uncached=True, or fence="none", which needs write-through, raises.
+    On the CPU, with a stand-in for the jitted kernel."""
     pytest.importorskip("triton")
     torch = pytest.importorskip("torch")
     from types import SimpleNamespace
@@ -418,21 +419,27 @@ def test_the_triton_gemm_a2a_checks_each_kernel_before_it_runs(monkeypatch):
     leader = ("", PRODUCER_FENCES["leader"])
     monkeypatch.setattr(kernels_triton, "write_through_default", lambda: True)
 
-    # The second call runs the first's kernel, the third a new one, not
-    # write-through: from it on, the default runs cached with the leader fence.
-    kernel = Kernel(wt, wt, cached)
+    # Calls on the same operands check their kernel once. Other operands (another
+    # C) run a new kernel, here not write-through: from it on, the default runs
+    # cached stores with the leader fence, and the launch lists both.
+    kernel = Kernel(wt, cached)
     monkeypatch.setattr(kernels_triton, "_gemm_a8w8_kernel", kernel)
     launch = _compile_gemm_a2a(monkeypatch)
+    assert launch.publications == []
     launch(*operands)
     launch(*operands)
     assert kernel.runs == [write_through, write_through]
-    assert launch.publication == (True, "none")
+    assert kernel.warmups == 1
+    assert launch.publications == [(True, "none")]
+    other = list(operands)
+    other[2] = torch.zeros(M * N, dtype=torch.bfloat16)
     with pytest.warns(UserWarning, match="cached stores and fence 'leader'"):
-        launch(*operands)
+        launch(*other)
     launch(*operands)
     assert kernel.runs[2:] == [leader, leader]
-    assert kernel.warmups == 3
+    assert kernel.warmups == 2
     assert launch.publication == (False, "leader")
+    assert launch.publications == [(True, "none"), (False, "leader")]
 
     # A fence given keeps: only the stores fall back.
     kernel = Kernel(cached)
@@ -442,7 +449,7 @@ def test_the_triton_gemm_a2a_checks_each_kernel_before_it_runs(monkeypatch):
     with pytest.warns(UserWarning, match="cached stores and fence 'all'"):
         launch(*operands)
     assert kernel.runs == [("", PRODUCER_FENCES["all"])]
-    assert launch.publication == (False, "all")
+    assert launch.publications == [(False, "all")]
 
     # Write-through asked for, or fence="none", which needs it: raised before
     # the kernel runs.
@@ -452,7 +459,7 @@ def test_the_triton_gemm_a2a_checks_each_kernel_before_it_runs(monkeypatch):
         launch = _compile_gemm_a2a(monkeypatch, **kw)
         with pytest.raises(RuntimeError, match="peer_uncached=False and a fence"):
             launch(*operands)
-        assert kernel.runs == []
+        assert kernel.runs == [] and launch.publications == []
 
 
 #: ag_gemm's runs: 512 rows a rank, so the GEMM's M is 4096.

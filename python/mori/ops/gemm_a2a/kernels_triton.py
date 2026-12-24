@@ -1051,6 +1051,14 @@ def _stores_write_through(kernel) -> bool:
     )
 
 
+def _operand_key(t) -> tuple:
+    """What of a launch operand can select the compiled kernel, and more: Triton
+    specializes on its dtype, its address (alignment) and, on AMD, its storage
+    size (a storage within 2 GB takes buffer ops); its shape and strides give
+    the kernel's other arguments."""
+    return (t.dtype, t.data_ptr(), t.untyped_storage().size(), t.shape, t.stride())
+
+
 def compile_triton_gemm_a2a(
     cfg,
     rank: int,
@@ -1096,12 +1104,14 @@ def compile_triton_gemm_a2a(
     only on an uncached window. ``fuse=False`` ignores both.
 
     Write-through, every compiled kernel's C stores are checked before it first
-    runs. Where they are not write-through and ``peer_uncached`` was not given,
-    the launches fall back to cached stores, with a warning, and the fence
-    given, or the leader fence; asked for (``peer_uncached=True``), or with
-    ``fence="none"``, which needs it, they raise ``RuntimeError``.
-    ``launch.publication`` is the ``(peer_uncached, fence)`` the launches run,
-    fused, else None.
+    runs, once per set of operands. Where they are not write-through and
+    ``peer_uncached`` was not given, the launches fall back to cached stores,
+    with a warning, and the fence given, or the leader fence; asked for
+    (``peer_uncached=True``), or with ``fence="none"``, which needs it, they
+    raise ``RuntimeError``. ``launch.publication`` is the
+    ``(peer_uncached, fence)`` the next launch runs, fused, else None, and
+    ``launch.publications`` the ones the launches ran, in the order they first
+    ran: two where a fallback came after write-through launches.
     """
     import torch
 
@@ -1200,12 +1210,16 @@ def compile_triton_gemm_a2a(
     }
     kw = {} if extern_libs is None else {"extern_libs": extern_libs}
     checked = {}  # the compiled kernels whose C stores were checked, by id
+    seen = set()  # the operand keys whose kernels were checked
+    ran = []  # the publications the launches ran
 
-    def _run(kernel, *args, **kwargs):
+    def _run(key, kernel, *args, **kwargs):
         # Write-through with no fence rests on the compiled C stores: check each
-        # compiled kernel before it first runs. warmup compiles, or finds, the
-        # one this call runs, without launching it.
-        if hook["C_CACHE"]:
+        # compiled kernel before it first runs. warmup finds (or compiles) the
+        # kernel a call runs without launching it, at the cost of binding the
+        # arguments a second time, so it runs once per key: the call's
+        # operands, which fix the kernel's arguments, and so the kernel.
+        if hook["C_CACHE"] and key not in seen:
             compiled = kernel.warmup(*args, grid=grid, **kwargs)
             if id(compiled) not in checked:
                 if not _stores_write_through(compiled):
@@ -1226,7 +1240,12 @@ def compile_triton_gemm_a2a(
                     launch.publication = (False, fallback)
                 else:
                     checked[id(compiled)] = compiled
+            if len(seen) >= 1024:
+                seen.clear()  # a long run on fresh operands starts over
+            seen.add(key)
         kernel[grid](*args, **kwargs)
+        if fuse and launch.publication not in ran:
+            ran.append(launch.publication)
 
     def launch(A, B_T, C, A_scale, B_scale, c_m, c_n, dev_comm, win, stream=None):
         # Triton launches on torch's current stream, so the caller's has to be
@@ -1235,6 +1254,10 @@ def compile_triton_gemm_a2a(
         _check_stream(stream)
         if c_m != M or c_n != N:
             raise ValueError(f"compiled for [{M}, {N}], called with [{c_m}, {c_n}]")
+        key = None
+        if hook["C_CACHE"]:
+            operands = (A, B_T, C, A_scale, B_scale)
+            key = (*map(_operand_key, operands), int(dev_comm), int(win))
         x = A.view(-1).view(torch.float8_e4m3fn).view(M, K)
         w = B_T.view(-1).view(torch.float8_e4m3fn).view(N, K)
         y = C.view(-1).view(torch.bfloat16)
@@ -1243,7 +1266,7 @@ def compile_triton_gemm_a2a(
         scm, scn = (N, 1) if cfg.staged else (y.stride(0), y.stride(1))
         if quant == "ptpc":
             _run(
-                _gemm_a8w8_kernel, x, w.T, A_scale, B_scale, None, y, M, N, K,
+                key, _gemm_a8w8_kernel, x, w.T, A_scale, B_scale, None, y, M, N, K,
                 x.stride(0), x.stride(1), w.stride(1), w.stride(0),
                 0, scm, scn, int(dev_comm), int(win), False,
                 **kernel_config, NUM_XCDS=num_xcds, **hook, **kw,
@@ -1251,7 +1274,7 @@ def compile_triton_gemm_a2a(
         elif quant == "blockscale":
             ws_t = B_scale.T
             _run(
-                _gemm_a8w8_blockscale_kernel, x, w.T, y, A_scale, ws_t, M, N, K,
+                key, _gemm_a8w8_blockscale_kernel, x, w.T, y, A_scale, ws_t, M, N, K,
                 x.stride(0), x.stride(1), w.stride(1), w.stride(0),
                 0, scm, scn,
                 A_scale.stride(0), A_scale.stride(1), ws_t.stride(0), ws_t.stride(1),
@@ -1264,7 +1287,7 @@ def compile_triton_gemm_a2a(
             sa = A_scale.view(torch.uint8)
             sb = B_scale.view(torch.uint8)
             _run(
-                _gemm_afp8wfp8_kernel, x, w.T, y, sa, sb, M, N, K,
+                key, _gemm_afp8wfp8_kernel, x, w.T, y, sa, sb, M, N, K,
                 x.stride(0), x.stride(1), w.stride(1), w.stride(0),
                 0, scm, scn,
                 sa.stride(0), sa.stride(1), sb.stride(0), sb.stride(1),
@@ -1280,6 +1303,7 @@ def compile_triton_gemm_a2a(
 
     launch.config = config
     launch.publication = (peer_uncached, fence) if fuse else None
+    launch.publications = ran
     return launch
 
 

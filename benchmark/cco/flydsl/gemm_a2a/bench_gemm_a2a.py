@@ -925,7 +925,11 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
     if args.mode != "fused-sdma":
         publication = None
     elif use_triton:
-        publication = gemm.publication  # as the launches ran it
+        # As the launches ran it: at the benchmark's fixed operands they run
+        # one compiled kernel, so one publication.
+        if len(gemm.publications) != 1:
+            raise RuntimeError(f"the launches ran {gemm.publications}, not one")
+        publication = gemm.publications[0]
     else:
         publication = (args.peer_uncached, args.fence)
     if rank == 0:
