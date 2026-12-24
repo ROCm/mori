@@ -34,8 +34,23 @@ class Set32Policy:
     """
 
     window: int | None = 128
+    refill: str = "demand"
+    static_prefix: bool = False
+
+    @property
+    def planner_flags(self):
+        """Bit zero selects the static layout. Bits 1-2 select sealed tile expansion."""
+        return int(self.static_prefix) | (
+            ("demand", "selective", "adjacent").index(self.refill) << 1
+        )
 
     def __post_init__(self):
+        if type(self.static_prefix) is not bool or self.refill not in (
+            "demand",
+            "selective",
+            "adjacent",
+        ):
+            raise ValueError("invalid Set32 planner options")
         if self.window is not None and (
             type(self.window) is not int or not 0 <= self.window < 2**31
         ):
@@ -59,6 +74,11 @@ class Set32Cache:
         if (
             not isinstance(policy, Set32Policy)
             or any(type(x) is not int or x < 1 for x in (pages, layers, slots, parts))
+            or (policy.planner_flags and parts != 1)
+            or (
+                policy.static_prefix
+                and (pages, slots, policy.window) != (73728, 4096, 128)
+            )
             or pages < 2
             or parts not in (1, 4)
             or slots % 32

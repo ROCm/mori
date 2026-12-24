@@ -150,6 +150,7 @@ class SparseKVRuntime:
         self.history = WorkerHistory(providers) if mode == "dag" else None
         self.owner, self.serial = object(), 0
         self._staged = set()
+        self._rows = {}
         self._full = False
         self._ready = None
         self._capture = None
@@ -202,6 +203,78 @@ class SparseKVRuntime:
             raise ValueError("invalid physical page")
         self._staged.update(p for p in changed if p)
 
+    def retire_row(self, row):
+        """Forget an unbound row. Its retired extents remain dirty until commit."""
+        self._boundary()
+        if type(row) is not int or row < 0:
+            raise ValueError("invalid retired row")
+        self.stage(self.group, self._rows.pop(row, ()))
+
+    def abandon_row(self, *, group, row):
+        """Fail closed when a writer aborts without a known row postcondition."""
+        if group == self.group:
+            self.stage(group, None)
+            if type(row) is int and row >= 0:
+                self._rows.pop(row, None)
+            else:
+                self._rows.clear()
+
+    def update_row(self, ids, overwrite, *, group, row, start, prior, receipt=None):
+        """Record an authoritative row edit before its publication fence.
+
+        A complete write receipt covers ALL changed physical pages in this
+        epoch (append/COW, alias changes, tail and generation reuse included).
+        Without one, invalidate the union of both extents on replacement.
+        Unknown extents poison this epoch, even if a later notice is complete.
+        """
+        if group != self.group:
+            return "unrelated"
+        self._boundary()
+        if type(row) is not int or row < 0:
+            self._rows.clear()
+            self.stage(group, None)
+            return "unknown_row"
+        valid = (
+            type(overwrite) is bool
+            and self.valid_pages(ids)
+            and type(prior) is int
+            and prior >= 0
+            and type(start) is int
+            and start == (0 if overwrite else prior)
+        )
+        old = self._rows.get(row, ())
+        if not valid or (prior and prior != len(old)):
+            self._rows.pop(row, None)
+            if valid and overwrite:
+                self._rows[row] = tuple(ids)
+            self.stage(group, None)
+            return "unknown_extent"
+        patch = tuple(ids)
+        if not overwrite:
+            # Empty authoritative extent means a recycled row. Retire any
+            # previously tracked pages, even on a zero-length append. A
+            # complete receipt cannot waive these retirements.
+            self._rows[row] = old + patch if prior else patch
+            required = patch if prior else old + patch
+            return self.notify(required, False, group=group, receipt=receipt)
+        self._rows[row] = patch
+        if receipt is None:
+            self.stage(group, old + patch)
+            return "conservative_overwrite"
+        # A receipt may omit unchanged sealed pages, but never a retired,
+        # moved or newly assigned page. A row reset has no stable positions.
+        if prior:
+            before = tuple(
+                p for i, p in enumerate(old) if i >= len(patch) or p != patch[i]
+            )
+            after = tuple(
+                p for i, p in enumerate(patch) if i >= len(old) or p != old[i]
+            )
+            required = before + after
+        else:
+            required = old + patch
+        return self.notify(required, True, group=group, receipt=receipt)
+
     def notify(self, ids, overwrite, *, group=None, receipt=None):
         """Never infer write coverage from table equality."""
         if group is not None and group != self.group:
@@ -231,13 +304,20 @@ class SparseKVRuntime:
         self.stage(self.group, None)
         return why
 
-    def commit(self, pd_ready=None, *, full=False):
+    def commit(self, pd_ready=None, *, full=False, batch=None, publisher=None):
         """Order producer writes before generation bumps, once before a step."""
         self._boundary()
         self._failed = True
         if pd_ready is not None:
             self.streams.wait(pd_ready)
-        if full or self._full:
+        if (publisher is None) != (batch is None):
+            raise ValueError("expected a publisher and complete batch together")
+        exact = not full and not self._full
+        if exact and publisher is not None:
+            # The journal represents a complete epoch. A separate dirty
+            # notification must never be silently dropped or counted twice.
+            exact = not self._staged and publisher.publish(self, batch)
+        if not exact:
             self.arena.invalidate(None, full=True)
         elif self._staged:
             self.arena.invalidate(self.streams.indices(sorted(self._staged)))
@@ -246,6 +326,35 @@ class SparseKVRuntime:
         self._full = self._prepared = False
         self.serial += 1
         self._failed = False
+        if publisher is not None:
+            # An epoch batch carries physical changes, not new row extents.
+            # Do not later reuse pre-batch evidence for a row-wise edit.
+            self._rows.clear()
+            return exact
+
+    def claim_writes(self, writer, slots):
+        """Order exact device destinations after all host-side notifications.
+
+        The producer retains its normal stream dependency on the last consumer.
+        A separate publication edge precedes the next model graph. Never allow
+        a failed launch to leave the last committed epoch usable.
+        """
+        self.wait_for_publication()
+        self._failed = True
+        writer.publish(self, slots)
+        self._ready = self.streams.publish()
+        self._failed = False
+
+    def wait_for_publication(self):
+        """Join the latest PD + generation edge before an external graph replay.
+
+        The producer must order this commit after the previous graph's final
+        consumer. A read-side wait cannot make concurrent writes safe.
+        """
+        self._boundary()
+        if self.dirty or self._ready is None:
+            raise RuntimeError("commit the current writer epoch before replay")
+        self.streams.wait(self._ready)
 
     def prepare_capture(self):
         self._boundary()

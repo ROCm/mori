@@ -93,15 +93,93 @@ __global__ void set32(Plan a) {
   }
 }
 
+// Specialization for static HBM prefix, 4096 Set32 slots, original 16-KiB keys.
+// Two pages per lane, stable page-number order. Same deterministic tie breaking.
+template <class Plan>
+__global__ void set_prefix_256(Plan a) {
+  if (warpSize != 64 || blockDim.x != 256 || gridDim.x != 128 || a.parts != 1 ||
+      a.primary != 24384 || a.pages != 73728 || a.resident != 4096) {
+    if (!threadIdx.x) atomicOr(a.error, 32);
+    return;
+  }
+  __shared__ int victims[32], sizes[8];
+  int lane = threadIdx.x, j = lane & 63, w = lane / 64, now = *a.step;
+  int *gen = a.tags + 4096, *last = gen + 4096, *tail = a.scratch + 73728;
+  {
+    int g = blockIdx.x;
+    // A stale placement must never silently take the prefix-only path.
+    for (int h = g + lane * 128; h < 73728; h += 256 * 128) {
+      if (a.home[h] != (h <= 24384 ? h : 0)) atomicOr(a.error, 32);
+    }
+    int p[2], old[2], pref[2];
+    // One CTA owns a whole set, in ascending page order.
+    // All tag commits stay on the original stream, after the final assignment.
+    bool live[2], found[2];
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+      p[k] = ((24385 - g + 127) / 128 + lane + k * 256) * 128 + g;
+      int t = p[k];
+      live[k] = t < 73728 && a.scratch[t] != INT_MAX && !(tail[t] & 1);
+      old[k] = live[k] ? a.directory[t] - 1 : -1;
+      found[k] = old[k] >= g * 32 && old[k] < (g + 1) * 32 && a.tags[old[k]] == t;
+      unsigned long long bits = __ballot(live[k] && !found[k]);
+      pref[k] = __popcll(bits & ((1ull << j) - 1));
+      if (!j) sizes[4 * k + w] = __popcll(bits);
+    }
+    if (w == 0) {
+      int pos = g * 32 + (j & 31), tag = a.tags[pos];
+      bool keep = tag > 0 && a.scratch[tag] != INT_MAX && !(tail[tag] & 1);
+      int stamp = keep ? INT_MAX : last[pos];
+      if (j < 32 && tag > 0 && (tail[tag] & 1)) gen[pos] = 0;
+      int rank = 0;
+#pragma unroll
+      for (int h = 0; h < 32; h++) {
+        int v = __shfl(stamp, h, 64);
+        rank += (v < stamp || (v == stamp && h < j));
+      }
+      if (j < 32) victims[rank] = keep ? -1 : pos;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+      if (!live[k]) continue;
+      int i = pref[k];
+#pragma unroll
+      for (int q = 0; q < 7; q++) i += (q < 4 * k + w) ? sizes[q] : 0;
+      int slot = found[k] ? old[k] : (i < 32 ? victims[i] : -1);
+      if (slot < 0) continue;
+      int t = p[k], dt = now - last[slot];
+      bool hit = found[k] && gen[slot] == a.versions[t] && dt > 0 && dt <= a.age;
+      if (!found[k]) a.directory[t] = slot + 1;
+      int dest = a.base + slot + 1;
+      tail[a.pages + t] = hit ? -dest : dest;
+    }
+  }
+}
+
+// Only called on a sealed, cacheable page, after OR-reducing all aliases.
+// Never expand a hit or re-read a tile that is already valid in this generation.
+__host__ __device__ inline int refill_tiles(int requested, int valid, int policy) {
+  if (!(requested & ~valid)) return 0;
+  if (policy == 2) {
+    requested |= ((requested & 5) << 1) | ((requested & 10) >> 1);
+  } else if (policy == 1 && valid) {
+    int remaining = 15 & ~(requested | valid);
+    if (!(remaining & (remaining - 1))) requested = 15;
+  }
+  return requested & ~valid;
+}
+
 // Called by the unique winner for a cached key. Publish metadata on the
 // ordered planner stream. The consumer must still wait for the refill.
 template <bool Track, class Plan>
-__device__ __forceinline__ int commit_tiles(const Plan& a, int p, int dst, int v, int need) {
+__device__ __forceinline__ int commit_tiles(const Plan& a, int p, int dst, int v, int need,
+                                            int policy = 0) {
   int pos = dst - a.base - 1;
   int old = v < 0 ? a.valid[pos] : 0;
   if (v < 0 && (old <= 0 || old > 15)) atomicOr(a.error, 16);
+  need = refill_tiles(need, old, policy);
   a.valid[pos] = old | need;
-  need &= ~old;
   if constexpr (Track) {
     if (v > 0) {
       if (a.tags[pos] == p) {

@@ -413,3 +413,251 @@ def test_set32_window_and_layout_contract(api):
         config[name] = value
         with pytest.raises(ValueError):
             hot.Set32Cache(**config, policy=hot.Set32Policy(), device="mock")
+
+
+def test_row_delta_and_separate_writes(api):
+    rt, log, _ = setup(api)
+    kw = {"group": 7, "row": 1, "start": 0}
+    assert rt.update_row([1, 2, 3, 4], True, prior=0, **kw) == "conservative_overwrite"
+    rt.commit()
+    # The row edit moves 2 and 3, retires 4, adds 5. Page 1 is unchanged.
+    # A separate producer writes 6 and a COW event rewrites the new tail.
+    rt.stage(7, [6])
+    proof = api.WriteReceipt(rt.owner, 7, rt.serial, (5,), True)
+    assert (
+        rt.update_row([1, 3, 2, 5], True, prior=4, receipt=proof, **kw)
+        == "certified_overwrite"
+    )
+    assert rt.staged == {2, 3, 4, 5, 6}
+    rt.commit("pd")
+    log.arena.invalidate.assert_called_with((2, 3, 4, 5, 6))
+    # A same-ID overwrite cannot skip invalidation without a fresh receipt.
+    rt.update_row([1, 3, 2, 5], True, prior=4, **kw)
+    assert rt.staged == {1, 2, 3, 5}
+    rt.commit()
+    rt.update_row([1, 3, 2, 5], True, prior=4, receipt=proof, **kw)
+    rt.commit()
+    log.arena.invalidate.assert_called_with(None, full=True)
+
+
+def test_unknown_row_extent_stays_full_until_commit(api):
+    rt, log, _ = setup(api)
+    assert (
+        rt.update_row([1, 2], True, group=7, row=2, start=0, prior=3)
+        == "unknown_extent"
+    )
+    rt.update_row([3], False, group=7, row=2, start=2, prior=2)
+    rt.commit()
+    log.arena.invalidate.assert_called_once_with(None, full=True)
+    proof = api.WriteReceipt(rt.owner, 7, rt.serial, (3,), True)
+    rt.update_row([1, 2, 3], True, group=7, row=2, start=0, prior=3, receipt=proof)
+    assert rt.staged == {3}
+    rt.commit()
+    rt.update_row(
+        [1, 2, 3],
+        True,
+        group=7,
+        row=2,
+        start=0,
+        prior=0,
+        receipt=api.WriteReceipt(rt.owner, 7, rt.serial, (), True),
+    )
+    assert rt.staged == {1, 2, 3}
+
+
+def test_tiled_planner_requires_sealed_page_layout(api):
+    hot = import_module(api.__package__ + ".hot_cache")
+    for index, name in enumerate(("demand", "selective", "adjacent")):
+        for prefix in (False, True):
+            policy = hot.Set32Policy(128, name, prefix)
+            assert policy.planner_flags == 2 * index + int(prefix)
+            if policy.planner_flags:
+                with pytest.raises(ValueError):
+                    hot.Set32Cache(
+                        pages=73728,
+                        layers=1,
+                        slots=4096,
+                        parts=4,
+                        policy=policy,
+                        device="mock",
+                    )
+            if prefix:
+                with pytest.raises(ValueError):
+                    hot.Set32Cache(
+                        pages=73727,
+                        layers=1,
+                        slots=4096,
+                        parts=1,
+                        policy=policy,
+                        device="mock",
+                    )
+    with pytest.raises(ValueError):
+        hot.Set32Policy(refill="unknown")
+
+
+def test_append_cannot_silently_discard_tracked_extent(api):
+    rt, log, _ = setup(api)
+    kw = {"group": 7, "row": 2, "start": 0, "prior": 0}
+    assert rt.update_row([1, 2], False, **kw) == "append"
+    rt.commit()
+    proof = api.WriteReceipt(rt.owner, 7, rt.serial, (), True)
+    assert rt.update_row([3], False, receipt=proof, **kw) == "append"
+    rt.commit()
+    log.arena.invalidate.assert_called_with((1, 2, 3))
+    assert rt.update_row([], False, **kw) == "append"
+    rt.commit()
+    log.arena.invalidate.assert_called_with((3,))
+    # An authoritative reset recovers tracking for future appends.
+    assert rt.update_row([4], True, **kw) == "conservative_overwrite"
+    rt.commit()
+    assert rt.update_row([5], False, group=7, row=2, start=1, prior=1) == "append"
+    assert rt.staged == {5}
+
+
+def test_planner_abi_matches_hip(api):
+    import ast
+    import ctypes
+    import inspect
+    import re
+
+    planner = import_module(api.__package__ + ".planner")
+    include = Path(__file__).parents[3] / "include/mori/ops/sparse_kv"
+    hip = planner.source(include, rows=256, requests=32, flags=5)
+    args = re.search(r"int mori_sparse_plan\(([^)]*)\)", hip).group(1).split(",")
+    assert args[0].strip().startswith("hipStream_t ")
+    assert planner.PLAN_ARGS == [
+        ctypes.c_void_p if "*" in a or "hipStream_t" in a else ctypes.c_int
+        for a in args
+    ]
+    tree = ast.parse(inspect.getsource(planner.CompactPlanner))
+    groups = {
+        x.targets[0].id: len(x.value.elts)
+        for x in ast.walk(tree)
+        if isinstance(x, ast.Assign)
+        and isinstance(x.targets[0], ast.Name)
+        and isinstance(x.value, ast.Tuple)
+        and x.targets[0].id in ("tensors", "args")
+    }
+    assert groups == {"tensors": 20, "args": 18}
+    assert len(args) == 1 + sum(groups.values()) + 2
+    for args0 in [(256, 32, 6), (256, 257, 0), (0, 0, 0)]:
+        with pytest.raises(ValueError):
+            planner.source(include, rows=args0[0], requests=args0[1], flags=args0[2])
+
+
+def test_version_batch_ownership_and_fallback(api):
+    import numpy as np
+
+    updates = import_module(api.__package__ + ".updates")
+    rt, log, sel = setup(api)
+    rows = np.array([[8, 1], [4, 2], [8, 1]], np.int32)
+    batch = updates.DeltaBatch(rt.owner, rt.group, rt.serial, rows, True)
+    assert updates.valid(batch, rt, 3)
+    assert updates.reference(rows, rt.pages) == [(4, 2), (8, 1)]
+    assert not updates.valid(batch, rt, 2)
+    for bad in (
+        {"owner": None},
+        {"group": 0},
+        {"serial": 1},
+        {"complete": False},
+        {"records": rows[:, ::-1]},
+        {"records": rows.astype(np.int64)},
+        {"metadata": -1},
+        {"metadata": 2**31},
+    ):
+        assert not updates.valid(replace(batch, **bad), rt, 4)
+    for bad in ([[0, 1]], [[1024, 1]], [[2, 1], [2, 2]], [[4, 0]]):
+        assert updates.reference(np.asarray(bad, np.int32), rt.pages) is None
+    publisher = Mock()
+    publisher.publish.side_effect = lambda r, b: updates.valid(b, r, 3)
+    log.attach_mock(publisher, "backend")
+    log.reset_mock()
+    assert rt.commit(pd_ready="written", publisher=publisher, batch=batch)
+    assert log.mock_calls == [
+        call.streams.capturing(),
+        call.streams.wait("written"),
+        call.backend.publish(rt, batch),
+        call.streams.publish(),
+    ]
+    assert not rt.commit(publisher=publisher, batch=batch)
+    log.arena.invalidate.assert_called_once_with(None, full=True)
+    rt.stage(7, [4])
+    assert not rt.commit(publisher=publisher, batch=replace(batch, serial=rt.serial))
+    assert publisher.publish.call_count == 2
+    assert log.arena.invalidate.call_count == 2
+    assert not rt.dirty
+    rt.prefetch("x", sel)
+    with pytest.raises(RuntimeError):
+        rt.commit(publisher=publisher, batch=batch)
+    with rt.consume("x", sel):
+        pass
+    rt.close()
+
+
+def test_native_batch_compaction(api, tmp_path):
+    import ctypes as ct
+    import shutil
+    import subprocess
+
+    import numpy as np
+
+    cc = shutil.which("c++")
+    if cc is None:
+        pytest.skip("host C++ compiler unavailable")
+    header = Path(__file__).parents[3] / "include/mori/ops/sparse_kv/updates.hpp"
+    target = tmp_path / "updates.so"
+    subprocess.run(
+        [
+            cc,
+            "-std=c++17",
+            "-x",
+            "c++",
+            "-shared",
+            "-fPIC",
+            str(header),
+            "-o",
+            str(target),
+        ],
+        check=True,
+    )
+    compact = ct.CDLL(str(target)).mori_compact_deltas
+    compact.argtypes = [ct.c_void_p, ct.c_int, ct.c_int, ct.c_void_p, ct.c_int]
+    updates = import_module(api.__package__ + ".updates")
+    for rows in (
+        [],
+        [[5, 1], [2, 1], [5, 1], [3, 4]],
+        [[2, 1], [2, 2]],
+        [[0, 1]],
+        [[8, 1]],
+        [[1, -1]],
+    ):
+        x = np.array(rows, dtype=np.int32).reshape(-1, 2)
+        dst = np.zeros((8, 2), dtype=np.int32)
+        ref = updates.reference(x, 8)
+        n = compact(x.ctypes.data, len(x), 8, dst.ctypes.data, len(dst))
+        assert (None if n < 0 else list(map(tuple, dst[:n]))) == ref
+        if len(x):
+            assert compact(x.ctypes.data, len(x), 8, dst.ctypes.data, len(x) - 1) < 0
+
+
+def test_external_replay_requires_a_clean_epoch(api):
+    rt, log, _ = setup(api)
+    with pytest.raises(RuntimeError):
+        rt.wait_for_publication()
+    rt.update_row([1, 2], True, group=7, row=0, start=0, prior=0)
+    rt.commit()
+    rt.wait_for_publication()
+    log.streams.wait.assert_called_with("visible")
+    rt.stage(7, [4])
+    with pytest.raises(RuntimeError):
+        rt.wait_for_publication()
+    publisher = Mock()
+    assert not rt.commit(publisher=publisher, batch=object())
+    # No stale Python row snapshot may narrow the next overwrite.
+    assert (
+        rt.update_row([1, 3], True, group=7, row=0, start=0, prior=2)
+        == "unknown_extent"
+    )
+    rt.commit()
+    log.arena.invalidate.assert_called_with(None, full=True)
+    rt.close()

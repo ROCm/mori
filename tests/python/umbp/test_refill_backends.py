@@ -818,3 +818,58 @@ def test_mapped_copy_address_mask_and_padding(
             b = (slot if subpage else 4 * slot + i) * 1024
             expected[b : b + 1024] = source[a : a + 1024]
     np.testing.assert_array_equal(dst, expected)
+
+
+@pytest.mark.parametrize(
+    "driver,flag",
+    [("dram", "0"), ("mflashkv", "0"), ("io_uring", "1"), ("io_uring", "0")],
+)
+def test_shared_backend_receipt(api, driver, flag):
+    from importlib import import_module
+
+    m = import_module(api.__package__ + ".backend_policy")
+    env = {
+        "MORI_UMBP_BACKEND": "dram" if driver == "dram" else "ssd",
+        "MORI_UMBP_SSD_PREFETCH": flag,
+    }
+    if driver != "dram":
+        env["MORI_UMBP_SSD_BACKEND"] = driver
+    expected = {"pages": 49343, "layers": 66, "max_pairs": 32768}
+    cost = m.storage_cost(driver, flag == "1", **expected)
+    host = cost["file_staging_min_B"] + int(flag)
+    device = cost["sealed_index_B"] + cost["direct_scratch_min_B"] + int(flag)
+    env["MORI_UMBP_HOST_WORKSPACE_BYTES"] = str(host)
+    receipt = dict(
+        rank=3,
+        driver=driver,
+        prefetch=flag == "1",
+        route="auto",
+        actual_route="raid0" if flag == "1" else None,
+        checked_before_output=driver != "dram",
+        tail="dram",
+        host_B=host,
+        device_B=device,
+        native_host_B=int(flag),
+        native_device_B=int(flag),
+        **cost,
+        **expected,
+    )
+    m.verify_storage_receipt(receipt, env, rank=3, **expected)
+    for k, val in (
+        ("rank", 4),
+        ("pages", 0),
+        ("max_pairs", 16384),
+        ("host_B", host + 1),
+        ("tail", "ssd"),
+        ("ssd_extent_B", 1),
+        ("sealed_index_B", 1),
+        ("checked_before_output", driver == "dram"),
+        ("prefetch", int(flag)),
+        ("actual_route", "other"),
+        ("native_device_B", device + 1),
+        ("native_device_B", int(flag) + 1),
+        ("native_host_B", int(flag) + 1),
+        ("host_B", host - 1),
+    ):
+        with pytest.raises(ValueError):
+            m.verify_storage_receipt({**receipt, k: val}, env, rank=3, **expected)

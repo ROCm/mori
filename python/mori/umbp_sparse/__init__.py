@@ -21,18 +21,27 @@
 # SOFTWARE.
 """Rank-local sparse KV refill into engine-owned slots."""
 
+from .hot_cache import Set32Cache, Set32Policy
 from .placement import PageLayout
+from .planner import CompactPlanner, PlanWorkspace
 from .refill import SparseRefill, snapshot_plan
 from .runtime import Selection, SparseKVRuntime, TorchStreams, WriteReceipt
 from .store import SparseKV
+from .updates import DeltaBatch, VersionPublisher
 
 __all__ = [
+    "CompactPlanner",
+    "DeltaBatch",
     "PageLayout",
+    "PlanWorkspace",
     "Selection",
+    "Set32Cache",
+    "Set32Policy",
     "SparseKV",
     "SparseKVRuntime",
     "SparseRefill",
     "TorchStreams",
+    "VersionPublisher",
     "WriteReceipt",
     "snapshot_plan",
 ]

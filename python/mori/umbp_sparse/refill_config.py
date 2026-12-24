@@ -25,24 +25,13 @@
 import os
 from functools import partial
 
-
-def select_backend(backend, ssd_backend=None):
-    if backend == "dram" and ssd_backend is None:
-        return "dram"
-    if backend == "ssd":
-        if ssd_backend is None:
-            return "io_uring"
-        if ssd_backend in ("io_uring", "mflashkv"):
-            return ssd_backend
-    raise ValueError("expected dram, or ssd with io_uring or mflashkv")
+from .backend_policy import select_backend, storage_policy
 
 
 def worker_backends(layers, environ=None):
     """Return physical-layer overrides. An empty result keeps the native factories."""
     env = os.environ if environ is None else environ
-    name = select_backend(
-        env.get("MORI_UMBP_BACKEND", "dram"), env.get("MORI_UMBP_SSD_BACKEND")
-    )
+    name, _, _ = storage_policy(env)
     if name == "dram":
         return {}
     return {layer: ("ssd", {"ssd_backend": name}) for layer in layers}

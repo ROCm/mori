@@ -29,7 +29,12 @@ authoritative PD landing view and the mutable tail remain mapped DRAM.
 import os
 from dataclasses import dataclass
 
-from .refill_config import select_backend
+from .backend_policy import (
+    select_backend,
+    storage_cost,
+    storage_policy,
+    verify_storage_receipt,
+)
 
 
 @dataclass(frozen=True)
@@ -81,13 +86,7 @@ class WorkerPlan:
         e = os.environ if env is None else env
         medium = e.get("MORI_UMBP_BACKEND", "dram")
         driver = e.get("MORI_UMBP_SSD_BACKEND")
-        name = select_backend(medium, driver)
-        flag = e.get("MORI_UMBP_SSD_PREFETCH", "1" if name == "io_uring" else "0")
-        if flag not in ("0", "1") or (flag == "1" and name != "io_uring"):
-            raise ValueError("prefetch requires the io_uring provider")
-        route = e.get("MORI_UMBP_URING_ROUTE", "auto")
-        if flag == "0" and route != "auto":
-            raise ValueError("routing requires asynchronous io_uring")
+        _, prefetch, route = storage_policy(e)
         return cls(
             medium,
             driver,
@@ -97,7 +96,7 @@ class WorkerPlan:
             grid,
             tile_kib,
             pages,
-            flag == "1",
+            prefetch,
             route,
         )
 
@@ -175,22 +174,13 @@ class WorkerPlan:
 
     def cost(self):
         # Minimum requested bytes only. No disk bandwidth or physical IO inferred.
-        slots = self.max_pairs * 4
-        pages = self.pages * len(self.layers)
-        return {
-            "ssd_extent_B": 0 if self.name == "dram" else pages * 16384,
-            "sealed_index_B": 0 if self.name == "dram" else pages * 4,
-            "file_staging_min_B": (
-                (
-                    2 * (slots * 4096 + 4095)
-                    if self.prefetch
-                    else slots * 4096 + 4095 + (4 + 2 * slots) * 4 + 4
-                )
-                if self.name == "io_uring"
-                else 0
-            ),
-            "direct_scratch_min_B": slots * 4096 if self.name == "mflashkv" else 0,
-        }
+        return storage_cost(
+            self.name,
+            self.prefetch,
+            pages=self.pages,
+            layers=len(self.layers),
+            max_pairs=self.max_pairs,
+        )
 
     def require_workspace(self, available):
         if type(available) is not int or available < self.cost()["file_staging_min_B"]:
@@ -220,5 +210,19 @@ class WorkerPlan:
         charge = storage_charge(main, is_tensor)
         self.verify_charge(charge, workspace)
         info.update(charge, checked_before_output=self.ordered_gate)
+        verify_storage_receipt(
+            info,
+            {
+                "MORI_UMBP_BACKEND": self.medium,
+                "MORI_UMBP_SSD_BACKEND": self.driver,
+                "MORI_UMBP_SSD_PREFETCH": str(int(self.prefetch)),
+                "MORI_UMBP_URING_ROUTE": self.route,
+                "MORI_UMBP_HOST_WORKSPACE_BYTES": str(workspace),
+            },
+            rank=self.rank,
+            pages=self.pages,
+            layers=len(self.layers),
+            max_pairs=self.max_pairs,
+        )
         gate = StepGate(self, mode, fault, width=width) if self.ordered_gate else None
         return info, gate

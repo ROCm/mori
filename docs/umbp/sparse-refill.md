@@ -265,11 +265,12 @@ individually keyed tiles. Each layer has a directory, slot tags (key,
 generation and last access), an active-step clock and tile validity.
 Versions span all layers. Staging and hot copies add no logical capacity.
 
-The adapter provides the physical selection, a per-key winner, an OR of
-tail and tile masks across duplicate keys and a cleared destination array.
-Use the helpers in `include/mori/ops/sparse_kv/set32.hpp` on the planner
-stream. Advance once per nonempty layer step. Launch one 64-thread wave
-per block on a wave64 device. Selected sealed keys are protected. The
+The framework supplies ordered logical tile IDs, lengths and a block table.
+The compact MoRI planner finds the first occurrence of each physical key,
+merges tail and request masks across aliases, assigns slots, produces the
+consumer table and queues missing tiles. It advances once per active layer
+step. The generic kernel uses one wave64 per block and protects all keys
+selected for this step. The
 oldest eligible way wins ties by way number. A stale directory entry
 alone never grants a hit. Require a matching tag, generation and age.
 The unique winner commits valid tiles and queues just the missing data.
@@ -282,3 +283,96 @@ writes. Commit is a metadata operation. Only the provider completion
 edge permits reading newly valid tiles. Preserve these allocations until
 graph retirement. Recreate the drained group before signed 32-bit clock
 or generation exhaustion. Changing policy requires a new capture.
+
+
+### Compact planner
+
+Build one HIP library for each geometry with
+`mori.umbp_sparse.planner.source(include, rows=..., requests=..., flags=...)`.
+Point `include` at the checkout's `include/mori/ops/sparse_kv` directory.
+The source includes the device planner, Set32 and native generation updater.
+Use the same immutable policy's `planner_flags` to build and to bind. The
+loader verifies ABI 3, row and request bounds and policy before capture.
+The default entry is `mori_sparse_plan`. A framework may choose a different
+C symbol at build time and pass the same name to `CompactPlanner`.
+
+Use one `PlanWorkspace` per flight with zeroed int32 device buffers.
+The rank-local arena owns the cache, home mapping, scratch and outputs.
+Pass layer indices local to the bound group. Ordered input tensors are
+int32 device views of logical 16-token tiles [rows,128], block IDs
+[requests,columns] and effective lengths [requests]. Negative IDs
+are padding. Query rows for a request must be consecutive. The decoder
+must keep physical page zero reserved and bound the block table to the
+same physical namespace as the generations. Positive home entries point
+to already published, disjoint primary slots. Never mutate the mapping
+while a flight is live. The ring holds each workspace until release.
+The consumer still uses the original ordered Top-K.
+
+The default `demand` mode refills only missing pieces. In a 16 KiB
+slot, `selective` can complete a partially covered sealed page.
+`adjacent` pairs a missing 4 KiB piece with its aligned neighbor unless
+the neighbor is already valid. Enable either only for initialized sealed
+pages. Keep tails on the mutable path. An expanded mask cannot turn a
+current miss into a current hit. A provider may issue more physical IO
+than the number of requested bytes. Always measure those separately.
+The optional static prefix kernel is specific to an identity primary
+range of 24,384 pages, 73,728 page positions, 4,096 ways across 128 sets,
+one part per page, W128 and Q8. Keep it off for other layouts.
+
+### Commit complete generation deltas
+
+The producer owns write completion, epoch identity and the evidence for
+which physical pages changed. Include COW, retirements, alias changes,
+zeroing, PD writes and tail writes. Use one method per writer epoch.
+
+* For individual updates use `update_row` with the actual old extent.
+  A complete `WriteReceipt` permits narrowing an overwrite to changed
+  pages plus all moved or retired pages. Without evidence for a narrower
+  set, cover the entire affected extent. If any affected extent is
+  unknown, invalidate the group. Use `abandon_row` on producer failure.
+* For a complete aggregate journal create a `VersionPublisher` on the
+  producer stream before capture. Omit the library for the Python
+  reference or supply the matching compiled library for C++/HIP.
+  Keep the publisher alive until the stream drains. The input is
+  contiguous CPU int32 [N,2] holding physical page and positive **net**
+  generation bump for that epoch. Equal notices for a page are duplicate
+  reports of the same net change, never separate increments. Conflicts,
+  foreign ownership, stale epochs, oversized batches or overlapping
+  row-wise invalidations cause a conservative full invalidation.
+  A complete journal supersedes tracked row extents. Reestablish them
+  before resuming row-wise edits.
+
+```python
+from mori.umbp_sparse import DeltaBatch, VersionPublisher
+
+publisher = VersionPublisher(runtime, library=library)
+# Receive the writer's original scope and serial, never re-stamp a stale batch.
+batch = DeltaBatch(owner, group, serial, records, complete)
+exact = runtime.commit(pd_ready=writer_event, batch=batch, publisher=publisher)
+# Count every False as a full invalidation. Reject it in an exact-only run.
+runtime.wait_for_publication()
+graph.replay()
+```
+
+Order producer work after the preceding consumer. The commit waits for
+the write event, validates and compacts the journal, updates generations
+and records a visibility event. Wait on the replay stream before launching
+a captured graph. A failed native launch poisons the runtime. Retire the
+binding on any device fault before exposing results. A complete journal
+is an explicit producer contract. Equality of page numbers alone cannot
+establish unchanged data. The persistent host and device staging costs
+for the native journal are 16 and 8 bytes per logical position respectively.
+
+### Device write destinations
+
+When a model can overwrite a page without changing its block table, bind
+`SlotWriter(runtime, planner.lib, page_tokens=...)` from
+`mori.umbp_sparse.updates`. Before model execution, commit allocator and
+external writes, then call `runtime.claim_writes(writer, slots)` with the
+final contiguous device vector of physical token slots. Pass only actual
+tokens. Padding uses -1 or reserved page zero. Every valid token bumps its
+page generation, including repeated destinations. Use the same stream
+as the model or wait for publication on the consumer stream. The caller
+keeps the mapped data alive and excludes reads of partially written pages.
+Retire old request rows before slot reuse. Unknown external write coverage
+still requires a full invalidation. Discard the binding on device faults.

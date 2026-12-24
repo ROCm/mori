@@ -31,6 +31,7 @@ import torch
 import triton
 import triton.language as tl
 
+from .backend_policy import storage_policy
 from .mapped import device_pointer
 
 
@@ -62,16 +63,11 @@ def _library(path):
 
 
 def async_enabled():
-    mode = os.environ.get("MORI_UMBP_SSD_PREFETCH", "1")
-    if mode not in ("0", "1"):
-        raise ValueError("MORI_UMBP_SSD_PREFETCH must be 0 or 1")
-    return mode == "1"
+    return storage_policy(os.environ, driver="io_uring")[1]
 
 
 def _private_file(directory, size):
-    file = tempfile.TemporaryFile(
-        dir=directory, buffering=0
-    )  # noqa: SIM115 - queue owns file
+    file = tempfile.TemporaryFile(dir=directory, buffering=0)  # noqa: SIM115 - queue owns file
     try:
         fd = file.fileno()
         flags = fcntl.fcntl(fd, fcntl.F_GETFL)
@@ -162,10 +158,10 @@ class PrefetchQueue:
             raise ValueError(
                 "set absolute MORI_UMBP_SSD_DIR and MORI_UMBP_URING_LIBRARY"
             )
-        policy = os.environ.get("MORI_UMBP_URING_ROUTE", "auto")
+        _, enabled, policy = storage_policy(os.environ, driver="io_uring")
         routes = {"auto": 0, "raid0": 1, "round_robin": 2}
-        if policy not in routes:
-            raise ValueError("unknown io_uring routing policy")
+        if not enabled:
+            raise ValueError("cannot open a disabled prefetch queue")
         self.device = device
         self.lib = _prefetch_library(path)
         self.flights = [_Flight(device, limit, i) for i in range(2)]
