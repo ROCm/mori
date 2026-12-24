@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Offline startup, lifecycle and scalar execution of the planner's actual kernel body."""
+"""Startup, lifecycle and scalar execution of the planner kernel."""
 
 import importlib
 import sys
@@ -501,6 +501,18 @@ def test_s20_transport_receipt(api, name, flag, expected):
             plan.receipt(tail, tail)
         with pytest.raises(RuntimeError, match="owner"):
             plan.receipt(main[::-1], tail)
+    else:
+        report, gate = plan.activate(
+            main,
+            tail,
+            fault=None,
+            workspace=0,
+            is_tensor=lambda _: False,
+            mode="original",
+            width=2,
+        )
+        assert report["host_B"] == report["device_B"] == 0
+        assert not report["checked_before_output"] and gate is None
     main[0].pending = object()
     with pytest.raises(RuntimeError, match="ticket"):
         plan.receipt(main, tail)
@@ -673,3 +685,115 @@ def test_native_accounting_or_missing_symbol(api, monkeypatch):
     ctx.ctx = 124
     with pytest.raises(RuntimeError, match="receipt"):
         q.native_storage(ctx)
+
+
+@pytest.mark.parametrize("name", ["io_uring", "mflashkv"])
+def test_teardown_with_unconsumed_sync_ticket(api, name):
+    from types import SimpleNamespace
+
+    ssd = importlib.import_module(api.__package__ + ".ssd_pages")
+    ring = importlib.import_module(api.__package__ + ".refill_ring")
+    owner = ssd.WorkerStorage(name, 0, [2], 32)
+    owner.queue = q = Mock()
+    owner.bound.add(2)
+    owner.pipeline = None
+    op = object.__new__(ssd.SSDPages)
+    op.worker, op.row, op.pending, op.source = owner, 0, object(), object()
+    tail = SimpleNamespace(pending=None, close=Mock())
+    work = ring.RefillRing(
+        [object()], [op], [tail], destination=None, versions=None, fault=None
+    )
+    with pytest.raises(RuntimeError, match="finish"):
+        op.close()
+    drain = Mock(side_effect=[OSError("sync"), None])
+    with pytest.raises(OSError):
+        work.abort(drain)
+    assert op.pending is not None and not owner.closed
+    q.close.assert_not_called()
+    work.abort(drain)
+    assert owner.closed and not owner.bound and op.pending is None
+    q.close.assert_called_once()
+    tail.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "first,page,slot,mask,subpage,ok",
+    [
+        (0, 2, 1, 15, False, True),
+        (0, 0, 1, 15, False, False),
+        (7, 7, 1, 5, False, True),
+        (7, 6, 1, 5, False, False),
+        (7, 8, 2, 8, False, True),
+        (7, 9, 1, 3, False, False),
+        (7, 8, 1, 0, False, False),
+        (7, 8, 1, 16, False, False),
+        (7, 7, 0, 1, False, False),
+        (7, 7 * 4 + 2, 7, 15, True, True),
+        (7, 7 * 4 + 2, 3, 15, True, False),
+    ],
+)
+def test_mapped_copy_address_mask_and_padding(
+    api, first, page, slot, mask, subpage, ok
+):
+    # Run the kernel body with one simulated CTA. Address arithmetic is in
+    # bytes until the cast to int32, then vector offsets count 32-bit words.
+    pages = importlib.import_module(api.__package__ + ".page_refill")
+    tl = pages.tl
+    tl.program_id = lambda _: 0
+    tl.num_programs = lambda _: 1
+    tl.where = lambda c, x, y: x if c else y
+    tl.arange = np.arange
+    tl.int64, tl.int32 = int, int
+    tl.pointer_type = lambda x: x
+
+    class Scalar(int):
+        def to(self, dtype):
+            return dtype(self)
+
+    class BytePointer(Pointer):
+        def __add__(self, offset):
+            return BytePointer(self.data, self.index + offset)
+
+        def to(self, dtype):
+            return Pointer(self.data, self.index // 4)
+
+    def load(ptr):
+        result = ptr.data[ptr.index]
+        return Scalar(result) if np.isscalar(result) else result
+
+    def store(ptr, value):
+        ptr.data[ptr.index] = value
+
+    tl.load, tl.store = load, store
+    tl.atomic_or = lambda ptr, v: store(ptr, tl.load(ptr) | v)
+    stride = 3 * 16384
+    source = np.arange(4 * stride // 4, dtype=np.int32) + 1
+    dst = np.zeros(3 * 4096, dtype=np.int32)
+    expected = dst.copy()
+    fault = Pointer([0])
+    pages._copy_tiles(
+        BytePointer(source),
+        BytePointer(dst),
+        Pointer([page, slot]),
+        Pointer([1]),
+        fault,
+        stride,
+        1,
+        2 if first else 4,
+        3,
+        Pointer([mask]),
+        first,
+        subpage,
+        not subpage,
+        True,
+    )
+    assert bool(fault.data[0]) != ok
+    if ok:
+        for i in range(4):
+            if subpage and i != page % 4 or not mask & (1 << i):
+                continue
+            base = (page // 4 if subpage else page) - first
+            a = base * (stride // 4) + i * 1024
+            b = (slot if subpage else 4 * slot + i) * 1024
+            expected[b : b + 1024] = source[a : a + 1024]
+    np.testing.assert_array_equal(dst, expected)

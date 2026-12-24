@@ -21,7 +21,18 @@
 # SOFTWARE.
 """Rank-local sparse KV refill into engine-owned slots."""
 
+from .placement import PageLayout
 from .refill import SparseRefill, snapshot_plan
+from .runtime import Selection, SparseKVRuntime, TorchStreams, WriteReceipt
 from .store import SparseKV
 
-__all__ = ["SparseKV", "SparseRefill", "snapshot_plan"]
+__all__ = [
+    "PageLayout",
+    "Selection",
+    "SparseKV",
+    "SparseKVRuntime",
+    "SparseRefill",
+    "TorchStreams",
+    "WriteReceipt",
+    "snapshot_plan",
+]

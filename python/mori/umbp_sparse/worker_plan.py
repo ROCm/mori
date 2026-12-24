@@ -183,3 +183,19 @@ class WorkerPlan:
             raise RuntimeError("unexpected provider allocation")
         if self.name == "dram" and any(charge.values()):
             raise RuntimeError("unexpected DRAM side allocation")
+
+    def activate(self, main, tail, *, fault, workspace, is_tensor, mode, width):
+        """Validate bound providers and build the optional group output check.
+
+        Call after registration and before capture. The caller owns the rank
+        group, memory limits and rollback of a partially initialized arena.
+        """
+        from .completion import StepGate, storage_charge
+
+        self.require_workspace(workspace)
+        info = self.receipt(main, tail)
+        charge = storage_charge(main, is_tensor)
+        self.verify_charge(charge, workspace)
+        info.update(charge, checked_before_output=self.ordered_gate)
+        gate = StepGate(self, mode, fault, width=width) if self.ordered_gate else None
+        return info, gate

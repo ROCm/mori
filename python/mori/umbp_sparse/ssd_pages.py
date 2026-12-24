@@ -301,6 +301,15 @@ class SSDPages(MappedPages):
                 self.worker.pipeline.before_consume(self.row, ticket)
         super().finish(ticket)
 
+    def discard_after_drain(self):
+        """Failed teardown only, after graph destruction and device drain."""
+        self.worker.retiring = True
+        pipe = self.worker.pipeline
+        if pipe is not None:
+            pipe.failed = True
+            pipe.pending.pop(self.row, None)
+        self.pending = None
+
     def close(self):
         if self.source is not None:
             if self.pending is not None:

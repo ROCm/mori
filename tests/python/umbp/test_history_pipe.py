@@ -148,13 +148,15 @@ def test_aborted_capture_cannot_reuse_pending_slot():
     def capture():
         yield
 
-    with pytest.raises(RuntimeError, match="wrong history consumer stream"):
-        with bridge.capture(capture)():
-            with rt.stream(rt.side):
-                ticket = pipeline.post(0, lambda slot: lambda: None)
-            bridge.after_ep(0, rt.main)
-            with rt.stream(rt.side):
-                pipeline.before_consume(0, ticket)
+    with (
+        pytest.raises(RuntimeError, match="wrong history consumer stream"),
+        bridge.capture(capture)(),
+    ):
+        with rt.stream(rt.side):
+            ticket = pipeline.post(0, lambda slot: lambda: None)
+        bridge.after_ep(0, rt.main)
+        with rt.stream(rt.side):
+            pipeline.before_consume(0, ticket)
     assert pipeline.failed and pipeline.main is None
     with pytest.raises(RuntimeError):
         pipeline.post(1, lambda slot: lambda: None)
@@ -165,9 +167,8 @@ def test_refuse_pool_wrap_and_failed_enqueue():
         history.HistoryPipeline(Runtime([1, 2] * 16), 0)
     rt = Runtime([3, 4, 5, 6])
     p = history.HistoryPipeline(rt, 0)
-    with pytest.raises(RuntimeError):
-        with p.fork(0):
-            pass
+    with pytest.raises(RuntimeError), p.fork(0):
+        pass
     with pytest.raises(RuntimeError):
         p.post(1, lambda slot: lambda: None)
     assert not history.WorkerHistory([object(), object()])

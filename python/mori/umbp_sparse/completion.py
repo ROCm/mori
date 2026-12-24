@@ -95,7 +95,10 @@ def check_completion(fault, group):
 class StepGate:
     """For live SSD output only, including eager recovery. No collectives during capture/bind."""
 
-    def __init__(self, plan, mode, fault):
+    def __init__(self, plan, mode, fault, *, width=8):
+        if type(width) is not int or width < 1:
+            raise ValueError("expected positive cohort width")
+        self.width = width
         self.plan, self.mode, self.fault = plan, mode, fault
         self.group = None
         self.failed = False
@@ -115,7 +118,7 @@ class StepGate:
         # Gloo may update newly allocated collective outputs outside inference mode.
         with torch.inference_mode(False):
             if self.group is None:
-                validate_workers(self.plan, self.mode, group, 8)
+                validate_workers(self.plan, self.mode, group, self.width)
                 self.group = group
             check_completion(self.fault, group)
         self.failed = False

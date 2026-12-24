@@ -155,3 +155,94 @@ or conversion from a mounted file to physical blocks occurs here.
 staging, byte counts, data integrity, queue drain and P99 before making
 any performance claim. Recheck the same native DRAM graph before and
 after the SSD run, with the same trace, batch, layer interval and warmup.
+
+## Sparse KV runtime for decode workers
+
+Use one `mori.umbp_sparse.runtime.SparseKVRuntime` per worker and KV group.
+An engine supplies the group, ordered layer keys, a device arena and stream
+operations. It retains the scheduler, page allocator, device graph, model
+kernels and producer-side knowledge of assignments. The runtime owns the
+invalidation journal, the producer epoch, per-layer issue/consume pairs,
+capture completeness and lease release. Backends own placement details,
+grants, IO and fault propagation. This contract has no model imports.
+
+```python
+from mori.umbp_sparse.runtime import Selection, SparseKVRuntime, TorchStreams
+
+runtime = SparseKVRuntime(
+    arena,
+    layers=layer_ids,
+    group=kv_group,
+    pages=physical_page_count,  # includes zero
+    streams=TorchStreams(device),
+    providers=arena.main,
+)
+runtime.stage(kv_group, reassigned_or_written_pages)
+runtime.commit(pd_ready=write_complete)
+
+selection = Selection(ids, block_table, effective_lengths, q)
+runtime.prefetch(layer_id, selection)  # after exact selection
+# Keep the model's cross-rank barrier and producer dependency.
+runtime.after_ep(layer_id, main_stream)
+with runtime.consume(layer_id, selection) as (kv_view, table):
+    attention(query, kv_view, table)
+runtime.drained()
+```
+
+- `Selection` borrows tensor views, including shape, pitch, type and device.
+  The producer must keep their contents stable until consumption. A pointer
+  match cannot attest that an in-place table was not changed.
+- Use `stage(group, None)` for unknown writes. Use `notify` for block table
+  changes. An overwrite needs a complete `WriteReceipt` from this binding,
+  epoch and group including the retired mapping. Missing evidence invalidates
+  the pool. Commit advances the epoch once and records the producer event.
+- The `PageArena` protocol separates actual layout and device operations.
+  `issue` must plan against current page versions, guard workspace reuse and
+  honor the commit event. `finish` covers historical reads and live tails.
+  `release` must fence the last reader before reuse. Never read borrowed
+  views after leaving the context. A binding with a device failure must drain
+  and close before replacement. A failed close may be retried.
+- For capture call `prepare_capture()` on a drained worker and enter
+  `capture_guard()` **inside** graph capture. Issue and consume every bound
+  layer exactly once. Commit writes outside each replay and serialize replays.
+  `drained()` checks host bookkeeping only. It cannot prove device completion.
+- For a uniform worker policy use `WorkerPlan.read`, `require_workspace`,
+  `backends` and `activate`. The latter returns a binding receipt and, for SSD,
+  a collective output check. Pass the real cohort width. Invoke the check
+  on all participants including dummy ranks, outside capture and before
+  publishing results. Validate matching launch configuration before capture.
+  The original DRAM path has no collective.
+- Other engines can supply logical layer keys and an arena with their own
+  table views. Preserve the scheduler's exact mutation coverage, ordered
+  selection, stream guards, padding and final-reader boundary when adapting.
+  The contract tests use synthetic adapters. SGLang and ATOM service
+  integration and device validation remain separate work.
+
+### Pinned page layout and refill ring
+
+`PageLayout` describes one rank and KV group with a fixed split. Page zero
+has no target. The first primary pages use layer-major storage in HBM and
+the remaining pages use page-major mapped storage. `targets()` resolves
+an authorized vector of page IDs and zero-based layer ordinals on the
+producer. It rejects out-of-bounds, duplicate and overlapping destinations.
+`check_binding()` verifies the physical byte extents before publishing a
+consumer. The scheduler must still reserve logical pages and authorize
+writes, including copy-on-write and final retirement. Additional hot
+copies, SSD space and transient workspaces grant no extra page IDs.
+
+Engines with separate producer and consumer callbacks can keep the opaque
+`ticket = runtime.prefetch(layer_id, selection)` and enter
+`with runtime.acquire(ticket, tail_ready=event) as (kv, table)`. Exit the
+context after enqueuing the last reader. A ticket is valid for exactly
+one binding and commit epoch. The convenience `consume` call looks up
+the ticket by layer and verifies the same device views.
+
+A device arena may delegate issue, finish and release to `RefillRing`.
+Provide bounded workspaces with two pair lists, device counts, table and
+a release event. The ring orders the next writer after the previous reader,
+calls the engine planner and records its plan-ready callback before issuing
+the history ticket. Finish joins history and issues the current tail.
+Use `abort` only after stopping replay and destroying graphs. The supplied
+synchronization operation must succeed before any tickets can be discarded.
+Normal close still refuses live tickets. These host-side checks do not
+certify DMA visibility or establish a timing bound.

@@ -42,7 +42,20 @@ def _copy(src, dst, pairs, size, fault, stride):
 
 @triton.jit
 def _copy_tiles(
-    src, dst, pairs, size, fault, stride, capacity, pages, slots, CHECK: tl.constexpr
+    src,
+    dst,
+    pairs,
+    size,
+    fault,
+    stride,
+    capacity,
+    pages,
+    slots,
+    masks,
+    FIRST: tl.constexpr,
+    SUBPAGE: tl.constexpr,
+    MASKED: tl.constexpr,
+    CHECK: tl.constexpr,
 ):
     # One wave per workgroup. Split the transfer, not the logical page.
     count = tl.where(tl.load(fault) == 0, tl.load(size), 0)
@@ -51,16 +64,38 @@ def _copy_tiles(
         if invalid:
             tl.atomic_or(fault, 8)
         count = tl.where(invalid, 0, count)
-    for job in range(tl.program_id(0), count * 4, tl.num_programs(0)):
-        i = job // 4
+    jobs: tl.constexpr = 1 if SUBPAGE else 4
+    for job in range(tl.program_id(0), count * jobs, tl.num_programs(0)):
+        i = job // jobs
         page = tl.load(pairs + i * 2).to(tl.int64)
         slot = tl.load(pairs + i * 2 + 1).to(tl.int64)
-        x = tl.arange(0, 1024) + (job % 4) * 1024
-        a = (src + page * stride).to(tl.pointer_type(tl.int32))
-        b = (dst + slot * 16384).to(tl.pointer_type(tl.int32))
+        page -= FIRST * (4 // jobs)
+        x = tl.arange(0, 1024) + (job % jobs) * 1024
+        if SUBPAGE:
+            a = (src + (page // 4) * stride + (page % 4) * 4096).to(
+                tl.pointer_type(tl.int32)
+            )
+            b = (dst + slot * 4096).to(tl.pointer_type(tl.int32))
+        else:
+            a = (src + page * stride).to(tl.pointer_type(tl.int32))
+            b = (dst + slot * 16384).to(tl.pointer_type(tl.int32))
+        part = 15
+        if MASKED:
+            part = tl.load(masks + i)
         if CHECK:
-            if (page > 0) & (page < pages) & (slot > 0) & (slot < slots):
-                tl.store(b + x, tl.load(a + x))
+            if (
+                (page >= (0 if FIRST else 4 // jobs))
+                & (page < pages * (4 // jobs))
+                & (slot >= 4 // jobs)
+                & (slot < slots * (4 // jobs))
+                & (part > 0)
+                & (part <= 15)
+            ):
+                if MASKED:
+                    if (part & (1 << (job % jobs))) != 0:
+                        tl.store(b + x, tl.load(a + x))
+                else:
+                    tl.store(b + x, tl.load(a + x))
             else:
                 tl.atomic_or(fault, 8)
         else:
@@ -126,7 +161,39 @@ class MappedPages:
         ):
             raise ValueError("expected aligned mapped pages")
         self.source = source.view(torch.uint8)
+        self.first_page = 0
+        self.subpage = False
+        self.mask4 = None
         self.pending = None
+
+    def bind_span(self, first, logical_pages):
+        if (
+            self.pending is not None
+            or self.source is None
+            or self.first_page
+            or type(first) is not int
+            or type(logical_pages) is not int
+            or not 1 < first < logical_pages
+            or first + len(self.source) != logical_pages
+            or not self.fused_check
+            or self.tile_kib != 4
+        ):
+            raise ValueError("invalid compact page range")
+        self.first_page = first
+
+    def bind_mask4(self, masks):
+        if (
+            self.mask4 is not None
+            or self.pending is not None
+            or self.source is None
+            or self.tile_kib != 4
+            or not self.fused_check
+            or not masks.is_contiguous()
+            or masks.device != self.source.device
+            or masks.dtype != torch.int32
+        ):
+            raise RuntimeError("invalid mask or ticket lifetime")
+        self.mask4 = masks
 
     def observe_tail(self, tail):
         # Live views of DRAM need no publication bookkeeping.
@@ -158,6 +225,13 @@ class MappedPages:
 
     def issue(self, out, pairs, size, error, versions):
         self._validate(out, pairs, size, error)
+        masks = self.mask4
+        if self.subpage or self.first_page or masks is not None:
+            if self.tile_kib != 4 or not self.fused_check:
+                raise RuntimeError("compact refill requires fused validation")
+            if masks is not None and (self.subpage or masks.shape != (len(pairs),)):
+                raise RuntimeError("invalid page mask or subpage mode")
+        self.mask4 = None
         # Worker threads can enter with a different current device. Both the
         # validation and copy must run on the source device's current stream.
         with torch.cuda.device(self.source.device):
@@ -177,6 +251,10 @@ class MappedPages:
                     len(pairs),
                     len(self.source),
                     len(out),
+                    pairs if masks is None else masks,
+                    self.first_page,
+                    self.subpage,
+                    masks is not None,
                     self.fused_check,
                     num_warps=1,
                 )

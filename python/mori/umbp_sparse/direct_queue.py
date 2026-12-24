@@ -291,7 +291,7 @@ class DirectQueue:
             raise RuntimeError("unavailable or outstanding direct queue")
         # Both I/O lists are layer-local source blocks. The destination list
         # separately maps each returned block to its HBM slot and tile.
-        span = dict(block_offset=start, block_span=len(source) * 4)
+        span = {"block_offset": start, "block_span": len(source) * 4}
         # A device fault poisons every subsequent replay until worker teardown.
         self.errors.bitwise_or_(error)
         self._submit(
