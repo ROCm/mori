@@ -373,8 +373,9 @@ def test_local_extent_out_of_range(xgmi_engine):
 
 
 def test_extent_overflow(xgmi_engine):
-    """A pitch whose product with the row count wraps around."""
-    _out_of_range(xgmi_engine, [(0, 0, 4 * KiB, 1 << 40, 4 * KiB, 1 << 40)])
+    """A remote span of 2 * 2**63 bytes, which wraps to 0 in 64 bits: every other term is in
+    range, so only the overflow check rejects it."""
+    _out_of_range(xgmi_engine, [(0, 0, 4 * KiB, 3, 4 * KiB, 1 << 63)])
 
 
 def test_extent_at_the_end_is_accepted(xgmi_engine):

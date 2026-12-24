@@ -221,6 +221,7 @@ class Backend {
                                      TransferStatus* status, TransferUniqueId id, bool isRead) {
     SizeVec lo, ro, sz;
     for (size_t i = 0; i < sizes.size(); ++i) {
+      if (sizes[i] == 0) continue;  // as XGMI and the engine's range check do
       for (size_t r = 0; r < rows[i]; ++r) {
         lo.push_back(localOffsets[i] + r * localPitches[i]);
         ro.push_back(remoteOffsets[i] + r * remotePitches[i]);
