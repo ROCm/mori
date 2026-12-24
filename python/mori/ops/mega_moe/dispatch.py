@@ -509,7 +509,7 @@ def prepare_phase(*, arena, rank, workers, short_runs, merge_rows, in_order, tid
 
     A row is read and quantised once and stored into every run it is in, a round of 64 groups a work item.
 
-    ``merge_rows`` (> 0: merged return rows, ``receive_layout.MergeRule``): a route's srcmap word has a mark in bits 28-31:
+    ``merge_rows`` (> 0: merged return rows, ``receive.MergeRule``): a route's srcmap word has a mark in bits 28-31:
     0 alone, n the final row of n deferred ones, 8 + j the deferred row j. ``in_order``: a route's first word has its row's
     place + 1 in the expert's group of the run, from bit 8, and ``need`` the run's rows through the group: the receiver
     orders an expert's rows as they land.

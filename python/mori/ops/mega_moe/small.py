@@ -33,8 +33,7 @@ torch, FlyDSL and the kernel are imported where they are used: the sizing functi
 from __future__ import annotations
 
 from . import small_config as cfg
-from .layouts import ACT, NAMES, SHARED_MX, Layout
-from .tuning import small_top
+from .tuning import ACT, NAMES, SHARED_MX, Layout, small_top
 
 _ALIGN = 256
 # the window's regions that the producers of other ranks write
@@ -109,7 +108,7 @@ def small_cap_rule(
 ) -> int:
     """The constructor's capacity (0: no small path). ``None``: what the layout's calls need (:func:`tuning.small_top`;
     ``b16``: bf16 return rows, ``shared``: with a shared expert) where the path is supported (gfx950 with 256 CUs, a
-    layout of ``layouts.ACT``, uncached cco windows) with the layout's activation and, but for ``"situv2"``, a
+    layout of ``tuning.ACT``, uncached cco windows) with the layout's activation and, but for ``"situv2"``, a
     ``swiglu_limit``. A capacity: that, ``ValueError`` when unsupported or with an activation other than the layout's
     and ``"silu"``.
     """

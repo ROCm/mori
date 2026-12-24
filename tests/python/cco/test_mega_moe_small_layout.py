@@ -23,7 +23,7 @@
 token count lands in a bucket that holds it, the buckets' settings are the kernel's keywords, the window's regions do
 not overlap, and the capacity rule refuses the shapes the tables do not cover; the op reads no environment switches.
 
-Loads ``layouts.py``, ``tuning.py``, ``small_config.py`` and ``small.py`` without the package: no GPU, torch or built
+Loads ``tuning.py``, ``small_config.py`` and ``small.py`` without the package: no GPU, torch or built
 mori.
 """
 
@@ -46,22 +46,21 @@ _PKG = os.path.join(
 _pkg = types.ModuleType("mm_pkg")
 _pkg.__path__ = [_PKG]
 sys.modules["mm_pkg"] = _pkg
-L = importlib.import_module("mm_pkg.layouts")
 T = importlib.import_module("mm_pkg.tuning")
 C = importlib.import_module("mm_pkg.small_config")
 S = importlib.import_module("mm_pkg.small")
-#: the most tokens of a merging call (receive_layout.MERGE_MAX_TOKENS)
+#: the most tokens of a merging call (receive.MERGE_MAX_TOKENS)
 _MERGE_TO = 1 << 14
-_LAYOUTS = pytest.mark.parametrize("layout", list(L.NAMES), ids=list(L.NAMES.values()))
+_LAYOUTS = pytest.mark.parametrize("layout", list(T.NAMES), ids=list(T.NAMES.values()))
 #: tokens a rank per pass, bf16 / fp8 rows (docs/fused-mega-moe.md)
 _PASS = {
-    L.MINIMAX_M3_EP8: (16384, 16384),
-    L.MINIMAX_M3_EP4: (16384, 32768),
-    L.V41_FLASH_EP8: (8192, 16384),
-    L.V41_FLASH_EP4: (8192, 32768),
-    L.V4_PRO_EP8: (8192, 8192),
-    L.V4_PRO_EP4: (8192, 16384),
-    L.KIMI_K3_EP8: (4096, 4096),
+    T.MINIMAX_M3_EP8: (16384, 16384),
+    T.MINIMAX_M3_EP4: (16384, 32768),
+    T.V41_FLASH_EP8: (8192, 16384),
+    T.V41_FLASH_EP4: (8192, 32768),
+    T.V4_PRO_EP8: (8192, 8192),
+    T.V4_PRO_EP4: (8192, 16384),
+    T.KIMI_K3_EP8: (4096, 4096),
 }
 _CAPS = pytest.mark.parametrize("cap", C.CAPACITIES)
 #: aiter's u32 bound on the token-row regions
@@ -103,7 +102,7 @@ def test_cap_rule_within_window_rule():
             (1, 256, 512, 1024, 16384), (None, 0, 256, 512, 1024), ("silu", "swigluoai", "situv2"), (0.0, 7.0),
             ("gfx950", "gfx942"), (256, 304), (True, False), (True, False), (True, False),
         ):  # fmt: skip
-            layout = L.Layout(world, epr, hidden, inter, topk)
+            layout = T.Layout(world, epr, hidden, inter, topk)
             try:
                 cap = S.small_cap_rule(small, layout, m_max=m_max, act=act, swiglu_limit=limit, arch=arch,
                                        num_cu=num_cu, uncached=unc, b16=b16, shared=shared)  # fmt: skip
@@ -134,7 +133,7 @@ def test_cap_rule_refusals():
         b16=True,
         shared=True,
     )
-    m3 = L.MINIMAX_M3_EP8
+    m3 = T.MINIMAX_M3_EP8
 
     def rule(small, m_max=256, layout=m3, **kw):
         return S.small_cap_rule(small, layout, m_max=m_max, **{**ok, **kw})
@@ -143,14 +142,14 @@ def test_cap_rule_refusals():
     assert T.small_top(m3, True, True, 1 << 14) > 512
     assert rule(None, 1024) == rule(None, 1 << 14) == 1024
     assert rule(0) == 0 and rule(512, 4096) == 512
-    k3 = dict(layout=L.KIMI_K3_EP8, act="situv2")
+    k3 = dict(layout=T.KIMI_K3_EP8, act="situv2")
     assert rule(None, 4096, **k3) == rule(512, 4096, **k3) == 512
     with pytest.raises(ValueError):
         rule(1024, 4096, **k3)
     bad = [
         dict(uncached=False), dict(num_cu=304), dict(arch="gfx942"), dict(layout=m3._replace(topk=6)),
         dict(layout=m3._replace(inter=2304)), dict(layout=m3._replace(epr=32)), dict(layout=m3._replace(world=4)),
-        dict(layout=L.KIMI_K3_EP8._replace(world=4, epr=224), act="situv2"), dict(layout=L.V41_FLASH_EP8),
+        dict(layout=T.KIMI_K3_EP8._replace(world=4, epr=224), act="situv2"), dict(layout=T.V41_FLASH_EP8),
     ]  # fmt: skip
     for kw in bad:
         assert rule(None, **kw) == 0, kw

@@ -53,8 +53,7 @@ from ._vendor.kernels_common import set_slp_vectorize_once_used
 from ._vendor.mxfp4_gemm_common import global_typed_ptr
 from ._vendor.tensor_shim import ptr_buf_tensor
 from .combine import BLOCK as COMB_BLOCK
-from .device import BAR_STRIDE, bar_groups, tree_barrier, uniform_i64
-from .row_tiles import state_words
+from .device import BAR_STRIDE, bar_groups, state_words, tree_barrier, uniform_i64
 
 #: the int64 table GEMM2 and the combine read their scalars from (``g2_tab``), in this order
 G2_TAB = (

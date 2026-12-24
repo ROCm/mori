@@ -35,7 +35,7 @@
 Workgroup 0 sends this rank's route counts, workgroups 1 .. ``producers`` its tokens' rows (``producer``). Every
 workgroup then builds the plan (the rows of each local expert, cut into m-tiles) in its own LDS and claims GEMM1
 units (an m-tile x TILE_N columns) from its XCD's slice, then GEMM2 units (an m-tile x ``g2_cols`` hidden columns),
-each behind the m-tile's GEMM1 units; GEMM2 scatters its rows to their tokens' ranks (``scatter``), and the last
+each behind the m-tile's GEMM1 units; GEMM2 scatters its rows to their tokens' ranks (``combine``), and the last
 workgroups sum them (``combine``).
 
 A rank enters launch N + 1 only once every peer has entered launch N (its plan waits for all sources) and finished
@@ -66,7 +66,13 @@ from ..kernels_common import ceildiv
 from ..mxfp4_gemm_common import lds_typed_ptr
 from ..tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 from ..waveops import _wave_inclusive_scan_i32, _wave_reduce_max_i32
-from .combine import combine_lds_bytes, make_combine
+from .combine import (
+    _SC0_SC1_CACHE,
+    Stage2Meta,
+    combine_lds_bytes,
+    make_combine,
+    p2p_scatter_epilog,
+)
 from .gemm_ring import (
     NUM_WAVES,
     TILE_N,
@@ -85,7 +91,6 @@ from .producer import (
     send_tokens,
     wait_rows,
 )
-from .scatter import _SC0_SC1_CACHE, Stage2Meta, p2p_scatter_epilog
 from .table import (
     EPOCH_WORD,
     G1_SK_CNT_BYTES,

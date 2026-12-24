@@ -319,12 +319,10 @@ model.
 export MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo
 pytest tests/python/cco/test_mega_moe_small_layout.py   # CPU only
 pytest tests/python/cco/test_mega_moe_op.py             # 8, 4 and 2 GPUs
-pytest tests/python/cco/test_mega_moe_shared.py         # 8 and 4 GPUs; needs Triton and aiter
 ```
 
-`test_mega_moe_op.py` checks both paths against a torch reference that emulates
-the rounding points; `test_mega_moe_shared.py` checks the fused shared expert
-bit for bit against the routed-only op plus the dense shared expert.
+`test_mega_moe_op.py` checks both paths and the fused shared expert against a
+torch reference that emulates the rounding points.
 `tests/python/cco/mega_moe_bench.py` is the benchmark; the README has its
 commands and results.
 

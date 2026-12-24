@@ -339,13 +339,23 @@ def _small_ran(recs):
 def test_small_path(world, net):
     """An m_max 256 instance (the small path, automatic), each layout on its own tables: ``warmup()`` builds every
     kernel the calls use; every token bucket, graphs at 1, 256 and uneven counts, calls mixing every size class on the
-    ranks (0 included), uneven counts with a late rank, hot / ``-1`` / zipf routes (DeepSeek: sizes whose ranks keep
-    BF16 rows), two layers into an ``out=`` with a NaN tail that must stay NaN, and 200 back-to-back calls of 0-16
-    tokens with no host sync, against the reference with BF16 expert rows. Kimi K3 runs the same kernels with
-    ``comb_rows="fp8"`` (``test_small_and_big_calls_on_one_instance``)."""
+    ranks (0 included), uneven counts with a late rank, the same after a call that names one expert in every slot, hot /
+    ``-1`` / zipf routes (DeepSeek: sizes whose ranks keep BF16 rows), two layers into an ``out=`` with a NaN tail that
+    must stay NaN, and 200 back-to-back calls of 0-16 tokens with no host sync, against the reference with BF16 expert
+    rows. Kimi K3 runs the same kernels with ``comb_rows="fp8"`` (``test_small_and_big_calls_on_one_instance``).
+    """
     recs = _run_cases("--case", "small", "--net", net, world=world)
     assert all(c == 256 for c in _small_ran(recs)), recs["path"]
-    for key in ("correct", "uneven", "skew", "routes", "layers", "stress", "warmup"):
+    for key in (
+        "correct",
+        "uneven",
+        "skew",
+        "repeated_ids",
+        "routes",
+        "layers",
+        "stress",
+        "warmup",
+    ):
         bad = [(i, r.get("checks", r)) for i, r in enumerate(recs[key]) if not r["ok"]]
         assert not bad, (key, bad)
 

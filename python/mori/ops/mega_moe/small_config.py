@@ -28,7 +28,7 @@ expert too: a row a bucket that every layout starts from, and the layouts' diffe
 
 from bisect import bisect_left
 
-from .layouts import (
+from .tuning import (
     ACT,
     KIMI_K3_EP8,
     MINIMAX_M3_EP4,

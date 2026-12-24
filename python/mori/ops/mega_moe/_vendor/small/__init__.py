@@ -22,6 +22,6 @@
 """aiter's small-input MegaMoE kernel (66f3ad1ee5 mega_moe_small_m.py, with parts of b5d9d1bac9's), cut to the
 settings of ``mori.ops.mega_moe.small_config`` and extended (``kernel``'s head says by what).
 
-``kernel``: the kernel and its launcher; ``producer``, ``combine``, ``scatter``: its dispatch, combine and row return;
+``kernel``: the kernel and its launcher; ``producer``, ``combine``: its dispatch, and the rows' return and combine;
 ``gemm_ring``: the GEMM1 / GEMM2 units; ``table``: the dispatch table's words and the rank-local buffers.
 """

@@ -29,8 +29,7 @@ checked against the reference with BF16 rows (and, where a rank sends FP8 rows, 
 on the big path at ``B16_ROW_TOL``; merged FP8 rows against the reference with the merges the output has
 (:func:`with_merges`).
 
-Also the home of what the benchmark and the shared-expert worker share: :data:`NETS`, :func:`op_args`, the MX
-quantisers and :func:`act_ref`. Prints one ``RESULT_JSON`` line a case from rank 0 with every rank's verdict.
+``mega_moe_bench.py`` takes the layers and their random weights from here. Prints one ``RESULT_JSON`` line a case from rank 0 with every rank's verdict.
 """
 
 from __future__ import annotations
@@ -43,23 +42,21 @@ import sys
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-
 from mori.cco import Communicator, UniqueId
 from mori.ops.mega_moe import (
     MegaMoeOp,
     MegaMoeWeights,
     preshuffle_shared_weights,
     preshuffle_weights,
+    receive,
+    tuning,
 )
-from mori.ops.mega_moe import scheduler
-from mori.ops.mega_moe import layouts
-from mori.ops.mega_moe import tuning as tuning_mod
 from mori.tensor_utils import from_gpu_ptr
 
 
 def _net(lay, **kw):
-    """A layer of ``layouts``: its shape, activation and shared expert's size, with ``kw`` on top."""
-    act = layouts.ACT[lay]
+    """A layer of ``tuning``: its shape, activation and shared expert's size, with ``kw`` on top."""
+    act = tuning.ACT[lay]
     net = dict(
         experts=lay.world * lay.epr,
         topk=lay.topk,
@@ -74,8 +71,8 @@ def _net(lay, **kw):
             situv2=dict(situ_betas=(4.0, 25.0), swiglu_limit=None),
         )[act]
     )
-    if lay in layouts.SHARED_BF16:
-        net.update(zip(("shared_hidden", "shared_inter"), layouts.SHARED_BF16[lay]))
+    if lay in tuning.SHARED_BF16:
+        net.update(zip(("shared_hidden", "shared_inter"), tuning.SHARED_BF16[lay]))
     else:
         net["shared_inter"] = lay.inter
     return {**net, **kw}
@@ -84,12 +81,12 @@ def _net(lay, **kw):
 #: The MoE layers, by name. ``shared_inter``: the shared expert's intermediate size (Kimi K3's is on the full hidden
 #: states, ``shared_hidden``: a second output).
 NETS = {
-    "m3": _net(layouts.MINIMAX_M3_EP8),
-    "flash": _net(layouts.V41_FLASH_EP8),
-    "v4_pro": _net(layouts.V4_PRO_EP8),
-    "k3": _net(layouts.KIMI_K3_EP8),
+    "m3": _net(tuning.MINIMAX_M3_EP8),
+    "flash": _net(tuning.V41_FLASH_EP8),
+    "v4_pro": _net(tuning.V4_PRO_EP8),
+    "k3": _net(tuning.KIMI_K3_EP8),
     # DeepSeek V4.1 Flash with 64 experts: a small reference
-    "flash64": _net(layouts.V41_FLASH_EP8, experts=64),
+    "flash64": _net(tuning.V41_FLASH_EP8, experts=64),
 }
 #: the layer of this launch (``--net``)
 NET = dict(NETS["flash64"])
@@ -188,10 +185,11 @@ MERGED_FP8 = (8192, 4096, 2048, 0)
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
-def _use(name):
-    """Makes ``NETS[name]`` the launch's layer."""
+def use(name):
+    """Makes ``NETS[name]`` the launch's layer, and returns it."""
     NET.clear()
     NET.update(NETS[name])
+    return NET
 
 
 def setup():
@@ -516,7 +514,7 @@ def _with_shared(ref, shared):
 def check(out, ref, tol=ROW_TOL, bf16_ref=None, l2=None):
     """(ok, rows over their tolerance, worst row rel. error, relL2, worst row error / its tolerance) of this
     rank's output. A reference row of zeros (a token of only ``-1`` ids) must come back as zeros. ``l2``: a
-    limit on relL2 against ``ref`` too (``L2_TOL`` on the small path and with FP8 rows, as the bench; ``B16_L2_TOL``
+    limit on relL2 against ``ref`` too (``L2_TOL`` on the small path and with FP8 rows; ``B16_L2_TOL``
     on the big path with BF16 rows).
 
     ``bf16_ref`` (collective): ``ref`` is a call's mixed reference (``fp8_from=``) and ``bf16_ref`` the same
@@ -591,13 +589,18 @@ def _is_small(op, max_tokens=None) -> bool:
     return top > 0 and (op.m_max if max_tokens is None else max_tokens) <= top
 
 
-def fp8_senders(op, counts, tokens):
-    """{rank: its bf16_head_tokens} of the ranks whose GEMM2 sends FP8 rows in a small-path call of ``tokens`` rows a
-    rank (``counts``: the rows routed to each expert), by the kernel's plan rule: the kernel the rank launches
-    (``SmallPath.__call__``'s choice) has no tok_done / bf16_rows, and at least 512 * (topk + 1) rows are routed to
-    the rank or 256 to one of its experts."""
-    from mori.ops.mega_moe._vendor.small import kernel, scatter
+def _fp8_senders(op, model, tokens, salt, kind="uniform"):
+    """{rank: its bf16_head_tokens} of the ranks whose GEMM2 sends FP8 rows in a small-path call of ``model.inputs``'
+    ``tokens`` rows a rank, by the kernel's plan rule: the kernel the rank launches (``SmallPath.__call__``'s choice) has
+    no tok_done / bf16_rows, and at least 512 * (topk + 1) rows are routed to the rank or 256 to one of its experts.
+    """
+    from mori.ops.mega_moe._vendor.small import combine, kernel
 
+    counts = torch.zeros(NET["experts"], dtype=torch.long)
+    for src, n in enumerate(tokens):
+        ids = model.inputs(src, n, salt, kind)[1]
+        ids = ids[ids >= 0].long().flatten().cpu()
+        counts += torch.bincount(ids, minlength=NET["experts"])
     sp, w = op._small, op._weights
     fp4 = bool(sp.shared) and w is not None and w.shared.fmt == "mxfp4"
     out = {}
@@ -610,19 +613,8 @@ def fp8_senders(op, counts, tokens):
         if int(c.max()) >= kernel.HOT_EXPERT_MIN_ROWS or int(
             c.sum()
         ) >= kernel.fp8_rows_min_rows(op.topk):
-            out[r] = scatter.BF16_HEAD_TOKENS
+            out[r] = combine.BF16_HEAD_TOKENS
     return out
-
-
-def _fp8_senders(op, model, tokens, salt, kind="uniform"):
-    """:func:`fp8_senders` of a call whose inputs ``model.inputs`` makes."""
-    cnt = torch.zeros(NET["experts"], dtype=torch.long)
-    for src, n in enumerate(tokens):
-        ids = model.inputs(src, n, salt, kind)[1]
-        cnt += torch.bincount(
-            ids[ids >= 0].long().flatten().cpu(), minlength=NET["experts"]
-        )
-    return fp8_senders(op, cnt, tokens)
 
 
 def _verify(op, model, out, tokens, salt, kind="uniform", max_tokens=None, shared=None):
@@ -634,9 +626,7 @@ def _verify(op, model, out, tokens, salt, kind="uniform", max_tokens=None, share
     if not _is_small(op, max_tokens):
         if not b16:
             if op._choose.merges(max_tokens):
-                ref = model.merged_reference(
-                    out, tokens, salt, kind, tuning_mod.MERGE_ROWS
-                )
+                ref = model.merged_reference(out, tokens, salt, kind, tuning.MERGE_ROWS)
             else:
                 ref = model.reference(tokens, salt, kind)
             return check(out, _with_shared(ref, shared), ROW_TOL, l2=L2_TOL)
@@ -728,6 +718,21 @@ def case_skew(op, model, world, tokens=None):
     return {
         "ok": all(r[0] for r in res),
         "checks": [[mt, *r[1:]] for r, (_, mt) in zip(res, plan)],
+    }
+
+
+def case_repeated_ids(op, model, world, tokens):
+    """A small-path call whose every slot names one expert: more rows than the expert has room for, so its output is undefined.
+    It must not block the calls after it, or change them: ordinary calls back to back, three times.
+    """
+    n, checks = _small_cap(op), []
+    x, ids, wts = model.inputs(model.rank, n, 1600)
+    for _ in range(3):
+        op(x, wts, torch.zeros_like(ids), max_tokens=n)
+        checks.append(case_skew(op, model, world, tokens))
+    return {
+        "ok": all(c["ok"] for c in checks),
+        "checks": [c["checks"] for c in checks],
     }
 
 
@@ -1110,7 +1115,7 @@ def case_merged(comm, model, world, rows):
         def bits(y):
             return y.view(torch.int16)
 
-        most, start = tuning_mod.MERGE_ROWS, op._choose.merge.lo
+        most, start = tuning.MERGE_ROWS, op._choose.merge.lo
         x, ids, wts = model.inputs(rank, ts[rank], 1400, "repeat")
         out = call(x, ids, wts, max(ts))
         r = _verify(op, model, out, ts, 1400, "repeat", max_tokens=max(ts))
@@ -1159,7 +1164,7 @@ def case_spread(comm, model, world, rows):
     uneven, steps = list(SPREAD[:world]), [4096 >> (r % 4) for r in range(world)]
     for kw in ({}, {"send_slack": 0.25}):
         with _make(comm, 4096, expert_weights=model.packed, comb_rows=rows, **kw) as op:
-            start = tuning_mod.SPREAD_FROM
+            start = tuning.SPREAD_FROM
             over = 0
             for salt, ts, at in (
                 (1500, [4096] * world, start),
@@ -1167,18 +1172,18 @@ def case_spread(comm, model, world, rows):
                 (1502, steps, (4096, 4096)),
             ):
                 x, ids, wts = model.inputs(rank, ts[rank], salt, "zipf")
-                tuning_mod.SPREAD_FROM = at
+                tuning.SPREAD_FROM = at
                 out = op(x, wts, ids, max_tokens=4096).clone()
                 spreads = op._choose.of(ts[rank], 4096).spread
-                tuning_mod.SPREAD_FROM = (1 << 30, 1 << 30)
+                tuning.SPREAD_FROM = (1 << 30, 1 << 30)
                 plain = op(x, wts, ids, max_tokens=4096).clone()
-                tuning_mod.SPREAD_FROM = start
+                tuning.SPREAD_FROM = start
                 r = _verify(op, model, out, ts, salt, "zipf", max_tokens=4096)
                 same = torch.equal(out.view(torch.int16), plain.view(torch.int16))
                 mine = [model.inputs(s, ts[s], salt, "zipf")[1] for s in range(world)]
                 mine = torch.cat([i[(i >= 0) & (i // epr == rank)] % epr for i in mine])
                 tiles = -(-torch.bincount(mine, minlength=epr) // 128)
-                hot = tiles >= scheduler.HOT_TILES
+                hot = tiles >= receive.HOT_TILES
                 hot &= tiles * epr >= 3 * tiles.sum()
                 n = [int(spreads), int(hot.sum()), op.stats()["p2p_rows"]]
                 n = torch.tensor(n)
@@ -1781,7 +1786,7 @@ def main():
         p.error("--case shared checks BF16 rows (merged FP8 rows move the routed sum)")
     if args.comb_rows:
         COMB_ROWS["comb_rows"] = args.comb_rows
-    _use(args.net)
+    use(args.net)
     if args.case == "shared2" and args.net != "k3":
         p.error("--case shared2 is Kimi K3's shared expert (--net k3)")
     if args.act:
@@ -1905,6 +1910,9 @@ def main():
                 )
                 results.append(("uneven", case_uneven(op, model, world)))
                 results.append(("skew", case_skew(op, model, world, tok)))
+                results.append(
+                    ("repeated_ids", case_repeated_ids(op, model, world, tok))
+                )
                 results.append(("routes", case_routes(op, model, world, routes)))
                 results.append(("stress", case_stress(op, model, world)))
                 # every call after warmup() used a kernel it built

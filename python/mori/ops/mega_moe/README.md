@@ -21,7 +21,7 @@ A call takes one of two paths, the same on every rank, by its `max_tokens`:
   leaves while GEMM2 runs. Any layer shape the constructor accepts.
 - **Small path** (decode, up to 1024 tokens a rank, by layout: `small_to` in
   `tuning.py`): aiter's MegaMoE small-input kernel with per-layout
-  settings, on the layouts of `layouts.py`.
+  settings, on the layouts of `tuning.py`.
   Quant, dispatch (CU stores into the peers' windows), GEMM1, GEMM2 and
   combine in one launch. Each rank runs the kernel of its own token count's
   bucket.
@@ -92,12 +92,11 @@ items are 128 x 512).
 
 ## Tuning a layout
 
-- `layouts.py`: the shapes with a tuning of their own, their activation and
-  shared-expert format.
-- `tuning.py`: the big path. One `Tuning` record per layout and return-row
-  format; every field has a default that works for any shape. `Builds` picks
-  the kernel of a call from the record, the rank's token count and
-  `max_tokens`.
+- `tuning.py`: the shapes with a tuning of their own, their activation and
+  shared-expert format, and the big path's settings: one `Tuning` record per
+  layout and return-row format; every field has a default that works for any
+  shape. `Builds` picks the kernel of a call from the record, the rank's token
+  count and `max_tokens`.
 - `small_config.py`: the small path. Per token bucket a row every layout starts
   from, and each layout's differences.
 
@@ -115,24 +114,18 @@ the bits of the framework's dense path (section 6). Besides:
 
 ## Benchmark
 
-The tests are in section 9 of the guide.
-
-`mega_moe_bench.py` times arms of the operator, and aiter's `MegaMoEV2` with
-`--aiter` (needs FlyDSL 0.6.0), interleaved in one process:
+The tests are in section 9 of the guide. `mega_moe_bench.py` times one or more
+arms of the operator, interleaved in one process:
 
 ```bash
 export MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo
-# decode: MiniMax M3 EP8
+# MiniMax M3 EP8, BF16 against FP8 return rows
 torchrun --standalone --nproc_per_node 8 tests/python/cco/mega_moe_bench.py \
-    --net m3 --m-max 256 --tokens 1,4,16,64,128,256 --arms "op:" --chain 8 --check
-# prefill: DeepSeek V4.1 Flash EP4
+    --net m3 --arms "bf16:;fp8:comb_rows=fp8"
+# DeepSeek V4.1 Flash EP4 with the fused shared expert, skewed routing
 torchrun --standalone --nproc_per_node 4 tests/python/cco/mega_moe_bench.py \
-    --net flash --m-max 16384 --tokens 1024,4096,16384 --arms "op:small=0" --hint --check
+    --net flash --shared --routing zipf --tokens 1024,4096,16384
 ```
-
-`--chain N` times N back-to-back layers in one CUDA graph, each with its own
-weights; `--hint` passes `max_tokens`; `--comb fp8` returns fp8 rows; `--shared`
-adds the shared expert; `--routing zipf` skews the experts.
 
 ## Performance
 
@@ -247,14 +240,14 @@ BF16 rows:
 | File | |
 |---|---|
 | `op.py` | `MegaMoeOp`: checks, windows and buffers, the call |
-| `layouts.py`, `tuning.py`, `small_config.py` | the tuned shapes, the big path's and the small path's settings |
+| `tuning.py`, `small_config.py` | the tuned shapes and the big path's settings; the small path's |
 | `weights.py` | the weight types and their preshuffle |
 | `fused.py` | the big path's kernel: its phases in one launch |
-| `dispatch.py`, `receive_layout.py`, `scheduler.py` | prepare and SDMA puts, the receiver's tables, the tile scheduler |
-| `gemm1.py`, `gemm1_tile.py`, `row_tiles.py` | GEMM1 over the landed rows, and the row tiles it publishes for GEMM2 |
-| `gemm2.py`, `gemm2_*.py` | GEMM2: tables, epilogue, merged rows, return puts |
+| `dispatch.py`, `receive.py` | prepare and SDMA puts; the receiver's tables and the tile scheduler |
+| `gemm1.py`, `gemm1_tile.py` | GEMM1 over the landed rows |
+| `gemm2.py`, `gemm2_tables.py`, `gemm2_epilogue.py` | GEMM2 and the return puts; its tables; its epilogue, with merged rows |
 | `combine.py` | the return window and the combine |
 | `small.py` | the small path: its window, capacity rule and launches |
-| `shared_small.py`, `shared_mx.py`, `shared_bf16.py`, `shared_phase.py` | the shared expert: small path; big path in MXFP8 / MXFP4; Kimi K3's in BF16; what the big path's two share |
-| `device.py` | device helpers of the big path: barriers, uniform values, lane moves |
+| `shared_small.py`, `shared_mx.py`, `shared_bf16.py` | the shared expert: small path; big path in MXFP8 / MXFP4; Kimi K3's in BF16 |
+| `device.py` | device helpers of the big path: barriers, lane moves, the row tiles' ready counters |
 | `_vendor/` | aiter's small-input kernel (`small/`) and kernel helpers |

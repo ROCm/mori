@@ -26,7 +26,7 @@ GEMM2 writes its rows to a local send buffer ``S`` grouped by the rank their tok
     S = [ rank 0: rows... | rank 1: rows... | ... ]
 
 Within a rank's run rows are in expert order, so a prefix of every run is finished as soon as the first experts are, and
-the run leaves in packets while GEMM2 computes (``gemm2_return``). One cco window holds all of it, at the same offsets on
+the run leaves in packets while GEMM2 computes (``gemm2.Return``). One cco window holds all of it, at the same offsets on
 every rank (:class:`ReturnLayout`)::
 
     [ S | R | inv | flags | done | counter | end cells | prog | word sources ]

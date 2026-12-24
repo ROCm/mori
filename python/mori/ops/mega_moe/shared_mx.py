@@ -27,7 +27,7 @@ with a 128-byte K step as two 128-K MFMAs an accumulator.
 
 Workgroups 1.. take items by ticket after their GEMM2 phase, before the grid barrier: first the x quant items (one
 queue), then the GEMM1 items from 8 queues, one per XCD (workgroup ``bid`` runs on XCD ``bid % 8``), its own first and
-the others in turn after it (as GEMM1's lists, ``scheduler``), then the GEMM2 items from 8 such queues: GEMM1 queue ``x``
+the others in turn after it (as GEMM1's lists, ``receive``), then the GEMM2 items from 8 such queues: GEMM1 queue ``x``
 holds the column tiles ``c % 8 == x``, GEMM2 queue ``x`` the tiles ``n % 8 == x``, row block major, so an XCD's L2 keeps
 its slices of W1 / W2 and the row blocks its items share. Items:
 
@@ -75,11 +75,16 @@ from ..gemm_ar._gemm_a8w8_8wave import (
 )
 from ..gemm_ar._mxfp8_scale_lds import Mxfp8ScaleLds
 from ._vendor import comm_ops
-from ._vendor.mxfp4_gemm_common import lds_typed_ptr, lds_vec_load
+from ._vendor.mxfp4_gemm_common import global_typed_ptr, lds_typed_ptr, lds_vec_load
 from ._vendor.tensor_shim import buf_copy_store, ptr_buf_tensor
-from .device import WRITE_THROUGH, lane_ids, opaque_uniform, uniform_i32
-from .layouts import MINIMAX_M3_EP8, SHARED_MX, V4_PRO_EP8, V41_FLASH_EP8, Layout
-from .shared_phase import XCDS, columns_of, lds_word, phase_ops
+from .device import (
+    WRITE_THROUGH,
+    lane_ids,
+    opaque_i32,
+    opaque_uniform,
+    uniform_i32,
+    uniform_i64,
+)
 from .shared_small import (
     FP32_DENORM_KEPT,
     QUANT_GROUPS,
@@ -93,6 +98,77 @@ from .shared_small import (
     store_quant,
     swiglu_oai_bf16,
 )
+from .tuning import MINIMAX_M3_EP8, SHARED_MX, V4_PRO_EP8, V41_FLASH_EP8, Layout
+
+# --- what the shared expert's big-path phases share (also shared_bf16) ------------------------------
+
+
+#: workgroup ``bid`` runs on XCD ``bid % XCDS``; the GEMM units have a ticket queue an XCD
+XCDS = 8
+
+
+def columns_of(n: int, x):
+    """The column units of ``n`` in XCD queue ``x``: x, x + 8, .."""
+    return (fx.Int32(n + XCDS - 1) - x) // fx.Int32(XCDS)
+
+
+def lds_word(wl):
+    """The i32 at LDS address ``wl``, uniform."""
+    return uniform_i32(fx.ptr_load(lds_typed_ptr(wl, T.i32), result_type=T.i32))
+
+
+def phase_ops(state: int, ctx: int, width: int) -> SimpleNamespace:
+    """Helpers over ``state`` (int32 counters, zero between calls) and ``ctx`` (``width`` int64 a workgroup)."""
+
+    def put(bid, k, v):
+        """Call value ``k`` of workgroup ``bid``."""
+        at = fx.Int32(bid) * fx.Int32(width) + fx.Int32(k)
+        global_typed_ptr(fx.Int64(ctx), T.i64, align=8)[at] = fx.Int64(v)
+
+    def get(bid, k):
+        at = fx.Int32(bid) * fx.Int32(width) + fx.Int32(k)
+        return uniform_i64(global_typed_ptr(fx.Int64(ctx), T.i64, align=8)[at])
+
+    def at(word):
+        """Address of counter ``word``."""
+        return fx.Int64(state) + fx.Int64(word) * fx.Int64(4)
+
+    @comm_ops.traced
+    def publish(word):
+        """Counter ``word`` += 1 once every wave's stores (written through) have retired."""
+        rocdl.s_waitcnt(vmcnt=0)
+        fx.barrier()
+        if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+            comm_ops.atomic_add_agent(at(word), fx.Int32(1))
+
+    @comm_ops.traced
+    def wait(word, need):
+        """Until counter ``word`` reaches ``need``. The lines it guards are read for the first time after it: no acquire."""
+        if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+            comm_ops.spin_until_ge_i32_system(at(word), need)
+        fx.barrier()
+
+    def ticket(word):
+        """The next ticket of queue ``word`` (one lane; an opaque address keeps LLVM's atomic optimizer out)."""
+        w = fx.Int64(opaque_i32(fx.Int32(word) * fx.Int32(4)))
+        return fx.Int32(comm_ops.atomic_add_agent(fx.Int64(state) + w, fx.Int32(1)))
+
+    @comm_ops.traced
+    def take(wl, word):
+        """The workgroup's next ticket of queue ``word``, through LDS word ``wl``."""
+        fx.barrier()  # every wave has read the last one
+        if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+            fx.ptr_store(ticket(word), lds_typed_ptr(wl, T.i32))
+        fx.barrier()
+        return lds_word(wl)
+
+    return SimpleNamespace(
+        put=put, get=get, at=at, publish=publish, wait=wait, ticket=ticket, take=take
+    )
+
+
+# --- MXFP8 / MXFP4 ----------------------------------------------------------------------------------
+
 
 #: rows of a GEMM item, of an x-quant item; activation columns of a GEMM1 item, hidden columns of a GEMM2 item
 SH_BM, SH_QR, SH_N1, SH_N2 = 128, 32, 128, 256

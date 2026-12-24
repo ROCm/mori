@@ -53,12 +53,12 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from .. import comm_ops
-from ..addr_buffer import load_at
 from ..kernels_common import ceildiv
 from ..mxfp4_gemm_common import lds_typed_ptr
 from ..tensor_shim import buf_copy_store, ptr_buf_tensor
+from ..waveops import load_at
+from .combine import _SC0_SC1_CACHE
 from .gemm_ring import NUM_WAVES
-from .scatter import _SC0_SC1_CACHE
 from .table import PEER_BASE_SLOTS, DispatchSlot
 
 _HDR_COUNT_BITS = 13

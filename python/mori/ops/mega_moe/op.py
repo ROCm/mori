@@ -48,17 +48,14 @@ from mori.tensor_utils import from_gpu_ptr
 from . import fused as _fused
 from . import gemm1 as _gemm1
 from . import gemm2 as _gemm2
-from . import row_tiles as _row_tiles
 from ._vendor.gemm_util import GatedAct
 from ._vendor.tensor_shim import _run_compiled
 from .combine import ReturnLayout, build_combine, fin_words
-from .device import align, uniform_i32
+from .device import align, max_row_tiles, state_words, uniform_i32
 from .dispatch import Arena, PrepareLds
 from .gemm1_tile import pool_bytes
-from .gemm2_common import Config, cdone_words
-from .layouts import ACT, NAMES, SHARED_BF16, SHARED_MX, Layout
-from .receive_layout import MERGE_MAX_TOKENS, MergeRule
-from .scheduler import lds_words
+from .gemm2_tables import Config, cdone_words
+from .receive import MERGE_MAX_TOKENS, MergeRule, lds_words
 from .shared_bf16 import SITU, SharedBf16
 from .shared_mx import SharedMx
 from .small import (
@@ -68,7 +65,17 @@ from .small import (
     small_window_bytes,
     small_window_cap,
 )
-from .tuning import CHUNK_ROWS, Build, Builds, small_top
+from .tuning import (
+    ACT,
+    CHUNK_ROWS,
+    NAMES,
+    SHARED_BF16,
+    SHARED_MX,
+    Build,
+    Builds,
+    Layout,
+    small_top,
+)
 from .weights import MegaMoeWeights
 
 # earlier versions key their kernel cache on the kernel's own source, not on the helpers it calls
@@ -542,8 +549,8 @@ class MegaMoeOp:
         self.out = torch.empty(max(self.max_tok, self.m_max) * self.hidden, dtype=torch.bfloat16, device=self.device)
         # the row tiles' ready counters, over the rows this rank receives; every call leaves them zero
         wide = bool(self._choose.wide)
-        self.max_row_tiles = _row_tiles.max_row_tiles(self.tables.nvm, self.epr, 128 if wide else 256)
-        self.row_tiles = torch.zeros(_row_tiles.state_words(self.max_row_tiles), **i32)
+        self.max_row_tiles = max_row_tiles(self.tables.nvm, self.epr, 128 if wide else 256)
+        self.row_tiles = torch.zeros(state_words(self.max_row_tiles), **i32)
         self.hbar = torch.zeros(_fused.hbar_words(self.num_cu), **i32)
         # the shared expert's part on the big path: a term of the sum, or a second output (on both paths)
         self._mx = self._second = None

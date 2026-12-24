@@ -75,7 +75,7 @@ from ._vendor.tensor_shim import (
     ptr_buf_tensor,
 )
 from .device import WRITE_THROUGH, opaque_i32, opaque_uniform, uniform_i32
-from .shared_phase import XCDS, columns_of, lds_word, phase_ops
+from .shared_mx import XCDS, columns_of, lds_word, phase_ops
 
 #: the activation's (beta, linear beta)
 SITU = (4.0, 25.0)

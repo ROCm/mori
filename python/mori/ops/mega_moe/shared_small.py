@@ -67,6 +67,7 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.typing import as_ir_value as _raw
 
 from ._vendor.mxfp4_gemm_common import lds_vec_load
+from ._vendor.small.combine import _SC0_SC1_CACHE
 from ._vendor.small.gemm_ring import (
     _SLOT,
     _STEP_K,
@@ -81,7 +82,6 @@ from ._vendor.small.gemm_ring import (
     load_all,
     ring_lds_bytes,
 )
-from ._vendor.small.scatter import _SC0_SC1_CACHE
 from ._vendor.tensor_shim import (
     buf_base_i64,
     buf_copy_load,

@@ -19,9 +19,9 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Which build of the big-path kernel a call runs: one :class:`Tuning` record a layout and return-row format, and
-:class:`Builds`, the choice by the call's token counts. Whether a call merges its return rows depends on ``max_tokens``
-only, so it is the same on every rank; the rest of a build is the rank's own.
+"""The layer shapes with a tuning of their own, and which build of the big-path kernel a call runs: one :class:`Tuning` record
+a layout and return-row format, and :class:`Builds`, the choice by the call's token counts. Whether a call merges its
+return rows depends on ``max_tokens`` only, so it is the same on every rank; the rest of a build is the rank's own.
 
 Token counts are a rank's; spans are inclusive.
 """
@@ -30,16 +30,63 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-from .layouts import (
-    KIMI_K3_EP8,
-    MINIMAX_M3_EP4,
-    MINIMAX_M3_EP8,
-    V4_PRO_EP4,
-    V4_PRO_EP8,
-    V41_FLASH_EP4,
-    V41_FLASH_EP8,
-    Layout,
-)
+# --- the shapes -------------------------------------------------------------------------------------
+
+
+class Layout(NamedTuple):
+    """One layer shape on one node."""
+
+    world: int  # ranks
+    epr: int  # experts a rank
+    hidden: int
+    inter: int
+    topk: int
+
+
+MINIMAX_M3_EP8 = Layout(8, 16, 6144, 3072, 4)
+MINIMAX_M3_EP4 = Layout(4, 32, 6144, 3072, 4)
+V4_PRO_EP8 = Layout(8, 48, 7168, 3072, 6)
+V4_PRO_EP4 = Layout(4, 96, 7168, 3072, 6)
+V41_FLASH_EP8 = Layout(8, 48, 5120, 2304, 6)
+V41_FLASH_EP4 = Layout(4, 96, 5120, 2304, 6)
+KIMI_K3_EP8 = Layout(8, 112, 3584, 3072, 16)
+
+NAMES = {
+    MINIMAX_M3_EP8: "MiniMax M3 EP8",
+    MINIMAX_M3_EP4: "MiniMax M3 EP4",
+    V4_PRO_EP8: "DeepSeek V4 Pro EP8",
+    V4_PRO_EP4: "DeepSeek V4 Pro EP4",
+    V41_FLASH_EP8: "DeepSeek V4.1 Flash EP8",
+    V41_FLASH_EP4: "DeepSeek V4.1 Flash EP4",
+    KIMI_K3_EP8: "Kimi K3 EP8",
+}
+
+#: GEMM1's activation of each layout's model
+ACT = {
+    MINIMAX_M3_EP8: "swigluoai",
+    MINIMAX_M3_EP4: "swigluoai",
+    V4_PRO_EP8: "silu",
+    V4_PRO_EP4: "silu",
+    V41_FLASH_EP8: "silu",
+    V41_FLASH_EP4: "silu",
+    KIMI_K3_EP8: "situv2",
+}
+
+#: the fused MXFP8 shared expert's formats: (rows and columns a weight scale covers, group of the x and activation quants)
+SHARED_MX = {
+    MINIMAX_M3_EP8: ("1x32", 32),
+    MINIMAX_M3_EP4: ("1x32", 32),
+    V4_PRO_EP8: ("128x128", 128),
+    V4_PRO_EP4: ("128x128", 128),
+    V41_FLASH_EP8: ("32x32", 32),
+    V41_FLASH_EP4: ("32x32", 32),
+}
+
+#: a BF16 shared expert on the full hidden states, a second output: (shared_hidden, shared_inter)
+SHARED_BF16 = {KIMI_K3_EP8: (7168, 6144)}
+
+# --- the big path's settings ------------------------------------------------------------------------
+
 
 #: no upper limit (more than any call's tokens)
 ANY = 1 << 30

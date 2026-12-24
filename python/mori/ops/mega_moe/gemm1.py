@@ -29,7 +29,7 @@ sooner.
 A tile is one work item: ``tile_m`` rows of one expert (an m-tile) by ``tile_n`` columns of its W1. Its rows are read where
 the dispatch left them: ``rowmap[r]`` is the window row of expert-major row ``r``. The scheduler lists an m-tile's work
 items once its rows have landed, on 8 lists, one per XCD, so that a slice of W1 is always read by the same XCD
-(``scheduler``). No tile waits for a chunk or invalidates a cache: the copy engines write memory, and a line of a landed
+(``receive``). No tile waits for a chunk or invalidates a cache: the copy engines write memory, and a line of a landed
 row cannot be in L2 from before, since the layout's one acquire and chunks start on cache lines.
 
 The front of a tile runs inside the one before it, each step one window ahead of its use: thread 0 claims the next ticket
@@ -45,15 +45,23 @@ from flydsl.expr.typing import T
 
 from mori.tensor_utils import from_gpu_ptr
 
-from . import row_tiles as rt
 from ._vendor import comm_ops
 from ._vendor.gemm_util import GatedAct, wait_lds_barrier
 from ._vendor.tensor_shim import ptr_buf_tensor
-from .device import BAR_STRIDE, WAVES, bar_groups
+from .device import (
+    BAR_STRIDE,
+    TABLE_WORDS,
+    WAVES,
+    bar_groups,
+    off_done,
+    row_tile_of,
+    state_add,
+    store_table,
+    word_addr,
+)
 from .dispatch import Arena, PrepareLds, post_rest_chunks, prepare_phase
 from .gemm1_tile import FOLD_POOL, FOLD_ROWS, Tile, pool_bytes
-from .receive_layout import layout_phase, layout_words, return_table_words
-from .scheduler import (
+from .receive import (
     ENTRY_EXPERT,
     ENTRY_KIND,
     FULL,
@@ -65,24 +73,27 @@ from .scheduler import (
     QUEUED,
     SHORT,
     WITH_FOLD,
+    layout_phase,
+    layout_words,
     lds_words,
     list_words,
     places_base,
+    return_table_words,
     sched_words,
     scheduler_phase,
 )
 from .tuning import MERGE_ROWS, Build
 
-#: thread 0's LDS words. The next tile: its work item, m-tile, expert and kind (``scheduler.FULL`` ..)
+#: thread 0's LDS words. The next tile: its work item, m-tile, expert and kind (``receive.FULL`` ..)
 NX_ITEM, NX_M, NX_EXPERT, NX_KIND = 0, 1, 2, 3
 #: the ticket after it, or its list entry once AF_FOUND
 AF_TICKET, AF_FOUND = 4, 5
 #: the list this workgroup claims from; whether every list is complete
 OWN_LIST, LISTS_DONE = 6, 7
 LDS_WORDS = 8
-#: words behind ``row_tiles``' table: (m-tile, expert | fold tail << 16) of the current tile and of the one whose row tile
+#: words behind the row tiles' table: (m-tile, expert | fold tail << 16) of the current tile and of the one whose row tile
 #: does not count it yet
-CUR, PENDING = rt.TABLE_WORDS, rt.TABLE_WORDS + 2
+CUR, PENDING = TABLE_WORDS, TABLE_WORDS + 2
 #: "claimed nothing" as a list position
 NO_CLAIM = 1 << 24
 
@@ -92,7 +103,7 @@ def build(arena: Arena, b: Build, *, rank, inter, num_cu, act: GatedAct, row_til
     for a grid of ``num_cu`` workgroups of 512 threads. ``phase`` takes ``lds``, a peeked ``storage``, and may take ``front``, a
     function every worker calls with its workgroup between the layout and its first tile.
 
-    ``row_tiles``: (state address, row tiles at most) of :mod:`.row_tiles`; ``merge``: the layout's ``MergeRule``, or None;
+    ``row_tiles``: (state address, row tiles at most) (``device``); ``merge``: the layout's ``MergeRule``, or None;
     ``return_chunk``: the m-tiles a completion counter of the return covers.
     """
     npes, epr, hidden = arena.npes, arena.experts_per_rank, arena.hidden
@@ -112,7 +123,9 @@ def build(arena: Arena, b: Build, *, rank, inter, num_cu, act: GatedAct, row_til
             f"inter={inter}: the lists hold up to 4 column tiles of an m-tile"
         )
     if epr > 64 and max_tiles + epr >= 1 << 16:
-        raise ValueError(f"{max_tiles} m-tiles: row_tiles' table holds 16-bit indices")
+        raise ValueError(
+            f"{max_tiles} m-tiles: the row tiles' table holds 16-bit indices"
+        )
     if b.fold and not (ahead and pool_size >= FOLD_POOL and hidden <= 8192):
         raise ValueError("fold tiles: 128 rows, hidden <= 8192")
     if early_frac and not (ahead and 0 < early_frac < 16):
@@ -139,7 +152,7 @@ def build(arena: Arena, b: Build, *, rank, inter, num_cu, act: GatedAct, row_til
         pool: fx.Array[fx.Int8, pool_size, 16]
         A_scale: fx.Array[fx.Int8, tile_m * (hidden // 32), 16]
         words: fx.Array[fx.Int8, 4 * LDS_WORDS, 16]
-        row_tiles: fx.Array[fx.Int8, 4 * (rt.TABLE_WORDS + 8), 16]
+        row_tiles: fx.Array[fx.Int8, 4 * (TABLE_WORDS + 8), 16]
 
     # fmt: off
     @comm_ops.traced
@@ -233,9 +246,9 @@ def build(arena: Arena, b: Build, *, rank, inter, num_cu, act: GatedAct, row_til
                 front(bid)
             table = fx.Int64(fx.ptrtoint(lds.row_tiles.ptr))
             if tid < fx.Int32(64):
-                rt.store_table(arg_ete, fx.Int32(tid), table, **c.tile_of)
+                store_table(arg_ete, fx.Int32(tid), table, **c.tile_of)
             if tid == fx.Int32(0):
-                comm_ops.store_i32_lds(rt.word_addr(table, PENDING), fx.Int32(-1))
+                comm_ops.store_i32_lds(word_addr(table, PENDING), fx.Int32(-1))
             fx.barrier()
             n_items = (num_valid[fx.Int32(0)] + fx.Int32(tile_m - 1)) // fx.Int32(tile_m) * fx.Int32(n_tiles)
             _tile_loop(
@@ -262,21 +275,21 @@ def _tile_loop(c, tile, n_items, *, tid, bid, words, table, sched, expert_of, sr
     n_tiles, state, max_row_tiles = c.n_tiles, *c.row_tiles
 
     def rd(i):
-        return fx.Int32(comm_ops.load_i32_lds(rt.word_addr(words, i)))
+        return fx.Int32(comm_ops.load_i32_lds(word_addr(words, i)))
 
     def wr(i, v):
-        comm_ops.store_i32_lds(rt.word_addr(words, i), v)
+        comm_ops.store_i32_lds(word_addr(words, i), v)
 
     def rd_tile(i):
-        return fx.Int32(comm_ops.load_i32_lds(rt.word_addr(table, i)))
+        return fx.Int32(comm_ops.load_i32_lds(word_addr(table, i)))
 
     def wr_tile(i, v):
-        comm_ops.store_i32_lds(rt.word_addr(table, i), v)
+        comm_ops.store_i32_lds(word_addr(table, i), v)
 
     def load(addr):
         return fx.Int32(comm_ops.load_i32_global_system(addr))
 
-    # --- the lists (``scheduler``). Their addresses are 32-bit math on y: a pair of SGPRs a constant offset would be live
+    # --- the lists (``receive``). Their addresses are 32-bit math on y: a pair of SGPRs a constant offset would be live
     # across the K loop
 
     def head(y):
@@ -429,11 +442,11 @@ def _tile_loop(c, tile, n_items, *, tid, bid, words, table, sched, expert_of, sr
     def pending_row_tiles(m, e):
         """((row tile, its target, what to add), (the tail's row tile, its target)) of tile (``m``, expert word ``e``)."""
         if const_expr(not c.fold):
-            at, target = rt.row_tile_of(m, e, table, n_tiles=n_tiles, **c.tile_of)
+            at, target = row_tile_of(m, e, table, n_tiles=n_tiles, **c.tile_of)
             return (at, target, fx.Int32(1)), None
         expert, folds = e & fx.Int32(0xFFFF), e >> fx.Int32(16)
-        at, target = rt.row_tile_of(m, expert, table, n_tiles=n_tiles, **c.tile_of)
-        at2, target2 = rt.row_tile_of(
+        at, target = row_tile_of(m, expert, table, n_tiles=n_tiles, **c.tile_of)
+        at2, target2 = row_tile_of(
             m + folds, expert, table, n_tiles=n_tiles, **c.tile_of
         )
         add = (at2 == at).select(fx.Int32(1) + folds, fx.Int32(1))
@@ -441,15 +454,15 @@ def _tile_loop(c, tile, n_items, *, tid, bid, words, table, sched, expert_of, sr
 
     def count(first, second):
         """Adds them; the counters' values before."""
-        old = rt.state_add(state, first[0], first[2])
+        old = state_add(state, first[0], first[2])
         old2 = fx.Int32(0)
         if const_expr(second is not None):
             if second[0] != first[0]:
-                old2 = rt.state_add(state, second[0], 1)
+                old2 = state_add(state, second[0], 1)
         return old, old2
 
     def complete(at):
-        rt.state_add(state, fx.Int32(rt.off_done(max_row_tiles)) + at, 1)
+        state_add(state, fx.Int32(off_done(max_row_tiles)) + at, 1)
 
     def complete_if_last(first, second, old, old2):
         if old == first[1] - first[2]:

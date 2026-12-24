@@ -26,14 +26,17 @@
 #
 #     SPDX-License-Identifier: Apache-2.0
 #     Copyright (c) 2025 FlyDSL Project Contributors
-
-"""Vendored from aiter ``aiter/ops/flydsl/kernels/mega_moe/dispatch.py`` at bc55ab2cc: only the definitions the
-MegaMoE operator uses, unchanged. mori does not depend on aiter, so they are
-copied rather than imported."""
+#
+# From aiter 66f3ad1ee5 aiter/ops/flydsl/kernels/mega_moe/mega_moe_fused_gemm.py (only load_at and store_at, on an address).
+"""Copied from aiter, only what the operator uses: the wave scans and reductions of
+``aiter/ops/flydsl/kernels/mega_moe/dispatch.py`` (bc55ab2cc), DPP moves of ``kernels/dpp_utils.py`` and loads and stores at a
+raw address of ``kernels/mega_moe/mega_moe_fused_gemm.py`` (66f3ad1ee5)."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr.typing import T
+
+from .tensor_shim import _fx_value_elem, buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 
 @flyc.jit
@@ -62,3 +65,55 @@ def _wave_reduce_max_i32(value, lane):
         )
         value = (peer > value).select(peer, value)
     return value
+
+
+def update_dpp_i32(
+    old,
+    src,
+    dpp_ctrl: int,
+    row_mask: int = 0xF,
+    bank_mask: int = 0xF,
+    bound_ctrl: bool = False,
+    **kw,
+):
+    """Wrapper for ``llvm.amdgcn.update.dpp.i32``.
+
+    DPP controls are immediate operands. Common CDNA values:
+    280/264 for row xor-8, 276/260 for row xor-4, 78 for xor-2,
+    and 177 for xor-1 within a 16-lane row.
+    """
+    return fx.rocdl.update_dpp(
+        fx.Int32.ir_type,
+        fx.Int32(old).ir_value(),
+        fx.Int32(src).ir_value(),
+        dpp_ctrl,
+        row_mask,
+        bank_mask,
+        bound_ctrl,
+        **kw,
+    )
+
+
+def quad_umax_f32(m):
+    """max over each lane quad of a non-negative f32, as an unsigned max whose DPP moves fold into it."""
+    m = fx.Float32(m).bitcast(fx.Uint32)
+    for ctrl in (177, 78):
+        d = fx.Uint32(update_dpp_i32(fx.Int32(0), m, ctrl, 0xF, 0xF, True))
+        m = (m > d).select(m, d)
+    return m.bitcast(fx.Float32)
+
+
+def _view(addr, elem, width):
+    # unit_stride=1: a wide access may start at any element offset.
+    return ptr_buf_tensor(addr, elem, unit_elems=width, unit_stride=1)
+
+
+def load_at(addr, index, elem=fx.Int32, width=1, cache_modifier=0):
+    """Load ``width`` x ``elem`` at element ``index``."""
+    return buf_copy_load(_view(addr, elem, width), index, elem, width, cache_modifier)
+
+
+def store_at(value, addr, index, cache_modifier=0):
+    """Store ``value`` (scalar or vector) at element ``index``."""
+    elem, width = _fx_value_elem(value)
+    buf_copy_store(_view(addr, elem, width), index, value, elem, width, cache_modifier)
