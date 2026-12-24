@@ -613,6 +613,7 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
     }
     return bad;
   };
+  // Waits for the row's lines to land; s and t name the row in the report it makes if slow.
   auto poll = [&](const char* row, int c0, int s, int t) {
     for (unsigned spin = 0;; ++spin) {
       asm volatile("" ::: "memory");
@@ -5253,6 +5254,7 @@ __device__ unsigned _lcTicket;
 __device__ unsigned _lcTmo;
 // Spins before a combine wait reports itself; it then keeps waiting, as the dispatch does.
 constexpr unsigned kEpLcSpinWarn = 1u << 22;
+// Reports one slow combine wait, with the sequence number it sees on the wire.
 __device__ __forceinline__ void EpLcWarn(const int rank, const int wave, const int lane,
                                          const int tok, const int row, const unsigned seq,
                                          const unsigned seen) {
