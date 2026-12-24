@@ -99,3 +99,29 @@ sum by (node, op, phase) (rate(mori_umbp_client_lookup_calls_total[5m]))
 
 The existing component publishing tick exports these counters to the master or
 the masterless node's sink. Without either destination, lookup timing is disabled.
+
+## Backend queue delay
+
+A tier transition — a watermark offload or an eviction demotion — is queued, not run
+by the thread that asked for it. `mori_umbp_client_tier_transition_delay_seconds_total`
+sums how long one sat before its first byte moved and
+`mori_umbp_client_tier_transition_delayed_total` counts them, both by `stage`:
+
+- `queue`: enqueued -> the worker took the job; depth, plus what it was still copying.
+- `lock`: there -> the pool lock every commit, resolve and evict also holds.
+- `executor`: there -> inside the copy; the re-check and the planning, which is
+  dispatch rather than contention, since nothing queues in front of the executor.
+
+The three are consecutive and disjoint, so they add up to the whole delay; the copy
+itself is in `mori_umbp_transfer_seconds_total`. Only successful transitions are
+summed — a failed move is in `mori_umbp_client_tier_transitions_total` with no delay
+charged, a job whose placement went stale is in neither, and promote-on-read never
+queues — so `delayed_total` sits below `tier_transitions_total{outcome="succeeded"}`.
+
+Where the delay goes, as a share of the whole, over five minutes:
+
+```promql
+sum by (node, stage) (rate(mori_umbp_client_tier_transition_delay_seconds_total[5m]))
+/ ignoring(stage) group_left
+sum by (node) (rate(mori_umbp_client_tier_transition_delay_seconds_total[5m]))
+```

@@ -201,6 +201,7 @@ bool PeerPool::EnqueueTransition(TransitionJob job) {
     return false;
   }
   job.token = ++transition_tokens_;
+  job.queued_at = std::chrono::steady_clock::now();
   if (job.source_tier < queued_by_tier_.size()) ++queued_by_tier_[job.source_tier];
   transition_queue_.push_back(std::move(job));
   transition_cv_.notify_one();
@@ -596,16 +597,23 @@ size_t PeerPool::Prefetch(const std::vector<std::string>& keys, uint64_t budget_
 }
 
 TierTransitionResult PeerPool::RunTransition(std::unique_lock<std::mutex>& lock,
-                                             const TransitionJob& job) {
+                                             const TransitionJob& job,
+                                             TransitionDelayTimer& delay) {
   TierTransitionResult result;
   const auto plan = PlanTransitionLocked(job);
+  // Nothing to charge: this job never reached the executor, so its delay ended
+  // somewhere that is not "the transfer started".
   if (!plan.valid) return result;
 
+  delay.EnteringExecutor();
   lock.unlock();
   result = transition_executor_.Execute(job.key, job.source_backend_id, plan.targets,
                                         plan.remove_source);
   lock.lock();
   FinishTransitionLocked(job, result);
+  // Only a move that landed: a failure stopped partway through the copy, and
+  // the time before it is not the delay ahead of a transfer this pool made.
+  if (result.success) delay.Record(transition_delays_);
   return result;
 }
 
@@ -621,12 +629,16 @@ void PeerPool::TransitionWorkerLoop() {
       transition_queue_.pop_front();
       transition_running_ = true;
     }
+    // Closes the queue stage at the pop; the remaining two are stamped as the
+    // worker reaches them.
+    TransitionDelayTimer delay(job.queued_at);
     bool retry = false;
     bool evict_retry = false;
     bool dropped_key = false;  // a demotion that could not be carried out dropped the copy
     bool dropped_key_gone = false;
     {
       std::unique_lock<std::mutex> lock(operation_mutex_);
+      delay.Locked();
       // Check the binding here and again after RunTransition releases the pool lock.
       bool current = TransitionCurrent(job);
       if (current && tier_graph_ != nullptr) {
@@ -636,7 +648,7 @@ void PeerPool::TransitionWorkerLoop() {
           if (job.evict && job.first_attempt == std::chrono::steady_clock::time_point{}) {
             job.first_attempt = std::chrono::steady_clock::now();
           }
-          const auto result = RunTransition(lock, job);
+          const auto result = RunTransition(lock, job, delay);
           current = TransitionCurrent(job);
           // The evicted copy is the only one: retry what can clear, and drop it
           // only once the budget is spent or the target can never take it.
@@ -700,6 +712,9 @@ void PeerPool::TransitionWorkerLoop() {
           bound != queued_transition_keys_.end() && bound->second.token == job.token;
       if (current && retry && !stop_transition_worker_) {
         if (job.attempts < UINT8_MAX) ++job.attempts;
+        // This attempt's queue stage starts now: the backoff above is not
+        // time the job spent waiting for a worker.
+        job.queued_at = std::chrono::steady_clock::now();
         transition_queue_.push_back(std::move(job));  // still bound, still counted
         transition_cv_.notify_one();
       } else if (current) {
