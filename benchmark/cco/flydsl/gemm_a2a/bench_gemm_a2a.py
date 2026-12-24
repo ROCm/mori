@@ -683,6 +683,19 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             swap_ab=args.swap_ab,
             permlane=args.permlane,
         )
+    # Cached stores with no fence publish only into uncached memory; as
+    # GemmA2AOp, ask the window the kernel stores to. The Triton kernel resolves
+    # its own defaults, so ask it what it compiled; its fallback keeps the fence.
+    if args.mode == "fused-sdma":
+        if use_triton:
+            publication = gemm.publication
+        else:
+            publication = (args.peer_uncached, args.fence)
+        if publication == (False, "none") and not mem.uncached:
+            raise SystemExit(
+                "--fence none with cached stores leaves the staged C in L2 on a "
+                "cached window, where the copy engine cannot see it"
+            )
     if not (use_triton or bf16):
         gemm = PinnedLaunch(gemm)  # an unpinned eager call re-traces on FlyDSL 0.5
     if use_triton and needs_staging:
@@ -970,18 +983,6 @@ def run(args) -> int:
     validated = True
     with Communicator.init(world_size, rank, uid, per_rank_vmm=vmm) as comm:
         mem = comm.alloc_mem(P.alloc_bytes)
-        # Cached stores with no fence publish only into uncached memory; as
-        # GemmA2AOp, ask the window the kernel stores to.
-        if (
-            args.mode == "fused-sdma"
-            and args.fence == "none"
-            and args.peer_uncached is False
-            and not mem.uncached
-        ):
-            raise SystemExit(
-                "--fence none with --no-peer-uncached leaves the staged C in L2 "
-                "on a cached window, where the copy engine cannot see it"
-            )
         win = comm.register_window(mem.ptr, mem.size)
         res = _run_case(comm, mem, win, args, P, rank, world_size)
         ok = [None] * world_size
@@ -1093,7 +1094,8 @@ def build_parser() -> argparse.ArgumentParser:
         "(cco_fusion_gemm_a2a_tile_done's fence). Default: none with write-through, "
         "leader with cached stores, the publication before write-through. Cached "
         "stores with none are correct only on an uncached window: refused on a "
-        "cached one, as GemmA2AOp refuses them",
+        "cached one, as GemmA2AOp refuses them, whether the cached stores were "
+        "asked for or are --gemm-impl triton's default",
     )
     p.add_argument(
         "--peer-uncached",
@@ -1103,9 +1105,9 @@ def build_parser() -> argparse.ArgumentParser:
         "is needed; --no-peer-uncached stores it cached. Default: write-through, "
         "except with --staging-store copy, which stores through C and cannot be. "
         "--gemm-impl triton: write-through on gfx942 and gfx950, where the "
-        "compiled C stores are checked and the defaults fall back to cached "
-        "stores and the leader fence if they are not write-through; cached "
-        "elsewhere",
+        "compiled C stores are checked and the default falls back to cached "
+        "stores with --fence, or leader, if they are not write-through (with "
+        "--peer-uncached or --fence none it stops instead); cached elsewhere",
     )
     p.add_argument("--sdma-queues", type=int, default=1)
     p.add_argument("--warmup", type=int, default=3)

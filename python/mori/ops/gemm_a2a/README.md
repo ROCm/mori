@@ -495,12 +495,14 @@ stores with `fence="none"` are refused when the op's window is cached
 (`CCO_UNCACHED_WINDOW=0`); write-through needs nothing from the window. The
 Triton GEMM (`--gemm-impl triton`, `compile_triton_gemm_a2a`) takes the same
 two options, with the same defaults on gfx942 and gfx950: its fused C store is
-Triton's `.wt` store, `sc0 sc1` there, which each compiled kernel's C stores
-are checked for before it first runs. Where they are not, the defaults fall
-back to cached stores and the leader fence, with a warning, and an explicit
-write-through raises. On other GPUs it defaults to cached stores and the leader
-fence. The benchmark refuses cached stores with `--fence none` on a cached
-window, as the op does.
+Triton's `.wt` store, `sc0 sc1` there. Each compiled kernel is checked before
+it first runs: its C stores have to be buffer stores (no `tt.store` left in
+its TTGIR) and every buffer store `sc0 sc1`. Where they are not, a defaulted
+`peer_uncached` falls back to cached stores with the given fence, or the leader
+fence, with a warning; `peer_uncached=True` or `fence="none"` raises. On other
+GPUs it defaults to cached stores and the leader fence. The benchmark refuses
+cached stores with `--fence none` on a cached window, as the op does, the
+Triton GEMM's cached default included.
 
 **Measured.** `sweep_inproc.py --arms publish` runs four arms at the op's tile,
 chunk rule and schedule:

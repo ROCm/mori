@@ -1038,9 +1038,13 @@ def write_through_default() -> bool:
 
 def _stores_write_through(kernel) -> bool:
     """Whether every C store of the compiled fused ``kernel`` carries ``sc0 sc1``:
-    with no fence they alone publish C. Its C stores are its buffer stores (the
-    tail's are global and flat stores); with none, as where Triton stores C
-    with global stores, False."""
+    with no fence they alone publish C. The kernel's own stores are its C
+    stores; the tail's come from the linked bitcode, as global and flat stores.
+    So every C store has to be a buffer store: a ``tt.store`` left in the TTGIR
+    is a global one, which the AMDGCN cannot tell from the tail's. And every
+    buffer store in the AMDGCN has to carry ``sc0 sc1``."""
+    if re.search(r"\btt\.store\b", kernel.asm.get("ttgir", "tt.store")):
+        return False
     stores = re.findall(r"^\s*buffer_store\S*[^\n]*", kernel.asm["amdgcn"], re.M)
     return bool(stores) and all(
         re.search(r"\bsc0\b", s) and re.search(r"\bsc1\b", s) for s in stores
@@ -1092,10 +1096,12 @@ def compile_triton_gemm_a2a(
     only on an uncached window. ``fuse=False`` ignores both.
 
     Write-through, every compiled kernel's C stores are checked before it first
-    runs. Where they are not write-through, the defaults (both None) fall back
-    to the publication before, with a warning; an explicit publication raises
-    ``RuntimeError``. ``launch.publication`` is the ``(peer_uncached, fence)``
-    the launches run, fused, else None.
+    runs. Where they are not write-through and ``peer_uncached`` was not given,
+    the launches fall back to cached stores, with a warning, and the fence
+    given, or the leader fence; asked for (``peer_uncached=True``), or with
+    ``fence="none"``, which needs it, they raise ``RuntimeError``.
+    ``launch.publication`` is the ``(peer_uncached, fence)`` the launches run,
+    fused, else None.
     """
     import torch
 
@@ -1105,8 +1111,12 @@ def compile_triton_gemm_a2a(
         raise ValueError(f"order={order!r} is not 'hook' or 'own'")
     if ctr_order not in ("monotonic", "acq_rel"):
         raise ValueError(f"ctr_order must be monotonic or acq_rel, got {ctr_order!r}")
-    # The defaults fall back where the C stores do not compile write-through.
-    defaults = peer_uncached is None and fence is None
+    # Where the C stores do not compile write-through, a defaulted write-through
+    # falls back to cached stores with the fence given (none needs
+    # write-through), or the leader fence.
+    fallback = None
+    if peer_uncached is None and fence != "none":
+        fallback = fence or "leader"
     if peer_uncached is None:
         peer_uncached = fuse and write_through_default()
     if fence is None:
@@ -1203,13 +1213,17 @@ def compile_triton_gemm_a2a(
                         "Triton did not compile the C stores write-through "
                         "(sc0 sc1) for this device"
                     )
-                    if not defaults:
-                        raise RuntimeError(f"{msg}: compile with peer_uncached=False")
-                    warnings.warn(f"{msg}: cached stores and the leader fence instead")
-                    cached = dict(C_CACHE="", FENCE=PRODUCER_FENCES["leader"])
+                    if fallback is None:
+                        raise RuntimeError(
+                            f"{msg}: compile with peer_uncached=False and a fence"
+                        )
+                    warnings.warn(
+                        f"{msg}: cached stores and fence {fallback!r} instead"
+                    )
+                    cached = dict(C_CACHE="", FENCE=PRODUCER_FENCES[fallback])
                     hook.update(cached)
                     kwargs.update(cached)
-                    launch.publication = (False, "leader")
+                    launch.publication = (False, fallback)
                 else:
                     checked[id(compiled)] = compiled
         kernel[grid](*args, **kwargs)

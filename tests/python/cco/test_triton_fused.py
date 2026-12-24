@@ -296,10 +296,23 @@ def _write_through_default():
     return found.group(1) == "True"
 
 
+#: The fused kernel's C store in its TTGIR, as a buffer store and as a global one.
+TTGIR_BUFFER_STORE = (
+    "amdg.buffer_store %c, %c_ptr[%c_ptrs_76], %c_mask_82 cacheModifier = wt "
+    "{contiguity = 4 : i32} : tensor<128x128xbf16, #mma>"
+)
+TTGIR_GLOBAL_STORE = (
+    "tt.store %c_ptrs_82, %c, %c_mask_88 cacheModifier = wt : "
+    "tensor<128x128x!tt.ptr<bf16>, #mma>"
+)
+
+
 def test_the_triton_gemm_a2a_checks_its_write_through_stores():
-    """With no fence the C stores alone publish C: a compiled kernel whose buffer
-    stores (its C stores; the tail's are global and flat) lack sc0 sc1, or that
-    has none, does not store C write-through."""
+    """With no fence the C stores alone publish C. The kernel's own stores are
+    its C stores, the tail's global and flat: a compiled kernel with a global
+    store left in its TTGIR (a C store the AMDGCN cannot tell from the tail's),
+    or whose buffer stores lack sc0 sc1, or that has none, does not store C
+    write-through."""
     pytest.importorskip("triton")
     from types import SimpleNamespace
 
@@ -309,12 +322,18 @@ def test_the_triton_gemm_a2a_checks_its_write_through_stores():
     c_cached = "buffer_store_dwordx2 v[14:15], v22, s[12:15], 0 offen"
     tail = "global_store_dwordx2 v[24:25], v[0:1], off sc1"
 
-    def kernel(*stores):
-        return SimpleNamespace(asm={"amdgcn": "".join(f"\t{s}\n" for s in stores)})
+    def kernel(*stores, ttgir=TTGIR_BUFFER_STORE):
+        amdgcn = "".join(f"\t{s}\n" for s in stores)
+        return SimpleNamespace(asm={"ttgir": ttgir, "amdgcn": amdgcn})
 
     assert _stores_write_through(kernel(c_wt, tail, c_wt))
     assert not _stores_write_through(kernel(c_wt, c_cached, tail))
     assert not _stores_write_through(kernel(tail))
+    # Lowered in part to global stores: the buffer ones are not all of C.
+    mixed = f"{TTGIR_BUFFER_STORE}\n{TTGIR_GLOBAL_STORE}"
+    assert not _stores_write_through(kernel(c_wt, tail, ttgir=mixed))
+    # With no TTGIR to read, nothing shows C is only buffer stores.
+    assert not _stores_write_through(SimpleNamespace(asm={"amdgcn": f"\t{c_wt}\n"}))
 
 
 def _compile_gemm_a2a(monkeypatch, **kw):
@@ -348,6 +367,7 @@ def test_the_triton_gemm_a2a_publication_defaults(monkeypatch):
     for wt, want in ((True, (True, "none")), (False, (False, "leader"))):
         monkeypatch.setattr(kernels_triton, "write_through_default", lambda wt=wt: wt)
         assert publication() == want
+        assert publication(fence="all") == (wt, "all")
         assert publication(peer_uncached=False) == (False, "leader")
         assert publication(peer_uncached=True, fence="all") == (True, "all")
         assert publication(fuse=False) is None
@@ -355,9 +375,10 @@ def test_the_triton_gemm_a2a_publication_defaults(monkeypatch):
 
 def test_the_triton_gemm_a2a_checks_each_kernel_before_it_runs(monkeypatch):
     """Write-through, each compiled kernel's C stores are checked before it first
-    runs. Where they are not write-through, the default publication falls back to
-    cached stores and the leader fence, with a warning, and the launch says so;
-    an explicit one raises. On the CPU, with a stand-in for the jitted kernel."""
+    runs. Where they are not write-through, a defaulted peer_uncached falls back
+    to cached stores with the given fence, or the leader fence, with a warning,
+    and the launch says so; peer_uncached=True, or fence="none", which needs
+    write-through, raises. On the CPU, with a stand-in for the jitted kernel."""
     pytest.importorskip("triton")
     torch = pytest.importorskip("torch")
     from types import SimpleNamespace
@@ -381,7 +402,9 @@ def test_the_triton_gemm_a2a_checks_each_kernel_before_it_runs(monkeypatch):
             return lambda *a, **kw: self.runs.append((kw["C_CACHE"], kw["FENCE"]))
 
     def compiled(store):
-        return SimpleNamespace(asm={"amdgcn": f"\t{store}\n"})
+        return SimpleNamespace(
+            asm={"ttgir": TTGIR_BUFFER_STORE, "amdgcn": f"\t{store}\n"}
+        )
 
     wt = compiled("buffer_store_dwordx4 v[0:3], v4, s[0:3], 0 offen sc0 sc1")
     cached = compiled("buffer_store_dwordx4 v[0:3], v4, s[0:3], 0 offen")
@@ -404,20 +427,32 @@ def test_the_triton_gemm_a2a_checks_each_kernel_before_it_runs(monkeypatch):
     launch(*operands)
     assert kernel.runs == [write_through, write_through]
     assert launch.publication == (True, "none")
-    with pytest.warns(UserWarning, match="cached stores and the leader fence"):
+    with pytest.warns(UserWarning, match="cached stores and fence 'leader'"):
         launch(*operands)
     launch(*operands)
     assert kernel.runs[2:] == [leader, leader]
     assert kernel.warmups == 3
     assert launch.publication == (False, "leader")
 
-    # Asked for, write-through that did not compile raises before it runs.
+    # A fence given keeps: only the stores fall back.
     kernel = Kernel(cached)
     monkeypatch.setattr(kernels_triton, "_gemm_a8w8_kernel", kernel)
-    launch = _compile_gemm_a2a(monkeypatch, peer_uncached=True)
-    with pytest.raises(RuntimeError, match="peer_uncached=False"):
+    launch = _compile_gemm_a2a(monkeypatch, fence="all")
+    assert launch.publication == (True, "all")
+    with pytest.warns(UserWarning, match="cached stores and fence 'all'"):
         launch(*operands)
-    assert kernel.runs == []
+    assert kernel.runs == [("", PRODUCER_FENCES["all"])]
+    assert launch.publication == (False, "all")
+
+    # Write-through asked for, or fence="none", which needs it: raised before
+    # the kernel runs.
+    for kw in (dict(peer_uncached=True), dict(fence="none")):
+        kernel = Kernel(cached)
+        monkeypatch.setattr(kernels_triton, "_gemm_a8w8_kernel", kernel)
+        launch = _compile_gemm_a2a(monkeypatch, **kw)
+        with pytest.raises(RuntimeError, match="peer_uncached=False and a fence"):
+            launch(*operands)
+        assert kernel.runs == []
 
 
 #: ag_gemm's runs: 512 rows a rank, so the GEMM's M is 4096.
