@@ -254,6 +254,23 @@ def test_the_gfx950_query_raises_rather_than_falls_back(monkeypatch):
     assert fp8._gfx950_cus() == 0
 
 
+def test_the_gfx950_rule_asks_the_device_before_the_layout(monkeypatch):
+    """Off gfx950 the caller's fits is not asked at all, and gemm_a2a refuses an
+    n_stripe below 1 up front: with 0, fits divided by zero on any GPU."""
+    pytest.importorskip("triton")
+    _on_gfx950(monkeypatch, yes=False)
+
+    def fits(bm, bn, bk):
+        raise AssertionError("fits asked off gfx950")
+
+    assert _fp8()._gfx950_ptpc_config(8192, 18432, 8192, fits) is None
+    for n_stripe in (0, -1):
+        with pytest.raises(ValueError, match="n_stripe must be 1 or more"):
+            _gemm_a2a().gemm_a2a_config(
+                "ptpc", 8192, 18432, 8192, world_size=8, n_stripe=n_stripe
+            )
+
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BENCHES = REPO_ROOT / "benchmark" / "cco" / "flydsl"
 DRIVER = Path(__file__).with_name("bench_runs.py")

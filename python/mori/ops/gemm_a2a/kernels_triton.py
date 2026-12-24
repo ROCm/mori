@@ -1026,6 +1026,8 @@ def gemm_a2a_config(
     that tile is whole in a destination's ``N // world_size`` shard, ``n_stripe``
     (the hook walk's; 1 for the kernel's own order) divides the shard's N tiles
     and the tile is whole in ``M`` and ``K``."""
+    if n_stripe < 1:
+        raise ValueError(f"n_stripe must be 1 or more, got {n_stripe}")
 
     def fits(bm, bn, bk):
         if world_size is None or N % world_size:
@@ -1140,6 +1142,8 @@ def compile_triton_gemm_a2a(
         raise ValueError(f"quant={quant!r} is not one of {QUANTS}")
     if order not in ("hook", "own"):
         raise ValueError(f"order={order!r} is not 'hook' or 'own'")
+    if n_stripe < 1:
+        raise ValueError(f"n_stripe must be 1 or more, got {n_stripe}")
     if ctr_order not in ("monotonic", "acq_rel"):
         raise ValueError(f"ctr_order must be monotonic or acq_rel, got {ctr_order!r}")
     # Where the C stores do not compile write-through, a defaulted write-through

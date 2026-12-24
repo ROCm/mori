@@ -433,7 +433,8 @@ def run(args) -> int:
                 why = (
                     "--chunk-bands counts the table's bands"
                     if args.chunk_bands
-                    else f"{runs} chunks run on it, fewer on the gfx950 tile"
+                    else f"the fused run's {runs} chunks run on it, fewer on the "
+                    "gfx950 tile"
                 )
                 print(
                     f"note: the Triton GEMM keeps the table's tile: {why}", flush=True

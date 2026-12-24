@@ -1002,11 +1002,12 @@ def _gfx950_ptpc_config(M: int, N: int, K: int, fits) -> dict | None:
     """``GFX950_PTPC_CONFIG`` for a shape in its range whose layout takes its tile
     (``fits(BM, BN, BK)``), on gfx950 with ``llvm_fn_attrs``; else None."""
     bm, bn, bk = (GFX950_PTPC_CONFIG[f"BLOCK_SIZE_{d}"] for d in "MNK")
-    if K < GFX950_PTPC_MIN_K or not fits(bm, bn, bk):
-        return None
+    # The device first: elsewhere the caller's fits is not asked at all.
     cus = _gfx950_cus()
+    if not cus or K < GFX950_PTPC_MIN_K or not fits(bm, bn, bk):
+        return None
     tiles = triton.cdiv(M, bm) * triton.cdiv(N, bn)
-    if not cus or tiles < GFX950_PTPC_MIN_WAVE_FILL * cus * triton.cdiv(tiles, cus):
+    if tiles < GFX950_PTPC_MIN_WAVE_FILL * cus * triton.cdiv(tiles, cus):
         return None
     return dict(GFX950_PTPC_CONFIG, SPLITK_BLOCK_SIZE=K, config_source="gfx950")
 
