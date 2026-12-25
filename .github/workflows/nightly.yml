@@ -14,6 +14,27 @@ env:
   CONTAINER: mori_nightly_${{ github.run_id }}
 
 jobs:
+  ras-scope:
+    name: Detect nightly RAS changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run_checks: ${{ steps.scope.outputs.run_checks }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether to run RAS checks
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ras_nightly_scope.py
+
   # ── Stage 1: Build wheels ──────────────────────────────────────────────────
   build-wheel:
     name: wheel (py${{ matrix.python }})
@@ -238,7 +259,8 @@ jobs:
             socket_ifname: eno0
             timeout_minutes: 45
 
-          - platform: MI355X_AINIC
+          - &mi355x-py312
+            platform: MI355X_AINIC
             python: "3.12"
             runner: [self-hosted, MI355X-AINIC-PIT-G17]
             base_image: rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0
@@ -289,7 +311,8 @@ jobs:
     timeout-minutes: ${{ matrix.timeout_minutes }}
     steps:
       # Must precede Checkout: see the matching step in the build-wheel job.
-      - name: Reset workspace ownership
+      - &reset-intranode-workspace
+        name: Reset workspace ownership
         run: |
           mkdir -p $GITHUB_WORKSPACE
           for IMG in $IMAGE ${{ matrix.base_image }}; do
@@ -299,7 +322,8 @@ jobs:
           done
           exit 0
 
-      - name: Checkout
+      - &checkout-intranode
+        name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: true
@@ -463,7 +487,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 45
 
-      - name: Cleanup
+      - &cleanup-intranode
+        name: Cleanup
         if: always()
         run: |
           $CT run --rm \
@@ -472,6 +497,121 @@ jobs:
                 chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null
               " || true
           $CT rm -f $CONTAINER || true
+
+  # RAS failures fail Nightly independently of wheel testing and publication.
+  ras-checks:
+    name: RAS sanitizers and fuzzing (${{ matrix.platform }}, py${{ matrix.python }})
+    needs: ras-scope
+    if: needs.ras-scope.outputs.run_checks == 'true'
+    strategy:
+      matrix:
+        include:
+          - *mi355x-py312
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    env:
+      IMAGE: rocm/mori:ras-ci-py${{ matrix.python }}
+      CONTAINER: mori_ras_${{ github.run_id }}
+    outputs:
+      tsan_ready: ${{ steps.upload-tsan.outcome == 'success' }}
+      msan_ready: ${{ steps.upload-msan.outcome == 'success' }}
+    steps:
+      - *reset-intranode-workspace
+      - *checkout-intranode
+
+      - name: Build CI image
+        run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} -t $IMAGE -f docker/Dockerfile.dev .
+
+      - name: Start container
+        id: container
+        run: |
+          $CT rm -f "$CONTAINER" 2>/dev/null || true
+          CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name "$CONTAINER" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            "$IMAGE" sleep infinity
+          $CT exec "$CONTAINER" git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      # Run each check if setup succeeded, even if a sibling check failed.
+      - name: Build MORI-RAS TSan for hosted execution
+        id: build-tsan
+        run: |
+          $CT exec -e MORI_RAS_BUILD_ONLY=1 -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            bash tests/cpp/ras/run_sanitizer.sh thread
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            python3 tests/cpp/ras/package_sanitizer.py build_ras_thread _ras_host/tsan
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            tar -C _ras_host/tsan -czf _ras_host_tsan.tar.gz .
+
+      - name: Upload MORI-RAS TSan host tests
+        id: upload-tsan
+        if: ${{ !cancelled() && steps.build-tsan.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ras-tsan-host
+          path: _ras_host_tsan.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+      - name: Build MORI-RAS MSan for hosted execution
+        id: build-msan
+        if: ${{ !cancelled() && steps.container.outcome == 'success' }}
+        run: |
+          $CT exec -e MORI_RAS_BUILD_ONLY=1 -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            bash tests/cpp/ras/run_msan.sh
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            python3 tests/cpp/ras/package_sanitizer.py build_ras_msan _ras_host/msan
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            tar -C _ras_host/msan -czf _ras_host_msan.tar.gz .
+
+      - name: Upload MORI-RAS MSan host tests
+        id: upload-msan
+        if: ${{ !cancelled() && steps.build-msan.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ras-msan-host
+          path: _ras_host_msan.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+      - name: MORI-RAS protocol ASan
+        if: ${{ !cancelled() && steps.container.outcome == 'success' }}
+        run: |
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" bash -ec '
+            cmake -S . -B build_ras_asan \
+              -DBUILD_RAS=ON -DBUILD_TESTS=ON -DMORI_RAS_FUZZ=ON \
+              -DBUILD_IO=OFF -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_OPS=OFF \
+              -DBUILD_SHMEM=OFF -DBUILD_CCO=OFF -DBUILD_COLLECTIVE=OFF -DBUILD_METRICS=OFF
+            cmake --build build_ras_asan -j --target fuzz_ras_protocol write_ras_fuzz_corpus
+            cd build_ras_asan/tests/cpp/ras
+            mkdir -p corpus
+            ./write_ras_fuzz_corpus corpus
+            timeout 90 ./fuzz_ras_protocol -max_total_time=30 corpus
+          '
+
+      - name: MORI-RAS ASan and UBSan
+        if: ${{ !cancelled() && steps.container.outcome == 'success' }}
+        run: $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" bash tests/cpp/ras/run_sanitizer.sh address,undefined --repeat until-fail:3
+
+      - *cleanup-intranode
+
+  ras-tsan:
+    name: RAS TSan
+    needs: ras-checks
+    if: ${{ !cancelled() && needs.ras-checks.outputs.tsan_ready == 'true' }}
+    uses: ./.github/workflows/ras-sanitizer.yml
+    with:
+      sanitizer: tsan
+      repeat: 3
+
+  ras-msan:
+    name: RAS MSan
+    needs: ras-checks
+    if: ${{ !cancelled() && needs.ras-checks.outputs.msan_ready == 'true' }}
+    uses: ./.github/workflows/ras-sanitizer.yml
+    with:
+      sanitizer: msan
 
   # ── Stage 2b: Internode tests (install from build artifact) ────────────────
   test-wheel-internode:
