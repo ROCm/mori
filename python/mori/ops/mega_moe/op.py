@@ -71,6 +71,7 @@ from .tuning import (
     NAMES,
     SHARED_BF16,
     SHARED_MX,
+    base_layout,
     Build,
     Builds,
     Layout,
@@ -488,7 +489,7 @@ class MegaMoeOp:
         self.shared_inter, self.shared_hidden = inter, hidden
         self._second_inter = 0
         if hidden:
-            if SHARED_BF16.get(self.shape) != (hidden, inter) or self.situ_betas != SITU:
+            if SHARED_BF16.get(base_layout(self.shape)) != (hidden, inter) or self.situ_betas != SITU:
                 names = ", ".join(
                     f"{NAMES[k]} (shared_hidden={h}, shared_inter={i})"
                     for k, (h, i) in SHARED_BF16.items()
@@ -504,12 +505,13 @@ class MegaMoeOp:
                     f"shared_inter={inter}: Kimi K3's shared expert takes the full hidden states and is added after the "
                     "routed sum's norm and up-projection: pass shared_hidden=7168 too, for a second output"
                 )
-            if self.shape not in SHARED_MX:
+            base = base_layout(self.shape)
+            if base not in SHARED_MX:
                 raise ValueError(
                     f"shared_inter={inter}: the fused shared expert supports {', '.join(NAMES[k] for k in SHARED_MX)} "
                     f"only, got {self.shape}"
                 )
-            want = ACT[self.shape]
+            want = ACT[base]
             if inter != self.inter or self.swiglu_limit is None or self.act != want:
                 raise ValueError(
                     f"shared_inter={inter}: the shared expert needs shared_inter == inter ({self.inter}), act={want!r} "

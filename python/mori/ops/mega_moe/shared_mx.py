@@ -98,7 +98,14 @@ from .shared_small import (
     store_quant,
     swiglu_oai_bf16,
 )
-from .tuning import MINIMAX_M3_EP8, SHARED_MX, V4_PRO_EP8, V41_FLASH_EP8, Layout
+from .tuning import (
+    MINIMAX_M3_EP8,
+    SHARED_MX,
+    V4_PRO_EP8,
+    V41_FLASH_EP8,
+    Layout,
+    base_layout,
+)
 
 # --- what the shared expert's big-path phases share (also shared_bf16) ------------------------------
 
@@ -868,7 +875,7 @@ class SharedMx:
     def __init__(
         self, shape: Layout, *, act, swiglu_limit, swiglu_alpha, max_tok, num_cu, device
     ):
-        self.shape = shape
+        self.shape = shape = base_layout(shape)
         self.grid, group = SHARED_MX[shape]
         rows, u8 = sh_rows(max_tok), dict(dtype=torch.uint8, device=device)
         # MXFP8 rows and scales of x and of the activation, the phase's counters, per-workgroup call scalars
