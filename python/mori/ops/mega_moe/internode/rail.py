@@ -26,7 +26,8 @@ Rank ``node * 8 + local`` talks over RDMA only to rank ``(1 - node) * 8 + local`
 peer, empty endpoint slots for every other rank). A leg (x: the exchange, r: the return) goes in parts; a QP's part is
 some writes and then a generation word, so the word lands last (RC order). The reader can still see it before the bytes
 written ahead of it (PCIe relaxed ordering). So the landed planes hold a sentinel between calls, all ones (no finite value
-has it): a reader reads a word again while it is the sentinel, at most ``LAND_SPIN`` times, and puts the sentinel back.
+has it; ids: ``ID_UNSET``): a reader reads a word again while it is the sentinel, at most ``LAND_SPIN`` times, and the
+last reader puts the sentinel back.
 """
 
 import functools
@@ -159,12 +160,7 @@ def dequant(w0, w1, e):
     return [fx.Int32(v[i]) for i in range_constexpr(4)]
 
 
-ID_BITS = 10  # of an id on a node (or -1) in the decode exchange, its tag above them
-
-
-def id_tag(gen):
-    """What an id of the decode exchange carries above its ``ID_BITS``: bits of its generation, never those of -1 or 0."""
-    return fx.Int32(1 << 20) | (fx.Int32(gen) & fx.Int32((1 << 20) - 1))
+ID_UNSET = -2  # the sentinel of a landed id (-1: none)
 
 
 def node_id(g, lo, ne):
@@ -451,7 +447,7 @@ class Rail:
         """The landed planes as a reader expects them before their rows land: all ones, ids -2."""
         for t in (self.xq[self.M :], self.xs[self.M :], self.wtl, self.rb[self.M :]):
             t.view(torch.uint8).fill_(255)
-        self.ids[self.M :].fill_(-2)
+        self.ids[self.M :].fill_(ID_UNSET)
 
     def probe(self) -> bool:
         """A pattern of the rank each way on every context; whether the peer's landed. Collective."""

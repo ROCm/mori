@@ -206,7 +206,6 @@ def point(R: Run, op, T: int, a) -> dict:
     """Row count ``T``: bits and times."""
     n, t = (R.m_max, T - T * R.rank // 30) if a.ranks == "default" else (T, T - T * R.rank // 30 if a.ranks == "uneven" else T)
     ins, reg = R.inputs(t), op.regime_of(n)
-    op.stats()
     y = clone(R.call(op, ins, n))
     ok = [bits_eq(R.call(op, ins, n), y)]
     s = torch.cuda.Stream()
@@ -239,7 +238,6 @@ def point(R: Run, op, T: int, a) -> dict:
             ok.append(bits_eq(out, last[7 % len(R.models)]))
             del g
     torch.cuda.synchronize()
-    ok.append(op.stats()["calls"][reg] > 0)
     bits = [int(sum(v)) for v in zip(*gather(ok))]
     return dict(net=R.net, shared=R.shared, T=T, ranks=a.ranks, regime=reg, **rec, bits=bits), y
 
@@ -384,10 +382,25 @@ def slow_producers(R, op, n: int, node: int):
             rebuild(send)
 
 
+def filled(op) -> bool:
+    """Whether every landed plane holds its fill again, as between any two calls: nothing of a call for a later one."""
+    torch.cuda.synchronize()
+    dist.barrier()
+    ok = []
+    for rail in filter(None, (op._decode.rail, op._prefill)):
+        landed = (t[rail.M :] for t in (rail.xq, rail.xs, rail.rb))
+        ok += [bool((t.view(torch.uint8) == 255).all()) for t in (*landed, rail.wtl)]
+        ok.append(bool((rail.ids[rail.M :] == -2).all()))
+    dist.barrier()
+    return all(ok)
+
+
 def case_order(R, op) -> dict:
     """A new op, calls of 1, 3 and 2 rows: the second row goes from one QP to the other. A node sees the words of the last
     call ahead of its rows; the row's routes are its own, not those it had in the call before."""
     ok = []
+    if R.m_max < 3:
+        return {}
     for node in range(2):
         with R.make(weights=R.weights[0]) as o:
             [R.call(o, R.inputs(n, n), n) for n in (1, 3)]
@@ -408,7 +421,8 @@ def case_late(R, op) -> dict:
         for node in range(2):
             with early_words(R, node):
                 ok += [bits_eq(clone(R.call(op, v, n)), r) for v, r in zip(ins, ref)]
-    ins, n = R.inputs(64), 64
+    n = min(64, R.m_max)
+    ins = R.inputs(n)
     ref, none = clone(R.call(op, ins, n)), (*ins[:2], torch.full_like(ins[2], -1), *ins[3:])
     for node in range(2):
         with slow_producers(R, op, n, node):
@@ -545,7 +559,8 @@ def case_lost(R, op) -> dict:
         rail.LAND_SPIN = prefill.LAND_SPIN = 4
         [b.cache_clear() for b in builds]
         decode.start = lambda *a: (calls.append(a), start(*a))
-        R.call(op, R.inputs(16), 16)
+        n = min(16, R.m_max)
+        R.call(op, R.inputs(n), n)
         start(*calls[-1])  # the return leg: its words are there, its rows read and reset
         res["return"] = lost("lost_d", 0) > before[0] and not landed(op)
         if op._prefill is not None:
@@ -701,6 +716,8 @@ def main(argv=None) -> int:
                 rec["ok"] = rec["ok"] and rec.pop("bits_ok")
                 emit("RESULT", rec)
         res = case(R, op)
+        if op is not None and case is not case_lost:
+            res["filled"] = filled(op)
         res = {k: int(v) for k, v in zip(res, map(sum, zip(*gather(res.values()))))} if res else {}
         emit("CASE", dict(net=a.net, shared=a.shared, case=case.__name__[5:], **res, ok=all(v == WORLD for v in res.values())))
     if not names:

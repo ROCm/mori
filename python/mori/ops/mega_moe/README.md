@@ -194,10 +194,10 @@ neither direction. The counts stay on the GPU, so one captured graph serves
 changing inputs.
 
 **Landing.** A leg's generation word can be seen before the bytes written ahead
-of it (PCIe relaxed ordering), so every landed plane checks itself: exchanged
-ids carry bits of the exchange's generation, rows, scales and weights start as
-all ones (no finite value has them) and are read again while they still do, and
-each reader puts the fill back. `op.stats()` counts the reads that waited
+of it (PCIe relaxed ordering), so every landed plane checks itself: between
+calls it holds a fill, all ones for rows, scales and weights (no finite value has
+them) and -2 for ids; a reader reads again while it still sees the fill, and the
+last reader puts it back. `op.stats()` counts the reads that waited
 (`late_d`, `late_op`). Once the word is there a reader gives up after 65536 polls
 (some 0.1 s) and goes on with the fill, so data lost behind its word cannot hang
 the GPU; the call's output is then wrong, `lost_d` / `lost_op` count it and

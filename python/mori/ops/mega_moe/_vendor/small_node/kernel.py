@@ -53,14 +53,13 @@ from flydsl.expr.typing import Vector as Vec
 
 from ...internode import rail
 from ...internode.rail import (
-    ID_BITS,
+    ID_UNSET,
     LAND_SPIN,
     PART,
     WT,
     at,
     count_late,
     flag,
-    id_tag,
     rows_of,
 )
 from .. import comm_ops
@@ -211,24 +210,18 @@ def _spin(addr, val):
 @flyc.jit
 def _wait_words(rl, tok, lane, rows, chunks, lean):
     """A relayed token's wave waits for its words: its QP's of part 0 (lane 0) and, of part 1, its row chunk's (``chunks``
-    a QP) or its QP's first column part's (lane 32). Returns the tag of its ids, 0 for an own token. ``lean``: no acquire,
-    the reads of the token go past the caches."""
-    tag, first = fx.Int32(0), fx.Int32(_word(rl, Relay.FIRST))
-    if tok >= first:
-        seen = fx.Int32(0)
-        if (lane & fx.Int32(31)) == fx.Int32(0):
-            c = (rows - first + fx.Int32(QPS - 1)) // fx.Int32(QPS)
-            q = (tok - first) // c
-            chunk = q * fx.Int32(chunks) + (tok - first - q * c) // ((c + fx.Int32(chunks - 1)) // fx.Int32(chunks))
-            part1 = lane == fx.Int32(32)
-            part = part1.select(fx.Int64(PART), fx.Int64(0))
-            gen = comm_ops.load_i64_global(at(_word(rl, Relay.GENS) + part, q, 8))
-            _spin(at(_word(rl, Relay.WORDS) + part, part1.select(chunk, q), 8), gen)
-            if const_expr(not lean):
-                comm_ops.fence_system_acquire()
-            seen = fx.Int32(gen)
-        tag = id_tag(fx.Int32(rocdl.readlane(T.i32, seen, 0)))
-    return tag
+    a QP) or its QP's first column part's (lane 32). ``lean``: no acquire, the reads of the token go past the caches."""
+    first = fx.Int32(_word(rl, Relay.FIRST))
+    if (tok >= first) & ((lane & fx.Int32(31)) == fx.Int32(0)):
+        c = (rows - first + fx.Int32(QPS - 1)) // fx.Int32(QPS)
+        q = (tok - first) // c
+        chunk = q * fx.Int32(chunks) + (tok - first - q * c) // ((c + fx.Int32(chunks - 1)) // fx.Int32(chunks))
+        part1 = lane == fx.Int32(32)
+        part = part1.select(fx.Int64(PART), fx.Int64(0))
+        gen = comm_ops.load_i64_global(at(_word(rl, Relay.GENS) + part, q, 8))
+        _spin(at(_word(rl, Relay.WORDS) + part, part1.select(chunk, q), 8), gen)
+        if const_expr(not lean):
+            comm_ops.fence_system_acquire()
 
 
 @flyc.jit
@@ -263,10 +256,9 @@ def _own_row(tok, given):
 
 
 def _node_expert(v, relayed, lo):
-    """The node's expert of an id: a relayed one is it, with a tag above its ``ID_BITS``, an own one counts from ``lo``.
-    Out of range: none."""
-    v, up = fx.Int32(v), fx.Int32(32 - ID_BITS)
-    return relayed.select((v << up) >> up, v - lo)
+    """The node's expert of an id: a relayed one is it, an own one counts from ``lo``. Out of range: none."""
+    v = fx.Int32(v)
+    return relayed.select(v, v - lo)
 
 
 def _wire_row(rl, tok, rows, dim, cut, part=0):
@@ -329,9 +321,11 @@ def _tag_peers(peers, word, rank, tag):
 
 
 @flyc.jit
-def _post_sums(rd, lane, q, rows, dim):
+def _post_sums(rd, lane, q, rows, dim, topk):
     """The return of QP ``q``'s relayed rows by one wave, its context's only poster: a group of columns as its count
-    completes (the groups complete at one poll in one post), then the generation word; then the counts are zeroed."""
+    completes (the groups complete at one poll in one post), then the generation word; then the counts are zeroed. All
+    groups complete: no reducer reads the rows' ids any more, and the sentinel goes back before the word, behind which the
+    peer may write the next ones."""
     groups, first = dim // GROUP, fx.Int32(_word(rd, Relay.FIRST))
     r0, n = rows_of(rows - first, QPS, q)
     if n > fx.Int32(0):
@@ -356,6 +350,10 @@ def _post_sums(rd, lane, q, rows, dim):
                 off = base + fx.Int64(group) * fx.Int64(n) * fx.Int64(2 * GROUP)
                 rail.post(None, fdesc, q, lane, [(o + off, d + off, fx.Int64(2 * GROUP))], n, fx.Int32(0), None, g, nd=k)
                 todo = todo & (fx.Int32(-1) ^ ready)
+        ids, pairs = at(_word(rd, Relay.IDS), (first + r0) * fx.Int32(topk), 4), n * fx.Int32(topk // 2)
+        for i in range(fx.Int32(0), pairs, fx.Int32(64)):
+            if i + lane < pairs:
+                store_at(Vec.filled(2, ID_UNSET, fx.Int32), ids, (i + lane) * fx.Int32(2), CM)
         req = rail.post(None, fdesc, q, lane, [(o, d, fx.Int64(0))], fx.Int32(0), fx.Int32(0), word, g)
         if lane == fx.Int32(0):
             comm_ops.store_i64_global(at(_word(rd, Relay.RET_REQS), q, 8), fx.Int64(req))
@@ -435,7 +433,7 @@ def _load_token(s, inp, slot, offset=0):
     tok = (tok < inp["rows"]).select(tok, fx.Int32(0))
     rl = table[fx.Int32(int(S.RELAY))]
     rl = tuple(fx.Int64(comm_ops.wave_uniform_i64(_word(rl, i))) for i in range(Relay.LATE + 1))  # none behind the landing
-    tag = _wait_words(rl, tok, lane, inp["rows"], CHUNKS if s["cap"] >= 1024 else 1, s["cut"])
+    _wait_words(rl, tok, lane, inp["rows"], CHUNKS if s["cap"] >= 1024 else 1, s["cut"])
     relayed = tok >= fx.Int32(rl[Relay.FIRST])
     mine, own = lane < fx.Int32(s["topk"]), _own_row(tok, inp["given"])
     route = relayed.select(tok, own) * fx.Int32(s["topk"]) + mine.select(lane, fx.Int32(0))
@@ -443,7 +441,7 @@ def _load_token(s, inp, slot, offset=0):
 
     def load_id():
         v = fx.Int32(load_at(ids, route, fx.Int32, 1, CM))
-        return v, relayed & mine & (v.shrui(fx.Int32(ID_BITS)) != tag)
+        return v, relayed & mine & (v == fx.Int32(ID_UNSET))
 
     expert = _node_expert(_landed(rl, load_id), relayed, inp["lo"])
     valid = mine & (relayed | (tok == own)) & (expert >= fx.Int32(0)) & (expert < fx.Int32(WORLD * s["experts"]))
@@ -720,7 +718,7 @@ def build(*, hidden: int, inter: int, experts: int, topk: int, cap: int, act: st
     s = dict(hidden=hidden, experts=experts, topk=topk, cap=cap, cut=cut, relayed_first=relayed_first)
     RF, grid, slots = relayed_first, CUS * per_cu, WORLD * cap
     N1, N2 = 2 * inter // TILE_N, hidden // G2_COLS  # units an m-tile
-    assert experts <= 64 and WORLD * experts <= 1 << (ID_BITS - 1) and per_cu in (1, 2) and hidden % GROUP == 0
+    assert experts <= 64 and per_cu in (1, 2) and hidden % GROUP == 0 and topk % 2 == 0
     assert not RF or (runs and cap >= 1024) and not (pair or cut or front or early)
     assert not early or per_cu == 2
     assert not cut or (cap <= PRODUCERS * NUM_WAVES and hidden % 1024 == 0)
@@ -1266,7 +1264,7 @@ def build(*, hidden: int, inter: int, experts: int, topk: int, cap: int, act: st
             if tid == z:
                 store_at(epoch, ptr(S.LAUNCH_EPOCH), z, CM)
         if (ticket == z) & (wave < fx.Int32(QPS)):
-            _post_sums(rd, lane, wave, rows, hidden)
+            _post_sums(rd, lane, wave, rows, hidden, topk)
         reducers = min(REDUCERS, grid - 1)
         if (ticket > z) & (ticket <= fx.Int32(reducers)):
             first, ids_landed = fx.Int32(_word(rd, Relay.FIRST)), _word(rd, Relay.IDS)

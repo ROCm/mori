@@ -51,7 +51,7 @@ from .._vendor import comm_ops
 from .._vendor.buffer_ops import create_buffer_resource_from_addr
 from .._vendor.tensor_shim import buf_copy_load, launcher, ptr_buf_tensor, start
 from .rail import (
-    BLOCK, LAND_SPIN, PART, PARTS, SYS_CM, UNIT, WAVE, Rail, at, bf16_add, ccqe_tag, count_late, dequant, f32_of, flag, gda_of,
+    BLOCK, ID_UNSET, LAND_SPIN, PART, PARTS, SYS_CM, UNIT, WAVE, Rail, at, bf16_add, ccqe_tag, count_late, dequant, f32_of, flag, gda_of,
     landed_bf16, load4, node_id, put_bytes, quant, store4, vm_wait,
 )  # fmt: skip
 
@@ -280,8 +280,8 @@ def build_land(n: int, k: int):
         if u < lv * fx.Int32(nu):
             store4(x_in, u, dequant(*wait(fp8, late)))
         if u < nr * fx.Int32(k):
-            ptr_buf_tensor(ids_in, fx.Int32)[u] = node_id(wait(entry(ids, -2), late), lo, ne)
-            ptr_buf_tensor(ids, fx.Int32)[u] = fx.Int32(-2)
+            ptr_buf_tensor(ids_in, fx.Int32)[u] = node_id(wait(entry(ids, ID_UNSET), late), lo, ne)
+            ptr_buf_tensor(ids, fx.Int32)[u] = fx.Int32(ID_UNSET)
         w = z
         if u < lv * fx.Int32(k):
             w = wait(entry(wts, -1), late)

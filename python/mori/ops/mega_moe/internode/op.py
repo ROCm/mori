@@ -221,7 +221,6 @@ class MegaMoeInternodeOp:
         self.rank, self.node = rail_comm.rank, rail_comm.rank // NODE
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.d_rows, self.node_m_max, own = _sizes(net, self.m_max, bool(self.shared_inter or self.shared2))
-        self._calls = {"D": 0, "O": 0, "P": 0}
         H, K, M, dev = self.hidden, self.topk, self.m_max, self.device
         if self.shared2:
             self._sh2 = _shared.SharedBf16(hidden=self.shared2[0], inter=self.shared2[1], m_max=M, device=dev)
@@ -418,7 +417,6 @@ class MegaMoeInternodeOp:
         if n == 0:
             return out if out is not None else x.new_empty((0, self.hidden))
         reg = self.regime_of(n)
-        self._calls[reg] += 1
         if reg == "D":
             return self._call_d(x, topk_weights, topk_ids, t, n, w, out, s2)
         y = out if out is not None and t == n else self._y[:n]
@@ -531,18 +529,16 @@ class MegaMoeInternodeOp:
         if self._closed:
             raise RuntimeError("this MegaMoeInternodeOp has been closed")
 
-    def stats(self, reset: bool = True) -> dict:
-        """Calls per regime since the last reset, the node instances' ``m_max``, and what the landing checks counted since
-        construction, as [returned data, exchanged data] of D and of O / P: ``late_*`` came after their word and were
-        waited for, ``lost_*`` never came (:meth:`check`). Waits for the device."""
+    def stats(self) -> dict:
+        """What the landing checks counted since construction, graph replays included, as [returned data, exchanged data]
+        of D and of O / P: ``late_*`` came after their word and were waited for, ``lost_*`` never came (:meth:`check`).
+        Waits for the device."""
         self._check_open()
         torch.cuda.synchronize(self.device)  # (replays on other streams count too)
-        out = dict(calls=dict(self._calls), node_m_max=self.node_m_max)
+        out = {}
         for name, rail in (("d", self._decode.rail), ("op", self._prefill)):
             v = rail.late.tolist() if rail is not None else [0, 0]
             out[f"late_{name}"], out[f"lost_{name}"] = [c & 0xFFFFFFFF for c in v], [c >> 32 for c in v]
-        if reset:
-            self._calls = dict.fromkeys(self._calls, 0)
         return out
 
     def check(self) -> None:
@@ -551,7 +547,7 @@ class MegaMoeInternodeOp:
         op anew. Rows sent with inf or nan read as the sentinel too, wait as long and count. A word that never comes (a
         broken QP) is not counted: its reader waits for ever, and so does this. Waits for the device; a serving loop calls
         it now and then."""
-        st = self.stats(reset=False)
+        st = self.stats()
         lost = st["lost_d"], st["lost_op"]
         if any(map(any, lost)):
             raise RuntimeError(f"rank {self.rank}: rail data that never landed, or rows sent with inf or nan "
