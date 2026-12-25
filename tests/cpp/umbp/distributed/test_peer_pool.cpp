@@ -2910,6 +2910,32 @@ TEST(PeerPoolFabricDirect, OwnerPushStopsBetweenRoundsOnceTheReaderCancelled) {
   for (size_t k = 0; k < SsdPushNode::kKeys; ++k) EXPECT_EQ(node.Landed(k), k < 2) << k;
 }
 
+// A reader that goes while the push pauses gets no further round, even when
+// the arena has room again by then.
+TEST(PeerPoolFabricDirect, OwnerPushStopsAfterAPauseOnceTheReaderCancelled) {
+  ScopedBusyTimeout timeout("30000");
+  SsdPushNode node;
+  auto first_half = node.pool->BatchResolve({SsdPushNode::Key(0), SsdPushNode::Key(1)}, false,
+                                            false, ResolveReader::kLocal);
+  auto second_half = node.pool->BatchResolve({SsdPushNode::Key(2), SsdPushNode::Key(3)}, false,
+                                             false, ResolveReader::kLocal);
+  ASSERT_TRUE(first_half[0].resolved.found && first_half[1].resolved.found);
+  ASSERT_TRUE(second_half[0].resolved.found && second_half[1].resolved.found);
+  // Asked after the round that moved nothing, and again after its pause: by
+  // then the other readers have let go of the arena and this one has gone.
+  int asked = 0;
+  const auto pushed =
+      node.pool->PushToReader({SsdPushNode::Key(4)}, {node.Whole(4)}, node.other, [&] {
+        if (++asked > 1) return true;
+        first_half.clear();
+        second_half.clear();
+        return false;
+      });
+  EXPECT_EQ(pushed, (std::vector<bool>{false}));
+  EXPECT_EQ(asked, 2);
+  EXPECT_FALSE(node.Landed(4));
+}
+
 TEST(PeerPoolLocalEviction, WatermarksCanBeReplacedWhileThePoolRuns) {
   LocalCopyEngine engine;
   BackendRegistry registry;

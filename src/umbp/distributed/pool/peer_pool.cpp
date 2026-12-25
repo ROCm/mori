@@ -1067,11 +1067,12 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
   std::iota(at.begin(), at.end(), size_t{0});
   std::vector<std::string> round_keys;  // rounds after the first
   std::vector<ObjectExtent> round_taken;
-  // What the rounds that moved nothing may wait in all, and have waited.
+  // What the rounds that moved nothing may take in all, and have taken.
   std::optional<std::chrono::milliseconds> budget;
   std::chrono::milliseconds waited{0};
   std::chrono::milliseconds backoff{1};
   while (!at.empty()) {
+    const auto round_begin = std::chrono::steady_clock::now();
     const bool whole = at.size() == keys.size();  // `at` keeps the order of `keys`
     std::vector<size_t> busy;
     {
@@ -1154,10 +1155,14 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
     if (cancelled && cancelled()) break;
     if (busy.size() == at.size()) {
       // Nothing left the batch, so nothing of ours went back to the medium:
-      // other readers hold it.  Wait for them, as a local read does.  The
-      // waits of one call add up against one budget, so readers that let go
-      // of a little at a time cannot keep the call for longer than that.
+      // other readers hold it.  Wait for them, as a local read does.  Such
+      // rounds add up against one budget, so readers that let go of a little
+      // at a time cannot keep the call for longer than that.  The round
+      // counts whole, not just its pause: the resolve can block too, on a key
+      // whose staged read another reader is still waiting for.
       if (!budget) budget = ResolveBusyRetryTimeout();
+      waited += std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - round_begin);
       if (waited >= *budget) {
         // With the fabric alone the reader counts these keys as misses.
         MORI_UMBP_WARN(
@@ -1171,6 +1176,8 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
       std::this_thread::sleep_for(pause);
       waited += pause;
       backoff = std::min(backoff * 2, std::chrono::milliseconds{50});
+      // The reader may have gone during the pause.
+      if (cancelled && cancelled()) break;
       continue;
     }
     backoff = std::chrono::milliseconds{1};

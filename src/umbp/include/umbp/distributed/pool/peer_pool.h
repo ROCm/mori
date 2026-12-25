@@ -168,7 +168,7 @@ class PeerPool {
   // per key: false for a key that is missing, not directly addressable, or
   // whose copy failed. A key its medium reports busy (an SSD read waiting for
   // staging pages) is asked for again once the rest of the batch is copied,
-  // and is false only if the rounds that moved nothing have waited
+  // and is false only if the rounds that moved nothing have taken
   // UMBP_RESOLVE_BUSY_TIMEOUT_MS in all, or `cancelled` (asked between
   // rounds: the reader gave up) says so. Returns only when every posted copy
   // has finished.
