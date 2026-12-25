@@ -1175,21 +1175,9 @@ jobs:
           # reference, then every case of the test (RDMA words ahead of their data, data
           # that never comes, uneven rows, exact wires, refusals, ...). About half of a
           # run compiles kernels, as the FlyDSL cache starts empty.
-          mega_moe() {  # the command of node rank $1
-            echo "$CT exec -e MORI_ENABLE_SDMA=1 $CONTAINER timeout 900 torchrun \
-              --nnodes 2 --nproc-per-node 8 --node-rank $1 --master-addr $NODE1_HOST --master-port $PORT \
-              $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_internode.py \
-              --net ${NET%:*} --shared ${NET#*:} --m-max 4096 --t 1,200,1024,4096"
-          }
-          PORT=29290
           for NET in $NETS; do
-            echo "=== mega_moe $NET port=$PORT ==="
-            ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "$(mega_moe 1)" &
-            NODE2_PID=$!
-            $(mega_moe 0)
-            wait "$NODE2_PID"
+            bash tools/run_mega_moe_internode.sh --net ${NET%:*} --shared ${NET#*:} --m-max 4096 --t 1,200,1024,4096
             sleep 1
-            PORT=$((PORT + 1))
           done
 
       - name: Cleanup node1

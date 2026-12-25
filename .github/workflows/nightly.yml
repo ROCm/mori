@@ -313,7 +313,8 @@ jobs:
       - name: Build CI image
         run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} ${{ matrix.build_args }} -t $IMAGE -f docker/Dockerfile.dev .
 
-      - name: Start container
+      - &wheel-start
+        name: Start container
         run: |
           $CT rm -f $CONTAINER 2>/dev/null || true
           CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
@@ -335,7 +336,8 @@ jobs:
           $CT exec $CONTAINER \
             git config --global --add safe.directory $GITHUB_WORKSPACE
 
-      - name: Install wheel (from artifact)
+      - &wheel-install
+        name: Install wheel (from artifact)
         run: |
           $CT exec $CONTAINER bash -c "
             pip install $GITHUB_WORKSPACE/_wheels/amd_mori-*.whl
@@ -447,7 +449,8 @@ jobs:
             timeout 300 pytest tests/python/umbp/ -v
           "
 
-      - name: Fix perf data ownership
+      - &wheel-perf-owner
+        name: Fix perf data ownership
         if: always() && matrix.platform == 'MI355X_AINIC'
         run: |
           $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE $IMAGE \
@@ -463,7 +466,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 45
 
-      - name: Cleanup
+      - &wheel-cleanup
+        name: Cleanup
         if: always()
         run: |
           $CT run --rm \
@@ -554,7 +558,7 @@ jobs:
           #   rdma_sl: 3
           #   rdma_tc: 104
           #   ct: docker
-    env:
+    env: &internode-env
       CT: ${{ matrix.ct }}
       IMAGE: rocm/mori:ci-py${{ matrix.python }}
       # Multiplexed for the same reason as ci.yml's internode-env: node2's sshd can
@@ -599,21 +603,25 @@ jobs:
           done
           exit 0
 
-      - name: Checkout
+      - &internode-checkout
+        name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: true
 
-      - name: Download wheel artifact
+      - &internode-download-wheel
+        name: Download wheel artifact
         uses: actions/download-artifact@v4
         with:
           name: wheel-cp${{ matrix.python }}
           path: ${{ github.workspace }}/_wheels
 
-      - name: Build CI image
+      - &internode-build-image
+        name: Build CI image
         run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} ${{ matrix.build_args }} -t $IMAGE -f docker/Dockerfile.dev .
 
-      - name: Start container on node1
+      - &internode-start-node1
+        name: Start container on node1
         run: |
           $CT rm -f $CONTAINER 2>/dev/null || true
           CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
@@ -637,7 +645,8 @@ jobs:
           $CT exec $CONTAINER \
             git config --global --add safe.directory $GITHUB_WORKSPACE
 
-      - name: Open SSH connection to node2
+      - &internode-ssh-node2
+        name: Open SSH connection to node2
         run: |
           for i in 1 2 3 4 5; do
             ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST true && exit 0
@@ -646,7 +655,8 @@ jobs:
           done
           exit 1
 
-      - name: Start container on node2
+      - &internode-start-node2
+        name: Start container on node2
         run: |
           # node2 gets no checkout, and "Cleanup node2" only drops the container,
           # so nothing there ever resets ownership. The CI container runs as root,
@@ -697,7 +707,8 @@ jobs:
       # that followed it. The step went green with no mori installed and the
       # benchmark below then hung until its 600s timeout instead of reporting the
       # ModuleNotFoundError.
-      - name: Install wheel (node1)
+      - &internode-install-node1
+        name: Install wheel (node1)
         run: |
           $CT exec $CONTAINER bash -c "
             set -e
@@ -706,7 +717,8 @@ jobs:
             python3 $GITHUB_WORKSPACE/tools/verify_install.py
           "
 
-      - name: Install wheel (node2)
+      - &internode-install-node2
+        name: Install wheel (node2)
         run: |
           ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST \
             "$CT exec $CONTAINER bash -c '
@@ -997,7 +1009,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 45
 
-      - name: Cleanup node1
+      - &internode-cleanup-node1
+        name: Cleanup node1
         if: always()
         run: |
           # Rootless podman already maps container root to the runner user, so the
@@ -1009,7 +1022,8 @@ jobs:
                 chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
           fi
 
-      - name: Cleanup node2
+      - &internode-cleanup-node2
+        name: Cleanup node2
         if: always()
         run: |
           # Best effort: the remote command already swallows its own failures, so
@@ -1020,6 +1034,141 @@ jobs:
             -p $NODE2_PORT $(whoami)@$NODE2_HOST \
             "$CT rm -f $CONTAINER || true" || true
 
+  # ── Stage 2b': MegaMoE ─────────────────────────────────────────────────────
+  # The wheel's MegaMoE ops, which need FlyDSL. ci_cco.yml runs them when their code
+  # changes; these two run every night, at more token counts, and record the times.
+  # Publishing does not wait for them, so each starts after the wheel's own tests on
+  # its runner.
+  mega-moe-internode:
+    name: MegaMoE internode test (${{ matrix.platform }}, py${{ matrix.python }})
+    needs: [build-wheel, test-wheel-internode]
+    if: ${{ !cancelled() && needs.build-wheel.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - platform: MI355X_AINIC
+            python: "3.12"
+            runner: [self-hosted, MI355X-AINIC]
+            base_image: rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0
+            build_args: --build-arg WITH_FLYDSL=1
+            node1_host: 10.2.228.18
+            node2_host: 10.2.228.19
+            node2_port: 22
+            node1_ifname: enp193s0f1np1
+            node2_ifname: enp193s0f1np1
+            rdma_devices: ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
+            rdma_sl: 3
+            rdma_tc: 104
+            ct: podman
+            hsa_use_svm: 0  # as test-wheel-internode
+    env: *internode-env
+    timeout-minutes: 120
+    steps:
+      - *reset-wheel-workspace
+      - *internode-checkout
+      - *internode-download-wheel
+      - *internode-build-image
+      - *internode-start-node1
+      - *internode-ssh-node2
+      - *internode-start-node2
+      - *internode-install-node1
+      - *internode-install-node2
+
+      - name: MegaMoeInternodeOp (2 x 8 ranks)
+        run: |
+          # A network at a time, for the kernels the first launch leaves in the FlyDSL
+          # cache: 16 token counts up to 16384 and 12 drawn ones against a torch
+          # reference, then every case; 4000 graph replays of fixed and drawn token
+          # counts; the times. The date seeds the draws: a failure's log has the
+          # arguments that repeat it.
+          DRAW="--draw 12 --seed $(date -u +%Y%m%d)"
+          for NET in flash:fp8 v4_pro:fp8 m3:fp4 k3:bf16; do
+            for RUN in "$DRAW" "--stress 4000 $DRAW" "--bench --t 1,16,64,256,1024,4096,16384"; do
+              MEGA_MOE_TIMEOUT=1500 bash tools/run_mega_moe_internode.sh --net ${NET%:*} --shared ${NET#*:} $RUN
+              sleep 1
+            done
+          done
+
+      - name: Upload perf data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-data-mega-moe-internode
+          path: ${{ github.workspace }}/_perf/*.jsonl
+          if-no-files-found: warn
+          retention-days: 45
+
+      - *internode-cleanup-node1
+      - *internode-cleanup-node2
+
+  mega-moe:
+    name: MegaMoE test (${{ matrix.platform }}, py${{ matrix.python }})
+    needs: [build-wheel, test-wheel]
+    if: ${{ !cancelled() && needs.build-wheel.result == 'success' }}
+    # One host of the two MI355X-1N ones, so that the times compare.
+    runs-on: [self-hosted, MI355X-AINIC-PIT-G17]
+    strategy:
+      matrix:
+        include:
+          - platform: MI355X_AINIC
+            python: "3.12"
+            base_image: rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0
+            build_args: --build-arg WITH_FLYDSL=1
+    env:
+      IMAGE: rocm/mori:ci-py${{ matrix.python }}
+      MORI_SOCKET_IFNAME: lo
+      MORI_RDMA_DEVICES: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7
+      MORI_RDMA_SL: 3
+      MORI_RDMA_TC: 104
+      MORI_PERF_OUT: ${{ github.workspace }}/_perf/perf.jsonl
+      MORI_PERF_RUN_ID: ${{ github.run_id }}
+      MORI_PERF_COMMIT: ${{ github.sha }}
+      MORI_PERF_PLATFORM: ${{ matrix.platform }}
+      MORI_PERF_PYTHON: ${{ matrix.python }}
+    timeout-minutes: 150
+    steps:
+      - *reset-wheel-workspace
+      - *internode-checkout
+      - *internode-download-wheel
+      - *internode-build-image
+      - *wheel-start
+      - *wheel-install
+
+      - name: MegaMoeOp, every case (up to 8 ranks)
+        run: |
+          # From /tmp, so that the installed wheel is what runs. MORI_CI_FULL is unset:
+          # the ci_full cases run (tests/python/cco/conftest.py).
+          $CT exec -e MORI_ENABLE_SDMA=1 $CONTAINER bash -c "\
+            cd /tmp && timeout 5400 python -m pytest -v \
+              $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_small_layout.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_op.py"
+
+      - name: MegaMoeOp times
+        run: |
+          for RUN in "8 flash" "4 flash" "8 v4_pro" "4 v4_pro" "8 m3" "4 m3" "8 k3"; do
+            set -- $RUN
+            echo "=== mega_moe_bench net=$2 ranks=$1 ==="
+            $CT exec -e MORI_ENABLE_SDMA=1 $CONTAINER bash -c "\
+              cd /tmp && timeout 900 torchrun --standalone --nproc-per-node $1 \
+                $GITHUB_WORKSPACE/tests/python/cco/mega_moe_bench.py --net $2 --shared \
+                --tokens 1,16,64,256,1024,4096,16384"
+            sleep 5
+          done
+
+      - *wheel-perf-owner
+
+      - name: Upload perf data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-data-mega-moe
+          path: ${{ github.workspace }}/_perf/*.jsonl
+          if-no-files-found: warn
+          retention-days: 45
+
+      - *wheel-cleanup
+
   # ── Stage 2c: Performance report ───────────────────────────────────────────
   # Aggregates the perf JSON emitted by the intra/internode/IO benchmarks into a
   # Markdown report rendered directly in the run's job summary. Everything lives
@@ -1028,7 +1177,7 @@ jobs:
   # report can show a short per-metric trend across runs.
   perf-report:
     name: perf report
-    needs: [test-wheel, test-wheel-internode]
+    needs: [test-wheel, test-wheel-internode, mega-moe-internode, mega-moe]
     if: always()
     runs-on: ubuntu-latest
     steps:
