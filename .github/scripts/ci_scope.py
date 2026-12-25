@@ -106,7 +106,7 @@ CCO_USERS = {"cco", "epv2", "fused", "mega_moe"}
 IO_USERS = {"io", "ccl", "ras", "umbp"}
 SHMEM_USERS = {"shmem", "ep", "kiwi", "ccl", "cco", "epv2", "io"}
 OPS_USERS = {"ep", "kiwi", "epv2", "fused", "mega_moe"}
-FUSED_OPS = r"(gemm_ar|gemm_ag|gemm_a2a|ag_gemm|a2a_gemm)"
+FUSED_OPS = r"(gemm_ar|gemm_ag|gemm_a2a|ag_gemm|a2a_gemm|ulysses_a2a)"
 
 # (area, groups, pattern): first match wins; a path that matches nothing is core and
 # runs every group. Rules stay at directory level: mori.ops imports subpackages by
@@ -250,7 +250,7 @@ AREAS = [
 # EP v1, shmem, KIWI, mlx5, IO, the shared RDMA/SDMA/bootstrap/topology code, CCL,
 # ccoProxy, NIC detection, and what builds or runs them there.
 MI300X_PATHS = re.compile(
-    r"^(src|include/mori|python/mori)/ops/(?!dispatch_combine_v2/|gemm_|ag_gemm/|a2a_gemm/|sdma_allgather/|__init__\.py$)"
+    r"^(src|include/mori|python/mori)/ops/(?!dispatch_combine_v2/|gemm_|ag_gemm/|a2a_gemm/|sdma_allgather/|ulysses_a2a/|__init__\.py$)"
     r"|^tests/python/ops/(?!dispatch_combine_v2/)|^examples/ops/"
     r"|(^|/)(shmem|kiwi)(/|_|\.|$)|mlx5|(^|/|_)io(/|_|\.|$)|(^|/)ras(/|_|\.|$)"
     r"|^(src|include/mori)/application/(transport/(rdma|sdma)|bootstrap|topology|context|memory)/"
