@@ -6,7 +6,7 @@ activation, GEMM2, combine) in one kernel launch over mori cco, on MI355X
 tokens and their top-k routing and returns the weighted sum of the experts'
 outputs in bf16.
 
-How to build, call and integrate the operator is in
+How to install, call and integrate the operator is in
 [docs/fused-mega-moe.md](https://github.com/ROCm/mori/blob/main/docs/fused-mega-moe.md).
 This page is about the operator itself: how it works, how a layout is tuned,
 benchmark and performance.
