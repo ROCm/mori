@@ -709,6 +709,18 @@ jobs:
               $GITHUB_WORKSPACE/tests/python/cco/test_a2a_gemm.py \
               $GITHUB_WORKSPACE/tests/python/cco/test_a2a_gemm_op.py"
 
+      - name: Run the SGLang MiniMax-H3 plugin on GEMM+A2A and A2A+GEMM (8 ranks)
+        run: |
+          # From /tmp for the same packaging reason as above. This image has no
+          # SGLang: the plugin's own logic and the wheel's entry point run on the
+          # CPU, its fused attention on 8 ranks through the plugin's dispatch
+          # against a torch reference of SGLang's Ulysses attention, and the
+          # checks against SGLang's own code skip.
+          $CT exec -e MORI_ENABLE_SDMA=1 -e MORI_SOCKET_IFNAME=lo $CONTAINER bash -c "\
+            cd /tmp && \
+            timeout 900 python -m pytest -v -rs \
+              $GITHUB_WORKSPACE/tests/python/integrations/test_sglang_minimax_h3.py"
+
       - name: Run CCO GEMM+AR benchmark (8 ranks, accuracy-gated)
         run: |
           # Accuracy is a gate (validated + rel_l2); absolute timings are only
