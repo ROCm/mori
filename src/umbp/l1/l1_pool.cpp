@@ -181,10 +181,7 @@ class HipMemoryApi final : public MemoryApi {
   }
 
   // Every fragment on the destination device's own stream, waited for once.
-  // The copy engine, not a kernel: the engine that owns both pools is running
-  // its model on these GPUs, and a gather kernel there takes compute units
-  // from it (measured: the engine's decode slowed more than the copies sped
-  // up).
+  // Raw SDMA batching is opt-in; ordinary HIP D2D remains the fallback.
   bool CopyBatch(int dst_device, const std::vector<Fragment>& fragments,
                  std::string* error) override {
     const CopyOutcome result = CopyBatchTracked(dst_device, fragments);
@@ -207,10 +204,9 @@ class HipMemoryApi final : public MemoryApi {
       // First-time peer enable can remap allocations. Finish it under the
       // exclusive runtime lock before taking any copy/device lock.
       for (const auto& [src_device, batch] : groups) {
-        size_t bytes = 0;
-        for (const auto& f : batch) bytes += f.bytes;
-        if (src_device >= 0 && src_device != dst_device &&
-            mori::umbp::HsaShapeEligible(batch.size(), bytes) &&
+        // The alternative here is one HIP call per fragment, not the gather
+        // kernel whose crossover defines HsaShapeEligible for HbmCopyEngine.
+        if (src_device >= 0 && src_device != dst_device && batch.size() >= 2 &&
             PeerAccess(src_device, dst_device) && PeerAccess(dst_device, src_device))
           eligible.insert(src_device);
       }
@@ -229,27 +225,41 @@ class HipMemoryApi final : public MemoryApi {
     std::vector<Fragment> fallback;
     const auto started = std::chrono::steady_clock::now();
     size_t hsa_fragments = 0, hsa_batches = 0;
-    if (hsa) {
+    // A preceding copy on this device may have timed out while we waited for
+    // its lock. Do not submit another batch to the latched HSA path.
+    if (hsa && mori::umbp::HsaBatchCopyAvailable()) {
+      std::vector<mori::umbp::HsaCopyBatch> batches;
+      for (const auto& [src_device, batch] : groups) {
+        if (!eligible.count(src_device)) continue;
+        mori::umbp::HsaCopyBatch plan;
+        plan.src_device = src_device;
+        plan.dst_device = dst_device;
+        plan.fragments = batch.data();
+        plan.count = batch.size();
+        batches.push_back(plan);
+      }
+      // Post every source before waiting, so independent source engines can
+      // work concurrently. The helper accounts for all submitted operations.
+      if (!batches.empty()) mori::umbp::HsaBatchCopyMany(batches.data(), batches.size());
+      size_t next_batch = 0;
       for (const auto& [src_device, batch] : groups) {
         bool taken = false;
         if (eligible.count(src_device)) {
-          std::string error;
-          const auto status =
-              mori::umbp::HsaBatchCopy(src_device, dst_device, batch.data(), batch.size(), &error);
-          if (status == mori::umbp::HsaCopyStatus::kFailed) {
+          const auto& plan = batches[next_batch++];
+          if (plan.status == mori::umbp::HsaCopyStatus::kFailed) {
             // PoolManager retains source pins/destination writers and quarantines
             // the pool when drained=false. Never turn this into a HIP fallback.
-            return {false, false, "L1 HSA completion unknown: " + error};
+            return {false, false, "L1 HSA completion unknown: " + plan.error};
           }
-          taken = status == mori::umbp::HsaCopyStatus::kDone;
+          taken = plan.status == mori::umbp::HsaCopyStatus::kDone;
           if (taken) {
             hsa_fragments += batch.size();
             ++hsa_batches;
           } else {
             std::lock_guard<std::mutex> lock(warnings_mutex_);
             if (warned_pairs_.insert({src_device, dst_device}).second)
-              MORI_UMBP_WARN("[L1HsaBatch] {} -> {} not taken: {}; using NoCU", src_device,
-                             dst_device, error);
+              MORI_UMBP_WARN("[L1HsaBatch] {} -> {} not taken: {}; using HIP D2D", src_device,
+                             dst_device, plan.error);
           }
         }
         if (!taken) {
@@ -273,11 +283,11 @@ class HipMemoryApi final : public MemoryApi {
     };
     for (const Fragment& f : fallback) {
       const hipError_t err = hipMemcpyAsync(f.dst, f.src, static_cast<size_t>(f.bytes),
-                                            hipMemcpyDeviceToDeviceNoCU, stream);
+                                            hipMemcpyDeviceToDevice, stream);
       if (err != hipSuccess) {
         const hipError_t drain = hipStreamSynchronize(stream);
-        if (drain == hipSuccess) return {false, true, HipError("hipMemcpyAsync NoCU", err)};
-        return failed_hip(HipError("hipMemcpyAsync NoCU", err));
+        if (drain == hipSuccess) return {false, true, HipError("hipMemcpyAsync D2D", err)};
+        return failed_hip(HipError("hipMemcpyAsync D2D", err));
       }
     }
     if (!fallback.empty()) {
@@ -291,7 +301,7 @@ class HipMemoryApi final : public MemoryApi {
                               .count();
       MORI_UMBP_INFO(
           "[L1HsaBatch] dst={} fragments={} hsa_fragments={} source_batches={} "
-          "nocu_fragments={} micros={}",
+          "hip_fragments={} micros={}",
           dst_device, fragments.size(), hsa_fragments, hsa_batches, fallback.size(), micros);
     }
     return {true, true, {}};
@@ -3688,6 +3698,11 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   if (copying) lock.lock();
   if (completion_unknown) {
     pool->quarantined = true;
+    // Every source pin below is retained too. Make its owner's Clear/Detach
+    // fail promptly instead of waiting forever for the retained busy guard.
+    for (const CopyStep& step : steps) {
+      if (step.src != nullptr) step.src->quarantined = true;
+    }
     result.completion_unknown = true;
     result.status = Status::Error("copy completion unknown: " + copy_error);
     result.slots.clear();

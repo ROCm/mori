@@ -35,7 +35,7 @@
 
 namespace {
 std::atomic<size_t> nocu_calls{0};
-std::atomic<size_t> other_copy_calls{0};
+std::atomic<size_t> hip_d2d_calls{0};
 }  // namespace
 
 extern "C" {
@@ -45,8 +45,8 @@ hipError_t __wrap_hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMe
                                  hipStream_t stream) {
   if (kind == hipMemcpyDeviceToDeviceNoCU) {
     ++nocu_calls;
-  } else {
-    ++other_copy_calls;
+  } else if (kind == hipMemcpyDeviceToDevice) {
+    ++hip_d2d_calls;
   }
   return __real_hipMemcpyAsync(dst, src, bytes, kind, stream);
 }
@@ -125,15 +125,15 @@ class L1HsaCopyTest : public ::testing::Test {
     }
     const auto before = HsaBatchCopyCount();
     nocu_calls.store(0);
-    other_copy_calls.store(0);
+    hip_d2d_calls.store(0);
     const CopyOutcome result = api->CopyBatchTracked(dst_device, fragments);
     // A failed assertion must not free memory that an unknown copy still owns.
     if (!result.drained) src.ptr = dst.ptr = nullptr;
     ASSERT_TRUE(result.drained) << result.error;
     ASSERT_TRUE(result.ok) << result.error;
     EXPECT_EQ(HsaBatchCopyCount() - before, batch ? 1u : 0u);
-    EXPECT_EQ(nocu_calls.load(), batch ? 0u : count);
-    EXPECT_EQ(other_copy_calls.load(), 0u);
+    EXPECT_EQ(nocu_calls.load(), 0u);
+    EXPECT_EQ(hip_d2d_calls.load(), batch ? 0u : count);
     ASSERT_EQ(hipSetDevice(dst_device), hipSuccess);
     ASSERT_EQ(hipMemcpy(actual.data(), dst.ptr, span, hipMemcpyDeviceToHost), hipSuccess);
     EXPECT_EQ(actual, expected);
@@ -150,16 +150,19 @@ TEST_F(L1HsaCopyTest, PermutedSlotsAcrossMultipleOpsWithHbmBatchingDisabled) {
   CheckCopy(0, 1, 2, 8448, true);
 }
 
-TEST_F(L1HsaCopyTest, DisabledL1BatchingUsesNoCu) {
+TEST_F(L1HsaCopyTest, DisabledL1BatchingUsesOrdinaryHipD2D) {
   ::setenv("UMBP_L1_HSA_BATCH", "0", 1);
   CheckCopy(0, 1, 2051, 8448, false);
 }
 
-TEST_F(L1HsaCopyTest, SingleFragmentUsesNoCu) { CheckCopy(0, 1, 1, 32768, false); }
+TEST_F(L1HsaCopyTest, SingleFragmentUsesOrdinaryHipD2D) { CheckCopy(0, 1, 1, 32768, false); }
 
-TEST_F(L1HsaCopyTest, SmallFragmentsUseNoCu) { CheckCopy(0, 1, 2051, 4096, false); }
+TEST_F(L1HsaCopyTest, SmallFragmentsUseHsa) {
+  CheckCopy(0, 1, 2051, 4096, true);
+  CheckCopy(0, 1, 2051, 512, true);
+}
 
-TEST_F(L1HsaCopyTest, SameDeviceUsesNoCu) { CheckCopy(0, 0, 2051, 8448, false); }
+TEST_F(L1HsaCopyTest, SameDeviceUsesOrdinaryHipD2D) { CheckCopy(0, 0, 2051, 8448, false); }
 
 TEST_F(L1HsaCopyTest, DifferentSourcesAreBatchedSeparately) {
   int devices = 0;
@@ -194,14 +197,14 @@ TEST_F(L1HsaCopyTest, DifferentSourcesAreBatchedSeparately) {
   }
   const auto before = HsaBatchCopyCount();
   nocu_calls.store(0);
-  other_copy_calls.store(0);
+  hip_d2d_calls.store(0);
   const CopyOutcome result = api->CopyBatchTracked(2, fragments);
   if (!result.drained) src0.ptr = src1.ptr = dst.ptr = nullptr;
   ASSERT_TRUE(result.drained) << result.error;
   ASSERT_TRUE(result.ok) << result.error;
   EXPECT_EQ(HsaBatchCopyCount() - before, 2u);
   EXPECT_EQ(nocu_calls.load(), 0u);
-  EXPECT_EQ(other_copy_calls.load(), 0u);
+  EXPECT_EQ(hip_d2d_calls.load(), 0u);
   std::vector<unsigned char> actual(2 * span), expected(2 * span);
   for (size_t i = 0; i < 2 * span; ++i) expected[i] = 17 + (i / bytes) % 2;
   ASSERT_EQ(hipMemcpy(actual.data(), dst.ptr, 2 * span, hipMemcpyDeviceToHost), hipSuccess);

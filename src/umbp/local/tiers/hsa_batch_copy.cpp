@@ -282,6 +282,15 @@ bool HsaBatchCopyEnabled() { return HsaBatchCopyRequested() && HsaBatchCopyAvail
 
 bool HsaBatchCopyAvailable() {
   static const bool enabled = [] {
+    // ROCm 10 has no shader fallback when the recommended SDMA engine is
+    // disabled. Keep ordinary HIP D2D rather than claiming an SDMA copy landed.
+    for (const char* name : {"HSA_ENABLE_SDMA", "HSA_ENABLE_SDMA_RECOMMENDED_ENG"}) {
+      const char* value = std::getenv(name);
+      if (value != nullptr && std::strcmp(value, "0") == 0) {
+        MORI_UMBP_WARN("[HsaBatchCopy] {}=0; keeping HIP copies", name);
+        return false;
+      }
+    }
     // gfx9 needs ROCr's back-to-back mode (HSA_SDMA_LINEAR_B2B=1).  On gfx1250 the mode that
     // fans the fragments out over the engines, HSA_SDMA_LINEAR_B2B=0, is about twice as fast
     // for fragments of 2 to 8 KiB, and back-to-back still works, only slower.
@@ -347,7 +356,7 @@ void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count) {
   const size_t per_op = HsaBatchCopyEntriesPerOp();
   // Keep descriptors alive when completion is unknown, including at thread exit.
   struct PendingOps {
-    std::unique_ptr<std::vector<Op>> storage = std::make_unique<std::vector<Op>>();
+    std::unique_ptr<std::vector<Op> > storage = std::make_unique<std::vector<Op> >();
     bool may_be_in_flight = false;
     ~PendingOps() {
       if (may_be_in_flight) (void)storage.release();
@@ -356,7 +365,7 @@ void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count) {
   thread_local PendingOps pending;
   if (pending.may_be_in_flight) {
     (void)pending.storage.release();
-    pending.storage = std::make_unique<std::vector<Op>>();
+    pending.storage = std::make_unique<std::vector<Op> >();
     pending.may_be_in_flight = false;
   }
   auto& op_buffers = *pending.storage;

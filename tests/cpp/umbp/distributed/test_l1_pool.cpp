@@ -1013,10 +1013,18 @@ TEST_F(L1PartsTest, UnknownCompletionOfOnePartRetainsAllPartsAndSourcePins) {
                 api->fail_drain_device = Device(1, 1);
                 const auto failed = manager->Fetch("r1", {"k"});
                 const auto available = manager->Allocate("r0", kSlots, 0);
-                const bool retained =
-                    !failed.status.ok && failed.completion_unknown && failed.slots.empty() &&
-                    failed.copied_bytes == 0 && available.slots.size() == kSlots - 1 &&
-                    !manager->Detach("r1").ok && !manager->Allocate("r1", 1).status.ok;
+                const int frees = api->frees;
+                auto clear = std::async(std::launch::async, [&] { return manager->Clear("r0"); });
+                if (clear.wait_for(std::chrono::seconds(1)) != std::future_status::ready) _exit(1);
+                const bool clear_failed = !clear.get().ok;
+                auto detach = std::async(std::launch::async, [&] { return manager->Detach("r0"); });
+                if (detach.wait_for(std::chrono::seconds(1)) != std::future_status::ready) _exit(1);
+                const bool detach_failed = !detach.get().ok;
+                const bool retained = !failed.status.ok && failed.completion_unknown &&
+                                      failed.slots.empty() && failed.copied_bytes == 0 &&
+                                      !available.status.ok && !manager->Detach("r1").ok &&
+                                      !manager->Allocate("r1", 1).status.ok && clear_failed &&
+                                      detach_failed && api->frees == frees;
                 _exit(retained ? 0 : 1);
               }()),
               ::testing::ExitedWithCode(0), "");

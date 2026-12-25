@@ -352,7 +352,7 @@ target_link_options(test_l1_hip_copy_cpu PRIVATE
 add_test(NAME test_l1_hip_copy_cpu COMMAND test_l1_hip_copy_cpu)
 
 
-# The direct L1 path: fragmented SDMA batches and the NoCU fallbacks. Its own
+# The direct L1 path: fragmented SDMA batches and ordinary HIP fallbacks. Its own
 # main sets ROCr's B2B mode before HIP initialization.
 add_executable(test_l1_hsa_copy test_l1_hsa_copy.cpp)
 target_link_libraries(test_l1_hsa_copy PRIVATE umbp_l1 hip::host GTest::gtest)
