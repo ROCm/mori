@@ -266,6 +266,42 @@ TEST(PeerSsdEviction, TouchRefreshesLruAsAReadDoes) {
   EXPECT_EQ(h.mgr->EvictionCandidates(100).size(), 3u) << "a touch stored the unknown key";
 }
 
+TEST(PeerSsdEviction, ReuseBonusTracksSuccessfulBatchReadsUntilEvictionOrClear) {
+  auto backend = std::make_unique<FakeBackend>(1024);
+  auto* tier = backend.get();
+  PeerSsdManager mgr(std::move(backend), /*single_flight=*/true, {}, /*reuse_bonus_pct=*/500);
+  auto victims = [&] {
+    std::vector<std::string> keys;
+    for (const auto& offer : mgr.EvictionCandidates(10)) keys.push_back(offer.key);
+    return keys;
+  };
+  ASSERT_TRUE(Put(mgr, "A", "aaaa"));
+  ASSERT_TRUE(Put(mgr, "B", "bbbb"));
+  ASSERT_TRUE(tier->Evict("B"));  // Fail B's device read after the manager resolves it.
+  char a[4], b[4];
+  const auto batch = mgr.PrepareReadBatch({"A", "B"}, {a, b}, {sizeof(a), sizeof(b)});
+  ASSERT_EQ(batch.size(), 2u);
+  ASSERT_EQ(batch[0].status, SsdReadStatus::kOk);
+  ASSERT_EQ(batch[1].status, SsdReadStatus::kError);
+  ASSERT_TRUE(Put(mgr, "C", "cccc"));
+  EXPECT_EQ(victims(), (std::vector<std::string>{"B", "C", "A"}));
+
+  ASSERT_TRUE(mgr.PinForMigration("A"));
+  EXPECT_EQ(victims(), (std::vector<std::string>{"B", "C"}));
+  EXPECT_FALSE(mgr.Evict("A"));
+  mgr.UnpinForMigration("A");
+  ASSERT_TRUE(mgr.Evict("A"));
+  ASSERT_TRUE(Put(mgr, "A", "aaaa"));
+  ASSERT_EQ(mgr.Touch({"C"}), 1u);
+  EXPECT_EQ(victims(), (std::vector<std::string>{"B", "A", "C"}));
+
+  ASSERT_EQ(mgr.PrepareRead("A", a, sizeof(a)).status, SsdReadStatus::kOk);
+  mgr.ClearLocal();
+  ASSERT_TRUE(Put(mgr, "A", "aaaa"));
+  ASSERT_TRUE(Put(mgr, "B", "bbbb"));
+  EXPECT_EQ(victims(), (std::vector<std::string>{"A", "B"}));
+}
+
 TEST(PeerSsdEviction, TouchReachesATierThatOrdersItsOwnEviction) {
   auto backend = std::make_unique<OrderingBackend>(/*capacity=*/1'000'000);
   OrderingBackend* tier = backend.get();
