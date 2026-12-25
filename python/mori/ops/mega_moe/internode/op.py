@@ -536,6 +536,7 @@ class MegaMoeInternodeOp:
         construction, as [returned data, exchanged data] of D and of O / P: ``late_*`` came after their word and were
         waited for, ``lost_*`` never came (:meth:`check`). Waits for the device."""
         self._check_open()
+        torch.cuda.synchronize(self.device)  # (replays on other streams count too)
         out = dict(calls=dict(self._calls), node_m_max=self.node_m_max)
         for name, rail in (("d", self._decode.rail), ("op", self._prefill)):
             v = rail.late.tolist() if rail is not None else [0, 0]
@@ -545,10 +546,11 @@ class MegaMoeInternodeOp:
         return out
 
     def check(self) -> None:
-        """Raise if a call so far read data that never landed: the reader gives up after some 0.1 s and goes on with the
-        sentinel (NaN rows and weights, no expert for an id), so that call's output is wrong; build the op anew. Rows
-        sent with inf or nan read as the sentinel too, wait as long and count. Waits for the device; a serving loop
-        calls it now and then."""
+        """Raise if a call so far read data that never landed behind its word: the reader gives up after some 0.1 s and
+        goes on with the sentinel (NaN rows and weights, no expert for an id), so that call's output is wrong; build the
+        op anew. Rows sent with inf or nan read as the sentinel too, wait as long and count. A word that never comes (a
+        broken QP) is not counted: its reader waits for ever, and so does this. Waits for the device; a serving loop calls
+        it now and then."""
         st = self.stats(reset=False)
         lost = st["lost_d"], st["lost_op"]
         if any(map(any, lost)):

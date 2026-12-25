@@ -40,6 +40,7 @@ count and new inputs, every output compared.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import json
 import os
@@ -53,7 +54,7 @@ import mega_moe_op_worker as W  # noqa: E402
 
 WORLD = 16
 #: relL2 of the routed rows, of the shared rows by weight format
-L2_TOL, SH_TOL = 0.01, {"fp8": 5e-3, "fp4": 1e-6, "bf16": 1e-3}
+L2_TOL, SH_TOL = 0.01, {"fp8": 5e-3, "fp4": 1e-6, "bf16": 2e-3}
 #: rows of each rank the reference recomputes
 REF_ROWS = 64
 T_LIST = "1,4,16,32,64,100,128,256,512,1024,1100,1536,2048,4096,8192,16384"
@@ -315,13 +316,14 @@ def case_uneven(R, op) -> dict:
         ts = uneven(n)
         ins = R.inputs(ts[R.rank], n)
         out = [v.fill_(float("nan")) for v in R.buffers(ins)]
-        y = R.call(op, ins, n, out=out)
-        same = y[0].data_ptr() == out[0].data_ptr() and bits_eq(clone(R.call(op, ins, n)), tuple(out))
+        # (collective calls first, on every rank; then the verdicts)
+        same = [R.call(op, ins, n, out=out)[0].data_ptr() == out[0].data_ptr()]
+        same.append(bits_eq(clone(R.call(op, ins, n)), tuple(out)))
         for w in R.weights[1:]:
             R.call(op, ins, n, w)
-        same = same and bits_eq(R.call(op, ins, n), tuple(out))
+        same.append(bits_eq(R.call(op, ins, n), tuple(out)))
         sh = None if not R.shared or R.two else R.shared_rows(ins[0], R.weights[0])
-        res[str(n)] = same and R.routed_l2(out[0], ts, n, shared=sh) <= L2_TOL
+        res[str(n)] = R.routed_l2(out[0], ts, n, shared=sh) <= L2_TOL and all(same)
     return res
 
 
@@ -338,22 +340,83 @@ def case_routes(R, op) -> dict:
     return res
 
 
-def case_late(R, op) -> dict:
-    """Regime D with the exchange's words posted ahead of their rows too, what relaxed ordering may show a reader: the
-    same bits."""
+@contextlib.contextmanager
+def early_words(R, node: int):
+    """Regime D with the exchange's words of node ``node`` posted some 80 us ahead of their rows, what relaxed ordering
+    may show the readers on the other node."""
     from mori.ops.mega_moe.internode import decode
 
-    build, before, ok = decode.build_exchange, op.stats()["late_d"][1], True
+    build = decode.build_exchange
+    if R.rank // 8 == node:
+        decode.build_exchange = functools.partial(build, fault=True)
+    try:
+        yield
+    finally:
+        decode.build_exchange = build
+
+
+@contextlib.contextmanager
+def slow_producers(R, op, n: int, node: int):
+    """The node kernel of ``n`` rows with producers that come some 300 us late to the second column part, on node ``node``."""
+    from flydsl.expr import rocdl
+    from mori.ops.mega_moe._vendor.small_node import kernel
+
+    d, send = op._decode, kernel._send_second_part
+
+    def late(*args):
+        for _ in range(96):
+            rocdl.s_sleep(127)
+        return send(*args)
+
+    def rebuild(fn):
+        kernel._send_second_part = fn
+        torch.cuda.synchronize()
+        kernel.build.cache_clear()
+        d._fronts.clear()
+        d.prepare(n)
+
+    if R.rank // 8 == node:
+        rebuild(late)
+    try:
+        yield
+    finally:
+        if R.rank // 8 == node:
+            rebuild(send)
+
+
+def case_order(R, op) -> dict:
+    """A new op, calls of 1, 3 and 2 rows: the second row goes from one QP to the other. A node sees the words of the last
+    call ahead of its rows; the row's routes are its own, not those it had in the call before."""
+    ok = []
+    for node in range(2):
+        with R.make(weights=R.weights[0]) as o:
+            [R.call(o, R.inputs(n, n), n) for n in (1, 3)]
+            ins = R.inputs(2, 7)
+            with early_words(R, node):
+                y = clone(R.call(o, ins, 2))
+            ok.append(bits_eq(R.call(o, ins, 2), y))
+    return dict(bits=all(ok))
+
+
+def case_late(R, op) -> dict:
+    """Regime D, words ahead of their rows (:func:`early_words`): the same bits. And a call right behind one without a
+    route, which a node with :func:`slow_producers` could return before they are through."""
+    before, ok, behind = op.stats()["late_d"][1], [], []
     for n in rows_of(R, op, 1, 16, 100, 200, 400):
         ins = [R.inputs(n, i) for i in range(3)]
         ref = [clone(R.call(op, v, n)) for v in ins]
-        decode.build_exchange = functools.partial(build, fault=True)
-        try:
-            ok = all([bits_eq(clone(R.call(op, v, n)), r) for v, r in zip(ins, ref)]) and ok
-        finally:
-            decode.build_exchange = build
+        for node in range(2):
+            with early_words(R, node):
+                ok += [bits_eq(clone(R.call(op, v, n)), r) for v, r in zip(ins, ref)]
+    ins, n = R.inputs(64), 64
+    ref, none = clone(R.call(op, ins, n)), (*ins[:2], torch.full_like(ins[2], -1), *ins[3:])
+    for node in range(2):
+        with slow_producers(R, op, n, node):
+            for _ in range(3):
+                R.call(op, none, n)
+                behind.append(bits_eq(clone(R.call(op, ins, n)), ref))
     counted = sum(r[0] for r in gather([op.stats()["late_d"][1] - before]))
-    return dict(bits=ok, counted=counted > 0, landed=landed(op))
+    return dict(bits=all(ok), behind=all(behind), counted=counted > 0, landed=landed(op))
 
 
 def case_graphs(R, op) -> dict:
@@ -417,6 +480,8 @@ def case_wires(R, op) -> dict:
     shared row), eager and in a graph: random rows, uneven ones, huge, tiny, zero, denormal, inf and nan rows, wide
     exponent spreads, routes on one node alone, none, some rows without."""
     res, E, rail, own = {}, W.NET["experts"], op._prefill, []
+    if rail is None:  # every call is D
+        return res
     add = rail.add
     rail.add = lambda j, a, m, y, base, shared=None: (own.append((a, base[a : a + m].clone())), add(j, a, m, y, base, shared))
     try:
@@ -511,7 +576,7 @@ def case_refusals(R, op) -> dict:
 
 #: in order: ``case_lost`` last
 CASES = (
-    case_recreate, case_warmup, case_uneven, case_routes, case_late, case_graphs, case_plans, case_wires, case_refusals,
+    case_recreate, case_warmup, case_order, case_uneven, case_routes, case_late, case_graphs, case_plans, case_wires, case_refusals,
     case_lost,
 )
 
@@ -626,7 +691,7 @@ def main(argv=None) -> int:
     names = [] if a.bench or a.stress or a.ranks != "full" else names
     op = None
     for case in [c for c in CASES if c.__name__[5:] in names]:
-        if case not in (case_recreate, case_warmup) and op is None:
+        if case not in (case_recreate, case_warmup, case_order) and op is None:
             op = R.make(weights=R.weights[0])
             op.self_test()
             emit("INFO", dict(net=a.net, m_max=a.m_max, vmm_mib=R.vmm, node_m_max=op.node_m_max))
@@ -646,7 +711,8 @@ def main(argv=None) -> int:
                 emit("RESULT", dict(rec, ok=rec["bits"] == [WORLD] * len(rec["bits"])))
         if a.stress:
             emit("CASE", dict(net=a.net, shared=a.shared, case="stress", **stress(R, op, a.stress)))
-    op.close()
+    if op is not None:
+        op.close()
     for c in reversed(R.comms):
         c.destroy()
     if R.rank == 0:

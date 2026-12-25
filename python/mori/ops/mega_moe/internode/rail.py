@@ -159,9 +159,12 @@ def dequant(w0, w1, e):
     return [fx.Int32(v[i]) for i in range_constexpr(4)]
 
 
+ID_BITS = 10  # of an id on a node (or -1) in the decode exchange, its tag above them
+
+
 def id_tag(gen):
-    """The high half of an id the decode exchange carries: bits of its generation, never those of an id or of -1."""
-    return fx.Int32(0x4000) | (fx.Int32(gen) & fx.Int32(0x3FFF))
+    """What an id of the decode exchange carries above its ``ID_BITS``: bits of its generation, never those of -1 or 0."""
+    return fx.Int32(1 << 20) | (fx.Int32(gen) & fx.Int32((1 << 20) - 1))
 
 
 def node_id(g, lo, ne):

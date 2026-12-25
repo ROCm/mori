@@ -28,8 +28,9 @@ weights, posted to the rail peer; 2. the node kernel (``_vendor/small_node``) ov
 peer's, read from the wire as they land; its combine posts the relayed rows' bf16 sums back; 3. the return leg
 (:func:`build_return`): waits for the peer's sums of this rank's rows and adds them to the own node's.
 
-A QP carries ``ceil(n / QPS)`` rows. An exchanged id carries bits of the exchange's generation in its high half, so a
-reader knows this call's (:func:`id_tag`). No host work a call once its row count is prepared (:meth:`Decode.prepare`).
+A QP carries ``ceil(n / QPS)`` rows. An exchanged id carries bits of the exchange's generation, the count of the calls on
+either QP, so a reader knows this call's (:func:`id_tag`). No host work a call once its row count is prepared
+(:meth:`Decode.prepare`).
 """
 
 import functools
@@ -52,7 +53,7 @@ from .._vendor.small_node.config import CHUNKS, CUT, QPS, WORLD
 from .._vendor.tensor_shim import launcher, start
 from . import shared as _shared
 from .rail import (
-    BLOCK, DRAIN_LAG, PART, SYS_CM, UNIT, WAVE, WT, Rail, at, bf16_add, ccqe_tag, drain, f32_of, gda_of, id_tag,
+    BLOCK, DRAIN_LAG, ID_BITS, PART, SYS_CM, UNIT, WAVE, WT, Rail, at, bf16_add, ccqe_tag, drain, f32_of, gda_of, id_tag,
     landed_bf16, load4, node_id, post, post_desc, put_bytes, quant, rail_layout, rail_vmm_bytes, rows_of, store4,
 )  # fmt: skip
 
@@ -107,7 +108,7 @@ def _entries(src, dst, e0, e1, unroll, tid, limit, fill, value):
 @flyc.jit
 def _post_part(dev_comm, fdesc, ctx, lane, posts, gp, rp, cnt, others, fault):
     """A wave posts its QP's part once the ``others`` workgroups have written their rows: ``posts`` = (regions, rows,
-    first row, word) with one generation. ``fault`` (tests): every word some 20 us ahead of its rows too."""
+    first row, word) with one generation. ``fault`` (tests): every word some 80 us ahead of its rows too."""
     gda = gda_of(dev_comm)
     if const_expr(others > 0):
         if lane == fx.Int32(0):
@@ -118,7 +119,7 @@ def _post_part(dev_comm, fdesc, ctx, lane, posts, gp, rp, cnt, others, fault):
     for regs, n, r0, word in posts:
         if const_expr(fault):
             post(gda, fdesc, ctx, lane, regs, n, r0, word, g, nd=fx.Int32(0))
-            for _ in range(fx.Int32(0), fx.Int32(8), fx.Int32(1)):
+            for _ in range(fx.Int32(0), fx.Int32(32), fx.Int32(1)):
                 rocdl.s_sleep(100)
         req = post(gda, fdesc, ctx, lane, regs, n, r0, word, g)
     if lane == fx.Int32(0):
@@ -208,8 +209,9 @@ def build_exchange(H: int, K: int, rows: int, chunks: int = 1, cut: bool = False
             if m > z:
                 e0, limit = r0 * fx.Int32(K), t * fx.Int32(K)
                 e1 = e0 + m * fx.Int32(K)
-                tag = id_tag(comm_ops.load_i64_global_agent(at(gens, q, 8)) + fx.Int64(1)) << fx.Int32(16)
-                _entries(ids, ids_w, e0, e1, ui, tid, limit, -1, lambda v: (node_id(v, lo, ne) & fx.Int32(0xFFFF)) | tag)
+                tag = id_tag(comm_ops.load_i64_global_agent(at(gens, q, 8)) + fx.Int64(1)) << fx.Int32(ID_BITS)
+                low = fx.Int32((1 << ID_BITS) - 1)
+                _entries(ids, ids_w, e0, e1, ui, tid, limit, -1, lambda v: (node_id(v, lo, ne) & low) | tag)
                 _entries(wts, wts_w, e0, e1, ui, tid, limit, 0, lambda v: v)
                 rocdl.s_waitcnt(vmcnt=0)
                 fx.barrier()
@@ -217,6 +219,10 @@ def build_exchange(H: int, K: int, rows: int, chunks: int = 1, cut: bool = False
                     regs = [(ids_w - wl, d_ids, fx.Int64(4 * K)), (wts_w - wl, d_wts, fx.Int64(4 * K))]
                     _post_part(dev_comm, fdesc, q + fx.Int32(QPS), lane, [(regs, m, r0, at(words, q, 8))], at(gens, q, 8),
                                at(reqs, q, 8), cnt, 0, fault)
+            else:
+                if tid == z:  # no rows: count the call all the same, so a call's ids have one tag, no other call's
+                    gp = at(gens, q, 8)
+                    comm_ops.store_i64_global(gp, comm_ops.load_i64_global_agent(gp) + fx.Int64(1))
 
     parts = f"_c{chunks}" + ("_ct" if cut else "") + ("_flt" if fault else "") + (sh.tag() if sh else "")
     launch = launcher(exchange, f"mmi_exchange_h{H}_k{K}_r{rows}{parts}{ccqe_tag()}", attrs=roles.attrs if sh else None)

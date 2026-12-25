@@ -52,7 +52,17 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ...internode import rail
-from ...internode.rail import LAND_SPIN, PART, WT, at, count_late, flag, id_tag, rows_of
+from ...internode.rail import (
+    ID_BITS,
+    LAND_SPIN,
+    PART,
+    WT,
+    at,
+    count_late,
+    flag,
+    id_tag,
+    rows_of,
+)
 from .. import comm_ops
 from ..buffer_ops import buffer_store, create_buffer_resource_from_addr
 from ..kernels_common import ceildiv
@@ -253,10 +263,10 @@ def _own_row(tok, given):
 
 
 def _node_expert(v, relayed, lo):
-    """The node's expert of an id: a relayed one is it, with a tag in the high half, an own one counts from ``lo``. Out of
-    range: none."""
-    v = fx.Int32(v)
-    return relayed.select((v << fx.Int32(16)) >> fx.Int32(16), v - lo)
+    """The node's expert of an id: a relayed one is it, with a tag above its ``ID_BITS``, an own one counts from ``lo``.
+    Out of range: none."""
+    v, up = fx.Int32(v), fx.Int32(32 - ID_BITS)
+    return relayed.select((v << up) >> up, v - lo)
 
 
 def _wire_row(rl, tok, rows, dim, cut, part=0):
@@ -433,7 +443,7 @@ def _load_token(s, inp, slot, offset=0):
 
     def load_id():
         v = fx.Int32(load_at(ids, route, fx.Int32, 1, CM))
-        return v, relayed & mine & ((v >> fx.Int32(16)) != tag)
+        return v, relayed & mine & (v.shrui(fx.Int32(ID_BITS)) != tag)
 
     expert = _node_expert(_landed(rl, load_id), relayed, inp["lo"])
     valid = mine & (relayed | (tok == own)) & (expert >= fx.Int32(0)) & (expert < fx.Int32(WORLD * s["experts"]))
@@ -710,7 +720,7 @@ def build(*, hidden: int, inter: int, experts: int, topk: int, cap: int, act: st
     s = dict(hidden=hidden, experts=experts, topk=topk, cap=cap, cut=cut, relayed_first=relayed_first)
     RF, grid, slots = relayed_first, CUS * per_cu, WORLD * cap
     N1, N2 = 2 * inter // TILE_N, hidden // G2_COLS  # units an m-tile
-    assert experts <= 64 and per_cu in (1, 2) and hidden % GROUP == 0
+    assert experts <= 64 and WORLD * experts <= 1 << (ID_BITS - 1) and per_cu in (1, 2) and hidden % GROUP == 0
     assert not RF or (runs and cap >= 1024) and not (pair or cut or front or early)
     assert not early or per_cu == 2
     assert not cut or (cap <= PRODUCERS * NUM_WAVES and hidden % 1024 == 0)
@@ -1225,6 +1235,11 @@ def build(*, hidden: int, inter: int, experts: int, topk: int, cap: int, act: st
                     gemm2(all2[0] + i, *all2)
             if const_expr(RF):
                 more = more & ~reducer
+        if const_expr(cut):
+            # No unit of this rank waited for the second column part: the return may go once no producer reads or resets
+            # it.
+            if (tiles == z) & (cta == z) & (tid < fx.Int32(64)):
+                sources(half, epoch)
         for none, group0 in ((tiles == z, 0), (tiles == n1, 16))[: 1 + RF]:  # a rank without m-tiles (of P2)
             if none & (cta == z) & (tid == z):
                 for g in range_constexpr(hidden // GROUP):

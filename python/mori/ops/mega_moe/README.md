@@ -198,10 +198,13 @@ of it (PCIe relaxed ordering), so every landed plane checks itself: exchanged
 ids carry bits of the exchange's generation, rows, scales and weights start as
 all ones (no finite value has them) and are read again while they still do, and
 each reader puts the fill back. `op.stats()` counts the reads that waited
-(`late_d`, `late_op`). A reader gives up after 65536 polls (some 0.1 s) and goes on
-with the fill, so data the rail lost cannot hang the GPU; the call's output is
-then wrong, `lost_d` / `lost_op` count it and `op.check()` raises. Rows sent
-with inf or nan read as the fill too: they cost that wait and count as lost.
+(`late_d`, `late_op`). Once the word is there a reader gives up after 65536 polls
+(some 0.1 s) and goes on with the fill, so data lost behind its word cannot hang
+the GPU; the call's output is then wrong, `lost_d` / `lost_op` count it and
+`op.check()` raises. Rows sent with inf or nan read as the fill too: they cost
+that wait and count as lost. The wait for a word itself has no limit: if it never
+comes (a QP in error, a dead peer) the GPU spins, `op.check()` does not return,
+and only a watchdog of the job can end it.
 
 **One call at a time.** Calls and graph replays of an instance share its
 windows, generation words and buffers, with `out=` too. Run them on one stream,
