@@ -781,7 +781,7 @@ jobs:
           # token counts, the decode path, and the constructor's refusals with SDMA
           # on and off; ci_full adds more models. test_mega_moe_small_layout.py
           # checks the decode path's tables on the CPU, test_mega_moe_internode.py
-          # the 2-node op's plans and refusals (its other cases need both nodes).
+          # the 2-node op's plans and refusals (cco-internode-test runs it on 2 nodes).
           $CT exec -e MORI_ENABLE_SDMA=1 -e MORI_SOCKET_IFNAME=lo $CONTAINER bash -c "\
             cd /tmp && python -c 'import mori.ops.mega_moe as g; print(g.MegaMoeOp)' && \
             timeout $MEGA_MOE_LIMIT python -m pytest -v \
@@ -883,7 +883,7 @@ jobs:
     name: CCO internode test (${{ matrix.platform }})
     # Needs no other job: cco-unit-test runs on another runner, and this runner
     # runs one job at a time, so it never overlaps the other jobs on node1.
-    if: contains(fromJSON(inputs.groups), 'epv2')
+    if: contains(fromJSON(inputs.groups), 'epv2') || contains(fromJSON(inputs.groups), 'mega_moe')
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -1041,6 +1041,7 @@ jobs:
             < $GITHUB_WORKSPACE/dist_ci/$WHEEL
 
       - name: MORI-EP internode CCO kernel test
+        if: contains(fromJSON(inputs.groups), 'epv2')
         run: |
           # Correctness first, so a bench hang further down is not the first thing
           # this job says about the RDMA leg. This entry builds its ops on a
@@ -1096,6 +1097,7 @@ jobs:
           done
 
       - name: MORI-EP internode CCO kernel bench
+        if: contains(fromJSON(inputs.groups), 'epv2')
         run: |
           # Two token counts against ci.yml's five, and no v1_ll: on this path every
           # distinct config is its own JIT compile where the shmem kernels are AOT,
@@ -1125,6 +1127,7 @@ jobs:
           done
 
       - name: MORI-EP internode CCO kernel stress
+        if: contains(fromJSON(inputs.groups), 'epv2')
         run: |
           # 4096 only. This is the step that would have caught the doorbell-ordering
           # deadlock: under the old flushAsync it hung within a few hundred rounds
@@ -1158,6 +1161,35 @@ jobs:
         if: ${{ !cancelled() && contains(fromJSON(inputs.groups), 'cco') }}
         timeout-minutes: 20
         run: bash tools/run_cco_proxy_internode.sh --cases atomic_free
+
+      - name: MegaMoE op across nodes (2 x 8 ranks)
+        # Not on MI300X_MLX: the op's kernels are gfx950's and write ionic's WQEs.
+        # Last, and only if every step above passed: ranks that one left behind on
+        # node2 would share its GPUs.
+        if: matrix.platform == 'MI355X_AINIC' && contains(fromJSON(inputs.groups), 'mega_moe')
+        env:
+          NETS: ${{ (github.event_name != 'pull_request' || inputs.full) && 'flash:fp8 v4_pro:fp8 m3:fp4 k3:bf16' || 'flash:fp8' }}
+        run: |
+          # Each network with its shared expert: calls and graph replays against a torch
+          # reference, then every case of the test (RDMA words ahead of their data, data
+          # that never comes, uneven rows, exact wires, refusals, ...). About half of a
+          # run compiles kernels, as the FlyDSL cache starts empty.
+          mega_moe() {  # the command of node rank $1
+            echo "$CT exec -e MORI_ENABLE_SDMA=1 $CONTAINER timeout 1200 torchrun \
+              --nnodes 2 --nproc-per-node 8 --node-rank $1 --master-addr $NODE1_HOST --master-port $PORT \
+              $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_internode.py \
+              --net ${NET%:*} --shared ${NET#*:} --m-max 4096 --t 1,200,1024,4096"
+          }
+          PORT=29290
+          for NET in $NETS; do
+            echo "=== mega_moe $NET port=$PORT ==="
+            ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "$(mega_moe 1)" &
+            NODE2_PID=$!
+            $(mega_moe 0)
+            wait "$NODE2_PID"
+            sleep 1
+            PORT=$((PORT + 1))
+          done
 
       - name: Cleanup node1
         if: always()
