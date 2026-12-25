@@ -160,10 +160,11 @@ AREAS = [
     ("cco_tests", {"cco", "epv2"}, r"^examples/cco/python/cco_example_common\.py$"),
     # The fused GEMM tests and test_sdma_allgather_op import it.
     ("cco_tests", {"cco", "fused"}, r"^tests/python/cco/kfd_settle\.py$"),
+    # mega_moe builds its GEMMs from gemm_ar's modules.
     (
         "mega_moe",
         {"fused", "mega_moe"},
-        r"^python/mori/ops/mega_moe/|^tests/python/cco/(test_)?mega_moe",
+        r"^python/mori/ops/(mega_moe|gemm_ar)/|^tests/python/cco/(test_)?mega_moe",
     ),
     (
         "fused",

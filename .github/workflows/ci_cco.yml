@@ -938,7 +938,8 @@ jobs:
       MORI_SOCKET_IFNAME: ${{ matrix.node1_ifname }}
       HSA_USE_SVM: ${{ matrix.hsa_use_svm }}
       ENTRY: tests/python/ops/dispatch_combine_v2/test_dispatch_combine_v2_internode.py
-    timeout-minutes: 75
+    # a full run: four MegaMoE networks, up to 15 min each
+    timeout-minutes: ${{ (github.event_name != 'pull_request' || inputs.full) && 120 || 75 }}
     steps:
       - *cco-fix-perms
 
@@ -1175,7 +1176,7 @@ jobs:
           # that never comes, uneven rows, exact wires, refusals, ...). About half of a
           # run compiles kernels, as the FlyDSL cache starts empty.
           mega_moe() {  # the command of node rank $1
-            echo "$CT exec -e MORI_ENABLE_SDMA=1 $CONTAINER timeout 1200 torchrun \
+            echo "$CT exec -e MORI_ENABLE_SDMA=1 $CONTAINER timeout 900 torchrun \
               --nnodes 2 --nproc-per-node 8 --node-rank $1 --master-addr $NODE1_HOST --master-port $PORT \
               $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_internode.py \
               --net ${NET%:*} --shared ${NET#*:} --m-max 4096 --t 1,200,1024,4096"
