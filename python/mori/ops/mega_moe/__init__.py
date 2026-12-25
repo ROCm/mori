@@ -34,9 +34,11 @@ from .weights import (
 
 _LAZY = {
     "MegaMoeOp": "op",
+    "MegaMoeInternodeOp": "internode.op",
 }
 
 __all__ = [
+    "MegaMoeInternodeOp",
     "MegaMoeOp",
     "MegaMoeSharedWeights",
     "MegaMoeWeights",

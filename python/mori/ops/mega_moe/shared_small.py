@@ -353,22 +353,32 @@ def silu_mul_bf16(gate_words, up_words, limit):
     return out
 
 
-def group_code(act_words, group=32, fp4=False):
-    """The E8M0 exponent of the 32-value group a lane quad holds (eight BF16 values a lane); ``group`` 128: of the
-    128-value group a 16-lane row holds. ``fp4``: AITER's per_1x32 FP4 rule, ceil_pow2(amax * (1 / 6)), at most 255.
-    """
+def _group_amax(act_words, group=32):
+    """The absolute maximum (floored) of the ``group`` values 4 (32), 8 (64) or 16 lanes (128) hold."""
     amax = fx.Float32(_AMAX_FLOOR)
     for w in range_constexpr(4):
         amax = fx.maxnumf(amax, ((act_words[w] & 0x7FFF) << 16).bitcast(fx.Float32))
         amax = fx.maxnumf(amax, (act_words[w] & 0x7FFF0000).bitcast(fx.Float32))
-    row = (_DPP_ROW_HALF_MIRROR, _DPP_ROW_MIRROR) if group == 128 else ()
-    for ctrl in (_DPP_SWAP_1, _DPP_SWAP_2) + row:
+    ctrls = (_DPP_SWAP_1, _DPP_SWAP_2, _DPP_ROW_HALF_MIRROR, _DPP_ROW_MIRROR)
+    for ctrl in ctrls[: {32: 2, 64: 3, 128: 4}[group]]:
         bits = amax.bitcast(fx.Int32)
         # Raw DPP quad permute: the in-quad exchange.
         peer = fx.Int32(
             rocdl_ops.update_dpp(T.i32, _raw(bits), _raw(bits), ctrl, 0xF, 0xF, False)
         )
         amax = fx.maxnumf(amax, peer.bitcast(fx.Float32))
+    return amax
+
+
+def group_code(act_words, group=32, fp4=False):
+    """The E8M0 exponent of the 32-value group a lane quad holds (eight BF16 values a lane); ``group`` 128: of the
+    128-value group a 16-lane row holds. ``fp4``: AITER's per_1x32 FP4 rule, ceil_pow2(amax * (1 / 6)), at most 255.
+    """
+    return _amax_code(_group_amax(act_words, group), fp4)
+
+
+def _amax_code(amax, fp4=False):
+    """``group_code``'s exponent of a group's ``_group_amax``."""
     if fp4:
         bits = (amax * _f32(_INV_6)).bitcast(fx.Int32)
         return fx.min((bits + 0x7FFFFF).shrui(fx.Int32(23)), 255)
@@ -456,17 +466,74 @@ def _f8_atom(fp4=False):
     )
 
 
-def _w_loader(*, wbuf, swbuf, blocks, scale_units, w_cm, k0, fp4=False):
+def _held_scales(sw, row_bytes, rows, q16, w_cm):
+    """The scales (row-major 1x32 bytes, ``row_bytes`` a row) a lane's weight blocks use, ``rows`` its row in each, in
+    registers: per block ``at(k)`` gives 128-K step k's. A step then needs no scale load (its 64 bytes lie in 16 cache
+    lines). One block: its dwords as loaded, four 32-value groups a step; more: the lane's group ``q16`` packed, four
+    steps a dword."""
+    n = row_bytes // 4
+    buf = ptr_buf_tensor(sw, fx.Int32, unit_elems=4, unit_stride=1)
+    shift = q16 * fx.Int32(8)
+    blocks = []
+    for row in rows:
+        dw = [None] * n
+        for at in list(range(0, n - 3, 4)) + ([n - 4] if n % 4 else []):
+            v = _load_w(buf, row * fx.Int32(n), at, w_cm)
+            for j in range(4):
+                dw[at + j] = v[j]
+        blocks.append(dw)
+
+    def one(dw):
+        return lambda k: fx.Int32(dw[k]).shrui(shift) & fx.Int32(255)
+
+    def packed(dw):
+        words = []
+        for at in range(0, n, 4):
+            word = fx.Int32(0)
+            for j, v in enumerate(dw[at : at + 4]):
+                word = word | (
+                    (fx.Int32(v).shrui(shift) & fx.Int32(255)) << fx.Int32(8 * j)
+                )
+            # opaque: else each byte is taken from its dword again, and every dword stays live
+            words.append(_opaque_i32(word))
+        return lambda k: words[k // 4].shrui(fx.Int32(8 * (k % 4))) & fx.Int32(255)
+
+    if len(rows) == 1:
+        return [one(blocks[0])]
+    # packed before the first weight loads: the dwords as loaded are not live next to them
+    rocdl.s_waitcnt(vmcnt=0)
+    held = [packed(dw) for dw in blocks]
+    rocdl.sched_barrier(0)
+    return held
+
+
+class _Late:
+    """The scale operands of a step from ``held``, made at their first use (not ``pf`` steps ahead, with its loads)."""
+
+    def __init__(self, held, k):
+        self.held, self.k, self.v = held, k, {}
+
+    def __getitem__(self, i):
+        if i not in self.v:
+            self.v[i] = self.held[i](self.k)
+        return self.v[i]
+
+
+def _w_loader(*, wbuf, swbuf, blocks, scale_units, w_cm, k0, fp4=False, held=None):
     """The per-step FP8 weight loads of one wave: ``blocks`` 16-row blocks (two 16-byte loads each: K halves 0 and 1
     of the step, the (16, 16) preshuffle) and, per block, the lane's byte of row-major 1x32 scales (row
     ``16 blk + l16``, K group ``4 step + q16``: ``scale_units`` its byte at step 0). ``load_w(k)`` returns its loads
-    as thunks and a ``finish`` returning (weights, scale operands). ``fp4``: E2M1, one 16-byte load a block.
+    as thunks and a ``finish`` returning (weights, scale operands). ``fp4``: E2M1, one 16-byte load a block. ``held``:
+    the blocks' scales in registers (``_held_scales``).
     """
 
     def load_w(k):
         kg = k0 + k
         wbox = [None] * len(blocks)
-        sbox = [None] * len(scale_units)
+        if held is not None:
+            sbox = _Late(held, kg)
+        else:
+            sbox = [None] * len(scale_units)
         pieces = []
         for i, unit in enumerate(blocks):
 
@@ -481,7 +548,7 @@ def _w_loader(*, wbuf, swbuf, blocks, scale_units, w_cm, k0, fp4=False):
                 )
 
             pieces.append(piece)
-        for i, unit in enumerate(scale_units):
+        for i, unit in enumerate(scale_units if held is None else ()):
 
             def scales(i=i, unit=unit):
                 sbox[i] = _scale_u8(swbuf, unit + fx.Int32(4 * kg))
@@ -506,11 +573,13 @@ def _lds_u8(lds_base, off):
     return _byte_i32(lds_vec_load(lds_base, off, i8, i8, align=1))
 
 
-def make_shared_gemm1(*, model_dim, inter_dim, ksplit, act, swiglu_limit, swiglu_alpha, bm, g1_cols, pf, nbuf, w_cm, group, fp4):  # fmt: skip
+def make_shared_gemm1(*, model_dim, inter_dim, ksplit, act, swiglu_limit, swiglu_alpha, bm, g1_cols, pf, nbuf, w_cm, group, fp4, held_sw=False):  # fmt: skip
     """GEMM1 + activation + MXFP8 of one unit (``bm`` rows x ``g1_cols`` activation columns), traced by ``tile``.
     ``act``: "swigluoai", or "silu" (AITER's clamped SiLU-mul); ``group``: the activation quant's group (128: one
-    E8M0 code a 128-column group, written to its four 1x32 scale bytes). ``fp4``: MXFP4 x, weights and activation
-    (one ring slot a 16-row block and step). ``pf`` weight steps in flight, ``nbuf`` activation stages.
+    E8M0 code a 128-column group, written to its four 1x32 scale bytes; a unit of fewer columns holds a part of a group:
+    the tile's ``pair(maxima, rows)`` then gives the whole group's, lists by row pass). ``fp4``: MXFP4 x, weights and
+    activation (one ring slot a 16-row block and step). ``pf`` weight steps in flight, ``nbuf`` activation stages.
+    ``held_sw``: the weight scales in registers for the whole unit (``_held_scales``).
 
     Writes the m-tile's activation past L2 in the order ``make_shared_gemm2`` copies it: per 16-row block and 128-K
     step two 1 KiB slots (``q``; MXFP4: one), and one scale dword per row and step (``qs``).
@@ -520,7 +589,7 @@ def make_shared_gemm1(*, model_dim, inter_dim, ksplit, act, swiglu_limit, swiglu
         ksplit in KSPLITS and swiglu_limit > 0 and model_dim % (_STEP_K * ksplit) == 0
     )
     assert act in ("swigluoai", "silu") and group in QUANT_GROUPS
-    assert group == 32 or g1_cols == group, "a unit holds whole quant groups"
+    assert g1_cols % group == 0 or group % g1_cols == 0, "whole quant groups or a part"
     assert g1_cols in (64, 128) and bm * g1_cols <= 8192, "accumulators of a wave"
     assert not fp4 or (group == 32 and ksplit == 1)
     nj = g1_cols // 16 // nw
@@ -537,7 +606,7 @@ def make_shared_gemm1(*, model_dim, inter_dim, ksplit, act, swiglu_limit, swiglu
     act_cols = g1_cols
     w_dwords = model_dim // _STEP_K
 
-    def tile(*, lds_base, lds_i8, lds_f32, x, xs, w, sw, q, qs, m_tile, n_tile, rows):
+    def tile(*, lds_base, lds_i8, lds_f32, x, xs, w, sw, q, qs, m_tile, n_tile, rows, pair=None):  # fmt: skip
         """``x`` / ``xs``: the call's MXFP8 rows and their row-major scales (``rows`` of them); ``w`` / ``sw``: the
         ``[gate | up]`` weight and its row-major 1x32 scales; ``q`` / ``qs``: the activation buffers.
         """
@@ -553,15 +622,19 @@ def make_shared_gemm1(*, model_dim, inter_dim, ksplit, act, swiglu_limit, swiglu
         swbuf = ptr_buf_tensor(sw, fx.Int8)
         # The wave's 16 nj activation columns: gate blocks cb .. cb + nj - 1, the up blocks inter / 16 later.
         cb = n_tile * fx.Int32(act_cols // 16) + wave * fx.Int32(nj)
-        blocks = []
-        scale_units = []
+        blks, blocks, scale_units = [], [], []
         for j in range(nj):
             for gu in range(2):
                 blk = cb + fx.Int32(j + gu * (inter_dim // 16))
+                blks.append(blk)
                 blocks.append(blk * fx.Int32(xb) + q16 * 16 + l16)
                 scale_units.append(
                     (blk * fx.Int32(16) + l16) * fx.Int32(4 * w_dwords) + q16
                 )
+        held = None
+        if held_sw:
+            rows16 = [blk * fx.Int32(16) + l16 for blk in blks]
+            held = _held_scales(sw, sc_row, rows16, q16, w_cm)
 
         a_src = []
         for d in ring.slot_ids(wave):
@@ -599,6 +672,7 @@ def make_shared_gemm1(*, model_dim, inter_dim, ksplit, act, swiglu_limit, swiglu
                 w_cm=w_cm,
                 k0=k0,
                 fp4=fp4,
+                held=held,
             )
             w_ring = [load_all(load_w(k)) for k in range(pf)]
 
@@ -736,7 +810,8 @@ def make_shared_gemm1(*, model_dim, inter_dim, ksplit, act, swiglu_limit, swiglu
         gk = gcol >> fx.Int32(7)
         half = (gcol >> fx.Int32(6)) & fx.Int32(1)
         kb = (gcol >> fx.Int32(4)) & fx.Int32(3)
-        for p in range_constexpr(bm // rows_per_pass):
+
+        def pass_words(p):
             r = fx.Int32(p * rows_per_pass) + tx // fx.Int32(lanes_per_row)
             f32_iter = fx.add_offset(
                 lds_f32, fx.make_int_tuple(r * fx.Int32(act_cols) + col0)
@@ -748,7 +823,19 @@ def make_shared_gemm1(*, model_dim, inter_dim, ksplit, act, swiglu_limit, swiglu
                 .bitcast(fx.Int32)[0]
                 for i in range_constexpr(4)
             ]
-            code = group_code(words, group, fp4)
+            return r, words
+
+        passes = bm // rows_per_pass
+        if g1_cols < group:  # the maxima of the group's parts first
+            by_pass = [pass_words(p) for p in range(passes)]
+            rows_, words_ = zip(*by_pass)
+            maxima = pair([_group_amax(v, g1_cols) for v in words_], rows_)
+        for p in range_constexpr(passes):
+            if g1_cols < group:
+                (r, words), code = by_pass[p], _amax_code(maxima[p], fp4)
+            else:
+                r, words = pass_words(p)
+                code = group_code(words, group, fp4)
             quant = quant_words(words, code, fp4)
             rb = r >> fx.Int32(4)
             rl = r & fx.Int32(15)
@@ -782,14 +869,15 @@ def make_shared_gemm1(*, model_dim, inter_dim, ksplit, act, swiglu_limit, swiglu
     return tile
 
 
-def make_shared_gemm2(*, model_dim, inter_dim, bm, g2_cols, pf, nbuf, w_cm, fp4):
+def make_shared_gemm2(*, model_dim, inter_dim, bm, g2_cols, pf, nbuf, w_cm, fp4, held_sw=False):  # fmt: skip
     """GEMM2 of one unit (``bm`` rows x ``g2_cols`` hidden columns) from GEMM1's activation, traced by ``tile``;
-    BF16 rows to ``out`` (row stride ``model_dim``), past L2. ``fp4``: MXFP4 activation and weights.
+    BF16 rows to ``out`` (row stride ``model_dim``), past L2. ``fp4``: MXFP4 activation and weights. ``held_sw``:
+    make_shared_gemm1's.
     """
     nw = NUM_WAVES
     kt = inter_dim // _STEP_K
     ni = g2_cols // 16 // nw
-    assert g2_cols in (128, 256) and bm * g2_cols <= 16384, "accumulators of a wave"
+    assert g2_cols in (64, 128, 256) and bm * g2_cols <= 16384, "accumulators of a wave"
     # bytes of an activation / weight row, of a row's 128-K step
     ib, ab = (inter_dim // 2, _STEP_K // 2) if fp4 else (inter_dim, _STEP_K)
     ring = _Ring(kt=kt, mr=bm // 16, a_bytes=ab, n_mma=ni, pf=pf, nbuf=nbuf)
@@ -818,6 +906,10 @@ def make_shared_gemm2(*, model_dim, inter_dim, bm, g2_cols, pf, nbuf, w_cm, fp4)
             ((blk0 + fx.Int32(c)) * fx.Int32(16) + l16) * fx.Int32(4 * kt) + q16
             for c in range(ni)
         ]
+        held = None
+        if held_sw:
+            rows16 = [(blk0 + fx.Int32(c)) * fx.Int32(16) + l16 for c in range(ni)]
+            held = _held_scales(sw, inter_dim // 32, rows16, q16, w_cm)
         load_w = _w_loader(
             wbuf=wbuf,
             swbuf=swbuf,
@@ -826,6 +918,7 @@ def make_shared_gemm2(*, model_dim, inter_dim, bm, g2_cols, pf, nbuf, w_cm, fp4)
             w_cm=w_cm,
             k0=0,
             fp4=fp4,
+            held=held,
         )
         w_ring = [load_all(load_w(k)) for k in range(pf)]
         # a slot's source: its 16-row block's run of steps, two slots a step (MXFP4: one)

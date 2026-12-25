@@ -50,6 +50,11 @@ V4_PRO_EP4 = Layout(4, 96, 7168, 3072, 6)
 V41_FLASH_EP8 = Layout(8, 48, 5120, 2304, 6)
 V41_FLASH_EP4 = Layout(4, 96, 5120, 2304, 6)
 KIMI_K3_EP8 = Layout(8, 112, 3584, 3072, 16)
+# the node layers of the 2-node op (``internode``): 8 ranks on half of the model's experts
+MINIMAX_M3_NODE = Layout(8, 8, 6144, 3072, 4)
+V4_PRO_NODE = Layout(8, 24, 7168, 3072, 6)
+V41_FLASH_NODE = Layout(8, 24, 5120, 2304, 6)
+KIMI_K3_NODE = Layout(8, 56, 3584, 3072, 16)
 
 NAMES = {
     MINIMAX_M3_EP8: "MiniMax M3 EP8",
@@ -81,7 +86,6 @@ SHARED_MX = {
     V41_FLASH_EP8: ("32x32", 32),
     V41_FLASH_EP4: ("32x32", 32),
 }
-
 #: a BF16 shared expert on the full hidden states, a second output: (shared_hidden, shared_inter)
 SHARED_BF16 = {KIMI_K3_EP8: (7168, 6144)}
 
@@ -142,6 +146,8 @@ class Tuning(NamedTuple):
     wide: tuple | None = None
     #: GEMM2 claims its tickets late, in the tile's tail, in calls of these tokens (128 x 512 items)
     late_claims: tuple = (1, 0)
+    #: spans in which every GEMM2 item claims its next ticket in its epilogue, not under its first loads
+    epilogue_claims: tuple = ()
     early: tuple[Early, ...] = ()
     #: the return over both SDMA engines of a peer link from these many tokens (else over one)
     both_engines_from: int = ANY
@@ -348,6 +354,27 @@ _BF16 = {
         folds=((896, 1024),),
         one_xcd_to=1024,
     ),
+    MINIMAX_M3_NODE: Tuning(
+        epilogue_claims=((1024, 3072),),
+        early=(Early(4096, ANY, 128, 8),),
+        publish=((1025, 2303),),
+    ),
+    V4_PRO_NODE: Tuning(
+        epilogue_claims=((513, 3072),),
+        early=(Early(2048, 4096, 96, 8), Early(4097, ANY, 128, 8)),
+        publish=((1025, 1791),),
+    ),
+    V41_FLASH_NODE: Tuning(
+        one_wg_layout=False,
+        wide=((0, 8192),),
+        epilogue_claims=((384, 3072),),
+        early=(Early(3072, ANY, 128, 8),),
+        publish=((1024, 1791),),
+    ),
+    KIMI_K3_NODE: Tuning(
+        epilogue_claims=((1024, 3072),),
+        early=(Early(2048, 4096, 96, 8), Early(4097, ANY, 128, 8)),
+    ),
 }
 
 
@@ -383,6 +410,7 @@ class Build(NamedTuple):
     wide: bool  # 128 x 512 GEMM2 items, not 256 x 256
     pad_skip: bool  # GEMM2 skips the MFMAs of waves behind an expert's last m-tile
     late_claims: bool
+    epilogue_claims: bool
     both_engines: bool
     merge: int  # deferred rows a final return row takes
 
@@ -437,7 +465,9 @@ class Builds:
         load = tokens if max_tokens is None else max(tokens, max_tokens * 12 // 16)
         if self.merges(max_tokens):
             b = self._of(max(load, self.merge.lo), max_tokens)
-            return b._replace(late_claims=False, merge=MERGE_ROWS)
+            return b._replace(
+                late_claims=False, epilogue_claims=False, merge=MERGE_ROWS
+            )
         return self._of(load, max_tokens)
 
     def _of(self, tokens: int, max_tokens: int | None) -> Build:
@@ -446,6 +476,7 @@ class Builds:
         wide = _within(tokens, self.wide)
         narrow = self.fits_narrow and tokens <= 2
         act = tokens < self.comb_blocks
+        late = wide and _within(tokens, (self.late_claims,))
         tails = (32, 64) if m == 128 else (32, 0) if tokens <= 2 else (0, 0)
         if m == 128:
             tails = next(
@@ -474,7 +505,8 @@ class Builds:
             wide=wide,
             # a full tile runs slower with it
             pad_skip=not wide and tokens <= 2048,
-            late_claims=wide and _within(tokens, (self.late_claims,)),
+            late_claims=late,
+            epilogue_claims=not late and _within(tokens, t.epilogue_claims),
             both_engines=tokens >= t.both_engines_from,
             merge=0,
         )
