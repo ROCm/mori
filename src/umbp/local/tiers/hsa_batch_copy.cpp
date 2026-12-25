@@ -289,7 +289,6 @@ void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count) {
         batch.error = "hsa_signal_create failed";
         break;
       }
-      hsa_signal_store_relaxed(op.signal, 1);
       hsa_amd_memory_copy_op_t copy{};
       copy.version = HSA_AMD_MEMORY_COPY_OP_VERSION;
       copy.type = HSA_AMD_MEMORY_COPY_OP_LINEAR;

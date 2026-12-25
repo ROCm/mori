@@ -54,7 +54,10 @@ const HsaAgents& GetHsaAgents();
 // for are worth when a batch is small. Called from many threads.
 class HsaSignalPool {
  public:
+  // A signal set to 1, ready to be a copy's completion signal, whether it is
+  // new or one a finished copy gave back. False when none could be created.
   bool Acquire(hsa_signal_t* signal);
+  // Only once nothing can still signal it.
   void Release(hsa_signal_t signal);
 
  private:

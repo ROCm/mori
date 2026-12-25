@@ -116,6 +116,8 @@ bool HsaSignalPool::Acquire(hsa_signal_t* signal) {
     if (!idle_.empty()) {
       *signal = idle_.back();
       idle_.pop_back();
+      // A returned signal holds what its copy left: 0, or below 0 after an error.
+      hsa_signal_store_relaxed(*signal, 1);
       return true;
     }
   }
