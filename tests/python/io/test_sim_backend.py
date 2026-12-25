@@ -653,6 +653,17 @@ WAITING_CALLS = {
     "load_module": lambda a, c: a._engine.LoadScatterGatherModule("/nonexistent"),
     # These read the backends, so they must not run while one is destroyed.
     "write": lambda a, c: a.write(c["local"], 0, c["remote"], 0, MiB, 0),
+    "batch_read_strided": lambda a, c: a.batch_read_strided(
+        [c["local"]],
+        [[0]],
+        [c["remote"]],
+        [[0]],
+        [[4096]],
+        [[2]],
+        [[8192]],
+        [[8192]],
+        [0],
+    ),
     "pop_peer_failure": lambda a, c: a.pop_peer_failure(),
     "pop_inbound_transfer_status": lambda a, c: a.pop_inbound_transfer_status(
         c["peer"].key, 0

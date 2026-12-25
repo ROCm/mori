@@ -912,6 +912,7 @@ void IOEngine::BatchReadStrided(const MemDescVec& localDest, const BatchSizeVec&
   assert(batchSize == status.size());
   assert(batchSize == ids.size());
 
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (size_t i = 0; i < batchSize; i++) {
     std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
     internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine strided batch read");
