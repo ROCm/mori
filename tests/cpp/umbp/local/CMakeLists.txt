@@ -18,6 +18,11 @@ target_link_libraries(test_umbp_ssd_segment_reclaim PRIVATE umbp_core GTest::gte
 target_compile_features(test_umbp_ssd_segment_reclaim PRIVATE cxx_std_17)
 add_test(NAME umbp_ssd_segment_reclaim COMMAND test_umbp_ssd_segment_reclaim)
 
+add_executable(test_umbp_ssd_crc test_ssd_crc.cpp)
+target_link_libraries(test_umbp_ssd_crc PRIVATE umbp_core GTest::gtest_main)
+target_compile_features(test_umbp_ssd_crc PRIVATE cxx_std_17)
+add_test(NAME umbp_ssd_crc COMMAND test_umbp_ssd_crc)
+
 add_executable(test_umbp_offset_allocator test_offset_allocator.cpp)
 target_link_libraries(test_umbp_offset_allocator PRIVATE umbp_core GTest::gtest_main)
 target_compile_features(test_umbp_offset_allocator PRIVATE cxx_std_17)

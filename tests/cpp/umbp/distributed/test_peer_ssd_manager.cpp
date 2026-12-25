@@ -23,14 +23,19 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "umbp/distributed/peer/ssd/peer_ssd_manager.h"
+#include "umbp/local/tiers/ssd_tier.h"
 
 namespace mori::umbp {
 namespace {
@@ -163,6 +168,125 @@ TEST_F(PeerSsdManagerTest, PrepareReadRejectsOverCapBeforeIo) {
   auto out = mgr.PrepareRead(key, staging.data(), staging.size());
   EXPECT_EQ(out.status, SsdReadStatus::kSizeTooLarge);
   EXPECT_EQ(out.size, value.size());
+}
+
+// A read that finds a corrupt record: the tier drops the key, so the manager
+// forgets it and tells the master.  The other keys stay.
+TEST_F(PeerSsdManagerTest, ACorruptReadDropsTheKeyAndQueuesARemove) {
+  auto cfg = MakeConfig();
+  cfg.ssd.direct_io = false;  // the 1-byte pread and pwrite below need a buffered fd
+  auto tier = std::make_unique<SSDTier>(dir_.string(), cfg.ssd.capacity_bytes, cfg.ssd);
+  SSDTier* raw = tier.get();
+  PeerSsdManager mgr(std::move(tier));
+  const std::string a(4096, 'a'), b(4096, 'b');
+  ASSERT_TRUE(Put(mgr, "a", a));
+  ASSERT_TRUE(Put(mgr, "b", b));
+  mgr.DrainPendingEvents();
+
+  const auto loc = raw->LocateRecord("a");
+  ASSERT_TRUE(loc.has_value());
+  char byte = 0;
+  ASSERT_EQ(pread(loc->fd, &byte, 1, loc->value_offset + 100), 1);
+  byte = static_cast<char>(byte ^ 0x5a);
+  ASSERT_EQ(pwrite(loc->fd, &byte, 1, loc->value_offset + 100), 1);
+
+  std::vector<char> staging(a.size());
+  EXPECT_EQ(mgr.PrepareRead("a", staging.data(), staging.size()).status, SsdReadStatus::kError);
+  EXPECT_FALSE(mgr.Exists("a"));
+  EXPECT_EQ(mgr.ReadDropped(), 1u);
+  const auto events = mgr.DrainPendingEvents();
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_EQ(events[0].kind, KvEvent::Kind::REMOVE);
+  EXPECT_EQ(events[0].key, "a");
+  EXPECT_EQ(mgr.PrepareRead("b", staging.data(), staging.size()).status, SsdReadStatus::kOk);
+}
+
+// In-memory tier that drops keys as SSDTier does after a failed CRC check.
+// HoldEvicts stops each Evict in the tier until ReleaseEvicts.
+class DroppingTier : public TierBackend {
+ public:
+  DroppingTier() : TierBackend(StorageTier::LOCAL_SSD) {}
+
+  bool Write(const std::string& key, const void* /*data*/, size_t size) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    sizes_[key] = size;
+    return true;
+  }
+  bool ReadIntoPtr(const std::string& key, uintptr_t /*dst*/, size_t /*size*/) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    return sizes_.count(key) != 0;
+  }
+  bool Exists(const std::string& key) const override {
+    std::lock_guard<std::mutex> lock(mu_);
+    return sizes_.count(key) != 0;
+  }
+  bool Evict(const std::string& key) override {
+    std::unique_lock<std::mutex> lock(mu_);
+    ++evicts_entered_;
+    cv_.notify_all();
+    cv_.wait(lock, [this] { return !hold_evicts_; });
+    return sizes_.erase(key) != 0;
+  }
+  std::pair<size_t, size_t> Capacity() const override { return {0, size_t{1} << 30}; }
+  void Clear() override {
+    std::lock_guard<std::mutex> lock(mu_);
+    sizes_.clear();
+  }
+  bool DropsCorruptKeys() const override { return true; }
+
+  void Drop(const std::string& key) {
+    std::lock_guard<std::mutex> lock(mu_);
+    sizes_.erase(key);
+  }
+  void HoldEvicts() {
+    std::lock_guard<std::mutex> lock(mu_);
+    hold_evicts_ = true;
+  }
+  void ReleaseEvicts() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      hold_evicts_ = false;
+    }
+    cv_.notify_all();
+  }
+  void WaitEvictsEntered(int n) {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_.wait(lock, [&] { return evicts_entered_ >= n; });
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::unordered_map<std::string, uint64_t> sizes_;
+  bool hold_evicts_ = false;
+  int evicts_entered_ = 0;
+};
+
+// A read drops K while the evictor holds K in evicting_, so ForgetDropped
+// skips it.  The delete of the evictor then fails.  K must still leave owned_
+// with a REMOVE: else the master sends readers to bytes that are gone.
+TEST(PeerSsdManagerDrop, AnEvictThatRacesADropForgetsTheKey) {
+  auto tier = std::make_unique<DroppingTier>();
+  DroppingTier* raw = tier.get();
+  PeerSsdManager mgr(std::move(tier));
+  const std::string value = "payload";
+  ASSERT_TRUE(mgr.WriteBatch({"k"}, {value.data()}, {value.size()})[0]);
+  mgr.DrainPendingEvents();
+
+  raw->HoldEvicts();
+  std::thread evictor([&] { mgr.Evict("k"); });
+  raw->WaitEvictsEntered(1);  // "k" is in evicting_ now
+  raw->Drop("k");             // the tier drops "k", as after a failed CRC check
+  mgr.ForgetDropped({"k"});   // skips "k": it is in evicting_
+  raw->ReleaseEvicts();
+  evictor.join();
+
+  EXPECT_FALSE(mgr.Exists("k"));
+  const auto events = mgr.DrainPendingEvents();
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_EQ(events[0].kind, KvEvent::Kind::REMOVE);
+  EXPECT_EQ(events[0].key, "k");
+  EXPECT_EQ(mgr.EvictionBackendFailures(), 0u);
 }
 
 }  // namespace

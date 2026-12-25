@@ -105,6 +105,9 @@ struct AllocateResult {
   uint64_t pending_ttl_ms = 0;
   // Set instead of `pages` when the bytes go straight into the medium's file.
   TransferRef file_ref{};
+  // For a file_ref slot: true if the medium stores a CRC of the value.  The
+  // writer then computes it and passes it in CommitRequest::expected_checksum.
+  bool wants_crc = false;
 
   // The pool and the backend reaper must agree on which slots can expire.
   std::chrono::steady_clock::time_point SetPendingLease(
@@ -122,6 +125,11 @@ struct CommitRequest {
   // (AllocateResult::file_ref).  The metrics decorator adds it to the commit's duration, so a
   // commit is the device write on both write paths; a medium does not read it.
   uint64_t in_place_write_nanos = 0;
+  // For a file-ref slot: CRC-32C over the key and the value the writer put in
+  // the file (segment::ComputeRecordCrc32).  The commit stores it and does not
+  // compare it.  Reads check it.  Without it the record has no CRC, and reads do
+  // not check it.
+  std::optional<uint32_t> expected_checksum;
 };
 
 struct CommitResult {

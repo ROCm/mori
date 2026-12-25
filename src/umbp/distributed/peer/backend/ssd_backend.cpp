@@ -482,6 +482,8 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
       out.page_size = cfg_.page_size;
       out.pending_ttl_ms = static_cast<uint64_t>(cfg_.pending_ttl.count());
       out.file_ref = TransferRef::File(loc.fd, loc.value_offset, loc.readable_size);
+      // With verify_crc off the tier writes no CRC, so the writer computes none.
+      out.wants_crc = cfg_.ssd.ssd.verify_crc;
       continue;
     }
 
@@ -592,7 +594,9 @@ std::vector<CommitResult> SsdBackend::CompleteSlots(const std::vector<CommitRequ
   batched.reserve(todo.size());
   for (size_t i : todo) {
     if (slots[i].record) {
-      if (ssd_->CommitReserved(entries[i].key, *slots[i].record)) written.push_back(i);
+      RecordReservation record = *slots[i].record;
+      record.expected_checksum = entries[i].expected_checksum;
+      if (ssd_->CommitReserved(entries[i].key, record)) written.push_back(i);
       continue;
     }
     const void* src = StagingPagePtr(slots[i].span.first_page);
@@ -1393,6 +1397,11 @@ std::vector<MetricSample> SsdBackend::SampleMetrics() const {
   state("offset_allocator_contiguous_need_bytes", ssd_->ContiguousNeedBytes());
   state("offset_allocator_padding_bytes", space.padding_bytes);
   event("offset_allocator_node_limit_refusals", space.node_limit_refusals);
+
+  // CRC checks: keys that a read dropped, and the keys that this node then
+  // removed (REMOVE to the master).
+  event("crc_failure", space.crc_failures);
+  event("read_dropped", ssd_->ReadDropped());
 
   state("staging_pages_in_use", staging_pages_in_use_.load(std::memory_order_relaxed));
   state("staging_pages_peak", staging_pages_peak_.load(std::memory_order_relaxed));

@@ -78,6 +78,7 @@ class ShardedSsdTier : public TierBackend {
   void SetRetiredFileHook(std::function<void(int fd)> on_close,
                           std::chrono::milliseconds grace) override;
   TierSpaceStats SpaceStats() const override;
+  bool DropsCorruptKeys() const override { return drops_corrupt_keys_; }
   // The largest need of a shard, or 0 when a shard has a free range for it.
   // Placement then puts a new record of that size on that shard
   // (PickShardLocked), so no eviction is necessary.  An overwrite cannot move:
@@ -121,10 +122,10 @@ class ShardedSsdTier : public TierBackend {
   // and passes the projected reservation through used_hint_ (see ReserveLocked).
   // @p key_len sizes the record for the offset_allocator fallback.
   int PickShardLocked(size_t size, size_t key_len) const;
-  // Adds or removes a write of @p record bytes to unwritten_bytes_.  Caller
-  // holds map_mu_ exclusively.
-  void StartWriteLocked(int shard, uint64_t record) { unwritten_bytes_[shard] += record; }
-  void EndWriteLocked(int shard, uint64_t record) { unwritten_bytes_[shard] -= record; }
+  // A write of @p key, of @p record bytes on @p shard, starts or ends: updates
+  // in_flight_ and unwritten_bytes_.  Caller holds map_mu_ exclusively.
+  void StartWriteLocked(const std::string& key, int shard, uint64_t record);
+  void EndWriteLocked(const std::string& key, int shard, uint64_t record);
 
   // Resolve an existing key's shard; -1 when the key is unknown here.  Caller
   // holds at least a shared lock on map_mu_.
@@ -141,6 +142,12 @@ class ShardedSsdTier : public TierBackend {
   void RefreshHintsLocked();
   // Drops the placement of a key its shard no longer holds (a failed write).
   void ForgetIfGone(const std::string& key, int shard);
+  // ForgetIfGone with map_mu_ held exclusively.  It keeps the key while a write
+  // of the key is in flight, or if the key is mapped to a different shard.
+  void ForgetLocked(const std::string& key, int shard);
+  // After a write or a reserve of |key| on |shard| succeeds: maps the key
+  // again if an Evict unmapped it before the shard wrote it.
+  void RemapLocked(const std::string& key, int shard, size_t size);
   // Records the need of @p shard after it refused an overwrite of a key it
   // holds (see overwrite_need_).  Caller holds map_mu_ exclusively.
   void NoteOverwriteNeedLocked(int shard);
@@ -159,6 +166,11 @@ class ShardedSsdTier : public TierBackend {
   mutable std::shared_mutex map_mu_;
   std::unordered_map<std::string, KeyLoc> key_shard_;
   std::vector<size_t> used_hint_;  // guarded by map_mu_
+  // Writes and reservations in flight, per key.  A failed read does not unmap
+  // such a key: a write on its way to the shard would land on a shard that the
+  // map no longer names.  Guarded by map_mu_.
+  std::unordered_map<std::string, int> in_flight_;
+  bool drops_corrupt_keys_ = true;  // every shard drops corrupt keys
   // Per shard, the record bytes of the writes that have a shard but have not
   // ended.  The shard's largest free range does not show them yet.  Guarded by
   // map_mu_.

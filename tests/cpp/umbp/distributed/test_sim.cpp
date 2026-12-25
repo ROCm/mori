@@ -42,6 +42,7 @@
 #include "umbp/common/device_gather.h"
 #include "umbp/common/host_registration.h"
 #include "umbp/distributed/master/master_server.h"
+#include "umbp/distributed/pool/tier_transition.h"
 #include "umbp/distributed/pool_client.h"
 #include "umbp/distributed/pool_platform.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
@@ -399,6 +400,35 @@ TEST_F(SimTest, SsdSegmentCapacityReservationsAndClearPreserveControlContracts) 
   EXPECT_TRUE(backend->BatchCommit({{current.slot_id, "pending"}}).front().success);
   EXPECT_TRUE(backend->Contains("pending"));
   EXPECT_FALSE(std::filesystem::exists(SsdConfig().ssd.ssd.storage_dir));
+}
+
+// A move from DRAM writes the SSD record in place.  With verify_crc on, a real
+// SSD backend asks for the CRC of the source bytes.  Sim DRAM is PROT_NONE.
+TEST_F(SimTest, AMoveFromDramToSsdDoesNotReadThePayload) {
+  SsdProfile();
+  SimTransferEngine engine(Config().sim.profile_path);
+  const auto config = SsdConfig();
+  ASSERT_TRUE(config.ssd.ssd.verify_crc);
+  auto ssd_owned = MakeSimSsdBackend(config, engine);
+  ASSERT_TRUE(ssd_owned->Init(&engine));
+  auto dram_owned = Backend(engine);
+  MediumBackend* dram = dram_owned.get();
+  MediumBackend* ssd = ssd_owned.get();
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("dram", std::move(dram_owned)));
+  ASSERT_TRUE(registry.Register("ssd", std::move(ssd_owned)));
+
+  const auto slot = dram->BatchAllocate({AllocateRequest{"k", kPage}}).front();
+  ASSERT_EQ(slot.outcome, AllocateOutcome::kSuccessAllocated);
+  ASSERT_TRUE(dram->BatchCommit({{slot.slot_id, "k"}}).front().success);
+
+  TierTransitionExecutor executor(&registry, &engine);
+  ASSERT_TRUE(
+      executor.Execute("k", registry.BackendId(dram), {registry.BackendId(ssd)}, true).success);
+  EXPECT_TRUE(ssd->Contains("k"));
+  ASSERT_TRUE(
+      executor.Execute("k", registry.BackendId(ssd), {registry.BackendId(dram)}, true).success);
+  EXPECT_TRUE(dram->Contains("k"));
 }
 
 TEST_F(SimTest, SsdMissingModelRollsBackAndUnsupportedBackendsFailFast) {

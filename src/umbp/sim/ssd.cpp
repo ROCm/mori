@@ -451,6 +451,10 @@ std::unique_ptr<MediumBackend> MakeSimSsdBackend(SsdBackend::Config cfg,
                                  TransferRef::HostBytes(dst, size), 0, size, 0}},
                                &failed);
       });
+  // Sim memory has no payload: a read of it is a SIGSEGV.  So the backend must
+  // not ask the writer of an in-place record for a CRC.  The shards above keep
+  // verify_crc, because it selects their read cost.
+  cfg.ssd.ssd.verify_crc = false;
   return std::make_unique<SsdBackend>(
       std::move(cfg), std::move(manager),
       std::make_unique<SimPageMemorySource>(mori::io::MemoryLocationType::CPU, -1));

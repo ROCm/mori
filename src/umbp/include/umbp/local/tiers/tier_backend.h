@@ -72,6 +72,7 @@ struct TierSpaceStats {
   uint64_t files_deleted = 0;  // emptied segment files deleted
   uint64_t bytes_deleted = 0;  // disk those files held
   uint64_t no_room = 0;        // new segments refused: the filesystem was full
+  uint64_t crc_failures = 0;   // keys that a read dropped because the CRC check failed
   // offset_allocator layout only (ssd.layout_mode=OffsetAllocator).  0 otherwise.
   uint64_t allocated_bytes = 0;      // allocations held, freed-but-leased ones included
   uint64_t largest_free_bytes = 0;   // largest record that would still fit (max over drives)
@@ -99,6 +100,11 @@ struct RecordLocation {
 struct RecordReservation {
   RecordLocation location;
   uint64_t token = 0;  // tier-private
+  // CRC-32C over the key and the value the writer put at `location`
+  // (segment::ComputeRecordCrc32).  Set before CommitRecord by a writer that
+  // could read its source.  CommitRecord stores it and does not compare it.
+  // Without it the record carries no CRC.
+  std::optional<uint32_t> expected_checksum;
 };
 
 class TierBackend {
@@ -173,6 +179,10 @@ class TierBackend {
 
   // Default: a tier that deletes no files reports nothing.
   virtual TierSpaceStats SpaceStats() const { return {}; }
+
+  // True if a read that finds a corrupt record drops the key, so that a failed
+  // read can mean the key is gone.  Exists() is then an index lookup.
+  virtual bool DropsCorruptKeys() const { return false; }
 
   // Bytes of the last write that this tier refused for want of one free range
   // that large.  The value stays until a free range that large exists or an

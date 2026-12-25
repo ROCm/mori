@@ -193,6 +193,13 @@ bool Index::EraseKey(const std::string& key) {
   return true;
 }
 
+void Index::SetVerifiedCrc(const std::string& key, uint64_t generation, uint32_t crc32) {
+  auto it = key_meta_.find(key);
+  if (it == key_meta_.end() || it->second.generation != generation) return;
+  it->second.crc32 = crc32;
+  it->second.crc_valid = true;
+}
+
 void Index::ResetMetadata() {
   segment_keys_.clear();
   key_meta_.clear();

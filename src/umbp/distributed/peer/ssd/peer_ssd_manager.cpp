@@ -314,6 +314,9 @@ bool PeerSsdManager::Evict(const std::string& key) {
   // later retry, so REMOVE SSD is never emitted while the bytes still exist.
   std::lock_guard<std::mutex> lock(mutex_);
   evicting_.erase(key);
+  // A failed read can drop the key while it is in evicting_, and ForgetDropped
+  // then skips it.  The tier has no bytes for the key, so finish the drop here.
+  if (!ok && backend_->DropsCorruptKeys() && !backend_->Exists(key)) ok = true;
   if (!ok) {
     metrics_.evict_backend_failures.fetch_add(1, std::memory_order_relaxed);
     MORI_UMBP_WARN("[PeerSsdManager] backend Evict failed key={} — keeping for retry", key);
@@ -419,6 +422,30 @@ void PeerSsdManager::ClearLocal() {
     reads_drained_cv_.wait(lock, [this] { return inflight_reads_.empty(); });
   }
   if (backend_) backend_->Clear();  // delete physical SSD bytes (user Clear = discard cache)
+}
+
+void PeerSsdManager::ForgetDropped(const std::vector<std::string>& keys) {
+  // Only a tier that drops a corrupt key makes a failed read mean "gone".  For
+  // another backend (the SPDK proxy) the failure and a false Exists can be
+  // short, and the key is still on the drive.
+  if (!backend_ || !backend_->DropsCorruptKeys()) return;
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto& key : keys) {
+    // A key mid-eviction is the evictor's to finish.
+    if (evicting_.count(key) != 0) continue;
+    auto it = owned_.find(key);
+    if (it == owned_.end()) continue;
+    // Check under mutex_: an in-place write can commit the key again after the
+    // failed read.  Exists is an index lookup in the tiers that get here, and
+    // they never call into this class, so the lock order is safe.
+    if (backend_->Exists(key)) continue;
+    lru_.erase(it->second.lru_it);
+    owned_.erase(it);
+    metrics_.read_dropped.fetch_add(1, std::memory_order_relaxed);
+    if (event_publishing_) {
+      pending_events_.push_back(KvEvent{KvEvent::Kind::REMOVE, key, TierType::SSD, 0});
+    }
+  }
 }
 
 void PeerSsdManager::DiscardLeftoverOnStartup() {
@@ -549,6 +576,7 @@ SsdReadOutcome PeerSsdManager::PrepareRead(const std::string& key, void* staging
 
   if (!read_ok) {
     // An owned key whose read fails gets kError so callers can distinguish it from a miss.
+    if (!following) ForgetDropped({key});
     metrics_.read_error.fetch_add(1, std::memory_order_relaxed);
     MORI_UMBP_WARN("[PeerSsdManager] PrepareRead backend read failed key={} size={}", key, size);
     return SsdReadOutcome{SsdReadStatus::kError, size};
@@ -805,6 +833,13 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
   };
   for (size_t j = 0; j < todo.size(); ++j) record(todo[j], ok[j], /*from_device=*/true);
   for (size_t w = 0; w < waits.size(); ++w) record(waits[w], wait_ok[w], /*from_device=*/false);
+  {
+    std::vector<std::string> failed;
+    for (size_t j = 0; j < todo.size(); ++j) {
+      if (!ok[j]) failed.push_back(keys[todo[j]]);
+    }
+    if (!failed.empty()) ForgetDropped(failed);
+  }
   metrics_.read_bytes.fetch_add(read_bytes, std::memory_order_relaxed);
   release_ms = ssdperf::MsSince(t_release);
 

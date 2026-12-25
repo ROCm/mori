@@ -23,6 +23,7 @@
 // ssd.layout_mode=OffsetAllocator: one preallocated file per drive, each
 // record at an OffsetAllocator allocation, freed as soon as its key is gone.
 // Records are small (64 KiB) so the whole file writes well under 1 GB.
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -36,6 +37,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -355,15 +357,13 @@ TEST_F(OffsetAllocatorLayout, OverwriteAndAbortFree) {
   EXPECT_FALSE(tier->Exists("x"));
   EXPECT_EQ(tier->Capacity().first, kRecord);
 
-  // An aborted overwrite frees the new allocation and keeps the old record.
-  r = tier->ReserveRecord("k", kValue);
-  ASSERT_TRUE(r.has_value());
-  EXPECT_EQ(tier->Capacity().first, 2 * kRecord);
-  tier->AbortRecord("k", *r);
+  // The tier refuses to reserve a key that it holds, and keeps the old record.
+  EXPECT_FALSE(tier->ReserveRecord("k", kValue).has_value());
   EXPECT_EQ(tier->Capacity().first, kRecord);
   EXPECT_TRUE(ReadsBack(*tier, "k", v1));
 
-  // A committed overwrite, value written in place as a file engine would.
+  // A committed record, value written in place as a file engine would.
+  ASSERT_TRUE(tier->Evict("k"));
   r = tier->ReserveRecord("k", kValue);
   ASSERT_TRUE(r.has_value());
   ASSERT_EQ(
@@ -372,6 +372,36 @@ TEST_F(OffsetAllocatorLayout, OverwriteAndAbortFree) {
   ASSERT_TRUE(tier->CommitRecord("k", *r));
   EXPECT_EQ(tier->Capacity().first, kRecord);
   EXPECT_EQ(tier->Read("k"), v2);
+}
+
+// A read that fails the CRC check drops the key.  Each read path then frees the
+// allocation of the record.
+TEST_F(OffsetAllocatorLayout, ACorruptRecordFreesItsAllocation) {
+  const std::string dir = Dir("corrupt");
+  auto tier = MakeTier(dir, 4 * kRecord);
+  const auto v = ValueFor(1);
+  std::vector<char> out(v.size());
+  const auto ptr = reinterpret_cast<uintptr_t>(out.data());
+  const std::vector<std::function<bool()>> reads = {
+      [&] { return !tier->Read("k").empty(); },
+      [&] { return tier->ReadIntoPtr("k", ptr, out.size()); },
+      [&] { return static_cast<bool>(tier->ReadBatchIntoPtr({"k"}, {ptr}, {out.size()})[0]); },
+  };
+  for (size_t i = 0; i < reads.size(); ++i) {
+    ASSERT_TRUE(tier->Write("k", v.data(), v.size()));
+    const auto offset = static_cast<off_t>(tier->LocateRecord("k")->value_offset);
+    const int fd = open((dir + "/offset_allocator.dat").c_str(), O_RDWR);
+    ASSERT_GE(fd, 0);
+    const char bad = static_cast<char>(~v[0]);
+    ASSERT_EQ(pwrite(fd, &bad, 1, offset), 1);
+    fsync(fd);
+    close(fd);
+
+    EXPECT_FALSE(reads[i]()) << i;
+    EXPECT_FALSE(tier->Exists("k")) << i;
+    EXPECT_EQ(tier->SpaceStats().crc_failures, i + 1);
+    EXPECT_EQ(tier->SpaceStats().allocated_bytes, 0u) << i;
+  }
 }
 
 TEST_F(OffsetAllocatorLayout, FragmentationFailsCleanly) {

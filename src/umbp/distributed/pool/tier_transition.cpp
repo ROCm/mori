@@ -22,7 +22,12 @@
 #include "umbp/distributed/pool/tier_transition.h"
 
 #include <algorithm>
+#include <optional>
+#include <string>
 #include <utility>
+#include <vector>
+
+#include "umbp/local/tiers/segment/segment_format.h"
 
 namespace mori::umbp {
 
@@ -45,6 +50,24 @@ bool Locate(MediumBackend* backend, const std::vector<PageLocation>& pages, uint
   *at = static_cast<uint64_t>(page.page_index) * page_size + offset % page_size;
   *run = page_size - offset % page_size;
   return ref->Valid();
+}
+
+// CRC of an in-place record, over the key and the source bytes in value order.
+// Only host memory can be read here.  A device source gives no CRC, and the
+// record is then written without one, as before.
+std::optional<uint32_t> HostSourceCrc(const std::string& key,
+                                      const std::vector<TransferItem>& transfers) {
+  uint32_t crc = segment::CrcUpdate(key.data(), key.size());
+  for (const TransferItem& item : transfers) {
+    const TransferRef& src = item.src;
+    if (!src.HasHostPtr() || src.loc != mori::io::MemoryLocationType::CPU ||
+        item.src_offset + item.size > src.size) {
+      return std::nullopt;
+    }
+    crc = segment::CrcUpdate(static_cast<const char*>(src.host_ptr) + item.src_offset, item.size,
+                             crc);
+  }
+  return ~crc;
 }
 
 }  // namespace
@@ -126,6 +149,9 @@ TierTransitionResult TierTransitionExecutor::Execute(
         result.retryable = true;
         continue;
       }
+      // A staged commit computes its CRC too, so the time below covers this one.
+      std::optional<uint32_t> crc;
+      if (allocation.file_ref.IsFile() && allocation.wants_crc) crc = HostSourceCrc(key, transfers);
       // Written into the target's file: that was its device write, the commit only seals it.
       const uint64_t in_place_nanos =
           allocation.file_ref.IsFile()
@@ -134,8 +160,9 @@ TierTransitionResult TierTransitionExecutor::Execute(
                                           .count())
               : 0;
       result.bytes_read += resolved.size;
-      auto committed =
-          target->BatchCommit({CommitRequest{allocation.slot_id, key, in_place_nanos}});
+      CommitRequest commit{allocation.slot_id, key, in_place_nanos};
+      commit.expected_checksum = crc;
+      auto committed = target->BatchCommit({commit});
       if (committed.empty() || !committed.front().success) {
         target->BatchAbort({allocation.slot_id});
         result.retryable = true;
