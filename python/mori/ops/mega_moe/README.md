@@ -1,237 +1,275 @@
 # `mori.ops.mega_moe` -- an expert-parallel MoE layer in one launch
 
-`MegaMoeOp` runs a whole EP MoE layer in one persistent kernel: dispatch,
-GEMM1 + SwiGLU, GEMM2 and combine. Each rank owns `experts / world` experts.
-A call takes this rank's tokens and their top-k routing, and returns
+`MegaMoeOp` runs a whole expert-parallel MoE layer (dispatch, GEMM1 + gated
+activation, GEMM2, combine) in one kernel launch over mori cco, on MI355X
+(gfx950). Each rank owns `experts / world` experts; a call takes this rank's
+tokens and their top-k routing and returns the weighted sum of the experts'
+outputs in bf16.
 
-    out[t] = sum_k  w[t, k] * W2[e] @ SwiGLU(W1[e] @ x[t]),   e = ids[t, k]
+How to build, call and integrate the operator is in
+[docs/fused-mega-moe.md](https://github.com/ROCm/mori/blob/main/docs/fused-mega-moe.md).
+This page is about the operator itself: how it works, how a layout is tuned,
+benchmark and performance.
 
-in bf16. Weights are MX fp4. The layer quantises activations to 1x32 MX fp8
-itself (a8w4). The SDMA copy engines move the tokens to the experts' ranks and
-the expert rows back, over cco. GEMM work starts on rows that have landed, and
-the return puts leave while GEMM2 still runs.
+## Two paths
 
-The operator is example 14 of `mori-harness` (the SDMA MegaMoE layer in one
-launch) made into a library op. Its kernels are examples 13 and 11 of
-`examples/cco/python` with that example's changes. The output is that of aiter's
-`MegaMoEV2` (a8w4, fp8 return), except that GEMM1's SiLU uses `v_rcp_f32`
-(1 ulp) in place of the IEEE division, so some fp8 roundings differ.
+A call takes one of two paths, the same on every rank, by its `max_tokens`:
 
-The package does not depend on aiter, and all communication is cco. The
-helpers the kernels need from aiter (FlyDSL buffer ops, the MegaMoE GEMM1 tile,
-the SiLU + quant epilogue, the activation quant) are copied into `_vendor/` from
-aiter `bc55ab2cc`, unchanged except for black formatting. Each copy carries the
-upstream license notice.
+- **Big path** (prefill): one persistent grid. The SDMA copy engines move each
+  token to its experts' ranks and the expert rows back. GEMM1 starts on rows
+  that have landed, GEMM2 on row tiles GEMM1 has finished, and the return
+  leaves while GEMM2 runs. Any layer shape the constructor accepts.
+- **Small path** (decode, up to 1024 tokens a rank, by layout: `small_to` in
+  `tuning.py`): aiter's MegaMoE small-input kernel with per-layout
+  settings, on the layouts of `tuning.py`.
+  Quant, dispatch (CU stores into the peers' windows), GEMM1, GEMM2 and
+  combine in one launch. Each rank runs the kernel of its own token count's
+  bucket.
 
-## Usage
+Both compute the layer's shared expert in the same launch on request.
 
-```python
-from mori.cco import Communicator, UniqueId
-from mori.ops.mega_moe import MegaMoeOp, preshuffle_weights
+The package does not depend on aiter. The aiter code it uses is copied into
+`_vendor/`, `shared_small.py` and `gemm1_tile.py`, with aiter's license notice
+and the source commit.
 
-vmm = MegaMoeOp.vmm_bytes_for(world, experts=E, topk=K, hidden=H, m_max=M)
-with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
-    layers = [preshuffle_weights(w1, w1s, w2, w2s) for (w1, w1s, w2, w2s) in experts_per_layer]
-    with MegaMoeOp(comm, experts=E, topk=K, hidden=H, inter=I, m_max=M, swiglu_limit=10.0) as op:
-        op.self_test()                           # collective; raises if the copy engines move nothing
-        op.warmup(expert_weights=layers[0])      # collective; compiles every variant at load time
-        for w in layers:                         # one instance serves every layer of this shape
-            out = op(x, topk_weights, topk_ids, expert_weights=w)  # bf16 [T, H]; aliases the op's buffer
+## How the big path works
+
+One 512-thread workgroup per CU; workgroup 0 is the comm workgroup.
+
+1. **Prepare.** The workgroups count their tokens per destination rank and
+   quantise them into a send buffer grouped by destination. A token goes to a
+   rank once, whatever the number of its experts there. They tell each receiver
+   which token goes to which expert.
+2. **Dispatch.** Workgroup 0 puts each destination's run with SDMA, one wave
+   per destination: 16 chunks of 32 rows, so that GEMM1 starts early, then
+   256-row chunks. Between the copies go 4-byte copies of the running chunk
+   count into the receiver's ready word, and behind each run an SDMA signal.
+3. **Layout.** Each receiver builds its expert-major tables from the counts the
+   senders published: an expert's rows by source rank.
+4. **GEMM1.** A scheduler wave lists tiles as their rows land, in 8 lists, one
+   per XCD, so an XCD's L2 keeps its slice of the weights. The workgroups take
+   tiles from their XCD's list and publish each GEMM2 row tile they complete.
+5. **GEMM2 and return.** A workgroup with no GEMM1 tile left takes GEMM2 items,
+   each waiting for its own row tile only; in some calls a part of the
+   workgroups changes over earlier. Workgroup 0 puts the weighted rows back as
+   soon as their tiles are stored, in packets of one size (2 BF16 or 4 FP8
+   rows), and an SDMA signal closes each run. Rows past the send buffer are stored by the CUs.
+6. **Shared expert**, if the launch has one: tiles from per-XCD ticket queues.
+7. **Combine.** After one grid barrier it sums each token's rows. In most calls
+   of 512 tokens or more it does not wait for the whole return: progress words
+   tell how many rows of each run have landed, and a wave sums the tokens whose
+   rows are all in.
+
+Rules the code relies on:
+
+- **A signal behind a run, 160 KB behind a word.** Part of an SDMA copy can land
+  after copies posted behind it on the same queue. So a run ends with a signal
+  (`remote_signal`): an atomic on the peer's `signal_slot`, which the engine
+  writes only once every packet before it has landed. Inside a run a signal
+  would stop the engine each time, so there the ready words and progress words
+  are 4-byte copies, and vouch only for rows with at least 160 KB of their
+  queue's copies behind them (`READY_MARGIN`). In the dispatch exactly one
+  4-byte copy goes between two copies; nowhere do two follow each other on a
+  queue, other than the copy that carries a signal.
+
+  The margin is measured; it is not a documented guarantee of the copy engine.
+  On all links of 8 GPUs, with the other engine of each link busy, a kernel read
+  170 KB copies the moment their word landed: the last 4 KB, and a word in every
+  256 bytes of the rest.
+
+  | Copies behind the data | Trials | Stale reads |
+  |---|---|---|
+  | none | 82.7 M | 33,679, up to 10 us late |
+  | 40 KB | 92.6 M | 158 |
+  | 80 KB | 90.7 M | 0 |
+  | 160 KB | 87.5 M | 0 |
+  | 320 KB | 79.6 M | 0 |
+  | 640 KB | 65.2 M | 0 |
+  | none, a signal in place of the word | 237 M | 0 |
+
+  That was on MI355X (gfx950) with SDMA firmware 12, amdgpu 6.16.13 and ROCm
+  10.1. Another GPU, firmware or driver needs the measurement again.
+- **Written through, read once.** Rows and counters that another workgroup or
+  rank reads are stored with `sc0 sc1`. The reader polls a counter with
+  system-scope loads and touches the lines for the first time after it, so it
+  needs no acquire.
+- **Every rank decides alike.** The path, the number of passes and whether rows
+  may merge on their way back depend on `max_tokens` only. The kernel depends
+  on the rank's own token count too; ranks may run different kernels in one
+  call.
+
+Merged return rows: in calls above a per-layout token count, a token's rows
+from the experts of one rank (up to three) return as one row, their f32 sum
+rounded once more. A row of an expert on the token's own rank and every row of a
+token that names an expert twice return alone. With fp8 rows the merge costs
+GEMM2 time, so each rank decides on the GPU whether its busiest link carries
+enough for it to pay.
+
+Hot experts: with skewed routing one expert can hold 40% of a rank's rows. Its
+tiles then run from every source rank in turn, so its rows return over all
+links at once (from 1024 tokens, 2048 above 64 experts a rank, where GEMM2's
+items are 128 x 512).
+
+## Tuning a layout
+
+- `tuning.py`: the shapes with a tuning of their own, their activation and
+  shared-expert format, and the big path's settings: one `Tuning` record per
+  layout and return-row format; every field has a default that works for any
+  shape. `Builds` picks the kernel of a call from the record, the rank's token
+  count and `max_tokens`.
+- `small_config.py`: the small path. Per token bucket a row every layout starts
+  from, and each layout's differences.
+
+A new shape needs none of them: it runs on the big path with the defaults.
+
+## Numerics
+
+The guide has the rounding points (section 1) and where the shared expert gives
+the bits of the framework's dense path (section 6). Besides:
+
+- Big path, `act="silu"`: `g * v_rcp_f32(1 + exp2(-g log2 e))` (1 ulp) in place
+  of aiter's IEEE division.
+- A NaN in a big-path fp8 return row stays one value; aiter writes a NaN scale
+  for the whole group of 32.
+
+## Benchmark
+
+The tests are in section 9 of the guide. `mega_moe_bench.py` times one or more
+arms of the operator, interleaved in one process:
+
+```bash
+export MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo
+# MiniMax M3 EP8, BF16 against FP8 return rows
+torchrun --standalone --nproc_per_node 8 tests/python/cco/mega_moe_bench.py \
+    --net m3 --arms "bf16:;fp8:comb_rows=fp8"
+# DeepSeek V4.1 Flash EP4 with the fused shared expert, skewed routing
+torchrun --standalone --nproc_per_node 4 tests/python/cco/mega_moe_bench.py \
+    --net flash --shared --routing zipf --tokens 1024,4096,16384
 ```
 
-- `preshuffle_weights(w1, w1_scale, w2, w2_scale)` returns a `MegaMoeWeights`
-  (this rank's experts of one layer). `w1`: `[E/world, 2*I, H/2]`, rows
-  `[gate | up]`. `w2`: `[E/world, H, I/2]`. Both are MX fp4 with e8m0 scales,
-  one per 32 values along K. The op takes weights only as `MegaMoeWeights`, so
-  tensors that were never preshuffled are refused rather than read in the wrong
-  order. The layout is aiter's `shuffle_weight_a16w4` / `shuffle_scale_a16w4`
-  at aiter `bc55ab2cc`: wrap weights already shuffled for aiter's MegaMoE with
-  `MegaMoeWeights.from_aiter(w1, w1_scale, w2, w2_scale)`, which checks the
-  shapes.
-- Weights are bound at construction (`expert_weights=`) or passed per call
-  (`op(..., expert_weights=w)`), so one instance (two windows, two device
-  communicators) can serve every MoE layer of a shape. In a given call every
-  rank passes the same layer's weights; a mismatch is not detected and gives
-  wrong output.
-- Ids are physical expert slots: rank `r` owns experts
-  `[r * E/world, (r+1) * E/world)` and its `MegaMoeWeights` hold exactly
-  those, in order. With EPLB or redundant experts, map logical ids to physical
-  slots before the call; `experts` is the physical count (at most 64 per
-  rank).
-- `x`: bf16 `[T, H]`. `topk_weights`: fp32 `[T, K]`. `topk_ids`: int32
-  `[T, K]`, global expert ids. The argument order is aiter's
-  `MegaMoEV2.forward(x, wts, topk_ids)`. All on the op's device, which must be
-  the current device.
-- `topk_ids == -1` is no expert: the slot adds nothing (a token of only `-1`
-  gets zeros). Ids `>= experts` are undefined. There is no
-  `routed_scaling_factor`: fold it into `topk_weights`.
-- `swiglu_limit=L > 0` gives `silu(min(gate, L)) * clamp(up, -L, L)`, as in
-  DeepSeek-V4; `None` (the default) is plain SwiGLU. The limit is compiled into
-  the kernels, so it belongs to the instance.
-- `m_max` must be a power of two. Every rank calls the op the same number of
-  times. The token count may differ per rank and between calls (0 to
-  `m_max`): a rank with no tokens still calls, with `T = 0`, because the call
-  is collective. There is no padding.
-- `out=`: a caller-owned bf16 `[T, H]` to write. Without it the result is a
-  view of the op's buffer and the next call overwrites it. `stream=`: where to
-  issue (default: the current stream).
-- Calls must not overlap: not two calls of one instance, and not calls of two
-  instances on different streams (each call is a persistent grid that waits
-  for the peers' grids). Two-batch overlap of two layer calls is not possible.
-- A failure is fatal for the communicator. The kernel waits for its peers
-  without a time limit, so if one rank raises before its launch (a refused
-  input, an OOM) or dies, the other ranks wait in the kernel for good, and
-  nothing recovers the communicator. There is no peer-wait timeout yet.
-- Up to four kernel variants (by token count: up to 1024, 2048, 4096, and
-  above) compile at their first call. `warmup()` (collective) compiles all of
-  the ones `m_max` can reach, at load time. After it, any token count and any
-  `out=` buffer can be captured in a CUDA graph with no further call.
-- `stats(reset=True)` returns counters since the last reset, over every layer
-  the instance served, and waits for the device. `p2p_rows`: expert rows that
-  did not fit the return send buffer and took a slower path (CU stores;
-  nothing is lost). `misplaced_rows`: 0 unless the layout has a bug.
-- `vmm_bytes_for(...)` is the `per_rank_vmm` one instance needs: its two
-  windows plus its two device communicators' resources. Add the needs of every
-  other operator on the communicator.
-- The op creates two device communicators that ask for one SDMA queue per
-  peer. A communicator's queue count is fixed by the first device communicator
-  that asks for queues, so create an operator that needs more queues on the
-  same communicator before this one.
+## Performance
 
-## How it works
+MI355X, one node, against aiter `MegaMoEV2` at commit `f1408f7483`
+(2026-12-22) with the same weights and the same return-row format on both
+sides. A time is one layer: the slowest rank's median in a CUDA graph of 8
+layers, each with its own weights. +x% is aiter's time / mori's time - 1
+(negative: mori is slower). aiter's time is the fastest of its instances built
+for 512 or 1024 tokens (decode), 1024, 2048 or 16384 (up to 2048 tokens) and
+4096, 8192 or 16384 (above).
 
-One grid, one 512-thread workgroup per CU. Workgroup 0 is the comm workgroup in
-every phase.
+Decode, T = 1 to 512 tokens a rank, BF16 rows. Cold: 1 GiB is written before
+each run of the graph, so every layer finds its weights cold. Fused: with the
+shared expert, against aiter's faster of its own fused one and routed + dense
+(DeepSeek V4 Pro: routed + dense; aiter's fused one has 32x32 blocks, not V4
+Pro's 128x128):
 
-1. **Prepare.** Every workgroup counts its tokens by (destination rank, first
-   expert there). A token goes to a rank once, whatever the number of its
-   experts there. Each token gets a row in the run for each destination. Then
-   it is quantised to MX fp8 into the send buffer `S`, grouped by destination.
-2. **Dispatch.** Workgroup 0 puts each destination's run in 256-row chunks. Each
-   put carries a remote signal. The first chunks leave before GEMM1 starts,
-   the rest during GEMM1.
-3. **Layout.** Each receiver builds its expert-major tables from the route
-   counts the senders published, so no host round trip is needed.
-4. **GEMM1, ready first.** The tile scheduler hands out M tiles in the order
-   their rows landed. Each tile does SwiGLU and MX fp8 quant, then publishes
-   its GEMM2 row tile.
-5. **GEMM2 in GEMM1's tail.** A workgroup whose GEMM1 tiles are done takes
-   GEMM2 items by ticket. An item waits only for its own 256-row tile, not for
-   the whole of GEMM1. Each row is weighted, quantised to fp8 1x32 and written
-   to `S`. Workgroup 0 puts finished chunks back to the token owners with
-   remote signals. A row past the end of `S` is stored by the CUs into the
-   owner's `comb_inp` instead.
-6. **Handoff.** One grid barrier, then the combine sums each token's top-k rows
-   in fp32 and writes bf16.
+| Layout | Routed | Routed, cold | Fused shared expert | Fused, cold |
+|---|---|---|---|---|
+| DeepSeek V4.1 Flash EP8 | +3% to +9% | +4% to +14% | -1% to +11% | 0% to +13% |
+| DeepSeek V4.1 Flash EP4 | -1% to +6% | +1% to +7% | -2% to +5% | -2% to +7% |
+| DeepSeek V4 Pro EP8 | +1% to +10% | +2% to +11% | +6% to +19% | +6% to +19% |
+| DeepSeek V4 Pro EP4 | 0% to +12% | +1% to +11% | +5% to +11% | +7% to +11% |
+| MiniMax M3 EP8 | +3% to +17% | +3% to +19% | -1% to +24% | +1% to +26% |
+| MiniMax M3 EP4 | 0% to +8% | 0% to +10% | -2% to +6% | 0% to +6% |
+| Kimi K3 EP8 | -1% to +14% | 0% to +15% | +6% to +18% | +5% to +17% |
 
-The op owns two cco windows: the dispatch window and the return window, with
-`comb_inp` behind it. Each window has its own device communicator, so the two
-stages keep separate SDMA signal counters. The two stages share the per-peer
-queue.
+Prefill, routed experts, FP8 rows:
 
-## Limits
+| T | V4.1 Flash EP8 | V4.1 Flash EP4 | V4 Pro EP8 | V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 | Kimi K3 EP8 |
+|---|---|---|---|---|---|---|---|
+| 513 | -4% | +1% | +10% | +16% | +19% | +22% | +10% |
+| 768 | 0% | +2% | +10% | +26% | +41% | +19% | +7% |
+| 1024 | -5% | +1% | +6% | +21% | +16% | +13% | +7% |
+| 2048 | +18% | +5% | +7% | +17% | +21% | +16% | +9% |
+| 4096 | +12% | +17% | +8% | +22% | +27% | +26% | +14% |
+| 8192 | +20% | +17% | +10% | +37% | +44% | +49% | +7% |
+| 16384 | +14% | +21% | +8% | +50% | +60% | +89% | +5% |
 
-- gfx950 only. 2 to 8 ranks in one node (one LSA domain). Measured on 8.
-- At most 64 experts per rank. `topk` up to 16. `hidden` and `inter` must be
-  multiples of 256.
-- `m_max` is at most 32768. GEMM1's tile scheduler keeps one word per M tile
-  of the receive capacity in the comm workgroup's LDS pool (128 KB at 128-row
-  tiles; that workgroup runs no tile). For top-6 on 8 ranks it fits up to
-  32768 for flash and v4_pro (tested to 16384); the constructor raises
-  `ValueError` where it does not fit.
-- Small calls on a large `m_max` cost more: some per-call work scales with the
-  capacity, and if 64-row tiles of the capacity do not fit the scheduler's
-  table (top-6 on 8 ranks: above 16384), small calls use 128-row tiles too.
-  Size `m_max` to the largest batch you serve.
-- The return is always fp8 1x32. aiter's default returns bf16 below a capacity
-  of 1024 tokens per rank. In that range the outputs differ from aiter's
-  default by the fp8 rounding of the expert rows (relL2 about 2.7e-2).
-- NaN: when a 32-value group of GEMM2's output holds a NaN, aiter writes a NaN
-  scale for the whole group. This kernel quantises the other values of the
-  group, so only that element is NaN.
-- The grid is persistent and has grid barriers. A kernel that waits on this
-  one must not run at the same time.
-- The shared expert is not in the launch.
+Prefill, routed experts, BF16 rows:
 
-## Changes from example 14
+| T | V4.1 Flash EP8 | V4.1 Flash EP4 | V4 Pro EP8 | V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 | Kimi K3 EP8 |
+|---|---|---|---|---|---|---|---|
+| 513 | +7% | +6% | +7% | +17% | +33% | +24% | +14% |
+| 768 | +6% | +16% | +9% | +27% | +39% | +21% | +17% |
+| 1024 | +8% | +23% | +10% | +20% | +22% | +23% | +12% |
+| 2048 | +32% | +37% | +21% | +27% | +26% | +39% | +25% |
+| 4096 | +32% | +75% | +20% | +55% | +38% | +68% | +23% |
+| 8192 | +49% | +94% | +31% | +98% | +65% | +116% | +21% |
+| 16384 | +45% | +90% | +29% | +124% | +85% | +111% | - |
 
-- One communicator with two device communicators, in place of two
-  communicators. Timing is the same.
-- The first call runs from zeroed state, with no setup call through the
-  standalone kernels.
-- There is no extra doorbell after each call. Main's SDMA drain re-rings a
-  lost doorbell.
-- One instance serves any token count up to `m_max`, and the count may differ
-  per rank. Example 14 ran one token count per process.
-- The 64 -> 128 tile fallback (above).
-- Development switches that read the environment are gone: the land-offset
-  skew control.
+Prefill and decode with the fused shared expert, BF16 rows:
 
-## Large token counts
+| T | DeepSeek V4.1 Flash EP8 | DeepSeek V4.1 Flash EP4 | DeepSeek V4 Pro EP8 | DeepSeek V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 | MiniMax M3 MXFP4 EP8 | MiniMax M3 MXFP4 EP4 | Kimi K3 EP8 |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | +1% | 0% | +6% | +7% | +5% | +6% | +30% | +23% | +8% |
+| 8 | +9% | +4% | +9% | +6% | +1% | -2% | +32% | +20% | +7% |
+| 16 | +10% | +5% | +9% | +7% | +10% | +1% | +30% | +18% | +7% |
+| 32 | +11% | +3% | +8% | +6% | -1% | +1% | +30% | +16% | +10% |
+| 64 | +8% | +3% | +10% | +6% | -1% | 0% | +31% | +16% | +9% |
+| 96 | -1% | -2% | +11% | +5% | +13% | +3% | +29% | +14% | +7% |
+| 128 | +1% | -2% | +11% | +6% | +17% | +2% | +30% | +14% | +6% |
+| 192 | +8% | +3% | +10% | +7% | +13% | -1% | +22% | +17% | +7% |
+| 256 | +9% | +3% | +10% | +7% | +7% | +1% | +24% | +16% | +9% |
+| 320 | 0% | +4% | +8% | +7% | -1% | +1% | +20% | +19% | +18% |
+| 384 | 0% | +3% | +10% | +8% | +13% | +1% | +31% | +16% | +15% |
+| 448 | +4% | +3% | +17% | +11% | +17% | +2% | +28% | +16% | +15% |
+| 512 | +1% | +4% | +19% | +11% | +24% | +2% | +29% | +15% | +18% |
+| 513 | +2% | +11% | +16% | +16% | +45% | +40% | +42% | +34% | +28% |
+| 768 | -3% | +18% | +14% | +23% | +43% | +34% | +38% | +37% | +28% |
+| 1024 | +7% | +30% | +10% | +19% | +23% | +35% | +31% | +42% | +14% |
+| 2048 | +33% | +43% | +19% | +32% | +25% | +44% | +28% | +47% | +19% |
+| 4096 | +24% | +68% | +15% | +47% | +34% | +68% | +39% | +68% | +15% |
+| 8192 | +40% | +85% | +25% | +80% | +50% | +94% | +56% | +103% | +14% |
+| 16384 | +37% | +80% | +24% | +92% | +66% | +100% | +70% | +104% | - |
 
-Four changes after example 14, for large token counts per rank:
+Ranks with different token counts, up to 700 / 2048 / 8192 tokens a rank:
 
-- GEMM1's SiLU is `g * v_rcp_f32(1 + exp2(-g log2 e))`. The IEEE division's
-  fallback path caused VGPR spill reloads (126 -> 23 scratch loads).
-- Prepare: the plan's reservation is the return value of its `hist` atomic
-  (no cursor round). Each quant pass walks only its own tokens, from lists in
-  LDS. The route staging is sorted by destination, with one 16-byte store per
-  route.
-- Layout: wave 0 of each block does the route-flag acquire, then a block
-  barrier. The `hist` rendezvous (B1) has no acquire; `hist` is read with
-  system-scope loads.
-- GEMM1's tile scheduler keeps its table in the comm workgroup's LDS pool, not
-  in its A-scale LDS. flash now fits `m_max` 16384 and 32768 (was 8192), and
-  small calls on `m_max` 8192 and 16384 use 64-row tiles (flash, 128 tokens at
-  `m_max` 8192: 346 -> 317 us).
+| Layout | FP8 rows | BF16 rows |
+|---|---|---|
+| DeepSeek V4.1 Flash EP8 | -2% / +13% / +36% | +5% / +25% / +53% |
+| DeepSeek V4.1 Flash EP4 | -1% / +11% / +18% | +10% / +55% / +78% |
+| DeepSeek V4 Pro EP8 | +12% / +2% / +8% | +11% / +18% / +50% |
+| DeepSeek V4 Pro EP4 | +9% / +14% / +46% | +12% / +41% / +69% |
+| MiniMax M3 EP8 | +26% / +13% / +48% | +36% / +18% / +72% |
+| MiniMax M3 EP4 | +21% / +29% / +39% | +23% / +40% / +42% |
+| Kimi K3 EP8 | +8% / +10% / -2% | +23% / +35% / +28% |
 
-flash, EP8, `m_max` 8192, one MI355X node. Layer time is the slowest rank's
-median of 30 graph replays, 5 interleaved rounds. The table is for the first
-three changes; with the fourth, these times are within run-to-run noise:
+Skewed routing (`--routing zipf`: the busiest rank gets about twice the rows of
+an average one), mean of 24 routings, FP8 rows:
 
-| tokens per rank | before (ms) | after (ms) | change (median of rounds) |
-|---:|---:|---:|---:|
-| 2048 | 0.668 | 0.660 | -10.2 us (-1.5 %), faster in 4 / 5 rounds |
-| 4096 | 1.079 | 1.036 | -43.5 us (-4.0 %), 5 / 5 |
-| 8192 | 1.930 | 1.823 | -108.0 us (-5.6 %), 5 / 5 |
+| T | V4.1 Flash EP8 | V4.1 Flash EP4 | V4 Pro EP8 | V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 | Kimi K3 EP8 |
+|---|---|---|---|---|---|---|---|
+| 513 | -10% | +2% | +3% | +8% | +29% | +17% | +8% |
+| 1024 | -4% | +4% | +9% | +23% | +39% | +28% | +11% |
+| 2048 | +12% | +26% | +9% | +64% | +58% | +68% | +13% |
+| 4096 | +10% | +9% | +8% | +75% | +73% | +82% | +15% |
+| 8192 | +17% | +11% | +9% | +87% | +84% | +92% | +13% |
+| 16384 | +13% | +6% | +9% | +100% | +93% | +106% | +12% |
 
-## Validation
+BF16 rows:
 
-- `tests/python/cco/test_mega_moe_op.py` (8 ranks) checks against a torch
-  reference that emulates the three MX fp8 rounding points:
-  - one instance, token counts 1, 128, 777, 1024 and 4096;
-  - graph replay with fresh inputs;
-  - back-to-back calls with a late rank and a different token count per rank;
-  - 16384 tokens per rank at `m_max=16384`;
-  - the self-test;
-  - what the constructor refuses, with SDMA on and off.
-
-  Per-row relative error is at most 1.9 % (tolerance 8 %). relL2 is at most
-  0.65 %, 0.35 % at 4096 tokens. The `v_rcp` SiLU does not change these
-  figures. Before these changes it passed under FlyDSL 0.4.0, 0.4.1 and 0.5.5;
-  with them it is tested under 0.5.0 only. The SiLU's `rocdl.rcp` was in use
-  before too.
-- With the IEEE-division SiLU, bit for bit against aiter `MegaMoEV2` (dev
-  script, not shipped): flash and
-  v4_pro, 1 to 8192 tokens, on `m_max` 256 to 8192. Each run covers:
-  - several token counts in one process;
-  - uneven counts per rank;
-  - 4 calls back to back with no host sync, including 8192 / 256 / 1 mixed;
-  - graph replay and a soak of 1000 replays of a 4-call graph;
-  - example 14's boundary-crossing chain with a held rank.
-
-  The weight preshuffle is checked against aiter's shuffles.
+| T | V4.1 Flash EP8 | V4.1 Flash EP4 | V4 Pro EP8 | V4 Pro EP4 | MiniMax M3 EP8 | MiniMax M3 EP4 | Kimi K3 EP8 |
+|---|---|---|---|---|---|---|---|
+| 513 | -4% | +11% | +3% | +8% | +32% | +25% | +10% |
+| 1024 | +6% | +25% | +11% | +48% | +55% | +54% | +18% |
+| 2048 | +24% | +54% | +15% | +115% | +86% | +100% | +20% |
+| 4096 | +29% | +55% | +20% | +129% | +109% | +118% | +24% |
+| 8192 | +29% | +67% | +23% | +145% | +121% | +127% | +23% |
+| 16384 | +32% | +71% | +24% | +145% | +135% | +137% | - |
 
 ## Files
 
-| file | |
+| File | |
 |---|---|
-| `op.py` | `MegaMoeOp`: windows, tables, builds, the call |
-| `weights.py` | `preshuffle_weights` |
-| `fused.py` | the one-launch kernel: stage1 phase, GEMM2 phase, handoff, combine |
-| `dispatch.py` | prepare, SDMA dispatch, device-side arm, layout, tile scheduler |
-| `gemm1.py`, `tile_hoist.py` | GEMM1 over the landed rows (ready-first, tile-loop changes) |
-| `lever2.py` | GEMM2 row-tile readiness inside GEMM1's tail |
-| `gemm2.py` | the 8-wave GEMM2 with SDMA return puts |
-| `stage2.py` | the return window layout, the SDMA helpers, the combine |
-| `_vendor/` | the aiter helpers, copied |
+| `op.py` | `MegaMoeOp`: checks, windows and buffers, the call |
+| `tuning.py`, `small_config.py` | the tuned shapes and the big path's settings; the small path's |
+| `weights.py` | the weight types and their preshuffle |
+| `fused.py` | the big path's kernel: its phases in one launch |
+| `dispatch.py`, `receive.py` | prepare and SDMA puts; the receiver's tables and the tile scheduler |
+| `gemm1.py`, `gemm1_tile.py` | GEMM1 over the landed rows |
+| `gemm2.py`, `gemm2_tables.py`, `gemm2_epilogue.py` | GEMM2 and the return puts; its tables; its epilogue, with merged rows |
+| `combine.py` | the return window and the combine |
+| `small.py` | the small path: its window, capacity rule and launches |
+| `shared_small.py`, `shared_mx.py`, `shared_bf16.py` | the shared expert: small path; big path in MXFP8 / MXFP4; Kimi K3's in BF16 |
+| `device.py` | device helpers of the big path: barriers, lane moves, the row tiles' ready counters |
+| `_vendor/` | aiter's small-input kernel (`small/`) and kernel helpers |

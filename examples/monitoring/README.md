@@ -72,3 +72,30 @@ the failure this dashboard replaced.
 `umbp_backends.json` uses `node` and `tier`, populated from
 `mori_umbp_client_capacity_total_bytes` — a metric every live deployment
 publishes, so the pickers fill in as soon as one client registers.
+
+## Client lookup latency
+
+`mori_umbp_client_lookup_calls_total` counts completed nonempty lookup batches on
+initialized clients. `mori_umbp_client_lookup_seconds_total` accumulates their
+wall time in seconds. Both use `op="exists|contains"` and `phase="total|local"`.
+`Exists` counts once as `exists`; duplicate keys do not add calls. Misses, RPC
+failures and malformed responses still count as queries.
+
+`total` covers local lookup, key classification, an optional Master RPC and
+result merging. `local` covers only an executed `PeerPool::Lookup` or
+`PeerPool::BatchContains` call. Route-first queries do not produce local
+observations. Zero series are seeded before traffic; they are not observations.
+Local time is part of total: do not add the two or subtract their averages to
+infer RPC latency, since their call populations can differ. For Master RPC
+latency, use the existing `mori_umbp_master_client_rpc_latency_seconds` histogram.
+
+Mean batch latency in seconds over five minutes, with matching labels:
+
+```promql
+sum by (node, op, phase) (rate(mori_umbp_client_lookup_seconds_total[5m]))
+/
+sum by (node, op, phase) (rate(mori_umbp_client_lookup_calls_total[5m]))
+```
+
+The existing component publishing tick exports these counters to the master or
+the masterless node's sink. Without either destination, lookup timing is disabled.

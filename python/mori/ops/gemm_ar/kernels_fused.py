@@ -113,6 +113,7 @@ from ._gemm_a8w8_8wave import (
     wait_barrier,
 )
 from ._mxfp8_scale_lds import Mxfp8ScaleLds
+from .layout import PIPE_TICKETS, pipe_counter_slots
 
 
 def _acquire_peer_lock(lock_ptr):
@@ -1284,21 +1285,22 @@ def compile_fused_gemm_scatter(
                 "pipe_groups needs emit_put: the reduce waits on the signals the "
                 "puts carry"
             )
-        if pipe_groups > 4 or ws > 4 or chunks % pipe_groups:
+        if pipe_groups > PIPE_TICKETS or chunks % pipe_groups:
             raise ValueError(
-                f"pipe_groups={pipe_groups} must be <= 4 and divide chunks={chunks}, "
-                f"at world_size <= 4 (got {ws})"
+                f"pipe_groups={pipe_groups} must be <= {PIPE_TICKETS} and divide "
+                f"chunks={chunks}"
             )
-        if cfg.gather_bands < 8:
+        if cfg.gather_bands < pipe_counter_slots(ws):
             raise ValueError(
                 "pipe_groups keeps its counters in the gather's band counters: "
-                f"gather_bands must be >= 8, got {cfg.gather_bands}"
+                f"gather_bands must be >= {pipe_counter_slots(ws)} at world_size {ws}, "
+                f"got {cfg.gather_bands}"
             )
         _kname_tag += f"g{pipe_groups}"
     # The pipe's counters, in this shape's gather band counters (unused without
-    # fuse_reduce_push, which the pipe excludes): 4 group tickets for the reduce, then
-    # one posted-chunk count per destination.
-    pipe_posted_off = cfg.gather_counter_off + 4 * 4
+    # fuse_reduce_push, which the pipe excludes): PIPE_TICKETS group tickets for the
+    # reduce, then one posted-chunk count per destination (pipe_counter_slots).
+    pipe_posted_off = cfg.gather_counter_off + PIPE_TICKETS * 4
     pipe_group_chunks = chunks // pipe_groups if pipe_groups else 0
 
     _kname = (
