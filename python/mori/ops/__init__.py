@@ -43,6 +43,7 @@ _LAZY_SUBMODULES = {
     "ag_gemm_gfx1250",
     "dispatch_combine_kiwi",
     "dispatch_combine_v2",
+    "eplb",
     "gemm_a2a",
     "gemm_a2a_gfx1250",
     "gemm_ag",
