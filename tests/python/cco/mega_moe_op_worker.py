@@ -213,7 +213,9 @@ def setup():
 
 def record_layer(net, shared, ranks, tokens, us):
     """One layer's time for the nightly's perf report (nothing unless ``$MORI_PERF_OUT`` is set)."""
-    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    tests = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if tests not in sys.path:
+        sys.path.append(tests)
     from perf_report import record_perf
 
     params = dict(net=net, shared=shared or "", ranks=ranks, tokens=str(tokens))

@@ -338,6 +338,7 @@ jobs:
 
       - &wheel-install
         name: Install wheel (from artifact)
+        id: install
         run: |
           $CT exec $CONTAINER bash -c "
             pip install $GITHUB_WORKSPACE/_wheels/amd_mori-*.whl
@@ -1063,7 +1064,7 @@ jobs:
             ct: podman
             hsa_use_svm: 0  # as test-wheel-internode
     env: *internode-env
-    timeout-minutes: 120
+    timeout-minutes: 130  # twelve launches of up to 10
     steps:
       - *reset-wheel-workspace
       - *internode-checkout
@@ -1081,14 +1082,17 @@ jobs:
           # cache: 16 token counts up to 16384 and 12 drawn ones against a torch
           # reference, then every case; 4000 graph replays of fixed and drawn token
           # counts; the times. The date seeds the draws: a failure's log has the
-          # arguments that repeat it.
+          # arguments that repeat it. A failure ends its launch, not the night. The
+          # longest launch takes 5 to 6 minutes.
           DRAW="--draw 12 --seed $(date -u +%Y%m%d)"
+          RC=0
           for NET in flash:fp8 v4_pro:fp8 m3:fp4 k3:bf16; do
             for RUN in "$DRAW" "--stress 4000 $DRAW" "--bench --t 1,16,64,256,1024,4096,16384"; do
-              MEGA_MOE_TIMEOUT=1500 bash tools/run_mega_moe_internode.sh --net ${NET%:*} --shared ${NET#*:} $RUN
+              MEGA_MOE_TIMEOUT=600 bash tools/run_mega_moe_internode.sh --net ${NET%:*} --shared ${NET#*:} $RUN || RC=1
               sleep 1
             done
           done
+          exit $RC
 
       - name: Upload perf data
         if: always()
@@ -1145,16 +1149,19 @@ jobs:
               $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_op.py"
 
       - name: MegaMoeOp times
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
+          RC=0
           for RUN in "8 flash" "4 flash" "8 v4_pro" "4 v4_pro" "8 m3" "4 m3" "8 k3"; do
             set -- $RUN
             echo "=== mega_moe_bench net=$2 ranks=$1 ==="
             $CT exec -e MORI_ENABLE_SDMA=1 $CONTAINER bash -c "\
-              cd /tmp && timeout 900 torchrun --standalone --nproc-per-node $1 \
+              cd /tmp && timeout 300 torchrun --standalone --nproc-per-node $1 \
                 $GITHUB_WORKSPACE/tests/python/cco/mega_moe_bench.py --net $2 --shared \
-                --tokens 1,16,64,256,1024,4096,16384"
+                --tokens 1,16,64,256,1024,4096,16384" || RC=1
             sleep 5
           done
+          exit $RC
 
       - *wheel-perf-owner
 
@@ -1221,7 +1228,8 @@ jobs:
         run: |
           python3 tools/perf/build_report.py \
             --input-dir perf_in \
-            --output-dir perf_report
+            --output-dir perf_report \
+            --run-id "$GITHUB_RUN_ID"
           cat perf_report/report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload perf report

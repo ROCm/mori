@@ -1175,10 +1175,12 @@ jobs:
           # reference, then every case of the test (RDMA words ahead of their data, data
           # that never comes, uneven rows, exact wires, refusals, ...). About half of a
           # run compiles kernels, as the FlyDSL cache starts empty.
+          RC=0
           for NET in $NETS; do
-            bash tools/run_mega_moe_internode.sh --net ${NET%:*} --shared ${NET#*:} --m-max 4096 --t 1,200,1024,4096
+            bash tools/run_mega_moe_internode.sh --net ${NET%:*} --shared ${NET#*:} --m-max 4096 --t 1,200,1024,4096 || RC=1
             sleep 1
           done
+          exit $RC
 
       - name: Cleanup node1
         if: always()
