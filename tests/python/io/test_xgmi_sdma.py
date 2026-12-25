@@ -1,0 +1,501 @@
+# Copyright © Advanced Micro Devices, Inc. All rights reserved.
+#
+# MIT License
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""XGMI transfers on the SDMA engines (XgmiBackendConfig.sdma_copy)."""
+
+import ctypes
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+import torch
+import torch.multiprocessing as mp
+
+from mori.io import (
+    BackendType,
+    EngineDesc,
+    IOEngine,
+    IOEngineConfig,
+    MemoryDesc,
+    MemoryLocationType,
+    StatusCode,
+    XgmiBackendConfig,
+    XgmiSdmaCopy,
+)
+
+pytestmark = pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
+
+GUARD = 4096
+# Under and over the size up to which hipMemcpy copies with a kernel, and odd sizes.
+SIZES = [1, 7, 4096, 65537, (1 << 20) - 3, (8 << 20) + 5, 20 << 20]
+
+
+def make_engine(key, mode=XgmiSdmaCopy.REQUIRE, relay=False):
+    engine = IOEngine(key=key, config=IOEngineConfig(host="", port=0))
+    engine.create_backend(
+        BackendType.XGMI, XgmiBackendConfig(sdma_copy=mode, sdma_relay=relay)
+    )
+    return engine
+
+
+def make_pair(key, mode=XgmiSdmaCopy.REQUIRE):
+    a, b = make_engine(f"{key}_a", mode), make_engine(f"{key}_b", mode)
+    a.register_remote_engine(b.get_engine_desc())
+    b.register_remote_engine(a.get_engine_desc())
+    return a, b
+
+
+def wait_ok(status):
+    status.Wait()
+    assert status.Succeeded(), status.Message()
+
+
+@pytest.mark.parametrize("op", ("write", "read"))
+@pytest.mark.parametrize("path", ("session", "engine"))
+def test_segments_land_and_gaps_stay(op, path):
+    a, b = make_pair(f"sdma_{op}_{path}")
+    offsets, at = [], GUARD
+    for size in SIZES:
+        offsets.append(at)
+        at += size + GUARD
+    src = torch.randint(1, 256, (at,), dtype=torch.uint8, device="cuda:0")
+    dst = torch.zeros(at, dtype=torch.uint8, device="cuda:1")
+    local, remote = (src, dst) if op == "write" else (dst, src)
+    for dev in (0, 1):
+        torch.cuda.synchronize(dev)
+    local_mem, remote_mem = a.register_torch_tensor(local), b.register_torch_tensor(
+        remote
+    )
+    uid = a.allocate_transfer_uid()
+    if path == "session":
+        session = a.create_session(local_mem, remote_mem)
+        status = getattr(session, f"batch_{op}")(offsets, offsets, SIZES, uid)
+    else:
+        status = getattr(a, f"batch_{op}")(
+            [local_mem], [offsets], [remote_mem], [offsets], [SIZES], [uid]
+        )[0]
+    wait_ok(status)
+    want = torch.zeros(at, dtype=torch.uint8)
+    for offset, size in zip(offsets, SIZES):
+        want[offset : offset + size] = src[offset : offset + size].cpu()
+    assert torch.equal(dst.cpu(), want)
+
+
+def run_batches(op):
+    """Segments of 16 to 64 KiB, which go to ROCr many at a time, among others."""
+    a, b = make_pair(f"sdma_batch_{op}")
+    sizes = [16 << 10, (64 << 10) + 1, 20001, 64 << 10, (16 << 10) - 1, 40 << 10] * 1500
+    offsets, at = [], GUARD
+    for size in sizes:
+        offsets.append(at)
+        at += size + 64
+    data = torch.randint(1, 256, (at,), dtype=torch.uint8)
+    src, dst = data.to("cuda:0"), torch.zeros(at, dtype=torch.uint8, device="cuda:1")
+    local, remote = (src, dst) if op == "write" else (dst, src)
+    mems = a.register_torch_tensor(local), b.register_torch_tensor(remote)
+    for dev in (0, 1):
+        torch.cuda.synchronize(dev)
+    session = a.create_session(*mems)
+    uid = a.allocate_transfer_uid()
+    wait_ok(getattr(session, f"batch_{op}")(offsets, offsets, sizes, uid))
+    want = torch.zeros(at, dtype=torch.uint8)
+    for offset, size in zip(offsets, sizes):
+        want[offset : offset + size] = data[offset : offset + size]
+    assert torch.equal(dst.cpu(), want)
+
+
+def rocr_copies_in_batches():
+    with open("/proc/self/maps") as maps:
+        path = next(line.split()[-1] for line in maps if "libhsa-runtime64" in line)
+    return hasattr(ctypes.CDLL(path), "hsa_amd_memory_async_batch_copy")
+
+
+@pytest.mark.parametrize("op", ("write", "read"))
+@pytest.mark.parametrize("b2b", (None, "0"), ids=("batches", "one_by_one"))
+def test_small_segments(op, b2b):
+    env = {"MORI_IO_LOG_LEVEL": "trace"}
+    if b2b:
+        env["HSA_SDMA_LINEAR_B2B"] = b2b
+    out = in_a_process_of_its_own(f"batches_{op}", **env)
+    assert "RESULT ok" in out, out[-4000:]
+    if rocr_copies_in_batches():
+        assert ("submissions of the SDMA batch copy" in out) == (b2b is None)
+
+
+def test_many_source_tensors_to_every_peer():
+    """The shape of an expert migration: one call, separate source tensors, one buffer per peer."""
+    peers = range(1, torch.cuda.device_count())
+    a = make_engine("sdma_fan_a")
+    row, sources, targets = 3 << 20, [], []
+    args = [[], [], [], [], [], []]
+    for peer in peers:
+        b = make_engine(f"sdma_fan_{peer}")
+        a.register_remote_engine(b.get_engine_desc())
+        dst = torch.zeros(4 * row, dtype=torch.uint8, device=f"cuda:{peer}")
+        targets.append((b, dst, b.register_torch_tensor(dst)))
+    for t in range(4):
+        src = torch.randint(
+            0, 256, (len(targets) * row,), dtype=torch.uint8, device="cuda:0"
+        )
+        sources.append((src, a.register_torch_tensor(src)))
+    for dev in range(torch.cuda.device_count()):
+        torch.cuda.synchronize(dev)
+    for i, (_, _, dst_mem) in enumerate(targets):
+        for t, (_, src_mem) in enumerate(sources):
+            values = (src_mem, [i * row], dst_mem, [t * row], [row])
+            for column, value in zip(args, (*values, a.allocate_transfer_uid())):
+                column.append(value)
+    for status in a.batch_write(*args):
+        wait_ok(status)
+    for i, (_, dst, _) in enumerate(targets):
+        want = torch.cat([src[i * row : (i + 1) * row].cpu() for src, _ in sources])
+        assert torch.equal(dst.cpu(), want), f"peer {i + 1}"
+
+
+def run_skewed(op, may_refuse=False, sizes=((5 << 20) + 4099, 300 << 10)):
+    """One call between GPU 0 and every other GPU, most bytes with GPU 1."""
+    a = make_engine("skewed_a", relay=True)
+    rows = [12, 2, 4, 3, 5, 4, 6][: torch.cuda.device_count() - 1]
+    checks, args = [], [[], [], [], [], [], []]
+    for peer, count in enumerate(rows, start=1):
+        b = make_engine(f"skewed_{peer}", relay=True)
+        a.register_remote_engine(b.get_engine_desc())
+        for size in sizes:
+            data = torch.randint(0, 256, (count, size), dtype=torch.uint8)
+            here, there = (
+                (data.to("cuda:0"), torch.zeros_like(data, device=f"cuda:{peer}"))
+                if op == "write"
+                else (torch.zeros_like(data, device="cuda:0"), data.to(f"cuda:{peer}"))
+            )
+            local, remote = a.register_torch_tensor(here), b.register_torch_tensor(
+                there
+            )
+            # Rows in another order on the other side, so that they stay separate segments.
+            mine = [i * size for i in range(count)]
+            theirs = [(count - 1 - i) * size for i in range(count)]
+            values = (local, mine, remote, theirs, [size] * count)
+            for column, value in zip(args, (*values, a.allocate_transfer_uid())):
+                column.append(value)
+            keep = (here, there, b)
+            checks.append((data, there if op == "write" else here, keep))
+    for dev in range(torch.cuda.device_count()):
+        torch.cuda.synchronize(dev)
+    for status, (data, dst, _) in zip(getattr(a, f"batch_{op}")(*args), checks):
+        status.Wait()
+        if may_refuse and "does not map both ends" in status.Message():
+            continue
+        assert status.Succeeded(), status.Message()
+        assert torch.equal(dst.cpu(), data.flip(0))
+
+
+needs_relay = pytest.mark.skipif(
+    torch.cuda.device_count() < 3, reason="requires 3 GPUs"
+)
+
+
+def in_a_process_of_its_own(what, **env):
+    done = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), what],
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    return done.stdout + done.stderr
+
+
+@needs_relay
+@pytest.mark.parametrize("op", ("write", "read"))
+def test_relays_take_load_off_the_busiest_link(op):
+    out = in_a_process_of_its_own(f"skewed_{op}", MORI_IO_LOG_LEVEL="trace")
+    assert "RESULT ok" in out, out[-4000:]
+    relayed = [int(n) for n in re.findall(r"issued on SDMA, .*relayed=(\d+)", out)]
+    assert relayed[0] > 0, "nothing of the most loaded transfer went through a relay"
+
+
+@needs_relay
+def test_small_batches_open_no_relay():
+    """A relay takes a hardware queue, which others may need."""
+    out = in_a_process_of_its_own("small", MORI_IO_LOG_LEVEL="trace")
+    assert "RESULT ok" in out, out[-4000:]
+    assert out.count("New SDMA route") == torch.cuda.device_count() - 1, out[-4000:]
+
+
+@needs_relay
+def test_memory_a_gpu_does_not_map_is_not_copied_by_it():
+    """Other GPUs may map none or a part of the memory of expandable segments. A GPU that copied
+    the rest would fault, which hangs the copy or ends the process."""
+    conf = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}
+    out = in_a_process_of_its_own("expandable", **conf)
+    assert "RESULT ok" in out, out[-4000:]
+
+
+def _slot_owner(conn, slot_bytes, rounds):
+    """Child: two receive slots in uncached memory of its own, checked after every write."""
+    try:
+        torch.cuda.set_device(1)
+        torch.zeros(1, device="cuda:1")
+        from mori.jit.hip_driver import _get_hip_lib
+
+        ptr = ctypes.c_void_p()
+        uncached = 0x3  # hipDeviceMallocUncached
+        err = _get_hip_lib().hipExtMallocWithFlags(
+            ctypes.byref(ptr), ctypes.c_size_t(2 * slot_bytes), uncached
+        )
+        assert err == 0, err
+        engine = make_engine("sdma_slots_target")
+        mem = engine.register_memory(
+            ptr.value, 2 * slot_bytes, 1, MemoryLocationType.GPU
+        )
+        out = torch.empty(slot_bytes, dtype=torch.uint8, device="cuda:1")
+        conn.send((engine.get_engine_desc().pack(), mem.pack()))
+        bad = 0
+        for i in range(rounds):
+            want = conn.recv()
+            # A kernel reads the slot, as the commit of a migrated layer does.
+            src = _view(ptr.value + (i % 2) * slot_bytes, slot_bytes, 1)
+            out.copy_(src)
+            bad += int((out != want).sum())
+            conn.send("read")
+        conn.send(bad)
+        conn.recv()
+    except Exception as e:  # the parent fails on what it receives
+        conn.send(repr(e))
+
+
+def _view(ptr, nbytes, device):
+    storage = torch._C._construct_storage_from_data_pointer(
+        ptr, torch.device("cuda", device), nbytes
+    )
+    return torch.empty(0, dtype=torch.uint8, device=f"cuda:{device}").set_(storage)
+
+
+def test_two_slots_reused_across_processes():
+    slot_bytes, rounds = 48 << 20, 24
+    ctx = mp.get_context("spawn")
+    conn, child_conn = ctx.Pipe()
+    child = ctx.Process(target=_slot_owner, args=(child_conn, slot_bytes, rounds))
+    child.start()
+    child_conn.close()
+    try:
+        assert conn.poll(120), "the target process did not come up"
+        got = conn.recv()
+        assert isinstance(got, tuple), got
+        engine = make_engine("sdma_slots_initiator")
+        engine.register_remote_engine(EngineDesc.unpack(got[0]))
+        remote = MemoryDesc.unpack(got[1])
+        src = torch.empty(slot_bytes, dtype=torch.uint8, device="cuda:0")
+        mem = engine.register_torch_tensor(src)
+        for i in range(rounds):
+            src.fill_(i * 7 % 251 + 1)
+            torch.cuda.synchronize(0)
+            uid = engine.allocate_transfer_uid()
+            wait_ok(engine.write(mem, 0, remote, (i % 2) * slot_bytes, slot_bytes, uid))
+            conn.send(i * 7 % 251 + 1)
+            assert conn.poll(60), "the target process did not answer"
+            answer = conn.recv()
+            assert answer == "read", answer
+        assert conn.poll(60)
+        assert conn.recv() == 0, "stale or wrong bytes in a reused slot"
+        conn.send("done")
+    finally:
+        child.join(30)
+        if child.is_alive():
+            child.kill()
+
+
+def _buffer_owner(conn, nbytes):
+    try:
+        engine = make_engine("sdma_dereg_target")
+        buf = torch.zeros(nbytes, dtype=torch.uint8, device="cuda:1")
+        torch.cuda.synchronize(1)
+        mem = engine.register_torch_tensor(buf)
+        conn.send((engine.get_engine_desc().pack(), mem.pack()))
+        conn.recv()
+        conn.send(bool((buf == 9).all()))
+        conn.recv()
+    except Exception as e:
+        conn.send(repr(e))
+
+
+@pytest.mark.parametrize("relay", (False, True), ids=("direct", "relays"))
+@pytest.mark.parametrize("keep_status", (True, False), ids=("kept", "dropped"))
+def test_deregistering_the_peer_waits_for_copies_in_flight(keep_status, relay):
+    """Closing the peer's mapping under a running copy would fault the GPU and end the process."""
+    nbytes = 1 << 30
+    ctx = mp.get_context("spawn")
+    conn, child_conn = ctx.Pipe()
+    child = ctx.Process(target=_buffer_owner, args=(child_conn, nbytes))
+    child.start()
+    child_conn.close()
+    try:
+        assert conn.poll(120), "the target process did not come up"
+        got = conn.recv()
+        assert isinstance(got, tuple), got
+        engine = make_engine("sdma_dereg_initiator", relay=relay)
+        desc = EngineDesc.unpack(got[0])
+        engine.register_remote_engine(desc)
+        src = torch.full((nbytes,), 9, dtype=torch.uint8, device="cuda:0")
+        torch.cuda.synchronize(0)
+        mem = engine.register_torch_tensor(src)
+        uid = engine.allocate_transfer_uid()
+        args = [mem], [[0]], [MemoryDesc.unpack(got[1])], [[0]], [[nbytes]], [uid]
+        (status,) = engine.batch_write(*args)
+        assert status.InProgress(), "too small to be in flight here"
+        if not keep_status:
+            del status
+        engine.deregister_remote_engine(desc)
+        if keep_status:
+            wait_ok(status)
+        conn.send("check")
+        assert conn.poll(60)
+        assert conn.recv() is True, "the write did not finish"
+        conn.send("done")
+    finally:
+        child.join(30)
+        if child.is_alive():
+            child.kill()
+
+
+@pytest.mark.parametrize("relay", (False, True), ids=("direct", "relays"))
+def test_closing_an_engine_waits_for_copies_within_it(relay):
+    engine = make_engine("sdma_own", relay=relay)
+    src = torch.full((1 << 30,), 9, dtype=torch.uint8, device="cuda:0")
+    dst = torch.zeros_like(src, device="cuda:1")
+    torch.cuda.synchronize(0)
+    torch.cuda.synchronize(1)
+    mems = engine.register_torch_tensor(src), engine.register_torch_tensor(dst)
+    uid = engine.allocate_transfer_uid()
+    (status,) = engine.batch_write(
+        [mems[0]], [[0]], [mems[1]], [[0]], [[src.numel()]], [uid]
+    )
+    assert status.InProgress(), "too small to be in flight here"
+    del status, engine
+    landed = bool((dst == 9).all())  # not in the assert: pytest would print the tensors
+    assert landed, "the engine went away before its copy finished"
+
+
+@needs_relay
+def test_batches_race_a_deregistration():
+    a, b = make_engine("sdma_race_a", relay=True), make_engine(
+        "sdma_race_b", relay=True
+    )
+    desc, size = b.get_engine_desc(), 4 << 20
+    src = torch.ones(size, dtype=torch.uint8, device="cuda:0")
+    dst = torch.zeros(size, dtype=torch.uint8, device="cuda:1")
+    mems = a.register_torch_tensor(src), b.register_torch_tensor(dst)
+    a.register_remote_engine(desc)
+    stop, wrong, done = threading.Event(), [], []
+
+    def write():
+        while not stop.is_set():
+            uid = a.allocate_transfer_uid()
+            (status,) = a.batch_write(
+                [mems[0]], [[0]], [mems[1]], [[0]], [[size]], [uid]
+            )
+            status.Wait()
+            if status.Succeeded():
+                done.append(uid)
+            elif status.Code() not in (
+                StatusCode.ERR_BAD_STATE,
+                StatusCode.ERR_NOT_FOUND,
+            ):
+                wrong.append(status.Message())
+
+    writers = [threading.Thread(target=write) for _ in range(4)]
+    for writer in writers:
+        writer.start()
+    for _ in range(300):
+        a.deregister_remote_engine(desc)
+        a.register_remote_engine(desc)
+        time.sleep(0.001)
+    stop.set()
+    for writer in writers:
+        writer.join(60)
+        assert not writer.is_alive()
+    assert done and not wrong, wrong[:3]
+
+
+@pytest.mark.parametrize("mode", ("PREFER", "REQUIRE"))
+def test_one_gpu_has_no_link_to_use(mode):
+    engine = make_engine(f"sdma_same_{mode}", getattr(XgmiSdmaCopy, mode))
+    src = torch.randint(0, 256, (8192,), dtype=torch.uint8, device="cuda:0")
+    dst = torch.zeros_like(src)
+    torch.cuda.synchronize(0)
+    mems = engine.register_torch_tensor(src), engine.register_torch_tensor(dst)
+    uid = engine.allocate_transfer_uid()
+    status = engine.write(mems[0], 0, mems[1], 0, 8192, uid)
+    status.Wait()
+    if mode == "REQUIRE":
+        assert status.Failed()
+        assert "SDMA copy not started" in status.Message()
+    else:
+        assert status.Succeeded(), status.Message()
+        assert torch.equal(src.cpu(), dst.cpu())
+
+
+def _child_told_not_to_use_sdma(mode):
+    a, b = make_pair("sdma_env", getattr(XgmiSdmaCopy, mode))
+    src = torch.randint(0, 256, (2 << 20,), dtype=torch.uint8, device="cuda:0")
+    dst = torch.zeros_like(src, device="cuda:1")
+    torch.cuda.synchronize(0)
+    torch.cuda.synchronize(1)
+    mems = a.register_torch_tensor(src), b.register_torch_tensor(dst)
+    status = a.write(mems[0], 0, mems[1], 0, src.numel(), a.allocate_transfer_uid())
+    status.Wait()
+    if status.Failed():
+        print("RESULT failed:", status.Message())
+    else:
+        print("RESULT equal:", torch.equal(src.cpu(), dst.cpu()))
+
+
+@pytest.mark.parametrize("mode", ("PREFER", "REQUIRE"))
+@pytest.mark.parametrize("env", ("HSA_ENABLE_PEER_SDMA=0", "HSA_REV_COPY_DIR=1"))
+def test_rocr_told_to_copy_another_way(env, mode):
+    """ROCr would then copy with a kernel, or on the other GPU, without saying so. Trying an
+    engine is a copy too."""
+    name, value = env.split("=")
+    out = in_a_process_of_its_own(mode, **{name: value, "MORI_IO_LOG_LEVEL": "trace"})
+    refused = f"RESULT failed: XGMI: SDMA copy not started: {env}"
+    assert (refused if mode == "REQUIRE" else "RESULT equal: True") in out, out[-4000:]
+    assert "New SDMA route" not in out, "an engine was tried"
+
+
+if __name__ == "__main__":
+    what = sys.argv[1]
+    if what == "expandable":
+        run_skewed("write", may_refuse=True)
+        print("RESULT ok")
+    elif what == "small":
+        run_skewed("write", sizes=[4 << 10])
+        print("RESULT ok")
+    elif what.startswith("batches_"):
+        run_batches(what[len("batches_") :])
+        print("RESULT ok")
+    elif what.startswith("skewed_"):
+        run_skewed(what[len("skewed_") :])
+        print("RESULT ok")
+    else:
+        _child_told_not_to_use_sdma(what)
