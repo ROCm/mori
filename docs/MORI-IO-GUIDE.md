@@ -243,6 +243,8 @@ for status in statuses:
   when it has a batch copy (ROCm 7.14 has, 7.1 has not; `HSA_SDMA_LINEAR_B2B=0` turns this off): 42 to 53 GB/s, but on
   one engine, so for all peers together. Smaller segments are slow, 1.2 GB/s at 8 KiB. Segments contiguous on both
   sides are merged.
+- **First use.** The first transfer to a peer opens the hardware queues of its engines: 30 to 80 ms, once per peer and
+  process. Make one before serving starts.
 - **Link load.** Transfers to different peers run at once and fill their xGMI links, which the model's own transfers
   use too. To leave room for them, split a large migration into rounds of one `batch_write` each and start the
   rounds on a clock: a share of every peer's bytes per round, so that all links finish together.
