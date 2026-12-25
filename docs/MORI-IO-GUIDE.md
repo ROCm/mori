@@ -239,8 +239,10 @@ for status in statuses:
   destination of a peer in another process needs one: PyTorch memory has none with `expandable_segments:True`.
   Keep both ends allocated until the transfer has finished; `hipFree` does not wait for it.
 - **Segment size.** Each segment costs about 7 us besides its bytes. On MI355X one link moves 57 GB/s in 8 MiB
-  segments, 45 GB/s in 1 MiB ones and 9 GB/s in 64 KiB ones, so this suits large segments such as expert weights.
-  Segments contiguous on both sides are merged.
+  segments, 45 GB/s in 1 MiB ones and 16 GB/s in 128 KiB ones. Segments of 16 to 64 KiB go to ROCr many at a time
+  when it has a batch copy (ROCm 7.14 has, 7.1 has not; `HSA_SDMA_LINEAR_B2B=0` turns this off): 42 to 53 GB/s, but on
+  one engine, so for all peers together. Smaller segments are slow, 1.2 GB/s at 8 KiB. Segments contiguous on both
+  sides are merged.
 - **Link load.** Transfers to different peers run at once and fill their xGMI links, which the model's own transfers
   use too. To leave room for them, split a large migration into rounds of one `batch_write` each and start the
   rounds on a clock: a share of every peer's bytes per round, so that all links finish together.
@@ -260,8 +262,12 @@ config = XgmiBackendConfig(sdma_copy=XgmiSdmaCopy.REQUIRE, sdma_relay=True)
 - **Who can relay.** A GPU that is visible to the calling process and maps both ends. Every GPU does for memory from
   `hipMalloc` and PyTorch's default allocator. With `expandable_segments:True` only the tensor's own GPU does, so such
   a source is not relayed. When no GPU can relay, the transfer goes direct, with one warning.
+- **Which segments.** The largest first. Those of 16 to 64 KiB that go in batches are not relayed.
 - **More traffic.** Relayed bytes cross two links. An expert migration over 8 GPUs moves about 7% more in total, over
   links of every GPU.
+- **Warm up.** The first batch that needs a relay for a peer opens its hardware queue, which takes about 40 ms. A call
+  that needs ten new ones takes 0.4 s, and all of them on 8 GPUs 1.7 s, once per process. Migrate a few layers before
+  serving starts.
 - **Read or write.** Both are equally fast with relays, but reads take fewer hardware queues. An SDMA engine has 8 for
   all processes, and a process keeps those it has used. With 8 processes, reads take 2 per engine. Writes take up to 7
   on every second engine. When the model uses SDMA too, for example in a fused operator, prefer reads, or let the

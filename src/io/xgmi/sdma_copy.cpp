@@ -21,6 +21,7 @@
 // SOFTWARE.
 #include "src/io/xgmi/sdma_copy.hpp"
 
+#include <dlfcn.h>
 #include <hip/hip_runtime_api.h>
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
@@ -31,6 +32,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <thread>
 #include <tuple>
@@ -102,6 +104,26 @@ std::unordered_map<std::string, Agent> BuildAgents() {
       },
       &agents);
   return agents;
+}
+
+// The first CPU, for copies between a GPU and host memory.
+hsa_agent_t HostAgent() {
+  static const hsa_agent_t host = [] {
+    hsa_agent_t found{};
+    hsa_iterate_agents(
+        [](hsa_agent_t handle, void* data) {
+          hsa_device_type_t type;
+          if (hsa_agent_get_info(handle, HSA_AGENT_INFO_DEVICE, &type) != HSA_STATUS_SUCCESS ||
+              type != HSA_DEVICE_TYPE_CPU) {
+            return HSA_STATUS_SUCCESS;
+          }
+          *static_cast<hsa_agent_t*>(data) = handle;
+          return HSA_STATUS_INFO_BREAK;
+        },
+        &found);
+    return found;
+  }();
+  return host;
 }
 
 const std::unordered_map<std::string, Agent>& Agents() {
@@ -229,7 +251,70 @@ bool EnvIs(const char* name, const char* wanted) {
   return value != nullptr && std::string(value) == wanted;
 }
 
+// ROCr's batch copy: many segments in one submission and with one signal. For segments of 16 to
+// 64 KiB it puts them back to back on one engine of the copying GPU, whatever the peer, so that
+// they do not pay for a copy of their own each (about 7 us). Outside that range, or with
+// HSA_SDMA_LINEAR_B2B=0, it spreads them in a way that is slower than single copies.
+constexpr size_t kBatchMinBytes = 16 << 10;
+constexpr size_t kBatchMaxBytes = 64 << 10;
+constexpr size_t kBatchEntries = 4096;  // in one submission
+constexpr uint32_t kBatchEngine = 1;    // ROCr's first one
+
+#ifdef HSA_AMD_MEMORY_COPY_OP_VERSION
+using BatchCopyFn = decltype(&hsa_amd_memory_async_batch_copy);
+// Looked up, not linked: the ROCr that runs can be older than the one mori was built with.
+BatchCopyFn BatchCopy() {
+  static const auto fn =
+      reinterpret_cast<BatchCopyFn>(dlsym(RTLD_DEFAULT, "hsa_amd_memory_async_batch_copy"));
+  return fn;
+}
+
+hsa_status_t PostBatch(const CopySegment* const* segments, size_t count, const SdmaRoute& route,
+                       hsa_signal_t signal) {
+  std::vector<void*> src(count);
+  std::vector<void*> dst(count);
+  std::vector<size_t> size(count);
+  std::vector<hsa_agent_t> to(count, hsa_agent_t{route.other});
+  for (size_t i = 0; i < count; ++i) {
+    src[i] = reinterpret_cast<void*>(segments[i]->src);
+    dst[i] = reinterpret_cast<void*>(segments[i]->dst);
+    size[i] = segments[i]->size;
+  }
+  hsa_amd_memory_copy_op_t op{};
+  op.version = HSA_AMD_MEMORY_COPY_OP_VERSION;
+  op.type = HSA_AMD_MEMORY_COPY_OP_LINEAR;
+  op.num_entries = static_cast<uint16_t>(count);
+  op.completion_signal = signal;
+  op.src_agent = hsa_agent_t{route.gpu};
+  op.src_list = src.data();
+  op.dst_list = dst.data();
+  op.dst_agent_list = to.data();
+  op.size_list = size.data();
+  return BatchCopy()(&op, 1, 0, nullptr);
+}
+#else
+void* BatchCopy() { return nullptr; }
+hsa_status_t PostBatch(const CopySegment* const*, size_t, const SdmaRoute&, hsa_signal_t) {
+  return HSA_STATUS_ERROR;
+}
+#endif
+
+// Whether batches of this GPU run on SDMA: its first engine too may have no free queue.
+bool BatchesRunOnSdma(uint64_t gpu) {
+  static std::mutex mu;
+  static auto* known = new std::map<uint64_t, bool>();
+  std::lock_guard<std::mutex> lock(mu);
+  const auto [it, isNew] = known->try_emplace(gpu, false);
+  if (isNew) it->second = TryEngine(hsa_agent_t{gpu}, HostAgent(), kBatchEngine);
+  return it->second;
+}
+
 }  // namespace
+
+bool CopiesInBatch(size_t bytes) {
+  static const bool available = BatchCopy() != nullptr && !EnvIs("HSA_SDMA_LINEAR_B2B", "0");
+  return available && bytes >= kBatchMinBytes && bytes <= kBatchMaxBytes;
+}
 
 std::string SdmaUnavailableReason() {
   for (const char* name : {"HSA_ENABLE_SDMA", "HSA_ENABLE_PEER_SDMA"}) {
@@ -360,23 +445,54 @@ std::shared_ptr<SdmaCopy> SdmaCopy::Submit(const std::vector<RoutedCopy>& copies
   std::shared_ptr<SdmaCopy> copy(new SdmaCopy());
   copy->startNs_ = NowNs();
   copy->pending_.reserve(copies.size());
-  std::unordered_map<const SdmaRoute*, size_t> posted;  // the engines of a route take turns
-  for (const auto& [route, segment] : copies) {
+  // Posts one submission. False, with the reason in `copy`, when it did not go out.
+  auto post = [&](const char* call, const auto& submit) {
     hsa_signal_t signal{};
     if (!Signals().Acquire(&signal)) {
       copy->error_ = "hsa_amd_signal_create failed";
-      break;
+      return false;
     }
     hsa_signal_store_relaxed(signal, 1);
-    // Whole, not cut: one copy of 64 MiB is faster than eight on both engines.
-    const uint32_t engine = route->engines[posted[route]++ % route->engines.size()];
-    const hsa_status_t status = PostCopy(segment, *route, engine, signal);
-    if (status != HSA_STATUS_SUCCESS) {
+    if (const hsa_status_t status = submit(signal); status != HSA_STATUS_SUCCESS) {
       Signals().Release(signal);
-      copy->error_ = "hsa_amd_memory_async_copy_on_engine status " + std::to_string(status);
-      break;
+      copy->error_ = std::string(call) + " status " + std::to_string(status);
+      return false;
     }
     copy->pending_.push_back(signal.handle);
+    return true;
+  };
+
+  std::map<const SdmaRoute*, std::vector<const CopySegment*>> small;
+  for (const auto& [route, segment] : copies) {
+    if (CopiesInBatch(segment.size)) small[route].push_back(&segment);
+  }
+  for (auto it = small.begin(); it != small.end();) {
+    const bool batch = it->second.size() > 1 && BatchesRunOnSdma(it->first->gpu);
+    it = batch ? std::next(it) : small.erase(it);
+  }
+  bool ok = true;
+  for (const auto& batch : small) {
+    const std::vector<const CopySegment*>& segments = batch.second;
+    for (size_t at = 0; ok && at < segments.size(); at += kBatchEntries) {
+      const size_t count = std::min(kBatchEntries, segments.size() - at);
+      ok = post("hsa_amd_memory_async_batch_copy", [&](hsa_signal_t signal) {
+        return PostBatch(&segments[at], count, *batch.first, signal);
+      });
+    }
+  }
+  if (ok && !small.empty()) {
+    MORI_IO_TRACE("XGMI: {} submissions of the SDMA batch copy", copy->pending_.size());
+  }
+  std::unordered_map<const SdmaRoute*, size_t> posted;  // the engines of a route take turns
+  for (const RoutedCopy& one : copies) {
+    if (!ok) break;
+    if (CopiesInBatch(one.segment.size) && small.count(one.route) > 0) continue;
+    // Whole, not cut: one copy of 64 MiB is faster than eight on both engines.
+    const std::vector<uint32_t>& engines = one.route->engines;
+    const uint32_t engine = engines[posted[one.route]++ % engines.size()];
+    ok = post("hsa_amd_memory_async_copy_on_engine", [&](hsa_signal_t signal) {
+      return PostCopy(one.segment, *one.route, engine, signal);
+    });
   }
   if (!copy->error_.empty()) {
     Latch("could not be started (" + copy->error_ + ")");

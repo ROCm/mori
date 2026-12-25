@@ -783,7 +783,7 @@ void XgmiBackend::BatchReadWriteTogether(const std::vector<BatchTransfer>& trans
     for (const Item& item : items) {
       const size_t peer = indexOf(item.session->remoteDevice);
       for (const MergedSeg& segment : item.segments) {
-        if (peer < bytes.size()) bytes[peer] += segment.sz;
+        if (peer < bytes.size() && !xgmi::CopiesInBatch(segment.sz)) bytes[peer] += segment.sz;
       }
     }
     auto helps = [](const Item& item, int device) {
@@ -818,7 +818,9 @@ void XgmiBackend::BatchReadWriteTogether(const std::vector<BatchTransfer>& trans
       if (isNew) {
         for (Item& item : items) {
           if (item.session->remoteDevice != devices[share.peer]) continue;
-          for (MergedSeg& segment : item.segments) pieces.push_back({&segment, &item});
+          for (MergedSeg& segment : item.segments) {
+            if (!xgmi::CopiesInBatch(segment.sz)) pieces.push_back({&segment, &item});
+          }
         }
         std::sort(pieces.begin(), pieces.end(), smallerFirst);
       }
@@ -853,8 +855,9 @@ void XgmiBackend::BatchReadWriteTogether(const std::vector<BatchTransfer>& trans
         }
       }
       for (const MergedSeg& segment : item.segments) {
-        if (segment.sz > 0)
-          item.copies.push_back({route.get(), session.Addresses(segment, isRead)});
+        if (segment.sz == 0) continue;
+        const auto& way = xgmi::CopiesInBatch(segment.sz) ? session.sdma.direct : route;
+        item.copies.push_back({way.get(), session.Addresses(segment, isRead)});
       }
       if (!session.IssueSdma(item.copies, item.relayed, item.transfer->status, item.transfer->id,
                              isRead, &error)) {

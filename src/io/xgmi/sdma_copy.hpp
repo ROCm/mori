@@ -55,6 +55,10 @@ uint64_t GpuHandle(const std::string& busId);
 // and other GPUs than the tensor's may map some of them only.
 std::vector<uint64_t> GpusMapping(const void* ptr, size_t size);
 
+// Whether several segments of this size to one peer go to ROCr in one submission. They run one
+// after the other on one engine of the route's GPU, so a relay does not make them faster.
+bool CopiesInBatch(size_t bytes);
+
 struct RoutedCopy {
   const SdmaRoute* route;
   CopySegment segment;

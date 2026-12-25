@@ -103,6 +103,47 @@ def test_segments_land_and_gaps_stay(op, path):
     assert torch.equal(dst.cpu(), want)
 
 
+def run_batches(op):
+    """Segments of 16 to 64 KiB, which go to ROCr many at a time, among others."""
+    a, b = make_pair(f"sdma_batch_{op}")
+    sizes = [16 << 10, (64 << 10) + 1, 20001, 64 << 10, (16 << 10) - 1, 40 << 10] * 1500
+    offsets, at = [], GUARD
+    for size in sizes:
+        offsets.append(at)
+        at += size + 64
+    data = torch.randint(1, 256, (at,), dtype=torch.uint8)
+    src, dst = data.to("cuda:0"), torch.zeros(at, dtype=torch.uint8, device="cuda:1")
+    local, remote = (src, dst) if op == "write" else (dst, src)
+    mems = a.register_torch_tensor(local), b.register_torch_tensor(remote)
+    for dev in (0, 1):
+        torch.cuda.synchronize(dev)
+    session = a.create_session(*mems)
+    uid = a.allocate_transfer_uid()
+    wait_ok(getattr(session, f"batch_{op}")(offsets, offsets, sizes, uid))
+    want = torch.zeros(at, dtype=torch.uint8)
+    for offset, size in zip(offsets, sizes):
+        want[offset : offset + size] = data[offset : offset + size]
+    assert torch.equal(dst.cpu(), want)
+
+
+def rocr_copies_in_batches():
+    with open("/proc/self/maps") as maps:
+        path = next(line.split()[-1] for line in maps if "libhsa-runtime64" in line)
+    return hasattr(ctypes.CDLL(path), "hsa_amd_memory_async_batch_copy")
+
+
+@pytest.mark.parametrize("op", ("write", "read"))
+@pytest.mark.parametrize("b2b", (None, "0"), ids=("batches", "one_by_one"))
+def test_small_segments(op, b2b):
+    env = {"MORI_IO_LOG_LEVEL": "trace"}
+    if b2b:
+        env["HSA_SDMA_LINEAR_B2B"] = b2b
+    out = in_a_process_of_its_own(f"batches_{op}", **env)
+    assert "RESULT ok" in out, out[-4000:]
+    if rocr_copies_in_batches():
+        assert ("submissions of the SDMA batch copy" in out) == (b2b is None)
+
+
 def test_many_source_tensors_to_every_peer():
     """The shape of an expert migration: one call, separate source tensors, one buffer per peer."""
     peers = range(1, torch.cuda.device_count())
@@ -449,6 +490,9 @@ if __name__ == "__main__":
         print("RESULT ok")
     elif what == "small":
         run_skewed("write", sizes=[4 << 10])
+        print("RESULT ok")
+    elif what.startswith("batches_"):
+        run_batches(what[len("batches_") :])
         print("RESULT ok")
     elif what.startswith("skewed_"):
         run_skewed(what[len("skewed_") :])
