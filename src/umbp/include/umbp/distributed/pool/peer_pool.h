@@ -41,6 +41,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "umbp/distributed/metrics/transition_delay_metrics.h"
 #include "umbp/distributed/pool/pool_policy.h"
 #include "umbp/distributed/pool/pool_rules.h"
 #include "umbp/distributed/pool/tier_transition.h"
@@ -260,6 +261,10 @@ class PeerPool {
   std::optional<uint32_t> PlacementBackend(const std::string& key) const;
   size_t PlacementCount() const;
   TierTransitionMetrics TransitionMetrics() const;
+  // How long queued transitions sat before their first byte moved, by stage.
+  // Read once per metrics tick from the publishing thread, with no pool lock:
+  // the pool lock is one of the things being timed.
+  const TransitionDelayCounterArray& TransitionDelays() const { return transition_delays_; }
   // Reads this peer served, by the logical tier that held the key. Says whether
   // a tier policy is actually keeping hot data where it was supposed to.
   std::map<std::string, uint64_t> TierReadHits() const;
@@ -414,6 +419,11 @@ class PeerPool {
     bool for_read = false;
     // Retries keep this token. Inline promotions have token zero.
     uint64_t token = 0;
+    // When this attempt went on transition_queue_, which is what the queue
+    // stage is charged from. Re-stamped on a retry: the backoff between
+    // attempts is not time the job spent waiting for a worker. Unset for a job
+    // that never queued, which makes its TransitionDelayTimer inert.
+    std::chrono::steady_clock::time_point queued_at{};
   };
 
   // What the copy phase needs, resolved while the pool lock is still held.
@@ -495,7 +505,9 @@ class PeerPool {
   // Plans under `lock`, releases it for the byte copy, then reacquires it to
   // publish the outcome. Holding it across the copy would stall every
   // allocate / commit / resolve on the peer for the duration of an SSD write.
-  TierTransitionResult RunTransition(std::unique_lock<std::mutex>& lock, const TransitionJob& job);
+  // `delay` is charged only if the plan was valid and the move succeeded.
+  TierTransitionResult RunTransition(std::unique_lock<std::mutex>& lock, const TransitionJob& job,
+                                     TransitionDelayTimer& delay);
 
   BackendRegistry* backends_;
   std::unique_ptr<PoolPolicy> policy_;
@@ -561,6 +573,12 @@ class PeerPool {
   // SetEvictionWatermarks replaces them.
   std::vector<LocalEvictionWatermarks> tier_watermarks_;
   TierTransitionMetrics transition_metrics_;
+  // Written by the transition worker alone, inside operation_mutex_ because
+  // that is where it publishes the outcome anyway, and read by the metrics
+  // tick from outside it. Plain relaxed atomics, so neither side takes a lock
+  // for the counters themselves: the one thing these numbers must not do is
+  // make the contention they report worse.
+  TransitionDelayCounterArray transition_delays_;
   std::map<std::string, uint64_t> tier_read_hits_;
   // Invalidates a resolve plan if a clear completed while it was dispatched.
   uint64_t clear_epoch_ = 0;
