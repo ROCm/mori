@@ -30,7 +30,8 @@ Process sharing and cross-node discovery are separate decisions.
 
 The master also keeps a [directory of the L1 pools](design-l1-master.md) of
 the standalone servers: which of them hold a block in HBM, and which one
-writes it. It routes nothing by it.
+writes it. It routes nothing by it. A store that has to evict is named the
+blocks some server still holds in HBM, to drop first.
 
 The [master protocol](../distributed/proto/umbp.proto) and
 [peer protocol](../distributed/proto/umbp_peer.proto) define the wire formats.
