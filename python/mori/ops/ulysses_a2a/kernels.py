@@ -19,8 +19,9 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""The copies of :class:`UlyssesA2AOp` and the wait for them. Thread ``p`` serves peer
-``p``; every copy is one group's heads, ``rows`` rows of ``width`` bytes."""
+"""The copies of :class:`UlyssesA2AOp` and the wait for them. Work-group ``p`` serves peer
+``p``: the lanes of one wave would post one after the other. Every copy is one group's
+heads, ``rows`` rows of ``width`` bytes."""
 
 # No `from __future__ import annotations`: FlyDSL needs the types at trace time.
 import flydsl.compiler as flyc
@@ -42,12 +43,11 @@ def build_kernels(world_size: int, rank: int):
     ``wait`` ends once every peer has sent ``count`` signals here and, with ``drain``,
     this rank's own copies are done.
     """
-    block = [world_size, 1, 1]
 
     def kernel(name):
         return flyc.kernel(
             name=f"mori_ulysses_a2a_{name}_w{world_size}_r{rank}",
-            known_block_size=block,
+            known_block_size=[1, 1, 1],
         )
 
     @kernel("push_inputs")
@@ -64,7 +64,7 @@ def build_kernels(world_size: int, rank: int):
         width: Int64,
         groups: Int32,
     ):
-        peer = fx.thread_idx.x
+        peer = fx.block_idx.x
         sdma = cco.DevComm(dev_comm).sdma()
         recv = cco.CachedWindow(win).lsa_ptr(peer)
         operands = (q, q_pitch), (k, k_pitch), (v, v_pitch)
@@ -85,9 +85,7 @@ def build_kernels(world_size: int, rank: int):
                         height=rows,
                         qid=QUEUE,
                         remote_signal=i == 2,
-                        aggregate=True,
                     )
-                sdma.commit(peer, QUEUE)
 
     @kernel("push_output")
     def push_output_kernel(
@@ -99,7 +97,7 @@ def build_kernels(world_size: int, rank: int):
         width: Int64,
         groups: Int32,
     ):
-        peer = fx.thread_idx.x
+        peer = fx.block_idx.x
         sdma = cco.DevComm(dev_comm).sdma()
         result = cco.CachedWindow(win).lsa_ptr(peer, dst_off)
         if peer != rank:
@@ -118,7 +116,7 @@ def build_kernels(world_size: int, rank: int):
 
     @kernel("wait")
     def wait_kernel(dev_comm: Int64, count: Int32, drain: Int32):
-        peer = fx.thread_idx.x
+        peer = fx.block_idx.x
         sdma = cco.DevComm(dev_comm).sdma()
         if peer != rank:
             # A doorbell can be lost (cco.hpp, ccoSdmaKickQueue) and only its sender can
@@ -152,7 +150,7 @@ def build_kernels(world_size: int, rank: int):
     ):
         push_inputs_kernel(
             dev_comm, win, q, k, v, q_pitch, k_pitch, v_pitch, rows, width, groups
-        ).launch(grid=(1, 1, 1), block=block, stream=stream)
+        ).launch(grid=(world_size, 1, 1), block=(1, 1, 1), stream=stream)
 
     @flyc.jit
     def push_output(
@@ -166,7 +164,7 @@ def build_kernels(world_size: int, rank: int):
         stream: fx.Stream = fx.Stream(None),
     ):
         push_output_kernel(dev_comm, win, out, dst_off, rows, width, groups).launch(
-            grid=(1, 1, 1), block=block, stream=stream
+            grid=(world_size, 1, 1), block=(1, 1, 1), stream=stream
         )
 
     @flyc.jit
@@ -177,7 +175,7 @@ def build_kernels(world_size: int, rank: int):
         stream: fx.Stream = fx.Stream(None),
     ):
         wait_kernel(dev_comm, count, drain).launch(
-            grid=(1, 1, 1), block=block, stream=stream
+            grid=(world_size, 1, 1), block=(1, 1, 1), stream=stream
         )
 
     return push_inputs, push_output, wait
