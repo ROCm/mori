@@ -161,6 +161,10 @@ class MasterClient : public MetricSink {
   void StopHeartbeat();
   // Wake the heartbeat thread immediately to drain pending KV events.
   void FlushHeartbeat();
+  // Send the heartbeat on the caller's thread and return once the master has
+  // applied it, for a caller that must not let the master's index lag behind
+  // a change it just made.  False if it could not be sent.
+  bool SendHeartbeatNow();
 
   // Call ClearLocal on every bound backend first, including SSD. On failure, keep writes gated
   // until a retry confirms both the empty full sync and external KV revocation.
