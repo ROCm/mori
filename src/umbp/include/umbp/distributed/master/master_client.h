@@ -56,6 +56,7 @@ class HeartbeatResponse;
 namespace mori::umbp {
 
 class PeerPool;
+class ScopedRpcTimer;
 
 inline constexpr std::size_t kMasterClientMaxPendingHistograms = 15000;
 
@@ -94,6 +95,12 @@ class MasterClient : public MetricSink {
   // After a RegisterSelf that found no master: the heartbeat thread registers
   // once one answers, and tells it every key this node has stored by then.
   void RegisterWhenReachable();
+  // Whether a call failed because the master is down, cut off or stuck, rather
+  // than because of what it answered.
+  static bool NoAnswer(const grpc::Status& status) {
+    return status.error_code() == grpc::StatusCode::UNAVAILABLE ||
+           status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED;
+  }
 
   // --- Router ---
 
@@ -283,6 +290,16 @@ class MasterClient : public MetricSink {
   uint64_t hb_last_acked_seq_ = 0;
   // Force the next tick to send a full-sync (reseed master's view).
   bool full_sync_pending_ = false;
+
+  // Set while the master does not answer.  Calls made for the application then
+  // fail at once: each would otherwise cost its caller, an engine's scheduler for
+  // one, a whole deadline.  The heartbeat thread keeps asking and clears it.
+  std::atomic<bool> master_silent_{false};
+  void SetMasterSilent(const grpc::Status& status);
+  // Such a call: grpc::Status rpc(grpc::ClientContext*).  One that is not made
+  // leaves no trace in `timer`.
+  template <typename Rpc>
+  grpc::Status Call(ScopedRpcTimer& timer, int timeout_ms, Rpc&& rpc);
 
   void HeartbeatLoop();
   // Brings the master up to date with this node, registering it again first

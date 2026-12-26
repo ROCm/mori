@@ -41,6 +41,15 @@ cover both sides.
 Neither side has to start first. A node that finds no master serves its own
 engine and joins when one answers.
 
+## A master that does not answer
+
+A node goes on as a cache of its own: puts are stored on it, and reads and
+lookups see what it holds. The master hears of the new keys when it is back.
+One call waits for a master that is stuck or cut off
+(`UMBP_MASTER_RPC_TIMEOUT_MS`). The calls after it do not ask until a
+heartbeat gets through, since an engine's scheduler would otherwise wait that
+long for every request.
+
 ## Choosing a deployment
 
 Use a master for discovery across nodes. A [masterless pool](../../../tests/cpp/umbp/distributed/test_no_master.cpp)

@@ -1324,7 +1324,7 @@ TEST_P(SimClusterApiTest, PublicShareAndRangedOffloadRunRealControlRpcs) {
 }
 
 // Neither the master nor its nodes have to start first: a node that finds no master joins once
-// one is up, and tells a new one what it holds.
+// one is up, and tells a new one what it holds. Meanwhile it is a cache of its own.
 TEST_P(SimClusterApiTest, MasterMayStartLastAndRestart) {
   StopMaster();
   auto owner = Client(Node("owner"), GetParam());
@@ -1334,10 +1334,11 @@ TEST_P(SimClusterApiTest, MasterMayStartLastAndRestart) {
   ASSERT_TRUE(reader->RegisterMemory(received, kPage));
   std::vector<std::string> keys;
   for (int round = 0; round < 3; ++round) {
-    StartMaster();
     keys.push_back("round-" + std::to_string(round));
-    ASSERT_TRUE(Await([&] { return owner->Put(keys.back(), ptr_, kPage); })) << keys.back();
-    ASSERT_TRUE(owner->Flush());
+    ASSERT_TRUE(owner->Put(keys.back(), ptr_, kPage));
+    ASSERT_TRUE(owner->Get(keys.back(), ptr_, kPage));
+    ASSERT_FALSE(reader->Get(keys.back(), received, kPage));
+    StartMaster();
     for (const auto& key : keys)
       ASSERT_TRUE(Await([&] { return reader->Get(key, received, kPage); })) << key;
     StopMaster();
