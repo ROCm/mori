@@ -28,7 +28,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -49,6 +51,13 @@ namespace {
 
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
+
+// Read once a process, on the first call.
+const bool kShortTimeouts = [] {
+  setenv("UMBP_MASTER_RPC_TIMEOUT_MS", "500", 1);
+  setenv("UMBP_RPC_SHUTDOWN_TIMEOUT_MS", "500", 1);
+  return true;
+}();
 
 bool WaitFor(const std::function<bool()>& done, std::chrono::milliseconds timeout) {
   for (const auto end = Clock::now() + timeout; !done(); std::this_thread::sleep_for(10ms)) {
@@ -179,6 +188,20 @@ TEST_F(MasterRestartTest, NewMasterSoonKnowsEveryKeyAgain) {
   }
 }
 
+// gRPC's own pause between two attempts to connect has grown to 4 s by then.
+TEST_F(MasterRestartTest, LongOutageDoesNotDelayTheReconnect) {
+  StartMaster();
+  Node node(Address(), "node");
+  ASSERT_TRUE(node.client->RegisterSelf({}).ok());
+  node.client->StartHeartbeat();
+  StopMaster();
+  const auto keys = Keys("k-", 10);
+  node.Put(keys);
+  std::this_thread::sleep_for(6s);
+  StartMaster();
+  EXPECT_TRUE(WaitFor([&] { return Known(keys); }, 1800ms));
+}
+
 TEST_F(MasterRestartTest, NodeStartedBeforeItsMasterJoinsWhenItAnswers) {
   Node node(Address(), "early");
   ASSERT_EQ(node.client->RegisterSelf({}).error_code(), grpc::StatusCode::UNAVAILABLE);
@@ -226,10 +249,14 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
     server_ = builder.BuildAndStart();
     address_ = "127.0.0.1:" + std::to_string(port);
   }
-  ~FakeMaster() override { server_->Shutdown(std::chrono::system_clock::now() + 200ms); }
+  ~FakeMaster() override {
+    stuck = false;
+    server_->Shutdown(std::chrono::system_clock::now() + 200ms);
+  }
 
-  grpc::Status RegisterClient(grpc::ServerContext*, const ::umbp::RegisterClientRequest*,
+  grpc::Status RegisterClient(grpc::ServerContext* ctx, const ::umbp::RegisterClientRequest*,
                               ::umbp::RegisterClientResponse* resp) override {
+    WhileStuck(ctx);
     std::lock_guard<std::mutex> lock(mu);
     if (away) return Away();
     if (known) return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "");
@@ -246,8 +273,9 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
     keys.clear();
     return grpc::Status::OK;
   }
-  grpc::Status Heartbeat(grpc::ServerContext*, const ::umbp::HeartbeatRequest* req,
+  grpc::Status Heartbeat(grpc::ServerContext* ctx, const ::umbp::HeartbeatRequest* req,
                          ::umbp::HeartbeatResponse* resp) override {
+    WhileStuck(ctx);
     std::lock_guard<std::mutex> lock(mu);
     if (away) return Away();
     if (!known) {
@@ -280,6 +308,18 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
     }
     return grpc::Status::OK;
   }
+  grpc::Status BatchLookup(grpc::ServerContext* ctx, const ::umbp::BatchLookupRequest* req,
+                           ::umbp::BatchLookupResponse* resp) override {
+    WhileStuck(ctx);
+    for (int i = 0; i < req->keys_size(); ++i) resp->add_found(true);
+    return grpc::Status::OK;
+  }
+  grpc::Status MatchExternalKv(grpc::ServerContext* ctx, const ::umbp::MatchExternalKvRequest*,
+                               ::umbp::MatchExternalKvResponse* resp) override {
+    WhileStuck(ctx);
+    resp->add_matches()->set_node_id("someone");
+    return grpc::Status::OK;
+  }
   grpc::Status RevokeAllExternalKvBlocksForNode(
       grpc::ServerContext*, const ::umbp::RevokeAllExternalKvBlocksForNodeRequest*,
       ::umbp::RevokeAllExternalKvBlocksForNodeResponse*) override {
@@ -296,6 +336,7 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
     *field = value;
   }
 
+  std::atomic<bool> stuck{false};  // takes calls, answers none
   std::mutex mu;
   bool known = false;
   bool away = false;  // answers nothing but UNAVAILABLE
@@ -308,6 +349,9 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
   std::string address_;
 
  private:
+  void WhileStuck(grpc::ServerContext* ctx) const {
+    while (stuck && !ctx->IsCancelled()) std::this_thread::sleep_for(5ms);
+  }
   static grpc::Status Away() { return grpc::Status(grpc::StatusCode::UNAVAILABLE, "away"); }
   std::unique_ptr<grpc::Server> server_;
 };
@@ -386,6 +430,38 @@ TEST_F(HeartbeatRecoveryTest, ClearDuringAnOutageKeepsTheNodeUsable) {
   Put({"new"});
   master_.Set(&master_.away, false);
   EXPECT_TRUE(WaitFor([&] { return master_.Has({"new"}); }, 5s));
+}
+
+// Runs `call` a number of times against a stuck master: what an engine that looks
+// up one request after another goes through.
+template <typename Call>
+void ExpectOneTimeout(FakeMaster& master, Call&& call) {
+  master.stuck = true;
+  auto calls = std::async(std::launch::async, [&] {
+    for (int i = 0; i < 20; ++i) EXPECT_FALSE(call());
+  });
+  EXPECT_EQ(calls.wait_for(1500ms), std::future_status::ready) << "calls wait for the master";
+  master.stuck = false;
+  calls.wait();
+  EXPECT_TRUE(WaitFor(call, 2s));
+}
+
+TEST_F(HeartbeatRecoveryTest, StuckMasterCostsTheEngineOneTimeout) {
+  ExpectOneTimeout(master_, [&] {
+    std::vector<bool> found;
+    return node_.client->BatchLookup({"k"}, &found).ok() && found == std::vector<bool>{true};
+  });
+}
+
+TEST(WorkerIdentityTest, StuckMasterCostsTheEngineOneTimeout) {
+  FakeMaster master;
+  standalone::ExternalKvIdentityClient::Config config;
+  config.master_address = master.address_;
+  config.node_id = "worker";
+  config.node_address = "127.0.0.1";
+  standalone::ExternalKvIdentityClient identity(config);
+  ASSERT_TRUE(identity.Start());
+  ExpectOneTimeout(master, [&] { return identity.MatchExternalKv({"hash"}).size() == 1; });
 }
 
 // ---------------------------------------------------------------------------

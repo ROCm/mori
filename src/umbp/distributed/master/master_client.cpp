@@ -56,6 +56,16 @@ int RpcShutdownTimeoutMs() {
   return v;
 }
 
+// What one call may cost the engine when the master does not answer.  Every
+// later one fails at once (MasterClient::Call).
+int MasterRpcTimeoutMs() {
+  static const int v =
+      static_cast<int>(GetEnvMilliseconds("UMBP_MASTER_RPC_TIMEOUT_MS",
+                                          std::chrono::milliseconds(2000), /*min_allowed=*/1)
+                           .count());
+  return v;
+}
+
 int HeartbeatRpcTimeoutMs() {
   static const int timeout = [] {
     const char* raw = std::getenv("UMBP_HEARTBEAT_RPC_TIMEOUT_MS");
@@ -182,10 +192,8 @@ void FillBundle(::umbp::EventBundle* dst, const EventBundle& src, bool include_l
 MasterClient::MasterClient(const UMBPMasterClientConfig& config)
     : config_(config),
       stub_(nullptr, [](void* p) { delete static_cast<::umbp::UMBPMaster::Stub*>(p); }) {
-  grpc::ChannelArguments args;
-  ApplyGrpcLimits(&args);
-  channel_ =
-      grpc::CreateCustomChannel(config.master_address, grpc::InsecureChannelCredentials(), args);
+  channel_ = grpc::CreateCustomChannel(config.master_address, grpc::InsecureChannelCredentials(),
+                                       MasterChannelArgs());
   stub_.reset(::umbp::UMBPMaster::NewStub(channel_).release());
   metrics_interval_ms_ = MetricsReportIntervalMs();
   MORI_UMBP_INFO("[Client] Created, master={}", config.master_address);
@@ -238,6 +246,7 @@ void MasterClient::RegisterWhenReachable() {
   std::lock_guard send_lock(hb_send_mutex_);
   registered_ = true;
   reregister_ = true;
+  master_silent_ = true;
 }
 
 grpc::Status MasterClient::RegisterLocked(
@@ -316,6 +325,10 @@ grpc::Status MasterClient::ReregisterLocked() {
 
 grpc::Status MasterClient::UnregisterSelf() {
   if (!registered_) return grpc::Status::OK;
+  if (master_silent_) {
+    registered_ = false;  // the master will find that out by itself
+    return grpc::Status::OK;
+  }
   ScopedRpcTimer _rpc_timer(this, "UnregisterClient");
   ::umbp::UnregisterClientRequest req;
   req.set_node_id(config_.node_id);
@@ -326,6 +339,29 @@ grpc::Status MasterClient::UnregisterSelf() {
   auto status = GetStub(stub_.get())->UnregisterClient(&ctx, req, &resp);
   _rpc_timer.SetStatus(status);
   registered_ = false;
+  return status;
+}
+
+void MasterClient::SetMasterSilent(const grpc::Status& status) {
+  if (master_silent_.exchange(true)) return;
+  MORI_UMBP_ERROR(
+      "[Client] The master at {} does not answer ({}): until it does, node {} serves only what it "
+      "holds itself",
+      config_.master_address, status.error_message(), config_.node_id);
+  FlushHeartbeat();  // it may have been a hiccup
+}
+
+template <typename Rpc>
+grpc::Status MasterClient::Call(ScopedRpcTimer& timer, int timeout_ms, Rpc&& rpc) {
+  if (master_silent_ && heartbeat_running_) {
+    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "the master does not answer");
+  }
+  grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(timeout_ms));
+  const grpc::Status status = rpc(&ctx);
+  timer.SetStatus(status);
+  // The caller of one that is refused has not waited.
+  if (status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED) SetMasterSilent(status);
   return status;
 }
 
@@ -345,9 +381,9 @@ grpc::Status MasterClient::RoutePut(const std::string& key, uint64_t block_size,
   FillExcludeNodes(req.mutable_exclude_nodes(), exclude_nodes);
 
   ::umbp::RoutePutResponse resp;
-  grpc::ClientContext ctx;
-  auto status = GetStub(stub_.get())->RoutePut(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, MasterRpcTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->RoutePut(ctx, req, &resp);
+  });
   if (!status.ok()) return status;
 
   switch (resp.outcome()) {
@@ -386,9 +422,9 @@ grpc::Status MasterClient::RouteGet(const std::string& key,
   FillExcludeNodes(req.mutable_exclude_nodes(), exclude_nodes);
 
   ::umbp::RouteGetResponse resp;
-  grpc::ClientContext ctx;
-  auto status = GetStub(stub_.get())->RouteGet(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, MasterRpcTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->RouteGet(ctx, req, &resp);
+  });
   if (!status.ok()) return status;
   if (!resp.found()) return grpc::Status::OK;
 
@@ -421,9 +457,9 @@ grpc::Status MasterClient::BatchRoutePut(const std::vector<std::string>& keys,
   FillExcludeNodes(req.mutable_exclude_nodes(), exclude_nodes);
 
   ::umbp::BatchRoutePutResponse resp;
-  grpc::ClientContext ctx;
-  auto status = GetStub(stub_.get())->BatchRoutePut(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, MasterRpcTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->BatchRoutePut(ctx, req, &resp);
+  });
   if (!status.ok()) return status;
 
   out->resize(static_cast<size_t>(resp.entries_size()));
@@ -465,9 +501,9 @@ grpc::Status MasterClient::BatchRouteGet(const std::vector<std::string>& keys,
   FillExcludeNodes(req.mutable_exclude_nodes(), exclude_nodes);
 
   ::umbp::BatchRouteGetResponse resp;
-  grpc::ClientContext ctx;
-  auto status = GetStub(stub_.get())->BatchRouteGet(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, MasterRpcTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->BatchRouteGet(ctx, req, &resp);
+  });
   if (!status.ok()) return status;
 
   // Columnar response: node_ref[i] is a 1-based index into resp.nodes()
@@ -510,9 +546,9 @@ grpc::Status MasterClient::BatchLookup(const std::vector<std::string>& keys,
   for (const auto& k : keys) req.add_keys(k);
 
   ::umbp::BatchLookupResponse resp;
-  grpc::ClientContext ctx;
-  auto status = GetStub(stub_.get())->BatchLookup(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, MasterRpcTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->BatchLookup(ctx, req, &resp);
+  });
   if (!status.ok()) return status;
 
   out->reserve(static_cast<size_t>(resp.found_size()));
@@ -638,6 +674,7 @@ bool MasterClient::ClearFullSync() {
   for (auto* backend : backends) backend->ClearFullSyncAcked();
   if (!status.ok() || reregister_) FlushHeartbeat();
   if (!status.ok()) return false;
+  if (reregister_) return true;  // a master that lost this node lost all it held
 
   auto external_status = RevokeAllExternalKvBlocksForNode(config_.node_id);
   if (!external_status.ok()) {
@@ -676,6 +713,11 @@ void MasterClient::StopHeartbeat() {
   }
   hb_cv_.notify_one();
   if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
+  {
+    // What is left to tell the master is not worth another timeout then.
+    std::lock_guard send_lock(hb_send_mutex_);
+    if (heartbeat_failed_) master_silent_ = true;
+  }
   MORI_UMBP_INFO("[Client] Heartbeat thread stopped");
 }
 
@@ -936,12 +978,22 @@ grpc::Status MasterClient::SendHeartbeatRpcLocked(::umbp::HeartbeatRequest& req,
     status = GetStub(stub_.get())->Heartbeat(&ctx, req, resp);
     _rpc_timer.SetStatus(status);
   }
-  if (!status.ok()) return status;
+  if (!status.ok()) {
+    // One full of keys may miss its deadline at a master that is merely busy.
+    if (status.error_code() == grpc::StatusCode::UNAVAILABLE ||
+        (NoAnswer(status) && req.bundles().empty())) {
+      SetMasterSilent(status);
+    }
+    return status;
+  }
   if (resp->status() == ::umbp::CLIENT_STATUS_UNKNOWN) {
     MORI_UMBP_WARN("[Client] The master has no record of node {}", config_.node_id);
     reregister_ = true;
     return status;
   }
+  // Not before it knows this node again: until then it would place this node's
+  // puts elsewhere, or nowhere.
+  master_silent_ = false;
   bool more_pending = false;
   bool made_progress = false;
   {
@@ -1115,8 +1167,8 @@ void MasterClient::MetricsLoop() {
   // thread exits.  PoolClient::Shutdown calls StopMetricsReporting() BEFORE
   // UnregisterSelf, so the master is still reachable here; without this final
   // flush the last (<metrics_interval_ms_) of every component's counter deltas
-  // would be dropped at shutdown.
-  FlushMetricsOnce();
+  // would be dropped at shutdown.  One that does not answer only delays that.
+  if (!master_silent_) FlushMetricsOnce();
 }
 
 void MasterClient::FlushMetricsOnce() {
@@ -1208,11 +1260,9 @@ grpc::Status MasterClient::ReportExternalKvBlocks(const std::string& node_id,
   for (const auto& hash : hashes) req.add_hashes(hash);
 
   ::umbp::ReportExternalKvBlocksResponse resp;
-  grpc::ClientContext ctx;
-  ctx.set_deadline(std::chrono::system_clock::now() +
-                   std::chrono::milliseconds(RpcShutdownTimeoutMs()));
-  auto status = GetStub(stub_.get())->ReportExternalKvBlocks(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, RpcShutdownTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->ReportExternalKvBlocks(ctx, req, &resp);
+  });
   return status;
 }
 
@@ -1226,11 +1276,9 @@ grpc::Status MasterClient::RevokeExternalKvBlocks(const std::string& node_id,
   for (const auto& hash : hashes) req.add_hashes(hash);
 
   ::umbp::RevokeExternalKvBlocksResponse resp;
-  grpc::ClientContext ctx;
-  ctx.set_deadline(std::chrono::system_clock::now() +
-                   std::chrono::milliseconds(RpcShutdownTimeoutMs()));
-  auto status = GetStub(stub_.get())->RevokeExternalKvBlocks(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, RpcShutdownTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->RevokeExternalKvBlocks(ctx, req, &resp);
+  });
   return status;
 }
 
@@ -1242,11 +1290,9 @@ grpc::Status MasterClient::RevokeAllExternalKvBlocksAtTier(const std::string& no
   req.set_tier(ToProtoTier(tier));
 
   ::umbp::RevokeAllExternalKvBlocksAtTierResponse resp;
-  grpc::ClientContext ctx;
-  ctx.set_deadline(std::chrono::system_clock::now() +
-                   std::chrono::milliseconds(RpcShutdownTimeoutMs()));
-  auto status = GetStub(stub_.get())->RevokeAllExternalKvBlocksAtTier(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, RpcShutdownTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->RevokeAllExternalKvBlocksAtTier(ctx, req, &resp);
+  });
   return status;
 }
 
@@ -1256,11 +1302,9 @@ grpc::Status MasterClient::RevokeAllExternalKvBlocksForNode(const std::string& n
   req.set_node_id(node_id);
 
   ::umbp::RevokeAllExternalKvBlocksForNodeResponse resp;
-  grpc::ClientContext ctx;
-  ctx.set_deadline(std::chrono::system_clock::now() +
-                   std::chrono::milliseconds(RpcShutdownTimeoutMs()));
-  auto status = GetStub(stub_.get())->RevokeAllExternalKvBlocksForNode(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, RpcShutdownTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->RevokeAllExternalKvBlocksForNode(ctx, req, &resp);
+  });
   return status;
 }
 
@@ -1272,9 +1316,9 @@ grpc::Status MasterClient::MatchExternalKv(const std::vector<std::string>& hashe
   for (const auto& h : hashes) req.add_hashes(h);
   req.set_count_as_hit(count_as_hit);
   ::umbp::MatchExternalKvResponse resp;
-  grpc::ClientContext ctx;
-  auto status = GetStub(stub_.get())->MatchExternalKv(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, MasterRpcTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->MatchExternalKv(ctx, req, &resp);
+  });
   if (!status.ok()) return status;
   if (out_matches != nullptr) {
     for (const auto& m : resp.matches()) {
@@ -1297,9 +1341,9 @@ grpc::Status MasterClient::GetExternalKvHitCounts(
   ::umbp::GetExternalKvHitCountsRequest req;
   for (const auto& h : hashes) req.add_hashes(h);
   ::umbp::GetExternalKvHitCountsResponse resp;
-  grpc::ClientContext ctx;
-  auto status = GetStub(stub_.get())->GetExternalKvHitCounts(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, MasterRpcTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->GetExternalKvHitCounts(ctx, req, &resp);
+  });
   if (!status.ok()) return status;
   if (out_entries != nullptr) {
     out_entries->clear();
