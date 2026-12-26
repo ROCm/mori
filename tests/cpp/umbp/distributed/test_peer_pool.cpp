@@ -2936,6 +2936,56 @@ TEST(PeerPoolFabricDirect, OwnerPushStopsAfterAPauseOnceTheReaderCancelled) {
   EXPECT_FALSE(node.Landed(4));
 }
 
+// A medium whose resolve blocks before it answers busy, as an SSD read does
+// while it waits for a staged read another reader started.
+class SlowBusyResolveBackend final : public MockBackend {
+ public:
+  explicit SlowBusyResolveBackend(TierType tier) : MockBackend(tier) {}
+
+  std::vector<ResolvedEntry> BatchResolve(
+      const std::vector<std::string>& keys, bool /*include_descs*/,
+      bool /*allow_file_refs*/ = false, ResolveReader /*reader*/ = ResolveReader::kRemote,
+      const std::vector<ObjectExtent>* /*extents*/ = nullptr) override {
+    ++calls;
+    std::this_thread::sleep_for(kBlock);
+    std::vector<ResolvedEntry> results(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (Contains(keys[i])) results[i].outcome = ResolveOutcome::kBusy;
+    }
+    return results;
+  }
+
+  static constexpr std::chrono::milliseconds kBlock{80};
+  std::atomic<int> calls{0};
+};
+
+// A round that moved nothing counts whole against the budget: the time its
+// resolve blocked, not only the pause after it.
+TEST(PeerPoolFabricDirect, OwnerPushCountsABlockedResolveAgainstItsBudget) {
+  ScopedBusyTimeout timeout("200");
+  FabricShapedEngine engine;
+  BackendRegistry registry;
+  KnownPeers peers;
+  auto backend = std::make_unique<SlowBusyResolveBackend>(TierType::DRAM);
+  auto* slow = backend.get();
+  ASSERT_TRUE(registry.Register(std::move(backend)));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  pool.EnableFabricDirect(&peers);
+  CommitKey(&pool, "k");
+  std::vector<char> remote_bytes(64, char{0x5A});
+  const TransferRef remote = engine.RegisterMemory(remote_bytes.data(), remote_bytes.size(),
+                                                   mori::io::MemoryLocationType::GPU, 0);
+  const FabricDirectPeer other{"tray-b", "engine-desc"};
+
+  slow->calls = 0;
+  EXPECT_EQ(pool.PushToReader({"k"}, {{{0, 8, remote, 0}}}, other), (std::vector<bool>{false}));
+  // 80 ms a resolve against 200 ms: the third round finds the budget spent.
+  // Counting the pauses alone (1, 2, 4, ... 50 ms) would take nine rounds.
+  EXPECT_GE(slow->calls.load(), 1);
+  EXPECT_LE(slow->calls.load(), 3);
+  EXPECT_EQ(remote_bytes, std::vector<char>(64, char{0x5A}));
+}
+
 TEST(PeerPoolLocalEviction, WatermarksCanBeReplacedWhileThePoolRuns) {
   LocalCopyEngine engine;
   BackendRegistry registry;
