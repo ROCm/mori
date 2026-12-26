@@ -164,7 +164,24 @@ def check_wheel(path: str) -> None:
     _check_netmon_in_wheel(name, zf_infos(path))
     _check_xgmi_netmon_in_wheel(name, zf_infos(path))
     _check_cco_bitcode_in_wheel(name, members, texts)
+    _check_modules_in_wheel(name, members)
     print(f"verify_install: {name} carries every required extension")
+
+
+def _check_modules_in_wheel(name: str, members: list) -> None:
+    """Every module of this checkout's python/mori: a directory without an
+    ``__init__.py`` is no package to setup.py and drops out silently. (_jit-sources
+    is a build's copy, shipped by patterns.)"""
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python")
+    modules = {
+        os.path.relpath(os.path.join(d, f), root)
+        for d, _, files in os.walk(os.path.join(root, "mori"))
+        for f in files
+        if f.endswith(".py") and "_jit-sources" not in d
+    }
+    missing = sorted(modules - set(members))
+    if missing:
+        _fail(f"{name} lacks {len(missing)} modules of python/mori: {missing[:5]}")
 
 
 _CCO_AOT = "mori/cco/device/aot/"

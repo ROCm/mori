@@ -665,7 +665,7 @@ class Items(Part):
         fx.barrier()
         t = fx.Int32(comm_ops.load_i32_lds(self.tickets.words))
         # a merging item claims its next ticket in the epilogue; ``MERGE_PRO``: unless the rank defers nothing in the call
-        late = fx.Int32(1) if cf.MERGE else None
+        late = fx.Int32(1) if cf.MERGE or cf.EPI_CLAIMS else None
         if const_expr(cf.MERGE_PRO):
             late = (
                 fx.Int32(comm_ops.load_i32_lds(self.tickets.words + fx.Int64(8)))

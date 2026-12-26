@@ -122,13 +122,25 @@ target_link_libraries(umbp_core PRIVATE pthread)
 # in a kernel, so the core library needs the HIP runtime. PUBLIC because no
 # tier header exposes HIP types but device_gather.hip is linked in.
 target_link_libraries(umbp_core PUBLIC hip::host)
-# hsa_batch_copy.cpp drives ROCr's batch copy directly.
+# hsa_batch_copy.cpp drives ROCr's batch copy directly, with the agent table,
+# the signal pool and the switch parsing it shares with the SDMA fabric copy.
 find_package(hsa-runtime64 REQUIRED)
 add_library(umbp_hsa_batch STATIC local/tiers/hsa_batch_copy.cpp)
 set_target_properties(umbp_hsa_batch PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(umbp_hsa_batch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(umbp_hsa_batch PUBLIC cxx_std_17)
 target_link_libraries(umbp_hsa_batch PUBLIC hip::host hsa-runtime64::hsa-runtime64 mori_logging)
+if(TARGET mori_fabric_helpers)
+  target_link_libraries(umbp_hsa_batch PUBLIC mori_fabric_helpers)
+else()
+  # BUILD_IO=OFF: src/io, which defines that library, is not part of the build.
+  # umbp_core built without it before, so the batch copy takes the two sources
+  # it shares with that library directly.
+  target_sources(
+    umbp_hsa_batch PRIVATE ${CMAKE_SOURCE_DIR}/src/io/fabric/copy_plan.cpp
+                           ${CMAKE_SOURCE_DIR}/src/io/fabric/hsa_agents.cpp)
+  target_include_directories(umbp_hsa_batch PRIVATE ${CMAKE_SOURCE_DIR})
+endif()
 target_link_libraries(umbp_core PUBLIC umbp_hsa_batch)
 if(UNIX)
   target_link_libraries(umbp_core PRIVATE rt)

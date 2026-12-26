@@ -28,12 +28,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
-#include <mutex>
 #include <utility>
 
 #include "mori/io/logging.hpp"
+#include "src/io/fabric/hsa_agents.hpp"
 
 namespace mori::io::fabric {
 
@@ -61,103 +60,6 @@ namespace {
 
 // A copy not finished by then is given up on, or reported once and waited for.
 constexpr uint64_t kGiveUpSeconds = 30;
-
-// HIP device ordinal -> HSA agent.
-struct Agents {
-  std::vector<hsa_agent_t> gpu;
-  uint64_t timestamp_hz = 0;
-};
-
-Agents BuildAgents() {
-  Agents agents;
-  int devices = 0;
-  if (hipGetDeviceCount(&devices) != hipSuccess || devices <= 0) {
-    (void)hipGetLastError();
-    return agents;
-  }
-  // hipGetDeviceCount has brought ROCr up; hsa_init only adds a reference.
-  if (hsa_init() != HSA_STATUS_SUCCESS) return agents;
-  if (hsa_system_get_info(HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY, &agents.timestamp_hz) !=
-      HSA_STATUS_SUCCESS) {
-    return agents;
-  }
-
-  // A bus address alone repeats across PCI segments, so the domain is matched too.
-  std::vector<uint32_t> bdf(devices, UINT32_MAX);
-  std::vector<uint32_t> domains(devices, UINT32_MAX);
-  for (int device = 0; device < devices; ++device) {
-    char bus[64];
-    unsigned domain = 0, b = 0, d = 0, f = 0;
-    if (hipDeviceGetPCIBusId(bus, sizeof(bus), device) != hipSuccess ||
-        std::sscanf(bus, "%x:%x:%x.%x", &domain, &b, &d, &f) != 4) {
-      (void)hipGetLastError();
-      continue;
-    }
-    bdf[device] = (b << 8) | (d << 3) | f;
-    domains[device] = domain;
-  }
-
-  agents.gpu.assign(devices, hsa_agent_t{});
-  struct Walk {
-    Agents* agents;
-    const std::vector<uint32_t>* bdf;
-    const std::vector<uint32_t>* domains;
-  } walk{&agents, &bdf, &domains};
-  hsa_iterate_agents(
-      [](hsa_agent_t agent, void* data) {
-        auto* w = static_cast<Walk*>(data);
-        hsa_device_type_t type;
-        hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &type);
-        if (type != HSA_DEVICE_TYPE_GPU) return HSA_STATUS_SUCCESS;
-        uint32_t id = 0, domain = 0;
-        hsa_agent_get_info(agent, static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_BDFID), &id);
-        hsa_agent_get_info(agent, static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_DOMAIN),
-                           &domain);
-        for (size_t device = 0; device < w->bdf->size(); ++device) {
-          if ((*w->bdf)[device] == id && (*w->domains)[device] == domain) {
-            w->agents->gpu[device] = agent;
-          }
-        }
-        return HSA_STATUS_SUCCESS;
-      },
-      &walk);
-  return agents;
-}
-
-const Agents& GetAgents() {
-  static const Agents agents = BuildAgents();
-  return agents;
-}
-
-// Completion signals, reused. Called from many threads.
-class SignalPool {
- public:
-  bool Acquire(hsa_signal_t* signal) {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (!idle_.empty()) {
-        *signal = idle_.back();
-        idle_.pop_back();
-        return true;
-      }
-    }
-    return hsa_signal_create(1, 0, nullptr, signal) == HSA_STATUS_SUCCESS;
-  }
-  void Release(hsa_signal_t signal) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    idle_.push_back(signal);
-  }
-
- private:
-  std::mutex mutex_;
-  std::vector<hsa_signal_t> idle_;
-};
-
-SignalPool& Signals() {
-  // Never destroyed: a copy can still be in flight during static teardown.
-  static SignalPool* pool = new SignalPool();
-  return *pool;
-}
 
 std::atomic<bool>& Latched() {
   static std::atomic<bool> latched{false};
@@ -200,7 +102,7 @@ struct SdmaCopy::Impl {
         incomplete = true;
         if (error.empty()) error = "an SDMA copy finished with an error";
       }
-      Signals().Release(pending[i]);
+      HsaSignals().Release(pending[i]);
       pending[i] = pending.back();
       pending.pop_back();
     }
@@ -235,7 +137,7 @@ std::unique_ptr<SdmaCopy> SdmaCopy::Submit(int device, const std::vector<CopySeg
     *error = "the SDMA copy path is latched off";
     return nullptr;
   }
-  const Agents& agents = GetAgents();
+  const HsaAgents& agents = GetHsaAgents();
   if (device < 0 || static_cast<size_t>(device) >= agents.gpu.size() ||
       agents.gpu[device].handle == 0) {
     *error = "no HSA agent for device " + std::to_string(device);
@@ -255,11 +157,10 @@ std::unique_ptr<SdmaCopy> SdmaCopy::Submit(int device, const std::vector<CopySeg
   // not in back-to-back mode and is slower than separate calls when it is.
   for (SdmaOp& op : impl->ops) {
     hsa_signal_t signal{};
-    if (!Signals().Acquire(&signal)) {
+    if (!HsaSignals().Acquire(&signal)) {
       impl->error = "hsa_signal_create failed";
       break;
     }
-    hsa_signal_store_relaxed(signal, 1);
     hsa_amd_memory_copy_op_t copy{};
     copy.version = HSA_AMD_MEMORY_COPY_OP_VERSION;
     copy.type = HSA_AMD_MEMORY_COPY_OP_LINEAR;
@@ -272,7 +173,7 @@ std::unique_ptr<SdmaCopy> SdmaCopy::Submit(int device, const std::vector<CopySeg
     copy.size_list = op.size.data();
     const hsa_status_t status = hsa_amd_memory_async_batch_copy(&copy, 1, 0, nullptr);
     if (status != HSA_STATUS_SUCCESS) {
-      Signals().Release(signal);
+      HsaSignals().Release(signal);
       impl->error = "hsa_amd_memory_async_batch_copy status " + std::to_string(status);
       break;
     }

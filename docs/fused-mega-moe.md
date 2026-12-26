@@ -93,11 +93,16 @@ bf16.
 
 ## 2. Requirements
 
+- MORI with its FlyDSL extra. `MegaMoeOp` and `MegaMoeInternodeOp` are in the
+  wheels after 1.2.5: `pip install --pre 'amd-mori-nightly[flydsl]'`, or
+  `pip install 'amd_mori[flydsl]'` for a release.
 - gfx950 (MI355X), FlyDSL 0.5 or later (tested with 0.5.5 and 0.6.0), and SDMA,
   as for every
   [fused operator](MORI-CCO-FUSED-OPS-GUIDE.md#what-every-operator-has-in-common).
   The constructor refuses a communicator with no SDMA queues.
-- 2 to 8 ranks in one node (one LSA domain).
+- 2 to 8 ranks in one node (one LSA domain). Over two nodes of 8 MI355X:
+  `MegaMoeInternodeOp`, in the operator's
+  [README](https://github.com/ROCm/mori/blob/main/python/mori/ops/mega_moe/README.md).
 - The small path also needs 256 CUs and uncached cco windows (the default on a
   HIP runtime that honours uncached VMM, 7.14 or later, unless
   `CCO_UNCACHED_WINDOW=0`).
