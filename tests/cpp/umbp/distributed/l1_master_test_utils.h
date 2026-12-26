@@ -26,6 +26,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -33,6 +34,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -94,6 +96,7 @@ class SharedStore final : public BackingStore {
   }
   void RemoveMemory(void*) override {}
   std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+    while (hold_writes) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<bool> out;
     for (const auto& block : blocks) {
@@ -155,6 +158,7 @@ class SharedStore final : public BackingStore {
     return offers_[key];
   }
   std::atomic<bool> refuse{false};
+  std::atomic<bool> hold_writes{false};  // a write stays in the store until this is cleared
 
  private:
   std::mutex mutex_;

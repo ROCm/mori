@@ -417,6 +417,64 @@ TEST_F(L1MasterTest, OfTwoServersThatHoldAKeyOneWritesIt) {
   EXPECT_EQ(store->Offers("a"), 1);
 }
 
+TEST_F(L1MasterTest, AReservationWaitsOnlyForBlocksThatAreThisServersToWrite) {
+  // An engine that reserves its slots before a forward waits for the old
+  // blocks to be out: for none that another server writes.
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  const auto held = Publish(d, {"a"});
+  PumpAll();
+  Cache(p, {"a"});
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1; }));
+  Cache(p, {"b"});  // the master is not asked about it: no batch is handed over from here on
+  store->hold_writes = true;
+  const auto grant = p.pools->Reserve("p", kSlots);
+  ASSERT_EQ(grant.slots.size(), kSlots);
+  EXPECT_EQ(grant.pending_slots.size(), 1u);  // "b"
+  EXPECT_EQ(Stats(p).left_to_peer_evictions, 1u);
+  store->hold_writes = false;
+  EXPECT_TRUE(p.pools->WaitWritable("p", grant.reservation, grant.pending_slots).ok);
+  EXPECT_TRUE(store->Has("b"));
+  EXPECT_EQ(store->Offers("a"), 0);
+  // The server it was left to writes it when its own copy goes the same way.
+  Release(d, held);
+  const auto last = d.pools->Reserve("d", kSlots);
+  ASSERT_EQ(last.pending_slots.size(), 1u);
+  EXPECT_TRUE(d.pools->WaitWritable("d", last.reservation, last.pending_slots).ok);
+  EXPECT_TRUE(store->Has("a"));
+  EXPECT_EQ(store->Offers("a"), 1);
+  EXPECT_EQ(Stats(p).lost_slots + Stats(d).lost_slots, 0u);
+}
+
+TEST_F(L1MasterTest, ABlockWhoseReservedSlotIsReusedUnsavedIsWrittenByTheServerThatLeftIt) {
+  // The engine may give up the save of a reserved slot's old block that has
+  // not started (drop_queued). A server that had left the block to this one
+  // hears that the copy went and writes its own.
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  const auto first = Publish(p, {"x"});
+  const auto second = Publish(p, {"a"});
+  PumpAll();
+  Cache(d, {"a"});
+  ASSERT_TRUE(Eventually([&] { return Stats(d).left_to_peer_slots == 1; }));
+  Release(p, first);
+  Release(p, second);
+  ASSERT_EQ(p.pools->Allocate("p", kSlots - 2).slots.size(), kSlots - 2);  // the vacant ones
+  store->hold_writes = true;
+  const auto x = p.pools->Reserve("p", 1);  // holds the writer of reserved slots up
+  const auto a = p.pools->Reserve("p", 1);
+  ASSERT_EQ(x.pending_slots, first);
+  ASSERT_EQ(a.pending_slots, second);
+  EXPECT_TRUE(p.pools->WaitWritable("p", a.reservation, a.pending_slots, true).ok);
+  store->hold_writes = false;
+  EXPECT_TRUE(p.pools->WaitWritable("p", x.reservation, x.pending_slots).ok);
+  EXPECT_EQ(Stats(p).lost_slots, 1u);
+  ASSERT_TRUE(Eventually([&] { return store->Has("a"); }));
+  EXPECT_EQ(Stats(d).taken_back_slots, 1u);
+  EvictAll(d);
+  EXPECT_EQ(Stats(d).lost_slots, 0u);
+}
+
 TEST_F(L1MasterTest, AGrantIsTakenBackWhenTheOtherServersCopyGoesUnwritten) {
   Server& d = Bring("d");
   Server& p = Bring("p");
@@ -1501,9 +1559,27 @@ class L1MasterRandomTest : public L1MasterTest, public ::testing::WithParamInter
     }
     return where.empty() ? "nowhere" : where;
   }
+  // Slots for the engine, which evicts for them. Half of the time as an engine
+  // that reserves them, which may talk to the master before the old blocks are
+  // out, and writes to the slots only then.
+  std::vector<uint32_t> TakeSlots(Server& server, uint32_t count) {
+    if (coin() % 2 == 0) return server.pools->Allocate(server.name, count).slots;
+    const auto grant = server.pools->Reserve(server.name, count);
+    ++reservations;
+    pending += grant.pending_slots.size();
+    if (server.master != nullptr && coin() % 2 == 0) {
+      while (Pump(server)) {
+      }
+    }
+    if (!grant.pending_slots.empty()) {
+      EXPECT_TRUE(
+          server.pools->WaitWritable(server.name, grant.reservation, grant.pending_slots).ok);
+    }
+    return grant.slots;
+  }
   // Every slot the pool can give, which evicts what it caches. A slot the
   // load-and-remove worker has pinned for a moment stays.
-  void Evict(Server& server) { Release(server, server.pools->Allocate(server.name, kSlots).slots); }
+  void Evict(Server& server) { Release(server, TakeSlots(server, kSlots)); }
   void Note(const std::string& what) {
     log.push_back(what);
     if (log.size() > 60) log.erase(log.begin());
@@ -1514,6 +1590,9 @@ class L1MasterRandomTest : public L1MasterTest, public ::testing::WithParamInter
     return out;
   }
   std::vector<std::string> log;
+  std::mt19937 coin{GetParam() + 1000};
+  size_t reservations = 0;
+  size_t pending = 0;
 };
 
 TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt) {
@@ -1612,7 +1691,7 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
       if (!Holds(server, key) && store->Has(key)) {
         // As an engine loads: into a slot it holds, published afterwards.
         FetchOptions into;
-        into.dst_slots = server.pools->Allocate(server.name, 1).slots;
+        into.dst_slots = TakeSlots(server, 1);
         if (into.dst_slots.size() == 1) {
           const bool loaded = server.pools->Fetch(server.name, {key}, into).slots.size() == 1;
           Note(server.name + (loaded ? " loads " : " fails to load ") + key);
@@ -1758,12 +1837,13 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
     std::printf(
         "seed %u: %zu servers%s, asked %llu left %llu kept %llu taken back %llu, written "
         "ahead %llu at eviction %llu, loaded %llu, alive %zu, %d narrow cases, %d dropped as "
-        "named\n",
+        "named, %zu reservations with %zu saves\n",
         seed, servers.size(), with_master ? "" : " (no master)",
         static_cast<unsigned long long>(asked), static_cast<unsigned long long>(left),
         static_cast<unsigned long long>(kept), static_cast<unsigned long long>(back),
         static_cast<unsigned long long>(ahead), static_cast<unsigned long long>(evict),
-        static_cast<unsigned long long>(loaded), alive.size(), chases, evicted);
+        static_cast<unsigned long long>(loaded), alive.size(), chases, evicted, reservations,
+        pending);
   }
 }
 
