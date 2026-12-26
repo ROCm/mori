@@ -52,6 +52,55 @@ For direct calls with registered GPU memory, a lost peer reply can raise
 registered until the peer has stopped using them. Retrying or reusing the
 buffers as if the operation had missed can corrupt a concurrent transfer.
 
+## Prefill/decode pairs: turn L1 store writes off on the decode tray
+
+In a prefill/decode pair the prefill tray computes every prefix and hands each
+request's blocks to the decode tray. On the decode tray, replace the two write
+settings above with one:
+
+```bash
+UMBP_L1_DRAM_WRITE=off
+```
+
+The decode tray's L1 pools then never write to the store, whatever
+`UMBP_L1_DRAM_AHEAD` and `UMBP_L1_DRAM_WRITE_AT_EVICTION` say. Its store still
+takes the prefill tray's blocks that are placed on it, and its pools still
+fetch from the store. The prefill tray keeps `UMBP_L1_DRAM_WRITE=publish`.
+The decode tray's server logs `[L1Pool] backing store: this server's L1 pools
+never write to the store ...` at startup and counts the last copies it evicts
+in `dropped_unwritten_slots`.
+
+This counter also replaces `lost_slots` for the equivalent older no-write
+configuration below. Dashboards tracking dropped last copies should include
+`dropped_unwritten_slots`; `lost_slots` continues to report failed required writes.
+
+`off` preserves the store's eviction policy, including `UMBP_L1_STORE_EVICT_HELD=1`.
+With local store eviction, this favors dropping a duplicate still held in L1
+before a block held only by the store. A decode pool will not write that duplicate
+back later, so its last L1 eviction can lose the cached prefix. Set
+`UMBP_L1_STORE_EVICT_HELD=0` on the decode server to keep the store's own recency
+order instead. Both settings still report store drops to L1.
+
+Measured with MiniMax-M3.1 on 1 prefill + 1 decode tray, AgentX at 192
+concurrent sessions for 900 s, steady window. The two runs with decode writes
+off are independent, on two different pairs of trays; they set the equivalent
+`UMBP_L1_DRAM_WRITE=ahead`, `UMBP_L1_DRAM_AHEAD=0` and
+`UMBP_L1_DRAM_WRITE_AT_EVICTION=0`.
+
+| Decode tray L1 store writes | Prefix hit rate | TTFT P90 | Throughput per GPU |
+|---|---|---|---|
+| on | 91.19% | 2.85 s | 163,570 tok/s |
+| off, run 1 | 93.52% | 1.69 s | 171,679 tok/s |
+| off, run 2 | 93.13% | 1.82 s | 171,231 tok/s |
+
+The decode pools turn over in about a minute and the prefill pool in about 2.5
+minutes, so the decode pools were making 72% of all store writes, of blocks
+the prefill pool still held in the control run. Across the separate runs,
+total store writes fell from 1.09M to 0.79M blocks (about 27%), and the prefill
+tray lost nothing. The 72% is the control run's attribution, not a predicted
+reduction: disabling decode writes also changes which blocks prefill later
+writes and how often prefixes are recomputed.
+
 ## Sharing different PP and DP partitions
 
 By default, region order and part boundaries define a positional layout. Such

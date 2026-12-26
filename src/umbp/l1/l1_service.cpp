@@ -277,6 +277,7 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
       out->set_loaded_slots(stats.loaded_slots);
       out->set_lost_slots(stats.lost_slots);
       out->set_dropped_queued_slots(stats.dropped_queued_slots);
+      out->set_dropped_unwritten_slots(stats.dropped_unwritten_slots);
       out->set_tier_micros(stats.tier_micros);
       out->set_published_slots(stats.published_slots);
       out->set_offered_slots(stats.offered_slots);
@@ -772,6 +773,7 @@ Status L1Client::Stats(std::vector<PoolStats>* out) {
     stats.loaded_slots = in.loaded_slots();
     stats.lost_slots = in.lost_slots();
     stats.dropped_queued_slots = in.dropped_queued_slots();
+    stats.dropped_unwritten_slots = in.dropped_unwritten_slots();
     stats.tier_micros = in.tier_micros();
     stats.published_slots = in.published_slots();
     stats.offered_slots = in.offered_slots();
