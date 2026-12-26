@@ -21,6 +21,26 @@ as a request. Physical capacity may remain occupied after a logical move.
 The [eviction tests](../../../tests/cpp/umbp/distributed/test_master_eviction_chain.cpp)
 exercise both peer and master decisions, including named tiers on one medium.
 
+## A master that restarts
+
+A new master knows no node and no key. Every node notices the lost
+connection, registers again and reports all it holds, so the view is complete
+again about a second after the master is up, plus the time the reports take.
+Until then a node's keys are found on that node only. External KV
+registrations are not part of the reports: whoever made them has to make them
+again.
+
+The keys go out as ADDs in bounded bundles, not as a full snapshot. A master
+that just registered a node has nothing for a snapshot to replace, and a
+snapshot is one message with one deadline however many keys it carries. A
+node reports the moment it learns that it was expired, so the master finishes
+dropping an expired node's keys before it registers that node again. The
+[restart tests](../../../tests/cpp/umbp/distributed/test_master_restart.cpp)
+cover both sides.
+
+Neither side has to start first. A node that finds no master serves its own
+engine and joins when one answers.
+
 ## Choosing a deployment
 
 Use a master for discovery across nodes. A [masterless pool](../../../tests/cpp/umbp/distributed/test_no_master.cpp)
