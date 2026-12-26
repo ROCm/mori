@@ -473,6 +473,9 @@ TEST(HostRegistrationLimit, ARegionRegisteredInPartIsCopiedRightOnBothSidesOfThe
     void* device = nullptr;
     ASSERT_EQ(hipMalloc(&device, 2 * kHalf), hipSuccess);
     ASSERT_EQ(hipMemset(device, 0, 2 * kHalf), hipSuccess);
+    // hipMemset returns before it is done, and the gather kernel runs on another
+    // stream: unordered, the zeros can land on top of the copy.
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     const auto host_ref = TransferRef::HostBytes(host, 2 * kHalf);
     const auto device_ref =
         TransferRef::HostBytes(device, 2 * kHalf, mori::io::MemoryLocationType::GPU, 0);
