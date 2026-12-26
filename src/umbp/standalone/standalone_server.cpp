@@ -22,6 +22,7 @@
 #include "umbp/standalone/standalone_server.h"
 
 #include <grpcpp/grpcpp.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -173,6 +174,23 @@ class DataPathLock {
  private:
   std::shared_lock<std::shared_mutex> shared_;
   std::unique_lock<std::shared_mutex> exclusive_;
+};
+
+// A shared mutex that lets whoever wants it exclusively go first. With glibc's
+// default the data calls of a few busy engines, which overlap without end, keep a
+// registration or a release waiting for good: after a restart, the engines that
+// have registered again would keep the others from doing so.
+class WriterFirstMutex : public std::shared_mutex {
+ public:
+  WriterFirstMutex() {
+    pthread_rwlockattr_t attributes;
+    pthread_rwlockattr_init(&attributes);
+    pthread_rwlockattr_setkind_np(&attributes, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+    auto* lock = static_cast<pthread_rwlock_t*>(native_handle());
+    pthread_rwlock_destroy(lock);
+    pthread_rwlock_init(lock, &attributes);
+    pthread_rwlockattr_destroy(&attributes);
+  }
 };
 
 // Handles avoid resending key lists for each layer group. Eviction is safe because clients retry
@@ -819,6 +837,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       return grpc::Status::OK;
     }
     std::vector<KvMetadataPin> metadata;
+    if (LacksKvIndexer(*request, response)) return grpc::Status::OK;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
     FillResults(client_->BatchPut(keys, ptrs, sizes, ClassesOf(request->classes())), response);
@@ -871,6 +890,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       }
     }
     std::vector<KvMetadataPin> metadata;
+    if (LacksKvIndexer(*request, response)) return grpc::Status::OK;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
     FillResults(client_->BatchPutRanges(keys, object_sizes, ptrs, sizes, offsets,
@@ -915,6 +935,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       return grpc::Status::OK;
     }
     std::vector<KvMetadataPin> metadata;
+    if (LacksKvIndexer(*request, response)) return grpc::Status::OK;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
     FillResults(
@@ -1068,12 +1089,23 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       if (request->has_repair_interval_ms())
         config.repair_interval_ms = request->repair_interval_ms();
       client_->ConfigureKvIndexer(config);
+      kv_indexer_configured_ = true;
       response->set_supports_kv_metadata(true);
       SetBool(response, true);
     } catch (const std::exception& error) {
       SetBool(response, false, error.what());
     }
     return grpc::Status::OK;
+  }
+
+  // A client sends metadata only once it has configured the KV Indexer. If not
+  // with this server, then with an earlier server process.
+  template <typename Request>
+  bool LacksKvIndexer(const Request& request, ::umbp::BatchBoolResponse* response) const {
+    if (request.kv_blocks().empty() || kv_indexer_configured_) return false;
+    FillFalse(request.keys_size(), response);
+    response->set_client_unknown(true);
+    return true;
   }
 
   KvMetadataPin RegisterKvMetadata(const ::umbp::StandaloneKvBlock& request) {
@@ -1290,6 +1322,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     auto identity = GetExternalIdentity(request->client_id());
     if (!identity) {
       SetBool(response, false, "external-KV identity is not registered for client_id");
+      FlagUnknownClient(request->client_id(), {}, response);
       return grpc::Status::OK;
     }
     std::vector<std::string> hashes(request->hashes().begin(), request->hashes().end());
@@ -1303,6 +1336,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     auto identity = GetExternalIdentity(request->client_id());
     if (!identity) {
       SetBool(response, false, "external-KV identity is not registered for client_id");
+      FlagUnknownClient(request->client_id(), {}, response);
       return grpc::Status::OK;
     }
     std::vector<std::string> hashes(request->hashes().begin(), request->hashes().end());
@@ -1316,6 +1350,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     auto identity = GetExternalIdentity(request->client_id());
     if (!identity) {
       SetBool(response, false, "external-KV identity is not registered for client_id");
+      FlagUnknownClient(request->client_id(), {}, response);
       return grpc::Status::OK;
     }
     SetBool(response, identity->RevokeAllExternalKvBlocksAtTier(TierFromProto(request->tier())));
@@ -2232,9 +2267,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     return ResolveRanges(request.client_id(), queries, ptrs, /*allow_zero=*/false);
   }
 
-  // For a data request that did not resolve. A client names only regions it
-  // registered, so one this server lacks went to an earlier server process --
-  // possibly while the client's others came here.
+  // For a request from a client this server does not know, or not in full. A
+  // client names only regions it registered, so one this server lacks went to an
+  // earlier server process -- possibly while the client's others came here.
   template <typename Response, typename Bases = std::initializer_list<uint64_t>>
   void FlagUnknownClient(const std::string& client_id, const Bases& bases, Response* response) {
     std::shared_lock<std::shared_mutex> lock(memory_mu_);
@@ -2355,7 +2390,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // lock through the backend call, making it the lifetime barrier for resolved
   // host/GPU mappings. Lifecycle paths never hold the two locks at once.
   // Registration changes take it exclusively. See DataLocking() and LookupLocking().
-  std::shared_mutex client_mu_;
+  WriterFirstMutex client_mu_;
+  bool kv_indexer_configured_ = false;  // under client_mu_
   mutable std::shared_mutex memory_mu_;
   std::mutex ipc_mu_;
   // Each client can register multiple host or GPU regions keyed by the worker base address.
