@@ -28,6 +28,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1579,6 +1580,164 @@ TEST(CompositeTransferEngine, FailsTagsWhenASubEngineSubmitsNothing) {
   std::vector<size_t> failed;
   EXPECT_FALSE(composite->Transfer({MakeItem(s, 0, remote, 0, 512, 5)}, &failed));
   EXPECT_EQ(std::vector<size_t>({5}), failed);
+}
+
+// ---------------------------------------------------------------------------
+//  mori_umbp_transfer_seconds_total: Submit to settled
+// ---------------------------------------------------------------------------
+
+// A LocalCopyEngine that takes a known time in Submit and in Wait, so the
+// composite's in-flight accounting can be checked against it.  A synchronous
+// engine (HbmCopyEngine, LocalCopyEngine) spends all of it in Submit.
+class TimedHostCopy final : public TransferEngine {
+ public:
+  TimedHostCopy(std::chrono::milliseconds in_submit, std::chrono::milliseconds in_wait)
+      : in_submit_(in_submit), in_wait_(in_wait) {}
+  const char* Name() const override { return "TimedHostCopy"; }
+  TransferRef RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
+                             int device) override {
+    return copy_.RegisterMemory(base, size, loc, device);
+  }
+  void Deregister(const TransferRef& ref) override { copy_.Deregister(ref); }
+  bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
+    return copy_.CanHandle(src, dst);
+  }
+  std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(size_t expected_items) const override {
+    return copy_.CreatePlanBuilder(expected_items);
+  }
+  std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override {
+    std::this_thread::sleep_for(in_submit_);
+    class DelayedHandle final : public TransferHandle {
+     public:
+      DelayedHandle(std::unique_ptr<TransferHandle> inner, std::chrono::milliseconds delay)
+          : inner_(std::move(inner)), delay_(delay) {}
+      void Wait(std::vector<TransferFailure>* failures) override {
+        std::this_thread::sleep_for(delay_);
+        inner_->Wait(failures);
+      }
+
+     private:
+      std::unique_ptr<TransferHandle> inner_;
+      std::chrono::milliseconds delay_;
+    };
+    return std::make_unique<DelayedHandle>(copy_.Submit(std::move(plans)), in_wait_);
+  }
+
+ private:
+  LocalCopyEngine copy_;
+  std::chrono::milliseconds in_submit_;
+  std::chrono::milliseconds in_wait_;
+};
+
+// Label lookup by name: SampleMetrics() is free to order a sample's labels
+// however it likes, so nothing here may depend on their position.
+const std::string* LabelValue(const MetricLabels& labels, const char* key) {
+  for (const std::pair<std::string, std::string>& kv : labels) {
+    if (kv.first == key) {
+      return &kv.second;
+    }
+  }
+  return nullptr;
+}
+
+bool IsTransferSeconds(const MetricSample& s) {
+  return std::string(s.name) == MORI_UMBP_METRIC_TRANSFER_SECONDS_TOTAL;
+}
+
+// True for the one series these tests charge: the TimedHostCopy engine carrying
+// a host-to-host copy, which the composite labels direction="local".
+bool IsTimedLocal(const MetricSample& s) {
+  const std::string* engine = LabelValue(s.labels, "engine");
+  const std::string* direction = LabelValue(s.labels, "direction");
+  return engine != nullptr && *engine == "TimedHostCopy" && direction != nullptr &&
+         *direction == "local";
+}
+
+// Seconds charged to engine="TimedHostCopy", direction="local" only.  Summing
+// every series instead would let a double-charge on one series cancel against
+// time that went missing from another.
+double TimedLocalSeconds(const CompositeTransferEngine& engine) {
+  double seconds = 0;
+  for (const MetricSample& s : engine.SampleMetrics()) {
+    if (IsTransferSeconds(s) && IsTimedLocal(s)) {
+      seconds += static_cast<double>(s.value) * s.scale;
+    }
+  }
+  return seconds;
+}
+
+// Seconds charged to any OTHER (engine, direction) of the same metric.  The
+// filter above is only safe if this stays zero: on its own it would hide time
+// booked to the wrong direction rather than catch it.
+double OtherTransferSeconds(const CompositeTransferEngine& engine) {
+  double seconds = 0;
+  for (const MetricSample& s : engine.SampleMetrics()) {
+    if (IsTransferSeconds(s) && !IsTimedLocal(s)) {
+      seconds += static_cast<double>(s.value) * s.scale;
+    }
+  }
+  return seconds;
+}
+
+// Copies 4 KiB through a TimedHostCopy and checks the bytes landed and that
+// the charged time covers everything between Submit and the end of Wait.
+void ExpectSubmitToSettledSeconds(std::chrono::milliseconds in_submit,
+                                  std::chrono::milliseconds in_wait) {
+  CompositeTransferEngine composite;
+  composite.AddEngine(std::make_unique<TimedHostCopy>(in_submit, in_wait));
+
+  std::vector<char> src(4096, 'v');
+  std::vector<char> dst(4096, 0);
+  TransferRef s = TransferRef::HostBytes(src.data(), src.size());
+  TransferRef d = TransferRef::HostBytes(dst.data(), dst.size());
+  TransferPlanSet planned = composite.Plan({MakeItem(s, 0, d, 0, src.size(), 1)});
+  ASSERT_EQ(1u, planned.plans.size());
+
+  const auto start = std::chrono::steady_clock::now();
+  auto handle = composite.Submit(std::move(planned.plans));
+  ASSERT_NE(nullptr, handle);
+  std::vector<TransferFailure> failures;
+  handle->Wait(&failures);
+  const double elapsed =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+
+  EXPECT_TRUE(failures.empty());
+  EXPECT_EQ(src, dst);
+  const double seconds = TimedLocalSeconds(composite);
+  const double floor = std::chrono::duration<double>(in_submit + in_wait).count();
+  EXPECT_GE(seconds, floor) << "in_submit=" << in_submit.count() << "ms in_wait=" << in_wait.count()
+                            << "ms";
+  // Upper bound against the wall clock measured around Submit..Wait, which
+  // catches an interval charged twice or charged from too early a start.  It
+  // holds because this test drives a single engine and a single FanOutHandle
+  // entry, so the accumulated seconds cannot exceed the wall time around Submit
+  // through Wait; with overlapping handles they can, which is why the metric's
+  // HELP says overlapping handles count separately.
+  EXPECT_LE(seconds, elapsed) << "in_submit=" << in_submit.count()
+                              << "ms in_wait=" << in_wait.count() << "ms";
+  // The filter above only proves something if no time landed elsewhere: without
+  // this, time booked to the wrong engine or direction would be filtered out
+  // and silently pass.
+  EXPECT_EQ(0.0, OtherTransferSeconds(composite));
+
+  // A drained handle is a no-op: a second Wait must not charge time again.
+  handle->Wait(&failures);
+  EXPECT_EQ(seconds, TimedLocalSeconds(composite));
+  EXPECT_EQ(0.0, OtherTransferSeconds(composite));
+}
+
+TEST(CompositeTransferEngine, TransferSecondsCountTimeSpentInSubmit) {
+  // The HbmCopyEngine case: the copy is done before Submit returns.
+  ExpectSubmitToSettledSeconds(std::chrono::milliseconds(20), std::chrono::milliseconds(0));
+}
+
+TEST(CompositeTransferEngine, TransferSecondsCountTimeSpentInWait) {
+  // The MoriIoEngine case: Submit posts, Wait blocks on completion.
+  ExpectSubmitToSettledSeconds(std::chrono::milliseconds(0), std::chrono::milliseconds(20));
+}
+
+TEST(CompositeTransferEngine, TransferSecondsCountSubmitAndWaitTogether) {
+  ExpectSubmitToSettledSeconds(std::chrono::milliseconds(10), std::chrono::milliseconds(10));
 }
 
 // ---------------------------------------------------------------------------
