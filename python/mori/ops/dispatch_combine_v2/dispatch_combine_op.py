@@ -250,6 +250,14 @@ class EpDispatchCombineConfig:
     # default. Only consulted when constructing the BASE class; naming a
     # subclass directly wins.
     kernel_backend: str = None
+    # Bound every wait on a peer rank, in milliseconds (flydsl backend,
+    # intranode). A wait that runs out marks the peer in the op's fault mask; a
+    # masked peer is not waited on again and gets no more tokens. A set bit on
+    # any rank invalidates every rank's outputs until all have called recover(),
+    # so the timeout must exceed the longest legitimate skew between ranks,
+    # warm-up included. See any_peer_masked / query_mask_buffer /
+    # update_mask_buffer / clean_mask_buffer / recover. 0 waits forever.
+    peer_wait_timeout_ms: int = 0
     # Opt in to the AsyncLL kernel family (hip backend only). It is not a member
     # of internode_kernel because it is not an internode-only choice: AsyncLL runs
     # on one node too, which is where it is validated, and hanging it off a field
@@ -996,8 +1004,12 @@ class EpDispatchRoutingHandle:
         reverse_encode=None,
         recv_maps=None,
         max_num_inp_token_across_ranks=_UNKNOWN_PEAK,
+        peer_fault_mask=None,
     ):
         self.disp_dest_tok_id_map = disp_dest_tok_id_map
+        # The op's fault mask when this routing was computed (None = not
+        # recorded). Replay refuses once a peer outside it has been masked.
+        self.peer_fault_mask = peer_fault_mask
         self.recv_maps = recv_maps
         self.inter_node_disp_dest_tok_id_map = inter_node_disp_dest_tok_id_map
         self.inter_node_disp_send_map = inter_node_disp_send_map
@@ -1037,14 +1049,18 @@ class EpDispatchRoutingHandle:
         tensors,
         cur_rank_num_token=None,
         max_num_inp_token_across_ranks=_UNKNOWN_PEAK,
+        peer_fault_mask=None,
     ):
         """Rebuild a handle from tensors(). Pass cur_rank_num_token (the token count
         of the dispatch that made the tensors) to replay it: replay walks that many
-        rows of the dest map, so it refuses a handle without one."""
+        rows of the dest map, so it refuses a handle without one. Under a peer-wait
+        timeout, pass the original handle's peer_fault_mask too, or the rebuilt
+        handle is refused for replay while any peer is masked."""
         return cls(
             *tensors,
             cur_rank_num_token=cur_rank_num_token,
             max_num_inp_token_across_ranks=max_num_inp_token_across_ranks,
+            peer_fault_mask=peer_fault_mask,
         )
 
 
@@ -1655,6 +1671,7 @@ class EpDispatchCombineOp:
         # Replay reads n * topk entries of the handle's dest map, and only the handle's
         # own tokens were written.
         if routing is not None:
+            self._refuse_stale_replay(routing)
             if not getattr(routing, "count_known", True):
                 raise ValueError(
                     "routing replay needs the handle's token count: rebuild it with "
@@ -1679,6 +1696,10 @@ class EpDispatchCombineOp:
         if routing is not None:
             self._check_replay_handle(routing)
         disp_spec, _ = self._pick(n, snapshot, peak)
+        # Taken before the launch, so a peer this dispatch masks is not in it.
+        routed_mask = None
+        if return_routing and self.cfg.peer_wait_timeout_ms:
+            routed_mask = self._fault_mask().clone()
 
         recv_views = None
         if routing is not None:
@@ -1750,6 +1771,7 @@ class EpDispatchCombineOp:
             reverse_encode=encode,
             recv_maps=recv_maps,
             max_num_inp_token_across_ranks=peak,
+            peer_fault_mask=routed_mask,
         )
         self._tag_routing_handle(handle)
         return base + (handle,)
@@ -2036,18 +2058,105 @@ class EpDispatchCombineOp:
                 want_weights=want_weights,
             )
 
+    # -- fault tolerance (cfg.peer_wait_timeout_ms > 0) --
+
+    def _fault_mask(self):
+        mask = getattr(self, "peer_fault_mask", None)
+        if mask is None:
+            raise RuntimeError(
+                "this op has no fault mask: build it with "
+                "peer_wait_timeout_ms > 0 on the flydsl backend"
+            )
+        return mask
+
+    def query_mask_buffer(self, mask):
+        """Copy the fault mask into ``mask``: int32, ``world_size`` long, on
+        this device. ``1`` marks a masked rank."""
+        mask.copy_(self._fault_mask())
+
+    def any_peer_masked(self):
+        """Whether this rank has masked any peer. Waits for the stream.
+
+        The mask is this rank's own verdict: the peer is not told, and a peer
+        that was only late keeps stepping against ranks that stopped counting
+        its tokens. So True on any one rank means the outputs of that step and
+        of every later one are invalid on every rank, the late one included,
+        until all of them have called recover(). The caller has to carry that
+        verdict between ranks itself; nothing here can, since a collective would
+        wait on the rank that is gone."""
+        return bool(self._fault_mask().any().item())
+
+    def _refuse_stale_replay(self, routing):
+        # A replay sends along the handle's cached map and combine gathers along
+        # it. That is right for peers already masked when the map was made, whose
+        # slots it dropped, and wrong for one masked since.
+        if not self.cfg.peer_wait_timeout_ms:
+            return
+        masked = self._fault_mask() != 0
+        routed = getattr(routing, "peer_fault_mask", None)
+        if routed is not None:
+            masked = masked & (routed == 0)
+        if masked.any().item():
+            raise RuntimeError(
+                "routing replay refused: a peer has been masked since this handle "
+                "was made, and its cached routing still sends to it"
+            )
+
+    def update_mask_buffer(self, rank, masked=True):
+        """Set or clear ``rank`` in this rank's fault mask.
+
+        Every live rank must hold the same mask at each step: apply an edit on
+        all of them between the same two steps. A rank still waiting on a peer
+        the others skip is a full timeout late to them, and they mask it."""
+        self._fault_mask()[int(rank)] = int(bool(masked))
+
+    def clean_mask_buffer(self):
+        """Clear this rank's fault mask. Like update_mask_buffer(), on every
+        live rank between the same two steps."""
+        self._fault_mask().zero_()
+
+    def recover(self):
+        """Reset this rank's dispatch/combine handshake state after a fault.
+
+        reset() without its barrier, which a dead rank would never join. Before
+        the first rank calls this, every live rank must have stopped launching
+        dispatch and combine and its last kernels must have finished; no rank
+        resumes until all have called it. A kernel still running on one rank
+        writes into state its peers have already reset, and every later step is
+        then wrong with no error and an empty mask. The fault mask is left as
+        it is."""
+        self._fault_mask()
+        self._reset_local()
+        torch.cuda.synchronize()
+
     def reset(self):
         """Zero the arena staging + per-rank counters (mori LaunchReset). The
         kernels self-reset their counters already; this forces a clean slate.
 
         Collective, like every other call here: cross_device_flag is the local
         half of the cross-device barrier and arena.zero() has just wiped the peer
-        half, so one rank resetting alone would leave the two disagreeing."""
+        half, so one rank resetting alone would leave the two disagreeing.
+
+        The fault mask is left as it is; clean_mask_buffer() clears it."""
+        self._reset_local()
+        # A peer's next call writes into the state zeroed above, so, as when the op
+        # is built, every rank finishes its zeroes before any rank goes on.
+        torch.cuda.synchronize()
+        comm = getattr(self, "comm", None)
+        if comm is not None:
+            comm.barrier()
+
+    def _reset_local(self):
         # This is the one way out of a half-finished exchange, and it is what the
         # call-order error tells a caller to use: the counts and the epoch it
         # zeroes below are exactly the state that order was protecting.
         self._asyncll_state = "idle"
+        # The fault mask lives in the arena and outlives a reset.
+        mask = getattr(self, "peer_fault_mask", None)
+        saved_mask = None if mask is None else mask.clone()
         self.arena.zero()
+        if mask is not None:
+            mask.copy_(saved_mask)
         self.token_dest_map.fill_(-1)
         self.routing_dest_map.fill_(self._null_flat)
         if self.dest_pe_counter is not None:  # None on a v2 / v2_ll op
@@ -2069,12 +2178,6 @@ class EpDispatchCombineOp:
             counter = getattr(self, name, None)
             if counter is not None:
                 counter.zero_()
-        # A peer's next call writes into the state zeroed above, so, as when the op
-        # is built, every rank finishes its zeroes before any rank goes on.
-        torch.cuda.synchronize()
-        comm = getattr(self, "comm", None)
-        if comm is not None:
-            comm.barrier()
 
     def __repr__(self):
         return (
