@@ -25,11 +25,14 @@
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -40,6 +43,7 @@
 #include <tuple>
 
 #include "reserved_port.h"
+#include "umbp.grpc.pb.h"
 #include "umbp/common/device_gather.h"
 #include "umbp/common/host_registration.h"
 #include "umbp/distributed/master/master_server.h"
@@ -161,8 +165,8 @@ class SimTest : public ::testing::Test {
     return reinterpret_cast<uintptr_t>(buffers.front().base);
   }
   template <class Predicate>
-  bool Await(Predicate ready) {
-    const auto deadline = Clock::now() + 2s;
+  bool Await(Predicate ready, std::chrono::seconds limit = 2s) {
+    const auto deadline = Clock::now() + limit;
     while (!ready()) {
       if (Clock::now() >= deadline) return false;
       std::this_thread::sleep_for(1ms);
@@ -1466,6 +1470,62 @@ TEST_P(SimClusterApiTest, MasterMayStartLastAndRestart) {
       ASSERT_TRUE(Await([&] { return reader->Get(key, received, kPage); })) << key;
     StopMaster();
   }
+}
+
+// The master still holds the record of a server that crashed when the next one starts.
+TEST_F(SimClusterTest, StandaloneServerStartsWhileItsPredecessorsRecordLives) {
+  auto stub = ::umbp::UMBPMaster::NewStub(
+      grpc::CreateChannel(port_.Address(), grpc::InsecureChannelCredentials()));
+  ::umbp::RegisterClientRequest predecessor;
+  predecessor.set_node_id("server");
+  predecessor.set_node_address("127.0.0.1");
+  ::umbp::RegisterClientResponse response;
+  grpc::ClientContext context;
+  ASSERT_TRUE(stub->RegisterClient(&context, predecessor, &response).ok());
+
+  auto owner = Client(Node("server"), /*use_standalone=*/true);
+  ASSERT_TRUE(owner->RegisterMemory(ptr_, kPage));
+  ASSERT_TRUE(owner->Put("key", ptr_, kPage));
+  ASSERT_TRUE(owner->Flush());
+  auto reader = Client(Node("reader"), /*use_standalone=*/false);
+  EXPECT_TRUE(Await([&] { return reader->Exists("key"); }));
+}
+
+// For the test below, in a process of its own: a node with two keys.
+TEST_F(SimClusterTest, DISABLED_HoldTwoKeys) {
+  const char* master = std::getenv("UMBP_TEST_MASTER_ADDRESS");
+  if (master == nullptr) GTEST_SKIP();
+  auto config = Node("owner");
+  config.distributed->master_config.master_address = master;
+  auto owner = Client(config, /*use_standalone=*/false);
+  ASSERT_TRUE(owner->RegisterMemory(ptr_, kPage));
+  ASSERT_TRUE(owner->Put("key0", ptr_, kPage) && owner->Put("key1", ptr_, kPage));
+  while (true) pause();
+}
+
+// A killed process keeps its connections, and answers nothing, until the kernel has
+// freed its memory: half a minute for a big pool. One that is stopped looks the same.
+TEST_F(SimClusterTest, NodeThatNoLongerAnswersIsMissedNotWaitedFor) {
+  ScopedEnv address("UMBP_TEST_MASTER_ADDRESS", port_.Address().c_str());
+  const pid_t owner = fork();
+  if (owner == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    execl("/proc/self/exe", "test_umbp_sim", "--gtest_also_run_disabled_tests",
+          "--gtest_filter=SimClusterTest.DISABLED_HoldTwoKeys", nullptr);
+    _exit(1);
+  }
+  auto reader = Client(Node("reader"), /*use_standalone=*/false);
+  ASSERT_TRUE(reader->RegisterMemory(ptr_, kPage));
+  ASSERT_TRUE(Await([&] { return reader->Get("key0", ptr_, kPage); }, 10s));
+  kill(owner, SIGSTOP);
+  const auto start = Clock::now();
+  EXPECT_FALSE(reader->Get("key1", ptr_, kPage));
+  EXPECT_LT(Clock::now() - start, 10s);
+  EXPECT_TRUE(Await([&] { return !reader->Exists("key1"); }, 10s));
+  kill(owner, SIGCONT);
+  EXPECT_TRUE(Await([&] { return reader->Get("key1", ptr_, kPage); }, 10s));
+  kill(owner, SIGKILL);
+  waitpid(owner, nullptr, 0);
 }
 
 TEST_P(SimClusterApiTest, RemoteRangedIoRequiresScratch) {

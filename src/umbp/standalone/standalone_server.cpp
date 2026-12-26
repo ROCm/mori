@@ -37,6 +37,7 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
 #include <limits>
 #include <list>
 #include <map>
@@ -46,6 +47,7 @@
 #include <optional>
 #include <random>
 #include <shared_mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -119,7 +121,20 @@ UMBPConfig NormalizeBackendConfig(UMBPConfig config) {
   config.standalone_process.reset();
   // Normalize the configuration before client creation so the server and client agree on the peer
   // address and external KV identity.
-  return WithEmbeddedDefaults(config);
+  config = WithEmbeddedDefaults(config);
+  auto& master = config.distributed->master_config;
+  if (!master.master_address.empty()) {
+    // Each start is a node of its own. The master may still hold the last one's
+    // record and would turn this one away, and the other nodes keep what they
+    // know of a node, such as its RDMA keys, for as long as they run.
+    std::random_device random;
+    std::ostringstream id;
+    id << master.node_id << '-' << std::hex << std::setfill('0') << std::setw(8) << random();
+    master.node_id = id.str();
+    MORI_UMBP_INFO("[StandaloneServer] joins the master at {} as node {}", master.master_address,
+                   master.node_id);
+  }
+  return config;
 }
 
 // Return the configured medium selector, defaulting to DRAM.

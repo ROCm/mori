@@ -117,6 +117,17 @@ inline grpc::ChannelArguments MasterChannelArgs() {
   return args;
 }
 
+// A channel to the peer service of another node.  A process that is killed keeps its
+// connections, and answers nothing on them, until the kernel has freed its memory:
+// about 20 s per TiB of 4 KiB pages.  Its keys are to be missed then, not waited for.
+// Only a ping tells it from a node that takes its time for a call.
+inline grpc::ChannelArguments PeerChannelArgs() {
+  grpc::ChannelArguments args = GrpcChannelArgs();
+  args.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, 2000);
+  args.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 3000);
+  return args;
+}
+
 // Apply to a server.  The receive limit is the one that actually rejects
 // traffic, so a server that skips this is the site that produces the
 // "Received message larger than max" above.
