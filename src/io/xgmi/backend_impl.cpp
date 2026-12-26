@@ -121,6 +121,8 @@ struct TransferCompletion {
   EventPool* eventPool{nullptr};
   std::function<void()> cleanup;
   std::shared_ptr<XgmiAdmission> admission;  // null for a transfer within this engine
+  XgmiInFlightMonitor* monitor{nullptr};     // null as well then
+  XgmiInFlightMonitor::Ticket ticket;
   std::once_flag completionOnce;
   std::atomic<bool> completed{false};
   std::mutex eventMu;
@@ -139,6 +141,7 @@ struct TransferCompletion {
       if (cleanup) cleanup();
       eventPool->PutEvent(event, eventDevice);
       completed.store(true, std::memory_order_release);
+      if (monitor) monitor->Remove(&ticket);
     });
   }
 
@@ -165,6 +168,7 @@ struct TransferCompletion {
       if (cleanup) cleanup();
       eventPool->PutEvent(event, eventDevice);
       completed.store(true, std::memory_order_release);
+      if (monitor) monitor->Remove(&ticket);
     });
   }
 
@@ -226,8 +230,10 @@ void ArmTransferCompletion(TransferStatus* status, hipEvent_t event, int eventDe
   completion->cleanup = std::move(cleanup);
   completion->admission = guard->Get();
   if (completion->admission) {
-    backend->InFlight().Add(completion->admission,
-                            [completion]() { return completion->PollAdmission(); });
+    completion->monitor = &backend->InFlight();
+    completion->monitor->Add(
+        completion->admission, [completion]() { return completion->PollAdmission(); },
+        &completion->ticket);
     guard->Release();  // only now: if that throws, the guard still has to see it through
   }
   status->SetWaitCallback([completion]() { completion->FinalizeBlocking(); });
@@ -296,45 +302,80 @@ XgmiInFlightMonitor::~XgmiInFlightMonitor() {
   if (thread_.joinable()) thread_.join();
 }
 
-void XgmiInFlightMonitor::Add(std::shared_ptr<XgmiAdmission> admission,
-                              std::function<bool()> poll) {
+void XgmiInFlightMonitor::Add(std::shared_ptr<XgmiAdmission> admission, std::function<bool()> poll,
+                              Ticket* ticket) {
+  std::list<Entry> entry;  // allocated outside the lock
+  entry.push_back({std::move(admission), std::move(poll), ticket});
   bool wake;
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (!thread_.joinable()) thread_ = std::thread([this] { Run(); });
-    wake = entries_.empty();
-    entries_.push_back({std::move(admission), std::move(poll)});
+    ticket->entry = entry.begin();
+    ticket->listed = true;
+    entries_.splice(entries_.end(), entry);
+    wake = asleep_;
   }
   if (wake) cv_.notify_one();
 }
 
-void XgmiInFlightMonitor::Poll(const XgmiPeerState* peer) {
+void XgmiInFlightMonitor::Remove(Ticket* ticket) {
+  std::list<Entry> over;  // destroyed after the lock is released
   std::lock_guard<std::mutex> lock(mu_);
-  PollLocked([&](const Entry& e) { return e.admission->Peer().get() == peer; });
+  if (!ticket->listed) return;
+  ticket->listed = false;
+  over.splice(over.end(), entries_, ticket->entry);
 }
 
-void XgmiInFlightMonitor::PollLocked(const std::function<bool(const Entry&)>& which) {
+void XgmiInFlightMonitor::Poll(const XgmiPeerState* peer) {
+  std::list<Entry> over;
+  std::lock_guard<std::mutex> lock(mu_);
+  PollLocked([&](const Entry& e) { return e.admission->Peer().get() == peer; }, &over);
+}
+
+void XgmiInFlightMonitor::PollLocked(const std::function<bool(const Entry&)>& which,
+                                     std::list<Entry>* over) {
   for (auto it = entries_.begin(); it != entries_.end();) {
-    const bool drop =
-        it->admission->IsFinished() || (which(*it) && (!it->poll() || it->admission->IsFinished()));
-    it = drop ? entries_.erase(it) : std::next(it);
+    const auto entry = it++;
+    if (entry->admission->IsFinished() ||
+        (which(*entry) && (!entry->poll() || entry->admission->IsFinished()))) {
+      entry->ticket->listed = false;
+      over->splice(over->end(), entries_, entry);
+    }
   }
 }
 
 void XgmiInFlightMonitor::Run() {
   constexpr auto kLook = std::chrono::milliseconds(1);
-  // Transfers whose status the application dropped are counted out by this alone.
+  // Transfers whose status the application dropped are counted out by this alone, at the second
+  // sweep that meets them. The others are over by then, and are spared the query.
   constexpr auto kSweep = std::chrono::milliseconds(50);
+  // Goes to sleep only after so many looks at nothing: a wake-up costs the submitting thread more
+  // than all else here.
+  constexpr int kLooksBeforeSleep = 100;
   auto lastSweep = std::chrono::steady_clock::now();
+  int idleLooks = 0;
   std::unique_lock<std::mutex> lock(mu_);
   while (true) {
-    cv_.wait(lock, [&] { return stop_ || !entries_.empty(); });
-    if (stop_) return;
+    if (idleLooks >= kLooksBeforeSleep) {
+      asleep_ = true;
+      cv_.wait(lock, [&] { return stop_ || !entries_.empty(); });
+      asleep_ = false;
+    }
     if (cv_.wait_for(lock, kLook, [&] { return stop_; })) return;
+    idleLooks = entries_.empty() ? idleLooks + 1 : 0;
     const auto now = std::chrono::steady_clock::now();
     const bool sweep = now - lastSweep >= kSweep;
     if (sweep) lastSweep = now;
-    PollLocked([&](const Entry& e) { return sweep || e.admission->Fenced(); });
+    std::list<Entry> over;
+    PollLocked([&](const Entry& e) { return (sweep && e.swept) || e.admission->Fenced(); }, &over);
+    if (sweep) {
+      for (Entry& e : entries_) e.swept = true;
+    }
+    if (!over.empty()) {
+      lock.unlock();
+      over.clear();
+      lock.lock();
+    }
   }
 }
 

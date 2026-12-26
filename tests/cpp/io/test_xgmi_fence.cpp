@@ -31,6 +31,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -394,17 +395,40 @@ void CaseFenceWaitsForACopyNobodyPolls() {
 void CaseDroppedStatusIsCountedOut() {
   Pair p;
   p.writer.Fill(1);
-  shared->gpuHeld = true;
-  {
+  auto writeAndDrop = [&] {
+    shared->gpuHeld = true;
     TransferStatus status;
     p.writer.Write(p.owner, &status);
     CHECK(status.InProgress());
-  }
+  };
+  writeAndDrop();
   const bool early = p.Fence().Ok();
   shared->gpuHeld = false;
   CHECK(!early);
   CHECK(Eventually([&] { return p.Fence().Ok(); }));
   CHECK(p.owner.Holds(1));
+
+  // At once when a fence asks for it, not at the monitor's next sweep.
+  auto fastest = std::chrono::steady_clock::duration::max();
+  for (int i = 0; i < 5; ++i) {
+    CHECK(p.Unfence());
+    writeAndDrop();
+    shared->gpuHeld = false;
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(Eventually([&] { return p.Fence().Ok(); }));
+    fastest = std::min(fastest, std::chrono::steady_clock::now() - start);
+  }
+  CHECK(fastest < 25ms);
+
+  // Again after the monitor went to sleep, and with no fence that asks for it.
+  CHECK(p.Unfence());
+  std::this_thread::sleep_for(300ms);
+  p.writer.Fill(2);
+  writeAndDrop();
+  shared->gpuHeld = false;
+  std::this_thread::sleep_for(300ms);
+  CHECK(p.Fence().Ok());
+  CHECK(p.owner.Holds(2));
 }
 
 // A batch whose second segment cannot be submitted fails, with the first one still running.

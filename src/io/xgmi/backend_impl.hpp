@@ -105,9 +105,19 @@ class XgmiAdmission {
 
 // Sees transfers finish that the application is not polling, so that the fence of a peer whose
 // application is stuck still gets its answer. Looks at them only now and then unless a gate of
-// theirs is closed.
+// theirs is closed. Every transfer passes through here, so what the application does see finish
+// costs it no more than a short lock on submission and on completion.
 class XgmiInFlightMonitor {
+  struct Entry;
+
  public:
+  // A transfer's place here. Must live as long as the `poll` it was added with.
+  class Ticket {
+    friend class XgmiInFlightMonitor;
+    std::list<Entry>::iterator entry;
+    bool listed{false};
+  };
+
   XgmiInFlightMonitor() = default;
   ~XgmiInFlightMonitor();
   XgmiInFlightMonitor(const XgmiInFlightMonitor&) = delete;
@@ -115,7 +125,9 @@ class XgmiInFlightMonitor {
 
   // `poll` looks once whether the GPU has finished the transfer, and counts it out if so. False
   // when that will never be known, so that there is no use in looking again.
-  void Add(std::shared_ptr<XgmiAdmission> admission, std::function<bool()> poll);
+  void Add(std::shared_ptr<XgmiAdmission> admission, std::function<bool()> poll, Ticket* ticket);
+  // The transfer need not be looked at any more. May drop the last reference to its `poll`.
+  void Remove(Ticket* ticket);
   // Looks at every transfer of `peer` now.
   void Poll(const XgmiPeerState* peer);
 
@@ -123,14 +135,18 @@ class XgmiInFlightMonitor {
   struct Entry {
     std::shared_ptr<XgmiAdmission> admission;
     std::function<bool()> poll;
+    Ticket* ticket;
+    bool swept{false};  // was here at an earlier sweep
   };
   void Run();
-  // Polls the entries `which` selects and drops the finished ones. Caller holds mu_.
-  void PollLocked(const std::function<bool(const Entry&)>& which);
+  // Polls the entries `which` selects and moves those that are over to `over`, for the caller to
+  // destroy once it has released mu_, which it holds.
+  void PollLocked(const std::function<bool(const Entry&)>& which, std::list<Entry>* over);
 
   std::mutex mu_;
   std::condition_variable cv_;
   std::list<Entry> entries_;
+  bool asleep_{false};  // the thread waits to be notified of an entry
   bool stop_{false};
   std::thread thread_;  // started by the first Add
 };
