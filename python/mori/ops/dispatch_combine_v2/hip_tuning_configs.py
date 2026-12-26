@@ -394,6 +394,9 @@ _DISPATCH_TABLE: dict = {
         (8, 7168, 6, None): {
             None: ((None, 32, 16),),
         },
+        (8, 7168, 8, None): {
+            None: ((None, 64, 16),),
+        },
         (16, 7168, 8, None): {
             None: ((None, 64, 16),),
         },
@@ -410,6 +413,7 @@ _DISPATCH_TABLE: dict = {
 _COMBINE_TABLE: dict = {
     "gfx1250/96cu": {
         (8, 7168, 6, None): ((None, 32, 8),),
+        (8, 7168, 8, None): ((None, 64, 8),),
         (16, 7168, 8, None): ((None, 64, 8),),
     },
     "gfx1250": {
@@ -566,6 +570,7 @@ _BF16_PUSH_TABLE: dict = {
     },
     "gfx1250/96cu": {
         (8, 7168, 6, None): ((128, 32, 8), (None, 32, 16)),
+        (8, 7168, 8, None): ((None, 64, 16),),
         (16, 7168, 8, None): ((None, 64, 16),),
     },
 }
@@ -632,8 +637,11 @@ _LL128_TABLE: dict = {
             (8, 7168, 6, None): {
                 "bf16": dict(max_tok=63, dispatch=(32, 16), combine=(32, 16)),
             },
+            (8, 7168, 8, None): {
+                "bf16": dict(max_tok=64, dispatch=(64, 8), combine=(64, 16)),
+            },
             (16, 7168, 8, None): {
-                "bf16": dict(max_tok=63, dispatch=(64, 8), combine=(64, 16)),
+                "bf16": dict(max_tok=80, dispatch=(64, 16), combine=(64, 16)),
             },
         },
     },
@@ -804,10 +812,13 @@ def bf16_push(world_size, hidden_dim, topk, experts_per_rank=None):
     )
 
 
+# ll_dedup: whether the LL128 dispatch also sends one copy a card. Off where the extra hop
+# from the card's other rank costs more than the copy it saves.
 _CARD_TABLE: dict = {
     "gfx1250/96cu": {
         (8, 7168, 6, None): dict(pull_blocks=8, pull_launch_max=256),
-        (16, 7168, 8, None): dict(pull_blocks=8, pull_launch_max=256),
+        (8, 7168, 8, None): dict(pull_blocks=8, pull_launch_max=256, ll_dedup=False),
+        (16, 7168, 8, None): dict(pull_blocks=8, pull_launch_max=256, ll_dedup=False),
     },
 }
 

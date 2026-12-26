@@ -74,6 +74,7 @@ New to MORI? :doc:`Install it <installation>`, then work through the :doc:`quick
    Native L1 cross-tray sharing <umbp/native-l1-cross-tray>
    Multipart FABRIC DRAM pools <umbp/multipart-fabric-dram>
    L1 writeback reservations <umbp/l1-writeback-reservations>
+   L1 peer copies with batched SDMA <umbp/l1-sdma-copy>
    Pool rules: per-pool management policy <umbp-pool-rules>
    Tuning pool rules <umbp-pool-rules-tuning>
    KV indexer export <umbp-kv-indexer-export>

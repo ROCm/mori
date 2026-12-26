@@ -759,16 +759,32 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
   return results;
 }
 
+namespace {
+
+// The read of one value: `direct` leading bytes into `dst` and the rest of the
+// padded value into `bounce`, which is empty when dst takes the whole value.
+IoReadOp ValueReadOp(int fd, uint64_t offset, void* dst, size_t direct, AlignedBuffer& bounce) {
+  if (bounce.empty()) return {fd, dst, direct, offset};
+  if (direct == 0) return {fd, bounce.data(), bounce.padded_size(), offset};
+  return {fd, dst, direct, offset, bounce.data(), bounce.padded_size()};
+}
+
+}  // namespace
+
 IoStatus SSDTier::ReadValueInto(int fd, void* dst, size_t size, uint64_t value_offset) const {
   // Value offsets are alignment multiples by construction in the v3 layout, so
   // only the caller's buffer and length can disqualify a direct read.  When they
-  // do, read the padded value (always present on disk) into an aligned bounce
-  // buffer and hand back just the value bytes.
+  // do, read the padded value (always present on disk) and bounce only what
+  // cannot land in the buffer: the last, partial block when the buffer is
+  // aligned, everything when it is not.  It is one read either way.  The blocks
+  // that land in the buffer need memory direct I/O can pin, as a read of whole
+  // blocks always has.
   if (direct_io_ && !IsDirectIoCompatible(dst, size)) {
-    AlignedBuffer bounce(size);
-    IoStatus status = io_driver_->ReadAt(fd, bounce.data(), bounce.padded_size(), value_offset);
+    const size_t direct = DirectIoAlignedPrefix(dst, size);
+    AlignedBuffer bounce(size - direct);
+    IoStatus status = io_driver_->ReadBatch({ValueReadOp(fd, value_offset, dst, direct, bounce)});
     if (!status.ok()) return status;
-    std::memcpy(dst, bounce.data(), size);
+    std::memcpy(static_cast<char*>(dst) + direct, bounce.data(), size - direct);
     return IoStatus::Ok();
   }
   return io_driver_->ReadAt(fd, dst, size, value_offset);
@@ -836,11 +852,12 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
     uint64_t offset;
     uint32_t expected_crc;
     size_t size;
-    void* dst;       // final destination (caller's buffer)
-    void* io_dst;    // where the I/O lands: dst, or `bounce` when misaligned
-    size_t io_size;  // bytes to transfer: size, or the padded value length
+    void* dst;           // final destination (caller's buffer)
+    size_t direct_size;  // leading bytes read straight into dst
     bool crc_valid;
-    AlignedBuffer bounce;  // only allocated when a bounce is actually needed
+    // The value bytes after direct_size, read with the record's padding when
+    // direct I/O cannot land them in dst; empty when nothing needs a bounce.
+    AlignedBuffer bounce;
   };
 
   std::vector<ReadLookup> lookups;
@@ -879,18 +896,17 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
       lk.size = sizes[i];
       lk.dst = reinterpret_cast<void*>(dst_ptrs[i]);
       lk.crc_valid = meta->crc_valid;
-      lk.io_dst = lk.dst;
-      lk.io_size = lk.size;
+      lk.direct_size = lk.size;
       // Direct I/O demands an aligned buffer and length.  KV page buffers are
       // normally both (page sizes here are exact 4 KiB multiples out of
       // hugepage-backed allocations), so this bounce is the exception, not the
       // rule — but it has to exist, because the failure mode without it is an
       // EINVAL that the per-key fallback below would simply repeat, surfacing as
-      // a silent 100% miss rather than an error.
+      // a silent 100% miss rather than an error.  When only the length is off,
+      // the whole blocks still land in dst and only the last, partial one bounces.
       if (direct_io_ && !IsDirectIoCompatible(lk.dst, lk.size)) {
-        lk.bounce.Resize(lk.size);
-        lk.io_dst = lk.bounce.data();
-        lk.io_size = lk.bounce.padded_size();
+        lk.direct_size = DirectIoAlignedPrefix(lk.dst, lk.size);
+        lk.bounce.Resize(lk.size - lk.direct_size);
       }
       lookups.push_back(std::move(lk));
     }
@@ -906,12 +922,18 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
 
   std::vector<bool> io_ok(lookups.size(), false);
 
+  auto read_op = [](ReadLookup& lk) {
+    return ValueReadOp(lk.fd, lk.offset, lk.dst, lk.direct_size, lk.bounce);
+  };
+  auto read_one = [&](ReadLookup& lk) {
+    const std::vector<IoReadOp> op = {read_op(lk)};
+    return BatchRead([&](StorageIoDriver& io) { return io.ReadBatch(op); }, &io_wait_ms).ok();
+  };
+
   if (use_batch) {
     std::vector<IoReadOp> ops;
     ops.reserve(lookups.size());
-    for (const auto& lk : lookups) {
-      ops.push_back({lk.fd, lk.io_dst, lk.io_size, lk.offset});
-    }
+    for (auto& lk : lookups) ops.push_back(read_op(lk));
 
     IoStatus status =
         BatchRead([&](StorageIoDriver& io) { return io.ReadBatch(ops); }, &io_wait_ms);
@@ -921,23 +943,11 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
       std::fill(io_ok.begin(), io_ok.end(), true);
     } else {
       // Batch failed — fall back to per-key reads.
-      for (size_t j = 0; j < lookups.size(); ++j) {
-        const auto& lk = lookups[j];
-        const IoStatus s = BatchRead(
-            [&](StorageIoDriver& io) { return io.ReadAt(lk.fd, lk.io_dst, lk.io_size, lk.offset); },
-            &io_wait_ms);
-        io_ok[j] = s.ok();
-      }
+      for (size_t j = 0; j < lookups.size(); ++j) io_ok[j] = read_one(lookups[j]);
     }
   } else {
     // Serial path (single key or no batch_read capability).
-    for (size_t j = 0; j < lookups.size(); ++j) {
-      const auto& lk = lookups[j];
-      const IoStatus s = BatchRead(
-          [&](StorageIoDriver& io) { return io.ReadAt(lk.fd, lk.io_dst, lk.io_size, lk.offset); },
-          &io_wait_ms);
-      io_ok[j] = s.ok();
-    }
+    for (size_t j = 0; j < lookups.size(); ++j) io_ok[j] = read_one(lookups[j]);
   }
 
   io_ms = ssdperf::MsSince(t_io);
@@ -953,7 +963,10 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
   ParallelFor(lookups.size(), TierThreads(), [&](size_t j) {
     if (!io_ok[j]) return;
     auto& lk = lookups[j];
-    if (lk.io_dst != lk.dst) std::memcpy(lk.dst, lk.bounce.data(), lk.size);
+    if (!lk.bounce.empty()) {
+      std::memcpy(static_cast<char*>(lk.dst) + lk.direct_size, lk.bounce.data(),
+                  lk.size - lk.direct_size);
+    }
     // CRC covers exactly the value, never the record's alignment padding.
     if (ShouldVerifyCrc(lk.crc_valid) &&
         segment::ComputeRecordCrc32(keys[lk.orig_idx], lk.dst, lk.size) != lk.expected_crc) {

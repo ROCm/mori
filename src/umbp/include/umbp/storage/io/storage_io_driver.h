@@ -43,6 +43,13 @@ struct IoReadOp {
   void* data = nullptr;
   size_t size = 0;
   uint64_t offset = 0;
+  // Optional second buffer for the bytes that follow: ReadBatch fills `data`
+  // from [offset, offset + size) and `tail` from the next `tail_size` bytes of
+  // the file.  The posix and io_uring drivers do it as one read (io_uring cuts
+  // it every 1 MiB, like any other); the default ReadBatch calls ReadAt for
+  // each part.  Under direct I/O both buffers and both sizes must be aligned.
+  void* tail = nullptr;
+  size_t tail_size = 0;
 };
 
 struct IoCapabilities {

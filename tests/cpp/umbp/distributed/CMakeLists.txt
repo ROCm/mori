@@ -82,6 +82,10 @@ umbp_add_grpc_binary(test_umbp_master_client_rpc_latency
 add_test(NAME umbp_master_client_rpc_latency
          COMMAND test_umbp_master_client_rpc_latency)
 
+# Client lookup phases through native DRAM and the existing local/RPC metrics publishers.
+umbp_add_grpc_binary(test_client_lookup_metrics test_client_lookup_metrics.cpp gtest_main)
+add_test(NAME umbp_client_lookup_metrics COMMAND test_client_lookup_metrics)
+
 # BatchRouteGet columnar response wire-format round-trip (node-table dedup,
 # 1-based node_ref, node_ref==0 -> not found, parallel tier/size columns). gRPC
 # mock master + real MasterClient; no RDMA.
@@ -336,6 +340,25 @@ target_link_options(
   test_l1_hip_copy PRIVATE -Wl,--wrap=hipMemcpyAsync
   -Wl,--wrap=hipStreamCreateWithFlags)
 add_test(NAME test_l1_hip_copy COMMAND test_l1_hip_copy)
+
+# Fault handling also runs on CPU CI, through the real HipMemoryApi.
+umbp_add_gtest_binary(test_l1_hip_copy_cpu umbp_l1 hip::host)
+target_link_options(test_l1_hip_copy_cpu PRIVATE
+  -Wl,--wrap=hipGetDevice -Wl,--wrap=hipSetDevice
+  -Wl,--wrap=hipStreamCreateWithFlags -Wl,--wrap=hipMemcpyAsync
+  -Wl,--wrap=hipStreamSynchronize -Wl,--wrap=hipDeviceSynchronize
+  -Wl,--wrap=hipDeviceCanAccessPeer -Wl,--wrap=hipDeviceEnablePeerAccess
+  -Wl,--wrap=hipGetLastError)
+add_test(NAME test_l1_hip_copy_cpu COMMAND test_l1_hip_copy_cpu)
+
+
+# The direct L1 path: fragmented SDMA batches and ordinary HIP fallbacks. Its own
+# main sets ROCr's B2B mode before HIP initialization.
+add_executable(test_l1_hsa_copy test_l1_hsa_copy.cpp)
+target_link_libraries(test_l1_hsa_copy PRIVATE umbp_l1 hip::host GTest::gtest)
+target_link_options(test_l1_hsa_copy PRIVATE -Wl,--wrap=hipMemcpyAsync)
+target_compile_features(test_l1_hsa_copy PRIVATE cxx_std_17)
+add_test(NAME test_l1_hsa_copy COMMAND test_l1_hsa_copy)
 
 umbp_add_gtest_binary(test_l1_peer umbp_l1)
 add_test(NAME test_l1_peer COMMAND test_l1_peer)

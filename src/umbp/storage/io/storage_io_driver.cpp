@@ -39,6 +39,9 @@ IoStatus StorageIoDriver::WriteBatch(const std::vector<IoWriteOp>& ops) {
 IoStatus StorageIoDriver::ReadBatch(const std::vector<IoReadOp>& ops) {
   for (const auto& op : ops) {
     IoStatus status = ReadAt(op.fd, op.data, op.size, op.offset);
+    if (status.ok() && op.tail_size > 0) {
+      status = ReadAt(op.fd, op.tail, op.tail_size, op.offset + op.size);
+    }
     if (!status.ok()) return status;
   }
   return IoStatus::Ok();
