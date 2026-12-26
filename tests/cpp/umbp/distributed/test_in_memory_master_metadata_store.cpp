@@ -212,6 +212,76 @@ TEST(InMemoryStore, HeartbeatDeltaAddRemove) {
   EXPECT_TRUE(store.LookupBlock("k1").empty());
 }
 
+TEST(InMemoryStore, TheObserverHearsOfKeysThatLostTheirLastLocationWhileSomebodyListens) {
+  InMemoryMasterMetadataStore store;
+  std::vector<std::string> gone;
+  bool listening = false;
+  store.SetBlocksGoneObserver(
+      [&](std::vector<std::string>&& keys) { gone.insert(gone.end(), keys.begin(), keys.end()); },
+      [&] { return listening; });
+  RegisterAlive(store, "n1");
+  RegisterAlive(store, "n2");
+  // Nobody listens: nothing is gathered, whatever goes.
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k1", TierType::DRAM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(Beat(store, "n1", 2, {Remove("k1", TierType::DRAM)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  EXPECT_TRUE(gone.empty());
+  listening = true;
+  ASSERT_EQ(Beat(store, "n1", 3,
+                 {Add("k2", TierType::DRAM, 10), Add("k3", TierType::DRAM, 10),
+                  Add("k4", TierType::DRAM, 10)},
+                 kT0)
+                .status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(Beat(store, "n2", 1, {Add("k3", TierType::DRAM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  // k2 had one location; k3 still has the one on n2.
+  ASSERT_EQ(Beat(store, "n1", 4, {Remove("k2", TierType::DRAM), Remove("k3", TierType::DRAM)}, kT0)
+                .status,
+            HeartbeatResult::APPLIED);
+  EXPECT_EQ(gone, (std::vector<std::string>{"k2"}));
+  // A node that leaves takes the last location of what only it had.
+  gone.clear();
+  store.UnregisterClient("n1");
+  EXPECT_EQ(gone, (std::vector<std::string>{"k4"}));
+}
+
+TEST(InMemoryStore, WhatANodeGainsIsSaidWhileSomebodyListens) {
+  InMemoryMasterMetadataStore store;
+  bool listening = false;
+  std::vector<std::string> stored;
+  store.SetBlocksStoredObserver(
+      [&](const std::string& node, std::vector<std::string>&& keys) {
+        // After the index has them: the observer may look them up.
+        for (const std::string& key : keys) {
+          EXPECT_FALSE(store.LookupBlock(key).empty());
+          stored.push_back(node + ":" + key);
+        }
+      },
+      [&] { return listening; });
+  RegisterAlive(store, "n1");
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k1", TierType::DRAM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  EXPECT_TRUE(stored.empty());
+  listening = true;
+  ASSERT_EQ(Beat(store, "n1", 2,
+                 {Remove("k1", TierType::DRAM), Add("k2", TierType::DRAM, 10),
+                  Add("k3", TierType::DRAM, 10)},
+                 kT0)
+                .status,
+            HeartbeatResult::APPLIED);
+  EXPECT_EQ(stored, (std::vector<std::string>{"n1:k2", "n1:k3"}));
+  // A node that says everything it has.
+  stored.clear();
+  ASSERT_EQ(store
+                .ApplyHeartbeat("n1", 3, kT0, {}, {Add("k3", TierType::DRAM, 10)},
+                                /*is_full_sync=*/true)
+                .status,
+            HeartbeatResult::APPLIED);
+  EXPECT_EQ(stored, (std::vector<std::string>{"n1:k3"}));
+}
+
 TEST(InMemoryStore, NamedLogicalTiersAreDistinctLocations) {
   InMemoryMasterMetadataStore store;
   RegisterAlive(store, "n1");

@@ -23,6 +23,7 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -224,9 +225,9 @@ MasterServerConfig& MasterServerConfig::operator=(MasterServerConfig&&) noexcept
 
 class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Service {
  public:
-  UMBPMasterServiceImpl(IMasterMetadataStore& store, Router& router,
+  UMBPMasterServiceImpl(IMasterMetadataStore& store, Router& router, L1Directory& l1,
                         const ClientRegistryConfig& config, mori::metrics::MetricsServer* metrics)
-      : store_(store), router_(router), config_(config), metrics_(metrics) {}
+      : store_(store), router_(router), l1_(l1), config_(config), metrics_(metrics) {}
 
   // -------- Client lifecycle --------
 
@@ -804,6 +805,77 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     return grpc::Status::OK;
   }
 
+  // -------- L1 directory (doc/design-l1-master.md) --------
+
+  grpc::Status L1Sync(grpc::ServerContext* /*ctx*/, const ::umbp::L1SyncRequest* request,
+                      ::umbp::L1SyncResponse* response) override {
+    L1Directory::SyncRequest sync;
+    sync.node_id = request->node_id();
+    sync.session = request->session();
+    sync.seq = request->seq();
+    sync.l1_address = request->l1_address();
+    sync.peers.assign(request->peers().begin(), request->peers().end());
+    sync.takes_keys = request->takes_keys();
+    sync.complete = request->complete();
+    sync.unnamed = request->unnamed();
+    sync.runs.reserve(static_cast<size_t>(request->runs_size()));
+    for (const auto& run : request->runs()) {
+      L1Directory::Run out;
+      switch (run.kind()) {
+        case ::umbp::L1KeyRun::HOLD:
+          out.kind = L1Directory::RunKind::kHold;
+          break;
+        case ::umbp::L1KeyRun::DROP:
+          out.kind = L1Directory::RunKind::kDrop;
+          break;
+        case ::umbp::L1KeyRun::ASK:
+          out.kind = L1Directory::RunKind::kAsk;
+          break;
+        default:
+          continue;  // not something a server says
+      }
+      out.space = run.space();
+      out.keys.assign(run.keys().begin(), run.keys().end());
+      sync.runs.push_back(std::move(out));
+    }
+    const L1Directory::SyncReply reply = l1_.Sync(sync);
+    response->set_restart(reply.restart);
+    response->mutable_granted()->Reserve(static_cast<int>(reply.granted.size()));
+    for (const bool granted : reply.granted) response->add_granted(granted);
+    for (const L1Directory::Run& run : reply.runs) {
+      auto* out = response->add_runs();
+      out->set_kind(run.kind == L1Directory::RunKind::kTakenBack ? ::umbp::L1KeyRun::TAKEN_BACK
+                    : run.kind == L1Directory::RunKind::kStoreDropping
+                        ? ::umbp::L1KeyRun::STORE_DROPPING
+                        : ::umbp::L1KeyRun::STORE_DROPPED);
+      out->set_space(run.space);
+      for (const std::string& key : run.keys) out->add_keys(key);
+    }
+    response->set_more(reply.more);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status L1Locate(grpc::ServerContext* /*ctx*/, const ::umbp::L1LocateRequest* request,
+                        ::umbp::L1LocateResponse* response) override {
+    const L1Directory::Located located = l1_.Locate(
+        request->node_id(), request->space(), {request->keys().begin(), request->keys().end()});
+    for (const std::string& address : located.servers) response->add_servers(address);
+    response->mutable_holders()->Reserve(static_cast<int>(located.holders.size()));
+    for (const uint32_t holders : located.holders) response->add_holders(holders);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status L1Duplicates(grpc::ServerContext* /*ctx*/,
+                            const ::umbp::L1DuplicatesRequest* request,
+                            ::umbp::L1DuplicatesResponse* response) override {
+    for (L1Directory::Run& run : l1_.Duplicates(request->node_id(), request->max_keys())) {
+      auto* out = response->add_runs();
+      out->set_space(std::move(run.space));
+      for (std::string& key : run.keys) out->add_keys(std::move(key));
+    }
+    return grpc::Status::OK;
+  }
+
   void SetMetrics(mori::metrics::MetricsServer* metrics) { metrics_ = metrics; }
   void SetEvictionManager(EvictionManager* eviction_manager) {
     eviction_manager_ = eviction_manager;
@@ -884,22 +956,61 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
 
   IMasterMetadataStore& store_;
   Router& router_;
+  L1Directory& l1_;
   ClientRegistryConfig config_;
   mori::metrics::MetricsServer* metrics_ = nullptr;
   EvictionManager* eviction_manager_ = nullptr;  // non-owning; set before Run()
 };
 
+namespace {
+
+// The directory asks the index where a block is stored: in memory, which is
+// what a store that has to evict asks about. A copy on a node's SSD is no room
+// its DRAM could get back.
+L1Directory::Options DirectoryOptions(const IMasterMetadataStore& store) {
+  L1Directory::Options options;
+  options.stored_on = [&store](const std::string& store_key) {
+    std::vector<std::string> nodes;
+    for (Location& at : store.LookupBlock(store_key)) {
+      if (at.tier == TierType::SSD) continue;
+      if (std::find(nodes.begin(), nodes.end(), at.node_id) == nodes.end()) {
+        nodes.push_back(std::move(at.node_id));
+      }
+    }
+    return nodes;
+  };
+  return options;
+}
+
+}  // namespace
+
 MasterServer::MasterServer(MasterServerConfig config)
     : config_(std::move(config)),
       store_(std::make_unique<InMemoryMasterMetadataStore>()),
       router_(*store_, std::move(config_.get_strategy), std::move(config_.put_strategy)),
-      service_(std::make_unique<UMBPMasterServiceImpl>(*store_, router_, config_.registry_config,
-                                                       nullptr)),
+      l1_directory_(DirectoryOptions(*store_)),
+      service_(std::make_unique<UMBPMasterServiceImpl>(*store_, router_, l1_directory_,
+                                                       config_.registry_config, nullptr)),
       peer_stub_pool_(std::make_unique<MasterPeerStubPool>()),
       eviction_manager_(std::make_unique<EvictionManager>(*store_, config_.eviction_config,
                                                           peer_stub_pool_.get(),
                                                           std::move(config_.evict_strategy))) {
   router_.SetLeaseDuration(config_.eviction_config.lease_duration);
+  // The L1 directory hears of every block the store loses for good (a REMOVE
+  // on a heartbeat, a full sync, a node that left), after the index has lost
+  // it: the servers that still hold the block in L1 are told, and a write
+  // that follows is not answered "already there" from the location that went.
+  // Only while some server has a session with the directory.
+  store_->SetBlocksGoneObserver(
+      [this](std::vector<std::string>&& keys) { l1_directory_.StoreDropped(keys); },
+      [this] { return l1_directory_.Active(); });
+  // And of every block a node's store has now: the directory names what a
+  // pool holds as well to the store that has to evict.
+  store_->SetBlocksStoredObserver(
+      [this](const std::string& node_id, std::vector<std::string>&& keys) {
+        l1_directory_.Stored(node_id, keys);
+      },
+      [this] { return l1_directory_.Active(); });
   service_->SetEvictionManager(eviction_manager_.get());
 }
 
@@ -1036,6 +1147,9 @@ void MasterServer::ReaperLoop() {
     for (const auto& node_id : expired) {
       MORI_UMBP_WARN("[Reaper] Expired client: {}", node_id);
     }
+    // An L1 server that went silent is noticed on another one's call; this
+    // is for when none calls any more.
+    l1_directory_.ExpireStale();
   }
 }
 

@@ -358,6 +358,98 @@ message GetExternalKvHitCountsResponse {
   repeated HitCountEntry entries = 1;
 }
 
+// ---- L1 directory (doc/design-l1-master.md) --------------------------------
+// What the L1 pools of every umbp_standalone_server hold, so that a server can
+// leave a block to another that holds it, hears of a store drop on another
+// node, and finds the server to read a block from.
+
+// Keys of one key space of the pools to which the same thing happened.
+message L1KeyRun {
+  enum Kind {
+    // request: the server's pools now hold the key, or used it again after
+    // the server had asked about it
+    HOLD          = 0;
+    DROP          = 1;  // request: no pool of the server holds it any more
+    ASK           = 2;  // request: may the key's last copy here go unwritten?
+    TAKEN_BACK    = 3;  // reply: a key left to another server is this one's again
+    STORE_DROPPED = 4;  // reply: the store no longer has a key this server holds
+    // reply: a store is about to drop a key this server holds; STORE_DROPPED
+    // follows when it has
+    STORE_DROPPING = 5;
+  }
+  Kind kind           = 1;
+  string space        = 2;  // the store key space the pools write these keys under
+  repeated bytes keys = 3;
+}
+
+// One call per server at a time: what happened since its last call, in order.
+message L1SyncRequest {
+  string node_id         = 1;
+  // A session starts with seq 1 and from nothing: what the master had for the
+  // node is forgotten.  The next call carries seq + 1; the same seq again is
+  // answered with the same reply.
+  uint64 session         = 2;
+  uint64 seq             = 3;
+  // Where other servers reach this one's L1 service, and the servers it reads
+  // from, as it names them (their l1_address).
+  string l1_address      = 4;
+  repeated string peers  = 5;
+  // Whether a key can be left to this server: it writes its own last copies
+  // at their eviction and its pools can be read by other servers.
+  bool takes_keys        = 6;
+  // Everything the server held when the session started has been said.
+  bool complete          = 7;
+  repeated L1KeyRun runs = 8;
+  // The server holds blocks of a group it cannot name to the master (its
+  // pools are cut in more than one way): L1Locate does not answer for it.
+  bool unnamed           = 9;
+}
+
+message L1SyncResponse {
+  // The master does not know this session or missed a call of it: the server
+  // starts a new one.  Nothing else is set.
+  bool restart           = 1;
+  repeated bool granted  = 2;  // one per ASK key, in request order  [packed]
+  // TAKEN_BACK, STORE_DROPPING and STORE_DROPPED, to be applied in this
+  // order.  A key asked about in the request and taken
+  // back here was granted and then taken back: it is the server's to write.
+  repeated L1KeyRun runs = 3;
+  // The master has more for this server than one reply carries: worth calling
+  // again at once.
+  bool more              = 4;
+}
+
+message L1LocateRequest {
+  string node_id      = 1;
+  string space        = 2;
+  repeated bytes keys = 3;
+}
+message L1LocateResponse {
+  // The servers the master answers for, by l1_address: alive, done saying
+  // what they held, and with no key of the group in another key space.  A
+  // server not listed is not known not to hold a key.
+  repeated string servers = 1;
+  // Per key: bit i says servers[i] holds it (the asker is never listed).
+  repeated uint32 holders = 2;  // [packed]
+}
+
+// What a node's store can give up first when it has to evict: blocks a pool of
+// some server holds too, and will write again when its copy cools.
+message L1DuplicatesRequest {
+  string node_id  = 1;  // the node whose store asks
+  uint32 max_keys = 2;
+}
+message L1DuplicatesResponse {
+  message Keys {
+    string space        = 1;
+    repeated bytes keys = 2;
+  }
+  // The most recently taken into a pool, or used there again, first.  Every
+  // server that holds one has heard (STORE_DROPPING) that the store is about
+  // to drop it: the store does so now.
+  repeated Keys runs = 1;
+}
+
 
 // ============================================================
 //  Service
@@ -394,6 +486,13 @@ service UMBPMaster {
       returns (MatchExternalKvResponse);
   rpc GetExternalKvHitCounts         (GetExternalKvHitCountsRequest)
       returns (GetExternalKvHitCountsResponse);
+
+  // L1 directory (doc/design-l1-master.md).  A master that predates it answers
+  // UNIMPLEMENTED, which a server reads as "no directory": it writes every
+  // last copy itself and probes every peer.
+  rpc L1Sync  (L1SyncRequest)   returns (L1SyncResponse);
+  rpc L1Locate(L1LocateRequest) returns (L1LocateResponse);
+  rpc L1Duplicates(L1DuplicatesRequest) returns (L1DuplicatesResponse);
 
   // Client-side metrics reporting
   rpc ReportMetrics(ReportMetricsRequest) returns (ReportMetricsResponse);

@@ -97,6 +97,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -136,6 +137,31 @@ namespace mori::umbp {
 class IMasterMetadataStore {
  public:
   virtual ~IMasterMetadataStore() = default;
+
+  // Keys whose last block location went: by a REMOVE, by a full sync that no
+  // longer names them, or with a node that unregistered or expired. Called
+  // after the index has lost them, with none of the store's locks held, on
+  // the thread that applied the change; a key removed and added again in one
+  // heartbeat is named too. Set once, before the store is used. The master's
+  // L1 directory hears of the store's drops through this
+  // (doc/design-l1-master.md): an implementation that never calls it leaves
+  // the L1 servers without them.
+  //
+  // `listening`, when given, says whether anybody wants to hear right now.
+  // It is asked once per change, before the store takes its locks, so it must
+  // be cheap and take none; while it says no, nothing is gathered. A node
+  // that leaves with millions of blocks then costs what it did without an
+  // observer.
+  using BlocksGoneObserver = std::function<void(std::vector<std::string>&& keys)>;
+  virtual void SetBlocksGoneObserver(BlocksGoneObserver /*observer*/,
+                                     std::function<bool()> /*listening*/ = {}) {}
+  // Likewise the keys a node was said to have, by an ADD or a full sync: the
+  // L1 directory names those a pool holds too to that node's store when it
+  // has to evict.
+  using BlocksStoredObserver =
+      std::function<void(const std::string& node_id, std::vector<std::string>&& keys)>;
+  virtual void SetBlocksStoredObserver(BlocksStoredObserver /*observer*/,
+                                       std::function<bool()> /*listening*/ = {}) {}
 
   // Cross-store writes
 

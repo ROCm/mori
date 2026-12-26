@@ -432,6 +432,7 @@ add_library(
   distributed/master/master_client.cpp
   distributed/master/rpc_latency_timer.cpp
   distributed/master/eviction_manager.cpp
+  distributed/master/l1_directory.cpp
   distributed/master/evict_strategy.cpp
   distributed/routing/router.cpp
   distributed/routing/route_get_strategy.cpp
@@ -468,6 +469,7 @@ add_library(
   standalone/external_kv_identity_client.cpp
   standalone/ipc.cpp
   standalone/l1_backing_store.cpp
+  standalone/l1_master_client.cpp
   standalone/standalone_process_client.cpp
   standalone/standalone_server.cpp)
 add_dependencies(umbp_common umbp_workload_proto)
