@@ -298,6 +298,11 @@ TEST_F(L1MasterRpcTest, AServerThatStopsTellsTheMasterAtOnce) {
   ASSERT_TRUE(Eventually([&] { return store->Has("a"); }));
   EXPECT_LT(std::chrono::steady_clock::now() - before, std::chrono::seconds(3));
   EXPECT_EQ(Stats(p).taken_back_slots, 1u);
+  // Its pools go on for a while: nobody answers what they would ask, so they
+  // do not ask, and write ahead what they hold.
+  Cache(d, {"z"});
+  EXPECT_TRUE(Eventually([&] { return store->Has("z"); }));
+  EXPECT_EQ(Stats(d).written_ahead_slots, 1u);
 }
 
 TEST_F(L1MasterRpcTest, WhileTheMasterIsAwayEveryLastCopyIsWrittenAndItIsToldAgainWhenBack) {
@@ -529,6 +534,28 @@ TEST_F(L1MasterRpcTest, AMasterThatHangsHoldsNothingUp) {
   const auto stop = std::chrono::steady_clock::now();
   p.client->Stop();
   EXPECT_LT(std::chrono::steady_clock::now() - stop, std::chrono::seconds(5));
+}
+
+TEST_F(L1MasterRpcTest, APeerListedTwiceIsAnsweredForInBothPlaces) {
+  StartMaster();
+  Server& s1 = Bring("s1");
+  Server& s2 = Bring("s2");
+  Server& dst = Bring("dst", {"s1", "s2", "s1"}, {&s1, &s2, &s1});
+  Publish(s1, {"k0"});
+  Publish(s2, {"k1"});
+  ASSERT_TRUE(Synced(s1));
+  ASSERT_TRUE(Synced(s2));
+  ASSERT_TRUE(Synced(dst));
+  std::vector<uint32_t> holders;
+  uint32_t unknown = 0;
+  ASSERT_TRUE(dst.client->Locate(dst.pools->StoreSpaces()[0], {"k0", "k1"}, &holders, &unknown));
+  EXPECT_EQ(holders, (std::vector<uint32_t>{0b101, 0b010}));
+  EXPECT_EQ(unknown, 0u);
+  s1.client->Stop();
+  ASSERT_TRUE(Eventually([&] {
+    return dst.client->Locate(dst.pools->StoreSpaces()[0], {"k0"}, &holders, &unknown) &&
+           unknown == 0b101;
+  }));
 }
 
 TEST_F(L1MasterRpcTest, AFetchProbesThePeerTheMasterNames) {

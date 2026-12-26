@@ -579,6 +579,9 @@ constexpr uint32_t kMasterDropNoticeMs = 10000;
 // on the account of a server that has not called since it was told: asked at
 // once, the answer would as a rule be "write it yourself". A few calls' time.
 constexpr uint32_t kMasterReaskMs = 200;
+// Slots one eviction passes over, at most, for a store drop that has not been
+// told of yet (`TakeFreeLocked`): the pool's lock is held meanwhile.
+constexpr size_t kMaxPassedOver = 64;
 uint64_t OperationEpoch(const std::string& operation) {
   const size_t colon = operation.find(':');
   if (colon == std::string::npos || colon == 0 || colon + 1 == operation.size()) return 0;
@@ -1071,7 +1074,7 @@ PoolManager::StoreCall PoolManager::StoreCallLocked(const Pool* pool) const {
   if (!BackedLocked(pool) || pool->content_group == nullptr) return call;
   call.store = store_;
   call.generation = pool->content_group->generation;
-  call.space = pool->space_prefix + "/" + std::to_string(call.generation);
+  call.space = SpaceName(pool->space_prefix, call.generation);
   call.threads = store_options_.threads;
   return call;
 }
@@ -1116,6 +1119,14 @@ bool PoolManager::NeedsWriteBackLocked(const Pool* pool, const Slot& slot) const
   // another holder's copy of a key about to be in the store.
   return BackedLocked(pool) && LastCopyLocked(slot) && !slot.content->second.stored &&
          !slot.content->second.writing;
+}
+
+uint64_t PoolManager::SlotBytes(const Pool& pool) {
+  uint64_t bytes = 0;
+  for (const Part& part : pool.parts) {
+    for (const Region& region : part.layout.regions) bytes += region.unit_bytes;
+  }
+  return bytes;
 }
 
 void PoolManager::AppendFragments(const Pool& pool, uint32_t slot,
@@ -1690,10 +1701,7 @@ std::vector<PoolManager::StoreKeys> PoolManager::ReleaseToStore(uint64_t bytes, 
       if (pool->release.active && now - pool->release.at >= release_rest_) {
         pool->release.active = false;
       }
-      uint64_t slot_bytes = 0;
-      for (const Part& part : pool->parts) {
-        for (const Region& region : part.layout.regions) slot_bytes += region.unit_bytes;
-      }
+      const uint64_t slot_bytes = SlotBytes(*pool);
       if (slot_bytes != 0) sources.push_back(Source{pool->id, pool->serial, slot_bytes, true});
     }
   }
@@ -2336,10 +2344,7 @@ void PoolManager::AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, uint64
   for (const auto& entry : pools_) {
     const Pool& pool = *entry.second;
     if (!pool.bound || !BackedLocked(&pool) || pool.content_group == nullptr) continue;
-    uint64_t slot_bytes = 0;
-    for (const Part& part : pool.parts) {
-      for (const Region& region : part.layout.regions) slot_bytes += region.unit_bytes;
-    }
+    const uint64_t slot_bytes = SlotBytes(pool);
     if (slot_bytes == 0) continue;
     weights[StoreCallLocked(&pool).space] = slot_bytes;
     heaviest = std::max(heaviest, slot_bytes);
@@ -2409,7 +2414,9 @@ void PoolManager::MasterLostLocked() {
   if (master_state_ == MasterState::kOff || master_state_ == MasterState::kDown) return;
   // Without a session every key's duty reads as unasked (`DutyLocked`): this
   // server writes its last copies. What was queued for the session goes with
-  // it; the next one starts from what the pools hold.
+  // it; the next one starts from what the pools hold. A DROP that goes with it
+  // costs nobody time: the call that would have carried it starts the new
+  // session, and the master takes this server out of every entry first.
   master_state_ = MasterState::kDown;
   master_outbox_.clear();
   store_wake_.notify_one();
@@ -2935,6 +2942,24 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
   const auto copies = [&](const Slot& s) -> size_t {
     return s.content == nullptr ? 0 : s.content->second.size();
   };
+  // The L1 master: a last copy whose copy in a store is being dropped just now
+  // (the master is to tell of it) is passed over while another slot can be
+  // had. The index may have the block still: a write would be answered
+  // "already there", and then neither has it. Tens of milliseconds as a rule.
+  size_t passed_over = 0;
+  uint32_t waits_for_drop = kNoSlot;
+  const auto pass_over = [&](uint32_t id) {
+    const Slot& s = pool->slots[id];
+    if (passed_over == kMaxPassedOver || s.content == nullptr || !LastCopyLocked(s)) return false;
+    const Holders& holders = s.content->second;
+    if (holders.stored || DutyLocked(holders) != Duty::kDropped ||
+        MasterMillisLocked() - holders.ask >= kMasterDropNoticeMs) {
+      return false;
+    }
+    ++passed_over;
+    if (waits_for_drop == kNoSlot) waits_for_drop = id;
+    return true;
+  };
   // Move protected slots to kept in age order to avoid rescanning long prefixes. Use them only
   // after exhausting eligible LRU slots.
   bool found = false;
@@ -2947,6 +2972,10 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
       continue;
     }
     if (KeepCopiesLocked() == 0 || IsSpareLocked(pool, it)) {
+      if (pass_over(it)) {
+        it = next;
+        continue;
+      }
       victim = it;
       found = true;
       break;
@@ -2959,12 +2988,16 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
   if (!found) {
     for (uint32_t candidate = pool->kept.head; candidate != kNoSlot;
          candidate = pool->slots[candidate].next) {
-      if (takeable(pool->slots[candidate])) {
+      if (takeable(pool->slots[candidate]) && !pass_over(candidate)) {
         victim = candidate;
         found = true;
         break;
       }
     }
+  }
+  if (!found && waits_for_drop != kNoSlot) {
+    victim = waits_for_drop;
+    found = true;
   }
   if (!found) return take_unsettled();
   Slot& s = pool->slots[victim];
@@ -4128,10 +4161,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       return result;
     }
   }
-  uint64_t slot_bytes = 0;
-  for (const Part& part : pool->parts) {
-    for (const Region& region : part.layout.regions) slot_bytes += region.unit_bytes;
-  }
+  const uint64_t slot_bytes = SlotBytes(*pool);
   // The steps the store supplies: it reads each key into its destination slot.
   std::vector<size_t> store_steps;
   std::vector<BackingStore::Block> store_blocks;

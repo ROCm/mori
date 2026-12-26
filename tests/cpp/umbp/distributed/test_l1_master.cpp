@@ -946,13 +946,16 @@ TEST_F(L1MasterTest, AKeyThisNodesStoreDropsIsTakenBackAndAskedAboutAgainOnceThe
   EXPECT_TRUE(StaysUnwritten("a"));
   EXPECT_TRUE(StaysUnwritten("c"));
   EXPECT_EQ(Stats(p).master_asked_keys, 3u);
-  // An eviction meanwhile writes, as of any last copy that is p's own: here
-  // of "a", the coldest, which goes when p takes its free slots and one more.
-  auto got = p.pools->Allocate("p", kSlots - 3 + 1);
-  ASSERT_EQ(got.slots.size(), kSlots - 3 + 1);
+  // Nor evicted while there is another slot to take: the index may still have
+  // what the store dropped. When p takes its free slots and two more, "b"
+  // goes first, which is d's to write, and then "a", the colder of the other
+  // two: written, as any last copy that is p's own.
+  auto got = p.pools->Allocate("p", kSlots - 3 + 2);
+  ASSERT_EQ(got.slots.size(), kSlots - 3 + 2);
   Release(p, got.slots);
   EXPECT_TRUE(store->Has("a"));
-  EXPECT_EQ(Stats(p).left_to_peer_evictions, 0u);
+  EXPECT_FALSE(store->Has("b"));
+  EXPECT_EQ(Stats(p).left_to_peer_evictions, 1u);
   // The master hears of the drop of "c" from the node's heartbeat and tells
   // both servers. p asks again a moment later, when d has had the time to
   // hear, and "c" is left to d as before.
@@ -964,13 +967,15 @@ TEST_F(L1MasterTest, AKeyThisNodesStoreDropsIsTakenBackAndAskedAboutAgainOnceThe
   EXPECT_EQ(Stats(p).master_asked_keys, 4u);
   EXPECT_TRUE(StaysUnwritten("c"));
   // A drop on another node, which the master tells both servers of at once,
-  // takes nothing back: "b" stays left to d.
+  // takes nothing back: "b", here again, stays left to d.
+  Cache(p, {"b"});
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 5; }));
   directory->StoreDropped({standalone::L1StoreKey(Space(p), "b")});
   EXPECT_TRUE(StaysUnwritten("b"));
   EXPECT_EQ(Stats(p).taken_back_slots, 2u);
-  EXPECT_EQ(Stats(p).master_asked_keys, 4u);
+  EXPECT_EQ(Stats(p).master_asked_keys, 5u);
   EvictAll(p);
-  EXPECT_EQ(Stats(p).left_to_peer_evictions, 2u);
+  EXPECT_EQ(Stats(p).left_to_peer_evictions, 3u);
   EXPECT_EQ(Stats(p).lost_slots, 0u);
 }
 
@@ -1336,6 +1341,56 @@ TEST_F(L1MasterTest, ABlockAboutToGoIsNotOfferedBeforeTheDropIsReported) {
   clock_ms += 250;
   ASSERT_TRUE(Eventually([&] { return Stats(d).left_to_peer_slots == 1; }));
   EXPECT_EQ(store->Offers("a"), 1);
+}
+
+TEST_F(L1MasterTest, ABlockWhoseStoreCopyIsBeingDroppedIsEvictedAfterTheOthers) {
+  // Named to the store, and the drop not yet reported: the index has the
+  // block still, and would answer the write at its eviction "already there".
+  ServerOptions options;
+  options.ahead = 0.0;
+  Server& p = Bring("p", options);
+  const std::string stored = standalone::L1StoreKey(Space(p), "a");
+  Cache(p, {"a"});
+  PumpAll();
+  store->Seed("a");
+  directory->Stored("p", {stored});
+  ASSERT_EQ(Victims(p, 1), (std::vector<std::string>{"a"}));
+  const auto held = [&](const std::string& key) {
+    return p.pools->Probe("g", {key}, {16, 4}).available == 1;
+  };
+  Cache(p, {"b"});
+  const auto got = p.pools->Allocate("p", kSlots - 1).slots;
+  ASSERT_EQ(got.size(), kSlots - 1);
+  EXPECT_TRUE(held("a"));  // the one that was used longest ago
+  EXPECT_FALSE(held("b"));
+  EXPECT_TRUE(store->Has("b"));
+  // The store has dropped it and the master says so: from now on it goes as
+  // any other, and is written.
+  store->Erase("a");
+  directory->StoreDropped({stored});
+  PumpAll();
+  ASSERT_EQ(p.pools->Allocate("p", 1).slots.size(), 1u);
+  EXPECT_FALSE(held("a"));
+  EXPECT_TRUE(store->Has("a"));
+  EXPECT_EQ(Stats(p).lost_slots, 0u);
+}
+
+TEST_F(L1MasterTest, ABlockWhoseStoreCopyIsBeingDroppedIsEvictedWhenThereIsNoOther) {
+  // The engine gets its slots, whatever a store is doing.
+  ServerOptions options;
+  options.ahead = 0.0;
+  Server& p = Bring("p", options);
+  const std::vector<std::string> keys = {"a", "b", "c", "d", "e", "f", "g", "h"};
+  Cache(p, keys);
+  PumpAll();
+  std::vector<std::string> stored;
+  for (const std::string& key : keys) {
+    store->Seed(key);
+    stored.push_back(standalone::L1StoreKey(Space(p), key));
+  }
+  directory->Stored("p", stored);
+  ASSERT_EQ(Victims(p, keys.size()).size(), keys.size());
+  EXPECT_EQ(p.pools->Allocate("p", kSlots).slots.size(), kSlots);
 }
 
 TEST_F(L1MasterTest, WithoutTheMastersAnswerTheStoreIsNamedWhatThisServerHolds) {

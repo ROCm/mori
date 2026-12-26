@@ -409,6 +409,24 @@ TEST_F(L1DirectoryTest, ABlockTheStoreKeptIsNamedAgainAndOneWrittenAgainIsNot) {
   EXPECT_EQ(NamedOnceHeard("a", {&b}), Keys{"again"});
 }
 
+TEST_F(L1DirectoryTest, ABlockToldOfButNotNamedIsNamedOnceItIsADuplicateAgain) {
+  Server a(&directory, "a"), b(&directory, "b");
+  Store("a", {"k"});
+  b.Hold({"k"});
+  ms += 1000;
+  EXPECT_EQ(Named("a"), Keys{});  // b is told of the drop to come
+  // Before b has heard, a's store lets its copy go by itself; another node
+  // has one.
+  stored[standalone::L1StoreKey(kSpace, "k")] = {"b"};
+  b.Call();
+  b.Call();
+  EXPECT_EQ(Named("a"), Keys{});
+  // a's store gets the block again, while b uses the copy it has had all along.
+  Store("a", {"k"});
+  ms += 1000;
+  EXPECT_EQ(NamedOnceHeard("a", {&b}), Keys{"k"});
+}
+
 TEST_F(L1DirectoryTest, AServerThatIsGoneIsNotWaitedFor) {
   Server a(&directory, "a"), b(&directory, "b"), c(&directory, "c");
   Store("a", {"k", "j"});
@@ -468,6 +486,46 @@ TEST_F(L1DirectoryTest, WhatWasHeldBeforeTheNodeHadASessionIsFoundAllTheSame) {
   EXPECT_EQ(NamedOnceHeard("a", {&b}), Keys{});
   ms += 1000;
   EXPECT_EQ(NamedOnceHeard("a", {&b}), Keys{"m"});
+}
+
+TEST_F(L1DirectoryTest, ALongSearchForDuplicatesIsMadeASliceAtATime) {
+  // Every server's calls need the locks it takes, and the store waits.
+  size_t lookups = 0;
+  auto options = Options();
+  options.duplicate_look = std::chrono::milliseconds(0);
+  options.stored_on = [&, index = options.stored_on](const std::string& store_key) {
+    ++lookups;
+    return index(store_key);
+  };
+  L1Directory large(options);
+  Server b(&large, "b");
+  const size_t count = 150000;  // over 2,000 in each part of the directory
+  Keys keys;
+  for (size_t i = 0; i < count; ++i) {
+    keys.push_back("k" + std::to_string(i));
+    stored[standalone::L1StoreKey(kSpace, keys.back())] = {"a"};
+  }
+  b.Hold(keys);
+  Server a(&large, "a");
+  std::set<std::string> named;
+  for (int call = 0; call < 2000 && named.size() < count; ++call) {
+    lookups = 0;
+    Keys gone;
+    for (const auto& run : large.Duplicates("a", 1 << 20)) {
+      for (const std::string& key : run.keys) {
+        EXPECT_TRUE(named.insert(key).second) << key;
+        gone.push_back(standalone::L1StoreKey(run.space, key));
+        stored.erase(gone.back());
+      }
+    }
+    ASSERT_LT(lookups, 2000u) << "call " << call;
+    large.StoreDropped(gone);
+    a.Call();
+    b.Call();
+    ms += 1000;
+  }
+  // Each call went on from where the one before had stopped.
+  EXPECT_EQ(named.size(), count);
 }
 
 TEST(L1DirectoryThreadsTest, AStoreThatAsksWaitsForTheHoldersToHear) {
@@ -940,6 +998,55 @@ TEST_F(L1DirectoryTest, ANewSessionStartsFromNothing) {
   // A server that changes whether it takes keys says so with a new session.
   a.takes_keys = false;
   EXPECT_TRUE(a.Call().restart);
+}
+
+TEST_F(L1DirectoryTest, TheEndOfASessionTakesTheEntriesItsServerStandsInAndNoOthers) {
+  // What ends a session goes through the entries its server is known to stand
+  // in: against a plain account of who holds what, through everything that
+  // adds to them and takes from them.
+  std::mt19937 random(11);
+  std::vector<std::unique_ptr<Server>> servers;
+  for (const char* name : {"a", "b", "c"}) {
+    servers.push_back(std::make_unique<Server>(&directory, name));
+  }
+  std::vector<std::set<std::string>> holds(servers.size());
+  Keys keys;
+  for (int i = 0; i < 40; ++i) keys.push_back("k" + std::to_string(i));
+  for (int step = 0; step < 3000; ++step) {
+    const size_t s = random() % servers.size();
+    const std::string& key = keys[random() % keys.size()];
+    const uint32_t op = random() % 100;
+    if (op < 50) {
+      servers[s]->Hold({key});
+      holds[s].insert(key);
+    } else if (op < 85) {
+      servers[s]->Drop({key});
+      holds[s].erase(key);
+    } else if (op < 95) {
+      servers[s]->Ask({key});
+    } else {
+      servers[s]->NewSession();
+      servers[s]->Call();
+      servers[s]->Call();
+      holds[s].clear();
+    }
+    std::set<std::string> held;
+    for (const auto& each : holds) held.insert(each.begin(), each.end());
+    ASSERT_EQ(directory.GetStats().entries, held.size()) << "step " << step;
+    if (step % 50 != 0) continue;
+    for (size_t asker = 0; asker < servers.size(); ++asker) {
+      servers[asker]->Call();  // finds the servers it reads from
+      const auto located = directory.Locate(servers[asker]->node, kSpace, keys);
+      ASSERT_EQ(located.servers.size(), servers.size() - 1);
+      for (size_t i = 0; i < located.servers.size(); ++i) {
+        const size_t other = static_cast<size_t>(located.servers[i][0] - 'a');
+        for (size_t k = 0; k < keys.size(); ++k) {
+          ASSERT_EQ((located.holders[k] >> i) & 1, holds[other].count(keys[k]))
+              << "step " << step << ", " << keys[k] << " at " << located.servers[i];
+        }
+      }
+    }
+  }
 }
 
 TEST_F(L1DirectoryTest, AServerThatStopsCallingIsDropped) {

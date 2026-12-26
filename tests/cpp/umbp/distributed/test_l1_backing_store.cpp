@@ -31,6 +31,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -465,6 +466,9 @@ TEST_F(L1BackingStoreTest, AnAllocationTwoPoolsShareIsRegisteredOnce) {
 TEST_F(L1BackingStoreTest, AStoreKeyGivesBackThePoolsKeyAndItsSpace) {
   const std::vector<std::string> spaces = {"g/2x00/7", "g/2x00/71", "h/1xff/7"};
   const std::string binary("\x00\xff\x80 k\n", 6);
+  const auto is_space = [&](const std::string& name) {
+    return std::find(spaces.begin(), spaces.end(), name) != spaces.end();
+  };
   for (size_t i = 0; i < spaces.size(); ++i) {
     for (const std::string& key : {std::string("plain"), binary, std::string("a/s/b/x/c")}) {
       size_t space_index = 99;
@@ -473,6 +477,13 @@ TEST_F(L1BackingStoreTest, AStoreKeyGivesBackThePoolsKeyAndItsSpace) {
                                               &space_index, &back));
       EXPECT_EQ(space_index, i);
       EXPECT_EQ(back, key);
+      // The same where the spaces are looked up by name.
+      std::string space;
+      back.clear();
+      ASSERT_TRUE(standalone::SplitL1StoreKey(standalone::L1StoreKey(spaces[i], key), is_space,
+                                              &space, &back));
+      EXPECT_EQ(space, spaces[i]);
+      EXPECT_EQ(back, key);
     }
   }
   size_t space_index = 0;
@@ -480,6 +491,13 @@ TEST_F(L1BackingStoreTest, AStoreKeyGivesBackThePoolsKeyAndItsSpace) {
   EXPECT_FALSE(standalone::SplitL1StoreKey("filler/3", spaces, &space_index, &back));
   EXPECT_FALSE(standalone::SplitL1StoreKey(standalone::L1StoreKey("g/2x00/8", "k"), spaces,
                                            &space_index, &back));
+  std::string space;
+  EXPECT_FALSE(standalone::SplitL1StoreKey("filler/3", is_space, &space, &back));
+  EXPECT_FALSE(standalone::SplitL1StoreKey("l1/g/2x00/8/s/k", is_space, &space, &back));
+  EXPECT_FALSE(standalone::SplitL1StoreKey("l1/g/2x00/7/x/abc", is_space, &space, &back));  // odd
+  EXPECT_FALSE(standalone::SplitL1StoreKey("l1/g/2x00/7/s", is_space, &space, &back));
+  EXPECT_TRUE(standalone::IsL1StoreKey("l1/g/2x00/8/s/k"));
+  EXPECT_FALSE(standalone::IsL1StoreKey("filler/3"));
 }
 
 TEST_F(L1BackingStoreTest, AKeyTheStoreEvictsWhileAPoolHoldsItIsWrittenAgainAndNotLost) {

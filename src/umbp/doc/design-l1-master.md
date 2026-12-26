@@ -130,10 +130,11 @@ counters. What is needed beyond a map is exactly what it lacks.
   the servers it reads from (its `UMBP_L1_PEERS`), whether keys can be left
   to it, whether it has finished saying what it held and has had the answer
   to that, whether it holds blocks it cannot name, the sequence number it
-  has reached, the notices waiting for it, the blocks its node's store may
-  give up first (4.7), and when it last called. There is
-  room for 4,096 servers at a time; the place of one that is gone is given
-  to the next new one once all have been taken.
+  has reached, the entries it stands in (what ends its session goes through
+  those, not through what every server holds), the notices waiting for it,
+  the blocks its node's store may give up first (4.7), and when it last
+  called. There is room for 4,096 servers at a time; the place of one that is
+  gone is given to the next new one once all have been taken.
 
 Nothing is persisted. A master that restarts starts empty and every server
 sends what it holds again (4.3).
@@ -371,7 +372,7 @@ matched by the address they are listed under in `UMBP_L1_PEERS`.
 | `Apply` / `FetchLocal` / `UnindexLocked` | a key's first holder queues `HOLD`, its last `DROP` |
 | `WriteAhead` | asks instead of writing a last copy not yet asked about, and about a stored one it has nothing to write for; passes over asking and left ones, and one dropped here or about to be dropped until the master has told of the drop (10 s at most) and 200 ms more; writes the rest |
 | `Apply` (an engine takes a cached copy) | a key asked about before becomes this server's again and is said to the master once more |
-| `TakeFreeLocked` | a left last copy goes without a write, if the master was heard from within 2 s |
+| `TakeFreeLocked` | a left last copy goes without a write, if the master was heard from within 2 s; one whose store copy is being dropped is passed over until the master has told of the drop (at most 10 s, at most 64 slots per eviction, and only while there is another slot to take) |
 | `ReleaseToStore` | asks `MasterApi::Duplicates` first (4.7), without the lock; the walk of this server's own pools follows for what that leaves wanting |
 | `StoreWillDrop`, `StoreDropped`, `RemoveWorker` | the key is this server's until the master has told of the drop: a grant is taken back locally, nothing is asked |
 | `STORE_DROPPED` from the master | clears the mark; a key dropped here, or one this server was told to write, is asked about again 200 ms later |
@@ -419,8 +420,8 @@ soon, and was written for that.
   block is checked again when it is named. What no event could note (the
   node's server had no session yet, or a holder had not finished its
   account: after a restart of the master, say) is found by going through the
-  entries, a few milliseconds of it per call, when the notes run out and at
-  most every 30 s.
+  entries, 1,024 at a time under a lock and for 50 ms per call, when the notes
+  run out and at most every 30 s.
 - **Told first, then named.** The master first queues `STORE_DROPPING` for
   every server that holds the block, and names it only when all of them have
   called again after that. By then none counts it as stored, so none lets its
@@ -506,7 +507,7 @@ fields 54 to 57.
 | B skips a queued save (#1258 `drop_queued`) | As the line above (`dropped_queued_slots`). |
 | A's own load and remove (#1192) frees the store copy B relied on | A takes the key back at once. The node that held the copy reports the `REMOVE`; the master tells both `STORE_DROPPED`; B's mark is cleared; A asks again 200 ms later. It is left the key if B has called since, and writes the block itself if not. |
 | A's own node's store evicts a copy B relied on | The same, also while A has no session with the master: its next session does not ask about the key before the master's notice. |
-| B's copy goes between the naming of its block to a store and the report of the drop | B writes it, knowing that the store is dropping it. If the index still has the block the write is answered "already there" and the block is gone: tens of milliseconds, for a copy that was in use a moment before. |
+| B needs slots between the naming of a block it holds to a store and the report of the drop | An eviction passes that block over while it can take another. If it cannot, B writes the block; if the index still has it, the write is answered "already there" and the block is gone: see 10. |
 | A store is named a block B holds, and B crashes | The block goes with B's HBM: the same price as for a key left to B. |
 | The store evicts a copy on a third node | The master tells every server that holds the key, after that node's heartbeat (4.4). Until then both marks stand: see 10. |
 | `Clear` moves a group to another generation | Another key space, so other entries: nothing is shared with a server in another generation, by construction. The clearing server starts a new session. |
@@ -561,7 +562,9 @@ blocks of its node's store the master has named, every 8,192.
   not waited for; not a block whose holders have all asked about it, left it,
   gone or do not take keys; one written while another server uses it; one used
   again; one the store kept, again; one written again after its drop, not;
-  one that was there before the node's server had a session.
+  one told of and not named, once it is a duplicate again; one that was there
+  before the node's server had a session, found a slice of the entries per
+  call; the end of a session against a plain account of who holds what.
 - `test_l1_master`: several pool managers, one store and a directory in one
   process, the test handing the batches over: a key another server holds is
   neither written ahead nor at eviction and is written once by the other; a
@@ -575,13 +578,16 @@ blocks of its node's store the master has named, every 8,192.
   the other server has already written, offered here too; a copy used again,
   asked about again; a store named what another server's pool holds, that
   block written again once it cools, also when the store's own report is
-  late, and not offered before that report; a copy loaded from the store, not
+  late, and not offered before that report, nor evicted while there is another
+  slot; a copy loaded from the store, not
   named once it has cooled; without the master's answer, what this server's
   pools hold; a new
-  session; drops before and during it; a drop on another node; locate, a
-  miss, a stale answer and a peer without a session.
+  session; drops before and during it; a drop on another node; slots an engine
+  reserves ahead of a forward (#1258), and the save of one it gives up; locate,
+  a miss, a stale answer and a peer without a session.
 - `test_l1_master_rpc`: over gRPC against a `MasterServer`: the same rule,
-  a server that stops, a master that restarts, one that hangs, one that does
+  a server that stops, and what its pools do from then on, a peer listed
+  twice, a master that restarts, one that hangs, one that does
   not know the RPC, and the store's side through real heartbeats: a `REMOVE`,
   one of two copies, a full sync, a node that leaves, a key taken back
   at a drop here that is left again after the heartbeat, and a store named
@@ -597,9 +603,9 @@ blocks of its node's store the master has named, every 8,192.
   drop keys, nodes that report what their stores gain and stores that ask
   what to drop and drop it, all at once; the directory ends with what the
   servers hold.
-- Checked while writing this: each of 112 small changes that break one of
-  the above (41 in the pool manager, 53 in the directory, 6 in the client, 6
-  in the index, 6 in the wiring) makes at least one of these tests fail.
+- Checked while writing this: each of 126 small changes that break one of
+  the above (43 in the pool manager, 60 in the directory, 9 in the client, 6
+  in the index, 8 in the wiring) makes at least one of these tests fail.
 
 ## 10. Known limits
 
@@ -613,7 +619,8 @@ blocks of its node's store the master has named, every 8,192.
   uses it lets its copy go before the drop has been reported to the master.
   The write at that eviction is answered from the index, which still has the
   block. Tens of milliseconds under load, for a copy that was in use when the
-  block was named.
+  block was named; an eviction takes such a slot only when it finds no other
+  (the first 64 it meets are passed over).
 - **A drop on a third node arrives with that node's heartbeat**: tens of
   milliseconds under load, up to 5 s on an idle store. Until then a server
   that stored the block still believes its mark, and a server the key was

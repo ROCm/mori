@@ -82,7 +82,7 @@ L1MasterClient::L1MasterClient(Config config, l1::PoolManager* pools)
   stub_ = std::shared_ptr<void>(::umbp::UMBPMaster::NewStub(channel).release(),
                                 [](void* stub) { delete static_cast<Stub*>(stub); });
   for (size_t peer = 0; peer < config_.peer_addresses.size() && peer < 32; ++peer) {
-    peer_bits_.emplace(config_.peer_addresses[peer], static_cast<uint32_t>(peer));
+    peer_bits_[config_.peer_addresses[peer]] |= uint32_t{1} << peer;
   }
 }
 
@@ -102,6 +102,9 @@ void L1MasterClient::Stop() {
   }
   wake_.notify_all();
   if (thread_.joinable()) thread_.join();
+  // Nothing hands the pools' questions over any more, or tells them of a key
+  // that was taken back: from here on they write their last copies.
+  pools_->MasterLost();
   if (!connected_.exchange(false)) return;
   // A new session that holds nothing: the master drops what this server
   // stood for now, not when it has been silent for long enough.
@@ -269,23 +272,21 @@ bool L1MasterClient::Locate(const std::string& space, const std::vector<std::str
   // The master names servers by their L1 address; this server reads from the
   // ones it lists as peers, under the name it lists them by. A peer the
   // master does not answer for is one it may hold anything: probed as before.
-  std::vector<int> bit(static_cast<size_t>(response.servers_size()), -1);
+  std::vector<uint32_t> bits(static_cast<size_t>(response.servers_size()), 0);
   uint32_t answered = 0;
   for (int i = 0; i < response.servers_size(); ++i) {
     const auto peer = peer_bits_.find(response.servers(i));
     if (peer == peer_bits_.end()) continue;  // not a server this one reads from
-    bit[static_cast<size_t>(i)] = static_cast<int>(peer->second);
-    answered |= uint32_t{1} << peer->second;
+    bits[static_cast<size_t>(i)] = peer->second;
+    answered |= peer->second;
   }
   *unknown = 0;
-  for (const auto& peer : peer_bits_) {
-    if ((answered & (uint32_t{1} << peer.second)) == 0) *unknown |= uint32_t{1} << peer.second;
-  }
+  for (const auto& peer : peer_bits_) *unknown |= peer.second & ~answered;
   holders->assign(keys.size(), 0);
   for (size_t k = 0; k < keys.size(); ++k) {
     uint32_t named = response.holders(static_cast<int>(k));
-    for (size_t i = 0; named != 0 && i < bit.size(); ++i, named >>= 1) {
-      if ((named & 1) != 0 && bit[i] >= 0) (*holders)[k] |= uint32_t{1} << bit[i];
+    for (size_t i = 0; named != 0 && i < bits.size(); ++i, named >>= 1) {
+      if ((named & 1) != 0) (*holders)[k] |= bits[i];
     }
   }
   return true;

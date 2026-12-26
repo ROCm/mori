@@ -86,7 +86,8 @@ class L1MasterClient final : public l1::MasterApi {
 
   void Start();
   // Ends the thread, and the session: the master takes back at once what it
-  // left to others on this server's account.
+  // left to others on this server's account, and the pools write every last
+  // copy themselves again.
   void Stop();
 
   bool Locate(const std::string& space, const std::vector<std::string>& keys,
@@ -106,6 +107,7 @@ class L1MasterClient final : public l1::MasterApi {
   const Config config_;
   l1::PoolManager* const pools_;
   std::shared_ptr<void> stub_;  // ::umbp::UMBPMaster::Stub
+  // By address: the places it has in `peer_addresses`, a bit each.
   std::unordered_map<std::string, uint32_t> peer_bits_;
   std::atomic<bool> connected_{false};
   std::atomic<uint64_t> answered_{0};

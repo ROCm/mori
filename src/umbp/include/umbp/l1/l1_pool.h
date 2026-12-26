@@ -1096,6 +1096,13 @@ class PoolManager {
                       bool settled_only = false, std::vector<StoreSlot>* victims = nullptr);
   // The pool's store call; `.store` is null when the pool has none.
   StoreCall StoreCallLocked(const Pool* pool) const;
+  // The key space of a group's blocks in the store, and its name at the
+  // master: how the pools are cut (`Pool::space_prefix`) and the generation.
+  static std::string SpaceName(const std::string& prefix, uint64_t generation) {
+    return prefix + "/" + std::to_string(generation);
+  }
+  // What a slot of `pool` weighs, over all its parts.
+  static uint64_t SlotBytes(const Pool& pool);
   bool BackedLocked(const Pool* pool) const {
     return store_on_ && pool->backed && !pool->quarantined;
   }
@@ -1212,7 +1219,7 @@ class PoolManager {
     return group != nullptr && !group->mixed_cut && !group->space_prefix.empty();
   }
   static std::string MasterSpaceLocked(const Group& group) {
-    return group.space_prefix + "/" + std::to_string(group.generation);
+    return SpaceName(group.space_prefix, group.generation);
   }
   // Whether the writer ahead asks the master before it writes a last copy of
   // `pool`.

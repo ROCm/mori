@@ -31,6 +31,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -284,7 +285,10 @@ class L1Directory {
     uint64_t session = 0;
     uint64_t seq = 0;
     SyncReply last_reply;
-    size_t holdings = 0;  // entries this node stands in
+    // The entries this node stands in, by their keys: an entry stays where it
+    // is for as long as a node stands in it. What ends a session goes through
+    // these, not through everything every server holds.
+    std::unordered_set<const std::string*> held;
     // The nodes it reads from, as far as they are known. Set by its own call
     // and read by it freely; by others (`Locate`, a take-back) under `mutex`.
     std::vector<uint16_t> peers;
@@ -321,6 +325,7 @@ class L1Directory {
     // Where `ScanForDuplicates` has got to (kShards: nowhere), and when the
     // next round may start.
     size_t scan_shard = kShards;
+    size_t scan_bucket = 0;
     Clock::time_point scan_not_before{};
   };
 
@@ -359,7 +364,7 @@ class L1Directory {
   // The key is held here and stored there: `node_id`'s store may drop it.
   void NoteDuplicate(const std::string& node_id, uint32_t space, const std::string& key);
   // Notes what no event did: blocks held and stored since before the node's
-  // server or its holders had a session. A few shards at a time, until
+  // server or its holders had a session. A slice of a shard at a time, until
   // `until`; a round starts when `Duplicates` runs out of notes, at most every
   // `duplicate_scan`.
   void ScanForDuplicates(Session* session, const std::string& node_id, Clock::time_point until);
@@ -368,9 +373,10 @@ class L1Directory {
   // Whether `duplicate` is one still; then its holders are told of the drop to
   // come, and `waiting` has the number of the notice for each.
   bool TellDuplicate(const Duplicate& duplicate, std::unordered_map<uint16_t, uint32_t>* waiting);
-  // Whether it is one still and every server that holds it has heard.
+  // Whether it is one still (`stored`: the node's store has it) and every
+  // server that holds it has heard.
   enum class Verdict : uint8_t { kNo, kNotYet, kYes };
-  Verdict NameDuplicate(const Duplicate& duplicate);
+  Verdict NameDuplicate(const Duplicate& duplicate, bool stored);
 
   const Options options_;
   std::mutex table_mutex_;  // node ids, L1 addresses and the making of sessions
