@@ -113,6 +113,7 @@ class LinkManager {
   void RequestStop();
   bool StopRequested() const { return stop_.load(std::memory_order_acquire); }
   RuntimeSnapshot Snapshot() const;
+  bool SetLabels(const Labels& labels);
   void AddDegraded(uint32_t reasons);
   uint32_t Degraded() const { return degraded_.load(std::memory_order_acquire); }
 
@@ -195,6 +196,9 @@ class LinkManager {
   uint64_t NextDeadlineNs(uint64_t now) const;
   void Publish(uint64_t nowNs);
   void MarkDirty() { dirty_ = true; }
+  // self_ with the labels as they are now. A HELLO takes them here rather than from a copy the
+  // loop refreshes, so one sent after SetLabels returned can't carry the labels it replaced.
+  RasProcessId Identity() const;
 
   // Connections.
   Conn* NewConn(int fd, bool outbound, uint64_t now);
@@ -244,7 +248,7 @@ class LinkManager {
   int listenFd_{-1};
   int epollFd_{-1};
   uint16_t port_{0};
-  RasProcessId self_;
+  RasProcessId self_;  // without labels: see Identity()
   std::set<std::string> localEngines_;
   LinkMap links_;
   std::deque<RuntimeUuid> retired_;  // oldest first
@@ -266,6 +270,9 @@ class LinkManager {
 
   std::atomic<bool> stop_{false};
   std::atomic<uint32_t> degraded_{0};
+  mutable std::mutex labelsMu_;
+  Labels labels_;
+  std::atomic<bool> labelsChanged_{false};  // the loop has yet to publish labels_
   mutable std::mutex snapshotMu_;
   std::shared_ptr<const RuntimeSnapshot> published_;
 };

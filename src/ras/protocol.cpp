@@ -307,6 +307,13 @@ MessageType TypeOf(const Message& m) {
   }
 }
 
+size_t EncodedSize(const Topology& t) {
+  msgpack::sbuffer buf;
+  Packer pk(buf);
+  PackTopology(pk, t);
+  return buf.size();
+}
+
 void EncodeHeader(const RasHeader& h, uint8_t* out) {
   PutU16(out + 0, h.version);
   PutU16(out + 2, h.type);
