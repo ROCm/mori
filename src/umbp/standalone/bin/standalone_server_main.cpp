@@ -322,7 +322,14 @@ int main(int argc, char** argv) {
   // The fabric copies on the SDMA engines (MORI_IO_FABRIC_COPY_SDMA,
   // UMBP_L1_FABRIC_COPY_SDMA) run in the process's mode as well: on gfx1250 they reach
   // about 40 % of the copy kernel's rate outside the fan-out mode.
-  if (mori::umbp::HsaBatchCopyRequested() ||
+  const char* gather = std::getenv("UMBP_L1_GATHER_COPY");
+  const bool direct_l1 = gather != nullptr && std::strcmp(gather, "0") == 0;
+  if (mori::umbp::L1HsaBatchCopyRequested() && !direct_l1) {
+    MORI_UMBP_WARN(
+        "[StandaloneServer] UMBP_L1_HSA_BATCH requires UMBP_L1_GATHER_COPY=0; "
+        "L1 fetches currently use the gather engine");
+  }
+  if (mori::umbp::HsaBatchCopyRequested() || (mori::umbp::L1HsaBatchCopyRequested() && direct_l1) ||
       mori::io::fabric::EnvAsks("MORI_IO_FABRIC_COPY_SDMA") ||
       mori::io::fabric::EnvAsks("UMBP_L1_FABRIC_COPY_SDMA")) {
     ::setenv("HSA_SDMA_LINEAR_B2B", mori::umbp::HsaSdmaLinearB2bValue(), /*overwrite=*/0);
