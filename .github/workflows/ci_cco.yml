@@ -765,6 +765,12 @@ jobs:
             timeout 1800 python -m pytest -v \
               $GITHUB_WORKSPACE/tests/python/cco/test_triton_fused.py"
 
+      - name: Run UlyssesA2AOp tests (2, 4 and 8 ranks)
+        run: |
+          $CT exec $CONTAINER bash -c "\
+            cd /tmp && \
+            timeout 600 python -m pytest -v $GITHUB_WORKSPACE/tests/python/cco/test_ulysses_a2a_op.py"
+
       # After the other 8-rank steps for the same reason: test_mega_moe_op.py
       # settles and retries around slow-to-return SDMA queues (anvil.cpp).
 
