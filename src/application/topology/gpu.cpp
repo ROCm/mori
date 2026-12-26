@@ -23,6 +23,7 @@
 
 #include <dlfcn.h>
 #include <link.h>
+#include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -147,9 +148,17 @@ Fn Sym(void* handle, const char* name) {
 /* ---------------------------------------------------------------------------------------------- */
 /*                                          TopoSystemGpu                                         */
 /* ---------------------------------------------------------------------------------------------- */
-// amd_smi before rocm-systems#12998 does not serialize init/shut_down: comms
-// built on several threads at once can see 0 sockets. Load one at a time.
 TopoSystemGpu::TopoSystemGpu() {
+  // Without /dev/kfd (a host with no AMD GPU, or a container given none, such as a
+  // DRAM-only storage server) there is no GPU to place, and the SMI libraries would
+  // report none and exit. The topology then has no GPUs; host memory still finds its
+  // NICs through the CPU's NUMA node.
+  if (access("/dev/kfd", F_OK) != 0) {
+    MORI_APP_INFO("Topology: no /dev/kfd, so no GPUs");
+    return;
+  }
+  // amd_smi before rocm-systems#12998 does not serialize init/shut_down: comms
+  // built on several threads at once can see 0 sockets. Load one at a time.
   static std::mutex loadMutex;
   std::lock_guard<std::mutex> lock(loadMutex);
   Load();

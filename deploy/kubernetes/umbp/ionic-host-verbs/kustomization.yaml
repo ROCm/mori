@@ -1,0 +1,42 @@
+# For AMD Pollara (ionic) NICs: use the node's ibverbs and ionic provider.
+# The images carry Ubuntu 24.04's rdma-core, which has no ionic provider, and
+# the provider must match the node's driver anyway. Enable it in the parent
+# kustomization.yaml:
+#   components:
+#     - ionic-host-verbs
+# The paths are the stable names (symlinks on the node); the node resolves them.
+# libionic-rdmav34.so carries the provider ABI version of the node's rdma-core
+# (ls /usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav*.so); change the
+# suffix to match, or the pod waits in ContainerCreating on the missing file.
+# mlx5 and bnxt_re need nothing: the images' rdma-core has those providers.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      kind: DaemonSet
+      name: umbp-server
+    patch: |-
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value: {name: host-libibverbs, hostPath: {path: /usr/lib/x86_64-linux-gnu/libibverbs.so.1, type: File}}
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value: {name: host-libionic, hostPath: {path: /usr/lib/x86_64-linux-gnu/libionic.so.1, type: File}}
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value: {name: host-ionic-provider, hostPath: {path: /usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so, type: File}}
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value: {name: host-libibverbs-d, hostPath: {path: /etc/libibverbs.d, type: Directory}}
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value: {name: host-libibverbs, mountPath: /usr/lib/x86_64-linux-gnu/libibverbs.so.1, readOnly: true}
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value: {name: host-libionic, mountPath: /usr/lib/x86_64-linux-gnu/libionic.so.1, readOnly: true}
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value: {name: host-ionic-provider, mountPath: /usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so, readOnly: true}
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value: {name: host-libibverbs-d, mountPath: /etc/libibverbs.d, readOnly: true}

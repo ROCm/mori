@@ -778,8 +778,9 @@ jobs:
             rdma_sl: 3
             rdma_tc: 104
     # Raised from 30 for the primitive concurrency gate, which sweeps five
-    # primitives over four rank counts against two server deployments.
-    timeout-minutes: 60
+    # primitives over four rank counts against two server deployments, and
+    # from 60 for building and smoke-testing the service images.
+    timeout-minutes: 75
     steps:
       - name: Fix workspace permissions
         run: |
@@ -832,6 +833,15 @@ jobs:
             timeout 300 ctest --output-on-failure --no-tests=error
           "
 
+      # The metrics server (src/metrics) behind the master's metrics port; its
+      # tests live outside tests/cpp/umbp.
+      - name: Metrics server tests
+        run: |
+          $CT exec $CONTAINER bash -c "
+            cd $GITHUB_WORKSPACE/build/tests/cpp/metrics &&
+            timeout 300 ctest --output-on-failure --no-tests=error
+          "
+
       # A test that asks for the io_uring backend still passes when the
       # container cannot create a ring: the SSD tier falls back to the POSIX
       # driver with a warning, and the driver-level cases print SKIPPED.  Fail
@@ -870,6 +880,37 @@ jobs:
                 --out-dir $GITHUB_WORKSPACE/umbp_prim_ci_results
             "
 
+      # The deployable images (master, storage server), built on the CI image.
+      # After the unit tests and the gate, so a smoke failure skips neither.
+      # They build on the image this job's tests ran in, under a tag of this
+      # run's own: another run on this runner can retag $IMAGE meanwhile. All
+      # three tags carry the run id, so concurrent runs share none; Cleanup
+      # removes them.
+      - name: Build UMBP service images
+        run: |
+          BUILDER=rocm/mori:ci-umbp-builder-${{ github.run_id }}
+          $CT tag "$($CT inspect -f '{{.Image}}' $CONTAINER)" $BUILDER
+          for target in umbp-master umbp-server; do
+            $CT build --network=host --build-arg BUILDER_IMAGE=$BUILDER \
+              -f docker/umbp/Dockerfile --target $target \
+              -t rocm/mori:$target-ci-${{ github.run_id }} .
+          done
+
+      # Both images start: a master and three servers (one without a GPU),
+      # which must register under their own identities; a stopped server must
+      # unregister, a killed one must be expired and then erased, and one
+      # killed and restarted at once must register under a new id. Host ports
+      # come from a run-specific base.
+      - name: UMBP service images start and register
+        run: |
+          CONTAINER_RUNTIME=$CT UMBP_SMOKE_PREFIX=umbp_smoke_${{ github.run_id }} \
+          UMBP_SMOKE_PORT_BASE=$((20000 + ${{ github.run_id }} % 500 * 20)) \
+          MORI_RDMA_DEVICES=${{ matrix.rdma_devices }} \
+          MORI_RDMA_SL=${{ matrix.rdma_sl }} MORI_RDMA_TC=${{ matrix.rdma_tc }} \
+            timeout 600 ./docker/umbp/smoke_test.sh \
+              rocm/mori:umbp-master-ci-${{ github.run_id }} \
+              rocm/mori:umbp-server-ci-${{ github.run_id }}
+
       - name: Upload primitive gate results
         if: always()
         uses: actions/upload-artifact@v4
@@ -884,6 +925,11 @@ jobs:
         run: |
           $CT exec $CONTAINER chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
           $CT rm -f $CONTAINER || true
+          # This run's smoke-test containers, if the smoke step was cut short.
+          $CT ps -aq --filter name=umbp_smoke_${{ github.run_id }}- | xargs -r $CT rm -f || true
+          $CT rmi -f rocm/mori:umbp-master-ci-${{ github.run_id }} \
+            rocm/mori:umbp-server-ci-${{ github.run_id }} \
+            rocm/mori:ci-umbp-builder-${{ github.run_id }} >/dev/null 2>&1 || true
 
   internode-test:
     name: mori internode test (${{ matrix.platform }})

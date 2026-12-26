@@ -79,6 +79,8 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
       const std::map<std::string, LogicalTierCapacity>& logical_caps = {}) override;
   std::vector<std::string> ExpireStaleClients(
       std::chrono::system_clock::time_point cutoff) override;
+  std::vector<std::string> EraseExpiredClients(
+      std::chrono::system_clock::time_point cutoff) override;
 
   // --- External-KV writes ---
   bool RegisterExternalKvIfAlive(const std::string& node_id, const std::vector<std::string>& hashes,
@@ -113,7 +115,7 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   std::vector<ClientRecord> ListAliveClients() const override;
   std::unordered_map<std::string, std::string> GetAlivePeerView() const override;
   std::size_t AliveClientCount() const override;
-  std::vector<std::string> GetClientTags(const std::string& node_id) const override;
+  std::optional<std::vector<std::string>> GetClientTags(const std::string& node_id) const override;
 
   // --- External-KV reads ---
   std::vector<NodeMatch> MatchExternalKv(const std::vector<std::string>& hashes, bool count_as_hit,
