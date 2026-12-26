@@ -41,6 +41,22 @@ cover both sides.
 Neither side has to start first. A node that finds no master serves its own
 engine and joins when one answers.
 
+## A node that dies
+
+The heartbeats a dead node misses give it away only after
+`UMBP_HEARTBEAT_TTL_SEC` times `UMBP_MAX_MISSED_HEARTBEATS`, half a minute by
+default. Until then the master would answer the lookups of other nodes with
+keys nobody can read any more, and send them puts. So it holds a connection to
+each node's peer service, which breaks milliseconds after the process has ended.
+The node is expired if the connection then cannot be made again, or once another
+node registers with its address. A node the master cannot reach that way is left
+to its heartbeats. One expired by mistake hears of it with its next heartbeat and
+reports itself again.
+
+A standalone server that restarts joins as a new node, `UMBP_NODE_ID` with a
+random suffix. It need not wait for its predecessor's record to go, and no
+other node takes it for the one whose addresses and RDMA keys it remembers.
+
 ## A master that does not answer
 
 A node goes on as a cache of its own: puts are stored on it, and reads and

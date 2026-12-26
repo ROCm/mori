@@ -40,6 +40,7 @@
 #include <tuple>
 
 #include "reserved_port.h"
+#include "umbp.grpc.pb.h"
 #include "umbp/common/device_gather.h"
 #include "umbp/common/host_registration.h"
 #include "umbp/distributed/master/master_server.h"
@@ -1343,6 +1344,25 @@ TEST_P(SimClusterApiTest, MasterMayStartLastAndRestart) {
       ASSERT_TRUE(Await([&] { return reader->Get(key, received, kPage); })) << key;
     StopMaster();
   }
+}
+
+// The master still holds the record of a server that crashed when the next one starts.
+TEST_F(SimClusterTest, StandaloneServerStartsWhileItsPredecessorsRecordLives) {
+  auto stub = ::umbp::UMBPMaster::NewStub(
+      grpc::CreateChannel(port_.Address(), grpc::InsecureChannelCredentials()));
+  ::umbp::RegisterClientRequest predecessor;
+  predecessor.set_node_id("server");
+  predecessor.set_node_address("127.0.0.1");
+  ::umbp::RegisterClientResponse response;
+  grpc::ClientContext context;
+  ASSERT_TRUE(stub->RegisterClient(&context, predecessor, &response).ok());
+
+  auto owner = Client(Node("server"), /*use_standalone=*/true);
+  ASSERT_TRUE(owner->RegisterMemory(ptr_, kPage));
+  ASSERT_TRUE(owner->Put("key", ptr_, kPage));
+  ASSERT_TRUE(owner->Flush());
+  auto reader = Client(Node("reader"), /*use_standalone=*/false);
+  EXPECT_TRUE(Await([&] { return reader->Exists("key"); }));
 }
 
 TEST_P(SimClusterApiTest, RemoteRangedIoRequiresScratch) {

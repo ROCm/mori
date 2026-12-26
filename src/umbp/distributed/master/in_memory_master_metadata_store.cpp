@@ -376,7 +376,7 @@ HeartbeatResult InMemoryMasterMetadataStore::ApplyHeartbeat(
 }
 
 std::vector<std::string> InMemoryMasterMetadataStore::ExpireStaleClients(
-    std::chrono::system_clock::time_point cutoff) {
+    std::chrono::system_clock::time_point cutoff, const std::vector<std::string>& gone) {
   std::vector<std::string> dead_nodes;
   std::unique_lock wipe_lock(node_wipe_mutex_);
   {
@@ -385,7 +385,9 @@ std::vector<std::string> InMemoryMasterMetadataStore::ExpireStaleClients(
       // Only ALIVE rows can transition to EXPIRED; an already-EXPIRED row is
       // left alone so re-ticking the reaper is idempotent (its locations are
       // already gone). EXPIRED rows are KEPT, not erased — see hazard #3.
-      if (record.status == ClientStatus::ALIVE && record.last_heartbeat < cutoff) {
+      const bool dead = record.last_heartbeat < cutoff ||
+                        std::find(gone.begin(), gone.end(), node_id) != gone.end();
+      if (record.status == ClientStatus::ALIVE && dead) {
         MORI_UMBP_WARN("[MetadataStore] Expiring stale client: {}", node_id);
         record.status = ClientStatus::EXPIRED;
         dead_nodes.push_back(node_id);

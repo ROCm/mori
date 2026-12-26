@@ -31,12 +31,14 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "mori/metrics/prometheus_metrics_server.hpp"
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/eviction_manager.h"
 #include "umbp/distributed/master/in_memory_master_metadata_store.h"
 #include "umbp/distributed/master/master_metadata_store.h"
+#include "umbp/distributed/master/peer_watch.h"
 #include "umbp/distributed/routing/route_get_strategy.h"
 #include "umbp/distributed/routing/route_put_strategy.h"
 #include "umbp/distributed/routing/router.h"
@@ -79,6 +81,9 @@ class MasterServer {
   class UMBPMasterServiceImpl;
   std::unique_ptr<UMBPMasterServiceImpl> service_;
 
+  // Nodes join it as they register with service_.
+  std::unique_ptr<PeerWatch> peer_watch_;
+
   // Outbound peer-stub pool used by EvictionManager to ship EvictKey
   // RPCs.  Defined in master_server.cpp's anonymous namespace; the
   // header sees only the EvictKeyDispatcher base.  Must outlive
@@ -97,6 +102,9 @@ class MasterServer {
   std::atomic<bool> hit_index_gc_running_{false};
   std::mutex hit_index_gc_cv_mutex_;
   std::condition_variable hit_index_gc_cv_;
+
+  // Expires the clients whose last heartbeat is before `cutoff`, and `gone`.
+  void Expire(std::chrono::system_clock::time_point cutoff, const std::vector<std::string>& gone);
 
   // Use system_clock for the reaper cutoff to match client heartbeat timestamps.
   void StartReaper();

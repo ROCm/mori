@@ -241,10 +241,10 @@ TEST_F(MasterRestartTest, WorkerIdentityRegistersWheneverTheMasterIsBack) {
 // ---------------------------------------------------------------------------
 class FakeMaster final : public ::umbp::UMBPMaster::Service {
  public:
-  FakeMaster() {
+  explicit FakeMaster(const std::string& address = "127.0.0.1:0") {
     int port = 0;
     grpc::ServerBuilder builder;
-    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.AddListeningPort(address, grpc::InsecureServerCredentials(), &port);
     builder.RegisterService(this);
     server_ = builder.BuildAndStart();
     address_ = "127.0.0.1:" + std::to_string(port);
@@ -355,6 +355,64 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
   static grpc::Status Away() { return grpc::Status(grpc::StatusCode::UNAVAILABLE, "away"); }
   std::unique_ptr<grpc::Server> server_;
 };
+
+// A node that crashes takes its peer service with it.  The master stops sending
+// others there long before the heartbeats it misses say so.
+class LostNodeTest : public MasterRestartTest {
+ protected:
+  void SetUp() override { StartMaster(); }
+  // Registers a node that has the key "<id>-key".
+  void Join(const std::string& id, const std::string& peer_address) {
+    ::umbp::RegisterClientRequest req;
+    req.set_node_id(id);
+    req.set_node_address("127.0.0.1");
+    req.set_peer_address(peer_address);
+    req.add_tier_capacities()->set_tier(::umbp::TIER_DRAM);
+    ::umbp::RegisterClientResponse resp;
+    grpc::ClientContext ctx;
+    ASSERT_TRUE(stub_->RegisterClient(&ctx, req, &resp).ok());
+    ::umbp::HeartbeatRequest heartbeat;
+    heartbeat.set_node_id(id);
+    auto* bundle = heartbeat.add_bundles();
+    bundle->set_seq(1);
+    auto* event = bundle->add_events();
+    event->set_kind(::umbp::KvEvent::ADD);
+    event->set_key(id + "-key");
+    event->set_tier(::umbp::TIER_DRAM);
+    event->set_size(16);
+    ::umbp::HeartbeatResponse heartbeat_resp;
+    grpc::ClientContext heartbeat_ctx;
+    ASSERT_TRUE(stub_->Heartbeat(&heartbeat_ctx, heartbeat, &heartbeat_resp).ok());
+  }
+  std::unique_ptr<FakeMaster> peer_service_ = std::make_unique<FakeMaster>();  // any server will do
+};
+
+TEST_F(LostNodeTest, NodeWhosePeerServiceIsGoneIsExpiredAtOnce) {
+  Join("crashes", peer_service_->address_);
+  Join("unreachable", "127.0.0.1:1");  // from the master, that is: its heartbeats count
+  std::this_thread::sleep_for(1s);
+  ASSERT_TRUE(Known({"crashes-key", "unreachable-key"}));
+  peer_service_.reset();
+  EXPECT_TRUE(WaitFor([&] { return !Known({"crashes-key"}); }, 1500ms));
+  EXPECT_TRUE(Known({"unreachable-key"}));
+}
+
+TEST_F(LostNodeTest, NodeWhoseAddressTheNextOneTookOverIsExpiredAtOnce) {
+  const std::string address = peer_service_->address_;
+  Join("crashes", address);
+  Join("misconfigured", address);  // claims it too, but nothing broke
+  std::this_thread::sleep_for(1s);
+  ASSERT_TRUE(Known({"crashes-key", "misconfigured-key"}));
+  // The next process is up so soon that the address is never found closed.
+  FakeMaster next(address);
+  peer_service_.reset();
+  std::this_thread::sleep_for(500ms);
+  Join("successor", address);
+  EXPECT_TRUE(
+      WaitFor([&] { return !Known({"crashes-key"}) && !Known({"misconfigured-key"}); }, 1500ms));
+  std::this_thread::sleep_for(500ms);
+  EXPECT_TRUE(Known({"successor-key"}));
+}
 
 class HeartbeatRecoveryTest : public ::testing::Test {
  protected:
