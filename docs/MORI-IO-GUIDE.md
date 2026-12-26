@@ -123,19 +123,21 @@ change.
 
 A peer on the same node writes through its own IPC mapping of the target's memory, which neither
 HIP nor the kernel lets the target revoke. So the peer passes a gate the target can close before
-each transfer, and counts the transfer in until the GPU has finished it. A fence closes the gate
-and is `ok` once nothing is counted in. What that means for a peer that is:
+each transfer, and counts the transfer in until it has seen the GPU finish it. A fence closes the
+gate and is `ok` once nothing is counted in. What that means for a peer that is:
 
 | Peer | Fence |
 |------|-------|
-| Running, also when its application hangs | `ok` once its transfers in flight have finished |
+| Running, also when its application hangs | `ok` once its transfers in flight have finished. If a HIP error hides whether one did, not before its process is gone |
 | Stopped, with no transfer in flight | `ok` at once; it is refused when it resumes |
 | Stopped, with a transfer in flight | not `ok`: the copy may land when it resumes. Fence again after it resumed or was killed |
 | Dead | `ok` once KFD has destroyed its GPU queues, seen by its entry in `/sys/class/kfd/kfd/proc` going away. Needed only if it died with transfers in flight, and then subject to the pid namespace condition below |
 | On a MORI without this, or out of reach of the gate | not `ok` |
 
 - The peer gets the gate when it registers the target. The target need not register the peer; if it
-  does, every process it registered under the key must have gone through the gate.
+  does, every process it registered under the key must have gone through the gate. One that died
+  before it got there keeps fences of the key from being `ok` for good, so give a restarted process
+  a new key.
 - A target that never registers the peer knows only the processes that came to its gate. If one did,
   and is later replaced under the same key by one that uses no gate (an older MORI, or another
   network namespace), the target cannot tell, and the fence is `ok` all the same. Register the peer,
@@ -145,8 +147,12 @@ and is `ok` once nothing is counted in. What that means for a peer that is:
   e.g. because it is stopped, the peer does not use XGMI with it until it registers it again.
 - KFD names processes by host pid. To recognize a dead peer, the target must run in the host pid
   namespace (`docker run --pid=host`), or the peer must.
-- Removing the target's XGMI backend and creating it again changes nothing for a fence. While it is
-  removed, a fence does not cover XGMI at all.
+- The target's own transfers with the peer's memory are waited for, too. If a HIP error hides
+  whether one finished, fences of that peer are not `ok` again for as long as the target lives.
+- Removing the target's XGMI backend, with or without creating it again, changes nothing for a fence:
+  peers keep their mappings, and the gates stay.
+- An engine that never had an XGMI backend does not notice an engine of the same process that has
+  one and copies to its GPU memory directly. Give both one, or neither.
 - Killing a stopped peer, e.g. from the orchestrator, is what turns its fence `ok`.
 - The entry of a dead peer goes away after the driver has unmapped its queues and, if that failed,
   after the GPU reset it then schedules. If that reset is disabled (`amdgpu.gpu_recovery=0`), skipped

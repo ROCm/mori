@@ -131,6 +131,9 @@ class GateServer {
   void Close(const std::string& peerKey);
   void Open(const std::string& peerKey);
 
+  // Whether the peer ever took a gate and may still use it.
+  bool HasAttached(const std::string& peerKey);
+
   struct Verdict {
     bool safe{false};
     // Gates of the peer that let nothing through any more.

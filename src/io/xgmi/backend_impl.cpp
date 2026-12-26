@@ -670,6 +670,7 @@ XgmiBackend::XgmiBackend(EngineKey k, const IOEngineConfig& engConfig,
     : myEngKey(k),
       config(beConfig),
       record_(record ? std::move(record) : std::make_shared<XgmiFenceRecord>()),
+      remoteEnginesMu(record_->mu),
       myPid(static_cast<int>(getpid())) {
   char hostname[HOST_NAME_MAX];
   gethostname(hostname, HOST_NAME_MAX);
@@ -679,10 +680,6 @@ XgmiBackend::XgmiBackend(EngineKey k, const IOEngineConfig& engConfig,
   streamPool = std::make_unique<StreamPool>(config.numStreams);
   eventPool = std::make_unique<EventPool>(config.numEvents);
 
-  int fenceTimeoutMs = static_cast<int>(fenceTimeout_.count());
-  env::Override("MORI_IO_XGMI_FENCE_TIMEOUT_MS", fenceTimeoutMs,
-                mori::env::detail::ParsePositiveInt);
-  fenceTimeout_ = std::chrono::milliseconds(fenceTimeoutMs);
   if (!record_->gateServer.Running()) {
     MORI_IO_WARN("XGMI: cannot hand out transfer gates; fencing a peer on this node will fail");
   }
@@ -697,7 +694,7 @@ XgmiBackend::XgmiBackend(EngineKey k, const IOEngineConfig& engConfig,
 
 XgmiBackend::~XgmiBackend() {
   // Tell the peers this engine went through a gate of that it is done with their memory.
-  for (auto& [key, state] : peerStates_) {
+  for (auto& [key, state] : record_->peerStates) {
     std::unique_lock<std::shared_mutex> lock(state->mu);
     state->deregistered = true;
     if (!state->ownGate.Drained()) {
@@ -707,6 +704,7 @@ XgmiBackend::~XgmiBackend() {
     if (state->peerGate && state->peerGate->Drained()) state->peerGate->detached.store(1);
     if (!state->ownGate.Drained()) record_->retiring[key].push_back(state);
   }
+  record_->peerStates.clear();
   if (!scatterGatherBuffers_.empty()) {
     streamPool->SynchronizeAll();
     scatterGatherBuffers_.clear();
@@ -1091,42 +1089,56 @@ bool XgmiBackend::IsSameNodeEngine(const EngineKey& engineKey) const {
   return remoteEngine.hostname == myHostname;
 }
 
-FenceResult XgmiBackend::FenceRemoteEngine(const EngineKey& remote) {
-  if (remote == myEngKey) return FenceResult{};
-  const auto deadline = std::chrono::steady_clock::now() + fenceTimeout_;
+XgmiFenceRecord::XgmiFenceRecord() {
+  int timeoutMs = static_cast<int>(fenceTimeout.count());
+  env::Override("MORI_IO_XGMI_FENCE_TIMEOUT_MS", timeoutMs, mori::env::detail::ParsePositiveInt);
+  fenceTimeout = std::chrono::milliseconds(timeoutMs);
+}
+
+FenceResult XgmiFenceRecord::Fence(const EngineKey& remote) {
+  const auto deadline = std::chrono::steady_clock::now() + fenceTimeout;
   // Of the current registration, and of earlier ones this engine's own transfers still run for.
   std::vector<std::shared_ptr<XgmiPeerState>> states;
   std::vector<std::optional<xgmi::GateId>> incarnations;
-  bool elsewhere = false;
+  // Whether the peer may have come at our memory without a gate. Not unless we exported some,
+  // and not one known to sit on another node. Any other peer is assumed to be on this node,
+  // including one we have no record of: it may have our memory descriptor from elsewhere, and
+  // deregistering it does not revoke a mapping it holds.
+  bool mayBypass = exportedMemory.load(std::memory_order_acquire);
   {
-    std::lock_guard<std::mutex> lock(remoteEnginesMu);
-    record_->fencedPeers.insert(remote);
-    auto stateIt = peerStates_.find(remote);
-    if (stateIt != peerStates_.end()) states.push_back(stateIt->second);
-    auto retiring = record_->retiring.find(remote);
-    if (retiring != record_->retiring.end()) {
-      states.insert(states.end(), retiring->second.begin(), retiring->second.end());
+    std::lock_guard<std::mutex> lock(mu);
+    fencedPeers.insert(remote);
+    auto stateIt = peerStates.find(remote);
+    if (stateIt != peerStates.end()) states.push_back(stateIt->second);
+    auto old = retiring.find(remote);
+    if (old != retiring.end()) states.insert(states.end(), old->second.begin(), old->second.end());
+    auto it = peerOnThisNodeSeen.find(remote);
+    if (it != peerOnThisNodeSeen.end() && !it->second) mayBypass = false;
+    auto seen = peerIncarnationsSeen.find(remote);
+    if (mayBypass && seen != peerIncarnationsSeen.end()) {
+      for (const Incarnation& incarnation : seen->second) incarnations.push_back(incarnation.id);
     }
-    auto seen = record_->peerIncarnationsSeen.find(remote);
-    if (seen != record_->peerIncarnationsSeen.end()) incarnations = seen->second;
-    auto it = record_->peerOnThisNodeSeen.find(remote);
-    elsewhere = it != record_->peerOnThisNodeSeen.end() && !it->second;
     // Both, whatever is returned below; a gate handed out later starts closed. Under the lock,
     // as an unfence opens them.
     for (auto& state : states) state->ownGate.closed.store(1);
-    record_->gateServer.Close(remote);
+    gateServer.Close(remote);
   }
+  // An earlier process of the key may have come to the gate, wherever the registered one is. One
+  // that comes only now finds it closed.
+  const bool viaGate = gateServer.HasAttached(remote);
 
-  // Nothing reaches our memory over XGMI unless we exported some, and a peer known to sit on
-  // another node cannot. Any other peer is assumed to be on this node, including one we have
-  // no record of: it may have our memory descriptor from elsewhere, and deregistering it does
-  // not revoke a mapping it holds.
-  if (!record_->exportedMemory.load(std::memory_order_acquire) || elsewhere) return FenceResult{};
   auto pause = std::chrono::microseconds(50);
   while (true) {
     const bool ownDrained = std::all_of(states.begin(), states.end(),
                                         [](const auto& state) { return state->ownGate.Drained(); });
-    const xgmi::GateServer::Verdict verdict = record_->gateServer.Check(remote, incarnations);
+    // XGMI has nothing to do with this peer.
+    if (ownDrained && !mayBypass && !viaGate) return FenceResult{};
+    xgmi::GateServer::Verdict verdict;
+    if (mayBypass || viaGate) {
+      verdict = gateServer.Check(remote, incarnations);
+    } else {
+      verdict.safe = true;
+    }
     if (ownDrained && verdict.safe) {
       FenceResult result;
       result.supported = true;
@@ -1148,14 +1160,49 @@ FenceResult XgmiBackend::FenceRemoteEngine(const EngineKey& remote) {
   }
 }
 
-bool XgmiBackend::UnfenceRemoteEngine(const EngineKey& remote) {
-  std::lock_guard<std::mutex> lock(remoteEnginesMu);
-  if (record_->fencedPeers.erase(remote) == 0) return false;
-  record_->gateServer.Open(remote);
-  auto it = peerStates_.find(remote);
-  if (it != peerStates_.end()) it->second->ownGate.closed.store(0);
+bool XgmiFenceRecord::Unfence(const EngineKey& remote) {
+  std::lock_guard<std::mutex> lock(mu);
+  if (fencedPeers.erase(remote) == 0) return false;
+  gateServer.Open(remote);
+  auto it = peerStates.find(remote);
+  if (it != peerStates.end()) it->second->ownGate.closed.store(0);
   return true;
 }
+
+bool XgmiFenceRecord::NotePeer(const EngineDesc& peer, const std::string& myNodeId,
+                               const std::string& myHostname, int myPid) {
+  std::lock_guard<std::mutex> lock(mu);
+  const bool sameNode = !myNodeId.empty() && !peer.nodeId.empty() ? peer.nodeId == myNodeId
+                                                                  : peer.hostname == myHostname;
+  // Once seen on this node, always: re-registering the key from another node does not
+  // revoke a mapping the earlier incarnation may still hold.
+  bool& onThisNode = peerOnThisNodeSeen[peer.key];
+  onThisNode = onThisNode || sameNode;
+  if (!sameNode) return false;
+  // Needs no IPC handle to come at memory registered before this engine had an XGMI backend.
+  if (static_cast<int>(peer.pid) == myPid) exportedMemory.store(true, std::memory_order_release);
+  auto blob = peer.backendDescs.find(BackendType::XGMI);
+  const auto id =
+      blob == peer.backendDescs.end() ? std::nullopt : xgmi::DecodeGateBlob(blob->second);
+  auto& seen = peerIncarnationsSeen[peer.key];
+  for (Incarnation& known : seen) {
+    if (known.number != peer.incarnation) continue;
+    if (known.id == id) return true;
+    if (peer.incarnation == 0) continue;
+    // Described before and after it created its XGMI backend. The id tells more: it has to show
+    // up at the gate, which it does only once no copy it made without one is left.
+    if (!known.id) known.id = id;
+    if (!id || known.id == id) return true;
+  }
+  seen.push_back({peer.incarnation, id});
+  return true;
+}
+
+FenceResult XgmiBackend::FenceRemoteEngine(const EngineKey& remote) {
+  return remote == myEngKey ? FenceResult{} : record_->Fence(remote);
+}
+
+bool XgmiBackend::UnfenceRemoteEngine(const EngineKey& remote) { return record_->Unfence(remote); }
 
 DescBlob XgmiBackend::GetEngineDescBlob() const {
   return record_->gateServer.Running() ? xgmi::EncodeGateBlob(record_->gateServer.Id())
@@ -1165,23 +1212,7 @@ DescBlob XgmiBackend::GetEngineDescBlob() const {
 void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
   // Not while the key is being deregistered: its old mappings are closed first.
   std::lock_guard<std::mutex> lifecycle(peerLifecycleMu_);
-  bool sameNode = false;
-  {
-    std::lock_guard<std::mutex> lock(remoteEnginesMu);
-    sameNode = !myNodeId.empty() && !desc.nodeId.empty() ? desc.nodeId == myNodeId
-                                                         : desc.hostname == myHostname;
-    // Once seen on this node, always: re-registering the key from another node does not
-    // revoke a mapping the earlier incarnation may still hold.
-    bool& onThisNode = record_->peerOnThisNodeSeen[desc.key];
-    onThisNode = onThisNode || sameNode;
-    if (sameNode) {
-      auto blob = desc.backendDescs.find(BackendType::XGMI);
-      const auto id =
-          blob == desc.backendDescs.end() ? std::nullopt : xgmi::DecodeGateBlob(blob->second);
-      auto& seen = record_->peerIncarnationsSeen[desc.key];
-      if (std::find(seen.begin(), seen.end(), id) == seen.end()) seen.push_back(id);
-    }
-  }
+  const bool sameNode = record_->NotePeer(desc, myNodeId, myHostname, myPid);
   if (sameNode && desc.key != myEngKey) AttachToPeer(desc);
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
   remoteEngines[desc.key] = desc;
@@ -1210,7 +1241,7 @@ void XgmiBackend::AttachToPeer(const EngineDesc& desc) {
     }
     required = record_->gatedIncarnations.count(desc.incarnation) != 0;
     if (!id && !required) return;
-    auto& slot = peerStates_[desc.key];
+    auto& slot = record_->peerStates[desc.key];
     if (!slot) {
       slot = std::make_shared<XgmiPeerState>();
       if (record_->fencedPeers.count(desc.key) != 0) slot->ownGate.closed.store(1);
@@ -1260,6 +1291,13 @@ void XgmiBackend::AttachToPeer(const EngineDesc& desc) {
   gateLost_.insert(desc.key);
 }
 
+bool XgmiBackend::IsOwn(const MemoryDesc& local) const {
+  if (local.engineKey == myEngKey) return true;
+  MORI_IO_WARN("XGMI: local memory id={} belongs to engine {}, not to this one", local.id,
+               local.engineKey);
+  return false;
+}
+
 bool XgmiBackend::GateGuards(const std::shared_ptr<XgmiPeerState>& peer,
                              const MemoryDesc& remote) const {
   if (!peer) return true;
@@ -1293,7 +1331,7 @@ std::shared_ptr<XgmiPeerState> XgmiBackend::PeerStateFor(const EngineKey& engine
     dead->deregistered = true;
     return dead;
   }
-  auto& state = peerStates_[engineKey];
+  auto& state = record_->peerStates[engineKey];
   if (!state) {
     state = std::make_shared<XgmiPeerState>();
     if (record_->fencedPeers.count(engineKey) != 0) state->ownGate.closed.store(1);
@@ -1317,10 +1355,10 @@ void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
     remoteEngines.erase(ekey);
     gateLost_.erase(ekey);
     SweepRetiring(ekey);
-    auto it = peerStates_.find(ekey);
-    if (it != peerStates_.end()) {
+    auto it = record_->peerStates.find(ekey);
+    if (it != record_->peerStates.end()) {
       state = std::move(it->second);
-      peerStates_.erase(it);
+      record_->peerStates.erase(it);
       record_->retiring[ekey].push_back(state);
     }
   }
@@ -1567,6 +1605,7 @@ void XgmiBackend::BatchReadWrite(const MemoryDesc& localDest, const SizeVec& loc
 }
 
 BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const MemoryDesc& remote) {
+  if (!IsOwn(local)) return nullptr;
   // Held to the end: a deregistration of the engine waits, then closes the mapping opened here.
   std::shared_ptr<XgmiPeerState> peer = PeerStateFor(remote.engineKey);
   auto peerLock = LockPeer(peer);
@@ -1615,6 +1654,7 @@ BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const Memory
 
 std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
     const MemoryDesc& local, const MemoryDesc& remote) {
+  if (!IsOwn(local)) return nullptr;
   SessionCacheKey key{remote.engineKey, local.id, remote.id};
 
   std::shared_ptr<XgmiPeerState> peer = PeerStateFor(remote.engineKey);
@@ -1694,7 +1734,7 @@ bool XgmiBackend::CanHandle(const MemoryDesc& local, const MemoryDesc& remote) c
     return false;
   }
 
-  if (!IsSameNodeEngine(remote.engineKey)) {
+  if (local.engineKey != myEngKey || !IsSameNodeEngine(remote.engineKey)) {
     return false;
   }
 

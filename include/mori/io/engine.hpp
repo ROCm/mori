@@ -230,6 +230,9 @@ class IOEngine {
   std::unordered_map<BackendType, std::unique_ptr<Backend>> backends;
   // Outlives the XGMI backend, so that one created after it was removed still knows its peers.
   std::shared_ptr<XgmiFenceRecord> xgmiFenceRecord_;
+  void EnsureXgmiFenceRecord();
+  // The record if its backend was removed, else null.
+  XgmiFenceRecord* OrphanedXgmiFenceRecord() const;
   // Exclusive where `backends`, a kernel module or `desc` changes; shared by every other
   // engine call, transfers and Pop* polls included. Session calls skip it: a session must
   // not outlive its backend. Readers are preferred (glibc), so a steady stream of

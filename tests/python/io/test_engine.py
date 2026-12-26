@@ -1761,6 +1761,15 @@ def test_xgmi_fence_survives_a_recreated_backend():
     assert write().Succeeded()
     assert torch.equal(src.cpu(), dst.cpu())
 
+    # Nor while there is no XGMI backend: the writer still has its mapping.
+    target.remove_backend(BackendType.XGMI)
+    result = target.fence_remote_engine("xgmi_recreate_writer")
+    assert result.ok and result.endpoints_fenced == 1, result.message
+    status = write()
+    assert status.Code() == StatusCode.ERR_BAD_STATE, status.Message()
+    assert target.unfence_remote_engine("xgmi_recreate_writer")
+    assert write().Succeeded()
+
 
 XGMI_FENCE_BUFFER_BYTES = 256 << 20
 XGMI_FENCE_LATE_BYTE = 0xA5

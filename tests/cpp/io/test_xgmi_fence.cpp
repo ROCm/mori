@@ -125,6 +125,7 @@ struct Event {
 thread_local int currentDevice = 0;
 std::atomic<int> copiesUntilFailure{-1};  // the copy that finds 0 fails
 std::atomic<bool> queriesFail{false};
+std::atomic<bool> synchronizeFails{false};
 std::mutex allocationsMu;
 std::map<uintptr_t, size_t> allocations;
 
@@ -169,6 +170,7 @@ hipError_t hipStreamDestroy(hipStream_t stream) {
   return hipSuccess;
 }
 hipError_t hipStreamSynchronize(hipStream_t) {
+  if (synchronizeFails) return hipErrorUnknown;
   Gpu::Get().Wait(Gpu::Get().Submitted());
   return hipSuccess;
 }
@@ -366,6 +368,10 @@ void CaseFenceRefusesWritesUntilUnfenced() {
   p.writer.Write(p.owner, &after);
   after.Wait();
   CHECK(after.Succeeded() && p.owner.Holds(2));
+  TransferStatus back;
+  p.owner.Write(p.writer, &back);
+  back.Wait();
+  CHECK(back.Succeeded());
 }
 
 // The writer's application never looks at its transfer, as when it hangs.
@@ -421,6 +427,20 @@ void CaseFailedBatchIsWaitedFor() {
   CHECK(status.Failed());
   CHECK(p.Fence().Ok());
   CHECK(p.owner.data[0] == 1);
+
+  // Its first segment cannot be waited for, so it may land at any time.
+  Pair unknown;
+  shared->gpuHeld = true;
+  copiesUntilFailure = 1;
+  synchronizeFails = true;
+  TransferStatus failed;
+  unknown.writer.backend.BatchReadWrite(unknown.writer.mem, {0, 2048}, unknown.owner.mem, {0, 3072},
+                                        {1024, 1024}, &failed, 1, /*isRead=*/false);
+  synchronizeFails = false;
+  copiesUntilFailure = -1;
+  shared->gpuHeld = false;
+  CHECK(failed.Failed());
+  CHECK(!unknown.Fence().Ok());
 }
 
 // Nothing tells whether the copy finished, so no fence may say so.
@@ -568,6 +588,18 @@ void CaseMemoryOfAnotherEngineWithTheSameKey() {
   current.Wait();
   CHECK(current.Succeeded() && second.Holds(1));
   CHECK(p.owner.Holds(0));
+
+  // Nor without any gate, when the second one offers none.
+  EngineDesc plain = second.desc;
+  plain.incarnation = 1003;
+  plain.backendDescs.clear();
+  p.writer.backend.DeregisterRemoteEngine(second.desc);
+  p.writer.backend.RegisterRemoteEngine(plain);
+  TransferStatus ungated;
+  p.writer.Write(p.owner, &ungated);
+  ungated.Wait();
+  CHECK(ungated.Failed());
+  CHECK(p.owner.Holds(0));
 }
 
 // The owner's XGMI backend is removed and created again while a writer still has a copy in flight
@@ -623,6 +655,196 @@ void CaseGateDoesNotVouchForEarlierCopies() {
   writer.backend.RegisterRemoteEngine(p.owner.desc);
   p.owner.backend.RegisterRemoteEngine(writer.desc);
   CHECK(!p.Fence().Ok());
+}
+
+// The same, without a deregistration in between.
+void CaseGateIsNotTakenWithCopiesInFlight() {
+  Node owner("owner", 0), writer("writer", 1);
+  EngineDesc early = owner.desc;
+  early.backendDescs.clear();
+  writer.backend.RegisterRemoteEngine(early);
+  owner.backend.RegisterRemoteEngine(writer.desc);
+  shared->gpuHeld = true;
+  TransferStatus status;
+  writer.Write(owner, &status);
+  writer.backend.RegisterRemoteEngine(owner.desc);
+  const bool granted = owner.backend.FenceRemoteEngine("writer").Ok();
+  shared->gpuHeld = false;
+  status.Wait();
+  CHECK(!granted);
+  // Once they are over it gets the gate.
+  writer.backend.RegisterRemoteEngine(owner.desc);
+  CHECK(owner.backend.FenceRemoteEngine("writer").Ok());
+}
+
+// Neither side may forget a transfer whose end is not known when its backend is destroyed.
+void CaseDestroyedBackendLeavesUnknownTransfersBehind() {
+  auto record = std::make_shared<XgmiFenceRecord>();
+  auto owner = std::make_unique<Node>("owner", 0, record);
+  auto writer = std::make_unique<Node>("writer", 1);
+  owner->backend.RegisterRemoteEngine(writer->desc);
+  writer->backend.RegisterRemoteEngine(owner->desc);
+  auto loseTrack = [](const std::function<void(TransferStatus*)>& submit) {
+    shared->gpuHeld = true;
+    TransferStatus status;
+    submit(&status);
+    queriesFail = true;
+    shared->gpuHeld = false;
+    const bool failed = status.Failed();
+    queriesFail = false;
+    CHECK(failed);
+  };
+  loseTrack([&](TransferStatus* status) {
+    owner->backend.ReadWrite(owner->mem, 0, writer->mem, 0, kBytes, status, 1, /*isRead=*/true);
+  });
+  owner.reset();
+  CHECK(!record->Fence("writer").Ok());
+  owner = std::make_unique<Node>("owner", 0, record);
+  CHECK(!owner->backend.FenceRemoteEngine("writer").Ok());
+
+  Node other("other", 0);
+  writer->backend.RegisterRemoteEngine(other.desc);
+  loseTrack([&](TransferStatus* status) { writer->Write(other, status); });
+  writer.reset();
+  CHECK(!other.backend.FenceRemoteEngine("writer").Ok());
+}
+
+// The key moved to another node while its first process, which the owner never registered, still
+// has a copy in flight.
+void CaseWriterAtTheGateCountsWhereverItsKeyIsNow() {
+  Node owner("owner", 0), first("writer", 1), moved("writer", 1);
+  first.backend.RegisterRemoteEngine(owner.desc);
+  moved.desc.nodeId = "another_node";
+  owner.backend.RegisterRemoteEngine(moved.desc);
+  first.Fill(1);
+  shared->gpuHeld = true;
+  TransferStatus status;
+  first.Write(owner, &status);
+  FenceResult early = owner.backend.FenceRemoteEngine("writer");
+  shared->gpuHeld = false;
+  CHECK(early.supported && !early.Ok());
+  CHECK(owner.backend.FenceRemoteEngine("writer").Ok());
+  CHECK(owner.Holds(1));
+}
+
+// The owner reads into memory it registered before it had an XGMI backend.
+void CaseOwnReadIntoMemoryNeverExported() {
+  Node peer("writer", 1);
+  XgmiBackend owner("owner", IOEngineConfig{}, XgmiBackendConfig(2, 4));
+  owner.RegisterRemoteEngine(peer.desc);
+  void* p = nullptr;
+  CHECK(hipMalloc(&p, kBytes) == hipSuccess);
+  MemoryDesc mem;
+  mem.engineKey = "owner";
+  mem.id = 7;
+  mem.deviceId = 0;
+  mem.data = reinterpret_cast<uintptr_t>(p);
+  mem.size = kBytes;
+  mem.loc = MemoryLocationType::GPU;
+  shared->gpuHeld = true;
+  TransferStatus status;
+  owner.ReadWrite(mem, 0, peer.mem, 0, kBytes, &status, 1, /*isRead=*/true);
+  FenceResult early = owner.FenceRemoteEngine("writer");
+  shared->gpuHeld = false;
+  status.Wait();
+  CHECK(status.Succeeded());
+  CHECK(early.supported && !early.Ok());
+}
+
+// Another engine's memory as the local side would pass that engine's gate by.
+void CaseLocalMemoryMustBeOwn() {
+  Pair p;
+  CHECK(!p.writer.backend.CanHandle(p.owner.mem, p.writer.mem));
+  CHECK(p.writer.backend.CreateSession(p.owner.mem, p.writer.mem) == nullptr);
+  p.writer.Fill(1);
+  TransferStatus status;
+  p.writer.backend.ReadWrite(p.owner.mem, 0, p.writer.mem, 0, kBytes, &status, 1, /*isRead=*/true);
+  status.Wait();
+  CHECK(status.Failed());
+  CHECK(p.owner.Holds(0));
+}
+
+// While the owner has no XGMI backend, its record fences the peers that still map its memory.
+void CaseFenceWithoutABackend() {
+  auto record = std::make_shared<XgmiFenceRecord>();
+  Node writer("writer", 1);
+  auto owner = std::make_unique<Node>("owner", 0, record);
+  const MemoryDesc buffer = owner->mem;
+  uint8_t* data = owner->data;
+  writer.backend.RegisterRemoteEngine(owner->desc);
+  auto write = [&](TransferStatus* status) {
+    writer.backend.ReadWrite(writer.mem, 0, buffer, 0, kBytes, status, 1, /*isRead=*/false);
+  };
+  writer.Fill(1);
+  shared->gpuHeld = true;
+  TransferStatus status, refused, after;
+  write(&status);
+  owner.reset();
+  const bool early = record->Fence("writer").Ok();
+  const bool untouched = data[0] == 0;
+  shared->gpuHeld = false;
+  CHECK(!early && untouched);
+  CHECK(Eventually([&] { return record->Fence("writer").Ok(); }));
+  CHECK(data[0] == 1);
+  write(&refused);
+  CHECK(Refused(&refused));
+  CHECK(record->Unfence("writer"));
+  CHECK(!record->Unfence("writer"));
+  // Nor does a new backend go on with a fence that was lifted meanwhile.
+  owner = std::make_unique<Node>("owner", 0, record);
+  write(&after);
+  after.Wait();
+  CHECK(after.Succeeded());
+}
+
+// A peer described before it had an XGMI backend, and after. One of another incarnation that was
+// only ever seen without a gate is not excused by that.
+void CaseEarlyDescriptionOfAPeer() {
+  Node owner("owner", 0), writer("writer", 1);
+  EngineDesc early = writer.desc;
+  early.backendDescs.clear();
+  owner.backend.RegisterRemoteEngine(early);
+  writer.backend.RegisterRemoteEngine(owner.desc);
+  CHECK(!owner.backend.FenceRemoteEngine("writer").Ok());
+  owner.backend.RegisterRemoteEngine(writer.desc);
+  CHECK(owner.backend.FenceRemoteEngine("writer").Ok());
+  owner.backend.RegisterRemoteEngine(early);
+  CHECK(owner.backend.FenceRemoteEngine("writer").Ok());
+
+  EngineDesc old1 = early, old2 = early;
+  old1.key = old2.key = "two";
+  old1.incarnation = 1001;
+  old2.incarnation = 1002;
+  Node two("two", 1);
+  two.desc.incarnation = 1001;
+  for (const EngineDesc& desc : {old1, old2, two.desc}) owner.backend.RegisterRemoteEngine(desc);
+  two.backend.RegisterRemoteEngine(owner.desc);
+  CHECK(!owner.backend.FenceRemoteEngine("two").Ok());
+}
+
+// Peers that connect to the gate server and say nothing do not cost the next one its gate.
+void CaseSilentClientsDoNotStarveOthers() {
+  Node owner("owner", 0), writer("writer", 1);
+  const auto id = xgmi::DecodeGateBlob(owner.desc.backendDescs[BackendType::XGMI]);
+  CHECK(id);
+  std::string name = "mori-io-xgmi-gate-";
+  for (uint8_t b : *id) {
+    char hex[3];
+    std::snprintf(hex, sizeof(hex), "%02x", b);
+    name += hex;
+  }
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path + 1, name.data(), name.size());
+  int silent[2];
+  for (int& fd : silent) {
+    fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    CHECK(connect(fd, reinterpret_cast<sockaddr*>(&addr),
+                  static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size())) == 0);
+  }
+  writer.backend.RegisterRemoteEngine(owner.desc);
+  for (int fd : silent) close(fd);
+  CHECK(writer.backend.CanHandle(writer.mem, owner.mem));
 }
 
 // A WRITE target need not register the writer, as in vLLM: it knows it by its gate.
@@ -873,6 +1095,16 @@ int main() {
       {"memory_of_another_engine_with_the_same_key", CaseMemoryOfAnotherEngineWithTheSameKey},
       {"recreated_backend_knows_its_peers", CaseRecreatedBackendKnowsItsPeers},
       {"gate_does_not_vouch_for_earlier_copies", CaseGateDoesNotVouchForEarlierCopies},
+      {"gate_is_not_taken_with_copies_in_flight", CaseGateIsNotTakenWithCopiesInFlight},
+      {"destroyed_backend_leaves_unknown_transfers_behind",
+       CaseDestroyedBackendLeavesUnknownTransfersBehind},
+      {"writer_at_the_gate_counts_wherever_its_key_is_now",
+       CaseWriterAtTheGateCountsWhereverItsKeyIsNow},
+      {"own_read_into_memory_never_exported", CaseOwnReadIntoMemoryNeverExported},
+      {"local_memory_must_be_own", CaseLocalMemoryMustBeOwn},
+      {"fence_without_a_backend", CaseFenceWithoutABackend},
+      {"early_description_of_a_peer", CaseEarlyDescriptionOfAPeer},
+      {"silent_clients_do_not_starve_others", CaseSilentClientsDoNotStarveOthers},
       {"unregistered_writer_is_known_by_its_gate", CaseUnregisteredWriterIsKnownByItsGate},
       {"peers_without_a_gate_are_not_cut_off", CasePeersWithoutAGateAreNotCutOff},
       {"fence_outlives_deregistration", CaseFenceOutlivesDeregistration},

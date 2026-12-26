@@ -136,19 +136,42 @@ class XgmiInFlightMonitor {
 };
 
 // What fences go by. Belongs to the engine, and is handed on when its XGMI backend is removed
-// and created again: peers keep the mappings and gates they have. Guarded by the remoteEnginesMu
-// of the backend that uses it, unless noted.
+// and created again: peers keep the mappings and gates they have. So it can fence without a
+// backend, too.
 struct XgmiFenceRecord {
+  // Reads MORI_IO_XGMI_FENCE_TIMEOUT_MS.
+  XgmiFenceRecord();
+
+  // Closes the ways between this engine and `remote`, and waits for the transfers under way.
+  FenceResult Fence(const EngineKey& remote);
+  // Opens them. False if `remote` was not fenced.
+  bool Unfence(const EngineKey& remote);
+  // Takes note of a peer that is registered with this engine, which is `myPid` on the given
+  // node. Returns whether the peer is on that node, too.
+  bool NotePeer(const EngineDesc& peer, const std::string& myNodeId, const std::string& myHostname,
+                int myPid);
+
+  // An incarnation of a peer. One without a gate id knows no gates.
+  struct Incarnation {
+    uint64_t number{0};  // EngineDesc::incarnation
+    std::optional<xgmi::GateId> id;
+  };
+
   xgmi::GateServer gateServer;  // has its own lock
-  // Whether this engine ever exported memory (an IPC handle or, within the process, the direct
-  // pointer). Deregistering memory does not revoke an IPC mapping a peer may still hold.
+  // Whether a peer may hold a way into this engine's memory: an IPC handle or, within the
+  // process, the direct pointer. Deregistering memory does not revoke an IPC mapping.
   std::atomic<bool> exportedMemory{false};
+  std::chrono::milliseconds fenceTimeout{1000};
+
+  // Guards everything below, and is also the backend's lock for its remoteEngines.
+  std::mutex mu;
+  // The peers of the current backend.
+  std::unordered_map<EngineKey, std::shared_ptr<XgmiPeerState>> peerStates;
   // Whether each peer it ever registered sat on this node. Deregistering a peer does not
   // revoke a mapping either.
   std::unordered_map<EngineKey, bool> peerOnThisNodeSeen;
-  // The gate ids of the incarnations of each peer ever registered on this node, nullopt for
-  // one without.
-  std::unordered_map<EngineKey, std::vector<std::optional<xgmi::GateId>>> peerIncarnationsSeen;
+  // The incarnations of each peer ever registered on this node.
+  std::unordered_map<EngineKey, std::vector<Incarnation>> peerIncarnationsSeen;
   std::unordered_set<EngineKey> fencedPeers;
   // Peers deregistered while this engine's own transfers with them were in flight, or not known
   // to have finished.
@@ -292,6 +315,9 @@ class XgmiBackend : public Backend {
   // Forgets what `key` left in record_->retiring once it has finished. The caller holds
   // peerLifecycleMu_ and remoteEnginesMu, and is not about to add to it.
   void SweepRetiring(const EngineKey& key);
+  // Whether `local` is this engine's. A transfer only goes through the gate of the engine that
+  // the remote side belongs to.
+  bool IsOwn(const MemoryDesc& local) const;
   // Whether the peer's current gate, if any, guards `remote`. Not when it was registered by
   // another engine that had the key. The caller holds peer->mu.
   bool GateGuards(const std::shared_ptr<XgmiPeerState>& peer, const MemoryDesc& remote) const;
@@ -351,16 +377,14 @@ class XgmiBackend : public Backend {
   std::mutex sessionCacheMu;
 
   std::unordered_map<EngineKey, EngineDesc> remoteEngines;
-  std::unordered_map<EngineKey, std::shared_ptr<XgmiPeerState>> peerStates_;  // remoteEnginesMu
-  mutable std::mutex remoteEnginesMu;
+  const std::shared_ptr<XgmiFenceRecord> record_;
+  std::mutex& remoteEnginesMu;  // that of record_
   // Held through a deregistration and a registration: the key is not registered again, so
   // no new mapping of its memory is opened, while the old ones are being closed.
   std::mutex peerLifecycleMu_;
   // Peers that must be reached some other way, as they did not hand out their gate. Guarded by
   // remoteEnginesMu.
   std::unordered_set<EngineKey> gateLost_;
-  std::chrono::milliseconds fenceTimeout_{1000};
-  const std::shared_ptr<XgmiFenceRecord> record_;
   XgmiInFlightMonitor inFlight_;
   int myPid{0};
   // Guards lazy module loading and the buffer map. Each buffer has its own submission lock.

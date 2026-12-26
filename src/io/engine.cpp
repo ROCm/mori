@@ -290,7 +290,7 @@ void IOEngine::CreateBackendLocked(BackendType type, const BackendConfig& beConf
                    internal::kXgmiOnlyFallbackPlaceholderPort);
 
       XgmiBackendConfig xgmiConfig{};
-      if (!xgmiFenceRecord_) xgmiFenceRecord_ = std::make_shared<XgmiFenceRecord>();
+      EnsureXgmiFenceRecord();
       auto backend = std::make_unique<XgmiBackend>(desc.key, config, xgmiConfig, xgmiFenceRecord_);
       backends.insert({BackendType::XGMI, std::move(backend)});
       InvalidateRouteCache();
@@ -330,7 +330,7 @@ void IOEngine::CreateBackendLocked(BackendType type, const BackendConfig& beConf
     CaptureBackendDesc(type);
     EnsureXgmiBackendCreatedIfSupported();
   } else if (type == BackendType::XGMI) {
-    if (!xgmiFenceRecord_) xgmiFenceRecord_ = std::make_shared<XgmiFenceRecord>();
+    EnsureXgmiFenceRecord();
     auto backend = std::make_unique<XgmiBackend>(
         desc.key, config, static_cast<const XgmiBackendConfig&>(beConfig), xgmiFenceRecord_);
     backends.insert({type, std::move(backend)});
@@ -464,6 +464,20 @@ bool IOEngine::SupportsXgmiBackendByP2P() const {
   return false;
 }
 
+void IOEngine::EnsureXgmiFenceRecord() {
+  if (xgmiFenceRecord_) return;
+  xgmiFenceRecord_ = std::make_shared<XgmiFenceRecord>();
+  // The backend itself learns of a peer only when it is registered again.
+  std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+  for (const auto& [key, remote] : remoteEngines_) {
+    xgmiFenceRecord_->NotePeer(remote, desc.nodeId, desc.hostname, static_cast<int>(desc.pid));
+  }
+}
+
+XgmiFenceRecord* IOEngine::OrphanedXgmiFenceRecord() const {
+  return backends.count(BackendType::XGMI) == 0 ? xgmiFenceRecord_.get() : nullptr;
+}
+
 void IOEngine::EnsureXgmiBackendCreatedIfSupported() {
   if (!IsAutoXgmiEnabled()) {
     const char* disableAutoXgmi = std::getenv("MORI_DISABLE_AUTO_XGMI");
@@ -489,7 +503,7 @@ void IOEngine::EnsureXgmiBackendCreatedIfSupported() {
       backend = std::make_unique<SimBackend>(BackendType::XGMI, desc, config, false);
     } else {
       XgmiBackendConfig xgmiConfig{};
-      if (!xgmiFenceRecord_) xgmiFenceRecord_ = std::make_shared<XgmiFenceRecord>();
+      EnsureXgmiFenceRecord();
       backend = std::make_unique<XgmiBackend>(desc.key, config, xgmiConfig, xgmiFenceRecord_);
     }
     backends.insert({BackendType::XGMI, std::move(backend)});
@@ -580,6 +594,9 @@ void IOEngine::RegisterRemoteEngine(const EngineDesc& remote) {
   for (auto& it : backends) {
     it.second->RegisterRemoteEngine(remote);
   }
+  if (XgmiFenceRecord* record = OrphanedXgmiFenceRecord()) {
+    record->NotePeer(remote, desc.nodeId, desc.hostname, static_cast<int>(desc.pid));
+  }
   {
     std::lock_guard<std::mutex> lock(remoteEnginesMu_);
     remoteEngines_[remote.key] = remote;
@@ -633,13 +650,10 @@ FenceResult IOEngine::FenceRemoteEngine(const EngineKey& remote) {
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   FenceResult total;
   std::string unsupported;
-  for (auto& it : backends) {
-    FenceResult part = it.second->FenceRemoteEngine(remote);
-    if (!part.supported) {
-      // Skipped: it has no path from the peer. One with a path it cannot cut (XGMI, OFI,
-      // fabric) reports it as a failed endpoint instead, which keeps the result not ok.
-      continue;
-    }
+  auto add = [&total](const FenceResult& part) {
+    // Skipped: it has no path from the peer. One with a path it cannot cut (XGMI, OFI,
+    // fabric) reports it as a failed endpoint instead, which keeps the result not ok.
+    if (!part.supported) return;
     total.supported = true;
     total.endpointsFenced += part.endpointsFenced;
     total.endpointsFailed += part.endpointsFailed;
@@ -649,7 +663,11 @@ FenceResult IOEngine::FenceRemoteEngine(const EngineKey& remote) {
       if (!total.message.empty()) total.message += "; ";
       total.message += part.message;
     }
-  }
+  };
+  for (auto& it : backends) add(it.second->FenceRemoteEngine(remote));
+  // Peers keep their mappings of this engine's memory when its XGMI backend is removed.
+  XgmiFenceRecord* record = OrphanedXgmiFenceRecord();
+  if (record != nullptr && remote != desc.key) add(record->Fence(remote));
   if (total.supported && !total.peerKnown) {
     if (!total.message.empty()) total.message += "; ";
     total.message += "no connection with engine " + remote +
@@ -667,6 +685,9 @@ bool IOEngine::UnfenceRemoteEngine(const EngineKey& remote) {
   bool wasFenced = false;
   for (auto& it : backends) {
     wasFenced = it.second->UnfenceRemoteEngine(remote) || wasFenced;
+  }
+  if (XgmiFenceRecord* record = OrphanedXgmiFenceRecord()) {
+    wasFenced = record->Unfence(remote) || wasFenced;
   }
   MORI_IO_INFO("Unfence remote engine {}: was_fenced={}", remote.c_str(), wasFenced);
   return wasFenced;

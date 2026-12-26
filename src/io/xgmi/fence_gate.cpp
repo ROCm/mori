@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <exception>
 #include <new>
 #include <random>
 #include <utility>
@@ -48,8 +49,10 @@ namespace {
 constexpr size_t kPageBytes = 4096;
 static_assert(sizeof(GatePage) <= kPageBytes);
 constexpr size_t kMaxKeyBytes = 4096;
-// Both ends are on this node and answer at once unless one is stopped.
-constexpr int kHandshakeTimeoutSeconds = 2;
+// Both ends are on this node and answer at once unless one is stopped. The server takes one peer
+// at a time, so it gives up on a silent one well before those behind it give up on the server.
+constexpr std::chrono::milliseconds kServerTimeout{500};
+constexpr std::chrono::milliseconds kPeerTimeout{2000};
 
 struct Hello {
   uint32_t magic{GatePage::kMagic};
@@ -101,8 +104,8 @@ socklen_t GateAddress(const GateId& id, sockaddr_un* addr) {
   return static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
 }
 
-void SetHandshakeTimeout(int fd) {
-  timeval tv{kHandshakeTimeoutSeconds, 0};
+void SetHandshakeTimeout(int fd, std::chrono::milliseconds timeout) {
+  timeval tv{timeout.count() / 1000, (timeout.count() % 1000) * 1000};
   (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
@@ -182,8 +185,12 @@ bool KfdProcessWatch::Gone() const {
 /* ---------------------------------------------------------------------------------------------- */
 
 GateServer::GateServer(std::string kfdProcDir) : kfdProcDir_(std::move(kfdProcDir)) {
-  std::random_device random;
-  for (uint8_t& b : id_) b = static_cast<uint8_t>(random());
+  try {
+    std::random_device random;
+    for (uint8_t& b : id_) b = static_cast<uint8_t>(random());
+  } catch (const std::exception&) {
+    return;  // not Running
+  }
 
   Fd listener(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
   Fd stop(eventfd(0, EFD_CLOEXEC));
@@ -194,9 +201,16 @@ GateServer::GateServer(std::string kfdProcDir) : kfdProcDir_(std::move(kfdProcDi
       listen(listener.get(), 128) != 0) {
     return;
   }
-  listenFd_ = listener.release();
-  stopFd_ = stop.release();
-  thread_ = std::thread([this] { Serve(); });
+  listenFd_ = listener.get();
+  stopFd_ = stop.get();
+  try {
+    thread_ = std::thread([this] { Serve(); });
+  } catch (const std::exception&) {
+    listenFd_ = stopFd_ = -1;
+    return;
+  }
+  (void)listener.release();
+  (void)stop.release();
 }
 
 GateServer::~GateServer() {
@@ -218,7 +232,11 @@ void GateServer::Serve() {
     if (fds[1].revents != 0) return;
     Fd conn(accept4(listenFd_, nullptr, nullptr, SOCK_CLOEXEC));
     if (conn.get() >= 0) {
-      HandleConnection(conn.get());
+      try {
+        HandleConnection(conn.get());
+      } catch (const std::exception&) {
+        // Out of memory: this peer gets no gate, and does not use XGMI.
+      }
     } else if (errno == EMFILE || errno == ENFILE) {
       // The connection stays queued, so poll would return at once.
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -227,7 +245,7 @@ void GateServer::Serve() {
 }
 
 void GateServer::HandleConnection(int fd) {
-  SetHandshakeTimeout(fd);
+  SetHandshakeTimeout(fd, kServerTimeout);
   std::vector<char> message(sizeof(Hello) + kMaxKeyBytes);
   const ssize_t got = recv(fd, message.data(), message.size(), 0);
   if (got < static_cast<ssize_t>(sizeof(Hello))) return;
@@ -262,13 +280,11 @@ void GateServer::HandleConnection(int fd) {
   std::lock_guard<std::mutex> lock(mu_);
   Peer& peer = peers_[key];
   auto& list = peer.attachments;
-  list.erase(std::remove_if(list.begin(), list.end(),
-                            [&peer](const Attachment& a) {
-                              const bool over =
-                                  a.page->detached.load() != 0 || (a.process && a.process->Gone());
-                              if (over) peer.settledIds.insert(a.peer);
-                              return over;
-                            }),
+  for (Attachment& a : list) {
+    a.gone = a.gone || a.page->detached.load() != 0 || (a.process && a.process->Gone());
+    if (a.gone) peer.settledIds.insert(a.peer);
+  }
+  list.erase(std::remove_if(list.begin(), list.end(), [](const Attachment& a) { return a.gone; }),
              list.end());
   if (closedKeys_.count(key) != 0) attachment.page->closed.store(1);
   list.push_back(std::move(attachment));
@@ -289,6 +305,15 @@ void GateServer::Open(const std::string& peerKey) {
   auto it = peers_.find(peerKey);
   if (it == peers_.end()) return;
   for (Attachment& a : it->second.attachments) a.page->closed.store(0);
+}
+
+bool GateServer::HasAttached(const std::string& peerKey) {
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = peers_.find(peerKey);
+  if (it == peers_.end()) return false;
+  const auto& list = it->second.attachments;
+  return std::any_of(list.begin(), list.end(),
+                     [](const Attachment& a) { return a.page->attached.load() != 0; });
 }
 
 bool GateServer::IsSafe(Attachment* a) {
@@ -378,7 +403,7 @@ std::shared_ptr<GatePage> AttachGate(const GateId& server, const GateId& self,
     *error = Errno("socket");
     return nullptr;
   }
-  SetHandshakeTimeout(sock.get());
+  SetHandshakeTimeout(sock.get(), kPeerTimeout);
   sockaddr_un addr;
   const socklen_t len = GateAddress(server, &addr);
   if (connect(sock.get(), reinterpret_cast<sockaddr*>(&addr), len) != 0) {
