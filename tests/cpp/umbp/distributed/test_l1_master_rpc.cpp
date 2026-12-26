@@ -218,7 +218,7 @@ class L1MasterRpcTest : public ::testing::Test {
   // One heartbeat of `node`: the events of one bundle, or a full sync of
   // what it holds.
   void Heartbeat(StoreNode& node, ::umbp::KvEvent::Kind kind, const std::vector<std::string>& keys,
-                 bool full_sync = false) {
+                 bool full_sync = false, ::umbp::TierType tier = ::umbp::TIER_DRAM) {
     ::umbp::HeartbeatRequest request;
     request.set_node_id(node.name);
     request.set_is_full_sync(full_sync);
@@ -233,7 +233,7 @@ class L1MasterRpcTest : public ::testing::Test {
       auto* event = bundle->add_events();
       event->set_kind(kind);
       event->set_key(key);
-      event->set_tier(::umbp::TIER_DRAM);
+      event->set_tier(tier);
       event->set_size(64);
     }
     ::umbp::HeartbeatResponse response;
@@ -371,15 +371,22 @@ TEST_F(L1MasterRpcTest, AStoreIsNamedWhatAnotherServersPoolHolds) {
   Server& d = Bring("d", {"p"});
   Server& p = Bring("p", {"d"});
   // The node of p's store. d loads "a" from it before the node has reported
-  // the block, "b" after; nobody holds "c".
+  // the block, "b" after, and works with both; nobody holds "c".
   StoreNode node = BringStoreNode("p");
+  std::vector<uint32_t> held;
   const auto load = [&](const std::string& key) {
     store->Seed(key);
-    ASSERT_EQ(d.pools->Fetch("d", {key}).slots.size(), 1u);
+    const auto slots = d.pools->Fetch("d", {key}).slots;
+    ASSERT_EQ(slots.size(), 1u);
+    ASSERT_TRUE(d.pools->Apply("d", {{OpKind::kHold, slots[0], ""}}).ok);
+    held.push_back(slots[0]);
     ASSERT_TRUE(Synced(d));
   };
   load("a");
+  load("on-ssd");
   Heartbeat(node, ::umbp::KvEvent::ADD, {StoreKey(p, "a"), StoreKey(p, "b"), StoreKey(p, "c")});
+  // Its copy on the node's SSD is no room the DRAM could get back.
+  Heartbeat(node, ::umbp::KvEvent::ADD, {StoreKey(p, "on-ssd")}, false, ::umbp::TIER_SSD);
   load("b");
   ASSERT_EQ(Stats(d).unstored_slots, 0u);
   // p's store has to evict. It is named both blocks, though p holds neither,
@@ -392,10 +399,15 @@ TEST_F(L1MasterRpcTest, AStoreIsNamedWhatAnotherServersPoolHolds) {
     return named.size() >= 2;
   }));
   EXPECT_EQ(named, (std::multiset<std::string>{"a", "b"}));
-  // d knows at once, whatever the node's heartbeat takes, and offers both
-  // again before its copies go.
-  ASSERT_TRUE(Eventually([&] { return store->Offers("a") == 1 && store->Offers("b") == 1; }));
+  // d has heard by then, whatever the node's heartbeat takes: neither counts
+  // as stored any more. It offers both again once they have cooled and the
+  // node has reported the drops, before its copies go.
+  EXPECT_EQ(Stats(d).unstored_slots, 2u);
+  Release(d, held);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(store->Offers("a") + store->Offers("b"), 0);
   Heartbeat(node, ::umbp::KvEvent::REMOVE, {StoreKey(p, "a"), StoreKey(p, "b")});
+  ASSERT_TRUE(Eventually([&] { return store->Offers("a") == 1 && store->Offers("b") == 1; }));
   EXPECT_TRUE(p.pools->ReleaseToStore(10 * 20).empty());
 }
 

@@ -845,7 +845,9 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     for (const L1Directory::Run& run : reply.runs) {
       auto* out = response->add_runs();
       out->set_kind(run.kind == L1Directory::RunKind::kTakenBack ? ::umbp::L1KeyRun::TAKEN_BACK
-                                                                 : ::umbp::L1KeyRun::STORE_DROPPED);
+                    : run.kind == L1Directory::RunKind::kStoreDropping
+                        ? ::umbp::L1KeyRun::STORE_DROPPING
+                        : ::umbp::L1KeyRun::STORE_DROPPED);
       out->set_space(run.space);
       for (const std::string& key : run.keys) out->add_keys(key);
     }
@@ -962,12 +964,15 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
 
 namespace {
 
-// The directory asks the index where a block is stored.
+// The directory asks the index where a block is stored: in memory, which is
+// what a store that has to evict asks about. A copy on a node's SSD is no room
+// its DRAM could get back.
 L1Directory::Options DirectoryOptions(const IMasterMetadataStore& store) {
   L1Directory::Options options;
   options.stored_on = [&store](const std::string& store_key) {
     std::vector<std::string> nodes;
     for (Location& at : store.LookupBlock(store_key)) {
+      if (at.tier == TierType::SSD) continue;
       if (std::find(nodes.begin(), nodes.end(), at.node_id) == nodes.end()) {
         nodes.push_back(std::move(at.node_id));
       }

@@ -401,6 +401,9 @@ struct MasterReply {
   // `granted`: a key granted and taken back in one answer is taken back.
   std::vector<Keys> taken_back;
   std::vector<Keys> store_dropped;  // keys held here whose store copy is gone
+  // Keys held here whose store copy is about to go: `store_dropped` follows
+  // when it has. Applied before `store_dropped`.
+  std::vector<Keys> store_dropping;
 };
 
 // The L1 master (doc/design-l1-master.md): the master's directory of what
@@ -425,9 +428,10 @@ class MasterApi {
                       std::vector<uint32_t>* holders, uint32_t* unknown) = 0;
   // What this node's store can give up first: at most `max_keys` keys it has
   // that a pool of some server holds too and that server will write again
-  // when its copy cools, the most recently taken or used first. The master
-  // has every server that holds one told that the store no longer has it, so
-  // a key named here is to be dropped now. False: it could not be asked.
+  // when its copy cools, the most recently taken or used first. Every server
+  // that holds one has been told that the store is about to drop it, so a key
+  // named here is to be dropped now. Waits for them, a fraction of a second at
+  // most. False: the master could not be asked.
   virtual bool Duplicates(size_t /*max_keys*/, std::vector<MasterReply::Keys>* /*named*/) {
     return false;
   }
@@ -1166,7 +1170,8 @@ class PoolManager {
     kUnasked,  // this server; the master has not been asked
     kAsking,   // this server, until the master answers
     kMine,     // this server: the master said so, or took the key back
-    kDropped,  // this server: a store copy went here, of which the master is still to tell
+    kDropped,  // this server: a store copy went here or is about to go anywhere, of which the
+               // master is still to tell
     kTold,     // this server: the master has told of that drop; asked again in a moment
     kLeft,     // another server that holds the key: nothing is written here
   };
@@ -1212,6 +1217,8 @@ class PoolManager {
   // Whether the writer ahead asks the master before it writes a last copy of
   // `pool`.
   bool MasterAsksLocked(const Pool* pool) const;
+  // Queues the question about `key`, held by `holders`. False: no room.
+  bool AskMasterLocked(Pool* pool, const std::string& key, Holders* holders);
   // Whether a key can be left to this server: it writes its own last copies
   // at their eviction, and its pools can be read by the other servers.
   bool MasterTakesKeysLocked() const;

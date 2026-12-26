@@ -1913,9 +1913,18 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
         break;
       }
       --pass.budget;
-      if (s.pins != 0 || s.writers != 0 || !Readable(*pool, s) ||
-          !OfferableLocked(s.content->second))
+      if (s.pins != 0 || s.writers != 0 || !Readable(*pool, s)) continue;
+      if (!OfferableLocked(s.content->second)) {
+        // Stored already: nothing to write. The master is asked all the same,
+        // once: it hears that the copy goes soon, and does not name the block
+        // to a store on its account any more (`MasterApi::Duplicates`).
+        Holders& stored = s.content->second;
+        if (ask_master && stored.stored && !stored.writing && stored.dropping == 0 &&
+            DutyLocked(stored) == Duty::kUnasked) {
+          AskMasterLocked(pool, s.content->first, &stored);
+        }
         continue;
+      }
       if (ask_peers && s.peer_held && peer_now - s.peer_held_at < peer_fresh) continue;
       if (ask_master) {
         Holders& holders = s.content->second;
@@ -1930,14 +1939,7 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
           if (master_ms - holders.ask < kMasterReaskMs) continue;
           duty = Duty::kUnasked;
         }
-        if (duty == Duty::kUnasked && master_outbox_.size() < kMasterOutboxMax) {
-          SetDutyLocked(&holders, Duty::kAsking);
-          holders.ask = ++master_asks_;
-          master_outbox_.push_back(MasterEvent{MasterEvents::Kind::kAsk, pool->content_group,
-                                               s.content->first, holders.ask});
-          ++pool->master_asked_keys;
-          continue;
-        }
+        if (duty == Duty::kUnasked && AskMasterLocked(pool, s.content->first, &holders)) continue;
       }
       slots.push_back(StoreSlot{slot, s.content->first});
     }
@@ -2250,26 +2252,35 @@ void PoolManager::SetMaster(std::shared_ptr<MasterApi> master) {
       (store_options_.ahead <= 0 || peers_.empty() || !store_options_.write_at_eviction)) {
     MORI_UMBP_WARN(
         "[L1Pool] L1 master: nothing is ever left to another server from here. The master is "
-        "asked by the writer ahead (UMBP_L1_DRAM_AHEAD={}), about what a peer this server reads "
-        "from may hold (UMBP_L1_PEERS: {}), and only by a server that writes at eviction "
-        "(UMBP_L1_DRAM_WRITE_AT_EVICTION={}). What this server holds is still told to the "
-        "master",
+        "asked by the writer ahead (UMBP_L1_DRAM_AHEAD={}), leaves a key only on the account of "
+        "a peer this server reads from (UMBP_L1_PEERS: {}), and is asked only by a server that "
+        "writes at eviction (UMBP_L1_DRAM_WRITE_AT_EVICTION={}). What this server holds is still "
+        "told to the master",
         store_options_.ahead, peers_.size(), store_options_.write_at_eviction ? 1 : 0);
   }
 }
 
 bool PoolManager::MasterAsksLocked(const Pool* pool) const {
   // Only what another server could be reading from here and writing itself:
-  // pools that are fetch sources, a group the master can name, and the key
-  // space every server starts in (after a Clear it is this server's alone).
-  // And only a server that could be left a key and can do without writing
-  // it: one that reads from some peer (the master leaves a key only on the
-  // account of a server the asker reads from), and that writes at eviction
-  // (the slots asked about are passed over by the writer ahead until the
-  // answer is in, and an eviction in that time is then the only write).
-  return master_state_ == MasterState::kReady && peer_source_ && !peers_.empty() &&
-         store_options_.write_at_eviction && MasterNamesLocked(pool->content_group) &&
-         pool->content_group->generation == 0;
+  // pools that are fetch sources, and a group the master can name. And only a
+  // server that can do without writing: one that writes at eviction (the
+  // slots asked about are passed over by the writer ahead until the answer is
+  // in, and an eviction in that time is then the only write). So also one
+  // that reads from no peer, or is alone in the key space of a Clear, and is
+  // never left a key: its question tells the master that the copy is among
+  // the next to go, and that the block's copy in a store is not one too many.
+  return master_state_ == MasterState::kReady && peer_source_ && store_options_.write_at_eviction &&
+         MasterNamesLocked(pool->content_group);
+}
+
+bool PoolManager::AskMasterLocked(Pool* pool, const std::string& key, Holders* holders) {
+  if (master_outbox_.size() >= kMasterOutboxMax) return false;
+  SetDutyLocked(holders, Duty::kAsking);
+  holders->ask = ++master_asks_;
+  master_outbox_.push_back(
+      MasterEvent{MasterEvents::Kind::kAsk, pool->content_group, key, holders->ask});
+  ++pool->master_asked_keys;
+  return true;
 }
 
 bool PoolManager::MasterTakesKeysLocked() const {
@@ -2321,7 +2332,7 @@ void PoolManager::AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, uint64
   if (master_state_ != MasterState::kReady) return;
   // What a key of each key space weighs, as the pools here cut their slots.
   std::unordered_map<std::string, uint64_t> weights;
-  uint64_t lightest = 0;
+  uint64_t heaviest = 0;
   for (const auto& entry : pools_) {
     const Pool& pool = *entry.second;
     if (!pool.bound || !BackedLocked(&pool) || pool.content_group == nullptr) continue;
@@ -2331,10 +2342,13 @@ void PoolManager::AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, uint64
     }
     if (slot_bytes == 0) continue;
     weights[StoreCallLocked(&pool).space] = slot_bytes;
-    lightest = lightest == 0 ? slot_bytes : std::min(lightest, slot_bytes);
+    heaviest = std::max(heaviest, slot_bytes);
   }
-  if (lightest == 0) return;
-  const uint64_t need = std::min<uint64_t>((*wanted_bytes + lightest - 1) / lightest, *wanted_keys);
+  if (heaviest == 0) return;
+  // No more than the store will drop: whoever holds a block that is named is
+  // told that it goes. Where slots differ in size what is still wanting is
+  // the store's to ask for again.
+  const uint64_t need = std::min<uint64_t>((*wanted_bytes + heaviest - 1) / heaviest, *wanted_keys);
   const auto master = master_;
   lock.unlock();
   std::vector<MasterReply::Keys> named;
@@ -2348,7 +2362,7 @@ void PoolManager::AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, uint64
     const auto weight = weights.find(run.space);
     const uint64_t key_bytes = weight == weights.end() ? 0 : weight->second;
     *wanted_bytes -= std::min<uint64_t>(*wanted_bytes,
-                                        run.keys.size() * (key_bytes == 0 ? lightest : key_bytes));
+                                        run.keys.size() * (key_bytes == 0 ? heaviest : key_bytes));
     *wanted_keys -= std::min(*wanted_keys, run.keys.size());
     master_duplicates_ += run.keys.size();
     out->push_back(StoreKeys{std::move(run.space), key_bytes, std::move(run.keys)});
@@ -2579,6 +2593,19 @@ void PoolManager::ApplyMasterReply(const MasterEvents& sent, const MasterReply& 
           if (holders != nullptr && TakeBackLocked(holders)) wake = true;
         }
       }
+      // A store is about to drop the block, for one of its holders still uses
+      // its copy. Until the report of the drop has come back through the
+      // master the index has the block, and a write of it would be answered
+      // "already there": it is not offered before that, unless the copy goes.
+      for (const MasterReply::Keys& run : reply.store_dropping) {
+        Group* group = GroupOfSpaceLocked(run.space);
+        for (const std::string& key : run.keys) {
+          Holders* holders = holders_of(group, key);
+          if (holders == nullptr || DutyLocked(*holders) == Duty::kLeft) continue;
+          SetDutyLocked(holders, Duty::kDropped);
+          holders->ask = MasterMillisLocked();
+        }
+      }
       // A drop this server took a key back for (its own node's store, its
       // own load and remove): the master has heard of it now and has told
       // every server that holds the block, so the key can be asked about
@@ -2622,8 +2649,12 @@ void PoolManager::ApplyMasterReply(const MasterEvents& sent, const MasterReply& 
       }
     }
   }
-  // A drop is a fact in any session. As this node's own store's, except that
-  // the server a key was left to has been told as well.
+  // A drop is a fact in any session, and one to come as good as one. As this
+  // node's own store's, except that the server a key was left to has been told
+  // as well.
+  for (const MasterReply::Keys& run : reply.store_dropping) {
+    StoreDroppedAt(/*here=*/false, run.space, run.keys, std::vector<bool>(run.keys.size(), true));
+  }
   for (const MasterReply::Keys& run : reply.store_dropped) {
     StoreDroppedAt(/*here=*/false, run.space, run.keys, std::vector<bool>(run.keys.size(), true));
   }

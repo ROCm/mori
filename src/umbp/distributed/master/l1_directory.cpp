@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iterator>
+#include <thread>
 
 #include "mori/utils/mori_log.hpp"
 #include "umbp/standalone/l1_backing_store.h"
@@ -41,10 +42,8 @@ constexpr size_t kReplyKeys = 16384;
 // Keys kept per node for `Duplicates`: past it the oldest is forgotten, and
 // leaves the store in the store's own order.
 constexpr size_t kMaxDuplicates = 1 << 18;
-// Keys `Duplicates` looks at in one go, and in one call at most for each key
-// it is asked for: what is no duplicate any more is passed over.
+// Keys `Duplicates` looks at in one go, between two looks at the clock.
 constexpr size_t kDuplicateBatch = 256;
-constexpr size_t kDuplicateLooks = 16;
 
 int64_t Nanos(L1Directory::Clock::time_point at) {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count();
@@ -162,6 +161,9 @@ L1Directory::Session* L1Directory::SessionOf(const std::string& node_id, bool cr
       std::lock_guard<std::mutex> own(session->mutex);
       session->recent.clear();
       session->duplicates.clear();
+      session->told.clear();
+      session->scan_shard = kShards;
+      session->scan_not_before = Clock::time_point{};
     }
     node_index_.emplace(node_id, static_cast<uint16_t>(i));
     return session;
@@ -188,12 +190,12 @@ bool L1Directory::Keeps(const Holder& holder) const {
          session->takes_keys.load(std::memory_order_relaxed);
 }
 
-uint32_t L1Directory::Notify(uint16_t node, bool taken_back, uint32_t space,
-                             const std::string& key) {
+uint32_t L1Directory::Notify(uint16_t node, RunKind kind, uint32_t space, const std::string& key) {
   Session* session = sessions_[node].get();
   std::lock_guard<std::mutex> lock(session->mutex);
   const uint32_t id = ++session->notices;
-  (taken_back ? session->taken_back : session->store_dropped).push_back(Notice{space, key, id});
+  (kind == RunKind::kTakenBack ? session->taken_back : session->store_dropped)
+      .push_back(Notice{space, key, id, kind == RunKind::kStoreDropping});
   return id;
 }
 
@@ -232,7 +234,7 @@ void L1Directory::KeepWriterLocked(Holders* holders, uint32_t space, const std::
       if (kept) continue;
       holder.left = false;
       holder.wrote = true;  // it writes the key now: no later asker is spared its own offer
-      Told(&holder, Notify(holder.node, /*taken_back=*/true, space, key));
+      Told(&holder, Notify(holder.node, RunKind::kTakenBack, space, key));
       taken_back_.fetch_add(1, std::memory_order_relaxed);
     }
   }
@@ -377,6 +379,9 @@ void L1Directory::EndSession(Session* session) {
   session->taken_back.clear();
   session->store_dropped.clear();
   session->spaces.clear();
+  // Nobody waits for it to hear what went with the session.
+  session->confirming = session->notices;
+  session->heard.store(session->notices, std::memory_order_relaxed);
   // What its store has outlives the session; a server that gets the slot has
   // a store of its own (`SessionOf`).
 }
@@ -422,6 +427,7 @@ void L1Directory::TakeNotices(Session* session, SyncReply* reply) {
     take(&session->taken_back, &taken_back, kReplyKeys);
     take(&session->store_dropped, &store_dropped, kReplyKeys - taken_back.size());
     reply->more = !session->taken_back.empty() || !session->store_dropped.empty();
+    if (!store_dropped.empty()) session->confirming = store_dropped.back().id;
   }
   // Heard once the server calls again: until then it does not count for
   // anybody else that asks about these keys.
@@ -441,7 +447,14 @@ void L1Directory::TakeNotices(Session* session, SyncReply* reply) {
     }
   };
   append(RunKind::kTakenBack, &taken_back);
-  append(RunKind::kStoreDropped, &store_dropped);
+  // What a store is about to drop first: the report of the same drop follows.
+  const auto done = std::stable_partition(store_dropped.begin(), store_dropped.end(),
+                                          [](const Notice& notice) { return notice.ahead; });
+  std::vector<Notice> dropped(std::make_move_iterator(done),
+                              std::make_move_iterator(store_dropped.end()));
+  store_dropped.erase(done, store_dropped.end());
+  append(RunKind::kStoreDropping, &store_dropped);
+  append(RunKind::kStoreDropped, &dropped);
 }
 
 L1Directory::SyncReply L1Directory::Sync(const SyncRequest& request) {
@@ -527,6 +540,10 @@ L1Directory::SyncReply L1Directory::Sync(const SyncRequest& request) {
   // And what that reply told it about keys, it knows of.
   Confirm(session, session->to_confirm);
   session->to_confirm.clear();
+  {
+    std::lock_guard<std::mutex> lock(session->mutex);
+    session->heard.store(session->confirming, std::memory_order_relaxed);
+  }
   // The servers it reads from, by node: one that registered since its last
   // call is found now.
   std::string unknown_peers;
@@ -662,10 +679,23 @@ L1Directory::Located L1Directory::Locate(const std::string& node_id, const std::
 }
 
 bool L1Directory::SplitStoreKey(const std::string& store_key, uint32_t* space, std::string* key) {
-  size_t index = 0;
-  if (!standalone::SplitL1StoreKey(store_key, space_names_, &index, key)) return false;
-  *space = static_cast<uint32_t>(index);
-  return true;
+  // "l1/" <space> "/s/" or "/x/" and the key: the space is looked up by its
+  // name, wherever it may end (both it and a key can have slashes; the longest
+  // there is), so the cost does not grow with the spaces there have been.
+  bool split = false;
+  for (size_t at = store_key.find('/', 3); at != std::string::npos && at + 2 < store_key.size();
+       at = store_key.find('/', at + 1)) {
+    if (store_key[at + 2] != '/' || (store_key[at + 1] != 's' && store_key[at + 1] != 'x')) {
+      continue;
+    }
+    const auto found = space_ids_.find(store_key.substr(3, at - 3));
+    if (found == space_ids_.end()) continue;
+    size_t index = 0;
+    if (!standalone::SplitL1StoreKey(store_key, {found->first}, &index, key)) continue;
+    *space = found->second;
+    split = true;
+  }
+  return split;
 }
 
 void L1Directory::StoreDropped(const std::vector<std::string>& store_keys) {
@@ -686,7 +716,7 @@ void L1Directory::StoreDropped(const std::vector<std::string>& store_keys) {
       // Until it has heard, its mark may still say the block is stored: it
       // would not write it, so nobody is left the key on its account. Once it
       // has, the copy is unwritten: it is asked about again before it goes.
-      Told(&holders[i], Notify(holders[i].node, /*taken_back=*/false, space, key));
+      Told(&holders[i], Notify(holders[i].node, RunKind::kStoreDropped, space, key));
       holders[i].wrote = false;
       store_dropped_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -728,11 +758,19 @@ void L1Directory::Stored(const std::string& node_id, const std::vector<std::stri
   }
 }
 
-bool L1Directory::NameDuplicate(const std::string& node_id, const std::string& space_name,
-                                const Duplicate& duplicate) {
+bool L1Directory::StoredOn(const std::string& node_id, const Duplicate& duplicate) {
+  std::string space_name;
+  {
+    std::shared_lock<std::shared_mutex> spaces(spaces_mutex_);
+    space_name = space_names_[duplicate.space];
+  }
   const std::vector<std::string> nodes =
       options_.stored_on(standalone::L1StoreKey(space_name, duplicate.key));
-  if (std::find(nodes.begin(), nodes.end(), node_id) == nodes.end()) return false;
+  return std::find(nodes.begin(), nodes.end(), node_id) != nodes.end();
+}
+
+bool L1Directory::TellDuplicate(const Duplicate& duplicate,
+                                std::unordered_map<uint16_t, uint32_t>* waiting) {
   const std::string entry_key = EntryKey(duplicate.space, duplicate.key);
   Shard& shard = ShardOf(entry_key);
   std::lock_guard<std::mutex> lock(shard.mutex);
@@ -744,62 +782,148 @@ bool L1Directory::NameDuplicate(const std::string& node_id, const std::string& s
   for (size_t i = 0; i < holders.size() && !kept; ++i) kept = Keeps(holders[i]);
   if (!kept) return false;
   holders.named = true;
-  // Said before the store drops the block, not when the master hears that it
-  // has: a holder that let its copy go in between would still believe the
-  // block stored. That notice follows all the same (`StoreDropped`).
   for (size_t i = 0; i < holders.size(); ++i) {
-    if (!Alive(holders[i].node)) continue;
-    Told(&holders[i],
-         Notify(holders[i].node, /*taken_back=*/false, duplicate.space, duplicate.key));
+    const uint16_t node = holders[i].node;
+    if (!Alive(node)) continue;
+    const uint32_t id = Notify(node, RunKind::kStoreDropping, duplicate.space, duplicate.key);
+    Told(&holders[i], id);
+    (*waiting)[node] = id;
   }
   return true;
 }
 
+L1Directory::Verdict L1Directory::NameDuplicate(const Duplicate& duplicate) {
+  const std::string entry_key = EntryKey(duplicate.space, duplicate.key);
+  Shard& shard = ShardOf(entry_key);
+  std::lock_guard<std::mutex> lock(shard.mutex);
+  const auto entry = shard.entries.find(entry_key);
+  if (entry == shard.entries.end() || entry->second.dropped) return Verdict::kNo;
+  Holders& holders = entry->second;
+  bool kept = false;
+  for (size_t i = 0; i < holders.size(); ++i) {
+    // One that has not heard may let its copy go in the belief that the block
+    // is stored.
+    if (Alive(holders[i].node) && holders[i].unheard) return Verdict::kNotYet;
+    kept = kept || Keeps(holders[i]);
+  }
+  return kept ? Verdict::kYes : Verdict::kNo;
+}
+
+void L1Directory::ScanForDuplicates(Session* session, const std::string& node_id,
+                                    Clock::time_point until) {
+  const auto now = options_.now();
+  size_t at = 0;
+  {
+    std::lock_guard<std::mutex> lock(session->mutex);
+    if (session->scan_shard == kShards && now < session->scan_not_before) return;
+    at = session->scan_shard == kShards ? 0 : session->scan_shard;
+  }
+  do {
+    std::vector<Duplicate> found;
+    {
+      std::lock_guard<std::mutex> lock(shards_[at].mutex);
+      for (auto& entry : shards_[at].entries) {
+        Holders& holders = entry.second;
+        if (holders.dropped || holders.named) continue;
+        bool kept = false;
+        for (size_t i = 0; i < holders.size() && !kept; ++i) kept = Keeps(holders[i]);
+        if (!kept) continue;
+        Duplicate duplicate;
+        std::memcpy(&duplicate.space, entry.first.data(), sizeof(duplicate.space));
+        duplicate.key = entry.first.substr(sizeof(duplicate.space));
+        found.push_back(std::move(duplicate));
+      }
+    }
+    for (const Duplicate& duplicate : found) {
+      if (StoredOn(node_id, duplicate)) NoteDuplicate(node_id, duplicate.space, duplicate.key);
+    }
+  } while (++at < kShards && Clock::now() < until);
+  std::lock_guard<std::mutex> lock(session->mutex);
+  session->scan_shard = at;
+  if (at == kShards) session->scan_not_before = now + options_.duplicate_scan;
+}
+
 std::vector<L1Directory::Run> L1Directory::Duplicates(const std::string& node_id, size_t max_keys) {
   std::vector<Run> out;
-  if (!options_.stored_on) return out;
+  if (!options_.stored_on || max_keys == 0) return out;
   Session* session = SessionOf(node_id, /*create=*/false);
   if (session == nullptr || !session->alive.load(std::memory_order_relaxed)) return out;
   const auto now = options_.now();
-  size_t named = 0;
-  std::vector<Duplicate> again;
-  for (size_t looked = 0; named < max_keys && looked < kDuplicateLooks * max_keys;) {
+  const auto look_until = Clock::now() + options_.duplicate_look;
+  // First what an earlier call has told the holders of, then more: the newest
+  // of what has been noted for long enough, as many as are asked for.
+  std::vector<Duplicate> told;
+  {
+    std::lock_guard<std::mutex> lock(session->mutex);
+    told.swap(session->told);
+    while (!session->recent.empty() &&
+           now - session->recent.front().at >= options_.duplicate_after) {
+      session->duplicates.push_back(std::move(session->recent.front()));
+      session->recent.pop_front();
+      if (session->duplicates.size() > kMaxDuplicates) session->duplicates.pop_front();
+    }
+  }
+  std::unordered_map<uint16_t, uint32_t> waiting;
+  while (told.size() < max_keys) {
     std::vector<Duplicate> batch;
     {
       std::lock_guard<std::mutex> lock(session->mutex);
-      while (!session->recent.empty() &&
-             now - session->recent.front().at >= options_.duplicate_after) {
-        session->duplicates.push_back(std::move(session->recent.front()));
-        session->recent.pop_front();
-        if (session->duplicates.size() > kMaxDuplicates) session->duplicates.pop_front();
-      }
-      const size_t want = std::min(kDuplicateBatch, max_keys - named);
+      const size_t want = std::min(kDuplicateBatch, max_keys - told.size());
       while (!session->duplicates.empty() && batch.size() < want) {
         batch.push_back(std::move(session->duplicates.back()));
         session->duplicates.pop_back();
       }
     }
-    if (batch.empty()) break;
-    looked += batch.size();
-    for (Duplicate& duplicate : batch) {
-      std::string space_name;
-      {
-        std::shared_lock<std::shared_mutex> spaces(spaces_mutex_);
-        space_name = space_names_[duplicate.space];
-      }
-      if (!NameDuplicate(node_id, space_name, duplicate)) continue;
-      ++named;
-      auto run = std::find_if(out.begin(), out.end(),
-                              [&](const Run& other) { return other.space == space_name; });
-      if (run == out.end()) {
-        out.push_back(Run{RunKind::kStoreDropped, std::move(space_name), {}});
-        run = std::prev(out.end());
-      }
-      run->keys.push_back(duplicate.key);
-      again.push_back(std::move(duplicate));
+    if (batch.empty()) {
+      ScanForDuplicates(session, node_id, look_until);
+      break;
     }
+    for (Duplicate& duplicate : batch) {
+      if (!StoredOn(node_id, duplicate) || !TellDuplicate(duplicate, &waiting)) continue;
+      told.push_back(std::move(duplicate));
+    }
+    if (Clock::now() >= look_until) break;  // the store waits: the rest is for the next call
   }
-  if (!again.empty()) {
+  // Every one of them calls within milliseconds while there is something to
+  // tell it, and has heard when it calls once more.
+  const auto all_heard = [&] {
+    return std::all_of(waiting.begin(), waiting.end(), [&](const auto& told_node) {
+      return !Alive(told_node.first) || static_cast<int32_t>(sessions_[told_node.first]->heard.load(
+                                                                 std::memory_order_relaxed) -
+                                                             told_node.second) >= 0;
+    });
+  };
+  for (const auto until = Clock::now() + options_.duplicate_wait;
+       !all_heard() && Clock::now() < until;) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  std::vector<Duplicate> again;
+  std::vector<Duplicate> later;
+  size_t named = 0;
+  for (Duplicate& duplicate : told) {
+    const Verdict verdict = StoredOn(node_id, duplicate) ? NameDuplicate(duplicate) : Verdict::kNo;
+    if (verdict == Verdict::kNo) continue;
+    if (verdict == Verdict::kNotYet) {
+      // For the next call: a server hears, or its session ends.
+      later.push_back(std::move(duplicate));
+      continue;
+    }
+    std::string space_name;
+    {
+      std::shared_lock<std::shared_mutex> spaces(spaces_mutex_);
+      space_name = space_names_[duplicate.space];
+    }
+    auto run = std::find_if(out.begin(), out.end(),
+                            [&](const Run& other) { return other.space == space_name; });
+    if (run == out.end()) {
+      out.push_back(Run{RunKind::kStoreDropping, std::move(space_name), {}});
+      run = std::prev(out.end());
+    }
+    run->keys.push_back(duplicate.key);
+    ++named;
+    again.push_back(std::move(duplicate));
+  }
+  {
     // A store that keeps one after all (a reader has it) is named it again
     // later; one it drops is no duplicate then.
     std::lock_guard<std::mutex> lock(session->mutex);
@@ -809,6 +933,7 @@ std::vector<L1Directory::Run> L1Directory::Duplicates(const std::string& node_id
       session->recent.push_back(std::move(duplicate));
       if (session->recent.size() > kMaxDuplicates) session->recent.pop_front();
     }
+    std::move(later.begin(), later.end(), std::back_inserter(session->told));
   }
   duplicates_.fetch_add(named, std::memory_order_relaxed);
   return out;

@@ -266,7 +266,9 @@ class L1MasterTest : public ::testing::Test {
     MasterReply answer;
     answer.granted = reply.granted;
     for (const auto& run : reply.runs) {
-      (run.kind == L1Directory::RunKind::kTakenBack ? answer.taken_back : answer.store_dropped)
+      (run.kind == L1Directory::RunKind::kTakenBack       ? answer.taken_back
+       : run.kind == L1Directory::RunKind::kStoreDropping ? answer.store_dropping
+                                                          : answer.store_dropped)
           .push_back({run.space, run.keys});
     }
     server.pools->ApplyMasterReply(batch, answer);
@@ -313,6 +315,7 @@ class L1MasterTest : public ::testing::Test {
     L1Directory::Options options;
     options.session_ttl = std::chrono::hours(1);
     options.duplicate_after = std::chrono::milliseconds(0);
+    options.duplicate_wait = std::chrono::milliseconds(0);  // the test hands the batches over
     options.stored_on = [this](const std::string& store_key) -> std::vector<std::string> {
       if (!store->Has(store_key.substr(store_key.rfind('/') + 1))) return {};
       return {store_node};
@@ -320,13 +323,17 @@ class L1MasterTest : public ::testing::Test {
     return std::make_unique<L1Directory>(options);
   }
   // The store on `server`'s node has to evict `count` blocks: what it is
-  // named to drop first.
+  // named to drop first, by the second time it asks. The first time the
+  // servers that hold them are told, which they hear in between.
   std::vector<std::string> Victims(Server& server, size_t count) {
     std::vector<std::string> keys;
-    for (const auto& named : server.pools->ReleaseToStore(count * 20)) {
-      EXPECT_EQ(named.space, Space(server));
-      EXPECT_EQ(named.key_bytes, 20u);  // a slot of `kLayout`
-      keys.insert(keys.end(), named.keys.begin(), named.keys.end());
+    for (int turn = 0; turn < 2; ++turn) {
+      for (const auto& named : server.pools->ReleaseToStore(count * 20)) {
+        EXPECT_EQ(named.space, Space(server));
+        EXPECT_EQ(named.key_bytes, 20u);  // a slot of `kLayout`
+        keys.insert(keys.end(), named.keys.begin(), named.keys.end());
+      }
+      if (turn == 0) PumpAll();
     }
     return keys;
   }
@@ -491,14 +498,17 @@ TEST_F(L1MasterTest, AServerThatDoesNotWriteAtEvictionIsLeftNothing) {
   EXPECT_EQ(Stats(p).left_to_peer_slots, 0u);
 }
 
-TEST_F(L1MasterTest, AServerThatCouldNotBeLeftAKeyOrDoWithoutWritingItAsksNothing) {
+TEST_F(L1MasterTest,
+       AServerThatCannotDoWithoutWritingAsksNothingAndOneThatReadsFromNobodyIsLeftNothing) {
   // p does not write at eviction: a slot the writer ahead passed over while
-  // the master was being asked would go unwritten. q reads from no peer:
-  // the master leaves a key only on the account of a server the asker reads.
+  // the master was being asked would go unwritten. q reads from no peer: the
+  // master leaves a key only on the account of a server the asker reads, but
+  // is to know which copies go soon.
   ServerOptions no_eviction_write;
   no_eviction_write.write_at_eviction = false;
   ServerOptions alone;
   alone.reads_from_somebody = false;
+  alone.reads_from = {};
   Server& d = Bring("d");
   Server& p = Bring("p", no_eviction_write);
   Server& q = Bring("q", alone);
@@ -506,10 +516,11 @@ TEST_F(L1MasterTest, AServerThatCouldNotBeLeftAKeyOrDoWithoutWritingItAsksNothin
   PumpAll();
   Cache(p, {"a"});
   Cache(q, {"b"});
-  // Both write ahead as without the master, at once and without a question.
+  // p writes ahead as without the master, at once and without a question, q
+  // once it has been told to.
   ASSERT_TRUE(Eventually([&] { return store->Has("a") && store->Has("b"); }));
   EXPECT_EQ(Stats(p).master_asked_keys, 0u);
-  EXPECT_EQ(Stats(q).master_asked_keys, 0u);
+  EXPECT_EQ(Stats(q).master_asked_keys, 1u);
   EXPECT_EQ(Stats(p).left_to_peer_slots + Stats(q).left_to_peer_slots, 0u);
   // What they hold is told all the same.
   EXPECT_EQ(directory->GetStats().entries, 2u);
@@ -1229,6 +1240,46 @@ TEST_F(L1MasterTest, ABlockNamedToTheStoreIsWrittenAgainThoughTheStoreHasNotRepo
   EXPECT_EQ(Stats(d).lost_slots, 0u);
 }
 
+TEST_F(L1MasterTest, ACopyLoadedFromTheStoreIsNotNamedOnceItHasCooled) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  store->Seed("a");
+  // Loaded, stored as far as d knows, and among the next to go: d's writer has
+  // nothing to write, and says so all the same.
+  ASSERT_EQ(d.pools->Fetch("d", {"a"}).slots.size(), 1u);
+  ASSERT_TRUE(Eventually([&] { return Stats(d).master_asked_keys == 1; }));
+  PumpAll();
+  EXPECT_EQ(Victims(p, 10), std::vector<std::string>{});
+  EXPECT_EQ(store->Offers("a"), 0);
+  // Asked once, however often the writer comes by.
+  EXPECT_TRUE(StaysUnwritten("never"));
+  EXPECT_EQ(Stats(d).master_asked_keys, 1u);
+}
+
+TEST_F(L1MasterTest, ABlockAboutToGoIsNotOfferedBeforeTheDropIsReported) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  // d wrote "a" and its copy is next to go; p's engine works with its own.
+  Cache(d, {"a"});
+  ASSERT_TRUE(Eventually([&] { return store->Has("a") && Stats(d).unstored_slots == 0; }));
+  Publish(p, {"a"});
+  PumpAll();
+  EXPECT_EQ(Victims(p, 10), std::vector<std::string>{"a"});
+  store->Erase("a");
+  // d knows that the block goes. The index still has it: a write now would be
+  // answered from there and copy nothing.
+  EXPECT_EQ(Stats(d).unstored_slots, 1u);
+  clock_ms += 250;
+  EXPECT_TRUE(StaysUnwritten("a"));
+  EXPECT_EQ(store->Offers("a"), 1);
+  // The report is in: d asks, and leaves the key to p.
+  directory->StoreDropped({standalone::L1StoreKey(Space(p), "a")});
+  PumpAll();
+  clock_ms += 250;
+  ASSERT_TRUE(Eventually([&] { return Stats(d).left_to_peer_slots == 1; }));
+  EXPECT_EQ(store->Offers("a"), 1);
+}
+
 TEST_F(L1MasterTest, WithoutTheMastersAnswerTheStoreIsNamedWhatThisServerHolds) {
   Server& d = Bring("d");
   Server& p = Bring("p");
@@ -1248,13 +1299,14 @@ TEST_F(L1MasterTest, WithoutTheMastersAnswerTheStoreIsNamedWhatThisServerHolds) 
   // p's pool holds its block in use, which the walk of its own does not
   // name; the master's answer would have named both.
   EXPECT_EQ(Victims(p, 10), std::vector<std::string>{});
-  EXPECT_EQ(p.master->duplicates.load(), 1);
+  EXPECT_EQ(p.master->duplicates.load(), 2);  // asked twice
   p.master->down = false;
   EXPECT_EQ(Victims(p, 10), (std::vector<std::string>{"p-has", "d-has"}));
   // Without a session it is not asked at all.
+  const int asked = p.master->duplicates.load();
   p.pools->MasterLost();
-  EXPECT_EQ(Victims(p, 10), std::vector<std::string>{});
-  EXPECT_EQ(p.master->duplicates.load(), 2);
+  EXPECT_TRUE(p.pools->ReleaseToStore(10 * 20).empty());
+  EXPECT_EQ(p.master->duplicates.load(), asked);
 }
 
 TEST_F(L1MasterTest, ACopyUsedAgainIsAskedAboutAgain) {

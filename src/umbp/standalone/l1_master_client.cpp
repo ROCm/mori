@@ -197,6 +197,8 @@ void L1MasterClient::Run() {
           reply.taken_back.push_back(std::move(keys));
         } else if (run.kind() == ::umbp::L1KeyRun::STORE_DROPPED) {
           reply.store_dropped.push_back(std::move(keys));
+        } else if (run.kind() == ::umbp::L1KeyRun::STORE_DROPPING) {
+          reply.store_dropping.push_back(std::move(keys));
         }
       }
       pools_->ApplyMasterReply(batch, reply);
