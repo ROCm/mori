@@ -2334,8 +2334,7 @@ void PoolManager::AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, uint64
     lightest = lightest == 0 ? slot_bytes : std::min(lightest, slot_bytes);
   }
   if (lightest == 0) return;
-  const uint64_t need =
-      std::min<uint64_t>((*wanted_bytes + lightest - 1) / lightest, *wanted_keys);
+  const uint64_t need = std::min<uint64_t>((*wanted_bytes + lightest - 1) / lightest, *wanted_keys);
   const auto master = master_;
   lock.unlock();
   std::vector<MasterReply::Keys> named;
@@ -2348,8 +2347,8 @@ void PoolManager::AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, uint64
     // Of a key space no pool here writes under the size is the store's to say.
     const auto weight = weights.find(run.space);
     const uint64_t key_bytes = weight == weights.end() ? 0 : weight->second;
-    *wanted_bytes -= std::min<uint64_t>(
-        *wanted_bytes, run.keys.size() * (key_bytes == 0 ? lightest : key_bytes));
+    *wanted_bytes -= std::min<uint64_t>(*wanted_bytes,
+                                        run.keys.size() * (key_bytes == 0 ? lightest : key_bytes));
     *wanted_keys -= std::min(*wanted_keys, run.keys.size());
     master_duplicates_ += run.keys.size();
     out->push_back(StoreKeys{std::move(run.space), key_bytes, std::move(run.keys)});

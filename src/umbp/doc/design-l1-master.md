@@ -579,9 +579,13 @@ blocks of its node's store the master has named, every 8,192.
   forced on purpose. After every step, a block that a pool held or the store
   was given is in a pool or in the store, unless the store dropped it while
   no pool had it. Every fifth seed runs without the master.
-- Checked while writing this: each of 72 small changes that break one of
-  the above (33 in the pool manager, 29 in the directory, 4 in the client, 4
-  in the index, 2 in the wiring) makes at least one of these tests fail.
+- Threads (in `test_l1_directory`): servers that take, use, ask about and
+  drop keys, nodes that report what their stores gain and stores that ask
+  what to drop and drop it, all at once; the directory ends with what the
+  servers hold.
+- Checked while writing this: each of 99 small changes that break one of
+  the above (38 in the pool manager, 45 in the directory, 5 in the client, 6
+  in the index, 5 in the wiring) makes at least one of these tests fail.
 
 ## 10. Known limits
 

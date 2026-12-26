@@ -1240,8 +1240,7 @@ TEST_F(L1MasterTest, WithoutTheMastersAnswerTheStoreIsNamedWhatThisServerHolds) 
     FetchOptions into;
     into.dst_slots = server.pools->Allocate(server.name, 1).slots;
     EXPECT_EQ(server.pools->Fetch(server.name, {key}, into).slots.size(), 1u);
-    EXPECT_TRUE(
-        server.pools->Apply(server.name, {{OpKind::kPublish, into.dst_slots[0], key}}).ok);
+    EXPECT_TRUE(server.pools->Apply(server.name, {{OpKind::kPublish, into.dst_slots[0], key}}).ok);
   };
   fetch(p, "p-has");
   PumpAll();

@@ -1428,7 +1428,7 @@ class PoolManager {
   // When the master last answered a batch of the current session.
   Clock::time_point master_heard_at_{};
   std::deque<MasterEvent> master_outbox_;
-  uint32_t master_asks_ = 0;  // questions put so far: the next one's number
+  uint32_t master_asks_ = 0;        // questions put so far: the next one's number
   uint64_t master_duplicates_ = 0;  // keys the master named to `ReleaseToStore`
   // Where the current session has got to in sending what the pools hold: the
   // pool being walked (by serial) and the next slot of it.

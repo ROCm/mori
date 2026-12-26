@@ -755,8 +755,7 @@ bool L1Directory::NameDuplicate(const std::string& node_id, const std::string& s
   return true;
 }
 
-std::vector<L1Directory::Run> L1Directory::Duplicates(const std::string& node_id,
-                                                      size_t max_keys) {
+std::vector<L1Directory::Run> L1Directory::Duplicates(const std::string& node_id, size_t max_keys) {
   std::vector<Run> out;
   if (!options_.stored_on) return out;
   Session* session = SessionOf(node_id, /*create=*/false);
