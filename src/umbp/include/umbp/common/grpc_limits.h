@@ -87,9 +87,33 @@ inline void ApplyGrpcLimits(grpc::ChannelArguments* args) {
   args->SetMaxSendMessageSize(bytes);
 }
 
+// Every client channel: the limits above, and a server that went away is looked
+// for as often as one that restarts deserves.  gRPC's own pause between two
+// attempts grows to two minutes, and it gives an attempt at a host that does not
+// answer 20 s.
 inline grpc::ChannelArguments GrpcChannelArgs() {
   grpc::ChannelArguments args;
   ApplyGrpcLimits(&args);
+  args.SetInt(GRPC_ARG_INITIAL_RECONNECT_BACKOFF_MS, 200);
+  args.SetInt(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS, 1000);
+  args.SetInt(GRPC_ARG_MIN_RECONNECT_BACKOFF_MS, 2000);             // what one attempt gets
+  args.SetInt(GRPC_ARG_DNS_MIN_TIME_BETWEEN_RESOLUTIONS_MS, 2000);  // it may move
+  return args;
+}
+
+// A channel to the master.  A host that is gone or cut off does not close its
+// connections, and TCP goes on trying for a quarter of an hour.  gRPC hands the
+// keepalive timeout to the kernel (TCP_USER_TIMEOUT): a connection on which
+// anything, if only a heartbeat, stays unacknowledged for that long is over, and
+// the next one is made as above.
+//
+// The pings themselves need no consent of the server: they are sent only while a
+// call is waiting, and at most two without data in between, which a server that
+// configures nothing, such as an older master, allows.
+inline grpc::ChannelArguments MasterChannelArgs() {
+  grpc::ChannelArguments args = GrpcChannelArgs();
+  args.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, 10000);
+  args.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 5000);
   return args;
 }
 

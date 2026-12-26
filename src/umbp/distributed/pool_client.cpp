@@ -1157,9 +1157,7 @@ bool PoolClient::Init() {
     auto status =
         master_client_->RegisterSelf(tier_caps, peer_address, engine_desc_bytes, logical_caps);
     const bool registered = status.ok();
-    const bool no_answer = status.error_code() == grpc::StatusCode::UNAVAILABLE ||
-                           status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED;
-    if (no_answer && config_.master_config.auto_heartbeat) {
+    if (MasterClient::NoAnswer(status) && config_.master_config.auto_heartbeat) {
       // Setting the pool up can take minutes, and it serves this node without a
       // master.  Giving up would throw that away and make the order in which
       // master and nodes start, or come back, matter.
@@ -1381,6 +1379,26 @@ void PoolClient::RouteAllPutsLocally(size_t count,
   local.node_id = config_.master_config.node_id;
   local.tier = medium_;
   routes->assign(count, local);
+}
+
+bool PoolClient::RoutePuts(const char* call, const std::vector<std::string>& keys,
+                           const std::vector<uint64_t>& sizes,
+                           std::vector<std::optional<RoutePutResult>>* routes) {
+  grpc::Status status;
+  if (HasMaster()) {
+    const std::unordered_set<std::string> excludes;
+    status = master_client_->BatchRoutePut(keys, sizes, excludes, routes);
+  }
+  // Without a master this node is the whole cluster.  A master that does not
+  // answer hears of what is stored here in the meantime when it is back.
+  if (!HasMaster() || MasterClient::NoAnswer(status)) {
+    RouteAllPutsLocally(keys.size(), routes);
+  } else if (!status.ok()) {
+    MORI_UMBP_ERROR("[PoolClient] {}: BatchRoutePut failed: {}", call, status.error_message());
+    return false;
+  }
+  routes->resize(keys.size());
+  return true;
 }
 
 void PoolClient::CountMetric(std::string name, std::string help, MetricSink::Labels labels,
@@ -2604,16 +2622,8 @@ std::vector<bool> PoolClient::BatchPut(const std::vector<std::string>& keys,
   std::vector<uint64_t> block_sizes(keys.size());
   for (size_t i = 0; i < sizes.size(); ++i) block_sizes[i] = static_cast<uint64_t>(sizes[i]);
   std::vector<std::optional<RoutePutResult>> routes;
-  std::unordered_set<std::string> excludes;
-  if (!HasMaster()) {
-    RouteAllPutsLocally(keys.size(), &routes);
-  } else {
-    auto status = master_client_->BatchRoutePut(keys, block_sizes, excludes, &routes);
-    if (!status.ok()) {
-      MORI_UMBP_ERROR("[PoolClient] BatchPut: BatchRoutePut failed: {}", status.error_message());
-      return std::vector<bool>(keys.size(), false);
-    }
-    if (routes.size() < keys.size()) routes.resize(keys.size());
+  if (!RoutePuts("BatchPut", keys, block_sizes, &routes)) {
+    return std::vector<bool>(keys.size(), false);
   }
 
   BatchPutPlan plan =
@@ -3400,6 +3410,14 @@ std::vector<size_t> PoolClient::ServeLocalBatchGet(const std::vector<std::string
   return missed;
 }
 
+namespace {
+// MasterClient reports a master that does not answer, once.
+void LogRouteGetFailure(const char* call, const grpc::Status& status) {
+  if (MasterClient::NoAnswer(status)) return;
+  MORI_UMBP_ERROR("[PoolClient] {}: BatchRouteGet failed: {}", call, status.error_message());
+}
+}  // namespace
+
 bool PoolClient::RouteGetsInto(const std::vector<std::string>& keys,
                                const std::vector<size_t>& indices, bool exclude_self,
                                std::vector<std::optional<RouteGetResult>>* routes) {
@@ -3416,7 +3434,7 @@ bool PoolClient::RouteGetsInto(const std::vector<std::string>& keys,
   std::vector<std::optional<RouteGetResult>> answers;
   auto status = master_client_->BatchRouteGet(route_keys, excludes, &answers);
   if (!status.ok()) {
-    MORI_UMBP_ERROR("[PoolClient] BatchGet: BatchRouteGet failed: {}", status.error_message());
+    LogRouteGetFailure("BatchGet", status);
     return false;
   }
   // A short reply is not an error; the unanswered keys stay nullopt, which the
@@ -3652,8 +3670,7 @@ bool PoolClient::RouteAllRangesUpFront(const std::vector<std::string>& keys, dou
   PhaseTimer route_timer(route_sink);
   auto status = master_client_->BatchRouteGet(keys, excludes, preroutes);
   if (!status.ok()) {
-    MORI_UMBP_ERROR("[PoolClient] BatchGetRanges: BatchRouteGet failed: {}",
-                    status.error_message());
+    LogRouteGetFailure("BatchGetRanges", status);
     return false;
   }
   preroutes->resize(keys.size());
@@ -3677,8 +3694,7 @@ bool PoolClient::RouteMissedRanges(const std::vector<std::string>& route_keys,
     PhaseTimer route_timer(route_sink);
     auto status = master_client_->BatchRouteGet(route_keys, excludes, routes);
     if (!status.ok()) {
-      MORI_UMBP_ERROR("[PoolClient] BatchGetRanges: BatchRouteGet failed: {}",
-                      status.error_message());
+      LogRouteGetFailure("BatchGetRanges", status);
       return false;
     }
   }
@@ -4421,22 +4437,10 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
   if (valid.empty()) return results;
 
   std::vector<std::optional<RoutePutResult>> routes;
-  std::unordered_set<std::string> excludes;
-  grpc::Status route_status;
   {
     PhaseTimer route_timer(dbg ? &dbg->route : nullptr);
-    if (!HasMaster()) {
-      RouteAllPutsLocally(route_keys.size(), &routes);
-    } else {
-      route_status = master_client_->BatchRoutePut(route_keys, route_sizes, excludes, &routes);
-    }
+    if (!RoutePuts("BatchPutRanges", route_keys, route_sizes, &routes)) return results;
   }
-  if (!route_status.ok()) {
-    MORI_UMBP_ERROR("[PoolClient] BatchPutRanges: BatchRoutePut failed: {}",
-                    route_status.error_message());
-    return results;
-  }
-  routes.resize(valid.size());
 
   std::vector<size_t> remote;
   std::vector<LocalRangeWriteRequest> local_writes;

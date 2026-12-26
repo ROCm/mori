@@ -1020,6 +1020,10 @@ class PoolClient {
   // so every key is routed to it on the medium it serves.  The put paths then
   // proceed exactly as they would for a master-issued self-route.
   void RouteAllPutsLocally(size_t count, std::vector<std::optional<RoutePutResult>>* routes) const;
+  // Where each put goes.  `call` names the caller in the log.
+  bool RoutePuts(const char* call, const std::vector<std::string>& keys,
+                 const std::vector<uint64_t>& sizes,
+                 std::vector<std::optional<RoutePutResult>>* routes);
 
   // Local/remote bandwidth histograms for one BatchGet.  A method rather than
   // an inline tail because local-first gives the call several exit points.
