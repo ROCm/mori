@@ -28,7 +28,9 @@
 #include <hip/hip_runtime.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -70,7 +72,11 @@ constexpr uint64_t kBytes = uint64_t{1} << 30;
 
 class L1HipCopyTest : public ::testing::Test {
  protected:
+  std::optional<std::string> saved_env_0;
   void SetUp() override {
+    if (const char* raw = std::getenv("UMBP_L1_HSA_BATCH")) saved_env_0 = raw;
+    ::unsetenv("UMBP_L1_HSA_BATCH");
+
     int devices = 0;
     if (hipGetDeviceCount(&devices) != hipSuccess || devices < 2) {
       GTEST_SKIP() << "needs two GPUs";
@@ -85,6 +91,11 @@ class L1HipCopyTest : public ::testing::Test {
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
   }
   void TearDown() override {
+    if (saved_env_0)
+      ::setenv("UMBP_L1_HSA_BATCH", saved_env_0->c_str(), 1);
+    else
+      ::unsetenv("UMBP_L1_HSA_BATCH");
+
     fail_async_at.store(0);
     failing_stream_creations.store(0);
     if (src != nullptr) api->Free(kSrcDevice, src, kBytes);
