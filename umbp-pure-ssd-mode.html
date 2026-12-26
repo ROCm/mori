@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Pure-SSD mode and multi-drive SSD tiers &mdash; MORI development (fabef3dbf) documentation</title>
+  <title>Pure-SSD mode and multi-drive SSD tiers &mdash; MORI development (5f5005309) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=03c38807"></script>
+      <script src="_static/documentation_options.js?v=ba1bc7ab"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -274,7 +274,7 @@ seems to have no effect.</p>
 <td><p>The <strong>total</strong> across every drive, split evenly — not per drive.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ssd_staging_buffer_slots</span></code></p></td>
-<td><p>Size of the staging arena, in pages (<code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_SSD_STAGING_BUFFER_SLOTS</span></code>). <code class="docutils literal notranslate"><span class="pre">0</span></code>, the default, means 4 GiB worth, capped at the tier’s capacity.</p></td>
+<td><p>Size of the staging arena, in pages (<code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_SSD_STAGING_BUFFER_SLOTS</span></code>). <code class="docutils literal notranslate"><span class="pre">0</span></code>, the default, means 4 GiB worth, capped at the tier’s capacity. With a backend policy file (<code class="docutils literal notranslate"><span class="pre">UMBP_BACKEND_POLICY</span></code>) an SSD backend’s own <code class="docutils literal notranslate"><span class="pre">staging_slots</span></code> comes first, and this setting sizes each backend that names none: with several such SSD backends the node holds that many pages for every one of them.</p></td>
 </tr>
 <tr class="row-odd"><td><p>(writes)</p></td>
 <td><p>Remote puts stage through the same arena; local ones do not. There is no separate write-staging region to size.</p></td>

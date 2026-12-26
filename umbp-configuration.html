@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (fabef3dbf) documentation</title>
+  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (5f5005309) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=03c38807"></script>
+      <script src="_static/documentation_options.js?v=ba1bc7ab"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -338,7 +338,7 @@ that has loaded <code class="docutils literal notranslate"><span class="pre">lib
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_RESOLVE_BUSY_TIMEOUT_MS</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">30000</span></code></p></td>
 <td><p>ms</p></td>
-<td><p>Overall deadline for retrying a peer-local or remote batch resolve that returned <code class="docutils literal notranslate"><span class="pre">BUSY</span></code> because SSD staging was temporarily full. Retries discard the whole response and use exponential backoff capped at 50 ms. A batch whose own working set exceeds the arena returns a permanent failure immediately and is not retried. Values above 300000 ms are clamped.</p></td>
+<td><p>Overall deadline for retrying a peer-local or remote batch resolve that returned <code class="docutils literal notranslate"><span class="pre">BUSY</span></code> because SSD staging was temporarily full. Retries discard the whole response and use exponential backoff capped at 50 ms. An owner push (a fabric-only read of a host-resident tier, pushed by the owner’s GPU) copies what was staged and asks for the busy keys again; the deadline is the time one push may spend in all on the rounds in which none of them could be staged (the resolve and the pause after it), and a push whose reader cancelled the call stops between rounds. A remote batch whose own working set exceeds the arena returns a permanent failure immediately and is not retried; a peer-local resolve and an owner push take such a batch part by part, and only a single key larger than the arena fails. Values above 300000 ms are clamped.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_REMOTE_READ_VALIDATE</span></code></p></td>
 <td><p>on</p></td>
