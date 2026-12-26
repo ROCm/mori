@@ -220,6 +220,23 @@ TEST_F(L1DirectoryTest, ACopyThatWasWrittenCountsAgainOnceTheStoreHasDroppedTheB
   EXPECT_EQ(Of(a.Call(), Kind::kTakenBack), Keys{"k"});
 }
 
+TEST_F(L1DirectoryTest, AServerNotLeftAKeyItHadBeenLeftIsResponsibleAgain) {
+  Server a(&directory, "a"), b(&directory, "b");
+  a.Hold({"k"});
+  b.Hold({"k"});
+  ASSERT_EQ(a.Ask({"k"}), (std::vector<bool>{true}));
+  // The store loses the block. a hears and asks again before b has heard: the
+  // key is a's to write now.
+  directory.StoreDropped({standalone::L1StoreKey(kSpace, "k")});
+  a.Call();
+  a.Call();
+  EXPECT_EQ(a.Ask({"k"}), (std::vector<bool>{false}));
+  // When b's copy goes there is nothing to take back, and a is told nothing.
+  b.Drop({"k"});
+  EXPECT_TRUE(a.Call().runs.empty());
+  EXPECT_EQ(directory.GetStats().taken_back, 0u);
+}
+
 TEST_F(L1DirectoryTest, ACopyUsedAgainIsReliedOnAgain) {
   Server a(&directory, "a"), b(&directory, "b");
   a.Hold({"k", "m"});
