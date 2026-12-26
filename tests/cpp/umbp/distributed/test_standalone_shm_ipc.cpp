@@ -344,6 +344,21 @@ TEST(StandaloneShmIpcTest, WorkerHandsItsShmOverAgainAfterTheServerRestarts) {
   const auto base = reinterpret_cast<uintptr_t>(handle.ptr);
   auto* bytes = static_cast<unsigned char*>(handle.ptr);
   ASSERT_TRUE(client->RegisterMemory(base, handle.mapped_size));
+  // One the application frees while it is registered, which must not keep the
+  // other from being registered again.
+  HostBufferHandle freed = allocator.Alloc(4096, opts);
+  const auto freed_base = reinterpret_cast<uintptr_t>(freed.ptr);
+  ASSERT_TRUE(client->RegisterMemory(freed_base, freed.mapped_size));
+  allocator.Free(freed);
+  ASSERT_TRUE(MapsHostBufferAt(freed_base));
+
+  // Leaves a key handle of this server with the client.
+  std::memset(bytes, 0x11, 16);
+  ASSERT_TRUE(client->Put("key", base, 16));
+  const auto ranged_get = [&](const std::string& key) -> bool {
+    return client->BatchGetRanges({key}, {{base + 16}}, {{16}}, {{0}}).front();
+  };
+  ASSERT_TRUE(ranged_get("key"));
 
   server->Shutdown();
   run.join();
@@ -355,7 +370,12 @@ TEST(StandaloneShmIpcTest, WorkerHandsItsShmOverAgainAfterTheServerRestarts) {
   for (int i = 0; i < 500 && !(stored = client->Put("after", base, 16)); ++i)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   ASSERT_TRUE(stored);
+  EXPECT_FALSE(MapsHostBufferAt(freed_base));
   ASSERT_TRUE(client->Get("after", base + 16, 16));
+  EXPECT_EQ(std::memcmp(bytes, bytes + 16, 16), 0);
+  // The new server numbers its handles from the start again.
+  EXPECT_TRUE(ranged_get("after"));
+  EXPECT_FALSE(ranged_get("key"));
   EXPECT_EQ(std::memcmp(bytes, bytes + 16, 16), 0);
 
   client->Close();

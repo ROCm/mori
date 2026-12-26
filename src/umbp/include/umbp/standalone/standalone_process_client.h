@@ -22,7 +22,6 @@
 #pragma once
 
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -31,6 +30,7 @@
 #include <random>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "umbp/sim/trace.h"
@@ -149,6 +149,7 @@ class StandaloneProcessClient : public IUMBPClient {
   bool OffsetForLocked(uintptr_t ptr, size_t size, uint64_t* offset, uint64_t* region_base) const;
   // Not const: a successful Ping is where the server's backend mode and ranged
   // capability become known, and they are cached on the client.
+  bool Ping();
   bool WaitReady(int timeout_ms);
   void MaybeAutoStart();
   std::string ClientId();
@@ -159,14 +160,40 @@ class StandaloneProcessClient : public IUMBPClient {
                                int device_id, int dmabuf_fd);
   bool RegisterHostShmMemory(uintptr_t ptr, size_t size);
 
-  // Makes a data call. A server restarted at the same address answers it with
-  // client_unknown; the regions and KV Indexer configuration are then
-  // registered with it again and the call made once more. Callers hold
-  // op_mutex_ shared.
+  enum class RegionKind { kHostShm, kGpuIpc, kVirtual };
+
+  // A hybrid worker can register several non-contiguous host or GPU regions.
+  // `base` is the worker VA used as region_base in data requests.
+  struct RegisteredRegion {
+    uintptr_t base = 0;
+    size_t size = 0;
+    RegionKind kind = RegionKind::kHostShm;
+    int device_id = -1;  // -1 for host memory
+  };
+
+  // ---- A server that restarts under this client ----
+  //
+  // The new server holds nothing of what was registered with the old one. One
+  // thread notices, waits for it and registers everything again. No call waits
+  // for that, since it takes seconds where a whole GPU KV cache is registered:
+  // until it is done puts are refused, and reads and lookups miss. Lookups have
+  // to, even where the server could answer them: an engine loads what it is told
+  // it has, and a load that fails costs it the request.
+  void WatchServer();
+  // Registers everything with the server as it is now.
+  bool Attach();
+  // Drops a region whose memory the application freed without a word.
+  bool ForgetIfFreed(const RegisteredRegion& region);
+  // Makes a call the server serves only to a client it knows. client_unknown in
+  // the answer is a restart WatchServer has not noticed yet. Call with op_mutex_
+  // held.
   template <typename Method, typename Request, typename Response>
-  grpc::Status CallRegistered(Method method, const Request& req, Response& resp);
-  // False while a failed restore waits to be tried again.
-  bool EnsureRegistrations(uint64_t observed_epoch, bool client_unknown);
+  grpc::Status CallAttached(Method method, const Request& req, Response& resp);
+  bool Unavailable() const { return closing_ || !attached_; }
+
+  std::atomic<bool> attached_{true};
+  std::mutex watcher_mu_;  // for the join
+  std::thread watcher_;
 
   class MemoryExporter;
   class RealMemoryExporter;
@@ -184,31 +211,14 @@ class StandaloneProcessClient : public IUMBPClient {
   mutable std::shared_mutex op_mutex_;
   std::atomic<bool> closing_{false};
   bool closed_ = false;
-  UMBPDeploymentMode backend_mode_ = UMBPDeploymentMode::StandaloneProcess;
-  bool supports_ranged_io_ = false;
-
-  enum class RegionKind { kHostShm, kGpuIpc, kVirtual };
-
-  // A hybrid worker can register several non-contiguous host or GPU regions.
-  // `base` is the worker VA used as region_base in data requests.
-  struct RegisteredRegion {
-    uintptr_t base = 0;
-    size_t size = 0;
-    RegionKind kind = RegionKind::kHostShm;
-    int device_id = -1;  // -1 for host memory
-  };
+  std::atomic<UMBPDeploymentMode> backend_mode_{UMBPDeploymentMode::StandaloneProcess};
+  std::atomic<bool> supports_ranged_io_{false};
 
   mutable std::mutex registration_mu_;
   std::string client_id_;
   std::vector<RegisteredRegion> regions_;
 
-  // A restore runs under replay_mu_. replay_needed_ stays set until one
-  // completes, which also advances the epoch.
-  std::mutex replay_mu_;
-  std::atomic<bool> replay_needed_{false};
-  std::atomic<uint64_t> registration_epoch_{0};
-  std::chrono::steady_clock::time_point next_replay_{};                  // under replay_mu_
-  std::optional<::umbp::StandaloneKvIndexerConfig> kv_indexer_request_;  // under replay_mu_
+  std::optional<::umbp::StandaloneKvIndexerConfig> kv_indexer_request_;
 
   // Reuse key lists across layer groups to avoid serializing them repeatedly.
   // Matching is by full equality of the key vector, not by hash, so nothing

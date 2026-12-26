@@ -55,10 +55,6 @@ std::atomic<uint64_t> g_client_counter{0};
 
 using Stub = ::umbp::UMBPStandalone::Stub;
 
-// A failed restore is tried again only after this; data calls go to the server
-// as it is meanwhile.
-constexpr auto kReplayRetryInterval = std::chrono::seconds(1);
-
 void EncodeKvBlock(const KvBlockMetadata& block, ::umbp::StandaloneKvBlock* request) {
   request->set_hash(block.hash);
   if (block.parent) request->set_parent(*block.parent);
@@ -103,7 +99,6 @@ void WarnLookupFailure(const char* op, const grpc::Status& status, int timeout_m
   }
 }
 
-// Every data call waits on a restore while it registers.
 void SetRegistrationDeadline(grpc::ClientContext* context, int timeout_ms) {
   context->set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(timeout_ms));
 }
@@ -206,6 +201,8 @@ class StandaloneProcessClient::MemoryExporter {
   virtual ~MemoryExporter() = default;
   virtual bool Register(StandaloneProcessClient& client, uintptr_t ptr, size_t size,
                         mori::io::MemoryLocationType loc, int device) = 0;
+  // Whether the memory of a registered region is still the application's.
+  virtual bool StillThere(const RegisteredRegion& region) = 0;
 };
 
 class StandaloneProcessClient::RealMemoryExporter final : public MemoryExporter {
@@ -233,6 +230,14 @@ class StandaloneProcessClient::RealMemoryExporter final : public MemoryExporter 
 
     if (location.IsDevice()) return client.RegisterDeviceMemory(ptr, size, location.device_id);
     return client.RegisterHostShmMemory(ptr, size);
+  }
+
+  bool StillThere(const RegisteredRegion& region) override {
+    if (region.kind == RegionKind::kGpuIpc)
+      return DetectPointerLocation(reinterpret_cast<void*>(region.base)).IsDevice();
+    if (!HostMemAllocator::AcquireShmAllocation(region.base, region.size)) return false;
+    HostMemAllocator::ReleaseShmAllocation(region.base);
+    return true;
   }
 };
 
@@ -274,6 +279,8 @@ class StandaloneProcessClient::VirtualMemoryExporter final : public MemoryExport
       *at = {ptr, size, RegionKind::kVirtual, req.device_id()};
     return true;
   }
+
+  bool StillThere(const RegisteredRegion&) override { return true; }
 };
 
 StandaloneProcessClient::StandaloneProcessClient(const UMBPConfig& config) : config_(config) {
@@ -295,6 +302,9 @@ StandaloneProcessClient::StandaloneProcessClient(const UMBPConfig& config) : con
   grpc::ChannelArguments channel_args = GrpcChannelArgs();
   // The server can restart under this client; keep gRPC's reconnect backoff short.
   channel_args.SetInt(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS, 1000);
+  // An idle engine keeps its connection: WatchServer takes the end of it for the
+  // end of the server.
+  channel_args.SetInt(GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS, std::numeric_limits<int>::max());
   channel_ = grpc::CreateCustomChannel(address_, grpc::InsecureChannelCredentials(), channel_args);
   stub_ = ::umbp::UMBPStandalone::NewStub(channel_);
 
@@ -303,6 +313,7 @@ StandaloneProcessClient::StandaloneProcessClient(const UMBPConfig& config) : con
     throw std::runtime_error("StandaloneProcessClient: server is not ready at " + address_);
   }
   if (config_.sim.enabled) sim_trace_ = std::make_unique<SimTrace>(config_.sim.trace_path);
+  watcher_ = std::thread(&StandaloneProcessClient::WatchServer, this);
 
   MORI_UMBP_INFO("[StandaloneProcessClient] connected address={} fd_socket={}", address_,
                  fd_socket_path_);
@@ -319,21 +330,23 @@ std::string StandaloneProcessClient::ClientId() {
   return client_id_;
 }
 
+bool StandaloneProcessClient::Ping() {
+  grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(500));
+  ::umbp::Empty req;
+  ::umbp::PingResponse resp;
+  if (!stub_->Ping(&ctx, req, &resp).ok() || !resp.ready()) return false;
+  if (resp.simulation() != config_.sim.enabled)
+    throw std::runtime_error("StandaloneProcessClient: client/server sim mode mismatch");
+  backend_mode_ = BackendModeFromProto(resp.deployment_mode());
+  supports_ranged_io_ = resp.supports_ranged_io();
+  return true;
+}
+
 bool StandaloneProcessClient::WaitReady(int timeout_ms) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   while (std::chrono::steady_clock::now() < deadline) {
-    grpc::ClientContext ctx;
-    ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(500));
-    ::umbp::Empty req;
-    ::umbp::PingResponse resp;
-    grpc::Status status = stub_->Ping(&ctx, req, &resp);
-    if (status.ok() && resp.ready()) {
-      if (resp.simulation() != config_.sim.enabled)
-        throw std::runtime_error("StandaloneProcessClient: client/server sim mode mismatch");
-      backend_mode_ = BackendModeFromProto(resp.deployment_mode());
-      supports_ranged_io_ = resp.supports_ranged_io();
-      return true;
-    }
+    if (Ping()) return true;
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   return false;
@@ -419,74 +432,117 @@ void StandaloneProcessClient::EncodeClasses(const KeyClasses& classes, ::umbp::P
 }
 
 template <typename Method, typename Request, typename Response>
-grpc::Status StandaloneProcessClient::CallRegistered(Method method, const Request& req,
-                                                     Response& resp) {
-  const auto rpc = [&] {
-    grpc::ClientContext ctx;
-    return ((*stub_).*method)(&ctx, req, &resp);
-  };
-  uint64_t epoch = registration_epoch_.load();
-  // Once part of a restore has landed the server stops answering client_unknown.
-  if (replay_needed_.load()) {
-    EnsureRegistrations(epoch, /*client_unknown=*/false);
-    epoch = registration_epoch_.load();
+grpc::Status StandaloneProcessClient::CallAttached(Method method, const Request& req,
+                                                   Response& resp) {
+  grpc::ClientContext ctx;
+  const grpc::Status status = ((*stub_).*method)(&ctx, req, &resp);
+  if (status.ok() && resp.client_unknown()) {
+    std::lock_guard<std::mutex> lock(registration_mu_);
+    if (!regions_.empty()) attached_ = false;  // else there is nothing it should know
   }
-  grpc::Status status = rpc();
-  const bool unknown = status.ok() && resp.client_unknown();
-  // A call on the wire when a restore starts can reach the server between the
-  // regions and the KV Indexer configuration a metadata put needs.
-  const bool raced = status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
-                     (replay_needed_.load() || registration_epoch_.load() != epoch);
-  if (!unknown && !raced) return status;
-  if (!EnsureRegistrations(epoch, unknown))
-    return raced ? grpc::Status(grpc::StatusCode::UNAVAILABLE, "not registered again yet") : status;
-  resp.Clear();
-  return rpc();
+  // The server was killed over this call. Remote data it had asked for can go on
+  // arriving in the caller's memory until the kernel has taken its NIC queues
+  // down, and the caller reuses that memory as soon as it has the answer.
+  if (status.error_code() == grpc::StatusCode::UNAVAILABLE)
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  return status;
 }
 
-bool StandaloneProcessClient::EnsureRegistrations(uint64_t observed_epoch, bool client_unknown) {
-  // Held for the whole restore, so a call that needs one waits here for it.
-  std::lock_guard<std::mutex> replay_lock(replay_mu_);
-  if (registration_epoch_.load() != observed_epoch) return true;
-  if (client_unknown) replay_needed_ = true;
-  if (!replay_needed_) return true;
-  if (std::chrono::steady_clock::now() < next_replay_) return false;
+void StandaloneProcessClient::WatchServer() {
+  using Clock = std::chrono::steady_clock;
+  constexpr auto kTick = std::chrono::milliseconds(200);  // how long Close() may wait for this
+  constexpr auto kRetry = std::chrono::seconds(1);
+  const auto soon = [&] { return std::chrono::system_clock::now() + kTick; };
+  while (!closing_) {
+    // gRPC reads the connection, and so learns of its end, only while something
+    // waits. This is what waits when the engine is idle.
+    if (attached_ && !channel_->WaitForStateChange(GRPC_CHANNEL_READY, soon())) continue;
+    attached_ = false;
+    MORI_UMBP_ERROR(
+        "[StandaloneProcessClient] the server at {} went away or restarted; nothing is stored or "
+        "found until it is back and has this client's memory again",
+        address_);
+    const auto since = Clock::now();
+    auto next_attempt = since;
+    while (!closing_ && !attached_) {
+      if (!channel_->WaitForConnected(soon())) continue;
+      if (Clock::now() < next_attempt) {
+        std::this_thread::sleep_for(kTick);
+        continue;
+      }
+      attached_ = Attach();
+      next_attempt = Clock::now() + kRetry;
+    }
+    if (attached_) {
+      MORI_UMBP_WARN(
+          "[StandaloneProcessClient] attached to the server at {} again after {} ms", address_,
+          std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - since).count());
+    }
+  }
+}
 
+bool StandaloneProcessClient::Attach() {
+  // Keeps RegisterMemory, DeregisterMemory and Close out; calls go on, and miss.
+  std::shared_lock lk(op_mutex_);
+  const bool ranged = supports_ranged_io_;
   std::vector<RegisteredRegion> regions;
+  std::optional<::umbp::StandaloneKvIndexerConfig> kv_indexer;
   {
     std::lock_guard<std::mutex> lock(registration_mu_);
     regions = regions_;
+    kv_indexer = kv_indexer_request_;
   }
-  MORI_UMBP_WARN("[StandaloneProcessClient] registering {} region(s) again with the server at {}",
-                 regions.size(), address_);
-  bool ok = true;
-  for (const auto& region : regions) {
-    const auto loc = region.device_id >= 0 ? mori::io::MemoryLocationType::GPU
-                                           : mori::io::MemoryLocationType::CPU;
-    try {
-      ok = memory_exporter_->Register(*this, region.base, region.size, loc, region.device_id) && ok;
-    } catch (const std::exception& e) {
-      MORI_UMBP_WARN("[StandaloneProcessClient] registering 0x{:x} again failed: {}", region.base,
-                     e.what());
-      ok = false;
+  try {
+    if (!Ping()) return false;
+    for (const auto& region : regions) {
+      if (closing_) return false;
+      if (ForgetIfFreed(region)) continue;
+      const auto loc = region.device_id >= 0 ? mori::io::MemoryLocationType::GPU
+                                             : mori::io::MemoryLocationType::CPU;
+      if (!memory_exporter_->Register(*this, region.base, region.size, loc, region.device_id)) {
+        MORI_UMBP_WARN("[StandaloneProcessClient] registering 0x{:x} again failed", region.base);
+        return false;
+      }
     }
+  } catch (const std::exception& e) {
+    MORI_UMBP_WARN("[StandaloneProcessClient] registering again failed: {}", e.what());
+    return false;
   }
-  if (ok && kv_indexer_request_) {
+  if (kv_indexer) {
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
     ::umbp::BoolResponse resp;
-    ok = stub_->ConfigureKvIndexer(&ctx, *kv_indexer_request_, &resp).ok() && resp.ok();
+    if (!stub_->ConfigureKvIndexer(&ctx, *kv_indexer, &resp).ok() || !resp.ok()) {
+      MORI_UMBP_WARN("[StandaloneProcessClient] configuring the KV Indexer again failed");
+      return false;
+    }
   }
-  if (!ok) {
-    MORI_UMBP_WARN("[StandaloneProcessClient] registering again failed; retrying in a second");
-    // Measured from the failure: the attempt itself can outlast the interval.
-    next_replay_ = std::chrono::steady_clock::now() + kReplayRetryInterval;
-    return false;
+  {
+    std::lock_guard<std::mutex> lock(key_handle_mu_);
+    key_handles_.clear();  // the old server's
   }
-  registration_epoch_.fetch_add(1);
-  replay_needed_ = false;
-  MORI_UMBP_INFO("[StandaloneProcessClient] registered client_id={} again with the server at {}",
-                 ClientId(), address_);
+  if (ranged && !supports_ranged_io_) {
+    MORI_UMBP_ERROR(
+        "[StandaloneProcessClient] the restarted server at {} has no ranged I/O, which the one "
+        "before had: ranged reads and writes will fail",
+        address_);
+  }
+  return true;
+}
+
+bool StandaloneProcessClient::ForgetIfFreed(const RegisteredRegion& region) {
+  if (memory_exporter_->StillThere(region)) return false;
+  MORI_UMBP_ERROR(
+      "[StandaloneProcessClient] the buffer at 0x{:x} ({} bytes) was freed while registered; it is "
+      "not registered again",
+      region.base, region.size);
+  {
+    std::lock_guard<std::mutex> lock(registration_mu_);
+    regions_.erase(std::remove_if(regions_.begin(), regions_.end(),
+                                  [&](const RegisteredRegion& r) { return r.base == region.base; }),
+                   regions_.end());
+  }
+  if (region.kind == RegionKind::kHostShm) HostMemAllocator::ReleaseShmAllocation(region.base);
   return true;
 }
 
@@ -501,7 +557,7 @@ bool StandaloneProcessClient::Put(const std::string& key, uintptr_t src, size_t 
     const auto result = BatchPutImpl({key}, {src}, {size}, classes);
     return call.Result(!result.empty() && result.front());
   }
-  if (closing_ || !classes.Fits(1)) return false;
+  if (Unavailable() || !classes.Fits(1)) return false;
   std::shared_lock lk(op_mutex_);
   if (closed_) return false;
   uint64_t offset = 0;
@@ -515,13 +571,13 @@ bool StandaloneProcessClient::Put(const std::string& key, uintptr_t src, size_t 
   req.set_region_base(region_base);
   if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   ::umbp::BoolResponse resp;
-  grpc::Status status = CallRegistered(&Stub::Put, req, resp);
+  grpc::Status status = CallAttached(&Stub::Put, req, resp);
   return call.Result(status.ok() && resp.ok());
 }
 
 bool StandaloneProcessClient::Get(const std::string& key, uintptr_t dst, size_t size) {
   SimCall call(sim_trace_.get(), "get", 1, size);
-  if (closing_) return false;
+  if (Unavailable()) return false;
   std::shared_lock lk(op_mutex_);
   if (closed_) return false;
   uint64_t offset = 0;
@@ -534,13 +590,13 @@ bool StandaloneProcessClient::Get(const std::string& key, uintptr_t dst, size_t 
   req.set_size(size);
   req.set_region_base(region_base);
   ::umbp::BoolResponse resp;
-  grpc::Status status = CallRegistered(&Stub::Get, req, resp);
+  grpc::Status status = CallAttached(&Stub::Get, req, resp);
   return call.Result(status.ok() && resp.ok());
 }
 
 bool StandaloneProcessClient::Exists(const std::string& key) const {
   SimCall call(sim_trace_.get(), "exists", 1, 0);
-  if (closing_) return false;
+  if (Unavailable()) return false;
   std::shared_lock lk(op_mutex_);
   if (closed_) return false;
   grpc::ClientContext ctx;
@@ -571,7 +627,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutImpl(const std::vector<std::s
                                                         const std::vector<uintptr_t>& srcs,
                                                         const std::vector<size_t>& sizes,
                                                         const KeyClasses& classes) {
-  if (closing_) return std::vector<bool>(keys.size(), false);
+  if (Unavailable()) return std::vector<bool>(keys.size(), false);
   ::umbp::BatchDataRequest req;
   if (kv_metadata_provider_)
     for (const auto& block : kv_metadata_provider_(keys)) EncodeKvBlock(block, req.add_kv_blocks());
@@ -595,7 +651,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutImpl(const std::vector<std::s
   }
   if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   ::umbp::BatchBoolResponse resp;
-  grpc::Status status = CallRegistered(&Stub::BatchPut, req, resp);
+  grpc::Status status = CallAttached(&Stub::BatchPut, req, resp);
   CheckKvMetadataStatus(status);
   if (!status.ok() || resp.ok_size() != static_cast<int>(keys.size())) {
     return std::vector<bool>(keys.size(), false);
@@ -616,7 +672,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<s
                                                              const std::vector<int>& depths,
                                                              const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put_with_depth", keys.size(), sizes);
-  if (closing_) return std::vector<bool>(keys.size(), false);
+  if (Unavailable()) return std::vector<bool>(keys.size(), false);
   ::umbp::BatchDataWithDepthRequest req;
   if (kv_metadata_provider_)
     for (const auto& block : kv_metadata_provider_(keys)) EncodeKvBlock(block, req.add_kv_blocks());
@@ -641,7 +697,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<s
   }
   if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   ::umbp::BatchBoolResponse resp;
-  grpc::Status status = CallRegistered(&Stub::BatchPutWithDepth, req, resp);
+  grpc::Status status = CallAttached(&Stub::BatchPutWithDepth, req, resp);
   CheckKvMetadataStatus(status);
   if (!status.ok() || resp.ok_size() != static_cast<int>(keys.size())) {
     return std::vector<bool>(keys.size(), false);
@@ -653,7 +709,7 @@ std::vector<bool> StandaloneProcessClient::BatchGet(const std::vector<std::strin
                                                     const std::vector<uintptr_t>& dsts,
                                                     const std::vector<size_t>& sizes) {
   SimCall call(sim_trace_.get(), "batch_get", keys.size(), sizes);
-  if (closing_) return std::vector<bool>(keys.size(), false);
+  if (Unavailable()) return std::vector<bool>(keys.size(), false);
   std::shared_lock lk(op_mutex_);
   if (closed_ || keys.size() != dsts.size() || keys.size() != sizes.size()) {
     return std::vector<bool>(keys.size(), false);
@@ -672,7 +728,7 @@ std::vector<bool> StandaloneProcessClient::BatchGet(const std::vector<std::strin
     req.add_sizes(sizes[i]);
   }
   ::umbp::BatchBoolResponse resp;
-  grpc::Status status = CallRegistered(&Stub::BatchGet, req, resp);
+  grpc::Status status = CallAttached(&Stub::BatchGet, req, resp);
   if (!status.ok() || resp.ok_size() != static_cast<int>(keys.size())) {
     return std::vector<bool>(keys.size(), false);
   }
@@ -747,7 +803,7 @@ std::vector<bool> StandaloneProcessClient::BatchGetRanges(
     const std::vector<std::vector<size_t>>& src_offsets) {
   SimCall call(sim_trace_.get(), "batch_get_ranges", keys.size(), sizes);
   std::vector<bool> failed(keys.size(), false);
-  if (closing_) return failed;
+  if (Unavailable()) return failed;
   std::shared_lock lk(op_mutex_);
   if (closed_ || !RangeBatchShapeValid(keys.size(), dsts, sizes, src_offsets)) return failed;
 
@@ -789,7 +845,7 @@ std::vector<bool> StandaloneProcessClient::BatchGetRanges(
     }
 
     ::umbp::BatchBoolResponse resp;
-    const grpc::Status status = CallRegistered(&Stub::BatchGetRanges, req, resp);
+    const grpc::Status status = CallAttached(&Stub::BatchGetRanges, req, resp);
     if (!status.ok()) return failed;
     if (resp.key_handle_unknown()) {
       ForgetKeyHandle(handle);
@@ -816,7 +872,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutRanges(
     const std::vector<std::vector<size_t>>& dst_offsets, const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put_ranges", keys.size(), sizes);
   std::vector<bool> failed(keys.size(), false);
-  if (closing_) return failed;
+  if (Unavailable()) return failed;
   ::umbp::BatchRangeDataRequest req;
   if (kv_metadata_provider_)
     for (const auto& block : kv_metadata_provider_(keys)) EncodeKvBlock(block, req.add_kv_blocks());
@@ -849,7 +905,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutRanges(
   }
 
   ::umbp::BatchBoolResponse resp;
-  const grpc::Status status = CallRegistered(&Stub::BatchPutRanges, req, resp);
+  const grpc::Status status = CallAttached(&Stub::BatchPutRanges, req, resp);
   CheckKvMetadataStatus(status);
   if (!status.ok() || resp.ok_size() != static_cast<int>(keys.size())) return failed;
   return call.Result(std::vector<bool>(resp.ok().begin(), resp.ok().end()));
@@ -857,7 +913,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutRanges(
 
 std::vector<bool> StandaloneProcessClient::BatchExists(const std::vector<std::string>& keys) const {
   SimCall call(sim_trace_.get(), "batch_exists", keys.size(), 0);
-  if (closing_) return std::vector<bool>(keys.size(), false);
+  if (Unavailable()) return std::vector<bool>(keys.size(), false);
   std::shared_lock lk(op_mutex_);
   if (closed_) return std::vector<bool>(keys.size(), false);
   grpc::ClientContext ctx;
@@ -875,7 +931,7 @@ std::vector<bool> StandaloneProcessClient::BatchExists(const std::vector<std::st
 
 size_t StandaloneProcessClient::BatchExistsConsecutive(const std::vector<std::string>& keys) const {
   SimCall call(sim_trace_.get(), "batch_exists_consecutive", keys.size(), 0);
-  if (closing_) return 0;
+  if (Unavailable()) return 0;
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
   grpc::ClientContext ctx;
@@ -906,12 +962,12 @@ void StandaloneProcessClient::ConfigureKvIndexer(const KvIndexerConfig& config) 
   if (!response.supports_kv_metadata())
     throw std::runtime_error("standalone owner requires an upgrade for batched KV metadata");
   kv_metadata_provider_ = config.metadata_provider;
-  std::lock_guard<std::mutex> replay_lock(replay_mu_);
+  std::lock_guard<std::mutex> registration_lock(registration_mu_);
   kv_indexer_request_ = request;
 }
 
 size_t StandaloneProcessClient::BatchPrefetch(const std::vector<std::string>& keys) {
-  if (closing_) return 0;
+  if (Unavailable()) return 0;
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
   grpc::ClientContext ctx;
@@ -923,7 +979,7 @@ size_t StandaloneProcessClient::BatchPrefetch(const std::vector<std::string>& ke
 }
 
 size_t StandaloneProcessClient::BatchTouch(const std::vector<std::string>& keys) {
-  if (closing_ || keys.empty()) return 0;
+  if (Unavailable() || keys.empty()) return 0;
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
   grpc::ClientContext ctx;
@@ -1105,6 +1161,10 @@ bool StandaloneProcessClient::Flush() {
 void StandaloneProcessClient::Close() {
   SimCall call(sim_trace_.get(), "close", 0, 0, -1);
   closing_ = true;
+  {
+    std::lock_guard<std::mutex> lock(watcher_mu_);
+    if (watcher_.joinable()) watcher_.join();
+  }
   std::unique_lock lk(op_mutex_);
   if (closed_) return;
   try {
@@ -1352,7 +1412,9 @@ void StandaloneProcessClient::DeregisterMemoryLocked() {
   ::umbp::Empty resp;
   if (!stub_) throw std::runtime_error("standalone DeregisterMemory RPC has no active stub");
   const grpc::Status status = stub_->DeregisterMemory(&ctx, req, &resp);
-  if (!status.ok()) {
+  // A server that is gone holds nothing, and its successor is not to be given
+  // these regions.
+  if (!status.ok() && status.error_code() != grpc::StatusCode::UNAVAILABLE) {
     throw std::runtime_error("standalone DeregisterMemory RPC failed: " + status.error_message());
   }
 
@@ -1377,48 +1439,61 @@ void StandaloneProcessClient::DeregisterMemory(uintptr_t /*ptr*/) {
 
 bool StandaloneProcessClient::ReportExternalKvBlocks(const std::vector<std::string>& hashes,
                                                      TierType tier) {
-  grpc::ClientContext ctx;
+  if (Unavailable()) return false;
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return false;
   ::umbp::StandaloneExternalKvMutationRequest req;
   for (const auto& hash : hashes) req.add_hashes(hash);
   req.set_tier(TierToProto(tier));
   req.set_client_id(ClientId());
   ::umbp::BoolResponse resp;
-  grpc::Status status = stub_->ReportExternalKvBlocks(&ctx, req, &resp);
+  const grpc::Status status = CallAttached(&Stub::ReportExternalKvBlocks, req, resp);
   return status.ok() && resp.ok();
 }
 
 bool StandaloneProcessClient::RevokeExternalKvBlocks(const std::vector<std::string>& hashes,
                                                      TierType tier) {
-  grpc::ClientContext ctx;
+  if (Unavailable()) return false;
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return false;
   ::umbp::StandaloneExternalKvMutationRequest req;
   for (const auto& hash : hashes) req.add_hashes(hash);
   req.set_tier(TierToProto(tier));
   req.set_client_id(ClientId());
   ::umbp::BoolResponse resp;
-  grpc::Status status = stub_->RevokeExternalKvBlocks(&ctx, req, &resp);
+  const grpc::Status status = CallAttached(&Stub::RevokeExternalKvBlocks, req, resp);
   return status.ok() && resp.ok();
 }
 
 bool StandaloneProcessClient::RevokeAllExternalKvBlocksAtTier(TierType tier) {
-  grpc::ClientContext ctx;
+  if (Unavailable()) return false;
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return false;
   ::umbp::StandaloneExternalKvTierRequest req;
   req.set_tier(TierToProto(tier));
   req.set_client_id(ClientId());
   ::umbp::BoolResponse resp;
-  grpc::Status status = stub_->RevokeAllExternalKvBlocksAtTier(&ctx, req, &resp);
+  const grpc::Status status = CallAttached(&Stub::RevokeAllExternalKvBlocksAtTier, req, resp);
   return status.ok() && resp.ok();
 }
 
 std::vector<IUMBPClient::ExternalKvMatch> StandaloneProcessClient::MatchExternalKv(
     const std::vector<std::string>& hashes, bool count_as_hit) {
+  if (closing_) return {};
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return {};
   grpc::ClientContext ctx;
+  SetLookupDeadline(&ctx, standalone_config_.lookup_timeout_ms);
   ::umbp::StandaloneMatchExternalKvRequest req;
   for (const auto& hash : hashes) req.add_hashes(hash);
   req.set_count_as_hit(count_as_hit);
   req.set_client_id(ClientId());
   ::umbp::StandaloneMatchExternalKvResponse resp;
   grpc::Status status = stub_->MatchExternalKv(&ctx, req, &resp);
-  if (!status.ok()) return {};
+  if (!status.ok()) {
+    WarnLookupFailure("MatchExternalKv", status, standalone_config_.lookup_timeout_ms);
+    return {};
+  }
 
   std::vector<IUMBPClient::ExternalKvMatch> out;
   out.reserve(resp.matches_size());
@@ -1437,13 +1512,20 @@ std::vector<IUMBPClient::ExternalKvMatch> StandaloneProcessClient::MatchExternal
 
 std::vector<IUMBPClient::ExternalKvHitCountEntry> StandaloneProcessClient::GetExternalKvHitCounts(
     const std::vector<std::string>& hashes) {
+  if (closing_) return {};
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return {};
   grpc::ClientContext ctx;
+  SetLookupDeadline(&ctx, standalone_config_.lookup_timeout_ms);
   ::umbp::StandaloneExternalKvHitCountsRequest req;
   for (const auto& hash : hashes) req.add_hashes(hash);
   req.set_client_id(ClientId());
   ::umbp::StandaloneExternalKvHitCountsResponse resp;
   grpc::Status status = stub_->GetExternalKvHitCounts(&ctx, req, &resp);
-  if (!status.ok()) return {};
+  if (!status.ok()) {
+    WarnLookupFailure("GetExternalKvHitCounts", status, standalone_config_.lookup_timeout_ms);
+    return {};
+  }
   std::vector<IUMBPClient::ExternalKvHitCountEntry> out;
   out.reserve(resp.entries_size());
   for (const auto& e : resp.entries()) {
