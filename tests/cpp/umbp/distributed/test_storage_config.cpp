@@ -44,6 +44,20 @@ UMBPConfig StandaloneConfig() {
   return config;
 }
 
+TEST(StorageConfig, HipHostMallocExcludesHugepagesAndNumaNodes) {
+  UMBPConfig config;
+  config.ssd.enabled = false;
+  config.dram.use_hip_host_malloc = true;
+  std::string error;
+  EXPECT_TRUE(config.ValidateStorageConfig(&error)) << error;
+  config.dram.use_hugepages = true;
+  EXPECT_FALSE(config.ValidateStorageConfig(&error));
+  EXPECT_NE(error.find("use_hip_host_malloc"), std::string::npos);
+  config.dram.use_hugepages = false;
+  config.dram.numa_nodes = {0};
+  EXPECT_FALSE(config.ValidateStorageConfig(&error));
+}
+
 TEST(StandaloneConfig, ExistingAttachmentNeedsNoServerPolicy) {
   auto config = StandaloneConfig();
   std::string error;

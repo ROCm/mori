@@ -158,6 +158,7 @@ struct DramOwnershipConfig {
   std::vector<uint64_t> buffer_sizes;
   bool use_hugepages = false;
   uint64_t hugepage_size = 2ULL * 1024 * 1024;
+  bool use_hip_host_malloc = false;  // see UMBPDramConfig
   std::vector<int> numa_nodes;
   bool prefault = true;
   bool numa_strict = false;

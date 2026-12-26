@@ -64,6 +64,7 @@ inline void ExportServerEnv(const UMBPConfig& config, const std::string& address
   SetEnv("UMBP_DRAM_CAPACITY", config.dram.capacity_bytes);
   SetEnv("UMBP_DRAM_USE_HUGEPAGES", config.dram.use_hugepages);
   SetEnv("UMBP_DRAM_HUGEPAGE_SIZE", config.dram.hugepage_size);
+  SetEnv("UMBP_DRAM_USE_HIP_HOST_MALLOC", config.dram.use_hip_host_malloc);
   SetEnv("UMBP_DRAM_MAX_MR_BYTES", config.dram.max_mr_bytes);
   SetEnv("UMBP_DRAM_NUMA_NODE", FormatNumaNodes(config.dram.numa_nodes));
   SetEnv("UMBP_DRAM_NUMA_STRICT", config.dram.numa_strict);
