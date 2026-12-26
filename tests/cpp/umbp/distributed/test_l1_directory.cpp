@@ -336,6 +336,9 @@ TEST_F(L1DirectoryTest, AStoreIsNotNamedABlockNobodyWillWriteAgain) {
   ASSERT_EQ(c.Ask({"left"}), (std::vector<bool>{false}));
   b.Drop({"gone"});
   stored[standalone::L1StoreKey(kSpace, "moved")] = {"b"};
+  EXPECT_EQ(Named("a"), Keys{});
+  // Nobody is told that one of them goes.
+  for (Server* server : {&b, &c, &lazy, &late}) EXPECT_TRUE(server->Call().runs.empty());
   EXPECT_EQ(NamedOnceHeard("a", {&b, &c, &lazy, &late}), Keys{});
   EXPECT_EQ(directory.GetStats().duplicates, 0u);
   // Done, and answered: its copy counts from then on.
@@ -395,7 +398,10 @@ TEST_F(L1DirectoryTest, ABlockTheStoreKeptIsNamedAgainAndOneWrittenAgainIsNot) {
   Store("a", {"again"});
   EXPECT_EQ(NamedOnceHeard("a", {&b}), Keys{});
   ms += 1000;
-  EXPECT_EQ(NamedOnceHeard("a", {&b}), Keys{"kept"});
+  EXPECT_EQ(Named("a"), Keys{});
+  EXPECT_EQ(Of(b.Call(), Kind::kStoreDropping), Keys{"kept"});
+  b.Call();
+  EXPECT_EQ(Named("a"), Keys{"kept"});
   // Used again: one more time.
   Lose({"kept"});
   b.Hold({"again"});

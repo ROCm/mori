@@ -151,11 +151,13 @@ granted, and only to the server that asked.
 - **Ask.** The writer ahead already walks the coldest last copies of each
   pool (`UMBP_L1_DRAM_AHEAD`). With the master on, a last copy it has not
   asked about is not written: the key is queued as an ask, and the slot is
-  passed over until the answer is in. Only a server that could be left a
-  key and can do without writing it asks: one that reads from some peer, and
-  that writes at eviction (while a slot is passed over, an eviction is its
-  only write). Any other writes ahead as without the master, and still tells
-  the master what it holds.
+  passed over until the answer is in. Only a server that can do without
+  writing asks: one that writes at eviction (while a slot is passed over, an
+  eviction is its only write). Any other writes ahead as without the master,
+  and still tells the master what it holds. A question also says that the
+  copy is among the next to go, which the master has to know (4.7): so a
+  server that reads from no peer, and is never left a key, asks as well, and
+  so does any about a copy it need not write because the store has the block.
 - **Grant.** The master leaves the key to the asker if another server holds
   it that (a) the asker reads from, (b) was not left the key itself, (c) has
   heard everything it was told about the key (that it took it back, that the
@@ -249,7 +251,7 @@ and whatever the master has for this server:
 | Direction | Content |
 |---|---|
 | request | runs of `HOLD` (a key gained its first holder on this server, or its copy was used again after the server had asked about it), `DROP` (it lost its last), `ASK`; its L1 address and its peers (read by the master when the session starts), whether it takes keys (a change ends the session); `complete` once everything it held has been said; `unnamed` while it holds blocks of a group it cannot name (4.6) |
-| reply | `granted` (one per asked key), runs of `TAKEN_BACK` and `STORE_DROPPED`, `more`, `restart` |
+| reply | `granted` (one per asked key), runs of `TAKEN_BACK`, `STORE_DROPPING` (4.7) and `STORE_DROPPED`, `more`, `restart` |
 
 - **Order.** Events are queued under the pool manager's lock as they happen
   and applied by the master in that order. The server numbers its
@@ -367,12 +369,13 @@ matched by the address they are listed under in `UMBP_L1_PEERS`.
 |---|---|
 | `Holders` (one per key) | `duty`: not asked, asking, mine, dropped here, told of that drop, left; the session it was set in, so that a new session invalidates every entry at once; the number of the question, while asking (the time of the drop or of the notice, in the two states after a drop here) |
 | `Apply` / `FetchLocal` / `UnindexLocked` | a key's first holder queues `HOLD`, its last `DROP` |
-| `WriteAhead` | asks instead of writing a last copy not yet asked about; passes over asking and left ones, and one dropped here until the master has told of the drop (10 s at most) and 200 ms more; writes the rest |
+| `WriteAhead` | asks instead of writing a last copy not yet asked about, and about a stored one it has nothing to write for; passes over asking and left ones, and one dropped here or about to be dropped until the master has told of the drop (10 s at most) and 200 ms more; writes the rest |
 | `Apply` (an engine takes a cached copy) | a key asked about before becomes this server's again and is said to the master once more |
 | `TakeFreeLocked` | a left last copy goes without a write, if the master was heard from within 2 s |
 | `ReleaseToStore` | asks `MasterApi::Duplicates` first (4.7), without the lock; the walk of this server's own pools follows for what that leaves wanting |
 | `StoreWillDrop`, `StoreDropped`, `RemoveWorker` | the key is this server's until the master has told of the drop: a grant is taken back locally, nothing is asked |
 | `STORE_DROPPED` from the master | clears the mark; a key dropped here, or one this server was told to write, is asked about again 200 ms later |
+| `STORE_DROPPING` from the master | clears the mark; the key is this server's and is not offered until `STORE_DROPPED` follows |
 | `Clear`, `StoreCleared`, a pool quarantined, without the store or not FABRIC | new session |
 | `FetchPeers` | with several peers and the switch, asks `MasterApi::Locate` first |
 | `Holds` (#1211, until removed) | answers "nothing held" with the master on |
@@ -406,19 +409,26 @@ A block whose holders have all asked about it is not named: its copy goes
 soon, and was written for that.
 
 - **How it knows.** When a server says it holds a key, or has used it again,
-  the directory looks up which nodes store the block
+  the directory looks up which nodes store the block in memory
   (`L1Directory::Options::stored_on`, the index's `LookupBlock`); when a node
   reports blocks its store has gained (`SetBlocksStoredObserver`), it looks
   up whether a pool holds them. A block with both is noted for the node, once
   it has been there for 5 s (`duplicate_after`: a store does not evict what
   was looked up or read a moment ago). The most recently noted is named
   first. At most 262,144 notes per node; a note is only a reason to look: the
-  block is checked again when it is named.
-- **Told first.** Naming a block queues `STORE_DROPPED` for every server that
-  holds it, before the store drops it. A holder that lets its copy go in
-  the moment between would otherwise still believe the block stored, and
-  write nothing. The store's own report follows with the node's heartbeat
-  and says the same again.
+  block is checked again when it is named. What no event could note (the
+  node's server had no session yet, or a holder had not finished its
+  account: after a restart of the master, say) is found by going through the
+  entries, a few milliseconds of it per call, when the notes run out and at
+  most every 30 s.
+- **Told first, then named.** The master first queues `STORE_DROPPING` for
+  every server that holds the block, and names it only when all of them have
+  called again after that. By then none counts it as stored, so none lets its
+  copy go unwritten. The call waits for them, 100 ms at most (they call
+  within 5 to 50 ms); what is not heard by then is named by the next call.
+  Until the drop has been reported and `STORE_DROPPED` follows, the block is
+  not offered either: the index still has it, and would answer a write
+  "already there" without a copy.
 - **Named and kept.** A store that keeps a named block after all (a reader
   has it) is named it again 5 s later. A block that was dropped and written
   again while a pool still uses it was written by a server that does not ask;
@@ -426,7 +436,8 @@ soon, and was written for that.
   would undo each other for ever.
 - **When the master does not answer.** 200 ms deadline, then left alone for a
   second (30 s if it does not know the call): the store is named what its own
-  server's pools hold, as today.
+  server's pools hold, as today. The master looks for blocks to name for
+  50 ms at most.
 
 So room is made when it is needed and only by as much, whichever server's
 pool and whichever node's store it is. `UMBP_L1_DRAM_LOAD_REMOVE`, which
@@ -495,7 +506,7 @@ fields 54 to 57.
 | B skips a queued save (#1258 `drop_queued`) | As the line above (`dropped_queued_slots`). |
 | A's own load and remove (#1192) frees the store copy B relied on | A takes the key back at once. The node that held the copy reports the `REMOVE`; the master tells both `STORE_DROPPED`; B's mark is cleared; A asks again 200 ms later. It is left the key if B has called since, and writes the block itself if not. |
 | A's own node's store evicts a copy B relied on | The same, also while A has no session with the master: its next session does not ask about the key before the master's notice. |
-| A store is named a block B holds, and B's copy goes before B has heard | B wrote nothing, believing the block stored: it is gone. The time for that is B's next call (5 to 50 ms), for a copy that was in use a moment before. |
+| B's copy goes between the naming of its block to a store and the report of the drop | B writes it, knowing that the store is dropping it. If the index still has the block the write is answered "already there" and the block is gone: tens of milliseconds, for a copy that was in use a moment before. |
 | A store is named a block B holds, and B crashes | The block goes with B's HBM: the same price as for a key left to B. |
 | The store evicts a copy on a third node | The master tells every server that holds the key, after that node's heartbeat (4.4). Until then both marks stand: see 10. |
 | `Clear` moves a group to another generation | Another key space, so other entries: nothing is shared with a server in another generation, by construction. The clearing server starts a new session. |
@@ -546,10 +557,11 @@ blocks of its node's store the master has named, every 8,192.
   silent, repeated and missed calls, store drops, the size of a reply,
   locate and the servers it does not answer for. What a store is named: blocks
   of its own node that any server holds, the most recently taken first, after
-  5 s, once; not a block whose holders have all asked about it, left it, gone
-  or do not take keys; one written while another server uses it; one used
+  5 s, once, when every holder has heard and not before, a holder that is gone
+  not waited for; not a block whose holders have all asked about it, left it,
+  gone or do not take keys; one written while another server uses it; one used
   again; one the store kept, again; one written again after its drop, not;
-  its holders told at once and counted for nobody until they have heard.
+  one that was there before the node's server had a session.
 - `test_l1_master`: several pool managers, one store and a directory in one
   process, the test handing the batches over: a key another server holds is
   neither written ahead nor at eviction and is written once by the other; a
@@ -563,7 +575,9 @@ blocks of its node's store the master has named, every 8,192.
   the other server has already written, offered here too; a copy used again,
   asked about again; a store named what another server's pool holds, that
   block written again once it cools, also when the store's own report is
-  late; without the master's answer, what this server's pools hold; a new
+  late, and not offered before that report; a copy loaded from the store, not
+  named once it has cooled; without the master's answer, what this server's
+  pools hold; a new
   session; drops before and during it; a drop on another node; locate, a
   miss, a stale answer and a peer without a session.
 - `test_l1_master_rpc`: over gRPC against a `MasterServer`: the same rule,
@@ -595,11 +609,11 @@ blocks of its node's store the master has named, every 8,192.
   (about 10 to 100 ms; 5 s for a server that died), so the loss is what A
   evicted in that time plus what it had evicted before. `lost_slots` on B
   counts what B knew it lost; nothing counts a crash.
-- **A block named to a store is safe once its holders have heard.** From the
-  moment the master names it until the holder's next call (5 to 50 ms) the
-  holder still believes it stored. A copy that is evicted in that time goes
-  unwritten and the block is gone. Named are only copies in use a moment
-  before, so the pool would have to turn over completely in that time.
+- **A block named to a store can still be lost in one way:** every pool that
+  uses it lets its copy go before the drop has been reported to the master.
+  The write at that eviction is answered from the index, which still has the
+  block. Tens of milliseconds under load, for a copy that was in use when the
+  block was named.
 - **A drop on a third node arrives with that node's heartbeat**: tens of
   milliseconds under load, up to 5 s on an idle store. Until then a server
   that stored the block still believes its mark, and a server the key was

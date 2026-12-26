@@ -323,7 +323,8 @@ struct LocalEvictionHooks {
   /// The hottest first; fewer than asked for, or none, is fine -- the store's
   /// own order covers the rest.  Empty function: the store's own order only.
   /// Asked on the store's eviction thread, each time the last answer runs out:
-  /// it must answer from memory, in bounded time.
+  /// it must answer in bounded time, a fraction of a second at most (the L1
+  /// pools may ask the master what other servers hold).
   std::function<std::vector<EvictionOffer>(uint64_t bytes)> candidates;
   /// The store is about to drop `keys` from this node (they may still be
   /// readable until `dropped` comes).
