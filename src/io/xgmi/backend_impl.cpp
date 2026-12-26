@@ -169,16 +169,19 @@ struct TransferCompletion {
   }
 
   // For the monitor: counts the transfer out if the GPU has finished it. Leaves the status
-  // alone, which the application may have dropped.
-  void PollAdmission() {
+  // alone, which the application may have dropped. False when nothing will ever count it out:
+  // it completed with an error that leaves open whether the GPU finished it.
+  bool PollAdmission() {
     // Taken by FinalizeBlocking for as long as it waits; that counts the transfer out.
     std::unique_lock<std::mutex> lock(eventMu, std::try_to_lock);
-    if (!lock.owns_lock() || completed.load(std::memory_order_acquire)) return;
+    if (!lock.owns_lock()) return true;
+    if (completed.load(std::memory_order_acquire)) return admission->IsFinished();
     if (hipEventQuery(event) == hipSuccess) {
       admission->Finished();
     } else {
       (void)hipGetLastError();
     }
+    return true;
   }
 };
 
@@ -204,7 +207,8 @@ class AdmissionGuard {
 
   // From here on `stream` may hold work of the transfer.
   void Submitting(hipStream_t stream) { stream_ = stream; }
-  std::shared_ptr<XgmiAdmission> Release() { return std::move(admission_); }
+  const std::shared_ptr<XgmiAdmission>& Get() const { return admission_; }
+  void Release() { admission_.reset(); }
 
  private:
   std::shared_ptr<XgmiAdmission> admission_;
@@ -220,9 +224,11 @@ void ArmTransferCompletion(TransferStatus* status, hipEvent_t event, int eventDe
   completion->eventDevice = eventDevice;
   completion->eventPool = eventPool;
   completion->cleanup = std::move(cleanup);
-  completion->admission = guard->Release();
+  completion->admission = guard->Get();
   if (completion->admission) {
-    backend->InFlight().Add(completion->admission, [completion]() { completion->PollAdmission(); });
+    backend->InFlight().Add(completion->admission,
+                            [completion]() { return completion->PollAdmission(); });
+    guard->Release();  // only now: if that throws, the guard still has to see it through
   }
   status->SetWaitCallback([completion]() { completion->FinalizeBlocking(); });
   status->SetProgressCallback([completion]() { completion->FinalizeNonBlocking(); });
@@ -271,7 +277,10 @@ constexpr const char* kFencedText =
 std::shared_ptr<XgmiAdmission> XgmiAdmission::Enter(const std::shared_ptr<XgmiPeerState>& peer) {
   // Allocated first: a transfer counted in without one would never be counted out.
   std::shared_ptr<XgmiAdmission> admission(new XgmiAdmission(peer));
-  return peer->Enter() ? admission : nullptr;
+  if (!peer->ownGate.Enter()) return nullptr;
+  if (!admission->peerGate_ || admission->peerGate_->Enter()) return admission;
+  peer->ownGate.Leave();
+  return nullptr;
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -288,7 +297,7 @@ XgmiInFlightMonitor::~XgmiInFlightMonitor() {
 }
 
 void XgmiInFlightMonitor::Add(std::shared_ptr<XgmiAdmission> admission,
-                              std::function<void()> poll) {
+                              std::function<bool()> poll) {
   bool wake;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -306,8 +315,9 @@ void XgmiInFlightMonitor::Poll(const XgmiPeerState* peer) {
 
 void XgmiInFlightMonitor::PollLocked(const std::function<bool(const Entry&)>& which) {
   for (auto it = entries_.begin(); it != entries_.end();) {
-    if (!it->admission->IsFinished() && which(*it)) it->poll();
-    it = it->admission->IsFinished() ? entries_.erase(it) : std::next(it);
+    const bool drop =
+        it->admission->IsFinished() || (which(*it) && (!it->poll() || it->admission->IsFinished()));
+    it = drop ? entries_.erase(it) : std::next(it);
   }
 }
 
@@ -324,7 +334,7 @@ void XgmiInFlightMonitor::Run() {
     const auto now = std::chrono::steady_clock::now();
     const bool sweep = now - lastSweep >= kSweep;
     if (sweep) lastSweep = now;
-    PollLocked([&](const Entry& e) { return sweep || e.admission->Peer()->Fenced(); });
+    PollLocked([&](const Entry& e) { return sweep || e.admission->Fenced(); });
   }
 }
 
@@ -656,8 +666,11 @@ bool XgmiBackendSession::Alive() const {
 /* ---------------------------------------------------------------------------------------------- */
 
 XgmiBackend::XgmiBackend(EngineKey k, const IOEngineConfig& engConfig,
-                         const XgmiBackendConfig& beConfig)
-    : myEngKey(k), config(beConfig), myPid(static_cast<int>(getpid())) {
+                         const XgmiBackendConfig& beConfig, std::shared_ptr<XgmiFenceRecord> record)
+    : myEngKey(k),
+      config(beConfig),
+      record_(record ? std::move(record) : std::make_shared<XgmiFenceRecord>()),
+      myPid(static_cast<int>(getpid())) {
   char hostname[HOST_NAME_MAX];
   gethostname(hostname, HOST_NAME_MAX);
   myHostname = std::string(hostname);
@@ -670,7 +683,7 @@ XgmiBackend::XgmiBackend(EngineKey k, const IOEngineConfig& engConfig,
   env::Override("MORI_IO_XGMI_FENCE_TIMEOUT_MS", fenceTimeoutMs,
                 mori::env::detail::ParsePositiveInt);
   fenceTimeout_ = std::chrono::milliseconds(fenceTimeoutMs);
-  if (!gateServer_.Running()) {
+  if (!record_->gateServer.Running()) {
     MORI_IO_WARN("XGMI: cannot hand out transfer gates; fencing a peer on this node will fail");
   }
 
@@ -685,14 +698,14 @@ XgmiBackend::XgmiBackend(EngineKey k, const IOEngineConfig& engConfig,
 XgmiBackend::~XgmiBackend() {
   // Tell the peers this engine went through a gate of that it is done with their memory.
   for (auto& [key, state] : peerStates_) {
-    if (!state->peerGate) continue;
-    if (!state->peerGate->Drained()) {
+    std::unique_lock<std::shared_mutex> lock(state->mu);
+    state->deregistered = true;
+    if (!state->ownGate.Drained()) {
       streamPool->SynchronizeAll();
       inFlight_.Poll(state.get());
     }
-    std::unique_lock<std::shared_mutex> lock(state->mu);
-    state->deregistered = true;
-    if (state->peerGate->Drained()) state->peerGate->detached.store(1);
+    if (state->peerGate && state->peerGate->Drained()) state->peerGate->detached.store(1);
+    if (!state->ownGate.Drained()) record_->retiring[key].push_back(state);
   }
   if (!scatterGatherBuffers_.empty()) {
     streamPool->SynchronizeAll();
@@ -1080,34 +1093,40 @@ bool XgmiBackend::IsSameNodeEngine(const EngineKey& engineKey) const {
 
 FenceResult XgmiBackend::FenceRemoteEngine(const EngineKey& remote) {
   if (remote == myEngKey) return FenceResult{};
-  std::shared_ptr<XgmiPeerState> state;
+  const auto deadline = std::chrono::steady_clock::now() + fenceTimeout_;
+  // Of the current registration, and of earlier ones this engine's own transfers still run for.
+  std::vector<std::shared_ptr<XgmiPeerState>> states;
   std::vector<std::optional<xgmi::GateId>> incarnations;
   bool elsewhere = false;
   {
     std::lock_guard<std::mutex> lock(remoteEnginesMu);
-    fencedPeers_.insert(remote);
+    record_->fencedPeers.insert(remote);
     auto stateIt = peerStates_.find(remote);
-    if (stateIt != peerStates_.end()) state = stateIt->second;
-    auto seen = peerIncarnationsSeen_.find(remote);
-    if (seen != peerIncarnationsSeen_.end()) incarnations = seen->second;
-    auto it = peerOnThisNodeSeen_.find(remote);
-    elsewhere = it != peerOnThisNodeSeen_.end() && !it->second;
+    if (stateIt != peerStates_.end()) states.push_back(stateIt->second);
+    auto retiring = record_->retiring.find(remote);
+    if (retiring != record_->retiring.end()) {
+      states.insert(states.end(), retiring->second.begin(), retiring->second.end());
+    }
+    auto seen = record_->peerIncarnationsSeen.find(remote);
+    if (seen != record_->peerIncarnationsSeen.end()) incarnations = seen->second;
+    auto it = record_->peerOnThisNodeSeen.find(remote);
+    elsewhere = it != record_->peerOnThisNodeSeen.end() && !it->second;
     // Both, whatever is returned below; a gate handed out later starts closed. Under the lock,
     // as an unfence opens them.
-    if (state) state->ownGate.closed.store(1);
-    gateServer_.Close(remote);
+    for (auto& state : states) state->ownGate.closed.store(1);
+    record_->gateServer.Close(remote);
   }
 
   // Nothing reaches our memory over XGMI unless we exported some, and a peer known to sit on
   // another node cannot. Any other peer is assumed to be on this node, including one we have
   // no record of: it may have our memory descriptor from elsewhere, and deregistering it does
   // not revoke a mapping it holds.
-  if (!exportedMemory_.load(std::memory_order_acquire) || elsewhere) return FenceResult{};
-  const auto deadline = std::chrono::steady_clock::now() + fenceTimeout_;
+  if (!record_->exportedMemory.load(std::memory_order_acquire) || elsewhere) return FenceResult{};
   auto pause = std::chrono::microseconds(50);
   while (true) {
-    const bool ownDrained = !state || state->ownGate.Drained();
-    const xgmi::GateServer::Verdict verdict = gateServer_.Check(remote, incarnations);
+    const bool ownDrained = std::all_of(states.begin(), states.end(),
+                                        [](const auto& state) { return state->ownGate.Drained(); });
+    const xgmi::GateServer::Verdict verdict = record_->gateServer.Check(remote, incarnations);
     if (ownDrained && verdict.safe) {
       FenceResult result;
       result.supported = true;
@@ -1115,7 +1134,7 @@ FenceResult XgmiBackend::FenceRemoteEngine(const EngineKey& remote) {
       result.endpointsFenced = verdict.gatesClosed;
       return result;
     }
-    if (std::chrono::steady_clock::now() >= deadline) {
+    if (!verdict.canChange || std::chrono::steady_clock::now() >= deadline) {
       FenceResult result =
           UncutPath(remote, "XGMI",
                     verdict.safe ? "this engine's own transfers with its memory are still in flight"
@@ -1131,15 +1150,16 @@ FenceResult XgmiBackend::FenceRemoteEngine(const EngineKey& remote) {
 
 bool XgmiBackend::UnfenceRemoteEngine(const EngineKey& remote) {
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
-  if (fencedPeers_.erase(remote) == 0) return false;
-  gateServer_.Open(remote);
+  if (record_->fencedPeers.erase(remote) == 0) return false;
+  record_->gateServer.Open(remote);
   auto it = peerStates_.find(remote);
   if (it != peerStates_.end()) it->second->ownGate.closed.store(0);
   return true;
 }
 
 DescBlob XgmiBackend::GetEngineDescBlob() const {
-  return gateServer_.Running() ? xgmi::EncodeGateBlob(gateServer_.Id()) : DescBlob{};
+  return record_->gateServer.Running() ? xgmi::EncodeGateBlob(record_->gateServer.Id())
+                                       : DescBlob{};
 }
 
 void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
@@ -1152,13 +1172,13 @@ void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
                                                          : desc.hostname == myHostname;
     // Once seen on this node, always: re-registering the key from another node does not
     // revoke a mapping the earlier incarnation may still hold.
-    bool& onThisNode = peerOnThisNodeSeen_[desc.key];
+    bool& onThisNode = record_->peerOnThisNodeSeen[desc.key];
     onThisNode = onThisNode || sameNode;
     if (sameNode) {
       auto blob = desc.backendDescs.find(BackendType::XGMI);
       const auto id =
           blob == desc.backendDescs.end() ? std::nullopt : xgmi::DecodeGateBlob(blob->second);
-      auto& seen = peerIncarnationsSeen_[desc.key];
+      auto& seen = record_->peerIncarnationsSeen[desc.key];
       if (std::find(seen.begin(), seen.end(), id) == seen.end()) seen.push_back(id);
     }
   }
@@ -1170,18 +1190,30 @@ void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
 
 void XgmiBackend::AttachToPeer(const EngineDesc& desc) {
   auto blob = desc.backendDescs.find(BackendType::XGMI);
-  if (blob == desc.backendDescs.end()) return;
-  const auto id = xgmi::DecodeGateBlob(blob->second);
-  if (!id) return;
+  const auto id =
+      blob == desc.backendDescs.end() ? std::nullopt : xgmi::DecodeGateBlob(blob->second);
 
   std::shared_ptr<XgmiPeerState> state;
+  // Without a gate the peer cannot tell that this engine copies into its memory. That is let
+  // pass only where no gate can be had at all, and never for an engine whose gate this one has
+  // used, as that engine relies on it.
+  bool required = false;
+  // Copies made without a gate under an earlier registration of the key.
+  bool ungatedLeft = false;
   {
     std::lock_guard<std::mutex> lock(remoteEnginesMu);
-    gateLost_.erase(desc.key);
+    SweepRetiring(desc.key);
+    auto retiring = record_->retiring.find(desc.key);
+    if (retiring != record_->retiring.end()) {
+      ungatedLeft = std::any_of(retiring->second.begin(), retiring->second.end(),
+                                [](const auto& old) { return !old->peerGate; });
+    }
+    required = record_->gatedIncarnations.count(desc.incarnation) != 0;
+    if (!id && !required) return;
     auto& slot = peerStates_[desc.key];
     if (!slot) {
       slot = std::make_shared<XgmiPeerState>();
-      if (fencedPeers_.count(desc.key) != 0) slot->ownGate.closed.store(1);
+      if (record_->fencedPeers.count(desc.key) != 0) slot->ownGate.closed.store(1);
     }
     state = slot;
   }
@@ -1189,35 +1221,65 @@ void XgmiBackend::AttachToPeer(const EngineDesc& desc) {
   bool unreachable = false;
   {
     std::unique_lock<std::shared_mutex> lock(state->mu);
-    if (state->peerGate) return;  // registered again without being deregistered
-    // Transfers already under way are not counted on the gate, so it could not vouch for them.
-    if (!state->ownGate.Drained()) {
+    // Registered again without being deregistered.
+    if (state->peerGate && (!id || state->peerGateId == *id)) return;
+    if (!id) {
+      error = "its description names none";
+    } else if (!state->peerGate && (ungatedLeft || !state->ownGate.Drained())) {
+      // Those are not counted on the gate, so it could not vouch for them.
       error = "transfers without one are in flight";
       unreachable = true;
-    } else {
-      state->peerGate = xgmi::AttachGate(*id, gateServer_.Id(), myEngKey, &error, &unreachable);
-    }
-    if (state->peerGate) {
-      gatesUsed_.insert(*id);
+    } else if (auto gate = xgmi::AttachGate(*id, record_->gateServer.Id(), myEngKey, &error,
+                                            &unreachable)) {
+      state->peerGate = std::move(gate);
+      state->peerGateId = *id;
+      std::lock_guard<std::mutex> enginesLock(remoteEnginesMu);
+      record_->gatesUsed.insert(*id);
+      record_->gatedIncarnations.insert(desc.incarnation);
+      gateLost_.erase(desc.key);
+      return;
+    } else if (state->peerGate) {
+      MORI_IO_WARN("XGMI: no new transfer gate from engine {}: {}. Keeping the one it gave before",
+                   desc.key, error);
       return;
     }
   }
-  // Without a gate the peer cannot tell that this engine copies into its memory. That is let pass
-  // only where no gate can be had at all, so that a peer that sees this engine at its gate, now or
-  // under the same key before, may rely on it.
-  if (unreachable && gatesUsed_.count(*id) == 0) {
+  std::lock_guard<std::mutex> lock(remoteEnginesMu);
+  if (unreachable && !required) {
     MORI_IO_WARN(
         "XGMI: engine {} hands out transfer gates, but not within reach: {}. Transfers work, but a "
         "fence of this engine by that one will fail",
         desc.key, error);
+    gateLost_.erase(desc.key);
     return;
   }
   MORI_IO_WARN(
       "XGMI: no transfer gate from engine {}: {}. Not using XGMI with it until it is "
       "registered again",
       desc.key, error);
-  std::lock_guard<std::mutex> lock(remoteEnginesMu);
   gateLost_.insert(desc.key);
+}
+
+bool XgmiBackend::GateGuards(const std::shared_ptr<XgmiPeerState>& peer,
+                             const MemoryDesc& remote) const {
+  if (!peer) return true;
+  auto blob = remote.backendDescs.find(BackendType::XGMI);
+  if (blob == remote.backendDescs.end()) return true;
+  const auto id = xgmi::DecodeGateBlob(blob->second);
+  if (!id) return true;
+  bool guards;
+  if (peer->peerGate) {
+    guards = peer->peerGateId == *id;
+  } else {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu);
+    guards = record_->gatesUsed.count(*id) == 0;
+  }
+  if (!guards) {
+    MORI_IO_WARN(
+        "XGMI: memory id={} was registered by another engine than the one now registered as {}",
+        remote.id, remote.engineKey);
+  }
+  return guards;
 }
 
 std::shared_ptr<XgmiPeerState> XgmiBackend::PeerStateFor(const EngineKey& engineKey) {
@@ -1234,7 +1296,7 @@ std::shared_ptr<XgmiPeerState> XgmiBackend::PeerStateFor(const EngineKey& engine
   auto& state = peerStates_[engineKey];
   if (!state) {
     state = std::make_shared<XgmiPeerState>();
-    if (fencedPeers_.count(engineKey) != 0) state->ownGate.closed.store(1);
+    if (record_->fencedPeers.count(engineKey) != 0) state->ownGate.closed.store(1);
   }
   state->used.store(true);
   return state;
@@ -1254,10 +1316,12 @@ void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
     std::lock_guard<std::mutex> lock(remoteEnginesMu);
     remoteEngines.erase(ekey);
     gateLost_.erase(ekey);
+    SweepRetiring(ekey);
     auto it = peerStates_.find(ekey);
     if (it != peerStates_.end()) {
       state = std::move(it->second);
       peerStates_.erase(it);
+      record_->retiring[ekey].push_back(state);
     }
   }
   MORI_IO_TRACE("XGMI: Deregistered remote engine {}", ekey);
@@ -1272,7 +1336,8 @@ void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
   }
   // No session was ever made to it, so no mapping of its memory is open.
   if (!state->used.load()) {
-    if (state->peerGate) state->peerGate->detached.store(1);
+    std::lock_guard<std::mutex> lock(remoteEnginesMu);
+    SweepRetiring(ekey);
     return;
   }
   {
@@ -1304,10 +1369,23 @@ void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
   if (closed > 0) {
     MORI_IO_DEBUG("XGMI: Closed {} IPC mapping(s) of deregistered engine {}", closed, ekey);
   }
-  if (state->peerGate) {
-    inFlight_.Poll(state.get());
-    if (state->peerGate->Drained()) state->peerGate->detached.store(1);
-  }
+  inFlight_.Poll(state.get());
+  std::lock_guard<std::mutex> enginesLock(remoteEnginesMu);
+  SweepRetiring(ekey);
+}
+
+void XgmiBackend::SweepRetiring(const EngineKey& key) {
+  auto it = record_->retiring.find(key);
+  if (it == record_->retiring.end()) return;
+  auto& states = it->second;
+  states.erase(std::remove_if(states.begin(), states.end(),
+                              [](const std::shared_ptr<XgmiPeerState>& state) {
+                                if (!state->ownGate.Drained()) return false;
+                                if (state->peerGate) state->peerGate->detached.store(1);
+                                return true;
+                              }),
+               states.end());
+  if (states.empty()) record_->retiring.erase(it);
 }
 
 void XgmiBackend::RegisterMemory(MemoryDesc& desc) {
@@ -1317,7 +1395,11 @@ void XgmiBackend::RegisterMemory(MemoryDesc& desc) {
   }
   // Reachable even if the IPC export below fails: a peer in this process falls back to the
   // direct P2P pointer (GetRemappedAddress).
-  exportedMemory_.store(true, std::memory_order_release);
+  record_->exportedMemory.store(true, std::memory_order_release);
+  // Tells peers which gate guards it; the engine key alone may pass to another engine.
+  if (record_->gateServer.Running()) {
+    desc.backendDescs[BackendType::XGMI] = xgmi::EncodeGateBlob(record_->gateServer.Id());
+  }
 
   // HIP has no IPC handle for a HIP GEM allocator buffer (imported memory); it is
   // reachable through RDMA only.
@@ -1493,6 +1575,7 @@ BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const Memory
                  remote.engineKey);
     return nullptr;
   }
+  if (!GateGuards(peer, remote)) return nullptr;
   int localDevice = local.deviceId;
   void* localAddr = GetRemappedAddress(local, localDevice);
 
@@ -1551,6 +1634,7 @@ std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
   // As in CreateSession; a session of a deregistered engine is not cached.
   auto peerLock = LockPeer(peer);
   if (peer && peer->deregistered) return nullptr;
+  if (!GateGuards(peer, remote)) return nullptr;
 
   void* localAddr = reinterpret_cast<void*>(local.data);
   int localDevice = local.deviceId;

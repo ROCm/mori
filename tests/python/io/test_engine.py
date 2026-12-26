@@ -1729,6 +1729,39 @@ def test_xgmi_fence_refuses_writes_until_unfenced():
     assert torch.equal(src.cpu(), dst.cpu())
 
 
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
+def test_xgmi_fence_survives_a_recreated_backend():
+    writer = create_xgmi_engine("xgmi_recreate_writer")
+    target = create_xgmi_engine("xgmi_recreate_target")
+    writer.register_remote_engine(target.get_engine_desc())
+    src = torch.full((4096,), 0x5A, dtype=torch.uint8, device="cuda:0")
+    dst = torch.zeros(4096, dtype=torch.uint8, device="cuda:1")
+    wait_for_gpus()
+    src_mem = writer.register_torch_tensor(src)
+    dst_mem = target.register_torch_tensor(dst)
+
+    def write():
+        uid = writer.allocate_transfer_uid()
+        status = writer.write(src_mem, 0, dst_mem, 0, 4096, uid)
+        wait_status(status)
+        return status
+
+    assert write().Succeeded()
+    assert target.fence_remote_engine("xgmi_recreate_writer").ok
+    target.remove_backend(BackendType.XGMI)
+    target.create_backend(BackendType.XGMI, XgmiBackendConfig())
+    dst.zero_()
+    wait_for_gpus()
+    status = write()
+    assert status.Code() == StatusCode.ERR_BAD_STATE, status.Message()
+    assert not dst.any()
+    result = target.fence_remote_engine("xgmi_recreate_writer")
+    assert result.ok and result.endpoints_fenced == 1, result.message
+    assert target.unfence_remote_engine("xgmi_recreate_writer")
+    assert write().Succeeded()
+    assert torch.equal(src.cpu(), dst.cpu())
+
+
 XGMI_FENCE_BUFFER_BYTES = 256 << 20
 XGMI_FENCE_LATE_BYTE = 0xA5
 
@@ -1758,8 +1791,10 @@ def _xgmi_fence_writer(conn, target_desc, target_mem):
                 in_flight.append(
                     engine.write(src_mem, 0, mem, 0, XGMI_FENCE_BUFFER_BYTES, uid)
                 )
-            wait_status(in_flight.pop(0))
+            status = in_flight.pop(0)
+            wait_status(status)
             if not reported:
+                assert status.Succeeded(), status.Message()
                 conn.send("writing")
                 reported = True
     except Exception as e:  # the parent fails on what it receives
@@ -1788,6 +1823,7 @@ def _xgmi_fence_setup():
         assert conn.poll(120), "the writer did not write"
         message = conn.recv()
         assert message == "writing", message
+        assert bool((dst == XGMI_FENCE_LATE_BYTE).any()), "the writes did not land"
         yield target, dst, child
     finally:
         child.kill()
@@ -1822,6 +1858,8 @@ def test_xgmi_fence_stalled_writer_lands_nothing_late():
         granted_while_stopped = 0
         for _ in range(10):
             os.kill(child.pid, signal.SIGSTOP)
+            _, wait = os.waitpid(child.pid, os.WUNTRACED)
+            assert os.WIFSTOPPED(wait)
             result = target.fence_remote_engine("xgmi_fence_stalled_writer")
             stopped = result.ok
             granted_while_stopped += stopped
@@ -1839,7 +1877,7 @@ def test_xgmi_fence_stalled_writer_lands_nothing_late():
             assert target.unfence_remote_engine("xgmi_fence_stalled_writer")
             time.sleep(0.2)
             assert _overwritten(dst), "the writer did not get back in after the unfence"
-        print(f"granted while the writer was stopped: {granted_while_stopped} of 10")
+        assert granted_while_stopped < 10, "no fence met a transfer in flight"
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
@@ -1858,6 +1896,7 @@ def test_xgmi_fence_of_a_killed_writer():
         while not result.ok and time.monotonic() < deadline:
             result = target.fence_remote_engine("xgmi_fence_stalled_writer")
         assert result.ok, result.message
+        assert not os.path.exists(f"/sys/class/kfd/kfd/proc/{child.pid}")
         _reuse(dst)
         time.sleep(1)
         assert not _overwritten(dst), "a write landed after the fence was granted"

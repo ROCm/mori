@@ -290,7 +290,8 @@ void IOEngine::CreateBackendLocked(BackendType type, const BackendConfig& beConf
                    internal::kXgmiOnlyFallbackPlaceholderPort);
 
       XgmiBackendConfig xgmiConfig{};
-      auto backend = std::make_unique<XgmiBackend>(desc.key, config, xgmiConfig);
+      if (!xgmiFenceRecord_) xgmiFenceRecord_ = std::make_shared<XgmiFenceRecord>();
+      auto backend = std::make_unique<XgmiBackend>(desc.key, config, xgmiConfig, xgmiFenceRecord_);
       backends.insert({BackendType::XGMI, std::move(backend)});
       InvalidateRouteCache();
       CaptureBackendDesc(BackendType::XGMI);
@@ -329,8 +330,9 @@ void IOEngine::CreateBackendLocked(BackendType type, const BackendConfig& beConf
     CaptureBackendDesc(type);
     EnsureXgmiBackendCreatedIfSupported();
   } else if (type == BackendType::XGMI) {
-    auto backend = std::make_unique<XgmiBackend>(desc.key, config,
-                                                 static_cast<const XgmiBackendConfig&>(beConfig));
+    if (!xgmiFenceRecord_) xgmiFenceRecord_ = std::make_shared<XgmiFenceRecord>();
+    auto backend = std::make_unique<XgmiBackend>(
+        desc.key, config, static_cast<const XgmiBackendConfig&>(beConfig), xgmiFenceRecord_);
     backends.insert({type, std::move(backend)});
     InvalidateRouteCache();
     CaptureBackendDesc(type);
@@ -487,7 +489,8 @@ void IOEngine::EnsureXgmiBackendCreatedIfSupported() {
       backend = std::make_unique<SimBackend>(BackendType::XGMI, desc, config, false);
     } else {
       XgmiBackendConfig xgmiConfig{};
-      backend = std::make_unique<XgmiBackend>(desc.key, config, xgmiConfig);
+      if (!xgmiFenceRecord_) xgmiFenceRecord_ = std::make_shared<XgmiFenceRecord>();
+      backend = std::make_unique<XgmiBackend>(desc.key, config, xgmiConfig, xgmiFenceRecord_);
     }
     backends.insert({BackendType::XGMI, std::move(backend)});
     InvalidateRouteCache();

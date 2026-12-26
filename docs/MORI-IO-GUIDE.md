@@ -136,12 +136,22 @@ and is `ok` once nothing is counted in. What that means for a peer that is:
 
 - The peer gets the gate when it registers the target. The target need not register the peer; if it
   does, every process it registered under the key must have gone through the gate.
+- A target that never registers the peer knows only the processes that came to its gate. If one did,
+  and is later replaced under the same key by one that uses no gate (an older MORI, or another
+  network namespace), the target cannot tell, and the fence is `ok` all the same. Register the peer,
+  or give each process its own key, where that can happen.
 - The gate is handed over through an abstract Unix socket, so both must share a network namespace.
   If they do not, transfers still work and fences are not `ok`. If the target only fails to answer,
   e.g. because it is stopped, the peer does not use XGMI with it until it registers it again.
 - KFD names processes by host pid. To recognize a dead peer, the target must run in the host pid
   namespace (`docker run --pid=host`), or the peer must.
+- Removing the target's XGMI backend and creating it again changes nothing for a fence. While it is
+  removed, a fence does not cover XGMI at all.
 - Killing a stopped peer, e.g. from the orchestrator, is what turns its fence `ok`.
+- The entry of a dead peer goes away after the driver has unmapped its queues and, if that failed,
+  after the GPU reset it then schedules. If that reset is disabled (`amdgpu.gpu_recovery=0`), skipped
+  or fails, the entry goes away nevertheless, and the fence is `ok` although the GPU may still run
+  the peer's work. The kernel log then reports the failed preemption (amdgpu 6.16.13).
 
 For FABRIC transfers, `TransferStatus.Message()` reports routing rejection reasons and the
 specific HIP call and error when a remote memory import fails. Registration failures appear

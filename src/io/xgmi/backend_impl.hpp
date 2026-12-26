@@ -67,21 +67,12 @@ struct XgmiPeerState {
   // This engine's own gate, closed while it fences the peer: its transfers with the peer's
   // memory may write into its own, too.
   xgmi::GatePage ownGate;
-  // The gate the peer closes when it fences this engine. Null if it hands out none: its MORI
-  // is older, or it cannot be reached. Guarded by mu.
+  // The gate the peer closes when it fences this engine, and its id. Null if it hands out
+  // none: its MORI is older, or it cannot be reached. Guarded by mu.
   std::shared_ptr<xgmi::GatePage> peerGate;
+  xgmi::GateId peerGateId{};
 
-  // Counts a transfer in on both gates. False, with nothing counted, when one is closed.
-  bool Enter() {
-    if (!ownGate.Enter()) return false;
-    if (!peerGate || peerGate->Enter()) return true;
-    ownGate.Leave();
-    return false;
-  }
-  void Leave() {
-    if (peerGate) peerGate->Leave();
-    ownGate.Leave();
-  }
+  // The caller holds mu.
   bool Fenced() const { return ownGate.Closed() || (peerGate && peerGate->Closed()); }
 };
 
@@ -89,19 +80,26 @@ struct XgmiPeerState {
 // finished it, and never when that cannot be known, so that a fence does not take it for done.
 class XgmiAdmission {
  public:
-  // Null when a gate is closed. The caller holds peer->mu.
+  // Counts a transfer in on both gates. Null, with nothing counted, when one is closed. The
+  // caller holds peer->mu.
   static std::shared_ptr<XgmiAdmission> Enter(const std::shared_ptr<XgmiPeerState>& peer);
 
   void Finished() {
-    if (!finished_.exchange(true)) peer_->Leave();
+    if (finished_.exchange(true)) return;
+    if (peerGate_) peerGate_->Leave();
+    peer_->ownGate.Leave();
   }
   bool IsFinished() const { return finished_.load(); }
   const std::shared_ptr<XgmiPeerState>& Peer() const { return peer_; }
+  // Whether one of the gates it was counted in on is closed.
+  bool Fenced() const { return peer_->ownGate.Closed() || (peerGate_ && peerGate_->Closed()); }
 
  private:
-  explicit XgmiAdmission(std::shared_ptr<XgmiPeerState> peer) : peer_(std::move(peer)) {}
+  explicit XgmiAdmission(std::shared_ptr<XgmiPeerState> peer)
+      : peer_(std::move(peer)), peerGate_(peer_->peerGate) {}
 
   std::shared_ptr<XgmiPeerState> peer_;
+  std::shared_ptr<xgmi::GatePage> peerGate_;  // the peer's, as of when it was counted in
   std::atomic<bool> finished_{false};
 };
 
@@ -115,15 +113,16 @@ class XgmiInFlightMonitor {
   XgmiInFlightMonitor(const XgmiInFlightMonitor&) = delete;
   XgmiInFlightMonitor& operator=(const XgmiInFlightMonitor&) = delete;
 
-  // `poll` looks once whether the GPU has finished the transfer, and counts it out if so.
-  void Add(std::shared_ptr<XgmiAdmission> admission, std::function<void()> poll);
+  // `poll` looks once whether the GPU has finished the transfer, and counts it out if so. False
+  // when that will never be known, so that there is no use in looking again.
+  void Add(std::shared_ptr<XgmiAdmission> admission, std::function<bool()> poll);
   // Looks at every transfer of `peer` now.
   void Poll(const XgmiPeerState* peer);
 
  private:
   struct Entry {
     std::shared_ptr<XgmiAdmission> admission;
-    std::function<void()> poll;
+    std::function<bool()> poll;
   };
   void Run();
   // Polls the entries `which` selects and drops the finished ones. Caller holds mu_.
@@ -134,6 +133,30 @@ class XgmiInFlightMonitor {
   std::list<Entry> entries_;
   bool stop_{false};
   std::thread thread_;  // started by the first Add
+};
+
+// What fences go by. Belongs to the engine, and is handed on when its XGMI backend is removed
+// and created again: peers keep the mappings and gates they have. Guarded by the remoteEnginesMu
+// of the backend that uses it, unless noted.
+struct XgmiFenceRecord {
+  xgmi::GateServer gateServer;  // has its own lock
+  // Whether this engine ever exported memory (an IPC handle or, within the process, the direct
+  // pointer). Deregistering memory does not revoke an IPC mapping a peer may still hold.
+  std::atomic<bool> exportedMemory{false};
+  // Whether each peer it ever registered sat on this node. Deregistering a peer does not
+  // revoke a mapping either.
+  std::unordered_map<EngineKey, bool> peerOnThisNodeSeen;
+  // The gate ids of the incarnations of each peer ever registered on this node, nullopt for
+  // one without.
+  std::unordered_map<EngineKey, std::vector<std::optional<xgmi::GateId>>> peerIncarnationsSeen;
+  std::unordered_set<EngineKey> fencedPeers;
+  // Peers deregistered while this engine's own transfers with them were in flight, or not known
+  // to have finished.
+  std::unordered_map<EngineKey, std::vector<std::shared_ptr<XgmiPeerState>>> retiring;
+  // Gates this engine has gone through, and the incarnations of the engines that handed them
+  // out. It must not copy to those without a gate after that: they count on it.
+  std::set<xgmi::GateId> gatesUsed;
+  std::unordered_set<uint64_t> gatedIncarnations;
 };
 
 class XgmiBackendSession : public BackendSession {
@@ -174,7 +197,9 @@ class XgmiBackendSession : public BackendSession {
 
 class XgmiBackend : public Backend {
  public:
-  XgmiBackend(EngineKey, const IOEngineConfig&, const XgmiBackendConfig&);
+  // `record` is that of the engine's earlier XGMI backends, if it had any.
+  XgmiBackend(EngineKey, const IOEngineConfig&, const XgmiBackendConfig&,
+              std::shared_ptr<XgmiFenceRecord> record = nullptr);
   ~XgmiBackend();
 
   void RegisterRemoteEngine(const EngineDesc&) override;
@@ -264,6 +289,12 @@ class XgmiBackend : public Backend {
   bool IsDeregistered(const EngineKey& engineKey) const;
   // Gets the gate of a peer on this node before anything of it is mapped.
   void AttachToPeer(const EngineDesc& desc);
+  // Forgets what `key` left in record_->retiring once it has finished. The caller holds
+  // peerLifecycleMu_ and remoteEnginesMu, and is not about to add to it.
+  void SweepRetiring(const EngineKey& key);
+  // Whether the peer's current gate, if any, guards `remote`. Not when it was registered by
+  // another engine that had the key. The caller holds peer->mu.
+  bool GateGuards(const std::shared_ptr<XgmiPeerState>& peer, const MemoryDesc& remote) const;
 
  private:
   EngineKey myEngKey;
@@ -325,24 +356,11 @@ class XgmiBackend : public Backend {
   // Held through a deregistration and a registration: the key is not registered again, so
   // no new mapping of its memory is opened, while the old ones are being closed.
   std::mutex peerLifecycleMu_;
-  // For FenceRemoteEngine, which must not forget: whether this engine ever registered GPU
-  // memory (exported over IPC, or reachable by a peer in this process through a direct
-  // pointer), and whether each peer it ever registered sat on this node. Deregistering a
-  // peer or its memory does not revoke an IPC mapping the peer may still hold.
-  std::atomic<bool> exportedMemory_{false};
-  std::unordered_map<EngineKey, bool> peerOnThisNodeSeen_;  // guarded by remoteEnginesMu
-  // The gate ids of the incarnations of each peer ever registered on this node, nullopt for
-  // one without. Guarded by remoteEnginesMu.
-  std::unordered_map<EngineKey, std::vector<std::optional<xgmi::GateId>>> peerIncarnationsSeen_;
-  std::unordered_set<EngineKey> fencedPeers_;  // guarded by remoteEnginesMu
-  // Peers whose gate this engine has gone through. It must not copy without one after that:
-  // the peer counts on it. Guarded by peerLifecycleMu_.
-  std::set<xgmi::GateId> gatesUsed_;
   // Peers that must be reached some other way, as they did not hand out their gate. Guarded by
   // remoteEnginesMu.
   std::unordered_set<EngineKey> gateLost_;
   std::chrono::milliseconds fenceTimeout_{1000};
-  xgmi::GateServer gateServer_;
+  const std::shared_ptr<XgmiFenceRecord> record_;
   XgmiInFlightMonitor inFlight_;
   int myPid{0};
   // Guards lazy module loading and the buffer map. Each buffer has its own submission lock.

@@ -325,11 +325,13 @@ GateServer::Verdict GateServer::Check(const std::string& peerKey,
   for (const auto& id : incarnations) {
     if (id && peer.settledIds.count(*id) != 0) continue;
     ++verdict.gatesFailed;
+    verdict.canChange = false;
     verdict.reason = id ? "it has not attached to this engine's transfer gate"
                         : "its MORI version does not support fencing over XGMI";
   }
   if (incarnations.empty() && peer.settledIds.empty()) {
     ++verdict.gatesFailed;
+    verdict.canChange = false;
     verdict.reason =
         "it was never registered here and has not attached to this engine's transfer "
         "gate, so whether it uses the gate is not known";

@@ -95,9 +95,10 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free);
 // Where KFD lists the processes that use a GPU, one directory per host pid.
 constexpr const char* kKfdProcDir = "/sys/class/kfd/kfd/proc";
 
-// Watches one process's KFD entry. The kernel removes the entry after it has unmapped the
-// process's queues from the hardware. The exit of the process itself is no proof: since Linux
-// 6.x its queues are destroyed by a kernel worker some time after that.
+// Watches one process's KFD entry. The kernel removes the entry last: after it has unmapped the
+// process's queues from the hardware and, if that failed, after the GPU reset it schedules then.
+// It does not look whether that reset succeeded. The exit of the process itself is no proof: since
+// Linux 6.x its queues are destroyed by a kernel worker some time after that.
 class KfdProcessWatch {
  public:
   // Nullopt when the entry cannot be seen.
@@ -136,6 +137,8 @@ class GateServer {
     int gatesClosed{0};
     // Gates of the peer that still may.
     int gatesFailed{0};
+    // Whether waiting may make it safe: transfers through its gates are all that is missing.
+    bool canChange{true};
     // Why it is not safe.
     std::string reason;
   };

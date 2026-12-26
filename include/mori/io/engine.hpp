@@ -75,6 +75,8 @@ class IOEngineSession {
   std::shared_ptr<BackendSession> backendSess{nullptr};
 };
 
+struct XgmiFenceRecord;  // see src/io/xgmi/backend_impl.hpp
+
 class IOEngine {
  public:
   IOEngine(EngineKey, IOEngineConfig);
@@ -226,6 +228,8 @@ class IOEngine {
   std::atomic<uint32_t> nextTransferUid{0};
   std::atomic<uint32_t> nextMemUid{0};
   std::unordered_map<BackendType, std::unique_ptr<Backend>> backends;
+  // Outlives the XGMI backend, so that one created after it was removed still knows its peers.
+  std::shared_ptr<XgmiFenceRecord> xgmiFenceRecord_;
   // Exclusive where `backends`, a kernel module or `desc` changes; shared by every other
   // engine call, transfers and Pop* polls included. Session calls skip it: a session must
   // not outlive its backend. Readers are preferred (glibc), so a steady stream of

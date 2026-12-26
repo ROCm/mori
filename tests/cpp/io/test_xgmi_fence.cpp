@@ -26,6 +26,8 @@
 #include <hip/hip_runtime_api.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -270,14 +272,17 @@ bool Eventually(const std::function<bool()>& condition, std::chrono::millisecond
 
 // A backend with one registered buffer.
 struct Node {
-  explicit Node(const std::string& key, int device)
-      : backend(key, IOEngineConfig{}, XgmiBackendConfig(2, 4)) {
+  explicit Node(const std::string& key, int device,
+                std::shared_ptr<XgmiFenceRecord> record = nullptr)
+      : backend(key, IOEngineConfig{}, XgmiBackendConfig(2, 4), std::move(record)) {
     char hostname[HOST_NAME_MAX];
     gethostname(hostname, sizeof(hostname));
     desc.key = key;
     desc.hostname = hostname;
     desc.nodeId = mori::ResolveNodeId(desc.hostname);
     desc.pid = getpid();
+    static uint64_t engines = 0;
+    desc.incarnation = ++engines;
     desc.backendDescs[BackendType::XGMI] = backend.GetEngineDescBlob();
     void* p = nullptr;
     CHECK(hipMalloc(&p, kBytes) == hipSuccess);
@@ -382,11 +387,18 @@ void CaseFenceWaitsForACopyNobodyPolls() {
 
 void CaseDroppedStatusIsCountedOut() {
   Pair p;
+  p.writer.Fill(1);
+  shared->gpuHeld = true;
   {
     TransferStatus status;
     p.writer.Write(p.owner, &status);
+    CHECK(status.InProgress());
   }
+  const bool early = p.Fence().Ok();
+  shared->gpuHeld = false;
+  CHECK(!early);
   CHECK(Eventually([&] { return p.Fence().Ok(); }));
+  CHECK(p.owner.Holds(1));
 }
 
 // A batch whose second segment cannot be submitted fails, with the first one still running.
@@ -445,6 +457,172 @@ void CaseOwnReadHoldsTheFence() {
   shared->gpuHeld = false;
   CHECK(p.Fence().Ok());
   CHECK(p.owner.Holds(3));
+}
+
+// The deregistration waits for the read, which the fence must not take for done meanwhile.
+void CaseOwnReadHoldsTheFenceWhileDeregistering() {
+  Pair p;
+  p.writer.Fill(3);
+  shared->gpuHeld = true;
+  TransferStatus status;
+  p.owner.backend.ReadWrite(p.owner.mem, 0, p.writer.mem, 0, kBytes, &status, 1, /*isRead=*/true);
+  std::thread deregister([&] { p.owner.backend.DeregisterRemoteEngine(p.writer.desc); });
+  const bool begun =
+      Eventually([&] { return !p.owner.backend.CanHandle(p.owner.mem, p.writer.mem); });
+  const bool early = p.Fence().Ok();
+  shared->gpuHeld = false;
+  deregister.join();
+  CHECK(begun);
+  CHECK(!early);
+  CHECK(p.Fence().Ok());
+  CHECK(p.owner.Holds(3));
+}
+
+// The owner takes the writer at its gate for one that always uses it. So it has to, also when it
+// is given a description of the owner from before that had a gate.
+void CaseGateOnceUsedIsNeverGoneAround() {
+  Pair p;
+  p.writer.backend.DeregisterRemoteEngine(p.owner.desc);
+  EngineDesc early = p.owner.desc;
+  early.backendDescs.clear();
+  p.writer.backend.RegisterRemoteEngine(early);
+  p.writer.Fill(1);
+  CHECK(p.Fence().Ok());
+  TransferStatus status;
+  p.writer.Write(p.owner, &status);
+  status.Wait();
+  CHECK(status.Failed());
+  CHECK(!p.writer.backend.CanHandle(p.writer.mem, p.owner.mem));
+  CHECK(p.owner.Holds(0));
+  // With the right one it is back, and still fenced.
+  p.writer.backend.RegisterRemoteEngine(p.owner.desc);
+  TransferStatus refused;
+  p.writer.Write(p.owner, &refused);
+  CHECK(Refused(&refused));
+  CHECK(p.Unfence());
+  TransferStatus after;
+  p.writer.Write(p.owner, &after);
+  after.Wait();
+  CHECK(after.Succeeded() && p.owner.Holds(1));
+}
+
+// The owner does not answer a writer that asks for its gate again. While the writer waits, its
+// other threads must not copy without one.
+void CaseNothingPassesWhileTheGateIsAskedForAgain() {
+  Pair p;
+  p.writer.Fill(1);
+  p.writer.backend.DeregisterRemoteEngine(p.owner.desc);
+  // Takes connections and never answers, like a stopped owner.
+  xgmi::GateId id{};
+  id[0] = 0x42;
+  std::string name = "mori-io-xgmi-gate-42" + std::string(30, '0');
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path + 1, name.data(), name.size());
+  const int silent = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  CHECK(silent >= 0);
+  CHECK(bind(silent, reinterpret_cast<sockaddr*>(&addr),
+             static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size())) == 0);
+  CHECK(listen(silent, 8) == 0);
+  EngineDesc stopped = p.owner.desc;
+  stopped.backendDescs[BackendType::XGMI] = xgmi::EncodeGateBlob(id);
+  p.writer.backend.RegisterRemoteEngine(stopped);
+  CHECK(!p.writer.backend.CanHandle(p.writer.mem, p.owner.mem));
+
+  std::atomic<bool> registered{false};
+  std::thread again([&] {
+    p.writer.backend.RegisterRemoteEngine(stopped);
+    registered = true;
+  });
+  int passed = 0, tried = 0;
+  while (!registered) {
+    TransferStatus status;
+    p.writer.Write(p.owner, &status);
+    status.Wait();
+    passed += status.Succeeded();
+    ++tried;
+    std::this_thread::sleep_for(1ms);
+  }
+  again.join();
+  close(silent);
+  CHECK(passed == 0);
+  CHECK(tried > 100);  // refused at once, not held up either
+  CHECK(p.owner.Holds(0));
+}
+
+// Another engine took over the key while the first one still runs. A copy to the first one's
+// memory would be counted on the second one's gate, where the first cannot see it.
+void CaseMemoryOfAnotherEngineWithTheSameKey() {
+  Pair p;
+  Node second("owner", 0);
+  p.writer.backend.DeregisterRemoteEngine(p.owner.desc);
+  p.writer.backend.RegisterRemoteEngine(second.desc);
+  p.writer.Fill(1);
+  CHECK(p.Fence().Ok());
+  TransferStatus stale, current;
+  p.writer.Write(p.owner, &stale);
+  stale.Wait();
+  CHECK(stale.Failed());
+  CHECK(p.writer.backend.CreateSession(p.writer.mem, p.owner.mem) == nullptr);
+  p.writer.Write(second, &current);
+  current.Wait();
+  CHECK(current.Succeeded() && second.Holds(1));
+  CHECK(p.owner.Holds(0));
+}
+
+// The owner's XGMI backend is removed and created again while a writer still has a copy in flight
+// through the gate it got from the first one. Another process takes over the writer's key.
+void CaseRecreatedBackendKnowsItsPeers() {
+  auto record = std::make_shared<XgmiFenceRecord>();
+  Node first("writer", 1), successor("writer", 1);
+  first.Fill(1);
+  auto owner = std::make_unique<Node>("owner", 0, record);
+  const EngineDesc before = owner->desc;
+  const MemoryDesc buffer = owner->mem;
+  uint8_t* data = owner->data;
+  first.backend.RegisterRemoteEngine(before);
+  shared->gpuHeld = true;
+  TransferStatus status;
+  first.Write(*owner, &status);
+  owner.reset();
+  owner = std::make_unique<Node>("owner", 0, record);
+  owner->desc.incarnation = before.incarnation;
+  CHECK(owner->desc.backendDescs == before.backendDescs);
+  successor.backend.RegisterRemoteEngine(owner->desc);
+  const bool early = owner->backend.FenceRemoteEngine("writer").Ok();
+  const bool untouched = data[0] == 0;
+  shared->gpuHeld = false;
+  CHECK(untouched);
+  CHECK(!early);
+  CHECK(Eventually([&] { return owner->backend.FenceRemoteEngine("writer").Ok(); }));
+  CHECK(data[0] == 1);
+  // Nor is the fence itself forgotten.
+  owner.reset();
+  owner = std::make_unique<Node>("owner", 0, record);
+  TransferStatus refused;
+  first.backend.ReadWrite(first.mem, 0, buffer, 0, kBytes, &refused, 1, /*isRead=*/false);
+  CHECK(Refused(&refused));
+}
+
+// Copies made without a gate whose end is not known. A gate handed out later cannot vouch for
+// them.
+void CaseGateDoesNotVouchForEarlierCopies() {
+  Pair p;
+  Node writer("writer", 1);
+  EngineDesc early = p.owner.desc;
+  early.backendDescs.clear();
+  writer.backend.RegisterRemoteEngine(early);
+  TransferStatus status;
+  shared->gpuHeld = true;
+  writer.Write(p.owner, &status);
+  queriesFail = true;
+  shared->gpuHeld = false;
+  CHECK(status.Failed());
+  queriesFail = false;
+  writer.backend.DeregisterRemoteEngine(early);
+  writer.backend.RegisterRemoteEngine(p.owner.desc);
+  p.owner.backend.RegisterRemoteEngine(writer.desc);
+  CHECK(!p.Fence().Ok());
 }
 
 // A WRITE target need not register the writer, as in vLLM: it knows it by its gate.
@@ -607,6 +785,7 @@ void CaseStoppedProcessLandsNothingAfterTheFence() {
 // granted fence.
 void CaseRace() {
   Pair p;
+  p.writer.Fill(1);
   std::atomic<bool> stop{false};
   std::atomic<int> done{0}, refused{0}, other{0};
   std::vector<std::thread> threads;
@@ -633,7 +812,22 @@ void CaseRace() {
       std::this_thread::sleep_for(2ms);
     }
   });
-  p.writer.Fill(1);
+  // The owner's own reads of the writer's memory, and deregistrations of it, too.
+  threads.emplace_back([&] {
+    while (!stop) {
+      TransferStatus status;
+      p.owner.backend.ReadWrite(p.owner.mem, 0, p.writer.mem, 0, kBytes, &status, 1,
+                                /*isRead=*/true);
+      status.Wait();
+    }
+  });
+  threads.emplace_back([&] {
+    while (!stop) {
+      p.owner.backend.DeregisterRemoteEngine(p.writer.desc);
+      p.owner.backend.RegisterRemoteEngine(p.writer.desc);
+      std::this_thread::sleep_for(3ms);
+    }
+  });
   int fences = 0, dirty = 0;
   const auto end = std::chrono::steady_clock::now() + 3s;
   while (std::chrono::steady_clock::now() < end) {
@@ -672,6 +866,13 @@ int main() {
       {"failed_batch_is_waited_for", CaseFailedBatchIsWaitedFor},
       {"unknown_outcome_is_never_cut_off", CaseUnknownOutcomeIsNeverCutOff},
       {"own_read_holds_the_fence", CaseOwnReadHoldsTheFence},
+      {"own_read_holds_the_fence_while_deregistering", CaseOwnReadHoldsTheFenceWhileDeregistering},
+      {"gate_once_used_is_never_gone_around", CaseGateOnceUsedIsNeverGoneAround},
+      {"nothing_passes_while_the_gate_is_asked_for_again",
+       CaseNothingPassesWhileTheGateIsAskedForAgain},
+      {"memory_of_another_engine_with_the_same_key", CaseMemoryOfAnotherEngineWithTheSameKey},
+      {"recreated_backend_knows_its_peers", CaseRecreatedBackendKnowsItsPeers},
+      {"gate_does_not_vouch_for_earlier_copies", CaseGateDoesNotVouchForEarlierCopies},
       {"unregistered_writer_is_known_by_its_gate", CaseUnregisteredWriterIsKnownByItsGate},
       {"peers_without_a_gate_are_not_cut_off", CasePeersWithoutAGateAreNotCutOff},
       {"fence_outlives_deregistration", CaseFenceOutlivesDeregistration},
