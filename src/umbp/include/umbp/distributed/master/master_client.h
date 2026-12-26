@@ -91,6 +91,9 @@ class MasterClient : public MetricSink {
       const std::vector<uint8_t>& engine_desc_bytes = {},
       const std::map<std::string, LogicalTierCapacity>& logical_tier_capacities = {});
   grpc::Status UnregisterSelf();
+  // After a RegisterSelf that found no master: the heartbeat thread registers
+  // once one answers, and tells it every key this node has stored by then.
+  void RegisterWhenReachable();
 
   // --- Router ---
 
@@ -162,8 +165,9 @@ class MasterClient : public MetricSink {
   // Wake the heartbeat thread immediately to drain pending KV events.
   void FlushHeartbeat();
 
-  // Call ClearLocal on every bound backend first, including SSD. On failure, keep writes gated
-  // until a retry confirms both the empty full sync and external KV revocation.
+  // Call ClearLocal on every bound backend first, including SSD. False when the master did not
+  // confirm the empty full sync or the external KV revocation; the heartbeat then goes on telling
+  // it of the clear. Writes are enabled again either way.
   bool ClearFullSync();
 
   // --- Client-side metrics ---
@@ -262,6 +266,14 @@ class MasterClient : public MetricSink {
   // it too so it cannot race with the heartbeat thread.
   std::mutex hb_send_mutex_;
 
+  // Both under hb_send_mutex_.  The next heartbeat first registers this node and
+  // reports all its keys: the master has no record of it, or it chose to start
+  // over.
+  bool reregister_ = false;
+  // The last heartbeat failed, so the next one asks before it sends (see
+  // SendHeartbeatOnce).
+  bool heartbeat_failed_ = false;
+
   // Protects fields shared between the heartbeat thread, RegisterSelf,
   // and ClearFullSync: outbox_, next_bundle_seq_, hb_last_acked_seq_,
   // full_sync_pending_.
@@ -273,14 +285,29 @@ class MasterClient : public MetricSink {
   bool full_sync_pending_ = false;
 
   void HeartbeatLoop();
-  bool SendHeartbeatOnce();
+  // Brings the master up to date with this node, registering it again first
+  // when the master has no record of it.
+  grpc::Status SendHeartbeatOnce();
   // The "*Locked" suffix means: caller must hold hb_send_mutex_.
-  bool SendFullSyncHeartbeatLocked(const std::map<TierType, TierCapacity>& caps,
-                                   const std::map<TierType, uint64_t>& kv_counts);
-  bool SendDeltaHeartbeatLocked(const std::map<TierType, TierCapacity>& caps,
-                                const std::map<TierType, uint64_t>& kv_counts);
+  // Registers with the last RegisterSelf's identity and, on OK, adopts what the
+  // master says it supports.
+  grpc::Status RegisterLocked(
+      const std::map<TierType, TierCapacity>& tier_capacities,
+      const std::map<std::string, LogicalTierCapacity>& logical_tier_capacities);
+  grpc::Status ReregisterLocked();
+  grpc::Status SendFullSyncHeartbeatLocked();
+  // Without bundles it is a keepalive.
+  grpc::Status SendDeltaHeartbeatLocked(bool with_bundles);
+  // Everything a heartbeat carries besides bundles.
+  void FillHeartbeatLocked(bool is_full_sync, ::umbp::HeartbeatRequest* req);
+  // Also takes in the ack, and sets reregister_ on an UNKNOWN answer.
   grpc::Status SendHeartbeatRpcLocked(::umbp::HeartbeatRequest& req,
                                       ::umbp::HeartbeatResponse* resp);
+  // While the master is away: what waits for it never grows beyond a report of
+  // everything this node holds.
+  void LimitBacklogLocked();
+  // Caller must hold hb_state_mutex_.
+  void QueueBundlesLocked(std::vector<KvEvent> events);
 
   // Use live backend capacities where available and retain cached values for missing tiers under
   // caps_mutex_.
@@ -288,6 +315,11 @@ class MasterClient : public MetricSink {
 
   // Owned-key count per tier, aggregated over every registered backend.
   std::map<TierType, uint64_t> OwnedKeyCountsByTier() const;
+
+  // What changed since the last call.
+  std::vector<KvEvent> DrainEvents();
+  // Every key this node owns, as ADDs; drops the changes not drained yet.
+  std::vector<KvEvent> SnapshotOwnedKeys();
 
   // Every live backend, or empty when no registry is bound.
   std::vector<MediumBackend*> Backends() const;

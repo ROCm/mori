@@ -220,6 +220,12 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   void RemoveExternalKvByNodeLocked(const std::string& node_id);
   bool IsClientAliveLocked(const std::string& node_id) const;
 
+  // Held exclusively from marking a node gone until its keys are wiped, and
+  // shared while one registers or sends a full sync.  A node reports its keys the
+  // moment it learns that it was expired; a wipe still running would drop them,
+  // and nothing would ever report them again.  Taken before meta_mutex_.
+  std::shared_mutex node_wipe_mutex_;
+
   // Meta domain: client records + external-kv locations + per-hash hit counts.
   mutable std::shared_mutex meta_mutex_;
 

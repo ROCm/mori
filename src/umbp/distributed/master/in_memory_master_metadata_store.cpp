@@ -282,9 +282,11 @@ bool InMemoryMasterMetadataStore::IsClientAliveLocked(const std::string& node_id
 bool InMemoryMasterMetadataStore::RegisterClient(const ClientRegistration& registration,
                                                  std::chrono::system_clock::time_point now,
                                                  std::chrono::system_clock::duration stale_after) {
+  std::shared_lock wipe_lock(node_wipe_mutex_);
   std::unique_lock lock(meta_mutex_);
 
   auto it = clients_.find(registration.node_id);
+  const bool replaced = it != clients_.end();
   if (it != clients_.end()) {
     const bool is_stale = (now - it->second.last_heartbeat > stale_after) ||
                           (it->second.status == ClientStatus::EXPIRED);
@@ -310,6 +312,10 @@ bool InMemoryMasterMetadataStore::RegisterClient(const ClientRegistration& regis
   record.tags = registration.tags;
 
   clients_[registration.node_id] = std::move(record);
+  lock.unlock();
+  // A node that registers starts over.  One replaced before the reaper got to it
+  // still has the keys it held back then.
+  if (replaced) RemoveBlocksByNodeInShards(registration.node_id);
 
   std::string tags_str;
   for (const auto& t : registration.tags) {
@@ -327,6 +333,7 @@ void InMemoryMasterMetadataStore::UnregisterClient(const std::string& node_id) {
   // external-kv) under meta_mutex_, then the block wipe AFTER releasing it —
   // never nested. Not globally atomic; the brief residue is benign (see the
   // atomicity contract in master_metadata_store.h).
+  std::unique_lock wipe_lock(node_wipe_mutex_);
   {
     std::unique_lock lock(meta_mutex_);
     auto it = clients_.find(node_id);
@@ -346,6 +353,8 @@ HeartbeatResult InMemoryMasterMetadataStore::ApplyHeartbeat(
     bool is_full_sync, const std::map<std::string, LogicalTierCapacity>& logical_caps) {
   // Release meta_mutex_ before applying events so separate shards can advance in parallel.
   bool apply = false;
+  std::shared_lock wipe_lock(node_wipe_mutex_, std::defer_lock);
+  if (is_full_sync) wipe_lock.lock();
   {
     std::unique_lock lock(meta_mutex_);
 
@@ -398,6 +407,7 @@ HeartbeatResult InMemoryMasterMetadataStore::ApplyHeartbeat(
 std::vector<std::string> InMemoryMasterMetadataStore::ExpireStaleClients(
     std::chrono::system_clock::time_point cutoff) {
   std::vector<std::string> dead_nodes;
+  std::unique_lock wipe_lock(node_wipe_mutex_);
   {
     std::unique_lock lock(meta_mutex_);
     for (auto& [node_id, record] : clients_) {

@@ -1156,12 +1156,24 @@ bool PoolClient::Init() {
     master_client_->EnableLocalReadReports(config_.eviction_mode != PeerEvictionMode::kLocal);
     auto status =
         master_client_->RegisterSelf(tier_caps, peer_address, engine_desc_bytes, logical_caps);
-    if (!status.ok()) {
+    const bool registered = status.ok();
+    const bool no_answer = status.error_code() == grpc::StatusCode::UNAVAILABLE ||
+                           status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED;
+    if (no_answer && config_.master_config.auto_heartbeat) {
+      // Setting the pool up can take minutes, and it serves this node without a
+      // master.  Giving up would throw that away and make the order in which
+      // master and nodes start, or come back, matter.
+      MORI_UMBP_ERROR(
+          "[PoolClient] no answer from the master at {} ({}); serving this node alone until it "
+          "answers",
+          config_.master_config.master_address, status.error_message());
+      master_client_->RegisterWhenReachable();
+    } else if (!registered) {
       MORI_UMBP_ERROR("[PoolClient] RegisterSelf failed: {}", status.error_message());
       Shutdown();
       return false;
     }
-    if (self_evicting && !master_client_->PeerDrivenEviction()) {
+    if (registered && self_evicting && !master_client_->PeerDrivenEviction()) {
       MORI_UMBP_WARN(
           "[PoolClient] master predates peer-driven eviction: it may also evict this node in its "
           "rounds, and master_ranked falls back to local LRU");
@@ -1177,7 +1189,7 @@ bool PoolClient::Init() {
     MORI_UMBP_INFO("[PoolClient] eviction mode: {}",
                    kModeNames[static_cast<int>(config_.eviction_mode)]);
     if (config_.master_config.auto_heartbeat) master_client_->StartHeartbeat();
-    if (tiered_placement && !master_client_->SupportsMaxAllocatableCapacity()) {
+    if (registered && tiered_placement && !master_client_->SupportsMaxAllocatableCapacity()) {
       MORI_UMBP_WARN(
           "[PoolClient] Master lacks max_allocatable_bytes support; tiered placement remains "
           "enabled but capacity advertisement is limited to the first instance per tier");
