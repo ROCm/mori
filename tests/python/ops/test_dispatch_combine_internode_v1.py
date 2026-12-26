@@ -74,6 +74,7 @@ def _make_internode_v1_config(
     max_total_recv_tokens=0,
     quant_type="none",
     combine_data_type=None,
+    use_external_inp_buf=True,
 ):
     kernel_type, block_num, rdma_block_num, warp_num_per_block = _KERNEL_CONFIGS[
         kernel_type_str
@@ -99,6 +100,7 @@ def _make_internode_v1_config(
         gpu_per_node=gpu_per_node,
         max_total_recv_tokens=max_total_recv_tokens,
         quant_type=quant_type,
+        use_external_inp_buf=use_external_inp_buf,
     )
 
 
@@ -118,6 +120,8 @@ def _test_dispatch_combine(
     routing=None,
     use_max_token_num=False,
     check_results=True,
+    use_external_inp_buf=True,
+    weightless=False,
 ):
     config = _make_internode_v1_config(
         rank=rank,
@@ -132,6 +136,7 @@ def _test_dispatch_combine(
         scale_dim=scale_dim,
         scale_type_size=scale_type_size,
         max_total_recv_tokens=max_total_recv_tokens,
+        use_external_inp_buf=use_external_inp_buf,
     )
     run_ep_dispatch_combine_test(
         config,
@@ -139,6 +144,7 @@ def _test_dispatch_combine(
         use_max_token_num=use_max_token_num,
         routing=routing,
         check_results=check_results,
+        weightless=weightless,
     )
 
 
@@ -155,6 +161,13 @@ def _test_dispatch_combine(
 # gpu_per_node=8: 1 node × 8 GPUs (exercises intranode paths within the kernels)
 # gpu_per_node=4: 2 nodes × 4 GPUs (exercises actual internode/RDMA paths)
 @pytest.mark.parametrize("gpu_per_node", (8,))
+# Zero-copy writes the expert output straight into the registered combine buffer. Without combine
+# weights EpCombineSync is not launched at all; with weights it only stages the weights.
+@pytest.mark.parametrize(
+    "zero_copy, weightless",
+    ((False, False), (True, False), (True, True)),
+    ids=("copy", "zero_copy", "zero_copy_weightless"),
+)
 def test_dispatch_combine(
     torch_dist_process_manager,
     world_size,
@@ -167,6 +180,8 @@ def test_dispatch_combine(
     num_experts_per_rank,
     num_experts_per_token,
     gpu_per_node,
+    zero_copy,
+    weightless,
 ):
     for _ in range(world_size):
         torch_dist_process_manager.task_queue.put(
@@ -186,6 +201,9 @@ def test_dispatch_combine(
                     0,  # max_total_recv_tokens
                     None,  # routing
                     True,  # use_max_token_num
+                    True,  # check_results
+                    not zero_copy,  # use_external_inp_buf
+                    weightless,
                 ],
             )
         )
