@@ -597,9 +597,9 @@ blocks of its node's store the master has named, every 8,192.
   drop keys, nodes that report what their stores gain and stores that ask
   what to drop and drop it, all at once; the directory ends with what the
   servers hold.
-- Checked while writing this: each of 99 small changes that break one of
-  the above (38 in the pool manager, 45 in the directory, 5 in the client, 6
-  in the index, 5 in the wiring) makes at least one of these tests fail.
+- Checked while writing this: each of 112 small changes that break one of
+  the above (41 in the pool manager, 53 in the directory, 6 in the client, 6
+  in the index, 6 in the wiring) makes at least one of these tests fail.
 
 ## 10. Known limits
 

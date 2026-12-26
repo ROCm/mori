@@ -373,6 +373,9 @@ TEST_F(L1MasterRpcTest, AStoreIsNamedWhatAnotherServersPoolHolds) {
   // The node of p's store. d loads "a" from it before the node has reported
   // the block, "b" after, and works with both; nobody holds "c".
   StoreNode node = BringStoreNode("p");
+  // (Asked with nothing to name, the master goes through all it has, and does
+  // not again for 30 s: what follows it knows from what it is told.)
+  EXPECT_TRUE(p.pools->ReleaseToStore(10 * 20).empty());
   std::vector<uint32_t> held;
   const auto load = [&](const std::string& key) {
     store->Seed(key);
