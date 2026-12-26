@@ -171,21 +171,24 @@ jobs:
         # The only glibc 2.28 the wheels meet in this workflow: the test jobs run on
         # Ubuntu, and auditwheel's check is static and skips the excluded
         # ROCm/libdrm/libnuma. This resolves every packaged library against EL8's
-        # glibc and libstdc++ for real. mori.io/ops/ccl import torch, so they stay out.
+        # glibc and libstdc++ for real.
         # The bitcode image is the only ROCm 7.2 here: a wheel built against a newer
         # ROCm must not need a symbol that 7.2 lacks.
         run: |
           PYTAG=cp$(echo "${{ matrix.python }}" | tr -d .)
-          for IMG in $IMAGE rocm/mori:manylinux-rocm7.2.4; do
-            echo "=== $IMG ==="
-            $CT run --rm -v ${{ runner.temp }}/dist-pypi:/tmp/dist-pypi $IMG bash -c "
+          check() {  # check <image> <whether its ROCr has the batch copy>
+            echo "=== $1 ==="
+            $CT run --rm -v ${{ runner.temp }}/dist-pypi:/tmp/dist-pypi \
+              -v $GITHUB_WORKSPACE/tools:/tmp/tools:ro $1 bash -c "
               set -e
               PY=/opt/python/${PYTAG}-${PYTAG}/bin/python
               \$PY -m pip install -q /tmp/dist-pypi/*.whl
               cd /tmp
-              \$PY -c 'import ctypes, glob, os, mori.cpp, mori.cco.cco, mori.jit, mori.shmem, mori.umbp; [ctypes.CDLL(p, os.RTLD_NOW) for p in glob.glob(os.path.dirname(mori.__file__) + \"/lib*.so\")]'
+              \$PY tools/check_wheel_load.py --batch-copy $2
             "
-          done
+          }
+          check $IMAGE on
+          check rocm/mori:manylinux-rocm7.2.4 off
 
       - name: Upload CI test wheel (amd_mori)
         uses: actions/upload-artifact@v4

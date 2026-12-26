@@ -25,8 +25,11 @@
 // HSA_SDMA_LINEAR_B2B once, when it initialises, so main() sets both variables
 // before anything touches HIP.  Needs a GPU and ROCr's batch copy; skips without.
 
+#include <dlfcn.h>
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
+#include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
 #include <sys/mman.h>
 
 #include <algorithm>
@@ -359,7 +362,14 @@ TEST(HsaBatchCopy, RequestedIgnoresEmptyZeroOffAndFalse) {
     }
     return HsaBatchCopyRequested();
   };
-  if (!requested("1")) GTEST_SKIP() << "no ROCr batch copy in this build";
+  // Asked of ROCr itself, so that a wrong RocrHasBatchCopy() fails here instead of skipping.
+#ifdef HSA_AMD_MEMORY_COPY_OP_VERSION
+  const bool available = ::dlsym(RTLD_DEFAULT, "hsa_amd_memory_async_batch_copy") != nullptr;
+#else
+  const bool available = false;
+#endif
+  ASSERT_EQ(requested("1"), available);
+  if (!available) GTEST_SKIP() << "no ROCr batch copy here";
   EXPECT_TRUE(requested("on"));
   EXPECT_FALSE(requested(nullptr));
   EXPECT_FALSE(requested(""));

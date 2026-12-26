@@ -43,6 +43,7 @@
 #include "mori/utils/host_utils.hpp"
 #include "src/io/fabric/copy_plan.hpp"
 #include "src/io/fabric/copy_test_hooks.hpp"
+#include "src/io/fabric/hsa_agents.hpp"
 #include "src/io/fabric/sdma_completion.hpp"
 #include "src/io/fabric/sdma_copy.hpp"
 
@@ -482,7 +483,7 @@ FabricBackend::FabricBackend(EngineKey k, const IOEngineConfig& /*engConfig*/,
       config(beConfig),
       myPid(static_cast<int>(getpid())),
       fabricCopyMaxBlocks_(ReadFabricCopyMaxBlocks()),
-      fabricCopySdma_(fabric::EnvAsks("MORI_IO_FABRIC_COPY_SDMA")) {
+      fabricCopySdma_(fabric::EnvAsks("MORI_IO_FABRIC_COPY_SDMA") && fabric::RocrHasBatchCopy()) {
   char hostname[HOST_NAME_MAX];
   gethostname(hostname, HOST_NAME_MAX);
   myHostname = std::string(hostname);
@@ -496,6 +497,10 @@ FabricBackend::FabricBackend(EngineKey k, const IOEngineConfig& /*engConfig*/,
     MORI_IO_INFO(
         "FABRIC: MORI_IO_FABRIC_COPY_SDMA: copies go to the SDMA engines, and to the "
         "copy kernel when those do not start one");
+  } else if (fabric::EnvAsks("MORI_IO_FABRIC_COPY_SDMA")) {
+    MORI_IO_WARN(
+        "FABRIC: MORI_IO_FABRIC_COPY_SDMA is set but this ROCr has no "
+        "hsa_amd_memory_async_batch_copy, keeping the copy kernel");
   }
   Initialize();
   if (fabricCopySdma_) {

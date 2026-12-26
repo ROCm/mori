@@ -28,11 +28,6 @@
 #include <mutex>
 #include <vector>
 
-#ifdef HSA_AMD_MEMORY_COPY_OP_VERSION
-// Weak: a library built with these headers must still load on a ROCr without it (ROCm 7.2).
-#pragma weak hsa_amd_memory_async_batch_copy
-#endif
-
 namespace mori::io::fabric {
 
 // What a caller of ROCr's batch copy (hsa_amd_memory_async_batch_copy) needs
@@ -42,8 +37,14 @@ namespace mori::io::fabric {
 // submitted, waited for and given up on stays with each of them.
 
 // Whether both the headers of this build and the running ROCr have the batch
-// copy; nothing may call it otherwise. Makes no HIP or HSA call.
+// copy (ROCm 7.2's does not). Makes no HIP or HSA call.
 bool RocrHasBatchCopy();
+
+#ifdef HSA_AMD_MEMORY_COPY_OP_VERSION
+// hsa_amd_memory_async_batch_copy for one op. Only where RocrHasBatchCopy(), and
+// only through here: a direct call makes the library need the symbol to load.
+hsa_status_t RocrBatchCopy(hsa_amd_memory_copy_op_t* op);
+#endif
 
 // HIP device ordinal -> HSA agent, and the host's agent.
 struct HsaAgents {
