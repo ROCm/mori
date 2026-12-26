@@ -288,6 +288,15 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
       out->set_peer_held_evictions(stats.peer_held_evictions);
       out->set_peer_holds_calls(stats.peer_holds_calls);
       out->set_peer_holds_keys(stats.peer_holds_keys);
+      out->set_store_rechecked_slots(stats.store_rechecked_slots);
+      out->set_store_recheck_missing_slots(stats.store_recheck_missing_slots);
+      out->set_store_recheck_touched_slots(stats.store_recheck_touched_slots);
+      out->set_store_rechecked_at_eviction_slots(stats.store_rechecked_at_eviction_slots);
+      out->set_store_unchecked_evictions(stats.store_unchecked_evictions);
+      out->set_store_dedup_slots(stats.store_dedup_slots);
+      out->set_store_dedup_refreshed_slots(stats.store_dedup_refreshed_slots);
+      out->set_store_dedup_rewritten_slots(stats.store_dedup_rewritten_slots);
+      out->set_store_dedup_unconfirmed_slots(stats.store_dedup_unconfirmed_slots);
     }
     return grpc::Status::OK;
   }
@@ -783,6 +792,15 @@ Status L1Client::Stats(std::vector<PoolStats>* out) {
     stats.peer_held_evictions = in.peer_held_evictions();
     stats.peer_holds_calls = in.peer_holds_calls();
     stats.peer_holds_keys = in.peer_holds_keys();
+    stats.store_rechecked_slots = in.store_rechecked_slots();
+    stats.store_recheck_missing_slots = in.store_recheck_missing_slots();
+    stats.store_recheck_touched_slots = in.store_recheck_touched_slots();
+    stats.store_rechecked_at_eviction_slots = in.store_rechecked_at_eviction_slots();
+    stats.store_unchecked_evictions = in.store_unchecked_evictions();
+    stats.store_dedup_slots = in.store_dedup_slots();
+    stats.store_dedup_refreshed_slots = in.store_dedup_refreshed_slots();
+    stats.store_dedup_rewritten_slots = in.store_dedup_rewritten_slots();
+    stats.store_dedup_unconfirmed_slots = in.store_dedup_unconfirmed_slots();
     out->push_back(std::move(stats));
   }
   return Status{};

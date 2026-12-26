@@ -598,6 +598,12 @@ inline std::chrono::milliseconds ResolveBusyRetryTimeout() {
   return std::chrono::milliseconds(std::min<uint64_t>(ms, 300000));
 }
 
+// How long BatchRefresh waits for another node to answer RefreshKeys.  The L1
+// pools make that call inside an eviction when their writer ahead has not got
+// to a block first, so a node that does not answer must not hold it up for
+// long: its keys are then reported as not stored, and written again.
+constexpr std::chrono::seconds kRefreshDeadline{2};
+
 // Check-after-read for remote readers (#749).  On by default;
 // UMBP_REMOTE_READ_VALIDATE=0 turns it off for an A/B of its cost, which also
 // reopens the window where a read returns another key's bytes as a hit.
@@ -2030,7 +2036,8 @@ bool PoolClient::BuildRangesToContiguousItems(const std::vector<ObjectRange>& ra
 
 void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteRequest>& requests,
                                             std::vector<bool>* results, double* committed_bytes,
-                                            const RangedPhaseSinks* sinks_or_null) {
+                                            const RangedPhaseSinks* sinks_or_null,
+                                            std::vector<bool>* duplicates, bool accept_in_flight) {
   static const RangedPhaseSinks kNoSinks;
   const RangedPhaseSinks& sinks = sinks_or_null != nullptr ? *sinks_or_null : kNoSinks;
   if (requests.empty()) return;
@@ -2090,8 +2097,10 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
     MediumBackend* const backend = backend_of[r];
     const auto& request = requests[r];
     const AllocateResult& alloc_res = allocations[r].allocation;
-    if (alloc_res.outcome == AllocateOutcome::kSuccessAlreadyExists || allocations[r].in_flight) {
+    if (alloc_res.outcome == AllocateOutcome::kSuccessAlreadyExists ||
+        (accept_in_flight && allocations[r].in_flight)) {
       (*results)[request.result_index] = true;
+      if (duplicates != nullptr) (*duplicates)[request.result_index] = true;
       continue;
     }
     if (alloc_res.outcome != AllocateOutcome::kSuccessAllocated) continue;
@@ -4310,9 +4319,14 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
                                              const std::vector<std::vector<const void*>>& srcs,
                                              const std::vector<std::vector<size_t>>& sizes,
                                              const std::vector<std::vector<size_t>>& dst_offsets,
-                                             const KeyClasses* classes) {
+                                             const KeyClasses* classes,
+                                             std::vector<bool>* duplicates) {
   const size_t n = keys.size();
   std::vector<bool> results(n, false);
+  // Which keys are answered true without a copy: by the master's index, by
+  // this node's pool, or by the node a key was routed to (stored already, or
+  // another writer's put of it in flight).
+  if (duplicates != nullptr) duplicates->assign(n, false);
   if (!initialized_ || n == 0 || object_sizes.size() != n ||
       !RangeBatchShapeValid(n, srcs, sizes, dst_offsets)) {
     return results;
@@ -4392,6 +4406,7 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
     const auto& route = *routes[r];
     if (route.outcome == RoutePutOutcome::kAlreadyExists) {
       results[original] = true;
+      if (duplicates != nullptr) (*duplicates)[original] = true;
       continue;
     }
     if (route.node_id != config_.master_config.node_id) {
@@ -4420,7 +4435,7 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
       sinks = {&dbg->resolve, &dbg->classify, &dbg->build, &dbg->commit, &dbg->items, &steps};
     }
     ExecuteLocalPutRangesBatch(local_writes, &results, &local_bytes,
-                               dbg != nullptr ? &sinks : nullptr);
+                               dbg != nullptr ? &sinks : nullptr, duplicates);
   }
   if (dbg != nullptr) {
     // The sub-phases above are all timed inside the xfer window, so xfer alone
@@ -4473,6 +4488,9 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
           results[item.index] = outcomes[item.index] != PutEntryOutcome::kFailed;
           if (outcomes[item.index] == PutEntryOutcome::kSucceeded)
             remote_bytes += static_cast<double>(item.size);
+          if (duplicates != nullptr && outcomes[item.index] == PutEntryOutcome::kAlreadyExists) {
+            (*duplicates)[item.index] = true;
+          }
         }
       }
     }
@@ -4627,6 +4645,9 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
         if (outcomes[j] == PutEntryOutcome::kSucceeded) {
           remote_bytes += static_cast<double>(sub_sizes[j]);
         }
+        if (duplicates != nullptr && outcomes[j] == PutEntryOutcome::kAlreadyExists) {
+          (*duplicates)[sub_originals[j]] = true;
+        }
       }
     }
     pos = end;
@@ -4637,6 +4658,56 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
       recorded[i] = results[i] ? benchmark::WorkloadTraceOutcome::kSuccess
                                : benchmark::WorkloadTraceOutcome::kFailure;
     }
+    workload_recorder_->RecordBatchPut(keys, object_sizes, recorded);
+  }
+  return results;
+}
+
+std::vector<bool> PoolClient::BatchPutRangesHere(
+    const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
+    const std::vector<std::vector<const void*>>& srcs,
+    const std::vector<std::vector<size_t>>& sizes,
+    const std::vector<std::vector<size_t>>& dst_offsets) {
+  const size_t n = keys.size();
+  std::vector<bool> results(n, false);
+  if (!initialized_ || n == 0 || object_sizes.size() != n ||
+      !RangeBatchShapeValid(n, srcs, sizes, dst_offsets)) {
+    return results;
+  }
+  // Every key goes to this node's medium, as a put does when there is no
+  // master to ask: the master is not asked here because its answer is the
+  // one being corrected.  The pool's own allocation still deduplicates, so a
+  // key this node does hold is answered for without a copy, and rightly.
+  std::vector<std::optional<RoutePutResult>> routes;
+  RouteAllPutsLocally(n, &routes);
+  std::vector<LocalRangeWriteRequest> local_writes;
+  local_writes.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    if (!RangesTileObject(object_sizes[i], sizes[i], dst_offsets[i])) {
+      MORI_UMBP_ERROR("[PoolClient] BatchPutRangesHere: ranges do not tile key='{}' size={}",
+                      keys[i], object_sizes[i]);
+      continue;
+    }
+    local_writes.push_back({i, &keys[i], object_sizes[i],
+                            MakeWriteRanges(srcs[i], sizes[i], dst_offsets[i]), routes[i]->tier,
+                            routes[i]->logical_tier});
+  }
+  double local_bytes = 0.0;
+  ExecuteLocalPutRangesBatch(local_writes, &results, &local_bytes, nullptr, nullptr,
+                             /*accept_in_flight=*/false);
+  static std::atomic<uint64_t> here_calls{0};
+  const uint64_t call = ++here_calls;
+  if (call <= 10 || call % 1000 == 0) {
+    MORI_UMBP_INFO(
+        "[PoolClient] BatchPutRangesHere call {}: {} keys the cluster was said to hold and no "
+        "node confirmed, {} stored on this node",
+        call, n, static_cast<size_t>(std::count(results.begin(), results.end(), true)));
+  }
+  if (workload_recorder_ != nullptr) {
+    std::vector<benchmark::WorkloadTraceOutcome> recorded(results.size());
+    for (size_t i = 0; i < results.size(); ++i)
+      recorded[i] = results[i] ? benchmark::WorkloadTraceOutcome::kSuccess
+                               : benchmark::WorkloadTraceOutcome::kFailure;
     workload_recorder_->RecordBatchPut(keys, object_sizes, recorded);
   }
   return results;
@@ -5826,6 +5897,197 @@ std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys,
     if (remote[j]) out[unknown_indices[j]] = true;
   }
   return out;
+}
+
+std::vector<bool> PoolClient::BatchRefresh(const std::vector<std::string>& keys) {
+  std::vector<bool> held(keys.size(), false);
+  if (!initialized_ || keys.empty()) return held;
+
+  // One remote budget includes routing, connection establishment and every
+  // peer/chunk. A slow node must not multiply an eviction's wait by the number
+  // of peers, and a hung master must not bypass the budget.
+  const auto deadline = std::chrono::system_clock::now() + kRefreshDeadline;
+
+  // This node's copies: found and renewed in its own media, nothing leased.
+  std::vector<size_t> elsewhere;
+  if (default_pool_ != nullptr) {
+    const std::vector<bool> here = default_pool_->Refresh(keys);
+    // In the master eviction modes victims follow the master's recency, which
+    // hears of uses of this node's copies only through these reports.
+    const bool report = master_client_ != nullptr && master_client_->ReportsLocalReads();
+    std::vector<std::string> local;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (i < here.size() && here[i]) {
+        held[i] = true;
+        if (report) local.push_back(keys[i]);
+      } else {
+        elsewhere.push_back(i);
+      }
+    }
+    if (!local.empty()) master_client_->NoteLocalReads(local);
+  } else {
+    elsewhere.resize(keys.size());
+    std::iota(elsewhere.begin(), elsewhere.end(), 0);
+  }
+  const size_t local_hits = keys.size() - elsewhere.size();
+
+  // The rest are wherever the master placed them, if anywhere.  The master
+  // only names the node: its index learns of a drop on that node a heartbeat
+  // late, so the node itself answers for its copy, and renews it.  The route
+  // counts as an access in the master's index, which is what a renewal should
+  // do there, and takes the index's own short lease
+  // (UMBP_LEASE_DURATION_SEC): the master then leaves the key off its victim
+  // lists for that long.  No node is asked to hold anything.
+  size_t routed = 0;
+  size_t remote_hits = 0;
+  size_t failed_calls = 0;
+  size_t unasked = 0;  // keys whose node, or the master, did not answer
+  std::string failure;
+  if (!elsewhere.empty() && HasMaster()) {
+    std::vector<std::string> route_keys;
+    route_keys.reserve(elsewhere.size());
+    for (size_t i : elsewhere) route_keys.push_back(keys[i]);
+    const std::unordered_set<std::string> excludes{config_.master_config.node_id};
+    std::vector<std::optional<RouteGetResult>> routes;
+    const grpc::Status status =
+        master_client_->BatchRouteGet(route_keys, excludes, &routes, deadline);
+    if (!status.ok()) {
+      ++failed_calls;
+      unasked += elsewhere.size();
+      failure = "master: " + status.error_message();
+    } else {
+      routes.resize(route_keys.size());
+      struct Target {
+        std::string peer_address;
+        std::vector<size_t> indices;  // into `keys`
+      };
+      std::map<std::string, Target> by_node;
+      for (size_t r = 0; r < elsewhere.size(); ++r) {
+        if (!routes[r].has_value() || routes[r]->node_id.empty()) continue;
+        Target& target = by_node[routes[r]->node_id];
+        target.peer_address = routes[r]->peer_address;
+        target.indices.push_back(elsewhere[r]);
+        ++routed;
+      }
+      struct RefreshCall {
+        std::string node_id;
+        std::vector<size_t> indices;
+        ::umbp::RefreshKeysRequest request;
+        ::umbp::RefreshKeysResponse response;
+        grpc::ClientContext context;
+        grpc::Status status;
+        std::unique_ptr<::umbp::UMBPPeer::Stub> stub;
+        std::unique_ptr<grpc::ClientAsyncResponseReader<::umbp::RefreshKeysResponse>> reader;
+      };
+      grpc::CompletionQueue completions;
+      std::vector<std::unique_ptr<RefreshCall>> calls;
+      constexpr size_t kKeysPerCall = 256;
+      constexpr size_t kBytesPerCall = 1024 * 1024;
+      constexpr size_t kConcurrentCalls = 16;
+      for (const auto& [node_id, target] : by_node) {
+        // Refresh is a control-only operation: it needs neither GetPeerInfo nor
+        // a transfer-engine handshake. Both can otherwise wait without a bound.
+        PeerConnection& peer = GetOrConnectPeer(node_id, target.peer_address);
+        std::shared_ptr<grpc::Channel> channel;
+        {
+          std::lock_guard<std::mutex> lock(peer.refresh_mutex);
+          if (!peer.refresh_channel)
+            peer.refresh_channel = grpc::CreateCustomChannel(
+                target.peer_address, grpc::InsecureChannelCredentials(), GrpcChannelArgs());
+          channel = peer.refresh_channel;
+        }
+        for (size_t begin = 0; begin < target.indices.size();) {
+          auto call = std::make_unique<RefreshCall>();
+          call->node_id = node_id;
+          call->stub = ::umbp::UMBPPeer::NewStub(channel);
+          size_t bytes = 0;
+          while (begin < target.indices.size() && call->indices.size() < kKeysPerCall) {
+            const size_t index = target.indices[begin];
+            const size_t encoded = keys[index].size() + 16;
+            if (!call->indices.empty() && bytes + encoded > kBytesPerCall) break;
+            ++begin;
+            if (encoded > kBytesPerCall) {
+              ++unasked;
+              ++failed_calls;
+              failure = node_id + ": key exceeds refresh request limit";
+              continue;
+            }
+            bytes += encoded;
+            call->indices.push_back(index);
+            call->request.add_keys(keys[index]);
+          }
+          if (!call->indices.empty()) calls.push_back(std::move(call));
+        }
+      }
+      size_t next = 0, pending = 0;
+      const auto submit = [&] {
+        while (next < calls.size() && pending < kConcurrentCalls &&
+               std::chrono::system_clock::now() < deadline) {
+          RefreshCall& call = *calls[next++];
+          call.context.set_deadline(deadline);
+          call.reader = call.stub->AsyncRefreshKeys(&call.context, call.request, &completions);
+          call.reader->Finish(&call.response, &call.status, &call);
+          ++pending;
+        }
+      };
+      submit();
+      while (pending != 0) {
+        void* tag = nullptr;
+        bool ok = false;
+        if (!completions.Next(&tag, &ok)) break;
+        --pending;
+        auto& call = *static_cast<RefreshCall*>(tag);
+        if (!ok || !call.status.ok() || call.response.held_size() != call.request.keys_size()) {
+          ++failed_calls;
+          unasked += call.indices.size();
+          failure = call.node_id + ": " +
+                    (call.status.ok() ? "missing or malformed refresh response"
+                                      : call.status.error_message());
+        } else {
+          for (int j = 0; j < call.response.held_size(); ++j) {
+            if (!call.response.held(j)) continue;
+            held[call.indices[static_cast<size_t>(j)]] = true;
+            ++remote_hits;
+          }
+        }
+        submit();
+      }
+      // Calls not submitted before the budget expired stay unconfirmed.
+      for (; next < calls.size(); ++next) {
+        ++failed_calls;
+        unasked += calls[next]->indices.size();
+        failure = "refresh deadline exhausted";
+      }
+      completions.Shutdown();
+      void* tag = nullptr;
+      bool ok = false;
+      while (completions.Next(&tag, &ok)) {
+      }
+    }
+  }
+
+  // Enough to tell, in a server's log, that the call is made and what it
+  // finds: the first few, then a sample; every failure of a node to answer,
+  // sampled the same way.
+  static std::atomic<uint64_t> refresh_calls{0};
+  static std::atomic<uint64_t> refresh_failures{0};
+  const uint64_t call = ++refresh_calls;
+  if (failed_calls != 0) {
+    const uint64_t failures = ++refresh_failures;
+    if (failures <= 10 || failures % 1000 == 0) {
+      MORI_UMBP_WARN(
+          "[PoolClient] BatchRefresh call {}: {} of {} keys could not be asked about ({} calls "
+          "failed, last: {}); they are reported as not stored",
+          call, unasked, keys.size(), failed_calls, failure);
+    }
+  }
+  if (call <= 10 || call % 2000 == 0) {
+    MORI_UMBP_INFO(
+        "[PoolClient] BatchRefresh call {}: {} keys, {} held and renewed here, {} routed to "
+        "other nodes of which {} held and renewed there, {} not stored",
+        call, keys.size(), local_hits, routed, remote_hits, keys.size() - local_hits - remote_hits);
+  }
+  return held;
 }
 
 size_t PoolClient::BatchTouch(const std::vector<std::string>& keys) {

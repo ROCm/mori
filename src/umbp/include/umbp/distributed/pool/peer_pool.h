@@ -226,6 +226,13 @@ class PeerPool {
 
   // Refresh recency on each copy, record class touches and return the number of copies touched.
   size_t BatchTouch(const std::vector<std::string>& keys);
+  // BatchContains and, for what it found, BatchTouch: which of the keys this
+  // node holds, each of those counted as just used.  For a holder elsewhere
+  // (IUMBPClient::BatchRefresh, the peer service's RefreshKeys) that is about
+  // to let go of its own copy.  Unlike Lookup it leases nothing, so the keys
+  // stay as evictable as they were, only last in line.  A key evicted between
+  // the two steps is reported held, as one evicted just after would be.
+  std::vector<bool> Refresh(const std::vector<std::string>& keys);
 
   // After a remote reader's copy: is each (backend, key, generation) it was
   // resolved against still the copy here?  False when the backend is gone or
