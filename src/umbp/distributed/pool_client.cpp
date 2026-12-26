@@ -6171,7 +6171,7 @@ bool PoolClient::EnsurePeerServiceConnection(PeerConnection& peer) {
   }
 
   auto channel = grpc::CreateCustomChannel(peer.peer_address, grpc::InsecureChannelCredentials(),
-                                           GrpcChannelArgs());
+                                           PeerChannelArgs());
   auto stub = ::umbp::UMBPPeer::NewStub(channel);
   if (!hydrate_from_peer(stub.get())) {
     return false;

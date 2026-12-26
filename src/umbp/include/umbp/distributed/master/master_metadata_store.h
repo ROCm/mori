@@ -210,10 +210,11 @@ class IMasterMetadataStore {
       const std::map<TierType, TierCapacity>& caps, const std::vector<KvEvent>& events,
       bool is_full_sync, const std::map<std::string, LogicalTierCapacity>& logical_caps = {}) = 0;
 
-  // Mark stale ALIVE clients EXPIRED and remove their external KV entries under the metadata lock.
-  // Then clear their block locations per shard and return the affected node IDs.
+  // Mark stale ALIVE clients EXPIRED, and those in `gone` whatever their last heartbeat, and remove
+  // their external KV entries under the metadata lock. Then clear their block locations per shard
+  // and return the affected node IDs.
   virtual std::vector<std::string> ExpireStaleClients(
-      std::chrono::system_clock::time_point cutoff) = 0;
+      std::chrono::system_clock::time_point cutoff, const std::vector<std::string>& gone = {}) = 0;
 
   // ===================================================================
   // External-KV writes — alive-check + mutation atomic together.
