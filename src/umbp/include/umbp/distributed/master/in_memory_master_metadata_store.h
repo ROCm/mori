@@ -72,6 +72,11 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
     blocks_gone_ = std::move(observer);
     blocks_gone_listening_ = std::move(listening);
   }
+  void SetBlocksStoredObserver(BlocksStoredObserver observer,
+                               std::function<bool()> listening = {}) override {
+    blocks_stored_ = std::move(observer);
+    blocks_stored_listening_ = std::move(listening);
+  }
 
   // --- Cross-store writes ---
   bool RegisterClient(const ClientRegistration& registration,
@@ -240,6 +245,10 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   bool NotesBlocksGone() const {
     return blocks_gone_ && (!blocks_gone_listening_ || blocks_gone_listening_());
   }
+  // Likewise the keys a node is said to have.
+  BlocksStoredObserver blocks_stored_;
+  std::function<bool()> blocks_stored_listening_;
+  void NoteBlocksStored(const std::string& node_id, const std::vector<KvEvent>& events) const;
 };
 
 }  // namespace mori::umbp

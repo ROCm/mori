@@ -49,10 +49,10 @@ namespace mori::umbp::standalone {
 // from what the pools hold. A master that does not know the call is probed
 // at a longer interval.
 //
-// `Locate` is the one call made on another thread, a fetch's, and only with
-// `locate` on: it never waits longer than `locate_deadline`, is not made
-// while the master does not answer, and is left alone for `locate_retry`
-// after it failed.
+// Two calls are made on other threads: `Locate` on a fetch's, and only with
+// `locate` on, and `Duplicates` on the one the store evicts on. Neither waits
+// longer than its deadline or is made while the master does not answer, and
+// each is left alone for a while after it failed.
 class L1MasterClient final : public l1::MasterApi {
  public:
   struct Config {
@@ -73,6 +73,8 @@ class L1MasterClient final : public l1::MasterApi {
     std::chrono::milliseconds unsupported_interval{30000};
     std::chrono::milliseconds locate_deadline{200};
     std::chrono::milliseconds locate_retry{5000};
+    std::chrono::milliseconds duplicates_deadline{200};
+    std::chrono::milliseconds duplicates_retry{1000};
   };
 
   // `pools` must outlive the client's thread: `Stop` before it goes.
@@ -89,6 +91,7 @@ class L1MasterClient final : public l1::MasterApi {
 
   bool Locate(const std::string& space, const std::vector<std::string>& keys,
               std::vector<uint32_t>* holders, uint32_t* unknown) override;
+  bool Duplicates(size_t max_keys, std::vector<l1::MasterReply::Keys>* named) override;
 
   // Whether the last batch was answered, and how many have been: for tests
   // and logs.
@@ -107,6 +110,7 @@ class L1MasterClient final : public l1::MasterApi {
   std::atomic<bool> connected_{false};
   std::atomic<uint64_t> answered_{0};
   std::atomic<int64_t> locate_not_before_ns_{0};
+  std::atomic<int64_t> duplicates_not_before_ns_{0};
   std::mutex mutex_;
   std::condition_variable wake_;
   bool stopping_ = false;

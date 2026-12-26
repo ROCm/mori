@@ -83,8 +83,17 @@ class LoopMaster final : public MasterApi {
     }
     return true;
   }
+  bool Duplicates(size_t max_keys, std::vector<MasterReply::Keys>* named) override {
+    ++duplicates;
+    if (down) return false;
+    for (auto& run : (*directory_)->Duplicates(node_, max_keys)) {
+      named->push_back({run.space, run.keys});
+    }
+    return true;
+  }
   std::vector<std::string> peers;  // names, in ConfigurePeers order
   std::atomic<int> locates{0};
+  std::atomic<int> duplicates{0};
   std::atomic<bool> down{false};
 
  private:
@@ -298,15 +307,33 @@ class L1MasterTest : public ::testing::Test {
   }
 
   // The master's directory. No server is ever dropped for being silent here:
-  // the tests of that are the directory's own.
-  static std::unique_ptr<L1Directory> NewDirectory() {
+  // the tests of that are the directory's own. What is stored is stored on
+  // `store_node`, and may be named to it at once.
+  std::unique_ptr<L1Directory> NewDirectory() {
     L1Directory::Options options;
     options.session_ttl = std::chrono::hours(1);
+    options.duplicate_after = std::chrono::milliseconds(0);
+    options.stored_on = [this](const std::string& store_key) -> std::vector<std::string> {
+      if (!store->Has(store_key.substr(store_key.rfind('/') + 1))) return {};
+      return {store_node};
+    };
     return std::make_unique<L1Directory>(options);
+  }
+  // The store on `server`'s node has to evict `count` blocks: what it is
+  // named to drop first.
+  std::vector<std::string> Victims(Server& server, size_t count) {
+    std::vector<std::string> keys;
+    for (const auto& named : server.pools->ReleaseToStore(count * 20)) {
+      EXPECT_EQ(named.space, Space(server));
+      EXPECT_EQ(named.key_bytes, 20u);  // a slot of `kLayout`
+      keys.insert(keys.end(), named.keys.begin(), named.keys.end());
+    }
+    return keys;
   }
 
   std::shared_ptr<Arenas> arenas;
   std::shared_ptr<SharedStore> store;
+  std::string store_node = "p";
   std::unique_ptr<L1Directory> directory = NewDirectory();
   std::vector<std::unique_ptr<Server>> servers;
   std::map<std::string, std::string> handles;
@@ -615,8 +642,10 @@ TEST_F(L1MasterTest, AStoreDropOnAnotherNodeReachesTheServerThatHoldsTheBlock) {
   store->Erase("b");
   directory->StoreDropped({standalone::L1StoreKey(Space(p), "a")});
   PumpAll();
-  // "a" is written again before its last L1 copy goes; "b" is still believed
+  // "a" is asked about again, a moment later so that the others have heard,
+  // and written again before its last L1 copy goes; "b" is still believed
   // stored, which is what loses it.
+  clock_ms += 250;
   ASSERT_TRUE(Eventually([&] { return store->Has("a"); }));
   EXPECT_EQ(store->Offers("a"), 2);
   // The counters of this node's own store's drops are not of this one.
@@ -1064,7 +1093,7 @@ TEST_F(L1MasterTest, AKeyTheOtherServerHasWrittenIsOfferedHereToo) {
   EXPECT_EQ(Stats(p).lost_slots + Stats(d).lost_slots, 0u);
 }
 
-TEST_F(L1MasterTest, ABlockLoadedAndRemovedHereIsPutBackHereWhenTheOtherServerHadWrittenIt) {
+TEST_F(L1MasterTest, ABlockLoadedAndRemovedHereIsPutBackHereWhileTheOtherServerHasNotHeard) {
   ServerOptions loader;
   loader.remove_on_load = true;
   loader.remove_delay_ms = 400;
@@ -1088,9 +1117,9 @@ TEST_F(L1MasterTest, ABlockLoadedAndRemovedHereIsPutBackHereWhenTheOtherServerHa
   // for the master to have told of the removal.
   EXPECT_TRUE(StaysUnwritten("a"));
   EXPECT_EQ(Stats(d).unstored_slots, 0u);
-  // The master tells both. p hears first and asks again: d's copy is one d
-  // wrote, and d writes it again only when it goes, so the key is p's and p
-  // puts the block back at once.
+  // The master tells both. p hears first and asks again: d still believes
+  // the block stored and would not write it, so the key is p's and p puts
+  // the block back at once.
   const uint64_t asked = Stats(p).master_asked_keys;
   directory->StoreDropped({standalone::L1StoreKey(Space(p), "a")});
   // Only p's calls are handed over from here: d has not heard.
@@ -1108,12 +1137,148 @@ TEST_F(L1MasterTest, ABlockLoadedAndRemovedHereIsPutBackHereWhenTheOtherServerHa
   EXPECT_EQ(Stats(p).master_asked_keys, asked + 1);
   EXPECT_EQ(Stats(d).unstored_slots, 0u);  // d has not heard yet, and did not write
   EXPECT_EQ(Stats(p).left_to_peer_slots, 0u);
-  // d hears: its mark goes, and its own offer finds the block p put back.
+  // d hears: its mark goes, it asks, and its own offer finds the block p put
+  // back.
+  PumpAll();
+  clock_ms += 250;
   ASSERT_TRUE(
       Eventually([&] { return Stats(d).unstored_slots == 0 && Stats(p).unstored_slots == 0; }));
   EvictAll(p);
   EXPECT_EQ(Stats(p).left_to_peer_evictions, 0u);
   EXPECT_TRUE(store->Has("a"));
+  EXPECT_EQ(Stats(p).lost_slots + Stats(d).lost_slots, 0u);
+}
+
+TEST_F(L1MasterTest, ABlockLoadedAndRemovedHereIsLeftToTheOtherServerThatHadWrittenIt) {
+  ServerOptions loader;
+  loader.remove_on_load = true;
+  loader.remove_delay_ms = 400;
+  Server& d = Bring("d");
+  Server& p = Bring("p", loader);
+  Cache(d, {"a"});
+  ASSERT_TRUE(Eventually([&] { return store->Has("a") && Stats(d).unstored_slots == 0; }));
+  FetchOptions into;
+  into.dst_slots = p.pools->Allocate("p", 1).slots;
+  ASSERT_EQ(p.pools->Fetch("p", {"a"}, into).slots.size(), 1u);
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kPublish, into.dst_slots[0], "a"}}).ok);
+  ASSERT_TRUE(Eventually([&] { return !store->Has("a") && Stats(p).unstored_slots == 1; }));
+  // Both hear of the removal before either asks again: d's copy is unwritten
+  // once more, and next to go; p's is in use. d leaves the key to p, and the
+  // store does not get the block back while p holds it.
+  directory->StoreDropped({standalone::L1StoreKey(Space(p), "a")});
+  PumpAll();
+  clock_ms += 250;
+  ASSERT_TRUE(Eventually([&] { return Stats(d).left_to_peer_slots == 1; }));
+  EvictAll(d);
+  EXPECT_FALSE(store->Has("a"));
+  // p's goes: the block is written then, once.
+  Release(p, into.dst_slots);
+  EvictAll(p);
+  EXPECT_TRUE(store->Has("a"));
+  EXPECT_EQ(store->Offers("a"), 2);
+  EXPECT_EQ(Stats(p).lost_slots + Stats(d).lost_slots, 0u);
+}
+
+TEST_F(L1MasterTest, AStoreDropsFirstWhatAPoolOfAnotherServerHolds) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  // Two blocks in the store of p's node, held by d in the pool its engine
+  // works in; a third that nobody holds.
+  store->Seed("a");
+  store->Seed("b");
+  store->Seed("c");
+  const auto held = Publish(d, {"a", "b"});
+  PumpAll();
+  // p holds none of them, and its store is named both of d's.
+  EXPECT_EQ(Victims(p, 10), (std::vector<std::string>{"b", "a"}));
+  store->Erase("a");
+  store->Erase("b");
+  directory->StoreDropped(
+      {standalone::L1StoreKey(Space(p), "a"), standalone::L1StoreKey(Space(p), "b")});
+  PumpAll();
+  EXPECT_EQ(Victims(p, 10), std::vector<std::string>{});
+  // In use: in d's pool alone. Written when its copies cool, not before.
+  EXPECT_TRUE(StaysUnwritten("a"));
+  Release(d, held);
+  clock_ms += 250;
+  ASSERT_TRUE(Eventually([&] { return store->Has("a") && store->Has("b"); }));
+  EvictAll(d);
+  EXPECT_EQ(Stats(d).lost_slots, 0u);
+  // Cold there and stored here: not one too many.
+  EXPECT_EQ(Victims(p, 10), std::vector<std::string>{});
+}
+
+TEST_F(L1MasterTest, ABlockNamedToTheStoreIsWrittenAgainThoughTheStoreHasNotReportedItYet) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  // d wrote "a", then its engine takes the copy for a request again.
+  const auto slots = Cache(d, {"a"});
+  ASSERT_TRUE(Eventually([&] { return store->Has("a") && Stats(d).unstored_slots == 0; }));
+  EXPECT_EQ(Victims(p, 10), std::vector<std::string>{});
+  ASSERT_TRUE(d.pools->Apply("d", {{OpKind::kHold, slots[0], ""}}).ok);
+  PumpAll();
+  EXPECT_EQ(Victims(p, 10), std::vector<std::string>{"a"});
+  store->Erase("a");
+  // The node of the store reports the drop with its next heartbeat. Before
+  // that d has heard, and its copy, let go of in the meantime, is written.
+  PumpAll();
+  EXPECT_EQ(Stats(d).unstored_slots, 1u);
+  Release(d, slots);
+  EvictAll(d);
+  EXPECT_TRUE(store->Has("a"));
+  EXPECT_EQ(Stats(d).lost_slots, 0u);
+}
+
+TEST_F(L1MasterTest, WithoutTheMastersAnswerTheStoreIsNamedWhatThisServerHolds) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  store->Seed("d-has");
+  store->Seed("p-has");
+  Publish(d, {"d-has"});
+  ServerOptions cool;
+  const auto fetch = [&](Server& server, const std::string& key) {
+    FetchOptions into;
+    into.dst_slots = server.pools->Allocate(server.name, 1).slots;
+    EXPECT_EQ(server.pools->Fetch(server.name, {key}, into).slots.size(), 1u);
+    EXPECT_TRUE(
+        server.pools->Apply(server.name, {{OpKind::kPublish, into.dst_slots[0], key}}).ok);
+  };
+  fetch(p, "p-has");
+  PumpAll();
+  p.master->down = true;
+  // p's pool holds its block in use, which the walk of its own does not
+  // name; the master's answer would have named both.
+  EXPECT_EQ(Victims(p, 10), std::vector<std::string>{});
+  EXPECT_EQ(p.master->duplicates.load(), 1);
+  p.master->down = false;
+  EXPECT_EQ(Victims(p, 10), (std::vector<std::string>{"p-has", "d-has"}));
+  // Without a session it is not asked at all.
+  p.pools->MasterLost();
+  EXPECT_EQ(Victims(p, 10), std::vector<std::string>{});
+  EXPECT_EQ(p.master->duplicates.load(), 2);
+}
+
+TEST_F(L1MasterTest, ACopyUsedAgainIsAskedAboutAgain) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  // Both hold "a"; p's writer comes to it first and leaves it to d.
+  const auto held = Publish(d, {"a"});
+  const auto cached = Cache(p, {"a"});
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1; }));
+  // p uses it again: p's own once more, and in use there, so that d, whose
+  // copy cools now, leaves it to p.
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kHold, cached[0], ""}}).ok);
+  PumpAll();
+  Release(d, held);
+  ASSERT_TRUE(Eventually([&] { return Stats(d).left_to_peer_slots == 1; }));
+  EvictAll(d);
+  EXPECT_FALSE(store->Has("a"));
+  EXPECT_EQ(Stats(d).left_to_peer_evictions, 1u);
+  // It cools in p's pool too: nobody else holds it, and it is written once.
+  Release(p, cached);
+  ASSERT_TRUE(Eventually([&] { return store->Has("a"); }));
+  EvictAll(p);
+  EXPECT_EQ(store->Offers("a"), 1);
   EXPECT_EQ(Stats(p).lost_slots + Stats(d).lost_slots, 0u);
 }
 
@@ -1329,6 +1494,7 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
   };
   std::vector<Drop> unheard;
   int chases = 0;
+  int evicted = 0;
   const auto tell_master = [&](const std::string& key) {
     if (with_master) directory->StoreDropped({standalone::L1StoreKey(space, key)});
   };
@@ -1450,6 +1616,27 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
           PumpAll();
         }
       }
+    } else if (op < 60 && with_master) {
+      // The store on this server's node has to evict: what it is named goes,
+      // most of it. A holder that has not called since still believes the
+      // block stored, which is the known window; the run goes on once every
+      // one has.
+      std::vector<std::string> named;
+      for (const auto& run : server.pools->ReleaseToStore((1 + pick(4)) * 20)) {
+        named.insert(named.end(), run.keys.begin(), run.keys.end());
+      }
+      PumpAll();
+      for (const std::string& victim : named) {
+        const bool held = std::any_of(servers.begin(), servers.end(),
+                                      [&](auto& each) { return Holds(*each, victim); });
+        if (!store->Has(victim) || !held || pick(4) == 0) continue;
+        ++evicted;
+        Note("the store on the node of " + server.name + " drops " + victim + " as named");
+        store->Erase(victim);
+        server.pools->StoreWillDrop(space, {victim});
+        server.pools->StoreDropped(space, {victim}, {true});
+        unheard.push_back(Drop{static_cast<int>(pick(8)), victim, &server});
+      }
     } else if (op < 72) {
       Note(server.name + " calls the master");
       pump(server);
@@ -1519,12 +1706,13 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
     }
     std::printf(
         "seed %u: %zu servers%s, asked %llu left %llu kept %llu taken back %llu, written "
-        "ahead %llu at eviction %llu, loaded %llu, alive %zu, %d narrow cases\n",
+        "ahead %llu at eviction %llu, loaded %llu, alive %zu, %d narrow cases, %d dropped as "
+        "named\n",
         seed, servers.size(), with_master ? "" : " (no master)",
         static_cast<unsigned long long>(asked), static_cast<unsigned long long>(left),
         static_cast<unsigned long long>(kept), static_cast<unsigned long long>(back),
         static_cast<unsigned long long>(ahead), static_cast<unsigned long long>(evict),
-        static_cast<unsigned long long>(loaded), alive.size(), chases);
+        static_cast<unsigned long long>(loaded), alive.size(), chases, evicted);
   }
 }
 

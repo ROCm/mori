@@ -26,6 +26,10 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <map>
+#include <mutex>
+#include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -111,9 +115,43 @@ class L1DirectoryTest : public ::testing::Test {
     L1Directory::Options options;
     options.session_ttl = std::chrono::milliseconds(5000);
     options.now = [this] { return L1Directory::Clock::time_point(std::chrono::milliseconds(ms)); };
+    options.stored_on = [this](const std::string& store_key) {
+      const auto at = stored.find(store_key);
+      return at == stored.end() ? std::vector<std::string>{} : at->second;
+    };
+    options.duplicate_after = std::chrono::milliseconds(1000);
     return options;
   }
+  // The index: `keys` are in the store of `node`, and the directory hears it
+  // with the node's heartbeat.
+  void Store(const std::string& node, const Keys& keys) {
+    Keys store_keys;
+    for (const std::string& key : keys) {
+      store_keys.push_back(standalone::L1StoreKey(kSpace, key));
+      stored[store_keys.back()].push_back(node);
+    }
+    directory.Stored(node, store_keys);
+  }
+  // The store lost `keys`, on every node.
+  void Lose(const Keys& keys) {
+    Keys store_keys;
+    for (const std::string& key : keys) {
+      store_keys.push_back(standalone::L1StoreKey(kSpace, key));
+      stored.erase(store_keys.back());
+    }
+    directory.StoreDropped(store_keys);
+  }
+  // What the directory names to the store of `node`.
+  Keys Named(const std::string& node, size_t max_keys = 100) {
+    Keys keys;
+    for (const auto& run : directory.Duplicates(node, max_keys)) {
+      EXPECT_EQ(run.space, kSpace);
+      keys.insert(keys.end(), run.keys.begin(), run.keys.end());
+    }
+    return keys;
+  }
   int64_t ms = 1000000;
+  std::map<std::string, std::vector<std::string>> stored;
   L1Directory directory;
 };
 
@@ -156,7 +194,7 @@ TEST_F(L1DirectoryTest, AKeyIsLeftOnlyOnTheAccountOfACopyThatHasNotBeenWritten) 
   EXPECT_EQ(directory.GetStats().taken_back, 0u);
 }
 
-TEST_F(L1DirectoryTest, AServerLeftAKeyIsNotLeftItAgainOnceTheOtherWasToldToWriteIt) {
+TEST_F(L1DirectoryTest, ACopyThatWasWrittenCountsAgainOnceTheStoreHasDroppedTheBlock) {
   Server a(&directory, "a"), b(&directory, "b");
   a.Hold({"k", "m"});
   b.Hold({"k", "m"});
@@ -171,18 +209,156 @@ TEST_F(L1DirectoryTest, AServerLeftAKeyIsNotLeftItAgainOnceTheOtherWasToldToWrit
   a.Call();
   b.Call();
   b.Call();
-  // "k": b wrote its copy before the drop, and writes it again only when
-  // that copy goes. a puts the block back now. "m": b's copy was never
-  // written, so b writes it when it goes, as before the drop.
-  EXPECT_EQ(a.Ask({"k", "m"}), (std::vector<bool>{false, true}));
-  // b is told "k" is its own as before: both write it, and the store keeps
-  // one copy.
+  // b wrote "k" before the drop: that copy is unwritten again, and b knows
+  // it. It will write it, as it will "m", which it never wrote: a need not
+  // write either.
+  EXPECT_EQ(a.Ask({"k", "m"}), (std::vector<bool>{true, true}));
+  // b's writer comes to "k" once more: b's own.
   EXPECT_EQ(b.Ask({"k"}), (std::vector<bool>{false}));
-  // a is responsible for "k" again, not left it: when b's copy goes there is
-  // nothing to take back, and a is told nothing.
+  // Its copy goes: a, which was left the key, has it back.
   b.Drop({"k"});
-  EXPECT_TRUE(a.Call().runs.empty());
+  EXPECT_EQ(Of(a.Call(), Kind::kTakenBack), Keys{"k"});
+}
+
+TEST_F(L1DirectoryTest, ACopyUsedAgainIsReliedOnAgain) {
+  Server a(&directory, "a"), b(&directory, "b");
+  a.Hold({"k", "m"});
+  b.Hold({"m"});
+  // a's writer comes to both: "k" is a's to write, "m" is left to b.
+  ASSERT_EQ(a.Ask({"k", "m"}), (std::vector<bool>{false, true}));
+  // An engine of a takes both copies for a request: they are not about to go
+  // any more, and what was said of them before does not stand.
+  a.Hold({"k", "m"});
+  b.Hold({"k"});
+  EXPECT_EQ(b.Ask({"k", "m"}), (std::vector<bool>{true, true}));
+  // b is left "m" now, so a is not when its writer comes to it again.
+  EXPECT_EQ(a.Ask({"m"}), (std::vector<bool>{false}));
   EXPECT_EQ(directory.GetStats().taken_back, 0u);
+}
+
+TEST_F(L1DirectoryTest, AStoreIsNamedWhatAPoolOfAnyServerHoldsToo) {
+  Server a(&directory, "a"), b(&directory, "b");
+  Store("a", {"k1", "k2", "k3", "cold"});
+  Store("b", {"on-b"});
+  // b loads three blocks of a's store, one of its own, and one that is not
+  // stored.
+  b.Hold({"k1", "k2", "on-b", "fresh"});
+  ms += 10;
+  b.Hold({"k3"});
+  // Not yet: what was read a moment ago the store does not evict.
+  ms += 990;
+  EXPECT_EQ(Named("a", 1), Keys{"k2"});
+  ms += 10;
+  // The most recently taken first, only what is in a's own store, and never
+  // "cold", which no pool holds.
+  EXPECT_EQ(Named("a"), (Keys{"k3", "k1"}));
+  EXPECT_EQ(Named("b"), Keys{"on-b"});
+  EXPECT_EQ(Named("nobody"), Keys{});
+  // b hears that the store no longer has them, before the store's own word
+  // of it reaches the master.
+  EXPECT_EQ(Of(b.Call(), Kind::kStoreDropped), (Keys{"k2", "k3", "k1", "on-b"}));
+  EXPECT_TRUE(a.Call().runs.empty());
+  EXPECT_EQ(directory.GetStats().duplicates, 4u);
+  // And they are gone.
+  Lose({"k1", "k2", "k3", "on-b"});
+  ms += 2000;
+  EXPECT_EQ(Named("a"), Keys{});
+  EXPECT_EQ(Named("b"), Keys{});
+}
+
+TEST_F(L1DirectoryTest, AStoreIsNotNamedABlockNobodyWillWriteAgain) {
+  Server a(&directory, "a"), b(&directory, "b"), c(&directory, "c");
+  Server lazy(&directory, "lazy", /*takes_keys=*/false);
+  Server late(&directory, "n0", /*takes_keys=*/true, /*settled=*/false);
+  late.complete = false;
+  Store("a", {"asked", "left", "lazy", "gone", "moved", "used", "late"});
+  b.Hold({"asked", "left", "gone", "moved", "used"});
+  c.Hold({"left"});
+  lazy.Hold({"lazy"});
+  // Still saying what its pools hold: it believes what it believed before.
+  late.Hold({"late"});
+  ms += 1000;
+  // b's writer has come to it: the copy goes soon, and is written for that.
+  ASSERT_EQ(b.Ask({"asked", "used"}), (std::vector<bool>{false, false}));
+  // Left to c, whose copy is next to go as well.
+  ASSERT_EQ(b.Ask({"left"}), (std::vector<bool>{true}));
+  ASSERT_EQ(c.Ask({"left"}), (std::vector<bool>{false}));
+  b.Drop({"gone"});
+  stored[standalone::L1StoreKey(kSpace, "moved")] = {"b"};
+  EXPECT_EQ(Named("a"), Keys{});
+  EXPECT_TRUE(b.Call().runs.empty());
+  // Done, and answered: its copy counts from then on.
+  late.complete = true;
+  late.Call();
+  EXPECT_EQ(Named("a"), Keys{});
+  late.Call();
+  late.Hold({"late"});
+  // Taken for a request again: in the store and in use.
+  b.Hold({"used"});
+  ms += 1000;
+  EXPECT_EQ(Named("a"), (Keys{"used", "late"}));
+  EXPECT_EQ(Of(b.Call(), Kind::kStoreDropped), Keys{"used"});
+}
+
+TEST_F(L1DirectoryTest, ABlockWrittenWhileAnotherServerUsesItIsNamed) {
+  Server a(&directory, "a"), b(&directory, "b");
+  a.Hold({"k", "j"});
+  b.Hold({"j"});
+  // Somebody writes both without asking: a's copies are in use.
+  Store("b", {"k", "j", "unheld"});
+  EXPECT_EQ(Named("b"), Keys{});
+  ms += 1000;
+  EXPECT_EQ(Named("b"), (Keys{"j", "k"}));
+  EXPECT_EQ(Of(a.Call(), Kind::kStoreDropped), (Keys{"j", "k"}));
+  EXPECT_EQ(Of(b.Call(), Kind::kStoreDropped), Keys{"j"});
+}
+
+TEST_F(L1DirectoryTest, ABlockTheStoreKeptIsNamedAgainAndOneWrittenAgainIsNot) {
+  Server a(&directory, "a"), b(&directory, "b");
+  Store("a", {"kept", "again"});
+  b.Hold({"kept", "again"});
+  ms += 1000;
+  EXPECT_EQ(Named("a"), (Keys{"again", "kept"}));
+  // The store drops one of the two; a reader has the other.
+  Lose({"again"});
+  // A server that does not ask puts the first back while b's copy is in use:
+  // dropped once more it would only be written once more.
+  Store("a", {"again"});
+  EXPECT_EQ(Named("a"), Keys{});
+  ms += 1000;
+  EXPECT_EQ(Named("a"), Keys{"kept"});
+  // Used again: one more time.
+  Lose({"kept"});
+  b.Hold({"again"});
+  ms += 1000;
+  EXPECT_EQ(Named("a"), Keys{"again"});
+}
+
+TEST_F(L1DirectoryTest, ANamedBlockIsReliedOnOnceItsHoldersHaveHeard) {
+  Server a(&directory, "a"), b(&directory, "b");
+  Store("a", {"k"});
+  a.Hold({"k"});
+  b.Hold({"k"});
+  ms += 1000;
+  EXPECT_EQ(Named("a"), Keys{"k"});
+  a.Call();  // a hears; b has not called
+  // b could let its copy go in the belief that the block is stored: a is not
+  // left the key on its account.
+  EXPECT_EQ(a.Ask({"k"}), (std::vector<bool>{false}));
+  b.Call();
+  b.Call();
+  a.Hold({"k"});
+  EXPECT_EQ(a.Ask({"k"}), (std::vector<bool>{true}));
+}
+
+TEST_F(L1DirectoryTest, WithoutAnIndexNothingIsNamed) {
+  L1Directory::Options options;
+  options.duplicate_after = std::chrono::milliseconds(0);
+  L1Directory blind(options);
+  Server a(&blind, "a");
+  a.Hold({"k"});
+  blind.Stored("a", {standalone::L1StoreKey(kSpace, "k")});
+  EXPECT_TRUE(blind.Duplicates("a", 10).empty());
 }
 
 TEST_F(L1DirectoryTest, OfTwoServersAskingAboutEachOtherOneIsLeftTheKey) {
@@ -206,6 +382,90 @@ TEST_F(L1DirectoryTest, OfTwoServersAskingAboutEachOtherOneIsLeftTheKey) {
     for (int s = 0; s < kServers; ++s) left += granted[s][k] ? 1 : 0;
     EXPECT_EQ(left, kServers - 1) << keys[k];
   }
+}
+
+TEST(L1DirectoryThreadsTest, StoresAskWhileServersCallAndNodesReport) {
+  // Every call at once, as on a master under load: servers that take, use, ask
+  // about and drop keys, nodes that report what their stores gain, and stores
+  // that ask what to drop and drop it.
+  constexpr int kServers = 3;
+  constexpr int kKeys = 200;
+  constexpr int kSteps = 4000;
+  std::mutex index_mutex;
+  std::map<std::string, std::string> index;  // store key -> the node that has it
+  L1Directory::Options options;
+  options.duplicate_after = std::chrono::milliseconds(0);
+  options.session_ttl = std::chrono::hours(1);
+  options.stored_on = [&](const std::string& store_key) -> std::vector<std::string> {
+    std::lock_guard<std::mutex> lock(index_mutex);
+    const auto at = index.find(store_key);
+    if (at == index.end()) return {};
+    return {at->second};
+  };
+  L1Directory directory(options);
+  std::vector<Server> servers;
+  for (int s = 0; s < kServers; ++s) servers.emplace_back(&directory, "n" + std::to_string(s));
+  std::vector<std::set<std::string>> held(kServers);
+  std::atomic<int> running{kServers};
+  std::atomic<uint64_t> named{0};
+  std::vector<std::thread> threads;
+  for (int s = 0; s < kServers; ++s) {
+    threads.emplace_back([&, s] {
+      std::mt19937 random(static_cast<uint32_t>(s) + 1);
+      for (int step = 0; step < kSteps; ++step) {
+        const std::string key = "k" + std::to_string(random() % kKeys);
+        const uint32_t op = random() % 10;
+        if (op < 5) {
+          servers[s].Hold({key});  // taken, or used again
+          held[s].insert(key);
+        } else if (op < 8) {
+          servers[s].Ask({key});
+        } else {
+          servers[s].Drop({key});
+          held[s].erase(key);
+        }
+      }
+      --running;
+    });
+  }
+  threads.emplace_back([&] {
+    std::mt19937 random(99);
+    while (running.load() != 0) {
+      const std::string node = "n" + std::to_string(random() % kServers);
+      const std::string store_key =
+          standalone::L1StoreKey(kSpace, "k" + std::to_string(random() % kKeys));
+      {
+        std::lock_guard<std::mutex> lock(index_mutex);
+        index[store_key] = node;
+      }
+      directory.Stored(node, {store_key});
+    }
+  });
+  for (int s = 0; s < 2; ++s) {
+    threads.emplace_back([&, s] {
+      const std::string node = "n" + std::to_string(s);
+      while (running.load() != 0) {
+        for (const auto& run : directory.Duplicates(node, 16)) {
+          EXPECT_EQ(run.space, kSpace);
+          named += run.keys.size();
+          Keys store_keys;
+          for (const std::string& key : run.keys) {
+            store_keys.push_back(standalone::L1StoreKey(kSpace, key));
+            std::lock_guard<std::mutex> lock(index_mutex);
+            index.erase(store_keys.back());
+          }
+          directory.StoreDropped(store_keys);
+        }
+      }
+    });
+  }
+  for (std::thread& thread : threads) thread.join();
+  EXPECT_GT(named.load(), 0u);
+  EXPECT_EQ(directory.GetStats().duplicates, named.load());
+  // Nothing was mislaid on the way: the directory has what the servers hold.
+  std::set<std::string> all;
+  for (const auto& keys : held) all.insert(keys.begin(), keys.end());
+  EXPECT_EQ(directory.GetStats().entries, all.size());
 }
 
 TEST_F(L1DirectoryTest, AKeyIsNotLeftOnTheAccountOfAServerTheAskerDoesNotReadFrom) {
@@ -414,14 +674,14 @@ TEST_F(L1DirectoryTest, AServerThatDoesNotTakeKeysCountsForNothing) {
   EXPECT_EQ(Of(lazy.Call(), Kind::kTakenBack), Keys{"k"});
 }
 
-TEST_F(L1DirectoryTest, WhatAServerSaysTwiceChangesNothing) {
+TEST_F(L1DirectoryTest, WhatAServerSaysTwiceIsTakenAsOnce) {
   Server a(&directory, "a"), b(&directory, "b");
+  // A new session sends what it holds beside the events of the meantime.
+  a.Hold({"k", "k"});
   a.Hold({"k"});
   b.Hold({"k"});
+  EXPECT_EQ(directory.GetStats().entries, 1u);
   ASSERT_EQ(a.Ask({"k"}), (std::vector<bool>{true}));
-  // A new session sends what it holds beside the events of the meantime: a
-  // second HOLD does not make the server responsible again.
-  a.Hold({"k"});
   EXPECT_EQ(b.Ask({"k"}), (std::vector<bool>{false}));
   // Dropping what the directory never had, or has no more, is nothing.
   a.Drop({"never"});

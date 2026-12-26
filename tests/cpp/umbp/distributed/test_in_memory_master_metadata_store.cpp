@@ -247,6 +247,41 @@ TEST(InMemoryStore, TheObserverHearsOfKeysThatLostTheirLastLocationWhileSomebody
   EXPECT_EQ(gone, (std::vector<std::string>{"k4"}));
 }
 
+TEST(InMemoryStore, WhatANodeGainsIsSaidWhileSomebodyListens) {
+  InMemoryMasterMetadataStore store;
+  bool listening = false;
+  std::vector<std::string> stored;
+  store.SetBlocksStoredObserver(
+      [&](const std::string& node, std::vector<std::string>&& keys) {
+        // After the index has them: the observer may look them up.
+        for (const std::string& key : keys) {
+          EXPECT_FALSE(store.LookupBlock(key).empty());
+          stored.push_back(node + ":" + key);
+        }
+      },
+      [&] { return listening; });
+  RegisterAlive(store, "n1");
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k1", TierType::DRAM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  EXPECT_TRUE(stored.empty());
+  listening = true;
+  ASSERT_EQ(Beat(store, "n1", 2,
+                 {Remove("k1", TierType::DRAM), Add("k2", TierType::DRAM, 10),
+                  Add("k3", TierType::DRAM, 10)},
+                 kT0)
+                .status,
+            HeartbeatResult::APPLIED);
+  EXPECT_EQ(stored, (std::vector<std::string>{"n1:k2", "n1:k3"}));
+  // A node that says everything it has.
+  stored.clear();
+  ASSERT_EQ(store
+                .ApplyHeartbeat("n1", 3, kT0, {}, {Add("k3", TierType::DRAM, 10)},
+                                /*is_full_sync=*/true)
+                .status,
+            HeartbeatResult::APPLIED);
+  EXPECT_EQ(stored, (std::vector<std::string>{"n1:k3"}));
+}
+
 TEST(InMemoryStore, NamedLogicalTiersAreDistinctLocations) {
   InMemoryMasterMetadataStore store;
   RegisterAlive(store, "n1");

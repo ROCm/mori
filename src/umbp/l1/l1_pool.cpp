@@ -1552,6 +1552,8 @@ std::vector<PoolManager::StoreKeys> PoolManager::ReleaseToStore(uint64_t bytes, 
   NoteStorePressureLocked();
   uint64_t wanted_bytes = bytes;
   size_t wanted_keys = max_keys;
+  AskDuplicatesLocked(lock, &wanted_bytes, &wanted_keys, &out);
+  if (!store_on_) return out;
   struct Source {
     std::string id;
     uint64_t serial = 0;
@@ -2181,6 +2183,65 @@ bool PoolManager::TakeBackLocked(Holders* holders) {
   return duty != Duty::kUnasked;
 }
 
+void PoolManager::UsedAgainLocked(Pool* pool, uint32_t slot) {
+  const Slot& s = pool->slots[slot];
+  if (master_state_ < MasterState::kSyncing || s.content == nullptr) return;
+  Holders& holders = s.content->second;
+  const Duty duty = DutyLocked(holders);
+  if (duty == Duty::kUnasked) return;  // the master has it as in use
+  // A store drop here the master is still to tell of keeps its wait. An
+  // answer on its way is to a question that no longer stands: the master gets
+  // the two in this order.
+  if (duty != Duty::kDropped && duty != Duty::kTold) SetDutyLocked(&holders, Duty::kUnasked);
+  MasterNoteLocked(MasterEvents::Kind::kHold, pool, s.content->first);
+}
+
+void PoolManager::AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, uint64_t* wanted_bytes,
+                                      size_t* wanted_keys, std::vector<StoreKeys>* out) {
+  if (master_state_ != MasterState::kReady) return;
+  // What a key of each key space weighs, as the pools here cut their slots.
+  std::unordered_map<std::string, uint64_t> weights;
+  uint64_t lightest = 0;
+  for (const auto& entry : pools_) {
+    const Pool& pool = *entry.second;
+    if (!pool.bound || !BackedLocked(&pool) || pool.content_group == nullptr) continue;
+    uint64_t slot_bytes = 0;
+    for (const Part& part : pool.parts) {
+      for (const Region& region : part.layout.regions) slot_bytes += region.unit_bytes;
+    }
+    if (slot_bytes == 0) continue;
+    weights[StoreCallLocked(&pool).space] = slot_bytes;
+    lightest = lightest == 0 ? slot_bytes : std::min(lightest, slot_bytes);
+  }
+  if (lightest == 0) return;
+  const uint64_t need =
+      std::min<uint64_t>((*wanted_bytes + lightest - 1) / lightest, *wanted_keys);
+  const auto master = master_;
+  lock.unlock();
+  std::vector<MasterReply::Keys> named;
+  const bool answered = master->Duplicates(static_cast<size_t>(need), &named);
+  lock.lock();
+  if (!answered) return;
+  const uint64_t before = master_duplicates_;
+  for (MasterReply::Keys& run : named) {
+    if (run.keys.empty()) continue;
+    // Of a key space no pool here writes under the size is the store's to say.
+    const auto weight = weights.find(run.space);
+    const uint64_t key_bytes = weight == weights.end() ? 0 : weight->second;
+    *wanted_bytes -= std::min<uint64_t>(
+        *wanted_bytes, run.keys.size() * (key_bytes == 0 ? lightest : key_bytes));
+    *wanted_keys -= std::min(*wanted_keys, run.keys.size());
+    master_duplicates_ += run.keys.size();
+    out->push_back(StoreKeys{std::move(run.space), key_bytes, std::move(run.keys)});
+  }
+  if (master_duplicates_ / kStoreLogEvery != before / kStoreLogEvery) {
+    MORI_UMBP_INFO(
+        "[L1Pool] L1 master: {} blocks of this node's store named to go first, a pool of some "
+        "server holding each",
+        master_duplicates_);
+  }
+}
+
 void PoolManager::DroppedHereLocked(Holders* holders) {
   // Also while there is no session: the next one would otherwise ask about
   // the key at once, before the master has heard of this drop.
@@ -2403,12 +2464,16 @@ void PoolManager::ApplyMasterReply(const MasterEvents& sent, const MasterReply& 
       // own load and remove): the master has heard of it now and has told
       // every server that holds the block, so the key can be asked about
       // again, once they have had the time to hear. Whether they have is the
-      // master's to check when it is asked.
+      // master's to check when it is asked. So also for a key that was this
+      // server's to write and that it had written: a server whose copy is
+      // still in use may hold it, which is what the store dropped it for.
       for (const MasterReply::Keys& run : reply.store_dropped) {
         Group* group = GroupOfSpaceLocked(run.space);
         for (const std::string& key : run.keys) {
           Holders* holders = holders_of(group, key);
-          if (holders != nullptr && DutyLocked(*holders) == Duty::kDropped) {
+          if (holders == nullptr) continue;
+          const Duty duty = DutyLocked(*holders);
+          if (duty == Duty::kDropped || duty == Duty::kMine) {
             SetDutyLocked(holders, Duty::kTold);
             holders->ask = MasterMillisLocked();
           }
@@ -3583,6 +3648,7 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
         if (s.state == SlotState::kCached) {
           UncacheLocked(pool, op.slot);
           HolderUsedLocked(pool, op.slot);
+          UsedAgainLocked(pool, op.slot);
         } else {
           UnvacateLocked(pool, op.slot);
         }

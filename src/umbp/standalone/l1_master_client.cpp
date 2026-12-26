@@ -23,6 +23,7 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <random>
 #include <utility>
 
@@ -45,6 +46,10 @@ uint64_t NewSession() {
   while (id == 0) id = (uint64_t{random()} << 32) | random();
   return id;
 }
+
+// Keys one `Duplicates` answer carries at most: a store that wants more asks
+// again.
+constexpr size_t kDuplicateKeys = 16384;
 
 int64_t NowNanos() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now().time_since_epoch())
@@ -280,6 +285,35 @@ bool L1MasterClient::Locate(const std::string& space, const std::vector<std::str
     for (size_t i = 0; named != 0 && i < bit.size(); ++i, named >>= 1) {
       if ((named & 1) != 0 && bit[i] >= 0) (*holders)[k] |= uint32_t{1} << bit[i];
     }
+  }
+  return true;
+}
+
+bool L1MasterClient::Duplicates(size_t max_keys, std::vector<l1::MasterReply::Keys>* named) {
+  if (!connected_.load(std::memory_order_relaxed)) return false;
+  const int64_t now = NowNanos();
+  if (now < duplicates_not_before_ns_.load(std::memory_order_relaxed)) return false;
+  ::umbp::L1DuplicatesRequest request;
+  request.set_node_id(config_.node_id);
+  request.set_max_keys(static_cast<uint32_t>(std::min(max_keys, kDuplicateKeys)));
+  ::umbp::L1DuplicatesResponse response;
+  grpc::ClientContext context;
+  SetDeadline(&context, config_.duplicates_deadline);
+  const grpc::Status status = AsStub(stub_)->L1Duplicates(&context, request, &response);
+  if (!status.ok()) {
+    // The store goes by the pools of its own server and its own order
+    // meanwhile. A master that predates the call is not asked soon again.
+    const auto wait = status.error_code() == grpc::StatusCode::UNIMPLEMENTED
+                          ? config_.unsupported_interval
+                          : config_.duplicates_retry;
+    duplicates_not_before_ns_.store(
+        now + std::chrono::duration_cast<std::chrono::nanoseconds>(wait).count(),
+        std::memory_order_relaxed);
+    return false;
+  }
+  named->reserve(named->size() + static_cast<size_t>(response.runs_size()));
+  for (const auto& run : response.runs()) {
+    named->push_back(l1::MasterReply::Keys{run.space(), {run.keys().begin(), run.keys().end()}});
   }
   return true;
 }

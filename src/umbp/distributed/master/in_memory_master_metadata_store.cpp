@@ -191,7 +191,18 @@ size_t InMemoryMasterMetadataStore::ApplyEventsToShards(const std::string& node_
   }
   // Every shard lock is released: the observer may take locks of its own.
   if (!gone.empty()) blocks_gone_(std::move(gone));
+  NoteBlocksStored(node_id, events);
   return mutated;
+}
+
+void InMemoryMasterMetadataStore::NoteBlocksStored(const std::string& node_id,
+                                                   const std::vector<KvEvent>& events) const {
+  if (!blocks_stored_ || (blocks_stored_listening_ && !blocks_stored_listening_())) return;
+  std::vector<std::string> keys;
+  for (const KvEvent& ev : events) {
+    if (ev.kind == KvEvent::Kind::ADD) keys.push_back(ev.key);
+  }
+  if (!keys.empty()) blocks_stored_(node_id, std::move(keys));
 }
 
 void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
@@ -227,6 +238,7 @@ void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
     if (!next_keys.empty()) sh.node_to_keys.emplace(node_id, std::move(next_keys));
   }
   if (!gone.empty()) blocks_gone_(std::move(gone));
+  NoteBlocksStored(node_id, adds);
 }
 
 void InMemoryMasterMetadataStore::RemoveBlocksByNodeInShards(const std::string& node_id) {

@@ -40,23 +40,27 @@ namespace mori::umbp {
 // key some server's pools hold, the servers that hold it, and which of them
 // were left it to another.
 //
-// The one thing it decides is who writes a block. A server writes the last
-// copy of a key it holds unless this directory left the key to another
-// server: an ASK is granted when a server the asker reads from holds the key,
-// was not left it itself, takes keys (it writes its last copies and its
-// pools can be read), has heard everything it was told about the key, and
-// holds a copy it has not written yet. A copy counts as written from the
-// moment its server is told the key is its own: it writes it at the next
-// pass of its writer, and from then on the asker's own offer is what the
-// store answers ("already there", or a write if the store has dropped the
-// block since). This is what a peer has answered `PeerHolds` since #1211:
-// only a key it will still write itself. For
+// It decides who writes a block. A server writes the last copy of a key it
+// holds unless this directory left the key to another server: an ASK is
+// granted when a server the asker reads from holds the key, was not left it
+// itself, takes keys (it writes its last copies and its pools can be read),
+// has heard everything it was told about the key, and holds a copy it has not
+// written yet. A copy counts as written from the moment its server is told
+// the key is its own: it writes it at the next pass of its writer, and from
+// then on the asker's own offer is what the store answers ("already there").
+// It no longer counts as written once the store has dropped the block, or the
+// server has used it again: its server then asks again before it writes. For
 // as long as anybody holds a key, at least one holder that was not left it
 // remains: when the last such holder goes, one the key was left to is made
 // responsible again and told so. A server that was told something about a
 // key -- that it took it back, that the store dropped the block -- does not
 // count for anybody else until it has heard: it may still act on what it
 // believed before.
+//
+// And it says what a store can give up first (`Duplicates`): the blocks of a
+// node's store that a pool of some server holds too, and will write again
+// when its copy cools. A block is then in the store or in a pool, not in
+// both, whichever server's pool and whichever node's store that is.
 //
 // Everything a server says arrives through `Sync`, one call of a server at a
 // time, in the order things happened there. Thread-safe; nothing is kept
@@ -74,8 +78,18 @@ class L1Directory {
     // dropped and what was left to others on its account is taken back.
     std::chrono::milliseconds session_ttl{5000};
     std::function<Clock::time_point()> now = [] { return Clock::now(); };
+    // The nodes whose store has a block, by the name the pools give it there.
+    // Called without a lock of the directory held. Null: `Duplicates` names
+    // nothing.
+    std::function<std::vector<std::string>(const std::string& store_key)> stored_on;
+    // How long after a block was taken into a pool, or stored, it is first
+    // named by `Duplicates`: a store does not evict what was looked up or
+    // read a moment ago (the leases of both are over by then).
+    std::chrono::milliseconds duplicate_after{5000};
   };
 
+  // kHold: the server's pools hold the key now. Said again of a key it has
+  // asked about: the copy was used since, so it is no longer about to go.
   enum class RunKind : uint8_t { kHold, kDrop, kAsk, kTakenBack, kStoreDropped };
   // Keys of one key space of the pools to which the same thing happened.
   struct Run {
@@ -146,6 +160,19 @@ class L1Directory {
   // store; other keys are passed over): every server that holds one of them
   // in L1 is told.
   void StoreDropped(const std::vector<std::string>& store_keys);
+  // `node_id`'s store has `store_keys` now: those a pool holds, and is not
+  // about to let go of, are among its `Duplicates`.
+  void Stored(const std::string& node_id, const std::vector<std::string>& store_keys);
+
+  // What the store of `node_id` can give up first: keys it has that a server
+  // holds in L1 too and will write again itself, the copy still in use there
+  // (it has not asked about it since it was taken or last used). At most
+  // `max_keys`, the most recently taken first. Every server that holds one is
+  // told that the store dropped it, here and now, so that its copy is written
+  // before it goes; a key the store then keeps after all is named again
+  // later. A key is not named twice for one use: once dropped and written
+  // again, by a server that does not ask, it stays.
+  std::vector<Run> Duplicates(const std::string& node_id, size_t max_keys);
 
   struct Stats {
     size_t sessions = 0;  // alive
@@ -154,6 +181,7 @@ class L1Directory {
     uint64_t granted = 0;
     uint64_t taken_back = 0;
     uint64_t store_dropped = 0;  // notices queued
+    uint64_t duplicates = 0;     // keys named by `Duplicates`
   };
   Stats GetStats() const;
 
@@ -176,11 +204,13 @@ class L1Directory {
     // granted, or it took the key back): its copy is written, or is at the
     // next pass of its writer. Nobody is left the key on the account of such
     // a copy: a server that asks later offers its own, as it does when a
-    // peer answers `PeerHolds` for a copy that is in the store already. For
-    // as long as this server holds the copy; a store drop does not undo it
-    // (the server that asks after one writes the block back at once, where
-    // this one would only when its own copy goes).
+    // peer answers `PeerHolds` for a copy that is in the store already. Until
+    // the store drops the block or the server uses its copy again: then it
+    // asks again before it writes.
     bool wrote = false;
+    // This server has asked about the key since it took it or last used it:
+    // its copy is among the next to go, whoever writes it.
+    bool cold = false;
   };
   // The servers that hold one key: nearly always one or two.
   class Holders {
@@ -192,6 +222,14 @@ class L1Directory {
     void erase(size_t i);
     // The element for `node`, or size().
     size_t find(uint16_t node);
+
+    // The store has dropped the block since a server last took it or used it:
+    // a copy that is there again was written by a server that does not ask,
+    // and would be at once if it were dropped again (`Duplicates`).
+    bool dropped = false;
+    // Named to a store since then: not named to it through a second note of
+    // the key, only when the store turns out to have kept it.
+    bool named = false;
 
    private:
     static constexpr size_t kInline = 2;
@@ -207,6 +245,13 @@ class L1Directory {
     uint32_t space = 0;
     std::string key;
     uint32_t id = 0;  // counted per session
+  };
+  // A key that was held and stored at one time: `Duplicates` looks again.
+  struct Duplicate {
+    uint32_t space = 0;
+    std::string key;
+    Clock::time_point at;
+    bool again = false;  // named before: looked at once more, for a store that kept it
   };
   struct Session {
     Session(std::string id, uint16_t at) : node_id(std::move(id)), index(at) {}
@@ -243,6 +288,10 @@ class L1Directory {
     std::deque<Notice> taken_back;
     std::deque<Notice> store_dropped;
     uint32_t notices = 0;  // queued so far in this slot: the next one's number
+    // What this node's store may give up first: `recent` in the order it came,
+    // and what has been there for `duplicate_after`, taken from its end.
+    std::deque<Duplicate> recent;
+    std::deque<Duplicate> duplicates;
   };
 
   static std::string EntryKey(uint32_t space, const std::string& key);
@@ -274,6 +323,14 @@ class L1Directory {
   void EndSession(Session* session);
   void TakeNotices(Session* session, SyncReply* reply);
   bool SplitStoreKey(const std::string& store_key, uint32_t* space, std::string* key);
+  // Whether a store copy of `holder`'s key is one too many: the server writes
+  // the block itself, and not soon.
+  bool Keeps(const Holder& holder) const;
+  // The key is held here and stored there: `node_id`'s store may drop it.
+  void NoteDuplicate(const std::string& node_id, uint32_t space, const std::string& key);
+  // Whether `duplicate` is one still; then its holders are told of the drop.
+  bool NameDuplicate(const std::string& node_id, const std::string& space_name,
+                     const Duplicate& duplicate);
 
   const Options options_;
   std::mutex table_mutex_;  // node ids, L1 addresses and the making of sessions
@@ -295,6 +352,7 @@ class L1Directory {
   std::atomic<uint64_t> granted_{0};
   std::atomic<uint64_t> taken_back_{0};
   std::atomic<uint64_t> store_dropped_{0};
+  std::atomic<uint64_t> duplicates_{0};
 };
 
 }  // namespace mori::umbp

@@ -23,6 +23,7 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -862,6 +863,17 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     return grpc::Status::OK;
   }
 
+  grpc::Status L1Duplicates(grpc::ServerContext* /*ctx*/,
+                            const ::umbp::L1DuplicatesRequest* request,
+                            ::umbp::L1DuplicatesResponse* response) override {
+    for (L1Directory::Run& run : l1_.Duplicates(request->node_id(), request->max_keys())) {
+      auto* out = response->add_runs();
+      out->set_space(std::move(run.space));
+      for (std::string& key : run.keys) out->add_keys(std::move(key));
+    }
+    return grpc::Status::OK;
+  }
+
   void SetMetrics(mori::metrics::MetricsServer* metrics) { metrics_ = metrics; }
   void SetEvictionManager(EvictionManager* eviction_manager) {
     eviction_manager_ = eviction_manager;
@@ -948,10 +960,30 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   EvictionManager* eviction_manager_ = nullptr;  // non-owning; set before Run()
 };
 
+namespace {
+
+// The directory asks the index where a block is stored.
+L1Directory::Options DirectoryOptions(const IMasterMetadataStore& store) {
+  L1Directory::Options options;
+  options.stored_on = [&store](const std::string& store_key) {
+    std::vector<std::string> nodes;
+    for (Location& at : store.LookupBlock(store_key)) {
+      if (std::find(nodes.begin(), nodes.end(), at.node_id) == nodes.end()) {
+        nodes.push_back(std::move(at.node_id));
+      }
+    }
+    return nodes;
+  };
+  return options;
+}
+
+}  // namespace
+
 MasterServer::MasterServer(MasterServerConfig config)
     : config_(std::move(config)),
       store_(std::make_unique<InMemoryMasterMetadataStore>()),
       router_(*store_, std::move(config_.get_strategy), std::move(config_.put_strategy)),
+      l1_directory_(DirectoryOptions(*store_)),
       service_(std::make_unique<UMBPMasterServiceImpl>(*store_, router_, l1_directory_,
                                                        config_.registry_config, nullptr)),
       peer_stub_pool_(std::make_unique<MasterPeerStubPool>()),
@@ -966,6 +998,13 @@ MasterServer::MasterServer(MasterServerConfig config)
   // Only while some server has a session with the directory.
   store_->SetBlocksGoneObserver(
       [this](std::vector<std::string>&& keys) { l1_directory_.StoreDropped(keys); },
+      [this] { return l1_directory_.Active(); });
+  // And of every block a node's store has now: the directory names what a
+  // pool holds as well to the store that has to evict.
+  store_->SetBlocksStoredObserver(
+      [this](const std::string& node_id, std::vector<std::string>&& keys) {
+        l1_directory_.Stored(node_id, keys);
+      },
       [this] { return l1_directory_.Active(); });
   service_->SetEvictionManager(eviction_manager_.get());
 }

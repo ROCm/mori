@@ -32,6 +32,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -363,6 +364,39 @@ TEST_F(L1MasterRpcTest, AStoreDropOnAnotherNodeIsRelayedFromItsHeartbeat) {
   ASSERT_TRUE(Eventually([&] { return store->Has("a"); }));
   EXPECT_EQ(store->Offers("a"), 2);
   EXPECT_EQ(store->Offers("b"), 1);  // nothing was said of "b"
+}
+
+TEST_F(L1MasterRpcTest, AStoreIsNamedWhatAnotherServersPoolHolds) {
+  StartMaster();
+  Server& d = Bring("d", {"p"});
+  Server& p = Bring("p", {"d"});
+  // The node of p's store. d loads "a" from it before the node has reported
+  // the block, "b" after; nobody holds "c".
+  StoreNode node = BringStoreNode("p");
+  const auto load = [&](const std::string& key) {
+    store->Seed(key);
+    ASSERT_EQ(d.pools->Fetch("d", {key}).slots.size(), 1u);
+    ASSERT_TRUE(Synced(d));
+  };
+  load("a");
+  Heartbeat(node, ::umbp::KvEvent::ADD, {StoreKey(p, "a"), StoreKey(p, "b"), StoreKey(p, "c")});
+  load("b");
+  ASSERT_EQ(Stats(d).unstored_slots, 0u);
+  // p's store has to evict. It is named both blocks, though p holds neither,
+  // once they have been there for the time a reader may need them.
+  std::multiset<std::string> named;
+  ASSERT_TRUE(Eventually([&] {
+    for (const auto& run : p.pools->ReleaseToStore(10 * 20)) {
+      named.insert(run.keys.begin(), run.keys.end());
+    }
+    return named.size() >= 2;
+  }));
+  EXPECT_EQ(named, (std::multiset<std::string>{"a", "b"}));
+  // d knows at once, whatever the node's heartbeat takes, and offers both
+  // again before its copies go.
+  ASSERT_TRUE(Eventually([&] { return store->Offers("a") == 1 && store->Offers("b") == 1; }));
+  Heartbeat(node, ::umbp::KvEvent::REMOVE, {StoreKey(p, "a"), StoreKey(p, "b")});
+  EXPECT_TRUE(p.pools->ReleaseToStore(10 * 20).empty());
 }
 
 TEST_F(L1MasterRpcTest, AKeyTakenBackAtAStoreDropHereIsAskedAboutAgainOnceTheHeartbeatHasToldOfIt) {

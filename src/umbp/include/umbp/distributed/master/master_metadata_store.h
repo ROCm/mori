@@ -155,6 +155,13 @@ class IMasterMetadataStore {
   using BlocksGoneObserver = std::function<void(std::vector<std::string>&& keys)>;
   virtual void SetBlocksGoneObserver(BlocksGoneObserver /*observer*/,
                                      std::function<bool()> /*listening*/ = {}) {}
+  // Likewise the keys a node was said to have, by an ADD or a full sync: the
+  // L1 directory names those a pool holds too to that node's store when it
+  // has to evict.
+  using BlocksStoredObserver =
+      std::function<void(const std::string& node_id, std::vector<std::string>&& keys)>;
+  virtual void SetBlocksStoredObserver(BlocksStoredObserver /*observer*/,
+                                       std::function<bool()> /*listening*/ = {}) {}
 
   // Cross-store writes
 

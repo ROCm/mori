@@ -390,6 +390,19 @@ class PeerApi {
   }
 };
 
+// The master's answer to a batch (`PoolManager::ApplyMasterReply`).
+struct MasterReply {
+  struct Keys {
+    std::string space;
+    std::vector<std::string> keys;
+  };
+  std::vector<bool> granted;  // one per kAsk key of the batch, in its order
+  // Keys left to another server that are this one's again. Applied after
+  // `granted`: a key granted and taken back in one answer is taken back.
+  std::vector<Keys> taken_back;
+  std::vector<Keys> store_dropped;  // keys held here whose store copy is gone
+};
+
 // The L1 master (doc/design-l1-master.md): the master's directory of what
 // every server's pools hold. A server writes the last copy of a key it holds
 // unless the master has left the key to another server that holds it.
@@ -397,7 +410,8 @@ class PeerApi {
 // What the pools tell the master and what it answers goes through
 // `PoolManager::TakeMasterEvents` and `ApplyMasterReply`, which the master's
 // client calls from one thread, one batch at a time: the pools make no call
-// for it. The one call they do make is on the path of a fetch.
+// for it. The two calls they do make are on the path of a fetch and on that
+// of an eviction of the store, neither with a lock held.
 class MasterApi {
  public:
   virtual ~MasterApi() = default;
@@ -409,13 +423,23 @@ class MasterApi {
   // master could not be asked, and every peer is probed.
   virtual bool Locate(const std::string& space, const std::vector<std::string>& keys,
                       std::vector<uint32_t>* holders, uint32_t* unknown) = 0;
+  // What this node's store can give up first: at most `max_keys` keys it has
+  // that a pool of some server holds too and that server will write again
+  // when its copy cools, the most recently taken or used first. The master
+  // has every server that holds one told that the store no longer has it, so
+  // a key named here is to be dropped now. False: it could not be asked.
+  virtual bool Duplicates(size_t /*max_keys*/, std::vector<MasterReply::Keys>* /*named*/) {
+    return false;
+  }
 };
 
 // What happened in the pools since the last batch, in order
 // (`PoolManager::TakeMasterEvents`).
 struct MasterEvents {
   enum class Kind : uint8_t {
-    kHold,  // a key gained its first holder among this server's pools
+    // A key gained its first holder among this server's pools; or its copy,
+    // asked about already, was taken for a request again.
+    kHold,
     kDrop,  // it lost its last
     kAsk,   // may its last copy here go unwritten?
   };
@@ -445,19 +469,6 @@ struct MasterEvents {
   std::vector<Run> runs;
   // More is waiting: the next batch is worth taking at once.
   bool more = false;
-};
-
-// The master's answer to a batch (`PoolManager::ApplyMasterReply`).
-struct MasterReply {
-  struct Keys {
-    std::string space;
-    std::vector<std::string> keys;
-  };
-  std::vector<bool> granted;  // one per kAsk key of the batch, in its order
-  // Keys left to another server that are this one's again. Applied after
-  // `granted`: a key granted and taken back in one answer is taken back.
-  std::vector<Keys> taken_back;
-  std::vector<Keys> store_dropped;  // keys held here whose store copy is gone
 };
 
 struct PoolStats {
@@ -645,6 +656,9 @@ class PoolManager {
   // (the next to be evicted from L1), one being written or dropped, one a copy
   // is reading, and -- where copies are kept in order of use -- a key through
   // any copy but its newest. Nothing with `release_held` off.
+  // With the L1 master the pools of every server are asked first, through it
+  // (`MasterApi::Duplicates`); the walk of this server's own follows for what
+  // that leaves wanting.
   std::vector<StoreKeys> ReleaseToStore(uint64_t bytes, size_t max_keys = 65536);
   // How long a pool whose walk has reached its end is left alone before it is
   // walked again from its most recently used slot. 5 s; settable for tests.
@@ -1208,6 +1222,16 @@ class PoolManager {
   // The master took a key back: it is this server's to write. Returns
   // whether a slot the writer ahead was passing over is its to write now.
   bool TakeBackLocked(Holders* holders);
+  // The owner took `slot` for a request. What the master said of its key when
+  // the copy was among the next to go no longer stands: the key is this
+  // server's again, the master hears that the copy is in use (its block in
+  // the store is one too many from now on, and others may rely on it), and is
+  // asked again once it has cooled.
+  void UsedAgainLocked(Pool* pool, uint32_t slot);
+  // `ReleaseToStore`: what the master names, which is what the pools of every
+  // server hold. Gives the lock up for the call.
+  void AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, uint64_t* wanted_bytes,
+                           size_t* wanted_keys, std::vector<StoreKeys>* out);
   // A store copy another server may count on is going, on this node or at
   // this server's request (load and remove): the key is this server's until
   // the master, which hears of the drop later, has told every server that
@@ -1405,6 +1429,7 @@ class PoolManager {
   Clock::time_point master_heard_at_{};
   std::deque<MasterEvent> master_outbox_;
   uint32_t master_asks_ = 0;  // questions put so far: the next one's number
+  uint64_t master_duplicates_ = 0;  // keys the master named to `ReleaseToStore`
   // Where the current session has got to in sending what the pools hold: the
   // pool being walked (by serial) and the next slot of it.
   uint64_t master_walk_serial_ = 0;

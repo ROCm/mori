@@ -366,7 +366,9 @@ message GetExternalKvHitCountsResponse {
 // Keys of one key space of the pools to which the same thing happened.
 message L1KeyRun {
   enum Kind {
-    HOLD          = 0;  // request: the server's pools now hold the key
+    // request: the server's pools now hold the key, or used it again after
+    // the server had asked about it
+    HOLD          = 0;
     DROP          = 1;  // request: no pool of the server holds it any more
     ASK           = 2;  // request: may the key's last copy here go unwritten?
     TAKEN_BACK    = 3;  // reply: a key left to another server is this one's again
@@ -427,6 +429,23 @@ message L1LocateResponse {
   repeated uint32 holders = 2;  // [packed]
 }
 
+// What a node's store can give up first when it has to evict: blocks a pool of
+// some server holds too, and will write again when its copy cools.
+message L1DuplicatesRequest {
+  string node_id  = 1;  // the node whose store asks
+  uint32 max_keys = 2;
+}
+message L1DuplicatesResponse {
+  message Keys {
+    string space        = 1;
+    repeated bytes keys = 2;
+  }
+  // The most recently taken into a pool, or used there again, first.  Every
+  // server that holds one is told with its next L1Sync reply that the store
+  // has dropped it: the store does so now.
+  repeated Keys runs = 1;
+}
+
 
 // ============================================================
 //  Service
@@ -469,6 +488,7 @@ service UMBPMaster {
   // last copy itself and probes every peer.
   rpc L1Sync  (L1SyncRequest)   returns (L1SyncResponse);
   rpc L1Locate(L1LocateRequest) returns (L1LocateResponse);
+  rpc L1Duplicates(L1DuplicatesRequest) returns (L1DuplicatesResponse);
 
   // Client-side metrics reporting
   rpc ReportMetrics(ReportMetricsRequest) returns (ReportMetricsResponse);
