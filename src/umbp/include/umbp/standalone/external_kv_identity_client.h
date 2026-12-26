@@ -54,6 +54,8 @@ class ExternalKvIdentityClient {
   ExternalKvIdentityClient(const ExternalKvIdentityClient&) = delete;
   ExternalKvIdentityClient& operator=(const ExternalKvIdentityClient&) = delete;
 
+  // False only for an incomplete config.  A master that does not answer is asked
+  // again until it does.
   bool Start();
   void Stop();
   const std::string& node_id() const { return config_.node_id; }
@@ -82,6 +84,7 @@ class ExternalKvIdentityClient {
   std::thread heartbeat_thread_;
   std::atomic<bool> running_{false};
   bool registered_ = false;
+  bool answering_ = true;  // the last heartbeat or registration got through
   uint64_t heartbeat_interval_ms_ = 1000;
 };
 

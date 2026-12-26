@@ -39,6 +39,7 @@
 #include <thread>
 #include <tuple>
 
+#include "reserved_port.h"
 #include "umbp/common/device_gather.h"
 #include "umbp/common/host_registration.h"
 #include "umbp/distributed/master/master_server.h"
@@ -1150,18 +1151,25 @@ class SimClusterTest : public SimTest {
       "gpu_cpu":{"channel":"link","latency_ns":0,"bandwidth_bytes_per_second":1e10},
       "remote_read":{"channel":"nic","latency_ns":1000000,"bandwidth_bytes_per_second":4096000},
       "remote_write":{"channel":"nic","latency_ns":1000000,"bandwidth_bytes_per_second":4096000}})");
-    MasterServerConfig config;
-    config.listen_address = "127.0.0.1:0";
-    master_ = std::make_unique<MasterServer>(std::move(config));
-    thread_ = std::thread([this] { master_->Run(); });
-    for (int i = 0; i < 200 && master_->GetBoundPort() == 0; ++i) std::this_thread::sleep_for(5ms);
-    ASSERT_NE(master_->GetBoundPort(), 0);
+    StartMaster();
     ptr_ = Buffer(64 * kPage);
   }
   void TearDown() override {
     SimTest::TearDown();
+    StopMaster();
+  }
+  void StartMaster() {
+    MasterServerConfig config;
+    config.listen_address = port_.Address();
+    master_ = std::make_unique<MasterServer>(std::move(config));
+    thread_ = std::thread([this] { master_->Run(); });
+    for (int i = 0; i < 200 && master_->GetBoundPort() == 0; ++i) std::this_thread::sleep_for(5ms);
+    ASSERT_NE(master_->GetBoundPort(), 0);
+  }
+  void StopMaster() {
+    if (!thread_.joinable()) return;
     master_->Shutdown();
-    if (thread_.joinable()) thread_.join();
+    thread_.join();
   }
   UMBPConfig Node(const std::string& id, size_t pages = 32) {
     auto config = Config();
@@ -1170,7 +1178,7 @@ class SimClusterTest : public SimTest {
     auto& dc = *config.distributed;
     dc.master_config.node_id = id;
     dc.master_config.node_address = "127.0.0.1";
-    dc.master_config.master_address = "127.0.0.1:" + std::to_string(master_->GetBoundPort());
+    dc.master_config.master_address = port_.Address();
     dc.auto_peer_service_port = true;
     dc.io_engine.host = "0.0.0.0";  // Existing deployment setting, no actual RDMA started.
     dc.ranged_scratch_size = 32 * kPage;
@@ -1196,6 +1204,7 @@ class SimClusterTest : public SimTest {
     return client;
   }
   uintptr_t ptr_ = 0;
+  ReservedPort port_;
   std::unique_ptr<MasterServer> master_;
   std::thread thread_;
 };
@@ -1312,6 +1321,27 @@ TEST_P(SimClusterApiTest, PublicShareAndRangedOffloadRunRealControlRpcs) {
   EXPECT_FALSE(reader->Get("shared", ptr_, 2 * kPage));
   EXPECT_FALSE(reader->Get("offload", ptr_, 4 * kPage));
   EXPECT_FALSE(reader->Get("ranged-offload", ptr_, 4 * kPage));
+}
+
+// Neither the master nor its nodes have to start first: a node that finds no master joins once
+// one is up, and tells a new one what it holds.
+TEST_P(SimClusterApiTest, MasterMayStartLastAndRestart) {
+  StopMaster();
+  auto owner = Client(Node("owner"), GetParam());
+  auto reader = Client(Node("reader"), GetParam());
+  const auto received = Buffer(kPage);
+  ASSERT_TRUE(owner->RegisterMemory(ptr_, 64 * kPage));
+  ASSERT_TRUE(reader->RegisterMemory(received, kPage));
+  std::vector<std::string> keys;
+  for (int round = 0; round < 3; ++round) {
+    StartMaster();
+    keys.push_back("round-" + std::to_string(round));
+    ASSERT_TRUE(Await([&] { return owner->Put(keys.back(), ptr_, kPage); })) << keys.back();
+    ASSERT_TRUE(owner->Flush());
+    for (const auto& key : keys)
+      ASSERT_TRUE(Await([&] { return reader->Get(key, received, kPage); })) << key;
+    StopMaster();
+  }
 }
 
 TEST_P(SimClusterApiTest, RemoteRangedIoRequiresScratch) {

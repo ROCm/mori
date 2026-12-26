@@ -1,0 +1,446 @@
+// Copyright © Advanced Micro Devices, Inc. All rights reserved.
+//
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+//
+// What a node does about a master that goes away and comes back empty, and what
+// the master does about a node it had given up on.  No GPU, no RDMA: the nodes
+// are MasterClients over MockBackends.
+#include <grpcpp/grpcpp.h>
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "reserved_port.h"
+#include "umbp.grpc.pb.h"
+#include "umbp/distributed/master/in_memory_master_metadata_store.h"
+#include "umbp/distributed/master/master_client.h"
+#include "umbp/distributed/master/master_server.h"
+#include "umbp/distributed/peer/backend/mock_backend.h"
+#include "umbp/standalone/external_kv_identity_client.h"
+
+namespace mori::umbp {
+namespace {
+
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+
+bool WaitFor(const std::function<bool()>& done, std::chrono::milliseconds timeout) {
+  for (const auto end = Clock::now() + timeout; !done(); std::this_thread::sleep_for(10ms)) {
+    if (Clock::now() > end) return false;
+  }
+  return true;
+}
+
+std::vector<std::string> Keys(const std::string& prefix, size_t count) {
+  std::vector<std::string> keys;
+  for (size_t i = 0; i < count; ++i) keys.push_back(prefix + std::to_string(i));
+  return keys;
+}
+
+// Refuses new keys between a clear and the master's word on it, as the real
+// backends do.
+class GatedBackend : public MockBackend {
+ public:
+  using MockBackend::MockBackend;
+  void ClearLocal() override {
+    MockBackend::ClearLocal();
+    gated_ = true;
+  }
+  void ClearFullSyncAcked() override { gated_ = false; }
+  bool IsClearFullSyncPending() const override { return gated_; }
+
+ private:
+  std::atomic<bool> gated_{false};
+};
+
+struct Node {
+  Node(const std::string& master_address, const std::string& id) {
+    auto owned = std::make_unique<GatedBackend>(TierType::DRAM);
+    backend = owned.get();
+    registry.Register(std::move(owned));
+    UMBPMasterClientConfig config;
+    config.node_id = id;
+    config.node_address = "127.0.0.1";
+    config.master_address = master_address;
+    client = std::make_unique<MasterClient>(config);
+    client->SetBackendRegistry(&registry);
+  }
+  ~Node() { client.reset(); }
+
+  void Put(const std::vector<std::string>& keys) {
+    std::vector<AllocateRequest> allocs;
+    for (const auto& key : keys) allocs.push_back(AllocateRequest{key, /*size=*/16});
+    const auto slots = backend->BatchAllocate(allocs);
+    std::vector<CommitRequest> commits;
+    for (size_t i = 0; i < keys.size(); ++i)
+      commits.push_back(CommitRequest{slots[i].slot_id, keys[i]});
+    backend->BatchCommit(commits);
+  }
+
+  BackendRegistry registry;
+  GatedBackend* backend = nullptr;
+  std::unique_ptr<MasterClient> client;
+};
+
+// ---------------------------------------------------------------------------
+//  A real master, stopped and started again on its port
+// ---------------------------------------------------------------------------
+class MasterRestartTest : public ::testing::Test {
+ protected:
+  void TearDown() override { StopMaster(); }
+
+  void StartMaster() {
+    MasterServerConfig config;
+    config.listen_address = Address();
+    master_ = std::make_unique<MasterServer>(std::move(config));
+    thread_ = std::thread([this] { master_->Run(); });
+    ASSERT_TRUE(WaitFor([this] { return master_->GetBoundPort() != 0; }, 5s));
+    grpc::ChannelArguments args;
+    args.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
+    stub_ = ::umbp::UMBPMaster::NewStub(
+        grpc::CreateCustomChannel(Address(), grpc::InsecureChannelCredentials(), args));
+  }
+  void StopMaster() {
+    if (master_ == nullptr) return;
+    master_->Shutdown();
+    thread_.join();
+    master_.reset();
+  }
+  std::string Address() const { return port_.Address(); }
+
+  // Whether the master knows every one of `keys`.
+  bool Known(const std::vector<std::string>& keys) {
+    ::umbp::BatchLookupRequest req;
+    for (const auto& key : keys) req.add_keys(key);
+    ::umbp::BatchLookupResponse resp;
+    grpc::ClientContext ctx;
+    ctx.set_wait_for_ready(true);
+    ctx.set_deadline(std::chrono::system_clock::now() + 1s);
+    if (!stub_->BatchLookup(&ctx, req, &resp).ok()) return false;
+    return std::count(resp.found().begin(), resp.found().end(), true) ==
+           static_cast<ptrdiff_t>(keys.size());
+  }
+
+  ReservedPort port_;
+  std::unique_ptr<MasterServer> master_;
+  std::thread thread_;
+  std::unique_ptr<::umbp::UMBPMaster::Stub> stub_;
+};
+
+// The interval is the master's default of 5 s, and nothing calls the nodes: they
+// notice on their own.
+TEST_F(MasterRestartTest, NewMasterSoonKnowsEveryKeyAgain) {
+  StartMaster();
+  Node a(Address(), "a"), b(Address(), "b");
+  const auto keys_a = Keys("a-", 20000), keys_b = Keys("b-", 10);
+  for (auto* node : {&a, &b}) {
+    ASSERT_TRUE(node->client->RegisterSelf({}).ok());
+    node->Put(node == &a ? keys_a : keys_b);
+    node->client->StartHeartbeat();
+    node->client->FlushHeartbeat();
+  }
+  ASSERT_TRUE(WaitFor([&] { return Known(keys_a) && Known(keys_b); }, 5s));
+
+  for (int round = 0; round < 3; ++round) {
+    StopMaster();
+    std::this_thread::sleep_for(round * 700ms);
+    const auto written_meanwhile = Keys("a-round" + std::to_string(round) + "-", 100);
+    a.Put(written_meanwhile);
+    StartMaster();
+    EXPECT_TRUE(
+        WaitFor([&] { return Known(keys_a) && Known(keys_b) && Known(written_meanwhile); }, 2500ms))
+        << "round " << round;
+  }
+}
+
+TEST_F(MasterRestartTest, NodeStartedBeforeItsMasterJoinsWhenItAnswers) {
+  Node node(Address(), "early");
+  ASSERT_EQ(node.client->RegisterSelf({}).error_code(), grpc::StatusCode::UNAVAILABLE);
+  node.client->RegisterWhenReachable();
+  node.client->StartHeartbeat();
+  const auto keys = Keys("early-", 100);
+  node.Put(keys);
+  std::this_thread::sleep_for(1s);
+  StartMaster();
+  EXPECT_TRUE(WaitFor([&] { return Known(keys); }, 2500ms));
+}
+
+// The reports a worker makes through its standalone server.
+TEST_F(MasterRestartTest, WorkerIdentityRegistersWheneverTheMasterIsBack) {
+  standalone::ExternalKvIdentityClient::Config config;
+  config.master_address = Address();
+  config.node_id = "worker";
+  config.node_address = "127.0.0.1";
+  standalone::ExternalKvIdentityClient identity(config);
+  ASSERT_TRUE(identity.Start());  // no master yet
+  // A master answers OK to a report from a worker it does not know, and drops it.
+  const auto reported = [&] {
+    return identity.ReportExternalKvBlocks({"hash"}, TierType::HBM) &&
+           identity.MatchExternalKv({"hash"}).size() == 1;
+  };
+  EXPECT_FALSE(reported());
+  for (int round = 0; round < 2; ++round) {
+    StartMaster();
+    EXPECT_TRUE(WaitFor(reported, 2500ms)) << "round " << round;
+    StopMaster();
+    std::this_thread::sleep_for(700ms);  // at least one attempt fails in between
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  A master that keeps the heartbeat protocol and misbehaves on demand
+// ---------------------------------------------------------------------------
+class FakeMaster final : public ::umbp::UMBPMaster::Service {
+ public:
+  FakeMaster() {
+    int port = 0;
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(this);
+    server_ = builder.BuildAndStart();
+    address_ = "127.0.0.1:" + std::to_string(port);
+  }
+  ~FakeMaster() override { server_->Shutdown(std::chrono::system_clock::now() + 200ms); }
+
+  grpc::Status RegisterClient(grpc::ServerContext*, const ::umbp::RegisterClientRequest*,
+                              ::umbp::RegisterClientResponse* resp) override {
+    std::lock_guard<std::mutex> lock(mu);
+    if (away) return Away();
+    if (known) return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "");
+    known = true;
+    applied = 0;
+    resp->set_heartbeat_interval_ms(100);
+    return grpc::Status::OK;
+  }
+  grpc::Status UnregisterClient(grpc::ServerContext*, const ::umbp::UnregisterClientRequest*,
+                                ::umbp::UnregisterClientResponse*) override {
+    std::lock_guard<std::mutex> lock(mu);
+    if (away) return Away();
+    known = false;
+    keys.clear();
+    return grpc::Status::OK;
+  }
+  grpc::Status Heartbeat(grpc::ServerContext*, const ::umbp::HeartbeatRequest* req,
+                         ::umbp::HeartbeatResponse* resp) override {
+    std::lock_guard<std::mutex> lock(mu);
+    if (away) return Away();
+    if (!known) {
+      resp->set_status(::umbp::CLIENT_STATUS_UNKNOWN);
+      return grpc::Status::OK;
+    }
+    resp->set_status(::umbp::CLIENT_STATUS_ALIVE);
+    if (req->is_full_sync()) {
+      ++full_syncs;
+      if (refuse_full_syncs) return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "too big");
+      keys.clear();
+      applied = req->delta_seq_baseline();
+    }
+    for (const auto& bundle : req->bundles()) {
+      if (!req->is_full_sync() && bundle.seq() != applied + 1) {
+        resp->set_request_full_sync(true);
+        break;
+      }
+      for (const auto& event : bundle.events()) {
+        ++events;
+        if (event.kind() == ::umbp::KvEvent::ADD) keys.insert(event.key());
+        if (event.kind() == ::umbp::KvEvent::REMOVE) keys.erase(event.key());
+      }
+      applied = bundle.seq();
+    }
+    resp->set_acked_seq(applied);
+    if (req->bundles_size() > 0 && lost_answers > 0) {
+      --lost_answers;
+      return Away();
+    }
+    return grpc::Status::OK;
+  }
+  grpc::Status RevokeAllExternalKvBlocksForNode(
+      grpc::ServerContext*, const ::umbp::RevokeAllExternalKvBlocksForNodeRequest*,
+      ::umbp::RevokeAllExternalKvBlocksForNodeResponse*) override {
+    return grpc::Status::OK;
+  }
+
+  bool Has(const std::vector<std::string>& expected) {
+    std::lock_guard<std::mutex> lock(mu);
+    return keys == std::set<std::string>(expected.begin(), expected.end());
+  }
+  template <typename T>
+  void Set(T* field, T value) {
+    std::lock_guard<std::mutex> lock(mu);
+    *field = value;
+  }
+
+  std::mutex mu;
+  bool known = false;
+  bool away = false;  // answers nothing but UNAVAILABLE
+  bool refuse_full_syncs = false;
+  int lost_answers = 0;  // heartbeats applied, but answered with an error
+  uint64_t applied = 0;
+  int full_syncs = 0;
+  size_t events = 0;
+  std::set<std::string> keys;
+  std::string address_;
+
+ private:
+  static grpc::Status Away() { return grpc::Status(grpc::StatusCode::UNAVAILABLE, "away"); }
+  std::unique_ptr<grpc::Server> server_;
+};
+
+class HeartbeatRecoveryTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_TRUE(node_.client->RegisterSelf({}).ok());
+    node_.client->StartHeartbeat();
+  }
+  void Put(const std::vector<std::string>& keys) {
+    node_.Put(keys);
+    node_.client->FlushHeartbeat();
+  }
+  FakeMaster master_;
+  Node node_{master_.address_, "node"};
+};
+
+TEST_F(HeartbeatRecoveryTest, LostAnswerIsNotTakenForAGap) {
+  master_.Set(&master_.lost_answers, 2);
+  Put({"k1"});
+  ASSERT_TRUE(WaitFor([&] { return master_.Has({"k1"}); }, 5s));
+  Put({"k2"});
+  ASSERT_TRUE(WaitFor([&] { return master_.Has({"k1", "k2"}); }, 5s));
+  Put({"k3"});
+  EXPECT_TRUE(WaitFor([&] { return master_.Has({"k1", "k2", "k3"}); }, 5s));
+  EXPECT_EQ(master_.full_syncs, 0);
+}
+
+TEST_F(HeartbeatRecoveryTest, FullSyncThatNeverGetsThroughGoesOutInPieces) {
+  const auto keys = Keys("k", 10000);
+  Put(keys);
+  ASSERT_TRUE(WaitFor([&] { return master_.Has(keys); }, 5s));
+  {
+    std::lock_guard<std::mutex> lock(master_.mu);
+    master_.refuse_full_syncs = true;
+    master_.applied += 7;  // the next delta looks like a gap
+    master_.keys.clear();
+  }
+  Put({"k-new"});
+  auto all = keys;
+  all.push_back("k-new");
+  EXPECT_TRUE(WaitFor([&] { return master_.Has(all); }, 5s));
+  EXPECT_EQ(master_.full_syncs, 1);
+}
+
+TEST_F(HeartbeatRecoveryTest, LongOutageLeavesNoMoreToReportThanWhatIsHeld) {
+  Put({"kept"});
+  ASSERT_TRUE(WaitFor([&] { return master_.Has({"kept"}); }, 5s));
+  master_.Set(&master_.away, true);
+  // 200 K keys come and go while nobody listens.
+  for (int round = 0; round < 20; ++round) {
+    const auto keys = Keys("gone-" + std::to_string(round) + "-", 10000);
+    Put(keys);
+    node_.backend->Evict(keys);
+    std::this_thread::sleep_for(50ms);
+  }
+  {
+    std::lock_guard<std::mutex> lock(master_.mu);
+    master_.events = 0;
+    master_.away = false;
+  }
+  Put({"last"});
+  EXPECT_TRUE(WaitFor([&] { return master_.Has({"kept", "last"}); }, 5s));
+  std::lock_guard<std::mutex> lock(master_.mu);
+  EXPECT_LT(master_.events, 100000u);
+}
+
+TEST_F(HeartbeatRecoveryTest, ClearDuringAnOutageKeepsTheNodeUsable) {
+  Put({"old1", "old2"});
+  ASSERT_TRUE(WaitFor([&] { return master_.Has({"old1", "old2"}); }, 5s));
+  master_.Set(&master_.away, true);
+  node_.backend->ClearLocal();
+  EXPECT_FALSE(node_.client->ClearFullSync());
+  EXPECT_FALSE(node_.backend->IsClearFullSyncPending()) << "writes stay blocked";
+  Put({"new"});
+  master_.Set(&master_.away, false);
+  EXPECT_TRUE(WaitFor([&] { return master_.Has({"new"}); }, 5s));
+}
+
+// ---------------------------------------------------------------------------
+//  The master's side of a node that was given up on
+// ---------------------------------------------------------------------------
+std::vector<KvEvent> Adds(const std::vector<std::string>& keys) {
+  std::vector<KvEvent> events;
+  for (const auto& key : keys)
+    events.push_back(KvEvent{KvEvent::Kind::ADD, key, TierType::DRAM, 16});
+  return events;
+}
+
+size_t CountFound(InMemoryMasterMetadataStore& store, const std::vector<std::string>& keys) {
+  size_t found = 0;
+  for (const auto& key : keys) found += !store.LookupBlock(key).empty();
+  return found;
+}
+
+// The network comes back just after the reaper gave up on every node: each hears
+// of it and reports its keys again while the reaper is still dropping the keys of
+// one node after another.
+TEST(ExpiredNodeTest, ReportDuringTheWipeIsKept) {
+  InMemoryMasterMetadataStore store;
+  const auto now = std::chrono::system_clock::now();
+  std::vector<ClientRegistration> nodes(4);
+  std::vector<std::vector<std::string>> keys;
+  for (size_t n = 0; n < nodes.size(); ++n) {
+    nodes[n].node_id = "node" + std::to_string(n);
+    keys.push_back(Keys(nodes[n].node_id + "-", 100000));
+    ASSERT_TRUE(store.RegisterClient(nodes[n], now, 30s));
+    store.ApplyHeartbeat(nodes[n].node_id, 1, now, {}, Adds(keys[n]), /*is_full_sync=*/false);
+    keys[n].resize(2000);  // what the first heartbeat carries
+  }
+  std::thread reaper([&] { store.ExpireStaleClients(now + 1s); });
+  for (size_t n = 0; n < nodes.size(); ++n) {
+    while (!store.RegisterClient(nodes[n], now, 30s)) std::this_thread::yield();
+    store.ApplyHeartbeat(nodes[n].node_id, 1, now, {}, Adds(keys[n]), /*is_full_sync=*/false);
+  }
+  reaper.join();
+  for (size_t n = 0; n < nodes.size(); ++n) EXPECT_EQ(CountFound(store, keys[n]), 2000u);
+}
+
+// One that comes back after the time to expire it and before the reaper's round.
+TEST(ExpiredNodeTest, RegistrationStartsWithNoKeys) {
+  InMemoryMasterMetadataStore store;
+  ClientRegistration node;
+  node.node_id = "node";
+  const auto now = std::chrono::system_clock::now();
+  ASSERT_TRUE(store.RegisterClient(node, now, 30s));
+  store.ApplyHeartbeat("node", 1, now, {}, Adds({"old"}), /*is_full_sync=*/false);
+  ASSERT_TRUE(store.RegisterClient(node, now + 31s, 30s));
+  store.ApplyHeartbeat("node", 1, now + 31s, {}, Adds({"new"}), /*is_full_sync=*/false);
+  EXPECT_EQ(CountFound(store, {"old"}), 0u);
+  EXPECT_EQ(CountFound(store, {"new"}), 1u);
+}
+
+}  // namespace
+}  // namespace mori::umbp

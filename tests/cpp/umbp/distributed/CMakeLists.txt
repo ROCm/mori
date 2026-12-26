@@ -61,6 +61,10 @@ umbp_add_grpc_binary(test_umbp_master_client_lifecycle
 add_test(NAME umbp_master_client_lifecycle
          COMMAND test_umbp_master_client_lifecycle)
 
+# A master that goes away and comes back empty, and a node it had given up on.
+umbp_add_grpc_binary(test_umbp_master_restart test_master_restart.cpp gtest_main)
+add_test(NAME umbp_master_restart COMMAND test_umbp_master_restart)
+
 # MasterClient AddCounter / SetGauge / Observe buffering + PoolClient byte
 # tracking integration.
 umbp_add_grpc_binary(test_umbp_client_metrics

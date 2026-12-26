@@ -23,12 +23,14 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <utility>
 
 #include "mori/utils/mori_log.hpp"
 #include "umbp.grpc.pb.h"
+#include "umbp/common/connection_watch.h"
 #include "umbp/common/grpc_limits.h"
 #include "umbp/distributed/tier_proto.h"
 
@@ -72,7 +74,7 @@ bool ExternalKvIdentityClient::Start() {
 
   {
     std::lock_guard lock(rpc_mu_);
-    if (!RegisterLocked()) return false;
+    RegisterLocked();
   }
 
   running_.store(true);
@@ -104,13 +106,15 @@ bool ExternalKvIdentityClient::RegisterLocked() {
   SetDeadline(&ctx);
   auto status = Stub(stub_.get())->RegisterClient(&ctx, req, &resp);
   if (!status.ok() && status.error_code() != grpc::StatusCode::ALREADY_EXISTS) {
-    MORI_UMBP_WARN("[ExternalKvIdentity] RegisterClient failed node_id={} error={}",
-                   config_.node_id, status.error_message());
-    registered_ = false;
+    if (answering_) {
+      MORI_UMBP_WARN("[ExternalKvIdentity] RegisterClient failed node_id={} error={}",
+                     config_.node_id, status.error_message());
+    }
+    registered_ = answering_ = false;
     return false;
   }
   if (resp.heartbeat_interval_ms() > 0) heartbeat_interval_ms_ = resp.heartbeat_interval_ms();
-  registered_ = true;
+  registered_ = answering_ = true;
   MORI_UMBP_INFO("[ExternalKvIdentity] registered node_id={} peer={}", config_.node_id,
                  config_.peer_address);
   return true;
@@ -132,7 +136,7 @@ void ExternalKvIdentityClient::UnregisterLocked() {
 }
 
 bool ExternalKvIdentityClient::SendHeartbeatOnceLocked() {
-  if (!registered_) return false;
+  if (!registered_) return RegisterLocked();
 
   ::umbp::HeartbeatRequest req;
   req.set_node_id(config_.node_id);
@@ -143,10 +147,13 @@ bool ExternalKvIdentityClient::SendHeartbeatOnceLocked() {
   SetDeadline(&ctx);
   auto status = Stub(stub_.get())->Heartbeat(&ctx, req, &resp);
   if (!status.ok()) {
-    MORI_UMBP_WARN("[ExternalKvIdentity] Heartbeat failed node_id={} error={}", config_.node_id,
-                   status.error_message());
-    return false;
+    if (answering_) {
+      MORI_UMBP_WARN("[ExternalKvIdentity] Heartbeat failed node_id={} error={}", config_.node_id,
+                     status.error_message());
+    }
+    return answering_ = false;
   }
+  answering_ = true;
   if (resp.status() == ::umbp::CLIENT_STATUS_UNKNOWN) {
     MORI_UMBP_WARN("[ExternalKvIdentity] master forgot node_id={}, re-registering",
                    config_.node_id);
@@ -157,15 +164,26 @@ bool ExternalKvIdentityClient::SendHeartbeatOnceLocked() {
 }
 
 void ExternalKvIdentityClient::HeartbeatLoop() {
+  using Clock = std::chrono::steady_clock;
+  using std::chrono::milliseconds;
+  ConnectionWatch connection(*static_cast<grpc::Channel*>(channel_.get()));
+  auto last_answer = Clock::now();
   while (running_.load()) {
-    std::unique_lock lock(cv_mu_);
-    cv_.wait_for(lock, std::chrono::milliseconds(heartbeat_interval_ms_),
-                 [this] { return !running_.load(); });
-    lock.unlock();
+    {
+      std::unique_lock lock(cv_mu_);
+      cv_.wait_for(lock, std::min(ConnectionWatch::kPeriod, milliseconds(heartbeat_interval_ms_)),
+                   [this] { return !running_.load(); });
+    }
     if (!running_.load()) break;
 
     std::lock_guard rpc_lock(rpc_mu_);
-    SendHeartbeatOnceLocked();
+    // Until the interval is over there is something to do only if the master went
+    // away: a new one is to know this worker as soon as it is up.
+    if (!connection.Lost() && registered_ && answering_ &&
+        Clock::now() - last_answer < milliseconds(heartbeat_interval_ms_)) {
+      continue;
+    }
+    if (SendHeartbeatOnceLocked()) last_answer = Clock::now();
   }
 }
 

@@ -79,6 +79,8 @@ if(BUILD_UMBP)
   mori_pybind_module(mori_umbp_pybinds)
   target_link_libraries(mori_umbp_pybinds umbp_core umbp_common mori_io)
   target_compile_definitions(mori_umbp_pybinds PRIVATE MORI_BUILD_UMBP)
+  # Calls into gRPC pass through here; see the top of src/umbp/CMakeLists.txt.
+  target_compile_options(mori_umbp_pybinds PRIVATE -fno-omit-frame-pointer)
 endif()
 
 if(BUILD_XLA_FFI_OPS)
