@@ -127,6 +127,7 @@ def snapshot(
         chain, protect = _names(chain), _names(protect)
         if chain is None or protect is None or not isinstance(weights, bool):
             raise ValueError("Invalid chain, protect or weights option")
+        protect = tuple(map(writes.class_name, protect))
         if facts is not None and not isinstance(facts, Mapping):
             raise ValueError("Expected a mapping of facts")
         histories = profile.histories(samples)

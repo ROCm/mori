@@ -108,10 +108,12 @@ def test_every_rule_field_and_watermark_is_a_setting_with_its_start():
         "type": "number",
         "minimum": rules.W_MIN,
         "maximum": rules.W_MAX,
+        "scale": "log",
         "current_value": 4,
         "initial_value": 4,
         "description": s["state.32.weight"]["description"],
     }
+    assert "scale" not in s["watermarks.DRAM.high"]
     assert s["state.1.retain_s"]["enum"] == list(rules.RETAIN)
     assert s["state.1.promote"]["enum"] == list(rules.PROMOTE)
     assert s["state.1.admit"]["type"] == "boolean"
@@ -266,6 +268,23 @@ def test_a_pair_keeps_its_order_and_drops_by_a_step():
     assert writes.marks_plan(st, {"umbp.watermarks.DRAM.low": 0.8}, state.at_start(st))[
         0
     ]
+
+
+def test_the_settings_of_a_protected_class_carry_a_caution_and_are_written_all_the_same():
+    # a class by the library's name or the document's is the same class
+    for name in ("umbp.state.1", "state.1"):
+        store = settings.Store(FakeStore(), protect=(name,))
+        s = store.get()["settings"]
+        told = {n for n, e in s.items() if e.get("caution") == settings.CAUTION}
+        assert store.protect == ("umbp.state.1",)
+        assert told == {f"state.1.{f}" for f in rules.FIELD}
+    assert store.post({"values": {"state.1.weight": 2}})[0] == 200
+    plain = settings.Store(FakeStore()).get()["settings"]
+    assert not any("caution" in e for e in plain.values())
+    # a chain class's fixed admit and demote carry it as its other settings do
+    chain = settings.Store(FakeStore(), protect=("kv.10",)).get()["settings"]
+    assert all("caution" in e for n, e in chain.items() if n.startswith("kv.10."))
+    assert chain["kv.10.admit"]["writable"] is False
 
 
 def test_a_write_can_be_held_to_what_the_writer_read():
@@ -425,6 +444,29 @@ def test_advice_with_a_write_budget_requires_known_spend(monkeypatch):
         assert item["why"]["projected_bytes"] <= facts[BUDGET] * TB
     facts[SPENT] = 6 * TB
     assert store.get()["advice"] == []
+
+
+@pytest.mark.parametrize("prefix", ["", "umbp."])
+def test_a_pool_named_umbp_is_protected_by_either_name(monkeypatch, prefix):
+    from test_umbp_optimize import profile
+
+    samples = profile()
+    for sample in samples:
+        pools = sample["state"]["pools"]
+        pools["umbp"] = pools.pop("state")
+    monkeypatch.setattr(settings.time, "time", lambda: samples[-1]["t"])
+    fake = FakeStore()
+    fake.st = samples[-1]["state"]
+    store = settings.Store(fake, protect=(prefix + "umbp.1", prefix + "umbp.20"))
+    store.samples.extend(samples)
+    assert store.protect == ("umbp.umbp.1", "umbp.umbp.20")
+    doc = store.get()
+    told = sorted(n for n, e in doc["settings"].items() if "caution" in e)
+    assert told == sorted(f"umbp.{t}.{f}" for t in ("1", "20") for f in rules.FIELD)
+    # Left free, class 1 is changed first and class 20 next.
+    assert doc["advice"]
+    for item in doc["advice"]:
+        assert {n.rsplit(".", 1)[0] for n in item["values"]} == {"umbp.30"}
 
 
 @pytest.mark.parametrize("change", ["policy", "boot", "counter"])
