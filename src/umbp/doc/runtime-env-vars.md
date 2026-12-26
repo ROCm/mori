@@ -50,7 +50,8 @@ so operators can audit the effective values.
 ## Master / client registry
 
 Read by the **master process** (`bin/master_main.cpp` via
-`MasterServerConfig::FromEnvironment()`).
+`MasterServerConfig::FromEnvironment()`). Code that builds a `MasterServerConfig` itself (the tier
+benchmark, tests) does not read them: set the matching `ClientRegistryConfig` fields instead.
 
 | Env var | Default | Unit | Description |
 |---|---|---|---|
@@ -59,7 +60,8 @@ Read by the **master process** (`bin/master_main.cpp` via
 | `UMBP_MAX_MISSED_HEARTBEATS` | `3` | count | Consecutive misses before a client is considered dead. |
 | `UMBP_EVICTION_CHECK_INTERVAL_SEC` | `5` | sec | `EvictionManager` loop period. |
 | `UMBP_LEASE_DURATION_SEC` | `2` | sec | Master-side read-lease length granted by `Router::RouteGet`: `IsLeased()` keys are skipped by the eviction scan, keeping a key alive from the moment the master returns its location until the reader connects to the owning peer. Only needs to cover the master→reader gRPC round trip + reach the peer (the actual RDMA transfer is covered peer-side by `UMBP_DRAM_READ_LEASE_MS`), so seconds is already generous; larger values pin actively-read (hot) keys against eviction. |
-| `UMBP_HEARTBEAT_INTERVAL_DIVISOR` | `2` | count | Recommended client heartbeat interval = `heartbeat_ttl / divisor`. `min_allowed=1` guards against div-by-zero. Read by the master and echoed in `RegisterClientResponse.heartbeat_interval_ms`. |
+| `UMBP_HEARTBEAT_INTERVAL_DIVISOR` | `2` | count | Recommended client heartbeat interval = `heartbeat_ttl / divisor`. `min_allowed=1` guards against div-by-zero. Read by the master (`ClientRegistryConfig::FromEnvironment`), echoed in `RegisterClientResponse.heartbeat_interval_ms` and reported by the admin API's node view. |
+| `UMBP_MASTER_ADMIN_API` | `0` | bool | `1` serves the read-only admin routes (`/admin/v1/...`) on the master's metrics port. Off by default: that port binds every interface with no authentication. Read by the master (`MasterServerConfig::FromEnvironment`). See `doc/admin-http-cli.md`. |
 | `UMBP_EVICTKEY_DEADLINE_MS` | `1000` | ms | Per-call gRPC deadline applied to outbound `EvictKey` RPCs from `MasterPeerStubPool`. |
 | `UMBP_EVICT_MAX_BYTES_PER_ROUND` | `0` | bytes | Most bytes one eviction round frees from one `(node, tier)`. `0` = its whole overage above the low watermark. Set it to throttle eviction, e.g. how much a demoting tier copies downstream per round. |
 | `UMBP_EVICT_DEMOTION_RETRY_MS` | `30000` | ms | How long a peer retries an eviction demotion that failed in a way that can clear (no space at the target, e.g. an SSD staging arena full of reads, or a copy/commit error) before it drops the evicted copy so the tier still frees. Counted from the first attempt. `0` = drop on the first such failure. |
@@ -192,6 +194,7 @@ operators can find them in one place.
 | `UMBP_MASTER_ADDRESS` | `host:port` of the master to connect to (e.g. `10.0.0.1:15558`).  **Optional.**  Without it the same client is an embedded deployment: same backends and transfer engine, nothing routed, registered or heartbeated, and a local miss is the final answer.  It is also what decides whether the backend evicts for itself and whether it records heartbeat events at all. |
 | `UMBP_BACKEND_POLICY` | JSON backend/tier policy used by a distributed-backed standalone server. |
 | `UMBP_POOL_RULES` | Path to a JSON file of per-pool rule tables (`{"pools": {"<pool>": {...}}}`) loaded when the storage owner starts; see [`pool-rules.md`](https://github.com/ROCm/mori/blob/main/src/umbp/doc/pool-rules.md). Unset = no rules. A file that cannot be read or parsed stops the start. Tables can be replaced later with `SetPoolRules`. |
+| `UMBP_MASTER_ADMIN_URL` | Base URL the `mori umbp` admin CLI queries: the master's metrics port, e.g. `http://10.0.0.1:9091` (default `http://127.0.0.1:9091`). Read by the CLI only. See `doc/admin-http-cli.md`. |
 | `UMBP_MASTER_LISTEN` | `host:port` the master should listen on (when starting it locally). |
 | `UMBP_MASTER_AUTO_START` | `true`/`false`: auto-spawn `umbp_master` on this node before connecting. |
 | `UMBP_MASTER_BIN` | Path to the `umbp_master` binary. The Python `mori.umbp` package auto-fills this from the packaged binary; override to point at a custom build. |

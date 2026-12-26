@@ -65,6 +65,17 @@ struct ClientRegistryConfig {
   std::chrono::seconds heartbeat_ttl{10};
   std::chrono::seconds reaper_interval{5};
   uint32_t max_missed_heartbeats = 3;
+  // Clients are told to heartbeat every heartbeat_ttl / this.
+  uint32_t heartbeat_interval_divisor = 2;
+
+  // How long a client may stay silent before the reaper expires it.
+  std::chrono::seconds ExpiryDuration() const { return heartbeat_ttl * max_missed_heartbeats; }
+  // The heartbeat interval the master tells clients to use
+  // (RegisterClientResponse.heartbeat_interval_ms).
+  std::chrono::milliseconds HeartbeatInterval() const {
+    return std::chrono::milliseconds(heartbeat_ttl) /
+           std::max<uint32_t>(1, heartbeat_interval_divisor);
+  }
 
   // Overlay UMBP_* env vars on top of the defaults.  Fields are left
   // untouched when the corresponding env is unset or invalid.
@@ -76,6 +87,8 @@ struct ClientRegistryConfig {
         GetEnvSeconds("UMBP_REAPER_INTERVAL_SEC", cfg.reaper_interval, /*min_allowed=*/1);
     cfg.max_missed_heartbeats =
         GetEnvUint32("UMBP_MAX_MISSED_HEARTBEATS", cfg.max_missed_heartbeats, /*min_allowed=*/1);
+    cfg.heartbeat_interval_divisor = GetEnvUint32(
+        "UMBP_HEARTBEAT_INTERVAL_DIVISOR", cfg.heartbeat_interval_divisor, /*min_allowed=*/1);
     return cfg;
   }
 
@@ -117,6 +130,11 @@ struct EvictionConfig {
 struct MasterServerConfig {
   std::string listen_address = "0.0.0.0:50051";
   int metrics_port = 0;  // 0 = disabled; set to a positive port to enable
+  // Serve the read-only admin routes (/admin/v1/...) on the metrics port too.
+  // Off by default: that port binds every interface with no authentication,
+  // and the routes show key names, placement and node addresses.
+  // FromEnvironment() reads UMBP_MASTER_ADMIN_API=1.
+  bool admin_api = false;
   ClientRegistryConfig registry_config;
   EvictionConfig eviction_config;
 

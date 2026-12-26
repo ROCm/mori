@@ -45,10 +45,15 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
@@ -56,6 +61,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
 #include "mori/utils/mori_log.hpp"
 
@@ -89,7 +95,9 @@ MetricsServer::MetricsServer(int port) : port_(port) {
                              " failed: " + std::strerror(errno));
   }
 
-  if (::listen(server_fd_, 16) < 0) {
+  // A burst of connections beyond the queue loses SYNs, which TCP resends only
+  // after a second.
+  if (::listen(server_fd_, SOMAXCONN) < 0) {
     ::close(server_fd_);
     server_fd_ = -1;
     throw std::runtime_error("[metrics] listen() failed: " + std::string(std::strerror(errno)));
@@ -104,14 +112,27 @@ MetricsServer::MetricsServer(int port) : port_(port) {
 
 MetricsServer::~MetricsServer() {
   running_.store(false, std::memory_order_relaxed);
-  // shutdown() reliably unblocks accept() on Linux; close() alone does not.
-  if (server_fd_ >= 0) {
-    ::shutdown(server_fd_, SHUT_RDWR);
-    ::close(server_fd_);
-    server_fd_ = -1;
-  }
+  // shutdown() reliably unblocks accept() on Linux; close() alone does not. Close only once the
+  // accept thread has exited: it reads server_fd_, and a closed descriptor's number can be
+  // handed out again at once.
+  if (server_fd_ >= 0) ::shutdown(server_fd_, SHUT_RDWR);
   if (accept_thread_.joinable()) {
     accept_thread_.join();
+  }
+  // No connection arrives any more: cut the ones in flight short and wait for
+  // their threads, which use this object.
+  std::list<std::unique_ptr<Connection>> connections;
+  {
+    std::lock_guard<std::mutex> lk(conn_mutex_);
+    for (auto& conn : connections_) {
+      if (conn->fd >= 0) ::shutdown(conn->fd, SHUT_RDWR);
+    }
+    connections.swap(connections_);
+  }
+  for (auto& conn : connections) conn->thread.join();
+  if (server_fd_ >= 0) {
+    ::close(server_fd_);
+    server_fd_ = -1;
   }
   MORI_INFO(modules::METRICS, "Prometheus metrics server stopped");
 }
@@ -387,27 +408,268 @@ std::string MetricsServer::SerializeMaps(
 // ---------------------------------------------------------------------------
 
 void MetricsServer::acceptLoop() {
+  constexpr std::chrono::milliseconds kAcceptBackoff{100};
+  constexpr std::chrono::seconds kAcceptWarningEvery{1};
+  uint64_t accept_failures = 0;
+  std::chrono::steady_clock::time_point last_accept_warning{};
   while (running_.load(std::memory_order_relaxed)) {
-    int client_fd = ::accept(server_fd_, nullptr, nullptr);
+    sockaddr_in peer_addr{};
+    socklen_t peer_len = sizeof(peer_addr);
+    int client_fd = ::accept(server_fd_, reinterpret_cast<sockaddr*>(&peer_addr), &peer_len);
     if (client_fd < 0) {
       // Either the server fd was closed (shutdown) or a transient error.
       if (!running_.load(std::memory_order_relaxed)) break;
-      MORI_WARN(modules::METRICS, "accept() returned error: {}", std::strerror(errno));
+      const int err = errno;
+      ++accept_failures;
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_accept_warning >= kAcceptWarningEvery) {
+        MORI_WARN(modules::METRICS, "accept() returned error: {} ({} failures so far)",
+                  std::strerror(err), accept_failures);
+        last_accept_warning = now;
+      }
+      // Out of descriptors or memory, accept() keeps failing until some free:
+      // retrying at once would spin a core for as long as that lasts.
+      if (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM) {
+        std::this_thread::sleep_for(kAcceptBackoff);
+      }
       continue;
     }
-    handleClient(client_fd);
+    char peer_buf[INET_ADDRSTRLEN] = {};
+    ::inet_ntop(AF_INET, &peer_addr.sin_addr, peer_buf, sizeof(peer_buf));
+    const std::string peer(peer_buf);
+    // Each connection on its own thread, so a slow client holds only its own
+    // (for at most the request and reply deadlines), up to kMaxConnections,
+    // and one client (address) at most kMaxConnectionsPerClient of them.
+    const char* rejected = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(conn_mutex_);
+      for (auto it = connections_.begin(); it != connections_.end();) {
+        if ((*it)->done) {
+          (*it)->thread.join();
+          it = connections_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      const auto from_peer = std::count_if(connections_.begin(), connections_.end(),
+                                           [&](const auto& c) { return c->peer == peer; });
+      if (connections_.size() >= kMaxConnections) {
+        rejected = "server_full";
+      } else if (static_cast<size_t>(from_peer) >= kMaxConnectionsPerClient) {
+        rejected = "client_limit";
+      } else {
+        // In the list before its thread starts, so nothing can fail between the
+        // two and leave a running thread unowned.
+        connections_.push_back(std::make_unique<Connection>());
+        Connection* conn = connections_.back().get();
+        conn->fd = client_fd;
+        conn->peer = peer;
+        try {
+          conn->thread = std::thread(&MetricsServer::serveConnection, this, conn);
+        } catch (const std::system_error& e) {
+          MORI_WARN(modules::METRICS, "cannot start a connection thread: {}", e.what());
+          connections_.pop_back();
+          ::close(client_fd);
+        }
+      }
+    }
+    if (rejected != nullptr) {
+      ::close(client_fd);
+      if (rejected_connections_++ % 1000 == 0) {
+        MORI_WARN(modules::METRICS,
+                  "closing a connection from {} unanswered ({}: {} at once, {} per client; {} so "
+                  "far)",
+                  peer, rejected, kMaxConnections, kMaxConnectionsPerClient, rejected_connections_);
+      }
+      addCounter("mori_metrics_server_rejected_connections_total",
+                 "Connections closed unanswered because every slot, or the client's share of "
+                 "them, was taken",
+                 {{"reason", rejected}});
+    }
   }
 }
 
+void MetricsServer::serveConnection(Connection* conn) {
+  handleClient(conn->fd);
+  std::lock_guard<std::mutex> lk(conn_mutex_);
+  ::close(conn->fd);
+  conn->fd = -1;
+  conn->done = true;
+}
+
+void MetricsServer::setRouteHandler(RouteHandler handler) {
+  auto next = handler ? std::make_shared<const RouteHandler>(std::move(handler)) : nullptr;
+  std::lock_guard<std::mutex> lk(route_mutex_);
+  route_handler_ = std::move(next);
+}
+
+std::string MetricsServer::StatusLine(int status) {
+  switch (status) {
+    case 200:
+      return "200 OK";
+    case 400:
+      return "400 Bad Request";
+    case 404:
+      return "404 Not Found";
+    case 405:
+      return "405 Method Not Allowed";
+    case 414:
+      return "414 URI Too Long";
+    case 500:
+      return "500 Internal Server Error";
+    case 503:
+      return "503 Service Unavailable";
+    default:
+      return "";  // not one the server sends
+  }
+}
+
+bool MetricsServer::handleRoute(const char* request, HttpResponse* out) {
+  std::shared_ptr<const RouteHandler> handler;
+  {
+    std::lock_guard<std::mutex> lk(route_mutex_);
+    handler = route_handler_;
+  }
+  if (!handler) return false;
+  // Request line: METHOD SP request-target SP HTTP-version CRLF.
+  const std::string_view req(request);
+  const size_t line_end = req.find_first_of("\r\n");
+  const std::string_view line = req.substr(0, line_end);
+  const size_t sp1 = line.find(' ');
+  if (sp1 == std::string_view::npos) return false;
+  const size_t sp2 = line.find(' ', sp1 + 1);
+  const std::string_view method = line.substr(0, sp1);
+  const std::string_view target =
+      line.substr(sp1 + 1, sp2 == std::string_view::npos ? std::string_view::npos : sp2 - sp1 - 1);
+  if (target.empty()) return false;
+  // Anything a handler throws is a 500 (escaping this connection's thread it
+  // would end the process), without whatever the handler had set before.
+  const auto fail = [out](const std::string& what) {
+    *out = HttpResponse{};
+    out->status = 500;
+    out->body = "internal error: " + what + "\n";
+    return true;
+  };
+  try {
+    return (*handler)(method, target, out);
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  } catch (...) {
+    return fail("unknown exception");
+  }
+}
+
+namespace {
+
+// Each connection gets kRequestDeadline in total for its request to arrive: a
+// client that sends nothing (a port probe), or a byte at a time, gives up its
+// connection slot then.
+constexpr std::chrono::milliseconds kRequestDeadline{3000};
+// The reply is cut when the client takes nothing for this long: a client that
+// stops reading would otherwise hold its slot forever once the socket buffers
+// fill. A slow reader that keeps taking bytes (a scrape over a slow link) gets
+// the whole reply.
+constexpr std::chrono::milliseconds kResponseIdle{5000};
+// After the reply, how long to wait for the client to close. Closing with
+// unread input (headers after the request line, a body) sends a reset, which
+// can discard the end of the reply still in the send buffer.
+constexpr std::chrono::milliseconds kDrainDeadline{1000};
+// Only the request line (CRLF included) is used; admin keys are
+// percent-encoded into it.
+constexpr size_t kMaxRequestLine = 16 * 1024;
+
+enum class ReadResult { kLine, kTooLong, kIncomplete };
+
+using SteadyTime = std::chrono::steady_clock::time_point;
+
+// recv() that gives up at `deadline`: <= 0 when the peer closed, reset, or the
+// deadline passed.
+ssize_t RecvBefore(int fd, char* buf, size_t len, SteadyTime deadline) {
+  while (true) {
+    const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
+        deadline - std::chrono::steady_clock::now());
+    if (left.count() <= 0) return -1;
+    timeval tv{static_cast<time_t>(left.count() / 1000000),
+               static_cast<suseconds_t>(left.count() % 1000000)};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    const ssize_t n = ::recv(fd, buf, len, 0);
+    if (n < 0 && errno == EINTR) continue;
+    return n;
+  }
+}
+
+// Reads until the request line is complete (it may arrive in several
+// segments) and leaves what was read in *request. The parsers below read it
+// as a C string, so a NUL byte ends the request line early.
+ReadResult ReadRequestLine(int fd, std::string* request, SteadyTime deadline) {
+  char chunk[4096];
+  while (true) {
+    const ssize_t n = RecvBefore(fd, chunk, sizeof(chunk), deadline);
+    if (n <= 0) return ReadResult::kIncomplete;
+    const size_t scan_from = request->size();
+    request->append(chunk, static_cast<size_t>(n));
+    const size_t line_end = request->find('\n', scan_from);
+    if (line_end != std::string::npos) {
+      return line_end + 1 > kMaxRequestLine ? ReadResult::kTooLong : ReadResult::kLine;
+    }
+    if (request->size() >= kMaxRequestLine) return ReadResult::kTooLong;
+  }
+}
+
+// Writes all of `data`, giving up once the client takes nothing for `idle`:
+// wait for room in the send buffer, then send without blocking, so the clock
+// restarts only when bytes actually leave. MSG_NOSIGNAL so a client that
+// already went away yields EPIPE rather than a process-killing SIGPIPE.
+void WriteAllWhileProgressing(int fd, const std::string& data, std::chrono::milliseconds idle) {
+  size_t off = 0;
+  while (off < data.size()) {
+    pollfd p{fd, POLLOUT, 0};
+    const int ready = ::poll(&p, 1, static_cast<int>(idle.count()));
+    if (ready < 0 && errno == EINTR) continue;
+    if (ready <= 0) return;  // nothing taken for `idle`
+    const ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+    if (n <= 0) return;  // closed or reset
+    off += static_cast<size_t>(n);
+  }
+}
+
+}  // namespace
+
+// GET of /metrics itself, with or without one trailing slash and a query
+// string: not /metrics-admin or /metrics/v2, which go to the route handler
+// like any other path.
+static bool IsMetricsRequest(const std::string& request_line) {
+  constexpr std::string_view kPrefix = "GET /metrics";
+  if (request_line.compare(0, kPrefix.size(), kPrefix) != 0) return false;
+  size_t end = kPrefix.size();
+  if (end < request_line.size() && request_line[end] == '/') ++end;
+  if (end == request_line.size()) return true;
+  const char next = request_line[end];
+  return next == ' ' || next == '?' || next == '\r' || next == '\n';
+}
+
 void MetricsServer::handleClient(int client_fd) {
-  char buf[4096] = {};
-  // Read the request (best-effort; we only care about the first line).
-  ::read(client_fd, buf, sizeof(buf) - 1);
+  const SteadyTime deadline = std::chrono::steady_clock::now() + kRequestDeadline;
+  std::string request;
+  const ReadResult read = ReadRequestLine(client_fd, &request, deadline);
+  // Nothing asked, nothing to answer.
+  if (read == ReadResult::kIncomplete && request.empty()) return;
+  const char* buf = request.c_str();
 
   std::string body;
   std::string status;
+  std::string content_type = "text/plain; version=0.0.4; charset=utf-8";
+  std::string extra_headers;
+  HttpResponse route_response;
 
-  if (std::strncmp(buf, "GET /metrics", 12) == 0) {
+  if (read == ReadResult::kTooLong) {
+    body = "Request line longer than " + std::to_string(kMaxRequestLine) + " bytes\n";
+    status = "414 URI Too Long";
+  } else if (read == ReadResult::kIncomplete) {
+    body = "Bad Request\n";
+    status = "400 Bad Request";
+  } else if (IsMetricsRequest(request)) {
     // Snapshot the metric maps under mutex_ then format the body without
     // holding the lock. Lock hold time is bounded by series cardinality
     // (the map copies), not by formatted body size, so addCounter /
@@ -430,6 +692,22 @@ void MetricsServer::handleClient(int client_fd) {
     body = SerializeMaps(gauges_copy, counters_copy, histograms_copy, labeled_gauges_copy,
                          labeled_counters_copy, labeled_histograms_copy);
     status = "200 OK";
+  } else if (handleRoute(buf, &route_response)) {
+    status = StatusLine(route_response.status);
+    if (status.empty()) {
+      // A plain 500: none of the handler's body, type or headers under it.
+      MORI_WARN(modules::METRICS, "route handler returned unsupported HTTP status {}; sent 500",
+                route_response.status);
+      route_response = HttpResponse{};
+      route_response.status = 500;
+      route_response.body = "internal error: unsupported status\n";
+      status = StatusLine(500);
+    }
+    content_type = route_response.content_type;
+    body = std::move(route_response.body);
+    for (const auto& [name, value] : route_response.headers) {
+      extra_headers += name + ": " + value + "\r\n";
+    }
   } else if (std::strncmp(buf, "GET /", 5) == 0) {
     body = "Try GET /metrics\n";
     status = "404 Not Found";
@@ -440,16 +718,29 @@ void MetricsServer::handleClient(int client_fd) {
 
   std::string response = "HTTP/1.1 " + status +
                          "\r\n"
-                         "Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
-                         "Content-Length: " +
-                         std::to_string(body.size()) +
+                         "Content-Type: " +
+                         content_type +
                          "\r\n"
+                         "Content-Length: " +
+                         std::to_string(body.size()) + "\r\n" + extra_headers +
                          "Connection: close\r\n"
                          "\r\n" +
                          body;
 
-  ::write(client_fd, response.data(), response.size());
-  ::close(client_fd);
+  WriteAllWhileProgressing(client_fd, response, kResponseIdle);
+  // Only the request line was read; whatever followed it (headers, a body, the
+  // rest of a 414) is still unread, and closing over it would send a reset.
+  // Signal the end of the reply, then consume the input until the client
+  // closes: at most 1 MiB, within its own deadline.
+  ::shutdown(client_fd, SHUT_WR);
+  const SteadyTime drain_deadline = std::chrono::steady_clock::now() + kDrainDeadline;
+  char sink[4096];
+  size_t drained = 0;
+  ssize_t n;
+  while (drained < (1u << 20) &&
+         (n = RecvBefore(client_fd, sink, sizeof(sink), drain_deadline)) > 0) {
+    drained += static_cast<size_t>(n);
+  }
 }
 
 }  // namespace metrics
