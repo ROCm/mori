@@ -42,13 +42,15 @@ class UlyssesA2AOp:
     The heads are split into groups: one group's output travels while the next one
     attends, and the SDMA engines take no compute units from it.
 
-    One node. Every rank makes the same calls, and a wait for a peer has no time limit.
+    One node, up to 16 ranks. All make the same calls, and a wait has no time limit.
     An exception from ``attend`` leaves the ranks out of step: do not call the op again.
     SDMA queue 0 is the whole process's: nothing else may post on it during a call.
     """
 
     def __init__(self, comm, *, operand_bytes: int):
         self.rank, self.world_size = comm.rank, comm.nranks
+        if self.world_size > 16:  # one work-group holds a 64-lane wave per rank
+            raise RuntimeError("UlyssesA2AOp runs on up to 16 ranks")
         self.operand_bytes = operand_bytes
         reqs = CCODevCommRequirements()
         reqs.gda_connection_type = GDA_CONNECTION_NONE
