@@ -21,7 +21,6 @@
 // SOFTWARE.
 #include <errno.h>
 #include <linux/io_uring.h>
-#include <signal.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -29,10 +28,14 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 #include "storage_io_driver_impl.h"
@@ -49,12 +52,16 @@ constexpr uint8_t kMaxEagainRetries = 3;
 
 class IoUringStorageIoDriver final : public StorageIoDriver {
  public:
-  explicit IoUringStorageIoDriver(uint32_t queue_depth, uint32_t eagain_completions = 0)
-      : eagain_completions_(eagain_completions) {
+  explicit IoUringStorageIoDriver(uint32_t queue_depth, uint32_t eagain_completions = 0,
+                                  std::function<int(uint32_t&, uint32_t)> enter_hook = {})
+      : eagain_completions_(eagain_completions), enter_hook_(std::move(enter_hook)) {
     if (queue_depth == 0) queue_depth = 128;
     struct io_uring_params p{};
     ring_fd_ = static_cast<int>(syscall(__NR_io_uring_setup, entriesOrDefault(queue_depth), &p));
-    if (ring_fd_ < 0) return;
+    if (ring_fd_ < 0) {
+      init_errno_ = errno;
+      return;
+    }
 
     single_mmap_ = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
 
@@ -69,6 +76,8 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
     sq_ring_ptr_ = mmap(nullptr, sq_ring_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
                         ring_fd_, IORING_OFF_SQ_RING);
     if (sq_ring_ptr_ == MAP_FAILED) {
+      init_errno_ = errno;
+      init_stage_ = "mmap io_uring SQ";
       sq_ring_ptr_ = nullptr;
       close(ring_fd_);
       ring_fd_ = -1;
@@ -81,6 +90,8 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
       cq_ring_ptr_ = mmap(nullptr, cq_ring_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
                           ring_fd_, IORING_OFF_CQ_RING);
       if (cq_ring_ptr_ == MAP_FAILED) {
+        init_errno_ = errno;
+        init_stage_ = "mmap io_uring CQ";
         cq_ring_ptr_ = nullptr;
         munmap(sq_ring_ptr_, sq_ring_sz_);
         sq_ring_ptr_ = nullptr;
@@ -93,6 +104,8 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
     sqes_ptr_ = mmap(nullptr, sqes_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd_,
                      IORING_OFF_SQES);
     if (sqes_ptr_ == MAP_FAILED) {
+      init_errno_ = errno;
+      init_stage_ = "mmap io_uring SQEs";
       sqes_ptr_ = nullptr;
       if (!single_mmap_ && cq_ring_ptr_) munmap(cq_ring_ptr_, cq_ring_sz_);
       if (sq_ring_ptr_) munmap(sq_ring_ptr_, sq_ring_sz_);
@@ -122,6 +135,10 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
     ready_ = true;
   }
 
+  void RequireReady() const {
+    if (!ready_) throw std::system_error(init_errno_, std::generic_category(), init_stage_);
+  }
+
   ~IoUringStorageIoDriver() override {
     if (sqes_ptr_) munmap(sqes_ptr_, sqes_sz_);
     if (!single_mmap_ && cq_ring_ptr_) munmap(cq_ring_ptr_, cq_ring_sz_);
@@ -130,11 +147,13 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
   }
 
   IoStatus WriteAt(int fd, const void* data, size_t size, uint64_t offset) override {
-    return SubmitRwChunked(IORING_OP_WRITEV, fd, const_cast<void*>(data), size, offset);
+    const IoWriteOp op{fd, data, size, offset};
+    return Transfer(IORING_OP_WRITEV, &op, 1);
   }
 
   IoStatus ReadAt(int fd, void* data, size_t size, uint64_t offset) override {
-    return SubmitRwChunked(IORING_OP_READV, fd, data, size, offset);
+    const IoReadOp op{fd, data, size, offset};
+    return Transfer(IORING_OP_READV, &op, 1);
   }
 
   IoStatus Sync(int fd) override {
@@ -146,228 +165,11 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
   }
 
   IoStatus WriteBatch(const std::vector<IoWriteOp>& ops) override {
-    if (!ready_ || ops.empty()) {
-      return ops.empty() ? IoStatus::Ok() : IoStatus::Unavailable("io_uring unavailable");
-    }
-
-    constexpr size_t kChunkBytes = 1 << 20;
-    struct SqeDesc {
-      int fd;
-      uint64_t file_offset;
-      struct iovec iov;
-    };
-
-    std::vector<SqeDesc> descs;
-    descs.reserve(ops.size());
-    for (const auto& op : ops) {
-      size_t remaining = op.size;
-      size_t buf_offset = 0;
-      while (remaining > 0) {
-        size_t chunk = std::min(kChunkBytes, remaining);
-        SqeDesc d;
-        d.fd = op.fd;
-        d.file_offset = op.offset + buf_offset;
-        d.iov.iov_base = const_cast<void*>(
-            static_cast<const void*>(static_cast<const char*>(op.data) + buf_offset));
-        d.iov.iov_len = chunk;
-        descs.push_back(d);
-        buf_offset += chunk;
-        remaining -= chunk;
-      }
-    }
-
-    const size_t total_sqes = descs.size();
-    const uint32_t ring_cap = *sq_ring_entries_ptr_;
-    const uint32_t max_inflight = (ring_cap > 1) ? (ring_cap - 1) : 1;
-
-    size_t submit_idx = 0;
-    size_t complete_cnt = 0;
-    size_t inflight = 0;
-    std::vector<size_t> resubmit;
-    std::vector<uint8_t> eagain_retries(total_sqes, 0);
-
-    while (complete_cnt < total_sqes) {
-      uint32_t tail = *sq_tail_;
-      uint32_t head = *sq_head_;
-      uint32_t avail = ring_cap - (tail - head);
-      size_t remain_cap = static_cast<size_t>(avail);
-      size_t inflight_cap = static_cast<size_t>(max_inflight) - inflight;
-      size_t remaining_ops = total_sqes - submit_idx + resubmit.size();
-      uint32_t can_submit =
-          static_cast<uint32_t>(std::min(remain_cap, std::min(inflight_cap, remaining_ops)));
-
-      for (uint32_t s = 0; s < can_submit; ++s) {
-        const size_t op_idx = NextRequest(&resubmit, &submit_idx);
-        uint32_t idx = tail & *sq_ring_mask_;
-        struct io_uring_sqe* sqe = &sqes_[idx];
-        std::memset(sqe, 0, sizeof(*sqe));
-        sqe->opcode = IORING_OP_WRITEV;
-        sqe->fd = descs[op_idx].fd;
-        sqe->off = descs[op_idx].file_offset;
-        sqe->addr = reinterpret_cast<uint64_t>(&descs[op_idx].iov);
-        sqe->len = 1;
-        sqe->user_data = static_cast<uint64_t>(op_idx + 1);
-        sq_array_[idx] = idx;
-        ++tail;
-      }
-
-      if (can_submit > 0) {
-        std::atomic_thread_fence(std::memory_order_release);
-        *sq_tail_ = tail;
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        inflight += can_submit;
-        IoStatus status = SubmitAndWait(can_submit, 0);
-        if (!status.ok()) return status;
-      }
-
-      if (inflight > 0) {
-        IoStatus status = SubmitAndWait(0, 1);
-        if (!status.ok()) return status;
-      }
-
-      uint32_t cq_h = *cq_head_;
-      uint32_t cq_t = *cq_tail_;
-      while (cq_h != cq_t) {
-        uint32_t cidx = cq_h & *cq_ring_mask_;
-        struct io_uring_cqe* cqe = &cqes_[cidx];
-        if (cqe->user_data == 0) return IoStatus::Corruption("io_uring cqe user_data missing");
-        size_t op_idx = static_cast<size_t>(cqe->user_data - 1);
-        if (op_idx >= total_sqes)
-          return IoStatus::Corruption("io_uring cqe user_data out of range");
-        const int res = CompletionResult(cqe);
-        if (res == -EAGAIN && eagain_retries[op_idx] < kMaxEagainRetries) {
-          ++eagain_retries[op_idx];
-          resubmit.push_back(op_idx);
-          --inflight;
-          ++cq_h;
-          continue;
-        }
-        if (res < 0) {
-          return FailBatch(IoStatus::IoError("io_uring batch write failed", -res), cq_h, inflight);
-        }
-        if (static_cast<size_t>(res) != descs[op_idx].iov.iov_len) {
-          return FailBatch(IoStatus::ShortWrite("io_uring batch write completed partially"), cq_h,
-                           inflight);
-        }
-        ++complete_cnt;
-        --inflight;
-        ++cq_h;
-      }
-      *cq_head_ = cq_h;
-    }
-    return IoStatus::Ok();
+    return Transfer(IORING_OP_WRITEV, ops.data(), ops.size());
   }
 
   IoStatus ReadBatch(const std::vector<IoReadOp>& ops) override {
-    if (!ready_ || ops.empty()) {
-      return ops.empty() ? IoStatus::Ok() : IoStatus::Unavailable("io_uring unavailable");
-    }
-
-    constexpr size_t kChunkBytes = 1 << 20;
-    struct SqeDesc {
-      int fd;
-      uint64_t file_offset;
-      struct iovec iov;
-    };
-
-    std::vector<SqeDesc> descs;
-    descs.reserve(ops.size());
-    for (const auto& op : ops) {
-      size_t remaining = op.size;
-      size_t buf_offset = 0;
-      while (remaining > 0) {
-        size_t chunk = std::min(kChunkBytes, remaining);
-        SqeDesc d;
-        d.fd = op.fd;
-        d.file_offset = op.offset + buf_offset;
-        d.iov.iov_base = static_cast<char*>(op.data) + buf_offset;
-        d.iov.iov_len = chunk;
-        descs.push_back(d);
-        buf_offset += chunk;
-        remaining -= chunk;
-      }
-    }
-
-    const size_t total_sqes = descs.size();
-    const uint32_t ring_cap = *sq_ring_entries_ptr_;
-    const uint32_t max_inflight = (ring_cap > 1) ? (ring_cap - 1) : 1;
-
-    size_t submit_idx = 0;
-    size_t complete_cnt = 0;
-    size_t inflight = 0;
-    std::vector<size_t> resubmit;
-    std::vector<uint8_t> eagain_retries(total_sqes, 0);
-
-    while (complete_cnt < total_sqes) {
-      uint32_t tail = *sq_tail_;
-      uint32_t head = *sq_head_;
-      uint32_t avail = ring_cap - (tail - head);
-      size_t remain_cap = static_cast<size_t>(avail);
-      size_t inflight_cap = static_cast<size_t>(max_inflight) - inflight;
-      size_t remaining_ops = total_sqes - submit_idx + resubmit.size();
-      uint32_t can_submit =
-          static_cast<uint32_t>(std::min(remain_cap, std::min(inflight_cap, remaining_ops)));
-
-      for (uint32_t s = 0; s < can_submit; ++s) {
-        const size_t op_idx = NextRequest(&resubmit, &submit_idx);
-        uint32_t idx = tail & *sq_ring_mask_;
-        struct io_uring_sqe* sqe = &sqes_[idx];
-        std::memset(sqe, 0, sizeof(*sqe));
-        sqe->opcode = IORING_OP_READV;
-        sqe->fd = descs[op_idx].fd;
-        sqe->off = descs[op_idx].file_offset;
-        sqe->addr = reinterpret_cast<uint64_t>(&descs[op_idx].iov);
-        sqe->len = 1;
-        sqe->user_data = static_cast<uint64_t>(op_idx + 1);
-        sq_array_[idx] = idx;
-        ++tail;
-      }
-
-      if (can_submit > 0) {
-        std::atomic_thread_fence(std::memory_order_release);
-        *sq_tail_ = tail;
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        inflight += can_submit;
-        IoStatus status = SubmitAndWait(can_submit, 0);
-        if (!status.ok()) return status;
-      }
-
-      if (inflight > 0) {
-        IoStatus status = SubmitAndWait(0, 1);
-        if (!status.ok()) return status;
-      }
-
-      uint32_t cq_h = *cq_head_;
-      uint32_t cq_t = *cq_tail_;
-      while (cq_h != cq_t) {
-        uint32_t cidx = cq_h & *cq_ring_mask_;
-        struct io_uring_cqe* cqe = &cqes_[cidx];
-        if (cqe->user_data == 0) return IoStatus::Corruption("io_uring cqe user_data missing");
-        size_t op_idx = static_cast<size_t>(cqe->user_data - 1);
-        if (op_idx >= total_sqes)
-          return IoStatus::Corruption("io_uring cqe user_data out of range");
-        const int res = CompletionResult(cqe);
-        if (res == -EAGAIN && eagain_retries[op_idx] < kMaxEagainRetries) {
-          ++eagain_retries[op_idx];
-          resubmit.push_back(op_idx);
-          --inflight;
-          ++cq_h;
-          continue;
-        }
-        if (res < 0) {
-          return FailBatch(IoStatus::IoError("io_uring batch read failed", -res), cq_h, inflight);
-        }
-        if (static_cast<size_t>(res) != descs[op_idx].iov.iov_len) {
-          return FailBatch(IoStatus::ShortRead("io_uring batch read completed partially"), cq_h,
-                           inflight);
-        }
-        ++complete_cnt;
-        --inflight;
-        ++cq_h;
-      }
-      *cq_head_ = cq_h;
-    }
-    return IoStatus::Ok();
+    return Transfer(IORING_OP_READV, ops.data(), ops.size());
   }
 
   IoCapabilities Capabilities() const override {
@@ -401,165 +203,206 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
     return queue_depth == 0 ? 128 : queue_depth;
   }
 
-  IoStatus SubmitAndWait(uint32_t to_submit, uint32_t min_complete) {
-    if (!ready_) return IoStatus::Unavailable("io_uring driver is not ready");
-    uint32_t flags = (min_complete > 0) ? IORING_ENTER_GETEVENTS : 0;
-    int ret = static_cast<int>(syscall(__NR_io_uring_enter, ring_fd_, to_submit, min_complete,
-                                       flags, nullptr, sizeof(sigset_t)));
-    if (ret < 0) return IoStatus::IoError("io_uring_enter failed", errno);
-    return IoStatus::Ok();
+  uint32_t SubmissionHead() const { return __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE); }
+
+  uint32_t CompletionTail() const { return __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE); }
+
+  void PublishSubmissions(uint32_t tail) { __atomic_store_n(sq_tail_, tail, __ATOMIC_RELEASE); }
+
+  void ConsumeCompletions(uint32_t head) { __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE); }
+
+  int Enter(uint32_t to_submit, uint32_t min_complete) noexcept {
+    if (enter_hook_) {
+      const int error = enter_hook_(to_submit, min_complete);
+      if (error != 0) return -error;
+    }
+    const uint32_t flags = min_complete > 0 ? IORING_ENTER_GETEVENTS : 0;
+    const long result =
+        syscall(__NR_io_uring_enter, ring_fd_, to_submit, min_complete, flags, nullptr, 0);
+    return result < 0 ? -errno : static_cast<int>(result);
   }
 
-  // Ends a call whose completion at cq_h failed: consumes it and the call's
-  // other completions, so the next call does not read them as its own. SQEs the
-  // kernel has not taken yet (it stops submitting at an SQE that fails to
-  // prepare) are submitted here, so every request of the call completes.
-  IoStatus FailBatch(IoStatus status, uint32_t cq_h, size_t inflight) {
-    ++cq_h;
-    --inflight;
-    while (true) {
-      const uint32_t cq_t = *cq_tail_;
-      while (inflight > 0 && cq_h != cq_t) {
-        ++cq_h;
-        --inflight;
+  int SubmitPending() {
+    while (const uint32_t pending = *sq_tail_ - SubmissionHead()) {
+      const int result = Enter(pending, 0);
+      // A positive short submission and an interruption both require reading
+      // the latest SQ head before deciding what is still waiting to be sent.
+      if (result == -EINTR) continue;
+      if (result < 0) return -result;
+      if (result == 0 && *sq_tail_ - SubmissionHead() == pending) return EIO;
+    }
+    return 0;
+  }
+
+  int WaitForCompletion() {
+    int result;
+    do {
+      result = Enter(0, 1);
+    } while (result == -EINTR || (result >= 0 && CompletionTail() == *cq_head_));
+    return result < 0 ? -result : 0;
+  }
+
+  // All operations on this ring are serialized, and there is no SQPOLL thread.
+  // After an enter returns, the SQ head separates accepted I/O from SQEs the
+  // kernel has not taken. Discard the latter and wait for every accepted CQE
+  // before returning to a caller that may release its buffers and iovecs.
+  void DrainBatch(size_t outstanding) {
+    const uint32_t submitted_head = SubmissionHead();
+    const uint32_t unsubmitted = *sq_tail_ - submitted_head;
+    if (unsubmitted > outstanding) std::abort();
+    PublishSubmissions(submitted_head);
+    outstanding -= unsubmitted;
+
+    int wait_error = 0;
+    while (outstanding > 0) {
+      const uint32_t head = *cq_head_;
+      const uint32_t completed = CompletionTail() - head;
+      if (completed > outstanding) std::abort();
+      ConsumeCompletions(head + completed);
+      outstanding -= completed;
+      if (outstanding == 0) return;
+      if (wait_error != 0) {
+        // Closing the ring is not a synchronous completion barrier. The
+        // callers own the memory, so returning without a CQE would be unsafe.
+        std::fprintf(stderr, "io_uring could not drain %zu outstanding I/Os: errno %d\n",
+                     outstanding, wait_error);
+        std::abort();
       }
-      *cq_head_ = cq_h;
-      if (inflight == 0 || !SubmitAndWait(*sq_tail_ - *sq_head_, 1).ok()) return status;
+      wait_error = WaitForCompletion();
     }
   }
 
-  IoStatus SubmitRwChunked(uint8_t opcode, int fd, void* base, size_t size, uint64_t offset) {
-    if (!ready_) return IoStatus::Unavailable("io_uring driver is not ready");
+  int SubmitAndWait(size_t outstanding) {
+    int error = SubmitPending();
+    if (error == 0) error = WaitForCompletion();
+    if (error != 0) DrainBatch(outstanding);
+    return error;
+  }
+
+  template <typename Op>
+  IoStatus Transfer(uint8_t opcode, const Op* ops, size_t count) {
+    if (count == 0) return IoStatus::Ok();
+    if (!ready_) return IoStatus::Unavailable("io_uring unavailable");
+
     constexpr size_t kChunkBytes = 1 << 20;
-
-    const uint32_t ring_cap = *sq_ring_entries_ptr_;
-    const uint32_t max_inflight = (ring_cap > 1) ? (ring_cap - 1) : 1;
-    const size_t total_ops = (size + kChunkBytes - 1) / kChunkBytes;
-
-    std::vector<struct iovec> iovs(total_ops);
-    std::vector<size_t> expected(total_ops);
-    for (size_t i = 0; i < total_ops; ++i) {
-      size_t chunk_off = i * kChunkBytes;
-      size_t chunk_sz = std::min(kChunkBytes, size - chunk_off);
-      iovs[i].iov_base = static_cast<char*>(base) + chunk_off;
-      iovs[i].iov_len = chunk_sz;
-      expected[i] = chunk_sz;
+    struct SqeDesc {
+      int fd;
+      uint64_t offset;
+      struct iovec iov;
+    };
+    std::vector<SqeDesc> descs;
+    descs.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      const auto& op = ops[i];
+      for (size_t offset = 0; offset < op.size;) {
+        const size_t size = std::min(kChunkBytes, op.size - offset);
+        auto* data = const_cast<char*>(static_cast<const char*>(op.data) + offset);
+        descs.push_back({op.fd, op.offset + offset, {data, size}});
+        offset += size;
+      }
     }
 
+    const uint32_t ring_capacity = *sq_ring_entries_ptr_;
+    const size_t max_inflight = ring_capacity > 1 ? ring_capacity - 1 : 1;
     size_t submit_idx = 0;
-    size_t complete_cnt = 0;
-    size_t inflight = 0;
+    size_t complete_count = 0;
+    size_t outstanding = 0;
     std::vector<size_t> resubmit;
-    std::vector<uint8_t> eagain_retries(total_ops, 0);
+    // A retry comes from an outstanding operation. Reserving its slot before
+    // submitting any I/O keeps completion processing free of allocations.
+    resubmit.reserve(std::min(max_inflight, descs.size()));
+    std::vector<uint8_t> eagain_retries(descs.size(), 0);
 
-    while (complete_cnt < total_ops) {
+    while (complete_count < descs.size()) {
       uint32_t tail = *sq_tail_;
-      uint32_t head = *sq_head_;
-      uint32_t avail = ring_cap - (tail - head);
-      size_t remain_cap = static_cast<size_t>(avail);
-      size_t inflight_cap = static_cast<size_t>(max_inflight) - inflight;
-      size_t remaining_ops = total_ops - submit_idx + resubmit.size();
-      uint32_t can_submit =
-          static_cast<uint32_t>(std::min(remain_cap, std::min(inflight_cap, remaining_ops)));
-
-      for (uint32_t s = 0; s < can_submit; ++s) {
+      const size_t remaining = descs.size() - submit_idx + resubmit.size();
+      const size_t to_submit = std::min(max_inflight - outstanding, remaining);
+      for (size_t i = 0; i < to_submit; ++i) {
         const size_t op_idx = NextRequest(&resubmit, &submit_idx);
-        uint32_t idx = tail & *sq_ring_mask_;
-        struct io_uring_sqe* sqe = &sqes_[idx];
-        std::memset(sqe, 0, sizeof(*sqe));
-        sqe->opcode = opcode;
-        sqe->fd = fd;
-        sqe->off = offset + (op_idx * kChunkBytes);
-        sqe->addr = reinterpret_cast<uint64_t>(&iovs[op_idx]);
-        sqe->len = 1;
-        sqe->user_data = static_cast<uint64_t>(op_idx + 1);
+        const uint32_t idx = tail & *sq_ring_mask_;
+        auto& sqe = sqes_[idx];
+        std::memset(&sqe, 0, sizeof(sqe));
+        sqe.opcode = opcode;
+        sqe.fd = descs[op_idx].fd;
+        sqe.off = descs[op_idx].offset;
+        sqe.addr = reinterpret_cast<uint64_t>(&descs[op_idx].iov);
+        sqe.len = 1;
+        sqe.user_data = op_idx + 1;
         sq_array_[idx] = idx;
         ++tail;
       }
+      PublishSubmissions(tail);
+      outstanding += to_submit;
 
-      if (can_submit > 0) {
-        std::atomic_thread_fence(std::memory_order_release);
-        *sq_tail_ = tail;
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        inflight += can_submit;
-        IoStatus status = SubmitAndWait(can_submit, 0);
-        if (!status.ok()) return status;
+      if (const int error = SubmitAndWait(outstanding)) {
+        return IoStatus::IoError("io_uring_enter failed", error);
       }
-
-      if (inflight > 0) {
-        IoStatus status = SubmitAndWait(0, 1);
-        if (!status.ok()) return status;
-      }
-
-      uint32_t cq_h = *cq_head_;
-      uint32_t cq_t = *cq_tail_;
-      while (cq_h != cq_t) {
-        uint32_t cidx = cq_h & *cq_ring_mask_;
-        struct io_uring_cqe* cqe = &cqes_[cidx];
-        if (cqe->user_data == 0) return IoStatus::Corruption("io_uring cqe user_data missing");
-        size_t op_idx = static_cast<size_t>(cqe->user_data - 1);
-        if (op_idx >= total_ops) return IoStatus::Corruption("io_uring cqe user_data out of range");
-        const int res = CompletionResult(cqe);
-        if (res == -EAGAIN && eagain_retries[op_idx] < kMaxEagainRetries) {
+      uint32_t head = *cq_head_;
+      const uint32_t completion_tail = CompletionTail();
+      if (completion_tail - head > outstanding) std::abort();
+      while (head != completion_tail) {
+        const auto* cqe = &cqes_[head & *cq_ring_mask_];
+        ++head;
+        --outstanding;
+        if (cqe->user_data == 0 || cqe->user_data > descs.size()) {
+          ConsumeCompletions(head);
+          DrainBatch(outstanding);
+          return IoStatus::Corruption("io_uring completion user_data out of range");
+        }
+        const size_t op_idx = static_cast<size_t>(cqe->user_data - 1);
+        const int result = CompletionResult(cqe);
+        if (result == -EAGAIN && eagain_retries[op_idx] < kMaxEagainRetries) {
           ++eagain_retries[op_idx];
           resubmit.push_back(op_idx);
-          --inflight;
-          ++cq_h;
           continue;
         }
-        if (res < 0) {
-          return FailBatch(IoStatus::IoError("io_uring read/write failed", -res), cq_h, inflight);
+        if (result < 0 || static_cast<size_t>(result) != descs[op_idx].iov.iov_len) {
+          ConsumeCompletions(head);
+          DrainBatch(outstanding);
+          if (result < 0) return IoStatus::IoError("io_uring batch transfer failed", -result);
+          return opcode == IORING_OP_READV
+                     ? IoStatus::ShortRead("io_uring batch read completed partially")
+                     : IoStatus::ShortWrite("io_uring batch write completed partially");
         }
-        if (static_cast<size_t>(res) != expected[op_idx]) {
-          return FailBatch((opcode == IORING_OP_READV)
-                               ? IoStatus::ShortRead("io_uring read completed partially")
-                               : IoStatus::ShortWrite("io_uring write completed partially"),
-                           cq_h, inflight);
-        }
-        ++complete_cnt;
-        --inflight;
-        ++cq_h;
+        ++complete_count;
       }
-      *cq_head_ = cq_h;
+      ConsumeCompletions(head);
     }
     return IoStatus::Ok();
   }
 
   IoStatus SubmitFsync(int fd, uint64_t user_data, int* out_res) {
     if (!ready_) return IoStatus::Unavailable("io_uring driver is not ready");
-    uint32_t tail = *sq_tail_;
-    uint32_t head = *sq_head_;
-    if (tail - head >= *sq_ring_entries_ptr_) return IoStatus::Unavailable("io_uring SQ ring full");
-
-    uint32_t idx = tail & *sq_ring_mask_;
-    struct io_uring_sqe* sqe = &sqes_[idx];
-    std::memset(sqe, 0, sizeof(*sqe));
-    sqe->opcode = IORING_OP_FSYNC;
-    sqe->fd = fd;
-    sqe->user_data = user_data;
+    const uint32_t tail = *sq_tail_;
+    const uint32_t idx = tail & *sq_ring_mask_;
+    auto& sqe = sqes_[idx];
+    std::memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = IORING_OP_FSYNC;
+    sqe.fd = fd;
+    sqe.user_data = user_data;
     sq_array_[idx] = idx;
+    PublishSubmissions(tail + 1);
 
-    std::atomic_thread_fence(std::memory_order_release);
-    *sq_tail_ = tail + 1;
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-
-    IoStatus status = SubmitAndWait(1, 1);
-    if (!status.ok()) return status;
-
-    uint32_t cq_head = *cq_head_;
-    if (cq_head == *cq_tail_) return IoStatus::Unavailable("io_uring fsync completion missing");
-    uint32_t cidx = cq_head & *cq_ring_mask_;
-    struct io_uring_cqe* cqe = &cqes_[cidx];
-    if (cqe->user_data != user_data)
+    if (const int error = SubmitAndWait(1)) {
+      return IoStatus::IoError("io_uring_enter failed", error);
+    }
+    const uint32_t head = *cq_head_;
+    const auto& cqe = cqes_[head & *cq_ring_mask_];
+    const int result = cqe.res;
+    const uint64_t completed_user_data = cqe.user_data;
+    ConsumeCompletions(head + 1);
+    if (completed_user_data != user_data)
       return IoStatus::Corruption("io_uring fsync completion mismatch");
-    if (out_res) *out_res = cqe->res;
-    *cq_head_ = cq_head + 1;
+    if (out_res) *out_res = result;
     return IoStatus::Ok();
   }
 
   int ring_fd_ = -1;
+  int init_errno_ = 0;
+  const char* init_stage_ = "io_uring_setup";
   bool ready_ = false;
   uint32_t eagain_completions_;
+  const std::function<int(uint32_t&, uint32_t)> enter_hook_;
   bool single_mmap_ = false;
 
   size_t sq_ring_sz_ = 0;
@@ -590,8 +433,21 @@ std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriverForTest(uint32_t qu
   return std::make_unique<IoUringStorageIoDriver>(queue_depth, eagain_completions);
 }
 
+std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriverForTest(
+    uint32_t queue_depth, uint32_t eagain_completions,
+    std::function<int(uint32_t&, uint32_t)> enter_hook) {
+  return std::make_unique<IoUringStorageIoDriver>(queue_depth, eagain_completions,
+                                                  std::move(enter_hook));
+}
+
 std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriver(uint32_t queue_depth) {
   return std::make_unique<IoUringStorageIoDriver>(queue_depth);
+}
+
+std::unique_ptr<StorageIoDriver> CreateRequiredIoUringStorageIoDriver(uint32_t queue_depth) {
+  auto driver = std::make_unique<IoUringStorageIoDriver>(queue_depth);
+  driver->RequireReady();
+  return driver;
 }
 
 }  // namespace mori::umbp
