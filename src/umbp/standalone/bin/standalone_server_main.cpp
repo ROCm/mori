@@ -319,6 +319,9 @@ int main(int argc, char** argv) {
   // on gfx9, fan-out over the engines on gfx1250), which ROCr reads once when it
   // initialises: this has to run before the process makes its first HIP call.  The engine
   // decides by the same test, so ROCr is not left in that mode when the batch copy is off.
+  // The fabric copies on the SDMA engines (MORI_IO_FABRIC_COPY_SDMA,
+  // UMBP_L1_FABRIC_COPY_SDMA) run in the process's mode as well: on gfx1250 they reach
+  // about 40 % of the copy kernel's rate outside the fan-out mode.
   const char* gather = std::getenv("UMBP_L1_GATHER_COPY");
   const bool direct_l1 = gather != nullptr && std::strcmp(gather, "0") == 0;
   if (mori::umbp::L1HsaBatchCopyRequested() && !direct_l1) {

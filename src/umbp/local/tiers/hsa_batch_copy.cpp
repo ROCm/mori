@@ -176,14 +176,12 @@ bool HsaBatchCopyEnabled() { return HsaBatchCopyRequested() && HsaBatchCopyAvail
 
 bool HsaBatchCopyAvailable() {
   static const bool enabled = [] {
-    // ROCm 10 has no shader fallback when the recommended SDMA engine is
-    // disabled. Keep ordinary HIP D2D rather than claiming an SDMA copy landed.
-    for (const char* name : {"HSA_ENABLE_SDMA", "HSA_ENABLE_SDMA_RECOMMENDED_ENG"}) {
-      const char* value = std::getenv(name);
-      if (value != nullptr && std::strcmp(value, "0") == 0) {
-        MORI_UMBP_WARN("[HsaBatchCopy] {}=0; keeping HIP copies", name);
-        return false;
-      }
+    // With SDMA disabled there is no engine for the batch copy to run on.
+    // Keep ordinary HIP D2D rather than claiming an SDMA copy landed.
+    if (const char* sdma = std::getenv("HSA_ENABLE_SDMA");
+        sdma != nullptr && std::strcmp(sdma, "0") == 0) {
+      MORI_UMBP_WARN("[HsaBatchCopy] HSA_ENABLE_SDMA=0; keeping HIP copies");
+      return false;
     }
     // gfx9 needs ROCr's back-to-back mode (HSA_SDMA_LINEAR_B2B=1).  On gfx1250 the mode that
     // fans the fragments out over the engines, HSA_SDMA_LINEAR_B2B=0, is about twice as fast

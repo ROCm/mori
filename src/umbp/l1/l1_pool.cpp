@@ -3588,6 +3588,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   std::vector<BackingStore::Block> store_blocks;
   uint64_t store_micros = 0;
   bool completion_unknown = false;
+  bool peer_copy_unknown = false;  // a copy between pools came back undrained
   std::string store_error;
   bool store_unknown = false;
   size_t store_dropped = 0;             // keys the store held at the lookup and not at the read
@@ -3676,6 +3677,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       for (std::thread& worker : workers) worker.join();
       for (size_t p = 0; p < num_parts; ++p) {
         completion_unknown = completion_unknown || !outcomes[p].drained;
+        peer_copy_unknown = peer_copy_unknown || !outcomes[p].drained;
         if (outcomes[p].ok) continue;
         if (!failed) copy_error = "part " + std::to_string(p) + ": " + outcomes[p].error;
         failed = true;
@@ -3698,15 +3700,25 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   if (copying) lock.lock();
   if (completion_unknown) {
     pool->quarantined = true;
-    // Every source pin below is retained too. Make its owner's Clear/Detach
-    // fail promptly instead of waiting forever for the retained busy guard.
     for (const CopyStep& step : steps) {
-      if (step.src != nullptr) step.src->quarantined = true;
+      if (step.src == nullptr) continue;
+      if (peer_copy_unknown) {
+        // A copy may still be reading this source: its pin is retained. Make
+        // its owner's Clear/Detach fail promptly instead of waiting forever
+        // for the retained busy guard.
+        step.src->quarantined = true;
+      } else {
+        // Only the store's read is unknown. Every copy between pools has
+        // drained, so nothing reads this source any more.
+        --step.src->slots[step.src_slot].pins;
+        --step.src->busy;
+      }
     }
     result.completion_unknown = true;
     result.status = Status::Error("copy completion unknown: " + copy_error);
     result.slots.clear();
-    // Preserve every source pin, destination writer and busy reference.
+    // Preserve every destination writer and busy reference, and the source
+    // pins of a copy between pools that may still be running.
     idle_.notify_all();
     return result;
   }

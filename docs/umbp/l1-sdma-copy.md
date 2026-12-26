@@ -48,10 +48,9 @@ Other groups, or a batch that fails with no outstanding writes, use ordinary
 `hipMemcpyAsync(..., hipMemcpyDeviceToDevice, stream)` followed by a stream
 wait. This preserves the previous copy kind when batching is disabled, for
 same-device copies, and for single fragments. NoCU is not used as a fallback:
-cross-device NoCU still uses blit kernels before ROCm 10.0, and ROCm 10.0 has no
-shader fallback when the recommended SDMA engine is disabled. Explicitly
-setting `HSA_ENABLE_SDMA=0` or `HSA_ENABLE_SDMA_RECOMMENDED_ENG=0` disables the
-HSA helper as well. Set these variables before the first HIP call.
+cross-device NoCU still uses blit kernels before ROCm 10.0. Explicitly setting
+`HSA_ENABLE_SDMA=0` disables the HSA helper as well. Set it before the first
+HIP call.
 
 On gfx9, B2B batches leaving one GPU share its source SDMA bandwidth. Several
 readers of the same source can therefore be slower for large fragments even

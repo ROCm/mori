@@ -1662,6 +1662,39 @@ TEST_F(L1StoreTest, UnknownStoreReadRetainsDestinationAndRegistration) {
   EXPECT_EQ(store->removes, 0);
 }
 
+// One call copies "a" from p0 and reads "b" from the store. Only the store's
+// read is unknown: p0's copy has landed, so p0 is released and stays usable,
+// while the destination keeps its writers and is quarantined.
+TEST_F(L1StoreTest, UnknownStoreReadReleasesTheSourceOfALandedPeerCopy) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(([&] {
+                Bring();
+                Cache(1, {"b"}, 2);
+                EvictAll(1);  // "b" is held by the store only
+                Cache(0, {"a"}, 1);
+                store->unknown_read = true;
+                const auto failed = manager->Fetch("p1", {"a", "b"});
+                const bool unknown =
+                    !failed.status.ok && failed.completion_unknown && failed.slots.empty();
+                // The destination is retained: its slots may still be written.
+                const bool destination_retained = manager->HasPendingCopies() &&
+                                                  !manager->Allocate("p1", 1).status.ok &&
+                                                  !manager->Detach("p1").ok;
+                // The source is neither pinned nor quarantined: its slot can be
+                // taken again, and Clear and Detach return instead of waiting.
+                const bool source_free = manager->Allocate("p0", kSlots).slots.size() == kSlots;
+                auto clear = std::async(std::launch::async, [&] { return manager->Clear("p0"); });
+                if (clear.wait_for(std::chrono::seconds(1)) != std::future_status::ready) _exit(1);
+                const bool cleared = clear.get().ok;
+                auto detach = std::async(std::launch::async, [&] { return manager->Detach("p0"); });
+                if (detach.wait_for(std::chrono::seconds(1)) != std::future_status::ready) _exit(1);
+                const bool detached = detach.get().ok;
+                const bool released = source_free && cleared && detached;
+                _exit(unknown && destination_retained && released ? 0 : 1);
+              }()),
+              ::testing::ExitedWithCode(0), "");
+}
+
 TEST_F(L1StoreTest, UnknownEvictionWriteRetainsSourceAndRegistration) {
   Bring();
   Cache(0, {"a"}, 1);
