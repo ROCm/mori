@@ -110,6 +110,18 @@ void SetHandshakeTimeout(int fd, std::chrono::milliseconds timeout) {
   (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+// `call`, again while a signal interrupts it. That it does even with SA_RESTART, as the socket has
+// a timeout. The time limit is for signals that keep coming, each of which starts it anew.
+template <typename Call>
+auto Uninterrupted(std::chrono::milliseconds timeout, Call call) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  auto result = call();
+  while (result < 0 && errno == EINTR && std::chrono::steady_clock::now() < deadline) {
+    result = call();
+  }
+  return result;
+}
+
 std::shared_ptr<GatePage> MapGate(int fd) {
   void* addr = mmap(nullptr, kPageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (addr == MAP_FAILED) return nullptr;
@@ -131,7 +143,8 @@ bool SendGate(int sock, int gateFd) {
   header->cmsg_type = SCM_RIGHTS;
   header->cmsg_len = CMSG_LEN(sizeof(int));
   std::memcpy(CMSG_DATA(header), &gateFd, sizeof(int));
-  return sendmsg(sock, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(ok));
+  return Uninterrupted(kServerTimeout, [&] { return sendmsg(sock, &msg, MSG_NOSIGNAL); }) ==
+         static_cast<ssize_t>(sizeof(ok));
 }
 
 int ReceiveGate(int sock) {
@@ -143,7 +156,10 @@ int ReceiveGate(int sock) {
   msg.msg_iovlen = 1;
   msg.msg_control = control;
   msg.msg_controllen = sizeof(control);
-  if (recvmsg(sock, &msg, MSG_CMSG_CLOEXEC) != static_cast<ssize_t>(sizeof(ok))) return -1;
+  if (Uninterrupted(kPeerTimeout, [&] { return recvmsg(sock, &msg, MSG_CMSG_CLOEXEC); }) !=
+      static_cast<ssize_t>(sizeof(ok))) {
+    return -1;
+  }
   cmsghdr* header = CMSG_FIRSTHDR(&msg);
   if (header == nullptr || header->cmsg_type != SCM_RIGHTS ||
       header->cmsg_len != CMSG_LEN(sizeof(int))) {
@@ -247,7 +263,8 @@ void GateServer::Serve() {
 void GateServer::HandleConnection(int fd) {
   SetHandshakeTimeout(fd, kServerTimeout);
   std::vector<char> message(sizeof(Hello) + kMaxKeyBytes);
-  const ssize_t got = recv(fd, message.data(), message.size(), 0);
+  const ssize_t got =
+      Uninterrupted(kServerTimeout, [&] { return recv(fd, message.data(), message.size(), 0); });
   if (got < static_cast<ssize_t>(sizeof(Hello))) return;
   Hello hello;
   std::memcpy(&hello, message.data(), sizeof(hello));
@@ -352,7 +369,8 @@ GateServer::Verdict GateServer::Check(const std::string& peerKey,
     ++verdict.gatesFailed;
     verdict.canChange = false;
     verdict.reason = id ? "it has not attached to this engine's transfer gate"
-                        : "its MORI version does not support fencing over XGMI";
+                        : "it was registered here with a description that names no "
+                          "XGMI gate: register its current one, unless its MORI is too old";
   }
   if (incarnations.empty() && peer.settledIds.empty()) {
     ++verdict.gatesFailed;
@@ -406,7 +424,9 @@ std::shared_ptr<GatePage> AttachGate(const GateId& server, const GateId& self,
   SetHandshakeTimeout(sock.get(), kPeerTimeout);
   sockaddr_un addr;
   const socklen_t len = GateAddress(server, &addr);
-  if (connect(sock.get(), reinterpret_cast<sockaddr*>(&addr), len) != 0) {
+  if (Uninterrupted(kPeerTimeout, [&] {
+        return connect(sock.get(), reinterpret_cast<sockaddr*>(&addr), len);
+      }) != 0) {
     // A full backlog or a stopped server times out instead.
     if (unreachable) *unreachable = errno == ECONNREFUSED;
     *error = Errno("connect (is the peer in another network namespace?)");
@@ -419,8 +439,9 @@ std::shared_ptr<GatePage> AttachGate(const GateId& server, const GateId& self,
   std::vector<char> message(sizeof(hello) + selfKey.size());
   std::memcpy(message.data(), &hello, sizeof(hello));
   std::memcpy(message.data() + sizeof(hello), selfKey.data(), selfKey.size());
-  if (send(sock.get(), message.data(), message.size(), MSG_NOSIGNAL) !=
-      static_cast<ssize_t>(message.size())) {
+  if (Uninterrupted(kPeerTimeout, [&] {
+        return send(sock.get(), message.data(), message.size(), MSG_NOSIGNAL);
+      }) != static_cast<ssize_t>(message.size())) {
     *error = Errno("send");
     return nullptr;
   }

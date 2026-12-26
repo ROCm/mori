@@ -467,11 +467,22 @@ bool IOEngine::SupportsXgmiBackendByP2P() const {
 void IOEngine::EnsureXgmiFenceRecord() {
   if (xgmiFenceRecord_) return;
   xgmiFenceRecord_ = std::make_shared<XgmiFenceRecord>();
+  xgmiFenceRecord_->gpuMemory = registeredGpuMemory_.load();
   // The backend itself learns of a peer only when it is registered again.
   std::lock_guard<std::mutex> lock(remoteEnginesMu_);
-  for (const auto& [key, remote] : remoteEngines_) {
+  auto note = [this](const EngineDesc& remote) {
     xgmiFenceRecord_->NotePeer(remote, desc.nodeId, desc.hostname, static_cast<int>(desc.pid));
+  };
+  for (const EngineDesc& remote : localPeersBeforeXgmi_) note(remote);
+  localPeersBeforeXgmi_.clear();
+  for (const auto& [key, remote] : remoteEngines_) {
+    if (key != desc.key) note(remote);
   }
+}
+
+void IOEngine::NoteGpuMemory() {
+  registeredGpuMemory_ = true;
+  if (xgmiFenceRecord_) xgmiFenceRecord_->gpuMemory = true;
 }
 
 XgmiFenceRecord* IOEngine::OrphanedXgmiFenceRecord() const {
@@ -594,8 +605,19 @@ void IOEngine::RegisterRemoteEngine(const EngineDesc& remote) {
   for (auto& it : backends) {
     it.second->RegisterRemoteEngine(remote);
   }
-  if (XgmiFenceRecord* record = OrphanedXgmiFenceRecord()) {
+  if (remote.key == desc.key) {
+    // Not a peer.
+  } else if (XgmiFenceRecord* record = OrphanedXgmiFenceRecord()) {
     record->NotePeer(remote, desc.nodeId, desc.hostname, static_cast<int>(desc.pid));
+  } else if (!xgmiFenceRecord_ && remote.nodeId == desc.nodeId &&
+             remote.hostname == desc.hostname && remote.pid == desc.pid) {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    const bool known = std::any_of(
+        localPeersBeforeXgmi_.begin(), localPeersBeforeXgmi_.end(), [&](const EngineDesc& peer) {
+          return peer.key == remote.key && peer.incarnation == remote.incarnation &&
+                 peer.backendDescs == remote.backendDescs;
+        });
+    if (!known) localPeersBeforeXgmi_.push_back(remote);
   }
   {
     std::lock_guard<std::mutex> lock(remoteEnginesMu_);
@@ -710,6 +732,7 @@ MemoryDesc IOEngine::RegisterMemory(void* data, size_t size, int device, MemoryL
   }
 
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  if (loc == MemoryLocationType::GPU) NoteGpuMemory();
   for (auto& it : backends) {
     it.second->RegisterMemory(memDesc);
   }
@@ -741,6 +764,7 @@ MemoryDesc IOEngine::RegisterFabricMemory(void* data, size_t size, int device,
   memory.data = reinterpret_cast<uintptr_t>(data);
   memory.size = size;
   memory.loc = MemoryLocationType::GPU;
+  NoteGpuMemory();
   backend->second->RegisterMemory(memory);
   {
     std::lock_guard<std::mutex> lock(memsMu_);

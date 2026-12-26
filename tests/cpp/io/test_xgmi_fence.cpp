@@ -27,6 +27,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -844,6 +845,123 @@ void CaseEarlyDescriptionOfAPeer() {
   for (const EngineDesc& desc : {old1, old2, two.desc}) owner.backend.RegisterRemoteEngine(desc);
   two.backend.RegisterRemoteEngine(owner.desc);
   CHECK(!owner.backend.FenceRemoteEngine("two").Ok());
+
+  // Nor are engines from before there were incarnations told apart.
+  Node three("three", 1);
+  EngineDesc old3 = three.desc;
+  three.desc.incarnation = old3.incarnation = 0;
+  old3.backendDescs.clear();
+  for (const EngineDesc& desc : {old3, three.desc}) owner.backend.RegisterRemoteEngine(desc);
+  three.backend.RegisterRemoteEngine(owner.desc);
+  CHECK(!owner.backend.FenceRemoteEngine("three").Ok());
+}
+
+// The owner exported nothing. A peer in its process can still copy to its GPU memory, by the
+// pointer; that says nothing of other peers, and nothing if it has no GPU memory.
+void CasePeerInTheSameProcess() {
+  Node local("local", 1);
+  EngineDesc early = local.desc;
+  early.backendDescs.clear();
+  auto record = std::make_shared<XgmiFenceRecord>();
+  XgmiBackend owner("owner", IOEngineConfig{}, XgmiBackendConfig(2, 4), record);
+  owner.RegisterRemoteEngine(early);
+  CHECK(!owner.FenceRemoteEngine("local").supported);
+  record->gpuMemory = true;
+  FenceResult result = owner.FenceRemoteEngine("local");
+  CHECK(result.supported && !result.Ok());
+  CHECK(!owner.FenceRemoteEngine("never_registered").supported);
+}
+
+// A copy without a gate is over, but the application dropped its status.
+void CaseGateIsTakenOnceEarlierCopiesAreOver() {
+  for (const bool deregister : {false, true}) {
+    Node owner("owner", 0), writer("writer", 1);
+    EngineDesc early = owner.desc;
+    early.backendDescs.clear();
+    writer.backend.RegisterRemoteEngine(early);
+    {
+      TransferStatus status;
+      writer.Write(owner, &status);
+    }
+    Gpu::Get().Wait(Gpu::Get().Submitted());
+    if (deregister) writer.backend.DeregisterRemoteEngine(early);
+    writer.backend.RegisterRemoteEngine(owner.desc);
+    owner.backend.RegisterRemoteEngine(writer.desc);
+    CHECK(owner.backend.FenceRemoteEngine("writer").Ok());
+  }
+}
+
+// The writer's backend is destroyed with a transfer nobody looked at. The owner must not go on
+// waiting for it.
+void CaseDestroyedBackendCountsOutWhatFinished() {
+  Node owner("owner", 0);
+  auto writer = std::make_unique<Node>("writer", 1);
+  owner.backend.RegisterRemoteEngine(writer->desc);
+  writer->backend.RegisterRemoteEngine(owner.desc);
+  {
+    TransferStatus status;
+    writer->Write(owner, &status);
+  }
+  writer.reset();
+  CHECK(owner.backend.FenceRemoteEngine("writer").Ok());
+}
+
+void CaseMonitor() {
+  XgmiInFlightMonitor monitor;
+  struct Transfer {
+    std::shared_ptr<XgmiAdmission> admission;
+    XgmiInFlightMonitor::Ticket ticket;
+    std::atomic<int> polls{0};
+  };
+  auto add = [&](const std::shared_ptr<XgmiPeerState>& peer, bool finishes, bool known) {
+    auto transfer = std::make_shared<Transfer>();
+    transfer->admission = XgmiAdmission::Enter(peer);
+    monitor.Add(
+        transfer->admission,
+        [transfer, finishes, known] {
+          ++transfer->polls;
+          if (finishes) transfer->admission->Finished();
+          return known;
+        },
+        &transfer->ticket);
+    return transfer;
+  };
+  // One nobody looks after is counted out and let go of, without a fence.
+  auto peer = std::make_shared<XgmiPeerState>();
+  std::weak_ptr<Transfer> dropped = add(peer, true, true);
+  CHECK(!peer->ownGate.Drained());
+  CHECK(Eventually([&] { return dropped.expired(); }, 1s));
+  CHECK(peer->ownGate.Drained());
+  // One the application sees finish is let go of at once, unpolled, and removing it twice is fine.
+  auto seen = add(peer, true, true);
+  monitor.Remove(&seen->ticket);
+  monitor.Remove(&seen->ticket);
+  CHECK(seen.use_count() == 1 && seen->polls == 0);
+  // One that will never be known is not polled again, and stays counted in.
+  auto unknown = add(peer, false, false);
+  peer->ownGate.closed.store(1);
+  CHECK(Eventually([&] { return unknown.use_count() == 1; }, 1s));
+  CHECK(unknown->polls == 1);
+  CHECK(!peer->ownGate.Drained());
+}
+
+// Signals, e.g. of a profiler, interrupt the calls of the handshake.
+void CaseSignalsDoNotCostTheGate() {
+  Node owner("owner", 0), writer("writer", 1);
+  struct sigaction action{};
+  action.sa_handler = [](int) {};
+  action.sa_flags = SA_RESTART;
+  CHECK(sigaction(SIGALRM, &action, nullptr) == 0);
+  itimerval often{{0, 200}, {0, 200}}, never{};
+  setitimer(ITIMER_REAL, &often, nullptr);
+  int lost = 0;
+  for (int i = 0; i < 1000; ++i) {
+    writer.backend.RegisterRemoteEngine(owner.desc);
+    lost += !writer.backend.CanHandle(writer.mem, owner.mem);
+    writer.backend.DeregisterRemoteEngine(owner.desc);
+  }
+  setitimer(ITIMER_REAL, &never, nullptr);
+  CHECK(lost == 0);
 }
 
 // Peers that connect to the gate server and say nothing do not cost the next one its gate.
@@ -1128,6 +1246,11 @@ int main() {
       {"local_memory_must_be_own", CaseLocalMemoryMustBeOwn},
       {"fence_without_a_backend", CaseFenceWithoutABackend},
       {"early_description_of_a_peer", CaseEarlyDescriptionOfAPeer},
+      {"peer_in_the_same_process", CasePeerInTheSameProcess},
+      {"gate_is_taken_once_earlier_copies_are_over", CaseGateIsTakenOnceEarlierCopiesAreOver},
+      {"destroyed_backend_counts_out_what_finished", CaseDestroyedBackendCountsOutWhatFinished},
+      {"monitor", CaseMonitor},
+      {"signals_do_not_cost_the_gate", CaseSignalsDoNotCostTheGate},
       {"silent_clients_do_not_starve_others", CaseSilentClientsDoNotStarveOthers},
       {"unregistered_writer_is_known_by_its_gate", CaseUnregisteredWriterIsKnownByItsGate},
       {"peers_without_a_gate_are_not_cut_off", CasePeersWithoutAGateAreNotCutOff},

@@ -230,6 +230,12 @@ class IOEngine {
   std::unordered_map<BackendType, std::unique_ptr<Backend>> backends;
   // Outlives the XGMI backend, so that one created after it was removed still knows its peers.
   std::shared_ptr<XgmiFenceRecord> xgmiFenceRecord_;
+  std::atomic<bool> registeredGpuMemory_{false};
+  // The caller holds backendsMu_.
+  void NoteGpuMemory();
+  // Engines of this process registered before there was a record. They need no IPC handle to copy
+  // to this engine's GPU memory. Guarded by remoteEnginesMu_.
+  std::vector<EngineDesc> localPeersBeforeXgmi_;
   void EnsureXgmiFenceRecord();
   // The record if its backend was removed, else null.
   XgmiFenceRecord* OrphanedXgmiFenceRecord() const;

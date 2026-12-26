@@ -1148,6 +1148,9 @@ FenceResult XgmiFenceRecord::Fence(const EngineKey& remote) {
   bool mayBypass = exportedMemory.load(std::memory_order_acquire);
   {
     std::lock_guard<std::mutex> lock(mu);
+    if (gpuMemory.load(std::memory_order_acquire) && peersInThisProcess.count(remote) != 0) {
+      mayBypass = true;
+    }
     fencedPeers.insert(remote);
     auto stateIt = peerStates.find(remote);
     if (stateIt != peerStates.end()) states.push_back(stateIt->second);
@@ -1220,8 +1223,7 @@ bool XgmiFenceRecord::NotePeer(const EngineDesc& peer, const std::string& myNode
   bool& onThisNode = peerOnThisNodeSeen[peer.key];
   onThisNode = onThisNode || sameNode;
   if (!sameNode) return false;
-  // Needs no IPC handle to come at memory registered before this engine had an XGMI backend.
-  if (static_cast<int>(peer.pid) == myPid) exportedMemory.store(true, std::memory_order_release);
+  if (static_cast<int>(peer.pid) == myPid) peersInThisProcess.insert(peer.key);
   auto blob = peer.backendDescs.find(BackendType::XGMI);
   const auto id =
       blob == peer.backendDescs.end() ? std::nullopt : xgmi::DecodeGateBlob(blob->second);
@@ -1253,8 +1255,9 @@ DescBlob XgmiBackend::GetEngineDescBlob() const {
 void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
   // Not while the key is being deregistered: its old mappings are closed first.
   std::lock_guard<std::mutex> lifecycle(peerLifecycleMu_);
-  const bool sameNode = record_->NotePeer(desc, myNodeId, myHostname, myPid);
-  if (sameNode && desc.key != myEngKey) AttachToPeer(desc);
+  if (desc.key != myEngKey && record_->NotePeer(desc, myNodeId, myHostname, myPid)) {
+    AttachToPeer(desc);
+  }
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
   remoteEngines[desc.key] = desc;
   MORI_IO_TRACE("XGMI: Registered remote engine {} hostname {}", desc.key, desc.hostname);
@@ -1272,6 +1275,20 @@ void XgmiBackend::AttachToPeer(const EngineDesc& desc) {
   bool required = false;
   // Copies made without a gate under an earlier registration of the key.
   bool ungatedLeft = false;
+  // The application may have dropped their status, and the monitor not looked since.
+  std::vector<std::shared_ptr<XgmiPeerState>> earlier;
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu);
+    auto current = record_->peerStates.find(desc.key);
+    if (current != record_->peerStates.end()) earlier.push_back(current->second);
+    auto retiring = record_->retiring.find(desc.key);
+    if (retiring != record_->retiring.end()) {
+      earlier.insert(earlier.end(), retiring->second.begin(), retiring->second.end());
+    }
+  }
+  for (const auto& old : earlier) {
+    if (!old->ownGate.Drained()) inFlight_.Poll(old.get());
+  }
   {
     std::lock_guard<std::mutex> lock(remoteEnginesMu);
     SweepRetiring(desc.key);

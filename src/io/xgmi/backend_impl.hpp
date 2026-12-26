@@ -174,9 +174,12 @@ struct XgmiFenceRecord {
   };
 
   xgmi::GateServer gateServer;  // has its own lock
-  // Whether a peer may hold a way into this engine's memory: an IPC handle or, within the
-  // process, the direct pointer. Deregistering memory does not revoke an IPC mapping.
+  // Whether this engine ever exported memory: an IPC handle or, within the process, the direct
+  // pointer. Deregistering memory does not revoke an IPC mapping.
   std::atomic<bool> exportedMemory{false};
+  // Whether it ever registered GPU memory, with an XGMI backend or without. Peers of its own
+  // process need no more than the pointer.
+  std::atomic<bool> gpuMemory{false};
   std::chrono::milliseconds fenceTimeout{1000};
 
   // Guards everything below, and is also the backend's lock for its remoteEngines.
@@ -186,6 +189,8 @@ struct XgmiFenceRecord {
   // Whether each peer it ever registered sat on this node. Deregistering a peer does not
   // revoke a mapping either.
   std::unordered_map<EngineKey, bool> peerOnThisNodeSeen;
+  // Peers that were, at some time, engines of this process.
+  std::unordered_set<EngineKey> peersInThisProcess;
   // The incarnations of each peer ever registered on this node.
   std::unordered_map<EngineKey, std::vector<Incarnation>> peerIncarnationsSeen;
   std::unordered_set<EngineKey> fencedPeers;

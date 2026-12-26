@@ -137,7 +137,8 @@ gate and is `ok` once nothing is counted in. What that means for a peer that is:
 - The peer gets the gate when it registers the target. The target need not register the peer; if it
   does, every process it registered under the key must have gone through the gate. One that died
   before it got there keeps fences of the key from being `ok` for good, so give a restarted process
-  a new key.
+  a new key. One registered before it had an XGMI backend has to be registered again with its
+  current description.
 - A target that never registers the peer knows only the processes that came to its gate. If one did,
   and is later replaced under the same key by one that uses no gate (an older MORI, or another
   network namespace), the target cannot tell, and the fence is `ok` all the same. Register the peer,
@@ -152,7 +153,10 @@ gate and is `ok` once nothing is counted in. What that means for a peer that is:
 - Removing the target's XGMI backend, with or without creating it again, changes nothing for a fence:
   peers keep their mappings, and the gates stay.
 - An engine that never had an XGMI backend does not notice an engine of the same process that has
-  one and copies to its GPU memory directly. Give both one, or neither.
+  one and copies to its GPU memory directly. Nor does one without a backend now notice such an
+  engine if it registered neither that engine nor, while it had the backend, any GPU memory.
+- The local side of an XGMI transfer must be the engine's own memory. Memory another engine
+  registered, also one of the same process, is refused.
 - Killing a stopped peer, e.g. from the orchestrator, is what turns its fence `ok`.
 - The entry of a dead peer goes away after the driver has unmapped its queues and, if that failed,
   after the GPU reset it then schedules. If that reset is disabled (`amdgpu.gpu_recovery=0`), skipped

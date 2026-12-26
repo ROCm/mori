@@ -1771,6 +1771,42 @@ def test_xgmi_fence_survives_a_recreated_backend():
     assert write().Succeeded()
 
 
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
+def test_xgmi_fence_knows_peers_from_before_the_backend():
+    """An engine of the same process that was registered while the target had no XGMI backend
+    counts, also after another took its key: it may be copying without the gate."""
+    key = "xgmi_early_writer"
+    dst = torch.zeros(4096, dtype=torch.uint8, device="cuda:1")
+    wait_for_gpus()
+
+    def engine(name):
+        return IOEngine(key=name, config=IOEngineConfig(host="", port=0))
+
+    def fence(target, *earlier):
+        for peer in earlier:
+            target.register_remote_engine(peer.get_engine_desc())
+        return target.fence_remote_engine(key)
+
+    first, second = engine(key), create_xgmi_engine(key)
+    for before, ok in (([], True), ([first], False), ([first, second], False)):
+        target = engine(f"xgmi_early_target_{len(before)}")
+        target.register_torch_tensor(dst)
+        for peer in before:
+            target.register_remote_engine(peer.get_engine_desc())
+        target.create_backend(BackendType.XGMI, XgmiBackendConfig())
+        second.register_remote_engine(target.get_engine_desc())
+        assert fence(target, second).ok == ok
+
+    # And while the backend is removed.
+    target = create_xgmi_engine("xgmi_early_target_removed")
+    target.register_torch_tensor(dst)
+    second.register_remote_engine(target.get_engine_desc())
+    assert fence(target, second).ok
+    target.remove_backend(BackendType.XGMI)
+    assert fence(target).ok
+    assert not fence(target, first).ok
+
+
 XGMI_FENCE_BUFFER_BYTES = 256 << 20
 XGMI_FENCE_LATE_BYTE = 0xA5
 
