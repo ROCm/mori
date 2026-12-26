@@ -25,16 +25,24 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "mori/io/backend.hpp"
 #include "mori/io/common.hpp"
 #include "mori/io/engine.hpp"
+#include "src/io/xgmi/fence_gate.hpp"
 #include "src/io/xgmi/hip_resource_pool.hpp"
 
 namespace mori {
@@ -53,6 +61,79 @@ struct XgmiPeerState {
   // deregistration, which so waits them out.
   std::shared_mutex mu;
   bool deregistered{false};
+  // Whether a session to it was ever asked for, so that a mapping of its memory may be open.
+  std::atomic<bool> used{false};
+
+  // This engine's own gate, closed while it fences the peer: its transfers with the peer's
+  // memory may write into its own, too.
+  xgmi::GatePage ownGate;
+  // The gate the peer closes when it fences this engine. Null if it hands out none: its MORI
+  // is older, or it cannot be reached. Guarded by mu.
+  std::shared_ptr<xgmi::GatePage> peerGate;
+
+  // Counts a transfer in on both gates. False, with nothing counted, when one is closed.
+  bool Enter() {
+    if (!ownGate.Enter()) return false;
+    if (!peerGate || peerGate->Enter()) return true;
+    ownGate.Leave();
+    return false;
+  }
+  void Leave() {
+    if (peerGate) peerGate->Leave();
+    ownGate.Leave();
+  }
+  bool Fenced() const { return ownGate.Closed() || (peerGate && peerGate->Closed()); }
+};
+
+// A transfer counted in on its peer's gates. It is counted out once the GPU is known to have
+// finished it, and never when that cannot be known, so that a fence does not take it for done.
+class XgmiAdmission {
+ public:
+  // Null when a gate is closed. The caller holds peer->mu.
+  static std::shared_ptr<XgmiAdmission> Enter(const std::shared_ptr<XgmiPeerState>& peer);
+
+  void Finished() {
+    if (!finished_.exchange(true)) peer_->Leave();
+  }
+  bool IsFinished() const { return finished_.load(); }
+  const std::shared_ptr<XgmiPeerState>& Peer() const { return peer_; }
+
+ private:
+  explicit XgmiAdmission(std::shared_ptr<XgmiPeerState> peer) : peer_(std::move(peer)) {}
+
+  std::shared_ptr<XgmiPeerState> peer_;
+  std::atomic<bool> finished_{false};
+};
+
+// Sees transfers finish that the application is not polling, so that the fence of a peer whose
+// application is stuck still gets its answer. Looks at them only now and then unless a gate of
+// theirs is closed.
+class XgmiInFlightMonitor {
+ public:
+  XgmiInFlightMonitor() = default;
+  ~XgmiInFlightMonitor();
+  XgmiInFlightMonitor(const XgmiInFlightMonitor&) = delete;
+  XgmiInFlightMonitor& operator=(const XgmiInFlightMonitor&) = delete;
+
+  // `poll` looks once whether the GPU has finished the transfer, and counts it out if so.
+  void Add(std::shared_ptr<XgmiAdmission> admission, std::function<void()> poll);
+  // Looks at every transfer of `peer` now.
+  void Poll(const XgmiPeerState* peer);
+
+ private:
+  struct Entry {
+    std::shared_ptr<XgmiAdmission> admission;
+    std::function<void()> poll;
+  };
+  void Run();
+  // Polls the entries `which` selects and drops the finished ones. Caller holds mu_.
+  void PollLocked(const std::function<bool(const Entry&)>& which);
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::list<Entry> entries_;
+  bool stop_{false};
+  std::thread thread_;  // started by the first Add
 };
 
 class XgmiBackendSession : public BackendSession {
@@ -110,9 +191,14 @@ class XgmiBackend : public Backend {
   BackendSession* CreateSession(const MemoryDesc& local, const MemoryDesc& remote) override;
   bool PopInboundTransferStatus(EngineKey remote, TransferUniqueId id,
                                 TransferStatus* status) override;
-  // Cannot fence: a same-node peer writes through its own IPC mapping of our memory, which
-  // HIP gives the exporter no way to revoke. Reports such a peer as not cut off.
+  // A same-node peer writes through its own IPC mapping of our memory, which HIP gives the
+  // exporter no way to revoke. So its transfers go through a gate that this closes; see
+  // fence_gate.hpp. Waits up to MORI_IO_XGMI_FENCE_TIMEOUT_MS for those in flight, and reports
+  // the peer as not cut off if they are still not known to have finished, or if it uses no gate.
   FenceResult FenceRemoteEngine(const EngineKey& remote) override;
+  bool UnfenceRemoteEngine(const EngineKey& remote) override;
+  DescBlob GetEngineDescBlob() const override;
+  XgmiInFlightMonitor& InFlight() { return inFlight_; }
   bool CanHandle(const MemoryDesc& local, const MemoryDesc& remote) const override;
 
   bool IsP2PAccessible(int srcDevice, int dstDevice) const;
@@ -176,6 +262,8 @@ class XgmiBackend : public Backend {
   // engine; a dead one for an engine deregistered and not registered again.
   std::shared_ptr<XgmiPeerState> PeerStateFor(const EngineKey& engineKey);
   bool IsDeregistered(const EngineKey& engineKey) const;
+  // Gets the gate of a peer on this node before anything of it is mapped.
+  void AttachToPeer(const EngineDesc& desc);
 
  private:
   EngineKey myEngKey;
@@ -243,6 +331,19 @@ class XgmiBackend : public Backend {
   // peer or its memory does not revoke an IPC mapping the peer may still hold.
   std::atomic<bool> exportedMemory_{false};
   std::unordered_map<EngineKey, bool> peerOnThisNodeSeen_;  // guarded by remoteEnginesMu
+  // The gate ids of the incarnations of each peer ever registered on this node, nullopt for
+  // one without. Guarded by remoteEnginesMu.
+  std::unordered_map<EngineKey, std::vector<std::optional<xgmi::GateId>>> peerIncarnationsSeen_;
+  std::unordered_set<EngineKey> fencedPeers_;  // guarded by remoteEnginesMu
+  // Peers whose gate this engine has gone through. It must not copy without one after that:
+  // the peer counts on it. Guarded by peerLifecycleMu_.
+  std::set<xgmi::GateId> gatesUsed_;
+  // Peers that must be reached some other way, as they did not hand out their gate. Guarded by
+  // remoteEnginesMu.
+  std::unordered_set<EngineKey> gateLost_;
+  std::chrono::milliseconds fenceTimeout_{1000};
+  xgmi::GateServer gateServer_;
+  XgmiInFlightMonitor inFlight_;
   int myPid{0};
   // Guards lazy module loading and the buffer map. Each buffer has its own submission lock.
   std::mutex scatterGatherMu_;

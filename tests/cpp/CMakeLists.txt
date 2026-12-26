@@ -141,6 +141,14 @@ target_include_directories(test_fabric_sdma_completion PRIVATE ${CMAKE_SOURCE_DI
 target_link_libraries(test_fabric_sdma_completion PRIVATE Threads::Threads)
 add_test(NAME fabric_sdma_completion COMMAND test_fabric_sdma_completion)
 
+# Pure host: the gate behind the XGMI fence, against peer processes that are
+# stopped, resumed and killed.
+add_executable(test_xgmi_fence_gate io/test_xgmi_fence_gate.cpp
+                                    ${CMAKE_SOURCE_DIR}/src/io/xgmi/fence_gate.cpp)
+target_include_directories(test_xgmi_fence_gate PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(test_xgmi_fence_gate PRIVATE Threads::Threads)
+add_test(NAME xgmi_fence_gate COMMAND test_xgmi_fence_gate)
+
 if(BUILD_IO)
   add_executable(test_fabric_batch_copy io/test_fabric_batch_copy.cpp)
   target_link_libraries(test_fabric_batch_copy PRIVATE mori_io)
@@ -219,6 +227,24 @@ if(BUILD_IO)
   target_include_directories(test_fence_xnode PUBLIC ${CMAKE_SOURCE_DIR}/include)
   target_include_directories(test_fence_xnode PUBLIC ${CMAKE_SOURCE_DIR})
   target_link_libraries(test_fence_xnode mori_application mori_io)
+
+  # Host only: XgmiBackend against stand-ins for the HIP calls it makes, so it is compiled
+  # with HIP's headers but not linked with HIP.
+  add_executable(
+    test_xgmi_fence
+    io/test_xgmi_fence.cpp ${CMAKE_SOURCE_DIR}/src/io/xgmi/backend_impl.cpp
+    ${CMAKE_SOURCE_DIR}/src/io/xgmi/hip_resource_pool.cpp
+    ${CMAKE_SOURCE_DIR}/src/io/xgmi/fence_gate.cpp)
+  target_include_directories(
+    test_xgmi_fence
+    PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
+            ${CMAKE_SOURCE_DIR}/3rdparty/msgpack-c/include
+            $<TARGET_PROPERTY:hip::host,INTERFACE_INCLUDE_DIRECTORIES>)
+  target_compile_definitions(
+    test_xgmi_fence PRIVATE MSGPACK_NO_BOOST
+                            $<TARGET_PROPERTY:hip::host,INTERFACE_COMPILE_DEFINITIONS>)
+  target_link_libraries(test_xgmi_fence PRIVATE mori_logging Threads::Threads)
+  add_test(NAME xgmi_fence COMMAND test_xgmi_fence)
 
   add_executable(test_topology application/test_topology.cpp)
 

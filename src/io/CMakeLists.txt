@@ -9,6 +9,7 @@ set(MORI_IO_SOURCES
     rdma/ledger.cpp
     sim/backend_impl.cpp
     xgmi/backend_impl.cpp
+    xgmi/fence_gate.cpp
     xgmi/hip_resource_pool.cpp
     fabric/backend_impl.cpp
     fabric/torch_allocator.cpp)

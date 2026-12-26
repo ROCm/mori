@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +39,7 @@
 #include <mutex>
 #include <numeric>
 #include <sstream>
+#include <thread>
 
 #include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/io/env.hpp"
@@ -118,6 +120,7 @@ struct TransferCompletion {
   int eventDevice{-1};
   EventPool* eventPool{nullptr};
   std::function<void()> cleanup;
+  std::shared_ptr<XgmiAdmission> admission;  // null for a transfer within this engine
   std::once_flag completionOnce;
   std::atomic<bool> completed{false};
   std::mutex eventMu;
@@ -127,6 +130,7 @@ struct TransferCompletion {
     std::call_once(completionOnce, [this]() {
       hipError_t err = hipEventSynchronize(event);
       if (err == hipSuccess) {
+        if (admission) admission->Finished();
         status->SetCode(StatusCode::SUCCESS);
       } else {
         status->Update(StatusCode::ERR_GPU_OP,
@@ -152,6 +156,7 @@ struct TransferCompletion {
 
     std::call_once(completionOnce, [this, err]() {
       if (err == hipSuccess) {
+        if (admission) admission->Finished();
         status->SetCode(StatusCode::SUCCESS);
       } else {
         status->Update(StatusCode::ERR_GPU_OP,
@@ -162,16 +167,63 @@ struct TransferCompletion {
       completed.store(true, std::memory_order_release);
     });
   }
+
+  // For the monitor: counts the transfer out if the GPU has finished it. Leaves the status
+  // alone, which the application may have dropped.
+  void PollAdmission() {
+    // Taken by FinalizeBlocking for as long as it waits; that counts the transfer out.
+    std::unique_lock<std::mutex> lock(eventMu, std::try_to_lock);
+    if (!lock.owns_lock() || completed.load(std::memory_order_acquire)) return;
+    if (hipEventQuery(event) == hipSuccess) {
+      admission->Finished();
+    } else {
+      (void)hipGetLastError();
+    }
+  }
+};
+
+// Counts out a transfer that ends before its completion is armed. One that already gave the
+// GPU something, such as the first segments of a batch whose next one failed, is waited for.
+class AdmissionGuard {
+ public:
+  explicit AdmissionGuard(std::shared_ptr<XgmiAdmission> admission)
+      : admission_(std::move(admission)) {}
+  ~AdmissionGuard() {
+    if (!admission_) return;
+    if (stream_ != nullptr && hipStreamSynchronize(stream_) != hipSuccess) {
+      (void)hipGetLastError();
+      MORI_IO_WARN(
+          "XGMI: a failed transfer may still be running; a fence of this engine by its peer "
+          "cannot succeed before this process exits");
+      return;
+    }
+    admission_->Finished();
+  }
+  AdmissionGuard(const AdmissionGuard&) = delete;
+  AdmissionGuard& operator=(const AdmissionGuard&) = delete;
+
+  // From here on `stream` may hold work of the transfer.
+  void Submitting(hipStream_t stream) { stream_ = stream; }
+  std::shared_ptr<XgmiAdmission> Release() { return std::move(admission_); }
+
+ private:
+  std::shared_ptr<XgmiAdmission> admission_;
+  hipStream_t stream_{nullptr};
 };
 
 void ArmTransferCompletion(TransferStatus* status, hipEvent_t event, int eventDevice,
-                           EventPool* eventPool, std::function<void()> cleanup = {}) {
+                           EventPool* eventPool, XgmiBackend* backend, AdmissionGuard* guard,
+                           std::function<void()> cleanup = {}) {
   auto completion = std::make_shared<TransferCompletion>();
   completion->status = status;
   completion->event = event;
   completion->eventDevice = eventDevice;
   completion->eventPool = eventPool;
   completion->cleanup = std::move(cleanup);
+  completion->admission = guard->Release();
+  if (completion->admission) {
+    backend->InFlight().Add(completion->admission, [completion]() { completion->PollAdmission(); });
+  }
   status->SetWaitCallback([completion]() { completion->FinalizeBlocking(); });
   status->SetProgressCallback([completion]() { completion->FinalizeNonBlocking(); });
 }
@@ -210,7 +262,71 @@ std::shared_lock<std::shared_mutex> LockPeer(const std::shared_ptr<XgmiPeerState
               : std::shared_lock<std::shared_mutex>();
 }
 
+constexpr const char* kFencedText =
+    "XGMI: the remote engine is fenced, or has fenced this one; transfers are refused until the "
+    "fence is lifted";
+
 }  // namespace
+
+std::shared_ptr<XgmiAdmission> XgmiAdmission::Enter(const std::shared_ptr<XgmiPeerState>& peer) {
+  // Allocated first: a transfer counted in without one would never be counted out.
+  std::shared_ptr<XgmiAdmission> admission(new XgmiAdmission(peer));
+  return peer->Enter() ? admission : nullptr;
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/*                                       XgmiInFlightMonitor                                      */
+/* ---------------------------------------------------------------------------------------------- */
+
+XgmiInFlightMonitor::~XgmiInFlightMonitor() {
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    stop_ = true;
+  }
+  cv_.notify_all();
+  if (thread_.joinable()) thread_.join();
+}
+
+void XgmiInFlightMonitor::Add(std::shared_ptr<XgmiAdmission> admission,
+                              std::function<void()> poll) {
+  bool wake;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!thread_.joinable()) thread_ = std::thread([this] { Run(); });
+    wake = entries_.empty();
+    entries_.push_back({std::move(admission), std::move(poll)});
+  }
+  if (wake) cv_.notify_one();
+}
+
+void XgmiInFlightMonitor::Poll(const XgmiPeerState* peer) {
+  std::lock_guard<std::mutex> lock(mu_);
+  PollLocked([&](const Entry& e) { return e.admission->Peer().get() == peer; });
+}
+
+void XgmiInFlightMonitor::PollLocked(const std::function<bool(const Entry&)>& which) {
+  for (auto it = entries_.begin(); it != entries_.end();) {
+    if (!it->admission->IsFinished() && which(*it)) it->poll();
+    it = it->admission->IsFinished() ? entries_.erase(it) : std::next(it);
+  }
+}
+
+void XgmiInFlightMonitor::Run() {
+  constexpr auto kLook = std::chrono::milliseconds(1);
+  // Transfers whose status the application dropped are counted out by this alone.
+  constexpr auto kSweep = std::chrono::milliseconds(50);
+  auto lastSweep = std::chrono::steady_clock::now();
+  std::unique_lock<std::mutex> lock(mu_);
+  while (true) {
+    cv_.wait(lock, [&] { return stop_ || !entries_.empty(); });
+    if (stop_) return;
+    if (cv_.wait_for(lock, kLook, [&] { return stop_; })) return;
+    const auto now = std::chrono::steady_clock::now();
+    const bool sweep = now - lastSweep >= kSweep;
+    if (sweep) lastSweep = now;
+    PollLocked([&](const Entry& e) { return sweep || e.admission->Peer()->Fenced(); });
+  }
+}
 
 void XgmiBackendSession::ReadWrite(size_t localOffset, size_t remoteOffset, size_t size,
                                    TransferStatus* status, TransferUniqueId id, bool isRead) {
@@ -219,6 +335,12 @@ void XgmiBackendSession::ReadWrite(size_t localOffset, size_t remoteOffset, size
     status->Update(StatusCode::ERR_BAD_STATE, kDeregisteredText);
     return;
   }
+  std::shared_ptr<XgmiAdmission> admission = peer ? XgmiAdmission::Enter(peer) : nullptr;
+  if (peer && !admission) {
+    status->Update(StatusCode::ERR_BAD_STATE, kFencedText);
+    return;
+  }
+  AdmissionGuard guard(std::move(admission));
   ScopedHipDeviceGuard deviceGuard;
   const int srcDevice = isRead ? remoteDevice : localDevice;
   const int dstDevice = isRead ? localDevice : remoteDevice;
@@ -245,6 +367,7 @@ void XgmiBackendSession::ReadWrite(size_t localOffset, size_t remoteOffset, size
   void* dst = isRead ? static_cast<char*>(localAddr) + localOffset
                      : static_cast<char*>(remoteAddr) + remoteOffset;
 
+  guard.Submitting(stream);
   if (srcDevice == dstDevice) {
     err = hipMemcpyAsync(dst, src, size, hipMemcpyDeviceToDevice, stream);
     if (err != hipSuccess) {
@@ -272,7 +395,7 @@ void XgmiBackendSession::ReadWrite(size_t localOffset, size_t remoteOffset, size
   }
 
   status->SetCode(StatusCode::IN_PROGRESS);
-  ArmTransferCompletion(status, event, dstDevice, eventPool);
+  ArmTransferCompletion(status, event, dstDevice, eventPool, backend, &guard);
   MORI_IO_TRACE("XGMI: Transfer issued, id={}, size={}, isRead={}", id, size, isRead);
 }
 
@@ -293,6 +416,13 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
     status->SetCode(StatusCode::SUCCESS);
     return;
   }
+
+  std::shared_ptr<XgmiAdmission> admission = peer ? XgmiAdmission::Enter(peer) : nullptr;
+  if (peer && !admission) {
+    status->Update(StatusCode::ERR_BAD_STATE, kFencedText);
+    return;
+  }
+  AdmissionGuard guard(std::move(admission));
 
   const int srcDevice = isRead ? remoteDevice : localDevice;
   const int dstDevice = isRead ? localDevice : remoteDevice;
@@ -428,6 +558,7 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
       char* dstPtr = reinterpret_cast<char*>(dstBase);
       int numSegsInt = static_cast<int>(numSegs);
       void* kernelArgs[] = {&srcPtr, &dstPtr, &dSrcOff, &dDstOff, &dSizes, &numSegsInt};
+      guard.Submitting(stream);
       err = hipModuleLaunchKernel(sgFunc, numBlocks, 1, 1, threadsPerBlock, 1, 1, 0, stream,
                                   kernelArgs, nullptr);
       if (err != hipSuccess) {
@@ -452,9 +583,9 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
 
       status->SetCode(StatusCode::IN_PROGRESS);
       if (buffer) {
-        ArmTransferCompletion(status, event, kernelDevice, eventPool);
+        ArmTransferCompletion(status, event, kernelDevice, eventPool, backend, &guard);
       } else {
-        ArmTransferCompletion(status, event, kernelDevice, eventPool,
+        ArmTransferCompletion(status, event, kernelDevice, eventPool, backend, &guard,
                               [dMeta]() { (void)hipFree(dMeta); });
       }
       MORI_IO_TRACE("XGMI: Batch transfer via scatter/gather kernel, id={}, segments={}, isRead={}",
@@ -481,6 +612,7 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
     }
   }
 
+  guard.Submitting(stream);
   for (auto& seg : segments) {
     void* src = isRead ? static_cast<char*>(remoteAddr) + seg.remoteOff
                        : static_cast<char*>(localAddr) + seg.localOff;
@@ -509,14 +641,14 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
   }
 
   status->SetCode(StatusCode::IN_PROGRESS);
-  ArmTransferCompletion(status, event, eventDevice, eventPool);
+  ArmTransferCompletion(status, event, eventDevice, eventPool, backend, &guard);
   MORI_IO_TRACE("XGMI: Batch transfer via hipMemcpy, id={}, segments={}, isRead={}", id,
                 segments.size(), isRead);
 }
 
 bool XgmiBackendSession::Alive() const {
   auto peerLock = LockPeer(peer);
-  return !peer || !peer->deregistered;
+  return !peer || (!peer->deregistered && !peer->Fenced());
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -534,6 +666,14 @@ XgmiBackend::XgmiBackend(EngineKey k, const IOEngineConfig& engConfig,
   streamPool = std::make_unique<StreamPool>(config.numStreams);
   eventPool = std::make_unique<EventPool>(config.numEvents);
 
+  int fenceTimeoutMs = static_cast<int>(fenceTimeout_.count());
+  env::Override("MORI_IO_XGMI_FENCE_TIMEOUT_MS", fenceTimeoutMs,
+                mori::env::detail::ParsePositiveInt);
+  fenceTimeout_ = std::chrono::milliseconds(fenceTimeoutMs);
+  if (!gateServer_.Running()) {
+    MORI_IO_WARN("XGMI: cannot hand out transfer gates; fencing a peer on this node will fail");
+  }
+
   InitializeP2PAccess();
 
   std::stringstream ss;
@@ -543,6 +683,17 @@ XgmiBackend::XgmiBackend(EngineKey k, const IOEngineConfig& engConfig,
 }
 
 XgmiBackend::~XgmiBackend() {
+  // Tell the peers this engine went through a gate of that it is done with their memory.
+  for (auto& [key, state] : peerStates_) {
+    if (!state->peerGate) continue;
+    if (!state->peerGate->Drained()) {
+      streamPool->SynchronizeAll();
+      inFlight_.Poll(state.get());
+    }
+    std::unique_lock<std::shared_mutex> lock(state->mu);
+    state->deregistered = true;
+    if (state->peerGate->Drained()) state->peerGate->detached.store(1);
+  }
   if (!scatterGatherBuffers_.empty()) {
     streamPool->SynchronizeAll();
     scatterGatherBuffers_.clear();
@@ -928,31 +1079,145 @@ bool XgmiBackend::IsSameNodeEngine(const EngineKey& engineKey) const {
 }
 
 FenceResult XgmiBackend::FenceRemoteEngine(const EngineKey& remote) {
+  if (remote == myEngKey) return FenceResult{};
+  std::shared_ptr<XgmiPeerState> state;
+  std::vector<std::optional<xgmi::GateId>> incarnations;
+  bool elsewhere = false;
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu);
+    fencedPeers_.insert(remote);
+    auto stateIt = peerStates_.find(remote);
+    if (stateIt != peerStates_.end()) state = stateIt->second;
+    auto seen = peerIncarnationsSeen_.find(remote);
+    if (seen != peerIncarnationsSeen_.end()) incarnations = seen->second;
+    auto it = peerOnThisNodeSeen_.find(remote);
+    elsewhere = it != peerOnThisNodeSeen_.end() && !it->second;
+    // Both, whatever is returned below; a gate handed out later starts closed. Under the lock,
+    // as an unfence opens them.
+    if (state) state->ownGate.closed.store(1);
+    gateServer_.Close(remote);
+  }
+
   // Nothing reaches our memory over XGMI unless we exported some, and a peer known to sit on
   // another node cannot. Any other peer is assumed to be on this node, including one we have
   // no record of: it may have our memory descriptor from elsewhere, and deregistering it does
   // not revoke a mapping it holds.
-  if (remote == myEngKey || !exportedMemory_.load(std::memory_order_acquire)) return FenceResult{};
-  {
-    std::lock_guard<std::mutex> lock(remoteEnginesMu);
-    auto it = peerOnThisNodeSeen_.find(remote);
-    if (it != peerOnThisNodeSeen_.end() && !it->second) return FenceResult{};
+  if (!exportedMemory_.load(std::memory_order_acquire) || elsewhere) return FenceResult{};
+  const auto deadline = std::chrono::steady_clock::now() + fenceTimeout_;
+  auto pause = std::chrono::microseconds(50);
+  while (true) {
+    const bool ownDrained = !state || state->ownGate.Drained();
+    const xgmi::GateServer::Verdict verdict = gateServer_.Check(remote, incarnations);
+    if (ownDrained && verdict.safe) {
+      FenceResult result;
+      result.supported = true;
+      result.peerKnown = true;
+      result.endpointsFenced = verdict.gatesClosed;
+      return result;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      FenceResult result =
+          UncutPath(remote, "XGMI",
+                    verdict.safe ? "this engine's own transfers with its memory are still in flight"
+                                 : verdict.reason);
+      result.endpointsFenced = verdict.gatesClosed;
+      result.endpointsFailed = verdict.gatesFailed + (ownDrained ? 0 : 1);
+      return result;
+    }
+    std::this_thread::sleep_for(pause);
+    pause = std::min(pause * 2, std::chrono::microseconds(1000));
   }
-  return UncutPath(remote, "XGMI", "the IPC mapping of our memory it holds cannot be revoked");
+}
+
+bool XgmiBackend::UnfenceRemoteEngine(const EngineKey& remote) {
+  std::lock_guard<std::mutex> lock(remoteEnginesMu);
+  if (fencedPeers_.erase(remote) == 0) return false;
+  gateServer_.Open(remote);
+  auto it = peerStates_.find(remote);
+  if (it != peerStates_.end()) it->second->ownGate.closed.store(0);
+  return true;
+}
+
+DescBlob XgmiBackend::GetEngineDescBlob() const {
+  return gateServer_.Running() ? xgmi::EncodeGateBlob(gateServer_.Id()) : DescBlob{};
 }
 
 void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
   // Not while the key is being deregistered: its old mappings are closed first.
   std::lock_guard<std::mutex> lifecycle(peerLifecycleMu_);
+  bool sameNode = false;
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu);
+    sameNode = !myNodeId.empty() && !desc.nodeId.empty() ? desc.nodeId == myNodeId
+                                                         : desc.hostname == myHostname;
+    // Once seen on this node, always: re-registering the key from another node does not
+    // revoke a mapping the earlier incarnation may still hold.
+    bool& onThisNode = peerOnThisNodeSeen_[desc.key];
+    onThisNode = onThisNode || sameNode;
+    if (sameNode) {
+      auto blob = desc.backendDescs.find(BackendType::XGMI);
+      const auto id =
+          blob == desc.backendDescs.end() ? std::nullopt : xgmi::DecodeGateBlob(blob->second);
+      auto& seen = peerIncarnationsSeen_[desc.key];
+      if (std::find(seen.begin(), seen.end(), id) == seen.end()) seen.push_back(id);
+    }
+  }
+  if (sameNode && desc.key != myEngKey) AttachToPeer(desc);
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
   remoteEngines[desc.key] = desc;
-  // Once seen on this node, always: re-registering the key from another node does not
-  // revoke a mapping the earlier incarnation may still hold.
-  bool& onThisNode = peerOnThisNodeSeen_[desc.key];
-  onThisNode =
-      onThisNode || (!myNodeId.empty() && !desc.nodeId.empty() ? desc.nodeId == myNodeId
-                                                               : desc.hostname == myHostname);
   MORI_IO_TRACE("XGMI: Registered remote engine {} hostname {}", desc.key, desc.hostname);
+}
+
+void XgmiBackend::AttachToPeer(const EngineDesc& desc) {
+  auto blob = desc.backendDescs.find(BackendType::XGMI);
+  if (blob == desc.backendDescs.end()) return;
+  const auto id = xgmi::DecodeGateBlob(blob->second);
+  if (!id) return;
+
+  std::shared_ptr<XgmiPeerState> state;
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu);
+    gateLost_.erase(desc.key);
+    auto& slot = peerStates_[desc.key];
+    if (!slot) {
+      slot = std::make_shared<XgmiPeerState>();
+      if (fencedPeers_.count(desc.key) != 0) slot->ownGate.closed.store(1);
+    }
+    state = slot;
+  }
+  std::string error;
+  bool unreachable = false;
+  {
+    std::unique_lock<std::shared_mutex> lock(state->mu);
+    if (state->peerGate) return;  // registered again without being deregistered
+    // Transfers already under way are not counted on the gate, so it could not vouch for them.
+    if (!state->ownGate.Drained()) {
+      error = "transfers without one are in flight";
+      unreachable = true;
+    } else {
+      state->peerGate = xgmi::AttachGate(*id, gateServer_.Id(), myEngKey, &error, &unreachable);
+    }
+    if (state->peerGate) {
+      gatesUsed_.insert(*id);
+      return;
+    }
+  }
+  // Without a gate the peer cannot tell that this engine copies into its memory. That is let pass
+  // only where no gate can be had at all, so that a peer that sees this engine at its gate, now or
+  // under the same key before, may rely on it.
+  if (unreachable && gatesUsed_.count(*id) == 0) {
+    MORI_IO_WARN(
+        "XGMI: engine {} hands out transfer gates, but not within reach: {}. Transfers work, but a "
+        "fence of this engine by that one will fail",
+        desc.key, error);
+    return;
+  }
+  MORI_IO_WARN(
+      "XGMI: no transfer gate from engine {}: {}. Not using XGMI with it until it is "
+      "registered again",
+      desc.key, error);
+  std::lock_guard<std::mutex> lock(remoteEnginesMu);
+  gateLost_.insert(desc.key);
 }
 
 std::shared_ptr<XgmiPeerState> XgmiBackend::PeerStateFor(const EngineKey& engineKey) {
@@ -961,13 +1226,17 @@ std::shared_ptr<XgmiPeerState> XgmiBackend::PeerStateFor(const EngineKey& engine
   // Not registered, e.g. deregistered and not registered again: a transfer that chose this
   // backend before the deregistration gets a dead state, not a new one that would map the
   // old engine's memory. CanHandle offers this backend only for registered engines.
-  if (remoteEngines.count(engineKey) == 0) {
+  if (remoteEngines.count(engineKey) == 0 || gateLost_.count(engineKey) != 0) {
     auto dead = std::make_shared<XgmiPeerState>();
     dead->deregistered = true;
     return dead;
   }
   auto& state = peerStates_[engineKey];
-  if (!state) state = std::make_shared<XgmiPeerState>();
+  if (!state) {
+    state = std::make_shared<XgmiPeerState>();
+    if (fencedPeers_.count(engineKey) != 0) state->ownGate.closed.store(1);
+  }
+  state->used.store(true);
   return state;
 }
 
@@ -984,6 +1253,7 @@ void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
   {
     std::lock_guard<std::mutex> lock(remoteEnginesMu);
     remoteEngines.erase(ekey);
+    gateLost_.erase(ekey);
     auto it = peerStates_.find(ekey);
     if (it != peerStates_.end()) {
       state = std::move(it->second);
@@ -991,7 +1261,6 @@ void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
     }
   }
   MORI_IO_TRACE("XGMI: Deregistered remote engine {}", ekey);
-  // No session was ever made to it, so no mapping of its memory is open.
   if (!state) return;
 
   // Its sessions refuse transfers from here on. Taking the lock waits out those being issued
@@ -1000,6 +1269,11 @@ void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
   {
     std::unique_lock<std::shared_mutex> lock(state->mu);
     state->deregistered = true;
+  }
+  // No session was ever made to it, so no mapping of its memory is open.
+  if (!state->used.load()) {
+    if (state->peerGate) state->peerGate->detached.store(1);
+    return;
   }
   {
     std::lock_guard<std::mutex> lock(sessionCacheMu);
@@ -1029,6 +1303,10 @@ void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
   }
   if (closed > 0) {
     MORI_IO_DEBUG("XGMI: Closed {} IPC mapping(s) of deregistered engine {}", closed, ekey);
+  }
+  if (state->peerGate) {
+    inFlight_.Poll(state.get());
+    if (state->peerGate->Drained()) state->peerGate->detached.store(1);
   }
 }
 
@@ -1338,6 +1616,10 @@ bool XgmiBackend::CanHandle(const MemoryDesc& local, const MemoryDesc& remote) c
 
   if (remote.deviceBusId.empty()) {
     return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu);
+    if (gateLost_.count(remote.engineKey) != 0) return false;
   }
 
   // Visible fast path: remote GPU is in this process's HIP_VISIBLE_DEVICES

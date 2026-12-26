@@ -22,6 +22,7 @@
 import pytest
 import gc
 import os
+import signal
 import threading
 import time
 from contextlib import contextmanager
@@ -711,9 +712,10 @@ def test_fence_unknown_peer_is_not_ok_but_stays_fenced():
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
 def test_xgmi_fence_reports_a_peer_it_cannot_place_as_not_cut(monkeypatch):
-    # A peer's XGMI mapping of our memory cannot be revoked, and dropping the peer from
-    # the address book does not revoke it either: only a peer known to sit on another
-    # node is sure to have no XGMI path into this engine.
+    # A peer on this node is cut off only if its transfers go through this engine's gate,
+    # which it asks for when it registers this engine. These never do. Dropping a peer from
+    # the address book does not take away the mapping it may hold either. Only a peer known
+    # to sit on another node is sure to have no XGMI path into this engine.
     monkeypatch.setenv("MORI_DISABLE_AUTO_XGMI", "0")
     config = IOEngineConfig(host="127.0.0.1", port=0)
 
@@ -1691,6 +1693,174 @@ def test_xgmi_engine_replaced_under_the_same_key_gets_the_writes():
     assert status.Succeeded(), status.Message()
     assert not old_tensor.any(), "the write landed in the old engine's buffer"
     assert torch.equal(initiator_tensor.cpu(), new_tensor.cpu())
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
+def test_xgmi_fence_refuses_writes_until_unfenced():
+    writer = create_xgmi_engine("xgmi_fence_writer")
+    target = create_xgmi_engine("xgmi_fence_target")
+    target.register_remote_engine(writer.get_engine_desc())
+    writer.register_remote_engine(target.get_engine_desc())
+    src = torch.full((4096,), 0x5A, dtype=torch.uint8, device="cuda:0")
+    dst = torch.zeros(4096, dtype=torch.uint8, device="cuda:1")
+    wait_for_gpus()
+    src_mem = writer.register_torch_tensor(src)
+    dst_mem = target.register_torch_tensor(dst)
+    sess = writer.create_session(src_mem, dst_mem)
+
+    def write():
+        status = sess.write(0, 0, 4096, writer.allocate_transfer_uid())
+        wait_status(status)
+        return status
+
+    assert write().Succeeded()
+    result = target.fence_remote_engine("xgmi_fence_writer")
+    assert result.ok and result.endpoints_fenced == 1, result.message
+    dst.zero_()
+    wait_for_gpus()
+    status = write()
+    assert status.Code() == StatusCode.ERR_BAD_STATE, status.Message()
+    assert not sess.alive()
+    assert not dst.any()
+
+    assert target.unfence_remote_engine("xgmi_fence_writer")
+    assert sess.alive()
+    assert write().Succeeded()
+    assert torch.equal(src.cpu(), dst.cpu())
+
+
+XGMI_FENCE_BUFFER_BYTES = 256 << 20
+XGMI_FENCE_LATE_BYTE = 0xA5
+
+
+def _xgmi_fence_writer(conn, target_desc, target_mem):
+    """Child process of the tests below: keeps writes into the parent's buffer in flight, until
+    it is stopped or killed. Goes on after refusals, as an application that retries would.
+    """
+    try:
+        engine = create_xgmi_engine("xgmi_fence_stalled_writer")
+        src = torch.full(
+            (XGMI_FENCE_BUFFER_BYTES,),
+            XGMI_FENCE_LATE_BYTE,
+            dtype=torch.uint8,
+            device="cuda:0",
+        )
+        torch.cuda.synchronize(src.device)
+        src_mem = engine.register_torch_tensor(src)
+        mem = MemoryDesc.unpack(target_mem)
+        conn.send(engine.get_engine_desc().pack())
+        engine.register_remote_engine(EngineDesc.unpack(target_desc))
+        in_flight = []
+        reported = False
+        while True:
+            while len(in_flight) < 16:
+                uid = engine.allocate_transfer_uid()
+                in_flight.append(
+                    engine.write(src_mem, 0, mem, 0, XGMI_FENCE_BUFFER_BYTES, uid)
+                )
+            wait_status(in_flight.pop(0))
+            if not reported:
+                conn.send("writing")
+                reported = True
+    except Exception as e:  # the parent fails on what it receives
+        conn.send(repr(e))
+
+
+@contextmanager
+def _xgmi_fence_setup():
+    import torch.multiprocessing as mp
+
+    ctx = mp.get_context("spawn")
+    target = create_xgmi_engine("xgmi_fence_stall_target")
+    dst = torch.zeros(XGMI_FENCE_BUFFER_BYTES, dtype=torch.uint8, device="cuda:1")
+    wait_for_gpus()
+    dst_mem = target.register_torch_tensor(dst)
+    conn, child_conn = ctx.Pipe()
+    child = ctx.Process(
+        target=_xgmi_fence_writer,
+        args=(child_conn, target.get_engine_desc().pack(), dst_mem.pack()),
+    )
+    child.start()
+    child_conn.close()
+    try:
+        assert conn.poll(120), "the writer did not come up"
+        target.register_remote_engine(EngineDesc.unpack(conn.recv()))
+        assert conn.poll(120), "the writer did not write"
+        message = conn.recv()
+        assert message == "writing", message
+        yield target, dst, child
+    finally:
+        child.kill()
+        child.join()
+
+
+def _reuse(dst):
+    dst.fill_(0x11)
+    torch.cuda.synchronize(dst.device)
+
+
+def _overwritten(dst):
+    torch.cuda.synchronize(dst.device)
+    return bool((dst != 0x11).any())
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
+def test_xgmi_fence_stalled_writer_lands_nothing_late():
+    """A writer that stalls with copies in flight and resumes must not reach the target's
+    buffer once a fence was granted. Without a fence it does, which the test checks first.
+    """
+    with _xgmi_fence_setup() as (target, dst, child):
+        os.kill(child.pid, signal.SIGSTOP)
+        time.sleep(1)  # what the GPU already has runs to its end
+        _reuse(dst)
+        os.kill(child.pid, signal.SIGCONT)
+        time.sleep(1)
+        assert _overwritten(
+            dst
+        ), "the writer writes nothing late: the test shows nothing"
+
+        granted_while_stopped = 0
+        for _ in range(10):
+            os.kill(child.pid, signal.SIGSTOP)
+            result = target.fence_remote_engine("xgmi_fence_stalled_writer")
+            stopped = result.ok
+            granted_while_stopped += stopped
+            if not stopped:
+                assert result.endpoints_failed == 1, result.message
+                os.kill(child.pid, signal.SIGCONT)
+                deadline = time.monotonic() + 20
+                while not result.ok and time.monotonic() < deadline:
+                    result = target.fence_remote_engine("xgmi_fence_stalled_writer")
+                assert result.ok, result.message
+            _reuse(dst)
+            os.kill(child.pid, signal.SIGCONT)
+            time.sleep(0.5)
+            assert not _overwritten(dst), "a write landed after the fence was granted"
+            assert target.unfence_remote_engine("xgmi_fence_stalled_writer")
+            time.sleep(0.2)
+            assert _overwritten(dst), "the writer did not get back in after the unfence"
+        print(f"granted while the writer was stopped: {granted_while_stopped} of 10")
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
+@pytest.mark.skipif(
+    os.stat("/proc/self/ns/pid").st_ino != 0xEFFFFFFC
+    or not os.path.isdir("/sys/class/kfd/kfd/proc"),
+    reason="a killed peer is only seen to be gone from the host pid namespace",
+)
+def test_xgmi_fence_of_a_killed_writer():
+    """Killed with copies in flight, the writer is cut off once KFD has destroyed its queues."""
+    with _xgmi_fence_setup() as (target, dst, child):
+        assert os.path.isdir(f"/sys/class/kfd/kfd/proc/{child.pid}")
+        os.kill(child.pid, signal.SIGKILL)
+        deadline = time.monotonic() + 30
+        result = target.fence_remote_engine("xgmi_fence_stalled_writer")
+        while not result.ok and time.monotonic() < deadline:
+            result = target.fence_remote_engine("xgmi_fence_stalled_writer")
+        assert result.ok, result.message
+        _reuse(dst)
+        time.sleep(1)
+        assert not _overwritten(dst), "a write landed after the fence was granted"
 
 
 XGMI_IPC_BUFFER_BYTES = 32 << 20
