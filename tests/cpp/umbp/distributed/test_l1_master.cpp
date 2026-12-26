@@ -313,6 +313,10 @@ class L1MasterTest : public ::testing::Test {
   // `store_node`, and may be named to it at once.
   std::unique_ptr<L1Directory> NewDirectory() {
     L1Directory::Options options;
+    // On the servers' clock.
+    options.now = [this] {
+      return L1Directory::Clock::time_point(std::chrono::milliseconds(clock_ms.load()));
+    };
     options.session_ttl = std::chrono::hours(1);
     options.duplicate_after = std::chrono::milliseconds(0);
     options.duplicate_wait = std::chrono::milliseconds(0);  // the test hands the batches over
@@ -1009,19 +1013,23 @@ TEST_F(L1MasterTest, ASlotIsNotWrittenWhileTheMasterIsBeingAsked) {
 TEST_F(L1MasterTest, AKeyThisNodesStoreDroppedIsNotAskedAboutBeforeTheMasterHasToldOfIt) {
   Server& d = Bring("d");
   Server& p = Bring("p");
-  // d holds "a" and believes it stored; p loads it from the store, which
-  // marks it stored here too, so that nobody has been asked about it.
+  // d holds "a" and believes it stored; p loads it from the store for a
+  // request, so that nobody has been asked about it.
   Publish(d, {"a"});
   store->Seed("a");
   PumpAll();
-  ASSERT_EQ(p.pools->Fetch("p", {"a"}).slots.size(), 1u);
+  FetchOptions into;
+  into.dst_slots = p.pools->Allocate("p", 1).slots;
+  ASSERT_EQ(p.pools->Fetch("p", {"a"}, into).slots.size(), 1u);
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kPublish, into.dst_slots[0], "a"}}).ok);
   PumpAll();
-  ASSERT_EQ(Stats(p).unstored_slots, 0u);
-  // p's own store drops the copy. Asked now, the master would leave the key
-  // to d, whose mark is as stale as the copy that went until d has heard.
+  // p's own store drops the copy, and the request ends. Asked now, the master
+  // would leave the key to d, whose mark is as stale as the copy that went
+  // until d has heard.
   store->Erase("a");
   p.pools->StoreWillDrop(Space(p), {"a"});
   p.pools->StoreDropped(Space(p), {"a"}, {true});
+  Release(p, into.dst_slots);
   EXPECT_TRUE(StaysUnwritten("a"));
   EXPECT_EQ(Stats(p).master_asked_keys, 0u);
   // No notice comes in the time a node's heartbeat takes (another node still
@@ -1343,6 +1351,30 @@ TEST_F(L1MasterTest, ABlockAboutToGoIsNotOfferedBeforeTheDropIsReported) {
   EXPECT_EQ(store->Offers("a"), 1);
 }
 
+TEST_F(L1MasterTest, ABlockToldOfLongAgoIsNotDroppedWhileItsHolderCountsItAsStoredAgain) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  const std::string stored = standalone::L1StoreKey(Space(p), "a");
+  const auto held = Publish(d, {"a"});
+  PumpAll();
+  store->Seed("a");
+  directory->Stored("p", {stored});
+  EXPECT_TRUE(p.pools->ReleaseToStore(20).empty());  // d is told of the drop to come
+  PumpAll();
+  // The store finds room without the block for so long that d offers it
+  // again, and hears that it is there.
+  Release(d, held);
+  clock_ms += 11000;
+  ASSERT_TRUE(Eventually([&] { return store->Offers("a") == 1; }));
+  // It is named once d has been told again, and not before: d writes it when
+  // its copy goes, although the drop has not been reported yet.
+  ASSERT_EQ(Victims(p, 1), (std::vector<std::string>{"a"}));
+  store->Erase("a");
+  EvictAll(d);
+  EXPECT_TRUE(store->Has("a"));
+  EXPECT_EQ(Stats(d).lost_slots, 0u);
+}
+
 TEST_F(L1MasterTest, ABlockWhoseStoreCopyIsBeingDroppedIsEvictedAfterTheOthers) {
   // Named to the store, and the drop not yet reported: the index has the
   // block still, and would answer the write at its eviction "already there".
@@ -1514,6 +1546,29 @@ TEST_F(L1MasterTest, AKeyIsNotLeftToAServerThatHasNotYetForgottenWhatItBelievedS
   (void)quiet;
 }
 
+TEST_F(L1MasterTest, AWriteOnItsWayWhenANewSessionStartsDoesNotCountAsStored) {
+  // Without a session p writes what it holds; the store has the block, and p
+  // has not heard so yet when another node's store drops it. The master does
+  // not know that p holds it, so nobody tells p.
+  Server& p = Bring("p");
+  p.pools->MasterLost();
+  store->hold_answers = true;
+  Cache(p, {"a"});
+  for (int i = 0; i < 1000 && !store->Has("a"); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(store->Has("a"));
+  store->Erase("a");
+  directory->StoreDropped({standalone::L1StoreKey(Space(p), "a")});
+  // The new session begins with nothing counted as stored; the answer to the
+  // write comes after that, and is from before the drop.
+  PumpAll();
+  store->hold_answers = false;
+  EXPECT_TRUE(Eventually([&] { return store->Has("a"); }));
+  EvictAll(p);
+  EXPECT_EQ(Stats(p).lost_slots, 0u);
+}
+
 TEST_F(L1MasterTest, AKeyThatMovesWhileANewSessionSaysWhatThePoolsHoldIsNotMissed) {
   ServerOptions quiet;
   quiet.ahead = 0;
@@ -1644,14 +1699,19 @@ class L1MasterRandomTest : public L1MasterTest, public ::testing::WithParamInter
     for (const std::string& line : log) out += "\n    " + line;
     return out;
   }
+  // L1M_RANDOM_FROM=<n>: other seeds than the forty of every run, from n + 1 on.
+  static uint32_t From() {
+    const char* const from = std::getenv("L1M_RANDOM_FROM");
+    return from == nullptr ? 0 : static_cast<uint32_t>(std::strtoul(from, nullptr, 10));
+  }
+  const uint32_t seed = GetParam() + From();
+  std::mt19937 coin{seed + 1000};
   std::vector<std::string> log;
-  std::mt19937 coin{GetParam() + 1000};
   size_t reservations = 0;
   size_t pending = 0;
 };
 
 TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt) {
-  const uint32_t seed = GetParam();
   std::mt19937 random(seed);
   const auto pick = [&](uint32_t n) { return static_cast<uint32_t>(random() % n); };
   const bool with_master = seed % 5 != 0;

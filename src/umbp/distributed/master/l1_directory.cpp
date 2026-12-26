@@ -791,6 +791,7 @@ L1Directory::Verdict L1Directory::NameDuplicate(const Duplicate& duplicate, bool
   const auto entry = shard.entries.find(entry_key);
   if (entry == shard.entries.end() || entry->second.dropped) return Verdict::kNo;
   Holders& holders = entry->second;
+  if (stored && !holders.named) return Verdict::kUntold;
   bool kept = false;
   for (size_t i = 0; stored && i < holders.size(); ++i) {
     // One that has not heard may let its copy go in the belief that the block
@@ -867,7 +868,15 @@ std::vector<L1Directory::Run> L1Directory::Duplicates(const std::string& node_id
   std::vector<Duplicate> told;
   {
     std::lock_guard<std::mutex> lock(session->mutex);
-    told.swap(session->told);
+    for (Duplicate& duplicate : session->told) {
+      if (now - duplicate.at < options_.duplicate_told) {
+        told.push_back(std::move(duplicate));
+        continue;
+      }
+      duplicate.again = true;  // the store has not asked for long: told once more first
+      session->duplicates.push_back(std::move(duplicate));
+    }
+    session->told.clear();
     while (!session->recent.empty() &&
            now - session->recent.front().at >= options_.duplicate_after) {
       session->duplicates.push_back(std::move(session->recent.front()));
@@ -892,6 +901,7 @@ std::vector<L1Directory::Run> L1Directory::Duplicates(const std::string& node_id
     }
     for (Duplicate& duplicate : batch) {
       if (!StoredOn(node_id, duplicate) || !TellDuplicate(duplicate, &waiting)) continue;
+      duplicate.at = now;
       told.push_back(std::move(duplicate));
     }
     if (Clock::now() >= look_until) break;  // the store waits: the rest is for the next call
@@ -915,6 +925,12 @@ std::vector<L1Directory::Run> L1Directory::Duplicates(const std::string& node_id
   for (Duplicate& duplicate : told) {
     const Verdict verdict = NameDuplicate(duplicate, StoredOn(node_id, duplicate));
     if (verdict == Verdict::kNo) continue;
+    if (verdict == Verdict::kUntold) {
+      if (!TellDuplicate(duplicate, &waiting)) continue;
+      duplicate.at = now;
+      later.push_back(std::move(duplicate));
+      continue;
+    }
     if (verdict == Verdict::kNotYet) {
       // For the next call: a server hears, or its session ends.
       later.push_back(std::move(duplicate));

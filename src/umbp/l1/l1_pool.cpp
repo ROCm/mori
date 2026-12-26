@@ -2639,9 +2639,11 @@ void PoolManager::ApplyMasterReply(const MasterEvents& sent, const MasterReply& 
       if (sent.complete && master_forget_pending_) {
         master_forget_pending_ = false;
         // The marks alone: what this node's own store is dropping right now
-        // is still its to report. Write-through: what was written at its
-        // publish is offered again as after a Clear, since nothing else
-        // would before its eviction.
+        // is still its to report. Nor does a write or a load in flight set one
+        // now, whose answer may be from before the drop. Write-through: what
+        // was written at its publish is offered again as after a Clear, since
+        // nothing else would before its eviction.
+        NoteStoreDropLocked("", nullptr);
         const bool again = WriteAtPublishLocked();
         for (auto& group : groups_) {
           for (auto& entry : group.second.content) {

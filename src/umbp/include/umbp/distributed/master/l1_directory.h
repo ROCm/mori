@@ -91,6 +91,11 @@ class L1Directory {
     // to name to have heard of it, and how long it looks for more to name.
     std::chrono::milliseconds duplicate_wait{100};
     std::chrono::milliseconds duplicate_look{50};
+    // How long what the holders were told of a drop to come stands. They wait
+    // for that drop before they offer the block to a store again, 10 s at most
+    // (`PoolManager`): one that has stopped waiting may count it as stored once
+    // more. Past this they are told again before the block is named.
+    std::chrono::milliseconds duplicate_told{5000};
     // How long after `Duplicates` has gone through every entry, for want of
     // notes, it does so again.
     std::chrono::milliseconds duplicate_scan{30000};
@@ -247,8 +252,10 @@ class L1Directory {
     // a copy that is there again was written by a server that does not ask,
     // and would be at once if it were dropped again (`Duplicates`).
     bool dropped = false;
-    // About to be named to a store, or named, since then: not through a
-    // second note of the key, only when the store turns out to have kept it.
+    // Its holders have been told that a store is about to drop it, and nobody
+    // has taken or used it since: whoever does has not been told, and may
+    // count it as stored. It is not told of again through a second note of the
+    // key, only when the store turns out to have kept it.
     bool named = false;
 
    private:
@@ -271,7 +278,7 @@ class L1Directory {
   struct Duplicate {
     uint32_t space = 0;
     std::string key;
-    Clock::time_point at;  // when it was noted
+    Clock::time_point at;  // when it was noted; once its holders were told, when that was
     bool again = false;    // named before: looked at once more, for a store that kept it
   };
   struct Session {
@@ -374,8 +381,9 @@ class L1Directory {
   // come, and `waiting` has the number of the notice for each.
   bool TellDuplicate(const Duplicate& duplicate, std::unordered_map<uint16_t, uint32_t>* waiting);
   // Whether it is one still (`stored`: the node's store has it) and every
-  // server that holds it has heard.
-  enum class Verdict : uint8_t { kNo, kNotYet, kYes };
+  // server that holds it has been told (kUntold: one has it anew) and has
+  // heard.
+  enum class Verdict : uint8_t { kNo, kUntold, kNotYet, kYes };
   Verdict NameDuplicate(const Duplicate& duplicate, bool stored);
 
   const Options options_;

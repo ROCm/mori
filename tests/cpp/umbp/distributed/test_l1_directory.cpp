@@ -409,6 +409,61 @@ TEST_F(L1DirectoryTest, ABlockTheStoreKeptIsNamedAgainAndOneWrittenAgainIsNot) {
   EXPECT_EQ(NamedOnceHeard("a", {&b}), Keys{"again"});
 }
 
+TEST_F(L1DirectoryTest, ABlockTakenSinceItsHoldersWereToldIsToldOfAgainBeforeItIsNamed) {
+  // Whoever takes it has not been told of the drop to come, and may count the
+  // block as stored: another server, or one of the holders in a new session,
+  // which may not have heard the end of the last.
+  Server a(&directory, "a"), b(&directory, "b"), c(&directory, "c");
+  Store("a", {"k", "j"});
+  b.Hold({"k", "j"});
+  ms += 1000;
+  EXPECT_EQ(Named("a"), Keys{});
+  b.Call();
+  b.Call();
+  c.Hold({"k"});
+  EXPECT_EQ(Named("a"), Keys{"j"});
+  EXPECT_EQ(Of(c.Call(), Kind::kStoreDropping), Keys{"k"});
+  EXPECT_EQ(Of(b.Call(), Kind::kStoreDropping), Keys{"k"});
+  c.Call();
+  b.Call();
+  EXPECT_EQ(Named("a"), Keys{"k"});
+
+  Store("a", {"m"});
+  b.Hold({"m"});
+  ms += 1000;
+  EXPECT_EQ(Named("a"), Keys{});
+  // The notice goes with the session it was meant for.
+  b.NewSession();
+  b.Hold({"m"});
+  b.Call();
+  EXPECT_EQ(Named("a"), Keys{});
+  EXPECT_EQ(Of(b.Call(), Kind::kStoreDropping), Keys{"m"});
+  b.Call();
+  EXPECT_EQ(Named("a"), Keys{"m"});
+}
+
+TEST_F(L1DirectoryTest, WhatWasToldOfLongAgoIsToldOfAgainBeforeItIsNamed) {
+  // A server waits for a drop it was told of for so long and no longer, and
+  // may count the block as stored again after that.
+  Server a(&directory, "a"), b(&directory, "b");
+  Store("a", {"k"});
+  b.Hold({"k"});
+  ms += 1000;
+  EXPECT_EQ(Named("a"), Keys{});
+  EXPECT_EQ(Of(b.Call(), Kind::kStoreDropping), Keys{"k"});
+  b.Call();
+  // The store finds room without it for a while.
+  for (int i = 0; i < 6; ++i) {
+    ms += 1000;
+    a.Call();
+    b.Call();
+  }
+  EXPECT_EQ(Named("a"), Keys{});
+  EXPECT_EQ(Of(b.Call(), Kind::kStoreDropping), Keys{"k"});
+  b.Call();
+  EXPECT_EQ(Named("a"), Keys{"k"});
+}
+
 TEST_F(L1DirectoryTest, ABlockToldOfButNotNamedIsNamedOnceItIsADuplicateAgain) {
   Server a(&directory, "a"), b(&directory, "b");
   Store("a", {"k"});

@@ -427,6 +427,10 @@ soon, and was written for that.
   called again after that. By then none counts it as stored, so none lets its
   copy go unwritten. The call waits for them, 100 ms at most (they call
   within 5 to 50 ms); what is not heard by then is named by the next call.
+  What was told more than 5 s ago is told again first: a server waits 10 s for
+  a drop it was told of, then offers the block again and counts it as stored.
+  So is what a server has taken or used since, or holds in a new session: that
+  one has not been told.
   Until the drop has been reported and `STORE_DROPPED` follows, the block is
   not offered either: the index still has it, and would answer a write
   "already there" without a copy.
@@ -562,7 +566,8 @@ blocks of its node's store the master has named, every 8,192.
   not waited for; not a block whose holders have all asked about it, left it,
   gone or do not take keys; one written while another server uses it; one used
   again; one the store kept, again; one written again after its drop, not;
-  one told of and not named, once it is a duplicate again; one that was there
+  one told of and not named, once it is a duplicate again; one told of long
+  ago, or taken since, after its holders were told again; one that was there
   before the node's server had a session, found a slice of the entries per
   call; the end of a session against a plain account of who holds what.
 - `test_l1_master`: several pool managers, one store and a directory in one
@@ -582,7 +587,8 @@ blocks of its node's store the master has named, every 8,192.
   slot; a copy loaded from the store, not
   named once it has cooled; without the master's answer, what this server's
   pools hold; a new
-  session; drops before and during it; a drop on another node; slots an engine
+  session; drops before and during it, and a write on its way when it starts; a
+  drop on another node; slots an engine
   reserves ahead of a forward (#1258), and the save of one it gives up; locate,
   a miss, a stale answer and a peer without a session.
 - `test_l1_master_rpc`: over gRPC against a `MasterServer`: the same rule,
@@ -598,13 +604,15 @@ blocks of its node's store the master has named, every 8,192.
   nodes that hold none of them, and as it is named them; the clock moves; the narrow orders are
   forced on purpose. After every step, a block that a pool held or the store
   was given is in a pool or in the store, unless the store dropped it while
-  no pool had it. Every fifth seed runs without the master.
+  no pool had it. Every fifth seed runs without the master. Other seeds than
+  these forty: `L1M_RANDOM_FROM=<n>` (50,000 runs over 10,000 seeds while
+  writing this).
 - Threads (in `test_l1_directory`): servers that take, use, ask about and
   drop keys, nodes that report what their stores gain and stores that ask
   what to drop and drop it, all at once; the directory ends with what the
   servers hold.
-- Checked while writing this: each of 126 small changes that break one of
-  the above (43 in the pool manager, 60 in the directory, 9 in the client, 6
+- Checked while writing this: each of 130 small changes that break one of
+  the above (44 in the pool manager, 63 in the directory, 9 in the client, 6
   in the index, 8 in the wiring) makes at least one of these tests fail.
 
 ## 10. Known limits

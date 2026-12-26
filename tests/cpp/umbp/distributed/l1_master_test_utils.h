@@ -97,13 +97,16 @@ class SharedStore final : public BackingStore {
   void RemoveMemory(void*) override {}
   std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
     while (hold_writes) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    std::lock_guard<std::mutex> lock(mutex_);
     std::vector<bool> out;
-    for (const auto& block : blocks) {
-      ++offers_[block.key];
-      out.push_back(!refuse);
-      if (!refuse) keys_.insert(block.key);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (const auto& block : blocks) {
+        ++offers_[block.key];
+        out.push_back(!refuse);
+        if (!refuse) keys_.insert(block.key);
+      }
     }
+    while (hold_answers) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return out;
   }
   std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
@@ -158,7 +161,8 @@ class SharedStore final : public BackingStore {
     return offers_[key];
   }
   std::atomic<bool> refuse{false};
-  std::atomic<bool> hold_writes{false};  // a write stays in the store until this is cleared
+  std::atomic<bool> hold_writes{false};   // a write waits in the store until this is cleared
+  std::atomic<bool> hold_answers{false};  // and so does what the store says of one it has done
 
  private:
   std::mutex mutex_;
