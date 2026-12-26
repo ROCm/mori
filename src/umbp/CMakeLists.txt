@@ -90,6 +90,7 @@ set(UMBP_CORE_SRCS
     storage/io/storage_io_driver.cpp
     storage/io/posix_storage_io_driver.cpp
     storage/io/io_uring_storage_io_driver.cpp
+    storage/io/vectored_io.cpp
     local/tiers/segment/segment_format.cpp
     local/tiers/segment/segment_index.cpp
     local/tiers/segment/segment_scanner.cpp
