@@ -134,7 +134,7 @@ SdmaCopy::~SdmaCopy() = default;
 std::unique_ptr<SdmaCopy> SdmaCopy::Submit(int device, const std::vector<CopySegment>& segments,
                                            std::string* error, Stalled stalled) {
   if (!SdmaCopyUsable()) {
-    *error = "the SDMA copy path is latched off";
+    *error = "the SDMA copy path is off";
     return nullptr;
   }
   const HsaAgents& agents = GetHsaAgents();
@@ -171,7 +171,7 @@ std::unique_ptr<SdmaCopy> SdmaCopy::Submit(int device, const std::vector<CopySeg
     copy.dst_list = op.dst.data();
     copy.dst_agent_list = impl->dst_agents.data();
     copy.size_list = op.size.data();
-    const hsa_status_t status = hsa_amd_memory_async_batch_copy(&copy, 1, 0, nullptr);
+    const hsa_status_t status = RocrBatchCopy(&copy);
     if (status != HSA_STATUS_SUCCESS) {
       HsaSignals().Release(signal);
       impl->error = "hsa_amd_memory_async_batch_copy status " + std::to_string(status);
@@ -206,7 +206,7 @@ SdmaCopy::State SdmaCopy::Wait() {
 
 const std::string& SdmaCopy::error() const { return impl_->error; }
 
-bool SdmaCopyUsable() { return !Latched().load(std::memory_order_relaxed); }
+bool SdmaCopyUsable() { return RocrHasBatchCopy() && !Latched().load(std::memory_order_relaxed); }
 
 #endif  // HSA_AMD_MEMORY_COPY_OP_VERSION
 

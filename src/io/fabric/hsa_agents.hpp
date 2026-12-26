@@ -22,6 +22,7 @@
 #pragma once
 
 #include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
 
 #include <cstdint>
 #include <mutex>
@@ -34,6 +35,16 @@ namespace mori::io::fabric {
 // SDMA fabric copy (sdma_copy.cpp) and UMBP's batch copy inside a node
 // (src/umbp/local/tiers/hsa_batch_copy.cpp). How a copy is cut into ops,
 // submitted, waited for and given up on stays with each of them.
+
+// Whether both the headers of this build and the running ROCr have the batch
+// copy (ROCm 7.2's does not). Makes no HIP or HSA call.
+bool RocrHasBatchCopy();
+
+#ifdef HSA_AMD_MEMORY_COPY_OP_VERSION
+// hsa_amd_memory_async_batch_copy for one op. Only where RocrHasBatchCopy(), and
+// only through here: a direct call makes the library need the symbol to load.
+hsa_status_t RocrBatchCopy(hsa_amd_memory_copy_op_t* op);
+#endif
 
 // HIP device ordinal -> HSA agent, and the host's agent.
 struct HsaAgents {

@@ -40,6 +40,7 @@
 
 #include "mori/utils/mori_log.hpp"
 #include "src/io/fabric/copy_plan.hpp"
+#include "src/io/fabric/hsa_agents.hpp"
 #include "umbp/common/env_time.h"
 #include "umbp/common/fd_limit.h"
 #include "umbp/common/hsa_batch_copy.h"
@@ -322,9 +323,10 @@ int main(int argc, char** argv) {
   // The fabric copies on the SDMA engines (MORI_IO_FABRIC_COPY_SDMA,
   // UMBP_L1_FABRIC_COPY_SDMA) run in the process's mode as well: on gfx1250 they reach
   // about 40 % of the copy kernel's rate outside the fan-out mode.
-  if (mori::umbp::HsaBatchCopyRequested() ||
-      mori::io::fabric::EnvAsks("MORI_IO_FABRIC_COPY_SDMA") ||
-      mori::io::fabric::EnvAsks("UMBP_L1_FABRIC_COPY_SDMA")) {
+  if (mori::io::fabric::RocrHasBatchCopy() &&
+      (mori::umbp::HsaBatchCopyRequested() ||
+       mori::io::fabric::EnvAsks("MORI_IO_FABRIC_COPY_SDMA") ||
+       mori::io::fabric::EnvAsks("UMBP_L1_FABRIC_COPY_SDMA"))) {
     ::setenv("HSA_SDMA_LINEAR_B2B", mori::umbp::HsaSdmaLinearB2bValue(), /*overwrite=*/0);
   }
 
