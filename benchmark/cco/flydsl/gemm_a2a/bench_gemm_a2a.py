@@ -365,12 +365,45 @@ def _validate_recv(recv, a, b, sa, sb, args, rank, world_size) -> tuple[float, b
     return worst, worst < args.tolerance
 
 
+def _waves_plan(args, block_m: int, n_tile: int, world_size: int, num_cus: int):
+    """--chunk-rule waves' plan for the rotated tile order: one chunk per wave of
+    the GEMM, in the window's row tiles of ``block_m`` rows; ``n_tile`` is the
+    GEMM's N tile."""
+    m_tiles = -(-args.m // block_m)
+    nbp = -(-(args.n // world_size) // args.block_n)
+    n_blocks = world_size * nbp if n_tile == args.block_n else args.n // n_tile
+    return waves_chunk_plan(m_tiles, n_blocks, num_cus)
+
+
+def _chunking_holds(args, tile: dict, table: dict):
+    """Whether the Triton config ``tile`` (gfx950's) runs the chunking the fused
+    run asks for, as the table's config ``table`` does, whatever --mode runs;
+    row tiles are the window's (whole tiles, whole 128-row granules).
+    --chunk-plan has to sum to its row tiles, and --chunks to come to the same
+    count on both (counter_chunks rounds it down to a divisor of the row
+    tiles). --chunk-rule waves holds on either: its plan is one chunk per wave
+    of the tile that runs."""
+    block_m = math.lcm(tile["BLOCK_SIZE_M"], 128)
+    table_block_m = math.lcm(table["BLOCK_SIZE_M"], 128)
+    m_tiles = -(-args.m // block_m)
+    if args.chunk_plan:
+        return sum(int(t) for t in args.chunk_plan.split(",")) == m_tiles
+    if args.chunk_rule == "waves":
+        return True
+    table_tiles = -(-args.m // table_block_m)
+    return counter_chunks(m_tiles, args.chunks) == counter_chunks(
+        table_tiles, args.chunks
+    )
+
+
 def _plan_case(args, world_size: int, rank: int, local_rank: int):
     """Everything one case needs before any window exists."""
     # All three want the [dst][M][shard_n] slab; only two of them push it
     # with the copy engine.
     num_cus = torch.cuda.get_device_properties(local_rank).multi_processor_count
     use_triton = args.gemm_impl == "triton"
+    if args.chunks < 1:
+        raise SystemExit(f"--chunks must be 1 or more, got {args.chunks}")
     bf16 = args.quant == "bf16"
     # The publication's defaults are GemmA2AOp's, write-through and no fence,
     # except that the copy staging store cannot be write-through, and cached
@@ -391,14 +424,42 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     triton_cfg = None
     n_tile = args.block_n
     if use_triton:
-        # The Triton GEMM (kernels_triton.py) runs its tuned tile for the shape:
-        # the window's row tile is its BLOCK_SIZE_M, which the chunk plan counts in;
-        # its BLOCK_SIZE_N only has to divide shard_n. No host-built order.
+        # The Triton GEMM (kernels_triton.py) runs its tuned tile for the shape (on
+        # gfx950, mori's ptpc tile where it fits): the window's row tile is its
+        # BLOCK_SIZE_M, which the chunk plan counts in; its BLOCK_SIZE_N only has
+        # to divide shard_n. No host-built order.
         from mori.ops.gemm_a2a.kernels_triton import gemm_a2a_config
 
         if args.schedule == "boundary":
             raise SystemExit("--schedule boundary is the FlyDSL kernel's")
-        triton_cfg = gemm_a2a_config(args.quant, args.m, args.n, args.k)
+        triton_cfg = gemm_a2a_config(
+            args.quant,
+            args.m,
+            args.n,
+            args.k,
+            world_size=world_size,
+            n_stripe=args.n_stripe if args.triton_order == "hook" else 1,
+        )
+        # gfx950's tile is 256 rows, so the window's row tiles are half as many
+        # as at the table's 128: it is taken where the fused run's chunking
+        # holds on it (--chunk-rule waves always does: its chunks follow the
+        # tile's waves), and then in every mode, so split and fused time one
+        # GEMM.
+        if triton_cfg.get("config_source") == "gfx950":
+            table = gemm_a2a_config(args.quant, args.m, args.n, args.k)
+            if not _chunking_holds(args, triton_cfg, table):
+                triton_cfg = table
+                if rank == 0:
+                    if args.chunk_plan:
+                        asked = "--chunk-plan"
+                    else:
+                        asked = f"--chunks {args.chunks}"
+                    print(
+                        f"note: the Triton GEMM keeps the table's tile: {asked} "
+                        f"would cut the fused run's chunks at other rows on the "
+                        f"gfx950 tile",
+                        flush=True,
+                    )
         # The window's row tile: whole Triton tiles and whole 128-row granules;
         # the chunk plan counts in it and the GEMM scales it to its own tile.
         args.block_m = math.lcm(triton_cfg["BLOCK_SIZE_M"], 128)
@@ -465,8 +526,7 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
                 num_cus,
             )
         else:
-            n_blocks = world_size * nbp if n_tile == args.block_n else args.n // n_tile
-            plan = waves_chunk_plan(m_tiles, n_blocks, num_cus)
+            plan = _waves_plan(args, args.block_m, n_tile, world_size, num_cus)
         chunks = len(plan)
     cfg = a2a_config(
         world_size=world_size,

@@ -41,8 +41,8 @@ kernel's own tile order instead (its XCD remap and grouped walk) and drops only
 hook 3: the attach for a GEMM that will not give up its order.
 
 ``FUSE=False`` compiles the kernel as shipped: the split and GEMM-only control.
-The launch configuration is the kernel's tuned one, by M bucket
-(``ag_gemm_config``). The window, the epoch, the flags and the closing barrier
+The launch configuration is the kernel's tuned one, by M bucket, or on gfx950
+mori's ptpc tile where it fits (``ag_gemm_config``). The window, the epoch, the flags and the closing barrier
 are ``kernels.py``'s (``AgGemmConfig``, ``build_phases``), and so is the launch
 signature, except that ``B_T`` is the plain ``[N, K]`` weight -- the kernel reads
 it as stored, not through ``preshuffle_b``.
@@ -303,12 +303,18 @@ def _gemm_a8w8_kernel(
         tl.store(c_ptrs, c, mask=c_mask)
 
 
-def ag_gemm_config(M: int, N: int, K: int) -> dict:
+def ag_gemm_config(M: int, N: int, K: int, *, chunk_rows: int | None = None) -> dict:
     """The kernel's tuned launch configuration for an fp8 ``[M, K] x [N, K]^T``
     per-token / per-channel GEMM, looked up as its own entry point (aiter's
     ``gemm_a8w8``) does; without the installed tables, 99211b6f4's values for M
-    above 512. ``fp8_config``'s for ptpc."""
-    return fp8_config("ptpc", M, N, K)
+    above 512. ``fp8_config``'s for ptpc. Given ``chunk_rows``, on gfx950 it is
+    mori's ptpc tile where a band's ``chunk_rows`` are whole row tiles of it and
+    K whole K steps."""
+
+    def fits(bm, bn, bk):
+        return chunk_rows is not None and chunk_rows % bm == 0 and K % bk == 0
+
+    return fp8_config("ptpc", M, N, K, fits=fits)
 
 
 def compile_triton_ag_gemm(
@@ -341,7 +347,11 @@ def compile_triton_ag_gemm(
     if order not in ("hook", "own"):
         raise ValueError(f"order={order!r} is not 'hook' or 'own'")
     ws, K, M = cfg.world_size, cfg.k, cfg.m
-    config = dict(config) if config is not None else ag_gemm_config(M, N, K)
+    if config is None:
+        # validate() makes m_local whole 256-row tiles per chunk, so a band is
+        # whole tiles of gfx950's 256-row tile at every chunk count
+        config = ag_gemm_config(M, N, K, chunk_rows=cfg.chunk_rows)
+    config = dict(config)
     kernel_config = {k: v for k, v in config.items() if k != "config_source"}
     BM, BN = config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"]
     if config.get("NUM_KSPLIT", 1) != 1:

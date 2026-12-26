@@ -123,6 +123,21 @@ from mori.tensor_utils import from_gpu_ptr
 from mori.cco.device.flydsl.launch import PinnedLaunch
 
 VMM_SLACK = 512 * 1024 * 1024
+#: Pushes per destination when --chunks is not given (why 8: in run(), above
+#: where the count is computed).
+DEFAULT_CHUNKS = 8
+
+
+def _fused_chunks(requested: int, m: int, block_m: int, world_size: int) -> int:
+    """The chunk count a fused run takes: ``requested``, halved until it divides
+    a peer's row tiles of ``block_m`` rows, which at small M can be fewer than 8."""
+    m_tiles_per_peer = max(1, (m + block_m - 1) // block_m // world_size)
+    chunks = requested
+    while chunks > 1 and m_tiles_per_peer % chunks:
+        chunks //= 2
+    return chunks
+
+
 MODES = (
     "gemm-only",
     "split-sdma",
@@ -376,12 +391,54 @@ def run(args) -> int:
         )
     triton_cfg = None
     if use_triton:
-        # The Triton GEMM runs its tuned tile for the shape; the chunk count below
-        # is in units of its BLOCK_SIZE_M, so take that before computing it.
+        # The Triton GEMM runs its tuned tile for the shape (on gfx950, mori's ptpc
+        # tile where it fits); the chunk count below is in units of its
+        # BLOCK_SIZE_M, so take that before computing it.
         if triton_fp8:
-            from mori.ops.gemm_ar.kernels_triton_fp8 import fp8_config
+            from mori.ops.gemm_ar.kernels_triton_fp8 import (
+                fp8_config,
+                gemm_ar_fp8_config,
+            )
 
-            triton_cfg = fp8_config(args.quant, args.m, args.n, args.k)
+            # gfx950's tile has 256-row bands, half as many as the table's
+            # 128-row ones. It is taken only where it runs the chunks the
+            # table's tile runs, in every mode, so split and fused run one tile:
+            # fewer would be another experiment, and could leave --pipe-groups
+            # not dividing them. --chunk-bands counts the table's bands.
+            table = fp8_config(args.quant, args.m, args.n, args.k)
+            triton_cfg = table
+            if not args.chunk_bands:
+                runs = _fused_chunks(
+                    args.chunks or DEFAULT_CHUNKS,
+                    args.m,
+                    table["BLOCK_SIZE_M"],
+                    world_size,
+                )
+                triton_cfg = gemm_ar_fp8_config(
+                    args.quant,
+                    args.m,
+                    args.n,
+                    args.k,
+                    world_size=world_size,
+                    counter_chunks=runs,
+                )
+            if (
+                rank == 0
+                and triton_cfg.get("config_source") != "gfx950"
+                and gemm_ar_fp8_config(
+                    args.quant, args.m, args.n, args.k, world_size=world_size
+                ).get("config_source")
+                == "gfx950"
+            ):
+                why = (
+                    "--chunk-bands counts the table's bands"
+                    if args.chunk_bands
+                    else f"the fused run's {runs} chunks run on it, fewer on the "
+                    "gfx950 tile"
+                )
+                print(
+                    f"note: the Triton GEMM keeps the table's tile: {why}", flush=True
+                )
         else:
             from mori.ops.gemm_ar.kernels_triton_bf16 import bf16_config
 
@@ -423,7 +480,6 @@ def run(args) -> int:
     # settled and never reproduced in 100+ runs after; the submit lock is a
     # plain test-and-set spin, so treat a hang as possible and use `timeout`
     # when sweeping.
-    DEFAULT_CHUNKS = 8
     chunks = args.chunks if args.chunks else DEFAULT_CHUNKS
     if args.chunk_bands:
         bands = (args.m // world_size + args.block_m - 1) // args.block_m
@@ -431,11 +487,7 @@ def run(args) -> int:
     elif fused:
         # Fall back rather than fail: chunks has to divide the M-tiles per
         # destination, which at small M can be fewer than 8.
-        m_tiles_per_peer = max(
-            1, (args.m + args.block_m - 1) // args.block_m // world_size
-        )
-        while chunks > 1 and m_tiles_per_peer % chunks:
-            chunks //= 2
+        chunks = _fused_chunks(chunks, args.m, args.block_m, world_size)
     # 0 is the op's: the default, or with --pipe-groups enough for the pipe's
     # counters, which outgrow it above 4 ranks (12 at 8).
     gather_bands = args.gather_bands or gather_bands_for(args.pipe_groups, world_size)

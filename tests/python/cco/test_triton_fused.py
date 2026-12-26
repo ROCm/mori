@@ -25,8 +25,9 @@ they launch on.
 
 CI's image has no aiter, so every launch configuration there is a pinned copy of
 aiter 99211b6f4's: ``bf16_config``'s, and ``fp8_config``'s for the four fp8
-quantisations (``ag_gemm_config`` is its ptpc). The first cases hide aiter and
-check what the fallback gives, on the CPU.
+quantisations (``ag_gemm_config`` is its ptpc), except mori's gfx950 ptpc tile
+where an op's layout takes it. The first cases hide aiter and check what the
+fallback gives, and where the gfx950 tile is taken, on the CPU.
 
 The GPU cases drive each op's benchmark, every run of an op from one torchrun
 launch (``bench_runs.py``), at shapes where aiter's tables give the pinned tile
@@ -44,7 +45,8 @@ tile order and the transport must not change a bit:
   with the same held calls, has to fail.
 
 A pull request runs ptpc, the one format of every op; ``ci_full`` adds the
-producers' BF16, blockscale and mxfp8.
+producers' BF16, blockscale and mxfp8. On gfx950 every op runs once more at a
+shape that takes the gfx950 ptpc tile, with the same checks.
 
 The launchers take the FlyDSL launchers' ``stream`` but Triton launches on
 torch's current stream, so they refuse any other.
@@ -53,6 +55,7 @@ torch's current stream, so they refuse any other.
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -111,6 +114,161 @@ def test_ag_gemm_config_is_fp8_configs_ptpc(monkeypatch):
     _hide_aiter(monkeypatch)
     with pytest.warns(UserWarning):
         assert ag_gemm_config(4096, 6400, 7168) == fp8_config("ptpc", 4096, 6400, 7168)
+
+
+#: Each op's gfx950 ptpc config, at a shape in the tile's range that its layout
+#: takes: gemm_ar 4096 x 7168 x 2048 on 8 ranks (512 rows a peer), gemm_a2a
+#: 8192 x 18432 x 8192 (2304-wide shards), a2a_gemm 8192 x 8192 x 8192 (1024-wide
+#: K shards, 256-row window tiles), ag_gemm 16384 x 6400 x 7168 (512-row bands).
+GFX950_CONFIGS = {
+    "gemm_ar": lambda: _fp8().gemm_ar_fp8_config(
+        "ptpc", 4096, 7168, 2048, world_size=8
+    ),
+    "gemm_a2a": lambda: _gemm_a2a().gemm_a2a_config(
+        "ptpc", 8192, 18432, 8192, world_size=8
+    ),
+    "a2a_gemm": lambda: _a2a_gemm().a2a_gemm_config(
+        8192, 8192, 8192, k_shard=1024, block_m=256
+    ),
+    "ag_gemm": lambda: _ag_gemm().ag_gemm_config(16384, 6400, 7168, chunk_rows=512),
+}
+
+#: And where each keeps the table's: not ptpc, K under 1024, tiles that fill
+#: under 80 % of their waves on 256 CUs, the tile not whole in the layout, no
+#: layout given.
+TABLE_CONFIGS = {
+    "blockscale": lambda: _fp8().gemm_ar_fp8_config(
+        "blockscale", 4096, 7168, 2048, world_size=8
+    ),
+    "short-k": lambda: _fp8().gemm_ar_fp8_config("ptpc", 4096, 7168, 512, world_size=8),
+    "few-tiles": lambda: _fp8().gemm_ar_fp8_config(
+        "ptpc", 2048, 4096, 2048, world_size=8
+    ),
+    "last-wave": lambda: _fp8().gemm_ar_fp8_config(
+        "ptpc", 2048, 10240, 2048, world_size=8
+    ),
+    "peer-rows": lambda: _fp8().gemm_ar_fp8_config(
+        "ptpc", 9216, 7168, 2048, world_size=8
+    ),
+    "chunks": lambda: _fp8().gemm_ar_fp8_config(
+        "ptpc", 4096, 7168, 2048, world_size=8, counter_chunks=4
+    ),
+    "shard": lambda: _gemm_a2a().gemm_a2a_config(
+        "ptpc", 8192, 9216, 8192, world_size=8
+    ),
+    "n-stripe": lambda: _gemm_a2a().gemm_a2a_config(
+        "ptpc", 8192, 18432, 8192, world_size=8, n_stripe=2
+    ),
+    "k-shard": lambda: _a2a_gemm().a2a_gemm_config(
+        8192, 8192, 8192, k_shard=1088, block_m=256
+    ),
+    "row-tile": lambda: _a2a_gemm().a2a_gemm_config(
+        8192, 8192, 8192, k_shard=1024, block_m=128
+    ),
+    "rows": lambda: _a2a_gemm().a2a_gemm_config(8320, 8192, 8192, k_shard=1024),
+    "a2a-no-layout": lambda: _gemm_a2a().gemm_a2a_config("ptpc", 8192, 18432, 8192),
+    "a2ag-no-layout": lambda: _a2a_gemm().a2a_gemm_config(8192, 8192, 8192),
+    "ag-no-layout": lambda: _ag_gemm().ag_gemm_config(16384, 6400, 7168),
+    "fp8_config": lambda: _fp8().fp8_config("ptpc", 4096, 7168, 2048),
+}
+
+
+def _fp8():
+    from mori.ops.gemm_ar import kernels_triton_fp8
+
+    return kernels_triton_fp8
+
+
+def _gemm_a2a():
+    from mori.ops.gemm_a2a import kernels_triton
+
+    return kernels_triton
+
+
+def _a2a_gemm():
+    from mori.ops.a2a_gemm import kernels_triton
+
+    return kernels_triton
+
+
+def _ag_gemm():
+    from mori.ops.ag_gemm import kernels_triton
+
+    return kernels_triton
+
+
+def _on_gfx950(monkeypatch, yes=True):
+    """As on a 256-CU gfx950 with a Triton that takes llvm_fn_attrs (``yes``), or
+    not."""
+    monkeypatch.setattr(_fp8(), "_gfx950_cus", lambda: 256 if yes else 0)
+
+
+@pytest.mark.parametrize("op", list(GFX950_CONFIGS))
+def test_the_gfx950_ptpc_tile_where_the_layout_takes_it(op, monkeypatch):
+    pytest.importorskip("triton")
+    _hide_aiter(monkeypatch)
+    _on_gfx950(monkeypatch)
+    config = GFX950_CONFIGS[op]()
+    assert config["config_source"] == "gfx950", config
+    assert config == dict(
+        _fp8().GFX950_PTPC_CONFIG, SPLITK_BLOCK_SIZE=config["SPLITK_BLOCK_SIZE"],
+        config_source="gfx950",
+    )  # fmt: skip
+    assert config["llvm_fn_attrs"] == (
+        "amdgpu-agpr-alloc=0,amdgpu-sched-strategy=iterative-ilp"
+    ), config
+    _on_gfx950(monkeypatch, yes=False)
+    with pytest.warns(UserWarning, match="using the pinned copy"):
+        config = GFX950_CONFIGS[op]()
+    assert config["config_source"] == "pinned-99211b6f4", config
+
+
+@pytest.mark.parametrize("case", list(TABLE_CONFIGS))
+def test_the_table_config_elsewhere(case, monkeypatch):
+    pytest.importorskip("triton")
+    _hide_aiter(monkeypatch)
+    _on_gfx950(monkeypatch)
+    with pytest.warns(UserWarning, match="using the pinned copy"):
+        config = TABLE_CONFIGS[case]()
+    assert config["config_source"] == "pinned-99211b6f4", config
+    assert "llvm_fn_attrs" not in config, config
+
+
+def test_the_gfx950_query_raises_rather_than_falls_back(monkeypatch):
+    """A device query that fails raises: a rank that fell back to the table alone
+    would cut the rows into other bands than its peers. With no GPU, 0."""
+    pytest.importorskip("triton")
+    torch = pytest.importorskip("torch")
+    fp8 = _fp8()
+
+    def broken(device):
+        raise RuntimeError("device query failed")
+
+    monkeypatch.setattr(fp8, "_triton_takes_llvm_fn_attrs", lambda: True)
+    monkeypatch.setattr(fp8, "_gfx950_device_cus", broken)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    with pytest.raises(RuntimeError, match="device query failed"):
+        fp8._gfx950_cus()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert fp8._gfx950_cus() == 0
+
+
+def test_the_gfx950_rule_asks_the_device_before_the_layout(monkeypatch):
+    """Off gfx950 the caller's fits is not asked at all, and gemm_a2a refuses an
+    n_stripe below 1 up front: with 0, fits divided by zero on any GPU."""
+    pytest.importorskip("triton")
+    _on_gfx950(monkeypatch, yes=False)
+
+    def fits(bm, bn, bk):
+        raise AssertionError("fits asked off gfx950")
+
+    assert _fp8()._gfx950_ptpc_config(8192, 18432, 8192, fits) is None
+    for n_stripe in (0, -1):
+        with pytest.raises(ValueError, match="n_stripe must be 1 or more"):
+            _gemm_a2a().gemm_a2a_config(
+                "ptpc", 8192, 18432, 8192, world_size=8, n_stripe=n_stripe
+            )
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -529,6 +687,95 @@ def test_a2a_gemm_lands_gemm_onlys_bytes_and_needs_its_gate():
         _validated(r)
         assert r["outhash"] == want, r
     assert not no_gate["validated"], no_gate
+
+
+def _gfx950_probe():
+    """This machine's device arch, whether its Triton takes ``llvm_fn_attrs``, and
+    ``_gfx950_cus()``, asked of a child process: this one makes no GPU context
+    before its launches. A probe that fails or hangs fails the test."""
+    pytest.importorskip("triton")
+    probe = (
+        "import torch; from mori.ops.gemm_ar import kernels_triton_fp8 as k; "
+        "p = torch.cuda.get_device_properties(0) if torch.cuda.is_available() else None; "
+        "arch = getattr(p, 'gcnArchName', '-').split(':')[0]; "
+        "print('GFX950', arch, k._triton_takes_llvm_fn_attrs(), k._gfx950_cus())"
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("the gfx950 probe did not finish in 300 s")
+    found = [
+        ln.split() for ln in result.stdout.splitlines() if ln.startswith("GFX950 ")
+    ]
+    if result.returncode or not found:
+        pytest.fail(
+            f"the gfx950 probe failed (exit {result.returncode}):\n"
+            f"{result.stderr[-3000:]}"
+        )
+    _, arch, attrs, cus = found[-1]
+    return arch, attrs == "True", int(cus)
+
+
+#: Each op's runs at a shape that takes the gfx950 ptpc tile, and how many
+#: records they print: the producers split and fused, the consumers gemm-only,
+#: split and fused. gemm_ar asks for 2 chunks: a peer's 512 rows are 2 bands of
+#: the tile, which the bench's default 8 chunks would not fit.
+GFX950_RUNS = {
+    "gemm_ar": (
+        "gemm_ar/bench_gemm_ar.py",
+        "--quant ptpc -m 4096 -n 4096 -k 2048 --chunks 2",
+        ["--mode split-sdma", "--mode fused-sdma"],
+        2,
+    ),
+    "gemm_a2a": (
+        "gemm_a2a/bench_gemm_a2a.py",
+        "--quant ptpc -m 4096 -n 4096 -k 2048",
+        ["--mode split-sdma", "--mode fused-sdma --chunks 4"],
+        2,
+    ),
+    "ag_gemm": (
+        "ag_gemm/bench_ag_gemm.py",
+        "-m 512 -N 4096 -k 2048",
+        ["--mode gemm-only", "--mode split-sdma", "--mode fused-sdma --chunks 2"],
+        3,
+    ),
+    "a2a_gemm": (
+        "a2a_gemm/bench_a2a_gemm.py",
+        "-m 4096 -n 4096 -k 2048 --wait tile --min-seconds 0",
+        ["--modes gemm-only split-sdma fused-sdma --chunks 2"],
+        3,
+    ),
+}
+
+
+@pytest.mark.parametrize("op", list(GFX950_RUNS))
+def test_an_op_on_the_gfx950_tile_lands_the_same_bytes(op):
+    """At a shape in its range, every run of the op takes the gfx950 ptpc tile and
+    validates, and every output is the first run's: a producer's fused output
+    the split one's, a consumer's every output gemm-only's."""
+    arch, attrs, cus = _gfx950_probe()
+    if arch != "gfx950":
+        pytest.skip(f"needs gfx950, this device is {arch}")
+    if not attrs:
+        pytest.skip("needs a Triton whose HIP backend takes llvm_fn_attrs")
+    assert cus > 0, "gfx950 with llvm_fn_attrs, but _gfx950_cus() is 0"
+    bench, shape, runs, count = GFX950_RUNS[op]
+    records = _launch(
+        bench, [[*TRITON, *shape.split(), *r.split()] for r in runs], records=count
+    )
+    want = records[0]["outhash"]
+    assert sorted(want) == list(range(WORLD)), records[0]
+    for record in records:
+        _validated(record)
+        config = record.get("triton_config") or record.get("gemm_config")
+        assert config["config_source"] == "gfx950", record
+        assert record["outhash"] == want, record
 
 
 # Last, after the launches: this one makes streams in this process.
