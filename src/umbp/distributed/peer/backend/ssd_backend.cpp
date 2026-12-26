@@ -22,12 +22,14 @@
 #include "umbp/distributed/peer/backend/ssd_backend.h"
 
 #include <algorithm>
+#include <cassert>
 #include <limits>
 #include <msgpack.hpp>
 #include <stdexcept>
 #include <utility>
 
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/env_time.h"
 #include "umbp/distributed/master/master_metrics.h"
 
 namespace mori::umbp {
@@ -105,6 +107,10 @@ bool SsdBackend::Init(MemoryRegistrar* registrar) {
     if (v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF")
       extent_staging_ = false;
   }
+  // Stage an extent as two windows when its hole is at least this many bytes
+  // (rounded up to kExtentAlign); 0 disables.
+  const uint64_t min_gap = GetEnvUint64("UMBP_SSD_EXTENT_SPLIT_MIN_GAP", kDefaultExtentSplitMinGap);
+  extent_split_min_gap_ = min_gap == 0 ? 0 : std::max(min_gap, kExtentAlign);
 
   // ONE buffer covering every staging page, so each page is contiguous and a
   // single registration serves the arena.  Host memory deliberately: this is
@@ -161,9 +167,9 @@ bool SsdBackend::Init(MemoryRegistrar* registrar) {
   StartReaper();
   MORI_UMBP_INFO(
       "[SsdBackend] Init staging_pages={} page_size={} arena_bytes={} hugepages={} "
-      "single_flight={} extent_staging={}",
+      "single_flight={} extent_staging={} extent_split_min_gap={}",
       usable_pages, cfg_.page_size, staging_size_, cfg_.staging_use_hugepages,
-      cfg_.ssd.ssd.single_flight_reads, extent_staging_);
+      cfg_.ssd.ssd.single_flight_reads, extent_staging_, extent_split_min_gap_);
   return true;
 }
 
@@ -659,6 +665,33 @@ std::vector<bool> SsdBackend::BatchAbort(const std::vector<uint64_t>& slot_ids) 
   return results;
 }
 
+ObjectExtent SsdBackend::SplitWindowFor(const ObjectExtent& want, uint64_t size) const {
+  if (want.length == 0 || want.offset >= size || want.length > size - want.offset) return {};
+  constexpr uint64_t kMask = kExtentAlign - 1;
+  // Align up, clamped to the object without overflowing.
+  const auto up_within = [&](uint64_t v) {
+    const uint64_t down = v & ~kMask;
+    return down == v ? v : (size - down <= kExtentAlign ? size : down + kExtentAlign);
+  };
+  const uint64_t lo = want.offset & ~kMask;
+  const uint64_t hi = up_within(want.offset + want.length);
+  ObjectExtent window{lo, hi - lo};
+
+  if (extent_split_min_gap_ == 0 ||
+      !HoleStrictlyInside(want.offset, want.length, want.hole_offset, want.hole_length)) {
+    return window;
+  }
+  // Inward, so no requested byte falls into the hole.
+  const uint64_t hole_lo = up_within(want.hole_offset);
+  const uint64_t hole_hi = (want.hole_offset + want.hole_length) & ~kMask;
+  if (hole_hi <= hole_lo || hole_hi - hole_lo < extent_split_min_gap_) return window;
+  // HoleStrictlyInside and the inward alignment leave both parts nonempty.
+  assert(hole_lo > lo && hole_hi < hi);
+  window.hole_offset = hole_lo;
+  window.hole_length = hole_hi - hole_lo;
+  return window;
+}
+
 bool SsdBackend::SharedStage::Finish(ResolveOutcome outcome, StagingSpan staged,
                                      uint64_t object_size, ObjectExtent staged_window,
                                      const std::shared_ptr<const void>& reader_hold) {
@@ -713,6 +746,8 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
     out.page_size = cfg_.page_size;
     out.covered_offset = window.offset;
     out.covered_size = window.length;
+    out.covered_hole_offset = window.hole_offset;
+    out.covered_hole_size = window.hole_length;
     if (include_descs && !buffer_desc_.empty()) {
       out.descs = {BufferMemoryDescBytes{kStagingBufferIndex, buffer_desc_}};
     }
@@ -797,21 +832,20 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
 
       // The extent widened to the 4 KiB record alignment (so O_DIRECT lands in
       // the page-aligned span) and clamped to the object.  One outside the
-      // object, or one that widens to all of it, is a whole read.
+      // object, or one that widens to all of it without a hole, is a whole read.
       ObjectExtent window;
       if (use_extents && (*extents)[i].length != 0) {
-        const ObjectExtent& want = (*extents)[i];
-        if (want.offset < size && want.length <= size - want.offset) {
-          const uint64_t lo = want.offset & ~(kExtentAlign - 1);
-          const uint64_t hi = std::min<uint64_t>(
-              size, (want.offset + want.length + kExtentAlign - 1) & ~(kExtentAlign - 1));
-          if (hi - lo < size) window = ObjectExtent{lo, hi - lo};
-        }
+        const ObjectExtent want = SplitWindowFor((*extents)[i], size);
+        if (want.length != 0 && (want.length < size || want.hole_length != 0)) window = want;
       }
-      // Duplicates share a read only when they want the same bytes.
+      // Duplicates share a read only when they want the same bytes, hole included.
       std::string schedule_key = keys[i];
       if (window.length != 0) {
         schedule_key += '\0' + std::to_string(window.offset) + ':' + std::to_string(window.length);
+        if (window.hole_length != 0) {
+          schedule_key +=
+              '-' + std::to_string(window.hole_offset) + ':' + std::to_string(window.hole_length);
+        }
       }
       auto duplicate = scheduled.find(schedule_key);
       if (duplicate != scheduled.end()) {
@@ -835,7 +869,7 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
         }
       }
 
-      const uint64_t read_size = window.length != 0 ? window.length : size;
+      const uint64_t read_size = window.length != 0 ? window.length - window.hole_length : size;
       const uint32_t page_count = SizeToPages(read_size, cfg_.page_size);
       if (page_count == 0 || page_count > staging_page_used_.size()) {
         results[i].outcome = ResolveOutcome::kFailed;
@@ -909,19 +943,58 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
   // this call were collapsed above, and local resolves racing across calls
   // joined each other's stage; PeerSsdManager additionally coalesces the rest.
   // It marks each key in-flight for the window, so eviction already skips them.
+  // A split window is two adjacent entries of the same key, staged back to back
+  // in one span; single flight sees two separate contiguous windows.
   std::vector<SsdReadOutcome> outcomes;
   if (!reads.empty()) {
     std::vector<std::string> read_keys;
     std::vector<void*> dsts;
     std::vector<size_t> caps;
     std::vector<ObjectExtent> windows;
+    std::vector<uint8_t> continues;   // 1: the second window of the entry before it
+    std::vector<size_t> first_entry;  // per read, its first batch entry
+    first_entry.reserve(reads.size());
     for (const Read& read : reads) {
-      read_keys.push_back(keys[read.results.front()]);
-      dsts.push_back(StagingPagePtr(read.span.first_page));
-      caps.push_back(static_cast<size_t>(read.span.page_count) * cfg_.page_size);
-      windows.push_back(read.window);
+      first_entry.push_back(read_keys.size());
+      char* const base = static_cast<char*>(StagingPagePtr(read.span.first_page));
+      const size_t cap = static_cast<size_t>(read.span.page_count) * cfg_.page_size;
+      const std::string& key = keys[read.results.front()];
+      if (read.window.hole_length == 0) {
+        read_keys.push_back(key);
+        dsts.push_back(base);
+        caps.push_back(cap);
+        windows.push_back(read.window);
+        continues.push_back(0);
+        continue;
+      }
+      const uint64_t head = read.window.hole_offset - read.window.offset;
+      const uint64_t hole_end = read.window.hole_offset + read.window.hole_length;
+      const uint64_t tail = read.window.offset + read.window.length - hole_end;
+      read_keys.push_back(key);
+      dsts.push_back(base);
+      caps.push_back(static_cast<size_t>(head));
+      windows.push_back(ObjectExtent{read.window.offset, head});
+      continues.push_back(0);
+      read_keys.push_back(key);
+      dsts.push_back(base + head);
+      caps.push_back(cap - static_cast<size_t>(head));
+      windows.push_back(ObjectExtent{hole_end, tail});
+      continues.push_back(1);
     }
-    outcomes = ssd_->PrepareReadBatch(read_keys, dsts, caps, &windows);
+    auto entries = ssd_->PrepareReadBatch(read_keys, dsts, caps, &windows, &continues);
+    // A split lands only if both windows did; a miss on either is a miss.
+    outcomes.resize(reads.size(), SsdReadOutcome{SsdReadStatus::kError, 0});
+    for (size_t j = 0; j < reads.size(); ++j) {
+      const size_t first = first_entry[j];
+      const size_t count = reads[j].window.hole_length != 0 ? 2 : 1;
+      if (first + count > entries.size()) continue;
+      outcomes[j] = entries[first];
+      if (count == 2 && outcomes[j].status == SsdReadStatus::kOk) {
+        outcomes[j] = entries[first + 1];
+      } else if (count == 2 && entries[first + 1].status == SsdReadStatus::kNotFound) {
+        outcomes[j].status = SsdReadStatus::kNotFound;
+      }
+    }
   }
 
   // Phase 3 (ONE lock): install a lease per key that landed, hand back the pages
@@ -953,7 +1026,12 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
         publish_span(results[index], read.span, outcomes[j].size, hold, read.window);
       }
       extent_stages_total_.fetch_add(1, std::memory_order_relaxed);
-      extent_stage_bytes_.fetch_add(read.window.length, std::memory_order_relaxed);
+      extent_stage_bytes_.fetch_add(read.window.length - read.window.hole_length,
+                                    std::memory_order_relaxed);
+      if (read.window.hole_length != 0) {
+        extent_splits_total_.fetch_add(1, std::memory_order_relaxed);
+        extent_hole_bytes_.fetch_add(read.window.hole_length, std::memory_order_relaxed);
+      }
       finish_stage(read, ResolveOutcome::kFound, read.span, outcomes[j].size, hold);
       continue;
     }
@@ -1365,6 +1443,8 @@ std::vector<MetricSample> SsdBackend::SampleMetrics() const {
   // Reads that staged only an extent (D1), and their bytes.
   event("extent_stage", extent_stages_total_.load(std::memory_order_relaxed));
   bytes("extent_stage", extent_stage_bytes_.load(std::memory_order_relaxed));
+  event("extent_split", extent_splits_total_.load(std::memory_order_relaxed));
+  bytes("extent_hole_skipped", extent_hole_bytes_.load(std::memory_order_relaxed));
 
   // Migrations: in place (file <-> DRAM through the file engine) or staged.
   event("migration_in_place", migrations_in_place_.load(std::memory_order_relaxed));

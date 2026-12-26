@@ -237,9 +237,15 @@ std::vector<ResolvedEntry> InstrumentedBackend::BatchResolve(
     switch (EffectiveResolveOutcome(r)) {
       case ResolveOutcome::kFound: {
         Add(kResolve, kOk, 1);
-        // Count what the reader touches, so a DRAM slice is not charged the whole object.
-        bytes += ResolvedReadBytes(
-            r, extents != nullptr && i < extents->size() ? &(*extents)[i] : nullptr);
+        // Count what the reader touches: a DRAM slice is not charged the whole
+        // object, nor a local read of an object's two ends the bytes between
+        // them.  An extent with no window (a remote reader's, or PushToReader's)
+        // only totals the ranges while the medium serves the whole object, so
+        // it still counts the object.
+        const ObjectExtent* extent =
+            extents != nullptr && i < extents->size() ? &(*extents)[i] : nullptr;
+        bytes += extent != nullptr && extent->length != 0 ? RangedReadBytes(r, extent)
+                                                          : ResolvedReadBytes(r, extent);
         break;
       }
       case ResolveOutcome::kMissing:

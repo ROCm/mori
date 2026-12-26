@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -44,6 +45,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "scoped_env.h"
 #include "umbp/common/fd_limit.h"
 #include "umbp/distributed/peer/backend/instrumented_backend.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
@@ -67,6 +69,8 @@
 
 namespace mori::umbp {
 namespace {
+
+using test::ScopedEnv;
 
 namespace fs = std::filesystem;
 
@@ -129,6 +133,7 @@ class SsdBackendTest : public ::testing::Test {
     cfg.ssd.ssd.enabled = true;
     cfg.ssd.ssd.storage_dir = dir_.string();
     cfg.ssd.ssd.capacity_bytes = ssd_capacity;
+    cfg.ssd.ssd.layout_mode = layout_mode_;
     cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;  // avoid io_uring container flakiness
 
     auto owned = std::make_unique<SsdBackend>(std::move(cfg));
@@ -192,6 +197,7 @@ class SsdBackendTest : public ::testing::Test {
   }
 
   fs::path dir_;
+  UMBPSsdLayoutMode layout_mode_ = UMBPSsdLayoutMode::SegmentedLog;  // read by Start()
   LocalOnlyRegistrar registrar_;
   CompositeTransferEngine engine_;
   std::unique_ptr<SsdBackend> backend_;
@@ -2035,6 +2041,534 @@ TEST(SsdBackendCharge, TheBlockChargeIsWhatTheOffsetAllocatorCounts) {
     }
   }
   EXPECT_EQ(BlockChargedBytes(4096, 0), 4096u);
+}
+
+// ---------------------------------------------------------------------------
+//  Two-window extents: the packed draft layout's head + tail, without the gap.
+// ---------------------------------------------------------------------------
+
+// SGLang's packed draft layout: layer 0 at the front, its draft at the back.
+ObjectExtent HeadAndTail(uint64_t head_end, uint64_t tail_begin, uint64_t object) {
+  return ObjectExtent{0, object, /*ranged_bytes=*/0, head_end, tail_begin - head_end};
+}
+
+// The bytes a split stage holds: head, then tail, back to back.
+std::vector<char> Packed(const std::vector<char>& object, uint64_t hole_lo, uint64_t hole_hi) {
+  std::vector<char> out(object.begin(), object.begin() + hole_lo);
+  out.insert(out.end(), object.begin() + hole_hi, object.end());
+  return out;
+}
+
+uint64_t Metric(SsdBackend& backend, const char* family, const char* name) {
+  return Samples(backend, family)[name];
+}
+
+// The packed case's covering window is the whole object; the split reads only the ends.
+// Splitting is off by default; these tests turn it on at the suggested 256 KiB
+// (read at backend Init; a test may override it in a narrower scope).
+class SsdBackendExtentSplitTest : public SsdBackendExtentTest {
+ protected:
+  void SetUp() override {
+    split_on_.emplace("UMBP_SSD_EXTENT_SPLIT_MIN_GAP", "262144");
+    SsdBackendExtentTest::SetUp();
+  }
+  void TearDown() override {
+    SsdBackendExtentTest::TearDown();
+    split_on_.reset();
+  }
+  std::optional<ScopedEnv> split_on_;
+};
+
+TEST_F(SsdBackendExtentSplitTest, PackedHeadAndTailStageBackToBackWithoutTheGap) {
+  Start(/*staging_pages=*/32, std::chrono::seconds{60});
+  const auto object = Aperiodic(kObject);
+  ASSERT_TRUE(Put(backend_.get(), "k", object));
+  const uint64_t before = DeviceReadBytes();
+
+  // Unaligned ends: the head widens up to 73728, the tail down to 995328.
+  auto got = ResolveExtents({"k"}, {HeadAndTail(70000, kObject - 50000, kObject)});
+  ASSERT_TRUE(got[0].found);
+  EXPECT_EQ(got[0].size, kObject);
+  EXPECT_EQ(got[0].covered_offset, 0u);
+  EXPECT_EQ(got[0].covered_size, kObject);
+  EXPECT_EQ(got[0].covered_hole_offset, 73728u);
+  EXPECT_EQ(got[0].covered_hole_size, 995328u - 73728u);
+  const uint64_t staged = 73728 + (kObject - 995328);
+  EXPECT_EQ(got[0].pages.size(), (staged + kPageSize - 1) / kPageSize)
+      << "the span is sized to the bytes read, not to the gap";
+  EXPECT_EQ(PagesInUse(), got[0].pages.size());
+  EXPECT_EQ(DeviceReadBytes() - before, staged) << "the drive read the gap";
+  EXPECT_EQ(Staged(got[0], staged), Packed(object, 73728, 995328));
+  EXPECT_EQ(Metric(*backend_, MORI_UMBP_METRIC_BACKEND_MEDIUM_EVENTS_TOTAL, "extent_split"), 1u);
+  EXPECT_EQ(Metric(*backend_, MORI_UMBP_METRIC_BACKEND_MEDIUM_BYTES_TOTAL, "extent_hole_skipped"),
+            995328u - 73728u);
+
+  got.clear();
+  backend_->RunReaperOnceForTest();
+  EXPECT_EQ(PagesInUse(), 0u) << "a split stage goes back with its last hold";
+}
+
+// Below the threshold, the hole is read through: one window, as before.
+// The offset_allocator layout places each record on its own; the split reads
+// through the same ranged tier read, so it skips the gap there too.
+TEST_F(SsdBackendExtentSplitTest, ThePackedReadSplitsOnTheOffsetAllocatorLayout) {
+  layout_mode_ = UMBPSsdLayoutMode::OffsetAllocator;
+  Start(/*staging_pages=*/32, std::chrono::seconds{60});
+  const auto object = Aperiodic(kObject);
+  ASSERT_TRUE(Put(backend_.get(), "k", object));
+  const uint64_t before = DeviceReadBytes();
+
+  auto got = ResolveExtents({"k"}, {HeadAndTail(70000, kObject - 50000, kObject)});
+  ASSERT_TRUE(got[0].found);
+  EXPECT_EQ(got[0].covered_hole_offset, 73728u);
+  EXPECT_EQ(got[0].covered_hole_size, 995328u - 73728u);
+  const uint64_t staged = 73728 + (kObject - 995328);
+  EXPECT_EQ(DeviceReadBytes() - before, staged) << "the drive read the gap";
+  EXPECT_EQ(Staged(got[0], staged), Packed(object, 73728, 995328));
+  EXPECT_EQ(Metric(*backend_, MORI_UMBP_METRIC_BACKEND_MEDIUM_EVENTS_TOTAL, "extent_split"), 1u);
+}
+
+TEST_F(SsdBackendExtentSplitTest, AHoleBelowTheThresholdIsReadThrough) {
+  Start(/*staging_pages=*/32, std::chrono::seconds{60});
+  const auto object = Aperiodic(kObject);
+  ASSERT_TRUE(Put(backend_.get(), "k", object));
+  const uint64_t before = DeviceReadBytes();
+
+  // A 60 KiB aligned hole inside [0, 200 KiB): under the default floor.
+  const ObjectExtent want{0, 204800, /*ranged_bytes=*/0, 40960, 61440};
+  auto got = ResolveExtents({"k"}, {want});
+  ASSERT_TRUE(got[0].found);
+  EXPECT_EQ(got[0].covered_size, 204800u);
+  EXPECT_EQ(got[0].covered_hole_size, 0u);
+  EXPECT_EQ(DeviceReadBytes() - before, 204800u);
+  EXPECT_EQ(Staged(got[0], 204800), Slice(object, 0, 204800));
+}
+
+// The threshold applies to the hole after it is aligned inward.
+TEST_F(SsdBackendExtentSplitTest, AHoleShrunkToTheAlignmentIsMeasuredAfterShrinking) {
+  {
+    const ScopedEnv floor("UMBP_SSD_EXTENT_SPLIT_MIN_GAP", "4096");
+    Start(/*staging_pages=*/32, std::chrono::seconds{60});  // read once, at Init
+  }
+  const auto object = Aperiodic(kObject);
+  ASSERT_TRUE(Put(backend_.get(), "k", object));
+
+  // A 7000-byte gap [5000, 12000) shrinks inward to [8192, 8192): empty, no split.
+  auto got = ResolveExtents({"k"}, {ObjectExtent{100, 20000, /*ranged_bytes=*/0, 5000, 7000}});
+  ASSERT_TRUE(got[0].found);
+  EXPECT_EQ(got[0].covered_hole_size, 0u);
+
+  // The same with 9000 bytes: 8192 .. 12288 is one aligned record, at the 4 KiB floor.
+  got = ResolveExtents({"k"}, {ObjectExtent{100, 20000, /*ranged_bytes=*/0, 5000, 9000}});
+  ASSERT_TRUE(got[0].found);
+  EXPECT_EQ(got[0].covered_offset, 0u);
+  EXPECT_EQ(got[0].covered_size, 20480u);
+  EXPECT_EQ(got[0].covered_hole_offset, 8192u);
+  EXPECT_EQ(got[0].covered_hole_size, 4096u);
+  EXPECT_EQ(Staged(got[0], 16384), Packed(Slice(object, 0, 20480), 8192, 12288));
+}
+
+// Splitting is off unless UMBP_SSD_EXTENT_SPLIT_MIN_GAP turns it on: unset, 0,
+// negative and malformed values all keep the one-window path (here, a
+// whole-object read); a positive value splits.
+TEST_F(SsdBackendExtentTest, SplittingIsOffUnlessMinGapIsSet) {
+  const ObjectExtent packed = HeadAndTail(70000, kObject - 50000, kObject);
+  std::error_code ec;
+  struct Seen {
+    uint64_t hole = 0;
+    uint64_t device_bytes = 0;
+    uint64_t splits = 0;
+  };
+  const auto read_with = [&](const char* value) {
+    {
+      std::optional<ScopedEnv> env;
+      if (value != nullptr) env.emplace("UMBP_SSD_EXTENT_SPLIT_MIN_GAP", value);
+      Start(/*staging_pages=*/32, std::chrono::seconds{60});  // read once, at Init
+    }
+    Seen seen;
+    EXPECT_TRUE(Put(backend_.get(), "k", Aperiodic(kObject)));
+    const uint64_t before = DeviceReadBytes();
+    const auto got = ResolveExtents({"k"}, {packed});
+    EXPECT_TRUE(got[0].found);
+    seen.hole = got[0].covered_hole_size;
+    seen.device_bytes = DeviceReadBytes() - before;
+    seen.splits = Metric(*backend_, MORI_UMBP_METRIC_BACKEND_MEDIUM_EVENTS_TOTAL, "extent_split");
+    backend_->Shutdown();
+    backend_.reset();
+    fs::remove_all(dir_, ec);
+    return seen;
+  };
+
+  for (const char* off : {static_cast<const char*>(nullptr), "0", "-1", "256K"}) {
+    const Seen seen = read_with(off);
+    const std::string label = off == nullptr ? "unset" : off;
+    EXPECT_EQ(seen.hole, 0u) << label << " must leave splitting off";
+    EXPECT_EQ(seen.device_bytes, kObject) << label;
+    EXPECT_EQ(seen.splits, 0u) << label;
+  }
+  const Seen on = read_with("262144");
+  EXPECT_EQ(on.hole, 995328u - 73728u);
+  EXPECT_EQ(on.device_bytes, kObject - (995328u - 73728u));
+  EXPECT_EQ(on.splits, 1u);
+}
+
+// A floor below the alignment is the alignment: the smallest hole is one record.
+TEST_F(SsdBackendExtentSplitTest, MinGapBelowTheAlignmentIsRaisedToIt) {
+  {
+    const ScopedEnv one("UMBP_SSD_EXTENT_SPLIT_MIN_GAP", "1");
+    Start(/*staging_pages=*/32, std::chrono::seconds{60});
+  }
+  ASSERT_TRUE(Put(backend_.get(), "k", Aperiodic(kObject)));
+  // [5000, 14000) shrinks inward to one 4 KiB record, [8192, 12288).
+  const auto got =
+      ResolveExtents({"k"}, {ObjectExtent{100, 20000, /*ranged_bytes=*/0, 5000, 9000}});
+  ASSERT_TRUE(got[0].found);
+  EXPECT_EQ(got[0].covered_hole_offset, 8192u);
+  EXPECT_EQ(got[0].covered_hole_size, 4096u);
+}
+
+// An object that is not a 4 KiB multiple: the tail window ends at the object's end.
+TEST_F(SsdBackendExtentSplitTest, ASplitOfAnUnalignedObjectEndsItsTailAtTheObject) {
+  Start(/*staging_pages=*/32, std::chrono::seconds{60});
+  constexpr size_t kOdd = 1000000;
+  const auto object = Aperiodic(kOdd);
+  ASSERT_TRUE(Put(backend_.get(), "odd", object));
+
+  const auto got = ResolveExtents({"odd"}, {HeadAndTail(70000, 999000, kOdd)});
+  ASSERT_TRUE(got[0].found);
+  EXPECT_EQ(got[0].covered_offset, 0u);
+  EXPECT_EQ(got[0].covered_size, kOdd);
+  EXPECT_EQ(got[0].covered_hole_offset, 73728u);
+  EXPECT_EQ(got[0].covered_hole_size, 995328u - 73728u);
+  EXPECT_EQ(Staged(got[0], 73728 + (kOdd - 995328)), Packed(object, 73728, 995328));
+}
+
+// The same key twice in one batch: identical splits share a stage, and another
+// window of the key gets its own bytes.
+TEST_F(SsdBackendExtentSplitTest, TheSameKeyTwiceInABatchSplitsOnceAndReadsItsOtherWindow) {
+  Start(/*staging_pages=*/32, std::chrono::seconds{60});
+  const auto object = Aperiodic(kObject);
+  ASSERT_TRUE(Put(backend_.get(), "k", object));
+  const ObjectExtent split = HeadAndTail(70000, kObject - 50000, kObject);
+
+  const auto got = ResolveExtents({"k", "k", "k"}, {split, ObjectExtent{4096, 4096}, split});
+  ASSERT_TRUE(got[0].found);
+  ASSERT_TRUE(got[1].found);
+  ASSERT_TRUE(got[2].found);
+  const uint64_t staged = 73728 + (kObject - 995328);
+  EXPECT_EQ(Staged(got[0], staged), Packed(object, 73728, 995328));
+  EXPECT_EQ(Staged(got[2], staged), Packed(object, 73728, 995328));
+  EXPECT_EQ(got[0].pages[0].page_index, got[2].pages[0].page_index) << "one stage";
+  EXPECT_EQ(Staged(got[1], 4096), Slice(object, 4096, 4096));
+  EXPECT_EQ(Metric(*backend_, MORI_UMBP_METRIC_BACKEND_MEDIUM_EVENTS_TOTAL, "extent_split"), 1u);
+}
+
+// Concurrent identical split requests (TP ranks) share one read and one stage.
+TEST_F(SsdBackendExtentSplitTest, IdenticalSplitReadersShareOneStage) {
+  Start(/*staging_pages=*/32, std::chrono::seconds{60});
+  const auto object = Aperiodic(kObject);
+  ASSERT_TRUE(Put(backend_.get(), "k", object));
+  const uint64_t before = DeviceReadBytes();
+  const ObjectExtent want = HeadAndTail(65536, kObject - 65536, kObject);
+
+  std::vector<std::vector<ResolvedEntry>> got(4);
+  std::vector<std::thread> readers;
+  for (auto& out : got) {
+    readers.emplace_back([this, &out, want] { out = ResolveExtents({"k"}, {want}); });
+  }
+  for (auto& reader : readers) reader.join();
+  for (const auto& out : got) {
+    ASSERT_TRUE(out[0].found);
+    EXPECT_EQ(out[0].pages, got[0][0].pages);
+    EXPECT_EQ(out[0].covered_hole_size, kObject - 2 * 65536);
+  }
+  EXPECT_EQ(DeviceReadBytes() - before, 2u * 65536);
+  EXPECT_EQ(Staged(got[2][0], 2 * 65536), Packed(object, 65536, kObject - 65536));
+  got.clear();
+  backend_->RunReaperOnceForTest();
+  EXPECT_EQ(PagesInUse(), 0u);
+}
+
+// In one batch, a reader of the gap never shares the split's stage.
+TEST_F(SsdBackendExtentSplitTest, AReaderOfTheGapNeverSharesASplitStage) {
+  Start(/*staging_pages=*/32, std::chrono::seconds{60});
+  const auto object = Aperiodic(kObject);
+  ASSERT_TRUE(Put(backend_.get(), "k", object));
+  const uint64_t before = DeviceReadBytes();
+  const ObjectExtent split = HeadAndTail(65536, kObject - 65536, kObject);
+
+  auto got = ResolveExtents({"k", "k", "k"}, {split, split, ObjectExtent{500000, 1000}});
+  for (const auto& entry : got) ASSERT_TRUE(entry.found);
+  EXPECT_EQ(got[0].hold, got[1].hold);
+  EXPECT_NE(got[0].hold, got[2].hold);
+  EXPECT_EQ(got[2].covered_hole_size, 0u);
+  EXPECT_EQ(got[2].covered_offset, 499712u);
+  EXPECT_EQ(DeviceReadBytes() - before, 2u * 65536 + 4096);
+  EXPECT_EQ(Staged(got[2], 4096), Slice(object, 499712, 4096));
+}
+
+// A tier whose reads can be held open, or failed from an object offset on.
+class GatedRangedTier : public TierBackend {
+ public:
+  GatedRangedTier() : TierBackend(StorageTier::LOCAL_SSD) {}
+
+  bool Write(const std::string& key, const void* data, size_t size) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    store_[key].assign(static_cast<const char*>(data), static_cast<const char*>(data) + size);
+    return true;
+  }
+  bool ReadIntoPtr(const std::string& key, uintptr_t dst, size_t size) override {
+    return ReadBatchRangesIntoPtr({key}, {{dst}}, {{size}}, {{0}})[0];
+  }
+  TierCapabilities Capabilities() const override {
+    TierCapabilities caps;
+    caps.ranged_read = true;
+    return caps;
+  }
+  std::vector<bool> ReadBatchRangesIntoPtr(
+      const std::vector<std::string>& keys, const std::vector<std::vector<uintptr_t>>& dsts,
+      const std::vector<std::vector<size_t>>& sizes,
+      const std::vector<std::vector<size_t>>& offsets) override {
+    {
+      std::unique_lock<std::mutex> lk(gate_mu_);
+      ++batches_started_;
+      started_cv_.notify_all();
+      gate_cv_.wait(lk, [this] { return !blocked_; });
+    }
+    std::vector<bool> out(keys.size(), false);
+    std::lock_guard<std::mutex> lk(mu_);
+    for (size_t k = 0; k < keys.size(); ++k) {
+      auto it = store_.find(keys[k]);
+      if (it == store_.end()) continue;
+      bool ok = true;
+      for (size_t r = 0; r < dsts[k].size(); ++r) {
+        if (offsets[k][r] >= fail_from_ || offsets[k][r] < fail_below_) ok = false;
+      }
+      ++reads_;
+      if (!ok) continue;
+      for (size_t r = 0; r < dsts[k].size(); ++r) {
+        std::memcpy(reinterpret_cast<void*>(dsts[k][r]), it->second.data() + offsets[k][r],
+                    sizes[k][r]);
+      }
+      out[k] = true;
+    }
+    return out;
+  }
+  bool Exists(const std::string& key) const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    return store_.count(key) != 0;
+  }
+  bool Evict(const std::string& key) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    return store_.erase(key) != 0;
+  }
+  std::pair<size_t, size_t> Capacity() const override { return {0, 1ULL << 30}; }
+  void Clear() override {
+    std::lock_guard<std::mutex> lk(mu_);
+    store_.clear();
+  }
+
+  void Block() {
+    std::lock_guard<std::mutex> lk(gate_mu_);
+    blocked_ = true;
+  }
+  void Unblock() {
+    {
+      std::lock_guard<std::mutex> lk(gate_mu_);
+      blocked_ = false;
+    }
+    gate_cv_.notify_all();
+  }
+  void WaitBatchesStarted(int n) {
+    std::unique_lock<std::mutex> lk(gate_mu_);
+    started_cv_.wait(lk, [&] { return batches_started_ >= n; });
+  }
+  // Every read window starting at or past `offset` fails.
+  void FailFrom(uint64_t offset) {
+    std::lock_guard<std::mutex> lk(mu_);
+    fail_from_ = offset;
+  }
+  // Every read window starting below `offset` fails.
+  void FailBelow(uint64_t offset) {
+    std::lock_guard<std::mutex> lk(mu_);
+    fail_below_ = offset;
+  }
+  int reads() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return reads_;
+  }
+  int batches() const {
+    std::lock_guard<std::mutex> lk(gate_mu_);
+    return batches_started_;
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::unordered_map<std::string, std::vector<char>> store_;
+  uint64_t fail_from_ = UINT64_MAX;
+  uint64_t fail_below_ = 0;
+  int reads_ = 0;
+  mutable std::mutex gate_mu_;
+  std::condition_variable gate_cv_;
+  std::condition_variable started_cv_;
+  bool blocked_ = false;
+  int batches_started_ = 0;
+};
+
+class SsdBackendSplitTest : public SsdBackendExtentSplitTest {
+ protected:
+  void StartGated(uint32_t staging_pages = 32) {
+    auto tier = std::make_unique<GatedRangedTier>();
+    tier_ = tier.get();
+    SsdBackend::Config cfg;
+    cfg.page_size = kPageSize;
+    cfg.staging_pages = staging_pages;
+    cfg.read_lease_ttl = std::chrono::seconds{60};
+    cfg.ssd.enabled = true;
+    backend_ = std::make_unique<SsdBackend>(
+        std::move(cfg), std::make_unique<PeerSsdManager>(std::move(tier)), nullptr);
+    ASSERT_TRUE(backend_->Init(&registrar_));
+  }
+
+  GatedRangedTier* tier_ = nullptr;
+};
+
+// Both windows go down as two reads of one batch.
+TEST_F(SsdBackendSplitTest, BothWindowsGoDownInOneBatch) {
+  StartGated();
+  const auto object = Aperiodic(kObject);
+  ASSERT_TRUE(Put(backend_.get(), "k", object));
+  const int reads_before = tier_->reads();
+  const int batches_before = tier_->batches();
+
+  auto got = ResolveExtents({"k"}, {HeadAndTail(65536, kObject - 65536, kObject)});
+  ASSERT_TRUE(got[0].found);
+  EXPECT_EQ(tier_->reads() - reads_before, 2);
+  EXPECT_EQ(tier_->batches() - batches_before, 1);
+  EXPECT_EQ(Staged(got[0], 2 * 65536), Packed(object, 65536, kObject - 65536));
+}
+
+// While a split is in flight, a gap reader must read the drive itself; a
+// head-only reader may follow the split's head window.  Both get their bytes.
+TEST_F(SsdBackendSplitTest, GapAndSubsetReadersDuringASplitReadGetTheirOwnBytes) {
+  StartGated();
+  const auto object = Aperiodic(kObject);
+  ASSERT_TRUE(Put(backend_.get(), "k", object));
+  const ObjectExtent split = HeadAndTail(65536, kObject - 65536, kObject);
+
+  tier_->Block();
+  std::vector<ResolvedEntry> split_got, gap_got, head_got;
+  std::thread split_reader([&] { split_got = ResolveExtents({"k"}, {split}); });
+  tier_->WaitBatchesStarted(1);
+  std::thread gap_reader([&] { gap_got = ResolveExtents({"k"}, {ObjectExtent{500000, 1000}}); });
+  std::thread head_reader([&] { head_got = ResolveExtents({"k"}, {ObjectExtent{0, 65536}}); });
+  tier_->WaitBatchesStarted(2);  // the gap reader went to the tier: nothing in flight covers it
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));  // let the head reader arrive
+  tier_->Unblock();
+  split_reader.join();
+  gap_reader.join();
+  head_reader.join();
+
+  ASSERT_TRUE(split_got[0].found);
+  ASSERT_TRUE(gap_got[0].found);
+  ASSERT_TRUE(head_got[0].found);
+  EXPECT_NE(gap_got[0].hold, split_got[0].hold);
+  EXPECT_EQ(Staged(split_got[0], 2 * 65536), Packed(object, 65536, kObject - 65536));
+  EXPECT_EQ(Staged(gap_got[0], 4096), Slice(object, 499712, 4096));
+  EXPECT_EQ(Staged(head_got[0], 65536), Slice(object, 0, 65536));
+}
+
+// A failed tail fails the key and any joined reader, and frees the span once.
+TEST_F(SsdBackendSplitTest, AFailedTailFailsTheKeyAndFreesItsSpanOnce) {
+  StartGated(/*staging_pages=*/24);  // a put stages the whole 16-page object
+  const auto object = Aperiodic(kObject);
+  ASSERT_TRUE(Put(backend_.get(), "k", object));
+  const ObjectExtent split = HeadAndTail(65536, kObject - 65536, kObject);
+
+  tier_->FailFrom(kObject / 2);  // the tail window only
+  tier_->Block();
+  std::vector<ResolvedEntry> first, joiner;
+  std::thread a([&] { first = ResolveExtents({"k"}, {split}); });
+  tier_->WaitBatchesStarted(1);
+  std::thread b([&] { joiner = ResolveExtents({"k"}, {split}); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));  // b joins, or reads and fails too
+  tier_->Unblock();
+  a.join();
+  b.join();
+
+  EXPECT_EQ(first[0].outcome, ResolveOutcome::kFailed);
+  EXPECT_FALSE(first[0].found);
+  EXPECT_EQ(joiner[0].outcome, ResolveOutcome::kFailed);
+  EXPECT_EQ(PagesInUse(), 0u) << "the span of a failed split goes back";
+  EXPECT_GE(Metric(*backend_, MORI_UMBP_METRIC_BACKEND_MEDIUM_EVENTS_TOTAL, "device_read_error"),
+            1u);
+
+  // Released once: occupancy is exact afterwards.
+  tier_->FailFrom(UINT64_MAX);
+  auto again = ResolveExtents({"k"}, {split});
+  ASSERT_TRUE(again[0].found);
+  EXPECT_EQ(PagesInUse(), 2u);
+  auto other = ResolveExtents({"k"}, {ObjectExtent{0, 2 * kPageSize}});
+  ASSERT_TRUE(other[0].found);
+  EXPECT_EQ(PagesInUse(), 4u);
+  EXPECT_EQ(Staged(again[0], 2 * 65536), Packed(object, 65536, kObject - 65536));
+}
+
+// A failed head fails the key even though its tail landed, and frees the span once.
+TEST_F(SsdBackendSplitTest, AFailedHeadFailsTheKeyAndFreesItsSpanOnce) {
+  StartGated(/*staging_pages=*/24);
+  const auto object = Aperiodic(kObject);
+  ASSERT_TRUE(Put(backend_.get(), "k", object));
+  const ObjectExtent split = HeadAndTail(65536, kObject - 65536, kObject);
+
+  tier_->FailBelow(kObject / 2);  // the head window only
+  const auto first = ResolveExtents({"k"}, {split});
+  EXPECT_EQ(first[0].outcome, ResolveOutcome::kFailed);
+  EXPECT_FALSE(first[0].found);
+  EXPECT_EQ(PagesInUse(), 0u) << "the span of a failed split goes back";
+
+  tier_->FailBelow(0);
+  const auto again = ResolveExtents({"k"}, {split});
+  ASSERT_TRUE(again[0].found);
+  EXPECT_EQ(PagesInUse(), 2u);
+  EXPECT_EQ(Staged(again[0], 2 * 65536), Packed(object, 65536, kObject - 65536));
+}
+
+// Split keys beyond the local budget are staged in parts, one page each.
+TEST_F(SsdBackendSplitTest, SplitKeysUnderASmallArenaAreStagedInParts) {
+  // Puts need 16 pages; a local resolve takes up to 12 of the 24, so 30 keys need 3 rounds.
+  StartGated(/*staging_pages=*/24);
+  std::vector<std::string> keys;
+  std::vector<std::vector<char>> objects;
+  for (int k = 0; k < 30; ++k) {
+    keys.push_back("k" + std::to_string(k));
+    objects.push_back(Aperiodic(kObject));
+    objects.back()[0] = static_cast<char>(k);  // tell them apart
+    ASSERT_TRUE(Put(backend_.get(), keys.back(), objects.back()));
+  }
+  const std::vector<ObjectExtent> wants(keys.size(), HeadAndTail(4096, kObject - 4096, kObject));
+
+  size_t served = 0;
+  std::vector<std::string> left = keys;
+  for (int round = 0; round < 10 && !left.empty(); ++round) {
+    auto got = ResolveExtents(left, std::vector<ObjectExtent>(left.size(), wants[0]));
+    std::vector<std::string> busy;
+    for (size_t j = 0; j < left.size(); ++j) {
+      if (got[j].outcome == ResolveOutcome::kBusy) {
+        busy.push_back(left[j]);
+        continue;
+      }
+      ASSERT_TRUE(got[j].found) << left[j];
+      EXPECT_EQ(got[j].pages.size(), 1u) << "8 KiB of split staging is one page";
+      const size_t index = std::stoul(left[j].substr(1));
+      EXPECT_EQ(Staged(got[j], 8192), Packed(objects[index], 4096, kObject - 4096));
+      ++served;
+    }
+    EXPECT_LE(PagesInUse(), 12u) << "a split stage reserved the gap";
+    if (round == 0) EXPECT_FALSE(busy.empty()) << "the batch was meant to exceed the budget";
+    left = std::move(busy);
+  }
+  EXPECT_EQ(served, keys.size());
 }
 
 }  // namespace

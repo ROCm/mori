@@ -3459,14 +3459,15 @@ bool RangesTileObjectInOrder(size_t object_size, const std::vector<size_t>& size
   return cursor == object_size;
 }
 
-// Moves a key's ranges onto the window its resolve staged, if it staged only
-// part of the object.  False if any range falls outside that window.
+// Moves a key's ranges onto the bytes its resolve staged, if it staged only
+// part of the object.  False if any range is not wholly staged.
 bool RebaseRangesOntoCoveredWindow(const ResolvedEntry& resolved,
                                    std::vector<PoolClient::ObjectRange>* ranges) {
   if (resolved.covered_size == 0) return true;
   for (auto& range : *ranges) {
-    if (!RebaseRangeOntoWindow(resolved.covered_offset, resolved.covered_size, &range.object_offset,
-                               range.size)) {
+    if (!RebaseRangeOntoStagedWindow(resolved.covered_offset, resolved.covered_size,
+                                     resolved.covered_hole_offset, resolved.covered_hole_size,
+                                     &range.object_offset, range.size)) {
       return false;
     }
   }
@@ -3848,13 +3849,16 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
               BuildLocalFileRangeTransfers(resolved.file_ref, key_ranges, /*tag=*/i, &key_items);
         } else if (!RebaseRangesOntoCoveredWindow(resolved, &key_ranges)) {
           MORI_UMBP_ERROR(
-              "[PoolClient] BatchGetRanges: key='{}' staged [{}, +{}) does not cover its ranges",
-              keys[i], resolved.covered_offset, resolved.covered_size);
+              "[PoolClient] BatchGetRanges: key='{}' staged [{}, +{}) less hole [{}, +{}) "
+              "does not cover its ranges",
+              keys[i], resolved.covered_offset, resolved.covered_size, resolved.covered_hole_offset,
+              resolved.covered_hole_size);
           built = false;
         } else {
-          // The pages tile the staged window (the whole object, or its extent).
-          const uint64_t staged_size =
-              resolved.covered_size != 0 ? resolved.covered_size : resolved.size;
+          // The pages tile the staged bytes: the whole object, or its extent less its hole.
+          const uint64_t staged_size = resolved.covered_size != 0
+                                           ? resolved.covered_size - resolved.covered_hole_size
+                                           : resolved.size;
           built = BuildLocalRangeTransfers(holder, resolved.pages, resolved.page_size, staged_size,
                                            key_ranges, /*to_backend=*/false,
                                            /*tag=*/i, &key_items, dbg ? &dbg->classify : nullptr);

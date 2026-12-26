@@ -30,6 +30,14 @@ cover offsets relative to the staged window.
 - **D1c.** Two readers asking for the same key can need disjoint bytes.
   [Coalescing](../../../tests/cpp/umbp/distributed/test_peer_ssd_single_flight.cpp)
   is safe only when the in-flight read covers the requested extent.
+- **D1d.** SGLang's packed draft layer sits at the far end of each object and
+  loads with layer 0, so that group's enclosing extent is nearly the whole
+  object. With `UMBP_SSD_EXTENT_SPLIT_MIN_GAP` set (off by default), the
+  medium [skips the widest gap](../../../tests/cpp/umbp/distributed/test_ssd_backend.cpp)
+  between a key's ranges: two windows, staged back to back in one span.
+  The group is then read as ranges, so it is not CRC-checked, and a loader
+  that reads the later groups one after another no longer finds their bytes
+  staged by the whole read.
 
 ## D2. Remote staging proposal
 

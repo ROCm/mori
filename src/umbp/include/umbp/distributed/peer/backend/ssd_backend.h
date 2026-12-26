@@ -227,6 +227,11 @@ class SsdBackend : public MediumBackend {
     StagingSpan span;
   };
   static constexpr uint64_t kExtentAlign = 4096;  // the SSD record alignment
+  // Smallest aligned hole worth a second read.  The crossover depends on the
+  // drive layout; re-measure before changing it.
+  // 0: splitting is off unless UMBP_SSD_EXTENT_SPLIT_MIN_GAP turns it on (256 KiB
+  // is the suggested value; see runtime-env-vars.md).
+  static constexpr uint64_t kDefaultExtentSplitMinGap = 0;
 
   // One local staged read of a key (+ window) that other local resolves of the
   // same bytes join instead of staging their own copy: the TP ranks of a
@@ -252,6 +257,11 @@ class SsdBackend : public MediumBackend {
     std::vector<ResolvedEntry*> joiners_;  // in waiting calls' results
   };
   static constexpr std::chrono::seconds kJoinWait{30};
+
+  // The window to stage for `want`: aligned outward and clamped to `size`, with
+  // its hole aligned inward and kept only if at least extent_split_min_gap_.
+  // length 0: `want` is not inside the object.
+  ObjectExtent SplitWindowFor(const ObjectExtent& want, uint64_t size) const;
 
   // Caller MUST hold mutex_.  A zero-length result means no contiguous run of
   // the requested size is currently available, even after reclaiming leases.
@@ -309,6 +319,9 @@ class SsdBackend : public MediumBackend {
   // Key (+ window) -> its local staged read: in flight, or an extent still held.
   std::unordered_map<std::string, std::shared_ptr<SharedStage>> shared_stages_;
   bool extent_staging_ = false;  // set at Init (UMBP_SSD_EXTENT_STAGING)
+  // 0 disables splitting; otherwise at least kExtentAlign.  Set at Init
+  // (UMBP_SSD_EXTENT_SPLIT_MIN_GAP).
+  uint64_t extent_split_min_gap_ = kDefaultExtentSplitMinGap;
 
   // Opt-in switch (UMBP_ENABLE_GDS=1): route SSD reads of O_DIRECT records
   // through the file->GPU GdsEngine instead of the staging arena.  Off by
@@ -342,7 +355,9 @@ class SsdBackend : public MediumBackend {
   // Leases their last remote reader ended before the timer did.
   std::atomic<uint64_t> staging_reader_releases_{0};
   std::atomic<uint64_t> extent_stages_total_{0};  // extent-scoped device reads
-  std::atomic<uint64_t> extent_stage_bytes_{0};   // their window bytes
+  std::atomic<uint64_t> extent_stage_bytes_{0};   // their staged bytes
+  std::atomic<uint64_t> extent_splits_total_{0};  // extent stages read as two windows
+  std::atomic<uint64_t> extent_hole_bytes_{0};    // bytes those splits did not read
   // Migration pins (a source read, or a target after commit): file range or staging.
   std::atomic<uint64_t> migrations_in_place_{0};
   std::atomic<uint64_t> migrations_staged_{0};

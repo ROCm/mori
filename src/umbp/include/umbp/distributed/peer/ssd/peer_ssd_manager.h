@@ -176,10 +176,14 @@ class PeerSsdManager {
   // (unverified: a record's CRC covers the whole value); its outcome `size` is
   // still the object's, and an extent outside the object is kError.  Single
   // flight attaches a reader only to a read that covers all of its bytes.
-  std::vector<SsdReadOutcome> PrepareReadBatch(const std::vector<std::string>& keys,
-                                               const std::vector<void*>& dsts,
-                                               const std::vector<size_t>& caps,
-                                               const std::vector<ObjectExtent>* extents = nullptr);
+  //
+  // A nonzero @p continues_previous entry marks the second window of a split
+  // extent (SsdBackend): the same reader as the entry before it, so the
+  // single-flight dup/merged/lead counters count the two entries once.
+  std::vector<SsdReadOutcome> PrepareReadBatch(
+      const std::vector<std::string>& keys, const std::vector<void*>& dsts,
+      const std::vector<size_t>& caps, const std::vector<ObjectExtent>* extents = nullptr,
+      const std::vector<uint8_t>* continues_previous = nullptr);
 
   // Whether PrepareReadBatch can take extents: the tier reads sub-object ranges.
   bool SupportsRangedRead() const;
