@@ -658,6 +658,80 @@ TEST(HbmCopyEngineHsa, PlansOfOnePairShareOneBatchCopy) {
   EXPECT_EQ(batches, 1u) << "the plans of one pair of devices should go out as one batch";
 }
 
+// An engine that keeps one tensor per layer brings one plan of one fragment for
+// each.  Over the gather kernel's cap they go out together as one batch, both
+// ways; a single one is still hipMemcpy's, and small ones the kernel's.
+TEST(HbmCopyEngineHsa, LargeSingleFragmentPlansShareOneBatchCopy) {
+  SKIP_UNLESS_READY()
+  constexpr int kTensors = 36;                          // K and V of 18 layers
+  constexpr size_t kLarge = (size_t{484} << 10) + 512;  // over the kernel's 128 KiB cap
+  constexpr size_t kSmall = size_t{64} << 10;           // under it
+  const size_t span = kLarge * kTensors;
+  HostBuffer host(span);
+  ASSERT_NE(host.data(), nullptr);
+  FillPattern(host.data(), span, 11);
+  const std::vector<char> original(host.data(), host.data() + span);
+
+  HbmCopyEngine engine;
+  engine.AddHostGatherRegion(host.data(), span);
+  const auto host_ref = TransferRef::HostBytes(host.data(), span);
+  void* device[kTensors] = {};
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  for (void*& tensor : device) {
+    ASSERT_EQ(hipMalloc(&tensor, kLarge), hipSuccess);
+    ASSERT_EQ(hipMemset(tensor, 0, kLarge), hipSuccess);
+  }
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // the copy waits for no stream
+  // One plan per tensor: tensor i against bytes [i * kLarge, i * kLarge + size) of the host.
+  auto plans = [&](bool to_device, int count, size_t size) {
+    std::vector<TransferItem> items;
+    for (int i = 0; i < count; ++i) {
+      TransferItem item;
+      item.src = host_ref;
+      item.src_offset = i * kLarge;
+      item.dst = TransferRef::HostBytes(device[i], kLarge, mori::io::MemoryLocationType::GPU, 0);
+      item.dst_offset = 0;
+      if (!to_device) {
+        std::swap(item.src, item.dst);
+        std::swap(item.src_offset, item.dst_offset);
+      }
+      item.size = size;
+      item.tag = i;
+      items.push_back(std::move(item));
+    }
+    auto planned = engine.Plan(items);
+    EXPECT_TRUE(planned.rejected_tags.empty());
+    EXPECT_EQ(planned.plans.size(), static_cast<size_t>(count));
+    return std::move(planned.plans);
+  };
+
+  uint64_t before = HsaBatchCopyCount();
+  SubmitAll(engine, plans(/*to_device=*/true, kTensors, kLarge));
+  const uint64_t batches = HsaBatchCopyCount() - before;
+  std::vector<char> tensor(kLarge);
+  for (int i = 0; i < kTensors; ++i) {
+    ASSERT_EQ(hipMemcpy(tensor.data(), device[i], kLarge, hipMemcpyDeviceToHost), hipSuccess);
+    ASSERT_EQ(std::memcmp(tensor.data(), original.data() + i * kLarge, kLarge), 0)
+        << "tensor " << i;
+  }
+  if (batches != 0) {
+    EXPECT_EQ(batches, 1u) << "to the device: one batch for all the tensors";
+    std::memset(host.data(), 0, span);
+    before = HsaBatchCopyCount();
+    SubmitAll(engine, plans(/*to_device=*/false, kTensors, kLarge));
+    EXPECT_EQ(HsaBatchCopyCount(), before + 1) << "from the device: one batch as well";
+    EXPECT_EQ(std::memcmp(host.data(), original.data(), span), 0);
+
+    before = HsaBatchCopyCount();
+    SubmitAll(engine, plans(/*to_device=*/true, 1, kLarge));
+    EXPECT_EQ(HsaBatchCopyCount(), before) << "one tensor alone is hipMemcpy's best case";
+    SubmitAll(engine, plans(/*to_device=*/true, kTensors, kSmall));
+    EXPECT_EQ(HsaBatchCopyCount(), before) << "64 KiB fragments are the kernel's";
+  }
+  for (void* t : device) (void)hipFree(t);
+  if (batches == 0) GTEST_SKIP() << "host region not registered on this device";
+}
+
 // Plans of different pairs stay apart: host to GPU and GPU to host are two
 // batches, each with its own data.
 TEST(HbmCopyEngineHsa, PlansOfDifferentPairsAreSeparateBatches) {

@@ -452,6 +452,12 @@ void WarnNotTakenOnce(int src_device, int dst_device, const std::string& error) 
 // UMBP_HBM_COPY_HSA_FORCE drops the size rule and nothing else: a plan of any
 // shape is taken, also small fragments and a single one.
 //
+// A plan is one pair of buffers, so an engine that keeps one tensor per layer
+// brings one plan of one fragment for each.  Such a plan is taken too when its
+// fragment is over the gather kernel's cap and the batch has another fragment:
+// its other way is a blocking hipMemcpy of its own.  Under the cap the kernel
+// already copies these plans together, and faster.
+//
 // The plans taken go out per (source device, destination device), all the plans
 // of a pair as one batch, the way the gather pass makes one launch of all its
 // plans.  A Submit has one plan for each pool region it touches, and a wait for
@@ -494,8 +500,10 @@ std::vector<TransferPlan> TakeHsaPlans(
     thread_local std::vector<HsaCopyFragment> fragments;
     fragments.clear();
     fragments.reserve(plan.sizes.size());
-    bool eligible = kind != hipMemcpyHostToHost &&
-                    (any_shape ? bytes > 0 : HsaShapeEligible(plan.sizes.size(), bytes));
+    const bool one_large = plan.sizes.size() == 1 && !GatherShapeEligible(2, 2 * bytes);
+    bool eligible =
+        kind != hipMemcpyHostToHost &&
+        (any_shape ? bytes > 0 : one_large || HsaShapeEligible(plan.sizes.size(), bytes));
     if (eligible && kind == hipMemcpyDeviceToDevice) {
       // The source's copy engine writes into the destination, and ROCr asks that
       // the agents of a copy reach both buffers: peer access both ways.  (The
@@ -525,6 +533,13 @@ std::vector<TransferPlan> TakeHsaPlans(
     batch.fragments.insert(batch.fragments.end(), fragments.begin(), fragments.end());
     batch.plan_indices.push_back(p);
     batch.bytes += bytes;
+  }
+
+  // One fragment alone is hipMemcpy's best case.
+  if (!any_shape) {
+    for (auto it = batches.begin(); it != batches.end();) {
+      it = it->second.fragments.size() < 2 ? batches.erase(it) : std::next(it);
+    }
   }
 
   // A plan is settled when its batch is done or failed; the others go on.
