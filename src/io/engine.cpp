@@ -71,6 +71,18 @@ uint64_t NewIncarnation() {
   return id != 0 ? id : 1;
 }
 
+// Whether `rows` rows of `size` bytes, `pitch` bytes apart from `offset`, end within `length`
+// bytes. False on overflow too.
+bool StridedExtentFits(size_t offset, size_t rows, size_t pitch, size_t size, size_t length) {
+  size_t span = 0;
+  if (rows > 1 && __builtin_mul_overflow(rows - 1, pitch, &span)) return false;
+  size_t end = 0;
+  if (__builtin_add_overflow(offset, span, &end) || __builtin_add_overflow(end, size, &end)) {
+    return false;
+  }
+  return end <= length;
+}
+
 template <typename... Args>
 inline void LogTransferFailure(const std::shared_ptr<internal::IoCallDiagnostics>& diagnostics,
                                const char* fmt, Args&&... args) {
@@ -878,6 +890,62 @@ void IOEngine::BatchRead(const MemDescVec& localDest, const BatchSizeVec& localO
                        status[i], ids[i]);
     if (status[i]->Failed()) {
       LogTransferFailure(diagnostics, "Engine batch read error {} message {}",
+                         status[i]->CodeUint32(), status[i]->Message());
+    }
+  }
+}
+
+void IOEngine::BatchReadStrided(const MemDescVec& localDest, const BatchSizeVec& localOffsets,
+                                const MemDescVec& remoteSrc, const BatchSizeVec& remoteOffsets,
+                                const BatchSizeVec& sizes, const BatchSizeVec& rows,
+                                const BatchSizeVec& localPitches, const BatchSizeVec& remotePitches,
+                                TransferStatusPtrVec& status, TransferUniqueIdVec& ids) {
+  MORI_IO_FUNCTION_TIMER;
+  size_t batchSize = localDest.size();
+  assert(batchSize == remoteSrc.size());
+  assert(batchSize == localOffsets.size());
+  assert(batchSize == remoteOffsets.size());
+  assert(batchSize == sizes.size());
+  assert(batchSize == rows.size());
+  assert(batchSize == localPitches.size());
+  assert(batchSize == remotePitches.size());
+  assert(batchSize == status.size());
+  assert(batchSize == ids.size());
+
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  for (size_t i = 0; i < batchSize; i++) {
+    std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
+    internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine strided batch read");
+    const size_t n = sizes[i].size();
+    if (localOffsets[i].size() != n || remoteOffsets[i].size() != n || rows[i].size() != n ||
+        localPitches[i].size() != n || remotePitches[i].size() != n) {
+      status[i]->Update(StatusCode::ERR_INVALID_ARGS,
+                        "Engine strided batch read: per-entry lists differ in length");
+      continue;
+    }
+    // The last row of an entry ends at off + (rows - 1) * pitch + size. Checked here, against the
+    // registered lengths, so that every backend rejects a stray entry alike (RDMA checks its
+    // regions too, but XGMI does not).
+    bool inRange = true;
+    for (size_t k = 0; k < n && inRange; k++) {
+      if (sizes[i][k] == 0 || rows[i][k] == 0) continue;
+      inRange = StridedExtentFits(localOffsets[i][k], rows[i][k], localPitches[i][k], sizes[i][k],
+                                  localDest[i].size) &&
+                StridedExtentFits(remoteOffsets[i][k], rows[i][k], remotePitches[i][k], sizes[i][k],
+                                  remoteSrc[i].size);
+    }
+    if (!inRange) {
+      status[i]->Update(StatusCode::ERR_INVALID_ARGS,
+                        "Engine strided batch read: length out of range");
+      continue;
+    }
+    Backend* backend = nullptr;
+    SELECT_BACKEND_AND_RETURN_IF_NONE(localDest[i], remoteSrc[i], status[i], backend);
+    backend->BatchReadWriteStrided(localDest[i], localOffsets[i], remoteSrc[i], remoteOffsets[i],
+                                   sizes[i], rows[i], localPitches[i], remotePitches[i], status[i],
+                                   ids[i], true);
+    if (status[i]->Failed()) {
+      LogTransferFailure(diagnostics, "Engine strided batch read error {} message {}",
                          status[i]->CodeUint32(), status[i]->Message());
     }
   }
