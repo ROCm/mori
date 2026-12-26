@@ -1616,15 +1616,14 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
         }
       }
     } else if (op < 60 && with_master) {
-      // The store on this server's node has to evict: what it is named goes,
-      // most of it. A holder that has not called since still believes the
-      // block stored, which is the known window; the run goes on once every
-      // one has.
+      // The store on this server's node has to evict: what it is named goes
+      // at once, most of it. A holder that has not called since still believes
+      // the block stored, which is the known window; the run goes on once
+      // every one has.
       std::vector<std::string> named;
       for (const auto& run : server.pools->ReleaseToStore((1 + pick(4)) * 20)) {
         named.insert(named.end(), run.keys.begin(), run.keys.end());
       }
-      PumpAll();
       for (const std::string& victim : named) {
         const bool held = std::any_of(servers.begin(), servers.end(),
                                       [&](auto& each) { return Holds(*each, victim); });
@@ -1636,6 +1635,7 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
         server.pools->StoreDropped(space, {victim}, {true});
         unheard.push_back(Drop{static_cast<int>(pick(8)), victim, &server});
       }
+      PumpAll();
     } else if (op < 72) {
       Note(server.name + " calls the master");
       pump(server);
