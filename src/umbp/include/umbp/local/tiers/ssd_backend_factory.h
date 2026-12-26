@@ -35,6 +35,8 @@ namespace mori::umbp {
 // PeerSsdManager goes through here, so every SSD deployment gets identical
 // multi-drive behaviour.  SPDK backends are unaffected —
 // they get multi-device support from SpdkEnv's RAID0 one level down.
-std::unique_ptr<TierBackend> MakeFileSsdBackend(const UMBPSsdConfig& ssd_config);
+// discard_existing: see SSDTier.
+std::unique_ptr<TierBackend> MakeFileSsdBackend(const UMBPSsdConfig& ssd_config,
+                                                bool discard_existing = false);
 
 }  // namespace mori::umbp

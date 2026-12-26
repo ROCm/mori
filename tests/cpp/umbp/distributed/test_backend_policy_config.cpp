@@ -22,9 +22,13 @@
 // SPDX-License-Identifier: MIT
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <cstdlib>
+#include <filesystem>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "umbp/common/config.h"
 #include "umbp/distributed/config.h"
@@ -409,6 +413,59 @@ TEST(BackendPolicyConfig, ApplyIsAtomicWhenLoweringFails) {
   EXPECT_NE(error.find("smaller than page size"), std::string::npos);
   ASSERT_EQ(output.backends.size(), 1u);
   EXPECT_EQ(output.backends.front().name, "unchanged");
+}
+
+// Two SSD backends on one directory are refused before a backend is built.
+// Else the second backend waits 10 s for the lock of the first, then fails as
+// if another UMBP store held the directory.
+TEST(BackendPolicyConfig, SsdBackendsThatShareADirectoryAreRefused) {
+  namespace fs = std::filesystem;
+  const fs::path root =
+      fs::temp_directory_path() / ("umbp_policy_ssd_dirs_" + std::to_string(getpid()));
+  fs::remove_all(root);
+  fs::create_directories(root / "a");
+  fs::create_directories(root / "b");
+  fs::create_symlink(root / "b", root / "link");
+  const std::string a = (root / "a").string(), b = (root / "b").string();
+  const std::string missing = (root / "missing").string();
+
+  const auto apply = [](const std::string& x, const std::string& y, std::string* error) {
+    const std::string json = R"({"backends":{"ssd_x":{"type":"ssd","capacity":"1GiB","path":")" +
+                             x + R"("},"ssd_y":{"type":"ssd","capacity":"1GiB","path":")" + y +
+                             R"("}},"tiers":[{"backends":{"ssd_x":1,"ssd_y":1}}]})";
+    auto loaded = LoadBackendPolicyJson(json);
+    EXPECT_TRUE(loaded.ok()) << loaded.error;
+    PoolClientConfig output;
+    return loaded.ok() && ApplyBackendPolicy(*loaded.config, &output, error);
+  };
+
+  // The second directory of ssd_x is the directory of ssd_y.  The last pair
+  // names a directory that does not exist yet.
+  const std::vector<std::pair<std::string, std::string>> shared = {
+      {a + "," + b, b},
+      {a + "," + b, b + "/"},
+      {a + "," + b, (root / "link").string()},
+      {a + "," + b, (root / "a" / ".." / "b").string()},
+      {missing, missing + "/"},
+  };
+  for (const auto& [x, y] : shared) {
+    std::string error;
+    EXPECT_FALSE(apply(x, y, &error)) << x << " | " << y;
+    EXPECT_NE(error.find("share one directory"), std::string::npos) << error;
+    EXPECT_NE(error.find("'ssd_x'"), std::string::npos) << error;
+    EXPECT_NE(error.find("'ssd_y'"), std::string::npos) << error;
+    EXPECT_NE(error.find("'" + y + "'"), std::string::npos) << error;
+  }
+
+  std::string error;
+  EXPECT_TRUE(apply(a, b, &error)) << error;
+  EXPECT_TRUE(apply(a + "," + b, missing, &error)) << error;
+
+  // weakly_canonical fails on a name longer than NAME_MAX.  The policy still
+  // applies, as it did before the check.
+  const std::string too_long = (root / std::string(300, 'x') / "d").string();
+  EXPECT_TRUE(apply(a, too_long, &error)) << error;
+  fs::remove_all(root);
 }
 
 }  // namespace

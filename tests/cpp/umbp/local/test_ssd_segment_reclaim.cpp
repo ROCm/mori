@@ -115,14 +115,18 @@ class SegmentReclaimTest : public ::testing::Test {
     return total;
   }
 
-  // Descriptors this process holds on files under the tier directory,
-  // including deleted ones (readlink then ends in " (deleted)").
+  // Descriptors this process holds on segment files under the tier directory,
+  // including deleted ones (readlink then ends in " (deleted)").  The lock file
+  // is not counted.
   size_t OpenFdsUnderDir() const {
     size_t n = 0;
     for (const auto& e : fs::directory_iterator("/proc/self/fd")) {
       std::error_code ec;
       const auto target = fs::read_symlink(e.path(), ec);
-      if (!ec && target.string().rfind(dir_.string(), 0) == 0) ++n;
+      if (!ec && target.string().rfind(dir_.string(), 0) == 0 &&
+          target.filename().string().rfind("segment_", 0) == 0) {
+        ++n;
+      }
     }
     return n;
   }

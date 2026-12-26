@@ -90,9 +90,12 @@ std::unique_ptr<SSDTier> MakeTier(const std::string& dir, size_t capacity, bool 
   return std::make_unique<SSDTier>(dir, capacity, cfg);
 }
 
+// The files in `dir`, without the lock file of the tier.
 size_t FilesIn(const std::string& dir) {
   size_t n = 0;
-  for (const auto& e : fs::directory_iterator(dir)) n += e.is_regular_file() ? 1 : 0;
+  for (const auto& e : fs::directory_iterator(dir)) {
+    n += e.is_regular_file() && e.path().filename() != "umbp_ssd.lock" ? 1 : 0;
+  }
   return n;
 }
 
