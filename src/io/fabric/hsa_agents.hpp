@@ -22,10 +22,16 @@
 #pragma once
 
 #include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
 
 #include <cstdint>
 #include <mutex>
 #include <vector>
+
+#ifdef HSA_AMD_MEMORY_COPY_OP_VERSION
+// Weak: a library built with these headers must still load on a ROCr without it (ROCm 7.2).
+#pragma weak hsa_amd_memory_async_batch_copy
+#endif
 
 namespace mori::io::fabric {
 
@@ -34,6 +40,10 @@ namespace mori::io::fabric {
 // SDMA fabric copy (sdma_copy.cpp) and UMBP's batch copy inside a node
 // (src/umbp/local/tiers/hsa_batch_copy.cpp). How a copy is cut into ops,
 // submitted, waited for and given up on stays with each of them.
+
+// Whether both the headers of this build and the running ROCr have the batch
+// copy; nothing may call it otherwise. Makes no HIP or HSA call.
+bool RocrHasBatchCopy();
 
 // HIP device ordinal -> HSA agent, and the host's agent.
 struct HsaAgents {

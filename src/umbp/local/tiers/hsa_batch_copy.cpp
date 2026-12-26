@@ -111,6 +111,7 @@ using mori::io::fabric::EnvAsks;
 using mori::io::fabric::GetHsaAgents;
 using mori::io::fabric::HsaAgents;
 using mori::io::fabric::HsaSignals;
+using mori::io::fabric::RocrHasBatchCopy;
 
 namespace {
 
@@ -164,13 +165,19 @@ int WaitFor(hsa_signal_t signal, uint64_t timestamp_hz) {
 
 }  // namespace
 
-bool HsaBatchCopyRequested() { return EnvAsks("UMBP_HBM_COPY_HSA"); }
+bool HsaBatchCopyRequested() { return RocrHasBatchCopy() && EnvAsks("UMBP_HBM_COPY_HSA"); }
 
 bool HsaBatchCopyAnyShape() { return EnvAsks("UMBP_HBM_COPY_HSA_FORCE"); }
 
 bool HsaBatchCopyEnabled() {
   static const bool enabled = [] {
-    if (!HsaBatchCopyRequested()) return false;
+    if (!EnvAsks("UMBP_HBM_COPY_HSA")) return false;
+    if (!RocrHasBatchCopy()) {
+      MORI_UMBP_WARN(
+          "[HsaBatchCopy] UMBP_HBM_COPY_HSA is set but this ROCr has no "
+          "hsa_amd_memory_async_batch_copy, keeping hipMemcpy");
+      return false;
+    }
     // gfx9 needs ROCr's back-to-back mode (HSA_SDMA_LINEAR_B2B=1).  On gfx1250 the mode that
     // fans the fragments out over the engines, HSA_SDMA_LINEAR_B2B=0, is about twice as fast
     // for fragments of 2 to 8 KiB, and back-to-back still works, only slower.
@@ -217,6 +224,14 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
 }
 
 void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count) {
+  if (!RocrHasBatchCopy()) {
+    for (size_t b = 0; b < count; ++b) {
+      batches[b].status = HsaCopyStatus::kNotTaken;
+      batches[b].error = "this ROCr has no hsa_amd_memory_async_batch_copy";
+      batches[b].seconds = 0;
+    }
+    return;
+  }
   const auto started = std::chrono::steady_clock::now();
   const HsaAgents& agents = GetHsaAgents();
   auto agent_of = [&agents](int device, hsa_agent_t* agent) {
