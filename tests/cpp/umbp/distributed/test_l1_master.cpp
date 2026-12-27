@@ -1298,6 +1298,24 @@ TEST_F(L1MasterTest, AKeyThatComesBackWhileTheStoreIsAboutToDropItIsNotOfferedBe
   ASSERT_TRUE(Eventually([&] { return store->Has("a"); }));
 }
 
+TEST_F(L1MasterTest, ABlockTheStoreKeptAfterAllIsOfferedOnceMore) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  store->Seed("a");
+  const auto used = Publish(d, {"a"});
+  PumpAll();
+  EXPECT_EQ(Victims(p, 10), std::vector<std::string>{"a"});
+  // The store does not drop it (somebody reads it), so nothing is reported. d
+  // waits for that report for ten seconds, then writes the block once.
+  Release(d, used);
+  EXPECT_TRUE(StaysUnwritten("never"));
+  EXPECT_EQ(store->Offers("a"), 0);
+  clock_ms += 11000;
+  ASSERT_TRUE(Eventually([&] { return Stats(d).unstored_slots == 0; }));
+  EXPECT_TRUE(StaysUnwritten("never"));
+  EXPECT_EQ(store->Offers("a"), 1);
+}
+
 TEST_F(L1MasterTest, WhatTheMasterDoesNotKnowOfYetIsNotWrittenAhead) {
   Server& p = Bring("p");
   const auto held = Publish(p, {"a"});
