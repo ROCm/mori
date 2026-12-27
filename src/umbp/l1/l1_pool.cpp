@@ -2020,10 +2020,20 @@ void PoolManager::RemoveWorker() {
         continue;
       }
       const auto entry = group->content.find(item.key);
+      // The newest copy that has landed. One its owner is still writing (it
+      // computes the block anew) does not stand in for the store's: it may
+      // never be finished.
+      const Holder* holder = nullptr;
+      if (entry != group->content.end()) {
+        for (size_t i = entry->second.size(); i > 0 && holder == nullptr; --i) {
+          const Holder& h = entry->second[i - 1];
+          if (Readable(*h.pool, h.pool->slots[h.slot])) holder = &h;
+        }
+      }
       // No pool holds it: not published yet (an engine publishes what it
       // loaded a moment later), or evicted already -- then the store's copy
       // is the only one. Tried again, and left alone if still not held.
-      if (entry == group->content.end() || entry->second.empty()) {
+      if (holder == nullptr) {
         if (item.tries + 1 < kRemoveTries) {
           pending_removes_.push_back(PendingRemove{space, std::move(item.key), now + kRemoveRetry,
                                                    static_cast<uint8_t>(item.tries + 1)});
@@ -2037,10 +2047,9 @@ void PoolManager::RemoveWorker() {
         ++removes_skipped_;
         continue;
       }
-      const Holder& holder = entry->second[entry->second.size() - 1];
-      ++holder.pool->slots[holder.slot].pins;
-      ++holder.pool->busy;
-      pinned.push_back(Pinned{holder.pool, holder.slot, item.tries});
+      ++holder->pool->slots[holder->slot].pins;
+      ++holder->pool->busy;
+      pinned.push_back(Pinned{holder->pool, holder->slot, item.tries});
       keys.push_back(std::move(item.key));
     }
     if (keys.empty()) continue;

@@ -1947,6 +1947,32 @@ TEST_F(L1StoreTest, LoadAndRemoveGivesUpTheCopyOfABlockLoadedIntoHeldSlots) {
   EXPECT_TRUE(Holds(0, back.slots[1], 2));
 }
 
+// Loaded, given up before the removal is due, and computed again: until that
+// has landed the store's copy is the only one there is.
+TEST_F(L1StoreTest, LoadAndRemoveWaitsForABlockThatIsStillBeingWritten) {
+  remove_on_load = true;
+  remove_delay_ms = 300;
+  Bring();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);
+  EvictAll(1);
+  AllocateResult held = manager->Allocate("p1", 1);
+  ASSERT_EQ(held.slots.size(), 1u);
+  ASSERT_TRUE(manager->Apply("p1", {Op{OpKind::kPublish, held.slots[0], "a"}}, /*stamp=*/5).ok);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  EXPECT_EQ(store->removed, 0);
+  EXPECT_EQ(store->Objects(), 1u);
+  // It has: the next try gives the store's copy up.
+  ASSERT_TRUE(manager->Commit("p1", 5).ok);
+  bool gone = false;
+  for (int i = 0; i < 12000 && !gone; ++i) {
+    gone = store->removed == 1;
+    if (!gone) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_TRUE(gone);
+}
+
 // Without the switch the same load leaves the store's copy where it is, and
 // the write of the block when it leaves L1 copies nothing.
 TEST_F(L1StoreTest, WithoutLoadAndRemoveABlockLoadedIntoHeldSlotsIsNotCopiedAgain) {
