@@ -1,8 +1,9 @@
 # Standalone UMBP process mode
 
 Multiple workers can share one pool without dividing host capacity by the
-worker count. The trade-off is another failure boundary. Server restarts can
-invalidate registrations across all workers. Size and supervise the pool
+worker count. The trade-off is another failure boundary: a server that
+restarts has lost the pool's contents and every worker's registrations, which
+the workers [renew](#a-server-that-restarts). Size and supervise the pool
 for the host, independently of the memory each worker maps.
 
 Prefer an externally managed server when workers have different lifetimes
@@ -11,6 +12,26 @@ the launching worker supplies the initial environment. A later connection
 cannot configure a process that is already serving other workers. The
 [server parser](../standalone/bin/standalone_server_main.cpp) owns deployment
 selection. See [configuration](runtime-env-vars.md).
+
+## A server that restarts
+
+Workers outlive their server. Each notices that it is gone, waits for one at
+the same address and registers its memory and its KV Indexer configuration
+again, from a thread of its own. Registering the KV cache of a GPU takes
+seconds, and an engine's scheduler thread must not spend them in a cache
+call, so nothing waits: until a worker is registered, puts are refused and
+reads and lookups miss. Lookups miss even where the server could answer them,
+because an engine loads what it is told exists, and a failed load can cost it
+the request. The [restart tests](../../../tests/cpp/umbp/distributed/test_sim.cpp)
+(`SimRestartTest`) cover the steps in between.
+
+The cache starts empty. External KV reports are not repeated: the worker's
+identity returns with its registration, and what it had reported is still
+there only if the master did not expire it meanwhile. Starting a new server
+is the supervisor's part. A put or get has no client timeout, since the
+server may use the caller's memory until it answers. For the same reason a
+call that the server's death cuts off fails 100 ms later: remote data the
+server had asked for can arrive until the kernel has taken its NIC queues down.
 
 ## 5.3 Shutdown
 
@@ -35,5 +56,17 @@ The shared pool identifies a server. External KV identifies state held by
 an individual worker. Collapsing these identities could attribute one
 worker's blocks to a sibling. A heartbeat issued by the
 [identity client](../standalone/external_kv_identity_client.cpp) in a
-surviving server alone cannot establish that the worker is alive. Account
-for abnormal worker exit when interpreting external cache hits.
+surviving server alone cannot establish that the worker is alive; its
+[lifeline](#worker-exit) does.
+
+## Worker exit
+
+Before it registers memory a worker opens a lifeline, a connection to the
+descriptor socket that it holds for as long as it lives. The kernel closes it
+however the worker exits, and the server then releases what the worker had
+registered, as if it had deregistered. Otherwise the server's mapping would
+keep a dead worker's GPU memory allocated, so that an engine restarted on
+that GPU finds it taken, and the worker's external KV identity would go on
+heartbeating for blocks that are gone. A worker that forks shares its
+lifeline with the child: its exit is noticed once both have exited. An older
+server refuses the lifeline, and the worker goes on without one.

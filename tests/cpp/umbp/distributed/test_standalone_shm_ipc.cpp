@@ -19,11 +19,15 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include <fcntl.h>
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -31,6 +35,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -44,10 +49,49 @@
 #include "umbp/umbp_client.h"
 #include "umbp_standalone.grpc.pb.h"
 
+extern char** environ;
+
 namespace mori::umbp {
 namespace {
 
 using test::ClassNumber;
+
+// This test binary again, running only `test`, with `env` added to the
+// environment. For the side of a test that needs a process of its own.
+pid_t SpawnSelf(const std::string& test, const std::vector<std::string>& env) {
+  std::vector<std::string> vars = env;
+  for (char** var = environ; *var != nullptr; ++var) vars.emplace_back(*var);
+  std::vector<char*> envp;
+  for (auto& var : vars) envp.push_back(var.data());
+  envp.push_back(nullptr);
+  std::string exe = "/proc/self/exe", filter = "--gtest_filter=" + test,
+              disabled = "--gtest_also_run_disabled_tests";
+  char* argv[] = {exe.data(), filter.data(), disabled.data(), nullptr};
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+  pid_t pid = -1;
+  if (posix_spawn(&pid, exe.c_str(), &actions, nullptr, argv, envp.data()) != 0) pid = -1;
+  posix_spawn_file_actions_destroy(&actions);
+  return pid;
+}
+
+// How many host buffers this process maps.
+int HostBufferMappings() {
+  std::ifstream maps("/proc/self/maps");
+  int count = 0;
+  for (std::string line; std::getline(maps, line);)
+    count += line.find("memfd:umbp_host_buffer") != std::string::npos;
+  return count;
+}
+
+bool AwaitHostBufferMappings(int count) {
+  for (int i = 0; i < 500; ++i) {
+    if (HostBufferMappings() == count) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return false;
+}
 
 TEST(StandaloneShmIpcTest, AnonymousShmRegistryLookupMapsSameMemory) {
   HostMemAllocator allocator;
@@ -311,6 +355,78 @@ TEST(StandaloneShmIpcTest, WorkerRegistrationUsesNonZeroOffsetsAndCanReregister)
   client->DeregisterMemory(reinterpret_cast<uintptr_t>(handle.ptr));
   client->Close();
   allocator.Free(handle);
+}
+
+// Whether this process still maps a host buffer at `base`.
+bool MapsHostBufferAt(uintptr_t base) {
+  std::ifstream maps("/proc/self/maps");
+  for (std::string line; std::getline(maps, line);)
+    if (line.find("memfd:umbp_host_buffer") != std::string::npos &&
+        std::stoull(line.substr(0, line.find('-')), nullptr, 16) == base)
+      return true;
+  return false;
+}
+
+// A worker hands its shm over again to a restarted server, and keeps no extra
+// hold on the allocation for having done so.
+TEST(StandaloneShmIpcTest, WorkerHandsItsShmOverAgainAfterTheServerRestarts) {
+  const std::string address =
+      "unix:///tmp/umbp_standalone_restart_" + std::to_string(getpid()) + ".grpc.sock";
+  UMBPConfig cfg;
+  cfg.dram.capacity_bytes = 1 << 20;
+  cfg.ssd.enabled = false;
+  cfg.standalone_process.emplace().address = address;
+  auto server = std::make_unique<standalone::StandaloneServer>(cfg, address);
+  ASSERT_TRUE(server->Start());
+  std::thread run([s = server.get()] { s->Run(); });
+  auto client = CreateUMBPClient(cfg);
+  HostMemAllocator allocator;
+  HostBufferOptions opts;
+  opts.backing = HostBufferBacking::kAnonymousShm;
+  HostBufferHandle handle = allocator.Alloc(4096, opts);
+  const auto base = reinterpret_cast<uintptr_t>(handle.ptr);
+  auto* bytes = static_cast<unsigned char*>(handle.ptr);
+  ASSERT_TRUE(client->RegisterMemory(base, handle.mapped_size));
+  // One the application frees while it is registered, which must not keep the
+  // other from being registered again.
+  HostBufferHandle freed = allocator.Alloc(4096, opts);
+  const auto freed_base = reinterpret_cast<uintptr_t>(freed.ptr);
+  ASSERT_TRUE(client->RegisterMemory(freed_base, freed.mapped_size));
+  allocator.Free(freed);
+  ASSERT_TRUE(MapsHostBufferAt(freed_base));
+
+  // Leaves a key handle of this server with the client.
+  std::memset(bytes, 0x11, 16);
+  ASSERT_TRUE(client->Put("key", base, 16));
+  const auto ranged_get = [&](const std::string& key) -> bool {
+    return client->BatchGetRanges({key}, {{base + 16}}, {{16}}, {{0}}).front();
+  };
+  ASSERT_TRUE(ranged_get("key"));
+
+  server->Shutdown();
+  run.join();
+  server = std::make_unique<standalone::StandaloneServer>(cfg, address);
+  ASSERT_TRUE(server->Start());
+  run = std::thread([s = server.get()] { s->Run(); });
+  std::memset(bytes, 0x5a, 16);
+  bool stored = false;  // the first calls can find the channel still reconnecting
+  for (int i = 0; i < 500 && !(stored = client->Put("after", base, 16)); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  ASSERT_TRUE(stored);
+  EXPECT_FALSE(MapsHostBufferAt(freed_base));
+  ASSERT_TRUE(client->Get("after", base + 16, 16));
+  EXPECT_EQ(std::memcmp(bytes, bytes + 16, 16), 0);
+  // The new server numbers its handles from the start again.
+  EXPECT_TRUE(ranged_get("after"));
+  EXPECT_FALSE(ranged_get("key"));
+  EXPECT_EQ(std::memcmp(bytes, bytes + 16, 16), 0);
+
+  client->Close();
+  ASSERT_TRUE(MapsHostBufferAt(base));
+  allocator.Free(handle);
+  EXPECT_FALSE(MapsHostBufferAt(base));  // no registration holds it any more
+  server->Shutdown();
+  run.join();
 }
 
 TEST(StandaloneShmIpcTest, WorkerRegistrationResolvesAcrossMultipleRegions) {
@@ -690,6 +806,80 @@ TEST(StandaloneShmIpcTest, ShutdownDoesNotHangOnHalfOpenFdConnection) {
   server_thread.join();
   unlink(grpc_path.c_str());
   unlink(fd_path.c_str());
+}
+
+// The client process of the two tests below.
+TEST(StandaloneShmIpcTest, DISABLED_RegisterThenExit) {
+  const char* address = std::getenv("UMBP_TEST_CLIENT_ADDRESS");
+  if (address == nullptr) GTEST_SKIP() << "started by another test only";
+  UMBPConfig cfg;
+  cfg.dram.capacity_bytes = 1 << 20;
+  cfg.ssd.enabled = false;
+  cfg.standalone_process.emplace().address = address;
+  auto client = CreateUMBPClient(cfg);
+  HostMemAllocator allocator;
+  HostBufferOptions opts;
+  opts.backing = HostBufferBacking::kAnonymousShm;
+  opts.prefault = false;
+  HostBufferHandle handle = allocator.Alloc(4096, opts);
+  const auto base = reinterpret_cast<uintptr_t>(handle.ptr);
+  const bool registered =
+      client->RegisterMemory(base, handle.mapped_size) && client->Put("registered", base, 16);
+  if (registered && std::getenv("UMBP_TEST_CLIENT_STAYS") != nullptr) pause();
+  _exit(registered ? 0 : 1);  // no Close(), as when a worker crashes
+}
+
+TEST(StandaloneShmIpcTest, ServerReleasesTheMemoryOfAClientThatExited) {
+  const std::string address =
+      "unix:///tmp/umbp_standalone_exited_" + std::to_string(getpid()) + ".grpc.sock";
+  UMBPConfig cfg;
+  cfg.dram.capacity_bytes = 1 << 20;
+  cfg.ssd.enabled = false;
+  standalone::StandaloneServer server(cfg, address);
+  ASSERT_TRUE(server.Start());
+  std::thread run([&] { server.Run(); });
+
+  const int before = HostBufferMappings();
+  const pid_t child = SpawnSelf("StandaloneShmIpcTest.DISABLED_RegisterThenExit",
+                                {"UMBP_TEST_CLIENT_ADDRESS=" + address});
+  ASSERT_GT(child, 0);
+  int status = 0;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);  // the server mapped its buffer
+  EXPECT_TRUE(AwaitHostBufferMappings(before));
+
+  server.Shutdown();
+  run.join();
+}
+
+// The client registers again with a restarted server, which has to notice its exit as well.
+TEST(StandaloneShmIpcTest, RestartedServerReleasesTheMemoryOfAClientThatExited) {
+  const std::string address =
+      "unix:///tmp/umbp_standalone_exited_later_" + std::to_string(getpid()) + ".grpc.sock";
+  UMBPConfig cfg;
+  cfg.dram.capacity_bytes = 1 << 20;
+  cfg.ssd.enabled = false;
+  auto server = std::make_unique<standalone::StandaloneServer>(cfg, address);
+  ASSERT_TRUE(server->Start());
+  const int before = HostBufferMappings();
+  const pid_t child =
+      SpawnSelf("StandaloneShmIpcTest.DISABLED_RegisterThenExit",
+                {"UMBP_TEST_CLIENT_ADDRESS=" + address, "UMBP_TEST_CLIENT_STAYS=1"});
+  ASSERT_GT(child, 0);
+  cfg.standalone_process.emplace().address = address;
+  auto observer = CreateUMBPClient(cfg);
+  for (int i = 0; i < 500 && !observer->Exists("registered"); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_EQ(HostBufferMappings(), before + 1);
+  server->Shutdown();
+  EXPECT_TRUE(AwaitHostBufferMappings(before));
+  server = std::make_unique<standalone::StandaloneServer>(cfg, address);
+  EXPECT_TRUE(server->Start());
+  EXPECT_TRUE(AwaitHostBufferMappings(before + 1));
+  kill(child, SIGKILL);
+  waitpid(child, nullptr, 0);
+  EXPECT_TRUE(AwaitHostBufferMappings(before));
+  server->Shutdown();
 }
 
 // If the server forgets a handle, retry with the original keys. Never read a different key set.

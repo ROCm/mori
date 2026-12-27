@@ -26,9 +26,11 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "umbp/sim/trace.h"
@@ -147,15 +149,56 @@ class StandaloneProcessClient : public IUMBPClient {
   bool OffsetForLocked(uintptr_t ptr, size_t size, uint64_t* offset, uint64_t* region_base) const;
   // Not const: a successful Ping is where the server's backend mode and ranged
   // capability become known, and they are cached on the client.
+  bool Ping();
   bool WaitReady(int timeout_ms);
   void MaybeAutoStart();
   std::string ClientId();
+  // Opens the lifeline the server reclaims this client's memory by, or
+  // replaces one the server closed. Call ahead of a registration, so that no
+  // exit after it goes unnoticed, with op_mutex_ held as Attach or
+  // RegisterMemory hold it.
+  void EnsureLifeline();
   void DeregisterMemoryLocked();
   bool RegisterDeviceMemory(uintptr_t ptr, size_t size, int device_id);
   // A HIP GEM allocator buffer: hands the server its dma-buf instead of an IPC handle.
   bool RegisterGemDeviceMemory(uintptr_t ptr, size_t size, uintptr_t alloc_base, size_t alloc_size,
                                int device_id, int dmabuf_fd);
   bool RegisterHostShmMemory(uintptr_t ptr, size_t size);
+
+  enum class RegionKind { kHostShm, kGpuIpc, kVirtual };
+
+  // A hybrid worker can register several non-contiguous host or GPU regions.
+  // `base` is the worker VA used as region_base in data requests.
+  struct RegisteredRegion {
+    uintptr_t base = 0;
+    size_t size = 0;
+    RegionKind kind = RegionKind::kHostShm;
+    int device_id = -1;  // -1 for host memory
+  };
+
+  // ---- A server that restarts under this client ----
+  //
+  // The new server holds nothing of what was registered with the old one. One
+  // thread notices, waits for it and registers everything again. No call waits
+  // for that, since it takes seconds where a whole GPU KV cache is registered:
+  // until it is done puts are refused, and reads and lookups miss. Lookups have
+  // to, even where the server could answer them: an engine loads what it is told
+  // it has, and a load that fails costs it the request.
+  void WatchServer();
+  // Registers everything with the server as it is now.
+  bool Attach();
+  // Drops a region whose memory the application freed without a word.
+  bool ForgetIfFreed(const RegisteredRegion& region);
+  // Makes a call the server serves only to a client it knows. client_unknown in
+  // the answer is a restart WatchServer has not noticed yet. Call with op_mutex_
+  // held.
+  template <typename Method, typename Request, typename Response>
+  grpc::Status CallAttached(Method method, const Request& req, Response& resp);
+  bool Unavailable() const { return closing_ || !attached_; }
+
+  std::atomic<bool> attached_{true};
+  std::mutex watcher_mu_;  // for the join
+  std::thread watcher_;
 
   class MemoryExporter;
   class RealMemoryExporter;
@@ -173,22 +216,15 @@ class StandaloneProcessClient : public IUMBPClient {
   mutable std::shared_mutex op_mutex_;
   std::atomic<bool> closing_{false};
   bool closed_ = false;
-  UMBPDeploymentMode backend_mode_ = UMBPDeploymentMode::StandaloneProcess;
-  bool supports_ranged_io_ = false;
-
-  enum class RegionKind { kHostShm, kGpuIpc, kVirtual };
-
-  // A hybrid worker can register several non-contiguous host or GPU regions.
-  // `base` is the worker VA used as region_base in data requests.
-  struct RegisteredRegion {
-    uintptr_t base = 0;
-    size_t size = 0;
-    RegionKind kind = RegionKind::kHostShm;
-  };
+  int lifeline_fd_ = -1;  // see EnsureLifeline
+  std::atomic<UMBPDeploymentMode> backend_mode_{UMBPDeploymentMode::StandaloneProcess};
+  std::atomic<bool> supports_ranged_io_{false};
 
   mutable std::mutex registration_mu_;
   std::string client_id_;
   std::vector<RegisteredRegion> regions_;
+
+  std::optional<::umbp::StandaloneKvIndexerConfig> kv_indexer_request_;
 
   // Reuse key lists across layer groups to avoid serializing them repeatedly.
   // Matching is by full equality of the key vector, not by hash, so nothing

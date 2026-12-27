@@ -34,8 +34,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <limits>
+#include <mutex>
 #include <thread>
 #include <tuple>
 
@@ -79,6 +81,70 @@ class ScopedEnv {
   const char* key_;
   std::optional<std::string> old_;
 };
+
+// Forwards a standalone client's calls to its server. The hook decides whether
+// and when each call is forwarded; `key` is a put's first key.
+class StandaloneProxy final : public ::umbp::UMBPStandalone::Service {
+ public:
+  using Hook = std::function<grpc::Status(const std::string& method, const std::string& key,
+                                          const std::function<grpc::Status()>& forward)>;
+
+  StandaloneProxy(const std::string& address, const std::string& target) {
+    Connect(target);
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort(address, grpc::InsecureServerCredentials());
+    builder.RegisterService(this);
+    server_ = builder.BuildAndStart();
+  }
+  ~StandaloneProxy() override { server_->Shutdown(std::chrono::system_clock::now() + 1s); }
+  // A new channel per server process, so the restarted one is reached at once.
+  void Connect(const std::string& target, Hook hook = {}) {
+    std::lock_guard<std::mutex> lock(mu_);
+    stub_ = ::umbp::UMBPStandalone::NewStub(
+        grpc::CreateChannel(target, grpc::InsecureChannelCredentials()));
+    hook_ = std::move(hook);
+  }
+
+#define FORWARD(Method, Request, Response, key)                               \
+  grpc::Status Method(grpc::ServerContext*, const ::umbp::Request* request,   \
+                      ::umbp::Response* response) override {                  \
+    return Call(#Method, key, [&](auto& stub, grpc::ClientContext* context) { \
+      return stub.Method(context, *request, response);                        \
+    });                                                                       \
+  }
+  FORWARD(Ping, Empty, PingResponse, "")
+  FORWARD(BatchPut, BatchDataRequest, BatchBoolResponse, request->keys(0))
+  FORWARD(Get, GetRequest, BoolResponse, request->key())
+  FORWARD(ConfigureKvIndexer, StandaloneKvIndexerConfig, BoolResponse, "")
+  FORWARD(RegisterMemory, RegisterMemoryRequest, BoolResponse, "")
+  FORWARD(DeregisterMemory, DeregisterMemoryRequest, Empty, "")
+#undef FORWARD
+
+ private:
+  template <class Rpc>
+  grpc::Status Call(const char* method, const std::string& key, Rpc rpc) {
+    std::unique_lock<std::mutex> lock(mu_);
+    const auto hook = hook_;
+    const auto stub = stub_;
+    lock.unlock();
+    const std::function<grpc::Status()> forward = [&] {
+      grpc::ClientContext context;
+      return rpc(*stub, &context);
+    };
+    return hook ? hook(method, key, forward) : forward();
+  }
+
+  std::mutex mu_;
+  std::shared_ptr<::umbp::UMBPStandalone::Stub> stub_;
+  Hook hook_;
+  std::unique_ptr<grpc::Server> server_;
+};
+
+// A block hash must keep the same keys, so each key gets its own.
+std::vector<KvBlockMetadata> BlockPerKey(const std::vector<std::string>& keys) {
+  const auto hash = static_cast<int64_t>(std::hash<std::string>{}(keys.front()) >> 1);
+  return {{hash, std::nullopt, 16, {{1, keys}}}};
+}
 
 class SimTest : public ::testing::Test {
  protected:
@@ -777,6 +843,176 @@ TEST_F(SimTest, StandaloneLookupsReportMissesOnceTheLookupTimeoutPasses) {
   EXPECT_TRUE(lookups.get());
 }
 
+// A client with two regions and a KV Indexer configuration, reaching its server
+// through a proxy, so a test can restart the server and steer the restore.
+class SimRestartTest : public SimTest {
+ protected:
+  void SetUp() override {
+    SimTest::SetUp();
+    target_ = "unix:" + dir_ + "/target.sock";
+    server_ = std::make_unique<standalone::StandaloneServer>(Config(), target_);
+    ASSERT_TRUE(server_->Start());
+    auto rank = RankConfig();
+    rank.standalone_process->startup_timeout_ms = 1000;  // also bounds each registration
+    proxy_ = std::make_unique<StandaloneProxy>(rank.standalone_process->address, target_);
+    client_ = CreateUMBPClient(rank);
+    client_->ConfigureKvIndexer({"127.0.0.1:1", "sim-pool", 10, BlockPerKey});
+    ptr_ = Buffer(2 * kPage);
+    ASSERT_TRUE(client_->RegisterMemory(ptr_, kPage));
+    ASSERT_TRUE(client_->RegisterMemory(ptr_ + kPage, kPage));
+  }
+  void TearDown() override {
+    if (proxy_) proxy_->Connect(target_);  // drops the hook and the locals it refers to
+    client_.reset();
+    proxy_.reset();
+    server_.reset();
+    SimTest::TearDown();
+  }
+  void Restart(StandaloneProxy::Hook hook) {
+    server_->Shutdown();
+    server_ = std::make_unique<standalone::StandaloneServer>(Config(), target_);
+    ASSERT_TRUE(server_->Start());
+    proxy_->Connect(target_, std::move(hook));
+  }
+  std::string target_;
+  std::unique_ptr<standalone::StandaloneServer> server_;
+  std::unique_ptr<StandaloneProxy> proxy_;
+  std::unique_ptr<IUMBPClient> client_;
+  uintptr_t ptr_ = 0;
+};
+
+TEST_F(SimRestartTest, NoCallWaitsWhileTheClientRegistersAgain) {
+  std::atomic<bool> registering{false}, release{false};
+  Restart([&](const std::string& method, const std::string&, const auto& forward) {
+    if (method == "RegisterMemory") {
+      registering = true;
+      while (!release) std::this_thread::sleep_for(1ms);
+    }
+    return forward();
+  });
+  auto start = Clock::now();
+  EXPECT_FALSE(client_->Put("first", ptr_, kPage));  // tells the client of the restart
+  EXPECT_LT(Clock::now() - start, 100ms);
+  ASSERT_TRUE(Await([&] { return registering.load(); }));
+  start = Clock::now();
+  EXPECT_FALSE(client_->Put("second", ptr_, kPage));
+  EXPECT_FALSE(client_->Get("second", ptr_, kPage));
+  EXPECT_FALSE(client_->Exists("second"));
+  EXPECT_EQ(client_->BatchExistsConsecutive({"second"}), 0u);
+  EXPECT_LT(Clock::now() - start, 100ms);
+  release = true;
+  EXPECT_TRUE(Await([&] { return client_->Put("third", ptr_ + kPage, kPage); }));
+}
+
+// What the dead server had asked its NIC for can still arrive in that memory.
+TEST_F(SimRestartTest, CallCutOffByTheServersDeathKeepsItsMemoryAMomentLonger) {
+  Restart([](const std::string& method, const std::string&, const auto& forward) {
+    return method == "Get" ? grpc::Status(grpc::StatusCode::UNAVAILABLE, "killed") : forward();
+  });
+  EXPECT_FALSE(client_->Put("key", ptr_, kPage));  // tells the client of the restart
+  ASSERT_TRUE(Await([&] { return client_->Put("key", ptr_, kPage); }));
+  const auto start = Clock::now();
+  EXPECT_FALSE(client_->Get("key", ptr_, kPage));
+  EXPECT_GE(Clock::now() - start, 100ms);
+}
+
+TEST_F(SimRestartTest, ClientRegistersAgainAfterARegionWentUnanswered) {
+  // The second registration gets no answer within the client's timeout. Holding
+  // the first region, the server then knows the client in part.
+  std::atomic<int> registrations{0};
+  Restart([&](const std::string& method, const std::string&, const auto& forward) {
+    if (method == "RegisterMemory" && ++registrations == 2) std::this_thread::sleep_for(3s);
+    return forward();
+  });
+  EXPECT_FALSE(client_->Put("first", ptr_, kPage));
+  Await([&] { return registrations == 2; });
+  EXPECT_FALSE(client_->Put("first", ptr_, kPage));
+  Await([&] { return registrations == 4; });
+  EXPECT_TRUE(Await([&] { return client_->Put("second", ptr_ + kPage, kPage); }));
+  EXPECT_EQ(registrations.load(), 4);
+}
+
+TEST_F(SimRestartTest, ClientRegistersAgainAfterARestartBetweenTwoRegions) {
+  // The server restarts again once the first region is in, so registering seems
+  // to succeed while the new process lacks that region.
+  std::atomic<bool> restarted{false};
+  Restart([&](const std::string& method, const std::string&, const auto& forward) {
+    const auto status = forward();
+    if (method == "RegisterMemory" && !restarted.exchange(true)) Restart(nullptr);
+    return status;
+  });
+  EXPECT_FALSE(client_->Put("first", ptr_, kPage));
+  EXPECT_TRUE(Await([&] { return client_->Put("second", ptr_, kPage); }));
+  EXPECT_TRUE(restarted);
+  EXPECT_TRUE(client_->Put("third", ptr_ + kPage, kPage));
+}
+
+TEST_F(SimRestartTest, ClientConfiguresTheKvIndexerAgainUntilThatSucceeds) {
+  std::atomic<int> configures{0};
+  Restart([&](const std::string& method, const std::string&, const auto& forward) {
+    if (method == "ConfigureKvIndexer" && ++configures == 1)
+      return grpc::Status(grpc::StatusCode::UNAVAILABLE, "refused once");
+    return forward();
+  });
+  bool stored = false;
+  EXPECT_NO_THROW(stored = Await([&] { return client_->Put("key", ptr_, kPage); }));
+  EXPECT_TRUE(stored);
+  EXPECT_EQ(configures.load(), 2);
+}
+
+// Such a put can be under way when the server restarts, and has to be refused
+// rather than called invalid, which the client throws at the engine.
+TEST_F(SimRestartTest, ServerWithoutTheKvIndexerRefusesMetadataPuts) {
+  Restart(nullptr);
+  auto stub = ::umbp::UMBPStandalone::NewStub(
+      grpc::CreateChannel(target_, grpc::InsecureChannelCredentials()));
+  {
+    grpc::ClientContext context;
+    ::umbp::RegisterMemoryRequest request;
+    request.set_client_id("raw");
+    request.set_worker_base(ptr_);
+    request.set_size(kPage);
+    request.set_kind(::umbp::MEMORY_KIND_VIRTUAL);
+    request.set_device_id(-1);
+    ::umbp::BoolResponse response;
+    ASSERT_TRUE(stub->RegisterMemory(&context, request, &response).ok() && response.ok());
+  }
+  grpc::ClientContext context;
+  ::umbp::BatchDataRequest request;
+  request.set_client_id("raw");
+  request.add_keys("key");
+  request.add_shm_offsets(0);
+  request.add_sizes(kPage);
+  request.add_region_bases(ptr_);
+  request.add_kv_blocks()->set_hash(1);
+  ::umbp::BatchBoolResponse response;
+  ASSERT_TRUE(stub->BatchPut(&context, request, &response).ok());
+  EXPECT_TRUE(response.client_unknown());
+  ASSERT_EQ(response.ok_size(), 1);
+  EXPECT_FALSE(response.ok(0));
+}
+
+TEST_F(SimRestartTest, MemoryDeregisteredDuringTheOutageStaysOut) {
+  server_->Shutdown();
+  proxy_.reset();
+  EXPECT_NO_THROW(client_->DeregisterMemory(ptr_));
+  proxy_ = std::make_unique<StandaloneProxy>(RankConfig().standalone_process->address, target_);
+  Restart(nullptr);
+  // The indexer configuration comes after the regions would have.
+  EXPECT_TRUE(Await([&] { return client_->RegisterMemory(ptr_ + kPage, kPage); }));
+  EXPECT_TRUE(Await([&] { return client_->Put("other", ptr_ + kPage, kPage); }));
+  EXPECT_FALSE(client_->Put("key", ptr_, kPage));
+}
+
+TEST_F(SimRestartTest, CallsAfterCloseAreRefused) {
+  client_->Close();
+  EXPECT_FALSE(client_->ReportExternalKvBlocks({"hash"}, TierType::HBM));
+  EXPECT_FALSE(client_->RevokeExternalKvBlocks({"hash"}, TierType::HBM));
+  EXPECT_FALSE(client_->RevokeAllExternalKvBlocksAtTier(TierType::HBM));
+  EXPECT_TRUE(client_->MatchExternalKv({"hash"}).empty());
+  EXPECT_TRUE(client_->GetExternalKvHitCounts({"hash"}).empty());
+}
+
 TEST_F(SimTest, StandaloneRejectsMismatchedModes) {
   for (bool sim : {false, true}) {
     auto config = Config();
@@ -1363,6 +1599,36 @@ TEST_F(SimClusterTest, StandaloneServerStartsWhileItsPredecessorsRecordLives) {
   ASSERT_TRUE(owner->Flush());
   auto reader = Client(Node("reader"), /*use_standalone=*/false);
   EXPECT_TRUE(Await([&] { return reader->Exists("key"); }));
+}
+
+// A worker that makes no call finds its server again, and with it its place at the master; what
+// the server can do is learned anew.
+TEST_F(SimClusterTest, IdleWorkerFindsItsRestartedServer) {
+  const auto address = RankConfig().standalone_process->address;
+  auto config = Node("server");
+  auto server = std::make_unique<standalone::StandaloneServer>(config, address);
+  ASSERT_TRUE(server->Start());
+  auto rank = RankConfig();
+  rank.standalone_process->worker_node_id = "worker";
+  rank.standalone_process->worker_node_address = "127.0.0.1";
+  auto client = CreateUMBPClient(rank);
+  ASSERT_TRUE(client->RegisterMemory(ptr_, kPage));
+  EXPECT_TRUE(client->SupportsRangedIO());
+  const auto registered = [&] {
+    const auto worker = master_->GetClient("worker");
+    return worker.has_value() && worker->status == ClientStatus::ALIVE;
+  };
+  ASSERT_TRUE(registered());
+
+  server->Shutdown();
+  ASSERT_FALSE(registered());
+  config.distributed->ranged_scratch_size = 0;
+  server = std::make_unique<standalone::StandaloneServer>(config, address);
+  ASSERT_TRUE(server->Start());
+  EXPECT_TRUE(Await(registered));
+  EXPECT_FALSE(client->SupportsRangedIO());
+  EXPECT_TRUE(Await([&] { return client->ReportExternalKvBlocks({"hash"}, TierType::HBM); }));
+  EXPECT_EQ(client->MatchExternalKv({"hash"}).size(), 1u);
 }
 
 TEST_P(SimClusterApiTest, RemoteRangedIoRequiresScratch) {
