@@ -1608,9 +1608,117 @@ TEST_F(L1MasterTest, ADropBeforeTheMasterKnewWhatThePoolsHoldIsNotMissed) {
   EXPECT_EQ(store->Offers("a"), 2);
 }
 
-// ---- Finding a block: "dst" reads from "s1" and "s2".
+// ---- A copy whose content is still being written.
 
-// Random runs. Servers publish, load, evict and lose their session; the store
+TEST_F(L1MasterTest, AKeyIsSaidToBeHeldOnceItsContentHasLanded) {
+  Server& p = Bring("p");
+  const auto slots = p.pools->Allocate("p", 2).slots;
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kPublish, slots[0], "a"}}, /*stamp=*/5).ok);
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kPublish, slots[1], "b"}}, /*stamp=*/6).ok);
+  PumpAll();
+  EXPECT_EQ(directory->HeldBy(Space(p), "a"), std::vector<std::string>{});
+  ASSERT_TRUE(p.pools->Commit("p", 5).ok);
+  PumpAll();
+  EXPECT_EQ(directory->HeldBy(Space(p), "a"), std::vector<std::string>{"p"});
+  EXPECT_EQ(directory->HeldBy(Space(p), "b"), std::vector<std::string>{});
+  // One that is given up before it has landed was never there.
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kPublish, slots[1], "c"}}, /*stamp=*/7).ok);
+  ASSERT_TRUE(p.pools->Commit("p", 6).ok);
+  PumpAll();
+  EXPECT_EQ(directory->HeldBy(Space(p), "b"), std::vector<std::string>{});
+  EXPECT_EQ(directory->HeldBy(Space(p), "c"), std::vector<std::string>{});
+  ASSERT_TRUE(p.pools->Commit("p", 7).ok);
+  PumpAll();
+  EXPECT_EQ(directory->HeldBy(Space(p), "c"), std::vector<std::string>{"p"});
+}
+
+TEST_F(L1MasterTest, AKeyIsNotLeftToAServerWhoseCopyHasNotLanded) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  const auto slots = d.pools->Allocate("d", 1).slots;
+  ASSERT_TRUE(d.pools->Apply("d", {{OpKind::kPublish, slots[0], "a"}}, /*stamp=*/5).ok);
+  PumpAll();
+  // d's owner is still writing the block, and may die before it is done: p's
+  // copy is the only one there is.
+  Cache(p, {"a"});
+  ASSERT_TRUE(Eventually([&] { return store->Has("a"); }));
+  EXPECT_EQ(Stats(p).left_to_peer_slots, 0u);
+  EXPECT_EQ(Stats(p).written_ahead_slots, 1u);
+}
+
+TEST_F(L1MasterTest, OfAKeyWithOnlyACopyStillBeingWrittenTheMasterHearsThatItIsGone) {
+  ServerOptions eager;
+  eager.ahead = 0.0;
+  Server& p = Bring("p", eager);
+  Attach(p, "p2");
+  PumpAll();
+  const auto held = Publish(p, {"a"});
+  const auto slots = p.pools->Allocate("p2", 1).slots;
+  ASSERT_TRUE(p.pools->Apply("p2", {{OpKind::kPublish, slots[0], "a"}}, /*stamp=*/5).ok);
+  PumpAll();
+  EXPECT_EQ(directory->HeldBy(Space(p), "a"), std::vector<std::string>{"p"});
+  // The copy that could be read goes: what is left nobody can read yet.
+  Release(p, held);
+  EvictAll(p);
+  PumpAll();
+  EXPECT_EQ(directory->HeldBy(Space(p), "a"), std::vector<std::string>{});
+  ASSERT_TRUE(p.pools->Commit("p2", 5).ok);
+  PumpAll();
+  EXPECT_EQ(directory->HeldBy(Space(p), "a"), std::vector<std::string>{"p"});
+  // The same of a block computed again into another slot of the same pool.
+  const auto again = p.pools->Allocate("p2", 1).slots;
+  ASSERT_TRUE(p.pools->Apply("p2", {{OpKind::kPublish, again[0], "a"}}, /*stamp=*/6).ok);
+  PumpAll();
+  EXPECT_EQ(directory->HeldBy(Space(p), "a"), std::vector<std::string>{});
+  ASSERT_TRUE(p.pools->Commit("p2", 6).ok);
+  PumpAll();
+  EXPECT_EQ(directory->HeldBy(Space(p), "a"), std::vector<std::string>{"p"});
+}
+
+TEST_F(L1MasterTest, WhatTheMasterSaidOfAKeyGoesWithTheCopyItWasSaidOf) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  Attach(p, "p2");
+  PumpAll();
+  const auto used = Publish(d, {"a"});
+  PumpAll();
+  // p's copy is left to d, and goes while another pool of p's is having the
+  // block written.
+  Cache(p, {"a"});
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1; }));
+  const auto slots = p.pools->Allocate("p2", 1).slots;
+  ASSERT_TRUE(p.pools->Apply("p2", {{OpKind::kPublish, slots[0], "a"}}, /*stamp=*/5).ok);
+  EvictAll(p);
+  ASSERT_TRUE(p.pools->Commit("p2", 5).ok);
+  PumpAll();
+  EXPECT_EQ(directory->HeldBy(Space(p), "a"), (std::vector<std::string>{"d", "p"}));
+  // That copy is p's to write: d is left the key on its account, and goes.
+  Release(d, used);
+  ASSERT_TRUE(Eventually([&] { return Stats(d).left_to_peer_slots == 1; }));
+  EvictAll(d);
+  PumpAll();
+  ASSERT_FALSE(store->Has("a"));
+  ASSERT_TRUE(p.pools->Apply("p2", {{OpKind::kRelease, slots[0], ""}}).ok);
+  ASSERT_EQ(p.pools->Allocate("p2", kSlots).slots.size(), kSlots);
+  EXPECT_TRUE(store->Has("a"));
+}
+
+TEST_F(L1MasterTest, ANewSessionSaysWhatHasNotLandedYetWhenItHas) {
+  Server& p = Bring("p");
+  const auto slots = p.pools->Allocate("p", 2).slots;
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kPublish, slots[0], "a"}}).ok);
+  p.pools->MasterLost();
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kPublish, slots[1], "b"}}, /*stamp=*/5).ok);
+  PumpAll();
+  EXPECT_EQ(directory->HeldBy(Space(p), "a"), std::vector<std::string>{"p"});
+  EXPECT_EQ(directory->HeldBy(Space(p), "b"), std::vector<std::string>{});
+  ASSERT_TRUE(p.pools->Commit("p", 5).ok);
+  PumpAll();
+  EXPECT_EQ(directory->HeldBy(Space(p), "b"), std::vector<std::string>{"p"});
+}
+
+// Random runs. Servers publish, load, evict and lose their session; the
+// content of some blocks lands some steps after they were published; the store
 // drops blocks, on a node whose server holds them (the master hearing of it
 // some steps later) and on nodes that hold nothing of them; the clock moves.
 // In any order of these a block that a pool held, or that the store was
@@ -1680,13 +1788,17 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
   const double aheads[] = {1.0, 1.0, 0.5, 0.0};
   const size_t count = 2 + pick(2);
   const char* names[] = {"d", "p", "q"};
+  // Load and remove gives a store's copy up for one that has not landed, with
+  // or without the master: its servers compute no block the store has.
+  std::set<Server*> removes;
   for (size_t i = 0; i < count; ++i) {
     ServerOptions options;
     options.master = with_master;
     options.ahead = aheads[pick(4)];
     options.remove_on_load = pick(2) == 0;
     options.remove_delay_ms = 1 + pick(3);
-    Bring(names[i], options);
+    Server& server = Bring(names[i], options);
+    if (options.remove_on_load) removes.insert(&server);
   }
   const std::string space = Space(*servers[0]);
   std::vector<std::string> keys;
@@ -1700,6 +1812,25 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
     Server* node;
   };
   std::vector<Drop> unheard;
+  // Blocks published whose content has not landed: held by their engine until
+  // it has, as an engine does.
+  struct Landing {
+    Server* server;
+    uint32_t slot;
+    std::string key;
+    uint64_t stamp;
+  };
+  std::vector<Landing> landing;
+  uint64_t stamps = 0;
+  const auto land = [&](size_t i) {
+    const Landing block = landing[i];
+    landing.erase(landing.begin() + static_cast<std::ptrdiff_t>(i));
+    Note(block.server->name + "'s " + block.key + " has landed");
+    EXPECT_TRUE(block.server->pools->Commit(block.server->name, block.stamp).ok);
+    // (Unless it was published again meanwhile, in another slot.)
+    if (Holds(*block.server, block.key)) alive.insert(block.key);
+    Release(*block.server, {block.slot});
+  };
   int chases = 0;
   int evicted = 0;
   const auto tell_master = [&](const std::string& key) {
@@ -1758,7 +1889,19 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
     Server& server = *servers[pick(static_cast<uint32_t>(servers.size()))];
     const std::string& key = keys[pick(static_cast<uint32_t>(keys.size()))];
     const uint32_t op = pick(100);
-    if (op < 30) {
+    if (!landing.empty() && pick(6) == 0) land(0);
+    if (op < 6) {
+      if (!Holds(server, key) && landing.size() < 2 && removes.count(&server) == 0) {
+        const auto slots = TakeSlots(server, 1);
+        if (slots.size() == 1) {
+          Note(server.name + " publishes " + key + ", still being written");
+          const uint64_t stamp = ++stamps;
+          EXPECT_TRUE(
+              server.pools->Apply(server.name, {{OpKind::kPublish, slots[0], key}}, stamp).ok);
+          landing.push_back(Landing{&server, slots[0], key, stamp});
+        }
+      }
+    } else if (op < 30) {
       if (!Holds(server, key)) {
         Note(server.name + " publishes " + key);
         Cache(server, {key});
@@ -1868,7 +2011,9 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
     }
     if (!check("after the step", step)) return;
   }
-  // The end: everything said and heard, every pool emptied, in any order.
+  // The end: everything landed, said and heard, every pool emptied, in any
+  // order.
+  while (!landing.empty()) land(0);
   for (const Drop& drop : unheard) tell_master(drop.key);
   for (int round = 0; round < 3; ++round) {
     for (const std::string& key : store->TakeRemoved()) tell_master(key);

@@ -251,7 +251,7 @@ and whatever the master has for this server:
 
 | Direction | Content |
 |---|---|
-| request | runs of `HOLD` (a key gained its first holder on this server, or its copy was used again after the server had asked about it), `DROP` (it lost its last), `ASK`; its L1 address and its peers (read by the master when the session starts), whether it takes keys (a change ends the session); `complete` once everything it held has been said; `unnamed` while it holds blocks of a group it cannot name (4.6) |
+| request | runs of `HOLD` (this server has a copy of the key that another could read, one whose content has landed; or its copy was used again after the server had asked about it), `DROP` (it has none any more), `ASK`; its L1 address and its peers (read by the master when the session starts), whether it takes keys (a change ends the session); `complete` once everything it held has been said |
 | reply | `granted` (one per asked key), runs of `TAKEN_BACK`, `STORE_DROPPING` (4.7) and `STORE_DROPPED`, `more`, `restart` |
 
 - **Order.** Events are queued under the pool manager's lock as they happen
@@ -269,12 +269,11 @@ and whatever the master has for this server:
   it had for the node (taking back whatever was left to others on its
   account), the server forgets every grant, drops what it had queued, and
   sends its holdings again, a slice of slots per call, with the events that
-  happen meanwhile ahead of each slice. Meanwhile every holder a key gains
-  is said, not only its first on the server: the new copy may sit in a slot
-  the account has passed, while the copy it would have found goes before it
-  gets there. Questions wait until the account is done, and nobody is left a
-  key on this server's account until it has had the answer to its last
-  slice.
+  happen meanwhile ahead of each slice. A key is said once per session, by
+  the account or by the event of a new copy, whichever comes to a copy that
+  can be read first. Questions wait until the account is done, and nobody is
+  left a key on this server's account until it has had the answer to its
+  last slice.
 - **Marks.** When the master has answered the call that completed that
   account, the server forgets its `stored` marks: a store drop while the
   master did not know the server held the block was not told to anybody.
@@ -347,7 +346,7 @@ where a server has several peers, and is to be measured there first.
 | Where | Change |
 |---|---|
 | `Holders` (one per key) | `duty`: not asked, asking, mine, dropped here, told of that drop, left; the session it was set in, so that a new session invalidates every entry at once; the number of the question, while asking (the time of the drop or of the notice, in the two states after a drop here) |
-| `Apply` / `FetchLocal` / `UnindexLocked` | a key's first holder queues `HOLD`, its last `DROP` |
+| `Apply` / `FetchLocal` / `UnindexLocked` | a key's first copy whose content has landed queues `HOLD`, the last such copy that goes `DROP`. An engine publishes a block before its GPU has written it: that copy is said once a `Commit` has got past it, so nobody is left a key on the account of a copy that cannot be read yet, and may never be |
 | `WriteAhead` | asks instead of writing a last copy not yet asked about, and about a stored one it has nothing to write for; passes over asking and left ones, and one dropped here or about to be dropped until the master has told of the drop (10 s at most) and 200 ms more; writes the rest |
 | `Apply` (an engine takes a cached copy) | a key asked about before becomes this server's again and is said to the master once more |
 | `TakeFreeLocked` | a left last copy goes without a write, if the master was heard from within 2 s; one whose store copy is being dropped is passed over until the master has told of the drop (at most 10 s, at most 64 slots per eviction, and only while there is another slot to take) |
@@ -481,7 +480,7 @@ New: `L1Sync` and `L1Duplicates` on `UMBPMaster`; `PoolStats` fields 54 to
 | B clears a pool | The same, then B starts a new session in its new key space; nothing of B's counts for A any more. |
 | B stops | It says so, and every grant on its account is taken back at once. |
 | B crashes or hangs | B's session ends after 5 s and every grant made on its account is taken back. What A evicted in between, and before, is lost with B's HBM. |
-| B's eviction cannot write (store refuses, content not landed) | B counts it in `lost_slots` as today and queues `DROP`; A's grant is taken back. A server that does not write at eviction at all (`UMBP_L1_DRAM_WRITE_AT_EVICTION=0`) does not take keys to begin with. |
+| B's eviction cannot write (the store refuses) | B counts it in `lost_slots` as today and queues `DROP`; A's grant is taken back. A server that does not write at eviction at all (`UMBP_L1_DRAM_WRITE_AT_EVICTION=0`) does not take keys to begin with. |
 | B skips a queued save (#1258 `drop_queued`) | As the line above (`dropped_queued_slots`). |
 | A's own load and remove (#1192) frees the store copy B relied on | A takes the key back at once. The node that held the copy reports the `REMOVE`; the master tells both `STORE_DROPPED`; B's mark is cleared; A asks again 200 ms later. It is left the key if B has called since, and writes the block itself if not. |
 | A's own node's store evicts a copy B relied on | The same, also while A has no session with the master: its next session does not ask about the key before the master's notice. |
@@ -533,8 +532,8 @@ blocks of its node's store the master has named, every 8,192.
   block, nor while it is still saying what it held, a server left a key that asks
   again or whose only readable holder goes, a server that does not take
   keys, more servers over time than there are places, the last server going
-  silent, repeated and missed calls, store drops, the size of a reply. What a
-  store is named: blocks
+  silent, one that comes back under another address, repeated and missed calls,
+  store drops, the size of a reply. What a store is named: blocks
   of its own node that any server holds, the most recently taken first, after
   5 s, once, when every holder has heard and not before, a holder that is gone
   not waited for; not a block whose holders have all asked about it, left it,
@@ -560,10 +559,11 @@ blocks of its node's store the master has named, every 8,192.
   late, and not offered before that report, nor evicted while there is another
   slot; a copy loaded from the store, not
   named once it has cooled; without the master's answer, what this server's
-  pools hold; a new
-  session; drops before and during it, and a write on its way when it starts; a
-  drop on another node; slots an engine
-  reserves ahead of a forward (#1258), and the save of one it gives up.
+  pools hold; a new session; drops before and during it, and a write on its
+  way when it starts; a drop on another node; a block still being written, said
+  once it has landed and nobody left the key before, also when it is all that
+  is left of the key; slots an engine reserves ahead of a forward (#1258), and
+  the save of one it gives up.
 - `test_l1_master_rpc`: over gRPC against a `MasterServer`: the same rule,
   a server that stops, and what its pools do from then on, a master that
   restarts, one that hangs, one that does not know the RPC, and the store's
@@ -572,7 +572,8 @@ blocks of its node's store the master has named, every 8,192.
   at a drop here that is left again after the heartbeat, and a store named
   what another server's pool holds of the blocks its node has reported.
 - Random runs (in `test_l1_master`, 40 seeds): two or three servers
-  publish, load, evict and lose their session; the store drops blocks on a
+  publish, load, evict and lose their session; some blocks land some steps
+  after they were published; the store drops blocks on a
   node whose server holds them, the master hearing some steps later, on
   nodes that hold none of them, and as it is named them; the clock moves; the narrow orders are
   forced on purpose. After every step, a block that a pool held or the store

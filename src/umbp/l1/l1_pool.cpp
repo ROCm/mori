@@ -2281,6 +2281,10 @@ bool PoolManager::MasterAsksLocked(const Pool* pool) const {
 
 bool PoolManager::AskMasterLocked(Pool* pool, const std::string& key, Holders* holders) {
   if (master_outbox_.size() >= kMasterOutboxMax) return false;
+  if (!SaidLocked(*holders)) {  // landed since the last batch for the master
+    MasterNoteLocked(MasterEvents::Kind::kHold, pool, key);
+    holders->said_session = static_cast<uint32_t>(master_session_);
+  }
   SetDutyLocked(holders, Duty::kAsking);
   holders->ask = ++master_asks_;
   master_outbox_.push_back(
@@ -2322,7 +2326,7 @@ bool PoolManager::TakeBackLocked(Holders* holders) {
 
 void PoolManager::UsedAgainLocked(Pool* pool, uint32_t slot) {
   const Slot& s = pool->slots[slot];
-  if (master_state_ < MasterState::kSyncing || s.content == nullptr) return;
+  if (s.content == nullptr || !SaidLocked(s.content->second)) return;
   Holders& holders = s.content->second;
   const Duty duty = DutyLocked(holders);
   if (duty == Duty::kUnasked) return;  // the master has it as in use
@@ -2408,6 +2412,50 @@ void PoolManager::MasterNoteLocked(MasterEvents::Kind kind, const Pool* pool,
   master_outbox_.push_back(MasterEvent{kind, pool->content_group, key, 0});
 }
 
+void PoolManager::SayHeldLocked(Pool* pool, uint32_t slot) {
+  if (master_state_ < MasterState::kSyncing || !MasterNamesLocked(pool->content_group)) return;
+  const Slot& s = pool->slots[slot];
+  if (!Readable(*pool, s)) {
+    if (s.written > pool->committed) pool->unsaid.emplace_back(slot, s.written);
+    return;
+  }
+  Holders& holders = s.content->second;
+  if (SaidLocked(holders)) return;
+  holders.said_session = static_cast<uint32_t>(master_session_);
+  MasterNoteLocked(MasterEvents::Kind::kHold, pool, s.content->first);
+}
+
+bool PoolManager::SayLandedLocked(size_t max_slots) {
+  for (auto& entry : pools_) {
+    Pool* pool = entry.second.get();
+    while (!pool->unsaid.empty()) {
+      const auto [slot, stamp] = pool->unsaid.front();
+      // Slots land in the order they were published.
+      if (stamp > pool->committed) break;
+      if (max_slots-- == 0) return false;
+      pool->unsaid.pop_front();
+      const Slot& s = pool->slots[slot];
+      // Evicted since, or published again: that has a place of its own.
+      if (s.content != nullptr && s.written == stamp) SayHeldLocked(pool, slot);
+      if (master_state_ < MasterState::kSyncing) return true;  // no room: the session is over
+    }
+  }
+  return true;
+}
+
+void PoolManager::SayGoneLocked(const Pool* pool, const std::string& key, Holders* holders) {
+  if (!SaidLocked(*holders)) return;
+  for (const Holder& holder : *holders) {
+    if (Readable(*holder.pool, holder.pool->slots[holder.slot])) return;
+  }
+  holders->said_session = 0;
+  // What is left of it here is said anew once it has landed, and asked about
+  // then. A store drop the master is still to tell of keeps its wait.
+  const Duty duty = DutyLocked(*holders);
+  if (duty != Duty::kDropped && duty != Duty::kTold) SetDutyLocked(holders, Duty::kUnasked);
+  MasterNoteLocked(MasterEvents::Kind::kDrop, pool, key);
+}
+
 void PoolManager::MasterLostLocked() {
   if (master_state_ == MasterState::kOff || master_state_ == MasterState::kDown) return;
   // Without a session every key's duty reads as unasked (`DutyLocked`): this
@@ -2417,6 +2465,7 @@ void PoolManager::MasterLostLocked() {
   // session, and the master takes this server out of every entry first.
   master_state_ = MasterState::kDown;
   master_outbox_.clear();
+  for (auto& entry : pools_) entry.second->unsaid.clear();
   store_wake_.notify_one();
 }
 
@@ -2497,6 +2546,7 @@ MasterEvents PoolManager::TakeMasterEvents(size_t max_keys) {
     // A full batch by bytes is a full batch.
     taken = bytes >= kMasterBatchBytes ? max_keys : taken + 1;
   };
+  const bool all_said = SayLandedLocked(max_keys);
   while (!master_outbox_.empty() && taken < max_keys) {
     MasterEvent& event = master_outbox_.front();
     add(event.kind, event.group, std::move(event.key), event.ask);
@@ -2505,8 +2555,8 @@ MasterEvents PoolManager::TakeMasterEvents(size_t max_keys) {
   if (master_state_ == MasterState::kSyncing && taken < max_keys) {
     // What the pools hold, a slice of slots per batch, behind the events of
     // the meantime: the master applies a batch in order, so a key that came
-    // and went while its slot was not yet reached is not said to be held. A
-    // key two pools hold is said twice, which the master takes as once.
+    // and went while its slot was not yet reached is not said to be held. One
+    // whose content has not landed yet is said when it has.
     std::vector<Pool*> order;
     order.reserve(pools_.size());
     for (auto& entry : pools_) order.push_back(entry.second.get());
@@ -2528,8 +2578,12 @@ MasterEvents PoolManager::TakeMasterEvents(size_t max_keys) {
           }
           ++looked;
           const Slot& slot = pool->slots[master_walk_slot_];
-          if (slot.content != nullptr) {
+          if (slot.content == nullptr || SaidLocked(slot.content->second)) continue;
+          if (Readable(*pool, slot)) {
+            slot.content->second.said_session = static_cast<uint32_t>(master_session_);
             add(MasterEvents::Kind::kHold, pool->content_group, slot.content->first);
+          } else if (slot.written > pool->committed) {
+            pool->unsaid.emplace_back(master_walk_slot_, slot.written);
           }
         }
         if (!done) break;
@@ -2540,7 +2594,7 @@ MasterEvents PoolManager::TakeMasterEvents(size_t max_keys) {
     if (done) master_state_ = MasterState::kReady;
   }
   out.complete = master_state_ == MasterState::kReady;
-  out.more = !master_outbox_.empty() || master_state_ == MasterState::kSyncing;
+  out.more = !all_said || !master_outbox_.empty() || master_state_ == MasterState::kSyncing;
   return out;
 }
 
@@ -2855,9 +2909,8 @@ void PoolManager::UnindexLocked(Pool* pool, uint32_t slot) {
       break;
     }
   }
+  SayGoneLocked(pool, s.content->first, &list);
   if (list.empty()) {
-    // The key's last holder on this server: the master hears of it.
-    MasterNoteLocked(MasterEvents::Kind::kDrop, pool, s.content->first);
     // By iterator: the key passed to a lookup must outlive it.
     Content& content = pool->content_group->content;
     content.erase(content.find(s.content->first));
@@ -2882,6 +2935,7 @@ void PoolManager::ResetSlotsLocked(Pool* pool) {
   for (Part& part : pool->parts) part.committed = 0;
   pool->fresh.clear();
   pool->ready.clear();
+  pool->unsaid.clear();
   pool->ahead = Pool::AheadPass{};
 }
 
@@ -3854,7 +3908,6 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
         // One lookup: the key's entry, made if this is its first holder.
         ContentEntry& entry = *pool->content_group->content.try_emplace(op.key).first;
         Holders& holders = entry.second;
-        const bool first_holder = holders.empty();
         const size_t previous = holders.find(pool);
         if (previous != holders.size()) {
           // The same content, now named by this slot. The older copy stops
@@ -3875,9 +3928,8 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
         s.peer_held = false;
         s.written = stamp;
         holders.push_back(Holder{pool, op.slot});
-        if (first_holder || MasterSaysEveryHolderLocked()) {
-          MasterNoteLocked(MasterEvents::Kind::kHold, pool, op.key);
-        }
+        SayGoneLocked(pool, op.key, &holders);  // the older copy, if it was the one said
+        SayHeldLocked(pool, op.slot);
         HolderGainedLocked(pool, holders);
         HolderAddedLocked(&holders);
         ++pool->published_slots;
@@ -4364,7 +4416,6 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       existing = local_of(&entry->second);
     }
     if (usable && existing == kNoSlot) {
-      const bool first_holder = entry->second.empty();
       d.content = entry;
       d.peer_held = false;
       // The copy has landed and the owner has never used this content.
@@ -4373,9 +4424,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       d.state = SlotState::kCached;
       PushBack(pool, &pool->lru, step.dst_slot);
       entry->second.push_back(Holder{pool, step.dst_slot});
-      if (first_holder || MasterSaysEveryHolderLocked()) {
-        MasterNoteLocked(MasterEvents::Kind::kHold, pool, key);
-      }
+      SayHeldLocked(pool, step.dst_slot);
       HolderGainedLocked(pool, entry->second);
       HolderAddedLocked(&entry->second);
       // What was just read from the store is there: evicting this copy, the

@@ -431,10 +431,10 @@ class MasterApi {
 // (`PoolManager::TakeMasterEvents`).
 struct MasterEvents {
   enum class Kind : uint8_t {
-    // A key gained its first holder among this server's pools; or its copy,
-    // asked about already, was taken for a request again.
+    // This server's pools have a copy of the key that another server could
+    // read; or the copy, asked about already, was taken for a request again.
     kHold,
-    kDrop,  // it lost its last
+    kDrop,  // they have none any more
     kAsk,   // may its last copy here go unwritten?
   };
   // Keys of one key space to which the same thing happened.
@@ -787,6 +787,9 @@ class PoolManager {
     // then when the master told of the drop (`MasterMillisLocked`).
     uint8_t duty = 0;
     uint32_t duty_session = 0;
+    // The session the master was told in that this server holds the key; 0: in
+    // none. Read through `SaidLocked`.
+    uint32_t said_session = 0;
     uint32_t ask = 0;
 
    private:
@@ -963,6 +966,9 @@ class PoolManager {
     // content has landed, waiting for the writer, which takes the newest.
     std::deque<uint32_t> fresh;
     std::deque<uint32_t> ready;
+    // The L1 master: slots published whose content had not landed then, and
+    // the stamp it was to land with. Said to be held here once it has.
+    std::deque<std::pair<uint32_t, uint64_t>> unsaid;
     // Where the writer ahead has got to in this pool's cached slots: it walks
     // them a slice at a time, never the whole pool under the lock.
     struct AheadPass {
@@ -1192,12 +1198,23 @@ class PoolManager {
     if (duty == Duty::kDropped || duty == Duty::kTold) return duty;
     return holders.duty_session == static_cast<uint32_t>(master_session_) ? duty : Duty::kUnasked;
   }
-  // While a new session is still saying what the pools hold, every holder a
-  // key gains is said, not only its first on this server: the new copy may
-  // sit in a slot the account has passed, and the copy the account would
-  // have found may go before it gets there. The master takes a HOLD it
-  // already has as said.
-  bool MasterSaysEveryHolderLocked() const { return master_state_ == MasterState::kSyncing; }
+  // Whether the master has been told that this server holds the key, and not
+  // since that it does not.
+  bool SaidLocked(const Holders& holders) const {
+    return master_state_ >= MasterState::kSyncing &&
+           holders.said_session == static_cast<uint32_t>(master_session_);
+  }
+  // `slot` has content. The master is told that the key is held here with the
+  // first copy of it that another server could read: one whose content has
+  // landed. A server that was left the key before that would have nothing to
+  // read here, and nothing would be written if this one's owner died.
+  void SayHeldLocked(Pool* pool, uint32_t slot);
+  // What has landed since it was published. At most `max_slots`; whether that
+  // was all.
+  bool SayLandedLocked(size_t max_slots);
+  // A copy of the key went here. The master is told once none is left that
+  // could be read, and what it said of the key goes with that.
+  void SayGoneLocked(const Pool* pool, const std::string& key, Holders* holders);
   void SetDutyLocked(Holders* holders, Duty duty) const {
     holders->duty = static_cast<uint8_t>(duty);
     holders->duty_session = static_cast<uint32_t>(master_session_);
@@ -1251,7 +1268,7 @@ class PoolManager {
   // another node that the master told of.
   void StoreDroppedAt(bool here, const std::string& space, const std::vector<std::string>& keys,
                       const std::vector<bool>& gone);
-  // A key of `pool`'s group gained its first holder, or lost its last.
+  // Queues what happened to a key of `pool`'s group.
   void MasterNoteLocked(MasterEvents::Kind kind, const Pool* pool, const std::string& key);
   // Nothing the master was told or said stands any more.
   void MasterLostLocked();

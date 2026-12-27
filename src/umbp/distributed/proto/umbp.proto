@@ -366,10 +366,10 @@ message GetExternalKvHitCountsResponse {
 // Keys of one key space of the pools to which the same thing happened.
 message L1KeyRun {
   enum Kind {
-    // request: the server's pools now hold the key, or used it again after
-    // the server had asked about it
+    // request: the server's pools have a copy of the key that can be read, or
+    // used it again after the server had asked about it
     HOLD          = 0;
-    DROP          = 1;  // request: no pool of the server holds it any more
+    DROP          = 1;  // request: they have none any more
     ASK           = 2;  // request: may the key's last copy here go unwritten?
     TAKEN_BACK    = 3;  // reply: a key left to another server is this one's again
     STORE_DROPPED = 4;  // reply: the store no longer has a key this server holds
