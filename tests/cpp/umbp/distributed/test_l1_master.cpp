@@ -1699,9 +1699,29 @@ TEST_F(L1MasterTest, AKeyIsNotLeftToAServerWhoseCopyHasNotLanded) {
   // d's owner is still writing the block, and may die before it is done: p's
   // copy is the only one there is.
   Cache(p, {"a"});
-  ASSERT_TRUE(Eventually([&] { return store->Has("a"); }));
+  ASSERT_TRUE(Eventually([&] { return Stats(p).written_ahead_slots == 1; }));
+  EXPECT_TRUE(store->Has("a"));
   EXPECT_EQ(Stats(p).left_to_peer_slots, 0u);
-  EXPECT_EQ(Stats(p).written_ahead_slots, 1u);
+}
+
+TEST_F(L1MasterTest, ACopyAskedAboutAsSoonAsItHasLandedIsSaidToBeHeldFirst) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  Publish(d, {"a"});
+  PumpAll();
+  // p's copy lands and cools between two of its calls to the master, and its
+  // writer comes to it: the master is asked about a copy it has not heard of.
+  const auto slots = p.pools->Allocate("p", 1).slots;
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kPublish, slots[0], "a"}}, /*stamp=*/5).ok);
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kRelease, slots[0], ""}}).ok);
+  ASSERT_TRUE(p.pools->Commit("p", 5).ok);
+  for (int i = 0; i < 400 && Stats(p).master_asked_keys < 1; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_EQ(Stats(p).master_asked_keys, 1u);
+  PumpAll();
+  EXPECT_EQ(Stats(p).left_to_peer_slots, 1u);
+  EXPECT_TRUE(StaysUnwritten("a"));
 }
 
 TEST_F(L1MasterTest, OfAKeyWithOnlyACopyStillBeingWrittenTheMasterHearsThatItIsGone) {

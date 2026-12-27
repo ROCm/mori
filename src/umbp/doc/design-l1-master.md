@@ -129,12 +129,12 @@ counters. What is needed beyond a map is exactly what it lacks.
 - **Sessions**: one per server: its node id, the address of its L1 service,
   the servers it reads from (its `UMBP_L1_PEERS`), whether keys can be left
   to it, whether it has finished saying what it held and has had the answer
-  to that, whether it holds blocks it cannot name, the sequence number it
-  has reached, the entries it stands in (what ends its session goes through
-  those, not through what every server holds), the notices waiting for it,
-  the blocks its node's store may give up first (4.7), and when it last
-  called. There is room for 4,096 servers at a time; the place of one that is
-  gone is given to the next new one once all have been taken.
+  to that, the sequence number it has reached, the entries it stands in (what
+  ends its session goes through those, not through what every server holds),
+  the notices waiting for it, the blocks its node's store may give up first
+  (4.7), and when it last called. There is room for 4,096 servers at a time;
+  the place of one that is gone is given to the next new one once all have
+  been taken.
 
 Nothing is persisted. A master that restarts starts empty and every server
 sends what it holds again (4.3).
@@ -581,14 +581,15 @@ blocks of its node's store the master has named, every 8,192.
   forced on purpose. After every step, a block that a pool held or the store
   was given is in a pool or in the store, unless the store dropped it while
   no pool had it. Every fifth seed runs without the master. Other seeds than
-  these forty: `L1M_RANDOM_FROM=<n>` (50,000 runs over 10,000 seeds while
-  writing this).
+  these forty: `L1M_RANDOM_FROM=<n>`. Worth running by the ten thousand after
+  a change here: of the ways to lose a block that it found while this was
+  written, the rarest showed once in 100,000.
 - Threads (in `test_l1_directory`): servers that take, use, ask about and
   drop keys, nodes that report what their stores gain and stores that ask
   what to drop and drop it, all at once; the directory ends with what the
   servers hold.
-- Checked while writing this: each of 130 small changes that break one of
-  the above (44 in the pool manager, 63 in the directory, 9 in the client, 6
+- Checked while writing this: each of 132 small changes that break one of
+  the above (51 in the pool manager, 60 in the directory, 7 in the client, 6
   in the index, 8 in the wiring) makes at least one of these tests fail.
 
 ## 10. Known limits
@@ -610,15 +611,16 @@ blocks of its node's store the master has named, every 8,192.
   that stored the block still believes its mark, and a server the key was
   left to still relies on it. Before this change the notice never arrived.
 - **A copy that goes before the master knows who holds the block.** A
-  notice reaches the servers the directory names at that moment. A server
-  that gained the block in the 5 to 50 ms before is not among them and keeps
-  its mark (at most 2 s if its calls are held up: after that it starts a new
-  session, which forgets every mark). For that, a copy must be dropped, and
-  its node's heartbeat arrive, within that time of the copy being read or
-  written. What stands against it today: an eviction by recency takes a copy
-  that was just used last; a node keeps what was just looked up on it for
-  the lookup lease (`UMBP_LOOKUP_LEASE_MS`, 5 s); another server's load and
-  remove waits 3 s before it frees a copy
+  notice reaches the servers the directory names at that moment. What a
+  server writes ahead is covered: it writes only what the master knows it
+  holds. A block it has just loaded from the store (`Fetch` into slots the
+  pool picks) counts as stored from the load on, and the master hears of the
+  load 5 to 50 ms later: dropped in between, it keeps its mark (at most 2 s
+  if the server's calls are held up: after that it starts a new session,
+  which forgets every mark). What stands against it today: an eviction by
+  recency takes a copy that was just used last; a node keeps what was just
+  looked up on it for the lookup lease (`UMBP_LOOKUP_LEASE_MS`, 5 s);
+  another server's load and remove waits 3 s before it frees a copy
   (`UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS`). Not excluded: either of the two set
   under 2 s, or a store that evicts in another order.
 - **Asking again after a drop here rests on two waits.** 200 ms after the
