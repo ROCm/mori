@@ -1251,7 +1251,11 @@ std::vector<bool> PoolManager::WriteBack(Pool* pool, const std::vector<StoreSlot
       // already have an independent write-ahead in progress.
       if (ahead) entry->second.writing = false;
       const bool kept = i >= dropped.size() || !dropped[i];
-      if (stored[i] && current && kept) MarkStoredLocked(&entry->second);
+      // Nor while the master is still to tell of a drop here: the store may
+      // have been asked after it, and the index have said "already there".
+      if (stored[i] && current && kept && DutyLocked(entry->second) != Duty::kDropped) {
+        MarkStoredLocked(&entry->second);
+      }
     }
   }
   if (written != slots.size() && !ahead) {
@@ -1903,7 +1907,7 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
     // over until the answer is in, and for good if the key was left to
     // another server.
     const bool ask_master = MasterAsksLocked(pool);
-    const uint32_t master_ms = ask_master ? MasterMillisLocked() : 0;
+    const uint32_t master_ms = master_state_ == MasterState::kOff ? 0 : MasterMillisLocked();
     std::vector<StoreSlot> slots;
     size_t walked = 0;
     while (walked < kAheadSlice && slots.size() < kAheadBatch) {
@@ -1941,25 +1945,29 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
         continue;
       }
       if (ask_peers && s.peer_held && peer_now - s.peer_held_at < peer_fresh) continue;
+      // A store copy went here: not written before the master has told of that
+      // drop, session or none, or a node's heartbeat has had its time. Until
+      // then the index may have the copy, and answers "already there".
+      Holders& holders = s.content->second;
+      Duty duty = DutyLocked(holders);
+      if (duty == Duty::kDropped && master_ms - holders.ask < kMasterDropNoticeMs) continue;
       if (ask_master) {
-        Holders& holders = s.content->second;
-        Duty duty = DutyLocked(holders);
         if (duty == Duty::kLeft || duty == Duty::kAsking) continue;
-        // Taken back when a store copy went here: asked about again a
-        // moment after the master has told of that drop, and written as this
-        // server's own if it does not tell within the time a node's
-        // heartbeat takes: but not before the master knows that it is held
-        // here, or a drop of what is written now would be told to nobody.
-        if (duty == Duty::kDropped &&
-            (master_ms - holders.ask < kMasterDropNoticeMs || !HeardLocked(holders))) {
-          continue;
-        }
-        holders.drop_told = false;  // over, or never carried out
+        // Once the master has told of the drop the key is asked about again, a
+        // moment later. If it never does, the block is written as this
+        // server's own: but not before the master knows that it is held here,
+        // or a drop of what is written now would be told to nobody.
+        if (duty == Duty::kDropped && !HeardLocked(holders)) continue;
+        holders.drop_told = false;  // over, never carried out, or of an earlier session
         if (duty == Duty::kTold) {
           if (master_ms - holders.ask < kMasterReaskMs) continue;
           duty = Duty::kUnasked;
         }
         if (duty == Duty::kUnasked && AskMasterLocked(pool, s.content->first, &holders)) continue;
+      }
+      if (duty == Duty::kDropped) {
+        SetDutyLocked(&holders, Duty::kMine);
+        holders.drop_told = false;
       }
       slots.push_back(StoreSlot{slot, s.content->first});
     }
@@ -2331,7 +2339,10 @@ bool PoolManager::LeftLocked(const Holders& holders) const {
 bool PoolManager::TakeBackLocked(Holders* holders) {
   if (master_state_ < MasterState::kSyncing) return false;
   const Duty duty = DutyLocked(*holders);
-  if (duty == Duty::kMine) return false;
+  // This server's already. A store drop here the master is still to tell of
+  // keeps its wait: until then the index may have the copy that went, and a
+  // write would be answered "already there".
+  if (duty == Duty::kMine || duty == Duty::kDropped || duty == Duty::kTold) return false;
   SetDutyLocked(holders, holders->drop_told ? Duty::kDropped : Duty::kMine);
   if (holders->drop_told) holders->ask = MasterMillisLocked();
   if (duty == Duty::kLeft && !holders->empty()) {

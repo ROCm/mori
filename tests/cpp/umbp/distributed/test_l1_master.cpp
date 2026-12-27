@@ -615,6 +615,41 @@ TEST_F(L1MasterTest, AStoreDropWhileThereIsNoSessionIsRememberedInTheNextOne) {
   ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 2; }));
 }
 
+// A session that ends does not end the wait: the index has not heard of the
+// drop either, and answers a write "already there".
+TEST_F(L1MasterTest, AKeyThisNodesStoreDroppedIsNotWrittenWhileThereIsNoSession) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  Publish(d, {"a"});
+  PumpAll();
+  Cache(p, {"a", "b"});
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1 && store->Has("b"); }));
+  store->EraseUnheard("b");
+  p.pools->StoreDropped(Space(p), {"b"}, {true});
+  p.pools->MasterLost();
+  // Without a session "a" is p's to write, and "b" waits.
+  for (int i = 0; i < 400 && !store->Has("a"); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(store->Has("a"));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(store->Offers("b"), 1);
+  EXPECT_EQ(Stats(p).unstored_slots, 1u);
+  // The index has the time of a heartbeat to hear, and then "b" is written,
+  // still without a session.
+  store->Heard("b");
+  clock_ms += 11000;
+  for (int i = 0; i < 400 && !store->Has("b"); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_TRUE(store->Has("b"));
+  for (int i = 0; i < 400 && Stats(p).unstored_slots != 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(Stats(p).unstored_slots, 0u);
+  EXPECT_EQ(Stats(p).lost_slots, 0u);
+}
+
 TEST_F(L1MasterTest, WithoutASessionEveryLastCopyIsWrittenAndANewSessionStartsOver) {
   Server& d = Bring("d");
   Server& p = Bring("p");
@@ -973,6 +1008,36 @@ TEST_F(L1MasterTest, AKeyThisNodesStoreDropsIsTakenBackAndAskedAboutAgainOnceThe
   EXPECT_EQ(Stats(p).master_asked_keys, 5u);
   EvictAll(p);
   EXPECT_EQ(Stats(p).left_to_peer_evictions, 3u);
+  EXPECT_EQ(Stats(p).lost_slots, 0u);
+}
+
+// The key comes back to a server whose own store has just dropped it, for the
+// one it was left to has lost its copy. The index has not heard of the drop:
+// a write now would be answered "already there", and then nobody has it.
+TEST_F(L1MasterTest, AKeyThatComesBackBeforeTheMasterHasHeardOfADropHereIsNotWrittenYet) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  const auto used = Publish(d, {"a"});
+  PumpAll();
+  Cache(p, {"a"});
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1; }));
+  // A copy d had written, placed at p's node, goes; and then d's in HBM, whose
+  // write was answered from the index.
+  store->EraseUnheard("a");
+  p.pools->StoreDropped(Space(p), {"a"}, {true});
+  Release(d, used);
+  ASSERT_TRUE(Eventually([&] { return store->Offers("a") == 1; }));
+  EvictAll(d);
+  EXPECT_TRUE(StaysUnwritten("a"));
+  EXPECT_EQ(directory->HeldBy(Space(p), "a"), std::vector<std::string>{"p"});
+  EXPECT_EQ(store->Offers("a"), 1);
+  // The master hears of the drop and tells p, which asks again and writes it.
+  store->Heard("a");
+  directory->StoreDropped({standalone::L1StoreKey(Space(p), "a")});
+  PumpAll();
+  clock_ms += 250;
+  ASSERT_TRUE(Eventually([&] { return store->Has("a"); }));
+  EvictAll(p);
   EXPECT_EQ(Stats(p).lost_slots, 0u);
 }
 
@@ -1345,6 +1410,27 @@ TEST_F(L1MasterTest, ABlockTheStoreKeptAfterAllIsOfferedOnceMore) {
   ASSERT_TRUE(Eventually([&] { return Stats(d).unstored_slots == 0; }));
   EXPECT_TRUE(StaysUnwritten("never"));
   EXPECT_EQ(store->Offers("a"), 1);
+}
+
+// p has left the block to d and is told that the store is about to drop it.
+// The store keeps it, and p's session ends: in the next one the block is p's
+// like any other, written once and then taken for stored.
+TEST_F(L1MasterTest, ADropToComeThatWasToldOfInAnEarlierSessionIsForgotten) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  store->Seed("a");
+  const auto used = Publish(d, {"a"});
+  PumpAll();
+  Cache(p, {"a"});
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1; }));
+  EXPECT_EQ(Victims(p, 10), std::vector<std::string>{"a"});
+  Release(d, used);
+  EvictAll(d);
+  p.pools->MasterLost();
+  ASSERT_TRUE(Eventually([&] { return Stats(p).unstored_slots == 0; }));
+  const int offers = store->Offers("a");
+  EXPECT_TRUE(StaysUnwritten("never"));
+  EXPECT_EQ(store->Offers("a"), offers);
 }
 
 TEST_F(L1MasterTest, WhatTheMasterDoesNotKnowOfYetIsNotWrittenAhead) {
@@ -1832,7 +1918,8 @@ TEST_F(L1MasterTest, ANewSessionSaysWhatHasNotLandedYetWhenItHas) {
 // some steps later) and on nodes that hold nothing of them; the clock moves.
 // In any order of these a block that a pool held, or that the store was
 // given, is in a pool or in the store: it is gone only when the store drops
-// it while no pool has it.
+// it while no pool has it. Until the master has heard of a drop its index has
+// the block, and a write ahead is answered "already there" and stores nothing.
 //
 // Every fifth seed runs without the master, where the same must hold except
 // for a drop on a node other than the holders', which those never hear of.
@@ -1848,10 +1935,17 @@ class L1MasterRandomTest : public L1MasterTest, public ::testing::WithParamInter
     }
     return where.empty() ? "nowhere" : where;
   }
+  // While the engine takes slots, and evicts for them (`SharedStore::evicting`).
+  struct Evicting {
+    explicit Evicting(SharedStore* store) : store(store) { store->evicting = true; }
+    ~Evicting() { store->evicting = false; }
+    SharedStore* const store;
+  };
   // Slots for the engine, which evicts for them. Half of the time as an engine
   // that reserves them, which may talk to the master before the old blocks are
   // out, and writes to the slots only then.
   std::vector<uint32_t> TakeSlots(Server& server, uint32_t count) {
+    const Evicting evicting(store.get());
     if (coin() % 2 == 0) return server.pools->Allocate(server.name, count).slots;
     const auto grant = server.pools->Reserve(server.name, count);
     ++reservations;
@@ -1919,8 +2013,14 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
     int steps;
     std::string key;
     Server* node;
+    int64_t at;           // when it was
+    bool indexed = true;  // the index has the key still
   };
   std::vector<Drop> unheard;
+  const auto dropped = [&](const std::string& key, Server* node, uint32_t steps) {
+    unheard.push_back(Drop{static_cast<int>(steps), key, node, clock_ms, with_master});
+  };
+  store->index_lags = with_master;
   // Blocks published whose content has not landed: held by their engine until
   // it has, as an engine does.
   struct Landing {
@@ -1931,24 +2031,64 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
   };
   std::vector<Landing> landing;
   uint64_t stamps = 0;
+  // Blocks that have come to a server since it last called the master, which
+  // says so within milliseconds. A store does not drop such a one on another
+  // server's account: what was read there is leased for seconds, and what was
+  // computed again is not evicted before the master has corrected the mark.
+  std::set<std::pair<Server*, std::string>> unsaid;
+  // Notices of a drop on their way to a server. The next drop of the block
+  // there comes after it has heard: a copy is not written and dropped again
+  // between two calls, and the notice of the first would be taken for that of
+  // the second.
+  std::set<std::pair<Server*, std::string>> untold;
+  const auto said = [&](Server* server) {
+    for (auto* pending : {&unsaid, &untold}) {
+      for (auto it = pending->begin(); it != pending->end();) {
+        it = server == nullptr || it->first == server ? pending->erase(it) : std::next(it);
+      }
+    }
+  };
   const auto land = [&](size_t i) {
     const Landing block = landing[i];
     landing.erase(landing.begin() + static_cast<std::ptrdiff_t>(i));
     Note(block.server->name + "'s " + block.key + " has landed");
     EXPECT_TRUE(block.server->pools->Commit(block.server->name, block.stamp).ok);
     // (Unless it was published again meanwhile, in another slot.)
-    if (Holds(*block.server, block.key)) alive.insert(block.key);
+    if (Holds(*block.server, block.key)) {
+      alive.insert(block.key);
+      unsaid.insert({block.server, block.key});
+    }
     Release(*block.server, {block.slot});
   };
   int chases = 0;
   int evicted = 0;
   const auto tell_master = [&](const std::string& key) {
-    if (with_master) directory->StoreDropped({standalone::L1StoreKey(space, key)});
+    if (!with_master) return;
+    directory->StoreDropped({standalone::L1StoreKey(space, key)});
+    for (auto& server : servers) untold.insert({server.get(), key});
+  };
+  const auto hear = [&](Drop drop) {
+    if (drop.indexed) store->Heard(drop.key);
+    tell_master(drop.key);
+  };
+  // The index has heard of every drop of `key` but the one to come: with an
+  // earlier one still in it the master would not tell of that.
+  const auto settle = [&](const std::string& key) {
+    for (Drop& drop : unheard) {
+      if (drop.key != key || !drop.indexed) continue;
+      store->Heard(key);
+      drop.indexed = false;
+    }
   };
   const auto pump = [&](Server& server) {
     if (server.master == nullptr) return;
     while (Pump(server)) {
     }
+    said(&server);
+  };
+  const auto pump_all = [&] {
+    PumpAll();
+    said(nullptr);
   };
   const auto check = [&](const char* when, int step) {
     for (const std::string& key : alive) {
@@ -1963,9 +2103,7 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
   const int steps = 500;
   for (int step = 0; step < steps; ++step) {
     // What a server's load and remove freed, its node reports later.
-    for (const std::string& key : store->TakeRemoved()) {
-      unheard.push_back(Drop{static_cast<int>(pick(6)), key, nullptr});
-    }
+    for (const std::string& key : store->TakeRemoved()) dropped(key, nullptr, pick(6));
     for (size_t i = 0; i < unheard.size();) {
       if (unheard[i].steps-- > 0) {
         ++i;
@@ -1974,7 +2112,7 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
       const Drop drop = unheard[i];
       unheard.erase(unheard.begin() + static_cast<std::ptrdiff_t>(i));
       Note("master hears of the drop of " + drop.key);
-      tell_master(drop.key);
+      hear(drop);
       // The narrow case, on purpose: the server that took the key back hears
       // first, asks again as soon as it may, and its copy and then the
       // others' go before any other server has heard.
@@ -2013,11 +2151,17 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
     } else if (op < 30) {
       if (!Holds(server, key)) {
         Note(server.name + " publishes " + key);
-        Cache(server, {key});
+        {
+          const Evicting evicting(store.get());
+          Cache(server, {key});
+        }
         alive.insert(key);
+        unsaid.insert({&server, key});
       }
     } else if (op < 42) {
       if (!Holds(server, key) && store->Has(key)) {
+        // (Load and remove drops what is loaded here.)
+        if (untold.count({&server, key}) != 0) pump(server);
         // As an engine loads: into a slot it holds, published afterwards.
         FetchOptions into;
         into.dst_slots = TakeSlots(server, 1);
@@ -2027,6 +2171,7 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
           if (loaded) {
             EXPECT_TRUE(
                 server.pools->Apply(server.name, {{OpKind::kPublish, into.dst_slots[0], key}}).ok);
+            unsaid.insert({&server, key});
           }
           Release(server, into.dst_slots);
         }
@@ -2039,6 +2184,7 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
         }
         if (holders.empty()) {
           Note("the store drops " + key + ", which no pool holds");
+          settle(key);
           store->Erase(key);
           alive.erase(key);
           tell_master(key);
@@ -2046,11 +2192,12 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
           // On the node of a server that holds it: that server hears at
           // once, the master and through it the others some steps later.
           Server& node = *holders[pick(static_cast<uint32_t>(holders.size()))];
+          if (untold.count({&node, key}) != 0) pump(node);
           Note("the store drops " + key + " on the node of " + node.name);
-          store->Erase(key);
+          with_master ? store->EraseUnheard(key) : store->Erase(key);
           if (pick(2) == 0) node.pools->StoreWillDrop(space, {key});
           node.pools->StoreDropped(space, {key}, {true});
-          unheard.push_back(Drop{static_cast<int>(pick(8)), key, &node});
+          dropped(key, &node, pick(8));
           // The narrow case, on purpose: that server talks to the master,
           // which has not heard of the drop, and its copy and then the
           // others' go before it has.
@@ -2070,9 +2217,10 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
           // they have, their marks are stale, which is the known window; the
           // run goes on once they have heard.
           Note("the store drops " + key + " on a node that holds none of it");
+          settle(key);
           store->Erase(key);
           tell_master(key);
-          PumpAll();
+          pump_all();
         }
       }
     } else if (op < 60 && with_master) {
@@ -2087,25 +2235,35 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
       for (const std::string& victim : named) {
         const bool held = std::any_of(servers.begin(), servers.end(),
                                       [&](auto& each) { return Holds(*each, victim); });
-        if (!store->Has(victim) || !held || pick(4) == 0) continue;
+        const bool fresh = std::any_of(servers.begin(), servers.end(), [&](auto& each) {
+          return unsaid.count({each.get(), victim}) != 0;
+        });
+        if (!store->Has(victim) || !held || fresh || pick(4) == 0) continue;
         ++evicted;
         Note("the store on the node of " + server.name + " drops " + victim + " as named");
-        store->Erase(victim);
+        store->EraseUnheard(victim);
         server.pools->StoreWillDrop(space, {victim});
         server.pools->StoreDropped(space, {victim}, {true});
-        unheard.push_back(Drop{static_cast<int>(pick(8)), victim, &server});
+        dropped(victim, &server, pick(8));
       }
-      PumpAll();
+      pump_all();
     } else if (op < 72) {
       Note(server.name + " calls the master");
       pump(server);
     } else if (op < 80) {
       Note("every server calls the master");
-      PumpAll();
+      pump_all();
     } else if (op < 88) {
       const int moves[] = {5, 50, 250, 1200, 2500, 11000};
       const int ms = moves[pick(6)];
       Note("the clock moves " + std::to_string(ms) + " ms");
+      // A node's heartbeat takes less than the ten seconds after which a
+      // server writes what nobody has told it of.
+      for (Drop& drop : unheard) {
+        if (!drop.indexed || clock_ms + ms - drop.at < 9000) continue;
+        store->Heard(drop.key);
+        drop.indexed = false;
+      }
       clock_ms += ms;
     } else if (op < 93) {
       Note(server.name + " evicts all it caches");
@@ -2114,6 +2272,9 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
       if (server.master != nullptr) {
         Note(server.name + " loses its session");
         server.pools->MasterLost();
+        for (const std::string& each : keys) {
+          if (Holds(server, each)) unsaid.insert({&server, each});
+        }
       }
     } else {
       std::this_thread::sleep_for(std::chrono::milliseconds(1 + pick(3)));
@@ -2123,9 +2284,9 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
   // The end: everything landed, said and heard, every pool emptied, in any
   // order.
   while (!landing.empty()) land(0);
-  for (const Drop& drop : unheard) tell_master(drop.key);
+  for (const Drop& drop : unheard) hear(drop);
   for (int round = 0; round < 3; ++round) {
-    for (const std::string& key : store->TakeRemoved()) tell_master(key);
+    for (const std::string& key : store->TakeRemoved()) hear({0, key, nullptr, 0, with_master});
     PumpAll();
     clock_ms += 300;
     std::this_thread::sleep_for(std::chrono::milliseconds(10));

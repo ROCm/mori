@@ -1201,15 +1201,18 @@ class PoolManager {
     std::string key;
     uint32_t ask = 0;  // kAsk: `Holders::ask` of the copy asked about
   };
+  bool SessionLocked() const { return master_state_ >= MasterState::kSyncing; }
   Duty DutyLocked(const Holders& holders) const {
-    if (master_state_ < MasterState::kSyncing) return Duty::kUnasked;
+    if (master_state_ == MasterState::kOff) return Duty::kUnasked;
     const Duty duty = static_cast<Duty>(holders.duty);
     // A store copy that went here did so in whatever session: the wait for
-    // the master to tell of it outlives one. Asked in a new session before
-    // that, the master would again leave the key to a server whose mark is
-    // as stale as the copy.
+    // the master to tell of it outlives one, and stands while there is none.
+    // Asked in a new session before that, the master would again leave the key
+    // to a server whose mark is as stale as the copy.
     if (duty == Duty::kDropped || duty == Duty::kTold) return duty;
-    return holders.duty_session == static_cast<uint32_t>(master_session_) ? duty : Duty::kUnasked;
+    return SessionLocked() && holders.duty_session == static_cast<uint32_t>(master_session_)
+               ? duty
+               : Duty::kUnasked;
   }
   // Whether the master has been told that this server holds the key, and not
   // since that it does not.
