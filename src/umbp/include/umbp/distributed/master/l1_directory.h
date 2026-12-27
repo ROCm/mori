@@ -324,6 +324,8 @@ class L1Directory {
   // The id of `space`; with `create`, a new one for a space not seen before.
   bool SpaceId(const std::string& space, bool create, uint32_t* id);
   Session* SessionOf(const std::string& node_id, bool create);
+  // `node` is found under no address any more. With `table_mutex_` held.
+  void ForgetAddressesLocked(uint16_t node);
   // Whether a key can be left to another server on `holder`'s account.
   bool Counts(const Holder& holder) const;
   bool Alive(uint16_t node) const;

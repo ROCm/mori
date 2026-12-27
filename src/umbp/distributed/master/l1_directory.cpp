@@ -128,6 +128,12 @@ bool L1Directory::SpaceId(const std::string& space, bool create, uint32_t* id) {
   return true;
 }
 
+void L1Directory::ForgetAddressesLocked(uint16_t node) {
+  for (auto address = address_index_.begin(); address != address_index_.end();) {
+    address = address->second == node ? address_index_.erase(address) : std::next(address);
+  }
+}
+
 L1Directory::Session* L1Directory::SessionOf(const std::string& node_id, bool create) {
   std::lock_guard<std::mutex> lock(table_mutex_);
   const auto found = node_index_.find(node_id);
@@ -153,9 +159,7 @@ L1Directory::Session* L1Directory::SessionOf(const std::string& node_id, bool cr
       continue;
     }
     node_index_.erase(session->node_id);
-    for (auto address = address_index_.begin(); address != address_index_.end();) {
-      address = address->second == i ? address_index_.erase(address) : std::next(address);
-    }
+    ForgetAddressesLocked(static_cast<uint16_t>(i));
     session->node_id = node_id;
     session->session = 0;
     session->seq = 0;
@@ -496,9 +500,12 @@ L1Directory::SyncReply L1Directory::Sync(const SyncRequest& request) {
       std::lock_guard<std::mutex> lock(session->mutex);
       session->peer_addresses = request.peers;
     }
-    if (!request.l1_address.empty()) {
+    {
+      // An address it announced before is not its any more: a server that
+      // still lists that one is left nothing on this one's account.
       std::lock_guard<std::mutex> lock(table_mutex_);
-      address_index_[request.l1_address] = session->index;
+      ForgetAddressesLocked(session->index);
+      if (!request.l1_address.empty()) address_index_[request.l1_address] = session->index;
     }
     session->session = request.session;
     session->seq = 0;

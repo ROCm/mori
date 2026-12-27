@@ -65,7 +65,7 @@ struct Server {
     request.node_id = node;
     request.session = session;
     request.seq = ++seq;
-    request.l1_address = node + ":1";
+    request.l1_address = address;
     request.peers = peers;
     request.takes_keys = takes_keys;
     request.complete = complete;
@@ -89,6 +89,7 @@ struct Server {
 
   L1Directory* directory;
   std::string node;
+  std::string address = node + ":1";
   bool takes_keys;
   bool complete = true;
   std::vector<std::string> peers;
@@ -1051,6 +1052,28 @@ TEST_F(L1DirectoryTest, ANewSessionStartsFromNothing) {
   // A server that changes whether it takes keys says so with a new session.
   a.takes_keys = false;
   EXPECT_TRUE(a.Call().restart);
+}
+
+TEST_F(L1DirectoryTest, AServerIsNotFoundUnderAnAddressItNoLongerAnnounces) {
+  Server a(&directory, "a"), b(&directory, "b");
+  a.Hold({"k"});
+  b.Hold({"k"});
+  ASSERT_EQ(b.Ask({"k"}), (std::vector<bool>{true}));
+  // a comes back under another address. b still reads from the old one, where
+  // nobody is any more: it is left nothing on a's account.
+  a.address = "a:2";
+  a.NewSession();
+  a.Hold({"k"});
+  a.Call();
+  EXPECT_EQ(Of(b.Call(), Kind::kTakenBack), Keys{"k"});
+  b.Call();
+  EXPECT_EQ(b.Ask({"k"}), (std::vector<bool>{false}));
+  // Once b lists the new one, it is.
+  b.peers.push_back("a:2");
+  b.NewSession();
+  b.Hold({"k"});
+  b.Call();
+  EXPECT_EQ(b.Ask({"k"}), (std::vector<bool>{true}));
 }
 
 TEST_F(L1DirectoryTest, TheEndOfASessionTakesTheEntriesItsServerStandsInAndNoOthers) {
