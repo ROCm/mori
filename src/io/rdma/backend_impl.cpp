@@ -870,6 +870,27 @@ int RdmaManager::FailInFlightTransfers(const QpErrorEvent& event) {
   return failed;
 }
 
+void RdmaManager::RetireEndpointWithFailedCq(const EpPair& ep, int pollResult) {
+  // The QP first: callers reuse their buffers once a transfer has failed, and the NIC may
+  // still be at work on them.
+  application::RdmaDeviceContext* devCtx = GetRdmaDeviceContext(ep.ldevId);
+  const bool isCut = devCtx != nullptr && devCtx->ModifyEndpointToErrorNoThrow(ep.local);
+  RecordQpFailed(ep);
+  if (ep.degraded) ep.degraded->store(true, kSqAdmissionOrder);
+  int failed = 0;
+  if (isCut && ep.ledger) {
+    failed = ep.ledger->FailAll(StatusCode::ERR_RDMA_OP,
+                                "the connection's completion queue can no longer be read",
+                                ep.sqDepth.get());
+  }
+  NotifySqStateChanged(ep);
+  MORI_IO_ERROR(
+      "polling the CQ of qpn={} (peer {}) failed with {}: {}; the next transfer connects anew",
+      ep.local.handle.qpn, ep.remoteEngineKey, pollResult,
+      isCut ? "failed " + std::to_string(failed) + " in-flight transfer(s)"
+            : std::string("could not move the QP to Error, so its transfers do not end"));
+}
+
 FenceResult RdmaManager::FenceRemoteEngine(const EngineKey& remoteKey, SnapshotVector* released,
                                            CutCause cause) {
   // The caller runs one fence or unfence at a time (RdmaBackend::fenceMu_): a concurrent
@@ -1125,6 +1146,7 @@ NotifManager::FlushDrainStats NotifManager::ProcessOneCqe(
   const EpPair& ep = rt->ep;
   ibv_cq* cq = ep.local.ibvHandle.cq;
   FlushDrainStats flushDrain;
+  if (rt->cqFailed) return flushDrain;
 
   // Resolve notif context locklessly: it is published once at registration and
   // the containing map is node-based, so the cached pointer stays valid. acquire
@@ -1312,6 +1334,13 @@ NotifManager::FlushDrainStats NotifManager::ProcessOneCqe(
         }
       }
     }
+  }
+
+  // libionic does this when it meets a completion it cannot place ("wqe is not posted"): it
+  // stays at that one, so every later poll fails too, and prints a line each time.
+  if (n < 0 && rdma != nullptr) {
+    rt->cqFailed = true;
+    rdma->RetireEndpointWithFailedCq(ep, n);
   }
 
   if (!flushDrain.Empty()) {

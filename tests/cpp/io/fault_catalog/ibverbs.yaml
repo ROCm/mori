@@ -257,6 +257,24 @@
   known_bug: target-not-notified
   fails: honest
 
+# ---- Stuck CQ: from one completion on, every poll of it fails ------------------
+
+- id: cq_stuck.write
+  real_world: libionic cannot place a completion ("wqe is not posted") and stays at it
+  rule: cq_stuck:op=write
+  transfer: write
+
+- id: cq_stuck.read.mid_run
+  real_world: the same after 10 good reads
+  rule: cq_stuck:op=read
+  transfer: read
+  warmup: 10
+
+- id: cq_stuck.small_then_large
+  real_world: one QP's CQ gets stuck while the other QP's large write is still on the wire
+  rule: cq_stuck:op=write
+  transfer: small_then_large
+
 # ---- QP error: the QP dies (QP_FATAL, NIC reset) and every WR on it flushes ----
 
 - id: qp_error.write

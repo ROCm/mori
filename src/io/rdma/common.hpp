@@ -482,6 +482,8 @@ struct EndpointRuntime {
   // locking NotifManager::mu on every poll. Type-erased (void*) to avoid a header
   // dependency on the NotifManager-private struct; nullptr until registered.
   std::atomic<void*> notifCtx{nullptr};
+  // Polling its CQ failed, which ends its use. For the CQ poller only.
+  bool cqFailed{false};
 };
 
 using EpPairVec = std::vector<EpPair>;

@@ -56,6 +56,8 @@ enum class FaultKind : uint8_t {
   PortFlap,      // PORT_ERR followed by PORT_ACTIVE after value milliseconds
   QpStuck,       // like PostSendFail, and until Disarm() a QP that refused a post also
                  // refuses state changes (ModifyQp returns `value`): it cannot be cut
+  CqStuck,       // a poll about to return a completion fails with `value` (errno) instead, and so
+                 // does every later one of that CQ, as in libionic when it cannot place a CQE
 };
 
 struct FaultRule {
@@ -69,8 +71,8 @@ struct FaultRule {
 
 // Parses "kind[:key=value]...", e.g. "cqe_drop:op=write:skip=10:count=1" or
 // "cqe_error:value=retry_exc". Kinds: post_send_fail, post_recv_fail, qp_error,
-// cqe_error, cqe_drop, async_event, port_down, port_flap, qp_stuck. Keys: skip, count,
-// value, op (write|read|send|recv|<int>),
+// cqe_error, cqe_drop, async_event, port_down, port_flap, qp_stuck, cq_stuck. Keys: skip,
+// count, value, op (write|read|send|recv|<int>),
 // qpn. Throws std::invalid_argument on a malformed spec.
 FaultRule ParseFaultRule(const std::string& spec);
 const char* FaultKindName(FaultKind kind);
@@ -149,6 +151,7 @@ class FaultInjector final : public VerbsOps {
   std::unordered_map<ibv_context*, std::unordered_map<uint32_t, ibv_qp*>> qps_;
   std::unordered_map<ibv_context*, AsyncSource> sources_;
   std::unordered_map<ibv_cq*, ibv_context*> deadCqs_;
+  std::unordered_map<ibv_cq*, int> stuckCqs_;  // cq_stuck: what every poll fails with
   std::unordered_set<ibv_context*> deadDevices_;
   std::atomic<bool> hasDeadResources_{false};
   // qp_stuck: QPs that refused a post, and so refuse ModifyQp until Disarm().
