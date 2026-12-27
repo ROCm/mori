@@ -857,7 +857,9 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   grpc::Status L1Duplicates(grpc::ServerContext* /*ctx*/,
                             const ::umbp::L1DuplicatesRequest* request,
                             ::umbp::L1DuplicatesResponse* response) override {
-    for (L1Directory::Run& run : l1_.Duplicates(request->node_id(), request->max_keys())) {
+    for (L1Directory::Run& run :
+         l1_.Duplicates(request->node_id(), request->max_keys(),
+                        std::chrono::milliseconds(request->min_age_ms()))) {
       auto* out = response->add_runs();
       out->set_space(std::move(run.space));
       for (std::string& key : run.keys) out->add_keys(std::move(key));

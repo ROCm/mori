@@ -69,6 +69,9 @@ class L1MasterClient final : public l1::MasterApi {
     std::chrono::milliseconds probe_interval{1000};
     std::chrono::milliseconds unsupported_interval{30000};
     std::chrono::milliseconds stop_deadline{200};
+    // How long this node's store keeps what was looked up or read in it: what
+    // the master names it is at least as long in a pool, or in the store.
+    std::chrono::milliseconds duplicate_age{5000};
     std::chrono::milliseconds duplicates_deadline{200};
     std::chrono::milliseconds duplicates_retry{1000};
   };

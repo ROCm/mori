@@ -789,13 +789,15 @@ void L1Directory::ScanForDuplicates(Session* session, const std::string& node_id
   if (at == kShards) session->scan_not_before = now + options_.duplicate_scan;
 }
 
-std::vector<L1Directory::Run> L1Directory::Duplicates(const std::string& node_id, size_t max_keys) {
+std::vector<L1Directory::Run> L1Directory::Duplicates(const std::string& node_id, size_t max_keys,
+                                                      std::chrono::milliseconds min_age) {
   std::vector<Run> out;
   if (!options_.stored_on || max_keys == 0) return out;
   Session* session = SessionOf(node_id, /*create=*/false);
   if (session == nullptr || !session->alive.load(std::memory_order_relaxed)) return out;
   const auto now = options_.now();
   const auto look_until = Clock::now() + options_.duplicate_look;
+  const auto after = min_age.count() > 0 ? min_age : options_.duplicate_after;
   // First what an earlier call has told the holders of, then more: the newest
   // of what has been noted for long enough, as many as are asked for.
   std::vector<Duplicate> told;
@@ -811,7 +813,7 @@ std::vector<L1Directory::Run> L1Directory::Duplicates(const std::string& node_id
     }
     session->told.clear();
     while (!session->recent.empty() &&
-           now - session->recent.front().at >= options_.duplicate_after) {
+           now - session->recent.front().at >= after) {
       session->duplicates.push_back(std::move(session->recent.front()));
       session->recent.pop_front();
       if (session->duplicates.size() > kMaxDuplicates) session->duplicates.pop_front();
