@@ -183,6 +183,10 @@ class DataPathLock {
 // default the data calls of a few busy engines, which overlap without end, keep a
 // registration or a release waiting for good: after a restart, the engines that
 // have registered again would keep the others from doing so.
+//
+// It goes first for half a second at a time. Behind one that waits nobody gets in,
+// and it may wait for a data call that takes long, such as one to a slow node: the
+// other engines' calls then go on in between.
 class WriterFirstMutex : public std::shared_mutex {
  public:
   WriterFirstMutex() {
@@ -193,6 +197,18 @@ class WriterFirstMutex : public std::shared_mutex {
     pthread_rwlock_destroy(lock);
     pthread_rwlock_init(lock, &attributes);
     pthread_rwlockattr_destroy(&attributes);
+  }
+
+  void lock() {
+    constexpr auto kTurn = std::chrono::milliseconds(500);
+    auto* lock = static_cast<pthread_rwlock_t*>(native_handle());
+    while (true) {
+      const auto end = (std::chrono::system_clock::now() + kTurn).time_since_epoch();
+      const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(end);
+      const timespec until{seconds.count(), std::chrono::nanoseconds(end - seconds).count()};
+      if (pthread_rwlock_timedwrlock(lock, &until) == 0) return;
+      std::this_thread::sleep_for(kTurn);
+    }
   }
 };
 
@@ -779,12 +795,12 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
     if (l1_manager_ && client_) client_->SetLocalEvictionHooks(LocalEvictionHooks{});
     {
-      std::unique_lock<std::shared_mutex> lock(client_mu_);
+      std::unique_lock<WriterFirstMutex> lock(client_mu_);
       client_->Flush();
     }
     UnmapAll();
     {
-      std::unique_lock<std::shared_mutex> lock(client_mu_);
+      std::unique_lock<WriterFirstMutex> lock(client_mu_);
       client_->Close();
     }
     // The sockets belong to whoever holds the lock, and are gone before it
@@ -1108,7 +1124,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status ConfigureKvIndexer(grpc::ServerContext*,
                                   const ::umbp::StandaloneKvIndexerConfig* request,
                                   ::umbp::BoolResponse* response) override {
-    std::unique_lock<std::shared_mutex> lock(client_mu_);
+    std::unique_lock<WriterFirstMutex> lock(client_mu_);
     if (shutdown_) return {grpc::StatusCode::UNAVAILABLE, "server is shutting down"};
     try {
       KvIndexerConfig config{
@@ -1296,7 +1312,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status Clear(grpc::ServerContext*, const ::umbp::Empty*,
                      ::umbp::BoolResponse* response) override {
-    std::unique_lock<std::shared_mutex> lock(client_mu_);
+    std::unique_lock<WriterFirstMutex> lock(client_mu_);
     if (shutdown_.load()) {
       SetBool(response, false, "server is shutting down");
       return grpc::Status::OK;
@@ -1467,7 +1483,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     bool AddMemory(void* base, uint64_t bytes, int device, std::string* error,
                    const l1::ExternalMemory* external = nullptr) override {
       Stage stage(this, kRegister);
-      std::unique_lock<std::shared_mutex> lock(server_->client_mu_);
+      std::unique_lock<WriterFirstMutex> lock(server_->client_mu_);
       stage.Entered();
       if (server_->shutdown_.load()) {
         *error = "the server is shutting down";
@@ -1477,7 +1493,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
     void RemoveMemory(void* base) override {
       Stage stage(this, kRegister);
-      std::unique_lock<std::shared_mutex> lock(server_->client_mu_);
+      std::unique_lock<WriterFirstMutex> lock(server_->client_mu_);
       stage.Entered();
       inner_->RemoveMemory(base);
     }
@@ -2270,7 +2286,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                              mori::io::MemoryLocationType loc = mori::io::MemoryLocationType::CPU,
                              int device = -1,
                              MemoryRegistration mode = MemoryRegistration::kPinned) {
-    std::unique_lock<std::shared_mutex> lock(client_mu_);
+    std::unique_lock<WriterFirstMutex> lock(client_mu_);
     if (shutdown_.load()) return false;
     return client_->RegisterMemory(reinterpret_cast<uintptr_t>(base), size, loc, device, mode);
   }
@@ -2278,7 +2294,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   void ReleaseRegisteredMemory(const RegisteredMemory& mem) {
     if (!mem.base) return;
     {
-      std::unique_lock<std::shared_mutex> lock(client_mu_);
+      std::unique_lock<WriterFirstMutex> lock(client_mu_);
       client_->DeregisterMemory(reinterpret_cast<uintptr_t>(mem.base));
     }
     if (mem.kind == MemoryKind::kGpuIpc) {

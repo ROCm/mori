@@ -1062,6 +1062,31 @@ TEST_F(SimTest, StandaloneRegistrationDoesNotWaitForAGapBetweenDataCalls) {
   EXPECT_TRUE(turn.get());
 }
 
+// But a data call can take long, for example one to a slow node. The registration waits for
+// it, and the data calls of the other engines do not wait behind the registration.
+TEST_F(SimTest, StandaloneRegistrationDoesNotHoldUpOthersBehindALongDataCall) {
+  Profile(R"({"cpu_cpu":{"channel":"host","latency_ns":0,
+                         "bandwidth_bytes_per_second":[16384,32768,49152]}})");
+  standalone::StandaloneServer server(Config(), RankConfig().standalone_process->address);
+  ASSERT_TRUE(server.Start());
+  auto busy = CreateUMBPClient(RankConfig());
+  auto other = RankConfig();
+  other.sim.trace_path = dir_ + "/rank1.jsonl";
+  auto late = CreateUMBPClient(other);
+  const auto ptr = Buffer(18 * kPage);
+  ASSERT_TRUE(busy->RegisterMemory(ptr, 17 * kPage));
+  auto slow = std::async(std::launch::async, [&] { return busy->Put("slow", ptr, 16 * kPage); });
+  std::this_thread::sleep_for(200ms);
+  auto turn =
+      std::async(std::launch::async, [&] { return late->RegisterMemory(ptr + 17 * kPage, kPage); });
+  std::this_thread::sleep_for(200ms);
+  const auto start = Clock::now();
+  EXPECT_TRUE(busy->Put("quick", ptr + 16 * kPage, kPage));
+  EXPECT_LT(Clock::now() - start, 2s);  // the slow one takes 4 s
+  EXPECT_TRUE(slow.get());
+  EXPECT_TRUE(turn.get());
+}
+
 // For the test below, in a process of its own: a server that on SIGUSR1 leaves a
 // process behind which keeps its connections open.
 TEST_F(SimTest, DISABLED_ServeAndLinger) {
