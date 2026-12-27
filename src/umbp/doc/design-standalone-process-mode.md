@@ -33,12 +33,21 @@ server may use the caller's memory until it answers. For the same reason a
 call that the server's death cuts off fails 100 ms later: remote data the
 server had asked for can arrive until the kernel has taken its NIC queues down.
 
+One server serves an address. A second one, whether auto-start raced a
+supervisor or a restart came before the old server was gone, refuses to start
+instead of taking the sockets over and splitting the workers between the two.
+The lock is `<socket path>.lock`; it is let go when its holder exits, however
+it exits.
+
 ## 5.3 Shutdown
 
 A worker can disappear during descriptor handoff. Waiting indefinitely
 for that worker would also prevent unrelated users from shutting down.
 Conversely, closing a socket alone gives no evidence that an outstanding
-transfer has stopped touching the mapping. The [IPC tests](../../../tests/cpp/umbp/distributed/test_standalone_shm_ipc.cpp)
+transfer has stopped touching the mapping. A stopping server therefore lets
+its running data calls answer before gRPC may cancel anything: a cancelled
+call looks failed to a worker, which then reuses memory the server is still
+copying. The [IPC tests](../../../tests/cpp/umbp/distributed/test_standalone_shm_ipc.cpp)
 cover half-open connections, a deregistration race and writer progress.
 
 ## 6.3 Backend registration lifecycle

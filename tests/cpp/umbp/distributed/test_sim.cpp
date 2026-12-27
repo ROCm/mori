@@ -1013,6 +1013,42 @@ TEST_F(SimRestartTest, CallsAfterCloseAreRefused) {
   EXPECT_TRUE(client_->GetExternalKvHitCounts({"hash"}).empty());
 }
 
+TEST_F(SimTest, StandaloneShutdownAnswersADataCallThatOutlastsItsDeadline) {
+  // The put's copy takes 2 s; the shutdown's gRPC deadline is 1 s.
+  Profile(R"({"cpu_cpu":{"channel":"host","latency_ns":0,"bandwidth_bytes_per_second":16384}})");
+  ScopedEnv deadline("UMBP_STANDALONE_GRPC_SHUTDOWN_DEADLINE_SEC", "1");
+  standalone::StandaloneServer server(Config(), RankConfig().standalone_process->address);
+  ASSERT_TRUE(server.Start());
+  auto client = CreateUMBPClient(RankConfig());
+  const auto ptr = Buffer(8 * kPage);
+  ASSERT_TRUE(client->RegisterMemory(ptr, 8 * kPage));
+  auto put = std::async(std::launch::async, [&] { return client->Put("slow", ptr, 8 * kPage); });
+  std::this_thread::sleep_for(200ms);
+  server.Shutdown();
+  // A cancelled put would tell the client to reuse a buffer the copy still reads.
+  EXPECT_TRUE(put.get());
+}
+
+TEST_F(SimTest, StandaloneServerRefusesTheAddressOfALiveServer) {
+  const auto address = RankConfig().standalone_process->address;
+  auto first = std::make_unique<standalone::StandaloneServer>(Config(), address);
+  ASSERT_TRUE(first->Start());
+  {
+    standalone::StandaloneServer second(Config(), address);
+    EXPECT_FALSE(second.Start());
+  }  // and leaves the first server's sockets in place on the way out
+  EXPECT_TRUE(std::filesystem::exists(standalone::UnixPathFromGrpcAddress(address)));
+  EXPECT_TRUE(std::filesystem::exists(standalone::DeriveFdSocketPath(address)));
+  auto client = CreateUMBPClient(RankConfig());
+  const auto ptr = Buffer(kPage);
+  ASSERT_TRUE(client->RegisterMemory(ptr, kPage));
+  EXPECT_TRUE(client->Put("k", ptr, kPage));
+  client->Close();
+  first->Shutdown();
+  standalone::StandaloneServer third(Config(), address);
+  EXPECT_TRUE(third.Start());
+}
+
 TEST_F(SimTest, StandaloneRejectsMismatchedModes) {
   for (bool sim : {false, true}) {
     auto config = Config();

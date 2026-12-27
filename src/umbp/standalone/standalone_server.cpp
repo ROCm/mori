@@ -21,8 +21,10 @@
 // SOFTWARE.
 #include "umbp/standalone/standalone_server.h"
 
+#include <fcntl.h>
 #include <grpcpp/grpcpp.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -627,6 +629,17 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       MORI_UMBP_ERROR("[StandaloneServer] {}", error);
       return false;
     }
+    // Taking the sockets over from a live server would split its clients
+    // between the two. The lock goes away with the process that holds it.
+    const std::string lock_path = grpc_path + ".lock";
+    address_lock_fd_ = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (address_lock_fd_ < 0 || flock(address_lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+      MORI_UMBP_ERROR("[StandaloneServer] cannot lock {} ({}); is another server serving {}?",
+                      lock_path, std::strerror(errno), address_);
+      if (address_lock_fd_ >= 0) close(address_lock_fd_);
+      address_lock_fd_ = -1;
+      return false;
+    }
 
     unlink(grpc_path.c_str());
     unlink(fd_socket_path_.c_str());
@@ -713,6 +726,14 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     // round numbers would otherwise take its last, most-settled window of
     // measurements with it.
     key_handle_stats_.Report();
+    // The gRPC shutdown below cancels calls that outlast its deadline, and a
+    // cancelled data call looks failed to its client while the handler still
+    // copies into the client's memory, which the client then reuses. Every
+    // data call past its shutdown_ check holds client_mu_, and any later one
+    // returns without touching memory, so taking it waits out the ones that
+    // matter.
+    client_mu_.lock();
+    client_mu_.unlock();
     const auto deadline = std::chrono::system_clock::now() + ShutdownDeadline();
     if (l1_peer_server_) l1_peer_server_->Shutdown(deadline);
     if (server_) server_->Shutdown(deadline);
@@ -736,8 +757,13 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       std::unique_lock<std::shared_mutex> lock(client_mu_);
       client_->Close();
     }
+    // The sockets belong to whoever holds the lock, and are gone before it
+    // is released to the next server.
+    if (address_lock_fd_ < 0) return;
     unlink(UnixPathFromGrpcAddress(address_).c_str());
     unlink(fd_socket_path_.c_str());
+    close(address_lock_fd_);
+    address_lock_fd_ = -1;
   }
 
   grpc::Status Ping(grpc::ServerContext*, const ::umbp::Empty*,
@@ -2355,6 +2381,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   KeyHandleTable key_handles_;
   KeyHandleStats key_handle_stats_;
 
+  int address_lock_fd_ = -1;
   std::atomic<bool> fd_running_{false};
   int listen_fd_ = -1;
   std::mutex active_fd_mu_;
