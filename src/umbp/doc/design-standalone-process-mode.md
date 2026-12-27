@@ -25,6 +25,12 @@ because an engine loads what it is told exists, and a failed load can cost it
 the request. The [restart tests](../../../tests/cpp/umbp/distributed/test_sim.cpp)
 (`SimRestartTest`) cover the steps in between.
 
+A server that is killed keeps its connections for a while: the kernel frees its
+memory first, about 20 s for each TB of 4 KiB pages. So the server also holds a
+robust mutex in memory it shares with each worker. The kernel marks that as soon
+as the process is killed, and the worker then ends every call that still waits
+(`DeathNotice`).
+
 The cache starts empty. External KV reports are not repeated: the worker's
 identity returns with its registration, and what it had reported is still
 there only if the master did not expire it meanwhile. Starting a new server

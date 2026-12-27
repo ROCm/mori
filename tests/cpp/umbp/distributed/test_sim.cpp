@@ -1060,6 +1060,58 @@ TEST_F(SimTest, StandaloneRegistrationDoesNotWaitForAGapBetweenDataCalls) {
   EXPECT_TRUE(turn.get());
 }
 
+// For the test below, in a process of its own: a server that on SIGUSR1 leaves a
+// process behind which keeps its connections open.
+TEST_F(SimTest, DISABLED_ServeAndLinger) {
+  const char* address = std::getenv("UMBP_TEST_SERVER_ADDRESS");
+  if (address == nullptr) GTEST_SKIP();
+  std::signal(SIGUSR1, [](int) {
+    if (fork() == 0)
+      while (true) pause();
+  });
+  standalone::StandaloneServer server(Config(), address);
+  ASSERT_TRUE(server.Start());
+  while (true) pause();
+}
+
+// The kernel frees a killed server's memory before it closes its connections, which
+// takes half a minute for a big pool. An engine must not wait for that.
+TEST_F(SimTest, CallsEndWithTheServerNotWithItsConnections) {
+  const auto address = RankConfig().standalone_process->address;
+  setenv("UMBP_TEST_SERVER_ADDRESS", address.c_str(), 1);
+  const pid_t server = fork();
+  if (server == 0) {
+    setpgid(0, 0);
+    execl("/proc/self/exe", "test_umbp_sim", "--gtest_also_run_disabled_tests",
+          "--gtest_filter=SimTest.DISABLED_ServeAndLinger", nullptr);
+    _exit(1);
+  }
+  constexpr int kClients = 4;
+  const auto ptr = Buffer(kClients * kPage);
+  std::vector<std::shared_ptr<IUMBPClient>> clients;
+  for (int i = 0; i < kClients; ++i) {
+    auto config = RankConfig();
+    config.sim.trace_path = dir_ + "/rank" + std::to_string(i) + ".jsonl";
+    config.standalone_process->startup_timeout_ms = 30000;
+    clients.emplace_back(CreateUMBPClient(config));
+    ASSERT_TRUE(clients.back()->RegisterMemory(ptr + i * kPage, kPage));
+    ASSERT_TRUE(clients.back()->Put("key" + std::to_string(i), ptr + i * kPage, kPage));
+  }
+  kill(server, SIGUSR1);
+  std::this_thread::sleep_for(300ms);
+  kill(server, SIGKILL);
+  std::vector<std::future<bool>> calls;
+  for (int i = 0; i < kClients; ++i) {
+    calls.push_back(std::async(std::launch::async, [&, i] {
+      return clients[i]->Exists("key0") || clients[i]->Get("key0", ptr + i * kPage, kPage);
+    }));
+  }
+  for (auto& call : calls) EXPECT_EQ(call.wait_for(3s), std::future_status::ready);
+  kill(-server, SIGKILL);  // closes the connections
+  for (auto& call : calls) EXPECT_FALSE(call.get());
+  waitpid(server, nullptr, 0);
+}
+
 TEST_F(SimTest, StandaloneRejectsMismatchedModes) {
   for (bool sim : {false, true}) {
     auto config = Config();

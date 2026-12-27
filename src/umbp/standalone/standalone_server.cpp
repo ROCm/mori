@@ -1776,6 +1776,13 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
 
     fd_running_.store(true);
+    death_notice_ = DeathNotice::Create();
+    if (!death_notice_) {
+      MORI_UMBP_WARN(
+          "[StandaloneServer] no death notice ({}): clients will notice a crash only once the "
+          "kernel has freed this server's memory",
+          std::strerror(errno));
+    }
     fd_thread_ = std::thread([this]() { FdAcceptLoop(); });
     return true;
   }
@@ -1867,7 +1874,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       SendStatus(client_fd, -1);
       return false;
     }
-    if (!SendStatus(client_fd, 0)) return false;
+    if (!SendStatus(client_fd, 0, nullptr, death_notice_ ? death_notice_->fd() : -1)) return false;
     lifelines_[client_fd] = std::move(client_id);
     return true;
   }
@@ -2457,7 +2464,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   int listen_fd_ = -1;
   std::mutex active_fd_mu_;
   int active_fd_client_ = -1;
-  std::map<int, std::string> lifelines_;  // fd -> client_id; the accept loop's alone
+  std::map<int, std::string> lifelines_;       // fd -> client_id; the accept loop's alone
+  std::unique_ptr<DeathNotice> death_notice_;  // until the process ends, in order or not
   std::thread fd_thread_;
 };
 
