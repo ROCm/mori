@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -444,6 +445,29 @@ TEST(HostRegistrationLimit, ARegionPastTheLimitIsNotRegistered) {
   if (within.GatherableOn(0)) {
     EXPECT_NE(within.DeviceAddress(first.data(), 4096, 0), nullptr);
   }
+}
+
+// A server told to stop has seconds, and registering its pool takes minutes.
+TEST(HostTierRegistration, ReleasingARegionDoesNotWaitForTheRestOfIt) {
+  AlignedBuffer probe(1 << 20);
+  if (HostTierRegistration(probe.data(), 1 << 20).RegisteredBytes() == 0)
+    GTEST_SKIP() << "host memory cannot be registered here";
+  constexpr size_t kBytes = size_t{8} << 30;  // eight pieces
+  void* base = mmap(nullptr, kBytes, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  ASSERT_NE(base, MAP_FAILED);
+  const auto seconds = [&](bool whole) {
+    const auto start = std::chrono::steady_clock::now();
+    {
+      HostTierRegistration registration(base, kBytes);
+      for (int i = 0; whole && registration.RegisteredBytes() < kBytes && i < 6000; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  };
+  const double whole = seconds(true);
+  EXPECT_LT(seconds(false), whole / 2);
+  munmap(base, kBytes);
 }
 
 // A region registered in part: bytes copied to a GPU and back are right
