@@ -618,8 +618,8 @@ blocks of its node's store the master has named, every 8,192.
   at a drop here that is left again after the heartbeat, and a store named
   what another server's pool holds of the blocks its node has reported.
 - Random runs (in `test_l1_master`, 40 seeds): two or three servers
-  publish, load, evict and lose their session; some blocks land some steps
-  after they were published; the store drops blocks on a
+  publish, load, use again, evict and lose their session, also with a reply
+  on its way; some blocks land some steps after they were published; the store drops blocks on a
   node whose server holds them, the master hearing some steps later (a write
   ahead is answered "already there" until then, and stores nothing), on
   nodes that hold none of them, and as it is named them; the clock moves; the narrow orders are
@@ -650,7 +650,11 @@ blocks of its node's store the master has named, every 8,192.
   The write at that eviction is answered from the index, which still has the
   block. Tens of milliseconds under load, for a copy that was in use when the
   block was named; an eviction takes such a slot only when it finds no other
-  (the first 64 it meets are passed over).
+  (the first 64 it meets are passed over). Nor does a server that had left
+  the block to another wait for the report if its own copy is used again, or
+  its session ends, before the report comes: it may write the block too early,
+  and loses it if that copy is evicted before the notice. A copy just used is
+  the last a pool evicts, and a pool turns over in ten seconds or more.
 - **A drop on a third node arrives with that node's heartbeat**: tens of
   milliseconds under load, up to 5 s on an idle store. Until then a server
   that stored the block still believes its mark, and a server the key was

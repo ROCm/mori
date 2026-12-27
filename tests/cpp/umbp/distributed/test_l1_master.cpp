@@ -2042,6 +2042,8 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
   };
   std::vector<Landing> landing;
   uint64_t stamps = 0;
+  // Cached copies an engine has taken for another request.
+  std::vector<std::pair<Server*, uint32_t>> used;
   // Blocks that have come to a server since it last called the master, which
   // says so within milliseconds. A store does not drop such a one on another
   // server's account: what was read there is leased for seconds, and what was
@@ -2281,20 +2283,51 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
       Evict(server);
     } else if (op < 96) {
       if (server.master != nullptr) {
-        Note(server.name + " loses its session");
+        // Half of the time with a reply of the old session on its way.
+        const bool late = pick(2) == 0;
+        Note(server.name + " loses its session" + (late ? ", a reply on its way" : ""));
+        MasterEvents batch;
+        L1Directory::SyncReply reply;
+        if (late) {
+          batch = Take(server);
+          reply = Deliver(server, batch);
+        }
         server.pools->MasterLost();
+        if (late) Answer(server, batch, reply);
         for (const std::string& each : keys) {
           if (Holds(server, each)) unsaid.insert({&server, each});
         }
       }
+    } else if (op < 98) {
+      // The engine finds the block in its pool, and takes it once more.
+      const auto at = Holds(server, key) ? server.pools->Fetch(server.name, {key}).slots
+                                         : std::vector<uint32_t>{};
+      const auto taken = [&](uint32_t slot) {
+        return std::any_of(used.begin(), used.end(),
+                           [&](const auto& u) { return u.first == &server && u.second == slot; }) ||
+               std::any_of(landing.begin(), landing.end(), [&](const Landing& block) {
+                 return block.server == &server && block.slot == slot;
+               });
+      };
+      if (at.size() == 1 && used.size() < 2 && !taken(at[0]) &&
+          server.pools->Apply(server.name, {{OpKind::kHold, at[0], ""}}).ok) {
+        Note(server.name + "'s engine uses " + key + " again");
+        used.push_back({&server, at[0]});
+      }
     } else {
       std::this_thread::sleep_for(std::chrono::milliseconds(1 + pick(3)));
+    }
+    if (!used.empty() && pick(4) == 0) {
+      Note(used[0].first->name + "'s engine lets go of a block it had taken again");
+      Release(*used[0].first, {used[0].second});
+      used.erase(used.begin());
     }
     if (!check("after the step", step)) return;
   }
   // The end: everything landed, said and heard, every pool emptied, in any
   // order.
   while (!landing.empty()) land(0);
+  for (const auto& [server, slot] : used) Release(*server, {slot});
   for (const Drop& drop : unheard) hear(drop);
   for (int round = 0; round < 3; ++round) {
     for (const std::string& key : store->TakeRemoved()) hear({0, key, nullptr, 0, with_master});
