@@ -782,7 +782,8 @@ class PoolManager {
     bool drop_gone = false;
     // The master has said that a store is about to drop the block, and not yet
     // that it has: whoever writes it waits for that (`Duty::kDropped`), so also
-    // a server the key comes back to meanwhile.
+    // a server the key comes back to meanwhile, and no answer of the store that
+    // it has the block counts until then.
     bool drop_told = false;
     // The L1 master: who writes this key when its last copy here goes
     // (`Duty`), and the session of the master that was said in. Read through

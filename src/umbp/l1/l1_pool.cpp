@@ -1289,8 +1289,8 @@ void PoolManager::HolderLostLocked(Pool* pool, const Holders& holders) {
 }
 
 void PoolManager::MarkStoredLocked(Holders* holders) {
-  // Not a key the store is about to drop, whatever it has just answered.
-  if (holders->stored || holders->dropping) return;
+  // Not a key a store is about to drop, whatever it has just answered.
+  if (holders->stored || holders->dropping || holders->drop_told) return;
   for (const Holder& holder : *holders) --holder.pool->unstored;
   holders->stored = true;
 }
@@ -1945,6 +1945,7 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
             (master_ms - holders.ask < kMasterDropNoticeMs || !HeardLocked(holders))) {
           continue;
         }
+        holders.drop_told = false;  // over, or never carried out
         if (duty == Duty::kTold) {
           if (master_ms - holders.ask < kMasterReaskMs) continue;
           duty = Duty::kUnasked;
