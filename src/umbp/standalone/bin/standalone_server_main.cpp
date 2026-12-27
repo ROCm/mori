@@ -41,6 +41,7 @@
 #include "mori/utils/mori_log.hpp"
 #include "src/io/fabric/copy_plan.hpp"
 #include "src/io/fabric/hsa_agents.hpp"
+#include "umbp/common/crash_hangup.h"
 #include "umbp/common/env_time.h"
 #include "umbp/common/fd_limit.h"
 #include "umbp/common/hsa_batch_copy.h"
@@ -356,6 +357,7 @@ int main(int argc, char** argv) {
     ::setenv("HSA_SDMA_LINEAR_B2B", mori::umbp::HsaSdmaLinearB2bValue(), /*overwrite=*/0);
   }
 
+  mori::umbp::HangUpOnCrash();
   // Backend and GPU initialization create threads. They must inherit the mask
   // so SIGTERM reaches the waiter and shutdown can withdraw Indexer residency.
   sigset_t signal_set;

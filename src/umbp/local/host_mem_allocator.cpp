@@ -305,6 +305,11 @@ int MbindMemory(void* ptr, size_t mapped_size, int numa_node, NumaBindMode mode)
 void ApplyPostMappingPolicies(HostBufferHandle& handle, const HostBufferOptions& opts) {
   if (!handle.valid()) return;
 
+  // A process that crashes stays until its core is written, with its connections
+  // open and nobody to answer. That takes minutes for a pool, and a core has no use
+  // for cached data.
+  (void)madvise(handle.ptr, handle.mapped_size, MADV_DONTDUMP);
+
   if (opts.numa_node >= 0) {
     const int rc = MbindMemory(handle.ptr, handle.mapped_size, opts.numa_node, opts.numa_bind_mode);
     if (rc != 0 && opts.require_numa_binding) {
