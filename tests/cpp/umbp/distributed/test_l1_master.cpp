@@ -141,8 +141,12 @@ class L1MasterTest : public ::testing::Test {
     store = std::make_shared<SharedStore>();
   }
   void TearDown() override {
-    // A writer may be inside the store: the managers go before it does.
-    for (auto& server : servers) server->pools.reset();
+    // A writer may be inside the store: the managers go before it does. And
+    // those that read from others before those: one may still have a read to
+    // release there.
+    for (auto server = servers.rbegin(); server != servers.rend(); ++server) {
+      (*server)->pools.reset();
+    }
   }
   // A server with one pool, named after it, in group "g".
   Server& Bring(const std::string& name, const ServerOptions& options = {}) {
