@@ -44,6 +44,7 @@
 #include "mori/utils/mori_log.hpp"
 #include "mori/utils/sim_links.hpp"
 #include "server_env.h"
+#include "umbp/common/connection_watch.h"
 #include "umbp/common/device_copy.h"
 #include "umbp/common/grpc_limits.h"
 #include "umbp/common/range_utils.h"
@@ -510,14 +511,16 @@ bool StandaloneProcessClient::EndCallsOfADeadServer() {
 
 void StandaloneProcessClient::WatchServer() {
   using Clock = std::chrono::steady_clock;
-  constexpr auto kTick = std::chrono::milliseconds(200);  // how long Close() may wait for this
+  constexpr auto kTick = ConnectionWatch::kPeriod;
   constexpr auto kRetry = std::chrono::seconds(1);
   const auto soon = [&] { return std::chrono::system_clock::now() + kTick; };
+  // Looks now and then and does not wait in gRPC, where one thread at a time reads for
+  // all: it would often be this one, which then has to wake the thread whose answer it
+  // read. With 8 ranks that cost 5 % of the lookups.
+  ConnectionWatch connection(static_cast<grpc::Channel&>(*channel_));
   while (!closing_) {
-    // gRPC reads the connection, and so learns of its end, only while something
-    // waits. This is what waits when the engine is idle.
-    if (attached_ && !channel_->WaitForStateChange(GRPC_CHANNEL_READY, soon()) &&
-        !EndCallsOfADeadServer()) {
+    if (attached_ && !connection.Lost() && !EndCallsOfADeadServer()) {
+      std::this_thread::sleep_for(kTick);
       continue;
     }
     attached_ = false;
@@ -533,6 +536,7 @@ void StandaloneProcessClient::WatchServer() {
         std::this_thread::sleep_for(kTick);
         continue;
       }
+      connection.Lost();  // what counts from here on is the connection Attach() uses
       attached_ = Attach();
       next_attempt = Clock::now() + kRetry;
     }
