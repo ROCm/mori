@@ -1223,8 +1223,9 @@ class PoolManager {
   bool HeardLocked(const Holders& holders) const {
     return SaidLocked(holders) && static_cast<int32_t>(holders.said_event - master_answered_) <= 0;
   }
-  // What has landed since it was published. At most `max_slots`; whether that
-  // was all.
+  // The same once the content has landed; what has since then: at most
+  // `max_slots`, and whether that was all.
+  void SayOnceLandedLocked(Pool* pool, uint32_t slot);
   bool SayLandedLocked(size_t max_slots);
   // A copy of the key went here. The master is told once none is left that
   // could be read, and what it said of the key goes with that.

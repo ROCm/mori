@@ -2425,7 +2425,7 @@ void PoolManager::SayHeldLocked(Pool* pool, uint32_t slot) {
   if (master_state_ < MasterState::kSyncing || !MasterNamesLocked(pool->content_group)) return;
   const Slot& s = pool->slots[slot];
   if (!Readable(*pool, s)) {
-    if (s.written > pool->committed) pool->unsaid.emplace_back(slot, s.written);
+    SayOnceLandedLocked(pool, slot);
     return;
   }
   Holders& holders = s.content->second;
@@ -2433,6 +2433,15 @@ void PoolManager::SayHeldLocked(Pool* pool, uint32_t slot) {
   holders.said_session = static_cast<uint32_t>(master_session_);
   MasterNoteLocked(MasterEvents::Kind::kHold, pool, s.content->first);
   holders.said_event = master_events_;
+}
+
+void PoolManager::SayOnceLandedLocked(Pool* pool, uint32_t slot) {
+  const uint64_t stamp = pool->slots[slot].written;
+  if (stamp <= pool->committed) return;  // (a quarantined pool: never)
+  // No more than this for an owner that never says how far it has got. What is
+  // forgotten here is said with the question about it, if one is asked.
+  if (pool->unsaid.size() >= 2 * size_t{pool->num_slots}) pool->unsaid.pop_front();
+  pool->unsaid.emplace_back(slot, stamp);
 }
 
 bool PoolManager::SayLandedLocked(size_t max_slots) {
@@ -2595,8 +2604,8 @@ MasterEvents PoolManager::TakeMasterEvents(size_t max_keys) {
             slot.content->second.said_session = static_cast<uint32_t>(master_session_);
             slot.content->second.said_event = master_taken_;
             add(MasterEvents::Kind::kHold, pool->content_group, slot.content->first);
-          } else if (slot.written > pool->committed) {
-            pool->unsaid.emplace_back(master_walk_slot_, slot.written);
+          } else {
+            SayOnceLandedLocked(pool, master_walk_slot_);
           }
         }
         if (!done) break;
