@@ -61,11 +61,15 @@ enum class HsaCopyStatus {
 // The copy has the gather kernel's ordering contract: it does not wait for work
 // in any stream, and the caller makes the source ready beforehand.
 bool HsaBatchCopyEnabled();
+// Runtime availability independent of the HbmCopyEngine policy switch. L1 has
+// its own opt-in so enabling peer batches need not change DRAM transfers.
+bool HsaBatchCopyAvailable();
+bool L1HsaBatchCopyRequested();
 
 // Whether UMBP_HBM_COPY_HSA asks for the batch copy: set, and not "", "0", "off"
-// or "false".  False when the ROCr headers or the running ROCr have no batch copy.
-// Makes no HIP call, so a program can call it before its first one, to decide
-// whether to put HSA_SDMA_LINEAR_B2B in the environment.
+// or "false".  False when the installed ROCr headers have no batch copy.  Reads
+// the environment and nothing else, so a program can call it before its first
+// HIP call, to decide whether to put HSA_SDMA_LINEAR_B2B in the environment.
 // HsaBatchCopyEnabled() uses the same test.
 bool HsaBatchCopyRequested();
 

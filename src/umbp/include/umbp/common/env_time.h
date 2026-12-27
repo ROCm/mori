@@ -41,6 +41,7 @@
 //   initialization of any `static const` wrapper must happen on a normal
 //   thread, not inside a signal handler.
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -132,6 +133,15 @@ inline std::chrono::microseconds GetEnvMicroseconds(const char* name, std::chron
                                                     int64_t min_allowed = 0) {
   const int64_t v = env_time_detail::ResolveEnvInt(name, def.count(), min_allowed);
   return std::chrono::microseconds(v);
+}
+
+// UMBP_RESOLVE_BUSY_TIMEOUT_MS: how long a reader keeps asking for keys a
+// medium reports busy (an SSD read waiting for staging pages).  30 s unless
+// set to 1..300000 ms.  Read per use, on paths taken only under pressure.
+inline std::chrono::milliseconds ResolveBusyRetryTimeout() {
+  return std::min(GetEnvMilliseconds("UMBP_RESOLVE_BUSY_TIMEOUT_MS",
+                                     std::chrono::milliseconds(30000), /*min_allowed=*/1),
+                  std::chrono::milliseconds(300000));
 }
 
 inline uint32_t GetEnvUint32(const char* name, uint32_t def, uint32_t min_allowed = 0) {

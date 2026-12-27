@@ -27,8 +27,15 @@
 // it is meaningless.  These tests pin the correctness properties that make the
 // unbuffered path usable, not its speed.
 
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -38,11 +45,20 @@
 #include "umbp/common/aligned_buffer.h"
 #include "umbp/local/tiers/segment/segment_format.h"
 #include "umbp/local/tiers/ssd_tier.h"
+#include "umbp/storage/io/storage_io_driver.h"
+#include "umbp/storage/io/vectored_io.h"
 
 namespace fs = std::filesystem;
 using mori::umbp::AlignedBuffer;
+using mori::umbp::IoCapabilities;
+using mori::umbp::IoReadOp;
+using mori::umbp::IoStatus;
+using mori::umbp::IoStatusCode;
 using mori::umbp::IsDirectIoCompatible;
+using mori::umbp::PreadvFull;
+using mori::umbp::PwritevFull;
 using mori::umbp::SSDTier;
+using mori::umbp::StorageIoDriver;
 using mori::umbp::UMBPIoBackend;
 using mori::umbp::UMBPSsdConfig;
 using namespace mori::umbp::segment;
@@ -54,6 +70,28 @@ using namespace mori::umbp::segment;
       std::exit(1);                                                                     \
     }                                                                                   \
   } while (0)
+
+// The posix driver's preadv goes through here, so a test can count the reads,
+// make them come back short, or make them fail with EINTR first.
+static int g_preadv_calls = 0;
+static size_t g_preadv_cap = SIZE_MAX;  // most bytes one call returns
+static int g_preadv_eintr = 0;          // the next this many calls fail with EINTR
+
+extern "C" ssize_t preadv(int fd, const struct iovec* iov, int count, off_t offset) {
+  ++g_preadv_calls;
+  if (g_preadv_eintr > 0) {
+    --g_preadv_eintr;
+    errno = EINTR;
+    return -1;
+  }
+  std::vector<iovec> capped(iov, iov + count);
+  size_t room = g_preadv_cap;
+  for (auto& v : capped) {
+    v.iov_len = std::min(v.iov_len, room);
+    room -= v.iov_len;
+  }
+  return syscall(SYS_preadv, fd, capped.data(), count, offset, 0);
+}
 
 namespace {
 
@@ -187,6 +225,222 @@ void test_round_trip(bool direct_io) {
       CHECK(tier.Read(keys[i]) == values[i]);
     }
   }
+
+  fs::remove_all(dir);
+  std::cout << "OK\n";
+}
+
+// Values whose length is not a block multiple, read into an aligned buffer: the
+// whole blocks land straight in the buffer and only the last, partial block goes
+// through a bounce.  Every byte must come back, nothing may be written past the
+// value, and a corrupted byte in either part must still fail the CRC check.  A
+// misaligned buffer (the full bounce) is checked alongside.  The io_uring
+// backend runs the batched path; posix reads key by key.
+void test_unaligned_length_reads(bool direct_io, UMBPIoBackend backend) {
+  const bool uring = backend == UMBPIoBackend::IoUring;
+  std::cout << "test_unaligned_length_reads(direct_io=" << direct_io
+            << ", backend=" << (uring ? "io_uring" : "posix") << ")... ";
+  const std::string dir = MakeDir(std::string(direct_io ? "odd_len_direct" : "odd_len_buffered") +
+                                  (uring ? "_uring" : "_posix"));
+  auto cfg = BaseConfig(dir, direct_io, /*verify_crc=*/true);
+  cfg.io.backend = backend;
+  SSDTier tier(dir, cfg.capacity_bytes, cfg);
+  if (direct_io && !tier.direct_io_active()) {
+    std::cout << "SKIPPED (filesystem rejects O_DIRECT)\n";
+    return;
+  }
+  if (uring && !tier.native_async_io()) {
+    std::cout << "SKIPPED (io_uring unavailable)\n";
+    return;
+  }
+
+  const size_t B = static_cast<size_t>(kRecordAlign);
+  // 1 and B-1: under one block, bounce whole.  64B: an exact block multiple, no
+  // bounce, in the same batch.  667392: a GLM-5.2 indexer page.  1 MiB - 100:
+  // the bounced block ends the io_uring driver's 1 MiB request; 3 MiB + 48: it
+  // is a request of its own.
+  const std::vector<size_t> lengths = {
+      1,           B - 1,  B + 1,  2 * B + 16,       4 * B - 1,
+      64 * B + 16, 64 * B, 667392, (1u << 20) - 100, (3u << 20) + 48};
+  std::vector<std::string> keys;
+  std::vector<std::vector<char>> values;
+  for (size_t i = 0; i < lengths.size(); ++i) {
+    keys.push_back("k/odd/" + std::to_string(i));
+    std::vector<char> v(lengths[i]);
+    // The block and MiB indexes are mixed in, so bytes read from the wrong block,
+    // or a whole io_uring request off, differ.
+    for (size_t b = 0; b < v.size(); ++b)
+      v[b] = static_cast<char>((b * 131 + (b / B) * 89 + (b >> 20) * 37 + i * 7 + 1) & 0xff);
+    values.push_back(std::move(v));
+  }
+  {
+    std::vector<const void*> ptrs;
+    for (auto& v : values) ptrs.push_back(v.data());
+    CHECK(tier.WriteBatch(keys, ptrs, lengths));
+  }
+
+  constexpr char kGuard = static_cast<char>(0xEE);
+  // An aligned destination with one guard block after the value; `shift` 1
+  // makes it misaligned (and puts one guard byte before it).
+  struct Dst {
+    AlignedBuffer buf;
+    size_t shift;
+    size_t len;
+    char* data() { return buf.data() + shift; }
+  };
+  auto make_dst = [&](size_t len, size_t shift) {
+    Dst d{AlignedBuffer(len + shift + B), shift, len};
+    std::memset(d.buf.data(), kGuard, d.buf.padded_size());
+    return d;
+  };
+  auto dst_exact = [&](Dst& d, const std::vector<char>& want) {
+    if (std::memcmp(d.data(), want.data(), want.size()) != 0) return false;
+    for (size_t b = 0; b < d.shift; ++b)
+      if (d.buf.data()[b] != kGuard) return false;
+    for (size_t b = d.shift + d.len; b < d.buf.padded_size(); ++b)
+      if (d.buf.data()[b] != kGuard) return false;
+    return true;
+  };
+
+  for (size_t shift : {size_t{0}, size_t{1}}) {
+    // One key at a time.
+    for (size_t i = 0; i < keys.size(); ++i) {
+      Dst d = make_dst(lengths[i], shift);
+      CHECK(tier.ReadIntoPtr(keys[i], reinterpret_cast<uintptr_t>(d.data()), lengths[i]));
+      CHECK(dst_exact(d, values[i]));
+    }
+    // All keys in one batch.
+    std::vector<Dst> ds;
+    std::vector<uintptr_t> ptrs;
+    for (size_t i = 0; i < keys.size(); ++i) ds.push_back(make_dst(lengths[i], shift));
+    for (auto& d : ds) ptrs.push_back(reinterpret_cast<uintptr_t>(d.data()));
+    auto ok = tier.ReadBatchIntoPtr(keys, ptrs, lengths);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      CHECK(ok[i]);
+      CHECK(dst_exact(ds[i], values[i]));
+    }
+  }
+
+  // One read per value, and the rest of a read that comes back short (inside the
+  // whole blocks, or right before the bounced one) lands where it belongs.
+  if (direct_io && !uring) {
+    const size_t i = 7;
+    const size_t blocks = lengths[i] / B;
+    for (size_t cap : {SIZE_MAX, 100 * B, blocks * B}) {
+      Dst d = make_dst(lengths[i], 0);
+      g_preadv_calls = 0;
+      g_preadv_cap = cap;
+      const bool ok = tier.ReadIntoPtr(keys[i], reinterpret_cast<uintptr_t>(d.data()), lengths[i]);
+      g_preadv_cap = SIZE_MAX;
+      CHECK(ok);
+      CHECK(g_preadv_calls == (cap == SIZE_MAX ? 1 : 2));
+      CHECK(dst_exact(d, values[i]));
+    }
+  }
+
+  // Corrupt one byte in the directly-read blocks of one key and one byte in the
+  // bounced tail of another, through a second, buffered descriptor of the same
+  // segment file (a direct read flushes those pages first).  Both must fail,
+  // alone and in a batch with a good key; the good key must still be exact.
+  auto corrupt = [&](const std::string& key, size_t at) {
+    auto loc = tier.LocateRecord(key);
+    CHECK(loc.has_value());
+    const std::string path = "/proc/self/fd/" + std::to_string(loc->fd);
+    const int fd = ::open(path.c_str(), O_RDWR);
+    CHECK(fd >= 0);
+    char byte = 0;
+    CHECK(::pread(fd, &byte, 1, static_cast<off_t>(loc->value_offset + at)) == 1);
+    byte = static_cast<char>(~byte);
+    CHECK(::pwrite(fd, &byte, 1, static_cast<off_t>(loc->value_offset + at)) == 1);
+    CHECK(::fsync(fd) == 0);
+    ::close(fd);
+  };
+  const size_t in_head = 9;  // byte 5 is read straight into the buffer
+  const size_t in_tail = 8;  // the last byte is in the bounced block
+  corrupt(keys[in_head], 5);
+  corrupt(keys[in_tail], lengths[in_tail] - 1);
+  for (size_t bad : {in_head, in_tail}) {
+    Dst d = make_dst(lengths[bad], 0);
+    CHECK(!tier.ReadIntoPtr(keys[bad], reinterpret_cast<uintptr_t>(d.data()), lengths[bad]));
+  }
+  {
+    const size_t good = 2;
+    std::vector<std::string> ks = {keys[in_head], keys[good], keys[in_tail]};
+    std::vector<size_t> ls = {lengths[in_head], lengths[good], lengths[in_tail]};
+    std::vector<Dst> ds;
+    std::vector<uintptr_t> ptrs;
+    for (size_t l : ls) ds.push_back(make_dst(l, 0));
+    for (auto& d : ds) ptrs.push_back(reinterpret_cast<uintptr_t>(d.data()));
+    auto ok = tier.ReadBatchIntoPtr(ks, ptrs, ls);
+    CHECK(!ok[0]);
+    CHECK(ok[1]);
+    CHECK(dst_exact(ds[1], values[good]));
+    CHECK(!ok[2]);
+  }
+
+  fs::remove_all(dir);
+  std::cout << "OK\n";
+}
+
+// A read that loses only its bounced last block must fail, even with checksums
+// off, and must not fail its neighbours in a batch.  The segment file is cut
+// right after the bad value's whole blocks, so the read comes back short by
+// exactly the bounced block.
+void test_unaligned_read_fails_on_short_tail(UMBPIoBackend backend) {
+  const bool uring = backend == UMBPIoBackend::IoUring;
+  std::cout << "test_unaligned_read_fails_on_short_tail(backend=" << (uring ? "io_uring" : "posix")
+            << ")... ";
+  const std::string dir = MakeDir(uring ? "short_tail_uring" : "short_tail_posix");
+  auto cfg = BaseConfig(dir, /*direct_io=*/true, /*verify_crc=*/false);
+  cfg.io.backend = backend;
+  SSDTier tier(dir, cfg.capacity_bytes, cfg);
+  if (!tier.direct_io_active()) {
+    std::cout << "SKIPPED (filesystem rejects O_DIRECT)\n";
+    return;
+  }
+  if (uring && !tier.native_async_io()) {
+    std::cout << "SKIPPED (io_uring unavailable)\n";
+    return;
+  }
+  const size_t B = static_cast<size_t>(kRecordAlign);
+  const std::vector<char> good(64 * B + 100, 'g');  // written first: before the cut
+  const std::vector<char> bad(64 * B + 100, 'b');   // 64 whole blocks + a tail
+  CHECK(tier.Write("k/good", good.data(), good.size()));
+  CHECK(tier.Write("k/bad", bad.data(), bad.size()));
+  auto loc_good = tier.LocateRecord("k/good");
+  auto loc_bad = tier.LocateRecord("k/bad");
+  CHECK(loc_good.has_value() && loc_bad.has_value());
+  CHECK(loc_good->fd == loc_bad->fd);  // one segment, the good value before the bad
+  CHECK(loc_good->value_offset + loc_good->readable_size <= loc_bad->value_offset);
+  {
+    const std::string path = "/proc/self/fd/" + std::to_string(loc_bad->fd);
+    const int fd = ::open(path.c_str(), O_RDWR);
+    CHECK(fd >= 0);
+    CHECK(::ftruncate(fd, static_cast<off_t>(loc_bad->value_offset + 64 * B)) == 0);
+    ::close(fd);
+  }
+
+  // The whole blocks are read straight into the buffer, so they are there even
+  // though the read fails; a full bounce would have left the buffer alone.
+  // (posix only: io_uring fails the request without saying what landed.)
+  AlignedBuffer d0(bad.size()), d1(good.size()), d2(bad.size());
+  auto whole_blocks_landed = [&] {
+    return uring || std::memcmp(d0.data(), bad.data(), 64 * B) == 0;
+  };
+  std::memset(d0.data(), 0, d0.size());
+  CHECK(!tier.ReadIntoPtr("k/bad", reinterpret_cast<uintptr_t>(d0.data()), bad.size()));
+  CHECK(whole_blocks_landed());
+  std::memset(d0.data(), 0, d0.size());
+  auto one =
+      tier.ReadBatchIntoPtr({"k/bad"}, {reinterpret_cast<uintptr_t>(d0.data())}, {bad.size()});
+  CHECK(one.size() == 1 && !one[0]);
+  CHECK(whole_blocks_landed());
+  auto two = tier.ReadBatchIntoPtr(
+      {"k/good", "k/bad"},
+      {reinterpret_cast<uintptr_t>(d1.data()), reinterpret_cast<uintptr_t>(d2.data())},
+      {good.size(), bad.size()});
+  CHECK(two.size() == 2 && two[0] && !two[1]);
+  CHECK(std::memcmp(d1.data(), good.data(), good.size()) == 0);
 
   fs::remove_all(dir);
   std::cout << "OK\n";
@@ -326,11 +580,133 @@ void test_capacity_charges_padded_bytes() {
   std::cout << "OK\n";
 }
 
+// A driver that brings only ReadAt gets ReadBatch from the base class.  That
+// must fill a tail through ReadAt too (no syscall of its own), and stop at the
+// first read that fails.
+void test_default_read_batch_reads_tail() {
+  std::cout << "test_default_read_batch_reads_tail... ";
+  struct ReadAtOnly final : StorageIoDriver {
+    int calls = 0;
+    int fail_call = -1;  // this ReadAt call (from 0) fails
+    IoStatus WriteAt(int, const void*, size_t, uint64_t) override { return IoStatus::Ok(); }
+    IoStatus ReadAt(int fd, void* data, size_t size, uint64_t offset) override {
+      if (calls++ == fail_call) return IoStatus::IoError("injected", EIO);
+      const ssize_t n = ::pread(fd, data, size, static_cast<off_t>(offset));
+      return n == static_cast<ssize_t>(size) ? IoStatus::Ok() : IoStatus::IoError("pread", EIO);
+    }
+    IoStatus Sync(int) override { return IoStatus::Ok(); }
+    IoCapabilities Capabilities() const override { return {}; }
+  };
+
+  const std::string dir = MakeDir("default_read_batch");
+  const std::string path = dir + "/file";
+  std::vector<char> file(3 * 4096);
+  for (size_t i = 0; i < file.size(); ++i) file[i] = static_cast<char>(i * 7 + i / 4096 * 101 + 3);
+  const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0);
+  CHECK(::pwrite(fd, file.data(), file.size(), 0) == static_cast<ssize_t>(file.size()));
+
+  std::vector<char> head(4096), tail(4096), plain(100);
+  const std::vector<IoReadOp> ops = {{fd, head.data(), head.size(), 4096, tail.data(), tail.size()},
+                                     {fd, plain.data(), plain.size(), 50}};
+  ReadAtOnly driver;
+  g_preadv_calls = 0;
+  CHECK(driver.ReadBatch(ops).ok());
+  CHECK(driver.calls == 3);
+  CHECK(g_preadv_calls == 0);
+  CHECK(std::equal(head.begin(), head.end(), file.begin() + 4096));
+  CHECK(std::equal(tail.begin(), tail.end(), file.begin() + 8192));
+  CHECK(std::equal(plain.begin(), plain.end(), file.begin() + 50));
+
+  for (int fail : {0, 1}) {
+    ReadAtOnly failing;
+    failing.fail_call = fail;
+    CHECK(!failing.ReadBatch(ops).ok());
+    CHECK(failing.calls == fail + 1);
+  }
+  ::close(fd);
+  fs::remove_all(dir);
+  std::cout << "OK\n";
+}
+
+// PreadvFull and PwritevFull move every byte through more than IOV_MAX entries,
+// some empty, across EINTR and short returns, and report EOF and OS errors.
+void test_vectored_full() {
+  std::cout << "test_vectored_full... ";
+  const std::string dir = MakeDir("vectored_full");
+  const int fd = ::open((dir + "/file").c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0);
+  // IOV_MAX + 476 pieces of 0 to 12 bytes, one buffer each.
+  const size_t pieces = IOV_MAX + 476;
+  std::vector<std::vector<char>> out(pieces), in(pieces);
+  size_t total = 0;
+  for (size_t k = 0; k < pieces; ++k) {
+    out[k].resize(k % 13);
+    in[k].assign(k % 13, 0);
+    for (size_t j = 0; j < out[k].size(); ++j) out[k][j] = static_cast<char>(k * 31 + j * 7 + 1);
+    total += out[k].size();
+  }
+  std::vector<iovec> w, r;
+  for (size_t k = 0; k < pieces; ++k) {
+    w.push_back({out[k].data(), out[k].size()});
+    r.push_back({in[k].data(), in[k].size()});
+  }
+  CHECK(PwritevFull(fd, w.data(), w.size(), 100).ok());
+
+  g_preadv_calls = 0;
+  g_preadv_cap = 1000;
+  g_preadv_eintr = 2;
+  const IoStatus read = PreadvFull(fd, r.data(), r.size(), 100);
+  g_preadv_cap = SIZE_MAX;
+  CHECK(read.ok());
+  CHECK(g_preadv_eintr == 0);
+  CHECK(g_preadv_calls == 2 + static_cast<int>((total + 999) / 1000));
+  for (size_t k = 0; k < pieces; ++k) CHECK(in[k] == out[k]);
+
+  // Uncapped, the read is cut once at IOV_MAX entries.
+  for (size_t k = 0; k < pieces; ++k) {
+    std::fill(in[k].begin(), in[k].end(), 0);
+    r[k] = {in[k].data(), in[k].size()};
+  }
+  g_preadv_calls = 0;
+  CHECK(PreadvFull(fd, r.data(), r.size(), 100).ok());
+  CHECK(g_preadv_calls == 2);
+  for (size_t k = 0; k < pieces; ++k) CHECK(in[k] == out[k]);
+
+  // Empty entries only: nothing to move, no call.
+  std::vector<iovec> empty = {{in[0].data(), 0}, {in[13].data(), 0}};
+  g_preadv_calls = 0;
+  CHECK(PreadvFull(fd, empty.data(), empty.size(), 0).ok());
+  CHECK(g_preadv_calls == 0);
+
+  // Past the end of the file: what is there, then EOF.
+  std::vector<char> big(64);
+  iovec past = {big.data(), big.size()};
+  const IoStatus eof = PreadvFull(fd, &past, 1, 100 + total - 10);
+  CHECK(eof.code() == IoStatusCode::ShortRead);
+  CHECK(past.iov_len == big.size() - 10);
+
+  iovec bad = {big.data(), big.size()};
+  const IoStatus err = PreadvFull(-1, &bad, 1, 0);
+  CHECK(err.code() == IoStatusCode::IoError);
+  CHECK(err.os_errno() == EBADF);
+  ::close(fd);
+  fs::remove_all(dir);
+  std::cout << "OK\n";
+}
+
 int main() {
   test_layout_is_aligned();
   test_aligned_buffer();
   test_round_trip(/*direct_io=*/false);
   test_round_trip(/*direct_io=*/true);
+  test_unaligned_length_reads(/*direct_io=*/false, UMBPIoBackend::Posix);
+  test_unaligned_length_reads(/*direct_io=*/true, UMBPIoBackend::Posix);
+  test_unaligned_length_reads(/*direct_io=*/true, UMBPIoBackend::IoUring);
+  test_unaligned_read_fails_on_short_tail(UMBPIoBackend::Posix);
+  test_unaligned_read_fails_on_short_tail(UMBPIoBackend::IoUring);
+  test_default_read_batch_reads_tail();
+  test_vectored_full();
   test_locate_record();
   test_crc_disabled_round_trip();
   test_tier_threads_are_result_invariant();

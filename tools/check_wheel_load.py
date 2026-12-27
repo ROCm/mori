@@ -76,13 +76,12 @@ def main() -> int:
             failed = True
             print(f"FAIL {os.path.basename(path)}:", *(bad or [text]), sep="\n  ")
 
-    os.environ["UMBP_HBM_COPY_HSA"] = "1"
-    umbp = ctypes.CDLL(root + "/libmori_umbp_pybinds.so")
-    requested = umbp._ZN4mori4umbp21HsaBatchCopyRequestedEv
-    requested.restype = ctypes.c_bool
-    if requested() != (args.batch_copy == "on"):
-        failed = True
-        print(f"FAIL HsaBatchCopyRequested() is {requested()}, want {args.batch_copy}")
+    for name in ("libmori_io.so", "libmori_umbp_pybinds.so"):
+        has = ctypes.CDLL(f"{root}/{name}")._ZN4mori2io6fabric16RocrHasBatchCopyEv
+        has.restype = ctypes.c_bool
+        if has() != (args.batch_copy == "on"):
+            failed = True
+            print(f"FAIL {name}: batch copy is not {args.batch_copy}")
 
     if not libs or not bins:
         failed = True
