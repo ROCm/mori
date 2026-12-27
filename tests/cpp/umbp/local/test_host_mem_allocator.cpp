@@ -721,6 +721,32 @@ void TestNumaFailureAndParallelPrefault() {
   std::printf("    NUMA failure policy / parallel prefault PASS\n");
 }
 
+// A pool in the core of a process that crashed keeps the process for minutes.
+void TestBuffersStayOutOfCoreDumps() {
+  for (const auto backing : {HostBufferBacking::kAnonymous, HostBufferBacking::kAnonymousShm}) {
+    HostMemAllocator allocator;
+    HostBufferOptions opts;
+    opts.backing = backing;
+    auto buffer = allocator.Alloc(1 << 20, opts);
+    assert(buffer.valid());
+    std::ifstream smaps("/proc/self/smaps");
+    std::string line;
+    std::string flags;
+    for (bool inside = false; std::getline(smaps, line) && flags.empty();) {
+      unsigned long long begin = 0, end = 0;
+      if (std::sscanf(line.c_str(), "%llx-%llx ", &begin, &end) == 2) {
+        const auto address = reinterpret_cast<uintptr_t>(buffer.ptr);
+        inside = begin <= address && address < end;
+      } else if (inside && line.rfind("VmFlags:", 0) == 0) {
+        flags = line + " ";
+      }
+    }
+    assert(flags.find(" dd ") != std::string::npos);
+    allocator.Free(buffer);
+  }
+  std::printf("    core dumps PASS\n");
+}
+
 int main() {
   std::printf("=== test_host_mem_allocator ===\n");
   TestAnonymousAllocFreeRoundTrip();
@@ -739,6 +765,7 @@ int main() {
   TestDoubleFreeIsSafe();
   TestFreeInvalidatesEvenOnMunmapFailure();
   TestFreeInvalidatesHandle();
+  TestBuffersStayOutOfCoreDumps();
   std::printf("=== ALL PASSED ===\n");
   return 0;
 }

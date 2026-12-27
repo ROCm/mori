@@ -56,6 +56,11 @@ call looks failed to a worker, which then reuses memory the server is still
 copying. The [IPC tests](../../../tests/cpp/umbp/distributed/test_standalone_shm_ipc.cpp)
 cover half-open connections, a deregistration race and writer progress.
 
+A crash is over only once the core is written, which used to take minutes for a
+big pool, with every connection open and nobody to answer. The pool and the
+workers' memory are not part of the core, and the server closes its connections
+before it is written (`HangUpOnCrash`). The master does the same.
+
 ## 6.3 Backend registration lifecycle
 
 Mapping the same pages in two processes avoids a copy but gives each process

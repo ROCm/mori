@@ -29,6 +29,7 @@
 #include <thread>
 
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/crash_hangup.h"
 #include "umbp/distributed/master/master_server.h"
 
 int main(int argc, char** argv) {
@@ -58,6 +59,7 @@ int main(int argc, char** argv) {
 
   mori::umbp::MasterServer server(std::move(config));
 
+  mori::umbp::HangUpOnCrash();
   sigset_t signal_set;
   sigemptyset(&signal_set);
   sigaddset(&signal_set, SIGINT);

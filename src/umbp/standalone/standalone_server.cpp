@@ -1960,6 +1960,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       MORI_UMBP_WARN("[StandaloneServer] mmap received fd failed: {}", std::strerror(errno));
       return false;
     }
+    (void)madvise(mapped, static_cast<size_t>(msg.size), MADV_DONTDUMP);  // see HostMemAllocator
     if (!RegisterBackendMemory(mapped, static_cast<size_t>(msg.size))) {
       MORI_UMBP_WARN("[StandaloneServer] backend RegisterMemory failed for client_id={}",
                      msg.client_id);

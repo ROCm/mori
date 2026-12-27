@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -46,6 +47,7 @@
 
 #include "reserved_port.h"
 #include "umbp.grpc.pb.h"
+#include "umbp/common/crash_hangup.h"
 #include "umbp/common/device_gather.h"
 #include "umbp/common/host_registration.h"
 #include "umbp/distributed/master/master_server.h"
@@ -1146,6 +1148,34 @@ TEST_F(SimTest, StandaloneServerRefusesTheAddressOfALiveServer) {
   first->Shutdown();
   standalone::StandaloneServer third(Config(), address);
   EXPECT_TRUE(third.Start());
+}
+
+// The kernel closes the connections of a process that crashed only once its core is
+// written. Here a child of it is what keeps them open.
+TEST(HangUpOnCrashTest, ConnectionsEndBeforeTheProcessIsGone) {
+  int sockets[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+  const pid_t server = fork();
+  if (server == 0) {
+    const rlimit no_core{0, 0};
+    setrlimit(RLIMIT_CORE, &no_core);
+    setpgid(0, 0);
+    close(sockets[0]);
+    if (fork() == 0)
+      while (true) pause();
+    HangUpOnCrash();
+    std::abort();
+  }
+  close(sockets[1]);
+  const timeval limit{5, 0};
+  setsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+  char byte;
+  EXPECT_EQ(recv(sockets[0], &byte, 1, 0), 0);
+  int end = 0;
+  ASSERT_EQ(waitpid(server, &end, 0), server);
+  EXPECT_TRUE(WIFSIGNALED(end) && WTERMSIG(end) == SIGABRT);  // as without it
+  kill(-server, SIGKILL);
+  close(sockets[0]);
 }
 
 TEST_F(SimTest, StandaloneRejectsMismatchedModes) {
