@@ -455,6 +455,8 @@ struct MasterEvents {
   // Everything the pools held when the session started has been said, in
   // this batch at the latest.
   bool complete = false;
+  // How many events the master has had with this batch. Not sent.
+  uint32_t taken = 0;
   // Which session of this manager the batch belongs to: what the master
   // answers to a batch of an earlier one is not applied.
   uint64_t session = 0;
@@ -778,6 +780,10 @@ class PoolManager {
     // One of those drops was reported as carried out: the key is gone,
     // whatever a report still to come says it saw before that.
     bool drop_gone = false;
+    // The master has said that a store is about to drop the block, and not yet
+    // that it has: whoever writes it waits for that (`Duty::kDropped`), so also
+    // a server the key comes back to meanwhile.
+    bool drop_told = false;
     // The L1 master: who writes this key when its last copy here goes
     // (`Duty`), and the session of the master that was said in. Read through
     // `DutyLocked`: in any other session the key has not been asked about.
@@ -787,6 +793,8 @@ class PoolManager {
     // then when the master told of the drop (`MasterMillisLocked`).
     uint8_t duty = 0;
     uint32_t duty_session = 0;
+    // The number of the last HOLD of the key among the events for the master.
+    uint32_t said_event = 0;
     // The session the master was told in that this server holds the key; 0: in
     // none. Read through `SaidLocked`.
     uint32_t said_session = 0;
@@ -1209,6 +1217,11 @@ class PoolManager {
   // landed. A server that was left the key before that would have nothing to
   // read here, and nothing would be written if this one's owner died.
   void SayHeldLocked(Pool* pool, uint32_t slot);
+  // Whether the master has answered the call that told it: from then on it
+  // tells this server of every drop of the block, whatever node's store it was.
+  bool HeardLocked(const Holders& holders) const {
+    return SaidLocked(holders) && static_cast<int32_t>(holders.said_event - master_answered_) <= 0;
+  }
   // What has landed since it was published. At most `max_slots`; whether that
   // was all.
   bool SayLandedLocked(size_t max_slots);
@@ -1447,6 +1460,10 @@ class PoolManager {
   // When the master last answered a batch of the current session.
   Clock::time_point master_heard_at_{};
   std::deque<MasterEvent> master_outbox_;
+  // Events queued so far, handed over, and answered by the master.
+  uint32_t master_events_ = 0;
+  uint32_t master_taken_ = 0;
+  uint32_t master_answered_ = 0;
   uint32_t master_asks_ = 0;        // questions put so far: the next one's number
   uint64_t master_duplicates_ = 0;  // keys the master named to `ReleaseToStore`
   // Where the current session has got to in sending what the pools hold: the

@@ -347,13 +347,13 @@ where a server has several peers, and is to be measured there first.
 |---|---|
 | `Holders` (one per key) | `duty`: not asked, asking, mine, dropped here, told of that drop, left; the session it was set in, so that a new session invalidates every entry at once; the number of the question, while asking (the time of the drop or of the notice, in the two states after a drop here) |
 | `Apply` / `FetchLocal` / `UnindexLocked` | a key's first copy whose content has landed queues `HOLD`, the last such copy that goes `DROP`. An engine publishes a block before its GPU has written it: that copy is said once a `Commit` has got past it, so nobody is left a key on the account of a copy that cannot be read yet, and may never be |
-| `WriteAhead` | asks instead of writing a last copy not yet asked about, and about a stored one it has nothing to write for; passes over asking and left ones, and one dropped here or about to be dropped until the master has told of the drop (10 s at most) and 200 ms more; writes the rest |
+| `WriteAhead` | asks instead of writing a last copy not yet asked about, and about a stored one it has nothing to write for; passes over asking and left ones, and one dropped here or about to be dropped until the master has told of the drop (10 s at most, and not before the master knows that the block is held here) and 200 ms more; writes the rest |
 | `Apply` (an engine takes a cached copy) | a key asked about before becomes this server's again and is said to the master once more |
 | `TakeFreeLocked` | a left last copy goes without a write, if the master was heard from within 2 s; one whose store copy is being dropped is passed over until the master has told of the drop (at most 10 s, at most 64 slots per eviction, and only while there is another slot to take) |
 | `ReleaseToStore` | asks `MasterApi::Duplicates` first (4.7), without the lock; the walk of this server's own pools follows for what that leaves wanting |
 | `StoreWillDrop`, `StoreDropped`, `RemoveWorker` | the key is this server's until the master has told of the drop: a grant is taken back locally, nothing is asked |
 | `STORE_DROPPED` from the master | clears the mark; a key dropped here, or one this server was told to write, is asked about again 200 ms later |
-| `STORE_DROPPING` from the master | clears the mark; the key is this server's and is not offered until `STORE_DROPPED` follows |
+| `STORE_DROPPING` from the master | clears the mark; the key is this server's and is not offered until `STORE_DROPPED` follows, nor is a key left to another server that comes back in between |
 | `Clear`, `StoreCleared`, a pool quarantined, without the store or not FABRIC | new session |
 | `Holds` (#1211, until removed) | answers "nothing held" with the master on |
 
@@ -560,7 +560,9 @@ blocks of its node's store the master has named, every 8,192.
   slot; a copy loaded from the store, not
   named once it has cooled; without the master's answer, what this server's
   pools hold; a new session; drops before and during it, and a write on its
-  way when it starts; a drop on another node; a block still being written, said
+  way when it starts; a drop on another node; a key that comes back between the
+  naming of its block and the drop; nothing written ahead that the master does
+  not know is held; a block still being written, said
   once it has landed and nobody left the key before, also when it is all that
   is left of the key; slots an engine reserves ahead of a forward (#1258), and
   the save of one it gives up.

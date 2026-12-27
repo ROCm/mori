@@ -1273,6 +1273,46 @@ TEST_F(L1MasterTest, ABlockNamedToTheStoreIsWrittenAgainThoughTheStoreHasNotRepo
   EXPECT_EQ(Stats(d).lost_slots, 0u);
 }
 
+TEST_F(L1MasterTest, AKeyThatComesBackWhileTheStoreIsAboutToDropItIsNotOfferedBeforeThat) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  // The store has the block, d's engine uses its copy, and p's is left to d.
+  store->Seed("a");
+  const auto used = Publish(d, {"a"});
+  PumpAll();
+  Cache(p, {"a"});
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1; }));
+  EXPECT_EQ(Victims(p, 10), std::vector<std::string>{"a"});  // both have heard
+  // d's copy goes first, and p is told that the block is its own again. The
+  // store still has it: offered now, it would be taken for stored, and dropped.
+  Release(d, used);
+  EvictAll(d);
+  const int offers = store->Offers("a");
+  EXPECT_TRUE(StaysUnwritten("never"));
+  EXPECT_EQ(Stats(p).taken_back_slots, 1u);
+  EXPECT_EQ(store->Offers("a"), offers);
+  store->Erase("a");
+  directory->StoreDropped({standalone::L1StoreKey(Space(p), "a")});
+  PumpAll();
+  clock_ms += 250;
+  ASSERT_TRUE(Eventually([&] { return store->Has("a"); }));
+}
+
+TEST_F(L1MasterTest, WhatTheMasterDoesNotKnowOfYetIsNotWrittenAhead) {
+  Server& p = Bring("p");
+  const auto held = Publish(p, {"a"});
+  // This node's store drops the block, and the master has said nothing of that
+  // for longer than a server waits for it. But p has not called since it has
+  // the block: a drop of what it wrote now would not be told to it.
+  p.pools->StoreDropped(Space(p), {"a"}, {true});
+  clock_ms += 11000;
+  Release(p, held);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_FALSE(store->Has("a"));
+  ASSERT_TRUE(Eventually([&] { return store->Has("a"); }));
+  EXPECT_EQ(store->Offers("a"), 1);
+}
+
 TEST_F(L1MasterTest, ACopyLoadedFromTheStoreIsNotNamedOnceItHasCooled) {
   Server& d = Bring("d");
   Server& p = Bring("p");
