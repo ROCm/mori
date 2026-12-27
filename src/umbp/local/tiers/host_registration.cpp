@@ -160,6 +160,7 @@ HostTierRegistration::HostTierRegistration(void* base, size_t bytes, HostRegistr
 }
 
 HostTierRegistration::~HostTierRegistration() {
+  stop_ = true;
   if (worker_.joinable()) worker_.join();
   const size_t registered = registered_pieces_.load(std::memory_order_acquire);
   for (size_t i = 0; i < registered; ++i) {
@@ -180,7 +181,7 @@ void HostTierRegistration::Register() {
   if (!have_previous) (void)hipGetLastError();
 
   size_t gatherable = 0;
-  for (size_t i = 0; i < allowed_pieces_; ++i) {
+  for (size_t i = 0; i < allowed_pieces_ && !stop_; ++i) {
     Piece& piece = pieces_[i];
     // hipHostRegisterPortable so every rank's device can reach the tier;
     // hipHostRegisterMapped so a kernel can dereference it directly.

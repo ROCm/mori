@@ -182,6 +182,8 @@ class HostTierRegistration {
   // after, so that release/acquire pair is what publishes it.
   std::atomic<size_t> registered_pieces_{0};
   std::atomic<size_t> registered_bytes_{0};
+  // A big region takes minutes, which whoever is to release it does not have.
+  std::atomic<bool> stop_{false};
   std::thread worker_;
 };
 
