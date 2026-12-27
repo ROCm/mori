@@ -413,11 +413,19 @@ struct MasterReply {
 // What the pools tell the master and what it answers goes through
 // `PoolManager::TakeMasterEvents` and `ApplyMasterReply`, which the master's
 // client calls from one thread, one batch at a time: the pools make no call
-// for it. The one call they do make is on the path of an eviction of the
-// store, without a lock held.
+// for it. The two calls they do make are on the path of a fetch and on that
+// of an eviction of the store, neither with a lock held.
 class MasterApi {
  public:
   virtual ~MasterApi() = default;
+  // Which of the peers, in the order given to `ConfigurePeers`, hold each key
+  // of `space`: bit p of (*holders)[i] says peer p holds keys[i]. A hint: the
+  // read that follows finds out what the peer has. Bit p of `*unknown` says
+  // the master does not answer for peer p (it has no session there, or is
+  // still being told what that server holds): such a peer is probed as without
+  // the master. False: the master could not be asked, and every peer is probed.
+  virtual bool Locate(const std::string& space, const std::vector<std::string>& keys,
+                      std::vector<uint32_t>* holders, uint32_t* unknown) = 0;
   // What this node's store can give up first: at most `max_keys` keys it has
   // that a pool of some server holds too and that server will write again
   // when its copy cools, the most recently taken or used first. Every server
@@ -457,6 +465,8 @@ struct MasterEvents {
   bool complete = false;
   // How many events the master has had with this batch. Not sent.
   uint32_t taken = 0;
+  // The pools hold blocks of a group they cannot name to the master.
+  bool unnamed = false;
   // Which session of this manager the batch belongs to: what the master
   // answers to a batch of an earlier one is not applied.
   uint64_t session = 0;
@@ -1446,6 +1456,15 @@ class PoolManager {
   const std::string incarnation_;
   uint64_t next_read_ = 0;
   std::vector<std::shared_ptr<PeerApi>> peers_;
+  // What a peer said of itself when it was last probed, in the order of
+  // `peers_`: what a read of it has to name, so that one on the master's word
+  // needs no probe. Good until the peer restarts or its read epoch ends.
+  struct PeerIdentity {
+    std::string incarnation;
+    uint64_t read_epoch = 0;
+    Clock::time_point at{};
+  };
+  std::vector<PeerIdentity> peer_identities_;
   // Peer last copy: per peer, when it may be asked again after a Holds call
   // of it failed (an old or unreachable peer is not asked every round).
   std::vector<Clock::time_point> peer_holds_retry_;

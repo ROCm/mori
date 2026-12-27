@@ -1542,8 +1542,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // UMBP_L1_MASTER=1: the master keeps a directory of what the L1 pools of
   // every server hold (doc/design-l1-master.md). This server tells it what
   // its pools gain and lose, leaves a last copy unwritten when the master
-  // says a peer holds the key and writes it, and hears from it of a store
-  // drop on another node. Off by default.
+  // says a peer holds the key and writes it, hears from it of a store drop on
+  // another node, and asks it where to read a block from. Off by default.
   void ConnectL1Master(const std::vector<std::string>& peer_addresses) {
     if (!EnvSwitchOn("UMBP_L1_MASTER")) return;
     const bool has_master = backend_config_.distributed.has_value() &&
