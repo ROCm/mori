@@ -817,7 +817,6 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     sync.peers.assign(request->peers().begin(), request->peers().end());
     sync.takes_keys = request->takes_keys();
     sync.complete = request->complete();
-    sync.unnamed = request->unnamed();
     sync.runs.reserve(static_cast<size_t>(request->runs_size()));
     for (const auto& run : request->runs()) {
       L1Directory::Run out;
@@ -852,16 +851,6 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
       for (const std::string& key : run.keys) out->add_keys(key);
     }
     response->set_more(reply.more);
-    return grpc::Status::OK;
-  }
-
-  grpc::Status L1Locate(grpc::ServerContext* /*ctx*/, const ::umbp::L1LocateRequest* request,
-                        ::umbp::L1LocateResponse* response) override {
-    const L1Directory::Located located = l1_.Locate(
-        request->node_id(), request->space(), {request->keys().begin(), request->keys().end()});
-    for (const std::string& address : located.servers) response->add_servers(address);
-    response->mutable_holders()->Reserve(static_cast<int>(located.holders.size()));
-    for (const uint32_t holders : located.holders) response->add_holders(holders);
     return grpc::Status::OK;
   }
 

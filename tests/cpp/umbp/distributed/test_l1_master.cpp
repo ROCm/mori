@@ -59,30 +59,6 @@ class LoopMaster final : public MasterApi {
  public:
   LoopMaster(std::unique_ptr<L1Directory>* directory, std::string node)
       : directory_(directory), node_(node) {}
-  bool Locate(const std::string& space, const std::vector<std::string>& keys,
-              std::vector<uint32_t>* holders, uint32_t* unknown) override {
-    ++locates;
-    if (down) return false;
-    const auto located = (*directory_)->Locate(node_, space, keys);
-    // As the server's client does it: by the name each peer is listed under.
-    *unknown = 0;
-    for (size_t p = 0; p < peers.size(); ++p) {
-      if (std::find(located.servers.begin(), located.servers.end(), peers[p]) ==
-          located.servers.end()) {
-        *unknown |= uint32_t{1} << p;
-      }
-    }
-    holders->assign(keys.size(), 0);
-    for (size_t k = 0; k < keys.size(); ++k) {
-      for (size_t i = 0; i < located.servers.size(); ++i) {
-        if (((located.holders[k] >> i) & 1) == 0) continue;
-        for (size_t p = 0; p < peers.size(); ++p) {
-          if (peers[p] == located.servers[i]) (*holders)[k] |= uint32_t{1} << p;
-        }
-      }
-    }
-    return true;
-  }
   bool Duplicates(size_t max_keys, std::vector<MasterReply::Keys>* named) override {
     ++duplicates;
     if (down) return false;
@@ -91,8 +67,6 @@ class LoopMaster final : public MasterApi {
     }
     return true;
   }
-  std::vector<std::string> peers;  // names, in ConfigurePeers order
-  std::atomic<int> locates{0};
   std::atomic<int> duplicates{0};
   std::atomic<bool> down{false};
 
@@ -106,7 +80,6 @@ struct Server {
   std::shared_ptr<TestMemory> memory;
   std::unique_ptr<PoolManager> pools;
   std::shared_ptr<LoopMaster> master;
-  std::vector<std::shared_ptr<LoopPeer>> peers;
   // The servers it tells the master it reads from.
   std::vector<std::string> reads_from;
   uint64_t session = 0;
@@ -125,13 +98,12 @@ struct ServerOptions {
   bool write_at_publish = false;
   bool remove_on_load = false;
   uint32_t remove_delay_ms = 0;
-  std::vector<Server*> peers;
-  // Without `peers`: whether the server reads from anybody at all (a peer
-  // that holds nothing, by default) or from nobody.
+  // Whether the server reads from anybody at all (a peer that holds nothing,
+  // by default) or from nobody.
   bool reads_from_somebody = true;
   // Told to the master as the servers read from; by default every server a
   // test brings.
-  std::vector<std::string> reads_from = {"d", "p", "q", "old", "s1", "s2", "dst"};
+  std::vector<std::string> reads_from = {"d", "p", "q", "old"};
 };
 
 class L1MasterTest : public ::testing::Test {
@@ -156,11 +128,7 @@ class L1MasterTest : public ::testing::Test {
       return PoolManager::Clock::time_point(std::chrono::milliseconds(clock_ms.load()));
     });
     std::vector<std::shared_ptr<PeerApi>> peers;
-    for (Server* peer : options.peers) {
-      server.peers.push_back(std::make_shared<LoopPeer>(peer->pools.get()));
-      peers.push_back(server.peers.back());
-    }
-    if (peers.empty() && options.reads_from_somebody) peers.push_back(std::make_shared<NoPeer>());
+    if (options.reads_from_somebody) peers.push_back(std::make_shared<NoPeer>());
     server.pools->ConfigurePeers(peers);
     BackingStoreOptions store_options;
     store_options.ahead = options.ahead;
@@ -171,7 +139,6 @@ class L1MasterTest : public ::testing::Test {
     server.pools->SetBackingStore(store, store_options);
     if (options.master) {
       server.master = std::make_shared<LoopMaster>(&directory, name);  // the slot, not the object
-      for (Server* peer : options.peers) server.master->peers.push_back(peer->name);
       server.pools->SetMaster(server.master);
     }
     Attach(server, name);
@@ -249,7 +216,6 @@ class L1MasterTest : public ::testing::Test {
     request.peers = server.reads_from;
     request.takes_keys = batch.takes_keys;
     request.complete = batch.complete;
-    request.unnamed = batch.unnamed;
     for (const auto& run : batch.runs) {
       const auto kind = run.kind == MasterEvents::Kind::kHold   ? L1Directory::RunKind::kHold
                         : run.kind == MasterEvents::Kind::kDrop ? L1Directory::RunKind::kDrop
@@ -842,10 +808,6 @@ TEST_F(L1MasterTest, AGroupWhosePoolsAreCutDifferentlyIsLeftOut) {
   ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1; }));
   // Nothing of "g2" was said.
   EXPECT_EQ(directory->GetStats().entries, 1u);
-  // And since the master does not know what p holds of "g2", p says so:
-  // the master does not answer for it when another server looks for a block.
-  EXPECT_TRUE(Take(p).unnamed);
-  EXPECT_FALSE(Take(d).unnamed);
   EXPECT_TRUE(Take(p).complete);
 }
 
@@ -1963,133 +1925,6 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
 }
 
 INSTANTIATE_TEST_SUITE_P(Seeds, L1MasterRandomTest, ::testing::Range(1u, 41u));
-
-class L1MasterLocateTest : public L1MasterTest {
- protected:
-  void BringThree(bool master = true) {
-    ServerOptions sources;
-    sources.master = master;
-    s1 = &Bring("s1", sources);
-    s2 = &Bring("s2", sources);
-    ServerOptions reader;
-    reader.master = master;
-    reader.peers = {s1, s2};
-    dst = &Bring("dst", reader);
-  }
-  FetchResult Probe(const std::vector<std::string>& keys) {
-    FetchOptions options;
-    options.probe_only = true;
-    return dst->pools->Fetch("dst", keys, options);
-  }
-  int Probes(size_t peer) { return dst->peers[peer]->probes.exchange(0); }
-  Server* s1 = nullptr;
-  Server* s2 = nullptr;
-  Server* dst = nullptr;
-};
-
-TEST_F(L1MasterLocateTest, OnlyThePeersTheMasterNamesAreProbed) {
-  BringThree();
-  Publish(*s1, {"a0", "a1"});
-  Publish(*s2, {"b0", "b1", "b2"});
-  PumpAll();
-  // s2 holds the whole run: s1 is not asked at all.
-  EXPECT_EQ(Probe({"b0", "b1", "b2"}).available, 3u);
-  EXPECT_EQ(Probes(0), 0);
-  EXPECT_EQ(Probes(1), 1);
-  EXPECT_EQ(Probe({"a0", "a1"}).available, 2u);
-  EXPECT_EQ(Probes(0), 1);
-  EXPECT_EQ(Probes(1), 0);
-  // A key nobody holds asks no peer.
-  EXPECT_EQ(Probe({"nobody", "b0"}).available, 0u);
-  EXPECT_EQ(Probes(0) + Probes(1), 0);
-  EXPECT_EQ(dst->master->locates.load(), 3);
-  // And the copy itself goes through the usual probe and read.
-  FetchOptions into;
-  into.dst_slots = dst->pools->Allocate("dst", 2).slots;
-  EXPECT_EQ(dst->pools->Fetch("dst", {"a0", "a1"}, into).slots.size(), 2u);
-  EXPECT_EQ(Probes(1), 0);
-}
-
-TEST_F(L1MasterLocateTest, ThePeerThatHoldsTheLongerRunIsProbedFirst) {
-  BringThree();
-  Publish(*s1, {"k0"});
-  Publish(*s2, {"k0", "k1", "k2"});
-  PumpAll();
-  // Both hold the first key; s2 holds the window whole and is asked first,
-  // which ends the search.
-  EXPECT_EQ(Probe({"k0", "k1", "k2"}).available, 3u);
-  EXPECT_EQ(Probes(0), 0);
-  EXPECT_EQ(Probes(1), 1);
-}
-
-TEST_F(L1MasterLocateTest, AStaleAnswerCostsAProbeThatComesBackShort) {
-  BringThree();
-  const auto held = Publish(*s2, {"gone"});
-  PumpAll();
-  // s2's copy went since it told the master.
-  Release(*s2, held);
-  EvictAll(*s2);
-  EXPECT_EQ(Probe({"gone"}).available, 1u);  // from the store, where s2 wrote it
-  EXPECT_EQ(Probes(1), 1);
-  EXPECT_EQ(Probes(0), 0);
-}
-
-TEST_F(L1MasterLocateTest, WithoutAnAnswerEveryPeerIsProbedAsBefore) {
-  BringThree();
-  Publish(*s2, {"b0"});
-  PumpAll();
-  dst->master->down = true;
-  EXPECT_EQ(Probe({"b0"}).available, 1u);
-  EXPECT_EQ(Probes(0), 1);  // asked first, as listed
-  EXPECT_EQ(Probes(1), 1);
-  // Nor is the master asked before this server has a session with it.
-  dst->master->down = false;
-  dst->pools->MasterLost();
-  const int before = dst->master->locates.load();
-  EXPECT_EQ(Probe({"b0"}).available, 1u);
-  EXPECT_EQ(dst->master->locates.load(), before);
-  EXPECT_EQ(Probes(0), 1);
-}
-
-TEST_F(L1MasterLocateTest, APeerTheMasterDoesNotAnswerForIsProbedAsBefore) {
-  // s1 runs without the master (an older server, or the switch off there):
-  // the master cannot say what it holds.
-  ServerOptions off;
-  off.master = false;
-  s1 = &Bring("s1", off);
-  s2 = &Bring("s2");
-  ServerOptions reader;
-  reader.peers = {s1, s2};
-  dst = &Bring("dst", reader);
-  Publish(*s1, {"a"});
-  Publish(*s2, {"b"});
-  PumpAll();
-  // A key s1 holds is still found there.
-  EXPECT_EQ(Probe({"a"}).available, 1u);
-  EXPECT_EQ(Probes(0), 1);
-  EXPECT_EQ(Probes(1), 0);  // the master answers for s2: it does not hold "a"
-  // A key s2 holds: s2 first, and that ends it.
-  EXPECT_EQ(Probe({"b"}).available, 1u);
-  EXPECT_EQ(Probes(1), 1);
-  EXPECT_EQ(Probes(0), 0);
-  // A key nobody holds still costs the probe of the peer nobody answers for.
-  EXPECT_EQ(Probe({"nobody"}).available, 0u);
-  EXPECT_EQ(Probes(0), 1);
-  EXPECT_EQ(Probes(1), 0);
-}
-
-TEST_F(L1MasterLocateTest, WithOnePeerTheMasterIsNotAsked) {
-  ServerOptions source;
-  s1 = &Bring("s1", source);
-  ServerOptions reader;
-  reader.peers = {s1};
-  dst = &Bring("dst", reader);
-  Publish(*s1, {"a"});
-  PumpAll();
-  EXPECT_EQ(Probe({"a"}).available, 1u);
-  EXPECT_EQ(dst->master->locates.load(), 0);
-  EXPECT_EQ(Probes(0), 1);
-}
 
 }  // namespace
 }  // namespace mori::umbp::l1

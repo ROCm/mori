@@ -1543,8 +1543,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // every server hold (doc/design-l1-master.md). This server tells it what
   // its pools gain and lose, leaves a last copy unwritten when the master
   // says a peer holds the key and writes it, and hears from it of a store
-  // drop on another node. With UMBP_L1_MASTER_LOCATE=1 a fetch also asks it
-  // which peers to probe. Both off by default.
+  // drop on another node. Off by default.
   void ConnectL1Master(const std::vector<std::string>& peer_addresses) {
     if (!EnvSwitchOn("UMBP_L1_MASTER")) return;
     const bool has_master = backend_config_.distributed.has_value() &&
@@ -1580,16 +1579,14 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
           config.l1_address);
     }
     config.peer_addresses = peer_addresses;
-    config.locate = EnvSwitchOn("UMBP_L1_MASTER_LOCATE");
     l1_master_ = std::make_shared<L1MasterClient>(config, l1_manager_.get());
     l1_manager_->SetMaster(l1_master_);
     l1_master_->Start();
     MORI_UMBP_INFO(
         "[StandaloneServer] L1 master: the pools report to the master at {} as {} (l1 address "
-        "{}, {} peers; a fetch {} it which peers to probe, UMBP_L1_MASTER_LOCATE={})",
+        "{}, {} peers)",
         config.master_address, config.node_id,
-        config.l1_address.empty() ? "none" : config.l1_address, peer_addresses.size(),
-        config.locate ? "asks" : "does not ask", config.locate ? 1 : 0);
+        config.l1_address.empty() ? "none" : config.l1_address, peer_addresses.size());
   }
 
   DataPathLocking DataLocking() const {

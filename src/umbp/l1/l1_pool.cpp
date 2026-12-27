@@ -556,11 +556,9 @@ constexpr auto kReadEpochDuration = std::chrono::seconds(60);
 constexpr auto kPeerHoldsRetry = std::chrono::seconds(30);
 // The L1 master: events that may wait for it before the session is given up
 // (a server that cannot hand them over starts again from what it holds),
-// slots one batch looks at while a new session says what the pools hold, and
-// keys one Locate asks about.
+// and slots one batch looks at while a new session says what the pools hold.
 constexpr size_t kMasterOutboxMax = size_t{1} << 22;
 constexpr size_t kMasterWalkSlots = size_t{1} << 16;
-constexpr size_t kMasterLocateKeys = 4096;
 // Bytes of keys one batch for the master carries at most, whatever the number
 // of keys asked for: a batch is one message.
 constexpr size_t kMasterBatchBytes = size_t{2} << 20;
@@ -2542,11 +2540,6 @@ MasterEvents PoolManager::TakeMasterEvents(size_t max_keys) {
     if (done) master_state_ = MasterState::kReady;
   }
   out.complete = master_state_ == MasterState::kReady;
-  // A group this server does not name to the master (pools cut in more than
-  // one way): what it holds of that group is not known there, so the master
-  // does not answer for this server when a fetch asks where a block is.
-  out.unnamed = std::any_of(groups_.begin(), groups_.end(),
-                            [](const auto& entry) { return entry.second.mixed_cut; });
   out.more = !master_outbox_.empty() || master_state_ == MasterState::kSyncing;
   return out;
 }
@@ -4922,16 +4915,6 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
   }
   const std::string group = pool->group;
   const std::vector<uint64_t> units = Units(*pool);
-  // The L1 master names the peers worth probing when there are several. Not
-  // after a Clear: this group's key space is then its own, and the master
-  // knows of no other server in it.
-  std::shared_ptr<MasterApi> master;
-  std::string master_space;
-  if (peers.size() > 1 && peers.size() <= 32 && master_state_ >= MasterState::kSyncing &&
-      MasterNamesLocked(pool->content_group) && pool->content_group->generation == 0) {
-    master = master_;
-    master_space = MasterSpaceLocked(*pool->content_group);
-  }
   ++pool->busy;  // Protect destination allocation/layout across local work and RPC.
   lock.unlock();
   FetchResult result = FetchLocal(pool_id, keys, options);
@@ -4951,22 +4934,6 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
                                      std::chrono::steady_clock::now() - started)
                                      .count());
   };
-  // One question for the keys this server lacks: per key, the peers that hold
-  // it. Empty: the master was not asked or did not answer, and every peer is
-  // probed.
-  std::vector<uint32_t> located;
-  uint32_t unknown = 0;  // peers the master does not answer for
-  const size_t located_from = leading;
-  if (master != nullptr) {
-    const size_t asked = std::min(keys.size() - leading, kMasterLocateKeys);
-    const std::vector<std::string> rest(keys.begin() + leading, keys.begin() + leading + asked);
-    bool answered = false;
-    try {
-      answered = master->Locate(master_space, rest, &located, &unknown);
-    } catch (...) {
-    }
-    if (!answered || located.size() != rest.size()) located.clear();
-  }
   // Bound each read, not the whole fetch. Finish and release one window before
   // acquiring the next, stopping at the first incomplete or failed window.
   while (leading < keys.size()) {
@@ -4989,29 +4956,7 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       best.read_epoch = hint.read_epoch;
       best.available = count;
     } else {
-      // The peers to probe, in order. With the master's answer: those it names
-      // for the first key of this window, the one that holds the longest run
-      // of the window first; then the peers it does not answer for; and
-      // nobody for a key that no peer it answers for holds. Without its
-      // answer: every peer.
-      std::vector<size_t> order;
-      const size_t at = leading - located_from;
-      if (!located.empty() && at + count <= located.size()) {
-        std::vector<size_t> run(peers.size(), 0);
-        for (size_t p = 0; p < peers.size(); ++p) {
-          while (run[p] < count && ((located[at + run[p]] >> p) & 1) != 0) ++run[p];
-          if (run[p] != 0) order.push_back(p);
-        }
-        std::stable_sort(order.begin(), order.end(),
-                         [&](size_t a, size_t b) { return run[a] > run[b]; });
-        for (size_t p = 0; p < peers.size(); ++p) {
-          if (run[p] == 0 && ((unknown >> p) & 1) != 0) order.push_back(p);
-        }
-      } else {
-        for (size_t p = 0; p < peers.size(); ++p) order.push_back(p);
-      }
-      for (const size_t p : order) {
-        const auto& peer = peers[p];
+      for (const auto& peer : peers) {
         PeerProbeResult probe = peer->Probe(group, suffix, units, pool->peer_layout);
         if (probe.status.ok && probe.layout == pool->peer_layout && !probe.incarnation.empty() &&
             probe.available <= count && probe.available > best.available) {

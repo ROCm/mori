@@ -413,28 +413,18 @@ struct MasterReply {
 // What the pools tell the master and what it answers goes through
 // `PoolManager::TakeMasterEvents` and `ApplyMasterReply`, which the master's
 // client calls from one thread, one batch at a time: the pools make no call
-// for it. The two calls they do make are on the path of a fetch and on that
-// of an eviction of the store, neither with a lock held.
+// for it. The one call they do make is on the path of an eviction of the
+// store, without a lock held.
 class MasterApi {
  public:
   virtual ~MasterApi() = default;
-  // Which of the peers, in the order given to `ConfigurePeers`, hold each key
-  // of `space`: bit p of (*holders)[i] says peer p holds keys[i]. A hint: the
-  // peer is still probed. Bit p of `*unknown` says the master does not answer
-  // for peer p (it has no session there, or is still being told what that
-  // server holds): such a peer is probed as without the master. False: the
-  // master could not be asked, and every peer is probed.
-  virtual bool Locate(const std::string& space, const std::vector<std::string>& keys,
-                      std::vector<uint32_t>* holders, uint32_t* unknown) = 0;
   // What this node's store can give up first: at most `max_keys` keys it has
   // that a pool of some server holds too and that server will write again
   // when its copy cools, the most recently taken or used first. Every server
   // that holds one has been told that the store is about to drop it, so a key
   // named here is to be dropped now. Waits for them, a fraction of a second at
   // most. False: the master could not be asked.
-  virtual bool Duplicates(size_t /*max_keys*/, std::vector<MasterReply::Keys>* /*named*/) {
-    return false;
-  }
+  virtual bool Duplicates(size_t max_keys, std::vector<MasterReply::Keys>* named) = 0;
 };
 
 // What happened in the pools since the last batch, in order
@@ -465,8 +455,6 @@ struct MasterEvents {
   // Everything the pools held when the session started has been said, in
   // this batch at the latest.
   bool complete = false;
-  // The pools hold blocks of a group they cannot name to the master.
-  bool unnamed = false;
   // Which session of this manager the batch belongs to: what the master
   // answers to a batch of an earlier one is not applied.
   uint64_t session = 0;

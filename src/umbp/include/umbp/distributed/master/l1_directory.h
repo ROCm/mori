@@ -135,8 +135,6 @@ class L1Directory {
     bool takes_keys = false;
     // Everything the server held when the session started has been said.
     bool complete = false;
-    // It holds blocks of a group it cannot name: `Locate` does not answer for it.
-    bool unnamed = false;
     std::vector<Run> runs;  // kHold, kDrop and kAsk, in order
   };
   struct SyncReply {
@@ -157,20 +155,6 @@ class L1Directory {
   L1Directory& operator=(const L1Directory&) = delete;
 
   SyncReply Sync(const SyncRequest& request);
-
-  // Where a fetch of `node_id` may find `keys`. `servers` are the ones the
-  // directory can answer for: alive, done saying what they held, and with no
-  // key of this group in another key space; bit i of holders[k] says
-  // servers[i] holds keys[k]. A server not listed is not known not to hold a
-  // key: the asker probes it as without the directory. A hint: a holder may
-  // have gone since, and a key published within a server's last call
-  // interval is not known yet.
-  struct Located {
-    std::vector<std::string> servers;  // L1 addresses
-    std::vector<uint32_t> holders;
-  };
-  Located Locate(const std::string& node_id, const std::string& space,
-                 const std::vector<std::string>& keys);
 
   // Whether a server has a session: nothing below does anything without one.
   bool Active() const { return active_sessions_.load(std::memory_order_relaxed) != 0; }
@@ -209,6 +193,8 @@ class L1Directory {
     uint64_t duplicates = 0;     // keys named by `Duplicates`
   };
   Stats GetStats() const;
+  // The nodes whose servers hold `key`, by name: for tests and logs.
+  std::vector<std::string> HeldBy(const std::string& space, const std::string& key);
 
  private:
   static constexpr size_t kShards = 64;
@@ -297,7 +283,7 @@ class L1Directory {
     // these, not through everything every server holds.
     std::unordered_set<const std::string*> held;
     // The nodes it reads from, as far as they are known. Set by its own call
-    // and read by it freely; by others (`Locate`, a take-back) under `mutex`.
+    // and read by it freely; by others (a take-back) under `mutex`.
     std::vector<uint16_t> peers;
     std::vector<Notice> to_confirm;  // told in the last reply: heard with the next call
     bool warned_peers = false;       // said once that a peer it lists is unknown
@@ -309,13 +295,10 @@ class L1Directory {
     // it gets it. Until then it would not write a block it wrongly believes
     // stored, and nobody is left a key on its account.
     std::atomic<bool> settled{false};
-    std::atomic<bool> unnamed{false};
     std::atomic<int64_t> last_call_ns{0};
     // What other nodes' calls leave for this one, and what they read of it.
     std::mutex mutex;
-    std::string l1_address;
     std::vector<std::string> peer_addresses;
-    std::vector<uint32_t> spaces;  // the key spaces it holds keys of
     std::deque<Notice> taken_back;
     std::deque<Notice> store_dropped;
     uint32_t notices = 0;  // queued so far in this slot: the next one's number

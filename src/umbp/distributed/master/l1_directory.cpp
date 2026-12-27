@@ -372,13 +372,11 @@ void L1Directory::EndSession(Session* session) {
   }
   session->complete.store(false, std::memory_order_relaxed);
   session->settled.store(false, std::memory_order_relaxed);
-  session->unnamed.store(false, std::memory_order_relaxed);
   DropNode(session);
   session->to_confirm.clear();
   std::lock_guard<std::mutex> lock(session->mutex);
   session->taken_back.clear();
   session->store_dropped.clear();
-  session->spaces.clear();
   // Nobody waits for it to hear what went with the session.
   session->confirming = session->notices;
   session->heard.store(session->notices, std::memory_order_relaxed);
@@ -496,7 +494,6 @@ L1Directory::SyncReply L1Directory::Sync(const SyncRequest& request) {
     EndSession(session);
     {
       std::lock_guard<std::mutex> lock(session->mutex);
-      session->l1_address = request.l1_address;
       session->peer_addresses = request.peers;
     }
     if (!request.l1_address.empty()) {
@@ -559,7 +556,7 @@ L1Directory::SyncReply L1Directory::Sync(const SyncRequest& request) {
         unknown_peers += (unknown_peers.empty() ? "" : ", ") + address;
       }
     }
-    // Read by other threads under the session's lock (`Locate`, a take-back).
+    // Read by other threads under the session's lock (a take-back).
     session->peers.swap(peers);
   }
   // Said once per session, when it first asks: a peer is found by the L1
@@ -577,13 +574,6 @@ L1Directory::SyncReply L1Directory::Sync(const SyncRequest& request) {
   for (const Run& run : request.runs) {
     uint32_t space = 0;
     const bool named = SpaceId(run.space, /*create=*/run.kind == RunKind::kHold, &space);
-    if (named && run.kind == RunKind::kHold && !run.keys.empty()) {
-      std::lock_guard<std::mutex> lock(session->mutex);
-      if (std::find(session->spaces.begin(), session->spaces.end(), space) ==
-          session->spaces.end()) {
-        session->spaces.push_back(space);
-      }
-    }
     for (const std::string& key : run.keys) {
       switch (run.kind) {
         case RunKind::kHold:
@@ -607,75 +597,11 @@ L1Directory::SyncReply L1Directory::Sync(const SyncRequest& request) {
       }
     }
   }
-  // Everything it held is in: answered for from here on (`Locate`), unless
-  // it holds what it cannot name.
+  // Everything it held is in.
   if (request.complete) session->complete.store(true, std::memory_order_relaxed);
-  session->unnamed.store(request.unnamed, std::memory_order_relaxed);
   TakeNotices(session, &reply);
   session->last_reply = reply;
   return reply;
-}
-
-L1Directory::Located L1Directory::Locate(const std::string& node_id, const std::string& space,
-                                         const std::vector<std::string>& keys) {
-  Located out;
-  out.holders.assign(keys.size(), 0);
-  uint32_t space_id = 0;
-  if (!SpaceId(space, /*create=*/false, &space_id)) return out;
-  Session* asker = SessionOf(node_id, /*create=*/false);
-  // Not a server with a session: it probes whom it reads from, as before.
-  if (asker == nullptr) return out;
-  // The servers this answer is good for, of those the asker reads from. A
-  // server that has not finished saying what it held, or holds what it
-  // cannot name, may hold a key the directory does not know of; so may one
-  // with keys of this group under another generation, which a probe of it
-  // would still find. None of these is listed, so the asker probes them
-  // itself.
-  std::vector<uint16_t> peers;
-  {
-    std::lock_guard<std::mutex> lock(asker->mutex);
-    peers = asker->peers;
-  }
-  const auto group_of = [](const std::string& name) { return name.substr(0, name.rfind('/')); };
-  std::vector<uint16_t> nodes;
-  {
-    std::shared_lock<std::shared_mutex> spaces(spaces_mutex_);
-    const std::string group = group_of(space_names_[space_id]);
-    for (const uint16_t peer : peers) {
-      if (nodes.size() == 32) break;
-      if (peer == asker->index || std::find(nodes.begin(), nodes.end(), peer) != nodes.end()) {
-        continue;
-      }
-      Session* session = sessions_[peer].get();
-      if (!session->alive.load(std::memory_order_relaxed) ||
-          !session->complete.load(std::memory_order_relaxed) ||
-          session->unnamed.load(std::memory_order_relaxed)) {
-        continue;
-      }
-      std::lock_guard<std::mutex> lock(session->mutex);
-      if (session->l1_address.empty()) continue;
-      const bool elsewhere =
-          std::any_of(session->spaces.begin(), session->spaces.end(), [&](uint32_t other) {
-            return other != space_id && group_of(space_names_[other]) == group;
-          });
-      if (elsewhere) continue;
-      nodes.push_back(peer);
-      out.servers.push_back(session->l1_address);
-    }
-  }
-  for (size_t k = 0; k < keys.size(); ++k) {
-    const std::string entry_key = EntryKey(space_id, keys[k]);
-    Shard& shard = ShardOf(entry_key);
-    std::lock_guard<std::mutex> lock(shard.mutex);
-    const auto entry = shard.entries.find(entry_key);
-    if (entry == shard.entries.end()) continue;
-    Holders& holders = entry->second;
-    for (size_t i = 0; i < holders.size(); ++i) {
-      const size_t bit = std::find(nodes.begin(), nodes.end(), holders[i].node) - nodes.begin();
-      if (bit != nodes.size()) out.holders[k] |= uint32_t{1} << bit;
-    }
-  }
-  return out;
 }
 
 bool L1Directory::SplitStoreKey(const std::string& store_key, uint32_t* space, std::string* key) {
@@ -965,6 +891,25 @@ std::vector<L1Directory::Run> L1Directory::Duplicates(const std::string& node_id
   }
   duplicates_.fetch_add(named, std::memory_order_relaxed);
   return out;
+}
+
+std::vector<std::string> L1Directory::HeldBy(const std::string& space, const std::string& key) {
+  std::vector<uint16_t> nodes;
+  uint32_t space_id = 0;
+  if (SpaceId(space, /*create=*/false, &space_id)) {
+    const std::string entry_key = EntryKey(space_id, key);
+    Shard& shard = ShardOf(entry_key);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    const auto entry = shard.entries.find(entry_key);
+    if (entry != shard.entries.end()) {
+      for (size_t i = 0; i < entry->second.size(); ++i) nodes.push_back(entry->second[i].node);
+    }
+  }
+  std::vector<std::string> names;
+  std::lock_guard<std::mutex> lock(table_mutex_);
+  for (const uint16_t node : nodes) names.push_back(sessions_[node]->node_id);
+  std::sort(names.begin(), names.end());
+  return names;
 }
 
 L1Directory::Stats L1Directory::GetStats() const {

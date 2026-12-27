@@ -189,24 +189,4 @@ class NoPeer final : public PeerApi {
   }
 };
 
-class LoopPeer final : public PeerApi {
- public:
-  explicit LoopPeer(PoolManager* owner) : owner(owner) {}
-  PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
-                        const std::vector<uint64_t>& units,
-                        const std::string& layout = "") override {
-    ++probes;
-    return owner->Probe(group, keys, units, layout);
-  }
-  PeerReadResult AcquireRead(const PeerReadRequest& request) override {
-    return owner->AcquireRead(request);
-  }
-  PeerReleaseResult ReleaseRead(const std::string& op, const std::string& incarnation,
-                                bool drained) override {
-    return {owner->ReleaseRead(op, incarnation, drained), owner->Incarnation()};
-  }
-  PoolManager* owner;
-  std::atomic<int> probes{0};
-};
-
 }  // namespace mori::umbp::l1
