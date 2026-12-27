@@ -232,6 +232,10 @@ struct BackingStoreOptions {
   // Store calls one write-back or load is split over, side by side: the store
   // copies one call's blocks on the calling thread.
   uint32_t threads = 4;
+  // Writers side by side (UMBP_L1_DRAM_AHEAD_WRITERS): with one, the pools of
+  // a server wait for each other's batches, and a pool whose slots go fast
+  // reaches its unwritten ones.
+  uint32_t ahead_writers = 1;
   // Whether `ReleaseToStore` names anything: a store that has to evict is
   // offered the keys the pools still hold, to drop before its own coldest.
   // Off, the store evicts in its own order alone (the pools are still told
@@ -1386,7 +1390,9 @@ class PoolManager {
   bool RemoveOnLoadLocked() const {
     return store_options_.remove_on_load && (!store_options_.adaptive || store_pressure_);
   }
-  std::thread store_worker_;  // the writer: write-through and ahead of eviction
+  // The writers: write-through and ahead of eviction (`ahead_writers` of them,
+  // each a batch of its own at a time).
+  std::vector<std::thread> store_workers_;
   std::condition_variable store_wake_;
   std::thread reservation_worker_;
   std::condition_variable reservation_wake_;

@@ -735,6 +735,8 @@ BackingStoreOptions BackingStoreOptionsFromEnv() {
   options.ahead = EnvFraction("UMBP_L1_DRAM_AHEAD", 0.0);
   options.write_at_eviction = EnvCount("UMBP_L1_DRAM_WRITE_AT_EVICTION", 1) != 0;
   options.threads = std::max<uint32_t>(1, EnvCount("UMBP_L1_DRAM_THREADS", options.threads));
+  options.ahead_writers = std::min<uint32_t>(
+      16, std::max<uint32_t>(1, EnvCount("UMBP_L1_DRAM_AHEAD_WRITERS", options.ahead_writers)));
   options.release_held = EnvCount("UMBP_L1_STORE_EVICT_HELD", 1) != 0;
   options.remove_on_load = EnvCount("UMBP_L1_DRAM_LOAD_REMOVE", 0) != 0;
   options.remove_delay_ms = EnvCount("UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS", options.remove_delay_ms);
@@ -809,9 +811,15 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
           store_options_.ahead, peers_.size(), peer_source_ ? 1 : 0);
     }
   }
-  if ((store_options_.ahead > 0 || WriteAtPublishLocked()) && !store_worker_.joinable()) {
+  if ((store_options_.ahead > 0 || WriteAtPublishLocked()) && store_workers_.empty()) {
     stopping_ = false;
-    store_worker_ = std::thread(&PoolManager::StoreWorker, this);
+    for (uint32_t i = 0; i < std::max<uint32_t>(1, store_options_.ahead_writers); ++i) {
+      store_workers_.emplace_back(&PoolManager::StoreWorker, this);
+    }
+    if (store_workers_.size() > 1) {
+      MORI_UMBP_INFO("[L1Pool] {} writers ahead side by side (UMBP_L1_DRAM_AHEAD_WRITERS)",
+                     store_workers_.size());
+    }
   }
   if (store_options_.remove_on_load && !store_options_.write_at_eviction) {
     MORI_UMBP_WARN(
@@ -845,7 +853,8 @@ void PoolManager::StopStoreWorker() {
   store_wake_.notify_all();
   remove_wake_.notify_all();
   reservation_wake_.notify_all();
-  if (store_worker_.joinable()) store_worker_.join();
+  for (std::thread& worker : store_workers_) worker.join();
+  store_workers_.clear();
   if (reservation_worker_.joinable()) reservation_worker_.join();
   if (remove_worker_.joinable()) {
     if (std::this_thread::get_id() == remove_worker_.get_id()) {
