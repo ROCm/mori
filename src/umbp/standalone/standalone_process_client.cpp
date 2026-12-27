@@ -347,8 +347,13 @@ void StandaloneProcessClient::EnsureLifeline() {
     close(lifeline_fd_);
   }
   std::string error;
-  lifeline_fd_ =
-      OpenLifeline(fd_socket_path_, ClientId(), standalone_config_.startup_timeout_ms, &error);
+  int death_notice = -1;
+  lifeline_fd_ = OpenLifeline(fd_socket_path_, ClientId(), standalone_config_.startup_timeout_ms,
+                              &death_notice, &error);
+  {
+    std::lock_guard<std::mutex> lock(registration_mu_);
+    death_notice_ = death_notice >= 0 ? DeathNotice::Open(death_notice) : nullptr;
+  }
   if (lifeline_fd_ < 0) {
     MORI_UMBP_WARN(
         "[StandaloneProcessClient] the server at {} will not release this process's memory if it "
@@ -461,8 +466,8 @@ void StandaloneProcessClient::EncodeClasses(const KeyClasses& classes, ::umbp::P
 template <typename Method, typename Request, typename Response>
 grpc::Status StandaloneProcessClient::CallAttached(Method method, const Request& req,
                                                    Response& resp) {
-  grpc::ClientContext ctx;
-  const grpc::Status status = ((*stub_).*method)(&ctx, req, &resp);
+  ServerCall call(*this);
+  const grpc::Status status = ((*stub_).*method)(&call.context, req, &resp);
   if (status.ok() && resp.client_unknown()) {
     std::lock_guard<std::mutex> lock(registration_mu_);
     if (!regions_.empty()) attached_ = false;  // else there is nothing it should know
@@ -471,9 +476,36 @@ grpc::Status StandaloneProcessClient::CallAttached(Method method, const Request&
   // in the caller's memory, for as long as its NIC queues exist, and the caller
   // reuses that memory as soon as it has the answer. Nobody asks for more, so what
   // is under way is there soon.
-  if (status.error_code() == grpc::StatusCode::UNAVAILABLE)
+  if (status.error_code() == grpc::StatusCode::UNAVAILABLE ||
+      status.error_code() == grpc::StatusCode::CANCELLED) {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  }
   return status;
+}
+
+StandaloneProcessClient::ServerCall::ServerCall(const StandaloneProcessClient& client)
+    : client_(client) {
+  std::lock_guard<std::mutex> lock(client_.calls_mu_);
+  client_.calls_.insert(&context);
+  if (client_.server_died_) context.TryCancel();
+}
+
+StandaloneProcessClient::ServerCall::~ServerCall() {
+  std::lock_guard<std::mutex> lock(client_.calls_mu_);
+  client_.calls_.erase(&context);
+}
+
+bool StandaloneProcessClient::EndCallsOfADeadServer() {
+  {
+    std::lock_guard<std::mutex> lock(registration_mu_);
+    if (!death_notice_ || !death_notice_->Given()) return false;
+    death_notice_.reset();
+  }
+  attached_ = false;
+  std::lock_guard<std::mutex> lock(calls_mu_);
+  server_died_ = true;
+  for (auto* context : calls_) context->TryCancel();
+  return true;
 }
 
 void StandaloneProcessClient::WatchServer() {
@@ -484,7 +516,10 @@ void StandaloneProcessClient::WatchServer() {
   while (!closing_) {
     // gRPC reads the connection, and so learns of its end, only while something
     // waits. This is what waits when the engine is idle.
-    if (attached_ && !channel_->WaitForStateChange(GRPC_CHANNEL_READY, soon())) continue;
+    if (attached_ && !channel_->WaitForStateChange(GRPC_CHANNEL_READY, soon()) &&
+        !EndCallsOfADeadServer()) {
+      continue;
+    }
     attached_ = false;
     MORI_UMBP_ERROR(
         "[StandaloneProcessClient] the server at {} went away or restarted; nothing is stored or "
@@ -522,6 +557,10 @@ bool StandaloneProcessClient::Attach() {
   }
   try {
     if (!Ping()) return false;
+    {
+      std::lock_guard<std::mutex> lock(calls_mu_);
+      server_died_ = false;
+    }
     if (!regions.empty()) EnsureLifeline();
     for (const auto& region : regions) {
       if (closing_) return false;
@@ -628,12 +667,12 @@ bool StandaloneProcessClient::Exists(const std::string& key) const {
   if (Unavailable()) return false;
   std::shared_lock lk(op_mutex_);
   if (closed_) return false;
-  grpc::ClientContext ctx;
-  SetLookupDeadline(&ctx, standalone_config_.lookup_timeout_ms);
+  ServerCall rpc(*this);
+  SetLookupDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
   ::umbp::KeyRequest req;
   req.set_key(key);
   ::umbp::BoolResponse resp;
-  grpc::Status status = stub_->Exists(&ctx, req, &resp);
+  grpc::Status status = stub_->Exists(&rpc.context, req, &resp);
   if (!status.ok()) WarnLookupFailure("Exists", status, standalone_config_.lookup_timeout_ms);
   return call.Result(status.ok() && resp.ok());
 }
@@ -945,12 +984,12 @@ std::vector<bool> StandaloneProcessClient::BatchExists(const std::vector<std::st
   if (Unavailable()) return std::vector<bool>(keys.size(), false);
   std::shared_lock lk(op_mutex_);
   if (closed_) return std::vector<bool>(keys.size(), false);
-  grpc::ClientContext ctx;
-  SetLookupDeadline(&ctx, standalone_config_.lookup_timeout_ms);
+  ServerCall rpc(*this);
+  SetLookupDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
   ::umbp::BatchKeysRequest req;
   for (const auto& key : keys) req.add_keys(key);
   ::umbp::BatchBoolResponse resp;
-  grpc::Status status = stub_->BatchExists(&ctx, req, &resp);
+  grpc::Status status = stub_->BatchExists(&rpc.context, req, &resp);
   if (!status.ok()) WarnLookupFailure("BatchExists", status, standalone_config_.lookup_timeout_ms);
   if (!status.ok() || resp.ok_size() != static_cast<int>(keys.size())) {
     return std::vector<bool>(keys.size(), false);
@@ -963,12 +1002,12 @@ size_t StandaloneProcessClient::BatchExistsConsecutive(const std::vector<std::st
   if (Unavailable()) return 0;
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
-  grpc::ClientContext ctx;
-  SetLookupDeadline(&ctx, standalone_config_.lookup_timeout_ms);
+  ServerCall rpc(*this);
+  SetLookupDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
   ::umbp::BatchKeysRequest req;
   for (const auto& key : keys) req.add_keys(key);
   ::umbp::CountResponse resp;
-  grpc::Status status = stub_->BatchExistsConsecutive(&ctx, req, &resp);
+  grpc::Status status = stub_->BatchExistsConsecutive(&rpc.context, req, &resp);
   if (!status.ok())
     WarnLookupFailure("BatchExistsConsecutive", status, standalone_config_.lookup_timeout_ms);
   return call.Result(status.ok() ? static_cast<size_t>(resp.count()) : 0);
@@ -999,11 +1038,11 @@ size_t StandaloneProcessClient::BatchPrefetch(const std::vector<std::string>& ke
   if (Unavailable()) return 0;
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
-  grpc::ClientContext ctx;
+  ServerCall rpc(*this);
   ::umbp::BatchKeysRequest req;
   for (const auto& key : keys) req.add_keys(key);
   ::umbp::CountResponse resp;
-  grpc::Status status = stub_->BatchPrefetch(&ctx, req, &resp);
+  grpc::Status status = stub_->BatchPrefetch(&rpc.context, req, &resp);
   return status.ok() ? static_cast<size_t>(resp.count()) : 0;
 }
 
@@ -1011,12 +1050,12 @@ size_t StandaloneProcessClient::BatchTouch(const std::vector<std::string>& keys)
   if (Unavailable() || keys.empty()) return 0;
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
-  grpc::ClientContext ctx;
+  ServerCall rpc(*this);
   ::umbp::BatchKeysRequest req;
   for (const auto& key : keys) req.add_keys(key);
   ::umbp::CountResponse resp;
   // A server built before BatchTouch answers UNIMPLEMENTED: nothing touched.
-  const grpc::Status status = stub_->BatchTouch(&ctx, req, &resp);
+  const grpc::Status status = stub_->BatchTouch(&rpc.context, req, &resp);
   if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
     static std::once_flag warned;
     std::call_once(warned, [this] {
@@ -1032,12 +1071,12 @@ size_t StandaloneProcessClient::BatchRemove(const std::vector<std::string>& keys
   if (closing_ || keys.empty()) return 0;
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
-  grpc::ClientContext ctx;
+  ServerCall rpc(*this);
   ::umbp::BatchKeysRequest req;
   for (const auto& key : keys) req.add_keys(key);
   ::umbp::CountResponse resp;
   // A server built before BatchRemove answers UNIMPLEMENTED: nothing removed.
-  grpc::Status status = stub_->BatchRemove(&ctx, req, &resp);
+  grpc::Status status = stub_->BatchRemove(&rpc.context, req, &resp);
   return status.ok() ? static_cast<size_t>(resp.count()) : 0;
 }
 
@@ -1048,7 +1087,7 @@ size_t StandaloneProcessClient::BatchSetKeyClass(const std::string& pool,
   if (closing_ || keys.empty()) return 0;
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
-  grpc::ClientContext ctx;
+  ServerCall rpc(*this);
   ::umbp::KeyClassRequest req;
   req.set_pool(pool);
   for (const auto& key : keys) req.add_keys(key);
@@ -1056,7 +1095,7 @@ size_t StandaloneProcessClient::BatchSetKeyClass(const std::string& pool,
   for (uint64_t label : labels) req.add_labels(label);
   ::umbp::CountResponse resp;
   // A server built before pool rules answers UNIMPLEMENTED: no key changes class.
-  const grpc::Status status = stub_->BatchSetKeyClass(&ctx, req, &resp);
+  const grpc::Status status = stub_->BatchSetKeyClass(&rpc.context, req, &resp);
   if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
     static std::once_flag warned;
     std::call_once(warned, [this] {
@@ -1077,12 +1116,12 @@ bool StandaloneProcessClient::SetPoolRules(const std::string& pool, const std::s
   if (closing_) return fail("the client is closed");
   std::shared_lock lk(op_mutex_);
   if (closed_) return fail("the client is closed");
-  grpc::ClientContext ctx;
+  ServerCall rpc(*this);
   ::umbp::PoolRulesRequest req;
   req.set_pool(pool);
   req.set_table_json(table_json);
   ::umbp::BoolResponse resp;
-  const grpc::Status status = stub_->SetPoolRules(&ctx, req, &resp);
+  const grpc::Status status = stub_->SetPoolRules(&rpc.context, req, &resp);
   if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
     return fail("the server predates pool rules");
   }
@@ -1095,10 +1134,10 @@ std::string StandaloneProcessClient::GetPoolRulesState() {
   if (closing_) return {};
   std::shared_lock lk(op_mutex_);
   if (closed_) return {};
-  grpc::ClientContext ctx;
+  ServerCall rpc(*this);
   ::umbp::Empty req;
   ::umbp::PoolRulesStateResponse resp;
-  return stub_->GetPoolRulesState(&ctx, req, &resp).ok() ? resp.json() : std::string();
+  return stub_->GetPoolRulesState(&rpc.context, req, &resp).ok() ? resp.json() : std::string();
 }
 
 bool StandaloneProcessClient::ListPoolObjects(uint64_t cursor, uint64_t epoch, uint32_t max_objects,
@@ -1107,7 +1146,7 @@ bool StandaloneProcessClient::ListPoolObjects(uint64_t cursor, uint64_t epoch, u
   if (closing_ || page == nullptr) return false;
   std::shared_lock lk(op_mutex_);
   if (closed_) return false;
-  grpc::ClientContext ctx;
+  ServerCall rpc(*this);
   ::umbp::PoolObjectsRequest req;
   req.set_cursor(cursor);
   req.set_epoch(epoch);
@@ -1115,7 +1154,7 @@ bool StandaloneProcessClient::ListPoolObjects(uint64_t cursor, uint64_t epoch, u
   req.set_slice_us(slice_us);
   req.set_gap_us(gap_us);
   ::umbp::PoolObjectsResponse resp;
-  const grpc::Status status = stub_->ListPoolObjects(&ctx, req, &resp);
+  const grpc::Status status = stub_->ListPoolObjects(&rpc.context, req, &resp);
   if (!status.ok()) {
     // UNIMPLEMENTED: an older server, or one without pool rules; the caller's "unsupported".
     // Anything else (the server shutting down, the call failing) is said, so that it is
@@ -1148,13 +1187,13 @@ bool StandaloneProcessClient::SetEvictionWatermarks(const std::string& tier, dou
   if (closing_) return fail("the client is closed");
   std::shared_lock lk(op_mutex_);
   if (closed_) return fail("the client is closed");
-  grpc::ClientContext ctx;
+  ServerCall rpc(*this);
   ::umbp::EvictionWatermarksRequest req;
   req.set_tier(tier);
   req.set_high_watermark(high_watermark);
   req.set_low_watermark(low_watermark);
   ::umbp::BoolResponse resp;
-  const grpc::Status status = stub_->SetEvictionWatermarks(&ctx, req, &resp);
+  const grpc::Status status = stub_->SetEvictionWatermarks(&rpc.context, req, &resp);
   if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
     return fail("the server predates run-time eviction watermarks");
   }
@@ -1168,10 +1207,10 @@ bool StandaloneProcessClient::Clear() {
   if (closing_) return call.Result(true);
   std::unique_lock lk(op_mutex_);
   if (closed_) return call.Result(true);
-  grpc::ClientContext ctx;
+  ServerCall rpc(*this);
   ::umbp::Empty req;
   ::umbp::BoolResponse resp;
-  grpc::Status status = stub_->Clear(&ctx, req, &resp);
+  grpc::Status status = stub_->Clear(&rpc.context, req, &resp);
   return call.Result(status.ok() && resp.ok());
 }
 
@@ -1180,10 +1219,10 @@ bool StandaloneProcessClient::Flush() {
   if (closing_) return call.Result(true);
   std::shared_lock lk(op_mutex_);
   if (closed_) return call.Result(true);
-  grpc::ClientContext ctx;
+  ServerCall rpc(*this);
   ::umbp::Empty req;
   ::umbp::BoolResponse resp;
-  grpc::Status status = stub_->Flush(&ctx, req, &resp);
+  grpc::Status status = stub_->Flush(&rpc.context, req, &resp);
   return call.Result(status.ok() && resp.ok());
 }
 
@@ -1511,14 +1550,14 @@ std::vector<IUMBPClient::ExternalKvMatch> StandaloneProcessClient::MatchExternal
   if (closing_) return {};
   std::shared_lock lk(op_mutex_);
   if (closed_) return {};
-  grpc::ClientContext ctx;
-  SetLookupDeadline(&ctx, standalone_config_.lookup_timeout_ms);
+  ServerCall rpc(*this);
+  SetLookupDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
   ::umbp::StandaloneMatchExternalKvRequest req;
   for (const auto& hash : hashes) req.add_hashes(hash);
   req.set_count_as_hit(count_as_hit);
   req.set_client_id(ClientId());
   ::umbp::StandaloneMatchExternalKvResponse resp;
-  grpc::Status status = stub_->MatchExternalKv(&ctx, req, &resp);
+  grpc::Status status = stub_->MatchExternalKv(&rpc.context, req, &resp);
   if (!status.ok()) {
     WarnLookupFailure("MatchExternalKv", status, standalone_config_.lookup_timeout_ms);
     return {};
@@ -1544,13 +1583,13 @@ std::vector<IUMBPClient::ExternalKvHitCountEntry> StandaloneProcessClient::GetEx
   if (closing_) return {};
   std::shared_lock lk(op_mutex_);
   if (closed_) return {};
-  grpc::ClientContext ctx;
-  SetLookupDeadline(&ctx, standalone_config_.lookup_timeout_ms);
+  ServerCall rpc(*this);
+  SetLookupDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
   ::umbp::StandaloneExternalKvHitCountsRequest req;
   for (const auto& hash : hashes) req.add_hashes(hash);
   req.set_client_id(ClientId());
   ::umbp::StandaloneExternalKvHitCountsResponse resp;
-  grpc::Status status = stub_->GetExternalKvHitCounts(&ctx, req, &resp);
+  grpc::Status status = stub_->GetExternalKvHitCounts(&rpc.context, req, &resp);
   if (!status.ok()) {
     WarnLookupFailure("GetExternalKvHitCounts", status, standalone_config_.lookup_timeout_ms);
     return {};

@@ -21,9 +21,14 @@
 // SOFTWARE.
 #pragma once
 
+#include <pthread.h>
+
 #include <cstddef>
 #include <cstdint>
+#include <future>
+#include <memory>
 #include <string>
+#include <thread>
 
 namespace mori::umbp::standalone {
 
@@ -68,12 +73,43 @@ int RecvFdRegistration(int socket_fd, FdRegistrationMessage* message, std::strin
 // registration, with this magic and no fd.
 constexpr uint32_t kLifelineMagic = 0x554d424c;  // "UMBL"
 
-// The connected socket, to keep open; -1 if the server refused it.
+// Tells a client that its server's process was killed, the moment it is. The
+// connection does not: the kernel takes the server's memory apart before it closes
+// the sockets, 20 s for each TB of 4 KiB pages, and until then a call gets neither
+// an answer nor an error. This is a robust mutex in memory the two share. A thread
+// of the server holds it, and the kernel marks it as the first thing when that
+// thread is gone.
+class DeathNotice {
+ public:
+  // The server's, held until this is destroyed. Null where that is not possible.
+  static std::unique_ptr<DeathNotice> Create();
+  // A client's, from the fd the server sent, which this takes over.
+  static std::unique_ptr<DeathNotice> Open(int fd);
+  ~DeathNotice();
+  DeathNotice(const DeathNotice&) = delete;
+  DeathNotice& operator=(const DeathNotice&) = delete;
+
+  int fd() const { return fd_; }
+  // Whether nobody holds it any more.
+  bool Given();
+
+ private:
+  explicit DeathNotice(int fd);
+
+  int fd_;
+  pthread_mutex_t* mutex_ = nullptr;
+  std::promise<void> released_;
+  std::thread holder_;
+};
+
+// The connected socket, to keep open; -1 if the server refused it. `death_notice`
+// gets the fd of the server's, or -1 if it has none.
 int OpenLifeline(const std::string& socket_path, const std::string& client_id, int timeout_ms,
-                 std::string* error);
+                 int* death_notice, std::string* error);
 bool RecvLifeline(int socket_fd, std::string* client_id, std::string* error);
 
-bool SendStatus(int socket_fd, int32_t status, std::string* error = nullptr);
-bool RecvStatus(int socket_fd, int32_t* status, std::string* error = nullptr);
+// With `fd`, passes that along.
+bool SendStatus(int socket_fd, int32_t status, std::string* error = nullptr, int fd = -1);
+bool RecvStatus(int socket_fd, int32_t* status, std::string* error = nullptr, int* fd = nullptr);
 
 }  // namespace mori::umbp::standalone

@@ -21,6 +21,8 @@
 // SOFTWARE.
 #pragma once
 
+#include <grpcpp/grpcpp.h>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -31,9 +33,11 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "umbp/sim/trace.h"
+#include "umbp/standalone/ipc.h"
 #include "umbp/umbp_client.h"
 #include "umbp_standalone.grpc.pb.h"
 
@@ -196,8 +200,26 @@ class StandaloneProcessClient : public IUMBPClient {
   grpc::Status CallAttached(Method method, const Request& req, Response& resp);
   bool Unavailable() const { return closing_ || !attached_; }
 
+  // A call the server's death ends. On its own it would end only with the
+  // connection (see DeathNotice).
+  class ServerCall {
+   public:
+    explicit ServerCall(const StandaloneProcessClient& client);
+    ~ServerCall();
+    grpc::ClientContext context;
+
+   private:
+    const StandaloneProcessClient& client_;
+  };
+  // Whether the server has died. Then no call waits for it any more.
+  bool EndCallsOfADeadServer();
+
   std::atomic<bool> attached_{true};
-  std::mutex watcher_mu_;  // for the join
+  std::unique_ptr<DeathNotice> death_notice_;  // under registration_mu_
+  mutable std::mutex calls_mu_;
+  mutable std::unordered_set<grpc::ClientContext*> calls_;
+  bool server_died_ = false;  // and no other one has answered; under calls_mu_
+  std::mutex watcher_mu_;     // for the join
   std::thread watcher_;
 
   class MemoryExporter;

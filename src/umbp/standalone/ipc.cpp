@@ -22,6 +22,7 @@
 #include "umbp/standalone/ipc.h"
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -32,6 +33,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace mori::umbp::standalone {
 namespace {
@@ -308,8 +310,64 @@ int RecvFdRegistration(int socket_fd, FdRegistrationMessage* message, std::strin
   return received_fd;
 }
 
+DeathNotice::DeathNotice(int fd) : fd_(fd) {
+  void* shared = mmap(nullptr, sizeof(pthread_mutex_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (shared != MAP_FAILED) mutex_ = static_cast<pthread_mutex_t*>(shared);
+}
+
+std::unique_ptr<DeathNotice> DeathNotice::Create() {
+  const int fd = memfd_create("umbp-death-notice", MFD_CLOEXEC);
+  if (fd < 0) return nullptr;
+  if (ftruncate(fd, sizeof(pthread_mutex_t)) != 0) {
+    close(fd);
+    return nullptr;
+  }
+  auto notice = Open(fd);
+  if (!notice) return nullptr;
+  pthread_mutexattr_t attributes;
+  pthread_mutexattr_init(&attributes);
+  pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
+  pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+  pthread_mutex_init(notice->mutex_, &attributes);
+  pthread_mutexattr_destroy(&attributes);
+  // A thread of its own, since the one that locks a mutex has to unlock it.
+  std::promise<void> held;
+  notice->holder_ = std::thread([&notice = *notice, &held] {
+    pthread_mutex_lock(notice.mutex_);
+    held.set_value();
+    notice.released_.get_future().wait();
+    pthread_mutex_unlock(notice.mutex_);
+  });
+  held.get_future().wait();
+  return notice;
+}
+
+std::unique_ptr<DeathNotice> DeathNotice::Open(int fd) {
+  std::unique_ptr<DeathNotice> notice(new DeathNotice(fd));
+  return notice->mutex_ != nullptr ? std::move(notice) : nullptr;
+}
+
+DeathNotice::~DeathNotice() {
+  if (holder_.joinable()) {
+    released_.set_value();
+    holder_.join();
+  }
+  if (mutex_ != nullptr) munmap(mutex_, sizeof(pthread_mutex_t));
+  close(fd_);
+}
+
+bool DeathNotice::Given() {
+  const int status = pthread_mutex_trylock(mutex_);
+  if (status == EBUSY) return false;
+  // Taken over from the dead, and left free for everyone else to find. Not as it
+  // is: glibc's trylock never unlocks a mutex that has become unrecoverable.
+  if (status == EOWNERDEAD) pthread_mutex_consistent(mutex_);
+  pthread_mutex_unlock(mutex_);
+  return true;
+}
+
 int OpenLifeline(const std::string& socket_path, const std::string& client_id, int timeout_ms,
-                 std::string* error) {
+                 int* death_notice, std::string* error) {
   if (client_id.empty() || client_id.size() >= kClientIdBytes) {
     SetError(error, "client_id is empty or too long");
     return -1;
@@ -320,7 +378,8 @@ int OpenLifeline(const std::string& socket_path, const std::string& client_id, i
   msg.magic = kLifelineMagic;
   std::strncpy(msg.client_id, client_id.c_str(), sizeof(msg.client_id) - 1);
   int32_t status = -1;
-  const bool answered = SendAll(sock, &msg, sizeof(msg), error) && RecvStatus(sock, &status, error);
+  const bool answered =
+      SendAll(sock, &msg, sizeof(msg), error) && RecvStatus(sock, &status, error, death_notice);
   if (!answered || status != 0) {
     if (answered) SetError(error, "server refused the lifeline");
     close(sock);
@@ -341,13 +400,50 @@ bool RecvLifeline(int socket_fd, std::string* client_id, std::string* error) {
   return true;
 }
 
-bool SendStatus(int socket_fd, int32_t status, std::string* error) {
-  return SendAll(socket_fd, &status, sizeof(status), error);
+bool SendStatus(int socket_fd, int32_t status, std::string* error, int fd) {
+  if (fd < 0) return SendAll(socket_fd, &status, sizeof(status), error);
+  iovec part{&status, sizeof(status)};
+  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+  msghdr message{};
+  message.msg_iov = &part;
+  message.msg_iovlen = 1;
+  message.msg_control = control;
+  message.msg_controllen = sizeof(control);
+  cmsghdr* rights = CMSG_FIRSTHDR(&message);
+  rights->cmsg_level = SOL_SOCKET;
+  rights->cmsg_type = SCM_RIGHTS;
+  rights->cmsg_len = CMSG_LEN(sizeof(int));
+  std::memcpy(CMSG_DATA(rights), &fd, sizeof(int));
+  ssize_t sent;
+  do {
+    sent = sendmsg(socket_fd, &message, MSG_NOSIGNAL);
+  } while (sent < 0 && errno == EINTR);
+  if (sent == static_cast<ssize_t>(sizeof(status))) return true;
+  SetError(error, ErrnoMessage("sendmsg"));
+  return false;
 }
 
-bool RecvStatus(int socket_fd, int32_t* status, std::string* error) {
+bool RecvStatus(int socket_fd, int32_t* status, std::string* error, int* fd) {
   if (!status) return false;
-  return RecvAll(socket_fd, status, sizeof(*status), error);
+  if (!fd) return RecvAll(socket_fd, status, sizeof(*status), error);
+  *fd = -1;
+  iovec part{status, sizeof(*status)};
+  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+  msghdr message{};
+  message.msg_iov = &part;
+  message.msg_iovlen = 1;
+  message.msg_control = control;
+  message.msg_controllen = sizeof(control);
+  ssize_t received;
+  do {
+    received = recvmsg(socket_fd, &message, MSG_CMSG_CLOEXEC);
+  } while (received < 0 && errno == EINTR);
+  const cmsghdr* rights = CMSG_FIRSTHDR(&message);
+  if (received > 0 && rights != nullptr && rights->cmsg_type == SCM_RIGHTS)
+    std::memcpy(fd, CMSG_DATA(rights), sizeof(int));
+  if (received == static_cast<ssize_t>(sizeof(*status))) return true;
+  SetError(error, ErrnoMessage("recvmsg"));
+  return false;
 }
 
 }  // namespace mori::umbp::standalone
