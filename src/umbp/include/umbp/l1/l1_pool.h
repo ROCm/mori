@@ -712,10 +712,9 @@ class PoolManager {
 
   // The L1 master (doc/design-l1-master.md). Set once, before any pool is
   // attached, on a server whose store the master places. From then on the
-  // pools queue what they gain and lose for it, the writer ahead asks it
-  // about a last copy before writing it, and a fetch asks it which peers to
-  // probe when there are several. Until a batch has been answered the pools
-  // behave as without it: every last copy is written here.
+  // pools queue what they gain and lose for it, and the writer ahead asks it
+  // about a last copy before writing it. Until a batch has been answered the
+  // pools behave as without it: every last copy is written here.
   void SetMaster(std::shared_ptr<MasterApi> master);
   // The next batch for the master, of at most `max_keys` keys. The first one
   // after `SetMaster`, after `MasterLost`, and after anything that makes what
