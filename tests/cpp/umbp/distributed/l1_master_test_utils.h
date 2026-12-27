@@ -103,7 +103,8 @@ class SharedStore final : public BackingStore {
       for (const auto& block : blocks) {
         ++offers_[block.key];
         out.push_back(!refuse);
-        if (!refuse) keys_.insert(block.key);
+        if (refuse || (unheard_.count(block.key) != 0 && !evicting)) continue;
+        keys_.insert(block.key);
       }
     }
     while (hold_answers) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -132,7 +133,9 @@ class SharedStore final : public BackingStore {
     std::vector<bool> out;
     for (const auto& key : keys) {
       out.push_back(keys_.erase(key) != 0);
-      if (out.back()) removed_.push_back(key);
+      if (!out.back()) continue;
+      removed_.push_back(key);
+      if (index_lags) ++unheard_[key];
     }
     return out;
   }
@@ -156,6 +159,18 @@ class SharedStore final : public BackingStore {
     std::lock_guard<std::mutex> lock(mutex_);
     keys_.erase(key);
   }
+  // The master has not heard yet that the copy is gone: its index has the key,
+  // and a write is answered "already there" without storing anything.
+  void EraseUnheard(const std::string& key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    keys_.erase(key);
+    ++unheard_[key];
+  }
+  void Heard(const std::string& key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto drops = unheard_.find(key);
+    if (drops != unheard_.end() && --drops->second == 0) unheard_.erase(drops);
+  }
   int Offers(const std::string& key) {
     std::lock_guard<std::mutex> lock(mutex_);
     return offers_[key];
@@ -163,10 +178,15 @@ class SharedStore final : public BackingStore {
   std::atomic<bool> refuse{false};
   std::atomic<bool> hold_writes{false};   // a write waits in the store until this is cleared
   std::atomic<bool> hold_answers{false};  // and so does what the store says of one it has done
+  // Writes store what they are given, whatever the index says: an eviction that
+  // cannot wait for the master to hear is the known window.
+  std::atomic<bool> evicting{false};
+  std::atomic<bool> index_lags{false};  // a key given up by `Remove` is unheard of as well
 
  private:
   std::mutex mutex_;
   std::set<std::string> keys_;
+  std::map<std::string, int> unheard_;  // drops of the key the index has not heard of
   std::map<std::string, int> offers_;
   std::vector<std::string> removed_;
 };

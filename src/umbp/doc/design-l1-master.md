@@ -214,7 +214,11 @@ granted, and only to the server that asked.
   holds the block may count on that very copy (its mark says "stored") until
   it has heard. So from that moment the key is this server's: a grant is
   taken back on the spot, without the master, and the key is not asked
-  about, whether it had been or not.
+  about, whether it had been or not. Nor is it written ahead, nor an answer
+  of the store that it has the block believed, before the master has told of
+  the drop: until then its index may list the copy that went, and answer a
+  write "already there". That holds when the session ends meanwhile, and
+  when the key comes back from the server it had been left to.
 - **And asked again.** The master hears of that drop with the node's next
   heartbeat and tells every server that holds the block (4.4), this one
   included. 200 ms after its notice the server asks again; the master leaves
@@ -347,7 +351,7 @@ where a server has several peers, and is to be measured there first.
 |---|---|
 | `Holders` (one per key) | `duty`: not asked, asking, mine, dropped here, told of that drop, left; the session it was set in, so that a new session invalidates every entry at once; the number of the question, while asking (the time of the drop or of the notice, in the two states after a drop here) |
 | `Apply` / `FetchLocal` / `UnindexLocked` | a key's first copy whose content has landed queues `HOLD`, the last such copy that goes `DROP`. An engine publishes a block before its GPU has written it: that copy is said once a `Commit` has got past it, so nobody is left a key on the account of a copy that cannot be read yet, and may never be |
-| `WriteAhead` | asks instead of writing a last copy not yet asked about, and about a stored one it has nothing to write for; passes over asking and left ones, and one dropped here or about to be dropped until the master has told of the drop (10 s at most, and not before the master knows that the block is held here) and 200 ms more; writes the rest |
+| `WriteAhead` | asks instead of writing a last copy not yet asked about, and about a stored one it has nothing to write for; passes over asking and left ones, and one dropped here or about to be dropped until the master has told of the drop (with a session or without, 10 s at most, and not before the master knows that the block is held here) and 200 ms more; writes the rest |
 | `Apply` (an engine takes a cached copy) | a key asked about before becomes this server's again and is said to the master once more |
 | `TakeFreeLocked` | a left last copy goes without a write, if the master was heard from within 2 s; one whose store copy is being dropped is passed over until the master has told of the drop (at most 10 s, at most 64 slots per eviction, and only while there is another slot to take) |
 | `ReleaseToStore` | asks `MasterApi::Duplicates` first (4.7), without the lock; the walk of this server's own pools follows for what that leaves wanting |
@@ -549,8 +553,9 @@ blocks of its node's store the master has named, every 8,192.
   denied key is written; the grant is taken back on reopen, detach, `Clear`
   and a failed eviction write; an answer for a copy since evicted; grant and
   take-back in one answer; a grant not believed after 2 s of silence; a
-  drop on this node and a load and remove (taken back, not asked about until
-  the master has told of it, asked again after, written here if it never
+  drop on this node and a load and remove (taken back, not asked about nor
+  written ahead until the master has told of it, also when the key comes back
+  or the session ends meanwhile, asked again after, written here if it never
   does, the block written again by the server it is left to, and put back
   here while that server has not heard); a key
   the other server has already written, offered here too; a copy used again,
@@ -576,7 +581,8 @@ blocks of its node's store the master has named, every 8,192.
 - Random runs (in `test_l1_master`, 40 seeds): two or three servers
   publish, load, evict and lose their session; some blocks land some steps
   after they were published; the store drops blocks on a
-  node whose server holds them, the master hearing some steps later, on
+  node whose server holds them, the master hearing some steps later (a write
+  ahead is answered "already there" until then, and stores nothing), on
   nodes that hold none of them, and as it is named them; the clock moves; the narrow orders are
   forced on purpose. After every step, a block that a pool held or the store
   was given is in a pool or in the store, unless the store dropped it while
@@ -588,8 +594,8 @@ blocks of its node's store the master has named, every 8,192.
   drop keys, nodes that report what their stores gain and stores that ask
   what to drop and drop it, all at once; the directory ends with what the
   servers hold.
-- Checked while writing this: each of 132 small changes that break one of
-  the above (51 in the pool manager, 60 in the directory, 7 in the client, 6
+- Checked while writing this: each of 136 small changes that break one of
+  the above (55 in the pool manager, 60 in the directory, 7 in the client, 6
   in the index, 8 in the wiring) makes at least one of these tests fail.
 
 ## 10. Known limits
@@ -638,8 +644,12 @@ blocks of its node's store the master has named, every 8,192.
 - **A master keeps 65,536 key spaces for as long as it runs** (a `Clear` of
   a group makes one). Past that it says so once and keeps no key of a new
   space: its servers write everything, as without the switch.
-- **A write answered "already there" from an index that is behind** is not
-  addressed here (see `RefreshKeys` in 5).
+- **A write answered "already there" from an index that is behind** is
+  waited for only where this server knows of the drop: one on its own node,
+  or one the master has announced (4.2). A block that comes to it just as a
+  store drops it is marked as stored until the master's notice, tens of
+  milliseconds later under load, and lost if it is evicted within that time
+  (see `RefreshKeys` in 5). What was loaded is leased for longer than that.
 - **A new session costs a pass over every entry** when its marks are
   forgotten, and one offer per stored block afterwards. Sessions restart on
   a `Clear` of any group, on a master restart and after 2 s without the
