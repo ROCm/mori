@@ -117,11 +117,6 @@ unless those are already set.
   - a server is slow at first. It registers its DRAM pool with every GPU in the
     background, about 1 s per GiB with 8 GPUs, and copies wait for that.
     `UMBP_DRAM_HOST_REGISTER_CHUNK_MB=64` lets them through in between.
-- **With AMD Pollara (AINIC) NICs, set `MORI_IO_QP_MAX_RD_ATOMIC=1` and
-  `MORI_IO_CHUNK_BYTES=262144` for the server.** Without the first the NIC can
-  report an RDMA READ complete without all of its data, and UMBP would keep the
-  incomplete block. The first alone makes reads from other nodes up to 40 % slower.
-  See [Known Issues](MORI-IO-GUIDE.md#known-issues) in the MORI-IO guide.
 
 ## Configuration and observability
 

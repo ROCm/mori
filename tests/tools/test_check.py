@@ -48,7 +48,7 @@ TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
 import mori_probe as probe  # noqa: E402
 
-FW_GOOD = "1.117.5-a-45"
+FW_GOOD = "1.118.0-a-1"  # 1.117.5 builds from a-45 on get a warning
 NO_ROOT = (1, "sudo: a password is required\n")
 
 
@@ -338,6 +338,7 @@ class ProbeTests(Base):
 
     def test_firmware(self):
         for ver, env in (
+            ("1.117.5-a-45", "MORI_IO_QP_MAX_RD_ATOMIC"),
             ("1.117.5-a-77", "MORI_IO_QP_MAX_RD_ATOMIC"),
             ("1.117.1-a-63", "MORI_ENABLE_HOST_PROXY"),
         ):

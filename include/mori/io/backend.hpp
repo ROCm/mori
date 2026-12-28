@@ -76,6 +76,8 @@ struct RdmaBackendConfig : public BackendConfig {
   int maxSendWr{0};
   int maxCqeNum{0};
   int maxMsgSge{0};
+  // RDMA READs each QP keeps in flight; 0 = the device's limit.
+  uint8_t maxRdAtomic{0};
 };
 
 inline std::ostream& operator<<(std::ostream& os, const RdmaBackendConfig& c) {
@@ -85,7 +87,8 @@ inline std::ostream& operator<<(std::ostream& os, const RdmaBackendConfig& c) {
             << "] enableTransferChunking[" << c.enableTransferChunking << "] chunkBytes["
             << c.chunkBytes << "] maxChunksPerTransfer[" << c.maxChunksPerTransfer
             << "] numNicsPerTransfer[" << c.numNicsPerTransfer << "] maxSendWr[" << c.maxSendWr
-            << "] maxCqeNum[" << c.maxCqeNum << "] maxMsgSge[" << c.maxMsgSge << "]";
+            << "] maxCqeNum[" << c.maxCqeNum << "] maxMsgSge[" << c.maxMsgSge << "] maxRdAtomic["
+            << static_cast<int>(c.maxRdAtomic) << "]";
 }
 
 struct OfiBackendConfig : public BackendConfig {

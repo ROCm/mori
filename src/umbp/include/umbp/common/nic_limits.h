@@ -30,6 +30,10 @@ namespace mori::umbp {
 // are the NIC's, not UMBP's, so a registrant checks a region here rather than
 // knowing them itself.
 
+// Whether an AINIC of this host may report an RDMA READ complete before all of its data
+// is there (application::HasIonicReadIssue).
+bool AinicMayCutReadsShort();
+
 // AMD Pensando AINIC firmware before 1.117.5-a-190 translates only this many
 // page entries of a memory region, and a remote access past them silently
 // lands that many pages lower: 1 GiB of 4 KiB pages, 512 GiB of 2 MiB ones.

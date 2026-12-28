@@ -129,7 +129,8 @@ void RegisterMoriIo(pybind11::module_& m) {
       .def_readwrite("num_nics_per_transfer", &mori::io::RdmaBackendConfig::numNicsPerTransfer)
       .def_readwrite("max_send_wr", &mori::io::RdmaBackendConfig::maxSendWr)
       .def_readwrite("max_cqe_num", &mori::io::RdmaBackendConfig::maxCqeNum)
-      .def_readwrite("max_msg_sge", &mori::io::RdmaBackendConfig::maxMsgSge);
+      .def_readwrite("max_msg_sge", &mori::io::RdmaBackendConfig::maxMsgSge)
+      .def_readwrite("max_rd_atomic", &mori::io::RdmaBackendConfig::maxRdAtomic);
 
   py::class_<mori::io::XgmiBackendConfig, mori::io::BackendConfig>(m, "XgmiBackendConfig")
       .def(py::init<int, int>(), py::arg("num_streams") = 64, py::arg("num_events") = 64)

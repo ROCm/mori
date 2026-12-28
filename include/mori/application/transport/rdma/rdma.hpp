@@ -95,6 +95,7 @@ struct RdmaEndpointConfig {
   bool withCompChannel{false};
   bool enableSrq{false};
   uint32_t atomicIbufSlots{512};  // Number of atomic internal buffer slots, each slot is 8B
+  uint8_t maxRdAtomic{0};         // READs in flight per QP; 0 = the device's limit
 };
 
 struct GidSelectionResult {
@@ -134,6 +135,7 @@ struct RdmaEndpointHandle {
   uint32_t maxSge{1};
   InfiniBandEndpointHandle ib;
   EthernetEndpointHandle eth;
+  uint8_t maxRdAtomic{0};  // as set; of the local endpoint only, like maxSge: not serialized
 
   constexpr bool operator==(const RdmaEndpointHandle& rhs) const noexcept {
     return psn == rhs.psn && qpn == rhs.qpn && portId == rhs.portId && ib == rhs.ib &&

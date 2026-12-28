@@ -55,6 +55,12 @@ std::optional<IonicFwVersion> ParseIonicFwVersion(const char* fw_ver);
 // The firmware version RDMA device `dev_name` reports in sysfs.
 std::optional<IonicFwVersion> ReadIonicFwVersion(const char* dev_name);
 
+// When a READ is retransmitted while its QP keeps several in flight, 1.117.5 firmware can
+// report it complete before all of its data is written, or move the QP to the error state
+// without failing a work request. Seen on a-45, a-77 and a-196; until a build with the fix
+// is known, every later 1.117.5 build counts (Known Issues in docs/MORI-IO-GUIDE.md).
+bool HasIonicReadIssue(const IonicFwVersion& fw);
+
 /* ---------------------------------------------------------------------------------------------- */
 /*                                        Device Attributes                                       */
 /* ---------------------------------------------------------------------------------------------- */

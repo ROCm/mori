@@ -19,6 +19,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <hip/hip_runtime_api.h>
 #include <limits.h>
@@ -1201,6 +1202,38 @@ void CaseRdmaEndpointCarriesLocalMaxMsgSize() {
   Require(portAttr->max_msg_sz > 0, "port max_msg_sz must be non-zero");
   Require(endpoint.maxMsgSize == portAttr->max_msg_sz,
           "endpoint maxMsgSize should match local device max_msg_sz");
+}
+
+void CaseRdmaBackendConfigLimitsReadsInFlight() {
+  if (!RdmaBackend::HasActiveDevices()) {
+    throw TestSkip("requires at least one active RDMA device");
+  }
+  if (mori::application::ReadIoQpMaxRdAtomicEnv().has_value()) {
+    throw TestSkip("MORI_IO_QP_MAX_RD_ATOMIC overrides the configuration");
+  }
+  // libmori_application does not export the verbs it loads.
+  void* verbs = dlopen("libibverbs.so.1", RTLD_NOW);
+  auto* query =
+      verbs ? reinterpret_cast<decltype(&ibv_query_qp)>(dlsym(verbs, "ibv_query_qp")) : nullptr;
+  Require(query != nullptr, "libibverbs.so.1 has no ibv_query_qp");
+  for (const uint8_t limit : {0, 1}) {
+    RdmaBackendConfig cfg{};
+    cfg.maxRdAtomic = limit;
+    RdmaManager mgr(
+        cfg, new mori::application::RdmaContext(mori::application::RdmaBackendType::IBVerbs));
+    if (mgr.NumAvailDevices() == 0) throw TestSkip("requires at least one active RDMA device");
+    mori::application::RdmaEndpoint endpoint = mgr.CreateEndpoint(0);
+    auto* device = mgr.GetRdmaDeviceContext(0);
+    device->ConnectEndpoint(endpoint.handle, endpoint.handle);  // to itself
+    ibv_qp_attr attr{};
+    ibv_qp_init_attr init{};
+    Require(query(endpoint.ibvHandle.qp, &attr, IBV_QP_MAX_QP_RD_ATOMIC, &init) == 0,
+            "ibv_query_qp failed");
+    const int most = device->GetRdmaDevice()->GetDeviceAttr()->orig_attr.max_qp_init_rd_atom;
+    Require(limit == 1 ? attr.max_rd_atomic == 1 : attr.max_rd_atomic > 1 || most == 1,
+            "max_rd_atomic=" + std::to_string(attr.max_rd_atomic) + " with a limit of " +
+                std::to_string(limit) + " on a device that can do " + std::to_string(most));
+  }
 }
 
 void CaseBuildDesiredQpCounts() {
@@ -3033,6 +3066,7 @@ int main(int argc, char* argv[]) {
        CaseSgeStreamChunkingNeverCrossesSgeBoundary},
       {"chunking_expands_multi_sge_wr_before_post", CaseChunkingExpandsMultiSgeWrBeforePost},
       {"rdma_endpoint_carries_local_max_msg_size", CaseRdmaEndpointCarriesLocalMaxMsgSize},
+      {"rdma_backend_config_limits_reads_in_flight", CaseRdmaBackendConfigLimitsReadsInFlight},
       {"build_desired_qp_counts", CaseBuildDesiredQpCounts},
       {"interleave_endpoints_by_local_device", CaseInterleaveEndpointsByLocalDevice},
       {"uses_inline_only", CaseUsesInlineOnly},

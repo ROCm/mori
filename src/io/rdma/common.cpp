@@ -727,39 +727,33 @@ RdmaOpRet RdmaNotifyTransfer(const EpPairVec& eps, TransferStatus* dataStatus,
 
 namespace {
 
-// When a READ is retransmitted while its QP keeps several in flight, AMD Pollara (AINIC)
-// 1.117.5 firmware after a-45 can report it complete before all of its data is written, or
-// move the QP to the error state without failing a work request. Seen on 1.117.5-a-77 and
-// 1.117.5-a-196, not on 1.117.5-a-45; until a build with the fix is known, every later
-// 1.117.5 build counts (Known Issues in docs/MORI-IO-GUIDE.md).
-bool HasAinicReadIssue(const application::IonicFwVersion& fw) {
-  const auto& [major, minor, patch, build] = fw;
-  return major == 1 && minor == 117 && patch == 5 && build > 45;
-}
-
-// Once per process, at the first READ: reports it going over such firmware with more than
-// one READ in flight per QP. At error level, the default, because the failures it warns of
-// can be silent.
+// Once per process, at the first READ: reports it going over AINIC firmware that needs one
+// READ in flight per QP (HasIonicReadIssue) with more than that. At error level, the default,
+// because the failures it warns of can be silent.
 void WarnOnceIfAinicReadIssue(const EpPairVec& eps) {
   static std::atomic<bool> checked{false};
   if (checked.load(std::memory_order_relaxed)) return;
+  const auto oneInFlight = [](const EpPair& ep) {
+    // The ionic driver rounds max_rd_atomic down to 2^k - 1, so 2 also means one.
+    return ep.local.handle.maxRdAtomic == 1 || ep.local.handle.maxRdAtomic == 2;
+  };
+  // Another engine of this process may be set up differently.
+  if (std::all_of(eps.begin(), eps.end(), oneInFlight)) return;
   // A closed endpoint's QP may be destroyed already (see RdmaBackend::FencedRelease), and
   // the READ is refused below. The check is left to a READ over live endpoints.
   for (const EpPair& ep : eps) {
     if (ep.ledger && ep.ledger->Closed()) return;
   }
   static std::once_flag once;
-  std::call_once(once, [&eps] {
-    // The ionic driver rounds max_rd_atomic down to 2^k - 1, so 2 also means one.
-    std::optional<uint8_t> rdAtomic = application::ReadIoQpMaxRdAtomicEnv();
-    if (rdAtomic.has_value() && rdAtomic.value() < 3) return;
+  std::call_once(once, [&] {
     std::set<std::string> affected;
     for (const EpPair& ep : eps) {
+      if (oneInFlight(ep)) continue;
       const ibv_qp* qp = ep.local.ibvHandle.qp;
       if (qp == nullptr || qp->context == nullptr) continue;
       const char* dev = qp->context->device->name;
       std::optional<application::IonicFwVersion> fw = application::ReadIonicFwVersion(dev);
-      if (!fw.has_value() || !HasAinicReadIssue(*fw)) continue;
+      if (!fw.has_value() || !application::HasIonicReadIssue(*fw)) continue;
       const auto& [major, minor, patch, build] = *fw;
       affected.insert(std::string(dev) + " " + std::to_string(major) + "." + std::to_string(minor) +
                       "." + std::to_string(patch) + "-a-" + std::to_string(build));
@@ -770,7 +764,7 @@ void WarnOnceIfAinicReadIssue(const EpPairVec& eps) {
     MORI_IO_ERROR(
         "Known issue: RDMA READ over AINIC firmware {}: a READ retransmitted while its QP keeps "
         "several in flight can complete before all of its data is written, or fail the QP with "
-        "only flush errors (seen on 1.117.5-a-77 and 1.117.5-a-196). Set "
+        "only flush errors (seen on 1.117.5-a-45, a-77 and a-196). Set "
         "MORI_IO_QP_MAX_RD_ATOMIC=1 to keep one READ in flight per QP; see Known Issues in "
         "docs/MORI-IO-GUIDE.md",
         list);

@@ -762,9 +762,9 @@ performance problem that only shows up on one machine. The most common:
   `cat /sys/module/amdgpu/version` against Issue 4 of the same skill.
 
 - **AINIC firmware mishandles retransmitted RDMA READs** (MoRI-IO, UMBP): on 1.117.5 builds
-  after a-45, reads fail with flush errors and no root cause, or succeed with data missing
+  from a-45 on, reads fail with flush errors and no root cause, or succeed with data missing
   or landing late. Check `cat /sys/class/infiniband/*/fw_ver` against Issue 5 of the same
-  skill; `MORI_IO_QP_MAX_RD_ATOMIC=1` avoids it.
+  skill; `MORI_IO_QP_MAX_RD_ATOMIC=1`, UMBP's default there, avoids it.
 
 ---
 
