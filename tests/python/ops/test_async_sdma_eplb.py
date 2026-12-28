@@ -757,11 +757,99 @@ def run_test_2_election_consensus(
     ), "Test 2D failed: elected migration onto above-mean rank 1 (raises critical rank load!)"
     comm.barrier()
 
+    # Test 2E: Decode-aware EPLB (1) raw-EMA idle-step filter unaffected by sbm_q4, and
+    # (2) HBM active-expert affine cost (sbm_q4 + ema) elects HBM-heavy rank 0 (6 active experts)
+    # over token-heavy rank 1 (1 active expert)!
+    from mori.ops.mega_moe import LplbPolicy
+
+    rs_dec_idle = make_route_state(
+        log2phy,
+        rc,
+        world_size=world_size,
+        policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0, sbm=64),
+    )
+    ema_di = route_state_ema(rs_dec_idle)
+    ema_di.zero_()
+    r0_singles = [
+        int(e)
+        for e in torch.nonzero(rc_cpu == 1, as_tuple=False).reshape(-1).tolist()
+        if (int(l2p_cpu[int(e), 0].item()) // epr) == 0
+    ]
+    r1_singles = [
+        int(e)
+        for e in torch.nonzero(rc_cpu == 1, as_tuple=False).reshape(-1).tolist()
+        if (int(l2p_cpu[int(e), 0].item()) // epr) == 1
+    ]
+    assert len(r0_singles) >= 6 and len(r1_singles) >= 1
+    # 6 tiny experts on rank 0: raw_ema = 6 * 64 = 384 < min_total_ema(4096), even though
+    # Decode affine cost = 6 * (1024 + 64) = 6528 > 4096 -> MUST REJECT idle step!
+    for e in r0_singles[:6]:
+        ema_di[e] = 64
+    rs_dec_idle[7] = 512
+    migrator.layer_gate_state.zero_()
+    migrator.elect_and_quiesce(
+        rs_dec_idle,
+        layer_id=0,
+        min_ratio_num=5,
+        min_ratio_den=4,
+        commit_delay=1,
+        skew_num=5,
+        skew_den=4,
+        min_skew_streak=1,
+        min_total_ema=4096,
+        cooldown_steps=0,
+        elect_interval=1,
+    )
+    torch.cuda.synchronize()
+    assert (
+        int(migrator.mig_state[MIG_F_STATE].item()) == MIG_IDLE
+    ), "Test 2E-1 failed: Decode sbm_q4 bypassed min_total_ema idle-step filter!"
+
+    # Now make rank 0 HBM-bound (6 active experts x ema=500 -> raw=3000, cost=9144) while
+    # rank 1 has 1 larger expert (ema=3500 -> raw=3500 > 3000, cost=4524).
+    # Decode EPLB must elect from HBM-bottlenecked rank 0 (NOT rank 1)!
+    rs_dec_hbm = make_route_state(
+        log2phy,
+        rc,
+        world_size=world_size,
+        policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0, sbm=64),
+    )
+    ema_dh = route_state_ema(rs_dec_hbm)
+    ema_dh.zero_()
+    for e in r0_singles[:6]:
+        ema_dh[e] = 500
+    ema_dh[r1_singles[0]] = 3500
+    rs_dec_hbm[7] = 520
+    migrator.layer_gate_state.zero_()
+    migrator.elect_and_quiesce(
+        rs_dec_hbm,
+        layer_id=0,
+        min_ratio_num=5,
+        min_ratio_den=4,
+        commit_delay=1,
+        skew_num=5,
+        skew_den=4,
+        min_skew_streak=1,
+        min_total_ema=4096,
+        cooldown_steps=0,
+        elect_interval=1,
+    )
+    torch.cuda.synchronize()
+    assert (
+        int(migrator.mig_state[MIG_F_STATE].item()) == MIG_QUIESCED
+    ), "Test 2E-2 failed: Decode HBM-bound rank 0 should elect a migration!"
+    dec_src_r = int(migrator.mig_state[MIG_F_SRC_RANK].item())
+    assert (
+        dec_src_r == 0
+    ), f"Test 2E-2 failed: expected HBM-bound src_rank=0 (6 active experts), got src_rank={dec_src_r}"
+    migrator.mig_state[MIG_F_STATE] = MIG_IDLE
+    comm.barrier()
+
     if rank == 0:
         print(
-            f"[PASS] Test 2: 8-rank consensus, elect_interval, tie-break & cold-rank guard "
+            f"[PASS] Test 2: 8-rank consensus, elect_interval, tie-break, cold-rank & Decode HBM-cost guard "
             f"(hot={hot_e} -> victim_pid={victim_pid} from cold={cold_e}; "
-            f"tie hot={hot_cands[0]}, vic={cold_cands[0]}; hot-dst rejected)",
+            f"tie hot={hot_cands[0]}, vic={cold_cands[0]}; hot-dst rejected; decode idle-filtered & HBM src=0)",
             flush=True,
         )
 
@@ -1158,26 +1246,28 @@ def run_test_5_fused_single_launch_and_cudagraph(
                 mig.register_layer(lid, w1, w1s, w2, w2s)
                 weights_list.append((w1, w1s, w2, w2s))
 
-            # Pick a 1-replica expert on rank 0 as the hot expert; populate phys_cnt ring so
-            # rank 0 is strongly skewed while cold ranks have low load.
+            # Pick two 1-replica experts on rank 0 so rank 0 is strongly skewed and hot_e
+            # (with slightly higher load than hot_e2) fits on cold ranks under Decode LPT makespan.
             l2p_cpu, rc_cpu = log2phy.cpu(), rc.cpu()
-            hot_e = -1
-            hot_slot = -1
+            r0_single_slots = []
             for e in range(e_log):
                 if int(rc_cpu[e].item()) == 1:
                     pid = int(l2p_cpu[e, 0].item())
                     if (pid // epr) == 0:
-                        hot_e = e
-                        hot_slot = pid % epr
-                        break
-            assert hot_e >= 0, "no 1-replica expert on rank 0"
+                        r0_single_slots.append((e, pid % epr))
+                        if len(r0_single_slots) >= 2:
+                            break
+            assert len(r0_single_slots) >= 2, "need >=2 1-replica experts on rank 0"
+            hot_e, hot_slot = r0_single_slots[0]
+            _hot_e2, hot_slot2 = r0_single_slots[1]
 
             pc_local.zero_()
             # Pack 64-bit (epoch << 32) | count into slot (epoch & 15) matching MegaMoeOp writers.
             epoch_tag = 1 << 32
             pc_local[1, :epr] = epoch_tag | 16
             if rank == 0:
-                pc_local[1, hot_slot] = epoch_tag | 4096
+                pc_local[1, hot_slot] = epoch_tag | 1200
+                pc_local[1, hot_slot2] = epoch_tag | 1000
 
             mig.warmup_fused(
                 phys_cnt_stride=pc_stride,
@@ -1537,12 +1627,16 @@ def run_test_6_megamoe_e2e(
             r0_others = [
                 e
                 for e in range(e_log)
-                if e != hot_e and (int(l2p_cpu[e, 0].item()) // epr) == 0
+                if e != hot_e
+                and int(rc_cpu[e].item()) == 1
+                and (int(l2p_cpu[e, 0].item()) // epr) == 0
             ]
             other_non_r0 = [
                 e
                 for e in range(e_log)
-                if e != hot_e and (int(l2p_cpu[e, 0].item()) // epr) != 0
+                if e != hot_e
+                and int(rc_cpu[e].item()) == 1
+                and (int(l2p_cpu[e, 0].item()) // epr) != 0
             ]
             T_small = 32
             g_in = torch.Generator(device=device).manual_seed(9001 + rank)
@@ -1561,12 +1655,12 @@ def run_test_6_megamoe_e2e(
 
             ids_log_s = torch.empty((T_small, topk), dtype=torch.int32, device=device)
             ids_log_s[:, 0] = hot_e
-            ids_log_s[:, 1] = r0_others[0]
+            ids_log_s[: T_small - 4, 1] = r0_others[0]
+            ids_log_s[T_small - 4 :, 1] = r0_others[2]
+            ids_log_s[: T_small - 4, 2] = r0_others[1]
+            ids_log_s[T_small - 4 :, 2] = r0_others[3]
             for t in range(T_small):
-                for k in range(2, topk):
-                    ids_log_s[t, k] = other_non_r0[
-                        (t * 2 + (k - 2) + rank * 3) % len(other_non_r0)
-                    ]
+                ids_log_s[t, 3] = other_non_r0[(t + rank) % min(len(other_non_r0), 8)]
 
             init_pid_map = l2p_cpu[:, 0].to(device=device, dtype=torch.int32)
             ids_phys_ref = init_pid_map[ids_log_s.long()]
@@ -1871,13 +1965,27 @@ def run_test_6_megamoe_e2e(
                     tel_6c["commit_active"] >= 1
                 ), f"6C expected >=1 commit, got {tel_6c}"
                 rc_off_c = int(rs_c[4].item())
+                l2p_off_c = int(rs_c[3].item())
+                m_rep_c = int(rs_c[1].item())
+                hot_rc_6c = int(rs_c[rc_off_c + hot_e].item())
+                hot_r0_6c = int(rs_c[l2p_off_c + hot_e * m_rep_c].item()) // epr
                 assert (
-                    int(rs_c[rc_off_c + hot_e].item()) >= 2
-                ), "6C hot_e was not replicated"
+                    hot_rc_6c >= 2 or hot_r0_6c != 0
+                ), f"6C hot_e was not migrated off rank 0 (rc={hot_rc_6c}, primary_rank={hot_r0_6c})"
 
                 # Measure election-to-first-use end-to-end latency on a clean no-delay burst.
                 # With same-step drain_ack submit: step 0 elects + drains + submits direct SDMA,
                 # step 1 commits (commit_delay=1), and step 2 routes tokens onto the new replica (3 steps)!
+                w_c_init = preshuffle_weights(
+                    q1_log[idx_t].contiguous(),
+                    s1_log[idx_t].contiguous(),
+                    q2_log[idx_t].contiguous(),
+                    s2_log[idx_t].contiguous(),
+                )
+                w_c.w1.copy_(w_c_init.w1)
+                w_c.w1_scale.copy_(w_c_init.w1_scale)
+                w_c.w2.copy_(w_c_init.w2)
+                w_c.w2_scale.copy_(w_c_init.w2_scale)
                 mig_c.layer_gate_state.zero_()
                 mig_c.layer_mig_state.zero_()
                 mig_c.inflight_state.zero_()
