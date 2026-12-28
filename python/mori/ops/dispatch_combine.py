@@ -42,13 +42,14 @@ _ep_sim_ops = 0
 
 
 def ep_sim_active():
-    """MORI_EP_SIM_ENABLE=1: the EP ops run on a simulated HIP runtime (e.g. Sundial's libvgpu),
-    which calls mori's host handlers for the EP kernels (sim.hpp)."""
+    """MORI_EP_SIM_ENABLE=1: the EP ops run on a simulated HIP runtime, which calls
+    mori's host handlers for the EP kernels (sim.hpp)."""
     if not mori_cpp.ep_sim_enabled():
         return False
     if not mori_cpp.ep_sim_runtime_available():
         raise RuntimeError(
-            "MORI_EP_SIM_ENABLE=1 needs a simulated HIP runtime (e.g. Sundial's libvgpu) loaded"
+            "MORI_EP_SIM_ENABLE=1 needs a simulated HIP runtime loaded "
+            "(include/mori/ops/dispatch_combine/sim_runtime.h)"
         )
     return True
 

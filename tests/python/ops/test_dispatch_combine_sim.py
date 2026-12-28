@@ -19,10 +19,9 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""GPU-free EP dispatch/combine (MORI_EP_SIM_ENABLE=1) on a simulated HIP runtime, e.g. Sundial's
-virtual GPU: MORI_EP_SIM_RUNTIME_LIB=<libvgpu.so> pytest -k test_runtime, or
-LD_PRELOAD=<libvgpu.so> VGPU_NUM_DEVICES=4 python3 test_dispatch_combine_sim.py --runtime [--graph] [--v2]
-(--v2, dispatch_combine_v2: also VGPU_VMM=1)
+"""GPU-free EP dispatch/combine (MORI_EP_SIM_ENABLE=1) on a simulated HIP runtime with 4 devices:
+MORI_EP_SIM_RUNTIME_LIB=<runtime.so> pytest -k test_runtime, or
+LD_PRELOAD=<runtime.so> python3 test_dispatch_combine_sim.py --runtime [--graph] [--v2]
 """
 import os
 import socket
@@ -61,8 +60,7 @@ def test_runtime():
     for extra in ([], ["--graph"], ["--v2"], ["--v2", "--graph"]):
         r = subprocess.run(
             [sys.executable, __file__, "--runtime"] + extra,
-            # VGPU_VMM: libvgpu's virtual memory API, which mori.cco (v2) needs
-            env=dict(env, LD_PRELOAD=lib, VGPU_VMM="1" if "--v2" in extra else "0"),
+            env=dict(env, LD_PRELOAD=lib),
             capture_output=True,
             text=True,
             timeout=1200,

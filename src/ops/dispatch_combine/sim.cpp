@@ -20,15 +20,15 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// GPU-free EP (sim.hpp). The op runs on a simulated HIP runtime (e.g. Sundial's virtual GPU,
-// libvgpu, loaded as libamdhip64) that executes no kernel; for the EP dispatch / combine and local
-// expert count kernels it calls the handlers below, at every eager launch and every replay of a
-// captured graph. Dispatch draws this rank's routing (MORI_EP_SIM_ROUTING) into the caller's top-k
-// buffer and posts it through the runtime's all-to-all, which times the op from the rows each rank
-// sends to each other rank. Launches never wait: an op's outputs are written once every rank has
-// posted it, and the runtime's read hook blocks for that before the host reads them. Token data is
-// not moved. Every handler call that found its op posts exactly one op, also on an error path (an
-// empty one), so the ranks' op sequences stay aligned.
+// GPU-free EP (sim.hpp). The op runs on a simulated HIP runtime (sim_runtime.h) that executes no
+// kernel; for the EP dispatch / combine and local expert count kernels it calls the handlers below,
+// at every eager launch and every replay of a captured graph. Dispatch draws this rank's routing
+// (MORI_EP_SIM_ROUTING) into the caller's top-k buffer and posts it through the runtime's
+// all-to-all, which times the op from the rows each rank sends to each other rank. Launches never
+// wait: an op's outputs are written once every rank has posted it, and the runtime's read hook
+// blocks for that before the host reads them. Token data is not moved. Every handler call that
+// found its op posts exactly one op, also on an error path (an empty one), so the ranks' op
+// sequences stay aligned.
 #include "mori/ops/dispatch_combine/sim.hpp"
 
 #include <dlfcn.h>
@@ -57,6 +57,7 @@
 #include <vector>
 
 #include "mori/ops/dispatch_combine/dispatch_combine.hpp"
+#include "mori/ops/dispatch_combine/sim_runtime.h"
 #include "mori/utils/env_utils.hpp"
 #include "mori/utils/flat_yaml.hpp"
 
@@ -211,73 +212,21 @@ class Routing {
   std::vector<Layer> layers_;
 };
 
-// The runtime's interface (version 1), looked up in the process: mori links no simulator.
-struct Hctx {  // one handler call
-  uint32_t version, size;
-  const char* kname;
-  const void* kargs;  // the packed kernel arguments
-  size_t kn;
-  uint32_t grid[3], block[3];
-  void* stream;
-  int phase;  // 0 eager launch, 2 graph replay
-  int kernelTime;
-  uint64_t graph;
-  uint32_t node;
-  void* user;
-  int (*ptrOk)(const void* p, size_t n);  // host-accessible
-  void (*wrote)(void* p, size_t n);       // reports a host write of device memory
-};
-struct A2aMsg {  // this rank's part of an all-to-all op
-  uint64_t group;
-  const uint32_t* rowsTo;  // rows sent to each rank; null with transposeOf
-  uint64_t transposeOf;    // > 0: the rows of that earlier op, sent back (combine)
-  double rowBytes;
-  const void* payload;  // readable by the peers until each releases the op
-  size_t payloadLen;
-};
-using Handler = int (*)(Hctx*);  // 0 handled, 1 not ours, < 0 error
-using ReadHook = void (*)(void* user, const void* p, size_t n, int block);
-constexpr unsigned kPrefix = 1, kComm = 2;  // handler flags: name prefix; may post
+using Hctx = mori_sim_call;
+using Handler = mori_sim_handler;
+constexpr unsigned kPrefix = MORI_SIM_HANDLER_PREFIX, kComm = MORI_SIM_HANDLER_COMM;
 
-struct Api {
-  int (*registerHandler)(const char* name, unsigned flags, Handler fn, void* user);
-  uint64_t (*a2aOpen)(const char* key, int members, int me, int node, size_t payloadCap);
-  int (*a2aPost)(Hctx* c, const A2aMsg* m, uint64_t* seq);
-  const void* (*a2aPayload)(uint64_t group, uint64_t seq, int member, size_t* len, int block);
-  int (*a2aReady)(uint64_t group, uint64_t seq);  // every member posted op seq
-  void (*a2aRelease)(uint64_t group, uint64_t seq);
-  // a member must release op s - nslot before it posts op s
-  int (*a2aInfo)(uint64_t group, int* members, int* me, uint64_t* posted, uint32_t* nslot);
-  // called before the host reads device memory (block = 1) and at syncs (p = null)
-  int (*registerReadHook)(ReadHook hook, void* user);
-  // optional
-  void (*hostWrote)(void* p, size_t n);
-  int (*valueRegister)(const char* name, const void* p, uint32_t count,
-                       int type);  // kernel-time keys
-  int (*a2aStats)(uint64_t* v, int n);
-  const char* (*a2aStatName)(int i);
-  bool ok;
-};
-
-const Api& Rt() {
-  static const Api api = [] {
-    Api a{};
-    auto sym = [](auto& fn, const char* name) {
-      fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(RTLD_DEFAULT, name));
-      return fn != nullptr;
-    };
-    a.ok = sym(a.registerHandler, "vgpu_kl_register_handler") & sym(a.a2aOpen, "vgpu_a2a_open") &
-           sym(a.a2aPost, "vgpu_kl_a2a_post") & sym(a.a2aPayload, "vgpu_a2a_payload") &
-           sym(a.a2aReady, "vgpu_a2a_ready") & sym(a.a2aRelease, "vgpu_a2a_release") &
-           sym(a.a2aInfo, "vgpu_a2a_info") & sym(a.registerReadHook, "vgpu_register_read_hook");
-    sym(a.hostWrote, "vgpu_host_wrote");
-    sym(a.valueRegister, "vgpu_value_register");
-    sym(a.a2aStats, "vgpu_a2a_stats");
-    sym(a.a2aStatName, "vgpu_a2a_stat_name");
-    return a;
+// The simulated runtime of this process, or null.
+const mori_sim_runtime_t* FindRuntime() {
+  static const mori_sim_runtime_t* const rt = [] {
+    auto fn =
+        reinterpret_cast<decltype(&mori_sim_runtime)>(dlsym(RTLD_DEFAULT, "mori_sim_runtime"));
+    const mori_sim_runtime_t* t = fn ? fn() : nullptr;
+    return t && t->version == MORI_SIM_RUNTIME_VERSION && t->size >= sizeof(*t) ? t : nullptr;
   }();
-  return api;
+  return rt;
 }
+const mori_sim_runtime_t& Rt() { return *FindRuntime(); }
 
 uint64_t NowNs() {
   timespec ts;
@@ -340,8 +289,8 @@ void Wrote(Hctx* c, void* p, size_t n) {
   if (!p || !n) return;
   if (c && c->wrote)
     c->wrote(p, n);
-  else if (Rt().hostWrote)
-    Rt().hostWrote(p, n);
+  else if (Rt().host_wrote)
+    Rt().host_wrote(p, n);
 }
 
 // The destination of each of a token's top-k slots, or -1: a token goes once to each rank (keyed by
@@ -370,9 +319,9 @@ void Count(const OpSpec& s, const index_t* idx, int rows, int* count) {
 // false while a peer has not posted (block: wait for it). Received rows are in source-rank, then
 // source-token order (the kernel's arrival order is another valid one).
 bool RunDispatch(Op& op, const Item& it, Hctx* c, bool block) {
-  const Api& rt = Rt();
+  const mori_sim_runtime_t& rt = Rt();
   const OpSpec& s = op.spec;
-  if (!block && !rt.a2aReady(op.group, it.seq)) return false;
+  if (!block && !rt.a2a_ready(op.group, it.seq)) return false;
   if (!it.empty) {
     std::vector<int64_t> next(s.world, 0);  // this rank's first slot on each rank
     const int32_t* mine = nullptr;
@@ -382,7 +331,7 @@ bool RunDispatch(Op& op, const Item& it, Hctx* c, bool block) {
                   lo = s.version == 2 && s.rank == 0 ? 1 - s.expertsPerRank : hi - s.expertsPerRank;
     for (int j = 0; j < s.world; ++j) {
       size_t len = 0;
-      const auto* p = static_cast<const int32_t*>(rt.a2aPayload(op.group, it.seq, j, &len, block));
+      const auto* p = static_cast<const int32_t*>(rt.a2a_payload(op.group, it.seq, j, &len, block));
       if (!p || len < (1 + s.world) * 4u ||
           len < (1 + s.world) * 4u + static_cast<size_t>(std::max(p[0], 0)) * s.topk * 4) {
         if (!block) return false;
@@ -433,7 +382,7 @@ bool RunDispatch(Op& op, const Item& it, Hctx* c, bool block) {
                    it.phase, it.n, recv, static_cast<unsigned long long>((NowNs() - it.t0) / 1000),
                    it.sent);
   }
-  rt.a2aRelease(op.group, it.seq);
+  rt.a2a_release(op.group, it.seq);
   return true;
 }
 
@@ -451,7 +400,7 @@ void Drain(Op& op, Hctx* c, bool block, uint64_t limit = 0) {
         *it.totalRecv = 0;
         Wrote(c, it.totalRecv, 4);
       }
-      Rt().a2aRelease(op.group, it.seq);
+      Rt().a2a_release(op.group, it.seq);
     } else {
       Count(s, it.lecIdx, it.lecTotal ? *it.lecTotal : 0, it.lecOut);
       Wrote(c, it.lecOut, s.expertsPerRank * 4);
@@ -467,13 +416,13 @@ void Drain(Op& op, Hctx* c, bool block, uint64_t limit = 0) {
 
 // Posts this rank's next all-to-all op; 0 if the runtime refused it. The runtime reuses the slot of
 // op seq - nslot, so this rank first runs its own items up to there.
-uint64_t Post(Op& op, Hctx* c, const A2aMsg& m) {
+uint64_t Post(Op& op, Hctx* c, const mori_sim_a2a& m) {
   int members = 0, me = 0;
   uint64_t posted = 0, seq = 0;
   uint32_t nslot = 0;
-  Rt().a2aInfo(op.group, &members, &me, &posted, &nslot);
+  Rt().a2a_info(op.group, &members, &me, &posted, &nslot);
   if (nslot && posted + 1 > nslot) Drain(op, c, true, posted + 1 - nslot);
-  return Rt().a2aPost(c, &m, &seq) == 0 ? seq : 0;
+  return Rt().a2a_post(c, &m, &seq) == 0 ? seq : 0;
 }
 
 void Push(Op& op, Hctx* c, Item it) {
@@ -508,7 +457,7 @@ int PostDispatch(Op& op, Hctx* c, index_t* tokIdx, int n, double rowBytes, Item 
   const OpSpec& s = op.spec;
   const int k = s.topk;
   const size_t bytes = static_cast<size_t>(std::max(n, 0)) * k * 4;
-  if (n < 0 || n > s.maxTok || (n && !c->ptrOk(tokIdx, bytes))) return PostEmpty(op, c, 'D');
+  if (n < 0 || n > s.maxTok || (n && !c->readable(tokIdx, bytes))) return PostEmpty(op, c, 'D');
   int32_t* p = op.payload.data();
   int32_t* ids = p + 1 + s.world;
   const uint64_t call = op.calls++;
@@ -554,13 +503,14 @@ void MaybeDumpStats();
 template <class Args>
 Op* Begin(Hctx* c, Args* a, uint64_t (*key)(Hctx*, const Args&)) {
   MaybeDumpStats();
-  if (!c || c->version != 1 || c->size < sizeof(Hctx) || !c->kargs || c->kn < sizeof(Args))
+  if (!c || c->version != MORI_SIM_RUNTIME_VERSION || c->size < sizeof(Hctx) || !c->args ||
+      c->args_size < sizeof(Args))
     return nullptr;
-  std::memcpy(a, c->kargs, sizeof(Args));
+  std::memcpy(a, c->args, sizeof(Args));
   return Find(key(c, *a));
 }
 
-bool Ok(Hctx* c, const void* p, size_t n) { return c->ptrOk(p, n); }
+bool Ok(Hctx* c, const void* p, size_t n) { return c->readable(p, n); }
 int Tally(uint64_t* calls, Hctx* c, int r) {
   ++calls[r != 0 ? 2 : c->phase ? 1 : 0];
   return r;
@@ -603,7 +553,7 @@ int V1Dispatch(Hctx* c) {
   op->AddOutput(it.totalRecv, 4);
   op->AddOutput(it.destMap, mt * k * 4);
   const EpDispatchCombineConfig& cfg = a.config;
-  const double rowBytes = cfg.hiddenDim * ElemBytes(c->kname) +
+  const double rowBytes = cfg.hiddenDim * ElemBytes(c->kernel) +
                           static_cast<double>(cfg.scaleDim) * cfg.scaleTypeSize +
                           cfg.numExpertPerToken * 8.0 + 4;
   return Tally(op->disp, c, PostDispatch(*op, c, a.tokenIndices, a.curRankNumToken, rowBytes, it));
@@ -614,7 +564,7 @@ int V1Combine(Hctx* c) {
   Op* op = Begin(c, &a, V1Key);
   if (!op) return 1;
   std::lock_guard<std::mutex> g(op->mu);
-  const std::string n = c->kname ? c->kname : "";
+  const std::string n = c->kernel ? c->kernel : "";
   double eb = ElemBytes(n), extra = 0;
   if (n.find("fp4_blockwise") != std::string::npos) {
     eb = 0.5;
@@ -622,8 +572,6 @@ int V1Combine(Hctx* c) {
   } else if (n.find("fp8_blockwise") != std::string::npos) {
     eb = 1;
     extra = a.fp8BlockwiseCombineScaleDim * 4.0;
-  } else if (n.find("fp8cast") != std::string::npos) {
-    eb = 1;
   }
   Item it{};
   it.totalRecv = a.totalRecvTokenNum;
@@ -659,7 +607,7 @@ struct V2Args {
 };
 uint64_t Word(Hctx* c, size_t off) {
   uint64_t v = 0;
-  if (off + 8 <= c->kn) std::memcpy(&v, static_cast<const uint8_t*>(c->kargs) + off, 8);
+  if (off + 8 <= c->args_size) std::memcpy(&v, static_cast<const uint8_t*>(c->args) + off, 8);
   return v;
 }
 
@@ -667,7 +615,8 @@ uint64_t Word(Hctx* c, size_t off) {
 // inp_scales, rank, n)
 int V2Dispatch(Hctx* c) {
   V2Args a;
-  Op* op = Begin(c, &a, +[](Hctx* h, const V2Args&) { return h->kn >= 80 ? Word(h, 48) : 0; });
+  Op* op =
+      Begin(c, &a, +[](Hctx* h, const V2Args&) { return h->args_size >= 80 ? Word(h, 48) : 0; });
   if (!op) return 1;
   std::lock_guard<std::mutex> g(op->mu);
   const OpSpec& s = op->spec;
@@ -685,7 +634,7 @@ int V2Dispatch(Hctx* c) {
   op->AddOutput(it.totalRecv, 4);
   op->AddOutput(it.destMap, mt * k * 4);
   int32_t n = 0;
-  std::memcpy(&n, static_cast<const uint8_t*>(c->kargs) + 76, 4);
+  std::memcpy(&n, static_cast<const uint8_t*>(c->args) + 76, 4);
   return Tally(
       op->disp, c,
       PostDispatch(*op, c, reinterpret_cast<index_t*>(Word(c, 16)), n, s.dispRowBytes, it));
@@ -695,22 +644,26 @@ int V2Dispatch(Hctx* c) {
 // ep_combine_s: found by any of the op's keys among the pointer words
 int V2Combine(Hctx* c) {
   MaybeDumpStats();
-  if (!c || c->version != 1 || !c->kargs) return 1;
+  if (!c || c->version != MORI_SIM_RUNTIME_VERSION || !c->args) return 1;
   Op* op = nullptr;
-  for (size_t off = 8; off + 8 <= c->kn && off < 128 && !op; off += 8) op = Find(Word(c, off));
+  for (size_t off = 8; off + 8 <= c->args_size && off < 128 && !op; off += 8)
+    op = Find(Word(c, off));
   if (!op || op->spec.version != 2) return 1;
   std::lock_guard<std::mutex> g(op->mu);
   return Tally(op->comb, c, PostCombine(*op, c, op->spec.combRowBytes, Item{}));
 }
 
-// local_expert_count_kernel(out_idx, total_recv, count)
+struct V2CountArgs {
+  index_t *outIdx, *totalRecv;
+  int* count;
+};
 int V2LocalExpertCount(Hctx* c) {
-  V2Args a;
-  Op* op = Begin(c, &a, +[](Hctx* h, const V2Args&) { return h->kn >= 24 ? Word(h, 8) : 0; });
-  return op ? LocalExpertCount(c, op, reinterpret_cast<index_t*>(Word(c, 0)),
-                               reinterpret_cast<index_t*>(Word(c, 8)),
-                               reinterpret_cast<int*>(Word(c, 16)))
-            : 1;
+  V2CountArgs a;
+  Op* op = Begin(
+      c, &a, +[](Hctx*, const V2CountArgs& x) {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(x.totalRecv));
+      });
+  return op ? LocalExpertCount(c, op, a.outIdx, a.totalRecv, a.count) : 1;
 }
 
 void OnRead(void*, const void* p, size_t n, int block) {
@@ -761,11 +714,11 @@ void MaybeDumpStats() {
 
 bool IsEnabled() { return env::IsEnvVarEnabled("MORI_EP_SIM_ENABLE"); }
 
-bool Available() { return Rt().ok; }
+bool Available() { return FindRuntime() != nullptr; }
 
 void Register(const OpSpec& s) {
-  const Api& rt = Rt();
-  if (!rt.ok) throw std::runtime_error("MORI_EP_SIM_ENABLE=1 needs a simulated HIP runtime");
+  if (!Available()) throw std::runtime_error("MORI_EP_SIM_ENABLE=1 needs a simulated HIP runtime");
+  const mori_sim_runtime_t& rt = Rt();
   if (s.world < 1 || s.rank < 0 || s.rank >= s.world || s.topk < 1 || s.expertsPerRank < 1 ||
       s.maxTok < 1 || s.maxRecv < 1 || s.group.empty() || s.keys.empty())
     throw std::invalid_argument("EP sim: bad op spec");
@@ -791,10 +744,10 @@ void Register(const OpSpec& s) {
               {"ep_combine", kPrefix | kComm, V2Combine},
               {"local_expert_count_kernel", kPrefix, V2LocalExpertCount}};
     for (const auto& h : hs)
-      if (rt.registerHandler(h.name, h.flags, h.fn, nullptr) != 0)
+      if (rt.register_handler(h.name, h.flags, h.fn, nullptr) != 0)
         throw std::runtime_error(std::string("EP sim: the runtime refused a handler for ") +
                                  h.name);
-    rt.registerReadHook(OnRead, nullptr);
+    rt.register_read_hook(OnRead, nullptr);
     std::atexit(DumpStats);
   });
   auto op = std::make_unique<Op>();
@@ -810,19 +763,19 @@ void Register(const OpSpec& s) {
   const std::string key = "mori_ep_sim." + s.group;
   const char* node = std::getenv("MORI_NODE_ID");
   op->group =
-      rt.a2aOpen(key.c_str(), s.world, s.rank,
-                 node && *node ? std::atoi(node) : s.rank / std::max(1, s.gpuPerNode), ints * 4);
+      rt.a2a_open(key.c_str(), s.world, s.rank,
+                  node && *node ? std::atoi(node) : s.rank / std::max(1, s.gpuPerNode), ints * 4);
   if (!op->group) throw std::runtime_error("EP sim: the runtime refused all-to-all group " + key);
   op->AddOutput(&op->vals, sizeof(op->vals));
   std::lock_guard<std::mutex> g(gMu);
-  if (rt.valueRegister) {
+  if (rt.value_register) {
     const char* names[] = {"recv_rows", "experts_hit", "max_expert_rows"};
     const int32_t* vals[] = {&op->vals.recvRows, &op->vals.expertsHit, &op->vals.maxExpertRows};
     for (int i = 0; i < 3; ++i) {
-      rt.valueRegister(("mori.ep.op" + std::to_string(gOps.size()) + "." + names[i]).c_str(),
-                       vals[i], 1, 0);
+      rt.value_register(("mori.ep.op" + std::to_string(gOps.size()) + "." + names[i]).c_str(),
+                        vals[i], 1, 0);
       if (gOps.empty())
-        rt.valueRegister((std::string("mori.ep.") + names[i]).c_str(), vals[i], 1, 0);
+        rt.value_register((std::string("mori.ep.") + names[i]).c_str(), vals[i], 1, 0);
     }
   }
   if (const char* d = std::getenv("MORI_EP_SIM_LOG_DIR"); d && *d) {
@@ -858,13 +811,13 @@ std::string Stats() {
     }
   }
   o << "]";
-  const Api& rt = Rt();
-  if (rt.a2aStats && rt.a2aStatName) {  // the runtime's side, e.g. the ops' device time
-    std::vector<uint64_t> v(std::max(rt.a2aStats(nullptr, 0), 0));
-    rt.a2aStats(v.data(), static_cast<int>(v.size()));
+  const mori_sim_runtime_t& rt = Rt();
+  if (rt.a2a_stats && rt.a2a_stat_name) {  // the runtime's side, e.g. the ops' device time
+    std::vector<uint64_t> v(std::max(rt.a2a_stats(nullptr, 0), 0));
+    rt.a2a_stats(v.data(), static_cast<int>(v.size()));
     o << ",\"runtime_a2a\":{";
     for (size_t i = 0; i < v.size(); ++i)
-      o << (i ? "," : "") << "\"" << rt.a2aStatName(i) << "\":" << v[i];
+      o << (i ? "," : "") << "\"" << rt.a2a_stat_name(i) << "\":" << v[i];
     o << "}";
   }
   o << "}";

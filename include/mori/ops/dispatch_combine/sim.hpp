@@ -28,14 +28,14 @@
 namespace mori {
 namespace moe {
 // GPU-free EP (MORI_EP_SIM_ENABLE=1): the EP ops are built and launched as on a GPU, eagerly or in
-// CUDA graphs, on a simulated HIP runtime that executes no kernel (e.g. Sundial's virtual GPU,
-// libvgpu). For the dispatch / combine / local expert count kernels the runtime calls mori's host
-// handlers (sim.cpp), which draw each dispatch's routing from MORI_EP_SIM_ROUTING, exchange it
-// through the runtime's all-to-all (which times the op) and write the outputs the kernels write.
+// CUDA graphs, on a simulated HIP runtime that executes no kernel (sim_runtime.h). For the dispatch
+// / combine / local expert count kernels the runtime calls mori's host handlers (sim.cpp), which
+// draw each dispatch's routing from MORI_EP_SIM_ROUTING, exchange it through the runtime's
+// all-to-all (which times the op) and write the outputs the kernels write.
 namespace sim {
 
 bool IsEnabled();
-// A simulated runtime is loaded (it exports the symbols sim.cpp looks up).
+// A simulated runtime is loaded (sim_runtime.h).
 bool Available();
 
 // One op. Map entries: source = srcRank * srcStride + token; destination = destRank * destStride
