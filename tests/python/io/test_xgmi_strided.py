@@ -393,6 +393,24 @@ def test_zero_pitch_is_rejected(xgmi_engine, local_pitch, remote_pitch):
     assert not dst.any(), "the destination was written despite the error"
 
 
+@pytest.mark.parametrize("arg", range(9))
+def test_per_batch_lists_differ_in_length(xgmi_engine, arg):
+    """One argument covering one batch while the others cover two fails every status returned."""
+    _, dst, src_mem, dst_mem = _alloc(xgmi_engine, SRC_GPU, DST_GPU, 1 << 20, 1 << 20)
+    lo, ro, sz, nr, lp, rp = _columns([(0, 0, 4 * KiB, 4, 4 * KiB, 8 * KiB)])
+    args = [[dst_mem], [lo], [src_mem], [ro], [sz], [nr], [lp], [rp]]
+    args = [a * 2 for a in args]
+    args.append([xgmi_engine.allocate_transfer_uid() for _ in range(2)])
+    args[arg] = args[arg][:1]
+    statuses = xgmi_engine.batch_read_strided(*args)
+    assert statuses
+    for status in statuses:
+        assert status.Failed(), "lists of different lengths were accepted"
+        assert "differ in length" in status.Message(), status.Message()
+    torch.cuda.synchronize(dst.device)
+    assert not dst.any(), "the destination was written despite the error"
+
+
 def test_extent_at_the_end_is_accepted(xgmi_engine):
     """An entry whose last row ends exactly at the registered length is fine."""
     _check_blocks(xgmi_engine, [(0, 0, 4 * KiB, 128, 4 * KiB, 8 * KiB)])

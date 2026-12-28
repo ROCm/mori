@@ -902,15 +902,15 @@ void IOEngine::BatchReadStrided(const MemDescVec& localDest, const BatchSizeVec&
                                 TransferStatusPtrVec& status, TransferUniqueIdVec& ids) {
   MORI_IO_FUNCTION_TIMER;
   size_t batchSize = localDest.size();
-  assert(batchSize == remoteSrc.size());
-  assert(batchSize == localOffsets.size());
-  assert(batchSize == remoteOffsets.size());
-  assert(batchSize == sizes.size());
-  assert(batchSize == rows.size());
-  assert(batchSize == localPitches.size());
-  assert(batchSize == remotePitches.size());
-  assert(batchSize == status.size());
-  assert(batchSize == ids.size());
+  if (remoteSrc.size() != batchSize || localOffsets.size() != batchSize ||
+      remoteOffsets.size() != batchSize || sizes.size() != batchSize || rows.size() != batchSize ||
+      localPitches.size() != batchSize || remotePitches.size() != batchSize ||
+      status.size() != batchSize || ids.size() != batchSize) {
+    const char* msg = "Engine strided batch read: per-batch lists differ in length";
+    MORI_IO_ERROR("{}", msg);
+    for (TransferStatus* st : status) st->Update(StatusCode::ERR_INVALID_ARGS, msg);
+    return;
+  }
 
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (size_t i = 0; i < batchSize; i++) {
@@ -923,9 +923,6 @@ void IOEngine::BatchReadStrided(const MemDescVec& localDest, const BatchSizeVec&
                         "Engine strided batch read: per-entry lists differ in length");
       continue;
     }
-    // The last row of an entry ends at off + (rows - 1) * pitch + size. Checked here, against the
-    // registered lengths, so that every backend rejects a stray entry alike (RDMA checks its
-    // regions too, but XGMI does not).
     // HIP reads a pitch of 0 as "rows tightly packed", not as one row repeated, so XGMI would
     // copy other bytes than the row-by-row backends, and past the extent checked below.
     bool zeroPitch = false;
@@ -938,6 +935,9 @@ void IOEngine::BatchReadStrided(const MemDescVec& localDest, const BatchSizeVec&
                         "Engine strided batch read: zero pitch for an entry of more than one row");
       continue;
     }
+    // The last row of an entry ends at off + (rows - 1) * pitch + size. Checked here, against the
+    // registered lengths, so that every backend rejects a stray entry alike (RDMA checks its
+    // regions too, but XGMI does not).
     bool inRange = true;
     for (size_t k = 0; k < n && inRange; k++) {
       if (sizes[i][k] == 0 || rows[i][k] == 0) continue;

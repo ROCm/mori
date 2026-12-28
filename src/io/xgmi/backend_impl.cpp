@@ -463,6 +463,13 @@ void XgmiBackendSession::IssueBatch(const SizeVec& localOffsets, const SizeVec& 
             {rc.localOff + r * rc.localPitch, rc.remoteOff + r * rc.remotePitch, rc.sz});
   }
 
+  // Copies of a strided batch may be in flight when a later step fails. Wait for them before
+  // reporting the failure: the caller may then free or reuse the buffers.
+  const bool strided = !rects.empty();
+  auto drainStrided = [&]() {
+    if (strided) (void)hipStreamSynchronize(stream);
+  };
+
   if (segments.empty()) {
     if (!rectsIssued) {
       status->SetCode(StatusCode::SUCCESS);
@@ -471,6 +478,7 @@ void XgmiBackendSession::IssueBatch(const SizeVec& localOffsets, const SizeVec& 
     }
     err = hipEventRecord(event, stream);
     if (err != hipSuccess) {
+      drainStrided();
       status->Update(StatusCode::ERR_GPU_OP,
                      std::string("XGMI: hipEventRecord failed: ") + hipGetErrorString(err));
       eventPool->PutEvent(event, kernelDevice);
@@ -556,6 +564,7 @@ void XgmiBackendSession::IssueBatch(const SizeVec& localOffsets, const SizeVec& 
       err = hipModuleLaunchKernel(sgFunc, numBlocks, 1, 1, threadsPerBlock, 1, 1, 0, stream,
                                   kernelArgs, nullptr);
       if (err != hipSuccess) {
+        drainStrided();
         status->Update(
             StatusCode::ERR_GPU_OP,
             std::string("XGMI: scatter/gather kernel launch failed: ") + hipGetErrorString(err));
@@ -567,7 +576,7 @@ void XgmiBackendSession::IssueBatch(const SizeVec& localOffsets, const SizeVec& 
       err = hipEventRecord(event, stream);
       if (err != hipSuccess) {
         // The kernel was submitted. Drain its accesses before reporting failure.
-        if (buffer) (void)hipStreamSynchronize(stream);
+        if (buffer || strided) (void)hipStreamSynchronize(stream);
         status->Update(StatusCode::ERR_GPU_OP,
                        std::string("XGMI: hipEventRecord failed: ") + hipGetErrorString(err));
         if (!buffer) (void)hipFree(dMeta);
@@ -618,6 +627,7 @@ void XgmiBackendSession::IssueBatch(const SizeVec& localOffsets, const SizeVec& 
       err = hipMemcpyPeerAsync(dst, dstDevice, src, srcDevice, seg.sz, stream);
     }
     if (err != hipSuccess) {
+      drainStrided();
       status->Update(StatusCode::ERR_GPU_OP,
                      std::string("XGMI: memcpy failed: ") + hipGetErrorString(err));
       eventPool->PutEvent(event, eventDevice);
@@ -627,6 +637,7 @@ void XgmiBackendSession::IssueBatch(const SizeVec& localOffsets, const SizeVec& 
 
   err = hipEventRecord(event, stream);
   if (err != hipSuccess) {
+    drainStrided();
     status->Update(StatusCode::ERR_GPU_OP,
                    std::string("XGMI: hipEventRecord failed: ") + hipGetErrorString(err));
     eventPool->PutEvent(event, eventDevice);
