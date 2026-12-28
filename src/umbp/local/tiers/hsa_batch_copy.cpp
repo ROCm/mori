@@ -96,11 +96,13 @@ bool FabricSdmaByDefault() {
   const char* kernel_path = std::getenv("UMBP_FABRIC_KERNEL_PATH");
   const char* linear_b2b = std::getenv("HSA_SDMA_LINEAR_B2B");
   if (FabricSdmaByDefault(gfx1250, kernel_path, linear_b2b)) return true;
-  if (FabricSdmaByDefault(gfx1250, kernel_path, nullptr)) {
+  // Said once, for a start script that has set the mode since before there was a better one.
+  const bool said = std::getenv("MORI_IO_FABRIC_COPY_SDMA") != nullptr &&
+                    std::getenv("UMBP_L1_FABRIC_COPY_SDMA") != nullptr;
+  if (!said && FabricSdmaByDefault(gfx1250, kernel_path, nullptr)) {
     MORI_UMBP_INFO(
-        "[HsaBatchCopy] HSA_SDMA_LINEAR_B2B={}: copies over the fabric stay on the copy kernel "
-        "unless MORI_IO_FABRIC_COPY_SDMA and UMBP_L1_FABRIC_COPY_SDMA ask for the SDMA engines; "
-        "with 0, or unset, they go to the engines",
+        "[HsaBatchCopy] HSA_SDMA_LINEAR_B2B={}: copies over the fabric stay on the copy kernel; "
+        "with 0, or unset, they would go to the SDMA engines",
         linear_b2b);
   }
   return false;
