@@ -40,6 +40,7 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <iomanip>
 #include <limits>
 #include <list>
@@ -49,6 +50,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <set>
 #include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
@@ -1350,6 +1352,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       return grpc::Status::OK;
     }
     std::lock_guard<std::mutex> lifecycle_lock(external_identity_lifecycle_mu_);
+    if (gone_.count(request->client_id())) {
+      SetBool(response, false, "the client has exited");
+      return grpc::Status::OK;
+    }
     memory_importer_->Register(*this, *request, response);
     if (response->ok() && !EnsureExternalIdentity(*request)) {
       MORI_UMBP_WARN(
@@ -1914,14 +1920,14 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     // Shutting down: UnmapAll releases every client's memory.
     for (const auto& lifeline : lifelines_) close(lifeline.first);
     lifelines_.clear();
+    releases_.clear();  // waits for them
   }
 
   // True for a client's lifeline, which the accept loop then holds.
   bool HandleFdConnection(int client_fd) {
     uint32_t magic = 0;
-    if (recv(client_fd, &magic, sizeof(magic), MSG_PEEK) == sizeof(magic) &&
-        magic == kLifelineMagic)
-      return AcceptLifeline(client_fd);
+    if (recv(client_fd, &magic, sizeof(magic), MSG_PEEK) != sizeof(magic)) return false;
+    if (magic == kLifelineMagic) return AcceptLifeline(client_fd);
 
     FdRegistrationMessage msg;
     FdRegistrationGpu gpu;
@@ -1946,6 +1952,11 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       return false;
     }
     if (!SendStatus(client_fd, 0, nullptr, death_notice_ ? death_notice_->fd() : -1)) return false;
+    {
+      // One that had given up on its lifeline, and asks again.
+      std::lock_guard<std::mutex> lock(external_identity_lifecycle_mu_);
+      gone_.erase(client_id);
+    }
     lifelines_[client_fd] = std::move(client_id);
     return true;
   }
@@ -1955,13 +1966,31 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     const std::string client_id = std::move(lifelines_.at(fd));
     lifelines_.erase(fd);
     close(fd);
-    if (const size_t regions = ReleaseClient(client_id)) {
-      MORI_UMBP_INFO("[StandaloneServer] client_id={} exited with {} region(s) registered",
-                     client_id, regions);
+    {
+      std::lock_guard<std::mutex> lock(external_identity_lifecycle_mu_);
+      gone_.insert(client_id);
     }
+    // On a thread of its own: it waits for the data calls that the client left behind, and
+    // the next client is to connect meanwhile.
+    releases_.erase(std::remove_if(releases_.begin(), releases_.end(),
+                                   [](const auto& release) {
+                                     return release.wait_for(std::chrono::seconds(0)) ==
+                                            std::future_status::ready;
+                                   }),
+                    releases_.end());
+    releases_.push_back(std::async(std::launch::async, [this, client_id] {
+      if (const size_t regions = ReleaseClient(client_id)) {
+        MORI_UMBP_INFO("[StandaloneServer] client_id={} exited with {} region(s) registered",
+                       client_id, regions);
+      }
+    }));
   }
 
   bool RegisterFd(int fd, const FdRegistrationMessage& msg, const FdRegistrationGpu& gpu) {
+    if (gone_.count(msg.client_id)) {  // which this thread alone changes
+      close(fd);
+      return false;
+    }
     return memory_importer_->RegisterFd(*this, fd, msg, gpu);
   }
 
@@ -2285,8 +2314,11 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // Everything a client registered, its external-KV identity included.
   // Returns how many regions it held.
   size_t ReleaseClient(const std::string& client_id) {
-    std::lock_guard<std::mutex> lifecycle_lock(external_identity_lifecycle_mu_);
-    RemoveExternalIdentity(client_id);
+    {
+      std::lock_guard<std::mutex> lifecycle_lock(external_identity_lifecycle_mu_);
+      RemoveExternalIdentity(client_id);
+    }
+    // Others may register while this waits for the client's own data calls.
     return UnmapClient(client_id);
   }
 
@@ -2553,6 +2585,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   std::map<std::string, std::shared_ptr<ClientMemory>> memory_;
   std::map<IpcKey, IpcMapping> ipc_maps_;
   std::mutex external_identity_lifecycle_mu_;
+  // Clients whose lifeline ended. What one asked for before it died may be served only
+  // after its release, and would then stay registered. Under the mutex above.
+  std::set<std::string> gone_;
   std::mutex external_identity_mu_;
   std::map<std::string, std::shared_ptr<ExternalKvIdentityClient>> external_identities_;
 
@@ -2566,6 +2601,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   int active_fd_client_ = -1;
   std::map<int, std::string> lifelines_;       // fd -> client_id; the accept loop's alone
   std::unique_ptr<DeathNotice> death_notice_;  // until the process ends, in order or not
+  std::vector<std::future<void>> releases_;    // of clients that exited; the accept loop's
   std::thread fd_thread_;
 };
 
