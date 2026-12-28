@@ -1815,6 +1815,12 @@ PoolManager::WriterRound PoolManager::WriteFresh() {
     return s.content != nullptr && (s.state == SlotState::kHeld || s.state == SlotState::kCached) &&
            OfferableLocked(s.content->second);
   };
+  // Not before the L1 master knows that the block is held here: a drop of what
+  // is written before would be told to nobody.
+  const auto known = [&](const Pool& pool, uint32_t slot) {
+    return !SessionLocked() || !MasterNamesLocked(pool.content_group) ||
+           HeardLocked(pool.slots[slot].content->second);
+  };
   for (Pool* pool : PoolsAfter(pools_, fresh_last_serial_)) {
     if (!pool->bound || !BackedLocked(pool)) {
       pool->fresh.clear();
@@ -1832,7 +1838,7 @@ PoolManager::WriterRound PoolManager::WriteFresh() {
       const uint32_t slot = pool->fresh.front();
       pool->fresh.pop_front();
       if (!worth_writing(*pool, slot)) continue;
-      if (Readable(*pool, pool->slots[slot])) {
+      if (Readable(*pool, pool->slots[slot]) && known(*pool, slot)) {
         pool->ready.push_back(slot);
         unsettled_run = 0;
       } else {
@@ -2744,7 +2750,7 @@ void PoolManager::ApplyMasterReply(const MasterEvents& sent, const MasterReply& 
             ClearStoredLocked(&entry.second);
             if (!again) continue;
             for (const Holder& holder : entry.second) {
-              if (BackedLocked(holder.pool)) holder.pool->ready.push_back(holder.slot);
+              if (BackedLocked(holder.pool)) holder.pool->fresh.push_back(holder.slot);
             }
           }
         }

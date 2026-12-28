@@ -96,6 +96,7 @@ struct ServerOptions {
   double ahead = 1.0;
   bool write_at_eviction = true;
   bool write_at_publish = false;
+  bool adaptive = false;  // write-through until the store asks for room
   bool remove_on_load = false;
   uint32_t remove_delay_ms = 0;
   uint32_t ahead_writers = 1;
@@ -134,6 +135,7 @@ class L1MasterTest : public ::testing::Test {
     BackingStoreOptions store_options;
     store_options.ahead = options.ahead;
     store_options.write_at_publish = options.write_at_publish;
+    store_options.adaptive = options.adaptive;
     store_options.write_at_eviction = options.write_at_eviction;
     store_options.remove_on_load = options.remove_on_load;
     store_options.remove_delay_ms = options.remove_delay_ms;
@@ -1763,6 +1765,33 @@ TEST_F(L1MasterTest, AWriteThroughServerOffersAgainWhatItForgotWasStored) {
   EXPECT_EQ(Stats(p).lost_slots, 0u);
 }
 
+// A store on another node may drop a block as soon as it has it, and the master
+// can tell this server only if it knows that the block is held here.
+TEST_F(L1MasterTest, WriteThroughWaitsUntilTheMasterKnowsTheBlockIsHeld) {
+  ServerOptions through;
+  through.write_at_publish = true;
+  Server& p = Bring("p", through);
+  const auto stays_unwritten = [&](const std::string& key) {  // with no call to the master
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    return !store->Has(key);
+  };
+  Publish(p, {"a"});
+  EXPECT_TRUE(stays_unwritten("a"));
+  PumpAll();
+  EXPECT_TRUE(Eventually([&] { return store->Has("a"); }));
+  // Nor one that lands after a new session was told what the pools hold, when
+  // all of that is offered again.
+  p.pools->MasterLost();
+  const auto slots = p.pools->Allocate("p", 1).slots;
+  ASSERT_EQ(slots.size(), 1u);
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kPublish, slots[0], "b"}}, /*stamp=*/1).ok);
+  PumpAll();
+  ASSERT_TRUE(p.pools->Commit("p", 1).ok);
+  EXPECT_TRUE(stays_unwritten("b"));
+  PumpAll();
+  EXPECT_TRUE(Eventually([&] { return store->Has("b"); }));
+}
+
 TEST_F(L1MasterTest, ADropBeforeTheMasterKnewWhatThePoolsHoldIsNotMissed) {
   ServerOptions late;
   late.session = false;
@@ -2000,6 +2029,9 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
     options.ahead = aheads[pick(4)];
     options.remove_on_load = pick(2) == 0;
     options.remove_delay_ms = 1 + pick(3);
+    const uint32_t mode = pick(4);
+    options.write_at_publish = mode == 0;
+    options.adaptive = mode == 1;
     Server& server = Bring(names[i], options);
     if (options.remove_on_load) removes.insert(&server);
   }
@@ -2092,6 +2124,19 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
     PumpAll();
     said(nullptr);
   };
+  // A block is in the store and a drop of it still unheard of only here, where
+  // an eviction's write is taken whatever the index says. In truth it would
+  // have been answered "already there", so what follows is a copy written after
+  // everybody had heard.
+  const auto hear_of_earlier = [&](const std::string& key) {
+    const auto of_key = [&](const Drop& drop) { return drop.key == key; };
+    if (std::none_of(unheard.begin(), unheard.end(), of_key)) return;
+    for (const Drop& drop : unheard) {
+      if (of_key(drop)) hear(drop);
+    }
+    unheard.erase(std::remove_if(unheard.begin(), unheard.end(), of_key), unheard.end());
+    pump_all();
+  };
   const auto check = [&](const char* when, int step) {
     for (const std::string& key : alive) {
       if (Where(key) != "nowhere") continue;
@@ -2104,6 +2149,9 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
   };
   const int steps = 500;
   for (int step = 0; step < steps; ++step) {
+    for (const std::string& key : keys) {
+      if (store->Has(key)) hear_of_earlier(key);
+    }
     // What a server's load and remove freed, its node reports later.
     for (const std::string& key : store->TakeRemoved()) dropped(key, nullptr, pick(6));
     for (size_t i = 0; i < unheard.size();) {
