@@ -245,8 +245,13 @@ class RdmaDeviceContext {
   // (falling back to ibv_reg_mr). This is the vendor-agnostic payload MR path; the same switch
   // also enables dmabuf Ionic CQ/SQ/RQ rings, while mlx5 control rings use the separate
   // MORI_MLX5_DMABUF knob.
+  // Aborts on failure.
   virtual RdmaMemoryRegion RegisterRdmaMemoryRegionAuto(void* ptr, size_t size,
                                                         int accessFlag = MR_DEFAULT_ACCESS_FLAG);
+  // The same registration for a caller that can fail one transfer instead of the process:
+  // nullopt, with the reason in the log, when the memory cannot be registered.
+  virtual std::optional<RdmaMemoryRegion> TryRegisterRdmaMemoryRegionAuto(
+      void* ptr, size_t size, int accessFlag = MR_DEFAULT_ACCESS_FLAG);
   virtual void DeregisterRdmaMemoryRegion(void* ptr);
 
   // TODO: query gid entry by ibv_query_gid_table
