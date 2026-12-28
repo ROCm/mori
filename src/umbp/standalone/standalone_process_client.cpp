@@ -70,7 +70,7 @@ void EncodeKvBlock(const KvBlockMetadata& block, ::umbp::StandaloneKvBlock* requ
   }
 }
 
-void SetLookupDeadline(grpc::ClientContext* context, int timeout_ms) {
+void SetDeadline(grpc::ClientContext* context, int timeout_ms) {
   if (timeout_ms > 0)
     context->set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(timeout_ms));
 }
@@ -233,8 +233,18 @@ class StandaloneProcessClient::RealMemoryExporter final : public MemoryExporter 
   }
 
   bool StillThere(const RegisteredRegion& region) override {
-    if (region.kind == RegionKind::kGpuIpc)
-      return DetectPointerLocation(reinterpret_cast<void*>(region.base)).IsDevice();
+    if (region.kind == RegionKind::kGpuIpc) {
+      // All of it, and still device memory: its address can be another allocation's by now.
+      const auto ptr = reinterpret_cast<void*>(region.base);
+      if (!DetectPointerLocation(ptr).IsDevice()) return false;
+      mori::application::HipGemBuffer now;
+      if (!mori::application::HipGemLookup(ptr, &now, /*wantFd=*/false) &&
+          hipMemGetAddressRange(&now.base, &now.size, ptr) != hipSuccess) {
+        (void)hipGetLastError();
+        return false;
+      }
+      return region.base + region.size <= reinterpret_cast<uintptr_t>(now.base) + now.size;
+    }
     if (!HostMemAllocator::AcquireShmAllocation(region.base, region.size)) return false;
     HostMemAllocator::ReleaseShmAllocation(region.base);
     return true;
@@ -272,9 +282,9 @@ class StandaloneProcessClient::VirtualMemoryExporter final : public MemoryExport
     req.set_worker_node_id(client.standalone_config_.worker_node_id);
     req.set_worker_node_address(client.standalone_config_.worker_node_address);
     for (const auto& tag : client.standalone_config_.tags) req.add_tags(tag);
-    grpc::ClientContext ctx;
+    ServerCall call(client, /*ends_at_close=*/true);
     ::umbp::BoolResponse resp;
-    if (!client.stub_->RegisterMemory(&ctx, req, &resp).ok() || !resp.ok()) return false;
+    if (!client.stub_->RegisterMemory(&call.context, req, &resp).ok() || !resp.ok()) return false;
     std::lock_guard<std::mutex> lock(client.registration_mu_);
     const auto at = std::find_if(client.regions_.begin(), client.regions_.end(),
                                  [&](const auto& region) { return region.base == ptr; });
@@ -305,8 +315,6 @@ StandaloneProcessClient::StandaloneProcessClient(const UMBPConfig& config) : con
   address_ = standalone_config_.address;
   fd_socket_path_ = DeriveFdSocketPath(address_);
   grpc::ChannelArguments channel_args = GrpcChannelArgs();
-  // The server can restart under this client; keep gRPC's reconnect backoff short.
-  channel_args.SetInt(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS, 1000);
   // An idle engine keeps its connection: WatchServer takes the end of it for the
   // end of the server.
   channel_args.SetInt(GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS, std::numeric_limits<int>::max());
@@ -318,6 +326,8 @@ StandaloneProcessClient::StandaloneProcessClient(const UMBPConfig& config) : con
     throw std::runtime_error("StandaloneProcessClient: server is not ready at " + address_);
   }
   if (config_.sim.enabled) sim_trace_ = std::make_unique<SimTrace>(config_.sim.trace_path);
+  SetPatience(standalone_config_.startup_timeout_ms);
+  EnsureLifeline();
   watcher_ = std::thread(&StandaloneProcessClient::WatchServer, this);
 
   MORI_UMBP_INFO("[StandaloneProcessClient] connected address={} fd_socket={}", address_,
@@ -344,15 +354,15 @@ void StandaloneProcessClient::EnsureLifeline() {
   if (lifeline_fd_ >= 0) {
     pollfd lifeline{lifeline_fd_, POLLRDHUP, 0};
     // Still open unless the server that took it is gone.
-    if (poll(&lifeline, 1, 0) == 0) return;
+    if (poll(&lifeline, 1, 0) <= 0) return;
     close(lifeline_fd_);
   }
   std::string error;
   int death_notice = -1;
-  lifeline_fd_ = OpenLifeline(fd_socket_path_, ClientId(), standalone_config_.startup_timeout_ms,
-                              &death_notice, &error);
+  lifeline_fd_ =
+      OpenLifeline(fd_socket_path_, ClientId(), /*timeout_ms=*/0, &death_notice, &error, give_up_);
   {
-    std::lock_guard<std::mutex> lock(registration_mu_);
+    std::lock_guard<std::mutex> lock(calls_mu_);
     death_notice_ = death_notice >= 0 ? DeathNotice::Open(death_notice) : nullptr;
   }
   if (lifeline_fd_ < 0) {
@@ -378,9 +388,12 @@ bool StandaloneProcessClient::Ping() {
 
 bool StandaloneProcessClient::WaitReady(int timeout_ms) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  constexpr auto kPause = std::chrono::milliseconds(100);
   while (std::chrono::steady_clock::now() < deadline) {
+    // Unless something waits for the connection, gRPC takes seconds to make it.
+    if (!channel_->WaitForConnected(std::chrono::system_clock::now() + kPause)) continue;
     if (Ping()) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::this_thread::sleep_for(kPause);
   }
   return false;
 }
@@ -405,6 +418,9 @@ void StandaloneProcessClient::MaybeAutoStart() {
   }
   if (pid == 0) {
     setsid();
+    // The engine's files and sockets are not the server's to keep open, or to shut
+    // down when it crashes (HangUpOnCrash).
+    for (int fd = 3; fd < 65536; ++fd) close(fd);
     ExportServerEnv(config_, address_);
     execlp(bin.c_str(), "umbp_standalone_server", address_.c_str(), static_cast<char*>(nullptr));
     fprintf(stderr, "[UMBP ERROR] execlp('%s') failed: %s\n", bin.c_str(), std::strerror(errno));
@@ -484,11 +500,12 @@ grpc::Status StandaloneProcessClient::CallAttached(Method method, const Request&
   return status;
 }
 
-StandaloneProcessClient::ServerCall::ServerCall(const StandaloneProcessClient& client)
+StandaloneProcessClient::ServerCall::ServerCall(const StandaloneProcessClient& client,
+                                                bool ends_at_close)
     : client_(client) {
   std::lock_guard<std::mutex> lock(client_.calls_mu_);
-  client_.calls_.insert(&context);
-  if (client_.server_died_) context.TryCancel();
+  client_.calls_.emplace(&context, ends_at_close);
+  if (client_.server_died_ || (ends_at_close && client_.closing_)) context.TryCancel();
 }
 
 StandaloneProcessClient::ServerCall::~ServerCall() {
@@ -496,17 +513,22 @@ StandaloneProcessClient::ServerCall::~ServerCall() {
   client_.calls_.erase(&context);
 }
 
-bool StandaloneProcessClient::EndCallsOfADeadServer() {
-  {
-    std::lock_guard<std::mutex> lock(registration_mu_);
-    if (!death_notice_ || !death_notice_->Given()) return false;
-    death_notice_.reset();
-  }
-  attached_ = false;
+bool StandaloneProcessClient::ServerDied() {
   std::lock_guard<std::mutex> lock(calls_mu_);
-  server_died_ = true;
-  for (auto* context : calls_) context->TryCancel();
-  return true;
+  if (death_notice_ && death_notice_->Given()) {
+    death_notice_.reset();
+    server_died_ = true;
+    attached_ = false;
+    for (const auto& [context, ends_at_close] : calls_) context->TryCancel();
+  }
+  return server_died_;
+}
+
+void StandaloneProcessClient::SetPatience(std::optional<int> timeout_ms) {
+  using Clock = std::chrono::steady_clock;
+  const auto limit =
+      timeout_ms ? Clock::now() + std::chrono::milliseconds(*timeout_ms) : Clock::time_point::max();
+  give_up_ = [this, limit] { return closing_ || ServerDied() || Clock::now() >= limit; };
 }
 
 void StandaloneProcessClient::WatchServer() {
@@ -519,7 +541,7 @@ void StandaloneProcessClient::WatchServer() {
   // read. With 8 ranks that cost 5 % of the lookups.
   ConnectionWatch connection(static_cast<grpc::Channel&>(*channel_));
   while (!closing_) {
-    if (attached_ && !connection.Lost() && !EndCallsOfADeadServer()) {
+    if (attached_ && !connection.Lost() && !ServerDied()) {
       std::this_thread::sleep_for(kTick);
       continue;
     }
@@ -559,13 +581,15 @@ bool StandaloneProcessClient::Attach() {
     regions = regions_;
     kv_indexer = kv_indexer_request_;
   }
+  SetPatience(std::nullopt);
   try {
+    ServerDied();  // the last one, not the one that answers now
     if (!Ping()) return false;
     {
       std::lock_guard<std::mutex> lock(calls_mu_);
       server_died_ = false;
     }
-    if (!regions.empty()) EnsureLifeline();
+    EnsureLifeline();
     for (const auto& region : regions) {
       if (closing_) return false;
       if (ForgetIfFreed(region)) continue;
@@ -672,7 +696,7 @@ bool StandaloneProcessClient::Exists(const std::string& key) const {
   std::shared_lock lk(op_mutex_);
   if (closed_) return false;
   ServerCall rpc(*this);
-  SetLookupDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
+  SetDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
   ::umbp::KeyRequest req;
   req.set_key(key);
   ::umbp::BoolResponse resp;
@@ -989,7 +1013,7 @@ std::vector<bool> StandaloneProcessClient::BatchExists(const std::vector<std::st
   std::shared_lock lk(op_mutex_);
   if (closed_) return std::vector<bool>(keys.size(), false);
   ServerCall rpc(*this);
-  SetLookupDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
+  SetDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
   ::umbp::BatchKeysRequest req;
   for (const auto& key : keys) req.add_keys(key);
   ::umbp::BatchBoolResponse resp;
@@ -1007,7 +1031,7 @@ size_t StandaloneProcessClient::BatchExistsConsecutive(const std::vector<std::st
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
   ServerCall rpc(*this);
-  SetLookupDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
+  SetDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
   ::umbp::BatchKeysRequest req;
   for (const auto& key : keys) req.add_keys(key);
   ::umbp::CountResponse resp;
@@ -1209,6 +1233,7 @@ bool StandaloneProcessClient::SetEvictionWatermarks(const std::string& tier, dou
 bool StandaloneProcessClient::Clear() {
   SimCall call(sim_trace_.get(), "clear", 0, 0);
   if (closing_) return call.Result(true);
+  if (!attached_) return call.Result(false);  // the lock is taken until it is
   std::unique_lock lk(op_mutex_);
   if (closed_) return call.Result(true);
   ServerCall rpc(*this);
@@ -1233,6 +1258,11 @@ bool StandaloneProcessClient::Flush() {
 void StandaloneProcessClient::Close() {
   SimCall call(sim_trace_.get(), "close", 0, 0, -1);
   closing_ = true;
+  {
+    std::lock_guard<std::mutex> lock(calls_mu_);
+    for (const auto& [context, ends_at_close] : calls_)
+      if (ends_at_close) context->TryCancel();
+  }
   {
     std::lock_guard<std::mutex> lock(watcher_mu_);
     if (watcher_.joinable()) watcher_.join();
@@ -1261,6 +1291,7 @@ bool StandaloneProcessClient::RegisterMemory(uintptr_t ptr, size_t size,
   if (closing_) return false;
   std::unique_lock lk(op_mutex_);
   if (closed_) return false;
+  SetPatience(standalone_config_.startup_timeout_ms);
   EnsureLifeline();
   return call.Result(memory_exporter_->Register(*this, ptr, size, loc, device));
 }
@@ -1325,9 +1356,9 @@ bool StandaloneProcessClient::RegisterDeviceMemory(uintptr_t ptr, size_t size, i
   req.set_ipc_offset(ipc_offset);
   req.set_alloc_base(allocation_address);
 
-  grpc::ClientContext ctx;
+  ServerCall call(*this, /*ends_at_close=*/true);
   ::umbp::BoolResponse resp;
-  const grpc::Status rpc_status = stub_->RegisterMemory(&ctx, req, &resp);
+  const grpc::Status rpc_status = stub_->RegisterMemory(&call.context, req, &resp);
   if (!rpc_status.ok() || !resp.ok()) {
     MORI_UMBP_ERROR("[StandaloneProcessClient] GPU RegisterMemory failed: {}",
                     rpc_status.ok() ? resp.error() : rpc_status.error_message());
@@ -1368,7 +1399,7 @@ bool StandaloneProcessClient::RegisterGemDeviceMemory(uintptr_t ptr, size_t size
   gpu.alloc_base = alloc_base;
   std::string error;
   const int status = SendFdRegistration(fd_socket_path_, dmabuf_fd, client_id, ptr, alloc_size,
-                                        standalone_config_.startup_timeout_ms, &error, &gpu);
+                                        /*timeout_ms=*/0, &error, &gpu, give_up_);
   close(dmabuf_fd);  // SCM_RIGHTS gave the server its own descriptor
   if (status != 0) {
     MORI_UMBP_ERROR("[StandaloneProcessClient] dma-buf handoff for ptr=0x{:x} failed: {}", ptr,
@@ -1388,9 +1419,9 @@ bool StandaloneProcessClient::RegisterGemDeviceMemory(uintptr_t ptr, size_t size
   req.set_ipc_offset(offset);
   req.set_alloc_base(alloc_base);
 
-  grpc::ClientContext ctx;
+  ServerCall call(*this, /*ends_at_close=*/true);
   ::umbp::BoolResponse resp;
-  const grpc::Status rpc_status = stub_->RegisterMemory(&ctx, req, &resp);
+  const grpc::Status rpc_status = stub_->RegisterMemory(&call.context, req, &resp);
   if (!rpc_status.ok() || !resp.ok()) {
     MORI_UMBP_ERROR("[StandaloneProcessClient] GPU dma-buf RegisterMemory failed: {}",
                     rpc_status.ok() ? resp.error() : rpc_status.error_message());
@@ -1424,12 +1455,11 @@ bool StandaloneProcessClient::RegisterHostShmMemory(uintptr_t ptr, size_t size) 
     std::string error;
     int status = SendFdRegistration(
         fd_socket_path_, allocation->fd, client_id, reinterpret_cast<uintptr_t>(allocation->base),
-        allocation->mapped_size, standalone_config_.startup_timeout_ms, &error);
+        allocation->mapped_size, /*timeout_ms=*/0, &error, /*gpu=*/nullptr, give_up_);
     if (status != 0) {
       throw std::runtime_error("fd handoff failed: " + error);
     }
 
-    grpc::ClientContext ctx;
     ::umbp::RegisterMemoryRequest req;
     req.set_client_id(client_id);
     req.set_worker_base(reinterpret_cast<uintptr_t>(allocation->base));
@@ -1437,8 +1467,9 @@ bool StandaloneProcessClient::RegisterHostShmMemory(uintptr_t ptr, size_t size) 
     req.set_worker_node_id(standalone_config_.worker_node_id);
     req.set_worker_node_address(standalone_config_.worker_node_address);
     for (const auto& tag : standalone_config_.tags) req.add_tags(tag);
+    ServerCall call(*this, /*ends_at_close=*/true);
     ::umbp::BoolResponse resp;
-    grpc::Status rpc_status = stub_->RegisterMemory(&ctx, req, &resp);
+    const grpc::Status rpc_status = stub_->RegisterMemory(&call.context, req, &resp);
     if (!rpc_status.ok() || !resp.ok()) {
       throw std::runtime_error("standalone RegisterMemory RPC failed: " +
                                (rpc_status.ok() ? resp.error() : rpc_status.error_message()));
@@ -1478,15 +1509,20 @@ void StandaloneProcessClient::DeregisterMemoryLocked() {
 
   // One RPC tears down all of this client's regions server-side (UnmapClient),
   // so a single DeregisterMemory call covers every region.
-  grpc::ClientContext ctx;
+  ServerCall call(*this);
+  // In Close() nobody looks for the server's death any more. What it has not released
+  // by then goes with the lifeline.
+  if (closing_) SetDeadline(&call.context, standalone_config_.startup_timeout_ms);
   ::umbp::DeregisterMemoryRequest req;
   req.set_client_id(client_id);
   ::umbp::Empty resp;
   if (!stub_) throw std::runtime_error("standalone DeregisterMemory RPC has no active stub");
-  const grpc::Status status = stub_->DeregisterMemory(&ctx, req, &resp);
+  const grpc::Status status = stub_->DeregisterMemory(&call.context, req, &resp);
   // A server that is gone holds nothing, and its successor is not to be given
   // these regions.
-  if (!status.ok() && status.error_code() != grpc::StatusCode::UNAVAILABLE) {
+  if (!status.ok() && status.error_code() != grpc::StatusCode::UNAVAILABLE &&
+      status.error_code() != grpc::StatusCode::CANCELLED &&
+      status.error_code() != grpc::StatusCode::DEADLINE_EXCEEDED) {
     throw std::runtime_error("standalone DeregisterMemory RPC failed: " + status.error_message());
   }
 
@@ -1555,7 +1591,7 @@ std::vector<IUMBPClient::ExternalKvMatch> StandaloneProcessClient::MatchExternal
   std::shared_lock lk(op_mutex_);
   if (closed_) return {};
   ServerCall rpc(*this);
-  SetLookupDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
+  SetDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
   ::umbp::StandaloneMatchExternalKvRequest req;
   for (const auto& hash : hashes) req.add_hashes(hash);
   req.set_count_as_hit(count_as_hit);
@@ -1588,7 +1624,7 @@ std::vector<IUMBPClient::ExternalKvHitCountEntry> StandaloneProcessClient::GetEx
   std::shared_lock lk(op_mutex_);
   if (closed_) return {};
   ServerCall rpc(*this);
-  SetLookupDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
+  SetDeadline(&rpc.context, standalone_config_.lookup_timeout_ms);
   ::umbp::StandaloneExternalKvHitCountsRequest req;
   for (const auto& hash : hashes) req.add_hashes(hash);
   req.set_client_id(ClientId());

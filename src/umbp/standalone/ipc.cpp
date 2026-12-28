@@ -22,6 +22,7 @@
 #include "umbp/standalone/ipc.h"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -135,6 +136,18 @@ int ConnectUds(const std::string& socket_path, int timeout_ms, std::string* erro
   return sock;
 }
 
+// Waits for the server to answer, for as long as `give_up` allows; without one, the
+// socket's own timeout decides.
+bool AwaitAnswer(int sock, const GiveUp& give_up, std::string* error) {
+  pollfd answer{sock, POLLIN, 0};
+  while (give_up && poll(&answer, 1, 200) <= 0) {  // a signal ends a poll, not the wait
+    if (!give_up()) continue;
+    SetError(error, "gave up waiting for the server");
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 std::string UnixPathFromGrpcAddress(const std::string& address) {
@@ -191,7 +204,7 @@ static_assert(sizeof(FdRegistrationGpuWire) ==
 
 int SendFdRegistration(const std::string& socket_path, int fd, const std::string& client_id,
                        uintptr_t worker_base, size_t size, int timeout_ms, std::string* error,
-                       const FdRegistrationGpu* gpu) {
+                       const FdRegistrationGpu* gpu, const GiveUp& give_up) {
   if (client_id.empty() || client_id.size() >= kClientIdBytes) {
     SetError(error, "client_id is empty or too long");
     return -1;
@@ -230,7 +243,7 @@ int SendFdRegistration(const std::string& socket_path, int fd, const std::string
   std::memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
 
   while (true) {
-    ssize_t sent = sendmsg(sock, &hdr, 0);
+    ssize_t sent = sendmsg(sock, &hdr, MSG_NOSIGNAL);
     if (sent < 0 && errno == EINTR) continue;
     if (sent != static_cast<ssize_t>(wire_size)) {
       SetError(error, sent < 0 ? ErrnoMessage("sendmsg") : "short sendmsg");
@@ -241,10 +254,7 @@ int SendFdRegistration(const std::string& socket_path, int fd, const std::string
   }
 
   int32_t status = -1;
-  if (!RecvStatus(sock, &status, error)) {
-    close(sock);
-    return -1;
-  }
+  if (!AwaitAnswer(sock, give_up, error) || !RecvStatus(sock, &status, error)) status = -1;
   close(sock);
   return status;
 }
@@ -367,7 +377,7 @@ bool DeathNotice::Given() {
 }
 
 int OpenLifeline(const std::string& socket_path, const std::string& client_id, int timeout_ms,
-                 int* death_notice, std::string* error) {
+                 int* death_notice, std::string* error, const GiveUp& give_up) {
   if (client_id.empty() || client_id.size() >= kClientIdBytes) {
     SetError(error, "client_id is empty or too long");
     return -1;
@@ -378,8 +388,9 @@ int OpenLifeline(const std::string& socket_path, const std::string& client_id, i
   msg.magic = kLifelineMagic;
   std::strncpy(msg.client_id, client_id.c_str(), sizeof(msg.client_id) - 1);
   int32_t status = -1;
-  const bool answered =
-      SendAll(sock, &msg, sizeof(msg), error) && RecvStatus(sock, &status, error, death_notice);
+  const bool answered = SendAll(sock, &msg, sizeof(msg), error) &&
+                        AwaitAnswer(sock, give_up, error) &&
+                        RecvStatus(sock, &status, error, death_notice);
   if (!answered || status != 0) {
     if (answered) SetError(error, "server refused the lifeline");
     close(sock);

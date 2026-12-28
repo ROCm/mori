@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <memory>
 #include <string>
@@ -59,10 +60,15 @@ std::string DefaultStandaloneAddress();
 
 bool EnsureParentDirectory(const std::string& path, std::string* error = nullptr);
 
+// The server answers a client's message once it is done with those before it. A client
+// that knows better than a timeout when to stop waiting sets none (0), and is asked a few
+// times a second.
+using GiveUp = std::function<bool()>;
+
 // With gpu, sends a version-2 (GPU dma-buf) registration.
 int SendFdRegistration(const std::string& socket_path, int fd, const std::string& client_id,
                        uintptr_t worker_base, size_t size, int timeout_ms, std::string* error,
-                       const FdRegistrationGpu* gpu = nullptr);
+                       const FdRegistrationGpu* gpu = nullptr, const GiveUp& give_up = {});
 // Accepts both versions; a version-2 message needs gpu, which receives its extension.
 int RecvFdRegistration(int socket_fd, FdRegistrationMessage* message, std::string* error,
                        FdRegistrationGpu* gpu = nullptr);
@@ -105,7 +111,7 @@ class DeathNotice {
 // The connected socket, to keep open; -1 if the server refused it. `death_notice`
 // gets the fd of the server's, or -1 if it has none.
 int OpenLifeline(const std::string& socket_path, const std::string& client_id, int timeout_ms,
-                 int* death_notice, std::string* error);
+                 int* death_notice, std::string* error, const GiveUp& give_up = {});
 bool RecvLifeline(int socket_fd, std::string* client_id, std::string* error);
 
 // With `fd`, passes that along.

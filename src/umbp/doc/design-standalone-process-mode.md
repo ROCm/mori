@@ -24,7 +24,9 @@ seconds, and an engine's scheduler thread must not spend them in a cache
 call, so nothing waits: until a worker is registered, puts are refused and
 reads and lookups miss. Lookups miss even where the server could answer them,
 because an engine loads what it is told exists, and a failed load can cost it
-the request. The [restart tests](../../../tests/cpp/umbp/distributed/test_sim.cpp)
+the request. vLLM looks up in its scheduler's process, whose client has no memory
+to register and is ready before the workers are: for that moment it depends on
+`kv_load_failure_policy`. The [restart tests](../../../tests/cpp/umbp/distributed/test_sim.cpp)
 (`SimRestartTest`) cover the steps in between.
 
 A server that is killed keeps its connections for a while: the kernel frees its
@@ -85,10 +87,10 @@ surviving server alone cannot establish that the worker is alive; its
 
 ## Worker exit
 
-Before it registers memory a worker opens a lifeline, a connection to the
-descriptor socket that it holds for as long as it lives. The kernel closes it
-however the worker exits, and the server then releases what the worker had
-registered, as if it had deregistered. Otherwise the server's mapping would
+A worker opens a lifeline when it starts, a connection to the descriptor
+socket that it holds for as long as it lives. The kernel closes it however the
+worker exits, and the server then releases what the worker had registered, as
+if it had deregistered, and registers nothing more for it. Otherwise the server's mapping would
 keep a dead worker's GPU memory allocated, so that an engine restarted on
 that GPU finds it taken, and the worker's external KV identity would go on
 heartbeating for blocks that are gone. A worker that forks shares its
