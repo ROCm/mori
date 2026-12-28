@@ -37,6 +37,7 @@
 #include "mori/io/backend.hpp"
 #include "mori/io/common.hpp"
 #include "mori/io/engine.hpp"
+#include "src/io/fabric/pd_capture.hpp"
 #include "src/io/fabric/vpod_topology.hpp"
 #include "src/io/xgmi/hip_resource_pool.hpp"
 
@@ -80,6 +81,11 @@ class FabricBackendSession : public BackendSession {
   bool Alive() const override;
 
  private:
+  friend class FabricBackend;
+  fabric::pd::Route pdRoute_;
+  void Issue(const SizeVec& localOffsets, const SizeVec& remoteOffsets, const SizeVec& sizes,
+             TransferStatus* status, TransferUniqueId id, bool isRead, fabric::pd::Observation obs);
+
   void* localAddr{nullptr};
   std::shared_ptr<void> remoteAddr;  // Keeps the imported allocation mapped for this session.
   int localDevice{-1};
