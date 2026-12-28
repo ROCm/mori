@@ -645,7 +645,8 @@ bool PeerServiceServer::Start(uint16_t port) {
   ApplyGrpcLimits(&builder);
   // Disable gRPC port sharing so requests cannot reach another peer's backends on the same port.
   builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
-  // The master pings a connection that carries no calls (PeerWatch).
+  // The master pings a connection that carries no calls (PeerWatch), and other nodes go on
+  // pinging while a call takes its time (PeerChannelArgs).
   builder.AddChannelArgument(GRPC_ARG_HTTP2_MAX_PING_STRIKES, 0);
 
   // gRPC's default sync poller pool is small, and every peer RPC that stages

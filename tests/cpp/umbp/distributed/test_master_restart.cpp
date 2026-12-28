@@ -56,6 +56,7 @@ using Clock = std::chrono::steady_clock;
 const bool kShortTimeouts = [] {
   setenv("UMBP_MASTER_RPC_TIMEOUT_MS", "500", 1);
   setenv("UMBP_RPC_SHUTDOWN_TIMEOUT_MS", "500", 1);
+  setenv("UMBP_METRICS_REPORT_INTERVAL_MS", "50", 1);
   return true;
 }();
 
@@ -269,6 +270,7 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
                                 ::umbp::UnregisterClientResponse*) override {
     std::lock_guard<std::mutex> lock(mu);
     if (away) return Away();
+    ++unregistrations;
     known = false;
     keys.clear();
     return grpc::Status::OK;
@@ -284,8 +286,9 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
     }
     resp->set_status(::umbp::CLIENT_STATUS_ALIVE);
     if (req->is_full_sync()) {
-      ++full_syncs;
-      if (refuse_full_syncs) return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "too big");
+      if (req->bundles_size() > 0) ++full_syncs;
+      if (refuse_full_syncs && req->bundles_size() > 0)
+        return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "too big");
       keys.clear();
       applied = req->delta_seq_baseline();
     }
@@ -301,7 +304,7 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
       }
       applied = bundle.seq();
     }
-    resp->set_acked_seq(applied);
+    resp->set_acked_seq(applied + acks_ahead);
     if (req->bundles_size() > 0 && lost_answers > 0) {
       --lost_answers;
       return Away();
@@ -318,6 +321,14 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
                                ::umbp::MatchExternalKvResponse* resp) override {
     WhileStuck(ctx);
     resp->add_matches()->set_node_id("someone");
+    return grpc::Status::OK;
+  }
+  grpc::Status ReportMetrics(grpc::ServerContext*, const ::umbp::ReportMetricsRequest* req,
+                             ::umbp::ReportMetricsResponse*) override {
+    std::lock_guard<std::mutex> lock(mu);
+    if (away) return Away();
+    for (const auto& sample : req->metrics())
+      if (sample.name() == "test_counter") counted += sample.counter_delta();
     return grpc::Status::OK;
   }
   grpc::Status RevokeAllExternalKvBlocksForNode(
@@ -343,7 +354,10 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
   bool refuse_full_syncs = false;
   int lost_answers = 0;  // heartbeats applied, but answered with an error
   uint64_t applied = 0;
-  int full_syncs = 0;
+  uint64_t acks_ahead = 0;  // acknowledges that much more than it has
+  int full_syncs = 0;       // that carried keys
+  int unregistrations = 0;
+  double counted = 0;  // of "test_counter"
   size_t events = 0;
   std::set<std::string> keys;
   std::string address_;
@@ -454,6 +468,49 @@ TEST_F(HeartbeatRecoveryTest, FullSyncThatNeverGetsThroughGoesOutInPieces) {
   all.push_back("k-new");
   EXPECT_TRUE(WaitFor([&] { return master_.Has(all); }, 5s));
   EXPECT_EQ(master_.full_syncs, 1);
+  EXPECT_EQ(master_.unregistrations, 0) << "which would cost it its external KV as well";
+}
+
+// An answer to what the registration before this one had sent, for example.
+TEST_F(HeartbeatRecoveryTest, AckOfWhatWasNotSentYetLosesNoKey) {
+  master_.Set(&master_.acks_ahead, uint64_t{1000});
+  const auto keys = Keys("k", 100000);  // more than one heartbeat takes
+  Put(keys);
+  EXPECT_TRUE(WaitFor([&] { return master_.Has(keys); }, 10s));
+}
+
+TEST_F(HeartbeatRecoveryTest, CountersAddUpWhileTheMasterIsAway) {
+  const auto counted = [&](double expected) {
+    return WaitFor(
+        [&] {
+          std::lock_guard<std::mutex> lock(master_.mu);
+          return master_.counted == expected;
+        },
+        5s);
+  };
+  node_.client->AddCounter("test_counter", "", {}, 1);
+  EXPECT_TRUE(counted(1));
+  master_.Set(&master_.away, true);
+  std::vector<bool> found;
+  ASSERT_TRUE(WaitFor([&] { return !node_.client->BatchLookup({"k"}, &found).ok(); }, 5s));
+  for (int i = 0; i < 4; ++i) {
+    node_.client->AddCounter("test_counter", "", {}, 1);
+    std::this_thread::sleep_for(100ms);  // two reports would have been due
+  }
+  master_.Set(&master_.away, false);
+  EXPECT_TRUE(counted(5));
+}
+
+// It is the heartbeats that find out that a master answers again.
+TEST(ClientWithoutHeartbeatsTest, AsksAStuckMasterAgain) {
+  FakeMaster master;
+  Node node(master.address_, "node");
+  ASSERT_TRUE(node.client->RegisterSelf({}).ok());
+  std::vector<bool> found;
+  master.stuck = true;
+  EXPECT_FALSE(node.client->BatchLookup({"k"}, &found).ok());
+  master.stuck = false;
+  EXPECT_TRUE(node.client->BatchLookup({"k"}, &found).ok());
 }
 
 TEST_F(HeartbeatRecoveryTest, LongOutageLeavesNoMoreToReportThanWhatIsHeld) {

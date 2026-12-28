@@ -77,7 +77,6 @@ class PeerWatch {
       // An older node ends a connection with nothing but pings.  It is made again,
       // and gRPC doubles the time between them.
       args.SetInt(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
-      args.SetInt(GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA, 0);
       auto* peer = new Peer{
           node_id, peer_address,
           grpc::CreateCustomChannel(peer_address, grpc::InsecureChannelCredentials(), args)};

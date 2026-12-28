@@ -32,6 +32,7 @@
 #include "umbp.grpc.pb.h"
 #include "umbp/common/connection_watch.h"
 #include "umbp/common/grpc_limits.h"
+#include "umbp/distributed/master/master_client.h"
 #include "umbp/distributed/tier_proto.h"
 
 namespace mori::umbp::standalone {
@@ -174,9 +175,7 @@ void ExternalKvIdentityClient::HeartbeatLoop() {
 }
 
 bool ExternalKvIdentityClient::NoteAnswer(const grpc::Status& status) {
-  const bool silent = status.error_code() == grpc::StatusCode::UNAVAILABLE ||
-                      status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED;
-  if (answering_.exchange(!silent) && !status.ok() &&
+  if (answering_.exchange(!MasterClient::NoAnswer(status)) && !status.ok() &&
       status.error_code() != grpc::StatusCode::ALREADY_EXISTS) {
     MORI_UMBP_WARN("[ExternalKvIdentity] call to the master failed node_id={} error={}",
                    config_.node_id, status.error_message());

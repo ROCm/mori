@@ -50,14 +50,15 @@ keys nobody can read any more, and send them puts. So it holds a connection to
 each node's peer service, which breaks milliseconds after the process has ended.
 The node is expired if the connection then cannot be made again, or once another
 node registers with its address. A node the master cannot reach that way is left
-to its heartbeats. One expired by mistake hears of it with its next heartbeat and
-reports itself again.
+to its heartbeats. One expired by mistake, for example because it stood still for
+10 s, hears of it with its next heartbeat and reports itself again, but not the
+external KV registered for it.
 
 A killed process ends only when the kernel has freed its memory, about 20 s per
 TiB of 4 KiB pages, and keeps its connections until then. So the master pings
 the nodes over these connections, and a node pings the one it waits for. A ping
 that is not answered within 3 s breaks the connection: a read of a dying node's
-keys is a miss after 5 s at most, and after about 7 s nobody is sent there.
+keys is a miss after about 6 s, and after about 7 s nobody is sent there.
 
 A standalone server that restarts joins as a new node, `UMBP_NODE_ID` with a
 random suffix. It need not wait for its predecessor's record to go, and no
@@ -66,11 +67,13 @@ other node takes it for the one whose addresses and RDMA keys it remembers.
 ## A master that does not answer
 
 A node goes on as a cache of its own: puts are stored on it, and reads and
-lookups see what it holds. The master hears of the new keys when it is back.
+lookups see what it holds, unless `UMBP_LOCAL_FIRST=0` sends every read to the
+master first. The master hears of the new keys when it is back.
 One call waits for a master that is stuck or cut off
 (`UMBP_MASTER_RPC_TIMEOUT_MS`). The calls after it do not ask until a
 heartbeat gets through, since an engine's scheduler would otherwise wait that
-long for every request.
+long for every request. With `UMBP_EVICTION_MODE=master` nobody evicts from memory
+in the meantime, and a node whose memory is full refuses puts.
 
 ## Choosing a deployment
 

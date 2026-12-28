@@ -277,6 +277,8 @@ class MasterClient : public MetricSink {
   // reports all its keys: the master has no record of it, or it chose to start
   // over.
   bool reregister_ = false;
+  // The master knows this node, which chose to report everything from the start.
+  bool start_over_ = false;
   // The last heartbeat failed, so the next one asks before it sends (see
   // SendHeartbeatOnce).
   bool heartbeat_failed_ = false;
@@ -288,6 +290,7 @@ class MasterClient : public MetricSink {
   std::deque<EventBundle> outbox_;
   uint64_t next_bundle_seq_ = 1;
   uint64_t hb_last_acked_seq_ = 0;
+  uint64_t hb_last_sent_seq_ = 0;
   // Force the next tick to send a full-sync (reseed master's view).
   bool full_sync_pending_ = false;
 

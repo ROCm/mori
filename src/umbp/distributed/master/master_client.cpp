@@ -231,7 +231,7 @@ grpc::Status MasterClient::RegisterSelf(
   }
   {
     std::lock_guard lock(hb_state_mutex_);
-    hb_last_acked_seq_ = 0;
+    hb_last_acked_seq_ = hb_last_sent_seq_ = 0;
     next_bundle_seq_ = 1;
     outbox_.clear();
     full_sync_pending_ = supports_logical_tiers_ && peer_pool_ != nullptr;
@@ -290,9 +290,19 @@ grpc::Status MasterClient::ReregisterLocked() {
                                                   : peer_pool_->LogicalTierCapacities();
 
   grpc::Status status = RegisterLocked(caps, logical_caps);
-  if (status.error_code() == grpc::StatusCode::ALREADY_EXISTS) {
-    // Either an earlier attempt got through and its answer, which says what this
-    // master supports, was lost, or this node chose to start over.
+  if (status.error_code() == grpc::StatusCode::ALREADY_EXISTS && start_over_) {
+    // Only its keys are to go: an empty full sync has none.
+    ::umbp::HeartbeatRequest req;
+    FillHeartbeatLocked(/*is_full_sync=*/true, &req);
+    ::umbp::HeartbeatResponse resp;
+    grpc::ClientContext ctx;
+    SetHeartbeatDeadline(&ctx);
+    status = GetStub(stub_.get())->Heartbeat(&ctx, req, &resp);
+    if (status.ok() && resp.status() == ::umbp::CLIENT_STATUS_UNKNOWN)
+      status = grpc::Status(grpc::StatusCode::ABORTED, "the master forgot this node just now");
+  } else if (status.error_code() == grpc::StatusCode::ALREADY_EXISTS) {
+    // An earlier attempt got through, and its answer, which says what this master
+    // supports, was lost.
     ::umbp::UnregisterClientRequest req;
     req.set_node_id(config_.node_id);
     ::umbp::UnregisterClientResponse resp;
@@ -302,7 +312,7 @@ grpc::Status MasterClient::ReregisterLocked() {
     if (status.ok()) status = RegisterLocked(caps, logical_caps);
   }
   if (!status.ok()) return status;
-  reregister_ = false;
+  reregister_ = start_over_ = false;
 
   // A master that just registered this node has none of its keys, so there is
   // nothing for a full sync to replace.  They go out as ADDs in bounded bundles
@@ -311,7 +321,7 @@ grpc::Status MasterClient::ReregisterLocked() {
   const size_t keys = owned.size();
   {
     std::lock_guard lock(hb_state_mutex_);
-    hb_last_acked_seq_ = 0;
+    hb_last_acked_seq_ = hb_last_sent_seq_ = 0;
     next_bundle_seq_ = 1;
     outbox_.clear();
     full_sync_pending_ = false;
@@ -343,7 +353,8 @@ grpc::Status MasterClient::UnregisterSelf() {
 }
 
 void MasterClient::SetMasterSilent(const grpc::Status& status) {
-  if (master_silent_.exchange(true)) return;
+  // The heartbeats are what finds out that it answers again.
+  if (!heartbeat_running_ || master_silent_.exchange(true)) return;
   MORI_UMBP_ERROR(
       "[Client] The master at {} does not answer ({}): until it does, node {} serves only what it "
       "holds itself",
@@ -654,7 +665,8 @@ bool MasterClient::ClearFullSync() {
   FillHeartbeatLocked(/*is_full_sync=*/true, &req);
   {
     std::lock_guard state_lock(hb_state_mutex_);
-    req.set_delta_seq_baseline(next_bundle_seq_ - 1);
+    hb_last_sent_seq_ = next_bundle_seq_ - 1;
+    req.set_delta_seq_baseline(hb_last_sent_seq_);
   }
   // No bundles: ReplaceNodeLocations({}) drops every prior placement for this node.
 
@@ -901,7 +913,7 @@ grpc::Status MasterClient::SendFullSyncHeartbeatLocked() {
   {
     std::lock_guard state_lock(hb_state_mutex_);
     full_sync_pending_ = true;  // until the master has it
-    snapshot.seq = next_bundle_seq_ - 1;
+    snapshot.seq = hb_last_sent_seq_ = next_bundle_seq_ - 1;
     req.set_delta_seq_baseline(snapshot.seq);
   }
   snapshot.events = SnapshotOwnedKeys();
@@ -912,7 +924,7 @@ grpc::Status MasterClient::SendFullSyncHeartbeatLocked() {
   if (!status.ok()) {
     // It may never get through: it is one message with one deadline, however
     // many keys.  Starting over reports the same keys in bounded pieces.
-    if (status.error_code() != grpc::StatusCode::UNAVAILABLE) reregister_ = true;
+    if (status.error_code() != grpc::StatusCode::UNAVAILABLE) reregister_ = start_over_ = true;
   } else if (!reregister_) {
     std::lock_guard state_lock(hb_state_mutex_);
     full_sync_pending_ = false;
@@ -931,7 +943,7 @@ void MasterClient::LimitBacklogLocked() {
   for (const auto& bundle : outbox_) queued += bundle.events.size();
   if (queued <= owned + HeartbeatEventsPerBundle()) return;
   outbox_.clear();
-  reregister_ = true;
+  reregister_ = start_over_ = true;
 }
 
 grpc::Status MasterClient::SendDeltaHeartbeatLocked(bool with_bundles) {
@@ -949,6 +961,7 @@ grpc::Status MasterClient::SendDeltaHeartbeatLocked(bool with_bundles) {
       if (bundle.seq <= hb_last_acked_seq_) continue;
       if (added >= HeartbeatMaxBundlesPerRpc()) break;
       FillBundle(req.add_bundles(), bundle, supports_logical_tiers_);
+      hb_last_sent_seq_ = std::max(hb_last_sent_seq_, bundle.seq);
       ++added;
     }
   }
@@ -989,6 +1002,7 @@ grpc::Status MasterClient::SendHeartbeatRpcLocked(::umbp::HeartbeatRequest& req,
   if (resp->status() == ::umbp::CLIENT_STATUS_UNKNOWN) {
     MORI_UMBP_WARN("[Client] The master has no record of node {}", config_.node_id);
     reregister_ = true;
+    start_over_ = false;
     return status;
   }
   // Not before it knows this node again: until then it would place this node's
@@ -999,7 +1013,9 @@ grpc::Status MasterClient::SendHeartbeatRpcLocked(::umbp::HeartbeatRequest& req,
   {
     std::lock_guard state_lock(hb_state_mutex_);
     const uint64_t previous_ack = hb_last_acked_seq_;
-    hb_last_acked_seq_ = std::max(hb_last_acked_seq_, resp->acked_seq());
+    // Whatever it says, it has not what was not sent yet, and will find the gap.
+    hb_last_acked_seq_ =
+        std::max(hb_last_acked_seq_, std::min(resp->acked_seq(), hb_last_sent_seq_));
     made_progress = hb_last_acked_seq_ > previous_ack;
     while (!outbox_.empty() && outbox_.front().seq <= hb_last_acked_seq_) {
       outbox_.pop_front();
@@ -1167,11 +1183,12 @@ void MasterClient::MetricsLoop() {
   // thread exits.  PoolClient::Shutdown calls StopMetricsReporting() BEFORE
   // UnregisterSelf, so the master is still reachable here; without this final
   // flush the last (<metrics_interval_ms_) of every component's counter deltas
-  // would be dropped at shutdown.  One that does not answer only delays that.
-  if (!master_silent_) FlushMetricsOnce();
+  // would be dropped at shutdown.
+  FlushMetricsOnce();
 }
 
 void MasterClient::FlushMetricsOnce() {
+  if (master_silent_) return;  // they add up until it answers; the report before was lost
   // Let registered providers publish their latest counters/gauges into the
   // pending buffers BEFORE we swap them out.  Runs in the metrics thread (no
   // extra thread); providers are set before the thread starts.
