@@ -219,6 +219,34 @@ class WriterFirstMutex : public std::shared_mutex {
   const bool writers_first_;
 };
 
+// A server's claim to its address. Taking the sockets over from a live one would
+// split its clients between the two, and the memory of a second pool may not be
+// there. It goes away with the process that holds it.
+class AddressLock {
+ public:
+  explicit AddressLock(const std::string& socket_path) {
+    std::string error;
+    if (!EnsureParentDirectory(socket_path, &error)) throw std::runtime_error(error);
+    const std::string path = socket_path + ".lock";
+    // One that another user left can only be read, and in a sticky directory
+    // O_CREAT fails on it.
+    for (const int access : {O_RDWR, O_RDONLY, O_RDWR | O_CREAT}) {
+      if ((fd_ = open(path.c_str(), access | O_CLOEXEC, 0644)) >= 0) break;
+    }
+    if (fd_ >= 0 && flock(fd_, LOCK_EX | LOCK_NB) == 0) return;
+    error = "cannot lock " + path + " (" + std::strerror(errno) +
+            "); is another server serving this address?";
+    if (fd_ >= 0) close(fd_);
+    throw std::runtime_error(error);
+  }
+  ~AddressLock() { close(fd_); }
+  AddressLock(const AddressLock&) = delete;
+  AddressLock& operator=(const AddressLock&) = delete;
+
+ private:
+  int fd_ = -1;
+};
+
 // Handles avoid resending key lists for each layer group. Eviction is safe because clients retry
 // unknown handles with the full list.
 // The fingerprint is the safety property. It is recorded when the handle is
@@ -636,13 +664,14 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
  public:
   // NormalizeBackendConfig selects a DistributedClient even without a master.
   Impl(const UMBPConfig& config, std::string address)
-      : backend_config_(config),
+      : address_(std::move(address)),
+        fd_socket_path_(DeriveFdSocketPath(address_)),
+        address_lock_(std::in_place, UnixPathFromGrpcAddress(address_)),
+        backend_config_(config),
         client_(CreateUMBPClient(backend_config_)),
         // Only the SSD medium needs to serialize access to its staging arena.
         // ssd.enabled also defaults to true on DRAM servers.
-        concurrent_backend_(BackendMedium(backend_config_) != UMBPMedium::SSD),
-        address_(std::move(address)),
-        fd_socket_path_(DeriveFdSocketPath(address_)) {
+        concurrent_backend_(BackendMedium(backend_config_) != UMBPMedium::SSD) {
     if (backend_config_.sim.enabled)
       memory_importer_ = std::make_unique<VirtualMemoryImporter>();
     else
@@ -666,26 +695,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   bool Start() {
     std::string error;
     const std::string grpc_path = UnixPathFromGrpcAddress(address_);
-    if (!EnsureParentDirectory(grpc_path, &error)) {
-      MORI_UMBP_ERROR("[StandaloneServer] {}", error);
-      return false;
-    }
     if (!EnsureParentDirectory(fd_socket_path_, &error)) {
       MORI_UMBP_ERROR("[StandaloneServer] {}", error);
       return false;
     }
-    // Taking the sockets over from a live server would split its clients
-    // between the two. The lock goes away with the process that holds it.
-    const std::string lock_path = grpc_path + ".lock";
-    address_lock_fd_ = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (address_lock_fd_ < 0 || flock(address_lock_fd_, LOCK_EX | LOCK_NB) != 0) {
-      MORI_UMBP_ERROR("[StandaloneServer] cannot lock {} ({}); is another server serving {}?",
-                      lock_path, std::strerror(errno), address_);
-      if (address_lock_fd_ >= 0) close(address_lock_fd_);
-      address_lock_fd_ = -1;
-      return false;
-    }
-
     unlink(grpc_path.c_str());
     unlink(fd_socket_path_.c_str());
 
@@ -812,11 +825,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
     // The sockets belong to whoever holds the lock, and are gone before it
     // is released to the next server.
-    if (address_lock_fd_ < 0) return;
     unlink(UnixPathFromGrpcAddress(address_).c_str());
     unlink(fd_socket_path_.c_str());
-    close(address_lock_fd_);
-    address_lock_fd_ = -1;
+    death_notice_.reset();
+    address_lock_.reset();
   }
 
   grpc::Status Ping(grpc::ServerContext*, const ::umbp::Empty*,
@@ -2547,6 +2559,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
   }
 
+  const std::string address_;
+  const std::string fd_socket_path_;
+  std::optional<AddressLock> address_lock_;  // before the pool, which client_ allocates
   UMBPConfig backend_config_;
   std::unique_ptr<IUMBPClient> client_;
   std::unique_ptr<MemoryImporter> memory_importer_;
@@ -2554,8 +2569,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // gets and lookups itself -- it is driven that way by an embedded client's
   // threads -- so client_mu_ only has to be the lifetime barrier for it.
   const bool concurrent_backend_;
-  std::string address_;
-  std::string fd_socket_path_;
   // Declared before server_ so they outlive it: handlers may still be running
   // until the server is destroyed.
   std::shared_ptr<l1::PoolManager> l1_manager_;
@@ -2594,14 +2607,13 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   KeyHandleTable key_handles_;
   KeyHandleStats key_handle_stats_;
 
-  int address_lock_fd_ = -1;
   std::atomic<bool> fd_running_{false};
   int listen_fd_ = -1;
   std::mutex active_fd_mu_;
   int active_fd_client_ = -1;
   std::map<int, std::string> lifelines_;       // fd -> client_id; the accept loop's alone
-  std::unique_ptr<DeathNotice> death_notice_;  // until the process ends, in order or not
   std::vector<std::future<void>> releases_;    // of clients that exited; the accept loop's
+  std::unique_ptr<DeathNotice> death_notice_;  // until the server ends, in order or not
   std::thread fd_thread_;
 };
 

@@ -1216,10 +1216,8 @@ TEST_F(SimTest, StandaloneServerRefusesTheAddressOfALiveServer) {
   const auto address = RankConfig().standalone_process->address;
   auto first = std::make_unique<standalone::StandaloneServer>(Config(), address);
   ASSERT_TRUE(first->Start());
-  {
-    standalone::StandaloneServer second(Config(), address);
-    EXPECT_FALSE(second.Start());
-  }  // and leaves the first server's sockets in place on the way out
+  // And leaves the first server's sockets in place.
+  EXPECT_THROW(standalone::StandaloneServer(Config(), address), std::runtime_error);
   EXPECT_TRUE(std::filesystem::exists(standalone::UnixPathFromGrpcAddress(address)));
   EXPECT_TRUE(std::filesystem::exists(standalone::DeriveFdSocketPath(address)));
   auto client = CreateUMBPClient(RankConfig());
