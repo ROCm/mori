@@ -32,6 +32,7 @@ namespace mori::io::fabric {
 
 // The installed ROCr headers predate hsa_amd_memory_async_batch_copy: nothing
 // submits a copy, so there is nothing to look up or to wait for.
+bool RocrHasBatchCopy() { return false; }
 const HsaAgents& GetHsaAgents() {
   static const HsaAgents none;
   return none;
@@ -40,6 +41,9 @@ bool HsaSignalPool::Acquire(hsa_signal_t*) { return false; }
 void HsaSignalPool::Release(hsa_signal_t) {}
 
 #else
+
+// Weak, so that the library still loads on a ROCr without it.
+#pragma weak hsa_amd_memory_async_batch_copy
 
 namespace {
 
@@ -102,6 +106,12 @@ HsaAgents BuildAgents() {
 }
 
 }  // namespace
+
+bool RocrHasBatchCopy() { return hsa_amd_memory_async_batch_copy != nullptr; }
+
+hsa_status_t RocrBatchCopy(hsa_amd_memory_copy_op_t* op) {
+  return hsa_amd_memory_async_batch_copy(op, 1, 0, nullptr);
+}
 
 const HsaAgents& GetHsaAgents() {
   // Never destroyed, like the signal pool: a thread still copying during static
