@@ -96,6 +96,11 @@ class TestProcess {
     kill(pid, SIGKILL);
     waitpid(pid, nullptr, 0);
   }
+  // Until SIGCONT. It stands still once this returns, which the signal does not wait for.
+  void Freeze() const {
+    kill(pid, SIGSTOP);
+    waitpid(pid, nullptr, WUNTRACED);
+  }
   const pid_t pid;
 };
 
@@ -852,7 +857,7 @@ TEST_F(SimTest, StandaloneLookupsReportMissesOnceTheLookupTimeoutPasses) {
   EXPECT_EQ(client->BatchExists({"k", "x"}), std::vector<bool>({true, false}));
   EXPECT_EQ(client->BatchExistsConsecutive({"k", "x"}), 1u);
 
-  kill(server.pid, SIGSTOP);
+  server.Freeze();
   auto lookups = std::async(std::launch::async, [&] {
     return !client->Exists("k") && client->BatchExists({"k"}) == std::vector<bool>({false}) &&
            client->BatchExistsConsecutive({"k"}) == 0;
@@ -2036,7 +2041,7 @@ TEST_F(SimClusterTest, NodeThatNoLongerAnswersIsMissedNotWaitedFor) {
   auto reader = Client(Node("reader"), /*use_standalone=*/false);
   ASSERT_TRUE(reader->RegisterMemory(ptr_, kPage));
   ASSERT_TRUE(Await([&] { return reader->Get("key0", ptr_, kPage); }, 10s));
-  kill(owner.pid, SIGSTOP);
+  owner.Freeze();
   const auto start = Clock::now();
   EXPECT_FALSE(reader->Get("key1", ptr_, kPage));
   EXPECT_LT(Clock::now() - start, 10s);
