@@ -935,6 +935,104 @@ TEST_F(SimTest, GatherModelRequiresRegisteredHostAndEligibleDeviceBatch) {
   run({item(0, kPage), item(kPage, kPage)}, false);
 }
 
+TEST_F(SimTest, EachGpuHasItsOwnHostLink) {
+  // 100 pages take 100 ms on the link.
+  constexpr size_t bytes = 100 * kPage;
+  const auto host = TransferRef::HostBytes(reinterpret_cast<void*>(Buffer(bytes)), bytes);
+  const auto gpu = [&](int device) {
+    return TransferRef::HostBytes(reinterpret_cast<void*>(Buffer(bytes)), bytes, MemLoc::GPU,
+                                  device);
+  };
+  const TransferItem load0{host, 0, gpu(0), 0, bytes, 0}, load1{host, 0, gpu(1), 0, bytes, 1};
+  const TransferItem store0{gpu(0), 0, host, 0, bytes, 2};
+  for (const bool interleave : {false, true}) {
+    for (const bool shared : {false, true}) {
+      SCOPED_TRACE(std::string(interleave ? "interleaved" : "batched") +
+                   (shared ? ", channel shared with files" : ""));
+      const std::string link = std::string(R"({"channel":"link","latency_ns":0,)") +
+                               R"("bandwidth_bytes_per_second":4096000,"interleave_copies":)" +
+                               (interleave ? "true}" : "false}");
+      Profile(R"({"cpu_gpu":)" + link + R"(,"gpu_cpu":)" + link + R"(,"file_cpu":{"channel":")" +
+              (shared ? "link" : "disk") +
+              R"(","latency_ns":0,"bandwidth_bytes_per_second":1e12}})");
+      SimTransferEngine engine(Config().sim.profile_path);
+      const auto expect = [&](std::vector<std::vector<TransferItem>> callers, int copies) {
+        const auto start = Clock::now();
+        std::vector<std::future<bool>> pending;
+        for (const auto& items : callers) {
+          pending.push_back(std::async(std::launch::async,
+                                       [&, items] { return engine.Transfer(items, nullptr); }));
+        }
+        for (auto& result : pending) EXPECT_TRUE(result.get());
+        const auto elapsed = Clock::now() - start;
+        EXPECT_GE(elapsed, copies * 100ms);
+        EXPECT_LT(elapsed, copies * 100ms + 60ms);
+      };
+      expect({{load0}, {load1}}, shared ? 2 : 1);
+      expect({{load0, load1}}, shared ? 2 : 1);
+      expect({{load0}, {load0}}, 2);
+      expect({{load0}, {store0}}, 2);  // The profile gives both directions one channel.
+    }
+  }
+}
+
+TEST_F(SimTest, StandaloneRanksCopyOverTheirOwnGpuLinks) {
+  Profile(R"({"cpu_gpu":{"channel":"load","latency_ns":0,"bandwidth_bytes_per_second":409600},
+    "gpu_cpu":{"channel":"store","latency_ns":0,"bandwidth_bytes_per_second":409600}})");
+  auto config = Config();
+  config.dram.capacity_bytes = 64 * kPage;
+  auto rank = RankConfig();
+  standalone::StandaloneServer server(config, rank.standalone_process->address);
+  ASSERT_TRUE(server.Start());
+  const auto elapsed = [&](std::vector<int> devices) {
+    std::vector<std::unique_ptr<IUMBPClient>> clients;
+    std::vector<uintptr_t> buffers;
+    for (size_t i = 0; i < devices.size(); ++i) {
+      rank.sim.trace_path = dir_ + "/rank" + std::to_string(i) + ".jsonl";
+      clients.push_back(CreateUMBPClient(rank));
+      buffers.push_back(Buffer(10 * kPage));
+      EXPECT_TRUE(clients.back()->RegisterMemory(buffers[i], 10 * kPage, MemLoc::GPU, devices[i]));
+    }
+    const auto start = Clock::now();
+    std::vector<std::future<bool>> pending;
+    for (size_t i = 0; i < devices.size(); ++i) {
+      pending.push_back(std::async(std::launch::async, [&, i] {
+        const auto key = "rank" + std::to_string(devices.back()) + "-" + std::to_string(i);
+        return clients[i]->Put(key, buffers[i], 10 * kPage);
+      }));
+    }
+    for (auto& result : pending) EXPECT_TRUE(result.get());
+    return Clock::now() - start;
+  };
+  const auto two_gpus = elapsed({0, 1});
+  EXPECT_GE(two_gpus, 100ms);
+  EXPECT_LT(two_gpus, 180ms);
+  EXPECT_GE(elapsed({0, 0}), 200ms);
+}
+
+TEST_F(SimTest, LinkModelLimitsTheHostLinkOfEachGpu) {
+  Profile(R"({"cpu_gpu":{"channel":"load","latency_ns":0,"bandwidth_bytes_per_second":8192000},
+    "gpu_cpu":{"channel":"store","latency_ns":0,"bandwidth_bytes_per_second":8192000}})");
+  ScopedEnv links("MORI_SIM_LINK_LIB", TEST_SIM_LINK_LIB);
+  SimTransferEngine engine(Config().sim.profile_path);
+  constexpr size_t bytes = 100 * kPage;
+  const auto host = TransferRef::HostBytes(reinterpret_cast<void*>(Buffer(bytes)), bytes);
+  const auto run = [&](int device, bool load) {
+    const auto gpu =
+        TransferRef::HostBytes(reinterpret_cast<void*>(Buffer(bytes)), bytes, MemLoc::GPU, device);
+    const auto start = Clock::now();
+    EXPECT_TRUE(engine.Transfer({{load ? host : gpu, 0, load ? gpu : host, 0, bytes, 0}}, nullptr));
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+  };
+  EXPECT_NEAR(run(0, true), 110, 10);  // The link: 4.096 MB/s.
+  EXPECT_NEAR(run(0, false), 60, 10);
+  EXPECT_NEAR(run(3, true), 60, 10);  // The profile is the slower one.
+  EXPECT_NEAR(run(9, true), 60, 10);  // The model does not know GPU 9.
+
+  ScopedEnv missing("MORI_SIM_LINK_LIB", "/nonexistent.so");
+  EXPECT_THROW(SimTransferEngine(Config().sim.profile_path), std::runtime_error);
+}
+
 TEST_F(SimTest, CalibrationOptionsValidateTypesAndPathRestrictions) {
   Profile(R"({"cpu_gpu":{"channel":"link","latency_ns":0,
     "bandwidth_bytes_per_second":1e12,"interleave_copies":false}})");

@@ -87,7 +87,7 @@ The example SSD values are estimates, not calibration results.
 
 | Field | Meaning |
 | --- | --- |
-| `channel` | Same names share a service queue within one backend client/server. |
+| `channel` | Same names share a service queue within one backend client/server. A channel that only `cpu_gpu`, `gpu_cpu` and their gather variants use is one queue per GPU. |
 | `latency_ns` | Nonnegative fixed cost per submitted batch/path. |
 | `copy_latency_ns` | Nonnegative cost per coalesced copy; default 0. |
 | `interleave_copies` | Optional `cpu_gpu` / `gpu_cpu` flag to wait per copy in pure same-device fallback batches, letting concurrent callers interleave; default false. Gather and mixed batches keep batch scheduling. |
@@ -114,6 +114,9 @@ finish = max(submitted + private_ns, channel_available)
 ```
 
 Shared paths sum service costs; zero bytes add no delay and missing paths abort normally.
+The copies between host and each GPU count as one path `p` per GPU: give the bandwidth that one
+GPU gets, whatever the number of GPUs behind a server. GPUs are told apart by the device ordinal
+that a caller registers.
 For independent SSD reads, `service_ns` includes only the byte cost so request
 latency can overlap, unless `serialize_latency` is true. Writes and mixed read/write
 submits retain the full service cost.
@@ -132,6 +135,11 @@ outside that queue. Missing or incompatible curves retain full serialization.
 durability and record-buffer cleanup are included in its measured total cost.
 The basic model reserves that combined cost on the SSD channel; it does not model
 preparation or cleanup overlap between callers separately.
+
+With `MORI_SIM_LINK_LIB` set, the bandwidth of a copy between host and GPU is at most what that
+[link model](MORI-IO-GUIDE.md#link-model) gives for the PCIe path of the GPU. A standalone server
+needs the variable in its own environment. The library places GPUs by the ordinal alone there: it
+runs in the server's process, not in that of the caller.
 
 ## Cross-peer sharing
 
@@ -163,7 +171,7 @@ logging, and disabling INFO skips formatting.
 ending before trace serialization; whole-API timing also includes trace output.
 Workers/timers use wall time; background work counts when it delays an API/channel.
 
-- Queues belong to one backend client/server, shared by its ranks. Remote-NIC aggregation, switch congestion and dynamic fair sharing are not modeled.
+- Queues belong to one backend client/server, shared by its ranks. The host memory bandwidth that the copies of several GPUs share, remote-NIC aggregation, switch congestion and dynamic fair sharing are not modeled.
 - Mixed transfer paths on different channels may overlap in the model; real inline engines can serialize them. Validate mixed-tier batches separately.
 - Real control RPC failures remain possible; modeled payload-transfer failures are not synthesized. Same-host peers measure that host's RPC cost.
 - Scheduling/control overhead limits short-operation accuracy. Profiles depend on platform, concurrency and workload.

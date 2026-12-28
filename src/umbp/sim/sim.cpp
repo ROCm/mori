@@ -55,6 +55,9 @@ int PathIndex(const TransferRef& src, const TransferRef& dst) {
   return (src.loc == MemoryLocation::GPU ? 2 : 0) + (dst.loc == MemoryLocation::GPU ? 1 : 0);
 }
 
+// Copies between host memory and one GPU, over the link of that GPU.
+bool IsHostGpu(size_t path) { return path == 1 || path == 2 || path == 8 || path == 9; }
+
 void AppendLocal(TransferPlan* plan, const TransferItem& item) {
   const int path = PathIndex(item.src, item.dst);
   if (path == 1 || path == 2)
@@ -301,13 +304,21 @@ SimTransferEngine::SimTransferEngine(const std::string& profile_path, std::strin
     path.capacity = *std::max_element(path.bandwidth.begin(), path.bandwidth.end());
     paths_[at - names.begin()] = std::move(path);
   }
+  std::vector<bool> per_gpu(channels.size(), true);
+  for (size_t i = 0; i < kModelCount; ++i) {
+    if (paths_[i] && !IsHostGpu(i)) per_gpu[paths_[i]->channel] = false;
+  }
+  for (auto& path : paths_) {
+    if (path) path->per_gpu = per_gpu[path->channel];
+  }
+  links_ = SimLinks::Load();
   if (bounce_bytes > 0 && (paths_[4] || paths_[5])) {
     std::vector<PageMemorySource::Buffer> buffers;
     if (!bounce_memory_.Allocate({bounce_bytes}, &buffers)) throw std::bad_alloc();
     bounce_ref_ = RegisterMemory(buffers[0].base, bounce_bytes, MemoryLocation::CPU, -1);
   }
-  MORI_UMBP_INFO("[UMBP sim] profile={} file={}; payload storage and copies are virtual", id,
-                 profile_path);
+  MORI_UMBP_INFO("[UMBP sim] profile={} file={} links={}; payload storage and copies are virtual",
+                 id, profile_path, links_ ? links_->Path() : "none");
 }
 
 bool SimTransferEngine::CanHandle(const TransferRef& src, const TransferRef& dst) const {
@@ -389,13 +400,8 @@ void SimTransferEngine::ClearHostGatherRegions() {
 std::optional<SimTransferEngine::Reservation> SimTransferEngine::Reserve(
     const std::vector<TransferPlan>& plans, Clock::time_point submitted) {
   // Profiles measure submit-to-completion; model calculation consumes that same budget.
-  Bytes bytes{};
-  Copies copies{};
-  struct GatherBucket {
-    Bytes bytes{};
-    Copies copies{};
-  };
-  std::map<int, GatherBucket> gather;
+  Costs costs;
+  std::map<int, Costs> gather;
   const bool has_gather = paths_[8] || paths_[9] || (paths_[1] && paths_[1]->interleave_copies) ||
                           (paths_[2] && paths_[2]->interleave_copies);
   std::unique_lock<std::mutex> gather_lock(gather_mutex_, std::defer_lock);
@@ -445,49 +451,50 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::Reserve(
             });
       }
     }
-    bytes[path] += plan_bytes;
-    copies[path] += plan_copies;
-    if (eligible) {
-      gather[device].bytes[path] += plan_bytes;
-      gather[device].copies[path] += plan_copies;
-    }
+    const std::pair<size_t, int> key{path, IsHostGpu(path) ? device : -1};
+    const auto add = [&](Cost& cost) {
+      cost.bytes += plan_bytes;
+      cost.copies += plan_copies;
+    };
+    if (plan_bytes == 0) continue;
+    add(costs[key]);
+    if (eligible) add(gather[device][key]);
   }
   // Real HBM gathers eligible plans per device, including both H2D and D2H.
   bool eligible_gather = false;
   for (const auto& [device, bucket] : gather) {
-    const auto total_bytes = bucket.bytes[1] + bucket.bytes[2];
-    const size_t total_copies = bucket.copies[1] + bucket.copies[2];
+    long double total_bytes = 0;
+    size_t total_copies = 0;
+    for (const auto& [key, cost] : bucket) {
+      total_bytes += cost.bytes;
+      total_copies += cost.copies;
+    }
     if (total_bytes > std::numeric_limits<size_t>::max() ||
         !GatherShapeEligible(total_copies, static_cast<size_t>(total_bytes)))
       continue;
     eligible_gather = true;
-    for (size_t path : {1, 2}) {
-      const size_t variant = path + 7;
+    for (const auto& [key, cost] : bucket) {
+      const size_t variant = key.first + 7;
       if (!paths_[variant]) continue;  // Old profiles retain their original curve.
-      bytes[path] -= bucket.bytes[path];
-      copies[path] -= bucket.copies[path];
-      bytes[variant] += bucket.bytes[path];
-      copies[variant] += bucket.copies[path];
+      auto& plain = costs[key];
+      plain.bytes -= cost.bytes;
+      plain.copies -= cost.copies;
+      if (plain.bytes == 0) costs.erase(key);
+      costs[{variant, device}] = cost;
     }
   }
   if (gather_lock.owns_lock()) gather_lock.unlock();
   // HBM fallback submits and waits per copy; interleave independent callers likewise.
-  const size_t gpu_path = bytes[1] > 0 ? 1 : 2;
-  if (!eligible_gather && bytes[gpu_path] > 0 && paths_[gpu_path]->interleave_copies &&
-      std::count_if(bytes.begin(), bytes.end(), [](auto n) { return n > 0; }) == 1) {
-    const auto& path = *paths_[gpu_path];
-    const auto gpu_device = [&](const TransferPlan& plan) {
-      return gpu_path == 1 ? plan.dst.device : plan.src.device;
-    };
-    const int device = gpu_device(plans.front());
-    const bool one_device =
-        device >= 0 && std::all_of(plans.begin(), plans.end(), [&](const auto& p) {
-          return PathIndex(p.src, p.dst) == static_cast<int>(gpu_path) && gpu_device(p) == device;
-        });
-    if (one_device && !(paths_[12] && paths_[12]->channel == path.channel)) {
+  if (!eligible_gather && costs.size() == 1) {
+    const auto [index, device] = costs.begin()->first;
+    const auto& cost = costs.begin()->second;
+    const auto& path = *paths_[index];
+    if (path.interleave_copies && device >= 0 &&
+        !(paths_[12] && paths_[12]->channel == path.channel)) {
+      const double bandwidth = LinkBandwidth(index, device, path.bandwidth[0]);
       // Validate the complete input budget before making any channel reservation.
-      const auto full_ns = path.latency_ns[0] + copies[gpu_path] * path.copy_latency_ns[0] +
-                           bytes[gpu_path] * 1e9L / path.bandwidth[0];
+      const auto full_ns = path.latency_ns[0] + cost.copies * path.copy_latency_ns[0] +
+                           cost.bytes * 1e9L / bandwidth;
       if (!Deadline(submitted, full_ns)) return std::nullopt;
       auto previous = submitted;
       bool first = true;
@@ -498,10 +505,10 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::Reserve(
           std::optional<Clock::time_point> finish;
           {
             std::lock_guard<std::mutex> lock(mutex_);
-            const auto start = std::max(previous, available_[path.channel]);
-            finish = Deadline(start, latency + size * 1e9L / path.capacity);
+            auto& available = available_[QueueOf(path, device)];
+            finish = Deadline(std::max(previous, available), latency + size * 1e9L / bandwidth);
             if (!finish) return std::nullopt;
-            available_[path.channel] = *finish;
+            available = *finish;
           }
           WaitUntil(*finish);
           previous = *finish;  // Model work consumes the initial submit budget.
@@ -512,13 +519,28 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::Reserve(
     }
   }
   // hipFileRead is synchronous per copy; only pure GDS batches share byte service.
-  if (bytes[12] > 0 && !paths_[12]->serialize_latency &&
-      std::count_if(bytes.begin(), bytes.end(), [](auto n) { return n > 0; }) == 1) {
-    if (!SimulateGds(plans, bytes[12], copies[12], submitted)) return std::nullopt;
+  if (costs.size() == 1 && costs.begin()->first.first == 12 && !paths_[12]->serialize_latency) {
+    const auto& cost = costs.begin()->second;
+    if (!SimulateGds(plans, cost.bytes, cost.copies, submitted)) return std::nullopt;
     const auto completed = Clock::now();
     return Reservation{completed, completed};
   }
-  return ReserveCosts(bytes, copies, submitted);
+  return ReserveCosts(costs, submitted);
+}
+
+double SimTransferEngine::LinkBandwidth(size_t path, int gpu, double bandwidth) {
+  if (!links_ || !IsHostGpu(path)) return bandwidth;
+  const uint64_t host = links_->Place(MORI_SIM_HOST, -1, nullptr);
+  const uint64_t device = links_->Place(MORI_SIM_GPU, gpu, nullptr);
+  const bool load = path == 1 || path == 8;
+  const auto rate = links_->Rate(load ? host : device, load ? device : host, MORI_SIM_PCIE);
+  if (!rate && links_->FirstMiss()) {
+    MORI_UMBP_WARN(
+        "[UMBP sim] the link model has no path between host and GPU {}: the profile's "
+        "bandwidth",
+        gpu);
+  }
+  return rate ? std::min(bandwidth, *rate * 1e9) : bandwidth;
 }
 
 void SimTransferEngine::AdvanceGds(Clock::time_point now) {
@@ -546,12 +568,12 @@ void SimTransferEngine::AdvanceGds(Clock::time_point now) {
 bool SimTransferEngine::WaitGds(long double service_ns) {
   GdsWork work{service_ns};
   std::unique_lock<std::mutex> lock(mutex_);
-  const auto channel = paths_[12]->channel;
+  const Queue queue = QueueOf(*paths_[12], -1);
   for (;;) {
     const auto now = Clock::now();
     AdvanceGds(now);
-    if (available_[channel] <= now) break;  // Ordinary same-channel reservations precede us.
-    const auto ready = available_[channel];
+    const auto ready = available_[queue];
+    if (ready <= now) break;  // Ordinary same-channel reservations precede us.
     lock.unlock();
     WaitUntil(ready);
     lock.lock();
@@ -614,87 +636,93 @@ bool SimTransferEngine::SimulateGds(const std::vector<TransferPlan>& plans, long
 }
 
 std::optional<SimTransferEngine::Reservation> SimTransferEngine::ReserveCosts(
-    const Bytes& bytes, const Copies& copies, Clock::time_point submitted, bool serial_cpu) {
-  // Charge fixed latency once per path in this submit batch, independent of page fragmentation.
-  Bytes service_ns{}, local_service_ns{}, post_ns{};
+    const Costs& costs, Clock::time_point submitted, bool serial_cpu) {
+  // Charge fixed latency once per path and GPU in this submit batch, independent of page
+  // fragmentation.
+  std::map<Queue, long double> service_ns, local_service_ns, post_ns;
   long double private_ns = 0, local_private_ns = 0;
-  const bool ssd_write = bytes[11] != 0 || bytes[14] != 0;
-  for (size_t i = 0; i < bytes.size(); ++i) {
-    if (bytes[i] == 0) continue;
+  const bool ssd_write = costs.count({11, -1}) || costs.count({14, -1});
+  for (const auto& [key, cost] : costs) {
+    const size_t i = key.first, copies = cost.copies;
+    const int gpu = key.second;
+    const long double bytes = cost.bytes;
     if (!paths_[i]) return std::nullopt;
     const auto& path = *paths_[i];
+    const Queue queue = QueueOf(path, gpu);
     // One submit may fan out internally; independent submits (e.g. BatchPut keys)
     // can overlap, but all reserve service on the same aggregate-bandwidth channel.
-    const size_t threads =
-        i == 0 && !serial_cpu ? LocalCopyThreads(static_cast<size_t>(std::min<long double>(
-                                                     bytes[i], std::numeric_limits<size_t>::max())),
-                                                 copies[i])
-                              : 1;
+    const size_t threads = i == 0 && !serial_cpu
+                               ? LocalCopyThreads(static_cast<size_t>(std::min<long double>(
+                                                      bytes, std::numeric_limits<size_t>::max())),
+                                                  copies)
+                               : 1;
     const auto latency_ns = [&](const Path& curve) {
       return AtThreads(curve.latency_ns, threads) +
-             copies[i] * AtThreads(curve.copy_latency_ns, threads) +
+             copies * AtThreads(curve.copy_latency_ns, threads) +
              (curve.log_size_latency_ns == 0 && curve.batch_log_size_latency_ns == 0
                   ? 0
-                  : (copies[i] * curve.log_size_latency_ns + curve.batch_log_size_latency_ns) *
-                        std::log2(std::max(1.0L, bytes[i] / copies[i] / segment::kRecordAlign)));
+                  : (copies * curve.log_size_latency_ns + curve.batch_log_size_latency_ns) *
+                        std::log2(std::max(1.0L, bytes / copies / segment::kRecordAlign)));
     };
     const auto latency = latency_ns(path);
     const auto large_ns =
-        std::max(0.0L, bytes[i] - path.size_knee_bytes) * path.large_size_ns_per_byte;
-    const auto duration = latency + bytes[i] * 1e9L / AtThreads(path.bandwidth, threads) + large_ns;
+        std::max(0.0L, bytes - path.size_knee_bytes) * path.large_size_ns_per_byte;
+    const auto duration = latency +
+                          bytes * 1e9L / LinkBandwidth(i, gpu, AtThreads(path.bandwidth, threads)) +
+                          large_ns;
     private_ns = std::max(private_ns, duration);
     // Independent SSD readers overlap latency; mixed read/write batches stay serial.
     auto service =
         (!ssd_write && !path.serialize_latency && (i == 10 || i == 12 || i == 13 || i == 15)
              ? 0
              : latency) +
-        bytes[i] * 1e9L / path.capacity + large_ns;
+        bytes * 1e9L / LinkBandwidth(i, gpu, path.capacity) + large_ns;
     // Native SSD I/O is serialized; checksum work runs afterward without the I/O lock.
     if (i == 13 && !ssd_write && path.serialize_latency && paths_[15] &&
         paths_[15]->serialize_latency && paths_[15]->channel == path.channel) {
       const auto& no_crc = *paths_[15];
-      const auto io_ns = latency_ns(no_crc) + bytes[i] * 1e9L / no_crc.capacity;
+      const auto io_ns = latency_ns(no_crc) + bytes * 1e9L / no_crc.capacity;
       service = std::min(service, io_ns);  // Fitted curves may cross; never charge negative CRC.
-      post_ns[path.channel] += duration - service;
+      post_ns[queue] += duration - service;
     }
-    service_ns[path.channel] += service;
+    service_ns[queue] += service;
     if (i < 4 || i >= 6) {
       local_private_ns = std::max(local_private_ns, duration);
-      local_service_ns[path.channel] += service;
+      local_service_ns[queue] += service;
     }
   }
   auto finish = Deadline(submitted, private_ns);
   auto local_finish = Deadline(submitted, local_private_ns);
   if (!finish || !local_finish) return std::nullopt;
   std::lock_guard<std::mutex> lock(mutex_);
-  auto next = available_;
-  if (paths_[12] && service_ns[paths_[12]->channel] > 0 && !gds_work_.empty()) {
-    const auto now = Clock::now();
-    AdvanceGds(now);
-    long double remaining = 0;
-    for (auto* work : gds_work_) remaining += work->remaining_ns;
-    const auto drained = Deadline(now, remaining);
-    if (!drained) return std::nullopt;
-    next[paths_[12]->channel] = std::max(next[paths_[12]->channel], *drained);
-  }
-  for (size_t i = 0; i < service_ns.size(); ++i) {
-    if (service_ns[i] == 0) continue;
-    const auto start = std::max(submitted, next[i]);
-    const auto end = Deadline(start, service_ns[i]);
+  std::map<Queue, Clock::time_point> next;
+  for (const auto& [queue, service] : service_ns) {
+    auto start = std::max(submitted, available_[queue]);
+    if (paths_[12] && queue == QueueOf(*paths_[12], -1) && !gds_work_.empty()) {
+      const auto now = Clock::now();
+      AdvanceGds(now);
+      long double remaining = 0;
+      for (auto* work : gds_work_) remaining += work->remaining_ns;
+      const auto drained = Deadline(now, remaining);
+      if (!drained) return std::nullopt;
+      start = std::max(start, *drained);
+    }
+    const auto end = Deadline(start, service);
     if (!end) return std::nullopt;
     // Local paths precede remote paths on a shared channel, but only the local
     // prefix must finish inline. Reserve the entire batch atomically below.
-    if (local_service_ns[i] > 0) {
-      const auto local_end = Deadline(start, local_service_ns[i] + post_ns[i]);
+    if (local_service_ns[queue] > 0) {
+      const auto local_end = Deadline(start, local_service_ns[queue] + post_ns[queue]);
       if (!local_end) return std::nullopt;
       local_finish = std::max(*local_finish, *local_end);
     }
-    const auto completed = Deadline(start, service_ns[i] + post_ns[i]);
+    const auto completed = Deadline(start, service + post_ns[queue]);
     if (!completed) return std::nullopt;
-    next[i] = *end;  // Other I/O may start while this caller verifies its checksum.
+    next[queue] = *end;  // Other I/O may start while this caller verifies its checksum.
     finish = std::max(*finish, *completed);
   }
-  available_ = next;  // Commit only after every deadline passed overflow validation.
+  // Commit only after every deadline passed overflow validation.
+  for (const auto& [queue, end] : next) available_[queue] = end;
   return Reservation{*finish, *local_finish};
 }
 
@@ -702,17 +730,15 @@ bool SimTransferEngine::SimulateStorage(bool read, uint64_t size, size_t operati
   const auto started = Clock::now();
   if (size == 0) return true;
   if (operations == 0) return false;
-  Bytes bytes{};
-  Copies copies{};
   const size_t base = read ? 10 : 11;
   const size_t variant = read ? (staged ? 13 : 15) : 14;
   const size_t fallback = read ? 13 : 14;
   const size_t path = (staged || read) && paths_[variant] ? variant
                       : paths_[base]                      ? base
                                                           : fallback;
-  bytes[path] = size;
-  copies[path] = operations;
-  const auto reservation = ReserveCosts(bytes, copies, started);
+  Costs costs;
+  costs[{path, -1}] = {static_cast<long double>(size), operations};
+  const auto reservation = ReserveCosts(costs, started);
   if (!reservation) return false;
   WaitUntil(reservation->finish);
   return true;
@@ -743,16 +769,16 @@ std::unique_ptr<TransferHandle> SimTransferEngine::Submit(std::vector<TransferPl
     plan.uses_bounce = false;
     auto stage = [&] {
       const auto started = Clock::now();
-      Bytes bytes{};
-      Copies copies{};
+      Cost cost;
       const size_t path = !push && paths_[7] ? 7 : paths_[6] ? 6 : 0;
       for (const auto& copy : plan.bounce_copies) {
         if (!copy.host || !RangeFits(copy.bounce_offset, copy.size, bounce_ref_.size)) return false;
-        bytes[path] += copy.size;
-        if (copy.size != 0) ++copies[path];
+        cost.bytes += copy.size;
+        if (copy.size != 0) ++cost.copies;
       }
+      if (cost.bytes == 0) return true;
       // MoriIoEngine stages with serial memcpy calls, without CPU fan-out.
-      const auto next = ReserveCosts(bytes, copies, started, true);
+      const auto next = ReserveCosts({{{path, -1}, cost}}, started, true);
       if (next) WaitUntil(next->finish);
       return next.has_value();
     };

@@ -25,6 +25,7 @@ Memory pointers are fake and never dereferenced; control flow, timing and
 notifications are real.
 """
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -71,6 +72,7 @@ def sim_env(monkeypatch):
         "MORI_IO_SIM_CATALOG",
         "MORI_IO_SIM_GPU",
         "MORI_IO_SIM_NIC",
+        "MORI_SIM_LINK_LIB",
     ):
         monkeypatch.delenv(k, raising=False)
     for backend, profile in PROFILES.items():
@@ -171,6 +173,110 @@ def test_link_is_shared_fifo_per_direction():
     rc, ms = timed_wait(a, [w, r], t0)
     assert rc == StatusCode.SUCCESS
     assert_close_ms(ms, model_ms(128 * MiB, 45, 5, 1, 20))
+
+
+def writes_ms(eng, pairs, size):
+    """The time of one write of `size` for each (src, dst), posted together."""
+    t0 = time.perf_counter()
+    sts = [write(eng, src, dst, [size])[1] for src, dst in pairs]
+    rc, ms = timed_wait(eng, sts, t0)
+    assert rc == StatusCode.SUCCESS
+    return ms
+
+
+def test_each_gpu_has_its_own_nic():
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    src = [gpu_mem(a, 1 << 30, device=d) for d in (0, 1)]
+    src.append(a.register_memory(FAKE_PTR, 1 << 30, -1, MemoryLocationType.CPU))
+    dst = gpu_mem(b, 1 << 30)
+    one = model_ms(256 * MiB, 45, 5, 1, 20)
+    assert_close_ms(writes_ms(a, [(s, dst) for s in src], 256 * MiB), one)
+    assert_close_ms(writes_ms(a, [(src[0], dst)] * 2, 256 * MiB), 2 * one)
+
+
+def test_each_gpu_pair_has_its_own_xgmi_link():
+    a = make_engine("pf", backend=BackendType.XGMI)
+    b = make_engine("dc", backend=BackendType.XGMI)
+    connect(a, b)
+    src = gpu_mem(a, 1 << 30)
+    dst = [gpu_mem(b, 1 << 30, device=d) for d in (1, 2)]
+    one = model_ms(256 * MiB, 50, 10)
+    assert_close_ms(writes_ms(a, [(src, d) for d in dst], 256 * MiB), one)
+    assert_close_ms(writes_ms(a, [(src, dst[0])] * 2, 256 * MiB), 2 * one)
+
+
+def test_tcp_shares_one_nic_between_gpus():
+    a = make_engine("pf", backend=BackendType.TCP)
+    b = make_engine("dc", backend=BackendType.TCP)
+    connect(a, b)
+    pairs = [(gpu_mem(a, 1 << 30, device=d), gpu_mem(b, 1 << 30)) for d in (0, 1)]
+    assert_close_ms(
+        writes_ms(a, pairs, 64 * MiB), model_ms(2 * 64 * MiB, 10, 30, 2, 200)
+    )
+
+
+@pytest.fixture(scope="module")
+def link_model(tmp_path_factory):
+    """tests/cpp/utils/sim_link_model.cpp: over RDMA, 10 GB/s to GPU 0, 20 to GPU 1, ..."""
+    cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+    if cxx is None:
+        pytest.skip("no C++ compiler")
+    root = os.path.join(os.path.dirname(__file__), "..", "..", "..")
+    lib = str(tmp_path_factory.mktemp("links") / "liblinks.so")
+    src = os.path.join(root, "tests", "cpp", "utils", "sim_link_model.cpp")
+    inc = os.path.join(root, "include")
+    subprocess.check_call([cxx, "-shared", "-fPIC", "-I", inc, "-o", lib, src])
+    return lib
+
+
+def test_link_model_gives_the_rate_between_two_gpus(sim_env, link_model):
+    sim_env.setenv("MORI_SIM_LINK_LIB", link_model)
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    size = 128 * MiB
+    src = gpu_mem(a, 1 << 30, device=1)
+    # The slower one of the profile (45) and the links; no path to GPU 7, GPU 8 is unknown.
+    for device, gbps in ((0, 10), (2, 30), (5, 45), (7, 45), (8, 45)):
+        dst = gpu_mem(b, 1 << 30, device=device)
+        want = model_ms(size, gbps, 5, 1, 20)
+        assert_close_ms(writes_ms(a, [(src, dst)], size), want)
+    # A read into GPU 1.
+    t0 = time.perf_counter()
+    dst = gpu_mem(b, 1 << 30, device=4)
+    st = a.batch_read(
+        [src], [[0]], [dst], [[0]], [[size]], [a.allocate_transfer_uid()]
+    )[0]
+    rc, ms = timed_wait(a, [st], t0)
+    assert rc == StatusCode.SUCCESS
+    assert_close_ms(ms, model_ms(size, 20, 5, 1, 20))
+
+    # Without a profile bandwidth the links alone give it: 60 GB/s to GPU 5.
+    sim_env.delenv("MORI_IO_SIM_RDMA_BW_GBPS")
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    pair = gpu_mem(a, 1 << 30), gpu_mem(b, 1 << 30, device=5)
+    assert_close_ms(writes_ms(a, [pair], 4 * size), model_ms(4 * size, 60, 5, 1, 20))
+
+
+def test_place_travels_with_the_descriptor(sim_env, link_model):
+    # The owner places its memory; the peer gets the place with the packed descriptor.
+    dst = gpu_mem(make_engine("dc"), MiB)
+    assert MemoryDesc.unpack(dst.pack()) == dst
+    sim_env.setenv("MORI_SIM_LINK_LIB", link_model)
+    placed = MemoryDesc.unpack(gpu_mem(make_engine("dc"), MiB).pack())
+    assert len(placed.pack()) > len(dst.pack())
+
+
+def test_bad_link_model_is_rejected(sim_env, tmp_path):
+    lib = tmp_path / "liblinks.so"
+    lib.write_text("")
+    sim_env.setenv("MORI_SIM_LINK_LIB", str(lib))
+    with pytest.raises(RuntimeError, match="MORI_SIM_LINK_LIB"):
+        make_engine("pf")
+    sim_env.setenv("MORI_SIM_LINK_LIB", "libdl.so.2")
+    with pytest.raises(RuntimeError, match="has no link model of version 1"):
+        make_engine("pf")
 
 
 def test_messages_do_not_wait_for_an_ack():

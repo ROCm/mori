@@ -32,6 +32,7 @@
 #include <queue>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -40,6 +41,7 @@
 #include "mori/io/backend.hpp"
 #include "mori/io/common.hpp"
 #include "mori/io/engine.hpp"
+#include "mori/utils/sim_links.hpp"
 
 namespace mori {
 namespace io {
@@ -59,14 +61,12 @@ struct LinkProfile {
   std::chrono::nanoseconds latency{0};
   std::chrono::nanoseconds perSegment{0};
   std::chrono::nanoseconds perOp{0};  // link occupancy per transfer call
-  // false (default): perOp and perSegment occupy the link, after the bytes (additive).
-  // true: they are the caller's cost of posting the work requests -- batch_write waits them on the
-  // calling thread (per-thread debt, slept off in >= 200 us steps) -- while the link (bytes /
-  // bandwidth only, reserved from the start of the call) runs concurrently, so a transfer takes
+  // perOp and perSegment are the caller's time in batch_write, not the link's: a transfer takes
   // max(post, wire) + latency.
   bool postOnHost{false};
-  bool calibrated{false};  // from a catalog entry
-  std::string source;      // the entry, or why there is none
+  bool calibrated{false};      // from a catalog entry
+  bool bandwidthGiven{false};  // by a catalog entry or a variable, not a guess
+  std::string source;          // the entry, or why there is none
   // The RDMA config a catalog entry was measured with; -1 when the entry does not say.
   int measuredQpPerTransfer{-1};
   int measuredNumWorkerThreads{-1};
@@ -185,7 +185,13 @@ class SimBackend : public Backend {
   // drop it, so the next transfer connects again. Only a peer nothing listens for is dead.
   void DropPeerConnectionLocked(Peer& peer, const std::string& detail);
   void ReportPeerUnreachable(const Peer& peer, const std::string& detail);
-  std::chrono::steady_clock::time_point ReserveLink(bool isRead, size_t bytes, size_t segments);
+  // Where the link model puts this memory; 0 when it does not say.
+  uint64_t PlaceOf(const MemoryDesc& desc) const;
+  // GB/s of a transfer between these two: the profile's, but not above what the links give.
+  double Bandwidth(const MemoryDesc& local, const MemoryDesc& remote, bool isRead);
+  std::chrono::steady_clock::time_point ReserveLink(const MemoryDesc& local,
+                                                    const MemoryDesc& remote, bool isRead,
+                                                    size_t bytes, size_t segments);
 
   void TimerLoop();
   void Complete(Completion& c);
@@ -212,10 +218,24 @@ class SimBackend : public Backend {
   std::mutex memsMu_;
   std::unordered_map<MemoryUniqueId, MemoryDesc> mems_;
 
-  // Each direction of the link is a FIFO pipe: transfers queue behind each other.
+  std::unique_ptr<SimLinks> links_;  // null without MORI_SIM_LINK_LIB
+
+  // Each direction of a link is a FIFO pipe: transfers queue behind each other. The link: over
+  // RDMA the NIC of the local memory, over XGMI the one between the two GPUs, over TCP the host's.
+  struct Link {
+    bool isRead;
+    MemoryLocationType loc{MemoryLocationType::Unknown};
+    int device{-1};  // the NUMA node for host memory
+    EngineKey peer{};
+    int peerDevice{-1};
+    bool operator<(const Link& o) const {
+      return std::tie(isRead, loc, device, peer, peerDevice) <
+             std::tie(o.isRead, o.loc, o.device, o.peer, o.peerDevice);
+    }
+  };
+  Link LinkOf(const MemoryDesc& local, const MemoryDesc& remote, bool isRead) const;
   std::mutex linkMu_;
-  std::chrono::steady_clock::time_point txFreeAt_{};
-  std::chrono::steady_clock::time_point rxFreeAt_{};
+  std::map<Link, std::chrono::steady_clock::time_point> linkFreeAt_;
 
   std::mutex timerMu_;
   std::condition_variable timerCv_;

@@ -1,0 +1,92 @@
+// Copyright © Advanced Micro Devices, Inc. All rights reserved.
+//
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+#pragma once
+
+#include <dlfcn.h>
+
+#include <atomic>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <utility>
+
+#include "mori/utils/env_utils.hpp"
+#include "mori/utils/sim_link_model.h"
+
+namespace mori {
+
+// The link model of MORI_SIM_LINK_LIB (sim_link_model.h).
+class SimLinks {
+ public:
+  // Null without the variable; throws when the library does not load.
+  static std::unique_ptr<SimLinks> Load() {
+    const auto path = env::GetString("MORI_SIM_LINK_LIB");
+    if (!path) return nullptr;
+    // Never closed: the library may have threads of its own.
+    void* lib = dlopen(path->c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (lib == nullptr) throw std::runtime_error("MORI_SIM_LINK_LIB: " + std::string(dlerror()));
+    using Entry = decltype(&mori_sim_link_model);
+    const auto entry = reinterpret_cast<Entry>(dlsym(lib, "mori_sim_link_model"));
+    const mori_sim_link_model_t* model = entry ? entry() : nullptr;
+    if (model == nullptr || model->version != MORI_SIM_LINK_MODEL_VERSION ||
+        model->size < sizeof(mori_sim_link_model_t) || !model->place || !model->rate) {
+      throw std::runtime_error("MORI_SIM_LINK_LIB: " + *path + " has no link model of version " +
+                               std::to_string(MORI_SIM_LINK_MODEL_VERSION));
+    }
+    return std::unique_ptr<SimLinks>(new SimLinks(*path, *model));
+  }
+
+  const std::string& Path() const { return path_; }
+  uint64_t Place(int memory, int index, const void* addr) const {
+    return model_.place(memory, index, addr);
+  }
+
+  // Bytes per ns from src to dst; infinite when no link limits the transfer, nullopt when the
+  // model has no path or a place is unknown.
+  std::optional<double> Rate(uint64_t src, uint64_t dst, int transport) {
+    if (src == 0 || dst == 0) return std::nullopt;
+    std::lock_guard<std::mutex> lock(mu_);
+    auto [it, fresh] = rates_.try_emplace({src, dst, transport}, 0.0);
+    if (fresh) it->second = model_.rate(src, dst, transport) / 1e9;
+    if (!(it->second > 0)) return std::nullopt;
+    return it->second;
+  }
+  // True once: for the caller's warning that Rate gave nothing.
+  bool FirstMiss() { return !missed_.exchange(true); }
+
+ private:
+  SimLinks(std::string path, const mori_sim_link_model_t& model)
+      : path_(std::move(path)), model_(model) {}
+
+  std::string path_;
+  mori_sim_link_model_t model_;
+  std::atomic<bool> missed_{false};
+  std::mutex mu_;
+  std::map<std::tuple<uint64_t, uint64_t, int>, double> rates_;
+};
+
+}  // namespace mori
