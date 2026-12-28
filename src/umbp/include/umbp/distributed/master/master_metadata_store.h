@@ -128,9 +128,9 @@ namespace mori::umbp {
 //   * full_sync: atomic per shard (a key's clear+replay never tears), not
 //     across shards.
 // All benign: a lingering location for a non-ALIVE node is filtered out by
-// GetAlivePeerView (router.cpp), so it never routes to a dead node. (A
-// same-node heartbeat reorder is unreachable: the client serializes its
-// heartbeats via hb_send_mutex_ and the RPC returns only after apply.)
+// GetAlivePeerView (router.cpp), so it never routes to a dead node. (A node
+// sends one heartbeat at a time. One it gave up on can still be applied next to
+// the one after it, which the sequence numbers sort out.)
 class IMasterMetadataStore {
  public:
   virtual ~IMasterMetadataStore() = default;
