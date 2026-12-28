@@ -364,9 +364,14 @@ def run_test_1_bit_exactness(
                         cur_t[s], orig_t[s]
                     ), f"Test 1 corrupted non-victim slot {s} on dst_rank={dst_rank} region={region_id}"
         else:
-            assert torch.equal(
-                cur_t, orig_t
-            ), f"Test 1 unexpectedly modified weights on non-dst rank={rank} region={region_id}"
+            if not torch.equal(cur_t, orig_t):
+                diff = cur_t != orig_t
+                bad_slots = diff.view(epr, -1).any(dim=1).nonzero().reshape(-1).tolist()
+                nb = int(diff.sum().item())
+                raise AssertionError(
+                    f"Test 1 unexpectedly modified weights on non-dst rank={rank} "
+                    f"region={region_id} (diff_bytes={nb}, slots={bad_slots[:8]})"
+                )
 
     # Second migration (exercises double-buffered staging_slot=1 and a different (src, dst) pair).
     hot_e2 = int(torch.nonzero(rc_cpu == 1, as_tuple=False)[1].item())
@@ -407,9 +412,43 @@ def run_test_1_bit_exactness(
             assert torch.equal(
                 cur_t[vic_slot2], expected
             ), f"Test 1 (2nd mig, slot=1) mismatch on dst_rank={dst_rank2} region={region_id}"
+    # Standalone direct-IPC remote-reader drain verification:
+    # dst_rank delays 500 us and snapshots its old victim slot BEFORE calling submit_async,
+    # while src_rank calls submit_async immediately with NO host barrier.
+    # The epoch-tagged drain_ack handshake must hold src_rank's direct SDMA write until
+    # dst_rank finishes reading its old weights.
+    rs3 = make_route_state(log2phy, rc, world_size=world_size)
+    old_vic_ref = w1[vic_slot].clone() if rank == dst_rank else None
+    read_during_gemm = torch.empty_like(w1[vic_slot]) if rank == dst_rank else None
+    migrator.quiesce_slot(
+        rs3,
+        layer_id=0,
+        hot_logical=hot_e,
+        victim_logical=vic_e,
+        src_rank=src_rank,
+        src_slot=src_slot,
+        dst_rank=dst_rank,
+        victim_slot=vic_slot,
+        commit_step=0,
+    )
+    torch.cuda.synchronize()
+    comm.barrier()
+    if rank == dst_rank:
+        gpu_busy_wait_us(500.0)
+        read_during_gemm.copy_(w1[vic_slot])
+    migrator.submit_async(layer_id=0)
+    gpu_busy_wait_us(500.0)
+    migrator.commit_async(rs3, layer_id=0, force=True)
+    torch.cuda.synchronize()
+    comm.barrier()
+    if rank == dst_rank:
+        assert torch.equal(
+            read_during_gemm, old_vic_ref
+        ), "Test 1 drain_ack failed: src_rank overwrote dst_rank slot while dst_rank GEMM was still reading!"
+
     if rank == 0:
         print(
-            f"[PASS] Test 1: Bit-exactness & non-victim preservation "
+            f"[PASS] Test 1: Bit-exactness, non-victim preservation & standalone drain_ack "
             f"(mig1: r{src_rank}:s{src_slot}->r{dst_rank}:s{vic_slot}, "
             f"mig2: r{src_rank2}:s{src_slot2}->r{dst_rank2}:s{vic_slot2})",
             flush=True,
@@ -676,11 +715,53 @@ def run_test_2_election_consensus(
     comm.barrier()
     assert int(migrator.mig_state[MIG_F_STATE].item()) == MIG_IDLE
 
+    # Cold-rank & predicted-max-load regression:
+    # Rank 0 load=1000 (singleton hot_e=600 + other=400), Rank 1 load=900 (above mean!),
+    # Rank 2..7 load=100. Only replicated victim sits on Ranks 0 & 1 (ema=20).
+    # Moving hot_e to Rank 1 would raise critical rank load from 1000 to 1190; must REJECT.
+    l2p_cg = torch.full((e_log, max_rep), -1, dtype=torch.int32)
+    rc_cg = torch.ones(e_log, dtype=torch.int32)
+    for e in range(e_log):
+        r = e % world_size
+        l2p_cg[e, 0] = r * epr + (e // world_size)
+    # Single replicated victim expert e=0 on ranks 0 and 1 ONLY:
+    l2p_cg[0, 1] = 1 * epr + (epr - 1)
+    rc_cg[0] = 2
+    rs_cg = make_route_state(l2p_cg.to(device), rc_cg.to(device), world_size=world_size)
+    ema_cg = route_state_ema(rs_cg)
+    ema_cg.zero_()
+    ema_cg[0] = 20  # victim replicated on rank 0 & rank 1 (10 each)
+    ema_cg[world_size] = 600  # singleton hot expert on rank 0
+    ema_cg[2 * world_size] = 390  # rank 0 total = 1000
+    ema_cg[1] = 890  # rank 1 total = 900 (> mean ~312.5!)
+    for r in range(2, world_size):
+        ema_cg[r] = 100
+    rs_cg[7] = 256
+    migrator.layer_gate_state.zero_()
+    migrator.elect_and_quiesce(
+        rs_cg,
+        layer_id=0,
+        min_ratio_num=5,
+        min_ratio_den=4,
+        commit_delay=1,
+        skew_num=5,
+        skew_den=4,
+        min_skew_streak=1,
+        min_total_ema=100,
+        cooldown_steps=0,
+        elect_interval=1,
+    )
+    torch.cuda.synchronize()
+    assert (
+        int(migrator.mig_state[MIG_F_STATE].item()) == MIG_IDLE
+    ), "Test 2D failed: elected migration onto above-mean rank 1 (raises critical rank load!)"
+    comm.barrier()
+
     if rank == 0:
         print(
-            f"[PASS] Test 2: 8-rank consensus, elect_interval & tie-break invariants "
+            f"[PASS] Test 2: 8-rank consensus, elect_interval, tie-break & cold-rank guard "
             f"(hot={hot_e} -> victim_pid={victim_pid} from cold={cold_e}; "
-            f"tie hot={hot_cands[0]}, vic={cold_cands[0]})",
+            f"tie hot={hot_cands[0]}, vic={cold_cands[0]}; hot-dst rejected)",
             flush=True,
         )
 
@@ -1607,12 +1688,182 @@ def run_test_6_megamoe_e2e(
                 step_after_small == 2
             ), f"6B small graph ignored route_mode='auto' (step_cnt={step_after_small})"
 
+            # ---- 6C: Direct-path E2E with update_every=4, elect_interval=4, delayed dst_rank,
+            # back-to-back queued CUDA Graph replays with NO host barrier between replays ----
+            w_c = preshuffle_weights(
+                q1_log[idx_t].contiguous(),
+                s1_log[idx_t].contiguous(),
+                q2_log[idx_t].contiguous(),
+                s2_log[idx_t].contiguous(),
+            )
+            mig_c = mig
+            mig_c.set_policy(
+                min_ratio_num=5,
+                min_ratio_den=4,
+                commit_delay=1,
+                skew_num=5,
+                skew_den=4,
+                min_skew_streak=1,
+                min_total_ema=1,
+                cooldown_steps=1,
+                elect_interval=4,
+            )
+            mig_c.layer_gate_state.zero_()
+            mig_c.telemetry.zero_()
+            mig_c.mig_state[MIG_F_STATE] = MIG_IDLE
+            try:
+                mig_c.register_layer(0, w_c.w1, w_c.w1_scale, w_c.w2, w_c.w2_scale)
+                op.warmup(expert_weights=w_c, use_route_state=True, migrator=mig_c)
+                torch.cuda.synchronize()
+                comm.barrier()
+
+                rs_c = make_route_state(
+                    log2phy,
+                    rc,
+                    world_size=world_size,
+                    policy=LplbPolicy(algo="decode", update_every=4, ema_shift=0),
+                )
+                # Identify expected dst_rank (coldest rank holding a redundant replica != rank 0).
+                dst_rank_6c = 1
+                for ve in (
+                    torch.nonzero(rc_cpu >= 2, as_tuple=False).reshape(-1).tolist()
+                ):
+                    for ri in range(int(rc_cpu[ve].item())):
+                        r_cand = int(l2p_cpu[ve, ri].item()) // epr
+                        if r_cand != 0:
+                            dst_rank_6c = r_cand
+                            break
+                    if dst_rank_6c != 1:
+                        break
+
+                out_cg_c = torch.empty_like(y_ref)
+                n_burst = 16
+                out_hist_c = torch.empty(
+                    (n_burst, *y_ref.shape), dtype=y_ref.dtype, device=device
+                )
+                cap_stream_c = torch.cuda.Stream(device=device)
+                g_6c = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_6c, stream=cap_stream_c):
+                    y_cap_c = op(
+                        x_s,
+                        wts_s,
+                        ids_log_s,
+                        expert_weights=w_c,
+                        max_tokens=T_small,
+                        route_state=rs_c,
+                        route_mode="auto",
+                        migrator=mig_c,
+                        layer_id=0,
+                        stream=cap_stream_c,
+                    )
+                    out_cg_c.copy_(y_cap_c)
+                torch.cuda.synchronize()
+                comm.barrier()
+
+                # Queue 16 back-to-back replays WITHOUT any host sync or barrier between them,
+                # with dst_rank intentionally delayed 500 us on every step.
+                ev_steps = [
+                    torch.cuda.Event(enable_timing=True) for _ in range(n_burst + 1)
+                ]
+                with torch.cuda.stream(cap_stream_c):
+                    ev_steps[0].record(cap_stream_c)
+                    for step in range(n_burst):
+                        if rank == dst_rank_6c:
+                            gpu_busy_wait_us(500.0, stream=cap_stream_c)
+                        g_6c.replay()
+                        out_hist_c[step].copy_(out_cg_c)
+                        ev_steps[step + 1].record(cap_stream_c)
+                cap_stream_c.synchronize()
+                comm.barrier()
+
+                rs_c_all = [torch.empty_like(rs_c) for _ in range(world_size)]
+                dist.all_gather(rs_c_all, rs_c)
+                for r in range(1, world_size):
+                    assert torch.equal(
+                        rs_c_all[0], rs_c_all[r]
+                    ), f"6C route_state diverged on rank {r}"
+
+                ref_norm_c = y_ref.float().norm().clamp(min=1e-6)
+                for step in range(n_burst):
+                    rel_c = float(
+                        (
+                            (out_hist_c[step].float() - y_ref.float()).norm()
+                            / ref_norm_c
+                        ).item()
+                    )
+                    assert (
+                        rel_c < 1e-2
+                    ), f"6C back-to-back replay step={step} rank={rank} rel_l2={rel_c:.5f}"
+
+                tel_6c = mig_c.snapshot_telemetry()
+                assert (
+                    tel_6c["elections_ok"] >= 1
+                ), f"6C expected >=1 election with update_every=4, elect_interval=4, got {tel_6c}"
+                assert (
+                    tel_6c["commit_active"] >= 1
+                ), f"6C expected >=1 commit, got {tel_6c}"
+                rc_off_c = int(rs_c[4].item())
+                assert (
+                    int(rs_c[rc_off_c + hot_e].item()) >= 2
+                ), "6C hot_e was not replicated"
+
+                # Measure election-to-first-use end-to-end latency on a clean no-delay burst.
+                # Election fires at step_before=0 (step 0), submit at step 1, commit at step 2
+                # (commit_delay=1), and first token uses the new replica at step 3!
+                mig_c.layer_gate_state.zero_()
+                mig_c.mig_state[MIG_F_STATE] = MIG_IDLE
+                rs_c.copy_(
+                    make_route_state(
+                        log2phy,
+                        rc,
+                        world_size=world_size,
+                        policy=LplbPolicy(algo="decode", update_every=4, ema_shift=0),
+                    )
+                )
+                torch.cuda.synchronize()
+                comm.barrier()
+                ev_t = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
+                with torch.cuda.stream(cap_stream_c):
+                    ev_t[0].record(cap_stream_c)
+                    for step in range(4):
+                        g_6c.replay()
+                        ev_t[step + 1].record(cap_stream_c)
+                cap_stream_c.synchronize()
+                comm.barrier()
+                elect_to_first_use_us = ev_t[0].elapsed_time(ev_t[4]) * 1000.0
+                tel_6c_after = mig_c.snapshot_telemetry()
+
+                l2p_off_c = int(rs_c[3].item())
+                m_rep_c = int(rs_c[1].item())
+                new_pid_c = int(rs_c[l2p_off_c + hot_e * m_rep_c + 1].item())
+                ids_new_c = torch.full(
+                    (T_small, topk), -1, dtype=torch.int32, device=device
+                )
+                ids_new_c[:, 0] = new_pid_c
+                y_new_c = op(
+                    x_s, wts_s, ids_new_c, expert_weights=w_c, max_tokens=T_small
+                ).clone()
+                rel_hot_c = float(
+                    (
+                        (y_new_c.float() - y_orig.float()).norm()
+                        / y_orig.float().norm().clamp(min=1e-6)
+                    ).item()
+                )
+                assert (
+                    rel_hot_c < 1e-2
+                ), f"6C migrated replica mismatch rel_l2={rel_hot_c:.5f}"
+            finally:
+                pass
+
             if rank == 0:
                 print(
                     f"[PASS] Test 6: MegaMoeOp E2E (6A delayed-rank CG rel_l2_hot={rel_hot:.2e}, "
                     f"commits={int(tel_6a['commit_active'])}; "
                     f"6B 2-pass big ema[e_a]={int(ema_after_big[e_a])}, ema[e_b]={int(ema_after_big[e_b])}, "
-                    f"shared-state auto steps={step_after_small})",
+                    f"shared-state auto steps={step_after_small}; "
+                    f"6C direct update_every=4 elect_interval=4 16x no-barrier delayed-dst={dst_rank_6c} "
+                    f"rel_l2_hot={rel_hot_c:.2e}, elect->first_use(4 steps)={elect_to_first_use_us:.1f}us, "
+                    f"commit_wait={tel_6c_after['commit_wait_avg_us']:.1f}us)",
                     flush=True,
                 )
         finally:

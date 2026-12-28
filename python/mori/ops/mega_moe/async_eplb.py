@@ -601,13 +601,16 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
                     max_rload * fx.Int64(skew_den) * fx.Int64(ws)
                     >= total_ema * fx.Int64(skew_num)
                 )
-                cur_streak = lg[lg_base]
-                new_streak = (vol_ok & cd_ok & skew_ok).select(
-                    cur_streak + fx.Int32(1), fx.Int32(0)
-                )
                 if tid == fx.Int32(0):
-                    lg[lg_base] = new_streak
-                    ms[fx.Int32(MIG_F_SKEW_STREAK)] = new_streak
+                    cur_streak = lg[lg_base]
+                    upd_streak = (vol_ok & cd_ok & skew_ok).select(
+                        cur_streak + fx.Int32(1), fx.Int32(0)
+                    )
+                    lg[lg_base] = upd_streak
+                    ms[fx.Int32(MIG_F_SKEW_STREAK)] = upd_streak
+                    _lds_store_i32(lds_base + fx.Int32(hot_red_off), upd_streak)
+                fx.barrier()
+                new_streak = _lds_load_i32(lds_base + fx.Int32(hot_red_off))
 
                 if new_streak >= min_skew_streak:
                     # Pass 2 (parallel): hottest logical expert on hottest_rank (tie -> smaller e).
@@ -825,13 +828,58 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
                         hot_rc64 = fx.Int64(hot_rc_i32)
                         vic_ema64 = fx.Int64(vic_em)
                         vic_rc64 = fx.Int64(vic_rc_i32)
-                        ratio_ok = (vic_e >= fx.Int32(0)) & (
-                            hot_ema64
-                            * (vic_rc64 - fx.Int64(1))
-                            * fx.Int64(min_ratio_den)
-                            >= vic_ema64
-                            * (hot_rc64 + fx.Int64(1))
-                            * fx.Int64(min_ratio_num)
+                        pred_ok = fx.Int32(0)
+                        if vic_e >= fx.Int32(0):
+                            dst_r_p = vic_pid // fx.Int32(epr)
+                            dst_rl_p = _lds_load_i64(
+                                lds_base
+                                + fx.Int32(final_rloads_off)
+                                + dst_r_p * fx.Int32(8)
+                            )
+                            hot_old_s = hot_ema64 // hot_rc64
+                            hot_new_s = hot_ema64 // (hot_rc64 + fx.Int64(1))
+                            vic_old_s = vic_ema64 // vic_rc64
+                            vic_new_s = vic_ema64 // (vic_rc64 - fx.Int64(1))
+                            vic_delta = vic_new_s - vic_old_s
+                            pred_dst = dst_rl_p - vic_old_s + hot_new_s
+                            ok_flag = fx.Int32(1)
+                            if pred_dst >= max_rload:
+                                ok_flag = fx.Int32(0)
+                            v_l2p_chk = l2p_off + vic_e * max_rep
+                            for j in range(fx.Int32(0), vic_rc_i32, fx.Int32(1)):
+                                j = fx.Int32(j)
+                                if j != vic_pos:
+                                    p_rem = st[v_l2p_chk + j]
+                                    if p_rem >= fx.Int32(0):
+                                        r_rem = p_rem // fx.Int32(epr)
+                                        rl_rem = _lds_load_i64(
+                                            lds_base
+                                            + fx.Int32(final_rloads_off)
+                                            + r_rem * fx.Int32(8)
+                                        )
+                                        if r_rem == hottest_rank:
+                                            if (
+                                                rl_rem
+                                                - (hot_old_s - hot_new_s)
+                                                + vic_delta
+                                                >= max_rload
+                                            ):
+                                                ok_flag = fx.Int32(0)
+                                        else:
+                                            if rl_rem + vic_delta >= max_rload:
+                                                ok_flag = fx.Int32(0)
+                            pred_ok = ok_flag
+                        ratio_ok = (
+                            (vic_e >= fx.Int32(0))
+                            & (pred_ok != fx.Int32(0))
+                            & (
+                                hot_ema64
+                                * (vic_rc64 - fx.Int64(1))
+                                * fx.Int64(min_ratio_den)
+                                >= vic_ema64
+                                * (hot_rc64 + fx.Int64(1))
+                                * fx.Int64(min_ratio_num)
+                            )
                         )
                         if ratio_ok:
                             new_rc_v = vic_rc_i32 - fx.Int32(1)
@@ -1343,13 +1391,10 @@ def _build_commit_async_kernels(
                             )
                             st[h_lut_base + fx.Int32(s)] = st[h_l2p_base + rep_idx]
 
-                        n_multi = fx.Int32(0)
-                        for e in range(fx.Int32(0), e_log, fx.Int32(1)):
-                            e = fx.Int32(e)
-                            if st[rcnt_off + e] > fx.Int32(1):
-                                st[multi_off + n_multi] = e
-                                n_multi = n_multi + fx.Int32(1)
-                        st[fx.Int32(6)] = n_multi
+                        if rc_h == fx.Int32(1):
+                            n_multi = st[fx.Int32(6)]
+                            st[multi_off + n_multi] = hot_logical
+                            st[fx.Int32(6)] = n_multi + fx.Int32(1)
 
                     ms[fx.Int32(MIG_F_COPY_ACTIVE)] = fx.Int32(0)
                     ms[fx.Int32(MIG_F_WG_DONE)] = fx.Int32(0)
@@ -1640,13 +1685,10 @@ def _build_fused_lplb_eplb_kernel(
                                     ROUTE_LUT_SLOTS
                                 )
                                 st[h_lut_p + fx.Int32(s)] = st[h_l2p_p + rep_idx]
-                            n_multi_p = fx.Int32(0)
-                            for e in range(fx.Int32(0), e_log_p, fx.Int32(1)):
-                                e = fx.Int32(e)
-                                if st[rcnt_off_p + e] > fx.Int32(1):
-                                    st[multi_off_p + n_multi_p] = e
-                                    n_multi_p = n_multi_p + fx.Int32(1)
-                            st[fx.Int32(6)] = n_multi_p
+                            if rc_h_p == fx.Int32(1):
+                                n_multi_p = st[fx.Int32(6)]
+                                st[multi_off_p + n_multi_p] = hot_logical_p
+                                st[fx.Int32(6)] = n_multi_p + fx.Int32(1)
                         ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_IDLE)
                         decision = fx.Int32(1)
                     t1_c = memrealtime()
@@ -1782,13 +1824,18 @@ def _build_fused_lplb_eplb_kernel(
                             max_rload * fx.Int64(ws) * fx.Int64(skew_den)
                             >= total_ema * fx.Int64(skew_num)
                         )
-                        prev_streak = lg[lg_base]
-                        new_streak = fx.Int32(0)
-                        if skew_ok:
-                            new_streak = prev_streak + fx.Int32(1)
                         if tid == fx.Int32(0):
-                            lg[lg_base] = new_streak
-                            ms[fx.Int32(MIG_F_SKEW_STREAK)] = new_streak
+                            prev_streak = lg[lg_base]
+                            upd_streak = fx.Int32(0)
+                            if skew_ok:
+                                upd_streak = prev_streak + fx.Int32(1)
+                            lg[lg_base] = upd_streak
+                            ms[fx.Int32(MIG_F_SKEW_STREAK)] = upd_streak
+                            _lds_store_i32(
+                                lds_work_i32 + fx.Int32(hot_red_off), upd_streak
+                            )
+                        fx.barrier()
+                        new_streak = _lds_load_i32(lds_work_i32 + fx.Int32(hot_red_off))
 
                         gates_ok = (
                             (not in_cooldown)
@@ -2397,13 +2444,10 @@ def _build_fused_lplb_eplb_kernel(
                                 ROUTE_LUT_SLOTS
                             )
                             st[h_lut_p2 + fx.Int32(s)] = st[h_l2p_p2 + rep_idx]
-                        n_multi_p2 = fx.Int32(0)
-                        for e in range(fx.Int32(0), e_log_p2, fx.Int32(1)):
-                            e = fx.Int32(e)
-                            if st[rcnt_off_p2 + e] > fx.Int32(1):
-                                st[multi_off_p2 + n_multi_p2] = e
-                                n_multi_p2 = n_multi_p2 + fx.Int32(1)
-                        st[fx.Int32(6)] = n_multi_p2
+                        if rc_h_p2 == fx.Int32(1):
+                            n_multi_p2 = st[fx.Int32(6)]
+                            st[multi_off_p2 + n_multi_p2] = hot_logical_p2
+                            st[fx.Int32(6)] = n_multi_p2 + fx.Int32(1)
                     ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_IDLE)
                     t1_cp = memrealtime()
                     tel[fx.Int32(TEL_COMMIT_COPY_TICKS)] = tel[
@@ -2473,13 +2517,14 @@ def _build_submit_direct_kernel(
     """1-WG non-blocking kernel: direct non-staging SDMA put_ptr into peer live weight tensor."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
+    from flydsl._mlir.dialects import rocdl
     from flydsl.expr import const_expr, range_constexpr
     import mori.cco.device.flydsl as cco
 
     ws = int(world_size)
 
     @flyc.kernel(
-        name=f"eplb_mig_submit_direct_r{rank}_w{ws}_q{queue_id}_v1",
+        name=f"eplb_mig_submit_direct_r{rank}_w{ws}_q{queue_id}_v2",
         known_block_size=[64, 1, 1],
     )
     def _submit_direct(
@@ -2487,6 +2532,7 @@ def _build_submit_direct_kernel(
         arg_mig_state: fx.Int64,
         arg_peer_layer_ptrs: fx.Int64,
         arg_peer_layer_strides: fx.Int64,
+        arg_p2p_drain_ack: fx.Int64,
         arg_telemetry: fx.Int64,
         expected_layer_id: fx.Int32,
     ):
@@ -2507,8 +2553,25 @@ def _build_submit_direct_kernel(
                 src_slot = ms[fx.Int32(MIG_F_SRC_SLOT)]
                 dst_rank = ms[fx.Int32(MIG_F_DST_RANK)]
                 victim_slot = ms[fx.Int32(MIG_F_VICTIM_SLOT)]
+                mig_seq = fx.Int64(ms[fx.Int32(MIG_F_SEQ)])
+                p_ack = ptr_buf_tensor(arg_p2p_drain_ack, fx.Int64)
+
+                # Remote-reader retirement handshake: destination publishes mig_seq
+                # on its forward stream after prior GEMMs retire; source acquires
+                # before issuing direct SDMA writes into destination's live slot.
+                if dst_rank == fx.Int32(rank):
+                    comm_ops.fence_system_release()
+                    comm_ops.store_i64_global_system_monotonic(
+                        p_ack[fx.Int32(rank)], mig_seq
+                    )
 
                 if src_rank == fx.Int32(rank):
+                    dst_ack_ptr = p_ack[dst_rank]
+                    seen_ack = fx.Int64(comm_ops.load_i64_acquire(dst_ack_ptr))
+                    while seen_ack < mig_seq:
+                        rocdl.s_sleep(1)
+                        seen_ack = fx.Int64(comm_ops.load_i64_acquire(dst_ack_ptr))
+                    comm_ops.fence_system_acquire()
                     pptrs = ptr_buf_tensor(arg_peer_layer_ptrs, fx.Int64)
                     pstrides = ptr_buf_tensor(arg_peer_layer_strides, fx.Int64)
                     src_base = (cur_layer * fx.Int32(ws) + src_rank) * fx.Int32(4)
@@ -2576,6 +2639,7 @@ def _build_submit_direct_kernel(
         arg_mig_state: fx.Int64,
         arg_peer_layer_ptrs: fx.Int64,
         arg_peer_layer_strides: fx.Int64,
+        arg_p2p_drain_ack: fx.Int64,
         arg_telemetry: fx.Int64,
         expected_layer_id: fx.Int32,
         stream: fx.Stream,
@@ -2585,6 +2649,7 @@ def _build_submit_direct_kernel(
             arg_mig_state,
             arg_peer_layer_ptrs,
             arg_peer_layer_strides,
+            arg_p2p_drain_ack,
             arg_telemetry,
             expected_layer_id,
         ).launch(grid=(1, 1, 1), block=(64, 1, 1), stream=stream)
@@ -2608,7 +2673,7 @@ def _build_commit_direct_kernel(
     ws = int(world_size)
 
     @flyc.kernel(
-        name=f"eplb_mig_commit_direct_r{rank}_w{ws}_e{int(epr)}_q{queue_id}_v1",
+        name=f"eplb_mig_commit_direct_r{rank}_w{ws}_e{int(epr)}_q{queue_id}_v2",
         known_block_size=[64, 1, 1],
     )
     def _commit_direct(
@@ -2669,13 +2734,10 @@ def _build_commit_direct_kernel(
                     for s in range_constexpr(ROUTE_LUT_SLOTS):
                         rep_idx = (fx.Int32(s) * new_rc) // fx.Int32(ROUTE_LUT_SLOTS)
                         st[h_lut + fx.Int32(s)] = st[h_l2p + rep_idx]
-                    n_multi = fx.Int32(0)
-                    for e in range(fx.Int32(0), e_log, fx.Int32(1)):
-                        e = fx.Int32(e)
-                        if st[rcnt_off + e] > fx.Int32(1):
-                            st[multi_off + n_multi] = e
-                            n_multi = n_multi + fx.Int32(1)
-                    st[fx.Int32(6)] = n_multi
+                    if rc_h == fx.Int32(1):
+                        n_multi = st[fx.Int32(6)]
+                        st[multi_off + n_multi] = hot_logical
+                        st[fx.Int32(6)] = n_multi + fx.Int32(1)
                 ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_IDLE)
                 t1 = memrealtime()
                 tel[fx.Int32(TEL_COMMIT_CALLS)] = tel[
@@ -2815,8 +2877,8 @@ def _build_fused_lplb_eplb_direct_kernel(
 
     @flyc.kernel(
         name=(
-            f"mega_moe_fused_direct_lplb_eplb_r{rank}_w{ws}_e{int(epr)}_q{queue_id}"
-            f"_ps{int(phys_cnt_stride)}_d{int(slot_direct)}_v1"
+            f"mega_moe_fused_direct_lplb_eplb_r{rank}_w{ws}_e{int(epr)}_q{queue_id}_o1"
+            f"_ps{int(phys_cnt_stride)}_d{int(slot_direct)}_v2"
         ),
         known_block_size=[wg_size, 1, 1],
     )
@@ -2831,6 +2893,7 @@ def _build_fused_lplb_eplb_direct_kernel(
         arg_policy_cfg: fx.Int64,
         arg_peer_layer_ptrs: fx.Int64,
         arg_peer_layer_strides: fx.Int64,
+        arg_p2p_drain_ack: fx.Int64,
         arg_dp_ptrs: fx.Int64,
         arg_telemetry: fx.Int64,
         layer_id: fx.Int32,
@@ -2923,13 +2986,10 @@ def _build_fused_lplb_eplb_direct_kernel(
                     for s in range_constexpr(ROUTE_LUT_SLOTS):
                         rep_idx = (fx.Int32(s) * new_rc_p) // fx.Int32(ROUTE_LUT_SLOTS)
                         st[h_lut_p + fx.Int32(s)] = st[h_l2p_p + rep_idx]
-                    n_multi_p = fx.Int32(0)
-                    for e in range(fx.Int32(0), e_log_p, fx.Int32(1)):
-                        e = fx.Int32(e)
-                        if st[rcnt_off_p + e] > fx.Int32(1):
-                            st[multi_off_p + n_multi_p] = e
-                            n_multi_p = n_multi_p + fx.Int32(1)
-                    st[fx.Int32(6)] = n_multi_p
+                    if rc_h_p == fx.Int32(1):
+                        n_multi_p = st[fx.Int32(6)]
+                        st[multi_off_p + n_multi_p] = hot_logical_p
+                        st[fx.Int32(6)] = n_multi_p + fx.Int32(1)
                 ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_IDLE)
                 t1_c = memrealtime()
                 tel[fx.Int32(TEL_COMMIT_CALLS)] = tel[
@@ -2951,8 +3011,22 @@ def _build_fused_lplb_eplb_direct_kernel(
                 src_slot = ms[fx.Int32(MIG_F_SRC_SLOT)]
                 dst_rank = ms[fx.Int32(MIG_F_DST_RANK)]
                 victim_slot = ms[fx.Int32(MIG_F_VICTIM_SLOT)]
+                mig_seq = fx.Int64(ms[fx.Int32(MIG_F_SEQ)])
+                p_ack = ptr_buf_tensor(arg_p2p_drain_ack, fx.Int64)
+
+                if dst_rank == fx.Int32(rank):
+                    comm_ops.fence_system_release()
+                    comm_ops.store_i64_global_system_monotonic(
+                        p_ack[fx.Int32(rank)], mig_seq
+                    )
 
                 if src_rank == fx.Int32(rank):
+                    dst_ack_ptr = p_ack[dst_rank]
+                    seen_ack = fx.Int64(comm_ops.load_i64_acquire(dst_ack_ptr))
+                    while seen_ack < mig_seq:
+                        rocdl.s_sleep(1)
+                        seen_ack = fx.Int64(comm_ops.load_i64_acquire(dst_ack_ptr))
+                    comm_ops.fence_system_acquire()
                     pptrs = ptr_buf_tensor(arg_peer_layer_ptrs, fx.Int64)
                     pstrides = ptr_buf_tensor(arg_peer_layer_strides, fx.Int64)
                     src_base = (cur_layer * fx.Int32(ws) + src_rank) * fx.Int32(4)
@@ -3034,7 +3108,7 @@ def _build_fused_lplb_eplb_direct_kernel(
                 did_lplb_update
                 & (state == fx.Int32(MIG_IDLE))
                 & (elect_interval >= fx.Int32(1))
-                & ((step_after % elect_interval) == fx.Int32(0))
+                & ((step_before % elect_interval) == fx.Int32(0))
             ):
                 lg = ptr_buf_tensor(arg_layer_gate, fx.Int32)
                 lg_base = layer_id * fx.Int32(2)
@@ -3122,14 +3196,16 @@ def _build_fused_lplb_eplb_direct_kernel(
                             >= total_ema * fx.Int64(skew_num)
                         )
                     )
-                    prev_streak = lg[lg_base]
-                    new_streak = (ema_ok & skew_ok).select(
-                        prev_streak + fx.Int32(1), fx.Int32(0)
-                    )
                     if tid == fx.Int32(0):
-                        lg[lg_base] = new_streak
-                        ms[fx.Int32(MIG_F_SKEW_STREAK)] = new_streak
+                        prev_streak = lg[lg_base]
+                        upd_streak = (ema_ok & skew_ok).select(
+                            prev_streak + fx.Int32(1), fx.Int32(0)
+                        )
+                        lg[lg_base] = upd_streak
+                        ms[fx.Int32(MIG_F_SKEW_STREAK)] = upd_streak
+                        _lds_store_i32(lds_work_i32 + fx.Int32(hot_red_off), upd_streak)
                     fx.barrier()
+                    new_streak = _lds_load_i32(lds_work_i32 + fx.Int32(hot_red_off))
 
                     gates_ok = (
                         ema_ok
@@ -3260,7 +3336,7 @@ def _build_fused_lplb_eplb_direct_kernel(
                                                 + fx.Int32(final_rloads_off)
                                                 + dr * fx.Int32(8)
                                             )
-                                            if (
+                                            if (dr_rl * fx.Int64(ws) <= total_ema) & (
                                                 (cand_pid < fx.Int32(0))
                                                 | (dr_rl < cand_rl)
                                                 | (
@@ -3361,9 +3437,54 @@ def _build_fused_lplb_eplb_direct_kernel(
                                         vic_pid = o_pid
                                         vic_pos = o_pos
 
+                            pred_ok = fx.Int32(0)
+                            if (vic_e >= fx.Int32(0)) & (src_pid_best >= fx.Int32(0)):
+                                dst_r_p = vic_pid // fx.Int32(epr)
+                                dst_rl_p = _lds_load_i64(
+                                    lds_work_i32
+                                    + fx.Int32(final_rloads_off)
+                                    + dst_r_p * fx.Int32(8)
+                                )
+                                hot_old_s = fx.Int64(hot_em) // fx.Int64(hot_rc)
+                                hot_new_s = fx.Int64(hot_em) // fx.Int64(
+                                    hot_rc + fx.Int32(1)
+                                )
+                                vic_old_s = fx.Int64(vic_em) // fx.Int64(vic_rc)
+                                vic_new_s = fx.Int64(vic_em) // fx.Int64(
+                                    vic_rc - fx.Int32(1)
+                                )
+                                vic_delta = vic_new_s - vic_old_s
+                                ok_flag = fx.Int32(1)
+                                if dst_rl_p - vic_old_s + hot_new_s >= max_rl:
+                                    ok_flag = fx.Int32(0)
+                                v_l2p_chk = l2p_off + vic_e * max_rep
+                                for j in range(fx.Int32(0), vic_rc, fx.Int32(1)):
+                                    j = fx.Int32(j)
+                                    if j != vic_pos:
+                                        p_rem = st[v_l2p_chk + j]
+                                        if p_rem >= fx.Int32(0):
+                                            r_rem = p_rem // fx.Int32(epr)
+                                            rl_rem = _lds_load_i64(
+                                                lds_work_i32
+                                                + fx.Int32(final_rloads_off)
+                                                + r_rem * fx.Int32(8)
+                                            )
+                                            if r_rem == max_r:
+                                                if (
+                                                    rl_rem
+                                                    - (hot_old_s - hot_new_s)
+                                                    + vic_delta
+                                                    >= max_rl
+                                                ):
+                                                    ok_flag = fx.Int32(0)
+                                            else:
+                                                if rl_rem + vic_delta >= max_rl:
+                                                    ok_flag = fx.Int32(0)
+                                pred_ok = ok_flag
                             ratio_ok = (
                                 (vic_e >= fx.Int32(0))
                                 & (src_pid_best >= fx.Int32(0))
+                                & (pred_ok != fx.Int32(0))
                                 & (
                                     fx.Int64(hot_em)
                                     * fx.Int64(vic_rc - fx.Int32(1))
@@ -3510,6 +3631,7 @@ def _build_fused_lplb_eplb_direct_kernel(
         arg_policy_cfg: fx.Int64,
         arg_peer_layer_ptrs: fx.Int64,
         arg_peer_layer_strides: fx.Int64,
+        arg_p2p_drain_ack: fx.Int64,
         arg_dp_ptrs: fx.Int64,
         arg_telemetry: fx.Int64,
         layer_id: fx.Int32,
@@ -3529,6 +3651,7 @@ def _build_fused_lplb_eplb_direct_kernel(
             arg_policy_cfg,
             arg_peer_layer_ptrs,
             arg_peer_layer_strides,
+            arg_p2p_drain_ack,
             arg_dp_ptrs,
             arg_telemetry,
             layer_id,
@@ -3662,17 +3785,27 @@ class AsyncExpertMigrator:
             self._staging_win = None
             self.local_staging_base = 0
             self.p2p_staging_base = None
-            self._ipc_meta_mem = comm.alloc_mem(4 * _IPC_META_REC_BYTES)
+            # 320 B for 4-region HIP IPC handle exchange + 64 B aligned drain_ack slot.
+            self._ipc_meta_mem = comm.alloc_mem(4 * _IPC_META_REC_BYTES + 64)
             self._ipc_meta_win = comm.register_window(
                 self._ipc_meta_mem.ptr, self._ipc_meta_mem.size
             )
+            from_gpu_ptr(
+                self._ipc_meta_mem.ptr, (self._ipc_meta_mem.size,), torch.uint8
+            ).zero_()
             self._ipc_meta_peers = peer_ptrs(
                 self.weight_dev_comm, self._ipc_meta_mem.ptr, self.world_size
+            )
+            self._drain_ack_peers = torch.tensor(
+                [p + 4 * _IPC_META_REC_BYTES for p in self._ipc_meta_peers],
+                dtype=torch.int64,
+                device=self.device,
             )
         else:
             self._ipc_meta_mem = None
             self._ipc_meta_win = None
             self._ipc_meta_peers = None
+            self._drain_ack_peers = None
             self._staging_mem = comm.alloc_mem(self.window_bytes)
             self._staging_win = comm.register_window(
                 self._staging_mem.ptr, self._staging_mem.size
@@ -3960,6 +4093,7 @@ class AsyncExpertMigrator:
                 fx.Int64(self.policy_cfg.data_ptr()),
                 fx.Int64(self.peer_layer_ptrs.data_ptr()),
                 fx.Int64(self.peer_layer_strides.data_ptr()),
+                fx.Int64(self._drain_ack_peers.data_ptr()),
                 fx.Int64(self.decode_primary_ptrs.data_ptr()),
                 fx.Int64(scratch_tel.data_ptr()),
                 fx.Int32(0),
@@ -4025,6 +4159,7 @@ class AsyncExpertMigrator:
                 fx.Int64(self.policy_cfg.data_ptr()),
                 fx.Int64(self.peer_layer_ptrs.data_ptr()),
                 fx.Int64(self.peer_layer_strides.data_ptr()),
+                fx.Int64(self._drain_ack_peers.data_ptr()),
                 fx.Int64(self.decode_primary_ptrs.data_ptr()),
                 fx.Int64(self.telemetry.data_ptr()),
                 fx.Int32(int(layer_id)),
@@ -4132,6 +4267,7 @@ class AsyncExpertMigrator:
                 fx.Int64(scratch_ms.data_ptr()),
                 fx.Int64(self.peer_layer_ptrs.data_ptr()),
                 fx.Int64(self.peer_layer_strides.data_ptr()),
+                fx.Int64(self._drain_ack_peers.data_ptr()),
                 fx.Int64(scratch_tel.data_ptr()),
                 fx.Int32(-1),
                 fx.Stream(st.cuda_stream),
@@ -4338,6 +4474,7 @@ class AsyncExpertMigrator:
                 fx.Int64(self.mig_state.data_ptr()),
                 fx.Int64(self.peer_layer_ptrs.data_ptr()),
                 fx.Int64(self.peer_layer_strides.data_ptr()),
+                fx.Int64(self._drain_ack_peers.data_ptr()),
                 fx.Int64(self.telemetry.data_ptr()),
                 fx.Int32(-1 if layer_id is None else int(layer_id)),
                 fx.Stream(st.cuda_stream),
