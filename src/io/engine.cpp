@@ -926,6 +926,18 @@ void IOEngine::BatchReadStrided(const MemDescVec& localDest, const BatchSizeVec&
     // The last row of an entry ends at off + (rows - 1) * pitch + size. Checked here, against the
     // registered lengths, so that every backend rejects a stray entry alike (RDMA checks its
     // regions too, but XGMI does not).
+    // HIP reads a pitch of 0 as "rows tightly packed", not as one row repeated, so XGMI would
+    // copy other bytes than the row-by-row backends, and past the extent checked below.
+    bool zeroPitch = false;
+    for (size_t k = 0; k < n && !zeroPitch; k++) {
+      zeroPitch = sizes[i][k] != 0 && rows[i][k] > 1 &&
+                  (localPitches[i][k] == 0 || remotePitches[i][k] == 0);
+    }
+    if (zeroPitch) {
+      status[i]->Update(StatusCode::ERR_INVALID_ARGS,
+                        "Engine strided batch read: zero pitch for an entry of more than one row");
+      continue;
+    }
     bool inRange = true;
     for (size_t k = 0; k < n && inRange; k++) {
       if (sizes[i][k] == 0 || rows[i][k] == 0) continue;

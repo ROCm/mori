@@ -378,6 +378,21 @@ def test_extent_overflow(xgmi_engine):
     _out_of_range(xgmi_engine, [(0, 0, 4 * KiB, 3, 4 * KiB, 1 << 63)])
 
 
+@pytest.mark.parametrize(
+    "local_pitch,remote_pitch", [(0, 8 * KiB), (8 * KiB, 0)], ids=["local", "remote"]
+)
+def test_zero_pitch_is_rejected(xgmi_engine, local_pitch, remote_pitch):
+    """HIP would take a pitch of 0 as packed rows and copy past the checked extent. An entry
+    of one row may still pass 0 (test_mixed_batch)."""
+    _, dst, src_mem, dst_mem = _alloc(xgmi_engine, SRC_GPU, DST_GPU, 1 << 20, 1 << 20)
+    block = (0, 0, 4 * KiB, 4, local_pitch, remote_pitch)
+    status = _read(xgmi_engine, dst_mem, src_mem, [block])
+    assert status.Failed(), "a zero pitch with several rows was accepted"
+    assert "zero pitch" in status.Message(), status.Message()
+    torch.cuda.synchronize(dst.device)
+    assert not dst.any(), "the destination was written despite the error"
+
+
 def test_extent_at_the_end_is_accepted(xgmi_engine):
     """An entry whose last row ends exactly at the registered length is fine."""
     _check_blocks(xgmi_engine, [(0, 0, 4 * KiB, 128, 4 * KiB, 8 * KiB)])
