@@ -685,7 +685,7 @@ def test_match_external_kv_connection_refused_raises():
         client.match_external_kv(["some-hash"])
 
 
-def test_report_external_kv_connection_refused_raises():
+def test_client_starts_without_its_master():
     cfg = UMBPConfig()
     cfg.dram.capacity_bytes = 8 * 1024 * 1024
     cfg.ssd.enabled = False
@@ -694,8 +694,8 @@ def test_report_external_kv_connection_refused_raises():
     dist.master_config.node_id = "report-refused"
     dist.master_config.node_address = "report-refused"
     cfg.distributed = dist
-    with pytest.raises(RuntimeError):
-        UMBPClient(cfg)
+    client = UMBPClient(cfg)  # joins a master once one answers
+    assert not client.report_external_kv_blocks(["some-hash"], UMBPTierType.DRAM)
 
 
 def test_large_batch_report_and_match(master_address):
