@@ -716,6 +716,18 @@ bool IsEnabled() { return env::IsEnvVarEnabled("MORI_EP_SIM_ENABLE"); }
 
 bool Available() { return FindRuntime() != nullptr; }
 
+// The node of a rank, for the time of the op only: MORI_EP_SIM_GPUS_PER_NODE lets the ranks of one
+// host stand for several nodes.
+static int NodeOf(const OpSpec& s) {
+  if (const char* v = std::getenv("MORI_EP_SIM_GPUS_PER_NODE"); v && *v) {
+    const int n = std::atoi(v);
+    if (n < 1) throw std::invalid_argument("MORI_EP_SIM_GPUS_PER_NODE must be a positive integer");
+    return s.rank / n;
+  }
+  const char* node = std::getenv("MORI_NODE_ID");
+  return node && *node ? std::atoi(node) : s.rank / std::max(1, s.gpuPerNode);
+}
+
 void Register(const OpSpec& s) {
   if (!Available()) throw std::runtime_error("MORI_EP_SIM_ENABLE=1 needs a simulated HIP runtime");
   const mori_sim_runtime_t& rt = Rt();
@@ -761,10 +773,7 @@ void Register(const OpSpec& s) {
   const size_t ints = 1 + s.world + static_cast<size_t>(s.maxTok) * s.topk;
   op->payload.resize(ints);
   const std::string key = "mori_ep_sim." + s.group;
-  const char* node = std::getenv("MORI_NODE_ID");
-  op->group =
-      rt.a2a_open(key.c_str(), s.world, s.rank,
-                  node && *node ? std::atoi(node) : s.rank / std::max(1, s.gpuPerNode), ints * 4);
+  op->group = rt.a2a_open(key.c_str(), s.world, s.rank, NodeOf(s), ints * 4);
   if (!op->group) throw std::runtime_error("EP sim: the runtime refused all-to-all group " + key);
   op->AddOutput(&op->vals, sizeof(op->vals));
   std::lock_guard<std::mutex> g(gMu);

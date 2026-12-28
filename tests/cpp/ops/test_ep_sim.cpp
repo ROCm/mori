@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,7 @@ struct Runtime {
   // posts[group * 8 + member]: that member's ops, seq = index + 1
   std::map<uint64_t, std::vector<Post>> posts;
   std::map<uint64_t, uint64_t> released;
+  std::map<uint64_t, int> node;
 } g;
 
 // A group handle names the member too, as one process holds both ranks here.
@@ -62,9 +64,10 @@ int RegisterReadHook(mori_sim_read_hook hook, void*) {
   g.hook = hook;
   return 0;
 }
-uint64_t A2aOpen(const char* key, int members, int me, int, size_t) {
+uint64_t A2aOpen(const char* key, int members, int me, int node, size_t) {
   EXPECT_EQ(members, kWorld);
   const int id = g.groups.emplace(key, static_cast<int>(g.groups.size()) + 1).first->second;
+  g.node[id * 8 + me] = node;
   return static_cast<uint64_t>(id) * 8 + me;
 }
 int A2aPost(mori_sim_call*, const mori_sim_a2a* m, uint64_t* seq) {
@@ -226,6 +229,20 @@ TEST(EpSim, OutputsAreThoseOfTheKernels) {
     EXPECT_EQ(Posts(r)[1].transposeOf, 1u) << "the rows of the dispatch, sent back";
     EXPECT_EQ(Posts(r)[1].rowBytes, 50);
   }
+}
+
+TEST(EpSim, RanksOfOneHostStandForSeveralNodes) {
+  auto nodes = [](const char* group) {
+    Rank a(0, group, {0, 1}), b(1, group, {0, 1});
+    const uint64_t id = g.groups.size() * 8;
+    return V{g.node[id], g.node[id + 1]};
+  };
+  EXPECT_EQ(nodes("one_node"), (V{0, 0}));
+  setenv("MORI_EP_SIM_GPUS_PER_NODE", "1", 1);
+  EXPECT_EQ(nodes("two_nodes"), (V{0, 1}));
+  setenv("MORI_EP_SIM_GPUS_PER_NODE", "x", 1);
+  EXPECT_THROW(nodes("bad"), std::invalid_argument);
+  unsetenv("MORI_EP_SIM_GPUS_PER_NODE");
 }
 
 TEST(EpSim, LaunchOfAnotherOpIsNotOurs) {
