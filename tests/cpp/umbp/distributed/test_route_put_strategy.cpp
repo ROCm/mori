@@ -51,6 +51,7 @@ constexpr uint64_t GB = 1024ULL * 1024 * 1024;
 
 using Algo = ConfigurableRoutePutStrategy::SelectAlgo;
 using Affinity = ConfigurableRoutePutStrategy::NodeAffinity;
+using Room = ConfigurableRoutePutStrategy::PutRoom;
 
 std::optional<RoutePutResult> SelectOne(ConfigurableRoutePutStrategy& strat,
                                         const std::vector<ClientRecord>& clients,
@@ -402,6 +403,88 @@ TEST(ConfigurableRoutePut, RandomWeightedDistributionSmoke) {
   const double frac_a = static_cast<double>(a) / n;
   EXPECT_GT(frac_a, 0.65);
   EXPECT_LT(frac_a, 0.92);
+}
+
+// A node with memory over a disk; the entry tier reports the free space of both, as a node does.
+ClientRecord TieredClient(const std::string& id, TierCapacity dram, TierCapacity ssd) {
+  auto client = MakeClient(id, id + "-addr", {});
+  client.logical_tier_capacities["warm"] = LogicalTierCapacity{
+      TierType::DRAM,
+      TierCapacity{dram.total_bytes + ssd.total_bytes, dram.available_bytes + ssd.available_bytes},
+      true};
+  if (ssd.total_bytes != 0) {
+    client.logical_tier_capacities["cold"] = LogicalTierCapacity{TierType::SSD, ssd, false};
+  }
+  return client;
+}
+
+double ShareOf(const std::string& id, Room room, const std::vector<ClientRecord>& clients,
+               uint64_t size = 1 << 20) {
+  ConfigurableRoutePutStrategy strat(Algo::kRandom, Affinity::kNone, /*rng_seed=*/7, room);
+  const size_t n = 4000;
+  size_t hits = 0;
+  for (const auto& r :
+       strat.SelectBatch("req", std::vector<uint64_t>(n, size), NoDedup(n), clients, {})) {
+    EXPECT_TRUE(r.has_value());
+    hits += r.has_value() && r->node_id == id;
+  }
+  return static_cast<double>(hits) / n;
+}
+
+// One node's memory is full above a large disk, the other's is half empty above a small one.
+TEST(RoutePutRoom, EntryTierFillsMemoryBeforeADiskTakesMore) {
+  const std::vector<ClientRecord> clients{
+      TieredClient("full", {940 * GB, 90 * GB}, {8000 * GB, 5000 * GB}),
+      TieredClient("empty", {1600 * GB, 810 * GB}, {100 * GB, 100 * GB})};
+  EXPECT_NEAR(ShareOf("empty", Room::kPool, clients), 0.15, 0.03);
+  EXPECT_NEAR(ShareOf("empty", Room::kEntryTier, clients), 0.90, 0.03);
+}
+
+// Both memories at their watermark: what they have free goes by their size, and so do the puts.
+TEST(RoutePutRoom, FullMemoriesShareThePutsByTheirSize) {
+  const std::vector<ClientRecord> clients{
+      TieredClient("small", {1000 * GB, 100 * GB}, {8000 * GB, 7000 * GB}),
+      TieredClient("large", {3000 * GB, 300 * GB}, {2000 * GB, 1000 * GB})};
+  EXPECT_NEAR(ShareOf("large", Room::kEntryTier, clients), 0.75, 0.03);
+}
+
+// A node that has to drop a block for every new one gets none while another has room.
+TEST(RoutePutRoom, ANodeWithAFullDiskIsPassedOver) {
+  const auto roomy = TieredClient("roomy", {940 * GB, 90 * GB}, {8000 * GB, 5000 * GB});
+  EXPECT_EQ(ShareOf("last", Room::kEntryTier,
+                    {roomy, TieredClient("last", {1600 * GB, 160 * GB}, {100 * GB, 3 * GB})}),
+            0.0);
+  // The same with no disk: 160 GiB free of 1600 is what a watermark leaves.
+  EXPECT_EQ(
+      ShareOf("last", Room::kEntryTier, {roomy, TieredClient("last", {1600 * GB, 160 * GB}, {})}),
+      0.0);
+  EXPECT_GT(
+      ShareOf("last", Room::kEntryTier, {roomy, TieredClient("last", {1600 * GB, 800 * GB}, {})}),
+      0.85);
+}
+
+TEST(RoutePutRoom, WithNoRoomBelowAnywhereItIsThePoolAgain) {
+  const std::vector<ClientRecord> clients{
+      TieredClient("a", {1000 * GB, 100 * GB}, {8000 * GB, 300 * GB}),
+      TieredClient("b", {1000 * GB, 100 * GB}, {100 * GB, 0})};
+  EXPECT_DOUBLE_EQ(ShareOf("a", Room::kEntryTier, clients), ShareOf("a", Room::kPool, clients));
+}
+
+// Free memory is used up within one batch as well: the rest goes elsewhere.
+TEST(RoutePutRoom, ABatchDeductsTheFreeMemory) {
+  ConfigurableRoutePutStrategy strat(Algo::kMostAvailable, Affinity::kNone, Room::kEntryTier);
+  const std::vector<ClientRecord> clients{
+      TieredClient("a", {100 * GB, 4 * GB}, {1000 * GB, 900 * GB}),
+      TieredClient("b", {100 * GB, 2 * GB}, {1000 * GB, 100 * GB})};
+  size_t a = 0;
+  const auto out =
+      strat.SelectBatch("req", std::vector<uint64_t>(6, 1 * GB), NoDedup(6), clients, {});
+  for (const auto& r : out) {
+    ASSERT_TRUE(r.has_value());
+    a += r->node_id == "a";
+  }
+  EXPECT_EQ(a, 4u);
+  EXPECT_EQ(strat.Describe(), "most_available/none/entry_tier");
 }
 
 // A small object skips a tier it is under the floor of, unless nothing else can take it.

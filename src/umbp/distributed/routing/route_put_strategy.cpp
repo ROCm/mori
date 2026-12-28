@@ -145,6 +145,42 @@ std::vector<PlacementSlot> CollectEligibleSlots(
   return slots;
 }
 
+// UMBP_ROUTE_PUT_ROOM=entry_tier.  A node's tier that takes puts reports the free space of every
+// tier it can spill into, so a large disk draws the puts and the memory above it has to push a
+// block down for each of them, while the memory of a node with a small disk stays empty.  Weigh
+// the tier's own free space instead, among the nodes that need not drop a block for a new one:
+// those with room below it, or, with nothing below, with a good part of it free.  If there is no
+// such node, the slots stay as they are.
+void WeighEntryTiers(const std::vector<ClientRecord>& candidates,
+                     std::vector<PlacementSlot>* slots) {
+  constexpr uint64_t kFullBelow = 20;  // under 1/20 free a tier below counts as full
+  constexpr uint64_t kFreeAlone = 4;   // over 1/4 free is above any watermark band
+  std::vector<PlacementSlot> roomy;
+  for (PlacementSlot slot : *slots) {
+    const ClientRecord& client = candidates[slot.index];
+    uint64_t total = 0;
+    uint64_t below = 0;
+    uint64_t below_free = 0;
+    if (slot.logical_tier.empty()) {
+      const auto tier = client.tier_capacities.find(slot.tier);
+      if (tier != client.tier_capacities.end()) total = tier->second.total_bytes;
+    } else {
+      total = client.logical_tier_capacities.at(slot.logical_tier).capacity.total_bytes;
+      for (const auto& [name, logical] : client.logical_tier_capacities) {
+        if (logical.put_eligible) continue;
+        below += logical.capacity.total_bytes;
+        below_free += logical.capacity.available_bytes;
+      }
+    }
+    const uint64_t own_free = slot.available - std::min(slot.available, below_free);
+    const uint64_t own_total = total - std::min(total, below);
+    if (below != 0 ? below_free < below / kFullBelow : own_free < own_total / kFreeAlone) continue;
+    slot.available = own_free + 1;  // never all zero
+    roomy.push_back(std::move(slot));
+  }
+  if (!roomy.empty()) *slots = std::move(roomy);
+}
+
 RoutePutResult MakeRouted(const ClientRecord& client, TierType tier,
                           std::string logical_tier = {}) {
   return RoutePutResult{
@@ -269,12 +305,13 @@ std::optional<RoutePutResult> SelectSsdForReclaim(
 
 }  // namespace
 
-ConfigurableRoutePutStrategy::ConfigurableRoutePutStrategy(SelectAlgo algo, NodeAffinity affinity)
-    : algo_(algo), affinity_(affinity) {}
+ConfigurableRoutePutStrategy::ConfigurableRoutePutStrategy(SelectAlgo algo, NodeAffinity affinity,
+                                                           PutRoom room)
+    : algo_(algo), affinity_(affinity), room_(room) {}
 
 ConfigurableRoutePutStrategy::ConfigurableRoutePutStrategy(SelectAlgo algo, NodeAffinity affinity,
-                                                           uint64_t rng_seed)
-    : algo_(algo), affinity_(affinity), seeded_(true), rng_(rng_seed) {}
+                                                           uint64_t rng_seed, PutRoom room)
+    : algo_(algo), affinity_(affinity), room_(room), seeded_(true), rng_(rng_seed) {}
 
 std::string ConfigurableRoutePutStrategy::Describe() const {
   std::string out = (algo_ == SelectAlgo::kRandom) ? "random" : "most_available";
@@ -291,6 +328,7 @@ std::string ConfigurableRoutePutStrategy::Describe() const {
       out += "none";
       break;
   }
+  if (room_ == PutRoom::kEntryTier) out += "/entry_tier";
   return out;
 }
 
@@ -376,6 +414,7 @@ std::optional<RoutePutResult> ConfigurableRoutePutStrategy::SelectByAlgo(
   std::vector<PlacementSlot> slots =
       CollectEligibleSlots(candidates, block_size, honor_floor, exclude_nodes);
   if (slots.empty()) return std::nullopt;
+  if (room_ == PutRoom::kEntryTier) WeighEntryTiers(candidates, &slots);
 
   size_t chosen = 0;
   if (algo_ == SelectAlgo::kRandom) {

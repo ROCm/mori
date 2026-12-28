@@ -53,8 +53,8 @@ int main(int argc, char** argv) {
       config.registry_config.max_missed_heartbeats, config.eviction_config.check_interval.count(),
       config.eviction_config.lease_duration.count());
 
-  MORI_UMBP_INFO("[Master] Resolved route-put strategy: select_algo={} node_affinity={}",
-                 config.route_put_algo, config.route_put_affinity);
+  MORI_UMBP_INFO("[Master] Resolved route-put strategy: select_algo={} node_affinity={} room={}",
+                 config.route_put_algo, config.route_put_affinity, config.route_put_room);
 
   mori::umbp::MasterServer server(std::move(config));
 

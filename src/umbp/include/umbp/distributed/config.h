@@ -133,6 +133,7 @@ struct MasterServerConfig {
   // FromEnvironment() alongside put_strategy.
   std::string route_put_algo = "most_available";
   std::string route_put_affinity = "none";
+  std::string route_put_room = "pool";
 
   // Composes ClientRegistryConfig::FromEnvironment() and
   // EvictionConfig::FromEnvironment().  listen_address is NOT read from env

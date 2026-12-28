@@ -79,23 +79,29 @@ class RoutePutStrategy {
       const std::unordered_set<std::string>& exclude_nodes) = 0;
 };
 
-/// UMBP_ROUTE_PUT_SELECT_ALGO and UMBP_ROUTE_PUT_NODE_AFFINITY configure placement independently.
+/// UMBP_ROUTE_PUT_SELECT_ALGO, UMBP_ROUTE_PUT_ROOM and UMBP_ROUTE_PUT_NODE_AFFINITY configure
+/// placement independently.
 class ConfigurableRoutePutStrategy : public RoutePutStrategy {
  public:
   enum class SelectAlgo { kMostAvailable, kRandom };
   enum class NodeAffinity { kNone, kSame, kLocal };
+  /// What of a tiered node counts as its free space: all tiers a put can end up in, or the
+  /// tier that takes puts alone.
+  enum class PutRoom { kPool, kEntryTier };
 
-  ConfigurableRoutePutStrategy(SelectAlgo algo, NodeAffinity affinity);
+  ConfigurableRoutePutStrategy(SelectAlgo algo, NodeAffinity affinity,
+                               PutRoom room = PutRoom::kPool);
   /// Test-only ctor: pins the RNG seed so capacity-weighted random draws are
   /// reproducible.  Production uses the thread_local RNG (no shared state).
-  ConfigurableRoutePutStrategy(SelectAlgo algo, NodeAffinity affinity, uint64_t rng_seed);
+  ConfigurableRoutePutStrategy(SelectAlgo algo, NodeAffinity affinity, uint64_t rng_seed,
+                               PutRoom room = PutRoom::kPool);
 
   std::vector<std::optional<RoutePutResult>> SelectBatch(
       const std::string& requester_node_id, const std::vector<uint64_t>& block_sizes,
       const std::vector<bool>& already_exists, std::vector<ClientRecord> candidates,
       const std::unordered_set<std::string>& exclude_nodes) override;
 
-  /// Human-readable "algo/affinity" for startup logging.
+  /// Human-readable "algo/affinity", with "/entry_tier" for that room, for startup logging.
   std::string Describe() const;
 
  private:
@@ -132,6 +138,7 @@ class ConfigurableRoutePutStrategy : public RoutePutStrategy {
 
   SelectAlgo algo_;
   NodeAffinity affinity_;
+  PutRoom room_;
   bool seeded_ = false;
   std::mt19937 rng_;
   std::mutex rng_mutex_;

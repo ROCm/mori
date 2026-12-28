@@ -201,6 +201,7 @@ MasterServerConfig MasterServerConfig::FromEnvironment() {
       GetEnvEnum("UMBP_ROUTE_PUT_SELECT_ALGO", "most_available", {"most_available", "random"});
   cfg.route_put_affinity =
       GetEnvEnum("UMBP_ROUTE_PUT_NODE_AFFINITY", "none", {"none", "same", "local"});
+  cfg.route_put_room = GetEnvEnum("UMBP_ROUTE_PUT_ROOM", "pool", {"pool", "entry_tier"});
 
   using Algo = ConfigurableRoutePutStrategy::SelectAlgo;
   using Affinity = ConfigurableRoutePutStrategy::NodeAffinity;
@@ -211,7 +212,9 @@ MasterServerConfig MasterServerConfig::FromEnvironment() {
   } else if (cfg.route_put_affinity == "local") {
     affinity = Affinity::kLocal;
   }
-  cfg.put_strategy = std::make_unique<ConfigurableRoutePutStrategy>(algo, affinity);
+  using Room = ConfigurableRoutePutStrategy::PutRoom;
+  const Room room = cfg.route_put_room == "entry_tier" ? Room::kEntryTier : Room::kPool;
+  cfg.put_strategy = std::make_unique<ConfigurableRoutePutStrategy>(algo, affinity, room);
   return cfg;
 }
 
