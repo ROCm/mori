@@ -7,6 +7,7 @@ SGLang/hicache integration layer. Not every `UMBP_*` variable the code
 reads is listed yet.
 
 See also:
+- [KV traffic capture and offline replay](kv-flow-replay.md) covers opt-in standalone `UMBP_FLOW_*` settings.
 - [`design-master-control-plane.md`](https://github.com/ROCm/mori/blob/main/src/umbp/doc/design-master-control-plane.md)
   — what each knob actually affects.
 - `src/umbp/include/umbp/common/env_time.h` — parser helpers

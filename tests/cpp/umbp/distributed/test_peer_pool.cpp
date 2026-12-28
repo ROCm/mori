@@ -43,6 +43,7 @@
 #include <utility>
 #include <vector>
 
+#include "flow_capture_test.h"
 #include "pool_rules_test_utils.h"
 #include "umbp/distributed/peer/backend/instrumented_backend.h"
 #include "umbp/distributed/peer/backend/mock_backend.h"
@@ -1378,6 +1379,40 @@ TEST(PeerPool, ClearWaitsForInFlightResolveAndLeavesNoStalePlacement) {
   clear.get();
   EXPECT_EQ(pool.PlacementBackend("clear-race"), std::nullopt);
   EXPECT_FALSE(registry.Get("dram")->Contains("clear-race"));
+}
+
+TEST(PeerPool, FlowSeparatesInternalMovesFromRequesterTraffic) {
+  constexpr uint64_t kPageSize = 64;
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kPageSize, 8);
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kPageSize, 8);
+  auto tiers = HotColdTiers(PoolOffloadTrigger::kOnEvict);
+  tiers.back().promote_trigger = PoolPromoteTrigger::kOnRead;
+  auto compiled = LogicalTierGraph::Compile(tiers, registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+
+  flow::test::Capture output;
+  auto session = flow::Session::StartFromEnv();
+  ASSERT_TRUE(session);
+  {
+    PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+    CommitKey(&pool, "moved");
+    auto evicted = pool.Evict({PoolEvictRequest{"moved", TierType::DRAM}}, PoolEvictMode::kReclaim);
+    ASSERT_EQ(evicted.front().outcome, PoolEvictOutcome::kDemotionQueued);
+    ASSERT_TRUE(WaitForKeyGone(&registry, "hot", "moved"));
+    ASSERT_TRUE(registry.Get("cold")->Contains("moved"));
+    CommitKey(&pool, "promoted", {}, "cold");
+    ASSERT_TRUE(pool.BatchResolve({"promoted"}, false).front().resolved.found);
+    ASSERT_TRUE(WaitForKey(&registry, "hot", "promoted"));
+    pool.ClearLocal();
+  }
+  session.reset();
+  const auto rows = output.Read();
+  EXPECT_NE(rows.find(R"(["demote","P0",1,64,0,0,0])"), std::string::npos) << rows;
+  EXPECT_NE(rows.find(R"(["promote","P0",1,64,0,0,0])"), std::string::npos) << rows;
+  EXPECT_EQ(rows.find("store_read"), std::string::npos);
+  EXPECT_EQ(rows.find("store_write"), std::string::npos);
 }
 
 TEST(PeerPool, ReadPromotesColdKeyWithoutDeletingSource) {

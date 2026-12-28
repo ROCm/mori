@@ -39,6 +39,7 @@
 #include <thread>
 #include <tuple>
 
+#include "flow_capture_test.h"
 #include "umbp/common/device_gather.h"
 #include "umbp/common/host_registration.h"
 #include "umbp/distributed/master/master_server.h"
@@ -208,6 +209,27 @@ TEST_F(SimTest, PlatformPreservesRegionSplittingAndNumaPlacement) {
     ASSERT_TRUE(backend->BatchCommit({{slot.slot_id, key}}).front().success);
     EXPECT_TRUE(backend->Contains(key));
   }
+}
+
+TEST_F(SimTest, FlowFollowsStandaloneServerLifecycle) {
+  flow::test::Capture output;
+  ASSERT_FALSE(flow::Enabled());
+  auto client = Client(Config(), /*use_standalone=*/true);
+  ASSERT_TRUE(flow::Enabled());
+  const auto ptr = Buffer(2 * kPage);
+  ASSERT_TRUE(client->RegisterMemory(ptr, 2 * kPage));
+  ASSERT_EQ(client->BatchPutRanges({"one"}, {kPage}, {{ptr}}, {{kPage}}, {{0}}),
+            std::vector<bool>{true});
+  ASSERT_EQ(client->BatchGetRanges({"one"}, {{ptr + kPage}}, {{128}}, {{32}}),
+            std::vector<bool>{true});
+  client->Close();
+  client.reset();
+  servers_.clear();
+  EXPECT_FALSE(flow::Enabled());
+  const auto rows = output.Read();
+  EXPECT_NE(rows.find(R"("phase":"stop")"), std::string::npos);
+  EXPECT_NE(rows.find(R"(["store_write","P0",1,4096,0,0,0])"), std::string::npos) << rows;
+  EXPECT_NE(rows.find(R"(["store_read","P0",1,128,0,0,0])"), std::string::npos) << rows;
 }
 
 TEST_P(SimApiTest, PublicApisNeverAccessPayloadAndRecordOutcomes) {
@@ -1312,6 +1334,34 @@ TEST_P(SimClusterApiTest, PublicShareAndRangedOffloadRunRealControlRpcs) {
   EXPECT_FALSE(reader->Get("shared", ptr_, 2 * kPage));
   EXPECT_FALSE(reader->Get("offload", ptr_, 4 * kPage));
   EXPECT_FALSE(reader->Get("ranged-offload", ptr_, 4 * kPage));
+}
+
+TEST_F(SimClusterTest, FlowAttributesRangedBytesToRemoteOwnerAtRequester) {
+  auto owner = Client(Node("private-node", 64), false);
+  ASSERT_TRUE(owner->RegisterMemory(ptr_, 64 * kPage));
+  ASSERT_TRUE(owner->Put("shared", ptr_, 2 * kPage));
+  ASSERT_TRUE(owner->Flush());
+  // One page at the requester forces the four-page offload to the owner.
+  auto reader = Client(Node("reader", 1), false);
+  ASSERT_TRUE(reader->RegisterMemory(ptr_, 64 * kPage));
+  ASSERT_TRUE(Await([&] { return reader->Exists("shared"); }));
+
+  flow::test::Capture output;
+  auto session = flow::Session::StartFromEnv();
+  ASSERT_TRUE(session);
+  ASSERT_EQ(reader->BatchGetRanges({"shared"}, {{ptr_, ptr_ + kPage}}, {{128, 128}},
+                                   {{kPage - 64, 2 * kPage - 128}}),
+            std::vector<bool>{true});
+  ASSERT_EQ(reader->BatchPutRanges({"ranged-offload"}, {4 * kPage}, {{ptr_, ptr_ + 2 * kPage}},
+                                   {{2 * kPage, 2 * kPage}}, {{0, 2 * kPage}}),
+            std::vector<bool>{true});
+  session.reset();
+  // Both peers share a process in this fixture. Only the requester executes
+  // the ranged API, so these two directional counts remain unambiguous.
+  const auto rows = output.Read();
+  EXPECT_NE(rows.find(R"(["store_read","D0",1,256,0,0,0])"), std::string::npos) << rows;
+  EXPECT_NE(rows.find(R"(["store_write","D0",1,16384,0,0,0])"), std::string::npos) << rows;
+  EXPECT_EQ(rows.find("private-node"), std::string::npos);
 }
 
 TEST_P(SimClusterApiTest, RemoteRangedIoRequiresScratch) {

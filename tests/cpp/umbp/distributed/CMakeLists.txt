@@ -360,6 +360,9 @@ target_link_options(test_l1_hsa_copy PRIVATE -Wl,--wrap=hipMemcpyAsync)
 target_compile_features(test_l1_hsa_copy PRIVATE cxx_std_17)
 add_test(NAME test_l1_hsa_copy COMMAND test_l1_hsa_copy)
 
+umbp_add_gtest_binary(test_flow_capture umbp_l1)
+add_test(NAME test_flow_capture COMMAND test_flow_capture)
+
 umbp_add_gtest_binary(test_l1_peer umbp_l1)
 add_test(NAME test_l1_peer COMMAND test_l1_peer)
 

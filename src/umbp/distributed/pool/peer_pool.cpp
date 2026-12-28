@@ -32,6 +32,7 @@
 #include <utility>
 
 #include "umbp/common/env_time.h"
+#include "umbp/common/flow_capture.h"
 #include "umbp/common/parallel_for.h"
 #include "umbp/distributed/range_map.h"
 
@@ -404,6 +405,12 @@ void PeerPool::FinishTransitionLocked(const TransitionJob& job,
   }
   for (const auto& [tier, bytes] : result.bytes_written) {
     transition_metrics_.write_bytes[TierTypeName(tier)] += bytes;
+    if (flow::Enabled() && source && bytes) {
+      if (source->Tier() == TierType::DRAM && tier == TierType::SSD)
+        flow::Record(flow::Event::Demote, {1, bytes});
+      if (source->Tier() == TierType::SSD && tier == TierType::DRAM)
+        flow::Record(flow::Event::Promote, {1, bytes});
+    }
   }
   // Success means the executor verified a target copy, including a reused one.
   // The write counters above track actual transfers even if a clear discards the copy.
