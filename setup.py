@@ -1143,12 +1143,18 @@ def _sync_bundled_scripts() -> None:
                 os.chmod(dst, os.stat(dst).st_mode | 0o111)
         except OSError as exc:
             print(f"[mori] WARN: failed to bundle {name}: {exc}")
+    skills = here / "python" / "mori" / "skills"
+    if (here / ".claude" / "skills").is_dir():
+        # Start empty: a skill that is no longer bundled must not stay in the wheel.
+        shutil.rmtree(skills, ignore_errors=True)
     for name in _BUNDLED_SKILLS:
         src = here / ".claude" / "skills" / name
-        dst = here / "python" / "mori" / "skills" / name
-        if src.is_dir():
-            shutil.rmtree(dst, ignore_errors=True)
-            shutil.copytree(src, dst)
+        if not src.is_dir():
+            continue
+        try:
+            shutil.copytree(src, skills / name, dirs_exist_ok=True)
+        except OSError as exc:
+            print(f"[mori] WARN: failed to bundle skill {name}: {exc}")
 
 
 _sync_bundled_scripts()

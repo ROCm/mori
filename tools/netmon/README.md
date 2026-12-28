@@ -91,7 +91,7 @@ Multi-node: `mori record PEER... -d 30s` does it over ssh without a shared direc
 recorder per node with a shared output path, e.g.
 
 ```
-ainic-netmon record -o /shared/exp42/{host} -d 120s     # on every node
+ainic-netmon record -o /shared/exp42/{host} -d 120s --yes   # on every node; srun, pdsh, ssh: no terminal to ask
 ```
 
 `--tag KEY=VALUE` stores free-form labels in `nic_meta.json`; the tools do not interpret them.

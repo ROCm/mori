@@ -203,11 +203,20 @@ if $DRY_RUN; then
     log_warn() { echo "    # $*"; }   # what a real run would warn of, between its commands
 fi
 
+# <RDMA device> -> its PCI vendor id, as in env_check.sh: "device" can be an auxiliary device
+# (.../0000:c1:00.0/ionic.rdma.0) with no "vendor" node, so walk up to the PCI one.
+ib_pci_vendor() {
+    local p; p=$(readlink -f "/sys/class/infiniband/$1/device" 2>/dev/null)
+    while [[ "$p" == /sys/devices/* ]]; do
+        cat "$p/vendor" 2>/dev/null && return
+        p=${p%/*}
+    done
+}
+
 query_by_vendor() {
-    local vid="$1" dev vendor
+    local vid="$1" dev
     for dev in $(ibv_devices 2>/dev/null | awk 'NR>2 && NF {print $1}'); do
-        vendor=$(cat "/sys/class/infiniband/$dev/device/vendor" 2>/dev/null)
-        [[ "$vendor" == "$vid" ]] && echo "$dev"
+        [[ "$(ib_pci_vendor "$dev")" == "$vid" ]] && echo "$dev"
     done
 }
 query_ionic_devices() { query_by_vendor "$IONIC_VENDOR_ID"; }
@@ -675,7 +684,7 @@ unset -f ionic_setup_pfc ionic_setup_dcqcn ionic_mori_env_setup \
          mlx5_setup_pfc mlx5_setup_dcqcn mlx5_mori_env_setup \
          _bnxt_cc_write _bnxt_cnp_service_type _bnxt_dcb_clear_app \
          _validate_uint_range _load_ionic_config \
-         query_by_vendor query_ionic_devices query_bnxt_devices query_mlx5_devices \
+         ib_pci_vendor query_by_vendor query_ionic_devices query_bnxt_devices query_mlx5_devices \
          ionic_list_ports preview_header log_ok log_warn die
 unset IONIC_VENDOR_ID BNXT_VENDOR_ID MLX_VENDOR_ID IONIC_DEVS BNXT_DEVS MLX5_ROCE_DEVS \
       IONIC_ROCE_PRIO IONIC_ROCE_DSCP IONIC_CNP_PRIO IONIC_CNP_DSCP \

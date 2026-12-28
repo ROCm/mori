@@ -41,17 +41,26 @@ constexpr double kBusy = 0.8;
 
 // What was sent over one link, or the sum of several.
 struct Series {
-  double avg = 0;            // bytes/s
+  double avg = 0;            // bytes/s, NaN without data
   double coverage = 1;       // share of the window sampled finely enough
-  double capacity = 0;       // bytes/s
+  double capacity = 0;       // bytes/s, of all the links
+  int no_data = 0;           // links without one valid interval: not in the other numbers
   std::vector<double> bins;  // bytes/s per kBin, NaN where nothing is known
 
+  // A bin that one link lacks stays unknown in the sum: without that link it would look like a
+  // dip. A link without any data is left out instead, or it would hide all the others.
   void Add(const Series& o) {
-    if (bins.empty()) bins.assign(o.bins.size(), 0);
-    avg += o.avg;
-    coverage = std::min(coverage, o.coverage);
     capacity += o.capacity;
-    for (size_t i = 0; i < bins.size(); ++i) bins[i] += o.bins[i];
+    no_data += o.no_data;
+    if (bins.empty() || std::isnan(avg)) {  // the first one, or the first one with data
+      avg = o.avg;
+      coverage = o.coverage;
+      bins = o.bins;
+    } else if (!std::isnan(o.avg)) {
+      avg += o.avg;
+      coverage = std::min(coverage, o.coverage);
+      for (size_t i = 0; i < bins.size(); ++i) bins[i] += o.bins[i];
+    }
   }
 };
 
@@ -112,6 +121,7 @@ GpuSummary Measure(const GpuFile& f, uint64_t origin_ns, double from, double to)
     const Acc& a = acc[p];
     Series s;
     s.avg = a.seconds > 0 ? a.bytes / a.seconds : NAN;
+    s.no_data = a.seconds > 0 ? 0 : 1;
     s.coverage = std::min(1.0, a.fine_seconds / (to - from));
     s.capacity = h.link_max;
     s.bins.resize(n);
@@ -197,6 +207,7 @@ std::vector<std::string> Flags(const GpuSummary& g) {
   if (std::isnan(g.sent.avg)) return {"no_data"};
   if (std::min(g.sent.coverage, g.received.coverage) < kMinCoverage) f.push_back("low_coverage");
   if (g.dropped) f.push_back("invalid_intervals");
+  if (g.sent.no_data || g.received.no_data) f.push_back("link_without_data");
   if (!g.received_known) f.push_back("peer_not_recorded");
   return f;
 }

@@ -1270,6 +1270,16 @@ class RecordTests(Base):
             self.assertIn(ip, (self.tmp / "out" / ip / "nic_meta.json").read_text())
         self.assertEqual(sorted(p.name for p in (self.tmp / "out").iterdir()), [*peers])
 
+    def test_this_host_named_as_a_peer(self):
+        # both recordings would go to one directory: refused before anything is recorded
+        me = os.uname().nodename.split(".")[0]
+        with self.assertRaises(SystemExit) as e:
+            self.record(me, "--yes")
+        self.assertEqual(e.exception.code, 2)
+        self.assertFalse((self.tmp / "out").exists())
+        rc, reports, err = self.record(me, "--no-local", "--yes")
+        self.assertEqual((rc, len(reports)), (0, 1), err)
+
     def test_the_one_file_is_mori_record_too(self):
         cmd = [sys.executable, str(TOOLS / "mori_probe.py")]
         for mode, usage in ((["--record"], b"mori record"), ([], b"mori check --json")):
@@ -1309,25 +1319,28 @@ case "$name $*" in
 esac
 exit 0
 """
-# Device names carry their vendor; everything else is the real cat.
+# The vendor of the PCI devices READLINK names; everything else is the real cat.
 CAT = r"""#!/bin/bash
 dev=${1#/sys/class/infiniband/}
 case "$1" in
-  */ionic*/device/vendor) echo 0x1dd8 ;;
-  */bnxt*/device/vendor) echo 0x14e4 ;;
-  */mlx5*/device/vendor) echo 0x15b3 ;;
+  /sys/devices/*:?7:00.1/vendor) echo 0x1dd8 ;;
+  /sys/devices/*:b?:00.0/vendor) echo 0x14e4 ;;
+  /sys/devices/*:0?:00.0/vendor) echo 0x15b3 ;;
   */mlx5*/ports/1/link_layer) echo Ethernet ;;
   */bnxt*/ports/1/gid_attrs/ndevs/0) echo "eth_${dev%%/*}" ;;
-  /sys/*) ;;
+  /sys/*) exit 1 ;;
   *) exec /bin/cat "$@" ;;
 esac
 """
-# The netdev and the PCI address of an mlx5 device; ionic_1 is on the card PORTS has at 16.
+# The netdev and the PCI device of an RDMA device. ionic_1 is on the card PORTS has at 16; its
+# "device" is an auxiliary device, which has no "vendor" of its own.
 READLINK = r"""#!/bin/bash
 dev=${2#/sys/class/infiniband/} dev=${dev%%/*}
 case "$2" in
   */mlx5*/device/net/*) echo "/sys/devices/pci0000:00/net/eth_$dev" ;;
   */mlx5*/device) echo "/sys/devices/pci0000:00/0000:0${dev##*_}:00.0" ;;
+  */bnxt*/device) echo "/sys/devices/pci0000:00/0000:b${dev##*re}:00.0" ;;
+  */ionic_1/device) echo "/sys/devices/pci0000:00/0000:16:00.0/0000:17:00.1/ionic.rdma.0" ;;
   */ionic*/device) echo "/sys/devices/pci0000:00/0000:${dev##*_}6:00.0/0000:${dev##*_}7:00.1" ;;
   *) exec /usr/bin/readlink "$@" ;;
 esac

@@ -2241,6 +2241,10 @@ def record_body(args, p, report):
         targets.insert(0, None)
     if not targets:
         p.error("no host to record")
+    # Each host's recording gets a directory of this name.
+    folders = [t or os.uname().nodename.split(".")[0] for t in targets]
+    if len(set(folders)) != len(folders):
+        p.error("the same host is given twice (this host is included by default)")
     if not args.binary or not args.binary.is_file():
         p.error(
             "no ainic-netmon here",
@@ -2277,7 +2281,7 @@ def record_body(args, p, report):
             out.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             p.error(str(exc), "cannot_write")
-        dirs = [out / (t or os.uname().nodename.split(".")[0]) for t in targets]
+        dirs = [out / f for f in folders]
         if any(d.exists() for d in dirs):
             p.error(f"{out} already has a recording", "cannot_write")
         why = list(

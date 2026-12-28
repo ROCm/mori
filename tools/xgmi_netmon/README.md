@@ -33,8 +33,8 @@ with those of `ainic-netmon` (`.github/workflows/netmon.yml`).
 ```
 examples/monitoring/netmon/up.sh /tmp/netmon-data    # shared stack, :8428 + :3000; local disk, not NFS
 xgmi-netmon list                                     # GPUs, XGMI port -> peer GPU, link max
-xgmi-netmon record -o /shared/exp42/{host} -d 60s    # record only
-xgmi-netmon record -o /shared/exp42/{host} --push http://127.0.0.1:8428   # and show live
+xgmi-netmon record -o /shared/exp42/{host} -d 60s --yes    # record only
+xgmi-netmon record -o /shared/exp42/{host} --push http://127.0.0.1:8428 --yes   # and show live
 xgmi-netmon import /shared/exp42/nodeA /shared/exp42/nodeB [--replace]
 examples/monitoring/netmon/down.sh                         # keeps the data directory
 xgmi-netmon summary /shared/exp42/nodeA [--json] [--window 10,20] [--bins 1]   # no stack needed
@@ -64,7 +64,8 @@ xgmi-netmon summary /shared/exp42/nodeA [--json] [--window 10,20] [--bins 1]   #
   of the time above 80 % of the capacity, and the coverage. `--json` prints `xgmi.summary/v1` for
   scripts and agents, `--bins` adds a time series. Same interval rules as `import`. Flags:
   `low_coverage` (under 90 %: short peaks may be missing), `invalid_intervals` (a counter went down
-  or was not physical), `peer_not_recorded` (received is unknown), `no_data`.
+  or was not physical), `link_without_data` (a link had no valid interval: sent or received leaves
+  it out and may be too low), `peer_not_recorded` (received is unknown), `no_data`.
 - View: `ssh -L 3000:127.0.0.1:3000 <grafana host>`, open `http://localhost:3000`, pick
   experiment, host and the time range.
 

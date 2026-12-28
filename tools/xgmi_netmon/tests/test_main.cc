@@ -558,14 +558,15 @@ void TestImport() {
 }
 
 // Two linked GPUs for 1 s: GPU 0 sends 10 GB/s, 60 GB/s during [0.5, 0.52); GPU 1 sends nothing.
-void WriteRecordings(const fs::path& dir, bool gap) {
+// bad_link: they have a second link, and GPU 0's write counter on it only goes down.
+void WriteRecordings(const fs::path& dir, bool gap, bool bad_link = false) {
   fs::create_directories(dir);
   for (int gpu = 0; gpu < 2; ++gpu) {
     Gpu g;
     g.idx = gpu;
     g.card = "card" + std::to_string(gpu);
     g.link_max = 72e9;
-    for (int i = 0; i < kNumLinks; ++i) g.peer[i] = i == 1 ? 1 - gpu : -1;
+    for (int i = 0; i < kNumLinks; ++i) g.peer[i] = i == 1 || (bad_link && i == 2) ? 1 - gpu : -1;
     const FileHeader h = MakeHeader(g, "h1", "e1", 2000000);
     std::ofstream f(dir / ("xgmi_gpu" + std::to_string(gpu) + ".bin"), std::ios::binary);
     f.write(reinterpret_cast<const char*>(&h), sizeof(h));
@@ -573,8 +574,9 @@ void WriteRecordings(const fs::path& dir, bool gap) {
     for (uint64_t i = 0; i <= 500; ++i) {  // one record per 2 ms
       if (i > 0 && gpu == 0) kb += (i > 250 && i <= 260 ? 60e9 : 10e9) * 0.002 / 1024;
       if (gap && i > 300 && i < 450) continue;
-      const Record r = MakeRecord(1700000000000000000ull + i * 2000000, 1000 + i * 200000, 0,
-                                  static_cast<uint64_t>(kb));
+      Record r = MakeRecord(1700000000000000000ull + i * 2000000, 1000 + i * 200000, 0,
+                            static_cast<uint64_t>(kb));
+      if (bad_link && gpu == 0) r.s.wr[2] = 1000 - i;
       f.write(reinterpret_cast<const char*>(&r), sizeof(r));
     }
   }
@@ -618,6 +620,26 @@ void TestSummary() {
   CHECK(Summarize(b, &out, &err));
   CHECK(has("\"avg\": 11.000") && has("\"coverage\": 0.700") &&
         has("\"flags\": [\"low_coverage\"]"));
+
+  // one of two links without a valid interval: left out and flagged at both ends, it does not hide
+  // the other one
+  WriteRecordings(t.path / "c", false, true);
+  SummaryOptions c;
+  c.dirs = {(t.path / "c").string()};
+  c.json = true;
+  CHECK(Summarize(c, &out, &err));
+  const std::string rest =
+      "{\"avg\": 11.000, \"p99\": 60.000, \"peak_10ms\": 60.000, \"above_80pct_capacity\": 0.000, "
+      "\"coverage\": 1.000}";
+  CHECK(has(("\"sent_gbytes_per_s\": " + rest).c_str()));
+  CHECK(has(("\"received_gbytes_per_s\": " + rest).c_str()));
+  CHECK(has("\"flags\": [\"invalid_intervals\", \"link_without_data\"]"));
+  CHECK(has("\"flags\": [\"link_without_data\"]"));
+  CHECK(has("\"capacity_gbytes_per_s\": 144.000"));
+  // nothing of any link: the GPU has no data, and what the other one received is unknown
+  fs::resize_file(t.path / "c" / "xgmi_gpu0.bin", sizeof(FileHeader) + sizeof(Record));
+  CHECK(Summarize(c, &out, &err));
+  CHECK(has("\"flags\": [\"no_data\"]") && has("\"received_gbytes_per_s\": {\"avg\": null"));
 
   // without GPU 1's file, what GPU 0 received is unknown, not zero
   fs::remove(t.path / "a" / "xgmi_gpu1.bin");
