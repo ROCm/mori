@@ -15,7 +15,8 @@ description: >-
   queues per peer slow or stalling (MORI_SDMA_ALIGN_DEVICE_DOORBELL); (8) ROCm 7.14 shmem VMM
   heap losing memory, or hipMemSetAccess invalid argument on an import; (9) ROCm 10 shmem VMM
   heap import failing with hipError 1 at the open-file limit; (10) free memory low right after
-  a VMM release (ROCm 7.2.x, kernel 5.15).
+  a VMM release (ROCm 7.2.x, kernel 5.15); (11) one AINIC fails every ibv_reg_mr with ENODEV
+  though its port is ACTIVE, and its DCQCN reads Disabled.
 ---
 
 # MORI Known Issues
@@ -826,6 +827,50 @@ init/finalize loop.
 **What MORI does:** nothing at run time. Tests that compare free memory before and after
 (`_settled_free_memory` in `tests/python/shmem/test_api.py`) poll until it stops rising, for
 at most 2 s.
+
+---
+
+## Issue 11 — AINIC: the driver gave up on a NIC whose port is still up
+
+**Affects:** everything that uses RDMA on that NIC, for all users, until its RDMA device is
+recreated. AMD Pollara (AINIC); the code is the same in the ionic drivers 25.11.1 and 26.03.3.
+
+**Root cause:** the `ionic_rdma` driver sends commands such as "create a memory region" to the
+NIC through admin queues. If one command takes longer than `admincmd_timeout` (2 s), the driver
+shuts down all admin queues of that NIC. It opens them only when it creates the RDMA device, so
+the NIC does not recover by itself. By itself this is no sign of broken hardware.
+
+**Symptoms:**
+
+- `ibv_reg_mr` fails at once with `ENODEV` (19, "No such device"), for any size, on this NIC only.
+- The port is ACTIVE, the GID is there and `ibv_devices` lists the NIC.
+- `nicctl show dcqcn` says `Disabled` for it, and its `hw_counters` cannot be read. `mori setup`
+  does not help.
+
+**Detection:**
+
+```bash
+mori check --json --only rdma.register    # registers 4 KB on each NIC; no root
+sudo grep -H admin_state /sys/kernel/debug/ionic/*/lif0/rdma/info    # 0 active, 2 shut down
+sudo dmesg -T | grep -E 'ionic.*(admin command timed out|admin timeout was set)'    # when
+```
+
+The kernel log also dumps the commands that were waiting. Match the time with the jobs then on
+the host.
+
+**Known trigger:** seen once, not reproduced. A job registered several regions of 1.81 GiB on
+4 KiB pages at the same time: 475136 page entries each, while firmware before 1.117.5-a-190
+translates only 2^18 (262144) per region. Those registrations were the commands that timed out.
+
+**Fix:** by an admin, with no job on the host, as either affects it: unbind and bind the NIC's PCI
+device from the `ionic` driver, or reboot. The rebind follows from the driver's source and was not
+tried. Then repeat the detection and `mori check --json --only qos,dcqcn`.
+
+**Workaround:**
+
+- Until then, leave the NIC out: `MORI_RDMA_DEVICES=^ionic_7` on every host of the job.
+- To avoid it, back large host buffers with hugepages, or register at most 1 GiB per region on
+  4 KiB pages. For UMBP: `UMBP_DRAM_USE_HUGEPAGES`, or `UMBP_DRAM_MAX_MR_BYTES=1073741824`.
 
 ---
 

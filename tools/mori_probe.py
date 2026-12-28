@@ -167,6 +167,7 @@ class Host:
                     if re.match(r"^[0-9a-f]{4}:[0-9a-f]{2}:", part):
                         self.pci[part] = dev
         self._nicctl = {}
+        self._registers = None
 
     def add(self, cid, status, summary, evidence=None, reason=None, next=None):
         c = {"id": cid, "status": status, "summary": summary}
@@ -181,6 +182,25 @@ class Host:
     def skip(self, ids, reason, summary):
         for i in ids:
             self.add(i, "skipped", summary, reason=reason, next=AS_ROOT.get(reason))
+
+    def registers(self):
+        """({device: None, or the call and errno that failed}, None) or ({}, (reason, message))."""
+        if self._registers is None:
+            rc, out = run(
+                [sys.executable or "python3", "-I", "-c", REGISTER, *self.devs]
+            )
+            got = dict(re.findall(r"^(\S+)\t(.*)$", out, re.M))
+            if rc == 0:
+                self._registers = {d: e or None for d, e in got.items()}, None
+            elif rc == 3:
+                self._registers = {}, (
+                    "no_libibverbs",
+                    "libibverbs.so.1 is not installed",
+                )
+            else:
+                why = "did not finish in time" if rc == 124 else f"ended with {rc}"
+                self._registers = {}, ("test_failed", f"registering memory {why}")
+        return self._registers
 
     def nicctl(self, *args):
         """({device: text of its block}, None) or ({}, (reason, message))."""
@@ -213,6 +233,55 @@ class Host:
         first = (out.strip().splitlines() or ["no output"])[0][:200]
         return {}, ("unparsed", f"cannot read nicctl output (exit {rc}): {first}")
 
+
+# Registers 4 KB on each NIC named in argv; one line per NIC libibverbs sees. In a process of its
+# own: a hang or crash in the NIC's library must not take the checks with it.
+REGISTER = """
+import ctypes, errno, mmap, sys
+from ctypes import POINTER, byref, c_char_p, c_int, c_size_t, c_void_p
+try:
+    lib = ctypes.CDLL("libibverbs.so.1", use_errno=True)
+except OSError:
+    sys.exit(3)
+def verb(name, res, *args):
+    fn = getattr(lib, "ibv_" + name)
+    fn.restype, fn.argtypes = res, args
+    def call(*a):
+        ctypes.set_errno(0)
+        return fn(*a)
+    return call
+devices = verb("get_device_list", POINTER(c_void_p), POINTER(c_int))
+name = verb("get_device_name", c_char_p, c_void_p)
+open_device = verb("open_device", c_void_p, c_void_p)
+alloc_pd = verb("alloc_pd", c_void_p, c_void_p)
+reg_mr = verb("reg_mr", c_void_p, c_void_p, c_void_p, c_size_t, c_int)
+dereg_mr = verb("dereg_mr", c_int, c_void_p)
+dealloc_pd = verb("dealloc_pd", c_int, c_void_p)
+close_device = verb("close_device", c_int, c_void_p)
+buf = mmap.mmap(-1, 4096)
+addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+def test(dev):
+    def failed(call):
+        e = ctypes.get_errno()
+        return f"{call}: {errno.errorcode.get(e, e)}"
+    ctx = open_device(dev)
+    if not ctx:
+        return failed("open_device")
+    pd = alloc_pd(ctx)
+    if not pd:
+        return failed("alloc_pd")
+    mr = reg_mr(pd, addr, 4096, 1)
+    if not mr:
+        return failed("reg_mr")
+    dereg_mr(mr), dealloc_pd(pd), close_device(ctx)
+    return ""
+n = c_int()
+found = devices(byref(n))
+for i in range(n.value):
+    dev = name(found[i]).decode()
+    if dev in sys.argv[1:]:
+        print(dev, test(found[i]), sep="\\t", flush=True)
+"""
 
 # next.run_by -> what the command asks of whoever reads the result. Values are only ever
 # added: a saved result keeps its meaning, and a reader takes one it does not know for "human".
@@ -411,6 +480,46 @@ def check_userspace(h):
         )
     else:
         h.add("rdma.userspace", "pass", f"libibverbs sees all {len(h.devs)} NICs")
+
+
+@reports("rdma.register")
+def check_register(h):
+    """The one thing here that asks the NIC itself: a NIC whose driver gave up on it still has
+    an ACTIVE port, its GID and its place in `ibv_devices`."""
+    got, err = h.registers()
+    if err:
+        h.skip(["rdma.register"], *err)
+        return
+    bad = {d: e for d, e in got.items() if e}
+    gone = sorted(d for d, e in bad.items() if e.endswith(": ENODEV"))
+    if gone:
+        info = " ".join(
+            f"/sys/kernel/debug/ionic/{h.devs[d]}/lif0/rdma/info" for d in gone
+        )
+        nxt = {
+            "cmd": f"sudo grep -H admin_state {info}",
+            "run_by": "human",
+            "note": "admin_state 2: the driver gave up on the NIC after one command took over 2 s. "
+            "Only a rebind of the driver or a reboot brings it back, not `mori setup` "
+            "(known-issues skill, Issue 11). Until then jobs can leave it out: "
+            f"MORI_RDMA_DEVICES=^{','.join(gone)} on every host",
+        }
+    else:
+        nxt = {
+            "note": "EACCES, EPERM: this user may not open /dev/infiniband/uverbs*; "
+            "ENOMEM: the locked memory limit (host.memlock)"
+        }
+    unseen = set(h.devs) - set(got)
+    if bad:
+        text = ", ".join(f"{d} ({e})" for d, e in sorted(bad.items()))
+        text = f"no memory can be registered on {text}"
+        h.add("rdma.register", "fail", text, {"error": by_value(bad)}, next=nxt)
+    elif unseen:
+        text = f"not tested, libibverbs does not see {names(unseen)}"
+        h.add("rdma.register", "blocked", text)
+        h.checks["rdma.register"]["blocked_by"] = ["rdma.userspace"]
+    else:
+        h.add("rdma.register", "pass", f"all {len(got)} NICs register memory")
 
 
 @reports("rdma.link")
@@ -736,6 +845,11 @@ def check_dcqcn(h):
     if missing:
         h.skip(check_dcqcn.ids, "unparsed", f"not in nicctl's output: {names(missing)}")
         return
+    # A NIC that takes no commands reads as "Disabled" too, and `mori setup` does not help it.
+    dead = {d for d in status if status[d] != "Enabled" or cnp[d] == "unknown"}
+    dead = {d for d in dead if h.registers()[0].get(d)}
+    for d in dead:
+        del status[d], cnp[d]
     off = [d for d, s in status.items() if s != "Enabled"]
     h.add(
         "dcqcn.enabled",
@@ -757,9 +871,13 @@ def check_dcqcn(h):
             ev,
             next=SETUP,
         )
-    else:
+    elif cnp:
         h.facts["cnp_dscp"] = next(iter(cnp.values()))
         h.add("dcqcn.cnp_dscp", "pass", f"CNP DSCP {h.facts['cnp_dscp']}")
+    for cid in check_dcqcn.ids if dead else ():
+        if h.checks.get(cid, {}).get("status") != "fail":
+            h.add(cid, "blocked", f"unknown on {names(dead)}, which takes no commands")
+            h.checks[cid]["blocked_by"] = ["rdma.register"]
 
 
 # ---------------------------------------------------------------- perftest

@@ -90,6 +90,8 @@ class FakeHost:
         self.nicctl_error = None
         self.perftest_help = "--use_rocm"
         self.no_verbs = set()
+        self.register_error = {}  # device -> "reg_mr: ENODEV"
+        self.register_exit = 0
         self.qps = []  # (device, destination IP, state, DSCP)
         self.put("proc/cpuinfo", "flags : fpu")
         self.put("dev/kfd", "")
@@ -147,6 +149,10 @@ class FakeHost:
             rows = [f"    {d}   069081fffe2ba040" for d in self.bdf]
             rows = [r for r in rows if r.split()[0] not in self.no_verbs]
             return 0, "    device    node GUID\n    ------    ----\n" + "\n".join(rows)
+        if probe.REGISTER in cmd:
+            devs = [d for d in cmd if d in self.bdf and d not in self.no_verbs]
+            rows = [f"{d}\t{self.register_error.get(d, '')}\n" for d in devs]
+            return self.register_exit, "".join(rows)
         if cmd[0] == "modinfo":
             return 0, "26.03\n"
         if cmd[-1] == "--help":
@@ -327,6 +333,52 @@ class ProbeTests(Base):
         self.a.missing_tools = {"ib_write_bw", "nicctl"}
         s = self.status(self.a.probe())
         self.assertEqual((s["perftest.rocm"], s["qos.pfc"]), ("skipped", "skipped"))
+
+    def test_nic_that_takes_no_commands(self):
+        # Seen on a host: ACTIVE port, GID and ibv_devices fine, DCQCN reads "Disabled".
+        self.a.register_error = {"ionic_1": "reg_mr: ENODEV"}
+        self.a.dcqcn["ionic_1"] = "Disabled"
+        res = self.a.probe()
+        c, s = self.check(res, "rdma.register"), self.status(res)
+        self.assertEqual((c["status"], res["verdict"]), ("fail", "fail"))
+        self.assertIn("ionic_1 (reg_mr: ENODEV)", c["summary"])
+        self.assertNotIn("ionic_0", c["summary"])
+        self.assertIn("/0000:29:00.0/lif0/", c["next"]["cmd"])
+        self.assertEqual(c["next"]["run_by"], "human")
+        self.assertEqual((s["rdma.link"], s["rdma.gid"]), ("pass", "pass"))
+        for cid in (
+            "dcqcn.enabled",
+            "dcqcn.cnp_dscp",
+        ):  # `mori setup` is no cure for it
+            d = self.check(res, cid)
+            self.assertEqual(d["status"], "blocked", cid)
+            self.assertEqual(d["blocked_by"], ["rdma.register"])
+            self.assertNotIn("next", d)
+        self.assertEqual(res["facts"]["cnp_dscp"], 48)
+        # Another NIC with DCQCN off is still a failure of its own.
+        self.a.dcqcn["ionic_0"] = "Disabled"
+        d = self.check(self.a.probe(["dcqcn"]), "dcqcn.enabled")
+        self.assertEqual(d["status"], "fail")
+        self.assertNotIn("ionic_1", d["summary"])
+
+    def test_register_without_an_answer(self):
+        self.a.register_error = {"ionic_0": "open_device: EACCES"}
+        c = self.check(self.a.probe(), "rdma.register")
+        self.assertEqual(c["status"], "fail")
+        self.assertNotIn("cmd", c["next"])
+        self.a.register_error, self.a.no_verbs = {}, {"ionic_0"}
+        c = self.check(self.a.probe(), "rdma.register")
+        self.assertEqual(
+            (c["status"], c["blocked_by"]), ("blocked", ["rdma.userspace"])
+        )
+        for code, reason in (
+            (3, "no_libibverbs"),
+            (124, "test_failed"),
+            (-11, "test_failed"),
+        ):
+            self.a.register_exit = code
+            c = self.check(self.a.probe(), "rdma.register")
+            self.assertEqual((c["status"], c["reason"]), ("skipped", reason))
 
     def test_only(self):
         self.assertEqual(list(self.status(self.a.probe(["qos.pfc"]))), ["qos.pfc"])

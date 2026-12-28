@@ -1641,6 +1641,25 @@ check_qos() {
     log_ok "selected SL=$MORI_RDMA_SL  TC=$MORI_RDMA_TC  (priority $best_prio, DSCP $best_dscp, bw=${best_bw}%)"
 }
 
+# A NIC whose driver gave up on it still has an ACTIVE port, its GID and its place in
+# ibv_devices; only using it shows (known-issues skill, Issue 11). Before the DCQCN step, which
+# reads such a NIC as "Disabled" and stops there.
+check_nic_register() {
+    step "check that every NIC registers memory"
+
+    local out status text note
+    out=$(python3 "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/mori_probe.py" --json --only rdma.register |
+        python3 -c 'import json, sys
+c = json.load(sys.stdin)["checks"][0]
+print(c["status"], c["summary"], c.get("next", {}).get("note", ""), sep="\n")' 2>/dev/null)
+    { read -r status; read -r text; read -r note; } <<< "$out"
+    case "$status" in
+        pass) log_ok "$text" ;;
+        fail) log_fail "$text"; echo "       $note" ;;
+        *)    log_skip "${text:-mori_probe.py gave no result}" ;;
+    esac
+}
+
 check_dcqcn() {
     step "check DCQCN"
 
@@ -2914,6 +2933,7 @@ case "$_dominant_vendor" in
     ionic)
         if [[ "$_nicctl_ok" == "true" ]]; then
             check_versions
+            check_nic_register
             check_qos
             check_dcqcn
             # check_versions already covered the IBGDA minimum and the driver;
@@ -2921,6 +2941,7 @@ case "$_dominant_vendor" in
             [[ -n "$HOST_VIRT" ]] && check_ainic_sysfs_versions false
         else
             check_ainic_sysfs_versions true
+            check_nic_register
             log_warn "skipping nicctl-based QoS/DCQCN checks: $_nicctl_why"
             log_warn "  SL/TC cannot be derived without nicctl; the meshes run with SL=$MORI_RDMA_SL"
         fi

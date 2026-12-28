@@ -19,7 +19,7 @@ Only connect to hosts the user named. What you may do there depends on what it d
 
 | | Commands | Effect on the host | You |
 |---|---|---|---|
-| Read | `mori check ... --json` without `--traffic`, every `summary`, `mori schema`, `mori setup --dry-run`; plain reads such as `cat /sys/...`, `ethtool -S`, `ip route get`, `ip -br addr` | None. `rdma.connect` sends five 4 KB messages per NIC pair | Run it |
+| Read | `mori check ... --json` without `--traffic`, every `summary`, `mori schema`, `mori setup --dry-run`; plain reads such as `cat /sys/...`, `ethtool -S`, `ip route get`, `ip -br addr` | None. `rdma.register` registers 4 KB on each NIC and frees it, `rdma.connect` sends five 4 KB messages per NIC pair | Run it |
 | Record | `mori record`, `ainic-netmon record`, `xgmi-netmon record` | No traffic, no change. Polls the NIC firmware ~500 times/s per NIC (XGMI: reads `gpu_metrics` every 2 ms); the effect on a running job is not measured | Say what you record, on which hosts and for how long, then run it with `--yes`. Do not wait for an answer. On shared hosts too |
 | Load | `mori check ... --traffic`, `mori check [PEER]` without `--json`, perftest, benchmarks | Saturates the NICs for minutes and slows every job there | Everyone who uses the hosts has to agree. Run it, and say so, only if the user said that these hosts are theirs alone and may be loaded, or that everyone else there agreed. Otherwise ask the user first |
 | Change | `mori setup`, `source $(mori setup --path)` | Rewrites the QoS and DCQCN of every NIC of one vendor, for all users of the host, and switches every port on, also one that was switched off on purpose | Only after the user confirmed the values and agreed, each time: see "Changing the configuration" |
@@ -111,6 +111,8 @@ A `pass` on both hosts does not cover the switch: its PFC and DSCP mapping canno
 2. Start from the lowest layer that failed: ssh, then `nic.*` / `rdma.*`, then `rdma.connect`, then `qos.*` /
    `dcqcn.*` and `compare.*`. Failures above it may only be consequences. Report every independent failure: a QoS or
    DSCP mismatch loses packets under load, but does not stop a connection, so it does not explain `rdma.connect`.
+   `rdma.register` with `ENODEV` means that the driver gave up on that NIC, though its port is ACTIVE. It explains every
+   other failure of that NIC, and `mori setup` does not help: `known-issues`, Issue 11.
 3. Read `rdma.connect` by its pattern. Active ports only prove the link to the switch: without a `pass` here, never say
    that the hosts are connected.
 
