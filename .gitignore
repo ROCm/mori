@@ -54,6 +54,11 @@ python/mori/_jit_sources/
 # Bundled tool resources copied into the package at build time
 python/mori/tools/*.sh
 python/mori/tools/mori.conf
+python/mori/tools/mori_*.py
+python/mori/skills/
+
+# results of `mori check --json`
+mori-check-*.json
 
 # crash core dumps
 core.*

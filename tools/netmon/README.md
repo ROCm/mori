@@ -56,7 +56,7 @@ Python environment (`pip install amd_mori[netmon]`). Build mori with `BUILD_NETM
 
 | Where | How | Sources |
 |---|---|---|
-| Privileged container | `docker run --rm --privileged --network host -v DIR:DIR <image> record ...` | rdma, ipc, ethtool |
+| Privileged container | `docker run --rm --privileged --network host -v DIR:DIR <image> record --yes ...` | rdma, ipc, ethtool |
 | Host with sudo | `sudo ainic-netmon record ...`, or `ainic-netmon record --sudo ...` | rdma, ipc, ethtool |
 | Unprivileged (host or normal container) | `ainic-netmon record ...` | rdma, ethtool |
 
@@ -83,7 +83,12 @@ ainic-netmon record -o DIR -d 60s    # record; Ctrl-C or SIGTERM stops early
 ainic-netmon record --help
 ```
 
-Multi-node: run one recorder per node with a shared output path, e.g.
+`record` asks before it starts: it sends no traffic, but polls the NIC firmware about 500 times
+per second and NIC, and the effect on a running job is not measured. Where there is no terminal
+to ask (a script, ssh, a container, an agent) it stops with exit status 1 unless `--yes` is given.
+
+Multi-node: `mori record PEER... -d 30s` does it over ssh without a shared directory. By hand, run one
+recorder per node with a shared output path, e.g.
 
 ```
 ainic-netmon record -o /shared/exp42/{host} -d 120s     # on every node
@@ -156,9 +161,19 @@ tx = rec[:, 4 + s["names"].index("tx_rdma_ucast_bytes")]
 ainic-netmon-report report DIR_nodeA DIR_nodeB -o report.html
 ainic-netmon-report report DIR -o zoom.html --window 12.5,12.8      # raw 2 ms points
 ainic-netmon-report csv DIR --nic benic1p1 --source rdma --counters tx_rdma_ucast_bytes --rate
+ainic-netmon-report summary DIR_nodeA DIR_nodeB --json              # numbers only, for scripts and agents
 ```
 
-(`report/ainic_netmon_report.py`; needs `numpy` and `plotly`.)
+(`report/ainic_netmon_report.py`; needs `numpy`, and `plotly` for `report`.)
+
+- `summary` prints per NIC the average, p99 and 10 ms peak rates with their coverage, and the totals of
+  the congestion, retransmission and pause counters over the window. A counter without data is
+  listed in `not_recorded`, not reported as 0. `--bins 1` adds a time series with 1 s per point,
+  to see when something happened. `retx_events` lists the moments with retransmissions and the NICs
+  that had them together, `seq_gap_events` the NICs that received with packets missing. `flags`
+  marks `retransmissions` and `low_coverage` (under 90 % of the window at normal resolution: peaks
+  may be missing); `few_retransmissions` means under 0.1 % of the packets and one ACK timeout per
+  second.
 
 - One panel group per node and NIC: RDMA payload rates, congestion/retransmission rates, and
   with `ipc` the wire rates and PFC pause counters. The default view covers the whole recording

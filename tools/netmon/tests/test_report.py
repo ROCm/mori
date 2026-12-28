@@ -21,6 +21,8 @@
 # SOFTWARE.
 """Regression tests for report/ainic_netmon_report.py on synthetic recordings (numpy only)."""
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -108,6 +110,100 @@ class ReportTests(unittest.TestCase):
         with open(d + "/meta.json", "w") as fh:
             fh.write("{not json")  # would fail if it were read
         self.assertEqual(len(R.Run(d).stream("n0", "rdma").rec), 20)
+
+    def test_summary(self):
+        # Two NICs at 50 B/ns = 400 Gb/s; n1 also retransmits 1 packet in 100.
+        n = 500
+        t0, rtt, real, err, v = steady(n)
+        names = [R.RDMA_TX, R.RDMA_RX, "tx_rdma_ucast_pkts", "tx_rdma_retx_pkts"]
+        pkts = np.arange(n, dtype=np.uint64) * 100
+        zero = np.zeros(n, dtype=np.uint64)
+        specs = [
+            {"netdev": nd, "source": "rdma", "names": names, "t0": t0, "rtt": rtt,
+             "real": real, "err": err, "values": np.stack([v, zero, pkts, retx], axis=1)}
+            for nd, retx in (("n0", zero), ("n1", pkts // 100))
+        ]  # fmt: skip
+        write_run(self.tmp + "/run", specs)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            R.main(["summary", "--json", self.tmp + "/run"])
+        res = json.loads(out.getvalue())
+        self.assertEqual(res["schema"], "netmon.summary/v1")
+        n0, n1 = res["recordings"][0]["nics"]
+        self.assertAlmostEqual(n0["rdma_gbps"]["tx"]["avg"], 400, delta=1)
+        self.assertAlmostEqual(n0["rdma_gbps"]["tx"]["peak_10ms"], 400, delta=1)
+        self.assertEqual(n0["rdma_gbps"]["rx"]["avg"], 0)
+        self.assertEqual(n0["flags"], [])
+        self.assertEqual(n1["totals"]["tx_rdma_retx_pkts"], n - 1)
+        self.assertAlmostEqual(n1["retx_ratio"], 0.01)
+        self.assertEqual(n1["flags"], ["retransmissions"])
+        (event,) = res["recordings"][0]["retx_events"]
+        self.assertEqual(event["count"], {"n1": n - 1})
+        with contextlib.redirect_stdout(out):
+            R.main(["summary", self.tmp + "/run"])
+        self.assertIn(f"{n - 1} packets on 1 NIC(s): n1", out.getvalue())
+        self.assertNotIn("tx_rdma_cnp_pkts", n1["totals"])  # not recorded: not 0
+        self.assertIn("tx_rdma_cnp_pkts", n1["not_recorded"])
+
+    def test_summary_bins_show_when(self):
+        # 1 s at 400 Gb/s; packets are retransmitted only between 0.4 and 0.6 s.
+        n = 501
+        t0, rtt, real, err, v = steady(n)
+        retx = np.clip(np.arange(n) - 200, 0, 100).astype(np.uint64)
+        spec = {"netdev": "n0", "source": "rdma", "names": [R.RDMA_TX, "tx_rdma_retx_pkts"],
+                "t0": t0, "rtt": rtt, "real": real, "err": err,
+                "values": np.stack([v, retx], axis=1)}  # fmt: skip
+        run = write_run(self.tmp + "/run", [spec])
+        b = R.bin_series(run, "n0", *R.run_span(run), 0.2)
+        self.assertEqual(sum(b["tx_rdma_retx_pkts"]), 100)
+        self.assertGreaterEqual(b["tx_rdma_retx_pkts"][2], 98)
+        self.assertAlmostEqual(b["tx_gbps"][0], 400, delta=1)
+        self.assertNotIn("rx_gbps", b)
+        # a window that is a whole number of bins: as many bins, whatever the rounding does
+        w0 = R.run_span(run)[0]
+        for start in range(0, 50):
+            for length, seconds in ((1, 0.01), (5, 0.01), (25, 0.05), (45, 0.01)):
+                w = (w0 + start * 1e7, w0 + (start + length) * 1e7)
+                b = R.bin_series(run, "n0", *w, seconds)
+                self.assertEqual(len(b["tx_gbps"]), round(length / 100 / seconds))
+        b = R.bin_series(
+            run, "n0", w0, w0 + 0.455e9, 0.01
+        )  # and what is left is the last
+        self.assertEqual(len(b["tx_gbps"]), 46)
+
+    def test_retransmissions_at_the_same_moment_are_one_event(self):
+        # 1 s: n0 and n1 retransmit around 0.4 s, n1 again at 0.8 s; n2 never.
+        n = 501
+        t0, rtt, real, err, v = steady(n)
+        at = lambda *steps: sum((np.arange(n) >= s) * 5 for s in steps)  # noqa: E731
+        specs = [
+            {"netdev": nd, "source": "rdma", "t0": t0, "rtt": rtt, "real": real, "err": err,
+             "names": ["tx_rdma_ucast_pkts", "tx_rdma_retx_pkts"],
+             "values": np.stack([v, retx.astype(np.uint64)], axis=1)}
+            for nd, retx in (("n0", at(200)), ("n1", at(210, 400)), ("n2", v * 0))
+        ]  # fmt: skip
+        run = write_run(self.tmp + "/run", specs)
+        w0, w1 = R.run_span(run)
+        events, total = R.loss_events(
+            run, ["n0", "n1", "n2"], w0, w1, w0, "tx_rdma_retx_pkts"
+        )
+        self.assertEqual(total, 2)
+        self.assertEqual([e["count"] for e in events], [{"n0": 5, "n1": 5}, {"n1": 5}])
+        self.assertAlmostEqual(events[0]["start"], 0.4, delta=0.01)
+        self.assertAlmostEqual(events[1]["start"], 0.8, delta=0.01)
+        self.assertEqual(
+            R.summarize_nic(run, "n1", w0, w1)["flags"][-1], "few_retransmissions"
+        )
+
+    def test_summary_marks_low_coverage(self):
+        t0, rtt, real, err, v = steady(200)
+        keep = np.r_[0:60, 140:200]  # 160 ms without samples
+        spec = {"netdev": "n0", "source": "rdma", "names": [R.RDMA_TX], "t0": t0[keep],
+                "rtt": rtt[keep], "real": real[keep], "err": err[keep],
+                "values": v[keep, None]}  # fmt: skip
+        run = write_run(self.tmp + "/gap", [spec])
+        nic = R.summarize_nic(run, "n0", *R.run_span(run))
+        self.assertIn("low_coverage", nic["flags"])
 
     def one(self, t0, rtt, real, err, v, interval=2 * MS, name="x"):
         run = write_run(

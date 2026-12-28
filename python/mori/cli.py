@@ -32,6 +32,7 @@ after a plain ``pip install amd_mori``.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sys
@@ -45,6 +46,7 @@ _SCRIPT_FILES = {
     "check": "env_check.sh",
     "setup": "env_setup.sh",
     "diagnose": "diagnose_env.sh",
+    "probe": "mori_probe.py",
 }
 
 
@@ -81,8 +83,63 @@ def _run_script(name: str, args: List[str]) -> int:
     return 0  # unreachable
 
 
+def _probe():
+    """The bundled mori_probe.py as a module: the checks, `mori record` and `mori schema`."""
+    import importlib
+
+    if str(_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS_DIR))
+    return importlib.import_module("mori_probe")
+
+
 def _cmd_check(rest: List[str]) -> int:
     return _run_script("check", rest)
+
+
+def _cmd_record(rest: List[str]) -> int:
+    from . import netmon_entry
+
+    return _probe().record_main(
+        rest, netmon_entry.binary_path(), netmon_entry.report_main
+    )
+
+
+def _cmd_skills(rest: List[str]) -> int:
+    """``mori skills list | install``: the agent skills shipped with the package."""
+    src = Path(__file__).resolve().parent / "skills"
+    have = sorted(p.parent.name for p in src.glob("*/SKILL.md"))
+    parser = argparse.ArgumentParser(
+        prog="mori skills", description="Agent skills shipped with mori."
+    )
+    sub = parser.add_subparsers(dest="cmd")
+    sub.add_parser("list", help="list the skills (default)")
+    ins = sub.add_parser("install", help="copy them where the agent looks for skills")
+    ins.add_argument("names", nargs="*", metavar="NAME", help="default: all")
+    ins.add_argument(
+        "--dir",
+        default=".claude/skills",
+        help="target directory (default: %(default)s)",
+    )
+    ins.add_argument("--force", action="store_true", help="replace existing copies")
+    ns = parser.parse_args(rest)
+    if ns.cmd != "install":
+        print("\n".join(have))
+        return 0
+    unknown = set(ns.names) - set(have)
+    if unknown or not have:
+        parser.error(f"no such skill: {', '.join(sorted(unknown)) or 'none shipped'}")
+    dst = Path(ns.dir).expanduser()
+    kept = 0
+    for name in ns.names or have:
+        if (dst / name).exists():
+            if not ns.force:
+                print(f"kept {dst / name} (use --force to replace it)", file=sys.stderr)
+                kept += 1
+                continue
+            shutil.rmtree(dst / name)
+        shutil.copytree(src / name, dst / name)
+        print(f"installed {dst / name}")
+    return 1 if kept else 0
 
 
 def _cmd_diagnose(rest: List[str]) -> int:
@@ -128,6 +185,7 @@ def _cmd_setup(rest: List[str]) -> int:
             "Examples:\n"
             "    mori setup                   # apply NIC config (env vars do NOT persist)\n"
             "    mori setup --config FILE     # use an explicit Ionic QoS config\n"
+            "    mori setup --dry-run         # list what would be written and where; changes nothing\n"
             "    source $(mori setup --path)  # apply NIC config AND export MORI_RDMA_SL/TC\n"
             "    mori setup --path            # print only the absolute script path\n"
         ),
@@ -149,6 +207,14 @@ def _cmd_setup(rest: List[str]) -> int:
             "created from the bundled template on first use)"
         ),
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "change nothing: list the vendor, NICs and ports that would be "
+            "configured, the values, and the commands"
+        ),
+    )
     ns = parser.parse_args(rest)
 
     path = _script_path("setup")
@@ -156,18 +222,21 @@ def _cmd_setup(rest: List[str]) -> int:
         print(path)
         return 0
 
+    script_args = ["--dry-run"] if ns.dry_run else []
+    if ns.config:
+        script_args.extend(["--config", str(Path(ns.config).expanduser())])
+    if ns.dry_run:
+        return _run_script("setup", script_args)
+
     # Run the script as a subprocess so NIC-side config (sudo nicctl ...)
     # is applied. Note the exported MORI_RDMA_SL / MORI_RDMA_TC will not
     # propagate back to the caller's shell — for that, source the script.
     print(
         "[mori] running env_setup.sh (NIC config will be applied; "
-        "to also export MORI_RDMA_SL/TC into your shell run: "
-        "source $(mori setup --path))",
+        "MORI_RDMA_SL/TC are printed, not exported: `source $(mori setup --path)` "
+        "exports them, and configures the NICs once more)",
         file=sys.stderr,
     )
-    script_args = []
-    if ns.config:
-        script_args.extend(["--config", str(Path(ns.config).expanduser())])
     return _run_script("setup", script_args)
 
 
@@ -225,7 +294,7 @@ def _cmd_umbp(rest: List[str]) -> int:
     return umbp_entry.main(rest) or 0
 
 
-def _cmd_version(_rest: List[str]) -> int:
+def _version() -> str:
     try:
         from . import __version__  # type: ignore[attr-defined]
     except Exception:
@@ -233,12 +302,26 @@ def _cmd_version(_rest: List[str]) -> int:
             from ._version import __version__  # type: ignore
         except Exception:
             __version__ = "unknown"
-    print(f"mori {__version__}")
+    return __version__
+
+
+def _cmd_version(_rest: List[str]) -> int:
+    print(f"mori {_version()}")
     return 0
 
 
+def _cmd_schema(rest: List[str]) -> int:
+    commands = {name: desc for name, (_fn, desc) in _COMMANDS.items()}
+    return _probe().schema_main(rest, commands, _version())
+
+
 _COMMANDS = {
-    "check": (_cmd_check, "run the environment check script (env_check.sh)"),
+    "check": (
+        _cmd_check,
+        "check this host [and a peer] with traffic; --json: read-only, no load",
+    ),
+    "record": (_cmd_record, "record NIC counters on several hosts, and summarize"),
+    "skills": (_cmd_skills, "list or install the agent skills shipped with mori"),
     "setup": (
         _cmd_setup,
         "run env_setup.sh (use `source $(mori setup --path)` to export env vars)",
@@ -262,6 +345,7 @@ _COMMANDS = {
         _cmd_umbp,
         "inspect or tune pool rules (state | apply | objects | profile | tune | settings)",
     ),
+    "schema": (_cmd_schema, "options, output fields and errors as JSON, for agents"),
     "version": (_cmd_version, "print mori version"),
 }
 
@@ -279,7 +363,12 @@ def _print_usage() -> None:
         [
             "",
             "Examples:",
-            "  mori check 10.0.0.2          # run env_check.sh against a peer",
+            "  mori check 10.0.0.2          # run env_check.sh against a peer: saturates the NICs,",
+            "                               # so it asks first (a script passes --yes)",
+            "  mori check --json            # read-only check of this host, no traffic",
+            "  mori check 10.0.0.2 --json   # both hosts compared, and do their NICs connect",
+            "  mori record 10.0.0.2 -d 30s  # NIC counters of both hosts at the same time",
+            "  mori setup --dry-run         # what `mori setup` would write and where; changes nothing",
             "  mori setup                   # configure NICs (env vars do NOT persist in shell)",
             "  source $(mori setup --path)  # configure NICs AND export MORI_RDMA_SL/TC",
             "  mori path check              # print path to env_check.sh",
@@ -301,6 +390,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     cmd, *rest = args
     entry = _COMMANDS.get(cmd)
     if entry is None:
+        if "--json" in rest:
+            err = {"kind": "usage", "message": f"unknown command '{cmd}'"}
+            print(
+                json.dumps({"error": {**err, "hint": "mori schema"}}), file=sys.stderr
+            )
+            return 2
         print(f"mori: unknown command '{cmd}'\n", file=sys.stderr)
         _print_usage()
         return 2

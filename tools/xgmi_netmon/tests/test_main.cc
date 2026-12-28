@@ -46,6 +46,7 @@
 #include "recorder.h"
 #include "recording.h"
 #include "ring.h"
+#include "summary.h"
 #include "topology.h"
 #include "vm.h"
 
@@ -556,6 +557,81 @@ void TestImport() {
   CHECK(vm2.imported() == expect);
 }
 
+// Two linked GPUs for 1 s: GPU 0 sends 10 GB/s, 60 GB/s during [0.5, 0.52); GPU 1 sends nothing.
+void WriteRecordings(const fs::path& dir, bool gap) {
+  fs::create_directories(dir);
+  for (int gpu = 0; gpu < 2; ++gpu) {
+    Gpu g;
+    g.idx = gpu;
+    g.card = "card" + std::to_string(gpu);
+    g.link_max = 72e9;
+    for (int i = 0; i < kNumLinks; ++i) g.peer[i] = i == 1 ? 1 - gpu : -1;
+    const FileHeader h = MakeHeader(g, "h1", "e1", 2000000);
+    std::ofstream f(dir / ("xgmi_gpu" + std::to_string(gpu) + ".bin"), std::ios::binary);
+    f.write(reinterpret_cast<const char*>(&h), sizeof(h));
+    double kb = 0;
+    for (uint64_t i = 0; i <= 500; ++i) {  // one record per 2 ms
+      if (i > 0 && gpu == 0) kb += (i > 250 && i <= 260 ? 60e9 : 10e9) * 0.002 / 1024;
+      if (gap && i > 300 && i < 450) continue;
+      const Record r = MakeRecord(1700000000000000000ull + i * 2000000, 1000 + i * 200000, 0,
+                                  static_cast<uint64_t>(kb));
+      f.write(reinterpret_cast<const char*>(&r), sizeof(r));
+    }
+  }
+  std::ofstream(dir / "xgmi_meta.json") << "{\n  \"status\": \"complete\"\n}\n";
+}
+
+void TestSummary() {
+  TempDir t;
+  WriteRecordings(t.path / "a", false);
+  SummaryOptions o;
+  o.dirs = {(t.path / "a").string()};
+  o.json = true;
+  std::string out, err;
+  auto has = [&](const char* s) { return out.find(s) != std::string::npos; };
+  CHECK(Summarize(o, &out, &err));
+  CHECK(has("\"schema\": \"xgmi.summary/v1\"") && has("\"status\": \"complete\""));
+  CHECK(has("\"start_utc\": \"2023-11-14T22:13:20.000+00:00\", \"seconds\": 1.000"));
+  // 0.98 s at 10 and 0.02 s at 60 GB/s; 2 of 100 bins are above 80 % of 72 GB/s
+  const std::string busy =
+      "{\"avg\": 11.000, \"p99\": 60.000, \"peak_10ms\": 60.000, \"above_80pct_capacity\": 0.020, "
+      "\"coverage\": 1.000}";
+  CHECK(has(("{\"peer\": 1, \"sent_gbytes_per_s\": " + busy).c_str()));
+  CHECK(has(("\"received_gbytes_per_s\": " + busy).c_str()));  // GPU 1, from GPU 0's counter
+  CHECK(has("\"flags\": []") && !has("low_coverage") && !has("\"bins\""));
+
+  o.from_s = 0.1;
+  o.to_s = 0.3;
+  o.bins_s = 0.1;
+  CHECK(Summarize(o, &out, &err));
+  CHECK(has("\"window\": [0.100, 0.300]") && has("\"avg\": 10.000, \"p99\": 10.000"));
+  CHECK(has("\"sent\": [10.000, 10.000], \"received\": [0.000, 0.000]"));
+  o.from_s = 5;
+  o.to_s = 6;
+  CHECK(!Summarize(o, &out, &err) && err.find("0 .. 1.000 s") != std::string::npos);
+
+  // 0.3 s without samples: the bytes are still counted, but the peaks in it are unknown
+  WriteRecordings(t.path / "b", true);
+  SummaryOptions b;
+  b.dirs = {(t.path / "b").string()};
+  b.json = true;
+  CHECK(Summarize(b, &out, &err));
+  CHECK(has("\"avg\": 11.000") && has("\"coverage\": 0.700") &&
+        has("\"flags\": [\"low_coverage\"]"));
+
+  // without GPU 1's file, what GPU 0 received is unknown, not zero
+  fs::remove(t.path / "a" / "xgmi_gpu1.bin");
+  SummaryOptions a;
+  a.dirs = {(t.path / "a").string()};
+  a.json = true;
+  CHECK(Summarize(a, &out, &err));
+  CHECK(has("\"received_gbytes_per_s\": null") && has("\"flags\": [\"peer_not_recorded\"]"));
+  a.json = false;
+  CHECK(Summarize(a, &out, &err) && has("GPU1 11.00"));
+  a.dirs = {(t.path / "none").string()};
+  CHECK(!Summarize(a, &out, &err));
+}
+
 void TestRecordEndToEnd() {
   // Static fixture files: each GPU's firmware_timestamp never changes, so one snapshot per GPU.
   TempDir t;
@@ -612,6 +688,7 @@ int main() {
       {"url", TestUrl},
       {"vm calls", TestVmCalls},
       {"import", TestImport},
+      {"summary", TestSummary},
       {"record end to end", TestRecordEndToEnd},
   };
   for (const auto& t : tests) {

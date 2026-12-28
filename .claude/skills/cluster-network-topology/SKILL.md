@@ -884,9 +884,13 @@ at QP setup and looks exactly like an unreachable fabric.
 ### Run it
 
 ```bash
-$SUDO docker exec mori-check bash -c "mori check"              # local only
-$SUDO docker exec mori-check bash -c "mori check <peer_ip>"    # + inter-node steps
+$SUDO docker exec mori-check bash -c "mori check --yes"              # local only
+$SUDO docker exec mori-check bash -c "mori check <peer_ip> --yes"    # + inter-node steps
 ```
+
+Both saturate the NICs for minutes. Where there is no terminal to ask, as here, they stop unless
+`--yes` is given: pass it only if the user said that the hosts are theirs alone and may be
+loaded. `mori check [<peer_ip>] --json` is the read-only check.
 
 Six steps: firmware/driver consistency; QoS (PFC + lossless TC, and it selects the SL/TC
 MoRI will use); DCQCN; intra-node bandwidth mesh; inter-node bandwidth; inter-node
@@ -895,7 +899,9 @@ both nodes.
 
 On `[FAIL]`: `mori setup` applies QoS/PFC/DCQCN for ionic/bnxt/mlx5 (use
 `source $(mori setup --path)` if you also want `MORI_RDMA_SL`/`MORI_RDMA_TC` exported
-into your shell), then `mori diagnose` if it still fails. On mlx5 a DCQCN fix written to
+into your shell), then `mori diagnose` if it still fails. It rewrites the QoS of every NIC
+of that vendor, for everyone on the host: show the user `mori setup --dry-run` and run it
+only after they confirmed the values. On mlx5 a DCQCN fix written to
 NV config needs a firmware reset or reboot before it takes effect.
 
 ### Reading its output through this skill's lens
@@ -925,7 +931,8 @@ no direct SSH — common under Slurm/Spur, where the login node cannot reach a c
 and the allocation is the only way in — those steps cannot execute at all. That is the
 case Step 2d's batch harness exists for: same experiment, launched from inside an
 allocation instead of over SSH. Run the local-only `mori check` on each node via the
-batch job, and get the inter-node evidence from the matrix harness.
+batch job (`mori check --yes` there, on the same condition: a batch job has no terminal),
+and get the inter-node evidence from the matrix harness.
 
 ### Possible integration
 
