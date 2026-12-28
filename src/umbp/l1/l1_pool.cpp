@@ -5039,14 +5039,17 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
                                      std::chrono::steady_clock::now() - started)
                                      .count());
   };
-  // One question for the keys this server lacks: per key, the peers that hold
-  // it. Empty: the master was not asked or did not answer, and every peer is
-  // probed.
+  // One question for the keys this server lacks, and one more each time the
+  // read has come to the end of what it asked about: per key, the peers that
+  // hold it. Empty: the master was not asked or did not answer, and every peer
+  // is probed.
   auto search_started = std::chrono::steady_clock::now();
   std::vector<uint32_t> located;
   uint32_t unknown = 0;  // peers the master does not answer for
-  const size_t located_from = leading;
-  if (master != nullptr) {
+  size_t located_from = leading;
+  const auto locate = [&] {
+    located.clear();
+    located_from = leading;
     const size_t asked = std::min(keys.size() - leading, kMasterLocateKeys);
     const std::vector<std::string> rest(keys.begin() + leading, keys.begin() + leading + asked);
     bool answered = false;
@@ -5054,8 +5057,10 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       answered = master->Locate(master_space, rest, &located, &unknown);
     } catch (...) {
     }
-    if (!answered || located.size() != rest.size()) located.clear();
-  }
+    if (answered && located.size() == rest.size()) return;
+    located.clear();
+    master = nullptr;  // not asked again by this fetch
+  };
   // The peers that hold key `at` by the master's word, a bit each.
   const auto holders_of = [&](size_t at) -> uint32_t {
     return at - located_from < located.size() ? located[at - located_from] : 0;
@@ -5063,8 +5068,9 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
   // Bound each read, not the whole fetch. Finish and release one window before
   // acquiring the next, stopping at the first incomplete or failed window.
   while (leading < keys.size()) {
-    const size_t count =
-        std::min({kPeerKeys, kPeerRegionBudget / units.size(), keys.size() - leading});
+    if (master != nullptr && leading == located_from + located.size()) locate();
+    size_t count = std::min({kPeerKeys, kPeerRegionBudget / units.size(), keys.size() - leading});
+    if (!located.empty()) count = std::min(count, located_from + located.size() - leading);
     std::vector<std::string> suffix(keys.begin() + leading, keys.begin() + leading + count);
     if (!ValidPeerShape(suffix, units)) break;
     // Use one peer per window. Resolve and pin again for each window, preserving

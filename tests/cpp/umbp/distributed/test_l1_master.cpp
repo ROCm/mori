@@ -2497,6 +2497,27 @@ TEST_F(L1MasterReadTest, AReadOfManyBlocksAsksTheMasterOnce) {
   EXPECT_EQ(Locates(), 2);
 }
 
+// One question is about 4,096 blocks at most: a longer prompt takes one more.
+TEST_F(L1MasterReadTest, APromptLongerThanOneQuestionIsFoundToItsEnd) {
+  BringThree();
+  const Layout wide{5000, {{0, 16}, {80000, 4}}};
+  for (Server* server : {s1, s2, dst}) Attach(*server, server->name + "+", "g+", wide, 100000);
+  std::vector<std::string> keys;
+  for (int i = 0; i < 5000; ++i) keys.push_back("w" + std::to_string(i));
+  // The end of the first question is then in the middle of a window.
+  Hold(*s1, {keys.begin(), keys.begin() + 1000}, "s1+");
+  Hold(*s2, {keys.begin() + 1000, keys.end()}, "s2+");
+  PumpAll();
+  FetchOptions probe;
+  probe.probe_only = true;
+  EXPECT_EQ(dst->pools->Fetch("dst+", keys, probe).available, 5000u);
+  EXPECT_EQ(Locates(), 2);
+  EXPECT_EQ(Read(keys, "dst+"), 5000u);
+  EXPECT_EQ(Locates(), 2);
+  EXPECT_EQ(Calls(0).first, 1);  // to learn who it is
+  EXPECT_EQ(Calls(1).first, 1);
+}
+
 TEST_F(L1MasterReadTest, WhatAPeerHasGainedSinceItLastCalledComesAlong) {
   BringThree();
   Hold(*s1, {"k0", "k1"});
