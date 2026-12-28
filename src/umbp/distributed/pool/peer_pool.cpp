@@ -951,13 +951,11 @@ TransferRef LocalBytes(const TransferRef& buffer) {
   return TransferRef::HostBytes(buffer.host_ptr, buffer.size, buffer.loc, buffer.device);
 }
 
-// Plans, posts and waits. Tags that were rejected or failed are marked in
+// Posts and waits. Tags that were rejected or failed are marked in
 // `failed`. `unsettled`, when given, also marks the tags of a failure that
 // does not tell whether the GPU finished the copy.
-void RunDirectCopies(TransferEngine* engine, const std::vector<TransferItem>& items,
-                     std::vector<char>* failed, std::vector<char>* unsettled = nullptr) {
-  if (items.empty()) return;
-  auto planned = engine->Plan(items);
+void RunDirectCopies(TransferEngine* engine, TransferPlanSet planned, std::vector<char>* failed,
+                     std::vector<char>* unsettled = nullptr) {
   for (size_t tag : planned.rejected_tags) (*failed)[tag] = 1;
   // A rejected object posts nothing: drop the plans that carry only it.
   planned.plans.erase(std::remove_if(planned.plans.begin(), planned.plans.end(),
@@ -993,6 +991,81 @@ void RunDirectCopies(TransferEngine* engine, const std::vector<TransferItem>& it
 
 }  // namespace
 
+// The copies between tier pages and a peer's memory for one request. A block is
+// hundreds of pieces between the same page and a few registrations, and an
+// endpoint carries a whole descriptor: an endpoint is copied into the item only
+// when a piece has another one than the piece before it.
+class PeerPool::DirectPlan {
+ public:
+  DirectPlan(TransferEngine* engine, bool to_remote) : engine_(engine), to_remote_(to_remote) {}
+
+  // The pieces of one object: checked as they come, planned once they are all
+  // there. Nothing of a refused object is planned.
+  void Begin() { pieces_.clear(); }
+  // False when the piece does not lie in the tier's buffer.
+  bool Piece(MediumBackend* backend, uint32_t buffer_index, uint64_t tier_offset,
+             const TransferRef& remote, uint64_t remote_offset, uint64_t size) {
+    const TransferRef& tier = TierBuffer(backend, buffer_index);
+    if (!tier.HasHostPtr() || tier_offset > tier.size || size > tier.size - tier_offset)
+      return false;
+    pieces_.push_back({&tier, tier_offset, &remote, remote_offset, size});
+    return true;
+  }
+  void Commit(size_t tag) {
+    if (builder_ == nullptr) builder_ = engine_->CreatePlanBuilder(pieces_.size());
+    TransferRef& tier = to_remote_ ? item_.src : item_.dst;
+    TransferRef& remote = to_remote_ ? item_.dst : item_.src;
+    uint64_t& tier_offset = to_remote_ ? item_.src_offset : item_.dst_offset;
+    uint64_t& remote_offset = to_remote_ ? item_.dst_offset : item_.src_offset;
+    item_.tag = tag;
+    for (const auto& piece : pieces_) {
+      if (piece.tier != last_tier_) tier = *(last_tier_ = piece.tier);
+      if (piece.remote != last_remote_) remote = *(last_remote_ = piece.remote);
+      tier_offset = piece.tier_offset;
+      remote_offset = piece.remote_offset;
+      item_.size = piece.size;
+      builder_->Add(item_);
+    }
+  }
+  // Copies what was planned; see RunDirectCopies.
+  void Run(std::vector<char>* failed, std::vector<char>* unsettled = nullptr) {
+    if (builder_ != nullptr) RunDirectCopies(engine_, builder_->Finish(), failed, unsettled);
+    builder_.reset();
+  }
+
+ private:
+  struct PieceOf {
+    const TransferRef* tier;
+    uint64_t tier_offset;
+    const TransferRef* remote;
+    uint64_t remote_offset;
+    uint64_t size;
+  };
+  // A map's elements stay where they are, so pieces can point at them.
+  const TransferRef& TierBuffer(MediumBackend* backend, uint32_t buffer_index) {
+    if (backend != last_backend_ || buffer_index != last_index_ || last_buffer_ == nullptr) {
+      const auto [at, fresh] = buffers_.try_emplace({backend, buffer_index});
+      if (fresh) at->second = LocalBytes(backend->BufferRef(buffer_index));
+      last_backend_ = backend;
+      last_index_ = buffer_index;
+      last_buffer_ = &at->second;
+    }
+    return *last_buffer_;
+  }
+
+  TransferEngine* const engine_;
+  const bool to_remote_;
+  std::unique_ptr<TransferPlanBuilder> builder_;
+  std::vector<PieceOf> pieces_;
+  std::map<std::pair<MediumBackend*, uint32_t>, TransferRef> buffers_;
+  MediumBackend* last_backend_ = nullptr;
+  uint32_t last_index_ = 0;
+  const TransferRef* last_buffer_ = nullptr;
+  TransferItem item_;
+  const TransferRef* last_tier_ = nullptr;
+  const TransferRef* last_remote_ = nullptr;
+};
+
 bool PeerPool::KnowsFabricPeer(const char* role, const FabricDirectPeer& peer) const {
   if (fabric_peers_ == nullptr || peer.node_id.empty()) return false;
   // Registered once: a repeat would only reset the engine's routing cache.
@@ -1003,45 +1076,35 @@ bool PeerPool::KnowsFabricPeer(const char* role, const FabricDirectPeer& peer) c
 
 bool PeerPool::AppendPullItems(uint32_t backend_id, const PullSlot& slot,
                                const std::vector<FabricDirectRange>& wanted, size_t tag,
-                               std::vector<TransferItem>* items) const {
+                               DirectPlan* plan) const {
   auto* backend = backends_ == nullptr ? nullptr : backends_->Get(backend_id);
   if (backend == nullptr) return false;
   // The ranges must account for every byte the commit will publish.
-  auto ranges = wanted;
+  std::vector<const FabricDirectRange*> ranges;
+  ranges.reserve(wanted.size());
+  for (const auto& range : wanted) ranges.push_back(&range);
   std::sort(ranges.begin(), ranges.end(),
-            [](const auto& a, const auto& b) { return a.object_offset < b.object_offset; });
+            [](const auto* a, const auto* b) { return a->object_offset < b->object_offset; });
   uint64_t covered = 0;
-  for (const auto& range : ranges) {
-    if (range.size == 0 || range.object_offset != covered || range.size > slot.size - covered)
+  for (const auto* range : ranges) {
+    if (range->size == 0 || range->object_offset != covered || range->size > slot.size - covered ||
+        range->remote.Get() == nullptr)
       return false;
-    covered += range.size;
+    covered += range->size;
   }
   if (covered != slot.size) return false;
 
-  const size_t first_item = items->size();
-  for (const auto& range : ranges) {
+  plan->Begin();
+  for (const auto* range : ranges) {
     const bool walked = ForEachRangePageFragment(
-        slot.pages, slot.page_size, slot.size, range.object_offset, range.size,
+        slot.pages, slot.page_size, slot.size, range->object_offset, range->size,
         [&](size_t page, uint64_t tier_offset, size_t fragment, size_t copied) {
-          TransferItem item;
-          item.tag = tag;
-          item.src = range.remote;
-          item.src_offset = range.remote_offset + copied;
-          item.dst = LocalBytes(backend->BufferRef(slot.pages[page].buffer_index));
-          item.dst_offset = tier_offset;
-          item.size = fragment;
-          if (!item.dst.HasHostPtr() || tier_offset > item.dst.size ||
-              fragment > item.dst.size - tier_offset)
-            return false;
-          items->push_back(std::move(item));
-          return true;
+          return plan->Piece(backend, slot.pages[page].buffer_index, tier_offset,
+                             *range->remote.Get(), range->remote_offset + copied, fragment);
         });
-    if (!walked) {
-      // Nothing of a refused object is posted.
-      items->resize(first_item);
-      return false;
-    }
+    if (!walked) return false;
   }
+  plan->Commit(tag);
   return true;
 }
 
@@ -1085,7 +1148,7 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
         std::lock_guard<std::mutex> gate(fabric_direct_gate_);
       }  // behind a waiting abort
       std::shared_lock<std::shared_mutex> direct_lock(fabric_direct_mutex_);
-      std::vector<TransferItem> items;
+      DirectPlan plan(transfer_engine_, /*to_remote=*/true);
       std::vector<char> failed(at.size(), 1);
       std::vector<uint64_t> bytes(at.size(), 0);
       for (size_t j = 0; j < at.size() && j < resolved.size(); ++j) {
@@ -1103,43 +1166,32 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
         // A staged medium may publish only a window of the object.
         const uint64_t window_begin = found.covered_size == 0 ? 0 : found.covered_offset;
         const uint64_t window_bytes = found.covered_size == 0 ? found.size : found.covered_size;
-        const size_t first_item = items.size();
         bool ok = true;
+        plan.Begin();
         for (const auto& range : ranges[i]) {
-          if (range.size == 0 || range.object_offset < window_begin ||
+          const TransferRef* const remote = range.remote.Get();
+          if (range.size == 0 || remote == nullptr || range.object_offset < window_begin ||
               range.object_offset - window_begin > window_bytes ||
               range.size > window_bytes - (range.object_offset - window_begin) ||
-              range.remote_offset > range.remote.size ||
-              range.size > range.remote.size - range.remote_offset) {
+              range.remote_offset > remote->size ||
+              range.size > remote->size - range.remote_offset) {
             ok = false;
             break;
           }
           ok = ForEachRangePageFragment(
               found.pages, found.page_size, window_bytes, range.object_offset - window_begin,
               range.size, [&](size_t page, uint64_t tier_offset, size_t fragment, size_t copied) {
-                TransferItem item;
-                item.tag = j;
-                item.src = LocalBytes(backend->BufferRef(found.pages[page].buffer_index));
-                item.src_offset = tier_offset;
-                item.dst = range.remote;
-                item.dst_offset = range.remote_offset + copied;
-                item.size = fragment;
-                if (!item.src.HasHostPtr() || tier_offset > item.src.size ||
-                    fragment > item.src.size - tier_offset)
-                  return false;
-                items.push_back(std::move(item));
-                return true;
+                return plan.Piece(backend, found.pages[page].buffer_index, tier_offset, *remote,
+                                  range.remote_offset + copied, fragment);
               });
           if (!ok) break;
           bytes[j] += range.size;
         }
-        if (!ok) {
-          items.resize(first_item);
-          continue;
-        }
+        if (!ok) continue;
+        plan.Commit(j);
         failed[j] = 0;
       }
-      RunDirectCopies(transfer_engine_, items, &failed);
+      plan.Run(&failed);
       for (size_t j = 0; j < at.size(); ++j) {
         out[at[j]] = failed[j] == 0;
         if (out[at[j]]) {
@@ -1317,15 +1369,15 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
     order.reserve(to_pull.size());
     std::vector<char> failed(to_pull.size(), 0);
     std::vector<char> unsettled(to_pull.size(), 0);
-    std::vector<TransferItem> items;
+    DirectPlan plan(transfer_engine_, /*to_remote=*/false);
     for (const auto& [index, slot] : to_pull) {
       const size_t tag = order.size();
       order.push_back(index);
       if (!writer_known || !AppendPullItems(requests[index].slot.backend_id, *slot,
-                                            requests[index].pull, tag, &items))
+                                            requests[index].pull, tag, &plan))
         failed[tag] = 1;
     }
-    RunDirectCopies(transfer_engine_, items, &failed, &unsettled);
+    plan.Run(&failed, &unsettled);
     for (size_t tag = 0; tag < order.size(); ++tag) {
       const size_t index = order[tag];
       out[index].completion_unknown = unsettled[tag] != 0;
