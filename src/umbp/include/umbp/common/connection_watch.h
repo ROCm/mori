@@ -34,7 +34,7 @@ namespace mori::umbp {
 class ConnectionWatch {
  public:
   // Lost() is to be called about this often, or more.
-  static constexpr std::chrono::milliseconds kPeriod{200};
+  static constexpr std::chrono::milliseconds kPeriod{50};
 
   explicit ConnectionWatch(grpc::Channel& channel) : channel_(channel) { Watch(); }
   ~ConnectionWatch() {

@@ -130,7 +130,7 @@ class PeerWatch {
   // Waiting is also what makes gRPC read these connections: nothing else does
   // where the server's threads poll for the server alone.
   void Wait(Peer* peer) {
-    constexpr auto kLonger = std::chrono::milliseconds(500);  // Stop() waits for it
+    constexpr auto kLonger = std::chrono::milliseconds(200);  // Stop() waits for it
     peer->channel->NotifyOnStateChange(peer->state, std::chrono::system_clock::now() + kLonger,
                                        &queue_, peer);
   }
