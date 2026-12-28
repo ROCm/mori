@@ -22,6 +22,7 @@
 #include "src/io/sim/backend_impl.hpp"
 
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <sys/epoll.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -131,6 +132,12 @@ class SimFencedByPeer : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
 };
+
+// Nagle would hold a message back until the peer acknowledges the one before, up to 40 ms.
+void SendAtOnce(int fd) {
+  const int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
 
 template <typename T>
 void WriteSimMsg(int fd, SimMsgType type, const T& body) {
@@ -676,6 +683,7 @@ void SimBackend::EnsurePeerReady(const std::shared_ptr<Peer>& peer, const Memory
     if (!reused) {
       try {
         peer->ep = ctx_->Connect(peer->desc.host, peer->desc.port);
+        SendAtOnce(peer->ep->fd);
       } catch (const std::exception& e) {
         // Nothing listens there any more: the peer is gone. The caller fails the transfer.
         MarkPeerDead(*peer, e.what());
@@ -973,6 +981,7 @@ void SimBackend::ServerLoop() {
             ctx_->CloseEndpointNoThrow(ep);
             continue;
           }
+          SendAtOnce(ep.fd);
           serverConns_[ep.fd] = ep;
         }
         continue;

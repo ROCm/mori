@@ -173,6 +173,23 @@ def test_link_is_shared_fifo_per_direction():
     assert_close_ms(ms, model_ms(128 * MiB, 45, 5, 1, 20))
 
 
+def test_messages_do_not_wait_for_an_ack():
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    src = gpu_mem(a, MiB)
+    times = []
+    for _ in range(5):
+        dst = gpu_mem(b, MiB)
+        for _ in range(3):
+            t0 = time.perf_counter()
+            uid, st = write(a, src, dst, [4096])
+            assert pop_inbound(b, a.get_engine_desc().key, uid) is not None
+            times.append((time.perf_counter() - t0) * 1e3)
+            assert a.wait_all([st]) == StatusCode.SUCCESS
+    # One stall is noise of the host, but each new memory and the first notification had one.
+    assert sorted(times)[-2] < 20, times
+
+
 def test_notification_disabled():
     a, b = make_engine("pf", notification=False), make_engine("dc", notification=False)
     connect(a, b)
