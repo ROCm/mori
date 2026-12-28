@@ -131,6 +131,7 @@ CFG_MIN_SKEW_STREAK = 5
 CFG_MIN_TOTAL_EMA = 6
 CFG_COOLDOWN_STEPS = 7
 CFG_ELECT_INTERVAL = 8
+CFG_MAX_INFLIGHT = 9
 
 _STAGING_ALIGN = 256
 _COPY_WGS = 128
@@ -2878,7 +2879,7 @@ def _build_fused_lplb_eplb_direct_kernel(
     @flyc.kernel(
         name=(
             f"mega_moe_fused_direct_lplb_eplb_r{rank}_w{ws}_e{int(epr)}_q{queue_id}_o1"
-            f"_ps{int(phys_cnt_stride)}_d{int(slot_direct)}_v3"
+            f"_ps{int(phys_cnt_stride)}_d{int(slot_direct)}_v4"
         ),
         known_block_size=[wg_size, 1, 1],
     )
@@ -2888,6 +2889,9 @@ def _build_fused_lplb_eplb_direct_kernel(
         arg_p2p_phys: fx.Int64,
         arg_expected: fx.Int64,
         arg_mig_state: fx.Int64,
+        arg_layer_mig_state: fx.Int64,
+        arg_layer_mig_sig: fx.Int64,
+        arg_inflight_state: fx.Int64,
         arg_sig_counts: fx.Int64,
         arg_layer_gate: fx.Int64,
         arg_policy_cfg: fx.Int64,
@@ -2910,6 +2914,10 @@ def _build_fused_lplb_eplb_direct_kernel(
 
         st = ptr_buf_tensor(arg_route_state, fx.Int32)
         ms = ptr_buf_tensor(arg_mig_state, fx.Int32)
+        lms = ptr_buf_tensor(arg_layer_mig_state, fx.Int32)
+        lsig = ptr_buf_tensor(arg_layer_mig_sig, fx.Int64)
+        infl = ptr_buf_tensor(arg_inflight_state, fx.Int32)
+        lms_off = layer_id * fx.Int32(MIG_STATE_WORDS)
         tel = ptr_buf_tensor(arg_telemetry, fx.Int64)
 
         algo_pre = (arg_algo_override >= fx.Int32(0)).select(
@@ -2940,30 +2948,26 @@ def _build_fused_lplb_eplb_direct_kernel(
         )
         fx.barrier()
 
-        state = ms[fx.Int32(MIG_F_STATE)]
-        cur_layer = ms[fx.Int32(MIG_F_LAYER_ID)]
-        commit_step = ms[fx.Int32(MIG_F_COMMIT_STEP)]
+        l_state = lms[lms_off + fx.Int32(MIG_F_STATE)]
+        l_commit_step = lms[lms_off + fx.Int32(MIG_F_COMMIT_STEP)]
         step_after = st[fx.Int32(7)]
-        commit_ready = (
-            (state == fx.Int32(MIG_COPYING))
-            & (cur_layer == layer_id)
-            & (step_after >= commit_step)
+        commit_ready = (l_state == fx.Int32(MIG_COPYING)) & (
+            step_after >= l_commit_step
         )
-        submit_ready = (state == fx.Int32(MIG_QUIESCED)) & (cur_layer == layer_id)
+        submit_ready = l_state == fx.Int32(MIG_QUIESCED)
 
         if commit_ready:
-            # ---- Phase 2: 1-WG Non-Staging Commit (wait + system acquire + publish) ----
+            # ---- Phase 2: Per-Layer 1-WG Non-Staging Commit (exact FIFO signal wait + publish) ----
             if tid == fx.Int32(0):
                 t0_c = memrealtime()
-                src_rank = ms[fx.Int32(MIG_F_SRC_RANK)]
-                dst_rank = ms[fx.Int32(MIG_F_DST_RANK)]
-                victim_slot = ms[fx.Int32(MIG_F_VICTIM_SLOT)]
+                src_rank = lms[lms_off + fx.Int32(MIG_F_SRC_RANK)]
+                dst_rank = lms[lms_off + fx.Int32(MIG_F_DST_RANK)]
+                victim_slot = lms[lms_off + fx.Int32(MIG_F_VICTIM_SLOT)]
                 sdma = cco.DevComm(dev_comm).sdma()
                 if src_rank == fx.Int32(rank):
                     sdma.quiet_queue(dst_rank, fx.Int32(queue_id))
                 if dst_rank == fx.Int32(rank):
-                    sig_t = ptr_buf_tensor(arg_sig_counts, fx.Int64)
-                    sig_expected = sig_t[src_rank * fx.Int32(ws) + dst_rank]
+                    sig_expected = lsig[layer_id]
                     sdma.wait_signal(src_rank, fx.Int32(queue_id), sig_expected)
                     comm_ops.fence_system_acquire()
 
@@ -2974,7 +2978,7 @@ def _build_fused_lplb_eplb_direct_kernel(
                 rcnt_off_p = st[fx.Int32(4)]
                 ema_off_p = st[fx.Int32(5)]
                 multi_off_p = ema_off_p + e_log_p
-                hot_logical_p = ms[fx.Int32(MIG_F_HOT_LOGICAL)]
+                hot_logical_p = lms[lms_off + fx.Int32(MIG_F_HOT_LOGICAL)]
                 victim_pid_p = dst_rank * fx.Int32(epr) + victim_slot
                 rc_h_p = st[rcnt_off_p + hot_logical_p]
                 if rc_h_p < max_rep_p:
@@ -2990,7 +2994,15 @@ def _build_fused_lplb_eplb_direct_kernel(
                         n_multi_p = st[fx.Int32(6)]
                         st[multi_off_p + n_multi_p] = hot_logical_p
                         st[fx.Int32(6)] = n_multi_p + fx.Int32(1)
-                ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_IDLE)
+                lms[lms_off + fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_IDLE)
+                cur_inf = infl[fx.Int32(0)]
+                new_inf = (cur_inf > fx.Int32(0)).select(
+                    cur_inf - fx.Int32(1), fx.Int32(0)
+                )
+                infl[fx.Int32(0)] = new_inf
+                ms[fx.Int32(MIG_F_STATE)] = (new_inf > fx.Int32(0)).select(
+                    fx.Int32(MIG_COPYING), fx.Int32(MIG_IDLE)
+                )
                 t1_c = memrealtime()
                 tel[fx.Int32(TEL_COMMIT_CALLS)] = tel[
                     fx.Int32(TEL_COMMIT_CALLS)
@@ -3002,16 +3014,16 @@ def _build_fused_lplb_eplb_direct_kernel(
                     fx.Int32(TEL_COMMIT_WAIT_TICKS)
                 ] + (t1_c - t0_c)
         elif submit_ready:
-            # ---- Phase 4: Direct Non-Staging SDMA Submit (1 step after quiesce!) ----
+            # ---- Phase 3 (fallback): Direct Non-Staging SDMA Submit from external QUIESCED ----
             if tid == fx.Int32(0):
                 t0_s = memrealtime()
                 cfg = ptr_buf_tensor(arg_policy_cfg, fx.Int32)
                 commit_delay = cfg[fx.Int32(CFG_COMMIT_DELAY)]
-                src_rank = ms[fx.Int32(MIG_F_SRC_RANK)]
-                src_slot = ms[fx.Int32(MIG_F_SRC_SLOT)]
-                dst_rank = ms[fx.Int32(MIG_F_DST_RANK)]
-                victim_slot = ms[fx.Int32(MIG_F_VICTIM_SLOT)]
-                mig_seq = fx.Int64(ms[fx.Int32(MIG_F_SEQ)])
+                src_rank = lms[lms_off + fx.Int32(MIG_F_SRC_RANK)]
+                src_slot = lms[lms_off + fx.Int32(MIG_F_SRC_SLOT)]
+                dst_rank = lms[lms_off + fx.Int32(MIG_F_DST_RANK)]
+                victim_slot = lms[lms_off + fx.Int32(MIG_F_VICTIM_SLOT)]
+                mig_seq = fx.Int64(lms[lms_off + fx.Int32(MIG_F_SEQ)])
                 p_ack = ptr_buf_tensor(arg_p2p_drain_ack, fx.Int64)
 
                 if dst_rank == fx.Int32(rank):
@@ -3029,8 +3041,8 @@ def _build_fused_lplb_eplb_direct_kernel(
                     comm_ops.fence_system_acquire()
                     pptrs = ptr_buf_tensor(arg_peer_layer_ptrs, fx.Int64)
                     pstrides = ptr_buf_tensor(arg_peer_layer_strides, fx.Int64)
-                    src_base = (cur_layer * fx.Int32(ws) + src_rank) * fx.Int32(4)
-                    dst_base = (cur_layer * fx.Int32(ws) + dst_rank) * fx.Int32(4)
+                    src_base = (layer_id * fx.Int32(ws) + src_rank) * fx.Int32(4)
+                    dst_base = (layer_id * fx.Int32(ws) + dst_rank) * fx.Int32(4)
                     if (pptrs[src_base] != fx.Int64(0)) & (
                         pptrs[dst_base] != fx.Int64(0)
                     ):
@@ -3074,8 +3086,8 @@ def _build_fused_lplb_eplb_direct_kernel(
                             dst_rank, fx.Int32(queue_id), coop=cco.CoopScope.THREAD
                         )
 
-                ms[fx.Int32(MIG_F_COMMIT_STEP)] = step_after + commit_delay
-                ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_COPYING)
+                lms[lms_off + fx.Int32(MIG_F_COMMIT_STEP)] = step_after + commit_delay
+                lms[lms_off + fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_COPYING)
                 t1_s = memrealtime()
                 dt_s = t1_s - t0_s
                 tel[fx.Int32(TEL_SUBMIT_CALLS)] = tel[
@@ -3103,10 +3115,13 @@ def _build_fused_lplb_eplb_direct_kernel(
             min_total_ema = cfg[fx.Int32(CFG_MIN_TOTAL_EMA)]
             cooldown_steps = cfg[fx.Int32(CFG_COOLDOWN_STEPS)]
             elect_interval = cfg[fx.Int32(CFG_ELECT_INTERVAL)]
+            max_inflight = cfg[fx.Int32(CFG_MAX_INFLIGHT)]
+            cur_inflight = infl[fx.Int32(0)]
 
             if (
                 did_lplb_update
-                & (state == fx.Int32(MIG_IDLE))
+                & (l_state == fx.Int32(MIG_IDLE))
+                & (cur_inflight < max_inflight)
                 & (elect_interval >= fx.Int32(1))
                 & ((step_before % elect_interval) == fx.Int32(0))
             ):
@@ -3581,8 +3596,30 @@ def _build_fused_lplb_eplb_direct_kernel(
                                     new_sig = sig_t[pair_idx] + fx.Int64(1)
                                     sig_t[pair_idx] = new_sig
 
+                                    lsig[layer_id] = new_sig
                                     new_seq = ms[fx.Int32(MIG_F_SEQ)] + fx.Int32(1)
                                     ms[fx.Int32(MIG_F_SEQ)] = new_seq
+                                    lms[lms_off + fx.Int32(MIG_F_SEQ)] = new_seq
+                                    lms[lms_off + fx.Int32(MIG_F_LAYER_ID)] = layer_id
+                                    lms[lms_off + fx.Int32(MIG_F_HOT_LOGICAL)] = hot_e
+                                    lms[lms_off + fx.Int32(MIG_F_SRC_RANK)] = src_rank
+                                    lms[lms_off + fx.Int32(MIG_F_SRC_SLOT)] = src_slot
+                                    lms[lms_off + fx.Int32(MIG_F_DST_RANK)] = dst_rank
+                                    lms[lms_off + fx.Int32(MIG_F_VICTIM_SLOT)] = (
+                                        victim_slot
+                                    )
+                                    lms[lms_off + fx.Int32(MIG_F_COMMIT_STEP)] = (
+                                        step_after + commit_delay
+                                    )
+                                    lms[lms_off + fx.Int32(MIG_F_SIG_EXPECTED)] = (
+                                        fx.Int32(new_sig & fx.Int64(0xFFFFFFFF))
+                                    )
+                                    lms[lms_off + fx.Int32(MIG_F_STAGING_SLOT)] = (
+                                        fx.Int32(0)
+                                    )
+                                    lms[lms_off + fx.Int32(MIG_F_VICTIM_LOGICAL)] = (
+                                        vic_e
+                                    )
                                     ms[fx.Int32(MIG_F_LAYER_ID)] = layer_id
                                     ms[fx.Int32(MIG_F_HOT_LOGICAL)] = hot_e
                                     ms[fx.Int32(MIG_F_SRC_RANK)] = src_rank
@@ -3595,7 +3632,6 @@ def _build_fused_lplb_eplb_direct_kernel(
                                     ms[fx.Int32(MIG_F_SIG_EXPECTED)] = fx.Int32(
                                         new_sig & fx.Int64(0xFFFFFFFF)
                                     )
-                                    ms[fx.Int32(MIG_F_STAGING_SLOT)] = fx.Int32(0)
                                     ms[fx.Int32(MIG_F_VICTIM_LOGICAL)] = vic_e
                                     lg[lg_base] = fx.Int32(0)
                                     lg[lg_base + fx.Int32(1)] = (
@@ -3696,6 +3732,10 @@ def _build_fused_lplb_eplb_direct_kernel(
                                                 fx.Int32(queue_id),
                                                 coop=cco.CoopScope.THREAD,
                                             )
+                                    lms[lms_off + fx.Int32(MIG_F_STATE)] = fx.Int32(
+                                        MIG_COPYING
+                                    )
+                                    infl[fx.Int32(0)] = infl[fx.Int32(0)] + fx.Int32(1)
                                     ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_COPYING)
                                     t1_es = memrealtime()
                                     dt_es = t1_es - t0_es
@@ -3728,6 +3768,9 @@ def _build_fused_lplb_eplb_direct_kernel(
         arg_p2p_phys: fx.Int64,
         arg_expected: fx.Int64,
         arg_mig_state: fx.Int64,
+        arg_layer_mig_state: fx.Int64,
+        arg_layer_mig_sig: fx.Int64,
+        arg_inflight_state: fx.Int64,
         arg_sig_counts: fx.Int64,
         arg_layer_gate: fx.Int64,
         arg_policy_cfg: fx.Int64,
@@ -3748,6 +3791,9 @@ def _build_fused_lplb_eplb_direct_kernel(
             arg_p2p_phys,
             arg_expected,
             arg_mig_state,
+            arg_layer_mig_state,
+            arg_layer_mig_sig,
+            arg_inflight_state,
             arg_sig_counts,
             arg_layer_gate,
             arg_policy_cfg,
@@ -3803,6 +3849,7 @@ class AsyncExpertMigrator:
         min_total_ema: int = 4096,
         cooldown_steps: int = 64,
         elect_interval: int = 1,
+        max_inflight: int = 8,
         fused_copy_wgs: int | None = None,
         direct_ipc: bool = True,
     ) -> None:
@@ -3923,10 +3970,18 @@ class AsyncExpertMigrator:
                 p2p, dtype=torch.int64, device=self.device
             )
 
-        # Fixed GPU FSM state, per-(src, dst) monotonic signal table, and layer pointer tables.
+        # Fixed GPU FSM state, per-layer concurrent direct-IPC FSM state, per-(src, dst)
+        # monotonic signal table, and layer pointer tables.
         self.mig_state = torch.zeros(
             MIG_STATE_WORDS, dtype=torch.int32, device=self.device
         )
+        self.layer_mig_state = torch.zeros(
+            (self.num_layers, MIG_STATE_WORDS), dtype=torch.int32, device=self.device
+        )
+        self.layer_mig_sig = torch.zeros(
+            (self.num_layers,), dtype=torch.int64, device=self.device
+        )
+        self.inflight_state = torch.zeros((4,), dtype=torch.int32, device=self.device)
         self.sig_counts = torch.zeros(
             (self.world_size, self.world_size), dtype=torch.int64, device=self.device
         )
@@ -3976,6 +4031,7 @@ class AsyncExpertMigrator:
             min_total_ema=min_total_ema,
             cooldown_steps=cooldown_steps,
             elect_interval=elect_interval,
+            max_inflight=max_inflight if self.direct_ipc else 1,
         )
         self._registered_layers: set[int] = set()
 
@@ -3991,10 +4047,16 @@ class AsyncExpertMigrator:
         min_total_ema: int | None = None,
         cooldown_steps: int | None = None,
         elect_interval: int | None = None,
+        max_inflight: int | None = None,
     ) -> None:
         """Hot-swap GPU-side EPLB election/commit policy parameters with zero recompilation."""
         self._check_open()
         cfg = self.policy_cfg.cpu().tolist()
+        eff_max_inf = (
+            None
+            if max_inflight is None
+            else (int(max_inflight) if self.direct_ipc else 1)
+        )
         updates = (
             (CFG_MIN_RATIO_NUM, min_ratio_num),
             (CFG_MIN_RATIO_DEN, min_ratio_den),
@@ -4005,6 +4067,7 @@ class AsyncExpertMigrator:
             (CFG_MIN_TOTAL_EMA, min_total_ema),
             (CFG_COOLDOWN_STEPS, cooldown_steps),
             (CFG_ELECT_INTERVAL, elect_interval),
+            (CFG_MAX_INFLIGHT, eff_max_inf),
         )
         for idx, val in updates:
             if val is not None:
@@ -4017,6 +4080,8 @@ class AsyncExpertMigrator:
             raise ValueError(
                 f"elect_interval must be >= 1, got {cfg[CFG_ELECT_INTERVAL]}"
             )
+        if cfg[CFG_MAX_INFLIGHT] < 1:
+            raise ValueError(f"max_inflight must be >= 1, got {cfg[CFG_MAX_INFLIGHT]}")
         self.policy_cfg.copy_(torch.tensor(cfg, dtype=torch.int32, device=self.device))
 
     def _check_open(self) -> None:
@@ -4183,6 +4248,16 @@ class AsyncExpertMigrator:
         scratch_tel = torch.zeros((TEL_WORDS,), dtype=torch.int64, device=self.device)
         exe = self._get_fused_kernel(phys_cnt_stride, slot_direct)
         if self.direct_ipc:
+            scratch_lms = torch.zeros(
+                (self.num_layers, MIG_STATE_WORDS),
+                dtype=torch.int32,
+                device=self.device,
+            )
+            scratch_lms[:, MIG_F_STATE] = -1
+            scratch_lsig = torch.zeros(
+                (self.num_layers,), dtype=torch.int64, device=self.device
+            )
+            scratch_infl = torch.zeros((4,), dtype=torch.int32, device=self.device)
             _run_compiled(
                 exe,
                 fx.Int64(self.weight_dev_comm.ptr),
@@ -4190,6 +4265,9 @@ class AsyncExpertMigrator:
                 fx.Int64(p2p_phys_cnt_ptr),
                 fx.Int64(expected_ptr),
                 fx.Int64(scratch_ms.data_ptr()),
+                fx.Int64(scratch_lms.data_ptr()),
+                fx.Int64(scratch_lsig.data_ptr()),
+                fx.Int64(scratch_infl.data_ptr()),
                 fx.Int64(scratch_sig.data_ptr()),
                 fx.Int64(scratch_lg.data_ptr()),
                 fx.Int64(self.policy_cfg.data_ptr()),
@@ -4256,6 +4334,9 @@ class AsyncExpertMigrator:
                 fx.Int64(p2p_phys_cnt_ptr),
                 fx.Int64(expected_ptr),
                 fx.Int64(self.mig_state.data_ptr()),
+                fx.Int64(self.layer_mig_state.data_ptr()),
+                fx.Int64(self.layer_mig_sig.data_ptr()),
+                fx.Int64(self.inflight_state.data_ptr()),
                 fx.Int64(self.sig_counts.data_ptr()),
                 fx.Int64(self.layer_gate_state.data_ptr()),
                 fx.Int64(self.policy_cfg.data_ptr()),

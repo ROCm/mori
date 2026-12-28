@@ -1111,11 +1111,12 @@ def run_test_5_fused_single_launch_and_cudagraph(
     pc_win = comm.register_window(pc_mem.ptr, pc_mem.size)
 
     try:
+        n_layers_5a = 4
         with AsyncExpertMigrator(
             comm,
             world_size=world_size,
             epr=epr,
-            num_layers=2,
+            num_layers=n_layers_5a,
             expert_byte_sizes=expert_byte_sizes,
             queue_id=2,
             device=device,
@@ -1128,6 +1129,7 @@ def run_test_5_fused_single_launch_and_cudagraph(
             min_total_ema=256,
             cooldown_steps=64,
             elect_interval=1,
+            max_inflight=2,
         ) as mig:
             p2p_pc = torch.tensor(
                 peer_ptrs(mig.weight_dev_comm, pc_mem.ptr, world_size),
@@ -1137,7 +1139,7 @@ def run_test_5_fused_single_launch_and_cudagraph(
             pc_local = from_gpu_ptr(pc_mem.ptr, (16, pc_stride // 8), torch.int64)
             expected_direct = torch.ones((1,), dtype=torch.int32, device=device)
 
-            # Build 2 layers with identical initial placement and distinctive byte patterns.
+            # Build 4 layers with identical initial placement and distinctive byte patterns.
             log2phy, rc = make_initial_placement(
                 e_log, world_size, epr, max_rep, device
             )
@@ -1148,10 +1150,10 @@ def run_test_5_fused_single_launch_and_cudagraph(
                     world_size=world_size,
                     policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0),
                 )
-                for _ in range(2)
+                for _ in range(n_layers_5a)
             ]
             weights_list = []
-            for lid in range(2):
+            for lid in range(n_layers_5a):
                 w1, w1s, w2, w2s = make_layer_weights(rank, epr, hidden, inter, device)
                 mig.register_layer(lid, w1, w1s, w2, w2s)
                 weights_list.append((w1, w1s, w2, w2s))
@@ -1189,9 +1191,28 @@ def run_test_5_fused_single_launch_and_cudagraph(
             assert (
                 mig.direct_ipc and mig.window_bytes == 0
             ), "expected zero-staging direct IPC mode"
-            # ---- 5A: Multi-layer eager loop with ZERO host scheduling calls ----
-            for _step in range(14):
-                for lid in range(2):
+            # ---- 5A: Multi-layer concurrent inflight & max_inflight throttling ----
+            for _step in range(2):
+                for lid in range(n_layers_5a):
+                    mig.launch_fused_step(
+                        rs_list[lid],
+                        layer_id=lid,
+                        p2p_phys_cnt_ptr=p2p_pc.data_ptr(),
+                        expected_ptr=expected_direct.data_ptr(),
+                        phys_cnt_stride=pc_stride,
+                        slot_direct=True,
+                    )
+            torch.cuda.synchronize()
+            comm.barrier()
+            inf_cap2 = int(mig.inflight_state[0].item())
+            assert (
+                inf_cap2 == 2
+            ), f"5A expected exactly 2 inflight layers under max_inflight=2, got {inf_cap2}"
+            assert int(mig.mig_state[MIG_F_STATE].item()) == MIG_COPYING
+
+            mig.set_policy(max_inflight=4)
+            for _step in range(6):
+                for lid in range(n_layers_5a):
                     mig.launch_fused_step(
                         rs_list[lid],
                         layer_id=lid,
@@ -1205,17 +1226,18 @@ def run_test_5_fused_single_launch_and_cudagraph(
 
             tel = mig.snapshot_telemetry()
             assert (
-                tel["elections_ok"] >= 2
-            ), f"expected >=2 autonomous multi-layer elections, got {tel}"
+                tel["elections_ok"] >= n_layers_5a
+            ), f"expected >={n_layers_5a} autonomous multi-layer elections, got {tel}"
             assert (
-                tel["commit_active"] >= 2
-            ), f"expected >=2 autonomous commits, got {tel}"
+                tel["commit_active"] >= n_layers_5a
+            ), f"expected >={n_layers_5a} autonomous commits, got {tel}"
+            assert int(mig.inflight_state[0].item()) == 0
             assert int(mig.mig_state[MIG_F_STATE].item()) == MIG_IDLE
             assert int(mig.mig_state[MIG_F_WG_DONE].item()) == 0
             assert int(mig.mig_state[MIG_F_COPY_ACTIVE].item()) == 0
 
-            # Verify 8-rank bit-for-bit consensus + bit-exact weight copy on BOTH layers.
-            for lid in range(2):
+            # Verify 8-rank bit-for-bit consensus + bit-exact weight copy on ALL 4 layers.
+            for lid in range(n_layers_5a):
                 rs_all = [torch.empty_like(rs_list[lid]) for _ in range(world_size)]
                 dist.all_gather(rs_all, rs_list[lid])
                 for r in range(1, world_size):
@@ -1242,6 +1264,50 @@ def run_test_5_fused_single_launch_and_cudagraph(
                         assert torch.equal(
                             cur_t[dst_s], expected
                         ), f"5A layer {lid} dst_rank={dst_r} slot={dst_s} region={region_id} weight mismatch"
+
+            # Verify all 4 layers enter MIG_COPYING concurrently in 1 step under max_inflight=4!
+            mig.set_policy(commit_delay=1, min_skew_streak=1, max_inflight=4)
+            mig.layer_gate_state.zero_()
+            mig.layer_mig_state.zero_()
+            mig.inflight_state.zero_()
+            for lid in range(n_layers_5a):
+                rs_list[lid].copy_(
+                    make_route_state(
+                        log2phy,
+                        rc,
+                        world_size=world_size,
+                        policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0),
+                    )
+                )
+            for lid in range(n_layers_5a):
+                mig.launch_fused_step(
+                    rs_list[lid],
+                    layer_id=lid,
+                    p2p_phys_cnt_ptr=p2p_pc.data_ptr(),
+                    expected_ptr=expected_direct.data_ptr(),
+                    phys_cnt_stride=pc_stride,
+                    slot_direct=True,
+                )
+            torch.cuda.synchronize()
+            comm.barrier()
+            assert (
+                int(mig.inflight_state[0].item()) == n_layers_5a
+            ), f"5A expected {n_layers_5a} concurrent inflight layers, got {int(mig.inflight_state[0].item())}"
+            for lid in range(n_layers_5a):
+                mig.launch_fused_step(
+                    rs_list[lid],
+                    layer_id=lid,
+                    p2p_phys_cnt_ptr=p2p_pc.data_ptr(),
+                    expected_ptr=expected_direct.data_ptr(),
+                    phys_cnt_stride=pc_stride,
+                    slot_direct=True,
+                )
+            torch.cuda.synchronize()
+            comm.barrier()
+            assert (
+                int(mig.inflight_state[0].item()) == 0
+            ), f"5A expected all {n_layers_5a} layers committed on step 1, got inflight={int(mig.inflight_state[0].item())}"
+            mig.set_policy(commit_delay=2, min_skew_streak=2, max_inflight=8)
 
             # ---- 5B: Full CUDA Graph capture & replay (migration fires inside graph!) ----
             rs_cg = make_route_state(
@@ -1709,6 +1775,8 @@ def run_test_6_megamoe_e2e(
                 elect_interval=4,
             )
             mig_c.layer_gate_state.zero_()
+            mig_c.layer_mig_state.zero_()
+            mig_c.inflight_state.zero_()
             mig_c.telemetry.zero_()
             mig_c.mig_state[MIG_F_STATE] = MIG_IDLE
             try:
@@ -1811,6 +1879,8 @@ def run_test_6_megamoe_e2e(
                 # With same-step drain_ack submit: step 0 elects + drains + submits direct SDMA,
                 # step 1 commits (commit_delay=1), and step 2 routes tokens onto the new replica (3 steps)!
                 mig_c.layer_gate_state.zero_()
+                mig_c.layer_mig_state.zero_()
+                mig_c.inflight_state.zero_()
                 mig_c.mig_state[MIG_F_STATE] = MIG_IDLE
                 rs_c.copy_(
                     make_route_state(
