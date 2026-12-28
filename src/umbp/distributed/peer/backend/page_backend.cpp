@@ -937,7 +937,8 @@ MediumBackend::Holding PageBackend::GetHolding(const std::string& key) const {
   const auto it = owned_.find(key);
   if (it == owned_.end()) return {};
   const bool leased = HasActiveReadLeaseLocked(it->second, std::chrono::steady_clock::now());
-  return {true, !leased, static_cast<uint64_t>(it->second.pages.size()) * page_size_};
+  return {true, !leased, static_cast<uint64_t>(it->second.pages.size()) * page_size_,
+          it->second.size};
 }
 
 size_t PageBackend::Touch(const std::vector<std::string>& keys) {

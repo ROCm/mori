@@ -5726,7 +5726,12 @@ size_t PoolClient::BatchPrefetch(const std::vector<std::string>& keys) {
       elsewhere.push_back(i);
     }
   }
-  size_t started = default_pool_->Prefetch(local, config_.prefetch_budget_bytes);
+  // UMBP_PREFETCH_ASYNC (default 1): queue the copies and answer at once; the
+  // caller is a scheduler that must not wait on SSD reads.  0: copy before
+  // answering, as before.
+  static const bool async = GetEnvUint32("UMBP_PREFETCH_ASYNC", 1) != 0;
+  size_t started = async ? default_pool_->PrefetchAsync(local, config_.prefetch_budget_bytes)
+                         : default_pool_->Prefetch(local, config_.prefetch_budget_bytes);
   if (elsewhere.empty() || !CanInstallLocally()) return started;
 
   // Pulled from their owners into this node's medium, so the read is local.

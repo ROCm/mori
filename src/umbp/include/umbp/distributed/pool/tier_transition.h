@@ -57,9 +57,11 @@ class TierTransitionExecutor {
   TierTransitionExecutor(BackendRegistry* backends, TransferEngine* transfer_engine)
       : backends_(backends), transfer_engine_(transfer_engine) {}
 
+  // For a budgeted copy, check the reservation against the pinned source
+  // before allocating a destination. Zero/null means no reservation.
   TierTransitionResult Execute(const std::string& key, uint32_t source_backend_id,
-                               const std::vector<uint32_t>& target_backend_ids,
-                               bool remove_source) const;
+                               const std::vector<uint32_t>& target_backend_ids, bool remove_source,
+                               uint64_t expected_size = 0) const;
 
   // Asked when the target has no room for part of a batch: free about `bytes`
   // of it now.  True if anything was freed (the allocation is then retried once).
@@ -67,10 +69,10 @@ class TierTransitionExecutor {
 
   // One allocation (with one make_room retry), transfer and commit per batch.
   // Each key keeps its index as the transfer tag, including staged reads.
-  std::vector<TierTransitionResult> ExecuteBatch(const std::vector<std::string>& keys,
-                                                 uint32_t source_backend_id,
-                                                 uint32_t target_backend_id, bool remove_source,
-                                                 const MakeRoomFn& make_room) const;
+  std::vector<TierTransitionResult> ExecuteBatch(
+      const std::vector<std::string>& keys, uint32_t source_backend_id, uint32_t target_backend_id,
+      bool remove_source, const MakeRoomFn& make_room,
+      const std::vector<uint64_t>* expected_sizes = nullptr) const;
 
  private:
   static bool BuildTransfers(MediumBackend* source, const ResolvedEntry& resolved,

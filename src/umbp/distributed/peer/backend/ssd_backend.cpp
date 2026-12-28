@@ -1155,6 +1155,7 @@ MediumBackend::Holding SsdBackend::GetHolding(const std::string& key) const {
   Holding result = MediumBackend::GetHolding(key);
   if (result.held) {
     const uint64_t bytes = ssd_->SizeOf(key);
+    result.value_bytes = bytes;
     if (bytes != 0) result.charged_bytes = ChargedBytes(key, bytes);
   }
   return result;
