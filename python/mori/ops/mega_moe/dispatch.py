@@ -197,7 +197,7 @@ class Arena:
 
     @property
     def phys_cnt_stride(self):
-        return align(self.experts_per_rank * 4, 128)
+        return align(self.experts_per_rank * 8, 128)
 
     @property
     def off_phys_cnt(self):
@@ -205,7 +205,7 @@ class Arena:
 
     @property
     def total_bytes(self):
-        return self.off_phys_cnt + 4 * self.phys_cnt_stride
+        return self.off_phys_cnt + 16 * self.phys_cnt_stride
 
     @property
     def margin_rows(self):

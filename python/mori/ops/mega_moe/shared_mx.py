@@ -98,7 +98,15 @@ from .shared_small import (
     store_quant,
     swiglu_oai_bf16,
 )
-from .tuning import MINIMAX_M3_EP8, MINIMAX_M3_EP8_E18, MINIMAX_M3_EP8_E20, SHARED_MX, V4_PRO_EP8, V41_FLASH_EP8, Layout
+from .tuning import (
+    MINIMAX_M3_EP8,
+    MINIMAX_M3_EP8_E18,
+    MINIMAX_M3_EP8_E20,
+    SHARED_MX,
+    V4_PRO_EP8,
+    V41_FLASH_EP8,
+    Layout,
+)
 
 # --- what the shared expert's big-path phases share (also shared_bf16) ------------------------------
 
@@ -859,7 +867,13 @@ def make_shared_phase(
 # --- the op's side ------------------------------------------------------------------------------------------------
 
 #: calls of at least these many tokens a rank take ``shared_dense`` where given: the dense GEMMs beat the tiles
-DENSE_FROM = {MINIMAX_M3_EP8: 8192, MINIMAX_M3_EP8_E18: 8192, MINIMAX_M3_EP8_E20: 8192, V4_PRO_EP8: 8192, V41_FLASH_EP8: 6144}
+DENSE_FROM = {
+    MINIMAX_M3_EP8: 8192,
+    MINIMAX_M3_EP8_E18: 8192,
+    MINIMAX_M3_EP8_E20: 8192,
+    V4_PRO_EP8: 8192,
+    V41_FLASH_EP8: 6144,
+}
 
 
 class SharedMx:

@@ -917,11 +917,15 @@ def compile_small_kernel(
                             | (fx.Int64(count_in) & fx.Int64(0xFFFFFFFF)), fx.Int64, cache_modifier=_SC0_SC1_CACHE)
                         if const_expr("phys_cnt" in peer_off):
                             if (fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)) == fx.Int32(0):
-                                pc_stride = ((epr * 4 + 127) // 128) * 128
-                                pc_slot = launch_epoch & fx.Int32(3)
+                                pc_stride = ((epr * 8 + 127) // 128) * 128
+                                pc_slot = launch_epoch & fx.Int32(15)
                                 pc_win = fx.Int64(comm_ops.wave_uniform_i64(disp_t[fx.Int32(PEER_BASE_SLOTS[0]) + i32_rank]))
                                 pc_base = pc_win + fx.Int64(peer_off["phys_cnt"]) + fx.Int64(pc_slot * fx.Int32(pc_stride))
-                                buf_copy_store(ptr_buf_tensor(pc_base, fx.Int32), lane, count_in, fx.Int32, cache_modifier=_SC0_SC1_CACHE)
+                                comm_ops.store_i64_global_system_monotonic(
+                                    pc_base + fx.Int64(lane) * fx.Int64(8),
+                                    (fx.Int64(launch_epoch) << fx.Int64(32))
+                                    | (fx.Int64(count_in) & fx.Int64(0xFFFFFFFF)),
+                                )
                 else:
                     rec_addr = rec + fx.Int64(safe) * fx.Int64(8)
                     seen = comm_ops.load_i64_global_agent(rec_addr)
@@ -932,6 +936,24 @@ def compile_small_kernel(
             else:
                 _wait_sources()
                 a_running = _running()
+                if const_expr("phys_cnt" in peer_off):
+                    if (fx.Int32(rocdl.readfirstlane(T.i32, first_claim)) == fx.Int32(0)) & (
+                        (fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)) == fx.Int32(0)
+                    ):
+                        pc_stride = ((epr * 8 + 127) // 128) * 128
+                        pc_slot = launch_epoch & fx.Int32(15)
+                        pc_win = fx.Int64(comm_ops.wave_uniform_i64(disp_t[fx.Int32(PEER_BASE_SLOTS[0]) + i32_rank]))
+                        pc_base = pc_win + fx.Int64(peer_off["phys_cnt"]) + fx.Int64(pc_slot * fx.Int32(pc_stride))
+                        run_t = ptr_buf_tensor(a_running, fx.Int32)
+                        for chunk in range_constexpr(plan_chunks):
+                            e_idx = fx.Int32(chunk * 64) + lane
+                            if e_idx < fx.Int32(epr):
+                                c_e = fx.Int32(buf_copy_load(run_t, e_idx, cache_modifier=_SC0_SC1_CACHE))
+                                comm_ops.store_i64_global_system_monotonic(
+                                    pc_base + fx.Int64(e_idx) * fx.Int64(8),
+                                    (fx.Int64(launch_epoch) << fx.Int64(32))
+                                    | (fx.Int64(c_e) & fx.Int64(0xFFFFFFFF)),
+                                )
             chunks, total_tiles, routed_rows, max_count, no_overflow = _plan_counts(
                 a_running, lane, epr, slots, tile_m, count_in=count_in)
             if const_expr(own_rows):

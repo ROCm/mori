@@ -40,8 +40,6 @@ Note on communicator queue freezing:
 """
 
 
-from __future__ import annotations
-
 import functools
 from typing import Sequence
 
@@ -51,9 +49,19 @@ from mori.cco import CCODevCommRequirements, GDA_CONNECTION_NONE
 from mori.tensor_utils import from_gpu_ptr
 
 from ._vendor import comm_ops
-from ._vendor.tensor_shim import _run_compiled, buf_copy_load, buf_copy_store, ptr_buf_tensor
+from ._vendor.tensor_shim import (
+    _run_compiled,
+    buf_copy_load,
+    buf_copy_store,
+    ptr_buf_tensor,
+)
 from .device import FROM_MEMORY, align, memrealtime, uniform_i32, uniform_i64
-from .route_state import LPLB_ALGO_OFF, ROUTE_LUT_SLOTS, ROUTE_STATE_HDR, fast_eplb_update_device
+from .route_state import (
+    LPLB_ALGO_OFF,
+    ROUTE_LUT_SLOTS,
+    ROUTE_STATE_HDR,
+    fast_eplb_update_device,
+)
 from .small import peer_ptrs
 
 MIG_IDLE = 0
@@ -193,7 +201,9 @@ def _build_quiesce_slot_kernel(world_size: int, epr: int):
                         found_pos = fx.Int32(-1)
                         for r in range(fx.Int32(0), rc_v, fx.Int32(1)):
                             r = fx.Int32(r)
-                            if (found_pos < fx.Int32(0)) & (st[v_l2p_base + r] == victim_pid):
+                            if (found_pos < fx.Int32(0)) & (
+                                st[v_l2p_base + r] == victim_pid
+                            ):
                                 found_pos = r
 
                         if found_pos >= fx.Int32(0):
@@ -204,9 +214,13 @@ def _build_quiesce_slot_kernel(world_size: int, epr: int):
                             st[v_l2p_base + new_rc_v] = fx.Int32(-1)
                             st[rcnt_off + victim_logical] = new_rc_v
 
-                            v_lut_base = lut_off + victim_logical * fx.Int32(ROUTE_LUT_SLOTS)
+                            v_lut_base = lut_off + victim_logical * fx.Int32(
+                                ROUTE_LUT_SLOTS
+                            )
                             for s in range_constexpr(ROUTE_LUT_SLOTS):
-                                rep_idx = (fx.Int32(s) * new_rc_v) // fx.Int32(ROUTE_LUT_SLOTS)
+                                rep_idx = (fx.Int32(s) * new_rc_v) // fx.Int32(
+                                    ROUTE_LUT_SLOTS
+                                )
                                 st[v_lut_base + fx.Int32(s)] = st[v_l2p_base + rep_idx]
 
                             n_multi = fx.Int32(0)
@@ -368,7 +382,9 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
         hi = fx.Int32((val_i64 >> fx.Int64(32)) & fx.Int64(0xFFFFFFFF))
         p_lo = _bperm_i32(lo, src_lane_i32)
         p_hi = _bperm_i32(hi, src_lane_i32)
-        return (fx.Int64(p_hi) << fx.Int64(32)) | (fx.Int64(p_lo) & fx.Int64(0xFFFFFFFF))
+        return (fx.Int64(p_hi) << fx.Int64(32)) | (
+            fx.Int64(p_lo) & fx.Int64(0xFFFFFFFF)
+        )
 
     @flyc.kernel(
         name=f"async_eplb_elect_quiesce_w{ws}_e{int(epr)}_b{wg_size}_v6",
@@ -455,7 +471,9 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
                             p = st[l2p_off + e * max_rep]
                             if p >= fx.Int32(0):
                                 pr = p // fx.Int32(epr)
-                                addr = lds_base + (pr * fx.Int32(wg_size) + tid) * fx.Int32(8)
+                                addr = lds_base + (
+                                    pr * fx.Int32(wg_size) + tid
+                                ) * fx.Int32(8)
                                 _lds_store_i64(addr, _lds_load_i64(addr) + fx.Int64(em))
                         else:
                             share = fx.Int64(0)
@@ -469,7 +487,9 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
                                 p = st[e_l2p + j]
                                 if p >= fx.Int32(0):
                                     pr = p // fx.Int32(epr)
-                                    addr = lds_base + (pr * fx.Int32(wg_size) + tid) * fx.Int32(8)
+                                    addr = lds_base + (
+                                        pr * fx.Int32(wg_size) + tid
+                                    ) * fx.Int32(8)
                                     _lds_store_i64(addr, _lds_load_i64(addr) + share)
 
                 # Parallel exact int64 reduction across all threads for all ranks simultaneously.
@@ -539,7 +559,9 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
                             for j in range(fx.Int32(0), rc, fx.Int32(1)):
                                 j = fx.Int32(j)
                                 p = st[e_l2p + j]
-                                if (p >= fx.Int32(0)) & ((p // fx.Int32(epr)) == hottest_rank):
+                                if (p >= fx.Int32(0)) & (
+                                    (p // fx.Int32(epr)) == hottest_rank
+                                ):
                                     if on_hot_pid < fx.Int32(0):
                                         on_hot_pid = p
                             if on_hot_pid >= fx.Int32(0):
@@ -572,7 +594,11 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
 
                     if const_expr(num_waves > 1):
                         if lane == fx.Int32(0):
-                            h_wo = lds_base + fx.Int32(hot_red_off) + wave_id * fx.Int32(16)
+                            h_wo = (
+                                lds_base
+                                + fx.Int32(hot_red_off)
+                                + wave_id * fx.Int32(16)
+                            )
                             _lds_store_i32(h_wo, hot_e)
                             _lds_store_i32(h_wo + fx.Int32(4), hot_em)
                             _lds_store_i32(h_wo + fx.Int32(8), hot_rc_i32)
@@ -613,10 +639,16 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
 
                         cold_rank_mask = fx.Int32(0)
                         for r in range_constexpr(ws):
-                            rl = _lds_load_i64(lds_base + fx.Int32(final_rloads_off + r * 8))
+                            rl = _lds_load_i64(
+                                lds_base + fx.Int32(final_rloads_off + r * 8)
+                            )
                             if rl * fx.Int64(ws) <= total_ema:
-                                cold_rank_mask = cold_rank_mask | (fx.Int32(1) << fx.Int32(r))
-                        eligible_dst_mask = cold_rank_mask & (fx.Int32(-1) ^ hot_rank_mask)
+                                cold_rank_mask = cold_rank_mask | (
+                                    fx.Int32(1) << fx.Int32(r)
+                                )
+                        eligible_dst_mask = cold_rank_mask & (
+                            fx.Int32(-1) ^ hot_rank_mask
+                        )
 
                         # Pass 3 (parallel): coldest victim (rc >= 2) on cold non-hot rank (tie -> smaller e).
                         vic_e = fx.Int32(-1)
@@ -637,8 +669,12 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
                                         p = st[e_l2p_base + r]
                                         if p >= fx.Int32(0):
                                             cr = p // fx.Int32(epr)
-                                            if ((eligible_dst_mask >> cr) & fx.Int32(1)) != fx.Int32(0):
-                                                if (cand_pid < fx.Int32(0)) | (p < cand_pid):
+                                            if (
+                                                (eligible_dst_mask >> cr) & fx.Int32(1)
+                                            ) != fx.Int32(0):
+                                                if (cand_pid < fx.Int32(0)) | (
+                                                    p < cand_pid
+                                                ):
                                                     cand_pid = p
                                                     cand_pos = r
                                     if cand_pid >= fx.Int32(0):
@@ -675,7 +711,11 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
 
                             if const_expr(num_waves > 1):
                                 if lane == fx.Int32(0):
-                                    v_wo = lds_base + fx.Int32(vic_red_off) + wave_id * fx.Int32(20)
+                                    v_wo = (
+                                        lds_base
+                                        + fx.Int32(vic_red_off)
+                                        + wave_id * fx.Int32(20)
+                                    )
                                     _lds_store_i32(v_wo, vic_e)
                                     _lds_store_i32(v_wo + fx.Int32(4), vic_em)
                                     _lds_store_i32(v_wo + fx.Int32(8), vic_rc_i32)
@@ -714,8 +754,12 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
                         vic_ema64 = fx.Int64(vic_em)
                         vic_rc64 = fx.Int64(vic_rc_i32)
                         ratio_ok = (vic_e >= fx.Int32(0)) & (
-                            hot_ema64 * (vic_rc64 - fx.Int64(1)) * fx.Int64(min_ratio_den)
-                            >= vic_ema64 * (hot_rc64 + fx.Int64(1)) * fx.Int64(min_ratio_num)
+                            hot_ema64
+                            * (vic_rc64 - fx.Int64(1))
+                            * fx.Int64(min_ratio_den)
+                            >= vic_ema64
+                            * (hot_rc64 + fx.Int64(1))
+                            * fx.Int64(min_ratio_num)
                         )
                         if ratio_ok:
                             new_rc_v = vic_rc_i32 - fx.Int32(1)
@@ -729,28 +773,40 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
                                 if e < e_log:
                                     rc_e = st[rcnt_off + e]
                                     rc_e = (e == vic_e).select(new_rc_v, rc_e)
-                                    is_m = (rc_e > fx.Int32(1)).select(fx.Int32(1), fx.Int32(0))
+                                    is_m = (rc_e > fx.Int32(1)).select(
+                                        fx.Int32(1), fx.Int32(0)
+                                    )
                                 incl = _wave_inclusive_scan_i32(is_m, lane)
                                 w_tot = fx.Int32(
-                                    rocdl.readlane(T.i32, incl.ir_value(), fx.Int32(63).ir_value())
+                                    rocdl.readlane(
+                                        T.i32, incl.ir_value(), fx.Int32(63).ir_value()
+                                    )
                                 )
                                 w_off = fx.Int32(0)
                                 chunk_tot = w_tot
                                 if const_expr(num_waves > 1):
                                     if lane == fx.Int32(0):
                                         _lds_store_i32(
-                                            lds_base + fx.Int32(multi_cnt_off) + wave_id * fx.Int32(4),
+                                            lds_base
+                                            + fx.Int32(multi_cnt_off)
+                                            + wave_id * fx.Int32(4),
                                             w_tot,
                                         )
                                     fx.barrier()
                                     chunk_tot = fx.Int32(0)
                                     for w in range_constexpr(num_waves):
-                                        wc = _lds_load_i32(lds_base + fx.Int32(multi_cnt_off + w * 4))
-                                        w_off = (fx.Int32(w) < wave_id).select(w_off + wc, w_off)
+                                        wc = _lds_load_i32(
+                                            lds_base + fx.Int32(multi_cnt_off + w * 4)
+                                        )
+                                        w_off = (fx.Int32(w) < wave_id).select(
+                                            w_off + wc, w_off
+                                        )
                                         chunk_tot = chunk_tot + wc
                                     fx.barrier()
                                 if is_m != fx.Int32(0):
-                                    st[multi_off + n_multi + w_off + incl - fx.Int32(1)] = e
+                                    st[
+                                        multi_off + n_multi + w_off + incl - fx.Int32(1)
+                                    ] = e
                                 n_multi = n_multi + chunk_tot
                                 base_e = base_e + fx.Int32(wg_size)
                             fx.barrier()
@@ -763,14 +819,20 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
                                 v_l2p_base = l2p_off + vic_e * max_rep
                                 for j in range(vic_pos, new_rc_v, fx.Int32(1)):
                                     j = fx.Int32(j)
-                                    st[v_l2p_base + j] = st[v_l2p_base + j + fx.Int32(1)]
+                                    st[v_l2p_base + j] = st[
+                                        v_l2p_base + j + fx.Int32(1)
+                                    ]
                                 st[v_l2p_base + new_rc_v] = fx.Int32(-1)
                                 st[rcnt_off + vic_e] = new_rc_v
 
                                 v_lut_base = lut_off + vic_e * fx.Int32(ROUTE_LUT_SLOTS)
                                 for s in range_constexpr(ROUTE_LUT_SLOTS):
-                                    rep_idx = (fx.Int32(s) * new_rc_v) // fx.Int32(ROUTE_LUT_SLOTS)
-                                    st[v_lut_base + fx.Int32(s)] = st[v_l2p_base + rep_idx]
+                                    rep_idx = (fx.Int32(s) * new_rc_v) // fx.Int32(
+                                        ROUTE_LUT_SLOTS
+                                    )
+                                    st[v_lut_base + fx.Int32(s)] = st[
+                                        v_l2p_base + rep_idx
+                                    ]
 
                                 if arg_decode_primary != fx.Int64(0):
                                     dp = ptr_buf_tensor(arg_decode_primary, fx.Int32)
@@ -794,7 +856,9 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
                                 ms[fx.Int32(MIG_F_SRC_SLOT)] = src_slot
                                 ms[fx.Int32(MIG_F_DST_RANK)] = dst_rank
                                 ms[fx.Int32(MIG_F_VICTIM_SLOT)] = victim_slot
-                                ms[fx.Int32(MIG_F_COMMIT_STEP)] = step_cnt + commit_delay
+                                ms[fx.Int32(MIG_F_COMMIT_STEP)] = (
+                                    step_cnt + commit_delay
+                                )
                                 ms[fx.Int32(MIG_F_SIG_EXPECTED)] = fx.Int32(
                                     new_sig & fx.Int64(0xFFFFFFFF)
                                 )
@@ -805,15 +869,19 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
                                 lg[lg_base] = fx.Int32(0)
                                 lg[lg_base + fx.Int32(1)] = step_cnt + cooldown_steps
                                 ms[fx.Int32(MIG_F_SKEW_STREAK)] = fx.Int32(0)
-                                ms[fx.Int32(MIG_F_COOLDOWN_UNTIL)] = step_cnt + cooldown_steps
-                                ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_QUIESCED)
-                                tel[fx.Int32(TEL_ELECTIONS_OK)] = (
-                                    tel[fx.Int32(TEL_ELECTIONS_OK)] + fx.Int64(1)
+                                ms[fx.Int32(MIG_F_COOLDOWN_UNTIL)] = (
+                                    step_cnt + cooldown_steps
                                 )
+                                ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_QUIESCED)
+                                tel[fx.Int32(TEL_ELECTIONS_OK)] = tel[
+                                    fx.Int32(TEL_ELECTIONS_OK)
+                                ] + fx.Int64(1)
 
         if tid == fx.Int32(0):
             t1 = memrealtime()
-            tel[fx.Int32(TEL_ELECT_CALLS)] = tel[fx.Int32(TEL_ELECT_CALLS)] + fx.Int64(1)
+            tel[fx.Int32(TEL_ELECT_CALLS)] = tel[fx.Int32(TEL_ELECT_CALLS)] + fx.Int64(
+                1
+            )
             tel[fx.Int32(TEL_ELECT_TICKS)] = tel[fx.Int32(TEL_ELECT_TICKS)] + (t1 - t0)
 
     @flyc.jit
@@ -859,6 +927,7 @@ def _build_elect_and_quiesce_kernel(world_size: int, epr: int, block_size: int =
 
     return launch
 
+
 @functools.cache
 def _build_submit_async_kernel(
     rank: int,
@@ -893,7 +962,9 @@ def _build_submit_async_kernel(
             ms = ptr_buf_tensor(arg_mig_state, fx.Int32)
             state = ms[fx.Int32(MIG_F_STATE)]
             cur_layer = ms[fx.Int32(MIG_F_LAYER_ID)]
-            layer_match = (expected_layer_id < fx.Int32(0)) | (cur_layer == expected_layer_id)
+            layer_match = (expected_layer_id < fx.Int32(0)) | (
+                cur_layer == expected_layer_id
+            )
             did_active = fx.Int32(0)
             if (state == fx.Int32(MIG_QUIESCED)) & layer_match:
                 did_active = fx.Int32(1)
@@ -909,7 +980,9 @@ def _build_submit_async_kernel(
                     if lptrs[base_idx] != fx.Int64(0):
                         comm_ops.fence_system_release()
                         p2p = ptr_buf_tensor(arg_p2p_staging, fx.Int64)
-                        dst_slot_base = p2p[dst_rank] + fx.Int64(staging_slot) * fx.Int64(slot_bytes)
+                        dst_slot_base = p2p[dst_rank] + fx.Int64(
+                            staging_slot
+                        ) * fx.Int64(slot_bytes)
                         sdma = cco.DevComm(dev_comm).sdma()
 
                         # Aggregate all 4 regions + trailing (local+remote) signal into one doorbell.
@@ -944,16 +1017,24 @@ def _build_submit_async_kernel(
                                     aggregate=True,
                                 )
 
-                        sdma.commit(dst_rank, fx.Int32(queue_id), coop=cco.CoopScope.THREAD)
+                        sdma.commit(
+                            dst_rank, fx.Int32(queue_id), coop=cco.CoopScope.THREAD
+                        )
 
                 ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_COPYING)
             t1 = memrealtime()
             dt = t1 - t0
-            tel[fx.Int32(TEL_SUBMIT_CALLS)] = tel[fx.Int32(TEL_SUBMIT_CALLS)] + fx.Int64(1)
+            tel[fx.Int32(TEL_SUBMIT_CALLS)] = tel[
+                fx.Int32(TEL_SUBMIT_CALLS)
+            ] + fx.Int64(1)
             tel[fx.Int32(TEL_SUBMIT_TICKS)] = tel[fx.Int32(TEL_SUBMIT_TICKS)] + dt
             if did_active != fx.Int32(0):
-                tel[fx.Int32(TEL_SUBMIT_ACTIVE)] = tel[fx.Int32(TEL_SUBMIT_ACTIVE)] + fx.Int64(1)
-                tel[fx.Int32(TEL_SUBMIT_ACTIVE_TICKS)] = tel[fx.Int32(TEL_SUBMIT_ACTIVE_TICKS)] + dt
+                tel[fx.Int32(TEL_SUBMIT_ACTIVE)] = tel[
+                    fx.Int32(TEL_SUBMIT_ACTIVE)
+                ] + fx.Int64(1)
+                tel[fx.Int32(TEL_SUBMIT_ACTIVE_TICKS)] = (
+                    tel[fx.Int32(TEL_SUBMIT_ACTIVE_TICKS)] + dt
+                )
 
     @flyc.jit
     def launch(
@@ -1028,7 +1109,9 @@ def _build_commit_async_kernels(
             commit_step = ms[fx.Int32(MIG_F_COMMIT_STEP)]
             step_cnt = st[fx.Int32(7)]
 
-            layer_match = (expected_layer_id < fx.Int32(0)) | (cur_layer == expected_layer_id)
+            layer_match = (expected_layer_id < fx.Int32(0)) | (
+                cur_layer == expected_layer_id
+            )
             step_ok = (force_flag != fx.Int32(0)) | (step_cnt >= commit_step)
             ready = (state == fx.Int32(MIG_COPYING)) & layer_match & step_ok
 
@@ -1046,14 +1129,24 @@ def _build_commit_async_kernels(
                 ms[fx.Int32(MIG_F_WG_DONE)] = fx.Int32(0)
                 ms[fx.Int32(MIG_F_COPY_ACTIVE)] = fx.Int32(1)
                 t1 = memrealtime()
-                tel[fx.Int32(TEL_COMMIT_CALLS)] = tel[fx.Int32(TEL_COMMIT_CALLS)] + fx.Int64(1)
-                tel[fx.Int32(TEL_COMMIT_ACTIVE)] = tel[fx.Int32(TEL_COMMIT_ACTIVE)] + fx.Int64(1)
-                tel[fx.Int32(TEL_COMMIT_WAIT_TICKS)] = tel[fx.Int32(TEL_COMMIT_WAIT_TICKS)] + (t1 - t0)
+                tel[fx.Int32(TEL_COMMIT_CALLS)] = tel[
+                    fx.Int32(TEL_COMMIT_CALLS)
+                ] + fx.Int64(1)
+                tel[fx.Int32(TEL_COMMIT_ACTIVE)] = tel[
+                    fx.Int32(TEL_COMMIT_ACTIVE)
+                ] + fx.Int64(1)
+                tel[fx.Int32(TEL_COMMIT_WAIT_TICKS)] = tel[
+                    fx.Int32(TEL_COMMIT_WAIT_TICKS)
+                ] + (t1 - t0)
             else:
                 ms[fx.Int32(MIG_F_COPY_ACTIVE)] = fx.Int32(0)
                 t1 = memrealtime()
-                tel[fx.Int32(TEL_COMMIT_CALLS)] = tel[fx.Int32(TEL_COMMIT_CALLS)] + fx.Int64(1)
-                tel[fx.Int32(TEL_COMMIT_NOOP_TICKS)] = tel[fx.Int32(TEL_COMMIT_NOOP_TICKS)] + (t1 - t0)
+                tel[fx.Int32(TEL_COMMIT_CALLS)] = tel[
+                    fx.Int32(TEL_COMMIT_CALLS)
+                ] + fx.Int64(1)
+                tel[fx.Int32(TEL_COMMIT_NOOP_TICKS)] = tel[
+                    fx.Int32(TEL_COMMIT_NOOP_TICKS)
+                ] + (t1 - t0)
 
     @flyc.kernel(
         name=f"eplb_mig_commit_copy_r{rank}_w{world_size}_e{epr}_g{copy_wgs}_v2",
@@ -1071,7 +1164,9 @@ def _build_commit_async_kernels(
         bid = fx.Int32(fx.block_idx.x)
         t0 = memrealtime()
         copy_active = uniform_i32(
-            comm_ops.load_i32_global_agent(arg_mig_state + fx.Int64(MIG_F_COPY_ACTIVE * 4))
+            comm_ops.load_i32_global_agent(
+                arg_mig_state + fx.Int64(MIG_F_COPY_ACTIVE * 4)
+            )
         )
         if copy_active != fx.Int32(0):
             ms = ptr_buf_tensor(arg_mig_state, fx.Int32)
@@ -1087,9 +1182,9 @@ def _build_commit_async_kernels(
 
                 lptrs = ptr_buf_tensor(arg_layer_ptrs, fx.Int64)
                 lstrides = ptr_buf_tensor(arg_layer_strides, fx.Int64)
-                src_slot_base = arg_local_staging_base + fx.Int64(staging_slot) * fx.Int64(
-                    slot_bytes
-                )
+                src_slot_base = arg_local_staging_base + fx.Int64(
+                    staging_slot
+                ) * fx.Int64(slot_bytes)
                 base_idx = cur_layer * fx.Int32(4)
                 global_tid = bid * fx.Int32(_COPY_THREADS) + tid
                 total_threads = fx.Int32(copy_wgs * _COPY_THREADS)
@@ -1128,7 +1223,9 @@ def _build_commit_async_kernels(
                         d_w = ptr_buf_tensor(dst_va, fx.Int32)
                         for w in range(global_tid, fx.Int32(nw_k), total_threads):
                             w = fx.Int32(w)
-                            val = buf_copy_load(s_w, w, fx.Int32, cache_modifier=FROM_MEMORY)
+                            val = buf_copy_load(
+                                s_w, w, fx.Int32, cache_modifier=FROM_MEMORY
+                            )
                             buf_copy_store(d_w, w, val, fx.Int32, cache_modifier=0)
                     else:
                         s_b = ptr_buf_tensor(src_va, fx.Int8)
@@ -1169,7 +1266,9 @@ def _build_commit_async_kernels(
 
                         h_lut_base = lut_off + hot_logical * fx.Int32(ROUTE_LUT_SLOTS)
                         for s in range_constexpr(ROUTE_LUT_SLOTS):
-                            rep_idx = (fx.Int32(s) * new_rc_h) // fx.Int32(ROUTE_LUT_SLOTS)
+                            rep_idx = (fx.Int32(s) * new_rc_h) // fx.Int32(
+                                ROUTE_LUT_SLOTS
+                            )
                             st[h_lut_base + fx.Int32(s)] = st[h_l2p_base + rep_idx]
 
                         n_multi = fx.Int32(0)
@@ -1185,7 +1284,9 @@ def _build_commit_async_kernels(
                     ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_IDLE)
                     t1 = memrealtime()
                     tel = ptr_buf_tensor(arg_telemetry, fx.Int64)
-                    tel[fx.Int32(TEL_COMMIT_COPY_TICKS)] = tel[fx.Int32(TEL_COMMIT_COPY_TICKS)] + (t1 - t0)
+                    tel[fx.Int32(TEL_COMMIT_COPY_TICKS)] = tel[
+                        fx.Int32(TEL_COMMIT_COPY_TICKS)
+                    ] + (t1 - t0)
 
     @flyc.jit
     def launch_wait(
@@ -1341,13 +1442,14 @@ def _build_fused_lplb_eplb_kernel(
         hi = fx.Int32((val_i64 >> fx.Int64(32)) & fx.Int64(0xFFFFFFFF))
         p_lo = _bperm_i32(lo, src_lane_i32)
         p_hi = _bperm_i32(hi, src_lane_i32)
-        return (fx.Int64(p_hi) << fx.Int64(32)) | (fx.Int64(p_lo) & fx.Int64(0xFFFFFFFF))
-
+        return (fx.Int64(p_hi) << fx.Int64(32)) | (
+            fx.Int64(p_lo) & fx.Int64(0xFFFFFFFF)
+        )
 
     @flyc.kernel(
         name=(
             f"mega_moe_fused_lplb_eplb_r{rank}_w{ws}_e{int(epr)}_q{queue_id}"
-            f"_ps{int(phys_cnt_stride)}_d{int(slot_direct)}_g{n_copy_wgs}_v1"
+            f"_ps{int(phys_cnt_stride)}_d{int(slot_direct)}_g{n_copy_wgs}_v2"
         ),
         known_block_size=[wg_size, 1, 1],
     )
@@ -1367,6 +1469,9 @@ def _build_fused_lplb_eplb_kernel(
         arg_dp_ptrs: fx.Int64,
         arg_telemetry: fx.Int64,
         layer_id: fx.Int32,
+        arg_algo_override: fx.Int32,
+        arg_sbm_q4_override: fx.Int32,
+        arg_num_passes: fx.Int32,
     ):
         tid = fx.Int32(fx.thread_idx.x)
         bid = fx.Int32(fx.block_idx.x)
@@ -1384,7 +1489,9 @@ def _build_fused_lplb_eplb_kernel(
         dec = fx.Int32(1)
         if bid == fx.Int32(0):
             # Snapshot pre-Phase-1 step_cnt / policy before fast_eplb_update_device increments st[7].
-            algo_pre = st[fx.Int32(8)]
+            algo_pre = (arg_algo_override >= fx.Int32(0)).select(
+                arg_algo_override, st[fx.Int32(8)]
+            )
             umask_pre = st[fx.Int32(9)]
             step_before = st[fx.Int32(7)]
             is_active = algo_pre != fx.Int32(LPLB_ALGO_OFF)
@@ -1404,6 +1511,9 @@ def _build_fused_lplb_eplb_kernel(
                 num_slots=ROUTE_LUT_SLOTS,
                 pb=wg_size,
                 slot_direct=slot_direct,
+                arg_algo_override=arg_algo_override,
+                arg_sbm_q4_override=arg_sbm_q4_override,
+                arg_num_passes=arg_num_passes,
             )
             fx.barrier()
 
@@ -1450,9 +1560,13 @@ def _build_fused_lplb_eplb_kernel(
                             st[h_l2p_p + rc_h_p] = victim_pid_p
                             new_rc_p = rc_h_p + fx.Int32(1)
                             st[rcnt_off_p + hot_logical_p] = new_rc_p
-                            h_lut_p = lut_off_p + hot_logical_p * fx.Int32(ROUTE_LUT_SLOTS)
+                            h_lut_p = lut_off_p + hot_logical_p * fx.Int32(
+                                ROUTE_LUT_SLOTS
+                            )
                             for s in range_constexpr(ROUTE_LUT_SLOTS):
-                                rep_idx = (fx.Int32(s) * new_rc_p) // fx.Int32(ROUTE_LUT_SLOTS)
+                                rep_idx = (fx.Int32(s) * new_rc_p) // fx.Int32(
+                                    ROUTE_LUT_SLOTS
+                                )
                                 st[h_lut_p + fx.Int32(s)] = st[h_l2p_p + rep_idx]
                             n_multi_p = fx.Int32(0)
                             for e in range(fx.Int32(0), e_log_p, fx.Int32(1)):
@@ -1464,11 +1578,15 @@ def _build_fused_lplb_eplb_kernel(
                         ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_IDLE)
                         decision = fx.Int32(1)
                     t1_c = memrealtime()
-                    tel[fx.Int32(TEL_COMMIT_CALLS)] = tel[fx.Int32(TEL_COMMIT_CALLS)] + fx.Int64(1)
-                    tel[fx.Int32(TEL_COMMIT_ACTIVE)] = tel[fx.Int32(TEL_COMMIT_ACTIVE)] + fx.Int64(1)
-                    tel[fx.Int32(TEL_COMMIT_WAIT_TICKS)] = (
-                        tel[fx.Int32(TEL_COMMIT_WAIT_TICKS)] + (t1_c - t0_c)
-                    )
+                    tel[fx.Int32(TEL_COMMIT_CALLS)] = tel[
+                        fx.Int32(TEL_COMMIT_CALLS)
+                    ] + fx.Int64(1)
+                    tel[fx.Int32(TEL_COMMIT_ACTIVE)] = tel[
+                        fx.Int32(TEL_COMMIT_ACTIVE)
+                    ] + fx.Int64(1)
+                    tel[fx.Int32(TEL_COMMIT_WAIT_TICKS)] = tel[
+                        fx.Int32(TEL_COMMIT_WAIT_TICKS)
+                    ] + (t1_c - t0_c)
             else:
                 # ---- Phase 3: 4-gate 0-comm Elect & Quiesce (all 256 threads in parallel) ----
                 cfg = ptr_buf_tensor(arg_policy_cfg, fx.Int32)
@@ -1517,7 +1635,8 @@ def _build_fused_lplb_eplb_kernel(
 
                         for r in range_constexpr(ws):
                             _lds_store_i64(
-                                lds_work_i32 + (fx.Int32(r * wg_size) + tid) * fx.Int32(8),
+                                lds_work_i32
+                                + (fx.Int32(r * wg_size) + tid) * fx.Int32(8),
                                 fx.Int64(0),
                             )
 
@@ -1530,8 +1649,12 @@ def _build_fused_lplb_eplb_kernel(
                                     p = st[l2p_off + e * max_rep]
                                     if p >= fx.Int32(0):
                                         pr = p // fx.Int32(epr)
-                                        addr = lds_work_i32 + (pr * fx.Int32(wg_size) + tid) * fx.Int32(8)
-                                        _lds_store_i64(addr, _lds_load_i64(addr) + fx.Int64(em))
+                                        addr = lds_work_i32 + (
+                                            pr * fx.Int32(wg_size) + tid
+                                        ) * fx.Int32(8)
+                                        _lds_store_i64(
+                                            addr, _lds_load_i64(addr) + fx.Int64(em)
+                                        )
                                 else:
                                     share = fx.Int64(0)
                                     if rc == fx.Int32(2):
@@ -1544,8 +1667,12 @@ def _build_fused_lplb_eplb_kernel(
                                         p = st[e_l2p + j]
                                         if p >= fx.Int32(0):
                                             pr = p // fx.Int32(epr)
-                                            addr = lds_work_i32 + (pr * fx.Int32(wg_size) + tid) * fx.Int32(8)
-                                            _lds_store_i64(addr, _lds_load_i64(addr) + share)
+                                            addr = lds_work_i32 + (
+                                                pr * fx.Int32(wg_size) + tid
+                                            ) * fx.Int32(8)
+                                            _lds_store_i64(
+                                                addr, _lds_load_i64(addr) + share
+                                            )
 
                         fx.barrier()
                         r_red = tid // fx.Int32(lanes_per_rank)
@@ -1560,7 +1687,9 @@ def _build_fused_lplb_eplb_kernel(
                             acc = acc + _bperm_i64(acc, lane ^ fx.Int32(dist))
                         if (r_red < fx.Int32(ws)) & (c_red == fx.Int32(0)):
                             _lds_store_i64(
-                                lds_work_i32 + fx.Int32(final_rloads_off) + r_red * fx.Int32(8),
+                                lds_work_i32
+                                + fx.Int32(final_rloads_off)
+                                + r_red * fx.Int32(8),
                                 acc,
                             )
                         fx.barrier()
@@ -1569,7 +1698,9 @@ def _build_fused_lplb_eplb_kernel(
                         max_rload = fx.Int64(-1)
                         hottest_rank = fx.Int32(-1)
                         for r in range_constexpr(ws):
-                            rl = _lds_load_i64(lds_work_i32 + fx.Int32(final_rloads_off + r * 8))
+                            rl = _lds_load_i64(
+                                lds_work_i32 + fx.Int32(final_rloads_off + r * 8)
+                            )
                             total_ema = total_ema + rl
                             if rl > max_rload:
                                 max_rload = rl
@@ -1606,7 +1737,11 @@ def _build_fused_lplb_eplb_kernel(
                                 e = fx.Int32(e)
                                 rc = st[rcnt_off + e]
                                 em = st[ema_off + e]
-                                if (rc >= fx.Int32(1)) & (rc < max_rep) & (em > fx.Int32(0)):
+                                if (
+                                    (rc >= fx.Int32(1))
+                                    & (rc < max_rep)
+                                    & (em > fx.Int32(0))
+                                ):
                                     e_l2p = l2p_off + e * max_rep
                                     on_hot = fx.Int32(0)
                                     cand_src_pid = fx.Int32(-1)
@@ -1615,7 +1750,9 @@ def _build_fused_lplb_eplb_kernel(
                                         p = st[e_l2p + j]
                                         if p >= fx.Int32(0):
                                             pr = p // fx.Int32(epr)
-                                            if (pr == hottest_rank) & (on_hot == fx.Int32(0)):
+                                            if (pr == hottest_rank) & (
+                                                on_hot == fx.Int32(0)
+                                            ):
                                                 on_hot = fx.Int32(1)
                                                 cand_src_pid = p
                                     if on_hot != fx.Int32(0):
@@ -1625,7 +1762,9 @@ def _build_fused_lplb_eplb_kernel(
                                         else:
                                             lhs = fx.Int64(em) * fx.Int64(hot_rc)
                                             rhs = fx.Int64(hot_em) * fx.Int64(rc)
-                                            if (lhs > rhs) | ((lhs == rhs) & (e < hot_e)):
+                                            if (lhs > rhs) | (
+                                                (lhs == rhs) & (e < hot_e)
+                                            ):
                                                 better = fx.Int32(1)
                                         if better != fx.Int32(0):
                                             hot_e = e
@@ -1655,7 +1794,11 @@ def _build_fused_lplb_eplb_kernel(
                                     src_pid_best = o_pid
 
                             if lane == fx.Int32(0):
-                                wb = lds_work_i32 + fx.Int32(hot_red_off) + wave_id * fx.Int32(16)
+                                wb = (
+                                    lds_work_i32
+                                    + fx.Int32(hot_red_off)
+                                    + wave_id * fx.Int32(16)
+                                )
                                 _lds_store_i32(wb, hot_e)
                                 _lds_store_i32(wb + fx.Int32(4), hot_em)
                                 _lds_store_i32(wb + fx.Int32(8), hot_rc)
@@ -1694,7 +1837,9 @@ def _build_fused_lplb_eplb_kernel(
                                     p = st[hot_l2p + j]
                                     if p >= fx.Int32(0):
                                         pr = p // fx.Int32(epr)
-                                        hot_rank_mask = hot_rank_mask | (fx.Int32(1) << pr)
+                                        hot_rank_mask = hot_rank_mask | (
+                                            fx.Int32(1) << pr
+                                        )
 
                                 vic_e = fx.Int32(-1)
                                 vic_em = fx.Int32(0)
@@ -1716,15 +1861,24 @@ def _build_fused_lplb_eplb_kernel(
                                             p = st[e_l2p + j]
                                             if p >= fx.Int32(0):
                                                 pr = p // fx.Int32(epr)
-                                                if (hot_rank_mask & (fx.Int32(1) << pr)) == fx.Int32(0):
+                                                if (
+                                                    hot_rank_mask & (fx.Int32(1) << pr)
+                                                ) == fx.Int32(0):
                                                     rl_pr = _lds_load_i64(
-                                                        lds_work_i32 + fx.Int32(final_rloads_off) + pr * fx.Int32(8)
+                                                        lds_work_i32
+                                                        + fx.Int32(final_rloads_off)
+                                                        + pr * fx.Int32(8)
                                                     )
-                                                    cold_ok = (min_skew_streak <= fx.Int32(0)) | (
-                                                        rl_pr * fx.Int64(ws) <= total_ema
+                                                    cold_ok = (
+                                                        min_skew_streak <= fx.Int32(0)
+                                                    ) | (
+                                                        rl_pr * fx.Int64(ws)
+                                                        <= total_ema
                                                     )
                                                     if cold_ok:
-                                                        if (cand_pid < fx.Int32(0)) | (rl_pr < cand_rload):
+                                                        if (cand_pid < fx.Int32(0)) | (
+                                                            rl_pr < cand_rload
+                                                        ):
                                                             cand_pid = p
                                                             cand_pos = j
                                                             cand_rload = rl_pr
@@ -1733,9 +1887,15 @@ def _build_fused_lplb_eplb_kernel(
                                             if vic_e < fx.Int32(0):
                                                 better_v = fx.Int32(1)
                                             else:
-                                                lhs_v = fx.Int64(em) * fx.Int64(vic_rc - fx.Int32(1))
-                                                rhs_v = fx.Int64(vic_em) * fx.Int64(rc - fx.Int32(1))
-                                                if (lhs_v < rhs_v) | ((lhs_v == rhs_v) & (e < vic_e)):
+                                                lhs_v = fx.Int64(em) * fx.Int64(
+                                                    vic_rc - fx.Int32(1)
+                                                )
+                                                rhs_v = fx.Int64(vic_em) * fx.Int64(
+                                                    rc - fx.Int32(1)
+                                                )
+                                                if (lhs_v < rhs_v) | (
+                                                    (lhs_v == rhs_v) & (e < vic_e)
+                                                ):
                                                     better_v = fx.Int32(1)
                                             if better_v != fx.Int32(0):
                                                 vic_e = e
@@ -1756,9 +1916,15 @@ def _build_fused_lplb_eplb_kernel(
                                         if vic_e < fx.Int32(0):
                                             take = fx.Int32(1)
                                         else:
-                                            lhs_v = fx.Int64(o_em) * fx.Int64(vic_rc - fx.Int32(1))
-                                            rhs_v = fx.Int64(vic_em) * fx.Int64(o_rc - fx.Int32(1))
-                                            if (lhs_v < rhs_v) | ((lhs_v == rhs_v) & (o_e < vic_e)):
+                                            lhs_v = fx.Int64(o_em) * fx.Int64(
+                                                vic_rc - fx.Int32(1)
+                                            )
+                                            rhs_v = fx.Int64(vic_em) * fx.Int64(
+                                                o_rc - fx.Int32(1)
+                                            )
+                                            if (lhs_v < rhs_v) | (
+                                                (lhs_v == rhs_v) & (o_e < vic_e)
+                                            ):
                                                 take = fx.Int32(1)
                                     if take != fx.Int32(0):
                                         vic_e = o_e
@@ -1768,7 +1934,11 @@ def _build_fused_lplb_eplb_kernel(
                                         vic_pos = o_pos
 
                                 if lane == fx.Int32(0):
-                                    wb = lds_work_i32 + fx.Int32(vic_red_off) + wave_id * fx.Int32(20)
+                                    wb = (
+                                        lds_work_i32
+                                        + fx.Int32(vic_red_off)
+                                        + wave_id * fx.Int32(20)
+                                    )
                                     _lds_store_i32(wb, vic_e)
                                     _lds_store_i32(wb + fx.Int32(4), vic_em)
                                     _lds_store_i32(wb + fx.Int32(8), vic_rc)
@@ -1792,9 +1962,15 @@ def _build_fused_lplb_eplb_kernel(
                                         if vic_e < fx.Int32(0):
                                             take = fx.Int32(1)
                                         else:
-                                            lhs_v = fx.Int64(o_em) * fx.Int64(vic_rc - fx.Int32(1))
-                                            rhs_v = fx.Int64(vic_em) * fx.Int64(o_rc - fx.Int32(1))
-                                            if (lhs_v < rhs_v) | ((lhs_v == rhs_v) & (o_e < vic_e)):
+                                            lhs_v = fx.Int64(o_em) * fx.Int64(
+                                                vic_rc - fx.Int32(1)
+                                            )
+                                            rhs_v = fx.Int64(vic_em) * fx.Int64(
+                                                o_rc - fx.Int32(1)
+                                            )
+                                            if (lhs_v < rhs_v) | (
+                                                (lhs_v == rhs_v) & (o_e < vic_e)
+                                            ):
                                                 take = fx.Int32(1)
                                         if take != fx.Int32(0):
                                             vic_e = o_e
@@ -1823,47 +1999,72 @@ def _build_fused_lplb_eplb_kernel(
                                         e = base_e + tid
                                         is_m = fx.Int32(0)
                                         if e < e_log:
-                                            rc_eff = (e == vic_e).select(new_rc_v, st[rcnt_off + e])
+                                            rc_eff = (e == vic_e).select(
+                                                new_rc_v, st[rcnt_off + e]
+                                            )
                                             if rc_eff > fx.Int32(1):
                                                 is_m = fx.Int32(1)
-                                        incl = _wave_inclusive_scan_i32(is_m)
+                                        incl = _wave_inclusive_scan_i32(is_m, lane)
                                         w_tot = _bperm_i32(incl, fx.Int32(63))
                                         w_off = fx.Int32(0)
                                         chunk_tot = w_tot
                                         if lane == fx.Int32(0):
                                             _lds_store_i32(
-                                                lds_work_i32 + fx.Int32(multi_cnt_off) + wave_id * fx.Int32(4),
+                                                lds_work_i32
+                                                + fx.Int32(multi_cnt_off)
+                                                + wave_id * fx.Int32(4),
                                                 w_tot,
                                             )
                                         fx.barrier()
                                         chunk_tot = fx.Int32(0)
                                         for w in range_constexpr(num_waves):
-                                            wc = _lds_load_i32(lds_work_i32 + fx.Int32(multi_cnt_off + w * 4))
-                                            w_off = (fx.Int32(w) < wave_id).select(w_off + wc, w_off)
+                                            wc = _lds_load_i32(
+                                                lds_work_i32
+                                                + fx.Int32(multi_cnt_off + w * 4)
+                                            )
+                                            w_off = (fx.Int32(w) < wave_id).select(
+                                                w_off + wc, w_off
+                                            )
                                             chunk_tot = chunk_tot + wc
                                         fx.barrier()
                                         if is_m != fx.Int32(0):
-                                            st[multi_off + n_multi + w_off + incl - fx.Int32(1)] = e
+                                            st[
+                                                multi_off
+                                                + n_multi
+                                                + w_off
+                                                + incl
+                                                - fx.Int32(1)
+                                            ] = e
                                         n_multi = n_multi + chunk_tot
                                         base_e = base_e + fx.Int32(wg_size)
                                     fx.barrier()
 
                                     if tid == fx.Int32(0):
                                         src_rank = src_pid_best // fx.Int32(epr)
-                                        src_slot = src_pid_best - src_rank * fx.Int32(epr)
+                                        src_slot = src_pid_best - src_rank * fx.Int32(
+                                            epr
+                                        )
                                         dst_rank = vic_pid // fx.Int32(epr)
                                         victim_slot = vic_pid - dst_rank * fx.Int32(epr)
                                         v_l2p_base = l2p_off + vic_e * max_rep
                                         for j in range(vic_pos, new_rc_v, fx.Int32(1)):
                                             j = fx.Int32(j)
-                                            st[v_l2p_base + j] = st[v_l2p_base + j + fx.Int32(1)]
+                                            st[v_l2p_base + j] = st[
+                                                v_l2p_base + j + fx.Int32(1)
+                                            ]
                                         st[v_l2p_base + new_rc_v] = fx.Int32(-1)
                                         st[rcnt_off + vic_e] = new_rc_v
 
-                                        v_lut_base = lut_off + vic_e * fx.Int32(ROUTE_LUT_SLOTS)
+                                        v_lut_base = lut_off + vic_e * fx.Int32(
+                                            ROUTE_LUT_SLOTS
+                                        )
                                         for s in range_constexpr(ROUTE_LUT_SLOTS):
-                                            rep_idx = (fx.Int32(s) * new_rc_v) // fx.Int32(ROUTE_LUT_SLOTS)
-                                            st[v_lut_base + fx.Int32(s)] = st[v_l2p_base + rep_idx]
+                                            rep_idx = (
+                                                fx.Int32(s) * new_rc_v
+                                            ) // fx.Int32(ROUTE_LUT_SLOTS)
+                                            st[v_lut_base + fx.Int32(s)] = st[
+                                                v_l2p_base + rep_idx
+                                            ]
 
                                         dp_ptrs = ptr_buf_tensor(arg_dp_ptrs, fx.Int64)
                                         dp_va = dp_ptrs[layer_id]
@@ -1889,32 +2090,46 @@ def _build_fused_lplb_eplb_kernel(
                                         ms[fx.Int32(MIG_F_SRC_SLOT)] = src_slot
                                         ms[fx.Int32(MIG_F_DST_RANK)] = dst_rank
                                         ms[fx.Int32(MIG_F_VICTIM_SLOT)] = victim_slot
-                                        ms[fx.Int32(MIG_F_COMMIT_STEP)] = step_after + commit_delay
+                                        ms[fx.Int32(MIG_F_COMMIT_STEP)] = (
+                                            step_after + commit_delay
+                                        )
                                         ms[fx.Int32(MIG_F_SIG_EXPECTED)] = fx.Int32(
                                             new_sig & fx.Int64(0xFFFFFFFF)
                                         )
                                         ms[fx.Int32(MIG_F_STAGING_SLOT)] = staging_slot
                                         ms[fx.Int32(MIG_F_VICTIM_LOGICAL)] = vic_e
                                         lg[lg_base] = fx.Int32(0)
-                                        lg[lg_base + fx.Int32(1)] = step_after + cooldown_steps
-                                        ms[fx.Int32(MIG_F_SKEW_STREAK)] = fx.Int32(0)
-                                        ms[fx.Int32(MIG_F_COOLDOWN_UNTIL)] = step_after + cooldown_steps
-                                        ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_QUIESCED)
-                                        tel[fx.Int32(TEL_ELECTIONS_OK)] = (
-                                            tel[fx.Int32(TEL_ELECTIONS_OK)] + fx.Int64(1)
+                                        lg[lg_base + fx.Int32(1)] = (
+                                            step_after + cooldown_steps
                                         )
+                                        ms[fx.Int32(MIG_F_SKEW_STREAK)] = fx.Int32(0)
+                                        ms[fx.Int32(MIG_F_COOLDOWN_UNTIL)] = (
+                                            step_after + cooldown_steps
+                                        )
+                                        ms[fx.Int32(MIG_F_STATE)] = fx.Int32(
+                                            MIG_QUIESCED
+                                        )
+                                        tel[fx.Int32(TEL_ELECTIONS_OK)] = tel[
+                                            fx.Int32(TEL_ELECTIONS_OK)
+                                        ] + fx.Int64(1)
 
                 if tid == fx.Int32(0):
                     t1_e = memrealtime()
-                    tel[fx.Int32(TEL_ELECT_CALLS)] = tel[fx.Int32(TEL_ELECT_CALLS)] + fx.Int64(1)
-                    tel[fx.Int32(TEL_ELECT_TICKS)] = tel[fx.Int32(TEL_ELECT_TICKS)] + (t1_e - t0_e)
+                    tel[fx.Int32(TEL_ELECT_CALLS)] = tel[
+                        fx.Int32(TEL_ELECT_CALLS)
+                    ] + fx.Int64(1)
+                    tel[fx.Int32(TEL_ELECT_TICKS)] = tel[fx.Int32(TEL_ELECT_TICKS)] + (
+                        t1_e - t0_e
+                    )
 
                     # ---- Phase 4: Submit Async SDMA (immediately if QUIESCED for this layer) ----
                     t0_s = memrealtime()
                     state_now = ms[fx.Int32(MIG_F_STATE)]
                     cur_layer_now = ms[fx.Int32(MIG_F_LAYER_ID)]
                     did_submit = fx.Int32(0)
-                    if (state_now == fx.Int32(MIG_QUIESCED)) & (cur_layer_now == layer_id):
+                    if (state_now == fx.Int32(MIG_QUIESCED)) & (
+                        cur_layer_now == layer_id
+                    ):
                         did_submit = fx.Int32(1)
                         src_rank = ms[fx.Int32(MIG_F_SRC_RANK)]
                         src_slot = ms[fx.Int32(MIG_F_SRC_SLOT)]
@@ -1928,14 +2143,15 @@ def _build_fused_lplb_eplb_kernel(
                             if lptrs[base_idx] != fx.Int64(0):
                                 comm_ops.fence_system_release()
                                 p2p = ptr_buf_tensor(arg_p2p_staging, fx.Int64)
-                                dst_slot_base = (
-                                    p2p[dst_rank] + fx.Int64(staging_slot) * fx.Int64(slot_bytes)
-                                )
+                                dst_slot_base = p2p[dst_rank] + fx.Int64(
+                                    staging_slot
+                                ) * fx.Int64(slot_bytes)
                                 sdma = cco.DevComm(dev_comm).sdma()
                                 for k in range_constexpr(4):
                                     src_va = (
                                         lptrs[base_idx + fx.Int32(k)]
-                                        + fx.Int64(src_slot) * lstrides[base_idx + fx.Int32(k)]
+                                        + fx.Int64(src_slot)
+                                        * lstrides[base_idx + fx.Int32(k)]
                                     )
                                     dst_va = dst_slot_base + fx.Int64(region_offs[k])
                                     if const_expr(k < 3):
@@ -1962,16 +2178,24 @@ def _build_fused_lplb_eplb_kernel(
                                             remote_signal=True,
                                             aggregate=True,
                                         )
-                                sdma.commit(dst_rank, fx.Int32(queue_id), coop=cco.CoopScope.THREAD)
+                                sdma.commit(
+                                    dst_rank,
+                                    fx.Int32(queue_id),
+                                    coop=cco.CoopScope.THREAD,
+                                )
                         ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_COPYING)
                     t1_s = memrealtime()
                     dt_s = t1_s - t0_s
-                    tel[fx.Int32(TEL_SUBMIT_CALLS)] = tel[fx.Int32(TEL_SUBMIT_CALLS)] + fx.Int64(1)
-                    tel[fx.Int32(TEL_SUBMIT_TICKS)] = tel[fx.Int32(TEL_SUBMIT_TICKS)] + dt_s
+                    tel[fx.Int32(TEL_SUBMIT_CALLS)] = tel[
+                        fx.Int32(TEL_SUBMIT_CALLS)
+                    ] + fx.Int64(1)
+                    tel[fx.Int32(TEL_SUBMIT_TICKS)] = (
+                        tel[fx.Int32(TEL_SUBMIT_TICKS)] + dt_s
+                    )
                     if did_submit != fx.Int32(0):
-                        tel[fx.Int32(TEL_SUBMIT_ACTIVE)] = (
-                            tel[fx.Int32(TEL_SUBMIT_ACTIVE)] + fx.Int64(1)
-                        )
+                        tel[fx.Int32(TEL_SUBMIT_ACTIVE)] = tel[
+                            fx.Int32(TEL_SUBMIT_ACTIVE)
+                        ] + fx.Int64(1)
                         tel[fx.Int32(TEL_SUBMIT_ACTIVE_TICKS)] = (
                             tel[fx.Int32(TEL_SUBMIT_ACTIVE_TICKS)] + dt_s
                         )
@@ -2018,9 +2242,9 @@ def _build_fused_lplb_eplb_kernel(
             staging_slot_cp = uniform_i32(ms[fx.Int32(MIG_F_STAGING_SLOT)])
             lptrs = ptr_buf_tensor(arg_layer_ptrs, fx.Int64)
             lstrides = ptr_buf_tensor(arg_layer_strides, fx.Int64)
-            src_slot_base = arg_local_staging_base + fx.Int64(staging_slot_cp) * fx.Int64(
-                slot_bytes
-            )
+            src_slot_base = arg_local_staging_base + fx.Int64(
+                staging_slot_cp
+            ) * fx.Int64(slot_bytes)
             base_idx = cur_layer_cp * fx.Int32(4)
             global_tid = bid * fx.Int32(wg_size) + tid
             total_threads = fx.Int32(n_copy_wgs * wg_size)
@@ -2041,14 +2265,18 @@ def _build_fused_lplb_eplb_kernel(
                         vec = buf_copy_load(
                             s_vec, v, fx.Int32, unit_elems=4, cache_modifier=FROM_MEMORY
                         )
-                        buf_copy_store(d_vec, v, vec, fx.Int32, unit_elems=4, cache_modifier=0)
+                        buf_copy_store(
+                            d_vec, v, vec, fx.Int32, unit_elems=4, cache_modifier=0
+                        )
                 elif const_expr((nbytes_k % 4) == 0):
                     nw_k = nbytes_k // 4
                     s_w = ptr_buf_tensor(src_va, fx.Int32)
                     d_w = ptr_buf_tensor(dst_va, fx.Int32)
                     for w in range(global_tid, fx.Int32(nw_k), total_threads):
                         w = fx.Int32(w)
-                        val = buf_copy_load(s_w, w, fx.Int32, cache_modifier=FROM_MEMORY)
+                        val = buf_copy_load(
+                            s_w, w, fx.Int32, cache_modifier=FROM_MEMORY
+                        )
                         buf_copy_store(d_w, w, val, fx.Int32, cache_modifier=0)
                 else:
                     s_b = ptr_buf_tensor(src_va, fx.Int8)
@@ -2089,9 +2317,13 @@ def _build_fused_lplb_eplb_kernel(
                         st[h_l2p_p2 + rc_h_p2] = victim_pid_p2
                         new_rc_p2 = rc_h_p2 + fx.Int32(1)
                         st[rcnt_off_p2 + hot_logical_p2] = new_rc_p2
-                        h_lut_p2 = lut_off_p2 + hot_logical_p2 * fx.Int32(ROUTE_LUT_SLOTS)
+                        h_lut_p2 = lut_off_p2 + hot_logical_p2 * fx.Int32(
+                            ROUTE_LUT_SLOTS
+                        )
                         for s in range_constexpr(ROUTE_LUT_SLOTS):
-                            rep_idx = (fx.Int32(s) * new_rc_p2) // fx.Int32(ROUTE_LUT_SLOTS)
+                            rep_idx = (fx.Int32(s) * new_rc_p2) // fx.Int32(
+                                ROUTE_LUT_SLOTS
+                            )
                             st[h_lut_p2 + fx.Int32(s)] = st[h_l2p_p2 + rep_idx]
                         n_multi_p2 = fx.Int32(0)
                         for e in range(fx.Int32(0), e_log_p2, fx.Int32(1)):
@@ -2102,9 +2334,9 @@ def _build_fused_lplb_eplb_kernel(
                         st[fx.Int32(6)] = n_multi_p2
                     ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_IDLE)
                     t1_cp = memrealtime()
-                    tel[fx.Int32(TEL_COMMIT_COPY_TICKS)] = (
-                        tel[fx.Int32(TEL_COMMIT_COPY_TICKS)] + (t1_cp - t0_cp)
-                    )
+                    tel[fx.Int32(TEL_COMMIT_COPY_TICKS)] = tel[
+                        fx.Int32(TEL_COMMIT_COPY_TICKS)
+                    ] + (t1_cp - t0_cp)
                 comm_ops.fence_agent_release()
                 comm_ops.store_i32_global_agent_release(
                     arg_mig_state + fx.Int64(MIG_F_WG_DONE * 4), fx.Int32(0)
@@ -2130,6 +2362,9 @@ def _build_fused_lplb_eplb_kernel(
         arg_dp_ptrs: fx.Int64,
         arg_telemetry: fx.Int64,
         layer_id: fx.Int32,
+        arg_algo_override: fx.Int32,
+        arg_sbm_q4_override: fx.Int32,
+        arg_num_passes: fx.Int32,
         stream: fx.Stream,
     ):
         _fused_lplb_eplb(
@@ -2148,6 +2383,9 @@ def _build_fused_lplb_eplb_kernel(
             arg_dp_ptrs,
             arg_telemetry,
             layer_id,
+            arg_algo_override,
+            arg_sbm_q4_override,
+            arg_num_passes,
         ).launch(grid=(n_copy_wgs, 1, 1), block=(wg_size, 1, 1), stream=stream)
 
     return launch
@@ -2160,10 +2398,16 @@ class AsyncExpertMigrator:
     plus direct ``cco.Sdma.put_ptr`` reads from unregistered local PyTorch weight tensors
     (``w1``, ``w1_scale``, ``w2``, ``w2_scale``) on a dedicated SDMA queue (default ``q=2``).
 
-    **Important:** CCO freezes ``sdma_num_queue`` on the first ``comm.create_dev_comm``
-    call that asks for SDMA queues. Initialize ``AsyncExpertMigrator`` (or create a
-    dev_comm with ``sdma_queue_count >= queue_id + 1``) BEFORE ``MegaMoeOp`` freezes
-    queues at 2.
+    **Important:**
+    1. CCO freezes ``sdma_num_queue`` on the first ``comm.create_dev_comm`` call that
+       asks for SDMA queues. Initialize ``AsyncExpertMigrator`` (or create a dev_comm
+       with ``sdma_queue_count >= queue_id + 1``) BEFORE ``MegaMoeOp`` freezes queues at 2.
+    2. **Stream ordering:** In integrated mode (``MegaMoeOp(..., migrator=mig)``), the
+       single fused kernel runs on the same stream as MoE dispatch/GEMM/combine, so
+       quiesce -> SDMA submit -> wait -> copy -> publish ordering is automatic. When
+       calling the standalone methods (``elect_and_quiesce`` / ``submit_async`` /
+       ``commit_if_ready``) directly, callers MUST launch them on the SAME CUDA stream
+       (or synchronize via events) as the MoE kernels consuming the migrated weights.
     """
 
     def __init__(
@@ -2221,7 +2465,12 @@ class AsyncExpertMigrator:
         for sz in sizes:
             offs.append(cursor)
             cursor = align(cursor + sz, _STAGING_ALIGN)
-        self.region_offs: tuple[int, int, int, int] = (offs[0], offs[1], offs[2], offs[3])
+        self.region_offs: tuple[int, int, int, int] = (
+            offs[0],
+            offs[1],
+            offs[2],
+            offs[3],
+        )
         self.slot_bytes = cursor
         self.window_bytes = 2 * self.slot_bytes
 
@@ -2254,25 +2503,47 @@ class AsyncExpertMigrator:
 
         # Allocate tiny 2-slot symmetric CCO VMM staging window and resolve peer VAs.
         self._staging_mem = comm.alloc_mem(self.window_bytes)
-        self._staging_win = comm.register_window(self._staging_mem.ptr, self._staging_mem.size)
-        from_gpu_ptr(self._staging_mem.ptr, (self._staging_mem.size,), torch.uint8).zero_()
+        self._staging_win = comm.register_window(
+            self._staging_mem.ptr, self._staging_mem.size
+        )
+        from_gpu_ptr(
+            self._staging_mem.ptr, (self._staging_mem.size,), torch.uint8
+        ).zero_()
         self.local_staging_base = int(self._staging_mem.ptr)
         p2p = peer_ptrs(self.weight_dev_comm, self._staging_mem.ptr, self.world_size)
         self.p2p_staging_base = torch.tensor(p2p, dtype=torch.int64, device=self.device)
 
         # Fixed GPU FSM state, per-(src, dst) monotonic signal table, and layer pointer tables.
-        self.mig_state = torch.zeros(MIG_STATE_WORDS, dtype=torch.int32, device=self.device)
+        self.mig_state = torch.zeros(
+            MIG_STATE_WORDS, dtype=torch.int32, device=self.device
+        )
         self.sig_counts = torch.zeros(
             (self.world_size, self.world_size), dtype=torch.int64, device=self.device
         )
-        self.layer_ptrs = torch.zeros((self.num_layers, 4), dtype=torch.int64, device=self.device)
-        self.layer_strides = torch.zeros((self.num_layers, 4), dtype=torch.int64, device=self.device)
-        self.layer_gate_state = torch.zeros((self.num_layers, 2), dtype=torch.int32, device=self.device)
-        self.telemetry = torch.zeros((TEL_WORDS,), dtype=torch.int64, device=self.device)
-        self.rank_loads_scratch = torch.zeros((self.world_size,), dtype=torch.int64, device=self.device)
-        self.decode_primary_ptrs = torch.zeros((self.num_layers,), dtype=torch.int64, device=self.device)
-        self.policy_cfg = torch.zeros((CFG_WORDS,), dtype=torch.int32, device=self.device)
-        num_cu = int(torch.cuda.get_device_properties(self.device).multi_processor_count)
+        self.layer_ptrs = torch.zeros(
+            (self.num_layers, 4), dtype=torch.int64, device=self.device
+        )
+        self.layer_strides = torch.zeros(
+            (self.num_layers, 4), dtype=torch.int64, device=self.device
+        )
+        self.layer_gate_state = torch.zeros(
+            (self.num_layers, 2), dtype=torch.int32, device=self.device
+        )
+        self.telemetry = torch.zeros(
+            (TEL_WORDS,), dtype=torch.int64, device=self.device
+        )
+        self.rank_loads_scratch = torch.zeros(
+            (self.world_size,), dtype=torch.int64, device=self.device
+        )
+        self.decode_primary_ptrs = torch.zeros(
+            (self.num_layers,), dtype=torch.int64, device=self.device
+        )
+        self.policy_cfg = torch.zeros(
+            (CFG_WORDS,), dtype=torch.int32, device=self.device
+        )
+        num_cu = int(
+            torch.cuda.get_device_properties(self.device).multi_processor_count
+        )
         self._fused_copy_wgs = (
             min(_FUSED_COPY_WGS, max(1, num_cu))
             if fused_copy_wgs is None
@@ -2327,7 +2598,9 @@ class AsyncExpertMigrator:
         if cfg[CFG_COMMIT_DELAY] < 1:
             raise ValueError(f"commit_delay must be >= 1, got {cfg[CFG_COMMIT_DELAY]}")
         if cfg[CFG_ELECT_INTERVAL] < 1:
-            raise ValueError(f"elect_interval must be >= 1, got {cfg[CFG_ELECT_INTERVAL]}")
+            raise ValueError(
+                f"elect_interval must be >= 1, got {cfg[CFG_ELECT_INTERVAL]}"
+            )
         self.policy_cfg.copy_(torch.tensor(cfg, dtype=torch.int32, device=self.device))
 
     def _check_open(self) -> None:
@@ -2363,7 +2636,9 @@ class AsyncExpertMigrator:
         strides: list[int] = []
         for (name, t), expected_bytes in zip(tensors, self.expert_byte_sizes):
             if not t.is_cuda or t.device != self.device:
-                raise ValueError(f"{name} must be on device {self.device}, got {t.device}")
+                raise ValueError(
+                    f"{name} must be on device {self.device}, got {t.device}"
+                )
             if not t.is_contiguous():
                 raise ValueError(f"{name} must be contiguous")
             total_bytes = int(t.numel()) * int(t.element_size())
@@ -2376,8 +2651,12 @@ class AsyncExpertMigrator:
             ptrs.append(int(t.data_ptr()))
             strides.append(stride_bytes)
 
-        self.layer_ptrs[lid].copy_(torch.tensor(ptrs, dtype=torch.int64, device=self.device))
-        self.layer_strides[lid].copy_(torch.tensor(strides, dtype=torch.int64, device=self.device))
+        self.layer_ptrs[lid].copy_(
+            torch.tensor(ptrs, dtype=torch.int64, device=self.device)
+        )
+        self.layer_strides[lid].copy_(
+            torch.tensor(strides, dtype=torch.int64, device=self.device)
+        )
         dp_va = 0 if decode_primary is None else int(decode_primary.data_ptr())
         self.decode_primary_ptrs[lid] = dp_va
         self._registered_layers.add(lid)
@@ -2419,8 +2698,12 @@ class AsyncExpertMigrator:
         scratch_rs[8] = LPLB_ALGO_OFF
         scratch_ms = torch.zeros(MIG_STATE_WORDS, dtype=torch.int32, device=self.device)
         scratch_ms[MIG_F_STATE] = -1
-        scratch_sig = torch.zeros((self.world_size, self.world_size), dtype=torch.int64, device=self.device)
-        scratch_lg = torch.zeros((self.num_layers, 2), dtype=torch.int32, device=self.device)
+        scratch_sig = torch.zeros(
+            (self.world_size, self.world_size), dtype=torch.int64, device=self.device
+        )
+        scratch_lg = torch.zeros(
+            (self.num_layers, 2), dtype=torch.int32, device=self.device
+        )
         scratch_tel = torch.zeros((TEL_WORDS,), dtype=torch.int64, device=self.device)
         exe = self._get_fused_kernel(phys_cnt_stride, slot_direct)
         _run_compiled(
@@ -2440,6 +2723,9 @@ class AsyncExpertMigrator:
             fx.Int64(self.decode_primary_ptrs.data_ptr()),
             fx.Int64(scratch_tel.data_ptr()),
             fx.Int32(0),
+            fx.Int32(-1),
+            fx.Int32(0),
+            fx.Int32(1),
             fx.Stream(st.cuda_stream),
         )
 
@@ -2452,6 +2738,9 @@ class AsyncExpertMigrator:
         expected_ptr: int,
         phys_cnt_stride: int,
         slot_direct: bool,
+        algo_override: int = -1,
+        sbm_q4_override: int = 0,
+        num_passes: int = 1,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Launch the single fused LPLB + Async SDMA EPLB kernel (zero host scheduling)."""
@@ -2477,6 +2766,9 @@ class AsyncExpertMigrator:
             fx.Int64(self.decode_primary_ptrs.data_ptr()),
             fx.Int64(self.telemetry.data_ptr()),
             fx.Int32(int(layer_id)),
+            fx.Int32(int(algo_override)),
+            fx.Int32(int(sbm_q4_override)),
+            fx.Int32(int(num_passes)),
             fx.Stream(st.cuda_stream),
         )
 
@@ -2515,7 +2807,9 @@ class AsyncExpertMigrator:
             fx.Stream(st.cuda_stream),
         )
 
-        scratch_lg = torch.zeros((self.num_layers, 2), dtype=torch.int32, device=self.device)
+        scratch_lg = torch.zeros(
+            (self.num_layers, 2), dtype=torch.int32, device=self.device
+        )
         scratch_tel = torch.zeros((TEL_WORDS,), dtype=torch.int64, device=self.device)
         eq_exe = _build_elect_and_quiesce_kernel(self.world_size, self.epr)
         _run_compiled(
@@ -2614,7 +2908,9 @@ class AsyncExpertMigrator:
             or not route_state.is_contiguous()
             or route_state.numel() < ROUTE_STATE_HDR
         ):
-            raise ValueError("route_state must be a contiguous int32 tensor from make_route_state()")
+            raise ValueError(
+                "route_state must be a contiguous int32 tensor from make_route_state()"
+            )
         if int(src_rank) == int(dst_rank):
             raise ValueError(f"src_rank and dst_rank must differ, got {src_rank}")
         st = self._stream(stream)
@@ -2661,7 +2957,9 @@ class AsyncExpertMigrator:
             or not route_state.is_contiguous()
             or route_state.numel() < ROUTE_STATE_HDR
         ):
-            raise ValueError("route_state must be a contiguous int32 tensor from make_route_state()")
+            raise ValueError(
+                "route_state must be a contiguous int32 tensor from make_route_state()"
+            )
         if min_ratio_num < 0 or min_ratio_den <= 0:
             raise ValueError(
                 f"invalid ratio {min_ratio_num}/{min_ratio_den}: need num >= 0 and den > 0"
@@ -2684,7 +2982,9 @@ class AsyncExpertMigrator:
             fx.Int64(self.layer_gate_state.data_ptr()),
             fx.Int64(self.telemetry.data_ptr()),
             fx.Int64(self.rank_loads_scratch.data_ptr()),
-            fx.Int64(int(decode_primary.data_ptr()) if decode_primary is not None else 0),
+            fx.Int64(
+                int(decode_primary.data_ptr()) if decode_primary is not None else 0
+            ),
             fx.Int32(int(layer_id)),
             fx.Int32(int(min_ratio_num)),
             fx.Int32(int(min_ratio_den)),
@@ -2744,7 +3044,9 @@ class AsyncExpertMigrator:
             or not route_state.is_contiguous()
             or route_state.numel() < ROUTE_STATE_HDR
         ):
-            raise ValueError("route_state must be a contiguous int32 tensor from make_route_state()")
+            raise ValueError(
+                "route_state must be a contiguous int32 tensor from make_route_state()"
+            )
         st = self._stream(stream)
         wait_exe, copy_exe = _build_commit_async_kernels(
             self.rank,
@@ -2794,13 +3096,25 @@ class AsyncExpertMigrator:
             "submit_calls": int(t[TEL_SUBMIT_CALLS]),
             "submit_active": int(t[TEL_SUBMIT_ACTIVE]),
             "submit_total_us": t[TEL_SUBMIT_TICKS] * tick_us,
-            "submit_active_avg_us": (t[TEL_SUBMIT_ACTIVE_TICKS] * tick_us) / submit_active if t[TEL_SUBMIT_ACTIVE] else 0.0,
+            "submit_active_avg_us": (
+                (t[TEL_SUBMIT_ACTIVE_TICKS] * tick_us) / submit_active
+                if t[TEL_SUBMIT_ACTIVE]
+                else 0.0
+            ),
             "commit_calls": int(t[TEL_COMMIT_CALLS]),
             "commit_active": int(t[TEL_COMMIT_ACTIVE]),
             "commit_wait_total_us": t[TEL_COMMIT_WAIT_TICKS] * tick_us,
-            "commit_wait_avg_us": (t[TEL_COMMIT_WAIT_TICKS] * tick_us) / commit_active if t[TEL_COMMIT_ACTIVE] else 0.0,
+            "commit_wait_avg_us": (
+                (t[TEL_COMMIT_WAIT_TICKS] * tick_us) / commit_active
+                if t[TEL_COMMIT_ACTIVE]
+                else 0.0
+            ),
             "commit_copy_total_us": t[TEL_COMMIT_COPY_TICKS] * tick_us,
-            "commit_copy_avg_us": (t[TEL_COMMIT_COPY_TICKS] * tick_us) / commit_active if t[TEL_COMMIT_ACTIVE] else 0.0,
+            "commit_copy_avg_us": (
+                (t[TEL_COMMIT_COPY_TICKS] * tick_us) / commit_active
+                if t[TEL_COMMIT_ACTIVE]
+                else 0.0
+            ),
             "commit_noop_avg_us": (t[TEL_COMMIT_NOOP_TICKS] * tick_us) / commit_noop,
             "total_eplb_gpu_us": (
                 t[TEL_ELECT_TICKS]
@@ -2808,7 +3122,8 @@ class AsyncExpertMigrator:
                 + t[TEL_COMMIT_WAIT_TICKS]
                 + t[TEL_COMMIT_COPY_TICKS]
                 + t[TEL_COMMIT_NOOP_TICKS]
-            ) * tick_us,
+            )
+            * tick_us,
         }
 
     def close(self) -> None:
