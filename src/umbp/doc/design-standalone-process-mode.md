@@ -11,7 +11,9 @@ or deployment settings. With [auto-start](../standalone/standalone_process_clien
 the launching worker supplies the initial environment. A later connection
 cannot configure a process that is already serving other workers. The
 [server parser](../standalone/bin/standalone_server_main.cpp) owns deployment
-selection. See [configuration](runtime-env-vars.md).
+selection. See [configuration](runtime-env-vars.md), and
+[deploying it](../../../docs/umbp-overview.md#deploying-the-standalone-server) for
+what its container and its host need.
 
 ## A server that restarts
 

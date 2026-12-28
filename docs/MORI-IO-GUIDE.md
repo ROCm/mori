@@ -365,6 +365,8 @@ On AMD Pollara (AINIC) 1.117.5 firmware after `a-45`, an RDMA READ that is retra
 
 It happens only when READs are retransmitted, that is when the reader is backpressured (for example READ buffers on the other NUMA node, or many QPs or large READs per NIC); `tx_rdma_ack_timeout` and `req_rx_cqe_err` under `/sys/class/infiniband/<dev>/ports/1/hw_counters/` then grow.
 
+On `1.117.5-a-45` data went missing only when a connection between two live processes failed (`transport retry counter exceeded`): some READs on it then reported success with packets missing. In UMBP traffic with every value checked, 61 values were wrong after 473 such failures, none after 501 failures with the workaround below, and none of about 480,000 values read without a failure. MORI-IO does not log the known issue for this build.
+
 **Workaround:** set `MORI_IO_QP_MAX_RD_ATOMIC=1`, so that each QP keeps one READ in flight. In testing, the `a-196` symptoms did not occur with it; on `a-77` no QP failed silently any more, and data went missing only under heavy receive backpressure with many QPs per NIC. Throughput dropped by about 4% without other load; with small chunks (64 KiB) use more QPs per transfer. Without this setting, MORI-IO logs this known issue once per process, at the first READ over such firmware.
 
 ## Simulation Mode

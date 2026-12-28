@@ -219,7 +219,7 @@ and the gather kernel is never pointed at it.
 | Env var | Default | Description |
 |---|---|---|
 | `UMBP_DRAM_HOST_REGISTER` | on | `0` / `off` / `false`: register nothing. |
-| `UMBP_DRAM_HOST_REGISTER_CHUNK_MB` | `1024` | Size of the pieces a region is registered in (a power of two of at least 2 MiB; `0`: each region whole). Pieces are cut at absolute multiples of it. |
+| `UMBP_DRAM_HOST_REGISTER_CHUNK_MB` | `1024` | Size of the pieces a region is registered in (a power of two of at least 2 MiB; `0`: each region whole). Pieces are cut at absolute multiples of it. Copies wait while a piece is registered, which takes about 1 s per GiB of 4 KiB pages with 8 GPUs: without hugepages `64` keeps a server that just started usable. Each piece also costs about 10 ms, which adds up for a pool of TBs. |
 | `UMBP_DRAM_HOST_REGISTER_MAX_MB` | unset: no limit | The most host memory the process registers, over every region. Regions take their share in the order they are declared -- the medium's buffers in index order, then the scratch arenas -- each from its lowest address up in whole pieces: the first regions are registered whole, one region up to the last piece that fits, and the rest not at all. For a store larger than the host can register next to an engine that registers host memory of its own. The page allocator fills the lowest buffer that has room first, so the registered part is what the store uses first and reuses first; the unregistered tail takes what does not fit there. Each region still logs its `host memory registered for GPU access` line, with `N MiB left unregistered (UMBP_DRAM_HOST_REGISTER_MAX_MB)` when the limit cut it short. `0` is no limit. |
 
 ---
