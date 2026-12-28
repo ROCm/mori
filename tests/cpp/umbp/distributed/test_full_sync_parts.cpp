@@ -62,13 +62,16 @@ class FullSyncPartsTest : public ::testing::Test {
     master_.reset();
   }
 
-  void StartMaster(bool supports_parts = true, bool expire_after_a_second = false) {
+  // With `expire_after_a_second` a node is stale one second after its last
+  // heartbeat, and the reaper expires it at its next sweep.
+  void StartMaster(bool supports_parts = true, bool expire_after_a_second = false,
+                   std::chrono::seconds reaper_interval = std::chrono::seconds(1)) {
     MasterServerConfig cfg;
     cfg.listen_address = "0.0.0.0:0";
     cfg.registry_config.advertise_full_sync_parts = supports_parts_ = supports_parts;
     if (expire_after_a_second) {
       cfg.registry_config.heartbeat_ttl = std::chrono::seconds(1);
-      cfg.registry_config.reaper_interval = std::chrono::seconds(1);
+      cfg.registry_config.reaper_interval = reaper_interval;
       cfg.registry_config.max_missed_heartbeats = 1;
     }
     master_ = std::make_unique<MasterServer>(std::move(cfg));
@@ -221,11 +224,12 @@ TEST_F(FullSyncPartsTest, MasterWithoutPartsTakesEachHeartbeatForAWholeSync) {
 // The master keeps the parts of an unfinished sync only while the node may
 // still finish it.  In each case below part 0 arrives, the node goes another
 // way, and part 1 of the same sync is then refused instead of completing it.
+// The first three send part 1 before the node registers again, because the
+// registration drops the parts by itself.
 
 TEST_F(FullSyncPartsTest, PartsAreDroppedWhenTheNodeIsNotRegistered) {
   StartMaster();
   EXPECT_EQ(FullSync("peer", {"a"}, 7, 0).status(), ::umbp::CLIENT_STATUS_UNKNOWN);
-  Register("peer");
   EXPECT_TRUE(FullSync("peer", {"b"}, 7, 1, true).request_full_sync());
   EXPECT_EQ(Known({"a", "b"}), 0);
 }
@@ -235,7 +239,6 @@ TEST_F(FullSyncPartsTest, PartsAreDroppedWhenTheNodeUnregisters) {
   Register("peer");
   FullSync("peer", {"a"}, 7, 0);
   Unregister("peer");
-  Register("peer");
   EXPECT_TRUE(FullSync("peer", {"b"}, 7, 1, true).request_full_sync());
   EXPECT_EQ(Known({"a", "b"}), 0);
 }
@@ -245,11 +248,48 @@ TEST_F(FullSyncPartsTest, PartsAreDroppedWhenTheNodeExpires) {
   Register("peer");
   FullSync("peer", {"old"});
   FullSync("peer", {"a"}, 7, 0);
-  // Its locations go when the reaper expires it.
+  // Its locations go when the reaper expires it, and the reaper drops the
+  // parts right after.
   ASSERT_TRUE(WaitFor([&] { return Known({"old"}) == 0; }, std::chrono::seconds(10)));
-  Register("peer");
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
   EXPECT_TRUE(FullSync("peer", {"b"}, 7, 1, true).request_full_sync());
   EXPECT_EQ(Known({"a", "b"}), 0);
+}
+
+// The reaper sweeps once an hour here, so the record of the first process is
+// stale but still ALIVE when the restarted one registers, and the store takes
+// the registration.  The restarted process numbers its syncs from the same
+// epoch, and its part 0 must not be taken for a resend of the old one.
+TEST_F(FullSyncPartsTest, PartsAreDroppedWhenAStaleNodeRegistersAgain) {
+  StartMaster(/*supports_parts=*/true, /*expire_after_a_second=*/true,
+              /*reaper_interval=*/std::chrono::seconds(3600));
+  Register("peer");
+  FullSync("peer", {"a"}, 7, 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  Register("peer");
+
+  EXPECT_FALSE(FullSync("peer", {"x"}, 7, 0).request_full_sync());
+  EXPECT_FALSE(FullSync("peer", {"y"}, 7, 1, true).request_full_sync());
+  EXPECT_EQ(Known({"x", "y"}), 2);
+  EXPECT_EQ(Known({"a"}), 0);
+}
+
+// A node that is still alive cannot register again, and the refused attempt
+// leaves the sync it is sending untouched.
+TEST_F(FullSyncPartsTest, PartsAreKeptWhenRegistrationIsRefused) {
+  StartMaster();
+  Register("peer");
+  FullSync("peer", {"a"}, 7, 0);
+
+  ::umbp::RegisterClientRequest req;
+  req.set_node_id("peer");
+  req.set_node_address("127.0.0.1");
+  ::umbp::RegisterClientResponse resp;
+  grpc::ClientContext ctx;
+  EXPECT_EQ(stub_->RegisterClient(&ctx, req, &resp).error_code(), grpc::StatusCode::ALREADY_EXISTS);
+
+  EXPECT_FALSE(FullSync("peer", {"b"}, 7, 1, true).request_full_sync());
+  EXPECT_EQ(Known({"a", "b"}), 2);
 }
 
 TEST_F(FullSyncPartsTest, PartsAreDroppedWhenTheNodeSyncsInOneMessage) {

@@ -146,6 +146,10 @@ message HeartbeatRequest {
   // A full sync too large for one message is sent as parts 0..n of one epoch
   // (non-zero, unique per sync); the master replaces the node's locations when
   // the last part arrives.  Epoch 0 is a full sync in a single message.
+  // Every part carries the snapshot's delta_seq_baseline (the master uses the
+  // last part's), and the sender holds its deltas until the last part is
+  // acked: the last part sets the cursor back to the baseline and replaces
+  // the locations, which undoes a delta applied between parts.
   uint64 full_sync_epoch     = 11;
   uint32 full_sync_part      = 12;
   bool   full_sync_last_part = 13;
