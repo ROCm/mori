@@ -2720,7 +2720,10 @@ RdmaBackendSession* RdmaBackend::GetOrCreateSessionCached(const MemoryDesc& loca
 void RdmaBackend::InvalidateSessionsForMemory(MemoryUniqueId id) {
   std::lock_guard<std::mutex> lock(sessionCacheMu);
   for (auto it = sessionCache.begin(); it != sessionCache.end();) {
-    if (it->first.localMemId == id || it->first.remoteMemId == id) {
+    // Every engine numbers its memory from 0: the remote side is this memory only in a
+    // session with this engine itself. A transfer may be using any other session.
+    if (it->first.localMemId == id ||
+        (it->first.remoteMemId == id && it->first.remoteEngineKey == myEngKey)) {
       it = sessionCache.erase(it);
     } else {
       ++it;
