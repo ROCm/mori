@@ -2224,7 +2224,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
         if (status != hipSuccess) {
           const std::string error = hipGetErrorString(status);
           (void)hipGetLastError();
-          SetBool(response, false, "hipIpcOpenMemHandle failed: " + error);
+          SetBool(response, false,
+                  "hipIpcOpenMemHandle failed: " + error +
+                      ". What containers need to share GPU memory is in docs/umbp-overview.md, "
+                      "\"Deploying the standalone server\"");
           return;
         }
         ipc_maps_.emplace(key, IpcMapping{mapped_base, 1});

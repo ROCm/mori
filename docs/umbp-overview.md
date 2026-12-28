@@ -125,9 +125,7 @@ unless those are already set.
 - Each client (an engine's, or the one inside `umbp_standalone_server`) logs a
   one-line activity summary once a minute at INFO (`UMBP_SUMMARY_INTERVAL_MS`);
   `umbp_master` does not. UMBP logs at `error` by default, so set
-  `MORI_UMBP_LOG_LEVEL=info` to see it, but not for the master: there it adds a
-  line for every block a put is routed for, which made puts 40 times slower with
-  the log on NFS.
+  `MORI_UMBP_LOG_LEVEL=info` to see it.
 - [KV indexer export](umbp-kv-indexer-export.md) reports committed DRAM blocks
   to SGLang's KV indexer.
 - The control-plane client, `UMBPMasterClient`, is in the

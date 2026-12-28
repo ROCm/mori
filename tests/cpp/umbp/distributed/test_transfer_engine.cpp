@@ -57,6 +57,12 @@
 namespace mori::umbp {
 namespace {
 
+// Of this process only: ctest may run test_transfer_engine_hsa, which is this binary as
+// well, at the same time.
+std::string TempFile(const std::string& name) {
+  return ::testing::TempDir() + "/" + name + "-" + std::to_string(getpid()) + ".bin";
+}
+
 TransferItem MakeItem(const TransferRef& src, uint64_t src_off, const TransferRef& dst,
                       uint64_t dst_off, uint64_t size, size_t tag) {
   TransferItem item;
@@ -1791,7 +1797,7 @@ TEST(CompositeTransferEngine, RegisterFileIsInvalidWithoutAFileEngine) {
 TEST(PosixEngine, RoundTripsScatteredPagesThroughAFile) {
   constexpr size_t kPage = 4096;
   constexpr size_t kValue = 2 * kPage + 100;
-  const std::string path = ::testing::TempDir() + "/umbp_posix_engine.bin";
+  const std::string path = TempFile("umbp_posix_engine");
   for (int flags : {O_DIRECT, 0}) {
     const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | flags, 0644);
     if (fd < 0) continue;  // no O_DIRECT here
@@ -1840,7 +1846,7 @@ TEST(PosixEngine, RoundTripsScatteredPagesThroughAFile) {
 // errno was left from before.
 TEST(PosixEngine, AReadPastTheEndOfTheFileFailsWithEio) {
   constexpr size_t kPage = 4096;
-  const std::string path = ::testing::TempDir() + "/umbp_posix_engine_eof.bin";
+  const std::string path = TempFile("umbp_posix_engine_eof");
   const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
   ASSERT_GE(fd, 0);
   const std::vector<char> page(kPage, 'x');

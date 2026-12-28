@@ -1370,8 +1370,10 @@ bool StandaloneProcessClient::RegisterDeviceMemory(uintptr_t ptr, size_t size, i
   hipIpcMemHandle_t handle{};
   const hipError_t handle_status = hipIpcGetMemHandle(&handle, allocation_base);
   if (handle_status != hipSuccess) {
-    MORI_UMBP_ERROR("[StandaloneProcessClient] hipIpcGetMemHandle failed for ptr=0x{:x}: {}", ptr,
-                    hipGetErrorString(handle_status));
+    MORI_UMBP_ERROR(
+        "[StandaloneProcessClient] hipIpcGetMemHandle failed for ptr=0x{:x}: {}. What containers "
+        "need to share GPU memory is in docs/umbp-overview.md, \"Deploying the standalone server\"",
+        ptr, hipGetErrorString(handle_status));
     (void)hipGetLastError();
     return false;
   }

@@ -2110,7 +2110,8 @@ TEST_P(SimClusterApiTest, RemoteRangedIoRequiresScratch) {
   auto reader = Client(config, GetParam());
   EXPECT_FALSE(reader->SupportsRangedIO());
   ASSERT_TRUE(reader->RegisterMemory(ptr_, 64 * kPage));
-  ASSERT_TRUE(reader->Get("shared", ptr_, 2 * kPage));
+  // Flush() does not wait until the master knows the key.
+  ASSERT_TRUE(Await([&] { return reader->Get("shared", ptr_, 2 * kPage); }));
   EXPECT_EQ(reader->BatchGetRanges({"shared"}, {{ptr_}}, {{kPage}}, {{0}}),
             std::vector<bool>{false});
   EXPECT_EQ(reader->BatchPutRanges({"offload"}, {2 * kPage}, {{ptr_}}, {{2 * kPage}}, {{0}}),
