@@ -89,6 +89,12 @@ class DistributedClient : public IUMBPClient {
                                    const std::vector<std::vector<size_t>>& sizes,
                                    const std::vector<std::vector<size_t>>& dst_offsets,
                                    const KeyClasses& classes) override;
+  std::vector<bool> BatchPutRangesAccounted(const std::vector<std::string>& keys,
+                                            const std::vector<size_t>& object_sizes,
+                                            const std::vector<std::vector<uintptr_t>>& srcs,
+                                            const std::vector<std::vector<size_t>>& sizes,
+                                            const std::vector<std::vector<size_t>>& dst_offsets,
+                                            size_t* duplicates) override;
   std::vector<bool> BatchExists(const std::vector<std::string>& keys) const override;
   std::vector<bool> BatchContains(const std::vector<std::string>& keys) const override;
   size_t BatchExistsConsecutive(const std::vector<std::string>& keys) const override;
@@ -133,6 +139,13 @@ class DistributedClient : public IUMBPClient {
       const std::vector<std::string>& hashes) override;
 
  private:
+  std::vector<bool> BatchPutRangesImpl(const std::vector<std::string>& keys,
+                                       const std::vector<size_t>& object_sizes,
+                                       const std::vector<std::vector<uintptr_t>>& srcs,
+                                       const std::vector<std::vector<size_t>>& sizes,
+                                       const std::vector<std::vector<size_t>>& dst_offsets,
+                                       const KeyClasses& classes, size_t* duplicates);
+
   UMBPConfig config_;
   std::shared_ptr<PoolPlatform> platform_;
   // The client owns separate GET and PUT arenas so opposite directions can overlap until Shutdown

@@ -45,6 +45,7 @@ service UMBPL1Pool {
 
   // Native L1 peer control. These RPCs carry metadata only: payload bytes
   // move directly between the exported HBM allocation and destination HBM.
+  rpc ClaimPrefix(PeerClaimRequest) returns (PeerClaimResponse);
   rpc PeerProbe(PeerProbeRequest) returns (PeerProbeResponse);
   // Atomically pin the longest readable prefix before exporting its regions.
   // A retry with the same operation id and request is idempotent.
@@ -181,6 +182,12 @@ enum OpKind {
   OP_PUBLISH = 2;  // slot now holds the content named by the next key
 }
 
+message OwnershipNotice {
+  bool decode = 1;
+  string transfer_id = 2;
+  repeated bytes keys = 3;
+}
+
 message ApplyRequest {
   string pool_id = 1;
   repeated OpKind kinds = 2 [packed = true];
@@ -192,6 +199,7 @@ message ApplyRequest {
   // published or released, so other pools may not read such a slot, and a
   // fetch may not fill it, until a Commit at or past this stamp. 0 = settled.
   uint64 stamp = 5;
+  repeated OwnershipNotice handoffs = 6;
 }
 
 message CommitRequest {
@@ -231,6 +239,23 @@ message FetchResponse {
   // every supplied destination held and must not publish, reuse, or free it.
   // RPC failure on a non-probe Fetch has the same semantics client-side.
   bool completion_unknown = 9;
+}
+
+// The peer must match an independent producer notice before surrendering the
+// write duty. No descriptors, addresses or memory rights are exchanged.
+message PeerClaimRequest {
+  string transfer_id = 1;
+  repeated bytes keys = 2;
+  string group = 3;
+  string layout = 4;
+  uint64 generation = 5;
+  string owner = 6;
+}
+message PeerClaimResponse {
+  bool ok = 1;
+  string error = 2;
+  bool accepted = 3;
+  bool retry = 4;
 }
 
 message PeerProbeRequest {

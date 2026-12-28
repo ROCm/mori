@@ -457,6 +457,10 @@ TEST_F(L1BackingStoreTest, AnAllocationTwoPoolsShareIsRegisteredOnce) {
   EXPECT_EQ(std::memcmp(shared.data() + 30000, shared.data() + 100, 8092), 0);
   // A key already stored is not an error: the pools may offer one twice.
   EXPECT_EQ(store->Write("space", {block}), std::vector<bool>({true}));
+  // Local-only placement has no proof from BatchRoutePut, even on a hit.
+  size_t duplicates = 9;
+  EXPECT_EQ(store->WriteAccounted("space", {block}, &duplicates), std::vector<bool>({true}));
+  EXPECT_EQ(duplicates, 0u);
   store->RemoveMemory(shared.data());
 }
 

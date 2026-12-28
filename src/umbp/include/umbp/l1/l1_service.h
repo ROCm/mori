@@ -80,7 +80,8 @@ class L1Client {
   // On error the caller must retain pending slots and leave their contents intact.
   Status WaitWritable(const std::string& pool_id, uint64_t reservation,
                       const std::vector<uint32_t>& slots, bool drop_queued = false);
-  Status Apply(const std::string& pool_id, const std::vector<Op>& ops, uint64_t stamp = 0);
+  Status Apply(const std::string& pool_id, const std::vector<Op>& ops, uint64_t stamp = 0,
+               const std::vector<OwnershipNotice>& handoffs = {});
   Status Commit(const std::string& pool_id, uint64_t committed, uint32_t part = 0,
                 uint32_t timeout_ms = 120000);
   FetchResult Fetch(const std::string& pool_id, const std::vector<std::string>& keys,

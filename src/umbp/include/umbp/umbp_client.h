@@ -385,6 +385,18 @@ class IUMBPClient {
     return {};
   }
 
+  // Optional immediate outcome for the standalone writer. Only confirmed
+  // master duplicates which skipped every payload path may count. Other
+  // implementations retain the conservative full-payload charge.
+  virtual std::vector<bool> BatchPutRangesAccounted(
+      const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
+      const std::vector<std::vector<uintptr_t>>& srcs,
+      const std::vector<std::vector<size_t>>& sizes,
+      const std::vector<std::vector<size_t>>& dst_offsets, size_t* duplicates) {
+    if (duplicates) *duplicates = 0;
+    return BatchPutRanges(keys, object_sizes, srcs, sizes, dst_offsets);
+  }
+
  protected:
   std::vector<KvMetadataPin> PrepareKvMetadata(const std::vector<std::string>& keys) {
     std::vector<KvMetadataPin> pins;

@@ -92,6 +92,17 @@ class ClientL1BackingStore final : public l1::BackingStore {
     }
   }
 
+  std::vector<bool> WriteAccounted(const std::string& space, const std::vector<Block>& blocks,
+                                   size_t* duplicates) override {
+    Ranges ranges(space, blocks);
+    try {
+      return client_->BatchPutRangesAccounted(ranges.keys, ranges.object_sizes, ranges.addresses,
+                                              ranges.sizes, ranges.offsets, duplicates);
+    } catch (const TransferCompletionUnknown& error) {
+      throw l1::BackingStoreCompletionUnknown(error.what());
+    }
+  }
+
   std::vector<bool> Read(const std::string& space, const std::vector<Block>& blocks) override {
     Ranges ranges(space, blocks);
     try {

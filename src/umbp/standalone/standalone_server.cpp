@@ -1387,6 +1387,15 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       if (server_->shutdown_.load()) return std::vector<bool>(blocks.size(), false);
       return inner_->Write(space, blocks);
     }
+    std::vector<bool> WriteAccounted(const std::string& space, const std::vector<Block>& blocks,
+                                     size_t* duplicates) override {
+      if (duplicates) *duplicates = 0;
+      Stage stage(this, kWrite);
+      DataPathLock lock(server_->client_mu_, server_->DataLocking());
+      stage.Entered();
+      if (server_->shutdown_.load()) return std::vector<bool>(blocks.size(), false);
+      return inner_->WriteAccounted(space, blocks, duplicates);
+    }
     std::vector<bool> Read(const std::string& space, const std::vector<Block>& blocks) override {
       Stage stage(this, kRead);
       DataPathLock lock(server_->client_mu_, server_->DataLocking());

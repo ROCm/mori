@@ -149,7 +149,12 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
       }
       ops.push_back(std::move(op));
     }
-    SetStatus(manager_->Apply(request->pool_id(), ops, request->stamp()), response);
+    std::vector<OwnershipNotice> notices;
+    for (const auto& notice : request->handoffs()) {
+      notices.push_back(
+          {notice.decode(), notice.transfer_id(), {notice.keys().begin(), notice.keys().end()}});
+    }
+    SetStatus(manager_->Apply(request->pool_id(), ops, request->stamp(), notices), response);
     return grpc::Status::OK;
   }
 
@@ -175,6 +180,21 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
     response->set_copied_bytes(result.copied_bytes);
     response->set_copy_micros(result.copy_micros);
     response->set_completion_unknown(result.completion_unknown);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status ClaimPrefix(grpc::ServerContext* context, const pb::PeerClaimRequest* request,
+                           pb::PeerClaimResponse* response) override {
+    if (context->IsCancelled()) return grpc::Status::CANCELLED;
+    PeerClaimRequest claim{request->transfer_id(), {request->keys().begin(), request->keys().end()},
+                           request->group(),       request->layout(),
+                           request->generation(),  request->owner()};
+    const auto result = manager_->ClaimPrefix(claim, [context] {
+      return std::chrono::system_clock::now() >= context->deadline() || context->IsCancelled();
+    });
+    SetStatus(result.status, response);
+    response->set_accepted(result.accepted);
+    response->set_retry(result.retry);
     return grpc::Status::OK;
   }
 
@@ -316,6 +336,23 @@ class L1Peer final : public PeerApi {
   explicit L1Peer(const std::string& address)
       : stub_(pb::UMBPL1Pool::NewStub(
             grpc::CreateChannel(address, grpc::InsecureChannelCredentials()))) {}
+
+  PeerClaimResult ClaimPrefix(const PeerClaimRequest& claim) override {
+    pb::PeerClaimRequest request;
+    request.set_transfer_id(claim.transfer_id);
+    request.set_group(claim.group);
+    request.set_layout(claim.layout);
+    request.set_generation(claim.generation);
+    request.set_owner(claim.owner);
+    for (const auto& key : claim.keys) request.add_keys(key);
+    pb::PeerClaimResponse response;
+    grpc::ClientContext context;
+    // Only D pins its received prefix while awaiting this metadata exchange.
+    context.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(100));
+    const auto rpc = stub_->ClaimPrefix(&context, request, &response);
+    if (rpc.error_code() == grpc::StatusCode::UNIMPLEMENTED) return {};
+    return {FromResponse(rpc, response), response.accepted(), response.retry()};
+  }
 
   PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
                         const std::vector<uint64_t>& unit_bytes,
@@ -652,10 +689,17 @@ Status L1Client::Commit(const std::string& pool_id, uint64_t committed, uint32_t
   return FromResponse(impl_->stub_->Commit(&context, request, &response), response);
 }
 
-Status L1Client::Apply(const std::string& pool_id, const std::vector<Op>& ops, uint64_t stamp) {
+Status L1Client::Apply(const std::string& pool_id, const std::vector<Op>& ops, uint64_t stamp,
+                       const std::vector<OwnershipNotice>& handoffs) {
   pb::ApplyRequest request;
   request.set_pool_id(pool_id);
   request.set_stamp(stamp);
+  for (const auto& item : handoffs) {
+    auto* notice = request.add_handoffs();
+    notice->set_decode(item.decode);
+    notice->set_transfer_id(item.transfer_id);
+    for (const auto& key : item.keys) notice->add_keys(key);
+  }
   request.mutable_kinds()->Reserve(static_cast<int>(ops.size()));
   request.mutable_slots()->Reserve(static_cast<int>(ops.size()));
   for (const Op& op : ops) {
