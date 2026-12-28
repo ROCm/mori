@@ -85,13 +85,21 @@ unless those are already set.
 - **The server needs the GPUs of its engines.** Without them it serves host memory
   only. It takes about 2.6 GiB on each GPU it sees (MI355X), so leave room for it
   in the engine's memory fraction.
-- **Without hugepages a server is slow at first.** It registers its DRAM pool with
-  every GPU in the background, about 1 s per GiB with 8 GPUs, and copies wait for
-  that. `UMBP_DRAM_HOST_REGISTER_CHUNK_MB=64` lets them through in between.
-- **With AMD Pollara (AINIC) NICs, set `MORI_IO_QP_MAX_RD_ATOMIC=1` for the
-  server.** The NIC can report an RDMA READ complete without all of its data, and
-  UMBP would keep the incomplete block. See
-  [Known Issues](MORI-IO-GUIDE.md#known-issues) in the MORI-IO guide.
+- **Reserve hugepages on the host and use them** (`UMBP_DRAM_USE_HUGEPAGES=1`;
+  SGLang's HiCache asks for them on its own). On 4 KiB pages
+  - an engine can stand still. Whenever the kernel moves pages to compact its
+    memory, the GPU driver suspends every GPU queue of the processes that had
+    registered them. On a busy host that stopped an SGLang engine with a HiCache
+    pool for up to 78 s.
+    `/sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms` counts that time;
+  - a server is slow at first. It registers its DRAM pool with every GPU in the
+    background, about 1 s per GiB with 8 GPUs, and copies wait for that.
+    `UMBP_DRAM_HOST_REGISTER_CHUNK_MB=64` lets them through in between.
+- **With AMD Pollara (AINIC) NICs, set `MORI_IO_QP_MAX_RD_ATOMIC=1` and
+  `MORI_IO_CHUNK_BYTES=262144` for the server.** Without the first the NIC can
+  report an RDMA READ complete without all of its data, and UMBP would keep the
+  incomplete block. The first alone makes reads from other nodes up to 40 % slower.
+  See [Known Issues](MORI-IO-GUIDE.md#known-issues) in the MORI-IO guide.
 
 ## Configuration and observability
 
