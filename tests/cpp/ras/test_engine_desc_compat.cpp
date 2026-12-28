@@ -111,6 +111,7 @@ TEST(RasEngineDesc, AnEngineWithRasDecodesAnEngineWithoutRas) {
   EngineDesc d = Unpack<EngineDesc>(kLegacyBytes);
   ExpectLegacyFields(d);
   EXPECT_EQ(d.ras, RasDesc{});  // no RAS endpoint: never linked to
+  EXPECT_EQ(d.incarnation, 0u);
 
   LegacyEngineDesc legacy{"engine-a", "node-1", "host-1", "10.0.0.1", 12345, 4242, {}};
   legacy.backendDescs[BackendType::RDMA] = {1, 2, 3};
@@ -140,11 +141,13 @@ TEST(RasEngineDesc, TheRasFieldIsAppendedAtTheEnd) {
   EXPECT_EQ(back, d);
   EXPECT_EQ(back.ras, SampleRas());
 
-  // The new layout is the legacy one with the array grown by one and the field at its end.
+  // The new layout is the legacy one with the array grown and the field after the legacy
+  // ones; only incarnation (appended later, 0 here) follows it.
   std::vector<uint8_t> empty = Pack(Sample());
   std::vector<uint8_t> expected = kLegacyBytes;
-  expected[0] = 0x98;
+  expected[0] = 0x99;
   expected.insert(expected.end(), {0x95, 0xa0, 0x00, 0xa0, 0x00, 0x00});  // ["", 0, "", 0, 0]
+  expected.push_back(0x00);                                               // incarnation
   EXPECT_EQ(empty, expected);
 }
 
@@ -156,23 +159,28 @@ TEST(RasEngineDesc, AnEngineAdvertisesItsRuntimesEndpointOnlyWhenRasRuns) {
               return 0;
             }),
             0);
-  EXPECT_EQ(ras_test::RunInChild([] {
-              setenv("MORI_RAS_ENABLE", "1", 1);
-              IOEngine a("engine-on-a", IOEngineConfig{"127.0.0.1", 0});
-              IOEngine b("engine-on-b", IOEngineConfig{"127.0.0.1", 0});
-              mori::ras::RasRuntime* rt = mori::ras::RasRuntime::Get();
-              CHILD_CHECK(rt != nullptr);
-              mori::ras::RasEndpoint ep = rt->Endpoint();
-              for (const IOEngine* e : {&a, &b}) {
-                const RasDesc& r = e->GetEngineDesc().ras;
-                CHILD_CHECK(r.host == "127.0.0.1");
-                CHILD_CHECK(r.port == ep.port);
-                CHILD_CHECK(r.token == ep.token);
-                CHILD_CHECK(r.uuidHi == ep.uuid.hi && r.uuidLo == ep.uuid.lo);
-              }
-              return 0;
-            }),
-            0);
+  EXPECT_EQ(
+      ras_test::RunInChild([] {
+        setenv("MORI_RAS_ENABLE", "1", 1);
+        IOEngine a("engine-on-a", IOEngineConfig{"127.0.0.1", 0});
+        IOEngine b("engine-on-b", IOEngineConfig{"127.0.0.1", 0});
+        mori::ras::RasRuntime* rt = mori::ras::RasRuntime::Get();
+        CHILD_CHECK(rt != nullptr);
+        mori::ras::RasEndpoint ep = rt->Endpoint();
+        for (const IOEngine* e : {&a, &b}) {
+          const RasDesc& r = e->GetEngineDesc().ras;
+          CHILD_CHECK(r.host == "127.0.0.1");
+          CHILD_CHECK(r.port == ep.port);
+          CHILD_CHECK(r.token == ep.token);
+          CHILD_CHECK(r.uuidHi == ep.uuid.hi && r.uuidLo == ep.uuid.lo);
+        }
+        // Engines in one process are one runtime: registering each other links nothing.
+        a.RegisterRemoteEngine(b.GetEngineDesc());
+        CHILD_CHECK(ras_test::WaitFor([&] { return rt->Snapshot().sameProcessPeers == 1; }, 2000));
+        CHILD_CHECK(rt->Snapshot().links.empty());
+        return 0;
+      }),
+      0);
   EXPECT_EQ(ras_test::RunInChild([] {
               std::vector<int> held;
               uint16_t port = ras_test::HoldPorts("0.0.0.0", mori::ras::kRasPortSpan, &held);

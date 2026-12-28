@@ -21,6 +21,8 @@
 // SOFTWARE.
 #pragma once
 
+#include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -28,7 +30,9 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "umbp/common/numa_config.h"
@@ -48,6 +52,7 @@ enum class UMBPRole : int {
 
 enum class UMBPSsdLayoutMode : int {
   SegmentedLog = 1,
+  OffsetAllocator = 2,
 };
 
 enum class UMBPIoBackend : int {
@@ -68,12 +73,16 @@ inline constexpr uint64_t kDefaultDramMaxMrBytes = 512ULL << 30;
 
 struct UMBPDramConfig {
   size_t capacity_bytes = 4ULL * 1024 * 1024 * 1024;
+  // Accepted and ignored: nothing reads these two.  They stay only because
+  // vLLM's embedded UMBP connector assigns them from Python when its
+  // dram_use_shared_memory / dram_shm_name options are set.  Delete them,
+  // with their bindings, once it stops.
   bool use_shared_memory = false;
   std::string shm_name = "/umbp_dram";
   double high_watermark = 0.95;
   double low_watermark = 0.9;
 
-  // Host memory options (ignored when use_shared_memory=true).
+  // Host memory options.
   bool use_hugepages = false;
   size_t hugepage_size = 2ULL * 1024 * 1024;  // 2 MiB
   std::vector<int> numa_nodes;                // Empty = no NUMA binding.
@@ -95,7 +104,6 @@ struct UMBPIoConfig {
 
 struct UMBPDurabilityConfig {
   UMBPDurabilityMode mode = UMBPDurabilityMode::Strict;
-  bool enable_background_gc = true;
 };
 
 struct UMBPSsdConfig {
@@ -169,8 +177,20 @@ struct UMBPSsdConfig {
   // peer evicts its oldest keys down to low_watermark.  Mirrors the DRAM tier's
   // env-tunable convention (UMBP_DRAM_HIGH_WM / LOW_WM); NOT the master-side
   // EvictionConfig (whose watermarks are intentionally not env-tunable).
-  double high_watermark = 0.9;
-  double low_watermark = 0.7;
+  // Unset: the layout's band, see EffectiveWatermarks().
+  std::optional<double> high_watermark;
+  std::optional<double> low_watermark;
+
+  // The SSD watermarks in force.  A watermark that is not set takes the
+  // layout's default.  The segment log frees disk a whole segment at a time and
+  // needs the wide 0.9/0.7 band.  The offset_allocator layout (file backend
+  // only, the SPDK backends ignore layout_mode) frees each key's allocation at
+  // once and runs at 0.99/0.97.  Validate() rejects a band with low >= high.
+  std::pair<double, double> EffectiveWatermarks() const {
+    const bool per_key = layout_mode == UMBPSsdLayoutMode::OffsetAllocator && ssd_backend == "file";
+    return {high_watermark.value_or(per_key ? 0.99 : 0.9),
+            low_watermark.value_or(per_key ? 0.97 : 0.7)};
+  }
 
   // SSD backend selection. "file" uses the segmented-log SSDTier; "spdk" /
   // "spdk_proxy" use the SPDK NVMe path (direct SpdkSsdTier for one process, or
@@ -206,10 +226,8 @@ struct UMBPSsdConfig {
     // when the tier is actually enabled (mirrors UMBPConfig::Validate's
     // `if (ssd.enabled)` gate).
     if (!enabled) return true;
-    if (ssd_backend != "file" && ssd_backend != "spdk" && ssd_backend != "spdk_proxy" &&
-        ssd_backend != "dummy_storage") {
-      if (error_message)
-        *error_message = "ssd.ssd_backend must be one of: file, spdk, spdk_proxy, dummy_storage";
+    if (ssd_backend != "file" && ssd_backend != "spdk" && ssd_backend != "spdk_proxy") {
+      if (error_message) *error_message = "ssd.ssd_backend must be one of: file, spdk, spdk_proxy";
       return false;
     }
     if (capacity_bytes == 0) {
@@ -229,10 +247,14 @@ struct UMBPSsdConfig {
     }
     // Watermarks must satisfy 0 < low < high <= 1.  Fail fast on a misconfigured
     // value rather than silently clamping (a clamp would hide the config error).
-    if (!(high_watermark > 0.0 && high_watermark <= 1.0 && low_watermark > 0.0 &&
-          low_watermark < high_watermark)) {
+    const auto [high, low] = EffectiveWatermarks();
+    if (!(high > 0.0 && high <= 1.0 && low > 0.0 && low < high)) {
       if (error_message)
-        *error_message = "ssd watermarks must satisfy 0 < low_watermark < high_watermark <= 1";
+        *error_message =
+            "ssd watermarks must satisfy 0 < low_watermark < high_watermark <= 1, got high=" +
+            std::to_string(high) + " low=" + std::to_string(low) +
+            ".  A watermark that is not set takes the layout default: 0.99/0.97 for "
+            "offset_allocator, else 0.9/0.7.";
       return false;
     }
     return true;
@@ -264,10 +286,67 @@ struct UMBPMasterClientConfig {
   std::vector<std::string> tags;
 };
 
-// RDMA IO-engine endpoint parameters.
+// Which MORI-IO backends carry bytes between nodes.
+enum class UMBPTransferMode : int {
+  kRdma = 0,          // RDMA only: the default, and unchanged
+  kAuto = 1,          // RDMA, plus the UALink fabric for every pair it can reach
+  kFabricStrict = 2,  // UALink fabric only; needs no RDMA device
+};
+
+// UMBP_TRANSFER_MODE = rdma | auto | fabric_strict.
+inline UMBPTransferMode TransferModeFromEnvironment() {
+  const char* value = std::getenv("UMBP_TRANSFER_MODE");
+  const std::string text = value ? value : "rdma";
+  if (text == "rdma") return UMBPTransferMode::kRdma;
+  if (text == "auto") return UMBPTransferMode::kAuto;
+  if (text == "fabric_strict") return UMBPTransferMode::kFabricStrict;
+  throw std::invalid_argument("UMBP_TRANSFER_MODE must be rdma, auto or fabric_strict");
+}
+
+// IO-engine endpoint and transport parameters.
 struct UMBPIoEngineConfig {
   std::string host;   // RDMA engine hostname (formerly UMBPDistributedConfig::io_engine_host)
   uint16_t port = 0;  // RDMA engine port; 0 = OS-assigned ephemeral port (formerly io_engine_port)
+
+  UMBPTransferMode mode = TransferModeFromEnvironment();
+  // The compiled src/io/kernels/fabric_copy.hip the fabric backend launches.
+  // Required by fabric_strict; without it `auto` stays on RDMA.
+  std::string fabric_kernel_path = [] {
+    const char* value = std::getenv("UMBP_FABRIC_KERNEL_PATH");
+    return value ? std::string(value) : std::string{};
+  }();
+  // Registered host memory (DRAM tier buffers, scratch arenas, registered
+  // caller buffers) may stand as the local end of a fabric copy through the
+  // address a local GPU sees it at. Host memory is never exported, so the
+  // other end is still exportable HBM. UMBP_FABRIC_HOST_ENDPOINTS=0 turns it off.
+  bool fabric_host_endpoints = [] {
+    const char* value = std::getenv("UMBP_FABRIC_HOST_ENDPOINTS");
+    return value == nullptr || std::string(value) != "0";
+  }();
+  // The GPU whose copy kernel serves host endpoints (UMBP_FABRIC_HOST_DEVICE).
+  int fabric_host_device = [] {
+    const char* value = std::getenv("UMBP_FABRIC_HOST_DEVICE");
+    return value && *value ? std::atoi(value) : 0;
+  }();
+  // More than one GPU to serve host endpoints (UMBP_FABRIC_HOST_DEVICES, a
+  // comma-separated list of ordinals such as 0,1,2,3). A copy then runs on the
+  // listed GPU the other end's device ordinal maps to, so the copies for the
+  // GPUs of another tray are spread over this tray's instead of all landing
+  // on one. Empty (the default): fabric_host_device alone.
+  std::vector<int> fabric_host_devices = [] {
+    std::vector<int> devices;
+    const char* value = std::getenv("UMBP_FABRIC_HOST_DEVICES");
+    if (value == nullptr) return devices;
+    for (const char* at = value; *at != '\0';) {
+      char* end = nullptr;
+      const long device = std::strtol(at, &end, 10);
+      if (end == at) break;
+      if (device >= 0) devices.push_back(static_cast<int>(device));
+      at = *end == ',' ? end + 1 : end;
+      if (*end != ',' && *end != '\0') break;
+    }
+    return devices;
+  }();
 };
 
 // Admission policy for re-caching remotely-fetched blocks locally.
@@ -277,11 +356,7 @@ enum class CacheRemoteAdmission : int {
   ALWAYS = 2,  // always attempt re-cache (skip size gate)
 };
 
-// Pure admission predicate for the remote-fetch re-cache gate: decides whether a
-// block of `size` bytes is eligible for local re-caching under the given policy,
-// independent of runtime state (DRAM-capacity enforcement is left to the
-// allocator). Extracted so the gate is unit-testable without a live PoolClient;
-// used by PoolClient::MaybeReCacheAfterRemote.
+// The allocator checks available capacity separately.
 inline bool ShouldAdmitReCache(bool cache_remote_fetches, CacheRemoteAdmission policy,
                                size_t admission_max_block_bytes, size_t size) {
   if (!cache_remote_fetches) return false;
@@ -291,6 +366,69 @@ inline bool ShouldAdmitReCache(bool cache_remote_fetches, CacheRemoteAdmission p
     if (admission_max_block_bytes > 0 && size > admission_max_block_bytes) return false;
   }
   return true;  // ALWAYS, or SIZE within cap
+}
+
+// What a remote RANGED read may spend on leaving a local copy behind, so the
+// next read of the key is served by this node instead of the peer.  A copy
+// always costs local capacity; the modes differ in what else they pay.
+//
+//   kNone             keep nothing, at the cost of pulling the key again on
+//                     every read: concurrent whole reads of one key each pull
+//                     it, so a TP-replicated key is pulled up to tp_size times.
+//   kWholeOnly        keep a copy only when the read itself brought the whole
+//                     object, i.e. its ranges tile the object in order from
+//                     byte 0.  The bytes are already here, so nothing more
+//                     crosses the wire; the copy still takes capacity.
+//   kWholeAndPartial  also pull the whole object in the background after a read
+//                     that took only part of it -- up to one more copy of it on
+//                     the wire -- gated by cache_remote_admission /
+//                     admission_max_block_bytes.
+//
+// Which reads are whole is a property of the caller: vLLM's connector reads a
+// block's every layer at once, sglang's layer-wise reader one layer group at a
+// time.  So for vLLM whole_only and whole_and_partial coincide, and for sglang
+// whole_only and none do.
+enum class CacheRemoteRangeFetches : int {
+  kNone = 0,
+  kWholeOnly = 1,
+  kWholeAndPartial = 2,
+};
+
+inline const char* CacheRemoteRangeFetchesName(CacheRemoteRangeFetches mode) {
+  switch (mode) {
+    case CacheRemoteRangeFetches::kNone:
+      return "none";
+    case CacheRemoteRangeFetches::kWholeOnly:
+      return "whole_only";
+    case CacheRemoteRangeFetches::kWholeAndPartial:
+      return "whole_and_partial";
+  }
+  return "unknown";
+}
+
+// Accepts the names CacheRemoteRangeFetchesName returns, in any case.
+inline bool ParseCacheRemoteRangeFetches(std::string value, CacheRemoteRangeFetches* out) {
+  for (char& ch : value) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  for (CacheRemoteRangeFetches mode :
+       {CacheRemoteRangeFetches::kNone, CacheRemoteRangeFetches::kWholeOnly,
+        CacheRemoteRangeFetches::kWholeAndPartial}) {
+    if (value == CacheRemoteRangeFetchesName(mode)) {
+      *out = mode;
+      return true;
+    }
+  }
+  return false;
+}
+
+// The mode a node runs with: `cache_remote_range_fetches`, lowered to kWholeOnly by the
+// deprecated `ranged_locality_prefetch = false` that predates it.
+inline CacheRemoteRangeFetches EffectiveCacheRemoteRangeFetches(
+    CacheRemoteRangeFetches cache_remote_range_fetches, bool ranged_locality_prefetch) {
+  if (!ranged_locality_prefetch &&
+      cache_remote_range_fetches == CacheRemoteRangeFetches::kWholeAndPartial) {
+    return CacheRemoteRangeFetches::kWholeOnly;
+  }
+  return cache_remote_range_fetches;
 }
 
 // User-facing HBM-tier knobs for distributed mode. Unlike dram/ssd, HBM has
@@ -305,19 +443,7 @@ struct UMBPHbmConfig {
   uint64_t capacity_bytes = 0;  // single-buffer pool size
 };
 
-// The one storage medium a legacy distributed node serves.
-//
-// UMBP's routing plane does not tier: every advertised medium is an equally
-// valid put target (see medium_backend.h and Phase 4 of the backend-agnostic
-// refactor), so a node registering two backends MIRRORS across them rather
-// than promoting/demoting between them — which is not what "DRAM + SSD" reads
-// like, and costs capacity for nothing. Without backend_policy_path, a node
-// picks exactly one medium and the cluster gets its heterogeneity from having
-// different nodes pick differently. A JSON backend policy explicitly opts
-// into peer-local heterogeneous tiering.
-//
-// The medium each key lands on is therefore a property of the node master
-// routed it to, not of a per-node tier order.
+// The legacy selector serves one medium unless a backend policy configures peer-local tiering.
 enum class UMBPMedium {
   DRAM,  // host memory (default; the pre-selector behaviour)
   HBM,   // device memory on UMBPHbmConfig::device
@@ -343,10 +469,8 @@ struct UMBPDistributedConfig {
   // ranged put run concurrently instead of serializing on one lock. Each must
   // hold at least one whole object.
   //
-  // Zero keeps ranged remote I/O disabled without allocating or registering
-  // additional host memory; callers that need it must opt in explicitly. An
-  // existing distributed deployment that never issues ranged I/O therefore
-  // stops paying for an arena it does not use.
+  // Zero skips arena allocation while still allowing directly transferable registered ranges on
+  // strict fabric.
   size_t ranged_scratch_size = 0;
 
   // Back both ranged scratch arenas with hugetlbfs pages.  Each arena is one
@@ -381,33 +505,32 @@ struct UMBPDistributedConfig {
   // one. See PoolClientConfig::auto_peer_service_port.
   bool auto_peer_service_port = false;
 
-  bool cache_remote_fetches = true;  // cache remotely-fetched blocks locally
+  // Re-cache what a remote NON-ranged BatchGet fetched, by copying it out of the
+  // caller's destination buffer.  Ranged reads never use this path; their
+  // local copies are cache_remote_range_fetches's.
+  bool cache_remote_fetches = true;
 
-  // After a remote RANGED read, pull the whole object into this node's medium
-  // in the background so the next read of the key is a local hit.
-  //
-  // Separate from cache_remote_fetches on purpose.  That flag gates a re-cache
-  // that copies out of the caller's destination buffer, which a GPU-destination
-  // deployment cannot use and therefore has to turn off; this one never touches
-  // the caller's buffer — it reads the peer straight into a freshly allocated
-  // local slot — so the same deployment can keep locality.
-  //
-  // The traffic is duplicate: the layer-wise reader will pull the same object a
-  // slice at a time regardless, so this costs up to one extra copy of the
-  // object on the wire, in exchange for the object being local for the NEXT
-  // request. Best-effort throughout — bounded queue, drop on full, admission
-  // gated by cache_remote_admission / admission_max_block_bytes.
+  // Local copies of remote ranged reads; see CacheRemoteRangeFetches.  The default keeps
+  // every copy the ranged path has always kept.
+  CacheRemoteRangeFetches cache_remote_range_fetches = CacheRemoteRangeFetches::kWholeAndPartial;
+
+  // Deprecated: false lowers cache_remote_range_fetches from whole_and_partial to whole_only, which
+  // is all it ever switched off (the background pull after a partial read).  Kept so a config
+  // written before cache_remote_range_fetches keeps its meaning.
   bool ranged_locality_prefetch = true;
 
+  // One remote pull per key per node at a time.  Concurrent whole-object ranged
+  // reads of the same remote key (every TP rank of an engine reading one
+  // TP-replicated object through a node-shared server) otherwise each pull it
+  // over RDMA and each commit it, and all but the first commit are thrown away.
+  // With this on, the first read pulls and commits; the others wait for that
+  // commit (up to remote_single_flight_wait_ms) and read the local copy, or
+  // pull it themselves if it did not land.  Under cache_remote_range_fetches = none nothing
+  // is committed, so there is nothing to wait for and every read pulls.
+  bool remote_single_flight = true;
+  uint32_t remote_single_flight_wait_ms = 30000;
+
   // Ask this node's own media before asking the master.
-  //
-  // A read is a two-part question: "who holds this key" (master) and "give me
-  // the bytes" (whoever holds it).  When this node holds the key itself, the
-  // first part is answered by its own backends, and the routing RPC only
-  // confirms what a local resolve already knew.  A single-node deployment —
-  // one peer, master on localhost — never gets a different answer, so every
-  // routing round trip on that path is pure latency.
-  //
   // With this on, BatchGet and BatchExists resolve locally first and contact
   // the master ONLY for the keys this node missed; a fully-local batch issues
   // no RPC at all.  A local hit is conclusive (the backends own the bytes), so
@@ -429,7 +552,7 @@ struct UMBPDistributedConfig {
   // being waited for.
   bool local_first = true;
 
-  // Admission gate for re-caching. Only consulted when cache_remote_fetches is true.
+  // Applies to enabled whole-object re-caching and background pulls after partial reads.
   CacheRemoteAdmission cache_remote_admission = CacheRemoteAdmission::SIZE;
 
   // Maximum block size (bytes) eligible for local re-cache under SIZE policy.
@@ -441,12 +564,11 @@ struct UMBPDistributedConfig {
   // prefetch off.
   size_t prefetch_budget_bytes = 16ULL << 30;
 
-  // Page size used by Master's PageBitmapAllocator for this node's medium.
-  // Reported via RegisterClient.  Forwarded to PoolClientConfig::dram_page_size
-  // by DistributedClient unmodified.  (Named for DRAM because the wire field
-  // is; it applies to whichever medium this node serves.)
-  // 0 = delegate to Master's ClientRegistryConfig::default_dram_page_size
-  // (2 MiB by default).  Set to an explicit byte count to override.
+  // Page size of this node's paged medium.  Forwarded to
+  // PoolClientConfig::dram_page_size by DistributedClient unmodified.  (Named
+  // for DRAM because the wire field is; it applies to whichever medium this
+  // node serves.)  0 = PoolClient's default, 2 MiB.  Set to an explicit byte
+  // count to override.
   uint64_t dram_page_size = 0;
 
   // Which medium the legacy distributed data plane serves. Ignored when
@@ -489,6 +611,9 @@ struct UMBPStandaloneProcessConfig {
   std::string address;             // e.g. unix:///run/umbp/standalone/node0.grpc.sock
   bool auto_start = false;         // opt-in fork+exec convenience path
   int startup_timeout_ms = 30000;  // readiness wait bound for auto_start
+  // Deadline on Exists/BatchExists/BatchExistsConsecutive. A lookup that gets
+  // no answer within it reports a miss. 0 waits for ever.
+  int lookup_timeout_ms = 0;
 
   // Optional distributed identity for external-KV reports routed through a
   // distributed-backed standalone server. Empty means external-KV identity is
@@ -531,28 +656,22 @@ struct UMBPConfig {
 
   UMBPDramConfig dram;
   UMBPSsdConfig ssd;
-  UMBPEvictionConfig eviction;
-  UMBPCopyPipelineConfig copy_pipeline;
   // Unset disables Indexer reporting; configure once per storage owner.
   std::optional<KvIndexerConfig> kv_indexer;
 
-  // Compatibility only.  These selected the shared-SSD leader/follower
-  // behaviour of the local storage manager, which is gone: a shared pool is a
-  // deployment now (a master, or a standalone server), not a role a private
-  // client plays over a shared directory.  Nothing reads them any more; they
-  // stay so existing Python and C++ callers still compile and so
-  // FromEnvironment keeps accepting UMBP_ROLE.
-  //
-  // The one place the distinction survives is where it always belonged: an
-  // SSDTier opened with SSDAccessMode::ReadOnlyShared reads a segment log
-  // another process writes.
+  // Accepted and ignored.  `role` selected the shared-SSD leader/follower
+  // behaviour of the local storage manager, and `eviction` / `copy_pipeline`
+  // tuned its eviction and its asynchronous DRAM->SSD copy; that manager is
+  // gone and nothing acts on the three any more (Validate still range-checks
+  // copy_pipeline).  They stay only because the SGLang connector still
+  // assigns them from Python, and nothing fills them from the environment.
+  // Delete them, with their types and bindings, once it stops.
+  UMBPEvictionConfig eviction;
+  UMBPCopyPipelineConfig copy_pipeline;
   UMBPRole role = UMBPRole::Standalone;
-  bool follower_mode = false;
-  bool force_ssd_copy_on_write = false;
 
-  // Optional distributed mode. When set, DistributedClient wraps PoolClient
-  // that connects to the Master and sends periodic heartbeats.
-  // nullopt (default) = local-only mode with no network dependencies.
+  // A distributed configuration selects the in-process client and only a configured master enables
+  // heartbeats.
   std::optional<UMBPDistributedConfig> distributed;
 
   // Optional same-host standalone-process mode.  Mutually exclusive with
@@ -695,6 +814,10 @@ struct UMBPConfig {
         if (error_message) *error_message = "standalone_process.startup_timeout_ms must be > 0";
         return false;
       }
+      if (sp.lookup_timeout_ms < 0) {
+        if (error_message) *error_message = "standalone_process.lookup_timeout_ms must be >= 0";
+        return false;
+      }
     }
     return true;
   }
@@ -731,6 +854,19 @@ struct UMBPConfig {
     cfg.ssd.storage_dir = getenv_str("UMBP_SSD_DIR", cfg.ssd.storage_dir);
     cfg.ssd.capacity_bytes = getenv_size("UMBP_SSD_CAPACITY", cfg.ssd.capacity_bytes);
     cfg.ssd.segment_size_bytes = getenv_size("UMBP_SSD_SEGMENT_SIZE", cfg.ssd.segment_size_bytes);
+    {
+      // Empty keeps the configured layout.  Any other value is an error, so a
+      // typo cannot run the wrong layout.
+      const std::string layout = getenv_str("UMBP_SSD_LAYOUT", "");
+      if (layout == "segmented_log" || layout == "SEGMENTED_LOG") {
+        cfg.ssd.layout_mode = UMBPSsdLayoutMode::SegmentedLog;
+      } else if (layout == "offset_allocator" || layout == "OFFSET_ALLOCATOR") {
+        cfg.ssd.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
+      } else if (!layout.empty()) {
+        throw std::invalid_argument("UMBP_SSD_LAYOUT=" + layout +
+                                    ": use 'segmented_log' or 'offset_allocator'");
+      }
+    }
     cfg.ssd.shard_io_threads = getenv_int("UMBP_SSD_SHARD_IO_THREADS", cfg.ssd.shard_io_threads);
     cfg.ssd.tier_io_threads = getenv_int("UMBP_SSD_TIER_IO_THREADS", cfg.ssd.tier_io_threads);
     cfg.ssd.io.read_rings = getenv_size("UMBP_SSD_READ_RINGS", cfg.ssd.io.read_rings);
@@ -756,11 +892,11 @@ struct UMBPConfig {
       // Any other value leaves the configured mode untouched; Validate() does
       // not police this field, so silently keeping the default beats guessing.
     }
-    cfg.eviction.policy = getenv_str("UMBP_EVICTION_POLICY", cfg.eviction.policy);
     cfg.dram.high_watermark = getenv_double("UMBP_DRAM_HIGH_WM", cfg.dram.high_watermark);
     cfg.dram.low_watermark = getenv_double("UMBP_DRAM_LOW_WM", cfg.dram.low_watermark);
-    cfg.ssd.high_watermark = getenv_double("UMBP_SSD_HIGH_WM", cfg.ssd.high_watermark);
-    cfg.ssd.low_watermark = getenv_double("UMBP_SSD_LOW_WM", cfg.ssd.low_watermark);
+    // Unset, the band follows ssd.layout_mode (UMBPSsdConfig::EffectiveWatermarks).
+    if (const char* v = std::getenv("UMBP_SSD_HIGH_WM")) cfg.ssd.high_watermark = std::atof(v);
+    if (const char* v = std::getenv("UMBP_SSD_LOW_WM")) cfg.ssd.low_watermark = std::atof(v);
     cfg.dram.use_hugepages =
         getenv_int("UMBP_DRAM_USE_HUGEPAGES", cfg.dram.use_hugepages ? 1 : 0) != 0;
     cfg.dram.hugepage_size = getenv_size("UMBP_DRAM_HUGEPAGE_SIZE", cfg.dram.hugepage_size);
@@ -818,26 +954,6 @@ struct UMBPConfig {
         getenv_int("UMBP_SPDK_PROXY_ALLOW_BORROW", cfg.ssd.spdk_proxy_allow_borrow ? 1 : 0) != 0;
     cfg.ssd.spdk_proxy_reserved_shared_bytes = getenv_size(
         "UMBP_SPDK_PROXY_RESERVED_SHARED_BYTES", cfg.ssd.spdk_proxy_reserved_shared_bytes);
-
-    std::string role_str = getenv_str("UMBP_ROLE", "");
-    if (role_str == "leader")
-      cfg.role = UMBPRole::SharedSSDLeader;
-    else if (role_str == "follower")
-      cfg.role = UMBPRole::SharedSSDFollower;
-    else if (role_str == "standalone")
-      cfg.role = UMBPRole::Standalone;
-    else if (role_str.empty() && cfg.role == UMBPRole::Standalone) {
-      const char* local_rank = nullptr;
-      for (const char* name :
-           {"LOCAL_RANK", "OMPI_COMM_WORLD_LOCAL_RANK", "SLURM_LOCALID", "MPI_LOCALRANKID"}) {
-        local_rank = std::getenv(name);
-        if (local_rank) break;
-      }
-      if (local_rank) {
-        cfg.role =
-            (std::atoi(local_rank) == 0) ? UMBPRole::SharedSSDLeader : UMBPRole::SharedSSDFollower;
-      }
-    }
   }
 };
 

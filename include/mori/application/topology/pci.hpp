@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -149,14 +150,16 @@ class TopoPathPci {
 
 class TopoSystemPci {
  public:
-  TopoSystemPci();
+  // `sysfsPciDevices` is the directory that lists the PCI functions; a test
+  // points it at a tree it built.
+  explicit TopoSystemPci(const std::string& sysfsPciDevices = "/sys/bus/pci/devices");
   ~TopoSystemPci();
 
   TopoPathPci* Path(PciBusId, PciBusId);
   TopoNodePci* Node(PciBusId);
 
  private:
-  void Load();
+  void Load(const std::string& sysfsPciDevices);
   void Validate();
 
  private:
@@ -166,6 +169,8 @@ class TopoSystemPci {
   using PathKey = std::pair<uint64_t, uint64_t>;
   using PathCache = std::unordered_map<PathKey, std::unique_ptr<TopoPathPci>>;
 
+  // Path() fills the cache from concurrent session builds.
+  std::mutex pathMu;
   PathCache pathCache;
 };
 

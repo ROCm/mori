@@ -19,9 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
 #include <pthread.h>
 #include <unistd.h>
 
@@ -33,6 +30,7 @@
 #include <cstring>
 #include <ctime>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -41,8 +39,11 @@
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
+#include "src/io/fabric/copy_plan.hpp"
+#include "src/io/fabric/hsa_agents.hpp"
 #include "umbp/common/env_time.h"
 #include "umbp/common/fd_limit.h"
+#include "umbp/common/hsa_batch_copy.h"
 #include "umbp/distributed/transfer/hbm_copy_engine.h"
 #include "umbp/standalone/ipc.h"
 #include "umbp/standalone/standalone_server.h"
@@ -113,8 +114,7 @@ bool ParseBoolEnv(const char* name, bool* out, std::string* error) {
   return false;
 }
 
-// Identity for a masterless server: unique enough to tell two of them apart in
-// a log, and never published anywhere.
+// Default identity for masterless logs and metrics.
 std::string DefaultNodeId() {
   char host[256] = {0};
   if (gethostname(host, sizeof(host) - 1) != 0) host[0] = '\0';
@@ -131,9 +131,7 @@ bool AnyEnv(const std::vector<const char*>& names) {
 
 bool ApplyDistributedBackendConfigFromEnv(mori::umbp::UMBPConfig* config,
                                           bool* distributed_requested, std::string* error) {
-  // Any one of these asks for an explicitly configured backend.  Selecting the
-  // medium counts: a pure-SSD server is configured by naming SSD and nothing
-  // else, which is the whole command for a node that serves storage locally.
+  // Any listed selector requests explicit backend configuration.
   static const std::vector<const char*> kDistributedSelectorEnv = {
       "UMBP_MASTER_ADDRESS",
       "UMBP_NODE_ADDRESS",
@@ -146,9 +144,6 @@ bool ApplyDistributedBackendConfigFromEnv(mori::umbp::UMBPConfig* config,
 
   *distributed_requested = AnyEnv(kDistributedSelectorEnv);
   if (!*distributed_requested) {
-    // Nothing configured: the factory fills in an embedded DRAM deployment.
-    // Refuse the one case where that would silently do the wrong thing --
-    // someone who explicitly asked for SSD and would otherwise get DRAM.
     const char* ssd_enabled = std::getenv("UMBP_SSD_ENABLED");
     if (ssd_enabled != nullptr && ssd_enabled[0] != '\0' && ssd_enabled[0] != '0') {
       *error =
@@ -167,12 +162,8 @@ bool ApplyDistributedBackendConfigFromEnv(mori::umbp::UMBPConfig* config,
   auto node_id = EnvString("UMBP_NODE_ID");
   auto io_engine_host = EnvString("UMBP_IO_ENGINE_HOST");
 
-  // With a master this node is a cluster member: peers reach it at an address
-  // it must state, and identity is how master tells it apart, so all three are
-  // required.  Without one, none of them has a consumer -- there is no
-  // registration, no routing and therefore no peer that could dial in -- so
-  // they are optional and an omitted IO engine host means no RDMA engine is
-  // constructed at all.
+  // Cluster members must provide a peer address, node ID and I/O host. A masterless node can use
+  // local defaults.
   const bool has_master = master_address.has_value() && !master_address->empty();
   if (has_master) {
     std::vector<const char*> missing;
@@ -230,10 +221,7 @@ bool ApplyDistributedBackendConfigFromEnv(mori::umbp::UMBPConfig* config,
                     error)) {
     return false;
   }
-  // The one medium this node serves.  Selecting SSD here is the whole opt-in
-  // for a storage node — there is no separate "pure-SSD mode" flag.  Unknown
-  // values are rejected rather than silently defaulting to DRAM, since serving
-  // the wrong medium is not something a node should discover at runtime.
+  // This selector chooses the default medium when no backend policy is supplied.
   if (const char* medium_env = std::getenv("UMBP_DISTRIBUTED_MEDIUM")) {
     const std::string m(medium_env);
     if (m == "DRAM" || m == "dram") {
@@ -253,9 +241,60 @@ bool ApplyDistributedBackendConfigFromEnv(mori::umbp::UMBPConfig* config,
                     error)) {
     return false;
   }
+  const auto range_fetches = EnvString("UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES");
+  if (range_fetches.has_value() &&
+      !mori::umbp::ParseCacheRemoteRangeFetches(*range_fetches, &dist.cache_remote_range_fetches)) {
+    *error =
+        "UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES must be one of: none, whole_only, "
+        "whole_and_partial";
+    return false;
+  }
+  // Recipes written for builds that had a separate switch for whole-object
+  // copies set this to 0 to keep no copy at all; it still means exactly that.
+  bool whole_object_copies = true;
+  if (!ParseBoolEnv("UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE", &whole_object_copies, error)) {
+    return false;
+  }
+  const bool legacy_set = EnvString("UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE").has_value() ||
+                          EnvString("UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH").has_value();
+  if (range_fetches.has_value()) {
+    // The new name decides alone, so a recipe can keep the deprecated ones
+    // for older builds, which do not read it.
+    dist.ranged_locality_prefetch = true;
+    if (legacy_set) {
+      MORI_UMBP_WARN(
+          "[StandaloneServer] UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES={} is set, so the "
+          "deprecated "
+          "UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH and "
+          "UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE are ignored",
+          *range_fetches);
+    }
+  } else {
+    if (EnvString("UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE").has_value()) {
+      MORI_UMBP_WARN(
+          "[StandaloneServer] UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE is deprecated; set "
+          "UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES=none (or whole_only/whole_and_partial) "
+          "instead");
+    }
+    if (!whole_object_copies)
+      dist.cache_remote_range_fetches = mori::umbp::CacheRemoteRangeFetches::kNone;
+  }
   if (!ParseBoolEnv("UMBP_DISTRIBUTED_LOCAL_FIRST", &dist.local_first, error)) {
     return false;
   }
+  if (!ParseBoolEnv("UMBP_DISTRIBUTED_REMOTE_SINGLE_FLIGHT", &dist.remote_single_flight, error)) {
+    return false;
+  }
+  size_t single_flight_wait_ms = dist.remote_single_flight_wait_ms;
+  if (!ParseSizeEnv("UMBP_DISTRIBUTED_REMOTE_SINGLE_FLIGHT_WAIT_MS", &single_flight_wait_ms,
+                    error)) {
+    return false;
+  }
+  if (single_flight_wait_ms > std::numeric_limits<uint32_t>::max()) {
+    *error = "UMBP_DISTRIBUTED_REMOTE_SINGLE_FLIGHT_WAIT_MS is out of range";
+    return false;
+  }
+  dist.remote_single_flight_wait_ms = static_cast<uint32_t>(single_flight_wait_ms);
   if (!ParseSizeEnv("UMBP_DISTRIBUTED_PREFETCH_BUDGET_BYTES", &dist.prefetch_budget_bytes, error))
     return false;
   size_t dram_page_size = static_cast<size_t>(dist.dram_page_size);
@@ -277,6 +316,28 @@ bool ApplyDistributedBackendConfigFromEnv(mori::umbp::UMBPConfig* config,
 }  // namespace
 
 int main(int argc, char** argv) {
+  // The SDMA batch copy (UMBP_HBM_COPY_HSA) needs the ROCr mode for this GPU (back-to-back
+  // on gfx9, fan-out over the engines on gfx1250), which ROCr reads once when it
+  // initialises: this has to run before the process makes its first HIP call.  The engine
+  // decides by the same test, so ROCr is not left in that mode when the batch copy is off.
+  // The fabric copies on the SDMA engines (MORI_IO_FABRIC_COPY_SDMA,
+  // UMBP_L1_FABRIC_COPY_SDMA) run in the process's mode as well: on gfx1250 they reach
+  // about 40 % of the copy kernel's rate outside the fan-out mode.
+  const char* gather = std::getenv("UMBP_L1_GATHER_COPY");
+  const bool direct_l1 = gather != nullptr && std::strcmp(gather, "0") == 0;
+  if (mori::umbp::L1HsaBatchCopyRequested() && !direct_l1) {
+    MORI_UMBP_WARN(
+        "[StandaloneServer] UMBP_L1_HSA_BATCH requires UMBP_L1_GATHER_COPY=0; "
+        "L1 fetches currently use the gather engine");
+  }
+  if (mori::io::fabric::RocrHasBatchCopy() &&
+      (mori::umbp::HsaBatchCopyRequested() ||
+       (mori::umbp::L1HsaBatchCopyRequested() && direct_l1) ||
+       mori::io::fabric::EnvAsks("MORI_IO_FABRIC_COPY_SDMA") ||
+       mori::io::fabric::EnvAsks("UMBP_L1_FABRIC_COPY_SDMA"))) {
+    ::setenv("HSA_SDMA_LINEAR_B2B", mori::umbp::HsaSdmaLinearB2bValue(), /*overwrite=*/0);
+  }
+
   // Backend and GPU initialization create threads. They must inherit the mask
   // so SIGTERM reaches the waiter and shutdown can withdraw Indexer residency.
   sigset_t signal_set;
@@ -291,9 +352,6 @@ int main(int argc, char** argv) {
 
   mori::umbp::RaiseOpenFileLimit();
   mori::umbp::UMBPConfig config = mori::umbp::UMBPConfig::FromEnvironment();
-  config.role = mori::umbp::UMBPRole::Standalone;
-  config.follower_mode = false;
-  config.force_ssd_copy_on_write = false;
   config.standalone_process.reset();
 
   bool distributed_requested = false;

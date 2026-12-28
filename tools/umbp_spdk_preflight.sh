@@ -518,9 +518,6 @@ echo " Runtime readiness: $(readiness_word "$RUNTIME_FAIL" "$RUNTIME_WARN")"
 if [[ $FAIL -eq 0 ]]; then
     echo ""
     echo " SPDK backend is ready."
-    if [[ -n "$TARGET_PCI" ]]; then
-        echo " Run: UMBP_SPDK_NVME_PCI=${TARGET_PCI} ./bench_umbp_micro --ssd-backend spdk"
-    fi
     exit 0
 else
     echo ""

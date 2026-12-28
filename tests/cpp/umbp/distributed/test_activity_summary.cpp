@@ -20,13 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// What the periodic INFO summary says, tested without a pool.
-//
-// The summary replaced per-key DEBUG lines, so the thing worth pinning down is
-// not that it prints, but that a reader can tell the same things from it that
-// the DEBUG lines told them: that work happened, how much, and -- the part a
-// counter makes easy and a log line never did -- that a window in which nothing
-// happened is itself reported.
+// An idle window must still appear in the activity summary so a stalled node stays visible.
 
 #include <gtest/gtest.h>
 
@@ -185,6 +179,30 @@ TEST(ActivitySummary, QuietReCachePathPrintsNoReCacheLine) {
   summary.Render(WithDram(0, 0, 0, 0, 0, 0), 60.0);
   const std::string all = Joined(summary.Render(WithDram(1024, 1, 0, 0, 0, 0), 60.0));
   EXPECT_EQ(all.find("recache"), std::string::npos) << all;
+}
+
+TEST(ActivitySummary, RangedReadLineTellsWholeFromPartial) {
+  ActivitySummary summary;
+  ActivitySnapshot snap = WithDram(0, 0, 0, 0, 0, 0);
+  snap.ranged.local_whole = 7;
+  snap.ranged.remote_whole = 3;
+  snap.ranged.remote_whole_bytes = 3ULL * 1024 * 1024;
+  snap.ranged.remote_partial = 2;
+  snap.ranged.remote_partial_bytes = 2048;
+  snap.ranged.copied_from_slot = 3;
+  snap.ranged.prefetch_queued = 1;
+  snap.ranged.prefetch_pulled = 1;
+  snap.ranged.prefetch_pulled_bytes = 1024 * 1024;
+  const std::string all = Joined(summary.Render(snap, 60.0));
+  EXPECT_NE(all.find("ranged reads: local 7 whole / 0 partial; remote 3 whole (3.00 MiB) / "
+                     "2 partial (2.00 KiB); local copies 3 from slot, 0 from arena; "
+                     "prefetch queued 1, pulled 1 (1.00 MiB)"),
+            std::string::npos)
+      << all;
+
+  // The next window reports only what changed, and nothing changed.
+  const std::string quiet = Joined(summary.Render(snap, 60.0));
+  EXPECT_EQ(quiet.find("ranged reads"), std::string::npos) << quiet;
 }
 
 TEST(ActivitySummary, BreaksDownByTierOnlyWhenThereIsMoreThanOne) {

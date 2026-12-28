@@ -66,7 +66,7 @@ using ep_index_t = int32_t;
 
 enum class EpQuantType {
   None = 0,
-  Fp8DirectCast = 1,
+  // Value 1 is unused; keep the remaining values stable across the JIT boundary.
   Fp8BlockwiseQuant = 2,
   Fp4BlockwiseQuant = 3,
 };
@@ -125,19 +125,19 @@ struct EpInterNodeRegion {
 // Geometry is deliberately NOT here. blockNum and warpNumPerBlock come from
 // gridDim/blockDim, and rdmaBlockNum is a per-launch field of the args below --
 // not for tidiness, but because dispatch and combine are tuned to DIFFERENT
-// values for the same op (internode_tuning_configs: at 8 tokens dispatch runs
-// rdma=32/warp=8 while combine runs rdma=21/warp=6, and the table comment
-// records that the coupling is deliberate). Folding geometry into the config,
-// and thus later into the NTTP, would give the two phases disagreeing configs
-// over one shared arena.
+// values for the same op (the MI308X InterNodeV2 table, 256/8 hidden 7168 bf16:
+// at 8 tokens dispatch runs rdma=24/warp=4 while combine runs rdma=10/warp=8).
+// Folding geometry into the config, and thus later into the NTTP, would give the
+// two phases disagreeing configs over one shared arena.
 // ---------------------------------------------------------------------------
 struct EpInterNodeDeviceCfg {
-  // No `rank`. Every field here is a compiled-in shape constant, so the whole
-  // struct is constexpr and each read folds to a literal. Carrying the rank
-  // would make it a runtime object the compiler has to keep live in scalar
-  // registers across every inlined helper -- measured as dispatch_ll's SGPR
-  // spill count going 1 -> 15 against the pre-refactor kernel. The rank is
-  // `myPe` in DEF_COMMON_VARS, straight off args.
+  // No `rank`. Every field here is a compiled-in constant (the shape plus the
+  // active QP count numQpPerPe), so the whole struct is constexpr and each read
+  // folds to a literal. Carrying the rank would make it a runtime object the
+  // compiler has to keep live in scalar registers across every inlined
+  // helper -- measured as dispatch_ll's SGPR spill count going 1 -> 15 against
+  // the pre-refactor kernel. The rank is `myPe` in DEF_COMMON_VARS, straight
+  // off args.
   int worldSize{8};
   int hiddenDim{4096};
   int scaleDim{0};
@@ -172,23 +172,28 @@ struct EpInterNodeDeviceCfg {
   // Byte accounting for one transported token. size_t on purpose: these are
   // multiplied by token counts and the int forms overflow at shapes this kernel
   // is expected to run.
-  __host__ __device__ size_t HiddenDimSz() const { return static_cast<size_t>(hiddenDim); }
-  __host__ __device__ size_t HiddenBytes(size_t tokenTypeSize) const {
+  __host__ __device__ constexpr size_t HiddenDimSz() const {
+    return static_cast<size_t>(hiddenDim);
+  }
+  __host__ __device__ constexpr size_t HiddenBytes(size_t tokenTypeSize) const {
     return tokenTypeSize * static_cast<size_t>(hiddenDim);
   }
-  __host__ __device__ size_t IndexBytes() const {
+  __host__ __device__ constexpr size_t IndexBytes() const {
     return static_cast<size_t>(numExpertPerToken) * sizeof(ep_index_t);
   }
-  __host__ __device__ size_t WeightBytes() const {
+  __host__ __device__ constexpr size_t WeightBytes() const {
     return static_cast<size_t>(numExpertPerToken) * sizeof(float);
   }
-  __host__ __device__ size_t SrcTokenIdBytes() const { return sizeof(ep_index_t); }
-  __host__ __device__ size_t ScaleBytes() const {
+  __host__ __device__ constexpr size_t SrcTokenIdBytes() const { return sizeof(ep_index_t); }
+  __host__ __device__ constexpr size_t ScaleBytes() const {
     return static_cast<size_t>(scaleDim) * static_cast<size_t>(scaleTypeSize);
   }
-  __host__ __device__ size_t XferBytesPerToken(size_t tokenTypeSize) const {
-    return HiddenBytes(tokenTypeSize) + IndexBytes() + WeightBytes() + SrcTokenIdBytes() +
-           ScaleBytes();
+  // Padded to 16 B so every slot, and every 16 B vector copy of one, stays aligned
+  // (internode_regions pads its xfer_bytes the same way).
+  __host__ __device__ constexpr size_t XferBytesPerToken(size_t tokenTypeSize) const {
+    return (HiddenBytes(tokenTypeSize) + IndexBytes() + WeightBytes() + SrcTokenIdBytes() +
+            ScaleBytes() + 15) /
+           16 * 16;
   }
 };
 
@@ -226,6 +231,18 @@ __device__ inline int SlotIdFromSendBufSlotOffset(const EpInterNodeDeviceCfg& co
 // reader tests for, so it must use the SAME stride as the encoder above.
 __device__ inline int NullSendBufSlotOffset(const EpInterNodeDeviceCfg& config) {
   return config.worldSize * config.MaxNumTokensToSendPerRank();
+}
+
+// An expert id outside [0, worldSize * numExpertPerRank) drops its slot.
+__device__ inline bool DroppedExpert(const EpInterNodeDeviceCfg& config, int expert) {
+  return static_cast<unsigned>(expert) >=
+         static_cast<unsigned>(config.worldSize) * static_cast<unsigned>(config.numExpertPerRank);
+}
+
+// The PE of a lane's expert, in [0, worldSize). A dropped lane gets a negative PE of
+// its own, so dedup never matches it and `pe < 0` rejects it.
+__device__ inline int LanePe(const EpInterNodeDeviceCfg& config, int expert, int laneId) {
+  return DroppedExpert(config, expert) ? (-1 - laneId) : (expert / config.numExpertPerRank);
 }
 
 // ---------------------------------------------------------------------------
@@ -280,7 +297,8 @@ __device__ inline int NullSendBufSlotOffset(const EpInterNodeDeviceCfg& config) 
   X(dispatchGridBarrier, "p")            \
   X(interNodeBlocksBarrier, "p")         \
   X(crossDeviceBarrierFlag, "p")         \
-  X(dispReceiverIdxMap, "p")
+  X(dispReceiverIdxMap, "p")             \
+  X(segStride, "u64")
 
 #define MORI_EP_INTERNODE_ARGS_SCHEMA_ENTRY(name, tag) #name ":" tag ","
 // Trailing comma: the binding skips empty items, so there is no last-element
@@ -310,12 +328,13 @@ struct EpInterNodeArgs {
   // Only read when config.scaleDim > 0; the arena does not carry the region
   // otherwise, so this stays 0 and nothing dereferences it.
   uint64_t offOutScales{0};
-  // AsyncLL only. One u64 per destination PE, holding `tokenNum + 1` for the
+  // AsyncLL: one u64 per destination PE, holding `tokenNum + 1` for the
   // transfer that is about to go out. It exists because ccoSdma moves window to
   // window and has no immediate form: v1 published the same number with
   // ShmemPutUint64ImmNbiThread, which carries its payload in the WQE, while an
-  // SDMA copy needs a real source address. Left 0 by the other kernel families,
-  // whose arenas do not carry the region.
+  // SDMA copy needs a real source address. v2_sdma: its sync words
+  // (v2sdma_words). Left 0 by the other kernel families, whose arenas do not
+  // carry the region.
   uint64_t offSendCount{0};
   // AsyncLL only: combine's send staging, separate from offStaging so that
   // writing it cannot race dispatch's in-flight transfer reading the other one.
@@ -333,8 +352,9 @@ struct EpInterNodeArgs {
   // the binding computes.
   int32_t replayMode{0};
   int32_t curRankNumToken{0};
-  // AsyncLL/SDMA: per-op offset added to the destination PE when picking its SDMA
-  // queue (asyncll::QueueForPe). Fills the alignment gap, so no field moves.
+  // AsyncLL and v2_sdma: per-op offset added to the destination PE when picking
+  // its SDMA queue (asyncll::QueueForPe, v2sdma::QueueForPe). Fills the alignment
+  // gap, so no field moves.
   int32_t sdmaQueueOffset{0};
 
   ep_index_t* tokenIndices{nullptr};
@@ -355,16 +375,24 @@ struct EpInterNodeArgs {
   ep_index_t* interNodeDispDestTokIdMap{nullptr};
   ep_index_t* interNodeDispSendMap{nullptr};
   ep_index_t* interNodeChunkFlagCombine{nullptr};
-  ep_index_t* destPeTokenCounter{nullptr};
+  ep_index_t* destPeTokenCounter{nullptr};  // AsyncLL; v2_sdma: per-peer sums of the coop count
   ep_index_t* blockFlagCounter{nullptr};
   ep_index_t* totalRecvTokenNum{nullptr};
   uint32_t* dispatchGridBarrier{nullptr};
-  uint32_t* interNodeBlocksBarrier{nullptr};
+  uint32_t* interNodeBlocksBarrier{nullptr};  // v2 / v2_ll: [0] arrivals, [1] combine release
   uint64_t* crossDeviceBarrierFlag{nullptr};
   // AsyncLL only: recv slot -> the send-buffer slot offset it arrived in, so
   // combine's send leg can put each result back where dispatch took it from.
   // v1 calls this dispReceiverIdxMap and keeps it in plain device memory too.
   ep_index_t* dispReceiverIdxMap{nullptr};
+
+  // AsyncLL segmented layout (EpDispatchCombineConfig.async_ll_recv_layout).
+  // 0 on an op without it. On an op with it, bit 63 is set on every call and the
+  // low 32 bits are the round's stride: 0 runs the compact layout, S > 0 lands
+  // source s's rows at [s * S, s * S + n_s). v2_sdma: the round hint
+  // (v2sdma::HintOf). Appended so no earlier field moves; 8 bytes so the
+  // struct still ends on an 8-byte boundary (see the tail-padding assert).
+  uint64_t segStride{0};
 
   // An offset as something addressable. Built per access; the three members are
   // all the accessors need, so this costs nothing at -O2.
@@ -391,7 +419,7 @@ constexpr bool EpInterNodeArgsOffsetsAscend() {
 
 }  // namespace detail
 
-static_assert(detail::kEpInterNodeArgsFieldCount == 41,
+static_assert(detail::kEpInterNodeArgsFieldCount == 42,
               "added an EpInterNodeArgs field -- add it to MORI_EP_INTERNODE_ARGS_FIELDS in "
               "the same position and bump this count");
 static_assert(detail::EpInterNodeArgsOffsetsAscend(),
@@ -404,16 +432,15 @@ static_assert(detail::EpInterNodeArgsOffsetsAscend(),
 // builds a ctypes struct from the schema and appends devComm as a BYTE RANGE,
 // whose alignment is 1 -- so ctypes places it immediately after the last field,
 // while C++ places it at sizeof(EpInterNodeArgs), after any tail padding. End
-// the struct with an int32 and the two disagree by 4 bytes: every launch then
+// the struct with a lone int32 and the two disagree by 4 bytes: every launch then
 // writes the communicator 4 bytes low and the kernel dereferences garbage QP
 // state. Nothing else catches it -- both layouts have the SAME sizeof, so the
 // binding's size check passes, and the ascending-offset assert above is about
 // the fields, not about what follows them.
-static_assert(offsetof(EpInterNodeArgs, dispReceiverIdxMap) +
-                      sizeof(EpInterNodeArgs::dispReceiverIdxMap) ==
+static_assert(offsetof(EpInterNodeArgs, segStride) + sizeof(EpInterNodeArgs::segStride) ==
                   sizeof(EpInterNodeArgs),
               "EpInterNodeArgs has tail padding -- the binding would place devComm before "
-              "C++ does. Keep an 8-byte member last (update the name here if it changes)");
+              "C++ does. End on an 8-byte boundary (update the name here if it changes)");
 
 // What crosses into a JIT module: the arguments plus the communicator. Passing
 // the comm by value is the point of the CCO port; mori-shmem needed a device

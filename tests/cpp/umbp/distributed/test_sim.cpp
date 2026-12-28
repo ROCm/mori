@@ -25,10 +25,13 @@
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -413,7 +416,7 @@ TEST_F(SimTest, SsdMissingModelRollsBackAndUnsupportedBackendsFailFast) {
   EXPECT_FALSE(backend->Contains("failed"));
   EXPECT_EQ(backend->Capacity().available_bytes, available);
   EXPECT_TRUE(backend->DrainPendingEvents().empty());
-  for (const char* kind : {"spdk", "spdk_proxy", "dummy_storage"}) {
+  for (const char* kind : {"spdk", "spdk_proxy"}) {
     config.ssd.ssd.ssd_backend = kind;
     EXPECT_THROW(MakeSimSsdBackend(config, engine), std::invalid_argument);
   }
@@ -731,6 +734,45 @@ TEST_F(SimTest, StandaloneRanksShareCapacityLruAndRegistrationLifetime) {
   EXPECT_FALSE(rank1->Get("a", ptr, 8 * kPage));
   EXPECT_TRUE(rank1->Clear());
   EXPECT_FALSE(rank1->Exists("c"));
+}
+
+TEST_F(SimTest, StandaloneLookupsReportMissesOnceTheLookupTimeoutPasses) {
+  const auto address = RankConfig().standalone_process->address;
+  auto server = std::make_unique<standalone::StandaloneServer>(Config(), address);
+  ASSERT_TRUE(server->Start());
+  auto rank = RankConfig();
+  rank.standalone_process->lookup_timeout_ms = 200;
+  auto client = CreateUMBPClient(rank);
+  const auto ptr = Buffer(kPage);
+  ASSERT_TRUE(client->RegisterMemory(ptr, kPage));
+  ASSERT_TRUE(client->Put("k", ptr, kPage));
+  EXPECT_TRUE(client->Exists("k"));
+  EXPECT_EQ(client->BatchExists({"k", "x"}), std::vector<bool>({true, false}));
+  EXPECT_EQ(client->BatchExistsConsecutive({"k", "x"}), 1u);
+
+  // In the server's place, a socket that takes connections and never answers.
+  server->Shutdown();
+  const auto path = standalone::UnixPathFromGrpcAddress(address);
+  unlink(path.c_str());
+  const int silent = socket(AF_UNIX, SOCK_STREAM, 0);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+  ASSERT_EQ(bind(silent, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+  ASSERT_EQ(listen(silent, 16), 0);
+  auto lookups = std::async(std::launch::async, [&] {
+    // The first RPC after Shutdown fails on the old connection without
+    // waiting; spend it so each lookup below meets the silent socket.
+    client->Exists("k");
+    return !client->Exists("k") && client->BatchExists({"k"}) == std::vector<bool>({false}) &&
+           client->BatchExistsConsecutive({"k"}) == 0;
+  });
+  // Closing the socket ends a lookup the deadline did not, so a regression
+  // fails here rather than hanging.
+  const bool in_time = lookups.wait_for(2s) == std::future_status::ready;
+  close(silent);
+  EXPECT_TRUE(in_time);
+  EXPECT_TRUE(lookups.get());
 }
 
 TEST_F(SimTest, StandaloneRejectsMismatchedModes) {
@@ -1137,7 +1179,8 @@ class SimClusterTest : public SimTest {
     config.sim.trace_path = dir_ + "/" + id + ".jsonl";
     return config;
   }
-  std::unique_ptr<PoolClient> Pool(const std::string& id, bool recache) {
+  std::unique_ptr<PoolClient> Pool(const std::string& id, bool recache,
+                                   std::shared_ptr<PoolPlatform> platform = nullptr) {
     const auto config = Node(id);
     PoolClientConfig pc;
     pc.sim = config.sim;
@@ -1146,7 +1189,8 @@ class SimClusterTest : public SimTest {
     pc.dram.buffer_sizes = {32 * kPage};
     pc.dram_page_size = kPage;
     pc.cache_remote_fetches = recache;
-    auto client = std::make_unique<PoolClient>(pc);
+    pc.ranged_get_scratch = {{reinterpret_cast<void*>(ptr_), 32 * kPage}};
+    auto client = std::make_unique<PoolClient>(pc, std::move(platform));
     EXPECT_TRUE(client->Init());
     EXPECT_TRUE(client->RegisterMemory(reinterpret_cast<void*>(ptr_), 64 * kPage));
     return client;
@@ -1158,6 +1202,87 @@ class SimClusterTest : public SimTest {
 
 class SimClusterApiTest : public SimClusterTest, public ::testing::WithParamInterface<bool> {};
 INSTANTIATE_TEST_SUITE_P(EmbeddedAndStandalone, SimClusterApiTest, ::testing::Bool());
+
+class RetryPageBackend : public PageBackend {
+ public:
+  using PageBackend::PageBackend;
+  std::vector<ResolvedEntry> BatchResolve(const std::vector<std::string>& keys, bool descriptors,
+                                          bool files, ResolveReader reader,
+                                          const std::vector<ObjectExtent>* extents) override {
+    auto results = PageBackend::BatchResolve(keys, descriptors, files, reader, extents);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (keys[i] != "retry" || extents == nullptr || !retry_once_) continue;
+      retry_once_ = false;
+      results[i] = {};
+      results[i].outcome = ResolveOutcome::kBusy;
+    }
+    return results;
+  }
+
+ private:
+  bool retry_once_ = true;
+};
+
+// Keep the existing simulator; script only one BUSY resolve and the GPU result.
+class FusedRetryPlatform : public PoolPlatform {
+ public:
+  explicit FusedRetryPlatform(const UMBPSimConfig& sim) : inner_(MakePoolPlatform(sim)) {}
+  Engines CreateTransferEngine(const PoolClientConfig& config,
+                               const std::vector<BackendInstanceConfig>& backends) override {
+    return inner_->CreateTransferEngine(config, backends);
+  }
+  std::unique_ptr<MediumBackend> CreateBackend(const BackendInstanceConfig& config,
+                                               uint64_t page_size,
+                                               const PoolClientConfig&) override {
+    return std::make_unique<RetryPageBackend>(
+        TierType::DRAM, page_size, std::make_unique<SimPageMemorySource>(MemLoc::CPU, -1),
+        config.dram.buffer_sizes, 30s);
+  }
+  TransferRef LocalUserBytes(void* ptr, size_t size, const TransferRef& registered) const override {
+    return inner_->LocalUserBytes(ptr, size, registered);
+  }
+  HostBufferHandle AllocateHost(size_t size, const HostBufferOptions& options) override {
+    return inner_->AllocateHost(size, options);
+  }
+  void FreeHost(HostBufferHandle& buffer) override { inner_->FreeHost(buffer); }
+  std::optional<bool> CopyPagedRanges(const MediumBackend&, std::vector<size_t>& candidates,
+                                      const std::vector<ResolvedEntry>&,
+                                      const std::vector<std::vector<void*>>&,
+                                      const std::vector<std::vector<size_t>>&,
+                                      const std::vector<std::vector<size_t>>&, int,
+                                      double*) override {
+    EXPECT_EQ(candidates, std::vector<size_t>{2});  // Only the retried key remains.
+    ++gather_calls;
+    return true;
+  }
+  size_t gather_calls = 0;
+
+ private:
+  std::shared_ptr<PoolPlatform> inner_;
+};
+
+TEST_F(SimClusterTest, FusedRetryStillFetchesEarlierRemoteMiss) {
+  auto platform = std::make_shared<FusedRetryPlatform>(Node("reader").sim);
+  auto reader = Pool("reader", false, platform);
+  auto* source = reinterpret_cast<void*>(ptr_);
+  auto* destination = reinterpret_cast<void*>(Buffer(kPage));
+  ASSERT_TRUE(reader->RegisterMemory(destination, kPage, MemLoc::GPU, 0));
+  ASSERT_TRUE(reader->Put("local", source, kPage));
+  ASSERT_TRUE(reader->Put("retry", source, kPage));
+  auto owner = Client(Node("owner"), false);
+  ASSERT_TRUE(owner->RegisterMemory(ptr_, 64 * kPage));
+  ASSERT_TRUE(owner->Put("remote", ptr_, kPage));
+  ASSERT_TRUE(owner->Flush());
+  ASSERT_TRUE(Await([&] { return reader->BatchExists({"remote"}) == std::vector<bool>{true}; }));
+  ASSERT_FALSE(reader->Backends().All().front()->Contains("remote"));
+  EXPECT_EQ(reader->BatchGetRanges({"remote", "local", "retry"},
+                                   {{destination}, {destination}, {destination}},
+                                   {{kPage}, {kPage}, {kPage}}, {{0}, {0}, {0}}),
+            (std::vector<bool>{true, true, true}));
+  const char* fused = std::getenv("UMBP_FUSED_PAGED_GATHER");
+  const bool fused_enabled = fused != nullptr && std::string(fused) == "1";
+  EXPECT_EQ(platform->gather_calls, fused_enabled ? 1u : 0u);
+}
 
 TEST_P(SimClusterApiTest, PublicShareAndRangedOffloadRunRealControlRpcs) {
   auto owner = Client(Node("owner", 64), GetParam());

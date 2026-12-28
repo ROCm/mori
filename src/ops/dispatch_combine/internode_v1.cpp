@@ -275,8 +275,7 @@ inline __device__ void DispatchInterNodeSend(EpDispatchCombineArgs<T>& args) {
 
         index_t destTokIdOffset = flagSlotId * warpSize;
 
-        uint64_t warpOffset = 0;
-        if (laneId > 0) warpOffset = __popcll(mask << (warpSize - laneId));
+        uint64_t warpOffset = core::GetActiveLaneNum(mask);
         index_t destTokId = destTokIdOffset + warpOffset;
 
         if (shouldSend) {
@@ -378,16 +377,8 @@ inline __device__ void DispatchInterNodeLLSend(EpDispatchCombineArgs<T>& args) {
 
     for (int tokenId = chunkStartTokenIdx + laneId; tokenId < chunkEndTokenIdx;
          tokenId += warpSize) {
-      bool shouldSend = false;
-      for (int e = 0; e < config.numExpertPerToken; e++) {
-        int destNode = args.tokenIndices[tokenId * numExpertPerToken + e] /
-                       config.numExpertPerRank / config.gpuPerNode;
-        if (destNode == i) {
-          shouldSend |= true;
-          args.dispDestTokIdMap[tokenId * numExpertPerToken + e] = NullFlatTokenIndex(config);
-        }
-      }
-
+      // Post before the routing bookkeeping: it does not gate the write, and with a large topk its
+      // load/store chain delayed the post by ~15 us.
       index_t flagSlotId = 0;
       if (laneId == 0) {
         flagSlotId = atomicAdd(args.blockFlagCounter + i, 1);
@@ -408,6 +399,16 @@ inline __device__ void DispatchInterNodeLLSend(EpDispatchCombineArgs<T>& args) {
             args.interNodeV1TokBufs.dispatchStaging, stagingTokOffset, tokenNum * xferBytes,
             args.interNodeChunkFlagMemObj, (myNode * maxChunkNum + flagSlotId) * sizeof(uint64_t),
             tokenNum + 1, ChunkSignalOp<NoRdmaAtomics>(), proxyPe, qpId);
+      }
+      bool shouldSend = false;
+      for (int e = 0; e < config.numExpertPerToken; e++) {
+        index_t laneExpert = args.tokenIndices[tokenId * numExpertPerToken + e];
+        if (laneExpert < 0) continue;
+        int destNode = laneExpert / config.numExpertPerRank / config.gpuPerNode;
+        if (destNode == i) {
+          shouldSend |= true;
+          args.dispDestTokIdMap[tokenId * numExpertPerToken + e] = NullFlatTokenIndex(config);
+        }
       }
       if (shouldSend) args.interNodeDispSendMap[nNodes * tokenId + i] = destTokId;
     }
@@ -632,10 +633,14 @@ inline __device__ void DispatchInterNodeLLRecv(EpDispatchCombineArgs<T>& args) {
     int globalTokenId = SendBufSlotOffset(config, node, tokenId);
     index_t* indices =
         reinterpret_cast<index_t*>(stagingPtr + globalTokenId * xferBytes + hiddenBytes);
+    // Sentinel lanes (-1 expert) get a unique impossible destPe, as in DispatchInterNodeRecv:
+    // -1 / numExpertPerRank truncates to 0, so without this a dropped slot reads as PE 0.
     int lanePe = -1;
     if (laneId < config.numExpertPerToken) {
-      lanePe = indices[laneId] / config.numExpertPerRank;
-      assert((lanePe < config.worldSize) && (lanePe >= 0));
+      index_t laneExpert = indices[laneId];
+      lanePe = (laneExpert < 0) ? (-1 - static_cast<int>(laneId))
+                                : (laneExpert / config.numExpertPerRank);
+      assert((laneExpert < 0) || ((lanePe < config.worldSize) && (lanePe >= 0)));
     }
     index_t srcTokId =
         reinterpret_cast<index_t*>(stagingPtr + globalTokenId * xferBytes + hiddenBytes +
@@ -701,10 +706,10 @@ inline __device__ void DispatchSync(EpDispatchCombineArgs<T>& args) {
   MORI_TRACE_SPAN(profiler, Slot::DispatchSync);
 
   int nodePeOffset = myNode * config.gpuPerNode;
-  // The last warp sums destPeTokenCounter as soon as every warp has arrived, so each warp's add
-  // must be performed before it arrives. The add sites wait for the atomic's returned value,
-  // which orders it without the L2 writeback and invalidate of a __threadfence(); the counter
-  // is a device-scope atomic, so it is coherent across XCDs once performed.
+  // The last warp reads each destPeTokenCounter total as soon as every warp has arrived, so each
+  // warp's add must be performed before it arrives. The add sites wait for the atomic's returned
+  // value, which orders it without the L2 writeback and invalidate of a __threadfence(); the
+  // counter is a device-scope atomic, so it is coherent across XCDs once performed.
   int finishedWarp = 0;
   if (laneId == 0) finishedWarp = atomicAdd(args.dispatchGridBarrier, 1);
   finishedWarp = __shfl(finishedWarp, 0);
@@ -771,7 +776,9 @@ __device__ void EpDispatchCopyToStaging_body(EpDispatchCombineArgs<T> args) {
   MORI_TRACE_SPAN(profiler, Slot::EpDispatchCopyToStaging);
   if (args.curRankNumToken == 0) return;
 
-  MultiWarpIter mwIter(globalWarpNum, args.curRankNumToken, hiddenDim);
+  // 16 B slices keep every warp's piece on the vector path
+  MultiWarpIter mwIter(globalWarpNum, args.curRankNumToken, hiddenDim,
+                       std::max<size_t>(1, 16 / sizeof(T)));
 
   // First copy to staging buffer
   for (int i = globalWarpId; i < (args.curRankNumToken * mwIter.warpsPerItem); i += globalWarpNum) {
@@ -849,16 +856,8 @@ inline __device__ void CombineSync(EpDispatchCombineArgs<T>& args) {
   int endTokenIdx = std::min(startTokenIdx + tokenPerBlock, totalRecvTokenNum);
 #ifndef ENABLE_STANDARD_MOE_ADAPT
   for (int tokenId = startTokenIdx + warpId; tokenId < endTokenIdx; tokenId += warpNum) {
-    if (args.config.quantType == QuantType::Fp8DirectCast) {
-      using Fp8T = core::CombineInternalFp8;
-      Fp8T* dst = args.interNodeV1TokBufs.combineInp->template GetAs<Fp8T*>();
-      const T* src = args.inpTokenBuf;
-      const size_t base = tokenId * hiddenDim;
-      core::WarpCastBf16ToCombineInternalFp8<T>(dst + base, src + base, hiddenDim, laneId);
-    } else {
-      core::WarpCopy(args.interNodeV1TokBufs.combineInp->template GetAs<T*>() + tokenId * hiddenDim,
-                     args.inpTokenBuf + tokenId * hiddenDim, hiddenDim);
-    }
+    core::WarpCopy(args.interNodeV1TokBufs.combineInp->template GetAs<T*>() + tokenId * hiddenDim,
+                   args.inpTokenBuf + tokenId * hiddenDim, hiddenDim);
   }
 #endif
   if (args.weightsBuf) {
@@ -872,22 +871,23 @@ inline __device__ void CombineSync(EpDispatchCombineArgs<T>& args) {
 
 namespace combine_impl {
 
-// Gathering a token from its experts reads from up to numExpertPerToken peer
-// GPUs over xGMI, and peer-read *latency* -- not bandwidth -- is what caps it.
-// WarpAccumLF issues AccumNum*Unroll of those reads before accumulating any of
-// them so they overlap; WarpAccum keeps only AccumNum in flight and moves 4B per
-// lane. The intra-node combine path (intranode.hpp) has used the 16B load-first
-// form for a while; the v1 internode path had not.
+// Gathering a token from its experts can be limited by xGMI peer-read latency.
+// CombineGather uses WarpAccum with 16B per lane when the rows are aligned. For
+// a topk with its own WarpAccum case (1, 2, 4, 6, 8, 10) it issues AccumNum
+// loads before accumulating each vector step, putting more bytes in flight than
+// the 4B fallback. Other topk (e.g. 9, 16) go through WarpAccumDynamic, which
+// loads 16B vectors one source at a time. The separate intra-node path in
+// intranode.hpp uses WarpAccumLF, which also loads multiple vector steps before
+// accumulating.
 //
-// Two constraints come with it:
+// Alignment and slice sizing matter here:
 //   - Both ends must be 16B-aligned. A combine staging slot interleaves the
 //     hidden payload with the per-token weights, so its stride is only aligned
 //     for some topk/dtype combinations; CombineVecAligned() decides per launch
 //     and the caller falls back to the 4B path when it cannot.
-//   - The vector loop advances CombineVecStep() elements per iteration and drops
-//     to a per-lane scalar tail below that. A slice shorter than one step is
-//     *slower* than not vectorizing at all, so slices must be a whole multiple
-//     of it.
+//   - A partial vector step is handled by a per-lane scalar tail. Slices are
+//     rounded to CombineVecStep() to avoid short scalar-only gathers. This is a
+//     performance choice; a tail does not make the gather incorrect.
 constexpr size_t kCombineVecBytes = 16;
 
 // How many vector steps of a token's hidden dimension go into one warp's slice.
@@ -910,6 +910,116 @@ template <typename TokT>
 inline __device__ size_t CombineVecStep(int warpSizeRt) {
   return static_cast<size_t>(kCombineStepsPerWarpSlice) * warpSizeRt *
          (kCombineVecBytes / sizeof(TokT));
+}
+
+// Every gather source sits on a distinct local rank, so at most this many are non-null.
+constexpr int kMaxGatherSrc = 8;
+
+// Moves a warp's non-null gather sources (one per lane, lanes < topk) to the front of ptrs, in
+// order, and returns how many there are, or -1 when there are more than kMaxGatherSrc. Without this
+// a topk outside WarpAccum's compile-time cases (e.g. 16) falls to WarpAccumDynamic, which issues
+// one peer read at a time.
+template <typename P>
+inline __device__ int CompactGatherSources(P** ptrs, int topk, int laneId) {
+  P* mine = (laneId < topk) ? ptrs[laneId] : nullptr;
+  uint64_t nz = __ballot(mine != nullptr);
+  int n = __popcll(nz);
+  if (n > kMaxGatherSrc) return -1;
+  if (mine != nullptr) ptrs[__popcll(nz & ((1ull << laneId) - 1))] = mine;
+  return n;
+}
+
+// Sums nSrc compacted bf16 sources into dest, issuing every load of a step before any accumulate.
+// Same fp32 accumulation order and conversions as WarpAccum. Sources go 4 at a time and their
+// pointers stay in LDS, and the bf16 halves are unpacked with shifts: the combine kernel is capped
+// at 128 VGPRs, and reading them through a pointer cast put the load buffers on the stack.
+inline __device__ void GatherCompactedBf16(hip_bfloat16* dest, hip_bfloat16* const* srcs, int nSrc,
+                                           size_t nelems) {
+  constexpr int kBatch = 4, kVecElems = 16 / sizeof(hip_bfloat16);
+  const int laneId = threadIdx.x & (warpSize - 1);
+  const size_t vecEnd = (nelems / 8) * 8;
+  for (size_t off = static_cast<size_t>(laneId) * 8; off < vecEnd;
+       off += static_cast<size_t>(warpSize) * 8) {
+    float acc[kVecElems];
+#pragma unroll
+    for (int j = 0; j < kVecElems; j++) acc[j] = 0.0f;
+#pragma unroll
+    for (int b = 0; b < kMaxGatherSrc; b += kBatch) {
+      if (b < nSrc) {
+        VecTypeT<16> v[kBatch];
+#pragma unroll
+        for (int i = 0; i < kBatch; i++) {
+          if (b + i < nSrc) v[i] = core::load<16>(srcs[b + i] + off);
+        }
+#pragma unroll
+        for (int i = 0; i < kBatch; i++) {
+          if (b + i < nSrc) {
+#pragma unroll
+            for (int j = 0; j < kVecElems; j++) {
+              // operator float() does `__hip_uint32_t(data) << 16`
+              acc[j] += float(core::VecElem<hip_bfloat16>(v[i], j));
+            }
+          }
+        }
+      }
+    }
+
+    union {
+      VecTypeT<16> out;
+      uint16_t u16x8[kVecElems];
+    };
+#pragma unroll
+    for (int j = 0; j < kVecElems; j++) {
+      u16x8[j] = static_cast<uint16_t>(hip_bfloat16(acc[j]).data);
+    }
+    core::store<16>(dest + off, out);
+  }
+  for (size_t off = vecEnd + laneId; off < nelems; off += warpSize) {
+    float acc = 0.0f;
+    for (int i = 0; i < nSrc; i++) acc += float(srcs[i][off]);
+    dest[off] = hip_bfloat16(acc);
+  }
+}
+
+// Per-element fp32 sum of nSrc compacted sources (the token weights), loads first.
+inline __device__ void GatherCompactedF32(float* dest, float* const* srcs, int nSrc, int nelems) {
+  const int laneId = threadIdx.x & (warpSize - 1);
+  const float* p[kMaxGatherSrc];
+#pragma unroll
+  for (int i = 0; i < kMaxGatherSrc; i++) p[i] = (i < nSrc) ? srcs[i] : nullptr;
+  for (int off = laneId; off < nelems; off += warpSize) {
+    float v[kMaxGatherSrc];
+#pragma unroll
+    for (int i = 0; i < kMaxGatherSrc; i++) v[i] = (p[i] != nullptr) ? p[i][off] : 0.0f;
+    float acc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kMaxGatherSrc; i++) {
+      if (p[i] != nullptr) acc += v[i];
+    }
+    dest[off] = acc;
+  }
+}
+
+// Gathers one bf16 slice (and, when doWeights, the token's weights) from compacted sources. Returns
+// false, leaving the sources untouched, for other types, unaligned slices, too many sources, or a
+// topk with its own WarpAccum case: there CombineGather keeps the source pointers in registers and
+// issues up to topk loads per step, while this loop re-reads them from LDS every step, loads at
+// most 4 at a time and pays two compaction passes per token (topk 8: +10% combine at 1024+ tokens).
+template <typename TokT>
+inline __device__ bool GatherSliceCompacted(TokT* gdest, TokT** srcPtrs, float* wdest,
+                                            float** srcWeightsPtr, bool doWeights, int topk,
+                                            size_t nelems, bool vecAligned, int laneId) {
+  if constexpr (!std::is_same_v<TokT, hip_bfloat16>) {
+    return false;
+  } else {
+    if (topk == 1 || topk == 2 || topk == 4 || topk == 6 || topk == 8 || topk == 10) return false;
+    const int nSrc = vecAligned ? CompactGatherSources(srcPtrs, topk, laneId) : -1;
+    if (nSrc < 0) return false;
+    CompactGatherSources(srcWeightsPtr, topk, laneId);
+    GatherCompactedBf16(gdest, srcPtrs, nSrc, nelems);
+    if (doWeights) GatherCompactedF32(wdest, srcWeightsPtr, nSrc, topk);
+    return true;
+  }
 }
 
 template <typename TokT>
@@ -986,7 +1096,7 @@ __forceinline__ __device__ void CombineIntraNodeLLTyped(EpDispatchCombineArgs<T>
                         SendBufSlotOffset(config, nNodes + myNode, 0) * tokCombXferBytes;
 
   // Slices are snapped to a whole vector step so the gather below stays on
-  // WarpAccumLF's vector path instead of its scalar tail.
+  // WarpAccum's vector path instead of its scalar tail.
   MultiWarpIter mwIter(xgmiWarpNum, args.curRankNumToken, hiddenDim,
                        CombineVecStep<TokT>(warpSize));
   const bool vecAligned = CombineVecAligned(tokHiddenBytes, tokCombXferBytes);
@@ -1011,13 +1121,17 @@ __forceinline__ __device__ void CombineIntraNodeLLTyped(EpDispatchCombineArgs<T>
                                 destLocalTokId * config.numExpertPerToken;
       }
     }
-    CombineGather<TokT>(
-        reinterpret_cast<TokT*>(stagingPtr + tokenId * tokCombXferBytes) + hiddenDimOffset, srcPtrs,
-        config.numExpertPerToken, hiddenDimSize, vecAligned);
-    if (args.weightsBuf && (inTokenPartId == mwIter.warpsPerItem - 1)) {
-      core::WarpAccum<float, 4>(
-          reinterpret_cast<float*>(stagingPtr + tokenId * tokCombXferBytes + tokHiddenBytes),
-          srcWeightsPtr, nullptr, config.numExpertPerToken, config.numExpertPerToken);
+    TokT* gdest =
+        reinterpret_cast<TokT*>(stagingPtr + tokenId * tokCombXferBytes) + hiddenDimOffset;
+    float* wdest =
+        reinterpret_cast<float*>(stagingPtr + tokenId * tokCombXferBytes + tokHiddenBytes);
+    const bool doWeights = args.weightsBuf && (inTokenPartId == mwIter.warpsPerItem - 1);
+    if (!GatherSliceCompacted<TokT>(gdest, srcPtrs, wdest, srcWeightsPtr, doWeights,
+                                    config.numExpertPerToken, hiddenDimSize, vecAligned, laneId)) {
+      CombineGather<TokT>(gdest, srcPtrs, config.numExpertPerToken, hiddenDimSize, vecAligned);
+      if (doWeights)
+        core::WarpAccum<float, 4>(wdest, srcWeightsPtr, nullptr, config.numExpertPerToken,
+                                  config.numExpertPerToken);
     }
   }
 }
@@ -1278,14 +1392,18 @@ __forceinline__ __device__ void CombineInterNodeLLTyped(EpDispatchCombineArgs<T>
                                     destLocalTokId * config.numExpertPerToken;
           }
         }
-        CombineGather<TokT>(reinterpret_cast<TokT*>(stagingPtr + globalTokenId * tokCombXferBytes) +
-                                hiddenDimOffset,
-                            srcPtrs, config.numExpertPerToken, hiddenDimSize, vecAligned);
-        if (args.weightsBuf && (inTokenPartId == 0)) {
-          core::WarpAccum<float, 4>(
-              reinterpret_cast<float*>(stagingPtr + globalTokenId * tokCombXferBytes +
-                                       tokHiddenBytes),
-              srcWeightsPtr, nullptr, config.numExpertPerToken, config.numExpertPerToken);
+        TokT* gdest = reinterpret_cast<TokT*>(stagingPtr + globalTokenId * tokCombXferBytes) +
+                      hiddenDimOffset;
+        float* wdest = reinterpret_cast<float*>(stagingPtr + globalTokenId * tokCombXferBytes +
+                                                tokHiddenBytes);
+        const bool doWeights = args.weightsBuf && (inTokenPartId == 0);
+        if (!GatherSliceCompacted<TokT>(gdest, srcPtrs, wdest, srcWeightsPtr, doWeights,
+                                        config.numExpertPerToken, hiddenDimSize, vecAligned,
+                                        laneId)) {
+          CombineGather<TokT>(gdest, srcPtrs, config.numExpertPerToken, hiddenDimSize, vecAligned);
+          if (doWeights)
+            core::WarpAccum<float, 4>(wdest, srcWeightsPtr, nullptr, config.numExpertPerToken,
+                                      config.numExpertPerToken);
         }
       }
 
@@ -1370,15 +1488,6 @@ inline __device__ void CombineIntraNode(EpDispatchCombineArgs<T>& args) {
   IF_ENABLE_PROFILER(
       INTERNODE_V1_PROFILER_INIT_CONTEXT(profiler, args.profilerConfig, globalWarpId, laneId));
   MORI_TRACE_SPAN(profiler, Slot::CombineIntraNode);
-  if (args.config.quantType == QuantType::Fp8DirectCast) {
-    using TokT = core::CombineInternalFp8;
-    const size_t tokHiddenBytes = hiddenDim * sizeof(TokT);
-    const size_t tokCombXferBytes =
-        (args.weightsBuf == nullptr) ? tokHiddenBytes : tokHiddenBytes + weightBytes;
-    combine_impl::CombineIntraNodeTyped<TokT>(args, tokHiddenBytes, tokCombXferBytes);
-    return;
-  }
-
   combine_impl::CombineIntraNodeTyped<T>(args, hiddenBytes, combXferBytes);
 }
 
@@ -1390,14 +1499,6 @@ inline __device__ void CombineIntraNodeLL(EpDispatchCombineArgs<T>& args) {
   MORI_TRACE_SPAN(profiler, Slot::CombineIntraNodeLL);
 
   if (args.curRankNumToken == 0) return;
-  if (args.config.quantType == QuantType::Fp8DirectCast) {
-    using TokT = core::CombineInternalFp8;
-    const size_t tokHiddenBytes = hiddenDim * sizeof(TokT);
-    const size_t tokCombXferBytes =
-        (args.weightsBuf == nullptr) ? tokHiddenBytes : tokHiddenBytes + weightBytes;
-    combine_impl::CombineIntraNodeLLTyped<TokT>(args, tokHiddenBytes, tokCombXferBytes);
-    return;
-  }
   combine_impl::CombineIntraNodeLLTyped<T>(args, hiddenBytes, combXferBytes);
 }
 
@@ -1407,16 +1508,6 @@ inline __device__ void CombineInterNode(EpDispatchCombineArgs<T>& args) {
   IF_ENABLE_PROFILER(
       INTERNODE_V1_PROFILER_INIT_CONTEXT(profiler, args.profilerConfig, globalWarpId, laneId));
   MORI_TRACE_SPAN(profiler, Slot::CombineInterNode);
-
-  if (args.config.quantType == QuantType::Fp8DirectCast) {
-    using TokT = core::CombineInternalFp8;
-    const size_t tokHiddenBytes = hiddenDim * sizeof(TokT);
-    const size_t tokCombXferBytes =
-        (args.weightsBuf == nullptr) ? tokHiddenBytes : tokHiddenBytes + weightBytes;
-    combine_impl::CombineInterNodeTyped<TokT, NoRdmaAtomics>(args, tokHiddenBytes,
-                                                             tokCombXferBytes);
-    return;
-  }
   combine_impl::CombineInterNodeTyped<T, NoRdmaAtomics>(args, hiddenBytes, combXferBytes);
 }
 
@@ -1426,15 +1517,6 @@ inline __device__ void CombineInterNodeLL(EpDispatchCombineArgs<T>& args) {
   IF_ENABLE_PROFILER(
       INTERNODE_V1_PROFILER_INIT_CONTEXT(profiler, args.profilerConfig, globalWarpId, laneId));
   MORI_TRACE_SPAN(profiler, Slot::CombineInterNodeLL);
-  if (args.config.quantType == QuantType::Fp8DirectCast) {
-    using TokT = core::CombineInternalFp8;
-    const size_t tokHiddenBytes = hiddenDim * sizeof(TokT);
-    const size_t tokCombXferBytes =
-        (args.weightsBuf == nullptr) ? tokHiddenBytes : tokHiddenBytes + weightBytes;
-    combine_impl::CombineInterNodeLLTyped<TokT, NoRdmaAtomics>(args, tokHiddenBytes,
-                                                               tokCombXferBytes);
-    return;
-  }
   combine_impl::CombineInterNodeLLTyped<T, NoRdmaAtomics>(args, hiddenBytes, combXferBytes);
 }
 }  // namespace v1
@@ -1456,63 +1538,6 @@ __global__ void EpCombineInterNodeV1Kernel(EpDispatchCombineArgs<T> args) {
 }
 
 namespace combine_all_impl {
-
-template <typename T>
-__forceinline__ __device__ void EpCombineAllInternalFp8(EpDispatchCombineArgs<T>& args,
-                                                        size_t fp8HiddenBytes,
-                                                        size_t fp8CombXferBytes) {
-  DEF_COMMON_VARS;
-  using Fp8T = core::CombineInternalFp8;
-
-  extern __shared__ char sharedMem[];
-  Fp8T** srcPtrs = reinterpret_cast<Fp8T**>(sharedMem) + warpId * config.numExpertPerToken;
-  float** srcWeightsPtrs = reinterpret_cast<float**>(sharedMem) +
-                           warpNum * config.numExpertPerToken + warpId * config.numExpertPerToken;
-  uint8_t* stagingPtr = args.interNodeV1TokBufs.staging->template GetAs<uint8_t*>() +
-                        SendBufSlotOffset(config, nNodes, 0) * fp8CombXferBytes;
-
-  MultiWarpIter mwIter(globalWarpNum, args.curRankNumToken, hiddenDim);
-
-  for (int i = globalWarpId; i < (args.curRankNumToken * mwIter.warpsPerItem); i += globalWarpNum) {
-    int tokenId, inTokenPartId;
-    size_t hiddenDimOffset, hiddenDimSize;
-    mwIter.Decode(i, tokenId, inTokenPartId, hiddenDimOffset, hiddenDimSize);
-
-    int lanePe = -1, laneNode = -1;
-    if (laneId < config.numExpertPerToken) {
-      index_t laneExpert = args.tokenIndices[tokenId * numExpertPerToken + laneId];
-      if (laneExpert >= 0) {
-        lanePe = laneExpert / config.numExpertPerRank;
-        laneNode = lanePe / config.gpuPerNode;
-      }
-    }
-
-    if (laneId < nNodes) {
-      srcPtrs[laneId] = nullptr;
-      srcWeightsPtrs[laneId] = nullptr;
-    }
-
-    for (int n = 0; n < nNodes; n++) {
-      if (__any(laneNode == n) && (laneId == 0)) {
-        int mappedId = (n == myNode) ? tokenId : args.interNodeDispSendMap[nNodes * tokenId + n];
-        uint8_t* base = stagingPtr + SendBufSlotOffset(config, n, mappedId) * fp8CombXferBytes;
-        srcPtrs[n] = reinterpret_cast<Fp8T*>(base) + hiddenDimOffset;
-        srcWeightsPtrs[n] = reinterpret_cast<float*>(base + fp8HiddenBytes);
-      }
-    }
-
-    T* out = args.interNodeV1TokBufs.combineOut->template GetAs<T*>() + tokenId * hiddenDim +
-             hiddenDimOffset;
-    core::WarpAccumCombineInternalFp8ToBf16(out, reinterpret_cast<const Fp8T* const*>(srcPtrs),
-                                            nNodes, laneId, hiddenDimSize);
-
-    if (args.weightsBuf && (inTokenPartId == mwIter.warpsPerItem - 1)) {
-      core::WarpAccum<float, 4>(args.shmemCombineOutWeightsMemObj->template GetAs<float*>() +
-                                    tokenId * config.numExpertPerToken,
-                                srcWeightsPtrs, nullptr, nNodes, config.numExpertPerToken);
-    }
-  }
-}
 
 template <typename T>
 __forceinline__ __device__ void EpCombineAllGeneric(EpDispatchCombineArgs<T>& args) {
@@ -1580,14 +1605,6 @@ __device__ void EpCombineAll_body(EpDispatchCombineArgs<T> args) {
     if (laneId < nNodes) args.blockFlagCounter[laneId] = 0;
   }
   if (args.curRankNumToken == 0) return;
-  if (args.config.quantType == QuantType::Fp8DirectCast) {
-    using Fp8T = core::CombineInternalFp8;
-    const size_t fp8HiddenBytes = hiddenDim * sizeof(Fp8T);
-    const size_t fp8CombXferBytes =
-        (args.weightsBuf == nullptr) ? fp8HiddenBytes : fp8HiddenBytes + weightBytes;
-    combine_all_impl::EpCombineAllInternalFp8(args, fp8HiddenBytes, fp8CombXferBytes);
-    return;
-  }
   combine_all_impl::EpCombineAllGeneric(args);
 }
 

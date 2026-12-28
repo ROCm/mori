@@ -31,6 +31,9 @@ they are collected; the ranks a case launches inherit it.
 
 ci_cco.yml sets MORI_CI_FULL=0 on a pull request without the ci:full label,
 which skips the ``ci_full`` cases there.
+
+MORI_FLUSH_L2_ON_UNCACHED_FREE defaults to 1, for these processes and the ranks
+they launch: see below.
 """
 
 import os
@@ -39,6 +42,18 @@ from pathlib import Path
 import pytest
 
 _KFD_NODES = Path("/sys/class/kfd/kfd/topology/nodes")
+
+# Known issue 6 (.claude/skills/known-issues): a rank that closes an op or a
+# communicator and goes on to the next case leaves lines of the freed uncached
+# window dirty in its GPU's L2, and the next code-object load writes them back
+# over memory a later case has taken since. The op workers run every case in
+# one launch, so a late case can read runs of old data (test_gemm_a2a_op.py's
+# slow-reader case did, on one MI355X CI runner). Writing the L2 back before
+# each release is the issue's workaround. Under pytest the ranks a test launches
+# inherit it from here, as bench_runs.py's launches already did; a worker run by
+# hand (torchrun on a *_worker.py) does not load this file, so set
+# MORI_FLUSH_L2_ON_UNCACHED_FREE=1 there. 0 opts out.
+os.environ.setdefault("MORI_FLUSH_L2_ON_UNCACHED_FREE", "1")
 
 
 def _devices():
@@ -76,7 +91,7 @@ def pytest_collection_modifyitems(config, items):
     if os.environ.get("MORI_CI_FULL") != "0":
         return
     skip = pytest.mark.skip(
-        reason="ci_full: runs on push to main, workflow_dispatch and ci:full"
+        reason="ci_full: runs in the scheduled main runs, workflow_dispatch and ci:full"
     )
     for item in items:
         if item.get_closest_marker("ci_full"):

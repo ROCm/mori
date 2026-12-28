@@ -32,7 +32,12 @@ All bindings link against the cco device bitcode located by
 :mod:`mori.cco.device.bitcode`.
 """
 
-from mori.cco.device.bitcode import find_cco_bitcode, get_bitcode_path
+from mori.cco.device.bitcode import (
+    find_cco_bitcode,
+    find_cco_link_libs,
+    get_bitcode_path,
+    needs_nic_params,
+)
 from mori.cco.device.ops import (
     CCO_DEVICE_FUNCTIONS,
     CoopScope,
@@ -44,6 +49,8 @@ from mori.cco.device.ops import (
 
 __all__ = [
     "find_cco_bitcode",
+    "find_cco_link_libs",
+    "needs_nic_params",
     "get_bitcode_path",
     "CCO_DEVICE_FUNCTIONS",
     "CoopScope",

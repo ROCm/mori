@@ -19,7 +19,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Buffer load/store with a working cache policy, on FlyDSL 0.2.x through 0.4.x.
+"""Buffer load/store with a working cache policy, on FlyDSL 0.2.x through 0.5.x.
 
 flydsl 0.3.0 removed ``flydsl.expr.buffer_ops``. ``mori.ops.dispatch_combine_v2
 .flydsl_compat`` bridges that for EPv2, but there ``cache_modifier`` is

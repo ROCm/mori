@@ -34,8 +34,23 @@ struct DeviceGatherFragment {
   size_t bytes;
 };
 
+// Requested ranges, not expanded page fragments.
+struct DeviceGatherRange {
+  void* dst;
+  size_t object;
+  size_t offset;
+  size_t bytes;
+};
+
+// object_page_offsets indexes each object's first entry in pages.
+bool LaunchDevicePagedGather(const size_t* object_page_offsets, size_t object_count,
+                             size_t page_size, const void* const* pages, size_t page_count,
+                             const DeviceGatherRange* ranges, size_t range_count, int device_id,
+                             hipStream_t stream);
+
 // Copies `count` independent fragments between a HostTierRegistration-covered
-// region and one GPU in a single kernel launch, in either direction.
+// region and one GPU in a single kernel launch, in either direction, or between
+// two GPU buffers: on that GPU, or one of them on a GPU it has peer access to.
 //
 // This exists because the DRAM tier's copy path is scatter-gather by nature:
 // reading one layer out of page-granular objects means dozens of small strided
@@ -49,8 +64,9 @@ struct DeviceGatherFragment {
 // Only worth it below roughly 128 KiB per fragment. Above that the copy engine
 // wins, because one large hipMemcpyAsync already amortizes its submission.
 //
-// The host side must be inside a HostTierRegistration-covered range: a kernel
-// cannot dereference plain mmap memory at all, it faults. Returns false before
+// A host side must be inside a HostTierRegistration-covered range: a kernel
+// cannot dereference plain mmap memory at all, it faults. Fragments are copied
+// concurrently, so no fragment may read what another writes. Returns false before
 // enqueueing any work when the launch could not be issued, so the caller can
 // fall back to hipMemcpy.
 //

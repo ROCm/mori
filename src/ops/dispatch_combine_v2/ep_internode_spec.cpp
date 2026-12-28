@@ -53,8 +53,6 @@ KernelDescriptor DescriptorFor(EpInterNodeKernel kind) {
       return {"dispatch_ll", "EpDispatchInterNodeV2LL_body", true};
     case EpInterNodeKernel::CombineSync:
       return {"combinesync", "EpCombineSync_body", false};
-    case EpInterNodeKernel::CombineSyncBarrier:
-      return {"combinesyncbarrier", "EpCombineSyncBarrier_body", false};
     case EpInterNodeKernel::Combine:
       return {"combine", "EpCombineInterNodeV2_body", true};
     case EpInterNodeKernel::CombineLL:
@@ -93,10 +91,23 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
   cfg.kernelCfg.maxTotalRecvTokens = request.maxTotalRecvTokens;
   cfg.kernelCfg.gpuPerNode = request.gpuPerNode;
   cfg.kernelCfg.numQpPerPe = request.numQpPerPe;
+  cfg.kernelCfg.numQpToDrain = request.numQpToDrain;
   cfg.kernelCfg.quantType = request.quantType;
 
   cfg.dtype = request.dtype;
+  // Only the ordinary Combine pass reads it; keeping it false elsewhere lets the
+  // other passes share one compiled module across load-first and plain buckets.
+  cfg.kernelCfg.combineLoadFirst = (kind == EpInterNodeKernel::Combine) && request.combineLoadFirst;
+  // Only the passes with cross-node traffic read it; the local ones (copystaging, combinesync,
+  // combineall) then share one module between atomic and atomic-free ops.
+  cfg.kernelCfg.noRdmaAtomics = request.noRdmaAtomics && DescriptorFor(kind).takesComm;
+  cfg.kernelCfg.windowUncached = request.windowUncached && (kind == EpInterNodeKernel::Combine ||
+                                                            kind == EpInterNodeKernel::CombineLL);
   cfg.asyncLlMode = request.asyncLlMode;
+  cfg.kernelCfg.combineQGroup = request.combineQGroup;
+  cfg.asyncLlDirect = request.asyncLlDirect;
+  cfg.asyncLlFuseMeta = request.asyncLlFuseMeta;
+  cfg.asyncLlCompactReserve = request.asyncLlCompactReserve;
 
   cfg.waveSize = mori::jit::v2::WaveSizeForArch(arch);
 
@@ -116,13 +127,23 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
   if (!EpInterNodeKernelCfgIsValid(cfg.kernelCfg)) {
     throw std::runtime_error(
         "mori ep internode v2: unusable config " + Render(cfg.kernelCfg) +
-        "; every divisor must be positive and worldSize must be a multiple of gpuPerNode");
+        "; every divisor must be positive, worldSize a multiple of gpuPerNode, and "
+        "numQpPerPe / numQpToDrain within [1, " +
+        std::to_string(kCombineBarrierMarkerTotal) + "] / [0, " +
+        std::to_string(kCombineBarrierMarkerTotal) + "]");
   }
 
   if (cfg.asyncLlMode < 0 || cfg.asyncLlMode > 2) {
     throw std::runtime_error(
         "mori ep v2: asyncLlMode must be 0 (legacy), 1 (early), or "
-        "2 (fused CTA receive)");
+        "2 (fused receive)");
+  }
+  if (request.noRdmaAtomics && family == EpInterNodeFamily::AsyncLL) {
+    throw std::runtime_error("mori ep v2: AsyncLL has no write-signalling (noRdmaAtomics) variant");
+  }
+  if (family == EpInterNodeFamily::V2Sdma &&
+      (request.noRdmaAtomics || cfg.kernelCfg.worldSize != cfg.kernelCfg.gpuPerNode)) {
+    throw std::runtime_error("mori ep v2: v2_sdma plans are single-node and have no RDMA leg");
   }
   if (cfg.asyncLlMode != 0 && family != EpInterNodeFamily::AsyncLL) {
     throw std::runtime_error("mori ep v2: asyncLlMode is only supported by AsyncLL plans");
@@ -130,19 +151,49 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
   if (cfg.asyncLlMode != 0 && cfg.kernelCfg.worldSize != cfg.kernelCfg.gpuPerNode) {
     throw std::runtime_error("mori ep v2: asyncLlMode > 0 requires a single-node SDMA plan");
   }
-  if (request.asyncLlFusedRecvCtas < 0) {
-    throw std::runtime_error("mori ep v2: asyncLlFusedRecvCtas must be >= 0");
+  if (cfg.kernelCfg.combineQGroup != 0 && family != EpInterNodeFamily::AsyncLL) {
+    throw std::runtime_error("mori ep v2: combineQGroup is only supported by AsyncLL plans");
   }
-  if (request.asyncLlFusedRecvCtas != 0 && cfg.asyncLlMode != 2) {
+  if (cfg.asyncLlDirect && cfg.asyncLlMode == 0) {
     throw std::runtime_error(
-        "mori ep v2: asyncLlFusedRecvCtas only applies to asyncLlMode 2 (fused receive)");
+        "mori ep v2: asyncLlDirect requires early notification (asyncLlMode > 0)");
+  }
+  if (cfg.asyncLlFuseMeta && !cfg.asyncLlDirect) {
+    throw std::runtime_error("mori ep v2: asyncLlFuseMeta requires asyncLlDirect");
+  }
+  if (cfg.asyncLlCompactReserve && !cfg.asyncLlFuseMeta) {
+    throw std::runtime_error("mori ep v2: asyncLlCompactReserve requires asyncLlFuseMeta");
+  }
+  if (cfg.asyncLlDirect && cfg.kernelCfg.combineQGroup != 0) {
+    throw std::runtime_error("mori ep v2: asyncLlDirect sends the combine input unquantized");
+  }
+  if (request.asyncLlSendBlocks < 0) {
+    throw std::runtime_error("mori ep v2: asyncLlSendBlocks must be >= 0");
+  }
+  if (request.asyncLlSendBlocks != 0 && family != EpInterNodeFamily::AsyncLL) {
+    throw std::runtime_error("mori ep v2: asyncLlSendBlocks is only supported by AsyncLL plans");
+  }
+  cfg.asyncLlSendBlocks = request.asyncLlSendBlocks;
+  if (request.asyncLlRecvBlocks < 0) {
+    throw std::runtime_error("mori ep v2: asyncLlRecvBlocks must be >= 0");
+  }
+  if (request.asyncLlRecvBlocks != 0 && family != EpInterNodeFamily::AsyncLL) {
+    throw std::runtime_error("mori ep v2: asyncLlRecvBlocks is only supported by AsyncLL plans");
+  }
+  cfg.asyncLlRecvBlocks = request.asyncLlRecvBlocks;
+  if (request.asyncLlFusedRecvBlocks < 0) {
+    throw std::runtime_error("mori ep v2: asyncLlFusedRecvBlocks must be >= 0");
+  }
+  if (request.asyncLlFusedRecvBlocks != 0 && cfg.asyncLlMode != 2) {
+    throw std::runtime_error(
+        "mori ep v2: asyncLlFusedRecvBlocks only applies to asyncLlMode 2 (fused receive)");
   }
   // Half the device by default. On MI355X it keeps most of fusion's
   // single-stream gain and removed the deadlock measured against a second
   // stream's sends; a stream that fills most of the device can still starve it.
   if (cfg.asyncLlMode == 2) {
-    cfg.asyncLlFusedRecvCtas = request.asyncLlFusedRecvCtas > 0 ? request.asyncLlFusedRecvCtas
-                                                                : std::max(cfg.mpCount / 2, 1);
+    cfg.asyncLlFusedRecvBlocks = request.asyncLlFusedRecvBlocks > 0 ? request.asyncLlFusedRecvBlocks
+                                                                    : std::max(cfg.mpCount / 2, 1);
   }
 
   // Caught here rather than by hipModuleLaunchKernel, which reports it as a
@@ -155,20 +206,19 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
         " threads per block, which exceeds 1024");
   }
 
-  // Wave64 only, and only for this family. DispatchInterNodeSend builds its
-  // intra-warp prefix count as __popcll(mask << (warpSize - laneId)) on a
-  // uint64_t, which drops the lanes at or above laneId only when the shift width
-  // equals the container width. On wave32 the discarded bits stay inside the
-  // 64-bit value and every set bit is counted, so the send slot is wrong rather
-  // than the code merely being slow. Rejected here rather than left to produce
-  // bad offsets.
+  // Wave64 only, and only for this family. The intra-warp prefix count in
+  // DispatchInterNodeSend used to be __popcll(mask << (warpSize - laneId)) on a
+  // uint64_t, which is only correct when the shift width equals the container
+  // width; it now masks the lanes below laneId, which is width-independent.
+  // The gate stays until the rest of these kernels has been validated on a
+  // wave32 target, rather than being lifted on the strength of that one idiom.
   //
-  // AsyncLL is exempt because the reason does not reach it: its nine kernels
-  // contain no __ballot and no __popc at all, and take laneId and warpSize from
-  // the HIP builtins (DEF_COMMON_VARS), so nothing in them is written against a
-  // particular lane-mask width. It shares this factory, not those kernels.
-  // Narrowing the gate here rather than deleting it keeps v2/v2_ll refusing
-  // wave32 until that idiom is rewritten.
+  // AsyncLL is exempt because the idiom this gate was about does not reach it:
+  // it builds its lane masks with the width-independent (1ull << laneId) - 1
+  // (lanesBelow) and takes laneId and warpSize from the HIP builtins
+  // (DEF_COMMON_VARS). It shares this factory, not those kernels. Narrowing the
+  // gate here rather than deleting it keeps v2/v2_ll refusing wave32 until the
+  // other internode kernels have been validated on a wave32 target.
   if (family == EpInterNodeFamily::InterNode && cfg.waveSize != 64) {
     throw std::runtime_error("mori ep internode v2: waveSize " + std::to_string(cfg.waveSize) +
                              " is unsupported; the internode kernels are wave64 only");
@@ -179,7 +229,7 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
   // nothing AND makes the dispatch fan-in wait on rdmaBlockNum * warpNum
   // arrivals that can never occur, so every peer spins forever. Strict, because
   // rdmaBlockNum == blockNum is equally broken: it leaves xgmiBlockNum == 0.
-  if (cfg.rdmaBlockNum >= cfg.blockNum) {
+  if (family != EpInterNodeFamily::V2Sdma && cfg.rdmaBlockNum >= cfg.blockNum) {
     throw std::runtime_error("mori ep internode v2: rdmaBlockNum " +
                              std::to_string(cfg.rdmaBlockNum) + " must be < blockNum " +
                              std::to_string(cfg.blockNum) +
@@ -280,12 +330,6 @@ mori::jit::v2::LaunchGeometry EpInterNodeGeometry(const EpInterNodeCfg& cfg,
       geometry.gridX = static_cast<unsigned>(cfg.mpCount);
       geometry.sharedBytes = 0;
       break;
-    case EpInterNodeKernel::CombineSyncBarrier:
-      // One wavefront, by construction: the barrier is a single-block fan-in.
-      geometry.gridX = 1;
-      geometry.blockX = static_cast<unsigned>(cfg.waveSize);
-      geometry.sharedBytes = 0;
-      break;
     case EpInterNodeKernel::Combine:
     case EpInterNodeKernel::CombineLL:
       geometry.gridX = static_cast<unsigned>(cfg.blockNum);
@@ -300,7 +344,7 @@ mori::jit::v2::LaunchGeometry EpInterNodeGeometry(const EpInterNodeCfg& cfg,
 }
 
 // ---------------------------------------------------------------------------
-// The eight Specs. Every one of them is the same three delegations.
+// The seven Specs. Every one of them is the same three delegations.
 // ---------------------------------------------------------------------------
 #define MORI_EP_INTERNODE_DEFINE_SPEC(ClassName, KIND)                \
   std::string ClassName::EntryName(const Cfg& cfg) {                  \
@@ -318,7 +362,6 @@ MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeCopyToStagingSpec, CopyToStaging)
 MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeDispatchSpec, Dispatch)
 MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeDispatchLLSpec, DispatchLL)
 MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeCombineSyncSpec, CombineSync)
-MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeCombineSyncBarrierSpec, CombineSyncBarrier)
 MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeCombineSpec, Combine)
 MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeCombineLLSpec, CombineLL)
 MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeCombineAllSpec, CombineAll)
@@ -330,7 +373,7 @@ MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeCombineAllSpec, CombineAll)
 }  // namespace mori
 
 // ===========================================================================
-// Plan registration. Eight kernels, one Cfg, one Request, one Args schema --
+// Plan registration. Seven kernels, one Cfg, one Request, one Args schema --
 // the only thing that differs is which Spec and which geometry.
 // ===========================================================================
 
@@ -347,7 +390,7 @@ mori::ops::v2::EpInterNodeCfg EpInterNodeCfgFromFields(const mori::jit::v2::Fiel
     using mori::jit::v2::WireAssign;
     if (fields.Has(name)) WireAssign(slot, fields.Get(name, 0));
   });
-  return MakeEpInterNodeCfg(mori::jit::v2::GetToolchain().arch, request, kind);
+  return MakeEpInterNodeCfg(mori::jit::v2::ActiveArch(), request, kind);
 }
 
 // No C++-side AOT: a precompiled entry only helps if it renders the Cfg a live
@@ -371,8 +414,6 @@ MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_copystaging, EpInterNodeCopyToStaging
 MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_dispatch, EpInterNodeDispatchSpec, Dispatch)
 MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_dispatch_ll, EpInterNodeDispatchLLSpec, DispatchLL)
 MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_combinesync, EpInterNodeCombineSyncSpec, CombineSync)
-MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_combinesyncbarrier, EpInterNodeCombineSyncBarrierSpec,
-                              CombineSyncBarrier)
 MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_combine, EpInterNodeCombineSpec, Combine)
 MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_combine_ll, EpInterNodeCombineLLSpec, CombineLL)
 MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_combineall, EpInterNodeCombineAllSpec, CombineAll)

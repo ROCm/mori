@@ -58,6 +58,8 @@ class IOEngineSession {
   void Write(size_t localOffset, size_t remoteOffset, size_t size, TransferStatus* status,
              TransferUniqueId id);
 
+  // Fabric batches require disjoint destination intervals across the entire batch:
+  // local intervals for reads, remote intervals for writes. Sources may overlap.
   void BatchRead(const SizeVec& localOffsets, const SizeVec& remoteOffsets, const SizeVec& sizes,
                  TransferStatus* status, TransferUniqueId id);
   void BatchWrite(const SizeVec& localOffsets, const SizeVec& remoteOffsets, const SizeVec& sizes,
@@ -81,12 +83,24 @@ class IOEngine {
   void CreateBackend(BackendType, const BackendConfig&);
   void RemoveBackend(BackendType);
 
-  EngineDesc GetEngineDesc() const { return desc; }
+  EngineDesc GetEngineDesc() const;
 
+  // Registering a key already registered for another process (another incarnation, see
+  // EngineDesc::incarnation) deregisters that one first, as DeregisterRemoteEngine does: a
+  // peer that restarted under its key gets new connections, not the old process's.
+  // Registering the description the key has again changes nothing. Deregistering with the
+  // description of a process the key was since registered over is ignored, so a late
+  // cleanup of the old process leaves the new one alone. Registrations and deregistrations
+  // of one key run one at a time.
   void RegisterRemoteEngine(const EngineDesc&);
   void DeregisterRemoteEngine(const EngineDesc&);
 
+  // Every backend gets the memory, ones created later included. Peers reach memory registered
+  // before a backend over RDMA only: XGMI, FABRIC and OFI put their handle in the returned desc.
   MemoryDesc RegisterMemory(void* data, size_t size, int device, MemoryLocationType loc);
+  // Adopt the owner's FABRIC token for an already imported local VA. The caller
+  // keeps that mapping and its owner alive through DeregisterMemory + drain.
+  MemoryDesc RegisterFabricMemory(void* data, size_t size, int device, const MemoryDesc& exported);
   void DeregisterMemory(const MemoryDesc& desc);
 
   TransferUniqueId AllocateTransferUniqueId();
@@ -95,6 +109,8 @@ class IOEngine {
   void Write(const MemoryDesc& localSrc, size_t localOffset, const MemoryDesc& remoteDest,
              size_t remoteOffset, size_t size, TransferStatus* status, TransferUniqueId id);
 
+  // Fabric batches require disjoint destination intervals across the entire batch:
+  // local intervals for reads, remote intervals for writes. Sources may overlap.
   void BatchRead(const MemDescVec& localDest, const BatchSizeVec& localOffsets,
                  const MemDescVec& remoteSrc, const BatchSizeVec& remoteOffsets,
                  const BatchSizeVec& sizes, TransferStatusPtrVec& status, TransferUniqueIdVec& ids);
@@ -107,6 +123,24 @@ class IOEngine {
   // Takes the oldest pending peer failure across all backends. False means
   // nothing has been observed to fail, not that peers are healthy.
   bool PopPeerFailure(PeerFailureEvent* out);
+  // Cuts `remote` off from this engine's memory: afterwards none of its connections
+  // can deliver another write, so buffers it was targeting may be reused. Unlike
+  // DeregisterRemoteEngine this drops the live connections, not just the address
+  // book entry. The peer can come back only by building new connections.
+  // Safe to call for an unknown peer; the result then reports nothing fenced. It is still
+  // not ok while a path that cannot be cut may reach this engine's memory: an XGMI mapping,
+  // a fabric import, or an OFI key, which any peer may hold.
+  FenceResult FenceRemoteEngine(const EngineKey& remote);
+  // Lets a fenced peer connect again. Until then it is refused, in either direction,
+  // so a peer that noticed its connection die cannot quietly rebuild it and land
+  // writes it still had queued. Call it once nothing the peer has in flight can reach
+  // buffers that were handed out. Returns whether the peer was fenced.
+  // The peer is told which of its QPs the fence killed, so it rebuilds them on its next
+  // transfer, even ones it has not used since, instead of pacing their replacement (up to
+  // 60 s after repeated fences). That is best effort and waits at most the control-plane
+  // timeout for an unreachable peer. QPs a fence could not kill are tried again by the
+  // next fence.
+  bool UnfenceRemoteEngine(const EngineKey& remote);
   // Wait for all statuses with failure-wins precedence. Empty input succeeds.
   StatusCode WaitAll(const std::vector<TransferStatus*>& statuses, int timeoutMs = -1);
 
@@ -153,10 +187,28 @@ class IOEngine {
   };
 
   Backend* SelectBackend(const MemoryDesc& local, const MemoryDesc& remote);
+  // CreateBackend with backendsMu_ held exclusive.
+  void CreateBackendLocked(BackendType type, const BackendConfig& beConfig);
   void CreateSimBackend(BackendType requested, const BackendConfig& beConfig);
   bool SupportsXgmiBackendByP2P() const;
   void EnsureXgmiBackendCreatedIfSupported();
   void CaptureBackendDesc(BackendType type);
+  // Holds a key's registration lock, and drops the key's entry when it lets go of it and
+  // no other thread holds or waits for it.
+  class RegistrationGuard {
+   public:
+    RegistrationGuard(IOEngine* engine, const EngineKey& key);
+    ~RegistrationGuard();
+    RegistrationGuard(const RegistrationGuard&) = delete;
+    RegistrationGuard& operator=(const RegistrationGuard&) = delete;
+
+   private:
+    IOEngine* engine_;
+    EngineKey key_;
+    std::shared_ptr<std::mutex> mu_;
+  };
+  // DeregisterRemoteEngine with the key's registration lock and backendsMu_ held.
+  void DeregisterRemoteEngineLocked(const EngineDesc& remote);
   void InvalidateRouteCache();
   void UpdateRouteCache(const RouteCacheKey& key, BackendType backendType);
   std::optional<BackendType> QueryRouteCache(const RouteCacheKey& key) const;
@@ -168,8 +220,22 @@ class IOEngine {
  private:
   std::atomic<uint32_t> nextTransferUid{0};
   std::atomic<uint32_t> nextMemUid{0};
-  std::unordered_map<MemoryUniqueId, MemoryDesc> memPool;
   std::unordered_map<BackendType, std::unique_ptr<Backend>> backends;
+  // Exclusive where `backends`, a kernel module or `desc` changes; shared by every other
+  // engine call, transfers and Pop* polls included. Session calls skip it: a session must
+  // not outlive its backend. Readers are preferred (glibc), so a steady stream of
+  // overlapping connection builds can hold off CreateBackend and the module loads.
+  mutable std::shared_mutex backendsMu_;
+  // The memory registered, so a backend created later gets it too. Changed under a shared
+  // backendsMu_ and memsMu_, read by CreateBackend under an exclusive backendsMu_.
+  std::mutex memsMu_;
+  std::unordered_map<MemoryUniqueId, MemoryDesc> mems_;
+  // The engines registered, to tell a key registered again for another process.
+  std::mutex remoteEnginesMu_;
+  std::unordered_map<EngineKey, EngineDesc> remoteEngines_;
+  // One per key with a registration or deregistration under way, held through it; taken
+  // before backendsMu_. Under remoteEnginesMu_.
+  std::unordered_map<EngineKey, std::shared_ptr<std::mutex>> registrationMu_;
   mutable std::shared_mutex routeCacheMu;
   std::unordered_map<RouteCacheKey, BackendType, RouteCacheKeyHash> routeCache;
 };

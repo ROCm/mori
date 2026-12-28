@@ -32,10 +32,10 @@ The master server is a standalone binary built alongside the mori wheel.
    # After cmake build
    build/src/umbp/umbp_master
 
-   # Inside an installed wheel (auto-detected by UMBPMasterClient)
-   python/mori/umbp_master
+   # Importing mori.umbp discovers this binary under site-packages
+   mori/umbp_master
 
-   # Override at runtime
+   # Set the override before importing mori.umbp
    export UMBP_MASTER_BIN=/path/to/umbp_master
 
 **Usage:**
@@ -86,13 +86,12 @@ The server exits cleanly on ``SIGINT`` / ``SIGTERM`` (e.g. ``Ctrl-C`` or ``kill`
 .. code-block:: bash
 
    mkdir -p build && cd build
-   cmake .. -DUMBP=ON
+   cmake .. -DBUILD_UMBP=ON
    make -j$(nproc) umbp_master
 
-The Python ``mori.umbp`` package auto-detects ``umbp_master`` packaged inside the
-wheel and exports ``UMBP_MASTER_BIN`` to that path (see
-``mori/python/mori/umbp/__init__.py::_configure_packaged_umbp_master``). Set
-``UMBP_MASTER_BIN`` explicitly to point at a custom build.
+Importing ``mori.umbp`` sets ``UMBP_MASTER_BIN`` to the executable
+``umbp_master`` bundled in the wheel when available. To use a custom
+build, set ``UMBP_MASTER_BIN`` before importing the package.
 
 ----
 
@@ -460,10 +459,9 @@ the one whose behaviour matches what you want:
   distinguish the two (e.g. surface oversized-batch errors), call through
   ``UMBPMasterClient`` instead.
 
-Both methods are also defined on ``StandaloneClient``, but the standalone
-implementation is a stub that always returns an empty list and never
-contacts a master — it exists only so the ``IUMBPClient`` interface stays
-uniform for non-distributed deployments.
+In standalone-process mode the data-plane client is a
+``StandaloneProcessClient``, which forwards both methods to the node's
+standalone server over gRPC.
 
 For placement writes, use ``UMBPMasterClient.report_external_kv_blocks(node_id,
 hashes, tier)`` when a scheduler or sidecar reports on behalf of a registered

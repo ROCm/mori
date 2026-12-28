@@ -98,10 +98,7 @@ class MasterServer {
   std::mutex hit_index_gc_cv_mutex_;
   std::condition_variable hit_index_gc_cv_;
 
-  // Client-expiry reaper.  Formerly owned by ClientRegistry; the schedule
-  // (timer + cv) lives here now and the per-tick action is a single
-  // store_->ExpireStaleClients(cutoff) call, where cutoff is on the
-  // system_clock basis so it's comparable to the records' last_heartbeat.
+  // Use system_clock for the reaper cutoff to match client heartbeat timestamps.
   void StartReaper();
   void StopReaper();
   void ReaperLoop();

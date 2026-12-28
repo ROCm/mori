@@ -23,8 +23,8 @@
 
 The only EP-specific part of the C++/JIT binding: load ``libmori_ops_v2.so`` so
 its kernels register into the shared JIT registry, then expose the Plan classes:
-the intranode ``EpDispatchPlan`` / ``EpCombinePlan``, plus the eight internode
-passes in ``EP_INTERNODE_PLANS``. Everything else -- the ABI, the Plan factory,
+the intranode ``EpDispatchPlan`` / ``EpCombinePlan``, the local kernels through
+``local_plan()``, plus the seven internode passes in ``EP_INTERNODE_PLANS``. Everything else -- the ABI, the Plan factory,
 schema-driven arg structs -- is generic and lives in ``mori.jit.v2.plan_api``.
 
 Importing this module loads the library (raising OSError if it is not built),
@@ -74,6 +74,7 @@ class EpDispatchPlan(_EpDispatchJitPlan):
     __doc__ = _EpDispatchJitPlan.__doc__
 
     def __init__(self, **kwargs):
+        _check_lsa_covers_world("ep_dispatch", kwargs)
         self._staging = None
         super().__init__(**kwargs)
         self._fallback_staging = None
@@ -205,17 +206,57 @@ def _caller_stacklevel() -> int:
     return level
 
 
-EpCombinePlan = make_plan("ep_combine")
+_EpCombineJitPlan = make_plan("ep_combine")
 
 
-# The internode sequence. Eight plans rather than two: its dispatch and combine
+class EpCombinePlan(_EpCombineJitPlan):
+    __doc__ = _EpCombineJitPlan.__doc__
+
+    def __init__(self, **kwargs):
+        _check_lsa_covers_world("ep_combine", kwargs)
+        super().__init__(**kwargs)
+
+
+def _check_lsa_covers_world(kernel: str, kwargs: dict) -> None:
+    """Refuse a cco window whose flat VA (the LSA team) misses a rank of the plan."""
+    handle = int(getattr(kwargs.get("arena"), "handle", 0) or 0)
+    world = kwargs.get("world_size", kwargs.get("worldSize"))
+    if not handle or world is None:
+        return
+    from mori.cco.communicator import communicator_of_window
+
+    comm = communicator_of_window(handle)
+    if comm is None:
+        return
+    world, lsa = int(world), comm.lsa_size
+    if lsa < world:
+        raise ValueError(
+            f"{kernel}: the window maps only the {lsa} ranks of this rank's LSA team, "
+            f"not all {world}; ranks on other hosts join it only on a ready UALink vPOD, "
+            "else use the internode path"
+        )
+
+
+# The local kernels (local_expert_count, the StdMoE converts), made on first use so
+# a library built without them still serves dispatch and combine.
+LOCAL_PLANS = ("ep_local_expert_count", "ep_convert_dispatch", "ep_convert_combine")
+_local_plans = {}
+
+
+def local_plan(name):
+    """The Plan class of local kernel `name`, or None if the library lacks it."""
+    if name not in _local_plans:
+        _local_plans[name] = make_plan(name) if name in registered_plans() else None
+    return _local_plans[name]
+
+
+# The internode sequence. Seven plans rather than two: its dispatch and combine
 # are several passes each, and each pass is its own module. Both name tables must
 # match the C++ enums, which are now v2's own -- EpInterNodeDType and
 # EpQuantType, both in ep_internode_cfg.hpp.
 INTERNODE_DTYPES = {"bf16": 0, "f32": 1, "fp8_fnuz": 2, "fp8_ocp": 3, "fp4": 4}
 INTERNODE_QUANT_TYPES = {
     "none": 0,
-    "fp8directcast": 1,
     "fp8blockwisequant": 2,
     "fp4blockwisequant": 3,
 }
@@ -229,7 +270,6 @@ EP_INTERNODE_PLANS = {
         "dispatch",
         "dispatch_ll",
         "combinesync",
-        "combinesyncbarrier",
         "combine",
         "combine_ll",
         "combineall",
@@ -264,3 +304,53 @@ EP_ASYNCLL_PLANS = {
         "combine_recvtransfer_lsa",
     )
 }
+
+# The segmented passes (EpDispatchCombineConfig.async_ll_recv_layout), made on first
+# use so a host library built without them still serves every other op.
+_ASYNCLL_SEG_PASSES = frozenset(
+    {
+        "dispatch_sendcopy_seg",
+        "dispatch_sendtransfer_seg",
+        "dispatch_recvfinalize_seg",
+        "combine_sendtransfer_seg",
+        "combine_recvcopy_seg",
+    }
+)
+_asyncll_seg_plans = {}
+
+
+def asyncll_plan(name):
+    """The Plan class of AsyncLL pass `name`."""
+    if name not in _ASYNCLL_SEG_PASSES:
+        return EP_ASYNCLL_PLANS[name]
+    plan = _asyncll_seg_plans.get(name)
+    if plan is None:
+        plan = make_plan(f"ep_asyncll_{name}", enums=_INTERNODE_ENUMS)
+        _asyncll_seg_plans[name] = plan
+    return plan
+
+
+# v2_sdma passes (ep_v2sdma_spec.cpp, internode Args schema), made on first use.
+V2SDMA_PASSES = (
+    "dispatch",
+    "dispatch_small",
+    "dispatch_dual",
+    "combine_send",
+    "combine_send_fold",
+    "combine_recv",
+    "combine_recv_fold",
+    "combine_stream",
+    "combine_stream_fold",
+)
+_v2sdma_plans = {}
+
+
+def v2sdma_plan(name):
+    """The Plan class of v2_sdma pass `name` (V2SDMA_PASSES)."""
+    if name not in V2SDMA_PASSES:
+        raise KeyError(f"unknown v2_sdma pass {name!r}; have {V2SDMA_PASSES}")
+    plan = _v2sdma_plans.get(name)
+    if plan is None:
+        plan = make_plan(f"ep_v2sdma_{name}", enums=_INTERNODE_ENUMS)
+        _v2sdma_plans[name] = plan
+    return plan

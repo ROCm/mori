@@ -26,13 +26,16 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "mori/io/env.hpp"
 #include "mori/io/logging.hpp"
@@ -53,6 +56,21 @@ namespace io {
 
 namespace {
 
+uint64_t NewIncarnation() {
+  uint64_t id = 0;
+  try {
+    std::random_device rd;
+    id = (static_cast<uint64_t>(rd()) << 32) ^ rd();
+  } catch (const std::exception&) {
+  }
+  // Without a random device, the clock and pid still differ between incarnations.
+  if (id == 0) {
+    id = static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count()) ^
+         (static_cast<uint64_t>(getpid()) << 40);
+  }
+  return id != 0 ? id : 1;
+}
+
 template <typename... Args>
 inline void LogTransferFailure(const std::shared_ptr<internal::IoCallDiagnostics>& diagnostics,
                                const char* fmt, Args&&... args) {
@@ -69,6 +87,28 @@ inline void LogTransferFailure(const std::shared_ptr<internal::IoCallDiagnostics
   } else {
     MORI_IO_ERROR(fmt, std::forward<Args>(args)...);
   }
+}
+
+std::string NoBackendReason(
+    const std::unordered_map<BackendType, std::unique_ptr<Backend>>& backends,
+    const MemoryDesc& local, const MemoryDesc& remote) {
+  if (backends.empty()) return "No backend created, create a backend first";
+  const char* location = local.loc == MemoryLocationType::GPU   ? "GPU"
+                         : local.loc == MemoryLocationType::CPU ? "CPU"
+                                                                : "Unknown";
+  std::string message = "No backend can handle local mem " + std::to_string(local.id) + " (" +
+                        location + " " + std::to_string(local.deviceId) + ") -> engine " +
+                        remote.engineKey + " mem " + std::to_string(remote.id) + ": ";
+  const char* separator = "";
+  for (auto type : {BackendType::XGMI, BackendType::FABRIC, BackendType::RDMA, BackendType::OFI,
+                    BackendType::TCP}) {
+    auto it = backends.find(type);
+    if (it == backends.end()) continue;
+    message +=
+        separator + sim::BackendTypeName(type) + ": " + it->second->RejectReason(local, remote);
+    separator = "; ";
+  }
+  return message;
 }
 
 std::string QueryDeviceBusId(int deviceId) {
@@ -184,6 +224,7 @@ IOEngine::IOEngine(EngineKey key, IOEngineConfig config) : config(config) {
   desc.host = config.host;
   desc.port = config.port;
   desc.pid = static_cast<int>(getpid());
+  desc.incarnation = NewIncarnation();
   // RAS starts with the process's first engine. Built out, disabled, or failed to start, it
   // returns nullptr and the engine advertises no RAS endpoint.
   if (ras::RasRuntime* rt =
@@ -200,6 +241,19 @@ IOEngine::~IOEngine() {
 }
 
 void IOEngine::CreateBackend(BackendType type, const BackendConfig& beConfig) {
+  std::unique_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  std::vector<BackendType> existing;
+  for (const auto& it : backends) existing.push_back(it.first);
+  CreateBackendLocked(type, beConfig);
+  // Memory registered before this call goes to the backends it added (an RDMA backend may
+  // add XGMI too), as RegisterMemory gives later memory to every backend.
+  for (auto& it : backends) {
+    if (std::find(existing.begin(), existing.end(), it.first) != existing.end()) continue;
+    for (auto& mem : mems_) it.second->RegisterMemory(mem.second);
+  }
+}
+
+void IOEngine::CreateBackendLocked(BackendType type, const BackendConfig& beConfig) {
   if (sim::IsEnabled()) {
     CreateSimBackend(type, beConfig);
     return;
@@ -447,9 +501,15 @@ void IOEngine::EnsureXgmiBackendCreatedIfSupported() {
 }
 
 void IOEngine::RemoveBackend(BackendType type) {
+  std::unique_lock<std::shared_mutex> backendsGuard(backendsMu_);
   backends.erase(type);
   desc.backendDescs.erase(type);
   InvalidateRouteCache();
+}
+
+EngineDesc IOEngine::GetEngineDesc() const {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  return desc;
 }
 
 void IOEngine::CaptureBackendDesc(BackendType type) {
@@ -459,21 +519,154 @@ void IOEngine::CaptureBackendDesc(BackendType type) {
   }
 }
 
+namespace {
+
+// False when the two descriptions of a key cannot be of one process.
+bool SameProcess(const EngineDesc& a, const EngineDesc& b) {
+  if (a.incarnation != 0 && b.incarnation != 0) return a.incarnation == b.incarnation;
+  // One is from an engine older than the incarnation: what stays fixed while a process
+  // lives. Not the port, set when the RDMA backend is created, nor the backend descriptors,
+  // which grow as backends are created.
+  return a.nodeId == b.nodeId && a.hostname == b.hostname && a.host == b.host && a.pid == b.pid &&
+         a.ras == b.ras;
+}
+
+}  // namespace
+
+IOEngine::RegistrationGuard::RegistrationGuard(IOEngine* engine, const EngineKey& key)
+    : engine_(engine), key_(key) {
+  {
+    std::lock_guard<std::mutex> lock(engine_->remoteEnginesMu_);
+    std::shared_ptr<std::mutex>& mu = engine_->registrationMu_[key_];
+    if (!mu) mu = std::make_shared<std::mutex>();
+    mu_ = mu;
+  }
+  mu_->lock();
+}
+
+IOEngine::RegistrationGuard::~RegistrationGuard() {
+  mu_->unlock();
+  // Guards take and give up their copy under remoteEnginesMu_, so a count of one here means
+  // the map holds the only one: no thread holds the key's lock or waits for it.
+  std::lock_guard<std::mutex> lock(engine_->remoteEnginesMu_);
+  mu_.reset();
+  auto it = engine_->registrationMu_.find(key_);
+  if (it != engine_->registrationMu_.end() && it->second.use_count() == 1) {
+    engine_->registrationMu_.erase(it);
+  }
+}
+
 void IOEngine::RegisterRemoteEngine(const EngineDesc& remote) {
+  RegistrationGuard keyGuard(this, remote.key);
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  std::optional<EngineDesc> replaced;
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    auto it = remoteEngines_.find(remote.key);
+    if (it != remoteEngines_.end() && !SameProcess(it->second, remote)) replaced = it->second;
+  }
+  if (replaced.has_value()) {
+    // The connections, memory regions and mappings kept for the key are the old process's.
+    MORI_IO_WARN(
+        "Remote engine {} is registered again for another process ({}:{} pid {}, was {}:{} pid "
+        "{}) without being deregistered; deregistering the old one first",
+        remote.key, remote.host, remote.port, remote.pid, replaced->host, replaced->port,
+        replaced->pid);
+    DeregisterRemoteEngineLocked(*replaced);
+  }
   for (auto& it : backends) {
     it.second->RegisterRemoteEngine(remote);
   }
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    remoteEngines_[remote.key] = remote;
+  }
   InvalidateRouteCache();
+  if (ras::RasRuntime* rt = ras::RasRuntime::Get()) {
+    const RasDesc& r = remote.ras;
+    rt->Enqueue(ras::PeerAdded{desc.key, remote.key, remote.nodeId, remote.hostname, remote.pid,
+                               ras::RasEndpoint{r.host, r.port, r.token, {r.uuidHi, r.uuidLo}}});
+  }
   MORI_IO_INFO("Register remote engine {} node_id {} hostname {}", remote.key.c_str(),
                remote.nodeId.c_str(), remote.hostname.c_str());
 }
 
 void IOEngine::DeregisterRemoteEngine(const EngineDesc& remote) {
+  RegistrationGuard keyGuard(this, remote.key);
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    auto it = remoteEngines_.find(remote.key);
+    if (it != remoteEngines_.end() && !SameProcess(it->second, remote)) {
+      // The key was registered over since: this is a late cleanup of the old process, and
+      // the backends' state for the key is the new one's.
+      MORI_IO_WARN(
+          "Not deregistering remote engine {} for {}:{} pid {}: the key is registered for "
+          "another process ({}:{} pid {})",
+          remote.key, remote.host, remote.port, remote.pid, it->second.host, it->second.port,
+          it->second.pid);
+      return;
+    }
+  }
+  DeregisterRemoteEngineLocked(remote);
+}
+
+void IOEngine::DeregisterRemoteEngineLocked(const EngineDesc& remote) {
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    remoteEngines_.erase(remote.key);
+  }
   for (auto& it : backends) {
     it.second->DeregisterRemoteEngine(remote);
   }
   InvalidateRouteCache();
+  if (ras::RasRuntime* rt = ras::RasRuntime::Get()) {
+    rt->Enqueue(ras::PeerRemoved{desc.key, remote.key});
+  }
   MORI_IO_INFO("Deregister remote engine {}", remote.key.c_str());
+}
+
+FenceResult IOEngine::FenceRemoteEngine(const EngineKey& remote) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  FenceResult total;
+  std::string unsupported;
+  for (auto& it : backends) {
+    FenceResult part = it.second->FenceRemoteEngine(remote);
+    if (!part.supported) {
+      // Skipped: it has no path from the peer. One with a path it cannot cut (XGMI, OFI,
+      // fabric) reports it as a failed endpoint instead, which keeps the result not ok.
+      continue;
+    }
+    total.supported = true;
+    total.endpointsFenced += part.endpointsFenced;
+    total.endpointsFailed += part.endpointsFailed;
+    total.transfersFailed += part.transfersFailed;
+    total.peerKnown = total.peerKnown || part.peerKnown;
+    if (!part.message.empty()) {
+      if (!total.message.empty()) total.message += "; ";
+      total.message += part.message;
+    }
+  }
+  if (total.supported && !total.peerKnown) {
+    if (!total.message.empty()) total.message += "; ";
+    total.message += "no connection with engine " + remote +
+                     " was ever seen and it is not registered: is the key right?";
+  }
+  MORI_IO_INFO(
+      "Fence remote engine {}: supported={} known={} fenced={} failed={} transfers_failed={}",
+      remote.c_str(), total.supported, total.peerKnown, total.endpointsFenced,
+      total.endpointsFailed, total.transfersFailed);
+  return total;
+}
+
+bool IOEngine::UnfenceRemoteEngine(const EngineKey& remote) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  bool wasFenced = false;
+  for (auto& it : backends) {
+    wasFenced = it.second->UnfenceRemoteEngine(remote) || wasFenced;
+  }
+  MORI_IO_INFO("Unfence remote engine {}: was_fenced={}", remote.c_str(), wasFenced);
+  return wasFenced;
 }
 
 MemoryDesc IOEngine::RegisterMemory(void* data, size_t size, int device, MemoryLocationType loc) {
@@ -492,21 +685,55 @@ MemoryDesc IOEngine::RegisterMemory(void* data, size_t size, int device, MemoryL
     memDesc.numaNode = DetectNumaNode(data);
   }
 
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     it.second->RegisterMemory(memDesc);
   }
-
-  memPool.insert({memDesc.id, memDesc});
+  {
+    std::lock_guard<std::mutex> lock(memsMu_);
+    mems_[memDesc.id] = memDesc;
+  }
   MORI_IO_TRACE("Register memory address {} size {} device {} loc {} with id {}", data, size,
                 device, static_cast<uint32_t>(loc), memDesc.id);
   return memDesc;
 }
 
+MemoryDesc IOEngine::RegisterFabricMemory(void* data, size_t size, int device,
+                                          const MemoryDesc& exported) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  auto backend = backends.find(BackendType::FABRIC);
+  if (backends.size() != 1 || backend == backends.end() || data == nullptr || size == 0)
+    throw std::invalid_argument("adopted memory requires a FABRIC-only engine and valid local VA");
+  if (size > exported.size ||
+      std::all_of(exported.fabricHandle.begin(), exported.fabricHandle.end(),
+                  [](char b) { return b == 0; }))
+    throw std::invalid_argument(
+        "adopted memory requires a FABRIC token covering the requested range");
+  MemoryDesc memory = exported;
+  memory.engineKey = desc.key;
+  memory.id = nextMemUid.fetch_add(1, std::memory_order_relaxed);
+  memory.deviceId = device;
+  memory.deviceBusId = QueryDeviceBusId(device);
+  memory.data = reinterpret_cast<uintptr_t>(data);
+  memory.size = size;
+  memory.loc = MemoryLocationType::GPU;
+  backend->second->RegisterMemory(memory);
+  {
+    std::lock_guard<std::mutex> lock(memsMu_);
+    mems_[memory.id] = memory;
+  }
+  return memory;
+}
+
 void IOEngine::DeregisterMemory(const MemoryDesc& desc) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     it.second->DeregisterMemory(desc);
   }
-  memPool.erase(desc.id);
+  {
+    std::lock_guard<std::mutex> lock(memsMu_);
+    mems_.erase(desc.id);
+  }
   MORI_IO_TRACE("Deregister memory {} at address {}", desc.id, desc.data);
 }
 
@@ -541,30 +768,26 @@ Backend* IOEngine::SelectBackend(const MemoryDesc& local, const MemoryDesc& remo
 
   // Next prefer FABRIC: cross-node GPU pairs in the same scale-up domain (vPOD)
   // reachable over the UALink super-node fabric, which is faster than RDMA.
+  std::string fabricReason;
   auto fabricIt = backends.find(BackendType::FABRIC);
-  if (fabricIt != backends.end() && fabricIt->second->CanHandle(local, remote)) {
-    UpdateRouteCache(routeKey, BackendType::FABRIC);
-    return fabricIt->second.get();
+  if (fabricIt != backends.end()) {
+    fabricReason = fabricIt->second->RejectReason(local, remote);
+    if (fabricReason.empty()) {
+      UpdateRouteCache(routeKey, BackendType::FABRIC);
+      return fabricIt->second.get();
+    }
   }
 
-  auto rdmaIt = backends.find(BackendType::RDMA);
-  if (rdmaIt != backends.end() && rdmaIt->second->CanHandle(local, remote)) {
-    UpdateRouteCache(routeKey, BackendType::RDMA);
-    return rdmaIt->second.get();
-  }
-
-#ifdef MORI_USE_LIBFABRIC
-  auto ofiIt = backends.find(BackendType::OFI);
-  if (ofiIt != backends.end() && ofiIt->second->CanHandle(local, remote)) {
-    UpdateRouteCache(routeKey, BackendType::OFI);
-    return ofiIt->second.get();
-  }
-#endif
-
-  auto tcpIt = backends.find(BackendType::TCP);
-  if (tcpIt != backends.end() && tcpIt->second->CanHandle(local, remote)) {
-    UpdateRouteCache(routeKey, BackendType::TCP);
-    return tcpIt->second.get();
+  for (auto type : {BackendType::RDMA, BackendType::OFI, BackendType::TCP}) {
+    auto it = backends.find(type);
+    if (it != backends.end() && it->second->CanHandle(local, remote)) {
+      UpdateRouteCache(routeKey, type);
+      if (!fabricReason.empty()) {
+        MORI_IO_INFO("FABRIC not used for local mem {} -> engine {} mem {}: {}; using {}", local.id,
+                     remote.engineKey, remote.id, fabricReason, sim::BackendTypeName(type));
+      }
+      return it->second.get();
+    }
   }
 
   // No backend can handle this pair (e.g. cross-node under XGMI-only fallback).
@@ -590,15 +813,15 @@ std::optional<BackendType> IOEngine::QueryRouteCache(const RouteCacheKey& key) c
   return it->second;
 }
 
-#define SELECT_BACKEND_AND_RETURN_IF_NONE(local, remote, status, backend)     \
-  backend = SelectBackend(local, remote);                                     \
-  if (backend == nullptr) {                                                   \
-    if (status != nullptr) {                                                  \
-      status->Update(StatusCode::ERR_BAD_STATE,                               \
-                     "No available backend found, create backend first");     \
-    }                                                                         \
-    MORI_IO_ERROR("No available backend found, please create backend first"); \
-    return;                                                                   \
+#define SELECT_BACKEND_AND_RETURN_IF_NONE(local, remote, status, backend) \
+  backend = SelectBackend(local, remote);                                 \
+  if (backend == nullptr) {                                               \
+    const std::string reason = NoBackendReason(backends, local, remote);  \
+    if (status != nullptr) {                                              \
+      status->Update(StatusCode::ERR_BAD_STATE, reason);                  \
+    }                                                                     \
+    MORI_IO_ERROR("{}", reason);                                          \
+    return;                                                               \
   }
 
 void IOEngine::Read(const MemoryDesc& localDest, size_t localOffset, const MemoryDesc& remoteSrc,
@@ -606,6 +829,7 @@ void IOEngine::Read(const MemoryDesc& localDest, size_t localOffset, const Memor
   MORI_IO_FUNCTION_TIMER;
   std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
   internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine read");
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   Backend* backend = nullptr;
   SELECT_BACKEND_AND_RETURN_IF_NONE(localDest, remoteSrc, status, backend);
   backend->Read(localDest, localOffset, remoteSrc, remoteOffset, size, status, id);
@@ -621,6 +845,7 @@ void IOEngine::Write(const MemoryDesc& localSrc, size_t localOffset, const Memor
   MORI_IO_FUNCTION_TIMER;
   std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
   internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine write");
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   Backend* backend = nullptr;
   SELECT_BACKEND_AND_RETURN_IF_NONE(localSrc, remoteDest, status, backend);
   backend->Write(localSrc, localOffset, remoteDest, remoteOffset, size, status, id);
@@ -643,6 +868,7 @@ void IOEngine::BatchRead(const MemDescVec& localDest, const BatchSizeVec& localO
   assert(batchSize == status.size());
   assert(batchSize == ids.size());
 
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (size_t i = 0; i < batchSize; i++) {
     std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
     internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine batch read");
@@ -672,6 +898,7 @@ void IOEngine::BatchWrite(const MemDescVec& localSrc, const BatchSizeVec& localO
   assert(batchSize == status.size());
   assert(batchSize == ids.size());
 
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (size_t i = 0; i < batchSize; i++) {
     std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
     internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine batch write");
@@ -688,11 +915,13 @@ void IOEngine::BatchWrite(const MemDescVec& localSrc, const BatchSizeVec& localO
 
 std::optional<IOEngineSession> IOEngine::CreateSession(const MemoryDesc& local,
                                                        const MemoryDesc& remote) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   IOEngineSession sess{};
   sess.engine = this;
 
   Backend* backend = SelectBackend(local, remote);
   if (backend == nullptr) {
+    MORI_IO_WARN("{}", NoBackendReason(backends, local, remote));
     return std::nullopt;
   }
   sess.backendSess.reset(backend->CreateSession(local, remote));
@@ -704,6 +933,7 @@ std::optional<IOEngineSession> IOEngine::CreateSession(const MemoryDesc& local,
 }
 
 void IOEngine::LoadScatterGatherModule(const std::string& hsacoPath) {
+  std::unique_lock<std::shared_mutex> backendsGuard(backendsMu_);
   auto it = backends.find(BackendType::XGMI);
   if (it == backends.end()) return;
   // A simulated XGMI backend has no kernels to load.
@@ -713,6 +943,7 @@ void IOEngine::LoadScatterGatherModule(const std::string& hsacoPath) {
 }
 
 void IOEngine::LoadFabricCopyModule(const std::string& hsacoPath) {
+  std::unique_lock<std::shared_mutex> backendsGuard(backendsMu_);
   auto it = backends.find(BackendType::FABRIC);
   if (it == backends.end()) return;
   if (auto* fabric = dynamic_cast<FabricBackend*>(it->second.get())) {
@@ -722,7 +953,7 @@ void IOEngine::LoadFabricCopyModule(const std::string& hsacoPath) {
 
 bool IOEngine::PopInboundTransferStatus(EngineKey remote, TransferUniqueId id,
                                         TransferStatus* status) {
-  // status->SetCode(StatusCode::SUCCESS);
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     bool popped = it.second->PopInboundTransferStatus(remote, id, status);
     if (popped) return true;
@@ -732,6 +963,7 @@ bool IOEngine::PopInboundTransferStatus(EngineKey remote, TransferUniqueId id,
 
 bool IOEngine::PopPeerFailure(PeerFailureEvent* out) {
   if (out == nullptr) return false;
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     if (it.second->PopPeerFailure(out)) return true;
   }

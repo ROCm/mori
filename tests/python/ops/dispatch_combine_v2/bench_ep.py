@@ -49,11 +49,13 @@ graph capture, because ITERS pairs are ~10 ms against a 50 ms sampling tick.
 
     torchrun --standalone --nproc_per_node=8 bench_ep.py
     BACKENDS=flydsl,hip COMB_MODE=pull SWEEP=512,4096 ITERS=200 torchrun ... bench_ep.py
+    BACKENDS=hip,hip@128,hip@256 COMB_MODE=pull torchrun ... bench_ep.py   # dispatch grids
     MORI_SMI_MONITOR=1 MORI_SMI_DURATION=1.0 torchrun ... bench_ep.py
 """
 
 import math
 import os
+import re
 import sys
 import time
 
@@ -62,6 +64,9 @@ import torch.distributed as dist
 
 import mori.cco as cco
 from mori.ops.dispatch_combine_v2 import EpDispatchCombineConfig, EpDispatchCombineOp
+from mori.ops.dispatch_combine_v2.hip_backend import ll128_layout
+from mori.ops.dispatch_combine_v2.quant_types import is_gfx125x, resolve_quant_type
+from mori.tensor_utils import from_gpu_ptr
 
 import _data
 import _report
@@ -99,27 +104,51 @@ COMB_MODE = os.environ.get("COMB_MODE", "push")
 # times the whole phase; the send/recv seam only pays off with real work in it,
 # and this bench has none to put there.
 ASYNC_LL = int(os.environ.get("ASYNC_LL", 0)) == 1
+# V2_SDMA=1: v2_sdma ops (hip backend, own grid: leave DBN/DWPB/CBN unset). Like
+# AsyncLL it pairs each dispatch with the next combine, so PAIRED's rules apply:
+# COMB_MODE=pull, no combine weights, the NaN reply landing and CHECK_REPEAT.
+V2SDMA = int(os.environ.get("V2_SDMA", 0)) == 1
+PAIRED = ASYNC_LL or V2SDMA
 # "sdma" (copy engine, overlappable) or "lsa" (peer stores, faster on one node).
 ASYNC_LL_TRANSPORT = os.environ.get("ASYNC_LL_TRANSPORT", "sdma")
-if COMB_MODE not in ("pull", "push"):
-    raise ValueError(f"COMB_MODE={COMB_MODE!r}: want pull|push")
+# The AsyncLL combine's quant_type (none, fp8_blockwise_1x128, fp8_blockwise_1x32).
+#
+# ASYNC_LL=1 needs COMB_MODE=pull (push hands it a quant type it refuses); its CHECK
+# compares the combined rows only (no combine weights), to fp8 accuracy if quantized.
+ASYNC_LL_QUANT = os.environ.get("ASYNC_LL_QUANT", "none")
+if COMB_MODE not in ("pull", "push", "scatter"):
+    raise ValueError(f"COMB_MODE={COMB_MODE!r}: want pull|push|scatter")
 _PUSH = COMB_MODE == "push"
-PUSH_QUANT = os.environ.get("PUSH_QUANT") or "fp4_blockwise"
-if PUSH_QUANT not in ("fp4_blockwise", "fp4_blockwise_fp32", "fp8_blockwise"):
-    raise ValueError(
-        f"PUSH_QUANT={PUSH_QUANT!r}: want fp4_blockwise|fp4_blockwise_fp32|fp8_blockwise"
-    )
-_PUSH_FP8 = PUSH_QUANT == "fp8_blockwise"
+# COMB_MODE=scatter is the unquantized scatter combine; test_op.py checks it.
+_SCATTER = COMB_MODE == "scatter"
+# COMB_MODE=push is the quantized combine: gfx125x's push, or the gfx942/gfx950
+# scatter. Only the push has a check here; test_op.py checks the scatter.
+_GFX125X = is_gfx125x()
+PUSH_QUANT = resolve_quant_type(
+    os.environ.get("PUSH_QUANT") or "fp4_blockwise", gfx125x=_GFX125X
+)
+_PUSH_FP8 = PUSH_QUANT.startswith("fp8")
 PUSH_QRULE = os.environ.get("PUSH_QRULE")
 if not PUSH_QRULE:
-    PUSH_QRULE = "blk" if PUSH_QUANT == "fp4_blockwise_fp32" else "mx"
-if PUSH_QRULE not in ("mx", "blk") or (_PUSH_FP8 and PUSH_QRULE != "mx"):
+    PUSH_QRULE = "blk" if PUSH_QUANT.endswith("_1x128") else "mx"
+if PUSH_QRULE not in ("mx", "blk") or (_PUSH_FP8 and _GFX125X and PUSH_QRULE != "mx"):
     raise ValueError(
         f"PUSH_QRULE={PUSH_QRULE!r}: want mx|blk (mx only for {PUSH_QUANT})"
     )
 _PUSH_QGROUP = 32 if PUSH_QRULE == "mx" else 128
-_PUSH_WIRE = ((HIDDEN if _PUSH_FP8 else HIDDEN // 2) + HIDDEN // 32 + 127) // 128 * 128
+_PUSH_WIRE = (
+    (
+        (HIDDEN if _PUSH_FP8 else HIDDEN // 2)
+        + (HIDDEN // 32 if _PUSH_QGROUP == 32 else HIDDEN // 128 * 4)
+        + 127
+    )
+    // 128
+    * 128
+)
 CHECK = int(os.environ.get("CHECK", 1))
+if (COMB_MODE == "push" and not _GFX125X) or _SCATTER:
+    CHECK = 0
+# Checked rounds past the first (payload x * 2^k): push, and PAIRED ops back to back.
 CHECK_REPEAT = int(os.environ.get("CHECK_REPEAT", 0))
 PUSH_QCHECK_DEV = int(os.environ.get("PUSH_QCHECK_DEV", 0))
 # ROUTE=rand (default): TOPK distinct experts per token, drawn at random.
@@ -175,11 +204,28 @@ VERIFY_SCOPE = (
         else ("dispatch_bytes+push_bytes" if _PUSH else "dispatch_bytes+combine")
     )
 )
-# Geometry, same spelling as tools/ep_test.sh. Unset = the backend's tuned default.
+# Geometry. Unset = the backend's tuned default.
 _G = {
     k: (int(os.environ[k]) if os.environ.get(k) else None)
     for k in ("DBN", "DWPB", "CBN", "CWPB")
 }
+
+
+def regrid(cfg, common, blocks, warp=None):
+    """cfg with its dispatch blocks set to `blocks` (and warps to `warp` if given);
+    the combine and the bucket edges are kept."""
+    geom = dict(
+        dispatch_block_num=blocks,
+        combine_block_num=cfg.combine_block_num,
+        combine_warp_num_per_block=cfg.combine_warp_num_per_block,
+    )
+    if warp:
+        geom["warp_num_per_block"] = warp
+    if cfg.schedule:
+        geom["schedule"] = tuple(
+            (edge, blocks, warp or dw, cb, cw) for edge, _, dw, cb, cw in cfg.schedule
+        )
+    return EpDispatchCombineConfig(**common, **geom)
 
 
 def main():
@@ -269,11 +315,11 @@ def main():
             .to(dev)
         )
     # Unique destination PEs per token: what an identity expert makes combine sum.
-    U = (
-        torch.zeros(M, world, dtype=torch.bool)
-        .scatter_(1, (idx.cpu().long() // EPR), True)
-        .sum(1)
+    hit = torch.zeros(M, world, dtype=torch.bool).scatter_(
+        1, (idx.cpu().long() // EPR), True
     )
+    U = hit.sum(1)
+    X = U - hit[:, rank].long()
 
     def gather_all(t):
         parts = [torch.empty_like(t.cpu()) for _ in range(world)]
@@ -288,8 +334,18 @@ def main():
     vmm = len(BACKENDS) * 2 * (world * M * HIDDEN * 2 * 2 + (16 << 20)) + (512 << 20)
     comm = cco.Communicator.init(world, rank, obj[0], vmm)
 
-    def build(backend):
-        cfg = EpDispatchCombineConfig(
+    geom_name = re.compile(r"([a-z]+)(?:@([1-9]\d*)(?:x([1-9]\d*))?)?")
+
+    def build(name):
+        """One op per BACKENDS entry; "<backend>@<blocks>[x<warps>]" is regrid() of
+        the plain op (x<warps> defaults to DWPB)."""
+        m = geom_name.fullmatch(name)
+        if not m:
+            raise ValueError(
+                f"BACKENDS entry {name!r}: want <backend>[@<blocks>[x<warps>]]"
+            )
+        backend, blocks, warps = m.group(1), m.group(2), m.group(3)
+        common = dict(
             rank=rank,
             world_size=world,
             hidden_dim=HIDDEN,
@@ -302,15 +358,35 @@ def main():
             scale_dim=SCALE_DIM,
             scale_type_size=SCALE_TS,
             kernel_backend=backend,
+            quant_type=(
+                PUSH_QUANT if _PUSH else (ASYNC_LL_QUANT if ASYNC_LL else "none")
+            ),
+            combine_mode="scatter" if _SCATTER else "gather",
+            async_ll=ASYNC_LL,
+            async_ll_transport=ASYNC_LL_TRANSPORT,
+            v2_sdma=V2SDMA,
+        )
+        cfg = EpDispatchCombineConfig(
+            **common,
             dispatch_block_num=_G["DBN"],
             warp_num_per_block=_G["DWPB"],
             combine_block_num=_G["CBN"],
             combine_warp_num_per_block=_G["CWPB"],
-            quant_type=PUSH_QUANT if _PUSH else "none",
-            async_ll=ASYNC_LL,
-            async_ll_transport=ASYNC_LL_TRANSPORT,
         )
-        return EpDispatchCombineOp(cfg, comm)
+        if blocks:
+            # Both set the grid themselves and would time the plain op's kernels.
+            if PAIRED or (
+                backend == "hip" and _GFX125X and ll128_layout(cfg) is not None
+            ):
+                raise ValueError(
+                    f"BACKENDS entry {name!r}: "
+                    f"{'v2_sdma' if V2SDMA else 'AsyncLL' if ASYNC_LL else 'the gfx1250 LL128 plan for this shape'}"
+                    " sets its own grid, so <backend>@<blocks> does not apply"
+                )
+            cfg = regrid(cfg, common, int(blocks), int(warps) if warps else _G["DWPB"])
+        op = EpDispatchCombineOp(cfg, comm)
+        op.bench_name = name
+        return op
 
     ops = {b: build(b) for b in BACKENDS}
 
@@ -321,7 +397,17 @@ def main():
             f"disp={_DISP_DT} comb=bf16 backends={BACKENDS} modes={MODES} "
             f"iters={ITERS} combine_in={COMBINE_IN} check={CHECK} comb_mode={COMB_MODE}"
             f" route={ROUTE}"
-            + (f" push_quant={PUSH_QUANT} rule={PUSH_QRULE}" if _PUSH else ""),
+            + (f" push_quant={PUSH_QUANT} rule={PUSH_QRULE}" if _PUSH else "")
+            + (
+                f" asyncll_quant={ASYNC_LL_QUANT}"
+                if ASYNC_LL
+                else (
+                    f" v2_sdma=1 v2_sdma_combine="
+                    f"{os.environ.get('MORI_V2_SDMA_COMBINE', 'auto')}"
+                    if V2SDMA
+                    else ""
+                )
+            ),
             flush=True,
         )
 
@@ -394,20 +480,20 @@ def main():
         dist.all_reduce(n)
         if rank == 0 and n[0].item():
             print(
-                f"  [{op.backend_name}] DISPATCH BYTE MISMATCH: "
+                f"  [{op.bench_name}] DISPATCH BYTE MISMATCH: "
                 f"{int(n[0])} rows across {world} ranks",
                 flush=True,
             )
         mt_ok = int(n[4]) == 0 and int(n[5]) == 0 and int(n[6]) == int(n[7])
         if rank == 0:
             print(
-                f"  [{op.backend_name}] METACHECK rows={int(n[7])} idx_bad={int(n[4])} "
+                f"  [{op.bench_name}] METACHECK rows={int(n[7])} idx_bad={int(n[4])} "
                 f"wts_bad={int(n[5])} ctl={int(n[6])} ok={int(mt_ok)}",
                 flush=True,
             )
             if not mt_ok:
                 print(
-                    f"  [{op.backend_name}] DISPATCH BYTE MISMATCH (ids / weights): "
+                    f"  [{op.bench_name}] DISPATCH BYTE MISMATCH (ids / weights): "
                     f"{int(n[4])} / {int(n[5])} rows across {world} ranks, control "
                     f"{int(n[6])} of {int(n[7])}",
                     flush=True,
@@ -415,13 +501,13 @@ def main():
         sc_ok = int(n[1]) == 0 and int(n[2]) == int(n[3])
         if rank == 0 and SCALE_DIM:
             print(
-                f"  [{op.backend_name}] SCALECHECK rows={int(n[3])} bad={int(n[1])} "
+                f"  [{op.bench_name}] SCALECHECK rows={int(n[3])} bad={int(n[1])} "
                 f"ctl={int(n[2])} ok={int(sc_ok)}",
                 flush=True,
             )
             if not sc_ok:
                 print(
-                    f"  [{op.backend_name}] DISPATCH BYTE MISMATCH (scales): "
+                    f"  [{op.bench_name}] DISPATCH BYTE MISMATCH (scales): "
                     f"{int(n[1])} rows across {world} ranks, control {int(n[2])} "
                     f"of {int(n[3])}",
                     flush=True,
@@ -564,6 +650,15 @@ def main():
             )
         return int(n[0]) + int(n[2])
 
+    def bf16_landing(op):
+        get = getattr(op, "push_landing", None)
+        if get is None:
+            return None
+        try:
+            return get()
+        except ValueError:
+            return None
+
     def prime(op, ct, i_, w_, x_, s_=None):
         """One full pair, untimed. Reads total_recv for the host, builds the buffer
         the timed loop will reuse, and with CHECK verifies the result through that
@@ -572,7 +667,8 @@ def main():
         dispatch accumulates into it while only combine clears it, so the next
         combine would stage twice the tokens and run past the arena.
         Returns (total_recv, buf, ok, checked)."""
-        *_, total_t, r = op.dispatch(i_, w_, s_, x_, return_routing=True)
+        route = dict(return_routing=True, max_num_inp_token_across_ranks=ct)
+        *_, total_t, r = op.dispatch(i_, w_, s_, x_, **route)
         lockstep()  # the reverse map is only valid after this barrier
         total = int(total_t.cpu().item())
         dispatch_bad = check_dispatch(op, total, r)
@@ -586,6 +682,16 @@ def main():
             checked = False
         if checked:  # identity expert: stage the dispatched tokens unchanged
             stage.copy_(op.recv_tokens()[:total].to(stage.dtype))
+        if checked and PAIRED:  # NaN landing: a reduce that reads a reply early fails
+            land_inp = "inter_combine_inp"
+            from_gpu_ptr(
+                op.arena.local_ptr(land_inp), (op.arena.size(land_inp),), torch.uint8
+            ).fill_(255)
+            lockstep()
+        land = bf16_landing(op) if checked else None
+        if land is not None:
+            land.zero_()
+            lockstep()
         if push_checked:
             stage.copy_(push_quant_rows(total, r))
             op.push_landing().zero_()
@@ -597,7 +703,11 @@ def main():
         else:
             buf = stage
         out, outw = op.combine(
-            buf, weights=w_ if checked and not _PUSH else None, routing=r
+            buf,
+            weights=(
+                w_ if checked and not _PUSH and land is None and not PAIRED else None
+            ),
+            routing=r,
         )
         lockstep()
         if dispatch_bad:
@@ -605,7 +715,7 @@ def main():
         if push_checked:
             ok = check_push_quant(out, ct) == 0
             for k in range(1, CHECK_REPEAT + 1):
-                *_, total_t, r = op.dispatch(i_, w_, s_, x_, return_routing=True)
+                *_, total_t, r = op.dispatch(i_, w_, s_, x_, **route)
                 lockstep()
                 assert int(total_t.cpu().item()) == total, (
                     int(total_t.cpu().item()),
@@ -620,7 +730,9 @@ def main():
         if not checked:
             return total, buf, True, bool(CHECK)
         exp = U[:ct].view(ct, 1).float() * inp[:ct].float().cpu()
-        lossy = _DISP_DT is torch.float8_e4m3fn
+        lossy = _DISP_DT is torch.float8_e4m3fn or (
+            ASYNC_LL and ASYNC_LL_QUANT != "none"
+        )
         atol, rtol = (1.0, 1.5e-1) if lossy else (2e-2, 2e-2)
         bad = torch.tensor(
             [0 if torch.allclose(out.float().cpu(), exp, atol=atol, rtol=rtol) else 1]
@@ -628,11 +740,37 @@ def main():
         dist.all_reduce(bad)
         if rank == 0 and bad.item():
             print(
-                f"  ct={ct:<5d} [{op.backend_name}] CHECK FAIL "
+                f"  ct={ct:<5d} [{op.bench_name}] CHECK FAIL "
                 f"({int(bad.item())}/{world} ranks, identity expert, U in "
                 f"[{int(U[:ct].min())},{int(U[:ct].max())}])",
                 flush=True,
             )
+        if PAIRED:  # no weights; repeats with no lockstep, so a stale reply shows
+            rep = torch.zeros(1, dtype=torch.int64)
+            for k in range(1, CHECK_REPEAT + 1):
+                *_, r = op.dispatch(i_, w_, s_, x_, **route)
+                buf.copy_(op.recv_tokens()[:total].to(buf.dtype) * float(2**k))
+                out, _ = op.combine(buf, routing=r)
+                got = out.float().cpu() / 2**k
+                rep += not torch.allclose(got, exp, atol=atol, rtol=rtol)
+            dist.all_reduce(rep)
+            if rank == 0 and rep.item():
+                print(
+                    f"  ct={ct:<5d} [{op.backend_name}] CHECK_REPEAT FAIL "
+                    f"({int(rep.item())} rank-rounds)",
+                    flush=True,
+                )
+            return total, buf, bad.item() == 0 and rep.item() == 0, True
+        if land is not None:
+            *_, total_t, r = op.dispatch(i_, w_, s_, x_, **route)
+            lockstep()
+            assert int(total_t.cpu().item()) == total, (
+                int(total_t.cpu().item()),
+                total,
+            )
+            stage.copy_(op.recv_tokens()[:total].to(stage.dtype))
+            _, outw = op.combine(stage, weights=w_, routing=r)
+            lockstep()
         w_ref = wts[:ct].float().cpu()
         ew = U[:ct].view(ct, 1).float() * w_ref
         gw = outw.float().cpu()
@@ -645,7 +783,7 @@ def main():
         wt_ok = int(nw[0]) == 0 and int(nw[1]) == int(nw[2])
         if rank == 0:
             print(
-                f"  [{op.backend_name}] WTSCHECK rows={int(nw[2])} bad={int(nw[0])} "
+                f"  [{op.bench_name}] WTSCHECK rows={int(nw[2])} bad={int(nw[0])} "
                 f"ctl={int(nw[1])} ok={int(wt_ok)}",
                 flush=True,
             )
@@ -1019,6 +1157,7 @@ def main():
     for ct in SWEEP:
         i_, w_, x_ = inp[:ct], wts[:ct], idx[:ct]
         s_ = scales[:ct] if SCALE_DIM else None
+        route = dict(return_routing=True, max_num_inp_token_across_ranks=ct)
         for name, op in ops.items():
             points += 1
             total, buf, ok, was_checked = prime(op, ct, i_, w_, x_, s_)
@@ -1035,7 +1174,7 @@ def main():
 
             def one_pair():
                 """A layer's two all2all legs, in order, nothing in between."""
-                *_, r = op.dispatch(i_, w_, s_, x_, return_routing=True)
+                *_, r = op.dispatch(i_, w_, s_, x_, **route)
                 op.combine(buf, routing=r)
 
             def capture_pair():
@@ -1044,7 +1183,7 @@ def main():
                 combine graph was captured against that handle."""
                 gd = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(gd):
-                    *_, r_cap = op.dispatch(i_, w_, s_, x_, return_routing=True)
+                    *_, r_cap = op.dispatch(i_, w_, s_, x_, **route)
                 lockstep()
                 gc = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(gc):
@@ -1055,7 +1194,7 @@ def main():
             held = [None]  # eager's combine needs the handle its dispatch produced
 
             def eager_d():
-                *_, r = op.dispatch(i_, w_, s_, x_, return_routing=True)
+                *_, r = op.dispatch(i_, w_, s_, x_, **route)
                 held[0] = r
 
             def eager_legs():
@@ -1068,31 +1207,35 @@ def main():
                     capture_pair if mode == "graph" else eager_legs,
                     eager_legs,
                 )
-                got = torch.tensor([d_us, c_us, float(total)], dtype=torch.float64)
+                got = torch.tensor(
+                    [d_us, c_us, float(total), float(X[:ct].sum())],
+                    dtype=torch.float64,
+                )
                 dist.all_reduce(got)
                 n = world
                 d_us_m, c_us_m = float(got[0]) / n, float(got[1]) / n
                 recv_m = float(got[2]) / n
+                switch_m = float(got[3]) / n
                 # Bytes off one rank over that leg's time, BOTH cross-rank means,
                 # so the reported bandwidth follows from the recv_tokens and us
                 # this same row reports. Mixing a local byte count with a mean
                 # time gave a row whose columns did not agree with each other,
                 # and recv counts vary between ranks with the routing. The legs
                 # differ whenever dispatch is narrower than combine.
-                d_bw = (
-                    recv_m
-                    * (HIDDEN * _DISP_NBYTES + SCALE_DIM * SCALE_TS)
-                    / (1000**3)
-                    / (d_us_m / 1e6)
-                )
+                d_row = HIDDEN * _DISP_NBYTES + SCALE_DIM * SCALE_TS
+                d_bw = recv_m * d_row / (1000**3) / (d_us_m / 1e6)
                 c_row = _PUSH_WIRE if _PUSH else HIDDEN * 2
                 c_bw = recv_m * c_row / (1000**3) / (c_us_m / 1e6)
+                d_bus = switch_m * d_row / (1000**3) / (d_us_m / 1e6)
+                c_bus = switch_m * c_row / (1000**3) / (c_us_m / 1e6)
                 if rank == 0:
                     print(
                         f"  ct={ct:<5d} [{name}/{mode}] "
                         f"dispatch {got[0]/n:7.1f} us ({d_bw:6.1f} GB/s)  "
                         f"combine {got[1]/n:7.1f} us ({c_bw:6.1f} GB/s)  "
-                        f"pair {(got[0]+got[1])/n:7.1f} us  recv~{got[2]/n:.0f}",
+                        f"pair {(got[0]+got[1])/n:7.1f} us  recv~{got[2]/n:.0f}  "
+                        f"bus dispatch {d_bus:6.1f} GB/s combine {c_bus:6.1f} GB/s "
+                        f"switch~{switch_m:.0f}",
                         flush=True,
                     )
                 lockstep()
@@ -1104,6 +1247,11 @@ def main():
                     run_c,
                 )
                 lockstep()
+                # The state the timed rounds left: one more checked prime.
+                recheck = (
+                    not (was_checked and PAIRED) or prime(op, ct, i_, w_, x_, s_)[2]
+                )
+                failures += not recheck
                 if rank == 0:
                     rows.append(
                         dict(
@@ -1114,8 +1262,16 @@ def main():
                             pair_us=round(d_us_m + c_us_m, 2),
                             dispatch_gbps=round(d_bw, 1),
                             combine_gbps=round(c_bw, 1),
+                            switch_tokens=round(switch_m),
+                            dispatch_bus_gbps=round(d_bus, 1),
+                            combine_bus_gbps=round(c_bus, 1),
                             verified=VERIFY_SCOPE,
                             **clocks(smi),
+                            **(
+                                {}
+                                if recheck
+                                else {"err_msg": "re-check after timing failed"}
+                            ),
                         )
                     )
 

@@ -34,9 +34,12 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 
+#include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/io/env.hpp"
 #include "mori/io/logging.hpp"
 #include "mori/utils/host_utils.hpp"
@@ -182,7 +185,8 @@ void ArmTransferCompletion(TransferStatus* status, hipEvent_t event, int eventDe
 XgmiBackendSession::XgmiBackendSession(const XgmiBackendConfig& config, void* localAddr,
                                        void* remoteAddr, int localDevice, int remoteDevice,
                                        bool isIpcSession, XgmiBackend* backend,
-                                       StreamPool* streamPool, EventPool* eventPool)
+                                       StreamPool* streamPool, EventPool* eventPool,
+                                       std::shared_ptr<XgmiPeerState> peer)
     : config(config),
       localAddr(localAddr),
       remoteAddr(remoteAddr),
@@ -191,10 +195,30 @@ XgmiBackendSession::XgmiBackendSession(const XgmiBackendConfig& config, void* lo
       isIpcSession(isIpcSession),
       backend(backend),
       streamPool(streamPool),
-      eventPool(eventPool) {}
+      eventPool(eventPool),
+      peer(std::move(peer)) {}
+
+namespace {
+
+constexpr const char* kDeregisteredText =
+    "XGMI: the remote engine was deregistered; create a new session after registering it again";
+
+// Held while a transfer is issued, so a deregistration of the engine waits for it before
+// closing the mapping it copies to or from.
+std::shared_lock<std::shared_mutex> LockPeer(const std::shared_ptr<XgmiPeerState>& peer) {
+  return peer ? std::shared_lock<std::shared_mutex>(peer->mu)
+              : std::shared_lock<std::shared_mutex>();
+}
+
+}  // namespace
 
 void XgmiBackendSession::ReadWrite(size_t localOffset, size_t remoteOffset, size_t size,
                                    TransferStatus* status, TransferUniqueId id, bool isRead) {
+  auto peerLock = LockPeer(peer);
+  if (peer && peer->deregistered) {
+    status->Update(StatusCode::ERR_BAD_STATE, kDeregisteredText);
+    return;
+  }
   ScopedHipDeviceGuard deviceGuard;
   const int srcDevice = isRead ? remoteDevice : localDevice;
   const int dstDevice = isRead ? localDevice : remoteDevice;
@@ -255,6 +279,11 @@ void XgmiBackendSession::ReadWrite(size_t localOffset, size_t remoteOffset, size
 void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeVec& remoteOffsets,
                                         const SizeVec& sizes, TransferStatus* status,
                                         TransferUniqueId id, bool isRead) {
+  auto peerLock = LockPeer(peer);
+  if (peer && peer->deregistered) {
+    status->Update(StatusCode::ERR_BAD_STATE, kDeregisteredText);
+    return;
+  }
   ScopedHipDeviceGuard deviceGuard;
   size_t batchSize = sizes.size();
   assert(batchSize == localOffsets.size());
@@ -340,29 +369,50 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
     size_t numSegs = segments.size();
     size_t metaBytes = numSegs * sizeof(size_t) * 3;
 
-    std::vector<size_t> hostMeta(numSegs * 3);
-    size_t* hSrcOff = hostMeta.data();
-    size_t* hDstOff = hostMeta.data() + numSegs;
-    size_t* hSizes = hostMeta.data() + numSegs * 2;
+    // Keep the upload and its kernel together on this stream, so that stream order
+    // protects the device buffer. Other streams can submit independently. Only an
+    // oversized batch, or a stream without a buffer, allocates device memory.
+    XgmiBackend::ScatterGatherBuffer* buffer = nullptr;
+    std::unique_lock<std::mutex> submit;
+    if (numSegs <= XgmiBackend::ScatterGatherBuffer::kMaxSegments) {
+      auto& slot = backend->GetScatterGatherBuffer(stream);
+      submit = std::unique_lock<std::mutex>(slot.mu);
+      if (slot.Init()) {
+        buffer = &slot;
+      } else {
+        submit.unlock();
+      }
+    }
+
+    // While the previous upload still reads the pinned area, upload from pageable
+    // memory instead: hipMemcpyAsync has read it when it returns.
+    size_t* pinned = buffer ? buffer->AcquireHost() : nullptr;
+    std::vector<size_t> hostMeta(pinned ? 0 : numSegs * 3);
+    size_t* hSrcOff = pinned ? pinned : hostMeta.data();
+    size_t* hDstOff = hSrcOff + numSegs;
+    size_t* hSizes = hDstOff + numSegs;
     for (size_t i = 0; i < numSegs; ++i) {
       hSrcOff[i] = isRead ? segments[i].remoteOff : segments[i].localOff;
       hDstOff[i] = isRead ? segments[i].localOff : segments[i].remoteOff;
       hSizes[i] = segments[i].sz;
     }
 
-    size_t* dMeta = nullptr;
-    err = hipMalloc(&dMeta, metaBytes);
-    if (err != hipSuccess) {
+    size_t* dMeta = buffer ? buffer->device : nullptr;
+    if (!buffer && hipMalloc(&dMeta, metaBytes) != hipSuccess) {
       MORI_IO_WARN("XGMI: scatter/gather metadata alloc failed, falling back to hipMemcpy");
       useKernel = false;
     }
 
     if (useKernel) {
-      err = hipMemcpyAsync(dMeta, hostMeta.data(), metaBytes, hipMemcpyHostToDevice, stream);
+      err = hipMemcpyAsync(dMeta, hSrcOff, metaBytes, hipMemcpyHostToDevice, stream);
       if (err != hipSuccess) {
-        (void)hipFree(dMeta);
+        if (!buffer) (void)hipFree(dMeta);
         MORI_IO_WARN("XGMI: scatter/gather metadata upload failed, falling back to hipMemcpy");
         useKernel = false;
+      } else if (pinned && hipEventRecord(buffer->uploaded, stream) != hipSuccess) {
+        // The upload was submitted but we cannot tell when the pinned area is reusable.
+        buffer->hostUsable = false;
+        MORI_IO_WARN("XGMI: cannot track metadata upload, no longer using pinned staging");
       }
     }
 
@@ -384,23 +434,29 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
         status->Update(
             StatusCode::ERR_GPU_OP,
             std::string("XGMI: scatter/gather kernel launch failed: ") + hipGetErrorString(err));
-        (void)hipFree(dMeta);
+        if (!buffer) (void)hipFree(dMeta);
         eventPool->PutEvent(event, kernelDevice);
         return;
       }
 
       err = hipEventRecord(event, stream);
       if (err != hipSuccess) {
+        // The kernel was submitted. Drain its accesses before reporting failure.
+        if (buffer) (void)hipStreamSynchronize(stream);
         status->Update(StatusCode::ERR_GPU_OP,
                        std::string("XGMI: hipEventRecord failed: ") + hipGetErrorString(err));
-        (void)hipFree(dMeta);
+        if (!buffer) (void)hipFree(dMeta);
         eventPool->PutEvent(event, kernelDevice);
         return;
       }
 
       status->SetCode(StatusCode::IN_PROGRESS);
-      ArmTransferCompletion(status, event, kernelDevice, eventPool,
-                            [dMeta]() { (void)hipFree(dMeta); });
+      if (buffer) {
+        ArmTransferCompletion(status, event, kernelDevice, eventPool);
+      } else {
+        ArmTransferCompletion(status, event, kernelDevice, eventPool,
+                              [dMeta]() { (void)hipFree(dMeta); });
+      }
       MORI_IO_TRACE("XGMI: Batch transfer via scatter/gather kernel, id={}, segments={}, isRead={}",
                     id, numSegs, isRead);
       return;
@@ -458,7 +514,10 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
                 segments.size(), isRead);
 }
 
-bool XgmiBackendSession::Alive() const { return true; }
+bool XgmiBackendSession::Alive() const {
+  auto peerLock = LockPeer(peer);
+  return !peer || !peer->deregistered;
+}
 
 /* ---------------------------------------------------------------------------------------------- */
 /*                                           XgmiBackend                                          */
@@ -484,6 +543,10 @@ XgmiBackend::XgmiBackend(EngineKey k, const IOEngineConfig& engConfig,
 }
 
 XgmiBackend::~XgmiBackend() {
+  if (!scatterGatherBuffers_.empty()) {
+    streamPool->SynchronizeAll();
+    scatterGatherBuffers_.clear();
+  }
   std::unique_lock<std::shared_mutex> lock(ipcMutex);
   for (auto& entry : remoteIpcHandles) {
     if (entry.second.remappedAddr != nullptr) {
@@ -505,7 +568,56 @@ XgmiBackend::~XgmiBackend() {
   scatterGatherFuncs_.clear();
 }
 
+XgmiBackend::ScatterGatherBuffer::~ScatterGatherBuffer() {
+  if (uploaded) (void)hipEventDestroy(uploaded);
+  if (device) (void)hipFree(device);
+  if (host) (void)hipHostFree(host);
+}
+
+bool XgmiBackend::ScatterGatherBuffer::Init() {
+  if (initialized) return device != nullptr;
+  initialized = true;
+
+  constexpr size_t bytes = kMaxSegments * 3 * sizeof(size_t);
+  if (hipMalloc(&device, bytes) != hipSuccess) {
+    device = nullptr;
+    MORI_IO_WARN("XGMI: cannot cache scatter/gather metadata, using temporary storage");
+    return false;
+  }
+  if (hipEventCreateWithFlags(&uploaded, hipEventDisableTiming) != hipSuccess) {
+    uploaded = nullptr;
+  } else if (hipHostMalloc(reinterpret_cast<void**>(&host), bytes, hipHostMallocDefault) !=
+             hipSuccess) {
+    host = nullptr;
+  }
+  hostUsable = host != nullptr;
+  if (!hostUsable) {
+    MORI_IO_WARN("XGMI: no pinned staging for scatter/gather metadata, using pageable memory");
+  }
+  return true;
+}
+
+size_t* XgmiBackend::ScatterGatherBuffer::AcquireHost() {
+  if (!hostUsable) return nullptr;
+  // Success as well when nothing was uploaded yet.
+  hipError_t err = hipEventQuery(uploaded);
+  if (err == hipSuccess) return host;
+  if (err == hipErrorNotReady) {
+    (void)hipGetLastError();
+  } else {
+    hostUsable = false;
+    MORI_IO_WARN("XGMI: metadata upload query failed: {}", hipGetErrorString(err));
+  }
+  return nullptr;
+}
+
+XgmiBackend::ScatterGatherBuffer& XgmiBackend::GetScatterGatherBuffer(hipStream_t stream) {
+  std::lock_guard<std::mutex> lock(scatterGatherMu_);
+  return scatterGatherBuffers_[stream];
+}
+
 void XgmiBackend::LoadScatterGatherModule(const std::string& hsacoPath) {
+  std::lock_guard<std::mutex> lock(scatterGatherMu_);
   scatterGatherHsacoPath_ = hsacoPath;
   scatterGatherModules_.resize(numDevices, nullptr);
   scatterGatherFuncs_.resize(numDevices, nullptr);
@@ -513,6 +625,7 @@ void XgmiBackend::LoadScatterGatherModule(const std::string& hsacoPath) {
 }
 
 hipFunction_t XgmiBackend::GetScatterGatherFunc(int deviceId) {
+  std::lock_guard<std::mutex> lock(scatterGatherMu_);
   if (scatterGatherHsacoPath_.empty() || deviceId < 0 || deviceId >= numDevices) {
     return nullptr;
   }
@@ -624,6 +737,7 @@ void XgmiBackend::BuildTopologyMap() {
   const fs::path kfdNodes("/sys/class/kfd/kfd/topology/nodes");
   std::error_code ec;
   if (fs::is_directory(kfdNodes, ec)) {
+    std::unordered_map<std::string, std::string> busIdByKfdNode;
     for (const auto& nodeEntry : fs::directory_iterator(kfdNodes, ec)) {
       if (ec) break;
       fs::path propsFile = nodeEntry.path() / "properties";
@@ -644,8 +758,8 @@ void XgmiBackend::BuildTopologyMap() {
           domain = val;
       }
 
-      // hive_id == 0 means CPU node or non-XGMI device
-      if (hiveId == 0 || locationId == 0) continue;
+      // location_id == 0 means CPU node
+      if (locationId == 0) continue;
 
       // Decode PCI BDF from location_id: bus[15:8] device[7:3] function[2:0]
       unsigned bus = (locationId >> 8) & 0xff;
@@ -654,12 +768,49 @@ void XgmiBackend::BuildTopologyMap() {
       char bdf[24];
       std::snprintf(bdf, sizeof(bdf), "%04x:%02x:%02x.%x", static_cast<unsigned>(domain), bus,
                     device, function);
-      gpuTopoByBusId[NormalizeBusId(std::string(bdf))] = hiveId;
+      std::string busId = NormalizeBusId(std::string(bdf));
+      busIdByKfdNode[nodeEntry.path().filename().string()] = busId;
+      // hive_id == 0 means a GPU outside any XGMI mesh, e.g. a PCIe-only card
+      if (hiveId != 0) gpuTopoByBusId[busId] = hiveId;
+    }
+
+    // GPUs outside an XGMI hive can still reach each other over PCIe. KFD lists
+    // every GPU it allows P2P DMA to under io_links/p2p_links, which is the
+    // topology the ROCm runtime reports peer access from.
+    constexpr uint64_t kIoLinkEnabled = 1u << 0;
+    constexpr uint64_t kIoLinkNoPeerToPeerDma = 1u << 4;
+    for (const auto& [node, busId] : busIdByKfdNode) {
+      for (const char* linkDir : {"io_links", "p2p_links"}) {
+        fs::path links = kfdNodes / node / linkDir;
+        if (!fs::is_directory(links, ec)) continue;
+        for (const auto& linkEntry : fs::directory_iterator(links, ec)) {
+          if (ec) break;
+          std::ifstream f(linkEntry.path() / "properties");
+          if (!f.is_open()) continue;
+
+          std::string nodeTo;
+          uint64_t flags = 0;
+          std::string key;
+          uint64_t val;
+          while (f >> key >> val) {
+            if (key == "node_to")
+              nodeTo = std::to_string(val);
+            else if (key == "flags")
+              flags = val;
+          }
+          if (!(flags & kIoLinkEnabled) || (flags & kIoLinkNoPeerToPeerDma)) continue;
+
+          auto peer = busIdByKfdNode.find(nodeTo);
+          if (peer != busIdByKfdNode.end()) gpuPeersByBusId[busId].insert(peer->second);
+        }
+      }
     }
   }
 
-  if (!gpuTopoByBusId.empty()) {
-    MORI_IO_INFO("XGMI: Topology map built from KFD with {} GPU entries", gpuTopoByBusId.size());
+  if (!gpuTopoByBusId.empty() || !gpuPeersByBusId.empty()) {
+    MORI_IO_INFO(
+        "XGMI: Topology map built from KFD with {} hive GPU entries, {} GPUs with P2P peers",
+        gpuTopoByBusId.size(), gpuPeersByBusId.size());
     return;
   }
 
@@ -701,7 +852,7 @@ std::optional<int> XgmiBackend::LookupVisibleDevice(const std::string& busId) co
 }
 
 bool XgmiBackend::IsTopologyEligible(int localDeviceId, const std::string& remoteBusId) const {
-  if (gpuTopoByBusId.empty()) {
+  if (gpuTopoByBusId.empty() && gpuPeersByBusId.empty()) {
     return false;
   }
 
@@ -720,11 +871,13 @@ bool XgmiBackend::IsTopologyEligible(int localDeviceId, const std::string& remot
   std::string normalizedRemote = NormalizeBusId(remoteBusId);
   auto localIt = gpuTopoByBusId.find(localBusId);
   auto remoteIt = gpuTopoByBusId.find(normalizedRemote);
-  if (localIt == gpuTopoByBusId.end() || remoteIt == gpuTopoByBusId.end()) {
-    return false;
+  if (localIt != gpuTopoByBusId.end() && remoteIt != gpuTopoByBusId.end() &&
+      localIt->second == remoteIt->second) {
+    return true;
   }
 
-  return localIt->second == remoteIt->second;
+  auto peersIt = gpuPeersByBusId.find(localBusId);
+  return peersIt != gpuPeersByBusId.end() && peersIt->second.count(normalizedRemote) > 0;
 }
 
 std::optional<int> XgmiBackend::ResolveVisibleDeviceId(const MemoryDesc& desc) const {
@@ -774,21 +927,128 @@ bool XgmiBackend::IsSameNodeEngine(const EngineKey& engineKey) const {
   return remoteEngine.hostname == myHostname;
 }
 
+FenceResult XgmiBackend::FenceRemoteEngine(const EngineKey& remote) {
+  // Nothing reaches our memory over XGMI unless we exported some, and a peer known to sit on
+  // another node cannot. Any other peer is assumed to be on this node, including one we have
+  // no record of: it may have our memory descriptor from elsewhere, and deregistering it does
+  // not revoke a mapping it holds.
+  if (remote == myEngKey || !exportedMemory_.load(std::memory_order_acquire)) return FenceResult{};
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu);
+    auto it = peerOnThisNodeSeen_.find(remote);
+    if (it != peerOnThisNodeSeen_.end() && !it->second) return FenceResult{};
+  }
+  return UncutPath(remote, "XGMI", "the IPC mapping of our memory it holds cannot be revoked");
+}
+
 void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
+  // Not while the key is being deregistered: its old mappings are closed first.
+  std::lock_guard<std::mutex> lifecycle(peerLifecycleMu_);
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
   remoteEngines[desc.key] = desc;
+  // Once seen on this node, always: re-registering the key from another node does not
+  // revoke a mapping the earlier incarnation may still hold.
+  bool& onThisNode = peerOnThisNodeSeen_[desc.key];
+  onThisNode =
+      onThisNode || (!myNodeId.empty() && !desc.nodeId.empty() ? desc.nodeId == myNodeId
+                                                               : desc.hostname == myHostname);
   MORI_IO_TRACE("XGMI: Registered remote engine {} hostname {}", desc.key, desc.hostname);
 }
 
-void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
+std::shared_ptr<XgmiPeerState> XgmiBackend::PeerStateFor(const EngineKey& engineKey) {
+  if (engineKey == myEngKey) return nullptr;
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
-  remoteEngines.erase(desc.key);
-  MORI_IO_TRACE("XGMI: Deregistered remote engine {}", desc.key);
+  // Not registered, e.g. deregistered and not registered again: a transfer that chose this
+  // backend before the deregistration gets a dead state, not a new one that would map the
+  // old engine's memory. CanHandle offers this backend only for registered engines.
+  if (remoteEngines.count(engineKey) == 0) {
+    auto dead = std::make_shared<XgmiPeerState>();
+    dead->deregistered = true;
+    return dead;
+  }
+  auto& state = peerStates_[engineKey];
+  if (!state) state = std::make_shared<XgmiPeerState>();
+  return state;
+}
+
+bool XgmiBackend::IsDeregistered(const EngineKey& engineKey) const {
+  if (engineKey == myEngKey) return false;
+  std::lock_guard<std::mutex> lock(remoteEnginesMu);
+  return remoteEngines.count(engineKey) == 0;
+}
+
+void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
+  const EngineKey& ekey = desc.key;
+  std::lock_guard<std::mutex> lifecycle(peerLifecycleMu_);
+  std::shared_ptr<XgmiPeerState> state;
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu);
+    remoteEngines.erase(ekey);
+    auto it = peerStates_.find(ekey);
+    if (it != peerStates_.end()) {
+      state = std::move(it->second);
+      peerStates_.erase(it);
+    }
+  }
+  MORI_IO_TRACE("XGMI: Deregistered remote engine {}", ekey);
+  // No session was ever made to it, so no mapping of its memory is open.
+  if (!state) return;
+
+  // Its sessions refuse transfers from here on. Taking the lock waits out those being issued
+  // or created. If the engine restarted under the same key, its memory ids repeat, and a
+  // session or mapping kept here would send the next transfer to the dead process's memory.
+  {
+    std::unique_lock<std::shared_mutex> lock(state->mu);
+    state->deregistered = true;
+  }
+  {
+    std::lock_guard<std::mutex> lock(sessionCacheMu);
+    for (auto it = sessionCache.begin(); it != sessionCache.end();) {
+      it = it->first.remoteEngineKey == ekey ? sessionCache.erase(it) : std::next(it);
+    }
+  }
+  // Transfers already issued run to their end before the mappings they use are closed.
+  streamPool->SynchronizeAll();
+  int closed = 0;
+  std::unique_lock<std::shared_mutex> lock(ipcMutex);
+  for (auto it = remoteIpcHandles.begin(); it != remoteIpcHandles.end();) {
+    if (it->first.engineKey != ekey) {
+      ++it;
+      continue;
+    }
+    if (it->second.remappedAddr != nullptr) {
+      hipError_t closeErr = hipIpcCloseMemHandle(it->second.remappedAddr);
+      if (closeErr != hipSuccess) {
+        (void)hipGetLastError();
+        MORI_IO_WARN("XGMI: Failed to close IPC mem handle of engine {}: {}", ekey,
+                     hipGetErrorString(closeErr));
+      }
+      ++closed;
+    }
+    it = remoteIpcHandles.erase(it);
+  }
+  if (closed > 0) {
+    MORI_IO_DEBUG("XGMI: Closed {} IPC mapping(s) of deregistered engine {}", closed, ekey);
+  }
 }
 
 void XgmiBackend::RegisterMemory(MemoryDesc& desc) {
   if (desc.loc != MemoryLocationType::GPU) {
     MORI_IO_TRACE("XGMI: Skipping non-GPU memory registration for id={}", desc.id);
+    return;
+  }
+  // Reachable even if the IPC export below fails: a peer in this process falls back to the
+  // direct P2P pointer (GetRemappedAddress).
+  exportedMemory_.store(true, std::memory_order_release);
+
+  // HIP has no IPC handle for a HIP GEM allocator buffer (imported memory); it is
+  // reachable through RDMA only.
+  if (application::HipGemLookup(reinterpret_cast<void*>(desc.data), nullptr, false)) {
+    static std::once_flag logged;
+    std::call_once(logged, [&] {
+      MORI_IO_INFO("XGMI: HIP GEM buffers have no IPC handle, leaving memory id={} to RDMA",
+                   desc.id);
+    });
     return;
   }
 
@@ -841,8 +1101,11 @@ void XgmiBackend::RegisterMemory(MemoryDesc& desc) {
 }
 
 void XgmiBackend::DeregisterMemory(const MemoryDesc& desc) {
-  std::unique_lock<std::shared_mutex> lock(ipcMutex);
-  localIpcHandles.erase(desc.id);
+  {
+    std::unique_lock<std::shared_mutex> lock(ipcMutex);
+    localIpcHandles.erase(desc.id);
+  }
+  // Not under ipcMutex: session creation takes sessionCacheMu, then ipcMutex.
   InvalidateSessionsForMemory(desc.id);
   MORI_IO_TRACE("XGMI: Deregistered memory id={}", desc.id);
 }
@@ -857,13 +1120,26 @@ void* XgmiBackend::GetRemappedAddress(const MemoryDesc& desc, int localDeviceId)
   // remote address by adding the registered sub-region's offset within that
   // allocation (desc.ipcOffset, 0 for whole-allocation registrations).
   IpcCacheKey cacheKey{desc.engineKey, desc.id, localDeviceId};
+  // The mapped address, nullptr on a stale handle; nullopt when not mapped yet.
+  auto lookup = [&]() -> std::optional<void*> {
+    auto it = remoteIpcHandles.find(cacheKey);
+    if (it == remoteIpcHandles.end() || it->second.remappedAddr == nullptr) return std::nullopt;
+    if (std::memcmp(&it->second.handle, desc.ipcHandle.data(), kIpcHandleSize) != 0) {
+      MORI_IO_WARN(
+          "XGMI: memory id={} of engine {} has another IPC handle than the one mapped: the "
+          "engine was restarted without being deregistered",
+          desc.id, desc.engineKey);
+      return nullptr;
+    }
+    return static_cast<char*>(it->second.remappedAddr) + desc.ipcOffset;
+  };
   {
     std::shared_lock<std::shared_mutex> rlock(ipcMutex);
-    auto it = remoteIpcHandles.find(cacheKey);
-    if (it != remoteIpcHandles.end() && it->second.remappedAddr != nullptr) {
-      return static_cast<char*>(it->second.remappedAddr) + desc.ipcOffset;
-    }
+    if (auto addr = lookup()) return *addr;
   }
+  // Held through the open: each open takes a reference, and DeregisterRemoteEngine drops one.
+  std::unique_lock<std::shared_mutex> wlock(ipcMutex);
+  if (auto addr = lookup()) return *addr;
 
   hipIpcMemHandle_t handle;
   static_assert(sizeof(handle) == kIpcHandleSize, "IPC handle size mismatch");
@@ -895,7 +1171,6 @@ void* XgmiBackend::GetRemappedAddress(const MemoryDesc& desc, int localDeviceId)
     return nullptr;
   }
 
-  std::unique_lock<std::shared_mutex> wlock(ipcMutex);
   remoteIpcHandles[cacheKey] = {handle, remappedBase, desc.size};
   MORI_IO_TRACE("XGMI: Opened IPC handle for id={} on device {}, base={}, ipcOffset={}", desc.id,
                 localDeviceId, reinterpret_cast<uintptr_t>(remappedBase), desc.ipcOffset);
@@ -905,9 +1180,11 @@ void* XgmiBackend::GetRemappedAddress(const MemoryDesc& desc, int localDeviceId)
 void XgmiBackend::ReadWrite(const MemoryDesc& localDest, size_t localOffset,
                             const MemoryDesc& remoteSrc, size_t remoteOffset, size_t size,
                             TransferStatus* status, TransferUniqueId id, bool isRead) {
-  XgmiBackendSession* sess = GetOrCreateSessionCached(localDest, remoteSrc);
+  std::shared_ptr<XgmiBackendSession> sess = GetOrCreateSessionCached(localDest, remoteSrc);
   if (sess == nullptr) {
-    status->Update(StatusCode::ERR_BAD_STATE, "XGMI: Failed to create session");
+    status->Update(StatusCode::ERR_BAD_STATE, IsDeregistered(remoteSrc.engineKey)
+                                                  ? kDeregisteredText
+                                                  : "XGMI: Failed to create session");
     return;
   }
 
@@ -918,9 +1195,11 @@ void XgmiBackend::BatchReadWrite(const MemoryDesc& localDest, const SizeVec& loc
                                  const MemoryDesc& remoteSrc, const SizeVec& remoteOffsets,
                                  const SizeVec& sizes, TransferStatus* status, TransferUniqueId id,
                                  bool isRead) {
-  XgmiBackendSession* sess = GetOrCreateSessionCached(localDest, remoteSrc);
+  std::shared_ptr<XgmiBackendSession> sess = GetOrCreateSessionCached(localDest, remoteSrc);
   if (sess == nullptr) {
-    status->Update(StatusCode::ERR_BAD_STATE, "XGMI: Failed to create session");
+    status->Update(StatusCode::ERR_BAD_STATE, IsDeregistered(remoteSrc.engineKey)
+                                                  ? kDeregisteredText
+                                                  : "XGMI: Failed to create session");
     return;
   }
 
@@ -928,6 +1207,14 @@ void XgmiBackend::BatchReadWrite(const MemoryDesc& localDest, const SizeVec& loc
 }
 
 BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const MemoryDesc& remote) {
+  // Held to the end: a deregistration of the engine waits, then closes the mapping opened here.
+  std::shared_ptr<XgmiPeerState> peer = PeerStateFor(remote.engineKey);
+  auto peerLock = LockPeer(peer);
+  if (peer && peer->deregistered) {
+    MORI_IO_WARN("XGMI: Engine {} was deregistered while a session to it was created",
+                 remote.engineKey);
+    return nullptr;
+  }
   int localDevice = local.deviceId;
   void* localAddr = GetRemappedAddress(local, localDevice);
 
@@ -948,7 +1235,7 @@ BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const Memory
     }
 
     return new XgmiBackendSession(config, localAddr, remoteAddr, localDevice, remoteDevice,
-                                  ipcSession, this, streamPool.get(), eventPool.get());
+                                  ipcSession, this, streamPool.get(), eventPool.get(), peer);
   }
 
   // Hidden-device path: remote GPU is not visible, use IPC on localDevice
@@ -962,18 +1249,30 @@ BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const Memory
   MORI_IO_INFO("XGMI: Created hidden-device IPC session (local id={}, remote id={}, device={})",
                local.id, remote.id, localDevice);
   return new XgmiBackendSession(config, localAddr, remoteAddr, localDevice, localDevice, true, this,
-                                streamPool.get(), eventPool.get());
+                                streamPool.get(), eventPool.get(), peer);
 }
 
-XgmiBackendSession* XgmiBackend::GetOrCreateSessionCached(const MemoryDesc& local,
-                                                          const MemoryDesc& remote) {
+std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
+    const MemoryDesc& local, const MemoryDesc& remote) {
   SessionCacheKey key{remote.engineKey, local.id, remote.id};
+
+  std::shared_ptr<XgmiPeerState> peer = PeerStateFor(remote.engineKey);
 
   std::lock_guard<std::mutex> lock(sessionCacheMu);
   auto it = sessionCache.find(key);
   if (it != sessionCache.end()) {
-    return it->second.get();
+    if (it->second.remoteIpcHandle != remote.ipcHandle) {
+      MORI_IO_WARN(
+          "XGMI: memory id={} of engine {} has another IPC handle than its session's: the engine "
+          "was restarted without being deregistered",
+          remote.id, remote.engineKey);
+      return nullptr;
+    }
+    return it->second.session;
   }
+  // As in CreateSession; a session of a deregistered engine is not cached.
+  auto peerLock = LockPeer(peer);
+  if (peer && peer->deregistered) return nullptr;
 
   void* localAddr = reinterpret_cast<void*>(local.data);
   int localDevice = local.deviceId;
@@ -1003,15 +1302,13 @@ XgmiBackendSession* XgmiBackend::GetOrCreateSessionCached(const MemoryDesc& loca
     return nullptr;
   }
 
-  auto sess =
-      std::make_unique<XgmiBackendSession>(config, localAddr, remoteAddr, localDevice, remoteDevice,
-                                           ipcSession, this, streamPool.get(), eventPool.get());
-
-  XgmiBackendSession* rawPtr = sess.get();
-  sessionCache[key] = std::move(sess);
+  auto sess = std::make_shared<XgmiBackendSession>(config, localAddr, remoteAddr, localDevice,
+                                                   remoteDevice, ipcSession, this, streamPool.get(),
+                                                   eventPool.get(), peer);
+  sessionCache[key] = CachedSession{sess, remote.ipcHandle};
 
   MORI_IO_TRACE("XGMI: Created session for local.id={}, remote.id={}", local.id, remote.id);
-  return rawPtr;
+  return sess;
 }
 
 void XgmiBackend::InvalidateSessionsForMemory(MemoryUniqueId id) {

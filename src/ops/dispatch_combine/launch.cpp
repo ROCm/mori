@@ -426,7 +426,9 @@ static void ensure_loaded() {
 // -----------------------------------------------------------------------
 void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights, void* scales,
                     void* indices, int64_t num_tokens, hipDataType dtype, int block_num,
-                    int rdma_block_num, int warp_per_block, hipStream_t stream, int hidden_dim) {
+                    int rdma_block_num, int warp_per_block, hipStream_t stream, int hidden_dim,
+                    bool replay_mode, index_t* replay_dest_map, index_t* replay_total_recv,
+                    index_t* replay_inter_node_dest_map, index_t* replay_inter_node_send_map) {
   ensure_loaded();
 
   handle.PrepareInference(dtype, input, nullptr, reinterpret_cast<float*>(weights),
@@ -438,6 +440,26 @@ void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights,
   int rbn = (rdma_block_num <= 0) ? handle.config.rdmaBlockNum : rdma_block_num;
 
   EpDispatchCombineArgsRaw args = GetEpDispatchCombineArgsRaw(handle, rbn);
+  // Replay the routing cached in the handle (dispDestTokIdMap / dispTokIdToSrcTokId) by the
+  // most recent cache-routing dispatch, scattering to identical recv slots.
+  args.replayMode = replay_mode;
+  // When the caller supplies the dest-slot map as data, replay from it directly
+  // instead of the handle's cached copy.
+  if (replay_mode) {
+    if (replay_dest_map != nullptr) {
+      args.dispDestTokIdMap = replay_dest_map;
+    }
+    if (replay_total_recv != nullptr) {
+      args.totalRecvTokenNum = replay_total_recv;
+    }
+    if (replay_inter_node_dest_map != nullptr) {
+      args.interNodeDispDestTokIdMap = replay_inter_node_dest_map;
+    }
+    if (replay_inter_node_send_map != nullptr) {
+      args.interNodeDispSendMap = replay_inter_node_send_map;
+    }
+  }
+
   if (hidden_dim > 0) {
     args.config.hiddenDim = hidden_dim;
     handle.curHiddenDim = hidden_dim;
@@ -445,26 +467,6 @@ void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights,
 
   unsigned int block_x = WARP_SIZE * wpb;
   int smem = dispatch_shared_mem(handle.config, wpb);
-  // The gfx125x dispatch body stages each token payload through ONE per-warp LDS tile; size the
-  // dynamic shared to warpNum * hiddenDim * elemSize (see intranode_1250x.hpp). gfx1250 has 320KB
-  // LDS/CU, so a 14KB bf16 tile lets ~22 warps/CU stay resident. Other arches take the WarpCopy
-  // body, which stages nothing and keeps the index-array reservation above.
-  //
-  // Keyed on the RUNTIME arch, not on a build macro. It used to be #ifdef MORI_DISP_TDM, which is
-  // the same condition the kernel used to compile its body under; now that the body is selected by
-  // MORI_GFX125X alone, a host built without that macro would under-reserve LDS for a
-  // kernel that stages tiles into it. detect_hardware() has already cached the arch string.
-  detect_hardware();
-  if (s_cached_arch.rfind("gfx125", 0) == 0) {
-    int ws = 32;
-    (void)hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, 0);
-    if (ws <= 0) ws = 32;
-    int warpNum = static_cast<int>(block_x) / ws;
-    if (warpNum < 1) warpNum = 1;
-    int hd = (hidden_dim > 0) ? hidden_dim : handle.config.hiddenDim;
-    size_t elem = (dtype == HIP_R_32F) ? 4u : ((dtype == HIP_R_16BF) ? 2u : 1u);
-    smem = warpNum * hd * static_cast<int>(elem);
-  }
   size_t args_size = sizeof(EpDispatchCombineArgsRaw);
   const char* sfx = dtype_suffix(dtype);
   const char* af = AtomicFreeSuffix(handle);
@@ -520,8 +522,9 @@ void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights,
 // -----------------------------------------------------------------------
 void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, void* indices,
                    int64_t num_tokens, hipDataType dtype, int block_num, int rdma_block_num,
-                   int warp_per_block, int use_external_inp_buf, hipStream_t stream,
-                   int hidden_dim) {
+                   int warp_per_block, int use_external_inp_buf, hipStream_t stream, int hidden_dim,
+                   index_t* routing_dest_map, index_t* total_recv, index_t* routing_src_map,
+                   index_t* routing_inter_node_dest_map, index_t* routing_inter_node_send_map) {
   ensure_loaded();
 
   handle.PrepareInference(dtype, input, nullptr, reinterpret_cast<float*>(weights),
@@ -532,6 +535,23 @@ void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, 
   int rbn = (rdma_block_num <= 0) ? handle.config.rdmaBlockNum : rdma_block_num;
 
   EpDispatchCombineArgsRaw args = GetEpDispatchCombineArgsRaw(handle, rbn);
+  if (routing_dest_map != nullptr) {
+    // Routing-handle mode: gather entirely from caller-owned routing (dest map + src map) and
+    // count, so this combine does not depend on handle state at all (it can run on a different op
+    // handle than the forward dispatch). Setting dispTokIdToSrcTokIdLocal != nullptr also marks the
+    // combine as routing-driven, which skips the end-of-combine reset of totalRecvTokenNum.
+    args.dispDestTokIdMap = routing_dest_map;
+    if (total_recv != nullptr) args.totalRecvTokenNum = total_recv;
+    args.dispTokIdToSrcTokIdLocal =
+        (routing_src_map != nullptr) ? routing_src_map
+                                     : handle.dispTokIdToSrcTokIdMemObj->template GetAs<index_t*>();
+    if (routing_inter_node_dest_map != nullptr) {
+      args.interNodeDispDestTokIdMap = routing_inter_node_dest_map;
+    }
+    if (routing_inter_node_send_map != nullptr) {
+      args.interNodeDispSendMap = routing_inter_node_send_map;
+    }
+  }
   if (hidden_dim > 0) {
     args.config.hiddenDim = hidden_dim;
     handle.curHiddenDim = hidden_dim;
@@ -577,8 +597,7 @@ void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, 
         // 0, top-k in {8,9}, EP > 4) and block_elems matches a registered symbol. top-k==9 covers
         // shared-expert fusion (8 routed + 1 fused shared). The FP4 variants share the exact launch
         // config as FP8; only the in-kernel codec differs. Keep in sync with the Python launch path
-        // in dispatch_combine.py -- except on transport, where they already differ: that path picks
-        // PULL on gfx125x while every name built here is _nop2p, i.e. PUSH.
+        // in dispatch_combine.py.
         const int block_elems = (args.config.hiddenDim + fp8ScaleDim - 1) / fp8ScaleDim;
         const bool baseVec8Top8Eligible =
             !hasWeights && (args.config.hiddenDim % 512 == 0) &&
@@ -641,6 +660,14 @@ void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, 
     }
     default:
       throw std::runtime_error("Unsupported combine kernel_type");
+  }
+
+  if (routing_dest_map != nullptr) {
+    // Routing-driven combine gathers from the caller's `total_recv` and the kernel skips its
+    // end-of-combine reset of totalRecvTokenNum, so the handle's own counter is never cleared.
+    // Zero it here (stream-ordered) so a later non-routing dispatch does not accumulate on top of
+    // a stale count and eventually overrun its staging buffers.
+    HIP_RUNTIME_CHECK(hipMemsetAsync(handle.totalRecvTokenNum, 0, sizeof(index_t), stream));
   }
 }
 

@@ -28,39 +28,23 @@
 #include <utility>
 #include <vector>
 
-// ---------------------------------------------------------------------------
-//  The one observability seam the refactored data plane publishes through.
-//
-//  The rule this header exists to enforce: A COMPONENT IS OBSERVED, IT DOES NOT
-//  OBSERVE ITSELF.  A storage medium and a transfer engine each get their
-//  generic metrics from a decorator that sits on their interface, not from
-//  calls they make — so a NEW backend or a NEW engine is instrumented the
-//  moment it is composed in, with no metrics code of its own and no dashboard
-//  edit.  See instrumented_backend.h and CompositeTransferEngine.
-//
-//  What a component may still publish for itself is what its interface cannot
-//  show from outside — the drive's own read outcomes, a staging arena's
-//  occupancy.  Those ride SampleMetrics() below, and they go out under a
-//  GENERIC metric name with the specifics in a label (event=/state=), never
-//  under a name that spells the medium.  A metric named mori_umbp_ssd_* forces
-//  a per-medium panel; mori_umbp_backend_medium_events_total{tier="SSD"} shows
-//  up in the panel that was already there.
-//
-//  Nothing here knows about gRPC or the master: a component fills in samples,
-//  MetricPublisher diffs them and hands deltas to a sink.  That is what makes
-//  the whole path unit-testable without standing up a server.
-// ---------------------------------------------------------------------------
+// Decorators collect common metrics, while components use SampleMetrics for internal events and
+// label them by medium under shared metric names.
 
 namespace mori::umbp {
 
-// ---------------------------------------------------------------------------
-//  Metric-name vocabulary
-//
-//  Backend-agnostic by construction: every name below is shared by every
-//  medium, and the medium is a LABEL.  A dashboard panel written as
-//  `sum by (tier) (rate(mori_umbp_backend_bytes_total{op="commit"}[$__rate_interval]))`
-//  gains a new series the day a new backend registers and needs no edit.
-// ---------------------------------------------------------------------------
+// Client lookup batches: op=<exists|contains>, phase=<total|local>.
+#define MORI_UMBP_METRIC_CLIENT_LOOKUP_CALLS_TOTAL "mori_umbp_client_lookup_calls_total"
+#define MORI_UMBP_METRIC_CLIENT_LOOKUP_CALLS_TOTAL_HELP                           \
+  "Client lookup batch calls by op and phase. Total counts each initialized, "    \
+  "nonempty logical query once, including misses and RPC failures; local counts " \
+  "only executed PeerPool Lookup or BatchContains calls, regardless of key count"
+
+#define MORI_UMBP_METRIC_CLIENT_LOOKUP_SECONDS_TOTAL "mori_umbp_client_lookup_seconds_total"
+#define MORI_UMBP_METRIC_CLIENT_LOOKUP_SECONDS_TOTAL_HELP                            \
+  "Cumulative client lookup seconds by op and phase. Total includes local lookup, "  \
+  "key classification, optional Master RPC and result merging; local measures only " \
+  "the PeerPool call and is part of total, not an additive phase"
 
 // --- Generic storage-backend metrics (emitted by InstrumentedBackend) -------
 // Labels on all of them: tier=<HBM|DRAM|SSD|...>, backend=<MediumBackend::Name>
@@ -96,6 +80,29 @@ namespace mori::umbp {
   "Cumulative seconds spent inside storage-backend calls, by op. Divide by " \
   "mori_umbp_backend_batches_total for mean call latency, or by "            \
   "mori_umbp_backend_ops_total for mean per-key latency"
+
+// op=<commit|resolve>, le=<upper bound in seconds|+Inf>.  The distribution
+// behind _op_seconds_total: one count per batch call, cumulative over `le` as
+// in a Prometheus histogram.  Sent as counters, so it needs no second
+// transport; histogram_quantile() reads it like any other bucket series.
+// Its sum and count go out under the names a reader of a histogram looks for,
+// _op_seconds_sum and _op_seconds_count (the op's _op_seconds_total and its
+// +Inf bucket): a page whose buckets have no _sum is not a histogram to it.
+// A commit's time includes the write of its bytes on both write paths: inside
+// the call when the medium copies them from staging, and ahead of it when a
+// tier move wrote them into the medium's file (CommitRequest::in_place_write_nanos).
+#define MORI_UMBP_METRIC_BACKEND_OP_SECONDS_BUCKET "mori_umbp_backend_op_seconds_bucket"
+#define MORI_UMBP_METRIC_BACKEND_OP_SECONDS_BUCKET_HELP                              \
+  "Storage-backend batch calls that took at most `le` seconds, by op (cumulative). " \
+  "Buckets double from 1 microsecond; the write (commit) and read (resolve) calls only"
+
+#define MORI_UMBP_METRIC_BACKEND_OP_SECONDS_SUM "mori_umbp_backend_op_seconds_sum"
+#define MORI_UMBP_METRIC_BACKEND_OP_SECONDS_SUM_HELP \
+  "Seconds spent inside the calls counted in mori_umbp_backend_op_seconds_bucket, by op"
+
+#define MORI_UMBP_METRIC_BACKEND_OP_SECONDS_COUNT "mori_umbp_backend_op_seconds_count"
+#define MORI_UMBP_METRIC_BACKEND_OP_SECONDS_COUNT_HELP \
+  "Calls counted in mori_umbp_backend_op_seconds_bucket, by op"
 
 // --- Medium-specific detail, under generic names ---------------------------
 // A medium reports what its interface cannot show from outside.  The medium

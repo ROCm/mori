@@ -65,13 +65,8 @@ std::unique_ptr<PageBackend> MakeAllocator(
                                        read_lease_ttl);
 }
 
-// True iff `r` carries a live allocated slot (mirrors the pre-refactor
-// AllocateResult::slot.has_value(), now folded into AllocateResult's own
-// fields — see medium_backend.h).
 bool HasSlot(const AllocateResult& r) { return r.outcome == AllocateOutcome::kSuccessAllocated; }
 
-// Strip AllocateResult down to itself for tests that don't exercise the
-// dedup outcome — nullopt unless the allocation actually landed a slot.
 std::optional<AllocateResult> AllocateOk(PageBackend& a, const std::string& key, uint64_t size) {
   auto r = a.Allocate(key, size);
   if (!HasSlot(r)) return std::nullopt;
@@ -508,6 +503,24 @@ TEST(PageBackend, PendingSlotExpiresAfterTtl) {
   EXPECT_EQ(cap.available_bytes, cap.total_bytes);
 }
 
+TEST(PageBackend, GpuWriterReservationRequiresExplicitSettlement) {
+  auto a = MakeAllocator(std::chrono::milliseconds{1});
+  auto slots = a->BatchAllocate(
+      {{"commit", kPageSize, -1, false, true}, {"abort", kPageSize, -1, false, true}});
+  ASSERT_EQ(slots.size(), 2u);
+  for (const auto& slot : slots) {
+    ASSERT_TRUE(HasSlot(slot));
+    EXPECT_EQ(slot.pending_ttl_ms, 0u);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds{20});
+  a->RunReaperOnceForTest();
+  uint64_t bytes = 0;
+  EXPECT_TRUE(a->Commit(slots[0].slot_id, "commit", bytes));
+  EXPECT_EQ(bytes, kPageSize);
+  EXPECT_TRUE(a->BatchAbort({slots[1].slot_id})[0]);
+  EXPECT_EQ(a->Capacity().available_bytes, a->Capacity().total_bytes - kPageSize);
+}
+
 // ---- Abort idempotency ------------------------------------------------------
 
 TEST(PageBackend, AbortIsIdempotent) {
@@ -578,7 +591,6 @@ TEST(PageBackend, EvictDefersWhenReadLeaseActive) {
   EXPECT_EQ(events[0].kind, KvEvent::Kind::REMOVE);
 }
 
-// A local reader's hold fences eviction past any lease, until it is dropped.
 TEST(PageBackend, ALocalHoldFencesEvictionUntilDropped) {
   auto a = std::make_unique<PageBackend>(TierType::DRAM, kPageSize, MakeDramCfg(),
                                          /*pending_ttl=*/std::chrono::milliseconds{5000},
@@ -595,6 +607,55 @@ TEST(PageBackend, ALocalHoldFencesEvictionUntilDropped) {
 
   held.clear();
   EXPECT_EQ(a->Evict({"k"})[0].bytes_freed, kPageSize);
+}
+
+// ---- Check-after-read (remote readers, #749) --------------------------------
+
+// A remote reader's lease is a timer that can lapse mid-read.  BatchStillHolds
+// is how it learns afterwards whether the pages it read were freed and refilled
+// under it — here, by the same key, which is the case a key check alone misses.
+TEST(PageBackend, StillHoldsUntilTheCopyIsFreed) {
+  auto a = MakeAllocator(std::chrono::milliseconds{5000}, std::chrono::milliseconds{1});
+  auto p = AllocateOk(*a, "k", kPageSize);
+  uint64_t committed_bytes = 0;
+  ASSERT_TRUE(a->Commit(p->slot_id, "k", committed_bytes));
+
+  const uint64_t gen = a->BatchResolve({"k"}, false)[0].generation;
+  ASSERT_NE(gen, 0u) << "a page medium must stamp its copies";
+  EXPECT_EQ(a->Resolve("k").generation, gen) << "same copy, same generation";
+  EXPECT_EQ(a->BatchStillHolds({"k"}, {gen}), std::vector<bool>{true});
+
+  std::this_thread::sleep_for(std::chrono::milliseconds{10});  // the lease lapses
+  ASSERT_EQ(a->Evict({"k"})[0].bytes_freed, kPageSize);
+  EXPECT_EQ(a->BatchStillHolds({"k"}, {gen}), std::vector<bool>{false});
+
+  auto p2 = AllocateOk(*a, "k", kPageSize);
+  ASSERT_TRUE(p2.has_value());
+  ASSERT_TRUE(a->Commit(p2->slot_id, "k", committed_bytes));
+  const uint64_t gen2 = a->BatchResolve({"k"}, false)[0].generation;
+  EXPECT_NE(gen2, gen);
+  EXPECT_EQ(a->BatchStillHolds({"k", "k"}, {gen, gen2}), (std::vector<bool>{false, true}));
+}
+
+TEST(PageBackend, StillHoldsAfterClearLocalAndForUnstampedReads) {
+  auto a = MakeAllocator(std::chrono::milliseconds{5000}, std::chrono::milliseconds{1});
+  uint64_t committed_bytes = 0;
+  auto pa = AllocateOk(*a, "a", kPageSize);
+  auto pb = AllocateOk(*a, "b", kPageSize);
+  ASSERT_TRUE(a->Commit(pa->slot_id, "a", committed_bytes));
+  ASSERT_TRUE(a->Commit(pb->slot_id, "b", committed_bytes));
+  const auto r = a->BatchResolve({"a", "b"}, false);
+  EXPECT_NE(r[0].generation, r[1].generation) << "one counter, never shared by two copies";
+
+  // Another key's generation does not vouch for this key; 0 is not checkable.
+  EXPECT_EQ(a->BatchStillHolds({"a", "a", "ghost", "ghost"},
+                               {r[0].generation, r[1].generation, r[0].generation, 0}),
+            (std::vector<bool>{true, false, false, true}));
+
+  std::this_thread::sleep_for(std::chrono::milliseconds{10});
+  a->ClearLocal();
+  EXPECT_EQ(a->BatchStillHolds({"a", "b"}, {r[0].generation, r[1].generation}),
+            (std::vector<bool>{false, false}));
 }
 
 // ---- Full-sync snapshot -----------------------------------------------------
@@ -1004,7 +1065,6 @@ TEST(PageBackend, PendingGenerationRejectsPreClearCommit) {
   EXPECT_TRUE(a->Resolve("C").found);
 }
 
-// Repeated Clears still reject the original pre-clear pending Commit.
 TEST(PageBackend, PendingGenerationSurvivesDoubleClear) {
   auto a = MakeAllocator();
 
@@ -1143,9 +1203,6 @@ TEST(PageBackend, OwnedKeyCountTracksCommitsAndEvicts) {
   EXPECT_EQ(a->OwnedKeyCount(), 2u);
 }
 
-// A DRAM instance and an HBM instance are fully independent objects — one
-// instance == one medium (backend-agnostic refactor Phase 2), so there is no
-// shared multi-tier state to cross-check beyond each Tier() staying fixed.
 TEST(PageBackend, SeparateInstancesPerMediumAreIndependent) {
   auto dram = MakeAllocator();
   PageBackend::TierConfig hbm_cfg;
@@ -1200,7 +1257,6 @@ TEST(PageBackendAutoFlush, FiresAtThreshold) {
   EXPECT_EQ(fires, 1);  // reached threshold -> exactly one fire
 }
 
-// ---- No hook registered -> auto-flush disabled by default (never fires) ----
 TEST(PageBackendAutoFlush, NoHookNoFire) {
   auto a = MakeAllocator();
   for (int i = 0; i < 10; ++i) {
@@ -1307,6 +1363,43 @@ TEST(PageBackendTouch, DoesNothingUntilTheOrderIsTracked) {
   auto backend = MakeAllocator();
   PutKey(*backend, "a");
   EXPECT_EQ(backend->Touch({"a"}), 0u);
+}
+
+TEST(PageBackendLease, FencesEvictionWithoutMovingRecency) {
+  auto backend = MakeOrderedBackend(std::chrono::milliseconds{1});
+  PutKey(*backend, "a");
+  PutKey(*backend, "b");
+  PutKey(*backend, "c");
+  EXPECT_EQ(backend->Lease({"a", "missing", "a"}, std::chrono::milliseconds{50}),
+            (std::vector<bool>{true, false, true}));
+  EXPECT_TRUE(backend->Lease({}, std::chrono::milliseconds{50}).empty());
+  EXPECT_EQ(OfferedOrder(*backend), (std::vector<std::string>{"b", "c"}));
+  auto evicted = backend->Evict({"a"});
+  ASSERT_EQ(evicted.size(), 1u);
+  EXPECT_EQ(evicted[0].bytes_freed, 0u);
+  // Once the lease runs out "a" is the coldest again, as before the lookup.
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  EXPECT_EQ(OfferedOrder(*backend), (std::vector<std::string>{"a", "b", "c"}));
+}
+
+TEST(PageBackendLease, ALeasedKeyIsWalkedOverInTheSameHold) {
+  auto backend = MakeOrderedBackend(std::chrono::milliseconds{1});
+  for (const char* key : {"a", "b", "c", "d"}) PutKey(*backend, key);
+  backend->Lease({"a", "b"}, std::chrono::milliseconds{500});
+  const auto offers = backend->EvictionCandidates(1);
+  ASSERT_EQ(offers.size(), 1u);
+  EXPECT_EQ(offers.front().key, "c");
+  EXPECT_EQ(backend->MostWalkedInAHoldForTest(), 3u);
+}
+
+TEST(PageBackendLease, NeverShortensALongerLease) {
+  auto backend = MakeOrderedBackend(std::chrono::milliseconds{200});
+  PutKey(*backend, "a");
+  PutKey(*backend, "b");
+  ASSERT_TRUE(backend->BatchResolve({"a"}, false).front().found);
+  backend->Lease({"a"}, std::chrono::milliseconds{1});
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(OfferedOrder(*backend), (std::vector<std::string>{"b"}));
 }
 
 }  // namespace mori::umbp

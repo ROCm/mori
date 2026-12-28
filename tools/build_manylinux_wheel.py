@@ -104,6 +104,9 @@ def _build(bindir: str, repo: str, work: str) -> str:
         "build/manylinux-" + os.path.basename(os.path.dirname(bindir)),
     )
     env.setdefault("MORI_SKIP_PRECOMPILE", "1")
+    # Keep the distro libdrm (see EXCLUDE): ROCm 7.x has no rocm_sysdeps, and a
+    # vendored copy would be one more libdrm instance next to the runtime's.
+    env.setdefault("MORI_HSAKMT_SYSDEPS_DRM", "OFF")
     # setuptools stages the package in build/lib.* and never empties it, so a
     # checkout that saw a `pip install .` could leak stale extensions into the wheel.
     cfg = os.path.join(work, "setuptools.cfg")

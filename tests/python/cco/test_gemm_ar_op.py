@@ -95,6 +95,14 @@ def test_supports_accepts_world_sizes_that_divide_the_block(world_size):
     assert supports(512, 1024, 512, world_size) is True
 
 
+def test_supports_rejects_an_fp8_scatter_under_bf16_quant():
+    """``supports`` said yes to this, and construction raised: the predicate
+    skipped the constructor's option checks, which it now shares through
+    ``_option_constraint``."""
+    assert supports(512, 1024, 512, 2, quant="bf16") is True
+    assert supports(512, 1024, 512, 2, quant="bf16", scatter_dtype="fp8") is False
+
+
 def test_supports_requires_the_fp8_row_multiple():
     """The fp8 conversion gives one wave a row, so N must be a whole wave-chunk."""
     assert supports(512, 7168, 512, 8, gather_dtype="fp8") is True
@@ -127,10 +135,12 @@ def test_control_region_does_not_move_between_m_values():
 
 
 def test_each_shape_slot_gets_its_own_counters():
-    """Counters are never reset and the election modulus depends on M.
+    """One disjoint counter set per shape, while everything after them stays put.
 
-    Two shapes sharing a set elect on the residue the other left, so the sets
-    have to be disjoint -- while everything after them stays put.
+    The sets were needed while the counters ran on and elected modulo the
+    chunk's tiles, which depend on M: two shapes sharing a set elected on the
+    residue the other left. The counters now return to zero after every call,
+    and the layout keeps the sets apart all the same.
     """
     cfgs = [
         ArConfig(
@@ -246,14 +256,17 @@ def test_supports_rejects_tiles_the_kernel_cannot_build(block_m):
     assert supports(4096, 7168, 2048, 8, block_m=block_m) is False
 
 
-@pytest.mark.parametrize("block_n", [128, 384, 0])
+@pytest.mark.parametrize("block_n", [128, 384, 512, 0])
 def test_supports_rejects_n_tiles_the_kernel_cannot_build(block_n):
+    """512 is a multiple of 256, which is all ``_tile_constraints`` asks, but
+    the permlane store pairs exactly two N tiles (``permlane_tile_constraint``).
+    ``supports`` used to answer True for it, and construction raised."""
     assert supports(4096, 7168, 2048, 8, block_n=block_n) is False
 
 
 def test_supports_accepts_the_legal_tile_multiples():
-    """256x512 is legal even though it is not the default 128x256."""
-    assert supports(4096, 7168, 2048, 8, block_m=256, block_n=512) is True
+    """256x256 is legal even though it is not the default 128x256."""
+    assert supports(4096, 7168, 2048, 8, block_m=256, block_n=256) is True
 
 
 @pytest.mark.parametrize("world_size", [0, -1])
@@ -418,13 +431,13 @@ requires_gpu = pytest.mark.skipif(torch.cuda.device_count() < 1, reason="needs a
 
 
 def _mxfp8_gemm_rel_l2(
-    n: int, k: int, m: int, pad: bool = False, quant: str = "mxfp8"
+    n: int, k: int, m: int, pad: bool = False, quant: str = "mxfp8", op=None
 ) -> float:
     """One standalone GEMM against an fp32 reference built from the same bytes."""
     from mori.ops.gemm_ar import Mxfp8GemmOp, preshuffle_a_scale, preshuffle_b
 
     g = torch.Generator(device="cuda").manual_seed(11)
-    op = Mxfp8GemmOp(n=n, k=k, quant=quant)
+    op = Mxfp8GemmOp(n=n, k=k, quant=quant) if op is None else op
     m_pad = op.padded_m(m) if pad else m
     a_bf16 = (torch.randn(m, k, generator=g, device="cuda") / 8).to(torch.bfloat16)
     a_in = op.pad_rows(a_bf16, m_pad) if m_pad != m else a_bf16
@@ -495,6 +508,18 @@ def test_standalone_mxfp8_raw_takes_any_m(m):
 
     assert Mxfp8GemmOp(n=5120, k=2048, quant="mxfp8_raw").padded_m(m) == m
     assert _mxfp8_gemm_rel_l2(5120, 2048, m, quant="mxfp8_raw") < FP8_FLOOR
+
+
+@pytest.mark.single_gpu
+@requires_gpu
+def test_standalone_mxfp8_gemm_reuses_its_launch_across_m():
+    """Every M of a tile runs the launch the first M pinned."""
+    from mori.ops.gemm_ar import Mxfp8GemmOp
+
+    op = Mxfp8GemmOp(n=5120, k=2048)
+    for m in (64, 192, 1024):
+        assert _mxfp8_gemm_rel_l2(5120, 2048, m, op=op) < FP8_FLOOR
+    assert list(op._launch) == [True] and op._launch[True].pinned
 
 
 @pytest.mark.single_gpu
@@ -815,3 +840,37 @@ def test_bf16_all_reduce_lands_at_the_bf16_floor(worker_results):
         assert r[key] < FP8_FLOOR, (key, r)
     assert 5e-3 < r["fp8_gather"] < 4e-2, r
     assert r["refuses_fp8_a"] and r["refuses_with_scale"] and r["refuses_wrong_n"], r
+
+
+# gpu_group's launches get 4 GPUs, so only the 4-rank case is in it; the 8-rank
+# one runs with the other 8-rank cases.
+@pytest.mark.parametrize("world", [pytest.param(4, marks=pytest.mark.gpu_group), 8])
+def test_counters_cross_the_2_32_and_2_31_wraps(world):
+    """The counters that run on from call to call, started just below 2^32 and
+    then 2^31 on four ranks, and on eight, where the pipe's counters outgrow the
+    gather's default band counters, with a few hundred calls across each wrap.
+
+    Those are the push kernels' flag and barrier rows and the pipe's consumed
+    totals beside the copy engine's signals, all waited on as a signed
+    difference. The tile counters, the posted counts, the pipe's tickets and the
+    locks go back to zero after every call instead, and must be at zero after
+    every pass. One op runs the pipe at 8 chunks in 2 groups and at 3 chunks in
+    3, a step of 3 per call that does not divide 2^32, beside the default
+    sequence at one chunk, eagerly and by graph replay, with A's sign flipped
+    before every call: a wait that passes early reads the previous call's data,
+    and the output differs from the fresh op's. Then the start row alone is set
+    2^31 + 100 behind, as only default-sequence calls would ever write it if
+    pipe_drain did not: one pipelined call must bring it up to its flag. A last
+    pass kicks the queues on every poll of the pipe's waits while the scatter
+    and the gather post to them.
+    """
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"needs {world} GPUs")
+    r = _run_worker(world, "counter_wrap")
+    # The pipe ran where it was meant to; a plan that fell back to the default
+    # sequence would leave the consumed totals untested. A band is world * 256
+    # rows (mxfp8): 8192, 3072 and 1024 at 4 ranks.
+    band = world * 256
+    assert r["groups"] == {str(8 * band): 2, str(3 * band): 3, str(band): 0}, r
+    assert r["rel_l2"] < FP8_FLOOR, r
+    assert r["fails"] == [], r["fails"]

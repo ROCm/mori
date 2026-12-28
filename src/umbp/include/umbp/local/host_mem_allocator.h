@@ -87,9 +87,8 @@ class HostMemAllocator {
   // an address the kernel may have reused for a later mmap().
   void Free(HostBufferHandle& handle);
 
-  // Look up a live kAnonymousShm allocation containing [ptr, ptr + size).
-  // The returned fd is owned by the allocator registry; callers may pass it
-  // through SCM_RIGHTS but must not close it.
+  // Look up a live shared mapping containing the requested range, including hugetlb mappings. Its
+  // fd may be passed via SCM_RIGHTS but remains owned by the registry.
   static std::optional<ShmAllocation> LookupShmAllocation(uintptr_t ptr, size_t size);
 
   // Acquire/Release a live shm allocation while its fd is being handed to, or

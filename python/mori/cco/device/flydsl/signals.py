@@ -19,7 +19,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""u32 signal-slot accessors for FlyDSL kernels, on FlyDSL 0.2.x through 0.4.x.
+"""u32 signal-slot accessors for FlyDSL kernels, on FlyDSL 0.2.x through 0.5.x.
 
 Peer-visible flags (a slot a peer writes and we spin on, or one we publish) and
 rank-private counters, addressed by a raw i64 device address. Shared by

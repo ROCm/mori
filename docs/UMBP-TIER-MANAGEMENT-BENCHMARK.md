@@ -90,7 +90,7 @@ exactly one logical tier. Offload targets may name a backend or logical tier
 and must resolve to a later tier, which makes the
 topology acyclic. A multi-device HBM definition expands to one backend per
 device while preserving the logical backend's aggregate weight and capacity.
-The current per-peer limit is eight concrete backends.
+The current per-peer limit is 16 concrete backends.
 
 Production distributed clients may set
 `UMBPDistributedConfig::backend_policy_path`; Python exposes the same
@@ -136,7 +136,7 @@ value's actual bytes. `max_allocatable_bytes` is
 The workload controls are profile, seed, operation and key counts, minimum and
 maximum value size, value-size distribution, read ratio, client count, batch
 size, and QPS. Cluster controls select DRAM, HBM, or SSD; backend count,
-capacity, and page size; single or weighted placement; and Master put strategy,
+capacity, and page size; a single backend or a topology file; and Master put strategy,
 affinity, and get strategy.
 
 `run` defaults to max-throughput scheduling. `replay` defaults to open-loop

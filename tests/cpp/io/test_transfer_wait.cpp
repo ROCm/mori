@@ -22,15 +22,18 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "mori/io/io.hpp"
+#include "src/io/fabric/sdma_completion.hpp"
 
 using namespace mori::io;
 
@@ -73,6 +76,48 @@ std::vector<TransferStatus*> Ptrs(std::array<TransferStatus, N>* statuses) {
   ptrs.reserve(N);
   for (TransferStatus& status : *statuses) ptrs.push_back(&status);
   return ptrs;
+}
+
+// A copy on the SDMA engines that the test finishes by hand, and a status
+// armed with its completion the way the FABRIC backend arms one.
+struct HeldSdmaCopy {
+  enum class State { kPending, kDone, kFailed, kUnknown };
+  struct Shared {
+    std::mutex mu;
+    std::condition_variable cv;
+    State state{State::kPending};
+    bool waiting{false};
+  };
+  explicit HeldSdmaCopy(std::shared_ptr<Shared> shared) : shared(std::move(shared)) {}
+  State Poll() {
+    std::lock_guard<std::mutex> lock(shared->mu);
+    return shared->state;
+  }
+  State Wait() {
+    std::unique_lock<std::mutex> lock(shared->mu);
+    shared->waiting = true;
+    shared->cv.notify_all();
+    shared->cv.wait(lock, [&] { return shared->state != State::kPending; });
+    return shared->state;
+  }
+  const std::string& error() const { return message; }
+  std::shared_ptr<Shared> shared;
+  std::string message;
+};
+
+void ArmHeldSdmaCopy(TransferStatus* status, std::shared_ptr<HeldSdmaCopy::Shared> shared,
+                     std::shared_ptr<void> mapping) {
+  auto completion = std::make_shared<fabric::SdmaCompletion<HeldSdmaCopy>>(
+      std::make_unique<HeldSdmaCopy>(std::move(shared)), std::move(mapping),
+      [status](bool ok, const std::string& error) {
+        if (ok) {
+          status->SetCode(StatusCode::SUCCESS);
+        } else {
+          status->Update(StatusCode::ERR_GPU_OP, error);
+        }
+      });
+  status->SetWaitCallback([completion]() { completion->FinalizeBlocking(); });
+  status->SetProgressCallback([completion]() { completion->FinalizeNonBlocking(); });
 }
 
 void CaseWaitForFastPathSuccess() {
@@ -136,6 +181,48 @@ void CaseWaitForBoundedIgnoresCallback() {
   Require(elapsed >= 20 && elapsed < 250, "bounded WaitFor did not respect timeout");
 }
 
+// A transfer on the SDMA engines: while one thread waits for it without a
+// bound, a bounded wait and a status query of another thread keep their time,
+// and the imported mapping lives until the copy has finished.
+void CaseSdmaBoundedWaitNotBehindBlockingWaiter() {
+  TransferStatus status;
+  SetInProgress(&status);
+  auto shared = std::make_shared<HeldSdmaCopy::Shared>();
+  auto released = std::make_shared<std::atomic<bool>>(false);
+  {
+    // What the session held; it is gone when BatchReadWrite has returned.
+    std::shared_ptr<void> mapping(static_cast<void*>(released.get()),
+                                  [released](void*) { released->store(true); });
+    ArmHeldSdmaCopy(&status, shared, std::move(mapping));
+  }
+
+  std::thread waiter([&] { status.Wait(); });
+  {
+    std::unique_lock<std::mutex> lock(shared->mu);
+    shared->cv.wait(lock, [&] { return shared->waiting; });
+  }
+
+  auto start = Clock::now();
+  StatusCode rc = status.WaitFor(10);
+  int64_t elapsed = ElapsedMs(start);
+  const bool pending = status.InProgress();
+  const bool mapped = !released->load();
+
+  {
+    std::lock_guard<std::mutex> lock(shared->mu);
+    shared->state = HeldSdmaCopy::State::kDone;
+  }
+  shared->cv.notify_all();
+  waiter.join();
+
+  Require(rc == StatusCode::IN_PROGRESS, "bounded WaitFor should time out on a pending SDMA copy");
+  Require(elapsed < 150, "bounded WaitFor waited behind the blocking waiter");
+  Require(pending, "status query should report the copy as pending");
+  Require(mapped, "the imported mapping was released while the SDMA copy was pending");
+  Require(status.Code() == StatusCode::SUCCESS, "the waiter should have settled the transfer");
+  Require(released->load(), "the imported mapping should be released with the copy");
+}
+
 void CaseWaitForUnboundedHonoursCallback() {
   TransferStatus status;
   SetInProgress(&status);
@@ -149,6 +236,57 @@ void CaseWaitForUnboundedHonoursCallback() {
   Require(callbackCalled.load(std::memory_order_acquire),
           "unbounded WaitFor should call waitCallback");
   Require(rc == StatusCode::SUCCESS, "unbounded WaitFor should return callback result");
+}
+
+// Arms `status` as XgmiBackend's ArmTransferCompletion does: nothing notifies it, it completes
+// only when its progress callback finds the transfer done. Returns its poll counter.
+std::shared_ptr<std::atomic<int>> ArmPolledCompletion(TransferStatus* status, int readyAfterMs) {
+  auto polls = std::make_shared<std::atomic<int>>(0);
+  const auto readyAt = Clock::now() + std::chrono::milliseconds(readyAfterMs);
+  SetInProgress(status);
+  status->SetProgressCallback([status, polls, readyAt] {
+    polls->fetch_add(1, std::memory_order_relaxed);
+    if (Clock::now() >= readyAt) status->SetCode(StatusCode::SUCCESS);
+  });
+  return polls;
+}
+
+void CaseWaitForBoundedPollsProgressCallback() {
+  TransferStatus status;
+  ArmPolledCompletion(&status, 50);
+  auto start = Clock::now();
+  StatusCode rc = status.WaitFor(5000);
+  int64_t elapsed = ElapsedMs(start);
+  Require(rc == StatusCode::SUCCESS, "bounded WaitFor should see a polled completion");
+  Require(elapsed >= 40 && elapsed < 1000,
+          "bounded WaitFor should return once polling sees completion, took " +
+              std::to_string(elapsed) + " ms");
+}
+
+void CaseWaitForBoundedPollingStillTimesOut() {
+  TransferStatus status;
+  auto polls = ArmPolledCompletion(&status, 60 * 60 * 1000);
+  auto start = Clock::now();
+  StatusCode rc = status.WaitFor(30);
+  int64_t elapsed = ElapsedMs(start);
+  Require(rc == StatusCode::IN_PROGRESS, "bounded WaitFor should time out");
+  Require(elapsed >= 20 && elapsed < 250, "bounded WaitFor did not respect timeout");
+  Require(polls->load() > 2, "bounded WaitFor should keep polling until the deadline");
+}
+
+void CaseWaitAllBoundedPollsProgressCallbacks() {
+  auto engine = MakeEngine("wait_all_polled");
+  std::array<TransferStatus, 3> statuses;
+  for (size_t i = 0; i < statuses.size(); ++i) {
+    ArmPolledCompletion(&statuses[i], static_cast<int>((i + 1) * 20));
+  }
+  auto ptrs = Ptrs(&statuses);
+  auto start = Clock::now();
+  StatusCode rc = engine->WaitAll(ptrs, 5000);
+  int64_t elapsed = ElapsedMs(start);
+  Require(rc == StatusCode::SUCCESS, "bounded WaitAll should see polled completions");
+  Require(elapsed < 1000, "bounded WaitAll should return once polling sees completion, took " +
+                              std::to_string(elapsed) + " ms");
 }
 
 void CaseWaitForBlockingSuccess() {
@@ -389,7 +527,11 @@ int main() {
       {"WaitForZeroIsPollOnly", CaseWaitForZeroIsPollOnly},
       {"WaitForZeroPollsProgressCallback", CaseWaitForZeroPollsProgressCallback},
       {"WaitForBoundedIgnoresCallback", CaseWaitForBoundedIgnoresCallback},
+      {"SdmaBoundedWaitNotBehindBlockingWaiter", CaseSdmaBoundedWaitNotBehindBlockingWaiter},
       {"WaitForUnboundedHonoursCallback", CaseWaitForUnboundedHonoursCallback},
+      {"WaitForBoundedPollsProgressCallback", CaseWaitForBoundedPollsProgressCallback},
+      {"WaitForBoundedPollingStillTimesOut", CaseWaitForBoundedPollingStillTimesOut},
+      {"WaitAllBoundedPollsProgressCallbacks", CaseWaitAllBoundedPollsProgressCallbacks},
       {"WaitForBlockingSuccess", CaseWaitForBlockingSuccess},
       {"WaitForTimeoutNoUpdate", CaseWaitForTimeoutNoUpdate},
       {"WaitForTimeoutThenUpdate", CaseWaitForTimeoutThenUpdate},

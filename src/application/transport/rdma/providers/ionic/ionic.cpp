@@ -151,10 +151,8 @@ IonicCqContainer::IonicCqContainer(ibv_context* context, const RdmaEndpointConfi
 }
 
 IonicCqContainer::~IonicCqContainer() {
-  int err;
-
-  err = ibv_destroy_cq(cq);
-  assert(err == 0);
+  int err = ibv_destroy_cq(cq);
+  if (err != 0) MORI_APP_ERROR("IONIC CQ destroy failed: {}", err);
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -211,21 +209,23 @@ hsa_status_t rocm_hsa_agent_callback(hsa_agent_t agent, [[maybe_unused]] void* d
 }
 
 int rocm_init() {
-  hsa_status_t status{hsa_init()};
-
-  if (status != HSA_STATUS_SUCCESS) {
-    printf("Failure to open HSA connection: 0x%x", status);
-    return 1;
-  }
-
-  status = hsa_iterate_agents(rocm_hsa_agent_callback, nullptr);
-
-  if (status != HSA_STATUS_SUCCESS && status != HSA_STATUS_INFO_BREAK) {
-    printf("Failure to iterate HSA agents: 0x%x", status);
-    return 1;
-  }
-
-  return 0;
+  // Once per process: the agent lists would otherwise grow with every QP.
+  static std::once_flag once;
+  static int rc = 0;
+  std::call_once(once, [] {
+    hsa_status_t status{hsa_init()};
+    if (status != HSA_STATUS_SUCCESS) {
+      printf("Failure to open HSA connection: 0x%x", status);
+      rc = 1;
+      return;
+    }
+    status = hsa_iterate_agents(rocm_hsa_agent_callback, nullptr);
+    if (status != HSA_STATUS_SUCCESS && status != HSA_STATUS_INFO_BREAK) {
+      printf("Failure to iterate HSA agents: 0x%x", status);
+      rc = 1;
+    }
+  });
+  return rc;
 }
 
 void rocm_memory_lock_to_fine_grain(void* ptr, size_t size, void** gpu_ptr, int gpu_id) {
@@ -275,6 +275,7 @@ IonicQpContainer::IonicQpContainer(ibv_context* context, const RdmaEndpointConfi
   IonicDvApi::Instance().get_ctx(&dvctx, context);
   rocm_init();
   rocm_memory_lock_to_fine_grain(dvctx.db_page, 0x1000, &gpu_db_page, hip_dev_id);
+  dbPageLocked = true;
 
   db_page_u64 = reinterpret_cast<uint64_t*>(dvctx.db_page);
   gpu_db_page_u64 = reinterpret_cast<uint64_t*>(gpu_db_page);
@@ -414,7 +415,15 @@ IonicQpContainer::~IonicQpContainer() {
   }
 
   err = ibv_destroy_qp(qp);
-  assert(err == 0);
+  if (err != 0) MORI_APP_ERROR("IONIC QP {} destroy failed: {}", qpn, err);
+
+  // Each QP locked the context's doorbell page; a leftover lock stalls the next session.
+  if (dbPageLocked) {
+    hsa_status_t status = hsa_amd_memory_unlock(dvctx.db_page);
+    if (status != HSA_STATUS_SUCCESS)
+      MORI_APP_ERROR("IONIC doorbell page unlock failed: 0x{:x}", static_cast<int>(status));
+    dbPageLocked = false;
+  }
 }
 
 void* IonicQpContainer::GetSqAddress() { return reinterpret_cast<char*>(ionic_sq_buf); }
@@ -756,14 +765,29 @@ IonicDeviceContext::IonicDeviceContext(RdmaDevice* rdma_device, ibv_context* con
   create_parent_domain(context, in_pd);
 }
 
+bool IonicDeviceContext::DestroyRdmaEndpointNoThrow(const RdmaEndpoint& ep) noexcept {
+  auto qpIt = qpPool.find(ep.handle.qpn);
+  if (qpIt == qpPool.end()) return false;
+  delete qpIt->second;  // before the CQ it completes to
+  qpPool.erase(qpIt);
+  auto cqIt = cqPool.find(ep.handle.qpn);
+  if (cqIt != cqPool.end()) {
+    delete cqIt->second;
+    cqPool.erase(cqIt);
+  }
+  return true;
+}
+
 IonicDeviceContext::~IonicDeviceContext() {
   for (auto& it : qpPool) {
     delete it.second;
   }
   qpPool.clear();
 
-  for (auto& it : cqPool) {
-    delete it.second;
+  // Teardown leaves the CQs to device close, as it always has, except with dmabuf rings, whose
+  // fds must be returned. DestroyRdmaEndpointNoThrow releases an endpoint's CQ early either way.
+  if (dmabufRingsEnabled) {
+    for (auto& it : cqPool) delete it.second;
   }
   cqPool.clear();
 
@@ -836,8 +860,9 @@ RdmaEndpoint IonicDeviceContext::CreateRdmaEndpoint(const RdmaEndpointConfig& co
   endpoint.atomicIbuf.rkey = qp->atomicIbufMr->rkey;
   endpoint.atomicIbuf.nslots = RoundUpPowOfTwo(config.atomicIbufSlots);
   // One CQ per endpoint, keyed by its QP's qpn: ionic leaves cqn unset (0 for every CQ).
-  // Tracked (and so destroyed at teardown) only with dmabuf rings, to release the ring fd.
-  if (dmabufRingsEnabled) cqPool.insert({qp->qpn, cq});
+  // Tracked so DestroyRdmaEndpointNoThrow can release it; teardown destroys it only with
+  // dmabuf rings, to release the ring fd.
+  cqPool.insert({qp->qpn, cq});
   qpPool.insert({qp->qpn, qp});
 
   MORI_APP_TRACE(

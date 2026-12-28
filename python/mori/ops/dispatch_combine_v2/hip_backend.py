@@ -28,20 +28,29 @@ can be served -- everything out of range is rejected at CONSTRUCTION rather than
 at launch.
 
 Two paths live here, selected by ``cfg.is_internode`` (world_size larger than
-gpu_per_node; there is no kernel_type enum on the v2 side):
+gpu_per_node; there is no kernel_type enum on the v2 side), and two kernel
+families switched on by the op, because each needs host resources the v2
+kernels do not: ``cfg.async_ll`` (split send/recv over ccoSdma or GDA) and
+``cfg.v2_sdma`` (one node, every byte by SDMA into the v2 recv views):
 
-* intranode -- one dispatch kernel and one combine kernel, gather only, a
-  bf16/fp32/fp8/fp4 dispatch and a bf16/fp32 combine, one plan compiled per
-  (block, warp) the tuning schedule can select.
+* intranode -- one dispatch kernel and one combine kernel (a gather; on
+  gfx942/gfx950 also the quantized and unquantized scatters, on gfx125x the push),
+  a bf16/fp32/fp8/fp4 dispatch and a bf16/fp32 combine, one plan compiled per
+  (block, warp) the tuning schedule can select. On gfx942/gfx950 it also serves
+  local_expert_count and bf16 StdMoE.
 * internode -- a sequence of separately compiled passes over the
   ``internode_regions`` arena and a device communicator: copystaging +
-  dispatch for a round of dispatch, combinesync + combinesyncbarrier + combine
-  + combineall for a round of combine. Gather only, bf16/fp32/fp8 on either
-  leg (no fp4). "v2" and "v2_ll" are two distinct kernel families rather than
+  dispatch for a round of dispatch, combinesync + combine + combineall for a
+  round of combine (combinesync is skipped when the input already is
+  ``combine_in_view()`` and no weights are folded). Gather only, bf16/fp32/fp8 on either
+  leg, plus packed fp4 dispatch with bf16/fp32 combine. FP4 combine is not
+  supported. "v2" and "v2_ll" are two distinct kernel families rather than
   a runtime branch: ``cfg.internode_kernel`` (auto | v2 | v2_ll) says which are
   compiled, and only "auto" compiles both and chooses per launch, at
-  ``cfg.internode_auto_ll_max_tokens``. Geometry is a compile-time identity on this
-  path, so every bucket of ``internode_tuning_configs`` is built up front.
+  ``cfg.internode_auto_ll_max_tokens``. ``hip_tuning_configs.resolve_schedule``
+  resolves both paths to the same kernel configurations before plans are built.
+  Internode geometry changes reuse the compiled module; each plan retains its
+  own grid, block and RDMA split.
   No other backend implements internode.
 
 Imports ``ep_plans`` (the C++/JIT plans) but never flydsl, so it works where
@@ -51,8 +60,13 @@ FlyDSL is not installed.
 from __future__ import annotations
 
 import collections
+import dataclasses
 import functools
+import logging
+import math
 import os
+import re
+from typing import NamedTuple
 
 import torch
 
@@ -60,9 +74,65 @@ from mori.ops import utils as _gpu
 from mori.tensor_utils import from_gpu_ptr
 
 from . import ep_plans as cb
+from . import hip_tuning_configs as tuning
 from .dispatch_combine_op import _PUSH_QUANT_TYPES, EpDispatchCombineOp, KernelSet
-from .internode_regions import asyncll_regions, internode_regions
+from .quant_types import is_gfx125x_arch, resolve_quant_type
+from .internode_regions import (
+    CHUNK_TOKENS,
+    asyncll_regions,
+    asyncll_reserve_words,
+    asyncll_seg_layout,
+    asyncll_seg_words,
+    internode_regions,
+)
 from .symm_arena import SymmArena
+from .v2_sdma_regions import (
+    arena_per_rank_vmm,
+    v2sdma_per_rank_vmm,
+    v2sdma_regions,
+    v2sdma_words,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _check_ranks_agree(cfg, remedy=None, **settings):
+    """Raise when ranks disagree on op-wide settings their kernels must share.
+
+    Every rank must agree on MORI_EP_DISABLE_RDMA_ATOMICS, and atomic-free ops
+    also on the drained QP count, which their dispatch pieces and combine
+    barrier slots follow; a rank that differs reads a piece before it lands or
+    waits on the wrong slot. Checked through torch.distributed when its default
+    group is exactly this op's ranks; skipped otherwise.
+    """
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized()):
+        return
+    if dist.get_world_size() != cfg.world_size:
+        return
+    mine = tuple(sorted(settings.items()))
+    gathered = [None] * cfg.world_size
+    dist.all_gather_object(gathered, mine)
+    differ = {rank: dict(g) for rank, g in enumerate(gathered) if g != mine}
+    if differ:
+        raise ValueError(
+            f"mori ep v2: ranks disagree on {dict(mine)} (this rank "
+            f"{dist.get_rank()}); differing ranks: {differ}. "
+            + (
+                remedy
+                or "Set MORI_EP_DISABLE_RDMA_ATOMICS, the tuning table, "
+                "active_qp_counts and MORI_EP_*_GEOM the same on every rank."
+            )
+        )
+
+
+# segment_error_flags() bits.
+SEGMENT_ERR_OVERFLOW = 1
+SEGMENT_ERR_MISMATCH = 2
+# EpInterNodeArgs.segStride bit 63: the op has the segmented layout, so compact
+# rounds on it still exchange the mode word (asyncll::kSegCapableBit).
+SEG_CAPABLE_BIT = 1 << 63
 
 # C++ offset-argument stem -> arena region name. The C++ side names the offsets
 # after its own EpArgs fields (offTokOff -> "tokOff"); the region names match the
@@ -79,6 +149,7 @@ _REGIONS = {
     "outTok": "out_tok",
     "xdb": "cross_device_barrier",
     "outScales": "out_scales",  # only laid out when scales are on; binds to 0 otherwise
+    "fwdMap": "fwd_map",
 }
 
 _LL_REGIONS = dict(
@@ -112,22 +183,6 @@ _SCALE_ALIGN = 128
 _FP8_TUNING_DTYPES = (torch.float8_e4m3fnuz, torch.float8_e4m3fn)
 
 
-def _geometry_from_env(name):
-    """``"block,rdma,warp"`` from the environment, or None.
-
-    Sweep-only. Read at build time (see _internode_geometry_buckets): the
-    internode plans are compiled per geometry, so a geometry cannot be chosen at
-    launch and a sweep has to pin it before the op is constructed.
-    """
-    raw = os.environ.get(name)
-    if not raw:
-        return None
-    parts = tuple(int(x) for x in raw.replace(" ", "").split(","))
-    if len(parts) != 3:
-        raise ValueError(f"{name}={raw!r}: want three ints, block,rdma,warp")
-    return parts
-
-
 # SDMA queues per GPU pair that a PART is known to fit, when AsyncLL would
 # otherwise ask for one per peer. Only parts that CANNOT hold the full eight
 # belong here; everything else keeps the peer count.
@@ -142,27 +197,41 @@ def _geometry_from_env(name):
 # would have held MI300X and MI325X, which have the full set, to three as well.
 _ASYNCLL_SDMA_QUEUE_CAP = {"mi308x": 3}
 
-# Per device: how many live AsyncLL ops use each SDMA queue offset.
+# Per device: how many live own-queue ops (AsyncLL, v2_sdma) use each queue offset.
 _ASYNCLL_QUEUE_OFFSET_USERS = collections.defaultdict(collections.Counter)
 
 
-def _take_sdma_queue_offset(device_index: int, num_queues: int) -> int:
-    """Least-used offset among live ops on the device, lowest on a tie.
+def _take_sdma_queue_offset(
+    device_index: int, num_queues: int, step: int = 1, span=(0,)
+) -> tuple[int, tuple[int, ...]]:
+    """(offset, the offsets it occupies): the multiple of `step` whose queues live
+    ops use least, lowest on a tie.
 
-    close() gives it back. More live ops than queues share one: slower, still
-    correct.
+    An op at offset o sends to peer p on queue (p + o + d) % num_queues, d in
+    `span`: (0,) for AsyncLL; (-1, 0, 1) for v2_sdma with an even count, whose pair
+    q, q ^ 1 holding p + o meets an AsyncLL op at o - 1 or o + 1 at every other
+    peer. close() gives the offsets back. More live ops than queues share one:
+    slower, still correct.
     """
     users = _ASYNCLL_QUEUE_OFFSET_USERS[device_index]
-    offset = min(range(num_queues), key=lambda o: (users[o], o))
-    users[offset] += 1
-    return offset
+
+    def held(o):
+        return tuple(sorted({(o + d) % num_queues for d in span}))
+
+    offset = min(
+        range(0, num_queues, step), key=lambda o: (sum(users[t] for t in held(o)), o)
+    )
+    for t in held(offset):
+        users[t] += 1
+    return offset, held(offset)
 
 
-def _give_back_sdma_queue_offset(device_index: int, offset: int) -> None:
+def _give_back_sdma_queue_offset(device_index: int, held) -> None:
     users = _ASYNCLL_QUEUE_OFFSET_USERS[device_index]
-    users[offset] -= 1
-    if users[offset] <= 0:
-        del users[offset]
+    for t in held:
+        users[t] -= 1
+        if users[t] <= 0:
+            del users[t]
 
 
 def _hsa_cu_mask_cus(device_index: int, mp_count: int):
@@ -207,20 +276,50 @@ def _hsa_cu_mask_cus(device_index: int, mp_count: int):
 
 
 def _asyncll_sdma_queues(model, gpu_per_node: int) -> int:
-    """How many SDMA queues per pair to ask cco for, 0 to leave the env default.
+    """How many SDMA queues per pair to ask cco for (at least 1).
 
     `model` is detect_model()'s answer, None when the part is not one it knows.
 
     An explicit MORI_SDMA_NUM_CHANNELS is the operator saying what this machine
-    can take, so it wins: returning 0 lets cco fall through to it. Without that
-    deference this request silently beat the env knob, and the only way out of
-    the MI308X abort was to edit the source.
+    can take, so it wins. It is read here, clamped to 1..8 as anvil does: cco
+    creates queues only for an explicit count, so a 0 here would mean none.
+    Without that deference this request silently beat the env knob, and the
+    only way out of the MI308X abort was to edit the source.
     """
-    if os.environ.get("MORI_SDMA_NUM_CHANNELS"):
-        return 0
+    try:
+        env = int(os.environ.get("MORI_SDMA_NUM_CHANNELS", "0"))
+    except ValueError:
+        env = 0
+    if env >= 1:
+        return min(env, 8)
     want = min(8, max(1, gpu_per_node))
     cap = _ASYNCLL_SDMA_QUEUE_CAP.get(model)
     return min(want, cap) if cap else want
+
+
+def _v2sdma_sdma_queues(model, own_queue: bool, requested=None) -> int:
+    """SDMA queues per peer for v2_sdma: cfg.v2_sdma_queue_count, else
+    MORI_SDMA_NUM_CHANNELS (clamped to 1..8), else the pair q, q ^ 1, two pairs
+    with v2_sdma_own_queue (one each for two such ops), under the model's cap.
+    Idle queues still cost: each KFD sdma_<gpu_id> read scans them."""
+    if requested is not None:
+        return requested
+    try:
+        env = int(os.environ.get("MORI_SDMA_NUM_CHANNELS", "0"))
+    except ValueError:
+        env = 0
+    if env >= 1:
+        return min(env, 8)
+    want = 4 if own_queue else 2
+    cap = _ASYNCLL_SDMA_QUEUE_CAP.get(model)
+    return min(want, cap) if cap else want
+
+
+def _env_enabled(name: str) -> bool:
+    """A MORI boolean as C++ env::IsEnvVarEnabled reads it: unset or empty is off,
+    0/false/off/no (any case) is off, anything else is on."""
+    value = os.environ.get(name, "")
+    return value != "" and value.lower() not in ("0", "false", "off", "no")
 
 
 def _raw_stream(device_index: int) -> int:
@@ -300,20 +399,32 @@ def _combine_info_cached(fields: tuple) -> dict:
 # Must match EpXdbFlagSlots in include/mori/ops/dispatch_combine_v2/ep_cfg.hpp.
 _XDB_FLAG_SLOTS = 256
 
-PUSH_QGROUP = {"fp4_blockwise": 32, "fp4_blockwise_fp32": 128, "fp8_blockwise": 32}
+PUSH_QGROUP = {
+    "fp4_blockwise_1x32": 32,
+    "fp4_blockwise_1x128": 128,
+    "fp8_blockwise_1x32": 32,
+}
 # The combine request fields each push quant type turns on.
 _PUSH_REQUEST = {
-    "fp4_blockwise": (("combine_fp4", 1),),
-    "fp4_blockwise_fp32": (("combine_fp4", 1), ("combine_fp4_f32_scale", 1)),
-    "fp8_blockwise": (("combine_fp8", 1),),
+    "fp4_blockwise_1x32": (("combine_fp4", 1),),
+    "fp4_blockwise_1x128": (("combine_fp4", 1), ("combine_fp4_f32_scale", 1)),
+    "fp8_blockwise_1x32": (("combine_fp8", 1),),
 }
+
+
+def _push_quant(name):
+    """The explicit push quant type `name` means; the push combine is gfx125x."""
+    return resolve_quant_type(name, gfx125x=True)
 
 
 def push_wire_nbytes(cfg) -> int:
     """Bytes of one landed row of the push combine (EpCombinePushWireBytes): the
     plan's info["pushWireBytes"], asked of describe(). Reads cfg.hidden_dim and
     cfg.quant_type; the push combine, and so this, is gfx125x only."""
-    fields = (("hidden_dim", int(cfg.hidden_dim)), *_PUSH_REQUEST[cfg.quant_type])
+    fields = (
+        ("hidden_dim", int(cfg.hidden_dim)),
+        *_PUSH_REQUEST[_push_quant(cfg.quant_type)],
+    )
     return _combine_info_cached(tuple(sorted(fields)))["pushWireBytes"]
 
 
@@ -326,9 +437,107 @@ def push_land_rows(cfg) -> int:
         ("world_size", int(cfg.world_size)),
         ("max_tok_per_rank", int(cfg.max_num_inp_token_per_rank)),
         ("num_expert_per_token", int(cfg.num_experts_per_token)),
-        *_PUSH_REQUEST["fp4_blockwise"],
+        *_PUSH_REQUEST["fp4_blockwise_1x32"],
     )
     return _combine_info_cached(tuple(sorted(fields)))["pushLandRows"]
+
+
+_CARD_COMBINE_ROWS_MAX = 2048
+
+
+_CARD_QUANT_TYPES = ("fp8_blockwise_1x32", "fp4_blockwise_1x32")
+# The gfx942/gfx950 scatter combine's wires (combine_scatter_q_group); e2m1 needs gfx950.
+_SCATTER_QUANT_TYPES = ("fp8_blockwise_1x32", "fp8_blockwise_1x128")
+_SCATTER_FP4_QUANT_TYPES = ("fp4_blockwise_1x32", "fp4_blockwise_1x128")
+# The AsyncLL combine's fp8 wires: elements per scale (EpInterNodeKernelCfg.combineQGroup).
+_ASYNCLL_QUANT_GROUPS = {"fp8_blockwise_1x32": 32, "fp8_blockwise_1x128": 128}
+_V2SDMA_MAX_ROWS = 65534  # rows + 1 fits the count trigger's 16 bits
+_V2SDMA_COMBINES = ("pair", "stream", "auto")  # MORI_V2_SDMA_COMBINE
+# MORI_V2_SDMA_RECV_BLOCKS unset: the fewest blocks that keep the receive's time.
+_V2SDMA_RECV_SCHEDULE = ((8, 8), (16, 16), (32, 32), (64, 64), (0, 0))
+
+
+class _V2SdmaRules(NamedTuple):
+    """v2_sdma's round-hint thresholds: both ends of every link pick their kernels
+    from them, so every rank must have the same."""
+
+    dual_min: int  # gfx950: the dispatch on two queues per peer from this hint
+    stream_min: int  # MORI_V2_SDMA_COMBINE=auto: the streamed combine from this hint
+    small_max: int  # the small dispatch up to this hint; 0: none
+
+
+# Reply bytes per link per round from which the streamed combine wins at 8 ranks
+# (gfx942: one engine per link); fewer peers get more bandwidth: sqrt(7 / peers).
+_V2SDMA_STREAM_LINK_BYTES = {"gfx942": 9.0e6, "gfx950": 13.0e6}
+
+
+def _v2sdma_stream_min(cfg, arch) -> int:
+    """The hint from which the streamed combine wins: a token sends a peer its
+    reply when one of its top-k experts is there."""
+    epr, experts = cfg.num_experts_per_rank, cfg.world_size * cfg.num_experts_per_rank
+    miss = 1.0
+    for i in range(cfg.num_experts_per_token):
+        if experts - epr - i <= 0:
+            miss = 0.0
+            break
+        miss *= (experts - epr - i) / (experts - i)
+    link = (1 - miss) * cfg.hidden_dim * cfg.combine_elem_size
+    if link <= 0:
+        return 0  # no replies: either combine
+    peers = max(cfg.world_size - 1, 1)
+    per_link = _V2SDMA_STREAM_LINK_BYTES.get(arch, _V2SDMA_STREAM_LINK_BYTES["gfx950"])
+    return math.ceil(per_link * math.sqrt(7 / peers) / link)
+
+
+# Each threshold's env override, else its rule(cfg, arch).
+_V2SDMA_RULES = {
+    "dual_min": ("MORI_V2_SDMA_DUAL_MIN", lambda cfg, arch: 1536),
+    "stream_min": ("MORI_V2_SDMA_STREAM_MIN", _v2sdma_stream_min),
+    "small_max": ("MORI_V2_SDMA_SMALL_MAX", lambda cfg, arch: 16),
+}
+# Queue-count macros the op owns (the dispatch's per plan; CDUAL: the combine uses
+# one queue): MORI_JIT_EXTRA_FLAGS may not set them.
+_V2SDMA_HOST_MACRO_RE = re.compile(
+    r"(?:^|\s)(?:-[DU]|--(?:un)?define-macro=?)\s*"
+    r"(MORI_V2SDMA_(?:DUAL|FIELDQ|DUAL_MIN|FIELDQ_MIN|CDUAL|CDUAL_MIN))(?=[=\s]|$)"
+)
+
+
+def _card_layout(cfg):
+    if (
+        cfg.is_internode
+        or cfg.async_ll
+        or cfg.combine_dtype is not torch.bfloat16
+        or not cfg.schedule
+    ):
+        return None
+    shape = (cfg.world_size, cfg.hidden_dim, cfg.num_experts_per_token)
+    epr = cfg.num_experts_per_rank
+    rows = cfg.effective_max_recv
+    if cfg.quant_type == "none":
+        if (
+            cfg.dispatch_dtype is not torch.bfloat16
+            or os.environ.get("MORI_EP_BF16_PUSH", "1") == "0"
+        ):
+            return None
+        push = tuning.bf16_push(*shape, experts_per_rank=epr)
+        if push is None or any(
+            b and -(-rows // b) > _CARD_COMBINE_ROWS_MAX for _, b, _ in push
+        ):
+            return None
+    elif cfg.quant_type in _CARD_QUANT_TYPES:
+        if not (
+            cfg.dispatch_dtype is torch.bfloat16
+            or cfg.dispatch_dtype in _FP8_TUNING_DTYPES
+            or cfg.is_fp4
+        ) or any(
+            cw != 16 or -(-rows // cb) > _CARD_COMBINE_ROWS_MAX
+            for _, _, _, cb, cw in cfg.schedule
+        ):
+            return None
+    else:
+        return None
+    return tuning.card(*shape, experts_per_rank=epr)
 
 
 def ll128_layout(cfg):
@@ -379,13 +588,33 @@ class TokOffExt:
         pass
 
 
+def _rdma_atomics_disabled():
+    """MORI_EP_DISABLE_RDMA_ATOMICS as the C++ IsEnvVarEnabled reads it: set, and
+    not 0/false/off/no."""
+    value = os.environ.get("MORI_EP_DISABLE_RDMA_ATOMICS", "")
+    return value.lower() not in ("", "0", "false", "off", "no")
+
+
+def _relaxed_ordering_enabled():
+    """MORI_IB_ENABLE_RELAXED_ORDERING as rdma.cpp reads it: exactly the value 1."""
+    try:
+        return int(os.environ.get("MORI_IB_ENABLE_RELAXED_ORDERING", "")) == 1
+    except ValueError:
+        return False
+
+
 class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
-    """C++/JIT-kernel EP op: gather combine, no quant, no replay.
+    """C++/JIT-kernel EP op: gather combine, the quantized combine, and on
+    gfx942/gfx950 the unquantized scatter combine, the recv cap, routing replay,
+    local_expert_count and StdMoE.
 
     Dispatch transports bf16/fp32/fp8/fp4, combine reduces in bf16/fp32, and the
     two need not match -- an fp8-in/bf16-out op is just two plans with different
     dtypes. mori does no quantizing here: fp8/fp4 payloads arrive already packed.
     """
+
+    # cfg.v2_sdma (set in __init__; False for an op built another way).
+    _v2sdma = False
 
     def __init__(self, cfg, comm):
         from mori.ops.dispatch_combine import ep_sim_active
@@ -406,19 +635,44 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # them per call -- torch.as_tensor + view showed up in the host profile at
         # ~27us a round, on a path where the host already paces the GPU.
         self._views = {}
+        # This round's segmented stride, 0 for the compact layout (see
+        # _set_segment_stride). Combine and the views follow the last dispatch.
+        self._seg_stride = 0
         # gfx125x routes to the TDM kernel, which needs a superset arena (plan A).
         _arch = getattr(torch.cuda.get_device_properties(dev), "gcnArchName", "") or ""
         self._arch = _arch.split(":")[0]
-        self._is1250 = _arch.split(":")[0].startswith("gfx125")
+        self._is1250 = is_gfx125x_arch(_arch)
+        self._v2sdma = bool(getattr(cfg, "v2_sdma", False))
         self._multi_processor_count = torch.cuda.get_device_properties(
             dev
         ).multi_processor_count
-        lay = ll128_layout(cfg) if self._is1250 else None
+        # Compiled into the v2 / v2_ll plans (kConfig.noRdmaAtomics).
+        self._no_rdma_atomics = _rdma_atomics_disabled()
+        # Whether cco allocated its windows uncached, so a combine relay's staging stores bypass
+        # L2 (kConfig.windowUncached); the kernel also requires gfx942/gfx950 for that.
+        from mori.cco import cco as _cco
+
+        self._window_uncached = _cco.window_uncached()
+        lay = (
+            ll128_layout(cfg) if self._is1250 and cfg.low_latency is not False else None
+        )
         split = lay is not None and lay["max_tok"] < cfg.max_num_inp_token_per_rank
         self._ll128_geom = None if split else lay
         self._ll128_split = lay if split else None
         self._ll_recv_cap = cfg.world_size * lay["max_tok"] if split else 0
         self._ll_last = False
+        card = _card_layout(cfg) if self._is1250 else None
+        self._ll128_dedup = card is not None and card.get("ll_dedup", True)
+        self._card = card if self._ll128_geom is None else None
+
+        # "auto" resolves before the gate and the arena, from the config alone,
+        # so every rank reaches the same answer; the regions depend on it.
+        if cfg.async_ll_recv_layout == "auto":
+            supported = not self._asyncll_segmented_unsupported(cfg)
+            cfg = dataclasses.replace(
+                cfg, async_ll_recv_layout="segmented" if supported else "compact"
+            )
+            self.cfg = cfg
 
         # Gate FIRST: rejecting a config after taking a symmetric window would
         # leak it (the arena is registered with the communicator), and the whole
@@ -426,6 +680,12 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         self._gate(
             KernelSet(dispatch={}, combine={}, unsupported=self._unsupported(cfg))
         )
+        if lay is None and not cfg.is_internode and not cfg.async_ll:
+            self._warn_unused_low_latency()
+        # Active QP counts set_active_qps() may switch to. Each is compiled for
+        # every bucket geometry, so a switch never compiles at launch.
+        self._selectable_active_qps = tuple(cfg.active_qp_counts or ())
+        self._active_qps_override = None
 
         if self._ll128_geom is not None and cfg.schedule:
             comb_b, comb_w = self._ll128_geom["combine"]
@@ -436,10 +696,65 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 cfg.schedule = tuple(
                     (e, db, dw, comb_b, comb_w) for (e, db, dw, _, _) in cfg.schedule
                 )
-        self._dispatch_specs, self._combine_specs = self._specs_from(cfg)
+        self._schedule = tuning.resolve_schedule(
+            cfg, cu_count=self._multi_processor_count
+        )
+        self._ll_schedule = tuning.resolve_ll_schedule(
+            cfg, cu_count=self._multi_processor_count
+        )
+        rows = self._schedule + self._ll_schedule
+        if (
+            cfg.rank == 0
+            and not cfg.async_ll
+            and not self._v2sdma
+            and logger.isEnabledFor(logging.INFO)
+        ):
+            logger.info("%s", tuning.describe_schedule(cfg, rows))
+        self._dispatch_specs = tuple(dict.fromkeys(row.dispatch for row in rows))
+        self._combine_specs = tuple(dict.fromkeys(row.combine for row in rows))
+        if self._card is not None and any(
+            spec.warp_per_block <= 8
+            or spec.warp_per_block < cfg.world_size
+            or spec.block_num + self._card["pull_blocks"] > self._multi_processor_count
+            or (
+                cfg.is_fp4
+                and (cfg.world_size <= 4 or spec.warp_per_block == cfg.world_size)
+            )
+            for spec in self._dispatch_specs
+        ):
+            self._card = None
+        self._bf16_push = self._bf16_push_layout(cfg)
+        self._card_quant = (
+            self._card is not None and cfg.quant_type in _CARD_QUANT_TYPES
+        )
+        if self._bf16_push is None and not self._card_quant:
+            self._card = None
+        self._push_specs = tuple(
+            dict.fromkeys(
+                tuning.KernelConfig("intra", b, w) for _, b, w in self._bf16_push or ()
+            )
+        )
         # What each intranode plan will report, per variant -- its arena regions,
         # staging, push landing -- asked before any of them is built.
         self._disp_infos, self._comb_infos = self._describe(cfg)
+        if cfg.async_ll:
+            # Resolved once, before the arena: it is sized from the direct flag, and
+            # every AsyncLL kernel renders the same two values (_asyncll_request).
+            # The second value (MORI_ASYNCLL_SKIP_RESET) selects nothing; it is
+            # parsed only so existing settings validate.
+            self._asyncll_mode, _ = self._asyncll_options(cfg, self._arch)
+            self._asyncll_reserve_on = self._asyncll_reserve(
+                self._asyncll_mode, cfg, self._arch
+            )
+            # Resolved even when reserve decides it, so a bad value still raises.
+            direct = self._asyncll_direct(self._asyncll_mode, cfg, self._arch)
+            self._asyncll_direct_on = self._asyncll_reserve_on or direct
+            if self._asyncll_direct_on and not self._arch.startswith(
+                ("gfx942", "gfx950")
+            ):
+                raise ValueError(
+                    f"MORI_ASYNCLL_DIRECT=1 is supported on gfx942/gfx950, not {self._arch}"
+                )
         self.arena = SymmArena(comm, self._regions(cfg))
         try:
             self._build(cfg, comm)
@@ -458,16 +773,49 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         torch.cuda.synchronize(dev)
         comm.barrier()
 
-    @staticmethod
-    def _specs_from(cfg):
-        disp, comb = EpDispatchCombineOp._specs_from(cfg)
-        if cfg.schedule and cfg.quant_type in _PUSH_QUANT_TYPES:
-            comb = sorted({(cb, cw) for (_, _, _, cb, cw) in cfg.schedule})
-        return disp, comb
+    def _bf16_push_layout(self, cfg):
+        if (
+            not self._is1250
+            or cfg.is_internode
+            or cfg.async_ll
+            or cfg.quant_type != "none"
+            or (
+                cfg.dispatch_dtype is not torch.bfloat16
+                and cfg.dispatch_dtype not in _FP8_TUNING_DTYPES
+            )
+            or cfg.combine_dtype is not torch.bfloat16
+            or not cfg.schedule
+            or self._ll128_geom is not None
+        ):
+            return None
+        flag = os.environ.get("MORI_EP_BF16_PUSH", "1")
+        if flag not in ("0", "1"):
+            raise ValueError(f"MORI_EP_BF16_PUSH must be '0' or '1', got {flag!r}")
+        if flag == "0":
+            return None
+        lay = tuning.bf16_push(
+            cfg.world_size,
+            cfg.hidden_dim,
+            cfg.num_experts_per_token,
+            experts_per_rank=cfg.num_experts_per_rank,
+        )
+        if lay is not None and self._card is not None:
+            lay = tuple((mx, b, 16) for mx, b, _ in lay)
+        return lay
+
+    def _push_card(self):
+        return {} if self._card is None else dict(card_combine=True)
 
     def _build(self, cfg, comm):
         dev = self.dev
         self.arena.zero()
+
+        if self._v2sdma:
+            self._dev_comm = self._v2sdma_dev_comm(cfg, comm)
+            self._v2sdma_take_queue_offset(cfg)
+            self._kernels = self._build_kernels(cfg, self.arena)
+            self._v2sdma_alloc_buffers(cfg)
+            return
 
         # The internode passes need a device communicator, and it has to exist
         # before the kernels are bound: the plans take it by value.
@@ -490,7 +838,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             and self._dev_comm is not None
             and self._dev_comm.sdma_num_queue > 1
         ):
-            self._sdma_queue_offset = _take_sdma_queue_offset(
+            self._sdma_queue_offset, self._sdma_queue_held = _take_sdma_queue_offset(
                 self._device_index, self._dev_comm.sdma_num_queue
             )
             self._holds_sdma_queue_offset = True
@@ -547,7 +895,9 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # never touches it -> left None (binds as 0).
         self.combine_barrier_fan = None
         if self._is1250:
-            max_comb_blocks = max(b for b, _ in self._combine_specs)
+            max_comb_blocks = max(
+                spec.block_num for spec in (*self._combine_specs, *self._push_specs)
+            )
             if max_comb_blocks > _XDB_FLAG_SLOTS:
                 raise ValueError(
                     f"combine block_num {max_comb_blocks} exceeds the {_XDB_FLAG_SLOTS} "
@@ -557,7 +907,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
     # -- internode -------------------------------------------------------
     #
-    # Multi-node configs run a sequence of passes (2 for dispatch, 4 for
+    # Multi-node configs run a sequence of passes (2 for dispatch, 2-3 for
     # combine) over the internode arena (16 regions, 17 with scales) with a
     # device communicator, instead
     # of two kernels over nine regions. Everything else -- the arena, the plan
@@ -574,10 +924,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         * RAIL rather than the CROSSNODE default. The kernels talk only to their
           own local rank on other nodes, so that is the only connection set they
           need, and asking for more costs QPs that never carry traffic.
-        * a context count of num_qp_per_pe. ccoGda picks its QP as
-          ``contextId % numQpPerPe``, so fewer contexts than QPs silently
-          collapses the stripes onto a subset of them -- no error, just less
-          bandwidth than the config asked for.
+        * num_qp_per_pe allocated contexts. Each kernel sends on a prefix of
+          them (its active count, KernelConfig.active_qps); the count stored in
+          the DevComm stays the allocation because it is also the endpoint-array
+          stride for world-rank addressing.
         """
         from mori.cco import cco as _cco
         from mori.cco.communicator import DevCommHandle
@@ -669,7 +1019,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 raise ValueError(
                     "async_ll_transport='sdma' but this communicator has no SDMA "
                     "queues (mori built with BUILD_CCO_SDMA=OFF, MORI_ENABLE_SDMA "
-                    "unset, or no peer reports SDMA capability -- the log above "
+                    "unset, or a rank has no queue for an LSA peer -- the log above "
                     "says which); every transfer would be a no-op and the receiver "
                     "would wait forever. Use async_ll_transport='lsa', which needs "
                     "no engine, or fix the SDMA setup"
@@ -701,9 +1051,13 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # buffer: the kernel indexes it by (token, expert), but v1 allocates the
         # worst case and the region test does not cover it, so this stays
         # conservative rather than clever.
-        self.token_dest_map = torch.zeros(
-            world_size * max_tokens_per_rank * cfg.num_experts_per_rank, **i32
+        # Direct AsyncLL: only tok * topk + j with tok < max_tokens_per_rank is read.
+        map_entries = (
+            max_tokens_per_rank * topk
+            if cfg.async_ll and self._asyncll_direct_on
+            else world_size * max_tokens_per_rank * cfg.num_experts_per_rank
         )
+        self.token_dest_map = torch.zeros(map_entries, **i32)
         self._null_flat = world_size * cfg.effective_max_recv
         self.routing_dest_map = torch.full_like(self.token_dest_map, self._null_flat)
 
@@ -714,11 +1068,18 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # Counts completions. NOT the local half of the symmetric chunk-flag
         # region despite the name: that one is written by dispatch and read+
         # cleared by combine, which enumerates its work from dispatch's leftovers.
+        # The v2_ll combine counts one piece per QP of each chunk (one warp's tokens).
         self.inter_chunk_flag_combine = torch.zeros(
-            n_nodes * max_tokens_per_rank * 2, **i32
+            n_nodes
+            * max(
+                max_tokens_per_rank * 2,
+                -(-max_tokens_per_rank // CHUNK_TOKENS) * cfg.num_qp_per_pe,
+            ),
+            **i32,
         )
-        self.dest_pe_counter = torch.zeros(world_size, **i32)
-        self.block_flag_counter = torch.zeros(n_nodes, **i32)
+        self.dest_pe_counter = torch.zeros(world_size, **i32) if cfg.async_ll else None
+        # Per node for the internode kernels; per peer for AsyncLL's shared send transfer.
+        self.block_flag_counter = torch.zeros(max(n_nodes, world_size), **i32)
         # AsyncLL only: recv slot -> the send-buffer slot it arrived in, written by
         # dispatch's RecvCopy and read by combine's SendCopy. One entry per slot
         # this rank can receive into.
@@ -743,10 +1104,15 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             (max_tokens_per_rank * cfg.hidden_dim,),
             cfg.combine_dtype,
         )
-        self.combine_out_weights = from_gpu_ptr(
-            self.arena.local_ptr("combine_out_weights"),
-            (max_tokens_per_rank * topk,),
-            torch.float32,
+        # Absent from a direct AsyncLL arena; AsyncLL refuses the weight fold anyway.
+        self.combine_out_weights = (
+            from_gpu_ptr(
+                self.arena.local_ptr("combine_out_weights"),
+                (max_tokens_per_rank * topk,),
+                torch.float32,
+            )
+            if self.arena.has("combine_out_weights")
+            else None
         )
 
         # Pin everything fixed for the op's lifetime, now that every buffer it
@@ -755,16 +1121,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # struct -- so passing the whole schema each time cost a ctypes field
         # write per field per launch. Binding leaves six.
         static_args = self._internode_static_args()
-        # AsyncLL keeps its plans in a flat dict rather than per geometry: it has
-        # one geometry, derived in the spec from mpCount and worldSize.
-        plan_groups = (
-            [self._asyncll_plans]
-            if self.cfg.async_ll
-            else list(self._internode_plans.values())
-        )
-        for plans_by_pass in plan_groups:
-            for plan in plans_by_pass.values():
-                plan.bind(**static_args)
+        for plan in self._plans:
+            plan.bind(**static_args)
 
     def _internode_unsupported(self, cfg) -> tuple[str, ...]:
         bad = []
@@ -780,8 +1138,22 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                     f"{leg} dtype {leg_dtype} has no internode kernel "
                     f"(have {', '.join(self._INTERNODE_DTYPE.values())})"
                 )
+        if cfg.combine_dtype == torch.float4_e2m1fn_x2:
+            bad.append("fp4 combine is not supported on the internode path")
+        elif cfg.dispatch_dtype == torch.float4_e2m1fn_x2 and cfg.combine_dtype not in (
+            torch.bfloat16,
+            torch.float32,
+        ):
+            bad.append(
+                "fp4 dispatch requires bf16 or fp32 combine on the internode path"
+            )
         if cfg.is_scatter:
             bad.append("combine_mode='scatter' (the internode kernels gather)")
+        if getattr(self, "_no_rdma_atomics", False) and _relaxed_ordering_enabled():
+            bad.append(
+                "MORI_EP_DISABLE_RDMA_ATOMICS with MORI_IB_ENABLE_RELAXED_ORDERING=1 "
+                "(with relaxed ordering a WRITE signal may become visible before its data)"
+            )
         if cfg.enable_std_moe:
             bad.append("enable_std_moe (not implemented on the internode path)")
         if cfg.quant_type != "none":
@@ -835,28 +1207,57 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         Before there is an op, EpDispatchPlan.describe(...)["scaleStride"]."""
         # AsyncLL stages scales the same packed way the internode kernels do
         # (destTokId * ScaleBytes), so it reads the row unchanged too.
-        if self.cfg.is_internode or self.cfg.async_ll:
+        if self.cfg.is_internode or self.cfg.async_ll or self._v2sdma:
             return self._scale_row_bytes()
         return self._disp_infos[0]["scaleStride"]
+
+    def _dispatch_warps(self, cfg, spec):
+        """The warp count a dispatch plan of this schedule row is built with. The
+        dispatch's warps are its role split, so unless the caller pinned one the Cfg
+        derives it from the payload (0 asks for that) instead of taking the table's.
+
+        Pinned means the CALLER set it: _resolve_geometry has already filled the field
+        from the tuning table by the time a backend sees the config, so the field being
+        non-None says nothing. _pinned_geometry is the record of what was passed in."""
+        if not self._is1250 and "warp_num_per_block" not in cfg._pinned_geometry:
+            return 0
+        return spec.warp_per_block
 
     def _describe(self, cfg):
         """(dispatch infos, combine infos): every intranode variant, asked of
         describe(), which compiles nothing. Empty on the internode and AsyncLL
-        paths, whose regions come from their own formulas."""
-        if cfg.is_internode or cfg.async_ll:
+        paths, whose regions come from their own formulas (v2_sdma too)."""
+        if cfg.is_internode or cfg.async_ll or self._v2sdma:
             return (), ()
         disp, comb = self._plan_requests(cfg)
         return (
             tuple(
                 cb.EpDispatchPlan.describe(
-                    **disp, block_num=b, warp_per_block=w, call_tok_max=cap
+                    **self._variant_request(disp, blocks),
+                    block_num=spec.block_num,
+                    warp_per_block=self._dispatch_warps(cfg, spec),
+                    call_tok_max=cap,
                 )
-                for b, w in self._dispatch_specs
-                for cap in self._dispatch_caps(cfg, (b, w))
+                for spec in self._dispatch_specs
+                for cap, blocks in self._dispatch_variants(cfg, spec)
             ),
             tuple(
-                cb.EpCombinePlan.describe(**comb, block_num=b, warp_per_block=w)
-                for b, w in self._combine_specs
+                cb.EpCombinePlan.describe(
+                    **comb,
+                    block_num=spec.block_num,
+                    warp_per_block=spec.warp_per_block,
+                )
+                for spec in self._combine_specs
+            )
+            + tuple(
+                cb.EpCombinePlan.describe(
+                    **comb,
+                    **self._push_card(),
+                    combine_bf16_push=True,
+                    block_num=spec.block_num,
+                    warp_per_block=spec.warp_per_block,
+                )
+                for spec in self._push_specs
             ),
         )
 
@@ -899,20 +1300,17 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         n = self._ll128_split["max_tok"]
         return rev // n * self.cfg.max_num_inp_token_per_rank + rev % n
 
-    def _pick(self, num_tokens, snapshot=False):
-        split = self._ll128_split
-        if (
-            split is not None
-            and num_tokens <= split["max_tok"]
-            and not (snapshot and self.cfg.quant_type in _PUSH_QUANT_TYPES)
-        ):
-            return _LL_SPEC, _LL_SPEC
-        return super()._pick(num_tokens)
-
     def _regions(self, cfg):
+        if self._v2sdma:
+            return v2sdma_regions(cfg)
         if cfg.async_ll:
-            # Same names, per-rank send extents. See asyncll_regions.
-            return asyncll_regions(cfg)
+            # Same names, per-rank send extents. See asyncll_regions. The kernels are
+            # checked against the direct flag this arena was sized with.
+            self._arena_direct = self._asyncll_direct_on
+            self._arena_reserve = self._asyncll_reserve_on
+            return asyncll_regions(
+                cfg, direct=self._arena_direct, reserve=self._arena_reserve
+            )
         if cfg.is_internode:
             # Sized exactly, region by region. v1 sizes its arena with a 256 MB
             # slack term on a rough estimate; this is the exact sum, which is both
@@ -944,32 +1342,67 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             )
         return regions
 
+    @classmethod
+    def _per_rank_vmm(cls, cfg, n_ops=1, arch=None):
+        """EpDispatchCombineOp.per_rank_vmm for the formula-sized arenas (AsyncLL,
+        internode, v2_sdma); the intranode arena comes from the compiled plans."""
+        if getattr(cfg, "v2_sdma", False):
+            return v2sdma_per_rank_vmm(cfg, n_ops)
+        if not (cfg.async_ll or cfg.is_internode):
+            return super()._per_rank_vmm(cfg, n_ops, arch)
+        if arch is None:
+            props = torch.cuda.get_device_properties(torch.cuda.current_device())
+            arch = (getattr(props, "gcnArchName", "") or "").split(":")[0]
+        if cfg.async_ll:
+            # The same resolution as __init__: "auto" first, then mode and direct.
+            if cfg.async_ll_recv_layout == "auto":
+                probe = object.__new__(cls)
+                probe._arch = arch
+                supported = not probe._asyncll_segmented_unsupported(cfg)
+                cfg = dataclasses.replace(
+                    cfg, async_ll_recv_layout="segmented" if supported else "compact"
+                )
+            mode, _ = cls._asyncll_options(cfg, arch)
+            reserve = cls._asyncll_reserve(mode, cfg, arch)
+            direct = cls._asyncll_direct(mode, cfg, arch)
+            regions = asyncll_regions(cfg, direct=reserve or direct, reserve=reserve)
+        else:
+            regions = internode_regions(cfg)
+        return arena_per_rank_vmm(regions, n_ops)
+
     def _asyncll_unsupported(self, cfg) -> tuple[str, ...]:
         """AsyncLL's own range. Checked before the arena or the communicator is
         taken, like every other gate here."""
         bad = []
         # Shares the internode kernels' dtype and feature range -- it reduces the
-        # same way and stages through the same slots.
+        # same way and stages through the same slots -- except packed fp4, which
+        # only the v2/v2_ll dispatch carries.
+        dtypes = {k: v for k, v in self._INTERNODE_DTYPE.items() if v != "fp4"}
         for leg, leg_dtype in (
             ("dispatch", cfg.dispatch_dtype),
             ("combine", cfg.combine_dtype),
         ):
-            if leg_dtype not in self._INTERNODE_DTYPE:
+            if leg_dtype not in dtypes:
                 bad.append(
                     f"{leg} dtype {leg_dtype} has no AsyncLL kernel "
-                    f"(have {', '.join(self._INTERNODE_DTYPE.values())})"
+                    f"(have {', '.join(dtypes.values())})"
                 )
+        if cfg.active_qp_counts:
+            bad.append("active_qp_counts (AsyncLL has no set_active_qps)")
         if cfg.is_scatter:
             bad.append("combine_mode='scatter' (the AsyncLL combine gathers)")
         if cfg.enable_std_moe:
             bad.append("enable_std_moe (not implemented on the AsyncLL path)")
         if cfg.quant_type != "none":
-            bad.append(
-                f"quant_type={cfg.quant_type!r} (AsyncLL transports unquantized)"
-            )
+            bad.extend(self._asyncll_quant_unsupported(cfg))
         if cfg.async_ll_transport not in ("sdma", "lsa"):
             bad.append(
                 f"async_ll_transport={cfg.async_ll_transport!r} (have 'sdma', 'lsa')"
+            )
+        if cfg.nodes > 1 and getattr(self, "_no_rdma_atomics", False):
+            bad.append(
+                "MORI_EP_DISABLE_RDMA_ATOMICS (cross-node AsyncLL signals with RDMA "
+                "atomics; use v2 / v2_ll)"
             )
         if cfg.nodes > 1 and cfg.async_ll_transport == "lsa":
             bad.append(
@@ -990,6 +1423,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 "it and every AsyncLL transfer would be a no-op (or use "
                 "async_ll_transport='lsa', which needs no engine)"
             )
+        if cfg.async_ll_segmented:
+            bad.extend(self._asyncll_segmented_unsupported(cfg))
         return tuple(bad)
 
     def _plan_requests(self, cfg):
@@ -1014,19 +1449,32 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             # rejects a Cfg whose row is not a whole number of them.
             scale_bytes=self._scale_i32(cfg) * 4,
         )
+        if self._card is not None:
+            disp["card_dedup"] = True
+            disp["card_combine"] = True
+            if self._card["pull_blocks"]:
+                disp["card_pull_blocks"] = self._card["pull_blocks"]
         comb = dict(common, hidden_dim=cfg.hidden_dim, dtype=cfg.combine_dtype)
-        if cfg.quant_type in ("fp4_blockwise", "fp4_blockwise_fp32"):
-            comb["combine_fp4"] = True
-        if cfg.quant_type == "fp4_blockwise_fp32":
-            comb["combine_fp4_f32_scale"] = True
-        if cfg.quant_type == "fp8_blockwise":
-            comb["combine_fp8"] = True
+        if self._is1250:
+            for field, on in _PUSH_REQUEST.get(cfg.quant_type, ()):
+                comb[field] = bool(on)
+        elif cfg.quant_type != "none":
+            comb["combine_scatter_q_group"] = cfg.quant_group
+            if cfg.quant_element == "fp4":
+                comb["combine_scatter_fp4"] = True
+        elif cfg.is_scatter:
+            comb["combine_scatter_plain"] = True
+        if self._card is not None and cfg.quant_type in _CARD_QUANT_TYPES:
+            comb["card_combine"] = True
+        if tuning.split_card():
+            comb["combine_exit_barrier"] = True
         geom = self._ll128_geom
         if geom is not None and "dispatch" in geom:
             disp.update(
                 ll128=True,
                 combine_fp4=comb.get("combine_fp4", False),
                 combine_fp8=comb.get("combine_fp8", False),
+                ll128_dedup=self._ll128_dedup,
             )
             comb["ll128"] = True
         elif geom is not None:
@@ -1045,17 +1493,103 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             dict(
                 disp,
                 **ll,
+                card_dedup=False,
+                card_pull_blocks=0,
+                card_combine=False,
+                ll128_dedup=self._ll128_dedup,
                 combine_fp4=comb.get("combine_fp4", False),
                 combine_fp8=comb.get("combine_fp8", False),
                 call_tok_max=n,
                 block_num=disp_b,
                 warp_per_block=disp_w,
             ),
-            dict(comb, **ll, block_num=comb_b, warp_per_block=comb_w),
+            dict(
+                {k: v for k, v in comb.items() if k != "card_combine"},
+                **ll,
+                block_num=comb_b,
+                warp_per_block=comb_w,
+            ),
         )
+
+    def _asyncll_quant_unsupported(self, cfg) -> list[str]:
+        """The quantized AsyncLL combine: the scatter's fp8 wire codec in the
+        compact SDMA combine's SendCopy / RecvCopy, on one wave64 node."""
+        q = cfg.quant_type
+        if q not in _ASYNCLL_QUANT_GROUPS or not self._arch.startswith(
+            ("gfx942", "gfx950")
+        ):
+            return [
+                f"quant_type={q!r} on {self._arch} (AsyncLL serves "
+                f"{', '.join(_ASYNCLL_QUANT_GROUPS)} on gfx942/gfx950)"
+            ]
+        bad = []
+        if cfg.async_ll_transport != "sdma" or cfg.nodes > 1:
+            bad.append(
+                f"quant_type={q!r} needs async_ll_transport='sdma' on one node: only "
+                "that combine quantizes"
+            )
+        if cfg.combine_dtype != torch.bfloat16:
+            bad.append(
+                f"quant_type={q!r} with combine dtype {cfg.combine_dtype} (bf16 only)"
+            )
+        if cfg.hidden_dim % 128:
+            bad.append(
+                f"quant_type={q!r} needs hidden_dim % 128 == 0, got {cfg.hidden_dim}"
+            )
+        try:
+            direct = self._asyncll_direct(
+                self._asyncll_options(cfg, self._arch)[0], cfg, self._arch
+            )
+        except ValueError:
+            direct = False  # reported when the kernels are built
+        if direct:
+            bad.append(
+                f"quant_type={q!r} with MORI_ASYNCLL_DIRECT=1: direct combine sends the "
+                "expert output in place, unquantized"
+            )
+        return bad
+
+    def _asyncll_segmented_unsupported(self, cfg) -> list[str]:
+        bad = []
+        if cfg.quant_type != "none":
+            bad.append(
+                "async_ll_recv_layout='segmented' with a quant_type: the segmented "
+                "combine sends the expert output in place, with no pass to quantize it"
+            )
+        if cfg.async_ll_transport != "sdma" or cfg.nodes > 1:
+            bad.append(
+                "async_ll_recv_layout='segmented' needs async_ll_transport='sdma' on one node: its "
+                "transfer posts one SDMA packet per field to each peer"
+            )
+        if cfg.world_size < 2:
+            bad.append(
+                "async_ll_recv_layout='segmented' needs world_size >= 2: an empty row points at "
+                "another rank's expert"
+            )
+        if cfg.world_size > 64:
+            bad.append(
+                "async_ll_recv_layout='segmented' supports world_size <= 64: the receive "
+                "finalize stages one count per source in a 64-entry LDS array"
+            )
+        if (cfg.scale_dim * cfg.scale_type_size) % 4:
+            bad.append(
+                "async_ll_recv_layout='segmented' needs a whole number of dwords per scale row"
+            )
+        return bad
+
+    @classmethod
+    def _quant_formats(cls, arch):
+        # gfx125x pushes; gfx942/gfx950 scatter an fp8 wire, and gfx950 an e2m1 one too.
+        if is_gfx125x_arch(arch):
+            return _PUSH_QUANT_TYPES
+        if arch.startswith("gfx950"):
+            return _SCATTER_QUANT_TYPES + _SCATTER_FP4_QUANT_TYPES
+        return _SCATTER_QUANT_TYPES
 
     def _unsupported(self, cfg) -> tuple[str, ...]:
         """Everything this backend cannot do, checked before anything is built."""
+        if self._v2sdma:
+            return self._v2sdma_unsupported(cfg)
         if cfg.async_ll:
             return self._asyncll_unsupported(cfg)
         if cfg.is_internode:
@@ -1068,29 +1602,45 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         if cfg.combine_dtype not in _COMBINE_DTYPES:
             bad.append(f"combine dtype {cfg.combine_dtype} (have bf16, fp32)")
         q = cfg.quant_type
-        push = q in _PUSH_QUANT_TYPES
-        if cfg.is_scatter and not push:
+        refused = self._quant_refusal(cfg, self._arch)
+        bad.extend(refused)
+        if cfg.is_scatter and q == "none" and self._is1250:
             bad.append(
-                "combine_mode='scatter' (gather only, except the push quant types "
-                f"{_PUSH_QUANT_TYPES})"
+                f"combine_mode='scatter' without a quant type on {self._arch} (gather "
+                f"only, or the push quant types {self._quant_formats(self._arch)})"
             )
-        if q != "none" and not push:
-            bad.append(f"quant_type={q!r}")
-        if push:
-            if not self._is1250:
-                bad.append(f"quant_type={q!r} (the push combine is gfx125x only)")
+        if q != "none" and not refused:
             if cfg.combine_dtype != torch.bfloat16:
                 bad.append(
                     f"quant_type={q!r} with combine dtype {cfg.combine_dtype} "
                     "(bf16 only)"
                 )
-            elif cfg.hidden_dim % 1024:
+            elif cfg.hidden_dim % (1024 if self._is1250 else 128):
                 bad.append(
                     f"quant_type={q!r} with hidden_dim={cfg.hidden_dim} "
-                    "(needs a multiple of 1024)"
+                    f"(needs a multiple of {1024 if self._is1250 else 128})"
                 )
         if cfg.enable_std_moe:
-            bad.append("enable_std_moe")
+            if self._is1250:
+                bad.append("enable_std_moe (gfx942/gfx950 only)")
+            elif (
+                cfg.dispatch_dtype is not torch.bfloat16
+                or cfg.combine_dtype is not torch.bfloat16
+            ):
+                bad.append(
+                    f"enable_std_moe with dtype {cfg.dispatch_dtype} (bf16 only)"
+                )
+            elif cfg.is_scatter:
+                bad.append("enable_std_moe with combine_mode='scatter' (gather only)")
+            elif cb.local_plan("ep_convert_dispatch") is None:
+                bad.append(
+                    "enable_std_moe (libmori_ops_v2.so predates the StdMoE kernels; "
+                    "rebuild it)"
+                )
+            elif why := self._local_refusal(
+                cfg, "ep_convert_dispatch", "ep_convert_combine"
+            ):
+                bad.append(f"enable_std_moe: {why}")
         # The kernel walks the source scale rows with the PADDED dword stride, so
         # a caller row that is not itself a whole number of dwords would be read
         # at the wrong pitch. _scale_i32 rounds up, which hides that from the Cfg
@@ -1102,14 +1652,14 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 f"(scale_dim={cfg.scale_dim} x {cfg.scale_type_size}); "
                 "the row must be a whole number of dwords"
             )
-        # The C++ validator rejects a shrunk cap: the recv capacity is also the
-        # flat-index stride, so an overflow re-encodes to the next peer instead
-        # of merely overrunning the region.
+        # Only the portable body drops the slots past a shrunk cap; the gfx125x
+        # body would encode them onto the next peer.
         worst = cfg.world_size * cfg.max_num_inp_token_per_rank
-        if cfg.effective_max_recv < worst:
+        if self._is1250 and cfg.effective_max_recv < worst:
             bad.append(
                 f"max_total_recv_tokens below the worst case "
-                f"({cfg.effective_max_recv} < {worst}); token dropping is not implemented"
+                f"({cfg.effective_max_recv} < {worst}); token dropping is not "
+                "implemented on gfx125x"
             )
         return tuple(bad)
 
@@ -1118,52 +1668,33 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         torch.float32: "f32",
         torch.float8_e4m3fnuz: "fp8_fnuz",
         torch.float8_e4m3fn: "fp8_ocp",
+        torch.float4_e2m1fn_x2: "fp4",  # packed dispatch only; see _internode_unsupported
     }
 
-    # Which leg each pass belongs to. The two legs are separate Plans and carry
-    # DIFFERENT element types, exactly as the intranode path does: the kernel's
-    # `T` is "elements of this leg's dtype", and `hiddenBytes = hiddenDim *
-    # sizeof(T)` sizes the dispatch payload in one and the combine output in the
-    # other. Compiling all eight with the dispatch dtype is what made an fp8
-    # dispatch write hidden*sizeof(fp8) bytes where the bf16 combine_out view
-    # reads hidden*sizeof(bf16) -- half the output left as whatever was there.
-    _INTERNODE_LEG = {
-        "copystaging": "dispatch",
-        "dispatch": "dispatch",
-        "dispatch_ll": "dispatch",
-        "combinesync": "combine",
-        "combinesyncbarrier": "combine",
-        "combine": "combine",
-        "combine_ll": "combine",
-        "combineall": "combine",
-    }
-
-    # (phase, low_latency) -> the pass sequence, in launch order. Two for
-    # dispatch, four for combine; the LL and non-LL members of each pair are
-    # separate compiled entries rather than a runtime branch.
+    # Pass order is the single source for both plan construction and launch.
+    # Common passes share a plan across families at the same geometry.
     _INTERNODE_SEQ = {
-        ("dispatch", False): ("copystaging", "dispatch"),
-        ("dispatch", True): ("copystaging", "dispatch_ll"),
-        ("combine", False): (
-            "combinesync",
-            "combinesyncbarrier",
-            "combine",
-            "combineall",
-        ),
-        ("combine", True): (
-            "combinesync",
-            "combinesyncbarrier",
-            "combine_ll",
-            "combineall",
-        ),
+        ("dispatch", "v2"): ("copystaging", "dispatch"),
+        ("dispatch", "v2_ll"): ("copystaging", "dispatch_ll"),
+        ("combine", "v2"): ("combinesync", "combine", "combineall"),
+        ("combine", "v2_ll"): ("combinesync", "combine_ll", "combineall"),
     }
 
     def _internode_request(
-        self, cfg, dtype_tag, block_num, warp_per_block, rdma_block_num
+        self,
+        cfg,
+        dtype_tag,
+        block_num,
+        warp_per_block,
+        rdma_block_num,
+        active_qps,
+        num_qp_to_drain,
     ):
+        # Each phase uses its own dtype. FP4 dispatch counts packed bytes,
+        # while combine and the shared arena keep the logical hidden dimension.
         return dict(
             worldSize=cfg.world_size,
-            hiddenDim=cfg.hidden_dim,
+            hiddenDim=cfg.hidden_dim // 2 if dtype_tag == "fp4" else cfg.hidden_dim,
             scaleDim=cfg.scale_dim,
             scaleTypeSize=cfg.scale_type_size,
             maxTokenTypeSize=cfg.max_token_type_size,
@@ -1172,7 +1703,11 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             numExpertPerToken=cfg.num_experts_per_token,
             maxTotalRecvTokens=cfg.max_total_recv_tokens,
             gpuPerNode=cfg.gpu_per_node,
-            numQpPerPe=cfg.num_qp_per_pe,
+            # The kernel's ACTIVE count; the allocation lives in the DevComm.
+            numQpPerPe=active_qps,
+            numQpToDrain=num_qp_to_drain,
+            noRdmaAtomics=getattr(self, "_no_rdma_atomics", False),
+            windowUncached=getattr(self, "_window_uncached", False),
             quantType=(
                 cfg.quant_type.replace("_", "").lower()
                 if cfg.quant_type != "none"
@@ -1204,24 +1739,28 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         def ptr(tensor):
             return 0 if tensor is None else tensor.data_ptr()
 
+        # v1 leftovers a direct AsyncLL arena drops; only the v1 kernels read them.
+        def offset_or_0(name):
+            return offset(name) if arena.has(name) else 0
+
         self._internode_static_cache = dict(
             window=arena.handle,
-            offDispatchInp=offset("inter_dispatch_inp"),
+            offDispatchInp=offset_or_0("inter_dispatch_inp"),
             offCombineInp=offset("inter_combine_inp"),
             offStaging=offset("inter_staging"),
             offDispatchOut=offset("inter_dispatch_out"),
             offCombineOut=offset("inter_combine_out"),
             offDispatchStaging=offset("inter_dispatch_staging"),
-            offInpWeights=offset("inp_weights"),
+            offInpWeights=offset_or_0("inp_weights"),
             offDispatchOutWeights=offset("dispatch_out_weights"),
-            offCombineOutWeights=offset("combine_out_weights"),
+            offCombineOutWeights=offset_or_0("combine_out_weights"),
             offOutIndices=offset("out_indices"),
             offRecvTokenNum=offset("recv_token_num"),
-            offNodeRecvTokenNum=offset("node_recv_token_num"),
-            offDispTokOffset=offset("disp_tok_offset"),
+            offNodeRecvTokenNum=offset_or_0("node_recv_token_num"),
+            offDispTokOffset=offset_or_0("disp_tok_offset"),
             offDispTokIdToSrcTokId=offset("disp_tok_id_to_src_tok_id"),
             offCrossDeviceBarrier=offset("cross_device_barrier"),
-            offChunkFlag=offset("inter_node_chunk_flag"),
+            offChunkFlag=offset_or_0("inter_node_chunk_flag"),
             # Absent, not zero-sized, when the transport is off; the kernel gates
             # on cfg.scaleDim and never dereferences it.
             offOutScales=offset("out_scales") if has_scales else 0,
@@ -1253,173 +1792,6 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         )
         return self._internode_static_cache
 
-    def _internode_variants(self, phase):
-        """The kernel names of `phase` this config needs compiled.
-
-        "v2" and "v2_ll" are separate JIT modules, so naming one in the config
-        compiles one; only "auto" needs both, because only "auto" chooses per
-        launch. Returned as a tuple so it can be concatenated with the passes
-        that are common to both.
-        """
-        kernel_family = self.cfg.internode_kernel
-        plain, low_latency = phase, phase + "_ll"
-        if kernel_family == "v2":
-            return (plain,)
-        if kernel_family == "v2_ll":
-            return (low_latency,)
-        return (plain, low_latency)
-
-    def _internode_use_ll(self, num_tokens):
-        """Which of the two families this launch runs.
-
-        Fixed by the config unless it is "auto", where the token count decides at
-        the configured crossover. An explicit choice cannot fall back: the other
-        family was never compiled.
-        """
-        kernel_family = self.cfg.internode_kernel
-        if kernel_family == "v2":
-            return False
-        if kernel_family == "v2_ll":
-            return True
-        return num_tokens <= self.cfg.internode_auto_ll_max_tokens
-
-    _PIN_FIELDS = {
-        "dispatch": (
-            "dispatch_block_num",
-            "dispatch_rdma_block_num",
-            "warp_num_per_block",
-        ),
-        "combine": (
-            "combine_block_num",
-            "combine_rdma_block_num",
-            "combine_warp_num_per_block",
-        ),
-    }
-
-    def _overlay_pinned_geometry(self, cfg, phase, geometry):
-        """Overlay the caller's pinned geometry on a tuned triple, field by field.
-
-        A pinned field is a manual override and beats the table; an unpinned one
-        keeps what the table chose. cfg._pinned_geometry is the caller's original
-        input -- by this point every field holds a number, because
-        _resolve_geometry() filled the unpinned ones with the untuned fallback.
-        """
-        pinned = getattr(cfg, "_pinned_geometry", frozenset())
-        return tuple(
-            getattr(cfg, name) if name in pinned else tuned_value
-            for name, tuned_value in zip(self._PIN_FIELDS[phase], geometry)
-        )
-
-    @staticmethod
-    def _fit_internode_geometry(geometry):
-        """Force rdma_block_num < block_num.
-
-        The kernel splits the grid: blocks below rdmaBlockNum take the RDMA leg,
-        the rest take the intra-node one. rdma >= block leaves the intra-node
-        half with no blocks AND makes the dispatch fan-in wait for
-        rdmaBlockNum * warpNum arrivals that can never happen -- every peer then
-        spins forever, with no host-side error. internode_tuning_configs.lookup()
-        clamps on the table-hit path; this is the choke point that covers the
-        env-pin and untuned paths too.
-        """
-        block, rdma, warp = geometry
-        return (block, min(rdma, max(1, block - 1)), warp)
-
-    def _internode_geometry_buckets(self, cfg):
-        return [
-            (
-                max_tokens,
-                self._fit_internode_geometry(dispatch_geometry),
-                self._fit_internode_geometry(combine_geometry),
-            )
-            for max_tokens, dispatch_geometry, combine_geometry in (
-                self._internode_geometry_buckets_raw(cfg)
-            )
-        ]
-
-    def _internode_geometry_buckets_raw(self, cfg):
-        """``[(max_tokens | None, dispatch_geometry, combine_geometry)]``, coarsest
-        last.
-
-        Compilation happens at build time, so every geometry a launch could pick
-        has to be known now -- which is why this returns the whole schedule and
-        not just the one for the current token count. Same rule as the intranode
-        schedule: `_pick` must never be able to trigger a compile.
-
-        The table keeps dispatch and combine on DIFFERENT rdma/warp values for the
-        same token count, which a single geometry per bucket cannot express; that
-        is why a bucket carries two triples rather than one.
-        """
-        from .internode_tuning_configs import _TABLE, _device_key, lookup
-
-        # Sweep hook: pin one geometry for every token count, bypassing the table.
-        # A geometry is a compile-time identity here, so a sweep cannot select one
-        # at launch the way the intranode path can -- it has to be fixed before
-        # the plans are built, which is before the op exists. Hence an env var
-        # rather than a CLI flag threaded through the config.
-        pinned_dispatch = _geometry_from_env("MORI_EP_DISP_GEOM")
-        pinned_combine = _geometry_from_env("MORI_EP_COMB_GEOM")
-        if pinned_dispatch or pinned_combine:
-            config_dispatch = (
-                cfg.dispatch_block_num,
-                cfg.dispatch_rdma_block_num,
-                cfg.warp_num_per_block,
-            )
-            config_combine = (
-                cfg.combine_block_num,
-                cfg.combine_rdma_block_num,
-                cfg.combine_warp_num_per_block,
-            )
-            return [
-                (
-                    None,
-                    pinned_dispatch or config_dispatch,
-                    pinned_combine or config_combine,
-                )
-            ]
-
-        dtype = "fp8" if cfg.dispatch_dtype in _FP8_TUNING_DTYPES else "bf16"
-        key = (_device_key(), cfg.world_size, cfg.hidden_dim, cfg.num_experts_per_token)
-        entry = _TABLE.get(key)
-        if not entry:
-            # Untuned shape: one bucket, whatever the config resolved to.
-            return [
-                (
-                    None,
-                    (
-                        cfg.dispatch_block_num,
-                        cfg.dispatch_rdma_block_num,
-                        cfg.warp_num_per_block,
-                    ),
-                    (
-                        cfg.combine_block_num,
-                        cfg.combine_rdma_block_num,
-                        cfg.combine_warp_num_per_block,
-                    ),
-                )
-            ]
-        schedule = entry.get(dtype) or entry.get("fp8")
-        buckets = []
-        for row in schedule:
-            max_tokens = row[0]
-            geometry = lookup(
-                cfg.world_size,
-                cfg.hidden_dim,
-                cfg.num_experts_per_token,
-                max_tokens if max_tokens is not None else 1 << 30,
-                dtype=dtype,
-            )
-            buckets.append(
-                (
-                    max_tokens,
-                    self._overlay_pinned_geometry(
-                        cfg, "dispatch", geometry["dispatch"]
-                    ),
-                    self._overlay_pinned_geometry(cfg, "combine", geometry["combine"]),
-                )
-            )
-        return buckets
-
     # -- AsyncLL ---------------------------------------------------------
     #
     # Nine passes in four groups. The grouping IS the feature: dispatch_send
@@ -1447,6 +1819,32 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         "dispatch_sendcopy_lsa",
     )
 
+    # Segmented rounds (async_ll_recv_layout, SDMA only): the expert reads the
+    # landing segments, so dispatch's RecvCopy becomes a finalize pass, and the
+    # segmented expert output is sent in place, so combine has no SendCopy.
+    _ASYNCLL_SEG_SEQ = {
+        "dispatch_send": (
+            "dispatch_slotassign",
+            "dispatch_sendcopy_seg",
+            "dispatch_sendtransfer_seg",
+        ),
+        "dispatch_recv": ("dispatch_recvtransfer", "dispatch_recvfinalize_seg"),
+        "combine_send": ("combine_sendtransfer_seg",),
+        "combine_recv": ("combine_recvtransfer", "combine_recvcopy_seg"),
+    }
+
+    @classmethod
+    def _asyncll_seg_seq(cls, mode, fuse_meta):
+        seq = dict(cls._ASYNCLL_SEG_SEQ)
+        # Fused metadata (_asyncll_fuse_meta): SlotAssign and SendTransferSeg do SendCopySeg's work.
+        if fuse_meta:
+            seq["dispatch_send"] = ("dispatch_slotassign", "dispatch_sendtransfer_seg")
+        if mode == 2:
+            # Fused receive: each copy pass waits for the counts itself.
+            seq["dispatch_recv"] = ("dispatch_recvfinalize_seg",)
+            seq["combine_recv"] = ("combine_recvcopy_seg",)
+        return seq
+
     @staticmethod
     def _asyncll_options(cfg, arch):
         # Resolve once per op. Shared copy passes also serve LSA, so topology
@@ -1473,39 +1871,119 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 "MORI_ASYNCLL_FUSED_RECV and MORI_ASYNCLL_SKIP_RESET require "
                 "MORI_ASYNCLL_EARLY_NOTIFY=1"
             )
-        # Must match EpInterNodeCfg::asyncLlMode: legacy, early, fused CTA wait.
+        # Must match EpInterNodeCfg::asyncLlMode: legacy, early, fused wait.
         return (2 if fused else int(early)), skip_reset
 
     @staticmethod
-    def _asyncll_fused_recv_ctas(mode, device_index=0, mp_count=0):
+    def _asyncll_direct(mode, cfg=None, arch=""):
+        # Direct sources: the copy engines read the caller's tokens in place (dispatch input
+        # and scales, combine input) instead of a gathered staging copy, so none may be written
+        # until the matching recv. Rides on early notification; mode 0 means this op has none
+        # (another transport, several nodes, or MORI_ASYNCLL_EARLY_NOTIFY=0). Unset, it is on
+        # for the segmented layout on gfx950 without a quantized combine (`cfg` resolved, so
+        # every rank and per_rank_vmm agree), and compact reserve turns it on for the compact
+        # one (_asyncll_reserve); MORI_ASYNCLL_DIRECT=0 / 1 decides otherwise.
+        value = os.environ.get("MORI_ASYNCLL_DIRECT", "")
+        if value not in ("", "0", "1"):
+            raise ValueError(f"MORI_ASYNCLL_DIRECT must be '0' or '1', got {value!r}")
+        if mode == 0:
+            return False
+        if value:
+            return value == "1"
+        return bool(
+            cfg is not None
+            and cfg.async_ll_segmented
+            and cfg.quant_type == "none"
+            and arch.startswith("gfx950")
+        )
+
+    @staticmethod
+    def _asyncll_reserve(mode, cfg, arch):
+        # Compact reserve: a compact op whose senders reserve their rows' range in each
+        # receiver's packed output (one remote fetch_add per peer) and place them there, so
+        # dispatch_recv copies nothing. Direct sources and fused metadata come with it. Only a
+        # compact op (`cfg` resolved, so every rank and per_rank_vmm agree) with early
+        # notification (mode >= 1: single-node SDMA) can run it; others ignore the variable, as
+        # they do the other SDMA options. There, MORI_ASYNCLL_COMPACT_RESERVE unset turns it on
+        # on gfx950 without a quant_type unless MORI_ASYNCLL_DIRECT or MORI_ASYNCLL_FUSE_META is
+        # 0; "0" turns it off; "1" raises where it cannot run instead of falling back.
+        value = os.environ.get("MORI_ASYNCLL_COMPACT_RESERVE", "")
+        if value not in ("", "0", "1"):
+            raise ValueError(
+                f"MORI_ASYNCLL_COMPACT_RESERVE must be '0' or '1', got {value!r}"
+            )
+        if value == "0" or mode == 0 or cfg.async_ll_segmented:
+            return False
+        bad = []
+        if cfg.quant_type != "none":
+            bad.append("quant_type 'none'")
+        if not arch.startswith("gfx950"):
+            bad.append(f"gfx950 (this is {arch or 'unknown'})")
+        for name in ("MORI_ASYNCLL_DIRECT", "MORI_ASYNCLL_FUSE_META"):
+            if os.environ.get(name) == "0":
+                bad.append(f"{name} unset or 1")
+        if bad and value == "1":
+            raise ValueError("MORI_ASYNCLL_COMPACT_RESERVE=1 needs " + ", ".join(bad))
+        return not bad
+
+    @staticmethod
+    def _asyncll_fuse_meta(direct, segmented, reserve=False):
+        # MORI_ASYNCLL_FUSE_META (default 1; direct, segmented or compact reserve): SlotAssign and
+        # SendTransferSeg do SendCopySeg's work; the result is also the kernels' define.
+        value = os.environ.get("MORI_ASYNCLL_FUSE_META", "1")
+        if value not in ("0", "1"):
+            raise ValueError(
+                f"MORI_ASYNCLL_FUSE_META must be '0' or '1', got {value!r}"
+            )
+        return value == "1" and bool(direct) and (bool(segmented) or bool(reserve))
+
+    @staticmethod
+    def _asyncll_fused_recv_blocks(mode, device_index=0, mp_count=0):
         # Grid ceiling for the fused receive copies; 0 lets the native factory
-        # pick half the device. MORI_ASYNCLL_FUSED_RECV_CTAS is only a tuning
+        # pick half the device. MORI_ASYNCLL_FUSED_RECV_BLOCKS is only a tuning
         # override: the default exists so that fusion cannot starve another
-        # stream's sends into a deadlock.
-        name = "MORI_ASYNCLL_FUSED_RECV_CTAS"
+        # stream's sends into a deadlock. The old name, _CTAS, is still read.
+        name = "MORI_ASYNCLL_FUSED_RECV_BLOCKS"
+        if name not in os.environ and "MORI_ASYNCLL_FUSED_RECV_CTAS" in os.environ:
+            name = "MORI_ASYNCLL_FUSED_RECV_CTAS"
         value = os.environ.get(name, "0")
         try:
-            ctas = int(value)
+            blocks = int(value)
         except ValueError:
-            ctas = -1
-        if ctas < 0:
+            blocks = -1
+        if blocks < 0:
             raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
         if mode != 2:
             return 0
-        if ctas > 0:
-            return ctas
+        if blocks > 0:
+            return blocks
         # "Half the device" has to mean half of what this process can use. The
         # native default is mpCount / 2, and mpCount is the whole device even when
         # HSA_CU_MASK leaves the process a fraction of it: at 64 of 256 CUs two
-        # 128-CTA fused grids fill every slot, and the ranks deadlock as if there
+        # 128-block fused grids fill every slot, and the ranks deadlock as if there
         # were no ceiling at all.
         usable = _hsa_cu_mask_cus(device_index, mp_count)
         if usable is not None and 0 < usable < mp_count:
             return max(usable // 2, 1)
         return 0
 
+    # Compact reserve (_asyncll_reserve): SlotAssign also reserves, SendTransferSeg places rows
+    # and fields in the receiver's packed output, and the receive is the finalize's epilogue.
+    _ASYNCLL_RESERVE_SEQ = {
+        "dispatch_send": ("dispatch_slotassign", "dispatch_sendtransfer_seg"),
+        "dispatch_recv": ("dispatch_recvtransfer", "dispatch_recvfinalize_seg"),
+        "combine_send": ("combine_sendtransfer",),
+        "combine_recv": ("combine_recvtransfer", "combine_recvcopy"),
+    }
+
     @classmethod
-    def _asyncll_seq(cls, cfg, mode=0):
+    def _asyncll_seq(cls, cfg, mode=0, direct=False, reserve=False):
+        if reserve:
+            seq = dict(cls._ASYNCLL_RESERVE_SEQ)
+            if mode == 2:
+                seq["dispatch_recv"] = ("dispatch_recvfinalize_seg",)
+                seq["combine_recv"] = ("combine_recvcopy",)
+            return seq
         lsa = cfg.async_ll_transport == "lsa"
         sfx = "_lsa" if lsa else ""
         seq = {
@@ -1522,27 +2000,179 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         if mode == 2:
             seq["dispatch_recv"] = ("dispatch_recvcopy",)
             seq["combine_recv"] = ("combine_recvcopy",)
+        # Direct sources: combine sends the expert output in place and stages its own
+        # words, so it has no SendCopy (dispatch's SendCopy writes only the metadata).
+        if direct:
+            seq["combine_send"] = ("combine_sendtransfer",)
         return seq
 
-    # Which leg's dtype each pass is compiled for. Same rule as _INTERNODE_LEG:
-    # compiling a combine pass with the dispatch dtype is how an fp8 dispatch ends
-    # up writing half the bytes a bf16 combine view reads.
+    # Which leg's dtype each pass is compiled for, the rule
+    # _build_internode_kernels applies per phase: compiling a combine pass with
+    # the dispatch dtype is how an fp8 dispatch ends up writing half the bytes a
+    # bf16 combine view reads.
     @staticmethod
     def _asyncll_leg(group):
         return "dispatch" if group.startswith("dispatch") else "combine"
 
     def _asyncll_request(self, cfg, dtype_tag, block_num, warp_per_block):
+        # AsyncLL stripes over its active QPs and quiets them itself; the v2
+        # drain count is not read by its kernels.
         request = self._internode_request(
-            cfg, dtype_tag, block_num, warp_per_block, rdma_block_num=0
+            cfg,
+            dtype_tag,
+            block_num,
+            warp_per_block,
+            rdma_block_num=0,
+            active_qps=tuning.resolve_active_qps(cfg),
+            num_qp_to_drain=0,
         )
         # The AsyncLL specs derive every grid themselves -- the copy passes from
         # mpCount, the transfer passes from worldSize -- so the device's CU count
         # has to reach them. The internode request never carries it because its
         # geometry table supplies grids directly.
         request["mpCount"] = self._multi_processor_count
+        # AsyncLL has no write-signalling variant; cross-node ones are refused in the gate.
+        request["noRdmaAtomics"] = False
         request["asyncLlMode"] = self._asyncll_mode
-        request["asyncLlFusedRecvCtas"] = self._asyncll_fused_ctas
+        request["asyncLlDirect"] = self._asyncll_direct_on
+        request["asyncLlFuseMeta"] = self._asyncll_fuse_meta_on
+        request["asyncLlCompactReserve"] = self._reserve_on()
+        # Grid ceilings for the send- and receive-side copy passes; 0 = the whole device.
+        for side, field in (
+            ("SEND", "asyncLlSendBlocks"),
+            ("RECV", "asyncLlRecvBlocks"),
+        ):
+            name = f"MORI_ASYNCLL_{side}_BLOCKS"
+            value = os.environ.get(name, "0")
+            try:
+                blocks = int(value)
+            except ValueError:
+                blocks = -1
+            if blocks < 0:
+                raise ValueError(
+                    f"{name} must be a non-negative integer, got {value!r}"
+                )
+            request[field] = blocks
+        request["asyncLlFusedRecvBlocks"] = self._asyncll_fused_blocks
         return request
+
+    @staticmethod
+    def _asyncll_blocks_schedule(side):
+        # MORI_ASYNCLL_{SEND,RECV}_BLOCKS_SCHEDULE="tokens:blocks,...": the grid cap per call by
+        # token count. A call takes the first bucket with T <= tokens (ascending); tokens 0
+        # matches any T and goes last. blocks 0 = uncapped. A T past every bound keeps
+        # MORI_ASYNCLL_{side}_BLOCKS. None when unset or empty.
+        name = f"MORI_ASYNCLL_{side}_BLOCKS_SCHEDULE"
+        buckets = {}
+        for item in (x.strip() for x in os.environ.get(name, "").split(",")):
+            if not item:
+                continue
+            try:
+                bound, blocks = (int(v) for v in item.split(":"))
+            except ValueError:
+                bound = blocks = -1
+            if bound < 0 or blocks < 0:
+                raise ValueError(
+                    f"{name} takes 'tokens:blocks' pairs of non-negative integers, got {item!r}"
+                )
+            if bound in buckets:
+                raise ValueError(f"{name} lists the token bound {bound} twice")
+            buckets[bound] = blocks
+        if not buckets:
+            return None
+        return tuple(sorted(buckets.items(), key=lambda b: (b[0] == 0, b[0])))
+
+    @staticmethod
+    def _asyncll_pick_bucket(buckets, num_tokens):
+        # buckets: ((bound, group), ...) ascending; the last bound is None (any T).
+        for bound, group in buckets:
+            if bound is None or num_tokens <= bound:
+                return group
+
+    def _build_asyncll_buckets(self, cfg, request_for, plans_by_pass, layouts):
+        """Launch groups per token bucket of the BLOCKS_SCHEDULE envs.
+
+        `layouts` is ((sequences, groups), ...); returns one dict per entry, group ->
+        ((bound or None, launch group), ...), empty when neither env is set. A group
+        whose every bucket resolves to its single-cap plans is left out. The caps
+        only change launch geometry, which is not rendered, so a bucket plan loads the
+        module its pass's single-cap plan already loaded: everything is built here, at
+        construction, and a launch (or a graph capture) only picks a group.
+        """
+        from mori.jit.v2 import plan_api
+
+        schedules = {
+            "send": self._asyncll_blocks_schedule("SEND"),
+            "recv": self._asyncll_blocks_schedule("RECV"),
+        }
+        out = [{} for _ in layouts]
+        if not any(schedules.values()):
+            return out
+        field = {"send": "asyncLlSendBlocks", "recv": "asyncLlRecvBlocks"}
+
+        def shape(info):
+            return info["gridX"], info["blockX"], info["sharedBytes"]
+
+        # One plan per (pass, launch shape): a pass the cap does not reach, or a cap
+        # that resolves to a grid already built, reuses that plan.
+        by_shape = {(n, *shape(p.info)): p for n, p in plans_by_pass.items()}
+        desc = []
+        for (sequences, groups), buckets_out in zip(layouts, out):
+            for group, names in sequences.items():
+                side = "send" if group.endswith("_send") else "recv"
+                schedule = schedules[side]
+                if not schedule:
+                    continue
+                base = request_for(group)
+                single = [plans_by_pass[n] for n in names]
+                buckets, lines = [], []
+                for bound, blocks in schedule:
+                    request = dict(base, **{field[side]: blocks})
+                    plans = []
+                    for name in names:
+                        plan_t = cb.asyncll_plan(name)
+                        key = (name, *shape(plan_t.describe(**request)))
+                        plan = by_shape.get(key)
+                        if plan is None:
+                            plan = plan_t(**request)
+                            if (
+                                plan.info["cacheDir"]
+                                != plans_by_pass[name].info["cacheDir"]
+                            ):
+                                plan.close()
+                                raise RuntimeError(
+                                    f"AsyncLL {name}: {field[side]}={blocks} built a second "
+                                    "module; the block caps must stay geometry-only"
+                                )
+                            plan.bind(rdmaBlockNum=0, replayMode=0)
+                            self._plans.append(plan)
+                            by_shape[key] = plan
+                        plans.append(plan)
+                    # Same plans as the single cap: launch the op's own group.
+                    launch = (
+                        groups[group]
+                        if plans == single
+                        else plan_api.make_launch_group(plans)
+                    )
+                    buckets.append((bound or None, launch))
+                    lines.append(
+                        f"{group} T<={bound or 'any'}: grid "
+                        + "/".join(str(p.info["gridX"]) for p in plans)
+                    )
+                if buckets[-1][0] is not None:
+                    # Past every bound: the op's single-cap group.
+                    buckets.append((None, groups[group]))
+                    lines.append(
+                        f"{group} T>{buckets[-2][0]}: MORI_ASYNCLL_{side.upper()}_BLOCKS"
+                    )
+                # Every bucket is the single-cap group: launch as without a schedule.
+                if all(launch is groups[group] for _, launch in buckets):
+                    continue
+                buckets_out[group] = tuple(buckets)
+                desc.extend(lines)
+        if cfg.rank == 0 and desc:
+            logger.info("AsyncLL block schedule: %s", "; ".join(dict.fromkeys(desc)))
+        return out
 
     def _build_asyncll_kernels(self, cfg) -> KernelSet:
         from mori.jit.v2 import plan_api
@@ -1554,23 +2184,53 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         block_num = cfg.dispatch_block_num
         warp_per_block = cfg.warp_num_per_block
 
-        self._plans = []
         plans_by_pass = {}
-        # The second value is MORI_ASYNCLL_SKIP_RESET, which no longer selects
-        # anything: main dropped the host total_recv reset it skipped (and
-        # KernelSet.self_resets_counters with it), and AsyncLL's RecvCopy
-        # always assigned the count. Still parsed so existing settings validate.
-        self._asyncll_mode, _ = self._asyncll_options(cfg, self._arch)
-        self._asyncll_fused_ctas = self._asyncll_fused_recv_ctas(
+        # Mode and direct were resolved in __init__, before the arena was sized; a
+        # non-direct kernel on a direct arena would overrun inter_staging.
+        if self._asyncll_direct_on != self._arena_direct:
+            raise RuntimeError(
+                f"AsyncLL direct={self._asyncll_direct_on} differs from the "
+                f"direct={self._arena_direct} the arena was sized with"
+            )
+        if self._asyncll_reserve_on != self._arena_reserve:
+            raise RuntimeError(
+                f"AsyncLL compact reserve={self._asyncll_reserve_on} differs from the "
+                f"reserve={self._arena_reserve} the arena was sized with"
+            )
+        self._asyncll_fuse_meta_on = self._asyncll_fuse_meta(
+            self._asyncll_direct_on, cfg.async_ll_segmented, self._asyncll_reserve_on
+        )
+        self._asyncll_fused_blocks = self._asyncll_fused_recv_blocks(
             self._asyncll_mode, self._device_index, self._multi_processor_count
         )
-        sequences = self._asyncll_seq(cfg, self._asyncll_mode)
-        for group, names in sequences.items():
+        sequences = self._asyncll_seq(
+            cfg, self._asyncll_mode, self._asyncll_direct_on, self._asyncll_reserve_on
+        )
+        seg_sequences = (
+            self._asyncll_seg_seq(self._asyncll_mode, self._asyncll_fuse_meta_on)
+            if cfg.async_ll_segmented
+            else {}
+        )
+
+        def pass_request(group):
+            leg = self._asyncll_leg(group)
+            request = self._asyncll_request(
+                cfg, leg_dtype[leg], block_num, warp_per_block
+            )
+            # AsyncLL's kernels never read quantType; a quantized op tells only its
+            # combine passes the wire's group size, so the dispatch passes keep
+            # their modules.
+            request["quantType"] = "none"
+            if leg == "combine":
+                request["combineQGroup"] = _ASYNCLL_QUANT_GROUPS.get(cfg.quant_type, 0)
+            return request
+
+        for group, names in [*sequences.items(), *seg_sequences.items()]:
             for name in names:
-                request = self._asyncll_request(
-                    cfg, leg_dtype[self._asyncll_leg(group)], block_num, warp_per_block
-                )
-                plan = cb.EP_ASYNCLL_PLANS[name](**request)
+                if name in plans_by_pass:
+                    continue
+                request = pass_request(group)
+                plan = cb.asyncll_plan(name)(**request)
                 # Neither varies for AsyncLL: there is one geometry per op, and
                 # this backend has no replay path. Bound rather than passed so the
                 # value is written into the plan's struct once instead of per
@@ -1578,18 +2238,29 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 plan.bind(rdmaBlockNum=0, replayMode=0)
                 plans_by_pass[name] = plan
                 self._plans.append(plan)
-        self._asyncll_plans = plans_by_pass
         self._asyncll_groups = {
             group: plan_api.make_launch_group([plans_by_pass[n] for n in names])
             for group, names in sequences.items()
         }
+        self._asyncll_groups_seg = {
+            group: plan_api.make_launch_group([plans_by_pass[n] for n in names])
+            for group, names in seg_sequences.items()
+        }
+        self._asyncll_buckets, self._asyncll_buckets_seg = self._build_asyncll_buckets(
+            cfg,
+            pass_request,
+            plans_by_pass,
+            (
+                (sequences, self._asyncll_groups),
+                (seg_sequences, self._asyncll_groups_seg),
+            ),
+        )
+        self._seg_layout = asyncll_seg_layout(cfg) if cfg.async_ll_segmented else None
 
-        # Every spec the schedule can select maps to the SAME callable. AsyncLL
-        # compiles one geometry -- its specs derive each pass's grid from mpCount
-        # and worldSize, so (block, warp) only sets the block width and there is
-        # nothing to sweep -- but _pick still returns whatever the token count
-        # selects, and it clamps only against `dispatch`/`combine`, not against the
-        # four split tables. Answering for all of them keeps the lookup total.
+        # AsyncLL compiles one geometry -- its specs derive each pass's grid from
+        # mpCount and worldSize, so (block, warp) only sets the block width.
+        # resolve_schedule gives it a single entry, so each table holds that one
+        # spec and _pick returns it for every token count.
         def table(group):
             specs = (
                 self._dispatch_specs
@@ -1628,6 +2299,15 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
         def run(*, input, num_tokens, dest_map, **kwargs):
             phase = "dispatch" if groups[0].startswith("dispatch") else "combine"
+            stride = self._seg_stride
+            if stride and "combine_send" in groups:
+                input = self._seg_combine_input(input, stride)
+            elif phase == "combine" and self._reserve_on():
+                # Compact reserve reads the combine input until combine_recv, which reads the
+                # copy combine_send made.
+                input = self._stage_off_peer_written(
+                    input, copy="combine_send" in groups
+                )
             if phase == "dispatch":
                 if groups[0] == "dispatch_recv":
                     # dispatch_recv() launches this half with only input/dest_map/
@@ -1689,111 +2369,354 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                     else 0
                 ),
             )
+            if self.cfg.async_ll_segmented:
+                # Bit 63 marks a segmented-capable op, so compact rounds on it
+                # still exchange the mode word (asyncll::SegModeWord).
+                args["segStride"] = SEG_CAPABLE_BIT | stride
+            table = self._asyncll_groups_seg if stride else self._asyncll_groups
+            buckets = self._asyncll_buckets_seg if stride else self._asyncll_buckets
             stream = _raw_stream(self._device_index)
             for group in groups:
-                self._asyncll_groups[group].launch(stream, **args)
+                launch = table[group]
+                schedule = buckets.get(group)
+                if schedule:
+                    # A segmented dispatch_recv walks world_size * S rows: pick by S.
+                    t = stride if stride and group == "dispatch_recv" else num_tokens
+                    launch = self._asyncll_pick_bucket(schedule, t)
+                launch.launch(stream, **args)
 
         return run
 
+    def _reachable_schedule(self, cfg):
+        """Schedule rows a launch can select: those starting below the capacity."""
+        rows = []
+        for schedule in (self._schedule, self._ll_schedule):
+            lower = 0
+            for row in schedule:
+                if lower >= cfg.max_num_inp_token_per_rank:
+                    break
+                rows.append(row)
+                lower = row.max_tokens if row.max_tokens is not None else lower
+        return rows
+
+    def _set_segment_stride(self, stride, num_tokens, peak=None):
+        if self._v2sdma:
+            if stride:
+                raise NotImplementedError("v2_sdma has no segmented dispatch")
+            # The round hint picks kernels on both ends of every link: rank-uniform.
+            if peak is None:
+                self._v2sdma_warn_no_hint()
+            self._v2sdma_hint = int(
+                peak if peak is not None else self.cfg.max_num_inp_token_per_rank
+            )
+            return
+        if not stride:
+            self._seg_stride = 0
+            return
+        cfg = self.cfg
+        if not cfg.async_ll_segmented:
+            raise ValueError(
+                "segment_stride needs an op built with async_ll_recv_layout='segmented'"
+            )
+        # Only the receive cap is checked here. It is the same on every rank, so a
+        # stride past it fails on every rank before any of them launches -- as long
+        # as S itself is the same on every rank, which the contract requires: compute
+        # it from values every rank shares (e.g. the max token count after the DP
+        # all-gather). A rank that alone passes a stride past the cap raises here
+        # while the others enter the round and wait for it. The
+        # field blocks are sized by max_num_inp_token_per_rank rows per source and
+        # the reverse map and the expert output by effective_max_recv_per_rank,
+        # which is at most that, so the cap is the binding bound.
+        #
+        # A stride below this rank's token count is NOT refused: the other ranks
+        # would launch the round and wait in the receive forever. The send pass
+        # drops the rows past the stride instead and counts the round as an
+        # overflow (segment_error_counts()), so the caller sees a wrong round, not
+        # a hang.
+        cap = cfg.effective_max_recv_per_rank
+        if not 0 < stride <= cap:
+            raise ValueError(
+                f"segment_stride={stride} must be positive and within the per-source "
+                f"receive cap {cap}"
+            )
+        self._seg_stride = int(stride)
+
+    def _seg_combine_input(self, input, stride):
+        """The expert output a segmented combine sends: world_size * stride rows
+        in the dispatch's segment layout, sent from the arena view."""
+        rows = self.cfg.world_size * stride
+        if input.shape[0] != rows:
+            raise ValueError(
+                f"a segmented combine takes the segmented expert output: "
+                f"{rows} rows (world_size x stride {stride}), got {input.shape[0]}"
+            )
+        view = self.combine_in_view()
+        if input.data_ptr() != view.data_ptr():
+            view.copy_(input)
+        return view
+
+    # Regions of this rank's arena that peers write during a compact-reserve dispatch: the recv
+    # views (the reverse map included).
+    # Recv views a peer may write for its next round once this rank's combine replies are out
+    # (v2_sdma, compact reserve), while the combine still reads its input.
+    _PEER_WRITTEN_VIEWS = (
+        "inter_dispatch_out",
+        "out_indices",
+        "dispatch_out_weights",
+        "out_scales",
+        "disp_tok_id_to_src_tok_id",
+    )
+
+    def _stage_off_peer_written(self, input, copy=True):
+        """An input inside a peer-written recv view (an expert run in place on recv_tokens())
+        moves to combine_in_view(), which peers never write. Copied on the stream ahead of the
+        sends, before any peer can start its next round; copy=False returns the view only, for
+        a later launch of the same combine that reads the copy already made."""
+        if input.numel() == 0:
+            return input
+        span = sum((n - 1) * st for n, st in zip(input.shape, input.stride())) + 1
+        lo = input.data_ptr()
+        hi = lo + span * input.element_size()
+        for name in self._PEER_WRITTEN_VIEWS:
+            if not self.arena.has(name):
+                continue
+            base = self.arena.local_ptr(name)
+            if lo < base + self.arena.size(name) and base < hi:
+                view = self.combine_in_view()[: input.shape[0]]
+                if copy:
+                    view.copy_(input)
+                return view
+        return input
+
+    def _seg_words_view(self, key, first, n):
+        view = self._views.get(key)
+        if view is None:
+            ptr = self.arena.local_ptr("send_count") + first * 8
+            view = from_gpu_ptr(ptr, (n,), torch.int64)
+            self._views[key] = view
+        return view
+
+    def segment_error_counts(self):
+        """(overflow, mismatch): cumulative counts of each segmented-layout error on
+        this rank since the op was built or last reset(), counted per peer and
+        round.
+
+        overflow: a segmented round where this rank had more rows for a peer than
+        the stride, i.e. it was called with segment_stride below its own token
+        count. The rows past the stride were dropped. Only the rank that dropped
+        rows counts it; its peers see a short segment and count nothing. mismatch: a
+        peer's round, segmented or compact, did not use this rank's mode and stride,
+        so rows were read at the wrong offsets. Every rank counts that.
+
+        So the counts, and segment_error_flags(), differ between ranks: reduce them
+        across ranks (e.g. an all-reduce max) before acting on them, such as
+        falling back to compact, or the ranks diverge in the next round.
+
+        Use this for totals (e.g. a periodic health check that diffs two reads);
+        segment_error_flags() answers "anything new since I last looked". Reads
+        device memory, so it synchronizes.
+
+        A compact-reserve op (MORI_ASYNCLL_COMPACT_RESERVE) counts mismatches the same
+        way: a source whose word is not a reservation of this round."""
+        if not (self.cfg.async_ll_segmented or self._reserve_on()):
+            return (0, 0)
+        first = asyncll_seg_words(self.cfg.world_size)["errors"]
+        overflow, mismatch = self._seg_words_view("seg_errors", first, 2).tolist()
+        return (int(overflow), int(mismatch))
+
+    def segment_error_flags(self, clear=False):
+        """Error bits since the last clear, 0 when none: SEGMENT_ERR_OVERFLOW (1)
+        and SEGMENT_ERR_MISMATCH (2), see segment_error_counts(). clear=True
+        moves the baseline to now. The device only ever adds to the counters, so
+        nothing set while this runs is lost. Synchronizes."""
+        counts = self.segment_error_counts()
+        base = getattr(self, "_seg_error_base", (0, 0))
+        flags = 0
+        if counts[0] > base[0]:
+            flags |= SEGMENT_ERR_OVERFLOW
+        if counts[1] > base[1]:
+            flags |= SEGMENT_ERR_MISMATCH
+        if clear:
+            self._seg_error_base = counts
+        return flags
+
+    def _reserve_on(self):
+        return bool(getattr(self, "_asyncll_reserve_on", False))
+
+    def _reserve_bases(self):
+        """Compact reserve only (tests): device int64 [world_size], where source s's rows
+        start in this rank's packed output in the last round; None otherwise."""
+        if not self._reserve_on():
+            return None
+        first = asyncll_reserve_words(self.cfg.world_size)["base"]
+        return self._seg_words_view("reserve_bases", first, self.cfg.world_size)
+
+    def segment_counts(self):
+        """Device int64 [world_size]: n_s, the rows source s sent this rank in the
+        last segmented round (valid rows [s * S, s * S + n_s) of the recv views).
+        Meaningful after dispatch_recv() of a segmented round; None on an op
+        without the segmented layout."""
+        if not self.cfg.async_ll_segmented:
+            return None
+        first = asyncll_seg_words(self.cfg.world_size)["counts"]
+        return self._seg_words_view("seg_counts", first, self.cfg.world_size)
+
     def _build_internode_kernels(self, cfg) -> KernelSet:
-        # One tag per leg, not one for the op: see _INTERNODE_LEG. Both keys are
-        # present -- _internode_unsupported rejected the config otherwise.
-        leg_dtype = {
-            "dispatch": self._INTERNODE_DTYPE[cfg.dispatch_dtype],
-            "combine": self._INTERNODE_DTYPE[cfg.combine_dtype],
-        }
-
-        self._internode_buckets = self._internode_geometry_buckets(cfg)
-        self._plans = []
-        # Keyed by the geometry triple so two buckets that resolve to the same
-        # geometry share one compile -- the shipped table does exactly that for
-        # tokens 4 and 8.
-        self._internode_plans = {}
-        # Collect the passes each geometry has to serve BEFORE building any, and
-        # union them: a geometry is not owned by one phase. The shipped table
-        # gives tokens 16 the same triple for dispatch and combine, so keying on
-        # the triple alone and skipping an already-present one leaves that
-        # geometry holding only whichever phase was seen first -- a KeyError on
-        # the other phase's first launch, at run time, not build time.
-        passes_by_geometry = {}
-        for _, dispatch_geometry, combine_geometry in self._internode_buckets:
-            for geometry, names in (
-                (
-                    dispatch_geometry,
-                    ("copystaging",) + self._internode_variants("dispatch"),
-                ),
-                (
-                    combine_geometry,
-                    ("combinesync", "combinesyncbarrier")
-                    + self._internode_variants("combine")
-                    + ("combineall",),
-                ),
-            ):
-                passes_by_geometry.setdefault(geometry, set()).update(names)
-        for geometry, names in passes_by_geometry.items():
-            block, rdma, warp = geometry
-            plans_by_pass = {}
-            for pass_name in sorted(names):
-                request = self._internode_request(
-                    cfg, leg_dtype[self._INTERNODE_LEG[pass_name]], block, warp, rdma
-                )
-                plans_by_pass[pass_name] = cb.EP_INTERNODE_PLANS[pass_name](**request)
-                # Two launch arguments that never vary for THIS plan, so they
-                # belong on the plan rather than in every launch's dict:
-                #   rdmaBlockNum  a plan is compiled per geometry and lives in
-                #                 exactly one `_internode_plans[geometry]`, so the
-                #                 value a launch could pass is always geometry[1].
-                #   replayMode    this backend has no replay path (KernelSet
-                #                 carries dispatch_replay=None); it is always 0.
-                # bind() stores ints in the plan's cached struct, and _launch_buf
-                # re-writes only the per-call names and the non-int defaults --
-                # so a bound int is written once at bind time and never again,
-                # while a passed one costs a _set_arg every launch (~1.2us each,
-                # x2 args x2 launches per round).
-                plans_by_pass[pass_name].bind(rdmaBlockNum=rdma, replayMode=0)
-            self._internode_plans[geometry] = plans_by_pass
-            self._plans.extend(plans_by_pass.values())
-
-        # One bound launch group per (geometry, phase, low-latency). The set of
-        # plans a launch fires is fixed by that triple, so the validation and the
-        # ctypes handle array belong here rather than on the launch path. A
-        # geometry only carries the passes it actually serves, hence the subset
-        # test -- the shipped table gives dispatch and combine the same triple at
-        # 16 tokens but different ones elsewhere.
         from mori.jit.v2 import plan_api
 
-        self._internode_groups = {}
-        for geometry, plans_by_pass in self._internode_plans.items():
-            for sequence_key, names in self._INTERNODE_SEQ.items():
-                if all(name in plans_by_pass for name in names):
-                    self._internode_groups[(geometry, sequence_key)] = (
-                        plan_api.make_launch_group(
-                            [plans_by_pass[name] for name in names]
-                        )
+        # set_active_qps() swaps the count of whatever spec a bucket picks, so
+        # each selectable count is built for every spec.
+        specs_by_phase = {
+            phase: tuple(
+                dict.fromkeys(
+                    variant
+                    for spec in specs
+                    for variant in (
+                        spec,
+                        *(
+                            spec._replace(active_qps=count)
+                            for count in self._selectable_active_qps
+                        ),
                     )
+                )
+            )
+            for phase, specs in (
+                ("dispatch", self._dispatch_specs),
+                ("combine", self._combine_specs),
+            )
+        }
+        # Dispatch drains every QP a launch of this op can send on; buckets above
+        # the token capacity are never launched, so they do not count.
+        num_qp_to_drain = max(
+            [
+                spec.active_qps
+                for row in self._reachable_schedule(cfg)
+                for spec in (row.dispatch, row.combine)
+            ]
+            + list(self._selectable_active_qps)
+        )
+        shared = {"no_rdma_atomics": bool(getattr(self, "_no_rdma_atomics", False))}
+        if shared["no_rdma_atomics"]:
+            shared["num_qp_to_drain"] = num_qp_to_drain
+        _check_ranks_agree(cfg, **shared)
+        plans = {}
+        kernels = {"dispatch": {}, "combine": {}}
+        for phase, dtype in (
+            ("dispatch", cfg.dispatch_dtype),
+            ("combine", cfg.combine_dtype),
+        ):
+            for spec in specs_by_phase[phase]:
+                seq = self._INTERNODE_SEQ[phase, spec.family]
+                request = self._internode_request(
+                    cfg,
+                    self._INTERNODE_DTYPE[dtype],
+                    spec.block_num,
+                    spec.warp_per_block,
+                    spec.rdma_block_num,
+                    spec.active_qps,
+                    num_qp_to_drain,
+                )
+                group_plans = []
+                for pass_name in seq:
+                    # Common passes share a plan across families at one geometry.
+                    # Only the ordinary combine pass compiles the load-first
+                    # gather, so only its key and request carry the flag.
+                    load_first = pass_name == "combine" and spec.load_first
+                    key = (
+                        pass_name,
+                        spec.block_num,
+                        spec.warp_per_block,
+                        spec.rdma_block_num,
+                        spec.active_qps,
+                        load_first,
+                    )
+                    if key not in plans:
+                        plan = cb.EP_INTERNODE_PLANS[pass_name](
+                            **request, combineLoadFirst=load_first
+                        )
+                        self._plans.append(plan)
+                        plan.bind(rdmaBlockNum=spec.rdma_block_num, replayMode=0)
+                        plans[key] = plan
+                    group_plans.append(plans[key])
+                group = plan_api.make_launch_group(group_plans)
+                # CombineSync only stages the input and the weights; a zero-copy combine
+                # (input already in combine_in_view(), no weight fold) skips it.
+                zero_copy = (
+                    plan_api.make_launch_group(
+                        [
+                            plan
+                            for name, plan in zip(seq, group_plans)
+                            if name != "combinesync"
+                        ]
+                    )
+                    if phase == "combine"
+                    else None
+                )
+                kernels[phase][spec] = self._wrap_internode(phase, group, zero_copy)
 
-        dispatch_spec = (cfg.dispatch_block_num, cfg.warp_num_per_block)
-        combine_spec = (cfg.combine_block_num, cfg.combine_warp_num_per_block)
         return KernelSet(
-            dispatch={dispatch_spec: self._wrap_internode("dispatch")},
-            combine={combine_spec: self._wrap_internode("combine")},
+            dispatch=kernels["dispatch"],
+            combine=kernels["combine"],
             dispatch_replay=None,
             stages_in_kernel=True,
             capabilities=frozenset({"gather", "scales", "internode"}),
         )
 
-    def _internode_geom_for(self, phase, num_tokens):
-        """The tuned geometry for this token count. Buckets are ordered, coarsest
-        last, and a schedule with no None sentinel falls back to the last one --
-        exactly as `_pick` walks the intranode schedule."""
-        bucket = self._internode_buckets[-1]
-        for row in self._internode_buckets:
-            if row[0] is None or num_tokens <= row[0]:
-                bucket = row
-                break
-        return bucket[1] if phase == "dispatch" else bucket[2]
+    def kernel_config(self, num_tokens, max_tokens=None) -> tuning.ScheduleEntry:
+        """Selected HIP configurations for both phases, using this call's tokens.
 
-    def _wrap_internode(self, phase):
+        This reads the schedule prepared at construction: no table reload,
+        compilation or device query. Intra and inter both select from it. On
+        gfx125x, a call the low_latency rule sends to LL128 launches the LL128
+        kernels instead (except a snapshot call under a push quant type), which
+        this does not report. AsyncLL reports active_qps as None; its kernels
+        run with resolve_active_qps(cfg). A set_active_qps() override replaces
+        both phases' active count.
+        """
+        schedule = self._schedule
+        if self._ll_schedule:
+            family = tuning.internode_kernel_family(self.cfg, max_tokens=max_tokens)
+            if family == "v2_ll":
+                schedule = self._ll_schedule
+        selected = tuning.pick_bucket(schedule, num_tokens)
+        override = getattr(self, "_active_qps_override", None)
+        if override is None:
+            return selected
+        return selected._replace(
+            dispatch=selected.dispatch._replace(active_qps=override),
+            combine=selected.combine._replace(active_qps=override),
+        )
+
+    def _pick(self, num_tokens, snapshot=False, max_tokens=None):
+        split = getattr(self, "_ll128_split", None)
+        if (
+            split is not None
+            and max_tokens is not None
+            and max_tokens <= split["max_tok"]
+            and not (snapshot and self.cfg.quant_type in _PUSH_QUANT_TYPES)
+        ):
+            return _LL_SPEC, _LL_SPEC
+        if snapshot and self._card is not None:
+            raise ValueError(
+                "snapshot=True on an op whose push combine folds the rows of each "
+                "card: the fold reads the latest dispatch, so a handle cannot outlive the "
+                "next one; pass snapshot=False (or, with quant_type none, set "
+                "MORI_EP_BF16_PUSH=0)"
+            )
+        selected = self.kernel_config(num_tokens, max_tokens)
+        return selected.dispatch, selected.combine
+
+    def _peak_limit(self, snapshot):
+        split = getattr(self, "_ll128_split", None)
+        if split is not None and not (
+            snapshot and self.cfg.quant_type in _PUSH_QUANT_TYPES
+        ):
+            return split["max_tok"]
+        if getattr(self, "_ll_schedule", ()):
+            return self.cfg.internode_auto_ll_max_tokens
+        return None
+
+    def _wrap_internode(self, phase, group, zero_copy=None):
         """One ABI crossing for the whole pass sequence.
 
         Every pass shares the schema and the same filled struct, so the arguments
@@ -1802,24 +2725,20 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         """
 
         def run(*, input, num_tokens, dest_map, **kwargs):
-            use_low_latency = self._internode_use_ll(num_tokens)
-            geometry = self._internode_geom_for(phase, num_tokens)
-            group = self._internode_groups[(geometry, (phase, use_low_latency))]
-
             # Two of the kernel's arguments are set by dispatch and READ AGAIN by
             # combine, but the base only hands them to dispatch -- combine's
             # signature carries no indices and treats `weights` as a request
             # rather than an input. v1 does not notice because its handle keeps
             # both across the pair; here they have to be remembered explicitly.
             #
-            #   tokenIndices  EpCombineAll dereferences it unconditionally
+            #   tokenIndices  EpCombineAllGeneric dereferences it unconditionally
             #                 (args.tokenIndices[tokenId * topk + laneId]), so a
             #                 null is a fault, not a skipped branch.
             #   weightsBuf    it is a DIFFERENT tensor in each phase, and its
             #                 NULLNESS is the kernel's only gate on the fold. It
             #                 also sets `combXferBytes = hidden + (weights ? wt :
-            #                 0)`, but only the four combine passes index that, so
-            #                 the phases need not agree on null-ness.
+            #                 0)`, but only the combine passes index that, so the
+            #                 phases need not agree on null-ness.
             #
             # Dispatch's weightsBuf is the caller's per-input-token weights and is
             # indexed by source token id. Combine's is indexed by RECEIVED token
@@ -1854,10 +2773,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             held_indices = getattr(self, "_internode_indices", None)
             indices_ptr = 0 if held_indices is None else held_indices.data_ptr()
 
-            # Only what varies. The rest is bound on the plan; see
-            # _build_internode_kernels -- rdmaBlockNum and replayMode used to be
-            # passed here and are bound there now, since neither can differ
-            # between two launches that reach the same plan.
+            # Static pointers, rdmaBlockNum and replayMode are already bound.
             args = dict(
                 curRankNumToken=num_tokens,
                 dispDestTokIdMap=dest_map.data_ptr(),
@@ -1870,49 +2786,683 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                     else 0
                 ),
             )
-            group.launch(_raw_stream(self._device_index), **args)
+            if (
+                zero_copy is not None
+                and weights_ptr == 0
+                and input.data_ptr() == self._combine_inp_ptr()
+            ):
+                zero_copy.launch(_raw_stream(self._device_index), **args)
+            else:
+                group.launch(_raw_stream(self._device_index), **args)
 
         return run
 
+    # -- v2_sdma ---------------------------------------------------------------
+    #
+    # Own kernels (ep_v2sdma_kernel.hpp), plans and arena (v2_sdma_regions) on the
+    # internode Request/Args schema. Dispatch: the small, plain or (gfx950) two-queue
+    # plan by the round hint. Combine: the pair (send, then a receive bucketed by
+    # token count) or the streamed one, by MORI_V2_SDMA_COMBINE and, under auto, the
+    # hint; *_fold when weighted.
+
+    def _v2sdma_unsupported(self, cfg) -> tuple[str, ...]:
+        """What v2_sdma needs beyond the config's own checks; MORI_V2_SDMA_* are
+        checked in _v2sdma_settings, once the ranks have compared them."""
+        need = "v2_sdma needs"
+        bad = []
+        if not self._arch.startswith(("gfx942", "gfx950")):
+            bad.append(f"{need} gfx942/gfx950, not {self._arch or 'this GPU'}")
+        dtypes = {k: v for k, v in self._INTERNODE_DTYPE.items() if v != "fp4"}
+        for leg, leg_dtype in (
+            ("dispatch", cfg.dispatch_dtype),
+            ("combine", cfg.combine_dtype),
+        ):
+            if leg_dtype not in dtypes:
+                bad.append(
+                    f"{need} a {leg} dtype in ({', '.join(dtypes.values())}), "
+                    f"not {leg_dtype}"
+                )
+        if cfg.max_num_inp_token_per_rank > _V2SDMA_MAX_ROWS:
+            bad.append(
+                f"{need} max_num_inp_token_per_rank of at most {_V2SDMA_MAX_ROWS} "
+                f"(rows + 1 fits the count trigger), got {cfg.max_num_inp_token_per_rank}"
+            )
+        if (cfg.scale_dim * cfg.scale_type_size) % 4:
+            bad.append(
+                f"{need} a per-token scale row of whole dwords, got "
+                f"{cfg.scale_dim * cfg.scale_type_size} B"
+            )
+        if not _env_enabled("MORI_ENABLE_SDMA"):
+            bad.append(
+                f"{need} MORI_ENABLE_SDMA=1: cco creates no SDMA queues without it"
+            )
+        if not 1 <= cfg.combine_warp_num_per_block <= 16:
+            bad.append(
+                f"{need} combine_warp_num_per_block in [1, 16] (the pair receive's block), "
+                f"got {cfg.combine_warp_num_per_block}"
+            )
+        return tuple(bad)
+
+    @staticmethod
+    def _v2sdma_env_int(name, default):
+        value = os.environ.get(name, str(default))
+        try:
+            n = int(value)
+        except ValueError:
+            n = -1
+        if n < 0:
+            raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+        return n
+
+    @classmethod
+    def _v2sdma_recv_schedule(cls):
+        """MORI_V2_SDMA_RECV_BLOCKS="tokens:blocks,...": the pair receive's grid by
+        this rank's token count T; the smallest tokens >= T wins, tokens 0 (0:0 if
+        unlisted) matches any T, blocks 0 is the receive cap."""
+        name = "MORI_V2_SDMA_RECV_BLOCKS"
+        raw = os.environ.get(name)
+        if raw is None:
+            return _V2SDMA_RECV_SCHEDULE
+        buckets = {}
+        for item in (x.strip() for x in raw.split(",")):
+            if not item:
+                continue
+            try:
+                bound, blocks = (int(v) for v in item.split(":"))
+            except ValueError:
+                bound = blocks = -1
+            if bound < 0 or blocks < 0:
+                raise ValueError(
+                    f"{name} takes 'tokens:blocks' pairs of non-negative integers, "
+                    f"got {item!r}"
+                )
+            if bound in buckets:
+                raise ValueError(f"{name} lists the token bound {bound} twice")
+            buckets[bound] = blocks
+        buckets.setdefault(0, 0)
+        return tuple(sorted(buckets.items(), key=lambda b: (b[0] == 0, b[0])))
+
+    @classmethod
+    def _v2sdma_options(cls):
+        """(combine, stream_blocks, recv_schedule) from the env."""
+        combine = os.environ.get("MORI_V2_SDMA_COMBINE", "auto")
+        if combine not in _V2SDMA_COMBINES:
+            raise ValueError(
+                f"MORI_V2_SDMA_COMBINE in {_V2SDMA_COMBINES}, got {combine!r}"
+            )
+        return (
+            combine,
+            cls._v2sdma_env_int("MORI_V2_SDMA_STREAM_BLOCKS", 64),
+            cls._v2sdma_recv_schedule(),
+        )
+
+    @classmethod
+    def _v2sdma_rules(cls, cfg, arch) -> _V2SdmaRules:
+        """The round-hint thresholds: each one's env variable, else its rule."""
+        return _V2SdmaRules(
+            **{
+                field: cls._v2sdma_env_int(env, rule(cfg, arch))
+                for field, (env, rule) in _V2SDMA_RULES.items()
+            }
+        )
+
+    def _v2sdma_settings(self, cfg):
+        """(options, rules), refused alike on every rank. Collective: ranks compare
+        the settings kernels are picked and compiled by, and what each refuses."""
+        refused = []
+
+        def parse(read):
+            try:
+                return read()
+            except ValueError as e:
+                refused.append(str(e))
+
+        options = parse(self._v2sdma_options)
+        rules = parse(lambda: self._v2sdma_rules(cfg, self._arch))
+        extra = " ".join(os.environ.get("MORI_JIT_EXTRA_FLAGS", "").split())
+        owned = sorted(set(_V2SDMA_HOST_MACRO_RE.findall(extra)))
+        if owned:
+            refused.append(
+                f"MORI_JIT_EXTRA_FLAGS sets {', '.join(owned)}, which the op sets "
+                "itself: it picks the dispatch's queues per round "
+                "(MORI_V2_SDMA_DUAL_MIN), and its combine sends on one queue per peer"
+            )
+        shared = dict(
+            # The value _v2sdma_options takes, valid or not.
+            MORI_V2_SDMA_COMBINE=os.environ.get("MORI_V2_SDMA_COMBINE", "auto"),
+            **{
+                env: None if rules is None else getattr(rules, field)
+                for field, (env, _) in _V2SDMA_RULES.items()
+            },
+            MORI_JIT_EXTRA_FLAGS=extra,
+        )
+        _check_ranks_agree(
+            cfg,
+            remedy=f"Set {', '.join(shared)} the same on every rank, and every "
+            "MORI_V2_SDMA_* variable to a valid value.",
+            refused=tuple(refused),
+            **shared,
+        )
+        if refused:
+            raise ValueError("v2_sdma needs valid settings: " + "; ".join(refused))
+        return options, rules
+
+    def _v2sdma_recv_cap(self):
+        """Half the CUs this process can use: a receive waits for its peers with its
+        whole grid resident, which must leave room for another stream's sends."""
+        mp = self._multi_processor_count
+        usable = _hsa_cu_mask_cus(self._device_index, mp)
+        if usable is not None and 0 < usable < mp:
+            return max(usable // 2, 1)
+        return max(mp // 2, 1)
+
+    def _v2sdma_dev_comm(self, cfg, comm):
+        """The device communicator: SDMA queues only, no GDA resources."""
+        from mori.cco import cco as _cco
+
+        requirements = _cco.DevCommRequirements()
+        requirements.gda_connection_type = _cco.GDA_CONNECTION_NONE
+        requirements.gda_signal_count = 0
+        requirements.gda_counter_count = 0
+        asked = _v2sdma_sdma_queues(
+            _gpu.detect_model(), cfg.v2_sdma_own_queue, cfg.v2_sdma_queue_count
+        )
+        requirements.sdma_queue_count = asked
+        handle = comm.create_dev_comm(requirements)
+        try:
+            if handle.world_size != cfg.world_size:
+                raise ValueError(
+                    f"EP's world_size ({cfg.world_size}) != CCO's world_size "
+                    f"({handle.world_size})"
+                )
+            if handle.lsa_size != cfg.world_size or handle.lsa_rank != cfg.rank:
+                raise ValueError(
+                    f"v2_sdma needs every rank in one flat-VA team: CCO reports "
+                    f"lsa_size {handle.lsa_size} and lsa_rank {handle.lsa_rank} for "
+                    f"rank {cfg.rank} of {cfg.world_size}"
+                )
+            # Zero queues would make every transfer a no-op and the receiver hang.
+            if cfg.world_size > 1 and handle.sdma_num_queue == 0:
+                raise ValueError(
+                    "v2_sdma but this communicator has no SDMA queues (mori built "
+                    "with BUILD_CCO_SDMA=OFF, or no peer reports SDMA capability; "
+                    "the log above says which)"
+                )
+        except BaseException:
+            handle.close()
+            raise
+        if cfg.rank == 0:
+            n = handle.sdma_num_queue
+            if n != asked:
+                logger.warning(
+                    "v2_sdma asked for %d SDMA queues per peer, but this "
+                    "communicator has %d: the first device communicator on it that "
+                    "asked for queues fixed the count for every later one. Build "
+                    "this op first or on its own communicator to get its count.",
+                    asked,
+                    n,
+                )
+            # Only gfx950 sends on q ^ 1 too; gfx942 keeps each link on one engine.
+            if (
+                self._arch.startswith("gfx950")
+                and n >= 2
+                and n % 2 == 0
+                and not handle.sdma_paired_engines
+            ):
+                logger.warning(
+                    "v2_sdma: SDMA queues q and q ^ 1 are not on different engines "
+                    "on every rank, so large rounds send on one engine per peer"
+                )
+        return handle
+
+    def _v2sdma_request(self, cfg, leg, block_num=0, warp_per_block=0):
+        dtype = cfg.dispatch_dtype if leg == "dispatch" else cfg.combine_dtype
+        return dict(
+            worldSize=cfg.world_size,
+            hiddenDim=cfg.hidden_dim,
+            scaleDim=cfg.scale_dim,
+            scaleTypeSize=cfg.scale_type_size,
+            maxTokenTypeSize=cfg.max_token_type_size,
+            maxNumInpTokenPerRank=cfg.max_num_inp_token_per_rank,
+            numExpertPerRank=cfg.num_experts_per_rank,
+            numExpertPerToken=cfg.num_experts_per_token,
+            maxTotalRecvTokens=cfg.max_total_recv_tokens,
+            gpuPerNode=cfg.gpu_per_node,
+            numQpPerPe=1,
+            numQpToDrain=0,
+            quantType="none",
+            dtype=self._INTERNODE_DTYPE[dtype],
+            blockNum=block_num,
+            warpPerBlock=warp_per_block,
+            mpCount=self._multi_processor_count,
+        )
+
+    def _v2sdma_build_kernels(self, cfg) -> KernelSet:
+        from mori.jit.v2 import plan_api
+
+        (combine, stream_blocks, recv_schedule), rules = self._v2sdma_settings(cfg)
+        self._v2sdma_combine = combine
+        self._v2sdma_thresholds = rules
+        # gfx950 only (two engines per link), if a round can reach dual_min.
+        dual = (
+            self._arch.startswith("gfx950")
+            and rules.dual_min <= cfg.max_num_inp_token_per_rank
+        )
+        # The two-queue dispatch takes every round from hint 0.
+        small = rules.small_max > 0 and not (dual and rules.dual_min == 0)
+        cap = self._v2sdma_recv_cap()
+        w = cfg.world_size
+
+        def align(grid):
+            grid = max(1, min(grid, self._multi_processor_count))
+            return max(grid - grid % w, w)
+
+        def plan(name, leg, replay=0, **geometry):
+            p = cb.v2sdma_plan(name)(**self._v2sdma_request(cfg, leg, **geometry))
+            p.bind(rdmaBlockNum=0, replayMode=replay)
+            self._plans.append(p)
+            return p
+
+        def group(*plans):
+            return plan_api.make_launch_group(list(plans))
+
+        groups = {
+            "dispatch": group(plan("dispatch", "dispatch")),
+            "replay": group(plan("dispatch", "dispatch", replay=1)),
+        }
+        # Rounds from dual_min take the two-queue dispatch, replays too.
+        if dual:
+            groups["dispatch_dual"] = group(plan("dispatch_dual", "dispatch"))
+            groups["replay_dual"] = group(plan("dispatch_dual", "dispatch", replay=1))
+        # Rounds up to small_max take the small dispatch (few rows a peer, one post).
+        if small:
+            groups["dispatch_small"] = group(plan("dispatch_small", "dispatch"))
+        self._v2sdma_recv_buckets = {}
+        desc = []
+        for fold in ("", "_fold"):
+            if combine in ("pair", "auto"):
+                groups["send" + fold] = group(plan("combine_send" + fold, "combine"))
+                by_grid, buckets = {}, []
+                for bound, blocks in recv_schedule:
+                    grid = align(min(blocks or cap, cap))
+                    if grid not in by_grid:
+                        by_grid[grid] = group(
+                            plan(
+                                "combine_recv" + fold,
+                                "combine",
+                                block_num=grid,
+                                warp_per_block=cfg.combine_warp_num_per_block,
+                            )
+                        )
+                    buckets.append((bound or None, by_grid[grid]))
+                    if not fold:
+                        desc.append(f"T<={bound or 'any'}:{grid}")
+                self._v2sdma_recv_buckets["recv" + fold] = tuple(buckets)
+            if combine in ("stream", "auto"):
+                grid = align(min(stream_blocks or 24, cap))
+                groups["stream" + fold] = group(
+                    plan("combine_stream" + fold, "combine", block_num=grid)
+                )
+                if not fold:
+                    desc.append(f"stream grid {grid}")
+        self._v2sdma_groups = groups
+        if cfg.rank == 0:
+            logger.info(
+                "v2_sdma: dispatch small to hint %s, two queues %s; combine=%s%s, "
+                "receive grid %s",
+                rules.small_max if small else "none",
+                f"from hint {rules.dual_min}" if dual else "never",
+                combine,
+                (
+                    f" (streamed from hint {rules.stream_min})"
+                    if combine == "auto"
+                    else ""
+                ),
+                ", ".join(desc),
+            )
+            stale = sorted(k for k in os.environ if k.startswith("MORI_ASYNCLL_"))
+            if stale:
+                logger.info(
+                    "v2_sdma ignores the AsyncLL variables %s", ", ".join(stale)
+                )
+
+        dispatch = self._v2sdma_dispatch_fn(
+            groups["dispatch"],
+            replay=False,
+            small=groups.get("dispatch_small"),
+            dual=groups.get("dispatch_dual"),
+        )
+        replay = self._v2sdma_dispatch_fn(
+            groups["replay"], replay=True, dual=groups.get("replay_dual")
+        )
+        comb = self._v2sdma_combine_fn()
+        return KernelSet(
+            dispatch={spec: dispatch for spec in self._dispatch_specs},
+            combine={spec: comb for spec in self._combine_specs},
+            dispatch_replay={spec: replay for spec in self._dispatch_specs},
+            stages_in_kernel=True,
+            paired_rounds=True,
+            capabilities=frozenset(
+                {"v2_sdma", "gather", "scales", "replay", "recv_cap"}
+            ),
+        )
+
+    def _v2sdma_take_queue_offset(self, cfg):
+        """v2_sdma_own_queue: a queue offset of its own, from AsyncLL's counter so
+        the two share no queue while there are enough."""
+        self._sdma_queue_offset = 0
+        self._holds_sdma_queue_offset = False
+        n = self._dev_comm.sdma_num_queue
+        step = 2 if n % 2 == 0 else 1
+        if cfg.v2_sdma_own_queue and n // step < 2 and cfg.rank == 0:
+            logger.warning(
+                "v2_sdma_own_queue: this communicator has %d SDMA queue(s) per peer "
+                "(fixed by its first device communicator that asked for queues), so the "
+                "op shares its queues with the communicator's other ops. Build it "
+                "first, give it its own communicator, or set v2_sdma_queue_count.",
+                n,
+            )
+        if cfg.v2_sdma_own_queue and n > 1:
+            self._sdma_queue_offset, self._sdma_queue_held = _take_sdma_queue_offset(
+                self._device_index, n, step=step, span=(-1, 0, 1) if step == 2 else (0,)
+            )
+            self._holds_sdma_queue_offset = True
+
+    def _v2sdma_alloc_buffers(self, cfg):
+        dev = self.dev
+        i32 = dict(dtype=torch.int32, device=dev)
+        w, m = cfg.world_size, cfg.max_num_inp_token_per_rank
+        topk = cfg.num_experts_per_token
+        # Indexed by (token, k): destPe * m + slot, the null entry w * m.
+        self.token_dest_map = torch.zeros(m * topk, **i32)
+        self._null_flat = w * m
+        self.routing_dest_map = torch.full_like(self.token_dest_map, self._null_flat)
+        # The count split of a coop round, per peer; zero between rounds.
+        self.dest_pe_counter = torch.zeros(w, **i32)
+        self.total_recv = torch.zeros(1, **i32)
+        self._recv, self._ll_recv = self.total_recv, None
+        # [0]: the exit ticket. combine_barrier only for the base's reset().
+        self.dispatch_barrier = torch.zeros(w, dtype=torch.uint32, device=dev)
+        self.combine_barrier = torch.zeros(1, dtype=torch.uint32, device=dev)
+        # The epoch: each dispatch moves it on at its exit.
+        self.cross_device_flag = torch.zeros(1, dtype=torch.int64, device=dev)
+        self.combine_out = from_gpu_ptr(
+            self.arena.local_ptr("inter_combine_out"),
+            (m * cfg.hidden_dim,),
+            cfg.combine_dtype,
+        )
+        self.combine_out_weights = from_gpu_ptr(
+            self.arena.local_ptr("combine_out_weights"), (m * topk,), torch.float32
+        )
+        # The fresh-dispatch count and op tag: only the last dispatch's handle replays.
+        self._v2sdma_round = 0
+        self._v2sdma_token = object()
+        self._v2sdma_hint = m
+        self._v2sdma_has_weights = False
+        arena = self.arena
+        offset = arena.offset
+        static = dict(
+            window=arena.handle,
+            offCombineInp=offset("inter_combine_inp"),
+            offStaging=offset("inter_staging"),
+            offDispatchOut=offset("inter_dispatch_out"),
+            offCombineOut=offset("inter_combine_out"),
+            # combine_in_view() is a local tensor: no region.
+            offDispatchStaging=0,
+            offDispatchOutWeights=offset("dispatch_out_weights"),
+            offCombineOutWeights=offset("combine_out_weights"),
+            offOutIndices=offset("out_indices"),
+            offRecvTokenNum=offset("recv_token_num"),
+            offDispTokIdToSrcTokId=offset("disp_tok_id_to_src_tok_id"),
+            offCrossDeviceBarrier=offset("cross_device_barrier"),
+            offOutScales=offset("out_scales") if arena.has("out_scales") else 0,
+            offSendCount=offset("send_count"),
+            rank=cfg.rank,
+            lsaBase=0,
+            sdmaQueueOffset=self._sdma_queue_offset,
+            destPeTokenCounter=self.dest_pe_counter.data_ptr(),
+            totalRecvTokenNum=self.total_recv.data_ptr(),
+            dispatchGridBarrier=self.dispatch_barrier.data_ptr(),
+            crossDeviceBarrierFlag=self.cross_device_flag.data_ptr(),
+            # The host struct: the args embed a ccoDevComm by value.
+            devComm=self._dev_comm._dev_comm.host_ptr,
+        )
+        for plan in self._plans:
+            plan.bind(**static)
+
+    def _v2sdma_dispatch_fn(self, launch, replay, small=None, dual=None):
+        rules = self._v2sdma_thresholds
+
+        def run(*, input, num_tokens, dest_map, **kwargs):
+            weights, indices = kwargs.get("weights"), kwargs.get("indices")
+            # Refused on presence alone, which every rank shares, so no peer waits.
+            if indices is None:
+                raise ValueError(
+                    "v2_sdma dispatch needs indices (an empty [0, topk] tensor on a "
+                    "rank with no tokens)"
+                )
+            weights_ptr = 0 if weights is None else weights.data_ptr()
+            if weights_ptr == 0 and weights is not None:
+                # No tokens here (an empty tensor): still not the no-weights round.
+                weights_ptr = self.recv_weights().data_ptr()
+            scales = kwargs.get("scales")
+            # The hint is rank-uniform, so both ends of a link run the same kernel.
+            hint = self._v2sdma_hint
+            if dual is not None and hint >= rules.dual_min:
+                group = dual
+            elif small is not None and hint <= rules.small_max:
+                group = small
+            else:
+                group = launch
+            group.launch(
+                _raw_stream(self._device_index),
+                curRankNumToken=num_tokens,
+                dispDestTokIdMap=dest_map.data_ptr(),
+                tokenIndices=indices.data_ptr(),
+                inpTokenBuf=input.data_ptr(),
+                weightsBuf=weights_ptr,
+                scalesBuf=0 if scales is None else scales.data_ptr(),
+                segStride=self._v2sdma_hint,
+            )
+            if not replay:
+                self._v2sdma_round += 1
+            # With no tokens here there is nothing of this rank's to fold.
+            self._v2sdma_has_weights = weights is not None or num_tokens == 0
+
+        return run
+
+    def _v2sdma_combine_fn(self):
+        def run(*, input, num_tokens, dest_map, want_weights=False, **_):
+            input = self._stage_off_peer_written(input)
+            fold = "_fold" if want_weights else ""
+            args = dict(
+                curRankNumToken=num_tokens,
+                dispDestTokIdMap=dest_map.data_ptr(),
+                tokenIndices=0,  # no combine kernel reads it
+                inpTokenBuf=input.data_ptr(),
+                weightsBuf=self._v2sdma_fold_source() if want_weights else 0,
+                scalesBuf=0,
+                segStride=self._v2sdma_hint,
+            )
+            stream = _raw_stream(self._device_index)
+            combine = self._v2sdma_combine
+            if combine == "stream" or (
+                combine == "auto"
+                and self._v2sdma_hint >= self._v2sdma_thresholds.stream_min
+            ):
+                self._v2sdma_groups["stream" + fold].launch(stream, **args)
+            else:
+                self._v2sdma_groups["send" + fold].launch(stream, **args)
+                for bound, launch in self._v2sdma_recv_buckets["recv" + fold]:
+                    if bound is None or num_tokens <= bound:
+                        launch.launch(stream, **args)
+                        break
+            if want_weights and not self._v2sdma_has_weights:
+                # Raised after the launch: the peers wait for this rank's replies.
+                self._error_after_launch = (
+                    "combine(weights=...) asks for the weight fold, but this rank's "
+                    "preceding dispatch carried no weights for its tokens: the "
+                    "combine folds the weights dispatch delivered, not the "
+                    "argument, so this rank's out_weights are not valid"
+                )
+
+        return run
+
+    def _v2sdma_warn_no_hint(self):
+        if self.cfg.rank == 0 and not getattr(self, "_v2sdma_warned_no_hint", False):
+            self._v2sdma_warned_no_hint = True
+            logger.warning(
+                "v2_sdma dispatch() without max_num_inp_token_across_ranks hints the "
+                "capacity (%d), which picks the copy queues and the combine for the "
+                "largest round. Pass the largest token count across ranks, the same "
+                "on every rank, to pick them by the round.",
+                self.cfg.max_num_inp_token_per_rank,
+            )
+
+    def _peak_picks_paths_only(self):
+        return self._v2sdma
+
+    def _check_replay_handle(self, routing):
+        if not self._v2sdma:
+            return
+        # A replay reuses the last fresh round's bases and dest map. The tag follows
+        # the call sequence, the same on every rank, so all refuse together.
+        if (
+            getattr(routing, "_v2sdma_round", None)
+            != (self._v2sdma_token, self._v2sdma_round)
+            or getattr(routing, "disp_dest_tok_id_map", None)
+            is not self.routing_dest_map
+        ):
+            raise ValueError(
+                "v2_sdma replays only the routing of the last "
+                "dispatch(return_routing=True) on this op since it was built or "
+                "reset: pass the handle that dispatch returned (a handle rebuilt "
+                "with from_tensors cannot be replayed)"
+            )
+
+    def _tag_routing_handle(self, handle):
+        if self._v2sdma:
+            handle._v2sdma_round = (self._v2sdma_token, self._v2sdma_round)
+
+    def _gate_subject(self):
+        return "v2_sdma" if self._v2sdma else super()._gate_subject()
+
+    def _v2sdma_fold_source(self):
+        """The delivered weights, copied first: own rows are read during the reduce,
+        which a peer's next dispatch into the recv views can overlap."""
+        recv = self.recv_weights()
+        staged = getattr(self, "_v2sdma_fold_weights", None)
+        if staged is None or staged.shape != recv.shape:
+            staged = self._v2sdma_fold_weights = torch.empty_like(recv)
+        staged.copy_(recv)
+        return staged.data_ptr()
+
+    def _v2sdma_word_view(self, name):
+        """v2_sdma (tests, diagnostics): device view of one array of v2sdma_words."""
+        if not self._v2sdma:
+            raise ValueError("_v2sdma_word_view needs v2_sdma=True")
+        words = v2sdma_words(self.cfg.world_size)
+        key = "v2sdma_word_" + name
+        view = self._views.get(key)
+        if view is None:
+            w = self.cfg.world_size
+            ptr = self.arena.local_ptr("send_count") + words[name] * 8
+            if name in ("progress", "trigger2", "mark"):
+                view = from_gpu_ptr(ptr, (w,), torch.int32)
+            elif name == "marktag":
+                view = from_gpu_ptr(ptr, (1,), torch.int32)
+            else:
+                n = {"errors": 2, "counter": 1}.get(name, w)
+                view = from_gpu_ptr(ptr, (n,), torch.int64)
+            self._views[key] = view
+        return view
+
+    def hint_mismatches(self):
+        """v2_sdma: rounds since build or reset in which a source's round hint
+        (max_num_inp_token_across_ranks, else the capacity) differed from this
+        rank's; 0 on other ops. The trigger carries hint % 251, so differences by a
+        multiple of 251 are missed; hints on both sides of MORI_V2_SDMA_DUAL_MIN
+        (gfx950) or, under auto, MORI_V2_SDMA_STREAM_MIN hang instead. Synchronizes."""
+        if not self._v2sdma:
+            return 0
+        return int(self._v2sdma_word_view("errors")[0].item())
+
     def _build_kernels(self, cfg, arena) -> KernelSet:
         bad = self._unsupported(cfg)
-        if not bad and cfg.async_ll:
-            return self._build_asyncll_kernels(cfg)
-        if not bad and cfg.is_internode:
-            return self._build_internode_kernels(cfg)
         if bad:
-            # Build nothing when the config is out of range: constructing a Plan
-            # compiles, and compiling a kernel we are about to reject is both
-            # slow and misleading.
             return KernelSet(dispatch={}, combine={}, unsupported=bad)
+
+        self._plans = []
+        if self._v2sdma:
+            return self._v2sdma_build_kernels(cfg)
+        if cfg.async_ll:
+            return self._build_asyncll_kernels(cfg)
+        if cfg.is_internode:
+            return self._build_internode_kernels(cfg)
 
         disp_req, comb_req = self._plan_requests(cfg)
         bound = dict(arena=arena, region_names=_REGIONS)
         # One plan per (block, warp) the schedule can select. Compilation happens
         # here and only here, so _pick never touches the compiler.
-        dispatch, combine = {}, {}
-        self._plans = []
-        for b, w in self._dispatch_specs:
-            sized = []
-            for cap in self._dispatch_caps(cfg, (b, w)):
+        dispatch, combine, replay = {}, {}, {}
+        for spec in self._dispatch_specs:
+            sized, replayed = [], []
+            for cap, blocks in self._dispatch_variants(cfg, spec):
                 plan = cb.EpDispatchPlan(
-                    **disp_req,
+                    **self._variant_request(disp_req, blocks),
                     **bound,
-                    block_num=b,
-                    warp_per_block=w,
+                    block_num=spec.block_num,
+                    warp_per_block=self._dispatch_warps(cfg, spec),
                     call_tok_max=cap,
                 )
                 plan.bind(rank=cfg.rank)
                 if self.dispatch_staging is not None:
                     plan.bind(staging_base=self.dispatch_staging)
                 self._plans.append(plan)
-                sized.append((cap, plan))
-            dispatch[(b, w)] = self._wrap_dispatch(sized)
-        for b, w in self._combine_specs:
-            plan = cb.EpCombinePlan(**comb_req, **bound, block_num=b, warp_per_block=w)
+                sized.append((cap, plan, self._card is not None and not blocks))
+                # Built eagerly, so a first replay inside a graph capture compiles nothing.
+                if not self._is1250:
+                    plan = cb.EpDispatchPlan(
+                        **disp_req,
+                        **bound,
+                        block_num=spec.block_num,
+                        warp_per_block=self._dispatch_warps(cfg, spec),
+                        call_tok_max=cap,
+                        replay=True,
+                    )
+                    plan.bind(rank=cfg.rank)
+                    self._plans.append(plan)
+                    replayed.append((cap, plan, False))
+            dispatch[spec] = self._wrap_dispatch(sized)
+            if replayed:
+                replay[spec] = self._wrap_dispatch(replayed)
+        for spec in self._combine_specs:
+            plan = cb.EpCombinePlan(
+                **comb_req,
+                **bound,
+                block_num=spec.block_num,
+                warp_per_block=spec.warp_per_block,
+            )
             plan.bind(rank=cfg.rank)
             self._plans.append(plan)
-            combine[(b, w)] = self._wrap_combine(plan)
+            combine[spec] = self._wrap_combine(plan)
+        push = {}
+        for spec in self._push_specs:
+            plan = cb.EpCombinePlan(
+                **comb_req,
+                **self._push_card(),
+                **bound,
+                combine_bf16_push=True,
+                block_num=spec.block_num,
+                warp_per_block=spec.warp_per_block,
+            )
+            plan.bind(rank=cfg.rank)
+            self._plans.append(plan)
+            push[spec] = self._wrap_combine(plan)
+        if push:
+            combine = {
+                spec: self._pull_or_push(run, push) for spec, run in combine.items()
+            }
         ll = self._ll128_requests(cfg)
         if ll is not None:
             ll_bound = dict(arena=arena, region_names=self._ll128_split["region_names"])
@@ -1922,7 +3472,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 plan.bind(staging_base=self.dispatch_staging)
             self._plans.append(plan)
             n = self._ll128_split["max_tok"]
-            dispatch[_LL_SPEC] = self._wrap_dispatch([(n, plan)], ll=True)
+            dispatch[_LL_SPEC] = self._wrap_dispatch([(n, plan, False)], ll=True)
             plan = cb.EpCombinePlan(**ll[1], **ll_bound)
             plan.bind(rank=cfg.rank)
             self._plans.append(plan)
@@ -1931,20 +3481,130 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         return KernelSet(
             dispatch=dispatch,
             combine=combine,
-            dispatch_replay=None,  # no replay path in this backend
+            dispatch_replay=replay or None,  # gfx125x has no replay body
+            **self._local_kernels(cfg),
             # The combine kernel stages into out_tok itself (and skips the copy
             # when the caller already wrote there), so the op must not do it.
             stages_in_kernel=True,
             capabilities=frozenset(
-                {"gather", "scales"} | ({"scatter"} if cfg.is_scatter else set())
+                {"gather", "scales"}
+                | ({"scatter"} if cfg.is_scatter else set())
+                | ({"quant"} if cfg.quant_type != "none" else set())
+                | (set() if self._is1250 else {"recv_cap"})
+                | ({"replay"} if replay else set())
             ),
         )
+
+    @staticmethod
+    def _local_refusal(cfg, *names):
+        """Why the local plans `names` cannot be built for cfg, or None. Asks the
+        plans themselves (describe() runs EpLocalCfgIsValid and compiles nothing),
+        so the limits live in C++ only. The shape is what _local_kernels builds;
+        the grid and recv size do not bear on validity here."""
+        shape = dict(
+            world_size=cfg.world_size,
+            max_tok_per_rank=cfg.max_num_inp_token_per_rank,
+            num_expert_per_rank=cfg.num_experts_per_rank,
+            num_expert_per_token=cfg.num_experts_per_token,
+            max_recv=0,
+            block_num=1,
+            warp_per_block=8,
+        )
+        for name in names:
+            rows = {}
+            if name != "ep_local_expert_count":
+                rows = dict(hidden_dim=cfg.hidden_dim, dtype=cfg.dispatch_dtype)
+            try:
+                cb.local_plan(name).describe(**shape, **rows)
+            except RuntimeError as e:
+                return str(e)
+        return None
+
+    def _local_kernels(self, cfg):
+        """local_expert_count and the StdMoE converts: gfx942/gfx950 intranode."""
+        if self._is1250 or cb.local_plan("ep_local_expert_count") is None:
+            return {}
+        # Past the local kernels' limits the op serves dispatch and combine only.
+        if self._local_refusal(cfg, "ep_local_expert_count"):
+            return {}
+        self._alloc_local_buffers(cfg)
+        arena = self.arena
+        shape = dict(
+            world_size=cfg.world_size,
+            max_tok_per_rank=cfg.max_num_inp_token_per_rank,
+            num_expert_per_rank=cfg.num_experts_per_rank,
+            num_expert_per_token=cfg.num_experts_per_token,
+            max_recv=self._recv_cap,
+        )
+
+        def plan(name, block_num, warp_per_block, **kw):
+            p = cb.local_plan(name)(
+                **shape, **kw, block_num=block_num, warp_per_block=warp_per_block
+            )
+            p.bind(rank=cfg.rank, out_idx=arena.local_ptr("out_idx"))
+            self._plans.append(p)
+            return p
+
+        def stream():
+            return torch.cuda.current_stream().cuda_stream
+
+        count = plan(
+            "ep_local_expert_count", cfg.dispatch_block_num, cfg.warp_num_per_block
+        )
+
+        def local_expert_count(*, total_recv, out):
+            count.launch(
+                stream=stream(),
+                total_recv=total_recv.data_ptr(),
+                expert_count=out.data_ptr(),
+            )
+
+        kernels = dict(local_expert_count=local_expert_count)
+        if not cfg.enable_std_moe:
+            return kernels
+        # Latency-bound local row copies: two 8-warp blocks a CU, not the comm grids.
+        conv = (2 * self._multi_processor_count, 8)
+        tok = dict(hidden_dim=cfg.hidden_dim, dtype=cfg.dispatch_dtype)
+        packed = dict(
+            packed_x=self.packed_x.data_ptr(), slot_map=self.slot_map.data_ptr()
+        )
+        disp = plan("ep_convert_dispatch", *conv, **tok)
+        disp.bind(
+            expert_count=self.packed_count.data_ptr(),
+            disp_out=arena.local_ptr("disp_out"),
+            recv_to_src=arena.local_ptr("recv_to_src_token"),
+            packed_src=self.packed_src.data_ptr(),
+            **packed,
+        )
+        comb = plan("ep_convert_combine", *conv, **tok)
+        comb.bind(
+            out_wts=arena.local_ptr("out_wts"),
+            out_tok=arena.local_ptr("out_tok"),
+            **packed,
+        )
+
+        def convert_dispatch(*, total_recv):
+            disp.launch(stream=stream(), total_recv=total_recv.data_ptr())
+
+        def convert_combine(*, total_recv):
+            comb.launch(stream=stream(), total_recv=total_recv.data_ptr())
+
+        kernels.update(
+            convert_dispatch=convert_dispatch, convert_combine=convert_combine
+        )
+        return kernels
 
     def reset(self):
         super().reset()
         self._recv.zero_()
         if self._ll_recv is not None:
             self._ll_recv.zero_()
+        # The arena zero above also cleared the segment error counters, so the
+        # segment_error_flags() baseline restarts with them.
+        self._seg_error_base = (0, 0)
+        # ... and the bases a v2_sdma replay would reuse: none before a fresh dispatch.
+        if self._v2sdma:
+            self._v2sdma_round += 1
 
     def _close_backend(self):
         for plan in getattr(self, "_plans", ()):
@@ -1962,7 +3622,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             dev_comm.close()
         if getattr(self, "_holds_sdma_queue_offset", False):
             self._holds_sdma_queue_offset = False
-            _give_back_sdma_queue_offset(self._device_index, self._sdma_queue_offset)
+            _give_back_sdma_queue_offset(self._device_index, self._sdma_queue_held)
 
     # -- views (same contract as the FlyDSL backend) -----------------------
 
@@ -1985,17 +3645,38 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     def _region(self, name):
         intranode, internode = self._VIEW_REGION[name]
         # AsyncLL's arena is the internode one with different extents, so it uses
-        # the internode names even on a single node.
+        # the internode names even on a single node; so does v2_sdma's, whose
+        # combine input is a local tensor (combine_in_view()).
         if self.cfg.async_ll:
             return self._ASYNCLL_VIEW_REGION.get(name, internode)
-        return internode if self.cfg.is_internode else intranode
+        if self.cfg.is_internode or self._v2sdma:
+            return internode
+        return intranode
 
     def _recv_region(self, name):
         if self._ll_last:
             return "ll_" + name, self._ll_recv_cap
         return self._region(name), self._recv_cap
 
+    def _seg_view(self, key, region, offset, cols, dtype, per_source=None):
+        """Rows [0, world_size * stride) of a segmented field block of
+        per_source rows per source (default max_num_inp_token_per_rank)."""
+        view = self._views.get(key)
+        if view is None:
+            per_source = per_source or self.cfg.max_num_inp_token_per_rank
+            rows = self.cfg.world_size * per_source
+            ptr = self.arena.local_ptr(region) + offset
+            view = from_gpu_ptr(ptr, (rows, cols), dtype)
+            self._views[key] = view
+        return view[: self.cfg.world_size * self._seg_stride]
+
     def recv_tokens(self):
+        if self._seg_stride:
+            offset, cols = self._seg_layout["hidden"], self.cfg.hidden_dim
+            dtype = self.cfg.dispatch_dtype
+            return self._seg_view(
+                "seg_tokens", "inter_dispatch_inp", offset, cols, dtype
+            )
         key = "ll_recv_tokens" if self._ll_last else "recv_tokens"
         view = self._views.get(key)
         if view is not None:
@@ -2009,18 +3690,49 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         self._views[key] = view
         return view
 
+    def _combine_inp_ptr(self):
+        ptr = getattr(self, "_combine_inp_addr", None)
+        if ptr is None:
+            ptr = self._combine_inp_addr = (
+                self.combine_in_view().data_ptr()
+                if self._v2sdma
+                else self.arena.local_ptr(self._region("out_tok"))
+            )
+        return ptr
+
     def combine_in_view(self):
+        if self._seg_stride:
+            cols, dtype = self.cfg.hidden_dim, self.cfg.combine_dtype
+            # inter_dispatch_staging holds effective_max_recv_per_rank rows per
+            # source, the same as on a compact op (internode_regions.py).
+            return self._seg_view(
+                "seg_combine_in",
+                "inter_dispatch_staging",
+                0,
+                cols,
+                dtype,
+                per_source=self.cfg.effective_max_recv_per_rank,
+            )
         view = self._views.get("combine_in")
         if view is None:
-            view = from_gpu_ptr(
-                self.arena.local_ptr(self._region("out_tok")),
-                (self._recv_cap, self.cfg.hidden_dim),
-                self.cfg.combine_dtype,
-            )
+            shape = (self._recv_cap, self.cfg.hidden_dim)
+            if self._v2sdma:
+                # Peers never write it, so it is a local tensor, taken on first use.
+                view = torch.empty(shape, dtype=self.cfg.combine_dtype, device=self.dev)
+            else:
+                view = from_gpu_ptr(
+                    self.arena.local_ptr(self._region("out_tok")),
+                    shape,
+                    self.cfg.combine_dtype,
+                )
             self._views["combine_in"] = view
         return view
 
     def recv_weights(self):
+        if self._seg_stride:
+            offset, topk = self._seg_layout["weight"], self.cfg.num_experts_per_token
+            region = "inter_dispatch_inp"
+            return self._seg_view("seg_weights", region, offset, topk, torch.float32)
         key = "ll_recv_weights" if self._ll_last else "recv_weights"
         view = self._views.get(key)
         if view is None:
@@ -2034,6 +3746,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         return view
 
     def recv_indices(self):
+        if self._seg_stride:
+            offset, topk = self._seg_layout["index"], self.cfg.num_experts_per_token
+            region = "inter_dispatch_inp"
+            return self._seg_view("seg_indices", region, offset, topk, torch.int32)
         key = "ll_recv_indices" if self._ll_last else "recv_indices"
         view = self._views.get(key)
         if view is None:
@@ -2055,13 +3771,18 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         path, packed on the internode one. Anything reading the region by pointer
         needs that pitch, not this shape.
         """
+        n_i32 = self._scale_i32(self.cfg)
+        if not n_i32:
+            return None
+        if self._seg_stride:
+            # Packed rows, a whole number of dwords (the segmented gate checks).
+            offset = self._seg_layout["scale"]
+            region = "inter_dispatch_inp"
+            return self._seg_view("seg_scales", region, offset, n_i32, torch.int32)
         key = "ll_recv_scales" if self._ll_last else "recv_scales"
         view = self._views.get(key)
         if view is not None:
             return view
-        n_i32 = self._scale_i32(self.cfg)
-        if not n_i32:
-            return None
         stride_i32 = self.scale_stride_bytes() // 4
         region, n = self._recv_region("out_scales")
         rows = from_gpu_ptr(
@@ -2073,18 +3794,32 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         self._views[key] = view
         return view
 
-    def local_expert_count(self):
-        raise NotImplementedError(
-            "local_expert_count is flydsl-only; use backend='flydsl'"
-        )
-
-    def convert_dispatch_output(self):
-        raise NotImplementedError("StdMoE is flydsl-only; use backend='flydsl'")
-
-    def convert_combine_input(self, routing):
-        raise NotImplementedError("StdMoE is flydsl-only; use backend='flydsl'")
-
     # -- ops ---------------------------------------------------------------
+
+    def set_active_qps(self, active_qps):
+        """Override the active QP count of every bucket, both phases, for the
+        launches that follow; None goes back to what each bucket resolved.
+
+        Only counts listed in cfg.active_qp_counts can be selected -- they are
+        the ones compiled for every bucket geometry. Rank-local: ranks, and the
+        dispatch and combine of one pair, may use different counts, because a
+        combine's barrier contribution does not depend on it (see
+        kCombineBarrierMarkerTotal). An atomic-free op also needs every rank to
+        agree on its drained count -- the largest count any reachable bucket or
+        active_qp_counts names -- which its dispatch pieces and barrier slots
+        follow; that is fixed when the op is built. A captured graph keeps the
+        plans it was captured with.
+        """
+        if not self.cfg.is_internode:
+            raise ValueError("active_qps requires the internode HIP backend")
+        if active_qps is not None and (
+            type(active_qps) is not int or active_qps not in self._selectable_active_qps
+        ):
+            raise ValueError(
+                f"active_qps={active_qps!r} was not compiled; selectable counts "
+                f"are active_qp_counts={self._selectable_active_qps}"
+            )
+        self._active_qps_override = active_qps
 
     # -- kernel adapters: the ctypes plan -> the base's named convention --
 
@@ -2098,13 +3833,35 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         ):
             return [cap]
         caps = {
-            cap if edge is None else min(int(edge), cap)
-            for (edge, db, dw, _, _) in cfg.schedule
-            if (db, dw) == spec
+            cap if row.max_tokens is None else min(int(row.max_tokens), cap)
+            for row in self._schedule
+            if row.dispatch == spec
         }
-        if not caps or (cfg.schedule[-1][1], cfg.schedule[-1][2]) == spec:
+        if not caps or self._schedule[-1].dispatch == spec:
             caps.add(cap)
         return sorted(caps)
+
+    def _dispatch_variants(self, cfg, spec):
+        caps = self._dispatch_caps(cfg, spec)
+        card = self._card or {}
+        blocks = card.get("pull_blocks", 0)
+        edge = card.get("pull_launch_max", 0) if blocks else 0
+        if edge <= 0:
+            return [(cap, blocks) for cap in caps]
+        small = [(cap, 0) for cap in caps if cap <= edge]
+        big = [cap for cap in caps if cap > edge]
+        if big and (not small or small[-1][0] < edge):
+            small.append((edge, 0))
+        return small + [(cap, blocks) for cap in big]
+
+    @staticmethod
+    def _variant_request(req, blocks):
+        out = {k: v for k, v in req.items() if k != "card_pull_blocks"}
+        if blocks:
+            out["card_pull_blocks"] = blocks
+        elif req.get("card_pull_blocks"):
+            out["card_fwd_mark"] = True
+        return out
 
     def _wrap_dispatch(self, sized, ll=False):
         def run(
@@ -2116,15 +3873,17 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             dest_map,
             num_tokens,
         ):
-            plan = next((p for c, p in sized if num_tokens <= c), None)
+            plan, pull = next(
+                ((p, two) for c, p, two in sized if num_tokens <= c), (None, False)
+            )
             if plan is None:
                 raise ValueError(
                     f"dispatch of {num_tokens} tokens is past this variant's largest "
                     f"call size {sized[-1][0]}"
                 )
             count = self._ll_recv if ll else self._recv
-            plan.launch(
-                stream=torch.cuda.current_stream().cuda_stream,
+            stream = torch.cuda.current_stream().cuda_stream
+            args = dict(
                 token_indices=indices,
                 inp_token_buf=input,
                 weights_buf=weights,
@@ -2135,13 +3894,18 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 grid_barrier=self.dispatch_barrier,
                 num_tokens=num_tokens,
             )
+            if pull:
+                plan.launch(stream=stream, card_pull=0, **args)
+                plan.launch(stream=stream, card_pull=1, **args)
+            else:
+                plan.launch(stream=stream, **args)
             self.total_recv = count
             self._ll_last = ll
 
         return run
 
     def _wrap_combine(self, plan, ll=False):
-        push = self.cfg.quant_type in _PUSH_QUANT_TYPES
+        push = self._is1250 and self.cfg.quant_type in _PUSH_QUANT_TYPES
         src_ptr = self.arena.local_ptr(
             "ll_recv_to_src_token" if ll else "recv_to_src_token"
         )
@@ -2185,8 +3949,69 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
         return run
 
+    def _pull_or_push(self, pull, push):
+        routes = tuple(
+            (mx, push[tuning.KernelConfig("intra", b, w)])
+            for mx, b, w in self._bf16_push
+        )
+        marks = ()
+        in_view = None
+        if self._card is not None:
+            n = self.cfg.effective_max_recv
+            base = self.arena.local_ptr("fwd_map")
+            rev = (4 * n + 64 + 127) // 128 * 128
+            marks = tuple(
+                from_gpu_ptr(base + off, (n,), torch.int32) for off in (0, rev)
+            )
+        else:
+            in_view = self.arena.local_ptr(self._region("out_tok"))
+
+        def run(
+            *,
+            input,
+            dest_map,
+            total_recv,
+            num_tokens,
+            want_weights=False,
+            recv_to_src=None,
+            recv_idx=None,
+        ):
+            if (
+                want_weights
+                or total_recv is not self._recv
+                or input.data_ptr() == in_view
+            ):
+                if marks and total_recv is not self._recv:
+                    raise NotImplementedError(
+                        "the bf16 push combine of this op folds the rows of each card "
+                        "from the latest dispatch, so a snapshot handle cannot be "
+                        "combined after it; pass snapshot=False, or set "
+                        "MORI_EP_BF16_PUSH=0"
+                    )
+                for m in marks:
+                    m.zero_()
+                return pull(
+                    input=input,
+                    dest_map=dest_map,
+                    total_recv=total_recv,
+                    num_tokens=num_tokens,
+                    want_weights=want_weights,
+                    recv_to_src=recv_to_src,
+                    recv_idx=recv_idx,
+                )
+            return tuning.pick_bucket(routes, num_tokens)[1](
+                input=input,
+                dest_map=dest_map,
+                total_recv=total_recv,
+                num_tokens=num_tokens,
+            )
+
+        return run
+
     def push_landing(self):
-        if self.cfg.quant_type not in _PUSH_QUANT_TYPES:
+        if not self._is1250 or (
+            self.cfg.quant_type not in _PUSH_QUANT_TYPES and not self._push_specs
+        ):
             raise ValueError(
                 f"no landing rows: quant_type {self.cfg.quant_type!r} is not a push one"
             )

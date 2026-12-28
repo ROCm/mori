@@ -303,10 +303,7 @@ class Batch:
     #: The keys this call names, in slot order.  Verification needs them to
     #: know which payload belongs in which buffer slot.
     key_names: tuple[str, ...] = ()
-    #: Per-key expected truth, when it is not "all of them".  A probe that
-    #: deliberately names absent keys expects False for those, and a False
-    #: there is the CORRECT answer -- scoring it as a failure would make the
-    #: absent-key sweep unusable.  None means "expect every key to succeed".
+    #: Expected result per key for batches that include misses.
     expect: tuple[bool, ...] | None = None
 
 

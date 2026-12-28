@@ -21,6 +21,7 @@
 // SOFTWARE.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -122,15 +123,20 @@ struct EngineDesc {
   // is created. Opaque bytes (see DescBlob) — e.g. OFI stores its addr_name.
   BackendDescBlobMap backendDescs;
   RasDesc ras;
+  // Drawn at random when the engine is created, so that a process restarted under the
+  // same key, address and pid is still told from the old one. 0 from an engine older than
+  // the field.
+  uint64_t incarnation{0};
 
   bool operator==(const EngineDesc& rhs) const noexcept {
     return (key == rhs.key) && (nodeId == rhs.nodeId) && (hostname == rhs.hostname) &&
            (host == rhs.host) && (port == rhs.port) && (pid == rhs.pid) &&
-           (backendDescs == rhs.backendDescs) && (ras == rhs.ras);
+           (backendDescs == rhs.backendDescs) && (ras == rhs.ras) &&
+           (incarnation == rhs.incarnation);
   }
 
   // Append-only: new fields MUST go at the end to preserve wire compatibility.
-  MSGPACK_DEFINE(key, nodeId, hostname, host, port, pid, backendDescs, ras);
+  MSGPACK_DEFINE(key, nodeId, hostname, host, port, pid, backendDescs, ras, incarnation);
 };
 
 using MemoryUniqueId = uint32_t;
@@ -173,6 +179,8 @@ struct MemoryDesc {
   // byte vector). OFI publishes its MR key here so peers skip the control-plane
   // fetch; base/size come from data/size.
   BackendDescBlobMap backendDescs;
+  // Why no fabric handle was exported; empty on success or without a FABRIC backend.
+  std::string fabricReason;
 
   // Not constexpr: comparing backendDescs (unordered_map) is not a constant expr.
   bool operator==(const MemoryDesc& rhs) const noexcept {
@@ -185,7 +193,7 @@ struct MemoryDesc {
   // Append-only: new fields MUST go at the end to preserve wire compatibility.
   MSGPACK_DEFINE(engineKey, id, deviceId, deviceBusId, data, size, loc, ipcHandle, numaNode,
                  ipcOffset, fabricHandle, vpodId, vpodPpodId, fabricOffset, fabricAllocSize,
-                 backendDescs);
+                 backendDescs, fabricReason);
 };
 
 using TransferUniqueId = uint64_t;
@@ -266,9 +274,18 @@ struct TransferStatus {
 
     std::unique_lock<std::mutex> lock(msgMu);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    // A status that completes only when polled (XGMI, FABRIC) is never notified, so wake up to
+    // poll it, backing off from 50 us to 1 ms. Others are completed by a thread that notifies cv_.
+    auto pollInterval = std::chrono::microseconds(50);
     while (code.load(std::memory_order_acquire) == StatusCode::IN_PROGRESS) {
-      if (std::chrono::steady_clock::now() >= deadline) break;
-      cv_.wait_until(lock, deadline);
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) break;
+      if (progressCallback) {
+        cv_.wait_until(lock, std::min(deadline, now + pollInterval));
+        pollInterval = std::min(pollInterval * 2, std::chrono::microseconds(1000));
+      } else {
+        cv_.wait_until(lock, deadline);
+      }
       lock.unlock();
       PollProgress();
       lock.lock();

@@ -31,32 +31,7 @@
 
 namespace mori::umbp {
 
-// ---------------------------------------------------------------------------
-//  InstrumentedBackend — generic storage metrics for EVERY medium, for free
-//
-//  A MediumBackend decorator that forwards every call and measures the slot
-//  lifecycle on the way through: entries by outcome, bytes, batch count, and
-//  time spent inside the medium.  It is the answer to "how do we keep metrics
-//  working when a backend is added" — the answer is that adding a backend is
-//  not a metrics event at all.  PoolClient::Init wraps whatever the medium
-//  switch produced, so a medium written next year emits the same series as
-//  DRAM does today, lands in the same dashboard panels, and its author never
-//  opens this file.
-//
-//  Why a decorator rather than counters at the call sites: the backends are
-//  driven from three places (PeerServiceServer for remote callers, PoolClient
-//  for same-node access, the eviction path), and instrumenting callers means
-//  every new caller is a new hole.  There is exactly one interface, so there is
-//  exactly one place to stand.
-//
-//  What it deliberately does NOT do: name a medium, look at a TierType, or
-//  branch on the wrapped type.  Tier() and Name() are pass-through, and they
-//  become the tier= / backend= labels on everything published.
-//
-//  Cost: one steady_clock pair and a handful of relaxed atomic adds per BATCH
-//  call (not per key).  Against a call that touches a medium — a hipMemcpy, a
-//  drive read, a bitmap allocation under a mutex — that is not measurable.
-// ---------------------------------------------------------------------------
+// Record batch latency and per-entry outcomes for local access, peer RPCs and eviction.
 class InstrumentedBackend final : public MediumBackend {
  public:
   explicit InstrumentedBackend(std::unique_ptr<MediumBackend> inner);
@@ -78,6 +53,17 @@ class InstrumentedBackend final : public MediumBackend {
   TierCapacity Capacity() const override { return inner_->Capacity(); }
   uint64_t OwnedKeyCount() const override { return inner_->OwnedKeyCount(); }
   bool Contains(const std::string& key) const override { return inner_->Contains(key); }
+  // Must forward: the default answers true, which would wave every stale read through.
+  std::vector<bool> BatchStillHolds(const std::vector<std::string>& keys,
+                                    const std::vector<uint64_t>& generations) const override {
+    return inner_->BatchStillHolds(keys, generations);
+  }
+  // Must forward: the default only answers, so the inner medium would never
+  // learn that its readers are done.
+  std::vector<bool> BatchFinishReads(const std::vector<std::string>& keys,
+                                     const std::vector<uint64_t>& generations) override {
+    return inner_->BatchFinishReads(keys, generations);
+  }
   bool AcquireMigrationRead(const std::string& key, ResolvedEntry* resolved,
                             bool allow_file_ref) override {
     return inner_->AcquireMigrationRead(key, resolved, allow_file_ref);
@@ -101,11 +87,16 @@ class InstrumentedBackend final : public MediumBackend {
   // Ordering only, not an operation: nothing is freed, so nothing is counted.
   // The eviction that follows is an Evict() call and is measured there.
   void TrackEvictionOrder() override { inner_->TrackEvictionOrder(); }
+  Holding GetHolding(const std::string& key) const override { return inner_->GetHolding(key); }
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override {
     return inner_->EvictionCandidates(max_count);
   }
   bool OwnsEvictionOrder() const override { return inner_->OwnsEvictionOrder(); }
   size_t Touch(const std::vector<std::string>& keys) override { return inner_->Touch(keys); }
+  std::vector<bool> Lease(const std::vector<std::string>& keys,
+                          std::chrono::milliseconds ttl) override {
+    return inner_->Lease(keys, ttl);
+  }
 
   void SetAutoFlushHook(size_t threshold, std::function<void()> cb) override {
     inner_->SetAutoFlushHook(threshold, std::move(cb));
@@ -121,6 +112,8 @@ class InstrumentedBackend final : public MediumBackend {
   // ---- slot lifecycle: measured, then forwarded ----
   std::vector<AllocateResult> BatchAllocate(const std::vector<AllocateRequest>& reqs) override;
   std::vector<CommitResult> BatchCommit(const std::vector<CommitRequest>& reqs) override;
+  bool BeginOwnerPull(uint64_t slot_id) override { return inner_->BeginOwnerPull(slot_id); }
+  CommitResult FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied) override;
   std::vector<bool> BatchAbort(const std::vector<uint64_t>& slot_ids) override;
   std::vector<ResolvedEntry> BatchResolve(
       const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
@@ -130,6 +123,9 @@ class InstrumentedBackend final : public MediumBackend {
 
   // ---- bootstrap / local endpoints: pass-through ----
   uint64_t PageSize() const override { return inner_->PageSize(); }
+  uint64_t ChargedBytes(const std::string& key, uint64_t bytes) const override {
+    return inner_->ChargedBytes(key, bytes);
+  }
   std::vector<BufferMemoryDescBytes> AllBufferDescs() const override {
     return inner_->AllBufferDescs();
   }
@@ -145,6 +141,8 @@ class InstrumentedBackend final : public MediumBackend {
   }
   std::shared_ptr<const ChangeHook> change_hook_;
 
+  static constexpr int kLatencyBuckets = 27;
+
   // One op's accumulators.  Relaxed atomics: these are read once per metrics
   // tick from another thread and are never correctness state, so ordering
   // against the data plane buys nothing.
@@ -152,6 +150,9 @@ class InstrumentedBackend final : public MediumBackend {
     std::atomic<uint64_t> batches{0};
     std::atomic<uint64_t> nanos{0};
     std::atomic<uint64_t> bytes{0};
+    // Calls by duration: bucket 0 is under 1 us, bucket k is [2^(k-1), 2^k) us,
+    // the last one everything from 2^(kLatencyBuckets-2) us (about 33.6 s) up.
+    std::atomic<uint64_t> latency[kLatencyBuckets] = {};
   };
 
   // Per (op, status) entry counts.  A fixed array rather than a map because the

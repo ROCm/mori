@@ -20,31 +20,17 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// PeerServiceServer tier dispatch (backend-agnostic refactor Phase 3).
-//
-// The peer service used to hold one typed PageBackend* and serve every RPC from
-// it.  It now holds a PeerPool*, which owns logical placement and dispatches to
-// the backend the policy picked.  These tests drive the real gRPC surface with
-// two MockBackends registered, so they assert the wire-visible contract rather
-// than the handlers' internals:
-//
-//   * a request routes to the backend registered for its tier, and a tier with
-//     no backend fails cleanly instead of hitting whichever one happens to be
-//     there
-//   * Commit / Abort carry NO backend selector on the wire, yet still reach the
-//     backend that handed the slot out — the peer tags backend_id into the opaque
-//     slot_id (this is what makes two backends numbering their slots from 1
-//     unambiguous)
-//   * a mixed-tier batch is grouped per backend but answered in request order
-//   * Resolve / Evict, which carry no tier either, walk the peer-local
-//     read-rank order and fan out respectively
+// Commit and abort carry only a slot ID. Its backend tag must distinguish overlapping slot numbers
+// across media.
 
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -57,18 +43,20 @@
 namespace mori::umbp {
 namespace {
 
-// Every medium is equivalent (Phase 4), so the registry walks them in dense
-// backend-id order, i.e. the order SetUp registers them — HBM before DRAM here.
-// The Resolve test depends only on that order being deterministic, not on it
-// meaning "faster".
+// Resolve follows backend registration order regardless of medium speed.
 constexpr TierType kFirstByTier = TierType::HBM;
 constexpr TierType kSecondByTier = TierType::DRAM;
 
 class PeerServiceDispatchTest : public ::testing::Test {
  protected:
+  // What SetUp registers for each tier; a fixture can swap in a mock subclass.
+  virtual std::unique_ptr<MockBackend> MakeMedium(TierType tier) {
+    return std::make_unique<MockBackend>(tier);
+  }
+
   void SetUp() override {
-    registry_.Register(std::make_unique<MockBackend>(kFirstByTier));
-    registry_.Register(std::make_unique<MockBackend>(kSecondByTier));
+    registry_.Register(MakeMedium(kFirstByTier));
+    registry_.Register(MakeMedium(kSecondByTier));
     pool_ = std::make_unique<PeerPool>(&registry_, MakeSingleBackendPolicy());
 
     // OS-assigned ports are not reachable through PeerServiceServer::Start
@@ -214,6 +202,51 @@ TEST_F(PeerServiceDispatchTest, AllocatePassesTheWritersNumaHintToTheBackend) {
   EXPECT_EQ(Mock(kSecondByTier)->AllocateNumaHints(), (std::vector<int>{1, 0, -1}));
 }
 
+// A put the master routed here names its class in the allocate request: this
+// node's rule for the pool and tag applies, and the object joins that class.
+TEST_F(PeerServiceDispatchTest, AllocateCarriesTheWritersClassToThisNodesRules) {
+  ASSERT_TRUE(pool_->Rules().SetTableJson("state", R"({"rules": {"7": {"admit": false}}})"));
+
+  ::umbp::AllocateSlotRequest one;
+  one.set_key("declined");
+  one.set_size(16);
+  one.set_tier(Proto(kFirstByTier));
+  one.set_rule_pool("state");
+  one.set_rule_tag(7);
+  ::umbp::AllocateSlotResponse one_resp;
+  grpc::ClientContext one_ctx;
+  ASSERT_TRUE(stub_->AllocateSlot(&one_ctx, one, &one_resp).ok());
+  EXPECT_EQ(one_resp.outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_FAILED);
+
+  ::umbp::BatchAllocateSlotsRequest batch;
+  for (const char* key : {"kept", "also-declined", "plain"}) {
+    auto* entry = batch.add_entries();
+    entry->set_key(key);
+    entry->set_size(16);
+    entry->set_tier(Proto(kFirstByTier));
+  }
+  batch.mutable_entries(0)->set_rule_pool("state");
+  batch.mutable_entries(0)->set_rule_tag(1);
+  batch.mutable_entries(1)->set_rule_pool("state");
+  batch.mutable_entries(1)->set_rule_tag(7);
+  ::umbp::BatchAllocateSlotsResponse batch_resp;
+  grpc::ClientContext batch_ctx;
+  ASSERT_TRUE(stub_->BatchAllocateSlots(&batch_ctx, batch, &batch_resp).ok());
+  ASSERT_EQ(batch_resp.entries_size(), 3);
+  EXPECT_EQ(batch_resp.entries(0).outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_SUCCESS_ALLOCATED);
+  EXPECT_EQ(batch_resp.entries(1).outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_FAILED);
+  EXPECT_EQ(batch_resp.entries(2).outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_SUCCESS_ALLOCATED);
+  ASSERT_TRUE(Commit(batch_resp.entries(0).slot_id(), "kept"));
+  ASSERT_TRUE(Commit(batch_resp.entries(2).slot_id(), "plain"));
+
+  EXPECT_FALSE(Backend(kFirstByTier)->Contains("declined"));
+  EXPECT_FALSE(Backend(kFirstByTier)->Contains("also-declined"));
+  const std::string state = pool_->Rules().StateJson();
+  EXPECT_NE(state.find("\"declined\":2"), std::string::npos) << state;
+  // "kept" is the one stored object with a class; "plain" has none.
+  EXPECT_EQ(pool_->Rules().Retag("state", {"kept", "plain"}, {2}), 1u) << state;
+}
+
 TEST_F(PeerServiceDispatchTest, AllocateForATierWithNoBackendFailsCleanly) {
   // SSD is a valid wire tier with no backend registered here — a normal
   // deployment shape, so it must be a FAILED outcome and not fall through to
@@ -247,12 +280,8 @@ TEST_F(PeerServiceDispatchTest, CommitOfAnUnknownSlotFails) {
   EXPECT_FALSE(Commit(0, "nope"));
 }
 
-// ---- Two live media share one buffer_index space ----------------------------
-//
-// buffer_index is BACKEND-local: every backend numbers its buffers from 0, and
-// every real backend publishes exactly one buffer, so on a peer with two live
-// media both claim index 0.  These tests pin the two wire surfaces where that
-// used to lose data.  Both fail without BufferMemoryDesc.backend_id.
+// Indices start at zero on each backend, so descriptors must distinguish buffers by both backend
+// ID and buffer index.
 
 TEST_F(PeerServiceDispatchTest, GetPeerInfoPublishesEveryBackendsBuffers) {
   // Distinct first descriptor byte per backend so we can tell whose is whose.
@@ -266,11 +295,8 @@ TEST_F(PeerServiceDispatchTest, GetPeerInfoPublishesEveryBackendsBuffers) {
   grpc::ClientContext ctx;
   ASSERT_TRUE(stub_->GetPeerInfo(&ctx, req, &resp).ok());
 
-  // Both media must be advertised.  The bootstrap wire used to carry one, and
-  // dropping the other was not merely incomplete: the reader caches by index
-  // and then asks the peer to omit descriptors it believes it holds, so the
-  // unadvertised medium's pages were read against the advertised medium's
-  // memory — a hit, with the wrong bytes.
+  // Readers can omit cached descriptors, so confusing the two buffers can silently return the
+  // wrong bytes.
   ASSERT_EQ(resp.buffer_descs_size(), 2);
 
   std::map<uint8_t, uint32_t> backend_id_by_tag;
@@ -316,6 +342,52 @@ TEST_F(PeerServiceDispatchTest, BatchResolveAnswersKeysHeldByDifferentMedia) {
   EXPECT_NE(resp.backend_id(0), resp.backend_id(1));
   EXPECT_EQ(resp.tier(0), Proto(kFirstByTier));
   EXPECT_EQ(resp.tier(1), Proto(kSecondByTier));
+}
+
+// A remote reader resolves keys and reads its ranges itself.  It says what the ranges of
+// each key add up to, and the key's class counts that; a reader that says nothing, or 0
+// for a key, is counted the object.
+TEST_F(PeerServiceDispatchTest, BatchResolveCountsTheRangesARemoteReaderNamesForTheKeysClass) {
+  Mock(kFirstByTier)->PublishBuffers(1, 0xA1);
+  for (const char* key : {"ranged", "whole"}) {
+    ::umbp::AllocateSlotRequest put;
+    put.set_key(key);
+    put.set_size(16);
+    put.set_tier(Proto(kFirstByTier));
+    put.set_rule_pool("state");
+    put.set_rule_tag(1);
+    ::umbp::AllocateSlotResponse slot;
+    grpc::ClientContext ctx;
+    ASSERT_TRUE(stub_->AllocateSlot(&ctx, put, &slot).ok());
+    ASSERT_EQ(slot.outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_SUCCESS_ALLOCATED);
+    ASSERT_TRUE(Commit(slot.slot_id(), key));
+  }
+  const auto read_bytes = [&] {
+    const std::string state = pool_->Rules().StateJson();
+    const std::string field = "\"read_bytes\":";
+    const size_t at = state.find(field);
+    return at == std::string::npos ? -1.0 : std::stod(state.substr(at + field.size()));
+  };
+  const auto resolve = [&](const ::umbp::BatchResolveKeysRequest& req) {
+    ::umbp::BatchResolveKeysResponse resp;
+    grpc::ClientContext ctx;
+    ASSERT_TRUE(stub_->BatchResolveKeys(&ctx, req, &resp).ok());
+    ASSERT_EQ(resp.found_size(), req.keys_size());
+    for (int i = 0; i < resp.found_size(); ++i) ASSERT_TRUE(resp.found(i)) << req.keys(i);
+  };
+
+  ::umbp::BatchResolveKeysRequest ranges;  // 6 of the 16 bytes of one key, all of the other
+  ranges.add_keys("ranged");
+  ranges.add_keys("whole");
+  ranges.add_ranged_bytes(6);
+  ranges.add_ranged_bytes(0);
+  ASSERT_NO_FATAL_FAILURE(resolve(ranges));
+  EXPECT_EQ(read_bytes(), 6 + 16);
+
+  ::umbp::BatchResolveKeysRequest silent;  // a reader that says nothing of its ranges
+  silent.add_keys("ranged");
+  ASSERT_NO_FATAL_FAILURE(resolve(silent));
+  EXPECT_EQ(read_bytes(), 6 + 16 + 16);
 }
 
 TEST_F(PeerServiceDispatchTest, AllocateNamesTheBackendItsPagesBelongTo) {
@@ -628,20 +700,7 @@ TEST(PeerServiceNoRegistry, AnswersWithoutCrashing) {
   server.Stop();
 }
 
-// ---- One peer service owns a port -------------------------------------------
-//
-// gRPC enables SO_REUSEPORT by default for TCP servers on Linux, so before
-// PeerServiceServer::Start passed GRPC_ARG_ALLOW_REUSEPORT=0 a SECOND server
-// bound the same port successfully and the kernel split incoming connections
-// between the two.  A client dialing that address was then answered, some
-// fraction of the time, by a peer service with entirely different backends
-// registered — a wrong answer, not a connection error.
-//
-// That is a production hazard (two UMBP processes sharing a peer port silently
-// mis-serve each other's traffic) and it was also the cause of the umbp suite's
-// random cross-test flakiness: PeerServiceDispatchTest::SetUp picks a random
-// port in [20000,60000) and relies on Start() failing to detect a collision, so
-// with reuseport on it never retried and instead talked to the wrong server.
+// Disable SO_REUSEPORT so two peer services cannot silently split requests on a single address.
 TEST(PeerServicePortExclusivity, SecondServerCannotBindTheSamePort) {
   BackendRegistry registry_a;
   BackendRegistry registry_b;
@@ -665,6 +724,203 @@ TEST(PeerServicePortExclusivity, SecondServerCannotBindTheSamePort) {
 
   second.Stop();
   first.Stop();
+}
+
+// ---- ValidateReads (check-after-read, #749) ---------------------------------
+
+// A MockBackend that stamps copies the way the real media do: a fresh
+// generation at every commit, gone once the copy is evicted.
+class StampingMockBackend final : public MockBackend {
+ public:
+  using MockBackend::MockBackend;
+
+  std::vector<CommitResult> BatchCommit(const std::vector<CommitRequest>& entries) override {
+    auto out = MockBackend::BatchCommit(entries);
+    std::lock_guard<std::mutex> lock(gen_mutex_);
+    for (size_t i = 0; i < entries.size() && i < out.size(); ++i) {
+      if (out[i].success) generations_[entries[i].key] = NextCopyGeneration();
+    }
+    return out;
+  }
+
+  std::vector<ResolvedEntry> BatchResolve(
+      const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
+      ResolveReader reader = ResolveReader::kRemote,
+      const std::vector<ObjectExtent>* extents = nullptr) override {
+    auto out = MockBackend::BatchResolve(keys, include_descs, allow_file_refs, reader, extents);
+    std::lock_guard<std::mutex> lock(gen_mutex_);
+    for (size_t i = 0; i < keys.size() && i < out.size(); ++i) {
+      if (busy_.count(keys[i]) != 0) {  // held here, no staging to read it through
+        out[i] = ResolvedEntry{};
+        out[i].outcome = ResolveOutcome::kBusy;
+        continue;
+      }
+      auto it = generations_.find(keys[i]);
+      if (out[i].found && it != generations_.end()) out[i].generation = it->second;
+    }
+    return out;
+  }
+
+  std::vector<bool> BatchFinishReads(const std::vector<std::string>& keys,
+                                     const std::vector<uint64_t>& generations) override {
+    {
+      std::lock_guard<std::mutex> lock(gen_mutex_);
+      finished_.insert(finished_.end(), keys.begin(), keys.end());
+    }
+    return BatchStillHolds(keys, generations);
+  }
+
+  void AnswerBusyFor(const std::string& key) {
+    std::lock_guard<std::mutex> lock(gen_mutex_);
+    busy_.insert(key);
+  }
+  std::vector<std::string> Finished() const {
+    std::lock_guard<std::mutex> lock(gen_mutex_);
+    return finished_;
+  }
+
+  std::vector<EvictResult> Evict(const std::vector<std::string>& keys) override {
+    auto out = MockBackend::Evict(keys);
+    std::lock_guard<std::mutex> lock(gen_mutex_);
+    for (const auto& r : out) {
+      if (r.bytes_freed > 0) generations_.erase(r.key);
+    }
+    return out;
+  }
+
+  std::vector<bool> BatchStillHolds(const std::vector<std::string>& keys,
+                                    const std::vector<uint64_t>& generations) const override {
+    std::vector<bool> out(keys.size(), false);
+    std::lock_guard<std::mutex> lock(gen_mutex_);
+    for (size_t i = 0; i < keys.size() && i < generations.size(); ++i) {
+      auto it = generations_.find(keys[i]);
+      out[i] = generations[i] == 0 || (it != generations_.end() && it->second == generations[i]);
+    }
+    return out;
+  }
+
+ private:
+  mutable std::mutex gen_mutex_;
+  std::map<std::string, uint64_t> generations_;
+  std::set<std::string> busy_;
+  std::vector<std::string> finished_;
+};
+
+class PeerServiceValidateReadsTest : public PeerServiceDispatchTest {
+ protected:
+  std::unique_ptr<MockBackend> MakeMedium(TierType tier) override {
+    return std::make_unique<StampingMockBackend>(tier);
+  }
+
+  StampingMockBackend* Stamping(TierType tier) {
+    return static_cast<StampingMockBackend*>(Mock(tier));
+  }
+
+  std::vector<bool> Validate(const ::umbp::BatchResolveKeysResponse& resolved,
+                             const std::vector<std::string>& keys, bool release = false) {
+    ::umbp::ValidateReadsRequest req;
+    req.set_release(release);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      req.add_keys(keys[i]);
+      req.add_backend_id(resolved.backend_id(static_cast<int>(i)));
+      req.add_generation(resolved.generation(static_cast<int>(i)));
+    }
+    ::umbp::ValidateReadsResponse resp;
+    grpc::ClientContext ctx;
+    EXPECT_TRUE(stub_->ValidateReads(&ctx, req, &resp).ok());
+    return std::vector<bool>(resp.still_valid().begin(), resp.still_valid().end());
+  }
+};
+
+// The whole #749 window over the wire: a reader resolves, the copy is freed and
+// the key refilled while it reads, and the check afterwards says so — for the
+// copy that changed only, on whichever medium served it.
+TEST_F(PeerServiceValidateReadsTest, AReadIsVouchedForUntilItsCopyIsReplaced) {
+  Mock(kFirstByTier)->PublishBuffers(1, 0xA1);
+  Mock(kSecondByTier)->PublishBuffers(1, 0xB2);
+  SeedKey(kFirstByTier, "a", 8);
+  SeedKey(kSecondByTier, "b", 8);
+
+  ::umbp::BatchResolveKeysRequest req;
+  req.add_keys("a");
+  req.add_keys("b");
+  ::umbp::BatchResolveKeysResponse resolved;
+  grpc::ClientContext ctx;
+  ASSERT_TRUE(stub_->BatchResolveKeys(&ctx, req, &resolved).ok());
+  ASSERT_EQ(resolved.generation_size(), 2);
+  EXPECT_NE(resolved.generation(0), 0u);
+  EXPECT_NE(resolved.generation(1), 0u);
+
+  EXPECT_EQ(Validate(resolved, {"a", "b"}), (std::vector<bool>{true, true}));
+
+  ASSERT_EQ(Backend(kFirstByTier)->Evict({"a"})[0].bytes_freed, 8u);
+  SeedKey(kFirstByTier, "a", 8);  // same key, new copy: a key check alone says "fine"
+  EXPECT_EQ(Validate(resolved, {"a", "b"}), (std::vector<bool>{false, true}));
+}
+
+// The reader's report is also when it is done.  Only a request that says so
+// reaches the media as a finished read; an older reader's check stays a check.
+TEST_F(PeerServiceValidateReadsTest, ReleaseTellsEachMediumItsReaderIsDone) {
+  Mock(kFirstByTier)->PublishBuffers(1, 0xA1);
+  Mock(kSecondByTier)->PublishBuffers(1, 0xB2);
+  SeedKey(kFirstByTier, "a", 8);
+  SeedKey(kSecondByTier, "b", 8);
+
+  ::umbp::BatchResolveKeysRequest req;
+  req.add_keys("a");
+  req.add_keys("b");
+  ::umbp::BatchResolveKeysResponse resolved;
+  grpc::ClientContext ctx;
+  ASSERT_TRUE(stub_->BatchResolveKeys(&ctx, req, &resolved).ok());
+
+  EXPECT_EQ(Validate(resolved, {"a", "b"}), (std::vector<bool>{true, true}));
+  EXPECT_TRUE(Stamping(kFirstByTier)->Finished().empty());
+  EXPECT_TRUE(Stamping(kSecondByTier)->Finished().empty());
+
+  EXPECT_EQ(Validate(resolved, {"a", "b"}, /*release=*/true), (std::vector<bool>{true, true}));
+  EXPECT_EQ(Stamping(kFirstByTier)->Finished(), std::vector<std::string>{"a"});
+  EXPECT_EQ(Stamping(kSecondByTier)->Finished(), std::vector<std::string>{"b"});
+}
+
+// A reader discards an answer with any BUSY key and resolves again, so it never
+// reports on what that answer leased.  The peer counts it out itself; a clean
+// answer is left for the reader to finish.
+TEST_F(PeerServiceValidateReadsTest, ABusyAnswerIsFinishedByThePeer) {
+  Mock(kFirstByTier)->PublishBuffers(1, 0xA1);
+  Mock(kSecondByTier)->PublishBuffers(1, 0xB2);
+  SeedKey(kFirstByTier, "a", 8);
+  SeedKey(kSecondByTier, "b", 8);
+
+  ::umbp::BatchResolveKeysRequest req;
+  req.add_keys("a");
+  req.add_keys("b");
+  {
+    ::umbp::BatchResolveKeysResponse resolved;
+    grpc::ClientContext ctx;
+    ASSERT_TRUE(stub_->BatchResolveKeys(&ctx, req, &resolved).ok());
+    EXPECT_TRUE(Stamping(kFirstByTier)->Finished().empty());
+  }
+
+  Stamping(kSecondByTier)->AnswerBusyFor("b");
+  ::umbp::BatchResolveKeysResponse resolved;
+  grpc::ClientContext ctx;
+  ASSERT_TRUE(stub_->BatchResolveKeys(&ctx, req, &resolved).ok());
+  ASSERT_EQ(resolved.resolve_status_size(), 2);
+  EXPECT_EQ(Stamping(kFirstByTier)->Finished(), std::vector<std::string>{"a"});
+  EXPECT_TRUE(Stamping(kSecondByTier)->Finished().empty()) << "b was never handed out";
+}
+
+TEST_F(PeerServiceValidateReadsTest, RejectsArraysOfDifferentLengths) {
+  ::umbp::ValidateReadsRequest req;
+  req.add_keys("a");
+  req.add_keys("b");
+  req.add_backend_id(0);
+  req.add_generation(1);
+  req.add_generation(2);
+  ::umbp::ValidateReadsResponse resp;
+  grpc::ClientContext ctx;
+  EXPECT_EQ(stub_->ValidateReads(&ctx, req, &resp).error_code(),
+            grpc::StatusCode::INVALID_ARGUMENT);
 }
 
 }  // namespace

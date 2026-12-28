@@ -31,6 +31,16 @@
 #include "mori/core/transport/rdma/providers/ionic/ionic_fw.h"
 #include "mori/core/utils/utils.hpp"
 
+// CCQE on/off: -DIONIC_CCQE, or for the cco device bitcode a constant set at kernel link.
+#if defined(MORI_IONIC_CCQE_AT_LINK)
+extern "C" __device__ const int __mori_ionic_ccqe;
+#define MORI_IONIC_CQ_COLLAPSED (__mori_ionic_ccqe != 0)
+#elif defined(IONIC_CCQE)
+#define MORI_IONIC_CQ_COLLAPSED true
+#else
+#define MORI_IONIC_CQ_COLLAPSED false
+#endif
+
 namespace mori {
 namespace core {
 
@@ -500,28 +510,22 @@ inline __device__ void UpdateDbrAndRingDbRecv<ProviderType::PSD>(void* dbrRecAdd
 /* ---------------------------------------------------------------------------------------------- */
 /*                                        Completion Queue                                        */
 /* ---------------------------------------------------------------------------------------------- */
-#ifdef IONIC_CCQE
 template <>
 inline __device__ int PollCq<ProviderType::PSD>(void* cqAddr, uint32_t cqeNum, uint32_t* consIdx,
                                                 uint32_t* wqeCounter) {
   const uint32_t curConsIdx = *consIdx;
 
-  volatile struct ionic_v1_cqe* cqe = reinterpret_cast<volatile ionic_v1_cqe*>(cqAddr);
-  const uint32_t msn = BE32TOH(*(volatile uint32_t*)(&cqe->send.msg_msn));
-  if ((msn - (curConsIdx + 1)) & 0x800000) {
-    return -1;  // firmware hasn't produced enough completions yet
+  if (MORI_IONIC_CQ_COLLAPSED) {
+    volatile struct ionic_v1_cqe* cqe = reinterpret_cast<volatile ionic_v1_cqe*>(cqAddr);
+    const uint32_t msn = BE32TOH(*(volatile uint32_t*)(&cqe->send.msg_msn));
+    if ((msn - (curConsIdx + 1)) & 0x800000) {
+      return -1;  // firmware hasn't produced enough completions yet
+    }
+
+    *wqeCounter = msn;
+    return 0;
   }
 
-  *wqeCounter = msn;
-  return 0;
-}
-
-#else
-
-template <>
-inline __device__ int PollCq<ProviderType::PSD>(void* cqAddr, uint32_t cqeNum, uint32_t* consIdx,
-                                                uint32_t* wqeCounter) {
-  const uint32_t curConsIdx = *consIdx;
   const uint32_t cqeIdx = curConsIdx & (cqeNum - 1);
 
   // Get CQE pointer
@@ -553,7 +557,6 @@ inline __device__ int PollCq<ProviderType::PSD>(void* cqAddr, uint32_t cqeNum, u
   *wqeCounter = BE32TOH(cqe->send.msg_msn);
   return 0;
 }
-#endif  // end of PollCq<ProviderType::PSD>
 
 template <>
 inline __device__ void UpdateCqDbrRecord<ProviderType::PSD>(CompletionQueueHandle& cq,

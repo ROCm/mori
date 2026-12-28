@@ -56,7 +56,7 @@ mori 特有的简化：走 `.hsaco` + `hipModuleGetFunction` 而非链接，所�
 | | 文件 | 内容 | 谁编译 |
 |---|---|---|---|
 | ① Cfg | `include/mori/ops/dispatch_combine_v2/ep_cfg.hpp`（intranode）<br>`include/mori/ops/dispatch_combine_v2/ep_internode_args.hpp` + `ep_internode_cfg.hpp`（internode） | Cfg + Args + `VisitFields` + 共享几何 constexpr | **两侧**（HIP-free） |
-| ② body | `src/ops/dispatch_combine_v2/ep_intranode_kernel.hpp`（portable）<br>`src/ops/dispatch_combine_v2/ep_intranode_1250x.hpp`（gfx125x TDM）<br>`src/ops/dispatch_combine_v2/ep_internode_kernel.hpp`（internode，八个 pass 各一个 body） | `template <EpCfg kCfg, typename T> __device__ void Body(EpArgs)` | 只有生成的 TU |
+| ② body | `src/ops/dispatch_combine_v2/ep_intranode_kernel.hpp`（portable）<br>`src/ops/dispatch_combine_v2/ep_intranode_1250x.hpp`（gfx125x TDM）<br>`src/ops/dispatch_combine_v2/ep_internode_kernel.hpp`（internode，七个 pass 各一个 body） | `template <EpCfg kCfg, typename T> __device__ void Body(EpArgs)` | 只有生成的 TU |
 | ③ Spec | `ep_spec.hpp` / `ep_spec.cpp`（intranode）<br>`ep_internode_spec.hpp` / `ep_internode_spec.cpp`（internode） | Request + `EntryName` + `RenderSource` + `Geometry` + 注册宏 | host |
 
 新增一个 kernel 就是写这三样。**Python 侧零行**——Plan 类由 C++ 发布的 schema 生成。
@@ -137,7 +137,7 @@ mori_ep_dispatch_bf16_ws8_h2048_k8_64x16(EpArgs args) { EpDispatchBody<kCfg, Tok
 - **文本即 key** → 配置不可能不进 key。
 - **`__launch_bounds__` 是表达式不是数字** → 由 host/device 共用的同一个 constexpr 算出。
 - **arch 路由在 host 侧**：include 哪个 body、调哪个函数，由 `RenderSource` 按
-  `GetToolchain().arch` 决定——gfx125x 渲染 `ep_intranode_1250x.hpp` 的 TDM 版本，其余渲染 portable
+  `ActiveArch()` 决定——gfx125x 渲染 `ep_intranode_1250x.hpp` 的 TDM 版本，其余渲染 portable
   版。不是 device `#if`：渲染时看到的 arch 就是 `--offload-arch` 的 arch，两侧不可能不一致；而这个
   选择写在源码文本里，所以自动进 key，两种 body 各有自己的缓存条目。
   host 按前缀判断（`gfx125` 选 TDM body，`gfx12` 定 wave32），所以 `gfx1250-strict` 走的是与
@@ -173,7 +173,7 @@ hash = sha256(name $$ hipcc签名 $$ nic $$ flags $$ include哈希 $$ 源码文�
 ——赢家的内容一定字节相同，因为目录名就是内容哈希。
 
 `<arch>_<nic>` 只为人读，正确性不依赖它，两者都已在摘要里。**NIC 必须进 key**：intranode LSA 不链
-NIC 相关的东西，但设备侧 GDA 会——`libmori_cco_device.bc` 本身就按 arch+NIC 现编。NIC 是进程级事实，
+NIC 相关的东西，但设备侧 GDA 会——`ccoGda<P>` 的 provider 由 NIC 宏选定。NIC 是进程级事实，
 读 `MORI_DEVICE_NIC`（与 CMake、`python/mori/jit/config.py` 同一个权威），不在 JIT 层另做探测。
 
 > **纪律：凡是以二进制形式进入编译的东西，哈希它的字节，不是它的路径。**
@@ -220,8 +220,8 @@ EpCfg MakeEpCfg(const std::string& arch, const EpRequest& req, EpKernelKind kind
 ```
 
 `MakeEpCfg` 也是拒绝非法组合的地方：`EpCfgIsValid` 不过就抛（token 字节数必须 16B 对齐、
-topk 和 worldSize 必须装进一个 wavefront、recv 容量必须覆盖最坏情况），combine 那条腿上的字节类型
-单独拒绝（§3.7）。一个编不出来或跑错的 Cfg 是构造期错误，不是运行期的错误数字。
+topk 和 worldSize 必须装进一个 wavefront），低于最坏情况的 recv 容量只在 gfx125x 上拒绝（那里的 body
+不丢 token），combine 那条腿上的字节类型单独拒绝（§3.7）。一个编不出来或跑错的 Cfg 是构造期错误，不是运行期的错误数字。
 
 ### 3.6 环境变量
 
@@ -295,9 +295,14 @@ expert → combine 整步捕成一张图，replay 反复复现同一结果。能
 ## 5. 两个后端共用一个 op
 
 `EpDispatchCombineOp(cfg, comm)` 按 `cfg.kernel_backend`（或 `MORI_V2_KERNEL_BACKEND`，默认
-`flydsl`）选出子类；也可直接实例化 `EpDispatchCombineOpHip`，`isinstance` 对两者都成立。
+gfx125x 为 `hip`、其余为 `flydsl`）选出子类；也可直接实例化 `EpDispatchCombineOpHip`，`isinstance`
+对两者都成立。
 
-**父类拥有 op 本身**——`dispatch()`/`combine()`/`_pick`/视图/生命周期各只有一份。子类填三样：
+**父类拥有 op 本身**——`dispatch()`/`combine()`/生命周期各只有一份；`recv_tokens()`、
+`combine_in_view()` 等视图由各后端自己实现。
+默认 `_pick()` 服务 FlyDSL；HIP 覆盖它以选择统一的 `KernelConfig`。HIP 子类提供下面三个 hook（另覆盖
+`_region`，把共享代码用的 region 名映射到 intranode/internode 各自的布局）；FlyDSL 在自己的
+`__init__` 里直接建 arena 和 KernelSet，只定义 `_unsupported`：
 
 ```python
 _regions(cfg)               # 这个后端要哪些 arena region
@@ -309,13 +314,15 @@ _unsupported(cfg)           # 它做不到什么
 kernel 内还是 host 侧）、`self_resets_counters`、`capabilities` / `unsupported`。形状抄自 aiter 的
 `MOEMetadata`——但不抄它事后拆 `functools.partial` 反查身份那一手，那是把身份丢掉又猜回来。
 
-唯一没法变成数据的是**调用约定**，所以它被吸收进 `_build_kernels`：返回的 callable 已经是父类的
-具名签名，FlyDSL 的位置参数和 ctypes plan 的关键字参数各自在 `_wrap_*` 里适配。
+唯一没法变成数据的是**调用约定**，所以它被吸收进各后端建 `KernelSet` 的那一步（HIP 的
+`_build_kernels`、FlyDSL 的 `__init__`）：返回的 callable 已经是父类的具名签名，FlyDSL 的位置参数和
+ctypes plan 的关键字参数各自在 `_wrap_*` 里适配。
 
 **特性面是真包含不是交集**：HIP 后端做 gather combine，dispatch 收 bf16/fp32/fp8/fp4、combine 出
-bf16/fp32（§3.7），其余一概不接：scatter、量化（`quant_type`，与直接传已量化载荷是两回事）、
-StdMoE、per-token scales、routing replay、`local_expert_count`。能力门在**构造期**跑、且在分配 arena
-之前——问它要 scatter 会当场报错并列出缺什么，而不是发射时给出错误数字，也不会先占住一个对称 window
+bf16/fp32（§3.7）；带 `quant_type` 时做量化 scatter combine（gfx942/gfx950 是逐源 token 落地一行、
+本地反量化累加，gfx125x 是 push）。gfx942/gfx950 上另有非量化 scatter、`max_total_recv_tokens` 截断、routing
+replay、`local_expert_count` 和 bf16 StdMoE。能力门在**构造期**跑、且在分配 arena
+之前——问它要不支持的功能（如 gfx125x 上的非量化 scatter）会当场报错并列出缺什么，而不是发射时给出错误数字，也不会先占住一个对称 window
 再失败。
 
 `_regions` 归子类还消掉一个陷阱：FlyDSL 的 `off_out_tok` 对 dispatch 指 `disp_out`、对 combine 指
@@ -340,19 +347,62 @@ dispatch 的 dtype**——它只归约 bf16/fp32 的暂存区，不管前面搬�
 `(max_tok_inclusive|None, block, warp)` 的桶。实测结论直接编码在键里：**topk 会移动桶边界**
 （它决定 `_tpi = warpSize/topk`，也就是一个几何在多少 token 内能一轮盖完），**专家数不会**
 （64 vs 96 在所有几何/dtype/topk 上都在 2% 以内），所以后者用 `None` 通配——那个通配是个结论，
-不是省事。没扫过的形状拿不到 schedule，退回单档默认值。
+不是省事。这个结论只在单机上测过，所以通配只属于这张单机 Python 表；下面的 CSV 表按总专家数精确匹配。
+没扫过的形状拿不到 schedule，退回单档默认值。
 
 取值规则：**性能接近时取更小的几何**，因为少占 CU 在与专家 GEMM 重叠时是真收益。这类 3% 以内的取舍是
 **策略不是测量**（单次 bench 偶尔会偏 20%）；真正由数据定的是桶的**边界**，它们来自 10~40% 的差异。
 
-internode 再是第三张表 `internode_tuning_configs.py`，键是 `(device_key, world_size, hidden_dim, topk)`
-再按 dispatch 的 dtype 分档，值是一串 `(max_tok_inclusive|None, disp_block, disp_rdma, disp_warp,
-comb_block, comb_rdma, comb_warp)`。它和上面两张的差别在 `rdma_block_num`：这一维把 grid 切成 RDMA 一半和
-node 内一半，kernel 对它有分支，所以**一套 pass 序列是按几何整套编出来的**，而不是编一份、launch 时挑；
-`HipBackend._internode_geometry_buckets` 在构建期把整张表走一遍，运行时的解析因此永远不会触发编译。也因为
-dispatch 和 combine 在同一个 token 数、同一块 arena 上调到不同的 rdma/warp，一个 bucket 一套几何表达不了，
-表里每档都是**成对**的行——不要单独重调其中一相。唯一硬不变量还是 `block_num <= CU 数`，`lookup()` 会 clamp。
-目前只有 MI308X EP16 / hidden 6144 / topk 8 一行是实测过的。
+HIP V2 的单机和跨机都以 `hip_tuning_configs.resolve_schedule(cfg)` 为 backend 入口，返回统一的
+`ScheduleEntry(max_tokens, dispatch, combine)`，每相是带 family、B/W/R、active QP 数和 load-first 的
+`KernelConfig`。
+单机的查表在构造 `EpDispatchCombineConfig` 时完成，`resolve_schedule()` 只把得到的 `cfg.schedule`
+转成 `ScheduleEntry`。只有 `cfg.kernel_backend`、`MORI_V2_KERNEL_BACKEND` 或架构默认值解析为 `hip`
+时才查 HIP 的表：先查 `IntraNodeV2` 表（量化时不用它的 combine 行，gfx125x 上量化时 dispatch 行也不用），
+某相没有规则时回退到 Python 表，再没有就用单档默认值；只给 dtype 字符串的调用方（如 aiter）也按它对应的 dtype 查表。否则 cfg 按 FlyDSL 的表
+解析：在 gfx942/gfx950 上既不设 `kernel_backend` 也不设 `MORI_V2_KERNEL_BACKEND` 就直接实例化
+`EpDispatchCombineOpHip`，HIP 沿用的是 FlyDSL 的几何。单机时只要显式给出 `cfg.schedule` 或任一
+block/warp 字段，整个 op 就不查表，未给的字段取单档默认值（dispatch 64×16、combine 80×4）；跨机忽略
+`cfg.schedule`，只读 CSV 表，不回退到 Python 表。
+`op.kernel_config(num_tokens, max_tokens)` 负责一次选桶，HIP 的 `_pick()` 与报告接口使用同一结果
+（gfx125x 上按 `low_latency` 规则走 LL128 的调用除外，`_pick()` 直接返回 LL128 plan，规则见
+dispatch_combine_v2/README.md 的 Low latency 一节）；
+绑定的单 kernel 或 pass group 直接执行，不再另选一遍 family/geometry。
+
+跨机的数据解析中，`internode_schedule(cfg)` 合并查表结果、手动覆盖和 token 边界，
+`internode_buckets()` 读取单个 family 的规则，
+`lookup_internode()` 解析单个 token 数，`save_internode_result()` 保存调优结果，
+`internode_kernel_family()` 按 dispatch 传入的 `max_num_inp_token_across_ranks` 解析本次调用的
+kernel family，`resolve_ll_schedule()` 给 `auto` 另建一份到切换点为止的 `v2_ll` 调度。
+表的格式由 `hip_tuning_configs.py` 自己负责：`v2_table_filename()` 决定文件名，
+`read_v2_table()` 读取并校验，`write_v2_table()` 按选择键排序写回；`MORI_EP_V2_TUNING_DIR` 可指定表目录。没有匹配规则的相使用配置默认几何。
+
+每个 GPU 型号、kernel（`InterNodeV2`/`InterNodeV2LL`/`IntraNodeV2`）和 EP 一个 CSV，两相都在其中，
+命名为 `{arch}_{model}_{kernel}_ep{n}.csv`，例如 `gfx950_mi355x_InterNodeV2_ep16.csv`。每行一条规则，
+前六列 `num_experts,topk,phase,dtype,hidden_dim,num_tokens` 是选择键，
+各列含义见 tuning_configs/README.md。各相按**自身 dtype**查找：
+fp8 dispatch + bf16 combine 使用 fp8 dispatch 行和 bf16 combine 行。`num_tokens` 是包含上界的
+ceiling，最大一档也服务更大的 token 数。总专家数（`ep_size * experts_per_rank`）、`topk`、dtype 和
+hidden 都必须精确匹配（FP4 dispatch 行的 `hidden_dim` 存打包后的宽度，逻辑 hidden 7168 记为 3584）：
+例如 EP16 的 256/8 只用 `num_experts=256, topk=8` 的行。CSV 的每一行都是在该型号上按具体形状
+单独实测的，所以不沿用上面 Python 表的专家数通配。只读当前型号自己的
+CSV（MI350X 与 MI355X 同一颗 die、CU 数相同，读 MI355X 的），不跨型号或专家组合回退；未调优的相
+在跨机时使用配置默认几何，在单机时回退到 Python 表。表在加载时整体校验，格式错误直接报错而不是跳过。
+保存结果时按选择键替换或追加一行。V1 的历史通配兼容行为不变。
+两相可分别调优，默认按完整 dispatch+combine 周期评估收益，另一相保持选定几何。
+
+internode 几何增加了 `rdma_block_num`，把 grid 分成 RDMA 和 node 内两部分。
+`internode_schedule()` 在构建期合并两相的桶边界（`auto` 时再加上切换点），每桶保留独立的
+dispatch/combine 几何。`resolve_schedule()` 给每桶标上同一个 family，`auto` 时是 `v2`，
+`resolve_ll_schedule()` 另给 `v2_ll`；backend 为两份调度里可选的配置建立 callable，
+按 `(pass, geometry, active QP 数, load-first)` 复用 plan，按阶段和 family 的 pass 顺序建立 launch group。
+shape/dtype、每档的 active QP 数、op 的 drain QP 数和普通 combine 的 load-first 决定编译特化；B/R/W
+只影响 plan 的启动配置，相同源码可以共享编译缓存。
+运行时选中的配置直接索引到已绑定的 group callable，不会触发编译。
+表中参数限制 `block_num <= CU 数`；手动参数保留指定的 grid，所有路径都限制 `rdma_block_num < block_num`。具体调优用法见
+[包 README](https://github.com/ROCm/mori/blob/main/python/mori/ops/dispatch_combine_v2/README.md#internode-geometry-tuned-by-default)，
+各型号的覆盖范围和测量条件见
+[tuning_configs/README.md](https://github.com/ROCm/mori/blob/main/python/mori/ops/dispatch_combine_v2/tuning_configs/README.md)。
 
 ## 6. Python 绑定
 
@@ -366,7 +416,7 @@ mori_jit_precompile / mori_jit_registered_plans / mori_jit_last_error
 
 `_launch_multi` 是批量发射：N 个共享同一 args 布局的 plan，填一次参数结构、穿一次 ABI，
 然后按序发射（C++ 侧就是对同一个 `argBuf` 循环 `vt->launch`，不认识任何具体 kernel）。
-EP 的 internode 序列一次 dispatch 是 2 个 pass、一次 combine 是 4 个，本来要穿 6 次。
+EP 的 internode 序列一次 dispatch 是 2 个 pass、一次 combine 是 3 个(zero-copy 且不折叠 weights 时跳过 CombineSync,只剩 2 个),本来要穿 5 次。
 
 Python 侧对应 `plan_api.LaunchGroup`：**plan 集合固定时把校验和 handle 数组挪到构建期**，
 发射路径只剩填参数和那一次 ABI 调用。「共享同一 args 布局」按完整的
@@ -388,7 +438,7 @@ Python 侧对应 `plan_api.LaunchGroup`：**plan 集合固定时把校验和 han
 EP 专用的只有薄 shim `ops/dispatch_combine_v2/ep_plans.py`——它 `load_library("libmori_ops_v2.so")`
 触发注册，再暴露 intranode 的 `EpDispatchPlan`/`EpCombinePlan`，以及 internode 的
 `EP_INTERNODE_PLANS`：按 pass 名（`copystaging` / `dispatch` / `dispatch_ll` / `combinesync` /
-`combinesyncbarrier` / `combine` / `combine_ll` / `combineall`）索引的八个 plan，因为它的一次
+`combine` / `combine_ll` / `combineall`）索引的七个 plan，因为它的一次
 dispatch/combine 就是一串 pass，每个 pass 各是一个模块。约定两条：标为 `e` 的字段接受 dtype 名或 torch
 dtype；launch 参数里 `off<Region>` 是 arena region 偏移，传 `arena=` 就绑定一次。internode 的枚举不走
 通用的 `DTYPES`，而是 `make_plan(..., enums=...)` 传进去的两张自己的表 `INTERNODE_DTYPES` /
@@ -398,9 +448,12 @@ dtype；launch 参数里 `off<Region>` 是 arena region 偏移，传 `arena=` �
 **为什么是 ctypes**：边界只传指针和标量，没有类型转换可做。pybind11 的代价是编译期（aiter 实测
 libtorch+pybind11 的设备 pass 解析 ~15s）。绑定层里**没有 `import torch`**，靠鸭子类型取 `.data_ptr()`。
 
-**交叉编译是进程级模式**：工具链只解析一次 arch，`arch=` 在那之前经 `SetArchOverride()` 落到一个
-带锁的进程变量（不是 `setenv`——解析侧用 `getenv` 读，两线程并发建 plan 就是 POSIX 数据竞争）；
-`MORI_JIT_ARCH` 仍作为静态覆盖有效。与已解析的不一致会**报错**，不是静默地"按 A 渲染、按 B 编译"。
+**`arch=` 只作用于本次调用**：create / describe / precompile 的 `arch=` 经 `ScopedArch` 落到一个
+thread-local 变量，调用返回即撤销，所以不会带到之后的 plan。不是 `setenv`：解析侧用 `getenv` 读，两线程
+并发建 plan 就是 POSIX 数据竞争。渲染（`ActiveArch()`）和编译（`--offload-arch`、缓存 key）在同一次
+调用里读同一个值，不会"按 A 渲染、按 B 编译"。不传时用工具链的 arch：`MORI_JIT_ARCH`，否则 0 号设备。
+code object 只能在自己的目标上加载，所以编译前若目标与当前设备不同就直接**报错**，并指出 arch 来自
+`arch=` 还是 `MORI_JIT_ARCH`；这两者只对 describe 和 precompile 有意义。
 
 ## 7. 几个有证据的决定
 
@@ -433,7 +486,7 @@ run 新增 16 份而不是 2 份，AOT 也无从谈起。旁证：gfx942 上 8 �
 4096 上 combine 快 12%，差在暂存拷贝：FlyDSL 在 kernel 前单独发一发 311MB 的 torch copy，
 HIP 在 kernel 内做、与 barrier 等待重叠——104µs 变 ~1µs。
 
-4×gfx1250（MI450）EP4，hidden=7168 topk=8，对照 v1 `tools/ep_test.sh` 的出厂默认，µs：
+4×gfx1250 EP4，hidden=7168 topk=8，对照 v1 的出厂默认，µs：
 
 | tok/rank | 64 | 512 | 2048 | 4096 | 16384 |
 |---|---|---|---|---|---|
@@ -459,29 +512,41 @@ memObj->GetAs<T*>(pe)  →  ccoGetLsaPeerPtr(win, pe, args.offRegion)
 13 个 `SymmMemObjPtr` 塌成一个 window handle + 8 个 offset。生成的 TU 不 include `mori/shmem`，
 所以没有设备全局变量、不需要 per-module init。
 
-gfx125x 的 TDM body 同样是机械移植（`intranode_1250x.hpp` → `ep_intranode_1250x.hpp`）：v1 的 cco 路径
+gfx125x 的 TDM body（`ep_intranode_1250x.hpp`）同样是从 v1 机械移植的：v1 的 cco 路径
 本来就把每块对称 buffer 从同一个 LSA window 里 bump 分配，和 SymmArena 是同一个内存模型，源码里的
 `shmem` 命名空间只是那层抽象加几个与后端无关的自旋。TDM 那套机器（`amd_gfx1250_TDM.h` builtin、
 `_cusplit_*` 设备全局暂存池）原样保留。范围收到 hip 后端能服务的部分：非量化的 TDM dispatch +
 PULL/QUAD gather combine。
 
-**HIP 后端未实现**（由能力门在构造期拒绝）：scatter combine、`quant_type` 量化、StdMoE、per-token
-scales 转发、routing replay、`local_expert_count`。这些在 FlyDSL 后端都有。注意 fp8/fp4 **dispatch**
+**HIP 后端未实现**（由能力门在构造期拒绝）：gfx125x 上的非量化 scatter combine、
+`max_total_recv_tokens` 截断和 StdMoE（gfx125x 上的 routing replay 与 `local_expert_count` 不在门里拒绝，
+op 不声明这两个能力，调用时报 `NotImplementedError`）；这些在 FlyDSL 后端都有。
+
+gfx942/gfx950 的 dispatch 在 grid barrier 前让每个 block 用一次 `s_waitcnt` 排空自己的对端写（HIP 与
+FlyDSL 相同），不做 L2 写回。cco 窗口是 cached 时（`CCO_UNCACHED_WINDOW=0`，或 ROCm 7.14 之前的 VMM
+路径忽略 uncached）按内存模型应改为每 block 一次 system release；但这些对端写不经 release 也已可见
+（`FRESH=1` 在 cached 窗口下同样通过），而 release 会让 dispatch 慢 6–40%，所以只做排空。
+`local_expert_count` 与 StdMoE 的两个 convert 是三个只读写本 rank 行的本地 kernel
+（`ep_local_kernels.hpp`，`ep_local_expert_count` / `ep_convert_dispatch` / `ep_convert_combine`
+三个 plan，自有的 `EpLocalCfg` / `EpLocalArgs`）；方法和输出 buffer 归父类，后端只在 `KernelSet`
+里交回 callable，能力由 callable 是否存在决定。注意 fp8/fp4 **dispatch**
 已经支持（§3.7）——那是搬运已量化的载荷，和让 mori 自己量化的 `quant_type` 是两回事。
 
 **cross-node 也有了**：`src/ops/dispatch_combine_v2/` 现在是三个 body 头文件——两个 intranode
-（portable / gfx125x TDM）加一个 `ep_internode_kernel.hpp`，后者在一个头里放八个 pass 的 body，
-对应 `ep_internode_spec.cpp` 注册的八个 Spec / 八个 plan（`ep_internode_` + `copystaging` /
-`dispatch` / `dispatch_ll` / `combinesync` / `combinesyncbarrier` / `combine` / `combine_ll` /
-`combineall`）。一轮 dispatch 发 copystaging + dispatch 或 dispatch_ll，一轮 combine 发
-combinesync + combinesyncbarrier + combine 或 combine_ll + combineall。
+（portable / gfx125x TDM）加一个 `ep_internode_kernel.hpp`，后者在一个头里放七个 pass 的 body，
+对应 `ep_internode_spec.cpp` 注册的七个 Spec / 七个 plan（`ep_internode_` + `copystaging` /
+`dispatch` / `dispatch_ll` / `combinesync` / `combine` / `combine_ll` / `combineall`）。一轮
+dispatch 发 copystaging + dispatch 或 dispatch_ll，一轮 combine 发 combinesync + combine 或
+combine_ll + combineall（节点内 barrier 在 combine pass 开头；输入已在 `combine_in_view()` 且不折叠
+weights 时不发 combinesync）。
 
 选择仍然没有 `kernel_type` 枚举，但有两级选择器：走不走 internode 由 `gpu_per_node < world_size`
 （`EpDispatchCombineConfig.is_internode`）决定，只有 `hip` 后端实现它，FlyDSL 后端在能力门里直接
 报错；走哪一族由 `internode_kernel = auto | v2 | v2_ll` 决定。`v2` 和 `v2_ll` 是**两族独立
 kernel**——独立的 JIT 模块、入口符号和缓存 key，不是一个 body 的两个分支——所以点名一族就只编那一族；
-`auto`（默认）两族都编，按 launch 的 token 数在 `internode_auto_ll_max_tokens`（默认 512）处切换，
-也只有它能在运行时切。
+`auto`（默认）两族都编，按 dispatch 传入的 `max_num_inp_token_across_ranks` 在
+`internode_auto_ll_max_tokens`（默认 512）处切换，没传就走 `v2`，也只有它能在运行时切。
+`low_latency=True` / `False` 等同于 `v2_ll` / `v2`。
 
 ## 10. 测试
 
@@ -495,7 +560,7 @@ kernel**——独立的 JIT 模块、入口符号和缓存 key，不是一个 bo
 | `test_graph_capture.py` | EP8 | dispatch → identity expert → combine 整步捕成一张图并 replay |
 | `test_asym_dtype.py` | EP8 | fp8/fp4 dispatch + bf16 combine |
 | `test_internode_regions.py` | 单进程，不建 op、不碰 GPU | internode arena：region 名与 `_internode_static_args` 的契约（两侧独立转写），以及 kernel 索引算术蕴含的容量上界 |
-| `test_dispatch_combine_v2_internode.py` | 2 节点 × 8 GPU（EP16），torchrun 起，`gpu_per_node < world_size` 才建得起来 | identity expert 对解析 golden 的逐 rank 正确性；`--cmd bench` 对齐 v1 harness 的计时循环，`--cmd tuning` 是 `internode_tuning_configs` 的配对式 sweep；`--kernel-type auto\|v2\|v2_ll` |
+| `test_dispatch_combine_v2_internode.py` | torchrun 起；2 节点 × 8 GPU（EP16）走 internode 路径，`bench`/`stress` 必须两节点；单节点时 `test`/`tuning` 建 intranode op（`IntraNodeV2` 表就是这样调的） | identity expert 对解析 golden 的逐 rank 正确性；`--cmd bench` 对齐 v1 harness 的计时循环，`--cmd tuning` 通过 `hip_tuning_configs` 的 internode API 做配对式 sweep；`--kernel-type auto\|v2\|v2_ll\|asyncll` |
 | `bench_ep.py` | EP4/EP8 | 性能 bench（各后端通用）；`DBN`/`DWPB`/`CBN`/`CWPB` 钉住几何即用于 `hip_tuning_configs` 调优 |
 
 `test_jit_binding.py` 在 CI 里**从 `/tmp` 跑**，不是从 checkout 跑：建一个 plan 需要

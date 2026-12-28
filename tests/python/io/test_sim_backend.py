@@ -25,8 +25,11 @@ Memory pointers are fake and never dereferenced; control flow, timing and
 notifications are real.
 """
 import os
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -300,6 +303,178 @@ def test_peer_death_fails_transfers_and_reports():
     assert st.Failed()
 
 
+def test_fence_cuts_peer_until_unfenced():
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    a_key = a.get_engine_desc().key
+    a_mem, b_mem = gpu_mem(a, 1 << 30), gpu_mem(b, 1 << 30)
+    uid, st = write(a, a_mem, b_mem, [MiB])
+    assert a.wait_all([st]) == StatusCode.SUCCESS
+    assert pop_inbound(b, a_key, uid) is not None
+
+    # b's own write toward a is still on the link when b fences a.
+    _, in_flight = write(b, b_mem, a_mem, [512 * MiB])
+    result = b.fence_remote_engine(a_key)
+    assert result.ok and result.supported and result.peer_known, result.message
+    assert result.endpoints_fenced >= 2  # a's connection into b, and b's own to a
+    assert result.transfers_failed == 1
+    assert b.wait_all([in_flight]) == StatusCode.ERR_RDMA_OP
+    assert "fenced" in in_flight.Message()
+
+    # Nothing a sends lands, and b cannot reach a either.
+    uid, st = write(a, a_mem, b_mem, [64 * MiB])
+    assert a.wait_all([st]) == StatusCode.ERR_RDMA_OP
+    assert pop_inbound(b, a_key, uid, timeout_s=0.05) is None
+    # A retry reconnects and is refused, with an error status rather than for good.
+    uid, st = write(a, a_mem, b_mem, [MiB])
+    assert a.wait_all([st]) == StatusCode.ERR_RDMA_OP
+    assert "fenced" in st.Message()
+    _, st = write(b, b_mem, a_mem, [MiB])
+    assert st.Code() == StatusCode.ERR_RDMA_OP
+    with pytest.raises(RuntimeError, match="fenced"):
+        b.create_session(b_mem, a_mem)
+
+    assert b.unfence_remote_engine(a_key)
+    assert not b.unfence_remote_engine(a_key)
+    _, st = write(b, b_mem, a_mem, [MiB])
+    assert b.wait_all([st]) == StatusCode.SUCCESS, st.Message()
+    # The fenced producer gets back in too.
+    uid, st = write(a, a_mem, b_mem, [MiB])
+    assert a.wait_all([st]) == StatusCode.SUCCESS, st.Message()
+    assert pop_inbound(b, a_key, uid) is not None
+
+
+# A transfer of this many bytes stays on the simulated 45 GB/s link for about 95 ms.
+LONG = 4 << 30
+
+
+def test_fence_fails_queued_transfers_at_once():
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    a_mem, b_mem = gpu_mem(a, 2 * LONG), gpu_mem(b, 2 * LONG)
+    _, st = write(b, b_mem, a_mem, [LONG])
+    result = b.fence_remote_engine(a.get_engine_desc().key)
+    assert result.transfers_failed == 1
+    # Failed when the fence returns, as RdmaBackend's FailAll does, not at its deadline.
+    assert st.Failed() and "fenced" in st.Message()
+
+
+def test_fence_reaches_a_peer_deregistered_with_transfers_in_flight():
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    a_mem, b_mem = gpu_mem(a, 2 * LONG), gpu_mem(b, 2 * LONG)
+    _, st = write(a, a_mem, b_mem, [LONG])
+    # The transfer keeps the old registration's connection; registering again makes a new one.
+    b_desc = b.get_engine_desc()
+    a.deregister_remote_engine(b_desc)
+    a.register_remote_engine(b_desc)
+    result = a.fence_remote_engine(b_desc.key)
+    assert result.transfers_failed == 1 and result.endpoints_fenced >= 1
+    assert st.Failed() and "fenced" in st.Message()
+
+
+def test_producer_fenced_mid_session_is_not_taken_for_dead():
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    a_key = a.get_engine_desc().key
+    a_mem, b_mem, b_new = (
+        gpu_mem(a, 64 * MiB),
+        gpu_mem(b, 64 * MiB),
+        gpu_mem(b, 64 * MiB),
+    )
+    _, st = write(a, a_mem, b_mem, [MiB])
+    assert a.wait_all([st]) == StatusCode.SUCCESS, st.Message()
+    assert b.fence_remote_engine(a_key).ok
+    # a's first contact after the fence asks about memory it has not used yet, over the
+    # connection b cut: refused, but b is not dead.
+    _, st = write(a, a_mem, b_new, [MiB])
+    assert a.wait_all([st]) == StatusCode.ERR_RDMA_OP
+    assert "fenced" in st.Message()
+    assert b.unfence_remote_engine(a_key)
+    _, st = write(a, a_mem, b_new, [MiB])
+    assert a.wait_all([st]) == StatusCode.SUCCESS, st.Message()
+
+
+def test_transfer_on_a_cut_connection_fails_after_a_reconnect():
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    a_key = a.get_engine_desc().key
+    a_mem, b_mem, b_new = (
+        gpu_mem(a, 2 * LONG),
+        gpu_mem(b, 2 * LONG),
+        gpu_mem(b, 64 * MiB),
+    )
+    _, long_st = write(a, a_mem, b_mem, [LONG])
+    # b cuts a's connection and lets it back in at once; a's next transfer, to memory it has
+    # not used yet, opens a new connection while the long one is still on the link.
+    assert b.fence_remote_engine(a_key).ok
+    assert b.unfence_remote_engine(a_key)
+    _, st = write(a, a_mem, b_new, [MiB])
+    assert a.wait_all([st]) == StatusCode.SUCCESS, st.Message()
+    # The long transfer went out on the cut connection: lost with it, not completed over the
+    # new one.
+    assert a.wait_all([long_st]) == StatusCode.ERR_RDMA_OP
+    assert "connection" in long_st.Message()
+
+
+def test_fence_of_a_key_never_seen_is_not_ok():
+    # A key the engine has no connection with and no registration for is most likely a
+    # wrong one; a registered peer with no connection has nothing to cut and is ok.
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    unknown = b.fence_remote_engine("nobody")
+    assert unknown.supported and not unknown.peer_known and not unknown.ok
+    known = b.fence_remote_engine(a.get_engine_desc().key)
+    assert known.peer_known and known.ok, known.message
+
+
+def test_fence_unsupported_without_a_network_backend():
+    # XGMI has no connection a fence could cut, so it must never report the peer as cut off.
+    a = make_engine("pf", backend=BackendType.XGMI)
+    result = a.fence_remote_engine("anyone")
+    assert not result.supported and not result.ok
+
+
+def test_xgmi_fence_assumes_a_peer_it_cannot_place_is_on_this_node(sim_env):
+    sim_env.setenv("MORI_NODE_ID", "nodeA")
+    a = make_engine("pf", backend=BackendType.XGMI)
+    sim_env.setenv("MORI_NODE_ID", "nodeB")
+    remote = make_engine("dc", backend=BackendType.XGMI)
+    a.register_remote_engine(remote.get_engine_desc())
+    # Nothing exported yet: no peer can write into this engine over XGMI.
+    assert not a.fence_remote_engine("anyone").supported
+    gpu_mem(a, MiB)
+    # A peer known to be on another node has no path; any other peer may hold a mapping.
+    assert not a.fence_remote_engine(remote.get_engine_desc().key).supported
+    unknown = a.fence_remote_engine("anyone")
+    assert unknown.supported and unknown.endpoints_failed == 1 and not unknown.ok
+
+
+def test_xgmi_fence_ignores_host_memory(sim_env):
+    # XGMI carries GPU memory only, so host buffers give no peer a path to cut.
+    a = make_engine("pf", backend=BackendType.XGMI)
+    a.register_memory(FAKE_PTR, MiB, -1, MemoryLocationType.CPU)
+    assert not a.fence_remote_engine("anyone").supported
+
+
+def test_xgmi_fence_remembers_a_peer_once_seen_on_this_node(sim_env):
+    sim_env.setenv("MORI_NODE_ID", "nodeA")
+    a = make_engine("pf", backend=BackendType.XGMI)
+    gpu_mem(a, MiB)
+    key = f"moved-{_counter[0]}"
+    here = IOEngine(key, IOEngineConfig(host="127.0.0.1", port=0))
+    here.create_backend(BackendType.XGMI)
+    a.register_remote_engine(here.get_engine_desc())
+    # The key comes back from another node; the incarnation that was here may still hold
+    # a mapping of a's memory.
+    sim_env.setenv("MORI_NODE_ID", "nodeB")
+    there = IOEngine(key, IOEngineConfig(host="127.0.0.1", port=0))
+    there.create_backend(BackendType.XGMI)
+    a.register_remote_engine(there.get_engine_desc())
+    result = a.fence_remote_engine(key)
+    assert result.supported and result.endpoints_failed == 1 and not result.ok
+
+
 def use_catalog(sim_env, tmp_path, *texts):
     """Catalog files in order, with the fixture's per-value variables cleared."""
     for backend, profile in PROFILES.items():
@@ -409,6 +584,163 @@ def test_shipped_catalog(sim_env, tmp_path):
     sim_env.setenv("MORI_IO_SIM_NIC", "pollara400")
     assert io_sim_profile(BackendType.XGMI)["bw_gbps"] == 61.4
     assert io_sim_profile(BackendType.RDMA)["bw_gbps"] == 47.4
+
+
+# SimMsgType in src/io/sim/backend_impl.cpp; a frame is the type, a big-endian length, msgpack.
+SIM_ASK_MEMORY, SIM_ASK_MEMORY_REPLY = 1, 2
+# MORI_IO_CP_TIMEOUT_MS's default: a control-plane read gives up after it.
+CP_TIMEOUT_S = 5.0
+
+
+def recv_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("peer closed")
+        buf += chunk
+    return buf
+
+
+def test_create_session_lets_other_threads_run():
+    # The peer's control plane is a Python thread here: the session is only made if
+    # create_session lets it run while waiting for the reply.
+    a, b = make_engine("gil_a"), make_engine("gil_b")
+    b_desc = b.get_engine_desc()
+    remote = gpu_mem(b, MiB)
+    b.remove_backend(BackendType.RDMA)
+    listener = socket.create_server((b_desc.host, b_desc.port))
+    listener.settimeout(2 * CP_TIMEOUT_S)
+    a.register_remote_engine(b_desc)
+    served = threading.Event()
+
+    def serve():
+        conn, _ = listener.accept()
+        with conn:
+            _, n = struct.unpack("!BI", recv_exact(conn, 5))
+            recv_exact(conn, n)
+            # SimAskMemoryReply{id, found, size}
+            body = (
+                b"\x93\xce"
+                + struct.pack("!I", remote.id)
+                + b"\xc3\xcf"
+                + struct.pack("!Q", remote.size)
+            )
+            conn.sendall(struct.pack("!BI", SIM_ASK_MEMORY_REPLY, len(body)) + body)
+            served.set()
+
+    server = threading.Thread(target=serve, daemon=True)
+    server.start()
+    try:
+        sess = a.create_session(gpu_mem(a, MiB), remote)
+    finally:
+        server.join(timeout=CP_TIMEOUT_S)
+        listener.close()
+    assert served.is_set()
+    assert sess is not None and sess.alive()
+
+
+# Engine calls that wait for another thread's backend change.
+WAITING_CALLS = {
+    "get_engine_desc": lambda a, c: a.get_engine_desc(),
+    "create_backend": lambda a, c: a.create_backend(BackendType.XGMI),
+    "remove_backend": lambda a, c: a.remove_backend(BackendType.XGMI),
+    "register_memory": lambda a, c: gpu_mem(a, MiB),
+    "deregister_memory": lambda a, c: a.deregister_memory(c["local"]),
+    "create_session": lambda a, c: a.create_session(c["local"], c["remote"]),
+    "register_remote_engine": lambda a, c: a.register_remote_engine(c["peer"]),
+    "fence_remote_engine": lambda a, c: a.fence_remote_engine(c["peer"].key),
+    "load_module": lambda a, c: a._engine.LoadScatterGatherModule("/nonexistent"),
+    # These read the backends, so they must not run while one is destroyed.
+    "write": lambda a, c: a.write(c["local"], 0, c["remote"], 0, MiB, 0),
+    "pop_peer_failure": lambda a, c: a.pop_peer_failure(),
+    "pop_inbound_transfer_status": lambda a, c: a.pop_inbound_transfer_status(
+        c["peer"].key, 0
+    ),
+}
+
+
+HANG_UP_AFTER_S = 0.2
+
+
+def _call_during_backend_removal(call):
+    # A peer stalled mid-frame holds a's control-plane thread, and with it the removal of
+    # a's RDMA backend that joins that thread, until a Python thread hangs up.
+    a, b = make_engine("gil_a"), make_engine("gil_b")
+    peer = b.get_engine_desc()
+    a.register_remote_engine(peer)
+    ctx = {"peer": peer, "local": gpu_mem(a, MiB), "remote": gpu_mem(b, MiB)}
+    stalled = socket.create_connection(("127.0.0.1", a.get_engine_desc().port))
+    stalled.sendall(struct.pack("!BI", SIM_ASK_MEMORY, 16))
+    time.sleep(0.2)
+    removed, errors, hung_up = [], [], []
+
+    def remove():
+        try:
+            a.remove_backend(BackendType.RDMA)
+            removed.append(time.perf_counter())
+        except Exception as e:
+            errors.append(e)
+
+    def hang_up():
+        time.sleep(HANG_UP_AFTER_S)
+        hung_up.append(time.perf_counter())
+        stalled.close()
+
+    remover = threading.Thread(target=remove)
+    t_remove = time.perf_counter()
+    remover.start()
+    time.sleep(0.1)
+    hanger = threading.Thread(target=hang_up, daemon=True)
+    hanger.start()
+    t0 = time.perf_counter()
+    # Kept until the backend is gone: a write that ran first left its status to the sim timer.
+    result = WAITING_CALLS[call](a, ctx)
+    done = time.perf_counter()
+    remover.join()
+    hanger.join()
+    del result
+    if errors:
+        raise errors[0]
+    return t0, done, hung_up[0], removed[0] - t_remove
+
+
+@pytest.mark.parametrize("call", list(WAITING_CALLS))
+def test_calls_waiting_on_a_backend_change_let_other_threads_run(call):
+    # `call` waits for the removal, so it returns early only if it lets the hang-up run.
+    for _ in range(3):
+        t0, done, hung_up, remove_s = _call_during_backend_removal(call)
+        # Back well before the hang-up was due: the removal had not started, nothing waited.
+        if done - t0 >= HANG_UP_AFTER_S / 2:
+            break
+    else:
+        pytest.fail(f"{call} never waited for the backend removal")
+    assert hung_up < done, "no other thread ran while the call waited"
+    assert remove_s < CP_TIMEOUT_S / 2, "remove_backend held the GIL"
+    assert done - t0 < CP_TIMEOUT_S / 2
+
+
+def test_concurrent_registration_and_sessions():
+    a, b = make_engine("gil_a"), make_engine("gil_b")
+    connect(a, b)
+    remote = gpu_mem(b, MiB)
+    errors = []
+
+    def work():
+        try:
+            for _ in range(50):
+                local = gpu_mem(a, MiB)
+                assert a.create_session(local, remote) is not None
+                a.deregister_memory(local)
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
 
 
 if __name__ == "__main__" and "--target" in sys.argv:

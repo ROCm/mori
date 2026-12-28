@@ -22,6 +22,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "umbp/distributed/config.h"
@@ -52,7 +53,19 @@ class PoolPlatform {
   virtual HostBufferHandle AllocateHost(size_t size, const HostBufferOptions& options = {}) = 0;
   virtual void FreeHost(HostBufferHandle& buffer) = 0;
   virtual void AddHostGatherRegion(void*, size_t) {}
+  // Undoes AddHostGatherRegion for one region, including any transport view of it.
+  virtual void RemoveHostGatherRegion(void*, size_t) {}
   virtual void ClearHostGatherRegions() {}
+  // Whether the fabric can carry this host range now, through a local GPU.
+  virtual bool HostFabricAddressable(const void*, size_t) const { return false; }
+  virtual std::optional<bool> CopyPagedRanges(const MediumBackend&, std::vector<size_t>&,
+                                              const std::vector<ResolvedEntry>&,
+                                              const std::vector<std::vector<void*>>&,
+                                              const std::vector<std::vector<size_t>>&,
+                                              const std::vector<std::vector<size_t>>&, int,
+                                              double* copy_seconds = nullptr) {
+    return std::nullopt;
+  }
 };
 
 std::shared_ptr<PoolPlatform> MakePoolPlatform(const UMBPSimConfig& sim);

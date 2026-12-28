@@ -20,6 +20,9 @@ message TierCapacity {
   uint64   total_capacity_bytes     = 2;   // Total capacity on this tier
   uint64   available_capacity_bytes = 3;   // Current free capacity on this tier
   uint64   max_allocatable_bytes    = 4;   // Largest value one backend can admit
+  // Largest value one backend can take after it evicts to make a free range.
+  // 0: not reported (an older peer, or a tier with no such difference).
+  uint64   object_limit_bytes       = 5;
 }
 
 message LogicalTierCapacity {
@@ -37,6 +40,7 @@ message LogicalTierCapacity {
   double   peak_member_utilization  = 7;
   // Objects smaller than this would land only under a member's min_object_size.
   uint64   min_object_bytes         = 8;
+  uint64   object_limit_bytes       = 9;   // As in TierCapacity
 }
 
 // One page slot inside one of a node's DRAM/HBM buffers.  Carried by the
@@ -51,14 +55,7 @@ message PageLocation {
 // ship a deduplicated, ascending list so the writer can hydrate its peer-side
 // buffer cache in one batch.
 //
-// THE ADDRESS IS THE PAIR, not buffer_index alone.  Every backend numbers its
-// own buffers from 0 (PageBackend from its allocator, SsdBackend's staging
-// arena is hardcoded to 0), so a bare buffer_index is ambiguous the moment a
-// second medium is live on a peer — and in practice every backend publishes
-// exactly one buffer, so index 0 collides on EVERY mixed-media node.  Before
-// backend_id existed, one medium's descriptors silently overwrote another's in
-// the reader's cache and reads were served from the wrong memory: a hit, with
-// garbage bytes.
+// Cache by (backend_id, buffer_index) because buffer numbers restart at zero per backend.
 //
 // backend_id is assigned by the peer's BackendRegistry and is peer-local and
 // opaque to the client, which only ever echoes it back.  buffer_index stays
@@ -79,10 +76,6 @@ enum ClientStatus {
   CLIENT_STATUS_EXPIRED = 2;
 }
 
-// Master no longer owns DRAM/HBM allocators, so descs / buffer sizes /
-// page sizes have moved to the peer.  engine_desc is retained so writers can
-// resolve the target peer's IO engine without an extra GetPeerInfo round trip
-// on first contact.
 message RegisterClientRequest {
   string node_id                      = 1;
   string node_address                 = 2;   // Network address (e.g. "10.0.1.5:8080")
@@ -107,10 +100,6 @@ message UnregisterClientRequest {
   string node_id = 1;
 }
 message UnregisterClientResponse {}
-
-// ============================================================
-//  Heartbeat / event-shipping (the new authoritative update channel)
-// ============================================================
 
 // One mutation in the peer's owned-key set.  ADD carries `size`; REMOVE
 // elides it because master already knows the size from the prior ADD.
@@ -175,18 +164,12 @@ message HeartbeatResponse {
   bool         request_full_sync = 3;  // master detected gap; peer reships
 }
 
-// ============================================================
-//  Router (read-only on master state; pure routing advisor)
-// ============================================================
-
 message RoutePutRequest {
   string key                   = 1;
   string node_id               = 2;   // Requesting client (locality hints / metrics)
   uint64 block_size            = 3;   // Size of the block to write (bytes)
   repeated string exclude_nodes = 4;  // Nodes the caller has already failed against
 }
-// Aligned with BatchRoutePutEntry: `outcome` replaces the old `found` bool so a
-// single RoutePut can also express master-side dedup (ALREADY_EXISTS).
 message RoutePutResponse {
   RoutePutOutcome outcome      = 1;
   string          node_id      = 2;
@@ -195,6 +178,7 @@ message RoutePutResponse {
   string          logical_tier = 5;
 }
 
+// A successful RouteGet refreshes recency and grants a read lease.
 message RouteGetRequest {
   string key                    = 1;
   string node_id                = 2;
@@ -251,12 +235,7 @@ message NodeInfo {
   string node_id      = 1;
   string peer_address = 2;
 }
-// Columnar response: instead of one BatchRouteGetEntry message per key
-// (which repeated the node strings and paid per-entry/per-field tag bytes),
-// the per-key fields are parallel packed arrays aligned with the request's
-// keys.  node_ref folds away the old `found` bool: 0 = not found, otherwise
-// a 1-based index into `nodes`.  tier[i] / size[i] are only meaningful when
-// node_ref[i] != 0.
+// Arrays follow request order, with routing fields valid only for a nonzero node_ref.
 message BatchRouteGetResponse {
   repeated NodeInfo nodes    = 1;  // distinct nodes, sent once
   repeated uint32   node_ref = 2;  // per key; 1-based index into nodes, 0 = not found  [packed]
@@ -265,11 +244,8 @@ message BatchRouteGetResponse {
   repeated string   logical_tier = 5; // per key
 }
 
-// Read-only batched existence probe.  Unlike BatchRouteGet, this does
-// not bump RecordAccess / GrantLease on the index and emits no per-node
-// RouteGet counters — used by PoolClient::Exists / BatchExists for the
-// sglang probe path where the caller only wants to know "is the key
-// resident?" and is not about to RDMA-read it.
+// Unlike BatchRouteGet, BatchLookup leaves recency, leases and per-node routing counters
+// unchanged.
 message BatchLookupRequest {
   // Caller node_id; carried for parity with other RPCs (audit / future
   // tagging).  Server currently ignores it.
@@ -280,10 +256,6 @@ message BatchLookupResponse {
   // Parallel to BatchLookupRequest.keys; found[i] corresponds to keys[i].
   repeated bool found = 1;
 }
-
-// ============================================================
-//  Client-side metrics reporting (unchanged)
-// ============================================================
 
 message MetricLabel {
   string name  = 1;
@@ -401,7 +373,6 @@ service UMBPMaster {
   rpc GetEvictionCandidates(GetEvictionCandidatesRequest)
       returns (GetEvictionCandidatesResponse);
 
-  // Router (read-only)
   rpc RouteGet        (RouteGetRequest)         returns (RouteGetResponse);
   rpc RoutePut        (RoutePutRequest)         returns (RoutePutResponse);
 

@@ -35,11 +35,11 @@ ALL_KERNELS = [
     "ep_internode_v1ll",
     "ep_async_ll",
     "ep_local_expert_count",
-    "cast_kernel",
 ]
 
 IO_KERNELS = [
     ("scatter_gather", "src/io/kernels"),
+    ("fabric_copy", "src/io/kernels"),
 ]
 
 

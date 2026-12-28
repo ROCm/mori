@@ -55,20 +55,12 @@ namespace mori::umbp {
 class SsdBackend : public MediumBackend {
  public:
   struct Config {
-    // Must match the DRAM/HBM page size the node registered with master: a
-    // batch spanning media stays self-describing only if every medium agrees.
+    // All backends on this peer must agree on page size for mixed batches.
     uint64_t page_size = 2ULL * 1024 * 1024;
 
-    // Staging pages held in host DRAM.  This is the backend's aggregate
-    // in-flight capacity: an object of N pages consumes N entries until its
-    // write commits or its read lease expires.
     uint32_t staging_pages = 64;
 
-    // Back the staging arena with hugetlbfs pages.  Every byte this backend
-    // moves crosses the arena twice (device <-> arena, arena <-> wire), so its
-    // TLB behaviour is on the critical path in a way an ordinary buffer's is
-    // not.  Falls back to 4 KiB pages with a warning when hugepages cannot be
-    // reserved — a failure here must not stop the node coming up.
+    // Use huge pages for the arena when available and fall back to 4 KiB pages.
     bool staging_use_hugepages = false;
     uint64_t staging_hugepage_size = 2ULL * 1024 * 1024;
 
@@ -117,6 +109,8 @@ class SsdBackend : public MediumBackend {
 
   std::vector<AllocateResult> BatchAllocate(const std::vector<AllocateRequest>& entries) override;
   std::vector<CommitResult> BatchCommit(const std::vector<CommitRequest>& entries) override;
+  bool BeginOwnerPull(uint64_t slot_id) override;
+  CommitResult FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied) override;
   std::vector<bool> BatchAbort(const std::vector<uint64_t>& slot_ids) override;
   std::vector<ResolvedEntry> BatchResolve(
       const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
@@ -126,12 +120,21 @@ class SsdBackend : public MediumBackend {
                             bool allow_file_ref) override;
   void ReleaseMigrationRead(const std::string& key) override;
   bool Contains(const std::string& key) const override;
+  // Checks the staging lease a remote reader read from, not the record on disk:
+  // the reader's pages point into staging.
+  std::vector<bool> BatchStillHolds(const std::vector<std::string>& keys,
+                                    const std::vector<uint64_t>& generations) const override;
+  // Also counts the reader out of each staging lease it names.  When the last
+  // remote reader of a lease is out, the lease is expired on the spot, so the
+  // span returns to the arena at the next reap or the next span search that
+  // finds no room, not a full read_lease_ttl later.
+  std::vector<bool> BatchFinishReads(const std::vector<std::string>& keys,
+                                     const std::vector<uint64_t>& generations) override;
   std::vector<EvictResult> Evict(const std::vector<std::string>& keys) override;
   // The manager's order (the file tier's segment order, or its LRU) minus keys
   // a staged or migration read holds.
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override;
   bool OwnsEvictionOrder() const override;
-  // Renews the keys as a lookup does (PeerSsdManager::Touch); counts none.
   size_t Touch(const std::vector<std::string>& keys) override;
 
   void SetAutoFlushHook(size_t threshold, std::function<void()> cb) override;
@@ -144,6 +147,12 @@ class SsdBackend : public MediumBackend {
   std::vector<MetricSample> SampleMetrics() const override;
 
   uint64_t PageSize() const override { return cfg_.page_size; }
+  // PageSize() is the staging page, which is not what the SSD charges.  The tier under
+  // this medium says what it does: a segment file a record (prefix and padded value), an
+  // SPDK device the value in whole blocks.
+  uint64_t ChargedBytes(const std::string& key, uint64_t bytes) const override;
+  // As the default, and with what each held key takes: the charge of its stored size.
+  Holding GetHolding(const std::string& key) const override;
   std::vector<BufferMemoryDescBytes> AllBufferDescs() const override;
 
   size_t BufferCount() const override { return buffer_ref_.Valid() ? 1 : 0; }
@@ -167,13 +176,29 @@ class SsdBackend : public MediumBackend {
     uint64_t size = 0;
     std::chrono::steady_clock::time_point deadline;
     std::optional<RecordReservation> record;
+    bool owner_pull = false;
+    bool invalidated = false;  // Clear prevents publication but cannot stop a GPU write.
+
+    bool Held() const { return deadline == std::chrono::steady_clock::time_point::max(); }
   };
+
+  enum class Completion { kCommit, kPullSucceeded, kPullFailed };
+  std::vector<CommitResult> CompleteSlots(const std::vector<CommitRequest>& entries,
+                                          Completion completion);
 
   struct ReadLease {
     StagingSpan span;
     uint64_t size = 0;
     std::chrono::steady_clock::time_point expires_at;
     std::shared_ptr<const void> hold;  // copied into each kLocal hit
+    // ResolvedEntry::generation for this staging span.  The span goes back to
+    // the arena only with the lease, so a lease that still carries it still
+    // holds the bytes a remote reader was told about.
+    uint64_t generation = 0;
+    // Remote resolve answers that named this lease and have not been finished
+    // (BatchFinishReads).  Reaching 0 expires the lease early.  A reader that
+    // never finishes leaves it above 0, and the lease to expires_at.
+    uint32_t remote_readers = 0;
   };
 
   // A lease ClearLocal took while a local reader still held it; freed once
@@ -314,6 +339,8 @@ class SsdBackend : public MediumBackend {
   // the next put the same way, so without this a full arena fails puts silently.
   std::atomic<uint64_t> put_full_rejects_{0};
   std::atomic<uint64_t> staging_expired_reclaims_{0};
+  // Leases their last remote reader ended before the timer did.
+  std::atomic<uint64_t> staging_reader_releases_{0};
   std::atomic<uint64_t> extent_stages_total_{0};  // extent-scoped device reads
   std::atomic<uint64_t> extent_stage_bytes_{0};   // their window bytes
   // Migration pins (a source read, or a target after commit): file range or staging.
@@ -333,8 +360,6 @@ class SsdBackend : public MediumBackend {
   std::condition_variable reaper_cv_;
 };
 
-// The one place a caller outside this file obtains an SSD backend — same Phase 5
-// Rule A shape as MakePageBackend / MakeHbmBackend.
 std::unique_ptr<MediumBackend> MakeSsdBackend(SsdBackend::Config cfg);
 
 }  // namespace mori::umbp

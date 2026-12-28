@@ -26,7 +26,7 @@
 //
 // Same shape as ep_spec.hpp: a Request, a Cfg, and KernelSpec subclasses that
 // supply RenderSource/Geometry and inherit hashing, caching, module load and
-// launch. Eight entries instead of two, because the dispatch and combine
+// launch. Seven entries instead of two, because the dispatch and combine
 // sequences are several passes each and every pass is its own module, and
 // because v2 and v2_ll are separate kernels rather than one with a branch.
 //
@@ -62,9 +62,17 @@ struct EpInterNodeCfg {
   EpInterNodeKernelCfg kernelCfg{};
   EpInterNodeDType dtype{EpInterNodeDType::Bf16};
   // Host-only protocol selection, rendered as defines by the AsyncLL specs.
-  // 0 = legacy, 1 = early notification, 2 = early notification + fused CTA recv.
+  // 0 = legacy, 1 = early notification, 2 = early notification + fused receive.
   // Bare plans stay legacy; callers must explicitly choose a single-node SDMA mode.
   int asyncLlMode{0};
+  // Direct sources (needs asyncLlMode > 0): the engines read the caller's tokens in place.
+  bool asyncLlDirect{false};
+  // Segmented direct dispatch (needs asyncLlDirect): SlotAssign writes the field rows and
+  // SendTransferSeg stages the count and mode words, so the host drops SendCopySeg.
+  bool asyncLlFuseMeta{false};
+  // Compact layout (needs asyncLlFuseMeta): each sender reserves its rows' range in the receiver's
+  // packed output and the engines place them there, so the dispatch receive copies nothing.
+  bool asyncLlCompactReserve{false};
 
   // ---- launch geometry (host-derived; see MakeEpInterNodeCfg). NOT rendered. ----
   int blockNum{64};
@@ -80,10 +88,17 @@ struct EpInterNodeCfg {
   int waveSize{64};
   // Grid ceiling for the fused receive copies (asyncLlMode 2), resolved by
   // MakeEpInterNodeCfg; 0 everywhere else. A fused copy waits for its peers
-  // inside every CTA, so its whole grid stays resident for the wait. Spanning
+  // inside every block, so its whole grid stays resident for the wait. Spanning
   // the device, that can leave no room for the send pass another stream must
   // run before any peer's wait can end -- a cross-rank deadlock.
-  int asyncLlFusedRecvCtas{0};
+  int asyncLlFusedRecvBlocks{0};
+  // Grid ceiling for the AsyncLL send-side copy passes (SlotAssign, SendCopy,
+  // CombineSendCopy); 0 = the whole device. With direct sources and fused metadata
+  // it also sets DispatchSendTransferSeg's grid: asyncLlSendBlocks / worldSize blocks
+  // per peer (one when 0), up to the device.
+  int asyncLlSendBlocks{0};
+  // Same for the receive-side copy passes (RecvCopy, CombineRecvCopy, their segmented forms).
+  int asyncLlRecvBlocks{0};
 };
 
 template <typename Self, typename Visit>
@@ -92,17 +107,22 @@ inline void VisitFields(Self& cfg, const EpInterNodeCfg& defaults, Visit&& visit
   MORI_FIELD(kernelCfg);
   MORI_FIELD(dtype);
   MORI_FIELD(asyncLlMode);
+  MORI_FIELD(asyncLlDirect);
+  MORI_FIELD(asyncLlFuseMeta);
+  MORI_FIELD(asyncLlCompactReserve);
   MORI_FIELD(blockNum);
   MORI_FIELD(warpPerBlock);
   MORI_FIELD(rdmaBlockNum);
   MORI_FIELD(mpCount);
   MORI_FIELD(waveSize);
-  MORI_FIELD(asyncLlFusedRecvCtas);
+  MORI_FIELD(asyncLlFusedRecvBlocks);
+  MORI_FIELD(asyncLlSendBlocks);
+  MORI_FIELD(asyncLlRecvBlocks);
 #undef MORI_FIELD
 }
 
 MORI_JIT_ASSERT_FIELD_COUNT(
-    EpInterNodeCfg, 9, "added an EpInterNodeCfg field -- update VisitFields(EpInterNodeCfg) too");
+    EpInterNodeCfg, 14, "added an EpInterNodeCfg field -- update VisitFields(EpInterNodeCfg) too");
 
 // The whole Cfg as text, for the plan's `info` and for logs. NOT the source
 // text: RenderSource renders the kernel specialisation (and AsyncLL mode), not
@@ -180,18 +200,36 @@ struct EpInterNodeRequest {
   int maxTotalRecvTokens = 0;
   int gpuPerNode = 8;
   int numQpPerPe = 1;
+  int numQpToDrain = 0;
   EpQuantType quantType = EpQuantType::None;
   // specialisation
   EpInterNodeDType dtype = EpInterNodeDType::Bf16;
+  // Applied to the ordinary Combine pass only; see EpInterNodeKernelCfg.
+  bool combineLoadFirst = false;
+  // See EpInterNodeKernelCfg::noRdmaAtomics. Not for AsyncLL.
+  bool noRdmaAtomics = false;
+  // See EpInterNodeKernelCfg::windowUncached.
+  bool windowUncached = false;
   // AsyncLL only; the host resolves transport/env policy before constructing a plan.
   int asyncLlMode = 0;
+  // AsyncLL early notification only; see EpInterNodeCfg::asyncLlDirect.
+  bool asyncLlDirect = false;
+  // asyncLlDirect only; see EpInterNodeCfg::asyncLlFuseMeta.
+  bool asyncLlFuseMeta = false;
+  // asyncLlFuseMeta only; see EpInterNodeCfg::asyncLlCompactReserve.
+  bool asyncLlCompactReserve = false;
   // geometry; 0 = the placeholder MakeEpInterNodeCfg picks
   int blockNum = 0;
   int warpPerBlock = 0;
   int rdmaBlockNum = 0;
   int mpCount = 0;
   // asyncLlMode 2 only; 0 = half the device (mpCount / 2).
-  int asyncLlFusedRecvCtas = 0;
+  int asyncLlFusedRecvBlocks = 0;
+  // AsyncLL combine passes only; see EpInterNodeKernelCfg.
+  int combineQGroup = 0;
+  // AsyncLL send-side copy passes; 0 = the whole device.
+  int asyncLlSendBlocks = 0;
+  int asyncLlRecvBlocks = 0;
 };
 
 template <typename Self, typename Visit>
@@ -208,19 +246,29 @@ inline void VisitFields(Self& request, const EpInterNodeRequest& defaults, Visit
   MORI_FIELD(maxTotalRecvTokens);
   MORI_FIELD(gpuPerNode);
   MORI_FIELD(numQpPerPe);
+  MORI_FIELD(numQpToDrain);
   MORI_FIELD(quantType);
   MORI_FIELD(dtype);
+  MORI_FIELD(combineLoadFirst);
+  MORI_FIELD(noRdmaAtomics);
+  MORI_FIELD(windowUncached);
   MORI_FIELD(asyncLlMode);
+  MORI_FIELD(asyncLlDirect);
+  MORI_FIELD(asyncLlFuseMeta);
+  MORI_FIELD(asyncLlCompactReserve);
   MORI_FIELD(blockNum);
   MORI_FIELD(warpPerBlock);
   MORI_FIELD(rdmaBlockNum);
   MORI_FIELD(mpCount);
-  MORI_FIELD(asyncLlFusedRecvCtas);
+  MORI_FIELD(asyncLlFusedRecvBlocks);
+  MORI_FIELD(combineQGroup);
+  MORI_FIELD(asyncLlSendBlocks);
+  MORI_FIELD(asyncLlRecvBlocks);
 #undef MORI_FIELD
 }
 
 MORI_JIT_ASSERT_FIELD_COUNT(
-    EpInterNodeRequest, 19,
+    EpInterNodeRequest, 29,
     "added an EpInterNodeRequest field -- update VisitFields(EpInterNodeRequest) too");
 
 std::string EpInterNodeRequestSchema();
@@ -234,7 +282,6 @@ enum class EpInterNodeKernel {
   Dispatch,
   DispatchLL,
   CombineSync,
-  CombineSyncBarrier,
   Combine,
   CombineLL,
   CombineAll,
@@ -242,13 +289,17 @@ enum class EpInterNodeKernel {
 
 // Which family is being built. AsyncLL shares this Request, this Cfg and this
 // factory with the internode kernels, but it is a different set of kernels, and
-// one host-side check does not carry over: the wave64 requirement below belongs
-// to DispatchInterNodeSend, which AsyncLL does not run. Told rather than
+// one host-side check does not carry over: the wave64 gate below is for the
+// v2/v2_ll kernels, which are not yet validated on a wave32 target (the lane
+// prefix count in DispatchInterNodeSend no longer depends on the wave size),
+// and AsyncLL does not run those kernels. Told rather than
 // inferred from EpInterNodeKernel, because AsyncLL passes Dispatch there purely
 // to satisfy a non-optional parameter and never reads the geometry it picks.
 enum class EpInterNodeFamily {
   InterNode,
   AsyncLL,
+  // v2_sdma (ep_v2sdma_spec.hpp): one node; its specs supply the geometry.
+  V2Sdma,
 };
 
 // Geometry rules differ per pass, so the Request -> Cfg step is told which pass
@@ -257,18 +308,18 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
                                   EpInterNodeKernel kind,
                                   EpInterNodeFamily family = EpInterNodeFamily::InterNode);
 
-// Rendering, naming and geometry are shared by all eight Specs. Exposed so a
-// test can exercise them per kernel without going through eight class names.
+// Rendering, naming and geometry are shared by all seven Specs. Exposed so a
+// test can exercise them per kernel without going through seven class names.
 std::string EpInterNodeEntryName(const EpInterNodeCfg& cfg, EpInterNodeKernel kind);
 std::string EpInterNodeRenderSource(const EpInterNodeCfg& cfg, EpInterNodeKernel kind);
 mori::jit::v2::LaunchGeometry EpInterNodeGeometry(const EpInterNodeCfg& cfg,
                                                   EpInterNodeKernel kind);
 
 // ---------------------------------------------------------------------------
-// The eight Specs. Same Cfg, same Args; they differ in which *_body the TU
+// The seven Specs. Same Cfg, same Args; they differ in which *_body the TU
 // instantiates and in launch geometry.
 //
-// Declared by macro because the eight are identical: KernelSpec needs kName as a
+// Declared by macro because the seven are identical: KernelSpec needs kName as a
 // constexpr string, so one class template over EpInterNodeKernel would need a
 // parallel constexpr name table -- more machinery than the lines it would save.
 // ---------------------------------------------------------------------------
@@ -287,8 +338,6 @@ MORI_EP_INTERNODE_DECLARE_SPEC(EpInterNodeCopyToStagingSpec, "ep_internode_copys
 MORI_EP_INTERNODE_DECLARE_SPEC(EpInterNodeDispatchSpec, "ep_internode_dispatch");
 MORI_EP_INTERNODE_DECLARE_SPEC(EpInterNodeDispatchLLSpec, "ep_internode_dispatch_ll");
 MORI_EP_INTERNODE_DECLARE_SPEC(EpInterNodeCombineSyncSpec, "ep_internode_combinesync");
-MORI_EP_INTERNODE_DECLARE_SPEC(EpInterNodeCombineSyncBarrierSpec,
-                               "ep_internode_combinesyncbarrier");
 MORI_EP_INTERNODE_DECLARE_SPEC(EpInterNodeCombineSpec, "ep_internode_combine");
 MORI_EP_INTERNODE_DECLARE_SPEC(EpInterNodeCombineLLSpec, "ep_internode_combine_ll");
 MORI_EP_INTERNODE_DECLARE_SPEC(EpInterNodeCombineAllSpec, "ep_internode_combineall");

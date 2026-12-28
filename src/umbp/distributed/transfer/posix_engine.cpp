@@ -27,7 +27,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <climits>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -35,6 +34,7 @@
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/aligned_buffer.h"
 #include "umbp/distributed/transfer/plan_builder.h"
+#include "umbp/storage/io/vectored_io.h"
 
 namespace mori::umbp {
 namespace {
@@ -69,28 +69,14 @@ struct Segment {
   size_t size;
 };
 
-// Moves every byte of `iov` at `offset`, retrying short and interrupted calls.
+// Moves every byte of `iov` at `offset`.  On failure errno is the OS error, or
+// EIO when the file ended or a write moved nothing.
 bool FullIo(int fd, std::vector<iovec> iov, uint64_t offset, bool write) {
-  size_t first = 0;
-  while (first < iov.size()) {
-    const int count = static_cast<int>(std::min<size_t>(iov.size() - first, IOV_MAX));
-    const ssize_t n = write ? ::pwritev(fd, &iov[first], count, static_cast<off_t>(offset))
-                            : ::preadv(fd, &iov[first], count, static_cast<off_t>(offset));
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) return false;
-    offset += static_cast<uint64_t>(n);
-    for (size_t left = static_cast<size_t>(n); left > 0;) {
-      if (left >= iov[first].iov_len) {
-        left -= iov[first].iov_len;
-        ++first;
-      } else {
-        iov[first].iov_base = static_cast<char*>(iov[first].iov_base) + left;
-        iov[first].iov_len -= left;
-        left = 0;
-      }
-    }
-  }
-  return true;
+  const IoStatus status = write ? PwritevFull(fd, iov.data(), iov.size(), offset)
+                                : PreadvFull(fd, iov.data(), iov.size(), offset);
+  if (status.ok()) return true;
+  errno = status.code() == IoStatusCode::IoError ? status.os_errno() : EIO;
+  return false;
 }
 
 bool Direct(const Segment& s) {

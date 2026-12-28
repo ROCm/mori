@@ -157,8 +157,8 @@ template <typename T, int TH = 0, int SCOPE = 0>
 __device__ __forceinline__ void TdmIssueLoad(T* ldsTile, const T* src,
                                              const gfx1250_TDM_GROUP1& g1) {
   MORI_TDM_CHECK_ADDR(src);
-  typedef int _tdm_v4i __attribute__((ext_vector_type(4)));
-  typedef int _tdm_v8i __attribute__((ext_vector_type(8)));
+  typedef unsigned int _tdm_v4i __attribute__((ext_vector_type(4)));
+  typedef unsigned int _tdm_v8i __attribute__((ext_vector_type(8)));
   gfx1250_TDM_GROUP0 g0;
   g0.ldsAddr((uintptr_t)ldsTile);
   g0.globalAddr((uintptr_t)src);
@@ -185,8 +185,8 @@ __device__ __forceinline__ gfx1250_TDM_GROUP1 TdmShapeGather(int rowElems, int n
 template <typename T, int TH = 0, int SCOPE = 0, int CPOL = 0>
 __device__ __forceinline__ void TdmIssueStore(T* dst, T* ldsTile, const gfx1250_TDM_GROUP1& g1) {
   MORI_TDM_CHECK_ADDR(dst);
-  typedef int _tdm_v4i __attribute__((ext_vector_type(4)));
-  typedef int _tdm_v8i __attribute__((ext_vector_type(8)));
+  typedef unsigned int _tdm_v4i __attribute__((ext_vector_type(4)));
+  typedef unsigned int _tdm_v8i __attribute__((ext_vector_type(8)));
   gfx1250_TDM_GROUP0 g0;
   g0.ldsAddr((uintptr_t)ldsTile);
   g0.globalAddr((uintptr_t)dst);
@@ -269,6 +269,14 @@ __device__ __forceinline__ unsigned long long* EpResPub(int dst) {
                                                  EpResPubStride * (unsigned)dst);
 }
 
+template <EpCfg kCfg>
+__device__ __forceinline__ unsigned EpSendGrid() {
+  if constexpr (kCfg.cardPullBlocks > 0)
+    return (unsigned)kCfg.blockNum;
+  else
+    return gridDim.x;
+}
+
 // The plain token map fills block b with its warpPerBlock consecutive work units, so a
 // call with fewer units than warps leaves the high blocks empty: 512 tokens on 64 x 16
 // run on 32 blocks. When the call's units fit in gridDim.x * T (T = kEpTokChunk),
@@ -286,7 +294,7 @@ __device__ __forceinline__ bool EpTokChunked(int numTokens, int etpi) {
   } else {
     if (numTokens <= 0) return false;
     const unsigned units = (unsigned)((numTokens + etpi - 1) / etpi);
-    return units <= gridDim.x * (unsigned)T;
+    return units <= EpSendGrid<kCfg>() * (unsigned)T;
   }
 }
 template <int kTopk>
@@ -299,8 +307,9 @@ __device__ __forceinline__ bool EpFirstOfDest(int d, int lane) {
   }
   return first;
 }
+template <EpCfg kCfg>
 __device__ __forceinline__ int EpTokChunkT(int units) {
-  const int g = (int)gridDim.x;
+  const int g = (int)EpSendGrid<kCfg>();
   const int t = (units + g - 1) / g;
   return (t < 1) ? 1 : ((t > kEpTokChunk) ? kEpTokChunk : t);
 }
@@ -314,8 +323,9 @@ __device__ __forceinline__ int EpTokChunkWarp(int warpId, int globalWarpId, bool
   } else {
     if (!chunked) return globalWarpId;
     const int b = (int)blockIdx.x;
-    const int t = EpTokChunkT((numTokens + etpi - 1) / etpi);
-    return (warpId < t) ? (b * t + warpId) : ((int)gridDim.x * t + b * (W - t) + (warpId - t));
+    const int t = EpTokChunkT<kCfg>((numTokens + etpi - 1) / etpi);
+    return (warpId < t) ? (b * t + warpId)
+                        : ((int)EpSendGrid<kCfg>() * t + b * (W - t) + (warpId - t));
   }
 }
 // The blocks holding tokens under that map are [0, n): a warp holds tokens when its unit is
@@ -323,9 +333,10 @@ __device__ __forceinline__ int EpTokChunkWarp(int warpId, int globalWarpId, bool
 template <EpCfg kCfg>
 __device__ __forceinline__ int EpTokBlocks(bool chunked, int numTokens, int etpi) {
   const int units = (numTokens + etpi - 1) / etpi;
-  const int per = chunked ? EpTokChunkT(units) : kCfg.warpPerBlock;
+  const int per = chunked ? EpTokChunkT<kCfg>(units) : kCfg.warpPerBlock;
   const int n = (units + per - 1) / per;
-  return (n < (int)gridDim.x) ? n : (int)gridDim.x;
+  const int g = (int)EpSendGrid<kCfg>();
+  return (n < g) ? n : g;
 }
 
 constexpr unsigned long long kEpPinCtrOff = 64;
@@ -377,6 +388,9 @@ __device__ __forceinline__ __attribute__((address_space(1))) T* EpUniG(T* p) {
 constexpr unsigned long long kEpStageOff = 512;
 constexpr unsigned long long kEpCntOff = 256;
 constexpr int kEpStageRegionTok = 512;
+constexpr int kEpLlTdmParts = 4;
+constexpr int kEpLlTdmMinTok = 8;
+constexpr int kEpLlTdmCpol = 3 << 3;
 __device__ unsigned _llTmo;
 __device__ unsigned _llSeq[256];
 
@@ -386,6 +400,11 @@ constexpr bool EpStageOk() {
   return kCfg.worldSize <= kCfg.waveSize && (kCfg.waveSize == 32 || kCfg.waveSize == 64) &&
          kTokB % 16 == 0 && kCfg.numExpertPerToken <= 16 && kEpScaleBytes % 4 == 0 &&
          kEpScaleStride % 16 == 0;
+}
+
+__device__ __forceinline__ unsigned EpLlDedupDrop(const unsigned m, const int myPe, const int tok) {
+  const unsigned both = m & (m >> 1) & 0x55555555u & ~(1u << (myPe & ~1));
+  return (tok & 1) ? both : (both << 1);
 }
 
 template <EpCfg kCfg, typename T>
@@ -411,7 +430,9 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
   constexpr int kT = kCfg.maxTokPerRank <= 256 ? 256 : 512;
   constexpr int kStB = 8;
   constexpr int kRB = kUnits <= 16 ? kUnits : 16;
-  constexpr unsigned kSpinMax = 1u << 22;
+  // Spins before a wait reports itself. It then keeps waiting, as the cross-device barrier
+  // does: a peer still compiling its expert kernels can be seconds late.
+  constexpr unsigned kSpinWarn = 1u << 22;
   constexpr bool kSendFlat = topk % 2 == 0 && kScB % 8 == 0;
   constexpr bool kSkip = npes >= 8;
   static_assert(!kSkip || npes <= 32, "the routing mask is one bit a rank");
@@ -513,7 +534,67 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
     const uint2 x = *reinterpret_cast<const uint2*>(p);
     return pad ? make_uint2(0u, 0u) : x;
   };
-  const int nW = N * kUnits;
+  constexpr bool kTdmSend =
+      kScB == 0 && (kCfg.ll128Dedup || (kCfg.maxTokPerRank > 64 && !EpCombinePush(kCfg)));
+  const bool tdmSend = kTdmSend && N > kEpLlTdmMinTok;
+  if constexpr (kTdmSend) {
+    constexpr int kTU = (kUnits - 1 + kEpLlTdmParts - 1) / kEpLlTdmParts;
+    constexpr int kTileB = kTU * kUnitB;
+    static_assert(kTileB * kCfg.warpPerBlock <= EpDispatch1250xLdsBytes(kCfg),
+                  "a warp's units fit its share of the block's LDS");
+    extern __shared__ char _tdmBatchSmem[];
+    char* const tile = _tdmBatchSmem + __builtin_amdgcn_readfirstlane(warpId) * kTileB;
+    auto line = [&](int t, int c) -> uint4 {
+      const int h = (c * kLinesU + lg) * kLinePay + lp * 16;
+      const uint2 a = kSendFlat ? half8(t, h) : half(t, h);
+      const uint2 b = lp == 7 ? make_uint2((unsigned)flag, (unsigned)(flag >> 32))
+                              : (kSendFlat ? half8(t, h + 8) : half(t, h + 8));
+      return make_uint4(a.x, a.y, b.x, b.y);
+    };
+    bool used = false;
+    for (int it = wv; tdmSend && it < N * (1 + kEpLlTdmParts); it += nWaves) {
+      const int t = it < N ? it : (it - N) / kEpLlTdmParts;
+      const size_t rowOff = kRowsOff + ((par * npes + myPe) * kT + t) * (size_t)kLlRowB;
+      if (it < N) {
+        const uint4 v0 = line(t, 0);
+#pragma unroll
+        for (int p = 0; p < npes; ++p)
+          EpUniG(reinterpret_cast<uint4*>(EpPeer<char>(wr, p, stOff) + rowOff))[laneId] = v0;
+        continue;
+      }
+      const int c0 = 1 + (it - N - t * kEpLlTdmParts) * kTU;
+      unsigned m = npes >= 32 ? ~0u : (1u << (npes & 31)) - 1u;
+      if (route) {
+        m = 0u;
+#pragma unroll
+        for (int k = 0; k < topk; ++k) {
+          const int e = args.tokenIndices[t * topk + k];
+          const unsigned q = (unsigned)e / (unsigned)kEpr;
+          m |= (e >= 0 && q < (unsigned)npes) ? (1u << q) : 0u;
+        }
+        if constexpr (kCfg.ll128Dedup) m &= ~EpLlDedupDrop(m, myPe, t);
+      }
+      uint4 w[kTU];
+#pragma unroll
+      for (int i = 0; i < kTU; ++i) {
+        w[i] = make_uint4(0u, 0u, 0u, 0u);
+        if (c0 + i < kUnits) w[i] = line(t, c0 + i);
+      }
+      if (used) __builtin_amdgcn_s_wait_tensorcnt(0);
+      used = true;
+#pragma unroll
+      for (int i = 0; i < kTU; ++i)
+        *reinterpret_cast<uint4*>(tile + i * kUnitB + laneId * 16) = w[i];
+      asm volatile("s_wait_dscnt 0x0" ::: "memory");
+      const gfx1250_TDM_GROUP1 g1 = TdmShape<int>(min(kTU, kUnits - c0) * kUnitB / 4);
+      for (unsigned mm = (unsigned)__builtin_amdgcn_readfirstlane((int)m); mm; mm &= mm - 1u)
+        TdmIssueStore<int, 0, 0, kEpLlTdmCpol>(
+            reinterpret_cast<int*>(EpPeer<char>(wr, __builtin_ctz(mm), stOff) + rowOff +
+                                   (size_t)c0 * kUnitB),
+            reinterpret_cast<int*>(tile), g1);
+    }
+  }
+  const int nW = tdmSend ? 0 : N * kUnits;
   const bool unitMajor = npes >= 32 && N > 4;
   const unsigned nRcp = unitMajor ? 0xFFFFFFFFu / (unsigned)N + 1u : 0u;
   for (int u0 = wv; u0 < nW; u0 += nWaves * kStB) {
@@ -544,6 +625,7 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
             const unsigned q = (unsigned)e / (unsigned)kEpr;
             m |= (e >= 0 && q < (unsigned)npes) ? (1u << q) : 0u;
           }
+          if constexpr (kCfg.ll128Dedup) m &= ~EpLlDedupDrop(m, myPe, t);
           dm[ib] = m;
         }
       }
@@ -594,11 +676,12 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
     }
     return bad;
   };
-  auto poll = [&](const char* row, int c0) -> bool {
+  // Waits for the row's lines to land; s and t name the row in the report it makes if slow.
+  auto poll = [&](const char* row, int c0, int s, int t) {
     for (unsigned spin = 0;; ++spin) {
       asm volatile("" ::: "memory");
-      if (__ballot(load(row, c0) & 1) == 0ull) return true;
-      if (spin >= kSpinMax) return false;
+      if (__ballot(load(row, c0) & 1) == 0ull) return;
+      if (spin == kSpinWarn) tmo(2, s, t);
     }
   };
   auto pick = [&](int x) -> unsigned {
@@ -617,9 +700,9 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
     const char* const row = stLocal + kRowsOff + ((par * npes + s) * kT + t) * kLlRowB;
     if (s == sKnown && t >= nsKnown) continue;
     int ns = 0;
-    bool haveCnt = false, rowOk = false;
+    bool haveCnt = false;
     if (t >= N) {
-      for (unsigned spin = 0; spin < kSpinMax && !haveCnt; ++spin) {
+      for (unsigned spin = 0; !haveCnt; ++spin) {
         const unsigned long long cw =
             __hip_atomic_load(cwp, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         if ((unsigned)(cw >> 32) == seq) {
@@ -627,15 +710,14 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
           ns = (int)(unsigned)cw;
           if (ns > kT) ns = kT;
         }
+        if (spin == kSpinWarn) tmo(0, s, t);
       }
-      if (haveCnt) {
-        sKnown = s;
-        nsKnown = ns;
-      }
-      if (haveCnt && t >= ns) continue;
+      sKnown = s;
+      nsKnown = ns;
+      if (t >= ns) continue;
     }
     bool other = false, mine = !kSkip || (haveCnt && !routes(ns));
-    for (unsigned spin = 0; spin < kSpinMax; ++spin) {
+    for (unsigned spin = 0;; ++spin) {
       asm volatile("" ::: "memory");
       const unsigned long long cw =
           __hip_atomic_load(cwp, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -658,27 +740,23 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
           mine = true;
         }
       }
-      if (haveCnt && mine && __ballot(bb & 1) == 0ull) {
-        rowOk = true;
-        break;
-      }
-    }
-    if (!haveCnt) {
-      tmo(0, s, t);
-      continue;
+      if (haveCnt && mine && __ballot(bb & 1) == 0ull) break;
+      if (spin == kSpinWarn) tmo(haveCnt ? 1 : 0, s, t);
     }
     sKnown = s;
     nsKnown = ns;
     if (t >= ns || other) continue;
-    if (!rowOk) {
-      tmo(1, s, t);
-      continue;
-    }
     const int k = laneId < topk ? laneId : 0;
     const unsigned idw = pick(4 * k);
     const unsigned wtw = pick(4 * topk + 4 * k);
     const int e = laneId < topk ? (int)idw : -1;
     if (__ballot(e >= 0 && e / kEpr == myPe) == 0ull) continue;
+    [[maybe_unused]] bool fwd = false;
+    if constexpr (kCfg.ll128Dedup)
+      fwd = routes(ns) && ((s ^ myPe) >> 1) != 0 && (myPe & 1) == (t & 1) &&
+            __ballot(e >= 0 && e / kEpr == (myPe ^ 1)) != 0ull;
+    [[maybe_unused]] char* const fRow = EpPeer<char>(wr, myPe ^ 1, stOff) + kRowsOff +
+                                        ((par * npes + s) * kT + t) * kLlRowB + laneId * 16;
     constexpr bool kRx2 = kUnits > kRB && kUnits <= 2 * kRB;
     uint4 v2[kRx2 ? kUnits - kRB : 1];
     if constexpr (kRx2) {
@@ -715,13 +793,45 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
           }
         }
       }
-      if (c0 > 0 && !pre && !poll(row, c0)) {
-        tmo(2, s, t);
-        break;
+      if (c0 > 0 && !pre) poll(row, c0, s, t);
+      if constexpr (kCfg.ll128Dedup) {
+        if (fwd) {
+#pragma unroll
+          for (int i = 0; i < kRB; ++i) {
+            if (c0 + i == 0 || c0 + i >= kUnits) continue;
+            if constexpr (kTdmSend)
+              EpUniG(reinterpret_cast<uint4*>(
+                  fRow - laneId * 16))[(c0 + i) * (kUnitB / 16) + laneId] = v[i];
+            else
+              *reinterpret_cast<uint4*>(fRow + (size_t)(c0 + i) * kUnitB) = v[i];
+          }
+        }
+      }
+      constexpr bool kFlatCopy =
+          kTdmSend && kLogB == kLines * kLinePay && kLines == kUnits * kLinesU;
+      if constexpr (kFlatCopy) {
+        using Half = __attribute__((address_space(1))) uint2;
+        constexpr int kUPay = kLinesU * kLinePay;
+        const auto og = EpUniG(dOut + (size_t)slot * kTokB + (kUPay - kMetaB));
+        const unsigned h0 = (unsigned)(lg * kLinePay + lp * 16);
+        const unsigned h1 = lp == 7 ? h0 : h0 + 8u;
+#pragma unroll
+        for (int i = 0; i < kRB; ++i) {
+          const int c = c0 + i;
+          if (c == 0 || c >= kUnits) continue;
+          *reinterpret_cast<Half*>(og + h0 + (c - 1) * kUPay) = make_uint2(v[i].x, v[i].y);
+        }
+#pragma unroll
+        for (int i = 0; i < kRB; ++i) {
+          const int c = c0 + i;
+          if (c == 0 || c >= kUnits) continue;
+          const uint2 x = lp == 7 ? make_uint2(v[i].x, v[i].y) : make_uint2(v[i].z, v[i].w);
+          *reinterpret_cast<Half*>(og + h1 + (c - 1) * kUPay) = x;
+        }
       }
 #pragma unroll
       for (int i = 0; i < kRB; ++i) {
-        if (c0 + i >= kUnits) continue;
+        if (c0 + i >= kUnits || (kFlatCopy && c0 + i > 0)) continue;
         const int h = ((c0 + i) * kLinesU + lg) * kLinePay + lp * 16;
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
@@ -743,9 +853,146 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
       }
     }
   }
+  if constexpr (kTdmSend) __builtin_amdgcn_s_wait_tensorcnt(0);
   __syncthreads();
   if (thdId == 0)
     __hip_atomic_store(_llSeq + blockIdx.x, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+struct EpCardFwd {
+  index_t pe = -1;
+  index_t slot = 0;
+  index_t v = 0;
+};
+
+constexpr index_t kEpCardMark = 0x40000000;
+
+template <EpCfg kCfg>
+__device__ __forceinline__ bool EpCardSkip(const EpArgs& args, EpWinC win, int myPe, int tok,
+                                           index_t flatMe, index_t peMe, int validMe,
+                                           index_t destPe, index_t destTokId, int l,
+                                           EpCardFwd& held) {
+  if (((destPe ^ myPe) >> 1) == 0 || (destPe & 1) == (tok & 1)) return false;
+  const unsigned long long sib = __ballot(validMe && peMe == (destPe ^ 1));
+  if (sib == 0ull) return false;
+  const index_t sibFlat = __shfl(flatMe, __ffsll((long long)sib) - 1);
+  const index_t v = EpLocalTokFromFlat<kCfg>(sibFlat) + 1;
+  const int lane = threadIdx.x & (kCfg.waveSize - 1);
+  if constexpr (kCfg.cardPullBlocks > 0) {
+    if (lane == l) held = EpCardFwd{destPe, destTokId, v};
+  } else if (lane == 0) {
+    EpPeer<index_t>(win, destPe, args.offFwdMap)[destTokId] =
+        kCfg.cardFwdMark ? (v | kEpCardMark) : v;
+    if constexpr (kCfg.cardCombine)
+      EpPeer<index_t>(win, destPe ^ 1, args.offFwdMap + EpCardRevOff(kCfg))[v - 1] = destTokId + 1;
+  }
+  return true;
+}
+
+template <EpCfg kCfg>
+__device__ __forceinline__ void EpCardFwdFlush(const EpArgs& args, EpWinC win, EpCardFwd& held) {
+  if (!__any(held.pe >= 0)) return;
+  __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+  if (held.pe >= 0) {
+    __hip_atomic_store(EpPeer<index_t>(win, held.pe, args.offFwdMap) + held.slot, held.v,
+                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    if constexpr (kCfg.cardCombine)
+      __hip_atomic_store(
+          EpPeer<index_t>(win, held.pe ^ 1, args.offFwdMap + EpCardRevOff(kCfg)) + (held.v - 1),
+          held.slot + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+  held.pe = -1;
+}
+
+template <EpCfg kCfg>
+__device__ __forceinline__ index_t EpCardConsumed(index_t f) {
+  return kCfg.cardCombine ? (index_t)((unsigned)f | 0x80000000u) : 0;
+}
+
+template <EpCfg kCfg>
+__device__ __forceinline__ unsigned* EpCardDone(const EpArgs& args, EpWinC win) {
+  return EpLocal<unsigned>(win, args.offFwdMap + 4ull * (unsigned long long)EpMaxRecv(kCfg));
+}
+
+template <EpCfg kCfg, typename T>
+__device__ void EpCardPull1250x(const EpArgs& args) {
+  constexpr int WS = kCfg.waveSize;
+  constexpr int kSlabBytes = EpDispatch1250xSlabBytes(kCfg);
+  const int warpId = threadIdx.x / WS;
+  const int aWarps = (int)gridDim.x * kCfg.warpPerBlock;
+  const EpWinC win{args.window};
+  extern __shared__ char _tdmBatchSmem[];
+  T* const tile = reinterpret_cast<T*>(_tdmBatchSmem + (size_t)warpId * kSlabBytes);
+  const gfx1250_TDM_GROUP1 g1 = TdmShape<T>(kCfg.hiddenDim);
+  index_t* const fwd = EpLocal<index_t>(win, args.offFwdMap);
+  const T* const sib = EpPeer<T>(win, args.rank ^ 1, args.offDispOut);
+  T* const out = EpLocal<T>(win, args.offDispOut);
+  const int n = *args.totalRecvTokenNum;
+  for (int i = (int)blockIdx.x * kCfg.warpPerBlock + warpId; i < n; i += aWarps) {
+    index_t f = __builtin_amdgcn_readfirstlane(fwd[i]);
+    if constexpr (kCfg.cardFwdMark) f &= ~kEpCardMark;
+    if (f <= 0) continue;
+    TdmIssueLoad<T>(tile, sib + (size_t)(f - 1) * kCfg.hiddenDim, g1);
+    __builtin_amdgcn_s_wait_tensorcnt(0);
+    TdmIssueStore<T>(out + (size_t)i * kCfg.hiddenDim, tile, g1);
+    __builtin_amdgcn_s_wait_tensorcnt(0);
+    if ((threadIdx.x & (WS - 1)) == 0) fwd[i] = EpCardConsumed<kCfg>(f);
+  }
+}
+
+template <EpCfg kCfg, typename T>
+__device__ void EpCardPullOvl1250x(const EpArgs& args) {
+  constexpr int WS = kCfg.waveSize;
+  constexpr int kSlabBytes = EpDispatch1250xSlabBytes(kCfg);
+  constexpr int kRecv = EpMaxRecv(kCfg);
+  constexpr int kStride = kCfg.cardPullBlocks * kCfg.warpPerBlock * WS;
+  constexpr int R = __ATOMIC_RELAXED;
+  const int laneId = threadIdx.x & (WS - 1);
+  const int warpId = threadIdx.x / WS;
+  const int first = (((int)blockIdx.x - kCfg.blockNum) * kCfg.warpPerBlock + warpId) * WS;
+  const EpWinC win{args.window};
+  extern __shared__ char _tdmBatchSmem[];
+  T* const tile = reinterpret_cast<T*>(_tdmBatchSmem + (size_t)warpId * kSlabBytes);
+  const gfx1250_TDM_GROUP1 g1 = TdmShape<T>(kCfg.hiddenDim);
+  index_t* const fwd = EpLocal<index_t>(win, args.offFwdMap);
+  unsigned* const done = EpCardDone<kCfg>(args, win);
+  const T* const sib = EpPeer<T>(win, args.rank ^ 1, args.offDispOut);
+  T* const out = EpLocal<T>(win, args.offDispOut);
+  static_assert(kRecv < kEpCardMark, "a forward entry, 1 + a slot, must stay below kEpCardMark");
+  auto sweep = [&](int n, bool last) {
+    for (int c = first; c < n; c += kStride) {
+      const int i = c + laneId;
+      index_t f = (i < n) ? __hip_atomic_load(fwd + i, R, __HIP_MEMORY_SCOPE_SYSTEM) : 0;
+      if (f & kEpCardMark) f = last ? (f & ~kEpCardMark) : 0;
+      unsigned long long m = __ballot(f > 0);
+      if (m == 0ull) continue;
+      __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+      for (; m; m &= m - 1) {
+        const int l = __ffsll((long long)m) - 1;
+        const index_t fl = __shfl(f, l);
+        TdmIssueLoad<T>(tile, sib + (size_t)(fl - 1) * kCfg.hiddenDim, g1);
+        __builtin_amdgcn_s_wait_tensorcnt(0);
+        TdmIssueStore<T>(out + (size_t)(c + l) * kCfg.hiddenDim, tile, g1);
+        __builtin_amdgcn_s_wait_tensorcnt(0);
+      }
+      if (f > 0) fwd[i] = EpCardConsumed<kCfg>(f);
+    }
+  };
+  for (unsigned spin = 0;; ++spin) {
+    if (__builtin_amdgcn_readfirstlane((int)__hip_atomic_load(done, R, __HIP_MEMORY_SCOPE_AGENT)))
+      break;
+    if (spin > (1u << 26)) __builtin_trap();
+    sweep(kRecv, false);
+    __builtin_amdgcn_s_sleep(1);
+  }
+  __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+  sweep((int)__hip_atomic_load(args.totalRecvTokenNum, R, __HIP_MEMORY_SCOPE_AGENT), true);
+  __syncthreads();
+  if (threadIdx.x == 0 && __hip_atomic_fetch_add(done + 1, 1u, R, __HIP_MEMORY_SCOPE_AGENT) ==
+                              (unsigned)kCfg.cardPullBlocks - 1u) {
+    __hip_atomic_store(done + 1, 0u, R, __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(done, 0u, R, __HIP_MEMORY_SCOPE_AGENT);
+  }
 }
 
 template <EpCfg kCfg, typename T>
@@ -767,6 +1014,18 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
   if constexpr (kCfg.ll128) {
     EpDispatchLl1250x<kCfg, T>(args);
     return;
+  }
+  if constexpr (kCfg.cardDedup) {
+    if (args.cardPull) {
+      EpCardPull1250x<kCfg, T>(args);
+      return;
+    }
+    if constexpr (kCfg.cardPullBlocks > 0) {
+      if (blockIdx.x >= (unsigned)kCfg.blockNum) {
+        EpCardPullOvl1250x<kCfg, T>(args);
+        return;
+      }
+    }
   }
 
   // Staging pointers from the dynamically-allocated base.  The EpStaging*Offset
@@ -800,7 +1059,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
   const size_t hiddenDim = (size_t)kCfg.hiddenDim;
   constexpr int topk = kCfg.numExpertPerToken;
   const EpWinC win{args.window};
-  const int aWarps = (int)gridDim.x * warpNum;
+  const int aWarps = (int)EpSendGrid<kCfg>() * warpNum;
 
   const int _tpi = (topk > 0 && topk <= WS && (WS % topk) == 0) ? (WS / topk) : 1;
   const int _qTok = (aWarps > 0) ? (int)(((long long)args.numTokens + aWarps - 1) / aWarps) : _tpi;
@@ -938,7 +1197,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
   const bool _wtok = kDPin && !_tokChunk && _etpi == 1 && args.tokenIndices && args.inpTokenBuf &&
                      args.numTokens > 0 && (int)args.numTokens <= kWTokK * aWarps;
   const bool _wfuse = _wtok && _rowOk && (kEpScaleBytes == 0 || kScWave);
-  const bool _dpin = _wfuse && (gridDim.x % (unsigned)npes) == 0u;
+  const bool _dpin = _wfuse && (EpSendGrid<kCfg>() % (unsigned)npes) == 0u;
   index_t _pIdxK[kPreK] = {};
   float _pWtK[kPreK] = {};
   [[maybe_unused]] unsigned _pScK[kPreK][kScWave ? kScK : 1] = {};
@@ -1039,6 +1298,9 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
       (long long)npes * kRbPeerB <= (long long)(kCfg.warpPerBlock - kEpTokChunk) * kSlabBytes;
   const bool _ldsMeta = kLdsMeta && _tokChunk && _etpi == 1 && _preKOk && _dedupOk &&
                         args.tokenIndices && args.inpTokenBuf && (kEpScaleBytes == 0 || _scWave);
+  static_assert(!kCfg.cardDedup || (!kUnitGeom && !kDPin && !kPayFirst && !kScPayOn && !kLdsMeta),
+                "cardDedup skips the payload in the general loops only, so EpCardDedupOk must keep "
+                "every other payload path out of the build");
   [[maybe_unused]] index_t _ldsJ = -1;
   bool _mDirect = false;
   const bool _bdOk = (_etpi == 1);
@@ -1479,6 +1741,10 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
           int d = __shfl(myDestPe, sl);
           index_t dt = __shfl(myDestTokId, sl);
           int gTok = __shfl(tok, sl);
+          [[maybe_unused]] index_t scRow = 0;
+          if constexpr (kEpScaleBytes > 0) {
+            if (args.scalesBuf && !_scWave && !_scPay) scRow = __shfl(myScRow, sl);
+          }
           if (srcLane < 0) continue;
           if (dt < 0 || dt >= _stgCap) continue;
           index_t* sIdx =
@@ -1507,7 +1773,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
               constexpr int kDstDw = kEpScaleStride / 4;
               const unsigned int* srcS =
                   reinterpret_cast<const unsigned int*>(args.scalesBuf) + (size_t)gTok * kSrcDw;
-              const size_t sr = (size_t)(unsigned)__shfl(myScRow, sl);
+              const size_t sr = (size_t)(unsigned)scRow;
               if (sr < kEpScaleRows) {
                 unsigned int* dstS = reinterpret_cast<unsigned int*>(
                     _cusplit_stgScale + ((size_t)d * kEpScaleRows + sr) * kEpScaleStride);
@@ -1630,7 +1896,15 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
                               : _payRow ? kSlabBytes - kTokB
                                         : kSlabBytes;
       const int perTokM = tkM * 4 + tkM * 4 + 4 + EpScaleStride(kCfg);
-      const int tokCapM = (perTokM > 0) ? ((mtileBytesM - 128 * kMetaFields) / perTokM) : 0;
+      constexpr bool kMetaAl =
+          kMetaDtOk && kEpScaleBytes > 0 && !kPlainMeta && kCfg.warpPerBlock >= 4 * npes;
+      constexpr int kMetaEndInts = 96;
+      const int tokCapEnds =
+          (perTokM > 0) ? ((mtileBytesM - 128 * kMetaFields - 8 * 4 * kMetaEndInts) / perTokM) : 0;
+      const bool _metaAl = kMetaAl && tokCapEnds >= 16 && (int)args.numTokens > 2 * aWarps;
+      const int tokCapM = _metaAl
+                              ? tokCapEnds
+                              : ((perTokM > 0) ? ((mtileBytesM - 128 * kMetaFields) / perTokM) : 0);
       if (tokCapM > 0) {
         uint8_t* _m4 =
             _pmTile ? (reinterpret_cast<uint8_t*>(_tdmBatchSmem) +
@@ -1659,7 +1933,8 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
         if constexpr (kMetaLo) {
           if (_metaHi) {
             const int u = ((int)args.numTokens + _etpi - 1) / _etpi;
-            const int t = (u + (int)gridDim.x - 1) / (int)gridDim.x;
+            const int g = (int)EpSendGrid<kCfg>();
+            const int t = (u + g - 1) / g;
             _metaW0 = (t < 1) ? 1 : ((t > kEpTokChunk) ? kEpTokChunk : t);
           }
         }
@@ -1857,9 +2132,30 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
             index_t q = cntAll / split, rm = cntAll - q * split;
             index_t myBeg = (index_t)part * q + ((part < rm) ? part : rm);
             index_t myCnt = q + ((part < rm) ? 1 : 0);
+            [[maybe_unused]] index_t alN = 0, al0 = 0;
+            if constexpr (kMetaAl) {
+              if (_metaAl && cntAll >= 40) {
+                const index_t last = baseAll + cntAll - 1;
+                alN = 16;
+                while (2 * alN <= (index_t)tokCapM &&
+                       last / alN - baseAll / alN + 1 > (index_t)split)
+                  alN *= 2;
+                al0 = (baseAll / alN) * alN;
+                const index_t pieces = last / alN - baseAll / alN + 1;
+                myCnt = (part < pieces) ? ((pieces - part + split - 1) / split) * tokCapM : 0;
+              }
+            }
             for (index_t cs = 0; cs < myCnt; cs += tokCapM) {
               int cc = (int)((cs + tokCapM <= myCnt) ? tokCapM : (myCnt - cs));
               index_t ab = baseAll + myBeg + cs;
+              if constexpr (kMetaAl) {
+                if (alN > 0) {
+                  const index_t s0 = al0 + ((index_t)part + (cs / tokCapM) * split) * alN;
+                  const index_t hi = baseAll + cntAll;
+                  ab = (s0 < baseAll) ? baseAll : s0;
+                  cc = (int)(((s0 + alN < hi) ? s0 + alN : hi) - ab);
+                }
+              }
               if (ab + cc > recvCapM) continue;
               if (ab + cc > _stgCapM) continue;
               const int nIdxB = cc * tkM, nWtB = cc * tkM;
@@ -1957,21 +2253,48 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
                 if (laneId + 2 * WS < nV) _cuS2 = qS[laneId + 2 * WS];
                 if (laneId + 3 * WS < nV) _cuS3 = qS[laneId + 3 * WS];
               }
-#define _MHT_REM(dstp, glbp, hd, bd, ntot)                                         \
-  do {                                                                             \
-    for (int i = laneId; i < (hd); i += WS) (dstp)[i] = (glbp)[i];                 \
-    for (int i = (hd) + (bd) + laneId; i < (ntot); i += WS) (dstp)[i] = (glbp)[i]; \
+              [[maybe_unused]] int* const tE = tS + ((spS.body + 31) & ~31);
+              [[maybe_unused]] gfx1250_TDM_GROUP1 _endG[kMetaAl ? 8 : 1];
+              [[maybe_unused]] int _endN[kMetaAl ? 8 : 1];
+              [[maybe_unused]] int* _endD[kMetaAl ? 8 : 1];
+              [[maybe_unused]] bool _endAny = false;
+              if constexpr (kMetaAl) {
+#pragma unroll
+                for (int k = 0; k < 8; ++k) _endN[k] = 0;
+              }
+              auto _endLd = [&](int k, int* d, int* g, int lo, int hi) {
+                const int len = hi - lo;
+                const int ev = (alN > 0 && len >= 4 && len <= kMetaEndInts) ? (len & ~1) : 0;
+                _endN[k] = ev;
+                _endD[k] = d + lo;
+                if (ev > 0) {
+                  _endG[k] = TdmSplitShape(TdmSplit128{0, ev, 0, ev / 2, 2});
+                  TdmIssueLoad<int>(tE + k * kMetaEndInts, g + lo, _endG[k]);
+                  _endAny = true;
+                }
+                for (int i = lo + ev + laneId; i < hi; i += WS) d[i] = g[i];
+              };
+#define _MHT_REM(k, dstp, glbp, hd, bd, ntot)                                                  \
+  do {                                                                                         \
+    if constexpr (kMetaAl) {                                                                   \
+      _endLd((k), reinterpret_cast<int*>(dstp), reinterpret_cast<int*>(glbp), 0, (hd));        \
+      _endLd((k) + 1, reinterpret_cast<int*>(dstp), reinterpret_cast<int*>(glbp), (hd) + (bd), \
+             (ntot));                                                                          \
+    } else {                                                                                   \
+      for (int i = laneId; i < (hd); i += WS) (dstp)[i] = (glbp)[i];                           \
+      for (int i = (hd) + (bd) + laneId; i < (ntot); i += WS) (dstp)[i] = (glbp)[i];           \
+    }                                                                                          \
   } while (0)
               if (!_cu)
-                _MHT_REM(reinterpret_cast<int*>(dI), reinterpret_cast<int*>(sI), spI.head, spI.body,
-                         nIdxB);
+                _MHT_REM(0, reinterpret_cast<int*>(dI), reinterpret_cast<int*>(sI), spI.head,
+                         spI.body, nIdxB);
               if (!_cu && dW)
-                _MHT_REM(reinterpret_cast<int*>(dW), reinterpret_cast<int*>(sW), spW.head, spW.body,
-                         nWtB);
-              if (!_cu) _MHT_REM(dR, sR, spR.head, spR.body, cc);
+                _MHT_REM(2, reinterpret_cast<int*>(dW), reinterpret_cast<int*>(sW), spW.head,
+                         spW.body, nWtB);
+              if (!_cu) _MHT_REM(4, dR, sR, spR.head, spR.body, cc);
               if (dS && !_scu)
-                _MHT_REM(reinterpret_cast<int*>(dS), reinterpret_cast<int*>(sS), spS.head, spS.body,
-                         nScB);
+                _MHT_REM(6, reinterpret_cast<int*>(dS), reinterpret_cast<int*>(sS), spS.head,
+                         spS.body, nScB);
 #undef _MHT_REM
               if (_cu) {
                 int* const eI = reinterpret_cast<int*>(dI);
@@ -1993,13 +2316,18 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
                 }
                 _mDirect = true;
               }
-              if (spI.body || spW.body || spR.body || spS.body ||
+              if (spI.body || spW.body || spR.body || spS.body || (kMetaAl && _endAny) ||
                   (_cu && !_pfSent && _pfN > 0 && _pfDst != nullptr)) {
                 __builtin_amdgcn_s_wait_tensorcnt(0);
                 if (spI.body) TdmIssueStore<int>(reinterpret_cast<int*>(dI + spI.head), tI, gI);
                 if (spW.body) TdmIssueStore<int>(reinterpret_cast<int*>(dW + spW.head), tW, gW);
                 if (spR.body) TdmIssueStore<int>(reinterpret_cast<int*>(dR + spR.head), tR, gR);
                 if (spS.body) TdmIssueStore<int>(reinterpret_cast<int*>(dS + spS.head), tS, gS);
+                if constexpr (kMetaAl) {
+#pragma unroll
+                  for (int k = 0; k < 8; ++k)
+                    if (_endN[k] > 0) TdmIssueStore<int>(_endD[k], tE + k * kMetaEndInts, _endG[k]);
+                }
                 if (!_pfSent && _pfN > 0 && _pfDst != nullptr) {
                   const int _mTokB = (int)(hiddenDim * sizeof(T));
                   TdmIssueStore<int>(reinterpret_cast<int*>(_pfDst + (size_t)_pfSlot0 * hiddenDim),
@@ -2063,7 +2391,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
           constexpr int A = __HIP_MEMORY_SCOPE_AGENT;
           unsigned* const ctr = EpResAt<npes, unsigned>(kEpPinCtrOff);
           unsigned* const flg = EpResAt<npes, unsigned>(kEpPinCtrOff + 4);
-          if (__hip_atomic_fetch_add(ctr, 1u, R, A) == gridDim.x - 1u) {
+          if (__hip_atomic_fetch_add(ctr, 1u, R, A) == EpSendGrid<kCfg>() - 1u) {
             __scoped_atomic_thread_fence(__ATOMIC_ACQ_REL, A);
             __hip_atomic_store(ctr, 0u, R, A);
             __hip_atomic_store(flg, resSeq, R, A);
@@ -2095,7 +2423,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
           constexpr int A = __HIP_MEMORY_SCOPE_AGENT;
           const int p = (int)blockIdx.x % npes;
           const int kq = (int)blockIdx.x / npes;
-          const int nq = (int)gridDim.x / npes;
+          const int nq = (int)EpSendGrid<kCfg>() / npes;
           const unsigned long long pw = __hip_atomic_load(EpResPub<npes>(p), R, A);
           if ((unsigned)(pw >> 32) != resSeq) __builtin_trap();
           const index_t rb = (index_t)__builtin_amdgcn_readfirstlane((unsigned)pw);
@@ -2288,7 +2616,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
           if (dOn) {
             constexpr unsigned kNone = 0xFFFFFFFFu;
             constexpr int kSt = 4;
-            if (lim > (index_t)(1 << 24) || gridDim.x % npes != 0) __builtin_trap();
+            if (lim > (index_t)(1 << 24) || EpSendGrid<kCfg>() % npes != 0) __builtin_trap();
             index_t vRb = 0, vN = 0;
             if (laneId < npes) {
               const unsigned long long pq = __hip_atomic_load(EpResPub<npes>((int)laneId), R, A);
@@ -2611,6 +2939,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
           }
         }
       } else {
+        [[maybe_unused]] std::conditional_t<kCfg.cardDedup, EpCardFwd, int> _cardHeld{};
         if constexpr (kPlainMeta) {
           if (_metaPlain) {
             const int nPay = warpNum - kPM;
@@ -2634,6 +2963,13 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
                 index_t flat = __shfl(flatMe, l);
                 index_t destPe = EpPeFromFlat<kCfg>(flat);
                 index_t destTokId = EpLocalTokFromFlat<kCfg>(flat);
+                if constexpr (kCfg.cardDedup) {
+                  if (EpCardSkip<kCfg>(args, win, myPe, tok, flatMe, peMe, validMe, destPe,
+                                       destTokId, l, _cardHeld)) {
+                    _mDirect = true;
+                    continue;
+                  }
+                }
                 if (!loadWaited) {
                   __builtin_amdgcn_s_wait_tensorcnt(0);
                   loadWaited = true;
@@ -2642,6 +2978,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
                 TdmIssueStore<T>(_dbase + (size_t)destTokId * hiddenDim, _tdmTile, _tdmG1);
               }
               __builtin_amdgcn_s_wait_tensorcnt(0);
+              if constexpr (kCfg.cardPullBlocks > 0) EpCardFwdFlush<kCfg>(args, win, _cardHeld);
             }
           }
         }
@@ -2652,7 +2989,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
               const unsigned* const ready = EpResAt<npes, unsigned>(kEpGDynReadyOff);
               unsigned spin = 0;
               while (__hip_atomic_load(ready, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) !=
-                     gridDim.x) {
+                     EpSendGrid<kCfg>()) {
                 if (++spin > (1u << 24)) __builtin_trap();
                 __builtin_amdgcn_s_sleep(1);
               }
@@ -2728,6 +3065,13 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
               index_t flat = __shfl(flatMe, l);
               index_t destPe = EpPeFromFlat<kCfg>(flat);
               index_t destTokId = EpLocalTokFromFlat<kCfg>(flat);
+              if constexpr (kCfg.cardDedup) {
+                if (EpCardSkip<kCfg>(args, win, myPe, tok, flatMe, peMe, validMe, destPe, destTokId,
+                                     l, _cardHeld)) {
+                  _mDirect = true;
+                  continue;
+                }
+              }
               if (!loadWaited) {
                 if (!kPayFirst || !__builtin_amdgcn_readfirstlane((int)(_payPre && _mPend)))
                   __builtin_amdgcn_s_wait_tensorcnt(0);
@@ -2763,6 +3107,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
               }
             }
             __builtin_amdgcn_s_wait_tensorcnt(0);
+            if constexpr (kCfg.cardPullBlocks > 0) EpCardFwdFlush<kCfg>(args, win, _cardHeld);
             _payPre = false;
           }
         }
@@ -2842,7 +3187,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
 
   // atomicAdd returns the pre-increment value, so the gridDim.x + 1 draws read
   // 0 .. gridDim.x: the highest ticket, not the counter's final value.
-  const unsigned kHighestTicket = static_cast<unsigned>(gridDim.x);
+  const unsigned kHighestTicket = EpSendGrid<kCfg>();
   const bool holdsHighestTicket =
       (warpId == 0) && (arriveTicket == kHighestTicket || drainTicket == kHighestTicket);
   if (holdsHighestTicket) {
@@ -2906,6 +3251,12 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
       *args.totalRecvTokenNum = myRecv;
       EpTokOff(args, args.rank)[0] = 0;
     }
+    if constexpr (kCfg.cardPullBlocks > 0) {
+      __scoped_atomic_thread_fence(__ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_SYSTEM);
+      if (laneId == 0)
+        __hip_atomic_store(EpCardDone<kCfg>(args, win), 1u, __ATOMIC_RELAXED,
+                           __HIP_MEMORY_SCOPE_AGENT);
+    }
   }
 }
 
@@ -2918,6 +3269,13 @@ __device__ __forceinline__ void EpCrossDeviceBarrier1250x(EpArgs args, bool need
 
   if (needGridRendezvous) __syncthreads();
   const unsigned long long phase = args.xdbFlag[blockIdx.x];
+  auto bumpEpochs = [&]() {
+    if (thdId == 0) args.xdbFlag[blockIdx.x] = phase + 1;
+    if (blockIdx.x == 0) {
+      for (int b = (int)gridDim.x + thdId; b < EpXdbFlagSlots; b += (int)blockDim.x)
+        args.xdbFlag[b] = phase + 1;
+    }
+  };
 
   if (needGridRendezvous) {
     unsigned _gridArvl = 0;
@@ -2945,11 +3303,6 @@ __device__ __forceinline__ void EpCrossDeviceBarrier1250x(EpArgs args, bool need
     __hip_atomic_store(EpPeer<unsigned long long>(win, globalThdId, args.offXdb) + args.rank, phase,
                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
   }
-  if (thdId == 0) args.xdbFlag[blockIdx.x] = phase + 1;
-  if (blockIdx.x == 0) {
-    for (int b = (int)gridDim.x + thdId; b < EpXdbFlagSlots; b += (int)blockDim.x)
-      args.xdbFlag[b] = phase + 1;
-  }
 
   if constexpr (npes <= 8) {
     if (!needGridRendezvous) {
@@ -2959,6 +3312,7 @@ __device__ __forceinline__ void EpCrossDeviceBarrier1250x(EpArgs args, bool need
           __builtin_amdgcn_s_sleep(MORI_COMB_BARSLEEP);
       }
       __syncthreads();
+      bumpEpochs();
       return;
     }
   }
@@ -2984,6 +3338,7 @@ __device__ __forceinline__ void EpCrossDeviceBarrier1250x(EpArgs args, bool need
     __syncthreads();
   }
   __syncthreads();
+  bumpEpochs();
 }
 
 template <EpCfg kCfg>
@@ -3024,13 +3379,13 @@ __device__ __forceinline__ void EpFp4CrossDeviceBarrier1250x(EpArgs args, bool n
     } else if (globalThdId < npes) {
       signalPeer(globalThdId, false);
     }
-    bumpEpochs();
     if (thdId < npes) {
       unsigned long long* slot = EpLocal<unsigned long long>(win, args.offXdb) + thdId;
       while (__hip_atomic_load(slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < phase)
         __builtin_amdgcn_s_sleep(MORI_COMB_BARSLEEP);
     }
     __syncthreads();
+    bumpEpochs();
   } else {
     if (needGridRendezvous) {
       unsigned _gridArvl = 0;
@@ -3046,7 +3401,6 @@ __device__ __forceinline__ void EpFp4CrossDeviceBarrier1250x(EpArgs args, bool n
       __syncthreads();
     }
     if (globalThdId < npes) signalPeer(globalThdId, needGridRendezvous);
-    bumpEpochs();
 
     unsigned int* fanLines = reinterpret_cast<unsigned int*>(args.combineBarrierFan);
     const unsigned int fanEpoch = static_cast<unsigned int>(phase);
@@ -3069,6 +3423,7 @@ __device__ __forceinline__ void EpFp4CrossDeviceBarrier1250x(EpArgs args, bool n
       __syncthreads();
     }
     __syncthreads();
+    bumpEpochs();
   }
 }
 
@@ -3079,14 +3434,15 @@ typedef unsigned EpU32x2 __attribute__((ext_vector_type(2)));
 
 template <EpCfg kCfg>
 struct EpFp4Wire {
+  static constexpr bool kBf16 = kCfg.combineBf16Push;
   static constexpr bool kF32Scale = kCfg.combineFp4F32Scale;
   static constexpr bool kFp8 = kCfg.combineFp8;
   static constexpr int kTokB = EpTokenBytes(kCfg);
   static constexpr int kQGroup = kF32Scale ? 128 : 32;
-  static constexpr int kPayB = kFp8 ? kCfg.hiddenDim : kCfg.hiddenDim / 2;
+  static constexpr int kPayB = kBf16 ? kTokB : kFp8 ? kCfg.hiddenDim : kCfg.hiddenDim / 2;
   // Payload bytes of the 32 elements one lane reduces per pass.
-  static constexpr int kLaneB = kFp8 ? 32 : 16;
-  static constexpr int kScB = kCfg.hiddenDim / kQGroup * (kF32Scale ? 4 : 1);
+  static constexpr int kLaneB = kBf16 ? 64 : kFp8 ? 32 : 16;
+  static constexpr int kScB = kBf16 ? 0 : kCfg.hiddenDim / kQGroup * (kF32Scale ? 4 : 1);
   static constexpr int kWireB = EpCombinePushWireBytes(kCfg);
   static constexpr int kWireDw = kWireB / 4;
   static constexpr int kCap = (EpCombine1250xLdsBudget / kCfg.warpPerBlock) / kWireB;
@@ -3113,7 +3469,18 @@ __device__ __forceinline__ EpFp4Lane<kCfg> EpFp4LoadLane(const char* const row, 
 template <EpCfg kCfg>
 __device__ __forceinline__ void EpFp4Accum(float (&acc)[32], const EpFp4Lane<kCfg>& p,
                                            const float s) {
-  if constexpr (EpFp4Wire<kCfg>::kFp8) {
+  if constexpr (EpFp4Wire<kCfg>::kBf16) {
+    (void)s;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const unsigned w[4] = {p.v[i].x, p.v[i].y, p.v[i].z, p.v[i].w};
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        acc[i * 8 + 2 * e] += __uint_as_float(w[e] << 16);
+        acc[i * 8 + 2 * e + 1] += __uint_as_float(w[e] & 0xFFFF0000u);
+      }
+    }
+  } else if constexpr (EpFp4Wire<kCfg>::kFp8) {
     const unsigned w[8] = {p.v[0].x, p.v[0].y, p.v[0].z, p.v[0].w,
                            p.v[1].x, p.v[1].y, p.v[1].z, p.v[1].w};
 #pragma unroll
@@ -3183,6 +3550,22 @@ constexpr bool EpFp4Ovl() {
          (kCfg.worldSize >= 8 ? (kCfg.warpPerBlock == 16 || kCfg.warpPerBlock == 24)
                               : kCfg.warpPerBlock == 24);
 }
+template <EpCfg kCfg>
+constexpr bool EpFp4Ovl4() {
+  if constexpr (EpFp4Ovl<kCfg>() && kCfg.worldSize < 8 && !kCfg.cardCombine)
+    return !EpFp4Wire<kCfg>::kBf16;
+  return false;
+}
+// The role index of a wave in the four-rank overlapped push, whose roles 0-7 produce, 8-11 store
+// and 12-23 reduce. While a wave has remote stores in flight, the global loads of the waves eight
+// below and eight above it in the block are held back. Swapping quads 1 and 4 keeps the store
+// waves on 8-11 and makes their neighbors at that distance (0-3, 16-19) producers, whose loads
+// are TDM loads issued a row ahead; the reducers, which wait on each of their loads, run on 4-7,
+// 12-15 and 20-23.
+__device__ __forceinline__ int EpFp4Ovl4Role(const int warpId) {
+  const int quad = warpId >> 2;
+  return quad == 1 || quad == 4 ? warpId ^ 20 : warpId;
+}
 // A token lands one row per distinct destination rank of its top-k experts.
 template <EpCfg kCfg>
 constexpr int EpFp4Rows() {
@@ -3211,6 +3594,7 @@ __device__ __forceinline__ int EpFp4LandTo(const EpArgs& args, int npes, int lan
   return laneId < npes ? args.destPeTokenCounter[npes + laneId] : 0;
 }
 constexpr int EpFp4PermMax = 2048;
+constexpr int kEpCardSplitUnits = 8;
 template <EpCfg kCfg>
 constexpr size_t EpFp4PendOff() {
   return (size_t)EpCombine1250xLdsBudget - (size_t)EpFp4PermMax * 2 - (size_t)kCfg.warpPerBlock * 4;
@@ -3227,6 +3611,17 @@ struct EpFp4Item {
 
 template <EpCfg kCfg>
 using EpFp4First = std::conditional_t<EpCombinePush(kCfg), EpFp4Item<kCfg>, char>;
+
+__device__ __forceinline__ uint4 EpBf16x8Add(const uint4 a, const uint4 b) {
+  const unsigned x[4] = {a.x, a.y, a.z, a.w}, y[4] = {b.x, b.y, b.z, b.w};
+  unsigned o[4];
+#pragma unroll
+  for (int e = 0; e < 4; ++e)
+    o[e] = MoriPackTo2<hip_bfloat16>(
+        __uint_as_float(x[e] << 16) + __uint_as_float(y[e] << 16),
+        __uint_as_float(x[e] & 0xFFFF0000u) + __uint_as_float(y[e] & 0xFFFF0000u));
+  return make_uint4(o[0], o[1], o[2], o[3]);
+}
 
 template <EpCfg kCfg, typename T>
 __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
@@ -3269,9 +3664,11 @@ __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
   // kSegMin rows a block, fewer warps quantizing costs more than the merged stores save, and the
   // per-warp runs below take over.
   constexpr bool kOvlp = EpFp4Ovl<kCfg>();
+  constexpr bool kOvl4 = EpFp4Ovl4<kCfg>();
   constexpr int kSegK =
-      (kOvlp || (kCfg.worldSize >= 8 && (kCfg.warpPerBlock == 8 || kCfg.warpPerBlock == 16))) ? 6
-                                                                                              : 0;
+      (kOvlp || (kCfg.worldSize >= 8 && (kCfg.warpPerBlock == 8 || kCfg.warpPerBlock == 16)))
+          ? (W::kBf16 && kCfg.cardCombine ? 2 : (kOvl4 ? (W::kFp8 ? 5 : 8) : 6))
+          : 0;
   // The overlapped path sends with half the block, four of them store waves: a 24-warp block runs
   // a second producer on every SIMD -- a producer is bound by its own dependent chains and LDS
   // reads, not by the SIMD's issue rate -- and twelve reducing waves.
@@ -3285,13 +3682,25 @@ __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
   // producers (16 warps) the producers bound it and the depth does not matter.
   constexpr int kSegL = (kOvlp && kCfg.warpPerBlock == 24) ? 1 : 4;
   constexpr int kSegMin = 64;
+  constexpr bool kCard = kCfg.cardCombine;
+  constexpr int kCardWideRows = 96;
+  constexpr int kStg = kCard ? 2 : 1;
   constexpr int kSegLds = kOvlp ? (int)EpFp4PendOff<kCfg>() : EpCombine1250xLdsBudget;
+  constexpr int kSegStg = W::kBf16 && !kCard ? 0 : kStg * kSegP;
   constexpr int kSegNb =
-      kSegK > 0 ? (kSegLds - kSegP * kTokB) / (kSegK * kWireB + (2 + kSegK) * 4) : 0;
+      kSegK > 0 ? (kSegLds - kSegStg * kTokB) / (kSegK * kWireB + (2 + kSegK) * 4) : 0;
   constexpr bool kSeg = kSegK > 0 && kSegK <= 15 && kSegL <= 8 && kSegNb >= 2;
+  static_assert(!kCard || (kOvlp && kSeg),
+                "Cfg.cardCombine needs the overlapped split send (EpCardCombineOk)");
+  static_assert(EpFp4PermMax >= EpCardCombineRowsMax, "the host bounds a block's rows by this");
+  static_assert(!W::kBf16 || (kOvlp && kSeg), "the bf16 wire runs only the overlapped split send");
+  static_assert(!kOvl4 || kSegL == 1,
+                "the row-by-row producers leave cpe unset: their store waves must read each row's "
+                "destination from the map, as they do with one chunk in flight (kKeep)");
 
   const int laneId = threadIdx.x & (WS - 1);
-  const int warpId = __builtin_amdgcn_readfirstlane((int)(threadIdx.x / WS));
+  const int warpId = kOvl4 ? EpFp4Ovl4Role(__builtin_amdgcn_readfirstlane((int)(threadIdx.x / WS)))
+                           : __builtin_amdgcn_readfirstlane((int)(threadIdx.x / WS));
   const unsigned long long win = args.window;
   extern __shared__ char sharedMem[];
 
@@ -3311,27 +3720,37 @@ __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
     const unsigned a2 = (unsigned)__builtin_amdgcn_update_dpp(0, (int)amax, 0x4e, 0xf, 0xf, false);
     return amax > a2 ? amax : a2;
   };
-  // Writes a group's payload and returns its scale byte. The e8m0 scale is the smallest power of
-  // two that brings the group's amax within the format's largest value: 6 for e2m1, 448 for e4m3.
-  auto qgrp = [&](unsigned char* const d, const int i, const uint4 x) {
-    const int u = i * WS + laneId;
+  using QV = std::conditional_t<W::kFp8, EpU32x2, unsigned>;
+  // Quantizes a group: returns its payload and sets s to its scale byte. The e8m0 scale is the
+  // smallest power of two that brings the group's amax within the format's largest value: 6 for
+  // e2m1, 448 for e4m3.
+  auto qgrpReg = [&](const uint4 x, unsigned& s) -> QV {
     const unsigned amax = grpAmax(x);
     if constexpr (W::kFp8) {
       const int e8 = (((int)(amax & 0x7FFFu) + 0x1F) >> 7) - 8;
       const int se = (e8 < 1 ? 1 : e8) - 127;
       const float sc = __uint_as_float((unsigned)(127 + se) << 23);
-      *reinterpret_cast<EpU32x2*>(d + (size_t)u * 8) =
-          __builtin_amdgcn_cvt_scalef32_pk8_fp8_bf16(__builtin_bit_cast(EpBf16x8, x), sc);
-      return (unsigned char)(se + 127);
+      const QV q = __builtin_amdgcn_cvt_scalef32_pk8_fp8_bf16(__builtin_bit_cast(EpBf16x8, x), sc);
+      s = (unsigned)(se + 127);
+      return q;
     } else {
       const int e8 = (((int)(amax & 0x7FFFu) + 0x3F) >> 7) - 2;
       const int se = (e8 < 1 ? 1 : e8) - 127;
       const float sc = __uint_as_float((unsigned)(127 + (se < -126 ? -126 : se)) << 23);
-      const unsigned q =
+      const QV q =
           (unsigned)__builtin_amdgcn_cvt_scalef32_pk8_fp4_bf16(__builtin_bit_cast(EpBf16x8, x), sc);
-      *reinterpret_cast<unsigned*>(d + (size_t)u * 4) = q;
-      return (unsigned char)(se + 127);
+      s = (unsigned)(se + 127);
+      return q;
     }
+  };
+  auto qput = [&](unsigned char* const d, const int i, const QV q) {
+    *reinterpret_cast<QV*>(d + (size_t)(i * WS + laneId) * sizeof(QV)) = q;
+  };
+  // Writes a group's payload and returns its scale byte.
+  auto qgrp = [&](unsigned char* const d, const int i, const uint4 x) {
+    unsigned s;
+    qput(d, i, qgrpReg(x, s));
+    return (unsigned char)s;
   };
   auto qscale = [&](unsigned char* const d, const int i, const unsigned char s) {
     d[kPayB + i * (WS / 4) + (laneId >> 2)] = s;
@@ -3383,7 +3802,10 @@ __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
     }
   };
   auto quantRow = [&](unsigned char* const d, const uint4(&xs)[kLd]) {
-    if constexpr (W::kF32Scale) {
+    if constexpr (W::kBf16) {
+#pragma unroll
+      for (int i = 0; i < kLd; ++i) reinterpret_cast<uint4*>(d)[i * WS + laneId] = xs[i];
+    } else if constexpr (W::kF32Scale) {
       qrowF32(d, xs);
     } else {
 #pragma unroll
@@ -3474,36 +3896,59 @@ __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
   const int nbRows = (int)gridDim.x;
   const int stride = nbRows * kCfg.warpPerBlock * C;
   const int rowStep = nbRows * kCfg.warpPerBlock;
-  auto segSend = [&](auto segTot, const int perBlk) {
+  auto segSend = [&](auto segTot, const int perBlk, auto wideTag) {
+    constexpr bool kWide = decltype(wideTag)::value;
     const int tot = segTot;
-    const int rb = (int)blockIdx.x * perBlk;
-    const int re = min(rb + perBlk, tot);
-    const int nCh = rb < re ? (re - rb + kSegK - 1) / kSegK : 0;
+    [[maybe_unused]] const int nBlk = (int)gridDim.x;
+    const int rb = kWide ? 0 : (int)blockIdx.x * perBlk;
+    const int re = kWide ? (int)((unsigned)(tot - (int)blockIdx.x + nBlk - 1) / (unsigned)nBlk)
+                         : min(rb + perBlk, tot);
+    [[maybe_unused]] const int rot = kWide ? (int)(blockIdx.x * (unsigned)re / (unsigned)nBlk) : 0;
+    auto rowAt = [&](const int p) -> int {
+      if constexpr (kWide) {
+        const int q = p + rot;
+        return (int)blockIdx.x + (q < re ? q : q - re) * nBlk;
+      } else {
+        return p;
+      }
+    };
+    int nCh = rb < re ? (re - rb + kSegK - 1) / kSegK : 0;
+    int rEnd = re;
+    [[maybe_unused]] int nOwn = 0;
     unsigned char* const ringB = reinterpret_cast<unsigned char*>(sharedMem);
     unsigned char* const stgB = ringB + (size_t)kSegNb * kSegK * kWireB;
-    int* const rdy = reinterpret_cast<int*>(stgB + (size_t)kSegP * kTokB);
+    int* const rdy = reinterpret_cast<int*>(stgB + (size_t)kSegStg * kTokB);
     int* const fre = rdy + kSegNb;
     int* const cpe = fre + kSegNb;
-    static_assert((size_t)kSegNb * kSegK * kWireB + (size_t)kSegP * kTokB +
+    static_assert((size_t)kSegNb * kSegK * kWireB + (size_t)kSegStg * kTokB +
                           (size_t)(2 + kSegK) * kSegNb * 4 <=
                       (size_t)EpCombine1250xLdsBudget,
                   "the split send's ring, staging rows and flags must fit the LDS budget");
     // Slot flags hold chunk + 1: rdy once the chunk is quantized, fre once its stores are done.
+    // Under kOvl4 each producer writes single rows, and rdy counts the rows in the slot instead:
+    // producers add to it, and a store wave trusts it, only once fre shows the slot's previous
+    // chunk retired, so retire() must zero rdy before it advances fre.
     [[maybe_unused]] const unsigned long long ovlEp = kOvlp ? args.xdbFlag[blockIdx.x] : 0ull;
     constexpr int kPermMax = EpFp4PermMax;
     constexpr size_t kPermOff = (size_t)EpCombine1250xLdsBudget - (size_t)kPermMax * 2;
-    static_assert(!kOvlp || (size_t)kSegNb * kSegK * kWireB + (size_t)kSegP * kTokB +
+    static_assert(!kOvlp || (size_t)kSegNb * kSegK * kWireB + (size_t)kSegStg * kTokB +
                                     (size_t)(2 + kSegK) * kSegNb * 4 <=
                                 EpFp4PendOff<kCfg>(),
                   "the sort table and pending words must fit behind the split send's LDS");
     constexpr int kG = 8;
+    constexpr int kGc = kG + (kCard ? 1 : 0);
     constexpr int kSortW = kCfg.warpPerBlock;
-    static_assert(!kOvlp || (size_t)kSegNb * kSegK * kWireB >= (size_t)kSortW * kG * 4,
+    static_assert(!kOvlp || (size_t)kSegNb * kSegK * kWireB >= (size_t)kSortW * kGc * 4,
                   "the ring holds every warp's group counts for the sort");
     [[maybe_unused]] unsigned short* const perm =
         reinterpret_cast<unsigned short*>(sharedMem + kPermOff);
     [[maybe_unused]] const bool sorted = kOvlp && re - rb <= kPermMax;
+    [[maybe_unused]] index_t* const cardFwd =
+        kCard ? EpLocal<index_t>(win, args.offFwdMap) : nullptr;
+    [[maybe_unused]] index_t* const cardRev =
+        kCard ? EpLocal<index_t>(win, args.offFwdMap + EpCardRevOff(kCfg)) : nullptr;
     if constexpr (kOvlp) {
+      if (kCard && !sorted && rb < re) __builtin_trap();
       // Every warp sorts one contiguous run of the block's 32-row chunks: it counts its rows a
       // group, the counts of all warps meet at the head of the ring -- which no row reaches before
       // the sort is done -- and each warp scatters its rows from the offsets the warps before it
@@ -3520,48 +3965,77 @@ __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
         const int c1 = min(c0 + per, nIt);
         const float gMul = (float)kG / (float)max(1, args.numTokens);
         int g[kItW];
+        [[maybe_unused]] bool sibOf[kItW];
 #pragma unroll
         for (int j = 0; j < kItW; ++j) {
-          const int r = rb + (c0 + j) * WS + laneId;
-          g[j] = c0 + j < c1 && r < re ? map0[r] : -1;
+          const int q = rb + (c0 + j) * WS + laneId;
+          const int r = rowAt(q);
+          g[j] = c0 + j < c1 && q < re ? map0[r] : -1;
+          if constexpr (kWide) sibOf[j] = false;
+          if constexpr (kCard) {
+            if (g[j] >= 0) {
+              if (cardFwd[r] < 0) {
+                g[j] = -1;
+              } else if (cardRev[r] > 0) {
+                if constexpr (kWide)
+                  sibOf[j] = true;
+                else
+                  g[j] = -2;
+              }
+            }
+          }
         }
-        int off[kG];
+        int off[kGc];
 #pragma unroll
-        for (int k = 0; k < kG; ++k) off[k] = 0;
+        for (int k = 0; k < kGc; ++k) off[k] = 0;
 #pragma unroll
         for (int j = 0; j < kItW; ++j) {
-          g[j] = g[j] < 0 ? kG : min(kG - 1, (int)((float)(g[j] % kCfg.maxTokPerRank) * gMul));
+          if constexpr (kCard) {
+            g[j] = g[j] == -1   ? kGc
+                   : g[j] == -2 ? kG
+                                : min(kG - 1, (int)((float)(g[j] % kCfg.maxTokPerRank) * gMul));
+          } else {
+            g[j] = g[j] < 0 ? kG : min(kG - 1, (int)((float)(g[j] % kCfg.maxTokPerRank) * gMul));
+          }
 #pragma unroll
-          for (int k = 0; k < kG; ++k) off[k] += __popcll(__ballot(g[j] == k));
+          for (int k = 0; k < kGc; ++k) off[k] += __popcll(__ballot(g[j] == k));
         }
         int* const hist = reinterpret_cast<int*>(ringB);
         int mine = 0;
 #pragma unroll
-        for (int k = 0; k < kG; ++k) mine = laneId == k ? off[k] : mine;
-        if (laneId < kG) hist[warpId * kG + laneId] = mine;
+        for (int k = 0; k < kGc; ++k) mine = laneId == k ? off[k] : mine;
+        if (laneId < kGc) hist[warpId * kGc + laneId] = mine;
         __syncthreads();
         int tot = 0, pre = 0;
 #pragma unroll
         for (int ow = 0; ow < kSortW; ++ow) {
-          const int c = hist[ow * kG + (laneId & (kG - 1))];
+          const int c = hist[ow * kGc + (kCard ? laneId % kGc : (laneId & (kG - 1)))];
           tot += c;
           pre += ow < warpId ? c : 0;
         }
         int run = 0;
 #pragma unroll
-        for (int k = 0; k < kG; ++k) {
+        for (int k = 0; k < kGc; ++k) {
           off[k] = run + __builtin_amdgcn_readlane(pre, k);
           run += __builtin_amdgcn_readlane(tot, k);
+          if constexpr (kCard) {
+            if (k == kG - 1) nOwn = run;
+          }
+        }
+        if constexpr (kCard) {
+          rEnd = rb + run;
+          nCh = (run + kSegK - 1) / kSegK;
         }
         const unsigned long long below = (1ull << laneId) - 1ull;
 #pragma unroll
         for (int j = 0; j < kItW; ++j) {
           if (c0 + j >= c1) break;
 #pragma unroll
-          for (int k = 0; k < kG; ++k) {
+          for (int k = 0; k < kGc; ++k) {
             const unsigned long long m = __ballot(g[j] == k);
             if (g[j] == k)
-              perm[off[k] + __popcll(m & below)] = (unsigned short)((c0 + j) * WS + laneId);
+              perm[off[k] + __popcll(m & below)] =
+                  (unsigned short)(((c0 + j) * WS + laneId) | (kWide && sibOf[j] ? 0x8000 : 0));
             off[k] += __popcll(m);
           }
         }
@@ -3569,14 +4043,54 @@ __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
     }
     auto rowOf = [&](const int p) -> int {
       if constexpr (kOvlp)
-        return sorted ? rb + (int)perm[p - rb] : p;
+        return sorted ? rowAt(rb + (int)(perm[p - rb] & (kWide ? 0x7fff : 0xffff))) : p;
       else
         return p;
     };
     for (int i = (int)threadIdx.x; i < 2 * kSegNb; i += (int)blockDim.x) rdy[i] = 0;
     __syncthreads();
     if constexpr (kSegWarps < kCfg.warpPerBlock) {
-      if (warpId >= kSegWarps) return;
+      if (warpId >= kSegWarps) {
+        if constexpr (kCard) {
+          constexpr int kHandW = kCfg.warpPerBlock - kSegWarps;
+          const auto* const wdh = reinterpret_cast<const ::mori::cco::ccoWindowDevice*>(win);
+          const uint64_t hStride = (uint64_t)wdh->stride4G << 32;
+          unsigned char* const inBuf = reinterpret_cast<unsigned char*>(
+              wdh->winBase + (uint64_t)wdh->lsaRank * hStride + args.offOutTok);
+          unsigned long long* const sibFlag = reinterpret_cast<unsigned long long*>(
+              wdh->winBase + (uint64_t)(args.rank ^ 1) * hStride + args.offFwdMap +
+              EpCardFlagOff(kCfg));
+          const unsigned long long handEp = args.xdbFlag[blockIdx.x] + 1ull;
+          for (int g = rb + (warpId - kSegWarps) * WS; g < re; g += kHandW * WS) {
+            const int r = g + laneId;
+            const index_t f = r < re ? cardFwd[rowAt(r)] : 0;
+            const unsigned long long m = __ballot(f < 0);
+            if (m == 0ull) continue;
+            if (src != inBuf) {
+              for (unsigned long long mm = m; mm; mm &= mm - 1) {
+                const int l = __ffsll((long long)mm) - 1;
+                const uint4* const s4 =
+                    reinterpret_cast<const uint4*>(src + (size_t)rowAt(g + l) * kTokB);
+                uint4* const d4 = reinterpret_cast<uint4*>(inBuf + (size_t)rowAt(g + l) * kTokB);
+                _mori_v4i v[kLd];
+#pragma unroll
+                for (int k = 0; k < kLd; ++k)
+                  v[k] = reinterpret_cast<const _mori_v4i*>(s4)[k * WS + laneId];
+#pragma unroll
+                for (int k = 0; k < kLd; ++k)
+                  reinterpret_cast<_mori_v4i*>(d4)[k * WS + laneId] = v[k];
+              }
+            }
+            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if (f < 0) {
+              __hip_atomic_store(sibFlag + ((f & 0x7fffffff) - 1), handEp, __ATOMIC_RELAXED,
+                                 __HIP_MEMORY_SCOPE_SYSTEM);
+              cardFwd[rowAt(r)] = 0;
+            }
+          }
+        }
+        return;
+      }
     }
     const auto* const wd = reinterpret_cast<const ::mori::cco::ccoWindowDevice*>(win);
     char* const wBase = wd->winBase;
@@ -3584,19 +4098,126 @@ __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
     // Every wait below is on a chunk with a lower index, so a stall this long is a broken
     // handoff, not a slow peer: fail the launch instead of hanging it.
     constexpr unsigned kSpinMax = 1u << 26;
+    [[maybe_unused]] const unsigned long long cardEp =
+        kCard ? args.xdbFlag[blockIdx.x] + 1ull : 0ull;
     if (warpId < kSegP) {
       const int* const map =
           reinterpret_cast<const int*>(wBase + (uint64_t)wd->lsaRank * wStride + args.offRecvToSrc);
+      if constexpr (W::kBf16 && !kCard) {
+        for (int c = warpId; c < nCh; c += kSegP) {
+          const int r0 = rb + c * kSegK;
+          const int n = min(kSegK, re - r0);
+          const int slot = c % kSegNb;
+          const int rw = laneId < n ? rowOf(r0 + laneId) : 0;
+          const int pe = laneId < n ? map[rw] / kCfg.maxTokPerRank : -1;
+          if (c >= kSegNb) {
+            unsigned spin = 0;
+            while (__builtin_amdgcn_readfirstlane(__hip_atomic_load(
+                       fre + slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP)) !=
+                   c - kSegNb + 1) {
+              __builtin_amdgcn_s_sleep(1);
+              if (++spin > kSpinMax) __builtin_trap();
+            }
+          }
+          unsigned char* const ring = ringB + (size_t)slot * kSegK * kWireB;
+          for (int i = 0; i < n; ++i)
+            TdmIssueLoad<int>(reinterpret_cast<int*>(ring + (size_t)i * kWireB),
+                              reinterpret_cast<const int*>(
+                                  src + (size_t)__builtin_amdgcn_readlane(rw, i) * kTokB),
+                              TdmShape<int>((int)(kTokB / 4)));
+          if (laneId < kSegK) cpe[slot * kSegK + laneId] = pe;
+          asm volatile("s_wait_tensorcnt 0x0" ::: "memory");
+          asm volatile("s_wait_dscnt 0x0" ::: "memory");
+          if (laneId == 0)
+            __hip_atomic_store(rdy + slot, c + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+        }
+        return;
+      }
       unsigned char* const stg = stgB + (size_t)warpId * kTokB;
       auto loadRow = [&](int r) {
         TdmIssueLoad<int>(reinterpret_cast<int*>(stg),
                           reinterpret_cast<const int*>(src + (size_t)r * kTokB),
                           TdmShape<int>((int)(kTokB / 4)));
       };
-      if (warpId < nCh) loadRow(rowOf(rb + warpId * kSegK));
+      [[maybe_unused]] unsigned char* const stg2 = stgB + (size_t)(kSegP + warpId) * kTokB;
+      auto loadSib = [&](const int p, const int r) -> bool {
+        if constexpr (!kCard) {
+          return false;
+        } else {
+          if constexpr (kWide) {
+            if (__builtin_amdgcn_readfirstlane((int)perm[p - rb]) < 0x8000) return false;
+          } else {
+            if (p < rb + nOwn) return false;
+          }
+          const int sv = __builtin_amdgcn_readfirstlane(cardRev[r]);
+          EpGU64* const fl =
+              (EpGU64*)(EpLocal<unsigned long long>(win, args.offFwdMap + EpCardFlagOff(kCfg)) + r);
+          unsigned spin = 0;
+          while (!__builtin_amdgcn_readfirstlane((
+              int)(__hip_atomic_load(fl, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == cardEp))) {
+            __builtin_amdgcn_s_sleep(1);
+            if (++spin > kSpinMax) __builtin_trap();
+          }
+          __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+          const unsigned char* const sr =
+              reinterpret_cast<const unsigned char*>(wBase + (uint64_t)(args.rank ^ 1) * wStride +
+                                                     args.offOutTok) +
+              (size_t)(sv - 1) * kTokB;
+          TdmIssueLoad<int>(reinterpret_cast<int*>(stg2), reinterpret_cast<const int*>(sr),
+                            TdmShape<int>((int)(kTokB / 4)));
+          if (laneId == 0) cardRev[r] = 0;
+          return true;
+        }
+      };
+      if constexpr (kOvl4) {
+        const int nRows = rEnd - rb;
+        if (warpId < nRows) loadRow(rowOf(rb + warpId));
+        for (int r = warpId; r < nRows; r += kSegP) {
+          const int c = r / kSegK;
+          const int slot = c % kSegNb;
+          __builtin_amdgcn_s_wait_tensorcnt(0);
+          const uint4* const l = reinterpret_cast<const uint4*>(stg);
+          uint4 xs[kLd];
+#pragma unroll
+          for (int k = 0; k < kLd; ++k) xs[k] = l[k * WS + laneId];
+          asm volatile("s_wait_dscnt 0x0" ::: "memory");
+          if (r + kSegP < nRows) loadRow(rowOf(rb + r + kSegP));
+          QV qv[kLd];
+          unsigned qs[kLd];
+#pragma unroll
+          for (int i = 0; i < kLd; ++i) {
+            qv[i] = qgrpReg(xs[i], qs[i]);
+            asm volatile("" : "+v"(qv[i]), "+v"(qs[i]));
+          }
+          if (c >= kSegNb) {
+            unsigned spin = 0;
+            while (__builtin_amdgcn_readfirstlane(__hip_atomic_load(
+                       fre + slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP)) !=
+                   c - kSegNb + 1) {
+              __builtin_amdgcn_s_sleep(1);
+              if (++spin > kSpinMax) __builtin_trap();
+            }
+          }
+          unsigned char* const d = ringB + ((size_t)slot * kSegK + (size_t)(r % kSegK)) * kWireB;
+#pragma unroll
+          for (int i = 0; i < kLd; ++i) {
+            qput(d, i, qv[i]);
+            qscale(d, i, (unsigned char)qs[i]);
+          }
+          asm volatile("s_wait_dscnt 0x0" ::: "memory");
+          if (laneId == 0)
+            __hip_atomic_fetch_add(rdy + slot, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+        }
+        return;
+      }
+      [[maybe_unused]] bool sibNext = false;
+      if (warpId < nCh) {
+        loadRow(rowOf(rb + warpId * kSegK));
+        sibNext = loadSib(rb + warpId * kSegK, rowOf(rb + warpId * kSegK));
+      }
       for (int c = warpId; c < nCh; c += kSegP) {
         const int r0 = rb + c * kSegK;
-        const int n = min(kSegK, re - r0);
+        const int n = min(kSegK, rEnd - r0);
         const int slot = c % kSegNb;
         const int pe = laneId < n ? map[rowOf(r0 + laneId)] / kCfg.maxTokPerRank : -1;
         [[maybe_unused]] const int rw = kOvlp && laneId < n ? rowOf(r0 + laneId) : 0;
@@ -3617,14 +4238,26 @@ __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
           const uint4* const l = reinterpret_cast<const uint4*>(stg);
 #pragma unroll
           for (int k = 0; k < kLd; ++k) xs[k] = l[k * WS + laneId];
+          [[maybe_unused]] const bool sibNow = sibNext;
+          sibNext = false;
+          if constexpr (kCard) {
+            if (sibNow) {
+              const uint4* const l2 = reinterpret_cast<const uint4*>(stg2);
+#pragma unroll
+              for (int k = 0; k < kLd; ++k) xs[k] = EpBf16x8Add(xs[k], l2[k * WS + laneId]);
+            }
+          }
           asm volatile("s_wait_dscnt 0x0" ::: "memory");
           if (i + 1 < n) {
             if constexpr (kOvlp)
               loadRow(__builtin_amdgcn_readlane(rw, i + 1));
             else
               loadRow(rowOf(r0 + i + 1));
-          } else if (cNext < nCh)
+            sibNext = loadSib(r0 + i + 1, rowOf(r0 + i + 1));
+          } else if (cNext < nCh) {
             loadRow(rowOf(rb + cNext * kSegK));
+            sibNext = loadSib(rb + cNext * kSegK, rowOf(rb + cNext * kSegK));
+          }
           quantRow(ring + (size_t)i * kWireB, xs);
         }
         if (laneId < kSegK) cpe[slot * kSegK + laneId] = pe;
@@ -3655,7 +4288,7 @@ __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
         const int ch = s + head * kSegS;
         if constexpr (kOvlp) {
           const int r0c = rb + ch * kSegK;
-          const bool on = laneId < min(kSegK, re - r0c);
+          const bool on = laneId < min(kSegK, rEnd - r0c);
           const int pe = on ? (kKeep ? peF : cpe[(ch % kSegNb) * kSegK + laneId]) : 0;
           const int dl = __shfl(landFrom, pe);
           const int lr = on ? (kKeep ? rwF : rowOf(r0c + laneId)) + dl : 0;
@@ -3667,6 +4300,11 @@ __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
             __hip_atomic_store(f, ovlEp, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
           }
         }
+        if constexpr (kOvl4) {
+          if (laneId == 0)
+            __hip_atomic_store(rdy + ch % kSegNb, 0, __ATOMIC_RELAXED,
+                               __HIP_MEMORY_SCOPE_WORKGROUP);
+        }
         if (laneId == 0)
           __hip_atomic_store(fre + ch % kSegNb, ch + 1, __ATOMIC_RELAXED,
                              __HIP_MEMORY_SCOPE_WORKGROUP);
@@ -3677,14 +4315,20 @@ __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
         [[maybe_unused]] int rwN = 0, srcN = 0;
         if constexpr (kKeep) {
           const int r0p = rb + c * kSegK;
-          if (laneId < min(kSegK, re - r0p)) {
+          if (laneId < min(kSegK, rEnd - r0p)) {
             rwN = rowOf(r0p + laneId);
             srcN = mapG[rwN];
           }
         }
         unsigned spin = 0;
-        while (__builtin_amdgcn_readfirstlane(__hip_atomic_load(
-                   rdy + slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP)) != c + 1) {
+        while (kOvl4 ? (c >= kSegNb && __builtin_amdgcn_readfirstlane(__hip_atomic_load(
+                                           fre + slot, __ATOMIC_RELAXED,
+                                           __HIP_MEMORY_SCOPE_WORKGROUP)) != c - kSegNb + 1) ||
+                           __builtin_amdgcn_readfirstlane(__hip_atomic_load(
+                               rdy + slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP)) !=
+                               min(kSegK, rEnd - (rb + c * kSegK))
+                     : __builtin_amdgcn_readfirstlane(__hip_atomic_load(
+                           rdy + slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP)) != c + 1) {
           if (head < x) {
             retire();
           } else {
@@ -3695,7 +4339,7 @@ __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
         if (x - head >= kSegL) retire();
         if constexpr (kKeep) asm volatile("" : "+v"(srcN));
         const int r0 = rb + c * kSegK;
-        const int n = min(kSegK, re - r0);
+        const int n = min(kSegK, rEnd - r0);
         const int pe = kKeep ? (laneId < n ? srcN / kCfg.maxTokPerRank : -1)
                              : (laneId < kSegK ? cpe[slot * kSegK + laneId] : -1);
         [[maybe_unused]] const int rw =
@@ -3743,7 +4387,13 @@ __device__ __forceinline__ void EpFp4CombineSend(const EpArgs& args) {
     const int tot = args.totalRecvTokenNum[0];
     const int perBlk = (tot + (int)gridDim.x - 1) / (int)gridDim.x;
     if (kOvlp || perBlk >= kSegMin) {
-      segSend(tot, perBlk);
+      if constexpr (kCard) {
+        if (perBlk >= kCardWideRows) {
+          segSend(tot, perBlk, std::true_type{});
+          return;
+        }
+      }
+      segSend(tot, perBlk, std::false_type{});
       return;
     }
   }
@@ -3807,6 +4457,23 @@ struct EpNoHook {
   __device__ __forceinline__ void operator()() const {}
 };
 
+template <EpCfg kCfg>
+__device__ __forceinline__ bool EpCardFolded(const EpArgs& args, const int t, const int rpe) {
+  if constexpr (!kCfg.cardCombine) {
+    return false;
+  } else {
+    static_assert(kCfg.worldSize <= 32, "a rank a bit");
+    unsigned pres = 0;
+#pragma unroll
+    for (int k = 0; k < kCfg.numExpertPerToken; ++k) {
+      const int pk = __builtin_amdgcn_readlane(rpe, k);
+      pres |= pk >= 0 ? 1u << pk : 0u;
+    }
+    return rpe >= 0 && ((rpe ^ args.rank) >> 1) != 0 && (rpe & 1) != (t & 1) &&
+           ((pres >> (rpe ^ 1)) & 1u) != 0;
+  }
+}
+
 template <EpCfg kCfg, int kIpt = EpFp4Wire<kCfg>::kItemPass>
 __device__ __forceinline__ EpFp4Item<kCfg> EpFp4ReducePrep(const EpArgs& args, int it) {
   using W = EpFp4Wire<kCfg>;
@@ -3830,6 +4497,7 @@ __device__ __forceinline__ EpFp4Item<kCfg> EpFp4ReducePrep(const EpArgs& args, i
     const int pk = __shfl(rpe, k);
     if (k < laneId && pk == rpe) ok = false;
   }
+  ok = ok && !EpCardFolded<kCfg>(args, r.t, rpe);
   r.mask = __ballot(ok);
   const int l0 = r.mask ? __ffsll((long long)r.mask) - 1 : 0;
   unsigned long long mm = r.mask;
@@ -4100,6 +4768,7 @@ __device__ __forceinline__ void EpFp4ReduceWs(const EpArgs& args) {
         const int pk = __builtin_amdgcn_readlane(rpe, k);
         if (k < laneId && pk == rpe) ok = false;
       }
+      ok = ok && !EpCardFolded<kCfg>(args, tb + i, rpe);
       unsigned long long mm = __ballot(ok);
       const int n = __popcll(mm);
       while (m - lo >= kQL || head + n - tail > kRingL) {
@@ -4260,7 +4929,7 @@ __device__ __forceinline__ void EpFp4CombineReduce(const EpArgs& args,
 
 template <EpCfg kCfg, typename T>
 __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Item<kCfg>& r,
-                                              const int t) {
+                                              const int t, const int p0 = 0, const int pn = 0) {
   using W = EpFp4Wire<kCfg>;
   constexpr int WS = kCfg.waveSize;
   constexpr int kRows = EpFp4Rows<kCfg>();
@@ -4271,8 +4940,63 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
   const int nr = __builtin_amdgcn_readfirstlane(__popcll(r.mask));
   unsigned char* const orow =
       reinterpret_cast<unsigned char*>(args.outTokenBuf) + (size_t)t * W::kTokB;
+  if constexpr (W::kBf16 && kCfg.warpPerBlock == 24 && kRows > 4) {
+    constexpr int kHalfPass = kCfg.hiddenDim / (16 * WS);
 #pragma unroll 1
-  for (int p = 0; p < kPass; ++p) {
+    for (int p = 0; p < kHalfPass; ++p) {
+      const int g = p * WS + laneId;
+      uint4 pk[kRows][2];
+#pragma unroll
+      for (int j = 0; j < kRows; ++j) {
+        if (j >= nr) {
+          if constexpr (EpFp4RowsLeave<kCfg>()) break;
+          continue;
+        }
+        EpGU64* const q = (EpGU64*)(r.rp[j] + (size_t)g * 32);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          const unsigned long long a =
+              __hip_atomic_load(q + 2 * k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          const unsigned long long b =
+              __hip_atomic_load(q + 2 * k + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          pk[j][k] = make_uint4((unsigned)a, (unsigned)(a >> 32), (unsigned)b, (unsigned)(b >> 32));
+        }
+      }
+      float acc[16];
+#pragma unroll
+      for (int k = 0; k < 16; ++k) acc[k] = 0.0f;
+#pragma unroll
+      for (int j = 0; j < kRows; ++j) {
+        if (j >= nr) {
+          if constexpr (EpFp4RowsLeave<kCfg>()) break;
+          continue;
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const unsigned w[4] = {pk[j][i].x, pk[j][i].y, pk[j][i].z, pk[j][i].w};
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            acc[i * 8 + 2 * e] += __uint_as_float(w[e] << 16);
+            acc[i * 8 + 2 * e + 1] += __uint_as_float(w[e] & 0xFFFF0000u);
+          }
+        }
+      }
+      uint4* const o = reinterpret_cast<uint4*>(orow + (size_t)g * 32);
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        unsigned wo[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+          wo[e] = MoriPackTo2<T>(acc[i * 8 + 2 * e], acc[i * 8 + 2 * e + 1]);
+        o[i] = make_uint4(wo[0], wo[1], wo[2], wo[3]);
+      }
+    }
+    return;
+  }
+  constexpr bool kAcross = W::kBf16 && kRows <= 4;
+  static_assert(!kAcross || W::kLaneB == 64, "a bf16 lane holds 32 elements, eight 8-byte pieces");
+#pragma unroll 1
+  for (int p = p0; p < (pn > 0 ? p0 + pn : kPass); ++p) {
     const int g = p * WS + laneId;
     EpFp4Lane<kCfg> pk[kRows];
     unsigned sb[kRows];
@@ -4282,19 +5006,37 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
         if constexpr (EpFp4RowsLeave<kCfg>()) break;
         continue;
       }
-      EpGU64* const q = (EpGU64*)(r.rp[j] + (size_t)g * W::kLaneB);
+      if constexpr (kAcross) {
+        EpGU64* const q = (EpGU64*)(r.rp[j] + (size_t)p * WS * W::kLaneB) + laneId;
 #pragma unroll
-      for (int k = 0; k < W::kLaneB / 16; ++k) {
-        const unsigned long long a =
-            __hip_atomic_load(q + 2 * k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        const unsigned long long b =
-            __hip_atomic_load(q + 2 * k + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        pk[j].v[k] = make_uint4((unsigned)a, (unsigned)(a >> 32), (unsigned)b, (unsigned)(b >> 32));
+        for (int k = 0; k < W::kLaneB / 16; ++k) {
+          const unsigned long long a =
+              __hip_atomic_load(q + (2 * k) * WS, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          const unsigned long long b =
+              __hip_atomic_load(q + (2 * k + 1) * WS, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          pk[j].v[k] =
+              make_uint4((unsigned)a, (unsigned)(a >> 32), (unsigned)b, (unsigned)(b >> 32));
+        }
+      } else {
+        EpGU64* const q = (EpGU64*)(r.rp[j] + (size_t)g * W::kLaneB);
+#pragma unroll
+        for (int k = 0; k < W::kLaneB / 16; ++k) {
+          const unsigned long long a =
+              __hip_atomic_load(q + 2 * k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          const unsigned long long b =
+              __hip_atomic_load(q + 2 * k + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          pk[j].v[k] =
+              make_uint4((unsigned)a, (unsigned)(a >> 32), (unsigned)b, (unsigned)(b >> 32));
+        }
       }
-      const unsigned sw = __hip_atomic_load(
-          (__attribute__((address_space(1))) unsigned*)(r.rp[j] + W::kPayB + (g & ~3)),
-          __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-      sb[j] = (sw >> ((g & 3) * 8)) & 0xFFu;
+      if constexpr (W::kBf16) {
+        sb[j] = 127u;
+      } else {
+        const unsigned sw = __hip_atomic_load(
+            (__attribute__((address_space(1))) unsigned*)(r.rp[j] + W::kPayB + (g & ~3)),
+            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        sb[j] = (sw >> ((g & 3) * 8)) & 0xFFu;
+      }
     }
     float acc[32];
 #pragma unroll
@@ -4305,6 +5047,119 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
         if constexpr (EpFp4RowsLeave<kCfg>()) break;
         continue;
       }
+      EpFp4Accum<kCfg>(acc, pk[j], __uint_as_float(sb[j] << 23));
+    }
+    if constexpr (kAcross) {
+      unsigned char* const ob = orow + (size_t)p * WS * W::kLaneB + (size_t)laneId * 8;
+#pragma unroll
+      for (int m = 0; m < 8; ++m)
+        *reinterpret_cast<uint2*>(ob + (size_t)m * WS * 8) =
+            make_uint2(MoriPackTo2<T>(acc[4 * m], acc[4 * m + 1]),
+                       MoriPackTo2<T>(acc[4 * m + 2], acc[4 * m + 3]));
+    } else {
+      uint4* const o = reinterpret_cast<uint4*>(orow + (size_t)g * 64);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        unsigned wo[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+          wo[e] = MoriPackTo2<T>(acc[i * 8 + 2 * e], acc[i * 8 + 2 * e + 1]);
+        o[i] = make_uint4(wo[0], wo[1], wo[2], wo[3]);
+      }
+    }
+  }
+}
+
+template <EpCfg kCfg, typename T>
+__device__ __forceinline__ unsigned EpFp4OvlRound(const EpArgs& args, const unsigned long long ep,
+                                                  const int base, const int nw, const unsigned pend,
+                                                  unsigned* const take, const bool top,
+                                                  const bool split = false) {
+  const int laneId = threadIdx.x & (kCfg.waveSize - 1);
+  constexpr int kMaxRecv = EpMaxRecv(kCfg);
+  EpGU64* const flags = (EpGU64*)(reinterpret_cast<unsigned long long*>(
+      EpLocal<unsigned char>(args.window, args.offOutTok) + EpFp4FlagOff<kCfg>()));
+  const unsigned long long* const slots = EpLocal<unsigned long long>(args.window, args.offXdb);
+  const unsigned long long done =
+      __ballot(laneId < kCfg.worldSize && __hip_atomic_load(slots + laneId, __ATOMIC_RELAXED,
+                                                            __HIP_MEMORY_SCOPE_SYSTEM) >= ep);
+  unsigned in = 0;
+  unsigned rest = pend;
+  while (rest) {
+    const int i = top ? 31 - __clz((int)rest) : __ffs((int)rest) - 1;
+    rest &= ~(1u << i);
+    constexpr int kPassN = kCfg.hiddenDim / (32 * kCfg.waveSize);
+    const int u = base + i * nw;
+    const int t = split ? u / kPassN : u;
+    const EpFp4Item<kCfg> r = EpFp4ReducePrep<kCfg, 1>(args, t);
+    const bool mine = ((r.mask >> laneId) & 1ull) != 0;
+    const bool ok =
+        !mine || ((done >> (r.flat / kMaxRecv)) & 1ull) != 0 ||
+        __hip_atomic_load(flags + r.lrow, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == ep;
+    if (__all(ok)) {
+      unsigned won = 1u << i;
+      if (take) {
+        unsigned old = 0;
+        if (laneId == 0)
+          old = __hip_atomic_fetch_and(take, ~(1u << i), __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_WORKGROUP);
+        won &= (unsigned)__shfl((int)old, 0);
+      }
+      if (won) {
+        if (split)
+          EpFp4OvlToken<kCfg, T>(args, r, t, u - t * kPassN, 1);
+        else
+          EpFp4OvlToken<kCfg, T>(args, r, t);
+      }
+      in |= 1u << i;
+    }
+  }
+  return in;
+}
+
+template <EpCfg kCfg, typename T>
+__device__ __forceinline__ void EpFp4OvlTokenTile(const EpArgs& args, const EpFp4Item<kCfg>& r,
+                                                  const int t, unsigned char* const tile) {
+  using W = EpFp4Wire<kCfg>;
+  constexpr int WS = kCfg.waveSize;
+  constexpr int kRows = EpFp4Rows<kCfg>();
+  constexpr int kPass = kCfg.hiddenDim / (32 * WS);
+  const int laneId = threadIdx.x & (WS - 1);
+  const int nr = __builtin_amdgcn_readfirstlane(__popcll(r.mask));
+  unsigned char* const orow =
+      reinterpret_cast<unsigned char*>(args.outTokenBuf) + (size_t)t * W::kTokB;
+#pragma unroll
+  for (int j = 0; j < kRows; ++j) {
+    if (j >= nr) break;
+    const unsigned long long a = (unsigned long long)r.rp[j];
+    const unsigned long long u =
+        ((unsigned long long)(unsigned)__builtin_amdgcn_readfirstlane((int)(a >> 32)) << 32) |
+        (unsigned long long)(unsigned)__builtin_amdgcn_readfirstlane((int)a);
+    TdmIssueLoad<int>(reinterpret_cast<int*>(tile + (size_t)j * W::kWireB),
+                      reinterpret_cast<const int*>(u), TdmShape<int>((int)(W::kWireB / 4)));
+  }
+  __builtin_amdgcn_s_wait_tensorcnt(0);
+#pragma unroll 1
+  for (int p = 0; p < kPass; ++p) {
+    const int g = p * WS + laneId;
+    EpFp4Lane<kCfg> pk[kRows];
+    unsigned sb[kRows];
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      if (j >= nr) break;
+      const unsigned char* const row = tile + (size_t)j * W::kWireB;
+      const uint4* const s = reinterpret_cast<const uint4*>(row + (size_t)g * W::kLaneB);
+#pragma unroll
+      for (int k = 0; k < W::kLaneB / 16; ++k) pk[j].v[k] = s[k];
+      const unsigned sw = *reinterpret_cast<const unsigned*>(row + W::kPayB + (g & -4));
+      sb[j] = (sw >> ((g & 3) * 8)) & 0xFFu;
+    }
+    float acc[32];
+#pragma unroll
+    for (int k = 0; k < 32; ++k) acc[k] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      if (j >= nr) break;
       EpFp4Accum<kCfg>(acc, pk[j], __uint_as_float(sb[j] << 23));
     }
     uint4* const o = reinterpret_cast<uint4*>(orow + (size_t)g * 64);
@@ -4320,61 +5175,99 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
 }
 
 template <EpCfg kCfg, typename T>
-__device__ __forceinline__ unsigned EpFp4OvlRound(const EpArgs& args, const unsigned long long ep,
-                                                  const int base, const int nw, const unsigned pend,
-                                                  unsigned* const take, const bool top) {
-  const int laneId = threadIdx.x & (kCfg.waveSize - 1);
+__device__ __forceinline__ bool EpFp4OvlClaim(const EpArgs& args, const unsigned long long ep,
+                                              const int nw, unsigned* const pendB, const int from,
+                                              unsigned char* const tile) {
+  constexpr int kR = kCfg.warpPerBlock / 2;
   constexpr int kMaxRecv = EpMaxRecv(kCfg);
+  const int laneId = threadIdx.x & (kCfg.waveSize - 1);
   EpGU64* const flags = (EpGU64*)(reinterpret_cast<unsigned long long*>(
       EpLocal<unsigned char>(args.window, args.offOutTok) + EpFp4FlagOff<kCfg>()));
   const unsigned long long* const slots = EpLocal<unsigned long long>(args.window, args.offXdb);
-  const unsigned long long done =
-      __ballot(laneId < kCfg.worldSize && __hip_atomic_load(slots + laneId, __ATOMIC_RELAXED,
-                                                            __HIP_MEMORY_SCOPE_SYSTEM) >= ep);
-  unsigned in = 0;
-  unsigned rest = pend;
-  while (rest) {
-    const int i = top ? 31 - __clz((int)rest) : __ffs((int)rest) - 1;
-    rest &= ~(1u << i);
-    const int t = base + i * nw;
-    const EpFp4Item<kCfg> r = EpFp4ReducePrep<kCfg, 1>(args, t);
-    const bool mine = ((r.mask >> laneId) & 1ull) != 0;
-    const bool ok =
-        !mine || ((done >> (r.flat / kMaxRecv)) & 1ull) != 0 ||
-        __hip_atomic_load(flags + r.lrow, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == ep;
-    if (__all(ok)) {
-      unsigned won = 1u << i;
-      if (take) {
-        unsigned old = 0;
-        if (laneId == 0)
-          old = __hip_atomic_fetch_and(take, ~(1u << i), __ATOMIC_RELAXED,
-                                       __HIP_MEMORY_SCOPE_WORKGROUP);
-        won &= (unsigned)__shfl((int)old, 0);
+  for (int k = 0; k < kR; ++k) {
+    const int v = (from + k) % kR;
+    for (;;) {
+      const unsigned pend = __builtin_amdgcn_readfirstlane(
+          __hip_atomic_load(pendB + v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP));
+      if (!pend) break;
+      const int i = __ffs((int)pend) - 1;
+      unsigned old = 0;
+      if (laneId == 0)
+        old = __hip_atomic_fetch_and(pendB + v, ~(1u << i), __ATOMIC_RELAXED,
+                                     __HIP_MEMORY_SCOPE_WORKGROUP);
+      if ((((unsigned)__shfl((int)old, 0) >> i) & 1u) == 0) continue;
+      const int t = (int)blockIdx.x * kR + v + i * nw;
+      const EpFp4Item<kCfg> r = EpFp4ReducePrep<kCfg, 1>(args, t);
+      const bool mine = ((r.mask >> laneId) & 1ull) != 0;
+      // A row is ready once it lands or once its sender has finished sending. Reducing without the
+      // missing rows would write a wrong output, so a stall this long fails the launch.
+      unsigned spin = 0;
+      for (;;) {
+        const unsigned long long done =
+            __ballot(laneId < kCfg.worldSize && __hip_atomic_load(slots + laneId, __ATOMIC_RELAXED,
+                                                                  __HIP_MEMORY_SCOPE_SYSTEM) >= ep);
+        const bool ok =
+            !mine || ((done >> (r.flat / kMaxRecv)) & 1ull) != 0 ||
+            __hip_atomic_load(flags + r.lrow, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == ep;
+        if (__all(ok)) break;
+        if (++spin > (1u << 24)) __builtin_trap();
+        __builtin_amdgcn_s_sleep(4);
       }
-      if (won) EpFp4OvlToken<kCfg, T>(args, r, t);
-      in |= 1u << i;
+      if (tile)
+        EpFp4OvlTokenTile<kCfg, T>(args, r, t, tile);
+      else
+        EpFp4OvlToken<kCfg, T>(args, r, t);
+      return true;
     }
   }
-  return in;
+  return false;
+}
+
+template <EpCfg kCfg, typename T>
+__device__ __forceinline__ void EpFp4OvlPool(const EpArgs& args, const unsigned long long ep,
+                                             const int nw, const bool sender) {
+  extern __shared__ char sharedMem[];
+  constexpr int kR = kCfg.warpPerBlock / 2;
+  constexpr int kTileB = EpFp4Rows<kCfg>() * (int)EpFp4Wire<kCfg>::kWireB;
+  constexpr int kTiles = (int)(EpFp4PendOff<kCfg>() / kTileB);
+  unsigned* const pendB = reinterpret_cast<unsigned*>(sharedMem + EpFp4PendOff<kCfg>());
+  const int laneId = threadIdx.x & (kCfg.waveSize - 1);
+  const int wave = (int)(threadIdx.x / kCfg.waveSize);
+  if (sender) {
+    if (laneId == 0)
+      __hip_atomic_fetch_add(pendB + kR, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+  }
+  unsigned char* const tile =
+      wave < kTiles ? reinterpret_cast<unsigned char*>(sharedMem) + (size_t)wave * kTileB : nullptr;
+  for (;;) {
+    const bool sent = __builtin_amdgcn_readfirstlane(__hip_atomic_load(
+                          pendB + kR, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP)) ==
+                      (unsigned)(kCfg.warpPerBlock - kR);
+    if (!EpFp4OvlClaim<kCfg, T>(args, ep, nw, pendB, wave % kR, sent ? tile : nullptr)) break;
+  }
 }
 
 template <EpCfg kCfg, typename T>
 __device__ __forceinline__ void EpFp4ReduceOvl(const EpArgs& args, const unsigned long long ep,
-                                               const int w0, const int nw, unsigned* const pend0) {
-  for (int base = w0; base < args.numTokens; base += nw * 32) {
+                                               const int w0, const int nw, unsigned* const pend0,
+                                               const bool split = false) {
+  [[maybe_unused]] const int nU =
+      split ? args.numTokens * (kCfg.hiddenDim / (32 * kCfg.waveSize)) : args.numTokens;
+  for (int base = w0; base < (kCfg.cardCombine ? nU : args.numTokens); base += nw * 32) {
     unsigned* const take = base == w0 ? pend0 : nullptr;
     unsigned pend = 0;
     for (int i = 0; i < 32; ++i)
-      if (base + i * nw < args.numTokens) pend |= 1u << i;
+      if (base + i * nw < (kCfg.cardCombine ? nU : args.numTokens)) pend |= 1u << i;
+    // Tokens left unreduced would keep stale outputs, so a stall this long fails the launch.
     unsigned spin = 0;
     while (pend) {
-      const unsigned in = EpFp4OvlRound<kCfg, T>(args, ep, base, nw, pend, take, false);
+      const unsigned in = EpFp4OvlRound<kCfg, T>(args, ep, base, nw, pend, take, false, split);
       pend &= ~in;
       if (take)
         pend &= __builtin_amdgcn_readfirstlane(
             __hip_atomic_load(take, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP));
       if (!in) {
-        if (++spin > (1u << 22)) break;
+        if (++spin > (1u << 24)) __builtin_trap();
         __builtin_amdgcn_s_sleep(4);
       }
     }
@@ -4383,13 +5276,15 @@ __device__ __forceinline__ void EpFp4ReduceOvl(const EpArgs& args, const unsigne
 
 template <EpCfg kCfg, typename T>
 __device__ __forceinline__ void EpFp4OvlHelp(const EpArgs& args, const unsigned long long ep,
-                                             const int w0, const int nw, unsigned* const pend0) {
+                                             const int w0, const int nw, unsigned* const pend0,
+                                             const bool split = false) {
   unsigned spin = 0;
   for (;;) {
     const unsigned pend = __builtin_amdgcn_readfirstlane(
         __hip_atomic_load(pend0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP));
     if (!pend) return;
-    if (!EpFp4OvlRound<kCfg, T>(args, ep, w0, nw, pend, pend0, true)) {
+    if (!EpFp4OvlRound<kCfg, T>(args, ep, w0, nw, pend, pend0, true, split)) {
+      // The tokens a helper leaves stay in its paired reducing warp's pending set.
       if (++spin > (1u << 22)) return;
       __builtin_amdgcn_s_sleep(4);
     }
@@ -4447,6 +5342,16 @@ __device__ __forceinline__ int EpLlMapRank(const int m) {
 }
 __device__ unsigned _lcTicket;
 __device__ unsigned _lcTmo;
+// Spins before a combine wait reports itself; it then keeps waiting, as the dispatch does.
+constexpr unsigned kEpLcSpinWarn = 1u << 22;
+// Reports one slow combine wait, with the sequence number it sees on the wire.
+__device__ __forceinline__ void EpLcWarn(const int rank, const int wave, const int lane,
+                                         const int tok, const int row, const unsigned seq,
+                                         const unsigned seen) {
+  if (lane == 0 && atomicAdd(&_lcTmo, 1u) < 8u)
+    printf("[LCTMO] rank=%d block=%d wave=%d tok=%d row=%d seq=%u seen=%u\n", rank, (int)blockIdx.x,
+           wave, tok, row, seq, seen);
+}
 template <EpCfg kCfg, typename T>
 __device__ __forceinline__ void EpCombineLl1250x(const EpArgs& args) {
   static_assert(std::is_same_v<T, hip_bfloat16>, "the push combine quantizes bf16 rows");
@@ -4474,7 +5379,6 @@ __device__ __forceinline__ void EpCombineLl1250x(const EpArgs& args) {
   constexpr int kLlWarps = EpCombine1250xLdsBudget / kTileB < kCfg.warpPerBlock
                                ? EpCombine1250xLdsBudget / kTileB
                                : kCfg.warpPerBlock;
-  constexpr unsigned kSpinMax = 1u << 22;
   static_assert(kDataB % 8 == 0 && kDataB <= kWireB, "the wire row is whole 8-byte halves");
   static_assert(kUnits <= 16, "a landed row is read in one round");
   static_assert(kCfg.hiddenDim % (32 * WS) == 0, "a pass is 32 elements a lane, inside one group");
@@ -4615,8 +5519,6 @@ __device__ __forceinline__ void EpCombineLl1250x(const EpArgs& args) {
                     : kRun2 && N * 2 <= spareW ? 2
                                                : 0;
   const bool passMode = passW > 0;
-  int tmoT = -1, tmoR = 0;
-  unsigned tmoSeen = 0;
   auto passRun = [&](auto mpc, const int Wn) {
     constexpr int kMP = decltype(mpc)::value;
     constexpr int kPUm = (kMP * kPassB - 1) / kUnitPay + 2;
@@ -4647,7 +5549,7 @@ __device__ __forceinline__ void EpCombineLl1250x(const EpArgs& args) {
       };
       uint4 v[kRows][kPSm];
       bool ok = false;
-      for (unsigned spin = 0; spin < kSpinMax && !ok; ++spin) {
+      for (unsigned spin = 0; !ok; ++spin) {
         asm volatile("global_inv scope:SCOPE_SE\n\ts_wait_loadcnt 0x0" ::: "memory");
 #pragma unroll
         for (int b = 0; b < kRows; ++b) {
@@ -4666,11 +5568,8 @@ __device__ __forceinline__ void EpCombineLl1250x(const EpArgs& args) {
           for (int k = 0; k < kPSm; ++k)
             if (lp == 7 && ((((unsigned long long)v[b][k].w) << 32) | v[b][k].z) != flag) bad = 1;
         ok = __ballot(bad) == 0ull;
-      }
-      if (!ok && tmoT < 0) {
-        tmoT = t;
-        tmoR = 1000 + p0;
-        tmoSeen = __shfl(v[0][0].z, 7, WS);
+        if (!ok && spin == kEpLcSpinWarn)
+          EpLcWarn(myPe, warpId, laneId, t, 1000 + p0, seq, __shfl(v[0][0].z, 7, WS));
       }
 #pragma unroll
       for (int b = 0; b < kRows; ++b) {
@@ -4748,7 +5647,7 @@ __device__ __forceinline__ void EpCombineLl1250x(const EpArgs& args) {
     for (int r0 = 0; r0 < nRow; r0 += kPB) {
       uint4 v[kPB][kUnits];
       bool ok = false;
-      for (unsigned spin = 0; spin < kSpinMax && !ok; ++spin) {
+      for (unsigned spin = 0; !ok; ++spin) {
         asm volatile("global_inv scope:SCOPE_SE\n\ts_wait_loadcnt 0x0" ::: "memory");
 #pragma unroll
         for (int b = 0; b < kPB; ++b) {
@@ -4768,11 +5667,8 @@ __device__ __forceinline__ void EpCombineLl1250x(const EpArgs& args) {
           for (int i = 0; i < kUnits; ++i)
             if (lp == 7 && ((((unsigned long long)v[b][i].w) << 32) | v[b][i].z) != flag) bad = 1;
         ok = __ballot(bad) == 0ull;
-      }
-      if (!ok && tmoT < 0) {
-        tmoT = t;
-        tmoR = r0;
-        tmoSeen = __shfl(v[0][0].z, 7, WS);
+        if (!ok && spin == kEpLcSpinWarn)
+          EpLcWarn(myPe, warpId, laneId, t, r0, seq, __shfl(v[0][0].z, 7, WS));
       }
 #pragma unroll
       for (int b = 0; b < kPB; ++b) {
@@ -4826,9 +5722,6 @@ __device__ __forceinline__ void EpCombineLl1250x(const EpArgs& args) {
     }
   }
 
-  if (tmoT >= 0 && laneId == 0 && atomicAdd(&_lcTmo, 1u) < 8u)
-    printf("[LCTMO] rank=%d block=%d wave=%d tok=%d row=%d seq=%u seen=%u\n", myPe, (int)blockIdx.x,
-           warpId, tmoT, tmoR, seq, tmoSeen);
   if (thdId == 0)
     __hip_atomic_store(_lcSeq + blockIdx.x, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
@@ -4855,7 +5748,6 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
   constexpr int kUPart = kCfg.warpPerBlock >= 16 && npes >= 8 ? 4 : 8;
   constexpr int kParts = (kUnits + kUPart - 1) / kUPart;
   constexpr size_t kLandOff = (size_t)EpMaxRecv(kCfg) * kTokB;
-  constexpr unsigned kSpinMax = 1u << 22;
   static_assert(kTokB % 16 == 0 && kMainB % 16 == 0, "every lane's bytes are aligned");
   static_assert(kTailLines + kWtPairs <= kLines, "the tail and the weights fit 8 B a line");
   static_assert(kLlRowB <= EpLl128LandRowBytes(kCfg), "EpLl128LandRowBytes sizes the landing rows");
@@ -4904,7 +5796,64 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
   int* const rSrc = args.recvToSrc;
   int* const rIdx = args.recvIdx;
   constexpr int kPushB = 4;
-  const int nItems = nRecv * kParts;
+  constexpr bool kTdmSend = kCfg.maxTokPerRank > 64;
+  const bool tdmSend = kTdmSend && nRecv * 8 > nWaves;
+  if constexpr (kTdmSend) {
+    constexpr int kTU = (kUnits + kEpLlTdmParts - 1) / kEpLlTdmParts;
+    constexpr int kTileB = kTU * kUnitB;
+    static_assert((size_t)kTileB * kCfg.warpPerBlock <= (size_t)EpCombine1250xLdsBudget,
+                  "a warp's units fit its share of the block's LDS");
+    extern __shared__ char sharedMem[];
+    char* const tile = sharedMem + __builtin_amdgcn_readfirstlane(warpId) * kTileB;
+    bool used = false;
+    for (int it = wv; tdmSend && it < nRecv * kEpLlTdmParts; it += nWaves) {
+      const int j = it / kEpLlTdmParts, c0 = (it - j * kEpLlTdmParts) * kTU;
+      const int from = EpUniG(rSrc)[j];
+      int e = -1;
+      if (laneId < topk) e = EpUniG(rIdx)[(size_t)j * topk + laneId];
+      const unsigned char* const row = src + (size_t)j * kTokB;
+      uint4 w[kTU];
+#pragma unroll
+      for (int i = 0; i < kTU; ++i) {
+        const int c = c0 + i;
+        w[i] = make_uint4(0u, 0u, (unsigned)flag, (unsigned)(flag >> 32));
+        if (c >= kUnits) continue;
+        if (lp < 7) {
+          if (offOf(c) < kMainB) w[i] = *reinterpret_cast<const uint4*>(row + offOf(c));
+        } else if (tailOf(c) < kTokB) {
+          const uint2 x = *reinterpret_cast<const uint2*>(row + tailOf(c));
+          w[i].x = x.x;
+          w[i].y = x.y;
+        } else if constexpr (kCfg.useWeights) {
+          const int p = c * kLinesU + lg - kTailLines;
+          if (p >= 0 && p < kWtPairs) {
+            const float* const wt = EpLocal<float>(wr, args.offOutWts) + (size_t)j * topk + 2 * p;
+            w[i].x = __float_as_uint(wt[0]);
+            w[i].y = 2 * p + 1 < topk ? __float_as_uint(wt[1]) : 0u;
+          }
+        }
+      }
+      if (from < 0 || from >= npes * kCfg.maxTokPerRank) continue;
+      const int s = from / kCfg.maxTokPerRank, t = from - s * kCfg.maxTokPerRank;
+      const unsigned qr = (unsigned)e / (unsigned)kEpr;
+      const int rq = (e >= 0 && qr < (unsigned)npes) ? (int)qr : -1;
+      const unsigned long long fm = firsts(rq);
+      const unsigned long long me = fm & __ballot(rq == myPe);
+      if (!me) continue;
+      const int k = __popcll(fm & (me - 1ull));
+      if (used) __builtin_amdgcn_s_wait_tensorcnt(0);
+      used = true;
+#pragma unroll
+      for (int i = 0; i < kTU; ++i)
+        *reinterpret_cast<uint4*>(tile + i * kUnitB + laneId * 16) = w[i];
+      asm volatile("s_wait_dscnt 0x0" ::: "memory");
+      TdmIssueStore<int, 0, 0, kEpLlTdmCpol>(
+          reinterpret_cast<int*>(EpPeer<char>(wr, s, args.offOutTok) + kLandOff +
+                                 ((size_t)t * kRows + k) * kLlRowB + (size_t)c0 * kUnitB),
+          reinterpret_cast<int*>(tile), TdmShape<int>(min(kTU, kUnits - c0) * kUnitB / 4));
+    }
+  }
+  const int nItems = tdmSend ? 0 : nRecv * kParts;
   for (int it0 = wv; it0 < nItems; it0 += kPushB * nWaves) {
     int st[kPushB], e[kPushB], qb[kPushB];
     uint4 w[kPushB][kUPart];
@@ -4964,8 +5913,6 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
 
   const char* const land = EpLocal<char>(wr, args.offOutTok) + kLandOff;
   unsigned char* const out = reinterpret_cast<unsigned char*>(args.outTokenBuf);
-  int tmoT = -1, tmoR = 0;
-  unsigned tmoSeen = 0;
   for (int it = nWaves - 1 - wv; it < N * kParts; it += nWaves) {
     const int t = it / kParts, q = it - t * kParts;
     const int r0 = laneId < topk ? EpLlMapRank<kCfg>(args.dispDestTokIdMap[t * topk + laneId]) : -1;
@@ -4999,7 +5946,7 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
     }
     uint4 v[kRows][kUPart];
     bool ok = false;
-    for (unsigned spin = 0; spin < kSpinMax && !ok; ++spin) {
+    for (unsigned spin = 0; !ok; ++spin) {
       asm volatile("global_inv scope:SCOPE_SE\n\ts_wait_loadcnt 0x0" ::: "memory");
 #pragma unroll
       for (int b = 0; b < kRows; ++b) {
@@ -5019,11 +5966,8 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
         for (int i = 0; i < kUPart; ++i)
           if (lp == 7 && ((((unsigned long long)v[b][i].w) << 32) | v[b][i].z) != flag) bad = 1;
       ok = __ballot(bad) == 0ull;
-    }
-    if (!ok && tmoT < 0) {
-      tmoT = t;
-      tmoR = 1000 + q;
-      tmoSeen = __shfl(v[0][0].z, 7, WS);
+      if (!ok && spin == kEpLcSpinWarn)
+        EpLcWarn(myPe, warpId, laneId, t, 1000 + q, seq, __shfl(v[0][0].z, 7, WS));
     }
 #pragma unroll
     for (int i = 0; i < kUPart; ++i) {
@@ -5062,11 +6006,189 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
     }
   }
 
-  if (tmoT >= 0 && laneId == 0 && atomicAdd(&_lcTmo, 1u) < 8u)
-    printf("[LCTMO] rank=%d block=%d wave=%d tok=%d row=%d seq=%u seen=%u\n", myPe, (int)blockIdx.x,
-           warpId, tmoT, tmoR, seq, tmoSeen);
+  if constexpr (kTdmSend) __builtin_amdgcn_s_wait_tensorcnt(0);
   if (thdId == 0)
     __hip_atomic_store(_lcSeq + blockIdx.x, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+template <EpCfg kCfg, typename T>
+__device__ __forceinline__ void EpBf16PushSend(const EpArgs& args) {
+  constexpr int WS = kCfg.waveSize;
+  constexpr int kTokB = EpTokenBytes(kCfg);
+  constexpr int kTokDw = kTokB / 4;
+  constexpr int kCpolScopeSys = 3 << 3;
+  constexpr int kShareB = EpCombine1250xLdsBudget / kCfg.warpPerBlock / kTdmRowBytes * kTdmRowBytes;
+  constexpr int kFit = kShareB / kTokB;
+  static_assert(kFit >= 1, "a warp's LDS share holds a row");
+  static_assert(kTokB % kTdmRowBytes == 0,
+                "every row a TDM transfer touches starts on a 128 B row");
+  constexpr int kBufs = kFit >= 2 ? 2 : 1;
+  constexpr int kRun = kFit / kBufs < WS ? kFit / kBufs : WS;
+  const int laneId = threadIdx.x & (WS - 1);
+  const int warpId = __builtin_amdgcn_readfirstlane((int)(threadIdx.x / WS));
+  const int gn = (int)gridDim.x * kCfg.warpPerBlock;
+  const int myPe = args.rank;
+  extern __shared__ char sharedMem[];
+  unsigned char* const share =
+      reinterpret_cast<unsigned char*>(sharedMem) + (size_t)warpId * kShareB;
+  const unsigned char* const src = reinterpret_cast<const unsigned char*>(args.inpTokenBuf);
+  const auto* const wd = reinterpret_cast<const ::mori::cco::ccoWindowDevice*>(args.window);
+  char* const wBase = wd->winBase;
+  const uint64_t wStride = (uint64_t)wd->stride4G << 32;
+  const int landFrom = EpFp4LandFrom(args, kCfg.worldSize, laneId);
+  const int tot = args.totalRecvTokenNum[0];
+  const int nRun = (tot + kRun - 1) / kRun;
+  int u = warpId * (int)gridDim.x + (int)blockIdx.x;
+  if (u >= nRun) return;
+  auto load = [&](const int run, const int b) {
+    const int r0 = run * kRun;
+    const int n = min(kRun, tot - r0);
+    TdmIssueLoad<int>(reinterpret_cast<int*>(share + (size_t)b * kRun * kTokB),
+                      reinterpret_cast<const int*>(src + (size_t)r0 * kTokB),
+                      TdmShape<int>(n * kTokDw));
+    return laneId < n ? args.recvToSrc[r0 + laneId] / kCfg.maxTokPerRank : -1;
+  };
+  auto store = [&](const int run, const int b, const int pe) {
+    const int r0 = run * kRun;
+    const int n = min(kRun, tot - r0);
+    for (int i = 0; i < n;) {
+      const int p = __builtin_amdgcn_readlane(pe, i);
+      int j = i + 1;
+      while (j < n && __builtin_amdgcn_readlane(pe, j) == p) ++j;
+      if (p != myPe) {
+        unsigned char* const dst =
+            reinterpret_cast<unsigned char*>(wBase + (uint64_t)p * wStride + args.offOutTok +
+                                             EpCombinePushLandOff(kCfg)) +
+            (size_t)(r0 + i + __builtin_amdgcn_readlane(landFrom, p)) * kTokB;
+        TdmIssueStore<int, 0, 0, kCpolScopeSys>(
+            reinterpret_cast<int*>(dst),
+            reinterpret_cast<int*>(share + ((size_t)b * kRun + i) * kTokB),
+            TdmShape<int>((j - i) * kTokDw));
+      }
+      i = j;
+    }
+  };
+  int b = 0;
+  int pe = load(u, b);
+  for (;;) {
+    __builtin_amdgcn_s_wait_tensorcnt(0);
+    store(u, b, pe);
+    const int un = u + gn;
+    if (un >= nRun) break;
+    if constexpr (kBufs == 1) __builtin_amdgcn_s_wait_tensorcnt(0);
+    b = kBufs == 2 ? b ^ 1 : 0;
+    pe = load(un, b);
+    u = un;
+  }
+  __builtin_amdgcn_s_wait_tensorcnt(0);
+}
+
+template <EpCfg kCfg, typename T>
+__device__ __forceinline__ void EpBf16PushReduce(const EpArgs& args) {
+  constexpr int WS = kCfg.waveSize;
+  constexpr int npes = kCfg.worldSize;
+  constexpr int topk = kCfg.numExpertPerToken;
+  constexpr int kMaxRecv = EpMaxRecv(kCfg);
+  constexpr int kRows = EpCombinePushRows(kCfg);
+  constexpr int kTokB = EpTokenBytes(kCfg);
+  constexpr int kLaneV = kTokB / 16 / WS;
+  constexpr int kU = 4;
+  static_assert(kTokB % (16 * WS) == 0, "a row is whole 16 B vectors on every lane");
+  const int laneId = threadIdx.x & (WS - 1);
+  const int warpId = threadIdx.x / WS;
+  const int gw = (int)blockIdx.x * kCfg.warpPerBlock + warpId;
+  const int gn = (int)gridDim.x * kCfg.warpPerBlock;
+  const int myPe = args.rank;
+  const unsigned char* const land =
+      EpLocal<unsigned char>(args.window, args.offOutTok) + EpCombinePushLandOff(kCfg);
+  const unsigned char* const src = reinterpret_cast<const unsigned char*>(args.inpTokenBuf);
+  const int landTo = EpFp4LandTo(args, npes, laneId);
+  const int nT = args.numTokens;
+  const int parts = nT >= gn ? 1 : min(kLaneV, gn / nT);
+  for (int it = gw; it < nT * parts; it += gn) {
+    const int t = it / parts;
+    const int part = it - t * parts;
+    const int flat = laneId < topk ? args.dispDestTokIdMap[(size_t)t * topk + laneId] : -1;
+    bool ok = flat >= 0 && flat < npes * kMaxRecv;
+    const int rpe = ok ? flat / kMaxRecv : -1;
+    const int s = ok ? flat - rpe * kMaxRecv : 0;
+    const int dl = __shfl(landTo, ok ? rpe : 0);
+    for (int k = 0; k < topk; ++k) {
+      const int pk = __shfl(rpe, k);
+      if (k < laneId && pk == rpe) ok = false;
+    }
+    unsigned long long mm = __ballot(ok);
+    const int nRow = __popcll(mm);
+    const unsigned char* rp[kRows];
+#pragma unroll
+    for (int j = 0; j < kRows; ++j) {
+      const int l = mm ? __ffsll((long long)mm) - 1 : 0;
+      mm &= mm - 1;
+      const int sl = __builtin_amdgcn_readlane(s, l);
+      rp[j] = __builtin_amdgcn_readlane(rpe, l) == myPe
+                  ? src + (size_t)sl * kTokB
+                  : land + (size_t)(sl + __builtin_amdgcn_readlane(dl, l)) * kTokB;
+    }
+    uint4* const orow = reinterpret_cast<uint4*>(
+        reinterpret_cast<unsigned char*>(args.outTokenBuf) + (size_t)t * kTokB);
+    const int v0 = part * kLaneV / parts;
+    const int v1 = (part + 1) * kLaneV / parts;
+    for (int q = v0; q < v1; q += kU) {
+      uint4 x[kRows][kU];
+#pragma unroll
+      for (int j = 0; j < kRows; ++j) {
+        if (j >= nRow) {
+          if constexpr (EpFp4RowsLeave<kCfg>()) break;
+          continue;
+        }
+#pragma unroll
+        for (int i = 0; i < kU; ++i) {
+          const int v = (q + i < v1 ? q + i : v1 - 1) * WS + laneId;
+          const _mori_v4i y =
+              __builtin_nontemporal_load(reinterpret_cast<const _mori_v4i*>(rp[j]) + v);
+          x[j][i] = make_uint4((unsigned)y.x, (unsigned)y.y, (unsigned)y.z, (unsigned)y.w);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < kU; ++i) {
+        if (q + i >= v1) break;
+        float acc[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < kRows; ++j) {
+          if (j >= nRow) {
+            if constexpr (EpFp4RowsLeave<kCfg>()) break;
+            continue;
+          }
+          const unsigned wv[4] = {x[j][i].x, x[j][i].y, x[j][i].z, x[j][i].w};
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            acc[2 * e] += __uint_as_float(wv[e] << 16);
+            acc[2 * e + 1] += __uint_as_float(wv[e] & 0xFFFF0000u);
+          }
+        }
+        orow[(size_t)(q + i) * WS + laneId] =
+            make_uint4(MoriPackTo2<T>(acc[0], acc[1]), MoriPackTo2<T>(acc[2], acc[3]),
+                       MoriPackTo2<T>(acc[4], acc[5]), MoriPackTo2<T>(acc[6], acc[7]));
+      }
+    }
+  }
+}
+
+template <EpCfg kCfg, typename T>
+__device__ __forceinline__ void EpCombineBf16Push1250x(const EpArgs& args) {
+  static_assert(std::is_same_v<T, hip_bfloat16>, "the bf16 push combine moves and sums bf16 rows");
+  EpBf16PushSend<kCfg, T>(args);
+  __syncthreads();
+  if (threadIdx.x < kCfg.waveSize)
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+  EpFp4CrossDeviceBarrier1250x<kCfg>(args, true);
+  if (args.numTokens == 0) return;
+  if (threadIdx.x < kCfg.waveSize)
+    asm volatile("global_inv scope:SCOPE_SE\n\ts_wait_loadcnt 0x0" ::: "memory");
+  __builtin_amdgcn_s_barrier();
+  EpBf16PushReduce<kCfg, T>(args);
 }
 
 template <EpCfg kCfg, typename T>
@@ -5078,6 +6200,10 @@ __device__ void EpCombine1250xBody(EpArgs args) {
       EpCombineLlBf16_1250x<kCfg, T>(args);
     return;
   }
+  if constexpr (kCfg.combineBf16Push && !EpFp4Ovl<kCfg>()) {
+    EpCombineBf16Push1250x<kCfg, T>(args);
+    return;
+  }
   using TokT = T;
   constexpr bool UseP2PRead = !EpCombinePush(kCfg);
   constexpr int npes = kCfg.worldSize;
@@ -5086,7 +6212,7 @@ __device__ void EpCombine1250xBody(EpArgs args) {
 
   const int thdId = threadIdx.x;
   const int laneId = threadIdx.x & (WS - 1);
-  const int warpId = thdId / WS;
+  const int warpId = EpFp4Ovl4<kCfg>() ? EpFp4Ovl4Role(thdId / WS) : thdId / WS;
   const int warpNum = kCfg.warpPerBlock;
   const int globalWarpId = blockIdx.x * warpNum + warpId;
   const int globalWarpNum = (int)gridDim.x * warpNum;
@@ -5113,18 +6239,40 @@ __device__ void EpCombine1250xBody(EpArgs args) {
     const int w0 = (int)blockIdx.x * kOvlR + warpId % kOvlR;
     const int nw = (int)gridDim.x * kOvlR;
     const unsigned long long phase = args.xdbFlag[blockIdx.x];
-    if (warpId >= kOvlW && laneId == 0) {
+    [[maybe_unused]] bool split = false;
+    [[maybe_unused]] int nU = 0;
+    if constexpr (kCfg.cardCombine) {
+      split = args.numTokens * (kCfg.hiddenDim / (32 * WS)) <= nw * kEpCardSplitUnits;
+      nU = split ? args.numTokens * (kCfg.hiddenDim / (32 * WS)) : args.numTokens;
+    }
+    [[maybe_unused]] const bool pool = EpFp4Ovl4<kCfg>() && args.numTokens <= 32 * nw;
+    if constexpr (EpFp4Ovl4<kCfg>()) {
+      if (pool && warpId == 0 && laneId == 0) pend0[kOvlR] = 0;
+    }
+    if ((EpFp4Ovl4<kCfg>() ? (pool ? warpId < kOvlR : warpId >= kOvlW) : warpId >= kOvlW) &&
+        laneId == 0) {
       unsigned m = 0;
       for (int i = 0; i < 32; ++i)
-        if (w0 + i * nw < args.numTokens) m |= 1u << i;
+        if (w0 + i * nw < (kCfg.cardCombine ? nU : args.numTokens)) m |= 1u << i;
       *pend0 = m;
     }
     EpFp4CombineSend<kCfg, T>(args);
-    if (warpId < kOvlW) {
-      EpFp4OvlArrive<kCfg>(args, phase, kOvlW);
-      EpFp4OvlHelp<kCfg, T>(args, phase, w0, nw, pend0);
+    if constexpr (EpFp4Ovl4<kCfg>()) {
+      if (warpId < kOvlW) EpFp4OvlArrive<kCfg>(args, phase, kOvlW);
+      if (pool) {
+        EpFp4OvlPool<kCfg, T>(args, phase, nw, warpId < kOvlW);
+      } else if (warpId < kOvlW) {
+        EpFp4OvlHelp<kCfg, T>(args, phase, w0, nw, pend0, split);
+      } else {
+        EpFp4ReduceOvl<kCfg, T>(args, phase, w0, nw, pend0, split);
+      }
     } else {
-      EpFp4ReduceOvl<kCfg, T>(args, phase, w0, nw, pend0);
+      if (warpId < kOvlW) {
+        EpFp4OvlArrive<kCfg>(args, phase, kOvlW);
+        EpFp4OvlHelp<kCfg, T>(args, phase, w0, nw, pend0, split);
+      } else {
+        EpFp4ReduceOvl<kCfg, T>(args, phase, w0, nw, pend0, split);
+      }
     }
     EpFp4OvlWait<kCfg>(args, phase);
     __builtin_amdgcn_s_wait_tensorcnt(0);
@@ -5172,9 +6320,13 @@ __device__ void EpCombine1250xBody(EpArgs args) {
     EpCrossDeviceBarrier1250x<kCfg>(args, staged);
   else
     EpFp4CrossDeviceBarrier1250x<kCfg>(args, staged);
-  if (args.numTokens == 0) return;
   if constexpr (!UseP2PRead) {
+    if (args.numTokens == 0) return;
     EpFp4CombineReduce<kCfg, T>(args, rFirst);
+    return;
+  }
+  if (args.numTokens == 0) {
+    if constexpr (kCfg.combineExitBarrier) EpCrossDeviceBarrier1250x<kCfg>(args, true);
     return;
   }
 
@@ -5677,7 +6829,8 @@ __device__ void EpCombine1250xBody(EpArgs args) {
         int _cLive = 0;
         for (int _j = 0; _j < _nSrc; ++_j) _cLive += (srcPtrs[_j] != nullptr) ? 1 : 0;
         _cLive = __builtin_amdgcn_readfirstlane(_cLive);
-        if (_cPipe) {
+        // No live source: the folds would read an unloaded tile; WarpAccumLF writes zeros.
+        if (_cPipe && _cLive > 0) {
           const int _cTile = _cPipeTileElems;
           const size_t _cSet = (size_t)_cLive * _cTile;
           auto _cIssue = [&](size_t _o, int _b) {
@@ -5744,9 +6897,9 @@ __device__ void EpCombine1250xBody(EpArgs args) {
             _cBuf ^= 1;
           }
           _pullDone = true;
-        } else if (_cPullOk && (int)validAccumCount <= _cPullSrcMax) {
-          const int _cCap = (_cPullSrcMax * _cPullWarpElems / (_cLive > 0 ? _cLive : 1)) /
-                            _cPullFoldElems * _cPullFoldElems;
+        } else if (_cPullOk && (int)validAccumCount <= _cPullSrcMax && _cLive > 0) {
+          const int _cCap =
+              (_cPullSrcMax * _cPullWarpElems / _cLive) / _cPullFoldElems * _cPullFoldElems;
           int _cTile = _cPullTileElems;
           if (_cCap >= _cPullFoldElems) {
             const int _k = ((int)hiddenDimSize + _cCap - 1) / _cCap;
@@ -5784,6 +6937,7 @@ __device__ void EpCombine1250xBody(EpArgs args) {
         }
       }
     }
+  if constexpr (kCfg.combineExitBarrier) EpCrossDeviceBarrier1250x<kCfg>(args, true);
 }
 
 }  // namespace v2

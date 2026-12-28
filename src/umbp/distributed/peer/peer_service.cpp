@@ -23,9 +23,13 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <chrono>
 #include <limits>
+#include <msgpack.hpp>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -51,22 +55,9 @@ std::chrono::seconds GrpcShutdownDeadline() {
   return v;
 }
 
-// ---------------------------------------------------------------------------
-//  Slot-id backend tagging
-//
-//  Commit / Abort carry only a slot_id — the proto has no tier field on them,
-//  and umbp_peer.proto documents the id as "opaque; echoed back by Commit /
-//  Abort".  Every backend numbers its own slots from 1 independently, so a bare
-//  id is ambiguous the moment a second medium is live.
-//
-//  So the peer service tags the backend instance id into the high byte on the
-//  way out and strips it on the way back in.  TierType is not sufficient: a
-//  topology may contain ssd_a and ssd_b.  The tag is peer-local — PoolClient's
-//  local fast path talks to a backend directly and never sees a tagged id.
-//
-//  next_slot_id_ is a per-backend counter starting at 1, so the low 56 bits
-//  cannot reach the tag in any realistic process lifetime.
-// ---------------------------------------------------------------------------
+// Backends number slots independently. RPCs carry the backend ID in bits 56-63 and the local
+// slot ID in the low 56 bits so commit and abort reach the right backend. The local fast path
+// uses untagged slot IDs.
 constexpr int kSlotBackendShift = 56;
 constexpr uint64_t kSlotLocalMask = (1ULL << kSlotBackendShift) - 1;
 
@@ -104,6 +95,58 @@ void FillPagesAndDescs(Response* resp, const std::vector<PageLocation>& pages, u
   }
 }
 
+// Unpacks the ranges of an owner-pull or owner-push request. This peer's GPU
+// is about to read or write them, so each must be fabric-exportable HBM that
+// belongs to the engine the requester named, and lie inside its registration.
+template <typename WireRanges>
+bool DecodeFabricRanges(const WireRanges& wire, const FabricDirectPeer& peer,
+                        std::vector<FabricDirectRange>* out) {
+  if (peer.node_id.empty() || peer.engine_desc.empty()) return false;
+  try {
+    mori::io::EngineDesc engine;
+    msgpack::unpack(peer.engine_desc.data(), peer.engine_desc.size()).get().convert(engine);
+    // A key's ranges name a handful of allocations between them (an L1 block is
+    // hundreds of ranges over a few pool parts): each distinct descriptor is
+    // unpacked and checked once, not once per range.
+    struct Known {
+      mori::io::MemoryDesc mem;
+      bool valid = false;
+    };
+    std::unordered_map<std::string_view, Known> known;
+    out->reserve(out->size() + static_cast<size_t>(wire.size()));
+    for (const auto& entry : wire) {
+      const std::string_view packed(entry.desc());
+      auto found = known.find(packed);
+      if (found == known.end()) {
+        Known fresh;
+        msgpack::unpack(packed.data(), packed.size()).get().convert(fresh.mem);
+        fresh.valid = fresh.mem.engineKey == engine.key &&
+                      fresh.mem.loc == mori::io::MemoryLocationType::GPU &&
+                      !std::all_of(fresh.mem.fabricHandle.begin(), fresh.mem.fabricHandle.end(),
+                                   [](char byte) { return byte == 0; });
+        found = known.emplace(packed, std::move(fresh)).first;
+      }
+      if (!found->second.valid) return false;
+      FabricDirectRange range;
+      range.object_offset = entry.object_offset();
+      range.size = entry.length();
+      range.remote_offset = entry.offset();
+      auto& ref = range.remote;
+      ref.mem = found->second.mem;
+      ref.loc = ref.mem.loc;
+      ref.size = ref.mem.size;
+      ref.device = ref.mem.deviceId;
+      if (range.size == 0 || range.remote_offset > ref.size ||
+          range.size > ref.size - range.remote_offset)
+        return false;
+      out->push_back(std::move(range));
+    }
+  } catch (...) {
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Service {
@@ -127,22 +170,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     if (!engine_desc_bytes_.empty()) {
       response->set_engine_desc(std::string(engine_desc_bytes_.begin(), engine_desc_bytes_.end()));
     }
-    // Ship EVERY backend's buffer descs so first-contact writers can hydrate
-    // without a follow-up Allocate / Resolve.
-    //
-    // This used to publish one medium and log an error about the rest, because
-    // the wire carried a flat buffer_index space with no way to say which
-    // backend an index belonged to.  That was not merely incomplete: the reader
-    // caches descriptors by index and asks the peer to omit them once it
-    // believes it has them (BatchResolveKeysRequest.omit_descs), so an
-    // unadvertised medium's pages were resolved against the advertised
-    // medium's memory — a hit, with bytes from the wrong pool.  Every backend
-    // publishes exactly one buffer today, so index 0 collided on every
-    // mixed-media node and the corruption was deterministic.
-    //
-    // BufferMemoryDesc.backend_id closes it.  buffer_index stays backend-local
-    // and no backend changed; the id is stamped here, at the boundary that
-    // knows it.
+    // Publish all (backend_id, buffer_index) pairs so later reads can omit descriptors.
     for (auto* backend : Media()) {
       const uint32_t backend_id = registry_->BackendId(backend);
       for (const auto& d : backend->AllBufferDescs()) {
@@ -158,11 +186,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     return grpc::Status::OK;
   }
 
-  // ============================================================
-  //  DRAM/HBM allocator + key map (master-as-advisor design)
-  // ============================================================
-
-  // The single-key RPCs below are served by one-element batches (design doc §3)
+  // The single-key RPCs below are served by one-element batches
   // — there is no separate single-key path on MediumBackend to keep in sync.
 
   grpc::Status AllocateSlot(grpc::ServerContext* /*ctx*/,
@@ -180,6 +204,11 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     entry.logical_tier = request->logical_tier();
     if (request->has_preferred_numa_node())
       entry.preferred_numa_node = request->preferred_numa_node();
+    entry.remote_writer = true;
+    entry.writer_requires_fabric = request->require_fabric();
+    entry.writer_offers_pull = request->offer_owner_pull();
+    entry.rule_pool = request->rule_pool();
+    entry.rule_tag = request->rule_tag();
     auto pool_result = pool_->BatchAllocate({entry}).front();
     auto* backend = Backend(pool_result.backend_id);
     const auto& result = pool_result.allocation;
@@ -205,6 +234,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     response->set_slot_id(TagSlotId(pool_result.backend_id, result.slot_id));
     FillPagesAndDescs(response, result.pages, result.page_size, result.descs,
                       pool_result.backend_id);
+    response->set_owner_pull(pool_result.owner_pull);
     response->set_pending_ttl_ms(result.pending_ttl_ms);
     return grpc::Status::OK;
   }
@@ -298,6 +328,11 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
       if (request->entries(i).has_preferred_numa_node()) {
         entry.preferred_numa_node = request->entries(i).preferred_numa_node();
       }
+      entry.remote_writer = true;
+      entry.writer_requires_fabric = request->entries(i).require_fabric();
+      entry.writer_offers_pull = request->entries(i).offer_owner_pull();
+      entry.rule_pool = request->entries(i).rule_pool();
+      entry.rule_tag = request->entries(i).rule_tag();
       entries.push_back(std::move(entry));
     }
     auto results = pool_->BatchAllocate(entries);
@@ -321,6 +356,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
       out->set_outcome(::umbp::ALLOCATE_SLOT_OUTCOME_SUCCESS_ALLOCATED);
       out->set_slot_id(TagSlotId(results[i].backend_id, result.slot_id));
       FillPagesAndDescs(out, result.pages, result.page_size, result.descs, results[i].backend_id);
+      out->set_owner_pull(results[i].owner_pull);
       out->set_pending_ttl_ms(result.pending_ttl_ms);
     }
     return grpc::Status::OK;
@@ -335,17 +371,34 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
 
     std::vector<PoolCommitRequest> entries;
     entries.reserve(n);
+    const FabricDirectPeer writer{request->writer_id(), request->engine_desc()};
+    bool any_pull = false;
     for (int i = 0; i < n; ++i) {
       PoolCommitRequest entry;
       entry.slot.backend_id = BackendIdFromSlotId(request->entries(i).slot_id());
       entry.slot.local_slot_id = LocalSlotId(request->entries(i).slot_id());
       entry.key = request->entries(i).key();
+      if (request->entries(i).pull_size() > 0) {
+        // This peer's GPU will read these ranges.
+        if (!DecodeFabricRanges(request->entries(i).pull(), writer, &entry.pull))
+          return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid pull source");
+        any_pull = true;
+      }
       entries.push_back(std::move(entry));
     }
 
     uint64_t total_committed = 0;
-    auto results = pool_->BatchCommit(entries);
+    std::vector<PoolCommitResult> results;
+    try {
+      results = pool_->BatchCommit(entries, any_pull ? &writer : nullptr);
+    } catch (...) {
+      return grpc::Status(grpc::StatusCode::INTERNAL, "peer commit completion unknown");
+    }
+    // A normal negative reply lets the writer reuse its source. Keep it pinned
+    // whenever the owner also retained its destination for an unsettled copy.
     for (size_t i = 0; i < results.size() && i < static_cast<size_t>(n); ++i) {
+      if (results[i].completion_unknown)
+        return grpc::Status(grpc::StatusCode::INTERNAL, "owner pull completion unknown");
       response->set_success(static_cast<int>(i), results[i].commit.success);
       if (results[i].commit.success) total_committed += results[i].commit.bytes_committed;
     }
@@ -376,6 +429,34 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     return grpc::Status::OK;
   }
 
+  grpc::Status BatchPushKeys(grpc::ServerContext* ctx, const ::umbp::BatchPushKeysRequest* request,
+                             ::umbp::BatchPushKeysResponse* response) override {
+    const int n = request->keys_size();
+    for (int i = 0; i < n; ++i) response->add_success(false);
+    if (pool_ == nullptr || n == 0) return grpc::Status::OK;
+    const FabricDirectPeer reader{request->reader_id(), request->engine_desc()};
+    std::vector<std::string> keys;
+    std::vector<std::vector<FabricDirectRange>> ranges(n);
+    keys.reserve(n);
+    for (int i = 0; i < n; ++i) {
+      keys.push_back(request->keys(i).key());
+      // This peer's GPU will write these ranges.
+      if (!DecodeFabricRanges(request->keys(i).ranges(), reader, &ranges[i]))
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid push destination");
+    }
+    uint64_t total_bytes = 0;
+    // A push that waits for staging pages stops once the reader has gone.
+    const auto pushed = pool_->PushToReader(keys, ranges, reader,
+                                            [ctx] { return ctx != nullptr && ctx->IsCancelled(); });
+    for (int i = 0; i < n && static_cast<size_t>(i) < pushed.size(); ++i) {
+      response->set_success(i, pushed[i]);
+      if (!pushed[i]) continue;
+      for (const auto& range : ranges[i]) total_bytes += range.size;
+    }
+    if (total_bytes > 0) RecordInboundGet(total_bytes, "remote");
+    return grpc::Status::OK;
+  }
+
   grpc::Status BatchResolveKeys(grpc::ServerContext* /*ctx*/,
                                 const ::umbp::BatchResolveKeysRequest* request,
                                 ::umbp::BatchResolveKeysResponse* response) override {
@@ -389,8 +470,21 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     std::vector<BufferMemoryDescBytes> batch_descs;
     std::vector<std::vector<bool>> desc_seen(BackendRegistry::kMaxBackends);
     uint64_t total_bytes = 0;
-    auto resolved = pool_ == nullptr ? std::vector<PoolResolvedEntry>{}
-                                     : pool_->BatchResolve(keys, /*include_descs=*/!omit_descs);
+    // What the reader says its ranges of each key add up to, for the key's
+    // class counters.  The extents name no window: the whole object is
+    // resolved, as for a reader that says nothing.
+    std::vector<ObjectExtent> taken;
+    if (static_cast<size_t>(request->ranged_bytes_size()) == keys.size()) {
+      taken.resize(keys.size());
+      for (size_t i = 0; i < keys.size(); ++i) {
+        taken[i].ranged_bytes = request->ranged_bytes(static_cast<int>(i));
+      }
+    }
+    auto resolved = pool_ == nullptr
+                        ? std::vector<PoolResolvedEntry>{}
+                        : pool_->BatchResolve(keys, /*include_descs=*/!omit_descs,
+                                              /*allow_file_refs=*/false, ResolveReader::kRemote,
+                                              taken.empty() ? nullptr : &taken);
     for (size_t i = 0; i < resolved.size() && i < entries.size(); ++i) {
       auto& result = resolved[i];
       auto& r = result.resolved;
@@ -406,6 +500,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
       entries[i].backend_id = result.backend_id;
       entries[i].size = r.size;
       entries[i].pages = std::move(r.pages);
+      entries[i].generation = r.generation;
       total_bytes += r.size;
 
       if (omit_descs) continue;
@@ -419,11 +514,59 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
       }
     }
 
+    // A reader discards the whole answer when any key is BUSY and asks again,
+    // so it will never report back on what this answer handed out.  Count it
+    // out of those copies now; otherwise they wait out their leases while the
+    // retries compete for the very staging they hold.
+    if (pool_ != nullptr &&
+        std::any_of(entries.begin(), entries.end(),
+                    [](const ResolvedKeyEntry& e) { return e.outcome == ResolveOutcome::kBusy; })) {
+      std::vector<std::string> done_keys;
+      std::vector<uint32_t> done_backends;
+      std::vector<uint64_t> done_generations;
+      for (size_t i = 0; i < entries.size(); ++i) {
+        if (!entries[i].found || entries[i].generation == 0) continue;
+        done_keys.push_back(keys[i]);
+        done_backends.push_back(entries[i].backend_id);
+        done_generations.push_back(entries[i].generation);
+      }
+      if (!done_keys.empty()) {
+        pool_->ValidateResolved(done_backends, done_keys, done_generations, /*release=*/true);
+      }
+    }
+
     // Page size is uniform across backends (BackendRegistry::Register), so a
     // batch spanning media still has one to report.
     EncodeBatchResolveResponse(entries, registry_ == nullptr ? 0 : registry_->PageSize(),
                                batch_descs, response);
     RecordInboundGet(total_bytes, "remote");
+    return grpc::Status::OK;
+  }
+
+  // A remote reader's read lease is only a timer: once it lapses, the pages it
+  // resolved can be freed and refilled while its RDMA read still runs.  It asks
+  // afterwards: is each copy it read still the one this peer resolved?
+  // It neither takes nor extends a lease.  With `release` the reader also says
+  // it is done, which is the fact the timer stood in for: the copies it names
+  // stop being held for it (MediumBackend::BatchFinishReads).
+  grpc::Status ValidateReads(grpc::ServerContext* /*ctx*/,
+                             const ::umbp::ValidateReadsRequest* request,
+                             ::umbp::ValidateReadsResponse* response) override {
+    const int n = request->keys_size();
+    if (request->backend_id_size() != n || request->generation_size() != n) {
+      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                          "ValidateReads: keys, backend_id and generation differ in length");
+    }
+    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    std::vector<uint32_t> backend_ids(request->backend_id().begin(), request->backend_id().end());
+    std::vector<uint64_t> generations(request->generation().begin(), request->generation().end());
+    auto valid = pool_ == nullptr
+                     ? std::vector<bool>(keys.size(), false)
+                     : pool_->ValidateResolved(backend_ids, keys, generations, request->release());
+    response->mutable_still_valid()->Reserve(n);
+    for (int i = 0; i < n; ++i) {
+      response->add_still_valid(static_cast<size_t>(i) < valid.size() && valid[i]);
+    }
     return grpc::Status::OK;
   }
 
@@ -484,14 +627,7 @@ bool PeerServiceServer::Start(uint16_t port) {
 
   grpc::ServerBuilder builder;
   ApplyGrpcLimits(&builder);
-  // gRPC turns SO_REUSEPORT ON by default for TCP servers on Linux, which means
-  // a SECOND server binding this same port SUCCEEDS and the kernel then splits
-  // incoming connections between the two.  For a peer service that is never
-  // right: a client dialing this address would be answered, some fraction of
-  // the time, by a different process's peer service with different backends
-  // registered — a wrong answer rather than a connection error.  It also made
-  // the "port may be in use" check below dead code, since BuildAndStart could
-  // not fail that way.  Exactly one peer service owns a port.
+  // Disable gRPC port sharing so requests cannot reach another peer's backends on the same port.
   builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
 
   // gRPC's default sync poller pool is small, and every peer RPC that stages

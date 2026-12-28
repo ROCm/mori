@@ -51,6 +51,14 @@ MAX_WORLD = 8  # Signal::start[..][8] fixes the peer fan-out at 8
 PACK_BYTES = 16  # one 16B pack is the atomic transfer unit
 SIGNAL_ALIGN = 128  # alignas(128) on each Signal region
 
+#: ArConfig.gather_bands' default.
+GATHER_BANDS = 8
+#: gemm_ar's pipe_groups keeps its counters in the gather's band counters, which
+#: otherwise only fuse_reduce_push uses, and the pipe excludes it: PIPE_TICKETS
+#: group tickets for the reduce (so at most that many groups), then one
+#: posted-chunk count per destination (pipe_counter_slots).
+PIPE_TICKETS = 4
+
 # Grid cap for the LSA kernels. NOT aiter's 80: aiter gives each thread one pack
 # from one peer (its `warp_id` selects the peer), while ours gives each thread one
 # index across all `world` peers -- 8x the in-flight bytes per thread. Matching
@@ -86,6 +94,23 @@ FP8_GATHER_N_MULTIPLE = 16 * 64
 
 def _align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
+
+
+def pipe_counter_slots(world_size: int) -> int:
+    """The gather band counters gemm_ar's pipe_groups needs: the group tickets,
+    then a posted-chunk count per destination, indexed by rank (this rank's slot
+    is never used). 8, the default, up to world_size 4; 12 at 8."""
+    return PIPE_TICKETS + world_size
+
+
+def gather_bands_for(pipe_groups: int, world_size: int) -> int:
+    """ArConfig.gather_bands for gemm_ar: the default, or with pipe_groups at
+    least the pipe's counters (pipe_counter_slots). Those fit the default up to
+    world_size 4, so only a pipelined config above it gets more counters, and a
+    bigger window by their bytes."""
+    if not pipe_groups:
+        return GATHER_BANDS
+    return max(GATHER_BANDS, pipe_counter_slots(world_size))
 
 
 def select_stage(world_size: int, nbytes: int) -> int:
@@ -156,11 +181,10 @@ class ArConfig:
     #: "same as ``counter_chunks``", which is right for a single-shape config.
     counter_capacity: int = 0
     #: Independent counter sets the region holds, and which one this config
-    #: uses. The election test is ``seq % tiles_per_chunk == 0`` on a counter
-    #: that is never reset, and ``tiles_per_chunk`` depends on ``m`` -- so two
-    #: shapes sharing a set elect on a residue left by the other. One set per
-    #: shape keeps them independent without resetting anything, which is what
-    #: lets graphs for different ``m`` be replayed in any order.
+    #: uses: one per shape. Each call leaves its counters at zero (the block
+    #: completing a chunk resets it), so graphs for different ``m`` replay in
+    #: any order. The sets date from when the counters ran on and elected
+    #: modulo ``tiles_per_chunk``, which depends on ``m``.
     counter_shape_slots: int = 1
     counter_shape_index: int = 0
     #: Lay the payload regions out for this ``m`` instead of for ``m``.
@@ -189,8 +213,10 @@ class ArConfig:
     #: Bands the reduce publishes its slice in, when the gather's puts are
     #: fired from inside it. One SDMA put per band per peer, so this trades
     #: ramp-up (the first put waits for one band) against per-packet cost (the
-    #: engine charges ~2us per packet whatever its size).
-    gather_bands: int = 8
+    #: engine charges ~2us per packet whatever its size). gemm_ar's pipe_groups
+    #: keeps its own counters here instead (pipe_counter_slots), so a
+    #: pipelined op raises it to that above world_size 4.
+    gather_bands: int = GATHER_BANDS
     #: Who moves the gather leg's bytes, when it is fp8.
     #:
     #: ``"sdma"`` pushes with the copy engines and then dequantises in a second
@@ -426,7 +452,7 @@ class ArConfig:
 
     @property
     def counter_region_off(self) -> int:
-        """Monotonic tile counters for the fused GEMM, one per (dest, chunk).
+        """Tile counters for the fused GEMM, one per (dest, chunk).
 
         Its own 128-byte-aligned region rather than slack in ``_flag``: the count
         is ``world_size * counter_capacity`` and grows with M, so borrowing the
@@ -726,4 +752,8 @@ __all__ = [
     "THREADS",
     "MAX_WORLD",
     "PACK_BYTES",
+    "GATHER_BANDS",
+    "PIPE_TICKETS",
+    "pipe_counter_slots",
+    "gather_bands_for",
 ]

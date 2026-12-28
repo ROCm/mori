@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include "umbp/common/host_registration.h"
@@ -32,45 +33,12 @@
 
 namespace mori::umbp {
 
-// The one-endpoint-is-GPU implementation of TransferEngine.
-//
-// WHY THIS EXISTS.  Before this engine, a local pair with a GPU endpoint was
-// servable by NO engine in tree, so an HBM backend's local Put/Get could not
-// complete at all:
-//
-//   LocalCopyEngine::CanHandle  requires BOTH endpoints loc == CPU — a GPU
-//                               endpoint is local but not memcpy-able, and the
-//                               header says so ("falls to an engine that can
-//                               reach it").  This is that engine.
-//   MoriIoEngine::CanHandle     requires EXACTLY ONE remote endpoint
-//                               (`src_remote == dst_remote` -> false), so a
-//                               both-local pair is refused however it is typed.
-//
-// The REMOTE side of HBM already worked before this engine and still does not
-// route here: a peer's HBM is reached through mori-io, whose MemoryDesc carries
-// loc=GPU on the wire already (design doc §2, "this is why the remote path
-// already works against an HBM peer unmodified, and why the local fast path
-// does not").  This engine closes exactly the local half of that sentence.
-//
-// SELECTION IS DISJOINT, not preference-ordered.  The three engines partition
-// the (src, dst) space with no overlap, so CompositeTransferEngine's
-// first-match order is documentation here rather than a tie-break:
-//
-//   both local, both CPU        -> LocalCopyEngine
-//   both local, either GPU      -> HbmCopyEngine      (this)
-//   exactly one remote          -> MoriIoEngine
-//
-// That covers H2D (a caller's host Put src into an HBM slot), D2H (an HBM slot
-// out to a caller's host Get dst), and D2D (HBM-to-HBM on one node, e.g. a
-// mirror between two GPUs).
-//
-// NOTE ON `host_ptr`.  TransferRef::host_ptr is documented as the "process-local
-// view", not "host memory": for an hipMalloc'd buffer the DEVICE pointer is that
-// view, since it is what hipMemcpy accepts and what is valid in this process.
-// So HbmBackend registers its buffers with host_ptr = device pointer and
-// loc = GPU, and HasHostPtr() reads as "addressable here" for both media.  No
-// new TransferRef field or `kind` tag was needed — which is the reverse of the
-// SSD/FileRef case the base header reserves.
+class MediumBackend;
+struct ResolvedEntry;
+
+// This engine handles local GPU copies. Eligible registered host/GPU pairs can use MoriIoEngine
+// loopback instead.
+// For GPU allocations host_ptr is a process-local device address usable by HIP.
 class HbmCopyEngine final : public TransferEngine {
  public:
   const char* Name() const override { return "HbmCopyEngine"; }
@@ -86,7 +54,8 @@ class HbmCopyEngine final : public TransferEngine {
   void Deregister(const TransferRef&) override {}
 
   // Declare a host region as kernel-addressable, enabling the gather fast path
-  // for plans whose host side lies inside it.
+  // for plans whose host side lies inside it.  A copy between two buffers on
+  // the same GPU needs no such declaration and takes the fast path as it is.
   //
   // A gather kernel cannot dereference plain mmap memory — it faults the GPU —
   // so the region must be hipHostRegister'd first, which is what
@@ -100,25 +69,55 @@ class HbmCopyEngine final : public TransferEngine {
   // is the only layer that sees the segment shape a copy actually decomposes
   // into, which is what decides whether a kernel beats the copy engine.
   void AddHostGatherRegion(void* base, size_t bytes);
+  // Releases the region added at `base`; the caller has drained every copy
+  // that could still name it.
+  void RemoveHostGatherRegion(const void* base);
+  // The registered piece holding `ptr` as `device_id` sees it, or false when
+  // no registered region covers it or that device cannot address the one that
+  // does. What a transport needs to treat the piece as an endpoint.
+  bool HostRegionDevicePiece(const void* ptr, int device_id, HostDevicePiece* out) const;
+  // The same against `budget` instead of the process's limit on registered
+  // host memory (UMBP_DRAM_HOST_REGISTER_MAX_MB); for tests.
+  void AddHostGatherRegion(void* base, size_t bytes, HostRegistrationBudget* budget);
   void ClearHostGatherRegions();
 
+  // nullopt: no copy; false: failed; true: candidates contains the copied objects.
+  // copy_seconds optionally accumulates stream acquisition, metadata upload, kernel launch, and
+  // synchronization time.
+  std::optional<bool> CopyPagedRanges(const MediumBackend& backend, std::vector<size_t>& candidates,
+                                      const std::vector<ResolvedEntry>& resolved,
+                                      const std::vector<std::vector<void*>>& dsts,
+                                      const std::vector<std::vector<size_t>>& sizes,
+                                      const std::vector<std::vector<size_t>>& offsets, int device,
+                                      double* copy_seconds = nullptr);
+
   // Both endpoints addressable in this process, at least one of them GPU.
+  //
+  // With YieldRegisteredHostGpuPairs(true, min_bytes), an item of at least
+  // `min_bytes` between a host and a GPU buffer that are BOTH registered with
+  // mori-io is declined by CanHandleSized, so the composite hands it to the
+  // engine behind this one: MoriIoEngine with local loopback, which moves it
+  // through the NIC instead of the copy engine or a gather kernel.  Smaller
+  // items, a pair with either side unregistered, and GPU <-> GPU stay here.
+  // CanHandle itself keeps answering true: this engine CAN carry the pair.
+  // Set once, at composition, only when that engine can really take the pair.
   bool CanHandle(const TransferRef& src, const TransferRef& dst) const override;
+  bool CanHandleSized(const TransferRef& src, const TransferRef& dst,
+                      uint64_t item_bytes) const override;
+  // `min_item_bytes` has no default on purpose: 0 yields every item, which is
+  // the most aggressive setting, not a safe one.  Pass the SAME floor the
+  // engine behind this one was given (MoriIoEngine::LocalLoopbackMinBytes), so
+  // that every item one engine declines the other takes.
+  void YieldRegisteredHostGpuPairs(bool yield, uint64_t min_item_bytes) {
+    yield_registered_host_gpu_pairs_ = yield;
+    yield_min_item_bytes_ = min_item_bytes;
+  }
 
   // One plan per buffer pair, contiguous segments merged (each hipMemcpy has a
   // launch cost); a segment never crosses a host registration piece.
   std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(size_t expected_items = 0) const override;
 
   // Performs the copies inline; the returned handle is already settled.
-  //
-  // Synchronous hipMemcpy, deliberately, matching LocalCopyEngine's contract
-  // that a local transfer costs no round trip.  An async/stream variant would
-  // overlap the segments within one plan, but the parallelism that actually
-  // matters here is ACROSS keys and already exists above this engine, in
-  // PoolClient's UMBP_DRAM_{READ,WRITE}_THREADS executors.  A shared stream
-  // would also need its own synchronization, since Submit is called from those
-  // worker threads concurrently — cost with no matching win at KV-block sizes,
-  // where a multi-MiB copy dwarfs the per-call launch overhead.
   std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override;
 
   // Gather streams created since process start, across all engines.  They are
@@ -150,7 +149,10 @@ class HbmCopyEngine final : public TransferEngine {
     kTaken = 0,
     kUnrecorded,                  // debug mode off, or a plan the pass never classified
     kDisabled,                    // UMBP_DRAM_GATHER_KERNEL=0, or latched off by a failure
-    kKindNotHostDevice,           // D2D: no host side to register, so no kernel form
+    kHostToHost,                  // no GPU endpoint; never reaches this engine
+    kAcrossDevices,               // D2D between two GPUs without peer access, or an
+                                  // endpoint without a device
+    kEndpointsOverlap,            // D2D whose source and destination buffers overlap
     kNoDevice,                    // neither endpoint named a device
     kHostNotGatherable,           // host side outside every HostTierRegistration, or
                                   // registered but unreachable from this device
@@ -180,6 +182,8 @@ class HbmCopyEngine final : public TransferEngine {
   // Kernels take this, never the host pointer -- see HostTierRegistration.
   void* HostRegionDeviceAddress(const void* ptr, size_t size, int device_id) const;
 
+  bool yield_registered_host_gpu_pairs_ = false;  // set once, at composition
+  uint64_t yield_min_item_bytes_ = 0;
   mutable std::mutex host_regions_mutex_;
   std::vector<std::unique_ptr<HostTierRegistration>> host_regions_;
 };

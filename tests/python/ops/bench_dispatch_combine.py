@@ -975,23 +975,6 @@ def _get_default_launch_config(
     use_external_inp_buf,
 ):
     zero_copy = not use_external_inp_buf
-    # Every number below was tuned on gfx942. gfx125x keeps its geometry in the library instead --
-    # _intranode_{dispatch,combine}_default_launch, keyed on the same arch test the kernel uses to
-    # pick its body -- and 0 is how a caller tells _resolve_launch_params it has no opinion and
-    # reaches them. So this table is not consulted there at all, rather than being consulted and
-    # then corrected in one of its cells.
-    #
-    # It was corrected in one cell, and both halves of that went wrong. The zero-copy cell was given
-    # 192x32, true when written, then dispatch moved to the TDM body that stages one token tile per
-    # warp and 32 warps became a 458,752 B request against a 327,680 B budget -- a default that
-    # cannot launch. The other cell was left alone and still hands gfx1250 a 256x14 combine, which
-    # measures 219.4us / 967.5 GB/s against the library default's 191.1us / 1111.0 GB/s at EP4 4K
-    # bf16 hidden 7168, both check-armed. A per-arch exception inside a per-arch table is the shape
-    # of the mistake; the arch owns its defaults or it does not.
-    from mori.ops.dispatch_combine import _is_gfx125x
-
-    if _is_gfx125x():
-        return LaunchConfig(0, 0, 0, 0)
     if world_size <= 4:
         if max_num_inp_token_per_rank > 128:
             return (
@@ -1066,19 +1049,14 @@ def _bench_dispatch_combine(
     }
     kernel_type_enum = _kernel_type_map[kernel_type_str]
 
-    if quant_type == "fp8_direct_cast" and combine_data_type is not torch.bfloat16:
-        raise ValueError(
-            "fp8_direct_cast quant requires combine dtype to be bfloat16, "
-            f"got {combine_data_type}"
-        )
-    if quant_type == "fp8_blockwise":
+    if quant_type in ("fp8_blockwise", "fp4_blockwise"):
         if data_type is not torch.bfloat16 or combine_data_type is not torch.bfloat16:
             raise ValueError(
-                "fp8_blockwise quant requires dispatch and combine dtype to be bfloat16, "
+                f"{quant_type} quant requires dispatch and combine dtype to be bfloat16, "
                 f"got dispatch={data_type}, combine={combine_data_type}"
             )
         if zero_copy != 0:
-            raise ValueError("fp8_blockwise quant requires --zero-copy 0")
+            raise ValueError(f"{quant_type} quant requires --zero-copy 0")
 
     config = mori.ops.EpDispatchCombineConfig(
         data_type=data_type,
@@ -1100,15 +1078,14 @@ def _bench_dispatch_combine(
         kernel_type=kernel_type_enum,
     )
     with TorchDistContext(rank=rank, world_size=world_size, master_port=port):
-        if os.environ.get("MORI_EP_COMM", "").strip().lower() != "cco":
-            mori.shmem.shmem_torch_process_group_init("default")
+        mori.shmem.shmem_torch_process_group_init("default")
         op = mori.ops.EpDispatchCombineOp(config)
-        # For fp8_blockwise, plumb the kernel-internal scale_dim into the
-        # benchmark so force_scale_active sentinels and report_scale_stats
-        # match the partition the kernel actually quantizes.
+        # Blockwise combine (fp8/fp4) uses the kernel-internal scale_dim;
+        # force_scale_active sentinels and report_scale_stats must match that
+        # partition, not the caller's --scale-dim.
         bench_combine_scale_dim = (
             op._fp8_blockwise_combine_scale_dim
-            if quant_type == "fp8_blockwise"
+            if quant_type in ("fp8_blockwise", "fp4_blockwise")
             else None
         )
         benchmark = EpDispatchCombineBenchmark(
@@ -1527,11 +1504,11 @@ if __name__ == "__main__":
         "--quant-type",
         type=str,
         default="none",
-        choices=["none", "fp8_direct_cast", "fp8_blockwise"],
+        choices=["none", "fp8_blockwise", "fp4_blockwise"],
         help=(
             "Quantization method used inside Combine. "
-            "'fp8_direct_cast' is the BF16<->FP8 direct cast path; "
-            "'fp8_blockwise' is the BF16<->FP8 blockwise quant path."
+            "'fp8_blockwise' is the BF16<->FP8 blockwise quant path; "
+            "'fp4_blockwise' is the BF16<->FP4 blockwise quant path (gfx950)."
         ),
     )
     # --block-num/--warp-per-block set both phases; the per-phase flags override
@@ -1635,8 +1612,8 @@ if __name__ == "__main__":
         default=32,
         help=(
             "Number of caller-provided dispatch scale values per token "
-            "(default: 32). fp8_blockwise combine ignores this and uses "
-            "MORI_FP8_COMBINE_SCALE_DIM for its internal scale layout."
+            "(default: 32). fp8_blockwise / fp4_blockwise combine ignore this "
+            "and use MORI_FP8_COMBINE_SCALE_DIM for the internal scale layout."
         ),
     )
     parser.add_argument(
@@ -1765,13 +1742,13 @@ if __name__ == "__main__":
     dispatch_dtype = _DATA_TYPE_MAP[args.dtype]
     combine_dtype = _DATA_TYPE_MAP[combine_dtype_str]
 
-    if args.quant_type == "fp8_blockwise":
+    if args.quant_type in ("fp8_blockwise", "fp4_blockwise"):
         if args.dtype != "bf16" or combine_dtype_str != "bf16":
             raise ValueError(
-                "fp8_blockwise quant requires --dtype bf16 and --combine-dtype bf16"
+                f"{args.quant_type} quant requires --dtype bf16 and --combine-dtype bf16"
             )
         if args.zero_copy != 0:
-            raise ValueError("fp8_blockwise quant requires --zero-copy 0")
+            raise ValueError(f"{args.quant_type} quant requires --zero-copy 0")
 
     base_hidden_dim = args.hidden_dim
     dispatch_hidden_dim = (

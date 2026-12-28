@@ -19,9 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
 #pragma once
 
 #include <memory>
@@ -35,19 +32,11 @@ class PrometheusMetricSink;
 
 namespace mori::umbp::standalone {
 
-// Port the standalone server serves Prometheus metrics on when nothing else
-// says otherwise.  Deliberately not the master's 9091: a node may run a master
-// and a standalone server, and two processes silently contending for one port
-// is a worse failure than a second number to remember.
+// Use a separate port so the master and standalone server can share a host.
 inline constexpr int kDefaultStandaloneMetricsPort = 9092;
 
-// Resolve the metrics port from UMBP_STANDALONE_METRICS_PORT.
-//   unset              -> kDefaultStandaloneMetricsPort
-//   0 or "off"/"false" -> 0, meaning do not serve metrics
-//   1..65535           -> that port
-// Any other value is rejected: `*error` is set and 0 is NOT returned, because
-// "the operator asked for something impossible" and "the operator asked for
-// silence" must not look the same to the caller.
+// Unset or empty selects the default. Values 0, off, false and no disable metrics. Invalid ports
+// return 0 and report failure through ok and error.
 int ResolveMetricsPortFromEnv(bool* ok, std::string* error);
 
 class StandaloneServer {
