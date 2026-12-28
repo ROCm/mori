@@ -24,6 +24,7 @@
 #include <hip/hip_runtime_api.h>
 
 #include <functional>
+#include <memory>
 
 namespace mori::io::fabric {
 // Internal submission and polling test seam. Borrowed, thread-local, disabled by
@@ -38,6 +39,7 @@ struct CopyTestHooks {
   hipError_t drainError{hipSuccess};  // override only AFTER the real drain
   unsigned successfulLaunches{0};
   unsigned drainCalls{0};
+  std::weak_ptr<void> mapping;
   std::function<void(bool afterDrain, hipStream_t)> onDrain;
 };
 void SetCopyTestHooks(CopyTestHooks* hooks);

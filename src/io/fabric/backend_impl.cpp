@@ -467,6 +467,7 @@ void FabricBackendSession::BatchReadWrite(const SizeVec& localOffsets, const Siz
   }
 
   status->SetCode(StatusCode::IN_PROGRESS);
+  if (hooks) hooks->mapping = remoteAddr;
   ArmTransferCompletion(status, event, stream, localDevice, eventPool, remoteAddr);
   MORI_IO_TRACE("FABRIC: Transfer issued, id={}, segments={}, isRead={}", id, plan.segments.size(),
                 isRead);
@@ -603,8 +604,11 @@ void FabricBackend::RegisterRemoteEngine(const EngineDesc& desc) {
 }
 
 void FabricBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
-  std::lock_guard<std::mutex> lock(remoteEnginesMu);
-  remoteEngines.erase(desc.key);
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu);
+    remoteEngines.erase(desc.key);
+  }
+  DropImports(desc.key);
   MORI_IO_TRACE("FABRIC: Deregistered remote engine {}", desc.key);
 }
 
@@ -711,14 +715,22 @@ void FabricBackend::RegisterMemory(MemoryDesc& desc) {
 }
 
 void FabricBackend::DeregisterMemory(const MemoryDesc& desc) {
+  DropImports(desc.engineKey, desc.id);
+  MORI_IO_TRACE("FABRIC: Deregistered memory id={}", desc.id);
+}
+
+void FabricBackend::DropImports(const EngineKey& engineKey, std::optional<MemoryUniqueId> memId) {
+  // The last reference unmaps the allocation, so release it after dropping the lock.
+  std::vector<std::shared_ptr<void>> removed;
   std::unique_lock<std::shared_mutex> lock(importMutex);
   for (auto it = importedRegions.begin(); it != importedRegions.end();) {
-    if (it->first.memId == desc.id && it->first.engineKey == desc.engineKey)
+    if (it->first.engineKey == engineKey && (!memId || it->first.memId == *memId)) {
+      removed.push_back(std::move(it->second.base));
       it = importedRegions.erase(it);
-    else
+    } else {
       ++it;
+    }
   }
-  MORI_IO_TRACE("FABRIC: Deregistered memory id={}", desc.id);
 }
 
 std::shared_ptr<void> FabricBackend::GetImportedAddress(const MemoryDesc& desc, int localDeviceId,
