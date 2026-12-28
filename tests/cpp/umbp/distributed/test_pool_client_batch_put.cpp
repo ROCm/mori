@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 #include <hip/hip_runtime_api.h>
 #include <netinet/in.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -45,6 +46,7 @@
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/master_server.h"
 #include "umbp/distributed/pool_client.h"
+#include "umbp/distributed/transfer/mori_io_engine.h"
 
 namespace mori::umbp {
 namespace {
@@ -285,6 +287,67 @@ TEST_F(BatchPutWarnTest, RegisteredSrcsNoWarn) {
   EXPECT_EQ(cap.CountSubstring(kBatchPutWarnSubstr), 0u);
 
   caller_->DeregisterMemory(registered_buf_);
+}
+
+// A NIC can refuse to register a buffer: the memory lock limit is too low, or the buffer
+// needs more page entries than it has. That fails the puts from it, not the process. Here
+// nobody may read the buffer.
+TEST_F(BatchPutWarnTest, BufferTheNicRefusesFailsItsPutsOnly) {
+  void* refused =
+      mmap(nullptr, kCallerBuf, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, /*fd=*/-1, /*offset=*/0);
+  ASSERT_NE(refused, MAP_FAILED);
+  ASSERT_TRUE(caller_->RegisterMemory(refused, kCallerBuf));  // the NIC sees it at the first use
+  ASSERT_TRUE(caller_->RegisterMemory(registered_buf_, kCallerBuf));
+  for (int i = 0; i < 2; ++i) {
+    const std::string round = std::to_string(i);
+    EXPECT_EQ(caller_->BatchPut({"refused-" + round}, {refused}, {kPerKey}),
+              std::vector<bool>{false});
+    EXPECT_EQ(caller_->BatchPut({"good-" + round}, {registered_buf_}, {kPerKey}),
+              std::vector<bool>{true});
+    EXPECT_EQ(caller_->BatchPut({"refused-too-" + round, "good-too-" + round},
+                                {refused, registered_buf_}, {kPerKey, kPerKey}),
+              (std::vector<bool>{false, true}))
+        << "of one call";
+  }
+  // And so for reads: the other node is not to blame.
+  for (int i = 0; i < 100 && !caller_->Exists("good-0"); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_FALSE(caller_->Get("good-0", refused, kPerKey));
+  EXPECT_TRUE(caller_->Exists("good-0"));
+  EXPECT_TRUE(caller_->Get("good-0", registered_buf_, kPerKey));
+  caller_->DeregisterMemory(refused);
+  caller_->DeregisterMemory(registered_buf_);
+  munmap(refused, kCallerBuf);
+}
+
+// The process of a node can end between its answer to where a block is and the first
+// connection for that.
+TEST(FirstConnectionTest, ToANodeThatIsGoneFailsTheTransferOnly) {
+  const auto start = [](const std::string& key) {
+    mori::io::IOEngineConfig config;
+    config.host = "127.0.0.1";
+    config.port = 0;
+    auto engine = std::make_unique<MoriIoEngine>(key, config, /*bounce_bytes=*/0);
+    EXPECT_TRUE(engine->Init());
+    return engine;
+  };
+  std::vector<char> here(kPageSize), there(kPageSize);
+  auto caller = start("caller"), gone = start("gone");
+  const auto cpu = mori::io::MemoryLocationType::CPU;
+  const auto local = caller->RegisterMemory(here.data(), here.size(), cpu, /*device=*/-1);
+  const auto remote =
+      TransferRef::Remote(gone->RegisterMemory(there.data(), there.size(), cpu, -1).mem);
+  const auto desc = gone->PackedLocalEngineDesc();
+  gone.reset();
+  ASSERT_TRUE(caller->EnsureRemoteEngine("gone", {desc.begin(), desc.end()}));
+  auto planned = caller->Plan({{remote, 0, local, 0, kPageSize, /*tag=*/7}});
+  auto handle = caller->Submit(std::move(planned.plans));
+  ASSERT_NE(handle, nullptr);
+  std::vector<TransferFailure> failures;
+  handle->Wait(&failures);
+  ASSERT_EQ(failures.size(), 1u);
+  EXPECT_EQ(failures.front().tags, std::vector<size_t>{7});
+  caller->Deregister(local);
 }
 
 // All-LOCAL BatchPut: even if srcs are un-registered, the WARN must

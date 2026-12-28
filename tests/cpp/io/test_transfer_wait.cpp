@@ -34,6 +34,7 @@
 
 #include "mori/io/io.hpp"
 #include "src/io/fabric/sdma_completion.hpp"
+#include "src/io/rdma/common.hpp"
 
 using namespace mori::io;
 
@@ -513,6 +514,36 @@ void CaseWaitAllBoundedFailureBeatsTimeout() {
   Require(rc == StatusCode::ERR_RDMA_OP, "recorded failure should beat a later timeout in WaitAll");
 }
 
+void CaseRefusedMemoryIsNotAskedForAtOnce() {
+  constexpr size_t kGiB = size_t{1} << 30;
+  const Clock::time_point t0{};
+  const auto soon = t0 + RefusedMemory::kPause / 2, later = t0 + RefusedMemory::kPause;
+  RefusedMemory refused;
+  Require(!refused.Holds({0, 1}, kGiB, t0), "nothing was refused yet");
+  for (int i = 0; i < 5; ++i) refused.Refused({0, 1}, kGiB, t0);
+  Require(refused.Holds({0, 1}, kGiB, soon), "the same memory is not asked for again");
+  Require(!refused.Holds({0, 1}, kGiB, later), "until later");
+  Require(!refused.Holds({0, 2}, kGiB, soon) && !refused.Holds({1, 1}, kGiB, soon),
+          "other memory is, and another NIC");
+
+  refused.Refused({0, 2}, 2 * kGiB, t0);
+  refused.Registered({0, 3});
+  refused.Refused({0, 4}, 2 * kGiB, t0);
+  refused.Refused({0, 5}, kGiB, t0);
+  Require(!refused.Holds({0, 9}, kGiB, soon), "a NIC that registers others has room");
+  refused.Refused({0, 6}, 3 * kGiB, t0);
+  Require(refused.Holds({0, 9}, kGiB, soon) && refused.Holds({0, 9}, 4 * kGiB, soon),
+          "one that refuses all is not asked for as much");
+  Require(!refused.Holds({0, 9}, kGiB - 1, soon) && !refused.Holds({1, 9}, kGiB, soon),
+          "but for less, and another NIC");
+  Require(!refused.Holds({0, 9}, kGiB, later), "until later");
+  refused.Deregistered({0, 3});
+  Require(!refused.Holds({0, 9}, kGiB, soon), "memory that is gone makes room");
+  Require(refused.Holds({0, 6}, 3 * kGiB, soon), "which says nothing about what was refused");
+  refused.Deregistered({0, 6});
+  Require(!refused.Holds({0, 6}, 3 * kGiB, soon), "nor does it live on");
+}
+
 struct TestCase {
   const char* name;
   std::function<void()> run;
@@ -547,6 +578,7 @@ int main() {
       {"WaitAllTimeout", CaseWaitAllTimeout},
       {"WaitAllBudget", CaseWaitAllBudget},
       {"WaitAllBoundedFailureBeatsTimeout", CaseWaitAllBoundedFailureBeatsTimeout},
+      {"RefusedMemoryIsNotAskedForAtOnce", CaseRefusedMemoryIsNotAskedForAtOnce},
   };
 
   for (const TestCase& test : cases) {

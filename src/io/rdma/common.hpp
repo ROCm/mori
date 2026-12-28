@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -489,6 +490,44 @@ struct EndpointRuntime {
 using EpPairVec = std::vector<EpPair>;
 using RouteTable = std::unordered_map<TopoKeyPair, EpPairVec>;
 using MemoryTable = std::unordered_map<MemoryKey, application::RdmaMemoryRegion>;
+
+// What the NICs refused to register.  A refusal can take one a third of a second, and no other
+// session can be made meanwhile, so it is not asked for the same again for a while.  Nor, once it
+// has refused one memory after the other, for anything as large: it has no room left, which it
+// does not tell from memory that it cannot register at all.
+class RefusedMemory {
+ public:
+  using Clock = std::chrono::steady_clock;
+  static constexpr std::chrono::seconds kPause{30};
+  static constexpr int kWithoutRoom = 3;  // refused, and nothing registered in between
+
+  void Refused(const MemoryKey& key, size_t bytes, Clock::time_point now) {
+    Nic& nic = nics_[key.devId];
+    if (memory_.insert_or_assign(key, now + kPause).second) ++nic.refused;
+    nic.bytes = std::min(nic.bytes, bytes);
+    nic.until = now + kPause;
+  }
+  void Registered(const MemoryKey& key) { nics_.erase(key.devId); }
+  void Deregistered(const MemoryKey& key) {
+    memory_.erase(key);
+    nics_.erase(key.devId);
+  }
+  bool Holds(const MemoryKey& key, size_t bytes, Clock::time_point now) const {
+    if (const auto it = memory_.find(key); it != memory_.end() && now < it->second) return true;
+    const auto it = nics_.find(key.devId);
+    return it != nics_.end() && it->second.refused >= kWithoutRoom && now < it->second.until &&
+           bytes >= it->second.bytes;
+  }
+
+ private:
+  struct Nic {
+    int refused = 0;
+    size_t bytes = SIZE_MAX;  // the least of them
+    Clock::time_point until{};
+  };
+  std::unordered_map<MemoryKey, Clock::time_point> memory_;
+  std::unordered_map<int, Nic> nics_;
+};
 
 struct RemoteEngineMeta {
   EngineKey key;

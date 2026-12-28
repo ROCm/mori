@@ -220,6 +220,7 @@ class RdmaManager {
   std::vector<application::RdmaDeviceContext*> deviceCtxs;
 
   MemoryTable mTable;
+  RefusedMemory refusedMemory_;
   std::unordered_map<EngineKey, RemoteEngineMeta> remotes;
   std::atomic<EndpointId> nextEndpointId_{1};
   std::unordered_map<EndpointId, std::shared_ptr<EndpointRuntime>> endpointsById_;

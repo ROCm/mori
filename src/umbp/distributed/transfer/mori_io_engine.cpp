@@ -900,12 +900,42 @@ bool MoriIoEngine::PostPlans(const std::vector<TransferPlan>& plans, RdmaHandle*
       set->status_ptrs[i] = &set->statuses[i];
       set->ids[i] = io_engine_->AllocateTransferUniqueId();
     }
-    if (set->is_pull) {
-      io_engine_->BatchRead(set->local_descs, set->local_offsets, set->remote_descs,
-                            set->remote_offsets, set->sizes, set->status_ptrs, set->ids);
-    } else {
-      io_engine_->BatchWrite(set->local_descs, set->local_offsets, set->remote_descs,
-                             set->remote_offsets, set->sizes, set->status_ptrs, set->ids);
+    const auto post = [&](const auto& local, const auto& local_offsets, const auto& remote,
+                          const auto& remote_offsets, const auto& sizes, auto& statuses,
+                          auto& ids) {
+      if (set->is_pull) {
+        io_engine_->BatchRead(local, local_offsets, remote, remote_offsets, sizes, statuses, ids);
+      } else {
+        io_engine_->BatchWrite(local, local_offsets, remote, remote_offsets, sizes, statuses, ids);
+      }
+    };
+    // The first of them that has not started is the one that cannot.  If a NIC refuses its
+    // memory, here or there, those after it are posted without it.  If the connection to the node
+    // cannot be made, they fail as well.
+    for (size_t from = 0; from < g;) {
+      const auto rest = [from](const auto& all) {
+        return std::vector(all.begin() + from, all.end());
+      };
+      try {
+        if (from == 0) {
+          post(set->local_descs, set->local_offsets, set->remote_descs, set->remote_offsets,
+               set->sizes, set->status_ptrs, set->ids);
+        } else {
+          auto statuses = rest(set->status_ptrs);
+          auto ids = rest(set->ids);
+          post(rest(set->local_descs), rest(set->local_offsets), rest(set->remote_descs),
+               rest(set->remote_offsets), rest(set->sizes), statuses, ids);
+        }
+        break;
+      } catch (const mori::io::MemoryRefusedError& e) {
+        while (from < g && !set->statuses[from].Init()) ++from;
+        if (from < g)
+          set->statuses[from++].Update(mori::io::StatusCode::ERR_INVALID_ARGS, e.what());
+      } catch (const std::exception& e) {
+        for (; from < g; ++from)
+          if (set->statuses[from].Init())
+            set->statuses[from].Update(mori::io::StatusCode::ERR_RDMA_OP, e.what());
+      }
     }
     posted = true;
   }

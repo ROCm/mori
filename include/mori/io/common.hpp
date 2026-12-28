@@ -30,6 +30,7 @@
 #include <functional>
 #include <msgpack.hpp>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -146,6 +147,13 @@ constexpr size_t kIpcHandleSize = 64;
 // Fabric (UALink super-node) shareable handle size. Equals the IPC handle size
 // (hipMemFabricHandle_t is a 64-byte token, same width as hipIpcMemHandle_t).
 constexpr size_t kFabricHandleSize = kIpcHandleSize;
+
+// A NIC refuses this memory, here or at the remote engine.  Thrown by a transfer that cannot
+// start; unlike the other reasons for that, it does not keep other memory from being transferred.
+class MemoryRefusedError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
 
 struct MemoryDesc {
   EngineKey engineKey;
