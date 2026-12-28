@@ -24,6 +24,7 @@ import gc
 import os
 import threading
 import time
+import warnings
 from contextlib import contextmanager
 import torch
 from mori.io import (
@@ -31,12 +32,15 @@ from mori.io import (
     BackendType,
     IOEngine,
     EngineDesc,
+    FabricBackendConfig,
     FenceResult,
     MemoryDesc,
     StatusCode,
     MemoryLocationType,
     RdmaBackendConfig,
     XgmiBackendConfig,
+    fabric_alloc,
+    fabric_free,
     set_log_level,
 )
 
@@ -291,6 +295,96 @@ def test_mem_desc():
     packed_desc = mem_desc.pack()
     unpacked_desc = MemoryDesc.unpack(packed_desc)
     assert mem_desc == unpacked_desc
+
+
+def test_fabric_mem_desc():
+    default_desc = MemoryDesc()
+    assert default_desc.fabric_handle == b""
+    assert default_desc.vpod_id == -1
+    assert default_desc.vpod_ppod_id == ""
+    assert default_desc.fabric_offset == 0
+    assert default_desc.fabric_alloc_size == 0
+    assert default_desc.fabric_reason == ""
+
+    if torch.cuda.device_count() < 1:
+        pytest.skip("requires GPU")
+
+    engine = IOEngine(
+        key="fabric_desc_engine", config=IOEngineConfig(host="127.0.0.1", port=0)
+    )
+    engine.create_backend(
+        BackendType.FABRIC, FabricBackendConfig(num_streams=4, num_events=4)
+    )
+
+    plain = torch.ones((1024,), device=torch.device("cuda", 0), dtype=torch.uint8)
+    plain_desc = engine.register_torch_tensor(plain)
+    assert plain_desc.fabric_handle == b""
+    assert plain_desc.fabric_reason != ""
+
+    unpacked_plain = MemoryDesc.unpack(plain_desc.pack())
+    assert unpacked_plain.fabric_handle == plain_desc.fabric_handle
+    assert unpacked_plain.vpod_id == plain_desc.vpod_id
+    assert unpacked_plain.vpod_ppod_id == plain_desc.vpod_ppod_id
+    assert unpacked_plain.fabric_offset == plain_desc.fabric_offset
+    assert unpacked_plain.fabric_alloc_size == plain_desc.fabric_alloc_size
+    assert unpacked_plain.fabric_reason == plain_desc.fabric_reason
+
+    alloc_bytes = 1 << 21
+    ptr = fabric_alloc(alloc_bytes, 0)
+    if ptr:
+        try:
+            sub_offset = 4096
+            sub_desc = engine.register_memory(
+                ptr + sub_offset, sub_offset, 0, MemoryLocationType.GPU
+            )
+            if sub_desc.fabric_reason == "":
+                assert len(sub_desc.fabric_handle) == 64
+                assert bool(sub_desc.fabric_handle)
+                assert sub_desc.vpod_id >= 0 or sub_desc.vpod_ppod_id != ""
+                assert sub_desc.fabric_offset == sub_offset
+                assert sub_desc.fabric_alloc_size >= alloc_bytes
+            else:
+                assert sub_desc.fabric_handle == b""
+            unpacked_sub = MemoryDesc.unpack(sub_desc.pack())
+            assert unpacked_sub.fabric_handle == sub_desc.fabric_handle
+            assert unpacked_sub.vpod_id == sub_desc.vpod_id
+            assert unpacked_sub.vpod_ppod_id == sub_desc.vpod_ppod_id
+            assert unpacked_sub.fabric_offset == sub_desc.fabric_offset
+            assert unpacked_sub.fabric_alloc_size == sub_desc.fabric_alloc_size
+            assert unpacked_sub.fabric_reason == sub_desc.fabric_reason
+        finally:
+            fabric_free(ptr)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 1, reason="requires GPU")
+def test_fabric_backend_raises_when_copy_kernel_fails(monkeypatch):
+    import mori.io.fabric_copy_jit as fabric_copy_jit
+
+    def _boom():
+        raise RuntimeError("jit boom")
+
+    monkeypatch.setattr(fabric_copy_jit, "ensure_fabric_copy_kernel", _boom)
+    engine = IOEngine(
+        key="fabric_jit_fail_engine", config=IOEngineConfig(host="127.0.0.1", port=0)
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(RuntimeError, match="jit boom"):
+            engine.create_backend(
+                BackendType.FABRIC, FabricBackendConfig(num_streams=4, num_events=4)
+            )
+    assert caught == []
+
+    # The failed backend was rolled back, so registering memory sees no FABRIC backend
+    # and retrying create_backend after restoring JIT succeeds.
+    tensor = torch.ones((1024,), device=torch.device("cuda", 0), dtype=torch.uint8)
+    assert engine.register_torch_tensor(tensor).fabric_reason == ""
+
+    monkeypatch.undo()
+    engine.create_backend(
+        BackendType.FABRIC, FabricBackendConfig(num_streams=4, num_events=4)
+    )
+    assert engine.register_torch_tensor(tensor).fabric_reason != ""
 
 
 def wait_status(status):

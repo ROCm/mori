@@ -23,6 +23,8 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <algorithm>
+
 #include "mori/io/io.hpp"
 #include "src/pybind/mori.hpp"
 
@@ -229,6 +231,19 @@ void RegisterMoriIo(pybind11::module_& m) {
                              [](const mori::io::MemoryDesc& desc) {
                                return py::bytes(desc.ipcHandle.data(), desc.ipcHandle.size());
                              })
+      .def_property_readonly("fabric_handle",
+                             [](const mori::io::MemoryDesc& desc) {
+                               if (std::all_of(desc.fabricHandle.begin(), desc.fabricHandle.end(),
+                                               [](char c) { return c == 0; })) {
+                                 return py::bytes();
+                               }
+                               return py::bytes(desc.fabricHandle.data(), desc.fabricHandle.size());
+                             })
+      .def_readonly("vpod_id", &mori::io::MemoryDesc::vpodId)
+      .def_readonly("vpod_ppod_id", &mori::io::MemoryDesc::vpodPpodId)
+      .def_readonly("fabric_offset", &mori::io::MemoryDesc::fabricOffset)
+      .def_readonly("fabric_alloc_size", &mori::io::MemoryDesc::fabricAllocSize)
+      .def_readonly("fabric_reason", &mori::io::MemoryDesc::fabricReason)
       .def(pybind11::self == pybind11::self)
       .def("pack",
            [](const mori::io::MemoryDesc& d) {
