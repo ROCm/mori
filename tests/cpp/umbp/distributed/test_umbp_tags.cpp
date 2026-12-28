@@ -324,6 +324,8 @@ class RealMasterServerTagsTest : public ::testing::Test {
       MasterServerConfig cfg = MasterServerConfig::FromEnvironment();
       cfg.listen_address = "127.0.0.1:0";
       cfg.metrics_port = metrics_port_;
+      cfg.registry_config.reaper_interval = std::chrono::seconds(1);
+      cfg.registry_config.keep_departed_counters = std::chrono::seconds(1);
       server_ = std::make_unique<MasterServer>(std::move(cfg));
       run_failed_.store(false);
       server_thread_ = std::thread([this] {
@@ -436,6 +438,34 @@ TEST_F(RealMasterServerTagsTest, NoTagsWhenNoneRegistered) {
   const auto body = FetchMetrics();
   EXPECT_EQ(body.find("sgl_role="), std::string::npos) << "Unexpected sgl_role label in /metrics:\n"
                                                        << body;
+}
+
+// A server that restarts is a new node, and would add to them every time.
+TEST_F(RealMasterServerTagsTest, NodeThatLeftLeavesNoSeries) {
+  std::map<TierType, TierCapacity> capacity;
+  capacity[TierType::DRAM].total_bytes = 1 << 20;
+  auto config = MakeConfig();
+  config.node_id = "real-node-2";  // begins like the other one
+  MasterClient stays(config);
+  ASSERT_TRUE(stays.RegisterSelf(capacity).ok());
+  client_ = std::make_unique<MasterClient>(MakeConfig());
+  ASSERT_TRUE(client_->RegisterSelf(capacity).ok());
+  client_->AddCounter("mori_test_counter", "", {}, 1.0);
+  client_->SetGauge("mori_test_gauge", "", {}, 1.0);
+  client_->Observe("mori_test_histogram", "", {}, {1.0}, 0.5);
+  const auto shown = [this](const std::string& text) {
+    return FetchMetrics().find(text) != std::string::npos;
+  };
+  ASSERT_TRUE(WaitFor([&] { return shown("mori_test_histogram_count{node=\"real-node\"}"); },
+                      std::chrono::seconds(5)))
+      << FetchMetrics();
+  client_->AddCounter("mori_test_counter", "", {}, 1.0);
+  client_.reset();  // which reports that
+  EXPECT_FALSE(shown("mori_test_gauge{node=\"real-node\"}")) << FetchMetrics();
+  EXPECT_TRUE(shown("mori_test_counter{node=\"real-node\"} 2")) << FetchMetrics();
+  EXPECT_TRUE(WaitFor([&] { return !shown("node=\"real-node\""); }, std::chrono::seconds(5)))
+      << FetchMetrics();
+  EXPECT_TRUE(shown("node=\"real-node-2\""));
 }
 
 }  // namespace

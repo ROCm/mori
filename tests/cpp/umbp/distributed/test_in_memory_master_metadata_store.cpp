@@ -364,6 +364,19 @@ TEST(InMemoryStore, ExpireStaleIsIdempotent) {
   EXPECT_TRUE(store.ExpireStaleClients(kT0 + 10s).empty());
 }
 
+// Nobody comes back for the row of a server that restarted under another name.
+TEST(InMemoryStore, ExpiredRowIsErasedAfterAWhile) {
+  InMemoryMasterMetadataStore store;
+  RegisterAlive(store, "gone", kT0);
+  RegisterAlive(store, "alive", kT0 + 3h);
+  ASSERT_EQ(store.ExpireStaleClients(kT0 + 10s).size(), 1u);
+  EXPECT_TRUE(store.ExpireStaleClients(kT0 + 30min).empty());
+  EXPECT_TRUE(store.GetClient("gone").has_value());
+  EXPECT_TRUE(store.ExpireStaleClients(kT0 + 2h).empty());
+  EXPECT_FALSE(store.GetClient("gone").has_value());
+  EXPECT_TRUE(store.IsClientAlive("alive"));
+}
+
 // The reaper dropped the node's block locations. A keepalive or delta on its
 // EXPIRED row gets UNKNOWN, so the client re-registers and full-syncs; a full
 // sync carries every location and revives the row.

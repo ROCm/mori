@@ -41,6 +41,10 @@ namespace {
 // handful of events per shard while keeping per-shard maps cache-friendly.
 constexpr size_t kDefaultIndexShards = 32;
 
+// How long the row of an expired node is kept for its return. A server that
+// restarts comes back under another name, and routing walks all the rows.
+constexpr std::chrono::hours kExpiredRowTtl{1};
+
 // Upper bound so a fat-fingered env value can't try to allocate a runaway
 // number of shards (each shard is a shared_mutex + two maps) and OOM at start.
 constexpr size_t kMaxIndexShards = 4096;
@@ -287,6 +291,9 @@ bool InMemoryMasterMetadataStore::RegisterClient(const ClientRegistration& regis
 
   auto it = clients_.find(registration.node_id);
   const bool replaced = it != clients_.end();
+  // Expiring it dropped its external KV already, and looking for that means going
+  // through what all nodes have.
+  const bool has_external_kv = replaced && it->second.status == ClientStatus::ALIVE;
   if (it != clients_.end()) {
     const bool is_stale = (now - it->second.last_heartbeat > stale_after) ||
                           (it->second.status == ClientStatus::EXPIRED);
@@ -312,9 +319,10 @@ bool InMemoryMasterMetadataStore::RegisterClient(const ClientRegistration& regis
   record.tags = registration.tags;
 
   clients_[registration.node_id] = std::move(record);
-  lock.unlock();
   // A node that registers starts over.  One replaced before the reaper got to it
   // still has the keys it held back then.
+  if (has_external_kv) RemoveExternalKvByNodeLocked(registration.node_id);
+  lock.unlock();
   if (replaced) RemoveBlocksByNodeInShards(registration.node_id);
 
   std::string tags_str;
@@ -399,6 +407,9 @@ HeartbeatResult InMemoryMasterMetadataStore::ApplyHeartbeat(
       ReplaceNodeLocationsInShards(node_id, events, now);
     } else {
       ApplyEventsToShards(node_id, events, now);
+      // Its process can have ended meanwhile, and its keys with it: a wipe that
+      // came too early for these leaves them to us.
+      if (!IsClientAlive(node_id)) RemoveBlocksByNodeInShards(node_id);
     }
   }
   return HeartbeatResult{HeartbeatResult::APPLIED, seq};
@@ -410,10 +421,11 @@ std::vector<std::string> InMemoryMasterMetadataStore::ExpireStaleClients(
   std::unique_lock wipe_lock(node_wipe_mutex_);
   {
     std::unique_lock lock(meta_mutex_);
-    for (auto& [node_id, record] : clients_) {
+    for (auto it = clients_.begin(); it != clients_.end();) {
+      auto& [node_id, record] = *it;
       // Only ALIVE rows can transition to EXPIRED; an already-EXPIRED row is
       // left alone so re-ticking the reaper is idempotent (its locations are
-      // already gone). EXPIRED rows are KEPT, not erased — see hazard #3.
+      // already gone). EXPIRED rows are KEPT for a while — see hazard #3.
       const bool dead = record.last_heartbeat < cutoff ||
                         std::find(gone.begin(), gone.end(), node_id) != gone.end();
       if (record.status == ClientStatus::ALIVE && dead) {
@@ -421,6 +433,9 @@ std::vector<std::string> InMemoryMasterMetadataStore::ExpireStaleClients(
         record.status = ClientStatus::EXPIRED;
         dead_nodes.push_back(node_id);
       }
+      const bool forget =
+          record.status == ClientStatus::EXPIRED && record.last_heartbeat + kExpiredRowTtl < cutoff;
+      it = forget ? clients_.erase(it) : std::next(it);
     }
     for (const auto& dead_id : dead_nodes) RemoveExternalKvByNodeLocked(dead_id);
   }

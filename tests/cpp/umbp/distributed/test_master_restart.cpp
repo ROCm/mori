@@ -562,6 +562,28 @@ TEST(ExpiredNodeTest, ReportDuringTheWipeIsKept) {
   for (size_t n = 0; n < nodes.size(); ++n) EXPECT_EQ(CountFound(store, keys[n]), 2000u);
 }
 
+// A process can end while its last report is still being applied.
+TEST(ExpiredNodeTest, ReportAppliedDuringTheWipeLeavesNoKeys) {
+  const auto now = std::chrono::system_clock::now();
+  const auto held = Keys("held-", 50000), more = Keys("more-", 5000);
+  for (int round = 0; round < 20; ++round) {
+    InMemoryMasterMetadataStore store;
+    ClientRegistration node;
+    node.node_id = "node";
+    ASSERT_TRUE(store.RegisterClient(node, now, 30s));
+    store.ApplyHeartbeat("node", 1, now, {}, Adds(held), /*is_full_sync=*/false);
+    std::thread reports([&, events = Adds(more)] {
+      for (uint64_t seq = 2; store.ApplyHeartbeat("node", seq, now, {}, events, false).status ==
+                             HeartbeatResult::APPLIED;)
+        ++seq;
+    });
+    while (CountFound(store, more) == 0) std::this_thread::yield();
+    store.ExpireStaleClients(now - 1h, {"node"});
+    reports.join();
+    ASSERT_EQ(CountFound(store, held) + CountFound(store, more), 0u) << "round " << round;
+  }
+}
+
 // One that comes back after the time to expire it and before the reaper's round.
 TEST(ExpiredNodeTest, RegistrationStartsWithNoKeys) {
   InMemoryMasterMetadataStore store;
@@ -570,7 +592,9 @@ TEST(ExpiredNodeTest, RegistrationStartsWithNoKeys) {
   const auto now = std::chrono::system_clock::now();
   ASSERT_TRUE(store.RegisterClient(node, now, 30s));
   store.ApplyHeartbeat("node", 1, now, {}, Adds({"old"}), /*is_full_sync=*/false);
+  ASSERT_TRUE(store.RegisterExternalKvIfAlive("node", {"external"}, TierType::HBM));
   ASSERT_TRUE(store.RegisterClient(node, now + 31s, 30s));
+  EXPECT_EQ(store.GetExternalKvCount("node"), 0u);
   store.ApplyHeartbeat("node", 1, now + 31s, {}, Adds({"new"}), /*is_full_sync=*/false);
   EXPECT_EQ(CountFound(store, {"old"}), 0u);
   EXPECT_EQ(CountFound(store, {"new"}), 1u);
