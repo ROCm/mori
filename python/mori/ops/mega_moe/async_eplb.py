@@ -2878,7 +2878,7 @@ def _build_fused_lplb_eplb_direct_kernel(
     @flyc.kernel(
         name=(
             f"mega_moe_fused_direct_lplb_eplb_r{rank}_w{ws}_e{int(epr)}_q{queue_id}_o1"
-            f"_ps{int(phys_cnt_stride)}_d{int(slot_direct)}_v2"
+            f"_ps{int(phys_cnt_stride)}_d{int(slot_direct)}_v3"
         ),
         known_block_size=[wg_size, 1, 1],
     )
@@ -3581,8 +3581,8 @@ def _build_fused_lplb_eplb_direct_kernel(
                                     new_sig = sig_t[pair_idx] + fx.Int64(1)
                                     sig_t[pair_idx] = new_sig
 
-                                    seq = ms[fx.Int32(MIG_F_SEQ)]
-                                    ms[fx.Int32(MIG_F_SEQ)] = seq + fx.Int32(1)
+                                    new_seq = ms[fx.Int32(MIG_F_SEQ)] + fx.Int32(1)
+                                    ms[fx.Int32(MIG_F_SEQ)] = new_seq
                                     ms[fx.Int32(MIG_F_LAYER_ID)] = layer_id
                                     ms[fx.Int32(MIG_F_HOT_LOGICAL)] = hot_e
                                     ms[fx.Int32(MIG_F_SRC_RANK)] = src_rank
@@ -3590,7 +3590,7 @@ def _build_fused_lplb_eplb_direct_kernel(
                                     ms[fx.Int32(MIG_F_DST_RANK)] = dst_rank
                                     ms[fx.Int32(MIG_F_VICTIM_SLOT)] = victim_slot
                                     ms[fx.Int32(MIG_F_COMMIT_STEP)] = (
-                                        step_after + fx.Int32(1) + commit_delay
+                                        step_after + commit_delay
                                     )
                                     ms[fx.Int32(MIG_F_SIG_EXPECTED)] = fx.Int32(
                                         new_sig & fx.Int64(0xFFFFFFFF)
@@ -3605,10 +3605,112 @@ def _build_fused_lplb_eplb_direct_kernel(
                                     ms[fx.Int32(MIG_F_COOLDOWN_UNTIL)] = (
                                         step_after + cooldown_steps
                                     )
-                                    ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_QUIESCED)
                                     tel[fx.Int32(TEL_ELECTIONS_OK)] = tel[
                                         fx.Int32(TEL_ELECTIONS_OK)
                                     ] + fx.Int64(1)
+
+                                    # Same-step drain_ack retirement handshake + immediate direct SDMA submit:
+                                    # dst_rank has already finished this step's GEMM on its forward stream and
+                                    # every rank has unrouted vic_pid before the next forward; src_rank acquires
+                                    # dst_rank's mig_seq ack and launches direct SDMA immediately (eliminating
+                                    # the fixed 1-step MIG_QUIESCED wait).
+                                    t0_es = memrealtime()
+                                    mig_seq_e = fx.Int64(new_seq)
+                                    p_ack_e = ptr_buf_tensor(
+                                        arg_p2p_drain_ack, fx.Int64
+                                    )
+                                    if dst_rank == fx.Int32(rank):
+                                        comm_ops.fence_system_release()
+                                        comm_ops.store_i64_global_system_monotonic(
+                                            p_ack_e[fx.Int32(rank)], mig_seq_e
+                                        )
+                                    if src_rank == fx.Int32(rank):
+                                        dst_ack_ptr_e = p_ack_e[dst_rank]
+                                        seen_ack_e = fx.Int64(
+                                            comm_ops.load_i64_acquire(dst_ack_ptr_e)
+                                        )
+                                        while seen_ack_e < mig_seq_e:
+                                            rocdl.s_sleep(1)
+                                            seen_ack_e = fx.Int64(
+                                                comm_ops.load_i64_acquire(dst_ack_ptr_e)
+                                            )
+                                        comm_ops.fence_system_acquire()
+                                        pptrs_e = ptr_buf_tensor(
+                                            arg_peer_layer_ptrs, fx.Int64
+                                        )
+                                        pstrides_e = ptr_buf_tensor(
+                                            arg_peer_layer_strides, fx.Int64
+                                        )
+                                        src_base_e = (
+                                            layer_id * fx.Int32(ws) + src_rank
+                                        ) * fx.Int32(4)
+                                        dst_base_e = (
+                                            layer_id * fx.Int32(ws) + dst_rank
+                                        ) * fx.Int32(4)
+                                        if (pptrs_e[src_base_e] != fx.Int64(0)) & (
+                                            pptrs_e[dst_base_e] != fx.Int64(0)
+                                        ):
+                                            comm_ops.fence_system_release()
+                                            sdma_e = cco.DevComm(dev_comm).sdma()
+                                            for k in range_constexpr(4):
+                                                src_va_e = (
+                                                    pptrs_e[src_base_e + fx.Int32(k)]
+                                                    + fx.Int64(src_slot)
+                                                    * pstrides_e[
+                                                        src_base_e + fx.Int32(k)
+                                                    ]
+                                                )
+                                                dst_va_e = (
+                                                    pptrs_e[dst_base_e + fx.Int32(k)]
+                                                    + fx.Int64(victim_slot)
+                                                    * pstrides_e[
+                                                        dst_base_e + fx.Int32(k)
+                                                    ]
+                                                )
+                                                if const_expr(k < 3):
+                                                    sdma_e.put_ptr(
+                                                        dst_rank,
+                                                        dst_va_e,
+                                                        src_va_e,
+                                                        fx.Int64(region_sizes[k]),
+                                                        fx.Int32(queue_id),
+                                                        coop=cco.CoopScope.THREAD,
+                                                        local_signal=False,
+                                                        remote_signal=False,
+                                                        aggregate=True,
+                                                    )
+                                                else:
+                                                    sdma_e.put_ptr(
+                                                        dst_rank,
+                                                        dst_va_e,
+                                                        src_va_e,
+                                                        fx.Int64(region_sizes[k]),
+                                                        fx.Int32(queue_id),
+                                                        coop=cco.CoopScope.THREAD,
+                                                        local_signal=True,
+                                                        remote_signal=True,
+                                                        aggregate=True,
+                                                    )
+                                            sdma_e.commit(
+                                                dst_rank,
+                                                fx.Int32(queue_id),
+                                                coop=cco.CoopScope.THREAD,
+                                            )
+                                    ms[fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_COPYING)
+                                    t1_es = memrealtime()
+                                    dt_es = t1_es - t0_es
+                                    tel[fx.Int32(TEL_SUBMIT_CALLS)] = tel[
+                                        fx.Int32(TEL_SUBMIT_CALLS)
+                                    ] + fx.Int64(1)
+                                    tel[fx.Int32(TEL_SUBMIT_ACTIVE)] = tel[
+                                        fx.Int32(TEL_SUBMIT_ACTIVE)
+                                    ] + fx.Int64(1)
+                                    tel[fx.Int32(TEL_SUBMIT_TICKS)] = (
+                                        tel[fx.Int32(TEL_SUBMIT_TICKS)] + dt_es
+                                    )
+                                    tel[fx.Int32(TEL_SUBMIT_ACTIVE_TICKS)] = (
+                                        tel[fx.Int32(TEL_SUBMIT_ACTIVE_TICKS)] + dt_es
+                                    )
 
             if tid == fx.Int32(0):
                 t1_e = memrealtime()

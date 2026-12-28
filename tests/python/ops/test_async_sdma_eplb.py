@@ -1808,8 +1808,8 @@ def run_test_6_megamoe_e2e(
                 ), "6C hot_e was not replicated"
 
                 # Measure election-to-first-use end-to-end latency on a clean no-delay burst.
-                # Election fires at step_before=0 (step 0), submit at step 1, commit at step 2
-                # (commit_delay=1), and first token uses the new replica at step 3!
+                # With same-step drain_ack submit: step 0 elects + drains + submits direct SDMA,
+                # step 1 commits (commit_delay=1), and step 2 routes tokens onto the new replica (3 steps)!
                 mig_c.layer_gate_state.zero_()
                 mig_c.mig_state[MIG_F_STATE] = MIG_IDLE
                 rs_c.copy_(
@@ -1822,15 +1822,18 @@ def run_test_6_megamoe_e2e(
                 )
                 torch.cuda.synchronize()
                 comm.barrier()
-                ev_t = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
+                ev_t = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
                 with torch.cuda.stream(cap_stream_c):
                     ev_t[0].record(cap_stream_c)
-                    for step in range(4):
+                    for step in range(3):
                         g_6c.replay()
                         ev_t[step + 1].record(cap_stream_c)
                 cap_stream_c.synchronize()
                 comm.barrier()
-                elect_to_first_use_us = ev_t[0].elapsed_time(ev_t[4]) * 1000.0
+                assert (
+                    int(rs_c[rc_off_c + hot_e].item()) >= 2
+                ), "6C same-step drain_ack submit should commit & expose new replica within 3 steps!"
+                elect_to_first_use_us = ev_t[0].elapsed_time(ev_t[3]) * 1000.0
                 tel_6c_after = mig_c.snapshot_telemetry()
 
                 l2p_off_c = int(rs_c[3].item())
@@ -1862,7 +1865,7 @@ def run_test_6_megamoe_e2e(
                     f"6B 2-pass big ema[e_a]={int(ema_after_big[e_a])}, ema[e_b]={int(ema_after_big[e_b])}, "
                     f"shared-state auto steps={step_after_small}; "
                     f"6C direct update_every=4 elect_interval=4 16x no-barrier delayed-dst={dst_rank_6c} "
-                    f"rel_l2_hot={rel_hot_c:.2e}, elect->first_use(4 steps)={elect_to_first_use_us:.1f}us, "
+                    f"rel_l2_hot={rel_hot_c:.2e}, elect->first_use(3 steps)={elect_to_first_use_us:.1f}us, "
                     f"commit_wait={tel_6c_after['commit_wait_avg_us']:.1f}us)",
                     flush=True,
                 )
