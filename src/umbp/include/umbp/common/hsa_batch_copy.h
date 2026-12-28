@@ -86,8 +86,9 @@ const char* HsaSdmaLinearB2bValue();
 // environment has neither MORI_IO_FABRIC_COPY_SDMA nor UMBP_L1_FABRIC_COPY_SDMA.  Yes for a
 // process that makes such copies (`kernel_path`, UMBP_FABRIC_KERNEL_PATH, is not empty) on a
 // host with gfx1250 GPUs alone, whose engines have been checked to reach memory imported from
-// another tray, in the ROCr mode the copies are fast in (`linear_b2b`, HSA_SDMA_LINEAR_B2B,
-// unset or "0"): in the other modes they reach about 40 % of the copy kernel's rate.
+// another tray, in a ROCr mode the copies are fast in (`linear_b2b`, HSA_SDMA_LINEAR_B2B: "0", or
+// unset, which the server then makes "0"): with "1" they reach about 40 % of the copy kernel's
+// rate.
 bool FabricSdmaByDefault(bool every_gpu_is_gfx1250, const char* kernel_path,
                          const char* linear_b2b);
 // The same for this host and this process's environment.  Can be called before the first HIP

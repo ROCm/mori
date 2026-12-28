@@ -100,9 +100,10 @@ bool FabricSdmaByDefault() {
   const bool said = std::getenv("MORI_IO_FABRIC_COPY_SDMA") != nullptr &&
                     std::getenv("UMBP_L1_FABRIC_COPY_SDMA") != nullptr;
   if (!said && FabricSdmaByDefault(gfx1250, kernel_path, nullptr)) {
-    MORI_UMBP_INFO(
-        "[HsaBatchCopy] HSA_SDMA_LINEAR_B2B={}: copies over the fabric stay on the copy kernel; "
-        "with 0, or unset, they would go to the SDMA engines",
+    MORI_UMBP_WARN(
+        "[HsaBatchCopy] HSA_SDMA_LINEAR_B2B={}: MORI_IO_FABRIC_COPY_SDMA and "
+        "UMBP_L1_FABRIC_COPY_SDMA stay off where they are not set; with 0, or unset, they would "
+        "be on, and copies over the fabric would run on the SDMA engines",
         linear_b2b);
   }
   return false;
