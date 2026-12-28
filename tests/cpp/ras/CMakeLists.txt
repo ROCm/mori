@@ -68,10 +68,13 @@ if(BUILD_IO)
   endif()
 endif()
 
-# A child can report a race before the parent kills it and discards its exit status.
+# A child can report a sanitizer error before the parent discards its exit status.
+get_property(ras_test_names DIRECTORY PROPERTY TESTS)
 if(MORI_RAS_SANITIZE STREQUAL "thread")
-  get_property(ras_test_names DIRECTORY PROPERTY TESTS)
   set_tests_properties(${ras_test_names} PROPERTIES FAIL_REGULAR_EXPRESSION "WARNING: ThreadSanitizer")
+elseif(MORI_RAS_SANITIZE STREQUAL "address,undefined")
+  set_tests_properties(${ras_test_names} PROPERTIES
+                       FAIL_REGULAR_EXPRESSION "ERROR: AddressSanitizer|runtime error:")
 endif()
 
 # Coverage-guided fuzzing of the protocol decoder. Needs clang's libFuzzer, so it is opt-in;
