@@ -60,6 +60,7 @@ New to MORI? :doc:`Install it <installation>`, then work through the :doc:`quick
    :caption: MORI-IO
 
    IO guide <MORI-IO-GUIDE>
+   FABRIC prefill-to-decode counters <MORI-IO-PD-CAPTURE>
    Benchmark <MORI-IO-BENCHMARK>
 
 .. toctree::
@@ -79,6 +80,7 @@ New to MORI? :doc:`Install it <installation>`, then work through the :doc:`quick
    Tuning pool rules <umbp-pool-rules-tuning>
    KV indexer export <umbp-kv-indexer-export>
    Monitoring <umbp-monitoring>
+   KV traffic capture and replay <umbp-kv-flow-replay>
    PD disaggregation benchmark <MORI-UMBP-PD-BENCHMARK>
    Tier-management benchmark <UMBP-TIER-MANAGEMENT-BENCHMARK>
    Simulation <umbp-simulation>
