@@ -70,7 +70,9 @@ a different address. Pass region-relative offsets across the
 [IPC boundary](../distributed/proto/umbp_standalone.proto). Completion is
 what makes the result safe for a worker to consume. The
 [server](../standalone/standalone_server.cpp) must keep its mapping alive
-through the last backend access, including during shutdown.
+through the last backend access, including during shutdown. A release therefore
+waits for that worker's own data calls. It does not wait for those of the others,
+which overlap without end where the pool is busy, and they do not wait for it.
 
 ## External KV ownership
 
