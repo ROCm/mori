@@ -1521,15 +1521,20 @@ bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocation
 
 void PoolClient::DeregisterMemory(void* ptr) {
   if (ptr == nullptr) return;
-  std::unique_lock<std::shared_mutex> lock(registered_mem_mutex_);
-  auto it = std::lower_bound(
-      registered_regions_.begin(), registered_regions_.end(), ptr,
-      [](const RegisteredRegion& r, const void* p) { return std::less<const void*>{}(r.base, p); });
-  if (it != registered_regions_.end() && it->base == ptr) {
+  TransferRef ref;
+  {
+    std::unique_lock<std::shared_mutex> lock(registered_mem_mutex_);
+    auto it = std::lower_bound(registered_regions_.begin(), registered_regions_.end(), ptr,
+                               [](const RegisteredRegion& r, const void* p) {
+                                 return std::less<const void*>{}(r.base, p);
+                               });
+    if (it == registered_regions_.end() || it->base != ptr) return;
     if (it->host_gather) platform_->RemoveHostGatherRegion(it->base, it->size);
-    if (transfer_engine_) transfer_engine_->Deregister(it->ref);
+    ref = std::move(it->ref);
     registered_regions_.erase(it);
   }
+  // A NIC takes 20 ms to unpin a GiB, and nobody else's transfer is to wait for that.
+  if (transfer_engine_) transfer_engine_->Deregister(ref);
 }
 
 bool PoolClient::FabricHostEndpoints() const {
