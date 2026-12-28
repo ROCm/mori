@@ -179,6 +179,7 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
       const auto& node = tier_graph_->NodeAt(tier);
       if (node.trigger == PoolOffloadTrigger::kWatermark && !node.offload_to.empty()) {
         track_access_order_ = true;
+        access_order_.resize(tier_graph_->TierCount());
         break;
       }
     }
@@ -254,20 +255,36 @@ void PeerPool::StopTransitionWorker() {
 
 void PeerPool::TouchLocked(const std::string& key) {
   if (!track_access_order_) return;
+  const auto placement = placements_.find(key);
+  const auto tier = placement == placements_.end()
+                        ? std::nullopt
+                        : tier_graph_->TierIndexForBackendId(placement->second.backend_id);
+  auto& order = access_order_[tier.value_or(0)];
   auto access = last_access_.find(key);
   if (access != last_access_.end()) {
-    access_order_.splice(access_order_.begin(), access_order_, access->second);
+    order.splice(order.begin(), access_order_[access->second.tier], access->second.at);
+    access->second.tier = tier.value_or(0);
     return;
   }
-  access_order_.push_front(key);
-  last_access_.emplace(key, access_order_.begin());
+  order.push_front(key);
+  last_access_.emplace(key, Access{tier.value_or(0), order.begin()});
+}
+
+void PeerPool::MoveAccessLocked(const PoolPlacedKey& placed) {
+  if (!track_access_order_) return;
+  const auto access = last_access_.find(placed.first);
+  const auto tier = tier_graph_->TierIndexForBackendId(placed.second.backend_id);
+  if (access == last_access_.end() || !tier.has_value() || *tier == access->second.tier) return;
+  auto& there = access_order_[*tier];
+  there.splice(there.begin(), access_order_[access->second.tier], access->second.at);
+  access->second.tier = *tier;
 }
 
 void PeerPool::ForgetAccessLocked(const std::string& key) {
   promote_hit_counts_.erase(key);
   auto access = last_access_.find(key);
   if (access == last_access_.end()) return;
-  access_order_.erase(access->second);
+  access_order_[access->second.tier].erase(access->second.at);
   last_access_.erase(access);
 }
 
@@ -335,9 +352,10 @@ size_t PeerPool::EnqueueWatermarkCandidatesLocked(LogicalTierGraph::TierIndex ti
 
   // Coldest first: access_order_ keeps the hottest key at the front, so walking
   // it backwards reaches the keys least likely to be read again first.
-  for (auto it = access_order_.rbegin(); it != access_order_.rend(); ++it) {
-    const std::string& key = *it;
-    auto placement = placements_.find(key);
+  const auto& order = access_order_[tier_index];
+  for (auto it = order.rbegin(); it != order.rend(); ++it) {
+    ++watermark_scanned_;
+    auto placement = placements_.find(*it);
     if (placement == placements_.end()) continue;
     consider(*placement);
     if (candidates.size() >= max_count) break;
@@ -440,6 +458,7 @@ void PeerPool::FinishTransitionLocked(const TransitionJob& job,
                      CapacityBytes(target, job.key, result.bytes_moved), job.for_read);
     }
     placement->second.backend_id = result.target_backend_id;
+    MoveAccessLocked(*placement);
   }
   if (result.source_draining) {
     draining_sources_[job.key].insert(job.source_backend_id);
@@ -1387,7 +1406,6 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
           // read placed it once the medium had published it, and it may have
           // been sent on since.  It stays where it is, with the job bound to it.
           const uint32_t placed_on = fresh ? backend_id : placed.second.backend_id;
-          TouchLocked(request.key);
           const PoolRules::ClassId cls = reserved ? pending->second.cls : PoolRules::ClassId{};
           // The class comes with this put; a record an earlier object of the
           // name left behind goes either way.
@@ -1399,6 +1417,7 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
                 CapacityBytes(stored_on, request.key, backend_results[i].bytes_committed));
           }
           placed.second.backend_id = placed_on;
+          TouchLocked(request.key);  // in the order of the tier it is on
         }
       }
       if (!out[indices[i]].completion_unknown && reserved) pending_keys_.erase(pending);
@@ -1897,6 +1916,7 @@ void PeerPool::RepointLocked(PoolPlacedKey* placed, uint32_t backend_id) {
     rules_.OnRepointed(placed, backend_id, TierOfLocked(backend_id), bytes);
   }
   placed->second.backend_id = backend_id;
+  MoveAccessLocked(*placed);
 }
 
 PoolPlacements::iterator PeerPool::PlaceLocked(PoolPlacements::iterator at, const std::string& key,
@@ -2584,7 +2604,7 @@ void PeerPool::ClearLocal() {
   pending_keys_.clear();
   pending_slots_.clear();
   last_access_.clear();
-  access_order_.clear();
+  for (auto& order : access_order_) order.clear();
   promote_hit_counts_.clear();
   prefetched_.clear();
   prefetched_bytes_ = 0;

@@ -1205,6 +1205,29 @@ TEST(PeerPool, WatermarkMigratesCommittedKey) {
   EXPECT_FALSE(registry.Get("hot")->Contains("watermark"));
 }
 
+// A new key is looked for among those of the tier it was put on, also where that is not the first.
+TEST(PeerPool, WatermarkMigratesFromAnEntryTierBelowAnother) {
+  constexpr uint64_t kPageSize = 4096;
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  for (const char* name : {"top", "hot"}) {
+    RegisterPageBackend(&registry, &engine, name, TierType::DRAM, kPageSize, 2);
+  }
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kPageSize, 2);
+  auto tiers = HotColdTiers(PoolOffloadTrigger::kWatermark);
+  LogicalTierConfig top;
+  top.name = "top";
+  top.members = {{"top", 100}};
+  top.offload_to = {"hot"};
+  tiers.insert(tiers.begin(), top);
+  auto compiled = LogicalTierGraph::Compile(tiers, registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+
+  CommitKey(&pool, "watermark");
+  EXPECT_TRUE(WaitForKey(&registry, "cold", "watermark"));
+}
+
 TEST(PeerPool, WatermarkFollowsTheFullestMemberOfAMixedTier) {
   constexpr uint64_t kPageSize = 4096;
   LocalCopyEngine engine;
@@ -4783,6 +4806,23 @@ TEST(PeerPoolReview1217, R4ARankingThatNamesLeasedKeysDoesNotSendThemDown) {
       EXPECT_EQ(by_its_word, 8u);
     }
   }
+}
+
+// What a tier has moved down is older than anything left in it, and can be a great many keys.
+// Each move is followed by a scan for the next: it must not go through them all again.
+TEST(PeerPoolLocalEviction, AScanForWhatToMoveDownPassesOverWhatIsDownAlready) {
+  Tiers<> t({100, 8000, kNoExpiry, PoolOffloadTrigger::kWatermark});
+  constexpr size_t kKeys = 4000;
+  for (size_t i = 0; i < kKeys; ++i) {
+    CommitKey(t.pool.get(), "k" + std::to_string(i));
+    if (i % 20 == 19) ASSERT_TRUE(WaitUntil([&] { return t.Idle(); }));
+  }
+  EXPECT_GE(t.cold->OwnedKeyCount(), kKeys - 100);
+  // A scan stops at 64 keys to move. (Through what is down it would be eight million in all.)
+  EXPECT_LT(t.pool->WatermarkScannedForTest(), 100 * kKeys);
+  // The coldest went first: what is left is what came last.
+  EXPECT_TRUE(t.hot->Contains("k" + std::to_string(kKeys - 1)));
+  EXPECT_FALSE(t.hot->Contains("k0"));
 }
 
 // The ranking includes the 100 keys already in flight. Only 100 more need to go.

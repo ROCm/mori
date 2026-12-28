@@ -293,6 +293,11 @@ class PeerPool {
     std::lock_guard<std::mutex> lock(transition_mutex_);
     return queued_transition_keys_.empty() && transition_queue_.empty() && !transition_running_;
   }
+  // Test seam: how many keys the watermark scans have looked at so far.
+  uint64_t WatermarkScannedForTest() const {
+    std::lock_guard<std::mutex> lock(operation_mutex_);
+    return watermark_scanned_;
+  }
   // Test seam: the work counted as queued for each tier (queued_by_tier_).
   std::vector<size_t> QueuedByTierForTest() {
     std::lock_guard<std::mutex> lock(transition_mutex_);
@@ -488,6 +493,8 @@ class PeerPool {
   // millions of placements, so neither the scan nor the queue may be
   // proportional to that.
   size_t EnqueueWatermarkCandidatesLocked(LogicalTierGraph::TierIndex tier, size_t max_count);
+  // The key's placement is on another tier now: last to come in that one's order.
+  void MoveAccessLocked(const PoolPlacedKey& placed);
   void MaybeEnqueueWatermarkOffloadLocked();
   bool WatermarkDrivenLocked(const TransitionJob& job) const;
   TransitionPlan PlanTransitionLocked(const TransitionJob& job);
@@ -544,15 +551,24 @@ class PeerPool {
   uint64_t prefetched_bytes_ = 0;
   std::unordered_map<std::string, PendingPlacement> pending_keys_;
   std::map<std::pair<uint32_t, uint64_t>, std::string> pending_slots_;
-  std::unordered_map<std::string, std::list<std::string>::iterator> last_access_;
+  // Where a key stands in `access_order_`.
+  struct Access {
+    LogicalTierGraph::TierIndex tier = 0;
+    std::list<std::string>::iterator at;
+  };
+  std::unordered_map<std::string, Access> last_access_;
   // Reads served for a key from a tier whose trigger is kOnHits. Separate from
   // last_access_, which is an LRU position and carries no count. Cleared when the
   // promotion is queued and whenever the key leaves the access index, so it
   // cannot outlive the key it counts for.
   std::unordered_map<std::string, uint32_t> promote_hit_counts_;
-  // Hottest key is at the front. Stable list iterators let a touch splice an
+  // Hottest key is at the front, a list for each tier: what a tier moves down
+  // it finds without going through the keys of the tiers below, which are the
+  // older ones and can be many. Stable list iterators let a touch splice an
   // existing key without allocating a tree node or copying the key.
-  std::list<std::string> access_order_;
+  std::vector<std::list<std::string>> access_order_;
+  // Keys the watermark scans have looked at, for a test.
+  uint64_t watermark_scanned_ = 0;
   // Earliest next scan per tier, moved forward only when a scan found nothing
   // to queue. A pressured tier with no candidates must not make every commit
   // batch pay for another walk.
