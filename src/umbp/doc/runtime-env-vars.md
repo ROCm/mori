@@ -116,6 +116,9 @@ that has loaded `libmori_umbp_pybinds.so`, i.e. imported `mori.umbp`).
 | `UMBP_DISTRIBUTED_MEDIUM` | `DRAM` | enum | The one medium this node serves when no backend policy is given: `DRAM`, `HBM` or `SSD`. Selecting `SSD` is the whole opt-in for a storage node — there is no separate pure-SSD flag. An unknown value is rejected at startup rather than silently defaulting. Ignored once `UMBP_BACKEND_POLICY` names a policy, which describes the backends directly. Standalone server binary only; the SGLang path uses the pybind `medium` field. |
 | `UMBP_TRANSITION_WORKERS` | `1` | count | Background transition workers (1–16), read at pool construction. Multiple workers can demote different keys concurrently. Watermark offloads still run one at a time in queue order. |
 | `UMBP_PROMOTE_IO_DEPTH` | `64` | count | Maximum reads in flight for a batch of aligned direct file reads in the POSIX transfer engine. `0` disables queued reads. |
+| `UMBP_PREFETCH_ASYNC` | `1` | bool | Queue local SSD-to-DRAM copies in the background. All workers share one budget for the payload bytes of in-flight and unread copies. Reading a queued key cancels its hint. Set to `0` for synchronous prefetch. |
+| `UMBP_PREFETCH_WORKERS` | `2` | count | Workers per pool, each copying up to 256 keys per batch. File reads use the POSIX engine's `UMBP_PROMOTE_IO_DEPTH`. |
+| `UMBP_PREFETCH_TTL_MS` | `30000` | ms | Drop an unread prefetched copy after this interval. The SSD original remains available. |
 
 ## SPDK proxy
 

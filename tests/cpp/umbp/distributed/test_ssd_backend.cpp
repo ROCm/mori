@@ -266,6 +266,12 @@ TEST_F(SsdBackendTest, ExecutorDemotesAndPromotesWithoutStaging) {
   TierTransitionExecutor executor(&registry, &engine_);
   ASSERT_TRUE(executor.Execute("k", dram_id, {ssd_id}, /*remove_source=*/true).success);
   EXPECT_FALSE(dram->Contains("k"));
+  // A queued key can have a different size by the time the worker pins it.
+  // Neither path may allocate beyond its reservation or leak the source pin.
+  const std::vector<uint64_t> stale_sizes{payload.size() - 1};
+  EXPECT_FALSE(executor.Execute("k", ssd_id, {dram_id}, false, stale_sizes[0]).success);
+  EXPECT_FALSE(executor.ExecuteBatch({"k"}, ssd_id, dram_id, false, {}, &stale_sizes)[0].success);
+  EXPECT_FALSE(dram->Contains("k"));
   ASSERT_TRUE(executor.Execute("k", ssd_id, {dram_id}, /*remove_source=*/true).success);
   EXPECT_FALSE(ssd->Contains("k"));
 
@@ -2009,10 +2015,12 @@ void SsdBackendTest::CheckCharges(SsdBackend* backend, bool blocks) {
     const auto holding = backend->GetHolding(key);
     EXPECT_TRUE(holding.held);
     EXPECT_EQ(holding.charged_bytes, took);
+    EXPECT_EQ(holding.value_bytes, size);
   }
   const auto absent = backend->GetHolding("absent");
   EXPECT_FALSE(absent.held);
   EXPECT_EQ(absent.charged_bytes, 0u);
+  EXPECT_EQ(absent.value_bytes, 0u);
 }
 
 TEST_F(SsdBackendTest, SaysAKeyTakesARecordOfTheFile) { CheckCharges(Start(), /*blocks=*/false); }

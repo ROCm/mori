@@ -309,6 +309,7 @@ class MediumBackend : public MetricSource {
     bool held = false;
     bool evictable = false;
     uint64_t charged_bytes = 0;  // Includes leased pages. Zero means unknown.
+    uint64_t value_bytes = 0;    // Payload copied by prefetch, excluding storage padding.
   };
   virtual Holding GetHolding(const std::string& key) const {
     const bool held = Contains(key);

@@ -89,7 +89,8 @@ bool TierTransitionExecutor::FileReachable(MediumBackend* backend) const {
 
 TierTransitionResult TierTransitionExecutor::Execute(
     const std::string& key, uint32_t source_backend_id,
-    const std::vector<uint32_t>& target_backend_ids, bool remove_source) const {
+    const std::vector<uint32_t>& target_backend_ids, bool remove_source,
+    uint64_t expected_size) const {
   TierTransitionResult result;
   if (backends_ == nullptr || transfer_engine_ == nullptr || target_backend_ids.empty()) {
     return result;
@@ -105,7 +106,9 @@ TierTransitionResult TierTransitionExecutor::Execute(
     if (target != nullptr && target != source) targets_reach_files &= FileReachable(target);
   }
   ResolvedEntry resolved;
-  if (!source->AcquireMigrationRead(key, &resolved, targets_reach_files) || !resolved.found) {
+  if (!source->AcquireMigrationRead(key, &resolved, targets_reach_files)) return result;
+  if (!resolved.found || (expected_size && resolved.size != expected_size)) {
+    source->ReleaseMigrationRead(key);
     return result;
   }
   const bool source_reaches_files = FileReachable(source);
@@ -182,8 +185,10 @@ TierTransitionResult TierTransitionExecutor::Execute(
 
 std::vector<TierTransitionResult> TierTransitionExecutor::ExecuteBatch(
     const std::vector<std::string>& keys, uint32_t source_backend_id, uint32_t target_backend_id,
-    bool remove_source, const MakeRoomFn& make_room) const {
+    bool remove_source, const MakeRoomFn& make_room,
+    const std::vector<uint64_t>* expected_sizes) const {
   std::vector<TierTransitionResult> results(keys.size());
+  if (expected_sizes && expected_sizes->size() != keys.size()) return results;
   if (keys.empty() || backends_ == nullptr || transfer_engine_ == nullptr) return results;
   MediumBackend* source = backends_->Get(source_backend_id);
   MediumBackend* target = backends_->Get(target_backend_id);
@@ -197,7 +202,8 @@ std::vector<TierTransitionResult> TierTransitionExecutor::ExecuteBatch(
   held.reserve(keys.size());
   for (size_t i = 0; i < keys.size(); ++i) {
     if (!source->AcquireMigrationRead(keys[i], &resolved[i], allow_file_ref)) continue;
-    if (!resolved[i].found || resolved[i].size == 0) {
+    if (!resolved[i].found || resolved[i].size == 0 ||
+        (expected_sizes && resolved[i].size != (*expected_sizes)[i])) {
       source->ReleaseMigrationRead(keys[i]);
       continue;
     }
